@@ -10,9 +10,15 @@ bridged via `evmCompile_sound_jaune` to `emberian/jaune`'s EEST-verified `Jaune.
 `Jaune.settle`:
 
 1. **Compositional Hoare / WP Specification Calculus (`EvmHoare`, `EvmHaltsWhen`):**
-   - Structural rules `hoare_skip`, `hoare_seq`, `hoare_ifNz`, `hoare_halt`, `hoare_weaken`
-     plus `hoare_to_jaune_run` lifting to compiled bytecode. Loops and calls have frame rules
-     only. Conditional VCs include the branch glue and its exceptional exits.
+   - Structural rules `hoare_skip`, `hoare_seq`, `hoare_ifNz`, `hoare_whileNz`, `hoare_halt`,
+     `hoare_callFn`, `hoare_weaken` plus `hoare_to_jaune_run` lifting to compiled bytecode.
+     `hoare_whileNz` needs an invariant, `hoare_callFn` a triple for the callee's body at the
+     callee's rank; `evm_step` and `evm_vcgen` try neither. Conditional, loop and call VCs include
+     the glue and its exceptional exits. For loops and calls, `hoare_whileNz_on` and `hoare_callFn_on`
+     discharge them, for assertions on stack, memory and world (`OnStackMemWorld`) and an `R` that
+     allows every exceptional halt, such as `IsExceptionalHalt`.
+   - For such assertions also `hoare_push_on`, and `hoare_machine_on` for an instruction that acts on
+     the machine alone; `runNextOpJaune_word`, `_shuffle` and `_memory` say that one does.
    - `requireNonPayable_halts_on_value` and `requireTMutexZero_halts_when_locked`
      prove `IsRevertOrHalt`. Exact selector bytes require the stronger
      `IsRevertWithSelectorOrOog` predicate and a separate proof.
@@ -170,6 +176,446 @@ theorem hoare_ifNz {fns ctx rank hidden P Q R t e}
             | cont sE1 =>
               rw [he] at hh; dsimp only at hh ⊢
               cases h5 : stepGlueJumpdest (padHiddenStack hidden sE1) <;> rw [h5] at hh <;> exact hh
+
+/-- Loop rule with invariant `I`, which holds before the `JUMPDEST` of every pass. The condition goes
+    from `C` to `J` and the body from `B` to `K`; `hEnter`, `hBranch` and `hBack` are the glue between
+    them. `R` need not allow the out-of-fuel fault of `evalWhileLoop`: the `JUMPDEST` at the head of
+    every pass costs 1 gas (`stepGlueJumpdest_gasMeasure`), nothing else in a pass raises `gasMeasure`
+    (`evalStmt_gasMeasure_le` for the condition and the body), and the fuel is `gasMeasure + 1`. -/
+theorem hoare_whileNz {fns ctx rank hidden I C J B K Q R c b}
+    (hEnter : ∀ s, I s →
+      match stepGlueJumpdest (padHiddenStack hidden s) with
+      | .error ex => R (.ok ex)
+      | .ok sJd => C (stripHiddenStack hidden sJd))
+    (hCond : EvmHoare fns ctx rank hidden C J R c)
+    (hBranch : ∀ s, J s →
+      match stepGlueIszero ctx (padHiddenStack hidden s) with
+      | .error ex => R (.ok ex)
+      | .ok sIz =>
+        match stepGluePush2 sIz 0 with
+        | .error ex => R (.ok ex)
+        | .ok sP2 =>
+          match stepGlueJumpi sP2 with
+          | .error ex => R (.ok ex)
+          | .ok (izCond, sJi) =>
+            if izCond = 0 then B (stripHiddenStack hidden sJi)
+            else
+              match stepGlueJumpdest sJi with
+              | .error ex => R (.ok ex)
+              | .ok sExit => Q (stripHiddenStack hidden sExit))
+    (hBody : EvmHoare fns ctx rank hidden B K R b)
+    (hBack : ∀ s, K s →
+      match stepGluePush2 (padHiddenStack hidden s) 0 with
+      | .error ex => R (.ok ex)
+      | .ok sP2 =>
+        match stepGlueJump sP2 with
+        | .error ex => R (.ok ex)
+        | .ok sBack => I (stripHiddenStack hidden sBack)) :
+    EvmHoare fns ctx rank hidden I Q R (.whileNz c b) := by
+  intro s hs
+  unfold evalStmt
+  have hFuel : s.machine.gasMeasure < s.machine.gasMeasure + 1 := Nat.lt_succ_self _
+  generalize s.machine.gasMeasure + 1 = fuel at hFuel ⊢
+  induction fuel generalizing s with
+  | zero => exact absurd hFuel (Nat.not_lt_zero _)
+  | succ fuel ih =>
+    unfold evalWhileLoop
+    have h := hEnter s hs
+    cases h1 : stepGlueJumpdest (padHiddenStack hidden s) with
+    | error ex => rw [h1] at h; exact h
+    | ok sJd =>
+      rw [h1] at h; dsimp only at h ⊢
+      have g1 := stepGlueJumpdest_gasMeasure h1
+      have h := hCond _ h
+      cases h2 : evalStmt fns ctx rank c hidden (stripHiddenStack hidden sJd) with
+      | halt res => rw [h2] at h; exact h
+      | cont sCond =>
+        rw [h2] at h; dsimp only at h ⊢
+        have g2 := evalStmt_gasMeasure_le _ _ _ _ _ _ _ h2
+        have h := hBranch _ h
+        cases h3 : stepGlueIszero ctx (padHiddenStack hidden sCond) with
+        | error ex => rw [h3] at h; exact h
+        | ok sIz =>
+          rw [h3] at h; dsimp only at h ⊢
+          have g3 := stepGlueIszero_gasMeasure h3
+          cases h4 : stepGluePush2 sIz 0 with
+          | error ex => rw [h4] at h; exact h
+          | ok sP2 =>
+            rw [h4] at h; dsimp only at h ⊢
+            have g4 := stepGluePush2_gasMeasure h4
+            cases h5 : stepGlueJumpi sP2 with
+            | error ex => rw [h5] at h; exact h
+            | ok pair =>
+              rcases pair with ⟨izCond, sJi⟩
+              rw [h5] at h; dsimp only at h ⊢
+              have g5 := stepGlueJumpi_gasMeasure h5
+              by_cases hz : izCond = 0
+              · simp only [hz, ↓reduceIte] at h ⊢
+                have h := hBody _ h
+                cases h6 : evalStmt fns ctx rank b hidden (stripHiddenStack hidden sJi) with
+                | halt res => rw [h6] at h; exact h
+                | cont sAfter =>
+                  rw [h6] at h; dsimp only at h ⊢
+                  have g6 := evalStmt_gasMeasure_le _ _ _ _ _ _ _ h6
+                  have h := hBack _ h
+                  cases h7 : stepGluePush2 (padHiddenStack hidden sAfter) 0 with
+                  | error ex => rw [h7] at h; exact h
+                  | ok sBp2 =>
+                    rw [h7] at h; dsimp only at h ⊢
+                    have g7 := stepGluePush2_gasMeasure h7
+                    cases h8 : stepGlueJump sBp2 with
+                    | error ex => rw [h8] at h; exact h
+                    | ok sBack =>
+                      rw [h8] at h; dsimp only at h ⊢
+                      have g8 := stepGlueJump_gasMeasure h8
+                      refine ih _ h ?_
+                      simp only [padHiddenStack_gasMeasure, stripHiddenStack_gasMeasure] at *
+                      omega
+              · simp only [hz, ↓reduceIte] at h ⊢
+                cases h6 : stepGlueJumpdest sJi <;> rw [h6] at h <;> exact h
+
+/-- Call rule. The callee's body runs at its own rank `idx` from an empty stack. Hidden below it are
+    the caller's own `hidden` items, the return address and the caller's stack, all as zeros; their
+    number is the depth of the callee's triple. The caller's stack comes back from the caller's state
+    `s`. `B` and `K` depend on `s`, the depth on the length of its stack: to use one specification of a
+    callee at several call sites, prove it at the depth of each, or at every depth. -/
+theorem hoare_callFn {fns ctx rank hidden P Q R idx fn} {B K : Jaune.Frame.State → Jaune.Frame.State → Prop}
+    (hRank : idx < rank) (hFn : fns[idx]? = some fn)
+    (hEnter : ∀ s, P s →
+      match stepGluePush2 (padHiddenStack hidden s) 0 with
+      | .error ex => R (.ok ex)
+      | .ok s1 =>
+        match stepGluePush2 s1 0 with
+        | .error ex => R (.ok ex)
+        | .ok s2 =>
+          match stepGlueJump s2 with
+          | .error ex => R (.ok ex)
+          | .ok s3 =>
+            match stepGlueJumpdest s3 with
+            | .error ex => R (.ok ex)
+            | .ok s4 => B s (setStateStack s4 []))
+    (hBody : ∀ s, P s →
+      EvmHoare fns ctx idx (hidden + 1 + s.machine.stack.length) (B s) (K s) R fn.body)
+    (hReturn : ∀ s sRet, P s → K s sRet →
+      match stepGlueJump (padHiddenStack (hidden + 1 + s.machine.stack.length) sRet) with
+      | .error ex => R (.ok ex)
+      | .ok s5 =>
+        match stepGlueJumpdest s5 with
+        | .error ex => R (.ok ex)
+        | .ok s6 => Q (setStateStack s6 s.machine.stack)) :
+    EvmHoare fns ctx rank hidden P Q R (.callFn idx) := by
+  intro s hs
+  cases rank with
+  | zero => exact absurd hRank (Nat.not_lt_zero _)
+  | succ r =>
+    unfold evalStmt
+    simp only [hRank, ↓reduceIte, hFn]
+    have h := hEnter s hs
+    cases h1 : stepGluePush2 (padHiddenStack hidden s) 0 with
+    | error ex => rw [h1] at h; exact h
+    | ok s1 =>
+      rw [h1] at h; dsimp only at h ⊢
+      cases h2 : stepGluePush2 s1 0 with
+      | error ex => rw [h2] at h; exact h
+      | ok s2 =>
+        rw [h2] at h; dsimp only at h ⊢
+        cases h3 : stepGlueJump s2 with
+        | error ex => rw [h3] at h; exact h
+        | ok s3 =>
+          rw [h3] at h; dsimp only at h ⊢
+          cases h4 : stepGlueJumpdest s3 with
+          | error ex => rw [h4] at h; exact h
+          | ok s4 =>
+            rw [h4] at h; dsimp only at h ⊢
+            have h := hBody s hs _ h
+            cases h5 : evalStmt fns ctx idx fn.body (hidden + 1 + s.machine.stack.length)
+                (setStateStack s4 []) with
+            | halt res => rw [h5] at h; exact h
+            | cont sRet =>
+              rw [h5] at h; dsimp only at h ⊢
+              have h := hReturn s sRet hs h
+              cases h6 : stepGlueJump (padHiddenStack (hidden + 1 + s.machine.stack.length) sRet) with
+              | error ex => rw [h6] at h; exact h
+              | ok s5 =>
+                rw [h6] at h; dsimp only at h ⊢
+                cases h7 : stepGlueJumpdest s5 <;> rw [h7] at h <;> exact h
+
+/-! ### The same rules on stack, memory and world
+
+The glue keeps the memory and the world, its effect on the stack is known, and it can fail only by an
+exceptional halt. So for assertions on these three, and an `R` that allows every exceptional halt
+(`hR`), nothing is left to prove about it. -/
+
+/-- The assertion `A` on the stack, the memory and the world of a state. -/
+def OnStackMemWorld (A : List Jaune.U256 → Jaune.Memory → Jaune.World → Prop)
+    (s : Jaune.Frame.State) : Prop :=
+  A s.machine.stack s.machine.memory s.world
+
+/-- `x` is an exceptional halt, or a state with the stack `st` and the memory and world of `s`. -/
+private def GlueTo (s : Jaune.Frame.State) (st : List Jaune.U256) :
+    Except Jaune.Frame.Exit Jaune.Frame.State → Prop
+  | .error e => ∃ r s', e = .halted r s'
+  | .ok t => t.machine.stack = st ∧ t.machine.memory = s.machine.memory ∧ t.world = s.world
+
+private theorem glue_gas (s : Jaune.Frame.State) (n : Nat) : match s.chargeGas n with
+    | .error _ => True
+    | .ok t => GlueTo s s.machine.stack (.ok t) := by
+  unfold Jaune.Frame.State.chargeGas Jaune.Frame.State.liftMachine Jaune.Machine.chargeGas
+  cases Jaune.safeSub s.machine.gasLeft n <;> first | trivial | exact ⟨rfl, rfl, rfl⟩
+
+private theorem glue_jumpdest (s : Jaune.Frame.State) :
+    GlueTo s s.machine.stack (stepGlueJumpdest s) := by
+  unfold stepGlueJumpdest
+  have h := glue_gas s Jaune.Gas.jumpdest
+  cases hc : s.chargeGas Jaune.Gas.jumpdest <;> rw [hc] at h
+  · exact ⟨_, _, rfl⟩
+  · exact h
+
+private theorem glue_push2 (s : Jaune.Frame.State) (w : Jaune.U256) :
+    GlueTo s (w :: s.machine.stack) (stepGluePush2 s w) := by
+  unfold stepGluePush2
+  have h := glue_gas s Jaune.Gas.veryLow
+  cases hc : s.chargeGas Jaune.Gas.veryLow with
+  | error _ => exact ⟨_, _, rfl⟩
+  | ok t =>
+    rw [hc] at h; obtain ⟨h1, h2, h3⟩ := h
+    dsimp only
+    unfold Jaune.Frame.State.push Jaune.Frame.State.liftMachine Jaune.Machine.push
+    by_cases hl : t.machine.stack.length < 1024
+    · simp only [hl, ↓reduceIte]; exact ⟨congrArg (w :: ·) h1, h2, h3⟩
+    · simp only [hl, ↓reduceIte]; exact ⟨_, _, rfl⟩
+
+private theorem glue_jump {s : Jaune.Frame.State} {x : Jaune.U256} {st : List Jaune.U256}
+    (hs : s.machine.stack = x :: st) : GlueTo s st (stepGlueJump s) := by
+  unfold stepGlueJump Jaune.Frame.State.pop Jaune.Frame.State.liftMachineValue Jaune.Machine.pop
+  rw [hs]; dsimp only
+  have h := glue_gas (s.withMachine { s.machine with stack := st }) Jaune.Gas.mid
+  cases hc : (s.withMachine { s.machine with stack := st }).chargeGas Jaune.Gas.mid <;> rw [hc] at h
+  · exact ⟨_, _, rfl⟩
+  · exact h
+
+private theorem glue_jumpi {s : Jaune.Frame.State} {x y : Jaune.U256} {st : List Jaune.U256}
+    (hs : s.machine.stack = x :: y :: st) : match stepGlueJumpi s with
+    | .error e => GlueTo s st (.error e)
+    | .ok (z, t) => z = y ∧ GlueTo s st (.ok t) := by
+  unfold stepGlueJumpi Jaune.Frame.State.pop Jaune.Frame.State.liftMachineValue Jaune.Machine.pop
+  rw [hs]; dsimp only [Jaune.Frame.State.withMachine]
+  have h := glue_gas (s.withMachine { s.machine with stack := st }) Jaune.Gas.high
+  dsimp only [Jaune.Frame.State.withMachine] at h
+  split
+  · rename_i he; split at he <;> cases he; exact ⟨_, _, rfl⟩
+  · rename_i he; split at he <;> cases he
+    rename_i hc; rw [hc] at h; exact ⟨rfl, h⟩
+
+private theorem glue_iszero {ctx : Jaune.CallContext} {s : Jaune.Frame.State} {x : Jaune.U256}
+    {st : List Jaune.U256} (hs : s.machine.stack = x :: st) :
+    GlueTo s (x.eqCheck 0 :: st) (stepGlueIszero ctx s) := by
+  unfold stepGlueIszero Jaune.PlainOp.stepCore Jaune.PlainOp.family Jaune.Family.step
+  dsimp only [Jaune.Frame.State.liftMachine]
+  cases hm : (Jaune.WordRow.unary (Jaune.U256.eqCheck · 0) Jaune.Gas.veryLow).step
+      ctx.block.rules.opcodes ⟨0, ctx⟩ s.machine with
+  | error _ => exact ⟨_, _, rfl⟩
+  | ok m =>
+    obtain ⟨-, a, t, h1, -, h2, h3, -⟩ := Jaune.WordRow.step_ok hm
+    rw [hs] at h1; cases h1
+    exact ⟨h2, h3, rfl⟩
+
+private theorem glue_strip {h : Nat} {s t : Jaune.Frame.State} {st : List Jaune.U256}
+    {A : List Jaune.U256 → Jaune.Memory → Jaune.World → Prop}
+    (g : GlueTo (padHiddenStack h s) (st ++ List.replicate h 0) (.ok t))
+    (hA : A st s.machine.memory s.world) : OnStackMemWorld A (stripHiddenStack h t) := by
+  obtain ⟨h1, h2, h3⟩ := g
+  show A (t.machine.stack.take (t.machine.stack.length - h)) t.machine.memory t.world
+  rw [h1, h2, h3, List.length_append, List.length_replicate, Nat.add_sub_cancel, List.take_left]
+  exact hA
+
+private theorem GlueTo.trans {s t : Jaune.Frame.State} {st st' : List Jaune.U256}
+    {x : Except Jaune.Frame.Exit Jaune.Frame.State} (h : GlueTo s st (.ok t)) (h' : GlueTo t st' x) :
+    GlueTo s st' x := by
+  cases x with
+  | error _ => exact h'
+  | ok _ => exact ⟨h'.1, h'.2.1.trans h.2.1, h'.2.2.trans h.2.2⟩
+
+/-- `hoare_whileNz` for assertions on stack, memory and world, with no premises on the glue if `R` allows
+    every exceptional halt (`hR`). The condition leaves a word `x` on the stack below which `B` holds if
+    `x ≠ 0`, for the body, and `Q` if `x = 0`, at the exit. -/
+theorem hoare_whileNz_on {fns ctx rank hidden I B Q R c b} (hR : ∀ r s, R (.ok (.halted r s)))
+    (hCond : EvmHoare fns ctx rank hidden (OnStackMemWorld I)
+      (OnStackMemWorld fun st m w => ∃ x st', st = x :: st' ∧
+      (x ≠ 0 → B st' m w) ∧ (x = 0 → Q st' m w)) R c)
+    (hBody : EvmHoare fns ctx rank hidden (OnStackMemWorld B) (OnStackMemWorld I) R b) :
+    EvmHoare fns ctx rank hidden (OnStackMemWorld I) (OnStackMemWorld Q) R (.whileNz c b) := by
+  refine hoare_whileNz (fun s hs => ?_) hCond (fun s hs => ?_) hBody fun s hs => ?_
+  · have g := glue_jumpdest (padHiddenStack hidden s)
+    cases h : stepGlueJumpdest (padHiddenStack hidden s) <;> rw [h] at g
+    · obtain ⟨_, _, rfl⟩ := g; exact hR _ _
+    · exact glue_strip g hs
+  · obtain ⟨x, st, hst, hB, hQ⟩ := hs
+    have g1 := glue_iszero (ctx := ctx) (s := padHiddenStack hidden s) (x := x)
+      (st := st ++ List.replicate hidden 0)
+      (by show s.machine.stack ++ List.replicate hidden 0 = _; rw [hst]; rfl)
+    cases h1 : stepGlueIszero ctx (padHiddenStack hidden s) with
+    | error _ => rw [h1] at g1; obtain ⟨_, _, rfl⟩ := g1; exact hR _ _
+    | ok s1 =>
+      rw [h1] at g1
+      have g2 := glue_push2 s1 0
+      rw [g1.1] at g2
+      dsimp only
+      cases h2 : stepGluePush2 s1 0 with
+      | error _ => rw [h2] at g2; obtain ⟨_, _, rfl⟩ := g2; exact hR _ _
+      | ok s2 =>
+        rw [h2] at g2
+        have g3 := glue_jumpi g2.1
+        dsimp only
+        cases h3 : stepGlueJumpi s2 with
+        | error _ => rw [h3] at g3; obtain ⟨_, _, rfl⟩ := g3; exact hR _ _
+        | ok p =>
+          obtain ⟨z, s3⟩ := p
+          rw [h3] at g3
+          obtain ⟨rfl, g3⟩ := g3
+          have g := (g1.trans g2).trans g3
+          dsimp only
+          by_cases hx : x = 0
+          · subst hx
+            rw [ite_eq_right (by decide)]
+            have g4 := glue_jumpdest s3
+            rw [g3.1] at g4
+            cases h4 : stepGlueJumpdest s3 with
+            | error _ => rw [h4] at g4; obtain ⟨_, _, rfl⟩ := g4; exact hR _ _
+            | ok s4 => rw [h4] at g4; exact glue_strip (g.trans g4) (hQ rfl)
+          · rw [ite_eq_left (by simp [Jaune.U256.eqCheck, hx])]
+            exact glue_strip g (hB hx)
+  · have g1 := glue_push2 (padHiddenStack hidden s) 0
+    cases h1 : stepGluePush2 (padHiddenStack hidden s) 0 with
+    | error _ => rw [h1] at g1; obtain ⟨_, _, rfl⟩ := g1; exact hR _ _
+    | ok s1 =>
+      rw [h1] at g1
+      have g2 := glue_jump g1.1
+      dsimp only
+      cases h2 : stepGlueJump s1 with
+      | error _ => rw [h2] at g2; obtain ⟨_, _, rfl⟩ := g2; exact hR _ _
+      | ok s2 => rw [h2] at g2; exact glue_strip (g1.trans g2) hs
+
+/-- `hoare_callFn` for assertions on stack, memory and world, with no premises on the glue if `R` allows
+    every exceptional halt (`hR`). The callee starts from an empty stack and
+    the caller's memory and world. What it proves of them at its end holds for the caller, with the
+    caller's own stack. -/
+theorem hoare_callFn_on {fns ctx rank hidden P Q R idx fn} (hR : ∀ r s, R (.ok (.halted r s)))
+    (hRank : idx < rank) (hFn : fns[idx]? = some fn)
+    (hBody : ∀ s, P s → EvmHoare fns ctx idx (hidden + 1 + s.machine.stack.length)
+      (OnStackMemWorld fun st m w => st = [] ∧ m = s.machine.memory ∧ w = s.world)
+      (OnStackMemWorld fun _ m w => Q s.machine.stack m w) R fn.body) :
+    EvmHoare fns ctx rank hidden P (OnStackMemWorld Q) R (.callFn idx) := by
+  refine hoare_callFn hRank hFn (fun s hs => ?_) hBody fun s sRet _ hK => ?_
+  · have g1 := glue_push2 (padHiddenStack hidden s) 0
+    cases h1 : stepGluePush2 (padHiddenStack hidden s) 0 with
+    | error _ => rw [h1] at g1; obtain ⟨_, _, rfl⟩ := g1; exact hR _ _
+    | ok s1 =>
+      rw [h1] at g1
+      have g2 := glue_push2 s1 0
+      dsimp only
+      cases h2 : stepGluePush2 s1 0 with
+      | error _ => rw [h2] at g2; obtain ⟨_, _, rfl⟩ := g2; exact hR _ _
+      | ok s2 =>
+        rw [h2] at g2
+        have g3 := glue_jump g2.1
+        dsimp only
+        cases h3 : stepGlueJump s2 with
+        | error _ => rw [h3] at g3; obtain ⟨_, _, rfl⟩ := g3; exact hR _ _
+        | ok s3 =>
+          rw [h3] at g3
+          have g4 := glue_jumpdest s3
+          dsimp only
+          cases h4 : stepGlueJumpdest s3 with
+          | error _ => rw [h4] at g4; obtain ⟨_, _, rfl⟩ := g4; exact hR _ _
+          | ok s4 =>
+            rw [h4] at g4
+            have g := ((g1.trans g2).trans g3).trans g4
+            exact ⟨rfl, g.2⟩
+  · obtain ⟨x, st, hst⟩ : ∃ x st,
+        (padHiddenStack (hidden + 1 + s.machine.stack.length) sRet).machine.stack = x :: st :=
+      List.exists_cons_of_length_pos (by simp [padHiddenStack, setStateStack]; omega)
+    have g1 := glue_jump hst
+    cases h1 : stepGlueJump (padHiddenStack (hidden + 1 + s.machine.stack.length) sRet) with
+    | error _ => rw [h1] at g1; obtain ⟨_, _, rfl⟩ := g1; exact hR _ _
+    | ok s1 =>
+      rw [h1] at g1
+      have g2 := glue_jumpdest s1
+      dsimp only
+      cases h2 : stepGlueJumpdest s1 with
+      | error _ => rw [h2] at g2; obtain ⟨_, _, rfl⟩ := g2; exact hR _ _
+      | ok s2 =>
+        rw [h2] at g2
+        have g := g1.trans g2
+        show Q s.machine.stack s2.machine.memory s2.world
+        rw [g.2.1, g.2.2]; exact hK
+
+/-- One instruction that acts on the machine alone (`hn`), by `step`, for assertions on stack, memory and
+    world. `h` is about a step that succeeds, with the `hidden` items still on the stack; `R` must allow
+    every exceptional halt (`hR`). -/
+theorem hoare_machine_on {fns : Array EvmFn} {ctx : Jaune.CallContext} {rank hidden : Nat} {R}
+    {p : PrimOp} {n : Jaune.NextOp} {A B : List Jaune.U256 → Jaune.Memory → Jaune.World → Prop}
+    {step : Jaune.Machine → Except (Jaune.ExceptionalHalt × Jaune.Machine) Jaune.Machine}
+    (hR : ∀ r s, R (.ok (.halted r s))) (hp : primOpToNextOp p = some n)
+    (hn : ∀ t : Jaune.Frame.State, runNextOpJaune ctx t n = match t.liftMachine step with
+      | .error e => .halt (.ok (.halted e.1 e.2)) | .ok t' => .cont t')
+    (h : ∀ st (m m' : Jaune.Machine) w, A st m.memory w → m.stack = st ++ List.replicate hidden 0 →
+      step m = .ok m' →
+      ∃ st', m'.stack = st' ++ List.replicate hidden 0 ∧ B st' m'.memory w) :
+    EvmHoare fns ctx rank hidden (OnStackMemWorld A) (OnStackMemWorld B) R (.prim p) := by
+  intro s hs
+  unfold evalStmt evalPrimOp
+  simp only [hp, hn, Jaune.Frame.State.liftMachine]
+  cases hm : step (padHiddenStack hidden s).machine with
+  | error e => exact hR _ _
+  | ok m =>
+    obtain ⟨st, h1, h2⟩ := h s.machine.stack (padHiddenStack hidden s).machine m s.world hs rfl hm
+    show B (m.stack.take (m.stack.length - hidden)) m.memory s.world
+    rw [h1, List.length_append, List.length_replicate, Nat.add_sub_cancel, List.take_left]
+    exact h2
+
+/-- Unfolds a `.plain` instruction whose family is known by `hf` to its row's step. -/
+local macro "plain_family " hf:term : tactic => `(tactic| (
+  simp only [runNextOpJaune, Jaune.NextOp.step, Jaune.PlainOp.step, Jaune.PlainOp.stepCore, $hf:term,
+    Jaune.Family.step, Jaune.Step.ofHalt]
+  cases Jaune.Frame.State.liftMachine _ _ <;> rfl))
+
+/-- A `.plain` instruction of the word family acts on the machine alone, by its row's `step`: the premise
+    `hn` of `hoare_machine_on`. -/
+theorem runNextOpJaune_word {ctx : Jaune.CallContext} {po : Jaune.PlainOp} {row : Jaune.WordRow}
+    (hf : po.family = .word row) (t : Jaune.Frame.State) : runNextOpJaune ctx t (.plain po) =
+      match t.liftMachine (row.step ctx.block.rules.opcodes ⟨0, ctx⟩) with
+      | .error e => .halt (.ok (.halted e.1 e.2)) | .ok t' => .cont t' := by
+  plain_family hf
+
+/-- The same for the shuffle family, `DUP` and `SWAP`. -/
+theorem runNextOpJaune_shuffle {ctx : Jaune.CallContext} {po : Jaune.PlainOp} {row : Jaune.ShuffleRow}
+    (hf : po.family = .shuffle row) (t : Jaune.Frame.State) : runNextOpJaune ctx t (.plain po) =
+      match t.liftMachine (row.step ctx.block.rules.opcodes) with
+      | .error e => .halt (.ok (.halted e.1 e.2)) | .ok t' => .cont t' := by
+  plain_family hf
+
+/-- The same for the memory family, such as `MLOAD` and `MSTORE`. -/
+theorem runNextOpJaune_memory {ctx : Jaune.CallContext} {po : Jaune.PlainOp} {row : Jaune.MemoryRow}
+    (hf : po.family = .memory row) (t : Jaune.Frame.State) : runNextOpJaune ctx t (.plain po) =
+      match t.liftMachine (row.step ctx.block.rules.opcodes ctx) with
+      | .error e => .halt (.ok (.halted e.1 e.2)) | .ok t' => .cont t' := by
+  plain_family hf
+
+/-- `PUSH`: the word goes on the stack, memory and world stay. `R` must allow every exceptional halt
+    (`hR`). -/
+theorem hoare_push_on {fns : Array EvmFn} {ctx : Jaune.CallContext} {rank hidden : Nat} {R}
+    {p : PrimOp} {bs : List UInt8} {hl} {A B : List Jaune.U256 → Jaune.Memory → Jaune.World → Prop}
+    (hR : ∀ r s, R (.ok (.halted r s))) (hp : primOpToNextOp p = some (.push bs hl))
+    (h : ∀ st m w, A st m w → B (Jaune.Bytes.toU256 bs :: st) m w) :
+    EvmHoare fns ctx rank hidden (OnStackMemWorld A) (OnStackMemWorld B) R (.prim p) := by
+  refine hoare_machine_on (step := (Jaune.NextOp.pushRow bs).step ctx.block.rules.opcodes ⟨0, ctx⟩) hR hp
+    (fun t => ?_) fun st m m' w hA hs hm => ?_
+  · simp only [runNextOpJaune, Jaune.NextOp.step, Jaune.Family.step, Jaune.Step.ofHalt]
+    cases Jaune.Frame.State.liftMachine _ t <;> rfl
+  · obtain ⟨-, a, r, h1, -, h2, h3, -⟩ := Jaune.WordRow.step_ok hm
+    rw [hs] at h1; cases h1
+    exact ⟨_ :: st, h2, by rw [h3]; exact h _ _ _ hA⟩
 
 /-- **Bridge Theorem (`hoare_to_jaune_run`):**
     Lifts ANY `EvmHoare` specification proved on `prog.main` directly to **real compiled bytecode
@@ -1138,6 +1584,14 @@ def IsRevertOrHalt : Except Jaune.Fault Jaune.Frame.Exit → Prop
   | .ok (.reverted _ _) => True
   | .ok (.halted _ _)   => True
   | _                   => False
+
+/-- Exact predicate asserting an exceptional halt of the EVM, such as out of gas. It excludes `STOP` and
+    `RETURN` (`.finished`), `REVERT` (`.reverted`), and every `Jaune.Fault`. For the part of a program
+    that runs before its end: as the `R` of `hoare_to_jaune_run` it fails `hQ_stop` unless `Q` is never
+    met, since a `main` that falls through ends in `.finished`. -/
+def IsExceptionalHalt : Except Jaune.Fault Jaune.Frame.Exit → Prop
+  | .ok (.halted _ _) => True
+  | _ => False
 
 theorem IsRevertOrHalt.of_obsEq {e₁ e₂} (h : ExitObsEq e₁ e₂) (h2 : IsRevertOrHalt e₂) :
     IsRevertOrHalt e₁ := by
@@ -2129,6 +2583,87 @@ example (fns : Array EvmFn) (ctx : Jaune.CallContext) (rank hidden : Nat) :
   evm_vcgen
   intro s _
   repeat' first | trivial | split
+
+section LoopAndCallExamples
+variable (fns : Array EvmFn) (ctx : Jaune.CallContext) (rank hidden : Nat) (mem : Jaune.Memory)
+  (w : Jaune.World)
+
+-- `while (x != 0) x := x - 1`: DUP1 is the condition, and PUSH1 1, SWAP1, SUB the body.
+private def countdown : EvmStmt :=
+  .whileNz (.prim (.coreOp 0x80))
+    (.seq (.prim (.pushBytes [1])) (.seq (.prim (.coreOp 0x90)) (.prim (.coreOp 0x03))))
+
+-- Stores 7 at 0: PUSH1 7, PUSH0, MSTORE.
+private def store7 : EvmFn :=
+  ⟨"store7", .seq (.prim (.pushBytes [7])) (.seq (.prim (.coreOp 0x5f)) (.prim (.coreOp 0x52)))⟩
+
+-- The stack and the first word of memory after `stmt`, from the stack `st` and empty memory, with `store7`
+-- at index 0; `none` if it halts.
+private def runFrom (st : List Jaune.U256) (stmt : EvmStmt) : Option (List Jaune.U256 × Nat) :=
+  let s : Jaune.Frame.State :=
+    { machine := { stack := st, memory := .empty, gasLeft := 1000, returnData := [],
+                   stateGas := { left := 0, baseline := 0, spilled := 0, committedSpill := 0 } }
+      world := { state := .empty, transientStorage := .empty }
+      substate := { logs := [], refund := 0, selfDestructs := .emptyWithCapacity,
+                    accessedAddresses := .emptyWithCapacity, accessedStorageKeys := .emptyWithCapacity,
+                    touchedAccounts := .emptyWithCapacity }
+      trail := { createdAccounts := .emptyWithCapacity } }
+  match evalStmt #[store7] default 1 stmt 0 s with
+  | .cont s' => some (s'.machine.stack, bytesToNatBE (s'.machine.memory.data.toList.take 32))
+  | .halt _ => none
+
+-- The triples below say what holds if the code falls through. These runs do fall through.
+#guard runFrom [2] countdown == some ([0], 0)
+#guard runFrom [5, 6] (.callFn 0) == some ([5, 6], 7)
+
+-- If the countdown falls through, exactly 0 is on the stack. It can halt only exceptionally.
+example (x : Jaune.U256) : EvmHoare fns ctx rank hidden
+    (OnStackMemWorld fun st m v => st = [x] ∧ m = mem ∧ v = w)
+    (OnStackMemWorld fun st m v => st = [0] ∧ m = mem ∧ v = w)
+    IsExceptionalHalt countdown := by
+  have hR : ∀ r s, IsExceptionalHalt (.ok (.halted r s)) := fun _ _ => trivial
+  refine hoare_weaken (P := OnStackMemWorld fun st m v => ∃ y, st = [y] ∧ m = mem ∧ v = w)
+    (fun s h => ⟨x, h⟩) (fun _ h => h) (fun _ h => h)
+    (hoare_whileNz_on (B := fun st m v => ∃ y, st = [y] ∧ m = mem ∧ v = w) hR ?_ ?_)
+  · refine hoare_machine_on hR rfl (runNextOpJaune_shuffle rfl) fun st m m' v h hs hm => ?_
+    obtain ⟨y, rfl, h⟩ := h
+    obtain ⟨-, -, _, _, h1, h2, -, rfl⟩ := Jaune.ShuffleRow.step_ok hm
+    cases h1; rw [hs] at h2; cases h2
+    exact ⟨[y, y], rfl, y, [y], rfl, fun _ => ⟨y, rfl, h⟩, by rintro rfl; exact ⟨rfl, h⟩⟩
+  · refine hoare_seq (M := OnStackMemWorld fun st m v => ∃ y, st = [1, y] ∧ m = mem ∧ v = w) ?_
+      (hoare_seq (M := OnStackMemWorld fun st m v => ∃ y, st = [y, 1] ∧ m = mem ∧ v = w) ?_ ?_)
+    · exact hoare_push_on hR rfl fun _ _ _ ⟨y, h1, h⟩ => ⟨y, h1 ▸ rfl, h⟩
+    · refine hoare_machine_on hR rfl (runNextOpJaune_shuffle rfl) fun st m m' v h hs hm => ?_
+      obtain ⟨y, rfl, h⟩ := h
+      obtain ⟨-, -, _, _, h1, h2, -, rfl⟩ := Jaune.ShuffleRow.step_ok hm
+      cases h1; rw [hs] at h2; cases h2
+      exact ⟨[y, 1], rfl, y, rfl, h⟩
+    · refine hoare_machine_on hR rfl (runNextOpJaune_word rfl) fun st m m' v h hs hm => ?_
+      obtain ⟨y, rfl, h⟩ := h
+      obtain ⟨-, ⟨a, b⟩, r, h1, -, h2, h3, -⟩ := Jaune.WordRow.step_ok hm
+      rw [hs] at h1; injection h1 with e1 h1; injection h1 with e2 h1; subst e1 e2 h1
+      exact ⟨[y - 1], h2, y - 1, rfl, h3 ▸ h⟩
+
+-- If a call of `store7` falls through, the caller finds the word in memory and its own stack as it was.
+example (idx : Nat) (st0 : List Jaune.U256) (hRank : idx < rank) (hFn : fns[idx]? = some store7) :
+    EvmHoare fns ctx rank hidden (OnStackMemWorld fun st m v => st = st0 ∧ m = mem ∧ v = w)
+      (OnStackMemWorld fun st m v => st = st0 ∧ m = mem.write 0 (Jaune.U256.toBytes 7) ∧ v = w)
+      IsExceptionalHalt (.callFn idx) := by
+  have hR : ∀ r s, IsExceptionalHalt (.ok (.halted r s)) := fun _ _ => trivial
+  refine hoare_callFn_on hR hRank hFn fun s hs => ?_
+  obtain ⟨h1, h2, h3⟩ := hs
+  rw [h1, h2, h3]
+  refine hoare_seq (M := OnStackMemWorld fun st m v => st = [7] ∧ m = mem ∧ v = w) ?_
+    (hoare_seq (M := OnStackMemWorld fun st m v => st = [0, 7] ∧ m = mem ∧ v = w) ?_ ?_)
+  · exact hoare_push_on hR rfl fun _ _ _ ⟨h1, h⟩ => ⟨h1 ▸ rfl, h⟩
+  · exact hoare_push_on hR rfl fun _ _ _ ⟨h1, h⟩ => ⟨h1 ▸ rfl, h⟩
+  · refine hoare_machine_on hR rfl (runNextOpJaune_memory rfl) fun st m m' v h hs hm => ?_
+    obtain ⟨rfl, rfl, rfl⟩ := h
+    obtain ⟨-, ⟨a, b⟩, r, pushed, h1, -, h2, h3, -⟩ := Jaune.MemoryRow.step_ok hm
+    rw [hs] at h1; injection h1 with e1 h1; injection h1 with e2 h1; subst e1 e2 h1
+    obtain ⟨hw, rfl⟩ := Prod.mk.inj (Option.some.inj h2)
+    exact ⟨[], h3, rfl, hw.symm, rfl⟩
+end LoopAndCallExamples
 
 /-- `evm_frame`: automatically discharge `EvmWorldPure`, `EvmStoragePure`, `EvmTStoragePure`,
     `EvmProjPure`, or lifted `Jaune.Frame.run` world-preservation goals over arbitrarily nested
