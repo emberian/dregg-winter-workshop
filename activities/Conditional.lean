@@ -252,7 +252,7 @@ def name : Next → String
   | .priorReceipt => "prior-receipt"
 
 /-- Only digests and public counters cross the pure decision boundary. -/
-def command (args : List String) : Option String := do
+def parseArgs (args : List String) : Option (Offer × View × Option Choice × Option Answer) := do
   let id :: req :: tick :: cap :: cutoff :: expiry :: chain :: wall :: credit :: paid :: mark :: tail := args
     | none
   let m : Offer := ⟨id, req, ← tick.toNat?, ← cap.toNat?, ← cutoff.toNat?, ← expiry.toNat?⟩
@@ -266,11 +266,10 @@ def command (args : List String) : Option String := do
     | [g, q, seq, observed, result] => do
       some (some (Answer.mk g q (← seq.toNat?) (← observed.toNat?) result))
     | _ => none
+  return (m, v, saved, cert)
+
+def command (args : List String) : Option String := do
+  let (m, v, saved, cert) ← parseArgs args
   return name (next m v saved cert)
 
 end Conditional
-
-def main (args : List String) : IO UInt32 := do
-  match Conditional.command args with
-  | some decision => IO.println decision; return 0
-  | none => return 2

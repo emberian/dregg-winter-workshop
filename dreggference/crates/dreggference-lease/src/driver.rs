@@ -112,6 +112,33 @@ impl Paths {
     fn recover(&self) -> Result<Output> {
         self.recover_from(&self.custody)
     }
+    fn local(&self, operation: &str) -> Result<Value> {
+        success(
+            &Command::new(env::current_exe()?)
+                .env_clear()
+                .arg(operation)
+                .arg(&self.operator)
+                .arg(&self.custody)
+                .output()?,
+        )
+    }
+    fn statement(&self, bank: &Bank, order: &Order, hash: &Word) -> Result<Value> {
+        let public = self.dir.join("public");
+        success(
+            &Command::new(env::current_exe()?)
+                .env_clear()
+                .current_dir(public)
+                .args([
+                    "statement",
+                    ".",
+                    &eth::encode(&order.channel),
+                    &eth::encode(hash),
+                    &self.tick.to_string(),
+                    &bank.price.to_string(),
+                ])
+                .output()?,
+        )
+    }
     fn recover_from(&self, custody: &Path) -> Result<Output> {
         Ok(Command::new(env::current_exe()?)
             .arg("recover")
@@ -362,6 +389,71 @@ fn conditional(
     );
     eth::atomic_write(&answer_path, &answer)?;
     println!("changed verifier policy and damaged archive refused before release");
+    let pending = p.local("inspect")?;
+    let form = &pending["bushel"]["form"];
+    ensure!(
+        pending["choice"] == "fulfilled"
+            && pending["bushel"]["phase"] == "suspended"
+            && pending["bushel"]["spent"] == 0
+            && pending["paid_ticks"] == 0
+    );
+    ensure!(p.local("advance")?["recorded"] == true);
+    let parked = p.local("inspect")?;
+    ensure!(
+        parked["bushel"]["phase"] == "parked"
+            && parked["bushel"]["form"] == *form
+            && parked["bushel"]["spent"] == 0
+            && parked["bushel"]["checkpoint"] != pending["bushel"]["checkpoint"]
+            && parked["paid_ticks"] == 0
+    );
+    // Remove the disposable checker secret. All later processes receive
+    // only the authenticated head and the evidence it selected.
+    fs::remove_file(p.lease().join("bushel-head/checker.seed"))?;
+    ensure!(p.local("advance")?["recorded"] == true);
+    let booked = p.local("inspect")?;
+    let account = &booked["bushel"];
+    ensure!(
+        account["phase"] == "charged"
+            && account["form"] == *form
+            && account["spent"] == p.tick
+            && account["receipt_digest"] == parked["bushel"]["receipt_digest"]
+            && account["result"] == parked["bushel"]["result"]
+            && account["checkpoint"] != parked["bushel"]["checkpoint"]
+            && booked["paid_ticks"] == 0
+            && booked["worker_credit"] == p.tick - 1
+            && chain.count(order.signer)? == 0
+            && !p.custody.join("released.json").try_exists()?
+    );
+    println!(
+        "form {}: suspended → parked → charged {} units before release, paid 0",
+        form, p.tick
+    );
+    let public = p.dir.join("public");
+    directory(&public)?;
+    fs::copy(
+        p.operator.join("native-deployment.json"),
+        public.join("native-deployment.json"),
+    )?;
+    // Save the checked Bushel result before the external transfer exists.
+    // Only the trust channel supplies the head to the returning holder.
+    let archive = p.dir.join("detached");
+    let trust = p.dir.join("trusted");
+    directory(&trust)?;
+    let bushel =
+        fs::canonicalize(env::var_os("DWW_PERSONAL_CHARGE").context("missing Bushel host")?)?;
+    let head = p.lease().join("bushel-head");
+    let pin_bytes = fs::copy(head.join("head.json"), trust.join("head.json"))?;
+    let exported = Command::new(&bushel)
+        .env_clear()
+        .arg("export")
+        .arg(p.custody.join("bushel"))
+        .arg(&head)
+        .arg(&archive)
+        .output()?;
+    ensure!(success(&exported)? == *account);
+    let retained = fs::read_dir(&archive)?.try_fold(pin_bytes, |size, item| -> Result<u64> {
+        Ok(size + item?.metadata()?.len())
+    })?;
     // Race two cold processes at the first release, when no tx exists.
     let hash = std::thread::scope(|scope| -> Result<Word> {
         let other = scope.spawn(|| p.accepted());
@@ -374,6 +466,17 @@ fn conditional(
     })?;
     println!("two concurrent cold collectors returned the same receipt");
     order.check_paid(chain, bank, &hash, p.tick)?;
+    let paid = p.statement(bank, order, &hash)?;
+    let earned = account["spent"].as_u64().context("missing debit")?
+        * account["price_wei"].as_u64().context("missing quote")?;
+    ensure!(
+        paid["wei"] == earned
+            && paid["tick"] == p.tick
+            && paid["refunded"] == false
+            && paid["refundable_wei"] != 0
+    );
+    let now_paid = p.local("inspect")?;
+    ensure!(now_paid["bushel"] == *account && now_paid["paid_ticks"] == p.tick);
     ensure!(p.accepted()? == hash && chain.count(order.signer)? == 1);
     order.refund(chain, bank)?;
     // A historical read is valid even after the original release window.
@@ -383,6 +486,37 @@ fn conditional(
     )?;
     bank.rpc("evm_mine", serde_json::json!([]))?;
     ensure!(p.accepted()? == hash && chain.count(order.signer)? == 1);
+    let final_state = p.local("inspect")?;
+    ensure!(final_state["bushel"] == *account && final_state["refunded"] == true);
+    let refunded = p.statement(bank, order, &hash)?;
+    ensure!(
+        refunded["hash"] == paid["hash"]
+            && refunded["block_hash"] == paid["block_hash"]
+            && refunded["refunded_wei"] == paid["refundable_wei"]
+            && refunded["refundable_wei"] == 0
+    );
+    println!(
+        "reader verified {} wei paid and {} wei refunded, unchanged Bushel checkpoint",
+        earned, refunded["refunded_wei"]
+    );
+    // Retire the disposable buyer, worker and deputy. The reader has no
+    // signing material, no model, no raw R1 archive and no operator journal.
+    for old in [&p.custody, &p.operator, &p.dir.join("alternate")] {
+        fs::remove_dir_all(old)?;
+    }
+    let recovered = success(
+        &Command::new(env::current_exe()?)
+            .env_clear()
+            .current_dir(&public)
+            .args(["reconcile", "."])
+            .arg(&archive)
+            .arg(&trust)
+            .arg(&bushel)
+            .arg(eth::encode(&hash))
+            .output()?,
+    )?;
+    ensure!(recovered["bushel"] == *account && recovered["payment"] == refunded);
+    println!("returning holder: {retained} B Bushel evidence including {pin_bytes} B independent head, exact payment recovered without private journals");
     println!("native R1 query {} paid {} ticks once, {bytes} B evidence; exact receipt after capture loss and refund",24*p.tick,p.tick);
     Ok(())
 }
@@ -521,7 +655,7 @@ pub fn run(args: &[String]) -> Result<()> {
         let dir = tmp.path().canonicalize()?;
         let chain = Chain::new()?;
         let operator = dir.join("operator");
-        let order = chain.deploy(&operator, &code, &kernel)?;
+        let mut order = chain.deploy(&operator, &code, &kernel)?;
         let bank = Bank::open(&operator)?;
         let custody = dir.join("deputy");
         directory(&custody)?;
@@ -542,6 +676,17 @@ pub fn run(args: &[String]) -> Result<()> {
         let observer = rand::random();
         stream::session(&p, &order, &bank, case, &observer)
             .with_context(|| format!("R1 {case:?} stream"))?;
+        if case == Case::Full {
+            // Make the original payer and PayWord material unavailable
+            // even to the test driver before starting the first collector.
+            order.payer_key.fill(0);
+            order.opening.fill(0);
+            order.opening.clear();
+            let outbox = p.dir.join("outbox");
+            if outbox.try_exists()? {
+                fs::remove_dir_all(outbox)?;
+            }
+        }
         if case.conditional() {
             conditional(&p, &order, &chain, &bank, case, &observer)
         } else {

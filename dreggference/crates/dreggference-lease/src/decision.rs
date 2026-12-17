@@ -26,6 +26,9 @@ pub struct Checked {
 
 #[derive(Debug, PartialEq)]
 pub enum Next {
+    Ack,
+    Park,
+    Charge,
     Wait,
     Refuse,
     Commit(Choice),
@@ -36,14 +39,7 @@ pub enum Next {
     PriorReceipt,
 }
 
-pub fn evaluate(
-    m: &Mandate,
-    lease: &Lease,
-    clock: (u64, u64),
-    credit: u64,
-    saved: Option<Choice>,
-    cert: Option<&Checked>,
-) -> Result<Next> {
+pub(crate) fn invoke(args: &[String]) -> Result<String> {
     let path = env::var_os("DWW_LEASE_DECISION")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(concat!(env!("OUT_DIR"), "/decision")));
@@ -53,8 +49,28 @@ pub fn evaluate(
         hex::encode(Sha256::digest(fs::read(&path)?)) == env!("DECISION_DIGEST"),
         "different Lean decision executable"
     );
-    let mut cmd = Command::new(path);
-    cmd.env_clear().args([
+    let reply = Command::new(&path).env_clear().args(args).output()?;
+    ensure!(reply.status.success(), "Lean rejected decision input");
+    let output = String::from_utf8(reply.stdout)?;
+    let line = output
+        .strip_suffix('\n')
+        .ok_or_else(|| anyhow::anyhow!("incomplete Lean verdict"))?;
+    ensure!(!line.contains(['\r', '\n']), "unexpected Lean output");
+    Ok(line.to_owned())
+}
+
+pub fn evaluate(
+    m: &Mandate,
+    lease: &Lease,
+    clock: (u64, u64),
+    credit: u64,
+    saved: Option<Choice>,
+    cert: Option<&Checked>,
+    binding: &[String; 9],
+) -> Result<Next> {
+    let mut args = vec!["charged".to_owned()];
+    args.extend_from_slice(binding);
+    args.extend([
         hex::encode(m.id()),
         hex::encode(m.request),
         m.tick.to_string(),
@@ -76,7 +92,7 @@ pub fn evaluate(
         },
     ]);
     if let Some(c) = cert {
-        cmd.args([
+        args.extend([
             hex::encode(c.grant),
             hex::encode(c.request),
             c.seq.to_string(),
@@ -84,20 +100,21 @@ pub fn evaluate(
             hex::encode(c.result),
         ]);
     }
-    let reply = cmd.output()?;
-    ensure!(reply.status.success(), "Lean rejected decision input");
-    Ok(match reply.stdout.as_slice() {
-        b"refuse\n" => Next::Refuse,
-        b"wait\n" => Next::Wait,
-        b"release\n" => Next::Commit(Choice::Fulfilled(
+    Ok(match invoke(&args)?.as_str() {
+        "ack" => Next::Ack,
+        "park" => Next::Park,
+        "charge" => Next::Charge,
+        "refuse" => Next::Refuse,
+        "wait" => Next::Wait,
+        "release" => Next::Commit(Choice::Fulfilled(
             cert.ok_or_else(|| anyhow::anyhow!("no answer"))?.result,
         )),
-        b"lapse\n" => Next::Commit(Choice::Lapsed),
-        b"deliver\n" => Next::Deliver,
-        b"collect\n" => Next::Collect,
-        b"receipt\n" => Next::Receipt,
-        b"prior\n" => Next::Prior,
-        b"prior-receipt\n" => Next::PriorReceipt,
+        "lapse" => Next::Commit(Choice::Lapsed),
+        "deliver" => Next::Deliver,
+        "collect" => Next::Collect,
+        "receipt" => Next::Receipt,
+        "prior" => Next::Prior,
+        "prior-receipt" => Next::PriorReceipt,
         _ => bail!("unexpected decision"),
     })
 }

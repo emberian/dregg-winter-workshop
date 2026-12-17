@@ -216,6 +216,14 @@ pub(super) fn session(p: &Paths, o: &Order, bank: &Bank, case: Case, obs: &Word)
                 now()?,
             )?;
             ensure!(authority::load(&p.custody, &worker_dir, bank, &lease, &o.channel)? == grant);
+            let personal = std::env::var_os("DWW_PERSONAL_CHARGE")
+                .context("set DWW_PERSONAL_CHARGE to the native Bushel companion")?;
+            dreggference_lease::suspend(
+                &p.operator,
+                &p.custody,
+                &crate::capture::Request::parse(&auth.request)?,
+                Path::new(&personal),
+            )?;
             assert_not_sent(&user)?;
             if matches!(case, Case::NoAck | Case::WrongAck) {
                 if case == Case::WrongAck {
