@@ -1,60 +1,27 @@
-/* Proofs › Gallery: verify-here cards beside one turn log, then the recorded runs. */
+/* Proofs › Gallery: the checks that run here over one turn log, then the recorded measurements. */
 #proofs-view {
-  .pf {display:grid;gap:18px}
-  .bn-head {margin-bottom:0}
-  .pf-plates {grid-template-columns:repeat(4,minmax(0,1fr))}
-  .pf-group {display:grid;gap:10px}
-  .pf-group>h2 {display:flex;align-items:baseline;gap:6px 14px;flex-wrap:wrap;font-size:19px;padding-top:6px}
-  .pf-group>h2 small {font-size:13px;font-weight:400;letter-spacing:0;color:var(--muted)}
-  .pf-here {display:grid;grid-template-columns:minmax(0,1fr) minmax(300px,360px);gap:16px;align-items:start}
-  .pf-cards {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;align-items:stretch}
-  .pf-recorded {grid-template-columns:repeat(3,minmax(0,1fr))}
-  .pf-log {position:sticky;top:12px}
-  .pf-log .bn-log {--bn-log-height:min(640px,calc(100vh - 160px));min-height:120px;align-content:start}
+  .pf {display:grid;gap:22px}
+  .pf-group {display:grid;gap:12px}
+  .pf-group>:is(h1,h2) {display:flex;align-items:center;gap:6px 12px;flex-wrap:wrap}
+  .pf-group>h2 {font-size:19px}
+  .pf-none {font-size:13.5px;color:var(--muted)}
+  .pf-cards {display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,340px),1fr));gap:16px;align-items:stretch}
 
   .pf-card {
-    display:flex;flex-direction:column;gap:10px;min-width:0;padding:13px 16px 0;
+    display:flex;flex-direction:column;gap:9px;min-width:0;padding:14px 16px 15px;
     background:var(--enamel);border:1px solid var(--control-border);border-radius:10px;box-shadow:var(--rim);
   }
   .pf-card>header {display:flex;align-items:start;justify-content:space-between;gap:8px}
-  .pf-card>header h3 {font:600 11px/1.35 var(--sans);letter-spacing:.07em;text-transform:uppercase;color:var(--engrave);padding-top:3px}
-  .pf-statement {font-size:15px;line-height:1.5;color:var(--ink);letter-spacing:-.006em}
-  .pf-statement code {font-size:13px}
-  .pf-lean {display:flex;align-items:baseline;gap:8px;font-size:12.5px;min-width:0}
-  .pf-lean span {font:600 10px/1 var(--sans);letter-spacing:.08em;text-transform:uppercase;color:var(--positive);flex:none}
+  .pf-card>header h3 {font-size:16px;line-height:1.3;letter-spacing:-.02em}
+  .pf-card>p {font-size:13.5px;line-height:1.5;color:var(--muted)}
   .pf-lean code {color:var(--ink);background:var(--selected);border-radius:4px;padding:2px 6px;overflow-wrap:anywhere}
-  .pf-card .bn-facts {margin-top:auto;padding-top:4px}
-  .pf-card>.bn-row {gap:8px}
-  .pf-verdict {font-size:12.5px;color:var(--muted);min-height:19px}
-  .pf-verdict:empty::before {content:attr(data-empty)}
-  .pf-verdict[data-kind=ok] {color:var(--positive);font-weight:580}
-  .pf-verdict[data-kind=refused] {color:var(--negative);font-weight:580}
-  .pf-gap {
-    display:grid;gap:2px;padding:8px 11px;border-radius:6px;font-size:12.5px;line-height:1.45;color:var(--muted);
-    background:var(--soft);box-shadow:inset 3px 0 var(--tangerine);
-  }
-  .pf-gap b {font:600 10px/1.4 var(--sans);letter-spacing:.08em;text-transform:uppercase;color:var(--tangerine)}
-  .pf-card>footer {
-    display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:4px 14px;
-    margin:0 -16px;padding:9px 16px;border-top:1px solid var(--rule);font-size:12px;color:var(--muted);
-  }
-  .pf-card>footer a {font-weight:560;white-space:nowrap}
-  .pf-source {font-size:11px;color:var(--muted);flex:1 1 220px;min-width:0}
-  .pf-card[data-status=unmeasured] .pf-statement {color:var(--ink)}
+  .pf-card .bn-facts {padding-top:2px}
+  .pf-card>.bn-row {gap:8px;margin-top:auto;padding-top:2px}
+  .pf-link {font-size:13px;font-weight:560;margin-top:auto}
+  .pf-card>.bn-row+.pf-link {margin-top:0}
 
-  @media(max-width:1240px) {
-    .pf-recorded {grid-template-columns:repeat(2,minmax(0,1fr))}
-  }
-  @media(max-width:1080px) {
-    .pf-here {grid-template-columns:minmax(0,1fr)}
-    .pf-log {position:static}
-    .pf-log .bn-log {--bn-log-height:320px}
-  }
   @media(max-width:760px) {
-    .pf-cards,.pf-recorded {grid-template-columns:minmax(0,1fr)}
-    .pf-plates {grid-template-columns:repeat(2,minmax(0,1fr))}
     .pf-card {padding-inline:12px}
-    .pf-card>footer {margin-inline:-12px;padding-inline:12px}
     .pf-card>.bn-row .bn-key {flex:1 1 auto}
   }
 }
