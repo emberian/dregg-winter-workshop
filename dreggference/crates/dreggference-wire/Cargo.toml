@@ -18,6 +18,8 @@ qsag-cred = { workspace = true, optional = true }
 dsig-solana-wire = { path = "../../../dsig-v2/crates/dsig-solana-wire", default-features = false, features = ["std"], optional = true }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"], optional = true }
 zeroize = { workspace = true, optional = true }
+pqtlsn-wire = { workspace = true }
+pqtlsn-sol-wire = { workspace = true }
 
 [dev-dependencies]
 blake3 = { workspace = true }

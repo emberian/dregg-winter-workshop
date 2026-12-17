@@ -25,6 +25,7 @@ dsig-solana-wire = { path = "../../../dsig-v2/crates/dsig-solana-wire", default-
 panzk-passkey = { workspace = true }
 panzk-zktls = { workspace = true }
 panzk-zkvm = { workspace = true }
+qsag-core = { workspace = true }
 qsag-cred = { workspace = true }
 solana-address = { version = ">=2.7.0, <2.9", features = ["curve25519", "sha2"] }
 solana-compute-budget-interface = "~3.1.0"

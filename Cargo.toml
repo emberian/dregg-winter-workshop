@@ -217,6 +217,9 @@ dregg-authmesh = { path = "identity/crates/dregg-authmesh" }
 # commitments, the digests; no_std, no dependencies, Keccak-256 supplied by the caller). The
 # workshop reads notary receipts through it (`panzk_zktls::pqtlsn_receipt`), never through copies.
 pqtlsn-wire = { git = "https://github.com/emberian/pqtlsn.git", rev = "296709103ac728834a562b2f72ebd53415d8da29", features = ["alloc"] }
+# sol-pqtlsn's on-chain layouts (the seat's Jorts Everyday80 endorsement and its verifier), at the same rev:
+# the fiat escrow arms read a seat's endorsement through it.
+pqtlsn-sol-wire = { git = "https://github.com/emberian/pqtlsn.git", rev = "296709103ac728834a562b2f72ebd53415d8da29" }
 aes = "0.8"
 aes-gcm = "0.10"
 aes-gcm-siv = "0.11"
