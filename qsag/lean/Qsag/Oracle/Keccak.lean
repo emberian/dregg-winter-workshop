@@ -391,6 +391,13 @@ theorem keccakF1600_toN (s : KState) : (keccakF1600 s).toN = keccakF1600N s.toN 
 theorem keccakF1600_eq_N (s : KState) : keccakF1600 s = (keccakF1600N s.toN).toK := by
   rw [← keccakF1600_toN, KState.toK_toN]
 
+/-- `keccakF1600` evaluated through `keccakF1600N`; the same function (`keccakF1600Fast_eq`). A
+    sponge built on it is the sponge built on `keccakF1600` and reduces faster in the kernel. -/
+@[expose] def keccakF1600Fast (s : KState) : KState := (keccakF1600N s.toN).toK
+
+theorem keccakF1600Fast_eq : keccakF1600Fast = keccakF1600 :=
+  funext fun s => (keccakF1600_eq_N s).symm
+
 /-! ## 5. 1088-Bit Rate Sponge, Multi-Block `shake256Xof` & `cshake256Bytes` -/
 
 def shake256RateBytes : Nat := 136

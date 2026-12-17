@@ -1311,45 +1311,37 @@ private theorem sigPrefixState_eq :
     keccakF1600 (kXorRate136 kZeroState hybridSigPrefix136) = sigPrefixState := by
   kernel_rfl
 
-private theorem pad10star1_block_prefix (p m : Bytes) (hp : p.length = 136) :
-    pad10star1 136 0x04 (p ++ m) = p ++ pad10star1 136 0x04 m := by
-  unfold pad10star1
-  rw [List.length_append, hp, show (136 + m.length) % 136 = m.length % 136 by omega]
-  by_cases h : 136 - m.length % 136 = 1 <;> simp [h, List.append_assoc]
-
-/-- A message behind a full 136-byte block absorbs that block first. -/
-private theorem absorbPayload_block_prefix (p m : Bytes) (hp : p.length = 136) :
-    absorbPayload 136 0x04 (p ++ m) = p :: absorbPayload 136 0x04 m := by
-  simp only [absorbPayload, pad10star1_block_prefix p m hp, List.length_append, hp]
-  rw [show (136 + (pad10star1 136 0x04 m).length) / 136 =
-      (pad10star1 136 0x04 m).length / 136 + 1 by omega]
-  simp only [sliceBlocks, List.take_left' hp, List.drop_left' hp]
-
 /-- 32-byte NIST SP 800-185 `cSHAKE256` (`keccakF1600`, domain `0x04`) digest under `"QSAG.HYBRID.ENV/v1"`,
-    continued from the state after the customization block (`cshakeEnvDigest32_eq_evalSponge`). -/
+    continued from the state after the customization block and evaluated through `keccakF1600Fast`
+    (`cshakeEnvDigest32_eq_evalSponge`). -/
 def cshakeEnvDigest32 (msg : Bytes) : Bytes :=
-  spongeSqueeze 136 keccakF1600 kRateBlockBytes 32
-    (spongeAbsorbBlocks keccakF1600 kXorRate136 envPrefixState (absorbPayload 136 0x04 msg))
+  spongeSqueeze 136 keccakF1600Fast kRateBlockBytes 32
+    (spongeAbsorbBlocks keccakF1600Fast kXorRate136 envPrefixState (absorbPayload 136 0x04 msg))
 
 /-- 32-byte NIST SP 800-185 `cSHAKE256` (`keccakF1600`, domain `0x04`) tag under `"QSAG.HYBRID.SIG/v1"`,
-    continued from the state after the customization block (`cshakeSigTag32_eq_evalSponge`). -/
+    continued from the state after the customization block and evaluated through `keccakF1600Fast`
+    (`cshakeSigTag32_eq_evalSponge`). -/
 def cshakeSigTag32 (msg : Bytes) : Bytes :=
-  spongeSqueeze 136 keccakF1600 kRateBlockBytes 32
-    (spongeAbsorbBlocks keccakF1600 kXorRate136 sigPrefixState (absorbPayload 136 0x04 msg))
+  spongeSqueeze 136 keccakF1600Fast kRateBlockBytes 32
+    (spongeAbsorbBlocks keccakF1600Fast kXorRate136 sigPrefixState (absorbPayload 136 0x04 msg))
 
 /-- `cshakeEnvDigest32` is the whole cSHAKE256 sponge over the customization block and the message. -/
 private theorem cshakeEnvDigest32_eq_evalSponge (msg : Bytes) :
     cshakeEnvDigest32 msg = evalSponge 136 0x04 keccakF1600 kZeroState kXorRate136 kRateBlockBytes
       (hybridEnvPrefix136 ++ msg) 32 := by
-  simp only [evalSponge, absorbPayload_block_prefix hybridEnvPrefix136 msg rfl, spongeAbsorbBlocks,
-    envPrefixState_eq, cshakeEnvDigest32]
+  rw [evalSponge_block_prefix (r := 136) (by decide) 0x04 keccakF1600 kZeroState kXorRate136
+    kRateBlockBytes hybridEnvPrefix136 _ 32 rfl, envPrefixState_eq]
+  unfold cshakeEnvDigest32
+  rw [keccakF1600Fast_eq]
 
 /-- `cshakeSigTag32` is the whole cSHAKE256 sponge over the customization block and the message. -/
 private theorem cshakeSigTag32_eq_evalSponge (msg : Bytes) :
     cshakeSigTag32 msg = evalSponge 136 0x04 keccakF1600 kZeroState kXorRate136 kRateBlockBytes
       (hybridSigPrefix136 ++ msg) 32 := by
-  simp only [evalSponge, absorbPayload_block_prefix hybridSigPrefix136 msg rfl, spongeAbsorbBlocks,
-    sigPrefixState_eq, cshakeSigTag32]
+  rw [evalSponge_block_prefix (r := 136) (by decide) 0x04 keccakF1600 kZeroState kXorRate136
+    kRateBlockBytes hybridSigPrefix136 _ 32 rfl, sigPrefixState_eq]
+  unfold cshakeSigTag32
+  rw [keccakF1600Fast_eq]
 
 private theorem kRateBlockBytes_length (s : KState) : (kRateBlockBytes s).length = 136 := by
   simp only [kRateBlockBytes, kLaneBytesLE, List.length_append, List.length_cons, List.length_nil]
