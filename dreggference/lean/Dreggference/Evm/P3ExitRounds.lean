@@ -238,9 +238,9 @@ extension of the weights at the logical point is the regular rounds' closed
 form, plus the kernel's register `linearAt`, plus the ordinary tape's matrix
 register, plus the masks' closed form (`P3MaskClosed.maskClosed`, 20 rounds,
 masks from word 15872). What the closing check still needs is that each
-evaluator computes these closed forms and runs the two tapes. `reg` is
-evaluated by `kernelTight` on every build. -/
-theorem exit_close_closed (two : ∀ x : R, add x x = zero) (reg : regular = true)
+evaluator computes these closed forms and runs the two tapes. Nothing about
+the concrete graph is assumed. -/
+theorem exit_close_closed (two : ∀ x : R, add x x = zero)
     (basis : Nat → R) (u v : List R) (g e s : R) (pub : List (BitVec 64)) (hu : u.length = 20)
     (hv : v.length = 20) :
     (system basis pub).program.constant u g e =
@@ -255,7 +255,7 @@ theorem exit_close_closed (two : ∀ x : R, add x x = zero) (reg : regular = tru
           (P3MaskClosed.maskClosed basis maskAt 20 u g e (v.take 6) (v.drop 6)) := by
   rw [← regularConst_closed two pub u g hu, ← regularMatrix_closed two pub u v g hu hv,
     ← P3MaskClosed.exitMaskMatrix_closed two basis u v g e hu hv]
-  exact exit_close_kernel two reg basis u v g e s pub hu hv
+  exact exit_close_kernel two basis u v g e s pub hu hv
 
 end Dreggference.Evm.P3ExitTape
 

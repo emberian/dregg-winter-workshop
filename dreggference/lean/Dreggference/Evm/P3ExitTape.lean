@@ -32,7 +32,8 @@ and 23, the two blocks of the dummy note, which sit in the spare lanes 25 to
   constant `r`, all over rounds 0 to 23. `kernelNaive` reads the kernel's two
   results off the graph's round rows of ports 22 and 23 as sums of products
   of those registers; it relies on every round of those ports having the
-  shape of round 0 with its round coordinates moved, which `regular` checks.
+  shape of round 0 with its round coordinates moved, which
+  `P3ExitDummy.regular_spec` proves from the dummy ports' rows.
   `kernelProposal` is the shorter expression the kernel evaluates, accepted
   through `Form.checked` like the ordinary tape's proposals.
 
@@ -175,12 +176,6 @@ def decode (p r j : Nat) : Option (Place × List (Lit × List Read)) := do
 
 def dummyPorts : List Nat := [22, 23]
 
-/-- Every round of ports 22 and 23 is round 0 with its round coordinates
-moved, and every lane decodes. -/
-def regular : Bool :=
-  dummyPorts.all fun p => (List.range 25).all fun j =>
-    (decode p 0 j).isSome && (List.range (roundsOf p)).all fun r => decode p r j == decode p 0 j
-
 /-- The two results of the kernel read off round 0 of each lane of the dummy
 ports: the constant and the matrix of their round gates summed over the 24
 rounds. -/
@@ -238,10 +233,10 @@ def kernel : P3ExitRegular.Sparse :=
   let ((c, m), dag) := kernelCompile.run {}
   ⟨dag.ops.toList.map fun (k, a, b) => (if k then 1 else 0, a, b), c, m⟩
 
-/-- Both proposals were accepted, the round rows are regular, and the kernel
-fits the 512 registers `ExitP.lean`'s reader allows. -/
+/-- Both proposals were accepted and the kernel fits the 512 registers
+`ExitP.lean`'s reader allows. -/
 def kernelTight : Bool :=
-  regular && kernelProposal.1.norm = kernelNaive.1.norm &&
+  kernelProposal.1.norm = kernelNaive.1.norm &&
     kernelProposal.2.norm = kernelNaive.2.norm && kernelInputs + kernel.ops.length ≤ 512
 
 def kernelJson : String :=
@@ -271,7 +266,7 @@ elab "#assert_pinned_exit " path:str : command => do
     pure (fit, ok, kernelOk, got)
   unless fit do throwError "the ExitP graph does not fit its layout"
   unless ok do throwError "the ExitP ordinary tape fell back to an unoptimized expression or does not fit"
-  unless kernelOk do throwError "the ExitP extra kernel is not regular, not accepted or too large"
+  unless kernelOk do throwError "the ExitP extra kernel is not accepted or too large"
   unless got == pinned do
     throwError "the ExitP graph is {got.length} characters and differs from the pinned {pinned.length}"
 

@@ -15,8 +15,8 @@ kernel computes it.
   `k % 24` of port `22 + k / 600`; `dummyBit` marks their gate bits.
   `dummyConst` and `dummyMatrix` are `exitRoundConst` and `exitRoundMatrix`
   restricted to those gate bits.
-* `kernelNaive_dummy`: in every integral domain of characteristic two, under
-  `regular` (evaluated by `kernelTight` on every build), the two forms of
+* `kernelNaive_dummy`: in every integral domain of characteristic two, the
+  two forms of
   `kernelNaive` at the kernel inputs `kernelRegs u v g` are `dummyConst` and
   `dummyMatrix`.
 * `kernel_dummy`: the kernel's two result registers hold them
@@ -32,8 +32,9 @@ The proof factors each dummy gate's equality weight through its `place`
 (lane weight, port bit, the `y` table, round weight), reads each side's
 constant and terms through `decode` (`litOf`, `readOf`, `rotation`), and sums
 the rounds into the four round registers 117 to 120 (`round_sum`,
-`lit_rounds`, `word_rounds`). `regular_spec` is what `regular` gives: every
-round of a dummy lane decodes to what round 0 does, so the sum over the
+`lit_rounds`, `word_rounds`). `regular_spec`, from the structure of the
+dummy ports' rows (`decode_dummy`): every round of a dummy lane decodes to
+what round 0 does, so the sum over the
 1,200 gates (`dummy_sum`) regroups lane by lane into the kernel's parts
 (`naiveParts_sum`). The kernel's forms are read through `kernelNaive_eq`
 without evaluating the graph.
@@ -51,6 +52,7 @@ open Dreggference.Evm.P3OrdinaryTape Dreggference.Evm.P3ExitGraph
 open Dreggference.Evm.P3S03Program (constBit linBit opBit termBit)
 open Dreggference.Evm.NativePaymentSound
 open Dreggference.Evm.P3ExitProgram (system rowAt rowAt_fits rowAt_mem RowFits roundRow_fits lane_lt lane_inj)
+open Dsig.Compiler.SlabKeccak (bLin thetaLin colLin rotOp u8_toNat_ofNat)
 
 /-! ## The dummy round gates -/
 
@@ -431,25 +433,185 @@ theorem gate_dummy (u : List R) (hu : u.length = 20) {p r j : Nat} {g0 : Place}
   rw [tab_place u hu hp, hr]
   rfl
 
-/-! ## What `regular` gives -/
+/-! ## Every round of a dummy lane decodes like round 0
+
+Lane `k` of round `r < 24` of dummy port `22 + q` is word
+`32 (128 (1 + k / 10) + 4 r + 2 (k / 5 % 2) + q) + 25 + k % 5`, so its `place`
+is `(k % 5, q, k / 5, r)` (`place_lane`); the next round's lanes sit in round
+`next r` (`place_next`). Every term of a chi row reads a rotated lane of its
+own state (`bLin_rot`, `rotation_rotOp`) or, for the third side, the same
+lane of the next state, and the row's constants are all-ones, zero and the
+round constant, which is neither (`rc_ok`). So `decode` gives the same
+`decodeAt` in every round (`decode_dummy`), and it is defined
+(`decodeAt_some`). -/
+
+theorem filterMap_some {α β : Type} (F : α → Option β) (G : α → β) :
+    ∀ l : List α, (∀ x ∈ l, F x = some (G x)) → l.filterMap F = l.map G
+  | [], _ => rfl
+  | x :: l, h => by
+    rw [List.filterMap_cons_some (h x List.mem_cons_self), List.map_cons,
+      filterMap_some F G l fun y hy => h y (List.mem_cons_of_mem _ hy)]
+
+/-- A left rotation by `k` moves bit `b` to `b - k`. -/
+theorem rotation_rotOp (k : Nat) : rotation (rotOp k) = some (k % 64) := by
+  have hb : ∀ b, b < 64 → P3S03Program.opBit (rotOp k) b = some ((b + 64 - k % 64) % 64) := by
+    intro b hb
+    unfold rotOp
+    by_cases h : k % 64 = 0
+    · rw [ite_eq_left h, h]
+      show some b = some ((b + 64 - 0) % 64)
+      congr 1
+      omega
+    · rw [ite_eq_right h]
+      show some ((b + (UInt8.ofNat (64 - k % 64)).toNat % 64 % 64) % 64) = _
+      rw [u8_toNat_ofNat _ (by omega)]
+      congr 1
+      omega
+  have hm : opMap (rotOp k) = (List.range 64).map fun b => (b, (b + 64 - k % 64) % 64) := by
+    unfold opMap
+    exact filterMap_some _ _ _ fun b hm => by rw [hb b (List.mem_range.1 hm)]; rfl
+  dsimp only [rotation]
+  rw [hm, List.range_succ_eq_map]
+  simp only [List.map_cons, List.headD_cons]
+  rw [show (64 - (0 + 64 - k % 64) % 64) % 64 = k % 64 by omega]
+  exact ite_eq_left rfl
+
+/-- Every term of `bLin 0 i` is a rotated word. -/
+theorem bLin_rot (i : Nat) : ∀ t ∈ (bLin 0 i).terms, ∃ k, t.2 = rotOp k := by
+  intro t ht
+  simp only [bLin, thetaLin, SlabLin.xor, SlabLin.shift, colLin, List.mem_append, List.mem_cons,
+    List.not_mem_nil, or_false] at ht
+  rcases ht with h | (h | h | h | h | h) | (h | h | h | h | h) <;> subst h <;> exact ⟨_, rfl⟩
+
+/-- Lane `k` of round `r` of dummy port `22 + q`. -/
+theorem place_dummy {q r k : Nat} (hq : q < 2) (hr : r < 32) (hk : k < 25) :
+    place (32 * (128 * (1 + k / 5 / 2) + 4 * r + 2 * (k / 5 % 2) + q) + 25 + k % 5) =
+      some ⟨k % 5, q, k / 5, r⟩ := by
+  obtain ⟨f1, f2, f3, f4, f5⟩ := P3ExitProgram.sparse_field (1 + k / 5 / 2) r (k / 5 % 2) q (k % 5)
+    (Nat.mod_lt _ (by decide)) hq (Nat.mod_lt _ (by decide)) hr
+  unfold place
+  simp only [Nat.shiftRight_eq_div_pow, Nat.reducePow]
+  rw [ite_eq_left (by omega)]
+  all_goals (congr 2 <;> omega)
+
+theorem place_lane {q r k : Nat} (hq : q < 2) (hr : r < 24) (hk : k < 25) :
+    place (lane (22 + q) r k) = some ⟨k % 5, q, k / 5, r⟩ := by
+  unfold lane
+  rw [ite_eq_right (by omega), show 22 + q - 22 = q by omega, P3ExitProgram.sparse_eq _ _ _ hr]
+  exact place_dummy hq (by omega) hk
+
+theorem place_next {q r k : Nat} (hq : q < 2) (hr : r < 24) (hk : k < 25) :
+    place (lane (22 + q) (r + 1) k) = some ⟨k % 5, q, k / 5, next r⟩ := by
+  unfold lane next
+  rw [ite_eq_right (by omega), show 22 + q - 22 = q by omega]
+  by_cases e : r + 1 = 24
+  · rw [ite_eq_left e]
+    unfold sparse
+    rw [ite_eq_left e]
+    exact place_dummy hq (by omega) hk
+  · rw [ite_eq_right e, P3ExitProgram.sparse_eq _ _ _ (by omega)]
+    exact place_dummy hq (by omega) hk
+
+/-- What a term of round `r`'s own state reads, whatever the round. -/
+def readAt (q : Nat) (t : Nat × SlabShiftOp) : Option Read :=
+  (rotation t.2).map fun s => ⟨t.1 % 5, q, t.1 / 5, false, s⟩
+
+theorem mapM_readOf {q r : Nat} (hq : q < 2) (hr : r < 24) :
+    ∀ ts : List (Nat × SlabShiftOp), (∀ t ∈ ts, t.1 < 25) →
+      (ts.map fun t => (lane (22 + q) r t.1, t.2)).mapM (readOf r) = ts.mapM (readAt q)
+  | [], _ => rfl
+  | t :: ts, h => by
+    rw [List.map_cons, List.mapM_cons, List.mapM_cons, mapM_readOf hq hr ts fun x hx => h x (by simp [hx])]
+    have e : readOf r (lane (22 + q) r t.1, t.2) = readAt q t := by
+      unfold readOf readAt
+      rw [place_lane hq hr (h t (by simp))]
+      cases rotation t.2 <;> simp
+    rw [e]
+
+theorem rc_ok : ∀ r, r < 24 → PanZk.Keccak.Keccak256Slab.rcF r ≠ 0#64 ∧
+    PanZk.Keccak.Keccak256Slab.rcF r ≠ BitVec.allOnes 64 := by
+  decide
+
+theorem litOf_ones (p r : Nat) : litOf p r (0#64 ^^^ BitVec.allOnes 64) = some .ones := by
+  unfold litOf
+  rw [BitVec.zero_xor, ite_eq_right (by decide), ite_eq_left rfl]
+
+theorem litOf_zero (p r : Nat) : litOf p r 0#64 = some .zero := by
+  unfold litOf
+  rw [ite_eq_left rfl]
+
+theorem litOf_c {q r j : Nat} (_hq : q < 2) (hr : r < 24) :
+    litOf (22 + q) r (0#64 ^^^ 0#64 ^^^ (if j = 0 then rcAt (22 + q) r else 0#64)) =
+      some (if j = 0 then .rc else .zero) := by
+  rw [BitVec.zero_xor, BitVec.zero_xor]
+  by_cases e : j = 0
+  · rw [ite_eq_left e, ite_eq_left e]
+    have hs : rcAt (22 + q) r = PanZk.Keccak.Keccak256Slab.rcF r := by
+      unfold rcAt short
+      rw [show (18 ≤ 22 + q && 22 + q < 22) = false by simp]
+      simp
+    unfold litOf
+    rw [hs, ite_eq_right (rc_ok r hr).1, ite_eq_right (rc_ok r hr).2, ite_eq_left rfl]
+  · rw [ite_eq_right e, ite_eq_right e]
+    exact litOf_zero _ _
+
+/-- What lane `j` of a dummy port decodes to, in every round. -/
+def decodeAt (q j : Nat) : Option (Place × List (Lit × List Read)) := do
+  let a ← (krA j).mapM (readAt q)
+  let b ← (krB j).mapM (readAt q)
+  let c ← (krC j).mapM (readAt q)
+  pure (⟨j % 5, q, j / 5, 0⟩, [(.ones, a), (.zero, b),
+    (if j = 0 then .rc else .zero, ⟨j % 5, q, j / 5, true, 0⟩ :: c)])
+
+theorem decode_dummy {q r j : Nat} (hq : q < 2) (hr : r < 24) (hj : j < 25) :
+    decode (22 + q) r j = decodeAt q j := by
+  have hA := mapM_readOf hq hr (krA j) (bLin_lt _)
+  have hB := mapM_readOf hq hr (krB j) (bLin_lt _)
+  have hC := mapM_readOf hq hr (krC j) (bLin_lt _)
+  have hN : readOf r (lane (22 + q) (r + 1) j, SlabShiftOp.id) = some ⟨j % 5, q, j / 5, true, 0⟩ := by
+    have hid : rotation SlabShiftOp.id = some 0 := rotation_rotOp 0
+    have hne : ¬ next r = r := by unfold next; split <;> omega
+    unfold readOf
+    rw [place_next hq hr hj]
+    simp [hid, hne]
+  unfold decode decodeAt
+  rw [place_lane hq hr hj]
+  simp only [Option.bind_eq_bind, Option.bind_some, ne_eq, not_true_eq_false, if_false,
+    roundRow, sides, bAt, SlabLin.not, SlabLin.xor, SlabLin.word, SlabLin.const]
+  simp only [krA, krB, krC] at hA hB hC
+  simp only [List.mapM_cons, List.mapM_nil, hA, hB, hC, hN, litOf_ones, litOf_zero,
+    litOf_c hq hr, List.cons_append, List.nil_append, List.append_nil, krA, krB, krC]
+  cases List.mapM (readAt q) (bLin 0 ((j + 1) % 5 + 5 * (j / 5))).terms <;>
+    cases List.mapM (readAt q) (bLin 0 ((j + 2) % 5 + 5 * (j / 5))).terms <;>
+    cases List.mapM (readAt q) (bLin 0 j).terms <;> rfl
+
+theorem readAt_some (q : Nat) (ts : List (Nat × SlabShiftOp)) (h : ∀ t ∈ ts, ∃ k, t.2 = rotOp k) :
+    (ts.mapM (readAt q)).isSome := by
+  induction ts with
+  | nil => rfl
+  | cons t ts ih =>
+    obtain ⟨k, hk⟩ := h t List.mem_cons_self
+    have e : readAt q t = some ⟨t.1 % 5, q, t.1 / 5, false, k % 64⟩ := by
+      unfold readAt
+      rw [hk, rotation_rotOp]
+      rfl
+    obtain ⟨xs, hx⟩ := Option.isSome_iff_exists.1 (ih fun x hx => h x (List.mem_cons_of_mem _ hx))
+    rw [List.mapM_cons, e, hx]
+    rfl
+
+theorem decodeAt_some (q j : Nat) : (decodeAt q j).isSome := by
+  obtain ⟨a, ha⟩ := Option.isSome_iff_exists.1 (readAt_some q (krA j) (bLin_rot _))
+  obtain ⟨b, hb⟩ := Option.isSome_iff_exists.1 (readAt_some q (krB j) (bLin_rot _))
+  obtain ⟨c, hc⟩ := Option.isSome_iff_exists.1 (readAt_some q (krC j) (bLin_rot _))
+  unfold decodeAt
+  rw [ha, hb, hc]
+  rfl
 
 /-- **Every round of a dummy lane decodes to the same place and sides.** -/
-theorem regular_spec (reg : regular = true) {p' j : Nat} (hp : p' < 2) (hj : j < 25) :
+theorem regular_spec {p' j : Nat} (hp : p' < 2) (hj : j < 25) :
     ∃ x, ∀ r, r < 24 → decode (22 + p') r j = some x := by
-  unfold regular at reg
-  rw [List.all_eq_true] at reg
-  have h1 := reg (22 + p') (by
-    show 22 + p' ∈ [22, 23]
-    simp only [List.mem_cons, List.not_mem_nil, or_false]
-    omega)
-  rw [List.all_eq_true] at h1
-  have h2 := h1 j (List.mem_range.2 hj)
-  rw [Bool.and_eq_true, Option.isSome_iff_exists, List.all_eq_true] at h2
-  obtain ⟨⟨x, hx⟩, h3⟩ := h2
-  refine ⟨x, fun r hr => ?_⟩
-  have h4 := h3 r (List.mem_range.2 (by rw [roundsOf_dummy p' hp]; exact hr))
-  rw [beq_iff_eq] at h4
-  rw [h4, hx]
+  obtain ⟨x, hx⟩ := Option.isSome_iff_exists.1 (decodeAt_some p' j)
+  exact ⟨x, fun r hr => by rw [decode_dummy hp hr hj, hx]⟩
 
 /-! ## Bounds of decoded places and reads -/
 
@@ -711,14 +873,14 @@ theorem dummy_lane_ok {p' j : Nat} (hp : p' < 2) (hj : j < 25) :
     roundRow_fits (by omega) (by rw [roundsOf_dummy p' hp]; decide) hj⟩
 
 /-- **The dummy rounds' constant**, lane by lane, summed over the rounds. -/
-theorem dummyConst_lanes (two : ∀ x : R, add x x = zero) (reg : regular = true)
+theorem dummyConst_lanes (two : ∀ x : R, add x x = zero)
     (pub : List (BitVec 64)) (u : List R) (g : R) (hu : u.length = 20) :
     dummyConst pub u g = sumTo (fun p' => sumTo (fun j => total ((decode (22 + p') 0 j).toList.map
       fun x => mul (gateV u x.1) (total (x.2.zipIdx.map fun s =>
         mul (gPowV g s.2) (byRoundV u s.1.1))))) 25) 2 := by
   refine (dummy_sum two u hu fun n b => KC g (rowAt (projections pub) n) b).trans ?_
   refine sumTo_congr _ fun p' hp => sumTo_congr _ fun j hj => ?_
-  obtain ⟨⟨g0, ss⟩, hx⟩ := regular_spec reg hp hj
+  obtain ⟨⟨g0, ss⟩, hx⟩ := regular_spec hp hj
   rw [hx 0 (by decide)]
   show _ = add _ zero
   rw [add_zero]
@@ -733,7 +895,7 @@ theorem dummyConst_lanes (two : ∀ x : R, add x x = zero) (reg : regular = true
   rw [lit_rounds u p' hp]
 
 /-- **The dummy rounds' matrix**, lane by lane, summed over the rounds. -/
-theorem dummyMatrix_lanes (two : ∀ x : R, add x x = zero) (reg : regular = true)
+theorem dummyMatrix_lanes (two : ∀ x : R, add x x = zero)
     (pub : List (BitVec 64)) (u v : List R) (g : R) (hu : u.length = 20) (hv : v.length = 20) :
     dummyMatrix pub u g v = sumTo (fun p' => sumTo (fun j => total ((decode (22 + p') 0 j).toList.map
       fun x => mul (gateV u x.1) (total (x.2.zipIdx.map fun s =>
@@ -762,7 +924,7 @@ theorem dummyMatrix_lanes (two : ∀ x : R, add x x = zero) (reg : regular = tru
     show (fun i => mle (fun j => if dummyBit i then exitL pub g i j else zero) v) = _ from funext step]
   refine (dummy_sum two u hu fun n b => Kw g (v.take 6) (v.drop 6) (rowAt (projections pub) n) b).trans ?_
   refine sumTo_congr _ fun p' hp => sumTo_congr _ fun j hj => ?_
-  obtain ⟨⟨g0, ss⟩, hx⟩ := regular_spec reg hp hj
+  obtain ⟨⟨g0, ss⟩, hx⟩ := regular_spec hp hj
   rw [hx 0 (by decide)]
   show _ = add _ zero
   rw [add_zero]
@@ -790,15 +952,15 @@ inputs `kernelRegs u v g` of a gate point `u` (20 coordinates), a table point
 `v` (20) and `gamma`, the first form of `kernelNaive` is `dummyConst` and the
 second `dummyMatrix`: the round gates of ports 22 and 23 in
 `P3ExitProgram.system basis pub`'s constant and in the extension of its
-weights. `reg` is evaluated by `kernelTight` on every build. -/
-theorem kernelNaive_dummy (two : ∀ x : R, add x x = zero) (reg : regular = true)
+weights. -/
+theorem kernelNaive_dummy (two : ∀ x : R, add x x = zero)
     (pub : List (BitVec 64)) (u v : List R) (g : R) (hu : u.length = 20) (hv : v.length = 20) :
     kernelNaive.1.eval (kernelVal (kernelRegs u v g)) = dummyConst pub u g ∧
       kernelNaive.2.eval (kernelVal (kernelRegs u v g)) = dummyMatrix pub u g v := by
   refine ⟨?_, ?_⟩
-  · rw [naive_offset, eval_sum, List.map_map, naiveParts_sum, dummyConst_lanes two reg pub u g hu]
+  · rw [naive_offset, eval_sum, List.map_map, naiveParts_sum, dummyConst_lanes two pub u g hu]
     refine sumTo_congr _ fun p' hp => sumTo_congr _ fun j hj => ?_
-    obtain ⟨⟨g0, ss⟩, hx⟩ := regular_spec reg hp hj
+    obtain ⟨⟨g0, ss⟩, hx⟩ := regular_spec hp hj
     obtain ⟨hl, hf⟩ := dummy_lane_ok hp hj
     obtain ⟨⟨gx, gy⟩, -⟩ := decode_ok (hx 0 (by decide)) hl hf
     rw [hx 0 (by decide)]
@@ -809,9 +971,9 @@ theorem kernelNaive_dummy (two : ∀ x : R, add x x = zero) (reg : regular = tru
     refine congrArg (mul _) (total_map_congr fun s _ => ?_)
     show mul ((gPow s.2).eval _) ((byRoundF s.1.1).eval _) = _
     rw [gPow_val, byRound_val]
-  · rw [naive_linear, eval_sum, List.map_map, naiveParts_sum, dummyMatrix_lanes two reg pub u v g hu hv]
+  · rw [naive_linear, eval_sum, List.map_map, naiveParts_sum, dummyMatrix_lanes two pub u v g hu hv]
     refine sumTo_congr _ fun p' hp => sumTo_congr _ fun j hj => ?_
-    obtain ⟨⟨g0, ss⟩, hx⟩ := regular_spec reg hp hj
+    obtain ⟨⟨g0, ss⟩, hx⟩ := regular_spec hp hj
     obtain ⟨hl, hf⟩ := dummy_lane_ok hp hj
     obtain ⟨⟨gx, gy⟩, hr⟩ := decode_ok (hx 0 (by decide)) hl hf
     rw [hx 0 (by decide)]
@@ -829,15 +991,14 @@ theorem kernelNaive_dummy (two : ∀ x : R, add x x = zero) (reg : regular = tru
 constant and matrix.** In every integral domain of characteristic two, when
 `P3ExitRegular.extra` runs `kernel` on the inputs `kernelRegs u v g`, register
 `kernel.offset` holds `dummyConst pub u g` and register `kernel.linearAt`
-holds `dummyMatrix pub u g v`. `reg` is evaluated by `kernelTight` on every
-build; that the EVM places `kernelRegs` in
-the input registers is the EVM interpreter's statement. -/
-theorem kernel_dummy (two : ∀ x : R, add x x = zero) (reg : regular = true)
+holds `dummyMatrix pub u g v`. That the EVM places `kernelRegs` in the input
+registers is the EVM interpreter's statement. -/
+theorem kernel_dummy (two : ∀ x : R, add x x = zero)
     (pub : List (BitVec 64)) (u v : List R) (g : R) (hu : u.length = 20) (hv : v.length = 20) :
     den kernelInputs kernelOps (kernelRegs u v g) kernel.offset = dummyConst pub u g ∧
       den kernelInputs kernelOps (kernelRegs u v g) kernel.linearAt = dummyMatrix pub u g v := by
   obtain ⟨h1, h2⟩ := kernel_at_point two u v g
-  obtain ⟨e1, e2⟩ := kernelNaive_dummy two reg pub u v g hu hv
+  obtain ⟨e1, e2⟩ := kernelNaive_dummy two pub u v g hu hv
   exact ⟨h1.trans e1, h2.trans e2⟩
 
 end Main
@@ -907,9 +1068,8 @@ register; the extension of the weights at the logical point (share
 coordinate lowest, then the 20 table coordinates) is the regular rounds'
 matrix plus the kernel's register `linearAt` plus the ordinary tape's matrix
 register plus the masks' matrix. The regular rounds' parts are what
-`P3ExitRegular`'s round evaluator computes. `reg` is evaluated by
-`kernelTight` on every build. -/
-theorem exit_close_kernel (two : ∀ x : R, add x x = zero) (reg : regular = true)
+`P3ExitRegular`'s round evaluator computes. -/
+theorem exit_close_kernel (two : ∀ x : R, add x x = zero)
     (basis : Nat → R) (u v : List R) (g e s : R) (pub : List (BitVec 64)) (hu : u.length = 20)
     (hv : v.length = 20) :
     (system basis pub).program.constant u g e =
@@ -921,7 +1081,7 @@ theorem exit_close_kernel (two : ∀ x : R, add x x = zero) (reg : regular = tru
           (den exitp.inputCount (program exitp).ops (exitInputs u v g pub) (program exitp).matrix))
           (exitMaskMatrix basis u g e v) := by
   obtain ⟨hc, hm⟩ := exit_close_values two basis u v g e s pub hu hv
-  obtain ⟨kc, km⟩ := kernel_dummy two reg pub u v g hu hv
+  obtain ⟨kc, km⟩ := kernel_dummy two pub u v g hu hv
   rw [hc, hm, kc, km, round_const_split, round_matrix_split]
   exact ⟨rfl, rfl⟩
 
@@ -931,6 +1091,6 @@ end Dreggference.Evm.P3ExitTape
 
 open Dreggference.Evm.P3ExitTape in
 #assert_std_axioms dummyGates_nodup rowAt_dummy mle_termW_rot row_const_dummy row_matrix_dummy
-  gate_dummy regular_spec decode_ok kernelNaive_eq gateF_val wordF_val round_sum dummy_sum
+  gate_dummy rotation_rotOp decode_dummy regular_spec decode_ok kernelNaive_eq gateF_val wordF_val round_sum dummy_sum
   dummyConst_lanes dummyMatrix_lanes kernelNaive_dummy kernel_dummy round_const_split round_matrix_split
   exit_close_kernel

@@ -24,7 +24,7 @@ constant and matrix. This file proves what those two registers hold.
   commutative ring of characteristic two. `kernelProposal` enters only
   through `Form.checked`.
 
-`P3ExitDummy.kernel_dummy` proves that at `kernelRegs` (given `regular`) the
+`P3ExitDummy.kernel_dummy` proves that at `kernelRegs` the
 two registers are the share of the round gates of ports 22 and 23 in
 `exitRoundConst` and `exitRoundMatrix`. That the EVM fills registers 117 to
 120 as `kernelRegs` says is not proved here.
