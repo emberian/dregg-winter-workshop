@@ -1,0 +1,21 @@
+\subsection{The order of information and commitment}
+
+The distinction in (\ref{eq:preview}) surfaced before we considered branching. Traders submitted standing orders, some eligible only in future calls. A venue could authenticate each submitted order separately and still omit a previously admitted one. It could rank fairly within a selected book but choose that book after learning a result. We separated three decisions. Which requests have a durable claim to inclusion? Which common history determines the private computation? Which random or deterministic priority breaks a tie?
+
+In a finite admission model, a request stored by an acknowledgment quorum is included in the union of the closing journals when every permitted pair of quorums intersects in an honest signer who stored the request before freezing. The order of storage and freezing is essential. The executable trial fixed the roster in advance. It did not resolve disputed admission at a live deadline.
+
+Similarly, a host can prepare private randomness before its use without fixing the identity of the winner. If the eligible population changes, the same hidden index can have a different interpretation. In one finite lottery, adding a twin ticket moved an existing ticket's winning probability from \(1/4\) to \(1/5\). Which entrants can dilute earlier claims must be decided as part of the original offer.
+
+The last observation concerns repeated disclosure. A model exposed linked supplier balance changes over two days with eight persistent binary trading directions and known participation windows. Two daily reports uniquely identified eight of the 256 possible direction vectors. Four half-day reports identified 176. These are counts of distinguishable worlds for that particular observer. They are neither probabilities of identifying a person nor measurements of real trading behavior.
+
+\paragraph{Successive upgrades.}
+A separate finite example explains why per-call tests can be misleading. A holder selects one of \(n\ge2\) depots privately. At each epoch an observer sees a set of at most \(k\) provisioned depots, including the chosen one. Provisioning one depot consumes one unit of reserve. Let \(\eta\) be the largest total variation distance between the observer's full history laws at any two choices. The true depot must lie in the intersection \(J\) of every provisioned set. Each other depot would lie in \(J\) with certainty if selected, so its inclusion probability under the true choice is at least \(1-\eta\). Thus
+\[
+ k\ge \E|J|\ge 1+(n-1)(1-\eta).
+\]
+Drawing one uniform \(k\)-subset containing the selection and keeping it across epochs attains the bound. For a pair of choices the laws agree on the common support, whose mass is \((k-1)/(n-1)\). Redrawing a fresh such set independently at each of \(T\) epochs instead gives distance
+\[
+ 1-\rho^T,\qquad \rho=(k-1)/(n-1) .
+\]
+At \(n=4,k=2\), the distance grows from \(2/3\) to \(26/27\) in three epochs. At the one-epoch optimum, the first inequality must be tight. Every provisioned set therefore coincides almost surely across the history. The conclusion concerns these observable sets under a fixed physical delivery constraint. It gives no reason to reuse cryptographic masks. A replacement can preserve every one-epoch distribution while spending privacy that the original contract protected over time.
+

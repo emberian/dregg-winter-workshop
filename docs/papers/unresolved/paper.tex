@@ -1,0 +1,517 @@
+\documentclass[10pt,twocolumn,letterpaper]{article}
+\usepackage[margin=0.8in,top=0.82in,bottom=0.84in,columnsep=0.27in,footskip=26pt]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amsthm}
+\usepackage{newtxtext,newtxmath}
+\usepackage[final]{microtype}
+\usepackage{booktabs,graphicx,xcolor,enumitem,balance}
+\usepackage[font=small,labelfont=bf,justification=raggedright,singlelinecheck=false]{caption}
+\definecolor{link}{HTML}{005B63}
+\usepackage[colorlinks,linkcolor=link,citecolor=link,urlcolor=link,
+  pdfauthor={Ember Arlynx},pdftitle={What Can a Dark Market Leave Undecided? Private policies, deferred allocation, and the cost of observation}]{hyperref}
+\setlength{\emergencystretch}{1.4em}
+\setlength{\parindent}{1em}
+\setlength{\textfloatsep}{11pt plus 3pt minus 2pt}
+\setlength{\floatsep}{10pt plus 2pt minus 2pt}
+\setlength{\intextsep}{10pt plus 2pt minus 2pt}
+\setlist{nosep,leftmargin=1.35em}
+\newtheorem{theorem}{Theorem}
+\newtheorem{prop}[theorem]{Proposition}
+\newcommand{\secnum}[1]{Section~\ref{#1}}
+\newcommand{\prob}{\mathop{\mathrm{Pr}}}
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\yes}{\mathbf{1}}
+\newcommand{\dom}{\mathcal{P}}
+\newcommand{\art}[1]{\texttt{#1}}
+\newcommand{\headtitle}{What Can a Dark Market Leave Undecided?}
+\widowpenalty=6000
+\clubpenalty=6000
+\raggedbottom
+\begin{document}
+\twocolumn[{
+\begin{center}
+{\LARGE\bfseries \headtitle\par}
+\vspace{4pt}
+{\large Private policies, deferred allocation, and the cost of observation\par}
+\vspace{10pt}
+{\large Ember Arlynx\par}
+\vspace{2pt}
+{\small Dregg Winter Workshop \quad $\cdot$ \quad Preprint v0.2.0 \quad $\cdot$ \quad December 2026\par}
+{\footnotesize\href{https://doi.org/10.5281/zenodo.25311238}{doi:10.5281/zenodo.25311238}\par}
+\end{center}
+\vspace{4pt}
+\begin{minipage}{\textwidth}\small
+\noindent\textbf{Abstract.}\quad
+\input{abstract.tex}
+\end{minipage}
+\vspace{14pt}
+}]
+\section{Introduction}
+\label{sec:intro}
+
+Alice offers to pay Carol. She privately authorizes either a direct payment or a payment contingent on a simultaneous trade with Bob. Bob has authorized the trade. In both cases Carol can be paid. Can a clearinghouse pay her without finding out which rule Alice chose?
+
+There are three different answers hiding in this question. Carol can receive the same amount under either rule. The two rules may require different settlements. And if Bob participates in precisely one of them, his own balance can tell him which rule Alice chose, even if the clearinghouse reveals nothing else. A proof that Carol received the correct amount would leave the last two issues unresolved.
+
+We study \emph{dark coordination}, in which independent principals authorize a joint change to resources while restricting which facts the operator, other participants and outside observers may learn. Our starting point was a private swap whose relay could read the order. Replacing the relay with an ideal trusted service still left an observer who could place an order and inspect its result. This changed the design question. Which answers must the service supply, to whom, and when?
+
+The answer affects how much work a market has to do. Consider two providers who deposit one identical lot each. A buyer purchases one. If either provider can immediately withdraw the exact balance, the service must be ready to resolve ownership of the sale. If both accept a lottery at a common exit, it may suffice to keep a count and a conditional distribution. If the providers have specified fixed priorities, ownership may already be determined even while both wallets are offline. These services can give the same pair of final payouts. They support different actions in the meantime.
+
+We take the participant's remaining rights as the unit of comparison. We try to remove an intermediate distinction and then look for an authorized continuation that separates the histories we have merged. This gives three main results.
+\begin{enumerate}[label=(\roman*),topsep=4pt,itemsep=2pt]
+\item For fixed stacks of conditional payments, we show when one settlement can meet a goal under every admissible private policy. A single shared bit can invalidate that conclusion even when the recipient's payment is guaranteed.
+\item We give exact representations for a reversible inventory and for deferred draws. A pair of histories shows why an accumulator that gets every individual expectation right can still pay the wrong lottery.
+\item We measure how much work can move to the end of a commitment window. We compare eager and deferred execution under the same restriction on early use. Separately, we test whether three wallets can recover their balances after three local proving processes exit.
+\end{enumerate}
+
+The common thread is the difference between preserving a fact, preserving a choice and preserving the means to act. In particular, we distinguish a proof that a payment is possible from a procedure that lets a holder collect it. The experiments isolate parts of such a procedure. A complete private clearinghouse remains an open problem.
+
+\section{What must a replacement preserve?}
+\label{sec:model}
+
+A state \(s\) includes the current book and any prior decisions that constrain future actions. A request may enter a position, cancel it, ask a question, or attempt to exercise a right. A step takes a request and produces a successor state, an economic effect and a report for each observer. A continuation is a client that can choose its next request from the replies it has received. A refusal is itself a possible reply.
+
+We separate three reasons why a value may be absent from a wallet. Under \emph{freedom}, a designated party may choose any completion satisfying the promises. Under \emph{chance}, a joint probability law has been promised. Under \emph{secrecy}, a value has been fixed and access to it is restricted. These conditions may coexist. For instance, a venue can choose a supplier freely and keep the choice secret. Randomizing the supplier under an advertised law imposes a further obligation.
+
+\subsection{A test for erasing state}
+Let \(C(s)\) denote the set of outcomes attainable from \(s\) under a fixed continuation interface. Replacing \(s\) by a label \(L(s)\) and allowing any representative with the same label admits the union of those representatives' outcome sets. This replacement preserves every outcome set precisely when
+\begin{equation}
+  L(s)=L(t) \quad\Longrightarrow\quad C(s)=C(t).
+  \label{eq:adequacy}
+\end{equation}
+Indeed, equality transfers each outcome back to the original state. Conversely a prefix that reaches only \(s\) would acquire a spurious outcome if \(t\) admitted one unavailable at \(s\). We assume the test language can select such prefixes. Restricting the reachable states or the tests can make coarser labels adequate.
+
+For a lottery, the test must preserve probabilities of \emph{joint histories}. Let \(r\) be a fair bit and \(b\) a private bit. The reports \(r\) and \(r\mathbin{\oplus}b\) are individually uniform. The pair determines \(b\). In the finite model used here, equality of full transcript laws for all fixed request sequences suffices even for bounded adaptive clients. Fix the client's coins. Given a candidate reply sequence, follow the client down that path to obtain the requests. Include the next request if the client would not have stopped. Replaying this fixed test gives the candidate transcript on exactly the same server seeds. Applying the fixed-sequence equality to each transcript proves the claim. This argument concerns exact probabilities, with a finite bound on interaction.
+
+A holder's ability to \emph{obtain} a result adds a third requirement. An existential statement about a future witness does not tell an offline wallet how to find it. For recovery we specify what the wallet retains, which services must answer, and which deadline applies. We treat access times, failures and auxiliary messages as observations only where explicitly included.
+
+\subsection{Composition and price summaries}
+
+A market component describes a private relation \(M(x,c)\) on signed integer resource flows \(x\) at named ports and additive cost \(c\). Positive flow supplies a resource. The cost measures an objective in a common unit. Payments that must balance need their own ports. To connect two components, require opposite flows on a common internal interface. With finite menus and minimum cost functions \(F_A,F_B\), the linked cost is
+\begin{equation}
+  F_{A\circ B}(u,v)=\min_h\{F_A(u,h)+F_B(-h,v)\}.
+  \label{eq:compose}
+\end{equation}
+An absent entry has infinite cost. The corresponding relation existentially quantifies the interface flow and the two costs. Both bracketings of three components quantify over the same internal flows and add the same costs. This gives associativity under disjoint authority over all resources except those explicitly linked. Mathematical elimination alone gives no transcript privacy.
+
+This formulation draws on compositional soft constraints and network flows~\cite{soft,flow}. A concrete reason to expose the shared ports is a pair of routes competing for one permit. An indirect route yields surplus six and a direct route yields five. Adding the two independently optimal surpluses implicitly issues a second permit. We return to this example in \secnum{sec:evidence}.
+
+Say \(B\) refines \(A\) if every \(A(x,c)\) has a match \(B(x,d)\) with \(d\le c\). Equivalently, every counterparty that can balance all ports with \(A\) under a cost ceiling can do so with \(B\). To prove sufficiency, keep the counterparty's plan and replace \(A\) at the same flow. For necessity, take any \(A(x,c)\), require exactly \(-x\) at zero cost, and set the ceiling to \(c\). Thus, for the interface of all such tests, (\ref{eq:adequacy}) says that components with the same label must refine one another.
+
+The ability to require a bundle matters. Suppose one supplier can idle for free or ship two kits for two units of cost. A second can also ship one kit for two. For an additive price valuing each kit at \(p\), the extra option makes profit \(p-2<\max(0,2p-2)\). The suppliers have identical maximizing choices at every price. Only the second can satisfy a compulsory single-kit request.
+
+A full one-call cost curve can also fail. In a two-call control, interchange the limits four and five between a one-time seller and a reversible provider. Both books have costs \((0,4,9)\) for supplying zero, one or two units. Both report a price of four on both calls. A bid at four is active on the first call. A second seller at four becomes eligible on the next. A provider that sold on the first call bids to buy back at four, so the second seller receives four. A filled one-time seller leaves no such bid. The second seller then keeps the asset. In both cases the first unit assigned the asset sets a price of four under the rule in Section~\ref{sec:traffic}. For persistent components, a sufficient test matches each step's request, flows, cost and report while relating the successor states. Induction then matches every finite continuation. The example explains why the successor clause is essential.
+
+\section{A common plan for private policies}
+\label{sec:permission}
+
+In the opening example, saying that Carol is always paid quantifies over outcomes. Paying her without conditioning the plan on Alice's private rule changes the order of two quantifiers. Here we give a class of policies for which that interchange is valid, and identify a small failure outside it.
+
+\subsection{Ordered payments and simultaneous receipts}
+
+Fix a finite roster \(I\). Position \(i\) has an exclusive deposit \(d_{ia}\) for each asset \(a\) and an ordered stack of \(n_i\) transfers. A plan \(x\) executes the first \(x_i\) transfers of each stack, where \(0\le x_i\le n_i\). Order plans coordinatewise. Require
+\begin{equation}
+ s_{ia}(x_i)\le d_{ia}+r_{ia}(x)
+ \qquad\text{for every }i,a,
+ \label{eq:fund}
+\end{equation}
+where cumulative spending \(s_{ia}\) starts at zero and is nondecreasing, and receipts \(r_{ia}\) are nonnegative and nondecreasing in the whole plan. Receipts may fund other legs in the same atomic settlement. Two parties with zero balances can therefore settle mutual one-unit debts even though neither could pay first.
+
+Each action \((i,k)\), taking height \(k\) to \(k+1\), has a type \(p_{ik}\) and a predicate authorizing its inclusion. Acceptance persists when the proposed plan grows. Let \(P(p,x)\) mean that (\ref{eq:fund}) holds and every included action accepts \(x\) under profile \(p\). An upward-closed goal \(G\) holds on every extension of a plan that meets it. Including a given payment is such a goal. Retaining an exact final balance generally is not.
+
+\begin{prop}\label{pr:greatest}
+For a fixed profile there is a greatest permitted plan.
+\end{prop}
+\begin{proof}
+Take the coordinatewise maximum of two permitted plans. For each position, spending equals its spending in the plan with the longer prefix and available resources can only increase. Every included action comes from one of the two plans, so monotone acceptance persists. The empty plan is feasible and the set is finite. Repeated maxima give the result.
+\end{proof}
+
+\begin{theorem}[Common settlement]\label{th:uniform}
+Suppose the set of possible profiles is the full product of nonempty type sets over \emph{actions}, including actions in the same stack. For any upward-closed goal \(G\),
+\begin{align}
+ &\forall p\ \exists x\ [P(p,x)\land G(x)] \nonumber\\
+ &\qquad\Longleftrightarrow\quad
+ \exists x\ [G(x)\land\forall p\ P(p,x)]. \label{eq:uniform}
+\end{align}
+One plan on the right serves all goals satisfying the left side.
+\end{theorem}
+\begin{proof}
+Start at the caps. Maintain a partial profile on discarded actions and an upper bound \(x\) on every plan permitted by any extension of that partial profile. Initially the profile is empty and the bound is immediate.
+
+If position \(i\) cannot afford its first \(k+1\) actions even counting all the receipts in \(x\), shorten its stack to \(k\). A smaller plan retaining those actions could only have fewer resources. If some type refuses an included action \((i,k)\) in \(x\), record that type and shorten the stack to \(k\). This record is compatible with every earlier refusal since it concerns an action still present. Acceptance in any smaller plan that retained the action would imply acceptance in \(x\), a contradiction. Either cut preserves the invariant.
+
+Each cut strictly reduces total height. At termination the remaining plan \(x^*\) is feasible and every type permits it. Complete the recorded types arbitrarily to a profile \(p^*\). Every plan permitted by \(p^*\) lies below \(x^*\). For each guaranteed goal, apply the left side of (\ref{eq:uniform}) to \(p^*\) and use upward closure. The reverse implication uses the same plan throughout.
+\end{proof}
+
+The product is an assumption about possible combinations, with no probabilistic independence requirement. It plays a role similar to rectangular uncertainty in robust decision processes~\cite{robust}. When checking a particular schedule, refusals at one round must be justified against the same preceding upper bound. Otherwise each of two mutually funding transfers could be dropped by assuming the other had already been removed. The proof supplies neither an efficient universal refusal test nor a duty to maximize execution under the actual profile.
+
+\subsection{One shared bit}
+
+Alice's first transfer pays one \(X\) to Carol. Her second pays one \(X\) to Bob. Bob permits a transfer of one \(Y\) to Alice only if her second transfer also occurs. All three legs are prefunded. Alice's private bit controls both permissions. At zero she authorizes just the first leg. At one she authorizes each leg if and only if Bob participates.
+
+\begin{table}[t]
+\centering
+\caption{Successful plans when Carol must be paid. The last two columns give amounts received from the other participants, excluding refunds.}
+\label{tab:alice}
+\begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}lccc@{}}
+\toprule
+Alice's rule & Prefixes \((x_A,x_B)\) & Carol & Bob \\
+\midrule
+First only & \((1,0)\) & \(1X\) & \(0\) \\
+Both conditional & \((2,1)\) & \(1X\) & \(1X\) \\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+Table~\ref{tab:alice} exhausts the successful plans. Carol's receipt alone can be the same in both. No common plan succeeds, and Bob can infer the bit from his own participation on success. Independent variation would admit a third combination, requiring Bob for Alice's first payment but prohibiting her second. That combination fails the goal and invalidates the theorem's premise. Selective disclosure of a program's behavior~\cite{commitment} has to account for what its counterparties infer from their own actions.
+
+The example separates three questions. Is the payment guaranteed? Can the institution use the same plan? Can a particular participant tell the cases apart? Here the answers are yes, no, and dependent on the participant.
+
+\section{The cost of what a participant learns}
+\label{sec:privacy}
+
+Bob's observation in Table~\ref{tab:alice} is a property of the allocation rule. To isolate such disclosures we first give an ideal service access to the entire book. It executes faithfully, hides its working state and returns only the specified reports. Following the problem of correlated outputs in dark pools~\cite{chiang}, we ask what participants can infer even in this setting.
+
+\input{dispatch.tex}
+\subsection{When a fill identifies a seller}
+
+For a specified view \(V\) and two neighboring books \(u,v\), require that for every event \(E\), in both orders,
+\begin{equation}
+ \prob[V(u)\in E]\le e^\varepsilon\prob[V(v)\in E]+\delta.
+ \label{eq:dp}
+\end{equation}
+Consider one buyer and a house with no inventory. In the absence of a seller the probability of filling the buyer's order is zero. Add one eligible seller. The probability of a fill is bounded by \(\delta\), for any \(\varepsilon\). The buyer needs to see only its own account. The same test applies at maturity if collection depends on a seller eventually arriving.
+
+This is a reason to change what the buyer purchases. At \emph{award} the buyer irrevocably pays \(40Y\) for a funded claim on \(10X\) due at noon. At \emph{dispatch} the house chooses which inventory will cover it. At \emph{discharge} the holder collects. Suppose the buyer transfers \(3X\) of the claim to a worker before any supplier arrives. A subsequent seller might replace \(6X\) of backing. With or without that seller, the worker must be able to collect three and the buyer seven. A refund in \(Y\) would violate the terms.
+
+The initial reserve must cover the absent-seller history. Replacing the backing also has a privacy cost. If the house grants the next quote exactly when the replacement frees inventory, another participant can learn whether the seller arrived. This example is related to the liquidity leakage studied in payment channels~\cite{twilight}. Our example specifies a desired contract. We have no distributed mechanism here for replacing the backing of already transferred claims.
+
+\subsection{How many suppliers can serve privately?}
+
+Even with a funded house, the suppliers can learn about one another. Fix \(D\) one-lot purchases at one price and \(n\) supplier slots, each good for one lot. Any subset may be eligible. The house supplies all shortfalls. Each eligible supplier learns only whether it sold. Require \emph{exact} invariance of that bit's distribution when any other slot changes eligibility.
+
+\begin{prop}\label{pr:supply}
+For each \(1\le k\le n\), some book with \(k\) eligible slots supplies at most \(k\min(D/n,1)\) outside lots in expectation. One assignment rule attains the bound on every such book.
+\end{prop}
+\begin{proof}
+Changing other slots one at a time gives a common sale probability \(p_i\) for slot \(i\) across all books where it is eligible. With all slots eligible, \(\sum_i p_i\le\min(D,n)\). Take the \(k\) smallest probabilities and use linearity of expectation. For attainment, draw \(\min(D,n)\) distinct slots uniformly before inspecting eligibility. Use those selected and eligible, without replacing a miss. Each eligible slot sells with probability \(\min(D/n,1)\).
+\end{proof}
+
+Under this rule the expected number of lots from the house is \(D-k\min(D/n,1)\). With eight slots, four eligible suppliers and four purchases, the house supplies two lots on average despite sufficient outside supply. If eight purchases accumulate before assignment, all four eligible suppliers sell. The calculation holds the supplier population fixed over the window. It excludes changes in the house's inventory from the observer's view. Enumeration checked the construction on 4,096 demand and eligibility cases.
+
+\subsection{When a feasible plan arrives too late}
+
+Deferral can also preserve opportunities. Two jobs \(AX\) and \(BY\) each need both named resources simultaneously for one of two slots. A resource serves at most one job per slot. A later request, known before service, asks for \(AY\) or for the pair \(AZ,BZ\). The first requires the old jobs to run together, the second to run apart. Each future admits a schedule. A scheduler who has promised both old times cannot guarantee service in both futures. It can fix \(AX\) alone and assign \(BY\) later.
+
+A fair choice for \(AX\) makes each old time marginally uniform under this strategy. Together the two customers infer the request exactly. Let \(f\) be the larger refusal probability for the new request, always serving the old jobs. The probability that the two old times agree is at least \(1-f\) in the first world and at most \(f\) in the second. Applying (\ref{eq:dp}) gives
+\begin{equation}
+ f\ \ge\ \frac{1-\delta}{1+e^\varepsilon}.
+\end{equation}
+For \(\varepsilon=\log 2,\ \delta=0\), choose the first old time uniformly. With probability \(2/3\), choose the second time to serve the new request. Otherwise reverse the required correlation and refuse the request. Only the pair of old times is visible. Each observable pair then has probability \(1/3\) in one world and \(1/6\) in the other. Revealing the refusal as well changes the guarantee. A third slot permits either request regardless of the first two assignments. The extra resource here is time.
+
+\input{underwriting.tex}
+\section{What a clearinghouse can defer}
+\label{sec:defer}
+
+We now change the interface in a different way. A liquidity provider (LP) funds a trading rule and agrees to learn its inventory at exit. The exit is irrevocable before the payout is shown. What must the venue retain between calls? We treat deterministic prices, exchangeable lots and structured lotteries separately. They give three different answers.
+
+\subsection{One evolving integer}
+
+Each LP lists nondecreasing nonnegative marginal prices, one per unit of \(X\), payable in \(Y\). Merge the lists once with a stable tie order. Let \(F(k)\) sum the first \(k\) prices. A book at cut \(k\) backs those lots with their exact sale proceeds and each remaining lot with one \(X\). Moving the cut from \(k\) to \(h\) gives the trader \(h-k\) units of \(X\) for \(F(h)-F(k)\) units of \(Y\). Negative quantities reverse the transfers.
+
+On a fixed book without fees the payments telescope. The cut, together with the static book, suffices to reconstruct every portfolio. For example, suppose the sorted prices, marked with owners, are
+\[
+ 1_B,\ 2_A,\ 3_B,\ 4_A,\ 6_A,\ 7_B,\ 8_B,\ 9_A.
+\]
+Starting at \(k=2\), buying three costs 13 and selling two back returns 10. Buying one directly costs the same net 3. In both cases \(A\) can withdraw three \(X\) and two \(Y\), and \(B\) two \(X\) and four \(Y\).
+
+The sold lots of each owner form a prefix. Removing that owner on both sides of the cut and decrementing \(k\) by its sold count leaves every other owner's sold prefix unchanged. The Lean model proves minimum cost of the merged prefix, conservation on exit, and exact backing through finite sequences of in-range trades and exits given ordered inputs and atomic payments. Moving an exit earlier can still change the next price. If \(B\) leaves at \(k=2\), the next price is four instead of three.
+
+For a queue of signed requests permitting partial delivery at fixed bounds, each block maps an incoming cut \(x\) to
+\[
+ B(x)=\max(L,\min(H,x+d)).
+\]
+For blocks \(A\) then \(B\), composing the functions gives the triple \((d_A+d_B,B(L_A),B(H_A))\). Associativity permits a parallel prefix scan without changing the request order. Which requests should enter that order is a separate question.
+
+\subsection{Equal expectations, different claims}
+\label{sec:lottery}
+
+At a common price, suppose providers accept a uniform hidden ordering of their lots. With no arrivals, an owner can draw its sold count at exit by sampling without replacement. Conditional on that count, deleting the owner's lots leaves a uniform ordering for everyone else. Exact enumeration matched an initial hidden shuffle in 12,964 small cases involving two exits and an intervening trade.
+
+Now allow arrivals. Mix newcomers uniformly with the current survivors before each sale. A tempting summary tracks only the surviving fraction and the expected earnings per original unit. Table~\ref{tab:lots} gives a counterexample.
+
+\begin{table}[tbp]
+\centering
+\caption{Alice owns two initial lots. The venue sells 1, 2 and 1 lots at a price of four, adding the indicated arrivals before each sale. Each round shows live counts before and after that sale.}
+\label{tab:lots}
+\small
+\begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}lcccc@{}}
+\toprule
+Arrivals & Round 1 & Round 2 & Round 3 & Both live\\
+\midrule
+\(0,5,0\) & \(2\to 1\) & \(6\to4\) & \(4\to3\) & \(0\)\\
+\(1,2,2\) & \(3\to 2\) & \(4\to2\) & \(4\to3\) & \(1/36\)\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+In either history the probability that any given original lot survives is \(1/4\), and its expected earnings are three. The first sale in the first history must take one of Alice's lots. In the second history her pair survives with probability
+\[
+ \frac{1}{3}\cdot\frac{1}{6}\cdot\frac{3}{6}=\frac{1}{36}.
+\]
+The proposed summary would give Alice the same distribution twice.
+
+Instead keep one leaf per order in a population tree. A uniform sale reduces the root count. Before editing a leaf, distribute the survivors down its path. Given earlier child counts \(a,b\) and \(s\) survivors, write \(C(n,k)\) for the number of \(k\)-subsets of \(n\) items. The probability of \(j\) on the left is
+\[
+ \prob(J=j)=\frac{C(a,j)\,C(b,s-j)}{C(a+b,s)}.
+\]
+A uniform subset of a uniform subset is uniform, so successive sales can wait for a single conditional split per level. An arrival is inserted after the path is updated. If a better price clears the outstanding queue, the prior count and improved price must be frozen for existing claims. This use of conditional sampling is related to delayed sampling in probabilistic programs~\cite{delayed}. Twelve small adaptive experiments matched the full joint payout law. Private draws, access patterns and prevention of rerolls require further mechanisms.
+
+\subsection{Guaranteed proceeds before a draw}
+
+Consider a connected graph \(G=(V,E)\). Each edge is a ticket paying one fungible unit if a random spanning tree contains it. Use positive weights, with probability proportional to the product of the selected weights, a classical determinantal measure~\cite{lyons}. A holder owns a set \(S\) of tickets with common maturity and recourse.
+
+\begin{prop}\label{pr:floor}
+The least possible payout of \(S\) is
+\[
+   \min_{T\text{ spanning tree}} |T\cap S|=c(G\setminus S)-1,
+\]
+where \(c\) counts components, including isolated vertices.
+\end{prop}
+\begin{proof}
+Every tree must connect the components using owned edges. Conversely, span each component with unowned edges, contract the components, and add a tree between them. Positivity gives this realization positive probability.
+\end{proof}
+
+\begin{figure}[tbp]
+\centering
+\includegraphics[width=\columnwidth]{portfolios.pdf}
+\caption{Two portfolios in a uniform spanning tree of \(K_4\). The three heavy edges in each graph have total expected payout \(3/2\). Deleting the star isolates one vertex.}
+\label{fig:star}
+\end{figure}
+
+Figure~\ref{fig:star} shows why topology matters even when every ticket has the same expected payout. The holder of the star can count on one unit before any draw. To transfer that unit as a claim, the institution must control the aggregate proceeds and carry the encumbrance into every later split or exit. Paying it immediately also requires liquid backing.
+
+We tested a family in which an edge is replaced by a copy of \(K_4\) with the two old endpoints as terminals and two new vertices. Repeat this substitution recursively. The restriction of a global tree to a copy either connects its terminals or separates them into two trees. A third component could not reach the exterior. The six children admit 16 connecting and eight separating patterns. For each state, sum over legal patterns the products of the six child masses. When a ticket is requested, draw a pattern conditional on the current state only on the first visit to that copy. Following the path to the ticket and retaining those decisions gives the original law. Indeed, multiplying the conditional probabilities cancels the intermediate normalizers, even when requests depend on earlier replies.
+
+At depth 18, nineteen shared descriptions represent \(6^{18}\) labelled tickets. The occurrences share descriptions but keep separate outcomes. With unit weights a query visits eighteen copies and needs at most 72 fair bits. A cleartext run with 4,096 requests fixed 53,666 local patterns. The construction omits individual enrollment and custody. On small graphs 769 adaptive schedules agreed with eager enumeration.
+
+Replacing the sums of products by minima of sums over the same patterns computes the floor. All 2,048 portfolios on eleven edges agreed with explicit minimization over 192 trees. At depth seven each top-level child pays 18,662 plus its connection bit. Exactly three of six bits pay, so pooling the six children guarantees three more units than adding their separate floors. Selling those three contingent units again would exceed the available backing.
+
+\section{Who can inspect an alternative?}
+\label{sec:preview}
+
+Suppose a seller asks four and the other seat bids three or four. Both books in our two-seat fixture print four. In the first the seller keeps the asset, and in the second it sells. Binding an output mask to a particular history prevents reuse of that mask across histories. A seller given both answers can still compare them.
+
+In an in-memory control, three of four signers had to certify a particular book and randomness input before evaluation. With one signer equivocating, the gate refused the conflicting history. That result assumes a missing contribution remains necessary to obtain a usable answer. Anyone holding an entire executable state can simulate it externally. We therefore distinguish the \emph{value} of being able to inspect alternatives from the protocol question of who can actually do so.
+
+\subsection{A single authorization with preview}
+
+Let a finite simple graph with at least one edge and no isolated vertices specify a menu. An edge offers a fair draw between its endpoints. The holder commits one edge. A coupling specifies the potential awards on all edges from a common random seed. Before preview, the holder selects an offer before learning the seed. With preview, the holder sees the potential results and selects one edge. Replaying the same edge does not resample. Preview can be supplied by the environment and requires no branching instruction in the participant's program.
+
+For a target set \(A\) of acceptable prizes, write \(X_e\) for the award on edge \(e\). The two success probabilities are
+\begin{align}
+ V_0(A)&=\max_{e\in E}\prob(X_e\in A),\nonumber\\
+ V_1(A)&=\prob(\exists e\in E\ \ X_e\in A).
+ \label{eq:preview}
+\end{align}
+One coupling must serve every preference. We make no assumption of independence across edges. For a triangle, each singleton has advance value \(1/2\), yet every world awards at least two distinct prizes. Some fixed target must therefore have preview value at least \(2/3\). Angel and Spinka use these same three pairs to exhibit an obstruction to simultaneous optimal coupling~\cite{coupling}.
+
+\begin{theorem}\label{th:fork}
+There exists a fair coupling with \(V_1=V_0\) for every singleton if and only if the graph is bipartite. For equality on every target set the graph must be complete bipartite, and this condition suffices.
+\end{theorem}
+\begin{proof}
+At any vertex every incident win event has probability \(1/2\). If their union has that same probability, all agree almost surely. Thus in almost every world each vertex has a single win bit. The two endpoints of every edge have opposite bits, giving a two-colouring. Conversely, choose one colour by a fair coin and award that endpoint on every edge.
+
+For the stronger condition take two nonadjacent vertices. The advance probability of winning either is \(1/2\). Their win events must therefore agree almost surely. In particular a vertex in another component could not agree with both endpoints of an edge. Taking the colouring in any world outside the joint null set, all pairs of opposite colours must be adjacent. Conversely, in a complete bipartite graph choose a preferred representative in each colour class before the coin is drawn. The edge joining them attains the preview value.
+\end{proof}
+
+On the path \(A\)--\(B\)--\(C\)--\(D\), the common colour coin prevents any gain on singleton targets. A holder who accepts \(A\) or \(D\) wins for certain after preview and at best half the time before it. Adding the edge \(AD\) removes that advantage by making the desired combination an ordinary offer.
+
+\subsection{A quantitative bound}
+
+Let \(\chi_f(G)\) be the infimum of \(m/b\) over assignments of \(b\) out of \(m\) colours to each vertex, with adjacent vertices sharing none~\cite{frac}. Then
+\begin{equation}
+ \min_{\text{fair couplings}}\max_{v\in V}V_1(\{v\})
+   =1-\frac{1}{\chi_f(G)}.
+ \label{eq:fractional}
+\end{equation}
+To see this, represent a coupling by probabilities on the finitely many edge assignments. Minimizing the maximum exposure is a finite linear program with rational constraints, so an optimal rational law exists. Represent it by \(m\) equally likely worlds with repetitions. The never-awarded vertices in each world form an independent set. For worst exposure \(p<1\), every vertex occurs in at least \(m(1-p)\) of these sets. Trim excess memberships until each occurs exactly that many times. The sets then form a multiple colouring, giving the lower bound. For \(p=1\) it is immediate.
+
+Conversely, choose a uniform colour in a multiple colouring. Exclude every vertex carrying it. Award the nonexcluded endpoint if one is excluded and use a fair bit otherwise. Each endpoint wins with probability \(b/m+(1-2b/m)/2=1/2\). Each vertex misses all its offers at least \(b/m\) of the time. Taking the infimum proves (\ref{eq:fractional}).
+
+Lean checks the finite counting and colouring arguments and relates the preview experiment to repeated invocations of the workshop activity compiler. The linear-program and infimum step above is an argument on paper. Three separate numerical programs agreed on all 33 graph shapes through five vertices after removing isolates. These results concern selection power conditional on observations. They supply no reason to assume that a holder of one private order has access to another party's input.
+
+\input{hazards.tex}
+\section{Evaluation}
+\label{sec:eval}
+
+We examine two questions. First, how much allocation work can a common exit save if participants have already agreed to wait? Second, can the permissions from \secnum{sec:permission} be checked on shared inputs and linked to spendable balances in a small test ledger? We report the two experiments separately because they have different trust boundaries.
+
+\subsection{Standing positions and traffic}
+\label{sec:traffic}
+
+The allocation harness simulates three passive parties and a trusted preprocessing dealer in one Python process with all inputs available. Online traffic counts packed role messages, summed over recipients. We report dealer material separately in decimal MB. Times are local measurements. Network latency, signed intake, external funding, input-validity proofs, wallet delivery and settlement are excluded from the allocation comparison.
+
+\paragraph{Contract.}
+Both algorithms receive the same 32 calls, initially with 1,808 provider slots. The first call admits 4,224 traders. Each later call admits 128 more, reaching 8,192. Neither algorithm permits early cancellation, provider edits or use of interim proceeds. The price path, capacity, roles, entry cohorts and ranks are public. The sides, limits and quantities are secret-shared under an honest-encoding assumption.
+
+Let \(K\) be the outstanding bid quantity plus the number of provider units already sold. Conceptually order units by increasing limit. Within a tick take asks, then providers, then bids. Give the first \(K\) units cash and the rest \(X\). Asks appear oldest first and bids newest first so that both sides fill oldest first. An ask fills when assigned cash. A bid fills when assigned \(X\). The first unit assigned \(X\) sets the trader price, or tick 255 if none remains. Providers move at their own limits. The vault retains the spread. Prefix counts on a grid determine the boundary without a private sort. The full tie key matters at the boundary. A public price by itself can leave a trader's fill undetermined.
+
+\paragraph{Implementations.}
+The eager algorithm assigns marginal fills on each call. Our first version scanned the entire padded roster. Since entry dates are public, the stronger baseline skips future vacant slots. Both eager versions retire strictly better orders as ranges.
+
+The deferred version divides the marginal quantity among asks, providers and bids, retaining aggregate history. Until the first strictly better price, successive fills consume one prefix of the ordered queue. At exit the venue reconstructs that prefix and prices the remaining quantity at its first strict improvement, if any. For example, an ask for five lots at one can receive two at one and three at four, earning fourteen. Either single-price shortcut would be wrong.
+
+\begin{figure}[tbp]
+\centering
+\includegraphics[width=\columnwidth]{traffic.pdf}
+\caption{Online inter-role traffic for 32 calls and one common exit. Both eager baselines use the same number of bytes on all three histories. The short initial segment of each deferred bar accounts for all calls before exit.}
+\label{fig:traffic}
+\end{figure}
+
+\paragraph{Results.}
+Every run matched a separate sorted reference on prices, final portfolios and total reserve. Figure~\ref{fig:traffic} shows why the eager baseline matters. Skipping vacant entries reduced traffic from 81.703 to 64.085 MB. The deferred version used 3.464, 7.815 and 29.891 MB for the flat, mixed and rising histories, respectively. Each spent 0.940 MB before exit. Thus a single headline ratio would largely reflect the cost of reconstructing the particular history at exit.
+
+The flat and mixed fixtures use quantities of one to 100 lots. In the mixed fixture, trader limits are sampled uniformly from the 256-tick grid and six distinct prices occur. The rising fixture instead uses balanced unit orders and inactive providers. It has 32 prices and requires 208,656 terminal comparisons, versus 18,192 on the flat path. The fixtures change both price and load. They do not identify the causal effect of price variation alone.
+
+Dealer material was 58.95 MB for the admitted-slot eager scan and 3.08, 7.09 and 27.44 MB for the deferred runs. Both needed 14 online rounds per call. Deferral added seven rounds at exit. The three histories are fixed synthetic controls, with seed 73 for generated inputs. The comparison prices the two implementations of a common contract. It says nothing about the cost to a trader of giving up early withdrawal.
+
+\subsection{What the ticket count misses}
+
+In a separate Linux run on an AMD Ryzen AI 9 HX PRO 370, one million signed, encrypted single-lot tickets entered a fixed roster. Some became eligible only at the second call. Issuance, freezing and intake took 271, 84 and 172 seconds, respectively, together 93\% of a 567-second run including reference checks. The two local clearing computations took 3.78 and 4.35 seconds excluding dealer generation. Each used 277.53 MB online and 255.77 MB of preprocessing. Every terminal answer matched the clear sort. The experiment produced no collaborative settlement proof.
+
+Replacing orders also matters at fixed capacity. On an editable macOS fixture with 8,000 trader and 2,000 provider slots, 100 replacements took 54 ms for signed intake alone. With 1,000 replacements that took 533 ms. Median local clearing time, here including dealer generation, was 32.99, 32.95 and 33.13 ms with zero, 100 and 1,000 replacements over eight, eight and four calls. The record lacks within-group dispersion. In a separate eight-instrument clear simulation, a burst reduced active owners from 15,659 to 15,398 while the number of changes to side quantities, counting repeats, rose from 606 to 10,231.
+
+Owner churn and changes to unit allocations have different denominators. For unit lots, after removals, adding \(m\) units changes at most \(m\) surviving unit assignments if terms and ranks of the surviving units are unchanged. Indeed the survivors retain their order. Their new cut moves by the net contribution of entrants to the cash count minus entrants placed before the cut. Each term is in \([0,m]\). In a clear indexed implementation, one close retired 223,721 trader lots by touching 29 tree nodes. Reading every portfolio still required 10,000 lookups, with the host able to see the access paths.
+
+Finally, the communication required for (\ref{eq:compose}) depends on the interface. On a chain of 4,096 participants, two boundary states and two shared permits, a private elimination simulation took 305 rounds and 20.69 MB online. At 512 participants, increasing boundary states from two to four raised traffic from 2.58 to 24.08 MB. This experiment produced masked actions without payments.
+
+\subsection{Evidence and recovery}
+\label{sec:evidence}
+
+The following experiments use a separate Rust implementation. Three roles hold replicated shares. Each sees two of three components, and any two can reconstruct the input. The proof engine uses masked sumcheck and a collaborative opening based on WHIR~\cite{whir}. The local harness knows the original inputs. The collaborative proving stage assumes honest products.
+
+\begin{table}[tbp]
+\centering
+\caption{Measurements for 64 independent slots. The permit path checks a proof during decoding and again explicitly. The wallet path verifies once while posting. These times cannot be compared as single verification costs.}
+\label{tab:proof}
+\small
+\begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}lrrr@{}}
+\toprule
+& Proof & Compute & Verifier\\
+Experiment & (bytes) & and prove & path\\
+\midrule
+Permit, fixed tie & 338,637 & 17.81 s & 3.30 s\\
+Permit, classifier & 339,287 & 18.87 s & 3.31 s\\
+Wallet, first run & 337,703 & 17.25 s & 1.74 s\\
+Wallet, repeat & 336,387 & 20.19 s & 2.08 s\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+\paragraph{One permit, two routes.}
+Return to the routes with surplus six and five. For variable bids the larger positive surplus wins, with the idle action winning at zero. At a strictly positive tie, a public linear classifier compares two scores on committed private four-bit features,
+\[
+ L=x_0+x_3+x_4,\qquad R=x_1+x_2+x_4.
+\]
+The high bit of \(31+x_1+x_2-x_0-x_3\), an integer in \([1,61]\), determines whether \(R>L\). The fifth feature cancels from the comparison yet remains committed. A strict inequality in the allocation certificate consumes the decision directly. There is no public logit or separate classifier proof.
+
+Five owners each committed a schedule of 64 bids. Three socket-connected threads evaluated 64 independent permits under one proof. With 31 forced positive ties, 16 decisions changed relative to fixed priority. The small difference in proof size in Table~\ref{tab:proof} is an observation from a single pair of runs with variable opening sizes. These inputs are synthetic. A shared capacity across 64 decisions would require a different relation. The experiment assumes a complete roster and valid commitments. An operator who could choose which orders to omit could change the result before any of these constraints applied.
+
+\paragraph{One book, three wallets.}
+We implemented the example from Table~\ref{tab:alice} with one additional choice. Bob can independently decline the swap. A secret bit plane for each payer selects between two public prerequisite lists per leg, possibly a refusal. Earlier legs of a payer must also execute. The program starts all legs live and removes refusals and unmet dependencies in simultaneous rounds. Every changing round removes at least one leg in that slot. One round per leg suffices. This admits mutually supporting cycles because the parties expressly authorize simultaneous performance.
+
+Each of 64 slots reserves two \(X\) from Alice and one \(Y\) from Bob. Let \(a,b\) be the sets of slots where Alice chooses the conditional rule and Bob accepts, respectively. There are \(s=|a\cap b|\) swaps and \(g=64-|a|+s\) payments to Carol. The reference calculation for the three final balances, in \((X,Y)\) order, is
+\begin{align*}
+ A&=(128-g-s,\ s),\\
+ B&=(s,\ 64-s),\qquad C=(g,\ 0).
+\end{align*}
+Even an aggregate balance can reveal private choices. For instance Bob knows \(s\) and his own \(b\). The one-slot example establishes disclosure conditional on participation being observed. It does not mean Bob can reconstruct a whole 64-bit policy from an aggregate.
+
+The packed evaluator and the arithmetic proof both derive dispositions of reserved units. Each goes to the recipient or back to the payer. A public verifier checks the program, epoch, ordered commitments, masked totals and salted output commitments. Each wallet uses its pads and salt, the approved roots, the program and the receipt to recover one claim. The test ledger sees its amount at redemption.
+
+In two runs on an Apple M2 Max, three local proving processes exited before posting. A parent process emulated the wallets and held every secret. Both runs matched the reference calculation. The harness rejected a change to one masked receipt field, a different epoch, a reordered roster, repeat posting and repeat collection. These are tests of redemption from a completed receipt in memory. They leave open what happens when a prover disappears before publication, the ledger is lost or another ledger accepts a competing claim. Lean checks the abstract descent and unit conservation. The link to the Rust lowering was tested, not formally verified.
+
+\input{intervention.tex}
+\section{Limits of the reductions}
+\label{sec:limits}
+
+Several failed shortcuts sharpen the answer to the opening question. In each case we could remove a distinction from one calculation and still need it for a subsequent operation.
+
+\paragraph{A price without an allocation.}
+Factoring a one-hot tick address into row and column addresses reduced an encrypted submission at 4,096 ticks from 33,076 to 1,036 bytes. At 100,000 tickets, counting the dealer and inter-role work reduced the communication advantage from about \(32\times\) to \(6.1\times\). This cheaper path computed a histogram. It had discarded the data needed to rank ties, carry positions and issue payments. In a separate control a correctly signed message contributed two lots instead of one. A signature authenticates the submission, but quantity still requires a validity check against funding.
+
+\paragraph{A cycle settled too early.}
+Consider unit-capacity arcs from \(u\) to \(v\) costing zero and ten, and a return arc costing \(-1\). The best closed cycle uses the free arc. Suppose the same book must also send one net unit from \(u\) to \(v\). If the cycle is final, the total cost is nine. If the plan can undo that tentative cycle, the optimum is zero. Whether cancellation should occur before dispatch depends on what it commits.
+
+\paragraph{Smoothing a moving feasible set.}
+Let \(m\) suppliers each send \(1/m\) units to their own or the next destination along a path. Demand at the first and last destinations is \(\alpha/m\) and \((1-\alpha)/m\) and each interior demand is \(1/m\). Conservation forces every supplier to split its load in proportions \(\alpha,1-\alpha\). Changing \(\alpha\) from \(1/4\) to \(3/4\) moves demand by \(1/(2m)\) in total variation and the arc distribution by \(1/2\). At \(m=30\) the ratio is thirty. Entropy regularization cannot change the unique feasible flow. In a separate five-owner Gibbs calculation, removing one supplier changed a buyer's fill probability from \(161/227\) to zero by deleting that buyer's feasible route.
+
+\paragraph{An optimum without a distribution.}
+Suppose each plan's regret is a sum of nonnegative integer slacks and an edit can change relative costs by at most \(B\). Capping each slack at \(B+1\) preserves every possible winning plan, since any clipped plan still loses to an original optimum. This argument fails for a lottery. Give one plan cost zero and 1,024 plans cost 20. Under weights \(2^{-\mathrm{cost}}\), the total probability of a losing plan is \(1/1{,}025\). Capping at one leaves the exact minimizer unchanged but moves that probability to \(512/513\). The difference is the number of ways to lose. The test uses an exact minimizer as the continuation in one case and a draw from the full distribution in the other.
+
+\paragraph{Fewer exact scores, more work.}
+In a 64-stage routing experiment, a candidate could be certified against independent interval costs by raising its own costs and lowering those of every other entry. Shared entries cancel in relative costs. If the candidate wins against that adverse assignment, no admissible competitor wins. When the test fails the evaluator refines uncertain entries and repeats. With correlated costs the adverse assignment may be impossible.
+
+On a 564-entry fixture with 256-coordinate dot products, one strategy needed only 37 exact dots in addition to the dense coarse pass. It joined 6,268 candidate pairs instead of 1,560. The five-run local Python median rose from 9.90 to 19.95 ms. In another control two books produced the same path, cost and batch sizes but different sequences of queried addresses. A sparse calculation can expose distinctions that its answer conceals.
+
+\paragraph{Slack and information.}
+A separate family of \(16n+5\) jobs forces two advance slot choices to have parity equal to the binary inner product of the schedulers' private \(n\)-bit vectors. In a restricted model Alice sends \(m\) bits and offers \(k\) pairs of bits in parallel ideal oblivious transfers. Bob chooses one from each pair and combines \emph{all} the returns by XOR with a local offset. Perfect extension to two slots requires \(m+k\ge n\). For a fixed message, subtract each response row's value at a fixed reference input. Only the \(k\) pair differences can vary the normalized row. The inner product has \(2^n\) distinct normalized rows. Counting gives the bound. Sending some coordinates and using one transfer per remaining coordinate attains equality. With a third slot, every pair of initial pins extends in this family because each remaining job has at most two conflicting neighbors. This buys more time, and sending a bit changes disclosure. Different decoders have different bounds~\cite{boxes}.
+
+\input{recovery.tex}
+\section{Related work and discussion}
+\label{sec:related}
+
+Correlated-output privacy~\cite{chiang} and privacy in payment channels~\cite{twilight} motivate placing the observer inside the market. Ratel~\cite{ratel} and Merces~\cite{merces} study separate approaches to combining private computation with contracts and proofs. Our systems experiments measure selected subproblems under different assumptions. They do not support an end-to-end throughput comparison with those systems.
+
+The difference between deferring choice and deferring disclosure also matters for protocol design. A venue may commit to a random seed today and apply a specified sampling rule to tomorrow's eligible population. Fixing the winning identity today is a stronger operation. In a finite control with one new interchangeable ticket, a standing ticket's probability of winning fell from \(1/4\) to \(1/5\). A rule promising the original odds cannot silently adopt the new sampling population. The alternative is to specify at admission which entries, exits and draws belong to a common pool.
+
+The compositional view of \secnum{sec:model} connects soft constraints and network flow to the problem of what an outside program can require of a component. In our setting a counterparty can demand a bundle absent from every price-maximizing response. Under repeated use it can also distinguish who retained a right to reverse a sale. Any replacement must preserve those later operations.
+
+A promised joint law also constrains the implementation. The common coin in \secnum{sec:preview} would violate a promise of independent draws. Conversely, an offer that needs a fresh contribution from another party may admit no preview at all. Counting completed transactions settles neither issue.
+
+\section{Conclusion}
+
+Carol's payment can be certain while its realization depends on a private choice. An institution can preserve that certainty, remove a holder's right to cancel, or postpone a random draw. Each change has a different computational consequence. Deferral saved communication when the participants had agreed to a common exit. It also preserved a choice of supplier when the institution could afford to wait. The first saving spends a participant's flexibility. The second relies on preserving it.
+
+A decisive test would let a funded owner authorize a policy, obtain a durable admission receipt and leave. An independent participant would then supply an input necessary for a particular joint transaction. After loss of the authorized reply, a replacement operator should recover it or execute the agreed fallback. A coalition missing the contribution should learn no alternative answer beyond the permitted view. Measuring these requirements on the same histories would connect two results that remain separate here, the right to limit what can be observed and the right to recover what has already been earned.
+
+\paragraph{Reproducibility and disclosure.}
+The companion archive includes the source, 25 Lean modules, finite controls, measurement tables and a patch for the local settlement experiment. The research trail links 17 stages of the investigation to source revisions. This version revises the exposition of \href{https://doi.org/10.5281/zenodo.25310949}{v0.1.0}. The million-ticket results are archived observations. \mbox{Ember Arlynx} directed the research. OpenAI Codex and collaborating AI agents assisted with derivations, software, experiments, analysis and drafting. Suggestions from other language models informed the hypotheses. This preprint has not undergone external peer review or a production security audit.
+
+\begingroup
+\small
+\balance
+\begin{thebibliography}{99}
+\setlength{\itemsep}{3pt plus 1pt minus 1pt}
+\bibitem{soft} U. Montanari, M. Sammartino, and A. Tcheukam.
+\href{https://matteosammartino.com/assets/pdf/GTSN18.pdf}{Decomposition structures for soft constraint evaluation problems: An algebraic approach}. Author manuscript.
+\bibitem{flow} T. Diamandis, G. Angeris, and A. Edelman.
+\href{https://arxiv.org/abs/2404.00765}{Convex network flows}. arXiv:2404.00765, 2024.
+\bibitem{robust} V. Goyal and J. Grand-Cl\'ement.
+\href{https://arxiv.org/abs/1811.00215}{Robust Markov decision process: Beyond rectangularity}. arXiv:1811.00215, revised 2021.
+\bibitem{commitment} A. DiGiovanni and J. Clifton.
+\href{https://arxiv.org/abs/2204.03484}{Commitment games with conditional information disclosure}. arXiv:2204.03484, 2022.
+\bibitem{chiang} J. H.-y. Chiang, B. David, M. Gama, and C. J. Lebeda.
+\href{https://doi.org/10.4230/LIPIcs.AFT.2023.11}{Correlated-output differential privacy and applications to dark pools}. In \emph{AFT}, LIPIcs 282, article 11, 2023.
+\bibitem{twilight} M. Dotan, S. Tochner, A. Zohar, and Y. Gilad.
+\href{https://www.usenix.org/conference/usenixsecurity22/presentation/dotan}{Twilight: A differentially private payment channel network}. In \emph{USENIX Security}, 2022.
+\bibitem{delayed} L. Murray, D. Lund\'en, J. Kudlicka, D. Broman, and T. Sch\"on.
+\href{https://proceedings.mlr.press/v84/murray18a.html}{Delayed sampling and automatic Rao-Blackwellization of probabilistic programs}. In \emph{AISTATS}, PMLR 84, 2018.
+\bibitem{lyons} R. Lyons.
+\href{https://arxiv.org/abs/math/0204325}{Determinantal probability measures}. \emph{Publications Math\'ematiques de l'IH\'ES} 98, 2003.
+\bibitem{coupling} O. Angel and Y. Spinka.
+\href{https://arxiv.org/abs/1903.00632}{Pairwise optimal coupling of multiple random variables}. arXiv:1903.00632, revised 2021.
+\bibitem{frac} E. R. Scheinerman and D. H. Ullman.
+\href{https://www.renyi.hu/~simonyi/teaching/SU_fractchi.pdf}{\emph{Fractional Graph Theory: A Rational Approach to the Theory of Graphs}}. Chapter 3, Dover, 2011.
+\bibitem{whir} G. Arnon, A. Chiesa, G. Fenzi, and E. Yogev.
+\href{https://eprint.iacr.org/2024/1586}{WHIR: Reed-Solomon proximity testing with super-fast verification}. IACR ePrint 2024/1586.
+\bibitem{boxes} M. Kaplan, I. Kerenidis, S. Laplante, and J. Roland.
+\href{https://arxiv.org/abs/0903.2179}{Non-local box complexity and secure function evaluation}. arXiv:0903.2179, revised 2010.
+\bibitem{ratel} Y. Li et al.
+\href{https://eprint.iacr.org/2023/1909}{Ratel: MPC-extensions for smart contracts}. IACR ePrint 2023/1909.
+\bibitem{merces} D. Escudero, F. Lugstein, C. Rechberger, V. Schr\"oppel, and R. Walch.
+\href{https://rwalch.at/publication/merces/}{Merces: Confidential token transfers via MPC and CoSNARKs}. Author manuscript, 2026.
+\end{thebibliography}
+\endgroup
+\end{document}

@@ -28,15 +28,22 @@ THEOREMS = {
                     "used_once Examples.triangle_bound Examples.path_endpoints",
     "ChoiceEffects": "hoist_seed canSwap_iff Trace.hidden Trace.disclosed Twin.no_fixed_draw",
     "SlotPrivacy": "two one_pin spare fair privacy_cost noise_bound",
+    "EpochInclusion": "intersect batch_nodup mem_batch checked included prepared_in_quorum prepared_before",
     "OpenMarket": "hide_early link_assoc Refines.link_both closed_tests certificate "
                   "Lots.same_price_responses Lots.distinguishes Persistent.sim_connect Persistent.sim_trace",
     "DecisionInterface": "market_label bounded_label menu_label all_boosts anchored",
     "JointObservation": "adaptive_iff SharedMask.single SharedMask.relative_iff SharedMask.obstruction",
     "BoundedMenu": "box_label",
     "IndependentCover": "separated attainable quota_band reserve_band privacy_floor",
-    "PositionCross": "order_independent welfare budget rollover uncrossed no_lp_churn",
+    "PositionCross": "order_independent welfare budget rollover uncrossed no_lp_churn certified_iff local_side local_update stable_key churn_bound",
+    "SaturatedDecision": "argmin_iff cap_sum local_saturation Path.telescope path_saturation",
     "ChoiceResource": "one_way exact_iff dot_lower dot_upper Wiring.forced",
     "SwitchChoice": "forced classical_bound coordinated uniform_marginal",
+    "Hfhss.BonsaiEvidence": "bits_iff zero_bits",
+    "OneSeam": "telescope one_register worst_fiber",
+    "ClippedSignal": "local_law unit_law exact unit_defect bound tube lift_zero",
+    "DecisionTube": "spread locked",
+    "GlobalMinimum": "minimum endpoint Pair.overlap Pair.accepted Pair.rounding",
     "PermissionCircuit": "keeps falls stable greatest conservation",
 }
 

@@ -2,70 +2,110 @@
 
 Private policies, deferred allocation, and the cost of observation
 
-Ember Arlynx · Dregg Winter Workshop · Preprint 0.1.0 · 16 December 2026
+Ember Arlynx · Dregg Winter Workshop · Preprint 0.2.0 · December 2026
+[Version DOI](https://doi.org/10.5281/zenodo.25311238)
 
-## How to read this archive
+## Reading and building
 
-The twelve-page preprint states the models, results and limitations. The
-six-page research trail in `research-trail.pdf` and its source
-[trajectory.md](trajectory.md) explain how counterexamples changed the
-next question. Read entries 8, 16 and 17 together for the distinction
-between assigning value to a preview and establishing whether one is possible.
+The primary manuscript starts in [paper.tex](paper.tex). Its included sections cover the initial swap, dispatch, observation, inference and recovery. It has the abstract in
+[abstract.tex](abstract.tex) and an embedded bibliography. The research
+trail in [supplement.tex](supplement.tex) retraces 17 decisions in the
+investigation and links the examples to their source revisions. Each
+document flows continuously in two columns.
 
-[The reproduction guide](artifacts/README.md) includes quick finite controls,
-Lean checks and a separate allocation traffic replay. [The protocol guide](artifacts/protocol/README.md)
-covers the optional Rust checkout and patch. The authors have not established
-the security of a complete dark clearinghouse. All inputs are synthetic except
-for historical model-derived aggregate measurements identified in the trail.
-
-## Rebuild the documents
-
-The ZIP contains editable UTF-8 text, Python sources, the included fonts,
-their licenses and a curated evidence tree. With Python 3.12 and ReportLab
-4.4.10 installed, run from the extracted directory
+The archive includes the rendered supplement and the two vector figures.
+From the top of the extracted archive, with TeX Live and Python installed, run
 
 ```sh
-python3 -B build.py preprint.pdf
-python3 -B trail.py trail-rebuilt.pdf
+python3 -B compile.py build
 ```
 
-The programs take their layout, content and data from this directory. They do
-not need a network connection. The output includes figures,
-internal reference links, PDF outlines and external bibliographic links.
-Source references in the research trail point to files at specific workshop
-revisions. Some material is provided only as an archival measurement, and some
-references require repository access. No personal correspondence, raw prompts,
-wallet material, trained model weights or full compilation caches are included.
+This runs pdfLaTeX three times for each document in an isolated temporary
+directory. It needs no network or workshop checkout. We tested Python 3.12
+with TeX Live 2022, newtx, microtype, enumitem, caption, hyperref, balance
+and booktabs. To redraw the figures from the data instead of using the
+supplied vector files, install ReportLab 4.4.10 and run
 
-In a workshop checkout the files in `evidence/` are read from the repository
-root instead. The build uses Matplotlib's bundled STIX and DejaVu TrueType
-files when `fonts/` is absent. Set PAPER_FONTS to that font directory if
-the packages live in different Python environments. `package.py` runs from
-the workshop tree and assembles a local deposit folder without contacting
-Zenodo. The document build does not require the packaging script.
+```sh
+python3 -B figures.py .
+python3 -B compile.py build
+```
 
-## Evidence guide
+In the workshop checkout, `python3 -B release.py` produces the versioned
+PDFs, metadata and ZIP under output/pdf. The checkout also requires
+Matplotlib's DejaVu Sans fonts or PAPER_FONTS pointing to the folder with
+them. The ZIP includes the two fonts and their license. The release script
+writes only local files.
 
-| Sections | Material |
+## Reproducing the claims
+
+[The artifact instructions](artifacts/README.md) distinguish portable
+arithmetic checks, optional numerical optimizations and a separate local
+Rust replay. For the most complete portable suite run
+
+```sh
+python3 -B artifacts/check.py --scipy
+python3 -B artifacts/eager_control.py
+```
+
+The first command includes Lean 4.37.0-rc2 and a numerical SciPy check.
+The second requires NumPy and cryptography with HPKE support. The exact
+inputs and count conventions are recorded in artifacts/measurements.csv.
+
+| Section | Evidence |
 |---|---|
-| 2–3 | JointObservation, SlotPrivacy, private-dispatch.py |
-| 4–5 | DarkLadder, dark-ladder.py, claim_laws.py, tree_law.py, claim_floor.py |
-| 6–7 | OpenMarket, DecisionInterface, PrefixNet, CommonPlan |
-| 8 | BranchRights, Activity.Core, branch_rights.py |
-| 9 | artifacts/measurements.csv, turnover.json, open-measurements.json and eager_control.py |
-| 10 | artifacts/protocol, PermissionCircuit and the separate classifier test at revision 4124cd8a1 |
-| 11 | ChoiceResource, SwitchChoice and the archived score-refinement measurements at revision 4124cd8a1 |
+| 2 | OpenMarket, BonsaiContinuation, DecisionInterface and JointObservation |
+| 3 | PrefixNet, CommonPlan and prefix_net.py |
+| 4 | private-dispatch.py, SwitchChoice and SlotPrivacy |
+| 5 | DarkLadder, dark-ladder.py, claim_laws.py, tree_law.py and claim_floor.py |
+| 6 | Activity.Core, BranchRights and branch_rights.py |
+| 7 | turnover.json, open-measurements.json, measurements.csv and eager_control.py |
+| 7.3 | artifacts/protocol and the separate permit experiment at revision 4124cd8a1 |
+| 8 | GlobalMinimum, ClippedSignal, DecisionTube, OneSeam and the inference experiments |
+| 9 | ChoiceResource, soft_support.py, refine_plan.py and the ingress experiment |
+| 10 | IndependentCover and the recovery case studies |
 
-For a list of the exact Lean results queried see artifacts/expected.txt.
-The data and code inventory is relative to the repository root at
-`b909e5bd01978c26f4c300bc5656a4e1543deb4e` except where an additional
-version or patch is given. The root directory of the archive contains a
-SHA-256 file list. Its entries do not include the list itself.
+The ZIP includes selected files from workshop revision
+`b909e5bd01978c26f4c300bc5656a4e1543deb4e` under evidence/. Some numbers
+are historical measurements. The portable checks do not replay the
+million-ticket workload or private communications. The archive also includes the fixed-readout aggregate JSON, without the model checkpoint or hidden-state captures. The full Rust proof
+experiment requires a separate source checkout at its specified revision.
+The supplementary source links refer to that research repository, which
+may require access. The 25 Lean modules and 126 named axiom checks do not
+prove the security of a composed clearinghouse.
 
-## Attribution
+For two additional negative controls from Section 9 run
+`python3 -B evidence/docs/notes/epoch-mpc/soft_support.py` and
+`python3 -B evidence/docs/notes/epoch-mpc/refine_plan.py`. The latter
+reruns a timing experiment. Machine speed will affect the medians.
 
-The text is a preprint. Its disclosure is on page 12. Existing code keeps
-its original notices. The Cargo workspace declares Apache-2.0 OR MIT for
-the Rust packages included here by patch. Relevant license texts and the
-font redistribution notices accompany the extracted archive. This archive
-adds no license grant to third party materials.
+The supplementary technical discussion includes the protected-register,
+rounding and probability-flow controls. Run the following from the
+extracted archive. The last two numeric controls require NumPy.
+
+```sh
+python3 -B artifacts/depot_control.py
+python3 -B evidence/scripts/epoch27/sort_energy.py
+python3 -B evidence/scripts/epoch27/kl_coupling.py
+python3 -B evidence/scripts/epoch27/one_seam.py
+python3 -B evidence/docs/notes/epoch-mpc/market_tube.py
+```
+
+The main text includes component experiments, negative results and models
+with different boundaries. The rights after upgrade and reference to the
+semantic VM in Section 10 draw on the workshop notes
+[SemVM cuts](https://github.com/emberian/dregg-winter-workshop/blob/b909e5bd0/docs/foundations/semvm-cuts.md),
+[live agent upgrade](https://github.com/emberian/dregg-winter-workshop/blob/b909e5bd0/docs/notes/live-agent-upgrade.md)
+and [provider choice](https://github.com/emberian/dregg-winter-workshop/blob/b909e5bd0/docs/notes/stapled-api.md).
+
+## Release history and rights
+
+This version rewrites [v0.1.0](https://doi.org/10.5281/zenodo.25310949)
+as a continuous article, ties its shared-policy counterexample to the wallet
+experiment, and adds failed reductions and evidence. The earlier layout
+can be recovered from workshop commit 69ad230d7.
+
+The text is licensed under CC BY 4.0. Existing code retains its original
+notices. The Cargo workspace declares Apache-2.0 OR MIT for the Rust
+packages included by patch. The accompanying font files carry their own
+license. The archive includes a SHA-256 manifest for all other files.

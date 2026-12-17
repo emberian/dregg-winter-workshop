@@ -1,0 +1,52 @@
+\section{What verification can discard}
+\label{sec:intervention}
+
+The allocation and proof experiments leave one design choice open. Should a verifier reproduce a particular computation, certify a decision, or retain what it needs to answer a class of future questions? A parallel investigation of neural inference made the difference measurable.
+
+\subsection{A decision with an edit budget}
+
+Suppose an integer score vector \(z\) has winner \(w\), with smaller indices winning ties. A client may increase any one coordinate by at most \(B\). For a challenger \(j\ne w\) the smallest winning increase is
+\[
+    d_j=z_w-z_j+\yes[j>w].
+\]
+A sufficient label consists of the winner and the thresholds \(\min(d_j,B+1)\). Conversely a client can distinguish different winners with no adjustment. For differing capped thresholds it can apply the smaller one to the corresponding challenger. In the model of exact queries from retained state, every sufficient label must preserve those distinctions. A verifier with access to additional witnesses or recomputation has different costs.
+
+We tested this label on 72 recorded Bonsai 2.5 27B vocabulary readouts with 248,320 entries each. The binary32 scores in this fixture converted exactly to integer ticks of \(2^{-43}\) logit units. The editing experiment used fixed prefixes, exact comparisons and no feedback into the model. For a maximum increase of one logit there were 15 additional possible winners across the 72 decisions. At 32 logits there were 15,897,268. A particular sparse encoding went from 439 bytes at one logit to about 131 MB at 32, exceeding the 71.5 MB of original scores. Minimal distinctions need not give a compact serialization. These are archived aggregate counts, excluding commitments, metadata and computation of the scores.
+
+For markets, let nonnegative integer slacks sum to each plan's regret relative to a fixed optimum. If a subsequent edit changes relative costs of any two plans by at most \(B\), capping each local slack at \(B+1\) preserves every possible winner and its tie priority. Every modified plan still loses to an original optimum, and the remaining plans have unchanged relative costs. This makes a choice of permitted interventions an explicit parameter of the representation.
+
+\subsection{Can a joint calculation certify itself?}
+
+A clear experiment used the same 69-gate factor graph in two ways. Under sum-product it evaluated a probabilistic model. Under ranked min-plus it chose a route. Replacing one shared variable by two independently chosen copies changed a posterior from \(606/960\) to \(1/2\) in the first interpretation. In the second it let both routes use the same permit. An audit of the isolated factors would miss the missing equality.
+
+For a different control, fix a directed incidence matrix \(D\), costs \(c=Wx\) and proposed reduced costs \(r=c-D^\top\pi\). A circulation \(h\) has \(Dh=0\), so
+\[
+       \langle h,r\rangle = \langle W^\top h,x\rangle.
+\]
+The unknown potentials cancel. Given a fixed non-gradient defect over the field of five elements, a uniform circulation misses it with probability \(1/5\). This is just the kernel fraction of a nonzero linear functional. A four-edge example also admitted an integer route of cost \(2\) instead of \(-3\) on every challenge because the difference vanished modulo five. Range bounds for integer lifting, feasible flows and complementary slackness remain necessary.
+
+Even in exact arithmetic a useful identity may arrive at the wrong time. In a finite control, exposing the cost shift to the solver before its flow was fixed allowed an imbalanced flow to meet the scalar equality under all 15,625 tested keys. A freshly chosen check against a fixed imbalance missed it in 3,125 cases. These are arithmetic tests. A protocol must bind its inputs and hide any information the separate terms would disclose.
+
+\subsection{When errors cannot cancel}
+
+A saturated inventory update and a clipped neural activation share a useful special case. Let \(z\) be the signed input, \(y\) a proposed output in \([0,c]\), and \(z-y=u-\ell\) with \(u,\ell\ge0\). Then
+\begin{align}
+  y^2+(z-y)^2+2cu-z^2
+     &=2((c-y)u+y\ell)\nonumber\\
+     &\ge0.\label{eq:clip}
+\end{align}
+For \(c>0\), equality forces clipping and the correct spills. A chain of such nonnegative defects has sum zero precisely when every step is exact, provided each input really is the appropriate function of its predecessor. The inequalities and the wiring are part of the proof obligation.
+
+For public requests of \(+1\) or \(-1\), allow each candidate either to move by one in the requested direction or to stay in range. An erroneous refusal of an upward move at \(x\) costs \(2(c-x)\) under (\ref{eq:clip}), and a downward refusal costs \(2x\). The intermediate squares telescope after expanding the unit increments. A valid update is nonexpansive. Thus a summed defect \(D\) bounds terminal absolute error by \(D/2\) from a common start. For several channels the sum of the absolute errors obeys the same bound using the total defect. A proposed winner survives all later edits of spread at most \(C\) if every tie-aware switching threshold exceeds \(D/2+C\).
+
+The bound often abstains. Across 178,608 small two-channel histories and edit budgets it certified 7,251 decisions, including 4,051 with positive defect. Every certified decision was correct. In another 87,095 cases the decision was stable but the test did not certify it. A second way to fail is to inspect only the endpoint. Of 244 locally admissible scalar histories, 58 contained an incorrect transition and still ended at the correct value.
+
+\paragraph{A comparison with lossless layers.}
+For an orthogonal mixer and a descending pair sort, allow outputs \(h,l\) for inputs \(a,b\) whenever \(h+l=a+b\) and \(h\ge a,b\). The change in squared norm is \(2(h-a)(h-b)\ge0\). The true execution uniquely minimizes the terminal norm over these linear constraints. In fact the feasible terminal set is convex, and the exact output \(x_L\) is its closest point to zero. For any feasible \(y_L\) this gives
+\[
+ \|y_L-x_L\|^2\le \|y_L\|^2-\|x_0\|^2.
+\]
+A winning margin whose square exceeds twice this excess certifies the winner. A one-tick outward error between two already separated values can cost much more energy than its squared distance, making this test conservative.
+
+We tested a synthetic 64-layer, width-128 network of signed permutations, normalized four-point Walsh transforms and pair sorting. At two fractional bits all 128 rounded outputs had the correct winner, yet the energy test certified none. At eight bits it certified 16. Accounting for the mandatory outward half-tick rounding separately raised coverage to 124 at eight bits, but only six at two bits. That accounting needs additional parity and product checks. The supplement derives the bound and distinguishes the real-valued argument from the integer results verified in Lean.
+

@@ -1,20 +1,20 @@
-# Deposit notes
+# Published preprint
 
 **What Can a Dark Market Leave Undecided?**
 Private policies, deferred allocation, and the cost of observation
 
-Ember Arlynx · English · Preprint 0.1.0
+Ember Arlynx. Published on Zenodo under CC BY 4.0. The bundled code and
+fonts retain their own notices.
 
-The local release directory is `output/pdf/dark-coordination-v0.1.0`. For a
-single record use the preprint PDF and source ZIP. The ZIP contains the
-six-page research trail PDF, the same one supplied separately for convenience.
-Use the JSON for draft metadata. No record or DOI is implied by these files.
+- [Current article v0.2.0](https://doi.org/10.5281/zenodo.25311238)
+- [Earlier v0.1.0](https://doi.org/10.5281/zenodo.25310949)
 
-The metadata proposes CC BY 4.0 for the text, subject to creator approval.
-Keep the original source and font license notices. Check creator attribution,
-release date and rights before public release. The study is a preprint.
-The research trajectory is an edited account with evidence locators and
-contains no raw conversation logs.
+The second version uses continuous two-column LaTeX. The preprint is 14 pages.
+The ZIP contains the five-page supplement, the editable paper and its figures,
+the arithmetic experiments, a Lean suite and the optional protocol patch.
+The local directory is `output/pdf/dark-coordination-v0.2.0`.
+Both public downloads were checked byte for byte without credentials.
 
-For a local check in this checkout use the offline mode of the existing
-[metadata helper](../syndropil/zenodo_draft.py). Leave its upload mode off.
+The earlier [coverage audit](coverage.md) applies only to the first version.
+Sections 4, 6, 8, 9 and 10 of the second version address the main gaps.
+The supplement distinguishes the experimental record from open design questions.

@@ -1,0 +1,96 @@
+\section{Further experiments}
+
+\subsection{A protected register}
+
+Fix a sequence of maps and the final observation. At cut \(i\), write \(S_i(x)\) for the observation obtained by applying the suffix to state \(x\). A protected register must let a checker with the reference final pair distinguish any one state substitution with an unchanged incoming register. All later steps are faithful. In this model the minimum number of register values is the largest size of any inverse image of any \(S_i\).
+
+For necessity, hold the incoming register and the suffix observation fixed. Every possible starting state in that fiber must give a different register value. For attainment, assign distinct codes \(a_i\) within each fiber, reusing codes across different observations. At step \(i\) add
+\[
+ a_i(x)-a_{i+1}(F_i(x))
+\]
+modulo the register size for intended transition \(F_i\). At termination add the terminal code. All additions along a correct suffix telescope to its initial code. Using the reported successor in place of \(F_i(x)\) would make even incorrect links telescope. The result is about observability. A second substitution can cancel the first, and a party free to report a register without accounting for its updates can simply report the desired value.
+
+\subsection{Separating mandatory rounding}
+
+In the paper's sorting experiment each four-point Walsh tile has a common numerator parity. Write \(a,b\) for the doubled comparator inputs in candidate ticks and \(t\in\{0,1\}\) for their common parity. For integer outputs \(h,l\) require
+\[
+  2(h+l)=a+b,\qquad 2h-t\ge\max(a,b).
+\]
+The pre-round pair is \((2h-t,2l+t)\). Subtracting its squared norm from that of \((2h,2l)\) leaves \(4t(h-l)-2t^2\). If \(D\) is the boundary excess of squared norm, the remaining charge is
+\begin{align*}
+   &4D-\sum[4t(h-l)-2t^2]\\
+   &\quad=\sum 2(2h-t-a)(2h-t-b)\ge 0.
+\end{align*}
+Require equality. Every pre-round pair then sorts its actual candidate inputs correctly. The only remaining errors are forced outward half-tick moves. With \(M\) odd pairs in \(L\) nonexpansive layers the final squared distance is at most \(LM/2\) by the triangle and Cauchy inequalities. Each pair contributes squared length \(1/2\). The sufficient test for winning margin \(m\) is \(m^2>LM\). Proving the parities, products and wiring still costs work.
+
+\begin{table}[tbp]\centering\small
+\caption{A fixed 64-layer network, exact dyadic reference and the same 128 inputs for each precision. Both certification columns count decisions.}
+\begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}rrrr@{}}
+\toprule
+Fractional bits & Same winner & Raw test & Adjusted test\\
+\midrule
+0&127&0&0\\
+1&126&0&0\\
+2&128&0&6\\
+3&128&0&36\\
+4&128&0&78\\
+5&128&0&103\\
+6&128&0&113\\
+8&128&16&124\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+\subsection{Changing the explanation of a flow}
+
+Consider a fixed row-stochastic kernel \(K\), true masses \(p\) and candidate masses \(q\). A nonnegative flow \(f\) with row sums \(q\) and column sums \(b\) explains one transition. By the chain rule for relative entropy on the two joint laws, followed by marginalization,
+\[
+ D_{\rm KL}(b\Vert pK)\le D_{\rm KL}(q\Vert p)+
+ \sum_{ij} f_{ij}\log\frac{f_{ij}}{q_i K_{ij}} .
+\]
+Starting at the same distribution, sum these charges along the computation. For top two proposed terminal probabilities \(u>v\), a different winner requires a divergence of at least
+\[
+ u\log\frac{2u}{u+v}+v\log\frac{2v}{u+v}.
+\]
+To minimize divergence subject to a rival winning or tying, pool the competing pair at its mean, leaving the other probabilities unchanged. For fixed \(u\) this expression decreases as \(v\) increases, so the runner-up is cheapest. Strict inequality avoids ambiguity at ties.
+
+The actual rounding flows need not minimize this cost. For positive \(K\), choose a nonzero nonnegative vector \(w\). In column notation put \(z=Kw\) and \(e=b-w\odot K^\top(q/z)\), with elementwise vector operations. Then
+\[
+ f_{ij}=q_i(K_{ij}w_j/z_i+e_j)
+\]
+has the required marginals. The correction has zero sum. Require \(e_j\max_i z_i+w_j\min_i K_{ij}\ge0\) for all \(j\) to ensure nonnegativity. The arithmetic control upper-bounds the cost by the chi-squared divergence using \(\log x\le x-1\) and lower-bounds the threshold by the first two positive terms of its series in \((u-v)/(u+v)\). It also tests rounding each charge up and the threshold down to multiples of \(2^{-32}\).
+
+\begin{table}[tbp]\centering\small
+\caption{Four states, eight steps and 128 synthetic fixtures. The two tests have identical candidate marginals. The alternative can abstain if nonnegativity is uncertain.}
+\begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}rrrr@{}}
+\toprule
+Mass units & Same winner & Original & Alternative\\
+\midrule
+16&107&0&0\\
+64&124&4&38\\
+256&127&66&96\\
+1,024&128&117&124\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+The rounded sums preserved all decisions in the table. The computation still forms exact step quantities before rounding. Intermediate arithmetic and dense kernel applications can be expensive. More importantly, a change in coupling may change a path-dependent right. A certificate for the terminal distribution would be inadequate for a promise about who pays whom.
+
+\subsection{The limit of the preview experiment}
+
+A complete snapshot gives its observer enough information to evaluate every offer. In an open market a holder may own just one input, and another principal may retain the discretion to withhold an essential contribution. Treating every reply as available can remove the central problem from the model.
+
+\balance
+A retry after a lost reply should recover the same authorized effect. Giving it a different book to evaluate could add a valuable option. Refusing every retry would protect exclusivity while destroying recovery. A future experiment must demonstrate both properties under the same departures, retained credentials and rules of admission.
+
+The arithmetic experiments above are separate from the three-process ledger. None was used to release a wallet claim. Enforcing independent consent and replacing proof systems while holders remain offline are open questions.
+
+\subsection{What remains conjectural}
+
+We had treated a capability to observe an intermediate balance as an obstacle to deleting that checkpoint. A more precise statement depends on the holder's program. If the only operation is to choose one of two terminal balances, retaining the choice may suffice. If the operation can introduce new dependencies after seeing a partial result, a terminal pair can discard a legal continuation. We do not have a compiler that infers this distinction for arbitrary interactive programs.
+
+The distinction also matters for changes of operator. The depot calculation in the paper preserves the same requested location through several epochs. An observer can remember all previously provisioned sets. Replacing a service while testing only the newest epoch ignores that record. In the two-depot cover of a four-depot system the expected intersection after three independent provisioning choices is \(10/9\) sites. The older view is part of the privacy test even if nobody kept the corresponding old code. The supplied finite check enumerates 162 laws using two to seven depots and fixed or refreshed sets for up to three epochs.
+
+We also considered the much longer horizon of an offline holder returning after a change of verification scheme. A fresh archive proof about the bytes of an old commitment can authenticate those bytes. If the old verification relation admits two distinct claims against those same bytes, the outer predicate alone cannot tell them apart. Preserving the claimant's authority and preserving the archive pose different problems. The experiment establishes no general impossibility of long-term private recovery.
+
+These problems share an asymmetry. The operator may replace its own implementation. It cannot replace an independent principal's decision with a prediction and assume the same authority. A language for transferable, privately exercised rights would need to distinguish the choices assigned to an operator, the choices retained by absent participants and the observations that survive either party's departure.
