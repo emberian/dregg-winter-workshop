@@ -498,11 +498,11 @@ theorem challenge_spec {s : St} (h : Inv S s) :
 /-- **A value taken from the exports stream.** -/
 theorem given_spec {s : St} (h : Inv S s) :
     Spec S s given True
-      (fun a s' => Holds S s' a (extAt S 2 s.epos) ∧ s'.cur = s.cur ∧ s'.epos = s.epos + 5) := by
-  have hm : Spec S s (modifyGet fun st => (st.epos, { st with epos := st.epos + 5 }) : VM Nat) True
-      (fun a s' => a = s.epos ∧ s'.cur = s.cur ∧ s'.epos = s.epos + 5) :=
+      (fun a s' => Holds S s' a (extAt S 2 s.epos) ∧ s'.cur = s.cur ∧ s'.epos = s.epos + 6) := by
+  have hm : Spec S s (modifyGet fun st => (st.epos, { st with epos := st.epos + exportWords }) : VM Nat) True
+      (fun a s' => a = s.epos ∧ s'.cur = s.cur ∧ s'.epos = s.epos + 6) :=
     ⟨ext_of_rops h rfl rfl, rfl, rfl, rfl⟩
-  show Spec S s ((modifyGet fun st => (st.epos, { st with epos := st.epos + 5 }) : VM Nat) >>=
+  show Spec S s ((modifyGet fun st => (st.epos, { st with epos := st.epos + exportWords }) : VM Nat) >>=
     fun off => value (.input 2 off)) _ _
   refine Spec.bindT hm ?_
   rintro off s1 hE ⟨ho, hc, he⟩
@@ -512,21 +512,21 @@ theorem given_spec {s : St} (h : Inv S s) :
 
 /-- **An export**: the check that the next field value of the exports stream is the register's. -/
 theorem export1_spec {s : St} (h : Inv S s) {v : V} {x : BinExt320} (hv : Holds S s v x) :
-    Spec S s (export1 v) (extAt S 2 s.epos = x) (fun _ s' => s'.cur = s.cur ∧ s'.epos = s.epos + 5) := by
+    Spec S s (export1 v) (extAt S 2 s.epos = x) (fun _ s' => s'.cur = s.cur ∧ s'.epos = s.epos + 6) := by
   show Spec S s (given >>= fun g => assertEq g v) _ _
   refine Spec.bindT (given_spec h) ?_
   rintro g s1 hE ⟨hg, hc, he⟩
   exact (assertEq_spec hE.inv hg (hv.mono hE)).conseq Iff.rfl
     fun _ s2 _ hq => ⟨hq.1.trans hc, hq.2.trans he⟩
 
-/-- **Exports**: value `i` of the list is checked against the exports stream at `epos + 5 i`. -/
+/-- **Exports**: value `i` of the list is checked against the exports stream at `epos + 6 i`. -/
 theorem export_spec {s : St} (h : Inv S s) (vs : List V) (xs : Nat → BinExt320)
     (hv : ∀ i (hi : i < vs.length), Holds S s vs[i] (xs i)) :
-    Spec S s («export» vs) (∀ i, i < vs.length → extAt S 2 (s.epos + 5 * i) = xs i)
-      (fun _ s' => s'.cur = s.cur ∧ s'.epos = s.epos + 5 * vs.length) := by
+    Spec S s («export» vs) (∀ i, i < vs.length → extAt S 2 (s.epos + 6 * i) = xs i)
+      (fun _ s' => s'.cur = s.cur ∧ s'.epos = s.epos + 6 * vs.length) := by
   refine (Spec.forM export1 vs
-    (fun i s' => s'.cur = s.cur ∧ s'.epos = s.epos + 5 * i ∧ ∀ j (hj : j < vs.length), Holds S s' vs[j] (xs j))
-    (fun i => extAt S 2 (s.epos + 5 * i) = xs i) ?_ s h ⟨rfl, rfl, hv⟩).conseq Iff.rfl
+    (fun i s' => s'.cur = s.cur ∧ s'.epos = s.epos + 6 * i ∧ ∀ j (hj : j < vs.length), Holds S s' vs[j] (xs j))
+    (fun i => extAt S 2 (s.epos + 6 * i) = xs i) ?_ s h ⟨rfl, rfl, hv⟩).conseq Iff.rfl
     fun _ s' _ hq => ⟨hq.1, hq.2.1⟩
   rintro i hi s1 h1 ⟨hc, he, hh⟩
   refine (export1_spec h1 (hh i hi)).conseq (by rw [he]) ?_
@@ -554,7 +554,7 @@ theorem absorbPinned_spec {s : St} (h : Inv S s) (w : BitVec 64) :
 value of the exports stream and records its offset with `b`. -/
 theorem skipExport_spec {s : St} (h : Inv S s) (b : Bool) :
     Spec S s (skipExport b) True
-      (fun _ s' => s'.cur = s.cur ∧ s'.epos = s.epos + 5 ∧ s'.consts = (s.epos, b) :: s.consts) :=
+      (fun _ s' => s'.cur = s.cur ∧ s'.epos = s.epos + 6 ∧ s'.consts = (s.epos, b) :: s.consts) :=
   ⟨ext_of_rops h rfl rfl, rfl, rfl, rfl⟩
 
 #assert_std_axioms value_spec lin_spec add_spec assertEq_spec recv1_spec challenge_spec given_spec export_spec

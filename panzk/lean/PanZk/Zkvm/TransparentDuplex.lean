@@ -941,7 +941,9 @@ arena,
   `O (stateW + i) = (stateOf (perm rounds) calls A)[i]` for `i < 25`;
 * its commitment root is the six words of `A` from `rootPos`;
 * its claim (`cv` coordinates, then the value, five words each) is the
-  `5 (cv + 1)` words of `E` from `claimOff`;
+  `cv + 1` field values of `E` from `claimOff`, six words apart
+  (`TransparentVm.exportWords`): limb `k` of value `j` is word
+  `claimOff + 6 j + k`;
 
 and a record of the opening's relocated entry on `O`'s cell derives with
 status `0`. Who discharges the hypotheses: `driver_sound_real`'s; `hop` is how
@@ -956,15 +958,15 @@ theorem opening_inputs (steps : List Step) (calls : List (Nat × Bool)) (op : Op
     (∀ i < 25, heapStream heap (heap (r.arg0 + 1#64)).2 (stateW + i) =
       (stateOf (perm rounds) calls (heapStream heap (heap r.arg0).1)).getD i 0#64) ∧
     (∀ i < 6, heapStream heap (heap (r.arg0 + 1#64)).2 (rootW + i) = heapStream heap (heap r.arg0).1 (rootPos + i)) ∧
-    (∀ i < 5 * (cv + 1),
-      heapStream heap (heap (r.arg0 + 1#64)).2 (claimW + i) = heapStream heap (heap (r.arg0 + 1#64)).1 (claimOff + i)) ∧
+    (∀ j ≤ cv, ∀ k < 5, heapStream heap (heap (r.arg0 + 1#64)).2 (claimW + 5 * j + k) =
+      heapStream heap (heap (r.arg0 + 1#64)).1 (claimOff + 6 * j + k)) ∧
     ∃ f ret fuel, PanZk.Zkvm.ExecLookup.Derives (Runs (book steps calls op) heap (realSponge rounds dom))
       ⟨BitVec.ofNat 64 (4 + TransparentEmit.nRegions steps), 0#64, 0#64, f, ret, fuel, 0#64, [(heap (r.arg0 + 1#64)).2]⟩ := by
   obtain ⟨-, hT, -, hb, -, hentry⟩ := driver_sound_real steps calls op hchk heap rounds dom r hder hreg hsel hstatus
   rw [hop] at hb
   have B := bind_accepts _ _ hb
   have hd : TransparentEmit.drawnWords calls = 17 * drawn calls := rfl
-  refine ⟨fun i hi => ?_, fun i hi => ?_, fun i hi => ?_, hentry⟩
+  refine ⟨fun i hi => ?_, fun i hi => ?_, fun j hj k hk => ?_, hentry⟩
   · have := B (1, TransparentEmit.drawnWords calls + 5 * (i / 5), 3, stateW + 5 * (i / 5))
       (by simp only [bindPairs, List.mem_append, List.mem_map, List.mem_range]; exact Or.inl (Or.inl ⟨i / 5, by omega, rfl⟩))
       (i % 5) (Nat.mod_lt _ (by decide))
@@ -985,12 +987,10 @@ theorem opening_inputs (steps : List Step) (calls : List (Nat × Bool)) (op : Op
       rw [laneStreams_three, show rootW + 1 + 4 = rootW + i by omega, show rootPos + 1 + 4 = rootPos + i by omega]
         at this
       exact this.symm
-  · have := B (2, claimOff + 5 * (i / 5), 3, claimW + 5 * (i / 5))
-      (by simp only [bindPairs, List.mem_append, List.mem_map, List.mem_range]; exact Or.inr ⟨i / 5, by omega, rfl⟩)
-      (i % 5) (Nat.mod_lt _ (by decide))
+  · have := B (2, claimOff + 6 * j, 3, claimW + 5 * j)
+      (by simp only [bindPairs, List.mem_append, List.mem_map, List.mem_range]; exact Or.inr ⟨j, by omega, rfl⟩) k hk
     simp only at this
-    rw [laneStreams_three, show claimW + 5 * (i / 5) + i % 5 = claimW + i by omega,
-      show claimOff + 5 * (i / 5) + i % 5 = claimOff + i by omega] at this
+    rw [laneStreams_three] at this
     exact this.symm
 
 /-! ## 5. From a satisfied parent trace to the child's steps -/

@@ -20,7 +20,11 @@ so stream offsets are fixed when the book is emitted:
 * stream 1 holds the 17 rate words of every drawn-from call, concatenated, so
   consecutive draws are consecutive words even across a call boundary;
 * stream 2 holds what a run exports to the rest of the book (its table claims
-  and public-matrix claims) and what it takes as given from there. -/
+  and public-matrix claims) and what it takes as given from there, each field
+  value in six words (`exportWords`): its five limbs, then a word no program
+  reads. Every exports offset is then a multiple of six, a whole number of
+  cells, so two runs whose programs differ only in where their exports start
+  have equal programs relative to their origins. -/
 
 namespace PanZk.Zkvm.TransparentVm
 
@@ -155,9 +159,13 @@ def mul (a b : V) : VM V := value (.mul a b)
 def assertZero (a : V) : VM Unit := check (.zero a)
 def assertEq (a b : V) : VM Unit := do assertZero (← add a b)
 
+/-- The words a field value takes in the exports stream: five limbs and one
+unread word, so that every value starts on a cell. -/
+def exportWords : Nat := 6
+
 /-- The next field value of the exports stream, taken as given. -/
 def given : VM V := do
-  let off ← modifyGet fun st => (st.epos, { st with epos := st.epos + 5 })
+  let off ← modifyGet fun st => (st.epos, { st with epos := st.epos + exportWords })
   value (.input 2 off)
 
 /-- State that the next field value of the exports stream is `v`. -/
@@ -170,7 +178,7 @@ constant `b`, without reading it: a coordinate of a lifted claim that the
 closing step checks (`TransparentClosing.claimPoint`). `St.consts` records it,
 and the emitter writes no book unless the closing step checks it. -/
 def skipExport (b : Bool) : VM Unit :=
-  modify fun st => { st with epos := st.epos + 5, consts := (st.epos, b) :: st.consts }
+  modify fun st => { st with epos := st.epos + exportWords, consts := (st.epos, b) :: st.consts }
 
 /-- `eq(x, y) = Π_i (1 + x_i + y_i)` in characteristic two. -/
 def eqEval (xs ys : List V) : VM V := do

@@ -94,11 +94,11 @@ abbrev Pair := Nat × Nat × Nat × Nat
 opening's arena: the 25 words after `qTail` of the drawn stream and the start
 state; words `rootPos .. rootPos + 5` and `rootPos + 1 .. rootPos + 6` of the
 absorbed stream and the root; the `cv + 1` field values from `claimOff` of the
-exports and the claim. -/
+exports (six words apart, `TransparentVm.exportWords`) and the claim. -/
 def bindPairs (qTail rootPos claimOff cv stateW rootW claimW : Nat) : List Pair :=
   (List.range 5).map (fun j => (1, qTail + 5 * j, 3, stateW + 5 * j)) ++
     [(0, rootPos, 3, rootW), (0, rootPos + 1, 3, rootW + 1)] ++
-    (List.range (cv + 1)).map (fun j => (2, claimOff + 5 * j, 3, claimW + 5 * j))
+    (List.range (cv + 1)).map (fun j => (2, claimOff + 6 * j, 3, claimW + 5 * j))
 
 /-- The program of one pair `k`: its two field values (registers `3 k`,
 `3 k + 1`), their sum (`3 k + 2`) and the check that the sum is zero. -/

@@ -22,6 +22,6 @@
 21 aligned_link 57877 59843
 22 wiring 59843 60006
 900 end 60006 60517
-800 pins 10803 15913 16029 21139 21255 26365 26481 31591 31707 36817 36933 42043 42159 47269
+800 pins 10803 15913 16029 21139 21255 26365 26481 31591 31707 36817 36933 42043 42159 47269 47385 52505 52631 57751
 1000 replay 0 60517
-# opening 1100: the binding step and the opening, 97 duplex calls; root at absorbed word 290, claim at export word 6365
+# opening 1100: the binding step and the opening, 97 duplex calls; root at absorbed word 290, claim at export word 7638
