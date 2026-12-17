@@ -171,7 +171,7 @@ name = "panzk-cycle-tab-emit"
 root = "PanZk.Zkvm.CycleTabEmit"
 
 # The bound opening books (PanZk.Zkvm.FpPcs); the registered q22 parallel book is
-# `lake exe panzk-fp-pcs-emit --positional --parallel DIR 22 148 grammar0.txt,grammar3.txt source.txt`.
+# `lake exe panzk-fp-pcs-emit --positional --parallel DIR 22 190 grammar0.txt,grammar3.txt source.txt`.
 [[lean_exe]]
 name = "panzk-fp-pcs-emit"
 root = "PanZk.Zkvm.FpPcs"
