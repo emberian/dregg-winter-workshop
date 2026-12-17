@@ -66,8 +66,11 @@ def KeyIn (cs : List (BitVec 64)) (s : Bytes) : Prop :=
 /-- The book sponge as a function: four words of eight. -/
 abbrev Hash8 := List (BitVec 64) → List (BitVec 64)
 
-/-- The sponge relation of `H`: a reply is `H` of the eight words hashed. -/
-def spongeOf (H : Hash8) : SpongeRel := fun l => l.drop 8 = H (l.take 8)
+/-- The sponge relation of `H`: a one-block query (eight words and their four-word reply) is `H`
+of the eight words; other queries (the 50-word permutation instances of `val_commit_block`) are
+left to the relation that admits them. The relation `trace_sound_real` exports for a
+`turboShake12` book implies this one for `H = spongeOutOf 12 0x1F` (`CallSound.real_spongeOf`). -/
+def spongeOf (H : Hash8) : SpongeRel := fun l => l.length = 12 → l.drop 8 = H (l.take 8)
 
 /-- The ciphertext length of a protected record: without its header and tag. -/
 def ctLenOf (rec : Bytes) : Nat := rec.length - 21
