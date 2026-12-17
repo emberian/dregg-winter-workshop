@@ -76,9 +76,7 @@ use dsig_field::rng::XofRng;
 use dsig_realcrypto::sha256::sha256;
 use dsig_slab::binext_mul::{BinExtSystem, SLOT_WORD_STRIDE, SimdBinExtMulCo, SimdBinExtMulProof};
 use dsig_slab::channel::{ChannelCo, ChannelPort, ChannelProof};
-use dsig_slab::intmul::{
-    IntMulCo, IntMulInstance, IntMulMode, IntMulProof, mul_u64_to_u128,
-};
+use dsig_slab::intmul::{IntMulCo, IntMulProof, MulShape, mul_u64_to_u128};
 use dsig_slab::adjacent_link::{AdjacentHost, AdjacentLinkCo, AdjacentLinkProof, PublicTable, RecordSource, StaticSource, StaticTarget};
 use dsig_slab::aligned_link::{AlignedHost, AlignedLinkCo, AlignedLinkProof, AlignedPort};
 use dsig_slab::keccak::{KeccakCo, KeccakSponge1BlockCo, SpongeProof, State as KeccakState, Variant as KeccakVariant};
@@ -94,7 +92,7 @@ use dsig_slab::word_ops::{
 use dsig_slab::zk::{ZkSlabError, ZkSlabOpening, ZkSlabProver, ZkSlabVerifier};
 use dsig_slab::{Axis, CoProver, CoVerifier, Layout, SegId, SlabOpening, SlabProver, SlabVerifier};
 
-use crate::bundle::{INTMUL_OFF_A, INTMUL_OFF_B, INTMUL_OFF_C, WordMulBinding};
+use crate::bundle::WordMulBinding;
 use crate::simd_jit::CompiledWordWitness;
 
 pub(crate) const PROTOCOL_BINPCS: &[u8] = b"panzk-zkvm/sem-vm/binpcs/v8";
@@ -3578,7 +3576,8 @@ impl SemVmProgram {
             specs.push((c.seg(), vec![cut(KeccakCo::vars(1usize << c.lane_vars), axes)?]));
         }
         if let Some(lm) = shape.intmul_log_n {
-            specs.push(("intmul".into(), vec![whole(IntMulCo::segment_vars(IntMulMode::General { log_n: lm }))]));
+            specs.push(("intmul".into(), vec![whole(intmul_segment_vars(lm))]));
+            specs.push(("intmulmask".into(), vec![whole(MulShape::WORD.mask_segment_vars())]));
         }
         if shape.akita_pad {
             specs.push(("akita_pad".into(), vec![whole(AKITA_MIN_BIT_VARS)]));
@@ -4193,7 +4192,8 @@ impl SemVmProgram {
             specs.push((c.seg(), vec![cut(cvars, vec![Axis::zero(stride_vars, words_per_inst), Axis::whole(c.lane_vars)])?]));
         }
         if let Some(lm) = shape.intmul_log_n {
-            specs.push(("intmul".into(), vec![whole(IntMulCo::segment_vars(IntMulMode::General { log_n: lm }))]));
+            specs.push(("intmul".into(), vec![whole(intmul_segment_vars(lm))]));
+            specs.push(("intmulmask".into(), vec![whole(MulShape::WORD.mask_segment_vars())]));
         }
         let parts: Vec<Vec<&[Axis]>> = specs.iter().map(|(_, p)| p.iter().map(Vec::as_slice).collect()).collect();
         let refs: Vec<(&str, &[&[Axis]])> = specs.iter().zip(&parts).map(|((n, _), p)| (n.as_str(), p.as_slice())).collect();
@@ -4295,9 +4295,8 @@ impl SemVmProgram {
         pin_entry_statement(&mut w, |word_idx| entry_co.bit_position(layout, word_idx, 0), entry, stmt, None);
         self.pin_active_row0_anchors(layout, stmt, shape, &mut w)?;
 
-        if let Some(lm) = shape.intmul_log_n {
-            let mul_co = IntMulCo::new(layout, "intmul", IntMulMode::General { log_n: lm })
-                .map_err(|e| SemVmError::Layout(format!("intmul: {e:?}")))?;
+        if shape.intmul_log_n.is_some() {
+            let mul_seg = layout.id("intmul").ok_or_else(|| SemVmError::Layout("missing intmul seg".into()))?;
             let mut slot = 0usize;
             for (k, opt_lv) in shape.region_lane_vars.iter().enumerate() {
                 let Some(lv) = *opt_lv else { continue };
@@ -4312,7 +4311,7 @@ impl SemVmProgram {
                         wire_intmul_slot(
                             &mut w,
                             |word_idx| rco.bit_position(layout, l, word_idx, 0),
-                            |off, bit| mul_co.bit_position(layout, slot, off, bit),
+                            |k| layout.position(mul_seg, (4 * slot + k) << 6),
                             m,
                         );
                         slot += 1;
@@ -4345,9 +4344,8 @@ impl SemVmProgram {
         );
         self.pin_active_row0_anchors(layout, stmt, shape, &mut w)?;
 
-        if let Some(lm) = shape.intmul_log_n {
-            let mul_co = IntMulCo::new(layout, "intmul", IntMulMode::General { log_n: lm })
-                .map_err(|e| SemVmError::Layout(format!("intmul zk: {e:?}")))?;
+        if shape.intmul_log_n.is_some() {
+            let mul_seg = layout.id("intmul").ok_or_else(|| SemVmError::Layout("missing intmul seg".into()))?;
             let mut slot = 0usize;
             for (k, opt_lv) in shape.region_lane_vars.iter().enumerate() {
                 let Some(lv) = *opt_lv else { continue };
@@ -4362,7 +4360,7 @@ impl SemVmProgram {
                         wire_intmul_slot(
                             &mut w,
                             |word_idx| rco.bit_position(layout, l, word_idx, 0),
-                            |off, bit| mul_co.bit_position(layout, slot, off, bit),
+                            |k| layout.position(mul_seg, (4 * slot + k) << 6),
                             m,
                         );
                         slot += 1;
@@ -4391,7 +4389,7 @@ impl SemVmProgram {
         entry_co.fill(&layout, &entry_w, &mut words);
 
         // 2. Active regions via 1-pass SIMD `CompiledWordWitness::eval_batch`!
-        let mut mul_instances: Vec<IntMulInstance> = Vec::new();
+        let mut mul_rows: Vec<u64> = Vec::new();
         for (k, opt_lv) in shape.region_lane_vars.iter().enumerate() {
             let Some(lv) = *opt_lv else { continue };
             let r = &self.regions[k];
@@ -4412,7 +4410,7 @@ impl SemVmProgram {
                 for l in 0..num_lanes {
                     let lane_w = &seg_slice[l * stride..l * stride + r.system.word_count];
                     for m in &r.muls {
-                        mul_instances.push(IntMulInstance::from_u64(lane_w[m.a_word], lane_w[m.b_word]));
+                        mul_rows.extend([lane_w[m.a_word], lane_w[m.b_word], lane_w[m.lo_word], lane_w[m.hi_word]]);
                     }
                 }
             }
@@ -4455,12 +4453,10 @@ impl SemVmProgram {
         }
         self.fill_companions(&layout, &shape, &mut words)?;
 
-        // 6. Optional `IntMulCo`.
-        if let Some(lm) = shape.intmul_log_n {
-            let mul_co = IntMulCo::new(&layout, "intmul", IntMulMode::General { log_n: lm })
-                .map_err(|e| SemVmError::Prove(format!("intmul: {e:?}")))?;
-            mul_instances.resize(1usize << lm, IntMulInstance::from_u64(0, 0));
-            mul_co.fill(&layout, &mul_instances, &mut words);
+        // 6. The multiplication slots of the optional `IntMulCo` (its mask is filled by the
+        //    prover from its generator, before the commitment).
+        if shape.intmul_log_n.is_some() {
+            fill_intmul_rows(&layout, &mul_rows, &mut words)?;
         }
 
         Ok(SemPlainTable { shape, layout, words })
@@ -4501,8 +4497,7 @@ impl SemVmProgram {
         };
         let intmul = match shape.intmul_log_n {
             Some(lm) => {
-                let mul_co = IntMulCo::new(layout, "intmul", IntMulMode::General { log_n: lm })
-                    .map_err(|e| SemVmError::Layout(format!("intmul: {e:?}")))?;
+                let mul_co = sem_mul_co(layout, lm)?;
                 Some(sp.run_co("intmul", &mul_co, rng, t)?)
             }
             None => None,
@@ -4603,7 +4598,6 @@ impl SemVmProgram {
         sv.run_co("entry", &entry_co, &inner.entry, t)?;
         crate::transparent_child::run_shape("word_and", || entry_co.transparent_shape(layout));
         sv.run_co("regions", &regions_co, &inner.regions, t)?;
-        crate::transparent_child::run_shape("ragged_word_and", || regions_co.transparent_shape(layout));
         for (co, p) in field_cos.iter().zip(&inner.fields) {
             sv.run_co("field", co, p, t)?;
             crate::transparent_child::run_shape("field", || co.transparent_shape(layout));
@@ -4622,8 +4616,7 @@ impl SemVmProgram {
             crate::transparent_child::run_shape("pointer_link", || co.transparent_shape(layout));
         }
         if let (Some(lm), Some(p)) = (shape.intmul_log_n, &inner.intmul) {
-            let mul_co = IntMulCo::new(layout, "intmul", IntMulMode::General { log_n: lm })
-                .map_err(|e| SemVmError::Layout(format!("intmul: {e:?}")))?;
+            let mul_co = sem_mul_co(layout, lm)?;
             sv.run_co("intmul", &mul_co, p, t)?;
         }
         sv.run_co("exec_link", &exec_co, &inner.exec_link, t)?;
@@ -4683,9 +4676,11 @@ impl SemVmProgram {
         let (layout, shape) = (assembled.layout, assembled.shape);
         let pcs_params = policy.params(&layout).map_err(SemVmError::Prove)?;
         let mut rng = XofRng::from_seed(seed);
+        let mut words = assembled.words;
+        fill_intmul_mask(&layout, &shape, &mut words, &mut rng)?;
         let mut t = BinTranscript::new(PROTOCOL_BINPCS);
         let stmt_bytes = self.statement_bytes(stmt, &shape);
-        let mut sp = SlabProver::commit_with_params(layout.clone(), assembled.words, pcs_params, &stmt_bytes, &mut t)
+        let mut sp = SlabProver::commit_with_params(layout.clone(), words, pcs_params, &stmt_bytes, &mut t)
             .map_err(|e| SemVmError::Prove(format!("commit: {e:?}")))?;
         let inner = self.prove_transparent(&mut sp, &layout, stmt, &shape, &mut rng, &mut t)?;
         let opening = sp.open(&mut t).map_err(|e| SemVmError::Prove(format!("open: {e:?}")))?;
@@ -4838,9 +4833,11 @@ impl SemVmProgram {
         let params = SlabAkitaParams::for_layout(&layout)
             .ok_or_else(|| SemVmError::Layout(format!("unsupported Akita bit_vars={}", layout.bit_vars())))?;
         let mut rng = XofRng::from_seed(seed);
+        let mut words = assembled.words;
+        fill_intmul_mask(&layout, &shape, &mut words, &mut rng)?;
         let mut t = BinTranscript::new(PROTOCOL_AKITA);
         let stmt_bytes = self.statement_bytes(stmt, &shape);
-        let mut sp = SlabAkitaProver::commit(params, layout.clone(), assembled.words, &stmt_bytes, &mut rng, &mut t)
+        let mut sp = SlabAkitaProver::commit(params, layout.clone(), words, &stmt_bytes, &mut rng, &mut t)
             .map_err(|e| SemVmError::Prove(format!("akita commit: {e:?}")))?;
         let inner = self.prove_transparent(&mut sp, &layout, stmt, &shape, &mut rng, &mut t)?;
         let opening = sp.open(&mut t).map_err(|e| SemVmError::Prove(format!("akita open: {e:?}")))?;
@@ -5107,7 +5104,7 @@ impl SemVmProgram {
         entry_co.fill(layout, &entry_w, &mut data_words);
 
         // 2. Active regions, evaluated in one pass by the SIMD JIT into their segments.
-        let mut mul_instances: Vec<IntMulInstance> = Vec::new();
+        let mut mul_rows: Vec<u64> = Vec::new();
         for (k, opt_lv) in shape.region_lane_vars.iter().enumerate() {
             let Some(lv) = *opt_lv else { continue };
             let r = &self.regions[k];
@@ -5128,7 +5125,7 @@ impl SemVmProgram {
                 for l in 0..num_lanes {
                     let lane_w = &seg_slice[l * stride..l * stride + r.system.word_count];
                     for m in &r.muls {
-                        mul_instances.push(IntMulInstance::from_u64(lane_w[m.a_word], lane_w[m.b_word]));
+                        mul_rows.extend([lane_w[m.a_word], lane_w[m.b_word], lane_w[m.lo_word], lane_w[m.hi_word]]);
                     }
                 }
             }
@@ -5163,10 +5160,9 @@ impl SemVmProgram {
         //    `IntMulCo` (all driven hiding via `run_hidden`).
         let companion_cos = self.fill_zk_companions(layout, &shape, &mut data_words)?;
         let mul_co = if let Some(lm) = shape.intmul_log_n {
-            let co = IntMulCo::new(layout, "intmul", IntMulMode::General { log_n: lm })
-                .map_err(|e| SemVmError::Prove(format!("intmul zk: {e:?}")))?;
-            mul_instances.resize(1usize << lm, IntMulInstance::from_u64(0, 0));
-            co.fill(layout, &mul_instances, &mut data_words);
+            let co = sem_mul_co(layout, lm)?;
+            fill_intmul_rows(layout, &mul_rows, &mut data_words)?;
+            co.fill_mask(layout, &mut data_words, &mut rng);
             Some(co)
         } else {
             None
@@ -5367,9 +5363,8 @@ impl SemVmProgram {
         let keccak_co = shape.hash_log_instances.map(|lh| self.sponge_zk_co(layout, lh)).transpose()?;
         let mul_co = shape
             .intmul_log_n
-            .map(|lm| IntMulCo::new(layout, "intmul", IntMulMode::General { log_n: lm }))
-            .transpose()
-            .map_err(|e| SemVmError::Layout(format!("intmul zk: {e:?}")))?;
+            .map(|lm| sem_mul_co(layout, lm))
+            .transpose()?;
 
         let arena_link = self.build_zk_link(LinkKind::Arena, layout, &plan.entry, shape)?;
         let hash_link = self.build_zk_link(LinkKind::Hash, layout, &plan.entry, shape)?;
@@ -5521,8 +5516,7 @@ impl SemVmProgram {
             sv.run_co("hash_link", co, p, &mut t)?;
         }
         if let (Some(lm), Some(p)) = (shape.intmul_log_n, &proof.inner.intmul) {
-            let mul_co = IntMulCo::new(&layout, "intmul", IntMulMode::General { log_n: lm })
-                .map_err(|e| SemVmError::Layout(format!("intmul: {e:?}")))?;
+            let mul_co = sem_mul_co(&layout, lm)?;
             sv.run_co("intmul", &mul_co, p, &mut t)?;
         }
         sv.run_co("exec_link", &exec_co, &proof.inner.exec_link, &mut t)?;
@@ -5651,8 +5645,7 @@ impl SemVmProgram {
             sv.run_co("hash_link", co, p, &mut t)?;
         }
         if let (Some(lm), Some(p)) = (shape.intmul_log_n, &proof.inner.intmul) {
-            let mul_co = IntMulCo::new(&layout, "intmul", IntMulMode::General { log_n: lm })
-                .map_err(|e| SemVmError::Layout(format!("intmul: {e:?}")))?;
+            let mul_co = sem_mul_co(&layout, lm)?;
             sv.run_co("intmul", &mul_co, p, &mut t)?;
         }
         sv.run_co("exec_link", &exec_co, &proof.inner.exec_link, &mut t)?;
@@ -6111,25 +6104,50 @@ fn pin_entry_statement(
     }
 }
 
+/// Variables of the `intmul` segment for `2^lm` multiplications: four words each.
+fn intmul_segment_vars(lm: usize) -> usize {
+    6 + 2 + lm
+}
+
+/// The multiplication coprocessor of a trace with `2^lm` multiplication slots: slot `x` is the
+/// [`MulShape::WORD`] row `[a, b, lo, hi]` of words `4x..4x + 4` of the `intmul` segment, its
+/// mask segment `intmulmask`. Padding slots are zero words (`0 * 0 = 0`).
+fn sem_mul_co(layout: &Layout, lm: usize) -> Result<IntMulCo, SemVmError> {
+    IntMulCo::new(layout, "intmul", "intmulmask", MulShape::WORD, (0..4u32 << lm).collect())
+        .map_err(|e| SemVmError::Layout(format!("intmul: {e:?}")))
+}
+
+/// Write the operand words `[a, b, lo, hi]` of every multiplication, in slot order, into the
+/// `intmul` segment (the rest stays zero).
+fn fill_intmul_rows(layout: &Layout, rows: &[u64], words: &mut [u64]) -> Result<(), SemVmError> {
+    let seg = layout.id("intmul").ok_or_else(|| SemVmError::Layout("missing intmul seg".into()))?;
+    let dst = &mut words[layout.word_range(seg)];
+    if rows.len() > dst.len() {
+        return Err(SemVmError::Prove("more multiplications than intmul slots".into()));
+    }
+    dst[..rows.len()].copy_from_slice(rows);
+    Ok(())
+}
+
+/// Fill the mask segment of the trace's `IntMulCo`, if it has one, from the prover's generator.
+fn fill_intmul_mask(layout: &Layout, shape: &SemTraceShape, words: &mut [u64], rng: &mut XofRng) -> Result<(), SemVmError> {
+    if let Some(lm) = shape.intmul_log_n {
+        sem_mul_co(layout, lm)?.fill_mask(layout, words, rng);
+    }
+    Ok(())
+}
+
+/// Wire the words of multiplication `m` of a region lane (`word_pos`) to its slot's four words
+/// (`slot_word_pos(0..4)`: `a`, `b`, `lo`, `hi`) in the `intmul` segment.
 fn wire_intmul_slot(
     w: &mut Wiring,
     mut word_pos: impl FnMut(usize) -> usize,
-    mut mul_pos: impl FnMut(usize, usize) -> usize,
+    mut slot_word_pos: impl FnMut(usize) -> usize,
     m: &WordMulBinding,
 ) {
-    w.equal_run(word_pos(m.a_word), mul_pos(INTMUL_OFF_A, 0), 64);
-    w.fix_word(mul_pos(INTMUL_OFF_A, 64), 0, 64);
-    w.fix_word(mul_pos(INTMUL_OFF_A, 128), 0, 2);
-
-    w.equal_run(word_pos(m.b_word), mul_pos(INTMUL_OFF_B, 0), 64);
-    w.fix_word(mul_pos(INTMUL_OFF_B, 64), 0, 64);
-    w.fix_word(mul_pos(INTMUL_OFF_B, 128), 0, 2);
-
-    w.equal_run(word_pos(m.lo_word), mul_pos(INTMUL_OFF_C, 0), 64);
-    w.equal_run(word_pos(m.hi_word), mul_pos(INTMUL_OFF_C, 64), 64);
-    w.fix_word(mul_pos(INTMUL_OFF_C, 128), 0, 64);
-    w.fix_word(mul_pos(INTMUL_OFF_C, 192), 0, 64);
-    w.fix_word(mul_pos(INTMUL_OFF_C, 256), 0, 4);
+    for (k, word) in [m.a_word, m.b_word, m.lo_word, m.hi_word].into_iter().enumerate() {
+        w.equal_run(word_pos(word), slot_word_pos(k), 64);
+    }
 }
 
 /// Assembled transparent spine table (exposed for adversarial soundness falsifiers).
