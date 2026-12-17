@@ -42,21 +42,19 @@ uint embed16(uint a) {
     return sh_embed[a & 255u] ^ sh_embed[256u + (a >> 8u)];
 }
 
-// Carry-less product of a, b < 2^24 (degree below 47) as (low word, high word), from integer
-// products of the operands' bits four apart: every bit of a partial product is a sum of at most
-// six terms, so its carries stay below the next bit of its residue class.
+// Carry-less product of a, b < 2^24 (degree below 47) as (low word, high word), two bits of b at
+// a time.
 uvec2 clmul24(uint a, uint b) {
+    uint a2 = a << 1u;
+    uint a3 = a2 ^ a;
     uint lo = 0u;
     uint hi = 0u;
-    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
-        uint ai = a & (0x11111111u << i);
-        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-            uint bj = b & (0x11111111u << j);
-            uint ph, pl;
-            umulExtended(ai, bj, ph, pl);
-            uint m = 0x11111111u << ((i + j) & 3u);
-            lo ^= pl & m;
-            hi ^= ph & m;
+    [[unroll]] for (uint i = 0u; i < 12u; ++i) {
+        uint n = (b >> (2u * i)) & 3u;
+        uint v = n == 0u ? 0u : (n == 1u ? a : (n == 2u ? a2 : a3));
+        lo ^= v << (2u * i);
+        if (i > 0u) {
+            hi ^= v >> (32u - 2u * i);
         }
     }
     return uvec2(lo, hi);
@@ -77,6 +75,34 @@ uint gather_nibble_bit(uint x, uint c) {
     y = (y | (y >> 6u)) & 0x000F000Fu;
     y = (y | (y >> 12u)) & 0xFFu;
     return y;
+}
+
+// Invocation tid < 96's trace word of the tile at j0: u at j, next1 j or next2 j of one block.
+uint64_t fetch_u(uint tid, uint blk0, uint j0) {
+    uint jj = tid / 12u;
+    uint p = (tid / 4u) % 3u;
+    uint b = tid & 3u;
+    uint j = j0 + jj;
+    uint lane = j >> 6u;
+    uint x = lane % 5u;
+    uint y = lane / 5u;
+    uint jp = p == 0u ? j : 64u * ((x + p) % 5u + 5u * y) + (j & 63u);
+    return kg_u(blk0, b, pc.layers, pc.layer, jp);
+}
+
+// Invocation tid < 320's word of the XOR combinations of weights j0 .. j0 + 3 (tid < 160) or
+// j0 + 4 .. j0 + 7 of group g.
+uint fetch_half(uint tid, uint g, uint j0) {
+    uint h = tid / 160u;
+    uint v = (tid / 10u) & 15u;
+    uint w = tid % 10u;
+    uint x = 0u;
+    [[unroll]] for (uint bit = 0u; bit < 4u; ++bit) {
+        if (((v >> bit) & 1u) != 0u) {
+            x ^= wg[(g * 1600u + j0 + 4u * h + bit) * 10u + w];
+        }
+    }
+    return x;
 }
 
 void main() {
@@ -121,31 +147,17 @@ void main() {
         barrier();
         kg_parities(blk0, pc.layers, pc.layer, tid, 324u);
         barrier();
+        // The next tile's global reads are in flight while this tile accumulates.
+        uint64_t next_u = tid < 96u ? fetch_u(tid, blk0, 0u) : 0ul;
+        uint next_half = tid < 320u ? fetch_half(tid, g, 0u) : 0u;
         for (uint j0 = 0u; j0 < 1600u; j0 += 8u) {
-            // a. u at j, next1 j, next2 j of the tile's positions, four blocks.
+            // a, b. The tile's trace words and weight combinations (the last tile's readers of
+            // these finished before its accumulation; its accumulation before the barrier).
             if (tid < 96u) {
-                uint jj = tid / 12u;
-                uint p = (tid / 4u) % 3u;
-                uint b = tid & 3u;
-                uint j = j0 + jj;
-                uint lane = j >> 6u;
-                uint x = lane % 5u;
-                uint y = lane / 5u;
-                uint jp = p == 0u ? j : 64u * ((x + p) % 5u + 5u * y) + (j & 63u);
-                sh_u[tid] = kg_u(blk0, b, pc.layers, pc.layer, jp);
+                sh_u[tid] = next_u;
             }
-            // b. XOR combinations of weights j0 .. j0 + 3 and j0 + 4 .. j0 + 7.
             if (tid < 320u) {
-                uint h = tid / 160u;
-                uint v = (tid / 10u) & 15u;
-                uint w = tid % 10u;
-                uint x = 0u;
-                [[unroll]] for (uint bit = 0u; bit < 4u; ++bit) {
-                    if (((v >> bit) & 1u) != 0u) {
-                        x ^= wg[(g * 1600u + j0 + 4u * h + bit) * 10u + w];
-                    }
-                }
-                sh_half[tid] = x;
+                sh_half[tid] = next_half;
             }
             barrier();
             // c. The 256 combinations, and Q for this third's points.
@@ -174,6 +186,14 @@ void main() {
                 sh_q[2u * tid] = p.x;
                 sh_q[2u * tid + 1u] = p.y;
             }
+            if (j0 + 8u < 1600u) {
+                if (tid < 96u) {
+                    next_u = fetch_u(tid, blk0, j0 + 8u);
+                }
+                if (tid < 320u) {
+                    next_half = fetch_half(tid, g, j0 + 8u);
+                }
+            }
             barrier();
             // d. Accumulate: coefficient 4 q + ci takes combination row idx_ci.
             uint x = 0u;
@@ -186,7 +206,6 @@ void main() {
                     acc[10u * ci + w] ^= sh_combo[row + w];
                 }
             }
-            barrier();
         }
     }
     uint t = third * 27u + tl;
