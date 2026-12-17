@@ -316,18 +316,20 @@ account overhead; SBPF v3 images built from the tree at 08:00 on 2026-12-17):
 | authority | court, 57,416 B | 0.148 |
 | authority | Ethereum fill adapter, 180,504 B | 0.465 |
 | authority | write buffer while a program deploys (returned) | up to 5.25 |
-| relayer | five verifier keys (spend, fill, PayWord, JoinSplit, association), 11,054,224 B | 28.466 |
+| relayer | five verifier keys (spend, fill, PayWord, banked JoinSplit, association), 8,874,029 B | 22.852 |
 | relayer | the association publisher's roots account and 0.01 SOL | about 0.02 |
 | relayer | 3.0 SOL wrapped for the relay and 2.0 SOL seeding the swap pool | 5.0 |
 | relayer | pool, mints, token accounts, lookup table, swap accounts | about 0.1 |
 | relayer | operator rent and fees | 0.2 |
 
-The deploy (step 3) needs about 45.9 SOL: 10.49 on the authority (its
+The deploy (step 3) needs about 40.3 SOL: 10.49 on the authority (its
 peak is the verifier's program plus its write buffer, deployed first;
-8.45 stays in the four programs) and 35.4 on the relayer (the table, the
-JoinSplit's temporary proof stage, about 1.5, and fees). The Banked
-JoinSplit key (about 0.64 MB against 2.82 MB) would need 5.6 less, and
-a 1 + 1 SOL float instead of 3 + 2 another 3.
+8.45 stays in the four programs) and 29.8 on the relayer (the table, the
+JoinSplit's temporary proof stage, about 1.5, and fees). The JoinSplit
+key is the banked form (`POOL5_JOINSPLIT_SOLANA_FORM`, 640,801 B against
+the flat form's 2,820,996 B: 5.6 SOL less rent, and a JoinSplit verifies
+in 39.1M compute units against 90.5M). A 1 + 1 SOL float instead of
+3 + 2 needs 3 less.
 
 The 2026-12-13 deployment returns 37.2 SOL to `B1Hby…tsmY`, which held
 10.42 SOL on 2026-12-17 at 14:30, so the deploy needs no faucet. Read
@@ -365,7 +367,8 @@ undone, and the old pool stops accepting proofs at the first close
    `solana -ud -k /tank/dreggfi/devnet/keys/relayer.json program close 4wrNLFWSEBbQPbPRT6rJYJnd7aULW8V62YgtTBh9UW4a --bypass-warning`
    and the same for `BjY7RhDXchJM1QKXgnzjV3WWU14EgBDBf9j9ubmTZ1PS`. Check: about 47.6.
 4. If `authority.json` is a new key, transfer 10.6 SOL to it from the
-   relayer. Never more than the relayer holds; step 3 then deploys.
+   relayer, which keeps about 37 against the 29.8 it needs; step 3 then
+   deploys.
 5. Optional, any time after step 1 (no deploy step needs it): the owner
    closes the earlier verifier `2wdZXyWXYKQuZvhKeUNtx2V1Lxg2qcN6FNQsvU9nGK14`
    (5.019 SOL) and court `CRAoVPesiaS7TdLJFNLLfaUFXh4mgnhfcyLiNzYFRuP4`

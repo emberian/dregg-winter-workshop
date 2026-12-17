@@ -229,6 +229,20 @@ fn finish_payword(
     packet
 }
 
+/// With `DREGG_STAGE_DUMP=<dir>`, write the key payload, proof and stage parameters of every
+/// staged proof to `<dir>/<first 8 bytes of the statements root>/` so a local validator can
+/// stage and crank the same bytes (vk.bin, proof.bin, stage.txt: root hex, tier, batch count).
+fn dump_stage(vk_payload: &[u8], statements_root: &[u8; 32], tier: u8, proof: &[u8]) {
+    let Some(dir) = std::env::var_os("DREGG_STAGE_DUMP") else { return };
+    let hex: String = statements_root.iter().map(|b| format!("{b:02x}")).collect();
+    let dir = PathBuf::from(dir).join(&hex[..16]);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("vk.bin"), vk_payload).unwrap();
+    std::fs::write(dir.join("proof.bin"), proof).unwrap();
+    std::fs::write(dir.join("stage.txt"), format!("{hex} {tier} 1\n")).unwrap();
+    eprintln!("stage dump {}", dir.display());
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stage_and_crank_proof(
     svm: &mut LiteSVM,
@@ -260,6 +274,7 @@ fn stage_and_crank_proof(
         1,
     )
     .expect("v1 stage plan");
+    dump_stage(vk_payload, statements_root, tier, proof);
     run_packets(
         svm,
         verifier,
@@ -340,6 +355,7 @@ fn run_packets(
         }
         let ix = ix_zk_verify_crank_auto(verifier, vk_pda, &stage_pda);
         let cu = cost.send(svm, writer, &[ix]);
+        eprintln!("crank step={} cu={cu}", acc.data[STAGE_CRANK_STEP]);
         if acc.data[STAGE_CRANK_STEP] == STEP_INNER_TREES && tree == trees {
             let next = svm.get_account(&stage_pda).unwrap();
             active[tree] = u16::from_le_bytes(

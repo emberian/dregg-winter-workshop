@@ -169,8 +169,9 @@ pub fn pool5_joinsplit_vk_digest(mode: Pool5DepthMode) -> [u8; 32] {
     pool5_joinsplit_vk(mode).1
 }
 
-/// The host and OP_FREEZE_VK bind oversized D12 keys differently. Select the
-/// transcript before proving, never rewrite a digest on a finished proof.
+/// Host proofs use the flat key and the host transcript; Solana proofs use the form Solana pools
+/// register (`POOL5_JOINSPLIT_SOLANA_FORM`, banked) and the digest OP_FREEZE_VK binds. Select the
+/// target before proving, never rewrite a digest on a finished proof.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JoinSplitTarget {
     Host,
@@ -179,11 +180,14 @@ pub enum JoinSplitTarget {
 
 impl JoinSplitTarget {
     pub fn vk_digest(self, mode: Pool5DepthMode) -> [u8; 32] {
-        use dsig_solana_wire::keccak::{HostKeccak256, sbf_vk_digest};
-        let (payload, digest) = pool5_joinsplit_vk(mode);
+        use dreggference_wire::pool5_joinsplit::{pool5_joinsplit_sbf_vk, POOL5_JOINSPLIT_SOLANA_FORM};
         match self {
-            Self::Host => *digest,
-            Self::Solana => sbf_vk_digest(&HostKeccak256, payload),
+            Self::Host => pool5_joinsplit_vk(mode).1,
+            Self::Solana => {
+                pool5_joinsplit_sbf_vk(mode.depth(), POOL5_JOINSPLIT_SOLANA_FORM)
+                    .expect("dreggference-wire ships the Solana JoinSplit form at depths 2 and 12")
+                    .1
+            }
         }
     }
 }
@@ -817,24 +821,27 @@ impl WasmPool5Vault {
         if ct_eq_32(entropy, &[0u8; 32]) {
             return Err("JoinSplit proving entropy must be non-zero".into());
         }
+        if target == JoinSplitTarget::Solana {
+            // The form Solana pools register (banked); proves and checks against that key.
+            return dreggference_wire::pool5_joinsplit::prove_pool5_joinsplit_sbf(
+                &wit,
+                dreggference_wire::pool5_joinsplit::POOL5_JOINSPLIT_SOLANA_FORM,
+                tier,
+                entropy,
+            )
+            .map_err(|e| format!("{e:?}"));
+        }
         let (stmt, out_notes, mut trace) =
             synthesize_pool5_joinsplit_witness(&wit).map_err(|e| format!("{e:?}"))?;
-        let (vk_payload, _) = pool5_joinsplit_vk(mode);
-        let vk_digest = target.vk_digest(mode);
+        let (vk_payload, vk_digest) = pool5_joinsplit_vk(mode);
         let pub_raw = stmt.public_words();
         let mut pub_words = [(0u16, 0u64); POOL5_JOINSPLIT_PUB_WORDS];
         for (i, &w) in pub_raw.iter().enumerate() {
             pub_words[i] = (i as u16, w);
         }
-        let proved = match target {
-            JoinSplitTarget::Host =>
-                prove_solana_slab_with_tier(vk_payload, &trace, &pub_words, tier, entropy),
-            JoinSplitTarget::Solana => dsig_solana_wire::prover::prove_solana_slab_batch_for_sbf(
-                vk_payload, &[&trace], &[&pub_words], tier, entropy,
-            ),
-        };
+        let proved = prove_solana_slab_with_tier(vk_payload, &trace, &pub_words, tier, entropy);
         trace.zeroize();
-        if proved.vk_digest != vk_digest || proved.statements_root != stmt.statements_root() {
+        if proved.vk_digest != *vk_digest || proved.statements_root != stmt.statements_root() {
             return Err("JoinSplit VK digest or statements_root mismatch".into());
         }
         verify_solana_slab_host_min_tier(vk_payload, &proved, tier)

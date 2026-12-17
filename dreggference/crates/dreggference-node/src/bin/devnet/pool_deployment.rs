@@ -44,7 +44,7 @@ impl Registration {
                 (payload, *pin)
             }
             Self::JoinSplit => {
-                pool5_joinsplit_sbf_vk(POOL_DEPTH, Pool5JoinSplitForm::Flat).unwrap()
+                pool5_joinsplit_sbf_vk(POOL_DEPTH, dreggference_wire::pool5_joinsplit::POOL5_JOINSPLIT_SOLANA_FORM).unwrap()
             }
             Self::Spend => {
                 let (payload, pin) = pool5_spend_vk(Pool5DepthMode::ProductionD12);

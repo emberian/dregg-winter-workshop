@@ -18,7 +18,7 @@ use dreggference_wire::{
     anon_pool::ZK_RECEIPT_TIER,
     coreceipt_flash::{coreceipt_fill_d12_vk, DepositPool5NoteArgs, InitPool5Args},
     pool5::{pool5_scope, DrgPool5Note, Pool5AssetVault, Pool5State},
-    pool5_joinsplit::{pool5_joinsplit_sbf_vk, ExecutePool5JoinSplitArgs, Pool5JoinSplitForm},
+    pool5_joinsplit::{pool5_joinsplit_sbf_vk, ExecutePool5JoinSplitArgs},
     protocol::{InitConfigArgs, DEFAULT_SLASH_BPS, DEFAULT_TREASURY_BPS, MIN_UNBOND_SLOTS},
 };
 use dsig_solana_wire::wprg::VkView;
@@ -127,7 +127,7 @@ impl Bank {
                 },
             )],
         );
-        let (payload, digest) = pool5_joinsplit_sbf_vk(12, Pool5JoinSplitForm::Flat).unwrap();
+        let (payload, digest) = pool5_joinsplit_sbf_vk(12, dreggference_wire::pool5_joinsplit::POOL5_JOINSPLIT_SOLANA_FORM).unwrap();
         let salt = [0xd1; 32];
         let vk = zk_vk_pda(&verifier, &authority.pubkey(), &salt);
         for packet in zk_vk_packets_v1(&verifier, &authority.pubkey(), &salt, payload).unwrap() {
@@ -215,7 +215,7 @@ impl Bank {
         let sender = self.relayer.pubkey();
         assert_eq!(req.recipient, sender.to_bytes());
         let mut cost = Cost::default();
-        let (payload, digest) = pool5_joinsplit_sbf_vk(12, Pool5JoinSplitForm::Flat).unwrap();
+        let (payload, digest) = pool5_joinsplit_sbf_vk(12, dreggference_wire::pool5_joinsplit::POOL5_JOINSPLIT_SOLANA_FORM).unwrap();
         assert_eq!(req.proved.vk_digest, digest);
         let tail = VkView::parse(payload)
             .unwrap()
