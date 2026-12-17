@@ -1159,15 +1159,15 @@ impl<'a> ArxCo<'a> {
     /// The operand words `A`, `B` of a part of `instances` runs, words `k + K g`, from its
     /// sub-slot segments ([`lanes::Rows`], eight groups at a time). The zerocheck's prover forms
     /// the `C` side as `A & B`, which it is on every honest slot.
-    fn operand_tables(&self, instances: usize, seg_a: &[u64], seg_b: &[u64]) -> [Vec<u64>; 2] {
+    fn operand_tables(&self, instances: usize, seg_a: &[u64], seg_b: &[u64]) -> [dsig_field::arena::Buf<u64>; 2] {
         let p = self.program;
         let kp = 1usize << p.k_vars();
         let groups = instances / p.per_word();
         let rows = lanes::Rows::new(p);
-        let mut a = vec![0u64; kp * groups];
-        let mut b = vec![0u64; kp * groups];
+        // Arena tables, each range zeroed and written by the worker that evaluates it.
+        let mut b = dsig_field::arena::fill_aligned(kp * groups, 0u64, kp * lanes::LANES, 4, |_, _| {});
         let b_at = SendPtr(b.as_mut_ptr());
-        par::for_each_aligned_chunk_mut(&mut a, kp * lanes::LANES, 4, |off, chunk_a| {
+        let a = dsig_field::arena::fill_aligned(kp * groups, 0u64, kp * lanes::LANES, 4, |off, chunk_a| {
             // SAFETY: the chunks of `a` are disjoint, and so are the same ranges of `b`, which has
             // the length of `a` and outlives this call.
             let chunk_b = unsafe { core::slice::from_raw_parts_mut(b_at.get().add(off), chunk_a.len()) };

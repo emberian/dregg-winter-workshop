@@ -590,6 +590,7 @@ mod imp {
     ) -> alloc::vec::Vec<T> {
         traced(|| {
             let mut out: alloc::vec::Vec<T> = alloc::vec::Vec::with_capacity(n);
+            crate::par::advise_huge(out.as_mut_ptr(), n);
             split_chunks(&mut out.spare_capacity_mut()[..n], min_chunk, &|off, part| f(off, init(part, value)));
             // SAFETY: the chunks tile `0..n` and each was initialized by `init` before `f` ran.
             unsafe { out.set_len(n) };
@@ -610,6 +611,7 @@ mod imp {
         assert!(align >= 1);
         traced(|| {
             let mut out: alloc::vec::Vec<T> = alloc::vec::Vec::with_capacity(n);
+            crate::par::advise_huge(out.as_mut_ptr(), n);
             split_aligned(&mut out.spare_capacity_mut()[..n], align, min_units, &|off, part| f(off, init(part, value)));
             // SAFETY: as in `fill_vec`; with `n == 0` there is nothing to initialize.
             unsafe { out.set_len(n) };
@@ -626,6 +628,7 @@ mod imp {
     pub fn map_range<R: Send>(n: usize, min_chunk: usize, f: impl Fn(usize) -> R + Sync) -> alloc::vec::Vec<R> {
         traced(|| {
             let mut out: alloc::vec::Vec<R> = alloc::vec::Vec::with_capacity(n);
+            crate::par::advise_huge(out.as_mut_ptr(), n);
             split_chunks(&mut out.spare_capacity_mut()[..n], min_chunk, &|off, part| {
                 for (k, slot) in part.iter_mut().enumerate() {
                     slot.write(f(off + k));
@@ -817,6 +820,30 @@ pub use imp::*;
 /// The spare capacity of a `Vec` that the tasks of one dispatch fill in disjoint ranges: for a
 /// pass that writes more than one buffer, or reduces while it writes (with [`fold_range`]), where
 /// [`fill_vec`] does not fit. Each task fills its range from a buffer of its own in cache.
+/// Ask for `2 MiB` pages under the `n` values at `ptr` (not yet touched): on Linux, where
+/// transparent huge pages are in `madvise` mode, `madvise(MADV_HUGEPAGE)` on the whole `2 MiB`
+/// pages inside a buffer of `4 MiB` or more, so its first touch faults and zeroes one huge page
+/// per `2 MiB` instead of 512 small ones. Elsewhere, or for a smaller buffer, nothing.
+#[inline]
+pub fn advise_huge<T>(ptr: *mut T, n: usize) {
+    #[cfg(all(feature = "std", target_os = "linux"))]
+    {
+        const HUGE: usize = 1 << 21;
+        let bytes = n.saturating_mul(core::mem::size_of::<T>());
+        if bytes >= 2 * HUGE {
+            let start = (ptr as usize).next_multiple_of(HUGE);
+            let end = (ptr as usize + bytes) & !(HUGE - 1);
+            if end > start {
+                // SAFETY: `start .. end` lies inside the allocation behind `ptr`; the advice
+                // changes only how its pages are backed, not their contents.
+                unsafe { libc::madvise(start as *mut libc::c_void, end - start, libc::MADV_HUGEPAGE) };
+            }
+        }
+    }
+    #[cfg(not(all(feature = "std", target_os = "linux")))]
+    let _ = (ptr, n);
+}
+
 #[cfg(feature = "alloc")]
 pub struct DisjointOut<'a, T>(*mut T, usize, core::marker::PhantomData<&'a mut alloc::vec::Vec<T>>);
 
@@ -830,6 +857,7 @@ impl<'a, T: Copy> DisjointOut<'a, T> {
     /// The spare capacity of `v` (empty), `n` entries of it.
     pub fn new(v: &'a mut alloc::vec::Vec<T>, n: usize) -> Self {
         assert!(v.is_empty() && v.capacity() >= n, "an empty buffer with room for the output");
+        advise_huge(v.as_mut_ptr(), n);
         Self(v.as_mut_ptr(), n, core::marker::PhantomData)
     }
 

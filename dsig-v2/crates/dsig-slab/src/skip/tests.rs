@@ -143,7 +143,7 @@ fn run(vars: &[usize], seed: u64, change: bool, zero: Option<usize>) -> bool {
             a[x] ^= 1 << b[x].trailing_zeros();
         }
         tables.push((a.clone(), b.clone(), c));
-        regions.push(SkipRegion { a, b });
+        regions.push(SkipRegion { a: dsig_field::arena::copied(&a), b: dsig_field::arena::copied(&b) });
     }
     let mut tp = BinTranscript::new(b"skip-test");
     let mut tx = Tx::plain(&mut tp);

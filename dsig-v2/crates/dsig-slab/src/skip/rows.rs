@@ -24,6 +24,7 @@ use dsig_binfield::BinExt;
 use dsig_binfield::ext::{dot2_shared_lhs, fold_slice, weighted_pair_products_01inf, weighted_zerocheck_t0_tinf};
 use dsig_binfield::poly::eq_table;
 use dsig_field::Field as _;
+use dsig_field::arena::Buf;
 use dsig_field::par;
 use dsig_field::sumcheck::encode_round_evals;
 
@@ -38,8 +39,8 @@ const EQ_LO: usize = 10;
 pub(crate) struct RowsRegion {
     pub weight: BinExt,
     pub claim: BinExt,
-    pub a: Vec<u64>,
-    pub b: Vec<u64>,
+    pub a: Buf<u64>,
+    pub b: Buf<u64>,
 }
 
 /// The eight sums of two rounds over `nq` quads of `vals` (positions `4i + u + 2w`), quad `i`
@@ -146,7 +147,7 @@ fn fold_at(t: &[BinExt], rs: &[BinExt]) -> Vec<BinExt> {
 
 enum Src {
     /// Rounds 0 to 3 from the packed words.
-    Words { a: Vec<u64>, b: Vec<u64> },
+    Words { a: Buf<u64>, b: Buf<u64> },
     /// `A`, `B`, `C` at the challenges bound so far less `pending`.
     Tables([Vec<BinExt>; 3]),
 }
@@ -170,7 +171,7 @@ struct Region {
 }
 
 impl Region {
-    fn new(bitw: &[BinExt; BITS], tau: &[BinExt], claim: BinExt, a: Vec<u64>, b: Vec<u64>) -> Self {
+    fn new(bitw: &[BinExt; BITS], tau: &[BinExt], claim: BinExt, a: Buf<u64>, b: Buf<u64>) -> Self {
         let v = tau.len();
         // The word passes recover `t1` of rounds 0 to 3 from the claim: their `tau` coordinates
         // (pinned constants, never zero) must not be zero.

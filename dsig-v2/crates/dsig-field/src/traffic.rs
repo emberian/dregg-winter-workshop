@@ -16,6 +16,10 @@ pub struct Traffic {
     pub read: u64,
     pub written: u64,
     pub faults: u64,
+    /// User-mode instructions retired by the thread that took the first snapshot (Linux
+    /// `perf_event_open`; worker threads are added only when they exit, so it is the whole count
+    /// with `DSIG_THREADS=1`; `0` where no counter opens).
+    pub instructions: u64,
 }
 
 impl Traffic {
@@ -25,6 +29,7 @@ impl Traffic {
             read: self.read.wrapping_sub(earlier.read),
             written: self.written.wrapping_sub(earlier.written),
             faults: self.faults.wrapping_sub(earlier.faults),
+            instructions: self.instructions.wrapping_sub(earlier.instructions),
         }
     }
 }
@@ -32,7 +37,11 @@ impl Traffic {
 impl core::fmt::Display for Traffic {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let mb = |b: u64| b as f64 / (1u64 << 20) as f64;
-        write!(f, "r {:.1} MiB, w {:.1} MiB, {} faults", mb(self.read), mb(self.written), self.faults)
+        write!(f, "r {:.1} MiB, w {:.1} MiB, {} faults", mb(self.read), mb(self.written), self.faults)?;
+        if self.instructions > 0 {
+            write!(f, ", {:.1} M instr", self.instructions as f64 / 1e6)?;
+        }
+        Ok(())
     }
 }
 
@@ -62,6 +71,7 @@ pub fn snapshot() -> Traffic {
         read: READ.load(core::sync::atomic::Ordering::Relaxed),
         written: WRITTEN.load(core::sync::atomic::Ordering::Relaxed),
         faults: minor_faults(),
+        instructions: instructions(),
     };
     #[cfg(not(target_has_atomic = "64"))]
     Traffic::default()
@@ -75,6 +85,35 @@ pub fn minor_faults() -> u64 {
         let mut usage: libc::rusage = unsafe { core::mem::zeroed() };
         if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } == 0 {
             return usage.ru_minflt as u64;
+        }
+    }
+    0
+}
+
+/// User-mode instructions retired so far ([`Traffic::instructions`]).
+pub fn instructions() -> u64 {
+    #[cfg(all(feature = "std", target_os = "linux"))]
+    {
+        use std::sync::OnceLock;
+        static FD: OnceLock<i32> = OnceLock::new();
+        let fd = *FD.get_or_init(|| {
+            // `struct perf_event_attr` as its first 64 bytes (`PERF_ATTR_SIZE_VER0`): type
+            // `PERF_TYPE_HARDWARE`, config `PERF_COUNT_HW_INSTRUCTIONS`, flags `inherit`,
+            // `exclude_kernel`, `exclude_hv`.
+            let mut attr = [0u64; 8];
+            attr[0] = 64u64 << 32;
+            attr[1] = 1;
+            attr[5] = (1 << 1) | (1 << 5) | (1 << 6);
+            // SAFETY: `attr` is a valid `perf_event_attr` of the size it declares; the call
+            // returns a descriptor or -1.
+            unsafe { libc::syscall(libc::SYS_perf_event_open, attr.as_ptr(), 0, -1, -1, 0) as i32 }
+        });
+        if fd >= 0 {
+            let mut count = 0u64;
+            // SAFETY: reading one `u64` count from the counter's descriptor into `count`.
+            if unsafe { libc::read(fd, (&mut count as *mut u64).cast(), 8) } == 8 {
+                return count;
+            }
         }
     }
     0
