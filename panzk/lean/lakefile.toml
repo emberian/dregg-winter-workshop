@@ -56,6 +56,12 @@ root = "SolanaEmit"
 name = "panzk-hash-cost-emit"
 root = "HashCostEmit"
 
+# The BLAKE3 compression as an ARXP program (PanZk.Solana.Blake3Arx.prog) for
+# panzk-zkvm/descriptors and dsig-slab/descriptors: `lake exe panzk-arx-emit OUT_DIR`.
+[[lean_exe]]
+name = "panzk-arx-emit"
+root = "ArxEmit"
+
 [[require]]
 name = "dsig"
 path = "../../dsig-v2/lean"

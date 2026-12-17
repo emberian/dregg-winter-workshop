@@ -97,6 +97,7 @@ import PanZk.Passkey.DfaXorAndSound
 import PanZk.Passkey.ZkPasskeySound
 import PanZk.Passkey.Delegation
 import PanZk.Passkey.Sha256Slab
+import PanZk.Solana.Blake3Arx
 import PanZk.Passkey.Sha256Words
 import PanZk.Passkey.WebAuthnSlab
 import PanZk.Passkey.WebAuthnSlabWitness
