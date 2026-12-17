@@ -69,7 +69,8 @@ fn map_slab_err<E>(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SlabCircuitSlbzBytes {
     pub and_proof: usize,
-    pub mul_proof: usize,
+    /// All multiplication proofs, one per row shape of the circuit.
+    pub mul_proofs: usize,
     pub shout_proofs: usize,
     pub wiring_proof: usize,
     pub slbz_opening: usize,
@@ -80,7 +81,7 @@ pub struct SlabCircuitSlbzBytes {
 impl SlabCircuitSlbzBytes {
     /// Sum of logical proof parts (coprocessor proofs + canonical `SLBZ` v2 opening).
     pub fn total(&self) -> usize {
-        self.and_proof + self.mul_proof + self.shout_proofs + self.wiring_proof + self.slbz_opening
+        self.and_proof + self.mul_proofs + self.shout_proofs + self.wiring_proof + self.slbz_opening
     }
 }
 
@@ -107,7 +108,7 @@ fn hidden_wiring_bytes(p: &HiddenProof<WiringProof>) -> usize {
 pub struct SlabCircuitSlbzProof {
     pub tier: SecurityTier,
     pub and_proof: HiddenProof<WordAndProof>,
-    pub mul_proof: Option<HiddenProof<IntMulProof>>,
+    pub mul_proofs: Vec<HiddenProof<IntMulProof>>,
     pub shout_proofs: Vec<HiddenProof<SelfShoutProof>>,
     pub wiring_proof: HiddenProof<WiringProof>,
     pub opening: SlabLaBinius71ZkProof,
@@ -120,7 +121,7 @@ impl SlabCircuitSlbzProof {
         let wire_total = self.to_bytes(params).len();
         SlabCircuitSlbzBytes {
             and_proof: hidden_word_bytes(&self.and_proof),
-            mul_proof: self.mul_proof.as_ref().map_or(0, hidden_mul_bytes),
+            mul_proofs: self.mul_proofs.iter().map(hidden_mul_bytes).sum(),
             shout_proofs: self.shout_proofs.iter().map(hidden_shout_bytes).sum(),
             wiring_proof: hidden_wiring_bytes(&self.wiring_proof),
             slbz_opening: opening_bytes,
@@ -131,7 +132,7 @@ impl SlabCircuitSlbzProof {
     /// Logical proof size in bytes (coprocessor proofs plus the canonical `SLBZ` v2 opening bytes).
     pub fn byte_len(&self, params: &SlabLaBinius71ZkParams) -> usize {
         hidden_word_bytes(&self.and_proof)
-            + self.mul_proof.as_ref().map_or(0, hidden_mul_bytes)
+            + self.mul_proofs.iter().map(hidden_mul_bytes).sum::<usize>()
             + self.shout_proofs.iter().map(hidden_shout_bytes).sum::<usize>()
             + hidden_wiring_bytes(&self.wiring_proof)
             + self.opening.bytes(params).total()
@@ -144,7 +145,7 @@ impl SlabCircuitSlbzProof {
         out.push(self.tier as u8);
         encode_coprocessor_proofs(
             &self.and_proof,
-            self.mul_proof.as_ref(),
+            &self.mul_proofs,
             &self.shout_proofs,
             &self.wiring_proof,
             &mut out,
@@ -165,14 +166,14 @@ impl SlabCircuitSlbzProof {
         if tier != params.shape.tier {
             return None;
         }
-        let (and_proof, mul_proof, shout_proofs, wiring_proof, rest) = decode_coprocessor_proofs(rest)?;
+        let (and_proof, mul_proofs, shout_proofs, wiring_proof, rest) = decode_coprocessor_proofs(rest)?;
         let (len_b, rest) = rest.split_first_chunk::<4>()?;
         let open_len = u32::from_le_bytes(*len_b) as usize;
         if rest.len() != open_len {
             return None;
         }
         let opening = SlabLaBinius71ZkProof::from_bytes(params, rest)?;
-        Some(Self { tier, and_proof, mul_proof, shout_proofs, wiring_proof, opening })
+        Some(Self { tier, and_proof, mul_proofs, shout_proofs, wiring_proof, opening })
     }
 }
 
@@ -221,14 +222,14 @@ pub fn prove_slab_circuit_slbz_v2(
         let and_proof = prover
             .run_hidden(&plan.word_co, rng, &mut t)
             .map_err(|e| map_slab_err(e, SlabCircuitSlbzError::WordOps))?;
-        let mul_proof = match &plan.mul_co {
-            Some(mul) => Some(
+        let mut mul_proofs = Vec::with_capacity(plan.mul_cos.len());
+        for mul in &plan.mul_cos {
+            mul_proofs.push(
                 prover
                     .run_hidden(mul, rng, &mut t)
                     .map_err(|e| map_slab_err(e, SlabCircuitSlbzError::IntMul))?,
-            ),
-            None => None,
-        };
+            );
+        }
         let mut shout_proofs = Vec::with_capacity(plan.shout_cos.len());
         for co in &plan.shout_cos {
             shout_proofs.push(
@@ -245,7 +246,7 @@ pub fn prove_slab_circuit_slbz_v2(
                 return Ok(SlabCircuitSlbzProof {
                     tier,
                     and_proof,
-                    mul_proof,
+                    mul_proofs,
                     shout_proofs,
                     wiring_proof,
                     opening,
@@ -276,7 +277,7 @@ pub fn verify_slab_circuit_slbz_v2(
         return Err(SlabCircuitSlbzError::TierMismatch);
     }
     let plan = circuit.build_plan(pub_io)?;
-    if proof.mul_proof.is_some() != plan.mul_co.is_some() || proof.shout_proofs.len() != plan.shout_cos.len() {
+    if proof.mul_proofs.len() != plan.mul_cos.len() || proof.shout_proofs.len() != plan.shout_cos.len() {
         return Err(SlabCircuitSlbzError::ProofShape);
     }
     let shapes = plan.hidden_shapes();
@@ -295,7 +296,7 @@ pub fn verify_slab_circuit_slbz_v2(
     verifier
         .run_hidden(&plan.word_co, &proof.and_proof, &mut t)
         .map_err(|e| map_slab_err(e, SlabCircuitSlbzError::WordOps))?;
-    if let (Some(mul), Some(mul_proof)) = (&plan.mul_co, &proof.mul_proof) {
+    for (mul, mul_proof) in plan.mul_cos.iter().zip(&proof.mul_proofs) {
         verifier
             .run_hidden(mul, mul_proof, &mut t)
             .map_err(|e| map_slab_err(e, SlabCircuitSlbzError::IntMul))?;

@@ -131,7 +131,7 @@ impl Relation {
         } else {
             self.circuit.build_plan(&io)
         }.expect("pinned circuit");
-        assert!(plan.mul_co.is_none() && plan.shout_cos.is_empty());
+        assert!(plan.mul_cos.is_empty() && plan.shout_cos.is_empty());
         let co = if self.quarter {
             KeccakInPlaceCo::quarter(&plan.layout, vec![PermHost {
                 seg: SegId(0), lane_vars: 0, stride_vars: 19, ports: self.ports.clone(),
