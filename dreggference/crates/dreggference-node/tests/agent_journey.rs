@@ -109,6 +109,7 @@ fn genesis(weights: &OpenModel, constitution: &[u32], cortex: &[u32]) -> OpenAge
             asset_decimals: 9,
         },
         open_weights: weights.pin(65_536, 3, 6),
+        tool_plan: None,
     };
     spec.validate().unwrap();
     let vault = UserVault::opened(owner, nonce, [0; 32], 9, settle, 1000, [0, 0]).unwrap();

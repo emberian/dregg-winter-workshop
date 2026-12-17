@@ -346,6 +346,9 @@ pub struct CommonsMindSpec {
     pub min_worker_bond: u64,
     pub treasury: KeylessVaultTreasury,
     pub open_weights: OpenWeightsPin,
+    /// The digest of the agent's tool plan (`PanZk.ToolCall.Episode`, `ToolPlan.digest`): the web2
+    /// calls its thoughts make and the terms of its own tool grant. `None`: it calls no tool.
+    pub tool_plan: Option<Digest32>,
 }
 
 impl CommonsMindSpec {
@@ -1906,6 +1909,7 @@ mod tests {
             min_worker_bond: 100,
             treasury,
             open_weights: test_pin(),
+            tool_plan: None,
         };
         let opened = |free: u64| {
             UserVault::opened(
@@ -2213,6 +2217,7 @@ mod tests {
                 asset_decimals: 9,
             },
             open_weights: test_pin(),
+            tool_plan: None,
         }
     }
 
@@ -2267,6 +2272,7 @@ mod tests {
             min_worker_bond: 100,
             treasury,
             open_weights: proved_pin(&model, 65_536, 3, 4),
+            tool_plan: None,
         };
         let vault = UserVault::opened(
             treasury.vault_owner_pda,

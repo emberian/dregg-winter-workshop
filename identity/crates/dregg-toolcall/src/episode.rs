@@ -158,7 +158,7 @@ impl ToolPlan {
         Ok(plan)
     }
 
-    /// `ToolPlan.digest`: what a receiver pins beside the agent's spec.
+    /// `ToolPlan.digest`: what the agent's spec pins (`CommonsMindSpec::tool_plan`).
     pub fn digest(&self) -> [u8; 32] {
         keccak(b"toolcall/plan/v1", &self.bytes())
     }

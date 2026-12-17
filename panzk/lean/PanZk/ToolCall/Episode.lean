@@ -16,7 +16,8 @@ thought makes and what a sealed run of them establishes.
   as the agent's spending grant does (`CommonsMindSpec::epoch_grant`). The embedder that answers
   for it is the host that accepted the episode's keeper step; the keeper carries the calls to
   the broker and chooses none of them.
-* **The calls are the thought's.** The agent's plan (`ToolPlan`, pinned beside its spec) lists
+* **The calls are the thought's.** The agent's plan (`ToolPlan`; its spec pins the plan's digest,
+  `CommonsMindSpec::tool_plan`) lists
   intents: a capability and, for each slot, where its value comes from (a literal of the plan, a
   sealed mail message, the thought itself). Each thought token that indexes an intent is one call
   of that intent, in the order of the thought (`ToolPlan.calls`); every slot value is shown, since
@@ -113,7 +114,7 @@ def ToolPlan.bytes (plan : ToolPlan) : Bytes :=
   le8 plan.intents.length ++ plan.intents.flatMap Intent.bytes ++ scopeBytes plan.scope ++
     le8 plan.ops.toNat ++ le8 plan.cap.toNat
 
-/-- The plan's 32-byte digest: what a receiver pins beside the agent's spec. -/
+/-- The plan's 32-byte digest: what the agent's spec pins (`CommonsMindSpec::tool_plan`). -/
 def ToolPlan.digest (plan : ToolPlan) : Bytes := keccak "toolcall/plan/v1" plan.bytes
 
 /-! ## The episode -/
