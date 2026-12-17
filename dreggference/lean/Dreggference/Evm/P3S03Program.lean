@@ -594,7 +594,11 @@ theorem sound (two : ∀ x : R, add x x = zero) {S : List R} (hS : S.Nodup) (bas
       Classical.byContradiction fun ne => none ⟨i, hi, ne⟩))
 
 /-- The same bound when the table carries no valid JoinSplit for the
-statement with its inputs at glue words 48 and 400. -/
+statement with its inputs at glue words 48 and 400. A valid JoinSplit
+includes, for each input, that a dummy has value zero and an index word of
+at least `2 ^ 63` (`ValidEvmJsInput.hdummyZero`, `hdummyIdx`), so a table
+whose dummy input carried a tree slot's index is among those the bound
+covers. -/
 theorem sound_joinsplit (two : ∀ x : R, add x x = zero) {S : List R} (hS : S.Nodup)
     (basis : Nat → R) (lay : Layout)
     (poolScope poolRoot nf0 nf1 cmOut0 cmOut1 cmOut2 pubAsset pubOut recipient memoHash :
