@@ -7,7 +7,7 @@ heads can avoid the dense fallback matrix.
 
 ## A collision in the actual kernel
 
-[The executable](../../scripts/epoch27/decay_rank.rs) constructs two states
+We construct two states
 through ordinary ChunkBuf steps. Use two dimensions, one head, W = 8 and
 exact rounding with decayed error feedback. In the first chunk use key
 e₂, alpha = beta = 1/2, seven zero values and a final value of +e₁ or −e₁.
@@ -73,7 +73,8 @@ rounded old base generally does not admit the same eight-term shortcut.
 
 The benchmark materializes the eight completed W = 8 boundaries in the
 first 64 processed positions of the 64-draw teacher fixture. This includes
-the prompt. The remaining four positions are an incomplete chunk and
+the prompt. The fixture archives the five-row prompt and 63 later
+single-row calls and excludes the independent 68-row audit. The remaining four positions are an incomplete chunk and
 require no dense flush. Every method walks backwards from position 64
 through positions 56, 48, 40, 32, 24, 16, 8 and 0. Each step compares the
 entire ChunkBuf state against a reference snapshot in every recurrent
@@ -87,7 +88,7 @@ gate products, checked to fit 32-bit elements. A boundary needs its
 prior peak-bit count too. For g > 0, the inverse saves the low
 20 − floor(log₂ g) bits of each old Z element. It subtracts the known
 write and selects the unique preimage with that residue, using the
-[exact quotient](../../scripts/epoch27/rollback.rs). For g = 0, it
+exact quotient. For g = 0, it
 either copies an explicitly saved prior head or regenerates just that
 head from the earlier cached factors. The latest earlier zero is a
 valid restart point because the write at that boundary is known.
@@ -132,27 +133,3 @@ allocator overhead and dense-vector metadata. A single complete dense
 checkpoint is 576 MiB. Seven intermediate checkpoints alone would be
 4,032 MiB. These are payloads across the model, distinct from the
 149 MiB peak resident size of the layer-serial test process.
-
-## Reproduction
-
-Use a private directory and the pinned public model from the
-[rollback controls](../../scripts/epoch27/rollback.md). In that recipe,
-set the capture count to 64 instead of 16, leaving the existing
-`ROLLBACK_CAPTURE=1` switch in place. The five-row prompt and 63 later
-single-row calls are archived, while the independent 68-row audit is
-excluded. Never publish the raw activations. With the same build path
-and private `work` directory, run
-
-```sh
-export SWARM_MEM_MAX=12G
-swarm-build taskset -c 0-3 rustc --edition=2021 -O \
-    -L "dependency=$build/release/deps" \
-    --extern "bonsai_model=$build/release/libbonsai_model.rlib" \
-    scripts/epoch27/decay_rank.rs -o "$work/decay-rank"
-swarm-build taskset -c 0-3 "$work/decay-rank"
-swarm-build taskset -c 0-3 "$work/decay-rank" "$work/raw" 2
-swarm-build taskset -c 0-3 "$work/decay-rank" "$work/raw" 8
-```
-
-The no-argument run requires no model weights or activation archive.
-The two-chunk run also accepts the earlier 16-draw fixture.

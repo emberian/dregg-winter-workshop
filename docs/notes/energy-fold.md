@@ -1,6 +1,6 @@
 # Checking grouped energies without a private Gram matrix
 
-[Source](../../scripts/epoch27/energy_sumcheck.rs) · [Run record](epoch27-energy-fold.json) · [Readout method](head-certificate.md)
+[Run record](epoch27-energy-fold.json) · [Readout method](head-certificate.md)
 
 For fixed signed high inputs hᵢ and an authenticated head W, let pᵢⱼ = hᵢ · wⱼ. The verifier can compute the integer center mᵢ = floor(meanⱼ pᵢⱼ) using a single precomputed weight sum. Sort the vocabulary by public column scale and then ID, and partition that order into blocks of 32. The provider reports one energy per input i and group g.
 
@@ -38,19 +38,8 @@ For three independent lanes in lockstep one must justify multiplication even whe
 
 The honest ordered run checked all 72 decisions. A second process moved an entire group's energy without changing the total, then used the true score vector to attempt the proof. The terminal verifier rejected it. This tests one tampering pattern. It does not establish a probability experimentally. The unit control shows how a premature final challenge permits choosing the last coefficient to satisfy an arbitrary final scalar.
 
-## Cost and reproduction
+## Cost
 
 One four-core Linux run used 123,984 bytes of private folding material and 1.857 s of preparation. It moved 4,469,760 bytes of energies for 72 draws, 1,200 bytes of coefficients and 1,080 bytes of challenges. Energy formation took 43.0 ms, prover folding 806.9 ms, and verifier field arithmetic 5.2 ms. Total pipe time of 900.2 ms includes those steps and loading the child fixture. Selection took an additional 329.9 ms and used 84,509 exact row dots, median 375 per draw, maximum 6,972. Dense score generation happened separately. No network timing or claim of low latency per generated token follows. At 20 ms per round trip, the 25 sequential rounds alone add roughly half a second. The provider also stores three padded vectors of 256 MiB each in this prototype.
 
-Build [head_certificate.rs](../../scripts/epoch27/head_certificate.rs) beside energy_sumcheck.rs following [the Gram experiment](head-certificate.md). Use Linux with AVX512 VNNI and the same freshly generated private capture. From a new private job directory with capture present, run:
-
-```sh
-umask 077
-export SWARM_MEM_MAX=14G RAYON_NUM_THREADS=4
-swarm-build taskset -c 0-3 ./head_certificate "$model" export < capture
-swarm-build taskset -c 0-3 ./head_certificate "$model" fold < capture
-# This additional control must exit with "energy proof rejected".
-swarm-build taskset -c 0-3 ./head_certificate "$model" tamper < capture
-```
-
-The export writes five private binary inputs with exclusive creation. The verifier reads the trusted capture from stdin and passes no coarse scores to its own terminal check. The test child reads the precomputed scores, public permutation and centers. The shared test directory and standalone timing driver are for local differential tests.
+The run used Linux with AVX512 VNNI and the same freshly generated private capture as [the Gram experiment](head-certificate.md). The verifier read the trusted capture and passed no coarse scores to its own terminal check. The test child read the precomputed scores, public permutation and centers.

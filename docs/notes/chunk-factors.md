@@ -1,6 +1,6 @@
 # A triangular check for rounded Bonsai chunks
 
-The [executable](../../scripts/epoch27/chunk_factors.rs) independently
+An independent checker
 matches all 384 complete recurrent chunks of the 27B teacher fixture.
 A verifier can check all writes in parallel given the write matrix D.
 With the same inputs it can also reconstruct D by forward substitution,
@@ -41,7 +41,7 @@ zero, so induction gives a unique valid D. Without supplied D the next
 row depends on the preceding writes. Convert O to the public API's f32
 representation and compare every bit. The flush needs another independent
 cut on each suffix-decayed D before the key outer products and the
-[decayed residual update](decay-rank.md). The executable reproduces the
+[decayed residual update](decay-rank.md). The checker reproduces the
 full state including peak-bit and wrap telemetry.
 
 A linear triangular equation alone misses two signed residuals. If
@@ -89,7 +89,7 @@ negative controls.
 The 64-draw fixture contains 68 processed positions. The benchmark
 uses the first 64 positions including the prompt, giving eight complete
 chunks in each of 48 recurrent layers. The last four positions never
-flush. The executable reads the real GDN inputs from the archive created
+flush. The checker reads the real GDN inputs from the archive created
 by [the full portable teacher run](decay-rank.md).
 
 Each layer-chunk has 49,152 writes. A supplied i32 D takes 192 KiB per
@@ -141,28 +141,11 @@ chunks and different ranges, preserve speculative rollback, and compare
 complete model logits. Autoregressive inputs that do not yet exist cannot
 be batched by this transformation. No engine behavior changes here.
 
-## Reproduction
-
-Follow the [archive instructions](decay-rank.md#reproduction) with the
-64-draw fixture. In the isolated workspace, using the same release build
-of bonsai-model and private work directory, run
-
-```sh
-export SWARM_MEM_MAX=12G
-for overflow in off on
-do
-    swarm-build taskset -c 0-3 rustc --edition=2021 -O \
-        -C "overflow-checks=$overflow" \
-        -L "dependency=$build/release/deps" \
-        --extern "bonsai_model=$build/release/libbonsai_model.rlib" \
-        scripts/epoch27/chunk_factors.rs -o "$work/chunk-factors"
-    swarm-build taskset -c 0-3 "$work/chunk-factors" "$work/raw"
-done
-```
+## Checks
 
 The benchmark asserts finite inputs, the fixture's bound on old entries,
-unit-key component bounds, 32-bit write fit and no reported wraps. The
-overflow switch applies to the standalone checker, leaving the comparison
-library unchanged. The experiment uses W = 8, exact truncation and decayed
+unit-key component bounds, 32-bit write fit and no reported wraps. It
+ran with overflow checks both off and on in the standalone checker,
+leaving the comparison library unchanged. The experiment uses W = 8, exact truncation and decayed
 error feedback. This implementation is specific to that arithmetic and
 has no automatic fallback for different shapes or numerical ranges.

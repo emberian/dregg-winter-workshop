@@ -1,6 +1,6 @@
 # Exact public argmax without a score list
 
-[Experiment](../../scripts/epoch27/argmax_proof.py) · [Earlier grouped exclusions](head-certificate.md) · [Portable scoring](cox-decision.md)
+[Earlier grouped exclusions](head-certificate.md) · [Portable scoring](cox-decision.md)
 
 A public proof can exclude all rivals without transmitting scores, coarse energies, or a list of groups to refine. Move the comparison into the integer domain, then prove a range statement on a vector commitment computed by the verifier. The price in this version is millions of group operations. The proof is non-hiding and uses a discrete-log assumption.
 
@@ -43,11 +43,4 @@ The **cryptographic control** used five rows, width four and three simultaneous 
 | 27B head, one draw | 4,992 | 8,388,608 | 256 MiB |
 | 27B head, 72 draws | 6,112 | 1,073,741,824 | 32 GiB |
 
-The last two rows are sizes only. For n row-index bits the transcript uses 32(5 + 5m + 2n) bytes including the commitment and both openings. Candidate IDs, authenticated inputs, release data and row availability are additional. The explicit generator arrays can be streamed at the cost of generating the points. The current verifier still folds a basis linear in the padded bit count. Even one full draw would be impractical in this Python implementation. Preparing the column commitments also visits 1,271,398,400 weights.
-
-Run the toy with Python 3.10+ and libsodium. For the arithmetic control emit Rust in a private directory alongside the matching `refine_head.rs` and `teacher.rs`. Compile like [head_certificate.rs](head-certificate.md) and supply the private 72-row capture.
-
-```sh
-python3 -B scripts/epoch27/argmax_proof.py
-python3 -B scripts/epoch27/argmax_proof.py --emit-control > "$private/check.rs"
-```
+The last two rows are sizes only. For n row-index bits the transcript uses 32(5 + 5m + 2n) bytes including the commitment and both openings. Candidate IDs, authenticated inputs, release data and row availability are additional. The explicit generator arrays can be streamed at the cost of generating the points. The current verifier still folds a basis linear in the padded bit count. Even one full draw would be impractical in the Python implementation. Preparing the column commitments also visits 1,271,398,400 weights.

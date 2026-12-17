@@ -12,13 +12,13 @@ These services have separate privacy and verification contracts. Open weights wi
 
 For an auditor with pinned weights, start with [sparse replay and disputes](sparse-bonsai.md). A five-token answer and 32-byte commitment suffice to bind a complete fixture trace. The previous experiment below measures the alternative of sending every projection and reducing local matrix work.
 
-Run `scripts/epoch27/build BIN` on the designated Linux build host, then `scripts/epoch27/run-open BIN MODEL NEW_DIRECTORY` under its resource wrapper. The runner pins the GGUF and compares independent reference, provider record and buyer replay transcripts.
+The experiment pins the GGUF and compares independent reference, provider record and buyer replay transcripts.
 
 The December 16 run covered all 64 layers, 256 trunk projections, five forward passes and 2,304 projection rows. It replayed the nonlinear, recurrent, residual, KV and token-generation computation locally. The output head remains local. The complete transcript matched the reference. Changing one residue in matrix 255 at position 8 caused rejection.
 
 The provider record was 140,378,112 bytes. Private checks took 0.102 seconds of arithmetic, with 17.03 seconds of fresh check preparation. Complete buyer generation after setup took 2.842 seconds. Process wall time was 38.39 seconds, including model loading and preparation. Setup counters omit the separate integer-range scan. Provider process wall time was 43.13 seconds and generation took 7.270 seconds. These are single shared-host observations.
 
-The verifier freezes the entire tape before drawing four independent M31 probes per matrix. It checks canonical field elements and uses an integer-range bound. This is private randomized verification with full local transition replay. It produces no transferable zero-knowledge proof and provides no prompt privacy. The benchmark uses a fixed public prompt and trusted local driver. The runner does not implement a network request authentication protocol. Fresh probes are generated for every verification.
+The verifier freezes the entire tape before drawing four independent M31 probes per matrix. It checks canonical field elements and uses an integer-range bound. This is private randomized verification with full local transition replay. It produces no transferable zero-knowledge proof and provides no prompt privacy. The benchmark uses a fixed public prompt and trusted local driver. The experiment does not implement a network request authentication protocol. Fresh probes are generated for every verification.
 
 See [coding and sampling alternatives](coded-open.md) and the [closed-weight disclosure and construction requirements](closed-weight-boundary.md). A proof of a projection alone cannot establish the complete generation contract.
 

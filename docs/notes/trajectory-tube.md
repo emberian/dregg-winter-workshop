@@ -1,6 +1,6 @@
 # How far can the final Bonsai input move?
 
-[Experiment](../../scripts/epoch27/trajectory_tube.rs) · [Teacher sequences](epoch27-teacher-exact.json) · [Rounded head arithmetic](band-head.md) · [Trajectory contracts](trajectory-quotients.md)
+[Teacher sequences](epoch27-teacher-exact.json) · [Rounded head arithmetic](band-head.md) · [Trajectory contracts](trajectory-quotients.md)
 
 At **62 of 72** recorded prefixes the greedy decision survives *every*
 legal change of at most one integer unit per coordinate of the final
@@ -105,7 +105,7 @@ losses in all ten cases. The minimum edit counts in increasing order were
 At B=1, 4 and 8 respectively, 13, 32 and 43 draws already admit a
 challenger at the center. These correspond to radius −1 in the program
 for the requirement that c always win. A client asking for the same
-[menu of responses](../../scripts/epoch27/decision_menu.py) can accept
+menu of responses can accept
 different winners at different boosts. That menu always agrees with
 itself at radius zero. On **each** of those center failures the program
 also found a legal one-coordinate unit edit preserving the greedy ID
@@ -117,16 +117,17 @@ positive-radius counts in the table apply to menu preservation too.
 ## Cost, privacy and the next test
 
 A single pinned Persvati core took 6.77 s wall time and 7,573,908 KiB
-peak RSS for the executable including model load, unpacking and controls.
+peak RSS for the run including model load, unpacking and controls.
 The dense pass over the expanded 1,271,398,400-byte head, including row
 norms, tick storage and bit checks for all 72 centers, took 2.020 s.
 The additional greedy search took 0.354 s and selected 17,546 pairs for
 corner work, some at multiple radii. The B=1, 4 and 8 searches took
 0.275, 0.155 and 0.099 s. Search timers exclude sparse and menu controls.
-The executable reads a 72,254,016-byte local capture and holds
+The probe reads a 72,254,016-byte local capture and holds
 143,032,320 bytes of integer score ticks besides the logits. The capture
 remains private on disk. The probe emits aggregate results only. These
-are single-run offline times excluding the trunk.
+are single-run offline times excluding the trunk. The menu control
+checked the recorded winner sequence against the teacher.
 
 The local checker and host have clear access to weights, inputs and
 scores. There are no protocol messages, challenges or proof bytes.
@@ -142,23 +143,3 @@ Check each step against the preceding accepted IDs and the same carried
 state. Equal greedy decisions alone allow [wrong cache handoffs](trajectory.md#one-wrong-state-five-more-right-tokens).
 These boxes give no guarantee of equal sampling probabilities, an exact
 arithmetic trace, or the provider's physical execution history.
-
-## Reproduction
-
-Use the [private capture procedure](cox-decision.md#reproduction), the
-pinned teacher GGUF and node library, and a Linux AVX512 VNNI host.
-Use the same dependency paths as the [band check](band-head.md#reproduce).
-The menu control checks the recorded winner sequence against the teacher.
-Keep the capture on the host.
-
-```sh
-umask 077
-export SWARM_MEM_MAX=11G RAYON_NUM_THREADS=1
-swarm-build taskset -c 12 rustc +1.99.1 -O -C strip=debuginfo \
-  -C target-cpu=native -C overflow-checks=yes --edition=2021 \
-  -L dependency="$deps" -L dependency="$release_deps" \
-  --extern dsig_field="$field" --extern dreggference_node="$node" \
-  scripts/epoch27/trajectory_tube.rs -o "$private/tube"
-swarm-build taskset -c 12 /usr/bin/time -v "$private/tube" "$model" <"$capture"
-swarm-build taskset -c 12 python3 -B scripts/epoch27/decision_menu.py <"$capture"
-```

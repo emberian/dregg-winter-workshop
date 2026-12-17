@@ -32,11 +32,11 @@ The cheaper of these **realized** strategy costs is OPT. If skipping is optimal,
 
 Randomize the order with probability S²/(C²+S²) for leader first. On any fixed realization, expected excess is at most SC/(C²+S²) times OPT−D, hence expected cost ≤ **1.5 OPT**. Randomness changes work only. Both bounds are tight for unrestricted boxes. With unit costs and intervals [1,4], [0,3], values (2,0) require only the second query and (4,2) require only the first. A deterministic first query costs two on one input. A uniform mixture forces expected cost ≥1.5 for any zero-error strategy. For the randomized bound the realization must be fixed independently of the scheduling coin.
 
-## Controls and reproduction
+## Controls
 
-[Executable](../../scripts/epoch27/interval_strategy.py). The exhaustive control enumerates 8,000 three-row realizations with endpoints and truths from {0,1,2,3}. It checks all eight subsets per realization, 16,000 false claims, and all 27 cost vectors over {1,2,5} (216,000 weighted cases). It includes ties and zero-width boxes. It checks both tight examples and compares expectations by integer arithmetic.
+The exhaustive control enumerates 8,000 three-row realizations with endpoints and truths from {0,1,2,3}. It checks all eight subsets per realization, 16,000 false claims, and all 27 cost vectors over {1,2,5} (216,000 weighted cases). It includes ties and zero-width boxes. It checks both tight examples and compares expectations by integer arithmetic.
 
-The 72 real rows per temperature use the [sampler harness](../../scripts/epoch27/certified_sample.rs). Both bounds and reference scores include the same fixed Gumbel offset per original ID. These are counterfactual decisions on fixed trajectories with one seed. The chosen algorithm cannot see the reference logits. We used the reference scores to compute the cost of an omniscient choice between masks.
+The 72 real rows per temperature use the [certified sampler](certified-sample.md) capture. Both bounds and reference scores include the same fixed Gumbel offset per original ID. These are counterfactual decisions on fixed trajectories with one seed. The chosen algorithm cannot see the reference logits. We used the reference scores to compute the cost of an omniscient choice between masks.
 
 | Q16 temperature | Always take winner | Max-upper policy | Optimal mask | Group-energy optimum, B=32 |
 |---:|---:|---:|---:|---:|
@@ -49,4 +49,4 @@ The 72 real rows per temperature use the [sampler harness](../../scripts/epoch27
 
 Temperature changes the identity of the active rivals. For these cases the extra bit buys very little over the no-hint adaptive policy. The largest lever is how tight a certificate is available at the start. The group-energy scheme uses fewer transmitted scalars in exchange for substantially more local openings.
 
-Run `python3 -B scripts/epoch27/interval_strategy.py` for the combinatorial checks. To replay the fixture, generate a diagnostic Rust harness with `python3 -B scripts/epoch27/interval_strategy.py --emit > "$private/strategy.rs"`. Use the same compilation command, capture files, GGUF and host controls as for `certified_sample.rs`. Its CSV lists energy mode, global row index, Q16 temperature, Take cost, rival count for Skip, Skip feasibility, OPT and adaptive cost. Sum the last two columns by mode and temperature. These are ideal counts with no proof bytes or timings.
+The fixture replay lists energy mode, global row index, Q16 temperature, Take cost, rival count for Skip, Skip feasibility, OPT and adaptive cost for each row. The table sums the last two columns by mode and temperature. These are ideal counts with no proof bytes or timings.

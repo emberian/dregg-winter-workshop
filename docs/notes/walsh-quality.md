@@ -1,6 +1,6 @@
 # Can the 27B gate absorb fourteen Walsh constraints?
 
-16 December 2026 · [Measurements](walsh-quality.json) · [Rust experiment](../../scripts/epoch27/walsh_quality.rs) · [Aggregator](../../scripts/epoch27/walsh_quality.py)
+16 December 2026 · [Measurements](walsh-quality.json)
 
 **The erased float bits cannot absorb these constraints.** At the input to every FFN down projection on six short texts, each of 322,048 original 128-lane tiles lay outside all 64 tested Walsh subspaces. Even allowing a different real representative of every unchanged quantized integer leaves no intersection. Moving the parity equations to the field of three elements let us satisfy them with far less distortion. This changes the arithmetic contract and the errors the checks can detect.
 
@@ -36,6 +36,4 @@ For modulo-three equality leave the ordinary quantizer in place. Within each sig
 
 This last method tests the code on residues. The Rust controls detect single-coordinate increments of one and two and accept an increment of three. Even perfect membership in the residue code does not bind the quotient, projection, hidden state or weights. The result motivates a separate authenticated check on the lifted values and their transitions.
 
-## Reproduction
-
-Use the same Linux resource wrapper, model SHA-256 and Rust library arguments as [slack.rs](../../scripts/epoch27/slack.rs). Build the file here in place of slack.rs and also compile with `--test`. Run `./walsh_quality MODEL.gguf > run.jsonl` followed by `python3 -B scripts/epoch27/walsh_quality.py run.jsonl > report.json`. The recorded data combine the initial equality arms with a baseline-only geometry run (`--cells`) and a separate baseline plus modular run (`--mod3`). The aggregator checks all duplicate baseline rows for identical recorded scores, decisions, IDs and energy. This is a quality experiment. Its overlapping processes and diagnostic instrumentation are unsuitable for throughput comparisons.
+The [recorded data](walsh-quality.json) combine the initial equality arms with a baseline-only geometry run and a separate baseline plus modular run. The aggregation checked all duplicate baseline rows for identical recorded scores, decisions, IDs and energy. This is a quality experiment. Its overlapping processes and diagnostic instrumentation are unsuitable for throughput comparisons.

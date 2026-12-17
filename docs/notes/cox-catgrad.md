@@ -1,6 +1,6 @@
 # One Catgrad graph, two checks
 
-[Source and build instructions](../../scripts/epoch27/catgrad/README.md) · [Public experiment](../../scripts/epoch27/catgrad_cut.py) · [Hidden experiment](../../scripts/epoch27/catgrad_hidden.py) · [Lean interface theorem](../../hfhss/lean/Hfhss/BonsaiContinuation.lean)
+[Public experiment](../../scripts/epoch27/catgrad_cut.py) · [Hidden experiment](../../scripts/epoch27/catgrad_hidden.py) · [Lean interface theorem](../../hfhss/lean/Hfhss/BonsaiContinuation.lean)
 
 The same [Catgrad](https://github.com/hellas-ai/catgrad/tree/7629a506680fdd9380706bd31b43017d1bf153fc) circuit drives both experiments. It has 64 scalar residual blocks over the Ristretto255 scalar field. It is a test of composition. The field operations differ from Catgrad U32 machine arithmetic and from Bonsai inference.
 
@@ -8,7 +8,7 @@ The same [Catgrad](https://github.com/hellas-ai/catgrad/tree/7629a506680fdd93807
 
 The compiler first identifies shared wires. The interface of an open hypergraph consists of ordered input and output ports mapped into its vertices. Tensor puts graphs next to one another. Composition takes a quotient that identifies the output and input vertices along the join. In the [local open-hypergraphs implementation](https://github.com/hellas-ai/open-hypergraphs/blob/d746affdc347b9a6137f34feeaf4bd97c4a8334b/src/strict/open_hypergraph/arrow.rs#L131-L150), the two cospan legs are coequalized. Assignments to this quotient are precisely pairs of assignments agreeing at the interface. This is the pullback on valuations. Forgetting internal assignments takes the image at the public boundary. See [Spivak on wiring diagrams and relations](https://arxiv.org/pdf/1305.0297#page=11).
 
-Our adapter checks that direct compilation, either association of three blocks of depths 17, 29 and 18, and both compositions after compilation give the same graph. A skip rewire at block 37 changes only one operand. A control setting the two possible source values equal makes *all* wire values agree. Even here, a proof for one pinned graph fails on the other.
+The adapter checked that direct compilation, either association of three blocks of depths 17, 29 and 18, and both compositions after compilation give the same graph. A skip rewire at block 37 changes only one operand. A control setting the two possible source values equal makes *all* wire values agree. Even here, a proof for one pinned graph fails on the other.
 
 ## What can be forgotten?
 
@@ -61,16 +61,14 @@ Sizes exclude graph description, transport, nonce, version agreement and publish
 
 ## Host cost
 
-On an M2 Max, Python 3.15.2 and libsodium, the [small timing control](../../scripts/epoch27/catgrad_bench.py) measured a 0.073 ms clear pass, 14.80 ms proving and 4.99 ms checking the public argument. Hidden registration took 31.09 ms and checking it took 15.02 ms. These are medians of five iterations after one warmup. Public proving takes an existing trace. Registration takes an existing two-input witness, excludes generation of that witness and does not include any online lookup. The proof costs dwarf the computation on this example. The datum to carry forward is the shape of the shared relation, not a speed claim.
+On an M2 Max, Python 3.15.2 and libsodium, the small timing control measured a 0.073 ms clear pass, 14.80 ms proving and 4.99 ms checking the public argument. Hidden registration took 31.09 ms and checking it took 15.02 ms. These are medians of five iterations after one warmup. Public proving takes an existing trace. Registration takes an existing two-input witness, excludes generation of that witness and does not include any online lookup. The proof costs dwarf the computation on this example. The datum to carry forward is the shape of the shared relation, not a speed claim.
 
 ## Reproduce
 
-Use Python 3.10 or later with libsodium providing Ristretto255. The Rust bridge also needs the two Hellas checkouts. The checked-in graph lets the Python controls run without rebuilding Rust.
+Use Python 3.10 or later with libsodium providing Ristretto255. Both experiments read the checked-in [graph](../../scripts/epoch27/catgrad/chain.json).
 
 ```sh
-python3 -B scripts/epoch27/catgrad/check.py
 python3 -B scripts/epoch27/catgrad_cut.py
 python3 -B scripts/epoch27/catgrad_hidden.py
-python3 -B scripts/epoch27/catgrad_bench.py
 (cd hfhss/lean && lake env lean Hfhss/BonsaiContinuation.lean)
 ```

@@ -1,6 +1,6 @@
 # Exact seeded sampling and ordered top-k from score bounds
 
-[Probe](../../scripts/epoch27/certified_sample.rs) · [Counts](epoch27-certified-sample.json) · [Report](../../scripts/epoch27/certified_sample.py) · [Workshop sampler](../../dreggference/crates/dreggference-node/src/verifiable_math.rs#L282)
+[Counts](epoch27-certified-sample.json) · [Workshop sampler](../../dreggference/crates/dreggference-node/src/verifiable_math.rs#L282)
 
 At temperature 1 the [byte-wide head](cox-decision.md) needed **31 exact ten-bit row dots for 72 decisions**. Fifty-four decisions needed none. Sampling used the workshop's original DRGVTOK2 seed domain, step index, portable Gumbel function, temperature and tie order. At each of six temperatures the full-vocabulary winner matched `sample_verifiable_token` on every input. A separate extension truncates the clean ranking to k before applying that same random draw.
 
@@ -58,18 +58,6 @@ Letting a prover choose the seed gives it discretion even when every score is ex
 
 A verifier can run the heap locally given authenticated bounds and local weight access. A provider-supplied shortlist alone is insufficient. If exact openings are remote, their IDs, counts, ordering and stopping time can reveal near-winners, information about the hidden activations and the effect of the seed. Concealing these requires additional machinery.
 
-## Reproduce
+## Inputs
 
-Use the [head experiment](head-certificate.md) to prepare the trusted `capture` and `head_certificate` executable inside a fresh mode-0700 private directory. Its export mode writes `p.i32`, `E32.u64` and `m.i64`. These are 72 little-endian records in teacher fixture order, respectively the [captured rows](../../scripts/epoch27/refine_head.rs), 248,320 signed coarse scores in token order, 7,760 unsigned energies grouped by stable scale order, and the signed floor of the mean coarse score. The probe cross-checks means and energies. It assumes local trusted files and performs no online authentication.
-
-```sh
-set -e
-umask 077
-export SWARM_MEM_MAX=14G RAYON_NUM_THREADS=2
-swarm-build taskset -c 10-11 ./head_certificate "$model" export <capture
-swarm-build taskset -c 10-11 rustc +1.99.1 --edition=2021 -O -C target-cpu=native \
-  -L dependency="$deps" --extern dreggference_node="$node" --extern blake3="$blake" \
-  "$s/certified_sample.rs" -o certified_sample
-swarm-build taskset -c 10-11 ./certified_sample "$model" >sample.csv
-python3 -B "$s/certified_sample.py" sample.csv >result.json
-```
+The probe read the [head experiment's](head-certificate.md) exported `p.i32`, `E32.u64` and `m.i64`. These are 72 little-endian records in teacher fixture order, respectively the captured rows, 248,320 signed coarse scores in token order, 7,760 unsigned energies grouped by stable scale order, and the signed floor of the mean coarse score. The probe cross-checks means and energies. It assumes local trusted files and performs no online authentication.

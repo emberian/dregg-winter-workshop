@@ -59,7 +59,7 @@ A commitment is useful for accountability even if the client cannot replay. A li
 
 ## Running the experiment
 
-Use the [pinned GGUF](../../scripts/epoch27/run-open) and the designated build wrapper. Build with `cargo build --locked -p dreggference-node --example sparse_audit`. These are local research commands. The verifier expects the exact model and plan. Keep activation openings private to authorized parties.
+Use the pinned GGUF and the designated build wrapper. Build with `cargo build --locked -p dreggference-node --example sparse_audit`. These are local research commands. The verifier expects the exact model and plan. Keep activation openings private to authorized parties.
 
 ```sh
 umask 077
@@ -76,7 +76,7 @@ Production requires a unique authenticated receipt on ordinary traffic, includin
 
 ## Open inference with no activation record
 
-When the auditor already has the authenticated model, the provider can send just the answer. [The teacher-forced control](../../scripts/epoch27/teacher.rs) concatenates the prompt and all claimed output tokens except the last. It runs the portable causal trunk over that entire input once, then checks every greedy draw. The first incorrect claim must disagree with the prediction conditioned on the preceding correct prefix. This requires the batched model to be causal and the arithmetic to be invariant under batching.
+When the auditor already has the authenticated model, the provider can send just the answer. The teacher-forced control concatenates the prompt and all claimed output tokens except the last. It runs the portable causal trunk over that entire input once, then checks every greedy draw. The first incorrect claim must disagree with the prediction conditioned on the preceding correct prefix. This requires the batched model to be causal and the arithmetic to be invariant under batching.
 
 The portable API returns only the final hidden row. The local backend reconstructs all other hidden rows by adding the attention or recurrent output and FFN down output to the embedding in engine order in each layer. It checks the final row bit for bit and applies the same local vocabulary head to the preceding requested rows. In benchmark mode, the independent sequential transcript must match the digest of every full logit row and all selected tokens. The claim-only mode needs no provider logits, proof or transcript.
 
@@ -88,5 +88,3 @@ A shared-host trial on persvati with eight pinned cores, a 15 GiB cap and the pi
 | 16 | 20 | 15.5625 | 14.4090 | 4,096 → 256 | 3,973,120 | 64 |
 
 These checks crossed one and two ChunkBuf flushes respectively. The speed ratios were only 1.24× and 1.08×. All dense products still run locally. The extra record disappears, while local compute remains substantial. A phone without the weights needs a different verifier. This check establishes the answer for the given public fixture and draw count. It provides no proof of provider execution, attribution, private inputs or a continuation state.
-
-Run `teacher PINNED_GGUF 5` or `teacher PINNED_GGUF 16` for the differential controls and `teacher PINNED_GGUF 5 11751,13,248046,198,248045` for a stand-alone check. Authenticate the GGUF independently before running.

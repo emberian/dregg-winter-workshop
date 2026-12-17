@@ -1,6 +1,6 @@
 # Static clusters and exact vocabulary screening
 
-[Source](../../scripts/epoch27/cluster_head.rs) · [Per-draw counts](cluster-head.json) · [72-draw portable fixture](cox-decision.md)
+[Per-draw counts](cluster-head.json) · [72-draw portable fixture](cox-decision.md)
 
 Can a trusted geometric index eliminate most of the 248,320 vocabulary rows before fetching the weights? With 1,024 clusters, **every learned cluster survived every query**. Sorting members by their individual residual norms helped slightly. The strongest static screen below saved 0.174% of the dense products.
 
@@ -43,7 +43,3 @@ The 72 winners still need full evaluation. Among 12 challengers, evaluate z · w
 | Descending weight block energy | 252 | 3,132 |
 
 The two difficult coffee and garden challengers needed 40/40 and 38/40 blocks in both orders. Sorting saves only 11 blocks across the fixture, with a per-token permutation costing 7,449,600 bytes if stored as forty six-bit indices. Natural order needs no permutation. These are counts for a possible implementation. The diagnostic scans all weights and computes block energies locally. The dense coarse pass remains.
-
-## Reproduce
-
-Use the private capture and row-major signed int32 coarse products from the pinned node run, with p.i32 containing 72 × 248,320 little-endian entries in token ID order. Compile as in [the readout probe](cox-decision.md#reproduction), substituting `cluster_head.rs`. Run `./cluster_head "$model" p.i32 sketch <capture` and repeat for `id` and `scale`. The JSON combines the per-arm rows and sums. Option `--export` replaces `sketch` to create private `ids.u16` and unshifted `bounds.f32` for the sampler experiment.

@@ -1,6 +1,6 @@
 # Exact greedy certificates for speculative proposals
 
-[Decision kernel](../../scripts/epoch27/speculative_head.check.rs) · [Draft capture](../../scripts/epoch27/speculative_head.rs) · [Measurements](epoch27-speculative-head.json)
+[Measurements](epoch27-speculative-head.json)
 
 A proposed token is cheaper to refute than to replace. We need only one strictly better token, or an equal score with a smaller ID. To accept it we need to exclude every such challenger. A speculative **decoder** also needs a replacement token at the first rejection, or a bonus token when all drafts pass. An **auditor** can stop at the first wrong token.
 
@@ -49,22 +49,3 @@ The original schedule needs 145 + 24 = 169 target head rows, including speculati
 The 72 portable rows are the coffee, garden and ice captures, 24 draws each. A fresh VNNI pass over nine eight-row batches reproduced every stored p, and each exact reference logit fell in the computed interval. Timings for decisions use already materialized coarse rows. The tables are trusted locally. A remote protocol would also need to authenticate p, bounds, openings, hidden states, prefix and model identity. Prefix acceptance does not authenticate the speculative branch's later state. The results establish no sampled-decoding claim, provider privacy or end-to-end latency benefit.
 
 The negative controls edit each of eight offsets in each of nine contiguous groups. They independently try XOR-one and premature EOS for 144 altered windows. All stop at the first wrong claim. None of the original 72 tokens is EOS. The earliest accepted EOS and rejection precedence are tested separately at all eight offsets. An exhaustive pair of signed one-coordinate columns checks 425 examples, including 105 exact ties, with both ID orders.
-
-## Reproduce
-
-Use Linux with AVX512 VNNI, the pinned GGUF and matching debug node dependencies. Generate the private local `capture` via the [readout experiment](cox-decision.md). Use a new directory. If the compatible `p.i32`, `h.i8`, `order.u32` files are absent the checker regenerates them there. No raw operand files are needed in version control.
-
-```sh
-set -eu
-umask 077
-s="$PWD/scripts/epoch27"
-export SWARM_MEM_MAX=14G RAYON_NUM_THREADS=3
-for src in speculative_head speculative_head.check; do
-    swarm-build taskset -c 3-5 rustc --edition=2021 --crate-name study -O \
-        -C target-cpu=native -C overflow-checks=yes -L dependency="$deps" \
-        --extern dreggference_node="$node" "$s/$src.rs" -o "$private/$src"
-done
-cd "$private"
-swarm-build taskset -c 3-5 ./speculative_head "$model" >draft.log
-swarm-build taskset -c 3-5 ./speculative_head.check "$model" draft.log
-```

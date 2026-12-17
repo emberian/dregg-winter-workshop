@@ -8,22 +8,11 @@ The provider sees the prompt. The buyer pins a model release before sending the 
 
 The [Four Russians WHIR path](../../hfhss/crates/bonsai-model/src/four_russians_sumcheck/whir.rs#L8-L30) uses deterministic public weight commitments. Its committed-activation option hides the activation tables, but [the projection proof](../../hfhss/crates/bonsai-model/src/four_russians_sumcheck/whir.rs#L394-L404) still transmits the inner sumcheck triples and direct evaluations of X and W.
 
-The [executable probe](../../scripts/epoch27/closed_weight.rs) calls the actual prover and verifier with `WhirCheckpoint` and `WhirCommitted`. Four identical ternary rows begin with (1, σ) and continue with zeros, with σ either +1 or −1. The group scale is one in dyadic integer units. The input is the first basis vector, so every output is one for both models. For every output challenge, folding the identical rows still yields (1, σ, 0, …). In the [first sumcheck round](../../hfhss/crates/bonsai-model/src/four_russians_sumcheck/whir.rs#L513-L543), the transmitted evaluation at 2 is
+The probe calls the actual prover and verifier with `WhirCheckpoint` and `WhirCommitted`. Four identical ternary rows begin with (1, σ) and continue with zeros, with σ either +1 or −1. The group scale is one in dyadic integer units. The input is the first basis vector, so every output is one for both models. For every output challenge, folding the identical rows still yields (1, σ, 0, …). In the [first sumcheck round](../../hfhss/crates/bonsai-model/src/four_russians_sumcheck/whir.rs#L513-L543), the transmitted evaluation at 2 is
 
     q₂ = (2 · 0 − 1)(2σ − 1) = 1 − 2σ.
 
 Both proofs verified. Swapping checkpoints or changing q₂ failed verification. Reading q₂ alone correctly distinguished both signs, with 3 for −1 and −1 for +1. This small diagnostic demonstrates a protocol disclosure. It does not recover arbitrary 27B weights. A hiding commitment alone would leave this distinguisher intact.
-
-With a compatible built `bonsai-model` library, run from the workspace root:
-
-```sh
-D=target/release
-out=$(mktemp -d)
-rustc --edition=2021 -L dependency="$D/deps" \
-    --extern bonsai_model="$D/libbonsai_model.rlib" \
-    scripts/epoch27/closed_weight.rs -o "$out/check"
-DSIG_THREADS=2 RAYON_NUM_THREADS=2 "$out/check"
-```
 
 The same probe checks [table planning](../../hfhss/crates/bonsai-model/src/four_russians_sumcheck/whir.rs#L89-L119) across all 256 trunk matrices and the untied 27B output head. The head alone rounds to 262,144 × 8,192 = 2³¹ cells, exceeding the shipped 2³⁰-cell table cap. Two half-heads fit separately. The padded trunk and head require 66,571,993,088 cells, or 62 full tables' worth, before embeddings, other learned parameters or hiding overhead. This count applies to that layout. It is neither a lower bound on other encodings nor a whole-model proof measurement.
 

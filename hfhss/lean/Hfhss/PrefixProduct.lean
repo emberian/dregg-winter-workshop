@@ -4,7 +4,7 @@ import Hfhss.RepeatedView
 /-!
 # Two prefix cells from one linear query on enrolled products
 
-Model the scalar checked by `scripts/epoch27/syndropil/pair_dictionary.py`.
+Model the scalar checked by the two-alternative prefix dictionary experiment.
 Bits are in prefix order. The first bit has weight one. The consumer needs
 authenticated bits, their pairwise products and a proof that the indicated
 linear combination of those values is zero modulo the scalar order. Mere

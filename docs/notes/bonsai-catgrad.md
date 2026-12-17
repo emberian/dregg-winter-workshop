@@ -1,6 +1,6 @@
 # Catgrad wiring for the complete Bonsai 2.5 27B trunk
 
-The [compiler](../../scripts/epoch27/bonsai_catgrad/main.rs) builds a real [Catgrad Qwen3.5 text model](https://github.com/hellas-ai/catgrad/blob/7629a506680fdd9380706bd31b43017d1bf153fc/catgrad-llm-models/src/models/qwen3_5.rs) with the dimensions of the pinned GGUF. It uses Catgrad's SSA scheduler twice. The first pass handles the native term. The second handles a typed [open hypergraph](https://github.com/hellas-ai/open-hypergraphs/tree/d746affdc347b9a6137f34feeaf4bd97c4a8334b) with the workshop's fused ternary weights and explicit causal state.
+The compiler builds a real [Catgrad Qwen3.5 text model](https://github.com/hellas-ai/catgrad/blob/7629a506680fdd9380706bd31b43017d1bf153fc/catgrad-llm-models/src/models/qwen3_5.rs) with the dimensions of the pinned GGUF. It uses Catgrad's SSA scheduler twice. The first pass handles the native term. The second handles a typed [open hypergraph](https://github.com/hellas-ai/open-hypergraphs/tree/d746affdc347b9a6137f34feeaf4bd97c4a8334b) with the workshop's fused ternary weights and explicit causal state.
 
 The first pass checks **syntactic dependency**. The second emits an executable order of **opaque operations** for the portable engine. The [runtime comparison](epoch27-graph-trace.json) separately records and checks the portable Rust engine on the actual weights. We have no theorem equating floating-point Catgrad kernels with the portable arithmetic, and Catgrad never loads the tensor payloads here.
 
@@ -19,14 +19,8 @@ The [grouped manifest](../../scripts/epoch27/bonsai_catgrad/graph.json) contains
 
 GDN also consumes the original normalized hidden state for the two dense alpha and beta projections. Each FFN uses a 5120 → 17408 + 17408 grouped gate/up projection, SwiGLU and 17408 → 5120 down projection. Both skip wires refer to their producer's existing node. A rotated activation has its own wire type. Projection inputs to the worker use that rotated wire. Shapes are per position and independent of batch size. Readout selects the applicable row or rows for output normalization, rotation, projection and argmax.
 
-Across all layers there are 256 grouped trunk projections with 24,326,963,200 weight entries. The separate 5120 → 248320 local output head adds 1,271,398,400. The [checkpoint check](../../scripts/epoch27/bonsai_catgrad/check.py) matched the full SHA-256, dimensions, names, types, group widths and listed rotation targets against the actual GGUF. It accounted for all 402 PTQ1_0 tensors including the embedding and all 449 F32 tensors. The remaining 15 tensors are in the optional draft block 64, which is outside this trunk.
+Across all layers there are 256 grouped trunk projections with 24,326,963,200 weight entries. The separate 5120 → 248320 local output head adds 1,271,398,400. The checkpoint check matched the full SHA-256, dimensions, names, types, group widths and listed rotation targets against the actual GGUF. It accounted for all 402 PTQ1_0 tensors including the embedding and all 449 F32 tensors. The remaining 15 tensors are in the optional draft block 64, which is outside this trunk.
 
-## Reproduce
+## Runtime values
 
-The [runner](../../scripts/epoch27/bonsai_catgrad/run) uses the two Hellas checkouts linked above. Set `HELLAS_ROOT` if they are outside `~/hellas`. It uses a temporary Cargo manifest, local path dependencies and a shared compiler cache. Use Python 3.11+ for the hash-pinned GGUF check. To test runtime values follow [graph_trace.rs](../../scripts/epoch27/graph_trace.rs) and [graph_trace.py](../../scripts/epoch27/graph_trace.py).
-
-```sh
-cd scripts/epoch27/bonsai_catgrad
-./run | cmp graph.json -
-python3 -B check.py "$model"
-```
+To test runtime values against the grouped manifest, follow [graph_trace.rs](../../scripts/epoch27/graph_trace.rs) and [graph_trace.py](../../scripts/epoch27/graph_trace.py).
