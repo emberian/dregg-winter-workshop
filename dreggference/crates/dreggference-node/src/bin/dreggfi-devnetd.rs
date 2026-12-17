@@ -11318,6 +11318,31 @@ mod tests {
                 let request = parse_joinsplit_request(&body, None).unwrap();
                 let mut ctx = joinsplit_context(&st, &request, JoinSplitSettlement::DirectL1).unwrap();
                 verify_joinsplit_request(&ctx, &request, &body, None).unwrap();
+                // Each association proof answers only its own statement, under
+                // the Qrom128 profile and the receiver's own roots.
+                let refuse = |ctx: &JoinSplitContext, body: &Value, expected: &str| {
+                    let (code, message) = verify_joinsplit_request(ctx, &request, body, None).unwrap_err();
+                    assert_eq!(code, 400);
+                    assert!(message["error"].as_str().unwrap().contains(expected), "{message}");
+                };
+                let proof = |i: usize| body["association_proofs"][i]["proof_bytes"].clone();
+                let mut swapped = body.clone();
+                swapped["association_proofs"][0]["proof_bytes"] = proof(1);
+                swapped["association_proofs"][1]["proof_bytes"] = proof(0);
+                refuse(&ctx, &swapped, "PoI #0 verification failed");
+                let mut repeated = body.clone();
+                repeated["association_proofs"][1]["proof_bytes"] = proof(0);
+                refuse(&ctx, &repeated, "PoI #1 verification failed");
+                let mut profile = body.clone();
+                profile["association_proofs"][1]["profile"] = json!("Fast128");
+                refuse(&ctx, &profile, "Qrom128");
+                ctx.roots.0[0] ^= 1;
+                refuse(&ctx, &body, "clean_assoc_root mismatch");
+                ctx.roots.0[0] ^= 1;
+                ctx.roots.1[0] ^= 1;
+                refuse(&ctx, &body, "bad_gap_root mismatch");
+                ctx.roots.1[0] ^= 1;
+                verify_joinsplit_request(&ctx, &request, &body, None).unwrap();
                 ctx.settlement = JoinSplitSettlement::LayerlessSpine;
                 assert!(verify_joinsplit_request(&ctx, &request, &body, None).is_err());
             }

@@ -89,3 +89,47 @@ pub(super) fn decode_pair(
     }
     Ok((body, spend, Evidence::Pair(pair)))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame() -> Vec<u8> {
+        let meta = serde_json::to_vec(&json!({
+            "joinsplit": {"proof_encoding": "binary"},
+            "association_proofs": [{"proof_encoding": "binary"}, {"proof_encoding": "binary"}],
+        }))
+        .unwrap();
+        let fields = [meta, vec![1; 40], vec![2; 30], vec![3; 20], vec![4; 2136], vec![5; 2136]];
+        let mut out = MAGIC.to_vec();
+        for f in &fields {
+            out.extend_from_slice(&(f.len() as u32).to_le_bytes());
+        }
+        for f in &fields {
+            out.extend_from_slice(f);
+        }
+        out
+    }
+
+    /// The binary request decodes only with every declared length exact:
+    /// truncation anywhere, a trailing byte, or a zero or oversized length
+    /// field is refused before any proof is parsed.
+    #[test]
+    fn frame_decodes_only_exact_lengths() {
+        let frame = frame();
+        let (body, [spend, first, second]) = decode(&frame).unwrap();
+        assert_eq!((spend.len(), first.len(), second.len()), (40, 30, 20));
+        assert_eq!(body["drgdisc3_memos"].as_array().unwrap().len(), 2);
+        for at in [0, 7, 8, 31, 32, frame.len() - 1] {
+            assert!(decode(&frame[..at]).is_err(), "truncated at {at}");
+        }
+        assert!(decode(&[&frame[..], &[0]].concat()).is_err());
+        for start in (8..32).step_by(4) {
+            for n in [0u32, u32::MAX] {
+                let mut bad = frame.clone();
+                bad[start..start + 4].copy_from_slice(&n.to_le_bytes());
+                assert!(decode(&bad).is_err(), "length field at {start} = {n}");
+            }
+        }
+    }
+}

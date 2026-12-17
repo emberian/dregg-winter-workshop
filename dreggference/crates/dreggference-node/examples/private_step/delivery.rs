@@ -199,6 +199,76 @@ mod tests {
         Ok(())
     }
 
+    fn greedy_reference(tokens: [u32; 2]) -> VerifiableGenerationResult {
+        use dreggference_node::bonsai_engine::{
+            BonsaiGenerationResult, BonsaiProjStats, VerifiablePassTranscript,
+        };
+        let prompt = vec![760, 6511, 314];
+        let mut transcript = VerifiablePassTranscript::new([5; 32], None, 0);
+        let mut input = *prompt.last().unwrap();
+        for (i, token) in tokens.into_iter().enumerate() {
+            transcript.push_pass(prompt.len() as u64 + i as u64, input, [6; 32], [7; 32], token);
+            input = token;
+        }
+        VerifiableGenerationResult {
+            generation: BonsaiGenerationResult {
+                prompt_tokens: prompt,
+                generated_tokens: tokens.to_vec(),
+                final_logits: Vec::new(),
+                text: None,
+                stats: BonsaiProjStats::default(),
+                steps: Vec::new(),
+            },
+            token_proofs: Vec::new(),
+            transcript,
+        }
+    }
+
+    /// A receiver given only the record and a separately kept pin accepts
+    /// the replayed answer and nothing else: wrong length, a changed lease
+    /// under the original pin, and a changed prompt digest, model plan,
+    /// chain tip or token under a recomputed pin all fail.
+    #[test]
+    fn cold_replay_accepts_only_the_pinned_record() -> Result<()> {
+        let reference = greedy_reference([11751, 13]);
+        let dir = tempfile::tempdir()?;
+        let pin = dir.path().join("result.pin");
+        publish(dir.path(), &pin, [9; 32], &reference)?;
+        let answer = dir.path().join("result.bin");
+        verify(&answer, &pin, &reference)?;
+        let record = fs::read(&answer)?;
+        let digest: [u8; 32] = fs::read(&pin)?.try_into().unwrap();
+        let check = |bytes: &[u8], expected: [u8; 32]| {
+            let fresh = tempfile::tempdir().unwrap();
+            let path = fresh.path().join("answer");
+            fs::write(&path, bytes).unwrap();
+            verify_pinned(&path, expected, &reference).map_err(|e| e.to_string())
+        };
+        assert!(check(&record, digest).is_ok());
+        for (bytes, label) in [
+            (record[..LEN - 1].to_vec(), "truncated"),
+            ([&record[..], b"x"].concat(), "trailing"),
+        ] {
+            assert_eq!(check(&bytes, digest).unwrap_err(), "wrong private result length or pin", "{label}");
+        }
+        let mut lease = record.clone();
+        lease[8] ^= 1;
+        assert_eq!(check(&lease, digest).unwrap_err(), "wrong private result length or pin");
+        for offset in [40, 72, 104, 136, 140] {
+            let mut changed = record.clone();
+            changed[offset] ^= 1;
+            assert_eq!(
+                check(&changed, sha256(&[&changed])).unwrap_err(),
+                "private result disagrees with pinned model replay",
+                "offset {offset}"
+            );
+        }
+        let other = greedy_reference([11751, 14]);
+        let path = dir.path().join("result.bin");
+        assert!(verify(&path, &pin, &other).is_err());
+        Ok(())
+    }
+
     #[test]
     fn two_writers_cannot_mix_answer_and_pin() -> Result<()> {
         let dir = tempfile::tempdir()?;

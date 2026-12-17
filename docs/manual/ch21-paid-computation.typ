@@ -309,19 +309,23 @@ For a local interruption and replay, follow `docs/notes/compute-log.md`
 to set up the warm examples and Vulkan worker. Set `PRIVATE_BUYER` to
 the buyer executable, `DPW_LIVE_WORKER_BIN` to the worker and
 `DREGG_BONSAI_2B_GGUF` to the registered model. Use an existing private
-directory for `PRIVATE_SKETCH_DIR`. From the repository root run
+directory for `PRIVATE_SKETCH_DIR`, and set `PRIVATE_PURCHASE` and
+`EARNED_EXIT` to the two SDK examples. From the repository root run
 
 ```sh
-purchase="${CARGO_TARGET_DIR:-target}/debug/examples/private_purchase"
-swarm-build scripts/check-private-delivery "$purchase"
+swarm-build cargo test --locked -j2 -p dreggference-node --test native_r1 -- \
+  --ignored --exact native_r1_partial_first_group native_r1_terminal
 ```
 
-Expect four units settled and no saved result at the cut, then a new
-purchase yielding `[11751, 13]`. A fresh buyer uses its 144-byte record,
-separately retained digest and model to replay the answer without the
-worker. This replays the numerical answer. To repeat the private
-protocol checks a buyer would also need its original probes and
-decryption state. The checker then changes a token and recomputes the record's
-digest. The numerical replay still rejects it. The wallet can perform
+The first cuts the order at projection 23 and refunds the unpaid group
+without a saved result. The second completes a purchase yielding
+`[11751, 13]`. A fresh buyer uses its 144-byte record, separately
+retained digest and model to replay the answer without the worker. This
+replays the numerical answer. To repeat the private protocol checks a
+buyer would also need its original probes and decryption state. The
+`private_step` test
+`delivery::tests::cold_replay_accepts_only_the_pinned_record` changes a
+token and recomputes the record's digest. The replay still rejects it.
+The wallet can perform
 the complementary check after the buyer leaves, using the saved claim
 and fresh ledger to establish who can spend the proceeds.

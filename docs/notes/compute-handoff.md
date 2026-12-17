@@ -21,11 +21,16 @@ dependencies, two CPU threads and Vulkan packing with CPU scan.
 
 ```bash
 export DPW_STREAM_CPU_SCAN=1 DPW_FHAT_CACHE_MB=10240 DPW_WINDOW_BLOCKS=12
-swarm-build taskset -c 4,5 /usr/bin/time -v scripts/check-encrypted-handoff run-a
-swarm-build taskset -c 4,5 /usr/bin/time -v scripts/check-encrypted-handoff run-b --replacement-first
+swarm-build taskset -c 4,5 cargo test --locked -j2 -p dreggference-node \
+  --test native_r1 -- --ignored --exact native_r1_partial_second_group
+cargo test --locked -j4 -p dreggference-sdk --example private_purchase -- \
+  tender::tests::reopened_award_rejects_any_changed_byte
 ```
 
-[Driver](../../scripts/check-encrypted-handoff) and
+The first runs a paid cut, a replacement worker and both independent
+withdrawals. The second reopens a saved suffix award and refuses a
+changed nonce, signed bid or reservation signature, a truncated award
+and trailing bytes. See also the
 [funding checks](../../dreggference/crates/dreggference-sdk/examples/private_purchase/handoff.rs).
 
 ## What survived

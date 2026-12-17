@@ -259,3 +259,80 @@ impl Tender {
         Ok(saved)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreggference_sdk::dreggfi_router::ChainDomain;
+    use std::os::unix::fs::DirBuilderExt;
+
+    fn request(nonce: Word) -> Request {
+        Request {
+            id: sha256(&[b"tender-test", &nonce]),
+            model_plan: REGISTERED,
+            policy: policy_digest(3),
+            scope: ChainDomain::Solana {
+                program_id: [1; 32],
+                cluster_genesis: [2; 32],
+                pool_id: [3; 32],
+            }
+            .pool_scope(),
+            asset: QUOTE,
+            buyer: root(42),
+            deadline: 500,
+        }
+    }
+
+    /// A saved award reopens from its own bytes and the request derived from
+    /// its nonce. Changing the nonce, either signed bid or the reservation
+    /// signature, truncating it or appending to it fails the reopening.
+    #[test]
+    fn reopened_award_rejects_any_changed_byte() -> Result<()> {
+        let dir = env::temp_dir().join(format!(
+            "private-award-{}",
+            solana_address::Address::new_from_array(draw_os_bytes().unwrap())
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let roster = Roster::load()?;
+        assert!(roster.peers.is_none(), "unset DREGG_TENDER_DIR for the fixture roster");
+        let nonce = [5; 32];
+        let bid = |i: usize, slots: u32| {
+            let signer = fixture_key(i);
+            Offer {
+                request: request(nonce),
+                payee: roster.pins[i].payee,
+                unit_price: 2,
+                capacity: 3,
+                ready_at: NOW,
+                slots_per_tick: slots,
+            }
+            .sign(*signer.pk(), |m, c| signer.sign_message(m, c))
+        };
+        let bids = [bid(0, 3)?, bid(1, 1)?];
+        let tender = Tender::from_bids(nonce, request(nonce), roster, bids, 3)?;
+        let terms = tender.terms(&[7; 32])?;
+        let leaf = [8; 32];
+        let issued = dir.join("issued");
+        fs::DirBuilder::new().mode(0o700).create(&issued)?;
+        tender.reserve(&issued, terms, leaf)?;
+        let reopened = Tender::read(&issued, terms, leaf, request)?;
+        assert_eq!(reopened.worker(), tender.worker());
+        let wire = fs::read(issued.join("award"))?;
+        let mut changed = Vec::new();
+        for offset in [0, 32, 32 + SignedOffer::LEN, wire.len() - 1] {
+            let mut bytes = wire.clone();
+            bytes[offset] ^= 1;
+            changed.push(bytes);
+        }
+        changed.push(wire[..wire.len() - 1].to_vec());
+        changed.push([&wire[..], &[0]].concat());
+        for (i, bytes) in changed.iter().enumerate() {
+            let case = dir.join(format!("changed-{i}"));
+            fs::DirBuilder::new().mode(0o700).create(&case)?;
+            fs::write(case.join("award"), bytes)?;
+            assert!(Tender::read(&case, terms, leaf, request).is_err(), "case {i}");
+        }
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+}
