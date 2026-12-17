@@ -2,22 +2,26 @@
 
 15 December 2026 · [compiler and receiver](../../panzk/research/bank) · 866f1a536 and 200764952
 
-**17 December 2026: the circuits are now authored in Lean.** The BLAKE3
-compression ([Blake3Slab](../../panzk/lean/PanZk/Solana/Blake3Slab.lean),
-800 word rows), one image's lattice term added to an accumulator
-([LatticeSlab](../../panzk/lean/PanZk/Solana/LatticeSlab.lean),
-`termRows_sound`: the rows add `Blake3.lattice` of the image the trace
-holds, which is what `DeltaReplay.project_sound` assumed of the native
-XOF) and the bank hash ([BankSlab](../../panzk/lean/PanZk/Solana/BankSlab.lean),
-`bankRows_sound`) are proved against a Lean specification
-([Blake3](../../panzk/lean/PanZk/Solana/Blake3.lean)). On the slot 5 fill
-bank below, that specification reproduces Agave's frozen bank hash from
-the parent vector and all 20 images. The statement they serve is
-[SolanaChain](../../dreggference/lean/Dreggference/Finality/SolanaChain.lean).
-A 174-byte image is 29,337 rows (34 compressions); the bank hash 34,344.
-Images over one chunk (1,024 bytes) and the table-shape checks are not
-yet in the Lean circuits, so the measurements below, of the hand-written
-Rust in panzk/research/bank, remain the only whole-bank proof.
+**17 December 2026: the whole bank is now authored and proved in Lean.**
+The BLAKE3 compression ([Blake3Slab](../../panzk/lean/PanZk/Solana/Blake3Slab.lean),
+800 word rows), one image's lattice term of any length up to 2^32 bytes
+through BLAKE3's chunk tree ([LatticeSlab](../../panzk/lean/PanZk/Solana/LatticeSlab.lean),
+`termRows_sound`; `nodeEmit_sound` per subtree, so a chunk range is a
+leaf and a parent compression the join), the bank hash
+([BankSlab](../../panzk/lean/PanZk/Solana/BankSlab.lean)) and the whole
+bank with the change table's shape checks
+([BankStep](../../panzk/lean/PanZk/Solana/BankStep.lean)) are proved
+against a Lean specification ([Blake3](../../panzk/lean/PanZk/Solana/Blake3.lean)).
+[SolanaStep](../../dreggference/lean/Dreggference/Finality/SolanaStep.lean)
+`stepCircuit_step`: every satisfying trace of a bank's circuit is a
+`SolanaChain.Step`. Measured on the slot 5 fill bank below (Mac,
+four threads, `panzk-zkvm/tests/solana_lattice_term.rs`): a 174-byte
+image is 29,337 rows (prove 91 ms); the 131,170-byte SlotHistory image
+1,769,386 rows (prove 5.4 s, verify 0.79 s, 317,200 B); the whole bank,
+11 changes and 20 images with the shape checks and the bank hash,
+4,911,108 rows (prove 28.2 s, verify 7.1 s, 385,128 B, 7.5 GB peak),
+whose output is the bank hash Agave froze. The hand-written Rust below is
+superseded by these circuits.
 
 **Use native replay for public CPU readers.** For a consumer that must
 check PanZK evidence, choose columns for fast verification, single
