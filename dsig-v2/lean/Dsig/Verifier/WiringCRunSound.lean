@@ -346,7 +346,7 @@ theorem receive_sound [DecidableEq F] (h2 : Char2 F) (env : Env F) (hw : WordsOk
     simp only [Bool.and_eq_true, decide_eq_true_eq] at hB
     obtain ⟨hok7, hclaims⟩ := hB
     have hrm := (receive_model h2 (withCh env (r ++ ρs)) hw hok bw nB (by rw [recvOk_ch env hw hok]; exact hrecv)
-      (by unfold dB; rw [vB_ch]; simp only [withCh, List.length_append, hrl, hρl]; omega)).2 hok7
+      (by unfold dB; rw [vB_ch]; simp only [withCh, List.length_append, hrl, hρl]; omega)).2.1 hok7
     have hb := hrm.2 i hiN
     have hcl := hclaims i hiN
     have hdw : (withCh env (r ++ ρs)).w = env.w := rfl
@@ -387,7 +387,7 @@ theorem receive_sound [DecidableEq F] (h2 : Char2 F) (env : Env F) (hw : WordsOk
       have hρl := tuples_length S _ ρs hρs
       simp only [Bool.and_eq_true, decide_eq_true_eq] at hB
       have hrm := (receive_model h2 (withCh env (r ++ ρs)) hw hok bw nB (by rw [recvOk_ch env hw hok]; exact hrecv)
-        (by unfold dB; rw [vB_ch]; simp only [withCh, List.length_append, hrl, hρl]; omega)).2 hB.1
+        (by unfold dB; rw [vB_ch]; simp only [withCh, List.length_append, hrl, hρl]; omega)).2.1 hB.1
       have ht := hrm.1
       have hdw : (withCh env (r ++ ρs)).w = env.w := rfl
       simp only [hdw] at ht
