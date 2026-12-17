@@ -5,7 +5,7 @@
 //! `DSIG_THREADS=4 DSIG_SLAB_TRACE=1 DSIG_PCS_TRACE=1 SEMVM_VERIFY_TRACE=1 cargo test --locked --profile test -p panzk-zkvm --test sem_vm_turn_cost -- --test-threads=1 --nocapture`.
 //!
 //! Four workloads, each a hiding `Standard128` proof under the default schedule and under
-//! `Compact`:
+//! `Compact`, and an `Everyday80` proof under the default schedule:
 //!
 //! * `trivial`: the guarded-trap book's one region, one activation, no heap, no hash.
 //! * `tab turn`: the Bushel tab escrow settle as a state book (`SemVmProgram::embedded_tab_turn`):
@@ -186,6 +186,8 @@ fn workload(name: &str, book: &SemVmProgram, exec: &SemExecution) {
     table_report(book, exec);
     proof_report(book, exec, SemHidingPolicy::new(PROFILE), "default");
     proof_report(book, exec, SemHidingPolicy::Compact, "compact");
+    // The same proof at the 128-bit classical target (`Everyday80`): fewer queries.
+    proof_report(book, exec, SemHidingPolicy::new(BinZkProfile::Everyday80), "everyday80");
 }
 
 fn alloc_cons(arena: &mut Vec<u64>, fst: u64, snd: u64) -> u64 {
