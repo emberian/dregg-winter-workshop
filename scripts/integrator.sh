@@ -588,6 +588,11 @@ lean_loop() {
       | sort -u | tr '\n' ' ')   # files, not directories: a directory holding Rust would add a cargo step
     [ -s "$ST/lean.tsv" ] || sel=lean
     if [ -z "$sel" ]; then touch "$ST/lean-idle"; sleep 30; continue; fi
+    # Containment (12:50): rjob has been returning before the Lean driver finished, so runs piled
+    # up on persvati. Never start one while a Lean job of ours is still alive there.
+    if hssh persvati "cd $(hroot persvati)/logs/rust && for f in lean-*.pid; do i=\${f%.pid}; [ -f \$i.rc ] && continue; kill -0 \$(cat \$f) 2>/dev/null && exit 0; done; exit 1" < /dev/null; then
+      log "lean: a previous run is still alive on persvati; waiting"; sleep 60; continue
+    fi
     id=lean-$(date +%Y%m%d-%H%M%S); echo "$id running since $(date '+%H:%M:%S') for: $sel" > "$ST/lean-run"
     log "lean: $id for $sel"
     # env -u: each Lean step opens its own swarm-build scope (20 GB), not the driver's 2 GB one
