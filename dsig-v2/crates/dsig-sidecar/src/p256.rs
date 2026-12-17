@@ -15,15 +15,18 @@
 //! `linkRange` (`pubBits_eq`, `linkRange_eq`), which linked mode ties to the binary prover
 //! ([`crate::linked`]). `r`, `s` and `y_R` stay private in both modes.
 //!
-//! The witness ([`witness`]) is `Dsig.Sidecar.P256.Witness.witness` computed in Rust: the bits,
-//! the packed field elements and inverses, the table and the ladder accumulators in the complete
-//! formulas (unnormalized, as Lean computes them), the less-than witnesses; `y_R` is the square
-//! root of `r³ - 3 r + b` whose ladder ends at `Z = 0`. The tests compare it with the Lean
-//! vectors slot for slot.
+//! The witness ([`witness`]) is `Dsig.Sidecar.P256.Witness.witness` computed in Rust: the bits of
+//! `Q`, `e`, `r`, `s`, the field elements `Q_x, Q_y, r, s, y_R` and the inverses, the table and the
+//! ladder accumulators in the complete formulas (unnormalized, as Lean computes them); `y_R` is the
+//! square root of `r³ - 3 r + b` whose ladder ends at `Z = 0`. The circuit is the compact mode of
+//! the generic one: `y_R` has no bits, and `Q_x, Q_y < p`, `r, s < n` are computed in the
+//! circuit's layers (`Dsig.Sidecar.LtTree`), so nothing past the accumulators is committed and a
+//! copy fits a block of `2^11` slots. The tests compare the witness with the Lean vectors slot
+//! for slot.
 //!
-//! The opening is the sidecar's batch schedule at `log_deg = 13` (the copy fills a block of
-//! `2^12` slots), checked in Lean by `Dsig.Crypto.EcfftSchedules.p256_batch_checked` and
-//! `batch_schedules_checked_every_size`.
+//! The opening is the sidecar's batch schedule at the smallest `log_deg` whose pads and masks fit
+//! below the copies ([`Sidecar::new`]); every admitted size is checked in Lean by
+//! `Dsig.Crypto.EcfftSchedules.batch_schedules_checked_every_size`.
 
 use std::sync::OnceLock;
 
@@ -31,16 +34,16 @@ use dsig_field::rng::XofRng;
 
 use crate::basefold::CircleP256Profile;
 use crate::field::{PrimeField, Scalar};
-use crate::fp256::{Fp256, Fp256Ext2, P256_MODULUS, P256_ORDER_N, limbs_ge};
+use crate::fp256::{Fp256, Fp256Ext2, P256_ORDER_N, limbs_ge};
 use crate::linked::{SidecarLinkedCommitted, SidecarLinkedPhase2, SidecarLinkedProof};
 use crate::mac_link::REPS;
 use crate::sidecar::{Sidecar, SidecarError, SidecarProof};
 
-/// The circuit, `QCR1` bytes (FNV-1a-64 10557412619040313635, pinned by `#guard` in Lean).
+/// The circuit, `QCR1` bytes (FNV-1a-64 5998078771966852814, pinned by `#guard` in Lean).
 pub const P256_QCIR: &[u8] = include_bytes!("../circuits/p256_ecdsa.qcir");
 
 /// Input slots of one signature, the one included.
-pub const IN_SIZE: usize = 3228;
+pub const IN_SIZE: usize = 1687;
 
 /// Public bits per signature: `Q_x | Q_y | e`, also the linked bits.
 pub const PUBLIC_BITS: usize = 768;
@@ -48,12 +51,10 @@ pub const PUBLIC_BITS: usize = 768;
 // Slots of `Dsig.Sidecar.Weierstrass` (one signature) at P-256's instance.
 const R_BITS: usize = 769;
 const S_BITS: usize = 1025;
-const Y_BITS: usize = 1281;
-const X_Q: usize = 1537;
-const T_SLOTS: usize = 1544;
-const ACC: usize = 1556;
-/// The less-than witnesses `Q_x, Q_y, y_R < p`, `r, s < n`: 256 bits of `c - 1 - v`, one carry.
-const LT: [usize; 5] = [1943, 2200, 2457, 2714, 2971];
+/// `Q_x, Q_y, r, s, y_R, r⁻¹, s⁻¹` (`Inst.fb`).
+const X_Q: usize = 1281;
+const T_SLOTS: usize = 1288;
+const ACC: usize = 1300;
 
 /// A projective point `(X : Y : Z)` (Lean `Weierstrass.P3`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,23 +129,6 @@ fn bit(v: &U256, t: usize) -> bool {
     (v[t / 64] >> (t % 64)) & 1 == 1
 }
 
-/// `a - b` for `a ≥ b`.
-fn sub(a: &U256, b: &U256) -> U256 {
-    let mut out = [0u64; 4];
-    let mut borrow = 0u64;
-    for i in 0..4 {
-        let (d, b1) = a[i].overflowing_sub(b[i]);
-        let (d, b2) = d.overflowing_sub(borrow);
-        out[i] = d;
-        borrow = (b1 | b2) as u64;
-    }
-    out
-}
-
-fn low128(v: &U256) -> u128 {
-    v[0] as u128 | (v[1] as u128) << 64
-}
-
 fn fe(v: &U256) -> Option<Fp256> {
     Fp256::from_canonical_limbs(*v)
 }
@@ -193,7 +177,6 @@ pub fn witness(qx: &[u8; 32], qy: &[u8; 32], e: &[u8; 32], r: &[u8; 32], s: &[u8
         let accs = ladder(&t, &e, &r, &s);
         accs[128].z.is_zero().then_some((y, t, accs))
     })?;
-    let y = yf.to_limbs();
     let mut a = vec![Fp256::ZERO; IN_SIZE];
     a[0] = Fp256::ONE;
     for t in 0..256 {
@@ -202,7 +185,6 @@ pub fn witness(qx: &[u8; 32], qy: &[u8; 32], e: &[u8; 32], r: &[u8; 32], s: &[u8
         a[513 + t] = bitf(bit(&e, t));
         a[R_BITS + t] = bitf(bit(&r, t));
         a[S_BITS + t] = bitf(bit(&s, t));
-        a[Y_BITS + t] = bitf(bit(&y, t));
     }
     a[X_Q..X_Q + 7].copy_from_slice(&[qxf, qyf, rf, sf, yf, rf.inverse(), sf.inverse()]);
     for (k, p) in [table[3], table[5], table[6], table[7]].iter().enumerate() {
@@ -210,17 +192,6 @@ pub fn witness(qx: &[u8; 32], qy: &[u8; 32], e: &[u8; 32], r: &[u8; 32], s: &[u8
     }
     for (c, p) in accs.iter().enumerate() {
         a[ACC + 3 * c..ACC + 3 * c + 3].copy_from_slice(&[p.x, p.y, p.z]);
-    }
-    for (&base, (v, bound)) in LT.iter().zip([(qx, P256_MODULUS), (qy, P256_MODULUS), (y, P256_MODULUS), (r, P256_ORDER_N), (s, P256_ORDER_N)]) {
-        if limbs_ge(&v, &bound) {
-            return None;
-        }
-        let z = sub(&sub(&bound, &v), &[1, 0, 0, 0]);
-        for t in 0..256 {
-            a[base + t] = bitf(bit(&z, t));
-        }
-        let carry = low128(&v).overflowing_add(low128(&z)).1 as u64;
-        a[base + 256] = Fp256::from_u64(carry);
     }
     Some(a[1..].to_vec())
 }

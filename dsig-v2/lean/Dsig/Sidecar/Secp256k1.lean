@@ -82,9 +82,11 @@ def inst : Inst p where
   curve_sound := fun w x y h => onCurve_of_zero (by rw [onCurveProg_eval] at h; exact h)
   rBase := 770
   sBase := 1026
+  fb := 1537
+  compact := false
   yLow := [vSlot]
   yHigh := yExtra
-  y_len := by simp [yExtra, Weierstrass.slots_length]
+  y_len := fun _ => by simp [yExtra, Weierstrass.slots_length]
   pubLen := 1281
   pub_mem := fun t ht => by
     simp only [qxSlots, qySlots, eSlots, yExtra, vSlot, List.mem_append, mem_slots_iff, List.mem_cons,
@@ -94,7 +96,7 @@ def inst : Inst p where
 /-- **The per-signature secp256k1 circuit.** -/
 def circuit : QCircuit p := Weierstrass.circuit inst
 
-def inSize : Nat := Weierstrass.inSize
+def inSize : Nat := Weierstrass.inSize inst
 
 /-! ## Soundness -/
 
@@ -110,8 +112,9 @@ holds, the committed key `Q` (slots `1 .. 512`), digest `e` (`513 .. 768`), pari
 theorem secp256k1Sidecar_sound (h : circuit.Holds input) :
     Rel (bitsVal input qxSlots, bitsVal input qySlots) (bitsVal input eSlots) (bitsVal input rSlots)
       (bitsVal input sSlots) (input vSlot).val := by
-  obtain ⟨hb, he, hQ, hR, hr1, hrn, hs1, hsn, hz⟩ := Weierstrass.sound inst h
-  refine ⟨_, ?_, he, hQ, hR, hr1, hrn, hs1, hsn, hz⟩
+  obtain ⟨hb, y, _, hy, he, hQ, hR, hr1, hrn, hs1, hsn, hz⟩ := Weierstrass.sound inst h
+  refine ⟨y, ?_, he, hQ, hR, hr1, hrn, hs1, hsn, hz⟩
+  rw [hy rfl]
   have hb1 : (input vSlot).val ≤ 1 := hb vSlot (by
     simp [Weierstrass.bitSlots, Weierstrass.coreBits, inst])
   show bitsVal input (vSlot :: yExtra) % 2 = _
