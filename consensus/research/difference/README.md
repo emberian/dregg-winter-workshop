@@ -1,8 +1,8 @@
 # What an incorrect positive would imply
 
-[Difference.lean](Difference.lean) checks the algebraic implication in
+[Difference.lean](../../../dreggference/lean/Dreggference/Finality/Difference.lean) checks the algebraic implication in
 [bank binding](../../../docs/notes/solana-bank-binding.md). Run on hbox
-from this directory using the workshop Lean toolchain and Rust crate.
+from this directory. The local symlink preserves standalone imports from BankGate and PanZK.
 
 ```sh
 SWARM_MEM_MAX=3G swarm-build lean +leanprover/lean4:v4.37.0-rc2 -j2 Difference.lean
@@ -56,3 +56,30 @@ starts at encoded live lists and equality of vector endpoints. Binding
 those endpoints to a certificate, account serialization, executable
 refinement, hash security and deployment authority remain external.
 An unchanged live account can be absent from both lists.
+
+## From a bound bank to a settlement read
+
+[Bank.lean](../../../dreggference/lean/Dreggference/Finality/Bank.lean)
+uses the stronger `extraction` theorem. The relation uses exactly the two
+input lists, in either orientation, with sides reversed for preimages.
+Membership in both directions plus key ordering recovers both *entire*
+lists. This includes missing rows and the old side of a later credit.
+
+`Bank.receive_sound` composes the executable Votor and bank receivers.
+For complete actual net changes opening the accepted ordinary bank,
+it returns a real observation or a pair-specific bank hash failure or
+bounded lattice relation. The observation exposes the precise 197 bytes,
+loader and code checks, account lookup and branch conditions.
+`exclusive` proves equality of returned records and kinds for the same
+actual changes, tier and terms, even across different party requests.
+`creation_ne_credit` separates the two modes at a common timestamp.
+
+The formal input is a decoded list of live image bytes per side. The
+cryptographic functions are parameters. Production use would require
+authenticated Votor enrollment, correct signature and footer checks,
+valid execution, complete actual net changes, binding hashes, an
+independently approved deployment and funded terms, and refinement
+of Rust decoding to these lists. The theorem gives neither probability
+estimates nor payout authority. The genesis-only loader check is for
+the local credit profile. Real code history outside that profile needs
+independent evidence.
