@@ -770,6 +770,15 @@ struct Staging {
     dirty: u64,
 }
 
+/// Bytes per task of the pool when the host fills or wipes the staging mapping: one thread copies
+/// a few GB/s, so an 84 MB upload took tens of milliseconds before the device saw a byte.
+const HOST_COPY_CHUNK: usize = 1 << 21;
+
+/// `dst.copy_from_slice(src)` split across the pool in [`HOST_COPY_CHUNK`] pieces.
+fn host_copy(src: &[u8], dst: &mut [u8]) {
+    dsig_field::par::for_each_chunk_mut(dst, HOST_COPY_CHUNK, |off, chunk| chunk.copy_from_slice(&src[off..off + chunk.len()]));
+}
+
 impl Staging {
     /// Zero the bytes a job left in the host-visible mapping (uploaded witness words, downloaded
     /// results), so they do not outlive the job that needed them.
@@ -779,7 +788,8 @@ impl Staging {
     unsafe fn wipe(&mut self) {
         if self.dirty > 0 && !self.mapped.is_null() {
             // SAFETY: `mapped` covers `size >= dirty` bytes of host-coherent memory owned by us.
-            unsafe { core::ptr::write_bytes(self.mapped, 0, self.dirty.min(self.size) as usize) };
+            let dirty = unsafe { core::slice::from_raw_parts_mut(self.mapped, self.dirty.min(self.size) as usize) };
+            dsig_field::par::for_each_chunk_mut(dirty, HOST_COPY_CHUNK, |_, chunk| chunk.fill(0));
             core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
         }
         self.dirty = 0;
@@ -1732,7 +1742,7 @@ impl Engine {
                 }
                 match op {
                     Op::Upload { dst, offset, data } => {
-                        core::ptr::copy_nonoverlapping(data.as_ptr(), st.mapped.add(cursor as usize), data.len());
+                        host_copy(data, core::slice::from_raw_parts_mut(st.mapped.add(cursor as usize), data.len()));
                         st.dirty = st.dirty.max(cursor + data.len() as u64);
                         if !data.is_empty() {
                             let region = VkBufferCopy { src_offset: cursor, dst_offset: *offset, size: data.len() as u64 };
