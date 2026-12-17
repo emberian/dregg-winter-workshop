@@ -62,8 +62,9 @@ all of those values. There are two physical realizations.
   general route.
 
 The packet contains one choice byte per observation, eight bytes per
-read for projected plans, and one transparent SSP1 receipt. The
-verification key depends on the selected layout. This is appropriate
+read for projected plans, and one transparent cycle receipt (a leaf and
+one Step at the head's input, decided at count one). The registration
+depends on the selected layout. This is appropriate
 for public, independently checked batches. It does not yield a single
 recursive key extending arbitrary previous layouts. The witness evaluator
 borrows the image, stages the emitted JIT and stores only new cells. Plan

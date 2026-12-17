@@ -5,7 +5,7 @@
 
 use crate::sem_vm::{ArenaPort, SemEffect, SemRegion, SemVmProgram, StateRootMode};
 use dsig_sheetpan::StepError;
-use dsig_sheetpan::transition::{Transition, TransitionPorts};
+use dsig_sheetpan::transition::join::prefix::{Count, Cycle, Ports, Program};
 use dsig_slab::word_ops::{ShiftOp, WordLin as L, WordSystem, WordSystemComposer};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -25,7 +25,64 @@ enum Memory<'a> {
     },
 }
 
-const TOO_LARGE: StepError = StepError::BadStatement("Arena exceeds transition capacity");
+const TOO_LARGE: StepError = StepError::BadStatement("Arena exceeds cycle program capacity");
+/// The most words `Program::new` registers for one step (2^19 with its
+/// four reserved words). Rows are bounded by the same number.
+pub(crate) const MAX_WORDS: usize = (1 << 19) - 4;
+
+/// Four state words of a root activation: the input record and the reply.
+pub type State = [u64; 4];
+
+/// Word indices of the root activation's input and reply.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RootPorts {
+    pub input: [usize; 4],
+    pub output: [usize; 4],
+}
+
+impl RootPorts {
+    /// The cycle ports of one activation: the input as the state it starts
+    /// from, the reply as the next state, nothing published.
+    pub fn cycle(&self) -> Ports {
+        Ports {
+            state_in: self.input.to_vec(),
+            state_out: self.output.to_vec(),
+            public: vec![],
+            fixed: vec![],
+        }
+    }
+}
+
+/// Bounds on a decoded heap. A full-image read multiplexes over every
+/// cell, so its rows grow with the image; a projected read does not. These
+/// keep a fully decoded heap small, well under [`MAX_WORDS`].
+const HEAP_WORDS: usize = 4096;
+const HEAP_ROWS: usize = 2048;
+
+const ONCE: Count = [1, 0, 0, 0, 0];
+
+/// Prove one application of `program` from `input` as a cycle registered
+/// at that constant start: its leaf, then one Step. A receiver decides the
+/// receipt with [`verify_once`] at count one.
+pub fn prove_once(
+    program: Program,
+    input: State,
+    witness: &[u64],
+    seed: [u8; 32],
+) -> Result<Vec<u8>, StepError> {
+    let cycle = Cycle::register(program, input.to_vec())?;
+    let mut leaf_seed = seed;
+    leaf_seed[31] ^= 0x80;
+    let leaf = cycle.leaf(leaf_seed)?;
+    cycle.advance([0; 5], &leaf, witness, seed)
+}
+
+/// Register `program` at the constant start `input`, decide `receipt` at
+/// count one and return the state it proves.
+pub fn verify_once(program: Program, input: State, receipt: &[u8]) -> Result<State, StepError> {
+    let accepted = Cycle::register(program, input.to_vec())?.verify(ONCE, receipt)?;
+    accepted.state.try_into().map_err(|_| StepError::Codec)
+}
 const BAD_ALLOC: StepError = StepError::BadStatement("expected an Arena pair return");
 
 /// A successful flat activation with only immutable reads and allocations.
@@ -38,7 +95,7 @@ pub struct ArenaRelation<'a> {
     entry: usize,
     plan: ArenaPlan,
     system: WordSystem,
-    ports: TransitionPorts,
+    ports: RootPorts,
 }
 
 impl<'a> ArenaRelation<'a> {
@@ -77,7 +134,7 @@ impl<'a> ArenaRelation<'a> {
         let Some(SemEffect::Alloc { cells, .. }) = r.effects.last() else {
             return Err(BAD_ALLOC);
         };
-        if r.system.word_count > 4096 || r.system.num_rows() > 2048 {
+        if r.system.word_count > MAX_WORDS || r.system.num_rows() > MAX_WORDS {
             return Err(TOO_LARGE);
         }
         let mut c = WordSystemComposer::empty();
@@ -98,13 +155,12 @@ impl<'a> ArenaRelation<'a> {
                 &L::word(word).xor_with(&L::from_const(value)),
             );
         }
-        if system.num_rows() > 2048 {
+        if system.num_rows() > MAX_WORDS {
             return Err(TOO_LARGE);
         }
-        let ports = TransitionPorts {
+        let ports = RootPorts {
             input: [r.region_id_word, r.arg0_word, r.arg1_word, r.fuel_in_word],
             output: [cells[0][1], cells[0][2], cells[1][1], cells[1][2]],
-            lanes: 1,
         };
         Ok(Self {
             program,
@@ -125,15 +181,15 @@ impl<'a> ArenaRelation<'a> {
     pub fn system(&self) -> &WordSystem {
         &self.system
     }
-    pub fn ports(&self) -> TransitionPorts {
+    pub fn ports(&self) -> RootPorts {
         self.ports
     }
-    /// Registration also checks the Sheetpan instruction bank limits.
-    pub fn transition(&self) -> Result<Transition, StepError> {
-        Transition::new(self.system.clone(), self.ports)
+    /// The cycle step of one activation.
+    pub fn program(&self) -> Result<Program, StepError> {
+        Program::new(self.system.clone(), self.ports.cycle(), &[])
     }
 
-    /// Solve one invocation. Pad to `Transition::lane_words` for Sheetpan.
+    /// Solve one invocation: every word of [`Self::program`].
     pub fn witness(&self, arg0: u64, arg1: u64, arena: &[u64]) -> Result<Vec<u64>, StepError> {
         let r = &self.program.regions()[self.entry];
         let mut row = r
@@ -213,7 +269,7 @@ impl ArenaPlan {
         if cells.len() > indices.len() / 2 {
             return Err(StepError::BadStatement("prefix exceeds initial Arena"));
         }
-        if system.num_rows() + 2 * cells.len() > 2048 {
+        if system.num_rows() + 2 * cells.len() > HEAP_ROWS {
             return Err(TOO_LARGE);
         }
         let z = L::zero();
@@ -317,7 +373,7 @@ impl ArenaPlan {
             initial_cells
         };
         let end = start.saturating_add(count.saturating_mul(2));
-        if end > 4096 || initial_cells > usize::MAX / 2 {
+        if end > HEAP_WORDS || initial_cells > usize::MAX / 2 {
             return Err(TOO_LARGE);
         }
         composer.alloc_vec(end - start);
@@ -367,7 +423,7 @@ impl ArenaPlan {
                     // The surrounding compiler handles all other effects.
                     _ => continue,
                 }
-                if composer.word_count() > 4096 || heap.rows.num_rows() > 2048 {
+                if composer.word_count() > HEAP_WORDS || heap.rows.num_rows() > HEAP_ROWS {
                     return Err(TOO_LARGE);
                 }
             }
@@ -720,25 +776,26 @@ mod tests {
             .unwrap()
     }
 
+    /// One activation proved as a cycle (leaf, one Step) and decided by a
+    /// separately compiled registration. Gate pending on hbox: `cargo test
+    /// --locked -j4 -p panzk-zkvm --lib -- word_ivc::arena::tests::hol_env_entry_receipt
+    /// --nocapture` with `DSIG_THREADS=4 RAYON_NUM_THREADS=4`.
     #[test]
-    #[ignore = "full Sheetpan proof"]
     fn hol_env_entry_receipt() {
         let p = SemVmProgram::from_lean_book_bytes(HOL).unwrap();
         let entry = fixed_entry(&p);
-        let key = entry.transition().unwrap();
-        let mut row = entry.witness(0, 0, &real_entry()).unwrap();
-        row.resize(key.lane_words(), 0);
+        let row = entry.witness(0, 0, &real_entry()).unwrap();
         let input = [9, 0, 0, 1];
         let expected = [1 << 62, 0, 0, 0];
-        let receipt = key.append_receipt(input, None, &[row], [92; 32]).unwrap();
+        let receipt = prove_once(entry.program().unwrap(), input, &row, [92; 32]).unwrap();
         eprintln!("HOL environment entry receipt {} bytes", receipt.len());
-        let verifier = fixed_entry(&p).transition().unwrap();
-        verifier.verify(&receipt, input, 1, expected).unwrap();
-        for i in 0..4 {
-            let mut wrong = expected;
-            wrong[i] ^= 1;
-            assert!(verifier.verify(&receipt, input, 1, wrong).is_err());
-        }
+        let verifier = || fixed_entry(&p).program().unwrap();
+        assert_eq!(verify_once(verifier(), input, &receipt).unwrap(), expected);
+        let mut other = input;
+        other[3] += 1;
+        assert!(verify_once(verifier(), other, &receipt).is_err());
+        let existential = ArenaRelation::compile(&p, 9, 15).unwrap().program().unwrap();
+        assert!(verify_once(existential, input, &receipt).is_err());
     }
 
     #[test]
@@ -747,20 +804,18 @@ mod tests {
         let relation = ArenaRelation::compile(&p, 9, 15).unwrap();
         let arena = real_entry();
         let mut row = relation.witness(0, 0, &arena).unwrap();
-        let t = relation.transition().unwrap();
-        row.resize(t.lane_words(), 0);
+        let t = relation.program().unwrap();
         let input = [9, 0, 0, 1];
-        assert_eq!(t.check_block(input, &[&row]).unwrap(), [1 << 62, 0, 0, 0]);
+        t.check(&input, &row).unwrap();
+        assert_eq!(t.state_of(&row), [1 << 62, 0, 0, 0]);
         row[relation.ports().output[0]] ^= 1;
-        assert!(t.check_block(input, &[&row]).is_err());
+        assert!(t.check(&input, &row).is_err());
         let fixed = fixed_entry(&p);
-        let fixed_key = fixed.transition().unwrap();
-        assert_ne!(fixed_key.key_digest(), t.key_digest());
+        let fixed_key = fixed.program().unwrap();
+        assert!(fixed.system().num_rows() > relation.system().num_rows());
         row[relation.ports().output[0]] ^= 1;
-        assert_eq!(
-            fixed_key.check_block(input, &[&row]).unwrap(),
-            [1 << 62, 0, 0, 0]
-        );
+        fixed_key.check(&input, &row).unwrap();
+        assert_eq!(fixed_key.state_of(&row), [1 << 62, 0, 0, 0]);
         let pinned = relation.bind_prefix(&[[1, 1 << 62]]).unwrap();
         let mut changed = arena.clone();
         changed[1] = 0;

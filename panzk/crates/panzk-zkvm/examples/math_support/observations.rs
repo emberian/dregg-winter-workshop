@@ -113,8 +113,8 @@ fn report(costs: &[GroupCost]) {
     );
     for (i, cost) in costs.iter().enumerate() {
         println!(
-            "group={i} observations={} words={} rows={} lane={}",
-            cost.observations, cost.words, cost.rows, cost.lane_words
+            "group={i} observations={} words={} rows={} program_words={}",
+            cost.observations, cost.words, cost.rows, cost.program_words
         );
     }
 }

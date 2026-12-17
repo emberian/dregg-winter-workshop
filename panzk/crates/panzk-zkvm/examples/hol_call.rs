@@ -1,5 +1,6 @@
 //! Project the emitted HOL environment order check from a checked
-//! substitution. Pass --prove to issue and verify an actual receipt.
+//! substitution. Pass --prove to issue a cycle leaf and one Step for the
+//! call, and verify it under a separately compiled registration.
 use panzk_zkvm::word_ivc::calls::{
     Access::{Alloc, Off, Read},
     CallRelation, CallTree,
@@ -63,7 +64,7 @@ fn check_sort(prove: bool) {
     let p = zkhol_semvm_program();
     let calls = CallRelation::projected(p, &tree, &image, &route).unwrap();
     let input = [10, n << 32, state, n + 1];
-    let mut row = calls.witness_on(input[1], state, input[3], &image).unwrap();
+    let row = calls.witness_on(input[1], state, input[3], &image).unwrap();
     let output = calls.ports().output.map(|i| row[i]);
     assert_eq!(output, [10, 1, 0, 0]);
     let (whole, _) = execute_hol_semvm(&dag, &theory, last).unwrap();
@@ -82,9 +83,8 @@ fn check_sort(prove: bool) {
         row.len(),
         calls.system().num_rows()
     );
-    let key = calls.transition().unwrap();
-    row.resize(key.lane_words(), 0);
-    assert_eq!(key.check_block(input, &[&row]).unwrap(), output);
+    let program = calls.program().unwrap();
+    program.check(&input, &row).unwrap();
     // An untouched image cell is outside the claim. The original state
     // is read even when its previous key is unused at index zero.
     let mut alternate = image.clone();
@@ -93,7 +93,7 @@ fn check_sort(prove: bool) {
         calls
             .witness_on(input[1], state, input[3], &alternate)
             .unwrap(),
-        row[..calls.system().word_count]
+        row
     );
     alternate[2 * state as usize] ^= 1;
     assert!(
@@ -111,13 +111,13 @@ fn check_sort(prove: bool) {
         !CallRelation::projected(p, &tree, &image, &wrong)
             .unwrap()
             .system()
-            .eval_check(&row[..calls.system().word_count])
+            .eval_check(&row)
     );
     // The last invocation has no successor and never compares the
     // incoming key. Recompute all its internals with a false state read.
     // Its local equations alone cannot distinguish this change.
     let r = &p.regions()[10];
-    let mut changed = row[..calls.system().word_count].to_vec();
+    let mut changed = row.clone();
     let terminal = &mut changed[n as usize * r.system.word_count..];
     let panzk_zkvm::sem_vm::SemEffect::Read(prev) = &r.effects[0] else {
         panic!()
@@ -147,13 +147,19 @@ fn check_sort(prove: bool) {
     );
 
     if prove {
-        let tip = key.append_receipt(input, None, &[row], [29; 32]).unwrap();
+        use dsig_sheetpan::transition::join::prefix::Cycle;
+        let issuer = Cycle::register(program, input.to_vec()).unwrap();
+        let leaf = issuer.leaf([28; 32]).unwrap();
+        let tip = issuer.advance([0; 5], &leaf, &row, [29; 32]).unwrap();
+        drop(issuer);
         let verifier = CallRelation::projected(p, &tree, &image, &route)
             .unwrap()
-            .transition()
+            .program()
             .unwrap();
-        verifier.verify(&tip, input, 1, output).unwrap();
-        assert!(verifier.verify(&tip, input, 1, [10, 0, 0, 0]).is_err());
+        let verifier = Cycle::register(verifier, input.to_vec()).unwrap();
+        let accepted = verifier.verify([1, 0, 0, 0, 0], &tip).unwrap();
+        assert_eq!(accepted.state, output.to_vec());
+        assert!(verifier.verify([2, 0, 0, 0, 0], &tip).is_err());
         println!("{} receipt bytes", tip.len());
     }
 }

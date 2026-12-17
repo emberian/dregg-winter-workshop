@@ -10,7 +10,8 @@ pub struct GroupCost {
     pub observations: usize,
     pub words: usize,
     pub rows: usize,
-    pub lane_words: usize,
+    /// Words of the group's cycle program.
+    pub program_words: usize,
     pub registrations: usize,
 }
 
@@ -53,7 +54,7 @@ impl<'a> ObservationSet<'a> {
         mut consume: impl FnMut(
             &[ArenaQuery<'a>],
             &[ReadPlan],
-            (Transition, Vec<ArenaRelation<'a>>),
+            (Program, Vec<ArenaRelation<'a>>),
         ) -> Result<(), StepError>,
     ) -> Result<Vec<GroupCost>, StepError> {
         let mut costs = Vec::new();
@@ -70,7 +71,7 @@ impl<'a> ObservationSet<'a> {
                 rows += r.system.num_rows();
                 let n = plans.len() + 1;
                 let total = rows + if n > 1 { 8 * n } else { 0 };
-                if total > 2048 || words * n > 4096 {
+                if total > MAX_WORDS || words * n > MAX_WORDS {
                     break;
                 }
                 plans.push(plan);
@@ -90,7 +91,7 @@ impl<'a> ObservationSet<'a> {
                             observations: n,
                             words: widths[n - 1].0 * n,
                             rows: widths[n - 1].1,
-                            lane_words: key.lane_words(),
+                            program_words: key.witness_words(),
                             registrations: plans.len() - n + 1,
                         });
                         parts.truncate(n);
@@ -190,14 +191,15 @@ fn partition(packet: &[u8], count: usize) -> Result<Vec<Part<'_>>, StepError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A full and a projected read of the same entry share one cycle
+    /// program and one receipt (leaf and one Step). Gate pending on hbox.
     #[test]
-    #[ignore = "two independently verified observation receipts"]
     fn mixed_arity_and_policy() {
         use super::super::super::tests::{HOL, real_entry};
         let program = SemVmProgram::from_lean_book_bytes(HOL).unwrap();
         let mut image = real_entry();
-        // A 32-cell full decoder cannot share one receipt with the
-        // projected 15-cell entry. The same program accepts both.
+        // A 32-cell full decoder and the projected 15-cell entry are
+        // conjoined in one program. The same book accepts both.
         image.resize(2 * 32, 0);
         let mut high = real_entry();
         high[0] = 2;
@@ -231,28 +233,22 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(costs.len(), 2);
+        assert_eq!(costs.len(), 1);
+        assert_eq!(costs[0].observations, 2);
+        assert!(!packet.starts_with(MULTI));
         assert_eq!(
             request.verify(&packet).unwrap(),
             [[u64::MAX, 0, 0, 0], [1 << 62, 0, 0, 0], [u64::MAX, 0, 0, 0]]
         );
-        let parts = partition(&packet, 2).unwrap();
-        assert_eq!(parts[0].1[0], 0);
-        assert_eq!(parts[1].1[0], 1);
-        let mut reversed = MULTI.to_vec();
-        for (_, bytes) in parts.into_iter().rev() {
-            reversed.extend(1u32.to_le_bytes());
-            reversed.extend((bytes.len() as u32).to_le_bytes());
-            reversed.extend(bytes);
-        }
-        assert!(request.verify(&reversed).is_err());
+        // The plans are in the receiver's sorted order: full, then projected.
+        assert_eq!(packet[0], 0);
         assert!(request.verify(&packet[..packet.len() - 1]).is_err());
         let mut damaged = packet.clone();
         *damaged.last_mut().unwrap() ^= 1;
         assert!(request.verify(&damaged).is_err());
-        // A group carried alone verifies against its own requests only.
-        let first = partition(&packet, 2).unwrap()[0].1.to_vec();
-        assert!(request.verify(&first).is_err());
+        let mut swapped = packet.clone();
+        swapped[0] = 1;
+        assert!(request.verify(&swapped).is_err());
     }
 
     #[test]

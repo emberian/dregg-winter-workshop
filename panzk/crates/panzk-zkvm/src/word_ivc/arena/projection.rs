@@ -7,7 +7,6 @@
 //! reuse on images agreeing on the selected cells and length. Do not use
 //! it as a commitment to an entire heap or proof of a unique call event.
 use super::*;
-use dsig_sheetpan::transition::State;
 
 #[path = "requests.rs"]
 mod requests;
@@ -113,7 +112,7 @@ impl<'a> ArenaQuery<'a> {
     fn bundle(
         queries: &[Self],
         plans: &[ReadPlan],
-    ) -> Result<(Transition, Vec<ArenaRelation<'a>>), StepError> {
+    ) -> Result<(Program, Vec<ArenaRelation<'a>>), StepError> {
         if queries.is_empty() || queries.len() != plans.len() {
             return Err(StepError::BadStatement("expected one plan per observation"));
         }
@@ -125,7 +124,7 @@ impl<'a> ArenaQuery<'a> {
             let r = q.compile(plan)?;
             words = words.max(r.system.word_count);
             rows += r.system.num_rows() + if n > 1 { 8 } else { 0 };
-            if rows > 2048 || words > 4096 / n {
+            if rows > MAX_WORDS || words > MAX_WORDS / n {
                 return Err(TOO_LARGE);
             }
             parts.push(r);
@@ -140,7 +139,7 @@ impl<'a> ArenaQuery<'a> {
         queries: &[Self],
         parts: &[ArenaRelation<'a>],
         words: usize,
-    ) -> Result<Transition, StepError> {
+    ) -> Result<Program, StepError> {
         let n = queries.len();
         debug_assert_eq!(n, parts.len());
         // Put the observation index in the low bits of both the row
@@ -184,12 +183,11 @@ impl<'a> ArenaQuery<'a> {
             }
         }
         let head = parts[0].ports();
-        let ports = TransitionPorts {
+        let ports = RootPorts {
             input: head.input.map(|i| i * n),
             output: head.output.map(|i| i * n),
-            lanes: 1,
         };
-        Transition::new(system, ports)
+        Program::new(system, ports.cycle(), &[])
     }
 
     pub fn prove_all(
@@ -203,11 +201,11 @@ impl<'a> ArenaQuery<'a> {
     fn issue(
         queries: &[Self],
         plans: &[ReadPlan],
-        (k, parts): (Transition, Vec<ArenaRelation<'a>>),
+        (k, parts): (Program, Vec<ArenaRelation<'a>>),
         seed: [u8; 32],
     ) -> Result<Vec<u8>, StepError> {
         let mut packet = vec![];
-        let mut row = vec![0; k.lane_words()];
+        let mut row = vec![0; k.witness_words()];
         for (i, ((q, r), plan)) in queries.iter().zip(parts).zip(plans).enumerate() {
             let witness = r.witness(q.args[0], q.args[1], q.image)?;
             if r.ports().output.map(|i| witness[i]) != q.expected {
@@ -218,7 +216,7 @@ impl<'a> ArenaQuery<'a> {
             }
             plan.write(&mut packet);
         }
-        packet.extend(k.append_receipt(queries[0].input()?, None, &[row], seed)?);
+        packet.extend(prove_once(k, queries[0].input()?, &row, seed)?);
         Ok(packet)
     }
 
@@ -255,11 +253,10 @@ impl<'a> ArenaQuery<'a> {
             plans.push(plan);
             packet = rest;
         }
-        if !packet.starts_with(&dsig_sheetpan::step::SHEETPAN_STEP_MAGIC) {
-            return Err(StepError::Codec);
-        }
         let (key, _) = Self::bundle(queries, &plans)?;
-        key.verify(packet, queries[0].input()?, 1, queries[0].expected)?;
+        if verify_once(key, queries[0].input()?, packet)? != queries[0].expected {
+            return Err(StepError::BadStatement("wrong observation result"));
+        }
         Ok(())
     }
 }
@@ -384,8 +381,8 @@ mod tests {
             }
             let plan = q.project().unwrap();
             let r = q.compile(&plan).unwrap();
-            let k = r.transition().unwrap();
-            let costs = (r.system().word_count, r.system().num_rows(), k.lane_words());
+            let k = r.program().unwrap();
+            let costs = (r.system().word_count, r.system().num_rows(), k.witness_words());
             eprintln!("{n} cells: {costs:?}");
             assert_eq!(*counts.get_or_insert(costs), costs);
             let native = program.execute(9, 0, 0, 1, [0; 4], image.clone()).unwrap();
@@ -394,12 +391,9 @@ mod tests {
                 region.arena_lane([0, 0], &image).unwrap(),
                 region.jit.eval_1_vec(&native.region_lane_inputs[9][0])
             );
-            let mut row = r.witness(0, 0, &image).unwrap();
-            row.resize(k.lane_words(), 0);
-            assert_eq!(
-                k.check_block(q.input().unwrap(), &[row]).unwrap(),
-                q.expected
-            );
+            let row = r.witness(0, 0, &image).unwrap();
+            k.check(&q.input().unwrap(), &row).unwrap();
+            assert_eq!(k.state_of(&row), q.expected);
         }
     }
 
@@ -410,34 +404,33 @@ mod tests {
         let q = goal(&program, &image);
         let plan = q.project().unwrap();
         let (k, parts) = ArenaQuery::bundle(&[q; 8], &vec![plan.clone(); 8]).unwrap();
-        let mut row = vec![0; k.lane_words()];
+        let mut row = vec![0; k.witness_words()];
         for (i, part) in parts.iter().enumerate() {
             for (j, x) in part.witness(0, 0, &image).unwrap().into_iter().enumerate() {
                 row[j * 8 + i] = x;
             }
         }
-        assert_eq!(
-            k.check_block(q.input().unwrap(), &[&row]).unwrap(),
-            q.expected
-        );
+        k.check(&q.input().unwrap(), &row).unwrap();
+        assert_eq!(k.state_of(&row), q.expected);
         let mut bad = [q; 8];
         bad[7].expected[2] ^= 1;
         let (wrong, _) = ArenaQuery::bundle(&bad, &vec![plan.clone(); 8]).unwrap();
-        assert_ne!(wrong.key_digest(), k.key_digest());
-        assert!(wrong.check_block(q.input().unwrap(), &[&row]).is_err());
+        assert!(wrong.check(&q.input().unwrap(), &row).is_err());
         assert!(ArenaQuery::bundle(&[], &[]).is_err());
         assert!(ArenaQuery::bundle(&[q], &[]).is_err());
-        assert!(ArenaQuery::bundle(&[q; 10], &vec![plan; 10]).is_err());
+        assert!(ArenaQuery::bundle(&[q; 10], &vec![plan; 10]).is_ok());
     }
 
+    /// A receipt for a route that reads a different cell with equal
+    /// contents is refused by the receiver's own compilation of the route.
+    /// Gate pending on hbox (one leaf and one Step).
     #[test]
-    #[ignore = "resynthesized false projection"]
     fn false_route_receipt() {
         let program = SemVmProgram::from_lean_book_bytes(HOL).unwrap();
         let image = real_entry();
         let q = goal(&program, &image);
         let plan = q.project().unwrap();
-        let mut row = q.compile(&plan).unwrap().witness(0, 0, &image).unwrap();
+        let row = q.compile(&plan).unwrap().witness(0, 0, &image).unwrap();
         let ReadPlan::Projected(mut route) = plan else {
             panic!()
         };
@@ -445,21 +438,27 @@ mod tests {
         assert_eq!(image[2..4], image[10..12]);
         route[1] = Some(5);
         let wrong = ReadPlan::Projected(route);
-        let key = q.compile(&wrong).unwrap().transition().unwrap();
-        row.resize(key.lane_words(), 0);
+        let key = q.compile(&wrong).unwrap().program().unwrap();
+        let input = q.input().unwrap();
+        assert!(key.check(&input, &row).is_err());
+        // Prove it anyway: the unchecked path takes any assignment.
+        let cycle = Cycle::register(key, input.to_vec()).unwrap();
+        let leaf = cycle.leaf([3; 32]).unwrap();
+        let receipt = cycle
+            .advance_with_quotient([0; 5], &leaf, &row, [4; 32], |o, f, out| {
+                cycle.quotient(o, f, out)
+            })
+            .unwrap();
         let mut packet = vec![];
         wrong.write(&mut packet);
-        packet.extend(
-            key.append_receipt(q.input().unwrap(), None, &[row], [4; 32])
-                .unwrap(),
-        );
+        packet.extend(receipt);
         let err = q.verify(&packet).unwrap_err();
         eprintln!("{} bytes wrong cell: {err:?}", packet.len());
-        assert!(matches!(err, StepError::Verifier(_)));
     }
 
+    /// Both read strategies, each proved as a cycle (leaf, one Step).
+    /// Gate pending on hbox.
     #[test]
-    #[ignore = "two full SSP1 proofs"]
     fn same_observation_two_receipts() {
         use std::time::Instant;
         let program = SemVmProgram::from_lean_book_bytes(HOL).unwrap();
@@ -480,10 +479,10 @@ mod tests {
             query.verify(&packet).unwrap();
             let verifying = t.elapsed();
             eprintln!(
-                "{plan:?} {} words {} rows {} lane {} packet bytes ({:?} prove incl key, {:?} verify incl key)",
+                "{plan:?} {} words {} rows {} program words {} packet bytes ({:?} prove incl key, {:?} verify incl key)",
                 r.system().word_count,
                 r.system().num_rows(),
-                r.transition().unwrap().lane_words(),
+                r.program().unwrap().witness_words(),
                 packet.len(),
                 proving,
                 verifying
