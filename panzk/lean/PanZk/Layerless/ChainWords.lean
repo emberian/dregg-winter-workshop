@@ -16,8 +16,9 @@ meets `Q`; it composes along `do` (`Holds.bind'`, `Holds.emit_bind`).
 The pieces, each with its exact statement over the numbers the words stand for:
 
 * `mulN n m f`: the product of `f` by the low `n` bits of `m`, by shift and add (the cycle's step
-  programs have no multiply rows); `mulWide`: a word by a 32-bit word, two words;
-  `mulWW`: two words, two words; `mulRow`: several words by a word; `mulL2`: several words by two.
+  programs have no multiply rows); `mulWide n`: a word by an `n`-bit word (`n ≤ 32`), two words;
+  `mulWW`: two words, two words; `rowW`, `rowN n`: several words by a word or by an `n`-bit
+  word; `mulL2`: several words by two.
 * `addL`: words plus words with a carry chain.
 * `eqL`, `ltL`, `leL`: comparisons of numbers of several words.
 * `sel`: a select by a bit.
@@ -311,10 +312,14 @@ theorem nv_sel (E : List W) (c a b : BExp) (β : Bool) (h : c.eval E = boolWord 
 
 /-! ## Products -/
 
-/-- The product of `f` by the low `n` bits of `m`, by shift and add. -/
-def mulN (n : Nat) (m f : BExp) : BExp :=
+/-- The product of `f` by bits `off .. off + n - 1` of `m`, by shift and add. -/
+def mulNo (off n : Nat) (m f : BExp) : BExp :=
   (List.range n).foldl
-    (fun acc i => .add acc (.and (.sub (.lit 0) (.and (.shr m i) (.lit 1))) (.shl f i))) (.lit 0)
+    (fun acc i => .add acc (.and (.sub (.lit 0) (.and (.shr m (off + i)) (.lit 1))) (.shl f i)))
+    (.lit 0)
+
+/-- The product of `f` by the low `n` bits of `m`. -/
+def mulN (n : Nat) (m f : BExp) : BExp := mulNo 0 n m f
 
 private theorem mulN_term (m f : W) (i : Nat) :
     (0 - ((m >>> i) &&& 1)) &&& (f <<< i) =
@@ -336,16 +341,22 @@ private theorem mulN_term (m f : W) (i : Nat) :
     simp only [BitVec.toNat_shiftLeft, Nat.shiftLeft_eq, BitVec.toNat_ofNat]
     rw [Nat.mul_comm]
 
-private theorem mulN_fold (E : List W) (m f : BExp) :
+private theorem shr_shr (m : W) (a b : Nat) : m >>> (a + b) = (m >>> a) >>> b := by
+  apply BitVec.eq_of_toNat_eq
+  simp only [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow, Nat.pow_add,
+    Nat.div_div_eq_div_mul]
+
+private theorem mulN_fold (E : List W) (off : Nat) (m f : BExp) :
     ∀ (l : List Nat) (acc : BExp),
       ((l.foldl (fun acc i => BExp.add acc
-          (.and (.sub (.lit 0) (.and (.shr m i) (.lit 1))) (.shl f i))) acc).eval E) =
+          (.and (.sub (.lit 0) (.and (.shr m (off + i)) (.lit 1))) (.shl f i))) acc).eval E) =
         l.foldl (fun (acc : W) i => acc +
-          ((0 - ((m.eval E >>> i) &&& 1)) &&& (f.eval E <<< i))) (acc.eval E)
+          ((0 - (((m.eval E >>> off) >>> i) &&& 1)) &&& (f.eval E <<< i))) (acc.eval E)
   | [], _ => rfl
   | i :: l, acc => by
     simp only [List.foldl]
-    rw [mulN_fold E m f l]
+    rw [mulN_fold E off m f l]
+    simp only [ev_add, ev_and, ev_sub, ev_shr, ev_shl, BExp.lit, ev_const, shr_shr]
     rfl
 
 private theorem mulN_partial (m f : W) (n : Nat) :
@@ -360,11 +371,18 @@ private theorem mulN_partial (m f : W) (n : Nat) :
     congr 1
     rw [Nat.mod_pow_succ, Nat.add_mul, Nat.mul_comm (2 ^ n)]
 
+theorem mulNo_eval (E : List W) (off n : Nat) (m f : BExp) :
+    (mulNo off n m f).eval E =
+      BitVec.ofNat 64 ((m.eval E).toNat / 2 ^ off % 2 ^ n * (f.eval E).toNat) := by
+  unfold mulNo
+  rw [mulN_fold]
+  have := mulN_partial (m.eval E >>> off) (f.eval E) n
+  simp only [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow] at this
+  exact this
+
 theorem mulN_eval (E : List W) (n : Nat) (m f : BExp) :
     (mulN n m f).eval E = BitVec.ofNat 64 ((m.eval E).toNat % 2 ^ n * (f.eval E).toNat) := by
-  unfold mulN
-  rw [mulN_fold]
-  exact mulN_partial _ _ _
+  rw [mulN, mulNo_eval]; simp
 
 /-- **The shift-and-add product is the product** of `f` by an `m` below `2 ^ n`, when it fits a
 word. -/
@@ -373,92 +391,88 @@ theorem nv_mulN (E : List W) (n : Nat) (m f : BExp) (hm : nv E m < 2 ^ n)
   unfold nv at *
   rw [mulN_eval, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hm, Nat.mod_eq_of_lt hp]
 
-/-- The low and high words of a word `f` times `m < 2 ^ 32`. -/
-def mulWide (m f : BExp) : M (BExp × BExp) := do
-  let fh ← emit (.shr f 32)
-  let fl ← emit (.and f (.lit (2 ^ 32 - 1)))
-  let hp ← emit (mulN 32 m fh)
-  let lp ← emit (mulN 32 m fl)
-  let lo ← emit (.add (.shl hp 32) lp)
-  let cy ← emit (.cmp .Lower lo lp)
-  let hi ← emit (.add (.shr hp 32) cy)
-  pure (lo, hi)
-
 theorem nv_eq (E : List W) {v x : BExp} (h : v.eval E = x.eval E) : nv E v = nv E x := by
   unfold nv; rw [h]
 
-theorem mulWide_spec (E : List W) (m f : BExp) (hm : nv E m < 2 ^ 32) :
-    Holds E (mulWide m f) fun r =>
-      nv E r.1 + 2 ^ 64 * nv E r.2 = nv E m * nv E f ∧ nv E r.2 < 2 ^ 32 := by
-  refine Holds.emit_bind fun fh hfh => Holds.emit_bind fun fl hfl => Holds.emit_bind fun hp hhp =>
-    Holds.emit_bind fun lp hlp => Holds.emit_bind fun lo hlo => Holds.emit_bind fun cy hcy =>
-    Holds.emit_bind fun hi hhi => Holds.pure_ ?_
-  have efh : nv E fh = nv E f / 2 ^ 32 := by rw [nv_eq E hfh, nv_shr]
-  have efl : nv E fl = nv E f % 2 ^ 32 := by rw [nv_eq E hfl, nv_mask E f 32 (by decide)]
+/-- The low and high words of a word `f` times bits `off .. off + n - 1` of `m` (`n ≤ 32`): two
+products of `n` terms each. -/
+def mulWide (off n : Nat) (m f : BExp) : M (BExp × BExp) := do
+  let hp ← emit (mulNo off n m (.shr f 32))
+  let lp ← emit (mulNo off n m (.and f (.lit (2 ^ 32 - 1))))
+  let lo ← emit (.add (.shl hp 32) lp)
+  let hi ← emit (.add (.shr hp 32) (.cmp .Lower lo lp))
+  pure (lo, hi)
+
+theorem mulWide_spec (E : List W) (off n : Nat) (m f : BExp) (hn : n ≤ 32) :
+    Holds E (mulWide off n m f) fun r =>
+      nv E r.1 + 2 ^ 64 * nv E r.2 = nv E m / 2 ^ off % 2 ^ n * nv E f ∧ nv E r.2 < 2 ^ 32 := by
+  refine Holds.emit_bind fun hp hhp => Holds.emit_bind fun lp hlp =>
+    Holds.emit_bind fun lo hlo => Holds.emit_bind fun hi hhi => Holds.pure_ ?_
+  have hμ : nv E m / 2 ^ off % 2 ^ n < 2 ^ 32 :=
+    Nat.lt_of_lt_of_le (Nat.mod_lt _ (Nat.two_pow_pos n)) (Nat.pow_le_pow_right (by decide) hn)
+  generalize hμe : nv E m / 2 ^ off % 2 ^ n = μ at hμ
   have hf := nv_lt E f
-  have bfh : nv E fh < 2 ^ 32 := by rw [efh]; omega
-  have bfl : nv E fl < 2 ^ 32 := by rw [efl]; omega
-  have php : nv E m * nv E fh < 2 ^ 64 := by
-    calc nv E m * nv E fh < 2 ^ 32 * 2 ^ 32 := Nat.mul_lt_mul'' hm bfh
+  have php : μ * (nv E f / 2 ^ 32) < 2 ^ 64 := by
+    calc μ * (nv E f / 2 ^ 32) < 2 ^ 32 * 2 ^ 32 := Nat.mul_lt_mul'' hμ (by omega)
       _ = 2 ^ 64 := by decide
-  have plp : nv E m * nv E fl < 2 ^ 64 := by
-    calc nv E m * nv E fl < 2 ^ 32 * 2 ^ 32 := Nat.mul_lt_mul'' hm bfl
+  have plp : μ * (nv E f % 2 ^ 32) < 2 ^ 64 := by
+    calc μ * (nv E f % 2 ^ 32) < 2 ^ 32 * 2 ^ 32 := Nat.mul_lt_mul'' hμ (by omega)
       _ = 2 ^ 64 := by decide
-  have ehp : nv E hp = nv E m * nv E fh := by rw [nv_eq E hhp, nv_mulN E 32 m fh hm php]
-  have elp : nv E lp = nv E m * nv E fl := by rw [nv_eq E hlp, nv_mulN E 32 m fl hm plp]
-  have split : nv E m * nv E f = nv E m * nv E fh * 2 ^ 32 + nv E m * nv E fl := by
-    rw [efh, efl, Nat.mul_assoc, ← Nat.mul_add]
+  have ehp : nv E hp = μ * (nv E f / 2 ^ 32) := by
+    rw [nv_eq E hhp]; unfold nv
+    rw [mulNo_eval, BitVec.toNat_ofNat]
+    simp only [ev_shr, BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+    unfold nv at hμe php; rw [hμe, Nat.mod_eq_of_lt php]
+  have elp : nv E lp = μ * (nv E f % 2 ^ 32) := by
+    rw [nv_eq E hlp]; unfold nv
+    rw [mulNo_eval, BitVec.toNat_ofNat]
+    have := nv_mask E f 32 (by decide)
+    unfold nv at this hμe plp; rw [this, hμe, Nat.mod_eq_of_lt plp]
+  have split : μ * nv E f = μ * (nv E f / 2 ^ 32) * 2 ^ 32 + μ * (nv E f % 2 ^ 32) := by
+    rw [Nat.mul_assoc, ← Nat.mul_add]
     congr 1
     omega
-  have tot : nv E m * nv E f < 2 ^ 96 := by
-    calc nv E m * nv E f < 2 ^ 32 * 2 ^ 64 := Nat.mul_lt_mul'' hm hf
+  have tot : μ * nv E f < 2 ^ 96 := by
+    calc μ * nv E f < 2 ^ 32 * 2 ^ 64 := Nat.mul_lt_mul'' hμ hf
       _ = 2 ^ 96 := by decide
   have elo : nv E lo = (nv E hp * 2 ^ 32 % 2 ^ 64 + nv E lp) % 2 ^ 64 := by
     rw [nv_eq E hlo, nv_add, nv_shl]
-  have ecy : nv E cy = if nv E lo < nv E lp then 1 else 0 := by
-    rw [nv_eq E hcy, nv_lower]
-  have ehi : nv E hi = (nv E hp / 2 ^ 32 + nv E cy) % 2 ^ 64 := by
-    rw [nv_eq E hhi, nv_add, nv_shr]
-  show nv E lo + 2 ^ 64 * nv E hi = nv E m * nv E f ∧ nv E hi < 2 ^ 32
+  have ehi : nv E hi = (nv E hp / 2 ^ 32 + if nv E lo < nv E lp then 1 else 0) % 2 ^ 64 := by
+    rw [nv_eq E hhi, nv_add, nv_shr, nv_lower]
+  show nv E lo + 2 ^ 64 * nv E hi = μ * nv E f ∧ nv E hi < 2 ^ 32
   rw [split] at tot ⊢
-  simp only [ehp, elp] at *
-  generalize nv E m * nv E fh = P at *
-  generalize nv E m * nv E fl = Q at *
-  split at ecy <;> omega
+  rw [ehp, elp] at elo ehi
+  generalize μ * (nv E f / 2 ^ 32) = P at *
+  generalize μ * (nv E f % 2 ^ 32) = Q at *
+  split at ehi <;> omega
 
-/-- The low and high words of the product of two words. -/
+/-- The low and high words of the product of two words: the halves of `a` are bits `0 .. 31`
+and `32 .. 63`, read in place. -/
 def mulWW (a b : BExp) : M (BExp × BExp) := do
-  let a0 ← emit (.and a (.lit (2 ^ 32 - 1)))
-  let a1 ← emit (.shr a 32)
-  let (x0, x1) ← mulWide a0 b
-  let (y0, y1) ← mulWide a1 b
+  let (x0, x1) ← mulWide 0 32 a b
+  let (y0, y1) ← mulWide 32 32 a b
   let r0 ← emit (.add x0 (.shl y0 32))
-  let c0 ← emit (.cmp .Lower r0 x0)
-  let r1 ← emit (.add (.add (.add x1 (.shr y0 32)) (.shl y1 32)) c0)
+  let r1 ← emit (.add (.add (.add x1 (.shr y0 32)) (.shl y1 32)) (.cmp .Lower r0 x0))
   pure (r0, r1)
 
 theorem mulWW_spec (E : List W) (a b : BExp) :
     Holds E (mulWW a b) fun r => nv E r.1 + 2 ^ 64 * nv E r.2 = nv E a * nv E b := by
-  refine Holds.emit_bind fun a0 ha0 => Holds.emit_bind fun a1 ha1 => ?_
-  have ea0 : nv E a0 = nv E a % 2 ^ 32 := by rw [nv_eq E ha0, nv_mask E a 32 (by decide)]
-  have ea1 : nv E a1 = nv E a / 2 ^ 32 := by rw [nv_eq E ha1, nv_shr]
   have ha := nv_lt E a
   have hb := nv_lt E b
-  refine Holds.bind_ (mulWide_spec E a0 b (by rw [ea0]; omega)) fun ⟨x0, x1⟩ ⟨ex, bx⟩ =>
-    Holds.bind_ (mulWide_spec E a1 b (by rw [ea1]; omega)) fun ⟨y0, y1⟩ ⟨ey, by1⟩ =>
-    Holds.emit_bind fun r0 hr0 => Holds.emit_bind fun c0 hc0 => Holds.emit_bind fun r1 hr1 =>
-    Holds.pure_ ?_
-  simp only at ex bx ey by1
+  refine Holds.bind_ (mulWide_spec E 0 32 a b (by decide)) fun ⟨x0, x1⟩ ⟨ex, bx⟩ =>
+    Holds.bind_ (mulWide_spec E 32 32 a b (by decide)) fun ⟨y0, y1⟩ ⟨ey, by1⟩ =>
+    Holds.emit_bind fun r0 hr0 => Holds.emit_bind fun r1 hr1 => Holds.pure_ ?_
+  simp only [Nat.pow_zero, Nat.div_one] at ex bx ey by1
   have er0 : nv E r0 = (nv E x0 + nv E y0 * 2 ^ 32 % 2 ^ 64) % 2 ^ 64 := by
     rw [nv_eq E hr0, nv_add, nv_shl]
-  have ec0 : nv E c0 = if nv E r0 < nv E x0 then 1 else 0 := by
-    rw [nv_eq E hc0, nv_lower]
   have er1 : nv E r1 = ((nv E x1 + nv E y0 / 2 ^ 32) % 2 ^ 64 +
-      nv E y1 * 2 ^ 32 % 2 ^ 64 + nv E c0) % 2 ^ 64 := by
-    rw [nv_eq E hr1, nv_add, nv_add, nv_add, nv_shr, nv_shl]
+      nv E y1 * 2 ^ 32 % 2 ^ 64 + if nv E r0 < nv E x0 then 1 else 0) % 2 ^ 64 := by
+    rw [nv_eq E hr1, nv_add, nv_add, nv_add, nv_shr, nv_shl, nv_lower]
     omega
-  have split : nv E a * nv E b = nv E a0 * nv E b + nv E a1 * nv E b * 2 ^ 32 := by
-    rw [ea0, ea1, Nat.mul_assoc, Nat.mul_comm (nv E b) (2 ^ 32), ← Nat.mul_assoc, ← Nat.add_mul]
+  have split : nv E a * nv E b =
+      nv E a % 2 ^ 32 * nv E b + nv E a / 2 ^ 32 % 2 ^ 32 * nv E b * 2 ^ 32 := by
+    rw [Nat.mod_eq_of_lt (show nv E a / 2 ^ 32 < 2 ^ 32 by omega), Nat.mul_assoc,
+      Nat.mul_comm (nv E b) (2 ^ 32), ← Nat.mul_assoc, ← Nat.add_mul]
     congr 1
     omega
   have tot : nv E a * nv E b < 2 ^ 128 := by
@@ -470,19 +484,38 @@ theorem mulWW_spec (E : List W) (a b : BExp) :
   have := nv_lt E x0
   have := nv_lt E y0
   have := nv_lt E x1
-  split at ec0 <;> omega
+  split at er1 <;> omega
 
 /-! ## Sums and comparisons of several words -/
 
-/-- Words plus words, with a carry chain from `c`: the sum's words and its carry out. -/
+/-- Words plus words, with a carry chain from `c`: the sum's words and its carry out. A word's
+carry out is `s < a`, or `s = a` with `b` or the carry in nonzero. -/
 def addL : List BExp → List BExp → BExp → M (List BExp × BExp)
   | a :: xs, b :: ys, c => do
-    let t ← emit (.add a b)
-    let s ← emit (.add t c)
-    let c' ← emit (.or (.cmp .Lower t a) (.cmp .Lower s c))
+    let s ← emit (.add (.add a b) c)
+    let c' ← emit (.or (.cmp .Lower s a)
+      (.and (.cmp .Equal s a) (.cmp .NotEqual (.or b c) (.lit 0))))
     let r ← addL xs ys c'
     pure (s :: r.1, r.2)
   | _, _, c => pure ([], c)
+
+private theorem carry_word (a b c : Nat) (ha : a < 2 ^ 64) (hb : b < 2 ^ 64) (hc : c ≤ 1) :
+    a + b + c = (a + b + c) % 2 ^ 64 +
+      2 ^ 64 * (if (a + b + c) % 2 ^ 64 < a ∨ ((a + b + c) % 2 ^ 64 = a ∧ ¬ (b = 0 ∧ c = 0))
+        then 1 else 0) := by
+  split <;> omega
+
+theorem or_zero_iff (x y : W) : (x ||| y).toNat = 0 ↔ x.toNat = 0 ∧ y.toNat = 0 := by
+  rw [BitVec.toNat_or]; exact Nat.or_eq_zero_iff
+
+theorem ne_or_zero (x y : W) :
+    wordCmp .NotEqual (x ||| y) (BitVec.ofNat 64 0) = decide (¬ (x.toNat = 0 ∧ y.toNat = 0)) := by
+  rw [Bool.eq_iff_iff]
+  simp only [wordCmp, bne_iff_ne, ne_eq, decide_eq_true_eq]
+  rw [← or_zero_iff]
+  constructor
+  · intro h1 h2; exact h1 (BitVec.eq_of_toNat_eq h2)
+  · intro h1 h2; exact h1 (by rw [h2]; rfl)
 
 theorem addL_spec (E : List W) :
     ∀ (xs ys : List BExp) (c : BExp), xs.length = ys.length → nv E c ≤ 1 →
@@ -494,24 +527,32 @@ theorem addL_spec (E : List W) :
   | _ :: _, [], _, h, _ => by simp at h
   | a :: xs, b :: ys, c, h, hc => by
     simp only [List.length_cons, Nat.add_right_cancel_iff] at h
-    show Holds E (emit _ >>= fun t => emit _ >>= fun s => emit _ >>= fun c' =>
+    show Holds E (emit _ >>= fun s => emit _ >>= fun c' =>
       addL xs ys c' >>= fun r => pure (s :: r.1, r.2)) _
-    refine Holds.emit_bind fun t ht => Holds.emit_bind fun s hs => Holds.emit_bind fun c' hc' => ?_
-    have et : nv E t = (nv E a + nv E b) % 2 ^ 64 := by rw [nv_eq E ht, nv_add]
-    have es : nv E s = (nv E t + nv E c) % 2 ^ 64 := by rw [nv_eq E hs, nv_add]
-    have ec' : nv E c' = if nv E t < nv E a ∨ nv E s < nv E c then 1 else 0 := by
-      rw [nv_eq E hc']
-      simp only [nv, ev_or, ev_cmp, cmp_lower, or_bits, boolWord_toNat]
-      by_cases p : (nv E t < nv E a) <;> by_cases q : (nv E s < nv E c) <;> simp_all [nv]
+    refine Holds.emit_bind fun s hs => Holds.emit_bind fun c' hc' => ?_
+    have es : nv E s = (nv E a + nv E b + nv E c) % 2 ^ 64 := by
+      rw [nv_eq E hs, nv_add, nv_add]; omega
+    have ec' : nv E c' = if nv E s < nv E a ∨ (nv E s = nv E a ∧ ¬ (nv E b = 0 ∧ nv E c = 0))
+        then 1 else 0 := by
+      have hb : c'.eval E = boolWord (decide (nv E s < nv E a ∨
+          (nv E s = nv E a ∧ ¬ (nv E b = 0 ∧ nv E c = 0)))) := by
+        rw [hc']
+        simp only [ev_or, ev_and, ev_cmp, cmp_lower, cmp_equal, or_bits, and_bits]
+        congr 1
+        have hne : wordCmp .NotEqual (b.eval E ||| c.eval E) ((BExp.lit 0).eval E) =
+            decide (¬ (nv E b = 0 ∧ nv E c = 0)) := ne_or_zero _ _
+        rw [hne]
+        simp only [← Bool.decide_and, ← Bool.decide_or]
+        rfl
+      rw [nv_bit E c' _ hb]
+      simp only [decide_eq_true_eq]
     have hc'1 : nv E c' ≤ 1 := by rw [ec']; split <;> omega
     refine Holds.bind_ (addL_spec E xs ys c' h hc'1) fun r ⟨er, br, lr⟩ => Holds.pure_ ?_
     refine ⟨?_, br, by simp [lr]⟩
-    have := nv_lt E a
-    have := nv_lt E b
+    have key : nv E a + nv E b + nv E c = nv E s + 2 ^ 64 * nv E c' := by
+      rw [ec', es]; exact carry_word _ _ _ (nv_lt E a) (nv_lt E b) hc
     simp only [valL, List.length_cons]
     rw [show 64 * (xs.length + 1) = 64 + 64 * xs.length by grind, Nat.pow_add, Nat.mul_assoc]
-    have key : nv E a + nv E b + nv E c = nv E s + 2 ^ 64 * nv E c' := by
-      rw [ec', es, et]; split <;> omega
     calc nv E s + 2 ^ 64 * valL E r.1 + 2 ^ 64 * (2 ^ (64 * xs.length) * nv E r.2)
         = nv E s + 2 ^ 64 * (valL E r.1 + 2 ^ (64 * xs.length) * nv E r.2) := by grind
       _ = nv E s + 2 ^ 64 * (valL E xs + valL E ys + nv E c') := by rw [er]
@@ -569,49 +610,53 @@ theorem leL_eval (E : List W) (xs ys : List BExp) (h : xs.length = ys.length) :
 
 /-! ## Products of several words -/
 
-/-- The two-word products of each word of `xs` by `b`. -/
-def mulParts (b : BExp) : List BExp → M (List (BExp × BExp))
+/-- The two-word products of each word of `xs` by one number, by `mul`. -/
+def mulParts (mul : BExp → M (BExp × BExp)) : List BExp → M (List (BExp × BExp))
   | [] => pure []
   | a :: xs => do
-    let p ← mulWW a b
-    let ps ← mulParts b xs
+    let p ← mul a
+    let ps ← mulParts mul xs
     pure (p :: ps)
 
-theorem mulParts_spec (E : List W) (b : BExp) : ∀ xs : List BExp,
-    Holds E (mulParts b xs) fun ps =>
-      valL E (ps.map Prod.fst) + 2 ^ 64 * valL E (ps.map Prod.snd) = valL E xs * nv E b ∧
+theorem mulParts_spec (E : List W) (mul : BExp → M (BExp × BExp)) (β : Nat)
+    (hmul : ∀ a, Holds E (mul a) fun r => nv E r.1 + 2 ^ 64 * nv E r.2 = nv E a * β) :
+    ∀ xs : List BExp, Holds E (mulParts mul xs) fun ps =>
+      valL E (ps.map Prod.fst) + 2 ^ 64 * valL E (ps.map Prod.snd) = valL E xs * β ∧
         ps.length = xs.length
   | [] => Holds.pure_ (by simp [valL])
   | a :: xs => by
-    show Holds E (mulWW a b >>= fun p => mulParts b xs >>= fun ps => pure (p :: ps)) _
-    refine Holds.bind_ (mulWW_spec E a b) fun p ep =>
-      Holds.bind_ (mulParts_spec E b xs) fun ps ⟨eps, lps⟩ => Holds.pure_ ⟨?_, by simp [lps]⟩
+    show Holds E (mul a >>= fun p => mulParts mul xs >>= fun ps => pure (p :: ps)) _
+    refine Holds.bind_ (hmul a) fun p ep =>
+      Holds.bind_ (mulParts_spec E mul β hmul xs) fun ps ⟨eps, lps⟩ =>
+      Holds.pure_ ⟨?_, by simp [lps]⟩
     simp only [List.map_cons, valL]
     calc nv E p.1 + 2 ^ 64 * valL E (ps.map Prod.fst) +
           2 ^ 64 * (nv E p.2 + 2 ^ 64 * valL E (ps.map Prod.snd))
         = (nv E p.1 + 2 ^ 64 * nv E p.2) +
             2 ^ 64 * (valL E (ps.map Prod.fst) + 2 ^ 64 * valL E (ps.map Prod.snd)) := by grind
-      _ = (nv E a + 2 ^ 64 * valL E xs) * nv E b := by rw [ep, eps]; grind
+      _ = (nv E a + 2 ^ 64 * valL E xs) * β := by rw [ep, eps]; grind
 
-/-- Several words times a word: one word more. -/
-def mulRow (xs : List BExp) (b : BExp) : M (List BExp) := do
-  let ps ← mulParts b xs
+/-- Several words times one number below `2 ^ 64`, by `mul`: one word more. -/
+def mulRow (mul : BExp → M (BExp × BExp)) (xs : List BExp) : M (List BExp) := do
+  let ps ← mulParts mul xs
   let r ← addL (ps.map Prod.fst ++ [.lit 0]) (.lit 0 :: ps.map Prod.snd) (.lit 0)
   pure r.1
 
-theorem mulRow_spec (E : List W) (xs : List BExp) (b : BExp) :
-    Holds E (mulRow xs b) fun r => valL E r = valL E xs * nv E b ∧ r.length = xs.length + 1 := by
-  refine Holds.bind_ (mulParts_spec E b xs) fun ps ⟨eps, lps⟩ => ?_
+theorem mulRow_spec (E : List W) (mul : BExp → M (BExp × BExp)) (β : Nat) (hβ : β < 2 ^ 64)
+    (hmul : ∀ a, Holds E (mul a) fun r => nv E r.1 + 2 ^ 64 * nv E r.2 = nv E a * β)
+    (xs : List BExp) :
+    Holds E (mulRow mul xs) fun r => valL E r = valL E xs * β ∧ r.length = xs.length + 1 := by
+  refine Holds.bind_ (mulParts_spec E mul β hmul xs) fun ps ⟨eps, lps⟩ => ?_
   have z : nv E (.lit 0) = 0 := rfl
   refine Holds.bind_ (addL_spec E _ _ _ (by simp [lps]) (by rw [z]; omega)) fun r ⟨er, _, lr⟩ =>
     Holds.pure_ ?_
   simp only [List.length_append, List.length_map, List.length_singleton, lps] at er lr
   rw [valL_append, valL, z] at er
   simp only [valL, List.length_map, lps, z] at er
-  have bound : valL E xs * nv E b < 2 ^ (64 * (xs.length + 1)) := by
+  have bound : valL E xs * β < 2 ^ (64 * (xs.length + 1)) := by
     rw [show 64 * (xs.length + 1) = 64 * xs.length + 64 by grind, Nat.pow_add]
-    exact Nat.mul_lt_mul'' (valL_lt E xs) (nv_lt E b)
-  have hr : valL E r.1 + 2 ^ (64 * (xs.length + 1)) * nv E r.2 = valL E xs * nv E b := by
+    exact Nat.mul_lt_mul'' (valL_lt E xs) hβ
+  have hr : valL E r.1 + 2 ^ (64 * (xs.length + 1)) * nv E r.2 = valL E xs * β := by
     rw [er, ← eps]; grind
   have r0 : nv E r.2 = 0 := by
     rcases Nat.eq_zero_or_pos (nv E r.2) with h | h
@@ -623,38 +668,54 @@ theorem mulRow_spec (E : List W) (xs : List BExp) (b : BExp) :
   rw [r0, Nat.mul_zero, Nat.add_zero] at hr
   exact hr
 
-/-- Several words times a two-word number: two words more. -/
-def mulL2 (xs : List BExp) (b0 b1 : BExp) : M (List BExp) := do
-  let r0 ← mulRow xs b0
-  let r1 ← mulRow xs b1
-  let r ← addL (r0 ++ [.lit 0]) (.lit 0 :: r1) (.lit 0)
+/-- Several words times a word. -/
+def rowW (xs : List BExp) (b : BExp) : M (List BExp) := mulRow (fun a => mulWW a b) xs
+
+theorem rowW_spec (E : List W) (xs : List BExp) (b : BExp) :
+    Holds E (rowW xs b) fun r => valL E r = valL E xs * nv E b ∧ r.length = xs.length + 1 :=
+  mulRow_spec E _ (nv E b) (nv_lt E b) (fun a => mulWW_spec E a b) xs
+
+/-- Several words times a word below `2 ^ n`, `n ≤ 32`: half the terms of `rowW`. -/
+def rowN (n : Nat) (xs : List BExp) (b : BExp) : M (List BExp) :=
+  mulRow (fun a => mulWide 0 n b a) xs
+
+theorem rowN_spec (E : List W) (n : Nat) (xs : List BExp) (b : BExp) (hb : nv E b < 2 ^ n)
+    (hn : n ≤ 32) :
+    Holds E (rowN n xs b) fun r => valL E r = valL E xs * nv E b ∧ r.length = xs.length + 1 :=
+  mulRow_spec E _ (nv E b) (nv_lt E b)
+    (fun a => (mulWide_spec E 0 n b a hn).mono fun r h => by
+      rw [h.1, Nat.pow_zero, Nat.div_one, Nat.mod_eq_of_lt hb, Nat.mul_comm]) xs
+
+/-- A number times `β₀ + 2 ^ 64 · β₁`, from its products by `β₀` and by `β₁`: two words more. -/
+def mulL2 (r0 r1 : M (List BExp)) : M (List BExp) := do
+  let x0 ← r0
+  let x1 ← r1
+  let r ← addL (x0 ++ [.lit 0]) (.lit 0 :: x1) (.lit 0)
   pure r.1
 
-theorem mulL2_spec (E : List W) (xs : List BExp) (b0 b1 : BExp) :
-    Holds E (mulL2 xs b0 b1) fun r =>
-      valL E r = valL E xs * (nv E b0 + 2 ^ 64 * nv E b1) ∧ r.length = xs.length + 2 := by
-  refine Holds.bind_ (mulRow_spec E xs b0) fun r0 ⟨e0, l0⟩ =>
-    Holds.bind_ (mulRow_spec E xs b1) fun r1 ⟨e1, l1⟩ => ?_
+theorem mulL2_spec (E : List W) (r0 r1 : M (List BExp)) (X β₀ β₁ k : Nat) (hX : X < 2 ^ (64 * k))
+    (hβ₀ : β₀ < 2 ^ 64) (hβ₁ : β₁ < 2 ^ 64)
+    (h0 : Holds E r0 fun r => valL E r = X * β₀ ∧ r.length = k + 1)
+    (h1 : Holds E r1 fun r => valL E r = X * β₁ ∧ r.length = k + 1) :
+    Holds E (mulL2 r0 r1) fun r => valL E r = X * (β₀ + 2 ^ 64 * β₁) ∧ r.length = k + 2 := by
+  refine Holds.bind_ h0 fun x0 ⟨e0, l0⟩ => Holds.bind_ h1 fun x1 ⟨e1, l1⟩ => ?_
   have z : nv E (.lit 0) = 0 := rfl
   refine Holds.bind_ (addL_spec E _ _ _ (by simp [l0, l1]) (by rw [z]; omega)) fun r ⟨er, _, lr⟩ =>
     Holds.pure_ ?_
   simp only [List.length_append, List.length_singleton, l0] at er lr
   rw [valL_append, l0] at er
   simp only [valL, z] at er
-  have bound : valL E xs * (nv E b0 + 2 ^ 64 * nv E b1) < 2 ^ (64 * (xs.length + 2)) := by
-    rw [show 64 * (xs.length + 2) = 64 * xs.length + 128 by grind, Nat.pow_add]
-    apply Nat.mul_lt_mul'' (valL_lt E xs)
-    have := nv_lt E b0
-    have := nv_lt E b1
+  have bound : X * (β₀ + 2 ^ 64 * β₁) < 2 ^ (64 * (k + 2)) := by
+    rw [show 64 * (k + 2) = 64 * k + 128 by grind, Nat.pow_add]
+    apply Nat.mul_lt_mul'' hX
     omega
-  have hr : valL E r.1 + 2 ^ (64 * (xs.length + 1 + 1)) * nv E r.2 =
-      valL E xs * (nv E b0 + 2 ^ 64 * nv E b1) := by
+  have hr : valL E r.1 + 2 ^ (64 * (k + 1 + 1)) * nv E r.2 = X * (β₀ + 2 ^ 64 * β₁) := by
     rw [er, e0, e1]; grind
-  rw [show xs.length + 1 + 1 = xs.length + 2 by grind] at hr
+  rw [show k + 1 + 1 = k + 2 by grind] at hr
   have r0 : nv E r.2 = 0 := by
     rcases Nat.eq_zero_or_pos (nv E r.2) with h | h
     · exact h
-    · have : 2 ^ (64 * (xs.length + 2)) ≤ 2 ^ (64 * (xs.length + 2)) * nv E r.2 :=
+    · have : 2 ^ (64 * (k + 2)) ≤ 2 ^ (64 * (k + 2)) * nv E r.2 :=
         Nat.le_mul_of_pos_right _ h
       omega
   refine ⟨?_, by rw [lr]⟩
@@ -838,8 +899,8 @@ theorem shr2B_spec (E : List W) (s : BExp) : ∀ (j : Nat) (x : BExp × BExp), j
           show nv E s / 2 ^ 6 % 2 = 0 by omega, Nat.mul_zero, Nat.pow_zero, Nat.div_one]
 
 #assert_std_axioms sat_append bound_sat bound_getD Holds.bind_ Holds.emit_bind valL_lt valL_append
-  sel_eval mulN_eval nv_mulN mulWide_spec mulWW_spec addL_spec eqL_eval ltL_eval leL_eval
-  mulParts_spec mulRow_spec mulL2_spec quot_iff divBit_spec bitOf_eval shrB_spec shlB_spec
+  sel_eval mulNo_eval mulN_eval nv_mulN mulWide_spec mulWW_spec addL_spec eqL_eval ltL_eval leL_eval
+  mulParts_spec mulRow_spec rowW_spec rowN_spec mulL2_spec quot_iff divBit_spec bitOf_eval shrB_spec shlB_spec
   shr2B_spec
 
 end PanZk.Layerless.ChainWords

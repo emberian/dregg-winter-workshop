@@ -1,4 +1,5 @@
 import PanZk.Bushel.ClassCell
+import PanZk.Layerless.ChainWords
 
 /-!
 # `PanZk.Layerless.ChainProg` — the chain's block step as a program of the class kit
@@ -60,6 +61,7 @@ namespace PanZk.Layerless.ChainProg
 
 open PanZk.Bushel
 open PanZk.Bushel.Kit
+open PanZk.Layerless.ChainWords
 
 set_option autoImplicit false
 
@@ -325,5 +327,392 @@ def layout : List (String × Nat) :=
    ("const.domContent", domContentW), ("const.domSigma", domSigmaW),
    ("const.domBound", domBoundW), ("const.domTip", domTipW)] ++
   Why.all.map fun y => (s!"why.{y.name}", y.toNat)
+
+/-! ## The block's arithmetic -/
+
+/-- The coefficients of `ChainBlock.asertPoly`. -/
+def A1 : Nat := 195766423245049
+def A2 : Nat := 971821376
+def A3 : Nat := 5127
+
+/-- A guard that a bit is set. -/
+def gbit (x : BExp) : G := G.ne x (.lit 0)
+
+/-- Word `i` of a result of several words. -/
+def wd (l : List BExp) (i : Nat) : BExp := l.getD i (.lit 0)
+
+/-- A quotient hint's recipe: its operand slots, and the words of its numerator and divisor. -/
+structure Recipe where
+  slots : List Nat
+  num : List BExp
+  den : List BExp
+
+/-- What the block's bound words give the guards and the body. -/
+structure BlockOut where
+  /-- The ASERT target and the anchor time of the next state, and the hint check. -/
+  pos : BExp
+  satP : BExp
+  satN : BExp
+  ms : List BExp
+  fr : BExp
+  factor : BExp
+  sc : BExp × BExp
+  posRes : BExp
+  negRes : BExp
+  shifted : BExp
+  req : BExp
+  anchorTime : BExp
+  okQ : BExp
+  /-- The work: `W`, the idle work, the reference burn, the rate's numerator and divisor, the
+  bonus, the work and the cumulative work after. -/
+  okW : BExp
+  ni : List BExp
+  okI : BExp
+  idle : BExp × BExp
+  ref : BExp × BExp
+  den : List BExp
+  num : List BExp
+  okPB : BExp
+  fp : List BExp
+  cap : List BExp
+  bonus : BExp × BExp
+  work : List BExp
+  cumWork : List BExp
+  /-- The trailing burn's numerator and the hint check. -/
+  feeU : BExp
+  ne : List BExp
+  okEM : BExp
+  /-- The times below the block's, of the recent ones, and how many are recent. -/
+  cnt : BExp
+  len : BExp
+  /-- The era after. -/
+  eraPos : BExp
+  era : BExp
+
+/-- The ASERT exponent's magnitude `m`, from the hint `Q` of `|δ| · 2^16 / halflife` and its
+check: `δ = t - (anchorTime' + spacing · count)` for the next state. -/
+def asertProg : M (BExp × BExp × BExp × List BExp × List BExp × BExp × BExp) := do
+  let t := o Op.time
+  let n := c Cell.count
+  let aT ← emit (sel (.cmp .Equal n (.lit 0)) t (c Cell.anchorTime))
+  let sn ← emit (mulN 32 n (c Cell.spacing))
+  let b ← emit (.add aT sn)
+  let pos ← emit (.cmp .NotLower t b)
+  let d ← emit (sel pos (.sub t b) (.sub b t))
+  let nl ← emit (.shl d 16)
+  let nh ← emit (.shr d 48)
+  let q := [o Op.hintQ, o (Op.hintQ + 1)]
+  let pq ← rowN 32 q (c Cell.halflife)
+  let okQ ← divBit pq [c Cell.halflife] [nl, nh]
+  let inc ← emit (.and (.xor pos (.lit 1)) (.xor (eqL pq [nl, nh, .lit 0]) (.lit 1)))
+  let m ← addL q [inc, .lit 0] (.lit 0)
+  pure (aT, pos, okQ, m.1, [nl, nh], inc, d)
+
+/-- The block's bound words. -/
+def blockProg : M BlockOut := do
+  let t := o Op.time
+  let n := c Cell.count
+  -- ASERT for the next state
+  let (aT, pos, okQ, ms, _, _, _) ← asertProg
+  let m0 := wd ms 0
+  let m1 := wd ms 1
+  let satP ← emit (.or (.cmp .NotEqual m1 (.lit 0)) (.cmp .NotLower m0 (.lit (2 ^ 22))))
+  let satN ← emit (.or (.cmp .NotEqual m1 (.lit 0)) (.cmp .Lower (.lit (127 * 65536)) m0))
+  let fr ← emit (sel pos (.and m0 (.lit 65535)) (.and (.sub (.lit 0) m0) (.lit 65535)))
+  let f2 ← emit (mulN 16 fr fr)
+  let f3 ← emit (mulN 16 fr f2)
+  let poly ← emit (.shr (.add (.add (.add (mulN 16 fr (.lit A1)) (mulN 30 (.lit A2) f2))
+    (mulN 13 (.lit A3) f3)) (.lit (2 ^ 47))) 48)
+  let factor ← emit (.add (.lit 65536) poly)
+  let (x0, x1) ← mulWide 0 17 factor (c Cell.anchorTarget)
+  let scLo ← emit (.add (.shr x0 16) (.shl x1 48))
+  let scHi ← emit (.shr x1 16)
+  let sP ← emit (.and (.shr m0 16) (.lit 63))
+  let mx ← shrB sP 6 (c Cell.maxTarget)
+  let up ← shlB sP 6 scLo
+  let posRes ← emit (sel (.or satP (.or (.cmp .NotEqual scHi (.lit 0)) (.cmp .Lower mx scLo)))
+    (c Cell.maxTarget) up)
+  let sN ← emit (.add (.shr m0 16) (.cmp .NotEqual (.and m0 (.lit 65535)) (.lit 0)))
+  let (dn, _) ← shr2B sN 7 (scLo, scHi)
+  let negRes ← emit (sel satN (.lit 0) dn)
+  let shifted ← emit (sel pos posRes negRes)
+  let req ← emit (sel (.cmp .Lower shifted (c Cell.minTarget)) (c Cell.minTarget)
+    (sel (.cmp .Lower (c Cell.maxTarget) shifted) (c Cell.maxTarget) shifted))
+  -- the work of this block at the required target
+  let rq := c Cell.required
+  let wq := [o Op.hintW, o (Op.hintW + 1)]
+  let pw ← rowW wq rq
+  let okW ← divBit pw [rq] [.lit 0, .lit (2 ^ 32)]
+  let ni ← rowN 32 wq (c Cell.gammaNum)
+  let iq := [o Op.hintI, o (Op.hintI + 1)]
+  let pi ← rowN 32 iq (c Cell.gammaDen)
+  let okI ← divBit pi [c Cell.gammaDen] ni
+  let id0 ← emit (sel (eqL iq [.lit 0, .lit 0]) (.lit 1) (o Op.hintI))
+  let id1 := o (Op.hintI + 1)
+  let mr ← emit (.shl (c Cell.minBurnRef) 16)
+  let big ← emit (ltL [mr, .lit 0] [c Cell.burnEma, c (Cell.burnEma + 1)])
+  let r0 ← emit (sel big (c Cell.burnEma) mr)
+  let r1 ← emit (sel big (c (Cell.burnEma + 1)) (.lit 0))
+  let den ← rowN 14 [r0, r1] (.lit 10000)
+  let num ← rowN 29 [id0, id1] (.shl (c Cell.safetyBps) 16)
+  let pbq := [o Op.hintPB, o (Op.hintPB + 1)]
+  let pp ← mulL2 (rowW pbq (wd den 0)) (rowN 30 pbq (wd den 1))
+  let okPB ← divBit pp [wd den 0, wd den 1] num
+  let fp ← rowW pbq (o Op.fee)
+  let (cap, _) ← addL wq [.sub (.const maxW) id0, .sub (.const maxW) id1] (.lit 1)
+  let over ← emit (ltL (cap ++ [.lit 0]) fp)
+  let b0 ← emit (sel over (wd cap 0) (wd fp 0))
+  let b1 ← emit (sel over (wd cap 1) (wd fp 1))
+  let u := BExp.cmp .NotEqual (o Op.useful) (.lit 0)
+  let bz0 ← emit (sel u b0 (.lit 0))
+  let bz1 ← emit (sel u b1 (.lit 0))
+  let (work, _) ← addL [id0, id1] [bz0, bz1] (.lit 0)
+  let (cw, _) ← addL [c Cell.cumWork, c (Cell.cumWork + 1)] [o Op.work, o (Op.work + 1)] (.lit 0)
+  -- the trailing burn after
+  let feeU ← emit (sel u (o Op.fee) (.lit 0))
+  let ne0 ← rowN 32 [c Cell.burnEma, c (Cell.burnEma + 1)] (.sub (c Cell.emaWindow) (.lit 1))
+  let (ne, _) ← addL ne0 [.shl feeU 16, .shr feeU 48, .lit 0] (.lit 0)
+  let eq := [o Op.hintEM, o (Op.hintEM + 1)]
+  let pe ← rowN 32 eq (c Cell.emaWindow)
+  let okEM ← divBit pe [c Cell.emaWindow] ne
+  -- the recent times below the block's
+  let cnt ← emit ((List.range 11).foldl (fun acc i => .add acc
+    (.and (.cmp .Lower (.lit i) n) (.cmp .Lower (c (Cell.recent + i)) t))) (.lit 0))
+  let len ← emit (sel (.cmp .Lower n (.lit 11)) n (.lit 11))
+  -- the era after
+  let p1 ← emit (.add (c Cell.eraPos) (.lit 1))
+  let wrap ← emit (.cmp .Equal p1 (c Cell.eraLength))
+  let eraPos ← emit (sel wrap (.lit 0) p1)
+  let era ← emit (.add (c Cell.era) wrap)
+  pure { pos, satP, satN, ms, fr, factor, sc := (scLo, scHi), posRes, negRes, shifted, req,
+         anchorTime := aT, okQ, okW, ni, okI, idle := (id0, id1), ref := (r0, r1), den, num, okPB,
+         fp, cap, bonus := (b0, b1), work, cumWork := cw, feeU, ne, okEM, cnt, len, eraPos, era }
+
+/-! ## The operations -/
+
+/-- The block's bound words from the first slot after the environment. -/
+def blockOut : BlockOut := blockProg.out letBase
+
+/-- Operand words `at ..` equal operand words `at' ..`. -/
+def eqO (n at_ at' : Nat) : G := G.all ((List.range n).map fun i => G.eq (o (at_ + i)) (o (at' + i)))
+
+/-- The block's guards, in order, each with its reason. -/
+def blockGs (b : BlockOut) : List (G × Why) :=
+  let t := o Op.time
+  let n := c Cell.count
+  let useful := o Op.useful
+  [(G.ne (c Cell.opened) (.lit 0), .vacant),
+   (G.all [G.ltu t (.lit (2 ^ 62)), G.ltu n (.lit (2 ^ 32 - 1))], .range),
+   (G.all [G.eq (o Op.domContent) (.lit domContentW), G.eq (o Op.domSigma) (.lit domSigmaW),
+      G.eq (o Op.domBound) (.lit domBoundW), G.eq (o Op.domTip) (.lit domTipW)], .port),
+   (isE 7 Op.ledgerPre (nargs + Cell.ledger), .ledger),
+   (G.eq (c Cell.era) (o Op.preEra), .eraDesync),
+   (isE 4 Op.chainId (nargs + Cell.chainId), .otherChain),
+   (eqO 4 Op.registry Op.regRoot, .otherRegistry),
+   (G.eq (o Op.era) (c Cell.era), .otherEra),
+   (G.all [G.le (c Cell.tipTime) t,
+      G.le t (.add (c Cell.tipTime) (mulN 3 (.lit 6) (c Cell.spacing))),
+      G.any [G.eq b.len (.lit 0), G.le (.add (.shr b.len 1) (.lit 1)) b.cnt]], .badTime),
+   (isE 4 Op.prev (nargs + Cell.tip), .otherParent),
+   (G.eq (o Op.height) n, .otherHeight),
+   (G.eq (o Op.target) (c Cell.required), .otherTarget),
+   (G.any [G.eq useful (.lit 0), G.eq (o Op.eta) (.lit 0)], .secondPass),
+   (G.any [G.all [G.eq useful (.lit 0), eqO 4 Op.txRoot Op.content],
+      G.all [G.ne useful (.lit 0), eqO 4 Op.txRoot Op.bound]], .unbound),
+   (G.all [gbit b.okQ, gbit b.okW, gbit b.okI, gbit b.okPB, gbit b.okEM], .hint),
+   (G.eq (eqL b.work [o Op.work, o (Op.work + 1)]) (.lit 1), .otherWork)]
+
+/-- Cell `j`'s slot. -/
+def cs (j : Nat) : Nat := nargs + j
+
+/-- The state after an accepted block. The recent times move down one place, from the oldest,
+so that each is read before it is overwritten. -/
+def blockBody (b : BlockOut) : BBody :=
+  sets (((List.range 10).reverse.map fun i => (cs (Cell.recent + i + 1), c (Cell.recent + i))) ++
+    [(cs Cell.recent, o Op.time)] ++
+    load 4 Op.hash (cs Cell.tip) ++
+    [(cs Cell.count, .add (c Cell.count) (.lit 1)), (cs Cell.tipTime, o Op.time),
+     (cs Cell.anchorTime, b.anchorTime),
+     (cs Cell.burnEma, o Op.hintEM), (cs (Cell.burnEma + 1), o (Op.hintEM + 1)),
+     (cs Cell.cumWork, wd b.cumWork 0), (cs (Cell.cumWork + 1), wd b.cumWork 1),
+     (cs Cell.era, b.era), (cs Cell.eraPos, b.eraPos), (cs Cell.required, b.req)] ++
+    load 7 Op.ledgerPost (cs Cell.ledger) ++
+    load 6 Op.spineTip (cs Cell.spineTip) ++
+    [(cs (Cell.spineTip + 6), .and (o (Op.spineTip + 6)) (.lit 65535))])
+
+def blockP : PArm Why where
+  tag := 1
+  lets := blockProg.lets letBase
+  gs := blockGs blockOut
+  body := blockBody blockOut
+
+/-- The open call's guards: the cell is vacant, and the parameters are in the ranges the block's
+arithmetic is exact in. -/
+def openGs : List (G × Why) :=
+  let p (i : Nat) := o i
+  [(G.eq (c Cell.opened) (.lit 0), .occupied),
+   (G.all [G.ltu (p OpenOp.spacing) (.lit (2 ^ 30)),
+      G.ne (p OpenOp.halflife) (.lit 0), G.ltu (p OpenOp.halflife) (.lit (2 ^ 32)),
+      G.ne (p OpenOp.minTarget) (.lit 0), G.le (p OpenOp.minTarget) (p OpenOp.maxTarget),
+      G.ltu (p OpenOp.gammaNum) (p OpenOp.gammaDen), G.ltu (p OpenOp.gammaDen) (.lit (2 ^ 32)),
+      G.ne (p OpenOp.emaWindow) (.lit 0), G.ltu (p OpenOp.emaWindow) (.lit (2 ^ 32)),
+      G.ne (p OpenOp.minBurnRef) (.lit 0), G.ltu (p OpenOp.minBurnRef) (.lit (2 ^ 48)),
+      G.ne (p OpenOp.safetyBps) (.lit 0), G.le (p OpenOp.safetyBps) (.lit 5000),
+      G.ltu (p OpenOp.genesisEra) (.lit (2 ^ 63)), G.ne (p OpenOp.eraLength) (.lit 0),
+      G.ltu (p OpenOp.time) (.lit (2 ^ 62)), G.ne (p OpenOp.target) (.lit 0)], .badParams)]
+
+/-- The genesis state: every state word is written. -/
+def openBody : BBody :=
+  sets ([(cs Cell.opened, .lit 1)] ++ load 4 OpenOp.chainId (cs Cell.chainId) ++
+    load 11 OpenOp.spacing (cs Cell.spacing) ++ load 7 OpenOp.ledger (cs Cell.ledger) ++
+    load 4 OpenOp.tip (cs Cell.tip) ++
+    [(cs Cell.count, .lit 0), (cs Cell.tipTime, o OpenOp.time)] ++ clear 11 (cs Cell.recent) ++
+    [(cs Cell.anchorTarget, o OpenOp.target), (cs Cell.anchorTime, o OpenOp.time)] ++
+    clear 2 (cs Cell.burnEma) ++ load 2 OpenOp.cumWork (cs Cell.cumWork) ++
+    [(cs Cell.era, o OpenOp.genesisEra), (cs Cell.eraPos, .lit 0),
+     (cs Cell.required, o OpenOp.target)] ++
+    load 6 OpenOp.spineTip (cs Cell.spineTip) ++
+    [(cs (Cell.spineTip + 6), .and (o (OpenOp.spineTip + 6)) (.lit 65535))])
+
+def openP : PArm Why where
+  tag := 0
+  gs := openGs
+  body := openBody
+
+/-- The hint recipes, in the order the host fills them. -/
+def recipes : List Recipe :=
+  let b := blockOut
+  let (_, _, _, _, nq, _, _) := asertProg.out (letBase)
+  [⟨[8 + Op.hintQ, 9 + Op.hintQ], nq, [c Cell.halflife]⟩,
+   ⟨[8 + Op.hintW, 9 + Op.hintW], [.lit 0, .lit (2 ^ 32)], [c Cell.required]⟩,
+   ⟨[8 + Op.hintI, 9 + Op.hintI], b.ni, [c Cell.gammaDen]⟩,
+   ⟨[8 + Op.hintPB, 9 + Op.hintPB], b.num, [wd b.den 0, wd b.den 1]⟩,
+   ⟨[8 + Op.hintEM, 9 + Op.hintEM], b.ne, [c Cell.emaWindow]⟩]
+
+/-! ## The class's two sides -/
+
+/-- A call: its words. -/
+structure Call where
+  w : List W
+  len : w.length = nargs
+
+/-- A state: its words. -/
+structure St where
+  w : List W
+  len : w.length = Cell.count_
+
+/-- A result: the state after and the refusal code, `0` when the call was accepted. -/
+structure Res where
+  st : St
+  why : W
+
+def Call.ofFn (g : Nat → W) : Call := ⟨(List.range nargs).map g, by simp⟩
+
+def St.ofFn (g : Nat → W) : St := ⟨(List.range Cell.count_).map g, by simp⟩
+
+theorem St.ext' {s t : St} (h : s.w = t.w) : s = t := by
+  cases s; cases t; cases h; rfl
+
+/-- The environment a call starts from: its words, the state, a zero refusal code and the
+accept flag. -/
+def env (x : Call) (s : St) : List W := opEnv x.w (s.w ++ [0])
+
+def resCells (r : Res) : List W := r.st.w ++ [r.why]
+
+def refuse (s : St) (y : Why) : Res := ⟨s, y.code⟩
+
+/-- The result whose cells are `l`. -/
+def resOf (l : List W) : Res :=
+  ⟨⟨(l ++ List.replicate Cell.count_ 0).take Cell.count_, by simp⟩, l.getD Cell.count_ 0⟩
+
+theorem resOf_cells (l : List W) (h : l.length = ncells) : resCells (resOf l) = l := by
+  have h' : l.length = Cell.count_ + 1 := h
+  simp only [resCells, resOf]
+  rw [List.take_append_of_le_length (by omega)]
+  conv => rhs; rw [← List.take_append_drop Cell.count_ l]
+  congr 1
+  rw [List.drop_eq_getElem_cons (by omega), List.drop_eq_nil_of_le (by omega)]
+  simp [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (show Cell.count_ < l.length by omega)]
+
+private theorem cellsOf_mid (a b t : List W) (ha : a.length = nargs) (hb : b.length = ncells) :
+    cellsOf sg (a ++ b ++ t) = b := by
+  apply List.ext_getElem
+  · simp [cellsOf, hb, sg]
+  · intro i h1 h2
+    simp only [cellsOf, sg, List.getElem_map, List.getElem_range, List.getD_eq_getElem?_getD]
+    rw [List.append_assoc, List.getElem?_append_right (by omega),
+      List.getElem?_append_left (by omega)]
+    simp [ha, List.getElem?_eq_getElem h2]
+
+/-- A refusal code written into an environment with words bound after it gives the state and the
+code. -/
+theorem cellsOf_refused (x : Call) (s : St) (t : List W) (v : W) :
+    cellsOf sg ((env x s ++ t).set whySlot v) = s.w ++ [v] := by
+  have hx := x.len
+  have hs := s.len
+  have e : (env x s ++ t).set whySlot v = x.w ++ (s.w ++ [v]) ++ ([0] ++ t) := by
+    have e1 : env x s ++ t = x.w ++ (s.w ++ ([0] ++ ([0] ++ t))) := by
+      simp [env, opEnv]
+    have n1 : whySlot = nargs + Cell.count_ := rfl
+    rw [e1, List.set_append_right _ _ (by omega), List.set_append_right _ _ (by omega)]
+    rw [show whySlot - x.w.length - s.w.length = 0 by omega]
+    simp
+  rw [e, cellsOf_mid _ _ _ hx (by simp [hs, ncells])]
+
+/-- An operation of the program as an operation of the class: its checks are its guards' values
+in the environment with its bound words, and its result is the cells its body writes. -/
+def armOf (pa : PArm Why) : Arm Call St Res Why where
+  checks := fun x s => checksOf pa.gs (bound pa.lets (env x s))
+  ok := fun x s => resOf (cellsOf sg (pa.body.run (bound pa.lets (env x s))).1)
+
+def shape : Shape Call St Res Why where
+  sg := sg
+  why := whySlot
+  code := Why.code
+  env := env
+  cells := resCells
+  refuse := refuse
+  tag := fun x => x.w.getD 0 0
+  tag_env := fun x s => by
+    have := x.len
+    simp only [env, opEnv, List.append_assoc, List.getD_eq_getElem?_getD]
+    rw [List.getElem?_append_left (by simp [nargs, Op.count] at this ⊢; omega)]
+  refuse_cells := fun x s y => by
+    have e := cellsOf_refused x s [] y.code
+    rw [List.append_nil] at e
+    exact e
+
+/-- The program's operations, in order of their tags. -/
+def parms : List (PArm Why) := [openP, blockP]
+
+/-- The class's operations. -/
+def arms : List (W × Arm Call St Res Why) := [(0, armOf openP), (1, armOf blockP)]
+
+theorem openP_tag : BitVec.ofNat 64 openP.tag = 0 := rfl
+theorem blockP_tag : BitVec.ofNat 64 blockP.tag = 1 := rfl
+
+theorem armOf_run (pa : PArm Why) (x : Call) (s : St) :
+    ((pa.prog shape).run shape.sg (shape.env x s)).1 =
+      some (shape.cells ((armOf pa).run shape.refuse x s)) := by
+  refine arm_run shape pa (armOf pa) x s rfl ?_ fun y => ?_
+  · show cellsOf sg (pa.body.run (bound pa.lets (env x s))).1 = resCells (resOf _)
+    rw [resOf_cells _ (by simp [cellsOf, sg])]
+  · obtain ⟨t, ht⟩ := ChainWords.bound_prefix pa.lets (env x s)
+    show cellsOf sg ((bound pa.lets (env x s)).set whySlot y.code) = resCells (refuse s y)
+    rw [ht, cellsOf_refused]
+    rfl
+
+/-- **The program computes the class's step**, for every call and every state: it accepts
+exactly the calls whose tag names an operation, and commits the cells of `step`'s result. -/
+theorem run_words (x : Call) (s : St) :
+    ((dispatch shape parms).run shape.sg (shape.env x s)).1 =
+      (step shape.tag shape.refuse arms x s).map shape.cells :=
+  dispatch_run shape parms arms x s
+    (.cons ⟨openP_tag, armOf_run openP x s⟩ (.cons ⟨blockP_tag, armOf_run blockP x s⟩ .nil))
+
+/-- The program. -/
+def chainProg : BushelProg := dispatch shape parms
+
+#assert_std_axioms run_words
 
 end PanZk.Layerless.ChainProg
