@@ -17,8 +17,7 @@ the browser and restored the local chain to before deployment. It
 deployed the separately compiled deferred router at the same address,
 checking the same scope, key, contracts other than the router and the
 same vault. Each deployment passed its own 13 code checks. The
-[control](../../dreggference/web/scripts/evm-publication-control.mjs)
-replayed **identical calldata from the same accounts** and sent a
+control replayed **identical calldata from the same accounts** and sent a
 separate commit immediately after every deferred delivery. No second
 round of proving and no substitution of a successful packet.
 
@@ -137,21 +136,15 @@ call to fail after a successful spend.
 ## Repeat with local artifacts
 
 Use the [browser prerequisites](pool5-wallet.md#reproduce) and set
-`DREGGFI_WASM_OUT` to the combined S03 directory. From the repository
-root, use two fresh directories or supply existing matching local plans.
-The driver's verify step recompiles each plan and checks its pins.
+`DREGGFI_WASM_OUT` to the combined S03 directory. The atomic plan comes
+from the Lake-linked modules through `cargo run -p dreggference-p3 --bin
+pool5-plan`, which the preproduction runner calls.
 
 ```sh
 export DSIG_THREADS=2 LEAN_NUM_THREADS=1 RAYON_NUM_THREADS=1
-work=$(mktemp -d)
-deployer=0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266
-scripts/prepare-evm-payment plan --chain-id 31337 --deployer "$deployer" --nonce 0 --atomic --output "$work/now"
-scripts/prepare-evm-payment plan --chain-id 31337 --deployer "$deployer" --nonce 0 --output "$work/later"
-python3 -B dreggference/scripts/test_evm_payment.py
-cd dreggference/web
-node_modules/.bin/tsc --noEmit
-node scripts/evm-select-check.mjs
-node scripts/evm-path-refresh-check.mjs "$DREGGFI_WASM_OUT/dreggfi_vault.wasm"
-node scripts/evm-deposit-check.mjs "$DREGGFI_WASM_OUT/dreggfi_vault.wasm"
-node scripts/ethereum-wallet-check.mjs "$work/now/plan.json" "$DREGGFI_WASM_OUT" "$work/later/plan.json"
+(cd dreggference/web && node_modules/.bin/tsc --noEmit &&
+  node scripts/evm-select-check.mjs &&
+  node scripts/evm-path-refresh-check.mjs "$DREGGFI_WASM_OUT/dreggfi_vault.wasm" &&
+  node scripts/evm-deposit-check.mjs "$DREGGFI_WASM_OUT/dreggfi_vault.wasm")
+POOL5_CHROME=1 scripts/check-pool5-preproduction exit
 ```

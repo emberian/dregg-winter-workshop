@@ -23,20 +23,24 @@ attempts with local gas limits failed and cost another 0.000074935222204950
 test ETH. The fresh build begins at nonce 4 to account for those attempts.
 
 To reconstruct the deployment record, run the following commands from
-the repository root with the toolchain below and a Sepolia RPC that serves
+the repository root with solc 0.8.30 and a Sepolia RPC that serves
 state at the deployment block. They send no public transactions.
 
 ```sh
 work=$(mktemp -d)
-scripts/prepare-evm-payment plan --chain-id 11155111 --nonce 4 \
-  --deployer 0xcffa81f7541bb9c92eea5074bbb858bbc0fc5500 --output "$work"
-scripts/prepare-evm-payment verify "$work" --rpc "$RPC_URL" \
-  --tx-hash 0x8658385f1a7202aef16640d0c0b84ebba4da17e72a0f7a210b8311ab2c9e7fdd
+scripts/emit-pool5 s03-sepolia "$work/modules"
+cargo run --locked -p dreggference-p3 --bin pool5-plan -- --sepolia "$work/modules" "$work/plan.json"
+cargo run --locked -p dreggference-p3 --bin pool5-plan -- verify "$work/plan.json" "$RPC_URL" \
+  0x8658385f1a7202aef16640d0c0b84ebba4da17e72a0f7a210b8311ab2c9e7fdd "$work/ethereum-deployment.json"
 ```
 
-The SHA-256 digest of `ethereum-deployment.json` is
-`10012b2689d42d8a1f016629b41dde10996dcfe4817674cb884299f74a6f344a`.
-The contract sources and linker at commit `d07adc24c` reproduce this build.
+[`P3LocalLink.linkSepolia`](../lean/Dreggference/Evm/P3LocalLink.lean) links the
+eleven modules and the vault; every runtime hash matches the record. The
+verifier checks the bootstrap transaction's input against the plan, every
+runtime at the receipt block, the vault configuration and the router callback.
+The SHA-256 digest of the resulting `ethereum-deployment.json` is
+`10012b2689d42d8a1f016629b41dde10996dcfe4817674cb884299f74a6f344a`, the
+same as [the served record](../web/public/ethereum-deployment.json).
 
 ### Rehearsing a new deployment
 
@@ -47,31 +51,24 @@ the transient proof authorization and the liability. ERC20 deposits,
 flash fills and cross-chain actions are absent. The general vault used in
 other experiments below has a larger interface.
 
-From the repository root, use Foundry with solc 0.8.30 available offline,
-the pinned Lean and Jaune toolchain and a fresh directory. The following
-commands run locally with Anvil's first public test address.
+The local rehearsal emits the modules from Lake, plans with
+`pool5-plan`, deploys to a fresh loopback Anvil and settles from Chrome.
+See [the dreggference-p3 README](../crates/dreggference-p3/README.md#reproduce-the-funded-run).
 
 ```sh
-(cd dreggference/lean && LEAN_NUM_THREADS=1 lake build Dreggference.Evm.NativePayment)
-python3 -B dreggference/scripts/test_evm_payment.py
-work=$(mktemp -d)
-scripts/prepare-evm-payment plan --chain-id 31337 --nonce 0 \
-  --deployer 0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266 --output "$work"
-# With the browser wallet builds, Playwright and Chrome installed
-(cd dreggference/web && node scripts/ethereum-wallet-check.mjs "$work/plan.json")
+POOL5_CHROME=1 scripts/check-pool5-preproduction exit
 ```
 
-For a Sepolia build use `--chain-id 11155111`, the real testnet deployer
-address and its pending nonce. The [planner](../scripts/evm_payment.py)
-creates *unsigned* transactions. It runs the exact constructor bytes on a
-new local Osaka Anvil, checks the chain guard and bytecode, exercises
-deposit publication, and checks refusal of a changed router, direct spend
-and repeated initialization. Every transaction is a zero-value CREATE.
+A deployment schedule is a deployer and first nonce. Each one is a line in
+[P3LocalLink](../lean/Dreggference/Evm/P3LocalLink.lean) (`linkAt`) and the
+matching `Schedule` in [pool5-plan](../crates/dreggference-p3/src/bin/pool5-plan.rs),
+which pins the linked router's runtime hash. The plan holds *unsigned*
+transactions. Every transaction is a zero-value CREATE.
 Addresses depend on the sender and nonces. Submit in the listed order
 and verify the preceding receipt before advancing. If resuming, check
 each mined address and runtime against the plan first.
 
-**The plan's gas limits apply only to local Osaka.** Sepolia may charge
+**Local Osaka gas is not a Sepolia gas limit.** Sepolia may charge
 substantially more for code storage. For example, the
 [24,002-byte lookup table](https://sepolia.etherscan.io/tx/0x0e11cafb8d9742ba221124834bea2cf827144e4299cfc3cbf4c7fe2c6b015cb8)
 cost 5,239,921 gas on Anvil and 37,321,687 on Sepolia.
@@ -79,11 +76,11 @@ Estimate each creation against the target network just before signing,
 including the bootstrap after all its dependencies have landed.
 
 ```sh
-scripts/prepare-evm-payment estimate "$work" --rpc "$RPC_URL"
+cast estimate --rpc-url "$RPC_URL" --from "$DEPLOYER" --create "$DATA"
 ```
 
-This uses the deployer's pending nonce. Check it against the next expected
-transaction. Set gas limits with headroom and fee caps in the signer.
+Take `DATA` from the plan entry whose nonce is the deployer's pending nonce.
+Set gas limits with headroom and fee caps in the signer.
 Leave the original plan unchanged for reproducible verification.
 
 Eleven transactions install the linked verifier. The last installs a
@@ -100,7 +97,8 @@ receipt for publication. The verification command itself does not wait for
 finality.
 
 ```sh
-scripts/prepare-evm-payment verify "$work" --rpc "$RPC_URL" --tx-hash "$BOOTSTRAP_TX"
+cargo run --locked -p dreggference-p3 --bin pool5-plan -- verify "$work/plan.json" "$RPC_URL" \
+  "$BOOTSTRAP_TX" "$work/ethereum-deployment.json"
 ```
 
 Serve the resulting `ethereum-deployment.json` under the site root and pin
