@@ -240,3 +240,30 @@ combined two-payment message. The browser verifies the recorded signatures,
 statement hashes and output paths. Proof execution, failed transaction
 rollback and note recovery are results from the local bank and wallet run.
 The live website cannot yet complete a bilateral trade.
+
+## Owner actions: program upgrade and network
+
+These steps turn the single-operator deployment into a network. Each
+subsection is written by the work that makes it possible. It gives the
+exact commands in order, the check after each and the way back. Nothing
+here has been run against a public network. The program upgrade comes
+first, because the withdrawal, wallet recovery, spine settlement and
+on-chain ledger steps need instructions that the deployed image lacks.
+
+### Program upgrade
+
+### On-chain ledger state
+
+### Solana withdrawal and wallet recovery
+
+### Spine settlement on chain
+
+### Enrolling an operator
+
+### Reaching a worker
+
+### Names and grants
+
+### ExitP on Sepolia
+
+### Finality checkpoints
