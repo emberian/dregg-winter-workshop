@@ -98,7 +98,9 @@
 //! linear-form terms (each linear form counted with one extra term for a possible projection row).
 
 use dsig_binfield::wire::{COUNT_BYTES, Reader as WireReader, Writer};
-use dsig_binfield::{BinTranscript, BinZkProfile};
+use dsig_binfield::pcs::BinPcsParams;
+use dsig_binfield::pcs_plan::Destination;
+use dsig_binfield::{BinTarget, BinTranscript, BinZkProfile};
 use dsig_field::keccak::{DIGEST_BYTES, DOMAIN_GATE_TABLE, turboshake256};
 use dsig_field::rng::XofRng;
 
@@ -113,6 +115,7 @@ use crate::wiring::{Wiring, WiringError, WiringProof};
 use crate::word_ops::{
     ShiftOp, UniformWordBlock, WordAndCo, WordAndProof, WordBlockRef, WordLin, WordOpsError, WordSystem,
 };
+use crate::slab::{OpeningError, SlabError, SlabOpening, SlabProver, SlabVerifier};
 use crate::zk::{ZkSlabError, ZkSlabOpening, ZkSlabProver, ZkSlabVerifier};
 
 const SLBC_MAGIC: &[u8; 4] = b"SLBC";
@@ -165,6 +168,23 @@ pub enum SlabCircuitError {
     Arx(ArxError),
     Wiring(WiringError),
     Slab(ZkSlabError<core::convert::Infallible>),
+    /// The transparent prover's commitment, claims or plan ([`prove_slab_circuit_transparent`]).
+    Transparent(SlabError<core::convert::Infallible>),
+    /// The transparent opening ([`verify_slab_circuit_transparent`]).
+    Opening(OpeningError),
+}
+
+/// A transparent coprocessor's error, or its slab error.
+fn tr_err<E>(e: SlabError<E>, co: impl FnOnce(E) -> SlabCircuitError) -> SlabCircuitError {
+    SlabCircuitError::Transparent(match e {
+        SlabError::Coprocessor(inner) => return co(inner),
+        SlabError::TableSize => SlabError::TableSize,
+        SlabError::Padding(x) => SlabError::Padding(x),
+        SlabError::ClaimShape => SlabError::ClaimShape,
+        SlabError::Pcs(x) => SlabError::Pcs(x),
+        SlabError::Batch(x) => SlabError::Batch(x),
+        SlabError::Commitment => SlabError::Commitment,
+    })
 }
 
 fn slab_err<E>(e: ZkSlabError<E>, co: impl FnOnce(E) -> SlabCircuitError) -> SlabCircuitError {
@@ -2123,6 +2143,137 @@ fn verify_slab_circuit_layout(
         .run_hidden(&plan.wiring, &proof.wiring_proof, &mut t)
         .map_err(|e| slab_err(e, SlabCircuitError::Wiring))?;
     verifier.finish_slab(&proof.opening, &mut t).map_err(SlabCircuitError::Slab)
+}
+
+// ------------------------------------------------------------------------------------------------
+// Transparent proofs: public data (chain data), proved in the clear
+// ------------------------------------------------------------------------------------------------
+
+const TRANSPARENT_TRANSCRIPT_TAG: &[u8] = b"dsig-slab/slab-circuit/transparent/v1";
+
+/// Transparent proof of a slab circuit, for data that is public anyway (a Solana bank's images
+/// and hashes are chain data): every coprocessor of [`LoadedSlabCircuit::build_plan`] proved in
+/// the clear by a [`SlabProver`], and the claims opened directly by the commitment's opening (its
+/// ring-switching step batches them by powers of one challenge; no claim batch, so the table is
+/// summed over once). The opening uses the rows of the proof's destination
+/// ([`BinPcsParams::for_destination`]): [`Destination::Offchain`] for a proof that a receiver
+/// checks natively or that is only folded (rate 1/2 at `Everyday80`), [`Destination::Chain`] for
+/// one posted or recursed over. Soundness is the circuit's, as for [`SlabCircuitProof`]; it hides
+/// nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlabCircuitTransparentProof {
+    pub word_proof: WordAndProof,
+    pub mul_proofs: Vec<IntMulProof>,
+    pub shout_proofs: Vec<SelfShoutProof>,
+    /// One per arx program.
+    pub arx_proofs: Vec<ArxProof>,
+    /// One per called coprocessor other than arx.
+    pub call_proofs: Vec<KeccakInPlaceProof>,
+    pub wiring_proof: WiringProof,
+    pub opening: SlabOpening,
+}
+
+impl SlabCircuitTransparentProof {
+    pub fn byte_len(&self) -> usize {
+        self.word_proof.byte_len()
+            + self.mul_proofs.iter().map(IntMulProof::byte_len).sum::<usize>()
+            + self.shout_proofs.iter().map(SelfShoutProof::byte_len).sum::<usize>()
+            + self.arx_proofs.iter().map(|p| p.to_bytes().len()).sum::<usize>()
+            + self.call_proofs.iter().map(KeccakInPlaceProof::byte_len).sum::<usize>()
+            + self.wiring_proof.byte_len()
+            + self.opening.byte_len()
+    }
+}
+
+fn transparent_params(layout: &Layout, target: BinTarget, dest: Destination) -> Result<BinPcsParams, SlabCircuitError> {
+    BinPcsParams::for_destination(layout.committed_vars(), target, dest)
+        .map_err(|e| SlabCircuitError::Transparent(SlabError::Pcs(e)))
+}
+
+/// Prove `circuit` on `witness` transparently at `target` with `dest`'s rows. Refuses an
+/// unsatisfying witness.
+#[allow(clippy::too_many_arguments)]
+pub fn prove_slab_circuit_transparent(
+    circuit: &LoadedSlabCircuit,
+    pub_io: &[u64],
+    witness: &[u64],
+    context: &[u8],
+    target: BinTarget,
+    dest: Destination,
+    rng: &mut XofRng,
+) -> Result<SlabCircuitTransparentProof, SlabCircuitError> {
+    circuit.check_witness(pub_io, witness)?;
+    let plan = circuit.build_plan(pub_io)?;
+    let statement = circuit.statement_bytes(pub_io, context);
+    let params = transparent_params(&plan.layout, target, dest)?;
+    let data = circuit.fill_table_words(&plan, witness, &statement, rng);
+    let mut t = BinTranscript::new(TRANSPARENT_TRANSCRIPT_TAG);
+    let mut p = SlabProver::commit_with_params(plan.layout.clone(), data, params, &statement, &mut t)
+        .map_err(SlabCircuitError::Transparent)?;
+    let word_proof = p.run(&plan.word_co, rng, &mut t).map_err(|e| tr_err(e, SlabCircuitError::WordOps))?;
+    let mut mul_proofs = Vec::with_capacity(plan.mul_cos.len());
+    for co in &plan.mul_cos {
+        mul_proofs.push(p.run(co, rng, &mut t).map_err(|e| tr_err(e, SlabCircuitError::IntMul))?);
+    }
+    let mut shout_proofs = Vec::with_capacity(plan.shout_cos.len());
+    for co in &plan.shout_cos {
+        shout_proofs.push(p.run(co, rng, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Shout))?);
+    }
+    let mut arx_proofs = Vec::with_capacity(plan.arx_cos.len());
+    for co in &plan.arx_cos {
+        arx_proofs.push(p.run(co, rng, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Arx))?);
+    }
+    let mut call_proofs = Vec::with_capacity(plan.call_cos.len());
+    for co in &plan.call_cos {
+        match co {
+            CallCo::KeccakF(k) => call_proofs.push(p.run(k, rng, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Keccak))?),
+        }
+    }
+    let wiring_proof = p.run(&plan.wiring, rng, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Wiring))?;
+    let opening = p.open_direct(&mut t).map_err(|e| SlabCircuitError::Transparent(SlabError::Pcs(e)))?;
+    Ok(SlabCircuitTransparentProof { word_proof, mul_proofs, shout_proofs, arx_proofs, call_proofs, wiring_proof, opening })
+}
+
+/// Verify a [`SlabCircuitTransparentProof`] of `circuit` on `pub_io` under `context`, `target`
+/// and `dest`'s rows.
+pub fn verify_slab_circuit_transparent(
+    circuit: &LoadedSlabCircuit,
+    pub_io: &[u64],
+    context: &[u8],
+    target: BinTarget,
+    dest: Destination,
+    proof: &SlabCircuitTransparentProof,
+) -> Result<(), SlabCircuitError> {
+    let plan = circuit.build_plan(pub_io)?;
+    if proof.mul_proofs.len() != plan.mul_cos.len()
+        || proof.shout_proofs.len() != plan.shout_cos.len()
+        || proof.arx_proofs.len() != plan.arx_cos.len()
+        || proof.call_proofs.len() != plan.call_cos.len()
+    {
+        return Err(SlabCircuitError::ProofShape);
+    }
+    let statement = circuit.statement_bytes(pub_io, context);
+    let params = transparent_params(&plan.layout, target, dest)?;
+    let mut t = BinTranscript::new(TRANSPARENT_TRANSCRIPT_TAG);
+    let mut v = SlabVerifier::new_with_params(plan.layout.clone(), &proof.opening.commitment, params, &statement, &mut t)
+        .map_err(SlabCircuitError::Transparent)?;
+    v.run(&plan.word_co, &proof.word_proof, &mut t).map_err(|e| tr_err(e, SlabCircuitError::WordOps))?;
+    for (co, x) in plan.mul_cos.iter().zip(&proof.mul_proofs) {
+        v.run(co, x, &mut t).map_err(|e| tr_err(e, SlabCircuitError::IntMul))?;
+    }
+    for (co, x) in plan.shout_cos.iter().zip(&proof.shout_proofs) {
+        v.run(co, x, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Shout))?;
+    }
+    for (co, x) in plan.arx_cos.iter().zip(&proof.arx_proofs) {
+        v.run(co, x, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Arx))?;
+    }
+    for (co, x) in plan.call_cos.iter().zip(&proof.call_proofs) {
+        match co {
+            CallCo::KeccakF(k) => v.run(k, x, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Keccak))?,
+        }
+    }
+    v.run(&plan.wiring, &proof.wiring_proof, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Wiring))?;
+    v.finish_direct(&proof.opening, &mut t).map_err(SlabCircuitError::Opening)
 }
 
 // ------------------------------------------------------------------------------------------------

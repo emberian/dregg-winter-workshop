@@ -14,9 +14,11 @@
 
 use dsig_binfield::{BinTranscript, BinZkProfile};
 use dsig_field::rng::XofRng;
+use dsig_binfield::BinTarget;
+use dsig_binfield::pcs_plan::Destination;
 use dsig_slab::slab_circuit::{
     LoadedSlabCircuit, SLAB_CIRCUIT_TRANSCRIPT_TAG, SlabCircuitError, SlabCircuitProof, prove_slab_circuit,
-    verify_slab_circuit,
+    prove_slab_circuit_transparent, verify_slab_circuit, verify_slab_circuit_transparent,
 };
 use dsig_slab::{ZkSlabError, ZkSlabProver};
 
@@ -231,4 +233,42 @@ fn blocks_of_one_program_share_one_arx_coprocessor() {
     let pub_io2: Vec<u64> = w2[24..32].iter().chain(&w2[44..48]).copied().collect();
     assert_eq!(c.check_witness(&pub_io2, &w2), Err(SlabCircuitError::ArxUnsatisfied(1, 0)));
     assert_wiring_binds_outputs(&c, &w2, &pub_io2);
+}
+
+/// The transparent proof of public data (`prove_slab_circuit_transparent`, claims opened directly,
+/// Everyday80 on the off-chain rows): the one-block and the mixed-pair circuits verify; a changed
+/// public word, the other destination's rows and another context are not accepted.
+#[test]
+fn transparent_proof_of_the_arx_circuits() {
+    let (target, dest) = (BinTarget::Everyday80, Destination::Offchain);
+    let c = circuit();
+    let w = witness(&c);
+    let pub_io = DIGEST.to_vec();
+    let proof = prove_slab_circuit_transparent(&c, &pub_io, &w, b"ctx", target, dest, &mut XofRng::from_seed([21; 32])).unwrap();
+    assert_eq!(proof.arx_proofs.len(), 1);
+    assert_eq!(verify_slab_circuit_transparent(&c, &pub_io, b"ctx", target, dest, &proof), Ok(()));
+    let mut other = pub_io.clone();
+    other[2] ^= 1;
+    assert!(verify_slab_circuit_transparent(&c, &other, b"ctx", target, dest, &proof).is_err());
+    assert!(verify_slab_circuit_transparent(&c, &pub_io, b"other", target, dest, &proof).is_err());
+    assert!(verify_slab_circuit_transparent(&c, &pub_io, b"ctx", target, Destination::Chain, &proof).is_err());
+
+    let m = LoadedSlabCircuit::from_slcl_bytes(SLCL_MIXED).unwrap();
+    let mut w = vec![0u64; m.num_words()];
+    w[..8].copy_from_slice(&IV);
+    w[8..24].copy_from_slice(&ABC);
+    w[32..36].copy_from_slice(&pack(&IV));
+    w[36..44].copy_from_slice(&pack(&ABC));
+    m.fill_arx(&mut w);
+    let io: Vec<u64> = w[24..32].iter().chain(&w[44..48]).copied().collect();
+    let proof = prove_slab_circuit_transparent(&m, &io, &w, b"ctx", target, dest, &mut XofRng::from_seed([22; 32])).unwrap();
+    assert_eq!(proof.arx_proofs.len(), 1);
+    assert_eq!(verify_slab_circuit_transparent(&m, &io, b"ctx", target, dest, &proof), Ok(()));
+    let mut bad = w.clone();
+    bad[45] ^= 1 << 40;
+    let bad_io: Vec<u64> = bad[24..32].iter().chain(&bad[44..48]).copied().collect();
+    assert_eq!(
+        prove_slab_circuit_transparent(&m, &bad_io, &bad, b"ctx", target, dest, &mut XofRng::from_seed([23; 32])),
+        Err(SlabCircuitError::ArxUnsatisfied(1, 0))
+    );
 }
