@@ -53,6 +53,7 @@ pub mod key_schedule;
 pub mod mpc_circuit;
 pub mod mpc_ot;
 pub mod pqtlsn_bridge;
+pub mod pqtlsn_receipt;
 pub mod provenance;
 mod schedule_circuit;
 pub mod session;

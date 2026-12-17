@@ -5456,6 +5456,7 @@ dependencies = [
  "ed25519-dalek 2.2.0",
  "p256 0.13.2",
  "p384",
+ "pqtlsn-wire",
  "qsag-cred",
  "rcgen",
  "rsa",
@@ -5470,8 +5471,8 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "dark-pouw",
- "dregg-id",
  "dregg-authmesh",
+ "dregg-id",
  "dregg-tab",
  "dreggference-wire",
  "dsig-binfield",
@@ -5960,6 +5961,11 @@ checksum = "85eae3c4ed2f50dcfe72643da4befc30deadb458a9b590d720cde2f2b1e97da9"
 dependencies = [
  "zerocopy",
 ]
+
+[[package]]
+name = "pqtlsn-wire"
+version = "0.1.0"
+source = "git+https://github.com/emberian/pqtlsn.git?rev=41850937e0cad44559ff0f99f8e067a69e1c7dbf#41850937e0cad44559ff0f99f8e067a69e1c7dbf"
 
 [[package]]
 name = "primefield"
