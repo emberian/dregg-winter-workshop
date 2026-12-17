@@ -198,6 +198,194 @@ theorem maskGather_hom (t : T₁) (rm mm wm cnt : UInt64) :
     ψ (maskGather (H := H₁) t rm mm wm cnt) = maskGather (H := H₂) (ψ t) rm mm wm cnt := by
   unfold maskGather; simp only [hφ.push, sum_hom hφ, hφ.mul, hφ.get, hφ.eqIdx]
 
+/-! ## The statement's words -/
+
+theorem rd_hom (i : UInt64) : rd H₁ i = rd H₂ i := hφ.word i
+
+theorem prodFrom_hom (g k : UInt64) : prodFrom H₁ g k = prodFrom H₂ g k := by
+  conv => lhs; rw [prodFrom]
+  conv => rhs; rw [prodFrom]
+  by_cases h : g < gOf H₂
+  · have h' : g < gOf H₁ := by simpa only [gOf, rd_hom hφ] using h
+    simp only [h, h', ↓reduceDIte, kOf, grp, rd_hom hφ, prodFrom_hom (g + 1)]
+    rfl
+  · have h' : ¬ g < gOf H₁ := by simpa only [gOf, rd_hom hφ] using h
+    simp only [h, h', ↓reduceDIte]
+termination_by (gOf H₂ - g).toNat
+decreasing_by exact sub_succ_lt h
+
+/-- A tree's depth reads only the words (also as a function, which `maxW` takes). -/
+theorem depthOf_fn_hom (second : Bool) : depthOf H₁ second = depthOf H₂ second := by
+  funext k
+  simp only [depthOf, kbG, kcG, lbG, lcG, grp, kOf, jOf, prodAt, laOf, lbOf, linAt, lcOf, rd_hom hφ,
+    prodFrom_hom hφ]
+
+/-- Every reading of the statement's words, unfolded to `rd` and read at `H₂`. -/
+macro "words_hom" hφ:term : tactic => `(tactic|
+  simp only [nOf, mOf, gOf, grp, cntOf, kOf, jOf, kindOf, atOf, sOf, iOf, hiOf, pOf, prodAt, laOf,
+    lbOf, linAt, lcOf, lbG, lcG, kbG, kcG, lbMax, abWords, rowW, cOffIn, kTot, lbTot, kOff, cOff,
+    depthOf_fn_hom $hφ, treesOf, dMax, colOf, runBits, runOff, twistPos, rank, active, rd_hom $hφ,
+    prodFrom_hom $hφ] <;>
+    try rfl)
+
+theorem planOk_hom : planOk H₁ = planOk H₂ := by
+  unfold planOk; words_hom hφ
+
+/-! ## Rounds -/
+
+theorem cubicNext_hom (claim c0 c2 c3 r : H₁) :
+    φ (cubicNext claim c0 c2 c3 r) = cubicNext (φ claim) (φ c0) (φ c2) (φ c3) (φ r) := by
+  unfold cubicNext; simp only [hφ.add, hφ.sub, hφ.mul, zero_hom hφ]
+
+theorem quadNext_hom (claim c0 c2 r : H₁) :
+    φ (quadNext claim c0 c2 r) = quadNext (φ claim) (φ c0) (φ c2) (φ r) := by
+  unfold quadNext; simp only [hφ.add, hφ.sub, hφ.mul, zero_hom hφ]
+
+theorem cubicRounds_hom (t : T₁) (claim : H₁) (vars tag : UInt64) :
+    ψ (cubicRounds t claim vars tag) = cubicRounds (ψ t) (φ claim) vars tag := by
+  unfold cubicRounds
+  refine loop_map ψ vars _ _ (fun a i => ?_) 0 _ _ (hφ.push _ _)
+  simp only [← hφ.len, hφ.push, hφ.draw, hφ.recv, cubicNext_hom hφ, hφ.get, top_hom hφ]
+
+theorem quadRounds_hom (t : T₁) (claim : H₁) (vars tag : UInt64) :
+    ψ (quadRounds t claim vars tag) = quadRounds (ψ t) (φ claim) vars tag := by
+  unfold quadRounds
+  refine loop_map ψ vars _ _ (fun a i => ?_) 0 _ _ (hφ.push _ _)
+  simp only [← hφ.len, hφ.push, hφ.draw, hφ.recv, quadNext_hom hφ, hφ.get, top_hom hφ]
+
+theorem pointOf_hom (t : T₁) (rb w vars : UInt64) :
+    ψ (pointOf (H := H₁) t rb w vars) = pointOf (H := H₂) (ψ t) rb w vars := by
+  unfold pointOf; exact pushAll_hom hφ _ _ _ _ (fun t i => hφ.get _ _)
+
+/-! ## The batched tree reduction -/
+
+theorem depthOf_hom (second : Bool) (k : UInt64) : depthOf H₁ second k = depthOf H₂ second k := by
+  rw [depthOf_fn_hom hφ]
+
+theorem active_hom (second : Bool) (l k : UInt64) : active (H := H₁) second l k = active (H := H₂) second l k := by
+  simp only [active, depthOf_hom hφ]
+
+theorem rank_hom (second : Bool) (l k : UInt64) : rank (H := H₁) second l k = rank (H := H₂) second l k := by
+  simp only [rank, active_hom hφ]
+
+theorem layer_hom (t : T₁) (second : Bool) (n nt D l : UInt64) :
+    ψ (layer (H := H₁) t second n nt D l) = layer (H := H₂) (ψ t) second n nt D l := by
+  unfold layer
+  extract_lets s0 yB lpB t1 bH pwB t2 y rB t3 nA cB t4 ysB t5 e s t6 t7 lH npB t8 t9
+    s0' yB' lpB' t1' bH' pwB' t2' y' rB' t3' nA' cB' t4' ysB' t5' e' s' t6' t7' lH' npB' t8' t9'
+  have h1 : ψ t1 = t1' := hφ.draw t
+  have hs0 : s0 = s0' := by simp only [s0, s0', hφ.len]
+  have hyB : yB = yB' := by simp only [yB, yB', hs0]
+  have hlpB : lpB = lpB' := by simp only [lpB, lpB', hyB]
+  have hbH : bH = bH' := by simp only [bH, bH', ← h1, hφ.len]
+  have hpwB : pwB = pwB' := by simp only [pwB, pwB', ← h1, hφ.len]
+  have h2 : ψ t2 = t2' := by
+    simp only [t2, t2']; rw [← h1]
+    exact pushAll_hom hφ _ _ _ _ (fun t k => by simp only [apply_ite φ, one_hom hφ, hφ.mul, hφ.get, hbH, hpwB])
+  have hy : φ y = y' := by
+    simp only [y, y', sum_hom hφ, apply_ite φ, hφ.mul, hφ.get, h2, hpwB, hyB, zero_hom hφ, active_hom hφ]
+  have hrB : rB = rB' := by simp only [rB, rB', ← h2, hφ.len]
+  have h3 : ψ t3 = t3' := by simp only [t3, t3', cubicRounds_hom hφ, h2, hy]
+  have hnA : nA = nA' := by simp only [nA, nA', active_hom hφ]
+  have hcB : cB = cB' := by simp only [cB, cB', ← h3, hφ.len]
+  have h4 : ψ t4 = t4' := by simp only [t4, t4', hφ.recv, h3, hnA]
+  have hysB : ysB = ysB' := by simp only [ysB, ysB', ← h4, hφ.len]
+  have h5 : ψ t5 = t5' := by simp only [t5, t5', pointOf_hom hφ, h4, hrB]
+  have he : φ e = e' := by simp only [e, e', eqPts_hom hφ, h5, hs0, hysB]
+  have hs : φ s = s' := by
+    simp only [s, s', sum_hom hφ, apply_ite φ, hφ.mul, hφ.get, h5, hpwB, hcB, rank_hom hφ, active_hom hφ,
+      zero_hom hφ]
+  have h6 : ψ t6 = t6' := by simp only [t6, t6', hφ.assertZero, h5, hφ.sub, hφ.mul, top_hom hφ, h3, he, hs]
+  have h7 : ψ t7 = t7' := by simp only [t7, t7', hφ.draw, h6]
+  have hlH : lH = lH' := by simp only [lH, lH', ← h7, hφ.len]
+  have hnpB : npB = npB' := by simp only [npB, npB', ← h7, hφ.len]
+  have h8 : ψ t8 = t8' := by
+    simp only [t8, t8']; rw [← h7]
+    exact pushAll_hom hφ _ _ _ _ (fun t j => by simp only [apply_ite φ, hφ.get, hysB, hlH])
+  have h9 : ψ t9 = t9' := by
+    simp only [t9, t9']; rw [← h8]
+    exact pushAll_hom hφ _ _ _ _ (fun t k => by
+      simp only [apply_ite φ, hφ.get, hφ.add, hφ.mul, hφ.sub, hcB, hlH, hyB, rank_hom hφ, active_hom hφ])
+  refine loop_map ψ nt _ _ (fun a k => ?_) 0 _ _ h9
+  exact pushAll_hom hφ _ _ _ _ (fun t q => by
+    simp only [apply_ite φ, hφ.get, zero_hom hφ, depthOf_hom hφ, hnpB, hlpB])
+
+theorem layers_hom (second : Bool) (n nt D l : UInt64) (t : T₁) :
+    ψ (layers (H := H₁) second n nt D l t) = layers (H := H₂) second n nt D l (ψ t) := by
+  conv => lhs; rw [layers]
+  conv => rhs; rw [layers]
+  by_cases h : l < D
+  · simp only [h, ↓reduceDIte]
+    rw [layers_hom second n nt D (l + 1), layer_hom hφ]
+  · simp only [h, ↓reduceDIte]
+termination_by (D - l).toNat
+decreasing_by exact sub_succ_lt h
+
+theorem batch_hom (t : T₁) (second : Bool) (pb yb div : UInt64) :
+    ψ (batch (H := H₁) t second pb yb div) = batch (H := H₂) (ψ t) second pb yb div := by
+  unfold batch
+  extract_lets n nt D t1 t2 t3 n' nt' D' t1' t2' t3'
+  have hn : n = n' := by simp only [n, n']; words_hom hφ
+  have hnt : nt = nt' := by simp only [nt, nt']; words_hom hφ
+  have hD : D = D' := by simp only [D, D']; words_hom hφ
+  have h1 : ψ t1 = t1' := by
+    simp only [t1, t1', hn]; exact pushAll_hom hφ _ _ _ _ (fun t j => hφ.get _ _)
+  have h2 : ψ t2 = t2' := by
+    simp only [t2, t2', hnt]; rw [← h1]; exact pushAll_hom hφ _ _ _ _ (fun t k => hφ.get _ _)
+  have h3 : ψ t3 = t3' := by
+    simp only [t3, t3', hnt, hn, hD]; rw [← h2]; exact pushAll_hom hφ _ _ _ _ (fun t k => zero_hom hφ)
+  rw [layers_hom hφ, h3, hn, hnt, hD]
+
+/-! ## The columns phase and the gathers -/
+
+theorem wAll_hom (t : T₁) (sb0 n D0 gb kb r2b : UInt64) :
+    ψ (wAll (H := H₁) t sb0 n D0 gb kb r2b) = wAll (H := H₂) (ψ t) sb0 n D0 gb kb r2b := by
+  unfold wAll
+  words_hom hφ
+  simp only [← hφ.len]
+  refine loop_map ψ _ _ _ (fun a g => ?_) 0 _ _ ?_
+  · exact loop_map ψ _ _ _ (fun a' k => wCols_hom hφ _ _ _ _ _ _ _) 0 _ _ rfl
+  · exact loop_map ψ _ _ _ (fun a' g => twistTab_hom hφ _ _ _ _ _) 0 _ _ rfl
+
+theorem twistPublic_hom (t : T₁) (gb kb cb : UInt64) :
+    ψ (twistPublic (H := H₁) t gb kb cb) = twistPublic (H := H₂) (ψ t) gb kb cb := by
+  unfold twistPublic
+  words_hom hφ
+  refine loop_map ψ _ _ _ (fun a g => ?_) 0 _ _ (by rw [hφ.push, zero_hom hφ])
+  exact loop_map ψ _ _ _ (fun a' k => by simp only [hφ.push, hφ.add, top_hom hφ, frobSum_hom hφ]) 0 _ _ rfl
+
+theorem runWeights_hom (t : T₁) (sb0 sb1 wcB thB epB g r : UInt64) :
+    ψ (runWeights (H := H₁) t sb0 sb1 wcB thB epB g r) = runWeights (H := H₂) (ψ t) sb0 sb1 wcB thB epB g r := by
+  unfold runWeights
+  words_hom hφ
+  simp only [apply_ite ψ, runA_hom hφ, runB_hom hφ, runC_hom hφ]
+  all_goals rfl
+
+theorem gatherRun_hom (sb0 sb1 r2B wcB thB epB rwB : UInt64) (t : T₁) (g r : UInt64) :
+    ψ (gatherRun (H := H₁) sb0 sb1 r2B wcB thB epB rwB t g r) =
+      gatherRun (H := H₂) sb0 sb1 r2B wcB thB epB rwB (ψ t) g r := by
+  unfold gatherRun
+  words_hom hφ
+  simp only [← hφ.len, apply_ite ψ, hφ.push, hφ.add, top_hom hφ, gatherListed_hom hφ, gatherStrided_hom hφ,
+    runWeights_hom hφ]
+  all_goals rfl
+
+theorem omegaAt_hom (t : T₁) (sb0 sb1 r2B wcB thB epB rwB : UInt64) :
+    ψ (omegaAt (H := H₁) t sb0 sb1 r2B wcB thB epB rwB) = omegaAt (H := H₂) (ψ t) sb0 sb1 r2B wcB thB epB rwB := by
+  unfold omegaAt
+  words_hom hφ
+  refine loop_map ψ _ _ _ (fun a g => ?_) 0 _ _ (by rw [hφ.push, zero_hom hφ])
+  exact loop_map ψ _ _ _ (fun a' r => gatherRun_hom hφ _ _ _ _ _ _ _ _ _ _) 0 _ _ rfl
+
+theorem omegaMask_hom (t : T₁) (sb0 thB epB gB rmB : UInt64) :
+    ψ (omegaMask (H := H₁) t sb0 thB epB gB rmB) = omegaMask (H := H₂) (ψ t) sb0 thB epB gB rmB := by
+  unfold omegaMask
+  words_hom hφ
+  simp only [← hφ.len, maskGather_hom hφ, basisTab_hom hφ]
+  congr 1
+  refine loop_map ψ _ _ _ (fun a g => ?_) 0 _ _ (basisTab_hom hφ _ _ _)
+  exact loop_map ψ _ _ _ (fun a' k => maskCols_hom hφ _ _ _ _ _ _ _ _ _ _ _) 0 _ _ rfl
+
 end hom
 
 end Dsig.Verifier.IntMulCRecord
