@@ -12,15 +12,13 @@ use dreggference_node::chain::{derive_ata, ChainClient, LiteSvmChainClient};
 use dreggference_node::channel::{PqTabPayer, PqTabTerms};
 use dreggference_node::http_node::{WorkerHttpServer, WorkerServerConfig};
 use dreggference_node::inference::{Ptq1MatrixWorker, SecurityTier};
-use dreggference_sdk::ed448_slash::{
-    ix_finalize_node_id, ix_register_operator_node_id, ix_step_ed448, node_id_pda, pop_job_pda,
-    register_node_id_args,
-};
+use dreggference_node::operator_enrolment::{register_identity, EnrolmentReport};
+use dreggference_sdk::ed448_slash::{node_id_pda, register_node_id_args};
 use dreggference_sdk::{
-    dregg_mint_address, ix_bond_operator, ix_compute_unit_limit, ix_init_config,
-    ix_register_stream_model, token_2022_program_address,
+    dregg_mint_address, ix_bond_operator, ix_init_config, ix_register_stream_model,
+    token_2022_program_address,
 };
-use dreggference_wire::ed448_slash::{job_state, Ed448Job, OperatorNodeIdentity};
+use dreggference_wire::ed448_slash::OperatorNodeIdentity;
 use dreggference_wire::protocol::{
     InitConfigArgs, ProtocolConfig, RegisterModelArgs, RegisterStreamModelArgs, DEFAULT_SLASH_BPS,
     DEFAULT_TREASURY_BPS,
@@ -35,8 +33,6 @@ use crate::bonsai_column;
 
 /// The model every deployment registers: one Bonsai column block, `5120 x 128`.
 pub const MODEL_ID: u64 = 1;
-/// Ed448 proof-of-possession transactions run past the default 200k CU budget.
-const ED448_TX_CU_LIMIT: u32 = 1_400_000;
 /// The operator's Ed448 seed; its ML-DSA-44 receipt key derives from it.
 pub const OPERATOR_ED448_SEED: [u8; 57] = [0x61; 57];
 
@@ -232,33 +228,14 @@ impl Deployment {
     }
 }
 
-/// Register `operator`'s Ed448 node identity and crank its proof of possession to acceptance.
+/// Register `operator`'s Ed448 node identity and crank its proof of possession to acceptance, as
+/// `dreggference-node enrol` does.
 fn register_node_id(chain: &mut LiteSvmChainClient, program_id: &Address, operator: &Keypair) -> [u8; 32] {
     let op = operator.pubkey();
     let ed448_sk = Ed448SigningKey::from_seed(OPERATOR_ED448_SEED);
     let mldsa44_pk_hash = dreggference_node::receipt_pq::ReceiptPqKey::from_ed448(&ed448_sk).pk_hash();
     let args = register_node_id_args(&op, &ed448_sk, [0x62; 56], [0x63; 32], mldsa44_pk_hash);
-    let send = |chain: &mut LiteSvmChainClient, ix| {
-        chain
-            .send_and_confirm(&[ix_compute_unit_limit(ED448_TX_CU_LIMIT), ix], operator, &[operator])
-            .unwrap();
-    };
-    send(chain, ix_register_operator_node_id(program_id, &op, &args));
-    let job = pop_job_pda(program_id, &op);
-    for _ in 0..64 {
-        let state = chain
-            .get_account_data(&job)
-            .unwrap()
-            .and_then(|d| Ed448Job::read_header(&d))
-            .expect("proof-of-possession job")
-            .state;
-        if state != job_state::RUNNING {
-            assert_eq!(state, job_state::ACCEPTED);
-            break;
-        }
-        send(chain, ix_step_ed448(program_id, &op, &job, None));
-    }
-    send(chain, ix_finalize_node_id(program_id, &op, &op));
+    register_identity(chain, program_id, operator, &args, &mut EnrolmentReport::default(), &mut |_| {}).unwrap();
     let id = chain
         .get_account_data(&node_id_pda(program_id, &op).0)
         .unwrap()

@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The buyer's side of signed service offers ([`dreggference_wire::service_offer`]): find the
+//! operators the registry lists, fetch each one's offer from the URL its endpoint record names,
+//! and accept an offer only if the registry agrees with it.
+//!
+//! A buyer here knows the deployment (registry program and cluster genesis, from the network
+//! description) and nothing about any operator. Keys, stake, model root and endpoints come from
+//! the chain through `chain`, read at the commitment `chain` uses; the offer bytes may pass
+//! through any gateway or cache, which can withhold an offer but not change one that verifies.
+//!
+//! The report a worker serves (`GET` on its offer URL) is a JSON object
+//! `{"version":2,"status":…,"available":…,"observed_unix_s":…}`; a `ready` report adds
+//! `"offer"`, the hex `DRGOFFR1` wire bytes. Only the signed bytes matter for a purchase.
+
+use dreggference_sdk::ed448_slash::node_id_pda;
+use dreggference_sdk::operator_endpoint::operator_endpoint_pda;
+use dreggference_sdk::{model_pda, operator_bond_pda};
+use dreggference_wire::operator_endpoint::{kind, OperatorEndpoint};
+use dreggference_wire::service_offer::{ServiceOffer, SignedServiceOffer};
+use serde_json::Value;
+use solana_address::Address;
+
+use crate::chain::ChainClient;
+use crate::worker_discovery::registered_operators;
+
+/// Largest worker report read.
+pub const MAX_REPORT: usize = 16 << 10;
+
+/// Why no offer was accepted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OfferRefusal {
+    /// The worker reports itself unavailable; a later report may succeed.
+    Unavailable,
+    Refused(String),
+}
+
+impl std::fmt::Display for OfferRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable => f.write_str("worker unavailable"),
+            Self::Refused(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for OfferRefusal {}
+
+fn refused(m: impl Into<String>) -> OfferRefusal {
+    OfferRefusal::Refused(m.into())
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
+}
+
+/// The registry a buyer reads: program and cluster genesis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Registry {
+    pub program: Address,
+    pub genesis: [u8; 32],
+}
+
+impl Registry {
+    /// The `solana` section of a network description (`program`, `genesis`, base58).
+    pub fn from_description(solana: &Value) -> Result<Self, String> {
+        let addr = |k: &str| -> Result<Address, String> {
+            solana[k].as_str().ok_or(format!("solana.{k} missing"))?.parse().map_err(|_| format!("solana.{k} is not base58"))
+        };
+        Ok(Self { program: addr("program")?, genesis: addr("genesis")?.to_bytes() })
+    }
+
+    /// Account data at `address` if the registry program owns it, else empty (which no registry
+    /// record decodes from).
+    fn read(&self, chain: &dyn ChainClient, address: &Address) -> Result<Vec<u8>, OfferRefusal> {
+        let owner = chain.get_account_owner(address).map_err(|e| refused(format!("registry read: {e}")))?;
+        if owner != Some(self.program) {
+            return Ok(Vec::new());
+        }
+        Ok(chain
+            .get_account_data(address)
+            .map_err(|e| refused(format!("registry read: {e}")))?
+            .unwrap_or_default())
+    }
+
+    /// The operator's endpoint record, if it has a well-formed one.
+    pub fn endpoint(&self, chain: &dyn ChainClient, operator: &Address) -> Result<Option<OperatorEndpoint>, OfferRefusal> {
+        Ok(OperatorEndpoint::unpack(&self.read(chain, &operator_endpoint_pda(&self.program, operator).0)?))
+    }
+
+    /// Accept a worker report at `now_unix_s` if it carries an offer the registry agrees with:
+    /// signed by the operator's registered `ML-DSA-44` key, from an operator with a verified
+    /// identity and an active bond of at least the program's `min_operator_bond`, for a
+    /// registered model, naming only endpoints the operator's record lists.
+    pub fn accept_report(&self, chain: &dyn ChainClient, raw: &[u8], now_unix_s: u64) -> Result<SignedServiceOffer, OfferRefusal> {
+        if raw.len() > MAX_REPORT {
+            return Err(refused("oversized worker report"));
+        }
+        let report: Value = serde_json::from_slice(raw).map_err(|_| refused("worker report is not JSON"))?;
+        if report["available"] != Value::Bool(true) || report["status"] != "ready" {
+            return Err(OfferRefusal::Unavailable);
+        }
+        let wire = report["offer"]
+            .as_str()
+            .and_then(unhex)
+            .ok_or_else(|| refused("ready report without a signed offer"))?;
+        let claimed = SignedServiceOffer::from_bytes(&wire).map_err(|e| refused(format!("offer: {e:?}")))?;
+        let operator = Address::new_from_array(claimed.offer.operator);
+        let min_bond = chain.fetch_config(&self.program).map_err(|e| refused(format!("registry config: {e}")))?.min_operator_bond;
+        SignedServiceOffer::verify_accounts(
+            &wire,
+            self.program.to_bytes(),
+            self.genesis,
+            min_bond,
+            &self.read(chain, &node_id_pda(&self.program, &operator).0)?,
+            &self.read(chain, &operator_bond_pda(&self.program, &operator).0)?,
+            &self.read(chain, &model_pda(&self.program, claimed.offer.model_id).0)?,
+            &self.read(chain, &operator_endpoint_pda(&self.program, &operator).0)?,
+            now_unix_s,
+        )
+        .map_err(|e| refused(format!("offer refused by the registry: {e:?}")))
+    }
+
+    /// Walk the registry roster, largest bond first, and return the first offer `fetch` brings
+    /// back (given each operator's offer URL) that the registry accepts and `wanted` takes.
+    /// `Unavailable` if every listed operator reported itself unavailable.
+    pub fn discover(
+        &self,
+        chain: &dyn ChainClient,
+        fetch: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
+        wanted: &dyn Fn(&ServiceOffer) -> bool,
+        now_unix_s: u64,
+    ) -> Result<SignedServiceOffer, OfferRefusal> {
+        let min_bond = chain.fetch_config(&self.program).map_err(|e| refused(format!("registry config: {e}")))?.min_operator_bond;
+        let mut roster = registered_operators(chain, &self.program, min_bond).map_err(|e| refused(format!("registry roster: {e}")))?;
+        roster.sort_by(|a, b| b.bonded_amount.cmp(&a.bonded_amount).then(a.operator.cmp(&b.operator)));
+        let mut reasons = Vec::new();
+        for op in roster {
+            let operator = Address::new_from_array(op.operator);
+            let Some(record) = self.endpoint(chain, &operator)? else { continue };
+            let Some(url) = record.first(kind::OFFER).and_then(|u| std::str::from_utf8(u).ok()) else { continue };
+            let raw = match fetch(url) {
+                Ok(raw) => raw,
+                Err(e) => {
+                    reasons.push(format!("{operator}: {e}"));
+                    continue;
+                }
+            };
+            match self.accept_report(chain, &raw, now_unix_s) {
+                Ok(signed) if signed.offer.operator == op.operator && wanted(&signed.offer) => return Ok(signed),
+                Ok(_) => reasons.push(format!("{operator}: terms not wanted")),
+                Err(OfferRefusal::Unavailable) => {}
+                Err(e) => reasons.push(format!("{operator}: {e}")),
+            }
+        }
+        if reasons.is_empty() {
+            Err(OfferRefusal::Unavailable)
+        } else {
+            Err(refused(reasons.join("; ")))
+        }
+    }
+}

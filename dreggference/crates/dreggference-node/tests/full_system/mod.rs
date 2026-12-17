@@ -12,6 +12,8 @@
 mod blind_onion;
 pub mod cluster;
 mod court_defense;
+mod enrolment;
 pub mod dpw_hello;
 mod pool_atomic;
+mod registry;
 pub mod rpc_bridge;

@@ -43,7 +43,7 @@ dark-pouw = { workspace = true }
 dregg-id = { path = "../../../identity/crates/dregg-id" }
 dregg-onion = { workspace = true }
 dreggference-sdk = { path = "../dreggference-sdk" }
-dreggference-wire = { path = "../dreggference-wire", features = ["std"] }
+dreggference-wire = { path = "../dreggference-wire", features = ["std", "pq-sign"] }
 dsig-binfield = { workspace = true }
 dsig-dark-coord = { workspace = true }
 dsig-field = { workspace = true, features = ["std"] }
