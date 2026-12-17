@@ -25,10 +25,10 @@ computed the root from. This module defines, as functions that compute:
 * `ExtractedFalse r log root claims`: every word close to the extracted word is false on some
   claim, the event a Fiat–Shamir statement for the opening bounds.
 
-Nothing here is checked against the Rust yet: no known-answer test runs `codeword0` against
-`pcs::commit`, and the lemma that shows `extract0` is the intended definition (on the log of the
-calls that build a word's tree, with no two calls of equal output capacity or digest, it returns
-that word's codeword) is not proved.
+`OpeningCodewordKat` checks `codeword0` against the codewords `pcs::commit` writes, and
+`OpeningExtractHonest.extract0_treeRoot` shows `extract0` is the intended definition: on a log that
+holds the calls building a word's tree, with no two calls of equal output capacity or first 48
+output bytes, it returns that word.
 -/
 
 namespace Dsig.Spine.OpeningExtract
