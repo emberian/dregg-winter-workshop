@@ -8,6 +8,10 @@
 //! `Dsig.Verifier.WiringCEval` proves the compiled `muOf`, target and weight equal to
 //! `Dsig.Verifier.WiringSpec`'s for words that satisfy `WordsOk` and decode to a wiring with `ok`
 //! (`Wiring::check_evaluable` and `validate_bounds` check those in Rust).
+//! `Dsig.Verifier.WiringCRun.receive_model` says what the receiver's verdict means (the target
+//! check and every block's last claim equal to its value times `W~` at `r ‖ ρ_B ‖ bits(sel_B)`),
+//! and `Dsig.Verifier.WiringCRunSound.receive_sound` bounds, over the challenges it draws, the
+//! runs that accept with every returned claim true of a table the wiring fails on.
 //!
 //! What binds the words to the transcript today: the receiver absorbs
 //! `Wiring::bind_explicit`'s byte string of the nine lists (the flat lists' bytes for a flat
