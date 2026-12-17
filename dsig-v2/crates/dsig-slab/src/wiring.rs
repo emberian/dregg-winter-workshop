@@ -36,7 +36,6 @@ use dsig_binfield::ext::{dot, pair_products_c02};
 use dsig_binfield::poly::{eq_at_index, eq_eval, eq_table, fold};
 use dsig_binfield::wire::{COUNT_BYTES, Reader, Writer};
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript};
-use dsig_field::par;
 use dsig_field::rng::XofRng;
 
 use crate::hidden::{Algebra, Coprocessor, HiddenShape, Plain, PublicHeader, Tx, verify_quad_rounds};
@@ -1054,8 +1053,6 @@ impl Wiring {
             }
         }
         let eq: [BinExt; 64] = eq_table(&point).try_into().unwrap();
-        let map = dsig_binfield::poly::WordBitMap::new(&eq);
-        let m = par::map_range(words.len(), 1024, |j| map.eval(words[j]));
         // Re-emit the public weights, specializing directly into one field
         // element per word. Equal positions add, including cancellations.
         // A run's bit weights meet `eq` once per shape: `e sum_b weights[b] eq[o + b]`.
@@ -1090,7 +1087,8 @@ impl Wiring {
         }
         let mut bound = Bound { off, eq: &eq, w: vec![BinExt::ZERO; words.len()], folds: Vec::new() };
         self.for_each_weight_split(ch, &mut bound);
-        Self::finish_block(bound.w, m, rounds, point, tx)
+        let value = crate::quad::prove_c02_rounds_on_words(bound.w, words, &eq, LABEL_ROUND, tx, &mut rounds, &mut point);
+        (rounds, point, value)
     }
 
     fn block_sumcheck_in(
@@ -1121,21 +1119,12 @@ impl Wiring {
     }
 
     fn finish_block(
-        mut w: Vec<BinExt>, mut m: Vec<BinExt>, mut rounds: Vec<[BinExt; 2]>, mut point: Vec<BinExt>, tx: &mut Tx<'_>,
+        w: Vec<BinExt>, m: Vec<BinExt>, mut rounds: Vec<[BinExt; 2]>, mut point: Vec<BinExt>, tx: &mut Tx<'_>,
     ) -> (Vec<[BinExt; 2]>, Vec<BinExt>, BinExt) {
-        while w.len() > 1 {
-            let [c0, c2] = if w.len() >= 1 << 12 {
-                dsig_field::sumcheck::quadratic_message(&w, &m)
-            } else {
-                pair_products_c02(&w, &m)
-            };
-            rounds.push(tx.send_pair(LABEL_ROUND, [c0, c2]));
-            let r = tx.draw_challenge();
-            point.push(r);
-            w = fold(&w, r);
-            m = fold(&m, r);
-        }
-        (rounds, point, m[0])
+        let (sent, bound, value) = crate::quad::prove_c02_rounds(w, m, LABEL_ROUND, tx);
+        rounds.extend(sent);
+        point.extend(bound);
+        (rounds, point, value)
     }
 }
 
@@ -1703,29 +1692,7 @@ impl CoProver for WordWiring {
         }
         let eq_lo_scale = cur_eq_b[0];
 
-        // Materialize `m_word[w] = mle_u64(table.words[w], point[..6])` via 8-byte LUT and scale `w_word`.
-        let eq6 = eq_table(&point[..6]);
-        let mut lut = [[BinExt::ZERO; 256]; 8];
-        for b in 0..8 {
-            for m in 1usize..256 {
-                let lsb = m.trailing_zeros() as usize;
-                lut[b][m] = lut[b][m & (m - 1)] ^ eq6[8 * b + lsb];
-            }
-        }
-        let mut m_word = vec![BinExt::ZERO; num_words];
-        dsig_field::par::for_each_chunk_mut(&mut m_word, 1 << 11, |off, chunk| {
-            for (i, slot) in chunk.iter_mut().enumerate() {
-                let w = table.words[off + i];
-                if w != 0 {
-                    let bytes = w.to_le_bytes();
-                    let mut acc = lut[0][bytes[0] as usize];
-                    for b in 1..8 {
-                        acc ^= lut[b][bytes[b] as usize];
-                    }
-                    *slot = acc;
-                }
-            }
-        });
+        let eq6: [BinExt; 64] = eq_table(&point[..6]).try_into().unwrap();
         for ww in &mut w_word {
             if *ww != BinExt::ZERO {
                 *ww *= eq_lo_scale;
@@ -1733,21 +1700,14 @@ impl CoProver for WordWiring {
         }
 
         // Rounds 6..n: word-index sumcheck at 1/64 table size.
-        for _ in 6..n {
-            let [c0, c2] = if w_word.len() >= 1 << 12 {
-                dsig_field::sumcheck::quadratic_message(&w_word, &m_word)
-            } else {
-                pair_products_c02(&w_word, &m_word)
-            };
+        let (_, value) = crate::quad::c02_rounds_on_words(w_word, &table.words[..num_words], &eq6, |[c0, c2]| {
             t.absorb_ext(LABEL_WORD_WIRING_ROUND, &[c0, c2]);
             let r = t.challenge_ext();
             claim = c0 ^ (r * ((claim ^ c2) ^ (r * c2)));
             rounds.push([c0, c2]);
             point.push(r);
-            w_word = fold(&w_word, r);
-            m_word = fold(&m_word, r);
-        }
-        let value = m_word[0];
+            r
+        });
         t.absorb_ext(LABEL_WORD_WIRING_VALUE, &[value]);
         Ok((WordWiringProof { rounds, value }, vec![(point, value)]))
     }
@@ -2131,7 +2091,7 @@ mod compact_wiring_tests {
             w.strided_copies.len(),
             w.strided_zeros.len(),
             w.fixed_word_slices.len(),
-            par::threads(),
+            dsig_field::par::threads(),
         );
         let mut t = BinTranscript::new(b"bank-step-wiring");
         let (r, mut arena) = w.challenges_in(layout, &mut PublicHeader::new(&mut t), None).unwrap();

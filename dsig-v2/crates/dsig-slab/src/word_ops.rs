@@ -3960,7 +3960,7 @@ fn prove_word_inner_factored(
 
     phase.lap("word inner: word tables");
     // Step 4: Run the remaining `wv` word rounds on `w_word, m_word`.
-    let (word_rounds, word_point, seg_val) = prove_quad_inner(w_word, m_word, label, tx);
+    let (word_rounds, word_point, seg_val) = crate::quad::prove_c02_rounds(w_word, m_word, label, tx);
     phase.lap("word inner: word rounds");
     rounds.extend(word_rounds);
     point.extend(word_point);
@@ -4188,30 +4188,6 @@ fn on_regions<T: Send>(regions: &mut [T], len: impl Fn(&T) -> usize, f: impl Fn(
         }
     }
     par::for_each_chunk_mut(&mut small, 1, |_, chunk| chunk.iter_mut().for_each(|region| f(region)));
-}
-
-/// Degree-2 sumcheck of `sum_x w(x) * m(x)` sending `[c0, c2]` per round
-/// ([`hidden::verify_quad_rounds`]). Returns the rounds as sent, the point and `m` there.
-fn prove_quad_inner(
-    mut w: Vec<BinExt>,
-    mut m: Vec<BinExt>,
-    label: &[u8],
-    tx: &mut Tx<'_>,
-) -> (Vec<[BinExt; 2]>, Vec<BinExt>, BinExt) {
-    assert_eq!(w.len(), m.len());
-    assert!(w.len().is_power_of_two());
-    let vars = w.len().trailing_zeros() as usize;
-    let mut rounds = Vec::with_capacity(vars);
-    let mut point = Vec::with_capacity(vars);
-    for _ in 0..vars {
-        dsig_field::traffic::pass::<BinExt>(w.len(), 2, 0);
-        rounds.push(tx.send_pair(label, pair_products_c02(&w, &m)));
-        let r = tx.draw_challenge();
-        point.push(r);
-        w = fold(&w, r);
-        m = fold(&m, r);
-    }
-    (rounds, point, m[0])
 }
 
 /// Field elements a region sends after its finals: two a round of the inner sum-check over the

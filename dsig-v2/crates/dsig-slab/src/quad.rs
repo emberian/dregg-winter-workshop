@@ -1,0 +1,138 @@
+//! The rounds of the degree-2 sum-check of `sum_x w(x) m(x)` over dense tables, one
+//! implementation for every prover that ends in one: the low variable is bound first, and each
+//! round's message is `[c0, c2] = [sum_j w_{2j} m_{2j}, sum_j (w_{2j} + w_{2j+1}) (m_{2j} + m_{2j+1})]`.
+//!
+//! With the `vulkan` feature, inside a [`crate::gpu`] scope (or under the automatic policy for
+//! tables of at least `AUTO_GPU_MIN_ROWS` words) the tables are uploaded once and every round runs
+//! on the device, which returns the same messages; the folded tables stay in VRAM until the last
+//! `1,024` entries.
+
+use dsig_binfield::BinExt;
+use dsig_binfield::ext::pair_products_c02;
+use dsig_binfield::poly::{WordBitMap, fold};
+
+use crate::hidden::Tx;
+
+/// Tables from this length split a round's products across the pool.
+const PAR_MIN: usize = 1 << 12;
+
+/// The message of one round on the CPU.
+fn message(w: &[BinExt], m: &[BinExt]) -> [BinExt; 2] {
+    if w.len() >= PAR_MIN {
+        dsig_field::sumcheck::quadratic_message(w, m)
+    } else {
+        dsig_field::traffic::pass::<BinExt>(w.len(), 2, 0);
+        pair_products_c02(w, m)
+    }
+}
+
+/// Every round of the sum-check of `sum_x w(x) m(x)`: `round` receives each message, sends it
+/// and returns the challenge the round's variable is bound to. Returns `(w, m)` at the point.
+/// `w` and `m` have one equal power-of-two length.
+pub fn c02_rounds(w: Vec<BinExt>, m: Vec<BinExt>, mut round: impl FnMut([BinExt; 2]) -> BinExt) -> (BinExt, BinExt) {
+    assert_eq!(w.len(), m.len());
+    assert!(w.len().is_power_of_two());
+    let vars = w.len().trailing_zeros() as usize;
+    #[cfg(feature = "vulkan")]
+    let (w, m, vars) = match gpu_rounds(w, m, vars, &mut round) {
+        Ok(at_point) => return at_point,
+        Err(rest) => rest,
+    };
+    cpu_rounds(w, m, vars, &mut round)
+}
+
+/// The rounds on the device when a GPU backend applies; otherwise, or after an automatic
+/// session's error, the tables folded at the challenges already bound and the rounds left.
+#[cfg(feature = "vulkan")]
+fn gpu_rounds(
+    mut w: Vec<BinExt>,
+    mut m: Vec<BinExt>,
+    vars: usize,
+    round: &mut impl FnMut([BinExt; 2]) -> BinExt,
+) -> Result<(BinExt, BinExt), (Vec<BinExt>, Vec<BinExt>, usize)> {
+    let Some((mut session, auto)) = crate::gpu::maybe_start_dense_gpu(&w, &m) else {
+        return Err((w, m, vars));
+    };
+    let mut bound = Vec::with_capacity(vars);
+    let mut resume = None;
+    for i in 0..vars {
+        let msg = match session.round_pair_products() {
+            Ok([c0, _, c2]) => [c0, c2],
+            Err(e) => {
+                assert!(auto, "Vulkan dense sum-check round failed inside a GPU scope: {e}");
+                resume = Some(i);
+                break;
+            }
+        };
+        let r = round(msg);
+        bound.push(r);
+        if let Err(e) = session.bind_checked(r) {
+            assert!(auto, "Vulkan dense sum-check bind failed inside a GPU scope: {e}");
+            resume = Some(i + 1);
+            break;
+        }
+    }
+    crate::gpu::record_dense_session_stats(session.stats());
+    let Some(start) = resume else {
+        return Ok(session.final_wm().expect("every variable bound"));
+    };
+    crate::gpu::record_cpu_fallback();
+    for &r in &bound {
+        w = fold(&w, r);
+        m = fold(&m, r);
+    }
+    Err((w, m, vars - start))
+}
+
+/// [`c02_rounds`] sending each message on `tx` under `label` and drawing its challenge there
+/// ([`crate::hidden::verify_quad_rounds`]): the rounds as sent, the point and `m` there.
+pub fn prove_c02_rounds(w: Vec<BinExt>, m: Vec<BinExt>, label: &[u8], tx: &mut Tx<'_>) -> (Vec<[BinExt; 2]>, Vec<BinExt>, BinExt) {
+    let vars = w.len().trailing_zeros() as usize;
+    let mut rounds = Vec::with_capacity(vars);
+    let mut point = Vec::with_capacity(vars);
+    let (_, value) = c02_rounds(w, m, |msg| {
+        rounds.push(tx.send_pair(label, msg));
+        let r = tx.draw_challenge();
+        point.push(r);
+        r
+    });
+    (rounds, point, value)
+}
+
+/// [`c02_rounds`] with `m` the table's 64-bit words at a bound point of their bit variables:
+/// `m[i] = sum_b bit_b(words[i]) eq6[b]`.
+pub fn c02_rounds_on_words(w: Vec<BinExt>, words: &[u64], eq6: &[BinExt; 64], round: impl FnMut([BinExt; 2]) -> BinExt) -> (BinExt, BinExt) {
+    assert_eq!(w.len(), words.len());
+    let map = WordBitMap::new(eq6);
+    let m = dsig_field::par::map_range(words.len(), 1024, |i| map.eval(words[i]));
+    c02_rounds(w, m, round)
+}
+
+/// [`c02_rounds_on_words`] sending each message on `tx` under `label`, appending the rounds as
+/// sent and the challenges to `rounds` and `point`; returns `m` at the point.
+pub fn prove_c02_rounds_on_words(
+    w: Vec<BinExt>,
+    words: &[u64],
+    eq6: &[BinExt; 64],
+    label: &[u8],
+    tx: &mut Tx<'_>,
+    rounds: &mut Vec<[BinExt; 2]>,
+    point: &mut Vec<BinExt>,
+) -> BinExt {
+    c02_rounds_on_words(w, words, eq6, |msg| {
+        rounds.push(tx.send_pair(label, msg));
+        let r = tx.draw_challenge();
+        point.push(r);
+        r
+    })
+    .1
+}
+
+fn cpu_rounds(mut w: Vec<BinExt>, mut m: Vec<BinExt>, rounds: usize, round: &mut impl FnMut([BinExt; 2]) -> BinExt) -> (BinExt, BinExt) {
+    for _ in 0..rounds {
+        let r = round(message(&w, &m));
+        w = fold(&w, r);
+        m = fold(&m, r);
+    }
+    (w[0], m[0])
+}

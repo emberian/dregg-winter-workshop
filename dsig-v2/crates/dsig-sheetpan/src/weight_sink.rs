@@ -2,8 +2,7 @@
 //! Projection happens before field expansion; proof and verifier stay unchanged.
 use dsig_binfield::{
     BinExt,
-    ext::pair_products_c02,
-    poly::{WordBitMap, eq_eval, eq_table, fold, transpose64},
+    poly::{WordBitMap, eq_eval, eq_table, transpose64},
 };
 use dsig_field::par;
 use dsig_slab::hidden::Tx;
@@ -371,28 +370,16 @@ impl WeightSink for Bound<'_> {
 /// The remaining inner rounds after [`Cross::rounds`], sent through `tx`; the messages as sent,
 /// the point and the table's value there.
 pub(crate) fn finish(
-    mut w: Vec<BinExt>,
+    w: Vec<BinExt>,
     words: &[u64],
     label: &[u8],
     tx: &mut Tx<'_>,
     mut rounds: Vec<[BinExt; 2]>,
     mut point: Vec<BinExt>,
 ) -> (Vec<[BinExt; 2]>, Vec<BinExt>, BinExt) {
-    let map = WordBitMap::new(&eq_table(&point).try_into().unwrap());
-    let mut m = par::map_range(words.len(), 1024, |i| map.eval(words[i]));
-    while w.len() > 1 {
-        let msg = if w.len() >= 4096 {
-            dsig_field::sumcheck::quadratic_message(&w, &m)
-        } else {
-            pair_products_c02(&w, &m)
-        };
-        rounds.push(tx.send_pair(label, msg));
-        let r = tx.draw_challenge();
-        point.push(r);
-        w = fold(&w, r);
-        m = fold(&m, r);
-    }
-    (rounds, point, m[0])
+    let eq6: [BinExt; 64] = eq_table(&point).try_into().unwrap();
+    let value = dsig_slab::quad::prove_c02_rounds_on_words(w, words, &eq6, label, tx, &mut rounds, &mut point);
+    (rounds, point, value)
 }
 
 #[cfg(test)]
