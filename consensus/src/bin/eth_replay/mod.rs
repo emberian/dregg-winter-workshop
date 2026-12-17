@@ -3,11 +3,10 @@
 //! historical mainnet checkpoint and transaction question.
 //! Trust requires a fresh independent checkpoint, Ethereum sync-committee/PoP
 //! assumptions and data availability; this historical replay establishes no live freshness.
+mod bls;
+mod lean;
 mod rlp;
-use blst::{
-    min_pk::{AggregatePublicKey, PublicKey, Signature},
-    BLST_ERROR,
-};
+use blst::min_pk::PublicKey;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sha3::Keccak256;
@@ -16,7 +15,6 @@ type Word = [u8; 32];
 const ANCHOR: u64 = 15867904;
 const OBSERVED: u64 = 15879380;
 const PERIOD: u64 = 8192;
-const FULU_START: u64 = 411_392 * 32;
 pub const UPDATE_LIMIT: usize = 192 * 1024;
 const CHECKPOINT: &str = "173df03aed0a96410ca4008cfd5b571d7ec951c0fe5ebbf6bd1fc63f8e0b4e44";
 const GENESIS: &str = "4b363db94e286120d76eb905340fdd4e54bfe9f06bf33ff6cf5ad27f511bfe95";
@@ -225,43 +223,38 @@ fn advance<'a>(
     w: &'a Value,
     previous: u64,
     keys: &[PublicKey],
-    period: u64,
-    handoff: bool,
+    stage: u8,
     pin: Anchor,
 ) -> Check<Advance<'a>> {
-    let d = fulu(w)?;
+    let fork_check = require(w["version"] == "fulu", "fork");
+    let d = &w["data"];
     let a = &d["attested_header"];
     let f = &d["finalized_header"];
     let sig = number(&d["signature_slot"])?;
     let att = number(&a["beacon"]["slot"])?;
     let fin = number(&f["beacon"]["slot"])?;
-    require(
-        pin.observed >= sig && sig > att && att >= fin && fin > previous,
-        "slots",
-    )?;
-    require(
-        sig / PERIOD == period && att / PERIOD == period && fin / PERIOD == period,
-        "period",
-    )?;
-    branch(
-        header(f)?,
-        &d["finality_branch"],
-        169,
-        word(&a["beacon"]["state_root"])?,
-    )?;
-    let next = if handoff {
-        Some(committee(
+    let finalized_check = (|| {
+        branch(
+            header(f)?,
+            &d["finality_branch"],
+            169,
+            word(&a["beacon"]["state_root"])?,
+        )
+    })();
+    let next = if stage == 1 {
+        committee(
             d,
             word(&a["beacon"]["state_root"])?,
             "next_sync_committee",
             87,
-        )?)
+        )
+        .map(Some)
     } else {
         require(
             d.get("next_sync_committee").is_none() && d.get("next_sync_committee_branch").is_none(),
             "finality projection",
-        )?;
-        None
+        )
+        .map(|()| None)
     };
     let bits = bytes(&d["sync_aggregate"]["sync_committee_bits"], 64)?;
     let participating: Vec<_> = keys
@@ -270,36 +263,38 @@ fn advance<'a>(
         .filter(|(i, _)| bits[i / 8] & (1 << (i % 8)) != 0)
         .map(|(_, k)| k)
         .collect();
-    require(3 * participating.len() >= 2 * 512, "quorum")?;
-    require(FULU_START < sig && sig <= pin.observed, "domain fork")?;
     let fork = pair(padded(&[6, 0, 0, 0]), pin.genesis);
     let mut domain = [0; 32];
     domain[0] = 7;
     domain[4..].copy_from_slice(&fork[..28]);
-    let msg = pair(header(a)?, domain);
-    let signature = Signature::from_bytes(&bytes(
-        &d["sync_aggregate"]["sync_committee_signature"],
-        96,
-    )?)
-    .map_err(|_| "aggregate")?;
-    let aggregate = AggregatePublicKey::aggregate(&participating, true)
-        .map_err(|_| "aggregate")?
-        .to_public_key();
-    require(
-        signature.verify(
-            true,
-            &msg,
-            b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_",
-            &[],
-            &aggregate,
-            true,
-        ) == BLST_ERROR::BLST_SUCCESS,
-        "aggregate",
+    let attested_check = header(a);
+    let aggregate_check = (|| {
+        let msg = pair(*attested_check.as_ref().map_err(|e| *e)?, domain);
+        let signature = bytes(&d["sync_aggregate"]["sync_committee_signature"], 96)?;
+        bls::verify(&participating, &msg, &signature)
+    })();
+    lean::authorize(
+        pin,
+        lean::Observation {
+            previous,
+            stage,
+            signature: sig,
+            attested: att,
+            finalized: fin,
+            participants: participating.len() as u64,
+        },
+        [
+            fork_check,
+            finalized_check,
+            attested_check.map(|_| ()),
+            aggregate_check,
+            next.as_ref().map(|_| ()).map_err(|e| *e),
+        ],
     )?;
     Ok(Advance {
         slot: fin,
         execution: &f["execution"],
-        next,
+        next: next?,
         participants: participating.len(),
     })
 }
@@ -313,26 +308,20 @@ pub struct Finalized {
 }
 
 fn checked<'a>(pin: Anchor, d: &'a Value) -> Check<(Option<Advance<'a>>, Advance<'a>)> {
-    require(
-        pin.observed > pin.slot && pin.observed - pin.slot <= 2 * PERIOD,
-        "trust interval",
-    )?;
     let keys = bootstrap(&d["bootstrap"], pin)?;
-    let period = pin.slot / PERIOD;
     let first = d
         .get("update")
-        .map(|w| advance(w, pin.slot, &keys, period, true, pin))
+        .map(|w| advance(w, pin.slot, &keys, 1, pin))
         .transpose()?;
     let last = match &first {
         Some(first) => advance(
             &d["finality"],
             first.slot,
             first.next.as_ref().ok_or("handoff")?,
-            period + 1,
-            false,
+            2,
             pin,
         )?,
-        None => advance(&d["finality"], pin.slot, &keys, period, false, pin)?,
+        None => advance(&d["finality"], pin.slot, &keys, 0, pin)?,
     };
     Ok((first, last))
 }
@@ -455,17 +444,10 @@ fn controls(d: &Value) -> Check<()> {
     }
     let pin = historical_mainnet();
     let keys = bootstrap(&d["bootstrap"], pin)?;
-    let first = advance(&d["update"], ANCHOR, &keys, ANCHOR / PERIOD, true, pin)?;
+    let first = advance(&d["update"], ANCHOR, &keys, 1, pin)?;
     require(
         matches!(
-            advance(
-                &d["finality"],
-                first.slot,
-                &keys,
-                ANCHOR / PERIOD + 1,
-                false,
-                pin
-            ),
+            advance(&d["finality"], first.slot, &keys, 2, pin),
             Err("aggregate")
         ),
         "old committee control",
@@ -488,8 +470,11 @@ fn controls(d: &Value) -> Check<()> {
 }
 pub fn run() -> Result<(), String> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args == ["--bls"] {
+        return bls::stdin();
+    }
     if args.iter().any(|a| a != "--controls") {
-        return Err("usage: eth-replay [--controls]".into());
+        return Err("usage: eth-replay [--controls | --bls]".into());
     }
     let d: Value = serde_json::from_str(include_str!("../../../research/eth/mainnet.json"))
         .map_err(|e| e.to_string())?;
