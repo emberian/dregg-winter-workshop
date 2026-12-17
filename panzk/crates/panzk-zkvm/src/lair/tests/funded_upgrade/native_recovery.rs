@@ -22,6 +22,29 @@ fn genesis_slot() -> [u8; 32] {
     sha256(&binding(&home, &bounty))
 }
 
+// The optional Powercall replay gets the three committed host images
+// after a successful audit. Only the portal selects their order. The
+// example independently opens each image under its SHA-256 pin.
+fn replay_powercall(root: &Path, p: &AnchorPortalHost, mut slot: [u8; 32]) {
+    let Some(binary) = std::env::var_os("DWW_POWERCALL_EVIDENCE") else {
+        return;
+    };
+    let store = root.join("store");
+    let evidence = root.join("evidence");
+    fs::create_dir(&evidence).unwrap();
+    let mut replay = Command::new(binary);
+    replay.arg(&evidence).env_remove("DWW_FUNDED_UPGRADE");
+    for _ in 0..3 {
+        slot = archive::head(p, &store, slot).unwrap().unwrap();
+        let body = archive::read(&store, slot).unwrap();
+        let pin: String = sha256(&body).iter().map(|b| format!("{b:02x}")).collect();
+        fs::write(evidence.join(&pin), body).unwrap();
+        replay.arg(pin);
+    }
+    assert!(replay.status().unwrap().success());
+    eprintln!("Replayed three portal-selected images through Powercall");
+}
+
 fn step(root: &Path) {
     let store = root.join("store");
     let p = portal();
@@ -136,5 +159,6 @@ fn paid_restart() {
         // Retire only this test's staging directory before the next process.
         fs::remove_dir_all(root.join(format!("worker-{stage}"))).unwrap();
     }
+    replay_powercall(&root, &p, first);
     fs::remove_dir_all(&root).unwrap();
 }

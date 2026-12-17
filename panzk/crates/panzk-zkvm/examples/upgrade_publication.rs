@@ -19,6 +19,7 @@ use std::{
     fs,
     io::{Read, Write},
     path::Path,
+    process::Command,
 };
 use upgrade_policy::{Requirement, UpgradePolicy, bundle};
 
@@ -80,7 +81,7 @@ fn publish(certs: &Path, store: &Path, pin: &Path) -> Result<()> {
     put(pin, &digest)
 }
 
-fn admit(store: &Path, pin: &Path, route: &str, out: &Path) -> Result<()> {
+fn release_ids(store: &Path, pin: &Path) -> Result<[[u8; 32]; 3]> {
     let release = read(&store.join("release"), BODY + MLDSA44_SIG_LEN)?;
     if release.len() != BODY + MLDSA44_SIG_LEN
         || sha256(&release[..BODY]) != read(pin, 32)?.as_slice()
@@ -97,6 +98,13 @@ fn admit(store: &Path, pin: &Path, route: &str, out: &Path) -> Result<()> {
     ) {
         return Err("publication signature refused".into());
     }
+    Ok(std::array::from_fn(|i| {
+        ids[i * 32..][..32].try_into().unwrap()
+    }))
+}
+
+fn admit(store: &Path, pin: &Path, route: &str, out: &Path) -> Result<()> {
+    let ids = release_ids(store, pin)?;
     let requirement = match route {
         "both" => Requirement::Both,
         "bridge" => Requirement::HolWithBatch,
@@ -104,10 +112,8 @@ fn admit(store: &Path, pin: &Path, route: &str, out: &Path) -> Result<()> {
         _ => return Err("expected lean, both or bridge".into()),
     };
     let policy = UpgradePolicy::new(requirement);
-    let recover = |i: usize| {
-        let id = ids[i * 32..][..32].try_into().unwrap();
-        da::recover(store, id).map_err(|e| format!("{} unavailable: {e}", ROLES[i]))
-    };
+    let recover =
+        |i: usize| da::recover(store, ids[i]).map_err(|e| format!("{} unavailable: {e}", ROLES[i]));
     let genesis = recover(0)?;
     let lean = (requirement != Requirement::HolWithBatch)
         .then(|| recover(1))
@@ -142,9 +148,138 @@ fn admit(store: &Path, pin: &Path, route: &str, out: &Path) -> Result<()> {
     Ok(())
 }
 
+// Run the publisher and each decision in separate processes. The test
+// driver only moves public fixture files and injects controlled failures.
+fn rehearse(certs: &Path, root: &Path) -> Result<()> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    fs::create_dir(root).map_err(|e| e.to_string())?;
+    let publish_once = |source: &Path, store: &Path, pin: &Path| -> Result<()> {
+        let status = Command::new(&exe)
+            .arg("publish")
+            .arg(source)
+            .arg(store)
+            .arg(pin)
+            .stdin(fs::File::open("/dev/urandom").map_err(|e| e.to_string())?)
+            .status()
+            .map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err("publisher failed".into());
+        }
+        Ok(())
+    };
+    let publisher = root.join("publisher");
+    let pin = root.join("pin");
+    publish_once(certs, &publisher, &pin)?;
+    let ids = release_ids(&publisher, &pin)?
+        .map(|id| id.iter().map(|b| format!("{b:02x}")).collect::<String>());
+    let strict = root.join("strict-store");
+    let bridge = root.join("bridge-store");
+    let release = read(&publisher.join("release"), BODY + MLDSA44_SIG_LEN)?;
+    for (dest, shards, slots) in [
+        (&strict, [0, 2], &[0, 1, 2][..]),
+        (&bridge, [1, 3], &[0, 2][..]),
+    ] {
+        put(&dest.join("release"), &release)?;
+        let mut retained = release.len();
+        for &slot in slots {
+            for dir in [
+                "da".to_owned(),
+                format!("shard-{}", shards[0]),
+                format!("shard-{}", shards[1]),
+            ] {
+                let path = Path::new(&dir).join(&ids[slot]);
+                let bytes = read(&publisher.join(&path), 8 << 20)?;
+                put(&dest.join(path), &bytes)?;
+                retained += bytes.len();
+            }
+        }
+        println!("{} retained {retained} B plus 32 B pin", dest.display());
+    }
+    fs::remove_dir_all(&publisher).map_err(|e| e.to_string())?;
+
+    let decide = |store: &Path, pin: &Path, route: &str, expected: Option<&str>| -> Result<()> {
+        let out = root.join(if expected.is_some() { "refused" } else { route });
+        let result = Command::new(&exe)
+            .arg("admit")
+            .arg(store)
+            .arg(pin)
+            .arg(route)
+            .arg(&out)
+            .output()
+            .map_err(|e| e.to_string())?;
+        let message = String::from_utf8_lossy(&result.stderr);
+        if let Some(reason) = expected {
+            if result.status.code() != Some(1) || !message.contains(reason) || out.exists() {
+                return Err(format!(
+                    "expected refusal {reason}, got {} {message}",
+                    result.status
+                ));
+            }
+            println!("{route} refused {reason}");
+        } else if !result.status.success() {
+            return Err(format!("{route} failed {message}"));
+        }
+        Ok(())
+    };
+    decide(&bridge, &pin, "both", Some("upgrade unavailable"))?;
+    let mut changed = release.clone();
+    *changed.last_mut().unwrap() ^= 1;
+    fs::write(strict.join("release"), changed).map_err(|e| e.to_string())?;
+    decide(&strict, &pin, "both", Some("publication signature refused"))?;
+    fs::write(strict.join("release"), release).map_err(|e| e.to_string())?;
+    let hol = strict.join("shard-2").join(&ids[2]);
+    fs::rename(&hol, root.join("late")).map_err(|e| e.to_string())?;
+    decide(
+        &strict,
+        &pin,
+        "both",
+        Some("DA recovery needs two valid shards"),
+    )?;
+    decide(&strict, &pin, "lean", None)?;
+    fs::rename(root.join("late"), hol).map_err(|e| e.to_string())?;
+    decide(&strict, &pin, "both", None)?;
+    decide(&bridge, &pin, "bridge", None)?;
+    for (route, slot, absent) in [("lean", "upgrade", "hol"), ("bridge", "hol", "upgrade")] {
+        if root.join(route).join(format!("{absent}.cert")).exists() {
+            return Err("unexpected certificate export".into());
+        }
+        let mut bytes = 0;
+        for name in ["genesis", slot] {
+            let file = format!("{name}.cert");
+            let actual = read(&root.join(route).join(&file), 8 << 20)?;
+            if actual != read(&root.join("both").join(file), 8 << 20)? {
+                return Err(format!("{name} changed across receivers"));
+            }
+            bytes += actual.len();
+        }
+        println!("{route} verified {bytes} B");
+    }
+
+    // A real signature over the wrong premise must still fail policy.
+    let wrong = root.join("wrong");
+    for role in ROLES {
+        let source = if role == "hol" { "genesis" } else { role };
+        put(
+            &wrong.join(format!("{role}.cert")),
+            &read(&certs.join(format!("{source}.cert")), 8 << 20)?,
+        )?;
+    }
+    let other = root.join("other");
+    let other_pin = root.join("other-pin");
+    publish_once(&wrong, &other, &other_pin)?;
+    decide(&other, &pin, "bridge", Some("wrong pinned publication"))?;
+    decide(
+        &other,
+        &other_pin,
+        "bridge",
+        Some("receiver refused upgrade evidence"),
+    )
+}
+
 fn main() -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     match args.as_slice() {
+        [cmd, certs, root] if cmd == "rehearse" => rehearse(certs.as_ref(), root.as_ref()),
         [cmd, certs, store, pin] if cmd == "publish" => {
             publish(certs.as_ref(), store.as_ref(), pin.as_ref())
         }
@@ -152,7 +287,7 @@ fn main() -> Result<()> {
             admit(store.as_ref(), pin.as_ref(), route, out.as_ref())
         }
         _ => Err(
-            "publish CERTS STORE PIN < SEED | admit STORE PIN lean|both|bridge FRESH_DIR".into(),
+            "publish CERTS STORE PIN < SEED | admit STORE PIN lean|both|bridge FRESH_DIR | rehearse CERTS FRESH_DIR".into(),
         ),
     }
 }

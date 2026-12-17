@@ -1,6 +1,5 @@
-//! A single-writer local recovery test. The supervisor pins the latest
-//! committed image separately. Only the host, Pool5 ledger and latch are
-//! live in this fixture. No general serialization of vat state is implied.
+//! The portal selects the current image and stage for each worker.
+//! Only the host, Pool5 ledger and latch are live in this fixture.
 use super::*;
 use crate::wire::{MAX_WIRE_BYTES, WireError, WireReader, WireWriter};
 use dsig_realcrypto::sha256::sha256;
@@ -153,14 +152,6 @@ fn restore(
     Ok((home, offer))
 }
 
-#[test]
-#[ignore = "one local phase per fresh process, driven by check-funded-upgrade"]
-fn resume() {
-    let dir = PathBuf::from(std::env::var_os("DWW_FUNDED_UPGRADE").unwrap());
-    let stage = std::env::var("DWW_STAGE").unwrap().parse::<u8>().unwrap();
-    run_phase(dir, stage);
-}
-
 fn run_phase(dir: PathBuf, stage: u8) {
     assert!((1..=5).contains(&stage));
     let (base, keys, signer) = bare(HOST, Requirement::Lean);
@@ -293,7 +284,7 @@ fn run_phase(dir: PathBuf, stage: u8) {
         return;
     }
     let bytes = encode(&home, &genesis, &bounty, stage, offer);
-    // Never ask the supervisor to publish a state the next process cannot load.
+    // Publish only a state the next worker can load.
     let (restored, _) = restore(
         bare(HOST, Requirement::Lean).0,
         &signer,
@@ -306,17 +297,14 @@ fn run_phase(dir: PathBuf, stage: u8) {
     .unwrap();
     assert_eq!(restored.bushel.log_head(), home.bushel.log_head());
     assert_eq!(restored.latch.head(), home.latch.head());
-    // The supervisor can retain one immutable evidence object while the
-    // reservation and method table evolve. It must reconstruct the exact
-    // canonical bytes before the next process checks the independent pin.
+    // Both pre-delivery states include the same single parked reply.
     if stage <= 2 {
         let pending = home.bushel.agent_pending_holes(CLASS, 2).unwrap();
         let mut replies = pending
             .keys()
             .filter_map(|id| home.bushel.agent_parked_reply(CLASS, 2, id));
-        let evidence = replies.next().unwrap().to_wire_bytes().unwrap();
+        assert!(!replies.next().unwrap().to_wire_bytes().unwrap().is_empty());
         assert!(replies.next().is_none());
-        fs::write(dir.join("parked"), evidence).unwrap();
     }
     let mut out = fs::File::create_new(dir.join("output")).unwrap();
     out.write_all(&bytes).unwrap();

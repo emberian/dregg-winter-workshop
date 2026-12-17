@@ -1,254 +1,77 @@
-#!/usr/bin/env python3
-"""Run the three-Lair local rehearsal with independently produced Standard128 certificates."""
-import argparse
-import hashlib
-import os
-import shutil
-from pathlib import Path
-import subprocess
-import tempfile
+#!/bin/sh
+# Run the actual funded Lair tests. The signed publication, current
+# checkpoint, recovery phase and payout decisions are all selected in Rust.
+set -eu
+umask 077
+usage() {
+    echo "usage: $0 TEST_BINARY (--certs DIR | --producer EXE) [--publication EXE] [--restart [--powercall EXE]]" >&2
+    exit 2
+}
+[ "$#" -gt 0 ] || usage
+tests=$1
+shift
+certs='' producer='' publication='' powercall='' restart=no
+while [ "$#" -gt 0 ]; do
+    case $1 in
+        --certs)       [ "$#" -ge 2 ] || usage; certs=$2; shift 2 ;;
+        --producer)    [ "$#" -ge 2 ] || usage; producer=$2; shift 2 ;;
+        --publication) [ "$#" -ge 2 ] || usage; publication=$2; shift 2 ;;
+        --powercall)   [ "$#" -ge 2 ] || usage; powercall=$2; shift 2 ;;
+        --restart)     restart=yes; shift ;;
+        *)             usage ;;
+    esac
+done
+[ -x "$tests" ] || usage
+[ -z "$powercall" ] || { [ "$restart" = yes ] && [ -x "$powercall" ]; } || usage
+export DSIG_THREADS=2 RAYON_NUM_THREADS=2
+unset DWW_NATIVE_UPGRADE_CHILD DWW_POWERCALL_EVIDENCE
+if [ -n "$producer" ]; then
+    [ -z "$certs" ] && [ -x "$producer" ] || usage
+    certs=$(mktemp -d "${TMPDIR:-/tmp}/funded-certs.XXXXXXXX")
+    echo "Certificates in $certs"
+    for role in genesis upgrade hol; do
+        "$producer" "$role" "$certs/$role.cert"
+    done
+fi
+[ -n "$certs" ] && [ -d "$certs" ] || usage
+work=$(mktemp -d "${TMPDIR:-/tmp}/funded-upgrade.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+run_funded_case() {
+    case_name="lair::tests::funded_upgrade::$1"
+    DWW_FUNDED_UPGRADE=$2 "$tests" --ignored --exact "$case_name" --nocapture --test-threads=1 >"$work/log" 2>&1 || {
+        cat "$work/log" >&2
+        exit 1
+    }
+    cat "$work/log"
+    # libtest exits successfully when the filter matches zero tests.
+    grep -q '^test result: ok\. 1 passed;' "$work/log" || {
+        echo "Missing funded test $case_name" >&2
+        exit 1
+    }
+}
 
-
-def commit_file(path, data):
-    # Single writer. A partial temporary file is never a published head.
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(f.name, path)
-    directory = os.open(path.parent, os.O_RDONLY)
-    try:
-        os.fsync(directory)
-    finally:
-        os.close(directory)
-
-
-def pack_image(blobs, data, parked):
-    # Store large immutable evidence once. This representation never enters
-    # the proof or host wire format. The pin covers the expanded bytes.
-    if not parked.exists():
-        return b"F" + data
-    proof = parked.read_bytes()
-    if not proof or data.count(proof) != 1:
-        raise SystemExit("Expected exactly one embedded parked reply")
-    before, after = data.split(proof, 1)
-    key = hashlib.sha256(proof).digest()
-    obj = blobs / (key.hex() + ".proof")
-    if obj.exists():
-        if obj.read_bytes() != proof:
-            raise SystemExit("Parked proof does not match its digest")
-        print(f"Reused {len(proof):,} bytes of parked evidence")
-    else:
-        commit_file(obj, proof)
-    return b"P" + key + len(before).to_bytes(4, "little") + before + after
-
-
-def read_image(blobs, pin):
-    packed = (blobs / pin.hex()).read_bytes()
-    if packed[:1] == b"F":
-        data = packed[1:]
-    elif packed[:1] == b"P" and len(packed) >= 37:
-        key = packed[1:33]
-        at = int.from_bytes(packed[33:37], "little")
-        body = packed[37:]
-        try:
-            proof = (blobs / (key.hex() + ".proof")).read_bytes()
-        except FileNotFoundError:
-            raise SystemExit("Current checkpoint needs the retained parked proof") from None
-        if at > len(body) or hashlib.sha256(proof).digest() != key:
-            raise SystemExit("Invalid parked reply or offset")
-        data = body[:at] + proof + body[at:]
-    else:
-        raise SystemExit("Invalid recovery image")
-    if hashlib.sha256(data).digest() != pin:
-        raise SystemExit("Recovery image differs from the trusted pin")
-    return data
-
-
-def restart(exercise, certs, store, stop):
-    # Local trusted state is the small head, kept separately from the blobs.
-    # Copying or rolling back this entire directory defeats freshness.
-    import fcntl
-    store.mkdir(parents=True, exist_ok=True, mode=0o700)
-    blobs = store / "images"
-    blobs.mkdir(exist_ok=True, mode=0o700)
-    head = store / "head"
-    with (store / "writer.lock").open("ab") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if not head.exists() and any(blobs.iterdir()):
-            raise SystemExit("Missing trusted head. Refusing to infer the current image from storage.")
-        first, pin = 1, None
-        if head.exists():
-            tip = head.read_bytes()
-            if len(tip) != 33 or tip[0] not in range(1, 5):
-                raise SystemExit("Invalid trusted head")
-            first, pin = tip[0] + 1, tip[1:]
-            if stop < first:
-                raise SystemExit("Requested phase already committed")
-        print(f"Single-writer recovery directory {store}", flush=True)
-        # Each invocation receives only the current phase's inputs. Retain
-        # the preceding blob as a stale-image control, never as fallback.
-        phases = ["park", "install and pay", "deliver", "spend", "audit"]
-        previous = None
-        for stage in range(first, stop + 1):
-            print(f"Process {stage} — {phases[stage-1]}", flush=True)
-            with tempfile.TemporaryDirectory(prefix="upgrade-worker-") as tmp:
-                work = Path(tmp)
-                if pin is not None:
-                    (work / "pin").write_bytes(pin)
-                    current = read_image(blobs, pin)
-                    (work / "input").write_bytes(current)
-                    if previous is not None:
-                        (work / "stale").write_bytes(previous)
-                    previous = current
-                if stage <= 2 and certs is None:
-                    raise SystemExit("The first two stages require --certs or --producer")
-                if stage == 1:
-                    shutil.copyfile(certs / "genesis.cert", work / "genesis.cert")
-                if stage <= 2:
-                    shutil.copyfile(certs / "upgrade.cert", work / "upgrade.cert")
-                exercise("restart::resume", work, DWW_STAGE=str(stage))
-                if stage == 5:
-                    continue
-                data = (work / "output").read_bytes()
-                digest = hashlib.sha256(data).digest()
-                packed = pack_image(blobs, data, work / "parked")
-                commit_file(blobs / digest.hex(), packed)
-                if read_image(blobs, digest) != data:
-                    raise SystemExit("Incomplete recovery image")
-                commit_file(head, bytes([stage]) + digest)
-                pin = digest
-                print(f"Published {len(packed):,} byte image", flush=True)
-
-
-def retained(exercise, binary, certs, env):
-    """Keep complementary shard pairs, then decide after publication has stopped."""
-    def publish(source, store, pin):
-        run = subprocess.run([binary, "publish", source, store, pin], env=env,
-                             input=os.urandom(32), stdout=subprocess.PIPE, check=True)
-        return dict(line.split() for line in run.stdout.decode().splitlines())
-
-    with tempfile.TemporaryDirectory(prefix="upgrade-receivers-") as tmp:
-        root = Path(tmp)
-        strict, bridge, pin = root / "strict", root / "bridge", root / "pin"
-        with tempfile.TemporaryDirectory(prefix="upgrade-publisher-") as publisher:
-            store = Path(publisher)
-            ids = publish(certs, store, pin)
-            for dest, shards in ((strict, (0, 2)), (bridge, (1, 3))):
-                dest.mkdir()
-                shutil.copyfile(store / "release", dest / "release")
-                for role, name in ids.items():
-                    if dest == bridge and role == "upgrade":
-                        continue
-                    for part in ("da", *(f"shard-{i}" for i in shards)):
-                        (dest / part).mkdir(exist_ok=True)
-                        shutil.copyfile(store / part / name, dest / part / name)
-                size = sum(p.stat().st_size for p in dest.rglob("*") if p.is_file())
-                print(f"{dest.name} retained {size:,} B plus {pin.stat().st_size} B pin")
-
-        def admit(store, route, output, expected=None, head=pin):
-            run = subprocess.run([binary, "admit", store, head, route, output],
-                                 env=env, capture_output=True, text=True)
-            if expected is None:
-                if run.returncode:
-                    raise SystemExit(run.stderr)
-                print(f"{route} verified {sum(p.stat().st_size for p in output.iterdir()):,} B of certificates")
-                return
-            if run.returncode != 1 or expected not in run.stderr or output.exists():
-                raise SystemExit(f"Expected clean refusal for {expected!r}, got {run}")
-            print(f"{route} refused — {expected}")
-
-        refused = root / "refused"
-        admit(bridge, "both", refused, "upgrade unavailable")
-        release = strict / "release"
-        signed = release.read_bytes()
-        release.write_bytes(signed[:-1] + bytes([signed[-1] ^ 1]))
-        admit(strict, "both", refused, "publication signature refused")
-        release.write_bytes(signed)
-        shard = strict / "shard-2" / ids["hol"]
-        shard.rename(root / "late")
-        admit(strict, "both", refused, "DA recovery needs two valid shards")
-        # A's narrower policy needs no HOL input. The other two proofs still work.
-        admit(strict, "lean", root / "lean")
-        (root / "late").rename(shard)
-        admit(strict, "both", root / "both")
-        admit(bridge, "bridge", root / "local")
-        # Compare overlapping exports after reconstruction from disjoint stores.
-        for route, extra in (("lean", "upgrade"), ("local", "hol")):
-            files = {p.name: p.read_bytes() for p in (root / route).iterdir()}
-            wanted = {name: (root / "both" / name).read_bytes()
-                      for name in ("genesis.cert", f"{extra}.cert")}
-            if files != wanted:
-                raise SystemExit(f"Unexpected recovered inputs for {route}")
-        exercise("two_lairs_and_one_bounty", root / "both")
-        exercise("local_batch_body", root / "local")
-
-        # Even an independently pinned and correctly signed publication can
-        # offer a valid certificate for the wrong obligation.
-        wrong = root / "wrong"
-        wrong.mkdir()
-        for role in ("genesis", "upgrade", "hol"):
-            source = "genesis" if role == "hol" else role
-            shutil.copyfile(certs / f"{source}.cert", wrong / f"{role}.cert")
-        publish(wrong, root / "other", root / "other-pin")
-        admit(root / "other", "bridge", refused, "wrong pinned publication")
-        admit(root / "other", "bridge", refused, "receiver refused upgrade evidence",
-              head=root / "other-pin")
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("test_binary", type=Path, help="panzk-zkvm library test binary with full features")
-    inputs = parser.add_mutually_exclusive_group()
-    inputs.add_argument("--producer", type=Path, help="upgrade_producer example")
-    inputs.add_argument("--certs", type=Path, help="reuse a directory from an earlier rehearsal")
-    parser.add_argument("--restart", type=Path, help="run the paid restart phases with this private state directory")
-    parser.add_argument("--publication", type=Path,
-                        help="use upgrade_publication to recover retained evidence after publisher exit")
-    parser.add_argument("--through", type=int, choices=range(1, 6), default=5,
-                        help="stop after this restart phase, inclusive")
-    args = parser.parse_args()
-    if not args.restart and args.through != 5:
-        parser.error("--through requires --restart")
-    if args.restart and args.publication:
-        parser.error("--restart and --publication are separate rehearsals")
-    env = dict(os.environ, DSIG_THREADS="2", RAYON_NUM_THREADS="2")
-    if args.producer:
-        directory = Path(tempfile.mkdtemp(prefix="funded-upgrade-"))
-        print(f"Certificates in {directory}", flush=True)
-        for role in ("genesis", "upgrade", "hol"):
-            subprocess.run([args.producer.resolve(), role, directory / f"{role}.cert"],
-                           env=env, check=True)
-    elif args.certs:
-        directory = args.certs.resolve()
-    elif args.restart:
-        directory = None
-    else:
-        parser.error("use --certs or --producer to start the rehearsal")
-
-    def exercise(name, path, **settings):
-        case = f"lair::tests::funded_upgrade::{name}"
-        result = subprocess.run([args.test_binary.resolve(), "--ignored", "--exact", case,
-                                 "--nocapture", "--test-threads=1"], stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, text=True,
-                                env=dict(env, DWW_FUNDED_UPGRADE=str(path), **settings))
-        print(result.stdout, end="")
-        if result.returncode or "test result: ok. 1 passed" not in result.stdout:
-            raise SystemExit(f"{name} did not pass")
-
-    if args.restart:
-        restart(exercise, directory, args.restart, args.through)
-        return
-    if args.publication:
-        retained(exercise, args.publication.resolve(), directory, env)
-        return
-    exercise("two_lairs_and_one_bounty", directory)
-    # Only the original registration and the HOL certificate go to C.
-    with tempfile.TemporaryDirectory(prefix="funded-local-bridge-") as tmp:
-        for name in ("genesis.cert", "hol.cert"):
-            shutil.copyfile(directory / name, Path(tmp) / name)
-        exercise("local_batch_body", tmp)
-
-
-if __name__ == "__main__":
-    main()
+if [ -n "$publication" ]; then
+    "$publication" rehearse "$certs" "$work/recovered"
+    certs=$work/recovered/both
+    bridge=$work/recovered/bridge
+elif [ "$restart" = no ]; then
+    bridge=$work/bridge
+    mkdir "$bridge"
+    cp "$certs/genesis.cert" "$certs/hol.cert" "$bridge/"
+fi
+if [ "$restart" = no ] || [ -n "$publication" ]; then
+    run_funded_case two_lairs_and_one_bounty "$certs"
+    run_funded_case local_batch_body "$bridge"
+fi
+if [ "$restart" = yes ]; then
+    if [ -n "$powercall" ]; then
+        export DWW_POWERCALL_EVIDENCE="$powercall"
+    fi
+    run_funded_case restart::native_recovery::paid_restart "$certs"
+    if [ -n "$powercall" ]; then
+        grep -q 'Replayed three portal-selected images through Powercall' "$work/log" || {
+            echo "Test binary lacks the requested Powercall replay" >&2
+            exit 1
+        }
+    fi
+fi

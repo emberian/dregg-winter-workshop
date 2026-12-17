@@ -85,9 +85,7 @@ D=$(mktemp -d /tmp/lair-upgrade.XXXXXXXX)
 cargo build --offline --locked -j2 --profile test -p panzk-zkvm --example upgrade_producer
 cargo test --offline --locked -j2 -p panzk-zkvm --lib --no-run \
   --message-format=json >"$D/tests.jsonl"
-TEST_BINARY=$(python3 -c 'import json,sys
-print(next(x["executable"] for x in map(json.loads,sys.stdin)
-    if x.get("executable") and x["target"]["name"]=="panzk_zkvm" and x["profile"]["test"]))' <"$D/tests.jsonl")
+TEST_BINARY=$(jq -er 'select(.target.name == "panzk_zkvm" and .profile.test and .executable) | .executable' "$D/tests.jsonl")
 scripts/check-funded-upgrade "$TEST_BINARY" --producer target/debug/examples/upgrade_producer
 ```
 
@@ -100,8 +98,9 @@ The [publication control](../../panzk/crates/panzk-zkvm/examples/upgrade_publica
 signs an ordered set of three [repository](proof-repository.md) DA manifest
 IDs with an ephemeral ML-DSA-44 key. The slots mean registration, replacement
 zkLean and supporting zkHOL. The receiver keeps a 32-byte SHA-256 pin over
-the public key and the three IDs separately from the store. The harness
-removes its temporary publication directory before starting any receiver.
+the public key and the three IDs separately from the store. The Rust
+`rehearse` role removes its temporary publisher directory before launching
+each policy check in a fresh process.
 Neither the publisher nor the certificate producer takes part in recovery.
 
 | Receiver policy | Locally retained files, including signed release | Recovered certificate bytes |
@@ -134,28 +133,28 @@ scripts/check-funded-upgrade "$TEST_BINARY" --certs "$CERTS" \
 
 ## Reboot at each boundary
 
-[The restart control](../../scripts/check-funded-recovery) runs the paid
-path in five fresh processes. The first two take the original and new
-certificates, then just the new one. Later processes have no certificate
-files. The test reconstructs the same local keys and funded genesis,
-including both cell registrations. A fresh process does not reproduce the
-Catena proof or replay a prior payout. It authenticates the persisted host,
-ledger and signed latch as one object against the supervisor's current pin.
+[The restart control](../../scripts/check-funded-recovery) launches the
+[native recovery test](../../panzk/crates/panzk-zkvm/src/lair/tests/funded_upgrade/native_recovery.rs).
+Each fresh worker starts with the terms of the bounty and follows the
+AnchorPortal's published decisions. The [Lair archive](../../panzk/crates/panzk-zkvm/src/lair/continuation/archive.rs)
+stores each complete body durably before publishing its address. The first
+worker takes the original and new certificates, the second only the new
+one. Delivery, onward spend and the final audit need no certificate files.
+Each restore authenticates the host, Pool5 ledger and signed latch together.
 
-| Cut after | Canonical bytes | Pool5 portion | Image bytes | Required proof object |
-|---|---:|---:|---:|---:|
-| Parking and refused installation | 48,705 | 76 | 2,874 | 45,868 B |
-| Successful installation and award | 51,035 | 266 | 5,204 | Same 45,868 B |
-| Delivery | 4,983 | 266 | 4,984 | None |
-| Contributor spend | 5,173 | 456 | 5,174 | None |
+| Cut after | Canonical image bytes | Pool5 portion | Embedded parked proof |
+|---|---:|---:|---:|
+| Parking and refused installation | 48,705 | 76 | 45,868 B |
+| Successful installation and award | 51,035 | 266 | 45,868 B |
+| Delivery | 4,983 | 266 | None |
+| Contributor spend | 5,173 | 456 | None |
 
-Image bytes include a storage tag. The parked proof is stored once under
-its hash. The supervisor restores the exact canonical bytes, checks their
-digest and only advances the 33-byte head after a successful worker exit
-and durable image write. In the latest-only run a missing proof blocked
-delivery without changing the head. Supplying that object enabled delivery.
-Spending and final audit worked with only the current image, trusted head
-and local setup. A changed image failed.
+The award worker exits after publication and before acknowledgement.
+The portal recognizes an exact replay and refuses a conflicting successor.
+Withholding the paid body leaves the earlier unpaid image intact. A fresh
+worker stops before delivery until the exact paid body is restored. A
+genuine earlier ledger paired with the genuine paid latch also fails.
+The final audit finds one award, one onward spend and no pending calls.
 
 The [Pool5 codec](../../panzk/crates/panzk-zkvm/src/pool5_cell_port/snapshot.rs)
 replays committed public turns relative to an independently trusted funded
@@ -167,15 +166,29 @@ check that failed signatures leave ordinary Pool5 settlement and Anchorcall
 effects retryable. Bountied ratchets reuse prepared turns without cloning
 the whole ledger.
 
-This is a local single-writer model. It does not cover other active vat
-state, distributed commit, or rollback of the trusted supervisor itself.
+This local test assumes the portal's trusted publication directory remains
+intact. It does not cover other active vat state, distributed commit or
+rollback of the trusted directory.
 Publishing external effects before the checkpoint becomes durable would
 require an additional protocol. The fixture reconstructs signing keys and
 the funded prefix locally. It does not provide a key custody system.
 
 ```sh
 scripts/check-funded-recovery "$TEST_BINARY" "$CERTS"
-store=$(mktemp -d)
-scripts/check-funded-upgrade "$TEST_BINARY" --certs "$CERTS" --restart "$store" --through 2
-scripts/check-funded-upgrade "$TEST_BINARY" --restart "$store"
+scripts/check-funded-upgrade "$TEST_BINARY" --certs "$CERTS" \
+  --publication target/debug/examples/upgrade_publication --restart
 ```
+
+The combined command feeds the recovered certificates into a **separate**
+fresh restart test after the A/B/C exercise. The two runs have independent
+fixture ledgers. To exercise the recovered parked reply, add
+`--powercall target/debug/examples/powercall_evidence` as described in
+[Powercall evidence](powercall-evidence.md#reproduce).
+
+On 16 December the combined replay, including Powercall, passed using
+the retained Standard128 fixtures above and a fresh Rust test executable.
+The Powercall replay reproduced the 2,072-byte delivered host from the
+three archive images. A stale controller was refused. A separate run
+through `check-funded-recovery` and the signed latch prefix test passed.
+The launchers refuse an older test binary that reports zero matching
+tests even if its exit status is successful.
