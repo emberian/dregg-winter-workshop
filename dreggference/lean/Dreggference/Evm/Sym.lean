@@ -463,6 +463,11 @@ inductive Tree where
   read records and state changes are Jaune's at every fork. The words it leaves on the stack are
   the observations `out` of the environment. -/
   | eff (op : PlainOp) (args : List Expr) (out : List Nat) (k : Tree)
+  /-- Jaune's own `EXTCODECOPY` on a machine whose stack is exactly `args` (the address, the
+  destination, the code offset and the size) and whose memory has `msize` bytes: its price,
+  warming, read record and memory growth are Jaune's at every fork. The bytes it copies out of the
+  other account's code are the environment's byte observation `Env.rd j`. -/
+  | extcopy (args : List Expr) (msize j : Nat) (k : Tree)
   /-- Jaune's own message operation `op` (`CALL`, `CALLCODE`, `DELEGATECALL`, `STATICCALL`, or a
   creation, `CREATE` or `CREATE2`) on a machine whose stack is exactly `args` and whose memory, of
   `msize` bytes, holds `input` at the input offset (a creation's init code): its gas, warming, value
@@ -478,6 +483,11 @@ inductive Tree where
   /-- Revert with the first `len` bytes of the data. -/
   | revert (data : Data) (len : Nat)
   | stop
+  /-- Jaune's own `SELFDESTRUCT` on a machine whose stack is exactly the beneficiary: its price,
+  warming, the static-call rule, the balance it moves and the account it schedules for deletion
+  are Jaune's at every fork, and the frame finishes with no output, halts or faults as Jaune's
+  step does. -/
+  | selfdestruct (donee : Expr) (msize : Nat)
   /-- An exceptional halt that no gas avoids: an undefined instruction, or `RETURNDATACOPY` past
   the end of the return data. -/
   | invalid
@@ -516,6 +526,9 @@ theorem Res.Agrees.of_eq {real tree : Res} (h : real = tree) : real.Agrees tree 
 
 theorem Res.Agrees.trans_eq {real tree tree' : Res} (h : real.Agrees tree) (e : tree = tree') :
     real.Agrees tree' := e ▸ h
+
+theorem Res.of_ne_off (x : Except Fault Frame.Exit) : Res.of x ≠ .off := by
+  rcases x with _ | (_ | _ | _) <;> intro h <;> cases h
 
 theorem Res.Agrees.eq {real tree : Res} (h : real.Agrees tree) (hne : tree ≠ .off) : real = tree :=
   h.resolve_left hne
@@ -559,6 +572,14 @@ def Tree.run (env : Env) : Tree → Frame.State → Res
     match effRun env.ctx op (args.map (·.eval env)) e with
     | .error v => .halted v
     | .ok (e', outs) => if outs = out.map env.obs then k.run env e' else .off
+  | .extcopy args msize j k, e =>
+    let vs := args.map (·.eval env)
+    match PlainOp.stepCore 0 env.ctx (bareCall e vs msize 0 []) .extcodecopy with
+    | .error (_, s) => .halted (HaltView.of s)
+    | .ok s =>
+      if s.machine.memory.data.sliceD (vs.getD 1 0).toNat (vs.getD 3 0).toNat 0 = env.rd j ∧
+          (env.rd j).length = (vs.getD 3 0).toNat then k.run env (strip s)
+      else .off
   | .call op args msize input i n k, e =>
     let vs := args.map (·.eval env)
     let go : Frame.State → Res := fun s =>
@@ -575,14 +596,18 @@ def Tree.run (env : Env) : Tree → Frame.State → Res
   | .ret data len, e => .finished ((data.bytes env).take len) e
   | .revert data len, e => .reverted ((data.bytes env).take len) e
   | .stop, e => .finished [] e
+  | .selfdestruct donee msize, e =>
+    Res.of (HaltOp.step env.ctx (bareCall e [donee.eval env] msize 0 []) .selfdestruct)
   | .invalid, e => .halted (HaltView.of e)
 
-/-- A tree without guards and without observing instructions: its run is never `off`
-(`Tree.run_ne_off`). -/
+/-- A tree without guards, without observing instructions and without `SELFDESTRUCT`: its run is
+never `off` (`Tree.run_ne_off`) and it changes no account but the recipient's storage
+(`Tree.callFree_of_closed`). -/
 def Tree.closed : Tree → Bool
   | .charge _ k | .sload _ k | .sstore _ _ k | .log _ _ k => k.closed
   | .branch _ nz z => nz.closed && z.closed
-  | .guard _ _ _ | .eff _ _ _ _ | .call _ _ _ _ _ _ _ => false
+  | .guard _ _ _ | .eff _ _ _ _ | .extcopy _ _ _ _ | .call _ _ _ _ _ _ _ => false
+  | .selfdestruct _ _ => false
   | .ret _ _ | .revert _ _ | .stop | .invalid => true
 
 /-! ## The symbolic machine -/
@@ -700,7 +725,7 @@ def effSpec : PlainOp → Option (Nat × Nat)
 inductive Stuck.Why where
   /-- The fuel ran out. -/
   | fuel
-  /-- An instruction the lifter does not model: `SELFDESTRUCT`, an EIP-8024 stack instruction, `CODECOPY` without the code (`Cfg.code`), or `RETURNDATACOPY` of
+  /-- An instruction the lifter does not model: an EIP-8024 stack instruction, `CODECOPY` without the code (`Cfg.code`), or `RETURNDATACOPY` of
   return data the lifter does not know (`SymState.rd`). -/
   | outside
   /-- The stack operand at `pos` (`0` is the top) must be a literal. -/
@@ -792,6 +817,7 @@ def plainLits : PlainOp → List Nat
   | .calldataload | .mload | .mstore | .mstore8 => [0]
   | .keccak256 | .log _ => [0, 1]
   | .calldatacopy | .codecopy | .returndatacopy | .mcopy => [0, 1, 2]
+  | .extcodecopy => [1, 2, 3]
   | _ => []
 
 /-- The operands a halt needs as literals. -/
@@ -888,6 +914,15 @@ def plainStep (cfg : Cfg) (ev : Option Steps) (σ : SymState) (op : PlainOp) :
                    msize := memorySizeAfterAccess σ.msize (d % W) (n % W) })
       | none => stuck .outside
     | _ => stuck (Stuck.Why.lits σ.stack 3 0)
+  | .extcodecopy =>
+    match σ.stack with
+    | a :: .lit d :: .lit o :: .lit n :: rest =>
+      let j := σ.obs
+      .ok (.extcopy [a, .lit d, .lit o, .lit n] σ.msize j,
+        { σ with pc := next, stack := rest, obs := j + 1
+                 mem := (d % W, Data.mkRd j 0 (n % W) .nil) :: σ.mem
+                 msize := memorySizeAfterAccess σ.msize (d % W) (n % W) })
+    | _ => stuck (Stuck.Why.lits (σ.stack.drop 1) 3 1)
   | .returndatacopy =>
     match σ.stack with
     | .lit d :: .lit o :: .lit n :: rest =>
@@ -1037,8 +1072,8 @@ def createStep (σ : SymState) (op : MessageOp) (m : Nat) : Except Stuck ((Tree 
                  msize := memorySizeAfterAccesses σ.msize [(io % W, is % W)] })
     | _ => stuck (Stuck.Why.lits (args.drop 1) 2 1)
 
-/-- `STOP`, and `RETURN` or `REVERT` of a memory range at literal offsets, read as the words that
-cover it (`span`). -/
+/-- `STOP`; `RETURN` or `REVERT` of a memory range at literal offsets, read as the words that
+cover it (`span`); `SELFDESTRUCT` of the beneficiary on top of the stack, as Jaune's own step. -/
 def haltStep (σ : SymState) (h : HaltOp) : Except Stuck Tree :=
   let stuck : Stuck.Why → Except Stuck Tree := fun why => .error (σ.stuck (some (.halt h)) why)
   match h with
@@ -1055,7 +1090,10 @@ def haltStep (σ : SymState) (h : HaltOp) : Except Stuck Tree :=
       .ok (.charge (expCost σ.msize (off % W) (len % W))
         (.revert (readData σ.mem (off % W) (span (len % W))) (len % W)))
     | _ => stuck (Stuck.Why.lits σ.stack 2 0)
-  | .selfdestruct => stuck .outside
+  | .selfdestruct =>
+    match σ.stack with
+    | x :: _ => .ok (.selfdestruct x σ.msize)
+    | [] => stuck .stack
 
 /-- The side of a `JUMPI` on condition `c`: a literal's own, or the one the execution's word `v`
 for it takes. -/
@@ -1215,7 +1253,7 @@ def Lifted : Except Stuck Tree → Bool
 
 def Tree.paths : Tree → Nat
   | .charge _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .guard _ _ k | .eff _ _ _ k
-  | .call _ _ _ _ _ _ k => k.paths
+  | .extcopy _ _ _ k | .call _ _ _ _ _ _ k => k.paths
   | .branch _ nz z => nz.paths + z.paths
   | _ => 1
 
@@ -1244,6 +1282,7 @@ def Tree.census : Tree → Census
   | .log _ _ k => Census.add { logs := 1 } k.census
   | .branch _ nz z => Census.add { branches := 1 } (Census.add nz.census z.census)
   | .guard _ _ k => Census.add { guards := 1 } k.census
+  | .extcopy _ _ _ k => Census.add { effs := 1 } k.census
   | .eff _ _ _ k => Census.add { effs := 1 } k.census
   | .call _ _ _ _ _ _ k => Census.add { calls := 1 } k.census
   | _ => { leaves := 1 }

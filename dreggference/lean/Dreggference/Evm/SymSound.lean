@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
 import Dreggference.Evm.SymStore
 import Dreggference.Evm.SymCreate
+import Dreggference.Evm.SymExtern
 
 /-!
 # The lifted tree is the frame's run
@@ -201,6 +202,11 @@ theorem plainStep_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx) {ev : 
       · cases h
     · cases h
   · split at h
+    · rename_i a d o n rest heq
+      cases h
+      exact extcopy_cont hat heq hk
+    · cases h
+  · split at h
     · rename_i d o n rest heq
       split at h
       · rename_i j hj
@@ -333,7 +339,11 @@ theorem haltStep_cont {env : Env} {σ : SymState} {l : HaltOp} {t : Tree}
       cases h
       exact revert_cont hat heq
     · cases h
-  · cases h
+  · split at h
+    · rename_i x rest heq
+      cases h
+      exact selfdestruct_cont hat heq
+    · cases h
 
 /-- What `lift` needs of its decoder and its jump test. -/
 structure Reads (code : ByteArray) (getOp : Nat → Option Op) (jumpOk : Nat → Bool) : Prop where
@@ -801,10 +811,12 @@ theorem Tree.run_ne_off (env : Env) : ∀ (t : Tree), t.closed = true → ∀ e,
     · exact ihnz hc.1 _
   | guard _ _ _ _ => intro hc; cases hc
   | eff _ _ _ _ _ => intro hc; cases hc
+  | extcopy _ _ _ _ _ => intro hc; cases hc
   | call _ _ _ _ _ _ _ _ => intro hc; cases hc
   | ret _ _ => intro _ _ h; cases h
   | revert _ _ => intro _ _ h; cases h
   | stop => intro _ _ h; cases h
+  | selfdestruct _ _ => intro hc; cases hc
   | invalid => intro _ _ h; cases h
 
 /-- On a closed tree, `Cont` is an equality. -/

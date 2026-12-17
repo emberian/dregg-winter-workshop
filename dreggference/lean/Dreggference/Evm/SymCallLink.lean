@@ -238,6 +238,14 @@ def Tree.runWith (sub : Frame → Option (Except Fault Frame.Result)) (env : Env
     match effRun env.ctx op (args.map (·.eval env)) e with
     | .error v => .halted v
     | .ok (e', outs) => if outs = out.map env.obs then k.runWith sub env e' else .off
+  | .extcopy args msize j k, e =>
+    let vs := args.map (·.eval env)
+    match PlainOp.stepCore 0 env.ctx (bareCall e vs msize 0 []) .extcodecopy with
+    | .error (_, s) => .halted (HaltView.of s)
+    | .ok s =>
+      if s.machine.memory.data.sliceD (vs.getD 1 0).toNat (vs.getD 3 0).toNat 0 = env.rd j ∧
+          (env.rd j).length = (vs.getD 3 0).toNat then k.runWith sub env (strip s)
+      else .off
   | .call op args msize input i n k, e =>
     let vs := args.map (·.eval env)
     let go : Frame.State → Res := fun s =>
@@ -254,6 +262,8 @@ def Tree.runWith (sub : Frame → Option (Except Fault Frame.Result)) (env : Env
   | .ret data len, e => .finished ((data.bytes env).take len) e
   | .revert data len, e => .reverted ((data.bytes env).take len) e
   | .stop, e => .finished [] e
+  | .selfdestruct donee msize, e =>
+    Res.of (HaltOp.step env.ctx (bareCall e [donee.eval env] msize 0 []) .selfdestruct)
   | .invalid, e => .halted (HaltView.of e)
 
 /-- A substitution of settled results that are the children's own, but for a halt's reason. -/
@@ -280,6 +290,7 @@ theorem Tree.runWith_eq {sub : Frame → Option (Except Fault Frame.Result)} (hs
   | branch c nz z ihnz ihz => intro e; simp only [Tree.runWith, Tree.run, ihnz, ihz]
   | guard c d k ih => intro e; simp only [Tree.runWith, Tree.run, ih]
   | eff op args out k ih => intro e; simp only [Tree.runWith, Tree.run, ih]; split <;> simp_all
+  | extcopy args msize j k ih => intro e; simp only [Tree.runWith, Tree.run, ih]; split <;> simp_all
   | call op args msize input i n k ih =>
     intro e
     simp only [Tree.runWith, Tree.run, ih, hget]
@@ -294,6 +305,7 @@ theorem Tree.runWith_eq {sub : Frame → Option (Except Fault Frame.Result)} (hs
   | ret d n => intro e; rfl
   | revert d n => intro e; rfl
   | stop => intro e; rfl
+  | selfdestruct _ _ => intro e; rfl
   | invalid => intro e; rfl
 
 /-! ## Callee statements -/

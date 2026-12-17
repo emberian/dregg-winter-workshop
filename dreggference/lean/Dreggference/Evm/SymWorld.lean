@@ -133,9 +133,11 @@ theorem effRun_writes {ctx : CallContext} {op : PlainOp} {args : List U256} {e e
 
 /-- A tree without message calls: no node but its own instructions writes the world. -/
 def Tree.callFree : Tree → Bool
-  | .charge _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .guard _ _ k | .eff _ _ _ k => k.callFree
+  | .charge _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .guard _ _ k | .eff _ _ _ k
+  | .extcopy _ _ _ k => k.callFree
   | .branch _ nz z => nz.callFree && z.callFree
   | .call _ _ _ _ _ _ _ => false
+  | .selfdestruct _ _ => false
   | .ret _ _ | .revert _ _ | .stop | .invalid => true
 
 /-- A closed tree makes no message call: a call observes its status word. -/
@@ -146,7 +148,8 @@ theorem Tree.callFree_of_closed : ∀ {t : Tree}, t.closed = true → t.callFree
     simp only [Tree.closed, Bool.and_eq_true] at h
     simp only [Tree.callFree, Bool.and_eq_true]
     exact ⟨Tree.callFree_of_closed h.1, Tree.callFree_of_closed h.2⟩
-  | .guard _ _ _, h | .eff _ _ _ _, h | .call _ _ _ _ _ _ _, h => by cases h
+  | .guard _ _ _, h | .eff _ _ _ _, h | .extcopy _ _ _ _, h | .call _ _ _ _ _ _ _, h => by cases h
+  | .selfdestruct _ _, h => by cases h
   | .ret _ _, _ | .revert _ _, _ | .stop, _ | .invalid, _ => rfl
 
 /-- **A lifted tree without message calls that finishes wrote only its recipient's storage.**
@@ -204,7 +207,19 @@ theorem Tree.run_finished_writesOnlyStorage (env : Env) :
       split at h
       · exact writesOnlyStorage_trans (effRun_writes he1) (Tree.run_finished_writesOnlyStorage env k _ _ _ h hc)
       · cases h
+  | .extcopy args msize j k, e, e', out, h => by
+    intro hc
+    simp only [Tree.run] at h
+    split at h
+    · cases h
+    · rename_i s hs
+      split at h
+      · refine writesOnlyStorage_trans ?_ (Tree.run_finished_writesOnlyStorage env k _ _ _ h hc)
+        refine writesOnlyStorage_strip.mpr (writesOnlyStorage_trans ?_ (stepCore_writes hs))
+        exact writesOnlyStorage_of_eq rfl rfl rfl
+      · cases h
   | .call _ _ _ _ _ _ _, _, _, _, _ => by intro hc; cases hc
+  | .selfdestruct _ _, _, _, _, _ => by intro hc; cases hc
   | .ret data len, e, e', out, h => by
     intro _
     simp only [Tree.run, Res.finished.injEq] at h
