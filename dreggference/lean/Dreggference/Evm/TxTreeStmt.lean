@@ -282,16 +282,18 @@ frame circuit, or a call tree's composed root); `hadmit`, admission on every sta
 sender's words `S` (`TxEnvelope.admit_eip1559` from the envelope's checks on words, the signature
 from the `sidecar` circuit through `TxSig`), with the effective price `p` and the frame's
 admission facts `A`; `hnet`, the block's read/write table, which checks the transaction's
-accesses as memory (`Acc.net` is computed from the published words); `hTc`, `hne`, `hdel`, that
-the target's code hash is the hash of the keyed code, which is not empty and not a delegation
-designator; `hsg`, `hto`, `hauth`, `hpre`, the fork and the transaction's decoding; `hSf`,
+accesses as memory (`Acc.net` is computed from the published words); `hTc`, `hdel`, that the
+target's code hash is the hash of the keyed code, which is not a delegation designator; `hne`, that
+the value transfer leaves the target nonempty (the code is not empty, or a value is credited to a
+balance that stays nonzero: a check on words); `hsg`, `hto`, `hauth`, `hpre`, the fork and the transaction's decoding; `hSf`,
 `hCf`, that the sender and the coinbase are not empty after settlement (checks on words). -/
 def rootStmt {block : BlockContext} {tx : Jaune.Transaction} {index : Nat} (snd t : Address)
     (code : ByteArray) (G p : Nat) (S T Sf Cf : AcctW) (evs : List Acc) (o : RootEnd)
     (A : Transaction.Admitted → Prop) (reads writes : List (Key × Val))
     (hsg : block.rules.stateGas = none) (hto : tx.type.to? = some t)
     (hauth : tx.authorizationList = []) (hpre : ¬ block.rules.isPrecompile t)
-    (hne : code.size ≠ 0) (hdel : ¬ isValidDelegation code) (hTc : T.code = kec code.data.toList)
+    (hne : code.size ≠ 0 ∨ (tx.value.toU256 ≠ 0 → (credit T tx.value.toU256).balance ≠ 0))
+    (hdel : ¬ isValidDelegation code) (hTc : T.code = kec code.data.toList)
     (hadmit : ∀ (st : State) (bout : BlockOutput), ¬ Collision → bout.blockGasUsed = G →
       acctW (st.get snd) = S → ∃ a, Transaction.admit block st bout tx index = .ok a ∧
         a.sender = snd ∧ a.effectiveGasPrice = p ∧ A a)
@@ -345,20 +347,25 @@ def rootStmt {block : BlockContext} {tx : Jaune.Transaction} {index : Nat} (snd 
     have hcs : CallShape block st tx t := ⟨hsg, hto, hauth, hdelA, hpre⟩
     -- the frame's entry
     obtain ⟨g0, hx0, hev⟩ := Option.bind_eq_some_iff.mp (by rw [← steps_append]; exact hfr)
-    have hTne : T.code ≠ kec [] := by
-      intro h
-      rw [hTc] at h
-      have := kec_inj h hc
-      apply hne
-      rcases code with ⟨d⟩
-      simp only [ByteArray.size, Array.size]
-      simp only at this
-      rw [this]; rfl
     have hok : XferOk (message block st a tx t) (charge1 S (tx.gasLimit * p + blobFee block tx)) T := by
-      intro _
-      refine ⟨fun h => ?_, fun h => hTne (congrArg AcctW.code h)⟩
-      have := congrArg AcctW.nonce h
-      simp [charge1, emptyW] at this
+      intro hv
+      refine ⟨fun h => ?_, fun h => ?_⟩
+      · have := congrArg AcctW.nonce h
+        simp [charge1, emptyW] at this
+      · rcases hne with hne | hbal
+        · apply hne
+          have h0 := congrArg AcctW.code h
+          simp only [emptyW] at h0
+          rw [hTc] at h0
+          have := kec_inj h0 hc
+          rcases code with ⟨d⟩
+          simp only [ByteArray.size, Array.size]
+          simp only at this
+          rw [this]; rfl
+        · have hv2 : tx.value.toU256 ≠ 0 := by simpa [message, context] using hv.2
+          apply hbal hv2
+          have h0 := congrArg AcctW.balance h
+          simpa [credit, emptyW, message, context] using h0
     have hentry : view (entryState block st a tx t).world.state = g0 := by
       refine view_transfer hc hok (transfer_eq t hsg hadm) ?_
       rw [xferAcc_message, checkpoint_world_state]
@@ -404,6 +411,65 @@ def rootStmt {block : BlockContext} {tx : Jaune.Transaction} {index : Nat} (snd 
         rw [view_settle hc hvSf hvCf hSf hCf]
 
 #assert_std_axioms view_addBalance view_charged view_erase_empty view_sweep view_settle sweepOk_settle rootStmt
+
+/-! ## A target without code -/
+
+/-- **A target without code runs no frame**: on every state the transaction is admitted on with
+intrinsic gas `ig`, whose target `t` has no code and holds the words `Te` at the frame's entry
+(after the value transfer), the top-level frame finishes at once with the view it started on,
+gas left `gasLimit − ig`, no refund and no logs, and the touched-account sweep has nothing to do
+when `Te` is not the empty account's words. -/
+theorem emptyRuns {block : BlockContext} {tx : Jaune.Transaction} {t : Address} (ig : Nat) (Te : AcctW)
+    (hTe : Te ≠ emptyW) :
+    RootRuns block tx t ByteArray.empty (fun a => a.intrinsicGas = ig) [.rd (.acct t) (.acct Te)]
+      (.finished (tx.gasLimit - ig) 0 []) := by
+  intro st bout index a g hc _ hA hcode hs
+  obtain ⟨hv, h1⟩ := steps_rd hs
+  have hg := steps_nil h1
+  have hctx : (context block st a tx t).code.size = 0 := by
+    show (st.getCode t).size = 0
+    rw [hcode]; rfl
+  have hnE : ¬ ((entryState block st a tx t).world.state.get t).isEmpty := not_isEmpty_of_view hc hv hTe
+  refine ⟨[], entryState block st a tx t, TxPlain.run_empty _ _ hctx, hg.symm, ?_, rfl, rfl, ?_, ?_⟩
+  · show tx.gasLimit - a.intrinsicGas = _
+    rw [hA]
+  · simp [entryState]
+  · intro x hx
+    have hT : (Frame.State.recordTouch block.rules true t (entryState block st a tx t)).substate.touchedAccounts =
+        (entryState block st a tx t).substate.touchedAccounts := by
+      simp only [Frame.State.recordTouch, Frame.State.withSubstate]
+      rw [if_neg]
+      simp only [Bool.and_true, Bool.and_eq_true, decide_eq_true_eq, not_and]
+      exact fun _ h => hnE h.2
+    rw [hT] at hx
+    simp [entryState] at hx
+
+/-- **A call to a target without code inhabits `TxStmt`**: `rootStmt` with the frame
+`emptyRuns`, for any call data, value, access list, blob fee, and sender, target and coinbase
+equal or not. Its accesses are `txAcc`'s with the frame reading the target's words `Te` at entry.
+Who discharges the hypotheses: as in `rootStmt`; `hig`, admission's intrinsic gas (`hadmit`
+gives it as `A`); `hTe`, that the target is not left empty (a check on words). -/
+def noCodeStmt {block : BlockContext} {tx : Jaune.Transaction} {index : Nat} (snd t : Address)
+    (G p ig : Nat) (S T Sf Cf Te : AcctW) (reads writes : List (Key × Val))
+    (hsg : block.rules.stateGas = none) (hto : tx.type.to? = some t)
+    (hauth : tx.authorizationList = []) (hpre : ¬ block.rules.isPrecompile t)
+    (hne : tx.value.toU256 ≠ 0 → (credit T tx.value.toU256).balance ≠ 0) (hTc : T.code = kec [])
+    (hTe : Te ≠ emptyW)
+    (hadmit : ∀ (st : State) (bout : BlockOutput), ¬ Collision → bout.blockGasUsed = G →
+      acctW (st.get snd) = S → ∃ a, Transaction.admit block st bout tx index = .ok a ∧
+        a.sender = snd ∧ a.effectiveGasPrice = p ∧ a.intrinsicGas = ig)
+    (hnet : Acc.net (txAcc block tx snd t p S T Sf Cf [.rd (.acct t) (.acct Te)]
+      (.finished (tx.gasLimit - ig) 0 [])) = some (reads, writes))
+    (hSf : credit Sf ((RootEnd.finished (tx.gasLimit - ig) 0 []).left block.rules tx.gasLimit
+      (Transaction.intrinsicGas block.rules tx 0).2 * p).toU256 ≠ emptyW)
+    (hCf : credit Cf ((RootEnd.finished (tx.gasLimit - ig) 0 []).used block.rules tx.gasLimit
+      (Transaction.intrinsicGas block.rules tx 0).2 * (p - block.baseFeePerGas)).toU256 ≠ emptyW) :
+    TxStmt block tx index :=
+  rootStmt snd t ByteArray.empty G p S T Sf Cf _ _ _ reads writes hsg hto hauth hpre (.inr hne)
+    (by simp [isValidDelegation, eoaDelegatedCodeLength]) (by rw [hTc]; rfl) hadmit
+    (emptyRuns ig Te hTe) hnet hSf hCf
+
+#assert_std_axioms emptyRuns noCodeStmt
 
 /-! ## A call tree as the top-level frame -/
 
@@ -492,7 +558,8 @@ def treeStmt {block : BlockContext} {tx : Jaune.Transaction} {index : Nat} (snd 
     (A : Transaction.Admitted → Prop) (reads writes : List (Key × Val)) (K : KeyTree)
     (hsg : block.rules.stateGas = none) (hto : tx.type.to? = some t)
     (hauth : tx.authorizationList = []) (hpre : ¬ block.rules.isPrecompile t)
-    (hne : code.size ≠ 0) (hdel : ¬ isValidDelegation code) (hTc : T.code = kec code.data.toList)
+    (hne : code.size ≠ 0 ∨ (tx.value.toU256 ≠ 0 → (credit T tx.value.toU256).balance ≠ 0))
+    (hdel : ¬ isValidDelegation code) (hTc : T.code = kec code.data.toList)
     (hadmit : ∀ (st : State) (bout : BlockOutput), ¬ Collision → bout.blockGasUsed = G →
       acctW (st.get snd) = S → ∃ a, Transaction.admit block st bout tx index = .ok a ∧
         a.sender = snd ∧ a.effectiveGasPrice = p ∧ A a)
