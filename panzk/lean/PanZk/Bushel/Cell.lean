@@ -347,7 +347,7 @@ theorem relation_turn (sg : ProgSig) (p : BushelProg) (ok : p.ok sg = true) (hdr
       (fun j hj => by rw [Nat.zero_add]; exact mem j (by omega))]
     rfl
 
-variable {A ι : Type} {H : Compress} {G : Combine} {keys : Keys ι} {play : Play ι}
+variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {keys : Keys ι} {play : Play ι}
   {e : Experiment A ι} {a : A} {f : Frame} {κ : Kind}
   {count : PanZk.Zkvm.CycleCounter.Counter} {coins : List PanZk.Zkvm.LineFold.E}
   {J : List (BitVec 64) → List (BitVec 64) → List (BitVec 64) → List (BitVec 64) → Prop}
@@ -355,9 +355,10 @@ variable {A ι : Type} {H : Compress} {G : Combine} {keys : Keys ι} {play : Pla
 /-- **The history of a cell.** `CycleSound.reaches` at the relation of any
     compiled program: outside the failure event, an accepted receipt of
     size `n` is the root of a tree with exactly `n` inner nodes, every leaf
-    at the registered start, every Step a `Turn` of the program and every
+    at a start the registration admits, every Step a `Turn` of the program and every
     Join an application of the registered join relation, and the tree
-    digest of the published words is the receipt's digest. Two histories
+    digest of the leaves' starts and the published words is the receipt's
+    digest. Two histories
     advanced separately from one receipt are two such trees over a common
     subtree, and a Join of them is one more node.
 
@@ -366,14 +367,14 @@ variable {A ι : Type} {H : Compress} {G : Combine} {keys : Keys ι} {play : Pla
 theorem history (sg : ProgSig) (p : BushelProg) (ok : p.ok sg = true) (hdr k : Nat)
     (hk : k ≤ sg.ncells) (hh : hdr ≤ progTmp sg p) (fuel : BitVec 64)
     (ticks : ∀ env, 1 + (p.run sg env).2.2 ≤ fuel.toNat)
-    (res : Residual (Relation (progCircuit sg p) (classPorts sg p hdr k fuel)) J H G keys play e)
+    (res : Residual (Relation (progCircuit sg p) (classPorts sg p hdr k fuel)) J L H G keys play e)
     (accepted : Decision keys e a f κ count coins)
-    (clean : ¬ Failure A (Relation (progCircuit sg p) (classPorts sg p hdr k fuel)) J H G keys play κ
+    (clean : ¬ Failure A (Relation (progCircuit sg p) (classPorts sg p hdr k fuel)) J L H G keys play κ
       count coins) :
-    e.sfq a ∧ ∃ log : Log, log.size = PanZk.Zkvm.CycleCounter.value count ∧
-      Run (Turn sg p hdr k) J (e.start a) log f.state ∧ log.digest H G = f.digest := by
-  obtain ⟨sfq, log, n, run, d⟩ := reaches res accepted clean
-  exact ⟨sfq, log, n,
+    ∃ log : Log, log.size = PanZk.Zkvm.CycleCounter.value count ∧
+      Run (Turn sg p hdr k) J (e.start a) log f.state ∧ log.digest L H G = f.digest := by
+  obtain ⟨log, n, run, d⟩ := reaches res accepted clean
+  exact ⟨log, n,
     run.mono (fun _ _ _ r => relation_turn sg p ok hdr k hk hh fuel ticks r) (fun _ _ _ _ j => j), d⟩
 
 #assert_std_axioms sound relation_turn history

@@ -165,11 +165,11 @@ set_option exponentiation.threshold 321 in
     envelope and `KeyDegree` of the four keys. -/
 theorem full_field_of_envelope (A : Type) (R : List Word → List Word → List Word → Prop)
     (J : List Word → List Word → List Word → List Word → Prop)
-    (H : Compress) (G : Combine)
+    (L : Leaf) (H : Compress) (G : Combine)
     (k : Keys ι) (p : Play ι) (κ : Kind) (count : PanZk.Zkvm.CycleCounter.Counter) (rounds : Nat)
     (e : Envelope) (h : ∀ m ∈ [k.first, k.later, k.merge, k.pooled], KeyDegree e m) :
-    failures A R J H G k p κ count rounds Dsig.BinField.BinExt320.elems * 2^320 ≤
+    failures A R J L H G k p κ count rounds Dsig.BinField.BinExt320.elems * 2^320 ≤
       81 * rounds * (2^320)^rounds :=
-  full_field A R J H G k p κ count rounds (tree_degree e k h).1 (tree_degree e k h).2
+  full_field A R J L H G k p κ count rounds (tree_degree e k h).1 (tree_degree e k h).2
 
 end PanZk.Zkvm.CycleDegree

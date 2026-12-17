@@ -27,21 +27,30 @@ theorem below holds for every arity; the Rust keys register two children
 over closed receipts, and four for the shared-opening key is a value of
 `fan`, not a new construction.
 
+A leaf states its start: the first state `s` of its history is a witness
+of the leaf, the registration says which starts it admits
+(`Experiment.start`, a predicate), and the leaf's digest is `L s`, so the
+tree digest binds the start of every leaf as it binds the published words
+of every node. A receiver that holds the starts recomputes the digest from
+them as it does from the published words. A constant start is the
+instance `fun _ s => s = start`; a registered checkpoint `C` with a hash
+port is `fun _ s => hash s = C`.
+
 Everything here is quantified over the step relation `R`, the
-join relation `J`, the digest functions `H` and `G`, the keys, the prover
-strategy and the size. `Relation c ports` is the relation of a registered
-word circuit, and `reaches` at those relations is the statement a
-receiver obtains for any registration. A registration without a Join key
+join relation `J`, the digest functions `L`, `H` and `G`, the keys, the
+prover strategy and the size. `Relation c ports` is the relation of a
+registered word circuit, and `reaches` at those relations is the statement
+a receiver obtains for any registration. A registration without a Join key
 is the instance `J := fun _ _ _ _ => False`, where `reaches_chain` gives
 the linear history. `CyclePayment` is one instance.
 
 What is proved: if every accepted shell satisfies the local equations
 collected in `Residual`, then an accepted receipt of size `n` is the root
-of a tree with exactly `n` inner nodes, every leaf at the registered
-start, every Step an application of `R`, every Join an application of
-`J`, and the digest is the tree digest of the published words, except on
-the event `Failure`, whose count over uniformly drawn fold challenges is
-bounded by `adaptive`.
+of a tree with exactly `n` inner nodes, every leaf at a start the
+registration admits, every Step an application of `R`, every Join an
+application of `J`, and the digest is the tree digest of the leaves'
+starts and the published words, except on the event `Failure`, whose
+count over uniformly drawn fold challenges is bounded by `adaptive`.
 
 What is assumed is exactly `Residual` and the two degree bounds of
 `adaptive`. Its docstring names who must discharge each field. No theorem
@@ -458,10 +467,17 @@ structure Entry where
   after : List Word
   deriving DecidableEq
 
-/-- Most recent entry first. -/
-def rolling (H : Compress) : List Entry → Hash
-  | [] => fun _ => 0
-  | e :: es => H (rolling H es) e.pub e.after
+/-- The rolling digest from `d`, the digest of the history's leaf. Most
+    recent entry first. -/
+def rolling (H : Compress) (d : Hash) : List Entry → Hash
+  | [] => d
+  | e :: es => H (rolling H d es) e.pub e.after
+
+theorem rolling_append (H : Compress) (d : Hash) (xs ys : List Entry) :
+    rolling H d (xs ++ ys) = rolling H (rolling H d ys) xs := by
+  induction xs with
+  | nil => rfl
+  | cons e xs ih => simp [rolling, ih]
 
 /-- `es.length` applications of `R` from `s`, each new state being the
     state the next application consumes. -/
@@ -477,31 +493,36 @@ theorem Executed.mono {R Q : List Word → List Word → List Word → Prop}
   | nil => exact .nil
   | push _ rel ih => exact .push ih (sub _ _ _ rel)
 
-/-- Two histories of equal length with one digest, differing first at a
-    located pair of distinct inputs to `H` with equal outputs. -/
-def Clash (H : Compress) (left right : List Entry) : Prop :=
+/-- Two histories of equal length from leaf digests `d` and `d'` with one
+    digest, differing first at a located pair of distinct inputs to `H`
+    with equal outputs. -/
+def Clash (H : Compress) (d d' : Hash) (left right : List Entry) : Prop :=
   ∃ suffix x y xs ys, left = suffix ++ x :: xs ∧ right = suffix ++ y :: ys ∧
-    xs.length = ys.length ∧ (rolling H xs, x) ≠ (rolling H ys, y) ∧
-    H (rolling H xs) x.pub x.after = H (rolling H ys) y.pub y.after
+    xs.length = ys.length ∧ (rolling H d xs, x) ≠ (rolling H d' ys, y) ∧
+    H (rolling H d xs) x.pub x.after = H (rolling H d' ys) y.pub y.after
 
-theorem unroll (H : Compress) (left right : List Entry) (len : left.length = right.length)
-    (eq : rolling H left = rolling H right) : left = right ∨ Clash H left right := by
+theorem unroll (H : Compress) (d d' : Hash) (left right : List Entry)
+    (len : left.length = right.length) (eq : rolling H d left = rolling H d' right) :
+    (d = d' ∧ left = right) ∨ Clash H d d' left right := by
   induction left generalizing right with
-  | nil => cases right <;> simp_all
+  | nil =>
+    cases right with
+    | nil => exact .inl ⟨eq, rfl⟩
+    | cons => simp at len
   | cons x xs ih =>
     cases right with
     | nil => simp at len
     | cons y ys =>
       have same : xs.length = ys.length := by simpa using len
-      by_cases pre : (rolling H xs, x) = (rolling H ys, y)
+      by_cases pre : (rolling H d xs, x) = (rolling H d' ys, y)
       · obtain ⟨prev,rfl⟩ := Prod.mk.inj pre
-        rcases ih ys same prev with rfl | ⟨tail,u,v,us,vs,hl,hr,mismatch⟩
-        · exact .inl rfl
+        rcases ih ys same prev with ⟨rfl, rfl⟩ | ⟨tail,u,v,us,vs,hl,hr,mismatch⟩
+        · exact .inl ⟨rfl, rfl⟩
         · exact .inr ⟨x::tail,u,v,us,vs,by simp only [hl,List.cons_append],
             by simp only [hr,List.cons_append],mismatch⟩
       · exact .inr ⟨[],x,y,xs,ys,rfl,rfl,same,pre,eq⟩
 
-#assert_std_axioms Executed.mono unroll
+#assert_std_axioms rolling_append Executed.mono unroll
 
 /-! ## Tree histories -/
 
@@ -509,116 +530,150 @@ theorem unroll (H : Compress) (left right : List Entry) (len : left.length = rig
     new state. -/
 abbrev Combine := Hash → Hash → List Word → List Word → Hash
 
-/-- What a tree of receipts published. A leaf publishes nothing. -/
+/-- The digest of a leaf from the start it states. The Base key publishes
+    one block of the work digest chain over the start, under a leaf domain
+    byte. -/
+abbrev Leaf := List Word → Hash
+
+/-- What a tree of receipts published. A leaf publishes its start. -/
 inductive Log where
-  | leaf
+  | leaf (start : List Word)
   | step (prev : Log) (pub after : List Word)
   | join (left right : Log) (pub after : List Word)
 
 /-- The number of Step and Join nodes. -/
 def Log.size : Log → Nat
-  | .leaf => 0
+  | .leaf _ => 0
   | .step p _ _ => p.size + 1
   | .join l r _ _ => l.size + r.size + 1
 
-def Log.digest (H : Compress) (G : Combine) : Log → Hash
-  | .leaf => fun _ => 0
-  | .step p x t => H (p.digest H G) x t
-  | .join l r x t => G (l.digest H G) (r.digest H G) x t
+def Log.digest (L : Leaf) (H : Compress) (G : Combine) : Log → Hash
+  | .leaf s => L s
+  | .step p x t => H (p.digest L H G) x t
+  | .join l r x t => G (l.digest L H G) (r.digest L H G) x t
 
-/-- Every leaf is at `s`, every Step applies `R` to its child's state and
-    every Join applies `J` to its children's states. -/
+/-- Every leaf is at a start satisfying `St`, every Step applies `R` to
+    its child's state and every Join applies `J` to its children's
+    states. -/
 inductive Run (R : List Word → List Word → List Word → Prop)
-    (J : List Word → List Word → List Word → List Word → Prop) (s : List Word) :
+    (J : List Word → List Word → List Word → List Word → Prop) (St : List Word → Prop) :
     Log → List Word → Prop where
-  | leaf : Run R J s .leaf s
-  | step {p m x t} : Run R J s p m → R m x t → Run R J s (.step p x t) t
-  | join {l r a b x t} : Run R J s l a → Run R J s r b → J a b x t →
-      Run R J s (.join l r x t) t
+  | leaf {s} : St s → Run R J St (.leaf s) s
+  | step {p m x t} : Run R J St p m → R m x t → Run R J St (.step p x t) t
+  | join {l r a b x t} : Run R J St l a → Run R J St r b → J a b x t →
+      Run R J St (.join l r x t) t
 
 theorem Run.mono {R Q : List Word → List Word → List Word → Prop}
     {J K : List Word → List Word → List Word → List Word → Prop}
     (sub : ∀ s x t, R s x t → Q s x t) (subj : ∀ l r x t, J l r x t → K l r x t)
-    {s t : List Word} {log : Log} (h : Run R J s log t) : Run Q K s log t := by
+    {St : List Word → Prop} {t : List Word} {log : Log} (h : Run R J St log t) :
+    Run Q K St log t := by
   induction h with
-  | leaf => exact .leaf
+  | leaf st => exact .leaf st
   | step _ rel ih => exact .step ih (sub _ _ _ rel)
   | join _ _ rel ihl ihr => exact .join ihl ihr (subj _ _ _ _ rel)
 
-/-- Without joins a tree history is a chain. -/
+/-- A history whose starts satisfy `St` is one whose starts satisfy any
+    weaker `St'`: at `St' := (· = start)` it is a history from `start`. -/
+theorem Run.weaken {R : List Word → List Word → List Word → Prop}
+    {J : List Word → List Word → List Word → List Word → Prop}
+    {St St' : List Word → Prop} {t : List Word} {log : Log} (h : Run R J St log t)
+    (sub : ∀ s, St s → St' s) : Run R J St' log t := by
+  induction h with
+  | leaf st => exact .leaf (sub _ st)
+  | step _ rel ih => exact .step ih rel
+  | join _ _ rel ihl ihr => exact .join ihl ihr rel
+
+/-- Every history has a leaf, so some start satisfies `St`. -/
+theorem Run.start {R : List Word → List Word → List Word → Prop}
+    {J : List Word → List Word → List Word → List Word → Prop}
+    {St : List Word → Prop} {t : List Word} {log : Log} (h : Run R J St log t) :
+    ∃ s, St s := by
+  induction h with
+  | leaf st => exact ⟨_, st⟩
+  | step _ _ ih => exact ih
+  | join _ _ _ ihl _ => exact ihl
+
+/-- Without joins a tree history is a chain from its leaf's start. -/
 theorem Run.chain {R : List Word → List Word → List Word → Prop}
     {J : List Word → List Word → List Word → List Word → Prop}
-    (H : Compress) (G : Combine) (none : ∀ l r x t, ¬ J l r x t)
-    {s t : List Word} {log : Log} (h : Run R J s log t) :
-    ∃ es, es.length = log.size ∧ Executed R s es t ∧ rolling H es = log.digest H G := by
+    (L : Leaf) (H : Compress) (G : Combine) (none : ∀ l r x t, ¬ J l r x t)
+    {St : List Word → Prop} {t : List Word} {log : Log} (h : Run R J St log t) :
+    ∃ s es, St s ∧ es.length = log.size ∧ Executed R s es t ∧
+      rolling H (L s) es = log.digest L H G := by
   induction h with
-  | leaf => exact ⟨[], rfl, .nil, rfl⟩
+  | leaf st => exact ⟨_, [], st, rfl, .nil, rfl⟩
   | step _ rel ih =>
-    obtain ⟨es, n, ex, roll⟩ := ih
-    exact ⟨⟨_,_⟩ :: es, by simp [Log.size, n], .push ex rel, by simp [rolling, Log.digest, roll]⟩
+    obtain ⟨s, es, st, n, ex, roll⟩ := ih
+    exact ⟨s, ⟨_,_⟩ :: es, st, by simp [Log.size, n], .push ex rel,
+      by simp [rolling, Log.digest, roll]⟩
   | join _ _ rel => exact absurd rel (none _ _ _ _)
 
 /-- The input of one digest evaluation. -/
 inductive Node where
-  | leaf
+  | leaf (s : List Word)
   | step (d : Hash) (x t : List Word)
   | join (l r : Hash) (x t : List Word)
 
-def Node.eval (H : Compress) (G : Combine) : Node → Hash
-  | .leaf => fun _ => 0
+def Node.eval (L : Leaf) (H : Compress) (G : Combine) : Node → Hash
+  | .leaf s => L s
   | .step d x t => H d x t
   | .join l r x t => G l r x t
 
-def Log.node (H : Compress) (G : Combine) : Log → Node
-  | .leaf => .leaf
-  | .step p x t => .step (p.digest H G) x t
-  | .join l r x t => .join (l.digest H G) (r.digest H G) x t
+def Log.node (L : Leaf) (H : Compress) (G : Combine) : Log → Node
+  | .leaf s => .leaf s
+  | .step p x t => .step (p.digest L H G) x t
+  | .join l r x t => .join (l.digest L H G) (r.digest L H G) x t
 
-theorem Log.digest_node (H : Compress) (G : Combine) (u : Log) :
-    u.digest H G = (u.node H G).eval H G := by
+theorem Log.digest_node (L : Leaf) (H : Compress) (G : Combine) (u : Log) :
+    u.digest L H G = (u.node L H G).eval L H G := by
   cases u <;> rfl
 
-/-- Two distinct digest inputs with one output, where the constant leaf
-    digest counts as the output of the empty input. -/
-def Collision (H : Compress) (G : Combine) : Prop :=
-  ∃ m n : Node, m ≠ n ∧ m.eval H G = n.eval H G
+/-- Two distinct digest inputs with one output, where a leaf's start is
+    the input of the leaf digest `L`. -/
+def Collision (L : Leaf) (H : Compress) (G : Combine) : Prop :=
+  ∃ m n : Node, m ≠ n ∧ m.eval L H G = n.eval L H G
 
 /-- Two logs with one digest are equal or exhibit a collision. No size is
-    compared: a leaf against an inner node is already a collision. -/
-theorem Log.inj (H : Compress) (G : Combine) (u : Log) :
-    ∀ v : Log, u.digest H G = v.digest H G → u = v ∨ Collision H G := by
+    compared: a leaf against an inner node is already a collision, and so
+    are two leaves at distinct starts with one digest. -/
+theorem Log.inj (L : Leaf) (H : Compress) (G : Combine) (u : Log) :
+    ∀ v : Log, u.digest L H G = v.digest L H G → u = v ∨ Collision L H G := by
   induction u with
-  | leaf =>
+  | leaf s =>
     intro v eq
     cases v with
-    | leaf => exact .inl rfl
-    | step p x t => exact .inr ⟨.leaf, .step (p.digest H G) x t, by simp, eq⟩
+    | leaf s' =>
+      by_cases same : s = s'
+      · exact .inl (same ▸ rfl)
+      · exact .inr ⟨.leaf s, .leaf s', by simpa using same, eq⟩
+    | step p x t => exact .inr ⟨.leaf s, .step (p.digest L H G) x t, by simp, eq⟩
     | join l r x t =>
-      exact .inr ⟨.leaf, .join (l.digest H G) (r.digest H G) x t, by simp, eq⟩
+      exact .inr ⟨.leaf s, .join (l.digest L H G) (r.digest L H G) x t, by simp, eq⟩
   | step p x t ih =>
     intro v eq
     cases v with
-    | leaf => exact .inr ⟨.step (p.digest H G) x t, .leaf, by simp, eq⟩
+    | leaf s => exact .inr ⟨.step (p.digest L H G) x t, .leaf s, by simp, eq⟩
     | join l r y u =>
-      exact .inr ⟨.step (p.digest H G) x t, .join (l.digest H G) (r.digest H G) y u,
+      exact .inr ⟨.step (p.digest L H G) x t, .join (l.digest L H G) (r.digest L H G) y u,
         by simp, eq⟩
     | step q y u =>
-      by_cases same : p.digest H G = q.digest H G ∧ x = y ∧ t = u
+      by_cases same : p.digest L H G = q.digest L H G ∧ x = y ∧ t = u
       · obtain ⟨d, rfl, rfl⟩ := same
         rcases ih q d with rfl | c
         · exact .inl rfl
         · exact .inr c
-      · exact .inr ⟨.step (p.digest H G) x t, .step (q.digest H G) y u,
+      · exact .inr ⟨.step (p.digest L H G) x t, .step (q.digest L H G) y u,
           by simpa using same, eq⟩
   | join l r x t ihl ihr =>
     intro v eq
     cases v with
-    | leaf => exact .inr ⟨.join (l.digest H G) (r.digest H G) x t, .leaf, by simp, eq⟩
+    | leaf s => exact .inr ⟨.join (l.digest L H G) (r.digest L H G) x t, .leaf s, by simp, eq⟩
     | step q y u =>
-      exact .inr ⟨.join (l.digest H G) (r.digest H G) x t, .step (q.digest H G) y u,
+      exact .inr ⟨.join (l.digest L H G) (r.digest L H G) x t, .step (q.digest L H G) y u,
         by simp, eq⟩
     | join l' r' y u =>
-      by_cases same : l.digest H G = l'.digest H G ∧ r.digest H G = r'.digest H G ∧
+      by_cases same : l.digest L H G = l'.digest L H G ∧ r.digest L H G = r'.digest L H G ∧
           x = y ∧ t = u
       · obtain ⟨dl, dr, rfl, rfl⟩ := same
         rcases ihl l' dl with rfl | c
@@ -626,10 +681,10 @@ theorem Log.inj (H : Compress) (G : Combine) (u : Log) :
           · exact .inl rfl
           · exact .inr c
         · exact .inr c
-      · exact .inr ⟨.join (l.digest H G) (r.digest H G) x t,
-          .join (l'.digest H G) (r'.digest H G) y u, by simpa using same, eq⟩
+      · exact .inr ⟨.join (l.digest L H G) (r.digest L H G) x t,
+          .join (l'.digest L H G) (r'.digest L H G) y u, by simpa using same, eq⟩
 
-#assert_std_axioms Run.mono Run.chain Log.inj
+#assert_std_axioms Run.mono Run.weaken Run.start Run.chain Log.inj
 
 /-! ## The comb of a Join -/
 
@@ -651,7 +706,8 @@ inductive Comb (J : List Word → List Word → List Word → List Word → Prop
 
 section Comb
 variable {R : List Word → List Word → List Word → Prop}
-  {J : List Word → List Word → List Word → List Word → Prop} {H : Compress} {G : Combine}
+  {J : List Word → List Word → List Word → List Word → Prop} {L : Leaf} {H : Compress}
+  {G : Combine}
 
 theorem Comb.two_le {gs : List Frame} {f : Frame} (h : Comb J G gs f) : 2 ≤ gs.length := by
   cases h <;> simp
@@ -680,13 +736,13 @@ theorem Comb.inv {l r f : Frame} {gs : List Frame} (h : Comb J G (l :: r :: gs) 
     frames are children reached by logs of their sizes is reached by the
     nested binary `Log.join` of those logs, of size `l0.size` plus the
     children's sizes plus one per application. -/
-theorem Comb.logs {s : List Word} {f : Frame} (rest : List (Child ι)) :
+theorem Comb.logs {St : List Word → Prop} {f : Frame} (rest : List (Child ι)) :
     ∀ (r : Frame) (l0 : Log), Comb J G (r :: rest.map Child.frame) f →
-    Run R J s l0 r.state → l0.digest H G = r.digest →
-    (∀ c ∈ rest, ∃ log : Log, log.size = value c.count ∧ Run R J s log c.frame.state ∧
-      log.digest H G = c.frame.digest) →
+    Run R J St l0 r.state → l0.digest L H G = r.digest →
+    (∀ c ∈ rest, ∃ log : Log, log.size = value c.count ∧ Run R J St log c.frame.state ∧
+      log.digest L H G = c.frame.digest) →
     ∃ log : Log, log.size = l0.size + (rest.map fun c => value c.count).sum + rest.length ∧
-      Run R J s log f.state ∧ log.digest H G = f.digest := by
+      Run R J St log f.state ∧ log.digest L H G = f.digest := by
   induction rest with
   | nil => intro r l0 comb; exact absurd comb.two_le (by simp)
   | cons c rest ih =>
@@ -730,7 +786,9 @@ def Child.pending (k : Keys ι) (q : List E × Child ι) : Pending ι :=
   ⟨q.1, k.digest q.2.kind, q.2.frame, q.2.count, q.2.carry, q.2.x, q.2.w, q.2.c⟩
 
 /-- A family of proof experiments under one fixed registration. `A` indexes
-    the retained public anchor and `start` is the registered first state.
+    the retained public anchor and `start a s` says that the registration
+    admits `s` as the first state of a history under `a`: `s = start` for a
+    constant start, `hash s = C` for a registered checkpoint `C`.
     The reverse tape identifying each shell is part of the extraction
     experiment, not an independently selectable string after the verifier
     has accepted: it is one linear order of the fold coins of the whole
@@ -739,8 +797,7 @@ def Child.pending (k : Keys ι) (q : List E × Child ι) : Pending ι :=
     proof-dependent equations with proposed static answers. It does not
     include an external acceptance flag. -/
 structure Experiment (A : Type) (ι : Type) where
-  start : A → List Word
-  sfq : A → Prop
+  start : A → List Word → Prop
   shell : List E → Digest → A → Frame → Counter → Carry ι → Prop
   pending : List E → Digest → A → Frame → Counter → Carry ι → (ι → E) → E → E → Prop
   /-- The children of a shared-opening Join together: the equations of
@@ -756,15 +813,16 @@ variable {A : Type}
     extraction experiment accepts under the four keys. Nothing in Lean
     instantiates it for the Rust keys. Each field names its discharger.
 
-    * `base`: an accepted leaf has a valid anchor (trivially, for a
-      registered constant start), the registered start, the empty digest,
-      size zero and the neutral carry. A theorem for a registration with a
-      constant start: `CycleBase.base_field` proves this field for the
-      experiment whose Base shells are the tables on which the Base key's
-      two Lean pieces hold (`Work.Base.template`, `Leaf.template`). Left to
-      the cryptographic assumptions: that an accepted Base receipt has such
-      a table (knowledge soundness of the Slab proof under the Base key,
-      and Fiat–Shamir for its transcript).
+    * `base`: an accepted leaf states a start `s` the registration admits,
+      its state is `s`, its digest the leaf digest `L s`, its size zero and
+      its carry neutral. A theorem for the registered Base key:
+      `CycleBase.base_field` proves this field for the experiment whose
+      Base shells are the tables on which the Base key's two Lean pieces
+      hold (`Work.Base.template`, `Leaf.template`), at the start predicate
+      and leaf digest that template publishes. Left to the cryptographic
+      assumptions: that an accepted Base receipt has such a table
+      (knowledge soundness of the Slab proof under the Base key, and
+      Fiat–Shamir for its transcript).
     * `step`: an accepted Step shell exposes a child statement `g` of some
       kind `κ`, the child's key digest selected by `κ`, the line-fold
       equations of `Link`, size `old + 1`, the registered relation `R` from
@@ -817,10 +875,10 @@ variable {A : Type}
     until the lowering is established for the real keys. -/
 structure Residual (R : List Word → List Word → List Word → Prop)
     (J : List Word → List Word → List Word → List Word → Prop)
-    (H : Compress) (G : Combine)
+    (L : Leaf) (H : Compress) (G : Combine)
     (k : Keys ι) (p : Play ι) (e : Experiment A ι) : Prop where
   base : ∀ tape a f c y, e.shell tape k.base a f c y →
-    e.sfq a ∧ f.state = e.start a ∧ f.digest = (fun _ => 0) ∧ value c = 0 ∧ y = neutral
+    ∃ s, e.start a s ∧ f.state = s ∧ f.digest = L s ∧ value c = 0 ∧ y = neutral
   step : ∀ tape a f new out, e.shell tape k.step a f new out →
     ∃ t b past g old κ prev x w c, tape = t :: b :: past ∧
       Link k p past b t κ prev out x w c ∧
@@ -853,66 +911,66 @@ structure Residual (R : List Word → List Word → List Word → Prop)
 
 variable {R : List Word → List Word → List Word → Prop}
   {J : List Word → List Word → List Word → List Word → Prop}
-  {H : Compress} {G : Combine} {k : Keys ι}
+  {L : Leaf} {H : Compress} {G : Combine} {k : Keys ι}
 
-/-- The extracted lineage of an accepted receipt: leaves at the registered
-    start, and one application of `R`, or a comb of applications of `J`,
-    with a true carry at every inner node. A Join node records which Join
-    key accepted it and that its children are as many as that key's
-    arity. -/
+/-- The extracted lineage of an accepted receipt: leaves at starts the
+    registration admits, with the leaf digest of their start, and one
+    application of `R`, or a comb of applications of `J`, with a true carry
+    at every inner node. A Join node records which Join key accepted it and
+    that its children are as many as that key's arity. -/
 inductive History (R : List Word → List Word → List Word → Prop)
     (J : List Word → List Word → List Word → List Word → Prop)
-    (H : Compress) (G : Combine)
+    (L : Leaf) (H : Compress) (G : Combine)
     (k : Keys ι) (e : Experiment A ι) (a : A) :
     List E → Counter → Frame → Carry ι → Prop where
-  | leaf {tape f c} : value c = 0 → e.sfq a → f.state = e.start a →
-      f.digest = (fun _ => 0) → History R J H G k e a tape c f neutral
+  | leaf {tape f c} (s : List Word) : value c = 0 → e.start a s → f.state = s →
+      f.digest = L s → History R J L H G k e a tape c f neutral
   | step {past old g prev b t new f out} :
-      History R J H G k e a past old g prev →
+      History R J L H G k e a past old g prev →
       value new = value old + 1 →
       R g.state f.pub f.state → H g.digest f.pub f.state = f.digest →
       out.Holds k.maps →
-      History R J H G k e a (t::b::past) new f out
+      History R J L H G k e a (t::b::past) new f out
   | join {cs : List (Child ι)} {ss : List E} {new : Counter} {f : Frame} {out : Carry ι}
       (o : Opening) :
       cs.length = k.fan o →
-      (∀ q ∈ placed [] cs, History R J H G k e a q.1 q.2.count q.2.frame q.2.carry) →
+      (∀ q ∈ placed [] cs, History R J L H G k e a q.1 q.2.count q.2.frame q.2.carry) →
       value new = (cs.map fun c => value c.count).sum + (cs.length - 1) →
       Comb J G (cs.map Child.frame) f →
       out.Holds k.maps →
-      History R J H G k e a (ss.reverse ++ drawn (stacked [] cs) cs) new f out
+      History R J L H G k e a (ss.reverse ++ drawn (stacked [] cs) cs) new f out
 
 theorem History.reaches {e : Experiment A ι} {a : A}
     {tape : List E} {count : Counter} {f : Frame} {y : Carry ι}
-    (tr : History R J H G k e a tape count f y) :
-    e.sfq a ∧ y.Holds k.maps ∧
+    (tr : History R J L H G k e a tape count f y) :
+    y.Holds k.maps ∧
     ∃ log : Log, log.size = value count ∧ Run R J (e.start a) log f.state ∧
-      log.digest H G = f.digest := by
+      log.digest L H G = f.digest := by
   induction tr with
-  | leaf z sfq st dg =>
-    refine ⟨sfq, neutral_valid k, .leaf, by simp [Log.size, z], ?_, ?_⟩
-    · rw [st]
-      exact .leaf
+  | leaf s z st hs dg =>
+    refine ⟨neutral_valid k, .leaf s, by simp [Log.size, z], ?_, ?_⟩
+    · rw [hs]
+      exact .leaf st
     · rw [dg]
       rfl
   | step _ inc rel dig ok ih =>
-    obtain ⟨sfq,_,log,n,run,d⟩ := ih
-    refine ⟨sfq, ok, .step log _ _, by simp [Log.size, n, inc], .step run rel, ?_⟩
+    obtain ⟨_,log,n,run,d⟩ := ih
+    refine ⟨ok, .step log _ _, by simp [Log.size, n, inc], .step run rel, ?_⟩
     simp only [Log.digest, d]
     exact dig
   | @join cs ss new f out o _ _ inc comb ok ih =>
     cases cs with
     | nil => exact absurd comb.two_le (by simp)
     | cons c rest =>
-      obtain ⟨sfq, _, l0, n0, run0, dig0⟩ := ih (c.coins ++ [], c) List.mem_cons_self
+      obtain ⟨_, l0, n0, run0, dig0⟩ := ih (c.coins ++ [], c) List.mem_cons_self
       have kids : ∀ d ∈ rest, ∃ log : Log, log.size = value d.count ∧
-          Run R J (e.start a) log d.frame.state ∧ log.digest H G = d.frame.digest := by
+          Run R J (e.start a) log d.frame.state ∧ log.digest L H G = d.frame.digest := by
         intro d hd
         obtain ⟨tape, mem⟩ := mem_placed (before := c.coins ++ []) hd
-        obtain ⟨_, _, log, n, run, dig⟩ := ih (tape, d) (List.mem_cons_of_mem _ mem)
+        obtain ⟨_, log, n, run, dig⟩ := ih (tape, d) (List.mem_cons_of_mem _ mem)
         exact ⟨log, n, run, dig⟩
       obtain ⟨log, n, run, dig⟩ := Comb.logs rest c.frame l0 comb run0 dig0 kids
-      refine ⟨sfq, ok, log, ?_, run, dig⟩
+      refine ⟨ok, log, ?_, run, dig⟩
       rw [n, n0, inc]
       simp only [List.map_cons, List.sum_cons, List.length_cons]
       omega
@@ -943,7 +1001,7 @@ def Children (J : List Word → List Word → List Word → List Word → Prop) 
     every arity `k.fan .closed`.
     Undischarged premise: `Residual` (fields `join`, `resolve`). -/
 theorem closed_children {e : Experiment A ι} {p : Play ι}
-    (res : Residual R J H G k p e) (a : A) (tape : List E) (f : Frame)
+    (res : Residual R J L H G k p e) (a : A) (tape : List E) (f : Frame)
     (count : Counter) (y : Carry ι)
     (outer : e.shell tape k.join a f count y)
     (last : y.Holds k.maps) (clean : ¬Leak budget p k.maps tape) :
@@ -966,7 +1024,7 @@ theorem closed_children {e : Experiment A ι} {p : Play ι}
     `k.fan .shared`.
     Undischarged premise: `Residual` (fields `shared`, `resolve2`). -/
 theorem shared_children {e : Experiment A ι} {p : Play ι}
-    (res : Residual R J H G k p e) (a : A) (tape : List E) (f : Frame)
+    (res : Residual R J L H G k p e) (a : A) (tape : List E) (f : Frame)
     (count : Counter) (y : Carry ι)
     (outer : e.shell tape k.shared a f count y)
     (last : y.Holds k.maps) (clean : ¬Leak budget p k.maps tape) :
@@ -978,17 +1036,17 @@ theorem shared_children {e : Experiment A ι} {p : Play ι}
     fun q mem => ⟨acc q mem, (each q.2 (placed_mem mem)).1⟩, ok, inc, comb⟩
 
 private theorem lineage {e : Experiment A ι} {p : Play ι}
-    (localOK : Residual R J H G k p e) (a : A) (n : Nat) :
+    (localOK : Residual R J L H G k p e) (a : A) (n : Nat) :
     ∀ (tape : List E), tape.length = n → ∀ (κ : Kind) (count : Counter) (f : Frame)
       (y : Carry ι), e.shell tape (k.digest κ) a f count y → y.Holds k.maps →
-      ¬Leak budget p k.maps tape → History R J H G k e a tape count f y := by
+      ¬Leak budget p k.maps tape → History R J L H G k e a tape count f y := by
   induction n using Nat.strongRecOn with
   | _ n ih =>
     intro tape len κ count f y outer last clean
     cases κ with
     | base =>
-      obtain ⟨sfq,st,dg,z,rfl⟩ := localOK.base tape a f count y outer
-      exact .leaf z sfq st dg
+      obtain ⟨s,st,hs,dg,z,rfl⟩ := localOK.base tape a f count y outer
+      exact .leaf s z st hs dg
     | step =>
       obtain ⟨t,b,past,g,old,κ',prev,x,w,c,rfl,h,inc,rel,dig,pend⟩ :=
         localOK.step tape a f count y outer
@@ -1020,11 +1078,11 @@ private theorem lineage {e : Experiment A ι} {p : Play ι}
     true final carry and no earlier fold failure has a complete lineage.
     The measure is the tape: no assumption is made about any child. -/
 theorem induction_at {e : Experiment A ι} {p : Play ι}
-    (localOK : Residual R J H G k p e) (a : A)
+    (localOK : Residual R J L H G k p e) (a : A)
     (tape : List E) (κ : Kind) (count : Counter) (f : Frame) (y : Carry ι)
     (outer : e.shell tape (k.digest κ) a f count y)
     (last : y.Holds k.maps) (clean : ¬Leak budget p k.maps tape) :
-    History R J H G k e a tape count f y :=
+    History R J L H G k e a tape count f y :=
   lineage localOK a tape.length tape rfl κ count f y outer last clean
 
 #assert_std_axioms closed_children shared_children History.reaches induction_at
@@ -1037,11 +1095,11 @@ theorem induction_at {e : Experiment A ι} {p : Play ι}
     pre-challenge cuts must be explained by a single adaptive strategy. -/
 def Failure (A : Type) (R : List Word → List Word → List Word → Prop)
     (J : List Word → List Word → List Word → List Word → Prop)
-    (H : Compress) (G : Combine)
+    (L : Leaf) (H : Compress) (G : Combine)
     (k : Keys ι) (p : Play ι) (κ : Kind) (count : Counter) (coins : List E) : Prop :=
-  ∃ (e : Experiment A ι) (a : A) (f : Frame) (y : Carry ι), Residual R J H G k p e ∧
+  ∃ (e : Experiment A ι) (a : A) (f : Frame) (y : Carry ι), Residual R J L H G k p e ∧
     e.shell coins.reverse (k.digest κ) a f count y ∧ y.Holds k.maps ∧
-    ¬ History R J H G k e a coins.reverse count f y
+    ¬ History R J L H G k e a coins.reverse count f y
 
 private noncomputable def escaped (k : Keys ι) (p : Play ι) (coins : List E) : Bool := by
   classical
@@ -1075,11 +1133,11 @@ private theorem escape (k : Keys ι) (p : Play ι)
     rounds. -/
 noncomputable def failures (A : Type) (R : List Word → List Word → List Word → Prop)
     (J : List Word → List Word → List Word → List Word → Prop)
-    (H : Compress) (G : Combine) (k : Keys ι) (p : Play ι) (κ : Kind) (count : Counter)
+    (L : Leaf) (H : Compress) (G : Combine) (k : Keys ι) (p : Play ι) (κ : Kind) (count : Counter)
     (rounds : Nat) (S : List E) : Nat := by
   classical
   exact ((Twist.tuples S rounds).filter fun xs =>
-    decide (Failure A R J H G k p κ count xs)).length
+    decide (Failure A R J L H G k p κ count xs)).length
 
 /-- Divide by |S|^(rounds+1) for the conditional algebraic loss: at most
     `81 * rounds / |S|`. Every round is charged the line degree 81, which
@@ -1091,15 +1149,15 @@ noncomputable def failures (A : Type) (R : List Word → List Word → List Word
     for the Rust keys (docs/notes/cycle-degree.md argues them by hand). -/
 theorem adaptive (A : Type) (R : List Word → List Word → List Word → Prop)
     (J : List Word → List Word → List Word → List Word → Prop)
-    (H : Compress) (G : Combine)
+    (L : Leaf) (H : Compress) (G : Combine)
     (k : Keys ι) (p : Play ι) (κ : Kind) (count : Counter) (rounds : Nat)
     (hw : Bounded 81 k.maps.weight) (hc : Bounded 80 k.maps.correction)
     (S : List E) (nd : S.Nodup) :
-    failures A R J H G k p κ count rounds S * S.length ≤
+    failures A R J L H G k p κ count rounds S * S.length ≤
       81 * rounds * S.length^rounds := by
   classical
   let h := escaped k p
-  have inc : failures A R J H G k p κ count rounds S ≤
+  have inc : failures A R J L H G k p κ count rounds S ≤
       ((Twist.tuples S rounds).filter h).length := by
     unfold failures
     apply Twist.length_filter_mono
@@ -1122,12 +1180,12 @@ set_option exponentiation.threshold 321 in
 /-- `adaptive` over all of GF(2^320). Same undischarged premises. -/
 theorem full_field (A : Type) (R : List Word → List Word → List Word → Prop)
     (J : List Word → List Word → List Word → List Word → Prop)
-    (H : Compress) (G : Combine)
+    (L : Leaf) (H : Compress) (G : Combine)
     (k : Keys ι) (p : Play ι) (κ : Kind) (count : Counter) (rounds : Nat)
     (hw : Bounded 81 k.maps.weight) (hc : Bounded 80 k.maps.correction) :
-    failures A R J H G k p κ count rounds BinExt320.elems * 2^320 ≤
+    failures A R J L H G k p κ count rounds BinExt320.elems * 2^320 ≤
       81 * rounds * (2^320)^rounds := by
-  have h := adaptive A R J H G k p κ count rounds hw hc BinExt320.elems BinExt320.nodup_elems
+  have h := adaptive A R J L H G k p κ count rounds hw hc BinExt320.elems BinExt320.nodup_elems
   rw [BinExt320.length_elems] at h
   exact h
 
@@ -1145,86 +1203,95 @@ def Decision (k : Keys ι) (e : Experiment A ι) (a : A) (f : Frame) (κ : Kind)
   ∃ y, e.shell coins.reverse (k.digest κ) a f count y ∧ y.Holds k.maps
 
 /-- **The statement of an accepted receipt, for any registered relations.**
-    Outside the failure event the anchor is valid and the state is the
-    root of a tree with exactly `value count` inner nodes, leaves at the
-    registered start, Steps applying `R` and Joins applying `J`, whose
-    published words have tree digest `f.digest`.
+    Outside the failure event the state is the root of a tree with exactly
+    `value count` inner nodes, every leaf at a start the registration
+    admits under the anchor, Steps applying `R` and Joins applying `J`,
+    whose leaves' starts and published words have tree digest `f.digest`.
     Undischarged premise: `Residual`. -/
-theorem reaches (res : Residual R J H G k p e) (ok : Decision k e a f κ count coins)
-    (clean : ¬ Failure A R J H G k p κ count coins) :
-    e.sfq a ∧ ∃ log : Log, log.size = value count ∧
-      Run R J (e.start a) log f.state ∧ log.digest H G = f.digest := by
+theorem reaches (res : Residual R J L H G k p e) (ok : Decision k e a f κ count coins)
+    (clean : ¬ Failure A R J L H G k p κ count coins) :
+    ∃ log : Log, log.size = value count ∧
+      Run R J (e.start a) log f.state ∧ log.digest L H G = f.digest := by
   obtain ⟨y,accepted,last⟩ := ok
-  have tr : History R J H G k e a coins.reverse count f y :=
+  have tr : History R J L H G k e a coins.reverse count f y :=
     Classical.byContradiction fun h =>
       clean ⟨e,a,f,y,res,accepted,last,h⟩
-  obtain ⟨sfq,_,log⟩ := tr.reaches
-  exact ⟨sfq,log⟩
+  exact tr.reaches.2
 
-/-- A registration without a Join key: the state is reached from the
-    registered start by exactly `value count` applications of `R` whose
-    published words have rolling digest `f.digest`.
+/-- A registration without a Join key: the state is reached from a start
+    `s` the registration admits by exactly `value count` applications of
+    `R` whose published words have rolling digest `f.digest` from the leaf
+    digest `L s`.
     Undischarged premise: `Residual`. -/
-theorem reaches_chain (res : Residual R (fun _ _ _ _ => False) H G k p e)
+theorem reaches_chain (res : Residual R (fun _ _ _ _ => False) L H G k p e)
     (ok : Decision k e a f κ count coins)
-    (clean : ¬ Failure A R (fun _ _ _ _ => False) H G k p κ count coins) :
-    e.sfq a ∧ ∃ es, es.length = value count ∧
-      Executed R (e.start a) es f.state ∧ rolling H es = f.digest := by
-  obtain ⟨sfq,log,n,run,d⟩ := reaches res ok clean
-  obtain ⟨es,len,exec,roll⟩ := run.chain H G (fun _ _ _ _ h => h)
-  exact ⟨sfq,es,len.trans n,exec,roll.trans d⟩
+    (clean : ¬ Failure A R (fun _ _ _ _ => False) L H G k p κ count coins) :
+    ∃ s es, e.start a s ∧ es.length = value count ∧
+      Executed R s es f.state ∧ rolling H (L s) es = f.digest := by
+  obtain ⟨log,n,run,d⟩ := reaches res ok clean
+  obtain ⟨s,es,st,len,exec,roll⟩ := run.chain L H G (fun _ _ _ _ h => h)
+  exact ⟨s,es,st,len.trans n,exec,roll.trans d⟩
 
-/-- A separately retained tree of requests fixes the digest. A different
-    executed tree gives a collision of the digest functions.
+/-- A separately retained tree of requests, with the start of each of its
+    leaves, fixes the digest. A different executed tree gives a collision
+    of the digest functions.
     Undischarged premise: `Residual`. -/
-theorem checked_tree (res : Residual R J H G k p e) (ok : Decision k e a f κ count coins)
-    (want : Log) (pinned : want.digest H G = f.digest) :
-    (e.sfq a ∧ Run R J (e.start a) want f.state) ∨ Collision H G ∨
-    Failure A R J H G k p κ count coins := by
-  by_cases fail : Failure A R J H G k p κ count coins
+theorem checked_tree (res : Residual R J L H G k p e) (ok : Decision k e a f κ count coins)
+    (want : Log) (pinned : want.digest L H G = f.digest) :
+    Run R J (e.start a) want f.state ∨ Collision L H G ∨
+    Failure A R J L H G k p κ count coins := by
+  by_cases fail : Failure A R J L H G k p κ count coins
   · exact .inr (.inr fail)
-  obtain ⟨sfq,log,_,run,eq⟩ := reaches res ok fail
-  rcases Log.inj H G log want (eq.trans pinned.symm) with rfl | c
-  · exact .inl ⟨sfq,run⟩
+  obtain ⟨log,_,run,eq⟩ := reaches res ok fail
+  rcases Log.inj L H G log want (eq.trans pinned.symm) with rfl | c
+  · exact .inl run
   · exact .inr (.inl c)
 
-/-- The chain form: a retained request list fixes both the length and the
-    ordered digest. A different executed sequence gives a located
-    collision between the receiver's and the extracted inputs at one index.
+/-- The chain form: a retained start `s0` and request list fix the start,
+    the length and the ordered digest. A different executed sequence gives
+    a located collision between the receiver's and the extracted inputs at
+    one index, or two distinct starts with one leaf digest.
     Undischarged premise: `Residual`. -/
-theorem checked_request (res : Residual R (fun _ _ _ _ => False) H G k p e)
+theorem checked_request (res : Residual R (fun _ _ _ _ => False) L H G k p e)
     (ok : Decision k e a f κ count coins)
-    (want : List Entry) (len : want.length = value count)
-    (pinned : rolling H want = f.digest) :
-    (e.sfq a ∧ Executed R (e.start a) want f.state) ∨
-    (∃ es, Executed R (e.start a) es f.state ∧ Clash H es want) ∨
-    Failure A R (fun _ _ _ _ => False) H G k p κ count coins := by
-  by_cases fail : Failure A R (fun _ _ _ _ => False) H G k p κ count coins
+    (s0 : List Word) (want : List Entry) (len : want.length = value count)
+    (pinned : rolling H (L s0) want = f.digest) :
+    (e.start a s0 ∧ Executed R s0 want f.state) ∨
+    (∃ s es, e.start a s ∧ Executed R s es f.state ∧
+      (Clash H (L s) (L s0) es want ∨ (s ≠ s0 ∧ L s = L s0))) ∨
+    Failure A R (fun _ _ _ _ => False) L H G k p κ count coins := by
+  by_cases fail : Failure A R (fun _ _ _ _ => False) L H G k p κ count coins
   · exact .inr (.inr fail)
-  obtain ⟨sfq,es,n,exec,eq⟩ := reaches_chain res ok fail
-  rcases unroll H es want (n.trans len.symm) (eq.trans pinned.symm) with rfl | clash
-  · exact .inl ⟨sfq,exec⟩
-  · exact .inr (.inl ⟨es,exec,clash⟩)
+  obtain ⟨s,es,st,n,exec,eq⟩ := reaches_chain res ok fail
+  rcases unroll H (L s) (L s0) es want (n.trans len.symm) (eq.trans pinned.symm) with
+    ⟨leaf, rfl⟩ | clash
+  · by_cases same : s = s0
+    · subst same
+      exact .inl ⟨st,exec⟩
+    · exact .inr (.inl ⟨s,es,st,exec,.inr ⟨same,leaf⟩⟩)
+  · exact .inr (.inl ⟨s,es,st,exec,.inl clash⟩)
 
 open TreeSound DagPcdAndMegacircuit in
 /-- Compose with the conditional soundness of the application anchor.
     Undischarged premises: `Residual`, `TreeSound.Local` for the anchor
-    graph, and `binding`, a hypothesis about the receiver's enrollment. -/
+    graph, and `binding`, a hypothesis about the receiver's enrollment:
+    every start the registration admits under `a` is accepted at `root`. -/
 theorem checked_journal {K D : Type} {n : Nat}
-    (res : Residual R J H G k p e) (ok : Decision k e a f κ count coins)
+    (res : Residual R J L H G k p e) (ok : Decision k e a f κ count coins)
     (g : Graph K D n) (lanes : K → Nat)
     (hash : D → D → D) (legal : K → D → D → D → Prop)
     {accept bad : Fin n → Prop} (tree : Local g (Edge hash legal) lanes accept bad)
-    (root : Fin n) (binding : e.sfq a → accept root)
+    (root : Fin n) (binding : ∀ s, e.start a s → accept root)
     (key : K) (s : Frontier D) (xs : List (Request D))
     (pins : g.claim root = requested hash key s xs) :
     Path legal key s.root xs (xs.foldl (advance hash) s).root ∨
     Located hash legal key s xs ∨
-    (∃ i, InCausalCone g.parents i root ∧ bad i) ∨ Failure A R J H G k p κ count coins := by
-  by_cases fail : Failure A R J H G k p κ count coins
+    (∃ i, InCausalCone g.parents i root ∧ bad i) ∨ Failure A R J L H G k p κ count coins := by
+  by_cases fail : Failure A R J L H G k p κ count coins
   · exact .inr (.inr (.inr fail))
-  · have sfq := (reaches res ok fail).1
-    exact (journal g lanes hash legal tree root (binding sfq) key s xs pins).imp_right
+  · obtain ⟨_,_,run,_⟩ := reaches res ok fail
+    obtain ⟨s0,st⟩ := run.start
+    exact (journal g lanes hash legal tree root (binding s0 st) key s xs pins).imp_right
       (fun hr => hr.imp_right Or.inl)
 
 #assert_std_axioms reaches reaches_chain checked_tree checked_request checked_journal

@@ -271,30 +271,31 @@ theorem executed_path {init : State} {es : List Entry} {t : List Word}
     simp only [List.length_append, List.length_cons, len, Ops.calls, List.length_nil]
     omega
 
-variable {A ι : Type} {H : Compress} {G : Combine} {k : Keys ι} {p : Play ι}
+variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {k : Keys ι} {p : Play ι}
   {e : Experiment A ι} {a : A} {f : Frame} {κ : Kind}
   {count : CycleCounter.Counter} {coins : List LineFold.E}
 
 /-- **The payment cycle**, as the instance of `CycleSound.reaches_chain` at
     the relation of the emitted circuit, for a registration without a Join
-    key. Undischarged premise: `Residual`. -/
+    key whose only start is the words of `init` (`start`, discharged by the
+    receiver's registration). Undischarged premise: `Residual`. -/
 theorem payments
-    (res : Residual (Relation paymentStep ports) (fun _ _ _ _ => False) H G k p e)
+    (res : Residual (Relation paymentStep ports) (fun _ _ _ _ => False) L H G k p e)
     (ok : Decision k e a f κ count coins)
-    (clean : ¬ Failure A (Relation paymentStep ports) (fun _ _ _ _ => False) H G k p κ
+    (clean : ¬ Failure A (Relation paymentStep ports) (fun _ _ _ _ => False) L H G k p κ
       count coins)
-    (init : State) (start : e.start a = init.words) :
-    e.sfq a ∧ ∃ (final : State) (calls : List Call),
+    (init : State) (start : ∀ s, e.start a s → s = init.words) :
+    ∃ (final : State) (calls : List Call),
       f.state = final.words ∧ calls.length = 4 * value count ∧
       Path init calls final ∧ Totals init calls final ∧
       final.total = init.total ∧
       final.payer.toNat + 8 * value count ≤ init.payer.toNat := by
-  obtain ⟨sfq, es, n, exec, _⟩ := reaches_chain res ok clean
-  rw [start] at exec
+  obtain ⟨s, es, st, n, exec, _⟩ := reaches_chain res ok clean
+  obtain rfl := start s st
   obtain ⟨final, calls, eq, len, path⟩ := executed_path exec
   have totals := path.totals
   have strict := totals.strict
-  exact ⟨sfq, final, calls, eq, by omega, path, totals, totals.conserved, by omega⟩
+  exact ⟨final, calls, eq, by omega, path, totals, totals.conserved, by omega⟩
 
 #assert_std_axioms relation_block
 #assert_std_axioms executed_path

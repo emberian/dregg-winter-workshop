@@ -207,9 +207,9 @@ theorem join_segment {E : List Word → List Word → Prop} {l r x t : List Word
     and Joins from the empty leaf ends in the empty segment or in a
     nonempty `E`-path from its start commitment to its end commitment. -/
 theorem run_segments {E : List Word → List Word → Prop} {log : Log} {t : List Word}
-    (run : Run (StepRel E) (JoinRelation segJoin joinPorts) empty log t) : Segment E t := by
+    (run : Run (StepRel E) (JoinRelation segJoin joinPorts) (· = empty) log t) : Segment E t := by
   induction run with
-  | leaf => exact .inl rfl
+  | leaf st => exact .inl st
   | step _ rel ih => exact step_segment ih rel
   | join _ _ rel ihl ihr => exact join_segment ihl ihr rel
 

@@ -85,31 +85,12 @@ def Lanes.Step (h : List Word → List Word) (L : Lanes) (H : Compress) (g f : F
     f.pub = L.ports.pub.map (w (L.copies - 1)) ∧
     f.digest = d L.copies
 
-/-- The rolling digest continued from `d`. Most recent entry first. -/
-def rollingFrom (H : Compress) (d : Hash) : List Entry → Hash
-  | [] => d
-  | e :: es => H (rollingFrom H d es) e.pub e.after
-
-theorem rollingFrom_zero (H : Compress) (es : List Entry) :
-    rollingFrom H (fun _ => 0) es = rolling H es := by
-  induction es with
-  | nil => rfl
-  | cons e es ih =>
-    show H (rollingFrom H (fun _ => 0) es) e.pub e.after = H (rolling H es) e.pub e.after
-    rw [ih]
-
-theorem rollingFrom_append (H : Compress) (d : Hash) (xs ys : List Entry) :
-    rollingFrom H d (xs ++ ys) = rollingFrom H (rollingFrom H d ys) xs := by
-  induction xs with
-  | nil => rfl
-  | cons e xs ih => simp [rollingFrom, ih]
-
 /-- `k` applications of `R` from `g` to `f`, each extending the digest,
     the statement publishing the words of the last. -/
 def Block (R : List Word → List Word → List Word → Prop) (H : Compress) (k : Nat)
     (g f : Frame) : Prop :=
   ∃ es : List Entry, es.length = k ∧ Executed R g.state es f.state ∧
-    rollingFrom H g.digest es = f.digest ∧ es.head?.map (·.pub) = some f.pub
+    rolling H g.digest es = f.digest ∧ es.head?.map (·.pub) = some f.pub
 
 private theorem single {R : List Word → List Word → List Word → Prop} {s t : List Word}
     {es : List Entry} (run : Executed R s es t) (len : es.length = 1) :
@@ -244,13 +225,13 @@ theorem step_iff (len : L.ports.stateIn.length = L.ports.stateOut.length)
   constructor
   · rintro ⟨w, d, sat, first, d0, dig, fs, fp, fd⟩
     have run := lanes_run h L len w g.state sat first L.copies (Nat.le_refl _)
-    have roll : ∀ j ≤ L.copies, rollingFrom H g.digest (hist L w j) = d j := by
+    have roll : ∀ j ≤ L.copies, rolling H g.digest (hist L w j) = d j := by
       intro j
       induction j with
       | zero => intro _; exact d0.symm
       | succ j ih =>
         intro hj
-        simp only [hist, rollingFrom, ent, ih (Nat.le_of_lt hj)]
+        simp only [hist, rolling, ent, ih (Nat.le_of_lt hj)]
         exact (dig j hj).symm
     refine ⟨hist L w L.copies, hist_length L w _, ?_, ?_, ?_⟩
     · rw [fs]
@@ -260,7 +241,7 @@ theorem step_iff (len : L.ports.stateIn.length = L.ports.stateOut.length)
   · rintro ⟨es, elen, run, dig, hd⟩
     obtain ⟨w, sat, chain, hh, ha⟩ := run_lanes h L run
     rw [elen] at sat chain hh ha
-    refine ⟨w, fun j => rollingFrom H g.digest (hist L w j), ⟨sat, ?_⟩, ?_, rfl, ?_, ?_, ?_, ?_⟩
+    refine ⟨w, fun j => rolling H g.digest (hist L w j), ⟨sat, ?_⟩, ?_, rfl, ?_, ?_, ?_, ?_⟩
     · intro l hl
       have := chain (l + 1) hl
       exact (zip_eq (w (l + 1)) (w l) _ _ len).2 this
@@ -269,7 +250,7 @@ theorem step_iff (len : L.ports.stateIn.length = L.ports.stateOut.length)
     · rw [← ha]; simp [hk, after]
     · have : (hist L w L.copies).head?.map (·.pub) = some f.pub := by rw [hh]; exact hd
       simpa [hk, hist, ent] using this.symm
-    · show f.digest = rollingFrom H g.digest (hist L w L.copies)
+    · show f.digest = rolling H g.digest (hist L w L.copies)
       rw [hh]; exact dig.symm
 
 end
@@ -291,7 +272,7 @@ private theorem Executed.append {R : List Word → List Word → List Word → P
 theorem Chain.executed {R : List Word → List Word → List Word → Prop} {H : Compress}
     {k n : Nat} {g f : Frame} (h : Chain (Block R H k) n g f) :
     ∃ es : List Entry, es.length = k * n ∧ Executed R g.state es f.state ∧
-      rollingFrom H g.digest es = f.digest := by
+      rolling H g.digest es = f.digest := by
   induction h with
   | nil => exact ⟨[], by simp, .nil, rfl⟩
   | @push n g m f _ step ih =>
@@ -299,9 +280,9 @@ theorem Chain.executed {R : List Word → List Word → List Word → Prop} {H :
     obtain ⟨xs, xlen, xrun, xdig, _⟩ := step
     refine ⟨xs ++ ys, ?_, Executed.append yrun xrun, ?_⟩
     · simp [xlen, ylen, Nat.mul_succ, Nat.add_comm]
-    · rw [rollingFrom_append, ydig, xdig]
+    · rw [rolling_append, ydig, xdig]
 
-#assert_std_axioms rollingFrom_zero rollingFrom_append Block.one step_iff Chain.executed
+#assert_std_axioms Block.one step_iff Chain.executed
 #assert_std_axioms Hashed.relation_nil
 
 end PanZk.Zkvm.CycleLanes

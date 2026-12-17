@@ -131,13 +131,13 @@ theorem relation_merge {a b : State} {x t : List Word}
 
 /-- Leaves of a tree of receipts. -/
 def leaves : Log → Nat
-  | .leaf => 1
+  | .leaf _ => 1
   | .step p _ _ => leaves p
   | .join l r _ _ => leaves l + leaves r
 
 /-- Step nodes of a tree of receipts. -/
 def steps : Log → Nat
-  | .leaf => 0
+  | .leaf _ => 0
   | .step p _ _ => steps p + 1
   | .join l r _ _ => steps l + steps r
 
@@ -149,11 +149,11 @@ theorem leaves_steps (log : Log) : leaves log + steps log = log.size + 1 := by
   | join l r _ _ hl hr => simp only [leaves, steps, Log.size]; omega
 
 theorem run_shards {init : State} {log : Log} {t : List Word}
-    (h : Run (Relation paymentStep ports) (JoinRelation mergeJoin mergePorts) init.words log t) :
+    (h : Run (Relation paymentStep ports) (JoinRelation mergeJoin mergePorts) (· = init.words) log t) :
     ∃ (final : State) (calls : List Call), t = final.words ∧
       Shards init final (leaves log) calls ∧ calls.length = 4 * steps log := by
   induction h with
-  | leaf => exact ⟨init, [], rfl, .leaf, rfl⟩
+  | leaf st => exact ⟨init, [], st, .leaf, rfl⟩
   | step _ rel ih =>
     obtain ⟨mid, calls, eq, sh, len⟩ := ih
     obtain ⟨src, dst, ops, hs, _, ht, block⟩ := relation_block rel
@@ -172,7 +172,7 @@ theorem run_shards {init : State} {log : Log} {t : List Word}
     simp only [List.length_append, la, lb, steps]
     omega
 
-variable {A ι : Type} {H : Compress} {G : Combine} {k : Keys ι} {p : Play ι}
+variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {k : Keys ι} {p : Play ι}
   {e : Experiment A ι} {a : A} {f : Frame} {κ : Kind}
   {count : CycleCounter.Counter} {coins : List LineFold.E}
 
@@ -181,21 +181,22 @@ variable {A ι : Type} {H : Compress} {G : Combine} {k : Keys ι} {p : Play ι}
     accepted state is a book reached from copies of the registered book by
     legal calls and pairwise merges; the tree has `value count` Step and Join
     nodes, four calls per Step, and the balances total the registered total
-    once per leaf. Undischarged premise: `Residual`. -/
+    once per leaf. `start` says the registration's only start is the words
+    of `init`; the receiver's registration discharges it. Undischarged
+    premise: `Residual`. -/
 theorem merged_payments
-    (res : Residual (Relation paymentStep ports) (JoinRelation mergeJoin mergePorts) H G k p e)
+    (res : Residual (Relation paymentStep ports) (JoinRelation mergeJoin mergePorts) L H G k p e)
     (ok : Decision k e a f κ count coins)
     (clean : ¬ Failure A (Relation paymentStep ports) (JoinRelation mergeJoin mergePorts)
-      H G k p κ count coins)
-    (init : State) (start : e.start a = init.words) :
-    e.sfq a ∧ ∃ (log : Log) (final : State) (calls : List Call),
-      log.digest H G = f.digest ∧ f.state = final.words ∧
+      L H G k p κ count coins)
+    (init : State) (start : ∀ s, e.start a s → s = init.words) :
+    ∃ (log : Log) (final : State) (calls : List Call),
+      log.digest L H G = f.digest ∧ f.state = final.words ∧
       leaves log + steps log = value count + 1 ∧ calls.length = 4 * steps log ∧
       Shards init final (leaves log) calls ∧ ShardTotals init (leaves log) calls final := by
-  obtain ⟨sfq, log, n, run, d⟩ := reaches res ok clean
-  rw [start] at run
-  obtain ⟨final, calls, eq, sh, len⟩ := run_shards run
-  exact ⟨sfq, log, final, calls, d, eq, by rw [leaves_steps, n], len, sh, sh.totals⟩
+  obtain ⟨log, n, run, d⟩ := reaches res ok clean
+  obtain ⟨final, calls, eq, sh, len⟩ := run_shards (run.weaken start)
+  exact ⟨log, final, calls, d, eq, by rw [leaves_steps, n], len, sh, sh.totals⟩
 
 #assert_std_axioms relation_merge
 #assert_std_axioms run_shards
