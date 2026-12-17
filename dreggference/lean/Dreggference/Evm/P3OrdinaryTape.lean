@@ -753,12 +753,13 @@ section Emit
 
 /-- The interpreter's memory and order: the prefix stays below the nibble
 tables at register 379, every register below the tape at 5,883, and each run
-length in 16 bits; the two blocks of bit weights lie in the prefix; and no
+length in 16 bits; the two blocks of bit weights lie in the prefix, above the
+inputs; and no
 prefix operation reads the statement projections, registers `q ..< n0`,
 which the interpreter writes only after the prefix. -/
 def fitsOf (n0 q : Nat) (p : Program) : Bool :=
   n0 + p.cut ≤ 379 && n0 + p.ops.size ≤ 5883 && p.cut ≤ p.ops.size && p.ops.size ≤ 16383 &&
-  n0 ≤ p.bits0 && p.bits0 + 32 ≤ n0 + p.cut && p.bits1 + 32 ≤ n0 + p.cut &&
+  n0 ≤ p.bits0 && n0 ≤ p.bits1 && p.bits0 + 32 ≤ n0 + p.cut && p.bits1 + 32 ≤ n0 + p.cut &&
   (List.range p.cut).all fun k => match p.ops[k]? with
     | some (_, a, b) => (decide (a < q) || decide (n0 ≤ a)) && (decide (b < q) || decide (n0 ≤ b))
     | none => true

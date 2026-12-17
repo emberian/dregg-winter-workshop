@@ -71,11 +71,11 @@ theorem reg_lt {r : Nat} (hr : r < 379) : regAt r + 32 ≤ 0x5000 := by unfold r
 
 /-- **The front of the interpreter, after the inputs**: the prefix, both table halves and the
 statement projection take registers below `q` holding the inputs to `Pub`. `wf` is
-`P3OrdinaryDag.program_reads` and the build's `fitsOf`; `hb1` too is a `fitsOf` conjunct; `hcd`
+`P3OrdinaryDag.program_reads` and the build's `fitsOf`; `hcd`
 is the call-data layout and `hproj` the meaning of the projection inputs, both discharged by
 the caller's choice of `inp`. -/
 theorem mid_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = some P3Wide.productFn)
-    (hrank : 0 < rank) (wf : WF p n0 (2 + sb / 24)) (hn : n0 = 2 + sb / 24 + words) (hb1 : n0 ≤ p.bits1)
+    (hrank : 0 < rank) (wf : WF p n0 (2 + sb / 24)) (hn : n0 = 2 + sb / 24 + words)
     (htape : Holds T 0x30000 (bs (P3OrdinaryTape.encode p)))
     (hcd : ∀ i, i < words → Le8 ctx.calldata (sb + 8 * i) (xs i))
     (hproj : ∀ i, i < words → inp (2 + sb / 24 + i) =
@@ -86,7 +86,7 @@ theorem mid_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = som
       (fun s => ∃ F, Line w F [] s ∧ Pub p n0 inp T F) R
       (.seq (P3NativeOrdinary.bitWeights n0 (4 * p.cut)) (.seq (P3NativeOrdinary.buildPart p.bits0 0)
         (.seq (P3NativeOrdinary.buildPart p.bits1 1) (P3NativeOrdinary.publicWords sb (sb + 8 * words))))) := by
-  obtain ⟨⟨hpre, hroom, hcut, hsz⟩, ⟨h0, hb0, hb1'⟩, _⟩ := wf.all
+  obtain ⟨⟨hpre, hroom, hcut, hsz⟩, ⟨h0, hb1, hb0, hb1'⟩, _⟩ := wf.all
   refine hoare_seq (prefix_spec p n0 (2 + sb / 24) inp T hR hE hfn hrank wf htape) ?_
   refine hoare_ex fun F1 => ?_
   intro s ⟨hs, pre⟩
