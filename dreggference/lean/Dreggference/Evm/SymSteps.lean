@@ -5,8 +5,9 @@ import Dreggference.Evm.Sym
 # One Jaune instruction as one tree node
 
 Each lemma takes a decoded instruction at the program counter of a running frame whose stack
-has the instruction's operands on top, and rewrites `Res.of (Frame.run r)` to the run of one
-`Tree` node followed by the run from the next program counter. Every exceptional halt of the
+has the instruction's operands on top, and shows that `Res.of (Frame.run r)` agrees with the run
+of one `Tree` node (`Res.Agrees`) whenever the run from the next program counter agrees with the
+rest of the tree. Every exceptional halt of the
 instruction is accounted for: with the operands present and room on the stack, the only one
 left is running out of gas, which is the `charge` node's own halt.
 -/
@@ -61,9 +62,9 @@ theorem charge_of_machine {r : Frame.Running} {pc' : Nat}
         out.returnData = r.state.machine.returnData)
     (herr : ∀ e out, core r.state.machine = .error (e, out) → r.state.machine.gasLeft < c)
     (hk : ∀ out, core r.state.machine = .ok out →
-      Res.of (Frame.run ⟨pc', r.context, r.state.withMachine out⟩) =
-        k.run env (strip (r.state.withMachine out))) :
-    Res.of (Frame.run r) = (Tree.charge c k).run env (strip r.state) := by
+      (Res.of (Frame.run ⟨pc', r.context, r.state.withMachine out⟩)).Agrees
+        (k.run env (strip (r.state.withMachine out)))) :
+    (Res.of (Frame.run r)).Agrees ((Tree.charge c k).run env (strip r.state)) := by
   rw [res_ofHalt hstep]
   unfold Frame.State.liftMachine
   cases hc : core r.state.machine with
@@ -75,9 +76,9 @@ theorem charge_of_machine {r : Frame.Running} {pc' : Nat}
   | ok out =>
     obtain ⟨hg, hsg, hrd⟩ := hok out hc
     simp only [Tree.run, Res.cont]
-    rw [ite_eq_left (by show c ≤ r.state.machine.gasLeft; omega), hk out hc,
-      strip_withMachine (g := r.state.machine.gasLeft - c) (by omega) hsg hrd]
-    rfl
+    rw [ite_eq_left (by show c ≤ r.state.machine.gasLeft; omega),
+      ← strip_withMachine (out := out) (g := (strip r.state).machine.gasLeft - c) (by show _ = r.state.machine.gasLeft - c; omega) hsg hrd]
+    exact hk out hc
 
 /-! ## The Word family -/
 
@@ -123,9 +124,9 @@ theorem word_charge {r : Frame.Running} {pc' : Nat} {row : WordRow} {k : Tree} {
         | some f => f args ⟨⟨r.pc, r.context⟩, r.state.machine.memory.size,
             r.state.machine.returnData, out.gasLeft⟩ :: rest) →
       out.memory = r.state.machine.memory →
-      Res.of (Frame.run ⟨pc', r.context, r.state.withMachine out⟩) =
-        k.run env (strip (r.state.withMachine out))) :
-    Res.of (Frame.run r) = (Tree.charge (row.cost args) k).run env (strip r.state) := by
+      (Res.of (Frame.run ⟨pc', r.context, r.state.withMachine out⟩)).Agrees
+        (k.run env (strip (r.state.withMachine out)))) :
+    (Res.of (Frame.run r)).Agrees ((Tree.charge (row.cost args) k).run env (strip r.state)) := by
   refine charge_of_machine hstep ?_ ?_ ?_
   · intro out h
     obtain ⟨_, args', rest', hst, hgas, _, _, hsg, hrd⟩ := WordRow.step_ok h
@@ -186,9 +187,9 @@ theorem shuffle_charge {r : Frame.Running} {pc' : Nat} {row : ShuffleRow} {sh : 
     (happ : sh.apply r.state.machine.stack = some stack)
     (hroom : r.state.machine.stack.length < 1024 ∨ sh.grows = false)
     (hk : ∀ out : Machine, out.stack = stack → out.memory = r.state.machine.memory →
-      Res.of (Frame.run ⟨pc', r.context, r.state.withMachine out⟩) =
-        k.run env (strip (r.state.withMachine out))) :
-    Res.of (Frame.run r) = (Tree.charge row.cost k).run env (strip r.state) := by
+      (Res.of (Frame.run ⟨pc', r.context, r.state.withMachine out⟩)).Agrees
+        (k.run env (strip (r.state.withMachine out)))) :
+    (Res.of (Frame.run r)).Agrees ((Tree.charge row.cost k).run env (strip r.state)) := by
   refine charge_of_machine hstep ?_ ?_ ?_
   · intro out h
     obtain ⟨_, hgas, sh', stack', _, _, _, rfl⟩ := ShuffleRow.step_ok h

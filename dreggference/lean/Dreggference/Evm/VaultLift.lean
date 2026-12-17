@@ -38,28 +38,34 @@ def views : List (String × Nat) :=
   [("knownRoots", 0x4e73da7d), ("rootTimestamp", 0xf63f7d8b), ("targetChainFilled", 0xed5944f2),
    ("nullifiers", 0x2997e86b), ("vaultLiability", 0x84bbf259)]
 
-def cfgOf (sel : Nat) : Cfg := { shifts := true, push0 := true, selector := some sel, cdsize := some 36 }
+def cfgOf (sel : Nat) : Cfg :=
+  { features := [.shifts, .push0], selector := some sel, cdsize := some 36 }
 
-def treeOf (sel : Nat) : Tree := (exec (cfgOf sel) table.getOp table.jumpOk 4000 .entry).getD .invalid
+def treeOf (sel : Nat) : Tree :=
+  (exec (cfgOf sel) table.getOp table.jumpOk 4000 .entry).toOption.getD .invalid
 
 set_option maxRecDepth 100000 in
-theorem views_lift : views.all (fun v => (exec (cfgOf v.2) table.getOp table.jumpOk 4000 .entry).isSome)
+theorem views_lift : views.all (fun v => Lifted (exec (cfgOf v.2) table.getOp table.jumpOk 4000 .entry))
     = true := by
   decide +kernel
 
 theorem lift_of_mem {v : String × Nat} (hv : v ∈ views) :
-    exec (cfgOf v.2) table.getOp table.jumpOk 4000 .entry = some (treeOf v.2) := by
-  have := List.all_eq_true.mp views_lift v hv
-  obtain ⟨t, ht⟩ := Option.isSome_iff_exists.mp this
+    exec (cfgOf v.2) table.getOp table.jumpOk 4000 .entry = .ok (treeOf v.2) ∧
+      (treeOf v.2).closed = true := by
+  obtain ⟨t, ht, hcl⟩ := Lifted.ok (List.all_eq_true.mp views_lift v hv)
   unfold treeOf
-  rw [ht]; rfl
+  rw [ht]
+  exact ⟨rfl, hcl⟩
 
 theorem holdsView (sel4 : Bytes) (hsel : sel4.length = 4) (ctx : CallContext) (args : Bytes)
     (hargs : args.length = 32) (hcd : ctx.calldata = sel4 ++ args)
     (hshifts : ctx.block.rules.opcodes.shifts = true) (hpush0 : ctx.block.rules.opcodes.push0 = true) :
     (cfgOf (Bytes.toNat sel4)).Holds ctx where
-  shifts := fun _ => hshifts
-  push0 := fun _ => hpush0
+  features := fun f hf => by
+    simp only [cfgOf, List.mem_cons, List.not_mem_nil, or_false] at hf
+    rcases hf with rfl | rfl
+    · exact hshifts
+    · exact hpush0
   selector := (holds sel4 32 hsel ctx args hargs (by decide) hcd).selector
   cdsize := fun v hv => by
     cases hv
@@ -71,10 +77,10 @@ theorem view_run {v : String × Nat} (hv : v ∈ views) (ctx : CallContext) (hco
     (args : Bytes) (hargs : args.length = 32) (hcd : ctx.calldata = sel4 ++ args)
     (hshifts : ctx.block.rules.opcodes.shifts = true) (hpush0 : ctx.block.rules.opcodes.push0 = true)
     (s : Frame.State) (hs : s.machine.stack = []) (hm : s.machine.memory = .empty) :
-    Res.of (Frame.run ⟨0, ctx, s⟩) = (treeOf v.2).run ⟨ctx, storeOf ctx s⟩ (strip s) := by
+    Res.of (Frame.run ⟨0, ctx, s⟩) = (treeOf v.2).run { ctx, store := storeOf ctx s } (strip s) := by
   have h := holdsView sel4 hsel ctx args hargs hcd hshifts hpush0
   rw [hselv] at h
-  exact run_entry (lift_of_mem hv) ctx (hcode ▸ reads) h s hs hm
+  exact run_entry (lift_of_mem hv).1 (lift_of_mem hv).2 ctx (hcode ▸ reads) h s hs hm
 
 /-- The same, as the simplified relation. -/
 theorem view_rel {v : String × Nat} (hv : v ∈ views) (ctx : CallContext) (hcode : ctx.code = code)
@@ -82,7 +88,7 @@ theorem view_rel {v : String × Nat} (hv : v ∈ views) (ctx : CallContext) (hco
     (args : Bytes) (hargs : args.length = 32) (hcd : ctx.calldata = sel4 ++ args)
     (hshifts : ctx.block.rules.opcodes.shifts = true) (hpush0 : ctx.block.rules.opcodes.push0 = true)
     (s : Frame.State) (hs : s.machine.stack = []) (hm : s.machine.memory = .empty) :
-    Res.of (Frame.run ⟨0, ctx, s⟩) = (treeOf v.2).simp.run ⟨ctx, storeOf ctx s⟩ (strip s) :=
+    Res.of (Frame.run ⟨0, ctx, s⟩) = (treeOf v.2).simp.run { ctx, store := storeOf ctx s } (strip s) :=
   (view_run hv ctx hcode sel4 hsel hselv args hargs hcd hshifts hpush0 s hs hm).trans
     (Tree.run_simp _ _ _).symm
 

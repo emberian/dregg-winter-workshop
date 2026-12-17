@@ -30,9 +30,10 @@ structure Match (env : Env) (σ : SymState) (s : Frame.State) : Prop where
   aligned : 32 ∣ σ.msize
   store : ∀ k, (Jaune.State.get s.world.state env.ctx.recipient).storage.get k = σ.store.eval env k
 
-/-- Every frame state that is `σ` runs as `k` from `σ`'s program counter. -/
+/-- Every frame state that is `σ` runs from `σ`'s program counter as `k` does, wherever `k`
+describes the run (`Res.Agrees`). -/
 def Cont (env : Env) (σ : SymState) (k : Tree) : Prop :=
-  ∀ s, Match env σ s → Res.of (Frame.run ⟨σ.pc, env.ctx, s⟩) = k.run env (strip s)
+  ∀ s, Match env σ s → (Res.of (Frame.run ⟨σ.pc, env.ctx, s⟩)).Agrees (k.run env (strip s))
 
 /-! ## Reads of the symbolic memory -/
 

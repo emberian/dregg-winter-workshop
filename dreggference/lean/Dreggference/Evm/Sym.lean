@@ -5,61 +5,122 @@ import Dreggference.Evm.SymCode
 /-!
 # Lifting EVM bytecode to a stack-free relation
 
-`exec` walks arbitrary runtime bytecode on a symbolic stack and a symbolic memory and returns a
-`Tree`: per execution path, the gas charges, the storage reads and writes, the logs, the branch
-conditions and the returned or reverted words, all as expressions (`Expr`) over the call data,
-the call context and the recipient's storage at frame entry. A `Tree` has no program counter, no
-stack, no memory and no jump. `Tree.run` is its meaning on a frame state.
+`lift` walks runtime bytecode on a symbolic stack and a symbolic memory and returns a `Tree`: the
+gas charges, the storage reads and writes, the other reads and writes of the world, the logs, the
+branch conditions and the returned or reverted words, all as expressions (`Expr`) over the call
+data, the call context, the recipient's storage at frame entry and the words the run observed
+(`Env.obs`). A `Tree` has no program counter, no stack, no memory and no jump. `Tree.run` is its
+meaning on a frame state.
 
-`Dreggference.Evm.SymSound.exec_sound` states that `Jaune.Frame.run` from the lifted program
-counter equals `Tree.run` of the returned tree, for every call context whose code is the lifted
-bytes and every frame state that matches the symbolic one. The storage effects of a tree are
-Jaune's own `SLOAD` and `SSTORE` instructions on a bare machine (`effStep`), so their gas,
-warming, refund and static-call rules are Jaune's at every fork.
+A tree may hold guards: facts about its expressions under which it describes the run. Where a
+guard fails the tree runs to `Res.off`, "this tree does not describe this run". The soundness
+statements (`Dreggference.Evm.SymSound`) say: whenever the tree's run is not `off`, it is
+`Jaune.Frame.run` from the lifted program counter, for every call context whose code is the lifted
+bytes and every frame state that matches the symbolic one. A tree without guards and without
+observations (`Tree.closed`) never runs to `off`.
 
-`exec` is written for kernel evaluation: structural recursion on fuel, Jaune's own decoder for
-the instruction at a program counter, and no array loops.
+There are two ways to lift, sharing every instruction step (`plainStep`, `haltStep`):
+* `exec` lifts every execution: both sides of every branch, no guards. It stops (`Stuck`) where it
+  needs a value it holds only as an expression.
+* `trace` lifts one execution. It is given `ev`, what each expression is in that execution; where
+  it needs a literal (a branch condition, a jump target, a memory offset or length, the byte size
+  of an exponent) and holds an expression, it adds the guard that the expression has that value
+  and goes on with the literal. A loop lifts as its iterations in that execution.
+
+The storage effects of a tree are Jaune's own `SLOAD` and `SSTORE` instructions on a bare machine
+(`effStep`), and its other effects (`eff`) Jaune's own instruction on a bare machine (`effRun`),
+so their gas, warming, refund and static-call rules are Jaune's at every fork.
 -/
 
 namespace Dreggference.Evm.Sym
 open Jaune
 set_option autoImplicit false
 
+instance instReprOp : Repr Op := ⟨fun o _ => o.toString⟩
+
+/-! ## Instructions available at some forks -/
+
+/-- An instruction set extension: the instructions it adds exist from some fork on. -/
+inductive Feature where
+  | shifts | push0 | clz | chainId | baseFee | blobBaseFee | blobHash | slotnum
+  deriving DecidableEq, Repr
+
+def Feature.get : Feature → OpcodeRules → Bool
+  | .shifts => OpcodeRules.shifts
+  | .push0 => OpcodeRules.push0
+  | .clz => OpcodeRules.clz
+  | .chainId => OpcodeRules.chainId
+  | .baseFee => OpcodeRules.baseFee
+  | .blobBaseFee => OpcodeRules.blobBaseFee
+  | .blobHash => OpcodeRules.blobHash
+  | .slotnum => OpcodeRules.slotnum
+
+/-- Whether an instruction that needs `f` (if anything) is defined under the opcode rules. -/
+def Feature.avail : Option Feature → OpcodeRules → Bool
+  | none => fun _ => true
+  | some f => f.get
+
 /-! ## Pure word operations -/
 
 inductive Op1 where
-  | iszero | not
+  | iszero | not | clz | blobhash | blockhash
   deriving DecidableEq, Repr
 
 inductive Op2 where
-  | add | sub | mul | div | mod | sdiv | smod
+  | add | sub | mul | div | mod | sdiv | smod | exp
   | lt | gt | slt | sgt | eq
   | and | or | xor | byte | signextend
   | shl | shr | sar
+  deriving DecidableEq, Repr
+
+inductive Op3 where
+  | addmod | mulmod
   deriving DecidableEq, Repr
 
 /-- Data a frame reads from its call context alone. -/
 inductive EnvOp where
   | address | origin | caller | callvalue | calldatasize | codesize | gasprice
   | number | timestamp | gaslimit | prevrandao | coinbase
+  | chainid | basefee | blobbasefee | slotnum
   deriving DecidableEq, Repr
 
 def Op1.plain : Op1 → PlainOp
   | .iszero => .iszero
   | .not => .not
+  | .clz => .clz
+  | .blobhash => .blobhash
+  | .blockhash => .blockhash
 
-def Op1.fn : Op1 → U256 → U256
-  | .iszero => (·.eqCheck 0)
-  | .not => (~~~ ·)
+/-- The word function; `BLOBHASH` and `BLOCKHASH` read the call context. -/
+def Op1.fn : Op1 → CallContext → U256 → U256
+  | .iszero, _ => (·.eqCheck 0)
+  | .not, _ => (~~~ ·)
+  | .clz, _ => fun x => (U256.leadingZeros x).toU256
+  | .blobhash, ctx => fun x => ctx.tx.blobVersionedHashes.getD x.toNat 0
+  | .blockhash, ctx => fun x => PlainOp.blockHashAt ctx x.toNat
+
+def Op1.cost : Op1 → Nat
+  | .iszero | .not => Gas.veryLow
+  | .clz => Gas.low
+  | .blobhash => Gas.hashOpcodeGas
+  | .blockhash => Gas.blockhash
+
+def Op1.feature : Op1 → Option Feature
+  | .clz => some .clz
+  | .blobhash => some .blobHash
+  | _ => none
 
 def Op1.ofPlain : PlainOp → Option Op1
   | .iszero => some .iszero
   | .not => some .not
+  | .clz => some .clz
+  | .blobhash => some .blobhash
+  | .blockhash => some .blockhash
   | _ => none
 
 def Op2.plain : Op2 → PlainOp
   | .add => .add | .sub => .sub | .mul => .mul | .div => .div | .mod => .mod
-  | .sdiv => .sdiv | .smod => .smod
+  | .sdiv => .sdiv | .smod => .smod | .exp => .exp
   | .lt => .lt | .gt => .gt | .slt => .slt | .sgt => .sgt | .eq => .eq
   | .and => .and | .or => .or | .xor => .xor | .byte => .byte | .signextend => .signextend
   | .shl => .shl | .shr => .shr | .sar => .sar
@@ -67,7 +128,7 @@ def Op2.plain : Op2 → PlainOp
 /-- The word function, applied to the top of the stack first. -/
 def Op2.fn : Op2 → U256 → U256 → U256
   | .add => (· + ·) | .sub => (· - ·) | .mul => (· * ·) | .div => (· / ·) | .mod => (· % ·)
-  | .sdiv => U256.sdiv | .smod => U256.smod
+  | .sdiv => U256.sdiv | .smod => U256.smod | .exp => U256.exp
   | .lt => .ltCheck | .gt => .gtCheck | .slt => .sltCheck | .sgt => .sgtCheck | .eq => .eqCheck
   | .and => U256.and | .or => U256.or | .xor => U256.xor
   | .byte => fun x y => (List.getD y.toBytes x.toNat 0).toU256
@@ -76,15 +137,16 @@ def Op2.fn : Op2 → U256 → U256 → U256
   | .shr => fun x y => y >>> x.toNat
   | .sar => fun x y => U256.arithmeticShiftRight y x.toNat
 
+/-- The price of every operation but `EXP`, whose price depends on its exponent (`expCharge`). -/
 def Op2.cost : Op2 → Nat
   | .mul | .div | .mod | .sdiv | .smod | .signextend => Gas.low
   | _ => Gas.veryLow
 
-/-- `SHL`, `SHR` and `SAR` exist from Constantinople. -/
-def Op2.isShift : Op2 → Bool
-  | .shl | .shr | .sar => true
-  | _ => false
+def Op2.feature : Op2 → Option Feature
+  | .shl | .shr | .sar => some .shifts
+  | _ => none
 
+/-- The operations lifted with a fixed price. `EXP` is lifted on its own (`plainStep`). -/
 def Op2.ofPlain : PlainOp → Option Op2
   | .add => some .add | .sub => some .sub | .mul => some .mul | .div => some .div
   | .mod => some .mod | .sdiv => some .sdiv | .smod => some .smod
@@ -94,11 +156,27 @@ def Op2.ofPlain : PlainOp → Option Op2
   | .shl => some .shl | .shr => some .shr | .sar => some .sar
   | _ => none
 
+def Op3.plain : Op3 → PlainOp
+  | .addmod => .addmod
+  | .mulmod => .mulmod
+
+/-- The word function, applied to the top of the stack first. -/
+def Op3.fn : Op3 → U256 → U256 → U256 → U256
+  | .addmod => U256.addmod
+  | .mulmod => U256.mulmod
+
+def Op3.ofPlain : PlainOp → Option Op3
+  | .addmod => some .addmod
+  | .mulmod => some .mulmod
+  | _ => none
+
 def EnvOp.plain : EnvOp → PlainOp
   | .address => .address | .origin => .origin | .caller => .caller | .callvalue => .callvalue
   | .calldatasize => .calldatasize | .codesize => .codesize | .gasprice => .gasprice
   | .number => .number | .timestamp => .timestamp | .gaslimit => .gaslimit
   | .prevrandao => .prevrandao | .coinbase => .coinbase
+  | .chainid => .chainid | .basefee => .basefee | .blobbasefee => .blobbasefee
+  | .slotnum => .slotnum
 
 def EnvOp.read (ctx : CallContext) : EnvOp → U256
   | .address => ctx.recipient.toU256
@@ -113,6 +191,17 @@ def EnvOp.read (ctx : CallContext) : EnvOp → U256
   | .gaslimit => ctx.block.gasLimit.toU256
   | .prevrandao => ctx.block.prevRandao
   | .coinbase => ctx.block.coinbase.toU256
+  | .chainid => ctx.block.chainId.toU256
+  | .basefee => ctx.block.baseFeePerGas.toU256
+  | .blobbasefee => (getBaseFeePerBlobGas ctx.block.rules.blob ctx.block.excessBlobGas).toU256
+  | .slotnum => ctx.block.slotNumber.toNat.toU256
+
+def EnvOp.feature : EnvOp → Option Feature
+  | .chainid => some .chainId
+  | .basefee => some .baseFee
+  | .blobbasefee => some .blobBaseFee
+  | .slotnum => some .slotnum
+  | _ => none
 
 def EnvOp.ofPlain : PlainOp → Option EnvOp
   | .address => some .address | .origin => some .origin | .caller => some .caller
@@ -120,14 +209,18 @@ def EnvOp.ofPlain : PlainOp → Option EnvOp
   | .codesize => some .codesize | .gasprice => some .gasprice | .number => some .number
   | .timestamp => some .timestamp | .gaslimit => some .gaslimit
   | .prevrandao => some .prevrandao | .coinbase => some .coinbase
+  | .chainid => some .chainid | .basefee => some .basefee | .blobbasefee => some .blobbasefee
+  | .slotnum => some .slotnum
   | _ => none
 
 /-- The word modulus. -/
 def W : Nat := 2 ^ 256
 
-def Op1.nat : Op1 → Nat → Nat
-  | .iszero => fun a => if a % W = 0 then 1 else 0
-  | .not => fun a => W - 1 - a % W
+/-- The operations the lifter folds on a literal, as functions of naturals read modulo `W`. -/
+def Op1.nat? : Op1 → Option (Nat → Nat)
+  | .iszero => some fun a => if a % W = 0 then 1 else 0
+  | .not => some fun a => W - 1 - a % W
+  | _ => none
 
 /-- The operations the lifter folds on literals, as functions of naturals read modulo `W`. -/
 def Op2.nat? : Op2 → Option (Nat → Nat → Nat)
@@ -144,19 +237,35 @@ def Op2.nat? : Op2 → Option (Nat → Nat → Nat)
   | .shr => some fun n x => (x % W) >>> (n % W)
   | _ => none
 
+/-- The number of bytes of `v` without its leading zero bytes, for `v < 256 ^ 32`: the size of an
+exponent that `EXP` pays for (`U256.significantByteCount`). -/
+def byteLen (v : Nat) : Nat := go 32 v
+where
+  go : Nat → Nat → Nat
+    | 0, _ => 0
+    | k + 1, v => if v = 0 then 0 else go k (v / 256) + 1
+
+/-- `EXP`'s price for an exponent of `n` significant bytes. -/
+def expCharge (n : Nat) : Nat := Gas.exp + Gas.expByte * n
+
 /-! ## Expressions -/
 
 mutual
-/-- A 256-bit word as a function of the call and of the recipient's storage at frame entry. -/
+/-- A 256-bit word as a function of the call, of the recipient's storage at frame entry and of the
+words the run observed. -/
 inductive Expr where
   /-- The word `n mod 2^256`. Literals are naturals so that the kernel folds them natively. -/
   | lit (n : Nat)
   /-- The 32 call data bytes at `off`, zero-filled past the end. -/
   | arg (off : Nat)
   | env (e : EnvOp)
+  /-- The word the run's `i`-th observing instruction returned (`Tree.eff`). -/
+  | obs (i : Nat)
   | op1 (o : Op1) (a : Expr)
   /-- `a` was on top of the stack. -/
   | op2 (o : Op2) (a b : Expr)
+  /-- `a` was on top of the stack, then `b`. -/
+  | op3 (o : Op3) (a b c : Expr)
   /-- Keccak-256 of the concatenated 32-byte words. -/
   | keccak (ws : Data)
   /-- The recipient's storage at `k` after the writes of `h`. -/
@@ -175,14 +284,20 @@ structure Env where
   ctx : CallContext
   /-- The recipient's storage at frame entry. -/
   store : U256 → U256
+  /-- The words the run's state-reading instructions returned, by observation index. -/
+  obs : Nat → U256 := fun _ => 0
+  /-- The return data of the frame's calls, by call index. -/
+  rd : Nat → Bytes := fun _ => []
 
 mutual
 def Expr.eval (env : Env) : Expr → U256
   | .lit n => n.toU256
   | .arg off => Bytes.toU256 (env.ctx.calldata.sliceD off 32 0)
   | .env e => e.read env.ctx
-  | .op1 o a => o.fn (a.eval env)
+  | .obs i => env.obs i
+  | .op1 o a => o.fn env.ctx (a.eval env)
   | .op2 o a b => o.fn (a.eval env) (b.eval env)
+  | .op3 o a b c => o.fn (a.eval env) (b.eval env) (c.eval env)
   | .keccak ws => (ws.bytes env).keccak
   | .load h k => h.eval env (k.eval env)
 def Data.bytes (env : Env) : Data → Bytes
@@ -212,6 +327,12 @@ inductive Tree where
   | log (topics : List Expr) (data : Data) (k : Tree)
   /-- `nz` when `c` is nonzero. -/
   | branch (c : Expr) (nz z : Tree)
+  /-- The run is described only if `c` is nonzero exactly when `d`. -/
+  | guard (c : Expr) (d : Bool) (k : Tree)
+  /-- Jaune's plain instruction `op` on a machine whose stack is exactly `args`: its gas, warming,
+  read records and state changes are Jaune's at every fork. The words it leaves on the stack are
+  the observations `out` of the environment. -/
+  | eff (op : PlainOp) (args : List Expr) (out : List Nat) (k : Tree)
   /-- Return the first `len` bytes of the words. -/
   | ret (data : Data) (len : Nat)
   /-- Revert with the first `len` bytes of the words. -/
@@ -231,6 +352,9 @@ inductive Res where
   | reverted (out : Bytes) (s : Frame.State)
   | halted
   | fault
+  /-- The tree does not describe this run: a guard failed, or an observation is not the word the
+  instruction returned. -/
+  | off
 
 def Res.of : Except Fault Frame.Exit → Res
   | .ok (.finished out s) => .finished out (strip s)
@@ -238,11 +362,34 @@ def Res.of : Except Fault Frame.Exit → Res
   | .ok (.halted _ _) => .halted
   | .error _ => .fault
 
+/-- A tree's outcome agrees with the real one: the tree does not describe the run, or it is the
+run's outcome. -/
+def Res.Agrees (real tree : Res) : Prop := tree = .off ∨ real = tree
+
+@[simp, refl] theorem Res.Agrees.refl (r : Res) : r.Agrees r := Or.inr rfl
+
+@[simp] theorem Res.Agrees.off (r : Res) : r.Agrees .off := Or.inl rfl
+
+theorem Res.Agrees.of_eq {real tree : Res} (h : real = tree) : real.Agrees tree := Or.inr h
+
+theorem Res.Agrees.trans_eq {real tree tree' : Res} (h : real.Agrees tree) (e : tree = tree') :
+    real.Agrees tree' := e ▸ h
+
+theorem Res.Agrees.eq {real tree : Res} (h : real.Agrees tree) (hne : tree ≠ .off) : real = tree :=
+  h.resolve_left hne
+
 /-- One of Jaune's plain instructions on a machine whose stack is exactly its operands. -/
 def effStep (ctx : CallContext) (op : PlainOp) (args : List U256) (e : Frame.State) :
     Option Frame.State :=
   match PlainOp.stepCore 0 ctx (e.withMachine { e.machine with stack := args }) op with
   | .ok s => some (strip s)
+  | .error _ => none
+
+/-- `effStep`, with the words the instruction leaves on its bare stack. -/
+def effRun (ctx : CallContext) (op : PlainOp) (args : List U256) (e : Frame.State) :
+    Option (Frame.State × List U256) :=
+  match PlainOp.stepCore 0 ctx (e.withMachine { e.machine with stack := args }) op with
+  | .ok s => some (strip s, s.machine.stack)
   | .error _ => none
 
 def setGas (e : Frame.State) (g : Nat) : Frame.State :=
@@ -263,23 +410,39 @@ def Tree.run (env : Env) : Tree → Frame.State → Res
     if env.ctx.isStatic then .halted
     else k.run env (e.addLog ⟨env.ctx.recipient, topics.map (·.eval env), data.bytes env⟩)
   | .branch c nz z, e => if c.eval env = 0 then z.run env e else nz.run env e
+  | .guard c d k, e => if decide (c.eval env ≠ 0) = d then k.run env e else .off
+  | .eff op args out k, e =>
+    match effRun env.ctx op (args.map (·.eval env)) e with
+    | none => .halted
+    | some (e', outs) => if outs = out.map env.obs then k.run env e' else .off
   | .ret data len, e => .finished ((data.bytes env).take len) e
   | .revert data len, e => .reverted ((data.bytes env).take len) e
   | .stop, e => .finished [] e
   | .invalid, _ => .halted
 
+/-- A tree without guards and without observing instructions: its run is never `off`
+(`Tree.run_ne_off`). -/
+def Tree.closed : Tree → Bool
+  | .charge _ k | .sload _ k | .sstore _ _ k | .log _ _ k => k.closed
+  | .branch _ nz z => nz.closed && z.closed
+  | .guard _ _ _ | .eff _ _ _ _ => false
+  | .ret _ _ | .revert _ _ | .stop | .invalid => true
+
 /-! ## The symbolic machine -/
 
 /-- What the lifter assumes about the call beyond its code. -/
 structure Cfg where
-  /-- `SHL`, `SHR` and `SAR` are defined at the block's fork. -/
-  shifts : Bool := false
-  /-- `PUSH0` is defined at the block's fork. -/
-  push0 : Bool := false
+  /-- Instruction set extensions defined at the block's fork. -/
+  features : List Feature := []
   /-- The first four call data bytes as a word, when the entry point is fixed. -/
   selector : Option Nat := none
   /-- The call data length, when it is fixed. -/
   cdsize : Option Nat := none
+
+/-- The extension an instruction needs and `cfg` does not assume, if any. -/
+def Cfg.missing (cfg : Cfg) : Option Feature → Option Feature
+  | none => none
+  | some f => if f ∈ cfg.features then none else some f
 
 structure SymState where
   pc : Nat
@@ -289,14 +452,19 @@ structure SymState where
   /-- The memory size in bytes. -/
   msize : Nat
   store : Store
+  /-- The index of the next observation. -/
+  obs : Nat
 
-def SymState.entry : SymState := ⟨0, [], [], 0, .init⟩
+def SymState.entry : SymState := ⟨0, [], [], 0, .init, 0⟩
 
 /-- Build an expression: literal operands fold, and the two facts of `Cfg` replace the selector
 word and the call data size. -/
 def mk (cfg : Cfg) (e : Expr) : Expr :=
   match e with
-  | .op1 o (.lit a) => .lit (o.nat a)
+  | .op1 o (.lit a) =>
+    match o.nat? with
+    | some f => .lit (f a)
+    | none => e
   | .op2 .div (.arg 0) (.lit d) =>
     match cfg.selector with
     | some v => if d = 2 ^ 224 then .lit v else e
@@ -342,179 +510,376 @@ def readSpan (mem : List (Nat × Expr)) (off len : Nat) : Option Data :=
 def expCost (msize off len : Nat) : Nat :=
   calculateMemoryGasCost (memorySizeAfterAccess msize off len) - calculateMemoryGasCost msize
 
-def takeLits : Nat → List Expr → Option (List Expr × List Expr)
+/-- The first `n` entries and the rest. -/
+def takeN : Nat → List Expr → Option (List Expr × List Expr)
   | 0, s => some ([], s)
   | n + 1, x :: s =>
-    match takeLits n s with
+    match takeN n s with
     | some (ts, r) => some (x :: ts, r)
     | none => none
   | _ + 1, [] => none
 
-/-- One plain instruction: the tree node it adds, if any, and the next symbolic state. `none`
-when the instruction or its operands are outside what is lifted. -/
-def plainStep (cfg : Cfg) (σ : SymState) (op : PlainOp) : Option ((Tree → Tree) × SymState) :=
+/-- The instructions lifted as `eff` nodes, with how many words each takes and leaves. `SLOAD`
+and `SSTORE` have their own nodes, which keep the recipient's storage as a `Store`. -/
+def effSpec : PlainOp → Option (Nat × Nat)
+  | .balance | .extcodesize | .extcodehash | .tload => some (1, 1)
+  | .selfbalance | .gas | .returndatasize => some (0, 1)
+  | .tstore => some (2, 0)
+  | _ => none
+
+/-! ## Where the lifter stops -/
+
+/-- Why the lifter stopped. -/
+inductive Stuck.Why where
+  /-- The fuel ran out. -/
+  | fuel
+  /-- An instruction the lifter does not model: a message call or creation, a copy into memory,
+  `MSTORE8`, `SELFDESTRUCT`, or an EIP-8024 stack instruction. -/
+  | outside
+  /-- The stack operand at `pos` (`0` is the top) must be a literal. -/
+  | literal (pos : Nat)
+  /-- The stack has too few operands or no room for the result. -/
+  | stack
+  /-- A memory range that the symbolic memory does not hold as whole words. -/
+  | memory (off len : Nat)
+  /-- An instruction whose existence at the fork the configuration does not fix. -/
+  | fork (f : Feature)
+  /-- A jump target that the jump test does not accept. -/
+  | jumpdest (d : Nat)
+  deriving Repr, DecidableEq
+
+/-- Where and why the lifter stopped. -/
+structure Stuck where
+  pc : Nat
+  /-- The instruction, when the byte decodes. -/
+  op : Option Op
+  why : Stuck.Why
+  deriving Repr
+
+/-- The first position below `n` whose operand is not a literal, or a short stack. -/
+def Stuck.Why.lits (stack : List Expr) : Nat → Nat → Stuck.Why
+  | 0, _ => .stack
+  | k + 1, p =>
+    match stack with
+    | [] => .stack
+    | .lit _ :: rest => Stuck.Why.lits rest k (p + 1)
+    | _ :: _ => .literal p
+
+/-! ## Literals in one execution -/
+
+/-- The literal an operand has, with the guard that says so: a literal has it already; in one
+execution (`ev`), any expression has the value `ev` gives it. -/
+def litOf (ev : Option (Expr → Nat)) (e : Expr) : Option ((Tree → Tree) × Nat) :=
+  match e with
+  | .lit n => some (id, n)
+  | e =>
+    match ev with
+    | some f => some (.guard (.op2 .eq e (.lit (f e))) true, f e)
+    | none => none
+
+/-- Make the operands at the positions `ps` literal (`litOf`); in `exec` (no `ev`) nothing
+changes. -/
+def conc (ev : Option (Expr → Nat)) : List Nat → SymState → (Tree → Tree) × SymState
+  | [], σ => (id, σ)
+  | p :: ps, σ =>
+    let (g, σ₁) : (Tree → Tree) × SymState :=
+      match σ.stack[p]? with
+      | some e =>
+        match litOf ev e with
+        | some (g, v) => (g, { σ with stack := σ.stack.set p (.lit v) })
+        | none => (id, σ)
+      | none => (id, σ)
+    let (g₂, σ₂) := conc ev ps σ₁
+    (g ∘ g₂, σ₂)
+
+/-- The operands a plain instruction needs as literals. -/
+def plainLits : PlainOp → List Nat
+  | .calldataload | .mload | .mstore => [0]
+  | .keccak256 | .log _ => [0, 1]
+  | _ => []
+
+/-- The operands a halt needs as literals. -/
+def haltLits : HaltOp → List Nat
+  | .return_ | .revert => [0, 1]
+  | _ => []
+
+/-- The guards that an exponent `x` has `n` significant bytes: below `256 ^ n` and, for `n > 0`,
+not below `256 ^ (n - 1)`. -/
+def expGuards (x : Expr) (n : Nat) (k : Tree) : Tree :=
+  let lo : Tree := if n = 0 then k else .guard (.op2 .lt x (.lit (256 ^ (n - 1)))) false k
+  if n < 32 then .guard (.op2 .lt x (.lit (256 ^ n))) true lo else lo
+
+/-! ## One instruction -/
+
+/-- One plain instruction: the tree node it adds and the next symbolic state, or where the lifter
+stops. `ev` is the execution `trace` follows; it is read only for the size of a symbolic
+exponent of `EXP`. -/
+def plainStep (cfg : Cfg) (ev : Option (Expr → Nat)) (σ : SymState) (op : PlainOp) :
+    Except Stuck ((Tree → Tree) × SymState) :=
   let next := σ.pc + 1
+  let stuck : Stuck.Why → Except Stuck ((Tree → Tree) × SymState) :=
+    fun why => .error ⟨σ.pc, some (.next (.plain op)), why⟩
   match op with
   | .pop =>
     match σ.stack with
-    | _ :: rest => some (.charge Gas.base, { σ with pc := next, stack := rest })
-    | _ => none
+    | _ :: rest => .ok (.charge Gas.base, { σ with pc := next, stack := rest })
+    | _ => stuck .stack
   | .dup n =>
     match σ.stack[n.val]? with
     | some x =>
       if σ.stack.length < 1024 then
-        some (.charge Gas.veryLow, { σ with pc := next, stack := x :: σ.stack })
-      else none
-    | none => none
+        .ok (.charge Gas.veryLow, { σ with pc := next, stack := x :: σ.stack })
+      else stuck .stack
+    | none => stuck .stack
   | .swap n =>
     match List.swap σ.stack n.val with
-    | some stack => some (.charge Gas.veryLow, { σ with pc := next, stack := stack })
-    | none => none
+    | some stack => .ok (.charge Gas.veryLow, { σ with pc := next, stack := stack })
+    | none => stuck .stack
   | .calldataload =>
     match σ.stack with
     | .lit off :: rest =>
-      some (.charge Gas.veryLow, { σ with pc := next, stack := mk cfg (.arg (off % W)) :: rest })
-    | _ => none
+      .ok (.charge Gas.veryLow, { σ with pc := next, stack := mk cfg (.arg (off % W)) :: rest })
+    | _ => stuck (Stuck.Why.lits σ.stack 1 0)
   | .mload =>
     match σ.stack with
     | .lit off :: rest =>
       match readWord σ.mem (off % W) with
       | some x =>
-        some (.charge (Gas.veryLow + expCost σ.msize (off % W) 32),
+        .ok (.charge (Gas.veryLow + expCost σ.msize (off % W) 32),
           { σ with pc := next, stack := x :: rest
                    msize := memorySizeAfterAccess σ.msize (off % W) 32 })
-      | none => none
-    | _ => none
+      | none => stuck (.memory (off % W) 32)
+    | _ => stuck (Stuck.Why.lits σ.stack 1 0)
   | .mstore =>
     match σ.stack with
     | .lit off :: x :: rest =>
-      some (.charge (Gas.veryLow + expCost σ.msize (off % W) 32),
+      .ok (.charge (Gas.veryLow + expCost σ.msize (off % W) 32),
         { σ with pc := next, stack := rest, mem := ((off % W), x) :: σ.mem
                  msize := memorySizeAfterAccess σ.msize (off % W) 32 })
-    | _ => none
+    | _ => stuck (Stuck.Why.lits σ.stack 1 0)
   | .keccak256 =>
     match σ.stack with
     | .lit off :: .lit len :: rest =>
       match readRange σ.mem (off % W) (len % W) with
       | some ws =>
-        some (.charge (Gas.keccak256 + Gas.keccak256Word * ceilDiv (len % W) 32 +
+        .ok (.charge (Gas.keccak256 + Gas.keccak256Word * ceilDiv (len % W) 32 +
             expCost σ.msize (off % W) (len % W)),
           { σ with pc := next, stack := .keccak ws :: rest
                    msize := memorySizeAfterAccess σ.msize (off % W) (len % W) })
-      | none => none
-    | _ => none
+      | none => stuck (.memory (off % W) (len % W))
+    | _ => stuck (Stuck.Why.lits σ.stack 2 0)
   | .sload =>
     match σ.stack with
-    | k :: rest => some (.sload k, { σ with pc := next, stack := .load σ.store k :: rest })
-    | _ => none
+    | k :: rest => .ok (.sload k, { σ with pc := next, stack := .load σ.store k :: rest })
+    | _ => stuck .stack
   | .sstore =>
     match σ.stack with
     | k :: v :: rest =>
-      some (.sstore k v, { σ with pc := next, stack := rest, store := .write σ.store k v })
-    | _ => none
+      .ok (.sstore k v, { σ with pc := next, stack := rest, store := .write σ.store k v })
+    | _ => stuck .stack
   | .log n =>
     match σ.stack with
     | .lit off :: .lit len :: more =>
-      match takeLits n.val more, readRange σ.mem (off % W) (len % W) with
+      match takeN n.val more, readRange σ.mem (off % W) (len % W) with
       | some (topics, rest), some data =>
-        some (fun k => .charge (Gas.log + Gas.logData * (len % W) + Gas.logTopic * n.val +
+        .ok (fun k => .charge (Gas.log + Gas.logData * (len % W) + Gas.logTopic * n.val +
               expCost σ.msize (off % W) (len % W)) (.log topics data k),
           { σ with pc := next, stack := rest
                    msize := memorySizeAfterAccess σ.msize (off % W) (len % W) })
-      | _, _ => none
-    | _ => none
+      | none, _ => stuck .stack
+      | _, none => stuck (.memory (off % W) (len % W))
+    | _ => stuck (Stuck.Why.lits σ.stack 2 0)
+  | .exp =>
+    match σ.stack with
+    | a :: x :: rest =>
+      let σ' := { σ with pc := next, stack := mk cfg (.op2 .exp a x) :: rest }
+      match x, ev with
+      | .lit e, _ => .ok (.charge (expCharge (byteLen (e % W))), σ')
+      | x, some f =>
+        let n := byteLen (f x % W)
+        .ok (fun k => expGuards x n (.charge (expCharge n) k), σ')
+      | _, none => stuck (.literal 1)
+    | _ => stuck .stack
+  | .msize =>
+    if σ.stack.length < 1024 then
+      .ok (.charge Gas.base, { σ with pc := next, stack := .lit σ.msize :: σ.stack })
+    else stuck .stack
+  | .pc =>
+    if σ.stack.length < 1024 then
+      .ok (.charge Gas.base, { σ with pc := next, stack := .lit σ.pc :: σ.stack })
+    else stuck .stack
   | op =>
-    match Op2.ofPlain op, Op1.ofPlain op, EnvOp.ofPlain op with
-    | some o, _, _ =>
-      match σ.stack with
-      | a :: b :: rest =>
-        if o.isShift && !cfg.shifts then none
-        else some (.charge o.cost, { σ with pc := next, stack := mk cfg (.op2 o a b) :: rest })
-      | _ => none
-    | none, some o, _ =>
-      match σ.stack with
-      | a :: rest =>
-        some (.charge Gas.veryLow, { σ with pc := next, stack := mk cfg (.op1 o a) :: rest })
-      | _ => none
-    | none, none, some o =>
-      if σ.stack.length < 1024 then
-        some (.charge Gas.base, { σ with pc := next, stack := mk cfg (.env o) :: σ.stack })
-      else none
-    | none, none, none => none
+    match effSpec op with
+    | some (n, m) =>
+      match takeN n σ.stack with
+      | some (args, rest) =>
+        if rest.length + m ≤ 1024 then
+          .ok (.eff op args (List.range' σ.obs m),
+            { σ with pc := next, stack := (List.range' σ.obs m).map .obs ++ rest, obs := σ.obs + m })
+        else stuck .stack
+      | none => stuck .stack
+    | none =>
+      match Op2.ofPlain op, Op1.ofPlain op, Op3.ofPlain op, EnvOp.ofPlain op with
+      | some o, _, _, _ =>
+        match σ.stack with
+        | a :: b :: rest =>
+          match cfg.missing o.feature with
+          | some f => stuck (.fork f)
+          | none => .ok (.charge o.cost, { σ with pc := next, stack := mk cfg (.op2 o a b) :: rest })
+        | _ => stuck .stack
+      | none, some o, _, _ =>
+        match σ.stack with
+        | a :: rest =>
+          match cfg.missing o.feature with
+          | some f => stuck (.fork f)
+          | none => .ok (.charge o.cost, { σ with pc := next, stack := mk cfg (.op1 o a) :: rest })
+        | _ => stuck .stack
+      | none, none, some o, _ =>
+        match σ.stack with
+        | a :: b :: c :: rest =>
+          .ok (.charge Gas.mid, { σ with pc := next, stack := .op3 o a b c :: rest })
+        | _ => stuck .stack
+      | none, none, none, some e =>
+        match cfg.missing e.feature with
+        | some f => stuck (.fork f)
+        | none =>
+          if σ.stack.length < 1024 then
+            .ok (.charge Gas.base, { σ with pc := next, stack := mk cfg (.env e) :: σ.stack })
+          else stuck .stack
+      | none, none, none, none => stuck .outside
+
+/-- `STOP`, and `RETURN` or `REVERT` of a range of whole symbolic words at literal offsets. -/
+def haltStep (σ : SymState) (h : HaltOp) : Except Stuck Tree :=
+  let stuck : Stuck.Why → Except Stuck Tree := fun why => .error ⟨σ.pc, some (.halt h), why⟩
+  match h with
+  | .stop => .ok .stop
+  | .return_ =>
+    match σ.stack with
+    | .lit off :: .lit len :: _ =>
+      match readSpan σ.mem (off % W) (len % W) with
+      | some data => .ok (.charge (expCost σ.msize (off % W) (len % W)) (.ret data (len % W)))
+      | none => stuck (.memory (off % W) (len % W))
+    | _ => stuck (Stuck.Why.lits σ.stack 2 0)
+  | .revert =>
+    match σ.stack with
+    | .lit off :: .lit len :: _ =>
+      match readSpan σ.mem (off % W) (len % W) with
+      | some data => .ok (.charge (expCost σ.msize (off % W) (len % W)) (.revert data (len % W)))
+      | none => stuck (.memory (off % W) (len % W))
+    | _ => stuck (Stuck.Why.lits σ.stack 2 0)
+  | .selfdestruct => stuck .outside
+
+/-- The side of a `JUMPI` on condition `c`: a literal's own, or the one `ev` says this execution
+takes. -/
+def taken (ev : Option (Expr → Nat)) (c : Expr) : Option Bool :=
+  match c with
+  | .lit n => some (n % W != 0)
+  | c => ev.map fun f => f c % W != 0
+
+/-- The guard that `c` has the side `b`, unless `c` is a literal. -/
+def guardCond (c : Expr) (b : Bool) : Tree → Tree :=
+  match c with
+  | .lit _ => id
+  | c => .guard c b
+
+/-! ## Lifting -/
 
 /-- Lift from a symbolic state. `getOp` is the code's decoder and `jumpOk` accepts only valid jump
-destinations (`Reads`). `none` when the fuel runs out
-or an instruction is outside what is lifted: a message call, a creation, a copy, a jump whose
-target is not a literal, a memory range that is not whole words at a fixed offset. -/
-def exec (cfg : Cfg) (getOp : Nat → Option Op) (jumpOk : Nat → Bool) :
-    Nat → SymState → Option Tree
-  | 0, _ => none
+destinations (`Reads`). Without `ev` (`exec`) both sides of every branch are lifted and nothing
+is guarded; with `ev` (`trace`) one execution is followed, and every expression the lifter needs
+as a literal is guarded to have the value `ev` gives it. -/
+def lift (cfg : Cfg) (getOp : Nat → Option Op) (jumpOk : Nat → Bool) (ev : Option (Expr → Nat)) :
+    Nat → SymState → Except Stuck Tree
+  | 0, σ => .error ⟨σ.pc, getOp σ.pc, .fuel⟩
   | fuel + 1, σ =>
     match getOp σ.pc with
-    | none => some .invalid
-    | some (.halt .stop) => some .stop
-    | some (.halt .return_) =>
-      match σ.stack with
-      | .lit off :: .lit len :: _ =>
-        match readSpan σ.mem (off % W) (len % W) with
-        | some data => some (.charge (expCost σ.msize (off % W) (len % W)) (.ret data (len % W)))
-        | none => none
-      | _ => none
-    | some (.halt .revert) =>
-      match σ.stack with
-      | .lit off :: .lit len :: _ =>
-        match readSpan σ.mem (off % W) (len % W) with
-        | some data => some (.charge (expCost σ.msize (off % W) (len % W)) (.revert data (len % W)))
-        | none => none
-      | _ => none
-    | some (.halt .selfdestruct) => none
+    | none => .ok .invalid
+    | some (.halt h) =>
+      let (g, σ₁) := conc ev (haltLits h) σ
+      (haltStep σ₁ h).map g
     | some (.jump .jumpdest) =>
-      (exec cfg getOp jumpOk fuel { σ with pc := σ.pc + 1 }).map (.charge Gas.jumpdest)
+      (lift cfg getOp jumpOk ev fuel { σ with pc := σ.pc + 1 }).map (.charge Gas.jumpdest)
     | some (.jump .jump) =>
       match σ.stack with
-      | .lit d :: rest =>
-        if jumpOk (d % W) then
-          (exec cfg getOp jumpOk fuel { σ with pc := (d % W), stack := rest }).map (.charge Gas.mid)
-        else none
-      | _ => none
+      | dx :: rest =>
+        match litOf ev dx with
+        | some (g, d) =>
+          if jumpOk (d % W) then
+            (lift cfg getOp jumpOk ev fuel { σ with pc := d % W, stack := rest }).map
+              (g ∘ .charge Gas.mid)
+          else .error ⟨σ.pc, some (.jump .jump), .jumpdest (d % W)⟩
+        | none => .error ⟨σ.pc, some (.jump .jump), .literal 0⟩
+      | [] => .error ⟨σ.pc, some (.jump .jump), .stack⟩
     | some (.jump .jumpi) =>
       match σ.stack with
-      | .lit d :: .lit c :: rest =>
-        if c % W = 0 then
-          (exec cfg getOp jumpOk fuel { σ with pc := σ.pc + 1, stack := rest }).map
-            (.charge Gas.high)
-        else if jumpOk (d % W) then
-          (exec cfg getOp jumpOk fuel { σ with pc := (d % W), stack := rest }).map
-            (.charge Gas.high)
-        else none
-      | .lit d :: c :: rest =>
-        if jumpOk (d % W) then
-          match exec cfg getOp jumpOk fuel { σ with pc := (d % W), stack := rest },
-              exec cfg getOp jumpOk fuel { σ with pc := σ.pc + 1, stack := rest } with
-          | some nz, some z => some (.charge Gas.high (.branch c nz z))
-          | _, _ => none
-        else none
-      | _ => none
-    | some (.next (.push bs _)) =>
-      if (!bs.isEmpty || cfg.push0) && decide (σ.stack.length < 1024) then
-        (exec cfg getOp jumpOk fuel
-          { σ with pc := σ.pc + bs.length + 1, stack := .lit (Bytes.toNat bs) :: σ.stack }).map
-          (.charge (SymbolicPush.cost bs))
-      else none
+      | dx :: c :: rest =>
+        match taken ev c with
+        | some false =>
+          (lift cfg getOp jumpOk ev fuel { σ with pc := σ.pc + 1, stack := rest }).map
+            (guardCond c false ∘ .charge Gas.high)
+        | some true =>
+          match litOf ev dx with
+          | some (g, d) =>
+            if jumpOk (d % W) then
+              (lift cfg getOp jumpOk ev fuel { σ with pc := d % W, stack := rest }).map
+                (guardCond c true ∘ g ∘ .charge Gas.high)
+            else .error ⟨σ.pc, some (.jump .jumpi), .jumpdest (d % W)⟩
+          | none => .error ⟨σ.pc, some (.jump .jumpi), .literal 0⟩
+        | none =>
+          match dx with
+          | .lit d =>
+            if jumpOk (d % W) then
+              match lift cfg getOp jumpOk ev fuel { σ with pc := d % W, stack := rest },
+                  lift cfg getOp jumpOk ev fuel { σ with pc := σ.pc + 1, stack := rest } with
+              | .ok nz, .ok z => .ok (.charge Gas.high (.branch c nz z))
+              | .error e, _ => .error e
+              | .ok _, .error e => .error e
+            else .error ⟨σ.pc, some (.jump .jumpi), .jumpdest (d % W)⟩
+          | _ => .error ⟨σ.pc, some (.jump .jumpi), .literal 0⟩
+      | _ => .error ⟨σ.pc, some (.jump .jumpi), .stack⟩
+    | some (.next (.push bs le)) =>
+      match cfg.missing (if bs.isEmpty then some .push0 else none) with
+      | some f => .error ⟨σ.pc, some (.next (.push bs le)), .fork f⟩
+      | none =>
+        if σ.stack.length < 1024 then
+          (lift cfg getOp jumpOk ev fuel
+            { σ with pc := σ.pc + bs.length + 1, stack := .lit (Bytes.toNat bs) :: σ.stack }).map
+            (.charge (SymbolicPush.cost bs))
+        else .error ⟨σ.pc, some (.next (.push bs le)), .stack⟩
     | some (.next (.plain op)) =>
-      match plainStep cfg σ op with
-      | some (node, σ') => (exec cfg getOp jumpOk fuel σ').map node
-      | none => none
-    | some (.next _) => none
+      let (g, σ₁) := conc ev (plainLits op) σ
+      match plainStep cfg ev σ₁ op with
+      | .ok (node, σ') => (lift cfg getOp jumpOk ev fuel σ').map (g ∘ node)
+      | .error e => .error e
+    | some (.next n) => .error ⟨σ.pc, some (.next n), .outside⟩
+
+/-- Lift every execution from a symbolic state: both sides of every branch, no guards. -/
+def exec (cfg : Cfg) (getOp : Nat → Option Op) (jumpOk : Nat → Bool) :
+    Nat → SymState → Except Stuck Tree :=
+  lift cfg getOp jumpOk none
+
+/-- Lift along one execution. `ev` says what each expression is in that execution. Where the
+lifter needs a literal (a branch condition, a jump target, a memory offset or length, the byte
+size of `EXP`'s exponent) and holds an expression, it asks `ev`, adds the guard that the
+expression has that value, and goes on with the literal. Nothing is assumed of `ev`: a wrong
+answer yields a tree that is `off` on the run. -/
+def trace (cfg : Cfg) (getOp : Nat → Option Op) (jumpOk : Nat → Bool) (ev : Expr → Nat) :
+    Nat → SymState → Except Stuck Tree :=
+  lift cfg getOp jumpOk (some ev)
+
+/-- The lift succeeded with a closed tree. -/
+def Lifted : Except Stuck Tree → Bool
+  | .ok t => t.closed
+  | .error _ => false
 
 /-! ## Measures of a tree -/
 
 def Tree.paths : Tree → Nat
-  | .charge _ k | .sload _ k | .sstore _ _ k | .log _ _ k => k.paths
+  | .charge _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .guard _ _ k | .eff _ _ _ k => k.paths
   | .branch _ nz z => nz.paths + z.paths
   | _ => 1
 
-/-- The number of nodes of each kind: charges, reads, writes, logs, branches, leaves. -/
+/-- The number of nodes of each kind. -/
 structure Census where
   charges : Nat := 0
   sloads : Nat := 0
@@ -522,11 +887,13 @@ structure Census where
   logs : Nat := 0
   branches : Nat := 0
   leaves : Nat := 0
+  guards : Nat := 0
+  effs : Nat := 0
   deriving Repr, DecidableEq
 
 def Census.add (a b : Census) : Census :=
   ⟨a.charges + b.charges, a.sloads + b.sloads, a.sstores + b.sstores, a.logs + b.logs,
-    a.branches + b.branches, a.leaves + b.leaves⟩
+    a.branches + b.branches, a.leaves + b.leaves, a.guards + b.guards, a.effs + b.effs⟩
 
 def Tree.census : Tree → Census
   | .charge _ k => Census.add { charges := 1 } k.census
@@ -534,6 +901,8 @@ def Tree.census : Tree → Census
   | .sstore _ _ k => Census.add { sstores := 1 } k.census
   | .log _ _ k => Census.add { logs := 1 } k.census
   | .branch _ nz z => Census.add { branches := 1 } (Census.add nz.census z.census)
+  | .guard _ _ k => Census.add { guards := 1 } k.census
+  | .eff _ _ _ k => Census.add { effs := 1 } k.census
   | _ => { leaves := 1 }
 
 end Dreggference.Evm.Sym

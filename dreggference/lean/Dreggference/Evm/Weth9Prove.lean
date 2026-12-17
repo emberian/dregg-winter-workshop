@@ -115,7 +115,7 @@ theorem transfer_of {w : Nat → BitVec 64} (pub : List WWord) (hlen : pub.lengt
   obtain ⟨hnl, hcs, houts, hwl, hleaf⟩ := hsh
   rw [transfer_rel ctx hcode args hargs hcd s hs hm]
   have := path_statement_of hw transferSpec hcs [.lit 1] houts hleaf pub hlen hP
-    ⟨ctx, storeOf ctx s⟩ ?_ ?_ (strip s) rfl
+    { ctx, store := storeOf ctx s } ?_ ?_ (strip s) rfl
   · rcases this with h | ⟨e', h, hst⟩
     · exact Or.inl h
     · right
@@ -198,9 +198,9 @@ theorem revert_run {t : Tree} {ds : List Bool} {P : PathSpec} (hw : (t.walk ds).
     (hP : specAt t ds = P) (hok : P.Ok = true)
     {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : (SlabM.build (lowerPath P)).Sat pubIo w)
     (ctx : CallContext) (s : Frame.State)
-    (hrel : Res.of (Frame.run ⟨0, ctx, s⟩) = t.run ⟨ctx, storeOf ctx s⟩ (strip s))
+    (hrel : Res.of (Frame.run ⟨0, ctx, s⟩) = t.run { ctx, store := storeOf ctx s } (strip s))
     (hatoms : ∀ j e, P.plan.base[j]? = some e →
-      pubNat pubIo j = (e.eval ⟨ctx, storeOf ctx s⟩).toNat)
+      pubNat pubIo j = (e.eval { ctx, store := storeOf ctx s }).toNat)
     (hreads : ∀ j, j < P.nl →
       (storeOf ctx s (Nat.toU256 (pubNat pubIo (P.nb + j)))).toNat = pubNat pubIo (P.nb + P.nl + j)) :
     Res.of (Frame.run ⟨0, ctx, s⟩) = .halted ∨
@@ -213,7 +213,7 @@ theorem revert_run {t : Tree} {ds : List Bool} {P : PathSpec} (hw : (t.walk ds).
     rfl
   rw [hrel]
   rcases path_statement (cs := (pathOf t ds).1) (t' := (pathOf t ds).2) (walk_pathOf hw)
-    (specAt t ds) rfl [] houts hleaf hok hsat ⟨ctx, storeOf ctx s⟩ hatoms hreads (strip s) rfl
+    (specAt t ds) rfl [] houts hleaf hok hsat { ctx, store := storeOf ctx s } hatoms hreads (strip s) rfl
     with h | ⟨e', h, hst⟩
   · exact Or.inl h
   · rw [hwr] at hst

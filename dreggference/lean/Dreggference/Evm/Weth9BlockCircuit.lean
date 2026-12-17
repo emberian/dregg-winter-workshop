@@ -919,8 +919,8 @@ def twoHolderBlock (ctx : CallContext) (input : List UInt8) (AU : AcctUpdate)
     Except String (BlockPlan × List UInt64 × List UInt64 × StateTrie.Node) := do
   let S := transferSpec
   let envOf (amount a b sA sB : Nat) : Env :=
-    ⟨{ ctx with calldata := input.take 36 ++ (Nat.toU256 amount).toBytes },
-      fun k => Nat.toU256 (if k.toNat = sA then a else if k.toNat = sB then b else 0)⟩
+    { ctx := { ctx with calldata := input.take 36 ++ (Nat.toU256 amount).toBytes },
+      store := fun k => Nat.toU256 (if k.toNat = sA then a else if k.toNat = sB then b else 0) }
   let ev (env : Env) (e : Sym.Expr) : Nat := (e.eval env).toNat
   let some sA := (S.plan.loads.map (ev (envOf 0 0 0 0 0)))[0]? | throw "the path reads no slot"
   let some sB := (S.plan.loads.map (ev (envOf 0 0 0 0 0)))[1]? | throw "the path reads one slot"

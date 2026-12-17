@@ -41,8 +41,10 @@ def Expr.plan : Expr → Plan → Plan
   | .lit _, p => p
   | .arg o, p => { p with base := addU p.base (.arg o) }
   | .env e, p => { p with base := addU p.base (.env e) }
+  | .obs i, p => { p with base := addU p.base (.obs i) }
   | .op1 _ a, p => a.plan p
   | .op2 _ a b, p => b.plan (a.plan p)
+  | .op3 _ a b c, p => c.plan (b.plan (a.plan p))
   | .keccak ws, p => let p := ws.plan p; { p with keccaks := addU p.keccaks ws }
   | .load h x, p => h.planLoad x (x.plan p)
 def Data.plan : Data → Plan → Plan
@@ -169,9 +171,9 @@ mutual
 theorem Supported_mono (keys more : List Expr) : ∀ e : Expr, Supported keys e = true →
     Supported (keys ++ more) e = true
   | .lit _, _ => by simp [Supported]
-  | .op1 _ a, h => by
-    simp only [Supported] at h ⊢
-    exact Supported_mono keys more a h
+  | .op1 o a, h => by
+    simp only [Supported, Bool.and_eq_true] at h ⊢
+    exact ⟨h.1, Supported_mono keys more a h.2⟩
   | .op2 o a b, h => by
     simp only [Supported, Bool.and_eq_true] at h ⊢
     exact ⟨⟨h.1.1, Supported_mono keys more a h.1.2⟩, Supported_mono keys more b h.2⟩
@@ -181,7 +183,7 @@ theorem Supported_mono (keys more : List Expr) : ∀ e : Expr, Supported keys e 
     rcases h with hm | ⟨hx, hl⟩
     · exact Or.inl (List.mem_append_left _ hm)
     · exact Or.inr ⟨Supported_mono keys more x hx, supLoad_mono keys more hh x hl⟩
-  | .arg _, h | .env _, h | .keccak _, h => by
+  | .arg _, h | .env _, h | .obs _, h | .op3 _ _ _ _, h | .keccak _, h => by
     simp only [Supported, decide_eq_true_eq] at h ⊢
     exact List.mem_append_left _ h
 theorem supLoad_mono (keys more : List Expr) : ∀ (h : Store) (x : Expr), supLoad keys h x = true →

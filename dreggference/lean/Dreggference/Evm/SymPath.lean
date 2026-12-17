@@ -5,8 +5,8 @@ import Dreggference.Evm.SymSound
 /-!
 # One path of a lifted tree, and what a run along it does to storage
 
-`Tree.walk t ds` follows the branch directions `ds` and returns the conditions taken and the
-branch-free tree of that path. `walk_run`: when the conditions hold, the tree runs as its path.
+`Tree.walk t ds` follows the branch directions `ds` and returns the conditions taken (the
+branches' and the guards') and the branch-free, guard-free tree of that path. `walk_run`: when the conditions hold, the tree runs as its path.
 
 `run_linear`: a branch-free tree whose leaf returns, stops or reverts (`Tree.leaf`) either halts
 exceptionally or ends as its leaf does, with the leaf's data, in a frame state whose recipient
@@ -28,6 +28,8 @@ def Tree.walk : Tree → List Bool → Option (List (Expr × Bool) × Tree)
   | .sload key k, ds => (k.walk ds).map fun (cs, t) => (cs, .sload key t)
   | .sstore key v k, ds => (k.walk ds).map fun (cs, t) => (cs, .sstore key v t)
   | .log ts d k, ds => (k.walk ds).map fun (cs, t) => (cs, .log ts d t)
+  | .eff op args out k, ds => (k.walk ds).map fun (cs, t) => (cs, .eff op args out t)
+  | .guard c d k, ds => (k.walk ds).map fun (cs, t) => ((c, d) :: cs, t)
   | .branch c nz _, true :: ds => (nz.walk ds).map fun (cs, t) => ((c, true) :: cs, t)
   | .branch c _ z, false :: ds => (z.walk ds).map fun (cs, t) => ((c, false) :: cs, t)
   | .branch _ _ _, [] => none
@@ -82,6 +84,29 @@ theorem walk_run (env : Env) : ∀ (t : Tree) (ds : List Bool) (cs : List (Expr 
     split
     · rfl
     · rw [ih ds cs' t'' hw hc]
+  | eff op args out k ih =>
+    intro ds cs t' h hc e
+    simp only [Tree.walk] at h
+    obtain ⟨⟨cs', t''⟩, hw, he⟩ := Option.map_eq_some_iff.mp h
+    simp only [Prod.mk.injEq] at he
+    obtain ⟨rfl, rfl⟩ := he
+    simp only [Tree.run]
+    split
+    · rfl
+    · split
+      · rw [ih ds cs' t'' hw hc]
+      · rfl
+  | guard c d k ih =>
+    intro ds cs t' h hc e
+    simp only [Tree.walk] at h
+    obtain ⟨⟨cs', t''⟩, hw, he⟩ := Option.map_eq_some_iff.mp h
+    simp only [Prod.mk.injEq] at he
+    obtain ⟨rfl, rfl⟩ := he
+    have hcd := hc _ List.mem_cons_self
+    have hrest : CondsHold env cs' := fun x hx => hc x (List.mem_cons_of_mem _ hx)
+    show (if decide (c.eval env ≠ 0) = d then k.run env e else .off) = _
+    rw [if_pos hcd]
+    exact ih ds cs' t'' hw hrest e
   | branch c nz z ihnz ihz =>
     intro ds cs t' h hc e
     match ds, h with
@@ -262,6 +287,8 @@ theorem run_linear (env : Env) : ∀ (t : Tree) {o : Ending} {d : Data} {n : Nat
     · exact Or.inl rfl
     · exact ih hl _
   | branch _ _ _ _ _ => intro o d n hl; cases hl
+  | guard _ _ _ _ => intro o d n hl; cases hl
+  | eff _ _ _ _ _ => intro o d n hl; cases hl
   | ret d n =>
     intro o d' n' hl e
     simp only [Tree.leaf, Option.some.injEq, Prod.mk.injEq] at hl

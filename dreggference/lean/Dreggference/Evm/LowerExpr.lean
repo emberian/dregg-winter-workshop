@@ -108,7 +108,10 @@ mutual
 /-- The operations `compileE` lowers, given the atom expressions `keys`. -/
 def Supported (keys : List Expr) : Expr → Bool
   | .lit _ => true
-  | .op1 _ a => Supported keys a
+  | .op1 o a =>
+    (match o with
+      | .iszero | .not => true
+      | _ => false) && Supported keys a
   | .op2 o a b =>
     (match o with
       | .add | .sub | .lt | .gt | .eq | .and | .or | .xor => true
@@ -396,7 +399,7 @@ theorem compileE_sound (w : Nat → BitVec 64) (env : Env) (ins : Inputs)
   | .op1 .iszero a, hs =>
     refine compileE_cases w env ins hins _ (fun hf => ?_)
     rw [compileE, hf]
-    simp only [Supported] at hs
+    simp only [Supported, Bool.true_and] at hs
     apply (compileE_sound w env ins hins a hs).step; intro x hx
     apply (isZeroW_sound w x).step; intro f ⟨_, hfv⟩
     apply SlabSound.pure
@@ -409,7 +412,7 @@ theorem compileE_sound (w : Nat → BitVec 64) (env : Env) (ins : Inputs)
   | .op1 .not a, hs =>
     refine compileE_cases w env ins hins _ (fun hf => ?_)
     rw [compileE, hf]
-    simp only [Supported] at hs
+    simp only [Supported, Bool.true_and] at hs
     apply (compileE_sound w env ins hins a hs).step; intro x hx
     apply SlabSound.pure
     refine ⟨by simp [notLins, hx.1], ?_⟩
@@ -565,6 +568,24 @@ theorem compileE_sound (w : Nat → BitVec 64) (env : Env) (ins : Inputs)
   | .load .init _, hs =>
     refine compileE_cases w env ins hins _ (fun hf => ?_)
     simp [Supported, supLoad, Inputs.not_mem_of_find hf] at hs
+  | .obs _, hs =>
+    refine compileE_cases w env ins hins _ (fun hf => ?_)
+    simp [Supported, Inputs.not_mem_of_find hf] at hs
+  | .op3 _ _ _ _, hs =>
+    refine compileE_cases w env ins hins _ (fun hf => ?_)
+    simp [Supported, Inputs.not_mem_of_find hf] at hs
+  | .op1 .clz _, hs =>
+    refine compileE_cases w env ins hins _ (fun hf => ?_)
+    simp [Supported] at hs
+  | .op1 .blobhash _, hs =>
+    refine compileE_cases w env ins hins _ (fun hf => ?_)
+    simp [Supported] at hs
+  | .op1 .blockhash _, hs =>
+    refine compileE_cases w env ins hins _ (fun hf => ?_)
+    simp [Supported] at hs
+  | .op2 .exp _ _, hs =>
+    refine compileE_cases w env ins hins _ (fun hf => ?_)
+    simp [Supported] at hs
   | .op2 .mul _ _, hs =>
     refine compileE_cases w env ins hins _ (fun hf => ?_)
     simp [Supported] at hs
