@@ -31,7 +31,7 @@ gates, written from the relation:
 `json` writes `ExitP.json`, which `dreggference-p3` parses in `exit_plan.rs`
 and `p3_private_exit.rs`, and the ExitP linker in `ExitP.lean` reads. Its
 `ordinaryTape`, `ordinaryFields` and `extraKernel` entries (the EVM wiring
-schedule) are carried from `ExitPOrdinary.json` verbatim.
+schedule) are compiled from this graph in `P3ExitTape`.
 -/
 namespace Dreggference.Evm.P3ExitGraph
 set_option autoImplicit false
@@ -306,21 +306,5 @@ def fits : Bool :=
     all.all (fun l => l.terms.length < 256 && l.terms.all fun t =>
       t.1 < maskAt || (maskAt + maskWords ≤ t.1 && t.1 < wordCount)) &&
     literal.all (fun l => l.constWord.toNat < marker || marker + 20 ≤ l.constWord.toNat)
-
-open Lean Elab Command in
-/-- Compare `json` of the carried schedule with the file the crate pins. -/
-elab "#assert_pinned_exit " path:str schedule:str : command => do
-  let dir := (System.FilePath.mk (← getFileName)).parent.getD "."
-  let pinned ← IO.FS.readFile (dir / path.getString)
-  let sched ← IO.FS.readFile (dir / schedule.getString)
-  let (ok, got) ← liftTermElabM <| unsafe do
-    let ok ← Meta.evalExpr Bool (mkConst ``Bool) (mkConst ``fits)
-    let got ← Meta.evalExpr String (mkConst ``String) (mkConst ``graphJson)
-    pure (ok, got)
-  unless ok do throwError "the ExitP graph does not fit its layout"
-  let got := got ++ "," ++
-    String.ofList ((sched.toList.reverse.dropWhile Char.isWhitespace).reverse.drop 1)
-  unless got == pinned do
-    throwError "the ExitP graph is {got.length} characters and differs from the pinned {pinned.length}"
 
 end Dreggference.Evm.P3ExitGraph

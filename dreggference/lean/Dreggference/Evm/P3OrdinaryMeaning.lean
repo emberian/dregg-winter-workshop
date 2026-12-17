@@ -14,9 +14,9 @@ gate bits from `64 * start` on, in two ways.
   each side's constant bit, and of each side's weight on a table bit, the
   three sides joined by powers of `gamma`.
 * `constantVal` and `matrixVal` are the same two values as plain sums over
-  the compiler's lists `constEntries` and `entries`, with the equality
-  weights `tab` of the row and word coordinates and the 64 by 64 bit map of
-  each shift.
+  a shape's lists `constEntries` and `entries`, with the equality weights
+  `tab` of the row and word coordinates and the 64 by 64 bit map of each
+  shift; they are stated for any `Shape` and used here for `s03`.
 
 `inputs u v g pub` places a transcript's points and the statement on the 92
 input registers the way `P3NativeOrdinary.progLayout` does: the statement
@@ -42,49 +42,55 @@ def total (xs : List R) : R := xs.foldr add zero
 /-! ## Sums over the compiler's lists -/
 
 section Sums
-variable (inp : Nat → R)
+variable (S : Shape) (inp : Nat → R)
 
 /-- The values of the bit coordinates of `u` and `v`, the row coordinates
-below the two top ones, and the word coordinates. -/
-def uLoV : List R := (uNodes.take 6).map inp
-def vLoV : List R := (vNodes.take 6).map inp
-def rV : List R := rNodes.map inp
-def sV : List R := sNodes.map inp
+below the top ones, and the word coordinates. -/
+def uLoV : List R := (S.uNodes.take 6).map inp
+def vLoV : List R := (S.vNodes.take 6).map inp
+def rV : List R := S.rNodes.map inp
+def sV : List R := S.sNodes.map inp
 
 /-- The power of `gamma` that joins a side: 1, `gamma`, `gamma²`. -/
 def gPow (side : Nat) : R :=
-  if side = 0 then one else if side = 1 then inp gammaNode else mul (inp gammaNode) (inp gammaNode)
+  if side = 0 then one else if side = 1 then inp S.gammaNode
+  else mul (inp S.gammaNode) (inp S.gammaNode)
 
 /-- `Σ U[b] V[s]` over the (gate bit, table bit) pairs a shift copies. -/
 def shiftVal (op : SlabShiftOp) : R :=
-  total ((opMap op).map fun p => mul (tab (uLoV inp) p.1) (tab (vLoV inp) p.2))
+  total ((opMap op).map fun p => mul (tab (uLoV S inp) p.1) (tab (vLoV S inp) p.2))
 
 /-- One (side, shift, row, word) entry of the matrix. -/
 def entryVal (e : Nat × SlabShiftOp × Nat × Nat) : R :=
-  mul (gPow inp e.1) (mul (shiftVal inp e.2.1) (mul (tab (rV inp) e.2.2.1) (tab (sV inp) e.2.2.2)))
+  mul (gPow S inp e.1)
+    (mul (shiftVal S inp e.2.1) (mul (tab (rV S inp) e.2.2.1) (tab (sV S inp) e.2.2.2)))
 
 /-- A constant word on the bit weights of `u[0:6]`. -/
 def wordVal (c : BitVec 64) : R :=
-  total ((List.range 64).map fun b => mul (bitVal (c.getLsbD b)) (tab (uLoV inp) b))
+  total ((List.range 64).map fun b => mul (bitVal (c.getLsbD b)) (tab (uLoV S inp) b))
 
 /-- One (side, constant, row) entry of the constant. -/
 def constVal (e : Nat × BitVec 64 × Nat) : R :=
-  mul (gPow inp e.1) (mul (tab (rV inp) e.2.2) (wordVal inp e.2.1))
+  mul (gPow S inp e.1) (mul (tab (rV S inp) e.2.2) (wordVal S inp e.2.1))
 
-/-- The all-ones left sides of the copies and of the 45 statement and zero
-gates, and the projected statement words on the right sides of the first 44. -/
-def fixedVal : R :=
-  add (add (total ((List.range copies.length).map fun i => tab (rV inp) (copyRow + i)))
-      (total ((List.range 45).map fun i => tab (rV inp) (publicRow + i))))
-    (mul (gPow inp 2)
-      (total ((List.range 44).map fun i => mul (tab (rV inp) (publicRow + i)) (inp (48 + i)))))
+/-- `x` times every top coordinate. -/
+def topVal (x : R) : R := S.topNodes.foldl (fun x n => mul x (inp n)) x
 
-def matrixVal : R := mul (mul (total (entries.map (entryVal inp))) (inp 22)) (inp 23)
+def matrixVal : R := topVal S inp (total (S.entries.map (entryVal S inp)))
 
-def constantVal : R :=
-  mul (mul (add (total (constEntries.map (constVal inp))) (fixedVal inp)) (inp 22)) (inp 23)
+/-- The constant, with `fx` the value of the shape's `fixed` form. -/
+def constantVal (fx : R) : R := topVal S inp (add (total (S.constEntries.map (constVal S inp))) fx)
 
 end Sums
+
+/-- S03's `fixed` part: the all-ones left sides of the copies and of the 45
+statement and zero gates, and the projected statement words on the right
+sides of the first 44. -/
+def fixedVal (inp : Nat → R) : R :=
+  add (add (total ((List.range copies.length).map fun i => tab (rV s03 inp) (copyRow + i)))
+      (total ((List.range 45).map fun i => tab (rV s03 inp) (publicRow + i))))
+    (mul (gPow s03 inp 2)
+      (total ((List.range 44).map fun i => mul (tab (rV s03 inp) (publicRow + i)) (inp (48 + i)))))
 
 end Ring
 

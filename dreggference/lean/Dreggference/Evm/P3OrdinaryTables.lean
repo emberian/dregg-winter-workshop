@@ -14,9 +14,10 @@ rests on, in any commutative ring:
   its parts (`tab_append`), the weights of a point sum to one
   (`sum_tab`, characteristic two) and the weights of two points pair to the
   product of `1 + x + y` (`sum_tab_tab`);
-* what entry `i` of each of the nine tables holds (`tableVal_tU` …), and
-  `mono_eval`: the five table entries `mono i w` multiplies are the weight of
-  row `i` times the weight of word `w`;
+* for any shape meeting `Shape.Ok`, what entry `i` of each of the nine
+  tables holds (`tableVal_tU` …), and `mono_eval`: the five table entries
+  `mono i w` multiplies are the weight of row `i` times the weight of word
+  `w`;
 * `entries_bounds`: every row and word an ordinary gate side reads fits
   those tables, from `P3S03Program.Layout`, `words_length`, `moveRow_fits`,
   `checkpoint_lt` and `address_lt`.
@@ -337,11 +338,11 @@ theorem drop_zipIdx {α : Type} : ∀ (l : List α) (k n : Nat), (l.zipIdx k).dr
     rw [List.zipIdx_cons, List.drop_succ_cons, List.drop_succ_cons, drop_zipIdx l (k + 1) n,
       Nat.add_assoc, Nat.add_comm 1 n]
 
-/-- `rowSel pos n` is the weight of the row coordinates from `n` up at the
-high part of `pos`. -/
-theorem eval_rowSel (ρ : Nat → Nat → R) (pos n : Nat) :
-    (rowSel pos n).eval ρ = tab ((rForms.drop n).map (Form.eval ρ)) (pos / 2 ^ n) := by
-  rw [rowSel, eval_prod, show rForms.zipIdx = rForms.zipIdx 0 from rfl, drop_zipIdx, Nat.zero_add]
+/-- `rowSel rs pos n` is the weight of the coordinates of `rs` from `n` up
+at the high part of `pos`. -/
+theorem eval_rowSel (ρ : Nat → Nat → R) (rs : List Form) (pos n : Nat) :
+    (rowSel rs pos n).eval ρ = tab ((rs.drop n).map (Form.eval ρ)) (pos / 2 ^ n) := by
+  rw [rowSel, eval_prod, show rs.zipIdx = rs.zipIdx 0 from rfl, drop_zipIdx, Nat.zero_add]
   exact prod_lits ρ pos _ n
 
 /-- `agree a b` is the product of `1 + x + y` over the paired coordinates. -/
@@ -364,136 +365,164 @@ theorem eval_agree (ρ : Nat → Nat → R) : ∀ a b : List Form,
 /-! ## The nine tables -/
 
 section Tables
-variable (inp : Nat → R)
+variable {S : Shape} (hS : S.Ok) (inp : Nat → R)
+include hS
 
-theorem tableVal_input {n : Nat} (hn : n < inputCount) : tableVal inp 0 n = inp n := by
+theorem tableVal_input {n : Nat} (hn : n < S.inputCount) : tableVal S inp 0 n = inp n := by
   rw [tableVal, ite_eq_left rfl, ite_eq_left hn]
 
-theorem eval_inp {n : Nat} (hn : n < inputCount) : (P3OrdinaryTape.inp n).eval (tableVal inp) = inp n :=
-  tableVal_input inp hn
-
-theorem tableVal_tab {t : Nat} (ht : t ≠ 0) {pt : List Nat} (hp : tablePoints[t - 1]? = some pt)
-    {i : Nat} (hi : i < 2 ^ pt.length) : tableVal inp t i = tab (pt.map inp) i := by
+omit hS in
+theorem tableVal_tab {t : Nat} (ht : t ≠ 0) {pt : List Nat} (hp : S.tablePoints[t - 1]? = some pt)
+    {i : Nat} (hi : i < 2 ^ pt.length) : tableVal S inp t i = tab (pt.map inp) i := by
   rw [tableVal, ite_eq_right ht, hp]
   exact ite_eq_left hi
 
 omit [LawfulCommRing R] in
-theorem rV_length : (rV inp).length = 14 := by
-  rw [rV, List.length_map]; decide
+theorem rV_length : (rV S inp).length = S.rowBits := by
+  rw [rV, List.length_map, hS.rows]
 
 omit [LawfulCommRing R] in
-theorem sV_length : (sV inp).length = 16 := by
-  rw [sV, List.length_map]; decide
+theorem sV_length : (sV S inp).length = S.wordBits := by
+  rw [sV, List.length_map, hS.words]
 
 omit [LawfulCommRing R] in
-theorem uLoV_length : (uLoV inp).length = 6 := by
-  rw [uLoV, List.length_map]; decide
+theorem uLoV_length : (uLoV S inp).length = 6 := by
+  rw [uLoV, List.length_map, hS.bits]
 
 omit [LawfulCommRing R] in
-theorem vLoV_length : (vLoV inp).length = 6 := by
-  rw [vLoV, List.length_map]; decide
+theorem vLoV_length : (vLoV S inp).length = 6 := by
+  rw [vLoV, List.length_map, hS.vbits]
 
-theorem tableVal_tU {b : Nat} (hb : b < 64) : tableVal inp tU b = tab (uLoV inp) b :=
-  tableVal_tab inp (by decide) (pt := uNodes.take 6) rfl (lt_of_lt_of_eq hb (by decide))
+theorem tableVal_tU {b : Nat} (hb : b < 64) : tableVal S inp tU b = tab (uLoV S inp) b :=
+  tableVal_tab inp (by decide) (pt := S.uNodes.take 6) rfl (by rw [hS.bits]; exact hb)
 
-theorem tableVal_tUhi {x : Nat} (hx : x < 8) : tableVal inp tUhi x = tab ((uLoV inp).drop 3) x := by
-  rw [tableVal_tab inp (by decide) (pt := (uNodes.take 6).drop 3) rfl (lt_of_lt_of_eq hx (by decide)),
-    List.map_drop]; rfl
+theorem tableVal_tUhi {x : Nat} (hx : x < 8) : tableVal S inp tUhi x = tab ((uLoV S inp).drop 3) x := by
+  rw [tableVal_tab inp (by decide) (pt := (S.uNodes.take 6).drop 3) rfl
+    (by rw [List.length_drop, hS.bits]; exact hx), List.map_drop]; rfl
 
-theorem tableVal_tVhi {x : Nat} (hx : x < 8) : tableVal inp tVhi x = tab ((vLoV inp).drop 3) x := by
-  rw [tableVal_tab inp (by decide) (pt := (vNodes.take 6).drop 3) rfl (lt_of_lt_of_eq hx (by decide)),
-    List.map_drop]; rfl
+theorem tableVal_tVhi {x : Nat} (hx : x < 8) : tableVal S inp tVhi x = tab ((vLoV S inp).drop 3) x := by
+  rw [tableVal_tab inp (by decide) (pt := (S.vNodes.take 6).drop 3) rfl
+    (by rw [List.length_drop, hS.vbits]; exact hx), List.map_drop]; rfl
 
 theorem tableVal_tLow {k : Nat} (hk : k < 64) :
-    tableVal inp tLow k = tab ((sV inp).take 3 ++ (rV inp).take 3) k := by
-  rw [tableVal_tab inp (by decide) (pt := sNodes.take 3 ++ rNodes.take 3) rfl
-    (lt_of_lt_of_eq hk (by decide)), List.map_append, List.map_take, List.map_take]; rfl
+    tableVal S inp tLow k = tab ((sV S inp).take 3 ++ (rV S inp).take 3) k := by
+  have := hS.rowBits; have := hS.wordBits
+  rw [tableVal_tab inp (by decide) (pt := S.sNodes.take 3 ++ S.rNodes.take 3) rfl
+    (by rw [List.length_append, List.length_take, List.length_take, hS.rows, hS.words,
+      Nat.min_eq_left (by omega), Nat.min_eq_left (by omega)]; exact hk),
+    List.map_append, List.map_take, List.map_take]; rfl
 
 theorem tableVal_tMid {k : Nat} (hk : k < 64) :
-    tableVal inp tMid k = tab (((sV inp).drop 3).take 2 ++ ((rV inp).drop 3).take 4) k := by
-  rw [tableVal_tab inp (by decide) (pt := (sNodes.drop 3).take 2 ++ (rNodes.drop 3).take 4) rfl
-    (lt_of_lt_of_eq hk (by decide)), List.map_append, List.map_take, List.map_take,
-    List.map_drop, List.map_drop]; rfl
+    tableVal S inp tMid k = tab (((sV S inp).drop 3).take 2 ++ ((rV S inp).drop 3).take 4) k := by
+  have := hS.rowBits; have := hS.wordBits
+  rw [tableVal_tab inp (by decide) (pt := (S.sNodes.drop 3).take 2 ++ (S.rNodes.drop 3).take 4) rfl
+    (by rw [List.length_append, List.length_take, List.length_take, List.length_drop,
+      List.length_drop, hS.rows, hS.words, Nat.min_eq_left (by omega), Nat.min_eq_left (by omega)]
+        exact hk),
+    List.map_append, List.map_take, List.map_take, List.map_drop, List.map_drop]; rfl
 
-theorem tableVal_tHiR {k : Nat} (hk : k < 128) : tableVal inp tHiR k = tab ((rV inp).drop 7) k := by
-  rw [tableVal_tab inp (by decide) (pt := rNodes.drop 7) rfl (lt_of_lt_of_eq hk (by decide)),
-    List.map_drop]; rfl
+theorem tableVal_tHiR {k : Nat} (hk : k < 2 ^ (S.rowBits - 7)) :
+    tableVal S inp tHiR k = tab ((rV S inp).drop 7) k := by
+  rw [tableVal_tab inp (by decide) (pt := S.rNodes.drop 7) rfl
+    (by rw [List.length_drop, hS.rows]; exact hk), List.map_drop]; rfl
 
 theorem tableVal_tHiLo {k : Nat} (hk : k < 32) :
-    tableVal inp tHiLo k = tab (((sV inp).drop 5).take 5) k := by
-  rw [tableVal_tab inp (by decide) (pt := (sNodes.drop 5).take 5) rfl (lt_of_lt_of_eq hk (by decide)),
+    tableVal S inp tHiLo k = tab (((sV S inp).drop 5).take 5) k := by
+  have := hS.wordBits
+  rw [tableVal_tab inp (by decide) (pt := (S.sNodes.drop 5).take 5) rfl
+    (by rw [List.length_take, List.length_drop, hS.words, Nat.min_eq_left (by omega)]; exact hk),
     List.map_take, List.map_drop]; rfl
 
-theorem tableVal_tHiHi {k : Nat} (hk : k < 64) : tableVal inp tHiHi k = tab ((sV inp).drop 10) k := by
-  rw [tableVal_tab inp (by decide) (pt := sNodes.drop 10) rfl (lt_of_lt_of_eq hk (by decide)),
-    List.map_drop]; rfl
+theorem tableVal_tHiHi {k : Nat} (hk : k < 2 ^ (S.wordBits - 10)) :
+    tableVal S inp tHiHi k = tab ((sV S inp).drop 10) k := by
+  rw [tableVal_tab inp (by decide) (pt := S.sNodes.drop 10) rfl
+    (by rw [List.length_drop, hS.words]; exact hk), List.map_drop]; rfl
 
-theorem tableVal_tLow7 {k : Nat} (hk : k < 128) : tableVal inp tLow7 k = tab ((rV inp).take 7) k := by
-  rw [tableVal_tab inp (by decide) (pt := rNodes.take 7) rfl (lt_of_lt_of_eq hk (by decide)),
-    List.map_take]; rfl
+theorem tableVal_tLow7 {k : Nat} (hk : k < 128) : tableVal S inp tLow7 k = tab ((rV S inp).take 7) k := by
+  have := hS.rowBits
+  rw [tableVal_tab inp (by decide) (pt := S.rNodes.take 7) rfl
+    (by rw [List.length_take, hS.rows, Nat.min_eq_left (by omega)]; exact hk), List.map_take]; rfl
 
-/-- The weight of a row: its low three bits, the next four, and the top seven. -/
-theorem tab_rV (i : Nat) : tab (rV inp) i =
-    mul (tab ((rV inp).take 3) (i % 8))
-      (mul (tab (((rV inp).drop 3).take 4) (i / 8 % 16)) (tab ((rV inp).drop 7) (i / 128))) := by
-  rw [tab_split (rV inp) 3 (by rw [rV_length]; decide),
-    tab_split ((rV inp).drop 3) 4 (by rw [List.length_drop, rV_length]; decide), List.drop_drop,
+/-- The weight of a row: its low three bits, the next four, and the rest. -/
+theorem tab_rV (i : Nat) : tab (rV S inp) i =
+    mul (tab ((rV S inp).take 3) (i % 8))
+      (mul (tab (((rV S inp).drop 3).take 4) (i / 8 % 16)) (tab ((rV S inp).drop 7) (i / 128))) := by
+  have := hS.rowBits
+  rw [tab_split (rV S inp) 3 (by rw [rV_length hS]; omega),
+    tab_split ((rV S inp).drop 3) 4 (by rw [List.length_drop, rV_length hS]; omega), List.drop_drop,
     show i / 2 ^ 3 / 2 ^ 4 = i / 128 by rw [Nat.div_div_eq_div_mul]]
 
-/-- The weight of a word: bits 0-2, 3-4, 5-9 and 10-15. -/
-theorem tab_sV (w : Nat) : tab (sV inp) w =
-    mul (tab ((sV inp).take 3) (w % 8))
-      (mul (tab (((sV inp).drop 3).take 2) (w / 8 % 4))
-        (mul (tab (((sV inp).drop 5).take 5) (w / 32 % 32)) (tab ((sV inp).drop 10) (w / 1024)))) := by
-  rw [tab_split (sV inp) 3 (by rw [sV_length]; decide),
-    tab_split ((sV inp).drop 3) 2 (by rw [List.length_drop, sV_length]; decide), List.drop_drop,
-    tab_split ((sV inp).drop 5) 5 (by rw [List.length_drop, sV_length]; decide), List.drop_drop,
+/-- The weight of a word: bits 0-2, 3-4, 5-9 and the rest. -/
+theorem tab_sV (w : Nat) : tab (sV S inp) w =
+    mul (tab ((sV S inp).take 3) (w % 8))
+      (mul (tab (((sV S inp).drop 3).take 2) (w / 8 % 4))
+        (mul (tab (((sV S inp).drop 5).take 5) (w / 32 % 32)) (tab ((sV S inp).drop 10) (w / 1024)))) := by
+  have := hS.wordBits
+  rw [tab_split (sV S inp) 3 (by rw [sV_length hS]; omega),
+    tab_split ((sV S inp).drop 3) 2 (by rw [List.length_drop, sV_length hS]; omega), List.drop_drop,
+    tab_split ((sV S inp).drop 5) 5 (by rw [List.length_drop, sV_length hS]; omega), List.drop_drop,
     show w / 2 ^ 3 / 2 ^ 2 = w / 32 by rw [Nat.div_div_eq_div_mul],
     show w / 32 / 2 ^ 5 = w / 1024 by rw [Nat.div_div_eq_div_mul]]
 
+omit hS in
 theorem shift_or (a b : Nat) (hb : b < 4) : a <<< 2 ||| b = a * 4 + b := by
   rw [← Nat.shiftLeft_add_eq_or_of_lt (show b < 2 ^ 2 from hb), Nat.shiftLeft_eq]
 
+omit hS in
+theorem div_pow_lt {i n k : Nat} (h : i < 2 ^ n) (hk : k ≤ n) : i / 2 ^ k < 2 ^ (n - k) := by
+  rw [Nat.div_lt_iff_lt_mul (Nat.two_pow_pos k), ← Nat.pow_add, Nat.sub_add_cancel hk]
+  exact h
+
 /-- **One entry of the matrix**: the five table entries `mono i w` multiplies
 are the weight of row `i` times the weight of word `w`. -/
-theorem mono_eval {i w : Nat} (hi : i < 16384) (hw : w < 65536) :
-    (mono i w).eval (tableVal inp) = mul (tab (rV inp) i) (tab (sV inp) w) := by
+theorem mono_eval {i w : Nat} (hi : i < 2 ^ S.rowBits) (hw : w < 2 ^ S.wordBits) :
+    (mono i w).eval (tableVal S inp) = mul (tab (rV S inp) i) (tab (sV S inp) w) := by
   have hm : ((i >>> 3) % 16) <<< 2 ||| (w >>> 3) % 4 = i / 8 % 16 * 4 + w / 8 % 4 := by
     rw [shift_or _ _ (Nat.mod_lt _ (by decide)), Nat.shiftRight_eq_div_pow, Nat.shiftRight_eq_div_pow]
   have h7 : i >>> 7 = i / 128 := Nat.shiftRight_eq_div_pow _ _
   have h10 : w >>> 10 = w / 1024 := Nat.shiftRight_eq_div_pow _ _
   have h5 : w >>> 5 = w / 32 := Nat.shiftRight_eq_div_pow _ _
+  have hr : i / 128 < 2 ^ (S.rowBits - 7) := div_pow_lt hi hS.rowBits
+  have hs : w / 1024 < 2 ^ (S.wordBits - 10) := div_pow_lt hw hS.wordBits
   simp only [mono, Form.eval]
-  rw [hm, h7, h10, h5, tableVal_tLow inp (by omega), tableVal_tMid inp (by omega),
-    tableVal_tHiR inp (by omega), tableVal_tHiHi inp (by omega), tableVal_tHiLo inp (by omega),
-    tab_append, tab_append, tab_rV, tab_sV]
-  have l1 : ((sV inp).take 3).length = 3 := by rw [List.length_take, sV_length]; decide
-  have l2 : (((sV inp).drop 3).take 2).length = 2 := by
-    rw [List.length_take, List.length_drop, sV_length]; decide
+  rw [hm, h7, h10, h5, tableVal_tLow hS inp (by omega), tableVal_tMid hS inp (by omega),
+    tableVal_tHiR hS inp hr, tableVal_tHiHi hS inp hs, tableVal_tHiLo hS inp (by omega),
+    tab_append, tab_append, tab_rV hS, tab_sV hS]
+  have := hS.wordBits
+  have l1 : ((sV S inp).take 3).length = 3 := by
+    rw [List.length_take, sV_length hS]; omega
+  have l2 : (((sV S inp).drop 3).take 2).length = 2 := by
+    rw [List.length_take, List.length_drop, sV_length hS]; omega
   rw [l1, l2, show (i % 8 * 8 + w % 8) % 2 ^ 3 = w % 8 by omega,
     show (i % 8 * 8 + w % 8) / 2 ^ 3 = i % 8 by omega,
     show (i / 8 % 16 * 4 + w / 8 % 4) % 2 ^ 2 = w / 8 % 4 by omega,
     show (i / 8 % 16 * 4 + w / 8 % 4) / 2 ^ 2 = i / 8 % 16 by omega]
   ac_rfl
 
-end Tables
+theorem eval_inp {n : Nat} (hn : n ∈ S.uNodes ++ S.vNodes ++ [S.gammaNode]) :
+    (P3OrdinaryTape.inp n).eval (tableVal S inp) = inp n :=
+  tableVal_input hS inp (hS.nodes n hn)
 
-section Inputs
-variable (inp : Nat → R)
-
-theorem uLo_eval : uLo.map (Form.eval (tableVal inp)) = uLoV inp := by
+theorem uLo_eval : (uLo S).map (Form.eval (tableVal S inp)) = uLoV S inp := by
   rw [uLo, uLoV, List.map_map]
-  exact List.map_congr_left fun n hn => tableVal_input inp ((by decide : ∀ n ∈ uNodes.take 6, n < inputCount) n hn)
+  exact List.map_congr_left fun n hn =>
+    eval_inp hS inp (List.mem_append_left _ (List.mem_append_left _ (List.mem_of_mem_take hn)))
 
-theorem vLo_eval : vLo.map (Form.eval (tableVal inp)) = vLoV inp := by
+theorem vLo_eval : (vLo S).map (Form.eval (tableVal S inp)) = vLoV S inp := by
   rw [vLo, vLoV, List.map_map]
-  exact List.map_congr_left fun n hn => tableVal_input inp ((by decide : ∀ n ∈ vNodes.take 6, n < inputCount) n hn)
+  exact List.map_congr_left fun n hn =>
+    eval_inp hS inp (List.mem_append_left _ (List.mem_append_right _ (List.mem_of_mem_take hn)))
 
-theorem rForms_eval : rForms.map (Form.eval (tableVal inp)) = rV inp := by
+theorem rForms_eval : (rForms S).map (Form.eval (tableVal S inp)) = rV S inp := by
   rw [rForms, rV, List.map_map]
-  exact List.map_congr_left fun n hn => tableVal_input inp ((by decide : ∀ n ∈ rNodes, n < inputCount) n hn)
+  exact List.map_congr_left fun n hn =>
+    eval_inp hS inp (List.mem_append_left _ (List.mem_append_left _
+      (List.mem_of_mem_drop (List.mem_of_mem_take hn))))
 
-end Inputs
+theorem eval_gamma : (gamma S).eval (tableVal S inp) = inp S.gammaNode :=
+  eval_inp hS inp (List.mem_append_right _ (List.mem_singleton_self _))
+
+end Tables
 
 /-! ## Rows and words an ordinary gate side reads -/
 

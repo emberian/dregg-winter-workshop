@@ -319,4 +319,122 @@ mod tests {
         let other: [u8; 32] = Keccak256Hash.hash_slice(&bytes);
         assert_ne!(other, digest);
     }
+
+    struct TestRng(u64);
+    impl TestRng {
+        fn raw(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn draw(&mut self) -> F {
+            F::new([(); 3].map(|_| K::new(self.raw())))
+        }
+    }
+
+    fn book() -> serde_json::Value {
+        serde_json::from_str(include_str!("../../../lean/Dreggference/Evm/ExitP.json")).unwrap()
+    }
+
+    /// The constant and matrix reading of the given gates at `u`, `gamma`
+    /// and the table point `v`, as the prover and verifier expand them.
+    fn reading(cs: &Circuit, gates: &[usize], u: &[F], gamma: F, v: &[F]) -> (F, F) {
+        let terms = wire::affine(u, gamma, |emit| {
+            for &g in gates {
+                for (j, side) in cs.gates[g].iter().enumerate() {
+                    emit(g, j, side.constant, &side.terms);
+                }
+            }
+        });
+        wire::terminal(&[terms], v)
+    }
+
+    /// The ExitP tape `P3ExitTape.lean` compiles returns, at sampled points
+    /// and statements, the constant and matrix of the 724 ordinary rows of
+    /// `Circuit::build`, with the 20 statement projections as its public
+    /// words, as `P3NativeOrdinary.progLayout _ _ 984 1144` reads them.
+    #[test]
+    fn exit_tape_matches_the_ordinary_terms() {
+        let (tape, fields) = wire::ordinary_tape(&book());
+        let rows: Vec<usize> = (ORDINARY..ORDINARY + 724).collect();
+        let mut rng = TestRng(0x0e17_7a9e);
+        for _ in 0..4 {
+            let public: Request = std::array::from_fn(|_| rng.raw());
+            let cs = Circuit::build(&KECCAK, &public, None);
+            let u = [(); 20].map(|_| rng.draw());
+            let v = [(); 20].map(|_| rng.draw());
+            let gamma = rng.draw();
+            let scalars: Vec<F> = u.iter().chain(&v).copied().chain([gamma]).collect();
+            assert_eq!(
+                wire::run_tape(&tape, &fields, &scalars, &projections(&public)),
+                reading(&cs, &rows, &u, gamma, &v)
+            );
+        }
+    }
+
+    /// The extra kernel `P3ExitRegular.privateProfile` runs returns the
+    /// constant and matrix of the 1,200 round gates of the two dummy-note
+    /// ports, which sit in lanes 25 to 29 of other ports' cells, from the
+    /// registers `P3ExitRegular` fills: zero, one, `u`, `v`, `gamma`, the
+    /// lane weights 25 to 29 of `u[6:11]` and `v[6:11]`, the 64 rotation
+    /// correlations of the bit points and four sums over rounds 0 to 23 of
+    /// the round weights of `u[13:18]` and `v[13:18]`.
+    #[test]
+    fn exit_kernel_matches_the_dummy_rounds() {
+        let book = book();
+        let kernel = &book["extraKernel"];
+        let at = |key: &str| kernel[key].as_u64().unwrap() as usize;
+        let ops: Vec<[usize; 3]> = kernel["ops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|op| std::array::from_fn(|i| op[i].as_u64().unwrap() as usize))
+            .collect();
+        let mut dummy = Vec::new();
+        for port in 0..2 {
+            for round in 0..24 {
+                for lane in 0..25 {
+                    let (y, x) = (lane / 5, lane % 5);
+                    let cell = 128 * (1 + y / 2) + 4 * round + 2 * (y % 2) + port;
+                    dummy.push(32 * cell + 25 + x);
+                }
+            }
+        }
+        let mut rng = TestRng(0xd0_77e5);
+        let cs = Circuit::build(&KECCAK, &std::array::from_fn(|i| i as u64 + 1), None);
+        assert!(dummy.iter().all(|&g| cs.gates[g].iter().any(|s| !s.terms.is_empty())));
+        for _ in 0..4 {
+            let u = [(); 20].map(|_| rng.draw());
+            let v = [(); 20].map(|_| rng.draw());
+            let gamma = rng.draw();
+            let (ub, vb) = (wire::eq(&u[..6]), wire::eq(&v[..6]));
+            let (ul, vl) = (wire::eq(&u[6..11]), wire::eq(&v[6..11]));
+            let (ur, vr) = (wire::eq(&u[13..18]), wire::eq(&v[13..18]));
+            let rot: Vec<F> = (0..64)
+                .map(|s| (0..64).fold(ZERO, |a, i| a + ub[(i + s) % 64] * vb[i]))
+                .collect();
+            let sum = |f: &dyn Fn(usize) -> F| (0..24).fold(ZERO, |a, r| a + f(r));
+            let rc = |r: usize| (0..64).filter(|b| KECCAK.rc[r] >> b & 1 == 1).fold(ZERO, |a, b| a + ub[b]);
+            let mut regs = vec![ZERO, ONE];
+            regs.extend(u.iter().chain(&v).copied().chain([gamma]));
+            regs.extend(&ul[25..30]);
+            regs.extend(&vl[25..30]);
+            regs.extend(&rot);
+            regs.extend([
+                sum(&|r| ur[r] * vr[r]),
+                sum(&|r| ur[r] * vr[if r < 23 { r + 1 } else { 31 }]),
+                sum(&|r| ur[r]),
+                sum(&|r| ur[r] * rc(r)),
+            ]);
+            assert_eq!(regs.len(), 121);
+            for &[op, x, y] in &ops {
+                regs.push(if op == 1 { regs[x] * regs[y] } else { regs[x] + regs[y] });
+            }
+            assert_eq!(
+                (regs[at("offset")], regs[at("linear")]),
+                reading(&cs, &dummy, &u, gamma, &v)
+            );
+        }
+    }
 }
