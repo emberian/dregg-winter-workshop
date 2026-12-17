@@ -1,6 +1,7 @@
 import PanZk.Pool.Pool5PayWordSlabEmit
 import PanZk.Pool.Pool5JoinSplitEvmSlabEmit
 import PanZk.Pool.Pool5AssociationWprg
+import PanZk.Pool.PoolBanked
 
 /-! `pool5-emit OUTDIR`: write every Pool5 program that `dreggference-wire` ships
 gzip-compressed in `crates/dreggference-wire/artifacts`, each from its Lean circuit:
@@ -13,7 +14,10 @@ gzip-compressed in `crates/dreggference-wire/artifacts`, each from its Lean circ
   (`Pool5JoinSplitAndPoi.pool5JoinSplitWprg`, `pool5JoinSplitBankedSlbc`),
 * `pool5_joinsplit_evm_keccak256_d{2,6}.wprg` (`Pool5JoinSplitEvm.pool5JoinSplitEvmWprg`),
 * `pool5_association_d{2,6}.wprg` (`Pool5JoinSplitAndPoi.pool5AssociationProofWprg`, the
-  association circuit with its Keccak bank unrolled for the Solana verifier),
+  association circuit with its Keccak bank unrolled),
+* the banked forms the Solana pool registers, `SLBC` v2 with their bank maps
+  (`PoolBanked.emitPoolBanked`): `pool5_spend_banked_d{2,12}`, `coreceipt_fill_banked_d{2,12}`,
+  `pool5_payword_banked_d{2,12}_s16`, `pool5_association_banked_d{2,6}` (`.slbc`, `.bmap`),
 
 and, uncompressed as `dreggference-wire` ships it, `pool_spend_q10.wprg`
 (`PoolSpend.poolSpendWprg`, the depth-10 quaternary pool spend `pool_spend.rs` pins).
@@ -46,5 +50,6 @@ def main (args : List String) : IO UInt32 := do
     Pool5JoinSplitEvm.emitPool5JoinSplitEvmWprg d
       s!"{out}/pool5_joinsplit_evm_keccak256_d{d}.wprg"
     Pool5JoinSplitAndPoi.emitPool5AssociationWprg d s!"{out}/pool5_association_d{d}.wprg"
+  PoolBanked.emitPoolBanked out
   IO.FS.writeBinFile s!"{out}/pool_spend_q10.wprg" PoolSpend.poolSpendWprg
   return 0
