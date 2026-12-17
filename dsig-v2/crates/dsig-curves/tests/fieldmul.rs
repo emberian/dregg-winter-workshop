@@ -1,9 +1,11 @@
 //! The Lean-emitted multiplication modulo `2^255 - 19` (`Dsig.Curves.Circuits.fieldMulCircuit`)
-//! run on the slab prover, checked against big-integer arithmetic.
+//! run on the slab prover, checked against big-integer arithmetic, and the hint that fills its
+//! words checked against the two sum rows Lean `Fp25519.fieldMul` writes.
 
 use dsig_binfield::BinZkProfile;
-use dsig_curves::{Artifact, FIELDMUL, FIELDMUL_CHAIN_32, Recipe, no_hints};
+use dsig_curves::{Artifact, FIELDMUL, FIELDMUL_CHAIN_32, Recipe, curve_hints, field_mul_words};
 use dsig_field::rng::XofRng;
+use dsig_slab::intmul::{LinShape, ProdShape, SumShape, WEIGHT_ONE, Weight};
 use dsig_slab::slab_circuit::{
     LoadedSlabCircuit, SlabCircuitError, prove_slab_circuit, verify_slab_circuit,
 };
@@ -47,7 +49,7 @@ fn operand_pairs() -> Vec<[u64; 8]> {
 fn fieldmul_output_is_the_product_mod_p() {
     let (c, r) = load(FIELDMUL);
     for ab in operand_pairs() {
-        let w = r.run(&ab, &no_hints).unwrap();
+        let w = r.run(&ab, &curve_hints).unwrap();
         let io = pub_io(&c, &w);
         c.check_witness(&io, &w).unwrap();
         let (a, b, out) = (big(&io[0..4]), big(&io[4..8]), big(&io[8..12]));
@@ -61,7 +63,7 @@ fn fieldmul_output_is_the_product_mod_p() {
 fn fieldmul_proof_binds_the_product() {
     let (c, r) = load(FIELDMUL);
     let ab = operand_pairs()[7];
-    let w = r.run(&ab, &no_hints).unwrap();
+    let w = r.run(&ab, &curve_hints).unwrap();
     let io = pub_io(&c, &w);
     let mut rng = XofRng::from_seed([3; 32]);
     let proof =
@@ -74,18 +76,92 @@ fn fieldmul_proof_binds_the_product() {
         verify_slab_circuit(&c, &other, b"curves", BinZkProfile::Everyday80, &proof)
             .is_err()
     );
+    // A changed word of the quotient `q` (word 12) makes the first sum row false.
+    assert_eq!(w.len(), 19, "the operands, then the 11 words of one field multiplication");
     let mut w2 = w.clone();
-    w2[70] ^= 1;
-    assert!(matches!(c.check_witness(&pub_io(&c, &w2), &w2), Err(SlabCircuitError::AndRowUnsatisfied(_))));
+    w2[12] ^= 1;
+    assert_eq!(c.check_witness(&pub_io(&c, &w2), &w2), Err(SlabCircuitError::MulRowUnsatisfied(0)));
 }
 
 #[test]
 fn fieldmul_chain_computes_a_times_b_to_the_n() {
     let (c, r) = load(FIELDMUL_CHAIN_32);
     let ab = operand_pairs()[9];
-    let w = r.run(&ab, &no_hints).unwrap();
+    let w = r.run(&ab, &curve_hints).unwrap();
     let io = pub_io(&c, &w);
     c.check_witness(&io, &w).unwrap();
     let (a, b, out) = (big(&io[0..4]), big(&io[4..8]), big(&io[8..12]));
     assert_eq!(out % p(), (a * b.modpow(&BigUint::from(32u8), &p())) % p());
+}
+
+/// The two sum rows of Lean `Fp25519.fieldMul`, as written there: row M is
+/// `a b = p q + r` over 256-bit `a`, `b`, `r` and 258-bit `q`; row N is the same modulo `2^200`
+/// carried by `t`: `S = r_200 + 2^200 t + (2^320 - 1 - 19) q_200`, `S` the low part of `a b`.
+fn fieldmul_rows() -> (SumShape, SumShape) {
+    let p: Weight = [0xFFFF_FFFF_FFFF_FFED, u64::MAX, u64::MAX, 0x7FFF_FFFF_FFFF_FFFF, 0];
+    let two_128: Weight = [0, 0, 1, 0, 0];
+    let two_200: Weight = [0, 0, 0, 1 << 8, 0];
+    let minus_19: Weight = [!19, u64::MAX, u64::MAX, u64::MAX, u64::MAX];
+    let m = SumShape {
+        prods: vec![ProdShape { weight: WEIGHT_ONE, a_bits: 256, b_bits: 256 }],
+        lins: vec![LinShape { weight: p, bits: 258 }, LinShape { weight: WEIGHT_ONE, bits: 256 }],
+    };
+    let n = SumShape {
+        prods: vec![
+            ProdShape { weight: WEIGHT_ONE, a_bits: 128, b_bits: 128 },
+            ProdShape { weight: two_128, a_bits: 72, b_bits: 72 },
+            ProdShape { weight: two_128, a_bits: 72, b_bits: 72 },
+        ],
+        lins: vec![
+            LinShape { weight: WEIGHT_ONE, bits: 200 },
+            LinShape { weight: two_200, bits: 74 },
+            LinShape { weight: minus_19, bits: 200 },
+        ],
+    };
+    (m, n)
+}
+
+/// The values of the words rows M and N name, in the order of their runs, for operands `a`, `b`
+/// and the hint's words `h` (`r = h[0..4]`, `q = h[4..9]`, `t = h[9..11]`).
+fn fieldmul_row_values(a: &[u64], b: &[u64], h: &[u64; 11]) -> (Vec<u64>, Vec<u64>) {
+    let (r, q, t) = (&h[0..4], &h[4..9], &h[9..11]);
+    let m = [a, b, q, r].concat();
+    let n = [&a[0..2], &b[0..2], &a[0..2], &b[2..4], &a[2..4], &b[0..2], r, t, &q[0..4]].concat();
+    (m, n)
+}
+
+#[test]
+fn fieldmul_hint_words_satisfy_both_sum_rows() {
+    let (m, n) = fieldmul_rows();
+    assert!(m.valid() && n.valid());
+    let p = [0xFFFF_FFFF_FFFF_FFEDu64, u64::MAX, u64::MAX, 0x7FFF_FFFF_FFFF_FFFF];
+    let p_minus_1 = [p[0] - 1, p[1], p[2], p[3]];
+    let edges = [[0u64; 4], [1, 0, 0, 0], p_minus_1, p, [u64::MAX; 4]];
+    let mut pairs: Vec<([u64; 4], [u64; 4])> = Vec::new();
+    for &x in &edges {
+        for &y in &edges {
+            pairs.push((x, y));
+        }
+    }
+    let mut rng = XofRng::from_seed([6; 32]);
+    for _ in 0..256 {
+        pairs.push((std::array::from_fn(|_| rng.next_u64()), std::array::from_fn(|_| rng.next_u64())));
+    }
+    for (a, b) in pairs {
+        let h = field_mul_words(a, b);
+        let args = [a, b].concat();
+        assert!((0..11).all(|k| curve_hints(6, k, &args) == Some(h[k as usize])), "hint kind 6 is field_mul_words");
+        assert_eq!(big(&h[0..4]), (big(&a) * big(&b)) % self::p(), "r is the product mod p");
+        assert!(h[8] < 4 && h[10] < 1 << 10, "q has 258 bits and t 74");
+        let (vm, vn) = fieldmul_row_values(&a, &b, &h);
+        assert!(m.holds(&vm), "row M for {a:x?} * {b:x?}");
+        assert!(n.holds(&vn), "row N for {a:x?} * {b:x?}");
+        // A changed word of r, q or t makes a row false.
+        for k in [0usize, 3, 4, 8, 9] {
+            let mut bad = h;
+            bad[k] ^= 1;
+            let (bm, bn) = fieldmul_row_values(&a, &b, &bad);
+            assert!(!(m.holds(&bm) && n.holds(&bn)), "word {k} changed for {a:x?} * {b:x?}");
+        }
+    }
 }

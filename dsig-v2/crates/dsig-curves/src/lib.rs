@@ -46,7 +46,9 @@ impl Artifact {
     }
 }
 
-/// One multiplication modulo `2^255 - 19`: public `a` (words 0..4), `b` (4..8), product (8..12).
+/// One multiplication modulo `2^255 - 19`: public `a` (words 0..4), `b` (4..8), product (8..12),
+/// then the quotient (12..17) and the carry word pair (17, 18) of the two sum rows of Lean
+/// `Fp25519.fieldMul`, all from hint kind 6 ([`curve_hints`]).
 pub const FIELDMUL: &str = "fieldmul";
 /// `n` chained multiplications `x_{k+1} = x_k * b`, `n = 32, 128`.
 pub const FIELDMUL_CHAIN_32: &str = "fieldmul_chain_32";
@@ -54,7 +56,7 @@ pub const FIELDMUL_CHAIN_128: &str = "fieldmul_chain_128";
 /// `n` bare `64 x 64 -> 128` multiplication rows.
 pub const BENCH_MUL_1024: &str = "bench_mul_1024";
 pub const BENCH_MUL_4096: &str = "bench_mul_4096";
-/// `n` bare `128 x 128 -> 256` (wide) multiplication rows.
+/// `n` bare `128 x 128 -> 256` multiplications, one sum row each (Lean `SumRow.product`).
 pub const BENCH_WIDE_1024: &str = "bench_wide_1024";
 pub const BENCH_WIDE_4096: &str = "bench_wide_4096";
 /// `n` bare carry rows (one 64-bit addition with carry each).
@@ -281,11 +283,6 @@ impl Recipe {
     }
 }
 
-/// No hints: for circuits whose recipes have none.
-pub fn no_hints(_: u32, _: u32, _: &[u64]) -> Option<u64> {
-    None
-}
-
 /// `p = 2^255 - 19` and `2 p`, little-endian words.
 const P_WORDS: [u64; 4] = [0xFFFF_FFFF_FFFF_FFED, u64::MAX, u64::MAX, 0x7FFF_FFFF_FFFF_FFFF];
 const P2_WORDS: [u64; 4] = [0xFFFF_FFFF_FFFF_FFDA, u64::MAX, u64::MAX, u64::MAX];
@@ -294,7 +291,8 @@ const P2_WORDS: [u64; 4] = [0xFFFF_FFFF_FFFF_FFDA, u64::MAX, u64::MAX, u64::MAX]
 /// that write a residue known to be `0 mod p` as `0`, `p` or `2 p`; kind 2 (`sqrtHint`) is word `k`
 /// of the `x` an RFC 8032 point encoding decodes to (zero when it does not decode; the circuit then
 /// has no satisfying trace); kind 5 (`Dsig.Curves.Strict.invHint`) is word `k` of the inverse modulo
-/// `p` of a residue (zero for zero).
+/// `p` of a residue (zero for zero); kind 6 (`Fp25519.fieldMul`) is word `k` of the 11 words of a
+/// multiplication modulo `p` ([`field_mul_words`]).
 pub fn curve_hints(kind: u32, k: u32, args: &[u64]) -> Option<u64> {
     match (kind, k) {
         (1, 0) => Some(if args == P_WORDS { u64::MAX } else { 0 }),
@@ -309,8 +307,37 @@ pub fn curve_hints(kind: u32, k: u32, args: &[u64]) -> Option<u64> {
             d.resize(4, 0);
             Some(d[k as usize])
         }
+        (6, k @ 0..=10) => {
+            let (a, b) = args.split_at_checked(4).filter(|(_, b)| b.len() == 4)?;
+            Some(field_mul_words(a.try_into().ok()?, b.try_into().ok()?)[k as usize])
+        }
         _ => None,
     }
+}
+
+/// The 11 words Lean `Fp25519.fieldMul a b base` writes for `a, b < 2^256` (four little-endian
+/// words each), with `p = 2^255 - 19`: words 0..4 are `r = a b mod p`, words 4..9 are
+/// `q = floor(a b / p)` (258 bits), words 9, 10 are
+/// `t = (S + 19 (q mod 2^200) - (r mod 2^200)) / 2^200` (74 bits), where
+/// `S = (a mod 2^128)(b mod 2^128) + 2^128 ((a mod 2^72)(b >> 128 mod 2^72) + (a >> 128 mod 2^72)(b mod 2^72))`.
+/// Modulo `2^200`, `S` is `a b` and `p q` is `-19 q`, so the division is exact and `t >= 0`.
+pub fn field_mul_words(a: [u64; 4], b: [u64; 4]) -> [u64; 11] {
+    use num_bigint::BigUint;
+    let (p, a, b) = (big(&P_WORDS), big(&a), big(&b));
+    let low = |x: &BigUint, bits: u32| x % (BigUint::from(1u8) << bits);
+    let (q, r) = (&a * &b / &p, &a * &b % &p);
+    let s = low(&a, 128) * low(&b, 128) + ((low(&a, 72) * low(&(&b >> 128u32), 72) + low(&(&a >> 128u32), 72) * low(&b, 72)) << 128u32);
+    let t = (s + low(&q, 200) * 19u8 - low(&r, 200)) >> 200u32;
+    let words = |x: &BigUint, n: usize| {
+        let mut d = x.to_u64_digits();
+        d.resize(n, 0);
+        d
+    };
+    let mut out = [0u64; 11];
+    out[..4].copy_from_slice(&words(&r, 4));
+    out[4..9].copy_from_slice(&words(&q, 5));
+    out[9..].copy_from_slice(&words(&t, 2));
+    out
 }
 
 fn big(words: &[u64]) -> num_bigint::BigUint {

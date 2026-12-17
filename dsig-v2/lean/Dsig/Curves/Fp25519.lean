@@ -5,21 +5,35 @@ import Dsig.Curves.Limbs
 
 `fieldMul a b base` multiplies two field elements held as four 64-bit words each (any value below
 `2^256`, so inputs need not be reduced) and leaves a product congruent modulo `p = 2^255 - 19` in
-four fresh words, again below `2^256`. It uses four wide multiplication rows (the schoolbook
-product of two 128-bit limbs each: four `IntMulCo` slots at their full width), carry chains for
-the 512-bit sum, and the shape of `p` for the reduction: `2^256 ≡ 38 (mod p)`, and
-`38 x = 2^5 x + 2^2 x + 2 x` is shifts and additions, so the reduction needs no quotient and no
-multiplication row.
+four fresh words, again below `2^256`. It has no carry chain: the prover writes the quotient and
+the remainder of `a * b` by `p` as advice, and two sum rows of the multiplier
+(`Dsig.Compiler.SlabSum.SumRow`) check `a * b = q p + r` over the integers.
+
+* **Row M**, modulo the multiplier's order `2^320 - 1`: `a b ≡ p q + r`, one product of two
+  256-bit runs against two runs.
+* **Row N**, exact: the same equation modulo `2^200`. Modulo `2^200`, `a b` depends only on the
+  partial products `a_lo b_lo + 2^128 (a_lo b_hi + a_hi b_lo)` of the 128-bit halves taken to 72
+  bits (`mul_low`), and `p q ≡ -19 q`, so the row is
+  `a_lo b_lo + 2^128 (a_lo' b_hi' + a_hi' b_lo') + 19 q' = r' + 2^200 t` over runs of 128, 72 and
+  200 bits and a carry `t` of 74 bits; neither side reaches the order.
+
+Both sides of `a b = p q + r` are below `(2^320 - 1) 2^200`, which is coprime to the order, so the
+two congruences make it an equation (`Dsig.Compiler.SlabSum.eq_of_row_and_low`).
+
+Words from `base`: `r` (four), `q` (five, 258 bits), `t` (two, 74 bits). The witness is the hint
+`mulModHint` on the eight input words; the rows check it.
 
 `fieldMul_sound`: every witness trace on which the fragment's rows hold has
-`val out ≡ val a * val b (mod p)`. The words of `out` are `fieldMulOut base`.
+`val a * val b = val out + p * q`. The words of `out` are `fieldMulOut base`.
 -/
 
 namespace Dsig.Curves.Fp25519
 
 open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabGadgets Dsig.Compiler.SlabDsl Dsig.Curves
+open Dsig.Compiler.SlabSum (BitRun ProdTerm LinTerm SumRow wordsVal negWeight order)
 
 set_option autoImplicit false
+set_option exponentiation.threshold 1024
 
 /-- The field prime. -/
 def p : Nat := 2 ^ 255 - 19
@@ -32,91 +46,42 @@ def val4 (w : Nat → BitVec 64) (x0 x1 x2 x3 : Nat) : Nat := limbVal w [W x0, W
 
 /-! ## Layout (offsets from `base`) -/
 
-/-- Word `k` of the product of limb `i` of `a` and limb `j` of `b`: `base + 8 i + 4 j + k`. -/
-def pIdx (base i j : Nat) : Nat := base + 8 * i + 4 * j
-
-/-- The four limbs of that product. -/
-def pLimbs (base i j : Nat) : List SlabLin :=
-  [W (pIdx base i j), W (pIdx base i j + 1), W (pIdx base i j + 2), W (pIdx base i j + 3)]
-
 /-- Number of words one `fieldMul` uses, from `base`. -/
-def fieldMulWords : Nat := 66
+def fieldMulWords : Nat := 11
 
-/-- The output words of `fieldMul … base`. -/
-def fieldMulOut (base : Nat) : List Nat := [base + 62, base + 63, base + 64, base + 65]
+/-- The output words of `fieldMul … base`: the remainder `r`. -/
+def fieldMulOut (base : Nat) : List Nat := [base, base + 1, base + 2, base + 3]
 
-/-! ## Stage A: the four products of 128-bit limbs -/
+/-- The quotient `q`, 258 bits in five words. -/
+def qWords (base : Nat) : List Nat := [base + 4, base + 5, base + 6, base + 7, base + 8]
 
-def products (a b : List Nat) (base : Nat) : Piece :=
-  ((List.range 2).flatMap fun i => (List.range 2).map fun j => (i, j)).foldr
-    (fun ij acc => widePiece (a.getD (2 * ij.1) 0) (a.getD (2 * ij.1 + 1) 0) (b.getD (2 * ij.2) 0)
-      (b.getD (2 * ij.2 + 1) 0) (pIdx base ij.1 ij.2) ++ acc) Piece.empty
+/-- The carry `t` of row N, 74 bits in two words. -/
+def tWords (base : Nat) : List Nat := [base + 9, base + 10]
 
-/-! ## Stage B: the 512-bit product `T = P00 + 2^128 (P01 + P10) + 2^256 P11` -/
+/-- Hint kind of the field multiplication: word `k` of `r` (`k < 4`), `q` (`4 <= k < 9`) or `t`
+(`9 <= k < 11`) for the eight argument words `a ++ b`. -/
+def mulModHint : Nat := 6
 
-/-- `U = P01 + P10`, five limbs (the fifth is the carry). -/
-def uChain (base : Nat) : Piece × List SlabLin × SlabLin :=
-  adcChain (pLimbs base 0 1) (pLimbs base 1 0) Z (base + 16)
-def uLimbs (base : Nat) : List SlabLin := (uChain base).2.1 ++ [(uChain base).2.2]
+/-! ## The rows -/
 
-def acc1 (base : Nat) : Piece × List SlabLin :=
-  addChain ((pLimbs base 0 0 ++ [Z, Z, Z]).drop 2 ++ [Z]) (uLimbs base) (base + 20)
-def T1 (base : Nat) : List SlabLin := (pLimbs base 0 0 ++ [Z, Z, Z]).take 2 ++ (acc1 base).2
+def run (words : List Nat) (bits : Nat) : BitRun := ⟨words, bits⟩
 
-def acc2 (base : Nat) : Piece × List SlabLin :=
-  addChain ((T1 base).drop 4 ++ [Z]) (pLimbs base 1 1) (base + 26)
-def T2 (base : Nat) : List SlabLin := (T1 base).take 4 ++ (acc2 base).2
+/-- Row M: `a b ≡ p q + r (mod 2^320 - 1)`. -/
+def rowM (a b : List Nat) (base : Nat) : SumRow :=
+  ⟨[⟨1, run a 256, run b 256⟩], [⟨p, run (qWords base) 258⟩, ⟨1, run (fieldMulOut base) 256⟩]⟩
 
-/-- The ninth limb of `T2` is zero. -/
-def topZero (base : Nat) : Piece := ⟨[SlabAndRow.eqLin ((T2 base).getD 8 Z) Z], [], []⟩
-
-/-- `T`, eight limbs. -/
-def T3 (base : Nat) : List SlabLin := (T2 base).take 8
-
-/-! ## Stage C: reduction using `2^256 ≡ 38` -/
-
-/-- `TH`, the high four limbs of `T`, copied into the words `base + 31 .. base + 34`. -/
-def thIdx (base : Nat) : List Nat := [base + 31, base + 32, base + 33, base + 34]
-def matTH (base : Nat) : Piece := matPiece ((T3 base).drop 4) (base + 31)
-
-/-- `V = TL + 32 TH + 4 TH + 2 TH` (five limbs). -/
-def v1 (base : Nat) : Piece × List SlabLin :=
-  addChain ((T3 base).take 4 ++ [Z]) (shlLimbs 5 (thIdx base)) (base + 35)
-def v2 (base : Nat) : Piece × List SlabLin := addChain (v1 base).2 (shlLimbs 2 (thIdx base)) (base + 40)
-def v3 (base : Nat) : Piece × List SlabLin := addChain (v2 base).2 (shlLimbs 1 (thIdx base)) (base + 45)
-
-/-- `t`, the top limb of `V`, copied into word `base + 50` and bounded by `t < 2^58`. -/
-def tIdx (base : Nat) : Nat := base + 50
-def matT (base : Nat) : Piece :=
-  matPiece ((v3 base).2.drop 4) (tIdx base) ++
-    ⟨[SlabAndRow.eqLin (SlabLin.shift (tIdx base) (.srl 58)) Z], [], []⟩
-
-/-- `u = 32 t + 4 t + 2 t`. -/
-def u1 (base : Nat) : Piece × List SlabLin := addChain [shlW 5 (tIdx base)] [shlW 2 (tIdx base)] (base + 51)
-def u2 (base : Nat) : Piece × List SlabLin := addChain (u1 base).2 [shlW 1 (tIdx base)] (base + 52)
-
-/-- `W = VL + u`, carry out `c` kept (`0` or `1`). -/
-def wChain (base : Nat) : Piece × List SlabLin × SlabLin :=
-  adcChain ((v3 base).2.take 4) (u2 base).2 Z (base + 53)
-
-/-- The carry `c` of `W`, copied into word `base + 57`. -/
-def cIdx (base : Nat) : Nat := base + 57
-def matC (base : Nat) : Piece := matPiece [(wChain base).2.2] (cIdx base)
-
-/-- `38 c` as one linear form (`c ∈ {0, 1}`). -/
-def c38 (base : Nat) : SlabLin := k38 (cIdx base)
-
-/-- `out = WL + 38 c` with no carry out. -/
-def outChain (base : Nat) : Piece × List SlabLin := addChain (wChain base).2.1 [c38 base] (base + 58)
-
-/-- `out` copied into `fieldMulOut base`. -/
-def matOut (base : Nat) : Piece := matPiece (outChain base).2 (base + 62)
+/-- Row N: `a_lo b_lo + 2^128 (a_lo' b_hi' + a_hi' b_lo') ≡ r' + 2^200 t - 19 q'`, the primes the
+low 72 or 200 bits. -/
+def rowN (a b : List Nat) (base : Nat) : SumRow :=
+  ⟨[⟨1, run (a.take 2) 128, run (b.take 2) 128⟩, ⟨2 ^ 128, run (a.take 2) 72, run (b.drop 2) 72⟩,
+      ⟨2 ^ 128, run (a.drop 2) 72, run (b.take 2) 72⟩],
+    [⟨1, run (fieldMulOut base) 200⟩, ⟨2 ^ 200, run (tWords base) 74⟩,
+      ⟨negWeight 19, run ((qWords base).take 4) 200⟩]⟩
 
 /-- **The field multiplication fragment.** Inputs: the words `a` and `b` (four each). -/
 def fieldMul (a b : List Nat) (base : Nat) : Piece :=
-  products a b base ++ (uChain base).1 ++ (acc1 base).1 ++ (acc2 base).1 ++ topZero base ++ matTH base ++
-    (v1 base).1 ++ (v2 base).1 ++ (v3 base).1 ++ matT base ++ (u1 base).1 ++ (u2 base).1 ++
-    (wChain base).1 ++ matC base ++ (outChain base).1 ++ matOut base
+  ⟨[], [.sum (rowM a b base), .sum (rowN a b base)],
+    (List.range 11).map fun k => (base + k, .hint mulModHint ((a ++ b).map W) k)⟩
 
 /-! ## Soundness -/
 
@@ -128,20 +93,6 @@ variable (w : Nat → BitVec 64)
 @[simp] theorem eval_Z : Z.eval w = 0#64 := rfl
 theorem cinVal_Z : cinVal w Z = 0 := cinVal_zero w
 theorem cinOk_Z : CinOk w Z := cinOk_zero w
-
-theorem products_sound {a0 a1 a2 a3 b0 b1 b2 b3 base : Nat}
-    (h : (products [a0, a1, a2, a3] [b0, b1, b2, b3] base).Sat w) (i j : Nat) (hi : i < 2) (hj : j < 2) :
-    ((w ([a0, a1, a2, a3].getD (2 * i) 0)).toNat + 2 ^ 64 * (w ([a0, a1, a2, a3].getD (2 * i + 1) 0)).toNat) *
-        ((w ([b0, b1, b2, b3].getD (2 * j) 0)).toNat + 2 ^ 64 * (w ([b0, b1, b2, b3].getD (2 * j + 1) 0)).toNat) =
-      limbVal w (pLimbs base i j) := by
-  have hm : (i, j) ∈ (List.range 2).flatMap fun i => (List.range 2).map fun j => (i, j) := by
-    simp only [List.mem_flatMap, List.mem_range, List.mem_map, Prod.mk.injEq]
-    exact ⟨i, hi, j, hj, rfl, rfl⟩
-  have := widePiece_sound (foldr_sat _ w _ h _ hm)
-  dsimp only at this
-  simp only [pLimbs, limbVal_cons, limbVal_nil, eval_W]
-  rw [this]
-  omega
 
 theorem limbVal_snocZ (xs : List SlabLin) : limbVal w (xs ++ [Z]) = limbVal w xs := by
   rw [limbVal_append]; simp
@@ -157,181 +108,203 @@ theorem accum_sound (xs ys : List SlabLin) (k base : Nat) (hk : k ≤ xs.length)
   rw [limbVal_append, List.length_take, Nat.min_eq_left hk, ← hc, limbVal_take_drop w xs k hk]
   grind
 
-theorem uLimbs_len (base : Nat) : (uLimbs base).length = 5 := by
-  simp [uLimbs, uChain, adcChain_len, pLimbs]
-theorem T1_len (base : Nat) : (T1 base).length = 8 := by
-  simp [T1, acc1, addChain_len, pLimbs]
-theorem T2_len (base : Nat) : (T2 base).length = 9 := by
-  simp [T2, acc2, addChain_len, T1_len]
-theorem T3_len (base : Nat) : (T3 base).length = 8 := by
-  simp [T3, T2_len]
+/-- `a b` modulo `M K` from the halves, when `M^2` is a multiple of `M K`: only the low `K`
+part of the cross terms counts. -/
+theorem mul_low (A0 A1 B0 B1 M K L : Nat) (hM : M * M = M * K * L) :
+    (A0 + M * A1) * (B0 + M * B1) % (M * K) =
+      (A0 * B0 + M * ((A0 % K) * (B1 % K) + (A1 % K) * (B0 % K))) % (M * K) := by
+  have expand : (A0 + M * A1) * (B0 + M * B1) =
+      A0 * B0 + M * (A0 * B1 + A1 * B0) + M * K * (L * (A1 * B1)) := by
+    have e0 : (A0 + M * A1) * (B0 + M * B1) = A0 * B0 + M * (A0 * B1 + A1 * B0) + M * M * (A1 * B1) := by
+      grind
+    rw [e0, hM, Nat.mul_assoc (M * K) L]
+  have hx : (A0 * B1 + A1 * B0) % K = ((A0 % K) * (B1 % K) + (A1 % K) * (B0 % K)) % K := by
+    rw [Nat.add_mod, Nat.mul_mod A0, Nat.mul_mod A1, ← Nat.add_mod]
+  have hm : ∀ X Y : Nat, X % K = Y % K → (M * X) % (M * K) = (M * Y) % (M * K) := by
+    intro X Y h
+    rw [Nat.mul_mod_mul_left, Nat.mul_mod_mul_left, h]
+  rw [expand, Nat.add_mul_mod_self_left, Nat.add_mod, hm _ _ hx, ← Nat.add_mod]
 
-/-- Stage B: `T` is the 512-bit product. -/
-theorem T3_sound {a0 a1 a2 a3 b0 b1 b2 b3 base : Nat}
-    (hp : (products [a0, a1, a2, a3] [b0, b1, b2, b3] base).Sat w)
-    (hu : (uChain base).1.Sat w) (h1 : (acc1 base).1.Sat w) (h2 : (acc2 base).1.Sat w)
-    (hz : (topZero base).Sat w) :
-    limbVal w (T3 base) = val4 w a0 a1 a2 a3 * val4 w b0 b1 b2 b3 := by
-  have p00 := products_sound w hp 0 0 (by decide) (by decide)
-  have p01 := products_sound w hp 0 1 (by decide) (by decide)
-  have p10 := products_sound w hp 1 0 (by decide) (by decide)
-  have p11 := products_sound w hp 1 1 (by decide) (by decide)
-  simp only [List.getD_cons_zero, List.getD_cons_succ, Nat.mul_zero, Nat.mul_one, Nat.zero_add] at p00 p01 p10 p11
-  -- U = P01 + P10
-  have eu := adcChain_sound w (pLimbs base 0 1) (pLimbs base 1 0) Z (base + 16) (by simp [pLimbs]) (cinOk_zero w) hu
-  have hcu := cinOk_toNat (adcChain_cout_ok w (pLimbs base 0 1) (pLimbs base 1 0) Z (base + 16) (cinOk_zero w))
-  have hU : limbVal w (uLimbs base) = limbVal w (pLimbs base 0 1) + limbVal w (pLimbs base 1 0) := by
-    have hl : (uChain base).2.1.length = 4 := by simp [uChain, adcChain_len, pLimbs]
-    rw [uLimbs, limbVal_append, hl]
-    simp only [limbVal_cons, limbVal_nil, uChain] at *
-    have hz0 : cinVal w Z = 0 := cinVal_zero w
-    rw [hz0] at eu
-    have hpl : (pLimbs base 0 1).length = 4 := rfl
-    rw [hpl] at eu
-    omega
-  -- T1 = P00 + 2^128 U, T2 = T1 + 2^256 P11
-  have t1 := accum_sound w (pLimbs base 0 0 ++ [Z, Z, Z]) (uLimbs base) 2 (base + 20) (by simp [pLimbs])
-    (by simp [pLimbs, uLimbs_len]) h1
-  have t2 := accum_sound w (T1 base) (pLimbs base 1 1) 4 (base + 26) (by simp [T1_len])
-    (by simp [pLimbs, T1_len]) h2
-  have e1 : limbVal w (T1 base) = limbVal w (pLimbs base 0 0) + 2 ^ 128 * limbVal w (uLimbs base) := by
-    have hz3 : limbVal w (pLimbs base 0 0 ++ [Z, Z, Z]) = limbVal w (pLimbs base 0 0) := by
-      rw [limbVal_append]; simp [eval_zero, Z]
-    rw [← hz3]; exact t1
-  have e2 : limbVal w (T2 base) = limbVal w (T1 base) + 2 ^ 256 * limbVal w (pLimbs base 1 1) := t2
-  -- the ninth limb is zero
-  have h8 : ((T2 base).getD 8 Z).eval w = 0#64 := by
-    have := (eqLin_sat_iff w _ _).1 (hz.1 _ (List.mem_singleton_self _))
-    rw [this]; rfl
-  have e3 : limbVal w (T2 base) = limbVal w (T3 base) := by
-    have hs := limbVal_take_drop w (T2 base) 8 (by simp [T2_len])
-    have hd : limbVal w ((T2 base).drop 8) = 0 := by
-      have hl := T2_len base
-      generalize T2 base = t at hl h8 ⊢
-      match t, hl with
-      | [t0, t1, t2, t3, t4, t5, t6, t7, t8], _ =>
-        simp only [List.getD_cons_zero, List.getD_cons_succ] at h8
-        simp [List.drop, limbVal_cons, h8]
-    rw [hs, hd, T3]; simp
-  rw [← e3, e2, e1, hU, ← p00, ← p01, ← p10, ← p11]
-  simp only [val4, limbVal_cons, limbVal_nil, eval_W]
-  grind
+/-- Four words are their low two plus `2^128` times their high two. -/
+theorem wordsVal_four (x0 x1 x2 x3 : Nat) :
+    wordsVal w [x0, x1, x2, x3] = wordsVal w [x0, x1] + 2 ^ 128 * wordsVal w [x2, x3] := by
+  simp only [Dsig.Compiler.SlabSum.wordsVal_cons, Dsig.Compiler.SlabSum.wordsVal_nil]
+  have : (2 : Nat) ^ 128 = 2 ^ 64 * 2 ^ 64 := by rw [← Nat.pow_add]
+  rw [this]; grind
 
-theorem thIdx_words (base : Nat) : wordsLin (thIdx base) = matWords 4 (base + 31) := by
-  simp [wordsLin, thIdx, matWords, List.range_succ, W]
+theorem wordsVal_five (x0 x1 x2 x3 x4 : Nat) :
+    wordsVal w [x0, x1, x2, x3, x4] = wordsVal w [x0, x1, x2, x3] + 2 ^ 256 * wordsVal w [x4] := by
+  simp only [Dsig.Compiler.SlabSum.wordsVal_cons, Dsig.Compiler.SlabSum.wordsVal_nil]
+  have : (2 : Nat) ^ 256 = 2 ^ 64 * 2 ^ 64 * 2 ^ 64 * 2 ^ 64 := by
+    rw [← Nat.pow_add, ← Nat.pow_add, ← Nat.pow_add]
+  rw [this]; grind
 
-/-- Stage C: `out ≡ T`, exactly `T = out + 2 p (TH + t + c)`. -/
-theorem reduce_sound (base : Nat)
-    (hTH : (matTH base).Sat w) (hv1 : (v1 base).1.Sat w) (hv2 : (v2 base).1.Sat w)
-    (hv3 : (v3 base).1.Sat w) (hT : (matT base).Sat w) (hu1 : (u1 base).1.Sat w)
-    (hu2 : (u2 base).1.Sat w) (hW : (wChain base).1.Sat w) (hC : (matC base).Sat w)
-    (hO : (outChain base).1.Sat w) (hM : (matOut base).Sat w) :
-    ∃ k, limbVal w (T3 base) = limbVal w (matWords 4 (base + 62)) + 2 * p * k := by
-  -- TH
-  have hTHlen : ((T3 base).drop 4).length = 4 := by simp [T3_len]
-  have eTH := matPiece_sound w _ _ hTH
-  rw [hTHlen] at eTH
-  have hsplit := limbVal_take_drop w (T3 base) 4 (by simp [T3_len])
-  obtain ⟨TH, hTHdef⟩ : ∃ TH, TH = limbVal w (wordsLin (thIdx base)) := ⟨_, rfl⟩
-  have eTH' : TH = limbVal w ((T3 base).drop 4) := by rw [hTHdef, thIdx_words, eTH]
-  -- V = TL + 38 TH
-  have s5 := shlLimbs_val w 5 (by decide) (by decide) (thIdx base)
-  have s2 := shlLimbs_val w 2 (by decide) (by decide) (thIdx base)
-  have s1 := shlLimbs_val w 1 (by decide) (by decide) (thIdx base)
-  rw [← hTHdef] at s5 s2 s1
-  have ev1 := addChain_sound (by simp [shlLimbs_length, thIdx, T3_len]) hv1
-  have ev2 := addChain_sound (by simp [shlLimbs_length, thIdx, addChain_len, T3_len, v1]) hv2
-  have ev3 := addChain_sound (by simp [shlLimbs_length, thIdx, addChain_len, T3_len, v1, v2]) hv3
-  rw [limbVal_snocZ] at ev1
-  have hv3len : (v3 base).2.length = 5 := by simp [v3, v2, v1, addChain_len, T3_len]
-  have hVsplit := limbVal_take_drop w (v3 base).2 4 (by simp [hv3len])
-  -- t
-  obtain ⟨hT1, hT2⟩ := Piece.sat_append.1 hT
-  have et := matPiece_sound w _ _ hT1
-  have hdlen : ((v3 base).2.drop 4).length = 1 := by simp [hv3len]
-  rw [hdlen] at et
-  have htb : (w (tIdx base)).toNat < 2 ^ 58 := by
-    have := (eqLin_sat_iff w _ _).1 (hT2.1 _ (List.mem_singleton_self _))
-    rw [Dsig.Compiler.SlabGadgets.eval_shift, eval_Z, eval_srl _ _ (by decide)] at this
-    have h2 := congrArg BitVec.toNat this
-    rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow] at h2
-    simp at h2
-    have := (w (tIdx base)).isLt
-    omega
-  simp only [matWords, List.range_one, List.map_cons, List.map_nil, Nat.add_zero, limbVal_cons,
-    limbVal_nil, eval_word] at et
-  -- u = 38 t
-  have eu1 := addChain_sound (by simp) hu1
-  have eu2 := addChain_sound (by simp [u1, addChain_len]) hu2
-  have k5 := shl_eval w 5 (tIdx base) (by decide) (by decide)
-  have k2 := shl_eval w 2 (tIdx base) (by decide) (by decide)
-  have k1 := shl_eval w 1 (tIdx base) (by decide) (by decide)
-  simp only [limbVal_cons, limbVal_nil] at eu1 eu2
-  have hu2len : (u2 base).2.length = 1 := by simp [u2, u1, addChain_len]
-  -- W = VL + u, carry c
-  have eW := adcChain_sound w _ _ Z (base + 53) (by simp [hu2len, hv3len]) (cinOk_Z w) hW
-  rw [cinVal_Z] at eW
-  have ec := matPiece_sound w _ _ hC
-  have hcok := adcChain_cout_ok w ((v3 base).2.take 4) (u2 base).2 Z (base + 53) (cinOk_Z w)
-  have hcv := cinOk_toNat hcok
-  have hcle : cinVal w (adcChain ((v3 base).2.take 4) (u2 base).2 Z (base + 53)).2.2 ≤ 1 :=
-    Bool.toNat_le _
-  simp only [matWords, List.length_singleton, List.range_one, List.map_cons, List.map_nil,
-    Nat.add_zero, limbVal_cons, limbVal_nil, eval_word] at ec
-  have hcw : (w (cIdx base)).toNat ≤ 1 := by
-    simp only [cIdx, wChain, limbVal_cons, limbVal_nil, Nat.mul_zero, Nat.add_zero] at ec ⊢
-    omega
-  have e38 : ((c38 base).eval w).toNat = 38 * (w (cIdx base)).toNat := k38_eval w (cIdx base) hcw
-  -- out = W + 38 c
-  have hWlen : (wChain base).2.1.length = 4 := by simp [wChain, adcChain_len, hv3len]
-  have eO := addChain_sound (by simp [hWlen]) hO
-  have eM := matPiece_sound w _ _ hM
-  have hOlen : (outChain base).2.length = 4 := by simp [outChain, addChain_len, hWlen]
-  rw [hOlen] at eM
-  simp only [limbVal_cons, limbVal_nil] at eO
-  refine ⟨TH + (w (tIdx base)).toNat + (w (cIdx base)).toNat, ?_⟩
-  rw [eM]
-  simp only [outChain, wChain] at *
-  rw [← eO]
-  have m5 : (w (tIdx base)).toNat * 2 ^ 5 % 2 ^ 64 = (w (tIdx base)).toNat * 2 ^ 5 :=
-    Nat.mod_eq_of_lt (by omega)
-  have m2 : (w (tIdx base)).toNat * 2 ^ 2 % 2 ^ 64 = (w (tIdx base)).toNat * 2 ^ 2 :=
-    Nat.mod_eq_of_lt (by omega)
-  have m1 : (w (tIdx base)).toNat * 2 ^ 1 % 2 ^ 64 = (w (tIdx base)).toNat * 2 ^ 1 :=
-    Nat.mod_eq_of_lt (by omega)
-  have l4 : ((v3 base).2.take 4).length = 4 := by simp [hv3len]
-  rw [l4] at eW
-  simp only [v1, v2, v3, u1, u2] at *
-  have hp2 : 2 * p = 2 ^ 256 - 38 := by simp [p]
-  rw [hp2]
-  simp only [cIdx, tIdx] at *
-  grind
+theorem run_val (words : List Nat) (bits : Nat) : (run words bits).val w = wordsVal w words % 2 ^ bits := rfl
 
 /-- **Soundness of `fieldMul`.** On every witness trace that satisfies the fragment's rows, the
-output words `base + 62 .. base + 65` hold a value congruent to `a * b` modulo `p`
-(`a`, `b` any four-word values). -/
+output words `fieldMulOut base` hold a value `r` with `a * b = r + p * q` for `q` the value of
+the quotient's 258 bits (`a`, `b` any four-word values): the output is `a * b` modulo `p`, up to a
+multiple of `p` below `2^256`. -/
 theorem fieldMul_sound {a0 a1 a2 a3 b0 b1 b2 b3 base : Nat}
     (h : (fieldMul [a0, a1, a2, a3] [b0, b1, b2, b3] base).Sat w) :
     ∃ k, val4 w a0 a1 a2 a3 * val4 w b0 b1 b2 b3 =
-      val4 w (base + 62) (base + 63) (base + 64) (base + 65) + p * k := by
-  simp only [fieldMul, Piece.sat_append] at h
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hp, hu⟩, h1⟩, h2⟩, hz⟩, hTH⟩, hv1⟩, hv2⟩, hv3⟩, hT⟩,
-    hu1⟩, hu2⟩, hW⟩, hC⟩, hO⟩, hM⟩ := h
-  have eT := T3_sound w hp hu h1 h2 hz
-  obtain ⟨k, ek⟩ := reduce_sound w base hTH hv1 hv2 hv3 hT hu1 hu2 hW hC hO hM
-  refine ⟨2 * k, ?_⟩
-  have hw : limbVal w (matWords 4 (base + 62)) = val4 w (base + 62) (base + 63) (base + 64) (base + 65) := by
-    simp [matWords, val4, List.range_succ, W, Nat.add_assoc]
-  rw [← eT, ek, hw]
-  grind
+      val4 w base (base + 1) (base + 2) (base + 3) + p * k := by
+  have hM : (rowM [a0, a1, a2, a3] [b0, b1, b2, b3] base).Sat w :=
+    h.2 (.sum _) (List.mem_cons_self ..)
+  have hN : (rowN [a0, a1, a2, a3] [b0, b1, b2, b3] base).Sat w :=
+    h.2 (.sum _) (List.mem_cons_of_mem _ (List.mem_singleton_self _))
+  -- The values.
+  obtain ⟨A0, hA0⟩ : ∃ v, v = wordsVal w [a0, a1] := ⟨_, rfl⟩
+  obtain ⟨A1, hA1⟩ : ∃ v, v = wordsVal w [a2, a3] := ⟨_, rfl⟩
+  obtain ⟨B0, hB0⟩ : ∃ v, v = wordsVal w [b0, b1] := ⟨_, rfl⟩
+  obtain ⟨B1, hB1⟩ : ∃ v, v = wordsVal w [b2, b3] := ⟨_, rfl⟩
+  obtain ⟨R, hR⟩ : ∃ v, v = wordsVal w (fieldMulOut base) := ⟨_, rfl⟩
+  obtain ⟨Q, hQ⟩ : ∃ v, v = wordsVal w (qWords base) % 2 ^ 258 := ⟨_, rfl⟩
+  obtain ⟨Q4, hQ4⟩ : ∃ v, v = wordsVal w ((qWords base).take 4) := ⟨_, rfl⟩
+  obtain ⟨T, hT⟩ : ∃ v, v = wordsVal w (tWords base) % 2 ^ 74 := ⟨_, rfl⟩
+  have lA0 : A0 < 2 ^ 128 := hA0 ▸ Dsig.Compiler.SlabSum.wordsVal_lt w [a0, a1]
+  have lA1 : A1 < 2 ^ 128 := hA1 ▸ Dsig.Compiler.SlabSum.wordsVal_lt w [a2, a3]
+  have lB0 : B0 < 2 ^ 128 := hB0 ▸ Dsig.Compiler.SlabSum.wordsVal_lt w [b0, b1]
+  have lB1 : B1 < 2 ^ 128 := hB1 ▸ Dsig.Compiler.SlabSum.wordsVal_lt w [b2, b3]
+  have lR : R < 2 ^ 256 := hR ▸ Dsig.Compiler.SlabSum.wordsVal_lt w (fieldMulOut base)
+  have lQ : Q < 2 ^ 258 := hQ ▸ Nat.mod_lt _ (Nat.two_pow_pos _)
+  have lT : T < 2 ^ 74 := hT ▸ Nat.mod_lt _ (Nat.two_pow_pos _)
+  have eA : wordsVal w [a0, a1, a2, a3] = A0 + 2 ^ 128 * A1 := by rw [wordsVal_four, hA0, hA1]
+  have eB : wordsVal w [b0, b1, b2, b3] = B0 + 2 ^ 128 * B1 := by rw [wordsVal_four, hB0, hB1]
+  have l4 : ∀ x0 x1 x2 x3 : Nat, wordsVal w [x0, x1, x2, x3] < 2 ^ 256 := fun x0 x1 x2 x3 => by
+    have := Dsig.Compiler.SlabSum.wordsVal_lt w [x0, x1, x2, x3]
+    simpa using this
+  have lA : A0 + 2 ^ 128 * A1 < 2 ^ 256 := eA ▸ l4 a0 a1 a2 a3
+  have lB : B0 + 2 ^ 128 * B1 < 2 ^ 256 := eB ▸ l4 b0 b1 b2 b3
+  have hva : wordsVal w [a0, a1, a2, a3] % 2 ^ 256 = A0 + 2 ^ 128 * A1 := by
+    rw [Nat.mod_eq_of_lt (l4 _ _ _ _), eA]
+  have hvb : wordsVal w [b0, b1, b2, b3] % 2 ^ 256 = B0 + 2 ^ 128 * B1 := by
+    rw [Nat.mod_eq_of_lt (l4 _ _ _ _), eB]
+  have hvr : wordsVal w (fieldMulOut base) % 2 ^ 256 = R := by
+    rw [Nat.mod_eq_of_lt (hR ▸ lR), hR]
+  -- `q` modulo `2^200` is its low four words modulo `2^200`.
+  have eQ : Q % 2 ^ 200 = Q4 % 2 ^ 200 := by
+    rw [hQ, Nat.mod_mod_of_dvd _ (Nat.pow_dvd_pow 2 (by decide)), hQ4]
+    simp only [qWords, List.take_succ_cons, List.take_zero]
+    rw [wordsVal_five]
+    rw [show (2 : Nat) ^ 256 = 2 ^ 200 * 2 ^ 56 by rw [← Nat.pow_add], Nat.mul_assoc,
+      Nat.add_mul_mod_self_left]
+  -- Row M: `a b ≡ p q + r` modulo the order.
+  have rM : ((A0 + 2 ^ 128 * A1) * (B0 + 2 ^ 128 * B1)) % order = (p * Q + R) % order := by
+    have := hM
+    simp only [SumRow.Sat, rowM, Dsig.Compiler.SlabSum.prodsVal_cons, Dsig.Compiler.SlabSum.prodsVal_nil,
+      Dsig.Compiler.SlabSum.linsVal_cons, Dsig.Compiler.SlabSum.linsVal_nil, run_val, hva, hvb, hvr,
+      ← hQ] at this
+    simpa only [Nat.one_mul, Nat.add_zero] using this
+  -- Row N: exact, `P + 19 q' = r' + 2^200 t`.
+  obtain ⟨P, hP⟩ : ∃ v, v = A0 * B0 + 2 ^ 128 * ((A0 % 2 ^ 72) * (B1 % 2 ^ 72) + (A1 % 2 ^ 72) * (B0 % 2 ^ 72)) :=
+    ⟨_, rfl⟩
+  have rN : P + 19 * (Q4 % 2 ^ 200) = R % 2 ^ 200 + 2 ^ 200 * T := by
+    have := hN
+    simp only [SumRow.Sat, rowN, Dsig.Compiler.SlabSum.prodsVal_cons, Dsig.Compiler.SlabSum.prodsVal_nil,
+      Dsig.Compiler.SlabSum.linsVal_cons, Dsig.Compiler.SlabSum.linsVal_nil, run_val,
+      List.take_succ_cons, List.take_zero, List.drop_succ_cons, List.drop_zero, ← hA0, ← hA1, ← hB0,
+      ← hB1, ← hR, ← hT, ← hQ4, Nat.mod_eq_of_lt lA0, Nat.mod_eq_of_lt lB0] at this
+    have e : (1 * (A0 * B0) + (2 ^ 128 * (A0 % 2 ^ 72 * (B1 % 2 ^ 72)) +
+        (2 ^ 128 * (A1 % 2 ^ 72 * (B0 % 2 ^ 72)) + 0))) = P := by rw [hP]; omega
+    rw [e, show 1 * (R % 2 ^ 200) + (2 ^ 200 * T + (negWeight 19 * (Q4 % 2 ^ 200) + 0)) =
+      (R % 2 ^ 200 + 2 ^ 200 * T) + negWeight 19 * (Q4 % 2 ^ 200) by grind] at this
+    have hs := Dsig.Compiler.SlabSum.sat_neg this
+    -- Both sides are below the order.
+    have l72 : ∀ x y : Nat, x % 2 ^ 72 * (y % 2 ^ 72) < 2 ^ 144 := fun x y => by
+      have := Nat.mul_lt_mul'' (Nat.mod_lt x (Nat.two_pow_pos 72)) (Nat.mod_lt y (Nat.two_pow_pos 72))
+      rwa [← Nat.pow_add] at this
+    have lab : A0 * B0 < 2 ^ 256 := by
+      have := Nat.mul_lt_mul'' lA0 lB0; rwa [← Nat.pow_add] at this
+    have lP : P < 2 ^ 274 := by
+      have h1 := l72 A0 B1
+      have h2 := l72 A1 B0
+      have h3 : 2 ^ 128 * (A0 % 2 ^ 72 * (B1 % 2 ^ 72) + A1 % 2 ^ 72 * (B0 % 2 ^ 72)) < 2 ^ 128 * 2 ^ 145 :=
+        Nat.mul_lt_mul_of_pos_left (by
+          have : (2 : Nat) ^ 145 = 2 ^ 144 + 2 ^ 144 := by rw [Nat.pow_succ]
+          omega) (Nat.two_pow_pos _)
+      rw [← Nat.pow_add] at h3
+      have : (2 : Nat) ^ 256 + 2 ^ 273 ≤ 2 ^ 274 := by decide
+      omega
+    have lq : 19 * (Q4 % 2 ^ 200) < 2 ^ 205 := by
+      have := Nat.mod_lt Q4 (Nat.two_pow_pos 200)
+      have : (19 : Nat) * 2 ^ 200 ≤ 2 ^ 205 := by decide
+      omega
+    have lr : R % 2 ^ 200 + 2 ^ 200 * T < 2 ^ 275 := by
+      have := Nat.mod_lt R (Nat.two_pow_pos 200)
+      have h2 : 2 ^ 200 * T < 2 ^ 200 * 2 ^ 74 := Nat.mul_lt_mul_of_pos_left lT (Nat.two_pow_pos _)
+      rw [← Nat.pow_add] at h2
+      have : (2 : Nat) ^ 200 + 2 ^ 274 ≤ 2 ^ 275 := by decide
+      omega
+    have ho : (2 : Nat) ^ 275 < order := by decide +kernel
+    rwa [Nat.mod_eq_of_lt (show P + 19 * (Q4 % 2 ^ 200) < order by omega),
+      Nat.mod_eq_of_lt (show R % 2 ^ 200 + 2 ^ 200 * T < order by omega)] at hs
+  -- Modulo `2^200`: `a b ≡ p q + r`.
+  have low : ((A0 + 2 ^ 128 * A1) * (B0 + 2 ^ 128 * B1)) % 2 ^ 200 = (p * Q + R) % 2 ^ 200 := by
+    have e200 : (2 : Nat) ^ 200 = 2 ^ 128 * 2 ^ 72 := by rw [← Nat.pow_add]
+    have hsq : (2 : Nat) ^ 128 * 2 ^ 128 = 2 ^ 128 * 2 ^ 72 * 2 ^ 56 := by
+      simp only [← Nat.pow_add]
+    have hl := mul_low A0 A1 B0 B1 (2 ^ 128) (2 ^ 72) (2 ^ 56) hsq
+    rw [← e200, ← hP] at hl
+    -- `p q + r + 19 q = 2^255 q + r ≡ r` and `P + 19 q ≡ r`, modulo `2^200`.
+    have hp : p * Q + R + 19 * Q = 2 ^ 200 * (2 ^ 55 * Q) + R := by
+      have : p + 19 = 2 ^ 255 := by decide +kernel
+      rw [show 2 ^ 200 * (2 ^ 55 * Q) = 2 ^ 255 * Q by rw [← Nat.mul_assoc, ← Nat.pow_add], ← this]
+      grind
+    have h1 : (P + 19 * Q) % 2 ^ 200 = R % 2 ^ 200 := by
+      have hq : P + 19 * Q = (P + 19 * (Q4 % 2 ^ 200)) + 2 ^ 200 * (19 * (Q / 2 ^ 200)) := by
+        have := Nat.mod_add_div Q (2 ^ 200)
+        rw [← eQ]
+        omega
+      rw [hq, Nat.add_mul_mod_self_left, rN, Nat.add_mul_mod_self_left, Nat.mod_mod]
+    have h2 : (p * Q + R + 19 * Q) % 2 ^ 200 = R % 2 ^ 200 := by
+      rw [hp, Nat.add_comm, Nat.add_mul_mod_self_left]
+    rw [hl]
+    exact Dsig.Compiler.SlabSum.mod_add_right_cancel (h1.trans h2.symm)
+  -- The two congruences make an equation.
+  have eq : (A0 + 2 ^ 128 * A1) * (B0 + 2 ^ 128 * B1) = p * Q + R := by
+    apply Dsig.Compiler.SlabSum.eq_of_row_and_low _ _ rM low
+    · have h := Nat.mul_lt_mul'' lA lB
+      have e : (2 : Nat) ^ 256 * 2 ^ 256 ≤ order * 2 ^ 200 := by decide +kernel
+      exact Nat.lt_of_lt_of_le h e
+    · have h1 : p * Q ≤ p * (2 ^ 258 - 1) := Nat.mul_le_mul_left _ (Nat.le_sub_one_of_lt lQ)
+      have e : p * (2 ^ 258 - 1) + 2 ^ 256 ≤ order * 2 ^ 200 := by decide +kernel
+      exact Nat.lt_of_lt_of_le (Nat.add_lt_add_of_le_of_lt h1 lR) e
+  refine ⟨Q, ?_⟩
+  have va : val4 w a0 a1 a2 a3 = A0 + 2 ^ 128 * A1 := by
+    rw [val4, ← eA, show [W a0, W a1, W a2, W a3] = wordsLin [a0, a1, a2, a3] from rfl, limbVal_wordsLin_eq]
+  have vb : val4 w b0 b1 b2 b3 = B0 + 2 ^ 128 * B1 := by
+    rw [val4, ← eB, show [W b0, W b1, W b2, W b3] = wordsLin [b0, b1, b2, b3] from rfl, limbVal_wordsLin_eq]
+  have vr : val4 w base (base + 1) (base + 2) (base + 3) = R := by
+    rw [val4, hR, show [W base, W (base + 1), W (base + 2), W (base + 3)] = wordsLin (fieldMulOut base) from rfl,
+      limbVal_wordsLin_eq]
+  rw [va, vb, vr, eq, Nat.add_comm]
 
 theorem fieldMul_mod {a0 a1 a2 a3 b0 b1 b2 b3 base : Nat}
     (h : (fieldMul [a0, a1, a2, a3] [b0, b1, b2, b3] base).Sat w) :
-    val4 w (base + 62) (base + 63) (base + 64) (base + 65) % p =
+    val4 w base (base + 1) (base + 2) (base + 3) % p =
       val4 w a0 a1 a2 a3 * val4 w b0 b1 b2 b3 % p := by
   obtain ⟨k, hk⟩ := fieldMul_sound w h
   rw [hk, Nat.add_mul_mod_self_left]
 
 end Sound
+
+/-- The two sides of `a * b = q * p + r` for four-word `a`, `b`, a `q` of 258 bits and a
+four-word `r` are below `(2^320 - 1) * 2^200`. -/
+theorem p25519_sides_lt {a b q r : Nat} (ha : a < 2 ^ 256) (hb : b < 2 ^ 256) (hq : q < 2 ^ 258)
+    (hr : r < 2 ^ 256) :
+    a * b < order * 2 ^ 200 ∧ q * p + r < order * 2 ^ 200 := by
+  have h1 : a * b < 2 ^ 256 * 2 ^ 256 := Nat.mul_lt_mul'' ha hb
+  have h2 : q * p ≤ 2 ^ 258 * p := Nat.mul_le_mul_right _ (Nat.le_of_lt hq)
+  have e1 : (2 : Nat) ^ 256 * 2 ^ 256 ≤ order * 2 ^ 200 := by decide +kernel
+  have e2 : (2 : Nat) ^ 258 * p + 2 ^ 256 ≤ order * 2 ^ 200 := by decide +kernel
+  exact ⟨Nat.lt_of_lt_of_le h1 e1, Nat.lt_of_lt_of_le (Nat.add_lt_add_of_le_of_lt h2 hr) e2⟩
+
+/-- A quotient of a four-word product by `p` fits its 258 bits, so every pair of four-word
+values has a satisfying witness for row M. -/
+theorem quotient_fits {a b : Nat} (ha : a < 2 ^ 256) (hb : b < 2 ^ 256) : a * b / p < 2 ^ 258 := by
+  have h1 : a * b < 2 ^ 256 * 2 ^ 256 := Nat.mul_lt_mul'' ha hb
+  have : (2 : Nat) ^ 256 * 2 ^ 256 ≤ 2 ^ 258 * p := by decide +kernel
+  exact Nat.div_lt_of_lt_mul (Nat.mul_comm (2 ^ 258) p ▸ Nat.lt_of_lt_of_le h1 this)
 
 end Dsig.Curves.Fp25519

@@ -1,13 +1,14 @@
 import Dsig.Compiler.SlabCircuit
 import Dsig.Compiler.SlabGadgets
 import Dsig.Compiler.SlabDsl
+import Dsig.Compiler.SlabSum
 
 /-!
 # `Dsig.Curves.Limbs` — multi-word integers in `SLBC` circuits
 
 Big integers are little-endian lists of 64-bit limbs, each limb a `SlabLin` (a witness word or a
 `GF(2)`-linear form of witness words). A circuit fragment is a `Piece`: AND rows, 64×64-bit
-multiplication rows, and the *witness steps* that compute every word the fragment introduces from
+multiplication rows and sum rows (`Dsig.Compiler.SlabSum.SumRow`), and the *witness steps* that compute every word the fragment introduces from
 words computed before it. The steps are what a prover runs (`dsig-curves` interprets them); the
 rows are what a verifier checks. Soundness never depends on the steps.
 
@@ -15,6 +16,7 @@ Gadgets, each with a soundness theorem over every witness trace:
 * `adcChain xs ys cin base` — `val xs + val ys + cin = val sums + 2^(64 n) * cout`, one AND row and
   one carry word per limb (`SlabDsl.carryRow`); the sums are linear forms, never committed.
 * `mulPiece x y lo hi` — one multiplication row, `x * y = lo + 2^64 hi`.
+* `widePiece x0 x1 y0 y1 p` — one sum row, `(x0 + 2^64 x1) (y0 + 2^64 y1) = p .. p + 3`.
 * `matPiece xs base` — the limbs `xs` copied into fresh words, one linear row each.
 * `shlLimbs k xs` — `2^k * val xs` as linear forms over the words `xs` (`0 < k < 64`), no rows.
 -/
@@ -46,33 +48,16 @@ inductive WitOp where
   | mulWide (a0 a1 b0 b1 : SlabLin) (k : Nat)
   deriving DecidableEq, Repr, Inhabited
 
-/-- A `128×128 → 256` multiplication row (`SLBC` v3, one `IntMulCo` slot):
-`(l0 + 2^64 l1) * (r0 + 2^64 r1) = p0 + 2^64 p1 + 2^128 p2 + 2^192 p3`. -/
-structure WideRow where
-  l0 : SlabLin
-  l1 : SlabLin
-  r0 : SlabLin
-  r1 : SlabLin
-  p0 : SlabLin
-  p1 : SlabLin
-  p2 : SlabLin
-  p3 : SlabLin
-  deriving DecidableEq, Repr, Inhabited
-
-def WideRow.Sat (r : WideRow) (w : Nat → BitVec 64) : Prop :=
-  ((r.l0.eval w).toNat + 2 ^ 64 * (r.l1.eval w).toNat) * ((r.r0.eval w).toNat + 2 ^ 64 * (r.r1.eval w).toNat) =
-    (r.p0.eval w).toNat + 2 ^ 64 * (r.p1.eval w).toNat + 2 ^ 128 * (r.p2.eval w).toNat +
-      2 ^ 192 * (r.p3.eval w).toNat
-
-/-- A multiplication row of a piece: `64×64` (`SLBC` `mulRows`) or wide. -/
+open Dsig.Compiler.SlabSum in
+/-- A multiplication row of a piece: `64×64` (`SLBC` `mulRows`) or a sum row (`SLBC` v4). -/
 inductive MulRow where
   | m64 (r : SlabMul64Row)
-  | wide (r : WideRow)
+  | sum (r : SumRow)
   deriving Repr, Inhabited
 
 def MulRow.Sat : MulRow → (Nat → BitVec 64) → Prop
   | .m64 r, w => r.Sat w
-  | .wide r, w => r.Sat w
+  | .sum r, w => r.Sat w
 
 /-- A circuit fragment: AND rows, multiplication rows and the witness steps of its fresh words. -/
 structure Piece where
@@ -318,18 +303,35 @@ theorem mulPiece_sound {w : Nat → BitVec 64} {x y : SlabLin} {lo hi : Nat}
   have := h.2 _ (List.mem_singleton_self _)
   simpa [MulRow.Sat, SlabMul64Row.Sat, eval_word] using this
 
-/-- One wide row: the words `x0, x1` times `y0, y1` in the four words `p .. p + 3`. -/
+/-- One wide row: the words `x0, x1` times `y0, y1` in the four words `p .. p + 3`, a sum row of
+one product. -/
 def widePiece (x0 x1 y0 y1 p : Nat) : Piece :=
-  ⟨[], [.wide ⟨SlabLin.word x0, SlabLin.word x1, SlabLin.word y0, SlabLin.word y1, SlabLin.word p,
-      SlabLin.word (p + 1), SlabLin.word (p + 2), SlabLin.word (p + 3)⟩],
+  ⟨[], [.sum (Dsig.Compiler.SlabSum.SumRow.product [x0, x1] [y0, y1] [p, p + 1, p + 2, p + 3])],
     (List.range 4).map fun k => (p + k,
       .mulWide (SlabLin.word x0) (SlabLin.word x1) (SlabLin.word y0) (SlabLin.word y1) k)⟩
 
 theorem widePiece_sound {w : Nat → BitVec 64} {x0 x1 y0 y1 p : Nat} (h : (widePiece x0 x1 y0 y1 p).Sat w) :
     ((w x0).toNat + 2 ^ 64 * (w x1).toNat) * ((w y0).toNat + 2 ^ 64 * (w y1).toNat) =
       (w p).toNat + 2 ^ 64 * (w (p + 1)).toNat + 2 ^ 128 * (w (p + 2)).toNat + 2 ^ 192 * (w (p + 3)).toNat := by
-  have := h.2 _ (List.mem_singleton_self _)
-  simpa [MulRow.Sat, WideRow.Sat, eval_word] using this
+  have hr : MulRow.Sat (.sum (Dsig.Compiler.SlabSum.SumRow.product [x0, x1] [y0, y1] [p, p + 1, p + 2, p + 3])) w :=
+    h.2 _ (List.mem_singleton_self _)
+  have := Dsig.Compiler.SlabSum.SumRow.product_sound (by simp) (by simp) hr
+  simp only [Dsig.Compiler.SlabSum.wordsVal_cons, Dsig.Compiler.SlabSum.wordsVal_nil, Nat.mul_zero,
+    Nat.add_zero] at this
+  rw [this]
+  have e1 : (2 : Nat) ^ 128 = 2 ^ 64 * 2 ^ 64 := by rw [← Nat.pow_add]
+  have e2 : (2 : Nat) ^ 192 = 2 ^ 64 * 2 ^ 64 * 2 ^ 64 := by rw [← Nat.pow_add, ← Nat.pow_add]
+  rw [e1, e2]
+  grind
+
+/-- The words `idx` as limbs have the value of the words. -/
+theorem limbVal_wordsLin_eq (w : Nat → BitVec 64) : ∀ idx : List Nat,
+    limbVal w (wordsLin idx) = Dsig.Compiler.SlabSum.wordsVal w idx
+  | [] => rfl
+  | i :: is => by
+    simp only [wordsLin, List.map_cons, limbVal_cons, Dsig.Compiler.SlabSum.wordsVal_cons, eval_word]
+    rw [← limbVal_wordsLin_eq w is]
+    rfl
 
 /-! ## Materialization -/
 
