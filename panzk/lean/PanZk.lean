@@ -119,6 +119,7 @@ import PanZk.Zkvm.CycleCounter
 import PanZk.Zkvm.CycleCount
 import PanZk.Zkvm.CycleSound
 import PanZk.Zkvm.CycleJoin
+import PanZk.Zkvm.CycleStep
 import PanZk.Zkvm.CyclePayment
 import PanZk.Zkvm.CycleTab
 import PanZk.Zkvm.CyclePieces

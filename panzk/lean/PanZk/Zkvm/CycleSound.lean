@@ -829,14 +829,20 @@ variable {A : Type}
       kind `κ`, the child's key digest selected by `κ`, the line-fold
       equations of `Link`, size `old + 1`, the registered relation `R` from
       `g.state` to `f.state` publishing `f.pub`, the digest equation, and
-      the child verifier's proof-dependent equations. Discharged by:
-      `CycleWork.step_one` for `R` and `H` (a table satisfying the Step
-      work template relates the child's pinned frame to the statement by
-      the registered relation with its hash ports and the block chain
-      `stepDigest`; its tree rows by the Keccak coprocessor), the lowering
-      of the size and kind gate, `line_gate.rs` lowering `LineFold.Rows`, the
-      in-circuit child verifier emitters, knowledge soundness of the Slab
-      proof under the Step key, and Fiat–Shamir.
+      the child verifier's proof-dependent equations. A theorem for the
+      Step key of a tree registration at `R := Hashed.Relation (portHash
+      perm) c p hs`, `H := stepDigest perm`: `CycleStep.step_field` proves
+      this field for the experiment whose Step shells are the tables on
+      which the key's Lean pieces and gate hold (`Work.template`,
+      `quadStepGate`, `Line.template`, `Line.Bind`, `Line.Answers`,
+      `Line.Publish`) at the tape of the table's two challenges, with the
+      play and `pending` the shell records; `CycleStep.base_field` keeps
+      `base` a theorem on the same experiment. Left to the cryptographic
+      assumptions: that an accepted Step receipt is such a shell (knowledge
+      soundness of the Slab proof under the Step key, Fiat–Shamir for the
+      transcript that absorbs the child's statement, the fresh point, both
+      answers and the quotient before drawing `b` and `t`), and the key's
+      Keccak coprocessor computing `perm`.
     * `join`: an accepted Join shell over closed receipts exposes
       `k.fan .closed` children (`Child`) in order, their subtree coins
       stacked below the node's own (`stacked`, `drawn`), the line fold
