@@ -80,6 +80,12 @@ read. `numHashes` is a `u64` on the wire; with natural numbers the saturating ad
   exists.
 * `slot_last`, `bank_gives`: a verified slot ends with a tick whose hash is the final hash, holds
   the regime's tick count, and determines the last blockhash and signature count its bank records.
+* `merkleRoot_inj`: equal roots of equally many items are the same items, or a collision;
+  `merkleRoot_three_four`: the root alone does not fix the count. `slot_binds_signatures`: two
+  slots as in `slot_binds` with the same number of signatures in each entry agree on every entry's
+  signatures, or a collision exists.
+
+`PanZk.Solana.PohSlab` is the circuit and its soundness against `nextHash` and `verify`.
 -/
 
 namespace PanZk.Solana.Poh
@@ -366,6 +372,142 @@ theorem slot_binds {r r' : Regime} {p l : Bytes} {es es' : List Entry} {n n' : U
   rcases chain_binds hp hp v v' shape (g.2.1.symm.trans g'.2.1) with ⟨_, a⟩ | c
   · exact .inl a
   · exact .inr c
+
+/-! ## The signature tree -/
+
+/-- **The root does not fix the number of leaves.** An odd level's last node is paired with
+itself, so appending a copy of the last of three items keeps the root. -/
+theorem merkleRoot_three_four (a b c : Bytes) : merkleRoot [a, b, c] = merkleRoot [a, b, c, c] := by
+  have r3 : ∀ x y z : Bytes, root [x, y, z] = root (level [x, y, z]) := fun _ _ _ => by
+    rw [root]; simp
+  have r4 : ∀ x y z t : Bytes, root [x, y, z, t] = root (level [x, y, z, t]) := fun _ _ _ _ => by
+    rw [root]; simp
+  simp only [merkleRoot, List.map, r3, r4, level]
+
+theorem level_mem_length {l : List Bytes} {x : Bytes} (h : x ∈ level l) : x.length = 32 := by
+  induction l using level.induct with
+  | case1 => simp [level] at h
+  | case2 a => simp only [level, List.mem_singleton] at h; subst h; exact sha256_length _
+  | case3 a b rest ih =>
+    simp only [level, List.mem_cons] at h
+    rcases h with rfl | h
+    · exact sha256_length _
+    · exact ih h
+
+theorem nodeHash_inj {a b a' b' : Bytes} (ha : a.length = 32) (ha' : a'.length = 32)
+    (h : nodeHash a b = nodeHash a' b') : (a = a' ∧ b = b') ∨ Collision :=
+  (sha256_inj h).elim (fun e => .inl (List.append_inj (List.cons.inj e).2 (by rw [ha, ha'])))
+    .inr
+
+/-- One level of 32-byte nodes of equal length: the same nodes, or a collision. -/
+theorem level_inj : ∀ {xs ys : List Bytes}, xs.length = ys.length → (∀ x ∈ xs, x.length = 32) →
+    (∀ y ∈ ys, y.length = 32) → level xs = level ys → xs = ys ∨ Collision
+  | [], [], _, _, _, _ => .inl rfl
+  | [a], [b], _, hx, hy, h => by
+    simp only [level, List.cons.injEq, and_true] at h
+    rcases nodeHash_inj (hx a (by simp)) (hy b (by simp)) h with ⟨e, _⟩ | c
+    · exact .inl (by rw [e])
+    · exact .inr c
+  | a :: a' :: xs, b :: b' :: ys, len, hx, hy, h => by
+    simp only [level, List.cons.injEq] at h
+    rcases nodeHash_inj (hx a (by simp)) (hy b (by simp)) h.1 with ⟨e, e'⟩ | c
+    · rcases level_inj (by simpa using len) (fun x m => hx x (by simp [m]))
+          (fun y m => hy y (by simp [m])) h.2 with r | c
+      · exact .inl (by rw [e, e', r])
+      · exact .inr c
+    · exact .inr c
+  | [], _ :: _, len, _, _, _ => by simp at len
+  | _ :: _, [], len, _, _, _ => by simp at len
+  | [_], _ :: _ :: _, len, _, _, _ => by simp at len
+  | _ :: _ :: _, [_], len, _, _, _ => by simp at len
+
+/-- Roots of two levels of 32-byte nodes of one length: the same nodes, or a collision. -/
+theorem root_inj : ∀ (n : Nat) {xs ys : List Bytes}, xs.length = n → ys.length = n →
+    (∀ x ∈ xs, x.length = 32) → (∀ y ∈ ys, y.length = 32) → root xs = root ys → xs = ys ∨ Collision
+  | n, xs, ys, lx, ly, hx, hy, h => by
+    rw [root.eq_1 xs, root.eq_1 ys] at h
+    by_cases small : n ≤ 1
+    · simp only [lx, ly, small, ↓reduceDIte] at h
+      match xs, ys, lx, ly with
+      | [], [], _, _ => exact .inl rfl
+      | [a], [b], _, _ => exact .inl (by simp only [List.headD_cons] at h; rw [h])
+      | [], _ :: _, l, l' => simp at l l'; omega
+      | _ :: _, [], l, l' => simp at l l'; omega
+      | _ :: _ :: _, _, l, _ => simp at l; omega
+      | _, _ :: _ :: _, _, l => simp at l; omega
+    · simp only [lx, ly, small, ↓reduceDIte] at h
+      have lt : (n + 1) / 2 < n := by omega
+      rcases root_inj ((n + 1) / 2) (by rw [level_length, lx]) (by rw [level_length, ly])
+          (fun _ m => level_mem_length m) (fun _ m => level_mem_length m) h with e | c
+      · exact level_inj (lx.trans ly.symm) hx hy e
+      · exact .inr c
+termination_by n => n
+
+theorem leaves_inj : ∀ {xs ys : List Bytes}, xs.map leafHash = ys.map leafHash → xs = ys ∨ Collision
+  | [], [], _ => .inl rfl
+  | x :: xs, y :: ys, h => by
+    simp only [List.map_cons, List.cons.injEq] at h
+    rcases sha256_inj h.1 with e | c
+    · rcases leaves_inj h.2 with r | c
+      · exact .inl (by rw [(List.cons.inj e).2, r])
+      · exact .inr c
+    · exact .inr c
+  | [], _ :: _, h => by simp at h
+  | _ :: _, [], h => by simp at h
+
+/-- **Equal roots of equally many items.** The same items, or an explicit SHA-256 collision. -/
+theorem merkleRoot_inj {xs ys : List Bytes} (len : xs.length = ys.length)
+    (h : merkleRoot xs = merkleRoot ys) : xs = ys ∨ Collision := by
+  have leaf : ∀ z ∈ List.map leafHash xs ++ List.map leafHash ys, z.length = 32 := by
+    intro z m
+    simp only [List.mem_append, List.mem_map] at m
+    rcases m with ⟨_, _, rfl⟩ | ⟨_, _, rfl⟩ <;> exact sha256_length _
+  rcases root_inj xs.length (List.length_map _) (by rw [List.length_map, len])
+      (fun z m => leaf z (List.mem_append_left _ m)) (fun z m => leaf z (List.mem_append_right _ m))
+      h with e | c
+  · exact leaves_inj e
+  · exact .inr c
+
+/-- Same structure, and the same number of signatures in each entry. -/
+def SameCounts (e e' : Entry) : Prop :=
+  SameShape e e' ∧ e.transactions.flatten.length = e'.transactions.flatten.length
+
+/-- The same hash and the same signatures, in order. -/
+def AgreeSigs (e e' : Entry) : Prop := e.hash = e'.hash ∧ e.transactions.flatten = e'.transactions.flatten
+
+theorem agree_sigs {e e' : Entry} (sc : SameCounts e e') (a : Agree e e') : AgreeSigs e e' ∨ Collision := by
+  refine (?_ : e.transactions.flatten = e'.transactions.flatten ∨ Collision).elim
+    (fun f => .inl ⟨a.1, f⟩) .inr
+  have tick := sc.1.2
+  have m := a.2
+  simp only [Entry.mixin, mixinOf] at m
+  by_cases t : e.transactions = []
+  · have t' : e'.transactions = [] := by
+      simpa [Entry.isTick, t] using tick.symm
+    exact .inl (by rw [t, t'])
+  · have t' : e'.transactions ≠ [] := fun t' => t (by simpa [Entry.isTick, t'] using tick)
+    simp only [t, t', ↓reduceIte, Option.some.injEq, hashTransactions] at m
+    exact merkleRoot_inj sc.2 m
+
+theorem pointwise_sigs : ∀ {es es' : List Entry}, Pointwise SameCounts es es' → Pointwise Agree es es' →
+    Pointwise AgreeSigs es es' ∨ Collision
+  | [], [], .nil, .nil => .inl .nil
+  | _ :: _, _ :: _, .cons sc scs, .cons a as =>
+    (agree_sigs sc a).elim (fun h => (pointwise_sigs scs as).elim (fun r => .inl (.cons h r)) .inr) .inr
+
+theorem pointwise_shape : ∀ {es es' : List Entry}, Pointwise SameCounts es es' → Pointwise SameShape es es'
+  | [], [], .nil => .nil
+  | _ :: _, _ :: _, .cons sc scs => .cons sc.1 (pointwise_shape scs)
+
+/-- **The last blockhash binds the slot's signatures.** Two slots given from one 32-byte parent
+blockhash, of the same structure and the same number of signatures in each entry, with the same
+last blockhash: the same hash and the same signatures at every entry, or an explicit SHA-256
+collision. The count per entry is part of the hypothesis because the root does not fix it
+(`merkleRoot_three_four`). -/
+theorem slot_binds_signatures {r r' : Regime} {p l : Bytes} {es es' : List Entry} {n n' : UInt64}
+    (hp : p.length = 32) (g : Gives r p es l n) (g' : Gives r' p es' l n')
+    (counts : Pointwise SameCounts es es') : Pointwise AgreeSigs es es' ∨ Collision :=
+  (slot_binds hp g g' (pointwise_shape counts)).elim (pointwise_sigs counts) .inr
 
 /-! ## Known answers
 
