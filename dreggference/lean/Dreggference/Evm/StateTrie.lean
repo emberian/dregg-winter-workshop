@@ -541,6 +541,209 @@ theorem put_get {n : Nat} {t : Node} (ht : Shaped n t) :
 
 #assert_std_axioms put_get
 
+/-! ## Reading after a removal
+
+`del_get`: on a shaped trie, removing a key of `n` nibbles succeeds, keeps the trie shaped, and
+afterwards that key is absent and every other key reads as before. A branch left with one
+child is folded into its parent (`settle`), which `del_get` covers. -/
+
+theorem delKids_eq : ∀ (cs : List Node) (i : Nat) (k : List Nat), i < cs.length →
+    Node.delKids cs i k = ((cs.getD i .empty).del k).map (cs.set i ·)
+  | [], i, k, h => by simp at h
+  | c :: cs, 0, k, _ => by
+    simp only [Node.delKids, List.getD_cons_zero]
+    cases c.del k <;> rfl
+  | c :: cs, i + 1, k, h => by
+    simp only [Node.delKids, List.getD_cons_succ, List.set_cons_succ]
+    rw [delKids_eq cs i k (by simpa using h)]
+    cases (cs.getD i .empty).del k <;> rfl
+
+theorem sole_spec {cs : List Node} {i : Nat} (h : sole cs = some i) :
+    (cs.getD i .empty).isEmpty = false ∧ ∀ j, j ≠ i → (cs.getD j .empty).isEmpty = true := by
+  unfold sole at h
+  split at h
+  · next l hl =>
+    cases h
+    have hi : i ∈ (List.range cs.length).filter (fun i => !(cs.getD i .empty).isEmpty) := by
+      rw [hl]; exact List.mem_singleton_self i
+    rw [List.mem_filter] at hi
+    refine ⟨by simpa using hi.2, ?_⟩
+    intro j hj
+    cases hc : (cs.getD j .empty).isEmpty
+    · exfalso
+      by_cases hjl : j < cs.length
+      · have : j ∈ (List.range cs.length).filter (fun i => !(cs.getD i .empty).isEmpty) := by
+          rw [List.mem_filter, List.mem_range]
+          refine ⟨hjl, ?_⟩
+          show (!(cs.getD j .empty).isEmpty) = true
+          rw [hc]; rfl
+        rw [hl, List.mem_singleton] at this
+        exact hj this
+      · rw [List.getD_eq_getElem?_getD, List.getElem?_eq_none (by omega)] at hc
+        cases hc
+    · rfl
+  · cases h
+
+theorem isEmpty_get {c : Node} (h : c.isEmpty = true) (k : List Nat) : c.get k = some none := by
+  cases c <;> simp_all [Node.isEmpty]
+
+theorem drop_len_add (p r : List Nat) (m : Nat) : List.drop (p.length + m) (p ++ r) = List.drop m r := by
+  induction p with
+  | nil => simp
+  | cons a p ih => rw [List.cons_append, List.length_cons, show p.length + 1 + m = (p.length + m) + 1 by omega,
+      List.drop_succ_cons, ih]
+
+/-- A shaped node that is not empty: a leaf, an extension or a branch. -/
+theorem settle_spec {n : Nat} {cs : List Node} (hlen : cs.length = 16) (hcs : ∀ c ∈ cs, Shaped n c) :
+    ∃ t, settle cs = some t ∧ Shaped (n + 1) t ∧
+      ∀ j r, t.get (j :: r) = (cs.getD j .empty).get r := by
+  unfold settle
+  split
+  · next i hi =>
+    obtain ⟨hne, hrest⟩ := sole_spec hi
+    have hil : i < cs.length := by
+      rcases Nat.lt_or_ge i cs.length with h | h
+      · exact h
+      · rw [List.getD_eq_getElem?_getD, List.getElem?_eq_none h] at hne; cases hne
+    have hmem : cs.getD i .empty ∈ cs := by
+      rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hil]; exact List.getElem_mem hil
+    have hsh := hcs _ hmem
+    have hother : ∀ j r, j ≠ i → (cs.getD j .empty).get r = some none :=
+      fun j r hj => isEmpty_get (hrest j hj) r
+    have hi16 : i < 16 := by omega
+    generalize hcdef : cs.getD i .empty = c at hne hsh hother ⊢
+    cases hsh with
+    | empty => cases hne
+    | @leaf _ p v hp hpn =>
+      refine ⟨.leaf (i :: p) v, rfl, .leaf (by simp [hp]) (nibs_cons.mpr ⟨hi16, hpn⟩), ?_⟩
+      intro j r
+      by_cases hj : j = i
+      · subst hj; rw [hcdef]; simp
+      · rw [hother j r hj]; simp [Ne.symm hj]
+    | @ext _ p c' hne' hle hpn hc' =>
+      refine ⟨.ext (i :: p) c', rfl, .ext (by simp) (by simp; omega) (nibs_cons.mpr ⟨hi16, hpn⟩)
+        (by simpa using hc'), ?_⟩
+      intro j r
+      by_cases hj : j = i
+      · subst hj; rw [hcdef]; simp [get_ext, List.isPrefixOf]
+      · rw [hother j r hj, get_ext]; simp [List.isPrefixOf, Ne.symm hj]
+    | @branch m cs' hl' hcs' =>
+      refine ⟨.ext [i] (.branch cs'), rfl, .ext (by simp) (by simp) (nibs_cons.mpr ⟨hi16, by simp [Nibs]⟩)
+        (by simpa using Shaped.branch hl' hcs'), ?_⟩
+      intro j r
+      by_cases hj : j = i
+      · subst hj; rw [hcdef]; simp [get_ext, List.isPrefixOf]
+      · rw [hother j r hj, get_ext]; simp [List.isPrefixOf, Ne.symm hj]
+  · exact ⟨.branch cs, rfl, .branch hlen hcs, fun j r => by simp⟩
+
+theorem join_spec {n : Nat} {p : List Nat} {c : Node} (hne : p ≠ []) (hle : p.length ≤ n) (hpn : Nibs p)
+    (hc : Shaped (n - p.length) c) :
+    ∃ t, join p c = some t ∧ Shaped n t ∧ ∀ k, t.get k = (Node.ext p c).get k := by
+  generalize hm : n - p.length = m at hc
+  cases hc with
+  | empty =>
+    refine ⟨.empty, rfl, .empty n, fun k => ?_⟩
+    rw [get_ext]; split <;> simp
+  | @leaf _ q v hq hqn =>
+    refine ⟨.leaf (p ++ q) v, rfl, .leaf (by simp [hq]; omega) (nibs_append.mpr ⟨hpn, hqn⟩), fun k => ?_⟩
+    rw [get_ext, get_leaf]
+    cases hk : p.isPrefixOf k with
+    | false =>
+      have : p ++ q ≠ k := fun h => by subst h; rw [isPrefixOf_append] at hk; cases hk
+      simp [this]
+    | true =>
+      obtain ⟨r, rfl⟩ := prefix_of_isPrefixOf hk
+      simp
+  | @ext _ q c' hqne hqle hqn hc' =>
+    refine ⟨.ext (p ++ q) c', rfl, .ext (by simp [hne]) (by simp; omega) (nibs_append.mpr ⟨hpn, hqn⟩)
+      (by rw [← hm] at hc'; simpa [Nat.sub_sub] using hc'), fun k => ?_⟩
+    rw [get_ext, get_ext, get_ext]
+    cases hk : p.isPrefixOf k with
+    | false => simp [not_isPrefixOf_of hk]
+    | true =>
+      obtain ⟨r, rfl⟩ := prefix_of_isPrefixOf hk
+      simp only [isPrefixOf_append_append, ite_true, List.drop_left, List.length_append]
+      rw [drop_len_add]
+  | @branch m cs hl hcs =>
+    exact ⟨.ext p (.branch cs), rfl, .ext hne hle hpn (hm ▸ .branch hl hcs), fun _ => rfl⟩
+
+theorem del_get {n : Nat} {t : Node} (ht : Shaped n t) :
+    ∀ (k : List Nat), k.length = n → Nibs k →
+      ∃ t', t.del k = some t' ∧ Shaped n t' ∧
+        ∀ k', k'.length = n → t'.get k' = if k' = k then some none else t.get k' := by
+  induction ht with
+  | empty n =>
+    intro k _ _
+    exact ⟨.empty, by simp [Node.del], .empty n, fun k' _ => by split <;> simp⟩
+  | @leaf n p w hp hpn =>
+    intro k hk _
+    by_cases hpk : p = k
+    · subst hpk
+      refine ⟨.empty, by simp [Node.del], .empty n, fun k' _ => ?_⟩
+      by_cases h : k' = p
+      · simp [h]
+      · simp [h, Ne.symm h]
+    · refine ⟨.leaf p w, by simp [Node.del, hpk], .leaf hp hpn, fun k' _ => ?_⟩
+      by_cases h : k' = k
+      · subst h; simp [hpk]
+      · simp [h]
+  | @ext n p ch hne hle hpn hch ih =>
+    intro k hk hkn
+    cases hpk : p.isPrefixOf k with
+    | false =>
+      refine ⟨.ext p ch, by simp [Node.del, hpk], .ext hne hle hpn hch, fun k' _ => ?_⟩
+      by_cases h : k' = k
+      · subst h; simp [get_ext, hpk]
+      · simp [h]
+    | true =>
+      obtain ⟨K, rfl⟩ := prefix_of_isPrefixOf hpk
+      rw [nibs_append] at hkn
+      obtain ⟨ch', hdel, hsh, hget⟩ := ih K (by simp at hk; omega) hkn.2
+      obtain ⟨t', hj, hsh', hget'⟩ := join_spec hne hle hpn hsh
+      refine ⟨t', by simp [Node.del, hpk, hdel, hj], hsh', fun q hq => ?_⟩
+      rw [hget', get_ext, get_ext]
+      cases hc : p.isPrefixOf q with
+      | false =>
+        have : q ≠ p ++ K := fun h => by subst h; rw [isPrefixOf_append] at hc; cases hc
+        simp [this]
+      | true =>
+        obtain ⟨r, rfl⟩ := prefix_of_isPrefixOf hc
+        simp only [ite_true, List.drop_left, List.append_cancel_left_eq]
+        exact hget r (by simp at hq; omega)
+  | @branch n cs hlen hcs ih =>
+    intro k hk hkn
+    cases k with
+    | nil => simp at hk
+    | cons j r =>
+      rw [nibs_cons] at hkn
+      have hj : j < cs.length := by omega
+      have hmem : cs.getD j .empty ∈ cs := by
+        rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hj]
+        exact List.getElem_mem hj
+      obtain ⟨c', hdel, hsh, hget⟩ := ih _ hmem r (by simpa using hk) hkn.2
+      have hcs' : ∀ z ∈ cs.set j c', Shaped n z := by
+        intro z hz
+        rcases List.mem_or_eq_of_mem_set hz with hz | rfl
+        · exact hcs z hz
+        · exact hsh
+      obtain ⟨t', hset, hsh', hget'⟩ := settle_spec (by simp [hlen]) hcs'
+      refine ⟨t', ?_, hsh', ?_⟩
+      · rw [Node.del, delKids_eq cs j r hj, hdel]; exact hset
+      · intro q hq
+        cases q with
+        | nil => simp at hq
+        | cons j' r' =>
+          rw [hget']
+          simp only [get_branch_cons, List.getD_eq_getElem?_getD, List.getElem?_set, List.cons.injEq]
+          by_cases hjj : j = j'
+          · subst hjj
+            simp only [ite_true, hj, Option.getD_some, true_and]
+            rw [← List.getD_eq_getElem?_getD]
+            exact hget r' (by simpa using hq)
+          · simp [hjj, Ne.symm hjj]
+
+#assert_std_axioms del_get
+
 /-! ## A recorded storage trie
 
 The WETH9 token's storage on the anvil node of `dreggference/fixtures/evm/weth9-transfer-anvil.json`
