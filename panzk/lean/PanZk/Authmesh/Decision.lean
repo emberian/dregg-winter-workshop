@@ -95,6 +95,11 @@ scope `(gtag, gb, gi)` contains it, and the context was verified no later than `
 def gateFrame64 (gtag gb gi tb ti ctb cti era maxEra : UInt64) : Bool :=
   ctb == tb && cti == ti && covers64 gtag gb gi tb ti && decide (era ≤ maxEra)
 
+/-- Whether a policy gate whose required-operations mask is `mask` requires an operation, which
+is what a consumer asks before it pins the gate. -/
+@[export dww_authmesh_gate_requires_ops]
+def gateRequiresOps64 (mask : UInt64) : Bool := mask != 0
+
 /-- The meter of a grant after a debit, or `0` when the debit is refused. A grant with slice
 length `cap` of which `spent` units are used admits a debit of `amount` units when the amount is
 positive and the used prefix stays inside the slice. An admitted debit returns at least `1`. -/
