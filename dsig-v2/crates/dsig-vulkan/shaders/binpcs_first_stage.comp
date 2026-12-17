@@ -17,7 +17,11 @@
 //   the block's sum by its weight (subgroup-bitsliced, unreduced) and adds its total with atomics.
 // Mode 1: BLOCK_DOT — `out[h] = sum_(from <= b < K) row[b] words[h K + b]` for h < n_rows: one h
 //   per invocation, the products of the uniform row entry by 32 words at once, bitsliced and
-//   unreduced until the end.
+//   unreduced until the end; with `p4 = 1`, plus `scales` read as a BinExt column.
+// Mode 2: TAU — `out[h] = A (l[h - 1] + l[h | (2^r - 1)])` for 0 < h < n_rows (`out[0] = 0`),
+//   `l` = `tab` (BinExt), `r` the trailing zeros of h, `A = sc[lg_pairs + r]` (`scales`, GF(2^64)
+//   as two words each; none at index 0), `lg_pairs = p3`.
+// Mode 3: DELTA — `out[h] ^= beta tau[h]`, `tau` = `tab`, `beta` = `scales[0..10]`.
 
 #include "include/binext_bitsliced.glsl"
 
@@ -170,8 +174,71 @@ void main() {
             bs_transpose_binext(r_lo, r_hi);
             if (h < n_rows) {
                 [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-                    out_buf[h * 10u + 2u * c] = r_lo[c];
-                    out_buf[h * 10u + 2u * c + 1u] = r_hi[c];
+                    uint add_lo = pc.p4 != 0u ? scales[h * 10u + 2u * c] : 0u;
+                    uint add_hi = pc.p4 != 0u ? scales[h * 10u + 2u * c + 1u] : 0u;
+                    out_buf[h * 10u + 2u * c] = r_lo[c] ^ add_lo;
+                    out_buf[h * 10u + 2u * c + 1u] = r_hi[c] ^ add_hi;
+                }
+            }
+        }
+        return;
+    }
+
+    if (pc.mode == 2u) {
+        uint n_rows = pc.p1;
+        uint lg_pairs = pc.p3;
+        uint total = (n_rows + 255u) & ~255u;
+        for (uint h = gl_GlobalInvocationID.x; h < total; h += gl_NumWorkGroups.x * 256u) {
+            bool act = h < n_rows && h != 0u;
+            uint r = act ? findLSB(h) : 0u;
+            uint ia = act ? h - 1u : 0u;
+            uint ib = act ? (h | ((1u << r) - 1u)) : 0u;
+            uint s_lo[5], s_hi[5];
+            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                s_lo[c] = act ? tab[ia * 10u + 2u * c] ^ tab[ib * 10u + 2u * c] : 0u;
+                s_hi[c] = act ? tab[ia * 10u + 2u * c + 1u] ^ tab[ib * 10u + 2u * c + 1u] : 0u;
+            }
+            uint rr = lg_pairs + r;
+            bool scaled = act && rr != 0u;
+            uint a_lo = scaled ? scales[2u * rr] : 1u;
+            uint a_hi = scaled ? scales[2u * rr + 1u] : 0u;
+            bs_transpose_binext(s_lo, s_hi);
+            uint o_lo[5], o_hi[5];
+            bs_binext_mul_gf64(s_lo, s_hi, bs_transpose32(a_lo), bs_transpose32(a_hi), o_lo, o_hi);
+            bs_transpose_binext(o_lo, o_hi);
+            if (h < n_rows) {
+                [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                    out_buf[h * 10u + 2u * c] = o_lo[c];
+                    out_buf[h * 10u + 2u * c + 1u] = o_hi[c];
+                }
+            }
+        }
+        return;
+    }
+
+    if (pc.mode == 3u) {
+        uint n_rows = pc.p1;
+        uint b_lo[5], b_hi[5];
+        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+            b_lo[c] = scales[2u * c];
+            b_hi[c] = scales[2u * c + 1u];
+        }
+        uint total = (n_rows + 255u) & ~255u;
+        for (uint h = gl_GlobalInvocationID.x; h < total; h += gl_NumWorkGroups.x * 256u) {
+            bool act = h < n_rows;
+            uint t_lo[5], t_hi[5];
+            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                t_lo[c] = act ? tab[h * 10u + 2u * c] : 0u;
+                t_hi[c] = act ? tab[h * 10u + 2u * c + 1u] : 0u;
+            }
+            bs_transpose_binext(t_lo, t_hi);
+            uint o_lo[5], o_hi[5];
+            bs_binext_mul_scalar(t_lo, t_hi, b_lo, b_hi, o_lo, o_hi);
+            bs_transpose_binext(o_lo, o_hi);
+            if (act) {
+                [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                    out_buf[h * 10u + 2u * c] ^= o_lo[c];
+                    out_buf[h * 10u + 2u * c + 1u] ^= o_hi[c];
                 }
             }
         }
