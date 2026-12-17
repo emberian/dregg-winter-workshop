@@ -4,15 +4,7 @@ A useful rule for the [SDK router](../../dreggference/crates/dreggference-sdk/sr
 
 ## A small control
 
-The previous review identified ignored venue restoration errors. The current router stages two pools, two orders and each venue before running the fallible operation. Its old snapshot decoder and restore loop have disappeared. The [pilot](review-value.py) reads the actual Rust staging implementation and outer method from the working tree. It substitutes simple stores for the domain objects and replaces the inner operation with six observable writes. It checks every possible return of an error before, between and after these writes. It then retries once and compares the result with one successful operation.
-
-Run from the repository root with a warm Rust toolchain. All objects are local and ephemeral.
-
-```sh
-work=$(mktemp -d)
-python3 docs/notes/review-value.py | rustc --edition=2021 -Ccodegen-units=1 --test - -o "$work/check"
-DSIG_THREADS=2 "$work/check" --test-threads=1 --nocapture
-```
+The previous review identified ignored venue restoration errors. The current router stages two pools, two orders and each venue before running the fallible operation. Its old snapshot decoder and restore loop have disappeared. A pilot spliced the actual Rust staging implementation and outer method into a standalone test. It substituted simple stores for the domain objects and replaced the inner operation with six observable writes. It checked every possible return of an error before, between and after these writes, then retried once and compared the result with one successful operation.
 
 On hbox, independent copies passed all seven cuts. The deliberately nonconforming venue with an `Rc<Cell<u64>>` balance diverged at cuts 2 through 6, beginning with its first fill. A discarded copy had already changed the original balance. This is a counterexample to deriving isolation from the Rust `Clone` trait. It is not evidence that a shipped venue has this behavior. The scope covers ordinary error returns in one process. It excludes crashes during publication, external chain effects, and cryptographic verification of orders.
 

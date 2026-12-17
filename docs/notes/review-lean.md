@@ -4,17 +4,7 @@ The direct test for refinement should come before a costly prover run. A faster 
 
 ## An executable example
 
-Run [the generator](review-lean.py) from the workshop checkout with the toolchain pinned in `panzk/lean/lean-toolchain`.
-
-```sh
-work=$(mktemp -d)
-python3 docs/notes/review-lean.py > "$work/Control.lean"
-cd panzk/lean
-lean -j2 --run "$work/Control.lean"
-lean -j2 --run "$work/Control.lean" --strict
-```
-
-The script reads the two [R_6 variable guards](../../panzk/lean/PanZk/ZkLean/SemVmBook.lean#L1451) and cross-checks them with [ValidLeafIndex](../../panzk/lean/PanZk/ZkLean/SemVmBookLeafBounds.lean#L39). It generates two Lean theorems equating each index bound to exact successor representation at the corresponding width over natural numbers. It also joins the actual [certExprs](../../panzk/lean/PanZk/Native/Exprs.lean) implementation to the pure Lean definitions of its word and hash helpers. This runs without the C ABI or a rebuild of the proof book.
+A generated standalone Lean control read the two [R_6 variable guards](../../panzk/lean/PanZk/ZkLean/SemVmBook.lean#L1451) and cross-checked them with [ValidLeafIndex](../../panzk/lean/PanZk/ZkLean/SemVmBookLeafBounds.lean#L39). It generated two Lean theorems equating each index bound to exact successor representation at the corresponding width over natural numbers. It also joined the actual [certExprs](../../panzk/lean/PanZk/Native/Exprs.lean) implementation to the pure Lean definitions of its word and hash helpers, without the C ABI or a rebuild of the proof book.
 
 On hbox with Lean 4.37.0-rc2 both width theorems checked. Before the guard, all six excluded indices produced 64-byte rows. After the guard, all six returned empty buffers, including in the middle of a three-row batch. All four in-range controls retained their exact summaries. The surrounding literals still carry full-width words.
 
@@ -27,11 +17,11 @@ The [Rust preparation step](../../panzk/crates/panzk-zkvm/src/zolean.rs) now che
 
 ## Verified public words and host inputs
 
-The same generator checks the executable host gates and their generic theorems about transport of a verified statement. The wrappers in the full modules instantiate these theorems with the actual circuit satisfaction predicates. Both wrappers checked against the warm imported circuit modules with only the standard Lean axioms.
+The same generated control checked the executable host gates and their generic theorems about transport of a verified statement. The wrappers in the full modules instantiate these theorems with the actual circuit satisfaction predicates. Both wrappers checked against the warm imported circuit modules with only the standard Lean axioms.
 
 * [PayWord](../../panzk/lean/PanZk/Authmesh/Pool5PayWordSlabEmit.lean) compares all 26 words, including the expected binding. The same refund fails one slot early and passes at and after expiry. Changing the binding fails and a late tick claim passes. The [consuming program](../../dreggference/crates/dreggference-program/src/coreceipt_flash.rs#L1353) supplies the clock, recomputes the binding from accounts, scope and memo, checks receipt authority and consumes the nullifier. The theorem assumes the host supplied those inputs correctly. It does not prove the implementation of account hashing, receipt verification or nullifier storage.
 * [JoinSplit and PoI](../../panzk/lean/PanZk/Authmesh/Pool5JoinSplitAndPoiSlabEmit.lean) use the scope and ordered links from a verified JoinSplit and the verifier's chosen roots and mode. The gate requires both 18-word PoI statements to match that policy and schema v1. The standalone PoI relation remains generic. Swapping the links or changing any one of the 36 words failed the gate. All four file writers check the proved depth range before constructing a circuit. The depth check passed 0, 12, 16 and 31 and rejected 32, 33 and 2^64.
-* Run `python3 docs/notes/review-lean-emitter.py` for a filesystem-only publication test. It substitutes local tools for compilation and linking. Compile failure, link failure, termination during linking and success preserved unrelated cache files and work directories. On success an open reader kept the previous executable while a new reader saw the replacement.
+* A filesystem-only publication test of `FpPcsEmit.sh` substituted local tools for compilation and linking. Compile failure, link failure, termination during linking and success preserved unrelated cache files and work directories. On success an open reader kept the previous executable while a new reader saw the replacement.
 
 ## Measure the right costs
 

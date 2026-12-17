@@ -4,7 +4,7 @@ A participant can have three separate facts about one operation. An effect may h
 
 ## Exercise every interruption boundary
 
-Use the [offline transcript checker](review-node.py) to define a regression contract for an ordered, single-operation recovery path. Run `python3 -B docs/notes/review-node.py` to regenerate the pilot. The pilot compares two **abstract** restart algorithms. One repeats work from the caller's last durable receipt. The other first obtains matching evidence of already applied work from the role that owns each effect. The latter assumes the original operation reference survived the caller's crash and independent recovery is possible.
+An offline transcript checker defined a regression contract for an ordered, single-operation recovery path. The pilot compared two **abstract** restart algorithms. One repeats work from the caller's last durable receipt. The other first obtains matching evidence of already applied work from the role that owns each effect. The latter assumes the original operation reference survived the caller's crash and independent recovery is possible.
 
 | Source lead | Ordered effects to instrument | Modeled cuts | Duplicate attempts if only the caller remembers |
 | --- | --- | ---: | ---: |
@@ -16,9 +16,9 @@ All 33 modeled cuts reconciled with retrievable receipts. The 20 duplicate attem
 
 **Counterexample.** The court opens a job and accepts only the first write. A restart that observes merely the job's existence skips all remaining writes. An identifier and a boolean are insufficient. The relevant evidence is the authenticated upload position and a binding to the planned bytes.
 
-## Use the checker with real effects
+## Check real effects
 
-Pass a JSON file containing a list of cases to the same command. Export events from the local host, independent observer and durable journal respectively. Use opaque per-test aliases. Do not log private payment words, keys or notes.
+A transcript is a list of cases. Export events from the local host, independent observer and durable journal respectively. Use opaque per-test aliases. Do not log private payment words, keys or notes.
 
 ```json
 [
