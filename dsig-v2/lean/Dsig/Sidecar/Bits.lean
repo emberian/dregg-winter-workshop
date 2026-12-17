@@ -70,7 +70,7 @@ theorem bitsVal_testBit {input : Nat → Fin q} : ∀ {l : List Nat}, Bits input
 /-! ## Packed pins -/
 
 /-- `Σ_t 2^t input(l_t)` computed in the field: what the sidecar's linear claim pins a chunk of
-public slots to (`dsig-circle-p256/src/sidecar.rs`, chunks of 128 public bits). -/
+public slots to (`dsig-sidecar/src/sidecar.rs`, chunks of 128 public bits). -/
 def packField (input : Nat → Fin q) : List Nat → Fin q
   | [] => 0
   | s :: ss => input s + 2 * packField input ss

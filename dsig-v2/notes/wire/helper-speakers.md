@@ -42,11 +42,11 @@ These are single definitions used by both sides; changing them in place changes 
 
 | shared item | definition | binary users | prime-field users |
 |---|---|---|---|
-| `Transcript` (framing, `refill`, `"squeeze"` re-absorb, 136-byte buffer) | `dsig-v2/crates/dsig-field/src/transcript.rs:22-210` | `BinTranscript(Transcript)` newtype, `dsig-v2/crates/dsig-binfield/src/transcript.rs:10`; every method forwards (lines 29-71) | `dsig-whir`, `dsig-piop`, `dsig-lattice-pcs`, `dsig-hypergraph`, `dsig-circle-p256`, `dsig-dark-coord`, `dsig-certs`, `dsig-calltree`, `dsig-satkat`, `dsig-agg/src/guardrail_envelope.rs`, `panzk-zkvm/src/zkml_oracle.rs:313` |
+| `Transcript` (framing, `refill`, `"squeeze"` re-absorb, 136-byte buffer) | `dsig-v2/crates/dsig-field/src/transcript.rs:22-210` | `BinTranscript(Transcript)` newtype, `dsig-v2/crates/dsig-binfield/src/transcript.rs:10`; every method forwards (lines 29-71) | `dsig-whir`, `dsig-piop`, `dsig-lattice-pcs`, `dsig-hypergraph`, `dsig-sidecar`, `dsig-dark-coord`, `dsig-certs`, `dsig-calltree`, `dsig-satkat`, `dsig-agg/src/guardrail_envelope.rs`, `panzk-zkvm/src/zkml_oracle.rs:313` |
 | challenge sampling `FromXof::from_transcript` | trait `dsig-field/src/field.rs:150`; `BinExt` impl `dsig-binfield/src/ext.rs:2526-2530` (5 x `GF2_64`), `GF2_64` impl `dsig-binfield/src/gf64.rs:269` (`next_u64`) | all `challenge_ext/gf64` | `Fp`/`Ext5` impls `dsig-field/src/field.rs:193,243` |
 | generic sum-check rounds on `&mut Transcript` | `dsig-field/src/sumcheck.rs:45 prover_round`, `:57 verifier_round`, `:73 verify_rounds`, `:344 transcript_channel`, `:358 prove_multivariate`, `:373 prove_product` | via `t.inner_mut()`: `dsig-slab/src/{binext_mul.rs:1248,1576; channel.rs:1342; circuit.rs:323,337; intmul.rs:1133; keccak.rs:391; pointer_link.rs:1139,1237,1282,1307; self_shout.rs:488,506,531,548,571,577,589,605; shout.rs:613,649,752,769}`, `dsig-twist/src/sumcheck.rs:16`, `dsig-sheetpan/src/{bshout.rs:338,369,421,431; fft_gkr.rs:504; ring_frob_gkr.rs:626; structured.rs:1383,2238; unified.rs:1554}`, `panzk-xorand/src/{lib.rs:978,1000; simd.rs:517,527}` | `dsig-piop`, `dsig-hypergraph`, `dsig-field/src/libra.rs:191-240` |
 | proof-of-work nonce search with the framing header baked in (`len(label) | label | 8u64`) | `dsig-field/src/transcript.rs:148-200` (header at 153-156) | `dsig-binfield/src/pcs.rs:1840` (`binpcs/pow`), `dsig-binfield/examples/binpcs_plan_table.rs:194` | `dsig-whir/src/verifier.rs:96,577` (`whir/pow`) |
-| off-transcript grind on a squeezed 4-word seed | `dsig-field/src/keccak/pow.rs:19 pow_state`, `:36 pow_ok`, `:97 grind_pow` | `dsig-binfield/src/zk_ligero.rs:1305,1395,2515`, `zk_basefold.rs:2601,3092,3694` | `dsig-circle-p256/src/basefold.rs:912,1001` |
+| off-transcript grind on a squeezed 4-word seed | `dsig-field/src/keccak/pow.rs:19 pow_state`, `:36 pow_ok`, `:97 grind_pow` | `dsig-binfield/src/zk_ligero.rs:1305,1395,2515`, `zk_basefold.rs:2601,3092,3694` | `dsig-sidecar/src/basefold.rs:912,1001` |
 | 50-byte digest, node and leaf hash | `dsig-field/src/keccak.rs:856-857 DIGEST_BYTES/Digest`, `:928 hash_leaf`, `:936 hash_node` (100 of 136 bytes, domain byte at offset 100), `keccak/simd.rs:198 hash_nodes_batch` | `dsig-binfield/src/merkle.rs:3,16-33,134-150` (re-exports `MerkleTree`, `root_from_opening`) | `dsig-whir/src/merkle.rs:8-9` re-exports the same `Digest`, `MerkleTree`, `root_from_opening`; app-level trees in `panzk-zkvm` (`bushel_host.rs`, `layerless_spine.rs`, `mmr.rs`, ...), `dsig-sheetpan` (`sorted_gap_nft.rs`, `receipt_step.rs`), `dsig-agg`, `dsig-dark-coord`, `qsag` |
 | 50-byte tree | `dsig-field/src/merkle.rs:44 MerkleTree`, `:142 root_from_opening`, `:22 hash_field_leaf` | BinPcs and the hiding openings | WHIR |
 
@@ -68,7 +68,7 @@ A binary-only format has to decide what these do:
 | dsig-v2/dsig-agg | 6 (Bin 5, prime 1) | 44 | 13 | 2 | 22 | 8 | 1 | 0 | 7 |
 | dsig-v2/dsig-binfield | 14 (Bin 12, prime 2) | 149 | 101 | 0 | 40 | 46 | 5 | 12 | 13 |
 | dsig-v2/dsig-certs | 2 (Bin 0, prime 2) | 4 | 1 | 0 | 1 | 0 | 2 | 0 | 0 |
-| dsig-v2/dsig-circle-p256 | 4 (Bin 0, prime 4) | 27 | 10 | 0 | 23 | 0 | 0 | 2 | 2 |
+| dsig-v2/dsig-sidecar | 4 (Bin 0, prime 4) | 27 | 10 | 0 | 23 | 0 | 0 | 2 | 2 |
 | dsig-v2/dsig-compress | 7 (Bin 7, prime 0) | 131 | 43 | 0 | 96 | 11 | 31 | 2 | 34 |
 | dsig-v2/dsig-dark-coord | 2 (Bin 0, prime 2) | 56 | 23 | 0 | 23 | 14 | 0 | 2 | 4 |
 | dsig-v2/dsig-field | 4 (Bin 0, prime 4) | 22 | 19 | 18 | 11 | 8 | 1 | 2 | 1 |
@@ -138,7 +138,7 @@ whose real absorbs are the six `u64`s at `:260-266`; `dsig-slab/src/twist.rs:566
 | src/nfa_absence.rs | prime | 0 | 0 | 0 | **SPONGE**(2): 180 clone; 419 clone |
 | src/tu_sos.rs | prime | 4 | 1 | 0 | **BYTES**(1): 665 label <- `&buf` |
 
-### dsig-v2/dsig-circle-p256
+### dsig-v2/dsig-sidecar
 
 | file | type | absorb | chal | indirect | flags |
 |---|---|---|---|---|---|
@@ -695,7 +695,7 @@ Lean copies of these strings: `dsig-binpcs/v3` (`BinPcsVerify.lean:229`), `dsig-
 * `:52` `cargo test -p dsig-compress --test wrap`.
 * `:53-55` `dsig-sheetpan` lib: `step_vk_build_and_genesis_witness_check`, `keccak_gkr::tests`, `all_compact_gadgets_match_ground_truth_verifiers`, `measure_vm_demand` (the recorder and the gadgets; the end-to-end tests are left out, `:10`).
 * `:56-58` `panzk-zkvm --test sem_vm_v2`, `sem_vm_fields`, `sem_vm_ports`; `:59-61` lib `sem_vm:: perm_chain layerless_spine::tests ...`: `sem_vm::` selects the tests under `sem_vm`, which include `sem_vm_transcript_tests.rs` and `sem_vm_query_tests.rs` (declared inside `sem_vm.rs:4398-4403` by `#[path]`), except the `#[ignore]`d ones.
-* `:62-63` `dsig-circle-p256 --test lean_concrete_security`, `panzk-passkey --test hiding`, `--test proof_budget` (3.3).
+* `:62-63` `dsig-sidecar --test lean_concrete_security`, `panzk-passkey --test hiding`, `--test proof_budget` (3.3).
 * Not in it: `dsig-twist` tests (the pinned digest), `lean_binzk_plan`, `dsig-kats`, any Lean build.
 
 **`scripts/check_lean_spec_lock.py`**, state `scripts/lean_spec_locks.json`: 29 `spec_locks`. The ones that hold

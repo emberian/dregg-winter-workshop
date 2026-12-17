@@ -416,14 +416,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dsig-circle-p256"
-version = "0.1.0"
-dependencies = [
- "dsig-binfield",
- "dsig-field",
-]
-
-[[package]]
 name = "dsig-field"
 version = "0.1.0"
 dependencies = [
@@ -476,6 +468,14 @@ dependencies = [
  "dsig-field",
  "dsig-keccak-gkr",
  "dsig-whir",
+]
+
+[[package]]
+name = "dsig-sidecar"
+version = "0.1.0"
+dependencies = [
+ "dsig-binfield",
+ "dsig-field",
 ]
 
 [[package]]
@@ -1084,10 +1084,10 @@ dependencies = [
  "dregg-authmesh",
  "dregg-tab",
  "dsig-binfield",
- "dsig-circle-p256",
  "dsig-field",
  "dsig-piop",
  "dsig-realcrypto",
+ "dsig-sidecar",
  "dsig-slab",
  "flate2",
  "getrandom",

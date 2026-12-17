@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 
 use dsig_binfield::poly::eq_table;
 use dsig_binfield::{BinExt, BinTranscript, BinZkProfile};
-use dsig_circle_p256::{CircleEcdsaLinked, CircleLinkedProof, CircleP256Profile};
+use dsig_sidecar::{CircleEcdsaLinked, CircleLinkedProof, CircleP256Profile};
 use dsig_field::rng::XofRng;
 use dsig_realcrypto::sha256::sha256;
 use dsig_slab::hidden::{
@@ -44,7 +44,7 @@ use crate::statement::{
     PoolWitness, Statement,
 };
 
-const _: () = assert!(dsig_circle_p256::mac_link::REPS == mac::REPS);
+const _: () = assert!(dsig_sidecar::mac_link::REPS == mac::REPS);
 
 /// Proof-size budget of a [`PasskeyProfile::Standard128`] [`ZkSpinePasskeyProof`], in canonical
 /// wire bytes ([`ZkSpinePasskeyProof::to_bytes`]): 300 KiB.

@@ -23,7 +23,7 @@ members = [
     "dsig-v2/crates/dsig-compress",
     "dsig-v2/crates/dsig-sheetpan",
     "dsig-v2/crates/dsig-catena",
-    "dsig-v2/crates/dsig-circle-p256",
+    "dsig-v2/crates/dsig-sidecar",
     "dsig-v2/crates/dsig-solana-wire",
 
     # qsag (edition 2024)
@@ -162,7 +162,7 @@ dsig-slab = { path = "dsig-v2/crates/dsig-slab" }
 dsig-compress = { path = "dsig-v2/crates/dsig-compress" }
 dsig-sheetpan = { path = "dsig-v2/crates/dsig-sheetpan" }
 dsig-catena = { path = "dsig-v2/crates/dsig-catena" }
-dsig-circle-p256 = { path = "dsig-v2/crates/dsig-circle-p256" }
+dsig-sidecar = { path = "dsig-v2/crates/dsig-sidecar" }
 
 qsag-core = { path = "qsag/crates/qsag-core", default-features = false }
 qsag-asm = { path = "qsag/crates/qsag-asm", default-features = false }

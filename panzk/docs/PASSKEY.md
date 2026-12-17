@@ -35,7 +35,7 @@ concurrently when multiple threads are enabled, bind the binary commitment root 
 3×6 `GF(2^128)` MAC challenges via `panzk-passkey/mac/v2`, and check the three revealed
 one-time-padded MACs:
 
-1. **Native `Circle-P256` half (`dsig-circle-p256`):** exploits
+1. **Native `Circle-P256` half (`dsig-sidecar`):** exploits
    `p_256 + 1 = 2^96 * (2^160 - 2^128 + 2^96 + 1)` (`v_2(p_256 + 1) = 96`) to run twin-coset DIF
    Circle-FFT over `C(F_{p_256})`, a depth-9 Zero-Knowledge Quad-GKR circuit for
    `e*G + r*Q - s*R = O` (complete Renes–Costello–Batina projective formulas, canonical `< p_256`
@@ -91,7 +91,7 @@ domain tables and codeword are four times the rate-`1/64` ones.
 Fresh-process `ZkPasskeySystem::new` setup (circuit construction and wire deduplication, no
 embedded `Fp61` descriptor cache loading) runs in `324–393 ms`.
 
-Standalone `dsig-circle-p256` ECDSA (without `MacLink`) on the same 32-core EPYC host
+Standalone `dsig-sidecar` ECDSA (without `MacLink`) on the same 32-core EPYC host
 (`bench_circle_p256`, `DSIG_THREADS=32`, Peak RSS `124 MiB` across all four runs):
 - `Everyday80`: `69,843 B` (`68.2 KiB`), prove `123.3 ms` (`289.5 ms` 1-thread), verify `25.7 ms` (`21.4 ms` 1-thread).
 - `Standard128` (`QROM-128`): `130,929 B` (`127.9 KiB`), prove `193.9 ms` (`292.8 ms` 1-thread), verify `47.5 ms` (`43.8 ms` 1-thread).

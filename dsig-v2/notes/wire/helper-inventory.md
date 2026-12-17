@@ -100,7 +100,7 @@ hand in section 2.
 | `dsig-whir` | F | 12 / 82 | prime-field WHIR on the shared tree |
 | `dsig-piop` | F | 1 / 2 | `zk/unified.rs:16`, `:2225` (`dsig_whir::merkle::DIGEST_BYTES`) |
 | `dsig-vulkan` | F | 4 / 47 | GPU twin of `dsig_field::merkle` (`merkle.rs:17-19` `DIGEST_WORDS = 7`, stride 56), used by `dsig-whir/src/gpu.rs`; `dsig-slab/src/gpu.rs` uses only `dsig_vulkan::sumcheck`. Shaders `shaders/merkle_node.comp`, `merkle_leaf.comp` (not read) |
-| `dsig-circle-p256` | F, self-contained | 1 / 1 | own `VarMerkleTree { digest_bytes }` (`basefold.rs:356-441`), literals `digest_bytes: 32 / 50` (`:108`, `:121`, `:133`, `:192`), own node hash under `DOMAIN_IDEAL_ORACLE` (`:220-222`). Does not use `Digest`; `mac_link.rs:48` a 50-byte challenge seed |
+| `dsig-sidecar` | F, self-contained | 1 / 1 | own `VarMerkleTree { digest_bytes }` (`basefold.rs:356-441`), literals `digest_bytes: 32 / 50` (`:108`, `:121`, `:133`, `:192`), own node hash under `DOMAIN_IDEAL_ORACLE` (`:220-222`). Does not use `Digest`; `mac_link.rs:48` a 50-byte challenge seed |
 | `dsig-dark-coord` | F 1 / 24; A 9 / 71 | | F: `proof.rs` (WHIR, `:26-27`, `:604`, `:705`). A: statements by `hash_leaf` (`cce.rs:477`, `:613`, `:639`; `tape_loader.rs:385`, `:723`, `:868`; `dark_dispatch.rs:404`, `:569`; `dark_fba.rs:213`, `:280`; `circuit.rs:295`) |
 | `dsig-calltree` | A | 1 / 11 | receipt tree built with `MerkleTree` (`receipt.rs:107-123`) |
 | `dsig-certs` | A | 2 / 11 | `delta_spine.rs:32` (`Anchor = [u8; DIGEST_BYTES]`), `symbolic_bisim_zk.rs:40` |
@@ -362,7 +362,7 @@ others 6 / 9; Lean `Digest50` 31 files / 682 hits; `onion` 1 / 6.
 5. A WHIR (class F) root is stored as an application `Digest50` (`zkml_oracle.rs:131`, `:355-356`).
 6. There are two unrelated `Digest50` types in Rust: aliases of `Digest` and literal `[u8; 50]`
    (section 1.1). They agree only while `DIGEST_BYTES == 50`.
-7. Proof systems that would not notice a change of `DIGEST_BYTES`: `dsig-circle-p256`
+7. Proof systems that would not notice a change of `DIGEST_BYTES`: `dsig-sidecar`
    (`basefold.rs:108-133`), `panzk-voleith` (`ro.rs:9-10`), `qsag-agg`, the Solana verifier,
    all of `hfhss` (32-byte). `dsig-whir`, `dsig-piop`, `dsig-dark-coord`, `dsig-vulkan` would.
 8. The BinPcs plan search prices a sibling at 50 bytes (`dsig-binfield/src/pcs_plan.rs:94`), and

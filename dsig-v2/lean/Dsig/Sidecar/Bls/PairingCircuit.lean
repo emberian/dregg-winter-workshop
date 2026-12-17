@@ -374,7 +374,7 @@ end Sound
 
 /-! ## The artifact -/
 
-/-- The bytes the prover loads (`dsig-v2/crates/dsig-circle-p256/circuits/bls_pairing.qcir`). -/
+/-- The bytes the prover loads (`dsig-v2/crates/dsig-sidecar/circuits/bls_pairing.qcir`). -/
 def artifact : ByteArray := encode circuit
 
 #guard circuit.layers.map (fun l => (l.wires.length, l.checks.length)) == [(1, 12562)]

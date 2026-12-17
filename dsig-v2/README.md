@@ -14,7 +14,7 @@ Shipped proof systems expose two first-class security tiers: **`Everyday80`** (`
 
 ## Constructions
 
-### Native `Circle-P256` Coprocessor (`dsig-circle-p256`, `lean/Dsig/Crypto/CircleP256.lean`)
+### Native `Circle-P256` Coprocessor (`dsig-sidecar`, `lean/Dsig/Crypto/CircleP256.lean`)
 Exploits `p_256 + 1 = 2^96 * (2^160 - 2^128 + 2^96 + 1)` (`v_2(p_256 + 1) = 96`) to run native Circle-BaseFold directly over `C(F_{p_256})`: CIOS Montgomery `F_{p_256}` and Karatsuba `F_{p_256^2}` arithmetic, twin-coset DIF Circle-FFT with lockstep fiber folding, depth-9 zero-knowledge Quad-GKR for FIPS 186-5 P-256 ECDSA (`e·G + r·Q - s·R = O`, complete projective formulas and `< p`/`< n` range trees), multiplicative sign-encoded 3-rep `GF(2^128)` `MacLink` (no Phase-2 commitment), and 1-round Interleaved Hiding Circle-BaseFold (`Everyday80` default: `69,843 B` standalone / `80,749 B` passkey-linked; `Standard128` QROM-128: `130,929 B` standalone / `169,905 B` linked).
 
 ### Unified `GF(2^64)` Binary Spine & Coprocessors (`dsig-binfield`, `dsig-spine`)
@@ -56,7 +56,7 @@ Lean 4 proofs in [`lean/Dsig/`](lean/Dsig/), [`lean-real/`](lean-real/), and [`l
 
 ```sh
 # 1. Measure native Circle-P256 standalone & linked ECDSA proofs (Everyday80 + Standard128)
-cargo test --profile test -p dsig-circle-p256 --test measure -- measure_circle_p256 --ignored --nocapture
+cargo test --profile test -p dsig-sidecar --test measure -- measure_circle_p256 --ignored --nocapture
 
 # 2. Run the 3-custodian dark batch auction benchmark (Ext5 MAC + sacrifice, Farkas certificate)
 cargo run --release -p dsig-dark-coord --example bench_dark_fba_ext5
@@ -71,7 +71,7 @@ Additional entry points: `cargo check --no-default-features -p dsig-field -p dsi
 
 | Crates / Paths | Role |
 | --- | --- |
-| `dsig-field`, `dsig-binfield`, `dsig-circle-p256` | `#![no_std]` `Fp61`/`Ext5`/TurboSHAKE256/dCBOR, `GF(2^64)`/`GF(2^320)` Frigo–shelat `ZK-Ligero`, native `Circle-P256` BaseFold/Quad-GKR |
+| `dsig-field`, `dsig-binfield`, `dsig-sidecar` | `#![no_std]` `Fp61`/`Ext5`/TurboSHAKE256/dCBOR, `GF(2^64)`/`GF(2^320)` Frigo–shelat `ZK-Ligero`, native `Circle-P256` BaseFold/Quad-GKR |
 | `dsig-whir`, `dsig-piop`, `dsig-spine` | `Everyday80`/`Standard128` WHIR, Lean descriptor interpreter, shared bit-table spine (`word_ops`, `intmul`, `shout`, `circuit`, `wiring`) |
 | `dsig-keccak-gkr`, `dsig-twist`, `dsig-ring-switch` | Batched `Keccak-p[1600]` GKR over `GF(2^320)`, `Twist` R/W memory, `BitZ` ring-switching |
 | `dsig-lattice-pcs`, `dsig-compress`, `dsig-vulkan` | `#![no_std]` `Ring71`/`TTRP-PikkuFold`, `Radix8-Ajtai-Dot4`, OuterLab wrapping, Vulkan SPIR-V WMMA/packed/WHIR kernels |

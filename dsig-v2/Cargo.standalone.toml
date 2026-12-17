@@ -22,7 +22,7 @@ members = [
     "crates/dsig-compress",
     "crates/dsig-sheetpan",
     "crates/dsig-catena",
-    "crates/dsig-circle-p256",
+    "crates/dsig-sidecar",
 ]
 
 [workspace.package]

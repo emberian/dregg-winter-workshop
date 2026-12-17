@@ -1,7 +1,7 @@
 /-!
 # `Dsig.Sidecar.Succinct` — the sidecar verifier's work, independent of the batch size
 
-The sidecar prover (`dsig-v2/crates/dsig-circle-p256`) proves `n` copies of one circuit
+The sidecar prover (`dsig-v2/crates/dsig-sidecar`) proves `n` copies of one circuit
 (`Dsig.Sidecar.QuadCircuit.stack`: copy `c`'s index `w` at a height with blocks of `2^a` sits at
 `w + 2^a c`) with one layered GKR and one BaseFold opening of a linear claim. Two verifier
 computations would grow with `n` if done on whole tables; this module proves the closed forms the

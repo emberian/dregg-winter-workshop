@@ -3,7 +3,7 @@
 //! `lean/Dsig/Crypto/EcfftSchedules.lean` (the multi-round batch schedules), so the Rust parameters
 //! are the inputs of the Lean `[BCIKS20]` / `[CDHZ25]` soundness theorems.
 
-use dsig_circle_p256::{CircleBaseFoldParams, CircleP256Profile, ecdsa::linked_log_deg};
+use dsig_sidecar::{CircleBaseFoldParams, CircleP256Profile, ecdsa::linked_log_deg};
 
 const LEAN_SRC: &str = include_str!("../../../lean/Dsig/Crypto/CircleP256.lean");
 const LEAN_ECFFT_SRC: &str = include_str!("../../../lean/Dsig/Crypto/EcfftSchedules.lean");

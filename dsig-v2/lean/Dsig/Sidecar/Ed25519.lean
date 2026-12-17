@@ -592,7 +592,7 @@ theorem pubBits_bits (h : circuit.Holds input) : Bits input circuit.pubBits := b
 which the prover loads as one copy): on every input on which the batch holds and every copy's
 slot `0` is one, each copy's block satisfies `Core`. `h` is discharged by a sidecar proof of the
 batch, `hones` by the sidecar's linear claim pinning slot `0` of every input block to `1`
-(`dsig-circle-p256/src/sidecar.rs`), each up to that proof system's soundness error. -/
+(`dsig-sidecar/src/sidecar.rs`), each up to that proof system's soundness error. -/
 theorem ed25519Sidecar_batch_sound (n : Nat) (hn : 0 < n) (h : (stack n circuit circuit.lgStride).Holds input)
     (hones : ∀ i, i < n → input (stackIdx (circuit.lgStride 0) i 0) = 1) :
     ∀ i, i < n → Core (bitsVal (sblock circuit circuit.lgStride i input) aSlots)
@@ -606,7 +606,7 @@ end Main
 
 /-! ## The artifact -/
 
-/-- The bytes the prover loads (`dsig-v2/crates/dsig-circle-p256/circuits/ed25519.qcir`). -/
+/-- The bytes the prover loads (`dsig-v2/crates/dsig-sidecar/circuits/ed25519.qcir`). -/
 def artifact : ByteArray := encode circuit
 
 #guard circuit.layers.length == 8

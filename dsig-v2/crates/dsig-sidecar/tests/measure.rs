@@ -20,10 +20,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
-use dsig_circle_p256::ecfft::{Found, ecfft_domain, try_lambda};
-use dsig_circle_p256::field::{MontFp, MontParams};
-use dsig_circle_p256::fields::{P25519, PBls381, PSecp256k1};
-use dsig_circle_p256::{CircleEcdsaLinked, CircleP256Profile, prove_ecdsa_with_profile, verify_ecdsa_with_profile};
+use dsig_sidecar::ecfft::{Found, ecfft_domain, try_lambda};
+use dsig_sidecar::field::{MontFp, MontParams};
+use dsig_sidecar::fields::{P25519, PBls381, PSecp256k1};
+use dsig_sidecar::{CircleEcdsaLinked, CircleP256Profile, prove_ecdsa_with_profile, verify_ecdsa_with_profile};
 use dsig_field::keccak::keccak256;
 use dsig_field::rng::XofRng;
 
@@ -118,9 +118,9 @@ fn measure_circle_p256() {
 
 /// One batch of `n` copies (the real witnesses repeated) at `profile`: setup, prove, verify, the
 /// verifier's multiplications and permutations (with `--features op-count`), proof bytes.
-fn run_batch<B: dsig_circle_p256::PrimeField, S: dsig_circle_p256::Scalar<Base = B>>(
+fn run_batch<B: dsig_sidecar::PrimeField, S: dsig_sidecar::Scalar<Base = B>>(
     label: &str,
-    new: impl Fn(usize, CircleP256Profile) -> dsig_circle_p256::sidecar::Sidecar<B>,
+    new: impl Fn(usize, CircleP256Profile) -> dsig_sidecar::sidecar::Sidecar<B>,
     real: &[Vec<B>],
     n: usize,
     profile: CircleP256Profile,
@@ -136,13 +136,13 @@ fn run_batch<B: dsig_circle_p256::PrimeField, S: dsig_circle_p256::Scalar<Base =
     let t1 = Instant::now();
     let (pubs, proof) = sc.prove::<S>(&copies, &mut rng).unwrap();
     let prove = t1.elapsed().as_secs_f64() * 1e3;
-    let _ = dsig_circle_p256::op_count::take();
+    let _ = dsig_sidecar::op_count::take();
     let t2 = Instant::now();
     sc.verify(&pubs, &proof).unwrap();
     let verify = t2.elapsed().as_secs_f64() * 1e3;
     // Base-field multiplications and Keccak-p permutations of the verifier (zero unless built
     // with `--features op-count`).
-    let (muls, perms) = dsig_circle_p256::op_count::take();
+    let (muls, perms) = dsig_sidecar::op_count::take();
     let bytes = proof.byte_len(&sc.params);
     println!(
         "{label} sidecar {:12} n={n:5}: log_deg {:2} | setup {setup:9.1} ms | prove {prove:9.1} ms ({:7.2} ms/sig) | verify {verify:8.1} ms ({muls} mul, {perms} perm) | {bytes:9} B ({:7.1} B/sig)",
@@ -163,8 +163,8 @@ fn batch_sizes(var: &str) -> Vec<usize> {
 #[test]
 #[ignore = "measurement"]
 fn measure_ed25519_batch() {
-    use dsig_circle_p256::ed25519::{batch, parse_witnesses};
-    use dsig_circle_p256::fields::{Fp25519, Fp25519Ext2};
+    use dsig_sidecar::ed25519::{batch, parse_witnesses};
+    use dsig_sidecar::fields::{Fp25519, Fp25519Ext2};
 
     let real = parse_witnesses(include_bytes!("../circuits/ed25519_vectors.wit")).unwrap();
     for n in batch_sizes("ED25519_N") {
@@ -176,8 +176,8 @@ fn measure_ed25519_batch() {
 #[test]
 #[ignore = "measurement"]
 fn measure_secp256k1_batch() {
-    use dsig_circle_p256::fields::{FpSecp256k1, FpSecp256k1Ext2};
-    use dsig_circle_p256::secp256k1::{batch, parse_witnesses};
+    use dsig_sidecar::fields::{FpSecp256k1, FpSecp256k1Ext2};
+    use dsig_sidecar::secp256k1::{batch, parse_witnesses};
 
     let real = parse_witnesses(include_bytes!("../circuits/secp256k1_eip155.wit")).unwrap();
     for n in batch_sizes("SECP256K1_N") {
@@ -200,7 +200,7 @@ fn peak_rss() -> String {
         .unwrap_or_else(|| "n/a".into())
 }
 
-/// BLS12-381 aggregate verification (`dsig_circle_p256::bls12381`): the key batch at each `n` in
+/// BLS12-381 aggregate verification (`dsig_sidecar::bls12381`): the key batch at each `n` in
 /// `BLS_N` (default `512,1000`; 512 reads `circuits/bls_keys_sepolia.wit`, the Sepolia committee
 /// with its participation bits, 1000 reads `circuits/bls_keys_1000.wit`, both written by
 /// `lake exe sidecar-emit` and not committed), chained to the last copy's sum; the pairing proof
@@ -209,14 +209,14 @@ fn peak_rss() -> String {
 #[test]
 #[ignore = "measurement"]
 fn measure_bls12381_aggregate() {
-    use dsig_circle_p256::bls12381::{BlsAggregate, CHAIN_OUTS, key_batch, pairing, parse_witnesses};
-    use dsig_circle_p256::fields::{FpBls381, FpBls381Ext2};
-    use dsig_circle_p256::sidecar::Sidecar;
+    use dsig_sidecar::bls12381::{BlsAggregate, CHAIN_OUTS, key_batch, pairing, parse_witnesses};
+    use dsig_sidecar::fields::{FpBls381, FpBls381Ext2};
+    use dsig_sidecar::sidecar::Sidecar;
 
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("circuits");
     let pairing_wit = include_bytes!("../circuits/bls_pairing_sepolia.wit");
 
-    fn timed<B: dsig_circle_p256::PrimeField, S: dsig_circle_p256::Scalar<Base = B>>(
+    fn timed<B: dsig_sidecar::PrimeField, S: dsig_sidecar::Scalar<Base = B>>(
         label: &str,
         sc: &Sidecar<B>,
         copies: &[Vec<B>],
@@ -239,7 +239,7 @@ fn measure_bls12381_aggregate() {
         );
     }
 
-    fn run<S: dsig_circle_p256::Scalar<Base = FpBls381>>(
+    fn run<S: dsig_sidecar::Scalar<Base = FpBls381>>(
         profile: CircleP256Profile,
         dir: &std::path::Path,
         pairing_wit: &[u8],
