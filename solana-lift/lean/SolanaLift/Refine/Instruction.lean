@@ -13,10 +13,8 @@ that path for a program held in a BPFLoader2 account whose bytes a
   program on the transaction with its return data cleared;
 * `executeTopLevel_of_dispatch`: a top-level instruction whose dispatch
   succeeds, keeps the stack and the lamports of its accounts, succeeds with
-  the stack popped. Program-independent;
-* `transfer_executeTopLevel`: a step of the Transfer circuit is
-  `Svm.executeTopLevel` of the instruction, and the leaf's published effect
-  is the change it makes to the account table.
+  the stack popped. Program-independent; `dataLeaf_executeTopLevel` is the
+  certified-program leaf on it.
 -/
 
 namespace SolanaLift.Refine
@@ -130,7 +128,7 @@ theorem executeTopLevel_of_dispatch (env : Svm.ExecEnv) (t : Svm.TxnCtx) (instr 
     simp [Svm.TxnCtx.pop, hst, pushed, hlam]
   rw [pop]
 
-/-! ## The Transfer instruction at the top level -/
+/-! ## The top level -/
 
 /-- What a top-level instruction finds: an empty instruction stack, room in
     the trace, and no instructions sysvar among the transaction's keys (so
@@ -142,26 +140,6 @@ structure TopLevel (t : Svm.TxnCtx) : Prop where
   stack : t.stack = []
   trace : t.trace.size < Svm.maxInstructionTraceLength
   noSysvar : t.keys.findIdx? (· = Svm.Pubkey.sysvarInstructions) = none
-
-/-- The transaction after the top-level Transfer: the two data fields
-    replaced, the instruction in the trace, the return data cleared. -/
-def afterTransfer (t : Svm.TxnCtx) (instr : Svm.InstrInfo) (index : Nat) (a₀ a₁ : Svm.Account)
-    (d₀ d₁ : ByteArray) : Svm.TxnCtx :=
-  { transferred t instr a₀ a₁ d₀ d₁ with
-    returnData := {}, trace := t.trace.push { instr, stackHeight := 1 }, currentIdx := index,
-    stack := [] }
-
-theorem setAccount_lamports {t : Svm.TxnCtx} {idx : Nat} {a v : Svm.Account}
-    (hacc : t.accounts[idx]? = some a) (hv : v.lamports = a.lamports) (j : Nat) :
-    ((t.setAccount idx v).accounts[j]?.map fun (x : Svm.Account) => x.lamports) =
-      t.accounts[j]?.map fun (x : Svm.Account) => x.lamports := by
-  rw [setAccount_get v hacc]
-  split
-  · rename_i h
-    subst h
-    rw [hacc]
-    simp [hv]
-  · rfl
 
 /-- A `TransferCall` depends on the transaction only through its accounts
     and keys. -/
@@ -177,58 +155,5 @@ theorem TransferCall.of_accounts {t t' : Svm.TxnCtx} {instr : Svm.InstrInfo}
     key₀ := by rw [hk]; exact call.key₀
     key₁ := by rw [hk]; exact call.key₁
     key₂ := by rw [hk]; exact call.key₂ }
-
-set_option maxHeartbeats 1000000 in
-/-- **A step of the Transfer circuit is `Svm.executeTopLevel` of the
-    instruction.** For a step `(s, x, t)` of the registered relation and an
-    owner `Transfer` whose accounts are the images of `s`, sent at the top
-    level to the certified SPL Token program held in a BPFLoader2 account:
-    the runtime records, pushes, dispatches, runs, reads back, pops and
-    balances the instruction, and returns result ok, the meter less the heap
-    cost and 76, and the account table with the source's and destination's
-    data replaced. The leaf's published effect is those two changes. -/
-theorem transfer_executeTopLevel {s x tt : List Word} (rel : Relation transferStep ports s x tt)
-    (env : Svm.ExecEnv) {elf : ByteArray} (rc : RuntimeCertificate env.features elf) (tc : Decompile.SplToken.Certificate elf)
-    {t : Svm.TxnCtx} {instr : Svm.InstrInfo} {pk k₀ k₁ k₂ : Svm.Pubkey} {a₀ a₁ a₂ : Svm.Account}
-    {n : UInt64} (prog : t.programKey? instr = some pk)
-    (call : TransferCall t instr k₀ k₁ k₂ a₀ a₁ a₂ (view s x) n)
-    (src : AccountWords k₀ a₀ (view s x) srcW) (dst : AccountWords k₁ a₁ (view s x) dstW)
-    (rules : TransferRules t instr pk a₂) (pa : ProgramAccount t instr elf) (top : TopLevel t)
-    (cu : Nat) (hcu : cu < 2 ^ 63) (heap : 32768 ≤ env.heapSize)
-    (heapMax : env.heapSize ≤ Svm.heapMax) (budget : Svm.heapCost env.heapSize + 76 ≤ cu)
-    (index : Nat) :
-    ∃ d₀ d₁,
-      Svm.executeTopLevel env t instr cu index =
-        ⟨afterTransfer t instr index a₀ a₁ d₀ d₁, cu - Svm.heapCost env.heapSize - 76, .ok ()⟩ ∧
-      effect s tt = ⟨[⟨keyOf k₀, some (ofSvm a₀), some (ofSvm { a₀ with data := d₀ })⟩,
-        ⟨keyOf k₁, some (ofSvm a₁), some (ofSvm { a₁ with data := d₁ })⟩]⟩ ∧
-      d₀.size = 165 ∧ d₁.size = 165 := by
-  have call' : TransferCall { pushed t instr index with returnData := {} } instr k₀ k₁ k₂ a₀ a₁ a₂
-      (view s x) n := TransferCall.of_accounts (t := t) rfl rfl call
-  have rules' : TransferRules { pushed t instr index with returnData := {} } instr pk a₂ :=
-    ⟨rules.writable₀, rules.writable₁, rules.program, rules.growth, rules.authLamports⟩
-  obtain ⟨d₀, d₁, run, eff, sz₀, sz₁⟩ := transfer_effect rel (Svm.executeInstrN 4 env) env rc tc
-    (t := { pushed t instr index with returnData := {} }) prog call' src dst rules' cu hcu heap
-    heapMax budget
-  have pa' : ProgramAccount (pushed t instr index) instr elf := ⟨pa.account⟩
-  have hd := dispatch_certified (Svm.executeInstrN 4 env) env rc
-    (t := pushed t instr index) prog (rules.program ▸ token_not_precompile) pa' cu
-  rw [run] at hd
-  refine ⟨d₀, d₁, ?_, eff, sz₀, sz₁⟩
-  have count := call.count
-  have ne₀₁ := fresh_ne instr.accounts 1 0 (by decide) (by omega) (call.fresh 1 (by decide))
-  have acc₁ : (Svm.TxnCtx.setAccount { pushed t instr index with returnData := {} }
-      (instr.accounts.getD 0 default).indexInTxn { a₀ with data := d₀ }).accounts[
-        (instr.accounts.getD 1 default).indexInTxn]? = some a₁ := by
-    rw [setAccount_get _ call'.acc₀, ite_eq_right ne₀₁]
-    exact call.acc₁
-  have key : (t.programKey? instr).isSome = true := by rw [prog]; rfl
-  rw [executeTopLevel_of_dispatch env t instr cu index top.stack key top.trace top.noSysvar hd rfl
-    (instrLamports_congr instr fun j => by
-      unfold transferred
-      rw [setAccount_lamports (v := { a₁ with data := d₁ }) acc₁ rfl,
-        setAccount_lamports (v := { a₀ with data := d₀ }) call'.acc₀ rfl]
-      rfl)]
-  rfl
 
 end SolanaLift.Refine

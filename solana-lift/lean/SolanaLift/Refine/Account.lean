@@ -103,12 +103,20 @@ theorem change_ofSvm {s x t : List Word} {o : Nat} (ho : o + 31 ≤ 62) {k : Svm
   obtain ⟨acc', -⟩ := (post.congr (inState t)).account
   simp only [change, acc, key, acc']
 
+/-- The change the commit makes for account `i` of a leaf whose program
+    changes only account data: the account before at its address, and after
+    with its record's data in the buffer the program left. -/
+def leafChange (acc : Nat → Svm.Account) (k : Nat → Svm.Pubkey) (B' : ByteArray) (i : Nat) : Change :=
+  ⟨keyOf (k i), some (ofSvm (acc i)),
+    some (ofSvm { acc i with data := recordData B' (recOff acc i) (acc i).data.size })⟩
+
+set_option maxHeartbeats 1000000 in
 /-- **The leaf's published effect is the runtime's change to the account
     table.** Under the hypotheses of `transfer_bpfExecute`: `Svm.bpfExecute`
-    returns the transaction with the data of the source and destination
-    replaced, and the `PanZk.Solana.Effect` the leaf publishes for the step is
-    the source's and the destination's (address, account before, account
-    after), read off that table. -/
+    returns the transaction's accounts written back, and the
+    `PanZk.Solana.Effect` the leaf publishes for the step is the source's and
+    the destination's (address, account before, account after) as the
+    write-back leaves them (`leafChange`). -/
 theorem transfer_effect {s x tt : List Word} (rel : Relation transferStep ports s x tt)
     (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : ByteArray}
     (rc : RuntimeCertificate env.features elf) (tc : Decompile.SplToken.Certificate elf)
@@ -120,16 +128,26 @@ theorem transfer_effect {s x tt : List Word} (rel : Relation transferStep ports 
     (rules : TransferRules t instr pk a₂) (cu : Nat) (hcu : cu < 2 ^ 63)
     (heap : 32768 ≤ env.heapSize) (heapMax : env.heapSize ≤ Svm.heapMax)
     (budget : Svm.heapCost env.heapSize + 76 ≤ cu) :
-    ∃ d₀ d₁,
+    ∃ B' : ByteArray,
       Svm.bpfExecute invoke env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false =
-        ⟨transferred t instr a₀ a₁ d₀ d₁, cu - Svm.heapCost env.heapSize - 76, .ok ()⟩ ∧
-      effect s tt = ⟨[⟨keyOf k₀, some (ofSvm a₀), some (ofSvm { a₀ with data := d₀ })⟩,
-        ⟨keyOf k₁, some (ofSvm a₁), some (ofSvm { a₁ with data := d₁ })⟩]⟩ ∧
-      d₀.size = 165 ∧ d₁.size = 165 := by
-  obtain ⟨d₀, d₁, run, post₀, post₁⟩ :=
+        ⟨writeBack t instr B' (transferAcc a₀ a₁ a₂) instr.accounts.size,
+          cu - Svm.heapCost env.heapSize - 76, .ok ()⟩ ∧
+      effect s tt = ⟨[leafChange (transferAcc a₀ a₁ a₂) (transferAcc k₀ k₁ k₂) B' 0,
+        leafChange (transferAcc a₀ a₁ a₂) (transferAcc k₀ k₁ k₂) B' 1]⟩ ∧
+      (∀ i, i < instr.accounts.size →
+        (recordData B' (recOff (transferAcc a₀ a₁ a₂) i) (transferAcc a₀ a₁ a₂ i).data.size).size =
+          (transferAcc a₀ a₁ a₂ i).data.size) ∧
+      recordData B' (recOff (transferAcc a₀ a₁ a₂) 2) a₂.data.size = a₂.data := by
+  obtain ⟨B', run, post₀, post₁, sizes, kept₂⟩ :=
     transfer_bpfExecute rel invoke env rc tc prog call src dst rules cu hcu heap heapMax budget
-  refine ⟨d₀, d₁, run, ?_, post₀.size, post₁.size⟩
-  unfold effect
-  rw [change_ofSvm (by decide) src post₀, change_ofSvm (by decide) dst post₁]
+  refine ⟨B', run, ?_, sizes, kept₂⟩
+  have off₁ : recOff (transferAcc a₀ a₁ a₂) 1 = 10512 := by
+    show 8 + (Trjitt.Decompile.Layout.aligned a₀.data.size + 10336) = 10512
+    rw [src.size]; rfl
+  unfold effect leafChange
+  rw [change_ofSvm (by decide) src post₀, change_ofSvm (by decide) dst post₁, off₁,
+    show recOff (transferAcc a₀ a₁ a₂) 0 = 8 from rfl]
+  simp only [transferAcc]
+  rw [src.size, dst.size]
 
 end SolanaLift.Refine

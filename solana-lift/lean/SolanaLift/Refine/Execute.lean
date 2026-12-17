@@ -159,18 +159,18 @@ theorem owner_of_relation {s x t : List Word} (rel : Relation transferStep ports
     rw [dst.owner i hi, ← programWord_token i hi, ← (relation_program rel i hi).2]
     rfl
 
-/-- The transaction after the transfer: the data of the source and of the
-    destination replaced. -/
-def transferred (t : Svm.TxnCtx) (instr : Svm.InstrInfo) (a₀ a₁ : Svm.Account) (d₀ d₁ : ByteArray) :
-    Svm.TxnCtx :=
-  (t.setAccount (instr.accounts.getD 0 default).indexInTxn { a₀ with data := d₀ }).setAccount
-    (instr.accounts.getD 1 default).indexInTxn { a₁ with data := d₁ }
+/-- The Transfer leaf's three accounts by position: source, destination,
+    authority. -/
+def transferAcc {α : Type} (a₀ a₁ a₂ : α) : Nat → α
+  | 0 => a₀
+  | 1 => a₁
+  | _ => a₂
 
 set_option maxHeartbeats 1000000 in
 /-- **The read-back of the Transfer buffer.** From the buffer the program
     left (the serialized input with the two balance words stored), the
-    runtime writes the data of the source and the destination back and
-    changes nothing else. -/
+    runtime writes each account's record data back (`writeBack`); the
+    authority's record keeps its data. -/
 theorem transfer_deserialize (cfg : Svm.SerializeCfg) (hc : cfg.vasAdjust = false) {t : Svm.TxnCtx}
     {instr : Svm.InstrInfo} {pk k₀ k₁ k₂ : Svm.Pubkey} {a₀ a₁ a₂ : Svm.Account} {w : Nat → Word}
     {n : UInt64} (prog : t.programKey? instr = some pk)
@@ -182,10 +182,12 @@ theorem transfer_deserialize (cfg : Svm.SerializeCfg) (hc : cfg.vasAdjust = fals
     (R₂ : RecordAt b 21016 (instr.accounts.getD 2 default).isSigner k₂ a₂) (y z : UInt64) :
     Svm.deserializeParameters cfg t instr false #[165, 165, a₂.data.size]
         (write64 (write64 b 160 y) 10664 z) =
-      (.ok (), transferred t instr a₀ a₁ (recordData (write64 (write64 b 160 y) 10664 z) 8 165)
-        (recordData (write64 (write64 b 160 y) 10664 z) 10512 165)) := by
+      (.ok (), writeBack t instr (write64 (write64 b 160 y) 10664 z) (transferAcc a₀ a₁ a₂)
+        instr.accounts.size) ∧
+      recordData (write64 (write64 b 160 y) 10664 z) (recOff (transferAcc a₀ a₁ a₂) 2) a₂.data.size =
+        a₂.data := by
   have count := call.count
-  let a : Nat → Svm.Account := fun i => match i with | 0 => a₀ | 1 => a₁ | _ => a₂
+  let a : Nat → Svm.Account := transferAcc a₀ a₁ a₂
   have off₁ : recOff a 1 = 10512 := by
     show 8 + (Layout.aligned a₀.data.size + 10336) = 10512
     rw [src.size]; rfl
@@ -241,20 +243,7 @@ theorem transfer_deserialize (cfg : Svm.SerializeCfg) (hc : cfg.vasAdjust = fals
       · exact .inl ⟨rules.writable₀, owner₀⟩
       · exact .inl ⟨rules.writable₁, owner₁⟩
       · exact .inr (by rw [off₂]; exact data₂))
-  rw [hres, count]
-  have acc₂ : (writeBack t instr (write64 (write64 b 160 y) 10664 z) a 2).accounts[idxOf instr 2]? =
-      some a₂ :=
-    writeBack_get hacc (fresh_distinct fresh) 2 2 (Nat.le_refl 2) (by omega)
-  have eta : ({ a₂ with data := a₂.data } : Svm.Account) = a₂ := rfl
-  show (Prod.mk (Except.ok ()) (Svm.TxnCtx.setAccount
-    (writeBack t instr (write64 (write64 b 160 y) 10664 z) a 2) (idxOf instr 2)
-    { a₂ with data := recordData (write64 (write64 b 160 y) 10664 z) (recOff a 2) a₂.data.size })) = _
-  rw [off₂, data₂, eta, setAccount_self acc₂]
-  show (Prod.mk (Except.ok ()) (Svm.TxnCtx.setAccount (Svm.TxnCtx.setAccount t (idxOf instr 0)
-    { a₀ with data := recordData (write64 (write64 b 160 y) 10664 z) 8 a₀.data.size }) (idxOf instr 1)
-    { a₁ with data := recordData (write64 (write64 b 160 y) 10664 z) (recOff a 1) a₁.data.size })) = _
-  rw [off₁, src.size, dst.size]
-  rfl
+  exact ⟨hres, by rw [off₂]; exact data₂⟩
 
 /-- The image after two word stores, at `i` and `j`, of an account whose
     record's header and padding the stores do not touch. -/
@@ -355,7 +344,10 @@ theorem bpfExecute_of_run (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : Byte
 /-! ## The instruction -/
 
 set_option maxHeartbeats 1000000 in
-/-- **A step of the Transfer circuit is `Svm.bpfExecute` of the instruction.** -/
+/-- **A step of the Transfer circuit is `Svm.bpfExecute` of the instruction.**
+    It returns the transaction's accounts written back from a buffer whose
+    source and destination records hold the images of `tt`; each record's
+    data keeps its account's size, and the authority's keeps its data. -/
 theorem transfer_bpfExecute {s x tt : List Word} (rel : Relation transferStep ports s x tt)
     (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : ByteArray}
     (rc : RuntimeCertificate env.features elf) (tc : Decompile.SplToken.Certificate elf)
@@ -367,11 +359,16 @@ theorem transfer_bpfExecute {s x tt : List Word} (rel : Relation transferStep po
     (rules : TransferRules t instr pk a₂) (cu : Nat) (hcu : cu < 2 ^ 63)
     (heap : 32768 ≤ env.heapSize) (heapMax : env.heapSize ≤ Svm.heapMax)
     (budget : Svm.heapCost env.heapSize + 76 ≤ cu) :
-    ∃ d₀ d₁,
+    ∃ B' : ByteArray,
       Svm.bpfExecute invoke env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false =
-        ⟨transferred t instr a₀ a₁ d₀ d₁, cu - Svm.heapCost env.heapSize - 76, .ok ()⟩ ∧
-      AccountWords k₀ { a₀ with data := d₀ } (view tt x) srcW ∧
-      AccountWords k₁ { a₁ with data := d₁ } (view tt x) dstW := by
+        ⟨writeBack t instr B' (transferAcc a₀ a₁ a₂) instr.accounts.size,
+          cu - Svm.heapCost env.heapSize - 76, .ok ()⟩ ∧
+      AccountWords k₀ { a₀ with data := recordData B' 8 165 } (view tt x) srcW ∧
+      AccountWords k₁ { a₁ with data := recordData B' 10512 165 } (view tt x) dstW ∧
+      (∀ i, i < instr.accounts.size →
+        (recordData B' (recOff (transferAcc a₀ a₁ a₂) i) (transferAcc a₀ a₁ a₂ i).data.size).size =
+          (transferAcc a₀ a₁ a₂ i).data.size) ∧
+      recordData B' (recOff (transferAcc a₀ a₁ a₂) 2) a₂.data.size = a₂.data := by
   have hvas : (Svm.SerializeCfg.ofFeatures env.features).vasAdjust = false := rc.progRel.vas
   obtain ⟨sr, ok, input, regions, layout, small, addr, pre, R₀, R₁, R₂⟩ :=
     transfer_input (Svm.SerializeCfg.ofFeatures env.features) hvas prog call src dst
@@ -396,8 +393,8 @@ theorem transfer_bpfExecute {s x tt : List Word} (rel : Relation transferStep po
     exact ⟨out, _, run, r0, left, stores⟩
   -- The read-back, from what the run leaves.
   obtain ⟨owner₀, owner₁⟩ := owner_of_relation rel src dst
-  have des := transfer_deserialize (Svm.SerializeCfg.ofFeatures env.features) hvas prog call src dst
-    rules (owner₀.trans rules.program.symm) (owner₁.trans rules.program.symm) R₀ R₁ R₂
+  obtain ⟨des, kept₂⟩ := transfer_deserialize (Svm.SerializeCfg.ofFeatures env.features) hvas prog call
+    src dst rules (owner₀.trans rules.program.symm) (owner₁.trans rules.program.symm) R₀ R₁ R₂
     (U (view tt x 9)) (U (view tt x 40))
   rw [← pre] at des
   obtain ⟨out₀, -, -, -, stores, post, -⟩ :=
@@ -406,11 +403,32 @@ theorem transfer_bpfExecute {s x tt : List Word} (rel : Relation transferStep po
   have post' : SolanaLift.Transfer.Serialized n
       (write64 (write64 sr.buffer 160 (U (view tt x 9))) 10664 (U (view tt x 40))) (view tt x) srcW
       dstW := stores ▸ post
-  refine ⟨_, _, bpfExecute_of_run invoke env rc ok input regions small cu 76 hcu heap heapMax budget
-      (by rw [write64_size, write64_size]) run des,
+  have count := call.count
+  have size' : (write64 (write64 sr.buffer 160 (U (view tt x 9))) 10664 (U (view tt x 40))).size =
+      sr.buffer.size := by rw [write64_size, write64_size]
+  refine ⟨_, bpfExecute_of_run invoke env rc ok input regions small cu 76 hcu heap heapMax budget
+      size' run des,
     AccountWords.after R₀ _ _ post'.src (by rw [src.lamports]; exact (view s x srcW).isLt) src.size
       (by omega) (by omega) (by omega) (by omega),
     AccountWords.after R₁ _ _ post'.dst (by rw [dst.lamports]; exact (view s x dstW).isLt) dst.size
-      (by omega) (by omega) (by omega) (by omega)⟩
+      (by omega) (by omega) (by omega) (by omega), fun i hi => ?_, kept₂⟩
+  have fits : ∀ j, j < 3 → recOff (transferAcc a₀ a₁ a₂) j + 88 + (transferAcc a₀ a₁ a₂ j).data.size ≤
+      sr.buffer.size := by
+    intro j hj
+    have off₁ : recOff (transferAcc a₀ a₁ a₂) 1 = 10512 := by
+      show 8 + (Layout.aligned a₀.data.size + 10336) = 10512
+      rw [src.size]; rfl
+    have off₂ : recOff (transferAcc a₀ a₁ a₂) 2 = 21016 := by
+      show 8 + (Layout.aligned a₀.data.size + 10336) + (Layout.aligned a₁.data.size + 10336) = 21016
+      rw [src.size, dst.size]; rfl
+    rcases (by omega : j = 0 ∨ j = 1 ∨ j = 2) with rfl | rfl | rfl
+    · have := R₀.fits; show 8 + 88 + a₀.data.size ≤ _; omega
+    · have := R₁.fits; rw [off₁]; show 10512 + 88 + a₁.data.size ≤ _; omega
+    · have := R₂.fits; rw [off₂]; show 21016 + 88 + a₂.data.size ≤ _; omega
+  have f := fits i (by omega)
+  unfold recordData
+  rw [ByteArray.size_extract, size',
+    show recOff (transferAcc a₀ a₁ a₂) i + Svm.AlignedRecord.dataOff = recOff (transferAcc a₀ a₁ a₂) i + 88 from rfl]
+  omega
 
 end SolanaLift.Refine
