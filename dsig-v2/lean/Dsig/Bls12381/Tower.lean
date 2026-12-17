@@ -210,6 +210,8 @@ theorem ι_pow (a : K) : ∀ n : Nat, (ι (a ^ n) : Quad K β) = ι a ^ n
   | 0 => by rw [Semiring.pow_zero, Semiring.pow_zero]; rfl
   | n + 1 => by rw [Semiring.pow_succ, Semiring.pow_succ, ι_mul, ι_pow a n]
 
+theorem ι_mul_c0 (a : K) (y : Quad K β) : (ι a * y).c0 = a * y.c0 := by simp; grind
+
 theorem gen_sq : (gen : Quad K β) * gen = ι β := by ext <;> simp <;> grind
 
 theorem eq_decomp (x : Quad K β) : x = ι x.c0 + ι x.c1 * gen := by ext <;> simp <;> grind
@@ -221,6 +223,8 @@ def conj (x : Quad K β) : Quad K β := ⟨x.c0, -x.c1⟩
 
 @[simp] theorem conj_c0 (x : Quad K β) : (conj x).c0 = x.c0 := rfl
 @[simp] theorem conj_c1 (x : Quad K β) : (conj x).c1 = -x.c1 := rfl
+
+theorem conj_eq (x : Quad K β) : conj x = ι x.c0 - ι x.c1 * gen := by ext <;> simp <;> grind
 
 theorem mul_conj (x : Quad K β) : x * conj x = ι (x.c0 * x.c0 - β * (x.c1 * x.c1)) := by
   ext <;> simp <;> grind
