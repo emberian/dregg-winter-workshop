@@ -4,11 +4,17 @@
 //! `--rpc-url`, the court watcher, a CLI client) lands on the same VM the test drives directly,
 //! so a production entry point that reads the chain over HTTP sees the real program state.
 //!
-//! Served methods are the ones `chain::RpcChainClient` calls: `getSlot`, `getAccountInfo`,
-//! `getBalance`, `getProgramAccounts` (with `memcmp` filters), `getLatestBlockhash`,
-//! `getGenesisHash`, `getMinimumBalanceForRentExemption`, `sendTransaction`,
+//! Served methods are the ones `chain::RpcChainClient` and the journaled Pool5 driver
+//! (`chain::payword`) call: `getSlot`, `getAccountInfo`, `getMultipleAccounts` (with
+//! `dataSlice` and `minContextSlot`), `getBalance`, `getProgramAccounts` (with `memcmp`
+//! filters), `getLatestBlockhash`, `isBlockhashValid`, `getBlockHeight`, `getGenesisHash`,
+//! `getMinimumBalanceForRentExemption`, `sendTransaction` (legacy, `v0` and `v1`),
 //! `getSignatureStatuses`, `getTransaction` and `requestAirdrop`. Any other method is a JSON-RPC
 //! error, so a new call the node starts making shows up as a test failure, not a silent default.
+//!
+//! The VM accepts only its latest blockhash. Each `getLatestBlockhash` answers a fresh one, so a
+//! client that signs again after reading a new hash gets a new signature, and a client may send
+//! several transactions under the hash it last read.
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -21,7 +27,10 @@ use dreggference_node::chain::{ChainClient, LiteSvmChainClient};
 use serde_json::{json, Value};
 use solana_address::Address;
 use solana_signature::Signature;
-use solana_transaction::Transaction;
+use solana_transaction::versioned::VersionedTransaction;
+
+/// The genesis hash the bridge reports for its cluster.
+pub const GENESIS: [u8; 32] = [0x11; 32];
 
 /// The VM and the accounts written through the bridge (`getProgramAccounts` scans these as well
 /// as the ones `LiteSvmChainClient` indexed itself).
@@ -146,14 +155,48 @@ fn dispatch(ledger: &mut Ledger, method: &str, params: &Value) -> RpcResult {
     let ctx = json!({"slot": slot});
     match method {
         "getSlot" => Ok(json!(slot)),
-        "getGenesisHash" => Ok(json!(Address::new_from_array([0x11; 32]).to_string())),
-        "getLatestBlockhash" => Ok(json!({
-            "context": ctx,
-            "value": {
-                "blockhash": ledger.chain.svm.latest_blockhash().to_string(),
-                "lastValidBlockHeight": slot + 150,
+        "getGenesisHash" => Ok(json!(Address::new_from_array(GENESIS).to_string())),
+        "getLatestBlockhash" => {
+            ledger.chain.svm.expire_blockhash();
+            Ok(json!({
+                "context": ctx,
+                "value": {
+                    "blockhash": ledger.chain.svm.latest_blockhash().to_string(),
+                    "lastValidBlockHeight": slot + 150,
+                }
+            }))
+        }
+        "isBlockhashValid" => {
+            let valid = params[0].as_str() == Some(ledger.chain.svm.latest_blockhash().to_string().as_str());
+            Ok(json!({"context": ctx, "value": valid}))
+        }
+        "getBlockHeight" => Ok(json!(slot)),
+        "getMultipleAccounts" => {
+            if params[1]["minContextSlot"].as_u64().is_some_and(|min| min > slot) {
+                return Err((-32016, "Minimum context slot has not been reached".to_string()));
             }
-        })),
+            let slice = &params[1]["dataSlice"];
+            let (offset, length) = (slice["offset"].as_u64(), slice["length"].as_u64());
+            let mut value = Vec::new();
+            for (i, _) in params[0].as_array().cloned().unwrap_or_default().iter().enumerate() {
+                let address = address_param(&params[0], i)?;
+                let account = ledger.chain.get_account_info(&address).map_err(|e| (-32603, e.to_string()))?;
+                value.push(match account {
+                    None => Value::Null,
+                    Some(a) => {
+                        let data = match (offset, length) {
+                            (Some(o), Some(l)) => {
+                                let start = (o as usize).min(a.data.len());
+                                &a.data[start..(start + l as usize).min(a.data.len())]
+                            }
+                            _ => &a.data[..],
+                        };
+                        account_json(&a.owner, a.lamports, a.executable, data)
+                    }
+                });
+            }
+            Ok(json!({"context": ctx, "value": value}))
+        }
         "getMinimumBalanceForRentExemption" => {
             let space = params[0].as_u64().ok_or((-32602, "space".to_string()))?;
             Ok(json!(ledger.chain.svm.minimum_balance_for_rent_exemption(space as usize)))
@@ -209,10 +252,10 @@ fn dispatch(ledger: &mut Ledger, method: &str, params: &Value) -> RpcResult {
             let wire = BASE64
                 .decode(params[0].as_str().unwrap_or_default())
                 .map_err(|e| (-32602, e.to_string()))?;
-            let tx: Transaction = bincode::deserialize(&wire).map_err(|e| (-32602, e.to_string()))?;
+            let tx: VersionedTransaction = bincode::deserialize(&wire).map_err(|e| (-32602, e.to_string()))?;
             let writable: Vec<Address> = tx
                 .message
-                .account_keys
+                .static_account_keys()
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| {
@@ -224,8 +267,6 @@ fn dispatch(ledger: &mut Ledger, method: &str, params: &Value) -> RpcResult {
             match ledger.chain.svm.send_transaction(tx) {
                 Ok(meta) => {
                     ledger.touched.extend(writable);
-                    // The next transaction with identical content must get a fresh signature.
-                    ledger.chain.svm.expire_blockhash();
                     Ok(json!(meta.signature.to_string()))
                 }
                 Err(e) => Err((

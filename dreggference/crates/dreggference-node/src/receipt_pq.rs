@@ -96,6 +96,12 @@ impl ReceiptPqKey {
         )
     }
 
+    /// Approve a `DRGPOOL5` ledger effect (a retained ticket or its release) in `deployment`:
+    /// `"DRGCHN/LEDGR/v2" || program || genesis || digest`.
+    pub fn attest_ledger_in(&self, deployment: &DeploymentDomain, digest: &[u8; 32]) -> PqAttestation {
+        self.attest_kind_in(MldsaJobKind::Ledger, deployment, digest)
+    }
+
     fn attest_kind(&self, kind: MldsaJobKind, digest: &[u8; 32]) -> PqAttestation {
         let sig = ml_dsa_sign_deterministic(&self.sk, &kind.attest_message(digest), kind.ctx())
             .expect("short ML-DSA-44 context");

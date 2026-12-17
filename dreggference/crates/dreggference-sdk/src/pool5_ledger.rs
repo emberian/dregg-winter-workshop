@@ -185,3 +185,39 @@ pub fn outstanding_tickets(data: Option<&[u8]>) -> Option<u32> {
 pub fn retain_nullifier_pda(program_id: &Address, pool_id: &[u8; 32], channel: &[u8; 32]) -> Address {
     pool5_nullifier_pda(program_id, pool_id, channel).0
 }
+
+/// The digest a pool pins for the depth-12 spend key as `OP_FREEZE_VK` binds it: the key is
+/// larger than one hash syscall, so the Solana digest differs from the host transcript's.
+pub fn spend_sbf_key_digest() -> [u8; 32] {
+    use dsig_solana_wire::keccak::{sbf_vk_digest, HostKeccak256};
+    static PIN: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    *PIN.get_or_init(|| sbf_vk_digest(&HostKeccak256, &dreggference_wire::pool5::pool5_spend_d12_vk().0))
+}
+
+/// Prove a depth-12 `2-in / 3-out` spend for the Solana verifier (the transcript binds
+/// [`spend_sbf_key_digest`]) and check the proof on the host before returning it. The witness
+/// carries its binding: [`ticket_binding`] for a spend that releases a ticket.
+pub fn prove_spend_sbf(
+    witness: &dreggference_wire::pool5::Pool5SpendWitness,
+    tier: dsig_solana_wire::pcs::SolanaSecurityTier,
+) -> Result<(dreggference_wire::pool5::Pool5SpendPublic, dsig_solana_wire::prover::ProvedSlab), &'static str> {
+    use dsig_solana_wire::pcs::SolanaSecurityTier::{Everyday80, Standard128};
+    if witness.depth != dreggference_wire::pool5::POOL5_QUAD_DEPTH || !matches!(tier, Everyday80 | Standard128) {
+        return Err("depth-12 spend at a native Solana tier");
+    }
+    let (statement, trace) = witness.build_statement_and_trace().map_err(|_| "spend witness")?;
+    let words: Vec<(u16, u64)> = statement
+        .public_words()
+        .into_iter()
+        .enumerate()
+        .map(|(i, w)| (i as u16, w))
+        .collect();
+    let seed = crate::dreggfi_router::draw_os_bytes::<32>().map_err(|_| "prover entropy")?;
+    let vk = &dreggference_wire::pool5::pool5_spend_d12_vk().0;
+    let proof = dsig_solana_wire::prover::prove_solana_slab_batch_for_sbf(vk, &[&trace], &[&words], tier, &seed);
+    if proof.vk_digest != spend_sbf_key_digest() || proof.statements_root != statement.statements_root() {
+        return Err("spend proof transcript");
+    }
+    dsig_solana_wire::prover::verify_solana_slab_host_min_tier(vk, &proof, tier).map_err(|_| "spend proof")?;
+    Ok((statement, proof))
+}

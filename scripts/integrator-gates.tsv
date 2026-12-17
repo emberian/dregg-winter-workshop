@@ -155,3 +155,5 @@ dummyfix	dreggference-wire	lib	std	joinsplit_2x2_gasless_atomic_coreceipt_and_du
 dummyfix	panzk-zkvm	test:pool5_joinsplit_poi	-	joinsplit_2x2_linked_to_zero_wait_poi_bundle_e2e	heavy	-	-
 mesh-finality-bls	dreggference-sync-bls	lib	-	tests::	light	-	-
 pyret	dreggference-node	bin:dreggfi-devnetd	-	association_fixture	light	-	-
+mesh-retain	dreggference-node	test:pool5_ticket_driver	-	retained_ticket_through_118_and_onward_release_through_119_by_the_node_driver	heavy	DREGG_PROGRAM_SO=/tank/lanes/dww-integ/hand/mesh-ledger-2/deploy/dreggference_program.so DSIG_SOLANA_SBF_SO=/home/hbox/lanes/dww-integ/sbf/verifier-default/dsig_solana_sbf.so	--ignored --nocapture
+mesh-retain	dreggference-node	lib	-	chain::payword::	light	-	-
