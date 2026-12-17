@@ -14,9 +14,12 @@ Lane `c < copies` of the work segment (`2 ^ wordVars` words) is
 application `c`. In one application, the slots of `2 ^ k` words are the
 lanes of a word region with `wordVars := k` over the same segment: slot `s`
 of application `c` is lane `c * 2 ^ (wordVars - k) + s`. So a block is one
-word region per application whose rows are the template rows, active on the
-`count` lanes from its first slot. Nothing is unrolled: the receiver pays
-per template term, whatever `count` is.
+word region, whatever `copies` is: its rows are the template rows once per
+application, each active on the `count` lanes from the block's first slot
+in that application. No instance is unrolled: the receiver pays per
+template term and application, whatever `count` is. (A row is active on one
+run of consecutive lanes, so the instances of two applications are two
+rows.)
 
 The parameters are `Reg.params`: a header of four words, then (`Work.encode`)
 one list per block (its slot, `k`, count, number of rows, and the number of
@@ -109,15 +112,14 @@ def row : TWRow :=
   { start := .shl (.var 1) (wordVars - k (.var 2)) + slot (.var 2), count := count (.var 2),
     a := form 0, b := form 1, c := form 2 }
 
-/-- Block `var 1` in application `var 0`: the slots of `2 ^ k` words of the
-    work segment as lanes. -/
+/-- Block `var 0`: the slots of `2 ^ k` words of the work segment as lanes,
+    its rows once per application. -/
 def region : TWRegion :=
-  { seg := 0, laneVars := laneVars + wordVars - k (.var 1), wordVars := k (.var 1),
-    rows := .range (rowCount (.var 1)) (.one row) }
+  { seg := 0, laneVars := laneVars + wordVars - k (.var 0), wordVars := k (.var 0),
+    rows := .range copies (.range (rowCount (.var 1)) (.one row)) }
 
-/-- Every block in every application. Piece-local segment 0 is the work
-    segment. -/
-def template : Tmpl := .range blocks (.range copies (.one (.word region)))
+/-- One word region per block. Piece-local segment 0 is the work segment. -/
+def template : Tmpl := .range blocks (.one (.word region))
 
 #guard manyDepth template ≤ 16
 
