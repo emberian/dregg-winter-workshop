@@ -3,6 +3,8 @@
 //! cryptographic receipts or payments. Exercise the same WASI and stream APIs.
 #[path = "src/stream.rs"]
 mod stream;
+#[path = "src/custody.rs"]
+mod custody;
 
 use std::{
     env, fs,
@@ -96,6 +98,11 @@ fn main() -> io::Result<()> {
         fs::create_dir(&dir)?;
         let mut stream = connect(&case)?;
         for tick in 1..=(count - 4 * (j - 1)).min(4) * 4 {
+            if tick == 4 && count == 1 {
+                assert_eq!(env::var("DWW_SAVE_PRIVATE").as_deref(), Ok("1"));
+                custody::save_query(&[63; 532]).map_err(io::Error::other)?;
+                custody::save_reply(&[27; 17000]).map_err(io::Error::other)?;
+            }
             for n in (tick * 24 - 23)..=tick * 24 {
                 let len = if case == "short-pair" && n == 24 {
                     4449

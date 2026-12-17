@@ -17,7 +17,7 @@ try {
   const deny = () => assert.fail("unit tests must be offline");
   const { instance } = await WebAssembly.instantiate(await readFile(path), {
     ...wasi.getImportObject(),
-    dpw: { open: deny, read: deny, write: deny, close: deny },
+    dpw: { open: deny, read: deny, write: deny, close: deny, save_query: deny, save_reply: deny },
     gpu: { contract: deny },
   });
   process.exitCode = wasi.start(instance);

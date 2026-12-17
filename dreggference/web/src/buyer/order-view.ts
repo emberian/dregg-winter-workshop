@@ -6,6 +6,7 @@ import { ethStatus, type EthConfirmation } from "./eth-payment";
 import { allowsInclusion, ethAmount } from "./eth-pins";
 import { projectionObject } from "./projection-object";
 import { projection, publicReceipt, signedReceipt, type BuyerOrder } from "./session";
+import { signedFile } from "./private-recovery";
 
 const phase = {
   waiting: "Waiting for a fresh offer",
@@ -75,12 +76,16 @@ function confirmationText(status: EthConfirmation) {
     status.waitingForWorker ? " · Waiting for worker availability" : "");
 }
 
-function downloadJSON(file: string, data: unknown) {
+export function downloadFile(file: string, data: Blob) {
   const a = document.createElement("a");
   a.download = file;
-  a.href = URL.createObjectURL(new Blob([JSON.stringify(data)], { type: "application/json" }));
+  a.href = URL.createObjectURL(data);
   a.click();
   window.setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+function downloadJSON(file: string, data: unknown) {
+  downloadFile(file, new Blob([JSON.stringify(data)], { type: "application/json" }));
 }
 
 function references(deposit: string, settlement: string) {
@@ -143,38 +148,119 @@ function openProjection(summary: ReturnType<typeof publicReceipt>, index: number
 export function displayOrder(root: HTMLElement, order: BuyerOrder,
   { vault, storage }: { vault?: VaultWasm; storage: PaymentStorage },
   signal: AbortSignal, live: boolean,
-  task: (title: string, failure: string, work: () => Promise<void>) => Promise<void>) {
+  task: (title: string, failure: string, work: () => Promise<void>) => Promise<void>,
+  recover: (file?: File) => void, forget: () => void, transfer: () => void) {
   const summary = publicReceipt(order);
   const total = order.tokens * summary.ticks_per_token;
   const verified = order.leases.reduce((n, lease) => n + lease.authorized, 0);
   const maximum = verified * 24;
-  const status = live || order.phase === "complete" || order.phase === "stopped"
+  const pending = !live && order.pending;
+  const status = order.recovered ? "Answer recovered" : pending ? "Interrupted order" :
+    live || order.phase === "complete" || order.phase === "stopped"
     ? phase[order.phase] : "Last saved · " + phase[order.phase];
   root.innerHTML = `
     <div role="status" class="cp-line">
-      <b>${status}</b><span>${summary.verifiedTokens} / ${order.tokens} paid tokens verified</span>
+      <b>${status}</b><span>${order.recovered ? "Signed final reply verified" : pending ? "Final projection pending" :
+        summary.verifiedTokens + " / " + order.tokens + " paid tokens verified"}</span>
     </div>
-    <progress value="${verified}" max="${total}" aria-label="Verified groups"></progress>
-    <p>${maximum} projections · ${verified} / ${total} groups authorized · ${groupAmount(summary, verified)}</p>
+    <progress value="${verified}" max="${total}" aria-label="Authorized ticks"></progress>
+    <p>${verified} / ${total} ticks authorized · ${groupAmount(summary, verified)} in vouchers</p>
     <div class="cp-answer" data-answer hidden>
       <b>Bonsai output · 1 local token + ${summary.verifiedTokens} paid</b>
       <pre translate="no" dir="auto"></pre>
       <code></code>
     </div>
     <div data-leases></div>`;
-  if (!live && order.leases.length) {
+  if (order.archived) {
+    const note = document.createElement("p");
+    note.className = "cp-hold cp-recovery";
+    note.textContent = "Imported answer recovery · read only. Original deposit cap " +
+      groupAmount(summary, total) + ". Settlement hasn’t been checked on this device.";
+    root.append(note);
+  } else if (!live && order.leases.length) {
     root.insertAdjacentHTML("beforeend", `<p class="cp-hold cp-recovery">The journal shows the vouchers you authorized.
       Use <b>Check deposit</b> for settlement on the ledger. Check each lease before ordering again.
       <a href="#protocol/inference/resume">See a recorded recovery →</a></p>`);
   }
   const answer = root.querySelector<HTMLElement>("[data-answer]")!;
-  if (order.result) {
+  const result = order.result ?? order.recovered;
+  if (result) {
     answer.hidden = false;
-    answer.querySelector("pre")!.textContent = order.result.text;
+    answer.querySelector("pre")!.textContent = result.text;
     const ids = answer.querySelector("code")!;
-    const [first, ...paid] = order.result.tokens;
-    ids.textContent = "Token IDs · " + first + " local · " + paid.join(" ") + " paid";
-    ids.title = "Token sequence · " + order.result.tokens.join(" ");
+    const [first, ...paid] = result.tokens;
+    ids.textContent = "Token IDs · " + first + " local · " + paid.join(" ") +
+      (order.recovered ? " recovered" : " paid");
+    ids.title = "Token sequence · " + result.tokens.join(" ");
+    if (order.recovered) {
+      answer.querySelector("b")!.textContent = "Bonsai output · recovered locally";
+      const details = document.createElement("details");
+      const title = document.createElement("summary");
+      title.textContent = "Verified projection 96 · no new voucher";
+      const digest = document.createElement("code");
+      digest.textContent = "Receipt SHA-256 · " + order.recovered.receipt_digest;
+      const note = document.createElement("p");
+      note.textContent = "The signed file links this encrypted reply to the payment. It contains no recovery key.";
+      const save = action("Save signed reply", () => {
+        void task("Checking the signed reply…", "Could not verify the saved reply.", async () => {
+          const blob = await signedFile(storage, order);
+          if (!signal.aborted) downloadFile("bonsai-reply-96.bin", blob);
+        });
+      });
+      save.dataset.saveReply = "";
+      details.append(title, digest, note, save);
+      answer.append(details);
+    }
+  } else if (!live && order.pending) {
+    const saved = !!order.pending.replyPin;
+    const section = document.createElement("div");
+    section.className = "cp-pending";
+    section.innerHTML = `
+      <b>${saved ? "Encrypted reply saved" : "Signed reply needed"}</b>
+      <p>Load the model and enter the original prompt above. Recovery verifies the worker’s
+      reply here without sending another query or payment.</p>
+      <div class="cp-row"></div>`;
+    const file = document.createElement("input");
+    file.type = "file";
+    file.autocomplete = "off";
+    const row = section.querySelector(".cp-row")!;
+    if (!saved) {
+      const reference = JSON.stringify({ channel: order.pending.channel, request_sha256: order.pending.requestSha256 });
+      const details = document.createElement("details");
+      const title = document.createElement("summary");
+      title.textContent = "Ask the worker for a copy";
+      const help = document.createElement("p");
+      help.textContent = "Share these two references with the worker to request the signed file. They link the query to its payment.";
+      const text = document.createElement("code");
+      text.textContent = reference;
+      text.dataset.requestRef = "";
+      const copy = action("Copy reply references", () => {
+        void navigator.clipboard.writeText(reference).then(
+          () => { copy.textContent = "Copied"; },
+          () => { copy.textContent = "Select and copy the references above"; });
+      });
+      details.append(title, help, text, copy);
+      section.insertBefore(details, row);
+      const label = document.createElement("label");
+      label.textContent = "Attach the signed reply for projection 96 ";
+      label.append(file);
+      section.insertBefore(label, row);
+    }
+    const button = action("Recover answer", () => recover(file.files?.[0]));
+    button.dataset.recover = "";
+    const remove = action("Forget private query", forget);
+    remove.dataset.forgetQuery = "";
+    const send = action("Export encrypted recovery", transfer);
+    send.dataset.exportQuery = "";
+    row.append(button, send, remove);
+    const note = document.createElement("p");
+    note.textContent = "To recover on another device, keep the original prompt, the same passkey and the encrypted file.";
+    section.append(note);
+    root.querySelector("[data-leases]")!.before(section);
+  } else if (order.forgotten) {
+    const note = document.createElement("p");
+    note.textContent = "Private query deleted. This browser can no longer recover the answer.";
+    root.querySelector("[data-leases]")!.before(note);
   }
   const leases = root.querySelector("[data-leases]")!;
   for (const [index, lease] of order.leases.entries()) {
@@ -213,7 +299,11 @@ export function displayOrder(root: HTMLElement, order: BuyerOrder,
         item.append(note);
       }
     }
-    if (!live) {
+    if (order.archived) {
+      const reference = document.createElement("code");
+      reference.textContent = "Deposit reference · " + lease.signature;
+      item.append(reference);
+    } else if (!live) {
       const link = document.createElement("span");
       const chain = "chain_id" in summary ? summary.chain_id : undefined;
       if (lease.signature) link.append(chain ? paymentLinks(lease.signature, chain) : receiptLink(lease.signature));
@@ -272,11 +362,12 @@ export function displayOrder(root: HTMLElement, order: BuyerOrder,
     }
     leases.append(item);
   }
-  if (live || maximum < 1) return;
+  if (live || maximum < 1 || order.archived) return;
   const inspect = document.createElement("div");
   inspect.className = "cp-public";
   inspect.innerHTML = `
-    <p>Public receipts link work to the payer’s deposits. The inspector receives the selected receipt. Lock the buyer to clear your prompt and private session.</p>
+    <p>${maximum} signed projection receipts saved with the authorized ticks. ${order.recovered ?
+      "The separately recovered reply for projection 96 is shown above. " : ""}Public receipts link work to the payer’s deposits.</p>
     <div class="cp-row">
       <label>Projection <input type="number" min="1" max="${maximum}" value="1" step="1" required> of ${maximum}</label>
     </div>`;

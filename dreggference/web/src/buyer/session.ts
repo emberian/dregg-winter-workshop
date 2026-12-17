@@ -5,8 +5,9 @@ import pins from "../flows/service-pins.json";
 import { offerCurrent, orderLimit, serviceSite, tokenPrice, type ServicePins } from "../inference-offer";
 import { ethPayment, type EthConfirmation, type EthPayer } from "./eth-payment";
 import { allowsInclusion, ethDeployment } from "./eth-pins";
-import type { PaymentStorage } from "./payment-storage";
-import type { BuyerHandlers, BuyerResult, BuyerRuntime } from "./runtime";
+import type { PaymentStorage, PrivateWrite } from "./payment-storage";
+import type { BuyerHandlers, BuyerResult, BuyerRuntime, RecoveredAnswer } from "./runtime";
+import { orderKey, storeOrder, type PendingAnswer } from "./private-recovery";
 import { saveGroup } from "./session-receipts";
 import { LeaseLink, waitForOffer } from "./session-transport";
 export { inspectProjection, projection, publicReceipt, signedReceipt } from "./session-receipts";
@@ -20,8 +21,8 @@ type Lease = {
   acknowledged: number;
   confirmation?: EthConfirmation;
   admittedOnInclusion?: boolean;
-  dpwBytesIn: number;
-  dpwBytesOut: number;
+  dpwBytesIn?: number;
+  dpwBytesOut?: number;
 };
 
 export type BuyerOrder = {
@@ -34,6 +35,11 @@ export type BuyerOrder = {
   phase: "waiting" | "funding" | "admitting" | "computing" | "complete" | "stopped";
   leases: Lease[];
   result?: Pick<BuyerResult, "tokens" | "text">;
+  pending?: PendingAnswer;
+  forgotten?: true;
+  archived?: true;
+  /** A verified output obtained without authorizing the fourth voucher. */
+  recovered?: RecoveredAnswer;
 };
 
 type Funded = { grant: Uint8Array; prefix: Uint8Array; signature: string };
@@ -57,8 +63,10 @@ export async function listOrders(storage: PaymentStorage, ethereum?: boolean) {
   for (const key of await storage.keys(orderPrefix)) {
     const data = await storage.read(key);
     if (!data) throw new Error("Saved order unavailable.");
-    const order: BuyerOrder = JSON.parse(utf8(data));
-    if (key !== orderPrefix + order.orderId) throw new Error("Mismatched order.");
+    let order: BuyerOrder;
+    try { order = JSON.parse(utf8(data)); }
+    finally { data.fill(0); }
+    if (key !== orderKey(order.orderId)) throw new Error("Mismatched order.");
     if (ethereum === undefined || ("chain_id" in order.service) === ethereum) orders.push(order);
   }
   return orders.sort((a, b) => b.created - a.created);
@@ -175,11 +183,17 @@ async function run(request: Request, service: ServicePins) {
   // A Stop can terminate the runtime during an in-flight IndexedDB write.
   // Serialize status updates so the interrupted record always lands last.
   let saving = Promise.resolve();
-  async function save(phase: BuyerOrder["phase"], initial = false) {
+  async function save(phase: BuyerOrder["phase"], initial = false, change?: Exclude<PrivateWrite, "retire">) {
     order.phase = phase;
     const snapshot = structuredClone(order);
-    saving = saving.catch(() => {}).then(() =>
-      storage.write(orderPrefix + orderId, textBytes(JSON.stringify(snapshot)), initial));
+    saving = saving.catch(() => {}).then(async () => {
+      // A Stop racing a private write inherits only its committed metadata.
+      if (order.pending) snapshot.pending = order.pending;
+      else delete snapshot.pending;
+      await storeOrder(storage, snapshot, initial, change);
+      if (snapshot.pending) order.pending = snapshot.pending;
+      else delete order.pending;
+    });
     await saving;
     if (phase !== "stopped") signal.throwIfAborted();
     onProgress(snapshot);
@@ -233,6 +247,12 @@ async function run(request: Request, service: ServicePins) {
     write: (data, ms) => current().link.write(data, ms),
     read: (max, ms) => current().link.read(max, ms),
     async close() { current().link.closeCompute(); },
+    async checkpoint(part, bytes) {
+      const { lease, link } = current();
+      lease.dpwBytesIn = link.bytesIn;
+      lease.dpwBytesOut = link.bytesOut;
+      await save("computing", false, { part, bytes });
+    },
     async tick(voucher, result, receipts) {
       try {
         const { link, lease, terms } = current();
@@ -242,10 +262,10 @@ async function run(request: Request, service: ServicePins) {
         terms.checkVoucher(voucher, tick);
         if (result) {
           previous = checkResult(result, order, lease.channel, offset + tick / 4, previous);
-          order.result = { tokens: result.tokens, text: result.text };
         }
         await saveGroup(storage, orderId, offset, tick, lease.channel, receipts, voucher, result?.record, result?.pin, service);
         signal.throwIfAborted();
+        if (result) order.result = { tokens: result.tokens, text: result.text };
         lease.dpwBytesIn = link.bytesIn;
         lease.dpwBytesOut = link.bytesOut;
         lease.authorized = tick;

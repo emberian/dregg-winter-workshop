@@ -1,7 +1,7 @@
 // WASI preview 1 subset for the single-threaded buyer CLI. No host paths,
 // network access or ambient environment. Guest files live for one invocation
 // except /sketch, which lives in RAM across invocations in this Worker.
-import type { BuyerProgress } from "./runtime";
+import type { BuyerProgress, CheckpointPart } from "./runtime";
 
 declare const FileReaderSync: new () => { readAsArrayBuffer(blob: Blob): ArrayBuffer };
 const encoder = new TextEncoder();
@@ -62,6 +62,11 @@ export class BuyerFiles {
     if (!bytes.length || bytes.length > 16384) throw new Error("Enter a prompt of 1 to 16,384 UTF-8 bytes.");
     this.entries.set("/prompt", new Entry(FILE, bytes, true));
   }
+  setResume(query: Uint8Array, reply: Uint8Array): void {
+    this.entries.set("/resume", new Entry(DIRECTORY));
+    this.entries.set("/resume/query", new Entry(FILE, query, true));
+    this.entries.set("/resume/reply", new Entry(FILE, reply, true));
+  }
   take(path: string): Uint8Array {
     const file = this.entries.get(path);
     if (!file || file.type !== FILE || !path.startsWith("/outbox/")) throw new Error("Missing buyer output.");
@@ -85,6 +90,7 @@ interface Host {
   stdin(buffer: Uint8Array): number;
   stdout(data: Uint8Array): void;
   progress(event: BuyerProgress): void;
+  checkpoint?(part: CheckpointPart, bytes: Uint8Array): void;
   open(): void;
   close(): void;
   read(buffer: Uint8Array, timeout: number): number;
@@ -299,11 +305,17 @@ export function runBuyer(wasm: WebAssembly.Module, host: Host): void {
     fd_pread: (fd: number, p: number, n: number, at: bigint, out: number) => io(false, fd, p, n, out, at),
     fd_pwrite: (fd: number, p: number, n: number, at: bigint, out: number) => io(true, fd, p, n, out, at),
     // Writes have already reached worker-local RAM. Persistence, where needed,
-    // occurs at the separate voucher boundary in BuyerHandlers.tick.
+    // occurs at the separate checkpoint imports and BuyerHandlers.tick.
     fd_sync: (fd: number) => handles.has(fd) ? 0 : BADF,
     fd_datasync: (fd: number) => handles.has(fd) ? 0 : BADF,
     fd_close: (fd: number) => handles.delete(fd) ? 0 : BADF,
   };
+  function save(part: CheckpointPart, p: number, n: number) {
+    if (!host.checkpoint || n <= 0 || n > (part === "query" ? 4096 : 2 << 20)) return -1;
+    // Only the exact capsule crosses the boundary, never a view into guest memory.
+    host.checkpoint(part, bytes(p, n).slice());
+    return 0;
+  }
   const instance = new WebAssembly.Instance(wasm, {
     wasi_snapshot_preview1: wasi,
     gpu: {
@@ -311,6 +323,8 @@ export function runBuyer(wasm: WebAssembly.Module, host: Host): void {
         host.gpu?.(memory.buffer, k, n, w >>> 0, a >>> 0, p >>> 0, o >>> 0) ?? -1,
     },
     dpw: {
+      save_query: (p: number, n: number) => save("query", p, n),
+      save_reply: (p: number, n: number) => save("reply", p, n),
       open() { host.open(); return 0; },
       close() { host.close(); return 0; },
       read: (p: number, n: number, ms: number) => host.read(bytes(p, n), ms),

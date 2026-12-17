@@ -10,6 +10,26 @@ export interface BuyerResult {
   pin?: Uint8Array;
 }
 
+export type RecoveryInput = {
+  channel: string;
+  pin: string;
+  replyPin: string;
+  query: Uint8Array;
+  reply: Uint8Array;
+};
+
+export type RecoveredAnswer = Pick<BuyerResult, "tokens" | "text"> & {
+  channel: string;
+  seq: 96;
+  receipt_digest: string;
+  query_pin: string;
+  request_sha256: string;
+  reply_pin: string;
+  tip: string;
+};
+
+export type CheckpointPart = "query" | "reply";
+
 export interface BuyerHandlers {
   /** Return a fresh 224-byte buyer opening + 32-byte session nonce.
    * The runtime clears this array after handing it off to the Worker. */
@@ -18,6 +38,8 @@ export interface BuyerHandlers {
   read(max: number, timeoutMs?: number): Promise<Uint8Array>;
   write(data: Uint8Array, timeoutMs?: number): Promise<void>;
   close(): Promise<void>;
+  /** A dedicated local write. Checkpoint bytes must never enter the DPW transport. */
+  checkpoint(part: CheckpointPart, bytes: Uint8Array): Promise<void>;
   /** Persist the voucher and any new prefix before sending. Return the remote ACK. */
   tick(voucher: Uint8Array, result: BuyerResult | undefined, receipts: Uint8Array[]): Promise<number>;
   done(): Promise<void>;
@@ -29,10 +51,12 @@ export type BuyerPins = { ed448: string; mldsa44: string };
 export type BuyerCommand =
   | { type: "init"; wasm: WebAssembly.Module; model: File | Uint8Array; reply: ArrayBufferLike }
   | { type: "prepare"; prompt: string; webgpu: boolean }
+  | { type: "resume"; prompt: string; pins: BuyerPins; input: RecoveryInput }
   | { type: "buy"; prompt: string; tokens: number; pins: BuyerPins };
 
 export type BuyerRequest =
   | { type: "lease" | "open" | "close" | "done" }
+  | { type: "checkpoint"; part: CheckpointPart; bytes: Uint8Array }
   | { type: "write"; data: Uint8Array; timeoutMs: number }
   | { type: "read"; max: number; timeoutMs: number }
   | { type: "tick"; voucher: Uint8Array; result: BuyerResult | undefined; receipts: Uint8Array[] };
@@ -56,7 +80,13 @@ export async function compileBuyer(): Promise<WebAssembly.Module> {
   if (bytesToHex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))) !== sha256) {
     throw new Error("Browser buyer version mismatch. Reload the page.");
   }
-  return WebAssembly.compile(bytes);
+  const wasm = await WebAssembly.compile(bytes);
+  const imports = WebAssembly.Module.imports(wasm);
+  for (const name of ["save_query", "save_reply"]) {
+    if (!imports.some(i => i.kind === "function" && i.module === "dpw" && i.name === name))
+      throw new Error("This browser buyer cannot save a private continuation. Reload the page.");
+  }
+  return wasm;
 }
 
 async function dispatch(h: BuyerHandlers, req: BuyerRequest): Promise<Uint8Array | void> {
@@ -75,6 +105,11 @@ async function dispatch(h: BuyerHandlers, req: BuyerRequest): Promise<Uint8Array
       return bytes;
     }
     case "write": return h.write(req.data, req.timeoutMs);
+    case "checkpoint": {
+      try { await h.checkpoint(req.part, req.bytes); }
+      finally { req.bytes.fill(0); }
+      return;
+    }
     case "tick": {
       const ack = await h.tick(req.voucher, req.result, req.receipts);
       if (!Number.isInteger(ack) || ack < 1 || ack > 16) throw new Error("Invalid tick acknowledgement.");
@@ -184,6 +219,21 @@ export class BuyerRuntime {
     const result = await this.run({ type: "buy", prompt, tokens, pins }, handlers);
     if (!result) throw new Error("Missing verified continuation.");
     return result;
+  }
+
+  /** A separate invocation with neither a wallet nor a transport handler. */
+  async resume(prompt: string, pins: BuyerPins, input: RecoveryInput): Promise<RecoveredAnswer> {
+    const answer = await this.run({ type: "resume", prompt, pins, input }) as RecoveredAnswer | undefined;
+    if (!answer || answer.channel !== input.channel || answer.seq !== 96 ||
+        answer.query_pin !== input.pin || !/^[0-9a-f]{64}$/.test(answer.request_sha256) ||
+        !/^[0-9a-f]{64}$/.test(answer.receipt_digest) || !/^[0-9a-f]{64}$/.test(answer.tip) ||
+        typeof answer.text !== "string" ||
+        !Array.isArray(answer.tokens) || answer.tokens.length !== 2 ||
+        !answer.tokens.every(n => Number.isSafeInteger(n) && n >= 0))
+      throw new Error("The saved answer does not match this lease.");
+    return { tokens: answer.tokens, text: answer.text, channel: answer.channel,
+      query_pin: input.pin, reply_pin: input.replyPin, request_sha256: answer.request_sha256,
+      seq: answer.seq, receipt_digest: answer.receipt_digest, tip: answer.tip };
   }
 
   private stop(reason: unknown): void {

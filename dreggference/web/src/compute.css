@@ -704,6 +704,48 @@
 .compute .cp-answer code {
   color: var(--muted);
 }
+.compute .cp-orders details {
+  margin-top: 8px;
+}
+.compute .cp-orders summary {
+  cursor: pointer;
+}
+.compute .cp-orders input[type=file] {
+  max-width: 100%;
+}
+.compute .cp-pending {
+  margin-top: 16px;
+  border-left: 3px solid var(--action);
+  background: var(--selected);
+  padding: 12px 15px;
+}
+.compute .cp-pending > :is(label, p, .cp-row),
+.compute .cp-orders details[open] > :not(summary) {
+  display: block;
+  margin-top: 8px;
+}
+.compute .cp-pending > .cp-row {
+  display: flex;
+  margin-block: 12px;
+}
+#compute-view [data-recover]:enabled {
+  background: var(--key-cap, var(--action));
+  color: white;
+  border-color: var(--action-hover);
+}
+#compute-view [data-recover]:enabled:hover {
+  background: var(--action-hover);
+}
+#compute-view [data-forget-query]:enabled {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  color: var(--muted);
+}
+#compute-view [data-forget-query]:enabled:hover {
+  color: var(--negative);
+  text-decoration: underline;
+}
 .compute .cp-deposit {
   display: flex;
   align-items: center;
