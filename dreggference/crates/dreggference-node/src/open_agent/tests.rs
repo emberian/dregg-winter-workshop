@@ -441,10 +441,12 @@ fn a_thought_is_kept_on_its_proof_with_no_worker() {
     let mut agent = genesis(&weights, &[7], &[]);
     agent.spec.open_weights = proved_pin(&model, 65_536, 3, 6);
     agent.state = CommonsMindState::new(&agent.spec, agent.tree.root(), 0, agent.vault.free_balance, 0);
+    agent.state.fund_mail_gas(3).unwrap();
     let mail = vec![vec![9u32]];
     let inbox = anchor(&mail, 10, 0x88);
+    // The first episode answers mail: its gas comes from the mail escrow, nothing from the vault.
     let step = agent
-        .keeper_step_proved(&model, KEEPER, &inbox, &mail, WakeupKind::SelfScheduledWakeup, 2, 3)
+        .keeper_step_proved(&model, KEEPER, &inbox, &mail, WakeupKind::ExternalMail { mail_gas_escrow: 3 }, 0, 3)
         .unwrap();
     let CognitionEvidence::OpenWeightsProved { thought, certificate, .. } = &step.cognition else {
         unreachable!()
@@ -469,6 +471,6 @@ fn a_thought_is_kept_on_its_proof_with_no_worker() {
     let accepted = agent.apply(&host, inbox, &step).unwrap();
     assert_eq!(agent.cortex, thought);
     assert!(accepted.channel.is_none());
-    assert_eq!(accepted.keeper_fee, 2);
+    assert_eq!((accepted.keeper_fee, agent.vault.free_balance, agent.state.mail_gas_escrow), (0, 1000, 2));
     eprintln!("proved thought {thought:?}: certificate {certificate_len} B");
 }
