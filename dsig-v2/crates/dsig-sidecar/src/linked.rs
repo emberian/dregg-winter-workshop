@@ -25,8 +25,12 @@
 //! * the MAC's mask bits are bits: the MAC link's last product layer;
 //! * the MAC binds the linked bits to the other prover's: with `a` drawn after both roots, two bit
 //!   strings that differ give equal MACs with probability `2^-128` per repetition. That counting
-//!   bound, and the product arguments of the MAC link, are not stated in Lean; `Dsig.Sidecar.Link`
-//!   states what the equality of the bits gives (`Link.Linked`, `linked_verifyStrict`).
+//!   bound is Lean (`PanZk.Passkey.MacLink.mac_reps_sound`; for the passkey, case (b) of
+//!   `PanZk.Passkey.SidecarPasskeySound.sidecar_passkey_rbr_sound`). That the revealed MACs are
+//!   the MACs of the committed linked bits (the MAC link's product arguments here, the binary
+//!   prover's linear coprocessor there) is not stated in Lean; `Dsig.Sidecar.Link` states what the
+//!   equality of the bits gives (`Link.Linked`, `linked_verifyStrict`), and for the passkey
+//!   `sidecar_passkey_sound` composes it with the binary half into `Relation`.
 
 use dsig_field::Transcript;
 use dsig_field::rng::XofRng;
