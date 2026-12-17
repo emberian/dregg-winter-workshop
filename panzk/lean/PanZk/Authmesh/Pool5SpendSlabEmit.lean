@@ -315,6 +315,29 @@ theorem foldRangeM_adv {α : Type} (d : Nat) (init : α) (body : Nat → α → 
     unfold foldRangeM
     exact (Adv.bind ih fun prev => h t prev).congr (by rw [Nat.succ_mul])
 
+/-- Reading a sequence's returned value one step at a time. -/
+theorem run_bind_fst {α β : Type} {m : SlabM α} {k : α → SlabM β} {s : SlabSt} {P : β → Prop}
+    (hk : ∀ a s', (a, s') = m.run s → P ((k a).run s').1) : P (((m >>= k).run s).1) := by
+  simp only [SlabM.run_bind]
+  exact hk _ _ rfl
+
+/-- Loop invariant rule from a fixed entry state: when every body step allocates `k` words, step
+`t` runs from the state `t * k` words past the entry, so its postcondition can name its words. -/
+theorem foldRangeM_soundAt {w : Nat → BitVec 64} {α : Type} (d : Nat) (init : α)
+    (body : Nat → α → SlabM α) {k : Nat} (hadv : ∀ t acc, Adv (body t acc) k)
+    (Inv : Nat → α → Prop) (s : SlabSt) (h0 : Inv 0 init)
+    (hstep : ∀ t acc s', t < d → s'.nextWord = s.nextWord + t * k → Inv t acc →
+      SlabSoundAt w s' (body t acc) (Inv (t + 1))) :
+    SlabSoundAt w s (foldRangeM d init body) (Inv d) := by
+  induction d with
+  | zero =>
+    unfold foldRangeM
+    exact fun _ => h0
+  | succ t ih =>
+    unfold foldRangeM
+    refine SlabSoundAt.bind (ih fun t' acc s' ht => hstep t' acc s' (by omega)) fun acc s' e hInv => ?_
+    exact hstep t acc s' (by omega) ((foldRangeM_adv t init body hadv).of_run e) hInv
+
 end SlabAt
 
 /-! ## Word Layout (Bit-Identical to `dreggference_wire::pool5::Pool5SpendWitness`) -/

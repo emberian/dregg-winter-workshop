@@ -112,6 +112,19 @@ theorem CapRecVal.words_length (r : CapRecVal) : r.words.length = 14 := by
   simp only [CapRecVal.words, List.length_append, List.length_cons, List.length_nil,
     r.hparent, r.hholder, r.hsalt]
 
+/-- The capability record held by the `14` trace words from `p`, in `CapRecVal.words` order. -/
+def CapRecVal.at (w : Nat → BitVec 64) (p : Nat) : CapRecVal where
+  parent := wordsAt w p 4
+  holder := wordsAt w (p + 4) 4
+  offset := w (p + 8)
+  budget := w (p + 9)
+  expiry := w (p + 10)
+  ops := w (p + 11)
+  salt := wordsAt w (p + 12) 2
+  hparent := wordsAt_length w p 4
+  hholder := wordsAt_length w (p + 4) 4
+  hsalt := wordsAt_length w (p + 12) 2
+
 /-- 1-block `TurboSHAKE256` blinded attribute leaf commitment (`133 B`). -/
 def vcAttrLeaf (schemaId issuerEpoch : BitVec 64)
     (issuerPkDigest attrs holderBlind : List (BitVec 64)) : List (BitVec 64) :=
@@ -504,6 +517,12 @@ theorem allocCapRecW_run (w : Nat → BitVec 64) {s s' : SlabSt} {r : CapRecW}
 
 theorem allocCapRecW_adv : Adv allocCapRecW 14 := fun _ => rfl
 
+theorem allocCapRecW_eval (w : Nat → BitVec 64) {s s' : SlabSt} {r : CapRecW}
+    (e : (r, s') = allocCapRecW.run s) : r.eval w = CapRecVal.at w s.nextWord := by
+  have hr : r = (allocCapRecW.run s).1 := congrArg Prod.fst e
+  subst hr
+  rfl
+
 /-- Select word-by-word between two `WVec n` bundles using boolean mask `m`. -/
 def selectMaskVecAux : List WWord → List WWord → WWord → SlabM (List WWord)
   | [], [], _ => pure []
@@ -535,6 +554,18 @@ theorem selectMaskVecAux_adv (m : WWord) :
     omega
   | _ :: _, [], h => nomatch h
   | [], _ :: _, h => nomatch h
+
+/-- The selected words are fresh: one per position, from the entry state's next free word. -/
+theorem selectMaskVecAux_fst (m : WWord) :
+    ∀ (ts fs : List WWord) (s : SlabSt), ts.length = fs.length →
+      ((selectMaskVecAux ts fs m).run s).1 = allocRangeWords s.nextWord ts.length
+  | [], [], _, _ => rfl
+  | _ :: ts, _ :: fs, s, h => by
+    simp only [selectMaskVecAux, SlabM.run_bind, SlabM.run_pure, List.length_cons]
+    rw [selectMaskVecAux_fst m ts fs _ (Nat.succ.inj h)]
+    rfl
+  | _ :: _, [], _, h => nomatch h
+  | [], _ :: _, _, h => nomatch h
 
 theorem selectMaskVecAux_sound (w : Nat → BitVec 64) (m : WWord) :
     ∀ (ts fs : List WWord), ts.length = fs.length →
@@ -624,6 +655,54 @@ private theorem capRecVal_ext {a b : CapRecVal}
   simp only at h1 h2 h3 h4 h5 h6 h7
   subst h1; subst h2; subst h3; subst h4; subst h5; subst h6; subst h7
   rfl
+
+theorem selectMaskVec_vals (w : Nat → BitVec 64) {n : Nat} (m : WWord) (t f : WVec n)
+    (s : SlabSt) : ((selectMaskVec m t f).run s).1.vals w = wordsAt w s.nextWord n := by
+  show ((selectMaskVecAux t.words f.words m).run s).1.map (fun x => x.val w) = _
+  rw [selectMaskVecAux_fst m t.words f.words s (t.len_eq.trans f.len_eq.symm), t.len_eq]
+  exact allocRangeWords_vals w s.nextWord n
+
+/-- The selected capability record is the `14` fresh words from the entry state. -/
+theorem selectCapRecW_eval (w : Nat → BitVec 64) (m : WWord) (t f : CapRecW) (s : SlabSt) :
+    ((selectCapRecW m t f).run s).1.eval w = CapRecVal.at w s.nextWord := by
+  unfold selectCapRecW
+  refine run_bind_fst (P := fun r : CapRecW => r.eval w = CapRecVal.at w s.nextWord)
+    fun parent s1 e1 => ?_
+  refine run_bind_fst (P := fun r : CapRecW => r.eval w = CapRecVal.at w s.nextWord)
+    fun holder s2 e2 => ?_
+  refine run_bind_fst (P := fun r : CapRecW => r.eval w = CapRecVal.at w s.nextWord)
+    fun offset s3 e3 => ?_
+  refine run_bind_fst (P := fun r : CapRecW => r.eval w = CapRecVal.at w s.nextWord)
+    fun budget s4 e4 => ?_
+  refine run_bind_fst (P := fun r : CapRecW => r.eval w = CapRecVal.at w s.nextWord)
+    fun expiry s5 e5 => ?_
+  refine run_bind_fst (P := fun r : CapRecW => r.eval w = CapRecVal.at w s.nextWord)
+    fun ops s6 e6 => ?_
+  refine run_bind_fst (P := fun r : CapRecW => r.eval w = CapRecVal.at w s.nextWord)
+    fun salt s7 e7 => ?_
+  have v1 : parent.vals w = wordsAt w s.nextWord 4 := by
+    rw [show parent = _ from congrArg Prod.fst e1]; exact selectMaskVec_vals w m _ _ s
+  have n1 := (selectMaskVec_adv m t.parent f.parent).of_run e1
+  have v2 : holder.vals w = wordsAt w (s.nextWord + 4) 4 := by
+    rw [show holder = _ from congrArg Prod.fst e2, selectMaskVec_vals w m _ _ s1, n1]
+  have n2 := (selectMaskVec_adv m t.holder f.holder).of_run e2
+  have v3 : offset = ⟨s2.nextWord⟩ := congrArg Prod.fst e3
+  have n3 : s3.nextWord = s2.nextWord + 1 := congrArg (fun p => p.2.nextWord) e3
+  have v4 : budget = ⟨s3.nextWord⟩ := congrArg Prod.fst e4
+  have n4 : s4.nextWord = s3.nextWord + 1 := congrArg (fun p => p.2.nextWord) e4
+  have v5 : expiry = ⟨s4.nextWord⟩ := congrArg Prod.fst e5
+  have n5 : s5.nextWord = s4.nextWord + 1 := congrArg (fun p => p.2.nextWord) e5
+  have v6 : ops = ⟨s5.nextWord⟩ := congrArg Prod.fst e6
+  have n6 : s6.nextWord = s5.nextWord + 1 := congrArg (fun p => p.2.nextWord) e6
+  have v7 : salt.vals w = wordsAt w (s.nextWord + 12) 2 := by
+    rw [show salt = _ from congrArg Prod.fst e7, selectMaskVec_vals w m _ _ s6,
+      show s6.nextWord = s.nextWord + 12 by omega]
+  subst v3 v4 v5 v6
+  refine capRecVal_ext v1 v2 ?_ ?_ ?_ ?_ v7
+  · show w s2.nextWord = w (s.nextWord + 8); rw [show s2.nextWord = s.nextWord + 8 by omega]
+  · show w s3.nextWord = w (s.nextWord + 9); rw [show s3.nextWord = s.nextWord + 9 by omega]
+  · show w s4.nextWord = w (s.nextWord + 10); rw [show s4.nextWord = s.nextWord + 10 by omega]
+  · show w s5.nextWord = w (s.nextWord + 11); rw [show s5.nextWord = s.nextWord + 11 by omega]
 
 theorem selectCapRecW_sound (w : Nat → BitVec 64) (m : WWord) (t f : CapRecW) :
     SlabSound w (selectCapRecW m t f) fun out =>
@@ -983,47 +1062,103 @@ theorem capFoldHopW_adv (keccakBase dReg hopSlot : Nat) (regRoot : WVec 4) (cur 
   show s15.nextWord = _
   omega
 
-theorem capFoldHopW_sound (w : Nat → BitVec 64)
+/-- One delegation hop read off the trace: when the hop's mask is all-ones the grant `g` is an
+admissible attenuating grant from `cur` and the hop leaves `g`; when it is zero the hop leaves
+`cur`. -/
+def HopStepAt (Mem : List (BitVec 64) → Prop) (mask : BitVec 64) (cur g nxt : CapRecVal) : Prop :=
+  (mask = BitVec.allOnes 64 ∧ GrantHopOk Mem cur g ∧ nxt = g) ∨ (mask = 0#64 ∧ nxt = cur)
+
+theorem HopStepAt.mono {Mem Mem' : List (BitVec 64) → Prop} (h : ∀ c, Mem c → Mem' c)
+    {mask : BitVec 64} {cur g nxt : CapRecVal} (hs : HopStepAt Mem mask cur g nxt) :
+    HopStepAt Mem' mask cur g nxt := by
+  rcases hs with ⟨hm, ⟨hp, ha, hmem⟩, hn⟩ | hz
+  · exact Or.inl ⟨hm, ⟨hp, ha, h _ hmem⟩, hn⟩
+  · exact Or.inr hz
+
+/-- A chain of trace hops is a `CapReaches` chain through the grants of its active hops. -/
+theorem capReaches_of_hops {Mem : List (BitVec 64) → Prop} (mask : Nat → BitVec 64)
+    (cap g : Nat → CapRecVal) :
+    ∀ t, (∀ h, h < t → HopStepAt Mem (mask h) (cap h) (g h) (cap (h + 1))) →
+      ∃ n, n ≤ t ∧ CapReaches Mem n (cap 0) (cap t)
+  | 0, _ => ⟨0, Nat.le_refl 0, .refl _⟩
+  | t + 1, hs => by
+    obtain ⟨n, hn, hr⟩ := capReaches_of_hops mask cap g t fun h hh => hs h (by omega)
+    rcases hs t (by omega) with ⟨-, hok, he⟩ | ⟨-, he⟩
+    · exact ⟨n + 1, by omega, he ▸ .step hr hok⟩
+    · exact ⟨n, by omega, he ▸ hr⟩
+
+/-- Hop soundness from the hop's entry state `s`: its mask is word `s.nextWord`, its grant the
+`14` words from `s.nextWord + 1`, and the capability it leaves the `14` words from
+`s.nextWord + 23 + 20 * dReg` (`HopStepAt`). -/
+theorem capFoldHopW_soundAt (w : Nat → BitVec 64)
     (keccakBase totalSlots dReg hopSlot : Nat) (hdReg : 2 * dReg < 64)
     (hbound : hopSlot + (2 + dReg) ≤ totalSlots)
     (hbank : ∀ idx, idx < totalSlots → ∀ r ∈ emitTurboShake12OneBlock (keccakBase + idx * 325), r.Sat w)
-    (regRoot : WVec 4) (rootCap : CapRecVal) (t : Nat) (cur : CapRecW × WVec 4)
-    (hInv : cur.2.vals w = vcCapDigest (cur.1.eval w) ∧
-      ∃ n, n ≤ t ∧ CapReaches (RegMember4 dReg (regRoot.vals w)) n rootCap (cur.1.eval w)) :
-    SlabSound w (capFoldHopW keccakBase dReg hopSlot regRoot cur) fun next =>
+    (regRoot : WVec 4) (cur : CapRecW × WVec 4)
+    (hCurId : cur.2.vals w = vcCapDigest (cur.1.eval w)) (s : SlabSt) :
+    SlabSoundAt w s (capFoldHopW keccakBase dReg hopSlot regRoot cur) fun next =>
       next.2.vals w = vcCapDigest (next.1.eval w) ∧
-      ∃ n, n ≤ t + 1 ∧ CapReaches (RegMember4 dReg (regRoot.vals w)) n rootCap (next.1.eval w) := by
+      next.1.eval w = CapRecVal.at w (s.nextWord + 23 + 20 * dReg) ∧
+      HopStepAt (RegMember4 dReg (regRoot.vals w)) (w s.nextWord) (cur.1.eval w)
+        (CapRecVal.at w (s.nextWord + 1)) (next.1.eval w) := by
   unfold capFoldHopW
-  apply (allocPrivWord_sound w).step; intro activeMask _
-  apply (assertBoolW_sound w activeMask).step; intro _ hActiveBool
-  apply (allocCapRecW_sound w).step; intro g _
-  apply (assertEqVec_sound w g.parent cur.2).step; intro _ hParentEq
-  apply (assertAttenuatesW_sound w cur.1 g).step; intro _ hAtt
-  apply (absorbIntoSlotW_sound w _ vcCapTag g.toVec poolDomain (hbank hopSlot (by omega))).step
-  intro gId hgId
-  apply (allocPrivWord_sound w).step; intro slot _
-  apply (assertShiftRightZeroW_sound w slot (2 * dReg) hdReg).step; intro _ hSlotLt
-  apply (allocPrivWord_sound w).step; intro flag _
-  apply (assertZeroWordW_sound w flag).step; intro _ hFlagZero
-  apply (absorbIntoSlotW_sound w _ vcRegLeafTag
-    (WVec.ofSingle slot ++w gId ++w WVec.ofSingle flag) poolDomain (hbank (hopSlot + 1) (by omega))).step
-  intro regLeaf hRegLeaf
-  apply (quadMerkleClimbSlotW_sound w keccakBase totalSlots (hopSlot + 2) dReg hdReg (by omega) hbank slot regLeaf).step
-  intro calcRegRoot ⟨ps, hplen, hpwf, hproot, hpmod⟩
-  apply (assertGatedEqVec_sound w activeMask regRoot calcRegRoot).step; intro _ hRegRootEq
-  apply (selectCapRecW_sound w activeMask g cur.1).step; intro nextCap ⟨hCap1, hCap0⟩
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivWord_sound w) s) fun activeMask s1 E1 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (assertBoolW_sound w activeMask) s1)
+    fun _ s2 E2 hActiveBool => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocCapRecW_sound w) s2) fun g s3 E3 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (assertEqVec_sound w g.parent cur.2) s3)
+    fun _ s4 E4 hParentEq => ?_
+  refine SlabSoundAt.bind (SlabSound.at (assertAttenuatesW_sound w cur.1 g) s4)
+    fun _ s5 E5 hAtt => ?_
+  refine SlabSoundAt.bind (SlabSound.at (absorbIntoSlotW_sound w _ vcCapTag g.toVec poolDomain
+    (hbank hopSlot (by omega))) s5) fun gId s6 E6 hgId => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivWord_sound w) s6) fun slot s7 E7 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (assertShiftRightZeroW_sound w slot (2 * dReg) hdReg) s7)
+    fun _ s8 E8 hSlotLt => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivWord_sound w) s8) fun flag s9 E9 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (assertZeroWordW_sound w flag) s9)
+    fun _ s10 E10 hFlagZero => ?_
+  refine SlabSoundAt.bind (SlabSound.at (absorbIntoSlotW_sound w _ vcRegLeafTag
+    (WVec.ofSingle slot ++w gId ++w WVec.ofSingle flag) poolDomain
+    (hbank (hopSlot + 1) (by omega))) s10) fun regLeaf s11 E11 hRegLeaf => ?_
+  refine SlabSoundAt.bind (SlabSound.at (quadMerkleClimbSlotW_sound w keccakBase totalSlots
+    (hopSlot + 2) dReg hdReg (by omega) hbank slot regLeaf) s11)
+    fun calcRegRoot s12 E12 ⟨ps, hplen, hpwf, hproot, hpmod⟩ => ?_
+  refine SlabSoundAt.bind (SlabSound.at
+    (assertGatedEqVec_sound w activeMask regRoot calcRegRoot) s12) fun _ s13 E13 hRegRootEq => ?_
+  refine SlabSoundAt.bind (SlabSound.at (selectCapRecW_sound w activeMask g cur.1) s13)
+    fun nextCap s14 E14 ⟨hCap1, hCap0⟩ => ?_
+  have pMask : activeMask = ⟨s.nextWord⟩ := (allocPrivWord_run E1).1
+  have m1 := (allocPrivWord_run E1).2
+  have n2 := (emitRow_adv _).of_run E2
+  have qG : g.eval w = CapRecVal.at w (s.nextWord + 1) := by
+    rw [allocCapRecW_eval w E3, n2, m1]
+  have m3 := allocCapRecW_adv.of_run E3
+  have n4 := (emitRows_adv _).of_run E4
+  have n5 := (assertAttenuatesW_adv cur.1 g).of_run E5
+  have n6 := (absorbIntoSlotW_adv _ _ _ _).of_run E6
+  have m7 := (allocPrivWord_run E7).2
+  have n8 := (emitRow_adv _).of_run E8
+  have m9 := (allocPrivWord_run E9).2
+  have n10 := (emitRow_adv _).of_run E10
+  have n11 := (absorbIntoSlotW_adv _ _ _ _).of_run E11
+  have n12 := (foldRangeM_adv dReg regLeaf _ fun t c =>
+    quadMerkleStepSlotW_adv (keccakBase + (hopSlot + 2 + t) * 325) slot t c).of_run E12
+  have n13 := (emitRows_adv _).of_run E13
+  have qNext : nextCap.eval w = CapRecVal.at w (s.nextWord + 23 + 20 * dReg) := by
+    rw [show nextCap = _ from congrArg Prod.fst E14, selectCapRecW_eval w activeMask g cur.1 s13,
+      show s13.nextWord = s.nextWord + 23 + 20 * dReg by omega]
+  have qMask : activeMask.val w = w s.nextWord := by rw [pMask]; rfl
+  apply SlabSound.at
   apply (selectMaskVec_sound w activeMask gId cur.2).step; intro nextId ⟨hId1, hId0⟩
   apply SlabSound.pure
-  obtain ⟨hCurId, n, hnLe, hReach⟩ := hInv
   have hgId_eq : gId.vals w = vcCapDigest (g.eval w) := by
     rw [hgId, turboShake1Block32_eq_hash32Lo, CapRecW.toVec_vals]
     rfl
   rcases hActiveBool with hOff | hOn
-  · refine ⟨?_, n, by omega, ?_⟩
-    · rw [hId0 hOff, hCap0 hOff]
-      exact hCurId
-    · rw [hCap0 hOff]
-      exact hReach
+  · refine ⟨?_, qNext, Or.inr ⟨qMask.symm.trans hOff, hCap0 hOff⟩⟩
+    rw [hId0 hOff, hCap0 hOff]
+    exact hCurId
   · have hSlot4 : (slot.val w).toNat < 4 ^ dReg := by
       rw [four_pow_eq_two_pow]; exact hSlotLt
     have hSlotIdx : (slot.val w).toNat = pathIdx ps 0 := by
@@ -1036,11 +1171,9 @@ theorem capFoldHopW_sound (w : Nat → BitVec 64)
       rw [hRegRootEq hOn, hproot, hLeafEq]
     have hHop : GrantHopOk (RegMember4 dReg (regRoot.vals w)) (cur.1.eval w) (g.eval w) :=
       ⟨hParentEq.trans hCurId, hAtt, hMem⟩
-    refine ⟨?_, n + 1, by omega, ?_⟩
-    · rw [hId1 hOn, hCap1 hOn]
-      exact hgId_eq
-    · rw [hCap1 hOn]
-      exact .step hReach hHop
+    refine ⟨?_, qNext, Or.inl ⟨qMask.symm.trans hOn, qG ▸ hHop, (hCap1 hOn).trans qG⟩⟩
+    rw [hId1 hOn, hCap1 hOn]
+    exact hgId_eq
 
 /-- Allocate all `47` public statement wires of `uniformBlindVcCircuit`. -/
 def allocUniformBlindVcPub : SlabM UniformBlindVcPubWires := do
@@ -1154,16 +1287,33 @@ theorem allocUniformBlindVcPub_pubSound (w : Nat → BitVec 64) :
 (`capFoldHopW_adv`). -/
 def vcBusBase (b dCred dReg hops : Nat) : Nat := b + 33 + 20 * dCred + hops * (41 + 20 * dReg)
 
+/-- First word of delegation hop `h` (its active mask; its grant follows at `+ 1`). -/
+def vcHopBase (b dCred dReg h : Nat) : Nat := b + 33 + 20 * dCred + h * (41 + 20 * dReg)
+
+/-- First word of the capability held after `h` hops: the root capability for `h = 0`, otherwise
+the record hop `h - 1` selects. -/
+def vcCapPos (b dCred dReg : Nat) : Nat → Nat
+  | 0 => b + 19 + 20 * dCred
+  | h + 1 => vcHopBase b dCred dReg h + 23 + 20 * dReg
+
+/-- Every delegation hop of the trace, in its own words: hop `h`'s mask, the capability before
+it, its grant and the capability after it (`HopStepAt`). -/
+def VcChainAt (w : Nat → BitVec 64) (b dCred dReg hops : Nat) (Mem : List (BitVec 64) → Prop) :
+    Prop :=
+  ∀ h, h < hops → HopStepAt Mem (w (vcHopBase b dCred dReg h))
+    (CapRecVal.at w (vcCapPos b dCred dReg h)) (CapRecVal.at w (vcHopBase b dCred dReg h + 1))
+    (CapRecVal.at w (vcCapPos b dCred dReg (h + 1)))
+
 /-- The credential presentation's openings `v` are the trace's own words from the body's first
 word `b`: the attributes `b ..< b + 6`, the holder blind `b + 6 ..< b + 9`, the credential leaf index
 `b + 9`; after the `20 * dCred` climb words, the six disclosure masks and two range carries, the
 scope mask `b + 18 + 20 * dCred` (all-ones exactly when a scope tag is bound) and the root
-capability's `14` words from `b + 19 + 20 * dCred`; after the hops, the bus mask at
-`vcBusBase b dCred dReg hops` (all-ones exactly when the bus port is linked), the bus schema one
-word later and the bus salt the four after that. The attribute leaf, the scope tag, the root
-capability digest and the bus commitment are therefore functions of these trace words. The
-delegation chain's intermediate grants and the leaf capability are stated through `CapReaches`
-and the public effective-capability words. -/
+capability's `14` words from `b + 19 + 20 * dCred`; every delegation hop's mask, grant and resulting
+capability at fixed offsets from `vcHopBase` (`VcChainAt`), the leaf capability being the record
+the last hop selects; after the hops, the bus mask at `vcBusBase b dCred dReg hops` (all-ones
+exactly when the bus port is linked), the bus schema one word later and the bus salt the four
+after that. The attribute leaf, the scope tag, the capability digests, the registry leaves and the
+bus commitment are therefore functions of these trace words. -/
 def VcOpeningAt (w : Nat → BitVec 64) (b : Nat) {dCred dReg hops : Nat}
     {credRoot issuerPkDigest : List (BitVec 64)} {schemaId issuerEpoch discloseMask : BitVec 64}
     {disclosedAttrs : List (BitVec 64)} {rangeLo rangeHi : BitVec 64}
@@ -1175,7 +1325,9 @@ def VcOpeningAt (w : Nat → BitVec 64) (b : Nat) {dCred dReg hops : Nat}
   v.attrs = wordsAt w b 6 ∧ v.holderBlind = wordsAt w (b + 6) 3 ∧ v.credLeafIdx = w (b + 9) ∧
   (v.hasScope = false → w (b + 18 + 20 * dCred) = 0#64) ∧
   (v.hasScope = true → w (b + 18 + 20 * dCred) = BitVec.allOnes 64) ∧
-  v.rootCap.words = wordsAt w (b + 19 + 20 * dCred) 14 ∧
+  v.rootCap = CapRecVal.at w (vcCapPos b dCred dReg 0) ∧
+  v.leafCap = CapRecVal.at w (vcCapPos b dCred dReg hops) ∧
+  VcChainAt w b dCred dReg hops (RegMember4 dReg regRoot) ∧
   (v.hasBusLink = false → w (vcBusBase b dCred dReg hops) = 0#64) ∧
   (v.hasBusLink = true → w (vcBusBase b dCred dReg hops) = BitVec.allOnes 64) ∧
   v.busSchema = w (vcBusBase b dCred dReg hops + 1) ∧
@@ -1238,20 +1390,62 @@ theorem uniformBlindVcBody_soundAt (w : Nat → BitVec 64)
     fun _ s18 E18 hCapRootEq => ?_
   have hRootIdEq : rootCapId.vals w = vcCapDigest (rootCap.eval w) := by
     rw [hRootCapId, turboShake1Block32_eq_hash32Lo, CapRecW.toVec_vals]; rfl
-  refine SlabSoundAt.bind (SlabSound.at (foldRangeM_sound hops (rootCap, rootCapId)
+  have m1 := (allocPrivVec_run w E1).2
+  have m2 := (allocPrivVec_run w E2).2
+  have m3 := (allocPrivWord_run E3).2
+  have n4' := (absorbIntoSlotW_adv _ _ _ _).of_run E4
+  have n5' := (emitRow_adv _).of_run E5
+  have n6' := (foldRangeM_adv dCred attrLeaf _ fun t cur =>
+    quadMerkleStepSlotW_adv (keccakBase + (1 + t) * 325) credLeafIdx t cur).of_run E6
+  have n7' := (emitRows_adv _).of_run E7
+  have n8' := (selectiveDisclose6W_adv pub.discloseMask pub.disclosedAttrs attrs).of_run E8
+  have n9' : s9.nextWord = s8.nextWord + 1 := congrArg (fun p => p.2.nextWord) E9
+  have n10' : s10.nextWord = s9.nextWord + 1 := congrArg (fun p => p.2.nextWord) E10
+  have m11 := (allocPrivWord_run E11).2
+  have n12' := (emitRow_adv _).of_run E12
+  have n13' := (absorbIntoSlotW_adv _ _ _ _).of_run E13
+  have n14' := (emitRows_adv _).of_run E14
+  have n15' := (emitRows_adv _).of_run E15
+  have qRootCap : rootCap.eval w = CapRecVal.at w (vcCapPos s.nextWord dCred dReg 0) := by
+    rw [allocCapRecW_eval w E16]
+    show CapRecVal.at w s15.nextWord = CapRecVal.at w (s.nextWord + 19 + 20 * dCred)
+    rw [show s15.nextWord = s.nextWord + 19 + 20 * dCred by omega]
+  have m16 := allocCapRecW_adv.of_run E16
+  have n17' := (absorbIntoSlotW_adv _ _ _ _).of_run E17
+  have n18' := (emitRows_adv _).of_run E18
+  have hs18 : s18.nextWord = s.nextWord + 33 + 20 * dCred := by omega
+  refine SlabSoundAt.bind (foldRangeM_soundAt hops (rootCap, rootCapId)
     (fun h cur => capFoldHopW keccakBase dReg (3 + dCred + h * (2 + dReg)) pub.regRoot cur)
+    (fun h cur => capFoldHopW_adv keccakBase dReg (3 + dCred + h * (2 + dReg)) pub.regRoot cur)
     (fun t cur => cur.2.vals w = vcCapDigest (cur.1.eval w) ∧
-      ∃ n, n ≤ t ∧ CapReaches (RegMember4 dReg (pub.regRoot.vals w)) n (rootCap.eval w) (cur.1.eval w))
-    ⟨hRootIdEq, 0, Nat.le_refl 0, .refl _⟩
-    (fun h cur hh hInv => by
-      have hmul : (h + 1) * (2 + dReg) ≤ hops * (2 + dReg) := Nat.mul_le_mul_right _ (by omega)
-      have hbnd : 3 + dCred + h * (2 + dReg) + (2 + dReg) ≤ keccakSlotCount dCred dReg hops := by
+      cur.1.eval w = CapRecVal.at w (vcCapPos s.nextWord dCred dReg t) ∧
+      VcChainAt w s.nextWord dCred dReg t (RegMember4 dReg (pub.regRoot.vals w)))
+    s18 ⟨hRootIdEq, qRootCap, fun h hh => absurd hh (Nat.not_lt_zero h)⟩
+    (fun t cur s' ht hs' ⟨hId, hPos, hChain⟩ => by
+      have hmul : (t + 1) * (2 + dReg) ≤ hops * (2 + dReg) := Nat.mul_le_mul_right _ (by omega)
+      have hbnd : 3 + dCred + t * (2 + dReg) + (2 + dReg) ≤ keccakSlotCount dCred dReg hops := by
         unfold keccakSlotCount
         rw [Nat.add_mul, Nat.one_mul] at hmul
         omega
-      exact capFoldHopW_sound w keccakBase (keccakSlotCount dCred dReg hops) dReg
-        (3 + dCred + h * (2 + dReg)) hdReg hbnd hbank pub.regRoot (rootCap.eval w) h cur hInv)) s18)
-    fun leafState s19 E19 ⟨_, activeHops, hHopsLe, hReaches⟩ => ?_
+      have hb : s'.nextWord = vcHopBase s.nextWord dCred dReg t := by
+        unfold vcHopBase; omega
+      intro hrows
+      obtain ⟨hId', hPos', hStep⟩ := capFoldHopW_soundAt w keccakBase
+        (keccakSlotCount dCred dReg hops) dReg (3 + dCred + t * (2 + dReg)) hdReg hbnd hbank
+        pub.regRoot cur hId s' hrows
+      rw [hb] at hPos' hStep
+      rw [hPos] at hStep
+      refine ⟨hId', hPos', fun h hh => ?_⟩
+      rcases Nat.lt_succ_iff_lt_or_eq.1 hh with hlt | heq
+      · exact hChain h hlt
+      · subst heq
+        rw [hPos'] at hStep
+        exact hStep)) fun leafState s19 E19 ⟨_, hLeafPos, hChainAll⟩ => ?_
+  obtain ⟨activeHops, hHopsLe, hReaches⟩ := capReaches_of_hops
+    (fun h => w (vcHopBase s.nextWord dCred dReg h))
+    (fun h => CapRecVal.at w (vcCapPos s.nextWord dCred dReg h))
+    (fun h => CapRecVal.at w (vcHopBase s.nextWord dCred dReg h + 1)) hops hChainAll
+  rw [← qRootCap, ← hLeafPos] at hReaches
   refine SlabSoundAt.bind (SlabSound.at (assertEqVec_sound w pub.leafHolder leafState.1.holder) s19)
     fun _ s20 E20 hLeafHolder => ?_
   refine SlabSoundAt.bind (SlabSound.at (assertEqW_sound w pub.effOffset leafState.1.offset) s20)
@@ -1267,27 +1461,10 @@ theorem uniformBlindVcBody_soundAt (w : Nat → BitVec 64)
     fun _ s26 E26 hBusBool => ?_
   refine SlabSoundAt.bind (SlabSound.at (allocPrivWord_sound w) s26) fun busSchema s27 E27 _ => ?_
   refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 4) s27) fun busSalt s28 E28 _ => ?_
-  obtain ⟨pAttrs, m1⟩ := allocPrivVec_run w E1
-  obtain ⟨pBlind, m2⟩ := allocPrivVec_run w E2
-  obtain ⟨pCred, m3⟩ := allocPrivWord_run E3
-  have n4 := (absorbIntoSlotW_adv (keccakBase + 0 * 325) vcAttrTag
-    (WVec.ofSingle pub.schemaId ++w WVec.ofSingle pub.issuerEpoch ++w
-      pub.issuerPkDigest ++w attrs ++w holderBlind) poolDomain).of_run E4
-  have n5 := (emitRow_adv _).of_run E5
-  have n6 := (foldRangeM_adv dCred attrLeaf _ fun t cur =>
-    quadMerkleStepSlotW_adv (keccakBase + (1 + t) * 325) credLeafIdx t cur).of_run E6
-  have n7 := (emitRows_adv _).of_run E7
-  have n8 := (selectiveDisclose6W_adv pub.discloseMask pub.disclosedAttrs attrs).of_run E8
-  have n9 : s9.nextWord = s8.nextWord + 1 := congrArg (fun p => p.2.nextWord) E9
-  have n10 : s10.nextWord = s9.nextWord + 1 := congrArg (fun p => p.2.nextWord) E10
-  obtain ⟨pScope, m11⟩ := allocPrivWord_run E11
-  have n12 := (emitRow_adv _).of_run E12
-  have n13 := (absorbIntoSlotW_adv _ _ _ _).of_run E13
-  have n14 := (emitRows_adv _).of_run E14
-  have n15 := (emitRows_adv _).of_run E15
-  obtain ⟨pRoot, m16⟩ := allocCapRecW_run w E16
-  have n17 := (absorbIntoSlotW_adv _ _ _ _).of_run E17
-  have n18 := (emitRows_adv _).of_run E18
+  have pAttrs := (allocPrivVec_run w E1).1
+  have pBlind := (allocPrivVec_run w E2).1
+  have pCred := (allocPrivWord_run E3).1
+  have pScope := (allocPrivWord_run E11).1
   have n19 := (foldRangeM_adv hops (rootCap, rootCapId) _ fun h cur =>
     capFoldHopW_adv keccakBase dReg (3 + dCred + h * (2 + dReg)) pub.regRoot cur).of_run E19
   have n20 := (emitRows_adv _).of_run E20
@@ -1305,8 +1482,6 @@ theorem uniformBlindVcBody_soundAt (w : Nat → BitVec 64)
     rw [pCred, show s2.nextWord = s.nextWord + 9 by omega]; rfl
   have qScope : hasScopeMask.val w = w (s.nextWord + 18 + 20 * dCred) := by
     rw [pScope, show s10.nextWord = s.nextWord + 18 + 20 * dCred by omega]; rfl
-  have qRoot : (rootCap.eval w).words = wordsAt w (s.nextWord + 19 + 20 * dCred) 14 := by
-    rw [pRoot, show s15.nextWord = s.nextWord + 19 + 20 * dCred by omega]
   have hbb : s24.nextWord = vcBusBase s.nextWord dCred dReg hops := by
     unfold vcBusBase
     omega
@@ -1390,7 +1565,7 @@ theorem uniformBlindVcBody_soundAt (w : Nat → BitVec 64)
       · exact hBusOff hz
       · exact absurd ho hne
   }, qAttrs, qBlind, qCred, ?_, fun h => qScope.symm.trans (of_decide_eq_true h),
-    by rw [← qRoot], ?_, fun h => qBus.symm.trans (of_decide_eq_true h), qSchema, qSalt⟩
+    qRootCap, hLeafPos, hChainAll, ?_, fun h => qBus.symm.trans (of_decide_eq_true h), qSchema, qSalt⟩
   · intro h
     rcases hScopeBool with hz | ho
     · exact qScope.symm.trans hz
@@ -1552,8 +1727,11 @@ and any 4-ary capability grant registry `regLeaves` (`pool5Root dReg regLeaves`)
 trace of `uniformBlindVcCircuit dCred dReg hops` yields a valid blinded credential, satisfying
 selective disclosure, range predicate, scope binding, and `DRGLINK/BUS/v1` bus binding, whose
 attribute leaf is `SlotResolved` at its own `credLeafIdx` in `credLeaves`, together with a
-`≤ hops` attenuating chain of grants each `RegResolved` in `regLeaves`; the credential opening,
-scope and bus masks, bus salt and root capability are the trace's own words (`VcOpeningAt`). Each
+`≤ hops` attenuating chain of grants each `RegResolved` in `regLeaves`. Every opening is the
+trace's own words (`VcOpeningAt`): the credential opening, the scope and bus masks, the bus salt,
+the root capability, and each hop's mask, grant and resulting capability, the leaf capability
+being the last; the chain is stated hop by hop on those words against the registry leaves
+(`VcChainAt` with `RegResolved`). Each
 resolution is: the slot holds the leaf; or the leaf digest is the empty leaf; or a path from it
 reaches the root at its index and every such path, the trace's own included, has two colliding
 node calls. -/
@@ -1583,6 +1761,8 @@ theorem uniformBlindVcCircuit_sound
         disclosedAttrs rangeLo rangeHi scope scopeTag capRootDigest (pool5Root dReg regLeaves)
         leafHolder effOffset effBudget effExpiry effOps busPortCommit),
       VcOpeningAt w (47 + 325 * keccakSlotCount dCred dReg hops) v ∧
+      VcChainAt w (47 + 325 * keccakSlotCount dCred dReg hops) dCred dReg hops
+        (RegResolved dReg regLeaves) ∧
       PanZk.Authmesh.Pool5Spend.SlotResolved dCred credLeaves
         (vcAttrLeaf schemaId issuerEpoch issuerPkDigest v.attrs v.holderBlind)
         v.credLeafIdx.toNat ∧
@@ -1597,6 +1777,7 @@ theorem uniformBlindVcCircuit_sound
     effOffset effBudget effExpiry effOps busPortCommit
     hCredLen hPk hDiscA hSc hScT hCapR hRegLen hLeafH hBus w hsat
   exact ⟨v, hv,
+    fun h hh => (hv.2.2.2.2.2.2.2.1 h hh).mono (regMember4_extract dReg regLeaves hreg),
     PanZk.Authmesh.Pool5Spend.slotResolved_of_member dCred credLeaves hcred rfl v.hcredMember,
     capReaches_extract dReg regLeaves hreg v.hreaches⟩
 
@@ -1744,7 +1925,9 @@ end PanZk.Authmesh.UniformBlindVc
   PanZk.Authmesh.UniformBlindVc.absorbIntoSlotW_sound
   PanZk.Authmesh.UniformBlindVc.assertAttenuatesW_sound
   PanZk.Authmesh.UniformBlindVc.selectiveDisclose6W_sound
-  PanZk.Authmesh.UniformBlindVc.capFoldHopW_sound
+  PanZk.Authmesh.UniformBlindVc.capFoldHopW_soundAt
+  PanZk.Authmesh.UniformBlindVc.selectCapRecW_eval
+  PanZk.Authmesh.UniformBlindVc.capReaches_of_hops
   PanZk.Authmesh.UniformBlindVc.uniformBlindVcBody_soundAt
   PanZk.Authmesh.UniformBlindVc.uniformBlindVcCircuit_sat_implies_valid
   PanZk.Authmesh.UniformBlindVc.uniformBlindVcCircuit_sound
