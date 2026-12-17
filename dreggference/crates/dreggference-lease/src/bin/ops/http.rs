@@ -24,6 +24,7 @@ pub struct Response {
     pub content_type: String,
     pub cache: Option<&'static str>,
     pub location: Option<&'static str>,
+    pub extra_headers: &'static [(&'static str, &'static str)],
     pub length: Option<u64>,
     pub body: Box<dyn Read>,
 }
@@ -54,6 +55,7 @@ impl Response {
             content_type: JSON.into(),
             cache: Some("no-store"),
             location: None,
+            extra_headers: &[],
             length: Some(body.len() as u64),
             body: Box::new(Cursor::new(body)),
         }
@@ -87,6 +89,9 @@ impl Response {
         }
         if let Some(location) = self.location {
             write!(out, "Location: {location}\r\n")?;
+        }
+        for (name, value) in self.extra_headers {
+            write!(out, "{name}: {value}\r\n")?;
         }
         if !keep {
             out.write_all(b"Connection: close\r\n")?;

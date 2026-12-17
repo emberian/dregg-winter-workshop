@@ -292,6 +292,7 @@ fn fresh(header: &Value, now: u64) -> Result<()> {
 }
 
 fn snapshot(
+    network: u64,
     rpc: &mut Rpc<'_>,
     now: impl Fn() -> Result<u64>,
     vault: &Value,
@@ -300,9 +301,9 @@ fn snapshot(
     ignored: &str,
 ) -> Result<(Feed, String)> {
     ensure!(
-        vault["chainId"] == NETWORK
-            && lease["chainId"] == NETWORK
-            && number(&rpc("eth_chainId", json!([]))?)? == NETWORK,
+        vault["chainId"] == network
+            && lease["chainId"] == network
+            && number(&rpc("eth_chainId", json!([]))?)? == network,
         "wrong network"
     );
     let contracts = Contracts {
@@ -366,7 +367,7 @@ fn snapshot(
     // forwarded classifications only on the same fork and deployment.
     let mut known = HashMap::new();
     let mut rejected = HashSet::new();
-    if let Some(old) = previous.filter(|p| p.contracts == contracts && p.chain_id == NETWORK) {
+    if let Some(old) = previous.filter(|p| p.contracts == contracts && p.chain_id == network) {
         known.extend(
             old.transactions
                 .into_iter()
@@ -420,7 +421,7 @@ fn snapshot(
     fresh(&head, observed)?;
     Ok((
         Feed {
-            chain_id: NETWORK,
+            chain_id: network,
             head: last,
             first,
             safe,
@@ -450,7 +451,7 @@ fn refresh(
     } else {
         String::new()
     };
-    let (feed, skipped) = snapshot(rpc, now, vault, lease, previous, &ignored)?;
+    let (feed, skipped) = snapshot(NETWORK, rpc, now, vault, lease, previous, &ignored)?;
     let bytes = serde_json::to_vec(&feed)?;
     ensure!(bytes.len() <= 256 * 1024, "activity exceeds gateway limit");
     // A different service account reads the public snapshot. Keep the
@@ -473,8 +474,58 @@ fn refresh(
     Ok(feed)
 }
 
+// Isolated operator rehearsal. Never write an Anvil view into the public
+// feed. Use the local chain clock so a simulated lease expiry can be read.
+fn anvil_snapshot(port: u16, vault: &Path, lease: &Path) -> Result<()> {
+    let endpoint = format!("http://127.0.0.1:{port}");
+    let client = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout(std::time::Duration::from_secs(15))
+        .build();
+    let mut rpc = |method: &str, params: Value| -> Result<Value> {
+        let response = client
+            .post(&endpoint)
+            .set("Content-Type", "application/json")
+            .send_string(
+                &json!({"jsonrpc":"2.0","method":method,"id":1,"params":params}).to_string(),
+            )?;
+        let reply: Value = serde_json::from_reader(response.into_reader())?;
+        reply.get("result").cloned().context("no local RPC result")
+    };
+    let version = rpc("web3_clientVersion", json!([]))?;
+    ensure!(
+        version
+            .as_str()
+            .is_some_and(|v| v.to_lowercase().starts_with("anvil")),
+        "expected Anvil"
+    );
+    let now = number(&rpc("eth_getBlockByNumber", json!(["latest", false]))?["timestamp"])?;
+    let (feed, _) = snapshot(
+        31337,
+        &mut rpc,
+        || Ok(now),
+        &serde_json::from_reader(File::open(vault)?)?,
+        &serde_json::from_reader(File::open(lease)?)?,
+        None,
+        "",
+    )?;
+    println!("{}", serde_json::to_string(&feed)?);
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args: Vec<PathBuf> = env::args_os().skip(1).map(PathBuf::from).collect();
+    if let [flag, port, vault, lease] = args.as_slice() {
+        ensure!(
+            flag.as_os_str() == "--local-anvil",
+            "expected --local-anvil PORT VAULT LEASE"
+        );
+        return anvil_snapshot(
+            port.to_str().context("expected numeric port")?.parse()?,
+            vault,
+            lease,
+        );
+    }
     let [vault, lease, path] = args.as_slice() else {
         bail!("usage: eth-activity ethereum-deployment.json inference-deployment.json feed.json");
     };
