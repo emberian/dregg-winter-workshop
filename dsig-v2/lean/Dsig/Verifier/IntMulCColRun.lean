@@ -277,4 +277,204 @@ theorem cT7_eq : cT7 env t3 = St.mk ((cT6 env t3).s ++ [(env.P (env.ch.take (cT6
 
 end Tokens67
 
+/-! ## The public twisted sum -/
+
+section Twist
+
+variable (env)
+
+/-- `γ`: the `kb` entries after the claims `A_g`. -/
+noncomputable def gam (t3 : Tok env) : List F :=
+  vec (cT6 env t3).s (cT5 env t3).s.length (decode env.w).kb
+
+/-- Product `k` of group `g`'s part of the public twisted sum. -/
+noncomputable def fsG (t3 : Tok env) (g k : Nat) : F :=
+  sumTo (fun i => mul (eqTab (gam env t3) ((decode env.w).cOff g + blockOff ((decode env.w).grp g).lb k + i))
+    (sqIter ((msg3 t3).getD ((decode env.w).cOff g + blockOff ((decode env.w).grp g).lb k + i) zero)
+      (((decode env.w).grp g).lb k - 1 - i))) (((decode env.w).grp g).lb k)
+
+/-- `Σ_{c < LB} eq(γ, c) ŝ_c^(2^j_c)`, `twistStep`'s sum. -/
+noncomputable def twTot (t3 : Tok env) : F :=
+  sumTo (fun c => mul (eqTab (gam env t3) c) (sqIter ((msg3 t3).getD c zero) ((decode env.w).jcol c)))
+    (decode env.w).LB
+
+end Twist
+
+omit [LawfulIntegralDomain F] [DecidableEq F] in
+/-- Column `cOff g + col_k + i`'s twist is `lb_k - 1 - i`. -/
+theorem jcol_blocks (P : Plan) (g k i : Nat) (hg : g < P.G) (hk : k < (P.grp g).K) (hi : i < (P.grp g).lb k) :
+    P.jcol (P.cOff g + (blockOff (P.grp g).lb k + i)) = (P.grp g).lb k - 1 - i := by
+  unfold Plan.jcol Plan.colOf Plan.cOff
+  have h1 : blockOff (P.grp g).lb k + i < P.LBg g := blockOff_lt _ hk hi
+  rw [blockOf_off P.LBg P.G g _ hg h1]
+  unfold Shape.jcol Shape.kcol Shape.icol
+  rw [blockOf_off _ _ k i hk hi]
+
+theorem twTot_blocks (t3 : Tok env) :
+    twTot env t3 = sumTo (fun g => sumTo (fsG env t3 g) ((decode env.w).grp g).K) (decode env.w).G := by
+  unfold twTot
+  rw [show (decode env.w).LB = blockOff (decode env.w).LBg (decode env.w).G from rfl, sumTo_blocks]
+  apply sumTo_congr
+  intro g hg
+  rw [show (decode env.w).LBg g = blockOff ((decode env.w).grp g).lb ((decode env.w).grp g).K from rfl, sumTo_blocks]
+  apply sumTo_congr
+  intro k hk
+  apply sumTo_congr
+  intro i hi
+  rw [show (decode env.w).cOff g + blockOff ((decode env.w).grp g).lb k + i
+      = blockOff (decode env.w).LBg g + (blockOff ((decode env.w).grp g).lb k + i) by unfold Plan.cOff; omega,
+    ← show (decode env.w).cOff g = blockOff (decode env.w).LBg g from rfl, jcol_blocks _ g k i hg hk hi]
+
+/-- `f (… (f a 0) …) (n - 1)` satisfies `I n` when each step keeps `I`. -/
+theorem loop_pred {α : Type} (n : Nat) (f : α → UInt64 → α) (I : Nat → α → Prop) (hn : n < 2 ^ 64) (a : α)
+    (h0 : I 0 a) (hs : ∀ j b, j < n → I j b → I (j + 1) (f b (UInt64.ofNat j))) :
+    I n (IntMulC.loop (UInt64.ofNat n) f 0 a) := by
+  rw [loop_eq, u_ofNat hn]
+  suffices h : ∀ j, j ≤ n → I j ((List.range j).foldl (fun b k => f b (UInt64.ofNat k)) a) from h n (Nat.le_refl n)
+  intro j hj
+  induction j with
+  | zero => exact h0
+  | succ j ih => rw [List.range_succ, List.foldl_append]; exact hs j _ (by omega) (ih (by omega))
+
+theorem getD_pre {l l' : List F} (h : l <+: l') {n : Nat} (hn : n < l.length) : l'.getD n zero = l.getD n zero := by
+  obtain ⟨r, rfl⟩ := h; exact getD_left _ _ _ hn
+
+theorem vec_pre {l l' : List F} (h : l <+: l') {b n : Nat} (hb : b + n ≤ l.length) : vec l' b n = vec l b n := by
+  obtain ⟨r, rfl⟩ := h; exact vec_left _ _ _ _ hb
+
+section Tokens8
+
+variable (hW : WordsOk env.w) (t3 : Tok env)
+include hW
+
+theorem cT4_len : (cT4 env t3).s.length = t3.s.length + (decode env.w).LB := by
+  rw [cT4_eq hW t3]; simp
+
+theorem cT5_len (h : SS env ≤ t3.s.length) (hL : t3.s.length < 2 ^ 40) :
+    (cT5 env t3).s.length = t3.s.length + (decode env.w).LB + 2 * (decode env.w).G := by
+  rw [cT5_eq hW t3 h hL]
+  simp only [List.length_append, cT4_len hW t3, flatMap_length (aBlock env t3) 2 (fun _ => rfl)]
+  omega
+
+omit hW in
+theorem cT7_len : (cT7 env t3).s.length = (cT6 env t3).s.length + 1 := by rw [cT7_eq]; simp
+
+omit hW in
+theorem cT7_d : (cT7 env t3).d = (cT6 env t3).d := by rw [cT7_eq]
+
+omit hW in
+theorem cT7_ok : (cT7 env t3).ok = (cT6 env t3).ok := by rw [cT7_eq]
+
+/-- `t3`'s list is a prefix of the column phase's lists up to `Q`. -/
+theorem pre47 (h : SS env ≤ t3.s.length) (hL : t3.s.length < 2 ^ 40) :
+    t3.s <+: (cT4 env t3).s ∧ (cT4 env t3).s <+: (cT5 env t3).s ∧ (cT5 env t3).s <+: (cT6 env t3).s ∧
+      (cT6 env t3).s <+: (cT7 env t3).s := by
+  refine ⟨by rw [cT4_eq hW t3]; exact List.prefix_append _ _, by rw [cT5_eq hW t3 h hL]; exact List.prefix_append _ _,
+    ?_, by rw [cT7_eq]; exact List.prefix_append _ _⟩
+  unfold cT6
+  rw [kb_eq hW]
+  exact loop_pred (decode env.w).kb _ (fun _ (t' : Tok env) => (cT5 env t3).s <+: t'.s)
+    (by have := kb_le' hW; omega) _ (List.prefix_refl _)
+    (fun j b _ hb => hb.trans (by rw [draw_def]; exact List.prefix_append _ _))
+
+omit hW in
+theorem off_lt (len : Nat → Nat) {K k i : Nat} (hk : k < K) (hi : i ≤ len k) : blockOff len k + i ≤ blockOff len K := by
+  have h1 : blockOff len (k + 1) ≤ blockOff len K := blockOff_mono len hk
+  have h1' : blockOff len k + len k ≤ blockOff len K := h1
+  omega
+
+/-- **The public twisted sum**: `twistPublic` pushes `1 + 2 K` entries, the last `twTot`. -/
+theorem cT8_eq (h : SS env ≤ t3.s.length) (hL : t3.s.length < 2 ^ 40) :
+    (cT8 env t3).d = (cT7 env t3).d ∧ (cT8 env t3).ok = (cT7 env t3).ok ∧
+      ∃ L, (cT8 env t3).s = (cT7 env t3).s ++ L ∧ L.length = 1 + 2 * (decode env.w).K ∧
+        L.getD (2 * (decode env.w).K) zero = twTot env t3 := by
+  obtain ⟨p4, p5, p6, p7⟩ := pre47 hW t3 h hL
+  have hG := G_lt hW
+  have hLB := LB_le hW
+  have hK := K_le hW
+  have hkb := kb_le' hW
+  have l5 := cT5_len hW t3 h hL
+  have l6 := cT6_len hW t3
+  have l7 := cT7_len t3
+  have l4 := cT4_len hW t3
+  have hγ : ∀ (t : Tok env), (cT7 env t3).s <+: t.s →
+      vec t.s (cT5 env t3).s.length (decode env.w).kb = gam env t3 := fun t ht => by
+    unfold gam; rw [vec_pre (p7.trans ht) (by omega)]
+  have hs : ∀ (t : Tok env), (cT7 env t3).s <+: t.s → ∀ c, c < (decode env.w).LB →
+      t.s.getD (t3.s.length + c) zero = (msg3 t3).getD c zero := fun t ht c hc => by
+    rw [getD_pre ((p5.trans (p6.trans p7)).trans ht) (by omega), cT4_eq hW t3, getD_mid,
+      IntMulCSound.getD_range_map _ _ _ hc]
+  let S := fun g => sumTo (fsG env t3 g) ((decode env.w).grp g).K
+  let Ii : Nat → Nat → Tok env → Prop := fun g k t => t.d = (cT7 env t3).d ∧ t.ok = (cT7 env t3).ok ∧
+    ∃ L, t.s = (cT7 env t3).s ++ L ∧ L.length = 1 + 2 * ((decode env.w).kOff g + k) ∧
+      L.getD (2 * ((decode env.w).kOff g + k)) zero = add (sumTo S g) (sumTo (fsG env t3 g) k)
+  suffices hI : Ii (decode env.w).G 0 (cT8 env t3) by
+    obtain ⟨hd, hok, L, hs, hl, hv⟩ := hI
+    refine ⟨hd, hok, L, hs, hl, ?_⟩
+    rw [twTot_blocks]
+    exact hv.trans (add_zero _)
+  unfold cT8 IntMulC.twistPublic
+  rw [gOf_eq (env := env)]
+  refine loop_pred (decode env.w).G _ (fun g t => Ii g 0 t) (by omega) _
+    ⟨rfl, rfl, [zero], by simp, rfl, (add_zero _).symm⟩ ?_
+  intro j b hj hb
+  rw [kOf_eq hW j hj]
+  have hKj := K_lt hW j hj
+  have hconv : ∀ t, Ii j ((decode env.w).grp j).K t → Ii (j + 1) 0 t := by
+    intro t hIj
+    obtain ⟨hd, hok, L, hsL, hlen, hv⟩ := hIj
+    refine ⟨hd, hok, L, hsL, ?_, ?_⟩
+    · rw [hlen]; rfl
+    · rw [show 2 * ((decode env.w).kOff (j + 1) + 0) = 2 * ((decode env.w).kOff j + ((decode env.w).grp j).K) from rfl, hv,
+        show sumTo (fsG env t3 (j + 1)) 0 = zero from rfl, add_zero]
+      rfl
+  refine hconv _ (loop_pred ((decode env.w).grp j).K _ (fun k t => Ii j k t) (by omega) b hb (fun k b hk hb => ?_))
+  · obtain ⟨hd, hok, L, hsL, hlen, hv⟩ := hb
+    have hkK : (decode env.w).kOff j + k < (decode env.w).K := blockOff_lt (decode env.w).Kg hj hk
+    have hlb := lb_bd hW j hj k hk
+    have hc0 : (decode env.w).cOff j + blockOff ((decode env.w).grp j).lb k + ((decode env.w).grp j).lb k
+        ≤ (decode env.w).LB := by
+      have := off_lt ((decode env.w).grp j).lb hk (Nat.le_refl _)
+      have := off_lt (decode env.w).LBg hj (Nat.le_refl _)
+      unfold Plan.cOff Plan.LB
+      have e : (decode env.w).LBg j = blockOff ((decode env.w).grp j).lb ((decode env.w).grp j).K := rfl
+      omega
+    have hbl : b.s.length = (cT7 env t3).s.length + 1 + 2 * ((decode env.w).kOff j + k) := by
+      rw [hsL, List.length_append, hlen]; omega
+    have hpre : (cT7 env t3).s <+: b.s := by rw [hsL]; exact List.prefix_append _ _
+    simp only []
+    rw [colOf_eq hW j hj k (Nat.le_of_lt hk), lbOf_eq hW j hj k hk, len_def, len_def, kb_eq hW,
+      frobSum_eq _ _ _ _ _ _ (by rw [u_ofNat (by omega), u_ofNat (by omega)]; omega)
+        (by rw [u_ofNat (by omega), u_ofNat (by omega), u_ofNat (by omega)]; omega)]
+    rw [u_ofNat (show (cT5 env t3).s.length < 2 ^ 64 by omega), u_ofNat (show (decode env.w).kb < 2 ^ 64 by omega),
+      u_ofNat (show (decode env.w).cOff j + blockOff ((decode env.w).grp j).lb k < 2 ^ 64 by omega),
+      u_ofNat (show t3.s.length < 2 ^ 64 by omega), u_ofNat (show ((decode env.w).grp j).lb k < 2 ^ 64 by omega),
+      hγ b hpre]
+    have hX : sumTo (fun i => mul (eqTab (gam env t3) ((decode env.w).cOff j + blockOff ((decode env.w).grp j).lb k + i))
+        (sqIter (b.s.getD (t3.s.length + ((decode env.w).cOff j + blockOff ((decode env.w).grp j).lb k) + i) zero)
+          (((decode env.w).grp j).lb k - 1 - i))) (((decode env.w).grp j).lb k) = fsG env t3 j k := by
+      unfold fsG
+      apply sumTo_congr
+      intro i hi
+      rw [show t3.s.length + ((decode env.w).cOff j + blockOff ((decode env.w).grp j).lb k) + i
+          = t3.s.length + ((decode env.w).cOff j + blockOff ((decode env.w).grp j).lb k + i) by omega,
+        hs b hpre _ (by omega)]
+    rw [hX]
+    have htop : (IntMulC.top (H := Model env) b : F) = add (sumTo S j) (sumTo (fsG env t3 j) k) := by
+      simp only [IntMulC.top, get_def, len_def]
+      rw [u_sub (by rw [u_ofNat (by omega)]; simp; omega), u_ofNat (by omega), show (1 : UInt64).toNat = 1 from rfl,
+        hsL, show ((cT7 env t3).s ++ L).length - 1 = (cT7 env t3).s.length + 2 * ((decode env.w).kOff j + k) by
+          rw [List.length_append, hlen]; omega, getD_mid, hv]
+    simp only [push_def]
+    rw [top_eq _ _ (by omega), htop]
+    refine ⟨hd, hok, L ++ [fsG env t3 j k, add (add (sumTo S j) (sumTo (fsG env t3 j) k)) (fsG env t3 j k)],
+      by rw [hsL]; simp, by simp [hlen]; omega, ?_⟩
+    rw [show 2 * ((decode env.w).kOff j + (k + 1)) = L.length + 1 by rw [hlen]; omega,
+      show L ++ [fsG env t3 j k, add (add (sumTo S j) (sumTo (fsG env t3 j) k)) (fsG env t3 j k)]
+        = L ++ [fsG env t3 j k] ++ [add (add (sumTo S j) (sumTo (fsG env t3 j) k)) (fsG env t3 j k)] by simp,
+      getD_concat _ _ _ (by simp), add_assoc]
+    rfl
+
+end Tokens8
+
 end Dsig.Verifier.IntMulCColRun
