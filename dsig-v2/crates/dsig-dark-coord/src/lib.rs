@@ -9,6 +9,7 @@
 #![deny(warnings)]
 
 mod active;
+pub mod authmesh_gate;
 #[cfg(all(test, unix))]
 mod bundle_proof;
 pub mod cce;

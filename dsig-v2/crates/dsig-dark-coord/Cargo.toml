@@ -17,6 +17,8 @@ dsig-realcrypto = { path = "../dsig-realcrypto" }
 dsig-slab = { path = "../dsig-slab" }
 dsig-whir = { path = "../dsig-whir" }
 dsig-certs = { path = "../dsig-certs" }
+dregg-authmesh = { workspace = true }
+dreggference-wire = { workspace = true }
 num-bigint = "0.4"
 num-integer = "0.1"
 num-rational = "0.4"

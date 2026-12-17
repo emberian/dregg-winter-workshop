@@ -201,7 +201,7 @@ impl RegionScope {
         out
     }
 
-    /// Compute the canonical `32 B` `DRGRABE1` / `DRGWIBE1` `Authmesh` policy identifier binding
+    /// Compute the canonical `32 B` `DRGRABE1` `Authmesh` policy identifier binding
     /// `(root, self, required_ops, max_era)` — bit-identical to
     /// `panzk_passkey::prf_custody::compute_authmesh_policy_id`.
     pub fn authmesh_policy_id(&self, root: PrincipalId, required_ops: u64, max_era: u64) -> [u8; 32] {
