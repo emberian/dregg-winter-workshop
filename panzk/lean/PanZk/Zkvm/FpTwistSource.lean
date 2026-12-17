@@ -73,76 +73,15 @@ def Turn.sourcePinned (t : Turn) : Prop :=
   t.products = committedProducts t.digits ∧
   t.numMasks = committedSlots t.logK t.logT t.digits + 2*t.bitVars
 
-/-- Two parallel RAM leaves expose their own committed final roots, while
-each registered shape determines its own mask count. This theorem makes no
-claim that the continuation equations or PCS have been verified. -/
-theorem parallel_source_relation (first second : Turn)
-    (hfirst : first.sourcePinned) (hsecond : second.sourcePinned) :
-    first.initRoot = first.receiverInitRoot ∧
-    second.initRoot = second.receiverInitRoot ∧
-    first.twistFinal = first.receiverFinalRoot ∧
-    second.twistFinal = second.receiverFinalRoot ∧
-    first.numMasks =
-      24 + 2*first.logK + 2*first.logT*(first.digits+2) +
-        12*first.digits + 2*first.bitVars ∧
-    second.numMasks =
-      24 + 2*second.logK + 2*second.logT*(second.digits+2) +
-        12*second.digits + 2*second.bitVars := by
-  rcases hfirst with ⟨hfroot, hfinit, hffinal, _, _, hfd, _, _, hfmask⟩
-  rcases hsecond with ⟨hsroot, hsinit, hsfinal, _, _, hsd, _, _, hsmask⟩
-  constructor
-  · exact hfinit
-  constructor
-  · exact hsinit
-  constructor
-  · exact hfroot.trans hffinal
-  constructor
-  · exact hsroot.trans hsfinal
-  constructor
-  · rw [hfmask, committed_slots_formula _ _ _ hfd]
-  · rw [hsmask, committed_slots_formula _ _ _ hsd]
-
-/-- Exact missing book-to-source cut for the emitted q22 two-leaf book.
-The current source does not establish this predicate. The independent Twist
-verifier's `run_hidden` and `finish_slab` checks must also be extracted
-before its host `verify_umem_turn` call can be removed. -/
-def Q22TwistExtraction
-    (r : Dsig.ConcreteSecurity.BinPcsPlan.Row)
-    (heap : BitVec 64 → BitVec 64 × BitVec 64)
-    (sponge : List (BitVec 64) → Prop)
-    (first second : Turn) : Prop :=
-  ∀ rec : PanZk.Zkvm.SemVmRefine.SRec,
-    PanZk.Zkvm.SemVmRefine.BookSem
-      (PanZk.Zkvm.FpPcs.inlineBook r [] .parallel false [] [r]) heap sponge rec →
-    rec.region = 0#64 → rec.status = 0#64 →
-    first.sourcePinned ∧ second.sourcePinned ∧
-    first.index = 0 ∧ second.index = 0
-
-theorem q22_extracted_parallel_source
-    (r : Dsig.ConcreteSecurity.BinPcsPlan.Row)
-    (heap : BitVec 64 → BitVec 64 × BitVec 64)
-    (sponge : List (BitVec 64) → Prop)
-    (first second : Turn)
-    (hbook : Q22TwistExtraction r heap sponge first second)
-    (rec : PanZk.Zkvm.SemVmRefine.SRec)
-    (hsem : PanZk.Zkvm.SemVmRefine.BookSem
-      (PanZk.Zkvm.FpPcs.inlineBook r [] .parallel false [] [r]) heap sponge rec)
-    (hregion : rec.region = 0#64) (hstatus : rec.status = 0#64) :
-    first.initRoot = first.receiverInitRoot ∧
-    second.initRoot = second.receiverInitRoot ∧
-    first.twistFinal = first.receiverFinalRoot ∧
-    second.twistFinal = second.receiverFinalRoot ∧
-    first.numMasks =
-      24 + 2*first.logK + 2*first.logT*(first.digits+2) +
-        12*first.digits + 2*first.bitVars ∧
-    second.numMasks =
-      24 + 2*second.logK + 2*second.logT*(second.digits+2) +
-        12*second.digits + 2*second.bitVars := by
-  obtain ⟨hf, hs, _, _⟩ := hbook rec hsem hregion hstatus
-  exact parallel_source_relation first second hf hs
+/-! No theorem here relates `Turn.sourcePinned` to an accepted book. The
+registered parallel book checks only the Twist run's position, family and
+seal locator (`FpBank.checkRegisteredWithTwist`, `FpBank.checkSeal`). The
+turn's hidden run, its claim batch and its opening are verified by
+`dsig_slab::twist::verify_umem_turn` on the prover's side. The statement a
+book would have to enforce is `sourcePinned` of a turn *read from the
+parent's arena*, together with the bank relation of
+`PanZk.Zkvm.FpBankRelation` for the turn's own mask bank. -/
 
 #assert_std_axioms committed_slots_formula
-#assert_std_axioms parallel_source_relation
-#assert_std_axioms q22_extracted_parallel_source
 
 end PanZk.Zkvm.FpTwistSource
