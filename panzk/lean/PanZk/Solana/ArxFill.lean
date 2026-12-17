@@ -132,11 +132,18 @@ def baseVal (len b : Nat) (img : List UInt8) (k : Nat) : BitVec 64 :=
 theorem prog_length (v : List (BitVec 32)) : (PanZk.Solana.Blake3Arx.prog.eval v).length = 16 := by
   simp [Dsig.Compiler.Arx.Prog.eval, PanZk.Solana.Blake3Arx.prog]
 
-/-- **`TreeFill` from the run order.** -/
-theorem treeFill_of_order (h : TreeOrder) : TreeFill := by
-  refine ⟨fun len b img => fillRun PanZk.Solana.Blake3Arx.prog.eval (termInsts len b) (baseVal len b img),
-    fun len b img hl hl' himg w base agree => ?_⟩
-  obtain ⟨ord, inb⟩ := h len b hl hl'
+/-- The run's values: every compression of the image run in order from its base words. -/
+def fill0 (len b : Nat) (img : List UInt8) : Nat → BitVec 64 :=
+  fillRun PanZk.Solana.Blake3Arx.prog.eval (termInsts len b) (baseVal len b img)
+
+/-- **One image's compressions hold on the run** when their order closes at that length and base. -/
+theorem insts_of_order (len b : Nat) (img : List UInt8)
+    (h : Order (rootBase len b) (accBase len b) [] (termInsts len b) ∧
+      ∀ x ∈ termInsts len b, ∀ r ∈ x.1, (r < rootBase len b ∨ accBase len b ≤ r) → InBase len b r)
+    (w : Nat → BitVec 64) (base : TermBase len w b img)
+    (agree : ∀ k, rootBase len b ≤ k → k < accBase len b → w k = fill0 len b img k) :
+    ∀ x ∈ termInsts len b, InstSat w x := by
+  obtain ⟨ord, inb⟩ := h
   have lay : imageBase b = b + constCount + 8 ∧
       imageBase b + len / 4 + 2 = rootBase len b ∧ rootBase len b ≤ accBase len b ∧
       accBase len b + 2048 = xconstBase len b := by
@@ -170,6 +177,11 @@ theorem treeFill_of_order (h : TreeOrder) : TreeFill := by
   · rw [baseVal, if_neg (by omega), if_neg (by omega), if_neg (by omega), u_ofNat]
     have := base.ctr (r - xconstBase len b) (by omega)
     rwa [Nat.add_sub_cancel' c.1] at this
+
+/-- **`TreeFill` from the run order.** -/
+theorem treeFill_of_order (h : TreeOrder) : TreeFill :=
+  ⟨fun len b img => fill0 len b img, fun len b img hl hl' _ w base agree =>
+    insts_of_order len b img (h len b hl hl') w base agree⟩
 
 /-! ## The order as a check -/
 
