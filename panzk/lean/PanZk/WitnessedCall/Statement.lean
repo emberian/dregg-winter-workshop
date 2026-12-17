@@ -1,4 +1,5 @@
 import PanZk.WitnessedCall.Json
+import PqTlsn.Spec.Records
 
 /-! # `PanZk.WitnessedCall.Statement` — what a witnessed call establishes
 
@@ -27,7 +28,7 @@ credential can check three things:
 
 Nothing in the relation makes a server say anything. It rests on the notary's signed statement,
 checked natively and outside the proof: at least `threshold` of the pinned seat keys signed
-`inst.statement` (ML-DSA-87 under the context `pqtlsn/statement/v1`), and the verifier
+`inst.statement` (ML-DSA-87 under the context `pqtlsn/statement/v2`), and the verifier
 re-validates the certificate chain for `inst.serverName` under roots it chooses. Then, **if
 fewer than `threshold` seats deviate and the WebPKI key for the name is the provider's**,
 pqtlsn's receipt attests that a server holding that name's certificate key completed the
@@ -36,15 +37,13 @@ the response records were fixed before anyone on the prover's side held
 `server_application_traffic_secret_0` (`pqtlsn_mpc::receipt`). The relation adds that those
 records say what the certificate claims.
 
-Two parts of this rest on things pqtlsn does not sign today, and the relation names them as
-public inputs it needs the notary to sign:
+The statement (version 2) signs `cats_commit`, the commitment to the client application traffic
+secret `CATS_0` the request records were sealed under, beside `sats_commit`; the notary computes
+both inside its joint computation and releases the secrets to the prover only after the response
+is committed. So the request records are the ones that exist under the committed client secret.
 
-* `inst.catsCommit`, a commitment to the client application traffic secret under which the
-  request records were sealed (`CATS_0`, or `CATS_1` after a key-update split). pqtlsn commits
-  to `SATS_0` in the statement and to `CATS_1` only inside each seat
-  (`pqtlsn_mpc::keyupdate::client_update_commitment`, not in the 355 signed bytes). Until a
-  statement signs it, part 1 rests on the prover: anyone holding the client key can seal
-  other request records.
+One part rests on something no statement signs:
+
 * What the server *received*: with the prover holding the connection, a prefix of the request
   records (no proper prefix of a request in pqtlsn's grammar is a complete HTTP request); with a
   seat holding it, exactly those records on that seat's word (the statement's binding byte).
@@ -67,13 +66,17 @@ secrets, the records' plaintext. The length of each hidden value is not hidden b
 it); a certificate that should hide lengths keeps the receipt private and the records a witness,
 as here.
 
-## Primitives
+## Formats and primitives
 
-`Primitives` names the standard functions the relation reads (Keccak-256, HKDF-Expand-Label over
+The statement's bytes and fields, the digests it carries and the commitment to a direction's
+records are pqtlsn's own Lean definitions (`PqTlsn.Spec.Wire`, `PqTlsn.Spec.Records`, on
+`List UInt8`, Keccak-256 as `PqTlsn.Spec.Keccak.keccak256Sponge`), which pqtlsn ties to its Rust
+crate `pqtlsn-wire` by known answers; the relation reads them through `toU8`.
+
+`Primitives` names the other standard functions the relation reads (HKDF-Expand-Label over
 SHA-256, the ChaCha20-Poly1305 open, the value commitment). They are parameters of this
-definition; the Lean specifications they are to be instantiated with are
-`PanZk.Keccak.Keccak256Slab`, `Dsig.Emit.RealCrypto.sha256Compress` and the RFC 8439 functions
-behind `PanZk.ZkTls.ChaChaPolyEmit`. No theorem below depends on them.
+definition; `Primitives.lean` gives their standard definitions (`realPrimitives`). No theorem
+below depends on them.
 -/
 
 namespace PanZk.WitnessedCall
@@ -97,12 +100,16 @@ def leNat (b : Bytes) : Nat := b.foldr (fun x acc => x + 256 * acc) 0
 /-- Bytes `off .. off + len`. -/
 def slice (b : Bytes) (off len : Nat) : Bytes := (b.drop off).take len
 
+/-- Bytes as `UInt8`s (the form of pqtlsn's specifications). -/
+def toU8 (b : Bytes) : List UInt8 := b.map UInt8.ofNat
+
+/-- `UInt8`s as bytes. -/
+def ofU8 (b : List UInt8) : Bytes := b.map (·.toNat)
+
 /-! ## 1. Primitives -/
 
 /-- The standard functions the relation reads. -/
 structure Primitives where
-  /-- Keccak-256 (the original padding, as `pqtlsn_wire::Keccak`). -/
-  keccak256 : Bytes → Bytes
   /-- RFC 8446 §7.1 `HKDF-Expand-Label(secret, label, context, length)` over SHA-256. -/
   hkdfExpandLabel : Bytes → Bytes → Bytes → Nat → Bytes
   /-- RFC 8439 §2.8 `AEAD_CHACHA20_POLY1305` decryption: key, nonce, additional data,
@@ -112,94 +119,15 @@ structure Primitives where
   (`TurboSHAKE256(salt ‖ value, 0x2A)[0..32]`, as `Dsig.CallTree.CallTree.zkSegmentCommit`). -/
   valueCommit : Bytes → Bytes → Bytes
 
-/-! ## 2. The notary's signed statement (`pqtlsn/statement` v1) -/
+/-! ## 2. The notary's signed statement and the records' commitment
 
-/-- The fields of a 355-byte shared statement (kinds 1, 2, 4), `pqtlsn_wire::statement`. -/
-structure PqStatement where
-  kind : Nat
-  sid : Bytes
-  context : Bytes
-  timeUnix : Nat
-  group : Nat
-  suite : Nat
-  serverId : Bytes
-  template : Bytes
-  reqCommit : Bytes
-  satsCommit : Bytes
-  seatKeys : Bytes
-  shareRoot : Bytes
-  engine : Nat
-  binding : Nat
-  split : Nat
-  seats : Nat
-  threshold : Nat
-  transcriptId : Bytes
-  /-- `resp_commit` for kind 1, `pad_commit` for kind 2, `masked_commit` for kind 4. -/
-  release : Bytes
+Not defined here: `PqTlsn.Spec.Wire.parse` reads the 387 signed bytes of a `pqtlsn/statement`
+version 2 into its fields (`Shared`, with `Core`'s `sid`, `suite`, `serverId`, `reqCommit`,
+`satsCommit`, `catsCommit` and the `Release` it names), `PqTlsn.Spec.Wire.serverId`,
+`satsCommitment` and `catsCommitment` are the digests those fields hold, and
+`PqTlsn.Spec.Records.commitment domain sid records` is the commitment to a direction's records. -/
 
-/-- Read a statement: tag `pqtlsn/statement`, version 1, a shared kind, 355 bytes. -/
-def PqStatement.parse (b : Bytes) : Option PqStatement :=
-  let u16 (off : Nat) := leNat (slice b off 2)
-  if b.length = 355 ∧ slice b 0 16 = ascii "pqtlsn/statement" ∧ slice b 16 1 = [1] ∧
-      (slice b 17 1 = [1] ∨ slice b 17 1 = [2] ∨ slice b 17 1 = [4]) then
-    some {
-      kind := leNat (slice b 17 1), sid := slice b 18 32, context := slice b 50 32,
-      timeUnix := leNat (slice b 82 8), group := u16 90, suite := u16 92,
-      serverId := slice b 94 32, template := slice b 126 32, reqCommit := slice b 158 32,
-      satsCommit := slice b 190 32, seatKeys := slice b 222 32, shareRoot := slice b 254 32,
-      engine := leNat (slice b 286 1), binding := leNat (slice b 287 1),
-      split := leNat (slice b 288 1), seats := leNat (slice b 289 1),
-      threshold := leNat (slice b 290 1), transcriptId := slice b 291 32,
-      release := slice b 323 32 }
-  else none
-
-/-- `Keccak-256("pqtlsn/server" ‖ len ‖ name ‖ SHA-256(SPKI))`. -/
-def serverId (P : Primitives) (name spkiSha256 : Bytes) : Bytes :=
-  P.keccak256 (ascii "pqtlsn/server" ++ [name.length] ++ name ++ spkiSha256)
-
-/-- `Keccak-256("pqtlsn/sats" ‖ SATS_0)`. -/
-def satsCommitment (P : Primitives) (sats : Bytes) : Bytes :=
-  P.keccak256 (ascii "pqtlsn/sats" ++ sats)
-
-/-- The commitment to a client traffic secret a statement would sign (the counterpart of
-`satsCommitment`; not in pqtlsn's statement today). -/
-def catsCommitment (P : Primitives) (cats : Bytes) : Bytes :=
-  P.keccak256 (ascii "pqtlsn/cats" ++ cats)
-
-/-! ## 3. The records' commitment (`pqtlsn_wire::records`, `pqtlsn_wire::merkle`) -/
-
-/-- RFC 6962 `MTH` over 32-byte leaves with inner node `Keccak-256("pqtlsn/node" ‖ l ‖ r)`;
-the empty tree's root is zero. -/
-def mth (P : Primitives) : List Bytes → Bytes
-  | [] => List.replicate 32 0
-  | [x] => x
-  | x :: y :: rest =>
-    let k := 2 ^ Nat.log2 (rest.length + 1)
-    have hk1 : 1 ≤ k := Nat.one_le_two_pow
-    have hk2 : k ≤ rest.length + 1 := Nat.log2_self_le (by omega)
-    P.keccak256 (ascii "pqtlsn/node" ++ mth P ((x :: y :: rest).take k) ++
-      mth P ((x :: y :: rest).drop k))
-termination_by xs => xs.length
-decreasing_by
-  all_goals (simp only [List.length_take, List.length_drop, List.length_cons]; omega)
-
-/-- A protected record's header-and-tag leaf and 64-byte ciphertext chunk leaves, under its tree. -/
-def recordRoot (P : Primitives) (i : Nat) (rec : Bytes) : Bytes :=
-  let header := rec.take 5
-  let ct := (rec.drop 5).take (rec.length - 5 - 16)
-  let tag := rec.drop (rec.length - 16)
-  let chunks := (List.range ((ct.length + 63) / 64)).map fun j => slice ct (64 * j) 64
-  let leaves := P.keccak256 (ascii "pqtlsn/rhdr" ++ leBytes 4 i ++ header ++ tag) ::
-    (List.range chunks.length).zipWith
-      (fun j c => P.keccak256 (ascii "pqtlsn/chunk" ++ leBytes 4 i ++ leBytes 4 j ++ c)) chunks
-  mth P leaves
-
-/-- `Keccak-256(domain ‖ sid ‖ n (4, LE) ‖ MTH(record roots))`. -/
-def recordsCommitment (P : Primitives) (domain sid : Bytes) (recs : List Bytes) : Bytes :=
-  let roots := (List.range recs.length).zipWith (fun i r => recordRoot P i r) recs
-  P.keccak256 (domain ++ sid ++ leBytes 4 recs.length ++ mth P roots)
-
-/-! ## 4. Opening a direction's records (`TLS_CHACHA20_POLY1305_SHA256`, RFC 8446 §5) -/
+/-! ## 3. Opening a direction's records (`TLS_CHACHA20_POLY1305_SHA256`, RFC 8446 §5) -/
 
 /-- Key and IV of a traffic secret (RFC 8446 §7.3). -/
 def trafficKeyIv (P : Primitives) (secret : Bytes) : Bytes × Bytes :=
@@ -238,7 +166,7 @@ def appStream (P : Primitives) : Bytes → Nat → List Bytes → Option Bytes
       | _ => none
     else none
 
-/-! ## 5. HTTP/1.1 -/
+/-! ## 4. HTTP/1.1 -/
 
 /-- Decimal digits of `n`. -/
 def decimal (n : Nat) : Bytes := (Nat.toDigits 10 n).map (·.toNat)
@@ -332,7 +260,7 @@ def sseData (b : Bytes) : List Bytes :=
   let lines := (b.splitOn 10)
   lines.filterMap fun l => if slice l 0 6 = ascii "data: " then some (l.drop 6) else none
 
-/-! ## 6. Reading the response and revealing parts of it -/
+/-! ## 5. Reading the response and revealing parts of it -/
 
 /-- How the body is read. -/
 inductive ResponseForm where
@@ -379,7 +307,7 @@ inductive Reveal where
   template can carry the same commitment for the hole it fills with this value. -/
   | committed (path : List PathSeg) (c : Bytes)
 
-/-! ## 7. The relation -/
+/-! ## 6. The relation -/
 
 /-- What the verifier is told about hole `i` of the body template. -/
 inductive HoleView where
@@ -406,11 +334,8 @@ structure CallTemplate where
 structure CallInstance where
   /-- The server name the statement and the certificate chain are for. -/
   serverName : Bytes
-  /-- The 355 bytes the notary signed (its signatures are checked outside the relation). -/
+  /-- The 387 bytes the notary signed (its signatures are checked outside the relation). -/
   statement : Bytes
-  /-- The commitment to the client traffic secret that the notary must sign (see the module
-  documentation: not in pqtlsn's statement today). -/
-  catsCommit : Bytes
   template : CallTemplate
   form : ResponseForm
   reveals : List Reveal
@@ -432,6 +357,11 @@ structure CallWitness where
   /-- Salt of the commitment of the `k`-th reveal, when it is `committed`. -/
   revealSalts : Nat → Bytes
 
+/-- Every value of the witness's records and secrets is a byte, so `toU8` loses nothing. -/
+def CallWitness.InRange (w : CallWitness) : Prop :=
+  ByteRange w.spkiSha256 ∧ ByteRange w.cats ∧ ByteRange w.sats ∧
+    (∀ r ∈ w.requestRecords, ByteRange r) ∧ (∀ r ∈ w.responseRecords, ByteRange r)
+
 /-- The body's hole `i` agrees with what the verifier is told about it. -/
 def HoleAgrees (P : Primitives) (view : HoleView) (value salt : Bytes) : Prop :=
   Utf8 value ∧ ByteRange value ∧
@@ -447,15 +377,18 @@ def RevealHolds (P : Primitives) (doc : JVal) (salt : Bytes) : Reveal → Prop
 
 /-- **The witnessed-call relation.** -/
 def Holds (P : Primitives) (inst : CallInstance) (w : CallWitness) : Prop :=
-  ∃ st : PqStatement, PqStatement.parse inst.statement = some st ∧
+  ∃ (sh : PqTlsn.Spec.Wire.Shared) (respCommit : List UInt8),
+    ByteRange inst.statement ∧ ByteRange inst.serverName ∧ w.InRange ∧
+    PqTlsn.Spec.Wire.parse (toU8 inst.statement) = some (.shared sh) ∧
     -- the session: a relayed release (the statement signs the response commitment) over
     -- `TLS_CHACHA20_POLY1305_SHA256`, with the named server
-    st.kind = 1 ∧ st.suite = 0x1303 ∧
-    st.serverId = serverId P inst.serverName w.spkiSha256 ∧
-    -- the request: the records the statement commits to, opened under the committed client
-    -- secret, are the template's head and the template's body with its holes filled
-    st.reqCommit = recordsCommitment P (ascii "pqtlsn/req/v1") st.sid w.requestRecords ∧
-    inst.catsCommit = catsCommitment P w.cats ∧
+    sh.release = .relayed respCommit ∧ sh.core.suite = 0x1303 ∧
+    PqTlsn.Spec.Wire.serverId (toU8 inst.serverName) (toU8 w.spkiSha256) = some sh.core.serverId ∧
+    -- the request: the records the statement commits to, opened under the client secret the
+    -- statement commits to, are the template's head and the template's body with its holes filled
+    PqTlsn.Spec.Records.commitment PqTlsn.Spec.Records.requestDomain sh.core.sid
+      (w.requestRecords.map toU8) = some sh.core.reqCommit ∧
+    sh.core.catsCommit = PqTlsn.Spec.Wire.catsCommitment (toU8 w.cats) ∧
     (∀ i, HoleAgrees P (inst.template.holes i) (w.holeValues i) (w.holeSalts i)) ∧
     (∀ i, HeaderSafe (w.credentials i)) ∧
     inst.template.body.NumsOk ∧ inst.template.body.KeysDistinct ∧
@@ -465,8 +398,9 @@ def Holds (P : Primitives) (inst : CallInstance) (w : CallWitness) : Prop :=
     -- the response: the records the statement commits to, opened under the committed server
     -- secret, are one whole HTTP/1.1 response ended by `close_notify`; its body reads as the
     -- document every reveal is about
-    st.release = recordsCommitment P (ascii "pqtlsn/resp/v1") st.sid w.responseRecords ∧
-    st.satsCommit = satsCommitment P w.sats ∧
+    PqTlsn.Spec.Records.commitment PqTlsn.Spec.Records.responseDomain sh.core.sid
+      (w.responseRecords.map toU8) = some respCommit ∧
+    sh.core.satsCommit = PqTlsn.Spec.Wire.satsCommitment (toU8 w.sats) ∧
     ∃ plain resp doc, appStream P w.sats 0 w.responseRecords = some plain ∧
       readResponse plain = some resp ∧ resp.status = 200 ∧
       responseView inst.form resp.body = some doc ∧
@@ -476,7 +410,7 @@ def Holds (P : Primitives) (inst : CallInstance) (w : CallWitness) : Prop :=
 /-- A witnessed call `inst` has a witness when some witness satisfies the relation. -/
 def Witnessed (P : Primitives) (inst : CallInstance) : Prop := ∃ w, Holds P inst w
 
-/-! ## 8. What the relation pins about the request -/
+/-! ## 7. What the relation pins about the request -/
 
 /-- **The body a witnessed call attests is the template's document, filled.** Whatever the hidden
 values are, any witness's request body parses to the template with those strings in its holes:
@@ -484,7 +418,7 @@ no extra member, no changed key, no changed number or literal (`parse_render`). 
 theorem witnessed_body_reads_as_template (P : Primitives) (inst : CallInstance) (w : CallWitness)
     (h : Holds P inst w) :
     parse (render w.holeValues inst.template.body.skel) = some (inst.template.body.fill w.holeValues) := by
-  obtain ⟨_, _, _, _, _, _, _, _, _, hnums, _⟩ := h
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, hnums, _⟩ := h
   exact parse_render _ _ hnums
 
 /-- Shown holes hold the shown values, and committed holes hold values whose escaped form opens
@@ -492,7 +426,7 @@ the commitment: the verifier's view of the body pins every shown string exactly.
 theorem witnessed_shown_hole (P : Primitives) (inst : CallInstance) (w : CallWitness)
     (h : Holds P inst w) (i : Nat) (v : Bytes) (hv : inst.template.holes i = .shown v) :
     w.holeValues i = v := by
-  obtain ⟨_, _, _, _, _, _, _, hholes, _⟩ := h
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, hholes, _⟩ := h
   have := hholes i
   rw [hv] at this
   exact this.2.2
@@ -501,7 +435,7 @@ theorem witnessed_shown_hole (P : Primitives) (inst : CallInstance) (w : CallWit
 state, `utf8Run_esc`). -/
 theorem witnessed_hole_utf8 (P : Primitives) (inst : CallInstance) (w : CallWitness)
     (h : Holds P inst w) (i : Nat) : Utf8 (esc (w.holeValues i)) := by
-  obtain ⟨_, _, _, _, _, _, _, hholes, _⟩ := h
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, hholes, _⟩ := h
   exact (utf8_esc_iff _).mpr (hholes i).1
 
 end PanZk.WitnessedCall
