@@ -13,14 +13,14 @@ buyer control. A file supplied by a provider cannot authenticate itself.
 set -eu
 umask 077
 printf 'Café ☕\n東京' >input.txt
-scripts/buy-confidential buy-local order-1 --prompt input.txt >receipt.json
-pin=$(python3 -c 'import json;print(json.load(open("receipt.json"))["result_sha256"])')
-result=$(python3 -c 'import json;print(json.load(open("receipt.json"))["result"])')
-scripts/buy-confidential verify-local "$result" --pin "$pin" --prompt input.txt
+market-node buy-encrypted "$PWD/order-1" --prompt input.txt >receipt.json
+confidential_buyer verify-result input.txt "$(jq -r .result receipt.json)" \
+  "$(jq -r .result_sha256 receipt.json)"
 ```
 
-For exact tokenization replace `--prompt input.txt` in **both** commands
-with `--ids ids.json` where the file contains an array such as `[760]`.
+For exact tokenization pass `--ids ids.json` to `buy-encrypted` and
+`ids.json ... --ids` to `verify-result`, where the file contains an
+array such as `[760]`.
 Text uses the model vocabulary's longest match over its byte alphabet
 and must round-trip exactly. The input limit is 16 KiB and 1–256 tokens.
 The node checks this before creating a lease. Each purchase selects one
@@ -29,10 +29,9 @@ special tokens. This is a fixed token count, with no automatic chat stop.
 Use `bytes` for exact output. The `text` field is null if the bytes do
 not form complete UTF-8.
 
-To recover, repeat `scripts/buy-confidential buy-local order-1`. The
+To recover, repeat `market-node buy-encrypted "$PWD/order-1"`. The
 order has its own copy of the input token IDs. A different token
 sequence is refused. A new order without a prompt uses the older sample.
-The node entry point is `market-node buy-encrypted ORDER --prompt FILE`.
 
 The offline verifier needs the original input, 144-byte result file,
 independently retained SHA-256, pinned GGUF and confidential_buyer.
@@ -71,14 +70,13 @@ the receipt private too. No browser, public service or live funds changed.
 ## Reproduction and results
 
 ```bash
-for mode in one unicode text; do
-  swarm-build taskset -c 4,5 scripts/check-prompt-order "test-$mode" "$mode"
-done
-python3 -c 'import json;print(json.dumps([760,6511,314,9338]*64))' >long.json
-swarm-build taskset -c 4,5 /usr/bin/time -v scripts/buy-confidential buy-local long-order --ids long.json
+printf 'Café ☕\n東京' >unicode.txt
+swarm-build taskset -c 4,5 market-node buy-encrypted "$PWD/unicode-order" --prompt unicode.txt
+printf '[%s]' "$(for i in $(seq 64); do printf '760,6511,314,9338,'; done | sed 's/,$//')" >long.json
+swarm-build taskset -c 4,5 /usr/bin/time -v market-node buy-encrypted "$PWD/long-order" --ids long.json
 ```
 
-The [check](../../scripts/check-prompt-order) uses SIGKILL at projection
+The recorded check killed the worker at projection
 53 for the one-ID and Italian capital cases. Each worker collected four
 quote. The uninterrupted Unicode purchase paid eight to one worker.
 All three recovered 132 for the buyer. The independent check is

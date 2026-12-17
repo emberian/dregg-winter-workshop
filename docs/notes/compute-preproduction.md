@@ -143,8 +143,6 @@ Use the [private build environment](compute-automatic.md#configure-once)
 and fresh directories. These establish local behavior only.
 
 ```sh
-swarm-build taskset -c 4,5 scripts/check-automatic-order trial-53 53
-swarm-build taskset -c 4,5 scripts/check-automatic-order trial-early early
-swarm-build taskset -c 4,5 scripts/check-automatic-order trial-invalid invalid
-swarm-build taskset -c 4,5 scripts/check-prompt-order trial-one one
+swarm-build taskset -c 4,5 cargo test --locked -j2 -p dreggference-node \
+  --test native_r1 -- --ignored --test-threads=1
 ```

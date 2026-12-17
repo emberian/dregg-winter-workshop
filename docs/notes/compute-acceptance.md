@@ -45,34 +45,35 @@ on both sides before changing either expectation.
 
 ## What ran
 
-On hbox the [driver](../../scripts/check-compute-acceptance) runs
-the [terminal cuts](../../scripts/check-order-cuts) and
-[two-signer orders](../../scripts/check-split-order). Each customer
-invocation controls the entire lifecycle. The harness intercepts actual
-bytes or terminates the worker. It checks reply equality and ledger
-history on a second invocation. The two-signer tests stop both signers
-and move both operator job directories offline before that invocation.
+On hbox a driver ran five terminal cuts (buyer before tick 4, worker
+after tick 4, a changed result pin, a changed token under a recomputed
+pin, a trailing byte after the wallet committed) and two two-signer
+orders (one or two worker losses). Each customer invocation controlled
+the entire lifecycle. The harness intercepted actual bytes or
+terminated the worker. It checked reply equality and ledger history on
+a second invocation. The two-signer tests stopped both signers and
+moved both operator job directories offline before that invocation.
 
 The [13 aggregate observations](compute-cuts.jsonl) can be checked
 without the machines. Each row describes a decision, so several rows
 can belong to one purchase. The [model](compute-recovery-model.md)
-does not invoke the implementation. It checks 4,520 modeled outcomes,
+did not invoke the implementation. It checked 4,520 modeled outcomes,
 ten pairs indistinguishable to the worker, 72 two-lease continuations
 and nine intentionally incorrect decision rules. The admission tests
 separately reject three counter mutations. These counts are not counts
 of live orders or a proof of crash safety.
 
-```sh
-scripts/compute-recovery-model
-scripts/compute-recovery-model --policy proposed --trace docs/notes/compute-cuts.jsonl
-```
+The managed R1 order now runs these lifecycles as Cargo tests: a
+replacement after the buyer stops before tick 1, after a synchronized
+voucher and after projection 30; a terminal tick recovered after two
+lost acknowledgements; and a cut at projection 23 refunded to the cold
+owner. Each repeats the customer command and compares reply bytes and
+the ordered ledger. With the [local environment](compute-automatic.md#configure-once)
+and PRIVATE_PURCHASE and EARNED_EXIT set, run
 
-With the [local environment](compute-automatic.md#configure-once), a
-current worker supporting both admission options, and no other active
-user of the sketch directory, run the suite in a fresh private directory.
-
 ```sh
-swarm-build taskset -c 4,5 scripts/check-compute-acceptance acceptance-1
+swarm-build taskset -c 4,5 cargo test --locked -j2 -p dreggference-node \
+  --test native_r1 -- --ignored --test-threads=1
 ```
 
 On hbox all seven encrypted orders and their recovery controls completed
@@ -91,19 +92,11 @@ authenticate any of those facts.
 
 ## The cross-host run
 
-The [reproducer](../../scripts/check-host-order) uses two preconfigured
-private SSH hosts and Unix-domain socket forwarding via the coordinator.
-Each argument is an absolute path on the corresponding **remote** machine
-to a trusted shell file exporting WORKSHOP_ROOT, the model and executable
-paths from the local guide. The operator needs PRIVATE_PURCHASE for its
-signer, DPW_LIVE_WORKER_BIN, DREGG_BONSAI_2B_GGUF and
-scripts/compute-private-link. Use the same protocol revision on both
-hosts. Each host creates fresh private state.
-
-```sh
-scripts/check-host-order /path/on/hbox/buyer.env /path/on/persvati/operator.env
-scripts/check-host-order /path/on/hbox/buyer.env /path/on/persvati/operator.env cut
-```
+The rehearsal used two preconfigured private SSH hosts and Unix-domain
+socket forwarding via the coordinator, with the same protocol revision
+and fresh private state on each host. The process-separated successor
+is `native_r1_peer` in dreggference-node, which serves the encrypted
+order to a provider over a pinned iroh connection.
 
 The initial operator used Vulkan packing and CPU scan on hbox. A separate
 supervisor killed it after 29 verified replies. The two fixture operators

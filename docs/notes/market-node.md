@@ -211,16 +211,7 @@ The opt-in R1 workflow uses the same compact D12 wallet as the registered node, 
 
 ### Rehearse both outcomes
 
-Follow the [local compute setup](compute-hbox.md) for the binary paths and the pinned model. Use the worker with [durable admission](compute-resident.md), the current `private_purchase` controller, `market-node` and the local buyer. Prepare private sketches in a directory dedicated to this buyer. First use may take several minutes. The harness starts two external signers and a private payout host. Use short absolute directory names for Unix sockets. Everything stays on the local machine.
-
-```sh
-umask 077
-export DSIG_THREADS=2 RAYON_NUM_THREADS=2
-export DPW_STREAM_CPU_SCAN=1 DPW_FHAT_CACHE_MB=10240
-base=$(mktemp -d)
-scripts/check-compact-order "$base/finish" finish
-scripts/check-compact-order "$base/twice" twice
-```
+Follow the [local compute setup](compute-hbox.md) for the binary paths and the pinned model. A workshop rehearsal on 16 December started two external signers and a private payout host, killed the first worker after 29 verified projections and the second after 72 or 25, and stayed on one machine. The managed R1 cuts and replacement run as `cargo test -p dreggference-node --test native_r1 -- --ignored`; recovery of a compact worker payout after its signed intent and a host death runs as `market::payout::tests::compact_worker_after_intent_and_host_death`.
 
 | Verified work before each stop | Withdrawals in order | Buyer recovery | Delivery |
 | --- | --- | ---: | --- |
@@ -231,7 +222,7 @@ In both runs the buyer retried while waiting, then went offline before either pr
 
 ### Participant commands
 
-Start the two [independently pinned signers](compute-signers.md) and route the two operator launchers as in [the split test](../../scripts/check-split-order). The controller must have access to the trusted roster at `DREGG_TENDER_DIR`. Keep operator master files, Ed448 seeds, and delivery records private. For this mode the R1 contract requires Everyday80. Choose mode before creating an order. A mode change or a missing marker on an issued order fails closed.
+Start the two [independently pinned signers](compute-signers.md) and give each operator launcher its own key, as `native_r1_peer` does for one provider. The controller must have access to the trusted roster at `DREGG_TENDER_DIR`. Keep operator master files, Ed448 seeds, and delivery records private. For this mode the R1 contract requires Everyday80. Choose mode before creating an order. A mode change or a missing marker on an issued order fails closed.
 
 ```sh
 export DREGG_COMPACT_ORDER=1
