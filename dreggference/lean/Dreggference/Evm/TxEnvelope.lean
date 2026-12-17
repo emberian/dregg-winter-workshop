@@ -604,49 +604,6 @@ theorem toNat?_of_nonneg {z : Int} (h : 0 ≤ z) : z.toNat? = some z.toNat := by
   | ofNat n => rfl
   | negSucc n => exact absurd h (by omega)
 
-/-- **A frame that finished.** If the frame returns `out` and ends in `e` with a nonnegative
-refund counter, the transaction succeeds: its gas settlement is `settleTransactionGas` on the
-frame's gas left and refund counter (the refund capped at a fifth of the gas used, before London
-a half, and the gas used at least the call data floor); its state is the frame's world with the
-unused gas refunded to the sender at the effective price and the used gas paid to the coinbase at
-the priority fee, then the frame's self-destructs and the touched-account sweep; its receipt has
-status 1, the block's cumulative gas and the frame's logs.
-
-Who discharges the hypotheses: `hc` and `hadm` as in `run_eq`; `hrun` is a theorem about the
-frame (such as `Weth9.transfer_of_gas`, or `run_empty` for a target without code); `hr` comes with
-it (`transfer_of_gas` keeps the counter the frame found, `0` here). -/
-theorem run_finished {block : BlockContext} {state : State} {bout : BlockOutput}
-    {tx : Jaune.Transaction} {index : Nat} {a : Transaction.Admitted} {t : Address}
-    (hc : CallShape block state tx t) (hadm : Transaction.admit block state bout tx index = .ok a)
-    {out : Bytes} {e : Frame.State}
-    (hrun : Frame.run ⟨0, context block state a tx t, entryState block state a tx t⟩ = .ok (.finished out e))
-    (hr : 0 ≤ e.substate.refund) :
-    let gas := settleTransactionGas block.rules tx.gasLimit a.calldataFloorGasCost e.machine.gasLeft 0
-      e.substate.refund.toNat 0
-    let touched := (e.recordTouch block.rules true t).substate.touchedAccounts
-    ∃ r out', Transaction.run block state bout tx index = .ok (r, out') ∧
-      r.gasSettlement = gas ∧
-      r.state = sweepTouchedAccounts block.rules touched.toList
-        (settleSelfDestructs block.rules e.substate.selfDestructs.toList
-          ((e.world.state.addBalance a.sender (gas.gasLeft * a.effectiveGasPrice).toU256).addBalance
-            block.coinbase (gas.gasUsed * (a.effectiveGasPrice - block.baseFeePerGas)).toU256)) ∧
-      r.receipt = makeReceipt tx none (bout.cumulativeGasUsed + gas.gasUsed) e.substate.logs ∧
-      out'.cumulativeGasUsed = bout.cumulativeGasUsed + gas.gasUsed ∧
-      out'.blockGasUsed = bout.blockGasUsed + gas.gasUsed ∧
-      out'.blockLogs = bout.blockLogs ++ e.substate.logs := by
-  intro gas touched
-  have hbo := (admit_inv hc.stateGas hadm).1
-  rw [run_eq hc hadm, hrun]
-  simp only [bind, Except.bind, settle_finished]
-  unfold Transaction.settle
-  simp only [TopLevel.Result.refundCounter, Frame.Result.ofSuccess, frame, message, context,
-    hc.stateGas, toNat?_of_nonneg hr, Option.toExcept, Functor.map, Except.map, bind, Except.bind,
-    Nat.zero_add, recordTouch_substate_refund, Except.mapError, pure, Except.pure, prepared,
-    TopLevel.Result.settlement, recordTouch_world, recordTouch_machine, recordTouch_substate_logs,
-    recordTouch_substate_selfDestructs, Option.map, Option.getD, BlockOutput.withGasSettlement, hbo]
-  refine ⟨_, _, rfl, rfl, rfl, rfl, rfl, ?_, rfl⟩
-  exact congrArg (bout.blockGasUsed + ·)
-    (settleTransactionGas_none_invariants hc.stateGas _ _ _ _ _ _).1
 
 
 @[simp] theorem checkpoint_world_state (block : BlockContext) (state : State) (a : Transaction.Admitted)
@@ -676,6 +633,282 @@ theorem sweep_nil (rules : ForkRules) (w : State) : sweepTouchedAccounts rules [
 theorem settleSelfDestructs_nil (rules : ForkRules) (w : State) : settleSelfDestructs rules [] w = w := by
   unfold settleSelfDestructs; split <;> rfl
 
+
+
+/-- On a fork without state gas, a frame that left no gas uses the whole gas limit. -/
+theorem settle_gas_halted {rules : ForkRules} (hsg : rules.stateGas = none) {g floor : Nat}
+    (hfl : floor ≤ g) :
+    settleTransactionGas rules g floor 0 0 0 0 = ⟨g, 0, g, 0⟩ := by
+  simp only [settleTransactionGas, hsg, Nat.sub_zero, Nat.min_zero, Nat.max_eq_left hfl, Nat.sub_self]
+
+
+
+/-- **A frame that faulted.** A fault of the interpreter (an internal invariant or a precompile's
+cryptographic fault) is the transaction's error. -/
+theorem run_fault {block : BlockContext} {state : State} {bout : BlockOutput}
+    {tx : Jaune.Transaction} {index : Nat} {a : Transaction.Admitted} {t : Address}
+    (hc : CallShape block state tx t) (hadm : Transaction.admit block state bout tx index = .ok a)
+    {fault : Fault}
+    (hrun : Frame.run ⟨0, context block state a tx t, entryState block state a tx t⟩ = .error fault) :
+    Transaction.run block state bout tx index = .error (.vm fault.toEvmError) := by
+  rw [run_eq hc hadm, hrun]
+  rfl
+
+
+/-! ## Any top-level frame, and a target that delegates its code (EIP-7702)
+
+`run_eq` and the outcome theorems above are for the frame `⟨0, context, entryState⟩`, which the
+top level runs for a target whose code is not a delegation designator. The theorems below take
+any frame `f` and running state `r` that the top level runs (`TopRuns`) and whose message calls
+`t` from the world after preparation (`TopFacts`): `run_eq_top`, `run_finished_top`,
+`run_reverted_top`, `run_halted_top` give the same closed forms.
+
+A target `t` whose code is a delegation designator naming `d` runs `d`'s code: the top level
+resolves the designator (`TopLevel.resolveCodeDelegation`), so the message carries `d`'s code and
+`d` as its code address, precompiles are disabled, and `d` is warm (`dcontext`, `dentry`,
+`dframe`). `topRuns_del`: on a fork without state gas, for an admitted call to `t` with no
+authorization list whose code designates `d`, the top level runs `⟨0, dcontext, dentry⟩`. -/
+
+/-- The top level runs `r` and settles it with `f`. -/
+def TopRuns (block : BlockContext) (state : State) (a : Transaction.Admitted) (tx : Jaune.Transaction)
+    (t : Address) (f : Frame) (r : Frame.Running) : Prop :=
+  TopLevel.run (prepared block state a tx t).input =
+    (Frame.run r >>= settle f).map (fun result => .frame f 0 ⟨some r, result⟩)
+
+/-- What settlement reads of the top-level frame. -/
+structure TopFacts (block : BlockContext) (state : State) (a : Transaction.Admitted) (tx : Jaune.Transaction)
+    (t : Address) (f : Frame) : Prop where
+  kind : f.message.kind = .call
+  blk : f.message.context.block = block
+  rcp : f.message.context.recipient = t
+  wld : f.checkpoint.world.state = charged block state a tx
+
+theorem run_eq_top {block : BlockContext} {state : State} {bout : BlockOutput}
+    {tx : Jaune.Transaction} {index : Nat} {a : Transaction.Admitted} {t : Address} {f : Frame} {r : Frame.Running}
+    (hsg : block.rules.stateGas = none) (hadm : Transaction.admit block state bout tx index = .ok a)
+    (hto : tx.type.to? = some t) (htop : TopRuns block state a tx t f r) :
+    Transaction.run block state bout tx index =
+      match Frame.run r >>= settle f with
+      | .error fault => .error (.vm fault.toEvmError)
+      | .ok result => Transaction.settle a (prepared block state a tx t) tx index (.frame f 0 ⟨some r, result⟩) := by
+  unfold Transaction.run
+  rw [hadm]
+  simp only [bind, Except.bind]
+  rw [prepare_eq hsg hadm hto]
+  simp only []
+  rw [htop]
+  simp only [bind, Except.bind]
+  cases Frame.run r with
+  | error e => rfl
+  | ok exit =>
+    simp only []
+    cases settle f exit <;> rfl
+
+theorem run_finished_top {block : BlockContext} {state : State} {bout : BlockOutput}
+    {tx : Jaune.Transaction} {index : Nat} {a : Transaction.Admitted} {t : Address} {f : Frame} {r : Frame.Running}
+    (hsg : block.rules.stateGas = none) (hadm : Transaction.admit block state bout tx index = .ok a)
+    (hto : tx.type.to? = some t) (htop : TopRuns block state a tx t f r) (hf : TopFacts block state a tx t f)
+    {out : Bytes} {e : Frame.State} (hrun : Frame.run r = .ok (.finished out e)) (hr : 0 ≤ e.substate.refund) :
+    let gas := settleTransactionGas block.rules tx.gasLimit a.calldataFloorGasCost e.machine.gasLeft 0
+      e.substate.refund.toNat 0
+    let touched := (e.recordTouch block.rules true t).substate.touchedAccounts
+    ∃ r out', Transaction.run block state bout tx index = .ok (r, out') ∧
+      r.gasSettlement = gas ∧
+      r.state = sweepTouchedAccounts block.rules touched.toList
+        (settleSelfDestructs block.rules e.substate.selfDestructs.toList
+          ((e.world.state.addBalance a.sender (gas.gasLeft * a.effectiveGasPrice).toU256).addBalance
+            block.coinbase (gas.gasUsed * (a.effectiveGasPrice - block.baseFeePerGas)).toU256)) ∧
+      r.receipt = makeReceipt tx none (bout.cumulativeGasUsed + gas.gasUsed) e.substate.logs ∧
+      out'.cumulativeGasUsed = bout.cumulativeGasUsed + gas.gasUsed ∧
+      out'.blockGasUsed = bout.blockGasUsed + gas.gasUsed ∧
+      out'.blockLogs = bout.blockLogs ++ e.substate.logs := by
+  intro gas touched
+  have hbo := (admit_inv hsg hadm).1
+  have hs : settle f (.finished out e) = .ok (Frame.Result.ofSuccess out (e.recordTouch block.rules true t)) := by
+    simp only [settle, hf.kind, hf.blk, hf.rcp]
+  rw [run_eq_top hsg hadm hto htop, hrun]
+  simp only [bind, Except.bind, hs]
+  unfold Transaction.settle
+  simp only [TopLevel.Result.refundCounter, Frame.Result.ofSuccess, hf.blk, prepared, message, context,
+    hsg, toNat?_of_nonneg hr, Option.toExcept, Functor.map, Except.map, bind, Except.bind,
+    Nat.zero_add, recordTouch_substate_refund, Except.mapError, pure, Except.pure,
+    TopLevel.Result.settlement, recordTouch_world, recordTouch_machine, recordTouch_substate_logs,
+    recordTouch_substate_selfDestructs, Option.map, Option.getD, BlockOutput.withGasSettlement, hbo]
+  refine ⟨_, _, rfl, rfl, rfl, rfl, rfl, ?_, rfl⟩
+  exact congrArg (bout.blockGasUsed + ·)
+    (settleTransactionGas_none_invariants hsg _ _ _ _ _ _).1
+
+theorem run_reverted_top {block : BlockContext} {state : State} {bout : BlockOutput}
+    {tx : Jaune.Transaction} {index : Nat} {a : Transaction.Admitted} {t : Address} {f : Frame} {r : Frame.Running}
+    (hsg : block.rules.stateGas = none) (hadm : Transaction.admit block state bout tx index = .ok a)
+    (hto : tx.type.to? = some t) (htop : TopRuns block state a tx t f r) (hf : TopFacts block state a tx t f)
+    {out : Bytes} {e : Frame.State} (hrun : Frame.run r = .ok (.reverted out e)) :
+    let gas := settleTransactionGas block.rules tx.gasLimit a.calldataFloorGasCost e.machine.gasLeft 0 0 0
+    ∃ r out', Transaction.run block state bout tx index = .ok (r, out') ∧
+      r.gasSettlement = gas ∧
+      r.state = ((charged block state a tx).addBalance a.sender (gas.gasLeft * a.effectiveGasPrice).toU256).addBalance
+            block.coinbase (gas.gasUsed * (a.effectiveGasPrice - block.baseFeePerGas)).toU256 ∧
+      r.receipt = makeReceipt tx (some .revert) (bout.cumulativeGasUsed + gas.gasUsed) [] ∧
+      out'.cumulativeGasUsed = bout.cumulativeGasUsed + gas.gasUsed ∧
+      out'.blockGasUsed = bout.blockGasUsed + gas.gasUsed ∧
+      out'.blockLogs = bout.blockLogs ++ [] := by
+  intro gas
+  have hbo := (admit_inv hsg hadm).1
+  have hs : ∃ tr, settle f (.reverted out e) = .ok (.revert out e.machine.gasLeft e.machine.stateGas tr) := by
+    simp only [settle, hf.blk, hsg]; exact ⟨_, rfl⟩
+  obtain ⟨tr, hs⟩ := hs
+  rw [run_eq_top hsg hadm hto htop, hrun]
+  simp only [bind, Except.bind, hs]
+  unfold Transaction.settle
+  simp only [TopLevel.Result.refundCounter, Frame.Result.gasLeft, hf.blk, prepared, message, context, hsg,
+    Frame.Result.error?, Functor.map, Except.map, bind, Except.bind, Nat.zero_add, Except.mapError,
+    pure, Except.pure, TopLevel.Result.settlement, Option.map, Option.getD,
+    BlockOutput.withGasSettlement, hbo, emptyAddressSet_toList, sweep_nil, settleSelfDestructs_nil, hf.wld]
+  refine ⟨_, _, rfl, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> dsimp only
+  · exact congrArg (bout.blockGasUsed + ·)
+      (settleTransactionGas_none_invariants hsg _ _ _ _ _ _).1
+
+theorem run_halted_top {block : BlockContext} {state : State} {bout : BlockOutput}
+    {tx : Jaune.Transaction} {index : Nat} {a : Transaction.Admitted} {t : Address} {f : Frame} {r : Frame.Running}
+    (hsg : block.rules.stateGas = none) (hadm : Transaction.admit block state bout tx index = .ok a)
+    (hto : tx.type.to? = some t) (htop : TopRuns block state a tx t f r) (hf : TopFacts block state a tx t f)
+    {reason : ExceptionalHalt} {e : Frame.State} (hrun : Frame.run r = .ok (.halted reason e)) :
+    ∃ r out', Transaction.run block state bout tx index = .ok (r, out') ∧
+      r.gasSettlement = ⟨tx.gasLimit, 0, tx.gasLimit, 0⟩ ∧
+      r.state = ((charged block state a tx).addBalance a.sender (0 * a.effectiveGasPrice).toU256).addBalance
+            block.coinbase (tx.gasLimit * (a.effectiveGasPrice - block.baseFeePerGas)).toU256 ∧
+      r.receipt = makeReceipt tx (some (.halt reason)) (bout.cumulativeGasUsed + tx.gasLimit) [] ∧
+      out'.cumulativeGasUsed = bout.cumulativeGasUsed + tx.gasLimit ∧
+      out'.blockGasUsed = bout.blockGasUsed + tx.gasLimit ∧
+      out'.blockLogs = bout.blockLogs ++ [] := by
+  have hbo := (admit_inv hsg hadm).1
+  have hfl := (admitted_facts hsg hadm).2.2.2.2.2.2
+  have hs : ∃ sg tr, settle f (.halted reason e) = .ok (.halt reason sg tr) := by
+    simp only [settle]; exact ⟨_, _, rfl⟩
+  obtain ⟨sg, tr, hs⟩ := hs
+  rw [run_eq_top hsg hadm hto htop, hrun]
+  simp only [bind, Except.bind, hs]
+  unfold Transaction.settle
+  simp only [TopLevel.Result.refundCounter, Frame.Result.gasLeft, hf.blk, prepared, message, context, hsg,
+    Frame.Result.error?, Functor.map, Except.map, bind, Except.bind, Nat.zero_add, Except.mapError,
+    pure, Except.pure, TopLevel.Result.settlement, Option.map, Option.getD,
+    BlockOutput.withGasSettlement, hbo, emptyAddressSet_toList, sweep_nil, settleSelfDestructs_nil,
+    settle_gas_halted hsg hfl, hf.wld]
+  refine ⟨_, _, rfl, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> dsimp only
+
+section Delegated
+variable (block : BlockContext) (state : State) (a : Transaction.Admitted) (tx : Jaune.Transaction)
+
+/-- The top-level call context when `t`'s code designates `d`: `d`'s code. -/
+def dcontext (t d : Address) : CallContext := { context block state a tx t with code := state.getCode d }
+
+/-- The frame state at the delegate's first instruction: `entryState` with `d` warm. -/
+def dentry (t d : Address) : Frame.State :=
+  { entryState block state a tx t with
+    substate := { (entryState block state a tx t).substate with
+      accessedAddresses := (warmAddresses block a tx t).insert d } }
+
+/-- The top-level frame after the designator is resolved. -/
+def dframe (t d : Address) : Frame :=
+  ⟨{ message block state a tx t with
+      context := { (message block state a tx t).context with
+        code := (charged block state a tx).getCode d }
+      codeAddress := some d, disablePrecompiles := true },
+    (checkpoint block state a tx t).addAccessedAddress d⟩
+
+end Delegated
+
+theorem topFacts_frame (block : BlockContext) (state : State) (a : Transaction.Admitted) (tx : Jaune.Transaction)
+    (t : Address) : TopFacts block state a tx t (frame block state a tx t) := ⟨rfl, rfl, rfl, rfl⟩
+
+theorem topFacts_dframe (block : BlockContext) (state : State) (a : Transaction.Admitted) (tx : Jaune.Transaction)
+    (t d : Address) : TopFacts block state a tx t (dframe block state a tx t d) := ⟨rfl, rfl, rfl, rfl⟩
+
+theorem topRuns_frame {block : BlockContext} {state : State} {bout : BlockOutput}
+    {tx : Jaune.Transaction} {index : Nat} {a : Transaction.Admitted} {t : Address}
+    (hc : CallShape block state tx t) (hadm : Transaction.admit block state bout tx index = .ok a) :
+    TopRuns block state a tx t (frame block state a tx t) ⟨0, context block state a tx t, entryState block state a tx t⟩ :=
+  topLevel_run hc hadm
+
+/-- **A call to a target whose code designates `d` runs `d`'s code.** On a fork without state
+gas, for an admitted call to `t` with no authorization list whose code is a delegation designator
+naming `d`: the top level runs `⟨0, dcontext, dentry⟩` and settles it with `dframe`.
+
+Who discharges the hypotheses: as in `run_eq`; `hdel` is a read of `t`'s code. -/
+theorem topRuns_del {block : BlockContext} {state : State} {bout : BlockOutput}
+    {tx : Jaune.Transaction} {index : Nat} {a : Transaction.Admitted} {t d : Address}
+    (hsg : block.rules.stateGas = none) (hto : tx.type.to? = some t) (hauth : tx.authorizationList = [])
+    (hdel : block.rules.delegatedCodeAddress (state.getCode t) = some d)
+    (hadm : Transaction.admit block state bout tx index = .ok a) :
+    TopRuns block state a tx t (dframe block state a tx t d)
+      ⟨0, dcontext block state a tx t d, dentry block state a tx t d⟩ := by
+  have hprep : TopLevel.prepare (prepared block state a tx t).input =
+      .ok (.frame (dframe block state a tx t d).message (dframe block state a tx t d).checkpoint 0) := by
+    unfold TopLevel.prepare
+    simp only [prepared, message, context, hsg]
+    unfold TopLevel.prepareWithoutStateGas TopLevel.applyAuthorizations TopLevel.resolveCodeDelegation
+    simp only [hauth, List.isEmpty_nil, Bool.or_true, ite_true]
+    simp only [bind, Except.bind, hdel]
+    rfl
+  unfold TopRuns TopLevel.run
+  rw [hprep]
+  simp only [bind, Except.bind, TopLevel.Prepared.toPreparation, TopLevel.Preparation.run, Frame.runTop]
+  have hent : enterWith (dframe block state a tx t d) (dframe block state a tx t d).checkpoint =
+      .run ⟨0, dcontext block state a tx t d, dentry block state a tx t d⟩ := by
+    unfold enterWith
+    have htr : (dframe block state a tx t d).message.transfer (dframe block state a tx t d).enteredWorld =
+        .ok (entryWorld block state a tx t) := transfer_eq (block := block) (state := state) (tx := tx) t hsg hadm
+    dsimp only
+    rw [htr]
+    have hcd : (dframe block state a tx t d).message.codeAddress = some d := rfl
+    have hdp : (dframe block state a tx t d).message.disablePrecompiles = true := rfl
+    simp only [hcd, hdp, Bool.not_true, Bool.false_and, Bool.false_eq_true, ite_false]
+    simp only [Frame.entered, dframe, dcontext, dentry, context, entryState, checkpoint, Message.initialCheckpoint,
+      message, hsg, Frame.enteredCreatedAccounts, charged_getCode, Frame.State.addAccessedAddress,
+      Frame.State.withSubstate, Substate.addAccessedAddress]
+  have hf : (⟨(dframe block state a tx t d).message, (dframe block state a tx t d).checkpoint⟩ : Frame) =
+      dframe block state a tx t d := rfl
+  rw [hf, hent]
+  show Except.map _ (Except.map _ (Frame.run ⟨0, dcontext block state a tx t d, dentry block state a tx t d⟩ >>=
+      settle (dframe block state a tx t d))) = Except.map _ (Frame.run ⟨0, dcontext block state a tx t d,
+      dentry block state a tx t d⟩ >>= settle (dframe block state a tx t d))
+  cases (Frame.run ⟨0, dcontext block state a tx t d, dentry block state a tx t d⟩ >>=
+      settle (dframe block state a tx t d)) <;> rfl
+
+#assert_std_axioms run_eq_top run_finished_top run_reverted_top run_halted_top topRuns_del
+
+/-- **A frame that finished.** If the frame returns `out` and ends in `e` with a nonnegative
+refund counter, the transaction succeeds: its gas settlement is `settleTransactionGas` on the
+frame's gas left and refund counter (the refund capped at a fifth of the gas used, before London
+a half, and the gas used at least the call data floor); its state is the frame's world with the
+unused gas refunded to the sender at the effective price and the used gas paid to the coinbase at
+the priority fee, then the frame's self-destructs and the touched-account sweep; its receipt has
+status 1, the block's cumulative gas and the frame's logs.
+
+Who discharges the hypotheses: `hc` and `hadm` as in `run_eq`; `hrun` is a theorem about the
+frame (such as `Weth9.transfer_of_gas`, or `run_empty` for a target without code); `hr` comes with
+it (`transfer_of_gas` keeps the counter the frame found, `0` here). -/
+theorem run_finished {block : BlockContext} {state : State} {bout : BlockOutput}
+    {tx : Jaune.Transaction} {index : Nat} {a : Transaction.Admitted} {t : Address}
+    (hc : CallShape block state tx t) (hadm : Transaction.admit block state bout tx index = .ok a)
+    {out : Bytes} {e : Frame.State}
+    (hrun : Frame.run ⟨0, context block state a tx t, entryState block state a tx t⟩ = .ok (.finished out e))
+    (hr : 0 ≤ e.substate.refund) :
+    let gas := settleTransactionGas block.rules tx.gasLimit a.calldataFloorGasCost e.machine.gasLeft 0
+      e.substate.refund.toNat 0
+    let touched := (e.recordTouch block.rules true t).substate.touchedAccounts
+    ∃ r out', Transaction.run block state bout tx index = .ok (r, out') ∧
+      r.gasSettlement = gas ∧
+      r.state = sweepTouchedAccounts block.rules touched.toList
+        (settleSelfDestructs block.rules e.substate.selfDestructs.toList
+          ((e.world.state.addBalance a.sender (gas.gasLeft * a.effectiveGasPrice).toU256).addBalance
+            block.coinbase (gas.gasUsed * (a.effectiveGasPrice - block.baseFeePerGas)).toU256)) ∧
+      r.receipt = makeReceipt tx none (bout.cumulativeGasUsed + gas.gasUsed) e.substate.logs ∧
+      out'.cumulativeGasUsed = bout.cumulativeGasUsed + gas.gasUsed ∧
+      out'.blockGasUsed = bout.blockGasUsed + gas.gasUsed ∧
+      out'.blockLogs = bout.blockLogs ++ e.substate.logs :=
+  run_finished_top hc.stateGas hadm hc.to (topLevel_run hc hadm) (topFacts_frame ..) hrun hr
+
 /-- **A frame that reverted.** The transaction succeeds as a transaction with status 0: its gas
 settlement is `settleTransactionGas` on the frame's gas left with no refund; its state is the
 world after preparation (the nonce incremented, the up-front fee debited, no value moved, none of
@@ -696,27 +929,8 @@ theorem run_reverted {block : BlockContext} {state : State} {bout : BlockOutput}
       r.receipt = makeReceipt tx (some .revert) (bout.cumulativeGasUsed + gas.gasUsed) [] ∧
       out'.cumulativeGasUsed = bout.cumulativeGasUsed + gas.gasUsed ∧
       out'.blockGasUsed = bout.blockGasUsed + gas.gasUsed ∧
-      out'.blockLogs = bout.blockLogs ++ [] := by
-  intro gas
-  have hbo := (admit_inv hc.stateGas hadm).1
-  obtain ⟨tr, hs⟩ := settle_reverted block state a tx t hc.stateGas out e
-  rw [run_eq hc hadm, hrun]
-  simp only [bind, Except.bind, hs]
-  unfold Transaction.settle
-  simp only [TopLevel.Result.refundCounter, Frame.Result.gasLeft, frame, message, context, hc.stateGas,
-    Frame.Result.error?, Functor.map, Except.map, bind, Except.bind, Nat.zero_add, Except.mapError,
-    pure, Except.pure, prepared, TopLevel.Result.settlement, Option.map, Option.getD,
-    BlockOutput.withGasSettlement, hbo, emptyAddressSet_toList, sweep_nil, settleSelfDestructs_nil,
-    checkpoint_world_state]
-  refine ⟨_, _, rfl, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> dsimp only
-  · exact congrArg (bout.blockGasUsed + ·)
-      (settleTransactionGas_none_invariants hc.stateGas _ _ _ _ _ _).1
-
-/-- On a fork without state gas, a frame that left no gas uses the whole gas limit. -/
-theorem settle_gas_halted {rules : ForkRules} (hsg : rules.stateGas = none) {g floor : Nat}
-    (hfl : floor ≤ g) :
-    settleTransactionGas rules g floor 0 0 0 0 = ⟨g, 0, g, 0⟩ := by
-  simp only [settleTransactionGas, hsg, Nat.sub_zero, Nat.min_zero, Nat.max_eq_left hfl, Nat.sub_self]
+      out'.blockLogs = bout.blockLogs ++ [] :=
+  run_reverted_top hc.stateGas hadm hc.to (topLevel_run hc hadm) (topFacts_frame ..) hrun
 
 /-- **A frame that halted exceptionally.** The transaction succeeds as a transaction with status
 0 and uses its whole gas limit: its state is the world after preparation with the whole gas limit
@@ -736,31 +950,8 @@ theorem run_halted {block : BlockContext} {state : State} {bout : BlockOutput}
       r.receipt = makeReceipt tx (some (.halt reason)) (bout.cumulativeGasUsed + tx.gasLimit) [] ∧
       out'.cumulativeGasUsed = bout.cumulativeGasUsed + tx.gasLimit ∧
       out'.blockGasUsed = bout.blockGasUsed + tx.gasLimit ∧
-      out'.blockLogs = bout.blockLogs ++ [] := by
-  have hbo := (admit_inv hc.stateGas hadm).1
-  have hfl := (admitted_facts hc.stateGas hadm).2.2.2.2.2.2
-  obtain ⟨sg, tr, hs⟩ := settle_halted block state a tx t reason e
-  rw [run_eq hc hadm, hrun]
-  simp only [bind, Except.bind, hs]
-  unfold Transaction.settle
-  simp only [TopLevel.Result.refundCounter, Frame.Result.gasLeft, frame, message, context, hc.stateGas,
-    Frame.Result.error?, Functor.map, Except.map, bind, Except.bind, Nat.zero_add, Except.mapError,
-    pure, Except.pure, prepared, TopLevel.Result.settlement, Option.map, Option.getD,
-    BlockOutput.withGasSettlement, hbo, emptyAddressSet_toList, sweep_nil, settleSelfDestructs_nil,
-    settle_gas_halted hc.stateGas hfl, checkpoint_world_state]
-  refine ⟨_, _, rfl, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> dsimp only
-
-/-- **A frame that faulted.** A fault of the interpreter (an internal invariant or a precompile's
-cryptographic fault) is the transaction's error. -/
-theorem run_fault {block : BlockContext} {state : State} {bout : BlockOutput}
-    {tx : Jaune.Transaction} {index : Nat} {a : Transaction.Admitted} {t : Address}
-    (hc : CallShape block state tx t) (hadm : Transaction.admit block state bout tx index = .ok a)
-    {fault : Fault}
-    (hrun : Frame.run ⟨0, context block state a tx t, entryState block state a tx t⟩ = .error fault) :
-    Transaction.run block state bout tx index = .error (.vm fault.toEvmError) := by
-  rw [run_eq hc hadm, hrun]
-  rfl
-
+      out'.blockLogs = bout.blockLogs ++ [] :=
+  run_halted_top hc.stateGas hadm hc.to (topLevel_run hc hadm) (topFacts_frame ..) hrun
 
 /-! ## The frame's entry, as a frame theorem asks for it -/
 
