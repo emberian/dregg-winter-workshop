@@ -273,6 +273,45 @@ fn render(kat: &Kat) -> String {
     out
 }
 
+const CODEWORD_OUT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../lean/Dsig/Spine/OpeningCodewordKatData.lean");
+
+/// The stage-`0` codewords [`commit`] writes for random word tables at two plan-table shapes (one
+/// fold of width `2`, one of width `16`), as `Dsig.Spine.OpeningCodewordKat` reads them.
+fn render_codewords() -> String {
+    let mut out = String::from(
+        "/-\n# `Dsig.Spine.OpeningCodewordKatData` — stage-`0` codewords `pcs::commit` writes\n\n\
+         Written by `crates/dsig-binfield/src/pcs_verify_kat.rs` (`codeword0_kat_file_is_current`, \
+         `DSIG_WRITE_CODEWORD_KAT=1`); do not edit. One case per line: the parameter descriptor, the \
+         packed word table, the stage-`0` codeword, every word 8 little-endian bytes.\n-/\n\
+         namespace Dsig.Spine.OpeningCodewordKat\n\ndef codewordLines : List String := [\n",
+    );
+    let shapes = [(13usize, 0xC0DE_0013u64), (16, 0xC0DE_0016)];
+    for (i, &(bit_vars, seed)) in shapes.iter().enumerate() {
+        let mut rng = SplitMix64::new(seed);
+        let params = BinPcsParams::for_target(bit_vars, BinTarget::Classical128).expect("a plan-table shape");
+        assert_eq!(params.domain_offset, 1u64 << (params.word_vars + params.log_inv_rate), "the canonical coset");
+        let words: Vec<u64> = (0..1usize << params.word_vars).map(|_| rng.next_u64()).collect();
+        let (_, state) = commit(&params, &words);
+        let desc: Vec<u8> = params.descriptor_words().into_iter().flat_map(u64::to_le_bytes).collect();
+        let wb: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let cb: Vec<u8> = state.code0.iter().flat_map(|c| c.0.to_le_bytes()).collect();
+        let sep = if i + 1 == shapes.len() { "" } else { "," };
+        writeln!(out, "  \"codeword {} {} {}\"{sep}", hex(&desc), hex(&wb), hex(&cb)).unwrap();
+    }
+    out.push_str("]\n\nend Dsig.Spine.OpeningCodewordKat\n");
+    out
+}
+
+#[test]
+fn codeword0_kat_file_is_current() {
+    let want = render_codewords();
+    if std::env::var("DSIG_WRITE_CODEWORD_KAT").is_ok() {
+        std::fs::write(CODEWORD_OUT, &want).unwrap();
+    }
+    let have = std::fs::read_to_string(CODEWORD_OUT).expect("OpeningCodewordKatData.lean exists (DSIG_WRITE_CODEWORD_KAT=1 writes it)");
+    assert!(have == want, "OpeningCodewordKatData.lean is stale: rerun with DSIG_WRITE_CODEWORD_KAT=1 and rerun the Lean check");
+}
+
 #[test]
 fn binpcs_verify_kat_file_is_current() {
     let kat = build();
