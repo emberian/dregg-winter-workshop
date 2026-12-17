@@ -71,29 +71,75 @@ def decode (w : UInt64 → UInt64) : WordSys :=
 /-! ## What the receiver checks -/
 
 /-- The first `n` rows of the row table at `a` are in bounds: its header, each side's term range
-ordered and below `2 ^ 40`, and each term's shift index below `nOps`. -/
-def TableOk (w : UInt64 → UInt64) (nOps a n : Nat) : Prop :=
+ordered and below `2 ^ 40`, and each term's shift index below `nOps` and its word (in a template,
+its code) below `nW`. -/
+def TableOk (w : UInt64 → UInt64) (nOps nW a n : Nat) : Prop :=
   a < 2 ^ 40 ∧ n < 2 ^ 40 ∧ wd w (a + 1) < 2 ^ 40 ∧ wd w (a + 2) < 2 ^ 40 ∧ wd w (a + 3) < 2 ^ 40 ∧
   ∀ i < n, ∀ s < 3,
     wd w (wd w (a + 2) + 3 * i + s) ≤ wd w (wd w (a + 2) + 3 * i + s + 1) ∧
     wd w (wd w (a + 2) + 3 * i + s + 1) < 2 ^ 40 ∧
     ∀ k < wd w (wd w (a + 2) + 3 * i + s + 1) - wd w (wd w (a + 2) + 3 * i + s),
-      wd w (wd w (a + 3) + 2 * (wd w (wd w (a + 2) + 3 * i + s) + k) + 1) < nOps
+      wd w (wd w (a + 3) + 2 * (wd w (wd w (a + 2) + 3 * i + s) + k) + 1) < nOps ∧
+      wd w (wd w (a + 3) + 2 * (wd w (wd w (a + 2) + 3 * i + s) + k)) < nW
 
-instance (w : UInt64 → UInt64) (nOps a n : Nat) : Decidable (TableOk w nOps a n) := by
+instance (w : UInt64 → UInt64) (nOps nW a n : Nat) : Decidable (TableOk w nOps nW a n) := by
   unfold TableOk; infer_instance
 
-/-- What makes the code's index arithmetic exact. -/
+/-- What makes the code's index arithmetic exact, and the word and code bounds of
+`WordSystem::validate`: flat terms read words below `wordCount` (word `0`), template terms name
+references of their block, and an `.affine off stride` reference of a block with instances reads
+words below `wordCount` in its last instance. `WordsOk.ok` turns it into `WordSys.ok`. -/
 def WordsOk (w : UInt64 → UInt64) : Prop :=
   wd w 1 < 2 ^ 40 ∧ wd w 3 < 2 ^ 40 ∧ wd w 4 < 2 ^ 40 ∧ wd w 6 < 2 ^ 40 ∧
-  TableOk w (wd w 1) (wd w 5) (wd w 2) ∧
+  TableOk w (wd w 1) (wd w 0) (wd w 5) (wd w 2) ∧
   ∀ b < wd w 3,
     wd w (wd w 6 + 5 * b) < 2 ^ 40 ∧ wd w (wd w 6 + 5 * b + 2) < 2 ^ 40 ∧
     wd w (wd w 6 + 5 * b + 3) < 2 ^ 40 ∧ wd w (wd w 6 + 5 * b + 4) < 2 ^ 40 ∧
-    TableOk w (wd w 1) (wd w (wd w 6 + 5 * b + 4)) (wd w (wd w (wd w 6 + 5 * b + 4))) ∧
-    ∀ c < wd w (wd w 6 + 5 * b + 2), wd w (wd w (wd w 6 + 5 * b + 3) + 3 * c) ≤ 1
+    TableOk w (wd w 1) (wd w (wd w 6 + 5 * b + 2)) (wd w (wd w 6 + 5 * b + 4))
+      (wd w (wd w (wd w 6 + 5 * b + 4))) ∧
+    ∀ c < wd w (wd w 6 + 5 * b + 2), wd w (wd w (wd w 6 + 5 * b + 3) + 3 * c) ≤ 1 ∧
+      (wd w (wd w (wd w 6 + 5 * b + 3) + 3 * c) = 0 → wd w (wd w 6 + 5 * b) = 0 ∨
+        wd w (wd w (wd w 6 + 5 * b + 3) + 3 * c + 1) +
+          (wd w (wd w 6 + 5 * b) - 1) * wd w (wd w (wd w 6 + 5 * b + 3) + 3 * c + 2) < wd w 0)
 
 instance (w : UInt64 → UInt64) : Decidable (WordsOk w) := by unfold WordsOk; infer_instance
+
+/-- The rows of a table that `TableOk` admits read words (in a template, codes) below its bound. -/
+theorem tableAt_termsBelow {w : UInt64 → UInt64} {nOps nW a n : Nat} (h : TableOk w nOps nW a n) :
+    ∀ R ∈ tableAt w a n, R.termsBelow nW := by
+  intro R hR s hs t ht
+  simp only [tableAt, List.mem_map, List.mem_range] at hR
+  obtain ⟨i, hi, rfl⟩ := hR
+  have hside : (rowAt w a i).side s = sideAt w a i s := by
+    rcases (show s = 0 ∨ s = 1 ∨ s = 2 by omega) with rfl | rfl | rfl <;> rfl
+  rw [hside] at ht
+  simp only [sideAt, termsAt, List.mem_map, List.mem_range] at ht
+  obtain ⟨k, hk, rfl⟩ := ht
+  exact ((h.2.2.2.2.2 i hi s hs).2.2 k hk).2
+
+/-- **Words that `WordsOk` admits hold a system that `WordSys.ok` admits**, so the spec's
+multilinear-extension theorems (`WordSys.weight_eq_mle`) need nothing beyond the compiled
+`wordsOk` (`wordsOk_sound`). -/
+theorem WordsOk.ok {w : UInt64 → UInt64} (hw : WordsOk w) : (decode w).ok := by
+  refine ⟨tableAt_termsBelow hw.2.2.2.2.1, fun B hB => ?_⟩
+  simp only [decode, List.mem_map, List.mem_range] at hB
+  obtain ⟨b, hb, rfl⟩ := hB
+  have hB := hw.2.2.2.2.2 b hb
+  refine ⟨?_, ?_⟩
+  · have := tableAt_termsBelow hB.2.2.2.2.1
+    simpa [blockAt] using this
+  · by_cases h0 : wd w (wd w 6 + 5 * b) = 0
+    · exact Or.inl h0
+    · refine Or.inr fun ref href => ?_
+      simp only [blockAt, List.mem_map, List.mem_range] at href
+      obtain ⟨c, hc, rfl⟩ := href
+      unfold refAt
+      split
+      · rename_i hz
+        rcases (hB.2.2.2.2.2 c hc).2 hz with h | h
+        · exact absurd h h0
+        · exact h
+      · trivial
 
 /-! ## Reading words in the model -/
 
@@ -187,6 +233,12 @@ theorem decode_blocks_length {w : UInt64 → UInt64} : (decode w).blocks.length 
 theorem decode_block {w : UInt64 → UInt64} (b : Nat) (hb : b < wd w 3) :
     (decode w).blocks[b]? = some (blockAt w b) := by
   simp [decode, hb]
+
+/-- **The code's word variables are `WordSys.wordVars`.** -/
+theorem wordVarsOf_toNat {F : Type} [LawfulCommRing F] {env : Env F} :
+    (wordVarsOf (Model env)).toNat = (decode env.w).wordVars := by
+  unfold wordVarsOf WordSys.wordVars
+  rw [clog_toNat, rd_toNat 0 0 rfl]; rfl
 
 section items
 
@@ -483,67 +535,67 @@ def sumVis (vars : UInt64 → UInt64) (val : UInt64 → UInt64 → F) : UInt64 �
   | _, [] => zero
   | c, j :: js => add (val j c) (sumVis vars val (c + pow2 (vars j)) js)
 
-/-- **`walk` pushes the sum of the items it visits.** For an item function whose pushed value at
-item `j` and base `c` is `val j c` on any scratch list extending `t0` (appending at most `M`
-entries), `walk` appends at most `M` per visited item plus one and pushes `acc` plus the visited
-items' values, placed from cursor `c`. -/
+/-- **`walk` pushes the sum of the items it visits.** For an item function that, on any scratch
+list extending `t0`, appends at most `M` entries and, when the list it leaves has fewer than `L`
+entries, pushes `val j c` at item `j` and base `c`, `walk` appends at most `M` per visited item
+plus one, and when the list it leaves has fewer than `L` entries its last entry is `acc` plus the
+visited items' values, placed from cursor `c`. -/
 theorem walk_eq (nI : UInt64) (item : List F → UInt64 → UInt64 → List F) (t0 : List F)
-    (val : UInt64 → UInt64 → F) (M L : Nat) (hL : L < 2 ^ 64)
-    (hB : ∀ (pre : List F) (j c : UInt64), (t0 ++ pre).length + M ≤ L → j.toNat < nI.toNat →
-      itemVars (Model env) j ≠ 255 →
+    (val : UInt64 → UInt64 → F) (M L : Nat) (hL : L ≤ 2 ^ 64)
+    (hB : ∀ (pre : List F) (j c : UInt64), j.toNat < nI.toNat → itemVars (Model env) j ≠ 255 →
       ∃ tl : List F, item (t0 ++ pre) j c = t0 ++ pre ++ tl ∧ tl.length ≤ M ∧
-        (top (H := Model env) (t0 ++ pre ++ tl) : F) = val j c)
-    (v j nxt c : UInt64) (acc : F) (pre : List F) (hv : v.toNat < 255)
-    (hlen : (t0 ++ pre).length + (visits (itemVars (Model env)) nI v j nxt).length * M + 1 ≤ L) :
+        ((t0 ++ pre ++ tl).length < L → (top (H := Model env) (t0 ++ pre ++ tl) : F) = val j c))
+    (v j nxt c : UInt64) (acc : F) (pre : List F) (hv : v.toNat < 255) :
     ∃ tl : List F, walk (H := Model env) nI item (t0 ++ pre) v j nxt c acc = t0 ++ pre ++ tl ∧
       tl.length ≤ (visits (itemVars (Model env)) nI v j nxt).length * M + 1 ∧
-      (top (H := Model env) (t0 ++ pre ++ tl) : F) =
-        add acc (sumVis (itemVars (Model env)) val c (visits (itemVars (Model env)) nI v j nxt)) := by
+      ((t0 ++ pre ++ tl).length < L → (top (H := Model env) (t0 ++ pre ++ tl) : F) =
+        add acc (sumVis (itemVars (Model env)) val c (visits (itemVars (Model env)) nI v j nxt))) := by
   by_cases h : j < nI
   · by_cases hvj : itemVars (Model env) j == v
     · have hvis : visits (itemVars (Model env)) nI v j nxt = j :: visits (itemVars (Model env)) nI v (j + 1) nxt := by
         rw [visits, dite_eq_left h, ite_eq_left_of hvj]
-      rw [hvis, List.length_cons] at hlen ⊢
+      rw [hvis, List.length_cons]
       rw [walk, dite_eq_left h]
       dsimp only
       rw [ite_eq_left_of hvj]
       have hv255 : itemVars (Model env) j ≠ 255 := by
         rw [beq_iff_eq] at hvj; rw [hvj]; intro e; rw [e] at hv; exact absurd hv (by decide)
-      obtain ⟨tl1, e1, l1, v1⟩ := hB pre j c (by rw [Nat.add_mul] at hlen; omega)
-        (UInt64.lt_iff_toNat_lt.1 h) hv255
+      obtain ⟨tl1, e1, l1, v1⟩ := hB pre j c (UInt64.lt_iff_toNat_lt.1 h) hv255
       have ea : t0 ++ pre ++ tl1 = t0 ++ (pre ++ tl1) := by simp
       rw [ea] at e1 v1
       rw [e1]
       obtain ⟨tl2, e2, l2, v2⟩ := walk_eq nI item t0 val M L hL hB v (j + 1) nxt
         (c + pow2 v) (Ops.add (acc : Model env) (top (H := Model env) (t0 ++ (pre ++ tl1))) : Model env)
-        (pre ++ tl1) hv (by simp only [List.length_append] at hlen ⊢; rw [Nat.add_mul] at hlen; omega)
+        (pre ++ tl1) hv
       rw [e2]
-      refine ⟨tl1 ++ tl2, by simp, ?_, ?_⟩
+      refine ⟨tl1 ++ tl2, by simp, ?_, fun hlt => ?_⟩
       · simp only [List.length_append]; rw [Nat.add_mul]; omega
-      · rw [show t0 ++ pre ++ (tl1 ++ tl2) = t0 ++ (pre ++ tl1) ++ tl2 by simp, v2, add_def, v1]
+      · rw [show t0 ++ pre ++ (tl1 ++ tl2) = t0 ++ (pre ++ tl1) ++ tl2 by simp] at hlt ⊢
+        have h1 : (t0 ++ (pre ++ tl1)).length < L := by simp only [List.length_append] at hlt ⊢; omega
+        rw [v2 hlt, add_def, v1 h1]
         rw [beq_iff_eq] at hvj
         simp only [sumVis, hvj, LawfulCommRing.add_assoc]
     · have hvis : visits (itemVars (Model env)) nI v j nxt =
           visits (itemVars (Model env)) nI v (j + 1) (WiringC.nextLevel v (itemVars (Model env) j) nxt) := by
         rw [visits, dite_eq_left h, ite_eq_right_of_not hvj]
-      rw [hvis] at hlen ⊢
+      rw [hvis]
       rw [walk, dite_eq_left h]
       dsimp only
       rw [ite_eq_right_of_not hvj, nextLevel_same]
-      exact walk_eq nI item t0 val M L hL hB v (j + 1) _ c acc pre hv hlen
+      exact walk_eq nI item t0 val M L hL hB v (j + 1) _ c acc pre hv
   · by_cases hlv : nxt < v
     · have hvis : visits (itemVars (Model env)) nI v j nxt = visits (itemVars (Model env)) nI nxt 0 nxt := by
         rw [visits, dite_eq_right h, dite_eq_left hlv]
-      rw [hvis] at hlen ⊢
+      rw [hvis]
       rw [walk, dite_eq_right h, dite_eq_left hlv]
       exact walk_eq nI item t0 val M L hL hB nxt 0 nxt c acc pre
-        (by have := UInt64.lt_iff_toNat_lt.1 hlv; omega) hlen
+        (by have := UInt64.lt_iff_toNat_lt.1 hlv; omega)
     · have hvis : visits (itemVars (Model env)) nI v j nxt = [] := by
         rw [visits, dite_eq_right h, dite_eq_right hlv]
-      rw [hvis] at hlen ⊢
+      rw [hvis]
       rw [walk, dite_eq_right h, dite_eq_right hlv, push_def]
-      refine ⟨[acc], rfl, by simp, ?_⟩
-      rw [top_append _ _ (by simp only [List.length_nil, Nat.zero_mul, Nat.add_zero] at hlen; omega)]
+      refine ⟨[acc], rfl, by simp, fun hlt => ?_⟩
+      rw [top_append _ _ (by simp only [List.length_append, List.length_singleton] at hlt ⊢; omega)]
       simp only [sumVis, LawfulCommRing.add_zero]
 termination_by (v.toNat, (nI - j).toNat)
 decreasing_by
@@ -738,19 +790,21 @@ theorem sumVis_layout (valP : Placed → F) : ∀ (l : List UInt64) (c : UInt64)
     simp only [valOf, hit]
 
 /-- **`walkAll` pushes the sum over `WordSys.placed` of the item values**: for an item function
-that, on any scratch list extending `t0` by little enough, appends at most `M` entries and pushes
-`valP` of the item placed at the cursor, `walkAll` extends `t0` and its last entry is
-`Σ_{P ∈ placed} valP P`. Who discharges the hypotheses: `hw` and `hrv` the receiver (the
-compiled `wordsOk` and `WordRowsEval::new`); `hB` the item function's own lemma; `hlen` that the
-scratch list stays below `2 ^ 63` entries. -/
-theorem walkAll_eq (t0 : List F) (item : List F → UInt64 → UInt64 → List F) (valP : Placed → F) (M : Nat)
-    (hB : ∀ (pre : List F) (j c : UInt64) (it : Item), (t0 ++ pre).length + M ≤ 2 ^ 63 →
+that, on any scratch list extending `t0`, appends at most `M` entries and, when the list it leaves
+has fewer than `L` entries, pushes `valP` of the item placed at the cursor, `walkAll` extends `t0`
+by at most `(1 + nB) M + 1` entries, and when the list it leaves has fewer than `L` entries its
+last entry is `Σ_{P ∈ placed} valP P`. Who discharges the hypotheses: `hw` and `hrv` the receiver
+(the compiled `wordsOk` and `WordRowsEval::new`); `hB` the item function's own lemma. -/
+theorem walkAll_eq (t0 : List F) (item : List F → UInt64 → UInt64 → List F) (valP : Placed → F)
+    (M L : Nat) (hL : L ≤ 2 ^ 64)
+    (hB : ∀ (pre : List F) (j c : UInt64) (it : Item),
       j.toNat < 1 + wd env.w 3 → itemAt (decode env.w) j.toNat = some it →
       ∃ tl : List F, item (t0 ++ pre) j c = t0 ++ pre ++ tl ∧ tl.length ≤ M ∧
-        (top (H := Model env) (t0 ++ pre ++ tl) : F) = valP ⟨it.kind, it.tv, it.iv, c.toNat⟩)
-    (hlen : t0.length + (1 + wd env.w 3) * M + 1 ≤ 2 ^ 63) :
-    ∃ tl : List F, walkAll (Model env) t0 item = t0 ++ tl ∧
-      (top (H := Model env) (t0 ++ tl) : F) = WiringSpec.sumList ((decode env.w).placed.map valP) := by
+        ((t0 ++ pre ++ tl).length < L →
+          (top (H := Model env) (t0 ++ pre ++ tl) : F) = valP ⟨it.kind, it.tv, it.iv, c.toNat⟩)) :
+    ∃ tl : List F, walkAll (Model env) t0 item = t0 ++ tl ∧ tl.length ≤ (1 + wd env.w 3) * M + 1 ∧
+      ((t0 ++ tl).length < L →
+        (top (H := Model env) (t0 ++ tl) : F) = WiringSpec.sumList ((decode env.w).placed.map valP)) := by
   have hN := nI_toNat hw
   have hmle := maxLevel_le hw hrv
   have hI : LevelInv (itemVars (Model env)) (maxLevel (Model env)) 0 (maxLevel (Model env)) :=
@@ -758,23 +812,22 @@ theorem walkAll_eq (t0 : List F) (item : List F → UInt64 → UInt64 → List F
   have hvl := WiringCWords.visits_length (itemVars (Model env)) (1 + rd (Model env) 3) (maxLevel (Model env)) 0
     (maxLevel (Model env)) hI
   rw [hN] at hvl
-  have hB' : ∀ (pre : List F) (j c : UInt64), (t0 ++ pre).length + M ≤ 2 ^ 63 →
+  have hB' : ∀ (pre : List F) (j c : UInt64),
       j.toNat < (1 + rd (Model env) 3).toNat → itemVars (Model env) j ≠ 255 →
       ∃ tl : List F, item (t0 ++ pre) j c = t0 ++ pre ++ tl ∧ tl.length ≤ M ∧
-        (top (H := Model env) (t0 ++ pre ++ tl) : F) = valOf (env := env) valP j c := by
-    intro pre j c hl hj hv
+        ((t0 ++ pre ++ tl).length < L → (top (H := Model env) (t0 ++ pre ++ tl) : F) = valOf (env := env) valP j c) := by
+    intro pre j c hj hv
     rw [hN] at hj
     cases hit : itemAt (decode env.w) j.toNat with
     | none => exact absurd (vars_of_none hw j hj hit) hv
     | some it =>
-      obtain ⟨tl, e1, e2, e3⟩ := hB pre j c it hl hj hit
-      exact ⟨tl, e1, e2, by rw [e3]; simp only [valOf, hit]⟩
-  obtain ⟨tl, e1, _, e3⟩ := walk_eq (1 + rd (Model env) 3) item t0 (valOf (env := env) valP) M (2 ^ 63) (by decide)
+      obtain ⟨tl, e1, e2, e3⟩ := hB pre j c it hj hit
+      exact ⟨tl, e1, e2, fun hlt => by rw [e3 hlt]; simp only [valOf, hit]⟩
+  obtain ⟨tl, e1, l1, e3⟩ := walk_eq (1 + rd (Model env) 3) item t0 (valOf (env := env) valP) M L hL
     hB' (maxLevel (Model env)) 0 (maxLevel (Model env)) 0 zero [] (by omega)
-    (by simp only [List.append_nil]; have := Nat.mul_le_mul_right M hvl; omega)
   simp only [List.append_nil] at e1 e3
-  refine ⟨tl, e1, ?_⟩
-  rw [e3, LawfulCommRing.zero_add]
+  refine ⟨tl, e1, Nat.le_trans l1 (by have := Nat.mul_le_mul_right M hvl; omega), fun hlt => ?_⟩
+  rw [e3 hlt, LawfulCommRing.zero_add]
   have hall : ∀ x ∈ visits (itemVars (Model env)) (1 + rd (Model env) 3) (maxLevel (Model env)) 0
       (maxLevel (Model env)), x.toNat < 1 + wd env.w 3 ∧ (itemAt (decode env.w) x.toNat).isSome := by
     intro x hx
@@ -823,8 +876,8 @@ theorem bigw (i : UInt64) (h : decide (rd (Model env) i < big) = true) : wd env.
   rw [decide_eq_true_eq, UInt64.lt_iff_toNat_lt, big_toNat, rdw] at h; exact h
 
 /-- **The compiled `tableOk` decides `TableOk`.** -/
-theorem tableOk_sound (nOps a n : UInt64) (h : tableOk (Model env) nOps a n = true) :
-    TableOk env.w nOps.toNat a.toNat n.toNat := by
+theorem tableOk_sound (nOps nW a n : UInt64) (h : tableOk (Model env) nOps nW a n = true) :
+    TableOk env.w nOps.toNat nW.toNat a.toNat n.toNat := by
   unfold tableOk at h
   simp only [Bool.and_eq_true] at h
   obtain ⟨⟨⟨⟨⟨ha, hn⟩, h1⟩, h2⟩, h3⟩, hall⟩ := h
@@ -856,16 +909,47 @@ theorem tableOk_sound (nOps a n : UInt64) (h : tableOk (Model env) nOps a n = tr
       wd env.w (wd env.w (a.toNat + 2) + 3 * i + s + 1) - wd env.w (wd env.w (a.toNat + 2) + 3 * i + s) := by
     rw [u_sub (by rw [rdw, rdw, eo, eo1]; exact hle), rdw, rdw, eo, eo1]
   have hk' := allBelow_true _ _ hks k (by rw [hsub]; exact hk)
-  rw [decide_eq_true_eq, UInt64.lt_iff_toNat_lt, rdw] at hk'
+  simp only [Bool.and_eq_true] at hk'
+  obtain ⟨hk1, hk2⟩ := hk'
+  rw [decide_eq_true_eq, UInt64.lt_iff_toNat_lt, rdw] at hk1 hk2
   have xk : (UInt64.ofNat k).toNat = k := u_ofNat (by omega)
+  have h3' := rdw (env := env) (a + 3); rw [e3] at h3'
+  have hl := rdw (env := env) (rd (Model env) (a + 2) + 3 * UInt64.ofNat i + UInt64.ofNat s); rw [eo] at hl
   have et : (rd (Model env) (a + 3) + 2 * (rd (Model env) (rd (Model env) (a + 2) + 3 * UInt64.ofNat i + UInt64.ofNat s) +
       UInt64.ofNat k) + 1).toNat =
       wd env.w (a.toNat + 3) + 2 * (wd env.w (wd env.w (a.toNat + 2) + 3 * i + s) + k) + 1 := by
-    have h3' := rdw (env := env) (a + 3); rw [e3] at h3'
-    have hl := rdw (env := env) (rd (Model env) (a + 2) + 3 * UInt64.ofNat i + UInt64.ofNat s); rw [eo] at hl
     simp only [UInt64.toNat_add, UInt64.toNat_mul, UInt64.reduceToNat, h3', hl, xk]; omega
-  rw [et] at hk'
-  exact hk'
+  have et0 : (rd (Model env) (a + 3) + 2 * (rd (Model env) (rd (Model env) (a + 2) + 3 * UInt64.ofNat i + UInt64.ofNat s) +
+      UInt64.ofNat k)).toNat =
+      wd env.w (a.toNat + 3) + 2 * (wd env.w (wd env.w (a.toNat + 2) + 3 * i + s) + k) := by
+    simp only [UInt64.toNat_add, UInt64.toNat_mul, UInt64.reduceToNat, h3', hl, xk]; omega
+  rw [et] at hk1
+  rw [et0] at hk2
+  exact ⟨hk1, hk2⟩
+
+omit [LawfulCommRing F] in
+/-- **The compiled `affineOk` decides the last instance's word bound** `off + (count - 1) · stride
+< wc`. -/
+theorem affineOk_sound (off stride count wc : UInt64) (h : affineOk off stride count wc = true) :
+    off.toNat + (count.toNat - 1) * stride.toNat < wc.toNat := by
+  unfold affineOk at h
+  simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at h
+  obtain ⟨ho, hc⟩ := h
+  have ho' := UInt64.lt_iff_toNat_lt.1 ho
+  rcases hc with hc | hs
+  · have := UInt64.le_iff_toNat_le.1 hc
+    simp only [UInt64.reduceToNat] at this
+    rw [show count.toNat - 1 = 0 by omega, Nat.zero_mul, Nat.add_zero]; exact ho'
+  · by_cases h1 : count.toNat ≤ 1
+    · rw [show count.toNat - 1 = 0 by omega, Nat.zero_mul, Nat.add_zero]; exact ho'
+    have hs' := UInt64.le_iff_toNat_le.1 hs
+    have e1 : (wc - 1 - off).toNat = wc.toNat - 1 - off.toNat := by
+      rw [u_sub (by rw [u_sub (by simp; omega)]; simp; omega), u_sub (by simp; omega)]; simp
+    have e2 : (count - 1).toNat = count.toNat - 1 := by rw [u_sub (by simp; omega)]; simp
+    rw [UInt64.toNat_div, e1, e2] at hs'
+    have := (Nat.le_div_iff_mul_le (by omega)).1 hs'
+    rw [Nat.mul_comm] at this
+    omega
 
 /-- **The compiled `wordsOk` decides `WordsOk`**: the Rust evaluator's refusal of words it rejects
 discharges `WordsOk` in `WordRowsCEval`'s theorems. -/
@@ -875,8 +959,8 @@ theorem wordsOk_sound (h : wordsOk (Model env) = true) : WordsOk env.w := by
   obtain ⟨⟨⟨⟨⟨h1, h3⟩, h4⟩, h6⟩, ht⟩, hb⟩ := h
   have b1 := bigw _ h1; have b3 := bigw _ h3; have b4 := bigw _ h4; have b6 := bigw _ h6
   simp only [UInt64.reduceToNat] at b1 b3 b4 b6
-  have ht' := tableOk_sound _ _ _ ht
-  rw [rdw, rdw, rdw] at ht'
+  have ht' := tableOk_sound _ _ _ _ ht
+  rw [rdw, rdw, rdw, rdw] at ht'
   simp only [UInt64.reduceToNat] at ht'
   refine ⟨b1, b3, b4, b6, ht', fun b hb' => ?_⟩
   have hB := allBelow_true _ _ hb b (by rw [rdw]; exact hb')
@@ -893,19 +977,38 @@ theorem wordsOk_sound (h : wordsOk (Model env) = true) : WordsOk env.w := by
   have b2 := bigw _ c2; rw [er 2 (by decide)] at b2; simp only [UInt64.reduceToNat] at b2
   have b3' := bigw _ c3; rw [er 3 (by decide)] at b3'; simp only [UInt64.reduceToNat] at b3'
   have b4' := bigw _ c4; rw [er 4 (by decide)] at b4'; simp only [UInt64.reduceToNat] at b4'
-  have ctab' := tableOk_sound _ _ _ ctab
-  rw [rdw, rdw, rdw, rdw, er 4 (by decide)] at ctab'
+  have ctab' := tableOk_sound _ _ _ _ ctab
+  rw [rdw, rdw, rdw, rdw, rdw, er 2 (by decide), er 4 (by decide)] at ctab'
   simp only [UInt64.reduceToNat] at ctab'
   refine ⟨b0, b2, b3', b4', ctab', fun c hc => ?_⟩
   have hc' := allBelow_true _ _ crefs c (by rw [rdw, er 2 (by decide)]; exact hc)
-  rw [decide_eq_true_eq, UInt64.le_iff_toNat_le, rdw] at hc'
+  simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at hc'
+  obtain ⟨hk, hrest⟩ := hc'
+  rw [decide_eq_true_eq, UInt64.le_iff_toNat_le, rdw] at hk
   have xc : (UInt64.ofNat c).toNat = c := u_ofNat (by omega)
   have h3'' := rdw (env := env) (rd (Model env) 6 + 5 * UInt64.ofNat b + 3); rw [er 3 (by decide)] at h3''; simp only [UInt64.reduceToNat] at h3''
-  have ec : (rd (Model env) (rd (Model env) 6 + 5 * UInt64.ofNat b + 3) + 3 * UInt64.ofNat c).toNat =
+  have ec : ∀ m : UInt64, m.toNat < 3 →
+      (rd (Model env) (rd (Model env) 6 + 5 * UInt64.ofNat b + 3) + 3 * UInt64.ofNat c + m).toNat =
+        wd env.w (wd env.w 6 + 5 * b + 3) + 3 * c + m.toNat :=
+    fun m hm => by simp only [UInt64.toNat_add, UInt64.toNat_mul, UInt64.reduceToNat, h3'', xc]; omega
+  have ec0 : (rd (Model env) (rd (Model env) 6 + 5 * UInt64.ofNat b + 3) + 3 * UInt64.ofNat c).toNat =
       wd env.w (wd env.w 6 + 5 * b + 3) + 3 * c := by
     simp only [UInt64.toNat_add, UInt64.toNat_mul, UInt64.reduceToNat, h3'', xc]; omega
-  rw [ec] at hc'
-  simpa using hc'
+  rw [ec0] at hk
+  simp only [UInt64.reduceToNat] at hk
+  refine ⟨hk, fun hz => ?_⟩
+  rcases hrest with (hone | hzero) | haff
+  · have := congrArg UInt64.toNat hone
+    rw [rdw, ec0] at this
+    simp only [UInt64.reduceToNat] at this
+    omega
+  · have := congrArg UInt64.toNat hzero
+    rw [rdw, er0] at this
+    exact Or.inl this
+  · have := affineOk_sound _ _ _ _ haff
+    rw [rdw, rdw, rdw, rdw, ec 1 (by decide), ec 2 (by decide), er0] at this
+    simp only [UInt64.reduceToNat] at this
+    exact Or.inr this
 
 end check
 

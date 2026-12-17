@@ -468,26 +468,43 @@ decreasing_by exact sub_succ_lt h
 @[inline] def allBelow (n : UInt64) (p : UInt64 → Bool) : Bool := loop n (fun acc i => acc && p i) 0 true
 
 /-- Side `s` of row `i` of the table at `a`: its term range ordered and below `2 ^ 40`, each term's
-shift index below `nOps`. -/
-@[inline] def sideOk (H : Type) {T : Type} [Ops H T] (nOps a i s : UInt64) : Bool :=
+shift index below `nOps` and its word (in a template, its code) below `nW`. -/
+@[inline] def sideOk (H : Type) {T : Type} [Ops H T] (nOps nW a i s : UInt64) : Bool :=
   let oO := rd H (a + 2)
   let lo := rd H (oO + 3 * i + s)
   let hi := rd H (oO + 3 * i + s + 1)
-  lo ≤ hi && hi < big && allBelow (hi - lo) fun k => rd H (rd H (a + 3) + 2 * (lo + k) + 1) < nOps
+  lo ≤ hi && hi < big && allBelow (hi - lo) fun k =>
+    rd H (rd H (a + 3) + 2 * (lo + k) + 1) < nOps && rd H (rd H (a + 3) + 2 * (lo + k)) < nW
 
 /-- The first `n` rows of the table at `a` (`WordRowsCWords.TableOk`). -/
-@[inline] def tableOk (H : Type) {T : Type} [Ops H T] (nOps a n : UInt64) : Bool :=
+@[inline] def tableOk (H : Type) {T : Type} [Ops H T] (nOps nW a n : UInt64) : Bool :=
   a < big && n < big && rd H (a + 1) < big && rd H (a + 2) < big && rd H (a + 3) < big &&
-    allBelow n fun i => allBelow 3 fun s => sideOk H nOps a i s
+    allBelow n fun i => allBelow 3 fun s => sideOk H nOps nW a i s
 
-/-- `WordRowsCWords.WordsOk`: what makes the index arithmetic over the words exact. -/
+/-- An `.affine off stride` reference of a block of `count ≥ 1` instances reads words below `wc`:
+`off + (count - 1) · stride < wc`, decided without overflow. -/
+@[inline] def affineOk (off stride count wc : UInt64) : Bool :=
+  off < wc && (count ≤ 1 || stride ≤ (wc - 1 - off) / (count - 1))
+
+/-- `WordRowsCWords.WordsOk`: what makes the index arithmetic over the words exact, and what
+`WordSystem::validate` requires of word and code bounds (`WordRowsSpec.WordSys.ok`). -/
 def wordsOk (H : Type) {T : Type} [Ops H T] : Bool :=
-  rd H 1 < big && rd H 3 < big && rd H 4 < big && rd H 6 < big && tableOk H (rd H 1) (rd H 5) (rd H 2) &&
+  rd H 1 < big && rd H 3 < big && rd H 4 < big && rd H 6 < big &&
+    tableOk H (rd H 1) (rd H 0) (rd H 5) (rd H 2) &&
     allBelow (rd H 3) fun b =>
       rd H (rd H 6 + 5 * b) < big && rd H (rd H 6 + 5 * b + 2) < big && rd H (rd H 6 + 5 * b + 3) < big &&
         rd H (rd H 6 + 5 * b + 4) < big &&
-        tableOk H (rd H 1) (rd H (rd H 6 + 5 * b + 4)) (rd H (rd H (rd H 6 + 5 * b + 4))) &&
-        allBelow (rd H (rd H 6 + 5 * b + 2)) fun c => rd H (rd H (rd H 6 + 5 * b + 3) + 3 * c) ≤ 1
+        tableOk H (rd H 1) (rd H (rd H 6 + 5 * b + 2)) (rd H (rd H 6 + 5 * b + 4))
+          (rd H (rd H (rd H 6 + 5 * b + 4))) &&
+        allBelow (rd H (rd H 6 + 5 * b + 2)) fun c =>
+          rd H (rd H (rd H 6 + 5 * b + 3) + 3 * c) ≤ 1 &&
+            (rd H (rd H (rd H 6 + 5 * b + 3) + 3 * c) == 1 || rd H (rd H 6 + 5 * b) == 0 ||
+              affineOk (rd H (rd H (rd H 6 + 5 * b + 3) + 3 * c + 1)) (rd H (rd H (rd H 6 + 5 * b + 3) + 3 * c + 2))
+                (rd H (rd H 6 + 5 * b)) (rd H 0))
+
+/-- The word variables `WordSys.wordVars` (`transparent_word_vars`): `ceil_log2` of the word
+count. -/
+@[inline] def wordVarsOf (H : Type) {T : Type} [Ops H T] : UInt64 := clog (rd H 0)
 
 /-! ## The walk -/
 
@@ -548,9 +565,13 @@ end ops
 /-- The row variables of the statement (`rowVarsOf`); 255 when it cannot be placed. -/
 @[export wr_row_vars] def rowVarsC (cx : UInt64) : UInt64 := rowVarsOf (Hd cx)
 
-/-- The step weight for the evaluation `cx`: the token after it; the result is the last entry. -/
-@[export wr_weight] def weightC (cx t rv wv : UInt64) : UInt64 :=
-  weightAt (H := Hd cx) (T := Tk cx) t rv wv
+/-- The word variables of the statement (`wordVarsOf`). -/
+@[export wr_word_vars] def wordVarsC (cx : UInt64) : UInt64 := wordVarsOf (Hd cx)
+
+/-- The step weight for the evaluation `cx`, at the statement's word variables: the token after
+it; the result is the last entry. -/
+@[export wr_weight] def weightC (cx t rv : UInt64) : UInt64 :=
+  weightAt (H := Hd cx) (T := Tk cx) t rv (wordVarsOf (Hd cx))
 
 /-- The constant offset for the evaluation `cx`. -/
 @[export wr_const] def constC (cx t rv : UInt64) : UInt64 :=
