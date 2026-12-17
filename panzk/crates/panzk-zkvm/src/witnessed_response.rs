@@ -33,7 +33,7 @@
 //!   bytes.
 
 use crate::sem_vm::{SemEffect, SemVmError, SemVmProgram};
-use crate::witnessed_text::{RESPONSE_TABLE2_CELL, TABLE_CELL, TABLE_ROWS, stream_words};
+use crate::witnessed_text::{TABLE_ROWS, stream_words};
 
 fn bad<T>(msg: impl Into<String>) -> Result<T, SemVmError> {
     Err(SemVmError::InvalidProgram(msg.into()))
@@ -80,9 +80,8 @@ pub enum Revealed {
     Committed { escaped: Vec<u8>, commitment: [u8; 32] },
 }
 
-/// The arena of a response check and where its entry's arguments point.
-pub struct ResponseArena {
-    pub arena: Vec<u64>,
+/// A response check's part of the call arena and where `resp_check`'s arguments point.
+pub struct ResponsePart {
     /// The response advice cell (the entry's `arg0`).
     pub ra: u64,
     /// The body advice cell.
@@ -203,9 +202,9 @@ impl Val {
 }
 
 /// The arena words, cell by cell.
-struct Cells(Vec<u64>);
+struct Cells<'a>(&'a mut Vec<u64>);
 
-impl Cells {
+impl Cells<'_> {
     fn alloc(&mut self, n: usize) -> u64 {
         let c = (self.0.len() / 2) as u64;
         self.0.resize(self.0.len() + 2 * n, 0);
@@ -338,28 +337,19 @@ fn framing(http: &[u8]) -> Result<Framing, SemVmError> {
     }
 }
 
-/// The arena of a run of the response book on the plaintext `http` of a chunked event-stream
-/// response, with the reveals `reveals` in the book's order: the tables at cells `0` and `4096`
-/// from the book's table regions `table` and `table2`, then the advice, the public cells, the
-/// plaintext, its head and chunk cells, the body and its trees.
-pub fn response_arena(
-    prog: &SemVmProgram,
-    (table, table2): (u64, u64),
-    http: &[u8],
-    reveals: &[ResponseReveal<'_>],
-) -> Result<ResponseArena, SemVmError> {
-    let mut cells = Cells(vec![0; 2 * 2 * TABLE_ROWS]);
-    for (rows, base) in [(table_rows(prog, table)?, TABLE_CELL), (table_rows(prog, table2)?, RESPONSE_TABLE2_CELL)] {
-        for (v, next) in rows.iter().enumerate() {
-            cells.set(base + v as u64, *next, 0);
-        }
-    }
+/// Append to the call arena `arena` (two words a cell) the response check's cells for the
+/// response direction's plaintext `http`, already laid out as a stream at cell `pt` (the
+/// direction's stream base, which `call_body` requires `resp_check`'s plaintext cell to be), with
+/// the reveals `reveals` in the book's order: the advice, the public cells, the head and chunk
+/// cells, the body and its trees. The two automata's tables are the caller's (cells `0` and
+/// `4096`, [`table_rows`]).
+pub fn append_response(arena: &mut Vec<u64>, pt: u64, http: &[u8], reveals: &[ResponseReveal<'_>]) -> Result<ResponsePart, SemVmError> {
+    let mut cells = Cells(arena);
     let fr = framing(http)?;
     let body = &fr.body[..];
     let ra = cells.alloc(3);
     let adv = cells.alloc(2 + reveals.len());
     let pub_cell = cells.alloc(reveals.len());
-    let pt = cells.stream(http);
     let hcells: Vec<u64> = (0..=fr.headers.len()).map(|_| cells.alloc(2)).collect();
     for (i, &(nl, vl)) in fr.headers.iter().enumerate() {
         cells.set(hcells[i], nl as u64, hcells[i + 1]);
@@ -421,7 +411,7 @@ pub fn response_arena(
             }
         }
     }
-    Ok(ResponseArena { arena: cells.0, ra, adv, body: fr.body.clone(), pub_cell, revealed })
+    Ok(ResponsePart { ra, adv, body: fr.body.clone(), pub_cell, revealed })
 }
 
 #[cfg(test)]

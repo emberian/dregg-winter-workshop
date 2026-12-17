@@ -2,38 +2,38 @@
 //! `PanZk.WitnessedCall.Run.runBook`, `panzk-zkvm-emit witnessed-call-artifacts`).
 //!
 //! The book is the call book's regions ([`super::WITNESSED_CALL_SEMBOOK`]: its entry `call_root`
-//! at [`super::CALL_ROOT`], the call itself `call_body` at 14), then `run_step` (15) and the entry
-//! `run_root` (16). The entry makes the row-0 calls `call_root` makes for one call, once for the
-//! run (a book run makes one row-0 call to a region at most; Lean `row0Once`), then runs
-//! `call_body` once a call, in the order the calls are listed, and returns the hash record of
+//! at [`super::CALL_ROOT`], the response check at 14 .. 40, the call itself `call_body` at 41),
+//! then `run_step` (42) and the entry `run_root` (43). The entry makes the row-0 calls `call_root`
+//! makes for one call (the two automata's tables), once for the run (a book run makes one row-0
+//! call to a region at most; Lean `row0Once`), then runs `call_body` once a call, in the order the calls are listed, and returns the hash record of
 //! `foldRoots H g [r0, .., r(n-1)]`: from the run identifier's four words `g`, one sponge hash of
 //! the accumulator and each call's root (Lean `rootC`, `root_satisfies`, `step_satisfies`,
 //! `foldRoots_pins`). The statement's `arg1` is the number of calls.
 //!
 //! What a verifier holds and checks beside the proof ([`check_run_statement`], [`check_chain`]):
 //! each call's signed statement (under the seats it pins), its records and its template's layout,
-//! from which it recomputes each call's root ([`super::call_settled_root`]) and the fold; and the
-//! chain of the statements' `context` fields (Lean `Run.Transcript.Chained`). Seat signatures, the
-//! chain and the recomputation of the roots are the verifier's, outside the proof; the record
-//! ciphertexts are public. The response text and its reveals are not yet checked by `call_body`,
-//! so a later request's hole committed to an earlier answer is proved to open its commitment, not
-//! that the commitment is the one of the earlier response's text (Lean `Run.CarryOk` names that
-//! check).
+//! and each call's reveals (the shown model and stop reason, the answer's commitment), from which
+//! it recomputes each call's root ([`super::call_settled_root`]) and the fold; and the chain of the
+//! statements' `context` fields (Lean `Run.Transcript.Chained`). Seat signatures, the chain and the
+//! recomputation of the roots are the verifier's, outside the proof; the record ciphertexts are
+//! public. `call_body` checks the response and its root pins the answer's commitment, so a later
+//! request's hole committed to the same 32 bytes carries the earlier answer's text (Lean
+//! `Run.CarryOk`: the equality of the two commitments is a check on public data).
 //!
-//! The arena: the text regions' transition table at cell 0; at [`ROOT_ADVICE`] the run advice,
+//! The arena: the two tables at cells 0 and 4096; at [`CALL_ADVICE`] the run advice,
 //! three cells `(list, 0)`, `(g0, g1)`, `(g2, g3)`; then the list, one cell `(call advice, 0)` a
 //! call; then each call's area as [`super::append_call`] lays it.
 
 use panzk_zktls::pqtlsn_receipt::{PqtlsnKeccak, pqtlsn_wire::Keccak as _, statement_digest};
 
-use super::{Arena, CallSide, FUEL, ROOT_ADVICE, append_call};
+use super::{Arena, CALL_ADVICE, CallReveals, CallSide, FUEL, append_call};
 use crate::sem_vm::{HashSpongeKind, SemExecution, SemOutcome, SemVmError, SemVmProgram, SemVmStatement};
 
 /// The book (Lean `PanZk.WitnessedCall.Run.runBook`).
 pub const WITNESSED_RUN_SEMBOOK: &[u8] = include_bytes!("../../artifacts/sem_vm/witnessed_run.sembook");
 
 /// The entry region `run_root` (Lean `runEntry callBook`, `runBook_ids`).
-pub const RUN_ROOT: u64 = 16;
+pub const RUN_ROOT: u64 = 43;
 
 const SPONGE: HashSpongeKind = HashSpongeKind::TurboShake12;
 
@@ -42,21 +42,25 @@ pub fn run_program() -> Result<SemVmProgram, SemVmError> {
     SemVmProgram::from_lean_book_bytes(WITNESSED_RUN_SEMBOOK)
 }
 
-/// One call of a run: its two directions, its request layout and the layout's run salts.
+/// One call of a run: its two directions, its request layout and the layout's run salts, and the
+/// salt of its answer's commitment.
 pub struct RunCall<'a> {
     pub request: CallSide<'a>,
     pub response: CallSide<'a>,
     pub blocks: &'a [[u64; 4]],
     pub salts: &'a [[u8; 32]],
+    pub text_salt: [u8; 32],
 }
 
 fn words4(b: &[u8; 32]) -> [u64; 4] {
     core::array::from_fn(|i| u64::from_le_bytes(b[8 * i..8 * i + 8].try_into().expect("8 bytes")))
 }
 
-/// Lay out the run's arena and run the book natively on the run `run_id` of `calls`, in order.
-pub fn execute_run(prog: &SemVmProgram, run_id: &[u8; 32], calls: &[RunCall<'_>]) -> Result<SemExecution, SemVmError> {
-    let mut ar = Arena::with_table(prog)?;
+/// Lay out the run's arena and run the book natively on the run `run_id` of `calls`, in order;
+/// with the execution, what each call's response reveals (public: the verifier's input to
+/// [`super::call_settled_root`]).
+pub fn execute_run(prog: &SemVmProgram, run_id: &[u8; 32], calls: &[RunCall<'_>]) -> Result<(SemExecution, Vec<CallReveals>), SemVmError> {
+    let mut ar = Arena::with_tables(prog)?;
     let g = words4(run_id);
     let adv = ar.cell(0, 0);
     ar.cell(g[0], g[1]);
@@ -66,14 +70,16 @@ pub fn execute_run(prog: &SemVmProgram, run_id: &[u8; 32], calls: &[RunCall<'_>]
         ar.cell(0, 0);
     }
     ar.set(adv, list, 0);
+    let mut reveals = Vec::with_capacity(calls.len());
     for (i, c) in calls.iter().enumerate() {
         let request = CallSide { secret: c.request.secret, records: c.request.records };
         let response = CallSide { secret: c.response.secret, records: c.response.records };
-        let (call, _, _) = append_call(&mut ar, prog, request, response, c.blocks, c.salts)?;
+        let (call, _, _, r) = append_call(&mut ar, prog, request, response, c.blocks, c.salts, c.text_salt)?;
         ar.set(list + i as u64, call, 0);
+        reveals.push(r);
     }
-    debug_assert_eq!(adv, ROOT_ADVICE);
-    prog.execute(RUN_ROOT, ROOT_ADVICE, calls.len() as u64, FUEL, [0; 4], ar.0)
+    debug_assert_eq!(adv, CALL_ADVICE);
+    Ok((prog.execute(RUN_ROOT, CALL_ADVICE, calls.len() as u64, FUEL, [0; 4], ar.0)?, reveals))
 }
 
 /// The run's settled root (Lean `foldRoots`): from the identifier's words, one sponge hash of the
@@ -87,7 +93,7 @@ pub fn run_settled_root(run_id: &[u8; 32], call_roots: &[[u64; 4]]) -> [u64; 4] 
 /// roots, each recomputed from that call's signed commitments, records and template layout.
 pub fn check_run_statement(stmt: &SemVmStatement, run_id: &[u8; 32], call_roots: &[[u64; 4]]) -> Result<(), SemVmError> {
     if stmt.entry_region != RUN_ROOT
-        || stmt.arg0 != ROOT_ADVICE
+        || stmt.arg0 != CALL_ADVICE
         || stmt.arg1 != call_roots.len() as u64
         || stmt.fuel_limit != FUEL
         || stmt.pre_root != [0; 4]
