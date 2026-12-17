@@ -289,9 +289,10 @@ chain. `cost-model profile <lo> <hi>` prints the table; transparent, one claim, 
 
 Prover times include the expected grinding (today's 2^30 row grinds 24 bits: 0.58 s of its 6.07 s).
 Calldata gas is 16 gas a byte of the column's bytes. The whole table 2^18-2^30 with the hiding
-leads is `cost-model profile 18 30`. The chain rows halve today's bytes up to 2^26 at the same or
-more prover time; from 2^27 they are 59-76% of today's bytes at less prover time. Every chain row
-from 2^18 to 2^30 is under the 300 KiB of the Ethereum requirement.
+leads is `cost-model profile 18 30`. The chain rows are 37-50% of today's bytes up to 2^24 (at more prover time: tens of milliseconds
+where today's rows take a few), 58-59% at 2^25-2^26 at the same prover time, and 59-76% from 2^27
+at less. Every chain row's opening from 2^18 to 2^30 is under the 300 KiB the Ethereum requirement
+allows a whole proof.
 
 ### 32-byte digests, priced
 
