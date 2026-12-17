@@ -369,7 +369,7 @@ def emit (dir : String) : IO Unit := do
     if idx == "end" then
       -- `closing` exports its claim last: `committedVars` coordinates, then the value.
       let some C := TransparentClosing.parse ps | throw (IO.userError s!"runs.txt: closing rejects {ps}")
-      closing := some (st.epos - 5 * (C.committedVars + 1), C.committedVars, C)
+      closing := some (st.epos - exportWords * (C.committedVars + 1), C.committedVars, C)
     steps := steps ++ [⟨selector, start.name, start.cur.apos, next.cur.apos, st.prog⟩]
     pins := pins ++ [st.pins.reverse]
     consts := consts ++ st.consts.reverse
@@ -377,9 +377,9 @@ def emit (dir : String) : IO Unit := do
   -- Every constant a run leaves unread in the exports stream is a coordinate of a claim whose
   -- value the closing step checks against that constant (`TransparentClosing.claimPoint`).
   for (off, b) in consts do
-    let f := off / 5
+    let f := off / exportWords
     let (k, i) := (f / (C.claimVars + 1), f % (C.claimVars + 1))
-    let checked := off % 5 == 0 && i < C.claimVars && match C.claims[k]? with
+    let checked := off % exportWords == 0 && i < C.claimVars && match C.claims[k]? with
       | some (mask, bits) => mask.testBit i && bits.testBit i == b
       | none => false
     unless checked do
@@ -400,6 +400,11 @@ def emit (dir : String) : IO Unit := do
   if let some lo := (shared.map (·.1)).min? then
     let hi := (shared.map (·.1)).foldl max lo
     steps := steps ++ [⟨pinsSelector, "pins", lo, hi + 1, shared.map fun (o, w) => .word 0 o w⟩]
+  -- A selector names one step: `arg1 = k` runs exactly the steps with selector `k`, the replay
+  -- chain or the opening.
+  let sels := steps.map (·.selector) ++ [replaySelector, openingSelector]
+  unless sels.eraseDups.length == sels.length do
+    throw (IO.userError s!"two steps have one selector among {sels}")
   -- The replay chain covers the transcript up to the opening, which resumes an aligned duplex.
   unless !openStart.cur.squeezing && openStart.cur.pend == 0 do
     throw (IO.userError s!"the opening resumes at {repr openStart.cur}, not an aligned duplex")

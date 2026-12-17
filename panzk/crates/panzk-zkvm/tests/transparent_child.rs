@@ -10,7 +10,7 @@ use dsig_field::Duplex;
 use dsig_field::duplex::{DUPLEX_RATE, with_duplex_tap};
 use panzk_zkvm::sem_vm::{SemOutcome, SemVmError, SemVmProgram};
 use panzk_zkvm::transparent_child::{
-    RunCursor, TransparentChild, TransparentChildTrace, q22_leaf_child, run_book_on_trace,
+    EXPORT_WORDS, RunCursor, TransparentChild, TransparentChildTrace, q22_leaf_child, run_book_on_trace,
 };
 
 fn fixture() -> &'static (TransparentChild<'static>, TransparentChildTrace) {
@@ -257,11 +257,13 @@ fn transparent_leaf_trace_replays() {
     assert_eq!(trace.claims.len(), trace.runs.len());
     assert!(trace.claims.iter().flatten().all(|(point, _)| point.len() == bit_vars));
     let claims: usize = trace.claims.iter().map(Vec::len).sum();
-    assert_eq!(trace.closing_export_start(), claims * 5 * (bit_vars + 1));
+    assert_eq!(trace.closing_export_start(), claims * EXPORT_WORDS * (bit_vars + 1));
     let committed_vars = child.layout().unwrap().committed_vars();
     assert_eq!(trace.opening_claims.len(), 1, "the q22 layout batches its claims");
     assert_eq!(trace.opening_claims[0].0.len(), committed_vars);
-    assert_eq!(exports.len(), trace.closing_export_start() + 5 * (committed_vars + 1));
+    assert_eq!(exports.len(), trace.closing_export_start() + EXPORT_WORDS * (committed_vars + 1));
+    assert!(exports.chunks(EXPORT_WORDS).all(|value| value[5] == 0), "every exported value's sixth word is zero");
+    assert!(starts.iter().all(|s| s % EXPORT_WORDS == 0), "every run's part starts on a whole value");
     assert_eq!(starts.len(), trace.runs.len());
 }
 
@@ -520,7 +522,8 @@ fn whole_book_runs_the_opening_on_the_leaf() {
     changed.absorbed[root + 2] ^= 1;
     failures.extend(trap("a root word of the absorbed stream", run(&changed, &exports, &opening, OPENING)));
     let mut changed = exports.clone();
-    let last = changed.len() - 1;
+    // The value's last limb: the word after it is the unread sixth word.
+    let last = changed.len() - 2;
     changed[last] ^= 1;
     failures.extend(trap("the exported claim's value", run(trace, &changed, &opening, OPENING)));
     let (mut arena, descriptor) = trace.arena(&exports, &opening);

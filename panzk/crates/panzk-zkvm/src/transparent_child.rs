@@ -219,6 +219,10 @@ impl SemVmProgram {
     }
 }
 
+/// The words a field value takes in the exports stream: five limbs and one zero word, three whole
+/// cells (`PanZk.Zkvm.TransparentVm.exportWords`).
+pub const EXPORT_WORDS: usize = 6;
+
 /// Append `stream` to `words` from the next cell boundary; its first cell.
 fn push_stream(words: &mut Vec<u64>, stream: impl IntoIterator<Item = u64>) -> u64 {
     if !words.len().is_multiple_of(2) {
@@ -263,15 +267,20 @@ impl TransparentChildTrace {
         state
     }
 
-    /// The exports stream and each run's first word in it, each field element as its five limbs,
-    /// `c0` first. A run's part is, for each of its table claims in order, the point's
+    /// The exports stream and each run's first word in it, each field element in
+    /// [`EXPORT_WORDS`] words: its five limbs, `c0` first, then a zero word no step reads, so
+    /// that every exports offset is a whole number of cells and runs whose programs differ only
+    /// in where their part starts share one region (`TransparentVm.exportWords`). A run's part is, for each of its table claims in order, the point's
     /// coordinates and then the value; whatever else a run exports later follows its table
     /// claims, before the next run's first word. After the last run's part comes the claim
     /// batch's part ([`Self::closing_export_start`]): each opening claim's point and value
     /// ([`Self::opening_claims`]).
     pub fn exports(&self) -> (Vec<u64>, Vec<usize>) {
         let mut words = Vec::new();
-        let push = |words: &mut Vec<u64>, x: &BinExt| words.extend(x.0.iter().map(|limb| limb.0));
+        let push = |words: &mut Vec<u64>, x: &BinExt| {
+            words.extend(x.0.iter().map(|limb| limb.0));
+            words.resize(words.len() + EXPORT_WORDS - x.0.len(), 0);
+        };
         let mut starts = Vec::with_capacity(self.claims.len());
         for run in &self.claims {
             starts.push(words.len());
@@ -287,7 +296,7 @@ impl TransparentChildTrace {
 
     /// The first word of the claim batch's part of the exports stream: past every run's part.
     pub fn closing_export_start(&self) -> usize {
-        5 * self.claims.iter().flatten().map(|(point, _)| point.len() + 1).sum::<usize>()
+        EXPORT_WORDS * self.claims.iter().flatten().map(|(point, _)| point.len() + 1).sum::<usize>()
     }
 
     /// The parameters of the Lean closing step (`PanZk.Zkvm.TransparentClosing`, the `closing`

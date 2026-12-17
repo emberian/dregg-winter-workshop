@@ -13,7 +13,8 @@ following `dsig_slab::claim_batch::verify_claim_batch_bound_in`,
 * The count word is the receiver's number of claims.
 * Every claim value the transcript absorbs here is the value its run
   exported (the runs state their claims in the exports stream, claim `k` at
-  field offset `(claimVars + 1) · k`, point first). This is what makes the
+  field offset `(claimVars + 1) · k`, point first, each field value six words,
+  `TransparentVm.exportWords`). This is what makes the
   batch a batch of the runs' own claims.
 * The degree-2 sum-check of `committedVars` rounds from `Σ γ^k v_k`, and the
   final check `claim = value · Σ γ^k t_k`, with `t_k` the tiling weight of
@@ -258,7 +259,7 @@ def tilingWeight (tiling : Option (List TSeg)) (sels : List (List V)) (z : List 
 /-! ## The step -/
 
 /-- The field value at field offset `k` of the exports stream. -/
-def exported (k : Nat) : VM V := value (.input 2 (5 * k))
+def exported (k : Nat) : VM V := value (.input 2 (exportWords * k))
 
 /-- `Σ_k p_k · x_k`. -/
 def dot (ps xs : List V) : VM V := do
