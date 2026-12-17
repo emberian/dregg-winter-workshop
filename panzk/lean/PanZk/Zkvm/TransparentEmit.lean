@@ -1,22 +1,25 @@
 import PanZk.Zkvm.TransparentVm
-import PanZk.Zkvm.SemVmQueryPhase
+import PanZk.Zkvm.TransparentReplay
 
 /-! # Emitting the transparent child verifier's run regions
 
-`main dir` reads the receiver's description of one child shape from `dir`
+`emit dir` (the executable `panzk-transparent-emit`) reads the receiver's description of one child shape from `dir`
 (written by `panzk-zkvm`'s example `transparent_child_fixture`):
 
 * `header.txt`: the words the child's transcript absorbs before its first
   coprocessor run (format word, context, opening parameters, layout,
   statement, commitment root);
 * `cursors.txt`: the duplex position at the start of every run, in order;
+* `calls.txt`: the child's duplex calls in order, `<block length> <0|1>`
+  with 1 for a call whose output is drawn from;
 * `runs.txt` (optional): for each run a verifier is registered for, a line
   `<run index> <family> <parameter>..`.
 
 and writes `transparent_runs.sembook` and `manifest.txt` there. Region 0
 reads the stream pointers from the descriptor cells at `arg0` and calls one
 region per registered step on them; `arg1 = k > 0` runs only step `k`
-(step 1 is the header, step `i + 2` is run `i`).
+(step 1 is the header, step `i + 2` is run `i`, step `replaySelector` is the
+duplex replay of `TransparentReplay` over the receiver's call table).
 
 Every step's program is built from the duplex position the receiver recorded
 for it, and the emitter refuses to write a book unless the position the Lean
@@ -70,18 +73,26 @@ def families : List (String × Family) := []
 def headerProg (words : List Nat) : VM Unit :=
   words.forM fun w => absorbConst (BitVec.ofNat 64 w)
 
-/-- Region 0: read the stream pointers and call the selected steps. -/
-def driverSrc (steps : List Nat) : SemSrc := SP.region 0 "transparent_runs" 1 do
+/-- The selector of the duplex replay step. -/
+def replaySelector : Nat := 1000
+
+/-- Region 0: read the stream pointers and call the selected steps. `steps`
+pairs each step's selector with its region; the replay chain is region
+`replayId` over `ncalls` calls. -/
+def driverSrc (steps : List (Nat × Nat)) (replayId ncalls : Nat) : SemSrc := SP.region 0 "transparent_runs" 1 do
   let one ← SP.const 1#64
+  let z ← SP.const 0#64
   let desc ← SP.arg0
   let sel ← SP.arg1
   let (absorbed, squeezed) ← SP.consRead one desc
   let (exports, _) ← SP.consRead one (← SP.addK desc 1#64)
   let all ← SP.isZero sel
-  for k in steps do
-    let id ← SP.const (BitVec.ofNat 64 k)
-    let en ← SP.or all (← SP.eq sel id)
-    let _ ← SP.callC en id absorbed squeezed [exports]
+  for (selector, region) in steps do
+    let en ← SP.or all (← SP.eq sel (← SP.const (BitVec.ofNat 64 selector)))
+    let _ ← SP.callC en (← SP.const (BitVec.ofNat 64 region)) absorbed squeezed [exports]
+  let en ← SP.or all (← SP.eq sel (← SP.const (BitVec.ofNat 64 replaySelector)))
+  let _ ← SP.callRow0 en replayId z (← SP.const (BitVec.ofNat 64 ncalls))
+    ((List.replicate 27 z) ++ [absorbed, squeezed])
   pure one
 
 structure Step where
@@ -123,19 +134,23 @@ def emit (dir : String) : IO Unit := do
     unless wellFormed 1 st.prog do
       throw (IO.userError s!"run {i} ({fam}) names a stream the region does not have")
     steps := steps ++ [⟨i + 2, start.name, start.cur.apos, next.cur.apos, st.prog⟩]
-  let srcs := steps.map fun s => runSrc s.selector s.name 1 s.prog
+  let calls ← (rows (← IO.FS.readFile s!"{dir}/calls.txt")).mapM fun r =>
+    match r.mapM parseNat with
+    | some [len, sq] => pure (len, sq == 1)
+    | _ => throw (IO.userError s!"calls.txt: bad line {r}")
+  let srcs := (steps.zipIdx 1).map fun (s, region) => runSrc region s.name 1 s.prog
+  let replayId := 1 + steps.length
   let book : SemBook :=
     { name := "transparent_runs", hashKind := .turboShake12, rootMode := .retWord,
-      srcs := driverSrc (steps.map (·.selector)) :: srcs }
+      srcs := driverSrc ((steps.zipIdx 1).map fun (s, region) => (s.selector, region)) replayId calls.length ::
+        srcs ++ [TransparentReplay.replaySrc replayId calls] }
   IO.FS.writeBinFile s!"{dir}/transparent_runs.sembook" (encodeSemBook book)
-  let lines := steps.map fun s => s!"{s.selector} {s.name} {s.first} {s.last}"
+  let total := calls.foldl (fun acc c => acc + c.1) 0
+  let lines := (steps.map fun s => s!"{s.selector} {s.name} {s.first} {s.last}") ++
+    [s!"{replaySelector} replay 0 {total}"]
   IO.FS.writeFile s!"{dir}/manifest.txt"
     ("# <selector> <step> <first absorbed word> <one past its last absorbed word>\n" ++
       "\n".intercalate lines ++ "\n")
   IO.println s!"Emitted transparent_runs with {book.srcs.length} regions"
 
 end PanZk.Zkvm.TransparentEmit
-
-def main (args : List String) : IO Unit := do
-  let [dir] := args | throw (IO.userError "expected the directory holding header.txt and cursors.txt")
-  PanZk.Zkvm.TransparentEmit.emit dir
