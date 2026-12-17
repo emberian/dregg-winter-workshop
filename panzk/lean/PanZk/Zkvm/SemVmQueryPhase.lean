@@ -283,8 +283,8 @@ def foldBad (pF i f : Nat) : SP Nat := do
 /-- Stage `0`'s leaf lane `j` of `K = arg1` (region `o + 3`, merged encoding): hashes `fib ++ [q]`
 under `0x1A` (6 words), checks queue item `j` = `(2^h + q, d)` (7 words in 4 cells), and checks
 the fiber's fold against `F[j]` (or `FC[q]` when `last`). -/
-def leaf0Src (ar : TxArena) (tws : Subspaces) (st : QpStage) (last : Bool) (ck : QpChecks) (o : Nat := 0) :
-    SemSrc := SP.regionC (o + 3) "binpcs_leaf0" 1 3 do
+def leaf0Prog (ar : TxArena) (tws : Subspaces) (st : QpStage) (last : Bool) (ck : QpChecks) (o : Nat := 0) :
+    SP Nat := do
   let one ← SP.const 1#64
   let selfId ← SP.const (BitVec.ofNat 64 (o + 3))
   let z ← SP.const 0#64
@@ -316,11 +316,13 @@ def leaf0Src (ar : TxArena) (tws : Subspaces) (st : QpStage) (last : Bool) (ck :
   let r ← SP.callNext more selfId j1 kk [pSym, pQ, pF]
   SP.mux more r j1
 
+def leaf0Src (ar : TxArena) (tws : Subspaces) (st : QpStage) (last : Bool) (ck : QpChecks) (o : Nat := 0) :
+    SemSrc := SP.regionC (o + 3) "binpcs_leaf0" 1 3 (leaf0Prog ar tws st last ck o)
+
 /-- A later stage's leaf lane `j` (region `rid`, merged encoding, stage `tree`):
 rebuilds the fiber from `F` and sent symbols, hashes `syms ++ [leafAddr s q]` under `0x1A`
 (6 words), checks queue item `j` = `(2^h + q, d)`, and checks the fold. -/
-def leafSrc (rid tree : Nat) (tws : Subspaces) (st : QpStage) (last : Bool) (ck : QpChecks) : SemSrc :=
-    SP.regionC rid s!"binpcs_leaf{tree}" 1 9 do
+def leafProg (rid tree : Nat) (tws : Subspaces) (st : QpStage) (last : Bool) (ck : QpChecks) : SP Nat := do
   let one ← SP.const 1#64
   let selfId ← SP.const (BitVec.ofNat 64 rid)
   let z ← SP.const 0#64
@@ -386,13 +388,15 @@ def leafSrc (rid tree : Nat) (tws : Subspaces) (st : QpStage) (last : Bool) (ck 
   let r ← SP.callNext more selfId j1 kp [pp, ep, pPrev, pF, pL, pExt, pQ, nExt, pFo]
   SP.mux more r j1
 
+def leafSrc (rid tree : Nat) (tws : Subspaces) (st : QpStage) (last : Bool) (ck : QpChecks) : SemSrc :=
+  SP.regionC rid s!"binpcs_leaf{tree}" 1 9 (leafProg rid tree tws st last ck)
+
 /-- A climb lane (region `rid`, merged encoding, stage `tree`): `hp = arg0`, `tp = arg1`,
 carried `sp, pQ, pSib, nsib, lvl, half` (initial `lvl = 1, half = 2^(h - 1)`). Whenever
 `parent = n / 2 < half`, the queue has advanced to the next tree level (`curLvl = lvl + 1`,
 `curHalf = half / 2`), and horizontal index is `idx = parent - curHalf`. Siblings are 6 words
 (3 cells at `pSib + 3 * sp`), hashed with `nodeHash48 tree curLvl idx l r`. -/
-def climbSrc (rid tree : Nat) (st : QpStage) (ck : QpChecks) : SemSrc :=
-    SP.regionC rid s!"binpcs_climb{tree}" 1 6 do
+def climbProg (rid tree : Nat) (st : QpStage) (ck : QpChecks) : SP Nat := do
   let one ← SP.const 1#64
   let selfId ← SP.const (BitVec.ofNat 64 rid)
   let treeC ← SP.const (BitVec.ofNat 64 tree)
@@ -458,6 +462,9 @@ def climbSrc (rid tree : Nat) (st : QpStage) (ck : QpChecks) : SemSrc :=
   SP.trapIf bad
   let rr ← SP.callNext more selfId hpn tp1 [spn, pQ, pSib, nsib, curLvl, curHalf]
   SP.mux more rr one
+
+def climbSrc (rid tree : Nat) (st : QpStage) (ck : QpChecks) : SemSrc :=
+  SP.regionC rid s!"binpcs_climb{tree}" 1 6 (climbProg rid tree st ck)
 
 /-! ## 3b. Query-phase regions: `OpeningEncoding.canopyPaths` -/
 
