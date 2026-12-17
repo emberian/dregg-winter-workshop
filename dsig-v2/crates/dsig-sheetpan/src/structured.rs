@@ -14,7 +14,7 @@
 //!    coprocessor enforcing `O(10^5)` aligned word copies in one `bit_vars`-round sumcheck with
 //!    `O(sum |word_pairs| + log count)` verifier work.
 
-use dsig_binfield::ext::pair_products_c02;
+use dsig_binfield::ext::{pair_products_c02, scale_slice};
 use dsig_binfield::poly::{eq_at_index, eq_eval, eq_table, fold};
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
 use dsig_field::Field;
@@ -228,6 +228,109 @@ pub fn eq_range_sum(r: &[BinExt], base_r: usize, count: usize) -> BinExt {
         dp = next;
     }
     dp[(1 << 1) | 1]
+}
+
+/// The first `n` entries of `eq_table(point)`. A region's row variables are padded to a registered
+/// minimum, so its rows index a prefix of the table: the table of the variables that count the
+/// rows, times every higher variable's factor at zero.
+pub(crate) fn eq_prefix(point: &[BinExt], n: usize) -> Vec<BinExt> {
+    let vars = n.max(1).next_power_of_two().trailing_zeros() as usize;
+    assert!(vars <= point.len());
+    let mut table = eq_table(&point[..vars]);
+    table.truncate(n);
+    let rest = point[vars..].iter().fold(BinExt::ONE, |acc, &r| acc * (BinExt::ONE ^ r));
+    if rest != BinExt::ONE {
+        let mut scaled = vec![BinExt::ZERO; n];
+        scale_slice(rest, &table, &mut scaled);
+        table = scaled;
+    }
+    table
+}
+
+/// `eq(point, index)` for the indices a region's terms read: the whole table when the terms
+/// are many against its size, one product chain per read otherwise.
+pub(crate) struct EqReads<'a> {
+    point: &'a [BinExt],
+    table: Option<Vec<BinExt>>,
+}
+
+impl<'a> EqReads<'a> {
+    pub(crate) fn new(point: &'a [BinExt], reads: usize) -> Self {
+        let vars = point.len();
+        let table = (vars <= 14 && (1usize << vars) <= 2 * vars.max(1) * reads).then(|| eq_table(point));
+        Self { point, table }
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, index: usize) -> BinExt {
+        match &self.table {
+            Some(table) => table[index],
+            None => eq_at_index(self.point, index),
+        }
+    }
+}
+
+/// The lane weights of one region at one point. The rows of a region share few
+/// (reference, first lane, lane count) triples, so each is evaluated once.
+pub(crate) struct LaneWeights<'a> {
+    r_lane: &'a [BinExt],
+    rho_lane: &'a [BinExt],
+    seen: Vec<((LaneRef, usize, usize), BinExt)>,
+    last: usize,
+}
+
+impl<'a> LaneWeights<'a> {
+    pub(crate) fn new(r_lane: &'a [BinExt], rho_lane: &'a [BinExt]) -> Self {
+        Self { r_lane, rho_lane, seen: Vec::new(), last: 0 }
+    }
+
+    /// [`LaneRef::eval_weight`] of `lane_ref` over `start..start + count`.
+    pub(crate) fn get(&mut self, lane_ref: LaneRef, start: usize, count: usize) -> BinExt {
+        let key = (lane_ref, start, count);
+        if let Some(&(k, v)) = self.seen.get(self.last) {
+            if k == key {
+                return v;
+            }
+        }
+        if let Some(i) = self.seen.iter().position(|&(k, _)| k == key) {
+            self.last = i;
+            return self.seen[i].1;
+        }
+        let v = lane_ref.eval_weight(self.r_lane, self.rho_lane, start, count);
+        self.last = self.seen.len();
+        self.seen.push((key, v));
+        v
+    }
+}
+
+/// [`eq_range_sum`] of one point over the ranges of a region's rows, each range evaluated once.
+pub(crate) struct RangeSums<'a> {
+    r_lane: &'a [BinExt],
+    seen: Vec<((usize, usize), BinExt)>,
+    last: usize,
+}
+
+impl<'a> RangeSums<'a> {
+    pub(crate) fn new(r_lane: &'a [BinExt]) -> Self {
+        Self { r_lane, seen: Vec::new(), last: 0 }
+    }
+
+    pub(crate) fn get(&mut self, start: usize, count: usize) -> BinExt {
+        let key = (start, count);
+        if let Some(&(k, v)) = self.seen.get(self.last) {
+            if k == key {
+                return v;
+            }
+        }
+        if let Some(i) = self.seen.iter().position(|&(k, _)| k == key) {
+            self.last = i;
+            return self.seen[i].1;
+        }
+        let v = eq_range_sum(self.r_lane, start, count);
+        self.last = self.seen.len();
+        self.seen.push((key, v));
+        v
+    }
 }
 
 /// Lane addressing mode for a structured term inside a SIMD region of `2^lane_vars` lanes.
@@ -975,14 +1078,11 @@ impl RowSimdBinExtCo {
         let rho_slot = &rho[SLOT_BIT_VARS..SLOT_BIT_VARS + reg.slot_vars];
         let rho_lane = &rho[SLOT_BIT_VARS + reg.slot_vars..];
 
-        let eq_r_i = eq_table(r_i);
-        let eq_rho_slot_tbl = (reg.slot_vars <= 14).then(|| eq_table(rho_slot));
-        let get_eq_rho_slot = |slot: usize| -> BinExt {
-            match &eq_rho_slot_tbl {
-                Some(tbl) => tbl[slot],
-                None => eq_at_index(rho_slot, slot),
-            }
-        };
+        let eq_r_i = eq_prefix(r_i, reg.rows.len());
+        let reads = reg.rows.iter().map(|row| row.a.terms.len() + row.b.terms.len() + row.c.terms.len()).sum();
+        let eq_rho_slot = EqReads::new(rho_slot, reads);
+        let get_eq_rho_slot = |slot: usize| -> BinExt { eq_rho_slot.get(slot) };
+        let mut lanes = LaneWeights::new(r_lane, rho_lane);
         let eq_rho_k = eq3_array(&rho_bit[6..9]);
 
         let mut beta_cache: [Option<BinExt>; BINEXT_BITS] = [None; BINEXT_BITS];
@@ -1018,7 +1118,7 @@ impl RowSimdBinExtCo {
             for (side, lin) in [&row.a, &row.b, &row.c].iter().enumerate() {
                 let c = coeffs[side];
                 for &term in &lin.terms {
-                    let lw = term.lane_ref.eval_weight(r_lane, rho_lane, row.active_start, row.active_count);
+                    let lw = lanes.get(term.lane_ref, row.active_start, row.active_count);
                     let bw = match term.gf64_word {
                         None => get_beta(term.frob),
                         Some(w) => eq_rho_k[w as usize] * get_gf64(term.frob),
@@ -1063,7 +1163,8 @@ impl RowSimdBinExtCo {
     /// Evaluate region `m`'s exact public constant sum in `O(num_rows_m * lane_vars_m)`.
     pub fn eval_region_const_sum(reg: &RowBinExtRegion, r_i: &[BinExt], r_lane: &[BinExt], gamma: BinExt) -> BinExt {
         let g2 = gamma.square();
-        let eq_r_i = eq_table(r_i);
+        let eq_r_i = eq_prefix(r_i, reg.rows.len());
+        let mut ranges = RangeSums::new(r_lane);
         let mut acc = BinExt::ZERO;
         for (i, row) in reg.rows.iter().enumerate() {
             if row.active_count == 0 {
@@ -1071,7 +1172,7 @@ impl RowSimdBinExtCo {
             }
             let rc = row.a.constant ^ (gamma * row.b.constant) ^ (g2 * row.c.constant);
             if rc != BinExt::ZERO {
-                let lsum = eq_range_sum(r_lane, row.active_start, row.active_count);
+                let lsum = ranges.get(row.active_start, row.active_count);
                 acc ^= (eq_r_i[i] * lsum) * rc;
             }
         }
@@ -1233,7 +1334,7 @@ impl CoProver for RowSimdBinExtCo {
             let rv = reg.row_vars();
             let r_i = &r_outer[..rv];
             let r_lane = &r_outer[rv..rv + reg.lane_vars];
-            let eq_r_i = eq_table(r_i);
+            let eq_r_i = eq_prefix(r_i, reg.rows.len());
             let eq_r_lane = eq_table(r_lane);
 
             let g2 = gamma.square();
@@ -1870,7 +1971,8 @@ impl StructuredWordCo {
         gamma: BinExt,
     ) -> BinExt {
         let g2 = gamma.square();
-        let eq_r_i = eq_table(r_i);
+        let eq_r_i = eq_prefix(r_i, reg.rows.len());
+        let mut ranges = RangeSums::new(r_lane);
         let mut acc = BinExt::ZERO;
         for (i, row) in reg.rows.iter().enumerate() {
             if row.active_count == 0 {
@@ -1882,7 +1984,7 @@ impl StructuredWordCo {
             }
             let row_const = const_bit_sum(ca, eq_r_j) ^ (gamma * const_bit_sum(cb, eq_r_j)) ^ (g2 * const_bit_sum(cc, eq_r_j));
             if row_const != BinExt::ZERO {
-                let lsum = eq_range_sum(r_lane, row.active_start, row.active_count);
+                let lsum = ranges.get(row.active_start, row.active_count);
                 acc ^= (eq_r_i[i] * lsum) * row_const;
             }
         }
@@ -1902,15 +2004,12 @@ impl StructuredWordCo {
         let rho_w = &rho[BIT_VARS..BIT_VARS + reg.word_vars];
         let rho_lane = &rho[BIT_VARS + reg.word_vars..];
 
-        let eq_r_i = eq_table(r_i);
+        let eq_r_i = eq_prefix(r_i, reg.rows.len());
         let eq_rho_j = eq_table(rho_j);
-        let eq_rho_w_tbl = (reg.word_vars <= 14).then(|| eq_table(rho_w));
-        let get_eq_rho_w = |w: usize| -> BinExt {
-            match &eq_rho_w_tbl {
-                Some(tbl) => tbl[w],
-                None => eq_at_index(rho_w, w),
-            }
-        };
+        let reads = reg.rows.iter().map(|row| row.a.terms.len() + row.b.terms.len() + row.c.terms.len()).sum();
+        let eq_rho_w = EqReads::new(rho_w, reads);
+        let get_eq_rho_w = |w: usize| -> BinExt { eq_rho_w.get(w) };
+        let mut lanes = LaneWeights::new(r_lane, rho_lane);
 
         let mut op_cache: Vec<(u32, BinExt)> = Vec::new();
         let mut get_sb = |op: ShiftOp| -> BinExt {
@@ -1935,7 +2034,7 @@ impl StructuredWordCo {
             for (side, lin) in [&row.a, &row.b, &row.c].iter().enumerate() {
                 let c = coeffs[side];
                 for &term in &lin.terms {
-                    let lw = term.lane_ref.eval_weight(r_lane, rho_lane, row.active_start, row.active_count);
+                    let lw = lanes.get(term.lane_ref, row.active_start, row.active_count);
                     acc ^= c * lw * get_eq_rho_w(term.word_idx as usize) * get_sb(term.op);
                 }
             }
@@ -2162,7 +2261,7 @@ impl CoProver for StructuredWordCo {
             let gamma = t.challenge_ext();
             let g2 = gamma.square();
             let rv = reg.row_vars();
-            let eq_r_i = eq_table(&r_outer[BIT_VARS..BIT_VARS + rv]);
+            let eq_r_i = eq_prefix(&r_outer[BIT_VARS..BIT_VARS + rv], reg.rows.len());
             let r_lane = &r_outer[BIT_VARS + rv..BIT_VARS + rv + reg.lane_vars];
             let eq_r_lane = eq_table(r_lane);
 
@@ -2337,22 +2436,67 @@ pub(crate) fn eval_strided_word_sum(
     }
     let low_mask = (1usize << stride_log) - 1;
     let low_eq = eq_at_index(&rho_hi[..stride_log], base_global & low_mask);
-    let hi_rho = &rho_hi[stride_log..];
-    let base_hi = base_global >> stride_log;
+    low_eq * strided_block_sum(tau_l, &rho_hi[stride_log..], base_global >> stride_log, count)
+}
+
+/// `sum_{l = 0..count-1} eq(tau_l, l) * eq(hi_rho, base_hi + l)`, the shorter point extended by zeros.
+fn strided_block_sum(tau_l: &[BinExt], hi_rho: &[BinExt], base_hi: usize, count: usize) -> BinExt {
     let l_len = tau_l.len();
     let hi_len = hi_rho.len();
     if l_len == hi_len {
-        low_eq * eq_shifted_range(tau_l, hi_rho, 0, base_hi, count)
+        eq_shifted_range(tau_l, hi_rho, 0, base_hi, count)
     } else if l_len < hi_len {
         let mut ext_tau = Vec::with_capacity(hi_len);
         ext_tau.extend_from_slice(tau_l);
         ext_tau.resize(hi_len, BinExt::ZERO);
-        low_eq * eq_shifted_range(&ext_tau, hi_rho, 0, base_hi, count)
+        eq_shifted_range(&ext_tau, hi_rho, 0, base_hi, count)
     } else {
         let mut ext_rho = Vec::with_capacity(l_len);
         ext_rho.extend_from_slice(hi_rho);
         ext_rho.resize(l_len, BinExt::ZERO);
-        low_eq * eq_shifted_range(tau_l, &ext_rho, 0, base_hi, count)
+        eq_shifted_range(tau_l, &ext_rho, 0, base_hi, count)
+    }
+}
+
+/// [`eval_strided_word_sum`] for the word lists of link rules at one point. The words one side
+/// of a rule reads mostly lie in one stride block, where their sums differ only by the low
+/// equality factor: each side keeps its last block's sum, and the low factors of a stride come
+/// from one table.
+pub(crate) struct StridedSums<'a> {
+    tau_l: &'a [BinExt],
+    rho_hi: &'a [BinExt],
+    low: Vec<Option<Vec<BinExt>>>,
+    last: [Option<((usize, usize, usize), BinExt)>; 3],
+}
+
+impl<'a> StridedSums<'a> {
+    /// Stride tables above this many variables are not built.
+    const TABLE_VARS: usize = 12;
+
+    pub(crate) fn new(tau_l: &'a [BinExt], rho_hi: &'a [BinExt]) -> Self {
+        Self { tau_l, rho_hi, low: vec![None; Self::TABLE_VARS + 1], last: [None; 3] }
+    }
+
+    /// The sum of `side` (a rule's source, destination or third operand) at `base_global`.
+    pub(crate) fn get(&mut self, side: usize, base_global: usize, stride_log: usize, count: usize) -> BinExt {
+        if count == 0 {
+            return BinExt::ZERO;
+        }
+        if stride_log > Self::TABLE_VARS {
+            return eval_strided_word_sum(self.tau_l, self.rho_hi, base_global, stride_log, count);
+        }
+        let key = (stride_log, base_global >> stride_log, count);
+        let block = match self.last[side] {
+            Some((k, v)) if k == key => v,
+            _ => {
+                let v = strided_block_sum(self.tau_l, &self.rho_hi[stride_log..], key.1, count);
+                self.last[side] = Some((key, v));
+                v
+            }
+        };
+        let rho_hi = self.rho_hi;
+        let low = self.low[stride_log].get_or_insert_with(|| eq_table(&rho_hi[..stride_log]));
+        low[base_global & ((1usize << stride_log) - 1)] * block
     }
 }
 
@@ -2713,6 +2857,88 @@ mod tests {
     use dsig_binfield::BinTarget;
     use dsig_field::rng::SplitMix64;
     use dsig_slab::{SlabProver, SlabVerifier};
+
+    /// The evaluator's tables and kept sums against the functions they stand for, at random
+    /// points and at points with zero and one coordinates, read in an order that revisits keys.
+    #[test]
+    fn evaluator_tables_and_kept_sums_match_direct_evaluation() {
+        let mut rng = SplitMix64::new(0x51ab_0c0f);
+        let mut ext = |mode: u64| match mode % 7 {
+            5 => BinExt::ZERO,
+            6 => BinExt::ONE,
+            _ => BinExt([(); 5].map(|_| GF2_64(rng.next_u64()))),
+        };
+        for vars in 0..=9usize {
+            for mode in [0u64, 5, 6, 3] {
+                let point: Vec<BinExt> = (0..vars).map(|i| ext(mode + i as u64 * (mode != 0) as u64)).collect();
+                let full = eq_table(&point);
+                for n in [0, 1, 2, 3, 5, (1 << vars) / 2 + 1, 1 << vars] {
+                    if n <= 1 << vars {
+                        assert_eq!(eq_prefix(&point, n), full[..n], "vars {vars} n {n}");
+                    }
+                }
+                for reads in [0, 1, 4, 1000] {
+                    let eq = EqReads::new(&point, reads);
+                    for index in [0, (1 << vars) / 3, (1 << vars) - 1] {
+                        assert_eq!(eq.get(index), full[index]);
+                    }
+                }
+            }
+        }
+
+        let lane_vars = 6usize;
+        let r: Vec<BinExt> = (0..lane_vars).map(|_| ext(0)).collect();
+        let rho: Vec<BinExt> = (0..lane_vars).map(|i| ext(i as u64)).collect();
+        let keys = [
+            (LaneRef::Same, 3, 40),
+            (LaneRef::Shift(2), 3, 40),
+            (LaneRef::Shift(-3), 3, 40),
+            (LaneRef::Same, 0, 64),
+            (LaneRef::Fixed(9), 3, 40),
+            (LaneRef::Child(1), 2, 20),
+            (LaneRef::Stride4(3), 1, 12),
+            (LaneRef::Same, 3, 41),
+        ];
+        let mut lanes = LaneWeights::new(&r, &rho);
+        let mut ranges = RangeSums::new(&r);
+        for round in 0..3 {
+            for (i, &(lane_ref, start, count)) in keys.iter().enumerate() {
+                for _ in 0..1 + (i + round) % 2 {
+                    assert_eq!(lanes.get(lane_ref, start, count), lane_ref.eval_weight(&r, &rho, start, count));
+                    assert_eq!(ranges.get(start, count), eq_range_sum(&r, start, count));
+                }
+            }
+        }
+
+        for (tau_vars, rho_vars) in [(4usize, 12usize), (12, 12), (14, 9)] {
+            let tau: Vec<BinExt> = (0..tau_vars).map(|_| ext(0)).collect();
+            let rho: Vec<BinExt> = (0..rho_vars).map(|i| ext(i as u64 + 1)).collect();
+            let mut sums = StridedSums::new(&tau, &rho);
+            for stride in [0usize, 1, 3, 5] {
+                if stride > rho_vars {
+                    continue;
+                }
+                let hi = 1usize << (rho_vars - stride).min(tau_vars);
+                for count in [0, 1, 2, hi / 3 + 1] {
+                    for block in [0, 1, hi / 2] {
+                        if block + count > 1 << (rho_vars - stride) || count > 1 << tau_vars {
+                            continue;
+                        }
+                        for word in [0, 1, (1 << stride) - 1] {
+                            let base = (block << stride) | word;
+                            for side in [0, 1, 2, 0] {
+                                assert_eq!(
+                                    sums.get(side, base, stride, count),
+                                    eval_strided_word_sum(&tau, &rho, base, stride, count),
+                                    "tau {tau_vars} rho {rho_vars} stride {stride} count {count} base {base}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn shifted_and_child_eq_kernels_match_dense_sums() {
