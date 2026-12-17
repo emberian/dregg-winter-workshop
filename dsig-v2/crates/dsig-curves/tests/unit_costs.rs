@@ -17,7 +17,7 @@ use std::time::Instant;
 use dsig_binfield::{BinExt, BinTarget, BinTranscript, BinZkProfile};
 use dsig_curves::{
     Artifact, BENCH_ADC_4096, BENCH_ADC_16384, BENCH_MUL_1024, BENCH_MUL_4096, BENCH_READ_4096, BENCH_READ_16384, BENCH_WIDE_1024, BENCH_WIDE_4096,
-    FIELDMUL_CHAIN_32, FIELDMUL_CHAIN_128, Recipe, no_hints,
+    FIELDMUL_CHAIN_32, FIELDMUL_CHAIN_128, Recipe, curve_hints,
 };
 use dsig_field::rng::XofRng;
 use dsig_slab::binext_mul::{BinExtLin, BinExtMulCo, BinExtSystem};
@@ -46,7 +46,7 @@ fn run_slbc(name: &str, input: &dyn Fn(usize, &mut XofRng) -> u64, reps: usize) 
     let r = Recipe::from_bytes(&a.wrec).unwrap();
     let mut rng = XofRng::from_seed([77; 32]);
     let inputs: Vec<u64> = (0..r.input_words).map(|i| input(i, &mut rng)).collect();
-    let w = r.run(&inputs, &no_hints).unwrap();
+    let w = r.run(&inputs, &curve_hints).unwrap();
     let io: Vec<u64> = c.pub_io_words().iter().map(|&i| w[i]).collect();
     c.check_witness(&io, &w).unwrap();
     let table_bits = c.build_plan(&io).unwrap().layout.bit_vars();
@@ -102,7 +102,7 @@ fn measure_mul_rows() {
 #[ignore = "measurement: run on a quiet machine with --ignored --nocapture"]
 fn measure_wide_mul_rows() {
     let (r1, r2) = (run_slbc(BENCH_WIDE_1024, &any_word, 3), run_slbc(BENCH_WIDE_4096, &any_word, 3));
-    report("128x128 multiplication row (IntMulCo, SLBC v3)", "row", 1024, &r1, 4096, &r2);
+    report("128x128 multiplication (one IntMulCo sum row, SLBC v4)", "row", 1024, &r1, 4096, &r2);
 }
 
 #[test]
@@ -123,7 +123,7 @@ fn measure_byte_lookups() {
 #[ignore = "measurement: run on a quiet machine with --ignored --nocapture"]
 fn measure_field_multiplications() {
     let (r1, r2) = (run_slbc(FIELDMUL_CHAIN_32, &any_word, 3), run_slbc(FIELDMUL_CHAIN_128, &any_word, 3));
-    report("multiplication mod 2^255-19 (4 wide mul rows, 62 AND rows)", "field multiplication", 32, &r1, 128, &r2);
+    report("multiplication mod 2^255-19 (2 sum rows)", "field multiplication", 32, &r1, 128, &r2);
 }
 
 /// Transparent prover of one coprocessor on a fresh table: commit, coprocessor, opening.

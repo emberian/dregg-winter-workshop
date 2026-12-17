@@ -1,4 +1,4 @@
-//! Universal interpreter for Lean-emitted `SLBC` v1/v2 circuits on [`ZkSlabProver`] / [`ZkSlabVerifier`].
+//! Universal interpreter for Lean-emitted `SLBC` v1/v2/v4 circuits on [`ZkSlabProver`] / [`ZkSlabVerifier`].
 //!
 //! A circuit is authored and proved about in Lean (`Dsig.Compiler.SlabCircuit`), serialized by
 //! `encodeSlabCircuitSlbc`, and pinned as bytes. This module is the only Rust that turns those
@@ -15,10 +15,14 @@
 //!   `.witnessSlice` arena is equated to `w (off + idx * tupleWords + j)`;
 //! * `pubIoWords` are fixed to the caller's `pub_io`.
 //!
-//! `SLBC` v3 (Lean `Dsig.Curves.Limbs.encodeWide`) is a v2 layout whose header also counts *wide
-//! multiplication rows*, written after the blocks as eight linear forms each: `(lhs0 + 2^64 lhs1) *
-//! (rhs0 + 2^64 rhs1) = p0 + 2^64 p1 + 2^128 p2 + 2^192 p3`. They are the rows of a second
-//! [`IntMulCo`], of shape [`MulShape::WIDE`], on the same words. A v3 circuit may have no blocks.
+//! `SLBC` v4 (Lean `Dsig.Compiler.SlabSum.encodeSlbc4`) is a v2 layout whose header also counts
+//! *sum rows*, written after the blocks. A sum row means
+//! `(sum_k weight_k a_k b_k) mod (2^320 - 1) = (sum_j weight_j c_j) mod (2^320 - 1)`, each `a_k`,
+//! `b_k`, `c_j` the low `bits` bits of the little-endian value of whole witness words (Lean
+//! `SumRow.Sat`). Rows of one shape (every weight and bit count, in order: Lean `SumRow.shape`)
+//! are the rows of one [`IntMulCo`] on the word segment, after the one for the 64-bit `mulRows`.
+//! A v4 circuit may have no blocks and has at least one sum row; a circuit without sum rows is
+//! written as v1 or v2.
 //!
 //! `SLBC` v2 adds `blocks` (Lean `UniformRowBlock`): `count` instances of a template of AND rows
 //! and reads whose term indices are *codes*. Code `k` names `refs[k]`, which in instance `r` is
@@ -85,7 +89,7 @@ use dsig_field::rng::XofRng;
 
 use crate::arx::{ArxCo, ArxError, ArxProgram, ArxProof};
 use crate::hidden::{Coprocessor, HiddenProof};
-use crate::intmul::{IntMulCo, IntMulError, IntMulProof, MulShape};
+use crate::intmul::{IntMulCo, IntMulError, IntMulProof, LinShape, MulShape, ProdShape, SumShape, Weight};
 use crate::keccak_in_place::{KeccakInPlaceCo, KeccakInPlaceError, KeccakInPlaceProof, PermHost, PermPort};
 use dsig_keccak_gkr::Variant;
 use crate::layout::{Axis, Layout, LayoutError, SegId};
@@ -99,7 +103,7 @@ use crate::zk::{ZkSlabError, ZkSlabOpening, ZkSlabProver, ZkSlabVerifier};
 const SLBC_MAGIC: &[u8; 4] = b"SLBC";
 const SLBC_V1: usize = 1;
 const SLBC_V2: usize = 2;
-const SLBC_V3: usize = 3;
+const SLBC_V4: usize = 4;
 const SLCL_MAGIC: &[u8; 4] = b"SLCL";
 const SLCL_V1: usize = 1;
 const SLRN_MAGIC: &[u8; 4] = b"SLRN";
@@ -120,7 +124,8 @@ const MAX_ADDR_BITS: usize = 32;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SlabCircuitError {
-    /// The bytes are not a well-formed `SLBC` v1/v2 circuit (`SlabCircuit.WF` included).
+    /// The bytes are not a well-formed `SLBC` v1/v2/v4 circuit (`SlabCircuit.WF` and `SumRow.WF`
+    /// included).
     Malformed(&'static str),
     /// Well-formed, but outside what this interpreter runs.
     Unsupported(&'static str),
@@ -386,9 +391,11 @@ pub struct LoadedSlabCircuit {
     projections: Vec<WordLin>,
     /// `[lhs, rhs, lo, hi]` word indices per `mulRows` entry.
     mul_slots: Vec<[usize; 4]>,
-    /// `[lhs0, lhs1, rhs0, rhs1, p0, p1, p2, p3]` word indices per v3 wide multiplication row
-    /// `(lhs0 + 2^64 lhs1) * (rhs0 + 2^64 rhs1) = p0 + 2^64 p1 + 2^128 p2 + 2^192 p3`.
-    wide_slots: Vec<[usize; 8]>,
+    /// The v4 sum rows grouped by shape, in order of each shape's first row: per shape, the
+    /// [`SumShape::row_words`] word indices of each of its rows, in the order of [`SumShape::runs`].
+    sum_rows: Vec<(SumShape, Vec<u32>)>,
+    /// For each sum row in file order, the index of its shape in `sum_rows`.
+    sum_order: Vec<usize>,
     tables: Vec<ShoutTable>,
     /// `allShoutReads`, lowered.
     reads: Vec<ShoutRead>,
@@ -478,6 +485,56 @@ impl Reader<'_> {
         Ok(ReadRow { table, addr, vals })
     }
 
+    /// A weight: five little-endian `u64` words.
+    fn weight(&mut self) -> Result<Weight, SlabCircuitError> {
+        Ok([self.u64()?, self.u64()?, self.u64()?, self.u64()?, self.u64()?])
+    }
+
+    /// A run (Lean `encodeRun`): `bits`, the word count, the word indices. Lean `BitRun.WF`: at
+    /// least one bit, exactly `bits.div_ceil(64)` words, each below `num_words`.
+    fn run(&mut self, num_words: usize, words: &mut Vec<u32>) -> Result<usize, SlabCircuitError> {
+        let (bits, n) = (self.u32()?, self.u32()?);
+        if bits == 0 || n != bits.div_ceil(64) {
+            return Err(SlabCircuitError::Malformed("sum row run with a wrong word count"));
+        }
+        if n.checked_mul(4).is_none_or(|need| need > self.bytes.len() - self.pos) {
+            return Err(SlabCircuitError::Malformed("truncated"));
+        }
+        for _ in 0..n {
+            let idx = self.u32()?;
+            if idx >= num_words {
+                return Err(SlabCircuitError::Malformed(WORD_OUT_OF_RANGE));
+            }
+            words.push(idx as u32);
+        }
+        Ok(bits)
+    }
+
+    /// One sum row (Lean `encodeSumRow`): its shape and its word indices in the order of
+    /// [`SumShape::runs`]. A row has at least one product and one linear term.
+    fn sum_row(&mut self, num_words: usize) -> Result<(SumShape, Vec<u32>), SlabCircuitError> {
+        let mut words = Vec::new();
+        let n_prods = self.u32()?;
+        let mut prods = Vec::new();
+        for _ in 0..n_prods {
+            let weight = self.weight()?;
+            let a_bits = self.run(num_words, &mut words)?;
+            let b_bits = self.run(num_words, &mut words)?;
+            prods.push(ProdShape { weight, a_bits, b_bits });
+        }
+        let n_lins = self.u32()?;
+        let mut lins = Vec::new();
+        for _ in 0..n_lins {
+            let weight = self.weight()?;
+            let bits = self.run(num_words, &mut words)?;
+            lins.push(LinShape { weight, bits });
+        }
+        if prods.is_empty() || lins.is_empty() {
+            return Err(SlabCircuitError::Malformed("sum row without a product or a linear term"));
+        }
+        Ok((SumShape { prods, lins }, words))
+    }
+
     /// One v2 block (section 6 layout).
     fn block(&mut self, num_words: usize, tables: &[ShoutTable]) -> Result<RowBlock, SlabCircuitError> {
         let [count, idx_base, n_refs, n_and, n_reads] = [self.u32()?, self.u32()?, self.u32()?, self.u32()?, self.u32()?];
@@ -504,21 +561,6 @@ impl Reader<'_> {
     }
 }
 
-/// `a * b` for 128-bit `a`, `b` as two little-endian words each, as four words.
-fn wide_product(a: [u64; 2], b: [u64; 2]) -> [u64; 4] {
-    let mut out = [0u64; 4];
-    for i in 0..2 {
-        let mut carry = 0u128;
-        for j in 0..2 {
-            let t = u128::from(a[i]) * u128::from(b[j]) + u128::from(out[i + j]) + carry;
-            out[i + j] = t as u64;
-            carry = t >> 64;
-        }
-        out[i + 2] = carry as u64;
-    }
-    out
-}
-
 impl LoadedSlabCircuit {
     /// Decode, validate (`SlabCircuit.WF`) and lower Lean `encodeSlabCircuitSlbc` output.
     pub fn from_slbc_bytes(bytes: &[u8]) -> Result<Self, SlabCircuitError> {
@@ -527,14 +569,17 @@ impl LoadedSlabCircuit {
             return Err(SlabCircuitError::Malformed("magic or version"));
         }
         let version = r.u32()?;
-        if !(SLBC_V1..=SLBC_V3).contains(&version) {
+        if !(SLBC_V1..=SLBC_V4).contains(&version) {
             return Err(SlabCircuitError::Malformed("magic or version"));
         }
         let num_words = r.u32()?;
         let [n_pub, n_and, n_mul, n_tables, n_reads] =
             [r.u32()?, r.u32()?, r.u32()?, r.u32()?, r.u32()?];
         let n_blocks = if version >= SLBC_V2 { r.u32()? } else { 0 };
-        let n_wide = if version == SLBC_V3 { r.u32()? } else { 0 };
+        let n_sums = if version == SLBC_V4 { r.u32()? } else { 0 };
+        if version == SLBC_V4 && n_sums == 0 {
+            return Err(SlabCircuitError::Malformed("v4 circuit without sum rows"));
+        }
         if version == SLBC_V2 && n_blocks == 0 {
             return Err(SlabCircuitError::Malformed("v2 circuit without blocks"));
         }
@@ -587,21 +632,29 @@ impl LoadedSlabCircuit {
         let reads: Vec<ReadRow> =
             (0..n_reads).map(|_| r.read(&tables, num_words, WORD_OUT_OF_RANGE)).collect::<Result<_, _>>()?;
         let blocks: Vec<RowBlock> = (0..n_blocks).map(|_| r.block(num_words, &tables)).collect::<Result<_, _>>()?;
-        let mut wide_rows = Vec::new();
-        for _ in 0..n_wide {
-            let mut lins = Vec::with_capacity(8);
-            for _ in 0..8 {
-                lins.push(r.lin(num_words, WORD_OUT_OF_RANGE)?);
-            }
-            wide_rows.push(lins);
+        // Each row reads at least its two counts; every count below is bounded by what it reads.
+        let mut sum_rows: Vec<(SumShape, Vec<u32>)> = Vec::new();
+        let mut sum_order = Vec::new();
+        for _ in 0..n_sums {
+            let (shape, words) = r.sum_row(num_words)?;
+            let k = match sum_rows.iter().position(|(s, _)| *s == shape) {
+                Some(k) => k,
+                None => {
+                    sum_rows.push((shape, Vec::new()));
+                    sum_rows.len() - 1
+                }
+            };
+            sum_rows[k].1.extend(words);
+            sum_order.push(k);
         }
         if r.pos != bytes.len() {
             return Err(SlabCircuitError::Malformed("trailing bytes"));
         }
 
         // Flat sections are bounded by the input length; blocks multiply by `count`.
-        let flat_cost = and_rows.iter().flatten().chain(mul_rows.iter().flatten()).chain(wide_rows.iter().flatten()).map(lin_cost).sum::<usize>()
-            + reads.iter().map(ReadRow::cost).sum::<usize>();
+        let flat_cost = and_rows.iter().flatten().chain(mul_rows.iter().flatten()).map(lin_cost).sum::<usize>()
+            + reads.iter().map(ReadRow::cost).sum::<usize>()
+            + sum_rows.iter().map(|(_, words)| words.len()).sum::<usize>();
         let total_cost = blocks.iter().try_fold(flat_cost, |acc, b| b.cost().and_then(|cost| acc.checked_add(cost)));
         if total_cost.is_none_or(|cost| cost > u32::MAX as usize) {
             return Err(SlabCircuitError::Unsupported("unrolled circuit has 2^32 or more terms"));
@@ -614,7 +667,8 @@ impl LoadedSlabCircuit {
             system: WordSystem::new(num_words),
             projections: Vec::new(),
             mul_slots: Vec::new(),
-            wide_slots: Vec::new(),
+            sum_rows,
+            sum_order,
             tables,
             reads: Vec::new(),
             shout_batches: Vec::new(),
@@ -637,10 +691,6 @@ impl LoadedSlabCircuit {
         for lins in mul_rows {
             let slots = lins.map(|lin| c.slot(lin));
             c.mul_slots.push(slots);
-        }
-        for lins in wide_rows {
-            let slots: Vec<usize> = lins.into_iter().map(|lin| c.slot(lin)).collect();
-            c.wide_slots.push(slots.try_into().expect("eight operands"));
         }
         // Lean `allShoutReads`: every block's instances, then `shoutReads`.
         let instance_reads =
@@ -953,7 +1003,7 @@ impl LoadedSlabCircuit {
     /// (no integer-multiplication coprocessor rows, lookup tables/reads, or projection words).
     pub fn is_word_and_only(&self) -> bool {
         self.mul_slots.is_empty()
-            && self.wide_slots.is_empty()
+            && self.sum_rows.is_empty()
             && self.tables.is_empty()
             && self.reads.is_empty()
             && self.projections.is_empty()
@@ -971,7 +1021,7 @@ impl LoadedSlabCircuit {
         let pure = self.pub_io_words.is_empty()
             && self.projections.is_empty()
             && self.mul_slots.is_empty()
-            && self.wide_slots.is_empty()
+            && self.sum_rows.is_empty()
             && self.tables.is_empty()
             && self.reads.is_empty()
             && self.arx.is_empty()
@@ -1025,8 +1075,14 @@ impl LoadedSlabCircuit {
                 return Err(SlabCircuitError::MulRowUnsatisfied(i));
             }
         }
-        for (i, s) in self.wide_slots.iter().enumerate() {
-            if wide_product([ext[s[0]], ext[s[1]]], [ext[s[2]], ext[s[3]]]) != [ext[s[4]], ext[s[5]], ext[s[6]], ext[s[7]]] {
+        let mut next_in_shape = vec![0usize; self.sum_rows.len()];
+        for (i, &k) in self.sum_order.iter().enumerate() {
+            let (shape, rows) = &self.sum_rows[k];
+            let rw = shape.row_words();
+            let row = &rows[next_in_shape[k] * rw..(next_in_shape[k] + 1) * rw];
+            next_in_shape[k] += 1;
+            let values: Vec<u64> = row.iter().map(|&w| ext[w as usize]).collect();
+            if !shape.holds(&values) {
                 return Err(SlabCircuitError::MulRowUnsatisfied(self.mul_slots.len() + i));
             }
         }
@@ -1062,15 +1118,13 @@ impl LoadedSlabCircuit {
     }
 
     /// The circuit's multiplication rows by shape, as word indices of the word segment: the
-    /// 64-bit rows, then the wide rows.
-    fn mul_rows(&self) -> Vec<(MulShape, Vec<u32>)> {
+    /// 64-bit rows, then the sum rows of each shape.
+    fn mul_rows(&self) -> Vec<(SumShape, Vec<u32>)> {
         let mut out = Vec::new();
         if !self.mul_slots.is_empty() {
-            out.push((MulShape::WORD, self.mul_slots.iter().flatten().map(|&w| w as u32).collect()));
+            out.push((MulShape::WORD.into(), self.mul_slots.iter().flatten().map(|&w| w as u32).collect()));
         }
-        if !self.wide_slots.is_empty() {
-            out.push((MulShape::WIDE, self.wide_slots.iter().flatten().map(|&w| w as u32).collect()));
-        }
+        out.extend(self.sum_rows.iter().cloned());
         out
     }
 
@@ -1154,7 +1208,7 @@ impl LoadedSlabCircuit {
             WordAndCo::bound(layout, &format!("{prefix}words"), &self.system).map_err(SlabCircuitError::WordOps)?;
         let mut mul_cos = Vec::new();
         for (k, (shape, rows)) in self.mul_rows().into_iter().enumerate() {
-            let co = IntMulCo::new(layout, &format!("{prefix}words"), &format!("{prefix}mulmask{k}"), shape, rows);
+            let co = IntMulCo::sum(layout, &format!("{prefix}words"), &format!("{prefix}mulmask{k}"), shape, rows);
             mul_cos.push(co.map_err(SlabCircuitError::IntMul)?);
         }
         let mut shout_cos = Vec::new();
@@ -2004,8 +2058,8 @@ type DecodedHiddenMemberProofs = (
 
 fn decode_hidden_member_proofs(r: &mut WireReader<'_>) -> Option<DecodedHiddenMemberProofs> {
     let and_proof = HiddenProof::read_with(r, WordAndProof::from_bytes)?;
-    // A circuit has at most two shapes of multiplication row.
-    let n_mul = r.count_within(2, COUNT_BYTES * 2)?;
+    // One multiplier per row shape: the count is bounded by the bytes left.
+    let n_mul = r.count_within(usize::MAX, COUNT_BYTES * 2)?;
     let mul_proofs = (0..n_mul)
         .map(|_| HiddenProof::read_with(r, IntMulProof::from_bytes))
         .collect::<Option<_>>()?;
@@ -2741,7 +2795,7 @@ mod tests {
             .chain(gp_sent(&mp.var_gkr))
             .chain(core::iter::once(mp.twist_mask))
             .chain(mp.twist.iter().flatten().copied())
-            .chain(core::iter::once(mp.base_eval))
+            .chain(mp.base_evals.iter().copied())
             .chain(mp.b_bits.iter().copied())
             .chain(gp_sent(&mp.base_gkr))
             .chain(gp_sent(&mp.prod_gkr))
@@ -3319,6 +3373,119 @@ mod tests {
         }
     }
 
+    /// Lean `encodeRun`.
+    fn sum_run(bits: u32, words: &[u32]) -> Vec<u8> {
+        [u32s(&[bits, words.len() as u32]), u32s(words)].concat()
+    }
+
+    fn weight_bytes(w: [u64; 5]) -> Vec<u8> {
+        w.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+
+    /// `SLBC` v4 bytes (Lean `encodeSlbc4`) of an 8-word circuit with no other rows and the
+    /// given sum rows, each `(prods, lins)` already encoded.
+    fn slbc4(rows: &[(Vec<Vec<u8>>, Vec<Vec<u8>>)]) -> Vec<u8> {
+        let mut b = b"SLBC".to_vec();
+        b.extend(u32s(&[4, 8, 0, 0, 0, 0, 0, 0, rows.len() as u32]));
+        for (prods, lins) in rows {
+            b.extend(u32s(&[prods.len() as u32]));
+            b.extend(prods.concat());
+            b.extend(u32s(&[lins.len() as u32]));
+            b.extend(lins.concat());
+        }
+        b
+    }
+
+    /// `x * y = p` for 128-bit `x` (words 0, 1), `y` (words 2, 3) and 256-bit `p` (words 4..8):
+    /// the sum row Lean `SumRow.product [0, 1] [2, 3] [4, 5, 6, 7]`.
+    fn product_row() -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        let one = weight_bytes(crate::intmul::WEIGHT_ONE);
+        (
+            vec![[one.clone(), sum_run(128, &[0, 1]), sum_run(128, &[2, 3])].concat()],
+            vec![[one, sum_run(256, &[4, 5, 6, 7])].concat()],
+        )
+    }
+
+    fn product_witness(x: u128, y: u128) -> Vec<u64> {
+        let (lo, hi) = (x as u64, (x >> 64) as u64);
+        let (c, d) = (y as u64, (y >> 64) as u64);
+        let mut p = [0u64; 4];
+        for (i, &a) in [lo, hi].iter().enumerate() {
+            let mut carry = 0u128;
+            for (j, &b) in [c, d].iter().enumerate() {
+                let t = u128::from(a) * u128::from(b) + u128::from(p[i + j]) + carry;
+                p[i + j] = t as u64;
+                carry = t >> 64;
+            }
+            p[i + 2] = carry as u64;
+        }
+        vec![lo, hi, c, d, p[0], p[1], p[2], p[3]]
+    }
+
+    #[test]
+    fn slab_circuit_v4_sum_rows_load_group_by_shape_and_check() {
+        let one = weight_bytes(crate::intmul::WEIGHT_ONE);
+        // A second shape: `x_lo * y_lo = p` read as 64-bit runs, a row of another shape.
+        let narrow = (
+            vec![[one.clone(), sum_run(64, &[0]), sum_run(64, &[2])].concat()],
+            vec![[one.clone(), sum_run(128, &[4, 5])].concat()],
+        );
+        let bytes = slbc4(&[product_row(), narrow, product_row()]);
+        let c = LoadedSlabCircuit::from_slbc_bytes(&bytes).unwrap();
+        let wide = SumShape {
+            prods: vec![ProdShape { weight: crate::intmul::WEIGHT_ONE, a_bits: 128, b_bits: 128 }],
+            lins: vec![LinShape { weight: crate::intmul::WEIGHT_ONE, bits: 256 }],
+        };
+        assert_eq!(c.sum_rows.len(), 2, "rows grouped by shape");
+        assert_eq!(c.sum_rows[0].0, wide);
+        assert_eq!(c.sum_rows[0].1, vec![0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(c.sum_order, vec![0, 1, 0]);
+        let mul_shapes: Vec<SumShape> = c.mul_rows().into_iter().map(|(s, _)| s).collect();
+        assert_eq!(mul_shapes, vec![wide, c.sum_rows[1].0.clone()]);
+
+        // The narrow row holds only when `x_lo * y_lo` is the whole 256-bit product.
+        let w = product_witness(u128::from(u64::MAX), 3);
+        assert_eq!(c.check_witness(&[], &w), Ok(()));
+        let mut false_wide = product_witness(u128::MAX, u128::MAX);
+        assert_eq!(c.check_witness(&[], &false_wide), Err(SlabCircuitError::MulRowUnsatisfied(1)));
+        false_wide = w.clone();
+        false_wide[7] ^= 1;
+        assert_eq!(c.check_witness(&[], &false_wide), Err(SlabCircuitError::MulRowUnsatisfied(0)));
+    }
+
+    #[test]
+    fn slab_circuit_v4_loader_refuses_malformed_sum_rows() {
+        let one = weight_bytes(crate::intmul::WEIGHT_ONE);
+        let load = |rows: &[(Vec<Vec<u8>>, Vec<Vec<u8>>)]| LoadedSlabCircuit::from_slbc_bytes(&slbc4(rows));
+        let malformed = |m: &'static str| Err(SlabCircuitError::Malformed(m));
+        let lins = vec![[one.clone(), sum_run(256, &[4, 5, 6, 7])].concat()];
+        let prod = |a: Vec<u8>, b: Vec<u8>| vec![[one.clone(), a, b].concat()];
+
+        assert!(load(&[product_row()]).is_ok());
+        assert_eq!(load(&[]), malformed("v4 circuit without sum rows"));
+        assert_eq!(load(&[(Vec::new(), lins.clone())]), malformed("sum row without a product or a linear term"));
+        assert_eq!(load(&[(product_row().0, Vec::new())]), malformed("sum row without a product or a linear term"));
+        let wrong_count = "sum row run with a wrong word count";
+        assert_eq!(load(&[(prod(sum_run(0, &[]), sum_run(128, &[2, 3])), lins.clone())]), malformed(wrong_count));
+        assert_eq!(load(&[(prod(sum_run(128, &[0]), sum_run(128, &[2, 3])), lins.clone())]), malformed(wrong_count));
+        assert_eq!(load(&[(prod(sum_run(64, &[0, 1]), sum_run(128, &[2, 3])), lins.clone())]), malformed(wrong_count));
+        assert_eq!(load(&[(prod(sum_run(128, &[0, 8]), sum_run(128, &[2, 3])), lins.clone())]), malformed(WORD_OUT_OF_RANGE));
+
+        let bytes = slbc4(&[product_row()]);
+        for cut in 4..bytes.len() {
+            assert!(LoadedSlabCircuit::from_slbc_bytes(&bytes[..cut]).is_err(), "cut at {cut}");
+        }
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert_eq!(LoadedSlabCircuit::from_slbc_bytes(&trailing), malformed("trailing bytes"));
+        // A word count far beyond the input is refused before anything is allocated for it.
+        let mut huge = slbc4(&[]);
+        huge.splice(36.., u32s(&[1, 1]));
+        huge.extend(weight_bytes(crate::intmul::WEIGHT_ONE));
+        huge.extend(u32s(&[u32::MAX - 63, (u32::MAX - 63).div_ceil(64)]));
+        assert_eq!(LoadedSlabCircuit::from_slbc_bytes(&huge), malformed("truncated"));
+    }
+
     #[test]
     fn slab_circuit_v2_loader_rejects_malformed_blocks() {
         let load = |bytes: &[u8]| LoadedSlabCircuit::from_slbc_bytes(bytes);
@@ -3335,9 +3502,9 @@ mod tests {
         no_blocks[4] = 2;
         no_blocks.splice(32..32, 0u32.to_le_bytes());
         assert_eq!(load(&no_blocks), malformed("v2 circuit without blocks"));
-        let mut v4 = bytes.clone();
-        v4[4] = 4;
-        assert_eq!(load(&v4), malformed("magic or version"));
+        let mut v5 = bytes.clone();
+        v5[4] = 5;
+        assert_eq!(load(&v5), malformed("magic or version"));
         let mut trailing = bytes.clone();
         trailing.push(0);
         assert_eq!(load(&trailing), malformed("trailing bytes"));
