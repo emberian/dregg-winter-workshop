@@ -834,24 +834,13 @@ pub fn ptq1_block_hash(b: &Ptq1Block) -> Digest {
     h.digest()
 }
 
-/// Verifies a `PTQ1_0`-native block: parent hash, height, chain's `required_target`, `PTQ1_0` Merkle root,
-/// and full-block / off-diagonal sub-block / Kronecker unfolding rank admissibility.
-#[allow(clippy::too_many_arguments)]
+/// Verifies a `PTQ1_0`-native block's winning tile at its own template's target: `PTQ1_0` Merkle root
+/// and full-block / off-diagonal sub-block / Kronecker unfolding rank admissibility. Whether the
+/// template extends the chain (parent, height, target) is the chain cell's check.
 pub fn verify_ptq1_block(
-    parent_hash: &Digest, parent_height: Option<u64>, required_target: u64, block: &Ptq1Block, d: &Dims,
-    primes: &[Prime], dm: DigestMode, weight: &RegisteredPtq1Weight,
+    block: &Ptq1Block, d: &Dims, primes: &[Prime], dm: DigestMode, weight: &RegisteredPtq1Weight,
 ) -> bool {
     let t = &block.template;
-    if t.target != required_target {
-        return false;
-    }
-    let height_ok = match parent_height {
-        Some(hp) => hp.checked_add(1) == Some(t.height),
-        None => t.height == 0 && *parent_hash == GENESIS_PARENT,
-    };
-    if !height_ok || t.prev_hash != *parent_hash {
-        return false;
-    }
     let h = t.header(block.eta, block.root);
     verify_winning_tile_ptq1(&h, d, primes, &block.proof, dm, t.target, weight, &block.opening)
 }
@@ -1039,24 +1028,11 @@ pub fn lpn_block_hash(b: &LpnBlock) -> Digest {
     h.digest()
 }
 
-/// Verifies a single-plane `LPN-PoUW` block: parent hash, height, chain's `required_target`, job root,
-/// `A`-strip proof, `PTQ1_0` weight Merkle proof, and full/off-diagonal/Kronecker admissibility over `GF(M31)`.
-#[allow(clippy::too_many_arguments)]
-pub fn verify_lpn_block(
-    parent_hash: &Digest, parent_height: Option<u64>, required_target: u64, block: &LpnBlock, d: &Dims,
-    dm: DigestMode, weight: &RegisteredPtq1Weight,
-) -> bool {
+/// Verifies a single-plane `LPN-PoUW` block's winning tile at its own template's target: job root,
+/// `A`-strip proof, `PTQ1_0` weight Merkle proof, and full/off-diagonal/Kronecker admissibility over
+/// `GF(M31)`. Whether the template extends the chain (parent, height, target) is the chain cell's check.
+pub fn verify_lpn_block(block: &LpnBlock, d: &Dims, dm: DigestMode, weight: &RegisteredPtq1Weight) -> bool {
     let t = &block.template;
-    if t.target != required_target {
-        return false;
-    }
-    let height_ok = match parent_height {
-        Some(hp) => hp.checked_add(1) == Some(t.height),
-        None => t.height == 0 && *parent_hash == GENESIS_PARENT,
-    };
-    if !height_ok || t.prev_hash != *parent_hash {
-        return false;
-    }
     let h = t.header(block.eta, block.root);
     verify_lpn_winning_tile(&h, d, &block.proof, dm, t.target, weight)
 }
@@ -1620,16 +1596,44 @@ pub fn verify_dpwt_checkpoint_block_with_content(
     )
 }
 
-fn verify_dpwt_checkpoint_block_impl(
+/// What a winning ticket states once its own checks pass (`PanZk.Layerless.ChainBlock.Ticket`): the
+/// template it was mined at, the nonce, the time, the kind, the block hash, and the chain, weight
+/// registry root and era its weight and its miner's bond were checked against. The chain's step reads
+/// only this statement; [`verify_dpwt_ticket`] is the relation that makes it true.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DpwtTicketStatement {
+    pub chain_id: Digest,
+    pub template: BlockTemplate,
+    pub eta: u64,
+    pub timestamp_ms: u64,
+    /// `None` for an idle audit, `Some((job_id, payload_digest))` for one pass over a paid job.
+    pub job: Option<(u64, Digest)>,
+    pub block_hash: Digest,
+    pub registry: Digest,
+    pub era: u64,
+    pub miner_id: Digest,
+}
+
+impl DpwtTicketStatement {
+    pub fn is_idle(&self) -> bool {
+        self.job.is_none()
+    }
+}
+
+/// **The ticket's own relation** (`TicketHolds` of `PanZk.Layerless.ChainBlock`): the template names
+/// the miner as coinbase, both checkpoint signatures verify over the signing digest under keys the
+/// miner bonded, the proof has the chain's consensus shape, its weight is in the registry with root
+/// `weight_registry_root`, the miner's bond is active at `era`, a useful ticket's job root is its
+/// payload, and the winning tile verifies at the template's own target. Whether the template
+/// extends the chain (parent, height, target, time, one pass, content binding) is the chain cell's
+/// step, which reads the returned statement.
+pub fn verify_dpwt_ticket(
     chain_id: &Digest,
-    state: &ChainState,
     workers: &BondedWorkerSet,
     weight_registry_root: &Digest,
-    now_ms: u64,
-    fee_burned: u64,
+    era: u64,
     checkpoint: &DpwtCheckpointBlock,
-    content_commitment: Option<&Digest>,
-) -> Result<VerifiedDpwtCheckpoint, DpwtReject> {
+) -> Result<DpwtTicketStatement, DpwtReject> {
     let miner_pk = checkpoint.kind.miner_pk();
     let miner_id = miner_pk_digest(miner_pk);
     let tmpl = checkpoint.payload.template();
@@ -1665,79 +1669,91 @@ fn verify_dpwt_checkpoint_block_impl(
     if !verify_weight_registry_membership(weight_registry_root, &checkpoint.weight, &checkpoint.weight_proof) {
         return Err(DpwtReject::UnregisteredWeight);
     }
-    let next_h = state.next_height();
-    let current_era = workers.era_for_height(next_h);
-    if !workers.is_active_at_era(&miner_id, current_era) {
+    if !workers.is_active_at_era(&miner_id, era) {
         let active_since_era = workers.entry(&miner_id).map(|e| e.active_since_era);
-        return Err(DpwtReject::WorkerNotActiveForEra { active_since_era, current_era });
+        return Err(DpwtReject::WorkerNotActiveForEra { active_since_era, current_era: era });
     }
     if workers.entry(&miner_id).map(|e| e.mldsa44_pk_hash) != Some(mldsa44_pk_hash) {
         return Err(DpwtReject::PqKeyNotBonded);
     }
-    let ts = checkpoint.payload.timestamp_ms();
-    if !state.timestamp_valid_at(ts, now_ms) {
-        return Err(DpwtReject::InvalidTimestamp);
-    }
-    let req_target = state.required_target();
-    let is_idle = match &checkpoint.kind {
+    let job = match &checkpoint.kind {
         DpwtTicketKind::UsefulBounty { job_id, payload_digest, .. } => {
-            if checkpoint.payload.eta() != 0 {
-                return Err(DpwtReject::NonZeroEtaOnOnePass { got: checkpoint.payload.eta() });
+            let job_root = match &checkpoint.payload {
+                DpwtProofPayload::LpnM31 { block, .. } => block.proof.a_root,
+                DpwtProofPayload::MlwePtq1 { block, .. } => block.root,
+            };
+            if job_root != *payload_digest {
+                return Err(DpwtReject::PayloadBindingMismatch);
             }
-            let expected_tx_root = derive_job_miner_sigma(
-                &state.tip_hash,
-                next_h,
-                req_target,
-                *job_id,
-                payload_digest,
-                &miner_id,
-            );
-            let expected_tx_root = content_commitment
-                .map(|content| bind_job_sigma_to_content(&expected_tx_root, content))
-                .unwrap_or(expected_tx_root);
-            if tmpl.tx_root != expected_tx_root {
-                return Err(DpwtReject::SigmaMismatch);
-            }
-            match &checkpoint.payload {
-                DpwtProofPayload::LpnM31 { block, .. } => {
-                    if block.proof.a_root != *payload_digest {
-                        return Err(DpwtReject::PayloadBindingMismatch);
-                    }
-                }
-                DpwtProofPayload::MlwePtq1 { block, .. } => {
-                    if block.root != *payload_digest {
-                        return Err(DpwtReject::PayloadBindingMismatch);
-                    }
-                }
-            }
-            false
+            Some((*job_id, *payload_digest))
         }
-        DpwtTicketKind::IdleAudit { .. } => {
-            if let Some(content) = content_commitment {
-                if &tmpl.tx_root != content {
-                    return Err(DpwtReject::SigmaMismatch);
-                }
-            }
-            true
-        }
+        DpwtTicketKind::IdleAudit { .. } => None,
     };
     let proof_ok = match &checkpoint.payload {
-        DpwtProofPayload::LpnM31 { block, dims, dm } => {
-            verify_lpn_block(&state.tip_hash, state.tip_height, req_target, block, dims, *dm, &checkpoint.weight)
-        }
+        DpwtProofPayload::LpnM31 { block, dims, dm } => verify_lpn_block(block, dims, *dm, &checkpoint.weight),
         DpwtProofPayload::MlwePtq1 { block, dims, primes, dm } => {
-            verify_ptq1_block(&state.tip_hash, state.tip_height, req_target, block, dims, primes, *dm, &checkpoint.weight)
+            verify_ptq1_block(block, dims, primes, *dm, &checkpoint.weight)
         }
     };
     if !proof_ok {
         return Err(DpwtReject::InvalidProof);
     }
+    Ok(DpwtTicketStatement {
+        chain_id: *chain_id,
+        template: *tmpl,
+        eta: checkpoint.payload.eta(),
+        timestamp_ms: checkpoint.payload.timestamp_ms(),
+        job,
+        block_hash: checkpoint.payload.block_hash(),
+        registry: *weight_registry_root,
+        era,
+        miner_id,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_dpwt_checkpoint_block_impl(
+    chain_id: &Digest,
+    state: &ChainState,
+    workers: &BondedWorkerSet,
+    weight_registry_root: &Digest,
+    now_ms: u64,
+    fee_burned: u64,
+    checkpoint: &DpwtCheckpointBlock,
+    content_commitment: Option<&Digest>,
+) -> Result<VerifiedDpwtCheckpoint, DpwtReject> {
+    let next_h = state.next_height();
+    let ticket = verify_dpwt_ticket(chain_id, workers, weight_registry_root, workers.era_for_height(next_h), checkpoint)?;
+    let tmpl = &ticket.template;
+    if !state.timestamp_valid_at(ticket.timestamp_ms, now_ms) {
+        return Err(DpwtReject::InvalidTimestamp);
+    }
+    let req_target = state.required_target();
+    if let Some((job_id, payload_digest)) = &ticket.job {
+        if ticket.eta != 0 {
+            return Err(DpwtReject::NonZeroEtaOnOnePass { got: ticket.eta });
+        }
+        let job_sigma =
+            derive_job_miner_sigma(&state.tip_hash, next_h, req_target, *job_id, payload_digest, &ticket.miner_id);
+        let expected_tx_root = content_commitment
+            .map(|content| bind_job_sigma_to_content(&job_sigma, content))
+            .unwrap_or(job_sigma);
+        if tmpl.tx_root != expected_tx_root {
+            return Err(DpwtReject::SigmaMismatch);
+        }
+    } else if content_commitment.is_some_and(|content| tmpl.tx_root != *content) {
+        return Err(DpwtReject::SigmaMismatch);
+    }
+    if tmpl.target != req_target || tmpl.height != next_h || tmpl.prev_hash != state.tip_hash {
+        return Err(DpwtReject::InvalidProof);
+    }
+    let is_idle = ticket.is_idle();
     let work_delta = state.checkpoint_work(is_idle, fee_burned);
     Ok(VerifiedDpwtCheckpoint {
-        block_hash: checkpoint.payload.block_hash(),
+        block_hash: ticket.block_hash,
         height: next_h,
-        timestamp_ms: ts,
-        miner_id,
+        timestamp_ms: ticket.timestamp_ms,
+        miner_id: ticket.miner_id,
         work_delta,
         next_cum_work: state.cum_work.saturating_add(work_delta),
         is_idle,
