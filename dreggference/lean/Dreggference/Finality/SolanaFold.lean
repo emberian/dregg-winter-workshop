@@ -795,22 +795,28 @@ theorem acts_inv {s t : St} (inv : Inv s) (h : Acts s t) : Inv t := by
 /-! ## The fold -/
 
 /-- **A tree of fold applications reaches only states satisfying `Inv`, or exhibits a SHA-256
-collision.** `R` and `J` are the relations a Step and a Join application register; the
-hypotheses `hR` and `hJ` are the soundness theorems of the fixed circuits
-(`stepCircuit_acts`, `joinCircuit_jact`); `st` holds for the all-zero start (`inv_zero`). -/
+collision.** `R` and `J` are the relations a Step and a Join application register; every state
+they produce has `n` words, as the start does. The hypotheses `hR` and `hJ` are the soundness
+theorems of the fixed circuits (`stepCircuit_acts`, `joinCircuit_jact`, whose left input is a
+state of `n` words); `st` holds for the all-zero start (`inv_zero`). -/
 theorem fold_sound {R : List Word → List Word → List Word → Prop}
-    {J : List Word → List Word → List Word → List Word → Prop}
+    {J : List Word → List Word → List Word → List Word → Prop} {n : Nat}
     (hR : ∀ s x t, R s x t → Acts (dec s) (dec t))
-    (hJ : ∀ l r x t, J l r x t → JAct (dec l) (dec r) (dec t))
-    {start : List Word} (st : Inv (dec start)) {log : PanZk.Zkvm.CycleSound.Log} {fin : List Word}
-    (run : PanZk.Zkvm.CycleSound.Run R J start log fin) : Inv (dec fin) ∨ Collision := by
+    (hJ : ∀ l r x t, l.length = n → J l r x t → JAct (dec l) (dec r) (dec t))
+    (lenR : ∀ s x t, R s x t → t.length = n) (lenJ : ∀ l r x t, J l r x t → t.length = n)
+    {start : List Word} (st : Inv (dec start)) (len : start.length = n)
+    {log : PanZk.Zkvm.CycleSound.Log} {fin : List Word}
+    (run : PanZk.Zkvm.CycleSound.Run R J start log fin) :
+    fin.length = n ∧ (Inv (dec fin) ∨ Collision) := by
   induction run with
-  | leaf => exact .inl st
-  | step _ rel ih => exact ih.elim (fun i => .inl (acts_inv i (hR _ _ _ rel))) .inr
+  | leaf => exact ⟨len, .inl st⟩
+  | step _ rel ih =>
+    exact ⟨lenR _ _ _ rel, ih.2.elim (fun i => .inl (acts_inv i (hR _ _ _ rel))) .inr⟩
   | join _ _ rel ihl ihr =>
-    rcases ihl with a | c
-    · rcases ihr with b | c
-      · exact jact_inv a b (hJ _ _ _ _ rel)
+    refine ⟨lenJ _ _ _ _ rel, ?_⟩
+    rcases ihl.2 with a | c
+    · rcases ihr.2 with b | c
+      · exact jact_inv a b (hJ _ _ _ _ ihl.1 rel)
       · exact .inr c
     · exact .inr c
 
