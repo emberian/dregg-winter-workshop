@@ -49,8 +49,8 @@ that is public anyway (the batch's keys, digests and signatures). `mac`, `mac_co
 
 ## Who discharges the hypotheses
 
-`BitRep` is the bit decomposition of `F` (for `GF(2^128)`, bit `i` is the coefficient of `z^i`;
-that instance is not built here). In `link_bits_revealed`: `x p ≤ 1` and `x' p ≤ 1` are the two
+`BitRep` is the bit decomposition of `F` (for `GF(2^128)`, bit `i` is the coefficient of `z^i`:
+`ParityLinkSound.gf128BitRep`, over `Dsig.BinField.GF2_128`). In `link_bits_revealed`: `x p ≤ 1` and `x' p ≤ 1` are the two
 circuits' bit checks (the sidecar's linked slots are bits, `Secp256k1.slotBit_le_one`);
 `S ≤ bound k` and `S mod 2 = μ` are the verifier's checks of the revealed sums against the binary
 side's MAC bits, which the binary proof computes from its own bits `x'`; the equations modulo
