@@ -113,11 +113,12 @@ impl AuthmeshGate {
     /// Check `claim` for `action` at a seat whose era is `era`, whose authenticator is `auth`,
     /// and which has consumed the one-shot discharges `consumed`.
     ///
-    /// The root principal of `auth` must be the key this gate pins. The claim is then verified
+    /// The key `auth` holds at the root's index ([`CallAuthenticator::key_commit`]) must be the
+    /// one this gate pins. The claim is then verified
     /// by [`Verifier::authorize`] under the gate's deployment and decided by
     /// [`PolicyGate::admits`] on the object the claim names. Nothing is consumed:
     /// [`Admitted::consume`] does that when the seat releases.
-    pub fn check<A: PinnedAuthenticator>(
+    pub fn check<A: CallAuthenticator>(
         &self,
         auth: &A,
         claim: &AuthmeshClaim<A::Folded>,
@@ -126,7 +127,7 @@ impl AuthmeshGate {
         consumed: &ConsumedDischarges,
     ) -> Result<Admitted, AuthmeshRefusal> {
         let policy = self.policy();
-        if auth.commit_of(policy.root) != Some(self.root_commit) {
+        if auth.key_commit(policy.root) != Some(self.root_commit) {
             return Err(AuthmeshRefusal::RootKeyNotPinned);
         }
         let presentation = claim.presentation(policy.root, action);
@@ -203,23 +204,6 @@ impl<P> AuthmeshClaim<P> {
             out.extend_from_slice(&part);
         }
         out
-    }
-}
-
-/// An authenticator that can say which key a principal index stands for.
-///
-/// A gate pins its root by key commitment, and a 64-bit principal index is too short to pin a
-/// long-lived gate by. A seat's authenticator therefore answers for the commitment of the key
-/// it holds at the root's index.
-pub trait PinnedAuthenticator: CallAuthenticator {
-    /// The commitment ([`PrincipalGenesis::commit`]) of the verifying key enrolled for
-    /// `principal`, if there is one.
-    fn commit_of(&self, principal: PrincipalId) -> Option<IdCommit>;
-}
-
-impl PinnedAuthenticator for Mldsa44Keyring {
-    fn commit_of(&self, principal: PrincipalId) -> Option<IdCommit> {
-        self.key(principal).map(|key| PrincipalGenesis::of_key(key).commit())
     }
 }
 
