@@ -114,6 +114,17 @@ def inferBundle (cfg : Cfg) (seed : UInt64) (k n : Nat) : Bundle :=
        s!"kat: prompt={prompt} draws={kt.draws} tokens={toks}",
        s!"errors: step={step.err} block={block.err}"] }
 
+/-- The size of one step of a model, without compiling a file: instructions, wires, edges,
+advice limbs (one table lookup each), zero wires, public inputs, and matrix entries. -/
+def census (cfg : Cfg) (seed : UInt64) : String :=
+  let step := stepProg cfg seed
+  let c := compile step.prog
+  let weights := step.prog.code.foldl (fun n i => match i with
+    | .matvec _ _ m _ => n + m.length
+    | _ => n) 0
+  let muls := c.net.edges.foldl (fun n e => if e.op == .mul then n + 1 else n) 0
+  s!"step: ok={step.err.isNone && step.prog.ok && step.closed} instrs={step.prog.code.length} wires={c.net.wires.length} edges={c.net.edges.length} advice={c.hints.length} zero_wires={c.net.outputs.length - c.nOut} public_in={c.nPub} matrix_entries={weights} products={muls}"
+
 /-- `Dcbor.head` into a byte array. -/
 def headInto (maj n : Nat) (out : ByteArray) : ByteArray :=
   (Dcbor.head maj n).foldl ByteArray.push out

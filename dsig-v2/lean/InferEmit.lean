@@ -7,12 +7,20 @@ Writes `crates/dsig-hypergraph/descriptors/clear_infer_nano.dsig.cbor`
 sampled tokens) and prints its size, pin and census. With `--check` nothing is written: the file
 on disk must be the bytes that would be emitted.
 
-`infer-emit --tiny OUT [K N]` writes the bundle of `Cfg.tiny` (the widths of
-`BonsaiConfig::tiny_test`) to `OUT` for measurement; it is not a pinned artifact. -/
+`infer-emit --cfg (nano|nano16|small|tiny) OUT [K N]` writes the bundle of another stack to `OUT` for
+measurement; it is not a pinned artifact. `infer-emit --census (nano|nano16|small|tiny)` prints the size
+of one step of a stack without writing anything. -/
 
 open Dsig.Infer
 
 def nanoSeed : UInt64 := 0x57A91ED1
+
+def cfgOf : String → Option Cfg
+  | "nano" => some Cfg.nano
+  | "nano16" => some { Cfg.nano with ctx := 16 }
+  | "small" => some Cfg.small
+  | "tiny" => some Cfg.tiny
+  | _ => none
 
 def emitTo (path : System.FilePath) (b : Bundle) (check : Bool) : IO UInt32 := do
   match bundleBytes b with
@@ -35,10 +43,17 @@ def emitTo (path : System.FilePath) (b : Bundle) (check : Bool) : IO UInt32 := d
 
 def main (args : List String) : IO UInt32 := do
   match args with
-  | "--tiny" :: out :: rest =>
-    let k := (rest.head?.bind String.toNat?).getD 2
-    let n := ((rest.drop 1).head?.bind String.toNat?).getD 3
-    emitTo ⟨out⟩ (inferBundle Cfg.tiny nanoSeed k n) false
+  | "--cfg" :: name :: out :: rest =>
+    match cfgOf name with
+    | some cfg =>
+      let k := (rest.head?.bind String.toNat?).getD 2
+      let n := ((rest.drop 1).head?.bind String.toNat?).getD 3
+      emitTo ⟨out⟩ (inferBundle cfg nanoSeed k n) false
+    | none => IO.eprintln s!"infer-emit: no stack named {name}" *> pure 2
+  | ["--census", name] =>
+    match cfgOf name with
+    | some cfg => IO.println (census cfg nanoSeed) *> pure 0
+    | none => IO.eprintln s!"infer-emit: no stack named {name}" *> pure 2
   | _ =>
     let check := args.contains "--check"
     let root : System.FilePath ← match args.filter (· != "--check") with

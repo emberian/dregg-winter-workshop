@@ -65,6 +65,13 @@ def Cfg.nano : Cfg :=
   { d := 16, inter := 32, vocab := 16, layers := [true, false], heads := 2, hd := 4, convK := 4,
     nh := 2, nkv := 1, ahd := 4, rot := 2, ctx := 4, hblock := 8, group := 8, lutBits := 9 }
 
+/-- The layer stack of `BonsaiConfig::tiny_test` at half its widths and a quarter of its
+Gated DeltaNet head width: a model file a measurement can load. -/
+def Cfg.small : Cfg :=
+  { d := 128, inter := 256, vocab := 64, layers := [true, true, true, false], heads := 2, hd := 32,
+    convK := 4, nh := 4, nkv := 2, ahd := 32, rot := 8, ctx := 8, hblock := 64, group := 64,
+    lutBits := 9 }
+
 /-- The layer stack and widths of `BonsaiConfig::tiny_test`. -/
 def Cfg.tiny : Cfg :=
   { d := 256, inter := 512, vocab := 64, layers := [true, true, true, false], heads := 2, hd := 128,
