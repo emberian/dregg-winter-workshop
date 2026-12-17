@@ -283,6 +283,21 @@ pub fn plan(dir: &Path) -> Result<Value> {
     Ok(plan)
 }
 
+/// POST a JSON body through curl on its standard input: a proof's calldata
+/// exceeds Linux's 128 KiB limit on one command-line argument.
+fn curl(args: &[&str], body: &str) -> Result<std::process::Output> {
+    use std::io::Write;
+    let mut child = Command::new("curl")
+        .args(args)
+        .args(["-H", "Content-Type: application/json", "--data-binary", "@-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child.stdin.take().ok_or("curl stdin")?.write_all(body.as_bytes())?;
+    Ok(child.wait_with_output()?)
+}
+
 /// Read-only JSON-RPC through curl. The crate carries no HTTP stack of its own.
 pub fn rpc(url: &str, method: &str, params: Value) -> Result<Value> {
     const READ: [&str; 6] = [
@@ -297,10 +312,10 @@ pub fn rpc(url: &str, method: &str, params: Value) -> Result<Value> {
         return Err(format!("{method} is not a read").into());
     }
     let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
-    let out = Command::new("curl")
-        .args(["-qfsS", "--retry", "2", "--max-time", "15", "--proto", "=http,https"])
-        .args(["-H", "Content-Type: application/json", "-d", &body, "--url", url])
-        .output()?;
+    let out = curl(
+        &["-qfsS", "--retry", "2", "--max-time", "15", "--proto", "=http,https", "--url", url],
+        &body,
+    )?;
     if !out.status.success() {
         return Err(format!("{method}: curl {}", out.status).into());
     }
@@ -464,10 +479,7 @@ impl Anvil {
 
     pub fn call(&self, method: &str, params: Value) -> Result<Value> {
         let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
-        let out = Command::new("curl")
-            .args(["-qfsS", "--max-time", "300", "-H", "Content-Type: application/json"])
-            .args(["-d", &body, "--url", &self.url])
-            .output()?;
+        let out = curl(&["-qfsS", "--max-time", "300", "--url", &self.url], &body)?;
         if !out.status.success() {
             return Err(format!("{method}: curl {}", out.status).into());
         }
