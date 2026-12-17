@@ -1,6 +1,7 @@
 import Std.Data.HashSet
 import Dsig.Tooth
 import PanZk.Bushel.PrefixUmem
+import PanZk.Bushel.CommonsMindDecide
 
 /-! # `PanZk.Bushel.CommonsMindModel` — Dual-Substrate `CommonsMind` Model Checker & Proofs
 
@@ -307,6 +308,67 @@ def checkSpendAndGas (P : CMParams) (s : CMState) (wakeup : WakeupKind) (propose
       .accepted
         (s.epochSpent + proposedSpend, s.vaultFree - proposedSpend,
           s.settledTotal + proposedSpend, s.mailGasEscrow)
+
+/-! The treasury guard above and the functions `commons_mind.rs` links are one rule. The two
+theorems below are stated for every state and parameter set whose fields are machine words, which
+is every state the Rust can hold (its fields are `u64`). Nothing else is assumed. -/
+
+/-- On a self-scheduled wakeup the model's guard returns what the linked `spend64` returns, with
+the same refusal in the same order, and on acceptance the linked `spentAfter64` and `freeAfter64`
+are the model's next epoch total and vault balance. The four equations say that the state and
+parameters are the words passed to the linked functions. -/
+theorem checkSpendAndGas_self_eq_spend64 (P : CMParams) (s : CMState) (e p m f r : UInt64)
+    (he : s.epochSpent = e.toNat) (hf : s.vaultFree = f.toNat)
+    (hm : P.maxEpochSpend = m.toNat) (hr : P.floorReserve = r.toNat)
+    (pending : s.selfWakeupPending = true) :
+    checkSpendAndGas P s .selfScheduledWakeup p.toNat =
+      if CommonsMindDecide.spend64 e p m f r = 0 then
+        .accepted ((CommonsMindDecide.spentAfter64 e p).toNat,
+          (CommonsMindDecide.freeAfter64 f p).toNat, s.settledTotal + p.toNat, s.mailGasEscrow)
+      else if CommonsMindDecide.spend64 e p m f r = 1 then .refused .epochSpendCapExceeded
+      else if CommonsMindDecide.spend64 e p m f r = 2 then .refused .insufficientTreasury
+      else .refused .floorReserveBreach := by
+  have spec := CommonsMindDecide.spend64_spec e p m f r
+  unfold checkSpendAndGas
+  simp only [pending, he, hf, hm, hr, Bool.not_true, Bool.false_eq_true, ite_false]
+  by_cases c1 : m.toNat < e.toNat + p.toNat
+  · have code : CommonsMindDecide.spend64 e p m f r = 1 := by rw [spec]; simp [c1]
+    simp [code, c1]
+  · by_cases c2 : f.toNat < p.toNat
+    · have code : CommonsMindDecide.spend64 e p m f r = 2 := by rw [spec]; simp [c1, c2]
+      simp [code, c1, c2]
+    · by_cases c3 : f.toNat - p.toNat < r.toNat
+      · have code : CommonsMindDecide.spend64 e p m f r = 3 := by rw [spec]; simp [c1, c2, c3]
+        simp [code, c1, c2, c3]
+      · have code : CommonsMindDecide.spend64 e p m f r = 0 := by rw [spec]; simp [c1, c2, c3]
+        have after := CommonsMindDecide.spend64_after code
+        simp [code, c1, c2, c3, after.1, after.2]
+
+/-- On an external-mail turn the model's guard returns what the linked `mail64` returns, and on
+acceptance the linked `mailAfter64` is the model's next mail escrow. The two equations say that
+the escrow and the gas of one turn are the words passed to the linked functions. -/
+theorem checkSpendAndGas_mail_eq_mail64 (P : CMParams) (s : CMState) (esc g p : UInt64)
+    (he : s.mailGasEscrow = esc.toNat) (hg : P.minMailGas = g.toNat) :
+    checkSpendAndGas P s .externalMail p.toNat =
+      if CommonsMindDecide.mail64 esc g p = 0 then
+        .accepted (s.epochSpent, s.vaultFree, s.settledTotal,
+          (CommonsMindDecide.mailAfter64 esc g).toNat)
+      else if CommonsMindDecide.mail64 esc g p = 1 then .refused .unauthorizedTreasurySpend
+      else .refused .insufficientMailEscrow := by
+  have spec := CommonsMindDecide.mail64_spec esc g p
+  unfold checkSpendAndGas
+  simp only [he, hg]
+  by_cases c1 : p.toNat ≠ 0
+  · have code : CommonsMindDecide.mail64 esc g p = 1 := by rw [spec]; simp [c1]
+    have pos : p.toNat > 0 := by omega
+    simp [code, pos]
+  · have zero : p.toNat = 0 := by omega
+    by_cases c2 : esc.toNat < g.toNat
+    · have code : CommonsMindDecide.mail64 esc g p = 2 := by rw [spec]; simp [zero, c2]
+      simp [code, zero, c2]
+    · have code : CommonsMindDecide.mail64 esc g p = 0 := by rw [spec]; simp [zero, c2]
+      have after := CommonsMindDecide.mail64_after code
+      simp [code, zero, c2, after.1]
 
 /-- One step of the dual-substrate `CommonsMind` transition system. -/
 def cmStep (P : CMParams) (s : CMState) : CMAction → StepOutcome CMRefusal CMState
