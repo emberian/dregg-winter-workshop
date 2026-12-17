@@ -78,7 +78,7 @@ enum PayoutProtocol {
     #[rpc(tx=oneshot::Sender<Reply>)]
     Submit(Submit),
 }
-fn descriptor(path: &Path) -> super::Result<(String, SocketAddr)> {
+fn descriptor(path: &Path) -> super::Result<String> {
     let file = File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -92,22 +92,19 @@ fn descriptor(path: &Path) -> super::Result<(String, SocketAddr)> {
         return Err("oversized payout descriptor".into());
     }
     let remote = text.trim_end();
-    let addr = peer::parse(remote)?
-        .ip_addrs()
-        .next()
-        .copied()
-        .ok_or("missing payout route")?;
-    Ok((remote.to_owned(), addr))
+    peer::parse(remote)?;
+    Ok(remote.to_owned())
 }
 
 pub(super) fn call(
     provider: &Path,
     sign: impl FnOnce([u8; 32]) -> super::Result<Vec<u8>>,
 ) -> super::Result<Vec<u8>> {
-    let (remote, addr) = descriptor(provider)?;
+    let remote = descriptor(provider)?;
+    let source = peer::source(&peer::parse(&remote)?);
     let rt = peer::runtime()?;
     rt.block_on(async {
-        let endpoint = peer::bind(peer::local_addr(addr)?, None, ALPN).await?;
+        let endpoint = peer::bind(source, None, ALPN).await?;
         let result: super::Result<_> = async {
             let conn = peer::connect_with(
                 &endpoint,
@@ -208,11 +205,9 @@ async fn open(listen: &str, state: &Path, compact: HostMode) -> super::Result<(F
         close::retain(state, "disclosure", mode)?;
     }
     let prior = if provider.try_exists()? {
-        let (remote, old) = descriptor(&provider)?;
-        if old.ip() != addr.ip() || (addr.port() != 0 && addr != old) {
-            return Err("payout address differs from retained endpoint".into());
-        }
-        addr = old;
+        let remote = descriptor(&provider)?;
+        addr = peer::rebind(&remote, addr)
+            .map_err(|_| "payout address differs from retained endpoint")?;
         Some(remote)
     } else {
         None

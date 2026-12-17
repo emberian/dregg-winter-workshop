@@ -25,8 +25,7 @@ pub const MAX_ENTRIES_LEN: usize = 256;
 /// Opcode of `PUBLISH_OPERATOR_ENDPOINT`.
 pub const PUBLISH_OPERATOR_ENDPOINT: u8 = 11;
 
-/// What an entry's bytes are. Kinds `2..=5` are the reach lane's routes (`dreggference-reach`
-/// reads and writes them through [`Entries`] and [`push_entry`]).
+/// What an entry's bytes are. Kinds `2`, `4` and `5` together are an iroh [`Route`].
 pub mod kind {
     /// `https://` URL serving the operator's signed service offer (`DRGOFFR1`).
     pub const OFFER: u8 = 1;
@@ -247,6 +246,218 @@ pub fn push_entry(out: &mut alloc::vec::Vec<u8>, kind: u8, bytes: &[u8]) -> Opti
     Some(())
 }
 
+/// Where an iroh endpoint is reached: kinds [`kind::IROH_ID`], [`kind::IROH_RELAY`] and
+/// [`kind::UDP`] of an entry list, and the text a provider directory, `reach-bridge` and
+/// `market-node` read and write:
+///
+/// `iroh://ID[@IP:PORT[,IP:PORT]...][?relay=URL[&relay=URL]...]`
+///
+/// with `ID` 64 lowercase hex digits and each relay `https://host[:port]/`, host in lowercase
+/// and no explicit port 443 (the form a URL parser writes back). An entry carries a relay
+/// without its trailing slash. The ID is what the dialer's handshake must prove; the sockets
+/// and relays only say where to send packets. Checking that the ID is a valid Ed25519 point
+/// is left to the transport (`dreggference_node::paid_service::peer`).
+#[cfg(feature = "alloc")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Route {
+    pub id: [u8; 32],
+    pub direct: alloc::vec::Vec<core::net::SocketAddr>,
+    /// Canonical relay URLs, each ending in `/`.
+    pub relays: alloc::vec::Vec<alloc::string::String>,
+}
+
+/// Why a route is not well formed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteError {
+    /// Not `iroh://ID...`, or an ID that is not 64 lowercase hex digits.
+    Form,
+    /// A direct socket that is not a numeric unicast address with a nonzero port.
+    Socket,
+    /// A relay that is not `https://host[:port]/` in canonical form.
+    Relay,
+    /// More than [`Route::MAX`] sockets or relays, or one listed twice.
+    Count,
+    /// An entry list without exactly one endpoint ID, or not framed.
+    Entries,
+}
+
+#[cfg(feature = "alloc")]
+impl Route {
+    /// At most this many sockets, and this many relays.
+    pub const MAX: usize = 4;
+    /// Longest relay URL.
+    pub const MAX_RELAY: usize = 200;
+
+    pub fn parse(text: &str) -> Result<Self, RouteError> {
+        let rest = text.strip_prefix("iroh://").ok_or(RouteError::Form)?;
+        let (authority, query) = match rest.split_once('?') {
+            Some((a, q)) => (a, Some(q)),
+            None => (rest, None),
+        };
+        let (id, sockets) = match authority.split_once('@') {
+            Some((id, s)) => (id, Some(s)),
+            None => (authority, None),
+        };
+        let mut route = Self { id: hex32(id)?, direct: alloc::vec::Vec::new(), relays: alloc::vec::Vec::new() };
+        if let Some(sockets) = sockets {
+            for s in sockets.split(',') {
+                route.add_socket(s.parse().map_err(|_| RouteError::Socket)?)?;
+            }
+        }
+        if let Some(query) = query {
+            for pair in query.split('&') {
+                route.add_relay(pair.strip_prefix("relay=").ok_or(RouteError::Form)?)?;
+            }
+        }
+        Ok(route)
+    }
+
+    fn add_socket(&mut self, addr: core::net::SocketAddr) -> Result<(), RouteError> {
+        let ip = addr.ip();
+        let mapped = matches!(ip, core::net::IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some());
+        if ip.is_unspecified() || ip.is_multicast() || mapped || addr.port() == 0 {
+            return Err(RouteError::Socket);
+        }
+        if self.direct.len() == Self::MAX || self.direct.contains(&addr) {
+            return Err(RouteError::Count);
+        }
+        self.direct.push(addr);
+        Ok(())
+    }
+
+    fn add_relay(&mut self, url: &str) -> Result<(), RouteError> {
+        let url = relay(url)?;
+        if self.relays.len() == Self::MAX || self.relays.contains(&url) {
+            return Err(RouteError::Count);
+        }
+        self.relays.push(url);
+        Ok(())
+    }
+
+    pub fn to_text(&self) -> alloc::string::String {
+        use core::fmt::Write;
+        let mut out = alloc::string::String::from("iroh://");
+        for b in self.id {
+            let _ = write!(out, "{b:02x}");
+        }
+        for (i, a) in self.direct.iter().enumerate() {
+            let _ = write!(out, "{}{a}", if i == 0 { '@' } else { ',' });
+        }
+        for (i, r) in self.relays.iter().enumerate() {
+            let _ = write!(out, "{}{r}", if i == 0 { "?relay=" } else { "&relay=" });
+        }
+        out
+    }
+
+    /// The ID, then each relay, then each socket, as entries.
+    pub fn to_entries(&self) -> alloc::vec::Vec<u8> {
+        let mut out = alloc::vec::Vec::new();
+        let _ = push_entry(&mut out, kind::IROH_ID, &self.id);
+        for r in &self.relays {
+            let _ = push_entry(&mut out, kind::IROH_RELAY, r.trim_end_matches('/').as_bytes());
+        }
+        for a in &self.direct {
+            let mut bytes = match a.ip() {
+                core::net::IpAddr::V4(ip) => [&[4u8][..], &ip.octets()].concat(),
+                core::net::IpAddr::V6(ip) => [&[6u8][..], &ip.octets()].concat(),
+            };
+            bytes.extend_from_slice(&a.port().to_be_bytes());
+            let _ = push_entry(&mut out, kind::UDP, &bytes);
+        }
+        out
+    }
+
+    /// The route an entry list names. Other kinds (the offer URL, a session URL) are not part
+    /// of it; exactly one endpoint ID is.
+    pub fn from_entries(entries: &[u8]) -> Result<Self, RouteError> {
+        check_entries(entries).map_err(|_| RouteError::Entries)?;
+        let mut id = None;
+        let mut route = Self { id: [0; 32], direct: alloc::vec::Vec::new(), relays: alloc::vec::Vec::new() };
+        for (k, bytes) in Entries::new(entries) {
+            match k {
+                kind::IROH_ID if id.is_none() => id = Some(<[u8; 32]>::try_from(bytes).map_err(|_| RouteError::Entries)?),
+                kind::IROH_ID => return Err(RouteError::Entries),
+                kind::IROH_RELAY => {
+                    let text = core::str::from_utf8(bytes).map_err(|_| RouteError::Relay)?;
+                    route.add_relay(&alloc::format!("{text}/"))?;
+                }
+                kind::UDP => {
+                    let port = u16::from_be_bytes([bytes[bytes.len() - 2], bytes[bytes.len() - 1]]);
+                    let ip: core::net::IpAddr = match (bytes[0], bytes.len()) {
+                        (4, 7) => <[u8; 4]>::try_from(&bytes[1..5]).unwrap().into(),
+                        (6, 19) => <[u8; 16]>::try_from(&bytes[1..17]).unwrap().into(),
+                        _ => return Err(RouteError::Socket),
+                    };
+                    route.add_socket(core::net::SocketAddr::new(ip, port))?;
+                }
+                _ => {}
+            }
+        }
+        route.id = id.ok_or(RouteError::Entries)?;
+        Ok(route)
+    }
+}
+
+#[cfg(feature = "alloc")]
+fn hex32(text: &str) -> Result<[u8; 32], RouteError> {
+    let digit = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    let bytes = text.as_bytes();
+    if bytes.len() != 64 {
+        return Err(RouteError::Form);
+    }
+    let mut out = [0u8; 32];
+    for (i, pair) in bytes.chunks(2).enumerate() {
+        out[i] = digit(pair[0]).zip(digit(pair[1])).map(|(h, l)| h << 4 | l).ok_or(RouteError::Form)?;
+    }
+    Ok(out)
+}
+
+/// `https://host[:port]` with an optional trailing `/`, returned with it.
+#[cfg(feature = "alloc")]
+fn relay(url: &str) -> Result<alloc::string::String, RouteError> {
+    let rest = url.strip_prefix("https://").ok_or(RouteError::Relay)?;
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+    let (host, port) = if authority.starts_with('[') {
+        let end = authority.find(']').ok_or(RouteError::Relay)? + 1;
+        (&authority[..end], authority[end..].strip_prefix(':'))
+    } else {
+        match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        }
+    };
+    if host.len() + port.map_or(0, |p| p.len() + 1) != authority.len() {
+        return Err(RouteError::Relay);
+    }
+    let port = match port {
+        None => None,
+        Some(p) => match p.parse::<u16>() {
+            // A URL parser drops the default port and leading zeros.
+            Ok(n) if n != 0 && n != 443 && !p.starts_with('0') && p.bytes().all(|c| c.is_ascii_digit()) => Some(n),
+            _ => return Err(RouteError::Relay),
+        },
+    };
+    let valid_host = if let Some(v6) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        v6.parse::<core::net::Ipv6Addr>().is_ok_and(|ip| alloc::format!("{ip}") == v6)
+    } else {
+        !host.is_empty()
+            && host.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'.' || c == b'-')
+            && !host.starts_with('.')
+            && !host.contains("..")
+    };
+    if !valid_host || url.len() > Route::MAX_RELAY {
+        return Err(RouteError::Relay);
+    }
+    Ok(match port {
+        Some(p) => alloc::format!("https://{host}:{p}/"),
+        None => alloc::format!("https://{host}/"),
+    })
+}
+
 #[cfg(all(test, feature = "alloc"))]
 mod tests {
     use super::*;
@@ -278,6 +489,63 @@ mod tests {
         assert!(back.lists(kind::SESSION, b"wss://op.example/bonsai"));
         assert!(!back.lists(kind::SESSION, b"wss://op.example/other"));
         assert_eq!(back.iter().count(), 2);
+    }
+
+    #[test]
+    fn a_route_is_the_same_as_text_and_as_entries() {
+        let id = "a57cad8c5693469526862eedb9276102e5ebb2d49dccffa2bd984c78f70659b6";
+        for text in [
+            alloc::format!("iroh://{id}"),
+            alloc::format!("iroh://{id}?relay=https://use1-1.relay.n0.iroh.link./"),
+            alloc::format!("iroh://{id}@203.0.113.5:4433,[2001:db8::7]:4433?relay=https://127.0.0.1:3340/&relay=https://[::1]:9/"),
+        ] {
+            let route = Route::parse(&text).unwrap();
+            assert_eq!(route.to_text(), text);
+            assert_eq!(Route::from_entries(&route.to_entries()).unwrap(), route);
+        }
+        // A relay without its trailing slash is the same relay.
+        assert_eq!(
+            Route::parse(&alloc::format!("iroh://{id}?relay=https://relay.example.org")).unwrap().relays,
+            ["https://relay.example.org/"]
+        );
+        // An entry carries the relay without the slash, and other kinds are not the route.
+        let route = Route::parse(&alloc::format!("iroh://{id}?relay=https://relay.example.org/")).unwrap();
+        let mut entries = sample();
+        entries.extend(route.to_entries());
+        assert!(entries.windows(25).any(|w| w == b"https://relay.example.org"));
+        assert_eq!(Route::from_entries(&entries).unwrap(), route);
+        assert_eq!(Route::from_entries(&sample()), Err(RouteError::Entries));
+        let mut twice = route.to_entries();
+        push_entry(&mut twice, kind::IROH_ID, &[1; 32]).unwrap();
+        assert_eq!(Route::from_entries(&twice), Err(RouteError::Entries));
+        let mut wildcard = route.to_entries();
+        push_entry(&mut wildcard, kind::UDP, &[4, 0, 0, 0, 0, 0, 80]).unwrap();
+        assert_eq!(Route::from_entries(&wildcard), Err(RouteError::Socket));
+        for bad in [
+            "@0.0.0.0:6000",
+            "@[::]:6000",
+            "@example.invalid:7001",
+            "@127.0.0.1:0",
+            "@224.0.0.1:5",
+            "@[::ffff:198.51.100.1]:5678",
+            "@127.0.0.1:1,127.0.0.1:1",
+            "@1.1.1.1:1,1.1.1.2:1,1.1.1.3:1,1.1.1.4:1,1.1.1.5:1",
+            "?relay=http://relay.example.org/",
+            "?relay=https://relay.example.org/path",
+            "?relay=https://Relay.example.org/",
+            "?relay=https://relay.example.org:443/",
+            "?relay=https://relay.example.org:080/",
+            "?relay=https://user@relay.example.org/",
+            "?relay=https://relay.example.org/?x=1",
+            "?relay=https://[::0001]/",
+            "?peer=https://relay.example.org/",
+            "?relay=https://a.example/&relay=https://a.example",
+        ] {
+            assert!(Route::parse(&alloc::format!("iroh://{id}{bad}")).is_err(), "{bad}");
+        }
+        assert_eq!(Route::parse("iroh://x@127.0.0.1:4040"), Err(RouteError::Form));
+        assert_eq!(Route::parse(&alloc::format!("iroh://{}", id.to_uppercase())), Err(RouteError::Form));
+        assert_eq!(Route::parse(&alloc::format!("tcp://{id}")), Err(RouteError::Form));
     }
 
     #[test]

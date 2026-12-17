@@ -1693,8 +1693,9 @@ fn print_identity(
 /// `enrol`: from nothing to listed in the registry, resumable at any point
 /// ([`dreggference_node::operator_enrolment`]). Flags: `--keypair` (the operator's Solana key,
 /// which owns the bond), `--bond ATOMS` (least `$DREGG` bonded), `--dregg-account`, the
-/// `register-node-id` key flags, `--offer-url https://…` and one or more `--session-url wss://…`
-/// (the endpoint record), `--model-id N`; any other flags are `register-model`'s and are used
+/// `register-node-id` key flags, `--offer-url https://…`, one or more `--session-url wss://…`
+/// and any `--route iroh://…` (the worker's iroh route, as `reach-bridge serve` prints it), which
+/// make up the endpoint record, `--model-id N`; any other flags are `register-model`'s and are used
 /// only when the model record is absent.
 fn cmd_enrol(rpc: &mut RpcChainClient, program_id: Address, p: &mut ArgParser) -> Result<(), String> {
     use dreggference_wire::operator_endpoint::{kind, push_entry};
@@ -1705,6 +1706,7 @@ fn cmd_enrol(rpc: &mut RpcChainClient, program_id: Address, p: &mut ArgParser) -
     let mut model_id: u64 = 1;
     let mut offer_url: Option<String> = None;
     let mut sessions: Vec<String> = Vec::new();
+    let mut routes: Vec<String> = Vec::new();
     let mut model_flags: Vec<String> = Vec::new();
     while let Some(flag) = p.next() {
         match flag.as_str() {
@@ -1713,6 +1715,7 @@ fn cmd_enrol(rpc: &mut RpcChainClient, program_id: Address, p: &mut ArgParser) -
             "--dregg-account" => dregg_account = Some(parse_addr(&p.take_val("--dregg-account")?, "dregg-account")?),
             "--offer-url" => offer_url = Some(p.take_val("--offer-url")?),
             "--session-url" => sessions.push(p.take_val("--session-url")?),
+            "--route" => routes.push(p.take_val("--route")?),
             "--model-id" => {
                 let v = p.take_val("--model-id")?;
                 model_id = v.parse().map_err(|e| format!("--model-id: {e}"))?;
@@ -1738,6 +1741,12 @@ fn cmd_enrol(rpc: &mut RpcChainClient, program_id: Address, p: &mut ArgParser) -
     for s in &sessions {
         push_entry(&mut endpoints, kind::SESSION, s.as_bytes()).ok_or("--session-url is empty or over 255 bytes")?;
     }
+    for r in &routes {
+        let route = dreggference_wire::operator_endpoint::Route::parse(r).map_err(|e| format!("--route {r}: {e:?}"))?;
+        endpoints.extend(route.to_entries());
+    }
+    dreggference_wire::operator_endpoint::check_entries(&endpoints)
+        .map_err(|e| format!("endpoint record: {e:?} (at most 256 bytes of entries)"))?;
     let register_model = if rpc.fetch_model(&program_id, model_id).is_err() && model_flags.len() > 2 {
         let mut ignored = None;
         let mut replay = ArgParser::new(model_flags);
