@@ -11,6 +11,13 @@ the derivation of the opening's entry.
   that call's record derives with status `0`, so every lane meets `QFacts`
   (`SemVmTranscript.q_chain_sound`) and the `K` cells from `sCell` hold the sorted,
   deduplicated query words (`queries_sorted`), which are the coins' query indices (`coinsAt`).
+* `opening_stages`: the entry's stage loop (`qpEntryMerged_stages`, a `SpTri.tri_forIn` invariant
+  `LoopInv`) calls, for every stage `s`, its leaf chain (region `o + 3 + 2 s`) and its climb chain
+  (region `o + 4 + 2 s`) with the header words of stage `s` as their carried words (`StageCall`),
+  stage `0`'s leaf chain on the count at `kCell`, a later stage's on the count the stage before's
+  leaf chain returned; every such call's record derives with status `0`. These records are where
+  `StagesOk`'s parts start: the leaf chains give the folds and leaf digests (`leaf0Src`,
+  `leafSrc`), the climb chains the roots (`climbSrc`, `qrun_iff_rootFromOpening`).
 
 The entry's head puts the constants `1` and `0` at values `2` and `4` (`TransparentOpeningEntry.
 headOps`); `entry_tri_head` is `TransparentOpeningEntry.entry_tri` with them. -/
