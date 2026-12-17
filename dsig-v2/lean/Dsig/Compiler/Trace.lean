@@ -155,6 +155,14 @@ def mkFrob (a : Tree) (j : Nat) : Tree :=
     | .leaf .one => a
     | _ => .frob (mixHash (mixHash 0x6672 a.hsh) (hash j)) j a
 
+/-- The token of a recording instance whose module reads a transcript: the scratch list of
+    trees, the number of challenges drawn (the `d` of the leaves `recv tag d i` and `draw d` it
+    pushes), and the trees `assertZero` was given, in order. -/
+structure RTok where
+  s : Array Tree
+  d : Nat
+  asserts : Array Tree
+
 /-! ## Values -/
 
 /-- The values of the leaves. -/
