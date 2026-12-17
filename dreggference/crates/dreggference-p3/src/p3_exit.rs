@@ -1091,6 +1091,20 @@ mod measured {
         let sides = |emit: &mut dyn FnMut(usize, usize, &[Term])| forms(&cs, emit);
         let screen = hiding::rank(&hiding::EXIT, &sides, used(&cs), &tape);
         eprintln!("ExitP high side: {ranks}; screen {screen:?}");
+        // The challenger messages that carry protocol labels, for the EVM
+        // transcript kernel, as the payment test prints them.
+        let trace = recorder.recorded();
+        let mut rest = &trace[..];
+        let mut call = 0;
+        while !rest.is_empty() {
+            let n = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+            if n <= 1200 {
+                let hex: String = rest[4..4 + n].iter().map(|b| format!("{b:02x}")).collect();
+                eprintln!("ExitP challenger call {call} ({n} bytes): {hex}");
+            }
+            rest = &rest[36 + n..];
+            call += 1;
+        }
     }
 
     #[test]
