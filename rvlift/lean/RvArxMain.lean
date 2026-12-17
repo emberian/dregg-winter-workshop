@@ -110,5 +110,13 @@ def main (args : List String) : IO UInt32 := do
   IO.println s!"ops {p.ops.length}: {", ".intercalate counts}"
   IO.println s!"advice words {adv}, outputs {p.outputs.length} (conditions {L.fin.conds.size}), committed words {p.inputs + adv + p.outputs.length}"
   IO.println s!"advice words per instruction {adv * 1000 / n} / 1000, committed words per instruction {(p.inputs + adv + p.outputs.length) * 1000 / n} / 1000"
+  -- The chain links of a loop body: input `j` (a register) is next fed by the output carrying that
+  -- register's final value.
+  let links := (w.srcs.toList.zipIdx).filterMap fun (src, j) => match src with
+    | .reg r => match L.fin.rd r with
+      | .reg i _ => if i ∈ p.outputs then some s!"{p.outputs.idxOf i}:{j}" else none
+      | _ => none
+    | .slot _ => none
+  IO.println s!"chain {",".intercalate links} ones {L.fin.conds.size}"
   IO.println s!"wrote {out} ({(encode p).size} bytes)"
   return 0

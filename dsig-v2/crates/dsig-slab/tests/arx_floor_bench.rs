@@ -17,6 +17,13 @@
 //! ARX_FLOOR_OPEN=direct|batch               transparent mode: the claims go straight to the opening
 //!                                           (SlabProver::open_direct, the default) or through the claim batch
 //! ARX_FLOOR_TRIALS=3
+//! ARX_FLOOR_CHAIN=q:j,...                   (file= programs, transparent mode) the instances form one
+//!                                           chain: output q of instance i is input j of instance i + 1,
+//!                                           a strided copy the slab's Wiring proves after ArxCo
+//! ARX_FLOOR_ONES=k                          with a chain: the first k outputs of every instance are 1
+//!                                           (fixed words), e.g. a lifted region's condition registers
+//! ARX_FLOOR_INIT=v,...                      with a chain: instance 0's input words (missing ones 0); an
+//!                                           input no chain link feeds keeps its value in every instance
 //! DSIG_THREADS=1 DSIG_SLAB_TRACE=1 DSIG_PCS_TRACE=1
 //! cargo test -p dsig-slab --features comparison-params --test arx_floor_bench -- --ignored --nocapture
 //! ```
@@ -35,7 +42,7 @@ use dsig_slab::arx::{ArxCo, ArxProgram};
 use dsig_slab::hidden::Coprocessor;
 use dsig_slab::keccak::KeccakCo;
 use dsig_slab::zk::{ZkSlabError, ZkSlabProver, ZkSlabVerifier};
-use dsig_slab::{CoProver, CoVerifier, Layout, SlabProver, SlabVerifier};
+use dsig_slab::{CoProver, CoVerifier, Layout, SlabProver, SlabVerifier, Wiring};
 
 const BLAKE3: &[u8] = include_bytes!("../descriptors/blake3_compress.arxp");
 const SHA256: &[u8] = include_bytes!("../descriptors/sha256_compress.arxp");
@@ -49,13 +56,15 @@ struct Trial {
     commit: f64,
     run: f64,
     open: f64,
+    /// The chain's wiring (`ARX_FLOOR_CHAIN`), after `run`.
+    wiring: f64,
     verify: f64,
     bytes: usize,
 }
 
 impl Trial {
     fn prove(&self) -> f64 {
-        self.witness + self.commit + self.run + self.open
+        self.witness + self.commit + self.run + self.wiring + self.open
     }
 }
 
@@ -112,7 +121,7 @@ fn pcs_params(cfg: &Config, bit_vars: usize) -> BinPcsParams {
 }
 
 /// One trial of a coprocessor proved alone on its table: `fill` builds the table from the inputs.
-fn trial<C>(cfg: &Config, layout: &Layout, co: &C, fill: impl Fn() -> Vec<u64>) -> Trial
+fn trial<C>(cfg: &Config, layout: &Layout, co: &C, wiring: Option<&Wiring>, fill: impl Fn() -> Vec<u64>) -> Trial
 where
     C: CoProver + CoVerifier<Proof = <C as CoProver>::Proof> + Coprocessor<Proof = <C as CoProver>::Proof>,
     <C as CoProver>::Error: core::fmt::Debug,
@@ -134,6 +143,12 @@ where
             let t0 = Instant::now();
             let proof = sp.run(co, &mut rng, &mut tp).expect("proves");
             out.run = t0.elapsed().as_secs_f64();
+            let wproof = wiring.map(|w| {
+                let t0 = Instant::now();
+                let p = sp.run(w, &mut rng, &mut tp).expect("the wiring proves");
+                out.wiring = t0.elapsed().as_secs_f64();
+                p
+            });
             let t0 = Instant::now();
             let opening = if cfg.direct { sp.open_direct(&mut tp) } else { sp.open(&mut tp) }.expect("opens");
             out.open = t0.elapsed().as_secs_f64();
@@ -143,11 +158,15 @@ where
                 let mut tv = BinTranscript::new(b"arx-floor");
                 let mut sv = SlabVerifier::new_with_params(layout.clone(), &opening.commitment, params, b"s", &mut tv).expect("binds");
                 sv.run(co, &proof, &mut tv).expect("the run verifies");
+                if let (Some(w), Some(wp)) = (wiring, &wproof) {
+                    sv.run(w, wp, &mut tv).expect("the wiring verifies");
+                }
                 if cfg.direct { sv.finish_direct(&opening, &mut tv) } else { sv.finish(&opening, &mut tv) }.expect("the opening verifies");
                 out.verify = t0.elapsed().as_secs_f64();
             }
         }
         Mode::Hiding => {
+            assert!(wiring.is_none(), "chains are measured in transparent mode");
             let shapes = vec![co.hidden_shape(layout).mask_shape()];
             for _ in 0..16 {
                 let mut t = BinTranscript::new(b"arx-floor");
@@ -181,7 +200,7 @@ where
 }
 
 /// A warm-up trial, then `cfg.trials`: the trial with the least proving time.
-fn best<C>(cfg: &Config, layout: &Layout, co: &C, fill: impl Fn() -> Vec<u64>) -> Trial
+fn best<C>(cfg: &Config, layout: &Layout, co: &C, wiring: Option<&Wiring>, fill: impl Fn() -> Vec<u64>) -> Trial
 where
     C: CoProver + CoVerifier<Proof = <C as CoProver>::Proof> + Coprocessor<Proof = <C as CoProver>::Proof>,
     <C as CoProver>::Error: core::fmt::Debug,
@@ -189,11 +208,11 @@ where
     <C as Coprocessor>::Error: core::fmt::Debug,
 {
     eprintln!("[floor] warm-up");
-    trial(cfg, layout, co, &fill);
+    trial(cfg, layout, co, wiring, &fill);
     (0..cfg.trials.max(1))
         .map(|k| {
             eprintln!("[floor] trial {k}");
-            trial(cfg, layout, co, &fill)
+            trial(cfg, layout, co, wiring, &fill)
         })
         .min_by(|a, b| a.prove().total_cmp(&b.prove()))
         .expect("one trial at least")
@@ -212,7 +231,7 @@ fn report(cfg: &Config, name: &str, log_n: usize, ands: usize, layout: &Layout, 
         Mode::Hiding => "hiding Everyday80".to_string(),
     };
     println!(
-        "floor {name} 2^{log_n} threads {} [{shape}] table 2^{bit_vars} bits: {:.2} us/instance ({:.0}/s, {:.3} ns/AND at {ands} ANDs) = witness {:.2} + commit {:.2} + run {:.2} + open {:.2} us; prove {:.3} s, verify {:.1} ms, opening {} B",
+        "floor {name} 2^{log_n} threads {} [{shape}] table 2^{bit_vars} bits: {:.2} us/instance ({:.0}/s, {:.3} ns/AND at {ands} ANDs) = witness {:.2} + commit {:.2} + run {:.2} + wiring {:.2} + open {:.2} us; prove {:.3} s, verify {:.1} ms, opening {} B",
         dsig_field::par::threads(),
         us(t.prove()),
         n / t.prove(),
@@ -220,11 +239,33 @@ fn report(cfg: &Config, name: &str, log_n: usize, ands: usize, layout: &Layout, 
         us(t.witness),
         us(t.commit),
         us(t.run),
+        us(t.wiring),
         us(t.open),
         t.prove(),
         t.verify * 1e3,
         t.bytes,
     );
+}
+
+/// A chain over the instances (`ARX_FLOOR_CHAIN`, `ARX_FLOOR_ONES`, `ARX_FLOOR_INIT`).
+struct Chain {
+    links: Vec<(usize, usize)>,
+    ones: usize,
+    init: Vec<u64>,
+}
+
+fn chain_config() -> Option<Chain> {
+    let links = env("ARX_FLOOR_CHAIN")?;
+    let links = links
+        .split(',')
+        .map(|l| {
+            let (q, j) = l.split_once(':').expect("q:j");
+            (q.parse().expect("output index"), j.parse().expect("input index"))
+        })
+        .collect();
+    let ones = env("ARX_FLOOR_ONES").map_or(0, |v| v.parse().expect("ARX_FLOOR_ONES"));
+    let init = env("ARX_FLOOR_INIT").map_or_else(Vec::new, |v| v.split(',').map(|x| x.parse().expect("an input word")).collect());
+    Some(Chain { links, ones, init })
 }
 
 fn arx(cfg: &Config, name: &str, bytes: &[u8], log_n: usize) {
@@ -236,8 +277,41 @@ fn arx(cfg: &Config, name: &str, bytes: &[u8], log_n: usize) {
     let co = ArxCo::in_layout(&p, &layout, "arx", n).expect("a coprocessor");
     let m = if p.width == 64 { u64::MAX } else { (1u64 << p.width) - 1 };
     let mut rng = dsig_field::rng::SplitMix64::new(0x666c6f6f72 ^ log_n as u64);
-    let inputs: Vec<Vec<u64>> = (0..n).map(|_| (0..p.inputs).map(|_| rng.next_u64() & m).collect()).collect();
-    let t = best(cfg, &layout, &co, || {
+    let chain = chain_config();
+    let (inputs, wiring) = match &chain {
+        None => ((0..n).map(|_| (0..p.inputs).map(|_| rng.next_u64() & m).collect()).collect::<Vec<Vec<u64>>>(), None),
+        Some(c) => {
+            // One run: instance i + 1 reads instance i's linked outputs.
+            let mut cur: Vec<u64> = (0..p.inputs).map(|j| c.init.get(j).copied().unwrap_or(0) & m).collect();
+            let mut all = Vec::with_capacity(n);
+            for _ in 0..n {
+                let outs = p.outputs_of(&cur);
+                assert!(outs[..c.ones].iter().all(|&v| v == 1), "a condition output is not 1 on the chain's run");
+                let next = {
+                    let mut x = cur.clone();
+                    for &(q, j) in &c.links {
+                        x[j] = outs[q];
+                    }
+                    x
+                };
+                all.push(std::mem::replace(&mut cur, next));
+            }
+            let pos = |i: usize, word: usize| co.word_position(&layout, i, word, 0);
+            let mut w = Wiring::default();
+            for &(q, j) in &c.links {
+                let (src, dst) = (pos(0, co.output_word(q)), pos(1, j));
+                w.equal_strided(src, pos(1, co.output_word(q)) - src, dst, dst - pos(0, j), n - 1, p.width);
+            }
+            for q in 0..c.ones {
+                let at = pos(0, co.output_word(q));
+                let stride = pos(1, co.output_word(q)) - at;
+                assert!(at % 64 == 0 && stride % 64 == 0 && p.width == 64, "aligned 64-bit outputs");
+                w.fix_word_slice(at, stride / 64, vec![1; n]);
+            }
+            (all, Some(w))
+        }
+    };
+    let t = best(cfg, &layout, &co, wiring.as_ref(), || {
         let mut words = vec![0u64; layout.words()];
         co.fill(&layout, &inputs, &mut words);
         words
@@ -252,7 +326,7 @@ fn keccak(cfg: &Config, log_n: usize) {
     let co = KeccakCo { variant: Variant::Keccak24, seg, instances: n };
     let mut rng = dsig_field::rng::SplitMix64::new(0x6b6563 ^ log_n as u64);
     let inputs: Vec<State> = (0..n).map(|_| core::array::from_fn(|_| rng.next_u64())).collect();
-    let t = best(cfg, &layout, &co, || {
+    let t = best(cfg, &layout, &co, None, || {
         let outputs: Vec<State> = dsig_field::par::map_range(n, 16, |i| {
             let mut s = inputs[i];
             dsig_field::keccak::keccak_f(&mut s);
