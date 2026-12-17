@@ -275,7 +275,20 @@ impl BinPcsParams {
         pow_bits: u32,
     ) -> Result<Self, BinPcsError> {
         Self::check_schedule(bit_vars, log_inv_rate, &fold_schedule, final_vars)?;
-        Self::build_params(bit_vars, log_inv_rate, fold_schedule, final_vars, target, pow_bits, None, None)
+        // The query search and the reported levels are exact big-number arithmetic, a pure
+        // function of the arguments, and a shape outside the plan table is rebuilt by
+        // `canonical` at every commitment, opening and verification: a millisecond each time,
+        // which a small proof notices.
+        type Key = (usize, usize, Vec<usize>, usize, u8, u32);
+        static BUILT: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<Key, BinPcsParams>>> = std::sync::OnceLock::new();
+        let built = BUILT.get_or_init(Default::default);
+        let key = (bit_vars, log_inv_rate, fold_schedule.clone(), final_vars, target.transcript_tag(), pow_bits);
+        if let Some(hit) = built.lock().expect("cache").get(&key) {
+            return Ok(hit.clone());
+        }
+        let out = Self::build_params(bit_vars, log_inv_rate, fold_schedule, final_vars, target, pow_bits, None, None)?;
+        built.lock().expect("cache").insert(key, out.clone());
+        Ok(out)
     }
 
     /// Fixture-only expansion sweep. Keep the normal constructor's rate limit and
