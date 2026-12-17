@@ -2,6 +2,7 @@
 import Dreggference.Evm.Weth9Block
 import Dreggference.Evm.TrieCall
 import Dsig.Compiler.SlabKey
+import Dsig.Compiler.SlabMerge
 
 /-!
 # A block of WETH9 transfers as one circuit whose shape is the block's
@@ -750,10 +751,13 @@ theorem block_facts (P : BlockPlan) (hP : P.ok = true) {pubIo : List (BitVec 64)
 
 /-- **An accepted block circuit is a chain of transfers.** If a witness satisfies
 `blockCircuit P` with public words `pubIo` and the plan checks, then state roots exist from
-public digest 0 to public digest 1, one per transfer of the block, each link the per-transaction
-statement (`Weth9Block.TxAt`, which is `Weth9Tx.TxRoot`) for that transfer's call words
-`blockCall P pubIo i`. This is what a receipt of the recursive cycle states of the same transfers
-proved one per step. Who discharges the hypotheses: `hsat` is the proof's verification; `hP` is
+public digest 0 to public digest 1, one per transfer of the block, each link `Weth9Block.TxAt` for
+that transfer's call words `blockCall P pubIo i`: for every state trie in Ethereum's shape with
+the link's first root, Keccak-256 has a collision or the token's account holds a storage root
+whose trie, under every frame running WETH9's `transfer` with those call words, either halts
+exceptionally or returns `1` having written the two balances, and the link's second root is the
+state root after. That is the per-transaction statement without gas, which `Weth9Tx.TxRoot`
+was before it stated gas (f6fce0dcc). Who discharges the hypotheses: `hsat` is the proof's verification; `hP` is
 `decide` on the plan. -/
 theorem block_chain (P : BlockPlan) (hP : P.ok = true) {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
     (hsat : (blockCircuit P).Sat pubIo w) :
@@ -880,6 +884,40 @@ def costLine (name : String) (n : Nat) (blk one : Nat × Nat × Nat × Nat) : St
     s!"{n} single transfers words {n * one.1}, rows {n * one.2.1}, Keccak calls {n * one.2.2.1}, {n * one.2.2.2} bytes " ++
     s!"(one: words {one.1}, rows {one.2.1}, calls {one.2.2.1})"
 
+/-- The certified tier on one instance: `SlabMerge.mergeCircuit` on the lifted form of `c`, its
+certificate checked against the lifted key (`SlabKey.simCheck`: the merged key refines the
+recomputed one), then the unread words dropped (`SlabCall.Circuit.compact`). Writes
+`<outDir>/<name>.slcl` and `.run`: the run's inputs are the merged words that hold an input word
+of the lifted circuit (that is, below `inputWords` in `c`), each with that word's index in `c` as
+its source. Returns the costs of the lifted, the merged and the compacted circuit. -/
+def emitMerged (outDir name : String) (c : SlabCircuit) (inputWords : Nat) :
+    ExceptT String IO (Dsig.Compiler.SlabCall.Cost × Dsig.Compiler.SlabCall.Cost × Dsig.Compiler.SlabCall.Cost) := do
+  let some (c1, keep) := PanZk.Keccak.KeccakCall.liftKeccakWith c
+    | throw s!"{name}: the Keccak lift refused the circuit"
+  let (cm, sim) := Dsig.Compiler.SlabMerge.mergeCircuit c1
+  unless Dsig.Compiler.SlabKey.simCheck (Dsig.Compiler.SlabKey.Circuit.key cm)
+      (Dsig.Compiler.SlabKey.Circuit.key c1) sim do
+    throw s!"{name}: the merge certificate does not check"
+  let some c2 := cm.compact | throw s!"{name}: compact refuses the merged circuit"
+  let keep2 := cm.keep
+  let mut src : Array (Option Nat) := Array.replicate cm.base.numWords none
+  for i in [0:keep.size] do
+    let s := keep.getD i 0
+    if s < inputWords then
+      let j := sim.word.getD i 0
+      if j < src.size && (src.getD j none).isNone then src := src.set! j (some s)
+  let inputs : List (Nat × Nat) := (List.range keep2.size).filterMap fun k =>
+    (src.getD (keep2.getD k 0) none).map fun s => (k, s)
+  let ds := c2.schedule (inputs.map (·.1))
+  unless c2.runOk PanZk.Keccak.KeccakCall.fns (inputs.map (·.1)) ds do
+    throw s!"{name}: runOk refuses the merged circuit's definitions from its {inputs.length} inputs ({ds.length} definitions)"
+  IO.FS.writeBinFile s!"{outDir}/{name}.slcl" (Dsig.Compiler.SlabCall.encode c2)
+  IO.FS.writeBinFile s!"{outDir}/{name}.run" (Dsig.Compiler.SlabCall.encodeRun c2 inputs ds)
+  return (c1.cost, cm.cost, c2.cost)
+
+def costShort (a : Dsig.Compiler.SlabCall.Cost) : String :=
+  s!"words {a.words}, rows {a.andRows}, Keccak calls {(a.calls.map (·.2)).sum}"
+
 /-- Write `<outDir>/weth9_block.{slcl,run,pub,sec}` for the block of transfers of `amounts` from the
 fixture's caller to its recipient, on the fixture's storage trie `t0` with balances `balA`,
 `balB`, the account under two full branches (`Weth9Tx.acctShallow`), as `Weth9Tx.fixTx` has it;
@@ -900,6 +938,8 @@ def emitBlock (outDir : String) (ctx : CallContext) (input : List UInt8) (amount
   let blk ← liftExcept (liftedCost c)
   let one ← liftExcept (liftedCost Weth9Tx.fixTx)
   IO.println (costLine "fixture depth" n blk one)
+  let (cl, cm, cc) ← emitMerged outDir "weth9_block_merged" c (pub.length + sec.length)
+  IO.println s!"certified tier (weth9_block_merged): lifted {costShort cl}; merged {costShort cm}; compacted {costShort cc}; beside {n} single transfers' {n * one.2.2.1} Keccak calls"
   let deepSlots := P.slots.map fun U => ({ U with shape := Weth9Tx.deepShape.shape } : TrieKey.UpdateK)
   let deepP : BlockPlan := ⟨deepSlots, P.steps, Weth9Trie.acctDeep⟩
   unless deepP.ok do throw "the mainnet-depth plan does not check"
