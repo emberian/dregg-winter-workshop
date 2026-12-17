@@ -54,8 +54,13 @@ def publish (raw expected : Bytes) (i : Input) : Option Bytes := do
   let (_, prior) ← decode raw
   commit raw expected (evaluate prior i)
 
-/-- Cryptographic obligations belong to actual observations. No premise
-requires a verifier to accept a particular vote. -/
+/-- What the receiver's observation bits stand for: the BLS bit means the
+aggregate verified for the selected committee (`auth.signed`), and the
+Fulu, attested and finality bits together mean the update's branches
+open (`auth.opens`). The native receiver discharges this for each
+observation with blst and the SSZ checks of consensus/src/bin/eth_replay;
+Lean proves only what follows from the bits. No premise requires a
+verifier to accept a particular vote. -/
 def Faithful (auth : Authority) (lane c : Nat) (r : Report) : Prop :=
   (r.facts.bls → auth.signed lane c r.vote) ∧
   (r.facts.fulu → r.facts.attested → r.facts.finality → auth.opens r.vote)

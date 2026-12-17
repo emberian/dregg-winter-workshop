@@ -71,7 +71,7 @@ variable {w : Witness} {r : Result} {a : Head} {f : Bool} {p : Fulu.Profile}
 /-- User-visible safety follows under explicit registration, attribution,
 SSZ interpretation and signature/branch fidelity hypotheses. No escrow or
 post-state premise asserts that the requested payment already succeeded. -/
-theorem sound (prior : decode w.prior = some (f,a))
+theorem sound_given_attribution (prior : decode w.prior = some (f,a))
     (link : Program.Linked (Fulu.authority p) a w.update)
     (trust : Fulu.Attribution registry p) (projectionOK : Fulu.Projection registry p)
     (enrolled : Fork.Enrolled registry a)
@@ -109,4 +109,4 @@ theorem sound (prior : decode w.prior = some (f,a))
 
 end Dreggference.Finality.Linked
 
-#assert_std_axioms Dreggference.Finality.Linked.sound
+#assert_std_axioms Dreggference.Finality.Linked.sound_given_attribution

@@ -323,20 +323,28 @@ theorem verify_exact {h : Checks} {s : Schedule} {c : Certificate} {f : Footer} 
 
 /-- The checker's cryptographic and voting premise. Honest voters cannot
 be attributed to notarizations of two different blocks at one slot in
-this schedule. It does not constrain two different histories' signer sets. -/
+this schedule. It does not constrain two different histories' signer sets.
+It combines BLS unforgeability (an accepted aggregate whose keys include
+an honest voter's means that voter signed) with Alpenglow's voting rule
+that an honest voter notarizes one block per slot. Both are consensus
+assumptions about the validator set and the signature scheme, legitimate
+under the fault budget the theorems also take; Agave and the
+lean-Solana-client check the signatures, and nothing here discharges it. -/
 def HonestVotes (h : Checks) (s : Schedule) (bad : Voter → Bool) : Prop :=
   ∀ slot x y a b sigA sigB v, v ∈ ranks s → bad v = false →
     v.key ∈ a → v.key ∈ b →
     h.bls (.notarize slot x s.version) a sigA = true →
     h.bls (.notarize slot y s.version) b sigB = true → x = y
 
-/-- A successful block opening determines its bank, tick and time. -/
+/-- A successful block opening determines its bank, tick and time: the
+footer proof the host checks is binding. It rests on the collision
+resistance of the hashes inside `h.opens`, which the host implements. -/
 def Binding (h : Checks) : Prop :=
   ∀ a b proofA proofB, h.opens a proofA = true → h.opens b proofB = true →
     a.network = b.network → a.version = b.version → a.slot = b.slot →
     a.block = b.block → a = b
 
-theorem unique_target {h : Checks} {s : Schedule} {bad : Voter → Bool}
+theorem unique_target_given_honest {h : Checks} {s : Schedule} {bad : Voter → Bool}
     {c d : Certificate} {f g : Footer} {x y : Target}
     (left : verify h s c f = some x) (right : verify h s d g = some y)
     (atSlot : x.slot = y.slot)
@@ -441,12 +449,14 @@ theorem future_needs_transition {h : Checks} {a : Schedule} {changes : List Sche
     simp only [advance, Bool.and_eq_true, decide_eq_true_eq] at checked
     exact ⟨_, _, rfl, checked.1.1.2.2.2, checked.2⟩
 
-/-- If accepted adjacent transitions are canonical, equal target epochs
-cannot select conflicting schedules rooted at the same checkpoint. -/
+/-- The host's schedule transition is functional: from one schedule, at
+most one successor is admitted. The host's authentication of scheduled
+changes (`h.transition`) discharges it, by replaying the epoch boundary
+against the bank; nothing here does. -/
 def Canonical (h : Checks) : Prop :=
   ∀ a b c, advance h a b = true → advance h a c = true → b = c
 
-theorem Chain.unique {h : Checks} {a b d : Schedule} {xs ys : List Schedule}
+theorem Chain.unique_given_canonical {h : Checks} {a b d : Schedule} {xs ys : List Schedule}
     (canonical : Canonical h) (p : Chain h a xs b) (q : Chain h a ys d)
     (same : xs.length = ys.length) : b = d := by
   induction p generalizing ys d with
@@ -465,7 +475,7 @@ theorem Chain.unique {h : Checks} {a b d : Schedule} {xs ys : List Schedule}
 /-- Composed uniqueness for arbitrarily many epoch updates. There is no
 cross-epoch signer intersection premise. Every transition instead
 requires the independently justified canonical schedule for that epoch. -/
-theorem unique_received {h : Checks} {a : Schedule} {xs ys : List Schedule}
+theorem unique_received_given_honest {h : Checks} {a : Schedule} {xs ys : List Schedule}
     {c d : Certificate} {f g : Footer} {x y : Target}
     (left : receive h a xs c f = some x) (right : receive h a ys d g = some y)
     (atSlot : x.slot = y.slot) (canonical : Canonical h) (binding : Binding h)
@@ -479,9 +489,9 @@ theorem unique_received {h : Checks} {a : Schedule} {xs ys : List Schedule}
   obtain ⟨_, b, path, xok⟩ := receive_exact.mp left
   obtain ⟨_, e, path', yok⟩ := receive_exact.mp right
   obtain ⟨bad, faults, honest⟩ := discipline b path
-  have : b = e := path.unique canonical path' same
+  have : b = e := path.unique_given_canonical canonical path' same
   subst e
-  exact unique_target xok yok atSlot faults honest binding
+  exact unique_target_given_honest xok yok atSlot faults honest binding
 
 
 /-- Decode the single-bit rank bitmap. The bit count is authoritative.

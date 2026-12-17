@@ -104,11 +104,21 @@ theorem overlap {ids : List Nat} {u v : Weights} {good a b : Mask}
 
 end Stake
 
-/-- The vote relation means actual participation of a registered validator
-in a source/target duty. Only a double-target or strictly nested pair of
-qualified links needs a common honest participant. The assumption must
-be justified for the evolving validator sets over the chosen horizon.
-A valid link attests an ancestor; a strict block extension advances slot. -/
+/-- Casper FFG's accountable-safety setting for one lane and trust horizon.
+`link` is a supermajority link between checkpoints and `votes k s t` the
+actual participation of registered validator `k` in it. A valid link
+attests an ancestor; a strict block extension advances slot.
+
+`overlap`, `noDouble` and `noSurround` are the consensus safety
+assumption: any double-target or strictly nested pair of links shares an
+honest validator, and honest validators neither vote twice for one target
+epoch nor surround a vote. This is the assumption under which Ethereum
+finality is safe, and a legitimate one; no receiver can check it. It holds
+when, over the horizon, the validators that equivocate hold less than a
+third of the stake on both sides of every such pair (`Stake.overlap` is the
+counting step). Nothing in this repository instantiates `Consensus`: every
+theorem taking one is safety relative to that assumption, as for any
+Ethereum light client. -/
 structure Consensus where
   base : Checkpoint
   ancestor : Point → Point → Prop
@@ -217,7 +227,13 @@ theorem comparable {x y : Point} (a : Settled c x) (b : Settled c y) :
 /-- One receiver domain. Roster IDs are scoped by this registry. A key can
 occupy several positions, each charged to the period's fault budget.
 Honest sync signers attest valid headers for their own signing duty.
-They need not attest the same root at different duties. -/
+They need not attest the same root at different duties.
+
+`budget` and `honestHeader` are the sync committee assumption: in each
+registered period fewer than 342 of the 512 positions are faulty, and a
+position that is not faulty signs only valid headers for its own duty. It
+is an assumption about the committee's honesty that every Ethereum light
+client makes, discharged by no proof here. -/
 structure Registry (c : Consensus) where
   lane : Nat
   registered : Nat → Nat → Prop
@@ -350,7 +366,7 @@ theorem same_slot {a' : Head} (left : Enrolled r a) (right : Enrolled r a')
   · exact ⟨lane, congrArg Point.beacon eq, congrArg Point.block eq⟩
   · exact False.elim (Nat.not_lt_of_ge (Nat.le_of_eq same.symm) lt)
 
-theorem chains_agree {a' : Head} {other : Authority} (left : Enrolled r a)
+theorem chains_agree_given_checks {a' : Head} {other : Authority} (left : Enrolled r a)
     (right : Enrolled r a') (one : Checks r auth) (two : Checks r other)
     (first : Chain auth a b) (second : Chain other a' d) (same : b.slot = d.slot) :
     b.lane = d.lane ∧ b.beacon = d.beacon ∧ b.block = d.block :=
