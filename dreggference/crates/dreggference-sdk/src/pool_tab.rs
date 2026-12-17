@@ -670,18 +670,15 @@ pub fn ix_zk_verify_crank(
     )
 }
 
-/// Advance verification by as much as one transaction allows; anyone may send it. The verifier
-/// meters itself (`dsig_solana_wire::slab::Crank::Metered`): it keeps running equality, constant
-/// and weight rows and further sub-steps while the transaction's remaining compute covers the
-/// next unit, and leaves the fusible tail (the last tree and the final check) to the crank that
-/// reaches it or to the consumer ([`zk_stage_can_finish`]). Sign it with the full 1.4M compute
-/// limit; every key gets the same instruction, so no per-key schedule exists.
+/// Advance verification by one sub-step at the verifier's default chunks; anyone may send it.
+/// Sign it with the full 1.4M compute limit.
+///
+/// The metered form (`slab::Crank::Metered`) reads `sol_remaining_compute_units`, whose feature
+/// gate (`5TuppMutoyzhUSfuYdhgzD47F92GL1g89KpCZQKqedxP`) is not active on Devnet or mainnet
+/// (read 2026-12-17; a default solana-test-validator has it), so no deployed crank may use it.
+/// Packing waits on a meter that runs on the work the verifier counts.
 pub fn ix_zk_verify_crank_auto(verifier: &Address, vk: &Address, stage: &Address) -> Instruction {
-    zk_ix(
-        verifier,
-        vec![AccountMeta::new_readonly(*vk, false), AccountMeta::new(*stage, false)],
-        vec![ZK_OP_VERIFY_CRANK, u8::MAX, 0, 0, 0, 0],
-    )
+    ix_zk_verify_crank(verifier, vk, stage, 1, None)
 }
 
 /// True when the slab's last polynomial check can run immediately before
