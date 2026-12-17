@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.Census
 import Dreggference.Evm.LowerCost
+import Dreggference.Evm.SegLift
 
 /-!
 # Segment templates: what a cut costs, measured on recorded blocks
@@ -54,6 +55,18 @@ bound: form C has no variable-exponent gadget). Every memory instruction's 32-by
 table entries. Lanes are the value-producing instructions other than `PUSH`, `PC`, `CODESIZE`
 and moves; committed words are each word operation's gadget words and four words for every other
 lane.
+
+**Segment templates, lifted** (`--lift`): every executed basic block is lifted as its template
+(`Seg.segLift` from `Seg.segEntry` at the block's start, the run's stack depth and memory size;
+no execution read) and each distinct template is lowered (`lowerPath` of `specOf`, the path
+circuit; its leaf `Seg.cutLeaf` publishes the handed-out words and the memory writes). Per block:
+executions whose block has a code-only template (it reaches its cut or ends the frame) and those
+that stop before the cut (by instruction and reason), distinct (code, start), distinct
+(code, start, entry memory size), distinct templates, the rows the executions' instances sum to
+(sharing lost at cuts), the receiver's key work (rows, multiplication rows and linear terms of the
+distinct templates) and the share an earlier block already had. Then each named contract's whole
+library: every static block start, lifted at depth 64 and entry memory 128 bytes, lowered; with
+its native derivation time.
 
 **State.** Storage (`SLOAD`, `SSTORE`, `TLOAD`, `TSTORE`), other state reads (`BALANCE`,
 `EXTCODESIZE`, `EXTCODECOPY`, `EXTCODEHASH`, `BLOCKHASH`, `SELFBALANCE`), logs and calls.
@@ -614,9 +627,175 @@ def run (dirs : List String) (heavyAddrs : List String) : IO UInt32 := do
     IO.println s!"form C (C1): {fmt (fc.c1.ands + fc.expCost.ands)} AND rows {andUs / 1e6} s + {fmt (fc.c1.muls + fc.expCost.muls)} mul rows {mulUs / 1e6} s; memory table entries {fmt memE} words {memUs / 1e6} s; committed words {fmt fc.words} {wordUs / 1e6} s at 0.413 us (no stride padding); total {(andUs + mulUs + memUs + wordUs) / 1e6} s. Whole paths as lowered: 3.93M AND 1.26 s + 41,668 mul 0.96 s + 4.00M words (5.87M at stride) 2.42 s. Ratio lifted/form-C AND rows: {3.93e6 / (fc.c1.ands + fc.expCost.ands).toFloat} (C1), {3.93e6 / (fc.c0.ands + fc.expCost.ands).toFloat} (C0); mul rows {41668.0 / (fc.c1.muls + fc.expCost.muls).toFloat}"
   return 0
 
+/-! ## Segment templates, lifted and lowered -/
+
+open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabDsl
+
+/-- A lowered template's size. -/
+structure TStat where
+  ands : Nat := 0
+  muls : Nat := 0
+  terms : Nat := 0
+  words : Nat := 0
+deriving Inhabited
+
+def TStat.add (a b : TStat) : TStat := ⟨a.ands + b.ands, a.muls + b.muls, a.terms + b.terms, a.words + b.words⟩
+
+/-- The path circuit of a branch-free template tree. -/
+def lowerTmpl (t : Sym.Tree) : TStat :=
+  match t.walk [] with
+  | some (cs, t') =>
+    let P := Sym.specOf cs t'
+    let cc := ((Sym.lowerPath P).run SlabSt.empty).2.toCircuit
+    ⟨cc.andRows.length, cc.mulRows.length,
+      cc.andRows.foldl (fun a r => a + r.a.terms.length + r.b.terms.length + r.c.terms.length) 0, cc.numWords⟩
+  | none => {}
+
+/-- A segment template: its tree, or why the block has none. -/
+inductive Tmpl where
+  | tree (key : UInt64) (t : Sym.Tree)
+  | stop (why : String)
+
+def tmplOf (cfg : Sym.Cfg) (c : Sym.Code) (start depth msize : Nat) : Tmpl :=
+  match Seg.segLift cfg c.getOp c.jumpOk start depth msize with
+  | .ok t => .tree (treeKey false 7 t) t
+  | .error st =>
+    if st.why == .fuel then
+      let t := st.pre (Seg.cutLeaf st.state depth msize)
+      .tree (treeKey false 7 t) t
+    else .stop (stopKey st)
+
+structure LiftBook where
+  execs : Nat := 0
+  instrs : Nat := 0
+  covered : Nat := 0
+  coveredInstrs : Nat := 0
+  stops : Std.HashMap String Nat := {}
+  starts : Std.HashSet (Nat × Nat) := {}
+  shapes : Std.HashSet (Nat × Nat × Nat) := {}
+  /-- Distinct templates of this block with their size. -/
+  tmpls : Std.HashMap UInt64 TStat := {}
+  /-- Per (code, start, msize, depth) the template key, or none. -/
+  lifted : Std.HashMap (Nat × Nat × Nat × Nat) (Option UInt64) := {}
+  /-- Rows of the executions' instances. -/
+  inst : TStat := {}
+  /-- (code, start, msize) with more than one template over depths. -/
+  depthSplit : Nat := 0
+deriving Inhabited
+
+/-- Lift and lower every executed basic block of a frame. -/
+def liftFrame (feats : List Sym.Feature) (tables : Std.HashMap Nat Sym.Code) (lb : LiftBook) (h : Nat)
+    (fr : FrameRec) : LiftBook × Std.HashMap Nat Sym.Code := Id.run do
+  let code := fr.ctx.code
+  let (c, tables) := match tables[h]? with
+    | some c => (c, tables)
+    | none => let c := table code; (c, tables.insert h c)
+  let cfg : Sym.Cfg := { features := feats, code := some c }
+  let mut lb := lb
+  let mut prevJump := true
+  let mut i := 0
+  let runs := fr.runs
+  let opAt (j : Nat) : Option Jaune.Op := (runs[j]?).bind (·.getOp)
+  while i < runs.size do
+    -- the executed basic block from instruction i
+    let some r := runs[i]? | break
+    let start := r.pc
+    let mut j := i + 1
+    let mut pj := match r.getOp with | some (.jump .jump) | some (.jump .jumpi) => true | _ => false
+    while j < runs.size && !pj && !(match opAt j with | some (.jump .jumpdest) => true | _ => false) do
+      pj := match opAt j with | some (.jump .jump) | some (.jump .jumpi) => true | _ => false
+      j := j + 1
+    let n := j - i
+    let d := r.state.machine.stack.length
+    let m := r.state.machine.memory.size
+    lb := { lb with execs := lb.execs + 1, instrs := lb.instrs + n, starts := lb.starts.insert (h, start),
+                    shapes := lb.shapes.insert (h, start, m) }
+    let k := (h, start, m, d)
+    let key ← match lb.lifted[k]? with
+      | some key => pure key
+      | none =>
+        match tmplOf cfg c start d m with
+        | .tree key t =>
+          if !lb.tmpls.contains key then lb := { lb with tmpls := lb.tmpls.insert key (lowerTmpl t) }
+          lb := { lb with lifted := lb.lifted.insert k (some key) }
+          pure (some key)
+        | .stop why =>
+          lb := { lb with lifted := lb.lifted.insert k none, stops := lb.stops.insert why (lb.stops.getD why 0 + 1) }
+          pure none
+    if let some key := key then
+      lb := { lb with covered := lb.covered + 1, coveredInstrs := lb.coveredInstrs + n,
+                      inst := lb.inst.add ((lb.tmpls[key]?).getD {}) }
+    i := j
+    prevJump := pj
+  return (lb, tables)
+
+def walkLift (dir : System.FilePath) : IO (Nat × LiftBook) := do
+  let r ← load dir
+  let state ← liftE "pre-state" (preState r)
+  let feats := features r.fork
+  let ref ← IO.mkRef (({} : LiftBook), ({} : Std.HashMap Nat Sym.Code))
+  let _ ← replay r state (fun _ ev => modify (·.note ev)) (fun _ => ({} : Acc))
+    fun (_ : TxRun) (acc : Acc) => do
+      for fr in acc.frames do
+        if !fr.ranCode || fr.ctx.code.size == 0 then continue
+        let (lb, tables) ← ref.get
+        ref.set (liftFrame feats tables lb (keccakNat fr.ctx.code) fr)
+  return (r.number, (← ref.get).1)
+
+/-- A whole contract's library: every static block, lifted at depth 64 and entry memory 128
+bytes, lowered. Blocks counted, templates, stops, rows, terms, nanoseconds. -/
+def library (feats : List Sym.Feature) (code : ByteArray) : Nat × Nat × Nat × TStat × Std.HashMap String Nat :=
+  let c := table code
+  let cfg : Sym.Cfg := { features := feats, code := some c }
+  let starts := Seg.blockStarts c.getOp code.size
+  starts.foldl (fun (nb, nt, instrs, st, stops) start =>
+    let n := Seg.blockLen c.getOp start
+    match tmplOf cfg c start 64 128 with
+    | .tree _ t => (nb + 1, nt + 1, instrs + n, st.add (lowerTmpl t), stops)
+    | .stop why => (nb + 1, nt, instrs, st, stops.insert why (stops.getD why 0 + 1))) (0, 0, 0, {}, {})
+
+def runLift (contracts : System.FilePath) (dirs : List String) : IO UInt32 := do
+  let mut prev : Array (Std.HashMap UInt64 TStat) := #[]
+  let mut feats : List Sym.Feature := []
+  for d in dirs do
+    let t0 ← IO.monoMsNow
+    let (num, lb) ← walkLift d
+    let r ← load d
+    feats := features r.fork
+    let tot := lb.tmpls.fold (fun a _ v => a.add v) ({} : TStat)
+    let seen := lb.tmpls.fold (fun (a : Nat × TStat) k v => if prev.any (·.contains k) then (a.1 + 1, a.2.add v) else a) (0, {})
+    let byStart : Std.HashMap (Nat × Nat) Nat := lb.lifted.fold (fun m (h, st, _, _) v =>
+      match v with | some _ => m.insert (h, st) (m.getD (h, st) 0 + 1) | none => m) {}
+    let multi := byStart.fold (fun a _ v => if v > 1 then a + 1 else a) 0
+    IO.println s!"\n=== block {num}: basic-block templates lifted (Seg.segLift) and lowered, {(← IO.monoMsNow) - t0} ms ==="
+    IO.println s!"executions {fmt lb.execs} ({fmt lb.instrs} instructions); with a code-only template {fmt lb.covered} ({fmt lb.coveredInstrs} instructions, {pct lb.coveredInstrs lb.instrs})"
+    IO.println s!"distinct (code, start) {fmt lb.starts.size}; (code, start, entry msize) {fmt lb.shapes.size}; (code, start, msize, depth) lifted {fmt lb.lifted.size}; (code, start) lifted at more than one (msize, depth) {fmt multi}"
+    IO.println s!"distinct templates {fmt lb.tmpls.size}: {fmt tot.ands} AND rows, {fmt tot.muls} mul rows, {fmt tot.terms} terms, {fmt tot.words} words (the receiver's key work); seen in an earlier block {fmt seen.1} templates, {fmt seen.2.terms} terms"
+    IO.println s!"instances (each covered execution its template's circuit, sharing lost at cuts): {fmt lb.inst.ands} AND rows, {fmt lb.inst.muls} mul rows, {fmt lb.inst.words} words"
+    IO.println "stops before the cut (instruction: reason | lifts of (code, start, msize, depth)):"
+    for (k, v) in (lb.stops.toArray.qsort fun a b => a.2 > b.2).extract 0 12 do
+      IO.println s!"   {k}\t{fmt v}"
+    (← IO.getStdout).flush
+    prev := prev.push lb.tmpls
+  IO.println "\n=== contract libraries: every static block lifted at depth 64, entry memory 128 bytes (native, one thread) ==="
+  IO.println "name | bytes | blocks | templates | instructions templated | AND rows | mul rows | terms | words | ms | stops"
+  let mut files := (← System.FilePath.readDir contracts).map (·.path)
+  files := (files.filter (·.extension == some "json")).qsort (·.toString < ·.toString)
+  for p in files do
+    let n ← readNamed p
+    let t0 ← IO.monoNanosNow
+    let (nb, nt, ni, st, stops) := library feats n.code
+    let t1 ← IO.monoNanosNow
+    let stopText := (stops.toList.map fun (k, v) => s!"{k} x{v}").take 3
+    IO.println s!"{n.name}\t{fmt n.code.size}\t{nb}\t{nt}\t{fmt ni}\t{fmt st.ands}\t{fmt st.muls}\t{fmt st.terms}\t{fmt st.words}\t{(t1 - t0) / 1000000}\t{stopText}"
+    (← IO.getStdout).flush
+  return 0
+
 end Dreggference.Evm.SegCost
 
 def main (args : List String) : IO UInt32 := do
+  if let "--lift" :: contracts :: dirs := args then
+    return ← Dreggference.Evm.SegCost.runLift contracts dirs
   let (heavy, dirs) := args.partition (·.startsWith "0x")
   if dirs.isEmpty then
     IO.eprintln "usage: evm-seg-cost <recording dir>... [0x<address prefix>...]"
