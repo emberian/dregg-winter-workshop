@@ -825,6 +825,48 @@ decreasing_by exact sub_succ_lt h
   linkR H < 32 && linkL H < 32 && linkP H < 32 && lt28 (rd H 7) && lt28 (rd H 9) && lt28 (rd H 11) &&
   lt28 (maxSlot H) && maxLane H < 32
 
+/-! ## The envelope the line degree is proved in -/
+
+/-- Word region `g`'s segment has `6 + wordVars + laneVars` variables, and so has every cross
+    operand's (`KeyWeight.Key.Fits.wordSeg`, `wordCross`). -/
+@[inline] def wSegOk (H : Type) [Ops H] (g : UInt64) : Bool :=
+  segVars H (rd H g) == 6 + rd H (g + 2) + rd H (g + 1) &&
+  all (rd H (g + 4)) fun i =>
+    let r := rd H (g + 5) + 18 * i
+    rd H (r + 11) == 0 || segVars H (rd H (r + 12)) == 6 + rd H (r + 14) + rd H (r + 15)
+
+/-- Extension region `g`'s segment has `9 + slotVars + laneVars` variables, at most the
+    table's (`Key.Fits.extSeg`, `extWidth`). -/
+@[inline] def eSegOk (H : Type) [Ops H] (g : UInt64) : Bool :=
+  segVars H (rd H g) == 9 + rd H (g + 2) + rd H (g + 1) && segVars H (rd H g) ≤ rd H 0
+
+/-- The FFT's codeword segment has `9 + dFinal + batchVars` variables and the coefficient
+    segment at least `9 + finalVars + batchVars`, both at most the table's (`Key.Fits.cw`,
+    `cw_le`, `coeffs`, `coeffs_le`). -/
+@[inline] def fftSegOk (H : Type) [Ops H] : Bool :=
+  segVars H (rd H 20) == 9 + dFinal H + batchVars H && segVars H (rd H 20) ≤ rd H 0 &&
+    9 + finalVars H + batchVars H ≤ segVars H (rd H 21) && segVars H (rd H 21) ≤ rd H 0
+
+/-- Zero when the key is inside the envelope a cycle registration's line degree is proved in
+    with a transcript ladder of `zw` coordinates, else the first condition it fails:
+    1 a table of other than 27 or 28 variables, 2 more than 128 regions, 3 an outer point of
+    more than 31 variables, 4 link dimensions above 43 in all, 5 a ladder outside 16 to 18 or
+    a transcript wider than it, 6 a squeeze wider than 16, 7 an FFT other than 10 final and 13
+    folded variables, 8 a word region's segments, 9 an extension region's segment, 10 the
+    FFT's segments. `PanZk.Zkvm.KeyWeightCFits.fits_sound` makes zero `Key.Fits`. -/
+@[never_extract] def refusal (H : Type) [Ops H] (zw : UInt64) : UInt64 :=
+  if !(rd H 0 == 27 || rd H 0 == 28) then 1
+  else if rd H 3 + rd H 5 > 128 then 2
+  else if maxOuter H > 31 then 3
+  else if linkR H + linkL H + linkP H > 43 then 4
+  else if zw < 16 || zw > 18 || trLiftWidth H > zw then 5
+  else if sqLiftWidth H > 16 then 6
+  else if finalVars H != 10 || dFinal H != 13 then 7
+  else if !(all (rd H 3) fun m => wSegOk H (rd H 4 + 6 * m)) then 8
+  else if !(all (rd H 5) fun m => eSegOk H (rd H 6 + 10 * m)) then 9
+  else if !fftSegOk H then 10
+  else 0
+
 /-! ## One key -/
 
 /-- `KeyWeight.Key.correction` at `Key.point` of the query coordinates
@@ -912,6 +954,10 @@ end ops
 
 /-- One when the key meets `small`, else zero. -/
 @[export sp_small] def spSmall (cx : UInt64) : UInt64 := if small (Hd cx) then 1 else 0
+
+/-- Zero when the key is inside the envelope the line degree is proved in, else why not
+    (`refusal`). -/
+@[export sp_refusal] def spRefusal (cx zw : UInt64) : UInt64 := refusal (Hd cx) zw
 
 /-- The weight at the point whose query coordinates are `0 .. nq`, with a transcript ladder of
     `zw` coordinates. -/
