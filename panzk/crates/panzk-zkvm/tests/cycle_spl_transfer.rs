@@ -21,9 +21,7 @@
 //! DSIG_THREADS=4 RAYON_NUM_THREADS=4 cargo test --locked -p panzk-zkvm --test cycle_spl_transfer -- --nocapture
 //! ```
 use dsig_sheetpan::StepError;
-use dsig_sheetpan::transition::join::prefix::Start;
-use dsig_sheetpan::transition::join::{Graph, Node, Source};
-use dsig_sheetpan::transition::{Lane, State, Transition};
+use dsig_sheetpan::transition::join::prefix::Cycle;
 use panzk_zkvm::word_ivc::cycle::StepProgram;
 use std::time::Instant;
 
@@ -31,9 +29,6 @@ const WPRG: &[u8] = include_bytes!("../../../../solana-lift/artifacts/spl_token_
 const LATTICE_WPRG: &[u8] =
     include_bytes!("../../../../solana-lift/artifacts/spl_token_transfer_lattice.wprg");
 const CHAIN: &[u8] = include_bytes!("../../../../solana-lift/artifacts/spl_token_transfer.chain");
-const MIX: &[u8] =
-    include_bytes!("../../../../dsig-v2/crates/dsig-sheetpan/descriptors/transition_mixer.wprg");
-const INITIAL: State = [1, 17, 23, 41];
 const STATE: usize = 62;
 const PUBLIC: usize = 6;
 // Data word 8 of each image is the token balance.
@@ -57,52 +52,6 @@ fn chain() -> (Vec<u64>, Vec<([u64; PUBLIC], Vec<u64>)>) {
         .map(|s| (s[..PUBLIC].try_into().unwrap(), s[PUBLIC..].to_vec()))
         .collect();
     (words[..STATE].to_vec(), steps)
-}
-
-fn seal(relation: &Transition, from: State, messages: [u64; 3], seed: u8) -> (State, Vec<u8>) {
-    let mut s = from;
-    let lanes: Vec<Lane> = messages
-        .iter()
-        .map(|&m| {
-            let next = [s[1], s[2], s[3], s[0] ^ m ^ (s[1] & s[2])];
-            let mut lane = [0; 64];
-            lane[..4].copy_from_slice(&s);
-            lane[4..8].copy_from_slice(&next);
-            lane[8] = m;
-            s = next;
-            lane
-        })
-        .collect();
-    (s, relation.append(from, None, &lanes, [seed; 32]).unwrap())
-}
-
-/// A cycle's Base key verifies some anchored statement. This one is an
-/// unrelated pair of mixer receipts, as in `cycle_tab`.
-fn anchor(relation: &Transition) -> (Graph<'_>, State, State, Vec<u8>) {
-    let (mid, first) = seal(relation, INITIAL, [1, 2, 3], 1);
-    let (tip, second) = seal(relation, mid, [4, 5, 6], 2);
-    let nodes = [
-        Node::Seal {
-            from: Source::Literal(INITIAL),
-            steps: 3,
-        },
-        Node::Seal {
-            from: Source::Node(0),
-            steps: 3,
-        },
-    ];
-    let graph = Graph::new(relation, &nodes)
-        .unwrap()
-        .bridge()
-        .unwrap();
-    let (_, bridge) = graph.prove(&[&first, &second], [31; 32]).unwrap();
-    let folded = graph.fold_join(tip, &bridge, [43; 32]).unwrap();
-    let projected = graph
-        .register_projected()
-        .unwrap()
-        .prove(tip, &folded, [79; 32])
-        .unwrap();
-    (graph, mid, tip, projected)
 }
 
 #[test]
@@ -152,15 +101,11 @@ fn step_program_matches_the_reference_runs() {
 #[test]
 fn spl_transfer_cycle() {
     let started = Instant::now();
-    let relation = Transition::from_lean_wprg(MIX, 3).unwrap();
-    let (graph, mid, tip, projected) = anchor(&relation);
-    let anchored = started.elapsed();
     let (start, steps) = chain();
 
     let step = StepProgram::from_lean_wprg(WPRG).unwrap();
     let t = Instant::now();
-    let cycle = graph
-        .register_cycle(step.program().clone(), Start::Constant(start.clone()))
+    let cycle = Cycle::register(step.program().clone(), start.clone())
         .unwrap();
     eprintln!(
         "transfer program {:?}; registered in {:?}; step key dimensions={:?}",
@@ -168,7 +113,7 @@ fn spl_transfer_cycle() {
         t.elapsed(),
         cycle.dimensions()
     );
-    let mut receipts = vec![cycle.begin(tip, &projected, [50; 32]).unwrap()];
+    let mut receipts = vec![cycle.leaf([50; 32]).unwrap()];
     let mut expected = vec![(start.clone(), [0u64; 4])];
     let mut state = start.clone();
     let mut digest = [0u64; 4];
@@ -198,16 +143,11 @@ fn spl_transfer_cycle() {
     ));
     drop(cycle);
 
-    let receiver = graph
-        .register_cycle(
-            StepProgram::from_lean_wprg(WPRG).unwrap().program().clone(),
-            Start::Constant(start.clone()),
-        )
+    let receiver = Cycle::register(StepProgram::from_lean_wprg(WPRG).unwrap().program().clone(), start.clone())
         .unwrap();
     let t = Instant::now();
     for n in (0..receipts.len()).rev() {
         let accepted = receiver.verify(count(n as u64), &receipts[n]).unwrap();
-        assert_eq!(accepted.outputs, [mid, tip]);
         assert_eq!((&accepted.state, accepted.digest), (&expected[n].0, expected[n].1));
         if n > 0 {
             assert_eq!(accepted.public, steps[n - 1].0);
@@ -220,11 +160,7 @@ fn spl_transfer_cycle() {
     assert!(receiver.verify(count(8), &changed).is_err());
     let mut other = start.clone();
     other[SOURCE] += 1;
-    let elsewhere = graph
-        .register_cycle(
-            StepProgram::from_lean_wprg(WPRG).unwrap().program().clone(),
-            Start::Constant(other),
-        )
+    let elsewhere = Cycle::register(StepProgram::from_lean_wprg(WPRG).unwrap().program().clone(), other)
         .unwrap();
     assert!(elsewhere.verify(count(8), &receipts[8]).is_err());
     drop(elsewhere);
@@ -232,15 +168,14 @@ fn spl_transfer_cycle() {
 
     // The whole chain as one step: eight applications of the same rows.
     let eight = StepProgram::from_lean_wprg(WPRG).unwrap().repeated(steps.len()).unwrap();
-    let batch = graph
-        .register_cycle(eight.program().clone(), Start::Constant(start.clone()))
+    let batch = Cycle::register(eight.program().clone(), start.clone())
         .unwrap();
     let mut given = start.clone();
     for (public, _) in &steps {
         given.extend(public);
     }
     let witness = eight.witness(&given).unwrap();
-    let base = batch.begin(tip, &projected, [60; 32]).unwrap();
+    let base = batch.leaf([60; 32]).unwrap();
     let t = Instant::now();
     let receipt = batch.advance(count(0), &base, &witness, [61; 32]).unwrap();
     let batched = t.elapsed();
@@ -255,7 +190,7 @@ fn spl_transfer_cycle() {
     assert_eq!(accepted.digest, expected[8].1);
 
     eprintln!(
-        "anchor {anchored:?}; per transfer step {:?} to {:?}; mean verification {verified:?}; receipts {:?}; eight transfers in one step {batched:?}, verified in {batch_verified:?}, {} bytes; total {:?}",
+        "per transfer step {:?} to {:?}; mean verification {verified:?}; receipts {:?}; eight transfers in one step {batched:?}, verified in {batch_verified:?}, {} bytes; total {:?}",
         proving.iter().min().unwrap(),
         proving.iter().max().unwrap(),
         receipts.iter().map(Vec::len).collect::<Vec<_>>(),
@@ -328,15 +263,12 @@ fn spl_transfer_lattice_cycle() {
         state = next;
     }
 
-    let relation = Transition::from_lean_wprg(MIX, 3).unwrap();
-    let (graph, _, tip, projected) = anchor(&relation);
     let start_state: Vec<u64> = start.iter().copied().chain(std::iter::repeat_n(0, 1024)).collect();
     let t = Instant::now();
-    let cycle = graph
-        .register_cycle(p.clone(), Start::Constant(start_state.clone()))
+    let cycle = Cycle::register(p.clone(), start_state.clone())
         .unwrap();
     eprintln!("registered in {:?}; dimensions={:?}", t.elapsed(), cycle.dimensions());
-    let mut receipts = vec![cycle.begin(tip, &projected, [70; 32]).unwrap()];
+    let mut receipts = vec![cycle.leaf([70; 32]).unwrap()];
     for (n, w) in witnesses.iter().enumerate() {
         let t = Instant::now();
         let receipt = cycle
@@ -346,11 +278,7 @@ fn spl_transfer_lattice_cycle() {
         receipts.push(receipt);
     }
     drop(cycle);
-    let receiver = graph
-        .register_cycle(
-            StepProgram::from_lean_wprg(LATTICE_WPRG).unwrap().program().clone(),
-            Start::Constant(start_state),
-        )
+    let receiver = Cycle::register(StepProgram::from_lean_wprg(LATTICE_WPRG).unwrap().program().clone(), start_state)
         .unwrap();
     let t = Instant::now();
     let accepted = receiver.verify(count(2), &receipts[2]).unwrap();
@@ -372,13 +300,10 @@ fn spl_transfer_capacity() {
     let copies: usize = std::env::var("SPL_COPIES")
         .ok()
         .map_or(2048, |v| v.parse().unwrap());
-    let relation = Transition::from_lean_wprg(MIX, 3).unwrap();
-    let (graph, _, tip, projected) = anchor(&relation);
     let (start, steps) = chain();
     let t = Instant::now();
     let step = StepProgram::from_lean_wprg(WPRG).unwrap().repeated(copies).unwrap();
-    let cycle = graph
-        .register_cycle(step.program().clone(), Start::Constant(start.clone()))
+    let cycle = Cycle::register(step.program().clone(), start.clone())
         .unwrap();
     eprintln!(
         "copies={copies} program {:?}; registered in {:?}; dimensions={:?}",
@@ -386,7 +311,7 @@ fn spl_transfer_capacity() {
         t.elapsed(),
         cycle.dimensions()
     );
-    let base = cycle.begin(tip, &projected, [50; 32]).unwrap();
+    let base = cycle.leaf([50; 32]).unwrap();
     let mut given = start.clone();
     let authority = &steps[0].0[1..];
     for _ in 0..copies {
