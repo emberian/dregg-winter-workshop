@@ -1,16 +1,17 @@
-//! Buy encrypted Bonsai tokens from the pinned Solana Devnet worker, on the
-//! buyer's own machine.
+//! Buy encrypted Bonsai tokens from a worker the Solana Devnet registry lists,
+//! on the buyer's own machine.
 //!
 //! This is the network side of a purchase. `confidential_buyer` keeps the
 //! prompt, sketches and private recurrent state and emits one DTIK voucher
 //! per group of verified projections; `inference-tab` holds the Devnet
 //! wallet, funds one lease at a time and produces the signed grant and the
-//! 224-byte buyer prefix. This program checks the live worker offer against
-//! the service pins compiled in from the web client, relays the encrypted
-//! compute stream over a local loopback socket that only the buyer child can
-//! open (it must present a fresh 32-byte secret first), and releases each
-//! voucher to the worker's control channel only after the buyer saved and
-//! checked the result it pays for.
+//! 224-byte buyer prefix. This program accepts the live worker's signed offer
+//! (`DRGOFFR1`) only through the Devnet registry and only on the service terms
+//! compiled in from the web client, relays the encrypted compute stream over a
+//! local loopback socket that only the buyer child can open (it must present a
+//! fresh 32-byte secret first), and releases each voucher to the worker's
+//! control channel only after the buyer saved and checked the result it pays
+//! for.
 use futures_util::{SinkExt, StreamExt};
 use rand_core::{OsRng, RngCore};
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
@@ -32,6 +33,9 @@ use tokio::{
     process::{ChildStdin, ChildStdout},
     time::timeout,
 };
+use dreggference_node::chain::RpcChainClient;
+use dreggference_node::service_offer::{OfferRefusal, Registry};
+use dreggference_wire::service_offer::SignedServiceOffer;
 use tokio_tungstenite::{
     client_async_with_config,
     tungstenite::{client::IntoClientRequest, protocol::WebSocketConfig, Message},
@@ -39,9 +43,14 @@ use tokio_tungstenite::{
 };
 
 const HOST: &str = "fi-demo.dregg.pro";
-/// The same trusted pins the browser buyer uses. Identity, price and
-/// endpoint never come from an offer alone.
+/// The terms this buyer pays on (network, pool, asset, model and price), the same file the
+/// browser buyer installs. No operator is pinned: its keys, payee and endpoint come from its
+/// signed offer, which the registry confirms.
 const PINS: &str = include_str!("../../../../web/src/flows/service-pins.json");
+/// The deployment the site is built for: the registry program and cluster an offer must be
+/// enrolled in, the RPC the registry is read from, the Pool5 pool id and the serving root
+/// (`authority.serve_root`, which the owner writes when the market grant key exists).
+const DESCRIPTION: &str = include_str!("../../../../web/ops/network/devnet.json");
 const OFFER_LIMIT: usize = 16384;
 /// Room for WebSocket ping and close frames; a tick reply is one byte.
 const CONTROL_LIMIT: usize = 125;
@@ -124,67 +133,61 @@ fn pins() -> Map<String, Value> {
     unique(PINS.as_bytes(), "service pins").expect("compiled service pins")
 }
 
-/// Accept an offer only if every pinned field matches exactly (same JSON
-/// type and value), the worker reports ready, and the offer is fresh.
-fn check_offer(raw: &[u8], owner: Option<&str>, now: i64) -> Result<Map<String, Value>, Refusal> {
+fn description() -> Value {
+    serde_json::from_str(DESCRIPTION).expect("compiled network description")
+}
+
+/// The registry's verdict on a raw worker report at a UNIX time: the verified offer
+/// ([`Registry::accept_report`] in a live purchase), or why it is refused.
+type Accept<'a> = &'a dyn Fn(&[u8], u64) -> Result<SignedServiceOffer, OfferRefusal>;
+
+/// Accept a worker report only if the registry confirms its signed offer (`accept`), the offer
+/// is signed on the pinned service's terms, report and offer are fresh, and the payee is the
+/// pinned one when there is a pin. Returns the accepted offer's fields
+/// (`SignedServiceOffer::describe_json`): the operator, its session endpoint, payee and
+/// receipt keys.
+fn check_offer(raw: &[u8], owner: Option<&str>, now: i64, accept: Accept<'_>) -> Result<Map<String, Value>, Refusal> {
     let refuse = |m: &str| Err(Refusal::Refused(m.into()));
     if raw.len() > OFFER_LIMIT {
         return refuse("Oversized worker offer");
     }
-    let offer = unique(raw, "worker offer")?;
-    if offer.get("available") != Some(&Value::Bool(true)) {
+    let report = unique(raw, "worker offer")?;
+    if report.get("available") != Some(&Value::Bool(true)) {
         return Err(Refusal::Unavailable);
     }
-    if offer.get("status") != Some(&json!("ready")) {
+    if report.get("status") != Some(&json!("ready")) {
         return refuse("Worker not ready");
     }
     let terms = pins();
-    let required = [
-        "version",
-        "network",
-        "pool",
-        "endpoint",
-        "asset",
-        "model",
-        "model_sha256",
-        "worker_owner",
-        "worker_ed448_pk",
-        "worker_mldsa44_hash",
-        "unit_price",
-        "max_ticks",
-        "ticks_per_token",
-    ];
-    if !required.iter().all(|k| terms.contains_key(*k)) {
-        return refuse("Incomplete buyer service pins");
-    }
-    if terms["endpoint"] != json!(format!("wss://{HOST}/bonsai"))
-        || terms["unit_price"] != json!("1")
-        || terms["max_ticks"] != json!(16)
-        || terms["ticks_per_token"] != json!(TICKS_PER_TOKEN)
-    {
+    if terms["unit_price"] != json!("1") || terms["max_ticks"] != json!(16) || terms["ticks_per_token"] != json!(TICKS_PER_TOKEN) {
         return refuse("Unexpected buyer service pins");
     }
-    for (field, value) in &terms {
+    let signed = accept(raw, u64::try_from(now).unwrap_or(0)).map_err(|e| match e {
+        OfferRefusal::Unavailable => Refusal::Unavailable,
+        OfferRefusal::Refused(m) => Refusal::Refused(m),
+    })?;
+    let offer = unique(signed.describe_json().as_bytes(), "accepted offer")?;
+    let pool = description()["solana"]["pool_id"].clone();
+    let want = [
+        ("settlement", &json!("solana-pool5")),
+        ("pool", &pool),
+        ("asset", &terms["asset"]),
+        ("model_sha256", &terms["model_sha256"]),
+        ("unit_price", &terms["unit_price"]),
+        ("max_ticks", &terms["max_ticks"]),
+        ("ticks_per_token", &terms["ticks_per_token"]),
+    ];
+    for (field, value) in want {
         if offer.get(field) != Some(value) {
-            return refuse(&format!("Unexpected offer field {field}"));
+            return refuse(&format!("Offer {field} differs from the pinned service"));
         }
     }
-    match (
-        offer.get("checked_unix_s").and_then(Value::as_i64),
-        offer.get("observed_unix_s").and_then(Value::as_i64),
-    ) {
+    match (i64::try_from(signed.offer.issued_unix_s).ok(), report.get("observed_unix_s").and_then(Value::as_i64)) {
         (Some(stamp), Some(observed)) if stamp <= observed && observed <= now && now - stamp < 60 => {}
         _ => return refuse("Offer is stale or clock is incorrect"),
     }
-    for (field, size) in [("worker_owner", 64), ("worker_ed448_pk", 114), ("worker_mldsa44_hash", 64)] {
-        let ok = offer.get(field).and_then(Value::as_str).is_some_and(|s| {
-            s.len() == size
-                && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                && s.bytes().any(|b| b != b'0')
-        });
-        if !ok {
-            return refuse(&format!("Invalid offer field {field}"));
-        }
+    if !offer["endpoint"].as_str().is_some_and(|e| e.starts_with("wss://")) {
+        return refuse("Offer names no session endpoint");
     }
     if owner.is_some_and(|o| offer["worker_owner"] != json!(o)) {
         return refuse("Worker owner pin mismatch");
@@ -196,12 +199,13 @@ fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
-fn fetch_offer(path: Option<&Path>, owner: Option<&str>) -> Result<Map<String, Value>, Refusal> {
+fn fetch_offer(path: Option<&Path>, owner: Option<&str>, accept: Accept<'_>) -> Result<Map<String, Value>, Refusal> {
     let mut raw = Vec::new();
     let read = match path {
         Some(p) => fs::File::open(p).and_then(|f| f.take(OFFER_LIMIT as u64 + 1).read_to_end(&mut raw)),
         None => {
-            // No redirects: the offer must come from the pinned host itself.
+            // No redirects: the report comes from the service host itself; its offer is checked
+            // against the registry whoever relays it.
             let agent = ureq::AgentBuilder::new()
                 .redirects(0)
                 .timeout(Duration::from_secs(15))
@@ -219,7 +223,7 @@ fn fetch_offer(path: Option<&Path>, owner: Option<&str>) -> Result<Map<String, V
         }
     };
     read.map_err(|_| Refusal::Refused("Could not read the worker offer".into()))?;
-    check_offer(&raw, owner, now())
+    check_offer(&raw, owner, now(), accept)
 }
 
 trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -534,7 +538,7 @@ impl Order<'_> {
                 Err(e) => return Err(e.into()),
             }
         };
-        for field in ["endpoint", "worker_owner", "worker_ed448_pk", "worker_mldsa44_hash"] {
+        for field in ["operator", "endpoint", "worker_owner", "worker_ed448_pk", "worker_mldsa44_hash"] {
             require(offer.get(field) == self.first.get(field), "Worker changed between leases")?;
         }
         let path = self.directory.join(format!("lease-{}", offset / 4 + 1));
@@ -625,6 +629,30 @@ fn run(args: &Args, host: &mut dyn Host) -> Result<()> {
 struct Live {
     buyer: OsString,
     tab: OsString,
+    /// The deployment's registry and a client for the RPC it is read from, opened on the first
+    /// offer.
+    registry: Option<(Registry, RpcChainClient)>,
+}
+
+impl Live {
+    /// The registry of the deployment this buyer is built for, read over the description's RPC,
+    /// which must serve the description's cluster.
+    fn registry(&mut self) -> Result<&(Registry, RpcChainClient), Refusal> {
+        if self.registry.is_none() {
+            let refuse = |m: String| Refusal::Refused(m);
+            let d = description();
+            let registry = Registry::from_description(&d)
+                .map_err(|e| refuse(format!("This buyer's network description names no usable registry: {e}")))?;
+            let rpc = d["solana"]["rpc"].as_str().ok_or_else(|| refuse("The network description names no RPC".into()))?;
+            let mut chain = RpcChainClient::new(rpc).map_err(|e| refuse(format!("Registry RPC: {e}")))?;
+            let genesis = chain.verify_not_mainnet().map_err(|e| refuse(format!("Registry RPC: {e}")))?;
+            if d["solana"]["genesis"].as_str() != Some(genesis.as_str()) {
+                return Err(refuse("The registry RPC serves another cluster".into()));
+            }
+            self.registry = Some((registry, chain));
+        }
+        Ok(self.registry.as_ref().expect("opened above"))
+    }
 }
 
 impl Host for Live {
@@ -647,7 +675,8 @@ impl Host for Live {
     }
 
     fn offer(&mut self, path: Option<&Path>, owner: Option<&str>) -> Result<Map<String, Value>, Refusal> {
-        fetch_offer(path, owner)
+        let (registry, chain) = self.registry()?;
+        fetch_offer(path, owner, &|raw, now| registry.accept_report(chain, raw, now))
     }
 
     fn purchase(&mut self, order: &mut Order<'_>) -> Result<()> {
@@ -770,6 +799,7 @@ fn main() -> ExitCode {
     let mut host = Live {
         buyer: env::var_os("CONFIDENTIAL_BUYER").unwrap_or_else(|| "confidential_buyer".into()),
         tab: env::var_os("INFERENCE_TAB").unwrap_or_else(|| "inference-tab".into()),
+        registry: None,
     };
     match run(&args, &mut host) {
         Ok(()) => ExitCode::SUCCESS,
