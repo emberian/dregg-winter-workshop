@@ -89,9 +89,9 @@ The view is three maps from tables to observations, each taking sums to sums (`A
   pad factor is not zero at them (interpolation on the block, from `PadsInterpolation`).
   `Dsig.Crypto.CosetPads.coset_pads_reach` proves the factor is not zero on the coset, and
   `code_step_pads_reach` (`gf64_code_step_pads_reach` over `GF(2^64)`) carries H1 to the domain
-  `Subspaces::on_coset` reaches after `f` steps, with no hypothesis beyond the shape. That the
-  code's row of the first stage, read at an opened fiber, is `blockFib`'s read stays a
-  hypothesis.
+  `Subspaces::on_coset` reaches after `f` steps, with no hypothesis beyond the shape.
+  `Dsig.Crypto.OpeningShipped` ties `blockFib` to the code's opened fibers (`codeFib_eq`) and
+  proves `MaskedKer` for them (`gf64_shipped_maskedKer`) from the two ranks the prover checks.
 * That the opening's messages are additive maps `Fib`, `S`, `LR` of the table at fixed coins, and
   that every later message is a function of them and of public values. The Rust test
   `the_model_is_the_opening` (`crates/dsig-binfield/src/pcs_fiber_pads.rs`) checks it on runs.

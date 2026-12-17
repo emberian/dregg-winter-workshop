@@ -53,12 +53,10 @@ proved.
 
 ## What stays a hypothesis
 
-* That the code's row `u` of the first stage, read at an opened fiber, is `blockFib`'s
-  multilinear read of the row at the folded point: the row layout (`UniformPlan::code_index`) and
-  the code's evaluation of a row in the normalized novel basis are not modelled here. The
-  coordinates themselves are the code's: `codeBasis_eq_foldedBasis` and `normCoord_folded` (the
-  normalized coordinates do not depend on the scale, so `point(step, idx) = affinePt / b_0` has the
-  same ones).
+* Nothing on the domain side. That the code's row of the first stage, read at an opened fiber,
+  is `blockFib`'s read is `Dsig.Crypto.OpeningShipped.codeword_fiber` (with the layout
+  `UniformPlan::code_index` and the encoding `commit`), and `point(step, idx) = affinePt / b_0`
+  is `OpeningShipped.codePoint_eq`.
 -/
 
 namespace Dsig.Crypto.CosetPads

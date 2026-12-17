@@ -55,7 +55,8 @@ polynomial `PadsInterpolation.subspacePoly β t`, `X` the point, `κ t` a nonzer
   `CosetPads` proves the domain side: the composition `W'_t(c W_f) = c^(2^t) W_(f+t)`
   (`subspacePoly_foldedBasis`), the folded basis independent (`foldedBasis_independent`), the
   code's recursion landing on it (`codeBasis_eq_foldedBasis`) and H1 there
-  (`code_step_pads_reach`). The row layout of the code is not modelled.
+  (`code_step_pads_reach`). `Dsig.Crypto.OpeningShipped` proves the row side: the code's
+  codeword at an opened fiber is a read of `blockFib` over the rows (`codeword_fiber`).
 -/
 
 namespace Dsig.Crypto.OpeningPads
