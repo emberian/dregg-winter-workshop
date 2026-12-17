@@ -338,43 +338,87 @@ pub fn path_twiddles<B: PrimeField + Scalar<Base = B>>(
     .collect();
     let mask_k = (1usize << k) - 1;
 
+    // Every inversion below is batched across the queries (one field inversion per step).
+    let live: Vec<usize> = (0..queries.len()).filter(|&q| !queries[q].1.is_empty()).collect();
+    // Layer-0 path points `[2c + 1] P' + Σ_t bit_t(bitrev(i)) [2^t] g'`, one batched addition per bit.
+    let mut pts: Vec<(B, B)> = live.iter().map(|&q| offsets[queries[q].0 >> k].expect("coset offset")).collect();
+    let js: Vec<usize> = live.iter().map(|&q| bitrev(queries[q].0 & mask_k, k)).collect();
+    for (t, gp) in g_pows.iter().enumerate() {
+        let gp = gp.expect("generator multiple");
+        let sel: Vec<usize> = (0..live.len()).filter(|&u| (js[u] >> t) & 1 == 1).collect();
+        let sums = batch_add(&curve, &sel.iter().map(|&u| (pts[u], gp)).collect::<Vec<_>>());
+        for (&u, p) in sel.iter().zip(sums) {
+            pts[u] = p;
+        }
+    }
+
     let mut out = PathTwiddles { log_size: m, pairs: std::collections::HashMap::new() };
-    for (pos0, needs) in queries {
-        if needs.is_empty() {
-            continue;
-        }
-        let j = bitrev(pos0 & mask_k, k);
-        let mut pt = offsets[pos0 >> k];
-        for (t, gp) in g_pows.iter().enumerate() {
-            if (j >> t) & 1 == 1 {
-                pt = curve.add(pt, *gp);
-            }
-        }
-        let top = needs.iter().map(|&(s, _)| s).max().unwrap();
-        for s in 0..=top {
-            let l = &layers[s];
+    for (s, l) in layers.iter().enumerate() {
+        let span = k - s;
+        let mask = (1usize << span) - 1;
+        // The window's first members: the path point plus a small-order multiple.
+        let mut jobs: Vec<(usize, (B, B), Pt<B>)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for (u, &q) in live.iter().enumerate() {
+            let (pos0, needs) = &queries[q];
             let ps = pos0 >> s;
-            let span = k - s;
-            for &(_, b) in needs.iter().filter(|&&(ls, _)| ls == s) {
-                if out.pairs.contains_key(&(s, b)) {
+            for &(ls, b) in needs {
+                if ls != s || !seen.insert(b) {
                     continue;
                 }
-                let q = 2 * b;
-                debug_assert_eq!(q >> l.ws, ps >> l.ws, "pair outside the query's window");
-                let mask = (1usize << span) - 1;
-                let d = bitrev(q & mask, span).wrapping_sub(bitrev(ps & mask, span)) & mask;
+                let qpos = 2 * b;
+                debug_assert_eq!(qpos >> l.ws, ps >> l.ws, "pair outside the query's window");
+                let d = bitrev(qpos & mask, span).wrapping_sub(bitrev(ps & mask, span)) & mask;
                 debug_assert_eq!(d & ((1usize << (span - l.ws)) - 1), 0);
-                let qpt = l.curve.add(pt, l.tors[d >> (span - l.ws)]).expect("domain point");
-                let x0 = qpt.0;
-                let x1 = l.e + l.fprime * PrimeField::inverse(x0 - l.e);
-                out.pairs.insert((s, b), (x0, x1, PrimeField::inverse(x0 - x1)));
+                jobs.push((b, pts[u], l.tors[d >> (span - l.ws)]));
             }
-            if s < top {
-                pt = l.iso.map(pt);
+        }
+        let adds: Vec<usize> = (0..jobs.len()).filter(|&i| jobs[i].2.is_some()).collect();
+        let sums = batch_add(&l.curve, &adds.iter().map(|&i| (jobs[i].1, jobs[i].2.unwrap())).collect::<Vec<_>>());
+        let mut x0s: Vec<B> = jobs.iter().map(|j| j.1.0).collect();
+        for (&i, p) in adds.iter().zip(sums) {
+            x0s[i] = p.0;
+        }
+        // Second members `e + f'(e) / (x0 - e)`, then `(x0 - x1)^-1`.
+        let mut den: Vec<B> = x0s.iter().map(|&x| x - l.e).collect();
+        assert!(den.iter().all(|d| !PrimeField::is_zero(*d)), "a domain point at the kernel");
+        B::batch_inverse(&mut den);
+        let x1s: Vec<B> = den.iter().map(|&d| l.e + l.fprime * d).collect();
+        let mut diff: Vec<B> = x0s.iter().zip(&x1s).map(|(&a, &b)| a - b).collect();
+        assert!(diff.iter().all(|d| !PrimeField::is_zero(*d)), "a pair's members coincide");
+        B::batch_inverse(&mut diff);
+        for (((j, &x0), &x1), &inv) in jobs.iter().zip(&x0s).zip(&x1s).zip(&diff) {
+            out.pairs.insert((s, j.0), (x0, x1, inv));
+        }
+        // The path points' images on the next layer: `(y^2 / X^2, y (B - X^2) / X^2)`, `X = x - xk`.
+        if s + 1 < layers.len() {
+            let mut inv: Vec<B> = pts.iter().map(|&(x, _)| (x - l.iso.xk) * (x - l.iso.xk)).collect();
+            assert!(inv.iter().all(|d| !PrimeField::is_zero(*d)), "a path point at the kernel");
+            B::batch_inverse(&mut inv);
+            for (p, &iv) in pts.iter_mut().zip(&inv) {
+                let (x, y) = *p;
+                let xx = x - l.iso.xk;
+                *p = (y * y * iv, y * (l.iso.b - xx * xx) * iv);
             }
         }
     }
     out
+}
+
+/// `p + q` for each pair (no two with equal `x`), with one batched inversion.
+fn batch_add<B: PrimeField>(curve: &Curve<B>, pairs: &[((B, B), (B, B))]) -> Vec<(B, B)> {
+    let mut den: Vec<B> = pairs.iter().map(|&((x1, _), (x2, _))| x2 - x1).collect();
+    assert!(den.iter().all(|d| !PrimeField::is_zero(*d)), "an addition of points with equal x");
+    B::batch_inverse(&mut den);
+    pairs
+        .iter()
+        .zip(&den)
+        .map(|(&((x1, y1), (x2, y2)), &inv)| {
+            let lambda = (y2 - y1) * inv;
+            let x3 = lambda * lambda - curve.a2 - x1 - x2;
+            (x3, lambda * (x1 - x3) - y1)
+        })
+        .collect()
 }
 
 // ------------------------------------------------------------------------------------------------
