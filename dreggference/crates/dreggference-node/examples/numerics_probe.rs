@@ -3,12 +3,13 @@
 //! `cargo run --release -p dreggference-node --example numerics_probe -- <gguf> [tokens]`
 //!
 //! The reference is the float model: exact FP32 projections (`ClearFp32Backend`), exact FP32
-//! delta-net state, platform transcendentals. Its greedy continuation of a fixed prompt is the
-//! text every candidate is teacher-forced on, so errors do not compound across different
+//! delta-net state, platform transcendentals. Its continuation of a fixed prompt, sampled at
+//! temperature 1 from fixed draws (a greedy continuation of this prompt repeats one sentence),
+//! is the text every candidate is teacher-forced on, so errors do not compound across different
 //! histories. Per candidate and position: top-1 agreement, top-5 overlap, mean and max absolute
 //! logit error (and the max relative to the reference's logit range), KL(reference || candidate)
-//! at temperature 1. Then each candidate's own greedy continuation from the prompt, and the
-//! number of tokens it agrees with the reference before it first differs.
+//! at temperature 1. Then each candidate's own continuation from the prompt under the same
+//! draws, and the number of tokens it agrees with the reference before it first differs.
 //!
 //! Candidates ([`probe::Policy`]): 16-bit float tables (`bf16`, `fp16`), the 8-bit integer
 //! design of `Dsig.Infer.Model`, and the served replay (`ChunkBuf` state, 10-bit column-quantized
@@ -77,6 +78,27 @@ fn argmax(l: &[f32]) -> u32 {
     best as u32
 }
 
+/// The draw of position `i`: a uniform in `[0, 1)` from splitmix64.
+fn draw(i: usize) -> f64 {
+    let mut z = (i as u64).wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// Inverse-CDF sample of the softmax of `l` at temperature 1.
+fn sample(l: &[f32], u: f64) -> u32 {
+    let lp = log_softmax(l);
+    let mut acc = 0.0;
+    for (i, v) in lp.iter().enumerate() {
+        acc += v.exp();
+        if u < acc {
+            return i as u32;
+        }
+    }
+    argmax(l)
+}
+
 fn top5(l: &[f32]) -> Vec<usize> {
     let mut idx: Vec<usize> = (0..l.len()).collect();
     idx.select_nth_unstable_by(4, |a, b| l[*b].total_cmp(&l[*a]));
@@ -142,7 +164,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for i in 0..PROMPT.len() + n - 1 {
         let l = step(&m, Candidate::Float, &mut st, seq[i])?;
         if i + 1 >= seq.len() {
-            seq.push(argmax(&l));
+            seq.push(sample(&l, draw(i)));
         }
         reference.push(l);
     }
@@ -158,7 +180,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("served replay", Candidate::Served),
     ];
     println!(
-        "candidate\tpositions\ttop1\ttop5_overlap\tmean_abs_logit_err\tmax_abs_logit_err\tmax_err/logit_range\tmean_KL\tmax_KL\tgreedy_agree\tseconds"
+        "candidate\tpositions\ttop1\ttop5_overlap\tmean_abs_logit_err\tmax_abs_logit_err\tmax_err/logit_range\tmean_KL\tmax_KL\tfree_run_agree\tseconds"
     );
     for (name, c) in candidates {
         let t = Instant::now();
@@ -168,14 +190,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let l = step(&m, c, &mut st, seq[i])?;
             tally.add(r, &l);
         }
-        // Free-running greedy from the prompt.
+        // Free-running from the prompt under the same draws.
         let mut st = fresh(&m, c);
         let mut own = PROMPT.to_vec();
         let mut agree = None;
         for i in 0..PROMPT.len() + n - 1 {
             let l = step(&m, c, &mut st, own[i])?;
             if i + 1 >= own.len() {
-                let tok = argmax(&l);
+                let tok = sample(&l, draw(i));
                 if agree.is_none() && tok != seq[own.len()] {
                     agree = Some(own.len() - PROMPT.len());
                     break;
