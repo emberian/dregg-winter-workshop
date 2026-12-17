@@ -77,6 +77,7 @@ impl Fixture<'_> {
             salt: [salt; 24],
             server_id: SERVER,
             template: TEMPLATE,
+            payment_terms: [0x9A; 32],
             not_before: 100,
             not_after: 200,
             seats: 3,

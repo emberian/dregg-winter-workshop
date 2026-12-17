@@ -164,6 +164,27 @@ pub fn escrow_endorsement(
     }
 }
 
+/// What a spec's `payment_terms` pins: `keccak256("DREGGFI/FIAT-PAYMENT/v1" || each field)`, every
+/// string length-prefixed (`u32` LE), the amounts little-endian. A seat's operator checks a
+/// receipt's response against the payment whose digest this is before it endorses.
+pub fn payment_terms_digest(payment: &crate::dreggfi_router::PqtlsnFiatPaymentSpec) -> [u8; 32] {
+    let mut h = dsig_field::keccak::Keccak256::new();
+    h.update(b"DREGGFI/FIAT-PAYMENT/v1");
+    for s in [
+        &payment.request_prefix,
+        &payment.expected_status,
+        &payment.expected_reference,
+        &payment.expected_recipient_iban_hash,
+        &payment.expected_currency,
+    ] {
+        h.update(&(s.len() as u32).to_le_bytes());
+        h.update(s.as_bytes());
+    }
+    h.update(&payment.min_amount_cents.to_le_bytes());
+    h.update(&payment.escrow_usdc_amount.to_le_bytes());
+    h.finalize()
+}
+
 /// A committee seat held in this process: its seat id and a Jorts Everyday80 key of height 10
 /// (`qsag_core::jorts_keccak`'s single-party reference key and signer), of which the first
 /// `leaves` one-time leaves sign. The holder never signs two digests with one leaf.
@@ -251,6 +272,7 @@ mod tests {
             salt: [7; 24],
             server_id: [8; 32],
             template: [9; 32],
+            payment_terms: [11; 32],
             not_before: 0,
             not_after: 1,
             seats: 2,
