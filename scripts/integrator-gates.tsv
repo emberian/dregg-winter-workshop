@@ -218,6 +218,8 @@ provercore	dsig-binfield	lib	-	ext::tests::every_backend_kernel_matches_schoolbo
 provercore	dsig-binfield	lib	-	ext::tests::every_backend_kernel_matches_schoolbook pcs::tests::fiber_folds_are_the_stepwise_folds verify_kat	light	DSIG_CLMUL=portable	-
 provercore	dsig-binfield	test:kernel_bench	-	-	light	DSIG_THREADS=1	--ignored --nocapture
 solcons-join	panzk-zkvm	test:solana_fold_join	-	join_closes_a_captured_bank_at_agaves_frozen_bank_hash	light	-	--nocapture
+solcons-fold	panzk-zkvm	test:solana_fold	-	light_fold_of_two_captured_changes	light	-	--nocapture
+solcons-fold	panzk-zkvm	test:solana_fold	-	captured_banks_fold_into_one_receipt	heavy	SOLANA_FOLD_DIR=../../../work/solana-fold DSIG_THREADS=8 RAYON_NUM_THREADS=8	--ignored --nocapture
 provercore	dsig-keccak-gkr	test:gkr	-	proof_bytes_of_fixed_inputs_are_pinned	light	-	-
 provercore	dsig-keccak-gkr	test:gkr	-	proof_bytes_of_fixed_inputs_are_pinned	light	DSIG_CLMUL=portable	-
 zkinfer	dreggference-node	lib	-	open_agent::tests::a_thought_is_kept_on_its_proof_with_no_worker open_agent::tests::mail_is_sealed_thought_about_paid_for_and_kept	light	-	--nocapture

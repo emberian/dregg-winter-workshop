@@ -1,30 +1,40 @@
-import SolanaLift.Consensus.Emit
+import SolanaLift.Consensus.Fold
 
 /-!
-`solana-consensus-emit OUT_DIR CHANGES_JSON [bank]`, from solana-lift/lean:
+`solana-consensus-emit OUT_DIR CHANGES_JSON [bank | fold [BANK ...]]`, from solana-lift/lean:
 
     gzip -dc ../../consensus/agave/changes.json.gz > "$TMP/changes.json"
     .lake/build/bin/solana-consensus-emit ../../panzk/crates/panzk-zkvm/descriptors "$TMP/changes.json"
 
-writes what `panzk-zkvm/tests/solana_lattice_term.rs` and `solana_fold_join.rs` include, from the
-bank `fill.json` of the capture (a private Agave 4.5.0 chain): the lattice term of the funded
-order's outcome marker (the first new image of 174 bytes), the bank hash, and the fold's Join
-program with a close of the bank. With `bank` it writes instead what the ignored tests read from a
-directory: `BankStep.stepCircuit` of the bank's whole change table, and the lattice term of its
-largest new image. `SolanaLift.Consensus.Emit` documents each file and the vector format.
+writes what `panzk-zkvm/tests/solana_lattice_term.rs`, `solana_fold_join.rs` and `solana_fold.rs`
+include, from the bank `fill.json` of the capture (a private Agave 4.5.0 chain): the lattice term
+of the funded order's outcome marker (the first new image of 174 bytes), the bank hash, the fold's
+Join program with a close of the bank, the fold's Step program, and the light fold script (two
+changes of the bank, `SolanaLift.Consensus.Fold`). With `bank` it writes instead what the ignored
+tests read from a directory: `BankStep.stepCircuit` of the bank's whole change table, and the
+lattice term of its largest new image. With `fold` it writes `solana_fold.script`, the fold of the
+named consecutive banks (default `rollback.json fill.json`) into one chain. `Emit` documents the
+vector format, `Fold` the script.
 -/
 
 open SolanaLift.Consensus
 
 def main (args : List String) : IO UInt32 := do
-  let (dir, path, whole) ← match args with
-    | [dir, path] => pure ((dir : System.FilePath), path, false)
-    | [dir, path, "bank"] => pure ((dir : System.FilePath), path, true)
-    | _ => IO.eprintln "usage: solana-consensus-emit OUT_DIR CHANGES_JSON [bank]"; return 2
+  let (dir, path, mode, names) ← match args with
+    | [dir, path] => pure ((dir : System.FilePath), path, "", [])
+    | [dir, path, "bank"] => pure ((dir : System.FilePath), path, "bank", [])
+    | dir :: path :: "fold" :: names => pure ((dir : System.FilePath), path, "fold", names)
+    | _ => IO.eprintln "usage: solana-consensus-emit OUT_DIR CHANGES_JSON [bank | fold [BANK ...]]"; return 2
   let text ← IO.FS.readFile path
-  let bank ← IO.ofExcept (Lean.Json.parse text >>= (Bank.load · "fill.json"))
+  let json ← IO.ofExcept (Lean.Json.parse text)
+  if mode == "fold" then
+    let names := if names.isEmpty then ["rollback.json", "fill.json"] else names
+    let banks ← names.toArray.mapM fun n => IO.ofExcept (Bank.load json n)
+    emitFold dir banks
+    return 0
+  let bank ← IO.ofExcept (Bank.load json "fill.json")
   let news := bank.changes.filterMap (·.new)
-  if whole then
+  if mode == "bank" then
     emitStep dir bank
     let some big := news.foldl (fun (m : Option ByteArray) x =>
       match m with | some y => if y.size < x.size then some x else m | none => some x) none
@@ -36,4 +46,6 @@ def main (args : List String) : IO UInt32 := do
     emitTerm dir bank marker
     emitBankHash dir bank
     emitJoin dir bank
+    emitFoldStep dir
+    emitFoldLight dir bank
   return 0
