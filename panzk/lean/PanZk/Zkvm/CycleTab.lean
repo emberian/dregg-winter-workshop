@@ -656,7 +656,7 @@ theorem Calls.conserved {init final : TabState} {es : List Entry} (h : Calls ini
     simp only [List.map_cons, List.sum_cons]
     omega
 
-variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {k : Keys ι} {p : Play ι}
+variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {k : KeyList ι} {p : Play ι}
   {e : Experiment A ι} {a : A} {f : Frame} {κ : Kind}
   {count : CycleCounter.Counter} {coins : List LineFold.E}
 

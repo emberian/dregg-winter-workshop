@@ -204,7 +204,7 @@ theorem exercise_origin {ps : List (List W)} {c : Call} {s : St} {r : Result} (i
   · rw [ceil, BitVec.toNat_add, Nat.mod_eq_of_lt fits]
     exact hi
 
-variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {keys : Keys ι} {play : Play ι}
+variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {keys : KeyList ι} {play : Play ι}
   {e : Experiment A ι} {a : A} {f : Frame} {κ : Kind}
   {count : PanZk.Zkvm.CycleCounter.Counter} {coins : List PanZk.Zkvm.LineFold.E}
 

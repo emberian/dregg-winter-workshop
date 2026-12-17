@@ -347,7 +347,7 @@ theorem relation_turn (sg : ProgSig) (p : BushelProg) (ok : p.ok sg = true) (hdr
       (fun j hj => by rw [Nat.zero_add]; exact mem j (by omega))]
     rfl
 
-variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {keys : Keys ι} {play : Play ι}
+variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {keys : KeyList ι} {play : Play ι}
   {e : Experiment A ι} {a : A} {f : Frame} {κ : Kind}
   {count : PanZk.Zkvm.CycleCounter.Counter} {coins : List PanZk.Zkvm.LineFold.E}
   {J : List (BitVec 64) → List (BitVec 64) → List (BitVec 64) → List (BitVec 64) → Prop}

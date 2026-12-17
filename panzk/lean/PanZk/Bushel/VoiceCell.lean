@@ -167,7 +167,7 @@ theorem said_once (zeros : ∀ s, start s → s = List.replicate 9 0#64) {log : 
   obtain ⟨_, _, _, incr⟩ := run_latch zeros h
   exact key_inj _ incr ha hb same
 
-variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {keys : Keys ι} {play : Play ι}
+variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {keys : KeyList ι} {play : Play ι}
   {e : Experiment A ι} {a : A} {f : Frame} {κ : Kind}
   {count : PanZk.Zkvm.CycleCounter.Counter} {coins : List PanZk.Zkvm.LineFold.E}
 

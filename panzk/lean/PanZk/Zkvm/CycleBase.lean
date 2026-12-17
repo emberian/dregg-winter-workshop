@@ -19,7 +19,7 @@ such tables:
   pieces hold, read as a frame, a size and a carry;
 * `registered e kb St sh`: the experiment `e` admitting the starts `St`
   under every anchor, with Base shells `sh` under key digest `kb`;
-* `base_field`: `Residual.base` for `registered e k.base St (baseShell perm b)`
+* `base_field`: `Residual.base` for `registered e (k.digest .base) St (baseShell perm b)`
   for every start predicate `St` that admits what the key's rows allow
   (`BaseKey.Allows`), with exactly the type of that field, so an instance
   of `Residual` for this experiment is
@@ -136,17 +136,17 @@ theorem ext5_zero (x : Nat → UInt64) (pos0 : Nat) (h : ∀ j < 5, x (pos0 + j)
   decide +kernel
 
 /-- **`Residual.base` for the registered Base key.** Every Base shell of
-    `registered e k.base St (baseShell perm b)` states a start `s` that
+    `registered e (k.digest .base) St (baseShell perm b)` states a start `s` that
     `St` admits, with state `s`, digest `leafDigest perm s`, size zero and
     the neutral carry. `hst` (that `St` admits every start the key's rows
     allow) is discharged by each instance below; `hs` is checked by
     `work::base`; `hwidth` holds because `cycle::base_bind` passes `WIDTH` =
     224 as the leaf's width. -/
-theorem base_field (perm : List UInt64 → List UInt64) {A : Type} (e : Experiment A ι) (k : Keys ι)
+theorem base_field (perm : List UInt64 → List UInt64) {A : Type} (e : Experiment A ι) (k : KeyList ι)
     (b : BaseKey) (St : List Word → Prop) (hst : ∀ s, b.Allows perm s → St s)
     (hs : 0 < b.p.stateOut.length) (hwidth : 224 ≤ b.leaf.getD 4 0) :
-    ∀ tape a f n y, (registered e k.base St (baseShell perm b)).shell tape k.base a f n y →
-      ∃ s, (registered e k.base St (baseShell perm b)).start a s ∧ f.state = s ∧
+    ∀ tape a f n y, (registered e (k.digest .base) St (baseShell perm b)).shell tape (k.digest .base) a f n y →
+      ∃ s, (registered e (k.digest .base) St (baseShell perm b)).start a s ∧ f.state = s ∧
         f.digest = leafDigest perm s ∧ value n = 0 ∧ y = neutral := by
   intro tape a f n y hsh
   obtain ⟨-, seg, segL, x, ⟨hW, hL, hP, hX, hW', hX'⟩, rfl, rfl, rfl⟩ | ⟨hne, -⟩ := hsh
@@ -171,21 +171,21 @@ theorem base_field (perm : List UInt64 → List UInt64) {A : Type} (e : Experime
 
 /-- **A' (`Start::Stated`).** Any start: the leaf digest is its only
     record. The field at `St := fun _ => True`. -/
-theorem base_stated (perm : List UInt64 → List UInt64) {A : Type} (e : Experiment A ι) (k : Keys ι)
+theorem base_stated (perm : List UInt64 → List UInt64) {A : Type} (e : Experiment A ι) (k : KeyList ι)
     (b : BaseKey) (hs : 0 < b.p.stateOut.length) (hwidth : 224 ≤ b.leaf.getD 4 0) :
-    ∀ tape a f n y, (registered e k.base (fun _ => True) (baseShell perm b)).shell tape k.base a f n y →
-      ∃ s, (registered e k.base (fun _ => True) (baseShell perm b)).start a s ∧ f.state = s ∧
+    ∀ tape a f n y, (registered e (k.digest .base) (fun _ => True) (baseShell perm b)).shell tape (k.digest .base) a f n y →
+      ∃ s, (registered e (k.digest .base) (fun _ => True) (baseShell perm b)).start a s ∧ f.state = s ∧
         f.digest = leafDigest perm s ∧ value n = 0 ∧ y = neutral :=
   base_field perm e k b _ (fun _ _ => trivial) hs hwidth
 
 /-- **A constant start (`Start::Constant`).** The field at
     `St := (· = b.start)`; `hlen` is checked by `work::base` (one start word
     per state word). -/
-theorem base_constant (perm : List UInt64 → List UInt64) {A : Type} (e : Experiment A ι) (k : Keys ι)
+theorem base_constant (perm : List UInt64 → List UInt64) {A : Type} (e : Experiment A ι) (k : KeyList ι)
     (b : BaseKey) (hlen : b.start.length = b.p.stateOut.length) (hs : 0 < b.p.stateOut.length)
     (hwidth : 224 ≤ b.leaf.getD 4 0) :
-    ∀ tape a f n y, (registered e k.base (· = b.start) (baseShell perm b)).shell tape k.base a f n y →
-      ∃ s, (registered e k.base (· = b.start) (baseShell perm b)).start a s ∧ f.state = s ∧
+    ∀ tape a f n y, (registered e (k.digest .base) (· = b.start) (baseShell perm b)).shell tape (k.digest .base) a f n y →
+      ∃ s, (registered e (k.digest .base) (· = b.start) (baseShell perm b)).start a s ∧ f.state = s ∧
         f.digest = leafDigest perm s ∧ value n = 0 ∧ y = neutral :=
   base_field perm e k b _ (fun _ h => h.2.1 hlen) hs hwidth
 
@@ -194,11 +194,11 @@ theorem base_constant (perm : List UInt64 → List UInt64) {A : Type} (e : Exper
     `St s := leafDigest perm s = C`. `hC` is how `work::base` writes `C`
     into the key (`Base.Reg.checkpoint`). -/
 theorem base_checkpoint (perm : List UInt64 → List UInt64) {A : Type} (e : Experiment A ι)
-    (k : Keys ι) (b : BaseKey) (C : Hash) (hC : b.checkpoint = [C 0, C 1, C 2, C 3])
+    (k : KeyList ι) (b : BaseKey) (C : Hash) (hC : b.checkpoint = [C 0, C 1, C 2, C 3])
     (hs : 0 < b.p.stateOut.length) (hwidth : 224 ≤ b.leaf.getD 4 0) :
     ∀ tape a f n y,
-      (registered e k.base (fun s => leafDigest perm s = C) (baseShell perm b)).shell tape k.base a f n y →
-      ∃ s, (registered e k.base (fun s => leafDigest perm s = C) (baseShell perm b)).start a s ∧
+      (registered e (k.digest .base) (fun s => leafDigest perm s = C) (baseShell perm b)).shell tape (k.digest .base) a f n y →
+      ∃ s, (registered e (k.digest .base) (fun s => leafDigest perm s = C) (baseShell perm b)).start a s ∧
         f.state = s ∧ f.digest = leafDigest perm s ∧ value n = 0 ∧ y = neutral := by
   refine base_field perm e k b _ (fun s h => ?_) hs hwidth
   rw [h.2.2 (by simp [hC])]
@@ -215,10 +215,10 @@ theorem base_checkpoint (perm : List UInt64 → List UInt64) {A : Type} (e : Exp
     typechecks. -/
 example {A : Type} {R : List Word → List Word → List Word → Prop}
     {J : List Word → List Word → List Word → List Word → Prop} {H : Compress} {G : Combine}
-    (perm : List UInt64 → List UInt64) (e : Experiment A ι) (k : Keys ι) (p : Play ι) (b : BaseKey)
+    (perm : List UInt64 → List UInt64) (e : Experiment A ι) (k : KeyList ι) (p : Play ι) (b : BaseKey)
     (hs : 0 < b.p.stateOut.length) (hwidth : 224 ≤ b.leaf.getD 4 0)
-    (h : Residual R J (leafDigest perm) H G k p (registered e k.base (fun _ => True) (baseShell perm b))) :
-    Residual R J (leafDigest perm) H G k p (registered e k.base (fun _ => True) (baseShell perm b)) :=
+    (h : Residual R J (leafDigest perm) H G k p (registered e (k.digest .base) (fun _ => True) (baseShell perm b))) :
+    Residual R J (leafDigest perm) H G k p (registered e (k.digest .base) (fun _ => True) (baseShell perm b)) :=
   { h with base := base_stated perm e k b hs hwidth }
 
 #assert_std_axioms base_field base_stated base_constant base_checkpoint
