@@ -51,6 +51,8 @@ mod grant;
 #[cfg(feature = "std")]
 mod keyring;
 #[cfg(feature = "std")]
+mod record;
+#[cfg(feature = "std")]
 mod verify;
 
 #[cfg(feature = "std")]
@@ -63,6 +65,8 @@ pub use grant::{
 };
 #[cfg(feature = "std")]
 pub use keyring::{MLDSA44_AUTH_CONTEXT, MacKeyring, Mldsa44Keyring};
+#[cfg(feature = "std")]
+pub use record::{signed_action, GrantRecord, MAX_CAVEATS, MAX_LINKS, PrincipalPin, RECORD_MAGIC, RecordError};
 #[cfg(feature = "std")]
 pub use verify::{CallAuthenticator, CallAuthority, ConsumedDischarges, PolicyGate, Presentation, Standing, Verifier};
 
