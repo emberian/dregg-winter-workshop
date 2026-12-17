@@ -70,8 +70,8 @@ theorem transfer_slots {w : Nat → BitVec 64} (pub : List WWord) (hlen : pub.le
     match j, he with
     | 0, he => cases he; exact hvalue
     | 1, he => cases he; exact hcaller
-    | 2, he => cases he; exact hwad
-    | 3, he => cases he; exact hto
+    | 2, he => cases he; simpa only [eval_arg_zero] using hwad
+    | 3, he => cases he; simpa only [eval_arg_zero] using hto
   have hreads : ∀ j, j < transferSpec.nl →
       (({ ctx, store := storeOf ctx s } : Env).store (Nat.toU256 (pubNat (pub.map (·.val w)) (transferSpec.nb + j)))).toNat =
         pubNat (pub.map (·.val w)) (transferSpec.nb + transferSpec.nl + j) := by
@@ -153,8 +153,8 @@ theorem transfer_of_gas {w : Nat → BitVec 64} (pub : List WWord) (hlen : pub.l
     match j, he with
     | 0, he => cases he; exact hvalue
     | 1, he => cases he; exact hcaller
-    | 2, he => cases he; exact hwad
-    | 3, he => cases he; exact hto
+    | 2, he => cases he; simpa only [eval_arg_zero] using hwad
+    | 3, he => cases he; simpa only [eval_arg_zero] using hto
   have hreads : ∀ j, j < transferSpec.nl →
       (({ ctx, store := storeOf ctx s } : Env).store (Nat.toU256 (pubNat vs (transferSpec.nb + j)))).toNat =
         pubNat vs (transferSpec.nb + transferSpec.nl + j) := by
