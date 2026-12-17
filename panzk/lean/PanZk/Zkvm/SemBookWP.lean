@@ -1825,6 +1825,55 @@ theorem opsBWPEnv_callRow0 {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → 
     rw [hvals]; exact envMatches_push hlen hEnv ret
   exact hk ret fuel' hT hF es₁ (by rw [hvals]; simp [hlen]) hE1 hfuel₁ hSt hLog
 
+/-- `t` with the words `xs` written from position `n` on. -/
+def ValEnv.setList : ValEnv → Nat → List (BitVec 64) → ValEnv
+  | t, _, [] => t
+  | t, n, x :: xs => ValEnv.setList (t.set n x) (n + 1) xs
+
+theorem envMatches_pushList : ∀ (xs : List (BitVec 64)) {t : ValEnv} {vals : List (BitVec 64)} {n : Nat},
+    vals.length = n → EnvMatches t vals → EnvMatches (t.setList n xs) (vals ++ xs)
+  | [], _, _, _, _, h => by simpa [ValEnv.setList] using h
+  | x :: xs, t, vals, n, hlen, h => by
+    have h1 := envMatches_push hlen h x
+    have hlen1 : (vals ++ [x]).length = n + 1 := by simp [hlen]
+    have h2 := envMatches_pushList xs hlen1 h1
+    simpa only [ValEnv.setList, List.append_assoc, List.singleton_append] using h2
+
+/-- **A hosted circuit.** `.block c ins` is asked in every lane whatever the status, and its
+`c.val.outputWords` words are those of a satisfying assignment `v` of `c.val` whose input words are
+the values `vins` of `ins` (`ReplyOk`'s `.block` case). -/
+theorem opsBWPEnv_block {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop}
+    {t : ValEnv} {n : Nat} {fuel : BitVec 64} {Post : ValEnv → BitVec 64 → Prop}
+    {c : HostedCircuit} {ins : List Nat} {vins : List (BitVec 64)}
+    (hins : ins.map t.get = vins)
+    {ops : List SOp} (hNoF : ∀ op ∈ ops, op.noField = true)
+    (hk : ∀ outs : List (BitVec 64),
+      (∃ v, c.val.Sat v ∧ (∀ i < c.val.inputWords, v i = vins.getD i 0#64) ∧
+        outs = (List.range c.val.outputWords).map fun j => v (c.val.outputOffset + j)) →
+      OpsBWPEnv mem sponge CallOk ops (t.setList n outs) (n + c.val.outputWords) fuel Post) :
+    OpsBWPEnv mem sponge CallOk (.block c ins :: ops) t n fuel Post := by
+  intro es hlen hEnv hFuel hSt hLog
+  have hmap : ins.map es.v = vins := by
+    rw [← hins]; apply List.map_congr_left; intro i _; rw [ESt.v, ← hEnv i]
+  let qins := (List.range c.val.inputWords).map fun i => (ins.map es.v).getD i 0#64
+  let es₁ := estep es (.block c ins)
+  have hLog₁ : ∀ qr ∈ es₁.log, EnvLogOk mem sponge CallOk qr :=
+    envLogOk_of_log_extends (evalSOps_log_extends ops es₁ hNoF) hLog
+  have hm : (Query.block c.val qins, es.reply) ∈ es₁.log := by
+    simp [es₁, qins, estep, blockOp, ESt.pushAll, ESt.ask]
+  obtain ⟨v, hsat, hin, hrep⟩ := (hLog₁ _ hm).1
+  let outs := (List.range c.val.outputWords).map fun j => v (c.val.outputOffset + j)
+  have hvals : es₁.vals = es.vals ++ outs := by
+    change es.vals ++ (List.range c.val.outputWords).map (fun i => es.reply.getD i 0#64) = _
+    rw [hrep, range_map_getD]
+  have hfuel₁ : es₁.fuel = fuel := by simp [es₁, estep, blockOp, ESt.pushAll, ESt.ask, hFuel]
+  have hin' : ∀ i < c.val.inputWords, v i = vins.getD i 0#64 := by
+    intro i hi
+    rw [hin i hi, ← hmap]
+    simp [qins, List.getD_eq_getElem?_getD, hi]
+  exact hk outs ⟨v, hsat, hin', rfl⟩ es₁ (by rw [hvals]; simp [outs, hlen])
+    (by rw [hvals]; exact envMatches_pushList outs hlen hEnv) hfuel₁ hSt hLog
+
 /-- Bridge from `OpsBWPEnv` directly to `evalSrc` for any word-only `SemSrc`! -/
 theorem evalSrc_of_opsBWPEnv (src : SemSrc) (hNoF : ∀ op ∈ src.ops, op.noField = true)
     (mem : Heap) (sponge : SpongeRel) (CallOk : SRec → Prop)
@@ -2167,6 +2216,32 @@ theorem opsBWP_callRow0_on {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → 
       OpsBWP mem sponge CallOk ops (t.set n ret) (n + 1) fuel' Post) :
     OpsBWP mem sponge CallOk (.callRow0 c src a0 a1 cs :: ops) t n fuel Post :=
   opsBWP_callRow0 hc h0 h1 hcs fun ret fuel' hT _ => hk ret fuel' (hT hOn)
+
+theorem opsBWP_block {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop}
+    {t : ValEnv} {n : Nat} {fuel : BitVec 64} {Post : ValEnv → BitVec 64 → Prop}
+    {c : HostedCircuit} {ins : List Nat} {vins : List (BitVec 64)}
+    (hins : ins.map t.get = vins) {ops : List SOp}
+    (hk : ∀ outs : List (BitVec 64),
+      (∃ v, c.val.Sat v ∧ (∀ i < c.val.inputWords, v i = vins.getD i 0#64) ∧
+        outs = (List.range c.val.outputWords).map fun j => v (c.val.outputOffset + j)) →
+      OpsBWP mem sponge CallOk ops (t.setList n outs) (n + c.val.outputWords) fuel Post) :
+    OpsBWP mem sponge CallOk (.block c ins :: ops) t n fuel Post :=
+  fun h =>
+    let ⟨h1, h2⟩ := tail_noField_of_cons h
+    opsBWPEnv_block hins h2 fun outs hO => hk outs hO h1
+
+/-- `opsBWP_block` with the circuit's assignment `v` as the continuation's variable: the pushed
+words are `v (c.val.outputOffset + j)`. The form `sop_bvcgen` uses. -/
+theorem opsBWP_block_sat {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop}
+    {t : ValEnv} {n : Nat} {fuel : BitVec 64} {Post : ValEnv → BitVec 64 → Prop}
+    {c : HostedCircuit} {ins : List Nat} {vins : List (BitVec 64)}
+    (hins : ins.map t.get = vins) {ops : List SOp}
+    (hk : ∀ v : Nat → BitVec 64, c.val.Sat v → (∀ i < c.val.inputWords, v i = vins.getD i 0#64) →
+      OpsBWP mem sponge CallOk ops
+        (t.setList n ((List.range c.val.outputWords).map fun j => v (c.val.outputOffset + j)))
+        (n + c.val.outputWords) fuel Post) :
+    OpsBWP mem sponge CallOk (.block c ins :: ops) t n fuel Post :=
+  opsBWP_block hins fun _ ⟨v, hs, hi, ho⟩ => ho ▸ hk v hs hi
 
 /-- Mask & trap algebraic simplifications turning raw `SP` `requireEq`, `requireLt`,
 `requireWhen`, `requireEqWhen`, and `requireHashEqWhen` hypotheses into pure arithmetic/equality! -/
@@ -2819,6 +2894,54 @@ private partial def buildOpsBWPProof
                   some vc, some va0, some va1, some vcsExpr,
                   some rc, some r0, some r1, some rflCs, some tailList, some lamPf]
                 return (pf, gid)
+    else if fn.isConstOf ``SOp.block && args.size == 2 then
+      -- the circuit's assignment `w{idx}`, `hsat{idx} : c.val.Sat w{idx}`,
+      -- `hin{idx} : ∀ i < inputWords, w{idx} i = [ins].getD i 0#64`, and the output words as
+      -- `let v{n+j} := w{idx} (outputOffset + j)`
+      let c := args[0]!
+      let insIdxs ← evalConcreteNatList args[1]!
+      let vinsArr := insIdxs.map fun k => vars[k]!
+      let vinsExpr := mkListExpr bv64 vinsArr
+      let lctx ← getLCtx
+      let rflIns ←
+        if vinsArr.any (isMaskLetVar lctx) then pure (mkMapGetEnvProof tCur insIdxs vars)
+        else mkEqRefl vinsExpr
+      let cVal ← mkAppM ``Subtype.val #[c]
+      let kIn ← evalConcreteNat (← mkAppM ``WordCircuit.inputWords #[cVal])
+      let kOut ← evalConcreteNat (← mkAppM ``WordCircuit.outputWords #[cVal])
+      let off ← evalConcreteNat (← mkAppM ``WordCircuit.outputOffset #[cVal])
+      let z := mkApp2 (mkConst ``BitVec.ofNat) (mkNatLit 64) (mkNatLit 0)
+      let wTy ← mkArrow (mkConst ``Nat) bv64
+      -- the rule applied to everything but its continuation; the continuation's goal is the
+      -- rule's own `t.setList n ..` form, stated over the concrete trie through a type hint (the
+      -- kernel checks the two agree)
+      let rulePart := mkAppN (mkConst ``opsBWP_block_sat) #[mem, sponge, callOk, tCur, mkNatLit nCur,
+        fuelCur, post, c, args[1]!, vinsExpr, rflIns, tailList]
+      let hkTy := (← whnf (← inferType rulePart)).bindingDomain!
+      withLocalDeclD (Name.mkSimple s!"w{idx}") wTy fun w => do
+        let satTy ← mkAppM ``WordCircuit.Sat #[cVal, w]
+        let inTy ← withLocalDeclD `i (mkConst ``Nat) fun i => do
+          let lt ← mkAppM ``LT.lt #[i, mkNatLit kIn]
+          let eq ← mkEq (mkApp w i) (← mkAppM ``List.getD #[vinsExpr, i, z])
+          mkForallFVars #[i] (← mkArrow lt eq)
+        withLocalDeclD (Name.mkSimple s!"hsat{idx}") satTy fun hS => do
+          withLocalDeclD (Name.mkSimple s!"hin{idx}") inTy fun hI => do
+            let goalTy := hkTy.bindingBody!.bindingBody!.bindingBody!.instantiateRev #[w, hS, hI]
+            let body (outs : Array Expr) : MetaM (Expr × MVarId) := do
+              let mut tNext := tCur
+              for j in [:outs.size] do
+                tNext := mkSetEnv tNext (nCur + j) outs[j]!
+              let (subPf, gid) ← buildOpsBWPProof mem sponge callOk post opsArr tailsArr
+                (idx + 1) tNext (nCur + kOut) fuelCur (vars ++ outs) trueProofs
+              let letPf ← mkLetFVars outs subPf
+              let lamPf ← mkLambdaFVars #[w, hS, hI] (← mkExpectedTypeHint letPf goalTy)
+              return (mkApp rulePart lamPf, gid)
+            let run := (List.range kOut).foldr
+              (fun j (cont : Array Expr → MetaM (Expr × MVarId)) (acc : Array Expr) =>
+                withLetDecl (Name.mkSimple s!"v{nCur + j}") bv64 (mkApp w (mkNatLit (off + j)))
+                  fun o => cont (acc.push o))
+              body
+            run #[]
     else
       throwError s!"sop_bvcgen: unhandled SOp '{op}'"
 
@@ -3335,6 +3458,9 @@ end PanZk.Zkvm.SemBookWP
   PanZk.Zkvm.SemBookWP.ValEnv.get_set_ne
   PanZk.Zkvm.SemBookWP.envMatches_ofList
   PanZk.Zkvm.SemBookWP.evalSrc_of_opsBWPEnv
+  PanZk.Zkvm.SemBookWP.envMatches_pushList
+  PanZk.Zkvm.SemBookWP.opsBWPEnv_block
+  PanZk.Zkvm.SemBookWP.opsBWP_block_sat
   PanZk.Zkvm.SemBookWP.regionSatisfiesContract_of_bwp
   PanZk.Zkvm.SemBookWP.regionSatisfiesContract_of_opsBWP
   PanZk.Zkvm.SemBookWP.prove_sembook_all_records
