@@ -873,13 +873,13 @@ theorem bookChecked_facts (steps : List Step) (calls : List (Nat × Bool)) (op :
       wellFormed 2 op.bind = true ∧ calls ≠ [] ∧ (∀ c ∈ calls, c.1 ≤ 16) ∧ calls.length < 2 ^ 64 ∧
       (∀ s ∈ op.book.srcs, 4 + TransparentEmit.nRegions steps ≤ s.regionId ∧
         s.regionId < 4 + TransparentEmit.nRegions steps + op.book.srcs.length) ∧
-      (∀ s ∈ op.book.srcs, 1 ≤ s.cost ∧ s.cost < 2 ^ 64) ∧
+      (∀ s ∈ op.book.srcs, 1 ≤ s.cost ∧ s.cost < 2 ^ 64) ∧ TransparentOpening.planChecked op.plan = true ∧
       TransparentEmit.nRegions steps + 4 + op.book.srcs.length < 2 ^ 64 ∧ SemVmLinks.LinksWF (book steps calls op) := by
   simp only [bookChecked, Bool.and_eq_true, List.all_eq_true, Bool.not_eq_true', List.isEmpty_eq_false_iff,
     decide_eq_true_eq] at h
-  obtain ⟨⟨⟨⟨⟨⟨⟨hs, hb⟩, hne⟩, h16⟩, hn⟩, hd⟩, hsz⟩, hwf⟩ := h
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨hs, hb⟩, hne⟩, h16⟩, hn⟩, hd⟩, hpl⟩, hsz⟩, hwf⟩ := h
   exact ⟨fun s m => (hs s m).1, fun s m => (hs s m).2, hb, hne, h16, hn,
-    fun s m => ⟨(hd s m).1.1.1, (hd s m).1.1.2⟩, fun s m => ⟨(hd s m).1.2, (hd s m).2⟩, hsz, hwf⟩
+    fun s m => ⟨(hd s m).1.1.1, (hd s m).1.1.2⟩, fun s m => ⟨(hd s m).1.2, (hd s m).2⟩, hpl, hsz, hwf⟩
 
 /-- **What an accepted run of the transparent child book establishes over the
 real sponge.** For a book the emitter writes (`bookChecked steps calls op`),
@@ -919,7 +919,7 @@ theorem driver_sound_real (steps : List Step) (calls : List (Nat × Bool)) (op :
     accepts op.bind (laneStreams heap (heap r.arg0).1 (heap r.arg0).2 [(heap (r.arg0 + 1#64)).1, 0#64]) ∧
     ∃ f ret fuel, PanZk.Zkvm.ExecLookup.Derives (Runs (book steps calls op) heap (realSponge rounds dom))
       ⟨BitVec.ofNat 64 (4 + TransparentEmit.nRegions steps), 0#64, 0#64, f, ret, fuel, 0#64, []⟩ := by
-  obtain ⟨hwf, hdraw, hbind, hne, hlen16, hn, hdense, -, hsize, -⟩ := bookChecked_facts steps calls op hchk
+  obtain ⟨hwf, hdraw, hbind, hne, hlen16, hn, hdense, -, -, hsize, -⟩ := bookChecked_facts steps calls op hchk
   exact driver_sound_real_of steps calls op hwf hdraw hbind hne hlen16 hn hdense hsize heap rounds dom r hder hreg
     hsel hstatus
 
@@ -1097,7 +1097,7 @@ theorem child_steps_of_trace (S : List R) (hS : S.Nodup) (steps : List Step) (ca
         (heapOf T.arena (T.entry entryWArg0)).2 [(heapOf T.arena (T.entry entryWArg0 + 1#64)).1, 0#64]) ∧
       ∃ f ret fuel, PanZk.Zkvm.ExecLookup.Derives (Runs (book steps calls op) (heapOf T.arena) (realSponge 12 0x1F))
         ⟨BitVec.ofNat 64 (4 + TransparentEmit.nRegions steps), 0#64, 0#64, f, ret, fuel, 0#64, []⟩) := by
-  obtain ⟨-, -, -, -, -, -, -, hcost, -, hwf⟩ := bookChecked_facts steps calls op hchk
+  obtain ⟨-, -, -, -, -, -, -, hcost, -, -, hwf⟩ := bookChecked_facts steps calls op hchk
   have hc : turboShake12Sponge64Circuit = keccakSponge64Circuit 12 0x1F := rfl
   rw [hc] at hTab hComp
   rcases trace_sound_real S hS (book steps calls op) (book_cost steps calls op hcost) hwf T hSat 12 0x1F hTab hComp
