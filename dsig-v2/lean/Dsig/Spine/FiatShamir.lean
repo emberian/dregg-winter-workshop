@@ -23,11 +23,10 @@ holds the model the Fiat–Shamir statement is made in, the ideal-permutation mo
   (`bindStatement`); `accepts_keccak` is the deployed verifier;
 * `romEnvelopeAt t ε = t ε + 4 t^2 / 2^384`, at `t = 2^64` the accounting's `classicalRomEnvelope`.
 
-The Fiat–Shamir statement itself (what fraction of permutations a `Q`-query strategy's output is
-accepted on while its statement is false) is not stated yet: "false" must be about the word the
-strategy's root binds it to, read off its query log (straight-line extraction), which needs the
-stage-`0` encoder and the extractor (the seat's open item). The round-by-round bound it would be
-proved from is `Dsig.Spine.OpeningRbr`.
+The Fiat–Shamir statement (what fraction of permutations a `Q`-query strategy's output is
+accepted on while the word its query log commits to is false, `OpeningExtract.ExtractedFalse`) is
+`Dsig.Spine.OpeningFs.opening_fs_sound`, from the named transform hypothesis
+`OpeningFs.RbrFiatShamir` and the round hypotheses of `Dsig.Spine.OpeningRounds`.
 -/
 
 namespace Dsig.Spine.FiatShamir
