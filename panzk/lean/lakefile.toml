@@ -50,6 +50,12 @@ root = "PasskeyDfaEmit"
 name = "panzk-solana-emit"
 root = "SolanaEmit"
 
+# Circuits of N independent BLAKE3, SHA-256 and SHA-512 compressions (PanZk.HashCost) for
+# panzk-zkvm/tests/hash_cost.rs: `lake exe panzk-hash-cost-emit OUT_DIR [N ...]`.
+[[lean_exe]]
+name = "panzk-hash-cost-emit"
+root = "HashCostEmit"
+
 [[require]]
 name = "dsig"
 path = "../../dsig-v2/lean"
