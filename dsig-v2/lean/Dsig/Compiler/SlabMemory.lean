@@ -15,8 +15,9 @@ them) and gives the construction that makes them so (`MemLayout.holds_of_sat`):
   ports carry (`MsetSat`). It is one instance whose input ports are every port's enable word and
   tuple words in order (`msetBlock`; a `Family` of count one), so the circuit form's passes carry
   it unchanged;
-* per access two words of the checker, `src` and `gap`, and three AND rows (`orderRows`): the
-  time is odd, and `src + gap = time - 1` with no wraparound, so `src < time`.
+* per access two words of the checker, `src` and `gap`, and two AND rows (`orderRows`,
+  `gtRows src gap time`): `time + ~src = gap + 2^64`, that is `src + gap + 1 = time` with no
+  wraparound, so `src < time`.
 
 The tokens are those of `MemCheck`: an initial entry emits `(key, value)` (its time word is
 absent, so zero), an access emits `(key, wr, time)` and receives `(key, rd, src)`, a final entry
@@ -27,7 +28,8 @@ words to the width `kw + vw + 1` (`pad`), as `ChannelCo` compresses them.
 port word: for an access its enable, key, time, read and written words (a read-only access may
 name its read words as its written words) and the two checker words `src` and `gap`, which the
 witness generator fills (`MemCheck.srcOf`); for a final entry its time word (`MemCheck.lastOf`).
-The time of an access must be odd (`2 * position + 1`): the rows check it.
+Access times are any words above zero, distinct per key (`2 * position + 1` in the EVM block,
+`activation << 16 | position` in sBPF lanes).
 
 `holds_of_sat` is unconditional on the words; `Holds` itself is the implication from distinct
 initial keys, which the publisher of the initial entries discharges (a state circuit opening
@@ -138,89 +140,7 @@ theorem msetBlock_sat (W : Nat) (emit recv : List MsetPort) (w : Nat → Word) :
     rw [split_flat w emit, ← List.append_nil ((flatWords recv).map w), split_flat w recv]
     exact h
 
-/-! ## The order rows: `src < time` -/
-
-theorem xor_one_toNat_lt (x : Word) (h : x.getLsbD 0 = true) : (x ^^^ 1#64).toNat < x.toNat := by
-  have e : x ^^^ 1#64 = (x >>> 1) <<< 1 := by
-    apply BitVec.eq_of_getLsbD_eq
-    intro i hi
-    cases i with
-    | zero => simp [h]
-    | succ i =>
-      simp only [BitVec.getLsbD_xor, BitVec.getLsbD_shiftLeft, BitVec.getLsbD_ushiftRight]
-      simp [hi, Nat.add_comm]
-  have hodd : x.toNat % 2 = 1 := by
-    have := h
-    simp only [BitVec.getLsbD, Nat.testBit_zero] at this
-    simpa using this
-  rw [e, BitVec.toNat_shiftLeft, BitVec.toNat_ushiftRight, Nat.shiftLeft_eq, Nat.shiftRight_eq_div_pow]
-  have hx := x.isLt
-  have : x.toNat / 2 ^ 1 * 2 ^ 1 % 2 ^ 64 = x.toNat / 2 * 2 := by
-    rw [Nat.mod_eq_of_lt] <;> simp <;> omega
-  rw [this]; omega
-
-/-- Bit 0 of word `t` is one. -/
-def oddRow (t : Nat) : SlabAndRow := ⟨SlabLin.word t, SlabLin.const 1#64, SlabLin.const 1#64⟩
-
-/-- Carry-chain row of `w s + w g = w t ^^^ 1` (`addCarryRow` with the sum `t ^^^ 1`). -/
-def ltCarryRow (s g t : Nat) : SlabAndRow :=
-  ⟨((sl1 g).xor (sl1 t)).xor (SlabLin.const 2#64), ((sl1 s).xor (sl1 t)).xor (SlabLin.const 2#64),
-    ((((sl1 s).xor (sl1 g)).xor (sl1 t)).xor (SlabLin.const 2#64)).xor
-      ((((SlabLin.word s).xor (SlabLin.word g)).xor (SlabLin.word t)).xor (SlabLin.const 1#64))⟩
-
-/-- **The order rows of one access**: its time word `t` is odd and `w s + w g = w t - 1`. -/
-def ltRows (s g t : Nat) : List SlabAndRow := [oddRow t, ltCarryRow s g t, addTopRow s g t]
-
-theorem oddRow_sat_iff (w : Nat → Word) (t : Nat) : (oddRow t).Sat w ↔ (w t).getLsbD 0 = true := by
-  simp only [SlabAndRow.Sat, oddRow, eval_word, eval_const]
-  constructor
-  · intro h
-    have := congrArg (fun v => v.getLsbD 0) h
-    simpa using this
-  · intro h
-    apply BitVec.eq_of_getLsbD_eq
-    intro i hi
-    cases i with
-    | zero => simp [h]
-    | succ i => simp [BitVec.getLsbD_one]
-
-theorem ltCarryRow_sat_iff (w : Nat → Word) (s g t : Nat) :
-    (ltCarryRow s g t).Sat w ↔ carryEq (w s) (w g) (w t ^^^ 1#64) := by
-  simp only [SlabAndRow.Sat, ltCarryRow, eval_xor, eval_word, eval_sl1, eval_const, carryEq,
-    BitVec.shiftLeft_xor_distrib]
-  have h2 : (1#64 : Word) <<< 1 = 2#64 := rfl
-  rw [h2]
-  constructor <;> intro h <;> (rw [← h]; ac_rfl)
-
-theorem addTopRow_xor_one (w : Nat → Word) (s g t : Nat) :
-    (addTopRow s g t).Sat w ↔ topEq (w s) (w g) (w t ^^^ 1#64) := by
-  rw [addTopRow_sat_iff]
-  simp only [topEq, BitVec.ushiftRight_xor_distrib]
-  have h0 : (1#64 : Word) >>> 63 = 0#64 := rfl
-  rw [h0, BitVec.xor_zero]
-
-/-- **The order rows are `src < time`, with an odd time.** -/
-theorem ltRows_sound {w : Nat → Word} {s g t : Nat} (h : ∀ r ∈ ltRows s g t, r.Sat w) :
-    (w s).toNat < (w t).toNat ∧ (w t).getLsbD 0 = true := by
-  have ho := (oddRow_sat_iff w t).1 (h _ (by simp [ltRows]))
-  have hc := (ltCarryRow_sat_iff w s g t).1 (h _ (by simp [ltRows]))
-  have ht := (addTopRow_xor_one w s g t).1 (h _ (by simp [ltRows]))
-  have hsum := add_no_overflow_sound hc ht
-  have := xor_one_toNat_lt (w t) ho
-  exact ⟨by omega, ho⟩
-
-/-- **And every `src < time` with an odd time satisfies them**, with `gap = time - 1 - src`. -/
-theorem ltRows_complete {w : Nat → Word} {s g t : Nat} (ho : (w t).getLsbD 0 = true)
-    (hg : (w s).toNat + (w g).toNat = (w t ^^^ 1#64).toNat) : ∀ r ∈ ltRows s g t, r.Sat w := by
-  obtain ⟨hc, ht⟩ := add_no_overflow_complete hg
-  intro r hr
-  simp only [ltRows, List.mem_cons, List.not_mem_nil, or_false] at hr
-  rcases hr with rfl | rfl | rfl
-  · exact (oddRow_sat_iff w t).2 ho
-  · exact (ltCarryRow_sat_iff w s g t).2 hc
-  · exact (addTopRow_xor_one w s g t).2 ht
-
-/-! ## Strictly increasing key words: `a < b` -/
+/-! ## `a < b`: the order rows of an access (`src < time`) and of sorted keys -/
 
 /-- The carry out of bit `63` is one. -/
 def topOneEq (x y s : BitVec 64) : Prop :=
@@ -445,7 +365,7 @@ def recvPorts : List MsetPort :=
 def call : CallBlock := msetBlock L.width L.emitPorts L.recvPorts
 
 /-- The order rows of every access. -/
-def orderRows : List SlabAndRow := L.acc.flatMap fun a => ltRows a.src a.gap a.time
+def orderRows : List SlabAndRow := L.acc.flatMap fun a => gtRows a.src a.gap a.time
 
 def on (w : Nat → Word) (en : Nat) : Bool := (w en).getLsbD 0
 
@@ -609,7 +529,7 @@ theorem holds_of_sat (hwf : L.WF) (w : Nat → Word) (hcall : L.call.Sat w)
     intro a ha
     obtain ⟨a0, ha0, rfl⟩ := List.mem_map.1 ha
     have hmem := (List.mem_filter.1 ha0).1
-    exact (ltRows_sound fun r hr => hrows r (List.mem_flatMap.2 ⟨a0, hmem, hr⟩)).1
+    exact gtRows_sound fun r hr => hrows r (List.mem_flatMap.2 ⟨a0, hmem, hr⟩)
   exact (valid_of_checks hinit hbal hord).1
 
 /-! ### Initial cells the table supplies itself -/
