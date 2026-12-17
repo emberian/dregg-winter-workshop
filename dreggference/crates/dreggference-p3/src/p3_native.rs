@@ -293,6 +293,40 @@ fn sample_transfer() -> crate::Witness {
     }
 }
 
+// The payment test's withdrawal: the transfer's 739 output at leaf 2 and a
+// fresh zero-value second input under the same credential.
+#[cfg(test)]
+pub(crate) fn sample_exit() -> crate::Witness {
+    use crate::{EvmNote, Input};
+    use dreggference_wire::{
+        pool5::{pool5_owner_root, pool5_pk_prf},
+        pool5_joinsplit_evm::{evm_paths_at, evm_pool_scope},
+    };
+    let owner = |key: u8| pool5_owner_root(&pool5_pk_prf(&[key; 32]), &[0; 32]);
+    let note = |key, amount, salt: u8| EvmNote::standard([0; 32], amount, owner(key), [salt; 24]);
+    let notes = [note(2, 739, 3), note(2, 0, 6)];
+    let leaves = [note(1, 603, 1), note(1, 400, 2), notes[0]].map(|n| n.commitment());
+    let (root, paths) = evm_paths_at(&leaves, &[2, 0]).unwrap();
+    crate::Witness {
+        depth: 16,
+        pool_scope: evm_pool_scope(31337, &[13; 20], &[8; 32]),
+        pool_root: root,
+        tx_asset: [0; 32],
+        inputs: std::array::from_fn(|i| Input {
+            is_dummy: i == 1,
+            sk_spend: [2; 32],
+            guardian_policy_root: [0; 32],
+            note: notes[i],
+            leaf_idx: [2, 0][i],
+            path: paths[i].clone(),
+        }),
+        outputs: [EvmNote::standard([0; 32], 0, [0; 32], [0; 24]); 3],
+        pub_out: 739,
+        recipient: [77; 20],
+        memo_hash: hash(&[]),
+    }
+}
+
 /// One real packet with the prover's private table rebuilt from the same
 /// inputs: the logical words with their random spares, then the share.
 #[cfg(test)]

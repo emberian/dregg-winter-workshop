@@ -1138,17 +1138,13 @@ pub(crate) fn exit_tape(meta: Vec<F>, draws: &[u8], index_words: &[u64]) -> Resu
     })
 }
 
+/// The two measurements of the screen at one released packet, for any
+/// relation with a `Shape`: the real gate prover, wiring prover and stock
+/// opening run again at that packet's own coins. One tape, no proof.
 #[cfg(all(test, workshop_p3, p3_salted, p3_folded, p3_rate8))]
-mod tests {
-    use super::super::{
-        HALF, PLAN, RATE, Sample, decode, draw, hash as keccak, p3_native_gate as gate,
-        p3_native_pcs as pcs, p3_native_wire as wire, program, round, salted, sample, seed,
-    };
+pub(crate) mod measured {
+    use super::super::{hash as keccak, round};
     use super::*;
-
-    const N: usize = HALF;
-    const L: usize = 256;
-    const EXTRA: usize = 144; // 9216 possible binary corrections
 
     // A basis of the null space of the given rows.
     fn kernel(mut rows: Vec<Vec<K>>) -> Vec<Vec<K>> {
@@ -1162,10 +1158,12 @@ mod tests {
         assert_eq!(x.len(), y.len());
         x.iter().zip(y).fold(O, |s, (&a, &b)| s + a * b)
     }
-    fn measure(row: &[K], z: &[K]) -> [K; L] {
-        assert_eq!(z.len(), row.len() * L);
-        let mut out = [O; L];
-        for (&f, b) in row.iter().zip(z.chunks_exact(L)) {
+    // One high-coordinate factor applied to every block of a table.
+    fn measure(row: &[K], z: &[K]) -> Vec<K> {
+        let l = z.len() / row.len();
+        assert_eq!(z.len(), row.len() * l);
+        let mut out = vec![O; l];
+        for (&f, b) in row.iter().zip(z.chunks_exact(l)) {
             if f != O {
                 for (x, &y) in out.iter_mut().zip(b) {
                     *x += y * f;
@@ -1184,129 +1182,108 @@ mod tests {
         })
     }
 
-    /// One real packet, its complete public tape and the stock opening's
-    /// own digests, so the same code paths can run again at fixed coins.
-    struct Fixed {
-        sample: Sample,
-        plan: Plan,
-        public: Vec<u64>,
-        r: Vec<F>,
-        m: Vec<F>,
-        draws: Vec<F>,
-        indices: Vec<u32>,
-        sizes: (usize, usize),
-        point: Vec<F>,
+    pub(crate) type Round<'a> = &'a mut dyn FnMut(&[F]) -> F;
+
+    /// The real prover paths of one relation, each run at coins the caller
+    /// supplies through `round`.
+    pub(crate) trait Paths {
+        /// The gate prover on a logical table with these gate masks; it sends
+        /// the round coefficients through `round` and returns the three
+        /// endpoint readings.
+        fn gates(&self, logical: &[u64], r: &[F], masks: &[F], round: Round) -> [F; 3];
+        /// The wiring prover on the committed shares; returns the reading.
+        fn wire(&self, shares: &[u64], u: &[F], gamma: F, eta: F, round: Round) -> F;
+        /// The wiring system's constant and weight at a point of the bit and
+        /// word variables.
+        fn terminal(&self, u: &[F], gamma: F, eta: F, point: &[F]) -> (F, F);
+        /// The stock opening of other shares at the released packet's own
+        /// coins: the field elements it sends and the rows it opens.
+        fn open(&self, shares: &[u64], value: F, salts: u8) -> Vec<u8>;
+        /// The relation's gate sides, statement-free.
+        fn forms(&self, emit: &mut dyn FnMut(usize, usize, &[Term]));
+    }
+
+    /// One released packet of a relation, its complete public tape and the
+    /// prover's own committed table, so its prover paths can run again at
+    /// the same coins.
+    pub(crate) struct Fixed<P> {
+        pub(crate) shape: &'static Shape,
+        pub(crate) paths: P,
+        /// Gate coins u, gamma, eta, then the wiring point with the share
+        /// selector last.
+        pub(crate) meta: Vec<F>,
+        /// The gate sumcheck's point.
+        pub(crate) r: Vec<F>,
+        pub(crate) tape: Tape,
+        /// The committed shares of the released packet.
+        pub(crate) table: Vec<u64>,
+        /// The witness's logical words, every other word and the second
+        /// share zero.
+        pub(crate) witness: Vec<u64>,
+        /// The logical words the gate sides read.
+        pub(crate) used: Vec<bool>,
+        /// The packet's gate fields, wiring fields and reading, in order.
+        pub(crate) fields: Vec<F>,
+        pub(crate) value: F,
+        /// The released opening's field elements and opened rows.
+        pub(crate) algebra: Vec<u8>,
+    }
+
+    /// What a sampler with no witness emits at a tape: uniform gate fields,
+    /// uniform free wiring fields, a uniform table, and what follows.
+    struct View {
+        gates: Vec<F>,
+        wire: Vec<F>,
+        table: Vec<u64>,
         value: F,
-        context: Vec<u8>,
-        tape: Vec<[u8; 32]>,
-        algebra: Vec<u8>,
     }
-    fn algebra(wire: &[u8], trees: &[pcs::Tree; 3]) -> Vec<u8> {
-        let mut out = [&wire[584..2336], &wire[2368..2584], &wire[2616..3840]].concat();
-        for tree in trees {
-            out.extend_from_slice(&tree.rows);
-        }
-        out
-    }
-    impl Fixed {
-        fn new(entropy: [u8; 32]) -> Self {
-            let mut sample = sample(entropy);
-            for i in 0..N {
-                sample.table[i] ^= sample.table[i + N];
-            }
-            let (public, proof) = (&sample.public, &sample.proof);
-            let (m, draws, indices, n0, n1) =
-                transcript(PLAN, &program(), public, proof, RATE, true).unwrap();
-            let mut state =
-                salted::digest::<4>(&[program().as_slice(), public, &proof[..32]].concat());
-            let r = (0..22).map(|_| draw(&mut state, &[])).collect();
-            let point: Vec<F> = m[24..].iter().rev().copied().collect();
-            let value = decode(&proof[2816..2840]);
-            let context = [program().as_slice(), public.as_slice()].concat();
-            // Reproduce the packet's own opening and read off its coins.
-            let salts = seed(7, &sample.entropy, public, &sample.words);
-            let real = pcs::commit(&sample.table, RATE, salts, context.clone()).unwrap();
-            assert_eq!(real.root(), proof[..32]);
-            let before = real.drawn();
-            let opening = real.open(&point, value).unwrap();
-            assert_eq!(opening.wire[584..], proof[2840..6096]);
-            Self {
-                plan: Plan::parse(PLAN).unwrap(),
-                public: public
-                    .chunks_exact(8)
-                    .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
-                    .collect(),
-                r,
-                m,
-                draws,
-                indices,
-                sizes: (n0, n1),
-                point,
-                value,
-                context,
-                tape: pcs::coins(&opening.trace, before),
-                algebra: algebra(&opening.wire, &opening.trees),
-                sample,
-            }
-        }
+
+    impl<P: Paths> Fixed<P> {
         fn v(&self) -> &[F] {
-            &self.m[24..]
-        }
-        fn tape(&self) -> Tape {
-            s03_tape(
-                self.m.clone(),
-                &self.draws,
-                &self.indices,
-                self.sizes.0,
-                self.sizes.1,
-            )
+            &self.meta[self.shape.gates + 2..]
         }
         fn high(&self) -> Vec<Vec<K>> {
-            high(&S03, &self.tape())
+            high(self.shape, &self.tape)
         }
-        fn folds(&self) -> Vec<F> {
-            let d = &self.draws;
-            d[11..15].iter().chain(&d[17..21]).copied().collect()
+        fn folds(&self) -> &[F] {
+            &self.tape.low
         }
-        /// The stock opening of another table at this packet's coins.
-        fn open(&self, table: &[u64], value: F, salts: u8) -> Vec<u8> {
-            let c = pcs::commit(table, RATE, [salts; 32], self.context.clone()).unwrap();
-            assert_ne!(c.root(), self.sample.proof[..32]);
-            c.fix_tape(&self.tape);
-            let (wire, trees) = c.open_fixed(&self.point, value).unwrap();
-            algebra(&wire, &trees)
+        fn logical(&self, shares: &[u64]) -> Vec<u64> {
+            let n = self.shape.words;
+            (0..n).map(|i| shares[i] ^ shares[i + n]).collect()
         }
         /// The real wiring prover at this packet's coins.
         fn wire(&self, table: &[u64]) -> (Vec<F>, F) {
+            let g = self.shape.gates;
+            let v = self.v();
+            let selector = 6 + self.shape.word_vars();
             let mut msgs = vec![];
-            let mut coins = std::iter::once(self.m[46]).chain(self.m[24..46].iter().copied());
-            let (u, gamma, eta) = (&self.m[..22], self.m[22], self.m[23]);
-            let reading = wire::prove(&self.plan, table, &self.public, u, gamma, eta, |msg| {
+            let mut coins = core::iter::once(v[selector]).chain(v[..selector].iter().copied());
+            let (u, gamma, eta) = (&self.meta[..g], self.meta[g], self.meta[g + 1]);
+            let reading = self.paths.wire(table, u, gamma, eta, &mut |msg| {
                 msgs.extend_from_slice(msg);
                 coins.next().unwrap()
-            })
-            .unwrap();
+            });
             assert_eq!(coins.next(), None);
             (msgs, reading)
         }
-        /// The real gate prover at this packet's coins: 68 round
+        /// The real gate prover at this packet's coins: the round
         /// coefficients, then the three endpoint readings.
-        fn gates(&self, table: &[u64], masks: &[F]) -> Vec<F> {
-            let gates = self.plan.gates(&table[..N], &self.public).unwrap();
+        fn gates(&self, logical: &[u64], masks: &[F]) -> Vec<F> {
             let mut msgs = vec![];
-            let mut coins = self.m.iter();
-            let abc = gate::prove(&gates, &self.r, masks, |msg| {
+            let mut coins = self.meta.iter();
+            let abc = self.paths.gates(logical, &self.r, masks, &mut |msg| {
                 msgs.extend_from_slice(msg);
                 *coins.next().unwrap()
-            })
-            .unwrap();
+            });
             msgs.extend(abc);
             msgs
         }
-        // The final wiring pair follows from the gate fields, the first 43
+        // The final wiring pair follows from the gate fields, the free
         // wiring fields and the reading by an invertible 2 x 2 system.
         fn last(&self, g: &[F], w: &[F], value: F) -> [F; 2] {
-            let (u, gamma, eta, v) = (&self.m[..22], self.m[22], self.m[23], self.v());
+            let n = self.shape.gates;
+            let (u, gamma, eta, v) = (&self.meta[..n], self.meta[n], self.meta[n + 1], self.v());
             let mut s = Z;
             let mut at = 0;
             for (i, &x) in u.iter().enumerate() {
@@ -1314,41 +1291,32 @@ mod tests {
                 s = round(s, &g[at..end], x);
                 at = end;
             }
-            let (a, b, c) = (g[68], g[69], g[70]);
+            let (a, b, c) = (g[at], g[at + 1], g[at + 2]);
             let weight = self.r.iter().zip(u).fold(I, |z, (&x, &y)| z * (I + x + y));
             let projected = a + gamma * (b + gamma * c) + eta * (s + weight * (a * b + c));
-            let mut sum = w[0] + v[22] * projected;
-            let mut scale = v[22];
+            let selector = 6 + self.shape.word_vars();
+            let mut sum = w[0] + v[selector] * projected;
+            let mut scale = v[selector];
             for (i, msg) in w[1..].chunks_exact(2).enumerate() {
                 sum = round(sum, msg, v[i]);
                 scale *= v[i];
             }
             let at = |x| {
-                let mut p = v.to_vec();
-                p[21] = x;
-                wire::evaluate(&self.plan, &self.public, u, gamma, eta, &p)
+                let mut p = v[..selector].to_vec();
+                p[selector - 1] = x;
+                self.paths.terminal(u, gamma, eta, &p)
             };
             let (constant, w0) = at(Z);
             let (_, w1) = at(I);
             sum += scale * constant;
-            let t = v[21];
+            let t = v[selector - 1];
             let inv = (t * w0 + (I + t) * w1).invert_or_zero();
             assert_ne!(inv, Z);
             let y0 = (sum * t + w1 * value) * inv;
             let y1 = (sum * (I + t) + w0 * value) * inv;
             [w0 * y0, (w0 + w1) * (y0 + y1)]
         }
-    }
 
-    /// What a sampler with no witness emits at a tape: 71 uniform gate
-    /// fields, 43 uniform wiring fields, a uniform table, and what follows.
-    struct View {
-        gates: Vec<F>,
-        wire: Vec<F>,
-        table: Vec<u64>,
-        value: F,
-    }
-    impl Fixed {
         // Deterministic expansion only exercises the sampler. The
         // distribution theorem is about independent uniform coordinates.
         fn sampled(&self, coins: [u8; 32]) -> View {
@@ -1357,9 +1325,9 @@ mod tests {
                 block += 1;
                 keccak(&[&coins[..], &block.to_le_bytes()].concat())
             };
-            let gates: Vec<F> = (0..71).map(|_| field(&random())).collect();
-            let mut wire: Vec<F> = (0..43).map(|_| field(&random())).collect();
-            let table: Vec<u64> = (0..N / 2)
+            let gates: Vec<F> = (0..self.shape.masks).map(|_| field(&random())).collect();
+            let mut wire: Vec<F> = (0..self.shape.fields()).map(|_| field(&random())).collect();
+            let table: Vec<u64> = (0..self.shape.words / 2)
                 .flat_map(|_| {
                     let h = random();
                     [0, 8, 16, 24].map(|i| u64::from_le_bytes(h[i..i + 8].try_into().unwrap()))
@@ -1377,36 +1345,39 @@ mod tests {
 
         /// Prover coins for the real witness under which the gate, wiring
         /// and opening measurements equal the sampled view. Returns the
-        /// committed shares and the 71 gate masks. Every step is checked on
-        /// its dense image, not on a pivot count.
+        /// committed shares and the gate masks. Every step is checked on its
+        /// dense image, not on a pivot count.
         fn couple(&self, view: &View) -> (Vec<u64>, Vec<F>) {
+            let s = self.shape;
+            let (n, l, lanes) = (s.words, s.block(), 1usize << s.group);
+            let rounds = s.masks - 3;
             let v = self.v();
-            let mut used = self.plan.used_words();
-            for i in 0..71 {
+            let mut used = self.used.clone();
+            for i in 0..s.masks {
                 for j in 0..3 {
-                    used[65024 + 4 * i + j] = true;
+                    used[s.mask_at + 4 * i + j] = true;
                 }
             }
             // The witness words alone, then gate masks solved in two steps.
-            let mut trace = self.plan.build(&self.sample.words).unwrap();
-            let mut masks = vec![Z; 71];
-            let init = self.gates(&trace, &masks);
-            let t = self.m[0];
+            let mut trace = self.witness.clone();
+            let mut masks = vec![Z; s.masks];
+            let init = self.gates(&trace[..n], &masks);
+            let t = self.meta[0];
             let inv = (t * (I + t)).invert_or_zero();
             for j in 0..3 {
-                masks[j] = inv * (init[68 + j] + view.gates[68 + j]);
+                masks[j] = inv * (init[rounds + j] + view.gates[rounds + j]);
             }
-            let shifted = self.gates(&trace, &masks);
-            for j in 0..68 {
+            let shifted = self.gates(&trace[..n], &masks);
+            for j in 0..rounds {
                 masks[j + 3] = shifted[j] + view.gates[j];
             }
             for (i, &x) in masks.iter().enumerate() {
-                trace[65024 + 4 * i..][..3].copy_from_slice(&to_bits(x));
+                trace[s.mask_at + 4 * i..][..3].copy_from_slice(&to_bits(x));
             }
             let base = trace.clone();
             let h = self.high();
             let folds = self.folds();
-            let l = expand(&eq(&folds));
+            let lows = expand(&eq(folds));
             let mut diff: Vec<K> = view
                 .table
                 .iter()
@@ -1415,14 +1386,14 @@ mod tests {
                 .collect();
             // Take the sampler's second share and repair the low projection
             // on the spare logical words of each block.
-            for i in 0..N {
-                diff[i] = diff[i] + diff[N + i];
-                diff[N + i] = O;
+            for i in 0..n {
+                diff[i] = diff[i] + diff[n + i];
+                diff[n + i] = O;
             }
-            for (block, flags) in diff[..N].chunks_exact_mut(L).zip(used.chunks_exact(L)) {
-                let free: Vec<_> = (0..L).filter(|&j| !flags[j]).collect();
+            for (block, flags) in diff[..n].chunks_exact_mut(l).zip(used.chunks_exact(l)) {
+                let free: Vec<_> = (0..l).filter(|&j| !flags[j]).collect();
                 let mut a = Vec::new();
-                for row in &l {
+                for row in &lows {
                     let mut line: Vec<_> = free.iter().map(|&i| row[i]).collect();
                     line.push(dot(row, block));
                     a.push(line);
@@ -1432,19 +1403,20 @@ mod tests {
                 for (i, j) in piv.into_iter().enumerate() {
                     block[free[j]] += a[i][free.len()];
                 }
-                assert!(l.iter().all(|r| dot(r, block) == O));
+                assert!(lows.iter().all(|r| dot(r, block) == O));
             }
-            // One right inverse of the high map for all 256 low columns.
+            // One right inverse of the high map for all low columns. The
+            // 512 high positions pair up as i and 256 + i.
             let free: Vec<_> = used
-                .chunks_exact(L)
+                .chunks_exact(l)
                 .enumerate()
                 .filter_map(|(i, b)| (!b.contains(&true)).then_some(i))
                 .collect();
-            let width = L + free.len();
+            let width = 256 + free.len();
             let mut a = Vec::new();
             for row in &h {
-                let mut line: Vec<_> = (0..L)
-                    .map(|j| row[j] + row[L + j])
+                let mut line: Vec<_> = (0..256)
+                    .map(|j| row[j] + row[256 + j])
                     .chain(free.iter().map(|&i| row[i]))
                     .collect();
                 line.extend(measure(row, &diff));
@@ -1455,15 +1427,16 @@ mod tests {
             assert!(piv.iter().all(|&j| j < width));
             for (&p, row) in piv.iter().zip(&a) {
                 for (i, &x) in row[width..].iter().enumerate() {
-                    if p < L {
-                        diff[p * L + i] += x;
-                        diff[N + p * L + i] += x;
+                    if p < 256 {
+                        diff[p * l + i] += x;
+                        diff[n + p * l + i] += x;
                     } else {
-                        diff[free[p - L] * L + i] += x;
+                        diff[free[p - 256] * l + i] += x;
                     }
                 }
             }
-            // A correction from the joint kernel sets the 43 free wiring fields.
+            // A correction from the joint kernel sets the free wiring fields:
+            // one D ⊗ E per kernel vector the screen takes.
             let rebuild = |trace: &mut [u64], diff: &[K]| {
                 for ((x, &s), d) in trace.iter_mut().zip(&view.table).zip(diff) {
                     *x = s ^ d.to_bits();
@@ -1473,63 +1446,75 @@ mod tests {
             let (current, reading) = self.wire(&trace);
             assert_eq!(reading, view.value);
             let mut target = [0u64; WIDTH];
-            for j in 0..NF {
+            for j in 0..s.fields() {
                 target[3 * j..3 * j + 3].copy_from_slice(&to_bits(current[j] + view.wire[j]));
             }
-            let f = (0..width).rev().find(|i| !piv.contains(i)).unwrap();
-            let x = kernel_row(&a, &piv, f);
-            let mut d = x[..L].to_vec();
-            d.extend_from_slice(&x[..L]);
-            for (&i, &val) in free.iter().zip(&x[L..width]) {
-                d[i] += val;
-            }
-            let forms = |emit: &mut dyn FnMut(usize, usize, &[Term])| {
-                self.plan.forms(&[0; 44], |i, side, _, terms| emit(i, side, terms))
-            };
-            let sparse = wire_coefficients(&S03, &forms, &self.m);
+            let chosen: Vec<_> = (0..width)
+                .rev()
+                .filter(|i| !piv.contains(i))
+                .take(s.vectors)
+                .collect();
+            assert_eq!(chosen.len(), s.vectors);
+            let vectors: Vec<Vec<K>> = chosen
+                .into_iter()
+                .map(|f| {
+                    let x = kernel_row(&a, &piv, f);
+                    let mut d = x[..256].to_vec();
+                    d.extend_from_slice(&x[..256]);
+                    for (&i, &val) in free.iter().zip(&x[256..width]) {
+                        d[i] += val;
+                    }
+                    d
+                })
+                .collect();
+            let forms = |emit: &mut dyn FnMut(usize, usize, &[Term])| self.paths.forms(emit);
+            let sparse = wire_coefficients(s, &forms, &self.meta);
             let mut ws = vec![sparse.folded(v)];
-            for i in 0..16 {
+            for i in 0..s.word_vars() {
                 ws.push(collapse(&ws[i], v[6 + i]));
             }
-            let first = expand(&eq(&folds[..4]));
-            let coeffs = solve(
-                filtered(&S03, &d, &ws, v, &first, &sparse).unwrap(),
-                target,
-            );
+            let first = expand(&eq(&folds[..s.group]));
+            let mut basis = Vec::new();
+            for d in &vectors {
+                basis.extend(filtered(s, d, &ws, v, &first, &sparse).unwrap());
+            }
+            let coeffs = solve(basis, target, s.width());
             let mut low: Vec<Vec<_>> = first.iter().map(|r| r[4..].to_vec()).collect();
             let lp = reduce(&mut low);
-            let mut e = vec![O; L];
             let mut k = 0;
-            for block in e.chunks_exact_mut(16) {
-                for j in 0..12 {
-                    if lp.contains(&j) {
-                        continue;
+            for d in &vectors {
+                let mut e = vec![O; l];
+                for block in e.chunks_exact_mut(lanes) {
+                    for j in 0..lanes - 4 {
+                        if lp.contains(&j) {
+                            continue;
+                        }
+                        let w = K::new(coeffs[k]);
+                        k += 1;
+                        block[4 + j] = w;
+                        for (i, &pivot) in lp.iter().enumerate() {
+                            block[4 + pivot] += low[i][j] * w;
+                        }
                     }
-                    let w = K::new(coeffs[k]);
-                    k += 1;
-                    block[4 + j] = w;
-                    for (i, &pivot) in lp.iter().enumerate() {
-                        block[4 + pivot] += low[i][j] * w;
+                    assert!(first.iter().all(|r| dot(r, block) == O));
+                }
+                for (row, &weight) in diff.chunks_exact_mut(l).zip(d) {
+                    for (x, &y) in row.iter_mut().zip(&e) {
+                        *x += weight * y;
                     }
                 }
-                assert!(first.iter().all(|r| dot(r, block) == O));
             }
-            assert_eq!(k, EXTRA);
-            for (row, &weight) in diff.chunks_exact_mut(L).zip(&d) {
-                for (x, &y) in row.iter_mut().zip(&e) {
-                    *x += weight * y;
-                }
-            }
+            assert_eq!(k, coeffs.len());
             assert!(h.iter().all(|r| measure(r, &diff).iter().all(|&x| x == O)));
-            for block in diff.chunks_exact(L) {
-                assert!(l.iter().all(|r| dot(r, block) == O));
+            for block in diff.chunks_exact(l) {
+                assert!(lows.iter().all(|r| dot(r, block) == O));
             }
             rebuild(&mut trace, &diff);
-            // The result is a table the wallet could have committed for this
+            // The result is a table the prover could have committed for this
             // witness: every used logical word and gate mask is unchanged.
-            for i in 0..N {
+            for i in 0..n {
                 if used[i] {
-                    assert_eq!(trace[i] ^ trace[N + i], base[i]);
+                    assert_eq!(trace[i] ^ trace[n + i], base[i]);
                 }
             }
             (trace, masks)
@@ -1537,22 +1522,23 @@ mod tests {
     }
 
     // Retain the generator coefficients through panel elimination. The last
-    // row is a target only. It may never be selected as a pivot.
-    fn solve(basis: Vec<Col>, target: Col) -> [u64; EXTRA] {
-        const LEN: usize = WIDTH + EXTRA;
-        assert_eq!(basis.len(), 64 * EXTRA);
+    // row is a target only. It may never be selected as a pivot. `width`
+    // counts the target's nonzero limbs; one coefficient word per 64 rows.
+    fn solve(basis: Vec<Col>, target: Col, width: usize) -> Vec<u64> {
+        assert!(basis.len().is_multiple_of(64));
+        let len = WIDTH + basis.len() / 64;
         let n = basis.len();
-        let mut a = vec![[0u64; LEN]; n + 1];
+        let mut a = vec![vec![0u64; len]; n + 1];
         for (j, x) in basis.into_iter().enumerate() {
             a[j][..WIDTH].copy_from_slice(&x);
             a[j][WIDTH + j / 64] = 1u64 << (j % 64);
         }
         a[n][..WIDTH].copy_from_slice(&target);
-        let mut map = vec![[0u64; LEN]; 256];
-        for panel in 0..8 * WIDTH {
+        let mut map = vec![vec![0u64; len]; 256];
+        for panel in 0..8 * width {
             let col = panel / 8;
             let at = panel * 8;
-            let code = |x: &[u64; LEN]| ((x[col] >> (panel % 8 * 8)) & 255) as usize;
+            let code = |x: &[u64]| ((x[col] >> (panel % 8 * 8)) & 255) as usize;
             let mut valid = [false; 256];
             valid[0] = true;
             let mut keys = vec![0];
@@ -1566,7 +1552,7 @@ mod tests {
                 for q in 0..keys.len() {
                     let old = keys[q];
                     let new = old ^ key;
-                    for k in col..LEN {
+                    for k in col..len {
                         map[new][k] = map[old][k] ^ a[pos][k];
                     }
                     valid[new] = true;
@@ -1586,8 +1572,8 @@ mod tests {
                 }
             }
         }
-        assert_eq!(a[n][..WIDTH], [0; WIDTH]);
-        a[n][WIDTH..].try_into().unwrap()
+        assert!(a[n][..WIDTH].iter().all(|&x| x == 0));
+        a[n].split_off(WIDTH)
     }
 
     /// Does the released opening depend on the table only through the two
@@ -1596,12 +1582,11 @@ mod tests {
     /// uniformly and run the stock Plonky3 opening again at the real
     /// packet's own coins. A change in any opened field element or row would
     /// show the screen is not looking at the whole opening.
-    #[test]
-    fn opening_ignores_the_modeled_kernel() {
-        let fixed = Fixed::new([73; 32]);
+    pub(crate) fn opening_ignores_the_modeled_kernel<P: Paths>(fixed: &Fixed<P>, name: &str) {
+        let (n, l) = (fixed.shape.words, fixed.shape.block());
         let across = kernel(fixed.high());
-        let within = kernel(expand(&eq(&fixed.folds())));
-        assert_eq!((across[0].len(), within[0].len()), (512, 256));
+        let within = kernel(expand(&eq(fixed.folds())));
+        assert_eq!((across[0].len(), within[0].len()), (512, l));
         let mut state = 0x243f6a8885a308d3u64;
         let mut next = || {
             state ^= state << 13;
@@ -1610,18 +1595,20 @@ mod tests {
             K::new(state)
         };
         let rerun = |shift: &[K], salts: u8| {
-            let table = &fixed.sample.table;
-            let moved: Vec<u64> = table
+            let moved: Vec<u64> = fixed
+                .table
                 .iter()
                 .zip(shift)
                 .map(|(&x, d)| x ^ d.to_bits())
                 .collect();
             let bits: Vec<u64> = shift.iter().map(|d| d.to_bits()).collect();
-            fixed.open(&moved, fixed.value + read(&bits, fixed.v()), salts)
+            fixed
+                .paths
+                .open(&moved, fixed.value + read(&bits, fixed.v()), salts)
         };
         for trial in 0..2 {
             // A uniform element of kernel(across) ⊗ kernel(within).
-            let mut mixed = vec![vec![O; 256]; across.len()];
+            let mut mixed = vec![vec![O; l]; across.len()];
             for row in &mut mixed {
                 for e in &within {
                     let c = next();
@@ -1630,17 +1617,17 @@ mod tests {
                     }
                 }
             }
-            let mut shift = vec![O; 2 * N];
+            let mut shift = vec![O; 2 * n];
             for (d, row) in across.iter().zip(&mixed) {
                 for (g, &dg) in d.iter().enumerate() {
                     if dg != O {
-                        for (x, &y) in shift[256 * g..256 * (g + 1)].iter_mut().zip(row) {
+                        for (x, &y) in shift[l * g..l * (g + 1)].iter_mut().zip(row) {
                             *x += dg * y;
                         }
                     }
                 }
             }
-            assert!(shift.iter().filter(|&&x| x != O).count() > N);
+            assert!(shift.iter().filter(|&&x| x != O).count() > n);
             assert_eq!(
                 rerun(&shift, 10 + trial),
                 fixed.algebra,
@@ -1649,11 +1636,11 @@ mod tests {
         }
         // Control: one word outside the kernel moves the opening, here
         // with the claimed reading corrected so the stock prover proceeds.
-        let mut shift = vec![O; 2 * N];
+        let mut shift = vec![O; 2 * n];
         shift[12345] = next();
         assert_ne!(rerun(&shift, 20), fixed.algebra);
         eprintln!(
-            "{} algebraic bytes unchanged on 2 uniform samples of a {} x {} kernel",
+            "{name}: {} algebraic bytes unchanged on 2 uniform samples of a {} x {} kernel",
             fixed.algebra.len(),
             across.len(),
             within.len()
@@ -1667,39 +1654,143 @@ mod tests {
     /// under which the real gate prover, the real wiring prover and the
     /// stock Plonky3 opening produce exactly the sampler's field elements
     /// and rows. The sampler's opening is the stock opening of its table.
-    #[test]
-    fn sampled_views_are_real_prover_outputs() {
-        let fixed = Fixed::new([73; 32]);
+    pub(crate) fn sampled_views_are_real_prover_outputs<P: Paths>(fixed: &Fixed<P>, name: &str) {
+        let (g, w) = (fixed.shape.masks, fixed.shape.fields());
         // The released packet itself satisfies the same determined pair.
-        let f: Vec<F> = fixed.sample.proof[32..2840]
-            .chunks_exact(24)
-            .map(field)
-            .collect();
-        assert_eq!(fixed.last(&f[..71], &f[71..114], f[116]), f[114..116]);
-        assert_eq!(f[116], fixed.value);
+        let f = &fixed.fields;
+        assert_eq!(f.len(), g + w + 3);
+        assert_eq!(fixed.last(&f[..g], &f[g..g + w], f[g + w + 2]), f[g + w..g + w + 2]);
+        assert_eq!(f[g + w + 2], fixed.value);
         for trial in 0..2u8 {
             let view = fixed.sampled([200 + trial; 32]);
             let (table, masks) = fixed.couple(&view);
             assert_eq!(
-                fixed.gates(&table_logical(&table), &masks),
+                fixed.gates(&fixed.logical(&table), &masks),
                 view.gates,
                 "gate fields"
             );
             let (wiring, reading) = fixed.wire(&table);
-            assert_eq!(wiring, view.wire, "45 wiring fields");
+            assert_eq!(wiring, view.wire, "wiring fields");
             assert_eq!(reading, view.value);
-            let real = fixed.open(&table, reading, 30 + trial);
-            let sampler = fixed.open(&view.table, view.value, 40 + trial);
+            let real = fixed.paths.open(&table, reading, 30 + trial);
+            let sampler = fixed.paths.open(&view.table, view.value, 40 + trial);
             assert_eq!(real, sampler, "opening fields and rows");
             assert_ne!(real, fixed.algebra);
         }
         eprintln!(
-            "2 sampled views reproduced by the real prover paths: 71 gate, 45 wiring, {} opening bytes",
+            "{name}: 2 sampled views reproduced by the real prover paths: {g} gate, {} wiring, {} opening bytes",
+            w + 2,
             fixed.algebra.len()
         );
     }
-    fn table_logical(shares: &[u64]) -> Vec<u64> {
-        (0..N).map(|i| shares[i] ^ shares[i + N]).collect()
+}
+
+#[cfg(all(test, workshop_p3, p3_salted, p3_folded, p3_rate8))]
+mod tests {
+    use super::super::{
+        HALF, PLAN, RATE, decode, draw, hash as keccak, p3_native_gate as gate,
+        p3_native_pcs as pcs, p3_native_wire as wire, program, salted, sample, seed,
+    };
+    use super::measured::{self, Fixed, Paths, Round};
+    use super::*;
+
+    const N: usize = HALF;
+
+    /// The S03 prover paths at one released transfer.
+    struct Transfer {
+        plan: Plan,
+        public: Vec<u64>,
+        point: Vec<F>,
+        context: Vec<u8>,
+        root: [u8; 32],
+        tape: Vec<[u8; 32]>,
+    }
+    fn algebra(wire: &[u8], trees: &[pcs::Tree; 3]) -> Vec<u8> {
+        let mut out = [&wire[584..2336], &wire[2368..2584], &wire[2616..3840]].concat();
+        for tree in trees {
+            out.extend_from_slice(&tree.rows);
+        }
+        out
+    }
+    impl Paths for Transfer {
+        fn gates(&self, logical: &[u64], r: &[F], masks: &[F], round: Round) -> [F; 3] {
+            let gates = self.plan.gates(logical, &self.public).unwrap();
+            gate::prove(&gates, r, masks, round).unwrap()
+        }
+        fn wire(&self, shares: &[u64], u: &[F], gamma: F, eta: F, round: Round) -> F {
+            wire::prove(&self.plan, shares, &self.public, u, gamma, eta, round).unwrap()
+        }
+        fn terminal(&self, u: &[F], gamma: F, eta: F, point: &[F]) -> (F, F) {
+            wire::evaluate(&self.plan, &self.public, u, gamma, eta, point)
+        }
+        fn open(&self, shares: &[u64], value: F, salts: u8) -> Vec<u8> {
+            let c = pcs::commit(shares, RATE, [salts; 32], self.context.clone()).unwrap();
+            assert_ne!(c.root(), self.root);
+            c.fix_tape(&self.tape);
+            let (wire, trees) = c.open_fixed(&self.point, value).unwrap();
+            algebra(&wire, &trees)
+        }
+        fn forms(&self, emit: &mut dyn FnMut(usize, usize, &[Term])) {
+            self.plan.forms(&[0; 44], |i, side, _, terms| emit(i, side, terms))
+        }
+    }
+
+    /// One real S03 packet, its complete public tape and the stock
+    /// opening's own digests.
+    fn transfer(entropy: [u8; 32]) -> Fixed<Transfer> {
+        let mut sample = sample(entropy);
+        for i in 0..N {
+            sample.table[i] ^= sample.table[i + N];
+        }
+        let (public, proof) = (&sample.public, &sample.proof);
+        let (m, draws, indices, n0, n1) =
+            transcript(PLAN, &program(), public, proof, RATE, true).unwrap();
+        let mut state = salted::digest::<4>(&[program().as_slice(), public, &proof[..32]].concat());
+        let r = (0..22).map(|_| draw(&mut state, &[])).collect();
+        let point: Vec<F> = m[24..].iter().rev().copied().collect();
+        let value = decode(&proof[2816..2840]);
+        let context = [program().as_slice(), public.as_slice()].concat();
+        // Reproduce the packet's own opening and read off its coins.
+        let salts = seed(7, &sample.entropy, public, &sample.words);
+        let real = pcs::commit(&sample.table, RATE, salts, context.clone()).unwrap();
+        assert_eq!(real.root(), proof[..32]);
+        let before = real.drawn();
+        let opening = real.open(&point, value).unwrap();
+        assert_eq!(opening.wire[584..], proof[2840..6096]);
+        let plan = Plan::parse(PLAN).unwrap();
+        Fixed {
+            shape: &S03,
+            tape: s03_tape(m.clone(), &draws, &indices, n0, n1),
+            meta: m,
+            r,
+            witness: plan.build(&sample.words).unwrap(),
+            used: plan.used_words(),
+            fields: proof[32..2840].chunks_exact(24).map(field).collect(),
+            value,
+            algebra: algebra(&opening.wire, &opening.trees),
+            paths: Transfer {
+                public: public
+                    .chunks_exact(8)
+                    .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+                    .collect(),
+                plan,
+                point,
+                context,
+                root: proof[..32].try_into().unwrap(),
+                tape: pcs::coins(&opening.trace, before),
+            },
+            table: sample.table,
+        }
+    }
+
+    #[test]
+    fn opening_ignores_the_modeled_kernel() {
+        measured::opening_ignores_the_modeled_kernel(&transfer([73; 32]), "S03");
+    }
+
+    #[test]
+    fn sampled_views_are_real_prover_outputs() {
+        measured::sampled_views_are_real_prover_outputs(&transfer([73; 32]), "S03");
     }
 
     /// The S03 packet and the screen's report at one fixed seed. A change

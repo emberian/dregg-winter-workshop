@@ -2,7 +2,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 use super::{Circuit, ORDINARY, Permutation, Request};
 use super::{OUTER_BYTES, Verified, encode, salted};
-use p3_binary_field::Poly64 as K;
+use p3_binary_field::{Poly64 as K, Poly192 as F};
 use p3_symmetric::CryptographicHasher;
 use p3_whir::QueryOpenings;
 use std::sync::{Arc, Mutex};
@@ -10,12 +10,39 @@ use std::sync::{Arc, Mutex};
 use std::{fs, path::Path};
 
 #[derive(Clone, Default)]
-pub(super) struct Recorder(Arc<Mutex<Vec<u8>>>);
+pub(super) struct Recorder(
+    Arc<Mutex<Vec<u8>>>,
+    // Externally fixed public coins for the measurements of the screen.
+    #[cfg(test)] Arc<Mutex<Option<std::collections::VecDeque<[u8; 32]>>>>,
+);
 
 impl Recorder {
     /// Every hash call so far: u32-LE length, message, digest.
     pub(super) fn recorded(&self) -> Vec<u8> {
         self.0.lock().map(|r| r.clone()).unwrap_or_default()
+    }
+    /// The digests of every hash call so far, in order.
+    #[cfg(test)]
+    pub(super) fn digests(&self) -> Vec<[u8; 32]> {
+        let trace = self.recorded();
+        let mut rest = &trace[..];
+        let mut out = Vec::new();
+        while !rest.is_empty() {
+            let n = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+            out.push(rest[4 + n..36 + n].try_into().unwrap());
+            rest = &rest[36 + n..];
+        }
+        out
+    }
+    /// Answer every later hash call with the next of these digests.
+    #[cfg(test)]
+    pub(super) fn fix(&self, tape: &[[u8; 32]]) {
+        *self.1.lock().unwrap() = Some(tape.iter().copied().collect());
+    }
+    /// Whether every fixed digest was drawn.
+    #[cfg(test)]
+    pub(super) fn drained(&self) -> bool {
+        self.1.lock().unwrap().as_ref().is_none_or(|t| t.is_empty())
     }
 }
 
@@ -23,6 +50,11 @@ impl CryptographicHasher<u8, [u8; 32]> for Recorder {
     fn hash_iter<I: IntoIterator<Item = u8>>(&self, input: I) -> [u8; 32] {
         let preimage: Vec<_> = input.into_iter().collect();
         let digest = salted::digest::<2>(&preimage);
+        #[cfg(test)]
+        let digest = match self.1.lock().unwrap().as_mut() {
+            Some(tape) => tape.pop_front().expect("fixed tape exhausted"),
+            None => digest,
+        };
         let mut output = self.0.lock().unwrap();
         output.extend_from_slice(&u32::try_from(preimage.len()).unwrap().to_le_bytes());
         output.extend_from_slice(&preimage);
@@ -69,20 +101,24 @@ pub(super) struct Frame {
     pub trace: Vec<u8>,
 }
 
-pub(super) fn frame(
-    packet: &[u8],
-    verified: &Verified,
-    recorder: Recorder,
-) -> Result<Frame, String> {
+/// The opening of one packet in EVM order: the 4,408-byte wire (root, claim
+/// point, tensor rows, out-of-domain answers, the second root, sumchecks and
+/// final polynomial), then the opened rows, their salts and the siblings.
+pub(super) struct Layout {
+    pub wire: Vec<u8>,
+    pub rows: Vec<u8>,
+    pub salts: Vec<u8>,
+    pub siblings: Vec<u8>,
+}
+
+pub(super) fn layout(root: &[u8], point: &[F], proof: &salted::Proof) -> Result<Layout, String> {
     let mut all_rows = Vec::new();
     let mut all_salts = Vec::new();
     let mut all_siblings = Vec::new();
     let mut wire = Vec::with_capacity(4408);
-    let root = &packet[..32];
     wire.extend_from_slice(root);
-    wire.extend(encode(&verified.point));
+    wire.extend(encode(point));
 
-    let proof = &verified.opening;
     let [entity] = proof.reduction.claims.as_slice() else {
         return Err("expected one tensor claim".into());
     };
@@ -169,7 +205,33 @@ pub(super) fn frame(
     if wire.len() != wire_size {
         return Err(format!("unexpected opening length {}", wire.len()));
     }
+    Ok(Layout {
+        wire,
+        rows: all_rows,
+        salts: all_salts,
+        siblings: all_siblings,
+    })
+}
 
+/// The field elements an opening sends and the rows it opens: the layout
+/// without its two roots, the claim point, salts and siblings.
+#[cfg(test)]
+pub(super) fn algebra(point: &[F], proof: &salted::Proof) -> Result<Vec<u8>, String> {
+    let l = layout(&[0; 32], point, proof)?;
+    Ok([&l.wire[536..2384], &l.wire[2416..4408], &l.rows].concat())
+}
+
+pub(super) fn frame(
+    packet: &[u8],
+    verified: &Verified,
+    recorder: Recorder,
+) -> Result<Frame, String> {
+    let Layout {
+        wire,
+        rows,
+        salts,
+        siblings,
+    } = layout(&packet[..32], &verified.point, &verified.opening)?;
     let trace = recorder.0.lock().map_err(|_| "poisoned record")?.clone();
     let mut ring = encode(&[verified.value]);
     ring.extend_from_slice(&wire[32..2072]);
@@ -181,9 +243,9 @@ pub(super) fn frame(
         &packet[..OUTER_BYTES],
         &wire[536..],
         &advice,
-        &all_rows,
-        &all_salts,
-        &all_siblings,
+        &rows,
+        &salts,
+        &siblings,
     ]
     .concat();
     Ok(Frame { wire, body, trace })

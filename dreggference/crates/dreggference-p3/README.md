@@ -201,8 +201,8 @@ What is established, and how:
 Still open for S03: Lean definitions of the opening and wiring measurements, a
 proof that the screen implies the certificate, the pointwise implementation link,
 and the hash layer (salted leaves, seed expansion, Fiat–Shamir). ExitP is checked
-before release, not proved, and has none of the sampled-view tests yet; the EVM
-verifier still reads its previous (4, 3, 3) opening layout.
+before release, not proved; its two sampled-view tests (`exitp_*` in
+src/p3_exit.rs, the S03 tests at ExitP's shape) have no recorded run yet.
 
 ## Reproduce the funded run
 
