@@ -450,7 +450,6 @@ impl<'a> EndpointIvc<'a> {
         &self,
         from: Frontier,
         counts: [u64; 2],
-        profile: dsig_sheetpan::transition::join::prefix::FoldProfile,
     ) -> Result<dsig_sheetpan::transition::join::Graph<'_>, StepError> {
         use dsig_sheetpan::transition::join::{Graph, Node, Source};
         let lanes = self.relation.ports().lanes as u64;
@@ -467,9 +466,7 @@ impl<'a> EndpointIvc<'a> {
                 steps: counts[1],
             },
         ];
-        Ok(Graph::new(&self.relation, &nodes)?
-            .bridge()?
-            .with_fold_profile(profile))
+        Graph::new(&self.relation, &nodes)?.bridge()
     }
 
     /// Pin both endpoints and the count from outside the proof.

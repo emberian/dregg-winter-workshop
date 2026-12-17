@@ -5,7 +5,6 @@ use super::*;
 use crate::word_ivc::sem::{EndpointIvc, Frontier, Invocation};
 use DagPcdError::StatementMismatch;
 
-pub use dsig_sheetpan::transition::join::prefix::FoldProfile;
 #[path = "fp_payment_cycle.rs"]
 mod payment_cycle;
 pub use payment_cycle::{payment_program, Balances, Ops, PaymentRequest, PAYMENT_FRAME_BYTES};
@@ -111,7 +110,7 @@ impl JournalPolicy {
 
 #[derive(Clone, Copy)]
 enum SegmentProof {
-    Folded(FoldProfile),
+    Folded,
     Projected,
 }
 
@@ -183,17 +182,16 @@ impl<'a> EndpointJournal<'a> {
     }
 
     /// Enroll a transparent journal that accepts both full histories
-    /// and two-segment SFR2 suffixes under this exact profile. Its
-    /// genesis history, checkpoint pins and Lair kernel are distinct.
+    /// and two-segment SFR2 suffixes. Its genesis history, checkpoint
+    /// pins and Lair kernel are distinct.
     pub fn segmented(
         key: &'a EndpointIvc<'a>,
         domain: [u8; 32],
         genesis: Root,
-        profile: FoldProfile,
     ) -> Result<Self, DagPcdError> {
         Self::register(
             key.program(),
-            Admission::Inductive(key, genesis, Some(SegmentProof::Folded(profile))),
+            Admission::Inductive(key, genesis, Some(SegmentProof::Folded)),
             domain,
             genesis,
         )
@@ -229,16 +227,11 @@ impl<'a> EndpointJournal<'a> {
         key.extend(position.encode());
         match admission {
             Admission::Payments(_, origin) => origin.bind(&mut key),
-            Admission::Inductive(relation, _, profile) => {
-                if let Some(SegmentProof::Folded(profile)) = profile {
+            Admission::Inductive(relation, _, segments) => {
+                if let Some(SegmentProof::Folded) = segments {
                     key.push(3);
                     key.extend(b"SFR2");
-                    key.push(match profile {
-                        FoldProfile::Standard => 0,
-                        FoldProfile::Compact => 1,
-                        FoldProfile::ThreeStage => 2,
-                    });
-                } else if let Some(SegmentProof::Projected) = profile {
+                } else if let Some(SegmentProof::Projected) = segments {
                     key.push(4);
                     key.extend(b"SFQ1");
                 } else {
@@ -418,7 +411,7 @@ impl<'a> EndpointJournal<'a> {
         split: usize,
         receipt: &[u8],
     ) -> Result<CheckedSuffix, DagPcdError> {
-        let Admission::Inductive(key, _, Some(profile)) = self.admission else {
+        let Admission::Inductive(key, _, Some(segments)) = self.admission else {
             return Err(StatementMismatch("expected segmented journal"));
         };
         let n = u32::try_from(steps.len()).map_err(|_| StatementMismatch("suffix too long"))?;
@@ -432,12 +425,8 @@ impl<'a> EndpointJournal<'a> {
             .ok_or(StatementMismatch("journal count exhausted"))?;
         let (_, current) = self.frontiers()?;
         let (a, b) = steps.split_at(split);
-        let source_profile = match profile {
-            SegmentProof::Folded(p) => p,
-            SegmentProof::Projected => FoldProfile::ThreeStage,
-        };
         let graph = key
-            .segment_join(current, [a.len() as u64, b.len() as u64], source_profile)
+            .segment_join(current, [a.len() as u64, b.len() as u64])
             .map_err(|_| StatementMismatch("invalid journal segments"))?;
         let mid = key
             .extend(current, a)
@@ -446,8 +435,8 @@ impl<'a> EndpointJournal<'a> {
             .extend(mid, b)
             .map_err(|_| StatementMismatch("invalid second segment"))?;
         let outputs = [mid.commitment(), end.commitment()];
-        match profile {
-            SegmentProof::Folded(_) => graph
+        match segments {
+            SegmentProof::Folded => graph
                 .register_folded()
                 .and_then(|k| k.verify_outputs(&outputs, receipt)),
             SegmentProof::Projected => graph

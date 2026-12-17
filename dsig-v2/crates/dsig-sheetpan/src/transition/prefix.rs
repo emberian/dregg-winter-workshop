@@ -64,41 +64,25 @@ const EXTRA: [[&str; 6]; 2] = [
 ];
 const MAGIC: &[u8; 4] = b"SFR2";
 
-/// Receiver-selected output profile. This never changes the source
-/// SDW1 relation, the 22 work bits or the Classical128 target.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FoldProfile {
-    /// Rate 1/8. Smaller encoded domain.
-    Standard,
-    /// Rate 1/16. Minimize expected bytes.
-    Compact,
-    /// Rate 1/16. Reduce directed authentication paths in a successor.
-    ThreeStage,
-}
-
-impl FoldProfile {
-    pub(in crate::transition::join) fn params(
-        self,
-        vars: usize,
-    ) -> Result<dsig_binfield::BinPcsParams, String> {
-        if vars != 29 {
-            return Err("unsupported folded verifier width".into());
-        }
-        let (log_rate, folds) = match self {
-            Self::Standard => (3, vec![6, 3, 3, 2]),
-            Self::Compact => (4, vec![6, 3, 3, 2]),
-            Self::ThreeStage => (4, vec![6, 4, 4]),
-        };
-        dsig_binfield::BinPcsParams::new_with_schedule(
-            vars,
-            log_rate,
-            folds,
-            9,
-            BinTarget::Classical128,
-            22,
-        )
-        .map_err(reason)
+/// PCS of the SFR2 folded verifier: rate 1/16 and the three-stage
+/// schedule [6,4,4], whose directed authentication paths the projected
+/// verifier checks. The source SDW1 relation, the 22 work bits and the
+/// Classical128 target are fixed.
+pub(in crate::transition::join) fn folded_params(
+    vars: usize,
+) -> Result<dsig_binfield::BinPcsParams, String> {
+    if vars != 29 {
+        return Err("unsupported folded verifier width".into());
     }
+    dsig_binfield::BinPcsParams::new_with_schedule(
+        vars,
+        4,
+        vec![6, 4, 4],
+        9,
+        BinTarget::Classical128,
+        22,
+    )
+    .map_err(reason)
 }
 
 struct Evidence {
@@ -400,7 +384,7 @@ fn build(
         &e.trees,
         wiring_only,
     )?;
-    key.pcs = graph.fold_profile.params(key.layout.committed_vars())?;
+    key.pcs = folded_params(key.layout.committed_vars())?;
     let spec = &mut key.spec;
     inputs.internalize(&key.layout, spec, values.len())?;
     let data = inputs.data;
@@ -436,13 +420,6 @@ fn read_outputs(r: &mut Reader<'_>, len: usize, expected: State) -> Result<Vec<S
 }
 
 impl<'a> Graph<'a> {
-    /// Choose before issuance or registration. Never infer the profile
-    /// from a packet or retry a failed verification under another key.
-    pub fn with_fold_profile(mut self, profile: FoldProfile) -> Self {
-        self.fold_profile = profile;
-        self
-    }
-
     fn read_source(
         &self,
         expected: State,

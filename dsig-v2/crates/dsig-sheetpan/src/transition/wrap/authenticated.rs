@@ -1,7 +1,6 @@
 //! Rows that authenticate the entire ThreeStage PCS opening inside a
 //! verifier circuit. The prefix supplies the aligned state, commitment
 //! root and evaluation claim.
-use super::super::prefix::FoldProfile;
 use super::{
     branch, fold_arith, leaves, pathdata, selector, sumcheck, transcript::Ports, twiddle,
 };
@@ -16,7 +15,6 @@ pub(super) const SEGMENTS: [(&str, usize); 4] = [
     ("affine", 24),
     ("twiddles", 18),
 ];
-const PROFILE: FoldProfile = FoldProfile::ThreeStage;
 use super::Rows;
 use super::successor::{Names, SLOTS};
 #[cfg(test)]
@@ -143,7 +141,7 @@ pub(super) fn wire(
     let expected = if compact {
         super::compact_params(p.bit_vars)?
     } else {
-        PROFILE.params(29)?
+        super::super::prefix::folded_params(29)?
     };
     if *p != expected
         || p.queries != shape.draws

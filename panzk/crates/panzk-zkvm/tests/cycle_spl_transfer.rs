@@ -21,7 +21,7 @@
 //! DSIG_THREADS=4 RAYON_NUM_THREADS=4 cargo test --locked -p panzk-zkvm --test cycle_spl_transfer -- --nocapture
 //! ```
 use dsig_sheetpan::StepError;
-use dsig_sheetpan::transition::join::prefix::{FoldProfile, Start};
+use dsig_sheetpan::transition::join::prefix::Start;
 use dsig_sheetpan::transition::join::{Graph, Node, Source};
 use dsig_sheetpan::transition::{Lane, State, Transition};
 use panzk_zkvm::word_ivc::cycle::StepProgram;
@@ -94,8 +94,7 @@ fn anchor(relation: &Transition) -> (Graph<'_>, State, State, Vec<u8>) {
     let graph = Graph::new(relation, &nodes)
         .unwrap()
         .bridge()
-        .unwrap()
-        .with_fold_profile(FoldProfile::ThreeStage);
+        .unwrap();
     let (_, bridge) = graph.prove(&[&first, &second], [31; 32]).unwrap();
     let folded = graph.fold_join(tip, &bridge, [43; 32]).unwrap();
     let projected = graph

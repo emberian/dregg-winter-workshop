@@ -16,7 +16,7 @@
 //! Wall time and peak memory are in the doc comment of the test.
 use dsig_sheetpan::StepError;
 use dsig_sheetpan::transition::join::prefix::{
-    Accepted, Count, Cycle, FoldProfile, Ports, Program, Size, Start,
+    Accepted, Count, Cycle, Ports, Program, Size, Start,
 };
 use dsig_sheetpan::transition::join::{Graph, Node, Source};
 use dsig_sheetpan::transition::{Lane, State, Transition};
@@ -86,7 +86,6 @@ fn graph(relation: &Transition) -> Graph<'_> {
         .unwrap()
         .bridge()
         .unwrap()
-        .with_fold_profile(FoldProfile::ThreeStage)
 }
 
 fn count(n: u64) -> Count {

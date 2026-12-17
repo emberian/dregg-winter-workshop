@@ -14,7 +14,7 @@
 //! DSIG_THREADS=4 RAYON_NUM_THREADS=4 cargo test --locked -p dsig-sheetpan --test cycle_journal -- --nocapture
 //! ```
 use dsig_sheetpan::StepError;
-use dsig_sheetpan::transition::join::prefix::{Count, FoldProfile, Program, Start};
+use dsig_sheetpan::transition::join::prefix::{Count, Program, Start};
 use dsig_sheetpan::transition::join::{Graph, Node, Source};
 use dsig_sheetpan::transition::{Lane, State, Transition};
 use std::time::Instant;
@@ -59,7 +59,6 @@ fn graph(relation: &Transition) -> Graph<'_> {
         .unwrap()
         .bridge()
         .unwrap()
-        .with_fold_profile(FoldProfile::ThreeStage)
 }
 
 fn count(n: u64) -> Count {

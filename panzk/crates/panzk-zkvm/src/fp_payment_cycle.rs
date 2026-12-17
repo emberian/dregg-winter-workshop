@@ -221,7 +221,7 @@ impl<'a> EndpointJournal<'a> {
         }
         let proof = Self::unframe_payment(frame)?;
         let graph = key
-            .segment_join(origin.from, [4, 4], FoldProfile::ThreeStage)
+            .segment_join(origin.from, [4, 4])
             .map_err(|_| StatementMismatch("payment segments"))?;
         let tip = origin.end.commitment();
         let accepted = graph
