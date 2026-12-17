@@ -504,9 +504,9 @@ def growth (n nt D : Nat) : Nat := 4 + 4 * nt + 7 * (n + D) + nt * (n + D)
 /-- **A batch's state at layer `l` in the scratch list**: its last `stateSize` entries are the
 point (`n + l` entries), the claims of the trees still running (by index) and the leaf claims of
 the trees done (the claim in the claims block, the point in the tree's block), and the list has
-room for the remaining layers. -/
-def encBT (dep : Nat → Nat) (n nt D l : Nat) (t : Tok env) (x : BT F) : Prop :=
-  (n + l) + nt + nt * (n + D) ≤ t.s.length ∧ t.s.length + (D - l) * growth n nt D < 2 ^ 40 ∧
+room for the remaining layers below `cap`. -/
+def encBT (cap : Nat) (dep : Nat → Nat) (n nt D l : Nat) (t : Tok env) (x : BT F) : Prop :=
+  (n + l) + nt + nt * (n + D) ≤ t.s.length ∧ t.s.length + (D - l) * growth n nt D < cap ∧
   x.1 = vec t.s (t.s.length - ((n + l) + nt + nt * (n + D))) (n + l) ∧
   (∀ k, k < nt → l < dep k →
     x.2.1 k = t.s.getD (t.s.length - ((n + l) + nt + nt * (n + D)) + n + l + k) zero) ∧
@@ -526,12 +526,12 @@ theorem layer_N (Tr : Trees F) (tagR tagC l : Nat) : (Tr.layer tagR tagC l).N = 
 
 /-- **The compiled layer runs `Trees.layer`** from the batch state at layer `l` to the one at
 layer `l + 1`. -/
-theorem layer_sim (Tr : Trees F) (second : Bool) (n nt D l tagR tagC : Nat) (hTn : Tr.n = n) (hTT : Tr.T = nt)
+theorem layer_sim (cap : Nat) (hcap : cap ≤ 2 ^ 40) (Tr : Trees F) (second : Bool) (n nt D l tagR tagC : Nat) (hTn : Tr.n = n) (hTT : Tr.T = nt)
     (hd : ∀ k, k < nt → (IntMulC.depthOf (Model env) second (UInt64.ofNat k)).toNat = Tr.d k)
     (hnD : n + D < 2 ^ 12) (hlD : l < D) (hnt : nt < 2 ^ 20)
     (htR : ((if second = true then 12 else 10 : UInt64)).toNat = tagR)
     (htC : ((if second = true then 13 else 11 : UInt64)).toNat = tagC) :
-    Sim env (Tr.layer tagR tagC l) (encBT Tr.d n nt D l) (encBT Tr.d n nt D (l + 1))
+    Sim env (Tr.layer tagR tagC l) (encBT cap Tr.d n nt D l) (encBT cap Tr.d n nt D (l + 1))
       (fun t => IntMulC.layer (H := Model env) t second (UInt64.ofNat n) (UInt64.ofNat nt) (UInt64.ofNat D)
         (UInt64.ofNat l)) := by
   refine ⟨layer_mono _ _ _ _ _, ?_⟩

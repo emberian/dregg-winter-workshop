@@ -40,12 +40,12 @@ theorem id_sim {A : Type} (inA : A → Bool) (enc : Tok env → A → Prop) :
   subst hb
   exact ⟨by simp [Red.step], ha⟩
 
-theorem layers_sim (Tr : Trees F) (second : Bool) (n nt D tagR tagC : Nat) (hTn : Tr.n = n) (hTT : Tr.T = nt)
+theorem layers_sim (cap : Nat) (hcap : cap ≤ 2 ^ 40) (Tr : Trees F) (second : Bool) (n nt D tagR tagC : Nat) (hTn : Tr.n = n) (hTT : Tr.T = nt)
     (hd : ∀ k, k < nt → (IntMulC.depthOf (Model env) second (UInt64.ofNat k)).toNat = Tr.d k)
     (hnD : n + D < 2 ^ 12) (hnt : nt < 2 ^ 20)
     (htR : ((if second = true then 12 else 10 : UInt64)).toNat = tagR)
     (htC : ((if second = true then 13 else 11 : UInt64)).toNat = tagC) :
-    ∀ k l, l + k = D → Sim env (batchTreeRed Tr tagR tagC l k) (encBT Tr.d n nt D l) (encBT Tr.d n nt D D)
+    ∀ k l, l + k = D → Sim env (batchTreeRed Tr tagR tagC l k) (encBT cap Tr.d n nt D l) (encBT cap Tr.d n nt D D)
       (fun t => IntMulC.layers (H := Model env) second (UInt64.ofNat n) (UInt64.ofNat nt) (UInt64.ofNat D)
         (UInt64.ofNat l) t) := by
   intro k
@@ -73,7 +73,7 @@ theorem layers_sim (Tr : Trees F) (second : Bool) (n nt D tagR tagC : Nat) (hTn 
       rw [show UInt64.ofNat l + 1 = UInt64.ofNat (l + 1) from (UInt64.ofNat_add l 1).symm]
       rfl
     rw [h]
-    exact (layer_sim Tr second n nt D l tagR tagC hTn hTT hd hnD (by omega) hnt htR htC).comp (ih (l + 1) (by omega))
+    exact (layer_sim cap hcap Tr second n nt D l tagR tagC hTn hTT hd hnD (by omega) hnt htR htC).comp (ih (l + 1) (by omega))
 
 /-- **A phase after pushes that draw nothing and check nothing** runs the same reduction from
 the claims the pushes encode. -/
@@ -90,13 +90,14 @@ theorem Sim.pre {A B : Type} {ρ : Red F A B} {eA eA' : Tok env → A → Prop} 
     obtain ⟨h3, h4⟩ := h2 b hb
     exact ⟨by show (f (g t)).d = _; rw [h3], h4⟩
 
-/-- The start of a batch: the point at `pb` and tree `k`'s claim at `yb + k / div`. -/
-def encStart (n nt D pb yb div : Nat) (t : Tok env) (x : BT F) : Prop :=
+/-- The start of a batch: the point at `pb` and tree `k`'s claim at `yb + k / div`, with room for
+the batch below `cap`. -/
+def encStart (cap n nt D pb yb div : Nat) (t : Tok env) (x : BT F) : Prop :=
   pb + n ≤ t.s.length ∧ (∀ k, k < nt → yb + k / div < t.s.length) ∧
-  t.s.length + n + nt + nt * (n + D) + D * growth n nt D < 2 ^ 40 ∧
+  t.s.length + n + nt + nt * (n + D) + D * growth n nt D < cap ∧
   x.1 = vec t.s pb n ∧ ∀ k, k < nt → x.2.1 k = t.s.getD (yb + k / div) zero
 
-theorem batch_sim (Tr : Trees F) (second : Bool) (n nt D tagR tagC pb yb div : Nat) (hTn : Tr.n = n)
+theorem batch_sim (cap : Nat) (hcap : cap ≤ 2 ^ 40) (Tr : Trees F) (second : Bool) (n nt D tagR tagC pb yb div : Nat) (hTn : Tr.n = n)
     (hTT : Tr.T = nt) (hd : ∀ k, k < nt → (IntMulC.depthOf (Model env) second (UInt64.ofNat k)).toNat = Tr.d k)
     (hd1 : ∀ k, k < nt → 1 ≤ Tr.d k)
     (hnD : n + D < 2 ^ 12) (hnt : nt < 2 ^ 20) (hdiv : div < 2 ^ 20)
@@ -104,9 +105,9 @@ theorem batch_sim (Tr : Trees F) (second : Bool) (n nt D tagR tagC pb yb div : N
     (hD : IntMulC.dMax (Model env) second = UInt64.ofNat D)
     (htR : ((if second = true then 12 else 10 : UInt64)).toNat = tagR)
     (htC : ((if second = true then 13 else 11 : UInt64)).toNat = tagC) :
-    Sim env (batchTreeRed Tr tagR tagC 0 D) (encStart n nt D pb yb div) (encBT Tr.d n nt D D)
+    Sim env (batchTreeRed Tr tagR tagC 0 D) (encStart cap n nt D pb yb div) (encBT cap Tr.d n nt D D)
       (fun t => IntMulC.batch (H := Model env) t second (UInt64.ofNat pb) (UInt64.ofNat yb) (UInt64.ofNat div)) := by
-  have hL := layers_sim Tr second n nt D tagR tagC hTn hTT hd hnD hnt htR htC D 0 (by omega)
+  have hL := layers_sim cap hcap Tr second n nt D tagR tagC hTn hTT hd hnD hnt htR htC D 0 (by omega)
   have hfun : (fun t => IntMulC.batch (H := Model env) t second (UInt64.ofNat pb) (UInt64.ofNat yb) (UInt64.ofNat div))
       = (fun t => IntMulC.layers (H := Model env) second (UInt64.ofNat n) (UInt64.ofNat nt) (UInt64.ofNat D)
           (UInt64.ofNat 0) t) ∘ (fun t =>
