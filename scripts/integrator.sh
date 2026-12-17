@@ -36,7 +36,13 @@ EXCLUDES=(--exclude .git/ --exclude target/ --exclude .lake/ --exclude node_modu
 # Test-profile targets keep line tables only, so they stay small, and are not incremental: a
 # batch build is not an edit loop, and incremental objects at opt-level 3 gave a link failure
 # ("undefined hidden symbol anon.*.llvm") on dreggference-wire's evm-proof lib test.
-TEST_ENV="CARGO_PROFILE_TEST_DEBUG=line-tables-only CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_INCREMENTAL=0"
+TEST_ENV="CARGO_PROFILE_TEST_DEBUG=line-tables-only CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=8"
+# Everything the test loop runs on hbox together stays near its 24 threads (two families of builds
+# at 8 jobs, the SBF build at 4, the web build at 2; two light runs at a time with 4 test threads and
+# 4 rayon threads each unless a gate row sets its own; one heavy run at 8), so the box answers ssh
+# and its timings mean something.
+RUN_ENV="RUST_TEST_THREADS=4 RAYON_NUM_THREADS=4 DSIG_THREADS=4"
+HEAVY_ENV="RAYON_NUM_THREADS=8 DSIG_THREADS=8"
 mkdir -p "$ST/logs" "$GS"
 
 log() { printf '%s %s\n' "$(date '+%H:%M:%S')" "$*" >> "$ST/serve.log"; }
@@ -468,7 +474,7 @@ gate_runs() { # cycle
     fi
     h=$(cat "$ST/buildhost.$kid")
     (
-      rjob "$h" "gr-$cyc-$gid" 6G 20m bash -c "$(gate_cmd "$gid")"
+      JOB_ENV=$RUN_ENV rjob "$h" "gr-$cyc-$gid" 6G 20m bash -c "$(gate_cmd "$gid")"
       if [ "$RC" = 126 ] || [ "$RC" = 127 ]; then
         gset "$gid" note "its executable was gone at $cyc (target cleaned); rebuilt next batch"
       elif cap_stop "$RC" "$ST/logs/gr-$cyc-$gid.log.oom"; then
@@ -479,7 +485,7 @@ gate_runs() { # cycle
       echo "$gid" >> "$ST/pr.$cyc"; progress "$cyc"
     ) &
     running=$((running + 1))
-    if [ "$running" -ge 3 ]; then wait -n; running=$((running - 1)); fi
+    if [ "$running" -ge 2 ]; then wait -n; running=$((running - 1)); fi
   done
   wait
 }
@@ -491,7 +497,7 @@ big() { # heavy gates, one at a time, on hbox (32 GB)
     for g in $(ls "$GS" 2>/dev/null); do [ -n "$(gget "$g" heavy-pending)" ] && { gid=$g; break; }; done
     [ -z "$gid" ] && { sleep 10; continue; }
     cyc=$(gget "$gid" heavy-pending); h=$(gget "$gid" host); rm -f "$GS/$gid/heavy-pending"
-    rjob "${h:-hbox}" "gh-$cyc-$gid" 32G 3h bash -c "$(gget "$gid" cmd)"
+    JOB_ENV=$HEAVY_ENV rjob "${h:-hbox}" "gh-$cyc-$gid" 32G 3h bash -c "$(gget "$gid" cmd)"
     if [ "$RC" = 126 ] || [ "$RC" = 127 ]; then gset "$gid" note "its executable was gone at $cyc (target cleaned); rebuilt next batch"; continue; fi
     gate_result "$gid" "$cyc" "gh-$cyc-$gid" "$RC" "$PEAK"
   done
@@ -509,7 +515,7 @@ sbf_build() { # cycle
   # does not build keeps its last good image and does not hold back the others. qsag's treasury
   # builds as qsag/docs/SOLANA_PQ_CUSTODY.md says (SBPFv3, --ignore-rust-version: its crates
   # declare the workspace's rust 1.99.1, above the platform tools' 1.89).
-  JOB_TARGET=$P/target-sbf rjob hbox "sbf-$1" 16G 1h bash -c "S=\$HOME/.local/share/solana/install/active_release/bin/cargo-build-sbf; mkdir -p $P/sbf/current; bad=''; for m in dreggference/crates/dreggference-program dsig-v2/crates/dsig-solana-sbf dreggference/crates/dreggference-col-dispute qsag/crates/qsag-solana-sbf; do rm -rf $P/sbf/next && mkdir -p $P/sbf/next && echo \"==== \$m\" && x='' && case \$m in qsag/*) x='--arch v3 -- --locked --ignore-rust-version' ;; esac && \$S --manifest-path \$m/Cargo.toml --sbf-out-dir $P/sbf/next \$x && cp $P/sbf/next/*.so $P/sbf/current/ || bad=\"\$bad \$m\"; done; echo \"failed:\$bad\"; [ -z \"\$bad\" ]"
+  JOB_TARGET=$P/target-sbf JOB_ENV=CARGO_BUILD_JOBS=4 rjob hbox "sbf-$1" 16G 1h bash -c "S=\$HOME/.local/share/solana/install/active_release/bin/cargo-build-sbf; mkdir -p $P/sbf/current; bad=''; for m in dreggference/crates/dreggference-program dsig-v2/crates/dsig-solana-sbf dreggference/crates/dreggference-col-dispute qsag/crates/qsag-solana-sbf; do rm -rf $P/sbf/next && mkdir -p $P/sbf/next && echo \"==== \$m\" && x='' && case \$m in qsag/*) x='--arch v3 -- --locked --ignore-rust-version' ;; esac && \$S --manifest-path \$m/Cargo.toml --sbf-out-dir $P/sbf/next \$x && cp $P/sbf/next/*.so $P/sbf/current/ || bad=\"\$bad \$m\"; done; echo \"failed:\$bad\"; [ -z \"\$bad\" ]"
   echo "$( [ "$RC" = 0 ] && echo green || echo "red ($(grep -m1 '^failed:' "$ST/logs/sbf-$1.log"))" ) $1 $ST/logs/sbf-$1.log" > "$ST/sbf.txt"
 }
 
@@ -536,7 +542,7 @@ web_build() {
 
 fast_gate() { # cycle: scripts/fast_gate.sh on hbox
   local id=fg-$1
-  JOB_TARGET=$(hroot hbox)/target-test JOB_ENV=$TEST_ENV rjob hbox "$id" 24G 1h bash scripts/fast_gate.sh
+  JOB_TARGET=$(hroot hbox)/target-test JOB_ENV="$TEST_ENV $RUN_ENV" rjob hbox "$id" 24G 1h bash scripts/fast_gate.sh
   { echo "$( [ "$RC" = 0 ] && echo green || echo red ) $1 $ST/logs/$id.log"; grep -E '^FAIL' "$ST/logs/$id.log"; } > "$ST/fastgate.txt"
 }
 
@@ -583,6 +589,16 @@ lean_budget() { # remote log, remote tree root
   echo "$(date '+%H:%M') $n $(cut -f2 "$ST/lean-budget.tsv" | sort -u | grep -c .)" >> "$ST/lean-budget-counts.log"
 }
 
+# Load and root-disk free space of both boxes, for the verdict's header (lanes judge a timing by it).
+box_status() {
+  local h l f
+  for h in hbox persvati; do
+    read -r l f < <(hssh "$h" "cut -d' ' -f1 /proc/loadavg; df -B1G --output=avail / | tail -1" < /dev/null 2>/dev/null | tr '\n' ' ')
+    echo "$h load ${l:-?} on $(case $h in hbox) echo 24 ;; persvati) echo 24 ;; esac) threads, ${f:-?} GB free on /$( [ -n "$f" ] && [ "$f" -lt 60 ] && echo ' (UNDER 60 GB: clean your own build output)')"
+  done > "$ST/boxes.txt.new"
+  mv "$ST/boxes.txt.new" "$ST/boxes.txt"
+}
+
 # ---------------------------------------------------------------------------------------------
 # Fast loop: compile check of the working tree on persvati, every few minutes
 # ---------------------------------------------------------------------------------------------
@@ -613,6 +629,7 @@ fast_loop() {
     secs=$(( $(date +%s) - t0 ))
     echo "$id $secs $lid" > "$ST/fast-pass.info"; echo "$id $secs $(head -1 "$ST/latest-errors.txt" | sed 's/^workspace check [^:]*: //')" >> "$ST/fast-passes.log"
     touch "$ST/fast-done"; echo "fast pass $id: done in $secs s" > "$ST/fast-progress.txt"
+    box_status
     write_verdict
   done
 }
@@ -732,6 +749,7 @@ write_verdict() { # from the loops' state files; called by each loop when it fin
   mv "$ST/verdict-detail.txt.$BASHPID" "$ST/verdict-detail.txt"
   {
     echo "Written $(date '+%H:%M:%S'). HEAD $(cd "$REPO" && git log -1 --format='%h %s' | cut -c1-100)"
+    echo "Boxes ($(date -r "$ST/boxes.txt" '+%H:%M' 2>/dev/null)): $(paste -sd ';' "$ST/boxes.txt" 2>/dev/null | sed 's/;/; /')"
     n=$(grep -cE '^[^ ]+:[0-9]+:[0-9]+: error' "$ST/latest-errors.txt")
     if grep -q ': green,' "$ST/latest-errors.txt"; then
       echo "Compile: GREEN (fast pass ${fid:-?} of the working tree, ${fsecs:-?} s)"
