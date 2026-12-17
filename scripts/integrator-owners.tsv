@@ -30,3 +30,8 @@ dreggference/crates/dreggference-node/src/network.rs	int-stack
 dreggference/crates/dreggference-node/src/bin/fi-stack.rs	int-stack
 dreggference/crates/dreggference-node/src/market_network.rs	int-market
 panzk/crates/panzk-zkvm/src/transparent_child	semvm-trace
+dreggference/crates/dreggference-sdk/tests/pool5_payword102_and_relayer_litesvm.rs	mesh-spine
+dreggference/crates/dreggference-sdk/tests/support/association.rs	mesh-spine
+dreggference/crates/dreggference-sdk/src/pool5_association.rs	mesh-spine
+dreggference/crates/dreggference-wire/src/pool5_association.rs	mesh-spine
+dreggference/crates/dreggference-program/src/coreceipt_flash/pool5_association.rs	mesh-spine

@@ -33,22 +33,25 @@ windows, and review-only work need no timers or nested rounds of reviewers.
 
 # Builds go through the integrator
 
-Lanes do not run cargo on the Mac. One agent, xbus peer `integrator`, runs
-every check, test and example on hbox against the Mac working tree,
-uncommitted edits included (`scripts/integrator.sh`). Ask on the bus:
+Lanes do not run cargo on the Mac. One agent, xbus peer `integrator`, runs a
+convergence loop over the Mac working tree, uncommitted edits included
+(`scripts/integrator.sh`): every cycle it syncs the tree to hbox, checks the
+whole workspace, runs every registered gate whose crate or a dependency
+changed, and publishes one verdict, `~/.dww-xbus/integrator/verdict.txt`
+(crate checks with errors by owner, each gate green or red at which cycle,
+uncommitted files per lane). A red reaches its owner once on the bus.
 
-    node ~/.dww-xbus/xbus.mjs send <you> integrator "check <crate>... [cargo flags]"
-    node ~/.dww-xbus/xbus.mjs send <you> integrator "test <crate> <lib|test target> <filter>... [-- --nocapture]"
-    node ~/.dww-xbus/xbus.mjs send <you> integrator "run [-p <crate>] <example> [args]"
-    node ~/.dww-xbus/xbus.mjs wait <you> --for-build
-
-The answer comes to you on the bus: verdict, wall time, peak memory, errors
-and the log (`~/.dww-xbus/integrator/logs/<id>.log`). Checks run before tests;
-one test at a time; never a whole-crate suite. Between requests it checks the
-whole workspace every few minutes and sends each owning lane its errors; the
-current list, grouped by owner, is `~/.dww-xbus/integrator/latest-errors.txt`
-(owners by path: `scripts/integrator-owners.tsv`). Single-file
-`lake env lean -M 8000` checks stay with the lanes.
+* Register your gate tests once in `scripts/integrator-gates.tsv` (lane,
+  crate, target, features, filters, class, env, args; edit under
+  `xbus lock <you> file:scripts/integrator-gates.tsv`), or send one
+  `test <crate> <target> <filter>` request, which registers it. Name the
+  narrowest test that proves the work; heavy gates run one at a time.
+* Read the verdict instead of asking for checks. When the integrator tells you
+  your files are green, commit them then, by path.
+* One-off things still go by request: `run [-p <crate>] <example> [args]`,
+  `lean <project dir> <targets>`, an SBF build by hand; then
+  `node ~/.dww-xbus/xbus.mjs wait <you> --for-build`.
+* Single-file `lake env lean -M 8000` checks stay with the lanes.
 
 # Whole-tree verdict
 
