@@ -45,7 +45,7 @@ The game’s acknowledgement describes a daemon recording. The separate LiteSVM 
 
 The [explorer check](../../dreggference/web/scripts/explorer-check.mjs) uses installed web dependencies. A digest now binds all 372 ordered signatures to captured cost rows and the proof digest. Rebuilding via `scripts/rebuild-coreceipt.py` reports a candidate pin. Review it with the captured transaction evidence before changing the pin. Missing or mismatched archives fall back to final-transaction fees. The two-transfer test uses a synthetic unlinked SPL route over the captured statement. The SDK's linked MMR example needs its own statement and account decoding.
 
-[Gateway tests](../../dreggference/web/ops/test_gateway.py) use in-memory responses to check bounded reads on success and error, HEAD lengths, incomplete replies and unsupported framing.
+[Gateway tests](../../dreggference/crates/dreggference-lease/src/bin/gateway.rs) use in-memory responses to check bounded reads on success and error, HEAD lengths, incomplete replies and unsupported framing.
 
 **Open with Solana and settlement.** The RFQ rehearsal reopens wallets, but the conductor supplies invoice and change openings. Define the wallet-owned record for each output, bind it to chain, vault, scope, owner and approved commitment, and reconcile it against a fresh pinned snapshot after restarting both conductor and wallet. Exercise altered amount and altered commitment before allowing withdrawal. The repeated expired cleanup assertion in the rehearsal was syntax checked only in this offline pass.
 

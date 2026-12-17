@@ -2,7 +2,7 @@
 
 15 December 2026, 20:08–20:10 Eastern. Baseline before any changes, compared
 with the workshop checkout at `4164298fe`. The browser wallet needs the
-[gateway](../../dreggference/web/ops/gateway.py), the
+[gateway](../../dreggference/crates/dreggference-lease/src/bin/gateway.rs), the
 [Devnet daemon](../../dreggference/crates/dreggference-node/src/bin/dreggfi-devnetd.rs)
 and the wallet's Wasm vault. The daemon already serves the encrypted feed,
 maintains two commitment trees and hosts a protocol lab. A separate Bushel
