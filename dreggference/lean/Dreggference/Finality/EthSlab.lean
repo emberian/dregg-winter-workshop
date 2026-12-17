@@ -429,4 +429,66 @@ theorem popRows_sound {bits bw acc : Nat} {w : Nat → BitVec 64} :
     rw [show acc + (n + 1) = acc + n + 1 by omega, ← add, rest, bv, cnt]
     omega
 
+/-! ## Low halves
+
+A chunk word is read through its low 32 bits (`u`). Compression outputs of `Sha256Slab` rows may
+carry bits above them, so equalities between chunk words compare low halves (`lowRow`), and a
+hash output enters a public word through `cleanRow`. -/
+
+def lowMask : BitVec 64 := BitVec.ofNat 64 0xFFFFFFFF
+
+theorem u_eq_of_low {x y : BitVec 64} (h : (x ^^^ y) &&& lowMask = 0#64) : u x = u y := by
+  apply UInt32.toBitVec_inj.1
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  have b := congrArg (fun z => z.getLsbD i) h
+  simp only [BitVec.getLsbD_and, BitVec.getLsbD_xor, lowMask, BitVec.getLsbD_ofNat] at b
+  rw [show (0xFFFFFFFF : Nat).testBit i = true by
+    rw [show (0xFFFFFFFF : Nat) = 2 ^ 32 - 1 from rfl, Nat.testBit_two_pow_sub_one]; simpa using hi,
+    decide_eq_true (show i < 64 by omega)] at b
+  have ux := u_bit x i hi
+  have uy := u_bit y i hi
+  rw [ux, uy]
+  revert b
+  cases x.getLsbD i <;> cases y.getLsbD i <;> simp
+
+theorem u_and_low (x : BitVec 64) : u (x &&& lowMask) = u x :=
+  u_eq_of_low (by
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    simp only [BitVec.getLsbD_and, BitVec.getLsbD_xor, BitVec.getLsbD_zero]
+    cases x.getLsbD i <;> cases lowMask.getLsbD i <;> simp)
+
+/-- The low halves of `x` and `y` agree. -/
+def lowRow (x y : Nat) : SlabAndRow := ⟨(wd x).xor (wd y), SlabLin.const lowMask, SlabLin.zero⟩
+
+theorem lowRow_sound {x y : Nat} {w : Nat → BitVec 64} (h : (lowRow x y).Sat w) :
+    u (w x) = u (w y) := by
+  have e := andRow_eq h
+  rw [eval_zero, eval_const, eval_xor, eval_word, eval_word] at e
+  exact u_eq_of_low e.symm
+
+/-- `y` is the low half of `x`. -/
+def cleanRow (x y : Nat) : SlabAndRow := ⟨wd x, SlabLin.const lowMask, wd y⟩
+
+theorem cleanRow_sound {x y : Nat} {w : Nat → BitVec 64} (h : (cleanRow x y).Sat w) :
+    u (w y) = u (w x) := by
+  have e := andRow_eq h
+  rw [eval_word, eval_const, eval_word] at e
+  rw [e, u_and_low]
+
+/-- Under a low mask (`lowMask` or zero), the low halves of `x` and `y` agree. -/
+theorem condRow_low {m : SlabLin} {x y : Nat} {w : Nat → BitVec 64} (h : (condRow m x y).Sat w)
+    (hm : m.eval w = lowMask) : u (w x) = u (w y) := by
+  have e := andRow_eq h
+  rw [eval_zero, hm, eval_xor, eval_word, eval_word, BitVec.and_comm] at e
+  exact u_eq_of_low e.symm
+
+theorem wordOf_congr_u {w : Nat → BitVec 64} {g h : Grp} (e : ∀ i, i < 8 → u (w (g i)) = u (w (h i))) :
+    wordOf w g = wordOf w h := by
+  apply Vector.ext
+  intro p hp
+  simp only [wordOf, Vector.getElem_ofFn]
+  rw [e _ (by omega)]
+
 end Dreggference.Finality.EthSlab

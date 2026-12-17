@@ -179,6 +179,12 @@ inductive Chain (agg : Aggregate) (n : Network) : State → List Update → Stat
   | snoc {s m t : State} {us : List Update} {u : Update} :
       Chain agg n s us m → Step agg n m u t → Chain agg n s (us ++ [u]) t
 
+theorem Chain.cons {agg : Aggregate} {n : Network} {s m t : State} {u : Update} {us : List Update}
+    (st : Step agg n s u m) (h : Chain agg n m us t) : Chain agg n s (u :: us) t := by
+  induction h with
+  | nil => exact Chain.snoc (Chain.nil s) st
+  | snoc _ st' ih => exact Chain.snoc ih st'
+
 /-- A `LightClientBootstrap`, the current committee by its root and branch. -/
 structure Bootstrap where
   header : LightHeader
