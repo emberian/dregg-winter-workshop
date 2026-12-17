@@ -14,6 +14,8 @@ dsig-slab = { path = "../dsig-slab" }
 dsig-compress = { path = "../dsig-compress" }
 
 [dev-dependencies]
+# `hidden::two_views` for `UnifiedStepCo`'s two-witness test.
+dsig-slab = { path = "../dsig-slab", features = ["hiding-check"] }
 # The sorted-gap tree's pin test checks its `SLBC` descriptors against `SHA256SUMS`.
 dsig-realcrypto = { path = "../dsig-realcrypto" }
 

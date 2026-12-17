@@ -2115,6 +2115,56 @@ mod tests {
             words[layout.word_range(fg.cw_seg).start + 5] ^= 1 << 9;
             assert_eq!(hidden(&layout, &words, &uni, &uni).unwrap_err(), "prove: Masks");
         }
+
+        /// The hiding run of the unified reduction shows one view for two tables of the FFT
+        /// relation (two coefficient vectors and their codewords): the second table's pads are
+        /// the first's shifted (`PanZk.Zkvm.CycleSeal.sealed_view_hiding`'s `clear` for
+        /// `UnifiedStepCo`, `Dsig.Crypto.HiddenAlgebra.view_shift`).
+        #[test]
+        fn two_tables_show_one_view() {
+            let (total_folds, final_vars, log_inv_rate) = (4usize, 6usize, 3usize);
+            let d_final = final_vars + log_inv_rate;
+            let layout = Layout::new(&[("cw", 6 + d_final + 3), ("coeffs", SLOT_BIT_VARS + final_vars)]).unwrap();
+            let fg = Radix4FftGkrSpec {
+                order: CodewordOrder::Planar,
+                d0: total_folds + d_final,
+                total_folds,
+                final_vars,
+                log_inv_rate,
+                cw_seg: layout.id("cw").unwrap(),
+                coeffs_seg: layout.id("coeffs").unwrap(),
+                coeffs_sub: 0,
+                batch_vars: 0,
+            };
+            let table = |seed: u64| {
+                let mut rng = dsig_field::rng::SplitMix64::new(seed);
+                let coeffs: Vec<BinExt> = (0..1 << final_vars).map(|_| BinExt([(); 5].map(|_| GF2_64(rng.next_u64())))).collect();
+                let mut words = vec![0u64; layout.words()];
+                let code = eval_additive_fft_layers(&coeffs, fg.d0, total_folds, final_vars, log_inv_rate);
+                write_planar_cw(&mut words[layout.word_range(fg.cw_seg)], d_final, &code[0]);
+                for (i, &c) in coeffs.iter().enumerate() {
+                    BinExtSystem::write_slot(&mut words[layout.word_range(fg.coeffs_seg)], i, c);
+                }
+                words
+            };
+            let spec = UnifiedStepSpec {
+                word_regions: vec![],
+                binext_regions: vec![],
+                link_ranges: vec![],
+                link_triples: vec![],
+                dynamic_positions: vec![],
+                min_link_dims: [0; 3],
+                bshout: None,
+                ring_frob: None,
+                fft_gkr: Some(fg),
+                transcript: None,
+                squeeze: None,
+            };
+            let uni = UnifiedStepCo { spec: &spec, vk_digest: [9; 50], dynamic_values: &[], prior_claims: &[] };
+            dsig_slab::hidden::two_views::one_view_two_witnesses(&layout, &uni, &table(0x0ff7), &table(0x51ed), &|p: &dsig_slab::hidden::FieldPayload| {
+                p.as_slice().to_vec()
+            });
+        }
     }
 }
 
