@@ -171,12 +171,52 @@ theorem Plan.col_eq (pl : Plan) (free : Nat → Bool) (basis : Nat → F) (pub :
       rw [getD_ofFn _ _ _ hb]
   · rfl
 
-/-- **The S03 checker for a plan**, over the weight arrays. -/
+/-! ## The opening's rows as arrays -/
+
+/-- A row of the opening tabulated on the 512 high positions. -/
+def tabRow (r : Nat → GF2_64) : Nat → GF2_64 := readArr (Array.ofFn (n := 512) fun p => r p.val)
+
+theorem tabRow_lt (r : Nat → GF2_64) (p : Nat) (hp : p < 512) : tabRow r p = r p := by
+  unfold tabRow readArr
+  exact getD_ofFn _ _ _ hp
+
+theorem all_congr_mem {α : Type} {f g : α → Bool} : ∀ l : List α, (∀ x ∈ l, f x = g x) → l.all f = l.all g
+  | [], _ => rfl
+  | x :: l, h => by
+    rw [List.all_cons, List.all_cons, h x List.mem_cons_self,
+      all_congr_mem l fun y hy => h y (List.mem_cons_of_mem _ hy)]
+
+theorem killsRows_tab (rows : List (Nat → GF2_64)) (D : Nat → GF2_64) :
+    killsRows (rows.map tabRow) D = killsRows rows D := by
+  unfold killsRows
+  rw [List.all_map]
+  exact all_congr_mem rows fun r _ => by
+    show (sumTo (fun p => mul (tabRow r p) (D p)) 512 == zero) = _
+    rw [sumTo_congr 512 (fun p hp => by rw [tabRow_lt r p hp])]
+
+/-- **`quietOK` reads the rows only on the high positions.** -/
+theorem quietOK_tab (c : P3HidingCert.Cert) (free : Nat → Bool) (rows : List (Nat → GF2_64)) (low : List F) :
+    c.quietOK free (rows.map tabRow) low = c.quietOK free rows low := by
+  simp only [P3HidingCert.Cert.quietOK, killsRows_tab]
+
+/-- **`highOK` reads the rows only on the high positions.** -/
+theorem highOK_tab (c : P3HidingCert.Cert) (free : Nat → Bool) (rows : List (Nat → GF2_64)) :
+    c.highOK free (rows.map tabRow) = c.highOK free rows := by
+  unfold P3HidingCert.Cert.highOK
+  refine all_congr_mem _ fun p hp => ?_
+  have hp := List.mem_range.1 hp
+  rw [List.all_map, all_congr_mem rows (g := fun r => sumTo (fun p' => mul (r p') (c.high p p')) 512 == r p)
+    fun r _ => by
+      show (sumTo (fun p' => mul (tabRow r p') (c.high p p')) 512 == tabRow r p) = _
+      rw [sumTo_congr 512 (fun p' hp' => by rw [tabRow_lt r p' hp']), tabRow_lt r p hp]]
+
+/-- **The S03 checker for a plan**, over the weight arrays and the opening's
+rows tabulated on the high positions. -/
 def acceptsPlan (pl : Plan) (free : Nat → Bool) (basis : Nat → F) (pub : List (BitVec 64))
     (u : List F) (g e : F) (v : List F) (ood : List (F × Nat)) (selected : List Nat) (low : List F) :
     Bool :=
   let W := weightArray basis pub u g e
-  let rows := highRowsK ((v.drop 15) ++ [v.headD zero]) ood selected
+  let rows := (highRowsK ((v.drop 15) ++ [v.headD zero]) ood selected).map tabRow
   u.length == 22 && pl.cert.quietOK free rows low && pl.cert.highOK free rows &&
     pl.cert.lowOK free low && pl.wires (readArr W) ((arrTables W v.tail).map readArr) v
 
@@ -190,6 +230,8 @@ theorem accepts_of_plan (pl : Plan) (free : Nat → Bool) (basis : Nat → F) (p
   dsimp only at ok
   simp only [Bool.and_eq_true, beq_iff_eq] at ok
   obtain ⟨⟨⟨⟨hu, q⟩, h⟩, l⟩, wires⟩ := ok
+  rw [quietOK_tab] at q
+  rw [highOK_tab] at h
   have hw := weightArray_eq two basis pub u hu g e
   rw [arrTables_eq, hw] at wires
   unfold Plan.wires at wires
@@ -247,4 +289,4 @@ theorem s03_hiding_plan (pl : Plan) (basis : Nat → F) (pub : List (BitVec 64))
 end Dreggference.Evm.P3HidingPlan
 
 open Dreggference.Evm.P3HidingPlan in
-#assert_std_axioms Plan.col_eq accepts_of_plan s03_hiding_plan
+#assert_std_axioms Plan.col_eq quietOK_tab highOK_tab accepts_of_plan s03_hiding_plan
