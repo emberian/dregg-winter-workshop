@@ -67,6 +67,17 @@
 //! The digest is of the whole `SLCL` bytes. Proofs of a circuit with call proofs are `SLPC`
 //! (an `SLP1` with the call proofs after the arx proofs).
 //!
+//! `SLRN` v1 (Lean `Dsig.Compiler.SlabCall.encodeRun`, run by [`LoadedSlabCircuit::run`]) is a
+//! circuit's definitions in order, from which the prover computes the witness: `"SLRN" 1 inputs`,
+//! per input its word and the index of its value among the values the prover is given, then
+//! `defs` and per definition a kind word: `0 dst idx` (flat AND row `idx` gives word `dst` the
+//! value `(a & b) ^ c` with `dst` read as zero), `2 dst idx` (flat AND row `idx` is the carry row
+//! of `dst`: with `dst` read as zero, `dst` is the carries of `(a ^ c) + (b ^ c) + (c & 1)`, bit
+//! `i` the carry out of bit `i`), `1 block instance` (the instance of that call block of the
+//! `SLCL` bytes, its families and their instances counted in order, writes its output words).
+//! Lean `Circuit.run_eq` says the result is the witness whenever the circuit has one with those
+//! input words; [`LoadedSlabCircuit::check_witness`] still decides whether it has.
+//!
 //! Limits beyond `SlabCircuit.WF`: a table has `1 <= addrBits <= 32`; every template code is
 //! below `refs.length` and every `.affine` reference names a word below `numWords` in every
 //! instance (Lean reads an unknown code as `0`); the unrolled circuit has fewer than `2^32`
@@ -98,6 +109,8 @@ const SLAX_MAGIC: &[u8; 4] = b"SLAX";
 const SLAX_V1: usize = 1;
 const SLCL_MAGIC: &[u8; 4] = b"SLCL";
 const SLCL_V1: usize = 1;
+const SLRN_MAGIC: &[u8; 4] = b"SLRN";
+const SLRN_V1: usize = 1;
 /// The most port words (instances times ports) the call blocks of one circuit may name.
 const MAX_CALL_PORT_WORDS: usize = 1 << 26;
 const WORD_OUT_OF_RANGE: &str = "term word index out of range";
@@ -312,6 +325,14 @@ enum CallBlock {
     KeccakF(Vec<PermPort>),
 }
 
+/// Where the instances of one call block of the `SLCL` bytes went: `count` ports of the merged
+/// Keccak block from `start`, or arx block `.0`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CallIndex {
+    KeccakF { start: usize, count: usize },
+    Arx(usize),
+}
+
 /// A called coprocessor of a plan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CallCo {
@@ -386,6 +407,8 @@ pub struct LoadedSlabCircuit {
     arx: Vec<SlabArxBlock>,
     /// The `SLCL` call blocks other than arx ones.
     calls: Vec<CallBlock>,
+    /// Per call block of the `SLCL` bytes, in order, where its instances are.
+    call_index: Vec<CallIndex>,
     digest50: [u8; DIGEST_BYTES],
 }
 
@@ -605,6 +628,7 @@ impl LoadedSlabCircuit {
             blocks: Vec::new(),
             arx: Vec::new(),
             calls: Vec::new(),
+            call_index: Vec::new(),
             digest50: [0; DIGEST_BYTES],
         };
         // Keep v2 block AND templates compact inside `WordSystem` (zero unrolling of block AND rows).
@@ -742,10 +766,17 @@ impl LoadedSlabCircuit {
                     if !params.is_empty() || ins != crate::keccak_in_place::STATE_WORDS || outs != ins {
                         return Err(SlabCircuitError::Malformed("keccak-f1600 takes 25 words to 25 words and no parameters"));
                     }
+                    let count = instances.len();
                     let ports = instances.into_iter().map(|(in_words, out_words)| PermPort { in_words, out_words });
                     match c.calls.iter_mut().next() {
-                        Some(CallBlock::KeccakF(all)) => all.extend(ports),
-                        None => c.calls.push(CallBlock::KeccakF(ports.collect())),
+                        Some(CallBlock::KeccakF(all)) => {
+                            c.call_index.push(CallIndex::KeccakF { start: all.len(), count });
+                            all.extend(ports);
+                        }
+                        None => {
+                            c.call_index.push(CallIndex::KeccakF { start: 0, count });
+                            c.calls.push(CallBlock::KeccakF(ports.collect()));
+                        }
                     }
                 }
                 b"arx" => {
@@ -754,6 +785,7 @@ impl LoadedSlabCircuit {
                         return Err(SlabCircuitError::Malformed("arx port counts are not the program's"));
                     }
                     check_wire_count(c.arx.len() + 1, "too many arx blocks for wire format")?;
+                    c.call_index.push(CallIndex::Arx(c.arx.len()));
                     c.arx.push(SlabArxBlock { program, instances });
                 }
                 _ => return Err(SlabCircuitError::Unsupported("unknown coprocessor tag")),
@@ -767,6 +799,75 @@ impl LoadedSlabCircuit {
         }
         turboshake256(bytes, DOMAIN_GATE_TABLE, &mut c.digest50);
         Ok(c)
+    }
+
+    /// Compute the witness from the input values by running the definitions of `slrn` (`SLRN` v1,
+    /// module docs) in order. Input `k` of the file takes `values[source_k]`. The result is not
+    /// checked here: [`Self::check_witness`] decides whether it satisfies the circuit.
+    pub fn run(&self, slrn: &[u8], values: &[u64]) -> Result<Vec<u64>, SlabCircuitError> {
+        if !self.projections.is_empty() {
+            return Err(SlabCircuitError::Unsupported("run needs a circuit without projection words"));
+        }
+        let block_rows: usize = self.blocks.iter().map(|b| b.count * b.and_rows.len()).sum();
+        let flat_rows = self.and_rows - block_rows;
+        let mut r = Reader { bytes: slrn, pos: 0 };
+        if &r.take::<4>()? != SLRN_MAGIC || r.u32()? != SLRN_V1 {
+            return Err(SlabCircuitError::Malformed("magic or version"));
+        }
+        let mut w = vec![0u64; self.num_words];
+        for _ in 0..r.u32()? {
+            let (word, source) = (r.u32()?, r.u32()?);
+            if word >= self.num_words || source >= values.len() {
+                return Err(SlabCircuitError::Malformed("run input out of range"));
+            }
+            w[word] = values[source];
+        }
+        for _ in 0..r.u32()? {
+            match r.u32()? {
+                kind @ (0 | 2) => {
+                    let (dst, idx) = (r.u32()?, r.u32()?);
+                    if dst >= self.num_words || idx >= flat_rows {
+                        return Err(SlabCircuitError::Malformed("run definition out of range"));
+                    }
+                    w[dst] = 0;
+                    let [a, b, c] = self.system.eval_flat_row(idx, &w);
+                    w[dst] = if kind == 0 {
+                        (a & b) ^ c
+                    } else {
+                        let (x, y) = (a ^ c, b ^ c);
+                        let sum = x.wrapping_add(y).wrapping_add(c & 1);
+                        (x & y) | ((x ^ y) & !sum)
+                    };
+                }
+                1 => {
+                    let (block, instance) = (r.u32()?, r.u32()?);
+                    let out_of_range = SlabCircuitError::Malformed("run call out of range");
+                    match self.call_index.get(block) {
+                        Some(&CallIndex::KeccakF { start, count }) if instance < count => {
+                            let Some(CallBlock::KeccakF(ports)) = self.calls.first() else { return Err(out_of_range) };
+                            let p = &ports[start + instance];
+                            let state = keccak_f_of(&w, p);
+                            for (&o, v) in p.out_words.iter().zip(state) {
+                                w[o] = v;
+                            }
+                        }
+                        Some(&CallIndex::Arx(k)) if instance < self.arx[k].instances.len() => {
+                            let b = &self.arx[k];
+                            let outs = b.program.outputs_of(&b.inputs_of(&w, instance));
+                            for (&o, v) in b.instances[instance].1.iter().zip(outs) {
+                                w[o] = v;
+                            }
+                        }
+                        _ => return Err(out_of_range),
+                    }
+                }
+                _ => return Err(SlabCircuitError::Malformed("run definition kind")),
+            }
+        }
+        if r.pos != slrn.len() {
+            return Err(SlabCircuitError::Malformed("trailing bytes"));
+        }
+        Ok(w)
     }
 
     /// The number of call instances that are not arx instances (`0` for `SLBC` and `SLAX`).
