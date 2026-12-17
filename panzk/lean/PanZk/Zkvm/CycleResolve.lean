@@ -41,7 +41,11 @@ BinPcs opening), with `accepts` that verifier and `dyn` its proof-dependent
 part, together with the registration fact that the key list's maps are
 `KeyWeight.Key.maps` of the registered keys (`CycleDegree.Evaluated`), whose
 values `Dsig.Sheetpan.KeyWeightC` computes (`KeyWeightCMain.compiled_eq`).
-No such instance exists yet. `Extraction` is knowledge soundness of the
+`PanZk.Zkvm.CycleUnified.split` proves `Split` for the child verifier whose
+unified argument is `Dsig.Verifier.UnifiedDyn.dyn`, with the other
+coprocessors and the opening still a parameter of that verifier, for every
+registration whose maps are its keys' static values (`Registered`), and
+`CycleUnified.chain_reaches` is `chain_reaches` with it. `Extraction` is knowledge soundness of the
 Slab proof under the child's key and Fiat–Shamir for its transcript, the
 assumption the `base`, `step`, `join` and `shared` fields leave outside
 `Residual` for the parent; it stays a hypothesis.
@@ -103,7 +107,8 @@ def ChildVerifier.alone (V : ChildVerifier A ι) : Experiment A ι where
     static answers of `κ`'s maps at `x` are acceptance under that digest.
     Instantiated by the compiled child verifier's split per coprocessor and
     the registration fact that `k.of κ` is `KeyWeight.Key.maps` of the key
-    with digest `k.digest κ`; no instance exists yet. -/
+    with digest `k.digest κ` (`CycleUnified.split`, with the coprocessors
+    other than the unified argument still a parameter). -/
 def Split (k : KeyList ι) (V : ChildVerifier A ι) : Prop :=
   ∀ κ, k.Has κ → ∀ π x, V.dyn (k.digest κ) π x ((k.of κ).weight x) ((k.of κ).correction x) →
     V.accepts (k.digest κ) π
