@@ -432,10 +432,13 @@ try {
     if (!offline) {
       // A failed payment-relay status check in the wallet must not erase worker capacity.
       wallet = true;
-      await page.click('.df-nav a[href="#wallet"]');
+      await page.click('.df-nav a[data-section="wallet"]');
       fixture = { json: readyReport(offers.last, now + 170) };
       await page.clock.fastForward(15000);
-      await page.click('.df-nav a[href="#buy"]');
+      // Inference reopens at the tab last opened in it, the recorded purchase.
+      await page.click('.df-nav a[data-section="inference"]');
+      await page.waitForURL(/#protocol\/inference$/);
+      await page.click('.df-tabs a[href="#buy"]');
       await panel.getByText("Worker available").waitFor();
       const requests = calls;
       fixture = { json: closed("offline", now + 230) };
@@ -443,7 +446,7 @@ try {
       await panel.getByText("Worker offline").waitFor();
       assert.equal(calls, requests + 1);
     }
-    // Wallet startup may still be reading the prover when we leave Compute.
+    // Wallet startup may still be reading the prover when we leave Inference.
     // Drain local asset requests before closing their request context.
     await page.goto("about:blank");
     await page.unrouteAll({ behavior: "wait" });
