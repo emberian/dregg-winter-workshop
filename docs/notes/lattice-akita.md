@@ -1,5 +1,13 @@
 # Our "Akita" against LayerZero's Akita and Whiteout (2026-12-17)
 
+Since the evening of 2026-12-17 our construction is called **OuterLab71** (ember's name). Sections
+1-5 below were written before the rename and call it "Akita"; its identifiers have since been
+renamed: `co_akita71` is `co_outerlab71`, `SlabAkita*` is `SlabOuterLab*`, `Akita*` types are
+`OuterLab71*`, the semantic VM's `SemAkitaPolicy` is `SemOuterLabPolicy`, `bench_akita` is
+`bench_outerlab`, `slab_akita_tiled` is `slab_outerlab_tiled`, and `akita-breakdown.md` /
+`akita-setup-deferral.md` are `outerlab-breakdown.md` / `outerlab-setup-deferral.md`. "Akita"
+otherwise means the published scheme.
+
 Evaluation by the `lattice` seat. Read-only on code; parameters and protocols unchanged.
 Sources: the tree at `93536500b` plus the uncommitted working set; the Akita paper (ePrint
 2026/1983, revision 4, 2026-11-23); the Whiteout paper (`people.cs.georgetown.edu/jthaler/whiteout.pdf`,
@@ -271,7 +279,7 @@ schedule row: dense fp64 at 2^20, 2^26, 2^28, 2^30; dense fp128 at 2^24-2^30; on
 and up (one nonzero per 16 entries). Dense rows are uniformly random full-field values. There is no
 harness row for dense small integers (ternary); the paper prices them at gadget depth 1.
 
-Ours: `bench_akita --sweep` (added for this, `BENCH_TIERS`, `BENCH_VARS`, `BENCH_KINDS`), the
+Ours: `bench_outerlab --sweep` (then `bench_akita`, added for this, `BENCH_TIERS`, `BENCH_VARS`, `BENCH_KINDS`), the
 same statement through `prove_open` / `verify_open`, built in a lane copy of the integrator's
 persvati tree. Hash: `cost-model profile` (Lean model; opening bytes, Solana CU and transactions,
 one-core prover time; 32-byte digests), with a trit counted as 2 bits.

@@ -489,7 +489,7 @@ Recommendation 1 of section 4, as built. Tags as in the header.
   bytes as before (the batch's streamed prover is checked against the dense protocol on the
   identity view).
 * **The opening** batches whenever there are two claims or more or the layout is tiled, so the
-  `BinPcs` (or Akita) opening proves one plain claim on the committed table.
+  `BinPcs` (or OuterLab71) opening proves one plain claim on the committed table.
 
 ### 7.2 The claim batch takes linear claims
 
@@ -529,16 +529,16 @@ Recommendation 1 of section 4, as built. Tags as in the header.
 
 ### 7.4 Users
 
-* `sem_vm` (transparent and Akita): the trace shape carries `SemTileCounts` (exact activations,
+* `sem_vm` (transparent and OuterLab71): the trace shape carries `SemTileCounts` (exact activations,
   arena words, hash count), bound in the statement and checked against the powers of two; the
   hiding shape carries none (the oblivious envelopes still produce identical shapes, scenarios 7
   and 8). `build_plain_layout` cuts a region as words (`word_count` of `2^wv`) by lanes
   (activations, the padding lane repeated), a pointer segment as ports by the host's lanes, the
   sponge as 25 of 32 words by hashes (the zero-message instance repeated) by the two halves, the
-  arena by its words; the entry, the multiplier and the Akita pad are whole. Lane R's field rows
+  arena by its words; the entry, the multiplier and the OuterLab71 pad are whole. Lane R's field rows
   sit inside `word_count`, so they are live data.
-* The Akita slab (`dsig-compress` wrap): `SlabAkitaParams::for_layout` sizes the committed
-  table; the commit state keeps the dense table; `verify_slab_akita_in` takes the view.
+* The OuterLab71 slab (`dsig-compress` wrap): `SlabOuterLabParams::for_layout` sizes the committed
+  table; the commit state keeps the dense table; `verify_slab_outerlab_in` takes the view.
 * Every other user (`sheetpan`, `xorand`, `zktls`, `passkey`, `voleith`, `layerless_spine`'s
   hiding slab, the slab's own coprocessor tests, Twist) uses whole segments: unchanged bytes.
   `dsig-agg::leanxmss` and `batch` do not commit through the slab (the leanXMSS table is

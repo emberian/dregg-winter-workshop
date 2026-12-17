@@ -381,7 +381,7 @@ The [projection probe](../../dreggference/crates/dreggference-node/src/bonsai_en
 
 On hbox with two computation threads, the probe ran all 97 projections, including the output head. Each proof timer surrounds the named prover or verifier. Timings are sums of those calls, measured sequentially within a single forward. Other workshop activity overlapped the run, particularly the output head.
 
-| Operation | Akita Standard128 replay | OpenWeight |
+| Operation | OuterLab71 Standard128 replay | OpenWeight |
 | --- | ---: | ---: |
 | Projection proof generation | 288.080 s | 1.010 s |
 | Projection proof verification | 25.106 s | 1.030 s |
@@ -390,7 +390,7 @@ On hbox with two computation threads, the probe ran all 97 projections, includin
 
 OpenWeight still counts **16,015,747 bytes** for complete projection proofs. Opened inputs account for 4,734,976 bytes and outputs for 11,128,832. The byte counts use each library’s proof sizing functions. Whole network transfers and proofs linking the full computation are separate costs. The registered timing includes its weight-opening check. The open-weight verifier independently packs each matrix from the authenticated model and evaluates it at the transcript challenge. Prover checkpoint construction took 0.703 s, GGUF loading took 0.527 s and restoring checked worker preprocessing took 11.592 s. These setup costs are outside the proof timers. This harness uses the checked worker cache for the common forward, so its restore cost is not a demonstrated requirement for an open-weight-only worker.
 
-The probe checked opened activations against the forward, rejected 97 altered evaluations and refused a different real weight matrix of identical shape. Independently evaluating the weights at **the registered transcript's own points** took 1.025 s in total and matched every Akita evaluation. The two protocols still have different transcripts and verification assumptions. This result does not establish equal security or a speedup for an end-to-end purchase.
+The probe checked opened activations against the forward, rejected 97 altered evaluations and refused a different real weight matrix of identical shape. Independently evaluating the weights at **the registered transcript's own points** took 1.025 s in total and matched every OuterLab71 evaluation. The two protocols still have different transcripts and verification assumptions. This result does not establish equal security or a speedup for an end-to-end purchase.
 
 In a separate run with another paid job active, three fresh sequence states using warm, authenticated weights completed the same forward locally in 0.731, 0.726 and 0.711 s. All 248,320 output logits matched bit for bit each time. Open-weight verification alone took 1.500 s in that run. A buyer who already has these weights and CPU resources can compute this result more cheaply than verifying this profile. Further work should measure where independent audits, shared verification or a constrained buyer justify the additional cost. Keep any alternate transcript under a separately negotiated registration.
 

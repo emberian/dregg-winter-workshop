@@ -99,14 +99,14 @@ One still needs an algebraic hiding argument for those queries and all
 messages conditional on the ideal vector. Efficient conditional sampling
 may be hard. A simulator and a new soundness analysis remain open.
 
-## Why hiding the last Akita vector cannot suffice
+## Why hiding the last OuterLab71 vector cannot suffice
 
 A hypothetical deterministic short-fat map of 8,348 × 70 binary
 coordinates into 2,136 bytes averages 2^(584360−17088) = 2^567272
 preimages over byte strings, counting empty fibers. A projection onto
 the first 17,088 bits has exactly that count everywhere and leaks every
 projected bit. For fixed inputs giving distinct roots, distance is one.
-The actual [Akita root](../../dsig-v2/crates/dsig-lattice-pcs/src/commit.rs)
+The actual [OuterLab71 root](../../dsig-v2/crates/dsig-lattice-pcs/src/commit.rs)
 uses decomposed tier-one commitments, short blinders expanded from a
 32-byte seed and optional bridge mask digits. A statistical argument
 would need fresh conditional entropy and a proved mixing property of
@@ -133,7 +133,7 @@ A fresh Gaussian response at the end cannot alter any earlier marginal.
 The [85-ceiling experiment](ring71-metric.md) has 22,431 bytes of z
 and 19,224 of final t in a 71,082-byte body. That leaves **29,427 bytes**
 elsewhere plus a separate 2,136-byte root. The 23,135-byte z belongs
-to the [71,786-byte control](akita-breakdown.md). These are serialized
+to the [71,786-byte control](outerlab-breakdown.md). These are serialized
 sizes, not independent leakage counts.
 
 For a private scalar backend, bind the trace before weights and the

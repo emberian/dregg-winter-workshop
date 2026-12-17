@@ -21,7 +21,7 @@ There is a practical threshold for a provider who pays outbound bandwidth. Fourt
 
 ## Where the existing verifier can pause
 
-The [paid worker](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter/worker_resume.rs) uses stapled replay and Akita. The [Bonsai WHIR prefill implementation](../../hfhss/crates/bonsai-model/src/four_russians_sumcheck/whir.rs#L549) supplies an alternative computation with a specific ordering.
+The [paid worker](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter/worker_resume.rs) uses stapled replay and OuterLab71. The [Bonsai WHIR prefill implementation](../../hfhss/crates/bonsai-model/src/four_russians_sumcheck/whir.rs#L549) supplies an alternative computation with a specific ordering.
 
 1. Each job binds its checkpoint digest (layout and root), activation policy and projection shapes. It commits to X and Y before drawing projection challenges. It runs its own sumchecks and absorbs every `eval_x` and `eval_w`.
 2. At [the weight opening](../../hfhss/crates/bonsai-model/src/four_russians_sumcheck/whir.rs#L635) all matrix points and weight answers are known. The job could send its prefix digest and ordered weight claims to a holder of that checkpoint. Only do this if disclosing those values and correlations is permitted. The sumcheck messages are unmasked.

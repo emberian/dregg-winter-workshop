@@ -49,7 +49,7 @@ beyond the spot checks; `panzk-passkey-wasm/src/chan.rs` beyond its header.
   entry layouts `SVE1` + 2 sponge WPRGs (`:204-262`).
 - **Layer**: machine.
 - **Proof system**: dsig-slab bit table over `GF(2^64)` with `GF(2^320)` challenges; three
-  openings: transparent `BinPcs` (`SVM7`), Akita compression via `dsig_compress` (`SVA7`), hiding
+  openings: transparent `BinPcs` (`SVM7`), OuterLab71 compression via `dsig_compress` (`SVA7`), hiding
   `ZkSlabProver` (`zk/v8`) (`:87-95`). Coprocessors: `RaggedSimdWordAndCo` (all regions in one
   sum-check), `PointerLinkCo`/`PointerLinkZkCo` (calls, arena, hash lookups), `AdjacentLinkCo`,
   `AlignedLinkCo`, `KeccakSponge1BlockCo` or `KeccakCo` GKR, `IntMulCo`/`IntMulZkCo`,
@@ -72,7 +72,7 @@ beyond the spot checks; `panzk-passkey-wasm/src/chan.rs` beyond its header.
   proofs commit only live lanes per segment (`SemTileCounts`, `:1055-1066`; `1c31a285`).
 - **Hiding-mode gaps** [R]: the hiding mode refuses field rows ("the hiding mode proves no field
   rows", `:2552-2556`) and adjacent/aligned ports and carried inputs (`:2559-2561`). So every
-  feature added on 2026-12-11 is transparent/Akita only.
+  feature added on 2026-12-11 is transparent/OuterLab71 only.
 - **Security**: profile is the opening's (`BinTarget`/`BinZkProfile` passed in); no sem_vm-specific
   accounting in the crate [I]. The transparent provers are on the Law-1 hazard list
   `dsig-v2/crates/dsig-slab/tests/slab_law1_ast_gate.rs:348-364` [Inv].

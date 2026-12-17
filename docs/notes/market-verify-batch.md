@@ -8,7 +8,7 @@ A standalone probe ran the actual [client and worker](../../dreggference/crates/
 
 Eight responses passed **136 projection checks**, reached identical token and state at both ends and earned 8 × 2 = 16 quote units of cumulative claims. A changed response digest failed acknowledgement. Exact redelivery gave no second payment. Presenting a different job's response to a fresh replay verifier failed. The sparse tree is a local input fixture. No auction funding proof, bank admission, network, public settlement or monetary withdrawal is measured. The checks use real proof generation and replay on test weights. They do not establish timing for registered 2B service.
 
-Of 8,592,421 total compact reply bytes, 6,878,725 (80.1%) were Akita opening proofs alone. The two journals after each acknowledgement occupied 240 and 209 bytes of file contents. This excludes model data, private ticket material, controller state, filesystem metadata and optional audit archives. The buyer first established its own commitment. On the first process this took 550.5 ms including model construction. Rebuilding scale tables from that independently established root took another 0.246 ms. The worker still paid for local setup per job. This experiment shares the buyer registration only.
+Of 8,592,421 total compact reply bytes, 6,878,725 (80.1%) were OuterLab71 opening proofs alone. The two journals after each acknowledgement occupied 240 and 209 bytes of file contents. This excludes model data, private ticket material, controller state, filesystem metadata and optional audit archives. The buyer first established its own commitment. On the first process this took 550.5 ms including model construction. Rebuilding scale tables from that independently established root took another 0.246 ms. The worker still paid for local setup per job. This experiment shares the buyer registration only.
 
 ## Accepted service vs bare replay
 
@@ -30,7 +30,7 @@ The next comparison used the saved eight reply files and challenges. The origina
 | 1 | 3.433 s | 1.789 s | 1.758–1.899 s |
 | 2 | 2.557 s | 2.816 s | 2.643–3.380 s |
 
-This is scheduling across independent requests. It does not combine Akita challenges or reduce proof bytes. The [paired matrix experiment](paired-matrix-factor.md) isolated deferral inside a decision. Its faster second phase is not a whole-service multiplier. For comparison, the full second row's serial times ranged from 2.386 to 3.296 seconds. Execution order, other workloads and thread-pool setup can materially affect the crossover.
+This is scheduling across independent requests. It does not combine OuterLab71 challenges or reduce proof bytes. The [paired matrix experiment](paired-matrix-factor.md) isolated deferral inside a decision. Its faster second phase is not a whole-service multiplier. For comparison, the full second row's serial times ranged from 2.386 to 3.296 seconds. Execution order, other workloads and thread-pool setup can materially affect the crossover.
 
 ## Choosing a policy
 

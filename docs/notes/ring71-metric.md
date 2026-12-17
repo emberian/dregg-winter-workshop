@@ -102,10 +102,10 @@ multiplication alone. Any planner change must keep prover and verifier
 parameters aligned and account separately for JL extraction and the
 remaining lift terms. The inequalities alone imply no new security tier.
 
-## Akita measurement
+## OuterLab71 measurement
 
 In an isolated copy, change only `CHAL71_STD128_OP2_CEIL` from 124 to
-85 and run both [dense bit controls](akita-breakdown.md) with the same
+85 and run both [dense bit controls](outerlab-breakdown.md) with the same
 fixed coins. Both openings verified and the component totals matched
 serialization. The 124 column uses the published control measurements.
 

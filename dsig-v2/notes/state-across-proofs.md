@@ -67,7 +67,7 @@ repository root.
 * **Cost.** `bit_vars = 28` (a 32 MiB table), `Q = 208` queries, 20 PoW bits (`circuit_layout.rs:42-56`) [R].
   Runs of `tests/flat_sheetpan_ivc.rs` recorded in earlier session transcripts (machine and
   profile not recorded): prove 45-53 s per recursive step, verify 40 ms, 670 KB per step proof
-  [R, from logs]. An Akita tip wrap (`SSA1`) replaces the last opening (`step.rs:407-464`) [R].
+  [R, from logs]. An OuterLab71 tip wrap (`SSA1`) replaces the last opening (`step.rs:407-464`) [R].
 * **Lean.** `Dsig/Spine/SheetpanIvcBridge.lean` bounds the concrete `BinPcs` step error
   (`sheetpan_step_error_le_184`, `:153`; `sheetpan_binPcs_pow_opening_sound`, `:308`) [R];
   `panzk/lean/PanZk/Zkvm/StraightlineIvcReduction.lean` gives straight-line extraction of the
@@ -147,16 +147,16 @@ commitment per page [I].
 * Nothing is opened unless disputed (optimistic). This is mechanism 1 (content addressing) used
   exactly where the verifier is a Solana program with SHA-256 syscalls [I].
 
-### 1.6 Lattice commitments: `Ring71`/Akita and `PikkuFold`
+### 1.6 Lattice commitments: `Ring71`/OuterLab71 and `PikkuFold`
 
-* **Akita (`dsig-lattice-pcs/src/commit.rs`).** Two tiers: per-row Ajtai commitments `tier1 = A ·
+* **OuterLab71 (`dsig-lattice-pcs/src/commit.rs`).** Two tiers: per-row Ajtai commitments `tier1 = A ·
   leaf_row` (bit columns by additions only, `:1-6`), then `root = B · (digits(tier1) || blinders
   || masks)` (`:113-158`) [R]. `tier1` is linear in the data; the **root is not**, because it
   commits the gadget digits of `tier1` [R]. So `C(s + δ) = C(s) + C(δ)` holds for `tier1` rows,
   not for the root: a prover can update the root in `O(touched rows)` work (re-decompose the
   touched rows, add `B_i · Δdigits`), but a verifier cannot compute the new root from the old
   one [I].
-* **Akita wrap (`dsig-compress/src/wrap.rs:1-12`).** Replaces a slab's `BinPcs` opening: the
+* **OuterLab71 wrap (`dsig-compress/src/wrap.rs:1-12`).** Replaces a slab's `BinPcs` opening: the
   claims are batched by `claim_batch`, bridged to `Fp61` by blinded parity counts, and opened as
   one linear form on the `Ring71` root [R]. Binding only; the lattice opening is not
   zero-knowledge (`notes/compress.md`, "What remains open") [R].
@@ -369,7 +369,7 @@ in **one** ZK-Ligero tree and opens it once (`dsig-slab/src/zk.rs:1-25`) [R]. Th
   word changes every codeword symbol, `pcs.rs:12-20`) [R/I].
 * **U3, Twist.** When a proof reads what it wrote at the same address, the `umem` continuation
   exists and already chains committed roots (section 1.2).
-* **U4, homomorphic delta.** Only the Akita `tier1` rows are linear (section 1.6). A lattice
+* **U4, homomorphic delta.** Only the OuterLab71 `tier1` rows are linear (section 1.6). A lattice
   state commitment lets the *prover* re-commit in `O(touched rows)` instead of `O(|S|)`; the
   *verifier* still needs U2's identity, because the root is not linear. The real use of linearity
   is commitment folding for recursion (PikkuFold), which needs a bridge from `GF(2^320)` claims
@@ -645,7 +645,7 @@ where named.
    `umem` roots as prior tables. Falsifier: duplicate write addresses produce an accepted false
    state unless distinctness is enforced (the test must show the attack first).
 9. **Research.** Cross-commitment accumulation over the `BinPcs` RS code (WARP-style) for a
-   recursive chain; Akita incremental re-commit for large weight tables.
+   recursive chain; OuterLab71 incremental re-commit for large weight tables.
 
 ## 6. Decisions for the owner
 
@@ -657,7 +657,7 @@ where named.
    (`PrefixRadixUmem` shape), with the page size set by stage 2's measurement?
 4. **Edge digests.** Which edges need per-record inclusion proofs (content-addressed roots) and
    which can take a `BinPcs` root plus an opening?
-5. **Recursion.** Keep chains natively verified and wrap only at edges (sheetpan, Akita), or fund
+5. **Recursion.** Keep chains natively verified and wrap only at edges (sheetpan, OuterLab71), or fund
    cross-commitment accumulation for constant-size chain proofs?
 6. **Hiding window.** How many proofs may read a hiding state commitment before it is re-committed
    (bounded by its blinding rank)?

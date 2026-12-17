@@ -31,7 +31,7 @@ The two branches share $v$. The down projection consumes their transformed produ
 
 ## What runs in the node
 
-[StapledBonsaiBackend](../../dreggference/crates/dreggference-node/src/bonsai_engine.rs#L5821-L5904) calls the underlying backend, recomputes the proved product with a clear 128-bit integer accumulator, and continues from the latter. It checks the underlying answer's length and finiteness. The receipt therefore attests the arithmetic independently of which worker performed it. It carries the input and output field vectors and per-matrix Akita weight openings.
+[StapledBonsaiBackend](../../dreggference/crates/dreggference-node/src/bonsai_engine.rs#L5821-L5904) calls the underlying backend, recomputes the proved product with a clear 128-bit integer accumulator, and continues from the latter. It checks the underlying answer's length and finiteness. The receipt therefore attests the arithmetic independently of which worker performed it. It carries the input and output field vectors and per-matrix OuterLab71 weight openings.
 
 [Projection verification](../../dreggference/crates/dreggference-node/src/verifiable_math.rs#L2713-L2867) checks every sumcheck against the ordered model commitments. An explicit `UnprovedTransition` records the two endpoints. The verifier derives integer masses $m_i$ from the final row, supplied logit scale and temperature. It checks that the token $j$ satisfies
 

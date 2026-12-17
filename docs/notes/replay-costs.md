@@ -22,7 +22,7 @@ gives the following counts in bytes. The totals come from the test log.
 | Matmul claims, round counts, polynomials and final evaluations | 18,908 | 18,908 |
 | Scale openings including empty table lengths | 29,553 | 29,553 |
 | Weight opening framing and tile evaluations | 1,428 | 1,428 |
-| Akita tile roots and proof blobs, by subtraction | 886,897 | 887,202 |
+| OuterLab71 tile roots and proof blobs, by subtraction | 886,897 | 887,202 |
 | Adjacent projection links including count | 1,044 | 1,044 |
 | Sampling proof and absent rounding certificate flag | 470 | 470 |
 | **DRGRPLY1** | **1,101,798** | **1,022,231** |
@@ -34,7 +34,7 @@ The independent one-GQA fixture saves 8 × (1,280 × 2 + 256) = 22,528
 bytes, matching 324,788 − 302,260. The four-layer names total 540 bytes.
 There are 140 quadratic rounds (120 bytes each plus 124 fixed bytes per
 projection) and 171 cubic scale rounds (160 each plus 129 per projection).
-Each matrix fits one Akita tile, with 44 bytes of framing and a 40-byte
+Each matrix fits one OuterLab71 tile, with 44 bytes of framing and a 40-byte
 evaluation. The [inner encoding](../../dsig-v2/crates/dsig-lattice-pcs/src/outer_lab.rs#L606)
 has variable lengths. The log gives no individual blob sizes. The split
 assumes all 16 links carry both hashes across transformed activations.
@@ -47,7 +47,7 @@ still travels once and drives replay. A verifier can recompute both
 activation hashes and the links from these values before absorbing them.
 Static tile roots can also be cached at model commitment time. The
 scale tables already stay local, saving 177,152 bytes per step in both
-formats. The [Akita proof](../../hfhss/crates/bonsai-model/src/four_russians_sumcheck.rs#L1655)
+formats. The [OuterLab71 proof](../../hfhss/crates/bonsai-model/src/four_russians_sumcheck.rs#L1655)
 depends on this step's challenges. Sharing weights across steps does
 not make those proofs reusable.
 
@@ -55,7 +55,7 @@ The whole weight opening costs about **83% of prefill and 90% of decode**.
 Subtracting it leaves 183,920 and 104,048 bytes before protocol changes.
 An [open-weight verifier](../../hfhss/crates/bonsai-model/src/four_russians_sumcheck/whir.rs#L710)
 already demonstrates checking the final scaled weight evaluation locally.
-Use a separate transcript domain for this mode because `akita_done`
+Use a separate transcript domain for this mode because `outerlab_done`
 feeds subsequent challenges. Pin the ordered weights and execution profile,
 derive dequantization from the local weight format, and keep the matmul,
 transition, scale, step-chain and sampling checks. Dropping fields from

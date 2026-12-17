@@ -63,7 +63,7 @@ all speak [R]. The pointer-link work removed most of the protocol overhead aroun
    `dsig-solana-wire`'s separate reader in a different field and hash. "One commitment" holds
    off-chain; an on-chain `sem_vm` verifier is a separate project and should not gate convergence.
 8. **The transparent modes are a hazard, not a feature** [R]. `slab_law1_ast_gate.rs:348-364`
-   lists `SemVmProgram::prove`'s BinPcs and Akita modes as transparent provers "to be gated or
+   lists `SemVmProgram::prove`'s BinPcs and OuterLab71 modes as transparent provers "to be gated or
    deleted". The converged machine's default is the hiding mode; transparent stays for public
    witnesses and profiling.
 
@@ -116,7 +116,7 @@ One machine, `sem_vm`, with:
   machine.
 - **Shape bounds**: lanes per region `<= 2^24`, arena `2 <= log_k <= 32`, hash and IntMul slots
   `<= 2^20`, cons pointers `< 2^31`, hash pointers `< 2^30`, mul operands bare words (V2-11),
-  `word_count >= 12`. Akita needs `>= 12` table variables.
+  `word_count >= 12`. OuterLab71 needs `>= 12` table variables.
 - **Single prover.** Multi-party compositions sit above the machine.
 
 ## 3. Staged path

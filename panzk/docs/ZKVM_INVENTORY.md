@@ -130,7 +130,7 @@ evaluator: it inverts constraint rows, and Lean's completeness `word_region_comp
 - *Hash table*: a sponge segment of one-block 64-byte Keccak-p instances (Keccak-256 or
   TurboSHAKE12); hash ports `(en, in[0..8], out[0..4])` are pointer lookups into its instance
   records (`:2254-2265`).
-- *Modes*: transparent `BinPcs` (`SVM3`), Akita (`SVA3`), hiding `ZkSlabProver`, hiding oblivious
+- *Modes*: transparent `BinPcs` (`SVM3`), OuterLab71 (`SVA3`), hiding `ZkSlabProver`, hiding oblivious
   (`CondSClkEnvelope`, fixed lanes per region) (`:67-75`, `:845-1013`, `:2852-3246`).
 - Coprocessors: `RaggedSimdWordAndCo` (all active regions in one sum-check), `WordAndZkCo`,
   `ChannelCo`/`ChannelZkCo`, `PointerLinkCo`/`PointerLinkZkCo`, `KeccakSponge1BlockCo`,

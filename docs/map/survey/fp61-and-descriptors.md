@@ -643,7 +643,7 @@ Local names used throughout (defined once here):
 ### 1.28 `dsig-vulkan`: GPU kernels
 
 - **What**: raw-`dlopen` Vulkan runtime with kernels bit-identical to CPU code: Keccak-p traces, a
-  `chi` sumcheck round, 400-bit Merkle trees, `Ring71` CRT/Akita commitments, WHIR LDE/fold, `GF(2^320)`
+  `chi` sumcheck round, 400-bit Merkle trees, `Ring71` CRT/OuterLab71 commitments, WHIR LDE/fold, `GF(2^320)`
   sumcheck kernels, `GF(2)` WMMA Ligero encoding, Radix8-Ajtai, `M61` GEMM [R headers].
 - **Layer**: substrate (acceleration). **Proof system**: both, plus lattice.
 - **Used by**: `dsig-whir/src/gpu.rs`, `dsig-slab/src/{gpu.rs, bit_stream.rs}`, `dsig-lattice-pcs/src/gpu.rs`,

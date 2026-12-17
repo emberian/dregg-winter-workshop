@@ -11,7 +11,7 @@ stay the same.
 This is a synthetic workload through the actual CPU opening and verification
 code in [pcs_prefix.rs](../../dsig-v2/crates/dsig-binfield/src/pcs_prefix.rs).
 The [paid Bonsai engine](../../dreggference/crates/dreggference-node/src/bonsai_engine.rs)
-uses Akita for projection proofs. These numbers do **not** predict a change
+uses OuterLab71 for projection proofs. These numbers do **not** predict a change
 to its tokens per second, auction price or settlement cost. No dispatch or
 production code changed. A service could use the public plan to estimate
 worker memory and latency, keeping payment conditional on the same client

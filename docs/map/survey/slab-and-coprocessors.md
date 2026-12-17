@@ -78,7 +78,7 @@ Tags: **[R]** read in the cited file, **[I]** inferred.
   equals `Piece.vars` [R `Tiling.lean:343-372`]. Model of the formulas; not an extraction of `Layout::terms` [I]. `Dsig.Spine.Batch.mle_lift`
   for the untiled lift [R `Batch.lean:82`].
 - **Used by**: every slab user; tiled layouts by `panzk-zkvm` `sem_vm` (`Axis::repeat` in `sem_vm.rs:2162-2174` [R]) and
-  `dsig-compress` tests `slab_akita_tiled.rs` [R rg].
+  `dsig-compress` tests `slab_outerlab_tiled.rs` [R rg].
 - **Overlaps**: none inside the area. The hiding spine does not use tiling: `ZkSlabProver::commit_with_mode` requires
   `data.len() == layout.words()` (the logical table) and `zk.rs` never calls `committed_table` or `is_tiled` [R `zk.rs:1091-1103`, rg].
 - **State**: tiling landed 2026-12-11 (`1c31a285`) [R git log].
@@ -100,7 +100,7 @@ Tags: **[R]** read in the cited file, **[I]** inferred.
   sum-check model's standard form). Also `batchSum_eq_rlc`, `mle_batchWeight`, falsifiers `falsifier_moved_value`,
   `falsifier_values_after_eta` [R]. Model of the formulas, cited from Rust by name (`claim_batch.rs:36`) [R].
 - **Used by**: `SlabProver::open`/`SlabVerifier::finish` whenever there are two claims or more or the layout is tiled
-  (`slab.rs:169-193` [R]); `dsig-compress` `wrap.rs`, `labinius71.rs`, `lib.rs` (the Akita wrap) [R rg]. Production.
+  (`slab.rs:169-193` [R]); `dsig-compress` `wrap.rs`, `labinius71.rs`, `lib.rs` (the OuterLab71 wrap) [R rg]. Production.
 - **Overlaps**: (a) the hiding spine has its own masked batch (`zk.rs` `BatchOracle`, `BatchSumcheckProof`, `zk.rs:429-645` [R]);
   (b) `dsig-keccak-gkr::prove_committed_with` and the `dsig-agg` tick hand several claims straight to `pcs::open`, which batches them
   itself (`dsig-keccak-gkr/src/prover.rs:162-176` [R]); (c) `pointer_link::fold_shared` / `PointerLinkCo::prove_batch` is a local
@@ -217,7 +217,7 @@ Tags: **[R]** read in the cited file, **[I]** inferred.
   `PointerLinkBinExt` (bounds at `BinExt320`) [R names/docs]. The Rust-form files are hand transcriptions of named Rust functions proved
   equal to the model in characteristic 2 [R `PointerLinkRust.lean:1-26`]. The masked/transparent sum-checks themselves are cited, not
   re-proved here. `gap_zero_port_passes` makes a target with gaps require a coordinate no enabled port can zero (`PointerLinkParts.lean:37-39`).
-- **Used by**: `panzk-zkvm` `sem_vm` transparent and Akita modes (calls, arena, hash ports) (`sem_vm.rs:44-57` [R]);
+- **Used by**: `panzk-zkvm` `sem_vm` transparent and OuterLab71 modes (calls, arena, hash ports) (`sem_vm.rs:44-57` [R]);
   `notes/ports/ports_bench.rs`, `examples/link_cost.rs` [R rg]. Production in `sem_vm`.
 - **Overlaps**: self-Shout (1.12) proves the same relation for a one-column arena with a different one-hot encoding (base-4 digits with
   an `(e_1, e_2)` guard vs mirror identity); the pointer-link header itself names "the write-once arena is one part with `s = 6` and one
@@ -632,7 +632,7 @@ Tags: **[R]** read in the cited file, **[I]** inferred.
 - **Proof system**: `Fp61`/`Ext5` PIOP above, binary slab below.
 - **Security**: `col_vars / |Ext5|` for the column point (`piop.rs:25-28` [R]) plus the bridge's (ring-switch lane).
 - **Lean**: not covered in my area (bridge Lean `Dsig.Crypto.BitzZk*` is the ring-switch lane's) [I].
-- **Used by**: `panzk-zkvm/src/lib.rs`, `panzk-xorand/examples/sha256.rs`, slab tests; `Ext5Claim` in tests and `slab_akita_tiled.rs` only [R rg].
+- **Used by**: `panzk-zkvm/src/lib.rs`, `panzk-xorand/examples/sha256.rs`, slab tests; `Ext5Claim` in tests and `slab_outerlab_tiled.rs` only [R rg].
 
 ### 1.29 Blinded two-prover port (`blinded_port.rs`)
 
@@ -685,7 +685,7 @@ Tags: **[R]** read in the cited file, **[I]** inferred.
 - `word_ops::WordCircuitBundle` <- `WPRG` bytes from Lean `PanZk.Zkvm.WordCompile.encodeWordCircuitWprg` [R].
 - `circuit::CircuitTable::parse` <- text from `panzk-zkvm-emit gates` [R].
 - `TwistCo`/`UmemTwistZk` <- `dsig-twist` (columns, `ColumnClaim`, `ZkContinuationProof`, `UmemRoot`) [R].
-- `dsig-compress` (Akita wrap) -> `prove_claim_batch` [R rg]; the slab's claims and `SlabOpening` are what it wraps (other lane).
+- `dsig-compress` (OuterLab71 wrap) -> `prove_claim_batch` [R rg]; the slab's claims and `SlabOpening` are what it wraps (other lane).
 - `panzk-zkvm sem_vm` is the main client of every link (pointer, pointer-ZK, adjacent, aligned), `KeccakCo`/`KeccakSponge1BlockCo` as aligned
   companions, word AND (all variants), intmul, BinExtMul SIMD; its port kinds are chosen per port by the Lean program
   (`SemVmRegionsEmit.execPorts_kinds`, `notes/ports.md` section 5 [R]).

@@ -172,7 +172,7 @@ reach 2^23 as well (9.05M, 0.66M over) would need `kin` / `kout` / `sb` to carry
 **Falsifier set beforehand.** Kill if Ajtai commitment is a small share of prove time
 (Amdahl), or if the int8 GEMM cannot beat the NTT kernel `dsig-vulkan` already has.
 
-**Share of prove time** (a 24-core x86 build box, `bench_akita`, release, `target-cpu=native`, one thread, load
+**Share of prove time** (a 24-core x86 build box, `bench_outerlab`, release, `target-cpu=native`, one thread, load
 average about 10 on its 24 cores during the run, so these are upper bounds): at 2^20, commit 19 /
 51 / 77 ms (one-hot / bit / Fp61 columns) against prove 528 / 491 / 489 ms, and the whole
 LaBRADOR part (`bench_lab_rings`, every commitment and fold) is 43 ms. Ajtai products are
@@ -181,7 +181,7 @@ and the tier folds over Ext5. A perf profile was refused by the box (`perf_event
 the split inside `prove_open` is bounded, not measured.
 
 **Against the kernel we have.** `crates/dsig-vulkan/results/rdna2_dsig_bench.json` (RX 6750
-XT): `akita_tier1_commit_fp` at 2^20 is 1.81 ms of kernel and 6.29 ms end to end, against
+XT): `outerlab_tier1_commit_fp` at 2^20 is 1.81 ms of kernel and 6.29 ms end to end, against
 24.6 ms on 22 CPU threads. Most of what remains is transfer. The RX 6750 XT is RDNA2: it has
 `v_dot4_i32_i8` (four int8 MACs per lane per clock), but WMMA is RDNA3. Per witness coefficient,
 the schoolbook form needs `12 * 64` MACs against eight byte planes of the 61-bit matrix and two of

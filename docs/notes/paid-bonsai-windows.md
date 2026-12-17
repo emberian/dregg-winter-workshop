@@ -4,7 +4,7 @@ The [funded demo](funded-inference.md) charges per verified token. A useful alte
 
 ## What the real weights establish
 
-On persvati, the cold paid replay path verified token 11751 (“ Paris”) for the prompt “The capital of France is”. The acknowledged first tick cost two quote. The 40,194,091-byte response took 1,055,905 ms through client verification and checkpoint comparison, including the worker's first offer and preparation. Buyer setup happened earlier. This was a local cleartext worker with 97 projections, Everyday80 pool proofs and Standard128 Akita weight commitments. The step timer excludes acknowledgment. Worker collection is a separate ledger transition.
+On persvati, the cold paid replay path verified token 11751 (“ Paris”) for the prompt “The capital of France is”. The acknowledged first tick cost two quote. The 40,194,091-byte response took 1,055,905 ms through client verification and checkpoint comparison, including the worker's first offer and preparation. Buyer setup happened earlier. This was a local cleartext worker with 97 projections, Everyday80 pool proofs and Standard128 OuterLab71 weight commitments. The step timer excludes acknowledgment. Worker collection is a separate ledger transition.
 
 The second step produced token 13 (“.”) in 608,015 ms with 21,910,266 response bytes. The test deliberately interrupted payment after local verification. The response size is the full replay transport, including projection outputs. It is not a standalone proof size.
 

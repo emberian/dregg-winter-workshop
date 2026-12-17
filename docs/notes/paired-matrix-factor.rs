@@ -251,7 +251,7 @@ pub fn run_probe() {
     for tier in [SecurityTier::Everyday80, SecurityTier::Standard128] {
         for nv in [14usize, 16, 18, 20] {
             println!("logN={nv}");
-            let p = AkitaParams::setup_norm1_for_tier(nv, tier, [42; 32]).unwrap();
+            let p = OuterLab71Params::setup_norm1_for_tier(nv, tier, [42; 32]).unwrap();
             let mut rng = SplitMix64::new(500 + nv as u64);
             let fresh = || Transcript::new(b"paired-matrix-factor/v1");
             let mut originals = Vec::new();

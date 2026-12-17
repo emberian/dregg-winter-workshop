@@ -51,7 +51,7 @@ sponge with a longer output meets the model.
 * [Mask placement](no-y-masks.md) and [late carries](carry-exact.md)
   connect a synthetic hidden claim batch to exact integer constraints.
   A complete private two-stage proof and full spend replay remain outstanding.
-* [Akita](akita-breakdown.md) and [Ring71](ring71-metric.md) isolate the
+* [OuterLab71](outerlab-breakdown.md) and [Ring71](ring71-metric.md) isolate the
   terminal proof cost. The 71,082-byte specialized experiment is public.
 * [EVM quotient](quotient-full.md) measures 4,423,561 gas for the full-width
   component. No whole payment receipt yet.

@@ -26,7 +26,7 @@ The [four-layer run](../../dreggference/crates/dreggference-node/src/bonsai_engi
 
 ## Verifier setup
 
-[`StapledReplayModel::commit`](../../dreggference/crates/dreggference-node/src/bonsai_engine.rs#L6027) now retains the ordered commitments and scale tables while dropping each packed matrix and its cached Akita prover state before packing the next. The prover still reuses packed matrices and Akita state across steps. On the one-layer fixture the five matrix sizes are 196,608, 65,536, 262,144, 131,072 and 16,384 trits. At four trits per byte the simultaneously retained packed trit buffers during verifier setup fall from 164 KiB to 64 KiB. This buffer count excludes the original model, scale tables, Akita state and allocator overhead. Process memory was not measured.
+[`StapledReplayModel::commit`](../../dreggference/crates/dreggference-node/src/bonsai_engine.rs#L6027) now retains the ordered commitments and scale tables while dropping each packed matrix and its cached OuterLab71 prover state before packing the next. The prover still reuses packed matrices and OuterLab71 state across steps. On the one-layer fixture the five matrix sizes are 196,608, 65,536, 262,144, 131,072 and 16,384 trits. At four trits per byte the simultaneously retained packed trit buffers during verifier setup fall from 164 KiB to 64 KiB. This buffer count excludes the original model, scale tables, OuterLab71 state and allocator overhead. Process memory was not measured.
 
 Run from the workspace root.
 
