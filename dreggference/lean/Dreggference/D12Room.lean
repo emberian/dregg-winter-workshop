@@ -2,19 +2,21 @@
 /-!
 # Scalar decisions of the local D12 ledger
 
-Two decisions of dreggfi_router are made here and nowhere else: whether a
-checkpoint has room, and whether a private purchase from a note is
-admitted. dreggference-sdk/build.rs compiles this file by itself and
-links `room64`, `split64` and `onward64`. The Rust has no copy of either
-rule, and its three size limits are printed from `leaves`, `markers` and
-`memos` by D12RoomRust.lean in the same build.
+Three decisions of dreggfi_router are made here and nowhere else: whether
+an append to the ledger is admitted, whether a checkpoint has room, and
+whether a private purchase from a note is admitted. dreggference-sdk/build.rs
+builds this module's C with Lake (`Dreggference.D12Room:c`) and links
+`step64`, `room64`, `split64` and `onward64`. The Rust has no copy of any of
+these rules, and its three size limits are printed from `leaves`, `markers`
+and `memos` by the `d12-room-rust` executable in the same build.
 
 The theorems relate each exported machine-word function to its statement
 over natural numbers. They say nothing about how the host counts leaves,
 markers, frames and tickets, or about what a note is worth. Those remain
 the host's and the spend proof's.
 
-This file imports nothing, so that the build needs only the toolchain.
+This file imports nothing, so its C needs no other module and no Lean
+runtime, natively or in the on-chain program.
 -/
 namespace Dreggference.D12Room
 set_option autoImplicit false
@@ -168,13 +170,14 @@ theorem onward64_eq {balance amount cap : UInt64} (ok : onward64 balance amount 
 
 /-! ## Admission of one append
 
-ChainShieldedPool asks one of the two functions below before it changes
-anything. The host supplies the facts that need its sets: whether the
-statement's scope is this pool's, whether its root is in the recent or
-checkpoint ring, and whether the burned nullifiers are nonzero, distinct
-and unspent, and the output commitments nonzero. The arithmetic and the
-order of the checks are decided here. Zero admits; any other value names
-the first failing check, and the Rust maps each value to one error:
+A credit and a debit (a spend or a PayWord collection) are decided by the
+two functions below, which `admit` combines. The host supplies the facts
+that need its sets: whether the statement's scope is this pool's, whether
+its root is in the recent or checkpoint ring, and whether the burned
+nullifiers are nonzero, distinct and unspent, and the output commitments
+nonzero. The arithmetic and the order of the checks are decided here. Zero
+admits; any other value names the first failing check, and the Rust maps
+each value to one error:
 
 * 1 a zero credit, 2 another pool's scope, 3 an unknown root,
 * 4 a zero nullifier, 5 a repeated nullifier, 6 a spent nullifier,
@@ -218,28 +221,6 @@ theorem debitCode_eq_zero {scope root nonzero distinct unspent cms : Bool}
     cases scope <;> cases root <;> cases nonzero <;> cases distinct <;> cases unspent <;>
     cases cms <;> simp [h1, h2] <;> omega
 
-/-- The linked credit decision. No sum is formed before its bound holds. -/
-@[export dww_d12_credit]
-def credit64 (leaves cap n bal amount : UInt64) : UInt8 :=
-  if amount = 0 then 1
-  else if cap < n ∨ cap - n < leaves then 7
-  else if 18446744073709551615 - bal < amount then 10
-  else 0
-
-/-- The linked debit decision. A nonzero byte stands for a true fact. -/
-@[export dww_d12_debit]
-def debit64 (scope root nonzero distinct unspent cms : UInt8)
-    (leaves cap n bal amount : UInt64) : UInt8 :=
-  if scope = 0 then 2
-  else if root = 0 then 3
-  else if nonzero = 0 then 4
-  else if distinct = 0 then 5
-  else if unspent = 0 then 6
-  else if bal < amount then 8
-  else if cap < n ∨ cap - n < leaves then 7
-  else if cms = 0 then 9
-  else 0
-
 private theorem full64 (leaves cap n : UInt64) :
     (cap < n ∨ cap - n < leaves) ↔ cap.toNat < leaves.toNat + n.toNat := by
   by_cases h : cap < n
@@ -253,36 +234,159 @@ private theorem full64 (leaves cap n : UInt64) :
     simp only [h, false_or, UInt64.lt_iff_toNat_lt, UInt64.toNat_sub_of_le cap n le]
     omega
 
-private theorem wrap64 (bal amount : UInt64) :
-    18446744073709551615 - bal < amount ↔ 2 ^ 64 ≤ bal.toNat + amount.toNat := by
+/-- The positions an append may use on a tree of `cap` positions when `t`
+tickets remain outstanding after it: each ticket keeps one three-leaf spend.
+The on-chain program, which has no checkpoint, passes this as the capacity
+of `step64`. -/
+@[export dww_d12_reserved]
+def reserved64 (cap t : UInt64) : UInt64 :=
+  if t ≤ cap / 3 then cap - 3 * t else 0
+
+theorem reserved64_eq (cap t : UInt64) :
+    (reserved64 cap t).toNat = cap.toNat - spendLeaves * t.toNat := by
+  unfold reserved64 spendLeaves
+  have hc := cap.toNat_lt
+  split
+  · rename_i h
+    have h' := UInt64.le_iff_toNat_le.mp h
+    rw [UInt64.toNat_div] at h'
+    have three : (3 : UInt64).toNat = 3 := rfl
+    rw [three] at h'
+    have le : 3 * t ≤ cap := UInt64.le_iff_toNat_le.mpr (by
+      rw [UInt64.toNat_mul, three, Nat.mod_eq_of_lt (by omega)]
+      omega)
+    rw [UInt64.toNat_sub_of_le _ _ le, UInt64.toNat_mul, three, Nat.mod_eq_of_lt (by omega)]
+  · rename_i h
+    have h' := mt UInt64.le_iff_toNat_le.mpr h
+    rw [UInt64.toNat_div] at h'
+    have three : (3 : UInt64).toNat = 3 := rfl
+    rw [three] at h'
+    simp only [UInt64.toNat_zero]
+    omega
+
+/-! ## One whole append
+
+`admit` is the admission of one append of `Dreggference.D12Ledger.step`,
+which is defined through it, and `step64` is its machine-word form, linked
+by the local ledger and built for the on-chain program from the same C.
+The host supplies what needs its sets and lists; the order of the checks
+and all arithmetic are here. Beyond the codes above:
+
+* 11 a credited note of another asset, 13 a released ticket not held,
+* 14 a PayWord collection without one or two outputs, 15 an unknown kind.
+
+The checkpoint room of the local ledger (`room64`) is a separate check made
+after admission; the on-chain program has no checkpoint. -/
+
+/-- What the host computes for one append. `kind` is 0 for a credit, 1 for a
+spend and 2 for a PayWord collection. For a credit, `same` and `positive`
+say that every note is of the credited asset and of positive amount, and
+`amount` is their total; for every kind, `cms` says no new commitment is
+zero. For a spend, `held` says that the ticket it
+releases, if any, is held. `n` is the number of new leaves, `bal` the vault
+of the asset debited or credited, and `amount` the debit or credit. -/
+structure Facts where
+  kind : Nat
+  scope : Bool
+  root : Bool
+  nonzero : Bool
+  distinct : Bool
+  unspent : Bool
+  cms : Bool
+  same : Bool
+  positive : Bool
+  held : Bool
+  leaves : Nat
+  cap : Nat
+  n : Nat
+  bal : Nat
+  amount : Nat
+
+def admit (a : Facts) : Nat :=
+  if a.kind = 0 then
+    if !a.same then 11 else if !a.positive then 1 else if !a.cms then 9
+    else creditCode a.leaves a.cap a.n a.bal a.amount
+  else if a.kind = 1 ∨ a.kind = 2 then
+    if a.kind = 1 ∧ !a.held then 13
+    else if a.kind = 2 ∧ (a.n = 0 ∨ 2 < a.n) then 14
+    else debitCode a.scope a.root a.nonzero a.distinct a.unspent a.cms a.leaves a.cap a.n a.bal
+      a.amount
+  else 15
+
+/-- The linked decision of one append. A nonzero byte stands for a true
+fact; the amount is `hi * 2^64 + lo`, so a credited total need not fit a
+word. No sum or difference is formed before its bound holds. -/
+@[export dww_d12_step]
+def step64 (kind scope root nonzero distinct unspent cms same positive held : UInt8)
+    (leaves cap n bal lo hi : UInt64) : UInt8 :=
+  if kind = 0 then
+    if same = 0 then 11 else if positive = 0 then 1 else if cms = 0 then 9
+    else if hi = 0 ∧ lo = 0 then 1
+    else if cap < n ∨ cap - n < leaves then 7
+    else if hi ≠ 0 ∨ 18446744073709551615 - bal < lo then 10
+    else 0
+  else if kind = 1 ∨ kind = 2 then
+    if kind = 1 ∧ held = 0 then 13
+    else if kind = 2 ∧ (n = 0 ∨ 2 < n) then 14
+    else if scope = 0 then 2
+    else if root = 0 then 3
+    else if nonzero = 0 then 4
+    else if distinct = 0 then 5
+    else if unspent = 0 then 6
+    else if hi ≠ 0 ∨ bal < lo then 8
+    else if cap < n ∨ cap - n < leaves then 7
+    else if cms = 0 then 9
+    else 0
+  else 15
+
+private theorem byte_toNat {x : UInt8} {k : Nat} (hk : k < 256) :
+    x = UInt8.ofNat k ↔ x.toNat = k := by
+  constructor
+  · rintro rfl; simp [Nat.mod_eq_of_lt hk]
+  · intro h; apply UInt8.toNat_inj.mp; simp [h, Nat.mod_eq_of_lt hk]
+
+private theorem word_zero {x : UInt64} : x = 0 ↔ x.toNat = 0 := by
+  rw [← UInt64.toNat_inj]; rfl
+
+private theorem wide_zero (lo hi : UInt64) :
+    (hi = 0 ∧ lo = 0) ↔ hi.toNat * 2 ^ 64 + lo.toNat = 0 := by
+  rw [word_zero, word_zero]; omega
+
+private theorem wide_below (bal lo hi : UInt64) :
+    (¬hi = 0 ∨ bal < lo) ↔ bal.toNat < hi.toNat * 2 ^ 64 + lo.toNat := by
+  rw [UInt64.lt_iff_toNat_lt, word_zero]
+  have := bal.toNat_lt
+  omega
+
+private theorem max_sub (bal : UInt64) :
+    (18446744073709551615 - bal).toNat = 18446744073709551615 - bal.toNat := by
   have top : bal ≤ 18446744073709551615 := UInt64.le_iff_toNat_le.mpr (by
     have := bal.toNat_lt
     simp only [UInt64.reduceToNat]
     omega)
-  rw [UInt64.lt_iff_toNat_lt, UInt64.toNat_sub_of_le _ _ top]
-  simp only [UInt64.reduceToNat]
-  have := bal.toNat_lt
-  omega
+  rw [UInt64.toNat_sub_of_le _ _ top]
+  rfl
 
-theorem credit64_eq (leaves cap n bal amount : UInt64) :
-    (credit64 leaves cap n bal amount).toNat =
-      creditCode leaves.toNat cap.toNat n.toNat bal.toNat amount.toNat := by
-  have zero : amount = 0 ↔ amount.toNat = 0 := by
-    rw [← UInt64.toNat_inj]; rfl
-  unfold credit64 creditCode
-  simp only [zero, full64, wrap64]
-  split <;> (try split) <;> (try split) <;> rfl
+private theorem outs_count (n : UInt64) : (n = 0 ∨ 2 < n) ↔ (n.toNat = 0 ∨ 2 < n.toNat) := by
+  rw [word_zero, UInt64.lt_iff_toNat_lt]; simp
 
-theorem debit64_eq (scope root nonzero distinct unspent cms : UInt8)
-    (leaves cap n bal amount : UInt64) :
-    (debit64 scope root nonzero distinct unspent cms leaves cap n bal amount).toNat =
-      debitCode (scope ≠ 0) (root ≠ 0) (nonzero ≠ 0) (distinct ≠ 0) (unspent ≠ 0) (cms ≠ 0)
-        leaves.toNat cap.toNat n.toNat bal.toNat amount.toNat := by
-  unfold debit64 debitCode
-  simp only [full64]
-  simp only [UInt64.lt_iff_toNat_lt, decide_not, Bool.not_not, decide_eq_true_eq]
-  by_cases a : scope = 0 <;> by_cases b : root = 0 <;> by_cases c : nonzero = 0 <;>
-    by_cases d : distinct = 0 <;> by_cases e : unspent = 0 <;> by_cases f : cms = 0 <;>
-    simp [a, b, c, d, e, f] <;> split <;> (try split) <;> rfl
+theorem step64_eq (kind scope root nonzero distinct unspent cms same positive held : UInt8)
+    (leaves cap n bal lo hi : UInt64) :
+    (step64 kind scope root nonzero distinct unspent cms same positive held
+      leaves cap n bal lo hi).toNat =
+      admit ⟨kind.toNat, scope ≠ 0, root ≠ 0, nonzero ≠ 0, distinct ≠ 0, unspent ≠ 0, cms ≠ 0,
+        same ≠ 0, positive ≠ 0, held ≠ 0, leaves.toNat, cap.toNat, n.toNat, bal.toNat,
+        hi.toNat * 2 ^ 64 + lo.toNat⟩ := by
+  have k0 : kind = 0 ↔ kind.toNat = 0 := byte_toNat (k := 0) (by decide)
+  have k1 : kind = 1 ↔ kind.toNat = 1 := byte_toNat (k := 1) (by decide)
+  have k2 : kind = 2 ↔ kind.toNat = 2 := byte_toNat (k := 2) (by decide)
+  unfold step64 admit creditCode debitCode
+  simp only [k0, k1, k2, full64, wide_zero, wide_below, outs_count, max_sub, ne_eq,
+    decide_not, Bool.not_not, decide_eq_true_eq, apply_ite UInt8.toNat, UInt8.reduceToNat]
+  have e : 18446744073709551615 - bal.toNat < hi.toNat * 2 ^ 64 + lo.toNat ↔
+      2 ^ 64 ≤ bal.toNat + (hi.toNat * 2 ^ 64 + lo.toNat) := by
+    have := bal.toNat_lt
+    omega
+  simp only [e]
 
 end Dreggference.D12Room

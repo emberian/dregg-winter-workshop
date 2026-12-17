@@ -526,12 +526,14 @@ mod tests {
         let prior = d.open().commit(p.clone()).unwrap();
         let nf = [7; 32];
         p.apply_verified_outputs(
+            crate::dreggfi_router::ledger::Kind::Spend,
             p.pool_scope(),
             p.current_root(),
-            [nf],
+            &[nf],
             [4; 32],
             3,
-            [[8; 32]],
+            &[[8; 32]],
+            None,
         )
         .unwrap();
         let (bytes, spent) = p.export_ledger().unwrap();
@@ -571,12 +573,14 @@ mod tests {
         let mut pins = vec![host.commit(pool.clone()).unwrap()];
         for n in 1..=209u8 {
             pool.apply_verified_outputs(
+                crate::dreggfi_router::ledger::Kind::Spend,
                 pool.pool_scope(),
                 pool.current_root(),
-                [[n; 32]],
+                &[[n; 32]],
                 [4; 32],
                 0,
-                [[n; 32]],
+                &[[n; 32]],
+                None,
             )
             .unwrap();
             pins.push(host.commit(pool.clone()).unwrap());

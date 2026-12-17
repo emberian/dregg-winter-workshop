@@ -7,7 +7,7 @@ import PanZk.Bushel.AuthorizedCharge
 # Buying from the proceeds of a managed R1 job
 
 The ledger here is `D12Ledger.State`, stepped by `D12Ledger.step`, whose
-admission the Rust ledger links (`D12Room.credit64`, `debit64`, `room64`)
+admission the Rust ledger links (`D12Room.step64`, `room64`)
 and whose transitions `d12_ledger_replays_lean_vectors` replays on
 `ChainShieldedPool`. The worker's collection is `retain`: the PayWord
 settlement of the channel with the ticket `commit_retained` installs in
@@ -86,7 +86,7 @@ theorem ticket_room {t : State} {c : Nat} (holds : c ∈ t.tickets)
     {burn : List Nat} {asset debit frames : Nat} {outs : List Note}
     (two : burn.length = spendMarkers) (three : outs.length = spendLeaves)
     (few : frames ≤ spendFrames)
-    (admit : admitSpend t true true burn asset debit outs = 0) :
+    (ok : admitSpend t true true burn asset debit outs = 0) :
     ∃ u, step t (.spend true true burn asset debit outs frames (some c)) = .ok u := by
   have released : D12Ledger.held t.tickets (some c) = some (t.tickets.erase c) := by
     simp [D12Ledger.held, holds]
@@ -99,8 +99,8 @@ theorem ticket_room {t : State} {c : Nat} (holds : c ∈ t.tickets)
     omega
   have keep : ∀ x ∈ t.tickets.erase c, x ∈ t.refunds :=
     fun x m => covered x (List.mem_of_mem_erase m)
-  simp only [step, released, admit, ne_eq, not_true_eq_false, ↓reduceIte, settle,
-    List.length_append]
+  simp only [step, D12Ledger.admit_spend, released, Option.isSome_some, ↓reduceIte, ok, ne_eq,
+    not_true_eq_false, settle, D12Ledger.post, Option.getD_some, List.length_append]
   rw [if_pos ⟨fits, keep⟩]
   exact ⟨_, rfl⟩
 

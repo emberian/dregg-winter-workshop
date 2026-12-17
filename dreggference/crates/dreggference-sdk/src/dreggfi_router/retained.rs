@@ -6,7 +6,7 @@
 //! its D12 spend proof here. A ticket buys space for one cash-out or the
 //! equivalent leaves and markers for a private spend. It confers no authority
 //! to spend a note and reserves neither funds, inclusion nor refund capacity.
-use super::super::ChainDomain;
+use super::super::{ledger::Kind::Collect, ChainDomain};
 use super::{ChainShieldedPool, LocalMarket, Pin};
 use dreggference_wire::{
     mldsa44::mldsa44_verify,
@@ -213,11 +213,10 @@ impl ChainShieldedPool {
             {
                 return Err("circulation ticket approval refused".into());
             }
-            next.retained_exits.remove(&channel);
         } else if stmt.binding != private_payment_binding(self.chain(), frames)? {
             return Err("ordinary payment binding refused".into());
         }
-        next.apply_spend_transition(stmt)
+        next.apply_spend_releasing(stmt, release.map(|r| r.channel))
             .map_err(|_| "circulation spend refused")?;
         next.published_memos.extend_from_slice(frames);
         Ok(next)
@@ -248,15 +247,9 @@ impl ChainShieldedPool {
         let cms = &self.leaf_commitments[first as usize..];
         let scope = prior.pool_scope();
         let root = prior.current_root();
-        if refund {
-            expected
-                .apply_verified_outputs(scope, root, [channel], ZERO, 0, [cms[0], cms[1]])
-                .map_err(|_| "invalid retained receipt and refund")?;
-        } else {
-            expected
-                .apply_verified_outputs(scope, root, [channel], ZERO, 0, [cms[0]])
-                .map_err(|_| "invalid retained receipt")?;
-        }
+        expected
+            .apply_verified_outputs(Collect, scope, root, &[channel], ZERO, 0, cms, None)
+            .map_err(|_| "invalid retained receipt or refund")?;
         expected
             .payword_refunds
             .insert(channel, refund.then_some((first + 1, start + 1)));
@@ -512,9 +505,8 @@ impl LocalMarket {
             return Err("reserved exit authorization refused".into());
         }
         let mut next = prior.clone();
-        next.apply_spend_transition(stmt)
+        next.apply_spend_releasing(stmt, Some(channel))
             .map_err(|_| "reserved exit spend refused")?;
-        next.retained_exits.remove(&channel);
         self.commit_ordered(next)
     }
 }

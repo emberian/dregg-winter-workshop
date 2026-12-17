@@ -449,7 +449,7 @@ mod tests {
     /// units pays a supplier 5 under a cap of 6, and the supplier pays 4
     /// onward from the note it discovered. The theorem is about
     /// D12Ledger.step, the ordered ledger whose admission this pool links
-    /// (D12Room.credit64, debit64, room64) and whose transitions the sdk
+    /// (D12Room.step64, room64) and whose transitions the sdk
     /// test d12_ledger_replays_lean_vectors replays on it; proof
     /// verification, signatures and the files of LocalMarket are outside
     /// it. Each purchase's change is decided by the compiled

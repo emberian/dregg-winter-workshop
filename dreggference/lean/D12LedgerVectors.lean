@@ -6,8 +6,10 @@ open Dreggference.D12Ledger
 /-! Transitions of `Dreggference.D12Ledger.step`, printed by
 dreggference-sdk/build.rs into its OUT_DIR on every build and replayed on
 `ChainShieldedPool` by the test `d12_ledger_replays_lean_vectors`. Every
-operation kind is admitted at least once, and each refusal the ledger can
-reach without filling a checkpoint is refused once. Each line is one
+operation kind is admitted at least once, and each refusal the local
+ledger can reach is refused at least once: every admission code but 7 (a
+full tree, which the checkpoint's own limit of 8192 leaves always precedes
+on this ledger) and the checkpoint's 12. Each line is one
 append followed by `=`, the code `step` returns (0 admits) and the counts
 of leaves, spent nullifiers, frames, PayWord records and tickets, and the
 vault of assets 1 and 2, after it. -/
@@ -39,7 +41,9 @@ def scenario : List Op :=
     .spend true true [221, 303] 2 0 (three 2 131) 2 (some 999),
     .spend true true [221, 303] 2 0 (three 2 131) 2 (some 205),
     .spend true true [222, 304] 2 2 (three 2 134) 0 none,
-    .collect true true 206 [note 141 2 7 241] false ]
+    .collect true true 206 [note 141 2 7 241] false,
+    .collect true true 207 [] false,
+    .credit 1 ((List.range 8192).map fun i => note (1000 + i) 1 1 (20000 + i)) ]
 
 def bit (b : Bool) : String := if b then "1" else "0"
 
