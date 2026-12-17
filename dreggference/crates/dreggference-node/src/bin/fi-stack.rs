@@ -6,7 +6,19 @@
 //! ```text
 //! fi-stack up NETWORK.json NEW_RUN_DIR
 //! fi-stack check NETWORK.json [RUN_DIR]
+//! fi-stack deploy NETWORK.json RUN_DIR [PHASE]
 //! ```
+//!
+//! `deploy` runs the description's `deploy.steps` of PHASE (default
+//! `deploy`) in the order written: each step is one child with the same
+//! resolution, environment and working directory as a stack process, its
+//! output in `RUN_DIR/logs/NAME.log`. A step must exit 0 and, if it names
+//! a `creates` file, leave it non-empty; the first that does not ends the
+//! run. `RUN_DIR/deploy-PHASE.json` records each step's command, exit
+//! status and the SHA-256 of its `creates` file. A phase runs once per run
+//! directory; a later phase (an owner signs in between) continues in the
+//! same directory. Steps are not retried or resumed: a failed deployment
+//! is run again into a new directory.
 //!
 //! `up` creates NEW_RUN_DIR (mode 0700), then starts every entry of
 //! `stack.processes` as its own child, each after the entries it names in
@@ -348,6 +360,89 @@ mod stack {
         Ok(0)
     }
 
+    /// Run the `deploy.steps` of `phase` in order, each to completion.
+    fn deploy(network: &str, run: &str, phase: &str) -> Result<i32> {
+        use sha2::{Digest, Sha256};
+        let run = PathBuf::from(run);
+        let run = if run.is_absolute() {
+            run
+        } else {
+            std::env::current_dir().map_err(text)?.join(run)
+        };
+        let description = Description::read(Path::new(network), Some(&run))?;
+        let steps = description.deploy(phase)?;
+        if steps.is_empty() {
+            return Err(format!("{} has no deploy steps in phase {phase}", description.path().display()));
+        }
+        for s in &steps {
+            if !s.exe.is_file() {
+                return Err(format!("{}: no executable {}", s.name, s.exe.display()));
+            }
+        }
+        if !run.is_dir() {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&run)
+                .map_err(|e| format!("new run directory {}: {e}", run.display()))?;
+        }
+        fs::create_dir_all(run.join("logs")).map_err(text)?;
+        let record = run.join(format!("deploy-{phase}.json"));
+        if record.exists() {
+            return Err(format!("{} exists: phase {phase} already ran in this directory", record.display()));
+        }
+        let mut done = Vec::new();
+        let mut code = 0;
+        for s in &steps {
+            let log = run.join("logs").join(format!("{}.log", s.name));
+            if log.exists() {
+                return Err(format!("{} exists: two phases name step {}", log.display(), s.name));
+            }
+            let out = fs::File::create(&log).map_err(|e| format!("{}: {e}", log.display()))?;
+            let err = out.try_clone().map_err(text)?;
+            println!("step {} {} {}", s.name, s.exe.display(), s.args.join(" "));
+            let status = Command::new(&s.exe)
+                .args(&s.args)
+                .envs(&s.env)
+                .env(dreggference_node::network::ENV, description.path())
+                .env(dreggference_node::network::RUN_ENV, &run)
+                .current_dir(&run)
+                .stdin(Stdio::null())
+                .stdout(out)
+                .stderr(err)
+                .status()
+                .map_err(|e| format!("start {} ({}): {e}", s.name, s.exe.display()))?;
+            let created = match (&s.creates, status.success()) {
+                (Some(file), true) => match fs::read(file) {
+                    Ok(bytes) if !bytes.is_empty() => Some((file, Sha256::digest(&bytes))),
+                    _ => {
+                        eprintln!("fi-stack: {} exited 0 without writing {}", s.name, file.display());
+                        code = 1;
+                        None
+                    }
+                },
+                _ => None,
+            };
+            done.push(serde_json::json!({
+                "name": s.name, "exe": s.exe, "args": s.args, "env": s.env,
+                "status": status.code(), "log": log,
+                "creates": s.creates, "sha256": created.map(|(_, d)| d.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+            }));
+            if !status.success() {
+                eprintln!("fi-stack: {} failed ({status}). See {}", s.name, log.display());
+                code = 1;
+            }
+            if code != 0 {
+                break;
+            }
+            println!("done {}", s.name);
+        }
+        let body = serde_json::json!({"network": description.name(), "phase": phase, "ok": code == 0, "steps": done});
+        fs::write(&record, serde_json::to_vec_pretty(&body).map_err(text)?)
+            .map_err(|e| format!("{}: {e}", record.display()))?;
+        println!("deploy {} phase {phase} {} {}", description.name(), if code == 0 { "ok" } else { "failed" }, record.display());
+        Ok(code)
+    }
+
     pub fn main() -> i32 {
         let args: Vec<String> = std::env::args().skip(1).collect();
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -355,9 +450,11 @@ mod stack {
             ["up", network, run] => up(network, run),
             ["check", network] => check(network, None),
             ["check", network, run] => check(network, Some(run)),
+            ["deploy", network, run] => deploy(network, run, "deploy"),
+            ["deploy", network, run, phase] => deploy(network, run, phase),
             _ => {
                 eprintln!(
-                    "usage: fi-stack up NETWORK.json NEW_RUN_DIR\n       fi-stack check NETWORK.json [RUN_DIR]"
+                    "usage: fi-stack up NETWORK.json NEW_RUN_DIR\n       fi-stack check NETWORK.json [RUN_DIR]\n       fi-stack deploy NETWORK.json RUN_DIR [PHASE]"
                 );
                 return 2;
             }

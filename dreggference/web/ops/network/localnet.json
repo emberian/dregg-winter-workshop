@@ -1,0 +1,208 @@
+{
+  "schema": "dreggfi-network/1",
+  "network": "localnet",
+  "deploy": {
+    "steps": [
+      {
+        "name": "key-authority",
+        "exe": "${SOLANA_BIN}/solana-keygen",
+        "args": [
+          "new",
+          "--no-bip39-passphrase",
+          "--silent",
+          "-o",
+          "${RUN}/keys/authority.json"
+        ],
+        "creates": "${RUN}/keys/authority.json"
+      },
+      {
+        "name": "key-relayer",
+        "exe": "${SOLANA_BIN}/solana-keygen",
+        "args": [
+          "new",
+          "--no-bip39-passphrase",
+          "--silent",
+          "-o",
+          "${RUN}/keys/relayer.json"
+        ],
+        "creates": "${RUN}/keys/relayer.json"
+      },
+      {
+        "name": "key-operator",
+        "exe": "${SOLANA_BIN}/solana-keygen",
+        "args": [
+          "new",
+          "--no-bip39-passphrase",
+          "--silent",
+          "-o",
+          "${RUN}/keys/operator.json"
+        ],
+        "creates": "${RUN}/keys/operator.json"
+      },
+      {
+        "name": "fund-authority",
+        "exe": "${SOLANA_BIN}/solana",
+        "args": [
+          "airdrop",
+          "100",
+          "--url",
+          "${SOLANA_RPC}",
+          "--keypair",
+          "${RUN}/keys/authority.json"
+        ]
+      },
+      {
+        "name": "fund-relayer",
+        "exe": "${SOLANA_BIN}/solana",
+        "args": [
+          "airdrop",
+          "500",
+          "--url",
+          "${SOLANA_RPC}",
+          "--keypair",
+          "${RUN}/keys/relayer.json"
+        ]
+      },
+      {
+        "name": "build-core",
+        "exe": "${SOLANA_BIN}/cargo-build-sbf",
+        "args": [
+          "--arch",
+          "v3",
+          "--manifest-path",
+          "${TREE}/dreggference/crates/dreggference-program/Cargo.toml",
+          "--sbf-out-dir",
+          "${RUN}/so",
+          "--tools-version",
+          "v1.53",
+          "--",
+          "--locked"
+        ],
+        "env": {
+          "CARGO_TARGET_DIR": "${SBF_TARGET}/core"
+        },
+        "creates": "${RUN}/so/dreggference_program.so"
+      },
+      {
+        "name": "build-verifier",
+        "exe": "${SOLANA_BIN}/cargo-build-sbf",
+        "args": [
+          "--arch",
+          "v3",
+          "--manifest-path",
+          "${TREE}/dsig-v2/crates/dsig-solana-sbf/Cargo.toml",
+          "--sbf-out-dir",
+          "${RUN}/so",
+          "--tools-version",
+          "v1.53",
+          "--",
+          "--locked"
+        ],
+        "env": {
+          "CARGO_TARGET_DIR": "${SBF_TARGET}/verifier"
+        },
+        "creates": "${RUN}/so/dsig_solana_sbf.so"
+      },
+      {
+        "name": "build-court",
+        "exe": "${SOLANA_BIN}/cargo-build-sbf",
+        "args": [
+          "--arch",
+          "v3",
+          "--manifest-path",
+          "${TREE}/dreggference/crates/dreggference-col-dispute/Cargo.toml",
+          "--sbf-out-dir",
+          "${RUN}/so",
+          "--tools-version",
+          "v1.53",
+          "--",
+          "--locked"
+        ],
+        "env": {
+          "CARGO_TARGET_DIR": "${SBF_TARGET}/court"
+        },
+        "creates": "${RUN}/so/dreggference_col_dispute.so"
+      },
+      {
+        "name": "build-fill",
+        "exe": "${SOLANA_BIN}/cargo-build-sbf",
+        "args": [
+          "--arch",
+          "v3",
+          "--manifest-path",
+          "${TREE}/dreggference/crates/dreggference-fill-adapter/Cargo.toml",
+          "--sbf-out-dir",
+          "${RUN}/so",
+          "--tools-version",
+          "v1.53",
+          "--",
+          "--locked"
+        ],
+        "env": {
+          "CARGO_TARGET_DIR": "${SBF_TARGET}/fill"
+        },
+        "creates": "${RUN}/so/dreggference_fill_adapter.so"
+      },
+      {
+        "name": "solana",
+        "exe": "${BIN}/dreggfi-devnetd",
+        "args": [
+          "deploy",
+          "--rpc-url",
+          "${SOLANA_RPC}",
+          "--run",
+          "${RUN}/solana",
+          "--solana",
+          "${SOLANA_BIN}/solana",
+          "--node",
+          "${BIN}/dreggference-node",
+          "--authority",
+          "${RUN}/keys/authority.json",
+          "--relayer",
+          "${RUN}/keys/relayer.json",
+          "--operator",
+          "${RUN}/keys/operator.json",
+          "--core-so",
+          "${RUN}/so/dreggference_program.so",
+          "--verifier-so",
+          "${RUN}/so/dsig_solana_sbf.so",
+          "--court-so",
+          "${RUN}/so/dreggference_col_dispute.so",
+          "--fill-so",
+          "${RUN}/so/dreggference_fill_adapter.so",
+          "--offer-url",
+          "http://127.0.0.1:47924/v1/inference/offer",
+          "--session-url",
+          "ws://127.0.0.1:47924/bonsai"
+        ],
+        "creates": "${RUN}/solana/network.json"
+      },
+      {
+        "name": "journeys",
+        "exe": "${BIN}/dreggfi-devnetd",
+        "args": [
+          "journeys",
+          "--state-dir",
+          "${RUN}/solana/relay",
+          "--relayer",
+          "${RUN}/keys/relayer.json",
+          "--out",
+          "${RUN}/journeys.json"
+        ],
+        "creates": "${RUN}/journeys.json"
+      },
+      {
+        "name": "rebuild",
+        "exe": "${BIN}/dreggfi-devnetd",
+        "args": [
+          "rebuild",
+          "--state-dir",
+          "${RUN}/solana/relay",
+          "--out",
+          "${RUN}/rebuild.json"
+        ],
+        "creates": "${RUN}/rebuild.json"
+      }
+    ]
+  }
+}

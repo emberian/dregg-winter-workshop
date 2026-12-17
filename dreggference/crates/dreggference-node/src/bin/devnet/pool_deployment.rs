@@ -117,9 +117,9 @@ pub(super) fn check_identity<D: AsRef<[u8]>>(
 ) -> Result<(), String> {
     let program = Address::from_str(&cfg.dreggfi_program_id).map_err(|e| e.to_string())?;
     let verifier = Address::from_str(&cfg.dsig_verifier_program_id).map_err(|e| e.to_string())?;
-    if cfg.network != "solana-devnet"
-        || cfg.genesis_hash != DEVNET_GENESIS_HASH
-        || bs58::encode(pool.cluster_genesis()).into_string() != DEVNET_GENESIS_HASH
+    if cfg.network != network_name(&cfg.genesis_hash)
+        || validate_devnet_genesis(&cfg.rpc_url, &cfg.genesis_hash).is_err()
+        || bs58::encode(pool.cluster_genesis()).into_string() != cfg.genesis_hash
         || pool.verifier_program() != verifier.as_array()
         || pool.pool_id() != &hex_decode_fixed::<32>(&cfg.pool_id_hex)?
         || pool.pool_scope(program.as_array()) != hex_decode_fixed::<32>(&cfg.pool_scope_hex)?
