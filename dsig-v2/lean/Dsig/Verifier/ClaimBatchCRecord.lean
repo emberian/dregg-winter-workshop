@@ -152,42 +152,42 @@ theorem axesGo_hom (zb nc sel kEnd k zpos rpos : UInt64) (acc : H₁) :
 termination_by (kEnd - k).toNat
 decreasing_by all_goals exact sub_succ_lt h
 
-theorem pieceTerm_hom (zb nc q : UInt64) : φ (pieceTerm (H := H₁) zb nc q) = pieceTerm (H := H₂) zb nc q := by
+theorem pieceTerm_hom (zb rb nc q : UInt64) : φ (pieceTerm (H := H₁) zb rb nc q) = pieceTerm (H := H₂) zb rb nc q := by
   unfold pieceTerm; simp only [axesGo_hom hφ, rd_hom hφ, oP_hom hφ, one_hom hφ]
 
-theorem piecesGo_hom (zb nc qEnd q : UInt64) (acc : H₁) :
-    φ (piecesGo zb nc qEnd q acc) = piecesGo zb nc qEnd q (φ acc) := by
+theorem piecesGo_hom (zb rb nc qEnd q : UInt64) (acc : H₁) :
+    φ (piecesGo zb rb nc qEnd q acc) = piecesGo zb rb nc qEnd q (φ acc) := by
   conv => lhs; rw [piecesGo]
   conv => rhs; rw [piecesGo]
   by_cases h : q < qEnd
-  · simp only [h, ↓reduceDIte, piecesGo_hom zb nc qEnd (q + 1), hφ.add, pieceTerm_hom hφ]
+  · simp only [h, ↓reduceDIte, piecesGo_hom zb rb nc qEnd (q + 1), hφ.add, pieceTerm_hom hφ]
   · simp only [h, ↓reduceDIte]
 termination_by (qEnd - q).toNat
 decreasing_by exact sub_succ_lt h
 
-theorem segsGo_hom (zb n nc nS s : UInt64) (acc : H₁) :
-    φ (segsGo zb n nc nS s acc) = segsGo zb n nc nS s (φ acc) := by
+theorem segsGo_hom (zb rb n nc nS s : UInt64) (acc : H₁) :
+    φ (segsGo zb rb n nc nS s acc) = segsGo zb rb n nc nS s (φ acc) := by
   conv => lhs; rw [segsGo]
   conv => rhs; rw [segsGo]
   by_cases h : s < nS
-  · simp only [h, ↓reduceDIte, rd_hom hφ, apply_ite φ, segsGo_hom zb n nc nS (s + 1)]
+  · simp only [h, ↓reduceDIte, rd_hom hφ, apply_ite φ, segsGo_hom zb rb n nc nS (s + 1)]
     simp only [← hφ.isZero, hφ.add, hφ.mul, eqAtC_hom hφ, piecesGo_hom hφ, zero_hom hφ]
   · simp only [h, ↓reduceDIte]
 termination_by (nS - s).toNat
 decreasing_by all_goals exact sub_succ_lt h
 
-theorem claimWeight_hom (zb : UInt64) : φ (claimWeight (H := H₁) zb) = claimWeight (H := H₂) zb := by
+theorem claimWeight_hom (zb rb : UInt64) : φ (claimWeight (H := H₁) zb rb) = claimWeight (H := H₂) zb rb := by
   unfold claimWeight
   simp only [isTiled, nVars, ncVars, nSegs, rd_hom hφ, apply_ite φ, hφ.mul, pairProd_hom hφ, segsGo_hom hφ,
     one_hom hφ, zero_hom hφ]
   rfl
 
-theorem batchGo_hom (zb n K : UInt64) (γ : H₁) (i : UInt64) (pw acc : H₁) :
-    φ (batchGo zb n K γ i pw acc) = batchGo zb n K (φ γ) i (φ pw) (φ acc) := by
+theorem batchGo_hom (zb rb n K : UInt64) (γ : H₁) (i : UInt64) (pw acc : H₁) :
+    φ (batchGo zb rb n K γ i pw acc) = batchGo zb rb n K (φ γ) i (φ pw) (φ acc) := by
   conv => lhs; rw [batchGo]
   conv => rhs; rw [batchGo]
   by_cases h : i < K
-  · simp only [h, ↓reduceDIte, batchGo_hom zb n K γ (i + 1), hφ.mul, hφ.add, claimWeight_hom hφ]
+  · simp only [h, ↓reduceDIte, batchGo_hom zb rb n K γ (i + 1), hφ.mul, hφ.add, claimWeight_hom hφ]
   · simp only [h, ↓reduceDIte]
 termination_by (K - i).toNat
 decreasing_by exact sub_succ_lt h
@@ -195,7 +195,7 @@ decreasing_by exact sub_succ_lt h
 /-- **The claim batch's weight is straight-line in the operations.** -/
 theorem batchWeight_hom (K : UInt64) : φ (ClaimBatchC.batchWeight (H := H₁) K) = ClaimBatchC.batchWeight (H := H₂) K := by
   unfold ClaimBatchC.batchWeight
-  simp only [ncVars, nVars, rd_hom hφ, batchGo_hom hφ, hφ.coord, one_hom hφ, zero_hom hφ]
+  simp only [nVars, rd_hom hφ, batchGo_hom hφ, hφ.coord, one_hom hφ, zero_hom hφ]
 
 end hom
 
@@ -216,8 +216,8 @@ instance instTree (w : UInt64 → UInt64) : Ops (TreeOf w) (Array Tree) where
   isZero _ := false
 
 /-- The program of `Σ_{i < K} γ^i t_i` for the words `w`: its steps and the register of its
-    result. Coordinates `0 .. nc` are `ρ`, `nc` is `γ`, claim `j`'s point the `n` from
-    `nc + 1 + j n`. -/
+    result. Claim `j`'s point is the `n` coordinates from `j n`, `γ` coordinate `K n`, `ρ` the
+    `nc` from `K n + 1`. -/
 def recordBatch (w : UInt64 → UInt64) (K : UInt64) : Array Step × Nat :=
   linearize [] (ClaimBatchC.batchWeight (H := TreeOf w) K)
 
@@ -246,19 +246,21 @@ theorem evalHom {I : Interp F} {x : List F} (hI : AtPoint I x) (w : UInt64 → U
     `w` the recording instance accepts (`wordsOk`, the check `cb_words_ok` runs) and every point
     `x` read by the leaves (`AtPoint`), replaying `recordBatch w K` gives, at its result register,
     `ClaimBatch.weightAt γ` of the `K` claims' linear claims on `decode w` at `ρ`, for any claimed
-    values `vs` (the weight does not read them): `ρ` the `nc` coordinates from `0`, `γ` coordinate
-    `nc`, the claims' points from `nc + 1`. Hypotheses: `Char2 F` (true of `GF(2^320)`), `hok`
-    (the receiver's check on the words), `AtPoint I x` (the caller's reading of the point), `hvs`
-    (one value per claim). -/
+    values `vs` (the weight does not read them): the claims' points from `0`, `γ` coordinate
+    `K n`, `ρ` the `nc` coordinates from `K n + 1` (`rhoAt`). Hypotheses: `Char2 F` (true of
+    `GF(2^320)`), `hok` (the receiver's check on the words), `hK` (fewer than `2 ^ 24` claims, the
+    receiver's `countOk`), `AtPoint I x` (the caller's reading of the point), `hvs` (one value per
+    claim). -/
 theorem recordBatch_eval (h2 : Char2 F) {I : Interp F} {x : List F} (hI : AtPoint I x) (w : UInt64 → UInt64)
-    (hok : wordsOk (TreeOf w) = true) (K : UInt64) (vs : List F) (hvs : vs.length = K.toNat) :
+    (hok : wordsOk (TreeOf w) = true) (K : UInt64) (hK : K.toNat < 2 ^ 24) (vs : List F)
+    (hvs : vs.length = K.toNat) :
     (replay I (recordBatch w K).1).getD (recordBatch w K).2 CommRingOps.zero =
-      weightAt (x.getD (w 2).toNat zero) (((claimPoints (envAt x w) K.toNat).zip vs).map (decode w).linClaim)
-        (vecN x 0 (w 2).toNat) := by
+      weightAt (x.getD (K * w 1).toNat zero) (((claimPoints (envAt x w) K.toNat).zip vs).map (decode w).linClaim)
+        (vecN x (rhoAt (envAt x w) K) (w 2).toNat) := by
   have hH := evalHom hI w
   rw [wordsOk_hom hH] at hok
   refine (linearize_getD I _ _).trans ((batchWeight_hom hH K).trans ?_)
-  exact batchWeight_eq_weightAt' (env := envAt x w) h2 hok K vs hvs
+  exact batchWeight_eq_weightAt' (env := envAt x w) h2 hok K hK vs hvs
 
 #assert_std_axioms batchWeight_hom wordsOk_hom recordBatch_eval
 

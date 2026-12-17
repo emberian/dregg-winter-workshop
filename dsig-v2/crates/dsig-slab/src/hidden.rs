@@ -59,9 +59,17 @@ pub(crate) const LABEL_PRODUCTS: &[u8] = b"dsig-spine/hidden/products";
 const LABEL_OPENED: &[u8] = b"dsig-spine/hidden/opened";
 
 /// A value of the verifier's algebra: sums and multiples by public scalars.
-pub trait Val: Clone + From<BinExt> + core::ops::Add<Output = Self> + core::ops::Mul<BinExt, Output = Self> {}
+pub trait Val: Clone + From<BinExt> + core::ops::Add<Output = Self> + core::ops::Mul<BinExt, Output = Self> {
+    /// What the transcript binds of the value: the value itself in the clear, the public constant
+    /// part of a carried one (the claim batch absorbs its claims' values so).
+    fn public_part(&self) -> BinExt;
+}
 
-impl Val for BinExt {}
+impl Val for BinExt {
+    fn public_part(&self) -> BinExt {
+        *self
+    }
+}
 
 /// The verifier's side of a mode.
 pub trait Algebra {
@@ -229,7 +237,11 @@ impl core::ops::Mul<BinExt> for Hid {
     }
 }
 
-impl Val for Hid {}
+impl Val for Hid {
+    fn public_part(&self) -> BinExt {
+        self.c
+    }
+}
 
 /// How many bank slots a coprocessor's hiding run uses: one per field element it sends and three
 /// per product of hidden values its verifier takes. Both are functions of the public shape.

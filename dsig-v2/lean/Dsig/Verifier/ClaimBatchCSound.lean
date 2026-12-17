@@ -17,8 +17,9 @@ a point, `eq` as `eqVec` of the coordinates it names, the words of the layout. T
   `ClaimBatchSpec.shape_claim_batch_sound` apply to them.
 * `claimWeight_eq`: in characteristic two, for words the code accepts, the code's tiling weight
   of the claim at coordinate `zb` is `(decode w).weight z ρ`, `z` the `n` coordinates from `zb`
-  and `ρ` the `nc` from `0`.
-* `batchWeight_eq`: its `Σ_i γ^i t_i` is `(decode w).batchWeight γ zs ρ`; `batchWeight_eq_weightAt'`:
+  and `ρ` the `nc` from `rb`.
+* `batchWeight_eq`: its `Σ_i γ^i t_i` is `(decode w).batchWeight γ zs ρ` on the claim batch's
+  point (the claims' points, then `γ`, then `ρ` from `rhoAt`); `batchWeight_eq_weightAt'`:
   that is `ClaimBatch.weightAt` of the claims' linear claims, the weight `claim_batch_sound`
   is about. `claimWeight_pushes`, `batchWeight_pushes`: what the exports push.
 
@@ -405,12 +406,13 @@ theorem axes_head (k kEnd : UInt64) (h : k < kEnd) :
     UInt64.ofNat_toNat]
 
 theorem axesGo_eq (h2 : Char2 F) (zb nc sel kEnd : UInt64) (k zpos rpos : UInt64) (acc : Model env)
-    (hk : k ≤ kEnd) (hnc : nc.toNat ≤ 63)
+    (hk : k ≤ kEnd)
     (hax : ∀ a ∈ axesFrom env.w k.toNat (kEnd.toNat - k.toNat), AxOk a)
     (hr : rpos.toNat + freeVars (axesFrom env.w k.toNat (kEnd.toNat - k.toNat)) ≤ nc.toNat) :
     (axesGo (H := Model env) zb nc sel kEnd k zpos rpos acc : F)
       = mul acc (axesVal (vecN env.x (zb + zpos) (Piece.vars (axesFrom env.w k.toNat (kEnd.toNat - k.toNat))))
           (vecN env.x rpos (nc.toNat - rpos.toNat)) sel.toNat (axesFrom env.w k.toNat (kEnd.toNat - k.toNat))) := by
+  have hnc : nc.toNat < 2 ^ 64 := nc.toNat_lt
   generalize hm : kEnd.toNat - k.toNat = m at hax hr ⊢
   induction m generalizing k zpos rpos acc with
   | zero =>
@@ -481,10 +483,10 @@ theorem axesGo_eq (h2 : Char2 F) (zb nc sel kEnd : UInt64) (k zpos rpos : UInt64
 /-- `Σ` of a list. -/
 def sumL (l : List F) : F := l.foldr add zero
 
-theorem piecesGo_eq (zb nc qEnd q : UInt64) (acc : Model env) (hq : q ≤ qEnd) :
-    (piecesGo (H := Model env) zb nc qEnd q acc : F)
+theorem piecesGo_eq (zb rb nc qEnd q : UInt64) (acc : Model env) (hq : q ≤ qEnd) :
+    (piecesGo (H := Model env) zb rb nc qEnd q acc : F)
       = add acc (sumL ((List.range' q.toNat (qEnd.toNat - q.toNat)).map fun j =>
-          (pieceTerm (H := Model env) zb nc (UInt64.ofNat j) : F))) := by
+          (pieceTerm (H := Model env) zb rb nc (UInt64.ofNat j) : F))) := by
   generalize hm : qEnd.toNat - q.toNat = m
   induction m generalizing q acc with
   | zero =>
@@ -499,13 +501,13 @@ theorem piecesGo_eq (zb nc qEnd q : UInt64) (acc : Model env) (hq : q ≤ qEnd) 
     simp only [sumL, List.foldr_cons, add_def]
     rw [add_assoc]
 
-theorem segsGo_eq (zb n nc nS s : UInt64) (acc : Model env) (hs : s ≤ nS) :
-    (segsGo (H := Model env) zb n nc nS s acc : F)
+theorem segsGo_eq (zb rb n nc nS s : UInt64) (acc : Model env) (hs : s ≤ nS) :
+    (segsGo (H := Model env) zb rb n nc nS s acc : F)
       = add acc (sumL ((List.range' s.toNat (nS.toNat - s.toNat)).map fun j =>
           let o := 6 + 4 * UInt64.ofNat j
           let v := env.w (o + 1)
           mul (eqAtC (H := Model env) (zb + v) (n - v) (env.w o >>> v))
-            (piecesGo (H := Model env) zb nc (env.w (o + 2) + env.w (o + 3)) (env.w (o + 2)) ClaimBatchC.zero))) := by
+            (piecesGo (H := Model env) zb rb nc (env.w (o + 2) + env.w (o + 3)) (env.w (o + 2)) ClaimBatchC.zero))) := by
   generalize hm : nS.toNat - s.toNat = m
   induction m generalizing s acc with
   | zero =>
@@ -524,10 +526,10 @@ theorem segsGo_eq (zb n nc nS s : UInt64) (acc : Model env) (hs : s ≤ nS) :
       rw [add_assoc]
       rfl
 
-theorem batchGo_eq (zb n K : UInt64) (γ : Model env) (i : UInt64) (pw acc : Model env) (hi : i ≤ K) :
-    (batchGo (H := Model env) zb n K γ i pw acc : F)
+theorem batchGo_eq (zb rb n K : UInt64) (γ : Model env) (i : UInt64) (pw acc : Model env) (hi : i ≤ K) :
+    (batchGo (H := Model env) zb rb n K γ i pw acc : F)
       = add acc (mul pw (rlc γ ((List.range' i.toNat (K.toNat - i.toNat)).map fun j =>
-          (claimWeight (H := Model env) (zb + UInt64.ofNat j * n) : F)))) := by
+          (claimWeight (H := Model env) (zb + UInt64.ofNat j * n) rb : F)))) := by
   generalize hm : K.toNat - i.toNat = m
   induction m generalizing i pw acc with
   | zero =>
@@ -949,22 +951,25 @@ theorem facts_wf {w : UInt64 → UInt64} (hf : Facts w) : (decode w).WF := by
     have pf := sf.pieces ((w (6 + 4 * UInt64.ofNat (0 + 1 * i) + 2)).toNat + 1 * k) (by omega) (by omega)
     exact ⟨wf_of_axOk _ pf.ax, pf.vars, pf.free⟩
 
-theorem pieceTerm_eq (h2 : Char2 F) (zb nc q : UInt64) (v : Nat) (hf : PieceFacts env.w v q)
-    (hnc : nc = env.w 2) (hnc63 : nc.toNat ≤ 63) :
-    (pieceTerm (H := Model env) zb nc q : F)
-      = axesVal (vecN env.x (zb + 6) (Piece.vars (pieceOfW env.w q).axes)) (vecN env.x 6 (nc.toNat - 6))
+theorem pieceTerm_eq (h2 : Char2 F) (zb rb nc q : UInt64) (v : Nat) (hf : PieceFacts env.w v q)
+    (hnc : nc = env.w 2) (hnc63 : nc.toNat ≤ 63) (hrb : rb.toNat + 64 ≤ 2 ^ 64) :
+    (pieceTerm (H := Model env) zb rb nc q : F)
+      = axesVal (vecN env.x (zb + 6) (Piece.vars (pieceOfW env.w q).axes)) (vecN env.x (rb + 6) (nc.toNat - 6))
           (pieceOfW env.w q).sel (pieceOfW env.w q).axes := by
   subst hnc
   have hend : (env.w (oPw env.w + 3 * q + 1) + env.w (oPw env.w + 3 * q + 2)).toNat
       - (env.w (oPw env.w + 3 * q + 1)).toNat = (env.w (oPw env.w + 3 * q + 2)).toNat := by
     rw [u_add hf.fit]; omega
-  have h := axesGo_eq (env := env) h2 zb (env.w 2) (env.w (oPw env.w + 3 * q))
-    (env.w (oPw env.w + 3 * q + 1) + env.w (oPw env.w + 3 * q + 2)) (env.w (oPw env.w + 3 * q + 1)) 6 6
-    ClaimBatchC.one (UInt64.le_iff_toNat_le.2 (by rw [u_add hf.fit]; omega)) hnc63
-    (by rw [hend]; exact hf.ax) (by rw [hend]; have := hf.free; simp only [pieceOfW] at this; exact this)
-  rw [hend] at h
-  show (axesGo (H := Model env) zb (env.w 2) (env.w (oPw env.w + 3 * q))
-    (env.w (oPw env.w + 3 * q + 1) + env.w (oPw env.w + 3 * q + 2)) (env.w (oPw env.w + 3 * q + 1)) 6 6
+  have hre : (rb + env.w 2).toNat = rb.toNat + (env.w 2).toNat := u_add (by omega)
+  have hr6 : (rb + 6).toNat = rb.toNat + 6 := u_add (by simp; omega)
+  have h := axesGo_eq (env := env) h2 zb (rb + env.w 2) (env.w (oPw env.w + 3 * q))
+    (env.w (oPw env.w + 3 * q + 1) + env.w (oPw env.w + 3 * q + 2)) (env.w (oPw env.w + 3 * q + 1)) 6 (rb + 6)
+    ClaimBatchC.one (UInt64.le_iff_toNat_le.2 (by rw [u_add hf.fit]; omega))
+    (by rw [hend]; exact hf.ax)
+    (by rw [hend, hre, hr6]; have := hf.free; simp only [pieceOfW] at this; omega)
+  rw [hend, hre, hr6, show rb.toNat + (env.w 2).toNat - (rb.toNat + 6) = (env.w 2).toNat - 6 by omega] at h
+  show (axesGo (H := Model env) zb (rb + env.w 2) (env.w (oPw env.w + 3 * q))
+    (env.w (oPw env.w + 3 * q + 1) + env.w (oPw env.w + 3 * q + 2)) (env.w (oPw env.w + 3 * q + 1)) 6 (rb + 6)
     ClaimBatchC.one : F) = _
   rw [h, one_def, one_mul]
   rfl
@@ -972,11 +977,13 @@ theorem pieceTerm_eq (h2 : Char2 F) (zb nc q : UInt64) (v : Nat) (hf : PieceFact
 /-- **The compiled tiling weight is the specification's.** In characteristic two, for words the
 code accepts, the weight it computes for the claim whose logical point is the `n` coordinates
 from `zb` is `(decode w).weight` of that point at the committed point `ρ` (the `nc` coordinates
-from `0`). The hypothesis `hok` is the code's own check (`cb_words_ok`), which the Rust caller
-runs before evaluating; `h2` holds of `GF(2^320)`. -/
-theorem claimWeight_eq (h2 : Char2 F) (hok : wordsOk (Model env) = true) (zb : UInt64) :
-    (claimWeight (H := Model env) zb : F)
-      = (decode env.w).weight (vecN env.x zb (env.w 1).toNat) (vecN env.x 0 (env.w 2).toNat) := by
+from `rb`). The hypothesis `hok` is the code's own check (`cb_words_ok`, and the first check of
+`receive`); `h2` holds of `GF(2^320)`; `hrb` says `ρ`'s coordinates are numbered without wrap,
+which `batchWeight` gives for fewer than `2 ^ 24` claims (`receive` checks it, `countOk`). -/
+theorem claimWeight_eq (h2 : Char2 F) (hok : wordsOk (Model env) = true) (zb rb : UInt64)
+    (hrb : rb.toNat + 64 ≤ 2 ^ 64) :
+    (claimWeight (H := Model env) zb rb : F)
+      = (decode env.w).weight (vecN env.x zb (env.w 1).toNat) (vecN env.x rb (env.w 2).toNat) := by
   have hf := wordsOk_facts hok
   unfold claimWeight
   simp only [nVars, ncVars, nSegs, rd, word_def]
@@ -986,7 +993,7 @@ theorem claimWeight_eq (h2 : Char2 F) (hok : wordsOk (Model env) = true) (zb : U
       simp [ht]
     simp only [htf, Bool.false_eq_true, ↓reduceIte]
     rw [weight_untiled _ (by simp [decode, ht]), pairProd_zero h2, one_def, one_mul]
-    show eqPt (vecN env.x zb (env.w 1).toNat) (vecN env.x 0 (env.w 1).toNat) = _
+    show eqPt (vecN env.x zb (env.w 1).toNat) (vecN env.x rb (env.w 1).toNat) = _
     rw [hf.untiled ht]
   · have htt : isTiled (Model env) = true := by
       show (env.w 0 != 0) = true
@@ -995,7 +1002,7 @@ theorem claimWeight_eq (h2 : Char2 F) (hok : wordsOk (Model env) = true) (zb : U
     rw [weight_tiled h2 _ (facts_wf hf) (by simp [decode, ht]) _ _ (by rw [vecN_length]; rfl)
       (by rw [vecN_length]; rfl)]
     rw [mul_def, pairProd_zero h2, one_def, one_mul,
-      segsGo_eq _ _ _ _ _ _ (UInt64.le_iff_toNat_le.2 (by simp)), zero_def, zero_add]
+      segsGo_eq _ _ _ _ _ _ _ (UInt64.le_iff_toNat_le.2 (by simp)), zero_def, zero_add]
     have h6 : (6 : UInt64).toNat = 6 := rfl
     have hn6 := hf.n6
     have hnc6 := hf.nc6
@@ -1012,7 +1019,7 @@ theorem claimWeight_eq (h2 : Char2 F) (hok : wordsOk (Model env) = true) (zb : U
       have hnv : (env.w 1 - env.w (6 + 4 * UInt64.ofNat i + 1)).toNat
           = (env.w 1).toNat - (env.w (6 + 4 * UInt64.ofNat i + 1)).toNat := u_sub sf.le
       rw [eqAtC_eq h2 _ _ _ (by rw [hnv]; omega), hnv, u_shr _ _ hv64, vecN_drop, UInt64.ofNat_toNat,
-        piecesGo_eq _ _ _ _ _ (UInt64.le_iff_toNat_le.2 (by rw [u_add sf.fit]; omega)), u_add sf.fit,
+        piecesGo_eq _ _ _ _ _ _ (UInt64.le_iff_toNat_le.2 (by rw [u_add sf.fit]; omega)), u_add sf.fit,
         Nat.add_sub_cancel_left, zero_add]
       congr 1
       simp only [List.map_map]
@@ -1021,38 +1028,58 @@ theorem claimWeight_eq (h2 : Char2 F) (hok : wordsOk (Model env) = true) (zb : U
       obtain ⟨k, hk, rfl⟩ := hq
       have pf := sf.pieces ((env.w (6 + 4 * UInt64.ofNat i + 2)).toNat + 1 * k) (by omega) (by omega)
       simp only [Function.comp]
-      rw [pieceTerm_eq h2 _ _ _ _ pf rfl hf.nc63, vecN_take _ _ _ _ sf.le, vecN_drop, vecN_drop, ← pf.vars]
+      rw [pieceTerm_eq h2 _ _ _ _ _ pf rfl hf.nc63 hrb, vecN_take _ _ _ _ sf.le, vecN_drop, vecN_drop, ← pf.vars]
       congr 2
       simp
 
-/-- The claims' logical points as the batch export reads them: claim `j` is the `n` coordinates
-from `nc + 1 + j n` (`γ` is coordinate `nc`, `ρ` the `nc` from `0`). -/
+/-- The claims' logical points as the batch weight reads them: claim `j` is the `n` coordinates
+from `j n`. -/
 def claimPoints (env : Env F) (K : Nat) : List (List F) :=
-  (List.range' 0 K).map fun j => vecN env.x (env.w 2 + 1 + UInt64.ofNat j * env.w 1) (env.w 1).toNat
+  (List.range' 0 K).map fun j => vecN env.x (UInt64.ofNat j * env.w 1) (env.w 1).toNat
 
-/-- **The compiled batch weight is the specification's** `Σ_i γ^i t_i`. -/
-theorem batchWeight_eq (h2 : Char2 F) (hok : wordsOk (Model env) = true) (K : UInt64) :
+/-- `ρ`'s first coordinate in the point of a batch of `K` claims: `K n + 1` (`γ` is `K n`). -/
+def rhoAt (env : Env F) (K : UInt64) : UInt64 := K * env.w 1 + 1
+
+theorem rhoAt_fits (hok : wordsOk (Model env) = true) (K : UInt64) (hK : K.toNat < 2 ^ 24) :
+    (rhoAt env K).toNat + 64 ≤ 2 ^ 64 := by
+  have hn := (wordsOk_facts hok).n63
+  have hm : (K * env.w 1).toNat = K.toNat * (env.w 1).toNat := u_mul (by
+    have := Nat.mul_le_mul (Nat.le_of_lt hK) hn; omega)
+  have : K.toNat * (env.w 1).toNat ≤ 2 ^ 24 * 63 := Nat.mul_le_mul (Nat.le_of_lt hK) hn
+  unfold rhoAt
+  rw [u_add (by rw [hm]; simp; omega), hm]
+  simp; omega
+
+/-- **The compiled batch weight is the specification's** `Σ_i γ^i t_i`, `γ` the point's
+coordinate `K n` and `ρ` its `nc` coordinates from `K n + 1`. `hK`: fewer than `2 ^ 24` claims
+(`receive` checks it, `countOk`; the Rust caller of `cb_batch_weight` passes its claim count). -/
+theorem batchWeight_eq (h2 : Char2 F) (hok : wordsOk (Model env) = true) (K : UInt64) (hK : K.toNat < 2 ^ 24) :
     (ClaimBatchC.batchWeight (H := Model env) K : F)
-      = (decode env.w).batchWeight (cx env (env.w 2)) (claimPoints env K.toNat) (vecN env.x 0 (env.w 2).toNat) := by
+      = (decode env.w).batchWeight (cx env (K * env.w 1)) (claimPoints env K.toNat)
+          (vecN env.x (rhoAt env K) (env.w 2).toNat) := by
   unfold ClaimBatchC.batchWeight
-  simp only [ncVars, nVars, rd, word_def]
-  rw [batchGo_eq _ _ _ _ 0 _ _ (UInt64.le_iff_toNat_le.2 (by simp)), zero_def, zero_add, one_def, one_mul,
+  simp only [nVars, rd, word_def]
+  rw [batchGo_eq _ _ _ _ _ 0 _ _ (UInt64.le_iff_toNat_le.2 (by simp)), zero_def, zero_add, one_def, one_mul,
     Shape.batchWeight, claimPoints, List.map_map]
   simp only [UInt64.toNat_zero, Nat.sub_zero, coord_def]
   congr 1
-  exact List.map_congr_left (fun j _ => claimWeight_eq h2 hok _)
+  exact List.map_congr_left (fun j _ => by
+    rw [UInt64.zero_add]; exact claimWeight_eq h2 hok _ (rhoAt env K) (rhoAt_fits hok K hK))
 
 /-- The value the export `cb_claim_weight` pushes. -/
-theorem claimWeight_pushes (h2 : Char2 F) (hok : wordsOk (Model env) = true) (t : List F) (zb : UInt64) :
-    ClaimBatchC.Ops.push (H := Model env) t (claimWeight zb)
-      = t ++ [(decode env.w).weight (vecN env.x zb (env.w 1).toNat) (vecN env.x 0 (env.w 2).toNat)] := by
-  rw [push_def, claimWeight_eq h2 hok]
+theorem claimWeight_pushes (h2 : Char2 F) (hok : wordsOk (Model env) = true) (t : List F) (zb rb : UInt64)
+    (hrb : rb.toNat + 64 ≤ 2 ^ 64) :
+    ClaimBatchC.Ops.push (H := Model env) t (claimWeight zb rb)
+      = t ++ [(decode env.w).weight (vecN env.x zb (env.w 1).toNat) (vecN env.x rb (env.w 2).toNat)] := by
+  rw [push_def, claimWeight_eq h2 hok _ _ hrb]
 
 /-- The value the export `cb_batch_weight` pushes. -/
-theorem batchWeight_pushes (h2 : Char2 F) (hok : wordsOk (Model env) = true) (t : List F) (K : UInt64) :
+theorem batchWeight_pushes (h2 : Char2 F) (hok : wordsOk (Model env) = true) (t : List F) (K : UInt64)
+    (hK : K.toNat < 2 ^ 24) :
     ClaimBatchC.Ops.push (H := Model env) t (ClaimBatchC.batchWeight K)
-      = t ++ [(decode env.w).batchWeight (cx env (env.w 2)) (claimPoints env K.toNat) (vecN env.x 0 (env.w 2).toNat)] := by
-  rw [push_def, batchWeight_eq h2 hok]
+      = t ++ [(decode env.w).batchWeight (cx env (K * env.w 1)) (claimPoints env K.toNat)
+          (vecN env.x (rhoAt env K) (env.w 2).toNat)] := by
+  rw [push_def, batchWeight_eq h2 hok K hK]
 
 theorem claimPoints_length (K : Nat) : ∀ z ∈ claimPoints env K, z.length = (decode env.w).bitVars := by
   intro z hz
@@ -1064,12 +1091,12 @@ theorem claimPoints_length (K : Nat) : ∀ z ∈ claimPoints env K, z.length = (
 linear claims on the decoded layout, at the challenges in the point: so `claim_batch_sound` (as
 `ClaimBatchSpec.shape_claim_batch_sound`, with `facts_wf (wordsOk_facts hok)` and
 `claimPoints_length` for its shape hypotheses) is about the weight the compiled code computes. -/
-theorem batchWeight_eq_weightAt' (h2 : Char2 F) (hok : wordsOk (Model env) = true) (K : UInt64) (vs : List F)
-    (hvs : vs.length = K.toNat) :
+theorem batchWeight_eq_weightAt' (h2 : Char2 F) (hok : wordsOk (Model env) = true) (K : UInt64)
+    (hK : K.toNat < 2 ^ 24) (vs : List F) (hvs : vs.length = K.toNat) :
     (ClaimBatchC.batchWeight (H := Model env) K : F)
-      = weightAt (cx env (env.w 2)) (((claimPoints env K.toNat).zip vs).map (decode env.w).linClaim)
-          (vecN env.x 0 (env.w 2).toNat) := by
-  rw [batchWeight_eq h2 hok, ← batchWeight_eq_weightAt, List.map_fst_zip]
+      = weightAt (cx env (K * env.w 1)) (((claimPoints env K.toNat).zip vs).map (decode env.w).linClaim)
+          (vecN env.x (rhoAt env K) (env.w 2).toNat) := by
+  rw [batchWeight_eq h2 hok K hK, ← batchWeight_eq_weightAt, List.map_fst_zip]
   simp [claimPoints, hvs]
 
 end facts

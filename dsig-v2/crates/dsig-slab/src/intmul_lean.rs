@@ -4,7 +4,9 @@
 //! that one compiled receiver serves the transparent and the hiding mode. [`receive`] runs it for
 //! `IntMulCo::verify_in` on the statement words of [`plan_words`]. The [`Arena`] serves the
 //! compiled `ArxCo` receiver as well (`crate::arx`'s `lean` module), whose operations are these
-//! and a few public constants.
+//! and a few public constants, and the claim batch's receiver (`crate::claim_batch_lean`), which
+//! also reads a point ([`Arena::coord`], [`Arena::coord_eq`]: its input coordinates, then every
+//! challenge drawn) and absorbs values it holds ([`Arena::absorb`], [`Arena::absorb_word`]).
 //! `Dsig.Verifier.IntMulCSound` proves each compiled kernel equal to its sum at the model
 //! instance, whose operations are those of a commutative ring and whose scratch list is a list;
 //! what this module must do for that to describe a run is (the kernel contract):
@@ -36,7 +38,7 @@
 use std::collections::HashMap;
 use dsig_binfield::poly::eq_table;
 use dsig_binfield::{BinExt, BinTranscript};
-use crate::hidden::Algebra;
+use crate::hidden::{Algebra, Val};
 use crate::intmul::{frobenius, pow_weight};
 
 #[cfg(test)]
@@ -100,7 +102,19 @@ pub(crate) struct Arena<'a, A: Algebra> {
     /// that run was read before it had one.
     eq: HashMap<(u64, u64), u32>,
     eq_reads: HashMap<(u64, u64), u8>,
+    /// The evaluation's point, which `coord` and `coord_eq` read (the claim batch's): its input
+    /// coordinates, then every challenge `draw` took, in order; the handle of each coordinate
+    /// once read.
+    coords: Vec<BinExt>,
+    coord_h: Vec<u64>,
+    /// The first handle of the table of `eq(coords[b .. b + n], .)` at `b * (EQ_BITS + 1) + n`,
+    /// and how often that run was read before it had one.
+    ceq: Vec<u32>,
+    ceq_reads: Vec<u8>,
 }
+
+/// No handle yet.
+const NO_H: u64 = u64::MAX;
 
 /// The handles of zero and one in every evaluation.
 pub(crate) const ZERO_H: u64 = 0;
@@ -120,7 +134,131 @@ impl<'a, A: Algebra> Arena<'a, A> {
             failed: false,
             eq: HashMap::new(),
             eq_reads: HashMap::new(),
+            coords: Vec::new(),
+            coord_h: Vec::new(),
+            ceq: Vec::new(),
+            ceq_reads: Vec::new(),
         }
+    }
+
+    /// Start the point with the input coordinates `point`; `draw` appends to it.
+    pub(crate) fn set_point(&mut self, point: impl IntoIterator<Item = BinExt>) {
+        self.coords.clear();
+        self.coords.extend(point);
+        self.coord_h.clear();
+        self.coord_h.resize(self.coords.len(), NO_H);
+        self.ceq.clear();
+        self.ceq_reads.clear();
+    }
+
+    /// The point: its input coordinates, then the challenges drawn so far.
+    pub(crate) fn point(&self) -> &[BinExt] {
+        &self.coords
+    }
+
+    /// Coordinate `i` of the point as a handle; a coordinate not on the point (past the input and
+    /// the challenges drawn so far) fails the evaluation.
+    pub(crate) fn coord(&mut self, i: u64) -> u64 {
+        let Some(&x) = self.coords.get(i as usize) else {
+            return self.fail();
+        };
+        let h = self.coord_h[i as usize];
+        if h != NO_H {
+            return h;
+        }
+        let h = self.pubv(x);
+        self.coord_h[i as usize] = h;
+        h
+    }
+
+    /// `eq(coords[b .. b + n], i) = prod_{u < n} (bit u of i ? x_{b+u} : 1 + x_{b+u})` as a handle,
+    /// `n <= 64`, the run on the point: from the run's table once it has been read a few times,
+    /// else the product; above `EQ_BITS` coordinates the high ones first, the low ones not read
+    /// when the high give zero (at a piece's selector they hold its bits).
+    pub(crate) fn coord_eq(&mut self, b: u64, n: u64, i: u64) -> u64 {
+        if n > 64 || b.checked_add(n).is_none_or(|e| e > self.coords.len() as u64) {
+            return self.fail();
+        }
+        if n > EQ_BITS {
+            let hi = self.coord_eq(b + EQ_BITS, n - EQ_BITS, i >> EQ_BITS);
+            let hv = self.public(hi);
+            if hv == BinExt::ZERO {
+                return ZERO_H;
+            }
+            let lo = self.coord_eq(b, EQ_BITS, i);
+            let lv = self.public(lo);
+            return self.pubv(lv * hv);
+        }
+        let i = if n == 0 { 0 } else { i & ((1u64 << n) - 1) };
+        let slot = b as usize * (EQ_BITS as usize + 1) + n as usize;
+        if slot >= self.ceq.len() {
+            self.ceq.resize(slot + 1, u32::MAX);
+            self.ceq_reads.resize(slot + 1, 0);
+        }
+        if self.ceq[slot] != u32::MAX {
+            return u64::from(self.ceq[slot]) + i;
+        }
+        self.ceq_reads[slot] = self.ceq_reads[slot].saturating_add(1);
+        let run = &self.coords[b as usize..(b + n) as usize];
+        if self.ceq_reads[slot] >= EQ_TABLE_AFTER && self.vals.len() + (1usize << n) < u32::MAX as usize {
+            let start = self.vals.len();
+            self.vals.extend(eq_table(run).into_iter().map(Slot::Pub));
+            self.ceq[slot] = start as u32;
+            return start as u64 + i;
+        }
+        let v = run.iter().enumerate().fold(BinExt::ONE, |v, (u, &x)| v * if (i >> u) & 1 == 1 { x } else { BinExt::ONE ^ x });
+        self.pubv(v)
+    }
+
+    /// Absorb the value of handle `h` as the mode binds it (`Val::public_part`) under the label of
+    /// message `tag`; a tag the receiver does not use fails the evaluation.
+    pub(crate) fn absorb(&mut self, tk: u64, tag: u64, h: u64) -> u64 {
+        let Some((label, _)) = self.labels.get(tag as usize).copied().flatten() else {
+            self.failed = true;
+            return tk;
+        };
+        let x = match self.val(h) {
+            Slot::Pub(x) => x,
+            Slot::Hid(v) => v.public_part(),
+        };
+        self.tx.absorb_ext(label, &[x]);
+        tk
+    }
+
+    /// Absorb the word `w` under the label of message `tag`.
+    pub(crate) fn absorb_word(&mut self, tk: u64, tag: u64, w: u64) -> u64 {
+        let Some((label, _)) = self.labels.get(tag as usize).copied().flatten() else {
+            self.failed = true;
+            return tk;
+        };
+        self.tx.absorb_word(label, w);
+        tk
+    }
+
+    /// Whether `h` is a public zero (false for a carried value).
+    pub(crate) fn is_zero(&mut self, h: u64) -> u8 {
+        if h == ZERO_H {
+            return 1;
+        }
+        match self.val(h) {
+            Slot::Pub(x) => u8::from(x == BinExt::ZERO),
+            Slot::Hid(_) => 0,
+        }
+    }
+
+    /// Push a value the caller holds (a claim's value, as the mode carries it) onto the scratch
+    /// list before the compiled code runs; the token after it.
+    pub(crate) fn push_carried(&mut self, v: A::V) -> u64 {
+        let h = self.push_val(Slot::Hid(v));
+        self.scratch.push(h);
+        self.scratch.len() as u64
+    }
+
+    /// Push a public value onto the scratch list before the compiled code runs; the token after it.
+    pub(crate) fn push_public(&mut self, x: BinExt) -> u64 {
+        let h = self.pubv(x);
+        self.scratch.push(h);
+        self.scratch.len() as u64
     }
 
     fn push_val(&mut self, v: Slot<A::V>) -> u64 {
@@ -272,6 +410,8 @@ impl<'a, A: Algebra> Arena<'a, A> {
         let r = self.tx.challenge_ext();
         let h = self.push_val(Slot::Pub(r));
         self.scratch.push(h);
+        self.coords.push(r);
+        self.coord_h.push(h);
         self.scratch.len() as u64
     }
 
@@ -473,13 +613,7 @@ impl<A: Algebra> ImOps for Arena<'_, A> {
         self.add(a, b)
     }
     fn op_is_zero(&mut self, h: u64) -> u8 {
-        if h == ZERO_H {
-            return 1;
-        }
-        match self.val(h) {
-            Slot::Pub(x) => u8::from(x == BinExt::ZERO),
-            Slot::Hid(_) => 0,
-        }
+        self.is_zero(h)
     }
     fn op_frob(&mut self, h: u64, j: u64) -> u64 {
         let x = self.public(h);

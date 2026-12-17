@@ -16,13 +16,13 @@ As in `WiringC` (the same members, with the extern prefix `cb_`):
 
 * `mul`, `add`, `zero`, `one`: the field. `isZero h`: true only if `h` is zero (it may answer
   false for a zero); a product with a zero factor is skipped.
-* `coord i`: coordinate `i` of the point, zero past it. The point is the committed point `ρ`
-  (coordinates `0 .. nc`), then `γ` (coordinate `nc`), then the claims' logical points, `n`
-  coordinates each, from coordinate `nc + 1`.
+* `coord i`: coordinate `i` of the point. The point is the claims' logical points, `n`
+  coordinates each (claim `i` from coordinate `i n`), then the challenges in the order they are
+  drawn: `γ` (coordinate `K n`) and the committed point `ρ` (the `nc` coordinates from `K n + 1`).
 * `eq b n i`: `eq(coordinates b .. b + n, i)` on the low `n` bits of `i`; the code reads it on
   `ρ` only (a piece's selector), where it is served from tables.
 * `word i`: word `i` of the layout's words (below), zero past them.
-* `push`, `get`, `len`: the scratch list of `WiringC`; the code pushes its one result.
+* `push`, `get`, `len`: the scratch list of `WiringC`.
 
 ## The words
 
@@ -63,6 +63,11 @@ set_option autoImplicit false
 @[extern "cb_push", never_extract] opaque cPush : UInt64 → UInt64 → UInt64 → UInt64
 @[extern "cb_get", never_extract] opaque cGet : UInt64 → UInt64 → UInt64 → UInt64
 @[extern "cb_is_zero", never_extract] opaque cIsZero : UInt64 → UInt64 → Bool
+@[extern "cb_recv", never_extract] opaque cRecv : UInt64 → UInt64 → UInt64 → UInt64 → UInt64
+@[extern "cb_draw", never_extract] opaque cDraw : UInt64 → UInt64 → UInt64
+@[extern "cb_assert_zero", never_extract] opaque cAssertZero : UInt64 → UInt64 → UInt64 → UInt64
+@[extern "cb_absorb", never_extract] opaque cAbsorb : UInt64 → UInt64 → UInt64 → UInt64 → UInt64
+@[extern "cb_absorb_word", never_extract] opaque cAbsorbWord : UInt64 → UInt64 → UInt64 → UInt64 → UInt64
 
 /-- The operations the code is written over: handles `H`, scratch tokens `T`. -/
 class Ops (H : Type) (T : outParam Type) where
@@ -87,6 +92,25 @@ def Tk (_ : UInt64) : Type := UInt64
 instance instHd (cx : UInt64) : Ops (Hd cx) (Tk cx) :=
   ⟨cMul cx, cAdd cx, cZero cx, cOne cx, cCoord cx, cEq cx, cWord cx, cPush cx, cGet cx, fun t => t,
     cIsZero cx⟩
+
+/-- The receiver's operations on the transcript, beside the weight's (`IntMulC`'s members of
+the same names): `recv t tag k` absorbs the next `k` values the prover sent as the message `tag`
+and pushes them; `draw t` draws the next challenge, pushes it and appends it to the point;
+`assertZero t h` marks the evaluation failed unless `h` is zero, the token unchanged;
+`absorb t tag h` absorbs the value `h` as the mode binds it (a value the receiver holds in the
+clear, the public part of one it carries) under the label of `tag`; `absorbWord t tag w` absorbs
+the word `w`. -/
+class RecvOps (H : Type) (T : outParam Type) extends Ops H T where
+  recv : T → UInt64 → UInt64 → T
+  draw : T → T
+  assertZero : T → H → T
+  absorb : T → UInt64 → H → T
+  absorbWord : T → UInt64 → UInt64 → T
+
+instance instRecv (cx : UInt64) : RecvOps (Hd cx) (Tk cx) :=
+  { instHd cx with
+    recv := cRecv cx, draw := cDraw cx, assertZero := cAssertZero cx, absorb := cAbsorb cx,
+    absorbWord := cAbsorbWord cx }
 
 theorem sub_succ_lt {i n : UInt64} (h : i < n) : (n - (i + 1)).toNat < (n - i).toNat := by
   have h' : i.toNat < n.toNat := UInt64.lt_iff_toNat_lt.1 h
@@ -237,62 +261,148 @@ def axesGo (zb nc sel kEnd : UInt64) (k zpos rpos : UInt64) (acc : H) : H :=
 termination_by (kEnd - k).toNat
 decreasing_by all_goals exact sub_succ_lt _h
 
-/-- Piece `q`'s weight times its committed point's `eq` at `ρ`, above the word's six variables,
-for the claim at `zb`. -/
-@[inline] def pieceTerm (zb nc q : UInt64) : H :=
+/-- Piece `q`'s weight times its committed point's `eq` at `ρ` (the `nc` coordinates from
+`rb`), above the word's six variables, for the claim at `zb`. -/
+@[inline] def pieceTerm (zb rb nc q : UInt64) : H :=
   let o := oP H + 3 * q
-  axesGo zb nc (rd H o) (rd H (o + 1) + rd H (o + 2)) (rd H (o + 1)) 6 6 one
+  axesGo zb (rb + nc) (rd H o) (rd H (o + 1) + rd H (o + 2)) (rd H (o + 1)) 6 (rb + 6) one
 
 /-- `acc` plus the pieces from `q` below `qEnd`. -/
-def piecesGo (zb nc qEnd : UInt64) (q : UInt64) (acc : H) : H :=
-  if h : q < qEnd then piecesGo zb nc qEnd (q + 1) (acc ⊞ pieceTerm zb nc q) else acc
+def piecesGo (zb rb nc qEnd : UInt64) (q : UInt64) (acc : H) : H :=
+  if h : q < qEnd then piecesGo zb rb nc qEnd (q + 1) (acc ⊞ pieceTerm zb rb nc q) else acc
 termination_by (qEnd - q).toNat
 decreasing_by exact sub_succ_lt h
 
 /-- `acc` plus the segments from `s` on: each one's selector weight on the claim (skipped when
 zero) times its pieces. -/
-def segsGo (zb n nc nS : UInt64) (s : UInt64) (acc : H) : H :=
+def segsGo (zb rb n nc nS : UInt64) (s : UInt64) (acc : H) : H :=
   if h : s < nS then
     let o := 6 + 4 * s
     let v := rd H (o + 1)
     let f : H := eqAtC (zb + v) (n - v) (rd H o >>> v)
-    if Ops.isZero f then segsGo zb n nc nS (s + 1) acc
-    else segsGo zb n nc nS (s + 1) (acc ⊞ f ⊠ piecesGo zb nc (rd H (o + 2) + rd H (o + 3)) (rd H (o + 2)) zero)
+    if Ops.isZero f then segsGo zb rb n nc nS (s + 1) acc
+    else segsGo zb rb n nc nS (s + 1) (acc ⊞ f ⊠ piecesGo zb rb nc (rd H (o + 2) + rd H (o + 3)) (rd H (o + 2)) zero)
   else acc
 termination_by (nS - s).toNat
 decreasing_by all_goals exact sub_succ_lt h
 
-/-- The tiling weight of the claim whose logical point starts at coordinate `zb`, at `ρ`
-(`ClaimBatchSpec.Shape.weight`). -/
-@[inline] def claimWeight (zb : UInt64) : H :=
-  if isTiled H then pairProd zb 0 6 0 one ⊠ segsGo zb (nVars H) (ncVars H) (nSegs H) 0 zero
-  else pairProd zb 0 (nVars H) 0 one
+/-- The tiling weight of the claim whose logical point starts at coordinate `zb`, at the
+committed point `ρ` whose `nc` coordinates start at `rb` (`ClaimBatchSpec.Shape.weight`). -/
+@[inline] def claimWeight (zb rb : UInt64) : H :=
+  if isTiled H then pairProd zb rb 6 0 one ⊠ segsGo zb rb (nVars H) (ncVars H) (nSegs H) 0 zero
+  else pairProd zb rb (nVars H) 0 one
 
-/-- `acc + Σ_{i ≤ j < K} pw γ^(j - i) t_j`, claim `j` at coordinate `zb + j n`. -/
-def batchGo (zb n K : UInt64) (γ : H) (i : UInt64) (pw acc : H) : H :=
-  if _h : i < K then batchGo zb n K γ (i + 1) (pw ⊠ γ) (acc ⊞ pw ⊠ claimWeight (zb + i * n)) else acc
+/-- `acc + Σ_{i ≤ j < K} pw γ^(j - i) t_j`, claim `j` at coordinate `zb + j n`, `ρ` from `rb`. -/
+def batchGo (zb rb n K : UInt64) (γ : H) (i : UInt64) (pw acc : H) : H :=
+  if _h : i < K then batchGo zb rb n K γ (i + 1) (pw ⊠ γ) (acc ⊞ pw ⊠ claimWeight (zb + i * n) rb) else acc
 termination_by (K - i).toNat
 decreasing_by exact sub_succ_lt _h
 
-/-- `Σ_{i < K} γ^i t_i` (`ClaimBatchSpec.Shape.batchWeight`), `γ` at coordinate `nc`, the claims
-from `nc + 1`. -/
+/-- `Σ_{i < K} γ^i t_i` (`ClaimBatchSpec.Shape.batchWeight`) on the point of the claim batch:
+the `K` claims' logical points (claim `i` at coordinate `i n`), then `γ` (coordinate `K n`),
+then `ρ` (the `nc` coordinates from `K n + 1`). -/
 @[inline] def batchWeight (K : UInt64) : H :=
-  let nc := ncVars H
-  batchGo (nc + 1) (nVars H) K (Ops.coord nc) 0 one zero
+  let n := nVars H
+  batchGo 0 (K * n + 1) n K (Ops.coord (K * n)) 0 one zero
 
 end ops
+
+/-! ## The receiver
+
+`receive t K defer` is the whole verifier of the claim batch (`claim_batch.rs`,
+`verify_claim_batch_bound_in`, `verify_claim_batch_hidden` and `verify_claim_batch_bound_deferred`
+run it). The `K` claims are its input: their logical points are the point's first `K n`
+coordinates and their values the scratch list's entries `0 .. K` (in the deferred form the
+claims' tiling weights follow at `K .. 2 K`). It binds the claims itself: it absorbs the count
+`K` (message `0`) and each claim's value (message `1`); a claim's point is bound before it
+reaches the batch (a coprocessor derives it from earlier challenges, or
+`BoundClaims::bind_external` absorbs it on entry). Then it draws `γ`, takes the batched claim
+`Σ_i γ^i v_i`, runs `nc` degree-two rounds (message `2`, each `[c0, c2]`, the next claim
+`c0 + r (claim + c2 + c2 r)`: `p(0) + p(1)` is the claim in characteristic two), receives the
+reduced value `e = m~(ρ)` (message `3`) and checks that the last claim is `e · Σ_i γ^i t_i`, the
+weights `batchWeight K` at the drawn `ρ` (in the deferred form the given `t_i`). It pushes the
+weight `Σ_i γ^i t_i`, then `e`; the reduced claim is `(ρ, e)`, `ρ` the coordinates from `K n + 1`.
+The batched claim it starts from is the entry after `γ`, the first it pushes.
+
+Words the code does not evaluate exactly (`wordsOk`), no claims, or `2 ^ 24` claims or more fail
+the evaluation at once. -/
+
+section recv
+
+variable {H T : Type} [RecvOps H T]
+
+local infixl:65 " ⊞ " => Ops.add
+local infixl:70 " ⊠ " => Ops.mul
+
+/-- The last entry of the scratch list. -/
+@[inline] def top (t : T) : H := Ops.get t (Ops.len (H := H) t - 1)
+
+/-- Absorb the scratch entries from `i` below `e` as the message `tag`. -/
+def absorbFrom (tag e : UInt64) (i : UInt64) (t : T) : T :=
+  if _h : i < e then absorbFrom tag e (i + 1) (RecvOps.absorb t tag (Ops.get (H := H) t i)) else t
+termination_by (e - i).toNat
+decreasing_by exact sub_succ_lt _h
+
+/-- `acc + Σ_{i ≤ j < K} pw γ^(j - i) x_(b + j)`, `x` the scratch entries below `t`. -/
+def rlcGo (t : T) (b K : UInt64) (γ : H) (i : UInt64) (pw acc : H) : H :=
+  if _h : i < K then rlcGo t b K γ (i + 1) (pw ⊠ γ) (acc ⊞ pw ⊠ Ops.get t (b + i)) else acc
+termination_by (K - i).toNat
+decreasing_by exact sub_succ_lt _h
+
+/-- `p(r)` for the round `p = c0 + (claim + c2) X + c2 X^2`, `p(0) + p(1) = claim` in
+characteristic two (`claim_batch.rs` `round_eval`). -/
+@[inline] def roundNext (claim c0 c2 r : H) : H := c0 ⊞ r ⊠ ((claim ⊞ c2) ⊞ r ⊠ c2)
+
+/-- `k` degree-two rounds of message `2` from the claim on top of `t`: per round `c0 c2 r` and
+the next claim, pushed. -/
+def rounds (k : UInt64) (t : T) : T :=
+  if h : 0 < k then
+    let t3 := RecvOps.draw (H := H) (RecvOps.recv (H := H) t 2 2)
+    let L := Ops.len (H := H) t3
+    rounds (k - 1) (Ops.push t3 (roundNext (top (H := H) t) (Ops.get t3 (L - 3)) (Ops.get t3 (L - 2)) (Ops.get t3 (L - 1))))
+  else t
+termination_by k.toNat
+decreasing_by exact pred_lt h
+
+/-- `K` is a count the receiver takes: at least one claim and fewer than `2 ^ 24`. -/
+@[inline] def countOk (K : UInt64) : Bool := 1 ≤ K && K < pow2 24
+
+/-- The claim batch's receiver (above). -/
+def receive (t : T) (K : UInt64) (defer : Bool) : T :=
+  if !(wordsOk H && countOk K) then RecvOps.assertZero t (one : H) else
+  let t1 := absorbFrom (H := H) 1 K 0 (RecvOps.absorbWord (H := H) t 0 K)
+  let gB := Ops.len (H := H) t1
+  let t2 := RecvOps.draw (H := H) t1
+  let γ : H := Ops.get t2 gB
+  let t3 := Ops.push t2 (rlcGo t2 0 K γ 0 one zero)
+  let t4 := rounds (H := H) (ncVars H) t3
+  let eB := Ops.len (H := H) t4
+  let t5 := RecvOps.recv (H := H) t4 3 1
+  let e : H := Ops.get t5 eB
+  let w : H := if defer then rlcGo t5 K K γ 0 one zero else batchWeight K
+  let t6 := RecvOps.assertZero t5 (Ops.get t5 (eB - 1) ⊞ e ⊠ w)
+  Ops.push (Ops.push t6 w) e
+
+end recv
 
 /-! ## Exports -/
 
 /-- `1` when the layout's words are ones the code evaluates exactly (`wordsOk`), else `0`. -/
 @[export cb_words_ok] def wordsOkC (cx : UInt64) : UInt64 := if wordsOk (Hd cx) then 1 else 0
 
-/-- Push the tiling weight of the claim at coordinate `zb`; the token after it. -/
-@[export cb_claim_weight] def claimWeightC (cx t zb : UInt64) : UInt64 :=
-  Ops.push (H := Hd cx) (T := Tk cx) t (claimWeight zb)
+/-- Push the tiling weight of the claim at coordinate `zb` at `ρ` from coordinate `rb`; the
+token after it. -/
+@[export cb_claim_weight] def claimWeightC (cx t zb rb : UInt64) : UInt64 :=
+  Ops.push (H := Hd cx) (T := Tk cx) t (claimWeight zb rb)
 
-/-- Push `Σ_{i < K} γ^i t_i` over the `K` claims; the token after it. -/
+/-- Push `Σ_{i < K} γ^i t_i` over the `K` claims at the point of the claim batch; the token
+after it. -/
 @[export cb_batch_weight] def batchWeightC (cx t K : UInt64) : UInt64 :=
   Ops.push (H := Hd cx) (T := Tk cx) t (batchWeight K)
+
+/-- The claim batch's receiver for the evaluation `cx` (`receive`, the deferred form when `defer`
+is `1`); the token after it. -/
+@[export cb_receive] def receiveC (cx t K defer : UInt64) : UInt64 :=
+  receive (H := Hd cx) (T := Tk cx) t K (defer != 0)
 
 end Dsig.Verifier.ClaimBatchC
