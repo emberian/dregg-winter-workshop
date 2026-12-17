@@ -3,15 +3,21 @@
 //! in holes committed to them, each call notarized by pqtlsn in a session whose statement's
 //! `context` chains it to its run, its position and the call before it (fixtures `run-0..2`,
 //! pqtlsn-test-support's `workshop_fixtures -- <dir> run`). The three calls are proved by one
-//! hiding proof of `witnessed_run.sembook` and checked as a verifier holding the statements, the
-//! records and the templates' layouts does: no secret, no plaintext.
+//! hiding proof of `witnessed_run.sembook` under the run's public envelope
+//! ([`RunEnvelope::for_params`] of [`RunParams::AGENT_TURN`]) and checked as a verifier holding the
+//! statements, the records and the templates' layouts does: no secret, no plaintext, and a
+//! statement it builds itself. A run of other calls, with other counts of header lines, events,
+//! JSON values and bytes, gives a proof of the same shape and a statement that differs only in
+//! the settled root of its calls and the cell of its root record, both functions of public data.
 
 use std::time::Instant;
 
 use dsig_binfield::BinZkProfile;
 use panzk_zktls::pqtlsn_receipt::{VerifiedReceipt, verify_receipt, witness};
-use panzk_zkvm::sem_vm::{SemHidingPolicy, SemOutcome, SemProveOptions};
-use panzk_zkvm::witnessed_call::run::{ChainLink, RunCall, check_chain, check_run_statement, execute_run, run_context, run_program};
+use panzk_zkvm::sem_vm::{SemHidingPolicy, SemOutcome, SemProveOptions, SemVmZkProof};
+use panzk_zkvm::witnessed_call::run::{
+    ChainLink, RunCall, RunEnvelope, RunParams, check_chain, committed_runs, execute_run, run_context, run_program,
+};
 use panzk_zkvm::witnessed_call::{CallSide, call_settled_root};
 use panzk_zkvm::witnessed_text::{layout_blocks, run_salts};
 
@@ -56,6 +62,24 @@ fn links(verified: &[VerifiedReceipt]) -> Vec<ChainLink<'_>> {
     verified.iter().map(|v| ChainLink { statement: &v.statement_bytes, context: v.statement.core.context, auth: [0; 32] }).collect()
 }
 
+/// The parts of a hiding proof whose sizes a receiver sees, beside the opening's multiproof (whose
+/// sibling count follows the Fiat-Shamir queries).
+fn silhouette(p: &SemVmZkProof) -> Vec<usize> {
+    let mut s = vec![
+        p.entry.inner().byte_len(),
+        p.regions.inner().byte_len(),
+        p.exec_link.inner().byte_len(),
+        p.exec_link.added_bytes(),
+        p.wiring.inner().byte_len(),
+        p.opening.batch_byte_len(),
+    ];
+    s.extend(p.regions.inner().inners.iter().map(Vec::len));
+    for l in [&p.arena_link, &p.hash_link].into_iter().flatten() {
+        s.extend([l.inner().byte_len(), l.added_bytes(), l.inner().t_vals.len(), l.inner().index_rounds.len()]);
+    }
+    s
+}
+
 #[test]
 fn three_chained_calls_fold_into_one_receipt_a_fresh_verifier_checks() {
     assert_eq!(run_context(RUN_ID, 1, &[0x11; 32], &[0; 32]), *CONTEXT_KAT, "Lean's known answer of Run.context");
@@ -69,32 +93,30 @@ fn three_chained_calls_fold_into_one_receipt_a_fresh_verifier_checks() {
         assert_eq!(v.request.as_ref().unwrap().plaintext, f.request, "the notarized request is Lean's request");
     }
     let witnesses: Vec<_> = verified.iter().map(|v| witness(v).unwrap().1).collect();
-    let calls: Vec<RunCall<'_>> = witnesses
-        .iter()
-        .zip(&layouts)
-        .zip(&files)
-        .map(|((w, (blocks, salts)), f)| RunCall {
-            request: CallSide { secret: &w.cats, records: &w.request_records },
-            response: CallSide { secret: &w.sats, records: &w.response_records },
-            blocks,
-            salts,
-            text_salt: f.answer_salt.try_into().expect("a 32-byte salt"),
-        })
-        .collect();
+    let call = |k: usize| RunCall {
+        request: CallSide { secret: &witnesses[k].cats, records: &witnesses[k].request_records },
+        response: CallSide { secret: &witnesses[k].sats, records: &witnesses[k].response_records },
+        blocks: &layouts[k].0,
+        salts: &layouts[k].1,
+        text_salt: files[k].answer_salt.try_into().expect("a 32-byte salt"),
+    };
+    let calls: Vec<RunCall<'_>> = (0..3).map(call).collect();
     let prog = run_program().unwrap();
+    let envelope = RunEnvelope::for_params(&prog, &RunParams::AGENT_TURN, 3).unwrap();
     let t = Instant::now();
-    let (execution, reveals) = execute_run(&prog, RUN_ID, &calls).unwrap();
+    let (execution, reveals) = execute_run(&prog, &envelope, RUN_ID, &calls).unwrap();
     let exec_time = t.elapsed();
     assert_eq!(execution.statement.outcome, SemOutcome::Ok);
     let t = Instant::now();
-    let proof = prog.prove(&execution, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(PROFILE), [0x71; 32])).unwrap();
+    let proof = prog.prove(&execution, &SemProveOptions::with_fixed_seed_for_testing(envelope.policy(PROFILE), [0x71; 32])).unwrap();
     let prove_time = t.elapsed();
     let receipt = proof.to_bytes();
-    let statement = execution.statement.clone();
 
-    // The verifier: the run's statement and proof, and per call the signed statement (checked
-    // under its pinned seats above), its records and its template's layout.
+    // The verifier: the run's proof, and per call the signed statement (checked under its pinned
+    // seats above), its records, its template's layout and its reveals. It computes the envelope
+    // from the parameters and builds the statement itself.
     let t = Instant::now();
+    let envelope_v = RunEnvelope::for_params(&prog, &RunParams::AGENT_TURN, 3).unwrap();
     let chain = links(&verified);
     check_chain(RUN_ID, &chain).expect("the statements are chained in this order in this run");
     let roots: Vec<[u64; 4]> = verified
@@ -116,22 +138,61 @@ fn three_chained_calls_fold_into_one_receipt_a_fresh_verifier_checks() {
             assert!(words.windows(4).any(|w| w == c.as_slice()), "answer {j} is carried into every later request");
         }
     }
-    check_run_statement(&statement, RUN_ID, &roots).unwrap();
-    prog.verify(&statement, &proof, &SemHidingPolicy::new(PROFILE)).unwrap();
+    let blocks: Vec<&[[u64; 4]]> = layouts.iter().map(|(b, _)| b.as_slice()).collect();
+    let statement = envelope_v.statement(&prog, RUN_ID, &roots, &blocks).unwrap();
+    prog.verify(&statement, &proof, &envelope_v.policy(PROFILE)).unwrap();
     let verify_time = t.elapsed();
+    assert_eq!(statement, envelope.envelope.quantize_statement(&prog, &execution.statement), "the verifier's statement is the proof's");
 
-    // The same calls in another order, or with one left out, are not this statement, and their
-    // statements are not a chain of this run.
+    // The same calls in another order, or under another run identifier, are another statement;
+    // the proof is refused under it, under the envelope of other parameters and without one.
     let mut swapped = roots.clone();
     swapped.swap(0, 1);
-    assert!(check_run_statement(&statement, RUN_ID, &swapped).is_err());
-    assert!(check_run_statement(&statement, RUN_ID, &roots[..2]).is_err());
-    assert!(check_run_statement(&statement, &[0; 32], &roots).is_err());
+    let other = envelope_v.statement(&prog, RUN_ID, &swapped, &blocks).unwrap();
+    assert!(prog.verify(&other, &proof, &envelope_v.policy(PROFILE)).is_err());
+    let other = envelope_v.statement(&prog, &[0; 32], &roots, &blocks).unwrap();
+    assert!(prog.verify(&other, &proof, &envelope_v.policy(PROFILE)).is_err());
+    assert!(envelope_v.statement(&prog, RUN_ID, &roots[..2], &blocks[..2]).is_err());
+    let wider = RunEnvelope::for_params(&prog, &RunParams { events: 4 * RunParams::AGENT_TURN.events, ..RunParams::AGENT_TURN }, 3).unwrap();
+    assert_ne!(wider.envelope, envelope_v.envelope);
+    let wider_statement = wider.statement(&prog, RUN_ID, &roots, &blocks).unwrap();
+    assert!(prog.verify(&wider_statement, &proof, &wider.policy(PROFILE)).is_err());
+    assert!(prog.verify(&statement, &proof, &SemHidingPolicy::new(PROFILE)).is_err());
     let mut reordered = links(&verified);
     reordered.swap(1, 2);
     assert!(check_chain(RUN_ID, &reordered).is_err());
     assert!(check_chain(RUN_ID, &chain[1..]).is_err());
     assert!(check_chain(&[0; 32], &chain).is_err());
+
+    // A run of other calls under the same envelope: the last call three times. Its regions run
+    // other numbers of times; its proof has the same shape and its statement differs from the
+    // first run's only in the settled root and the root record's cell, which the verifier
+    // computes from the calls' public data.
+    let repeated: Vec<RunCall<'_>> = (0..3).map(|_| call(2)).collect();
+    let (exec_b, reveals_b) = execute_run(&prog, &envelope, RUN_ID, &repeated).unwrap();
+    assert_ne!(exec_b.activation_counts, execution.activation_counts);
+    let t = Instant::now();
+    let proof_b = prog.prove(&exec_b, &SemProveOptions::with_fixed_seed_for_testing(envelope.policy(PROFILE), [0x72; 32])).unwrap();
+    let prove_time_b = t.elapsed();
+    let v2 = &verified[2];
+    let root_b = call_settled_root(
+        (&v2.statement.core.cats_commit, &v2.receipt.request_records),
+        (&v2.statement.core.sats_commit, &v2.receipt.response_records),
+        &layouts[2].0,
+        &reveals_b[0],
+    )
+    .unwrap();
+    let statement_b = envelope_v.statement(&prog, RUN_ID, &[root_b; 3], &[blocks[2]; 3]).unwrap();
+    prog.verify(&statement_b, &proof_b, &envelope_v.policy(PROFILE)).unwrap();
+    assert_eq!(proof_b.trace_shape, proof.trace_shape);
+    assert_eq!(silhouette(&proof_b), silhouette(&proof));
+    let same_fields = |s: &panzk_zkvm::sem_vm::SemVmStatement| {
+        (s.entry_region, s.arg0, s.arg1, s.fuel_limit, s.pre_root, s.fuel_out, s.outcome, s.args.clone(), s.outs.clone())
+    };
+    assert_eq!(same_fields(&statement_b), same_fields(&statement));
+    let committed: Vec<u64> = blocks.iter().map(|b| committed_runs(b).unwrap()).collect();
+    assert_eq!(statement.ret0, envelope.root_cell(&committed));
+    assert_eq!(statement_b.ret0, envelope.root_cell(&[committed[2]; 3]));
 
     let public: usize = verified
         .iter()
@@ -141,9 +202,20 @@ fn three_chained_calls_fold_into_one_receipt_a_fresh_verifier_checks() {
         assert_eq!((r.model.as_slice(), r.stop.as_slice()), (&b"\"claude-opus-4-5\""[..], &b"\"end_turn\""[..]));
     }
     println!(
-        "run of {} calls: receipt {} B; statements and records a verifier holds {public} B; lanes per region {:?}; native run {exec_time:?}; prove {prove_time:?}; verify (chain, roots, proof) {verify_time:?}",
+        "run of {} calls under {:?}: lanes per region (log2) {:?}, arena 2^{} words ({} cells laid out), sponge table 2^{}, fuel bucket {}; \
+         activations {:?} and, the last call three times, {:?}; receipt {} B (the other run's {} B); statements and records a verifier holds \
+         {public} B; native run {exec_time:?}; prove {prove_time:?} (the other run {prove_time_b:?}); verify (chain, roots, statement, proof) \
+         {verify_time:?}",
         calls.len(),
+        envelope.params,
+        envelope.envelope.region_lane_vars,
+        envelope.envelope.arena.unwrap().log_k,
+        envelope.arena_cells,
+        envelope.envelope.hash_log_instances.unwrap(),
+        envelope.envelope.resolved_fuel_bucket(&prog).fuel_envelope,
+        execution.activation_counts,
+        exec_b.activation_counts,
         receipt.len(),
-        execution.activation_counts
+        proof_b.to_bytes().len(),
     );
 }
