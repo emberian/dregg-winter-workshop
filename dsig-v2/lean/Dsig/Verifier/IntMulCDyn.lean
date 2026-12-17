@@ -1,4 +1,5 @@
 import Dsig.Verifier.IntMulC
+import Dsig.Verifier.IntMulCSound
 import Dsig.Spine.IntMulSound.Instance
 
 /-! # The multiplier statement's words as a `Plan`
@@ -98,5 +99,30 @@ example :
       ∧ (P.grp 0).lins = [(1, 128)] ∧ (List.range 3).map (fun ρ => (P.grp 0).rd ρ 0 0) = [3, 5, 6]
       ∧ (P.grp 0).rd 2 0 1 = 7 := by
   decide +kernel
+
+/-! ## Rounds
+
+At the model instance a compiled round's next claim is the value at the challenge of the
+polynomial `Dsig.Spine.IntMulSound.roundCoeffs` rebuilds from the sent values and the claim:
+the step `scRunC` takes in `Plan.chain`. -/
+
+section Rounds
+
+open Dsig.Piop CommRingOps
+open Dsig.Verifier.IntMulCSound (Env Model Tok model)
+
+variable {F : Type} [Dsig.Piop.LawfulIntegralDomain F] [DecidableEq F] (env : Env F)
+
+/-- **A compiled cubic round is `scRunC`'s step**: `cubicNext` at the model is `p(r)` for the
+polynomial `roundCoeffs 3` of `[c0, c2, c3]` at the claim. -/
+theorem cubicNext_eq (c c0 c2 c3 r : F) :
+    IntMulC.cubicNext (H := Model env) c c0 c2 c3 r
+      = UniPoly.eval ⟨roundCoeffs 3 c [c0, c2, c3]⟩ r := rfl
+
+/-- **A compiled quadratic round is `scRunC`'s step** (`roundCoeffs 2` of `[c0, c2]`). -/
+theorem quadNext_eq (c c0 c2 r : F) :
+    IntMulC.quadNext (H := Model env) c c0 c2 r = UniPoly.eval ⟨roundCoeffs 2 c [c0, c2]⟩ r := rfl
+
+end Rounds
 
 end Dsig.Verifier.IntMulCDyn
