@@ -91,6 +91,8 @@ structure KeyRes where
   terms : Nat := 0
   pubWords : Nat := 0
   perms : Nat := 0
+  /-- Keccak-f calls of the key (`keyOf`: its permutations as calls). -/
+  calls : Nat := 0
   /-- `defsOrdered` of the plan, and `KeyHyp` in the run's environment. -/
   ordered : Bool := false
   hyp : Bool := false
@@ -165,17 +167,22 @@ def keyFrame (feats : List Feature) (fr : FrameRec) (solve : Bool) : IO KeyRes :
       let cc := r.2.toCircuit
       let pubV := (pubWords P env).flatMap limbs64
       let sc := sharedCost (P.defs.map Prod.snd ++ P.conds.map Prod.fst ++ P.outs)
+      -- the key the receiver computes (`pathKey`): the circuit with its permutations as calls,
+      -- linearly eliminated (`keyOfWith_fst`)
+      let some (kc, kmap) := keyOfWith cc
+        | return { base with shape := sh, plan := some p, sat := some false, failure := "keyOf: the Keccak-f lift refused" }
       let kr : KeyRes :=
         { base with
           shape := sh
           plan := some p
           pubV := pubV
-          numWords := cc.numWords
-          andRows := cc.andRows.length
-          mulRows := cc.mulRows.length
-          terms := cc.andRows.foldl (fun a r => a + r.a.terms.length + r.b.terms.length + r.c.terms.length) 0
-          pubWords := cc.pubIoWords.length
+          numWords := kc.base.numWords
+          andRows := kc.base.andRows.length
+          mulRows := kc.base.mulRows.length
+          terms := kc.base.andRows.foldl (fun a r => a + r.a.terms.length + r.b.terms.length + r.c.terms.length) 0
+          pubWords := kc.base.pubIoWords.length
           perms := sc.perms
+          calls := (kc.calls.map (·.instances)).sum
           ordered := defsOrdered P.defs
           hyp := keyHypB P pubV env
           missing := sc.missing }
@@ -184,8 +191,12 @@ def keyFrame (feats : List Feature) (fr : FrameRec) (solve : Bool) : IO KeyRes :
       | .error e => return { kr with sat := some false, failure := s!"solve: {e}" }
       | .ok wit =>
         let wf := fun i => wit.getD i 0#64
-        if SlabSolve.checkB cc pubV wf then return { kr with sat := some true }
-        else return { kr with sat := some false, failure := SlabSolve.firstFailure cc pubV wf }
+        if !SlabSolve.checkB cc pubV wf then
+          return { kr with sat := some false, failure := SlabSolve.firstFailure cc pubV wf }
+        -- the prover's witness of the key: the row circuit's witness read through the key's map
+        let wk := fun k => wf (kmap k)
+        if SlabSolve.checkB kc.base pubV wk && callsOkB kc wk then return { kr with sat := some true }
+        else return { kr with sat := some false, failure := s!"the key: {SlabSolve.firstFailure kc.base pubV wk}" }
 
 /-- The frames of the transaction whose parent is `fr`, with the instruction that opened them. -/
 def kidsOf (frames : Array FrameRec) (fr : FrameRec) : Array FrameRec :=

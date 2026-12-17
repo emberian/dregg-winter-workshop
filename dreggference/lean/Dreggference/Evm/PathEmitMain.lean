@@ -77,16 +77,16 @@ partial def pick (p : Expr → Bool) (roots : List Expr) : List Expr := Id.run d
       stack := kids ++ stack
   return out
 
-/-- **The emitted circuit is the path circuit after linear elimination.** A witness of the
-eliminated circuit gives one of the path circuit (`elimCompact_sound`), so `trace_path_statement`
-and `lowerPath_sound` apply to what the prover proves. Who discharges `h`: the emitter, which
-writes the eliminated circuit only when `elimCompact` returns it. -/
-theorem elim_path_sat {P : PathSpec} {c2 : Dsig.Compiler.SlabCall.Circuit} {kept : Array Nat}
-    (h : Dsig.Compiler.SlabLinElim.elimCompact [] ⟨SlabM.build (lowerPath P), []⟩ = some (c2, kept))
-    (pubIo : List (BitVec 64)) (w : Nat → BitVec 64) (hs : c2.Sat pubIo w) :
-    (SlabM.build (lowerPath P)).Sat pubIo
-      (Dsig.Compiler.SlabLinElim.elimCompactView [] ⟨SlabM.build (lowerPath P), []⟩ w) :=
-  (Dsig.Compiler.SlabLinElim.elimCompact_sound h pubIo w hs).1
+/-- **The emitted circuit is the path circuit's key.** The emitter writes `keyOfWith`'s circuit,
+which is `keyOf` of the path circuit (`keyOfWith_fst`): a witness of it gives one of the path
+circuit on the same public words (`keyOf_carries`), so `trace_path_statement` and
+`lowerPath_sound` apply to what the prover proves. Who discharges `h`: the emitter, which writes the
+key only when `keyOfWith` returns it. -/
+theorem key_path_sat {P : PathSpec} {kc : Dsig.Compiler.SlabCall.Circuit} {f : Nat → Nat}
+    (h : keyOfWith (SlabM.build (lowerPath P)) = some (kc, f))
+    (pubIo : List (BitVec 64)) (w : Nat → BitVec 64) (hs : kc.Sat pubIo w) :
+    ∃ w', (SlabM.build (lowerPath P)).Sat pubIo w' :=
+  keyOf_carries _ pubIo _ (fun w h => ⟨w, h⟩) w (keyOfWith_fst h ▸ hs)
 
 /-- The node a branch-free path ends at. -/
 def lastNode : Tree → String
@@ -152,26 +152,28 @@ def run (dir : System.FilePath) (tx : Nat) (code : String) (out : Option String)
     IO.println s!"witness ({(← IO.monoMsNow) - t1} ms, {r.1.2.length} division hints): \
       {if ok then "satisfies every row" else s!"FAILS at {SlabSolve.firstFailure c pubV wf}"}"
     if ok then
-      -- linear elimination: each word a row defines linearly is substituted into its readers
+      -- the key (`pathKey`'s `keyOf`): permutations as Keccak-f calls, then linear elimination
       let cb := SlabM.build (lowerPath P)
       let t2 ← IO.monoMsNow
-      match Dsig.Compiler.SlabLinElim.elimCompact [] ⟨cb, []⟩ with
-      | none => IO.println "linear elimination refused the circuit"
-      | some (c2, kept) =>
-        let w2 := (List.range c2.base.numWords).map fun k => wit.getD (kept.getD k 0) 0#64
-        let ok2 := cb == c && c2.calls.isEmpty &&
-          SlabSolve.checkB c2.base pubV (fun k => w2.getD k 0#64)
-        IO.println s!"after linear elimination ({(← IO.monoMsNow) - t2} ms): words {c2.base.numWords}, \
-          AND rows {c2.base.andRows.length}, multiplication rows {c2.base.mulRows.length}; \
-          witness {if ok2 then "satisfies every row" else "FAILS"}"
+      match keyOfWith cb with
+      | none => IO.println "the Keccak-f lift refused the circuit"
+      | some (kc, kmap) =>
+        let w2a := (Array.range kc.base.numWords).map fun k => wit.getD (kmap k) 0#64
+        let w2 := w2a.toList
+        let wk := fun k => w2a.getD k 0#64
+        let ok2 := cb == c && SlabSolve.checkB kc.base pubV wk && callsOkB kc wk
+        IO.println s!"key ({(← IO.monoMsNow) - t2} ms): words {kc.base.numWords}, \
+          AND rows {kc.base.andRows.length}, multiplication rows {kc.base.mulRows.length}, \
+          Keccak-f calls {(kc.calls.map (·.instances)).sum}; \
+          witness {if ok2 then "satisfies every row and call" else "FAILS"}"
         if ok2 then
           if let some o := out then
             let name := s!"path_{tx}_{code.take 10}"
             IO.FS.createDirAll o
-            IO.FS.writeBinFile s!"{o}/{name}.slbc" (encodeSlabCircuitSlbc c2.base)
+            IO.FS.writeBinFile s!"{o}/{name}.slcl" (Dsig.Compiler.SlabCall.encode kc)
             IO.FS.writeBinFile s!"{o}/{name}.pub" (bytesOf pubV)
             IO.FS.writeBinFile s!"{o}/{name}.wit" (bytesOf w2)
-            IO.println s!"wrote {o}/{name}.slbc, .pub ({pubV.length} words), .wit ({w2.length} words)"
+            IO.println s!"wrote {o}/{name}.slcl, .pub ({pubV.length} words), .wit ({w2.length} words)"
   let roots := P.defs.map Prod.snd ++ P.conds.map Prod.fst ++ P.outs
   for e in pick (fun e => match e with
       | .word _ | .op2 .exp _ _ | .keccak _ | .op2 .div _ _ | .op2 .mod _ _ | .op3 _ _ _ _

@@ -6,11 +6,12 @@
 //! 26651203, lifted along its own run from the frame's first instruction to its end (4,269
 //! instructions, 39,833 gas): `lake exe emit-evm-path consensus/ethcap/mainnet/26651203 15
 //! 0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640 <dir>`
-//! (`dreggference/lean/Dreggference/Evm/PathEmitMain.lean`) writes it as
-//! `artifacts/evm/path_15_0x88e6a0c2.slbc`, after linear elimination
-//! (`Dsig.Compiler.SlabLinElim.elimCompact`: every word a row defines linearly substituted into
-//! its readers; `PathEmit.elim_path_sat` carries an accepted witness back to the path circuit),
-//! with its public words (`.pub`: the path's atoms, the
+//! (`dreggference/lean/Dreggference/Evm/PathEmitMain.lean`) writes its key
+//! (`Sym.keyOf`, what `pathKey` is for a plan) as `artifacts/evm/path_15_0x88e6a0c2.slcl`: the
+//! Keccak-f permutation as one `keccak-f1600` coprocessor call (`KeccakCall.liftKeccak`), then
+//! linear elimination (`Dsig.Compiler.SlabLinElim.elimCompact`: every word a row defines linearly
+//! substituted into its readers); `PathEmit.key_path_sat` carries an accepted witness back to the
+//! path circuit. With it go its public words (`.pub`: the path's atoms, the
 //! storage keys and words it reads at entry, and its outputs, each four little-endian limbs) and
 //! its witness (`.wit`), which the emitter computed by evaluating the path's expressions in the
 //! recorded run's environment, solving the circuit's words from them (`SlabSolve.solve`, with the
@@ -23,8 +24,9 @@
 //! condition of the path holds, the published keys are the keys the path reads and the published
 //! outputs are the path's writes and returned words.
 //!
-//! The test checks the witness against the loaded circuit, proves it with the slab prover
-//! (AND rows and 64x64 multiplication rows), verifies the proof, and prints proof bytes and times.
+//! The test checks the witness against the loaded circuit (its rows and its call), proves it with
+//! the slab prover (AND rows, 64x64 multiplication rows, the Keccak-f call), verifies the proof,
+//! and prints proof bytes and times.
 
 use std::time::Instant;
 
@@ -32,7 +34,7 @@ use dsig_field::rng::XofRng;
 use dsig_slab::slab_circuit::{prove_slab_circuit, verify_slab_circuit, LoadedSlabCircuit};
 use panzk_zkvm::bundle::BinZkProfile;
 
-const SLBC: &[u8] = include_bytes!("../artifacts/evm/path_15_0x88e6a0c2.slbc");
+const SLCL: &[u8] = include_bytes!("../artifacts/evm/path_15_0x88e6a0c2.slcl");
 const PUB: &[u8] = include_bytes!("../artifacts/evm/path_15_0x88e6a0c2.pub");
 const WIT: &[u8] = include_bytes!("../artifacts/evm/path_15_0x88e6a0c2.wit");
 
@@ -45,7 +47,7 @@ fn le_words(bytes: &[u8]) -> Vec<u64> {
 
 #[test]
 fn uniswap_v3_swap_proves_and_verifies() {
-    let circuit = LoadedSlabCircuit::from_slbc_bytes(SLBC).expect("Lean-emitted SLBC loads");
+    let circuit = LoadedSlabCircuit::from_slcl_bytes(SLCL).expect("Lean-emitted SLCL loads");
     let pub_io = le_words(PUB);
     let witness = le_words(WIT);
     assert_eq!(circuit.pub_io_len(), pub_io.len());
@@ -72,11 +74,11 @@ fn uniswap_v3_swap_proves_and_verifies() {
 
     let rss = dreggference_node::dsketch::peak_rss_bytes();
     eprintln!(
-        "EVM_UNISWAP_V3_SWAP block 26651203 tx 15 | {} words {} rows, {} public words, SLBC {} B | proof {} B | prove {:.1} ms | verify {:.1} ms | peak RSS {:.0} MiB",
+        "EVM_UNISWAP_V3_SWAP block 26651203 tx 15 | {} words {} rows, {} public words, SLCL {} B | proof {} B | prove {:.1} ms | verify {:.1} ms | peak RSS {:.0} MiB",
         circuit.num_words(),
         circuit.word_system().num_rows(),
         pub_io.len(),
-        SLBC.len(),
+        SLCL.len(),
         proof.byte_len(),
         prove_time.as_secs_f64() * 1e3,
         verify_time.as_secs_f64() * 1e3,

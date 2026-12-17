@@ -1,6 +1,8 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Std.Data.HashMap
 import Dreggference.Evm.LowerStatement
+import PanZk.Keccak.KeccakCall
+import Dsig.Compiler.SlabLinElim
 
 /-!
 # A path template's circuit as a function of the code and the path's shape
@@ -8,8 +10,13 @@ import Dreggference.Evm.LowerStatement
 `pathKey feats code sh` is the circuit of one path of the frame that runs `code`: `trace` lifts
 the code from its first instruction on the code's own instruction table (`codeTable`) along the
 words the shape gives (`Shape.steps`), the path of the lifted tree along the shape's branch
-directions is planned (`specOf`) and lowered (`lowerPath`). Where the lift, the walk or the path's
-ending does not go through, the key is `noKey`, a circuit no witness satisfies.
+directions is planned (`specOf`) and lowered (`lowerPath`), and the lowered circuit becomes a key
+(`keyOf`): each Keccak-f permutation is a call of the `keccak-f1600` coprocessor instead of 600
+rows and 625 words (`KeccakCall.liftKeccak`), then linear elimination with compaction
+(`SlabLinElim.elimCompact`) removes the words that are linear in others, so a published output
+is published from the word its gadget computes instead of through four equality rows. Where the
+lift, the walk or the path's ending does not go through, the key is `noKey`, a circuit no witness
+satisfies.
 
 `pathKey_sound` holds for every code and every shape. Its proof takes the lift, the walk and the
 plan apart as values of the computed `pathPlan`; the kernel evaluates no code and no lifter, so
@@ -190,11 +197,123 @@ theorem noKey_unsat (pubIo : List (BitVec 64)) (w : Nat → BitVec 64) : ¬ noKe
   rw [eqLin_sat_iff, eval_const, eval_const] at h
   exact absurd h (by decide)
 
-/-- **The circuit of a path template**: the path circuit of the plan, or `noKey`. -/
-def pathKey (feats : List Feature) (code : ByteArray) (sh : Shape) : SlabCircuit :=
+/-- **A lowered circuit as a key**: its Keccak-f permutations as calls (`KeccakCall.liftKeccak`),
+then linear elimination and compaction (`SlabLinElim.elimCompact`; where elimination refuses, the
+lifted circuit as it is); `noKey` where the lift refuses. -/
+def keyOf (c : SlabCircuit) : Dsig.Compiler.SlabCall.Circuit :=
+  match PanZk.Keccak.KeccakCall.liftKeccak c with
+  | none => ⟨noKey, []⟩
+  | some c1 => match Dsig.Compiler.SlabLinElim.elimCompact [] c1 with
+    | some (c2, _) => c2
+    | none => c1
+
+theorem elim_calls {keep : List Nat} {c c' : Dsig.Compiler.SlabCall.Circuit}
+    (h : Dsig.Compiler.SlabLinElim.elim keep c = some c') : c'.calls = c.calls := by
+  unfold Dsig.Compiler.SlabLinElim.elim Dsig.Compiler.SlabLinElim.elimWith at h
+  split at h
+  · cases h; rfl
+  · cases h
+
+/-- **A theorem about a lowered circuit holds of its key.** Every witness of `keyOf c` gives one
+of `c` on the same public words (`liftKeccak_carries`, `elimCompact_sound`), so a statement about
+the public words that every witness of `c` establishes, a witness of the key establishes. -/
+theorem keyOf_carries (c : SlabCircuit) (pubIo : List (BitVec 64)) (Spec : Prop)
+    (hspec : ∀ w, c.Sat pubIo w → Spec) (w : Nat → BitVec 64) (hs : (keyOf c).Sat pubIo w) : Spec := by
+  unfold keyOf at hs
+  cases h1 : PanZk.Keccak.KeccakCall.liftKeccak c with
+  | none =>
+    rw [h1] at hs
+    exact absurd ((Dsig.Compiler.SlabCall.Circuit.sat_base _ _ _).1 hs) (noKey_unsat pubIo w)
+  | some c1 =>
+    rw [h1] at hs
+    dsimp only at hs
+    have hc1 : ∀ w, c1.Sat pubIo w → Spec := fun w h =>
+      PanZk.Keccak.KeccakCall.liftKeccak_carries c c1 h1 pubIo Spec hspec w h
+    cases h2 : Dsig.Compiler.SlabLinElim.elimCompact [] c1 with
+    | none => rw [h2] at hs; exact hc1 w hs
+    | some p =>
+      obtain ⟨c2, kept⟩ := p
+      rw [h2] at hs
+      exact hc1 _ (Dsig.Compiler.SlabLinElim.elimCompact_sound h2 pubIo w hs)
+
+/-- Every call of a key is `Keccak-f[1600]`. -/
+theorem keyOf_co (c : SlabCircuit) : ∀ b ∈ (keyOf c).calls, b.co = PanZk.Keccak.KeccakCall.keccakFCo := by
+  intro b hb
+  unfold keyOf at hb
+  cases h1 : PanZk.Keccak.KeccakCall.liftKeccak c with
+  | none => rw [h1] at hb; cases hb
+  | some c1 =>
+    rw [h1] at hb
+    dsimp only at hb
+    have hco := PanZk.Keccak.KeccakCall.liftKeccak_co c c1 h1
+    cases h2 : Dsig.Compiler.SlabLinElim.elimCompact [] c1 with
+    | none => rw [h2] at hb; exact hco b hb
+    | some p =>
+      obtain ⟨c2, kept⟩ := p
+      rw [h2] at hb
+      unfold Dsig.Compiler.SlabLinElim.elimCompact at h2
+      cases he : Dsig.Compiler.SlabLinElim.elim [] c1 with
+      | none => simp [he] at h2
+      | some ce =>
+        cases hc : ce.compact with
+        | none => simp [he, hc] at h2
+        | some c3 =>
+          simp only [he, hc, Option.bind_eq_bind, Option.bind_some, Option.pure_def,
+            Option.some.injEq, Prod.mk.injEq] at h2
+          obtain ⟨rfl, -⟩ := h2
+          obtain ⟨b0, hb0, hbb⟩ := Dsig.Compiler.SlabCall.compact_calls_co ce c3 hc b hb
+          rw [hbb]
+          exact hco b0 (elim_calls he ▸ hb0)
+
+/-- `keyOf c` with, for each of its words, the word of `c` it is: a prover's witness of `c` read
+through the map is its witness of the key (`liftKeccakWith_complete`, `elimCompact_complete`).
+`none` where `keyOf c` is `noKey`. -/
+def keyOfWith (c : SlabCircuit) : Option (Dsig.Compiler.SlabCall.Circuit × (Nat → Nat)) :=
+  match PanZk.Keccak.KeccakCall.liftKeccakWith c with
+  | none => none
+  | some (c1, k1) => match Dsig.Compiler.SlabLinElim.elimCompact [] c1 with
+    | some (c2, k2) => some (c2, fun k => k1.getD (k2.getD k 0) 0)
+    | none => some (c1, fun k => k1.getD k 0)
+
+/-- The circuit `keyOfWith` returns is `keyOf`'s. -/
+theorem keyOfWith_fst {c : SlabCircuit} {c' : Dsig.Compiler.SlabCall.Circuit} {f : Nat → Nat}
+    (h : keyOfWith c = some (c', f)) : keyOf c = c' := by
+  unfold keyOfWith at h
+  cases h1 : PanZk.Keccak.KeccakCall.liftKeccakWith c with
+  | none => rw [h1] at h; cases h
+  | some p =>
+    obtain ⟨c1, k1⟩ := p
+    rw [h1] at h
+    dsimp only at h
+    unfold keyOf
+    rw [PanZk.Keccak.KeccakCall.liftKeccakWith_fst c c1 k1 h1]
+    dsimp only
+    cases h2 : Dsig.Compiler.SlabLinElim.elimCompact [] c1 with
+    | none => rw [h2] at h; cases h; rfl
+    | some q => obtain ⟨c2, k2⟩ := q; rw [h2] at h; cases h; rfl
+
+/-- Every Keccak-f call of `c` holds of the witness `w`, computed with the FIPS 202 permutation on
+machine words (`Dsig.Emit.MlDsa.keccakF`, which `Keccak256Slab.keccakFArray_bridge` identifies
+with the coprocessor's `keccakF`). -/
+def callsOkB (c : Dsig.Compiler.SlabCall.Circuit) (w : Nat → BitVec 64) : Bool :=
+  c.calls.all fun b => b.families.all fun f => (List.range f.count).all fun r =>
+    ((f.outWords r).map fun i => (w i).toNat.toUInt64) ==
+      (Dsig.Emit.MlDsa.keccakF ((f.inWords r).map fun i => (w i).toNat.toUInt64).toArray).toList
+
+/-- **The circuit of a path template**: the key of the plan's path circuit (`keyOf`), or `noKey`. -/
+def pathKey (feats : List Feature) (code : ByteArray) (sh : Shape) : Dsig.Compiler.SlabCall.Circuit :=
   match pathPlan feats code sh with
-  | some p => SlabM.build (lowerPath p.spec)
-  | none => noKey
+  | some p => keyOf (SlabM.build (lowerPath p.spec))
+  | none => ⟨noKey, []⟩
+
+/-- Every call of a path template's key is `Keccak-f[1600]`. -/
+theorem pathKey_co {feats : List Feature} {code : ByteArray} {sh : Shape} :
+    ∀ b ∈ (pathKey feats code sh).calls, b.co = PanZk.Keccak.KeccakCall.keccakFCo := by
+  intro b hb
+  unfold pathKey at hb
+  split at hb
+  · exact keyOf_co _ b hb
+  · cases hb
 
 /-! ## The statement -/
 
@@ -219,8 +338,9 @@ that entry storage runs as the path's branch-free, guard-free tree `p.path` wher
 describes the run (`Res.Agrees`: the tree is `off` only where an observing instruction or a call
 did not return the environment's word). `p.path` ends as `p.ending` with `p.data`.
 
-Who discharges the hypotheses: `hsat` is the proof's verification; `hcode` and `hf` that the
-frame runs the code the receiver keyed and the block's fork has the extensions; `KeyHyp` is what
+Who discharges the hypotheses: `hsat` is the proof's verification, which also checks each
+`keccak-f1600` call against the coprocessor's relation (`SlabCall.Circuit.Sat`); `hcode` and `hf`
+that the frame runs the code the receiver keyed and the block's fork has the extensions; `KeyHyp` is what
 the receiver checks of the published words against the call (the atoms: call data, context words,
 the words observing instructions and calls returned; the call data records, against the frame's
 call data) and against the pre-state openings (the reads); its `defs` holds for the environment `Env.withDefs` builds (`defsHold_withDefs`). The
@@ -237,10 +357,13 @@ theorem pathKey_sound {feats : List Feature} {code : ByteArray} {sh : Shape}
           (Res.of (Frame.run ⟨0, env.ctx, s⟩)).Agrees (p.path.run env (strip s)) := by
   unfold pathKey at hsat
   cases hp : pathPlan feats code sh with
-  | none => rw [hp] at hsat; exact absurd hsat (noKey_unsat pubIo w)
+  | none =>
+    rw [hp] at hsat
+    exact absurd ((Dsig.Compiler.SlabCall.Circuit.sat_base _ _ _).1 hsat) (noKey_unsat pubIo w)
   | some p =>
     rw [hp] at hsat
     refine ⟨p, rfl, ?_⟩
+    refine keyOf_carries _ pubIo _ (fun w hsat => ?_) w hsat
     intro env hcode hf hyp
     obtain ⟨ht, hw, _, hspec⟩ := pathPlan_spec hp
     have hcs : CondsCover p.spec p.conds := hspec ▸ specOf_cover p.conds p.path
@@ -281,13 +404,16 @@ theorem pathKey_records {feats : List Feature} {code : ByteArray} {sh : Shape}
           pubNat pubIo (p.spec.nf + j) = (p.path.finalStore.eval env (k.eval env)).toNat) := by
   unfold pathKey at hsat
   cases hp : pathPlan feats code sh with
-  | none => rw [hp] at hsat; exact absurd hsat (noKey_unsat pubIo w)
+  | none =>
+    rw [hp] at hsat
+    exact absurd ((Dsig.Compiler.SlabCall.Circuit.sat_base _ _ _).1 hsat) (noKey_unsat pubIo w)
   | some p =>
     rw [hp] at hsat
     obtain ⟨_, hw, _, hspec⟩ := pathPlan_spec hp
     have hfins : p.spec.fins = p.spec.plan.loads.map (fun k => .load p.path.finalStore k) := by
       rw [hspec]; rfl
     refine ⟨p, rfl, hfins, ?_⟩
+    refine keyOf_carries _ pubIo _ (fun w hsat => ?_) w hsat
     intro env _ _ hyp
     have hcs : CondsCover p.spec p.conds := hspec ▸ specOf_cover p.conds p.path
     obtain ⟨hpub, hP⟩ := SlabM.run_sound (lowerPath_sound w p.spec) hsat
@@ -492,7 +618,7 @@ theorem defsHold_withDefs : ∀ (env : Env) (defs : List (Nat × Expr)), defsOrd
       rw [if_pos rfl]
     · exact defsHold_withDefs env1 rest hrest i' e' h
 
-#assert_std_axioms codeTable_reads keyCfg_holds noKey_unsat pathKey_sound pathKey_records
+#assert_std_axioms codeTable_reads keyCfg_holds noKey_unsat pathKey_sound pathKey_records keyOf_carries keyOf_co
   defsHold_withDefs
 
 end Dreggference.Evm.Sym

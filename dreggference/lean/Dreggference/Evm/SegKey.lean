@@ -120,12 +120,13 @@ theorem segPlan_spec {feats : List Feature} {code : ByteArray} {start : Nat}
       rw [h2, h0]; exact ⟨ht, hf, h1, h6 st rfl⟩
     · cases h
 
-/-- **The circuit of a segment template**: the path circuit of the plan, or `noKey`. A function of
-the code and the start pc. -/
-def segKey (feats : List Feature) (code : ByteArray) (start : Nat) : SlabCircuit :=
+/-- **The circuit of a segment template**: the key of the plan's path circuit (`keyOf`: Keccak-f
+permutations as `keccak-f1600` calls, then linear elimination), or `noKey`. A function of the code
+and the start pc. -/
+def segKey (feats : List Feature) (code : ByteArray) (start : Nat) : Dsig.Compiler.SlabCall.Circuit :=
   match segPlan feats code start with
-  | some p => SlabM.build (lowerPath p.spec)
-  | none => noKey
+  | some p => keyOf (SlabM.build (lowerPath p.spec))
+  | none => ⟨noKey, []⟩
 
 /-- **A segment template's circuit, against Jaune's run, for every code and start.** If a witness
 satisfies `segKey feats code start` with public words `pubIo`, the key was built from a plan `p`
@@ -171,11 +172,14 @@ theorem segKey_sound {feats : List Feature} {code : ByteArray} {start : Nat}
             Cont env (segEntry start (p.depth + k)) p.path := by
   unfold segKey at hsat
   cases hp : segPlan feats code start with
-  | none => rw [hp] at hsat; exact absurd hsat (noKey_unsat pubIo w)
+  | none =>
+    rw [hp] at hsat
+    exact absurd ((Dsig.Compiler.SlabCall.Circuit.sat_base _ _ _).1 hsat) (noKey_unsat pubIo w)
   | some p =>
     rw [hp] at hsat
     obtain ⟨hd, hw, hspec, -, hcut⟩ := segPlan_spec hp
     refine ⟨p, rfl, hd, ?_⟩
+    refine keyOf_carries _ pubIo _ (fun w hsat => ?_) w hsat
     intro env hcode hf hyp
     have hcs : CondsCover p.spec p.conds := hspec ▸ specOf_cover p.conds p.path
     obtain ⟨hpub, hP⟩ := SlabM.run_sound (lowerPath_sound w p.spec) hsat
