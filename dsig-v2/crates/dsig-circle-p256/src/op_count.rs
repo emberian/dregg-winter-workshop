@@ -1,5 +1,6 @@
 //! The calling thread's count of base-field multiplications (of the generic prime fields,
-//! [`crate::field::MontFp`]) and Keccak-p permutations hashed by BaseFold's Merkle checks: what a
+//! [`crate::field::MontFp`]; an inversion counts as one, the check `x x^-1 = 1` a verifier inside
+//! another prover makes on a supplied inverse) and Keccak-p permutations hashed by BaseFold's Merkle checks: what a
 //! verifier run inside another prover would emulate. Counted only with `--features op-count`;
 //! otherwise every call is empty.
 

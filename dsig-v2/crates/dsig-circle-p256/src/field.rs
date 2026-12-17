@@ -16,7 +16,7 @@ use core::ops::{Add, AddAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 use dsig_field::Transcript;
 use dsig_field::rng::XofRng;
 
-use crate::domain::FoldDomain;
+use crate::domain::{FoldDomain, PathTwiddles};
 
 /// A prime field the committed input vector lives in.
 pub trait PrimeField:
@@ -92,6 +92,21 @@ pub trait PrimeField:
 
     /// The cached folding domain of size `2^log_size`.
     fn domain(log_size: usize) -> &'static FoldDomain<Self>;
+    /// The twiddles a verifier reads on its query paths (each query: a layer-0 position on its
+    /// path and the pairs `(layer, pair)` it reads). By default read from [`Self::domain`]; the
+    /// elliptic-curve fields compute them from the tree without building the domain.
+    /// Layers of [`Self::domain`]`(log_size)` that carry twiddles, without building it when the
+    /// field knows (codewords of up to `2^fold_depth` coefficients encode and fold).
+    fn fold_depth(log_size: usize) -> usize {
+        Self::domain(log_size).tw0.len()
+    }
+    fn path_twiddles(log_size: usize, queries: &[(usize, Vec<(usize, usize)>)]) -> PathTwiddles<Self>
+    where
+        Self: Scalar<Base = Self>,
+    {
+        let needs: Vec<(usize, usize)> = queries.iter().flat_map(|q| q.1.iter().copied()).collect();
+        PathTwiddles::from_domain(Self::domain(log_size), &needs)
+    }
 }
 
 /// The field challenges, sumcheck messages and folded codewords live in.
@@ -770,6 +785,7 @@ impl<const N: usize, P: MontParams<N>> PrimeField for MontFp<N, P> {
         if self.is_zero_const() {
             return Self::ZERO;
         }
+        crate::op_count::mul();
         self.pow_limbs(&Self::modulus_minus(2))
     }
     fn write_le(self, out: &mut [u8]) {
@@ -812,6 +828,12 @@ impl<const N: usize, P: MontParams<N>> PrimeField for MontFp<N, P> {
     }
     fn domain(log_size: usize) -> &'static FoldDomain<Self> {
         cached_ecfft_domain::<N, P>(log_size)
+    }
+    fn fold_depth(log_size: usize) -> usize {
+        log_size.min(P::ECFFT.map_or(0, |raw| raw.log_order))
+    }
+    fn path_twiddles(log_size: usize, queries: &[(usize, Vec<(usize, usize)>)]) -> PathTwiddles<Self> {
+        crate::ecfft::path_twiddles(&Self::ecfft_params(), log_size, queries)
     }
 }
 

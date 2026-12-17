@@ -27,7 +27,7 @@
 //! pole of `psi` (a pole is the kernel point's `x`, which lies in `<g'>`). [`ecfft_domain`]
 //! asserts all three while building.
 
-use crate::domain::FoldDomain;
+use crate::domain::{FoldDomain, PathTwiddles};
 use crate::field::{MontFp, MontParams, PrimeField, Scalar};
 
 /// A Weierstrass curve `y^2 = x^3 + a2 x^2 + a4 x + a6`.
@@ -254,6 +254,127 @@ pub fn ecfft_domain<B: PrimeField + Scalar<Base = B>>(params: &EcfftParams<B>, m
     keys.sort_unstable();
     assert!(keys.windows(2).all(|w| w[0] != w[1]), "domain x-coordinates must be distinct");
     FoldDomain::general(m, tw0, tw1)
+}
+
+/// The twiddles of the pairs `needs` lists for each query, without building the domain: a
+/// verifier's view of [`ecfft_domain`]`(params, m)`, `O(log N)` curve operations per pair.
+///
+/// Each query gives a layer-0 position `i` on its path and the pairs `(s, b)` it reads. Position
+/// `i` is the point `P_0 = [2c + 1] P' + [bitrev_k(i mod 2^k)] g'` (`c = i >> k`); its images
+/// `P_s` under the isogenies are position `i >> s` of layer `s`. A pair `b` near the path is
+/// `P_s` plus a multiple of a small-order point of layer `s` (positions that differ in their low
+/// `w` bits differ by a multiple of `[2^(k - s - w)] g_s`), and its second member is the first
+/// translated by the layer's kernel point `T_s = (e, 0)`: `x(Q + T_s) = e + f'(e) / (x(Q) - e)`.
+pub fn path_twiddles<B: PrimeField + Scalar<Base = B>>(
+    params: &EcfftParams<B>,
+    m: usize,
+    queries: &[(usize, Vec<(usize, usize)>)],
+) -> PathTwiddles<B> {
+    let k = m.min(params.log_order);
+    let mut curve = params.curve;
+    let mut g = Some(params.g);
+    let mut p = Some(params.p);
+    let mut order = params.log_order;
+    while order > k {
+        let kx = curve.dbl_n(g, order - 1).expect("order-2 point").0;
+        let iso = Iso2::new(&curve, kx);
+        g = iso.map(g);
+        p = iso.map(p);
+        curve = iso.image();
+        order -= 1;
+    }
+    let max_layer = queries.iter().flat_map(|q| q.1.iter().map(|&(s, _)| s)).max().map_or(0, |s| s + 1);
+    assert!(max_layer <= k, "a pair beyond the tree's depth");
+    // Window: the most low bits in which a needed pair's position differs from the path.
+    let mut w = 1usize;
+    for (pos0, needs) in queries {
+        for &(s, b) in needs {
+            let d = (2 * b) ^ ((pos0 >> s) & !1);
+            w = w.max((usize::BITS - d.leading_zeros()) as usize + 1);
+        }
+    }
+    // Per layer: the curve, the isogeny to the next layer, the kernel `e` and `f'(e)`, and the
+    // multiples `[d 2^(k - s - w_s)] g_s`, `d < 2^w_s`.
+    struct Layer<B: PrimeField> {
+        iso: Iso2<B>,
+        e: B,
+        fprime: B,
+        ws: usize,
+        tors: Vec<Pt<B>>,
+        curve: Curve<B>,
+    }
+    let mut layers: Vec<Layer<B>> = Vec::with_capacity(max_layer);
+    let mut gs = g;
+    let mut cs = curve;
+    for s in 0..max_layer {
+        let kx = cs.dbl_n(gs, k - s - 1).expect("order-2 point").0;
+        let iso = Iso2::new(&cs, kx);
+        let ws = w.min(k - s);
+        let h = cs.dbl_n(gs, k - s - ws);
+        let mut tors = Vec::with_capacity(1usize << ws);
+        let mut acc: Pt<B> = None;
+        for _ in 0..1usize << ws {
+            tors.push(acc);
+            acc = cs.add(acc, h);
+        }
+        layers.push(Layer { iso, e: kx, fprime: iso.b, ws, tors, curve: cs });
+        gs = iso.map(gs);
+        cs = iso.image();
+    }
+    // Layer-0 multiples `[2^t] g'` and coset offsets `[2c + 1] P'`.
+    let g_pows: Vec<Pt<B>> = (0..k).scan(g, |acc, _| {
+        let cur = *acc;
+        *acc = curve.dbl(cur);
+        Some(cur)
+    })
+    .collect();
+    let p2 = curve.dbl(p);
+    let cosets = 1usize << (m - k);
+    let offsets: Vec<Pt<B>> = (0..cosets).scan(p, |acc, _| {
+        let cur = *acc;
+        *acc = curve.add(cur, p2);
+        Some(cur)
+    })
+    .collect();
+    let mask_k = (1usize << k) - 1;
+
+    let mut out = PathTwiddles { log_size: m, pairs: std::collections::HashMap::new() };
+    for (pos0, needs) in queries {
+        if needs.is_empty() {
+            continue;
+        }
+        let j = bitrev(pos0 & mask_k, k);
+        let mut pt = offsets[pos0 >> k];
+        for (t, gp) in g_pows.iter().enumerate() {
+            if (j >> t) & 1 == 1 {
+                pt = curve.add(pt, *gp);
+            }
+        }
+        let top = needs.iter().map(|&(s, _)| s).max().unwrap();
+        for s in 0..=top {
+            let l = &layers[s];
+            let ps = pos0 >> s;
+            let span = k - s;
+            for &(_, b) in needs.iter().filter(|&&(ls, _)| ls == s) {
+                if out.pairs.contains_key(&(s, b)) {
+                    continue;
+                }
+                let q = 2 * b;
+                debug_assert_eq!(q >> l.ws, ps >> l.ws, "pair outside the query's window");
+                let mask = (1usize << span) - 1;
+                let d = bitrev(q & mask, span).wrapping_sub(bitrev(ps & mask, span)) & mask;
+                debug_assert_eq!(d & ((1usize << (span - l.ws)) - 1), 0);
+                let qpt = l.curve.add(pt, l.tors[d >> (span - l.ws)]).expect("domain point");
+                let x0 = qpt.0;
+                let x1 = l.e + l.fprime * PrimeField::inverse(x0 - l.e);
+                out.pairs.insert((s, b), (x0, x1, PrimeField::inverse(x0 - x1)));
+            }
+            if s < top {
+                pt = l.iso.map(pt);
+            }
+        }
+    }
+    out
 }
 
 // ------------------------------------------------------------------------------------------------

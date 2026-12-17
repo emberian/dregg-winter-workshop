@@ -51,7 +51,7 @@ use dsig_field::par;
 use dsig_field::rng::XofRng;
 use dsig_field::Transcript;
 
-use crate::domain::{FoldDomain, fold_scalar_in_place};
+use crate::domain::{FoldDomain, PairTwiddles, fold_scalar_in_place};
 use crate::field::{PrimeField, Scalar};
 use crate::linear_form::LinearForm;
 
@@ -1239,6 +1239,40 @@ fn open_with<S: Scalar>(
     })
 }
 
+/// The pairs `(layer, pair)` the verifier's folds read for each query, with the query's layer-0
+/// position: the fiber's pairs at layers `0 .. fold0`, each later round's fiber pairs, and the
+/// pairs of the pruned evaluation of the clear coefficients (the access patterns of
+/// [`PairTwiddles::fold_fiber`], [`PairTwiddles::fold_fiber_at`] and
+/// [`PairTwiddles::eval_folded_batch`]).
+fn query_pairs(params: &CircleBaseFoldParams, indices: &[usize]) -> Vec<(usize, Vec<(usize, usize)>)> {
+    let f0 = params.fold0;
+    let steps = params.round_steps();
+    let live = params.final_len().next_power_of_two().trailing_zeros() as usize;
+    indices
+        .iter()
+        .map(|&idx| {
+            let mut needs = Vec::new();
+            for s in 0..f0 {
+                let w = 1usize << (f0 - 1 - s);
+                needs.extend((0..w).map(|t| (s, idx * w + t)));
+            }
+            let mut pos = idx;
+            let mut layer = f0;
+            for &st in &steps {
+                let leaf = pos >> st;
+                for u in 0..st {
+                    let w = 1usize << (st - 1 - u);
+                    needs.extend((0..w).map(|t| (layer + u, leaf * w + t)));
+                }
+                pos = leaf;
+                layer += st;
+            }
+            needs.extend((0..live).map(|v| (layer + v, pos >> (v + 1))));
+            (idx << f0, needs)
+        })
+        .collect()
+}
+
 /// Verify an Interleaved Hiding BaseFold opening proof (one-round or multi-round) of
 /// `<V, form> = claim`. The weights are never built: the last check needs them folded by every
 /// challenge, which [`LinearForm::fold_eval`] computes per term.
@@ -1330,8 +1364,11 @@ pub fn verify<S: Scalar>(
         return Err(BaseFoldError::Merkle);
     }
 
+    // The twiddles on the query paths only (never the whole domain): the fiber's pairs at layers
+    // `0 .. fold0`, each later round's fiber pairs, and the final evaluation's pairs.
+    let domain = <S::Base as PrimeField>::path_twiddles(params.log_domain(), &query_pairs(params, &indices));
+
     // `g`'s codeword at every query: `Fold_r(fiber) + beta * R[idx]`.
-    let domain = <S::Base as PrimeField>::domain(params.log_domain());
     let mut vals: Vec<S> = indices
         .iter()
         .enumerate()

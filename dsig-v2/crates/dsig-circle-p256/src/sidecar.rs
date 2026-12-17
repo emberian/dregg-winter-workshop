@@ -276,7 +276,7 @@ impl<B: PrimeField> Sidecar<B> {
             let masks = MaskLayout::compute_from_log_ins::<S>(template.log_ins(), gkr_mask_base);
             if gkr_mask_base + masks.total_base_slots <= layout.lowest() {
                 params.validate()?;
-                if B::domain(params.log_domain()).tw0.len() < log_deg {
+                if B::fold_depth(params.log_domain()) < log_deg {
                     return Err(SidecarError::Layout);
                 }
                 return Ok(Self { circuit, n, params, template, layout, gkr_mask_base, digest });

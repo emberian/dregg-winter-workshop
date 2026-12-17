@@ -98,6 +98,7 @@ pub type FpBls381Ext2 = Ext2<FpBls381>;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::PairTwiddles;
     use crate::field::{HasExt2, PrimeField};
 
     fn arith_laws<F: PrimeField + HasExt2>() {
@@ -128,7 +129,7 @@ mod tests {
     /// `prod_s x_s(i >> s)^(bit s of k)`, fibers fold in lockstep with coefficient folding, on a
     /// single coset and on a union of cosets.
     #[test]
-    fn ecfft_25519_domain_encodes_and_folds_in_lockstep() {
+    fn ecfft_25519_domain_encodes_and_folds_in_lockstep_and_path_twiddles_match() {
         use crate::domain::fold_coeffs_base;
         use crate::ecfft::ecfft_domain;
         use crate::field::Scalar;
@@ -175,6 +176,21 @@ mod tests {
             let batch = dom.eval_folded_batch(&folded, f0, &idx);
             for (k, &i) in idx.iter().enumerate() {
                 assert_eq!(batch[k], folded_evals[i]);
+            }
+            // The verifier's path twiddles, computed from the tree alone, agree with the domain on
+            // every pair in a window of 8 positions around each path, at every layer.
+            let depth = dom.fold_depth();
+            for pos0 in (0..1usize << log_m).step_by(5) {
+                let mut needs = Vec::new();
+                for s in 0..depth {
+                    let w = 3.min(depth - s);
+                    let base = ((pos0 >> s) >> w) << w;
+                    needs.extend((base..base + (1 << w)).step_by(2).map(|q| (s, q >> 1)));
+                }
+                let path = crate::ecfft::path_twiddles(&small, log_m, &[(pos0, needs.clone())]);
+                for &(s, b) in &needs {
+                    assert_eq!(path.pair(s, b), dom.pair(s, b), "log_m {log_m}, position {pos0}, layer {s}, pair {b}");
+                }
             }
         }
     }
