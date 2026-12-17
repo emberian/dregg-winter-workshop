@@ -424,7 +424,7 @@ def partialLoss := profile 0 0 16
 /-- In the paid branch a junior cap of 16 shrinks the needed deposit
     from 48 to 32. Full pooling shrinks it to zero and assigns the 48
     surplus loss to the last owner. -/
-theorem cost_and_payout :
+example :
     individualCost outcome advance 0 = 48 ∧
     required outcome advance partialLoss 0 = 32 ∧
     pooled original advance 0 = 0 ∧
@@ -437,7 +437,7 @@ theorem cost_and_payout :
 
 /-- No constant sponsor payment can preserve these partial caps across
     the same two branches without exceeding someone's full entitlement. -/
-theorem partial_reveals :
+example :
     ¬ ∃ r : Quote, ∀ p ∈ [original,outcome], ∃ y, Distributes p advance partialLoss r y := by
   intro h
   have le := (fixed_draw ..).mp h outcome (by simp) original (by simp) 0
@@ -448,7 +448,7 @@ theorem partial_reveals :
     homogeneous endpoint a protected sponsor pays 32. A mixed 32/32 book
     pays both floors with no draw. Thus the maximum-only search cannot
     certify constant disclosure when the advance exceeds a refund. -/
-theorem mixed_minimum :
+example :
     let f := profile 32 32 0
     individualCost (profile 64 0 0) f 0 = 32 ∧
     individualCost (profile 0 64 0) f 0 = 32 ∧

@@ -574,11 +574,11 @@ def holders (i : Fin 3) : PrincipalId := BitVec.ofNat 64 (i.val + 11)
 def claims (i : Fin 3) := if i = 0 then 7 else if i = 1 then 2 else 1
 def children := Slices.issue parent [0,1,2] holders claims
 
-theorem allocated : children.map (fun gs => gs.map
+example : children.map (fun gs => gs.map
     (fun g => (g.holder.toNat,g.sliceLo,g.sliceHi))) = some [(11,19,26),(12,26,28),(13,28,29)] := by
   decide
 
-theorem inherits : ∃ gs, children = some gs ∧
+example : ∃ gs, children = some gs ∧
     Slices.Realized parent [0,1,2] holders claims gs := by
   unfold children
   refine ⟨_,rfl,(Slices.issue_sound parent [0,1,2] holders claims rfl).2⟩

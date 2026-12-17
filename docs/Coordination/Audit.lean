@@ -25,8 +25,8 @@ open Coordination
 #assert_std_axioms Clearing.Blocking.sparse
 #assert_std_axioms Mandates.Book.issue_from_tape
 #assert_std_axioms Mandates.Price.pair
-#assert_std_axioms Reserve.funded_continuations
-#assert_std_axioms Reserve.release_observation
+#assert_std_axioms Reserve.release_and_serve
+#assert_std_axioms Reserve.maximal Reserve.funded_continuations
 #assert_std_axioms Denominations.sharp
 #assert_std_axioms Denominations.Counts.exact_privacy
 #assert_std_axioms JointPrivacy.compose

@@ -636,7 +636,7 @@ end Counts
 
 /-- The noon fixture has two disposable slots behind the payer's change.
 The route list maps descending denominations to zero-based recipient IDs. -/
-theorem noon :
+example :
     descending (coins 1 2 3) = [2,1] ∧
     ((List.range 4).map fun q => route [2,1] [3-q,q]) =
       [some [0,0],some [0,1],some [1,0],some [1,1]] ∧
@@ -645,7 +645,7 @@ theorem noon :
   rw [← check_iff,← check_iff,check,check,show coins 1 2 3 = [2,1] by decide,sorted]
   decide
 
-theorem three_payees :
+example :
     (List.range 7).map (capacity 2) = [0,1,2,4,7,11,17] ∧
     universal 2 [2,1,1] := by
   have sorted : descending [2,1,1] = [2,1,1] := List.mergeSort_of_pairwise (by decide)
