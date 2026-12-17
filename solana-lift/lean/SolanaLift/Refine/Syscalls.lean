@@ -17,18 +17,24 @@ What the two sides agree on, key by key: the units charged (`consumeCu` and
 (trjitt's regions are windows of `Svm`'s buffers, `MemRel`), the bytes read
 and written, and register 0. The context `Svm.InvokeCtx` is left as it was.
 
-Two facts of the program are hypotheses, and both come from `ProgRel` and
-the program's version:
+Two facts limit where the two agree:
 
 * `p.vasAdjust = false` (`ProgRel.vas`): a write never grows an account
   region, so `Svm.Memory.growForWrite` changes nothing.
-* `p.stackGaps = false`: trjitt's handler translates a stack slice by plain
-  offset (`MemRegion.offsetOf`), while its loads and stores and `Svm`'s
-  `Memory.translate` squeeze the 4 KiB gaps out of a gapped stack
-  (`offsetOfGapped`). The two agree on the first stack frame only. A gapped
-  stack is the sBPF v0 layout, so the v0 case waits on trjitt's slice
-  helpers (`resolveReadSlice`, `blitGuestSliceFrom`, `fillGuestSlice`)
-  taking the gapped translation.
+* The stack layout (`StackLow`, `gate`). trjitt's handler translates a stack
+  slice by plain offset (`MemRegion.offsetOf`), while its own loads and
+  stores and `Svm`'s `Memory.translate` squeeze the 4 KiB gaps out of a
+  gapped (sBPF v0) stack (`offsetOfGapped`). The two agree when the stack has
+  no gaps or the slice lies in the first frame; the per-key relations hold on
+  `StackLow` states (no gaps, or a stack of one frame), and `gate` turns them
+  into relations on every state. `runFuel_transfer` moves a run from the
+  ungated handler to the gated one when the stack is one frame long; a
+  gapped program with internal calls needs trjitt's slice helpers
+  (`resolveReadSlice`, `blitGuestSliceFrom`, `fillGuestSlice`) to take the
+  gapped translation.
+
+The run corollary is `run_keyRel`; `keepGrowth` is how it carries the
+account-growth total, which `StateRel` does not relate, through the run.
 -/
 
 namespace SolanaLift.Refine
@@ -51,6 +57,73 @@ theorem sysOk_restrict {keys : List UInt32} {sys : SyscallHandler}
   refine ⟨fun t hc' hcost hpre => ?_, fun t hc' hcost hpre => ?_⟩
   · simpa [restrict, hc] using h.memcpy t hc' hcost hpre
   · simpa [restrict, hl] using h.log t hc' hcost hpre
+
+/-- `sys`, except that with stack gaps (`g`) a call from a state whose stack
+    is longer than one 4 KiB frame stops the program with `syscallAbort`.
+    trjitt's slice helpers translate a stack address by plain offset, and on a
+    gapped stack that is the runtime's translation in the first frame only. -/
+def gate (g : Bool) (sys : SyscallHandler) : SyscallHandler := fun key t =>
+  if g = false ∨ t.mem.stack.data.size ≤ 4096 then sys key t else .halt .syscallAbort t
+
+theorem gate_false (sys : SyscallHandler) : gate false sys = sys := by
+  funext key t
+  simp [gate]
+
+/-! ## Handlers that agree on a stack shape -/
+
+/-- `stepInsn` asks its handler only about states with the memory it starts from. -/
+theorem stepInsn_congr_sys {prog : VerifiedProgram} {sys sys' : SyscallHandler} {j : VmState}
+    (h : ∀ key t, t.mem = j.mem → sys key t = sys' key t) :
+    stepInsn prog sys j = stepInsn prog sys' j := by
+  unfold stepInsn
+  split
+  · rfl
+  split
+  · rfl
+  split
+  · rfl
+  rename_i insn _
+  cases insn <;> try rfl
+  simp only
+  rw [h _ { j with pc := _, cu := j.cu - 1 } rfl]
+
+/-- A step keeps the stack's length when the handler does. -/
+theorem stepInsn_stack {prog : VerifiedProgram} {sys : SyscallHandler} {j j' : VmState}
+    (hsys : ∀ key t t', sys key t = .cont t' → t'.mem.stack.data.size = t.mem.stack.data.size)
+    (h : stepInsn prog sys j = .cont j') : j'.mem.stack.data.size = j.mem.stack.data.size := by
+  unfold stepInsn at h
+  split at h
+  · cases h
+  split at h
+  · cases h
+  split at h
+  · cases h
+  rename_i insn _
+  cases insn <;> simp only at h <;> (repeat' split at h) <;> first
+    | (cases h; done)
+    | (cases h; rfl)
+    | (cases h; exact (extMemLayoutEq_guestMem_storeWithCfg (by assumption)).1.2.1.symm)
+    | (cases h; rename_i heq; have e := hsys _ _ _ heq; exact e)
+
+/-- **Runs under handlers that agree on a stack length.** If `sys` keeps the
+    stack's length, and `sys'` does what `sys` does on states whose stack has
+    length `N`, a run under `sys` from such a state is a run under `sys'`. -/
+theorem runFuel_transfer {prog : VerifiedProgram} {sys sys' : SyscallHandler} {N : Nat}
+    (hsys : ∀ key t t', sys key t = .cont t' → t'.mem.stack.data.size = t.mem.stack.data.size)
+    (hag : ∀ key t, t.mem.stack.data.size = N → sys' key t = sys key t) :
+    ∀ (fuel : Nat) (j : VmState) (c : ExitCode) (out : VmState), j.mem.stack.data.size = N →
+      runFuel prog sys fuel j = .halt c out → runFuel prog sys' fuel j = .halt c out := by
+  intro fuel
+  induction fuel with
+  | zero => intro j c out _ h; exact h
+  | succ n ih =>
+    intro j c out hj h
+    simp only [runFuel] at h ⊢
+    rw [stepInsn_congr_sys (sys := sys') (sys' := sys) (fun key t ht => hag key t (by rw [ht]; exact hj))]
+    revert h
+    cases hs : stepInsn prog sys j with
+    | halt c' t => exact id
+    | cont t => exact ih t c out ((stepInsn_stack hsys hs).trans hj)
 
 /-! ## Running a syscall body of `Svm` -/
 
@@ -279,9 +352,22 @@ theorem toNat_pos {len : UInt64} (hz : len ≠ 0) : 0 < len.toNat := by
   · exact absurd (UInt64.toNat_inj.mp (by simpa using h)) hz
   · exact h
 
+/-- A stack slice that ends inside the first 4 KiB frame is at the same
+    offset whether or not the stack has gaps. -/
+theorem translate_stack_low {vaddr : UInt64} {n o : Nat} (wr : Bool) (hn : 0 < n)
+    (hg : cfg.stackGaps = false ∨ o + n ≤ 4096) (hreg : (vaddr >>> 32).toNat = 2)
+    (hoff : (vaddr &&& 0xffffffff).toNat = o) (hfit : o + n ≤ s.stack.size) :
+    s.translate cfg vaddr n wr = some ⟨.stack, o⟩ := by
+  cases hgs : cfg.stackGaps
+  · exact translate_stack cfg s wr hgs hreg hoff hfit
+  · have h4 : o + n ≤ 4096 := hg.resolve_left (by simp [hgs])
+    have := translate_stack_gapped cfg s wr (n := n) hgs hreg hoff (by omega) (by omega)
+    rwa [show o / 4096 / 2 * 4096 + o % 4096 = o by omega] at this
+
 /-- **Reads.** A slice trjitt's handler reads is a slice `Svm` translates for
     reading, holding the same bytes. -/
-theorem read_slice (hm : MemRel cfg j s) (hg : cfg.stackGaps = false) {vaddr len : UInt64}
+theorem read_slice (hm : MemRel cfg j s) (hg : cfg.stackGaps = false ∨ j.stack.data.size ≤ 4096)
+    {vaddr len : UInt64}
     {buf : ByteArray} {off : Nat} (hz : len ≠ 0) (h : resolveReadSlice j vaddr len = some (buf, off)) :
     ∃ l : Svm.Loc, s.translate cfg vaddr len.toNat false = some l ∧ l.region ≠ .unmapped ∧
       l.off + len.toNat ≤ (s.bytes l.region).size ∧ len.toNat ≤ 2 ^ 32 ∧
@@ -294,7 +380,7 @@ theorem read_slice (hm : MemRel cfg j s) (hg : cfg.stackGaps = false) {vaddr len
     cases h
     obtain ⟨hreg, hoff, hfit⟩ := window_addr hm.stack (R := 2) rfl (by decide) ho hlen
     have hfit' := Decompile.Contract.offsetOf_fit ho
-    refine ⟨_, translate_stack cfg s false hg hreg hoff hfit, nofun, hfit,
+    refine ⟨_, translate_stack_low false hlen (hg.imp_right fun h => by omega) hreg hoff hfit, nofun, hfit,
       by have := hm.stack.small; omega, fun i hi => ?_⟩
     show s.stack.get! (0 + off + i) = _
     rw [hm.stack.bytes (off + i) (by omega), Nat.zero_add, Nat.zero_add]
@@ -336,7 +422,8 @@ theorem read_slice (hm : MemRel cfg j s) (hg : cfg.stackGaps = false) {vaddr len
     for writing, at the same offset of a buffer whose bytes trjitt's region
     shows; two rewrites of the two buffers that agree on trjitt's bytes keep
     the memories related. -/
-theorem write_slice (hm : MemRel cfg j s) (hg : cfg.stackGaps = false) {vaddr len : UInt64}
+theorem write_slice (hm : MemRel cfg j s) (hg : cfg.stackGaps = false ∨ j.stack.data.size ≤ 4096)
+    {vaddr len : UInt64}
     (hz : len ≠ 0) {rid : MemRegionId} {off : Nat}
     (hl : Decompile.Contract.locate j vaddr len = some (rid, off))
     (hw : Decompile.Contract.writable j rid = true) :
@@ -354,7 +441,8 @@ theorem write_slice (hm : MemRel cfg j s) (hg : cfg.stackGaps = false) {vaddr le
   | stack =>
     obtain ⟨hreg, hoff, hfit⟩ := window_addr hm.stack (R := 2) rfl (by decide) ho hlen
     rw [Nat.zero_add] at hoff
-    refine ⟨_, translate_stack cfg s true hg hreg hoff (by omega), nofun, rfl, hfit',
+    refine ⟨_, translate_stack_low true hlen (hg.imp_right fun h => by simp only [getRegion] at hfit'; omega)
+      hreg hoff (by omega), nofun, rfl, hfit',
       by have := hm.stack.fits; simp only [getRegion, Svm.Memory.bytes]; omega,
       by have := hm.stack.small; simp only [Svm.Memory.bytes]; omega,
       fun i hi => by
@@ -448,19 +536,39 @@ theorem handler_exit {f : Svm.FeatureSet} {memCfg : Svm.MemCfg} {invoke : Svm.In
 
 /-! ## One key -/
 
-/-- One key of the two handlers. Whenever trjitt's handler continues from a
-    related state, `Svm`'s completes from it, its context moves as `E` allows,
-    the states are related once `Svm` has clamped the meter, and the
-    account-growth total is kept; trjitt's handler never ends the program
-    successfully. -/
-def KeyRel (p : Svm.Program) (E : Svm.InvokeCtx → Svm.InvokeCtx → Prop) (key : UInt32)
-    (sysJ : SyscallHandler) (h : Svm.SyscallHandler Svm.InvokeCtx) : Prop :=
-  ∀ (j : VmState) (s : Svm.VmState) (env : Svm.InvokeCtx), StateRel p j s →
+/-- One key of the two handlers, on trjitt states satisfying `P`. Whenever
+    trjitt's handler continues from a related state, `Svm`'s completes from
+    it, its context moves as `E` allows, the states are related once `Svm`
+    has clamped the meter, and the account-growth total is kept; trjitt's
+    handler never ends the program successfully. -/
+def KeyRelOn (P : VmState → Prop) (p : Svm.Program) (E : Svm.InvokeCtx → Svm.InvokeCtx → Prop)
+    (key : UInt32) (sysJ : SyscallHandler) (h : Svm.SyscallHandler Svm.InvokeCtx) : Prop :=
+  ∀ (j : VmState) (s : Svm.VmState) (env : Svm.InvokeCtx), StateRel p j s → P j →
     match sysJ key j with
     | .cont j' => ∃ s' env', h key s env = .exit s' env' ∧ E env env' ∧
         StateRel p j' { s' with cu := min s'.cu s.cu } ∧ s'.mem.resizeDelta = s.mem.resizeDelta
     | .halt .ok _ => False
     | .halt _ _ => True
+
+/-- `KeyRelOn` on every state. -/
+abbrev KeyRel (p : Svm.Program) (E : Svm.InvokeCtx → Svm.InvokeCtx → Prop) (key : UInt32)
+    (sysJ : SyscallHandler) (h : Svm.SyscallHandler Svm.InvokeCtx) : Prop :=
+  KeyRelOn (fun _ => True) p E key sysJ h
+
+/-- The states on which trjitt's slice helpers translate the stack as the
+    runtime does: no gaps, or a stack of at most one frame. -/
+def StackLow (p : Svm.Program) (j : VmState) : Prop :=
+  p.stackGaps = false ∨ j.mem.stack.data.size ≤ 4096
+
+/-- The gate makes a key's relation on `StackLow` states a relation on all. -/
+theorem keyRel_gate {p : Svm.Program} {E : Svm.InvokeCtx → Svm.InvokeCtx → Prop} {key : UInt32}
+    {sysJ : SyscallHandler} {h : Svm.SyscallHandler Svm.InvokeCtx}
+    (hk : KeyRelOn (StackLow p) p E key sysJ h) : KeyRel p E key (gate p.stackGaps sysJ) h := by
+  intro j s env hs _
+  unfold gate
+  by_cases hl : p.stackGaps = false ∨ j.mem.stack.data.size ≤ 4096
+  · rw [ite_eq_left hl]; exact hk j s env hs hl
+  · rw [ite_eq_right hl]; trivial
 
 theorem StateRel.cu_toInt {p : Svm.Program} {j : VmState} {s : Svm.VmState} (h : StateRel p j s) :
     j.cu.toInt = s.cu := by
@@ -513,7 +621,7 @@ theorem StateRel.arg {p : Svm.Program} {j : VmState} {s : Svm.VmState} (h : Stat
 /-- trjitt's default handler continues on no key. -/
 theorem keyRel_default (p : Svm.Program) (E : Svm.InvokeCtx → Svm.InvokeCtx → Prop) (key : UInt32)
     (h : Svm.SyscallHandler Svm.InvokeCtx) : KeyRel p E key defaultSyscallHandler h :=
-  fun _ _ _ _ => trivial
+  fun _ _ _ _ _ => trivial
 
 /-- `h`, except that a call which changes the account-growth total faults. -/
 def keepGrowth {σ : Type} (h : Svm.SyscallHandler σ) : Svm.SyscallHandler σ := fun key s env =>
@@ -525,8 +633,8 @@ def keepGrowth {σ : Type} (h : Svm.SyscallHandler σ) : Svm.SyscallHandler σ :
 theorem keyRel_keep {p : Svm.Program} {E : Svm.InvokeCtx → Svm.InvokeCtx → Prop} {key : UInt32}
     {sysJ : SyscallHandler} {h : Svm.SyscallHandler Svm.InvokeCtx} (hk : KeyRel p E key sysJ h) :
     KeyRel p E key sysJ (keepGrowth h) := by
-  intro j s env hs
-  have := hk j s env hs
+  intro j s env hs _
+  have := hk j s env hs trivial
   revert this
   cases sysJ key j with
   | cont j' =>
@@ -535,25 +643,29 @@ theorem keyRel_keep {p : Svm.Program} {E : Svm.InvokeCtx → Svm.InvokeCtx → P
     simp only [keepGrowth, hx, hres, ↓reduceIte]
   | halt c t => cases c <;> exact id
 
-/-- **The restricted handler meets `HandlerRel`** when each of its keys meets
-    `KeyRel` and the context moves only within `I`. -/
-theorem handlerRel_restrict {p : Svm.Program} {E : Svm.InvokeCtx → Svm.InvokeCtx → Prop}
-    {I : Svm.InvokeCtx → Prop} {keys : List UInt32} {sysJ : SyscallHandler}
-    {h : Svm.SyscallHandler Svm.InvokeCtx} (hk : ∀ key ∈ keys, KeyRel p E key sysJ h)
-    (hE : ∀ a b, I a → E a b → I b) : HandlerRel p I (restrict keys sysJ) h := by
-  intro key j s env hs hI
+/-- A restriction to keys that each meet `KeyRel` meets it on every key. -/
+theorem keyRel_restrict {p : Svm.Program} {E : Svm.InvokeCtx → Svm.InvokeCtx → Prop}
+    {keys : List UInt32} {sysJ : SyscallHandler} {h : Svm.SyscallHandler Svm.InvokeCtx}
+    (hk : ∀ key ∈ keys, KeyRel p E key sysJ h) (key : UInt32) :
+    KeyRel p E key (restrict keys sysJ) h := by
+  intro j s env hs _
   unfold restrict
   by_cases hkey : key ∈ keys
-  · rw [ite_eq_left hkey]
-    have := hk key hkey j s env hs
-    revert this
-    cases sysJ key j with
-    | cont j' =>
-      rintro ⟨s', env', hx, hE', hrel, -⟩
-      exact ⟨s', env', hx, hE _ _ hI hE', hrel⟩
-    | halt c t => cases c <;> exact id
-  · rw [ite_eq_right hkey]
-    trivial
+  · rw [ite_eq_left hkey]; exact hk key hkey j s env hs trivial
+  · rw [ite_eq_right hkey]; trivial
+
+/-- **`HandlerRel` from `KeyRel`**, when the context moves only within `I`. -/
+theorem handlerRel_of_keyRel {p : Svm.Program} {E : Svm.InvokeCtx → Svm.InvokeCtx → Prop}
+    {I : Svm.InvokeCtx → Prop} {sysJ : SyscallHandler} {h : Svm.SyscallHandler Svm.InvokeCtx}
+    (hk : ∀ key, KeyRel p E key sysJ h) (hE : ∀ a b, I a → E a b → I b) : HandlerRel p I sysJ h := by
+  intro key j s env hs hI
+  have := hk key j s env hs trivial
+  revert this
+  cases sysJ key j with
+  | cont j' =>
+    rintro ⟨s', env', hx, hE', hrel, -⟩
+    exact ⟨s', env', hx, hE _ _ hI hE', hrel⟩
+  | halt c t => cases c <;> exact id
 
 theorem exec_syscall_mem {p : Svm.Program} {m m' : Svm.Machine} {i : Svm.Instr} {key : UInt32}
     (h : Svm.exec p m i = .syscall key m') : m'.mem = m.mem := by
@@ -633,9 +745,8 @@ theorem runFuel_keepGrowth {σ : Type} (p : Svm.Program) (hv : p.vasAdjust = fal
           intro hr
           cases hr
 
-/-- **A run of trjitt's machine under a restricted handler is a run of
-    `Svm`'s interpreter under `h`.** Each key of the restriction meets
-    `KeyRel` with context moves `E` inside `I`. The run completes from any
+/-- **A run of trjitt's machine is a run of `Svm`'s interpreter under `h`**
+    when every key meets `KeyRel` with context moves `E` inside `I`. The run completes from any
     related state, ends related, keeps `I`, and leaves the account-growth
     total as it found it.
 
@@ -643,16 +754,16 @@ theorem runFuel_keepGrowth {σ : Type} (p : Svm.Program) (hv : p.vasAdjust = fal
     (`RuntimeCertificate.progRel`), `hk` the per-key lemmas, `hE` and `hI`
     the choice of `I`, `hs` the start state (`start_rel`), `hr` the lifted
     run (`SolanaLift.Path.path_run`). -/
-theorem run_restrict {prog : VerifiedProgram} {p : Svm.Program} (hp : ProgRel prog p)
-    {E : Svm.InvokeCtx → Svm.InvokeCtx → Prop} {I : Svm.InvokeCtx → Prop} {keys : List UInt32}
+theorem run_keyRel {prog : VerifiedProgram} {p : Svm.Program} (hp : ProgRel prog p)
+    {E : Svm.InvokeCtx → Svm.InvokeCtx → Prop} {I : Svm.InvokeCtx → Prop}
     {sysJ : SyscallHandler} {h : Svm.SyscallHandler Svm.InvokeCtx}
-    (hk : ∀ key ∈ keys, KeyRel p E key sysJ h) (hE : ∀ a b, I a → E a b → I b)
+    (hk : ∀ key, KeyRel p E key sysJ h) (hE : ∀ a b, I a → E a b → I b)
     {fuel : Nat} {j out : VmState} {s : Svm.VmState} {c : Svm.InvokeCtx} (hs : StateRel p j s)
-    (hI : I c) (hr : runFuel prog (restrict keys sysJ) fuel j = .halt .ok out) :
+    (hI : I c) (hr : runFuel prog sysJ fuel j = .halt .ok out) :
     ∃ s' c', Svm.run p h s c = .exit s' c' ∧ I c' ∧ StateRel p out s' ∧
       s'.mem.resizeDelta = s.mem.resizeDelta := by
   obtain ⟨s', c', hrun, hI', hrel⟩ := runRefines prog p I _ _ fuel j out s c hp
-    (handlerRel_restrict (fun k hk' => keyRel_keep (hk k hk')) hE) hs hI hr
+    (handlerRel_of_keyRel (fun k => keyRel_keep (hk k)) hE) hs hI hr
   obtain ⟨hrun', hres⟩ := runFuel_keepGrowth p hp.vas h _ s c s' c' hrun
   exact ⟨s', c', hrun', hI', hrel, hres⟩
 
