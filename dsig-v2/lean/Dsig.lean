@@ -327,6 +327,7 @@ import Dsig.Compiler.SlabGadgets
 import Dsig.Compiler.SlabKeccak
 import Dsig.Compiler.SlabDsl
 import Dsig.Compiler.Arx
+import Dsig.Compiler.ArxSkip
 import Dsig.Compiler.ArxReloc
 import Dsig.Curves.Sha256Arx
 import Dsig.Curves.Sha512Arx
