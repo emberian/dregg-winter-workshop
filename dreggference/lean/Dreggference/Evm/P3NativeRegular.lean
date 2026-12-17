@@ -1,6 +1,4 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
-import Dreggference.Evm.Zku1SemVmVerifier
-import Dreggference.Evm.P3Wide
 import Dreggference.Evm.P3WideEqs
 
 /-!
@@ -23,17 +21,17 @@ namespace Dreggference.Evm.P3NativeRegular
 set_option autoImplicit false
 open Dreggference.Evm EvmDsl
 open Dreggference.Evm.P3EqTable (eqs)
+open Dreggference.Evm.P3WideLine (Fx Ln)
 
 private def c := pushNat
-private def ld (a : Nat) := eMload (c a)
-private def put (a : Nat) := mstore (c a)
-private def inc (a d : Nat) := put a (eAdd (ld a) (c d))
-private def plus := eXor
-private def flip (x : EvmStmt) := plus (c 1) x
-private def mul := P3Wide.times
+private def ld (a : Nat) : Fx := .ld a
+private def put (a : Nat) (x : Fx) : Ln := .put a x
+private def plus : Fx → Fx → Fx := .xor
+private def flip (x : Fx) : Fx := plus .one x
+private def mul : Fx → Fx → Fx := .mul
 private def cell (p i : Nat) := p + 32*i
 private def get (p i : Nat) := ld (cell p i)
-private def total (xs : List EvmStmt) := xs.foldl plus (c 0)
+private def total (xs : List Fx) : Fx := Fx.total xs
 
 -- Work area above P3Wide's arithmetic scratch.
 private def u := 0x400
@@ -60,46 +58,21 @@ private def corr := 0x2c00
 private def cols := 0x3400
 private def table := 0x3800
 
-private def readPoints := seqList [
-  P3Wide.init table, set 0 (c 0), set 1 (c u),
-  whileDo (eLt (t 0) (c (46*24))) (seqList [
-    mstore (t 1) (P3Wide.readF table (t 0)), inc (tmp 0) 24, inc (tmp 1) 32]),
-  put g2 (mul (ld gamma) (ld gamma))]
-
--- The multilinear equality weights: P3EqTable.eqs (P3WideEqs), eqs_spec.
-
--- C(s) = sum_z eq(u,z+s mod 64) eq(v,z) over the six bit coordinates.
--- For shift 2s+1 the low bit can carry into the next old position.
-private def shifts :=
-  let first := plus (get u 5) (get v 5)
-  seqList [
-    put scratch (flip first), put (scratch+32) first,
-    seqList ((List.range 5).map fun k =>
-      let i := 4-k
-      let step := 64*2^k
-      let src := if k%2 = 0 then scratch else corr
-      let dst := if k%2 = 0 then corr else scratch
-      seqList [
-        set 0 (c 0), set 1 (c dst),
-        set 2 (mul (get v i) (flip (get u i))),
-        set 3 (plus (get u i) (get v i)),
-        whileDo (eLt (t 0) (c step)) (seqList [
-          set 4 (eMload (eAdd (c src) (t 0))),
-          set 5 (eMload (eAdd (c src) (eAnd (eAdd (t 0) (c 32)) (c (step-1))))),
-          set 6 (mul (t 4) (t 3)),
-          mstore (t 1) (plus (t 4) (t 6)),
-          mstore (eAdd (t 1) (c 32)) (plus (t 6) (mul (t 2) (plus (t 4) (t 5)))),
-          inc (tmp 0) 32, inc (tmp 1) 64])])]
+-- The points, the equality weights (eqs_spec), the shift correlations and the lanes' stencil:
+-- P3WideEqs, shared with P3ExitRegular.
+private def readPoints := P3EqTable.readPoints table 46 u gamma
+private def shifts := P3EqTable.shifts u v scratch corr
+private def lanes := P3EqTable.lanes ul vl cols corr gamma linear sameLane
 
 -- Inner products of port weights on [0,42) and [0,48). The first 32
 -- align directly. In the following 16, split the first ten as 8 + 2.
-private def ports :=
+private def ports : Ln :=
   let x := fun i => get u (16+i)
   let y := fun i => get v (16+i)
   let eqBit := fun i => flip (plus (x i) (y i))
   let zero := fun i => mul (flip (x i)) (flip (y i))
   let one := fun i => mul (x i) (y i)
-  seqList [
+  .seq [
     set 0 (mul (mul (eqBit 0) (eqBit 1)) (eqBit 2)),
     set 1 (mul (t 0) (eqBit 3)),
     set 2 (mul (mul (t 1) (eqBit 4)) (zero 5)),
@@ -115,20 +88,20 @@ private def rc : List Nat :=
 
 -- Iota is sparse: only bits at 2^k-1, k=0,...,6, can be nonzero.
 -- Compute these seven equality entries with shared prefixes and suffixes.
-private def iotas (start : Nat) :=
+private def iotas (start : Nat) : Fx :=
   total ((List.range 7).map fun k =>
     let rows := (List.range 12).filterMap fun i =>
       if rc[start+i]!.testBit (2^k-1) then some (get ut (start+i)) else none
     mul (get bitW k) (total rows))
 
-private def constantPart :=
+private def constantPart : Ln :=
   let x := get u
   let lanes := total ((List.range 25).map (get ul))
-  seqList [
-    put bitW (c 1),
-    seqList ((List.range 6).map fun i => put (cell bitW (i+1)) (mul (get bitW i) (x i))),
-    set 0 (c 1),
-    seqList ([5,4,3,2,1,0].flatMap fun i =>
+  .seq [
+    put bitW .one,
+    .seq ((List.range 6).map fun i => put (cell bitW (i+1)) (mul (get bitW i) (x i))),
+    set 0 .one,
+    .seq ([5,4,3,2,1,0].flatMap fun i =>
       [set 0 (mul (t 0) (flip (x i))), put (cell bitW i) (mul (get bitW i) (t 0))]),
     set 0 (flip (mul (x 21) (x 20))),
     set 1 (mul (mul (x 21) (flip (x 20)))
@@ -144,16 +117,15 @@ private def constantPart :=
 -- Group the round number as six blocks of four. The first three
 -- blocks include only full-round ports. Increment of the low pair
 -- either stays within its block or advances the high three bits.
-private def rounds :=
+private def roundSums : Ln :=
   let a := get u 11
   let b := get v 11
   let d := get u 12
   let e := get v 12
   let eq1 := flip (plus d e)
-  seqList [
-    eqs (cell u 13) ut 3, eqs (cell v 13) vt 3,
-    set 0 (c 0), set 1 (c 0),
-    seqList ((List.range 6).flatMap fun i =>
+  .seq [
+    set 0 .zero, set 1 .zero,
+    .seq ((List.range 6).flatMap fun i =>
       [set 2 (mul (ld (if i < 3 then fullPorts else allPorts)) (get ut i)),
        set 0 (plus (t 0) (mul (t 2) (get vt i))),
        set 1 (plus (t 1) (mul (t 2) (get vt (i+1))))]),
@@ -164,30 +136,16 @@ private def rounds :=
     put sameRound (mul (t 0) (t 3)),
     put nextRound (plus (mul (t 1) (t 5)) (mul (t 0) (t 4)))]
 
--- Pull each term B[dst] back through pi, rho and theta. In chi it
--- contributes to A at dst-1, to B at dst-2 and to C at dst.
-private def lanes :=
-  let lane := fun i => get ul i
-  let witness := fun i => get vl i
-  seqList [
-    seqList ((List.range 5).map fun j =>
-      put (cell cols j) (total ((List.range 5).map fun y => witness (5*y+j)))),
-    put linear (c 0), put sameLane (c 0),
-    seqList (Zku1.piTable.flatMap fun (dst,i,s) =>
-      let prev := fun n => 5*(dst/5) + (dst+5-n)%5
-      [set 0 (plus (lane (prev 1)) (mul (ld gamma)
-        (plus (lane (prev 2)) (mul (ld gamma) (lane dst))))),
-       set 1 (mul (plus (witness i) (get cols ((i+4)%5))) (get corr s)),
-       set 2 (mul (get cols ((i+1)%5)) (get corr ((s+1)%64))),
-       put linear (plus (ld linear) (mul (t 0) (plus (t 1) (t 2)))),
-       put sameLane (plus (ld sameLane) (mul (lane i) (witness i)))])]
+private def rounds := seqList [eqs (cell u 13) ut 3, eqs (cell v 13) vt 3, roundSums.stmt]
+
+private def close : Ln := .seq [
+  set 0 (mul (ld linear) (ld sameRound)),
+  set 1 (mul (ld g2) (mul (ld sameLane) (ld corr))),
+  set 2 (plus (t 0) (mul (ld nextRound) (t 1)))]
 
 private def evaluatePoint := seqList [
     eqs (cell u 6) ul 5, eqs (cell v 6) vl 5,
-    eqs (cell u 11) ut 5, constantPart, ports, rounds, shifts, lanes,
-    set 0 (mul (ld linear) (ld sameRound)),
-    set 1 (mul (ld g2) (mul (ld sameLane) (ld corr))),
-    set 2 (plus (t 0) (mul (ld nextRound) (t 1)))]
+    eqs (cell u 11) ut 5, constantPart.stmt, ports.stmt, rounds, shifts, lanes.stmt, close.stmt]
 
 -- At the folded point the first 46 field elements feed both maps.
 -- Only the ordinary evaluator consumes the remaining 44 projections.
@@ -196,18 +154,18 @@ def joint (ordinary : Nat) : EvmProg := {
   main := seqList [
     require (eAnd (eIsZero eCallvalue) (eEq eCalldataSize (c 2880))) "InvalidPoint()",
     calldataCopy (c u) (c 0) (c (46*32)),
-    put g2 (mul (ld gamma) (ld gamma)),evaluatePoint,
+    (put g2 (mul (ld gamma) (ld gamma))).stmt,evaluatePoint,
     calldataCopy (c table) (c 0) (c 2880),
     c 64,c table,c 2880,c table,c ordinary,eGas,.prim (.coreOp 0xfa),
     require .skip "OrdinaryFailed()",
     require (eEq eReturndataSize (c 64)) "OrdinaryFailed()",
-    returnWords [plus (ld off) (ld table),plus (t 2) (ld (table+32))]] }
+    returnWords [(plus (ld off) (ld table)).stmt,(plus (t 2) (ld (table+32))).stmt]] }
 
 def prog : EvmProg := {
   fns := P3Wide.fns
   main := seqList [
     require (eAnd (eIsZero eCallvalue) (eEq eCalldataSize (c 1456))) "InvalidRegularWiring()",
-    readPoints,evaluatePoint,returnWords [ld off,t 2]]
+    readPoints,evaluatePoint,returnWords [(ld off).stmt,(t 2).stmt]]
 }
 
 theorem prog_refines (code : ByteArray) (hc : prog.compile = .ok code)
