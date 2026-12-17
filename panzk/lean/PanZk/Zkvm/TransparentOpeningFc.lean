@@ -191,4 +191,89 @@ theorem fcS_step (tws : Subspaces) (tf V C : Nat) (f0 : Nat → E) (k β c : Nat
 
 #assert_std_axioms rev_lt rev_add_pow fcS_step
 
+/-! ## Bit reversal -/
+
+theorem testBit_rev : ∀ k c i, (rev k c).testBit i = (decide (i < k) && c.testBit (k - 1 - i))
+  | 0, c, i => by simp [rev]
+  | k + 1, c, i => by
+    have hb : c / 2 ^ k % 2 < 2 := Nat.mod_lt _ (by decide)
+    rw [rev]
+    cases i with
+    | zero =>
+      rw [Nat.testBit_zero, Nat.testBit_eq_decide_div_mod_eq]
+      simp only [show 0 < k + 1 by omega, decide_true, Bool.true_and, Nat.add_sub_cancel, Nat.sub_zero]
+      congr 1
+      apply propext
+      omega
+    | succ i =>
+      rw [Nat.testBit_succ, show (2 * rev k c + c / 2 ^ k % 2) / 2 = rev k c by omega, testBit_rev k c i]
+      simp only [show k + 1 - 1 - (i + 1) = k - 1 - i by omega]
+      congr 1
+
+theorem testBit_bitRevGo (x bits j : Nat) : ∀ (l : List Nat) (a : Nat),
+    (l.foldl (fun acc i => if x.testBit i then acc ||| 2 ^ (bits - 1 - i) else acc) a).testBit j =
+      (a.testBit j || l.any fun i => x.testBit i && decide (bits - 1 - i = j))
+  | [], a => by simp
+  | i :: l, a => by
+    rw [List.foldl_cons, testBit_bitRevGo x bits j l, List.any_cons]
+    split
+    · rename_i h
+      rw [Nat.testBit_or, Nat.testBit_two_pow, h]
+      cases a.testBit j <;> simp
+    · rename_i h
+      simp [h]
+
+/-- The model's `bitRev` is `rev`. -/
+theorem bitRev_eq_rev (x bits : Nat) : bitRev x bits = rev bits x := by
+  apply Nat.eq_of_testBit_eq
+  intro j
+  rw [testBit_rev, bitRev, testBit_bitRevGo]
+  simp only [Nat.zero_testBit, Bool.false_or]
+  apply Bool.eq_iff_iff.mpr
+  simp only [List.any_eq_true, List.mem_range, Bool.and_eq_true, decide_eq_true_eq]
+  constructor
+  · rintro ⟨i, hi, hx, rfl⟩
+    exact ⟨by omega, by rwa [show bits - 1 - (bits - 1 - i) = i by omega]⟩
+  · rintro ⟨hj, hx⟩
+    exact ⟨bits - 1 - j, by omega, hx, by omega⟩
+
+/-- `rev` of `c` on `A + n` bits: `c`'s low `A` bits reversed above its next `n` reversed. -/
+theorem rev_add (c A : Nat) : ∀ n, rev (A + n) c = rev A c * 2 ^ n + rev n (c / 2 ^ A)
+  | 0 => by simp [rev]
+  | n + 1 => by
+    rw [← Nat.add_assoc, rev, rev_add c A n, rev, Nat.pow_add, ← Nat.div_div_eq_div_mul, Nat.pow_succ]
+    grind
+
+theorem rev_mod (c : Nat) : ∀ k, rev k (c % 2 ^ k) = rev k c := by
+  intro k
+  apply Nat.eq_of_testBit_eq
+  intro i
+  rw [testBit_rev, testBit_rev, Nat.testBit_mod_two_pow]
+  cases h : decide (i < k) <;> simp_all <;> omega
+
+theorem rev_rev (k x : Nat) (hx : x < 2 ^ k) : rev k (rev k x) = x := by
+  apply Nat.eq_of_testBit_eq
+  intro i
+  rw [testBit_rev, testBit_rev]
+  by_cases hi : i < k
+  · simp [hi, show k - 1 - (k - 1 - i) = i by omega, show k - 1 - i < k by omega]
+  · simp only [hi, decide_false, Bool.false_and]
+    exact (Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hx (Nat.pow_le_pow_right (by decide) (by omega)))).symm
+
+/-- The program's reversed index of the low `n` bits, placed below bit `L`. -/
+theorem jcFold_eq (l L : Nat) : ∀ n, n ≤ L →
+    (List.range n).foldl (fun acc k => if (l >>> k) % 2 = 1 then acc + 2 ^ (L - 1 - k) else acc) 0 =
+      rev n l * 2 ^ (L - n)
+  | 0, _ => by simp [rev]
+  | n + 1, hn => by
+    rw [List.range_succ, List.foldl_append, jcFold_eq l L n (by omega), List.foldl_cons, List.foldl_nil, rev,
+      Nat.shiftRight_eq_div_pow]
+    have e : 2 ^ (L - n) = 2 * 2 ^ (L - (n + 1)) := by
+      rw [← Nat.pow_succ']; congr 1; omega
+    have hb : l / 2 ^ n % 2 < 2 := Nat.mod_lt _ (by decide)
+    rw [e, show L - 1 - n = L - (n + 1) by omega]
+    split <;> grind
+
+#assert_std_axioms testBit_rev testBit_bitRevGo bitRev_eq_rev rev_add rev_mod rev_rev jcFold_eq
+
 end PanZk.Zkvm.TransparentOpeningFc
