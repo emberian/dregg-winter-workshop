@@ -211,6 +211,7 @@ fn open(dir: &Path, read_only: bool, reserve_only: bool) -> Result<Reopened> {
         &acceptance,
         order.recovered,
         order.mandate_pin,
+        order.funded_pin,
         if body == b"APPROVED" {
             Some(inner.try_into()?)
         } else {
@@ -330,6 +331,20 @@ mod tests {
         );
         Ok(())
     }
+}
+
+/// Reopen only an approved, still-live reservation. The normal recovery
+/// path authenticates the buyer record and opens the ordered market under
+/// its writer lock before restoring a missing acknowledgement. Never call
+/// the auction, reserve another seat or issue a service tick here.
+pub(super) fn recover_reserve(dir: &Path) -> Result<()> {
+    let _lock = close::lock(dir)?;
+    let buyer = open(dir, false, true)?;
+    if !matches!(buyer.progress, Progress::Approved(_)) {
+        return Err("order already active, use resume-buy".into());
+    }
+    println!("{}", bs58::encode(read(&dir.join("funded.pin"), 32)?).into_string());
+    Ok(())
 }
 
 /// An inspection can read a funded reservation before the first inference,

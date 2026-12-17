@@ -2,8 +2,9 @@
 # Direct iroh over loopback. No public relay, shared operator journal, or live chain.
 set -euo pipefail
 umask 077
-if [[ $# -lt 3 || $# -gt 4 || ( $1 != admission && $1 != paid && $1 != payout && $1 != compact ) ]]; then
-    echo 'usage: check-market-node admission|paid|payout|compact MODEL NEW_RUN_DIR [ROW_CACHE]' >&2
+if [[ $# -lt 3 || $# -gt 4 || ( $1 != admission && $1 != paid && $1 != payout && $1 != compact && $1 != retain &&
+    $1 != reserve-prepared && $1 != reserve-selected && $1 != reserve-committed ) ]]; then
+    echo 'usage: check-market-node admission|paid|payout|compact|retain|reserve-{prepared,selected,committed} MODEL NEW_RUN_DIR [ROW_CACHE]' >&2
     exit 2
 fi
 mode=$1
@@ -22,6 +23,7 @@ export RAYON_NUM_THREADS=2 DSIG_THREADS=2
 unset DREGG_FUNDING_PEER DREGG_LISTEN DREGG_ADVERTISE DREGG_LOCAL_BUYER DREGG_LOCAL_WORKER
 unset DREGG_DROP_FIRST_RESPONSE DREGG_STOP_AFTER_RESPONSE DREGG_DROP_FIRST_PAYMENT
 unset DREGG_OPERATOR_DIR DREGG_OPERATOR_PAYMENT DREGG_CUT_BUYER_ADMISSION
+unset DREGG_TEST_FUNDING_CUT
 export DREGG_MARKET_ROOT="$root/host/ledger" DREGG_BUYER_HEAD="$root/keys/head"
 observer=
 operator=
@@ -60,6 +62,73 @@ ready "$root/operator/state/provider" "$operator"
 cp "$root/operator/state/provider" "$root/host/directory"
 if [[ $# == 4 ]]; then cp "$4" "$root/operator/state/rows"; fi
 cd "$root/host"
+if [[ $mode == reserve-* ]]; then
+    # Only the test build has these process exits. Use the ordinary commands
+    # for recovery. The controller must not supply a winning pin.
+    phase=${mode#reserve-}
+    rc=0
+    DREGG_TEST_FUNDING_CUT="$phase" "$node" prepare-buy "$model" order 760,314 1 3 9 30 directory >prepared 2>buyer.log || rc=$?
+    if [[ $rc != 77 ]]; then
+        echo "Expected test-funding-interruption at $phase, exit status $rc" >&2
+        exit 1
+    fi
+    test -s order/reserve.bin
+    test -s order/funded.bin
+    test -s ledger/market-funding-intent
+    test ! -e order/funded.pin
+    stop
+    operator= observer=
+    cp ledger/market-head before.head
+    if [[ $phase == prepared ]]; then
+        if "$node" recover-reserve order >premature 2>premature.log; then exit 1; fi
+        grep -Fq 'missing original buyer decision' premature.log
+        test ! -e order/funded.pin
+        cmp before.head ledger/market-head
+        echo "Unselected preparation left the original head and issued no acknowledgement."
+        exit 0
+    fi
+    snapshots=(ledger/market-ledger-*)
+    test "${#snapshots[@]}" = 1
+    # Neither the order alone nor an incomplete local intent can stand
+    # in for a complete selected recovery record.
+    mv ledger/market-funding-intent saved.intent
+    head -c 160 saved.intent >ledger/market-funding-intent
+    if "$node" recover-reserve order >torn 2>torn.log; then exit 1; fi
+    grep -Fq 'invalid funding recovery record' torn.log
+    test ! -e order/funded.pin
+    cmp before.head ledger/market-head
+    mv saved.intent ledger/market-funding-intent
+    mv "${snapshots[0]}" saved.body
+    if "$node" recover-reserve order >missing 2>missing.log; then exit 1; fi
+    test ! -e order/funded.pin
+    test -s ledger/market-funding-intent
+    cmp before.head ledger/market-head
+    mv saved.body "${snapshots[0]}"
+    "$node" recover-reserve order >receipt
+    cp ledger/market-head accepted.head
+    test ! -e ledger/market-funding-intent
+    cmp order/market.pin order/funded.pin
+    if [[ $phase == selected ]]; then
+        test "$(wc -c < before.head)" -eq 32
+    else
+        cmp before.head accepted.head
+    fi
+    test "$(wc -c < accepted.head)" -eq 64
+    "$node" recover-reserve order >retry
+    cmp receipt retry
+    "$node" check-reserve order >reserve.json
+    jq -e '.recovered == 140 and .reserved == 9 and .change == 131' reserve.json >/dev/null
+    cmp accepted.head ledger/market-head
+    pin=$(cat receipt)
+    "$node" timeout order 3 3 500 "$pin" >refund
+    "$node" balance order 3 3 0 "$pin" <refund >first.bill
+    "$node" recover-balance order 3 3 0 "$pin" >first.cold
+    cmp first.bill first.cold
+    if "$node" recover-reserve order >closed 2>closed.log; then exit 1; fi
+    echo "Recovered $phase funding once. Cold refund matched and closed order could not be reactivated."
+    cat first.bill
+    exit 0
+fi
 if [[ $mode == admission ]]; then
     # More expensive operator appears first. Give it no ledger access.
     mkdir "$root/other"
@@ -160,37 +229,53 @@ if [[ $mode == admission ]]; then
     cmp latest.head ledger/market-head
     exit 0
 fi
-if DREGG_CUT_BUYER_ADMISSION=1 "$node" buy "$model" order 760,314 1 3 6 12 directory >admission.out 2>buyer.log; then exit 1; else test "$?" = 76; fi
-pin=$(awk '/Retain ledger pin/{print $NF}' buyer.log)
+if [[ $mode == retain ]]; then
+    rc=0
+    DREGG_TEST_FUNDING_CUT=selected "$node" prepare-buy "$model" order 760,314 1 3 6 12 directory >admission.out 2>buyer.log || rc=$?
+    test "$rc" = 77
+    test ! -e order/funded.pin
+    pin=$("$node" recover-reserve order)
+    "$node" check-reserve order >reserve.json
+else
+    if DREGG_CUT_BUYER_ADMISSION=1 "$node" buy "$model" order 760,314 1 3 6 12 directory >admission.out 2>buyer.log; then exit 1; else test "$?" = 76; fi
+    pin=$(awk '/Retain ledger pin/{print $NF}' buyer.log)
+fi
 leaf=$(awk '/^Channel leaf /{print $NF}' buyer.log)
 test -n "$pin" && test -n "$leaf"
 cp order/funded.bin before-restart
 if "$node" recover-result "$model" order >incomplete.json 2>incomplete.log; then exit 1; fi
 test ! -s incomplete.json
-grep -Fq "purchase has no completely acknowledged result" incomplete.log
+if [[ $mode == retain ]]; then
+    grep -Fq 'no completed controller record' incomplete.log
+else
+    grep -Fq "purchase has no completely acknowledged result" incomplete.log
+fi
 "$node" resume-buy "$model" order >result.json 2>resume.log
 wait "$operator"
 operator=
 cmp before-restart order/funded.bin
 test -s order/result.json
 test ! -e order/worker
-if [[ $mode == payout || $mode == compact ]]; then
+if [[ $mode == payout || $mode == compact || $mode == retain ]]; then
     payout=payout
     if [[ $mode == compact ]]; then payout=compact-payout; fi
+    if [[ $mode == retain ]]; then payout=compact-retain; fi
+    host_cmd=${payout}-host
+    if [[ $mode == retain ]]; then host_cmd=retain-host; fi
     # The host keeps only its ordered ledger and funding grants. The
     # independent wallet gets a pinned descriptor and the actual paid job.
     kill "$observer"
     wait "$observer" 2>/dev/null || true
     observer=
     mv order "$root/keys/offline-order"
-    "$node" "${payout}-host" 127.0.0.1:0 payout-state >payout.log 2>&1 &
+    "$node" "$host_cmd" 127.0.0.1:0 payout-state >payout.log 2>&1 &
     other=$!
     ready payout-state/provider "$other"
     cp payout-state/provider "$root/operator/payout-peer"
     (
         unset DREGG_MARKET_ROOT DREGG_BUYER_HEAD
         cd "$root/operator"
-        if [[ $mode == compact ]]; then
+        if [[ $mode == compact || $mode == retain ]]; then
             unset EARNED_EXIT
             if "$node" payout state "$leaf" 1 payout-peer >full.out 2>full.log; then exit 1; fi
             test ! -s full.out
@@ -199,6 +284,15 @@ if [[ $mode == payout || $mode == compact ]]; then
         fi
         "$node" "$payout" state "$leaf" 1 payout-peer >terminal
         "$node" "$payout" state "$leaf" 1 payout-peer >retry
+        if [[ $mode == retain ]]; then
+            test -s "state/jobs/$leaf/retained-note.bin"
+            "$node" compact-redeem state "$leaf" 1 payout-peer >redemption
+            "$node" compact-redeem state "$leaf" 1 payout-peer >redemption.retry
+            cmp redemption redemption.retry
+            if cmp -s terminal redemption; then exit 1; fi
+            "$node" compact-retain state "$leaf" 1 payout-peer >after
+            cmp terminal after
+        fi
         if [[ $mode == compact ]]; then
             attempts=(state/jobs/"$leaf"/compact-*/)
             test -f "${attempts[0]}claim.bin"
@@ -212,8 +306,10 @@ if [[ $mode == payout || $mode == compact ]]; then
     test ! -e order
     mv "$root/keys/offline-order" order
     test ! -e order/exit
-    "$node" recover-balance order 3 3 1 "$pin" >paid.cold
-    "$node" balance order 3 3 1 "$pin" <"$root/operator/terminal" >paid.bill
+    balance=balance
+    if [[ $mode == retain ]]; then balance=retained-balance; fi
+    "$node" "recover-$balance" order 3 3 1 "$pin" >paid.cold
+    "$node" "$balance" order 3 3 1 "$pin" <"$root/operator/terminal" >paid.bill
     cmp paid.bill paid.cold
     cat paid.bill
 else
@@ -235,12 +331,12 @@ fi
 "$node" recover-result "$model" order >recovered.json
 # Compare the actual answer against controller recovery and the accepted
 # withdrawal. A zero exit code from each command alone proves neither.
-jq -e -s '
+jq -e -s --arg mode "$mode" '
     length == 4 and .[0] == .[1] and .[0].buyer_resumed == true and
     .[0].reconnects >= 1 and (.[0].tokens | length) == 1 and
     .[2].source == "retained_controller" and .[2].verified_steps == 1 and
     .[2].tokens == .[0].tokens and
-    .[3].settlement == "local_worker_withdrawn" and
+    .[3].settlement == (if $mode == "retain" then "local_worker_retained" else "local_worker_withdrawn" end) and
     .[3].accounting.workers[0].paid == 3 and .[3].accounting.buyer.refunded == 6
 ' result.json order/result.json recovered.json paid.bill >/dev/null
 echo "Recovered after buyer restart and lost payment acknowledgment. Private answer in $root/host/recovered.json"

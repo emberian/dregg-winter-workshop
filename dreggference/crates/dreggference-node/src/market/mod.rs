@@ -230,6 +230,13 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
         return operator_claim::export(&args);
     }
     escrow::configure_buyer_from_env()?;
+    if args[0] == "--recover-reserve" {
+        let [_, dir] = args.as_slice() else {
+            return Err("expected recover-reserve ORDER".into());
+        };
+        require_market()?;
+        return recovery::recover_reserve(std::path::Path::new(dir));
+    }
     if args[0] == "--check-reserve" {
         let [_, dir] = args.as_slice() else {
             return Err("expected check-reserve ORDER".into());
@@ -635,9 +642,9 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
                     &bincode::serialize(&observation)?,
                 )?;
             }
-            if host.commit(bank.funded_pool().clone())? != pin {
-                return Err("funded checkpoint differs".into());
-            }
+            // Preparation is complete. No winning portal entry can precede
+            // the buyer checkpoint, the operator grant or the exact ledger.
+            host.commit_funding(bank.funded_pool().clone(), admission.funding, pin)?;
         }
         close::retain(&dir, "funded.pin", &pin)?;
         drop(shared);

@@ -5,6 +5,10 @@ edition = "2021"
 license.workspace = true
 description = "Rust client SDK, PDA helpers, and LiteSVM SBF VM test harness for dreggference."
 
+[features]
+# Only for the private interruption rehearsal. No hook in normal builds.
+test-funding-interruption = []
+
 [dependencies]
 dark-pouw = { workspace = true }
 dregg-onion = { workspace = true }

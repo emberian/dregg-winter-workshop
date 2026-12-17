@@ -3,6 +3,7 @@
 //! The Anchorcall itself moves no money. Pool5 still checks the funding action.
 use super::super::{ReceiptPqKey, Result};
 use super::{debit, grant::Home};
+use dreggference_sdk::dreggfi_router::local_market::FundingAward;
 use dreggference_wire::{
     mldsa44::{MLDSA44_PK_LEN, MLDSA44_SIG_LEN},
     receipt::sha256,
@@ -36,18 +37,27 @@ impl WormholeSigner for Executor<'_> {
     }
 }
 
+pub(super) enum Mode {
+    /// No shared market. The local fixture has no independent ordered head.
+    Isolated,
+    /// Prepare an award for the exclusive LocalMarket writer to publish.
+    Prepare,
+    /// Check an existing decision without creating a new one.
+    Recover([u8; 32]),
+}
+
 /// Called only after replaying the signed grant turns and verifying the
 /// SemVM debit for this winner. Neither the proof nor an operator supplies
 /// an Anchorcall frame. Recovery reconstructs the private signed latch and
 /// portal but may never create a missing decision or authorize new funding.
-pub(super) fn publish(
+pub(super) fn dispatch(
     home: &mut Home,
     agent: &ReceiptPqKey,
     predecessor: [u8; 32],
     winner: [u8; 32],
     dir: &Path,
-    recovering: bool,
-) -> Result<(AnchorPortalHost, [u8; 50])> {
+    mode: Mode,
+) -> Result<(AnchorPortalHost, [u8; 50], FundingAward)> {
     if home.vat.principal != 7
         || home.vat.mldsa44_pk != *agent.pk()
         || home.vat.vat_id != home.lair_id
@@ -65,6 +75,7 @@ pub(super) fn publish(
     let mut portal = AnchorPortalHost::new(kernel, 20, 6, true)
         .map_err(|e| format!("buyer anchor setup: {e:?}"))?;
     let prior = portal.published_successor(dir, predecessor)?;
+    let recovering = matches!(mode, Mode::Recover(_));
     if recovering != prior.is_some() {
         return Err(if recovering {
             "missing original buyer decision"
@@ -125,20 +136,29 @@ pub(super) fn publish(
             &entry.next_head,
             &entry.signature,
         ]);
-        if let Some(expected) = prior {
-            if expected != choice {
+        let funding = FundingAward::new(&portal, predecessor, choice);
+        if let Mode::Recover(pin) = mode {
+            // Pre-upgrade receipts used the bare choice. Their buyer head
+            // independently pins the ledger. Every new market award commits
+            // to the funded ledger as well as the signed choice.
+            if prior != Some(funding.successor(pin)) && prior != Some(choice) {
                 return Err("buyer recovery differs from the ordered award".into());
             }
-        } else if portal.publish_successor(dir, predecessor, choice)? != Publication::Published {
+        } else if matches!(mode, Mode::Isolated)
+            && portal.publish_successor(dir, predecessor, choice)? != Publication::Published
+        {
             return Err("concurrent buyer grant consumption".into());
         }
-        Ok(digest50(
-            b"market.registered-replay.authority.v1",
-            &[&choice, &log, &entry.next_head],
+        Ok((
+            digest50(
+                b"market.registered-replay.authority.v1",
+                &[&choice, &log, &entry.next_head],
+            ),
+            funding,
         ))
     };
     match accept() {
-        Ok(book) => Ok((portal, book)),
+        Ok((book, funding)) => Ok((portal, book, funding)),
         Err(e) => {
             home.latch = previous;
             Err(e)
@@ -160,20 +180,43 @@ fn retained_award_reconstructs_the_same_signed_portal_only() -> Result<()> {
     drop(owner);
     let open = || grant::open(predecessor, &owner_pk, &agent, 11, &turns);
     let mut first = open()?;
-    assert!(publish(&mut first, &agent, predecessor, award, root, false).is_err());
+    assert!(dispatch(&mut first, &agent, predecessor, award, root, Mode::Isolated).is_err());
     let approval = grant::consume(&mut first, &agent, 9, award, None)?;
-    assert!(publish(&mut first, &agent, predecessor, award, root, true).is_err());
+    assert!(dispatch(
+        &mut first,
+        &agent,
+        predecessor,
+        award,
+        root,
+        Mode::Recover([0; 32])
+    )
+    .is_err());
     assert_eq!(root.read_dir()?.count(), 0);
-    let (issued, book) = publish(&mut first, &agent, predecessor, award, root, false)?;
+    let (issued, book, _) = dispatch(&mut first, &agent, predecessor, award, root, Mode::Isolated)?;
     assert_eq!(first.latch.next_seq(), 1);
     let original = issued.published_successor(root, predecessor)?.unwrap();
 
     let mut cold = open()?;
     grant::consume(&mut cold, &agent, 9, award, Some(&approval))?;
-    assert!(publish(&mut cold, &agent, predecessor, award, root, false).is_err());
-    assert!(publish(&mut cold, &agent, predecessor, [35; 32], root, true).is_err());
+    assert!(dispatch(&mut cold, &agent, predecessor, award, root, Mode::Isolated).is_err());
+    assert!(dispatch(
+        &mut cold,
+        &agent,
+        predecessor,
+        [35; 32],
+        root,
+        Mode::Recover([0; 32])
+    )
+    .is_err());
     assert_eq!(cold.latch.next_seq(), 0);
-    let (restored, recovered_book) = publish(&mut cold, &agent, predecessor, award, root, true)?;
+    let (restored, recovered_book, _) = dispatch(
+        &mut cold,
+        &agent,
+        predecessor,
+        award,
+        root,
+        Mode::Recover([0; 32]),
+    )?;
     assert_eq!(restored.current_read_roots(), issued.current_read_roots());
     assert_eq!(first.latch.head(), cold.latch.head());
     assert_eq!(book, recovered_book);
@@ -182,5 +225,86 @@ fn retained_award_reconstructs_the_same_signed_portal_only() -> Result<()> {
         Some(original)
     );
     assert_eq!(root.read_dir()?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn one_signed_award_selects_one_exact_funded_snapshot() -> Result<()> {
+    use super::grant;
+    use dreggference_sdk::dreggfi_router::{
+        local_market::LocalMarket, ChainDomain, ChainShieldedPool,
+    };
+    use dreggference_wire::pool5::DrgPool5Note;
+
+    let ledger = tempfile::tempdir()?;
+    let root = ledger.path();
+    let predecessor = [81; 32];
+    let award = [82; 32];
+    let owner = ReceiptPqKey::from_xi(&[83; 32]);
+    let agent = ReceiptPqKey::from_xi(&[84; 32]);
+    let turns = grant::issue(predecessor, &owner, &agent, 11)?;
+    let owner_pk = *owner.pk();
+    drop(owner);
+    let open = || grant::open(predecessor, &owner_pk, &agent, 11, &turns);
+    let mut first = open()?;
+    let approval = grant::consume(&mut first, &agent, 9, award, None)?;
+    let (portal, book, proposed) =
+        dispatch(&mut first, &agent, predecessor, award, root, Mode::Prepare)?;
+    assert_eq!(portal.published_successor(root, predecessor)?, None);
+
+    // Two claims about the same authorized debit with different placements.
+    // This is a storage test. The paid rehearsal also verifies the D12 funding.
+    let mut candidate = ChainShieldedPool::new(
+        ChainDomain::Solana {
+            cluster_genesis: [1; 32],
+            program_id: [2; 32],
+            pool_id: [3; 32],
+        },
+        12,
+    )
+    .unwrap();
+    let note = |tag| DrgPool5Note::standard([9; 32], 9, [43; 32], [tag; 24]);
+    candidate.deposit_note(note(1)).unwrap();
+    let expected = candidate.export_ledger()?.1;
+    assert!(LocalMarket::open(root)?
+        .commit_funding(candidate.clone(), proposed, [0; 32])
+        .is_err());
+    assert_eq!(portal.published_successor(root, predecessor)?, None);
+    let funded = LocalMarket::open(root)?.commit_funding(candidate.clone(), proposed, expected)?;
+    assert_eq!(
+        portal.published_successor(root, predecessor)?,
+        Some(proposed.successor(funded))
+    );
+    candidate.deposit_note(note(2)).unwrap();
+    assert!(LocalMarket::open(root)?
+        .commit_funding(candidate.clone(), proposed, candidate.export_ledger()?.1)
+        .is_err());
+    let mut host = LocalMarket::open(root)?;
+    assert_eq!(host.pin(), Some(funded));
+    let later = host.commit(candidate)?;
+    assert_ne!(later, funded);
+    let mut cold = open()?;
+    grant::consume(&mut cold, &agent, 9, award, Some(&approval))?;
+    assert!(dispatch(
+        &mut cold,
+        &agent,
+        predecessor,
+        award,
+        root,
+        Mode::Recover(later)
+    )
+    .is_err());
+    assert_eq!(cold.latch.next_seq(), 0);
+    let (_, restored, _) = dispatch(
+        &mut cold,
+        &agent,
+        predecessor,
+        award,
+        root,
+        Mode::Recover(funded),
+    )?;
+    assert_eq!(book, restored);
+    assert_eq!(first.latch.head(), cold.latch.head());
+    assert_eq!(host.pin(), Some(later));
     Ok(())
 }

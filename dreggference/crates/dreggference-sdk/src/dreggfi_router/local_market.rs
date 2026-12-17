@@ -17,6 +17,9 @@ use std::{
 
 #[path = "retained.rs"]
 mod retained;
+#[path = "ordered_funding.rs"]
+mod ordered_funding;
+pub use ordered_funding::FundingAward;
 pub use retained::{
     reserved_exit_digest, retain_effect, RetainTerms, RESERVED_EXIT_CONTEXT, RETAIN_CONTEXT,
 };
@@ -262,6 +265,7 @@ impl LocalMarket {
         if let Some(pin) = market.pin() {
             market.pool = Some(market.snapshot(pin)?);
         }
+        market.finish_interrupted_funding()?;
         market.directory.sync_all().map_err(io_error)?;
         Ok(market)
     }
@@ -339,15 +343,29 @@ impl LocalMarket {
     /// Commit an already verified append, or acknowledge an identical tip.
     /// Reopen after any storage error to resolve which publication won.
     pub fn commit(&mut self, pool: ChainShieldedPool) -> Result<Pin, String> {
-        if let Some(old) = self.pool() {
-            if old.retained_exits != pool.retained_exits {
-                return Err("ordinary commit changed reserved exit capacity".into());
-            }
-        }
+        self.preserve_tickets(&pool)?;
         self.commit_ordered(pool)
     }
 
+    fn preserve_tickets(&self, pool: &ChainShieldedPool) -> Result<(), String> {
+        if self.pool().map_or(!pool.retained_exits.is_empty(), |old| {
+            old.retained_exits != pool.retained_exits
+        }) {
+            return Err("ordinary commit changed reserved exit capacity".into());
+        }
+        Ok(())
+    }
+
     fn commit_ordered(&mut self, pool: ChainShieldedPool) -> Result<Pin, String> {
+        self.commit_inner(pool, None, None)
+    }
+
+    fn commit_inner(
+        &mut self,
+        pool: ChainShieldedPool,
+        award: Option<FundingAward>,
+        expected: Option<Pin>,
+    ) -> Result<Pin, String> {
         if self.uncertain {
             return Err("reopen market after uncertain publication".into());
         }
@@ -360,7 +378,13 @@ impl LocalMarket {
             return Err("market directory or head changed during update".into());
         }
         let (bytes, pin) = pool.export_ledger()?;
+        if expected.is_some_and(|required| required != pin) {
+            return Err("funding checkpoint differs from approved order".into());
+        }
         if self.pin() == Some(pin) {
+            if award.is_some() {
+                return Err("funding must advance the ledger".into());
+            }
             if read(&snapshot_path(&self.root, pin), MAX_LEDGER_BYTES)? != bytes {
                 return Err("changed committed market checkpoint".into());
             }
@@ -399,12 +423,20 @@ impl LocalMarket {
         let mut next = self.history.clone();
         next.push(pin);
         self.uncertain = true;
+        if let Some(award) = award {
+            self.select_funding(award, pin)?;
+        }
         publish(
             &self.directory,
             &self.root.join(HEAD),
             &head_bytes(&next),
             true,
         )?;
+        if award.is_some() {
+            #[cfg(feature = "test-funding-interruption")]
+            ordered_funding::interrupt("committed");
+            self.clear_funding_record()?;
+        }
         self.pool = Some(pool);
         self.history = next;
         self.uncertain = false;
