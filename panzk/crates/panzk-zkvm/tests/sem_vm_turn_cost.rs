@@ -4,13 +4,14 @@
 //! Run with
 //! `DSIG_THREADS=4 DSIG_SLAB_TRACE=1 DSIG_PCS_TRACE=1 SEMVM_VERIFY_TRACE=1 cargo test --locked --profile test -p panzk-zkvm --test sem_vm_turn_cost -- --test-threads=1 --nocapture`.
 //!
-//! Three workloads, each a hiding `Standard128` proof under the default schedule and under
+//! Four workloads, each a hiding `Standard128` proof under the default schedule and under
 //! `Compact20`:
 //!
 //! * `trivial`: the guarded-trap book's one region, one activation, no heap, no hash.
 //! * `tab turn`: the Bushel tab escrow settle as a state book (`SemVmProgram::embedded_tab_turn`):
 //!   opens the pre-state root, decides the step, hashes the successor.
 //! * `payment`: two debits from a committed account (`tests/sem_payment/payment.sembook`).
+//! * `ledger append`: the lazy Merkle loop book climbing a 20-level path to its root.
 //!
 //! Per workload the test prints the execution's counts, the table (logical segments, the mask
 //! bank, the plan's reserved words), the mask slots of each coprocessor family, the proof's bytes
@@ -162,6 +163,56 @@ fn workload(name: &str, book: &SemVmProgram, exec: &SemExecution) {
     proof_report(book, exec, SemHidingPolicy::Compact20, "compact20");
 }
 
+fn alloc_cons(arena: &mut Vec<u64>, fst: u64, snd: u64) -> u64 {
+    let ptr = (arena.len() / 2) as u64;
+    arena.extend([fst, snd]);
+    ptr
+}
+
+/// A hash record: cells `p` and `p ^ 1`, so `p` is even.
+fn alloc_hash(arena: &mut Vec<u64>, h: [u64; 4]) -> u64 {
+    if !(arena.len() / 2).is_multiple_of(2) {
+        arena.extend([0, 0]);
+    }
+    let ptr = (arena.len() / 2) as u64;
+    arena.extend_from_slice(&h);
+    ptr
+}
+
+/// The lazy Merkle loop book climbing a path of `depth` siblings from a leaf to its root: one
+/// activation and one sponge block a level. The work of an append to a ledger of `2^depth`
+/// entries, or of one keyed update of a vault of that size.
+fn merkle_climb(depth: usize) -> (SemVmProgram, SemExecution) {
+    let book = SemVmProgram::embedded_lazy_merkle_loop(HashSpongeKind::TurboShake12).unwrap();
+    let mut arena = Vec::new();
+    alloc_cons(&mut arena, 0, 0);
+    let leaf_ptr = alloc_hash(&mut arena, [1, 2, 3, 4]);
+    let mut next = 0u64;
+    for d in (0..depth as u64).rev() {
+        let sib = alloc_hash(&mut arena, [100 + d, 200 + d, 300 + d, 400 + d]);
+        let meta = alloc_cons(&mut arena, d & 1, sib);
+        next = alloc_cons(&mut arena, meta, next);
+    }
+    let exec = book.execute(0, leaf_ptr, next, 3 * (depth as u64 + 2), [5, 6, 7, 8], arena).unwrap();
+    assert_eq!(exec.statement.outcome, panzk_zkvm::sem_vm::SemOutcome::Ok);
+    assert_eq!(exec.hash_ops.len(), depth);
+    (book, exec)
+}
+
+/// What one more step costs inside a proof that is already being made: the same book at 1, 20,
+/// 160 and 1,280 levels.
+#[test]
+fn what_more_steps_cost_inside_one_proof() {
+    for depth in [1usize, 20, 160, 1280] {
+        let (book, exec) = merkle_climb(depth);
+        println!("== merkle climb, {depth} levels: activations {:?}, hash ops {}", exec.activation_counts, exec.hash_ops.len());
+        let slots: usize = book.zk_mask_slots(&exec).expect("mask slots").iter().map(|s| s.slots).sum();
+        let layout = book.zk_layout(&exec).expect("layout");
+        println!("  data {} words, mask slots {slots}", layout.committed_data_bits() / 64);
+        proof_report(&book, &exec, SemHidingPolicy::new(PROFILE), "default");
+    }
+}
+
 /// One hiding opening of one claim on a `2^bit_vars`-bit table of random words under `params`
 /// with 16 uniform rows: `(queries, caller words, proof bytes with reduced fibers, commit ms,
 /// open ms, verify ms)`, or `None` when the rows cannot hold the plan's pad block.
@@ -260,4 +311,8 @@ fn where_a_small_turn_spends_its_proof() {
     workload("payment (two debits, one invocation)", &book, &exec);
     let exec = book.execute(0, 17, 0, 2, root, arena).unwrap();
     workload("payment (one debit)", &book, &exec);
+
+    // Ledger append: a 20-level Merkle path climbed to its root.
+    let (book, exec) = merkle_climb(20);
+    workload("ledger append (20-level Merkle path)", &book, &exec);
 }
