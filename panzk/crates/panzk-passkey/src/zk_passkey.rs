@@ -110,7 +110,7 @@ impl PasskeyProfile {
 // ------------------------------------------------------------------------------------------------
 
 /// Sealed pure-`BinExt` payload for [`PasskeyLinearCo`] (`products = 0`).
-pub type PasskeyLinearPayload = FieldPayload<0>;
+pub type PasskeyLinearPayload = FieldPayload;
 
 /// Sealed hiding proof produced by `ZkSlabProver::run_hidden(&passkey_linear_co, ..)`.
 pub type PasskeyLinearProof = HiddenProof<PasskeyLinearPayload>;

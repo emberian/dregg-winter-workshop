@@ -4365,6 +4365,19 @@ pub fn prove_mixed_zerocheck(
     label: &[u8],
     t: &mut BinTranscript,
 ) -> (Vec<Vec<BinExt>>, Vec<BinExt>, Vec<[BinExt; 3]>) {
+    prove_mixed_zerocheck_in(tau, alpha, words, fields, label, &mut Tx::plain(t))
+}
+
+/// [`prove_mixed_zerocheck`] in the mode of `tx`: the messages are returned as sent, the final
+/// triples as they are.
+pub fn prove_mixed_zerocheck_in(
+    tau: &[BinExt],
+    alpha: BinExt,
+    words: Vec<[Vec<u64>; 3]>,
+    fields: Vec<[Vec<BinExt>; 3]>,
+    label: &[u8],
+    tx: &mut Tx<'_>,
+) -> (Vec<Vec<BinExt>>, Vec<BinExt>, Vec<[BinExt; 3]>) {
     let mut power = BinExt::ONE;
     let mut next = || {
         let scale = power;
@@ -4376,7 +4389,7 @@ pub fn prove_mixed_zerocheck(
         OuterRegion { w_m, weight: next(), rows: RowWeight::Eq(tau[BIT_VARS..w_m].to_vec()), a_words, b_words, c_words }
     }).collect();
     let dense = fields.into_iter().map(|tables| (next(), tables)).collect();
-    prove_joint_outer(tau, packed, dense, label, &mut Tx::plain(t))
+    prove_joint_outer(tau, packed, dense, label, tx)
 }
 
 fn prove_joint_outer(
@@ -4669,6 +4682,35 @@ impl<'a> WordAndCo<'a> {
         let tau_j = t.draw_challenges(BIT_VARS);
         let tau_i = t.draw_challenges(self.system.transparent_row_vars());
         Ok((tau_j, tau_i))
+    }
+
+    /// The shape a transparent verifier of this coprocessor reads, as the natural numbers
+    /// `PanZk.Zkvm.TransparentWords.parse` takes; `None` when `bind` absorbs the system's digest
+    /// (not [`Self::bound`]) or the system has uniform blocks (only flat rows are written). A
+    /// shift is its packed form ([`ShiftOp::pack`]):
+    ///
+    /// ```text
+    /// bit_vars seg_vars seg_sel seg word_count rows
+    ///   per row, per side A B C: terms (word_idx packed_op)..
+    ///   per row: const_a const_b const_c
+    /// ```
+    pub fn transparent_shape(&self, layout: &Layout) -> Option<Vec<u64>> {
+        let sys = self.system;
+        if self.digest.is_some() || !sys.blocks.is_empty() {
+            return None;
+        }
+        let s = &layout.segments()[self.seg.0];
+        let mut out = vec![layout.bit_vars() as u64, s.vars as u64, (s.offset >> s.vars) as u64, self.seg.0 as u64];
+        out.extend([sys.word_count as u64, sys.consts.len() as u64]);
+        for (i, consts) in sys.consts.iter().enumerate() {
+            for side in 0..3 {
+                let terms = sys.row_terms(i, side);
+                out.push(terms.len() as u64);
+                out.extend(terms.iter().flat_map(|t| [u64::from(t.word_idx), u64::from(t.op)]));
+            }
+            out.extend(consts);
+        }
+        Some(out)
     }
 }
 

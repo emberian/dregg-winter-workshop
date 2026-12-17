@@ -284,6 +284,12 @@ impl<'a> PublicHeader<'a> {
         self.t.absorb_digest32(label, digest);
     }
 
+    /// An application digest (a key or statement digest), as [`BinTranscript::absorb_app_digest`].
+    #[inline]
+    pub fn absorb_app_digest(&mut self, label: &[u8], digest: &dsig_field::keccak::Digest) {
+        self.t.absorb_app_digest(label, digest);
+    }
+
     #[inline]
     pub fn absorb_words(&mut self, label: &[u8], words: &[u64]) {
         self.t.absorb_words(label, words);
@@ -443,6 +449,49 @@ impl<'a> Tx<'a> {
     pub fn used_exactly(&self, sends: usize) -> bool {
         matches!(self.pads, Pads::Plain) || (!self.short && self.next == sends)
     }
+
+    /// Where the channel stands, for a [`Tx::replay`] from here.
+    pub fn mark(&self) -> TxMark {
+        TxMark { t: self.t.clone(), next: self.next, short: self.short, header_bound: self.header_bound }
+    }
+
+    /// Run `f` on a channel resumed at `mark`, over this channel's pads and a copy of the
+    /// transcript as it stood there. Given the same calls it sends what this channel sent from
+    /// `mark` on, so a prover can recompute a pass it already ran (a deterministic replay that
+    /// projects the same messages onto other weights). This channel is unchanged.
+    pub fn replay<R>(&self, mark: &TxMark, f: impl FnOnce(&mut Tx<'_>) -> R) -> R {
+        let mut t = mark.t.clone();
+        let pads = match &self.pads {
+            Pads::Plain => Pads::Plain,
+            Pads::Committed(p) => Pads::Committed(p),
+            #[cfg(test)]
+            Pads::Recording { pads, .. } => Pads::Committed(pads),
+            #[cfg(test)]
+            Pads::Explained { view, .. } => Pads::Explained { view, pads: Vec::new() },
+        };
+        f(&mut Tx { t: &mut t, pads, next: mark.next, short: mark.short, header_bound: mark.header_bound })
+    }
+
+    /// The transcript itself, in the transparent mode only, for a component that has no hiding
+    /// implementation and absorbs its messages directly. In the hiding mode it is `None`, and
+    /// the run no longer counts as hiding ([`Tx::used_exactly`] is `false`).
+    pub fn transparent(&mut self) -> Option<&mut BinTranscript> {
+        match self.pads {
+            Pads::Plain => Some(&mut *self.t),
+            _ => {
+                self.short = true;
+                None
+            }
+        }
+    }
+}
+
+/// A position of a [`Tx`] ([`Tx::mark`]): the transcript as it stood and the pads used so far.
+pub struct TxMark {
+    t: BinTranscript,
+    next: usize,
+    short: bool,
+    header_bound: bool,
 }
 
 mod payload_seal {
@@ -818,6 +867,17 @@ impl ApprovedHidingPayload for crate::aligned_link::AlignedLinkProof {
     }
 }
 
+impl payload_seal::Sealed for dsig_keccak_gkr::GkrProof {}
+impl ApprovedHidingPayload for dsig_keccak_gkr::GkrProof {
+    fn payload_field_count(&self) -> Option<usize> {
+        self.has_valid_shape().then(|| self.element_count())
+    }
+
+    fn matches_hidden_shape(&self, shape: HiddenShape) -> bool {
+        self.rounds() == shape.products && self.payload_field_count() == Some(shape.sends)
+    }
+}
+
 impl payload_seal::Sealed for crate::keccak_in_place::KeccakInPlaceProof {}
 impl ApprovedHidingPayload for crate::keccak_in_place::KeccakInPlaceProof {
     fn payload_field_count(&self) -> Option<usize> {
@@ -920,17 +980,19 @@ impl ApprovedHidingPayload for crate::channel::ChannelProof {
 
 /// Sealed, pure-[`BinExt`] proof payload for external [`Coprocessor`] implementations.
 ///
-/// Its entire representation is a flat sequence of padded [`BinExt`] field elements with a
-/// compile-time fixed product count `PRODUCTS` and exact length enforced against
-/// [`HiddenShape::sends`] in [`ApprovedHidingPayload::matches_hidden_shape`], so external
-/// coprocessors cannot carry unpadded bytes, witness-dependent vector splits, or metadata inside a
-/// [`HiddenProof<FieldPayload<PRODUCTS>>`].
+/// Its entire representation is the flat sequence of padded [`BinExt`] field elements the prover
+/// sent, in send order, its length checked against [`HiddenShape::sends`] in
+/// [`ApprovedHidingPayload::matches_hidden_shape`], so external coprocessors cannot carry unpadded
+/// bytes, witness-dependent vector splits or metadata inside a [`HiddenProof<FieldPayload>`]. The
+/// coprocessor's verifier reads the structure back from its public parameters. The number of
+/// products is the coprocessor's ([`Coprocessor::hidden_shape`]), which
+/// [`run_coprocessor_verifier`] checks against the proof.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FieldPayload<const PRODUCTS: usize> {
+pub struct FieldPayload {
     elems: Vec<BinExt>,
 }
 
-impl<const PRODUCTS: usize> FieldPayload<PRODUCTS> {
+impl FieldPayload {
     #[inline]
     pub fn new(elems: Vec<BinExt>) -> Self {
         Self { elems }
@@ -988,14 +1050,10 @@ impl<const PRODUCTS: usize> FieldPayload<PRODUCTS> {
     }
 }
 
-impl<const PRODUCTS: usize> payload_seal::Sealed for FieldPayload<PRODUCTS> {}
-impl<const PRODUCTS: usize> ApprovedHidingPayload for FieldPayload<PRODUCTS> {
+impl payload_seal::Sealed for FieldPayload {}
+impl ApprovedHidingPayload for FieldPayload {
     fn payload_field_count(&self) -> Option<usize> {
         Some(self.elems.len())
-    }
-
-    fn matches_hidden_shape(&self, shape: HiddenShape) -> bool {
-        shape.products == PRODUCTS && self.elems.len() == shape.sends
     }
 }
 
@@ -1184,7 +1242,7 @@ pub fn run_coprocessor_verifier<C: Coprocessor>(
     Ok((hidden, queries))
 }
 
-impl<const PRODUCTS: usize> HiddenProof<FieldPayload<PRODUCTS>> {
+impl HiddenProof<FieldPayload> {
     /// Total field-element bytes carried by this hiding coprocessor proof (padded inner messages
     /// plus product-check wires).
     #[inline]
@@ -1212,11 +1270,11 @@ impl<const PRODUCTS: usize> HiddenProof<FieldPayload<PRODUCTS>> {
         out
     }
 
-    /// Decode a canonical sealed hiding proof, enforcing exact product count `PRODUCTS` and
-    /// bounded lengths before allocation.
+    /// Decode a canonical sealed hiding proof, with bounded lengths before allocation. The
+    /// verifier checks both counts against the coprocessor's [`HiddenShape`].
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         let mut r = dsig_binfield::wire::Reader::new(bytes);
-        let proof = Self::read_with(&mut r, FieldPayload::<PRODUCTS>::from_bytes)?;
+        let proof = Self::read_with(&mut r, FieldPayload::from_bytes)?;
         r.finish()?;
         Some(proof)
     }
@@ -1897,13 +1955,11 @@ mod tests {
         crate::zk::assert_hiding::<HiddenProof<crate::self_shout::SelfShoutProof>>();
         crate::zk::assert_hiding::<HiddenProof<dsig_twist::TwistProof>>();
         crate::zk::assert_hiding::<HiddenProof<dsig_twist::TwistContinuationProof>>();
-        crate::zk::assert_hiding::<HiddenProof<FieldPayload<0>>>();
-        crate::zk::assert_hiding::<HiddenProof<FieldPayload<1>>>();
+        crate::zk::assert_hiding::<HiddenProof<FieldPayload>>();
 
-        // Sealed external `FieldPayload<PRODUCTS>` enforces exact product count & canonical wire.
-        let fp1 = FieldPayload::<1>::new(vec![BinExt::ONE, BinExt::ZERO]);
+        // Sealed external `FieldPayload`: exact send count and canonical wire.
+        let fp1 = FieldPayload::new(vec![BinExt::ONE, BinExt::ZERO]);
         assert!(fp1.matches_hidden_shape(HiddenShape { sends: 2, products: 1 }));
-        assert!(!fp1.matches_hidden_shape(HiddenShape { sends: 2, products: 0 }));
         assert!(!fp1.matches_hidden_shape(HiddenShape { sends: 3, products: 1 }));
         let hp1 = HiddenProof {
             inner: fp1,
@@ -1913,9 +1969,8 @@ mod tests {
         };
         let hp1_bytes = hp1.to_bytes();
         assert_eq!(hp1_bytes.len(), hp1.wire_len());
-        assert_eq!(HiddenProof::<FieldPayload<1>>::from_bytes(&hp1_bytes), Some(hp1));
-        assert_eq!(HiddenProof::<FieldPayload<0>>::from_bytes(&hp1_bytes), None, "wrong PRODUCTS rejected");
-        assert_eq!(HiddenProof::<FieldPayload<1>>::from_bytes(&hp1_bytes[..hp1_bytes.len() - 1]), None);
+        assert_eq!(HiddenProof::<FieldPayload>::from_bytes(&hp1_bytes), Some(hp1));
+        assert_eq!(HiddenProof::<FieldPayload>::from_bytes(&hp1_bytes[..hp1_bytes.len() - 1]), None);
 
         // Valid WordAndProof matches its declared HiddenShape; malformed outer round width or
         // mismatched product/send counts are rejected.

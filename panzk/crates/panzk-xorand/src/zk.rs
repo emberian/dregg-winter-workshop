@@ -17,7 +17,7 @@ use dsig_binfield::poly::eq_table;
 use dsig_slab::hidden::{FieldPayload, HiddenProof};
 
 /// Sealed pure-`BinExt` proof payload for [`crate::XorAndCo`] (`products = 1`).
-pub type XorAndHiddenPayload = FieldPayload<1>;
+pub type XorAndHiddenPayload = FieldPayload;
 
 /// Sealed hiding proof produced by `ZkSlabProver::run_hidden(&xorand_co, ..)`.
 pub type XorAndHiddenProof = HiddenProof<XorAndHiddenPayload>;
