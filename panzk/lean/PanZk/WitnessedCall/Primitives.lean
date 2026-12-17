@@ -6,13 +6,14 @@ import Dsig.Emit.TurboShake
 
 /-! # `PanZk.WitnessedCall.Primitives` — the standard functions a witnessed call reads
 
-`Statement.Primitives` leaves the four functions the relation reads as parameters. This module
+`Statement.Primitives` leaves the three functions the relation reads as parameters. This module
 gives each its standard definition on byte strings (`Bytes`, a list of byte values) and collects
 them in `realPrimitives`, the instance every theorem about the circuits is stated with.
 
 * `keccak256Bytes`: Keccak-256 with the original padding (`0x01`), the 32 bytes of
-  `PanZk.Keccak.Keccak256Slab.keccak256Words` (little-endian words). `pqtlsn_wire::Keccak` is
-  this function.
+  `PanZk.Keccak.Keccak256Slab.keccak256Words` (little-endian words), the definition the emitted
+  Keccak circuits are proved against. The relation's digests are stated with pqtlsn's
+  `PqTlsn.Spec.Keccak.keccak256Sponge`.
 * `hkdfExpandLabel`: RFC 8446 §7.1 `HKDF-Expand-Label` over SHA-256: RFC 5869 `HKDF-Expand`
   of the `HkdfLabel` structure, with `PanZk.Passkey.hmacSha256` (RFC 2104 over the FIPS 180-4
   `PanZk.Passkey.sha256`).
@@ -68,12 +69,6 @@ theorem chacha20RoundsVec_eq : ∀ (n : Nat) (st : Fin 8 → BitVec 64),
 @[csimp] theorem chacha20RoundsBV_eq_fast : @chacha20RoundsBV = @chacha20RoundsFast := by
   funext n st
   exact (chacha20RoundsVec_eq n st).symm
-
-/-- Bytes as `UInt8`s. -/
-def toU8 (b : Bytes) : List UInt8 := b.map UInt8.ofNat
-
-/-- `UInt8`s as bytes. -/
-def ofU8 (b : List UInt8) : Bytes := b.map (·.toNat)
 
 /-- The eight little-endian bytes of a word. -/
 def wordBytes (w : BitVec 64) : Bytes := leBytes 8 w.toNat
@@ -186,7 +181,6 @@ def aeadSeal (key nonce aad pt : Bytes) : Bytes :=
 
 /-- The standard primitives. -/
 def realPrimitives : Primitives where
-  keccak256 := keccak256Bytes
   hkdfExpandLabel := hkdfExpandLabel
   chachaPolyOpen := aeadOpen
   valueCommit := valueCommitBytes

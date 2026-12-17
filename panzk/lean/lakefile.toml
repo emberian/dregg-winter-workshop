@@ -66,6 +66,15 @@ root = "ArxEmit"
 name = "dsig"
 path = "../../dsig-v2/lean"
 
+# pqtlsn's own Lean specs of its formats (PqTlsn.Spec.Wire: the signed statement and its digests;
+# PqTlsn.Spec.Records: the record commitment), which PanZk.WitnessedCall.Statement reads the
+# notary's statement through. Only the imported modules are built.
+[[require]]
+name = "pqtlsn"
+git = "https://github.com/emberian/pqtlsn.git"
+rev = "296709103ac728834a562b2f72ebd53415d8da29"
+subDir = "lean"
+
 # The SemVM payment fixture (panzk-zkvm/tests/sem_payment): the book whose encoding is
 # payment.sembook (`lake exe payment-book-emit` writes it) and its checkpoint arithmetic.
 [[lean_lib]]
