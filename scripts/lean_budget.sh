@@ -11,8 +11,8 @@
 #       set, each module's lean runs with that many threads while Lake itself keeps
 #       LEAN_NUM_THREADS, the size of its own pool and so the number of modules built at once.
 #   scripts/lean_budget.sh report <log> <tree-root> [--mb 2048] [--mb-mathlib 4608] [--s 60]
-#       Prints each module over its limits, worst first: peak MiB, the module's memory limit, wall
-#       s, repo-relative path, owner (scripts/integrator-owners.tsv, longest prefix) and, in a git
+#       Prints each module over its limits, worst first: peak MiB, wall s, repo-relative path, the
+#       module's memory limit, owner (scripts/integrator-owners.tsv, longest prefix) and, in a git
 #       checkout, the last commit that touched it. Exit 0 when none is over, 3 otherwise.
 #
 # The budget is ember's (2026-12-17): every module checks in under a minute, and under 2 GB of
@@ -73,7 +73,7 @@ report)
   printf '%s\n' "$over" | while IFS=$'\t' read -r m w f rc lim; do
     lane=$(grep -v '^#' "$owners" 2>/dev/null | awk -F'\t' -v f="$f" 'index(f,$1)==1 && length($1)>n {n=length($1); l=$2} END{print l}' || true)
     last=$(git -C "$repo" log -1 --format='%h %ad %s' --date=format:%m-%d -- "$f" 2>/dev/null | cut -c1-70 || true)
-    printf '%6d MiB (limit %d) %5ss  %s  owner %s  rc %s  last %s\n' "$m" "$lim" "$w" "$f" "${lane:--}" "$rc" "${last:--}"
+    printf '%6d MiB %5ss  %s  limit %d MiB  owner %s  rc %s  last %s\n' "$m" "$w" "$f" "$lim" "${lane:--}" "$rc" "${last:--}"
   done
   exit 3
   ;;
