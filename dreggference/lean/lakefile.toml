@@ -126,3 +126,9 @@ root = "R1ScheduleRust"
 [[lean_exe]]
 name = "r1-schedule-web"
 root = "R1ScheduleWeb"
+
+# The Ethereum light client (Dreggference.Finality.EthereumCheck) on a recorded mainnet file:
+# `eth-light-check ../../consensus/research/eth/mainnet-periods-1934-1939.json`.
+[[lean_exe]]
+name = "eth-light-check"
+root = "Dreggference.Finality.EthereumCheckMain"
