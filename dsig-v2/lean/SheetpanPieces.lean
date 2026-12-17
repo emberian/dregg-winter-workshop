@@ -3,6 +3,7 @@ import Dsig.Sheetpan.Target
 import Dsig.Sheetpan.Fft
 import Dsig.Sheetpan.Bs
 import Dsig.Sheetpan.Chain
+import Dsig.Sheetpan.HighDeg
 import Dsig.Sheetpan.Work
 import Dsig.Sheetpan.Blocks
 import Dsig.Sheetpan.Leaf
@@ -39,6 +40,9 @@ def outputs : List (String × ByteArray) :=
   [("pin_gate.spg", PinGate.template.bytes), ("target.spg", Target.template.bytes),
    ("fft.spg", Fft.template.bytes), ("bs.spg", Bs.template.bytes), ("chain4.spg", Chain.deg4.bytes),
    ("chain2.spg", Chain.deg2.bytes), ("chain3.spg", Chain.deg3.bytes),
+   ("chain2l.spg", Chain.deg2l.bytes), ("chain_gruen.spg", Chain.gruen.bytes),
+   ("chain3m.spg", Chain.deg3m.bytes), ("chain8.spg", HighDeg.deg8.bytes), ("chain9.spg", HighDeg.deg9.bytes),
+   ("chain10.spg", HighDeg.deg10.bytes),
    ("work.spg", Work.template.bytes), ("work_base.spg", Work.Base.template.bytes),
    ("blocks.spg", Blocks.template.bytes), ("leaf.spg", Leaf.template.bytes),
    ("forest_head.spg", Forest.head.bytes), ("forest_fibers.spg", Forest.fibers.bytes),
