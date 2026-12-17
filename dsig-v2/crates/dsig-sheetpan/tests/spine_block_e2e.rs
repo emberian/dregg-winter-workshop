@@ -19,7 +19,7 @@ fn two_spine_blocks_verify_from_genesis_and_cannot_be_recombined() {
     let mut tree = SortedGapTree::new(NFT_DEPTH).unwrap();
     let params = SpineParams {
         genesis: spine_genesis_tip(&CHAIN, &tree.state_digest(), NFT_DEPTH),
-        nft_target: BinTarget::Classical128,
+        nft_target: BinTarget::Everyday80,
         inner_profile: BinZkProfile::default(),
         circuits: &[],
     };

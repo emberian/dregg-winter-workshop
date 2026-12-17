@@ -624,7 +624,7 @@ mod tests {
             0,
             &mut tree,
             &nf0,
-            BinTarget::Classical128,
+            BinTarget::Everyday80,
             [0x11; 32],
         )
         .expect("block 0 proves");
@@ -645,7 +645,7 @@ mod tests {
             b0.stmt.post_net,
             &mut tree,
             &nf1,
-            BinTarget::Classical128,
+            BinTarget::Everyday80,
             [0x22; 32],
         )
         .expect("block 1 multi-nullifier proves");
@@ -662,7 +662,7 @@ mod tests {
             b1.stmt.post_net,
             &mut tree,
             &nf2,
-            BinTarget::Classical128,
+            BinTarget::Everyday80,
             [0x33; 32],
         )
         .expect("block 2 multi-run proves");
@@ -676,7 +676,7 @@ mod tests {
             0,
             genesis_nft,
             &[b0.clone(), b1.clone(), b2.clone()],
-            BinTarget::Classical128,
+            BinTarget::Everyday80,
         )
         .expect("full 3-block Sheetpan + SortedGapNft chain verifies");
         assert_eq!(tip_net, 1);
@@ -692,7 +692,7 @@ mod tests {
                 0,
                 genesis_nft,
                 &[b0.clone(), broken_b1, b2.clone()],
-                BinTarget::Classical128,
+                BinTarget::Everyday80,
             )
             .is_err(),
             "broken pre_nft_state chain MUST be rejected"
@@ -702,7 +702,7 @@ mod tests {
         let lied = |edit: fn(&mut SheetpanNftBlockStmt)| {
             let mut block = b1.clone();
             edit(&mut block.stmt);
-            verify_sheetpan_nft_block(&block, BinTarget::Classical128)
+            verify_sheetpan_nft_block(&block, BinTarget::Everyday80)
         };
         assert!(lied(|s| s.post_net += 1).is_err());
         assert!(lied(|s| s.pre_net += 1).is_err());
@@ -713,13 +713,13 @@ mod tests {
         let mut scratch = tree.clone();
         let overdrawn = [receipt(7000, 0, 2)];
         assert!(matches!(
-            apply_and_prove_sheetpan_nft_block(3, &PARAMS, 1, &mut scratch, &overdrawn, BinTarget::Classical128, [0x34; 32]),
+            apply_and_prove_sheetpan_nft_block(3, &PARAMS, 1, &mut scratch, &overdrawn, BinTarget::Everyday80, [0x34; 32]),
             Err(StepError::Receipt(crate::receipt_step::ReceiptStepError::Overdrawn(0)))
         ));
         let mut scratch = tree.clone();
         let late = [BushelReceipt { era: PARAMS.anchor_era - 1, ..receipt(7001, 0, 0) }];
         assert!(matches!(
-            apply_and_prove_sheetpan_nft_block(3, &PARAMS, 1, &mut scratch, &late, BinTarget::Classical128, [0x35; 32]),
+            apply_and_prove_sheetpan_nft_block(3, &PARAMS, 1, &mut scratch, &late, BinTarget::Everyday80, [0x35; 32]),
             Err(StepError::Receipt(crate::receipt_step::ReceiptStepError::DeadlinePassed(0)))
         ));
     }
@@ -737,11 +737,11 @@ mod tests {
             0,
             &mut tree,
             &[receipt(10, 9, 0), receipt(30, 0, 4)],
-            BinTarget::Classical128,
+            BinTarget::Everyday80,
             [0x50; 32],
         )
         .expect("seed block verifies");
-        verify_sheetpan_nft_block(&b0, BinTarget::Classical128).unwrap();
+        verify_sheetpan_nft_block(&b0, BinTarget::Everyday80).unwrap();
 
         // 1. Cross-block already-spent nullifier rejected cleanly by honest driver.
         assert!(
@@ -751,7 +751,7 @@ mod tests {
                 b0.stmt.post_net,
                 &mut tree,
                 &[receipt(10, 0, 0)],
-                BinTarget::Classical128,
+                BinTarget::Everyday80,
                 [0x51; 32],
             )
             .is_err(),
@@ -855,7 +855,7 @@ mod tests {
                     b0.stmt.post_net,
                     &dup_txs,
                     &forged_wit,
-                    BinTarget::Classical128,
+                    BinTarget::Everyday80,
                     [0x52; 32],
                 )
                 .is_err(),
@@ -867,7 +867,7 @@ mod tests {
                 b0.stmt.post_net,
                 &dup_txs,
                 &forged_wit,
-                BinTarget::Classical128,
+                BinTarget::Everyday80,
                 [0x52; 32],
                 false,
             );
@@ -876,7 +876,7 @@ mod tests {
             // cannot finish the proof or produces one the verifier rejects.
             if let Ok(hostile) = hostile {
                 assert!(
-                    verify_sheetpan_nft_block(&hostile, BinTarget::Classical128).is_err(),
+                    verify_sheetpan_nft_block(&hostile, BinTarget::Everyday80).is_err(),
                     "verifier MUST unconditionally reject hostile duplicate-nullifier Sheetpan block proof"
                 );
             }
@@ -897,7 +897,7 @@ mod tests {
                     b0.stmt.post_net,
                     &mismatched_txs,
                     &wit,
-                    BinTarget::Classical128,
+                    BinTarget::Everyday80,
                     [0x53; 32],
                 )
                 .is_err()
@@ -908,13 +908,13 @@ mod tests {
                 b0.stmt.post_net,
                 &mismatched_txs,
                 &wit,
-                BinTarget::Classical128,
+                BinTarget::Everyday80,
                 [0x53; 32],
                 false,
             )
             .expect("hostile prover emits mismatched receipt/nullifier proof");
             assert!(
-                verify_sheetpan_nft_block(&hostile_mismatch, BinTarget::Classical128).is_err(),
+                verify_sheetpan_nft_block(&hostile_mismatch, BinTarget::Everyday80).is_err(),
                 "cross-segment Wiring MUST unconditionally reject a receipt nullifier != nft_batch nullifier"
             );
         }

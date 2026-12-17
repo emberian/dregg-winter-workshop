@@ -900,7 +900,7 @@ mod tests {
                 transcript: None,
                 squeeze: None,
             };
-            let target = dsig_binfield::BinTarget::Classical128;
+            let target = dsig_binfield::BinTarget::Everyday80;
             let mut rng = dsig_field::rng::XofRng::from_seed([7; 32]);
             let mut tp = BinTranscript::new(b"kg");
             let mut sp = dsig_slab::SlabProver::commit(run.layout.clone(), run.words.clone(), target, b"kg", &mut tp).unwrap();

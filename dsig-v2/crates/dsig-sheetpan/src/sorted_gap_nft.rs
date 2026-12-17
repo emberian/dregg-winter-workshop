@@ -1499,8 +1499,8 @@ mod tests {
         assert_eq!(wit1.statement.post_state_digest, tree.state_digest());
         assert!(tree.contains_nullifier(&nf_first));
 
-        let proof1 = prove_batch_nullifier_insert(&wit1, BinTarget::Classical128, [0x11; 32]).unwrap();
-        verify_batch_nullifier_insert(&wit1.statement, &proof1, BinTarget::Classical128).unwrap();
+        let proof1 = prove_batch_nullifier_insert(&wit1, BinTarget::Everyday80, [0x11; 32]).unwrap();
+        verify_batch_nullifier_insert(&wit1.statement, &proof1, BinTarget::Everyday80).unwrap();
 
         // 2. Multi-insert: m = 4 sorted nullifiers ALL landing inside the SAME pre-state gap `(1000, MAX)`!
         let mut hi_nf = digest50_from_u64(0x1234_5678);
@@ -1528,8 +1528,8 @@ mod tests {
         assert_eq!(tree.leaf(4), GapLeaf { lo: batch4[2], hi: batch4[3] });
         assert_eq!(tree.leaf(5), GapLeaf { lo: batch4[3], hi: KEY_MAX });
 
-        let proof4 = prove_batch_nullifier_insert(&wit4, BinTarget::Classical128, [0x22; 32]).unwrap();
-        verify_batch_nullifier_insert(&wit4.statement, &proof4, BinTarget::Classical128).unwrap();
+        let proof4 = prove_batch_nullifier_insert(&wit4, BinTarget::Everyday80, [0x22; 32]).unwrap();
+        verify_batch_nullifier_insert(&wit4.statement, &proof4, BinTarget::Everyday80).unwrap();
 
         // 3. Multi-run batch spanning TWO different pre-state gaps `(0, 1000)` and `(2500, 999_999)`!
         let batch_multi_run = [
@@ -1544,18 +1544,18 @@ mod tests {
         assert_eq!(wit_mr.updates.len(), 5); // 2 in-place + 3 appends
         assert_eq!(wit_mr.statement.pre_state_digest, wit4.statement.post_state_digest);
         assert_eq!(wit_mr.statement.post_state_digest, tree.state_digest());
-        let proof_mr = prove_batch_nullifier_insert(&wit_mr, BinTarget::Classical128, [0x33; 32]).unwrap();
-        verify_batch_nullifier_insert(&wit_mr.statement, &proof_mr, BinTarget::Classical128).unwrap();
+        let proof_mr = prove_batch_nullifier_insert(&wit_mr, BinTarget::Everyday80, [0x33; 32]).unwrap();
+        verify_batch_nullifier_insert(&wit_mr.statement, &proof_mr, BinTarget::Everyday80).unwrap();
 
         // Wrong post_state_digest (or mismatched next_free_idx) rejected by verifier.
         let mut wrong_stmt = wit4.statement.clone();
         wrong_stmt.post_state_digest[0] ^= 1;
-        assert!(verify_batch_nullifier_insert(&wrong_stmt, &proof4, BinTarget::Classical128).is_err());
+        assert!(verify_batch_nullifier_insert(&wrong_stmt, &proof4, BinTarget::Everyday80).is_err());
 
         let mut wrong_idx_stmt = wit4.statement.clone();
         wrong_idx_stmt.post_state_digest = nft_state_digest(&wit4.post_root, wit4.post_next_free_idx + 1);
         assert!(
-            verify_batch_nullifier_insert(&wrong_idx_stmt, &proof4, BinTarget::Classical128).is_err(),
+            verify_batch_nullifier_insert(&wrong_idx_stmt, &proof4, BinTarget::Everyday80).is_err(),
             "forged next_free_idx inside post_state_digest MUST be rejected"
         );
     }
@@ -1609,13 +1609,13 @@ mod tests {
                 ],
             };
             assert!(
-                prove_batch_nullifier_insert(&forged_wit, BinTarget::Classical128, [0x44; 32]).is_err(),
+                prove_batch_nullifier_insert(&forged_wit, BinTarget::Everyday80, [0x44; 32]).is_err(),
                 "duplicate nullifier in-block MUST fail honest batch_logic strict < check"
             );
-            let hp = prove_batch_nullifier_insert_inner(&forged_wit, BinTarget::Classical128, [0x44; 32], false)
+            let hp = prove_batch_nullifier_insert_inner(&forged_wit, BinTarget::Everyday80, [0x44; 32], false)
                 .expect("hostile prover emits proof bypassing honest pre-checks");
             assert!(
-                verify_batch_nullifier_insert(&forged_wit.statement, &hp, BinTarget::Classical128).is_err(),
+                verify_batch_nullifier_insert(&forged_wit.statement, &hp, BinTarget::Everyday80).is_err(),
                 "hostile duplicate nullifier proof MUST be unconditionally rejected by verifier"
             );
         }
@@ -1654,13 +1654,13 @@ mod tests {
                 ],
             };
             assert!(
-                prove_batch_nullifier_insert(&forged_wit, BinTarget::Classical128, [0x45; 32]).is_err(),
+                prove_batch_nullifier_insert(&forged_wit, BinTarget::Everyday80, [0x45; 32]).is_err(),
                 "already-spent boundary ({label}) MUST be rejected by honest strict < check"
             );
-            let hp = prove_batch_nullifier_insert_inner(&forged_wit, BinTarget::Classical128, [0x45; 32], false)
+            let hp = prove_batch_nullifier_insert_inner(&forged_wit, BinTarget::Everyday80, [0x45; 32], false)
                 .expect("hostile prover emits proof bypassing honest pre-checks");
             assert!(
-                verify_batch_nullifier_insert(&forged_wit.statement, &hp, BinTarget::Classical128).is_err(),
+                verify_batch_nullifier_insert(&forged_wit.statement, &hp, BinTarget::Everyday80).is_err(),
                 "hostile already-spent boundary ({label}) proof MUST be unconditionally rejected by verifier"
             );
         }
@@ -1701,14 +1701,14 @@ mod tests {
                 ],
             };
             assert!(
-                prove_batch_nullifier_insert(&forged_wide, BinTarget::Classical128, [0x46; 32]).is_err(),
+                prove_batch_nullifier_insert(&forged_wide, BinTarget::Everyday80, [0x46; 32]).is_err(),
                 "wide-bracket non-adjacent gap forgery MUST be rejected by honest prover check"
             );
             let hostile_proof =
-                prove_batch_nullifier_insert_inner(&forged_wide, BinTarget::Classical128, [0x47; 32], false)
+                prove_batch_nullifier_insert_inner(&forged_wide, BinTarget::Everyday80, [0x47; 32], false)
                     .expect("hostile prover emits proof bypassing honest pre-checks");
             assert!(
-                verify_batch_nullifier_insert(&forged_wide.statement, &hostile_proof, BinTarget::Classical128)
+                verify_batch_nullifier_insert(&forged_wide.statement, &hostile_proof, BinTarget::Everyday80)
                     .is_err(),
                 "hostile wide-bracket non-adjacent gap proof MUST be unconditionally rejected by verifier"
             );
@@ -1767,18 +1767,18 @@ mod tests {
                 ],
             };
             assert!(
-                prove_batch_nullifier_insert(&forged_cross_gap, BinTarget::Classical128, [0x48; 32]).is_err(),
+                prove_batch_nullifier_insert(&forged_cross_gap, BinTarget::Everyday80, [0x48; 32]).is_err(),
                 "multi-run cross-gap boundary forgery (hi_0 > lo_1) MUST fail honest prover check"
             );
             let hp = prove_batch_nullifier_insert_inner(
                 &forged_cross_gap,
-                BinTarget::Classical128,
+                BinTarget::Everyday80,
                 [0x48; 32],
                 false,
             )
             .expect("hostile prover emits proof bypassing honest pre-checks");
             assert!(
-                verify_batch_nullifier_insert(&forged_cross_gap.statement, &hp, BinTarget::Classical128).is_err(),
+                verify_batch_nullifier_insert(&forged_cross_gap.statement, &hp, BinTarget::Everyday80).is_err(),
                 "hostile multi-run cross-gap boundary forgery (hi_0 > lo_1) MUST be unconditionally rejected by verifier"
             );
         }
@@ -1815,18 +1815,18 @@ mod tests {
                 SlotUpdateWitness { idx: 4, old_leaf: GapLeaf::EMPTY, new_leaf: upd1_new, siblings: sib1, old_root: r1, new_root: post_root },
             ];
             assert!(
-                prove_batch_nullifier_insert(&forged_idx_wit, BinTarget::Classical128, [0x49; 32]).is_err(),
+                prove_batch_nullifier_insert(&forged_idx_wit, BinTarget::Everyday80, [0x49; 32]).is_err(),
                 "forged pre_next_free_idx against honest pre_state_digest MUST fail honest check"
             );
             let hp = prove_batch_nullifier_insert_inner(
                 &forged_idx_wit,
-                BinTarget::Classical128,
+                BinTarget::Everyday80,
                 [0x49; 32],
                 false,
             )
             .expect("hostile prover emits proof bypassing honest pre-checks");
             assert!(
-                verify_batch_nullifier_insert(&forged_idx_wit.statement, &hp, BinTarget::Classical128).is_err(),
+                verify_batch_nullifier_insert(&forged_idx_wit.statement, &hp, BinTarget::Everyday80).is_err(),
                 "hostile forged next_free_idx proof MUST be unconditionally rejected by verifier"
             );
         }

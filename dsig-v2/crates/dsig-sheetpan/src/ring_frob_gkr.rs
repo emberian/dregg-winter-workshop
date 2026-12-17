@@ -864,13 +864,13 @@ mod tests {
 
         let mut xrng = XofRng::from_seed([77; 32]);
         let mut tp2 = BinTranscript::new(b"rf-uni");
-        let mut sp = SlabProver::commit(layout.clone(), words, BinTarget::Classical128, b"rf", &mut tp2).unwrap();
+        let mut sp = SlabProver::commit(layout.clone(), words, BinTarget::Everyday80, b"rf", &mut tp2).unwrap();
         let uni = UnifiedStepCo { spec: &spec, vk_digest: [0x11; 50], dynamic_values: &[], prior_claims: &[], bound: false };
         let uproof = sp.run(&uni, &mut xrng, &mut tp2).unwrap();
         let op = sp.open(&mut tp2).unwrap();
 
         let mut tv2 = BinTranscript::new(b"rf-uni");
-        let mut sv = SlabVerifier::new(layout, &op.commitment, BinTarget::Classical128, b"rf", &mut tv2).unwrap();
+        let mut sv = SlabVerifier::new(layout, &op.commitment, BinTarget::Everyday80, b"rf", &mut tv2).unwrap();
         sv.run(&uni, &uproof, &mut tv2).unwrap();
         sv.finish(&op, &mut tv2).unwrap();
     }

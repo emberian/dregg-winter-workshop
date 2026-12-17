@@ -430,7 +430,7 @@ mod tests {
         let claim = table[boundary..boundary + 25].to_vec();
         let mut rng = XofRng::from_seed([42; 32]);
         let mut tp = BinTranscript::new(b"prefix-test");
-        let mut sp = SlabProver::commit(layout.clone(), table, BinTarget::Classical128, b"t", &mut tp).unwrap();
+        let mut sp = SlabProver::commit(layout.clone(), table, BinTarget::Everyday80, b"t", &mut tp).unwrap();
         let proofs: Vec<_> = permutations.iter().map(|k| sp.run(k, &mut rng, &mut tp).unwrap()).collect();
         let prior = sp.take_claims();
         let uni = UnifiedStepCo {
@@ -443,7 +443,7 @@ mod tests {
         let proof = sp.run(&uni, &mut rng, &mut tp).unwrap();
         let op = sp.open(&mut tp).unwrap();
         let mut tv = BinTranscript::new(b"prefix-test");
-        let mut sv = SlabVerifier::new(layout.clone(), &op.commitment, BinTarget::Classical128, b"t", &mut tv).unwrap();
+        let mut sv = SlabVerifier::new(layout.clone(), &op.commitment, BinTarget::Everyday80, b"t", &mut tv).unwrap();
         for (k, p) in permutations.iter().zip(&proofs) {
             sv.run(k, p, &mut tv).unwrap();
         }

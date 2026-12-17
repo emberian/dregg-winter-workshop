@@ -786,7 +786,7 @@ mod tests {
         };
         let wire = proof.to_bytes();
         // All three regions and the links in one real Slab opening.
-        let target = BinTarget::Classical128;
+        let target = BinTarget::Everyday80;
         let co = UnifiedStepCo {
             spec: &spec,
             vk_digest: spec.spec_digest(),

@@ -2034,7 +2034,7 @@ mod tests {
             let reference_words = tbl.clone();
             let mut xrng = XofRng::from_seed([77; 32]);
             let mut tp = BinTranscript::new(b"uni-test");
-            let mut sp = SlabProver::commit(layout.clone(), tbl, BinTarget::Classical128, b"u", &mut tp).unwrap();
+            let mut sp = SlabProver::commit(layout.clone(), tbl, BinTarget::Everyday80, b"u", &mut tp).unwrap();
             let k_proof = sp.run(&keccak_co, &mut xrng, &mut tp).unwrap();
             let prior = sp.take_claims();
             assert_eq!(prior.len(), 2);
@@ -2058,7 +2058,7 @@ mod tests {
             assert_eq!(UnifiedStepProof::from_bytes(&u_proof.to_bytes()).unwrap(), u_proof);
 
             let mut tv = BinTranscript::new(b"uni-test");
-            let mut sv = SlabVerifier::new(layout.clone(), &op.commitment, BinTarget::Classical128, b"u", &mut tv).unwrap();
+            let mut sv = SlabVerifier::new(layout.clone(), &op.commitment, BinTarget::Everyday80, b"u", &mut tv).unwrap();
             sv.run(&keccak_co, &k_proof, &mut tv).map_err(|_| ())?;
             let v_prior = sv.take_claims();
             let v_uni = UnifiedStepCo { spec: &spec, vk_digest, dynamic_values: &[dyn_val], prior_claims: &v_prior, bound: false };
@@ -2088,7 +2088,7 @@ mod tests {
         let bits = Bits { layout: &f.layout, words: &f.words };
         let mut rng = XofRng::from_seed([5; 32]);
         let mut tp = BinTranscript::new(b"uni-modes");
-        let mut sp = SlabProver::commit(f.layout.clone(), f.words.clone(), BinTarget::Classical128, b"u", &mut tp).unwrap();
+        let mut sp = SlabProver::commit(f.layout.clone(), f.words.clone(), BinTarget::Everyday80, b"u", &mut tp).unwrap();
         sp.run(&f.keccak_co, &mut rng, &mut tp).unwrap();
         let prior = sp.take_claims();
         for prior_claims in [&prior[..], &[][..]] {
