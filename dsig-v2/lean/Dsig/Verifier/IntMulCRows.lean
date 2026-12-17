@@ -47,15 +47,6 @@ section spec
 
 variable {F : Type} [CommRing F] {d : Decode F} {seg : Seg} (ps : List Nat)
 
-/-- The leaves read from their slots. -/
-def slotInterp (inp : Leaf → Nat) : Interp F :=
-  ⟨fun i => X d seg (inp (.coord i)), fun tag e i => X d seg (inp (.recv tag e i)),
-    fun e => X d seg (inp (.draw e)), fun k a b => X d seg (inp (.cst k a b))⟩
-
-theorem slotInterp_in (inp : Leaf → Nat) : ∀ l, isInput l = true →
-    X d seg (inp l) = @Leaf.eval F (lawful F) (slotInterp (d := d) (seg := seg) inp) l := by
-  intro l hl; cases l <;> first | rfl | cases hl
-
 theorem take_regs (w : UInt64 → UInt64) (k : Nat) (hk : k < (recordedRoots w).1.length) :
     ((recordReceive w).2.take (recordedRoots w).1.length).getD k 0 = (recordReceive w).2.getD k 0 := by
   simp only [List.getD_eq_getElem?_getD, List.getElem?_take, hk, ite_true]
@@ -66,11 +57,11 @@ theorem take_regs (w : UInt64 → UInt64) (k : Nat) (hk : k < (recordedRoots w).
     `Decode.Lawful` and `d.ext 1 0 0 0 0 = 1` (the `BinExt320` reading), `hI` (the slots hold
     `env`'s prover messages, challenges and constants: the layout's obligation), `w = env.w`. -/
 theorem receiveRows_ok (hd : d.Lawful) (hone : d.ext 1 0 0 0 0 = 1) (inp : Leaf → Nat) (maxT n0 : Nat)
-    (env : @Env F) (hI : @AtEnv F (lawful F) (slotInterp (d := d) (seg := seg) inp) env)
+    (env : @Env F) (hI : @AtEnv F (lawful F) (slotInterp d seg inp) env)
     (h : AllHold (d := d) (w := seg) (ps := ps) (receiveRows env.w inp maxT n0).rows.toList)
     (hc : AllHold (d := d) (w := seg) (ps := ps) (receiveChecks env.w inp maxT n0).toList) :
     (@modelRun F (lawful F) env).ok = true := by
-  have z := asserts_zero ps hd hone inp maxT _ (slotInterp_in inp) n0 (recordReceive env.w).1
+  have z := asserts_slots ps hd hone inp maxT n0 (recordReceive env.w).1
     ((recordReceive env.w).2.take (recordedRoots env.w).1.length) h hc
   have hlen : (recordReceive env.w).2.length = ((recordedRoots env.w).1 ++ (recordedRoots env.w).2).length := by
     rw [recordReceive_def, linearizeAll_length]
@@ -86,13 +77,13 @@ theorem receiveRows_ok (hd : d.Lawful) (hone : d.ext 1 0 0 0 0 = 1) (inp : Leaf 
     `receiveRows_ok` without the check rows, output `k` of the recorded receiver (register
     `regs[asserts + k]`) has the form of the model run's output `k`. -/
 theorem receiveRows_out (hd : d.Lawful) (hone : d.ext 1 0 0 0 0 = 1) (inp : Leaf → Nat) (maxT n0 : Nat)
-    (env : @Env F) (hI : @AtEnv F (lawful F) (slotInterp (d := d) (seg := seg) inp) env)
+    (env : @Env F) (hI : @AtEnv F (lawful F) (slotInterp d seg inp) env)
     (h : AllHold (d := d) (w := seg) (ps := ps) (receiveRows env.w inp maxT n0).rows.toList)
     (k : Nat) (hk : k < (recordedRoots env.w).2.length) :
     fval d seg ((receiveRows env.w inp maxT n0).forms.getD
         ((recordReceive env.w).2.getD ((recordedRoots env.w).1.length + k) 0) Form.zero) =
       ((@modelRun F (lawful F) env).s.drop ((@modelRun F (lawful F) env).s.length - outCount env.w)).getD k 0 := by
-  rw [receiveRows, rows_spec ps hd hone inp maxT _ (slotInterp_in inp) n0 _ h]
+  rw [receiveRows, rows_slots ps hd hone inp maxT n0 _ h]
   exact @recordReceive_out F (lawful F) _ env hI k hk
 
 #assert_std_axioms receiveRows_ok receiveRows_out

@@ -54,17 +54,8 @@ variable {F : Type} [CommRing F] {d : Decode F} {seg : Seg} (ps : List Nat)
   (hd : d.Lawful) (hone : d.ext 1 0 0 0 0 = 1) (inp : Leaf → Nat) (maxT n0 : Nat) (x : List F)
   (hx : ∀ i : UInt64, X d seg (inp (.coord i)) = x.getD i.toNat 0)
 
-/-- The leaves read from their slots. -/
-def slotInterp : Interp F :=
-  ⟨fun i => X d seg (inp (.coord i)), fun tag e i => X d seg (inp (.recv tag e i)),
-    fun e => X d seg (inp (.draw e)), fun k a b => X d seg (inp (.cst k a b))⟩
-
 include hx in
-theorem slotInterp_at : @AtPoint F (lawful F) (slotInterp (d := d) (seg := seg) inp) x := hx
-
-theorem slotInterp_in : ∀ l, isInput l = true →
-    X d seg (inp l) = @Leaf.eval F (lawful F) (slotInterp (d := d) (seg := seg) inp) l := by
-  intro l hl; cases l <;> first | rfl | cases hl
+theorem slotInterp_at : @AtPoint F (lawful F) (slotInterp d seg inp) x := hx
 
 include hd hone hx
 
@@ -77,7 +68,7 @@ theorem weightRows_spec (w : UInt64 → UInt64) (rv wv : UInt64)
     (h : AllHold (d := d) (w := seg) (ps := ps) (weightRows w rv wv inp maxT n0).rows.toList) :
     fval d seg ((weightRows w rv wv inp maxT n0).forms.getD (recordWeight w rv wv).2 Form.zero) =
       @weightVal F (lawful F) x w rv wv := by
-  rw [weightRows, rows_spec ps hd hone inp maxT _ (slotInterp_in inp) n0 _ h]
+  rw [weightRows, rows_slots ps hd hone inp maxT n0 _ h]
   exact @recordWeight_eval F (lawful F) _ x (slotInterp_at inp x hx) w rv wv
 
 /-- **The rows compute the constant offset.** As `weightRows_spec`. -/
@@ -85,7 +76,7 @@ theorem constRows_spec (w : UInt64 → UInt64) (rv : UInt64)
     (h : AllHold (d := d) (w := seg) (ps := ps) (constRows w rv inp maxT n0).rows.toList) :
     fval d seg ((constRows w rv inp maxT n0).forms.getD (recordConst w rv).2 Form.zero) =
       @constVal F (lawful F) x w rv := by
-  rw [constRows, rows_spec ps hd hone inp maxT _ (slotInterp_in inp) n0 _ h]
+  rw [constRows, rows_slots ps hd hone inp maxT n0 _ h]
   exact @recordConst_eval F (lawful F) _ x (slotInterp_at inp x hx) w rv
 
 /-- **The rows compute the row weight.** As `weightRows_spec`. -/
@@ -93,7 +84,7 @@ theorem rowDotRows_spec (w : UInt64 → UInt64) (rv : UInt64)
     (h : AllHold (d := d) (w := seg) (ps := ps) (rowDotRows w rv inp maxT n0).rows.toList) :
     fval d seg ((rowDotRows w rv inp maxT n0).forms.getD (recordRowDot w rv).2 Form.zero) =
       @rowDotVal F (lawful F) x w rv := by
-  rw [rowDotRows, rows_spec ps hd hone inp maxT _ (slotInterp_in inp) n0 _ h]
+  rw [rowDotRows, rows_slots ps hd hone inp maxT n0 _ h]
   exact @recordRowDot_eval F (lawful F) _ x (slotInterp_at inp x hx) w rv
 
 end spec

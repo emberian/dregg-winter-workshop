@@ -150,6 +150,16 @@ def fval (f : Form) : F := termSum d w f.1 + if f.2 then 1 else 0
 /-- A program's register values, in `F`'s own operations. -/
 def vals (I : Interp F) (p : Array Step) : Array F := @replay F (lawful F) I p
 
+/-- The leaves read from the slots `inp` lays them out in: the interpretation under which the
+    input hypothesis of `rows_spec` holds by construction (`slotInterp_in`). -/
+def slotInterp (inp : Leaf → Nat) : Interp F :=
+  ⟨fun i => X d w (inp (.coord i)), fun tag e i => X d w (inp (.recv tag e i)),
+    fun e => X d w (inp (.draw e)), fun k a b => X d w (inp (.cst k a b))⟩
+
+theorem slotInterp_in (inp : Leaf → Nat) :
+    ∀ l, isInput l = true → X d w (inp l) = @Leaf.eval F (lawful F) (slotInterp d w inp) l := by
+  intro l hl; cases l <;> first | rfl | cases hl
+
 variable {d w}
 
 theorem termSum_append (xs ys : List (Nat × Nat)) :
@@ -370,6 +380,35 @@ theorem asserts_zero (n0 : Nat) (p : Array Step) (regs : List Nat)
     ∀ r ∈ regs, (vals I p).getD r 0 = 0 := fun r hr =>
   (rows_spec ps hd hone inp maxT I hin n0 p h r).symm.trans (checkRows_spec ps hd hone _ regs hc r hr)
 
-#assert_std_axioms rows_spec checkRows_spec asserts_zero fval_frobBy
+end Dsig.Sheetpan.TraceRows
+
+namespace Dsig.Sheetpan.TraceRows
+
+open Lean.Grind Dsig.Sheetpan Dsig.Sheetpan.Gen Dsig.Sheetpan.Gates Dsig.Sheetpan.GatesSound Dsig.Compiler.Trace
+
+set_option autoImplicit false
+
+section slots
+
+variable {F : Type} [CommRing F] {d : Decode F} {w : Seg} (ps : List Nat) (hd : d.Lawful)
+  (hone : d.ext 1 0 0 0 0 = 1) (inp : Leaf → Nat) (maxT n0 : Nat)
+include hd hone
+
+/-- `rows_spec` with the leaves read from their slots. -/
+theorem rows_slots (p : Array Step)
+    (h : AllHold (d := d) (w := w) (ps := ps) (rowsOf inp maxT n0 p).rows.toList) (r : Nat) :
+    fval d w ((rowsOf inp maxT n0 p).forms.getD r Form.zero) = (vals (slotInterp d w inp) p).getD r 0 :=
+  rows_spec ps hd hone inp maxT _ (slotInterp_in d w inp) n0 p h r
+
+/-- `asserts_zero` with the leaves read from their slots. -/
+theorem asserts_slots (p : Array Step) (regs : List Nat)
+    (h : AllHold (d := d) (w := w) (ps := ps) (rowsOf inp maxT n0 p).rows.toList)
+    (hc : AllHold (d := d) (w := w) (ps := ps) (checkRows (rowsOf inp maxT n0 p) regs).toList) :
+    ∀ r ∈ regs, (vals (slotInterp d w inp) p).getD r 0 = 0 :=
+  asserts_zero ps hd hone inp maxT _ (slotInterp_in d w inp) n0 p regs h hc
+
+end slots
+
+#assert_std_axioms rows_spec checkRows_spec asserts_zero fval_frobBy rows_slots asserts_slots
 
 end Dsig.Sheetpan.TraceRows

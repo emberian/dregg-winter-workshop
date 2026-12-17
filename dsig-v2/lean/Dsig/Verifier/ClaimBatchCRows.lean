@@ -1,4 +1,4 @@
-import Dsig.Verifier.ClaimBatchCRecord
+import Dsig.Verifier.ClaimBatchCRecv
 import Dsig.Sheetpan.TraceRows
 
 /-! # The compiled claim-batch weight as rows of a cycle program
@@ -58,14 +58,10 @@ theorem batchRows_spec {F : Type} [CommRing F] {d : Decode F} {seg : Seg} (ps : 
         (((@claimPoints F (lawful F) (@envAt F (lawful F) x w) K.toNat).zip vs).map
           (@ClaimBatchSpec.Shape.linClaim F (lawful F).toCommRingOps (decode w)))
         (@vecN F (lawful F) x (@rhoAt F (lawful F) (@envAt F (lawful F) x w) K) (w 2).toNat) := by
-  let I : Interp F := ⟨fun i => X d seg (inp (.coord i)), fun tag e i => X d seg (inp (.recv tag e i)),
-    fun e => X d seg (inp (.draw e)), fun k a b => X d seg (inp (.cst k a b))⟩
-  have hI : @AtPoint F (lawful F) I x := hx
-  have hin : ∀ l, isInput l = true → X d seg (inp l) = @Leaf.eval F (lawful F) I l := by
-    intro l hl; cases l <;> first | rfl | cases hl
+  have hI : @AtPoint F (lawful F) (slotInterp d seg inp) x := hx
   have h2 : @Dsig.Piop.Twist.Char2 F (lawful F) := hd.char2 1
-  rw [batchRows, rows_spec ps hd hone inp maxT I hin n0 _ h]
-  exact @recordBatch_eval F (lawful F) h2 I x hI w hok K hK vs hvs
+  rw [batchRows, rows_slots ps hd hone inp maxT n0 _ h]
+  exact @recordBatch_eval F (lawful F) h2 _ x hI w hok K hK vs hvs
 
 #assert_std_axioms batchRows_spec
 
@@ -101,5 +97,79 @@ def coordSlots : Leaf → Nat
 #guard counts (recordBatch checkW 2).1 == (96, 27, 41)
 #guard [64, 8, 2].map (fun m => cost (batchRows checkW 1 coordSlots m 64) 64) == [(14, 14), (14, 14), (15, 15)]
 #guard [64, 8, 2].map (fun m => cost (batchRows checkW 2 coordSlots m 64) 64) == [(27, 27), (27, 27), (29, 29)]
+
+/-! ## The whole receiver
+
+`receiveRows w K defer init inp maxT n0` are the rows of `ClaimBatchCRecv.recordReceive` (the
+claim batch's whole verifier, `ClaimBatchC.receive`, from the scratch list `init`) and
+`receiveChecks` its check rows. `receiveRows_ok`: on any table on which both hold, the model run
+at the environment the slots hold accepts, so (`ClaimBatchCRun.receive_model`) the rounds end at
+`e · weightAt γ claims ρ`.
+
+Cost (`#guard` below) on `checkShape`, the claims' values as inputs: one claim, 121 steps (31
+products, 46 sums), one asserted register and two outputs, 31 rows with forms of at most 8 terms
+and one check row; two claims, 168 steps (45 products, 67 sums), 45 rows and one check row. -/
+
+/-- The rows of the claim batch's receiver. -/
+def receiveRows (w : UInt64 → UInt64) (K : UInt64) (defer : Bool) (init : Array Tree) (inp : Leaf → Nat)
+    (maxT n0 : Nat) : RSt :=
+  rowsOf inp maxT n0 (ClaimBatchCRecv.recordReceive w K defer init).1
+
+/-- Its check rows. -/
+def receiveChecks (w : UInt64 → UInt64) (K : UInt64) (defer : Bool) (init : Array Tree) (inp : Leaf → Nat)
+    (maxT n0 : Nat) : Array Dsig.Sheetpan.Gen.TRow :=
+  checkRows (receiveRows w K defer init inp maxT n0)
+    ((ClaimBatchCRecv.recordReceive w K defer init).2.take (ClaimBatchCRecv.recordedRoots w K defer init).1.length)
+
+/-- **The rows make the claim batch's receiver accept.** On a table on which every row and check
+    row of the recorded `ClaimBatchC.receive` holds, the model run from the starting values
+    `init` reads accepts. Hypotheses: `Decode.Lawful`, `d.ext 1 0 0 0 0 = 1`, and `hI` (the slots
+    hold `env`'s point, messages and challenges, and `env`'s zero test is `false`: the layout's
+    obligation). -/
+theorem receiveRows_ok {F : Type} [CommRing F] {d : Decode F} {seg : Seg} (ps : List Nat)
+    (hd : d.Lawful) (hone : d.ext 1 0 0 0 0 = 1) (inp : Leaf → Nat) (maxT n0 : Nat)
+    (env : @ClaimBatchCDyn.Env F (lawful F)) (hI : @ClaimBatchCRecv.AtEnv F (lawful F) (slotInterp d seg inp) env)
+    (K : UInt64) (defer : Bool) (init : Array Tree)
+    (h : AllHold (d := d) (w := seg) (ps := ps) (receiveRows (@ClaimBatchCDyn.Env.w F (lawful F) env) K defer init inp maxT n0).rows.toList)
+    (hc : AllHold (d := d) (w := seg) (ps := ps) (receiveChecks (@ClaimBatchCDyn.Env.w F (lawful F) env) K defer init inp maxT n0).toList) :
+    (@ClaimBatchCRecv.modelRun F (lawful F) env K defer
+      (init.toList.map (@Tree.eval F (lawful F) (slotInterp d seg inp)))).ok = true := by
+  have z := asserts_slots ps hd hone inp maxT n0 (ClaimBatchCRecv.recordReceive (@ClaimBatchCDyn.Env.w F (lawful F) env) K defer init).1 _ h hc
+  have hlen : (ClaimBatchCRecv.recordReceive (@ClaimBatchCDyn.Env.w F (lawful F) env) K defer init).2.length =
+      ((ClaimBatchCRecv.recordedRoots (@ClaimBatchCDyn.Env.w F (lawful F) env) K defer init).1 ++
+        (ClaimBatchCRecv.recordedRoots (@ClaimBatchCDyn.Env.w F (lawful F) env) K defer init).2).length := by
+    rw [ClaimBatchCRecv.recordReceive_def, linearizeAll_length]
+  rw [List.length_append] at hlen
+  refine (@ClaimBatchCRecv.recordReceive_ok F (lawful F) _ env hI K defer init).2 fun k hk => ?_
+  refine z _ ?_
+  have ht : ((ClaimBatchCRecv.recordReceive (@ClaimBatchCDyn.Env.w F (lawful F) env) K defer init).2.take
+      (ClaimBatchCRecv.recordedRoots (@ClaimBatchCDyn.Env.w F (lawful F) env) K defer init).1.length).getD k 0 =
+        (ClaimBatchCRecv.recordReceive (@ClaimBatchCDyn.Env.w F (lawful F) env) K defer init).2.getD k 0 := by
+    simp only [List.getD_eq_getElem?_getD, List.getElem?_take, hk, ite_true]
+  rw [← ht, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by rw [List.length_take]; omega)]
+  exact List.getElem_mem _
+
+#assert_std_axioms receiveRows_ok
+
+/-- The claims' values as inputs: entry `i` of the starting list is the leaf `cst 2 i 0`. -/
+def claimInit (K : Nat) : Array Tree := ((List.range K).map fun i => Tree.leaf (.cst 2 (UInt64.ofNat i) 0)).toArray
+
+/-- Coordinates, received values, challenges and claim values in distinct slots. -/
+def recvSlots : Leaf → Nat
+  | .coord i => i.toNat
+  | .recv tag d i => 10000 + 1000 * tag + 10 * d + i
+  | .draw d => 5000 + d
+  | .cst _ a _ => 6000 + a.toNat
+  | _ => 0
+
+/-- Asserted and output trees, program counts, rows at forms of at most 8 terms and check rows. -/
+def recvCost (K : Nat) : (Nat × Nat) × (Nat × Nat × Nat) × Nat × Nat :=
+  let roots := ClaimBatchCRecv.recordedRoots checkW (UInt64.ofNat K) false (claimInit K)
+  let p := linearizeAll (roots.1 ++ roots.2)
+  let st := rowsOf recvSlots 8 20000 p.1
+  ((roots.1.length, roots.2.length), counts p.1, st.rows.size, (checkRows st (p.2.take roots.1.length)).size)
+
+#guard recvCost 1 == ((1, 2), (121, 31, 46), 31, 1)
+#guard recvCost 2 == ((1, 2), (168, 45, 67), 45, 1)
 
 end Dsig.Verifier.ClaimBatchCRows
