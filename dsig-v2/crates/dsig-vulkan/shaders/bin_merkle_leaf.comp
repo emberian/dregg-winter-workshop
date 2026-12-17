@@ -10,8 +10,8 @@
 //
 // Two input layouts via `pc.row_stride`:
 //   * `row_stride == 0`: contiguous fiber-major `rows[j * leaf_words + k]` (monolithic Stage-0
-//     GF(2^64) fibers and inner-stage BinExt fibers). Uses 16-word (128 B cache-line coalesced)
-//     LDS tiles so consecutive threads read unit-stride bursts regardless of `leaf_words`.
+//     GF(2^64) fibers and inner-stage BinExt fibers), staged one 17-word rate block of 64 leaves
+//     at a time through LDS so the workgroup reads each leaf's words as one burst.
 //   * `row_stride != 0`: row-major matrix `rows[k * row_stride + j]` (PrefixBinPcs L-row Stage-0
 //     codewords). Consecutive threads `j` read unit-stride directly with zero transpose or LDS.
 
@@ -32,26 +32,20 @@ layout(push_constant) uniform Push {
 const uint64_t BIN_DOMAIN_LEAF = 0x1Aul;
 const uint64_t BIN_PAD_END = 0x8000000000000000ul;
 
+// 64 leaves x one 17-word rate block.
 shared uint64_t sh_tile[64 * 17];
 
-void absorb_word(inout uint64_t a[25], inout uint pos, uint64_t v) {
-    [[unroll]] for (uint w = 0u; w < 17u; ++w) {
-        if (w == pos) {
-            a[w] ^= v;
-        }
-    }
-    pos += 1u;
-    if (pos == 17u) {
-        keccak_p(a, 12u);
-        pos = 0u;
-    }
+// The message is the leaf's `W = leaf_words` words and its address word, then the domain byte and
+// the final pad bit: `(W + 1) / 17 + 1` blocks, every block absorbed at static lane indices (the
+// domain byte's lane `(W + 1) % 17` is the same for every leaf). Word `idx` of the message:
+uint64_t message_word(uint idx, uint64_t addr, uint64_t data) {
+    return idx < pc.leaf_words ? data : (idx == pc.leaf_words ? addr : 0ul);
 }
 
-void finalize_and_store(inout uint64_t a[25], uint pos, uint leaf_idx) {
-    uint64_t addr = (uint64_t(pc.tree_id) << 56) | uint64_t(leaf_idx);
-    absorb_word(a, pos, addr);
+void absorb_last_and_store(inout uint64_t a[25], uint leaf_idx) {
+    uint dom = (pc.leaf_words + 1u) % 17u;
     [[unroll]] for (uint w = 0u; w < 17u; ++w) {
-        if (w == pos) {
+        if (w == dom) {
             a[w] ^= BIN_DOMAIN_LEAF;
         }
     }
@@ -66,30 +60,37 @@ void finalize_and_store(inout uint64_t a[25], uint pos, uint leaf_idx) {
 void main() {
     uint t = gl_LocalInvocationID.x;
     uint total_wgs = (pc.leaves + 63u) >> 6u;
+    uint blocks = (pc.leaf_words + 1u) / 17u + 1u;
+    uint64_t tree_hi = uint64_t(pc.tree_id) << 56;
 
     if (pc.row_stride != 0u) {
-        // Row-major layout: rows[k * row_stride + j], 100% coalesced across j.
+        // Row-major layout: rows[k * row_stride + j], coalesced across j.
         for (uint wg = gl_WorkGroupID.x; wg < total_wgs; wg += gl_NumWorkGroups.x) {
             uint j = wg * 64u + t;
             if (j >= pc.leaves) {
                 continue;
             }
+            uint64_t addr = tree_hi | uint64_t(j);
             uint64_t a[25];
             [[unroll]] for (uint w = 0u; w < 25u; ++w) {
                 a[w] = 0ul;
             }
-            uint pos = 0u;
-            for (uint k = 0u; k < pc.leaf_words; ++k) {
-                absorb_word(a, pos, rows[k * pc.row_stride + j]);
+            for (uint bi = 0u; bi < blocks; ++bi) {
+                [[unroll]] for (uint w = 0u; w < 17u; ++w) {
+                    uint idx = bi * 17u + w;
+                    uint64_t data = idx < pc.leaf_words ? rows[idx * pc.row_stride + j] : 0ul;
+                    a[w] ^= message_word(idx, addr, data);
+                }
+                if (bi + 1u < blocks) {
+                    keccak_p(a, 12u);
+                }
             }
-            finalize_and_store(a, pos, j);
+            absorb_last_and_store(a, j);
         }
         return;
     }
 
-    // Contiguous fiber-major layout: cooperatively tile 16 words (128 B) per leaf through LDS.
-    uint g = t >> 4u;
-    uint lane = t & 15u;
+    // Contiguous fiber-major layout: each block's 17 words of 64 leaves staged through LDS.
     for (uint wg = gl_WorkGroupID.x; wg < total_wgs; wg += gl_NumWorkGroups.x) {
         uint wg_base = wg * 64u;
         uint j = wg_base + t;
@@ -97,26 +98,26 @@ void main() {
         [[unroll]] for (uint w = 0u; w < 25u; ++w) {
             a[w] = 0ul;
         }
-        uint pos = 0u;
-        for (uint k0 = 0u; k0 < pc.leaf_words; k0 += 16u) {
-            uint tile_w = min(16u, pc.leaf_words - k0);
-            for (uint r_off = 0u; r_off < 64u; r_off += 4u) {
-                uint r = r_off + g;
-                uint leaf_idx = wg_base + r;
-                if (leaf_idx < pc.leaves && lane < tile_w) {
-                    sh_tile[r * 17u + lane] = rows[leaf_idx * pc.leaf_words + k0 + lane];
-                }
+        for (uint bi = 0u; bi < blocks; ++bi) {
+            for (uint e = t; e < 64u * 17u; e += 64u) {
+                uint r = e / 17u;
+                uint w = e - 17u * r;
+                uint idx = bi * 17u + w;
+                uint leaf = wg_base + r;
+                uint64_t data = (leaf < pc.leaves && idx < pc.leaf_words) ? rows[leaf * pc.leaf_words + idx] : 0ul;
+                sh_tile[e] = message_word(idx, tree_hi | uint64_t(leaf), data);
             }
             barrier();
-            if (j < pc.leaves) {
-                for (uint c = 0u; c < tile_w; ++c) {
-                    absorb_word(a, pos, sh_tile[t * 17u + c]);
-                }
+            [[unroll]] for (uint w = 0u; w < 17u; ++w) {
+                a[w] ^= sh_tile[t * 17u + w];
             }
             barrier();
+            if (bi + 1u < blocks) {
+                keccak_p(a, 12u);
+            }
         }
         if (j < pc.leaves) {
-            finalize_and_store(a, pos, j);
+            absorb_last_and_store(a, j);
         }
     }
 }
