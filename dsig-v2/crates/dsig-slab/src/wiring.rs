@@ -769,7 +769,25 @@ impl Wiring {
             (Vec::new(), Vec::new())
         };
         let eq_r6_rho6 = if r.len() >= 6 { eq_inner_prefix(&r[..6], &rho[..6], 64) } else { BinExt::ZERO };
-        let at_word = |w: usize| w_lo[w & w_lo_mask] * w_hi[w >> wh];
+        // `eq(rho[6..], w)`, skipping the product when the high factor is zero: at a block's
+        // point the selector coordinates are 0 or 1, and every word outside the block has a zero
+        // high factor, so its terms are zero exactly.
+        let at_word = |w: usize| {
+            let hi = w_hi[w >> wh];
+            if hi == BinExt::ZERO { BinExt::ZERO } else { w_lo[w & w_lo_mask] * hi }
+        };
+        // `dp[0] eq(rho[6..], w) + dp[1] eq(rho[6..], w + 1)`: a run's weight from its bit DP.
+        let run_at = |dp: [BinExt; 2], w: usize| {
+            let a = at_word(w);
+            let mut v = if a == BinExt::ZERO { BinExt::ZERO } else { dp[0] * a };
+            if dp[1] != BinExt::ZERO {
+                let b = at_word(w + 1);
+                if b != BinExt::ZERO {
+                    v ^= dp[1] * b;
+                }
+            }
+            v
+        };
 
         let mut total = BinExt::ZERO;
         // A bit copied down a SIMD column has address lane + stride * wire.
@@ -950,20 +968,15 @@ impl Wiring {
                             let n = end - start;
                             let mut e_buf = [BinExt::ZERO; BATCH];
                             let mut v_buf = [BinExt::ZERO; BATCH];
-                            ek.fill_range(start, &mut e_buf[..n]);
                             for (k, &(p, q, len)) in self.subword_copies[start..end].iter().enumerate() {
-                                let dp_p = dp_cache[(p & 63) * 65 + len as usize].unwrap();
-                                let mut vp = dp_p[0] * at_word(p >> 6);
-                                if dp_p[1] != BinExt::ZERO {
-                                    vp ^= dp_p[1] * at_word((p >> 6) + 1);
-                                }
-                                let dp_q = dp_cache[(q & 63) * 65 + len as usize].unwrap();
-                                let mut vq = dp_q[0] * at_word(q >> 6);
-                                if dp_q[1] != BinExt::ZERO {
-                                    vq ^= dp_q[1] * at_word((q >> 6) + 1);
-                                }
+                                let vp = run_at(dp_cache[(p & 63) * 65 + len as usize].unwrap(), p >> 6);
+                                let vq = run_at(dp_cache[(q & 63) * 65 + len as usize].unwrap(), q >> 6);
                                 v_buf[k] = vp ^ vq;
                             }
+                            if v_buf[..n].iter().all(|&v| v == BinExt::ZERO) {
+                                return acc;
+                            }
+                            ek.fill_range(start, &mut e_buf[..n]);
                             acc ^ dot(&e_buf[..n], &v_buf[..n])
                         },
                         |a, b| a ^ b,
@@ -990,15 +1003,13 @@ impl Wiring {
                             let n = end - start;
                             let mut e_buf = [BinExt::ZERO; BATCH];
                             let mut v_buf = [BinExt::ZERO; BATCH];
-                            ek.fill_range(start, &mut e_buf[..n]);
                             for (k, &(p, _, len)) in self.subword_fixed[start..end].iter().enumerate() {
-                                let dp_p = dp_cache[(p & 63) * 65 + len as usize].unwrap();
-                                let mut vp = dp_p[0] * at_word(p >> 6);
-                                if dp_p[1] != BinExt::ZERO {
-                                    vp ^= dp_p[1] * at_word((p >> 6) + 1);
-                                }
-                                v_buf[k] = vp;
+                                v_buf[k] = run_at(dp_cache[(p & 63) * 65 + len as usize].unwrap(), p >> 6);
                             }
+                            if v_buf[..n].iter().all(|&v| v == BinExt::ZERO) {
+                                return acc;
+                            }
+                            ek.fill_range(start, &mut e_buf[..n]);
                             acc ^ dot(&e_buf[..n], &v_buf[..n])
                         },
                         |a, b| a ^ b,
