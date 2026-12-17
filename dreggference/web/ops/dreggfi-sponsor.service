@@ -7,6 +7,7 @@ StartLimitBurst=6
 [Service]
 WorkingDirectory=%h/.local/lib/dreggfi-inference
 Environment=DSIG_THREADS=2 RAYON_NUM_THREADS=2
+Environment=DREGG_NETWORK=%h/.local/lib/dreggfi-inference/network.json
 ExecStartPre=/usr/bin/test -s sponsor/book.json
 ExecStart=%h/.local/lib/dreggfi-inference/bin/payword-settlement sponsor --worker http://127.0.0.1:47926 --state sponsor --max-tabs 32 --fee-limit 25600000 --worker-owner 1ee8420d7fa211d27f34b1403ae5e3e355976299f26b0b9b06393089eab69191 --devnet-payer /tank/dreggfi/devnet/keys/relayer.json --helius
 UMask=0077

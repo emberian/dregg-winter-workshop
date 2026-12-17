@@ -1,24 +1,29 @@
 use super::*;
 use dreggference_node::chain::payword::sbf_key_digest;
 use dreggference_wire::pool5_payword::ShieldedPayWordPayer;
+/// The PayWord key account the fixture deployment names.
+const TEST_VK: Address = Address::new_from_array([12; 32]);
+
 #[path = "../../inference_funding/bank.rs"]
 #[allow(dead_code)]
 mod bank;
 
 #[test]
-fn devnet_pins_and_private_grants_are_checked() {
-    let mut cfg = Config::new(Hex([10; 32]));
-    let pool = cfg.pool().unwrap();
-    assert_eq!(
-        pool5_pda(&pool.program, &pool.pool_id).0.to_string(),
-        "BYu5TXc1CJLw1Z5GjFmAauyXVNuQ7CrpGx6PH4HY5Bwc"
-    );
-    assert_eq!(
-        hex(&pool.scope),
-        "704a8d9fd26d31b68595ca13470485450f9576e586709dfe8016873750bd6034"
-    );
+fn deployment_pins_and_private_grants_are_checked() {
+    let description = dreggference_node::network::Description::read(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/ops/network/devnet.json"),
+        None,
+    )
+    .unwrap();
+    let deployment = Deployment::from_description(&description).unwrap();
+    let mut cfg = Config::new(&deployment, Hex([10; 32]));
+    let pool = cfg.pool(&deployment).unwrap();
+    pool.check_genesis(deployment.genesis.as_array()).unwrap();
+    let mut other = deployment.clone();
+    other.pool.pool_id[0] ^= 1;
+    assert!(cfg.pool(&other).is_err());
     cfg.unit_price += 1;
-    assert!(cfg.pool().is_err());
+    assert!(cfg.pool(&deployment).is_err());
     let (mut grant, _, _) = fixture(TICKS_PER_TOKEN);
     let bytes = serde_json::to_vec(&grant).unwrap();
     assert!(bytes.len() < 16384);
@@ -137,7 +142,7 @@ fn independent_collect_and_timeout() {
         bank::at_url(&b.keys, response, |url| {
             let mut rpc = RpcChainClient::new(&url).unwrap();
             settle(
-                dir, &b.pool, &mut rpc, &grant, terms, &buyer, collect, 3, 18,
+                dir, &b.pool, TEST_VK, &mut rpc, &grant, terms, &buyer, collect, 3, 18,
             )
             .map_err(|e| e.to_string())
         })
@@ -168,7 +173,7 @@ fn independent_collect_and_timeout() {
             let original = private_bytes(&dir.join("payout.salt")).unwrap();
             fs::rename(dir.join("payout.salt"), dir.join("test-only-backup")).unwrap();
             let recover = |key: &FaceIdPrfCustody, nf, k| {
-                recovery::worker_delivery(dir, &b.pool, key, terms, nf, k)
+                recovery::worker_delivery(dir, &b.pool, TEST_VK, key, terms, nf, k)
             };
             let note = recover(&b.worker, b.nf, ticks).unwrap();
             assert!(note.salt.as_slice() == original.as_slice());

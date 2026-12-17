@@ -18,7 +18,18 @@ use std::{
 };
 
 const OWNER: [u8; 32] = [0x12; 32];
-const SIG: &str = "3333333333333333333333333333333333333333333333333333333333333333333333333333333333333333";
+
+/// The deployment of the committed Devnet description.
+fn deployment() -> Deployment {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/ops/network/devnet.json");
+    Deployment::from_description(
+        &dreggference_node::network::Description::read(&path, None).unwrap(),
+    )
+    .unwrap()
+}
+const SIG: &str =
+    "3333333333333333333333333333333333333333333333333333333333333333333333333333333333333333";
 
 /// One discovery envelope with the canonical 512-byte bucket length.
 fn discovery() -> Vec<u8> {
@@ -29,7 +40,9 @@ fn discovery() -> Vec<u8> {
 }
 
 fn ordered() -> Vec<Vec<u8>> {
-    (0..2).map(|slot| frame_v3(&discovery(), 0, slot).unwrap()).collect()
+    (0..2)
+        .map(|slot| frame_v3(&discovery(), 0, slot).unwrap())
+        .collect()
 }
 
 struct Claim {
@@ -80,12 +93,13 @@ impl Claim {
             settle_mode: self.mode,
             memo_hash: memo,
         };
-        let pool = workshop::pool();
+        let deployment = deployment();
+        let pool = deployment.pool;
         json!({
             "job": {
                 "route": {
                     "program": pool.program.to_bytes(), "pool_id": pool.pool_id,
-                    "verifier": pool.verifier.to_bytes(), "vk": workshop::vk().to_bytes(),
+                    "verifier": pool.verifier.to_bytes(), "vk": deployment.vk.to_bytes(),
                     "recipient": self.recipient, "recipient_token": null, "memo_hash": memo,
                 },
                 "scope": pool.scope, "tier": 1, "args": args.encode_bytes().to_vec(), "proof": [],
@@ -105,33 +119,48 @@ fn raw(v: &Value) -> Vec<u8> {
 #[test]
 fn pins_hold_before_the_signer() {
     let valid = Claim::full().json();
-    validate(&raw(&valid), &OWNER).unwrap();
-    assert!(validate(&raw(&valid), &[0x13; 32]).is_err());
-    for field in ["program", "pool_id", "verifier", "vk", "recipient", "recipient_token"] {
+    validate(&raw(&valid), &deployment(), &OWNER).unwrap();
+    assert!(validate(&raw(&valid), &deployment(), &[0x13; 32]).is_err());
+    for field in [
+        "program",
+        "pool_id",
+        "verifier",
+        "vk",
+        "recipient",
+        "recipient_token",
+    ] {
         let mut changed = valid.clone();
         changed["job"]["route"][field] = json!(vec![9u8; 32]);
-        assert!(validate(&raw(&changed), &OWNER).is_err(), "{field}");
+        assert!(
+            validate(&raw(&changed), &deployment(), &OWNER).is_err(),
+            "{field}"
+        );
     }
     // Opcode, the worker's proceeds commitment and the settlement mode.
     for offset in [0, 65, 137] {
         let mut changed = valid.clone();
         let byte = changed["job"]["args"][offset].as_u64().unwrap();
         changed["job"]["args"][offset] = json!(byte ^ 1);
-        assert!(validate(&raw(&changed), &OWNER).is_err(), "{offset}");
+        assert!(
+            validate(&raw(&changed), &deployment(), &OWNER).is_err(),
+            "{offset}"
+        );
     }
     let mut changed = valid.clone();
     changed["job"]["tier"] = json!(2);
-    assert!(validate(&raw(&changed), &OWNER).is_err());
+    assert!(validate(&raw(&changed), &deployment(), &OWNER).is_err());
     let mut changed = valid;
     changed["job"]["scope"] = json!(vec![9u8; 32]);
-    assert!(validate(&raw(&changed), &OWNER).is_err());
-    let error = validate(&Claim::timeout().bytes(), &OWNER).err().unwrap();
+    assert!(validate(&raw(&changed), &deployment(), &OWNER).is_err());
+    let error = validate(&Claim::timeout().bytes(), &deployment(), &OWNER)
+        .err()
+        .unwrap();
     assert!(error.contains("never timeout"), "{error}");
 }
 
 #[test]
 fn partial_close_binds_both_deliveries_in_order() {
-    validate(&Claim::partial().bytes(), &OWNER).unwrap();
+    validate(&Claim::partial().bytes(), &deployment(), &OWNER).unwrap();
     let both = ordered();
     let reversed: Vec<_> = both.iter().rev().cloned().collect();
     for envelopes in [vec![both[0].clone()], reversed, vec![discovery()]] {
@@ -139,17 +168,17 @@ fn partial_close_binds_both_deliveries_in_order() {
             envelopes,
             ..Claim::partial()
         };
-        assert!(validate(&claim.bytes(), &OWNER).is_err());
+        assert!(validate(&claim.bytes(), &deployment(), &OWNER).is_err());
     }
     let full = Claim {
         envelopes: both,
         ..Claim::full()
     };
-    assert!(validate(&full.bytes(), &OWNER).is_err());
+    assert!(validate(&full.bytes(), &deployment(), &OWNER).is_err());
     // Deliveries changed after the memo was bound are refused on parsing.
     let mut changed = Claim::full().json();
     changed["envelopes"][0][100] = json!(1);
-    assert!(validate(&raw(&changed), &OWNER).is_err());
+    assert!(validate(&raw(&changed), &deployment(), &OWNER).is_err());
 }
 
 /// A worker host reachable only in memory.
@@ -217,6 +246,7 @@ fn state(budget: u64, max_tabs: usize) -> (tempfile::TempDir, Options) {
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     SponsorBook::create(&dir.path().join("book.json"), key().pubkey(), budget).unwrap();
     let options = Options {
+        deployment: deployment(),
         state: dir.path().into(),
         owner: OWNER,
         max_tabs,
@@ -297,7 +327,11 @@ fn a_second_unresolved_claim_or_a_mislabelled_package_stops_the_sponsor() {
     // Two names, one content: counted once by content.
     assert_eq!(inventory(&o.state).unwrap().len(), 1);
     let other = Claim::partial().bytes();
-    persist(&o.state.join(format!("{}.package", "cc".repeat(32))), &other).unwrap();
+    persist(
+        &o.state.join(format!("{}.package", "cc".repeat(32))),
+        &other,
+    )
+    .unwrap();
     assert!(matches!(step(&o, &worker, &chain), Err(Fault::Stop(_))));
     assert_eq!(chain.1.get(), 0);
 }
@@ -344,7 +378,10 @@ fn supervisor() -> Supervisor {
             let mut line = String::new();
             input.read_line(&mut line).unwrap();
             let mut words = line.split(' ');
-            let (method, path) = (words.next().unwrap().to_owned(), words.next().unwrap().to_owned());
+            let (method, path) = (
+                words.next().unwrap().to_owned(),
+                words.next().unwrap().to_owned(),
+            );
             let (mut length, mut signature) = (0, None);
             loop {
                 let mut header = String::new();
@@ -449,7 +486,10 @@ fn both_halves_over_loopback_settle_only_after_the_hosts_own_reading() {
     fs::remove_file(other.join("settlement.json")).unwrap();
     host.lease("36", &Claim::timeout().bytes());
     let error = step(&o, &sponsor, &chain).unwrap_err();
-    assert!(matches!(&error, Fault::Stop(m) if m.contains("never timeout")), "{error:?}");
+    assert!(
+        matches!(&error, Fault::Stop(m) if m.contains("never timeout")),
+        "{error:?}"
+    );
     assert_eq!(inventory(&o.state).unwrap().len(), 1);
     assert_eq!(chain.1.get(), 1);
 }

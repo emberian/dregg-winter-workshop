@@ -13,14 +13,8 @@ mod recovery;
 mod wallet;
 
 use dreggference_node::{
-    chain::{
-        payword::Route,
-        ChainClient, RpcChainClient,
-    },
-    inference_funding::{
-        workshop::{self, GENESIS, POOL_ID, PROGRAM, RPC, VERIFIER, VK},
-        FundingObserver, FundingPool,
-    },
+    chain::{payword::Route, ChainClient, RpcChainClient},
+    inference_funding::{Deployment, FundingObserver, FundingPool},
     paid_service::SettlementPackage,
 };
 use dreggference_sdk::{
@@ -49,7 +43,8 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const USAGE: &str =
     "inference-tab wallet DIR                         Create owner.prf and print public owner
 inference-tab config DIR WORKER_OWNER_HEX [SPONSOR_KEY_HEX]
-  Pin the workshop offer. An operator also names its fee sponsor's public key
+  Pin the Solana deployment of the network description named by DREGG_NETWORK
+  and the worker offer. Every later command reads the same description. An operator also names its fee sponsor's public key
   and address, which the supervisor reads from the same file.
 inference-tab check DIR                           Check worker and Devnet deployment
 inference-tab fund DIR --devnet-payer KEYPAIR --max-lamports LIMIT [--tokens COUNT]
@@ -128,13 +123,13 @@ fn word(s: &str) -> Result<Word> {
 }
 
 impl Config {
-    fn new(worker_owner: Word) -> Self {
+    fn new(deployment: &Deployment, worker_owner: Word) -> Self {
         Self {
-            rpc_url: RPC.into(),
-            program: PROGRAM.into(),
-            verifier: VERIFIER.into(),
-            pool_id: POOL_ID.into(),
-            vk: VK.into(),
+            rpc_url: deployment.rpc.clone(),
+            program: deployment.pool.program.to_string(),
+            verifier: deployment.pool.verifier.to_string(),
+            pool_id: hex(&deployment.pool.pool_id),
+            vk: deployment.vk.to_string(),
             worker_owner,
             unit_price: PRICE,
             max_ticks: MAX_TICKS,
@@ -142,20 +137,34 @@ impl Config {
         }
     }
 
-    fn pool(&self) -> Result<FundingPool> {
-        if self.program != PROGRAM
-            || self.verifier != VERIFIER
-            || self.vk != VK
-            || self.pool_id != POOL_ID
+    /// The pool of `deployment`, which must be the one this wallet was configured for.
+    fn pool(&self, deployment: &Deployment) -> Result<FundingPool> {
+        if self.program != deployment.pool.program.to_string()
+            || self.verifier != deployment.pool.verifier.to_string()
+            || self.vk != deployment.vk.to_string()
+            || self.pool_id != hex(&deployment.pool.pool_id)
             || self.worker_owner.0 == [0; 32]
             || self.unit_price != PRICE
             || !valid_ticks(self.max_ticks)
-            || self.rpc_url != RPC
+            || self.rpc_url != deployment.rpc
         {
-            return Err("unexpected Devnet deployment or worker terms".into());
+            return Err(
+                "wallet configured for another deployment, or unexpected worker terms".into(),
+            );
         }
-        Ok(workshop::pool())
+        Ok(deployment.pool)
     }
+}
+
+/// The RPC must serve the cluster whose genesis the pool's scope binds.
+fn check_cluster(pool: &FundingPool, rpc: &mut RpcChainClient) -> Result<()> {
+    let genesis: Address = rpc
+        .verify_not_mainnet()?
+        .parse()
+        .map_err(|_| "unreadable genesis hash")?;
+    pool.check_genesis(genesis.as_array())
+        .map_err(|_| "RPC serves another cluster than the deployment")?;
+    Ok(())
 }
 
 fn save(dir: &Path, name: &str, bytes: &[u8], replace: bool) -> Result<()> {
@@ -359,6 +368,7 @@ fn deliver(dir: &Path, grant: &Grant, terms: Terms, frame: &[u8]) -> Result<u8> 
 fn settle(
     dir: &Path,
     pool: &FundingPool,
+    vk: Address,
     rpc: &mut RpcChainClient,
     grant: &Grant,
     terms: Terms,
@@ -380,7 +390,7 @@ fn settle(
         program: pool.program.to_bytes(),
         pool_id: pool.pool_id,
         verifier: pool.verifier.to_bytes(),
-        vk: VK.parse::<Address>()?.to_bytes(),
+        vk: vk.to_bytes(),
         recipient: if collect {
             me.owner_root
         } else {
@@ -461,11 +471,12 @@ fn run(args: &[String]) -> Result<()> {
             return Ok(());
         }
         ("config", [worker, sponsor @ ..]) if sponsor.len() <= 1 => {
-            let mut cfg = Config::new(word(worker)?);
+            let deployment = Deployment::from_env()?;
+            let mut cfg = Config::new(&deployment, word(worker)?);
             if let [key] = sponsor {
                 cfg.sponsor_key = Some(word(key)?);
             }
-            cfg.pool()?;
+            cfg.pool(&deployment)?;
             return save(dir, "deployment.json", &serde_json::to_vec(&cfg)?, false);
         }
         ("fund", [payer, _, limit, _, tail @ ..])
@@ -481,7 +492,8 @@ fn run(args: &[String]) -> Result<()> {
         _ => return Err(USAGE.into()),
     }
     let cfg: Config = private_json(&dir.join("deployment.json"))?;
-    let pool = cfg.pool()?;
+    let deployment = Deployment::from_env()?;
+    let pool = cfg.pool(&deployment)?;
     let mut rpc = RpcChainClient::new(if helius {
         helius::helius_endpoint()?
     } else {
@@ -496,12 +508,13 @@ fn run(args: &[String]) -> Result<()> {
         return Err("wrong wallet for this role".into());
     }
     if cmd == "check" {
-        return deposit::check(&pool, &mut rpc);
+        return deposit::check(&pool, deployment.vk, &mut rpc);
     }
     if cmd == "fund" {
         return deposit::fund(
             dir,
             &pool,
+            deployment.vk,
             &mut rpc,
             worker,
             &me,
@@ -538,6 +551,7 @@ fn run(args: &[String]) -> Result<()> {
         return recovery::proceeds(
             dir,
             &pool,
+            deployment.vk,
             &mut rpc,
             &grant,
             terms,
@@ -560,6 +574,7 @@ fn run(args: &[String]) -> Result<()> {
         return settle(
             dir,
             &pool,
+            deployment.vk,
             &mut rpc,
             &grant,
             terms,

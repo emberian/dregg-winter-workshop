@@ -24,9 +24,9 @@ int-market	dreggference-node	lib	-	market_network funding_peer paid_service::ses
 int-sponsor	dreggference-lease	bin:supervisor	-	-	light	-	-
 int-sponsor	dreggference-lease	test:solana_recover	-	-	light	-	-
 int-sponsor	dreggference-lease	test:sponsor_desk	-	-	light	-	-
-int-sponsor	dreggference-node	bin:inference-tab	-	devnet_pins	light	-	-
-int-sponsor	dreggference-node	bin:payword-settlement	-	sponsor	light	-	-
-int-sponsor	dreggference-node	lib	-	the_pool_is_the_one_the_retired_sponsor_script_pinned	light	-	-
+mesh	dreggference-node	bin:inference-tab	-	deployment_pins_and_private_grants_are_checked	light	-	-
+mesh	dreggference-node	bin:payword-settlement	-	sponsor	light	-	-
+mesh	dreggference-node	lib	-	every_committed_description_with_a_solana_section_names_a_deployment	light	-	-
 int-stack	dreggference-node	lib	-	network::tests cold_callback_and_lost_ack listener_tests	light	-	-
 int-stack	dreggference-node	test:fi_journey	-	-	light	-	--nocapture --test-threads=1
 integration	dreggference-node	test:full_system_litesvm_acceptance	-	registry_roster	light	-	-
