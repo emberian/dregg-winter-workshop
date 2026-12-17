@@ -93,7 +93,7 @@ the [bank delta](solana-bank-binding.md) and derives the 197-byte fill
 record from the approved route. All 11 single-change omissions failed.
 The 20 live images consumed 326,111 hash input bytes and 640 BLAKE3 XOF
 output blocks. These count hashing work, independent of archive compression.
-The [bank receiver](../../panzk/research/bank/receive.py) also needs the
+The bank receiver also needs the
 changes when checking its arithmetic proof. Saving that proof alone cannot
 replace the archive. Recheck an independently authenticated later credit
 if policy permits, otherwise leave the claim pending.

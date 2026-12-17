@@ -6,7 +6,7 @@ reader who kept the credit packet and its checked subtree ports needed
 **307,939 B**. The second reader mixed a previous importing receipt
 with an independently sealed expiry proof.
 
-The [planner](../../panzk/research/bank/plan.py) reran the producers and
+The planner reran the producers and
 readers under two pinned block IDs. The joint and solo packet digests
 matched the [archived measurements](solana-bank-joint.json). All six
 cold routes produced the same three ordered 197-byte records. Their
@@ -42,32 +42,22 @@ Ranking by missing bytes assumes a local inventory. The diagnostic
 verifies all available alternatives, so downloading every candidate
 to perform discovery would invalidate that price.
 
-## Exercise the actual reader
+## The reader that was exercised
 
-From `panzk/research/bank`, use the built native `bank-xof` or pass
-`--binary PATH`. Only issuance opens the original Agave capture.
-
-```sh
-export DSIG_THREADS=2 RAYON_NUM_THREADS=2
-work=$(mktemp -d)
-python3 -B plan.py --issue "$work/out"
-python3 -B plan.py --test "$work/out"
-python3 -B plan.py --verify "$work/out" --readers 2 --max-bytes 648732
-```
-
-The reader checks deployment and order scope before ranking. It derives
-the bank and final tick from the footer under each chosen block, runs
-the Rust proof verifier, checks clock, parties and later-credit semantics
-and compares all ordered outputs. Missing packet directories disable
-those routes. A malformed supplied candidate fails the run. For a warm
-reader, `--cache DIR` selects locally retained packet directories and
-`checked.json` from native admission. The checked state is pinned to
-this exact fixture. The test exercises wrong last pins, altered
-deployment stake, swapped banks, changed footer, a Classical128 cache
-under Qrom128 in Python and Rust, missing witnesses and a one-byte
-budget shortfall. Issuance flips a SlotHistory interior byte and
-recomputes the synthetic bank so the zero-schedule refusal reaches the
-interior check.
+The reader checked deployment and order scope before ranking. It derived
+the bank and final tick from the footer under each chosen block, ran
+the Rust proof verifier, checked clock, parties and later-credit semantics
+and compared all ordered outputs. Missing packet directories disabled
+those routes and a malformed supplied candidate failed the run. A warm
+reader selected locally retained packet directories and the checked state
+from native admission, pinned to this exact fixture. The controls covered
+wrong last pins, altered deployment stake, swapped banks, changed footer,
+a Classical128 cache under Qrom128, missing witnesses and a one-byte
+budget shortfall. Issuance flipped a SlotHistory interior byte and
+recomputed the synthetic bank so the zero-schedule refusal reached the
+interior check. The native [route comparison](../../consensus/src/bin/route-compare.rs)
+verifies Run10 routes natively and lets Lean select the smallest
+shared archive.
 
 The receiver takes the two archived block IDs as trusted inputs.
 This comparison skips fast-certificate verification and makes no claim
@@ -77,18 +67,10 @@ in local Osaka. No RPC or chain is involved here.
 
 ## Forecasts when the producer changes
 
-These commands require only Python and checked-in measurements.
-`accepted` is null for every forecast. They never issue an answer.
-
-```sh
-python3 -B plan.py --forecast fresh
-python3 -B plan.py --forecast general-only
-python3 -B plan.py --forecast lost-elf                # refused
-python3 -B plan.py --forecast cold-registration
-python3 -B plan.py --forecast append                  # refused
-python3 -B plan.py --forecast append --allow-classical
-python3 -B plan.py --forecast lost-prefix --allow-classical  # refused
-```
+The forecasts used only checked-in measurements and never issued an
+answer. Losing the ELF, appending without Classical128 permission and
+losing the recursive prefix were refused; fresh, general-only,
+cold-registration and Classical128 append forecasts were priced.
 
 The producer needs both changes and the ELF for fresh joint issuance.
 The receiver can instead use an enrolled registration or reconstruct

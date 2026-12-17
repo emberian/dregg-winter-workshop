@@ -1,6 +1,6 @@
 # Checking a PanZK bank packet with native Ethereum hashes
 
-[Measurements](solana-bank-keccak.json) · [Run10 and its assumptions](solana-bank-joint.md) · [Harness](../../panzk/research/bank/keccak_demo.py) · [Packet reader](../../dreggference/scripts/bank_gate/BankPacket.sol) · [Sampling law](../../panzk/research/bank/Sampling.lean)
+[Measurements](solana-bank-keccak.json) · [Run10 and its assumptions](solana-bank-joint.md) · [Packet reader](../../dreggference/scripts/bank_gate/BankPacket.sol) · [Sampling law](../../panzk/research/bank/Sampling.lean)
 
 Two fresh public proofs cover the same local Agave banks in opposite orders.
 They answer three requests, one credit and two expiries. Each proof has a
@@ -166,9 +166,6 @@ cd panzk/research/bank
 unset CARGO_TARGET_DIR
 cargo build --offline --locked --release -j2 --features evm-trace --bin bank-xof
 cargo test --offline --locked --release -j2 --features evm-trace --bin bank-xof -- --test-threads=2
-d=$(mktemp -d)
-python3 -B keccak_demo.py "$d/run"
-cmp "$d/run/results.json" ../../../docs/notes/solana-bank-keccak.json
 ```
 
 The results file contains all controls and packet hashes. Gas numbers can

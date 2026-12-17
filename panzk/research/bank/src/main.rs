@@ -90,15 +90,6 @@ fn main() -> Result<(), &'static str> {
     if args.get(1).is_some_and(|op| op == "joint") {
         return joint::dispatch(&args[2..]);
     }
-    // Hash oracle for the offline Python Origin.bank_proof differential.
-    if args.get(1).map(String::as_str) == Some("keccak") {
-        use sha3::{Digest, Keccak256};
-        println!(
-            "{}",
-            hex::encode(Keccak256::digest(hex::decode(&args[2]).unwrap()))
-        );
-        return Ok(());
-    }
     if args[1] == "bundle-subtrees" {
         return reuse::bundle(&args[2], &args[3..]);
     }

@@ -172,11 +172,11 @@ declared bound and digest. Canopy-path encodings have a different law.
 ## Use the same destination for the comparison
 
 Kimi proposed a common cold-receiver experiment. Individual checks
-already exist. The [joint bank harness](../../panzk/research/bank/joint_demo.py)
-refuses the wrong order and schedule. The [bank compiler](../../panzk/research/bank/src/joint.rs)
+already exist. The joint bank experiment
+refused the wrong order and schedule. The [bank compiler](../../panzk/research/bank/src/joint.rs)
 already tests colliding local witness indices and nonzero interiors.
-The [recursive driver](../../panzk/research/bank/recursive_demo.py)
-checks false ancestry. Combine these controls under one receiver request
+The recursive chunk experiment
+checked false ancestry. Combine these controls under one receiver request
 instead of commissioning duplicate isolated tests.
 
 | Available after handoff | Admissible work to compare |

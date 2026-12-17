@@ -1,7 +1,6 @@
 # Reuse an approved deployment across bank observations
 
 15 December 2026 · [implementation](../../panzk/research/bank/src/fragments.rs)
-· [cold experiment](../../panzk/research/bank/fragment_demo.py)
 
 A reader can now check the two Run10 banks without retaining the ELF.
 It enrolls the independently approved 2,382,344-byte executable once,
@@ -85,24 +84,17 @@ hardness of those signed relations remains the LtHash assumption.
 ## Replay
 
 From panzk/research/bank in a private hbox source lane, using the existing
-cached dependencies and the E certificate checker. Choose fresh output
-directories. The input fixtures are public workshop accounts.
+cached dependencies. The input fixtures are public workshop accounts.
 
 ```sh
 export DSIG_THREADS=2 RAYON_NUM_THREADS=2 SWARM_MEM_MAX=1G
 swarm-build cargo build --release --locked --offline -j2
 swarm-build cargo test --release --locked --offline -j2
-swarm-build python3 -B fragment_demo.py build /tmp/f-proof
-swarm-build python3 -B fragment_demo.py consume /tmp/f-proof --controls
-swarm-build python3 -B fragment_demo.py compare /tmp/f-proof
-swarm-build python3 -B fragment_demo.py build /tmp/f-public --public
-swarm-build python3 -B fragment_demo.py consume /tmp/f-public --public --controls
 ```
 
-The default certificate binary is consensus/agave/target/debug/frozen-cert.
-Override with --cert if needed. Only build and compare read the original
-capture. consume opens the supplied packet directory and trusted inputs.
-Never adopt a sender's trusted directory as policy.
+Only the builder read the original capture. The consumer opened the
+supplied packet directory and its own trusted inputs. Never adopt a
+sender's trusted directory as policy.
 
 For the Lean check, copy consensus/research/difference/Difference.lean and
 panzk/research/bank/Fragment.lean into a private directory on hbox.

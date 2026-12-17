@@ -1,7 +1,6 @@
 # An opaque subtree certificate reused by two bank producers
 
-15 December 2026 · [experiment](../../panzk/research/bank/reuse_demo.py)
-· [certificate implementation](../../panzk/research/bank/src/reuse.rs)
+15 December 2026 · [certificate implementation](../../panzk/research/bank/src/reuse.rs)
 
 A fragment is now a separately verified relation with explicit output
 ports. A fresh reader checks the fragment certificate and the bank
@@ -72,16 +71,12 @@ Consensus fixture and certificate checker available. Use a fresh directory.
     export DSIG_THREADS=2 RAYON_NUM_THREADS=2 SWARM_MEM_MAX=1G
     swarm-build cargo build --release --locked --offline -j2
     swarm-build cargo test --release --locked --offline -j2
-    swarm-build python3 -B reuse_demo.py produce /tmp/reuse-example
-    swarm-build python3 -B reuse_demo.py admit /tmp/reuse-example
-    swarm-build python3 -B reuse_demo.py receive /tmp/reuse-example --compare
 
-produce runs independent CLI processes for the shared certificate and
-each bank. admit verifies the certificate and writes
-ordinary/trusted/checked-subtrees.json. receive exercises both cold and
-continuing modes. It compares with monolithic receipts only when
---compare is supplied. Keep the trusted directory under receiver control.
-A sender supplies certificate/, credit/ and expire/, never trusted/.
+The producer ran independent `bank-xof subtrees` processes for the shared
+certificate and each bank. `bank-xof admit-subtrees` verifies the
+certificate and writes the receiver's checked-subtrees state. Keep that
+trusted state under receiver control. A sender supplies the certificate
+and the bank packets, never the trusted state.
 
 The CLI supports subtrees to produce a batch, admit-subtrees to check it,
 reuse-export to produce an importing bank receipt, and cached-export
@@ -152,9 +147,7 @@ bank. A valid first batch followed by a corrupt second batch produced
 no combined state and left the first one intact. Retrying the valid
 extension at its already-published destination succeeded unchanged.
 
-    swarm-build python3 -B union_demo.py /tmp/reuse-example
-
-The output directory must be fresh for the demo. The CLI commands are
+The CLI commands are
 bundle-subtrees OUTPUT INPUT_DIR..., admit-bundle BUNDLE OUTPUT_STATE,
 and extend-subtrees TRUSTED_STATE NEW_BUNDLE OUTPUT_STATE. The original
 state remains usable. The output is a new immutable value. Selecting

@@ -1,6 +1,6 @@
 # Two Agave banks in one PanZK opening
 
-[Measurements](solana-bank-joint.json) · [Rust](../../panzk/research/bank/src/joint.rs) · [Harness](../../panzk/research/bank/joint_demo.py) · [Lean](../../panzk/research/bank/Joint.lean)
+[Measurements](solana-bank-joint.json) · [Rust](../../panzk/research/bank/src/joint.rs) · [Lean](../../panzk/research/bank/Joint.lean)
 
 A fresh producer proved the credit bank at slot 10 and the two-expiry bank
 at slot 12 together. The receiver checked both fast certificates and
@@ -121,11 +121,4 @@ cd panzk/research/bank
 unset CARGO_TARGET_DIR
 cargo build --release --locked --offline -j2 --bin bank-xof
 cargo test --release --locked --offline -j2 --bin bank-xof
-d=$(mktemp -d)
-python3 -B joint_demo.py enroll "$d/enrolled"
-python3 -B joint_demo.py produce "$d/enrolled" "$d/out"
-mkdir "$d/reader" "$d/packets"
-cp "$d/enrolled/"*.json "$d/reader/"
-cp -R "$d/out/"joint-* "$d/out/"solo-* "$d/packets/"
-python3 -B joint_demo.py receive "$d/reader" "$d/packets" --report "$d/measurements.json"
 ```
