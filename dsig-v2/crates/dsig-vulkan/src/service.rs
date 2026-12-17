@@ -37,10 +37,12 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 
 use dsig_binfield::pcs::prefix::{AcceleratedPrefixProverState, PrefixBinPcs, PrefixBinPcsAccelerator, PrefixBinPcsProof, PrefixOpeningCoins};
+use dsig_binfield::pcs::first_stage::StageCoeffs;
 use dsig_binfield::pcs::{
     AcceleratedBinProverState, BinCommitment, BinPcsAccelerator, BinPcsError, BinPcsParams, BinPcsProof, OpeningCoins,
-    WordClaim,
+    TreeOpening, WordClaim,
 };
+use dsig_binfield::poly::StreamingEq;
 use dsig_binfield::merkle::BinDigest;
 use dsig_binfield::{BinExt, BinTranscript, GF2_64};
 use dsig_field::duplex::{DuplexTap, PowGrindAccelerator, swap_duplex_tap};
@@ -566,10 +568,37 @@ fn pow_on_prover<O>(
     res
 }
 
+impl StageCoeffs for ServiceBinState {
+    fn words(&self) -> usize {
+        let id = self.id;
+        self.client.call(true, move |s| s.bin.get(&id).expect("BinPcs state live").1.words())
+    }
+
+    fn banks(&self, hi: &StreamingEq, k: usize) -> Vec<[BinExt; 64]> {
+        let (id, hi) = (self.id, hi.clone());
+        self.client.call(false, move |s| s.bin.get(&id).expect("BinPcs state live").1.banks(&hi, k))
+    }
+
+    fn block_dots(&self, row: &[BinExt], from: usize, k: usize) -> Vec<BinExt> {
+        let (id, row) = (self.id, row.to_vec());
+        self.client.call(false, move |s| s.bin.get(&id).expect("BinPcs state live").1.block_dots(&row, from, k))
+    }
+
+    fn gather_blocks(&self, mask_hi: usize, k: usize) -> Vec<GF2_64> {
+        let id = self.id;
+        self.client.call(true, move |s| s.bin.get(&id).expect("BinPcs state live").1.gather_blocks(mask_hi, k))
+    }
+}
+
 impl AcceleratedBinProverState for ServiceBinState {
     fn stage0_canopy(&self, depth: usize) -> Vec<BinDigest> {
         let id = self.id;
         self.client.call(true, move |s| s.bin.get(&id).expect("BinPcs state live").1.stage0_canopy(depth))
+    }
+
+    fn open_stage0(&self, queries: &[usize]) -> TreeOpening {
+        let (id, queries) = (self.id, queries.to_vec());
+        self.client.call(true, move |s| s.bin.get(&id).expect("BinPcs state live").1.open_stage0(&queries))
     }
 
     fn open_after_bind(

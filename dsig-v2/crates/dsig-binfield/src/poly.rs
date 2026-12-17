@@ -957,6 +957,7 @@ pub fn xor_transform_ext(values: &mut [BinExt]) {
 /// Any hypercube index `idx = (block << lo_vars) | low` satisfies
 /// `eq(point, idx) = eq_lo[low] * block_scale(block)`, allowing parallel chunked evaluation and
 /// accumulation without ever allocating a `2^k` `eq_table`.
+#[derive(Clone)]
 pub struct StreamingEq {
     lo_vars: usize,
     mid_vars: usize,
