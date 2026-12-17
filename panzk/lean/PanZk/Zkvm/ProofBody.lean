@@ -224,32 +224,36 @@ theorem swapped (tail : List (Row escrow)) :
     (env := [equality, v1]) (old := viaOld) (new := direct)
     (by decide) (by decide) (by decide) rfl
 
-/-- A replacement that is itself the desired axiom needs permission for it.
-The old proof's admission grants no such permission. -/
-theorem refused_root :
-    admits permitOld (target .iter .batch) (plan (root v2)) = false := by decide
-
 /-- Re-link just the needed rows of the direct proof under a receiver
 that grants no external assumptions at all. -/
 theorem no_roots :
     admits (fun _ => false) (target .iter .batch) [equalRow, direct, joinRow] = true :=
   by decide
 
-theorem refused_order :
+/-! Rejected plans, one fixed plan each. -/
+
+/-- A replacement that is itself the desired axiom needs permission for it.
+The old proof's admission grants no such permission. -/
+example : admits permitOld (target .iter .batch) (plan (root v2)) = false := by decide
+
+/-- Swapped import sources. -/
+example :
     admits permitOld (target .iter .batch) (plan {viaOld with sources := [0, 1]}) = false :=
   by decide
 
-theorem refused_version :
+/-- An import at the wrong version. -/
+example :
     admits permitOld (target .iter .batch)
       [root {v1 with version := 0}, equalRow, viaOld, joinRow] = false := by decide
 
 def circular : Row escrow :=
   ⟨⟨v2, [v2], [], fun _ h => h _ List.mem_cons_self⟩, [0]⟩
 
-theorem refused_self : admits permitOld v2 [circular] = false := by decide
+/-- A row importing its own export. -/
+example : admits permitOld v2 [circular] = false := by decide
 
-theorem refused_redefinition :
-    admits permitOld v2 [direct, root {v1 with version := 2}] = false := by decide
+/-- A second definition of a key at the same version. -/
+example : admits permitOld v2 [direct, root {v1 with version := 2}] = false := by decide
 
 /-- Receiver's measure of a live spendN call. Count Tab constructor results in
 the source evaluation, including the starting Tab in iterSpend. This metric
@@ -301,11 +305,37 @@ theorem screen_history {pol : AuthPolicy} {measure : Design → Nat} {old new : 
   have eq := (screen_sound ok).2.2.2
   rw [show evalStep (code old) = evalStep (code new) from funext (fun t => funext (eq t))]
 
+/-- Under the tab meter at any batch size k, the iter to batch replacement
+passes the screen exactly when ratchets are open, the policy's least drop
+is at most k, and the rows admit the upgrade claim. -/
+theorem screen_iter_batch (pol : AuthPolicy) (k : Nat) (rows : List (Row escrow)) :
+    screen pol (tabs k) .iter .batch rows = true ↔
+      pol.openRatchet = true ∧ pol.ratchetDrop ≤ k ∧
+      admits permitOld (target .iter .batch) rows = true := by
+  unfold screen
+  simp only [Bool.and_eq_true]
+  constructor
+  · rintro ⟨⟨o, m⟩, a⟩
+    have m := of_decide_eq_true m
+    simp only [tabs] at m
+    exact ⟨o, by omega, a⟩
+  · rintro ⟨o, m, a⟩
+    refine ⟨⟨o, decide_eq_true ?_⟩, a⟩
+    simp only [tabs]
+    omega
+
 def policy : AuthPolicy := ⟨0#64, some 8⟩
 
-theorem admitted :
-    screen policy (tabs 8) .iter .batch (plan viaOld) = true ∧
-    screen policy (tabs 8) .iter .batch (plan direct) = true := by decide
+/-- At least drop 8, both plans pass the screen at every batch size of
+at least 8, and at no smaller one. -/
+theorem admitted (k : Nat) :
+    (screen policy (tabs k) .iter .batch (plan viaOld) = true ↔ 8 ≤ k) ∧
+    (screen policy (tabs k) .iter .batch (plan direct) = true ↔ 8 ≤ k) := by
+  have open_ : policy.openRatchet = true := by decide
+  have drop : policy.ratchetDrop = 8 := by decide
+  have viaOk : admits permitOld (target .iter .batch) (plan viaOld) = true := by decide
+  have directOk : admits permitOld (target .iter .batch) (plan direct) = true := by decide
+  simp only [screen_iter_batch, open_, drop, viaOk, directOk, true_and, and_true, and_self]
 
 theorem loses_feature :
     FloorStatement (code .single) ∧ tabs 8 .single + policy.ratchetDrop ≤ tabs 8 .iter ∧
@@ -314,11 +344,10 @@ theorem loses_feature :
   apply Bool.eq_false_iff.mpr
   exact fun ok => single_loses_batch (screen_sound ok).2.2.2
 
-theorem insufficient_drop :
-    screen policy (tabs 7) .iter .batch (plan direct) = false := by decide
+example : screen policy (tabs 7) .iter .batch (plan direct) = false := by decide
 
-#assert_std_axioms swapped no_roots refused_root refused_order refused_version refused_self
-  refused_redefinition meter_exact screen_sound screen_history admitted loses_feature insufficient_drop
+#assert_std_axioms swapped no_roots meter_exact screen_sound screen_history screen_iter_batch
+  admitted loses_feature
 
 end Escrow
 end PanZk.Zkvm.ProofBody

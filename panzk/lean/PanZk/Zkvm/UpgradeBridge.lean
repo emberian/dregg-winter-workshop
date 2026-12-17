@@ -257,8 +257,8 @@ theorem batch_eval (fast : Bool) (b k : Nat) :
     rfl
   · rfl
 
-/-- The two implementations give the exact interpreter output even at zero and
-on overdraft, with invalid selectors rejected in both phases. -/
+/-- The Lean model `eval` of both dispatch paths gives the exact interpreter output
+even at zero and on overdraft, with invalid selectors rejected in both phases. -/
 theorem eval_exact (fast closed : Bool) (b selector k : Nat) :
     (eval fast closed b selector k).map Prod.fst =
       (decode selector k).map (fun op =>
@@ -311,7 +311,7 @@ theorem ranges (fast closed : Bool) (b selector k : BitVec 64)
       cases fast <;> simp [tabs, design] <;> omega
   | _+3 => cases h
 
-theorem meter :
+example :
     eval false false 13 2 8 = some ((false, 5), 9) ∧
     eval true false 13 2 8 = some ((false, 5), 1) := by decide
 
@@ -372,6 +372,6 @@ end Demo
 #assert_std_axioms Hol.equation Hol.regression_fails Hol.dead_fails Hol.batch_unconstrained cells_iff bind_step
   from_hol different_regressions from_lean floor_iff same_iff cells_insufficient
   floor_insufficient interchangeable linked Demo.batch_eval Demo.eval_exact Demo.run_preserved
-  Demo.ranges Demo.meter Demo.lookup_exact Demo.installed_history
+  Demo.ranges Demo.lookup_exact Demo.installed_history
 
 end PanZk.Zkvm.UpgradeBridge
