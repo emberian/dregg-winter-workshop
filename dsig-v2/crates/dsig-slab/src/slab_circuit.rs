@@ -301,6 +301,10 @@ struct ShoutTableBatch {
 struct SlabArxBlock {
     program: ArxProgram,
     instances: Vec<(Vec<usize>, Vec<usize>)>,
+    /// The block's families as written: the instance count and, per port (inputs, then
+    /// outputs), `(off, stride)`: instance `r` of the family reads word `off + r stride`.
+    /// `instances` is their expansion in order.
+    families: Vec<(usize, Vec<(usize, usize)>)>,
 }
 
 impl SlabArxBlock {
@@ -743,6 +747,7 @@ impl LoadedSlabCircuit {
             let (ins, outs, n_families) = (r.u32()?, r.u32()?, r.u32()?);
             let per = ins + outs;
             let mut instances = Vec::new();
+            let mut families = Vec::new();
             for _ in 0..n_families {
                 let count = r.u32()?;
                 if per.checked_mul(8).is_none_or(|need| need > bytes.len() - r.pos) {
@@ -768,6 +773,7 @@ impl LoadedSlabCircuit {
                     let outputs = words.split_off(ins);
                     instances.push((words, outputs));
                 }
+                families.push((count, ports));
             }
             match &bytes[tag] {
                 b"keccak-f1600" => {
@@ -794,7 +800,7 @@ impl LoadedSlabCircuit {
                     }
                     check_wire_count(c.arx.len() + 1, "too many arx blocks for wire format")?;
                     c.call_index.push(CallIndex::Arx(c.arx.len()));
-                    c.arx.push(SlabArxBlock { program, instances });
+                    c.arx.push(SlabArxBlock { program, instances, families });
                 }
                 _ => return Err(SlabCircuitError::Unsupported("unknown coprocessor tag")),
             }
@@ -1236,15 +1242,28 @@ impl LoadedSlabCircuit {
         let mut arx_cos = Vec::with_capacity(self.arx.len());
         for (k, b) in self.arx.iter().enumerate() {
             let co = ArxCo::in_layout(&b.program, layout, &format!("{prefix}arx_{k}"), b.capacity()).map_err(SlabCircuitError::Arx)?;
+            // Every port of every instance equals the low `width` bits of its witness word. A
+            // family's instances inside one part of the coprocessor are one strided run per port:
+            // the witness words step by the port's stride and the slot words by the instance's
+            // slot, so the wiring verifier evaluates the family in closed form.
             let width = b.program.width;
-            for (i, (ins, outs)) in b.instances.iter().enumerate() {
-                for (j, &word) in ins.iter().enumerate() {
-                    wiring.equal_run(word_co.bit_position(layout, word, 0), co.word_position(layout, i, j, 0), width);
+            let n_in = b.program.inputs;
+            let mut first = 0;
+            for (count, ports) in &b.families {
+                for part in &co.parts {
+                    let (lo, hi) = (first.max(part.first), (first + count).min(part.first + part.instances));
+                    if lo >= hi {
+                        continue;
+                    }
+                    for (j, &(off, stride)) in ports.iter().enumerate() {
+                        let slot_word = if j < n_in { j } else { co.output_word(j - n_in) };
+                        let src = word_co.bit_position(layout, off + (lo - first) * stride, 0);
+                        let dst = co.word_position(layout, lo, slot_word, 0);
+                        let dst_stride = if hi - lo > 1 { co.word_position(layout, lo + 1, slot_word, 0) - dst } else { 0 };
+                        wiring.equal_strided(src, stride << 6, dst, dst_stride, hi - lo, width);
+                    }
                 }
-                for (q, &word) in outs.iter().enumerate() {
-                    let slot = co.word_position(layout, i, co.output_word(q), 0);
-                    wiring.equal_run(word_co.bit_position(layout, word, 0), slot, width);
-                }
+                first += count;
             }
             arx_cos.push(co);
         }
