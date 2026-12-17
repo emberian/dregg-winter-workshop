@@ -500,7 +500,7 @@ pub fn deploy(anvil: &Anvil, deployer: &Value, nonce: u64, txs: &[Value]) -> Res
 /// the gas of every CREATE. Nothing is signed.
 pub fn plan_ethereum(dir: &Path, worker: Address, owner: Hash, price: u128) -> Result<Value> {
     let at = Schedule::read(dir)?;
-    if !at.exit_p || worker == at.deployer || worker == [0; 20] || owner == [0; 32] || price == 0 {
+    if !at.exit_p || at.nonce + 23 >= 128 || worker == at.deployer || worker == [0; 20] || owner == [0; 32] || price == 0 {
         return Err("need an ExitP schedule, a separate nonzero worker and owner, a positive price".into());
     }
     let payment = plan(dir)?;
