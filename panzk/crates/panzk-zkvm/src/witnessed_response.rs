@@ -17,15 +17,17 @@
 //!   `(name length, next)` then `(value length, 0)`, two zero cells ending the list; a chunk cell is
 //!   `(size line length, data length)` then `(next, body offset)`, the last chunk's data length
 //!   `0` and its offset the body's length (Lean `ResponseHttp`).
-//! * The body advice `adv`: `(body stream cell, body length)`; `adv + 1`: `(event list cell, 0)`;
-//!   `adv + 2 + i` for the text reveal `i`: `(text stream cell, salt cell)`.
+//! * The body advice `adv`: `(body stream cell, body length)`; `adv + 1`: `(event list cell,
+//!   canonical stream cell)`; `adv + 2 + i` for the text reveal `i`: `(text stream cell, salt cell)`.
 //! * The public cells `pub + i`: for a shown reveal `(value stream cell, value length)`, the
 //!   value's canonical serialization; for the committed text `(commitment cell, 0)`, the cell
 //!   holding the commitment's four little-endian words in two cells.
-//! * The body stream (`witnessed_text::stream_words`), the event list (two cells an event:
-//!   `(node, next)` and `(length of the line before its data, 0)`, then two zero cells), and each
-//!   event's parse tree: a value node is two cells `(start, end)` and `(kind, child)` with positions
-//!   in the body stream; an array's child a list of cells `(node, next)` ended by a zero cell; an
+//! * The body stream (`witnessed_text::stream_words`), the canonical stream (each event's data value
+//!   rewritten by the lexer, Lean `JsonRead.jsonLex`, one after another: what `json_lex` lays and the
+//!   trees are checked against), the event list (two cells an event: `(node, next)` and `(length of
+//!   the lines before its data, length of its data value)`, then two zero cells), and each event's
+//!   parse tree: a value node is two cells `(start, end)` and `(kind, child)` with positions in the
+//!   canonical stream; an array's child a list of cells `(node, next)` ended by a zero cell; an
 //!   object's child a list of member cells `(node, next)`, `(key start, key length)` ended by two
 //!   zero cells. Kinds: `0` null, `1` true, `2` false, `3` number, `4` string, `5` array, `6`
 //!   object.
@@ -264,28 +266,132 @@ pub fn value_commitment(salt: &[u8; 32], value: &[u8]) -> [u8; 32] {
     out
 }
 
-/// The events of an event-stream body in the form the book reads: an optional line before the
-/// data (`(start, length)`), then `data: `, a JSON value, and an empty line.
-fn events(body: &[u8]) -> Result<Vec<(usize, Val)>, SemVmError> {
-    let p = Parser { b: body };
+/// A code point as a canonical string writes it (Lean `JsonRead.cpCanon`): its escape or byte below
+/// `0x80`, else its UTF-8 bytes.
+fn cp_canon(cp: u32, out: &mut Vec<u8>) {
+    match cp {
+        0x22 => out.extend_from_slice(b"\\\""),
+        0x5C => out.extend_from_slice(b"\\\\"),
+        0x08 => out.extend_from_slice(b"\\b"),
+        0x09 => out.extend_from_slice(b"\\t"),
+        0x0A => out.extend_from_slice(b"\\n"),
+        0x0C => out.extend_from_slice(b"\\f"),
+        0x0D => out.extend_from_slice(b"\\r"),
+        c if c < 0x20 => out.extend_from_slice(format!("\\u00{c:02x}").as_bytes()),
+        c if c < 0x80 => out.push(c as u8),
+        c if c < 0x800 => out.extend_from_slice(&[0xC0 | (c >> 6) as u8, 0x80 | (c & 63) as u8]),
+        c if c < 0x10000 => out.extend_from_slice(&[0xE0 | (c >> 12) as u8, 0x80 | (c >> 6 & 63) as u8, 0x80 | (c & 63) as u8]),
+        c => out.extend_from_slice(&[0xF0 | (c >> 18) as u8, 0x80 | (c >> 12 & 63) as u8, 0x80 | (c >> 6 & 63) as u8, 0x80 | (c & 63) as u8]),
+    }
+}
+
+/// An RFC 8259 text rewritten into canonical form token by token (Lean `JsonRead.jsonLex`): the
+/// canonical text `json_lex` lays. A witness helper: the book's lexer is what a proof establishes,
+/// and a text this refuses has no witnessed call.
+pub fn json_lex(raw: &[u8]) -> Result<Vec<u8>, SemVmError> {
+    let ws = |c: u8| matches!(c, b' ' | b'\t' | b'\n' | b'\r');
+    let st = |c: u8| matches!(c, b'[' | b']' | b'{' | b'}' | b':' | b',');
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    let (mut word, mut gap) = (false, false);
+    while i < raw.len() {
+        let c = raw[i];
+        if ws(c) {
+            gap = true;
+            i += 1;
+        } else if st(c) {
+            out.push(c);
+            (word, gap) = (false, false);
+            i += 1;
+        } else if c == b'"' {
+            out.push(b'"');
+            i += 1;
+            loop {
+                let c = *raw.get(i).ok_or_else(|| SemVmError::InvalidProgram("a string runs past the text".into()))?;
+                i += 1;
+                match c {
+                    b'"' => break,
+                    b'\\' => {
+                        let e = *raw.get(i).ok_or_else(|| SemVmError::InvalidProgram("an escape runs past the text".into()))?;
+                        i += 1;
+                        match e {
+                            b'u' => {
+                                let hex = |at: usize| -> Result<u32, SemVmError> {
+                                    let h = raw
+                                        .get(at..at + 4)
+                                        .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
+                                        .and_then(|h| std::str::from_utf8(h).ok())
+                                        .and_then(|h| u32::from_str_radix(h, 16).ok());
+                                    h.ok_or_else(|| SemVmError::InvalidProgram(format!("no four hexadecimal digits at {at}")))
+                                };
+                                let cu = hex(i)?;
+                                i += 4;
+                                let cp = match cu {
+                                    0xD800..=0xDBFF => {
+                                        if raw.get(i..i + 2) != Some(b"\\u") {
+                                            return bad(format!("a high surrogate without its low half at {i}"));
+                                        }
+                                        let lo = hex(i + 2)?;
+                                        if !(0xDC00..0xE000).contains(&lo) {
+                                            return bad(format!("no low surrogate at {i}"));
+                                        }
+                                        i += 6;
+                                        0x10000 + (cu - 0xD800) * 1024 + (lo - 0xDC00)
+                                    }
+                                    0xDC00..=0xDFFF => return bad(format!("a lone low surrogate before {i}")),
+                                    c => c,
+                                };
+                                cp_canon(cp, &mut out);
+                            }
+                            b'/' => out.push(b'/'),
+                            b'"' | b'\\' | b'b' | b'f' | b'n' | b'r' | b't' => out.extend_from_slice(&[b'\\', e]),
+                            _ => return bad(format!("escape \\{} at {}", e as char, i - 1)),
+                        }
+                    }
+                    c if c < 0x20 => return bad(format!("a control byte in a string at {}", i - 1)),
+                    c => out.push(c),
+                }
+            }
+            out.push(b'"');
+            (word, gap) = (false, false);
+        } else {
+            if word && gap {
+                return bad(format!("whitespace inside a token at {i}"));
+            }
+            out.push(c);
+            (word, gap) = (true, false);
+            i += 1;
+        }
+    }
+    Ok(out)
+}
+
+/// An event of an event-stream body as the book reads it: the length of its lines before the data
+/// (each ended by its line feed), where its data value starts in the body and its length.
+struct Event {
+    pre: usize,
+    data: usize,
+    len: usize,
+}
+
+/// The events of an event-stream body in the form the book reads: lines before the data that are no
+/// `data` field (`event:`, `id:`, comments), `data: ` and a value on one line, and an empty line.
+fn events(body: &[u8]) -> Result<Vec<Event>, SemVmError> {
     let mut out = vec![];
     let mut q = 0;
     while q < body.len() {
-        let pre = if body[q..].starts_with(b"data: ") {
-            0
-        } else {
-            body[q..].iter().position(|&c| c == b'\n').ok_or_else(|| SemVmError::InvalidProgram(format!("no line end after {q}")))?
-        };
-        let d = if pre == 0 { q } else { q + pre + 1 };
-        if !body[d..].starts_with(b"data: ") {
-            return bad(format!("no data line at {d}"));
+        let mut d = q;
+        while !body[d..].starts_with(b"data: ") {
+            let e = body[d..].iter().position(|&c| c == b'\n').ok_or_else(|| SemVmError::InvalidProgram(format!("no line end after {d}")))?;
+            d += e + 1;
         }
-        let v = p.value(d + 6)?;
-        if !body[v.end..].starts_with(b"\n\n") {
-            return bad(format!("no empty line after the event's data at {}", v.end));
+        let v = d + 6;
+        let len = body[v..].iter().position(|&c| c == b'\n').ok_or_else(|| SemVmError::InvalidProgram(format!("no line end after the data at {v}")))?;
+        if !body[v + len..].starts_with(b"\n\n") {
+            return bad(format!("no empty line after the event's data at {}", v + len));
         }
-        q = v.end + 2;
-        out.push((pre, v));
+        out.push(Event { pre: d - q, data: v, len });
+        q = v + len + 2;
     }
     Ok(out)
 }
@@ -369,33 +475,42 @@ pub fn append_response(arena: &mut Vec<u64>, pt: u64, http: &[u8], reveals: &[Re
     cells.set(adv, bb, body.len() as u64);
 
     let evs = events(body)?;
+    let mut canon = vec![];
+    let mut starts = vec![];
+    for e in &evs {
+        starts.push(canon.len());
+        canon.extend(json_lex(&body[e.data..e.data + e.len])?);
+    }
+    let parser = Parser { b: &canon };
+    let vals: Vec<Val> = starts.iter().map(|&p| parser.value(p)).collect::<Result<_, _>>()?;
+    let cb = cells.stream(&canon);
     let list: Vec<u64> = (0..=evs.len()).map(|_| cells.alloc(2)).collect();
-    for (i, (pre, v)) in evs.iter().enumerate() {
+    for (i, (e, v)) in evs.iter().zip(&vals).enumerate() {
         let node = cells.tree(v);
         cells.set(list[i], node, list[i + 1]);
-        cells.set(list[i] + 1, *pre as u64, 0);
+        cells.set(list[i] + 1, e.pre as u64, e.len as u64);
     }
-    cells.set(adv + 1, list[0], 0);
+    cells.set(adv + 1, list[0], cb);
 
     let mut revealed = vec![];
     for (i, r) in reveals.iter().enumerate() {
         let i = i as u64;
         match r {
             ResponseReveal::First(path) => {
-                let v = evs
+                let v = vals
                     .iter()
-                    .find_map(|(_, e)| e.at(body, path))
+                    .find_map(|e| e.at(&canon, path))
                     .ok_or_else(|| SemVmError::InvalidProgram(format!("reveal {i}: no event has the path")))?;
-                let ser = body[v.start..v.end].to_vec();
+                let ser = canon[v.start..v.end].to_vec();
                 let pv = cells.stream(&ser);
                 cells.set(pub_cell + i, pv, ser.len() as u64);
                 revealed.push(Revealed::Shown(ser));
             }
             ResponseReveal::Text(path, salt) => {
                 let mut escaped = vec![];
-                for (_, e) in &evs {
-                    if let Some(v) = e.at(body, path).filter(|v| v.kind == 4) {
-                        escaped.extend_from_slice(&body[v.start + 1..v.end - 1]);
+                for e in &vals {
+                    if let Some(v) = e.at(&canon, path).filter(|v| v.kind == 4) {
+                        escaped.extend_from_slice(&canon[v.start + 1..v.end - 1]);
                     }
                 }
                 let commitment = value_commitment(salt, &escaped);
@@ -428,5 +543,23 @@ mod tests {
         assert_eq!(&body[a.items[1].1.start..a.items[1].1.end], b"\"x\"");
         assert_eq!(v.at(body, &[b"b"]).unwrap().kind, 0);
         assert!(v.at(body, &[b"c"]).is_none());
+    }
+
+    #[test]
+    fn the_lexer_writes_a_providers_text_canonically() {
+        let raw = "{\"type\": \"ping\", \"t\":\"\\u00E9\\/\\ud83d\\ude00\\u0001\"} ".as_bytes();
+        assert_eq!(json_lex(raw).unwrap(), "{\"type\":\"ping\",\"t\":\"é/😀\\u0001\"}".as_bytes());
+        assert_eq!(json_lex(b" [ 1 , true ]\n").unwrap(), b"[1,true]");
+        assert!(json_lex(b"[1 2]").is_err());
+        assert!(json_lex(b"[tr ue]").is_err());
+        assert!(json_lex(b"\"\\ud83d\"").is_err());
+        assert!(json_lex(b"\"a\nb\"").is_err());
+    }
+
+    #[test]
+    fn events_have_lines_before_their_data() {
+        let body = b"event: a\nid: 7\ndata: {\"x\": 1}\n\ndata: 2\n\n";
+        let evs = events(body).unwrap();
+        assert_eq!(evs.iter().map(|e| (e.pre, e.data, e.len)).collect::<Vec<_>>(), vec![(15, 21, 8), (0, 37, 1)]);
     }
 }

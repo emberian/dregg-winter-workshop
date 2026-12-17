@@ -53,11 +53,11 @@ theorem srcs_satisfy (book : SemBook) (s : StreamIds) (hs : s.Small) (C : BookCo
     · exact ⟨by unfold StreamIds.firstModel; omega, hC.firstModel⟩
     · exact ⟨by unfold StreamIds.firstStop; omega, hC.firstStop⟩
     · exact ⟨by unfold StreamIds.textId; omega, hC.text⟩
-  have hb64 : s.base + 27 < 2 ^ 64 := by omega
+  have hb64 : s.base + 29 < 2 ^ 64 := by omega
   intro src hsrc
   simp only [StreamIds.srcs, List.mem_cons, List.not_mem_nil, or_false] at hsrc
   rcases hsrc with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
-    rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+    rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
   · exact entry_satisfies book s ⟨htx, hcm, hb⟩ C hC sponge
   · exact table_satisfies book s.table2 (by unfold StreamIds.table2; omega) respStep C hC.table2 sponge
   · exact val_satisfies book s.js hjs C hC.js sponge
@@ -70,8 +70,8 @@ theorem srcs_satisfy (book : SemBook) (s : StreamIds) (hs : s.Small) (C : BookCo
   · exact obj_satisfies book s.js hjs C hC.js sponge
   · exact tail_satisfies book s.js hjs C hC.js sponge
   · exact members_satisfies book s.tx htx.1 s.js hjs C hC.tx.1 hC.js sponge
-  · exact sse_satisfies book s.tx htx.1 s.js hjs s.body.sse (by simp only [StreamIds.body]; omega) C
-      hC.tx.1 hC.js.1 hC.sse sponge
+  · exact sse_satisfies book s.tx htx.1 s.js hjs s.lexId (by unfold StreamIds.lexId; omega) s.body.sse
+      (by simp only [StreamIds.body]; omega) C hC.tx.1 hC.js.1 hC.lex hC.sse sponge
   · exact copy_satisfies book s.body.copy (by simp only [StreamIds.body]; omega) C hC.copy sponge
   · exact find_satisfies book _ (by omega) kMessage hk1.1 hk1.2 C hC.fMessage sponge
   · exact find_satisfies book _ (by omega) kModel hk2.1 hk2.2 C hC.fModel sponge
@@ -92,6 +92,9 @@ theorem srcs_satisfy (book : SemBook) (s : StreamIds) (hs : s.Small) (C : BookCo
   · exact chunk_satisfies book s.tx htx.1 s.hexId s.body.copy s.chunkId (by unfold StreamIds.hexId; omega)
       (by simp only [StreamIds.body]; omega) (by unfold StreamIds.chunkId; omega) C hC.tx.1 hC.hex hC.copy
       hC.chunk sponge
+  · exact lex_satisfies book s.cpId s.lexId (by unfold StreamIds.cpId; omega) (by unfold StreamIds.lexId; omega)
+      C hC.cp hC.lex sponge
+  · exact cp_satisfies book s.cpId C hC.cp sponge
 
 /-- **What a run of `resp_check` tells a verifier, in the relation's terms.** From `entryC` (a
 status-0 run of `resp_check` on `(ra, pub)`) and the two tables (anchored by the book's entry), read against the values a verifier is shown: the

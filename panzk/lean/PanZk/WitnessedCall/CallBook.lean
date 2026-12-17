@@ -10,8 +10,8 @@ regions (`RecordBook`: `dir_root` 0, `kdf` 1, `rec_start` 2, `chunk` 3, `rec_end
 check against the call template's layout (`RequestRegions`: `str_scan_part` 6, `str_scan_full` 7,
 `str_table` 8, `req_check` 9, `req_lits` 10, `req_runs` 11) with the value commitment of its
 committed holes (`ValueCommit`: `val_commit` 12, `val_commit_block` 13), and the response check
-(`ResponseStream`, `callStreamIds`: `resp_check` 14 and its regions 15 .. 40, sharing the string
-regions and the value commitment), and `call_body` (41). The entry is `call_root` (5), which anchors
+(`ResponseStream`, `callStreamIds`: `resp_check` 14 and its regions 15 .. 42, sharing the string
+regions and the value commitment), and `call_body` (43). The entry is `call_root` (5), which anchors
 the two automata's tables and runs `call_body`; a run of calls (`RunBook`) anchors the tables once
 and runs `call_body` once a call. Region ids equal their positions (the loader requires it).
 
@@ -52,7 +52,7 @@ set_option autoImplicit false
 
 def ridCall : Nat := 5
 /-- `call_body`, after the response regions. -/
-def ridBody : Nat := 41
+def ridBody : Nat := 43
 
 /-- The text and request regions' ids in the composed book. -/
 def callTextIds : TextIds := { part := 6, full := 7, table := 8 }
@@ -71,7 +71,7 @@ def readHash (p : V) : SP (List V) := do
   let (c, d) ← SP.consRead tru q
   return [a, b, c, d]
 
-/-- `call_body` (region 41) on the call advice `arg0`: everything `call_root` does but anchor the
+/-- `call_body` (region 43) on the call advice `arg0`: everything `call_root` does but anchor the
 tables, so a run calls it once a call (`RunBook`). -/
 def callBodySrc : SemSrc := SP.region ridBody "call_body" 1 do
   let a ← SP.arg0
@@ -166,7 +166,7 @@ def callBook : SemBook :=
   { name := "witnessed_call", hashKind := .turboShake12, rootMode := .arenaHashPtr,
     srcs := callBookHead ++ callStreamIds.srcs ++ [callBodySrc] }
 
-#guard callBook.srcs.map SemSrc.regionId == List.range 42
+#guard callBook.srcs.map SemSrc.regionId == List.range 44
 
 /-- Write `witnessed_call.sembook` into `outDir` once the book passes `checkBookAnchors` and
 `row0Once` at `call_root` (`CallBookFacts.callBook_anchors` proves the first), and print each

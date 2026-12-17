@@ -151,7 +151,8 @@ def callContracts : BookContracts callBook
   | 31 => Resp.findC kDelta | 32 => Resp.findC kStop | 33 => Resp.firstC (Resp.keyPath callStreamIds.fkStop)
   | 34 => Resp.findC kDelta | 35 => Resp.findC kText | 36 => Resp.textC (Resp.keyPath callStreamIds.fkText)
   | 37 => Resp.bodyC callStreamIds.revs | 38 => Resp.hexC | 39 => Resp.hdrC | 40 => Resp.chunkC
-  | 41 => bodyC
+  | 41 => Resp.lexC | 42 => Resp.cpC
+  | 43 => bodyC
   | _ => fun _ _ _ _ _ => True
 
 theorem callStreamIds_small : callStreamIds.Small := ⟨⟨by decide, by decide, by decide⟩, by decide, by decide⟩
@@ -181,6 +182,8 @@ theorem callStreamIds_agrees : callStreamIds.Agrees callContracts where
   hex := rfl
   hdr := rfl
   chunk := rfl
+  lex := rfl
+  cp := rfl
 
 theorem callReqIds_small : callReqIds.Small :=
   ⟨⟨by decide, by decide, by decide⟩, by decide, by decide, by decide, by decide⟩
@@ -229,7 +232,7 @@ theorem call_body_satisfies : RegionSatisfiesContract callBook realSponge callCo
     (by decide +kernel)
   intro mem a0 a1 fuelIn
   sop_bvcgen (kernel)
-  rw [show callBodySrc.regionId = 41 by decide +kernel]
+  rw [show callBodySrc.regionId = 43 by decide +kernel]
   show bodyC mem a0 a1 [] _
   intro htabs
   -- the two directions, the request check and the response check

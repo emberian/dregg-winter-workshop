@@ -61,7 +61,7 @@ use dsig_binfield::BinZkProfile;
 pub const WITNESSED_RUN_SEMBOOK: &[u8] = include_bytes!("../../artifacts/sem_vm/witnessed_run.sembook");
 
 /// The entry region `run_root` (Lean `runEntry callBook`, `runBook_ids`).
-pub const RUN_ROOT: u64 = 43;
+pub const RUN_ROOT: u64 = 45;
 
 const SPONGE: HashSpongeKind = HashSpongeKind::TurboShake12;
 
@@ -330,7 +330,8 @@ impl RunEnvelope {
         // cells a record, the stream (a cell a 16 bytes) and two zero cells; the layout
         // (`append_layout`): an alignment cell, six header cells, two a literal row, six a run; the
         // response's cells (`append_response`): eleven advice and public cells, two a header line
-        // and two at the end, two a chunk, the body stream and two zero cells, two an event and
+        // and two at the end, two a chunk, the body stream and two zero cells, the canonical stream
+        // (the lexed data values, no longer than the body) and two zero cells, two an event and
         // two at the end, the trees (two a value, at most two more as a member and two for its
         // container), the shown values' and the answer's streams (at most the response's bytes,
         // two zero cells each), the salt (two cells and two zero cells) and the commitment (two);
@@ -339,6 +340,8 @@ impl RunEnvelope {
         let response_cells = 11
             + 2 * (params.header_lines + 1)
             + 2 * params.chunks
+            + params.response_bytes.div_ceil(16)
+            + 2
             + params.response_bytes.div_ceil(16)
             + 2
             + 2 * (params.events + 1)
