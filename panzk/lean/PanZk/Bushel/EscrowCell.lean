@@ -173,6 +173,16 @@ theorem run_conserves {start : List W → Prop}
     rw [netOf_step c r header hlen, sum', sum]
   | join _ _ rel => exact rel.elim
 
+/-- At the constant start of fifty-one zero words every leaf is a vacant
+    cell: the `vacant` premise of `run_conserves` and `receipt_conserves`
+    for a registration by `cell::Class::kit`, whose Base key
+    `CycleBase.base_constant` proves admits that start only. At this start
+    the `self` words stay zero: no operation of the escrow writes them yet. -/
+theorem vacant_of_zeros {start : List W → Prop}
+    (zeros : ∀ s, start s → s = List.replicate 51 0#64) :
+    ∀ s, start s → ∃ st : St, s = st.cells ∧ st.seq = 0 :=
+  fun s hs => ⟨cls.vacant, (zeros s hs).trans cls.cells_vacant.symm, rfl⟩
+
 /-- **What a receipt of an escrow cell says.** Under a registration of the
     escrow's circuit with no Join key whose starts are vacant cells, outside
     the failure event: an accepted receipt of size `n` has a history of `n`
@@ -196,6 +206,6 @@ theorem receipt_conserves
   obtain ⟨st, st0, eq, o, _, self, inv, sum⟩ := run_conserves vacant run
   exact ⟨log, st, st0, n, d, eq, o, self, inv, sum⟩
 
-#assert_std_axioms relation_step history run_conserves receipt_conserves
+#assert_std_axioms relation_step history run_conserves vacant_of_zeros receipt_conserves
 
 end PanZk.Bushel.Escrow
