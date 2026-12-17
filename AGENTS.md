@@ -39,7 +39,9 @@ convergence loop over the Mac working tree, uncommitted edits included
 whole workspace, runs every registered gate whose crate or a dependency
 changed, and publishes one verdict, `~/.dww-xbus/integrator/verdict.txt`
 (crate checks with errors by owner, each gate green or red at which cycle,
-uncommitted files per lane). A red reaches its owner once on the bus.
+uncommitted files per lane; a gate due to rerun reads "stale"). A red reaches
+its owner once on the bus. The cycle in flight, its stage and how many builds
+and gates it has done, is `~/.dww-xbus/integrator/progress.txt`.
 
 * Register your gate tests once in `scripts/integrator-gates.tsv` (lane,
   crate, target, features, filters, class, env, args; edit under
