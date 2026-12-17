@@ -89,13 +89,38 @@
 //! link, and the opening. [`DeferredBlockProof::from_bytes`] reads it against the steps' circuits:
 //! every count is the one the circuits imply, every part decodes whole, and no byte is left over.
 //!
-//! # Hiding (open)
+//! # Transparent here; the hiding form is a batch
 //!
-//! Everything here is transparent ([`SlabProver`] / [`SlabVerifier`]). In the hiding mode the
-//! link values `v_{k,q}` would reveal one random combination of port words per port. A hiding link
-//! needs the claim values hidden on both sides with a check of their equality, which neither proof
-//! can do alone. Until then the deferred path is for public-data workloads (the Solana bank's
-//! images and hashes are chain data).
+//! Everything here is transparent ([`SlabProver`] / [`SlabVerifier`]): the form for chain data
+//! and other compression, where each step's main proof stands alone against one table. Each link
+//! value `v_{k,q}` is one random combination of a port's words over a range's lanes, sent in the
+//! clear.
+//!
+//! **Hiding, one prover:** [`crate::slab_circuit::prove_slab_circuit_batch`]. The steps are the
+//! members of one hiding batch: every member's arx blocks are instance ranges of one
+//! [`ArxCo`] per program shared by the batch, tied to the members' port words by the batch's
+//! wiring inside the one commitment. No link value exists: the batch reveals what one hiding
+//! slab proof reveals, under the slab's existing hiding argument, and soundness is each member's
+//! `Circuit.Sat` as for a single circuit (`ofArxBlock_sat` / `ofPackedBlock_sat`, the wiring).
+//! It needs every step's witness in one prover, and the steps are not separately provable.
+//!
+//! **Hiding, separately proved or cross-prover tables** (not built; what each needs):
+//!
+//! * *Mask lanes.* Each range gets at least `ceil(320 / w)` (16 used in the estimate) extra lanes
+//!   of uniform port words, the same in the main port segment and in a table region outside the
+//!   [`ArxCo`] relation, linked like real lanes at a point that covers them (their own small
+//!   range, since a range is a power of two). The sent `v_q` then carry a uniform mask term. Both
+//!   proofs run hiding (claims pushed with the public values). Soundness is `Linked` over the real
+//!   lanes, unchanged. Hiding needs a new theorem: for every assignment of the real lanes, the
+//!   sent values are uniform over the masks whenever the mask lanes' weights at the drawn point
+//!   form a full-rank map onto the `320`-bit values, with a bound on how often a drawn point
+//!   misses full rank. Cost: the mask lanes on both sides (small), one more range per range.
+//! * *Joint opening.* The table and the main proofs open together in one forest opening
+//!   ([`dsig_binfield::pcs::forest`]) with the link as a zero claim inside its hidden sum-check, so
+//!   no `v_q` is sent. Needs a hiding forest opening over tables of different shapes (the forest is
+//!   one-shape and transparent today) and a cross-commitment claim-batch statement (a
+//!   generalisation of `Dsig.Spine.ClaimBatch` to claims on several commitments) with that
+//!   opening's hiding. The steps' proofs are then one object.
 
 use core::convert::Infallible;
 

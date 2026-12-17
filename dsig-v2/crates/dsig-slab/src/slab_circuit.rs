@@ -330,14 +330,127 @@ struct SlabArxBlock {
     packed: bool,
 }
 
-/// The arx blocks of one program: one [`ArxCo`] proves all their instances, the blocks' in block
-/// order, so a circuit pays the coprocessor's per-program cost (slot weights, the positions
-/// sum-check, its claims) once per program, not once per block.
+/// The arx blocks of one program among the circuits proved under one commitment (one circuit,
+/// or every member of a batch): one [`ArxCo`] proves all their instances, the blocks' in order
+/// (circuits in order, blocks in order), so a proof pays the coprocessor's per-program cost (slot
+/// weights, the positions sum-check, its claims) once per program, not once per block.
 struct ArxGroup<'c> {
     program: &'c ArxProgram,
-    /// Indices into [`LoadedSlabCircuit::arx`], in order.
-    blocks: Vec<usize>,
+    /// `(circuit, block)`: block `block` of `circuits[circuit]`, in order.
+    blocks: Vec<(usize, usize)>,
     instances: usize,
+}
+
+/// The arx blocks of `circuits` grouped by program (equal `ARXP` bytes), groups in order of
+/// first block.
+fn arx_groups<'c>(circuits: &[&'c LoadedSlabCircuit]) -> Vec<ArxGroup<'c>> {
+    let mut groups: Vec<ArxGroup<'c>> = Vec::new();
+    for (c, circuit) in circuits.iter().enumerate() {
+        for (k, b) in circuit.arx.iter().enumerate() {
+            match groups.iter_mut().find(|g| g.program.bytes() == b.program.bytes()) {
+                Some(g) => {
+                    g.blocks.push((c, k));
+                    g.instances += b.instances.len();
+                }
+                None => groups.push(ArxGroup { program: &b.program, blocks: vec![(c, k)], instances: b.instances.len() }),
+            }
+        }
+    }
+    groups
+}
+
+/// The segments of `groups`' coprocessors, `{prefix}arx_{g}` for group `g`.
+fn arx_segments(groups: &[ArxGroup<'_>], prefix: &str) -> Vec<(String, usize)> {
+    groups
+        .iter()
+        .enumerate()
+        .flat_map(|(g, group)| ArxCo::segments(group.program, &format!("{prefix}arx_{g}"), group.capacity()))
+        .collect()
+}
+
+/// One [`ArxCo`] per group of `circuits`' arx blocks on `layout`'s `{prefix}arx_{g}` segments,
+/// with every port of every instance equated in `wiring` with its witness word of the circuit's
+/// word segment (`word_cos[c]`).
+fn lower_arx<'c>(
+    circuits: &[&'c LoadedSlabCircuit],
+    word_cos: &[&WordAndCo<'_>],
+    layout: &Layout,
+    prefix: &str,
+    wiring: &mut Wiring,
+) -> Result<Vec<ArxCo<'c>>, SlabCircuitError> {
+    let groups = arx_groups(circuits);
+    let mut arx_cos = Vec::with_capacity(groups.len());
+    for (g, group) in groups.iter().enumerate() {
+        let co = ArxCo::in_layout(group.program, layout, &format!("{prefix}arx_{g}"), group.capacity())
+            .map_err(SlabCircuitError::Arx)?;
+        // The group's blocks hold its instances in order: a block's instance `i` is instance
+        // `first + i` of the coprocessor, `first` the instances of the blocks before.
+        let mut first = 0;
+        for &(c, k) in &group.blocks {
+            let (b, word_co) = (&circuits[c].arx[k], word_cos[c]);
+            // Every port of every instance equals its values in the slot: an `arx` port's low
+            // `width` bits are one slot word; an `arx2` port's two halves are two slot words, one
+            // 64-bit run when the two are adjacent in the slot (they are in a split slot, whose
+            // ports are committed in order). A long family's instances inside one part of the
+            // coprocessor are one strided run per run of a port (the witness words step by the
+            // port's stride and the slot words by the instance's slot), which the wiring verifier
+            // evaluates in closed form; a shorter family is one copy per instance and run.
+            let pieces = port_pieces(b, &co, layout);
+            for (count, ports) in &b.families {
+                for part in &co.parts {
+                    let (lo, hi) = (first.max(part.first), (first + count).min(part.first + part.instances));
+                    if lo >= hi {
+                        continue;
+                    }
+                    if hi - lo < ARX_STRIDED_FAMILY {
+                        for i in lo..hi {
+                            for (&(off, stride), runs) in ports.iter().zip(&pieces) {
+                                for &(bit, slot, len) in runs {
+                                    let src = word_co.bit_position(layout, off + (i - first) * stride, bit);
+                                    wiring.equal_run(src, co.word_position(layout, i, slot, 0), len);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    for (&(off, stride), runs) in ports.iter().zip(&pieces) {
+                        for &(bit, slot, len) in runs {
+                            let src = word_co.bit_position(layout, off + (lo - first) * stride, bit);
+                            let dst = co.word_position(layout, lo, slot, 0);
+                            let dst_stride = co.word_position(layout, lo + 1, slot, 0) - dst;
+                            wiring.equal_strided(src, stride << 6, dst, dst_stride, hi - lo, len);
+                        }
+                    }
+                }
+                first += count;
+            }
+        }
+        arx_cos.push(co);
+    }
+    Ok(arx_cos)
+}
+
+/// Write every group's slots in `arx_cos` from the circuits' witnesses (`witnesses[c]` of
+/// `circuits[c]`); padding instances are runs on zero inputs.
+fn fill_arx_slots(
+    circuits: &[&LoadedSlabCircuit],
+    witnesses: &[&[u64]],
+    arx_cos: &[ArxCo<'_>],
+    layout: &Layout,
+    data: &mut [u64],
+) {
+    for (group, co) in arx_groups(circuits).iter().zip(arx_cos) {
+        let mut inputs: Vec<Vec<u64>> = group
+            .blocks
+            .iter()
+            .flat_map(|&(c, k)| {
+                let (b, witness) = (&circuits[c].arx[k], witnesses[c]);
+                (0..b.instances.len()).map(move |i| b.inputs_of(witness, i))
+            })
+            .collect();
+        inputs.resize(group.capacity(), vec![0; group.program.inputs]);
+        co.fill(layout, &inputs, data);
+    }
 }
 
 impl ArxGroup<'_> {
@@ -1275,25 +1388,8 @@ impl LoadedSlabCircuit {
     /// halves), named under `prefix`.
     fn plan_segments(&self, prefix: &str) -> Vec<(String, usize)> {
         let mut segments = self.base_segments(prefix);
-        for (g, group) in self.arx_groups().iter().enumerate() {
-            segments.extend(ArxCo::segments(group.program, &format!("{prefix}arx_{g}"), group.capacity()));
-        }
+        segments.extend(arx_segments(&arx_groups(&[self]), prefix));
         segments
-    }
-
-    /// The arx blocks grouped by program (equal `ARXP` bytes), groups in order of first block.
-    fn arx_groups(&self) -> Vec<ArxGroup<'_>> {
-        let mut groups: Vec<ArxGroup<'_>> = Vec::new();
-        for (k, b) in self.arx.iter().enumerate() {
-            match groups.iter_mut().find(|g| g.program.bytes() == b.program.bytes()) {
-                Some(g) => {
-                    g.blocks.push(k);
-                    g.instances += b.instances.len();
-                }
-                None => groups.push(ArxGroup { program: &b.program, blocks: vec![k], instances: b.instances.len() }),
-            }
-        }
-        groups
     }
 
     /// [`Self::plan_segments`] without the arx blocks' segments.
@@ -1359,54 +1455,7 @@ impl LoadedSlabCircuit {
         wiring: &mut Wiring,
     ) -> Result<InstanceCos<'_>, SlabCircuitError> {
         let (word_co, mul_cos, shout_cos) = self.lower_base(layout, prefix, pub_io, wiring)?;
-        let groups = self.arx_groups();
-        let mut arx_cos = Vec::with_capacity(groups.len());
-        for (g, group) in groups.iter().enumerate() {
-            let co = ArxCo::in_layout(group.program, layout, &format!("{prefix}arx_{g}"), group.capacity())
-                .map_err(SlabCircuitError::Arx)?;
-            // The group's blocks hold its instances in block order: a block's instance `i` is
-            // instance `first + i` of the coprocessor, `first` the instances of the blocks before.
-            let mut first = 0;
-            for b in group.blocks.iter().map(|&k| &self.arx[k]) {
-                // Every port of every instance equals its values in the slot: an `arx` port's low
-                // `width` bits are one slot word; an `arx2` port's two halves are two slot words, one
-                // 64-bit run when the two are adjacent in the slot (they are in a split slot, whose
-                // ports are committed in order). A long family's instances inside one part of the
-                // coprocessor are one strided run per run of a port (the witness words step by the
-                // port's stride and the slot words by the instance's slot), which the wiring verifier
-                // evaluates in closed form; a shorter family is one copy per instance and run.
-                let pieces = port_pieces(b, &co, layout);
-                for (count, ports) in &b.families {
-                    for part in &co.parts {
-                        let (lo, hi) = (first.max(part.first), (first + count).min(part.first + part.instances));
-                        if lo >= hi {
-                            continue;
-                        }
-                        if hi - lo < ARX_STRIDED_FAMILY {
-                            for i in lo..hi {
-                                for (&(off, stride), runs) in ports.iter().zip(&pieces) {
-                                    for &(bit, slot, len) in runs {
-                                        let src = word_co.bit_position(layout, off + (i - first) * stride, bit);
-                                        wiring.equal_run(src, co.word_position(layout, i, slot, 0), len);
-                                    }
-                                }
-                            }
-                            continue;
-                        }
-                        for (&(off, stride), runs) in ports.iter().zip(&pieces) {
-                            for &(bit, slot, len) in runs {
-                                let src = word_co.bit_position(layout, off + (lo - first) * stride, bit);
-                                let dst = co.word_position(layout, lo, slot, 0);
-                                let dst_stride = co.word_position(layout, lo + 1, slot, 0) - dst;
-                                wiring.equal_strided(src, stride << 6, dst, dst_stride, hi - lo, len);
-                            }
-                        }
-                    }
-                    first += count;
-                }
-            }
-            arx_cos.push(co);
-        }
+        let arx_cos = lower_arx(&[self], &[&word_co], layout, prefix, wiring)?;
         Ok((word_co, mul_cos, shout_cos, arx_cos))
     }
 
@@ -1701,7 +1750,8 @@ impl LoadedSlabCircuit {
     pub fn fill_table_words(&self, plan: &SlabCircuitPlan<'_>, witness: &[u64], statement: &[u8], rng: &mut XofRng) -> Vec<u64> {
         rng.rebind(PROVER_RNG_TAG, &[&self.digest50, statement], &[witness]);
         let mut data = vec![0u64; plan.layout.words()];
-        self.fill_instance(&plan.layout, &plan.word_co, &plan.mul_cos, &plan.shout_cos, &plan.arx_cos, witness, rng, &mut data);
+        self.fill_instance(&plan.layout, &plan.word_co, &plan.mul_cos, &plan.shout_cos, witness, rng, &mut data);
+        fill_arx_slots(&[self], &[witness], &plan.arx_cos, &plan.layout, &mut data);
         data
     }
 
@@ -1733,8 +1783,9 @@ impl LoadedSlabCircuit {
         (entries, queries)
     }
 
-    /// Populate the segments of one instance inside `data` (zero blinding halves) from a validated
-    /// `num_words`-word witness; the multipliers' mask segments are drawn from `rng`.
+    /// Populate the segments of one instance other than its arx slots ([`fill_arx_slots`]) inside
+    /// `data` (zero blinding halves) from a validated `num_words`-word witness; the multipliers'
+    /// mask segments are drawn from `rng`.
     #[allow(clippy::too_many_arguments)]
     fn fill_instance(
         &self,
@@ -1742,7 +1793,6 @@ impl LoadedSlabCircuit {
         word_co: &WordAndCo<'_>,
         mul_cos: &[IntMulCo],
         shout_cos: &[SelfShoutCo],
-        arx_cos: &[ArxCo<'_>],
         witness: &[u64],
         rng: &mut XofRng,
         data: &mut [u64],
@@ -1756,16 +1806,6 @@ impl LoadedSlabCircuit {
             let (entries, queries) = self.build_shout_fill(batch, witness, &ext);
             co.fill_tuple_arena(layout, &entries, data);
             co.fill_tuple_queries(layout, &queries, data);
-        }
-        for (group, co) in self.arx_groups().iter().zip(arx_cos) {
-            let mut inputs: Vec<Vec<u64>> = group
-                .blocks
-                .iter()
-                .map(|&k| &self.arx[k])
-                .flat_map(|b| (0..b.instances.len()).map(move |i| b.inputs_of(witness, i)))
-                .collect();
-            inputs.resize(group.capacity(), vec![0; group.program.inputs]);
-            co.fill(layout, &inputs, data);
         }
     }
 }
@@ -1803,6 +1843,9 @@ impl ShoutPos for SelfShoutCo {
 /// The coprocessors of one circuit instance: its word system, one multiplier per shape of
 /// multiplication row it has, one shout per read table and one [`ArxCo`] per arx program.
 type InstanceCos<'a> = (WordAndCo<'a>, Vec<IntMulCo>, Vec<SelfShoutCo>, Vec<ArxCo<'a>>);
+
+/// [`InstanceCos`] without the arx coprocessors: a batch member's own coprocessors.
+type BaseCos<'a> = (WordAndCo<'a>, Vec<IntMulCo>, Vec<SelfShoutCo>);
 
 fn layout_of(segments: &[(String, usize)]) -> Result<Layout, SlabCircuitError> {
     let named: Vec<(&str, usize)> = segments.iter().map(|(name, vars)| (name.as_str(), *vars)).collect();
@@ -2068,13 +2111,13 @@ pub struct SlabBatchItem<'a> {
     pub context: &'a [u8],
 }
 
-/// The coprocessor proofs of one instance of a batch.
+/// The coprocessor proofs of one instance of a batch (its arx instances are in the batch's shared
+/// [`ArxCo`]s, [`SlabBatchProof::arx_proofs`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlabBatchMemberProof {
     pub and_proof: HiddenProof<WordAndProof>,
     pub mul_proofs: Vec<HiddenProof<IntMulProof>>,
     pub shout_proofs: Vec<HiddenProof<SelfShoutProof>>,
-    pub arx_proofs: Vec<HiddenProof<ArxProof>>,
 }
 
 impl SlabBatchMemberProof {
@@ -2082,18 +2125,24 @@ impl SlabBatchMemberProof {
         hidden_word_bytes(&self.and_proof)
             + self.mul_proofs.iter().map(hidden_mul_bytes).sum::<usize>()
             + self.shout_proofs.iter().map(hidden_shout_bytes).sum::<usize>()
-            + self.arx_proofs.iter().map(hidden_arx_bytes).sum::<usize>()
     }
 }
 
 /// Hiding proof that every instance of a batch has a satisfying witness. The instances are
-/// segments of one table: each has its own coprocessor proofs, and all of them share one wiring
-/// proof, one commitment and one opening, so the opening is paid once for the batch. The
-/// opening is the same hash-based one a single [`SlabCircuitProof`] carries; a batch adds no
+/// segments of one table: each has its own word, multiplier and lookup proofs; every arx block
+/// of every member is an instance range of one [`ArxCo`] per program shared by the whole batch,
+/// its ports tied to the members' witness words by the batch's one wiring; and all of them share
+/// one commitment and one opening, so the opening and each program's coprocessor are paid once for
+/// the batch. This is the hiding form of a block of steps whose hash calls are proved once (the
+/// transparent form, separately provable steps against one table, is [`crate::deferred`]): the
+/// links are wiring copies inside one hidden commitment, so a batch reveals what a single
+/// [`SlabCircuitProof`] reveals, and the opening is the same hash-based one; a batch adds no
 /// assumption to it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlabBatchProof {
     pub members: Vec<SlabBatchMemberProof>,
+    /// One per arx program among all members' blocks (in order of first block, members in order).
+    pub arx_proofs: Vec<HiddenProof<ArxProof>>,
     pub wiring_proof: HiddenProof<WiringProof>,
     pub opening: ZkSlabOpening,
 }
@@ -2101,27 +2150,30 @@ pub struct SlabBatchProof {
 impl SlabBatchProof {
     pub fn byte_len(&self) -> usize {
         self.members.iter().map(SlabBatchMemberProof::byte_len).sum::<usize>()
+            + self.arx_proofs.iter().map(hidden_arx_bytes).sum::<usize>()
             + hidden_wiring_bytes(&self.wiring_proof)
             + self.opening.byte_len()
     }
 }
 
-/// The shared layout, the coprocessors of every instance and their joint wiring.
+/// The shared layout, the coprocessors of every instance, the batch's shared arx coprocessors and
+/// their joint wiring.
 struct SlabBatchPlan<'a> {
     layout: Layout,
-    members: Vec<InstanceCos<'a>>,
+    members: Vec<BaseCos<'a>>,
+    arx_cos: Vec<ArxCo<'a>>,
     wiring: Wiring,
 }
 
 impl SlabBatchPlan<'_> {
     fn shapes(&self) -> Vec<Vec<Vec<usize>>> {
         let mut shapes = Vec::new();
-        for (word_co, mul_cos, shout_cos, arx_cos) in &self.members {
+        for (word_co, mul_cos, shout_cos) in &self.members {
             shapes.push(word_co.hidden_shape(&self.layout).mask_shape());
             shapes.extend(mul_cos.iter().map(|co| co.hidden_shape(&self.layout).mask_shape()));
             shapes.extend(shout_cos.iter().map(|co| co.hidden_shape(&self.layout).mask_shape()));
-            shapes.extend(arx_cos.iter().map(|co| co.hidden_shape(&self.layout).mask_shape()));
         }
+        shapes.extend(self.arx_cos.iter().map(|co| co.hidden_shape(&self.layout).mask_shape()));
         shapes.push(self.wiring.hidden_shape(&self.layout).mask_shape());
         shapes
     }
@@ -2140,18 +2192,23 @@ fn build_batch_plan<'a>(items: &[SlabBatchItem<'a>]) -> Result<SlabBatchPlan<'a>
     if items.iter().any(|item| !item.circuit.calls.is_empty()) {
         return Err(SlabCircuitError::Unsupported("a batch runs no call blocks"));
     }
+    // Every member's own segments under its prefix, then one arx coprocessor per program for the
+    // whole batch.
+    let circuits: Vec<&'a LoadedSlabCircuit> = items.iter().map(|item| item.circuit).collect();
     let mut segments = Vec::new();
     for (i, item) in items.iter().enumerate() {
-        segments.extend(item.circuit.plan_segments(&batch_prefix(i)));
+        segments.extend(item.circuit.base_segments(&batch_prefix(i)));
     }
+    segments.extend(arx_segments(&arx_groups(&circuits), ""));
     let layout = layout_of(&segments)?;
     let mut wiring = Wiring::default();
     let mut members = Vec::with_capacity(items.len());
     for (i, item) in items.iter().enumerate() {
-        let circuit: &'a LoadedSlabCircuit = item.circuit;
-        members.push(circuit.lower_instance(&layout, &batch_prefix(i), item.pub_io, &mut wiring)?);
+        members.push(circuits[i].lower_base(&layout, &batch_prefix(i), item.pub_io, &mut wiring)?);
     }
-    Ok(SlabBatchPlan { layout, members, wiring })
+    let word_cos: Vec<&WordAndCo<'_>> = members.iter().map(|m| &m.0).collect();
+    let arx_cos = lower_arx(&circuits, &word_cos, &layout, "", &mut wiring)?;
+    Ok(SlabBatchPlan { layout, members, arx_cos, wiring })
 }
 
 /// `BATCH_STATEMENT_TAG || count || (len || statement_bytes)*`: every instance's circuit digest,
@@ -2190,9 +2247,11 @@ pub fn prove_slab_circuit_batch(
     let statement = batch_statement(items);
     rng.rebind(PROVER_RNG_TAG, &[&statement], witnesses);
     let mut data = vec![0u64; plan.layout.words()];
-    for ((item, witness), (word_co, mul_cos, shout_cos, arx_cos)) in items.iter().zip(witnesses).zip(&plan.members) {
-        item.circuit.fill_instance(&plan.layout, word_co, mul_cos, shout_cos, arx_cos, witness, rng, &mut data);
+    for ((item, witness), (word_co, mul_cos, shout_cos)) in items.iter().zip(witnesses).zip(&plan.members) {
+        item.circuit.fill_instance(&plan.layout, word_co, mul_cos, shout_cos, witness, rng, &mut data);
     }
+    let circuits: Vec<&LoadedSlabCircuit> = items.iter().map(|item| item.circuit).collect();
+    fill_arx_slots(&circuits, witnesses, &plan.arx_cos, &plan.layout, &mut data);
 
     for _ in 0..MAX_GP_RETRIES {
         let mut t = BinTranscript::new(BATCH_TRANSCRIPT_TAG);
@@ -2200,7 +2259,7 @@ pub fn prove_slab_circuit_batch(
             ZkSlabProver::commit_uniform(plan.layout.clone(), &data, &shapes, &statement, profile, rng, &mut t)
                 .map_err(SlabCircuitError::Slab)?;
         let mut members = Vec::with_capacity(plan.members.len());
-        for (word_co, mul_cos, shout_cos, arx_cos) in &plan.members {
+        for (word_co, mul_cos, shout_cos) in &plan.members {
             let and_proof =
                 prover.run_hidden(word_co, rng, &mut t).map_err(|e| slab_err(e, SlabCircuitError::WordOps))?;
             let mut mul_proofs = Vec::with_capacity(mul_cos.len());
@@ -2211,11 +2270,11 @@ pub fn prove_slab_circuit_batch(
             for co in shout_cos {
                 shout_proofs.push(prover.run_hidden(co, rng, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Shout))?);
             }
-            let mut arx_proofs = Vec::with_capacity(arx_cos.len());
-            for co in arx_cos {
-                arx_proofs.push(prover.run_hidden(co, rng, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Arx))?);
-            }
-            members.push(SlabBatchMemberProof { and_proof, mul_proofs, shout_proofs, arx_proofs });
+            members.push(SlabBatchMemberProof { and_proof, mul_proofs, shout_proofs });
+        }
+        let mut arx_proofs = Vec::with_capacity(plan.arx_cos.len());
+        for co in &plan.arx_cos {
+            arx_proofs.push(prover.run_hidden(co, rng, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Arx))?);
         }
         let wiring_proof =
             prover.run_hidden(&plan.wiring, rng, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Wiring))?;
@@ -2224,7 +2283,7 @@ pub fn prove_slab_circuit_batch(
             Err(ZkSlabError::GeneralPosition) => continue,
             Err(e) => return Err(SlabCircuitError::Slab(e)),
         };
-        return Ok(SlabBatchProof { members, wiring_proof, opening });
+        return Ok(SlabBatchProof { members, arx_proofs, wiring_proof, opening });
     }
     Err(SlabCircuitError::Slab(ZkSlabError::GeneralPosition))
 }
@@ -2237,14 +2296,11 @@ pub fn verify_slab_circuit_batch(
     proof: &SlabBatchProof,
 ) -> Result<(), SlabCircuitError> {
     let plan = build_batch_plan(items)?;
-    if proof.members.len() != plan.members.len() {
+    if proof.members.len() != plan.members.len() || proof.arx_proofs.len() != plan.arx_cos.len() {
         return Err(SlabCircuitError::ProofShape);
     }
-    for ((_, mul_cos, shout_cos, arx_cos), member) in plan.members.iter().zip(&proof.members) {
-        if member.mul_proofs.len() != mul_cos.len()
-            || member.shout_proofs.len() != shout_cos.len()
-            || member.arx_proofs.len() != arx_cos.len()
-        {
+    for ((_, mul_cos, shout_cos), member) in plan.members.iter().zip(&proof.members) {
+        if member.mul_proofs.len() != mul_cos.len() || member.shout_proofs.len() != shout_cos.len() {
             return Err(SlabCircuitError::ProofShape);
         }
     }
@@ -2253,7 +2309,7 @@ pub fn verify_slab_circuit_batch(
     let mut verifier =
         ZkSlabVerifier::new_for_opening(plan.layout.clone(), &plan.shapes(), &proof.opening, &statement, profile, &mut t)
             .map_err(SlabCircuitError::Slab)?;
-    for ((word_co, mul_cos, shout_cos, arx_cos), member) in plan.members.iter().zip(&proof.members) {
+    for ((word_co, mul_cos, shout_cos), member) in plan.members.iter().zip(&proof.members) {
         verifier
             .run_hidden(word_co, &member.and_proof, &mut t)
             .map_err(|e| slab_err(e, SlabCircuitError::WordOps))?;
@@ -2263,9 +2319,9 @@ pub fn verify_slab_circuit_batch(
         for (co, shout_proof) in shout_cos.iter().zip(&member.shout_proofs) {
             verifier.run_hidden(co, shout_proof, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Shout))?;
         }
-        for (co, arx_proof) in arx_cos.iter().zip(&member.arx_proofs) {
-            verifier.run_hidden(co, arx_proof, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Arx))?;
-        }
+    }
+    for (co, arx_proof) in plan.arx_cos.iter().zip(&proof.arx_proofs) {
+        verifier.run_hidden(co, arx_proof, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Arx))?;
     }
     verifier
         .run_hidden(&plan.wiring, &proof.wiring_proof, &mut t)
@@ -2436,11 +2492,13 @@ impl SlabCircuitProof {
 }
 
 impl SlabBatchProof {
-    const WIRE_TAG: &'static [u8; 4] = b"SLB1";
+    const WIRE_TAG: &'static [u8; 4] = b"SLB2";
     /// Bounds the vector allocation before any member is decoded.
     pub const MAX_WIRE_MEMBERS: usize = 4096;
 
-    /// `SLB1`: length-delimited member coprocessor proofs, one shared wiring proof and opening.
+    /// `SLB2`: length-delimited member coprocessor proofs (word, multipliers, lookups), the
+    /// batch's arx proofs (a count, then each as a length and its bytes), one shared wiring proof
+    /// and the opening.
     pub fn to_wire_bytes(&self) -> Vec<u8> {
         let mut w = Writer::new();
         w.tag(Self::WIRE_TAG);
@@ -2448,11 +2506,11 @@ impl SlabBatchProof {
         for member in &self.members {
             let mut m = Writer::new();
             encode_hidden_member_proofs(&mut m, &member.and_proof, &member.mul_proofs, &member.shout_proofs);
-            encode_arx_proofs(&mut m, &member.arx_proofs);
             let encoded = m.finish();
             w.count(encoded.len());
             w.part(&encoded);
         }
+        encode_arx_proofs(&mut w, &self.arx_proofs);
         self.wiring_proof.write_with(&mut w, &self.wiring_proof.inner().to_bytes());
         let opening = self.opening.to_bytes();
         w.count(opening.len());
@@ -2478,10 +2536,10 @@ impl SlabBatchProof {
             let mut m = WireReader::new(encoded);
             let (and_proof, mul_proofs, shout_proofs) =
                 decode_hidden_member_proofs(&mut m).ok_or(SlabCircuitError::Malformed("batch member proof"))?;
-            let arx_proofs = decode_arx_proofs(&mut m).ok_or(SlabCircuitError::Malformed("batch member arx proofs"))?;
             m.finish().ok_or(SlabCircuitError::Malformed("batch member trailing bytes"))?;
-            members.push(SlabBatchMemberProof { and_proof, mul_proofs, shout_proofs, arx_proofs });
+            members.push(SlabBatchMemberProof { and_proof, mul_proofs, shout_proofs });
         }
+        let arx_proofs = decode_arx_proofs(&mut r).ok_or(SlabCircuitError::Malformed("batch arx proofs"))?;
         let wiring_proof = HiddenProof::read_with(&mut r, WiringProof::from_bytes)
             .ok_or(SlabCircuitError::Malformed("batch wiring proof"))?;
         let opening_len = r.count_within(usize::MAX, 1).ok_or(SlabCircuitError::Malformed("batch opening length"))?;
@@ -2492,9 +2550,9 @@ impl SlabBatchProof {
         if r.finish().is_none() || opening.to_bytes().len() != opening_len {
             return Err(SlabCircuitError::Malformed("batch opening is not canonical"));
         }
-        let proof = Self { members, wiring_proof, opening };
+        let proof = Self { members, arx_proofs, wiring_proof, opening };
         if proof.to_wire_bytes() != bytes {
-            return Err(SlabCircuitError::Malformed("non-canonical SLB1 proof"));
+            return Err(SlabCircuitError::Malformed("non-canonical SLB2 proof"));
         }
         Ok(proof)
     }
@@ -2775,7 +2833,8 @@ mod tests {
         // A batch of no instances is not a proof of anything.
         let one =
             prove_slab_circuit(&c, &pub_io, &w, b"x", BinZkProfile::Everyday80, &mut rng).unwrap();
-        let empty = SlabBatchProof { members: Vec::new(), wiring_proof: one.wiring_proof, opening: one.opening };
+        let empty =
+            SlabBatchProof { members: Vec::new(), arx_proofs: Vec::new(), wiring_proof: one.wiring_proof, opening: one.opening };
         assert_eq!(
             verify_slab_circuit_batch(&[], BinZkProfile::Everyday80, &empty),
             Err(SlabCircuitError::ProofShape)
