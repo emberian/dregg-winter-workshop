@@ -73,6 +73,9 @@ set_option autoImplicit false
 @[extern "sw_is_zero", never_extract] opaque cIsZero : UInt64 → UInt64 → Bool
 @[extern "sw_add_eq_mul", never_extract]
 opaque cAddEqMul : UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64
+@[extern "sw_recv", never_extract] opaque cRecv : UInt64 → UInt64 → UInt64 → UInt64 → UInt64
+@[extern "sw_draw", never_extract] opaque cDraw : UInt64 → UInt64 → UInt64
+@[extern "sw_assert_zero", never_extract] opaque cAssertZero : UInt64 → UInt64 → UInt64 → UInt64
 
 /-- The operations the kernels are written over: handles `H`, scratch tokens `T`. -/
 class Ops (H : Type) (T : outParam Type) where
@@ -98,6 +101,19 @@ def Tk (_ : UInt64) : Type := UInt64
 instance instHd (cx : UInt64) : Ops (Hd cx) (Tk cx) :=
   ⟨cMul cx, cAdd cx, cZero cx, cOne cx, cCoord cx, cEq cx, cWord cx, cPush cx, cGet cx, fun t => t,
     cIsZero cx, cAddEqMul cx⟩
+
+/-- The receiver's operations on the transcript, beside the evaluator's (`ClaimBatchC.RecvOps`'s
+members of the same names and meanings): `recv t tag k` absorbs the next `k` values the prover sent
+as the message `tag` and pushes them; `draw t` draws the next challenge, pushes it and appends it
+to the point; `assertZero t h` marks the evaluation failed unless `h` is zero, the token
+unchanged. -/
+class RecvOps (H : Type) (T : outParam Type) extends Ops H T where
+  recv : T → UInt64 → UInt64 → T
+  draw : T → T
+  assertZero : T → H → T
+
+instance instRecv (cx : UInt64) : RecvOps (Hd cx) (Tk cx) :=
+  { instHd cx with recv := cRecv cx, draw := cDraw cx, assertZero := cAssertZero cx }
 
 theorem sub_succ_lt {i n : UInt64} (h : i < n) : (n - (i + 1)).toNat < (n - i).toNat := by
   have h' : i.toNat < n.toNat := UInt64.lt_iff_toNat_lt.1 h
@@ -549,6 +565,202 @@ then `ρ` of `n` coordinates. -/
 
 end ops
 
+/-! ## The receiver
+
+`receive t bw nB` is the whole verifier of the wiring after its header (`wiring.rs`,
+`Wiring::verify_bound`, runs it). The statement's words (above) are followed, from word `bw`, by
+the `nB` blocks the prover sends a share for (`Wiring::touched_blocks` of the layout's `cover`),
+each as its offset and its variables `v` (a block is the positions `off .. off + 2^v`). The words
+are bound to the transcript before the call (`Wiring::challenges_in` absorbs
+`Wiring::bind_explicit`'s bytes, or the generated statement's key): that the absorbed bytes and
+the evaluated words are one statement is a precondition of the Rust caller, not a check made
+here.
+
+It draws the `μ` challenges `r` (`muOf`), receives the shares (message `0`, one per block) and
+checks `target(r) + Σ_B s_B = 0` (`evalAt true`). Then per block in order: from its share, `v`
+degree-two rounds (message `1`, each `[c0, c2]`, the next claim `roundNext`), and the value
+`m~(ρ_B ‖ sel_B)` (message `2`), `sel_B = off >> v`. Only after every block has been received
+does it check, block by block, that the last claim is `value · W~(ρ_B ‖ sel_B)`, the weight
+evaluated by `evalAt false` at the block's point (`Focus`): the checks read the transcript no
+more, so the order of draws is the Rust verifier's. It ends by pushing each block's value; the
+block's claim is `(ρ_B ‖ sel_B, value)`, `ρ_B` its `v` challenges, which follow `r` on the point
+block after block.
+
+Words or blocks the code does not evaluate exactly (`recvOk`: `μ < 64`, a table of at most 63
+variables, each block of at most the table's variables) fail the evaluation at once. -/
+
+/-- The point the weight of a block is evaluated at: `r` (coordinates `0 .. μ` of the run's
+point), then the block's challenges (coordinates `pb .. pb + v`), then the bits of `sel`. -/
+def Focus (H : Type) (_mu _pb _v _sel : UInt64) : Type := H
+
+/-- The low `l` bits of `a` and `b` agree. -/
+@[inline] def lowEq (a b l : UInt64) : Bool := if l ≥ 64 then a == b else low a l == low b l
+
+/-- `x >>> s`, zero for `s ≥ 64`. -/
+@[inline] def shr (x s : UInt64) : UInt64 := if s ≥ 64 then 0 else x >>> s
+
+section focus
+
+variable {H T : Type} [Ops H T]
+
+local infixl:65 " ⊞ " => Ops.add
+local infixl:70 " ⊠ " => Ops.mul
+
+/-- How many of the coordinates `b .. b + n` lie in `r`, below `μ`. -/
+@[inline] def nInR (mu b n : UInt64) : UInt64 := if b < mu then (if b + n ≤ mu then n else mu - b) else 0
+
+/-- How many of them lie in the block's challenges, `μ .. μ + v`, after those in `r`. -/
+@[inline] def nInB (mu v b n : UInt64) : UInt64 :=
+  let s := b + nInR mu b n
+  if s < mu + v then (if b + n ≤ mu + v then b + n - s else mu + v - s) else 0
+
+/-- Whether `i`'s bits at the coordinates past `μ + v` are those of `sel` (so that `eq` of the
+focused coordinates `b .. b + n` at `i` is the product of the parts in `r` and in the block's
+challenges, and zero otherwise). -/
+@[inline] def selMatch (mu v sel b n i : UInt64) : Bool :=
+  let k := nInR mu b n + nInB mu v b n
+  lowEq (shr i k) (shr sel (b + k - (mu + v))) (n - k)
+
+/-- `eq` of the focused coordinates `b .. b + n` at `i`. -/
+@[inline] def focusEq (mu pb v sel b n i : UInt64) : H :=
+  let nA := nInR mu b n
+  let nB := nInB mu v b n
+  if !selMatch mu v sel b n i then zero
+  else if nA == 0 then (if nB == 0 then one else Ops.eq (pb + (b - mu)) nB i)
+  else if nB == 0 then Ops.eq b nA i
+  else Ops.eq b nA i ⊠ Ops.eq pb nB (shr i nA)
+
+/-- `a + h · eq(focused b .. b + n, i)`. -/
+@[inline] def focusAddEqMul (mu pb v sel : UInt64) (a h : H) (b n i : UInt64) : H :=
+  let nA := nInR mu b n
+  let nB := nInB mu v b n
+  if !selMatch mu v sel b n i then a
+  else if nA == 0 then (if nB == 0 then a ⊞ h else Ops.addEqMul a h (pb + (b - mu)) nB i)
+  else if nB == 0 then Ops.addEqMul a h b nA i
+  else Ops.addEqMul a (h ⊠ Ops.eq b nA i) pb nB (shr i nA)
+
+/-- Coordinate `i` of the focused point. -/
+@[inline] def focusCoord (mu pb v sel i : UInt64) : H :=
+  if i < mu then Ops.coord i
+  else if i < mu + v then Ops.coord (pb + (i - mu))
+  else if bit sel (i - (mu + v)) then one else zero
+
+/-- The operations at the focused point: the run's, with `coord`, `eq` and `addEqMul` reading
+`r ‖ ρ_B ‖ sel`. -/
+instance instFocus (mu pb v sel : UInt64) : Ops (Focus H mu pb v sel) T where
+  mul a b := (Ops.mul (H := H) a b : H)
+  add a b := (Ops.add (H := H) a b : H)
+  zero := (Ops.zero : H)
+  one := (Ops.one : H)
+  coord i := (focusCoord (H := H) mu pb v sel i : H)
+  eq b n i := (focusEq (H := H) mu pb v sel b n i : H)
+  word i := Ops.word H i
+  push t h := Ops.push (H := H) t h
+  get t i := (Ops.get (H := H) t i : H)
+  len t := Ops.len (H := H) t
+  isZero h := Ops.isZero (H := H) h
+  addEqMul a h b n i := (focusAddEqMul (H := H) mu pb v sel a h b n i : H)
+
+end focus
+
+section recv
+
+variable {H T : Type} [RecvOps H T]
+
+local infixl:65 " ⊞ " => Ops.add
+local infixl:70 " ⊠ " => Ops.mul
+
+/-- Draw `k` challenges. -/
+def drawN (k : UInt64) (t : T) : T :=
+  if h : 0 < k then drawN (k - 1) (RecvOps.draw (H := H) t) else t
+termination_by k.toNat
+decreasing_by exact pred_lt h
+
+/-- `p(r)` for the round `p = c0 + (claim + c2) X + c2 X^2`, `p(0) + p(1) = claim` in
+characteristic two (`ClaimBatchC.roundNext`). -/
+@[inline] def roundNext (claim c0 c2 r : H) : H := c0 ⊞ r ⊠ ((claim ⊞ c2) ⊞ r ⊠ c2)
+
+/-- `k` degree-two rounds of message `1` from the claim on top of `t`: per round `c0 c2 r` and
+the next claim, pushed (`ClaimBatchC.rounds`). -/
+def rounds (k : UInt64) (t : T) : T :=
+  if h : 0 < k then
+    let t3 := RecvOps.draw (H := H) (RecvOps.recv (H := H) t 1 2)
+    let L := Ops.len (H := H) t3
+    rounds (k - 1) (Ops.push t3 (roundNext (top (H := H) t) (Ops.get t3 (L - 3)) (Ops.get t3 (L - 2)) (Ops.get t3 (L - 1))))
+  else t
+termination_by k.toNat
+decreasing_by exact pred_lt h
+
+/-- Block `i`'s offset and variables. -/
+@[inline] def blkOff (bw i : UInt64) : UInt64 := rd H (bw + 2 * i)
+@[inline] def blkVars (bw i : UInt64) : UInt64 := rd H (bw + 2 * i + 1)
+
+/-- Every block from `i` has at most `n` variables. -/
+def blocksOk (n bw nB i : UInt64) : Bool :=
+  if _h : i < nB then blkVars (H := H) bw i ≤ n && blocksOk n bw nB (i + 1) else true
+termination_by (nB - i).toNat
+decreasing_by exact sub_succ_lt _h
+
+/-- The words and blocks are ones the code evaluates exactly. -/
+@[inline] def recvOk (bw nB : UInt64) : Bool :=
+  muOf H < 64 && rd H 0 < 64 && nB < pow2 32 && blocksOk (H := H) (rd H 0) bw nB 0
+
+/-- `acc + Σ_{i ≤ j < nB} x_(sb + j)`, `x` the scratch entries below `t`. -/
+def sumFrom (t : T) (sb nB i : UInt64) (acc : H) : H :=
+  if _h : i < nB then sumFrom t sb nB (i + 1) (acc ⊞ Ops.get t (sb + i)) else acc
+termination_by (nB - i).toNat
+decreasing_by exact sub_succ_lt _h
+
+/-- From block `i`: push its share (entry `sb + i`), run its rounds and receive its value. Block
+`i` takes `4 v + 2` entries: the share, four per round, the value. -/
+def recvBlocks (sb bw nB i : UInt64) (t : T) : T :=
+  if _h : i < nB then
+    let t1 := Ops.push t (Ops.get (H := H) t (sb + i))
+    recvBlocks sb bw nB (i + 1) (RecvOps.recv (H := H) (rounds (H := H) (blkVars (H := H) bw i) t1) 2 1)
+  else t
+termination_by (nB - i).toNat
+decreasing_by exact sub_succ_lt _h
+
+/-- From block `i`, whose entries start at `p` and whose challenges at coordinate `pb`: check that
+its last claim is its value times `W~(ρ_B ‖ sel_B)`. -/
+def checkBlocks (mu n bw nB i p pb : UInt64) (t : T) : T :=
+  if _h : i < nB then
+    let v := blkVars (H := H) bw i
+    let sel := shr (blkOff (H := H) bw i) v
+    let claim : H := Ops.get t (p + 4 * v)
+    let value : H := Ops.get t (p + 4 * v + 1)
+    let t1 := evalAt (H := Focus H mu pb v sel) false t mu n
+    let w : H := top (H := Focus H mu pb v sel) t1
+    checkBlocks mu n bw nB (i + 1) (p + 4 * v + 2) (pb + v) (RecvOps.assertZero t1 (claim ⊞ value ⊠ w))
+  else t
+termination_by (nB - i).toNat
+decreasing_by exact sub_succ_lt _h
+
+/-- From block `i`, whose entries start at `p`: push its value. -/
+def pushValues (bw nB i p : UInt64) (t : T) : T :=
+  if _h : i < nB then
+    let v := blkVars (H := H) bw i
+    pushValues bw nB (i + 1) (p + 4 * v + 2) (Ops.push t (Ops.get (H := H) t (p + 4 * v + 1)))
+  else t
+termination_by (nB - i).toNat
+decreasing_by exact sub_succ_lt _h
+
+/-- The wiring's receiver (above). -/
+def receive (t : T) (bw nB : UInt64) : T :=
+  if !recvOk (H := H) bw nB then RecvOps.assertZero t (one : H) else
+  let mu := muOf H
+  let n := rd H 0
+  let t1 := drawN (H := H) mu t
+  let sb := Ops.len (H := H) t1
+  let t2 := RecvOps.recv (H := H) t1 0 nB
+  let t3 := evalAt (H := H) true t2 mu 0
+  let t4 := RecvOps.assertZero t3 (sumFrom t3 sb nB 0 (top (H := H) t3))
+  let p := Ops.len (H := H) t4
+  let t5 := recvBlocks (H := H) sb bw nB 0 t4
+  pushValues (H := H) bw nB 0 p (checkBlocks (H := H) mu n bw nB 0 p mu t5)
+
+end recv
+
 /-! ## Exports -/
 
 /-- `strideSum` for the evaluation `cx`: the token after it; the result is the last entry. -/
@@ -575,5 +787,10 @@ the last entry. -/
 /-- The target of the statement's wiring for the evaluation `cx`. -/
 @[export sw_wiring_target] def wiringTargetC (cx t mu : UInt64) : UInt64 :=
   evalAt (H := Hd cx) (T := Tk cx) true t mu 0
+
+/-- The wiring's receiver for the evaluation `cx` (`receive`): the blocks from word `bw`, `nB` of
+them; the token after it. -/
+@[export sw_wiring_receive] def wiringReceiveC (cx t bw nB : UInt64) : UInt64 :=
+  receive (H := Hd cx) (T := Tk cx) t bw nB
 
 end Dsig.Verifier.WiringC

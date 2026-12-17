@@ -38,7 +38,7 @@ use dsig_binfield::wire::{COUNT_BYTES, Reader, Writer};
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript};
 use dsig_field::rng::XofRng;
 
-use crate::hidden::{Algebra, Coprocessor, HiddenShape, Plain, PublicHeader, Tx, verify_quad_rounds};
+use crate::hidden::{Algebra, Coprocessor, HiddenShape, Plain, PublicHeader, Tx};
 use crate::layout::Layout;
 use crate::lean_arena::Arena;
 use crate::slab::{Claim, CoProver, CoVerifier, Bits};
@@ -46,9 +46,9 @@ use crate::wiring_lean::words;
 
 const LABEL: &[u8] = b"dsig-spine/wiring";
 const LABEL_COMPACT: &[u8] = b"dsig-spine/wiring/compact/v1";
-const LABEL_ROUND: &[u8] = b"dsig-spine/wiring/round";
-const LABEL_PARTS: &[u8] = b"dsig-spine/wiring/parts/v2";
-const LABEL_VALUE: &[u8] = b"dsig-spine/wiring/value";
+pub(crate) const LABEL_ROUND: &[u8] = b"dsig-spine/wiring/round";
+pub(crate) const LABEL_PARTS: &[u8] = b"dsig-spine/wiring/parts/v2";
+pub(crate) const LABEL_VALUE: &[u8] = b"dsig-spine/wiring/value";
 
 /// Contiguous or strided block of bit-equality constraints:
 /// for `k in 0..count`, `b in 0..bit_width`:
@@ -778,11 +778,19 @@ impl Wiring {
     fn challenges_in(
         &self, layout: &Layout, h: &mut PublicHeader<'_>, recipe: Option<&[u8; 32]>,
     ) -> Result<(Vec<BinExt>, Arena), WiringError> {
-        self.validate_bounds(layout)?;
-        self.check_evaluable(layout.bit_vars())?;
         let mut arena = Arena::for_statement(words(self, layout.bit_vars()));
         // `None`: a block of more than 62 variables, or more than `2^63` constraint indices.
         let mu = arena.mu().ok_or(WiringError::Position)?;
+        self.header_in(layout, h, recipe)?;
+        Ok((h.draw_challenges(mu), arena))
+    }
+
+    /// Check the statement against the layout and absorb it into `h` (shared by prover and
+    /// verifier, transparent and hiding runs): what the transcript holds before the `mu`
+    /// challenges are drawn.
+    fn header_in(&self, layout: &Layout, h: &mut PublicHeader<'_>, recipe: Option<&[u8; 32]>) -> Result<(), WiringError> {
+        self.validate_bounds(layout)?;
+        self.check_evaluable(layout.bit_vars())?;
         if self.is_legacy_flat() {
             if recipe.is_some() {
                 return Err(WiringError::Shape);
@@ -809,7 +817,7 @@ impl Wiring {
         } else {
             self.bind_explicit(h);
         }
-        Ok((h.draw_challenges(mu), arena))
+        Ok(())
     }
 
     /// The prover's weights at the challenges `r`: the constraint numbering of
@@ -1437,37 +1445,29 @@ impl Wiring {
         t: &mut BinTranscript,
     ) -> Result<Vec<(Vec<BinExt>, A::V)>, WiringError> {
         let n = layout.bit_vars();
-        let (r, mut arena) = self.challenges_in(layout, &mut PublicHeader::new(t), recipe)?;
-        let mu = r.len();
+        self.header_in(layout, &mut PublicHeader::new(t), recipe)?;
         let cover = cover(layout);
         let touched = self.touched_blocks(&cover);
-        let blocks: Vec<usize> = (0..cover.len()).filter(|&i| touched[i]).collect();
-        if proof.parts.len() != blocks.len()
-            || blocks.iter().zip(&proof.parts).any(|(&i, part)| part.rounds.len() != cover[i].1)
-        {
+        let blocks: Vec<(usize, usize)> = (0..cover.len()).filter(|&i| touched[i]).map(|i| cover[i]).collect();
+        if proof.parts.len() != blocks.len() || blocks.iter().zip(&proof.parts).any(|(&(_, vars), part)| part.rounds.len() != vars) {
             return Err(WiringError::Shape);
         }
-        let raw_sums: Vec<BinExt> = proof.parts.iter().map(|p| p.sum).collect();
-        let sums = a.recv(t, LABEL_PARTS, &raw_sums);
-        // The compiled evaluator (`Dsig.Verifier.WiringC.evalAt`); an evaluation it marks failed
-        // is a refusal.
-        let target = arena.target(mu, &r).ok_or(WiringError::Shape)?;
-        let total = sums.iter().cloned().fold(A::V::from(target), |acc, x| acc + x);
-        if !a.zero(total) {
-            return Err(WiringError::Final);
+        let mut words = words(self, n);
+        let bw = words.len();
+        words.extend(blocks.iter().flat_map(|&(off, vars)| [off as u64, vars as u64]));
+        let mut sent: Vec<BinExt> = proof.parts.iter().map(|p| p.sum).collect();
+        for part in &proof.parts {
+            sent.extend(part.rounds.iter().flatten());
+            sent.push(part.value);
         }
-
+        // The compiled receiver (`Dsig.Verifier.WiringC.receive`); an evaluation it marks failed
+        // is a refusal.
+        let (point, values) = crate::wiring_lean::receive(a, t, &words, bw, blocks.len(), &sent).ok_or(WiringError::Final)?;
+        let mut at = point.len() - blocks.iter().map(|&(_, vars)| vars).sum::<usize>();
         let mut claims = Vec::with_capacity(blocks.len());
-        for ((&i, part), sum) in blocks.iter().zip(&proof.parts).zip(sums) {
-            let (off, vars) = cover[i];
-            let (point, claim) = verify_quad_rounds(a, t, LABEL_ROUND, sum, &part.rounds, vars).ok_or(WiringError::Shape)?;
-            let value = a.recv(t, LABEL_VALUE, &[part.value])[0].clone();
-            let full = block_table_point(&point, off, vars, n);
-            let w_at = arena.weight(mu, &r, &full).ok_or(WiringError::Shape)?;
-            if !a.zero(claim + value.clone() * w_at) {
-                return Err(WiringError::Final);
-            }
-            claims.push((full, value));
+        for (&(off, vars), value) in blocks.iter().zip(values) {
+            claims.push((block_table_point(&point[at..at + vars], off, vars, n), value));
+            at += vars;
         }
         Ok(claims)
     }
