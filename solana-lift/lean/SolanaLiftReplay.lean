@@ -32,7 +32,8 @@ the amount, decimals 6), the path certificate is
 
 From solana-lift/lean:
 `lake exe solana-lift-replay ../programs/spl_token.so ../artifacts/spl_token_transfer.chain`,
-`lake exe solana-lift-replay checked ../programs/spl_token.so ../artifacts/spl_token_transfer_checked.chain`.
+`lake exe solana-lift-replay checked ../programs/spl_token.so ../artifacts/spl_token_transfer_checked.chain`,
+`lake exe solana-lift-replay certify <elf>` (only `certifyRuntime`, on any ELF).
 -/
 
 open Trjitt Trjitt.Sbpf Trjitt.MainnetBench Trjitt.SvmSyscalls
@@ -94,11 +95,22 @@ def replayChecked (elf : ByteArray) (outPath : String) : IO Unit := do
   IO.FS.writeBinFile outPath out
   IO.println s!"{checkedAmounts.length} steps, {out.size / 8} words"
 
+/-- `certify <elf>`: whether `certifyRuntime` relates the two loaders on any ELF (trjitt's
+    loader and verifier, `Svm.Elf.load`, `progRelB` slot by slot, the read-only windows and
+    the runtime's verifier), under `features`. -/
+def certifyOnly (elfPath : String) : IO Unit := do
+  let elf ← IO.FS.readBinFile elfPath
+  match SolanaLift.Refine.certifyRuntime features elf with
+  | .ok c =>
+    IO.println s!"{elfPath}: runtime certificate ok: sBPF {repr c.image.version}, {c.prog.numSlots} slots, entry {c.prog.entryPc}, Svm text {(c.loaded.toProgram features).text.size} words, read-only {c.image.rodata.size} bytes (Svm {c.loaded.rodataSz})"
+  | .error e => throw (IO.userError s!"{elfPath}: {e}")
+
 def main (args : List String) : IO Unit := do
+  if let ["certify", elfPath] := args then return (← certifyOnly elfPath)
   let (checked, elfPath, outPath) ← match args with
     | [elfPath, outPath] => pure (false, elfPath, outPath)
     | ["checked", elfPath, outPath] => pure (true, elfPath, outPath)
-    | _ => throw (IO.userError "usage: solana-lift-replay [checked] <elf> <out>")
+    | _ => throw (IO.userError "usage: solana-lift-replay [checked] <elf> <out> | certify <elf>")
   let elf ← IO.FS.readBinFile elfPath
   let digest := String.join ((sha256 elf).data.toList.map hexByte)
   unless digest == pinned do throw (IO.userError s!"ELF digest {digest} is not the pinned program")
