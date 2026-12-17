@@ -346,3 +346,4 @@ fn emitted_run_regions_follow_the_trace() {
     }
     eprintln!("{lines} manifest lines run, {} failures", failures.len());
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
