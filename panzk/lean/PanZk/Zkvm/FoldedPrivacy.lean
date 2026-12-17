@@ -38,7 +38,7 @@ def read {A : Type} : ∀ {h}, Tape A h → Fin h → A
 def gather {A : Type} (past : Tape A h) (parents : List (Fin h)) :=
   parents.map (read past)
 
-theorem repeated {A : Type} (past : Tape A h) (i : Fin h) :
+example {A : Type} (past : Tape A h) (i : Fin h) :
     gather past [i,i] = [read past i, read past i] := rfl
 
 /-- A public policy decides whether to create this slot. Both the mask
@@ -252,7 +252,7 @@ theorem marginal_trap :
 
 end Example
 
-#assert_std_axioms repeated Plan.coupling Plan.necessary Plan.exact_iff selected
+#assert_std_axioms Plan.coupling Plan.necessary Plan.exact_iff selected
   Example.paired Example.next Example.reopen_iff Example.fork_covered Example.diamond
   Example.reads_secret Example.marginal_trap
 end PanZk.Zkvm.FoldedPrivacy
