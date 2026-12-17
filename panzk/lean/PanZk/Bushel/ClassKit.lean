@@ -124,6 +124,66 @@ theorem mul_toNat_of_fits (m f : W) (h : m.toNat * f.toNat < 2 ^ 64) :
   rw [BitVec.toNat_mul]
   exact Nat.mod_eq_of_lt h
 
+/-! ## Digests and names as words -/
+
+/-- A 32-byte digest as four words. -/
+structure D4 where
+  a : W
+  b : W
+  c : W
+  d : W
+  deriving DecidableEq
+
+def D4.zero : D4 := ⟨0, 0, 0, 0⟩
+
+/-- The four given words are this digest. -/
+def D4.is (x : D4) (a b c d : W) : Bool := a == x.a && b == x.b && c == x.c && d == x.d
+
+theorem D4.is_iff (x : D4) (a b c d : W) : x.is a b c d = true ↔ x = ⟨a, b, c, d⟩ := by
+  cases x
+  simp only [D4.is, Bool.and_eq_true, beq_iff_eq, D4.mk.injEq]
+  constructor
+  · rintro ⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩; exact ⟨rfl, rfl, rfl, rfl⟩
+  · rintro ⟨rfl, rfl, rfl, rfl⟩; exact ⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩
+
+/-- A 50-byte name as seven words. -/
+structure Name where
+  a : W
+  b : W
+  c : W
+  d : W
+  e : W
+  f : W
+  g : W
+  deriving DecidableEq
+
+def Name.zero : Name := ⟨0, 0, 0, 0, 0, 0, 0⟩
+
+def Name.is (x : Name) (a b c d e f g : W) : Bool :=
+  a == x.a && b == x.b && c == x.c && d == x.d && e == x.e && f == x.f && g == x.g
+
+theorem Name.is_iff (x : Name) (a b c d e f g : W) :
+    x.is a b c d e f g = true ↔ x = ⟨a, b, c, d, e, f, g⟩ := by
+  cases x
+  simp only [Name.is, Bool.and_eq_true, beq_iff_eq, Name.mk.injEq]
+  constructor
+  · rintro ⟨⟨⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  · rintro ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩; exact ⟨⟨⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩
+
+/-- The seven words of a name. -/
+def Name.words (x : Name) : List W := [x.a, x.b, x.c, x.d, x.e, x.f, x.g]
+
+/-- The name whose words are `g 0 .. g 6`. -/
+def Name.ofFn (g : Nat → W) : Name := ⟨g 0, g 1, g 2, g 3, g 4, g 5, g 6⟩
+
+/-- The OR of a name's words: `0` exactly for the zero name. -/
+def Name.any (x : Name) : W := x.a ||| x.b ||| x.c ||| x.d ||| x.e ||| x.f ||| x.g
+
+theorem Name.any_eq_zero (x : Name) : x.any = 0 ↔ x = Name.zero := by
+  have or0 : ∀ a b : W, a ||| b = 0 ↔ a = 0 ∧ b = 0 := fun _ _ => BitVec.or_eq_zero_iff
+  cases x
+  simp only [Name.any, Name.zero, Name.mk.injEq, or0, and_assoc]
+
 /-! ## Operations and the step -/
 
 /-- One operation of a class with calls `C`, states `S`, results `R` and
