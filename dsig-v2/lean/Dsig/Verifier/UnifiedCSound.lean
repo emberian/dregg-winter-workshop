@@ -98,6 +98,10 @@ structure Env (F : Type) where
   w : UInt64 → UInt64
   rs : Nat → F
   ch : Nat → F
+  /-- The static values at a list of coordinates: the public target and the table weight
+      (`UnifiedDyn.dyn`'s `c` and `w`). -/
+  corr : List F → F
+  wt : List F → F
 
 /-- The state of an evaluation: the scratch list, the number of values received and of
     challenges drawn, and whether every `assertZero` so far held. -/
@@ -134,6 +138,9 @@ instance model : Ops (Model env) (Tok env) where
   tw d0 n step i := env.emb (BinPcsVerify.twiddle (BinPcsVerify.twBases d0.toNat n.toNat) step.toNat i.toNat)
   basis d0 n step u :=
     ((Radix4FftGkr.stepBasis (BinPcsVerify.twBases d0.toNat n.toNat) step.toNat).map env.emb).getD u.toNat 0
+  gf w := env.emb ⟨w.toNat, w.toNat_lt⟩
+  corr t b n := env.corr ((List.range n.toNat).map fun k => t.s.getD (b.toNat + k) 0)
+  weight t b n := env.wt ((List.range n.toNat).map fun k => t.s.getD (b.toNat + k) 0)
 
 /-! ## Reading the scratch list -/
 
