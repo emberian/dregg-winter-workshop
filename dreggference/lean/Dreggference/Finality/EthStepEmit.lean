@@ -16,7 +16,13 @@ import Dsig.Sidecar.Bls.PairingWitness
   `stepWords` of a witness of `stepCircuit` (one run from word 0, in the vector format of
   `SolanaLift.Consensus.Emit`), then the 92 public words as the trailer; and `OUT/NAME.k.blocked.vec`,
   every word of a witness of the blocked program (the same words at `place j = j`, and each
-  compression's region at `slotBase + 1024 k`), with the same trailer.
+  compression's region at `slotBase + 1024 k`), with the same trailer;
+* `OUT/NAME.boot.vec`, the bootstrap circuit's witness, and per update the aggregate's inputs
+  `NAME.k.bls` and the sidecar BLS witnesses `NAME.k.keys.wit`, `.cert.wit`, `.pairing.wit`.
+
+`eth-step-emit --fold OUT FILE...` writes only what the cycle fold reads: the circuits,
+`NAME.boot.vec` and every `NAME.k.blocked.vec`, after the same Step checks. A recording of hundreds
+of periods is emitted so: its BLS witnesses would be about 50 MB and 25 s an update.
 
 The stores are the light client's own (`EthereumCheck.bootCheck`, `stepCheck`): store `k`'s output
 words are store `k + 1`'s input words. Before writing, the emitter checks every row of `stepRows`,
@@ -377,20 +383,28 @@ def stores (j : Json) :
     | .error _ => pure (["update", "finality"].filterMap fun k => (j.getObjVal? k).toOption)
   let some s0 := bootCheck (b.header.beacon.root sha) b | throw "bootstrap rejected"
   let mut s := s0
-  let mut out := []
-  let mut known : List Committee := [c0]
-  for i in items do
+  let mut out := #[]
+  let mut known : Array Committee := #[c0]
+  for i in items, n in [1:items.length + 1] do
     let (u, next) ← update i
-    let some t := stepCheck s u | throw "update rejected by stepCheck"
-    let some r := signer s u | throw "no signing committee"
-    let some c := known.find? (fun c => c.root sha == r) | throw "no recorded committee has the signer root"
-    out := out ++ [(s, u, t, r, c)]
-    known := known ++ next.toList
+    let some t := stepCheck s u | throw s!"update {n} rejected by stepCheck"
+    let some r := signer s u | throw s!"update {n}: no signing committee"
+    let some c := known.find? (fun c => c.root sha == r)
+      | throw s!"update {n}: no recorded committee has the signer root"
+    out := out.push (s, u, t, r, c)
+    if let some c' := next then known := known.push c'
     s := t
-  return (b, s0, out)
+  return (b, s0, out.toList)
 
-def emitFile (dir : System.FilePath) (cb : Dsig.Compiler.SlabCall.Circuit) (path : System.FilePath) :
-    IO Unit := do
+def line (s : String) : IO Unit := do
+  IO.println s
+  (← IO.getStdout).flush
+
+/-- Emit the witnesses of the recorded file `path` into `dir`. With `fold`, only what the fold
+reads (`NAME.boot.vec` and each `NAME.k.blocked.vec`), every Step check still run; otherwise also
+each update's `NAME.k.vec`, `.bls` and BLS witnesses. -/
+def emitFile (dir : System.FilePath) (cb : Dsig.Compiler.SlabCall.Circuit) (fold : Bool)
+    (path : System.FilePath) : IO Unit := do
   let name := path.fileStem.getD "updates"
   let j ← IO.ofExcept (Json.parse (← IO.FS.readFile path))
   let (bs, s0, steps) ← IO.ofExcept (stores j)
@@ -399,42 +413,47 @@ def emitFile (dir : System.FilePath) (cb : Dsig.Compiler.SlabCall.Circuit) (path
   IO.ofExcept (checkBoot wb root s0)
   let bootPub := (bootCircuit.base.pubIoWords.toArray).map (wb.getD · 0)
   IO.FS.writeBinFile (dir / s!"{name}.boot.vec") (vector [(0, wb)] bootPub)
-  IO.println s!"{name} bootstrap: root {hexWord root}, slot {s0.slot}; bootRows, {bootInsts.length} compressions and the opened store hold"
+  line s!"{name} bootstrap: root {hexWord root}, slot {s0.slot}; bootRows, {bootInsts.length} compressions and the opened store hold"
   let mut prev : Option Wit := some wb
   for ((s, u, t, r, c), k) in steps.zipIdx do
+    let fail (what : String) : IO Unit := throw (IO.userError s!"{name} update {k + 1}: {what}")
     let a ← IO.ofExcept (witness s t u r)
     IO.ofExcept (checkStep a u t)
     if let some p := prev then
       for i in [0:stateWords] do
         unless p.getD (sOut + i) 0 == a.getD (sIn + i) 0 do
-          throw (IO.userError s!"{name} update {k + 1}: input store word {i} is not the last output's")
+          fail s!"input store word {i} is not the last output's"
     let b ← IO.ofExcept (blockedWitness a)
-    let blockedOk := checkBlocked cb b
+    if let .error e := checkBlocked cb b then fail s!"blocked program: {e}"
     let pub := (Array.range 92).map (a.getD · 0)
     unless (Array.range 92).all (fun i => b.getD i 0 == a.getD i 0) do
-      throw (IO.userError s!"{name} update {k + 1}: the blocked witness's public words differ")
-    IO.FS.writeBinFile (dir / s!"{name}.{k + 1}.vec") (vector [(0, a)] pub)
+      fail "the blocked witness's public words differ"
     unless wordOf (view a) signerG == c.root sha do
-      throw (IO.userError s!"{name} update {k + 1}: the committee's root is not the published signer root")
-    IO.FS.writeBinFile (dir / s!"{name}.{k + 1}.bls") (blsInputs u c)
-    let (kw, cw, pw) ← IO.ofExcept (blsWitnesses u c)
-    IO.FS.writeBinFile (dir / s!"{name}.{k + 1}.keys.wit") kw
-    IO.FS.writeBinFile (dir / s!"{name}.{k + 1}.cert.wit") cw
-    IO.FS.writeBinFile (dir / s!"{name}.{k + 1}.pairing.wit") pw
+      fail "the committee's root is not the published signer root"
+    unless fold do
+      IO.FS.writeBinFile (dir / s!"{name}.{k + 1}.vec") (vector [(0, a)] pub)
+      IO.FS.writeBinFile (dir / s!"{name}.{k + 1}.bls") (blsInputs u c)
+      let (kw, cw, pw) ← IO.ofExcept (blsWitnesses u c)
+      IO.FS.writeBinFile (dir / s!"{name}.{k + 1}.keys.wit") kw
+      IO.FS.writeBinFile (dir / s!"{name}.{k + 1}.cert.wit") cw
+      IO.FS.writeBinFile (dir / s!"{name}.{k + 1}.pairing.wit") pw
     IO.FS.writeBinFile (dir / s!"{name}.{k + 1}.blocked.vec")
       (vector ((0, b.extract 0 shaBase) :: (List.range 196).map fun q =>
         (slotBase + 1024 * q, b.extract (slotBase + 1024 * q) (slotBase + 1024 * q + 936))) pub)
-    IO.println s!"{name} update {k + 1}: slot {s.slot} -> {t.slot}, signing root {hexWord (u.signingRoot mainnet)}, \
-      {Quorum.count u.bits} participants; stepRows, 196 compressions, signing root and output store hold; \
-      blocked program: {match blockedOk with | .ok _ => "every row holds" | .error e => e}"
+    line s!"{name} update {k + 1}: slot {s.slot} -> {t.slot}, signing root {hexWord (u.signingRoot mainnet)}, \
+      {Quorum.count u.bits} participants; stepRows, 196 compressions, signing root, output store and \
+      every row of the blocked program hold"
     prev := some a
 
 end Dreggference.Finality.EthStepEmit
 
 open Dreggference.Finality.EthStepEmit in
 def main (args : List String) : IO UInt32 := do
+  let (fold, args) := match args with
+    | "--fold" :: rest => (true, rest)
+    | _ => (false, args)
   let dir :: files := args
-    | IO.eprintln "usage: eth-step-emit OUT FILE..."; return 2
+    | IO.eprintln "usage: eth-step-emit [--fold] OUT FILE..."; return 2
   let dir : System.FilePath := dir
   IO.FS.createDirAll dir
   let c := Dreggference.Finality.EthStep.stepCircuit dom e0
@@ -448,5 +467,5 @@ def main (args : List String) : IO UInt32 := do
   unless cb.calls.isEmpty do IO.eprintln "the blocked program has calls"; return 1
   IO.FS.writeBinFile (dir / "eth_step.slbc") (Dsig.Compiler.SlabCircuit.encodeSlabCircuitSlbc cb.base)
   IO.println s!"stepBlocked: {cb.base.numWords} words, {cb.base.andRows.length} flat rows, {cb.base.blocks.length} block(s)"
-  for f in files do emitFile dir cb f
+  for f in files do emitFile dir cb fold f
   return 0
