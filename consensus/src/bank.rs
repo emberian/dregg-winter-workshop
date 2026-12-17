@@ -7,6 +7,9 @@
 //! [crate::delta]. The genesis-only loader profile uses Some(zero key).
 //! A reported ELF digest is never a substitute for opening both accounts.
 
+pub mod local;
+pub use local::local_anchor;
+
 use crate::delta::{self, fixed, sysvar as address, Image, Opened};
 use crate::footer;
 use serde_json::Value;

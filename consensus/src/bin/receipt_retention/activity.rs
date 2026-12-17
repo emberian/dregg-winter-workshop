@@ -90,9 +90,7 @@ impl Request {
                 }
                 "awaitRepair" => {
                     result = repair(&r, &head, &hashes);
-                    if result.is_none() {
-                        return None;
-                    }
+                    result.as_ref()?;
                     true
                 }
                 "retain" => result

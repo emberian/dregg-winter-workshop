@@ -25,7 +25,7 @@ use std::{
 mod local;
 #[path = "bank_capture/transaction.rs"]
 mod transaction;
-use local::rpc;
+use bank::local::rpc;
 use transaction::{submit, transfer, Call};
 
 type Key = [u8; 32];

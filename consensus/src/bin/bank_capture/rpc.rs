@@ -1,37 +1,9 @@
 //! One ephemeral local validator. RPC address is fixed to loopback.
 use super::*;
 use std::{
-    io::Write,
-    net::{Ipv4Addr, TcpStream},
     process::{Child, Command, Stdio},
     time::Instant,
 };
-
-pub(super) fn rpc(method: &str, params: Value) -> Result<Value> {
-    let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, 28792))?;
-    let timeout = Some(Duration::from_secs(4));
-    socket.set_read_timeout(timeout)?;
-    socket.set_write_timeout(timeout)?;
-    let request =
-        serde_json::to_vec(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))?;
-    write!(socket, "POST / HTTP/1.0\r\nHost: 127.0.0.1:28792\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", request.len())?;
-    socket.write_all(&request)?;
-    let mut bytes = Vec::new();
-    socket.take(1 << 20).read_to_end(&mut bytes)?;
-    let start = bytes
-        .windows(4)
-        .position(|s| s == b"\r\n\r\n")
-        .ok_or("missing HTTP headers")?
-        + 4;
-    let mut response: Value = serde_json::from_slice(&bytes[start..])?;
-    if let Some(error) = response.get("error") {
-        return Err(format!("{method} failed: {error}").into());
-    }
-    Ok(response
-        .get_mut("result")
-        .ok_or("missing RPC result")?
-        .take())
-}
 
 pub(super) struct Validator(Child);
 impl Drop for Validator {
@@ -62,6 +34,8 @@ pub(super) fn launch(dir: &Path, payer: Key, upgrade: bool) -> Result<Validator>
         .args([
             "--bind-address",
             "127.0.0.1",
+            "--gossip-port",
+            "29199",
             "--rpc-port",
             "28792",
             "--faucet-port",
