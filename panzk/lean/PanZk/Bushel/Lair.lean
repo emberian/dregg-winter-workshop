@@ -13,7 +13,7 @@ import PanZk.Bushel.Soonvar
 Canonical DreggOS ontology consolidation (unifying `BushelHost`, `CapTpVat`, `Pool5CellValuePort`,
 and `Soonvar` / `SoonTable`):
 
-1. **`Lair` (`LairId`, `Lair`) & Single Typed `Cell` Namespace (`CellId = (BushelId, InstanceId)`):**
+1. **`Lair` (`LairId`, `Lair`) & Single Typed `Cell` Namespace (`CellId = (BushelId, ObjectName)`):**
    - Hosts `1..N` membrane-bounded durable `Cell`s over `PrefixRadixUmem`, strictly enforcing ONE
      typed `CellKind` (`.tab | .classInstance | .peerCohort | .agent`) per `CellId` (closing
      `H-11`: no mixed-kind collisions, no epoch-0 target overwrites!).
@@ -54,7 +54,7 @@ set_option autoImplicit false
 /-- Sovereign private execution & confinement home identifier. -/
 abbrev LairId := Nat
 
-/-- Strict single-kind tag per `CellId = (BushelId, InstanceId)` (closing `H-11`). -/
+/-- Strict single-kind tag per `CellId = (BushelId, ObjectName)` (closing `H-11`). -/
 inductive CellKind where
   | tab
   | classInstance
@@ -372,7 +372,7 @@ Closing `H10`: a freshly constructed `SwissCap` NOT registered in `lair.exports`
 rejected by `Lair.invokeSwissCap` even when its membranes are empty and its `AuthCtx` is live! -/
 #tooth tooth_forged_unexported_swisscap_rejected :
     let lair := Lair.empty 1 0#400
-    let target : Target := ⟨10#64, 1#64⟩
+    let target : Target := ⟨10#64, 1#400⟩
     let forgedCap : SwissCap :=
       { swissId := 999, hostVat := 1, cellId := 1, regionScope := .any
         grant := AuthGrant.self 5#64, membranes := [] }
@@ -391,7 +391,7 @@ Closing `H15`: an attacker (`caller = 2#64`) cannot freeze a cell controlled by 
 context targeting a sibling cell (`⟨10, 2⟩`) cannot freeze `⟨10, 1⟩`. -/
 #tooth tooth_unauthorized_migration_freeze_rejected :
     let cid : CellId := (10#64, 1#64)
-    let sib : Target := ⟨10#64, 2#64⟩
+    let sib : Target := ⟨10#64, 2#400⟩
     let cell := sampleCell cid .tab 1#64
     let lairOpt := (Lair.empty 1 0#400).openCell cell
     lairOpt.isSome = true ∧

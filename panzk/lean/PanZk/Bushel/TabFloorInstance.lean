@@ -87,19 +87,19 @@ def CodeLive (code : TabCode) : Prop := ∀ s, Movable s → ∃ b, Progress s b
 
 /-- The payer, on its own authority, closes an open escrow at the era `expiry + grace`. -/
 theorem tab_payer_can_expire (s : TabState) (hc : s.closed = 0#64) (hd : DeadlineFits s) :
-    tabStep (AuthCtx.self s.payer ⟨0#64, 0#64⟩ (s.expiry + s.grace)) s .expire =
+    tabStep (AuthCtx.self s.payer ⟨0#64, 0#400⟩ (s.expiry + s.grace)) s .expire =
       .accepted ({ s with closed := 1#64 }, [⟨s.asset, 0#64 - (s.budget - s.settled)⟩]) := by
-  have ha : (AuthCtx.self s.payer ⟨0#64, 0#64⟩ (s.expiry + s.grace)).actsFor 2 = s.payer :=
+  have ha : (AuthCtx.self s.payer ⟨0#64, 0#400⟩ (s.expiry + s.grace)).actsFor 2 = s.payer :=
     AuthCtx.self_actsFor _ _ _ _
   have hera : (s.expiry + s.grace).toNat = s.expiry.toNat + s.grace.toNat := by
     rw [BitVec.toNat_add]
     exact Nat.mod_eq_of_lt hd
   have h1 : s.expiry.toNat ≤
-      (AuthCtx.self s.payer ⟨0#64, 0#64⟩ (s.expiry + s.grace)).verifiedEra.toNat := by
+      (AuthCtx.self s.payer ⟨0#64, 0#400⟩ (s.expiry + s.grace)).verifiedEra.toNat := by
     show s.expiry.toNat ≤ (s.expiry + s.grace).toNat
     omega
   have h2 : s.grace.toNat ≤
-      ((AuthCtx.self s.payer ⟨0#64, 0#64⟩ (s.expiry + s.grace)).verifiedEra - s.expiry).toNat := by
+      ((AuthCtx.self s.payer ⟨0#64, 0#400⟩ (s.expiry + s.grace)).verifiedEra - s.expiry).toNat := by
     show s.grace.toNat ≤ ((s.expiry + s.grace) - s.expiry).toNat
     rw [BitVec.toNat_sub_of_le (BitVec.le_def.mpr (by omega))]
     omega
@@ -111,7 +111,7 @@ def allowanceCtx (payer payee : PrincipalId) : AuthCtx where
   caller := payee
   grant := ⟨payer, payee, .any, 18446744073709551615#64, 0#64, 18446744073709551615#64,
     18446744073709551615#64, []⟩
-  target := ⟨0#64, 0#64⟩
+  target := ⟨0#64, 0#400⟩
   verifiedEra := 0#64
   amplifier := none
   discharges := []
@@ -278,9 +278,9 @@ theorem capped_open_stays_movable (c : AuthCtx) (s s' : TabState) (o : TabOp) (d
 capped code is a proper refinement. -/
 theorem capped_refuses_what_tab_accepts : ∃ (c : AuthCtx) (s : TabState) (o : TabOp),
     (tabStep c s o).toOption.isSome = true ∧ (tabStepCapped c s o).toOption = none := by
-  refine ⟨AuthCtx.self 0#64 ⟨0#64, 0#64⟩ 0#64,
+  refine ⟨AuthCtx.self 0#64 ⟨0#64, 0#400⟩ 0#64,
     ⟨0#64, 1#64, 1#64, 0#64, 0#64, 0#64, 0#64, 0#64⟩, .roll 18446744073709551615#64, ?_, ?_⟩
-  · have ha : (AuthCtx.self 0#64 ⟨0#64, 0#64⟩ 0#64).actsFor 1 = 0#64 :=
+  · have ha : (AuthCtx.self 0#64 ⟨0#64, 0#400⟩ 0#64).actsFor 1 = 0#64 :=
       AuthCtx.self_actsFor _ _ _ _
     have he : (0#64 : BitVec 64).toNat ≤ (18446744073709551615#64 : BitVec 64).toNat := by decide
     simp only [tabStep, ha, he, ↓reduceIte, StepOutcome.toOption, Option.isSome_some]

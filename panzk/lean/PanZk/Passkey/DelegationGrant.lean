@@ -7,7 +7,7 @@ key to a `ChannelDelegationScope` `(channelId, spendCap, expiryEpoch)`. That sco
 statement of a grant of `PanZk.Bushel.Authmesh` (`ChannelDelegationScope.grant`):
 
 * root: the passkey's principal; holder: the channel key's principal;
-* scope: the channel, as the object the verifier names its escrow address by;
+* scope: the channel's escrow, the object `channelTarget` names by its address;
 * operations: spending (`spendBit`, bit `0`), and nothing else;
 * slice: `[0, spendCap)`; expiry: `expiryEpoch`; no caveats.
 
@@ -17,14 +17,13 @@ grant's words and on nothing else: `live64` at the delegation's epoch for every 
 (`admitsSpend`, `admitsSpend_iff`). A custody root's ceiling is the grant the root holds on
 itself for its channels (`custodyGrant`), and an enrolled channel's grant must attenuate it
 (`grant_attenuates_custody_iff`, decided by the linked `attenuates64`). Every theorem holds for
-every root, holder, naming of escrows, epoch, escrow and amount.
+every root, holder, epoch, escrow and amount.
 
-**Naming an escrow.** A `Target` is two words and an escrow address is 32 bytes, so a verifier
-names escrows by a function `name`; `panzk_passkey::delegation::channel_target` takes the two
-words from a domain-separated 50-byte digest of the address. The rule before compared the 32
-bytes. `admitsSpend_eq_old_or_collision` says the grant's decision accepts exactly what that rule
-accepted, and besides it a voucher on another escrow whose name equals the channel's: for the
-Rust's naming, a second preimage of 128 bits of the digest. -/
+**Naming an escrow.** An object's name is 50 bytes, so a 32-byte escrow address is its own name,
+zero-padded, in the bushel `channelBushel` that `DRGTAB01` escrows are named in
+(`panzk_passkey::delegation::channel_target`). Two addresses name one object only when they are
+one address (`channelTarget_inj`), so the grant's decision is exactly the byte comparison of the
+rule before (`admitsSpend_iff`). -/
 
 namespace PanZk.Passkey.Delegation
 
@@ -46,15 +45,76 @@ def spendBit : UInt64 := 0
 /-- The operations a delegation grants: spending and nothing else. -/
 def spendMask : BitVec 64 := 1#64
 
+/-- The bushel `DRGTAB01` escrows are named in: the little-endian word of the bytes `DRGTAB01`
+(`panzk_passkey::delegation::CHANNEL_BUSHEL`). No verifier of a delegation keeps a registry, so
+the word is fixed, and it keeps escrow names apart from the names of other kinds of object. -/
+def channelBushel : BushelId := 0x3130424154475244#64
+
+/-- The value of little-endian bytes. -/
+def leValue : List UInt8 → Nat
+  | [] => 0
+  | b :: bs => b.toNat + 256 * leValue bs
+
+theorem leValue_eq_foldr (bs : List UInt8) :
+    leValue bs = bs.foldr (fun b acc => b.toNat + 256 * acc) 0 := by
+  induction bs with
+  | nil => rfl
+  | cons b bs ih => simp [leValue, ih]
+
+theorem leValue_lt : ∀ bs : List UInt8, leValue bs < 256 ^ bs.length
+  | [] => by simp [leValue]
+  | b :: bs => by
+    have ih := leValue_lt bs
+    have hb := b.toNat_lt
+    have hm : 256 * leValue bs + 256 ≤ 256 * 256 ^ bs.length := by
+      rw [← Nat.mul_succ]; exact Nat.mul_le_mul_left _ ih
+    simp only [leValue, List.length_cons, Nat.pow_succ]
+    omega
+
+/-- Little-endian bytes of one length are determined by their value. -/
+theorem leValue_inj : ∀ (a b : List UInt8), a.length = b.length → leValue a = leValue b → a = b
+  | [], [], _, _ => rfl
+  | [], _ :: _, hl, _ => by simp at hl
+  | _ :: _, [], hl, _ => by simp at hl
+  | x :: a, y :: b, hl, hv => by
+    simp only [leValue] at hv
+    have hx := x.toNat_lt
+    have hy := y.toNat_lt
+    have hxy : x.toNat = y.toNat := by omega
+    have hab : leValue a = leValue b := by omega
+    rw [UInt8.toNat_inj.mp hxy, leValue_inj a b (by simpa using hl) hab]
+
+/-- The object of the `DRGTAB01` escrow at address `id`: the address as its name, zero-padded to
+50 bytes (`panzk_passkey::delegation::channel_target`). -/
+def channelTarget (id : Vector UInt8 32) : Target :=
+  ⟨channelBushel, Dsig.Digest50.ofLeBytes id.toList⟩
+
+/-- **Two escrows have one object only when they have one address.** -/
+theorem channelTarget_inj {a b : Vector UInt8 32} (h : channelTarget a = channelTarget b) :
+    a = b := by
+  have hn : Dsig.Digest50.ofLeBytes a.toList = Dsig.Digest50.ofLeBytes b.toList :=
+    congrArg Target.instanceId h
+  have hval : ∀ v : Vector UInt8 32,
+      (Dsig.Digest50.ofLeBytes v.toList).toNat = leValue v.toList := fun v => by
+    have hlt := leValue_lt v.toList
+    rw [Vector.length_toList] at hlt
+    have h256 : (256 : Nat) ^ 32 ≤ 2 ^ 400 := by
+      rw [show (256 : Nat) = 2 ^ 8 from rfl, ← Nat.pow_mul]
+      exact Nat.pow_le_pow_right (by omega) (by omega)
+    simp only [Dsig.Digest50.ofLeBytes, BitVec.toNat_ofNat, ← leValue_eq_foldr]
+    exact Nat.mod_eq_of_lt (Nat.lt_of_lt_of_le hlt h256)
+  have hv : leValue a.toList = leValue b.toList := by
+    rw [← hval a, ← hval b, hn]
+  exact Vector.toList_inj.mp (leValue_inj _ _ (by simp) hv)
+
 namespace ChannelDelegationScope
 
 /-- The grant a delegation states: on the channel's object, `holder` may act for `root` on
 spending, the units `[0, spendCap)`, until `expiryEpoch`, with no caveat. -/
-def grant (sc : ChannelDelegationScope) (name : Vector UInt8 32 → Target)
-    (root holder : PrincipalId) : AuthGrant where
+def grant (sc : ChannelDelegationScope) (root holder : PrincipalId) : AuthGrant where
   root := root
   holder := holder
-  scope := .object (name sc.channelId).bushelId (name sc.channelId).instanceId
+  scope := .object channelBushel (channelTarget sc.channelId).instanceId
   opsMask := spendMask
   offset := 0#64
   cap := sc.spendCap.toBitVec
@@ -69,68 +129,51 @@ def liveAt (sc : ChannelDelegationScope) (epoch : UInt64) : Bool :=
 /-- Whether the delegation admits a tab of total deposit `amount` on escrow `tab` at `epoch`:
 `spendAdmits64` on the words `panzk_passkey` passes, those of the grant and of the escrow's
 object, with nothing of the slice yet spent. -/
-def admitsSpend (sc : ChannelDelegationScope) (name : Vector UInt8 32 → Target) (epoch : UInt64)
-    (tab : Vector UInt8 32) (amount : UInt64) : Bool :=
-  spendAdmits64 epoch sc.expiryEpoch 2 (w (name sc.channelId).bushelId)
-    (w (name sc.channelId).instanceId) (w (name tab).bushelId) (w (name tab).instanceId)
+def admitsSpend (sc : ChannelDelegationScope) (epoch : UInt64) (tab : Vector UInt8 32)
+    (amount : UInt64) : Bool :=
+  let c := (channelTarget sc.channelId).instanceId
+  let t := (channelTarget tab).instanceId
+  spendAdmits64 epoch sc.expiryEpoch 2 (w channelBushel)
+    (nw c 0) (nw c 1) (nw c 2) (nw c 3) (nw c 4) (nw c 5) (nw c 6) (w channelBushel)
+    (nw t 0) (nw t 1) (nw t 2) (nw t 3) (nw t 4) (nw t 5) (nw t 6)
     (w spendMask) spendBit sc.spendCap 0 amount
 
 /-- `liveAt` is `live64` on the words of the grant, whoever its root and holder. -/
-theorem liveAt_grant (sc : ChannelDelegationScope) (name : Vector UInt8 32 → Target)
-    (root holder : PrincipalId) (epoch : UInt64) :
-    sc.liveAt epoch = live64 (w epoch.toBitVec) (w (sc.grant name root holder).expiryEra) := rfl
+theorem liveAt_grant (sc : ChannelDelegationScope) (root holder : PrincipalId) (epoch : UInt64) :
+    sc.liveAt epoch = live64 (w epoch.toBitVec) (w (sc.grant root holder).expiryEra) := rfl
 
 /-- `admitsSpend` is `spendAdmits64` on the words of the grant and of the escrow's object, whoever
 its root and holder. -/
-theorem admitsSpend_grant (sc : ChannelDelegationScope) (name : Vector UInt8 32 → Target)
-    (root holder : PrincipalId) (epoch : UInt64) (tab : Vector UInt8 32) (amount : UInt64) :
-    sc.admitsSpend name epoch tab amount =
-      let g := sc.grant name root holder
-      spendAdmits64 (w epoch.toBitVec) (w g.expiryEra) (scopeTag g.scope) (scopeB g.scope)
-        (scopeI g.scope) (w (name tab).bushelId) (w (name tab).instanceId) (w g.opsMask) spendBit
-        (w g.cap) 0 amount := rfl
+theorem admitsSpend_grant (sc : ChannelDelegationScope) (root holder : PrincipalId)
+    (epoch : UInt64) (tab : Vector UInt8 32) (amount : UInt64) :
+    sc.admitsSpend epoch tab amount =
+      spendAdmitsWords (sc.grant root holder) (channelTarget tab) epoch.toBitVec spendBit 0
+        amount := rfl
 
 /-- **The delegation is live at `epoch` exactly when `epoch ≤ expiryEpoch`**, the rule before. -/
 theorem liveAt_iff (sc : ChannelDelegationScope) (epoch : UInt64) :
     sc.liveAt epoch = true ↔ epoch ≤ sc.expiryEpoch := by
   simp [liveAt, live64, UInt64.le_iff_toNat_le]
 
-/-- **What the grant decides for a tab voucher.** The delegation admits a tab of total deposit
-`amount` on escrow `tab` at `epoch` exactly when the delegation is live at `epoch`, the escrow is
-named as the channel, and the deposit fits the spend cap. -/
-theorem admitsSpend_iff (sc : ChannelDelegationScope) (name : Vector UInt8 32 → Target)
-    (epoch : UInt64) (tab : Vector UInt8 32) (amount : UInt64) :
-    sc.admitsSpend name epoch tab amount = true ↔
-      epoch ≤ sc.expiryEpoch ∧ name tab = name sc.channelId ∧
-        amount.toNat ≤ sc.spendCap.toNat := by
-  rw [admitsSpend_grant sc name 0 0, spendAdmits64_iff]
-  have hperm : (sc.grant name 0 0).permits spendBit.toNat = true := by
+/-- **What the grant decides for a tab voucher is the rule before.** The delegation admits a tab
+of total deposit `amount` on escrow `tab` at `epoch` exactly when the delegation is live at
+`epoch`, the escrow is the channel's (the 32 bytes are equal), and the deposit fits the spend
+cap. -/
+theorem admitsSpend_iff (sc : ChannelDelegationScope) (epoch : UInt64) (tab : Vector UInt8 32)
+    (amount : UInt64) :
+    sc.admitsSpend epoch tab amount = true ↔
+      epoch ≤ sc.expiryEpoch ∧ tab = sc.channelId ∧ amount.toNat ≤ sc.spendCap.toNat := by
+  rw [admitsSpend_grant sc 0 0, spendAdmits64_iff]
+  have hperm : (sc.grant 0 0).permits spendBit.toNat = true := by
     show spendMask.getLsbD 0 = true
     decide
-  have hcov : (sc.grant name 0 0).scope.covers (name tab) = true ↔ name tab = name sc.channelId := by
+  have hcov : (sc.grant 0 0).scope.covers (channelTarget tab) = true ↔ tab = sc.channelId := by
     show (GrantScope.object _ _).covers _ = true ↔ _
     rw [GrantScope.object_covers_iff]
+    exact ⟨channelTarget_inj, fun h => h ▸ rfl⟩
   rw [hcov]
   simp only [hperm, true_and, UInt64.le_iff_toNat_le, UInt64.toNat_zero, Nat.zero_add]
   rfl
-
-/-- **The grant's decision is the rule before, except for a name collision.** The delegation
-admits a tab of deposit `amount` on escrow `tab` at `epoch` exactly when the rule before
-(`epoch ≤ expiryEpoch`, `tab = channelId`, `amount ≤ spendCap`) holds, or the epoch and amount
-pass it and `tab` is another escrow whose name equals the channel's. Nothing the rule before
-accepted is refused. -/
-theorem admitsSpend_eq_old_or_collision (sc : ChannelDelegationScope)
-    (name : Vector UInt8 32 → Target) (epoch : UInt64) (tab : Vector UInt8 32) (amount : UInt64) :
-    sc.admitsSpend name epoch tab amount = true ↔
-      (epoch ≤ sc.expiryEpoch ∧ amount.toNat ≤ sc.spendCap.toNat) ∧
-        (tab = sc.channelId ∨ (tab ≠ sc.channelId ∧ name tab = name sc.channelId)) := by
-  rw [admitsSpend_iff]
-  by_cases h : tab = sc.channelId
-  · subst h; simp
-  · simp only [h, false_or, ne_eq, not_false_eq_true, true_and]
-    constructor
-    · rintro ⟨he, hn, ha⟩; exact ⟨⟨he, ha⟩, hn⟩
-    · rintro ⟨⟨he, ha⟩, hn⟩; exact ⟨he, hn, ha⟩
 
 end ChannelDelegationScope
 
@@ -149,12 +192,12 @@ def custodyGrant (root : PrincipalId) (ceiling : UInt64) : AuthGrant where
 
 /-- **A channel's grant attenuates its custody root's exactly when its spend cap is within the
 ceiling.** The linked attenuation check, with the caveat inclusion, accepts the delegation's grant
-under the root's custody grant exactly when `spendCap ≤ ceiling`, for every naming, holder and
+under the root's custody grant exactly when `spendCap ≤ ceiling`, for every holder and
 expiry. -/
 theorem grant_attenuates_custody_iff (sc : ChannelDelegationScope)
-    (name : Vector UInt8 32 → Target) (root holder : PrincipalId) (ceiling : UInt64) :
-    (attenuatesWords (sc.grant name root holder) (custodyGrant root ceiling) = true ∧
-        ∀ cav ∈ (custodyGrant root ceiling).caveats, cav ∈ (sc.grant name root holder).caveats) ↔
+    (root holder : PrincipalId) (ceiling : UInt64) :
+    (attenuatesWords (sc.grant root holder) (custodyGrant root ceiling) = true ∧
+        ∀ cav ∈ (custodyGrant root ceiling).caveats, cav ∈ (sc.grant root holder).caveats) ↔
       sc.spendCap.toNat ≤ ceiling.toNat := by
   rw [attenuatesWords_iff]
   have hc := sc.spendCap.toNat_lt_size
@@ -188,7 +231,7 @@ theorem grant_attenuates_custody_iff (sc : ChannelDelegationScope)
 
 #assert_std_axioms ChannelDelegationScope.liveAt_iff
 #assert_std_axioms ChannelDelegationScope.admitsSpend_iff
-#assert_std_axioms ChannelDelegationScope.admitsSpend_eq_old_or_collision
+#assert_std_axioms channelTarget_inj
 #assert_std_axioms grant_attenuates_custody_iff
 
 end PanZk.Passkey.Delegation

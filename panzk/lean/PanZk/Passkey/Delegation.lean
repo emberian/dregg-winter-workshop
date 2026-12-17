@@ -36,7 +36,7 @@ Mechanizes the composition between `panzk-passkey` (`ZkPasskeySystem`), `keygate
      ECDSA assertion from the exact ES256 credential `(qx, qy)` committed behind `pkCommit`.
    - The scope is the Authmesh grant of `PanZk.Passkey.DelegationGrant`, and the voucher is
      decided by that grant's linked decisions (`liveAt`, `admitsSpend`): the escrow is the
-     channel up to the verifier's naming of escrows (`admitsSpend_eq_old_or_collision`).
+     channel's, all 32 bytes of the address (`admitsSpend_iff`).
 4. **Non-Vacuous Commitment-Blinding Witness-Indistinguishability, Cross-Channel Unlinkability &
    Negative Floor Checks (`salted_commitment_witness_indistinguishable`,
    `salted_commitment_exact_count_wi`, `channel_salted_cross_channel_unlinkable`,
@@ -860,11 +860,9 @@ states (`PanZk.Passkey.DelegationGrant`): the voucher's terms (`1 ≤ v.maxTicks
 maxAllowanceTicks`, `v.tick ≤ v.maxTicks`, `0 < v.unitPrice`, a deposit `v.maxTicks * v.unitPrice`
 that fits a word, `paywordVerify v.chainId v.payRoot v.preimage v.tick = true`), and the grant's
 decisions: live at `epoch` (`liveAt`) and admitting the deposit on the voucher's escrow
-(`admitsSpend`), as `panzk_passkey::delegation` asks them. `name` is how the verifier names an
-escrow as an Authmesh object. -/
+(`admitsSpend`), as `panzk_passkey::delegation` asks them. -/
 def verifyScopedTabVoucher
     (paywordVerify : Vector UInt8 32 → Vector UInt8 32 → Vector UInt8 32 → UInt32 → Bool)
-    (name : Vector UInt8 32 → PanZk.Bushel.Target)
     (epoch : UInt64) (scope : ChannelDelegationScope)
     (voucherBytes : List UInt8) :
     Option TabVoucherBinding :=
@@ -876,7 +874,7 @@ def verifyScopedTabVoucher
          decide (v.tick.toNat ≤ v.maxTicks.toNat) &&
          decide (0 < v.unitPrice.toNat) &&
          decide (v.maxTicks.toNat * v.unitPrice.toNat < 2 ^ 64) &&
-         scope.admitsSpend name epoch v.tabId
+         scope.admitsSpend epoch v.tabId
            (UInt64.ofNat (v.maxTicks.toNat * v.unitPrice.toNat)) &&
          paywordVerify v.chainId v.payRoot v.preimage v.tick then
         some v
@@ -886,12 +884,11 @@ def verifyScopedTabVoucher
 
 theorem verifyScopedTabVoucher_sound
     (paywordVerify : Vector UInt8 32 → Vector UInt8 32 → Vector UInt8 32 → UInt32 → Bool)
-    (name : Vector UInt8 32 → PanZk.Bushel.Target)
     (epoch : UInt64) (scope : ChannelDelegationScope)
     (voucherBytes : List UInt8) (v : TabVoucherBinding)
-    (hv : verifyScopedTabVoucher paywordVerify name epoch scope voucherBytes = some v) :
+    (hv : verifyScopedTabVoucher paywordVerify epoch scope voucherBytes = some v) :
     epoch ≤ scope.expiryEpoch ∧
-    name v.tabId = name scope.channelId ∧
+    v.tabId = scope.channelId ∧
     1 ≤ v.maxTicks.toNat ∧
     v.maxTicks.toNat ≤ maxAllowanceTicks ∧
     v.tick.toNat ≤ v.maxTicks.toNat ∧
@@ -915,7 +912,7 @@ theorem verifyScopedTabVoucher_sound
         simp only [Bool.and_eq_true, decide_eq_true_eq] at hsc
         obtain ⟨⟨⟨⟨⟨⟨hmt1, hmtMax⟩, htk⟩, hup⟩, hfit⟩, hadm⟩, hpw⟩ := hsc
         obtain ⟨_, hname, hcap⟩ :=
-          (ChannelDelegationScope.admitsSpend_iff scope name epoch v'.tabId _).mp hadm
+          (ChannelDelegationScope.admitsSpend_iff scope epoch v'.tabId _).mp hadm
         rw [UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by simpa [UInt64.size] using hfit)] at hcap
         have henc := (decodeTabVoucherBinding_iff voucherBytes v').mp hdec
         subst henc
@@ -965,7 +962,7 @@ theorem verifies_extract_committed_es256 (st : Statement) (a : Assertion)
 
 /-- **Main Theorem 1: Scoped Passkey-to-Tab Delegation Soundness (`passkey_channel_delegation_sound`).**
 
-An accepted `DRGDEL02` bundle binds `(name v.tabId = name scope.channelId, v.maxTicks * v.unitPrice ≤
+An accepted `DRGDEL02` bundle binds `(v.tabId = scope.channelId, v.maxTicks * v.unitPrice ≤
 scope.spendCap, v.tick ≤ v.maxTicks, epoch ≤ scope.expiryEpoch)`, the decisions of the grant the scope
 states (`DelegationGrant`), and its `184`-byte `DRGTAB01` (`DVCH0001` PayWord)
 voucher binding to a valid WebAuthn §7.2 P-256 ECDSA assertion from `(qxBytes, qyBytes)` behind
@@ -975,7 +972,6 @@ theorem passkey_channel_delegation_sound
     {Fmac : Type} (pack128 : (Nat → Bool) → Fmac)
     (hpack : ∀ f g : Nat → Bool, pack128 f = pack128 g → ∀ k < 128, f k = g k)
     (paywordVerify : Vector UInt8 32 → Vector UInt8 32 → Vector UInt8 32 → UInt32 → Bool)
-    (name : Vector UInt8 32 → PanZk.Bushel.Target)
     (rpId : List UInt8) (origin : String) (storedSignCount : UInt32) (requireUV : Bool)
     (pkCommit pkChan : Vector UInt8 32) (epoch : UInt64) (scope : ChannelDelegationScope)
     (sh : Shape) (base : Pancake.Word) (mem : List Pancake.Word)
@@ -988,10 +984,10 @@ theorem passkey_channel_delegation_sound
     (hfp : PrimeHalfHolds qxFp qyFp eFp r s)
     (hlink : blocksOf768 pack128 (interfaceBits qxVole qyVole eVole) =
       blocksOf768 pack128 (interfaceBits qxFp qyFp eFp))
-    (hvoucher : verifyScopedTabVoucher paywordVerify name epoch scope voucherBytes = some v) :
+    (hvoucher : verifyScopedTabVoucher paywordVerify epoch scope voucherBytes = some v) :
     let st := delegationStatement rpId origin storedSignCount requireUV pkCommit pkChan epoch scope
     (epoch ≤ scope.expiryEpoch ∧
-     name v.tabId = name scope.channelId ∧
+     v.tabId = scope.channelId ∧
      1 ≤ v.maxTicks.toNat ∧
      v.maxTicks.toNat ≤ maxAllowanceTicks ∧
      v.tick.toNat ≤ v.maxTicks.toNat ∧
@@ -1021,7 +1017,7 @@ theorem passkey_channel_delegation_sound
             (delegationPreimage pkChan epoch scope))) := by
   intro st
   obtain ⟨hexp, hch, hmt1, hmtMax, htkLe, hupPos, hcap, hpw, henc, hlen184⟩ :=
-    verifyScopedTabVoucher_sound paywordVerify name epoch scope voucherBytes v hvoucher
+    verifyScopedTabVoucher_sound paywordVerify epoch scope voucherBytes v hvoucher
   obtain ⟨hv0, hlegacy⟩ := tabVoucherBinding_not_solana_tx v
   have hrel : Relation st :=
     zk_passkey_sound pack128 hpack sh st base mem resp k wGlue wDfa
@@ -1048,12 +1044,11 @@ theorem passkey_channel_delegation_rbr_sound_qromS
     (pack128 : (Nat → Bool) → Fmac)
     (hpack : ∀ f g : Nat → Bool, pack128 f = pack128 g → ∀ k < 128, f k = g k)
     (paywordVerify : Vector UInt8 32 → Vector UInt8 32 → Vector UInt8 32 → UInt32 → Bool)
-    (name : Vector UInt8 32 → PanZk.Bushel.Target)
     (rpId : List UInt8) (origin : String) (storedSignCount : UInt32) (requireUV : Bool)
     (pkCommit pkChan : Vector UInt8 32) (epoch : UInt64) (scope : ChannelDelegationScope)
     (voucherBytes : List UInt8) (v : TabVoucherBinding)
     (hunauth : ¬ (Relation (delegationStatement rpId origin storedSignCount requireUV pkCommit pkChan epoch scope) ∧
-      verifyScopedTabVoucher paywordVerify name epoch scope voucherBytes = some v))
+      verifyScopedTabVoucher paywordVerify epoch scope voucherBytes = some v))
     (C : XorAnd.Circuit) (hord : Ordered C.inputs C.rows) (claims : List (Lin × Bool))
     (q0 : BinExt320 → Nat → BinExt320) (v0 : Nat → BinExt320) (w0 : Nat → Bool)
     (qstar : BinExt320 → BinExt320) (vstar ustar : BinExt320)
@@ -1067,7 +1062,7 @@ theorem passkey_channel_delegation_rbr_sound_qromS
         base mem resp k wGlue wDfa qxVole qyVole eVole)
     (hfp : PrimeHalfHolds qxFp qyFp eFp r s)
     (bsVole bsFp : List Fmac) (hbV : bsVole.length = 3) (hbF : bsFp.length = 3) :
-    verifyScopedTabVoucher paywordVerify name epoch scope voucherBytes ≠ some v ∨
+    verifyScopedTabVoucher paywordVerify epoch scope voucherBytes ≠ some v ∨
     ((∀ (blocks : Nat) (S : List (BinExt320 × (Nat → BinExt320))),
         S.length ≤ 2 ^ qromS.nΔ →
         (∀ a ∈ S, ∀ i, 320 * (blocks + qromS.r) ≤ i → a.2 i = 0) →
@@ -1093,7 +1088,7 @@ theorem passkey_channel_delegation_rbr_sound_qromS
          decide (macTuple A (blocksOf768 pack128 (interfaceBits qxVole qyVole eVole)) bsVole =
            macTuple A (blocksOf768 pack128 (interfaceBits qxFp qyFp eFp)) bsFp)).length *
          2 ^ qromS.B ≤ (prodN (prodN univMac MacLink.BLOCKS) 3).length))) := by
-  by_cases hv : verifyScopedTabVoucher paywordVerify name epoch scope voucherBytes = some v
+  by_cases hv : verifyScopedTabVoucher paywordVerify epoch scope voucherBytes = some v
   · right
     have hnoRel : ¬ Relation (delegationStatement rpId origin storedSignCount requireUV pkCommit pkChan epoch scope) :=
       fun hrel => hunauth ⟨hrel, hv⟩

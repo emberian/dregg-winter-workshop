@@ -40,8 +40,9 @@
 //! live at its epoch and whether it admits a tab voucher are the linked decisions of
 //! `dregg-authmesh` on that grant's words ([`ChannelDelegationScope::live_at`],
 //! [`ChannelDelegationScope::admits_spend`]); this module holds no comparison of its own.
-//! `liveAt_iff` and `admitsSpend_eq_old_or_collision` state what they decide: `epoch <=
-//! expiry_epoch`, and a deposit within `spend_cap` on the escrow named as the channel.
+//! `liveAt_iff` and `admitsSpend_iff` state what they decide: `epoch <= expiry_epoch`, and a
+//! deposit within `spend_cap` on the channel's own escrow, compared on all 32 bytes of the
+//! address.
 //!
 //! **Where the principals come from.** The root is the principal of the passkey's `COSE_Key`
 //! ([`dregg_authmesh::PrincipalGenesis::of_key`] of [`es256_cose_key`]): a verifier names it from
@@ -59,7 +60,7 @@ pub use dregg_tab::{
     payword_step,
 };
 use dregg_authmesh::word::{self, SpendWords};
-use dregg_authmesh::{AuthGrant, GrantScope, PrincipalGenesis, PrincipalId, Target, digest50};
+use dregg_authmesh::{AuthGrant, BushelId, GrantScope, ObjectName, PrincipalGenesis, PrincipalId, Target};
 use dsig_realcrypto::sha256::sha256;
 
 use crate::PasskeyError;
@@ -124,17 +125,16 @@ pub const SPEND_OP: u32 = 0;
 /// The operations a delegation grants: spending and nothing else (`spendMask`).
 pub const SPEND_MASK: u64 = 1 << SPEND_OP;
 
-/// Domain of [`channel_target`].
-pub const CHANNEL_TARGET_DOMAIN: &[u8] = b"panzk-passkey.channel.v1";
+/// The bushel `DRGTAB01` escrows are named in (`PanZk.Passkey.Delegation.channelBushel`): the
+/// little-endian word of the bytes `DRGTAB01`. A delegation's verifier keeps no registry, so the
+/// word is fixed; it keeps escrow names apart from those of other kinds of object.
+pub const CHANNEL_BUSHEL: BushelId = u64::from_le_bytes(*b"DRGTAB01");
 
-/// The Authmesh object of the `DRGTAB01` escrow at `channel_id`: the first two little-endian
-/// words of the 50-byte digest of the address under [`CHANNEL_TARGET_DOMAIN`]. An escrow address
-/// is 32 bytes and an object name two words, so a voucher on another escrow passes a channel's
-/// scope only by a second preimage of 128 bits of the digest (`admitsSpend_eq_old_or_collision`).
+/// The Authmesh object of the `DRGTAB01` escrow at `channel_id` (`channelTarget`): the 32-byte
+/// address is its own name, zero-padded to 50 bytes, so two escrows have one object only when
+/// they have one address (`channelTarget_inj`).
 pub fn channel_target(channel_id: &[u8; 32]) -> Target {
-    let d = digest50(CHANNEL_TARGET_DOMAIN, &[channel_id]);
-    let word = |at: usize| u64::from_le_bytes(d[at..at + 8].try_into().expect("eight bytes"));
-    (word(0), word(8))
+    Target::new(CHANNEL_BUSHEL, ObjectName::from_bytes(channel_id).expect("32 of 50 bytes"))
 }
 
 /// The principal of the P-256 passkey `(qx, qy)`: [`PrincipalGenesis::of_key`] of its `COSE_Key`.
@@ -192,8 +192,7 @@ pub struct ChannelDelegationScope {
 impl ChannelDelegationScope {
     /// The grant's scope: the channel's object.
     pub fn object_scope(&self) -> GrantScope {
-        let (bushel, instance) = channel_target(&self.channel_id);
-        GrantScope::Object(bushel, instance)
+        GrantScope::on(channel_target(&self.channel_id))
     }
 
     fn spend_words(&self) -> SpendWords {
@@ -1465,6 +1464,11 @@ mod tests {
         assert_eq!(g.scope, scope.object_scope());
         assert!(g.scope.covers(channel_target(&scope.channel_id)));
         assert!(!g.scope.covers(channel_target(&[0xC5; 32])));
+        for k in 0..32 {
+            let mut near = scope.channel_id;
+            near[k] ^= 1;
+            assert!(!g.scope.covers(channel_target(&near)), "escrow byte {k}");
+        }
         assert!(g.permits(SPEND_OP) && !g.permits(SPEND_OP + 1));
         assert_eq!((g.offset, g.cap, g.expiry_era), (0, scope.spend_cap, scope.expiry_epoch));
         assert!(g.live(12) && !g.live(13));
