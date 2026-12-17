@@ -4,7 +4,7 @@ import { ed25519 } from "@noble/curves/ed25519.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { asArrayBuffer, base58ToBytes, bytesToBase64, bytesToHex, concatBytes, readU64le, textBytes } from "../encoding";
 import { PROGRAM } from "../pool5-deployment";
-import { base58, checkGenesis, type Context, pause, POOL, poolState, rpc, slotOf, UncertainSend, VAULT } from "./funding-chain";
+import { base58, checkGenesis, type Context, LEDGER, pause, POOL, poolState, rpc, slotOf, UncertainSend, VAULT } from "./funding-chain";
 export { PAYWORD_VK, POOL, POOL_ID, VAULT, pda, poolState, rpc, validatePool, validateVault } from "./funding-chain";
 
 export const MAX_FEE = 5_000;
@@ -39,14 +39,15 @@ function depositAmount(note: Uint8Array): number {
 }
 
 // Same key ordering and bytes as the SDK's ix_deposit_pool5_note for native SOL.
-// One signer, two unsigned read-only accounts, no priority fee instruction.
+// One signer, three unsigned read-only accounts (system, the pool's ledger account, the
+// program), no priority fee instruction.
 function message(payer: Uint8Array, hash: string, note: Uint8Array) {
   const blockhash = typeof hash === "string" && hash.length <= 44 ? base58ToBytes(hash) : new Uint8Array();
   if (blockhash.length !== 32) throw Error("Invalid Devnet blockhash.");
   return concatBytes(
-    Uint8Array.of(1, 0, 2, 5), payer, base58ToBytes(VAULT), base58ToBytes(POOL),
-    new Uint8Array(32), base58ToBytes(PROGRAM), blockhash,
-    Uint8Array.of(1, 4, 4, 0, 2, 1, 3, 0x89, 1), // one instruction, 137 bytes (shortvec)
+    Uint8Array.of(1, 0, 3, 6), payer, base58ToBytes(VAULT), base58ToBytes(POOL),
+    new Uint8Array(32), base58ToBytes(LEDGER), base58ToBytes(PROGRAM), blockhash,
+    Uint8Array.of(1, 5, 5, 0, 2, 1, 3, 4, 0x89, 1), // one instruction, 137 bytes (shortvec)
     Uint8Array.of(97), note, Uint8Array.of(0),
   );
 }
