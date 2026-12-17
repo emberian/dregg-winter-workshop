@@ -7,13 +7,17 @@ circuit of the same counters. Run from panzk/lean:
 `lake exe panzk-escrow-emit ../crates/panzk-zkvm/artifacts`.
 
 `lake exe panzk-escrow-emit sizes` prints what each part of the class costs
-in and-rows. The compiled operation keeps its cells in panLang memory, and
-every load and store of a cell is a chain of address tests over all the
-cells (`PanZk.Compile.TwistRam` describes the cost). At fifty-five cells:
-loading them is 623,903 rows, the guards of all eleven operations are 42,072
-more, and their bodies with the stores of the cells they write bring the
-circuit to 1,194,914 rows, against about 15,700 for the tab step's twelve
-cells. The artifacts are not checked in at that size. -/
+in and-rows. The compiled operation reads and writes its cells at fixed
+addresses: `progCircuit` is the circuit of `entryWordRegion`, where loading
+a cell is a copy from its port into its field slot and storing it a copy
+back (`PanZk.Compile.FoldKnown`). At fifty-five cells: loading them and
+refusing is 495 rows, the guards of all eleven operations bring the circuit
+to 22,199, and their bodies with the stores of the cells they write to
+22,322 (and 13 multiplication rows), against 1,641 for the tab step's twelve
+cells (`panzk-cycle-tab-emit sizes`). Most of it is the branches of the
+operation tree: the word circuit of a branch multiplexes every port of the
+environment, the cells and field slots included. `scripts/emit-all` writes
+the two files (job `panzk/escrow-step`). -/
 
 open PanZk.Bushel PanZk.Bushel.Kit PanZk.Bushel.Escrow PanZk.Zkvm.WordCompile
 

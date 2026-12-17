@@ -6,7 +6,7 @@
 //!    - `conservation_k4.wprog` (`PanZk.Layerless.WprgEmit.conservationKernelWprg`, `28,246 B`);
 //!    - `permuted_conservation_k4.slbc` (`PanZk.Layerless.PermutedConservation.permutedConservationSlbc`,
 //!      `32,339 B`, unsorted 8-leg `SelfShout` bijection + strict-run 128-bit conservation);
-//!    - `tab_escrow.wprog` (`PanZk.Bushel.Examples.tabWprg`, `645,622 B`) via [`BushelHost`] and
+//!    - `tab_escrow.wprog` (`PanZk.Bushel.Examples.tabWprg`, `95,092 B`) via [`BushelHost`] and
 //!      [`TabCircuit::default_pinned`].
 //! 2. **ERA-pinned burned `fake_exp` scalar bucket fee & exact signed `fee_excess` telescoping**
 //!    matching `PanZk/Layerless/SpineTransition.lean §4`.

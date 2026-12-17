@@ -27,7 +27,7 @@ a second extra cell. `tabStepProg` is the `BushelProg` of that total step, over 
 * `tab_step_circuit_refines`: **every satisfying trace** of the compiled circuit that carries the
   encoded call on its input ports has output memory cells whose `tabDecode` is `tabStep`.
 
-`tabStepWprg` is what `panzk-zkvm-emit bushel-tab-step` writes; the Rust host pins those bytes
+`tabStepWprg` is what `panzk-cycle-tab-emit` writes; the Rust host pins those bytes
 and computes every tab step by evaluating them and applying `tabDecode`, so the Rust host holds
 no transcription of `tabStep` (Law #1). -/
 
@@ -216,7 +216,7 @@ theorem tab_step_counts : CountsFit (opCircuit tabStepSrc tabStepBody) := by bus
 theorem tab_step_fits : (opCircuit tabStepSrc tabStepBody).FitsU32 :=
   tabStepCert.fitsU32 tab_step_counts
 
-/-- The `WPRG` v1 bytes of the total tab step (`panzk-zkvm-emit bushel-tab-step`). -/
+/-- The `WPRG` v1 bytes of the total tab step (`panzk-cycle-tab-emit`). -/
 def tabStepWprg : ByteArray := encodeWordCircuitWprg (opCircuit tabStepSrc tabStepBody)
 
 /-! ## Decoding the output cells -/

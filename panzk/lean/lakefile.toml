@@ -170,7 +170,7 @@ root = "ArtifactEmit"
 name = "panzk-http-header-emit"
 root = "PanZk.ZkTls.HttpHeaderValueEmit"
 
-# tab_step.ports, after checking tab_step.wprog in the same directory is tabStepWprg:
+# tab_step.wprog, tab_escrow.wprog and tab_step.ports, the tab's circuits and its cycle ports:
 # `lake exe panzk-cycle-tab-emit ../crates/panzk-zkvm/artifacts`.
 [[lean_exe]]
 name = "panzk-cycle-tab-emit"

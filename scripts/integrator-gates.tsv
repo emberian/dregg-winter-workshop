@@ -276,3 +276,4 @@ evmlift-data	path:consensus/ethcap	lib	-	trie::tests::	light	-	-
 solcap	path:consensus/solcap	bin:solcap	-	block::tests::	light	-	-
 sp-comb	dsig-sheetpan	lib	-	work::tests::join_of	light	-	-
 sp-step	dsig-sheetpan	lib	-	line_gate::	light	-	-
+runtime-mem	panzk-zkvm	lib	-	pinned_tab_step_circuit_loads default_pinned_tab_circuit_matches_tab_step_and_proves_zk tab_step_program_matches_the_host_evaluation repeated_tab_steps_carry_the_state	light	-	-

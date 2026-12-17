@@ -270,10 +270,10 @@ beyond the spot checks; `panzk-passkey-wasm/src/chan.rs` beyond its header.
 - **What**: the Bushel tab escrow step made total (refusal reason in a cell), compiled by the
   Bushel compiler; the host computes every tab step by evaluating these bytes. [R]
   `PZ/Bushel/TabStepEmit.lean:1-18`; `Z/bushel_host.rs:1576-1600, 855-870`.
-- **Where**: artifacts `panzk/crates/panzk-zkvm/artifacts/tab_step.wprog` (1,031,380 B, pinned
-  `:1599`), `tab_escrow.wprog` (645,622 B); `tab_step` `:860`, `tab_decode` `:832`,
-  `checked_tab_step_on` `:3247`. Emitted by `panzk-zkvm-emit bushel-tab-step` / `bushel-tab`
-  (`panzk/lean/ZkvmEmit.lean:48-55, 213-222`).
+- **Where**: artifacts `panzk/crates/panzk-zkvm/artifacts/tab_step.wprog` (104,446 B, pinned
+  `TAB_STEP_WPROG_SHA256`), `tab_escrow.wprog` (95,092 B); `tab_step` `:860`, `tab_decode` `:832`,
+  `checked_tab_step_on` `:3247`. Emitted by `panzk-cycle-tab-emit`
+  (`panzk/lean/PanZk/Zkvm/CycleTabEmit.lean`).
 - **Layer**: program/statement. **Format**: WPRG. **Runs on**: W.
 - **Lean**: `tab_step_circuit_refines` (`TabStepEmit.lean` [Inv `:290`]), `tabTotalStep_accepted`,
   via `compileBushelProg_wprg_sound`; artifact-level (Law #1 shape).

@@ -508,7 +508,7 @@ pub fn tab_decode(s: &TabState, cells: &[u64; TAB_STEP_NCELLS]) -> Option<StepOu
 }
 
 /// `PanZk.Bushel.Examples.tabStep`, computed by the circuit Lean emits for the total step
-/// ([`TabStepCircuit::pinned`], `panzk-zkvm-emit bushel-tab-step`) and decoded by
+/// ([`TabStepCircuit::pinned`], `panzk-cycle-tab-emit`) and decoded by
 /// [`tab_decode`]. `tab_step_circuit_refines` proves that every satisfying trace of that
 /// circuit carrying the encoded call returns `1` and has output cells whose `tabDecode` is
 /// `tabStep`; `tabTotalStep_accepted` that the step is total. Nothing of `tabStep` is written
@@ -1375,13 +1375,13 @@ pub const TAB_NARGS: usize = 7;
 const TAB_NCELLS: usize = 10;
 pub(crate) const TAB_FUEL: u64 = 4;
 
-/// Exact Lean-emitted `WPRG` v1 bytes for `PanZk.Bushel.Examples.tabProg` (`645,622 B`),
-/// emitted by `panzk-zkvm-emit bushel-tab`.
+/// Exact Lean-emitted `WPRG` v1 bytes for `PanZk.Bushel.Examples.tabProg` (`95,092 B`),
+/// emitted by `panzk-cycle-tab-emit`.
 pub const TAB_ESCROW_WPROG_BYTES: &[u8] = include_bytes!("../artifacts/tab_escrow.wprog");
 
 /// Pinned SHA-256 hex digest of [`TAB_ESCROW_WPROG_BYTES`].
 pub const TAB_ESCROW_WPROG_SHA256: &str =
-    "f462638668cfd194fec939b386f4d3ea22e88144414ddc59c4b1e12cd5f07262";
+    "a5c8927bd8594fecf46affa5fd341699274e799188dd9c2f5c65ae03e3506c62";
 
 static DEFAULT_TAB_CIRCUIT: OnceLock<Result<TabCircuit, HostError>> = OnceLock::new();
 
@@ -1395,13 +1395,12 @@ pub const TAB_STEP_NCELLS: usize = 12;
 pub const TAB_STEP_NVARS: usize = 22;
 
 /// Exact Lean-emitted `WPRG` v1 bytes for `PanZk.Bushel.Examples.tabStepProg`, the whole tab
-/// escrow step with its refusal reason (`1,031,380 B`), emitted by
-/// `panzk-zkvm-emit bushel-tab-step`.
+/// escrow step with its refusal reason (`104,446 B`), emitted by `panzk-cycle-tab-emit`.
 pub const TAB_STEP_WPROG_BYTES: &[u8] = include_bytes!("../artifacts/tab_step.wprog");
 
 /// Pinned SHA-256 hex digest of [`TAB_STEP_WPROG_BYTES`].
 pub const TAB_STEP_WPROG_SHA256: &str =
-    "36edd308bf5525979638f3591c3d7fa15fecb33377df2d81d88018494921ce8e";
+    "154a60614c1a08c51cab0f1345554286e2f0b6d6e9b37bc3efe90dcac09e881c";
 
 static TAB_STEP_CIRCUIT: OnceLock<TabStepCircuit> = OnceLock::new();
 
@@ -6785,8 +6784,8 @@ mod tests {
     fn default_pinned_tab_circuit_matches_tab_step_and_proves_zk() {
         let circuit = TabCircuit::default_pinned().expect("load pinned Lean tab_escrow.wprog");
         assert_eq!(circuit.nvars(), 20);
-        assert_eq!(circuit.bundle().system.word_count, 9_935);
-        assert_eq!(circuit.bundle().system.num_rows(), 9_899);
+        assert_eq!(circuit.bundle().system.word_count, 1_520);
+        assert_eq!(circuit.bundle().system.num_rows(), 1_484);
         let cached = TabCircuit::default_pinned().unwrap();
         assert!(std::ptr::eq(circuit.bundle(), cached.bundle()));
 
@@ -6834,12 +6833,12 @@ mod tests {
     #[test]
     fn pinned_tab_step_circuit_loads() {
         assert_eq!(hex_lower(&sha256(TAB_STEP_WPROG_BYTES)), TAB_STEP_WPROG_SHA256);
-        assert_eq!(TAB_STEP_WPROG_BYTES.len(), 1_031_380);
+        assert_eq!(TAB_STEP_WPROG_BYTES.len(), 104_446);
         let circuit = TabStepCircuit::pinned();
-        // `panzk-zkvm-emit bushel-tab-step`: nvars = 22, ncells = 12, 40 ports, 15,796 rows.
+        // `panzk-cycle-tab-emit sizes`: nvars = 22, ncells = 12, 40 ports, 1,641 rows.
         assert_eq!(circuit.nvars(), 22);
-        assert_eq!(circuit.bundle.system.word_count, 15_836);
-        assert_eq!(circuit.bundle.system.num_rows(), 15_796);
+        assert_eq!(circuit.bundle.system.word_count, 1_681);
+        assert_eq!(circuit.bundle.system.num_rows(), 1_641);
         // The proving circuit's bytes are not a total step (ten cells): refused at load.
         assert!(TabStepCircuit::from_wprg_bytes(TAB_ESCROW_WPROG_BYTES).is_err());
         assert!(TabStepCircuit::from_wprg_bytes(&TAB_STEP_WPROG_BYTES[..35]).is_err());

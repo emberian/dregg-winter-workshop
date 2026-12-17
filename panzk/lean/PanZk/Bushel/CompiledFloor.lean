@@ -236,7 +236,7 @@ theorem compiledBushelProg_exit_live (R : CompiledRegistry) (P : BushelProg)
   let ins : Fin (nPortsP L) → BitVec 64 := fun i =>
     BitVec.ofNat 64 (encodeP L (progIn b.args b.cells tmp clock) i)
   obtain ⟨w, hw, hsat, _⟩ :=
-    word_region_complete (entryRegion L (progBody R.sg P)) (progRegion_isWord R.sg P hok) ins
+    word_region_complete (entryWordRegion L (progBody R.sg P)) (progWordRegion_isWord R.sg P hok) ins
   have hin : InputsCarry R.sg P w b.args b.cells tmp clock := fun i => by
     rw [hw i]
     exact Nat.mod_eq_of_lt (encodeP_lt L _ i)
