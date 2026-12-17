@@ -101,7 +101,7 @@ use dsig_field::rng::XofRng;
 
 use crate::arx::{ArxCo, ArxError, ArxProgram, ArxProof};
 use crate::hidden::{Coprocessor, HiddenProof};
-use crate::intmul::{IntMulCo, IntMulError, IntMulProof, LinShape, MulShape, ProdShape, SumShape, Weight};
+use crate::intmul::{IntMulCo, IntMulError, IntMulPart, IntMulProof, LinShape, MulShape, ProdShape, SumShape, Weight, mask_vars};
 use crate::keccak_in_place::{KeccakInPlaceCo, KeccakInPlaceError, KeccakInPlaceProof, PermHost, PermPort};
 use dsig_keccak_gkr::Variant;
 use crate::layout::{Axis, Layout, LayoutError, SegId};
@@ -1252,6 +1252,21 @@ impl LoadedSlabCircuit {
         out
     }
 
+    /// The multiplication rows of [`Self::mul_rows`] by coprocessor: shapes whose rows fill the
+    /// same power of two share one [`IntMulCo`] (protocol v3 batches all of a coprocessor's
+    /// groups), in order of first appearance.
+    fn mul_groups(&self) -> Vec<Vec<(SumShape, Vec<u32>)>> {
+        let mut groups: Vec<(usize, Vec<(SumShape, Vec<u32>)>)> = Vec::new();
+        for (shape, rows) in self.mul_rows() {
+            let n = (rows.len() / shape.row_words()).next_power_of_two().trailing_zeros() as usize;
+            match groups.iter_mut().find(|(m, _)| *m == n) {
+                Some((_, g)) => g.push((shape, rows)),
+                None => groups.push((n, vec![(shape, rows)])),
+            }
+        }
+        groups.into_iter().map(|(_, g)| g).collect()
+    }
+
     fn shout_base(&self, batch: &ShoutTableBatch) -> ShoutDigitBase {
         if self.tables[batch.table].addr_bits.is_multiple_of(2) { ShoutDigitBase::Base4 } else { ShoutDigitBase::Base2 }
     }
@@ -1284,8 +1299,8 @@ impl LoadedSlabCircuit {
     /// [`Self::plan_segments`] without the arx blocks' segments.
     fn base_segments(&self, prefix: &str) -> Vec<(String, usize)> {
         let mut segments = vec![(format!("{prefix}words"), WordAndCo::segment_vars(&self.system))];
-        for (k, (shape, _)) in self.mul_rows().iter().enumerate() {
-            segments.push((format!("{prefix}mulmask{k}"), shape.mask_segment_vars()));
+        for (k, group) in self.mul_groups().iter().enumerate() {
+            segments.push((format!("{prefix}mulmask{k}"), mask_vars(group.iter().map(|(shape, _)| shape))));
         }
         for (k, batch) in self.shout_batches.iter().enumerate() {
             let table = &self.tables[batch.table];
@@ -1413,8 +1428,13 @@ impl LoadedSlabCircuit {
         let word_co =
             WordAndCo::bound(layout, &format!("{prefix}words"), &self.system).map_err(SlabCircuitError::WordOps)?;
         let mut mul_cos = Vec::new();
-        for (k, (shape, rows)) in self.mul_rows().into_iter().enumerate() {
-            let co = IntMulCo::sum(layout, &format!("{prefix}words"), &format!("{prefix}mulmask{k}"), shape, rows);
+        for (k, group) in self.mul_groups().into_iter().enumerate() {
+            let parts = group
+                .into_iter()
+                .map(|(shape, rows)| IntMulPart::listed(shape, rows))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(SlabCircuitError::IntMul)?;
+            let co = IntMulCo::batch(layout, &format!("{prefix}words"), &format!("{prefix}mulmask{k}"), parts);
             mul_cos.push(co.map_err(SlabCircuitError::IntMul)?);
         }
         let mut shout_cos = Vec::new();
@@ -1449,10 +1469,10 @@ impl LoadedSlabCircuit {
     }
 
     /// The numbers of multiplier, lookup and Keccak-f call coprocessors of the circuit's plan
-    /// ([`Self::build_plan`], [`Self::build_deferred_plan`]): one per entry of `mul_rows`, per
+    /// ([`Self::build_plan`], [`Self::build_deferred_plan`]): one per entry of `mul_groups`, per
     /// shout batch and per call block.
     pub(crate) fn coprocessor_counts(&self) -> [usize; 3] {
-        [usize::from(!self.mul_slots.is_empty()) + self.sum_rows.len(), self.shout_batches.len(), self.calls.len()]
+        [self.mul_groups().len(), self.shout_batches.len(), self.calls.len()]
     }
 
     /// The plan of [`Self::build_plan`] with the arx blocks deferred ([`crate::deferred`]): no
@@ -2895,7 +2915,6 @@ mod tests {
         use dsig_binfield::pcs::{self, BoundStatement};
         use dsig_binfield::pcs::uniform::UniformShiftSolver;
         use dsig_binfield::zk_masks::SparseQuery;
-        use dsig_ring_switch::bitz_gkr::GrandProductProof;
 
         let c = LoadedSlabCircuit::from_slbc_bytes(&kat_bytes()).unwrap();
         let (pub_io, w_a) = kat_witness();
@@ -3005,9 +3024,6 @@ mod tests {
             .expect("general position");
 
         // Extract sent field elements from each coprocessor proof of Witness A.
-        fn gp_sent(gp: &GrandProductProof) -> Vec<BinExt> {
-            gp.layers.iter().flat_map(|l| l.rounds.iter().flatten().copied().chain(l.children)).collect()
-        }
         let sent_and: Vec<BinExt> = proofs_a.0.inner().outer.iter().flatten().copied()
             .chain(proofs_a.0.inner().finals)
             .chain(proofs_a.0.inner().inner.iter().flatten().copied())
@@ -3016,20 +3032,7 @@ mod tests {
         // The multiplier's padded fields in the order `IntMulCo::prove_in` sends them; `columns`
         // goes in the clear and is not among them.
         let mp = proofs_a.1.inner();
-        let sent_mul: Vec<BinExt> = core::iter::once(mp.root)
-            .chain(gp_sent(&mp.var_gkr))
-            .chain(core::iter::once(mp.twist_mask))
-            .chain(mp.twist.iter().flatten().copied())
-            .chain(mp.base_evals.iter().copied())
-            .chain(mp.b_sums.iter().copied())
-            .chain(gp_sent(&mp.base_gkr))
-            .chain(gp_sent(&mp.prod_gkr))
-            .chain(mp.bit_rounds.iter().flatten().copied())
-            .chain(mp.gather.iter().flatten().copied())
-            .chain(core::iter::once(mp.seg_val))
-            .chain(mp.mask_rounds.iter().flatten().copied())
-            .chain(core::iter::once(mp.mask_val))
-            .collect();
+        let sent_mul = mp.padded_values();
         assert_eq!(sent_mul.len(), mul_co.hidden_shape(&plan.layout).sends);
         let shout_sent = |s: &SelfShoutProof| -> Vec<BinExt> {
             core::iter::once(s.read)
@@ -3093,7 +3096,7 @@ mod tests {
         }
 
         // The multiplier's `columns[i] = s_i + q_i` are sent in the clear, `q_i` the field element
-        // in words `8 i .. 8 i + 5` of its mask segment, and `s_i` a function of the witness and
+        // in words `5 i .. 5 i + 5` of its mask segment, and `s_i` a function of the witness and
         // of challenges drawn before the columns. Those challenges are the same in A's run and in
         // B's explanation (every padded message before them is explained to be A's), so B's
         // explaining pass reads `s_B + q_B`, and adding `columns_A + columns_B` to B's mask
@@ -3111,7 +3114,7 @@ mod tests {
             for (i, (&ca, &cb)) in mp.columns.iter().zip(&inner_b.columns).enumerate() {
                 let delta = ca ^ cb;
                 for l in 0..5 {
-                    data_b[mask.start + 8 * i + l] ^= delta.0[l].0;
+                    data_b[mask.start + 5 * i + l] ^= delta.0[l].0;
                 }
             }
         }
