@@ -1,4 +1,5 @@
 import PanZk.Zkvm.TransparentMults
+import Dsig.Sheetpan.Shift
 
 /-! # The word-gate coprocessors' transparent verifiers
 
@@ -40,6 +41,7 @@ namespace PanZk.Zkvm.TransparentWords
 open PanZk.Zkvm.TransparentRun PanZk.Zkvm.TransparentVm
 open PanZk.Zkvm.TransparentMults (Parse nat many ceilLog2 eqTable prefixEqDot)
 open Dsig.BinField
+open Dsig.Sheetpan (srcBit opOk)
 
 set_option autoImplicit false
 
@@ -76,38 +78,6 @@ def Words.wordVars (W : Words) : Nat := ceilLog2 (max W.wordCount 1)
 /-- `WordSystem::transparent_row_vars` of a flat system: `RowLayout` places the
 rows at `0`, spanning `rows`. -/
 def Words.rowVars (W : Words) : Nat := ceilLog2 (max W.rows.length 1)
-
-/-- `ShiftOp::unpack` then `ShiftOp::src_bit`: the source bit of destination
-bit `dst < 64`, `none` where the shift supplies zero; `none` for every `dst`
-when `op` is not a canonical packed shift. -/
-def srcBit (op dst : Nat) : Option Nat :=
-  let tag := op % 256
-  let s := (op / 256) % 256
-  let hi := op / 65536
-  match tag with
-  | 0 => if op == 0 then some dst else none
-  | 1 => if hi == 0 && dst ≥ s then some (dst - s) else none
-  | 2 => if hi == 0 && dst + s < 64 then some (dst + s) else none
-  | 3 => if hi == 0 then some (min (dst + min s 63) 63) else none
-  | 4 => if hi == 0 then some (dst / 32 * 32 + (dst % 32 + s % 32) % 32) else none
-  | 5 => if hi == 0 then some ((dst + s % 64) % 64) else none
-  | 6 => if hi == 0 && dst % 32 ≥ s then some (dst / 32 * 32 + dst % 32 - s) else none
-  | 7 => if hi == 0 && dst % 32 + s < 32 then some (dst / 32 * 32 + dst % 32 + s) else none
-  | 8 =>
-    if hi ≥ 8 || (dst ≥ 32) != hi.testBit 1 then none
-    else
-      let lane := dst % 32
-      if hi.testBit 2 && lane == 0 then none
-      else
-        let lane := if hi.testBit 2 then lane - 1 else lane
-        some ((lane + s % 32) % 32 + if hi.testBit 0 then 32 else 0)
-  | _ => none
-
-/-- `ShiftOp::unpack` accepts `op`. -/
-def opOk (op : Nat) : Bool :=
-  let tag := op % 256
-  let hi := op / 65536
-  op < 2 ^ 32 && (if tag == 0 then op == 0 else if tag ≤ 7 then hi == 0 else tag == 8 && hi < 8)
 
 /-- What `WordSystem::validate` and `WordAndCo::bound` require of a flat
 system, as far as this verifier reads it. -/

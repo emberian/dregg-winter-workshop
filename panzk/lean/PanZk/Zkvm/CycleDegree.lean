@@ -1,37 +1,38 @@
 import PanZk.Zkvm.CycleSound
+import PanZk.Zkvm.KeyWeightDegree
 
 /-! # The line degree of a registration: selection and the envelope
 
-`docs/notes/cycle-degree.md` argues that the registered polynomial of a
+`docs/notes/cycle-degree.md` states that the registered polynomial of a
 tree restricted to a line has degree at most 81 (the `hw`/`hc` premises
-of `CycleSound.adaptive`). The argument has three parts; two are proved
-here and one remains an assumption about the Rust evaluator.
+of `CycleSound.adaptive`). The argument has three parts.
 
 1. **Selection** (`blend_bounded`, `maps_bounded`): the four keys' maps are
    blended by two selector coordinates (`CycleSound.blend`, one `lerp` per
    selector), which adds exactly two to the degree of the keys' own maps.
    So `Bounded 81 k.maps.weight` and `Bounded 80 k.maps.correction` follow
    from `Bounded 79` and `Bounded 78` for each key.
-2. **The envelope** (`row_le`, `key_le`): the note's per-contribution table
-   (`rowBounds`) has every entry at most 79 for every registration inside
-   the envelope `Maps::check` enforces: at most 28 table variables, at
-   most 128 regions, link dimensions `r + l + p ≤ 43`, outer widths at
-   most 31, segment widths at most the table's, lift widths at most 16,
-   and scale indices up to `N + 8`. The popcount bound `h(j) ≤ 7` for
-   every index `j ≤ 136` is checked by `decide`.
-3. **Per contribution** (assumed, `KeyDegree`): that `Query::evaluate_at`
-   of one key along any line is a sum of terms each of degree at most its
-   row of `rowBounds`. No Lean model of the lifted evaluator exists; the
-   note's sections "Why these degrees hold off the fresh locus" are the
-   argument, and `CycleSound.adaptive` keeps the premise in this form.
+2. **The envelope** (`KeyWeightDegree.row_le`, `tableMax_le`): the note's
+   per-contribution table (`rowBounds`) has every entry at most 79 for every
+   registration inside the envelope `Maps::check` enforces.
+3. **Per contribution** (`KeyWeightDegree.key_degree`): the Lean evaluator
+   of one key, `KeyWeight.Key.weight` and `Key.correction` (`Query::evaluate_at`
+   with lifted powers), has each contribution within its row of the table at
+   every point whose coordinates are affine along lines, for every key the
+   envelope admits (`Key.Fits`).
 
-`tree_degree` composes 1 and 2: a registration inside the envelope whose
-keys satisfy `KeyDegree` meets `adaptive`'s degree premises.
+`tree_degree` composes 1 and 2 from `KeyDegree` of the four maps;
+`evaluated_degree` takes the four maps to be the Lean evaluator of keys
+inside the envelope and discharges `KeyDegree` by 3. Whether the receiver's
+`Maps::at` computes `KeyWeight.Key.weight` is the open part: until it runs
+the Lean definition (compiled or emitted), `KeyWeight.lean` is a
+definition the Rust `linear_query` is written against.
 -/
 
 namespace PanZk.Zkvm.CycleDegree
 
 open PanZk.Zkvm.CycleSound PanZk.Zkvm.LineFold PanZk.Zkvm.CycleCounter
+open PanZk.Zkvm.KeyWeight PanZk.Zkvm.KeyWeightDegree
 
 set_option autoImplicit false
 
@@ -69,87 +70,15 @@ theorem maps_bounded (k : Keys ι)
   ⟨blend_bounded k.lo k.hi (hw _ (by simp)) (hw _ (by simp)) (hw _ (by simp)) (hw _ (by simp)),
    blend_bounded k.lo k.hi (hc _ (by simp)) (hc _ (by simp)) (hc _ (by simp)) (hc _ (by simp))⟩
 
-/-! ## The envelope -/
+/-! ## The keys' own degree
 
-/-- Set bits of `j`. -/
-def popcount (j : Nat) : Nat := (List.range 8).countP fun b => j.testBit b
-
-/-- Every scale index of a registration is at most `128 + 8`; such an
-    index has at most seven set bits. -/
-theorem popcount_le : ∀ j, j ≤ 136 → popcount j ≤ 7 := by
-  intro j hj
-  have : ∀ j < 137, popcount j ≤ 7 := by decide
-  exact this j (by omega)
-
-/-- What `Maps::check` admits (`cycle.rs`; `docs/notes/cycle-degree.md`,
-    "Registration conditions"). `outer`, `segment` and `lift` are the
-    largest of each over the key. -/
-structure Envelope where
-  n : Nat
-  N : Nat
-  R : Nat
-  outer : Nat
-  segment : Nat
-  liftTr : Nat
-  liftSq : Nat
-  n_le : n ≤ 28
-  N_le : N ≤ 128
-  R_le : R ≤ 43
-  outer_le : outer ≤ 31
-  segment_le : segment ≤ n
-  liftTr_le : liftTr ≤ 16
-  liftSq_le : liftSq ≤ 16
-
-/-- The note's per-contribution table for a scale index `j`: word or
-    extension algebra, extension tail, static links and pin weight, FFT
-    codeword and coefficients (with a block coordinate), transcript,
-    squeeze. -/
-def rowBounds (e : Envelope) (j : Nat) : List Nat :=
-  [popcount j + e.n + 2 + e.outer, popcount j + e.n - 3 + e.segment, popcount j + e.n + 1 + e.R,
-   popcount j + e.n + 1, popcount j + e.n + e.liftTr, popcount j + e.n + e.liftSq]
-
-/-- **Every row of the table is at most 79** for every registration inside
-    the envelope and every scale index it uses. -/
-theorem row_le (e : Envelope) (j : Nat) (hj : j ≤ e.N + 8) : ∀ b ∈ rowBounds e j, b ≤ 79 := by
-  have hp := popcount_le j (by have := e.N_le; omega)
-  have := e.n_le; have := e.R_le; have := e.outer_le; have := e.segment_le
-  have := e.liftTr_le; have := e.liftSq_le
-  intro b hb
-  simp only [rowBounds, List.mem_cons, List.mem_nil_iff, or_false] at hb
-  rcases hb with rfl | rfl | rfl | rfl | rfl | rfl <;> omega
-
-/-- The largest row over every scale index the registration uses. -/
-def tableMax (e : Envelope) : Nat := ((List.range (e.N + 9)).flatMap (rowBounds e)).foldl max 0
-
-theorem foldl_max_le (xs : List Nat) (a c : Nat) (ha : a ≤ c) (h : ∀ b ∈ xs, b ≤ c) : xs.foldl max a ≤ c := by
-  induction xs generalizing a with
-  | nil => simpa
-  | cons y ys ih =>
-    simp only [List.foldl_cons]
-    exact ih _ (Nat.max_le.2 ⟨ha, h y (by simp)⟩) fun b hb => h b (by simp [hb])
-
-/-- **The table's maximum is at most 79** inside the envelope. -/
-theorem tableMax_le (e : Envelope) : tableMax e ≤ 79 :=
-  foldl_max_le _ 0 79 (by decide) fun b hb => by
-    obtain ⟨j, hj, hb⟩ := List.mem_flatMap.1 hb
-    exact row_le e j (by have := List.mem_range.1 hj; omega) b hb
-
-/-- The assumed part: one key's weight along any line has degree at most
-    the table's maximum, and its correction (no batching factor) one less.
-    Discharged by the per-contribution argument of
-    `docs/notes/cycle-degree.md` about `Query::evaluate_at`; no Lean model
-    of the lifted evaluator exists. -/
-def KeyDegree (e : Envelope) (m : Maps ι) : Prop :=
-  Bounded (tableMax e) m.weight ∧ Bounded (tableMax e - 1) m.correction
-
-theorem weaken {d n : Nat} {f : (ι → E) → E} (h : Bounded d f) (le : d ≤ n) : Bounded n f := by
-  intro x y
-  obtain ⟨p, hp, hv⟩ := h x y
-  exact ⟨p, Nat.le_trans hp (Nat.succ_le_succ le), hv⟩
+The table, its envelope and `KeyDegree` are in `PanZk.Zkvm.KeyWeightDegree`,
+with the theorem `key_degree` that discharges `KeyDegree` for the Lean
+evaluator of any key inside the envelope. -/
 
 theorem key_le (e : Envelope) (m : Maps ι) (h : KeyDegree e m) :
     Bounded 79 m.weight ∧ Bounded 78 m.correction :=
-  ⟨weaken h.1 (tableMax_le e), weaken h.2 (by have := tableMax_le e; omega)⟩
+  ⟨h.1.le (tableMax_le e), h.2.le (by have := tableMax_le e; omega)⟩
 
 /-- **The line degree of a registration.** Every registration inside the
     envelope whose four keys satisfy `KeyDegree` meets the degree premises
@@ -160,9 +89,30 @@ theorem tree_degree (e : Envelope) (k : Keys ι)
     Bounded 81 k.maps.weight ∧ Bounded 80 k.maps.correction :=
   maps_bounded k (fun m hm => (key_le e m (h m hm)).1) (fun m hm => (key_le e m (h m hm)).2)
 
+/-- Keys whose maps are the Lean evaluator (`KeyWeight.Key.maps`) of a key
+    inside the envelope, each at a point whose coordinates have degree at
+    most one along lines. -/
+def Evaluated (e : Envelope) (c : Consts E) (m : Maps ι) : Prop :=
+  ∃ (key : Key) (P : KeyWeight.Point (Co ι)), m = key.maps c P ∧ P.Ok ∧ key.Fits e P.rho.length ∧
+    P.tauR.length + P.tauL.length + P.tauP.length ≤ e.R
+
+theorem Evaluated.degree {e : Envelope} {c : Consts E} {m : Maps ι} (h : Evaluated e c m) :
+    KeyDegree e m := by
+  obtain ⟨key, P, rfl, hP, hk, hR⟩ := h
+  exact key_degree c key e P hP hk hR
+
+/-- **The line degree of a registration of evaluated keys.** When each of
+    the four maps is the Lean evaluator of a key inside the envelope, the
+    blended maps have degree at most 81 (weight) and 80 (correction). -/
+theorem evaluated_degree (e : Envelope) (c : Consts E) (k : Keys ι)
+    (h : ∀ m ∈ [k.first, k.later, k.merge, k.pooled], Evaluated e c m) :
+    Bounded 81 k.maps.weight ∧ Bounded 80 k.maps.correction :=
+  tree_degree e k fun m hm => (h m hm).degree
+
 set_option exponentiation.threshold 321 in
 /-- `CycleSound.full_field` with its degree premises discharged by the
-    envelope and `KeyDegree` of the four keys. -/
+    envelope and `KeyDegree` of the four keys (for example by
+    `Evaluated.degree`). -/
 theorem full_field_of_envelope (A : Type) (R : List Word → List Word → List Word → Prop)
     (J : List Word → List Word → List Word → List Word → Prop)
     (L : Leaf) (H : Compress) (G : Combine)
