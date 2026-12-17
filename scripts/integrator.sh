@@ -55,7 +55,9 @@ hroot() { case $1 in hbox) echo /home/hbox/lanes/dww-integ ;; persvati) echo /ho
 hfloor() { case $1 in hbox) echo 30 ;; persvati) echo 60 ;; esac; }
 SSHO=(-o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4
   -o ControlMaster=auto -o "ControlPath=$ST/cm-%h" -o ControlPersist=10m)
-hssh() { local h=$1; shift; ssh "${SSHO[@]}" "$(hdest "$h")" "$@"; }
+# Every call is bounded: a wedged connection (the Mac's session crashed at 12:11 and the shared
+# control connection hung every poll after it) fails after 2 minutes instead of stalling a loop.
+hssh() { local h=$1; shift; timeout 120 ssh "${SSHO[@]}" "$(hdest "$h")" "$@"; }
 
 # Sync a Mac tree (default: the working tree) into <box>:<dir>; print the changed paths. The remote
 # rsync holds a flock, so two syncs into one tree never interleave.
@@ -140,7 +142,13 @@ SWARM_MEM_MAX=$cap swarm-build bash -c 'cg=/sys/fs/cgroup\$(cut -d: -f3 /proc/se
   hssh "$h" "cd $Lh && nohup setsid bash -c 'timeout $tl bash $id.sh > $id.log 2>&1 < /dev/null & echo \$! > $id.pid; wait \$!; echo \$? > $id.rc' > /dev/null 2>&1 < /dev/null &" < /dev/null \
     || { RC=255; PEAK=0; return; }
   deadline=$(( $(date +%s) + $(sed -E 's/h$/*3600/; s/m$/*60/' <<< "$tl" | bc) + 900 ))
-  until hssh "$h" "test -f $Lh/$id.rc" < /dev/null 2>/dev/null; do
+  local fails=0 r
+  while :; do
+    r=$(hssh "$h" "test -f $Lh/$id.rc && echo y || echo n" < /dev/null 2>/dev/null)
+    [ "$r" = y ] && break
+    if [ "$r" != n ]; then   # no answer: after three, drop the shared connection so the next call opens a new one
+      fails=$((fails + 1)); [ "$fails" -ge 3 ] && { rm -f "$ST/cm-$(hdest "$h")" "$ST"/cm-192.168.*; fails=0; log "rjob $h $id: no answer three times; reconnecting"; }
+    else fails=0; fi
     [ "$(date +%s)" -gt "$deadline" ] && { RC=255; PEAK=0; log "rjob $h $id: no rc by its deadline"; return; }
     sleep 5
   done
@@ -319,6 +327,7 @@ path_gate_touched() { # dir changed-file
 }
 
 exes_for() { # cargo json log, key: the test executables of the key's target selection
+  [ -s "$1" ] || return 0     # a log that never came back lists no executables
   node -e '
     const fs = require("fs"); const [log, sel] = process.argv.slice(1);
     const m = sel.match(/--(lib|test|bin|example)(?: (\S+))?/);
