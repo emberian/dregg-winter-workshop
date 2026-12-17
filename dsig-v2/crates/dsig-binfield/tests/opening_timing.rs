@@ -16,6 +16,8 @@
 //! run). `CALIB_STOP=setup|commit|open` ends every row after that phase, so that
 //! `perf stat -e instructions:u` over one-row runs stopped at successive phases gives each phase's
 //! instruction count as a difference.
+//!
+//! `CALIB_CLAIMS=<k>` opens `k` claims at independent random points (default one).
 
 use std::time::Instant;
 
@@ -49,6 +51,7 @@ fn least<T>(reps: usize, mut f: impl FnMut() -> T) -> (f64, T) {
 #[ignore = "measurement: run on one isolated core"]
 fn opening_time_at_the_calibration_rows() {
     let reps: usize = std::env::var("CALIB_REPS").ok().and_then(|s| s.parse().ok()).unwrap_or(3);
+    let claim_count: usize = std::env::var("CALIB_CLAIMS").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
     let source = match std::env::var("CALIB_ROWS") {
         Ok(path) => std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("CALIB_ROWS {path}: {e}")),
         Err(_) => LEAN.to_string(),
@@ -76,8 +79,13 @@ fn opening_time_at_the_calibration_rows() {
         .unwrap();
         assert_eq!(params.queries, field(line, "q").parse::<usize>().unwrap(), "{line}");
         let words: Vec<u64> = (0..1usize << params.word_vars).map(|_| rng.next_u64()).collect();
-        let z: Vec<BinExt> = (0..n).map(|_| BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())))).collect();
-        let claims = vec![(z.clone(), mle_eval_bits(&words, &z))];
+        let claims: Vec<_> = (0..claim_count)
+            .map(|_| {
+                let z: Vec<BinExt> = (0..n).map(|_| BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())))).collect();
+                let v = mle_eval_bits(&words, &z);
+                (z, v)
+            })
+            .collect();
         let stop = std::env::var("CALIB_STOP").unwrap_or_default();
         if stop == "setup" {
             continue;
