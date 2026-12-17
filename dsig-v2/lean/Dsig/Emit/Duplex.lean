@@ -21,6 +21,16 @@ name them. The statements:
 * `draw_eq_turboShake256`: on every reachable transcript, the word `draw` returns is word `pos` of
   that output for its last call, the earlier calls' blocks before it.
 
+**The permutation is a parameter.** Every definition that permutes takes an instance of
+`Permutation`: a permutation of the 1600-bit state and the sponge hash over it
+(`Permutation.sponge_eq`: `sponge` is `spongeWith perm`, `TurboSHAKE256`'s absorb, pad and squeeze
+over `perm`). The global instance `Permutation.keccak` is `Keccak-p[1600, 12]` with
+`turboShake256List`, so a name used without the argument is the deployed duplex and unfolds to it
+definitionally; `Permutation.of p` is the duplex over any `p` (`keccak_eq_of`: the deployed
+instance is `of keccakP12`). The statements are proved for every instance (`call_output_eq_sponge`,
+`draw_eq_sponge`; the two above are their `keccak` instances), which is what a statement over a
+random permutation (`Dsig.Spine.FiatShamir`) reads.
+
 `Dsig.Emit.DuplexKat` checks the model against `dsig_field::duplex::Duplex` on the schedules its
 Rust test writes.
 -/
@@ -57,13 +67,85 @@ def blocks : List (List UInt64) → List UInt8
   | [] => []
   | s :: ss => padBlock s ++ blocks ss
 
-/-- `call(sigma)`: absorb the words' bytes, the pad byte after them, `0x80` at byte 135, permute. -/
-def call (st : KeccakState) (sigma : List UInt64) : KeccakState :=
+/-! ## The permutation and the sponge over it -/
+
+/-- `absorbByteList` over a permutation `p`: xor each byte into the rate, permute when it is full. -/
+def absorbWith (p : KeccakState → KeccakState) : List UInt8 → KeccakState → Nat → KeccakState × Nat
+  | [], st, pos => (st, pos)
+  | b :: bs, st, pos =>
+    let st' := xorByteKs st pos b
+    let pos' := pos + 1
+    if pos' == keccakRate then absorbWith p bs (p st') 0
+    else absorbWith p bs st' pos'
+
+/-- `squeezeByteList` over a permutation `p`. -/
+def squeezeWith (p : KeccakState → KeccakState) : Nat → Nat → KeccakState → List UInt8
+  | 0, _, _ => []
+  | rem + 1, pos, st =>
+    let lane := getLaneKs st (pos / 8)
+    let shift := ((pos % 8) * 8).toUInt64
+    let outB := (lane >>> shift).toUInt8
+    let pos' := pos + 1
+    if pos' == keccakRate && rem > 0 then outB :: squeezeWith p rem 0 (p st)
+    else outB :: squeezeWith p rem pos' st
+
+/-- `TurboSHAKE256`'s sponge over a permutation `p`: absorb, the domain byte, `0x80` at byte 135,
+permute, squeeze. -/
+def spongeWith (p : KeccakState → KeccakState) (bytes : List UInt8) (dom : UInt8) (outLen : Nat) :
+    List UInt8 :=
+  let (st, pos) := absorbWith p bytes {} 0
+  let stPad := xorByteKs (xorByteKs st pos dom) (keccakRate - 1) 0x80
+  squeezeWith p outLen 0 (p stPad)
+
+theorem absorbWith_keccakP12 : absorbWith keccakP12 = absorbByteList := by
+  funext l
+  induction l with
+  | nil => rfl
+  | cons b bs ih => funext st pos; simp only [absorbWith, absorbByteList, ih]
+
+theorem squeezeWith_keccakP12 : squeezeWith keccakP12 = squeezeByteList := by
+  funext n
+  induction n with
+  | zero => rfl
+  | succ n ih => funext pos st; simp only [squeezeWith, squeezeByteList, ih]
+
+theorem spongeWith_keccakP12 : spongeWith keccakP12 = turboShake256List := by
+  funext bytes dom outLen
+  simp only [spongeWith, turboShake256List, absorbWith_keccakP12, squeezeWith_keccakP12]
+
+/-- The permutation the duplex and the Merkle hashes call, and the sponge hash over it. -/
+class Permutation where
+  perm : KeccakState → KeccakState
+  sponge : List UInt8 → UInt8 → Nat → List UInt8
+  sponge_eq : sponge = spongeWith perm
+
+/-- The deployed permutation: `Keccak-p[1600, 12]`, its sponge `TurboSHAKE256`. -/
+instance Permutation.keccak : Permutation := ⟨keccakP12, turboShake256List, spongeWith_keccakP12.symm⟩
+
+/-- The duplex and the hashes over a permutation `p`. -/
+@[instance_reducible] def Permutation.of (p : KeccakState → KeccakState) : Permutation := ⟨p, spongeWith p, rfl⟩
+
+theorem keccak_eq_of : Permutation.keccak = Permutation.of keccakP12 := by
+  have ext : ∀ a b : Permutation, a.perm = b.perm → a.sponge = b.sponge → a = b := by
+    intro a b h1 h2
+    rcases a with ⟨p1, s1, e1⟩
+    rcases b with ⟨p2, s2, e2⟩
+    simp only at h1 h2
+    subst h1 h2
+    rfl
+  exact ext _ _ rfl spongeWith_keccakP12.symm
+
+/-! ## The duplex -/
+
+/-- `call(sigma)`: absorb the words' bytes, the pad byte after them, `0x80` at byte 135, permute.
+The words' bytes end before byte 135 when `sigma` has at most 16 words, as every call has, so
+`absorbByteList` permutes nothing here (`absorbWith_lt`). -/
+def call [H : Permutation] (st : KeccakState) (sigma : List UInt64) : KeccakState :=
   let (s1, pos) := absorbByteList (wordsBytes sigma) st 0
-  keccakP12 (xorByteKs (xorByteKs s1 pos domain) (keccakRate - 1) 0x80)
+  H.perm (xorByteKs (xorByteKs s1 pos domain) (keccakRate - 1) 0x80)
 
 /-- The state after `calls` from `st`. -/
-def chain : List (List UInt64) → KeccakState → KeccakState
+def chain [Permutation] : List (List UInt64) → KeccakState → KeccakState
   | [], st => st
   | s :: ss, st => chain ss (call st s)
 
@@ -86,24 +168,24 @@ structure Duplex where
 def init : Duplex := ⟨{}, [], [], false, 0⟩
 
 /-- Make a call with `sigma` and record it. -/
-def Duplex.doCall (d : Duplex) (sigma : List UInt64) : Duplex :=
+def Duplex.doCall [Permutation] (d : Duplex) (sigma : List UInt64) : Duplex :=
   { d with st := call d.st sigma, calls := d.calls ++ [sigma] }
 
 /-- `absorb(w)`: after a draw, the unread output is dropped; a full pending block is called first. -/
-def absorb (d : Duplex) (w : UInt64) : Duplex :=
+def absorb [Permutation] (d : Duplex) (w : UInt64) : Duplex :=
   let d := if d.squeezing then { d with squeezing := false, pending := [] } else d
   let d := if d.pending.length = blockWords then { d.doCall d.pending with pending := [] } else d
   { d with pending := d.pending ++ [w] }
 
 /-- The duplex before the word `draw` reads: the pending block called (when absorbing), or a call
 with no words (when all 17 words of the last call were read). -/
-def drawCall (d : Duplex) : Duplex :=
+def drawCall [Permutation] (d : Duplex) : Duplex :=
   if !d.squeezing then { d.doCall d.pending with pending := [], squeezing := true, pos := 0 }
   else if d.pos = rateWords then { d.doCall [] with pos := 0 }
   else d
 
 /-- `draw()`: the next rate word. -/
-def draw (d : Duplex) : UInt64 × Duplex :=
+def draw [Permutation] (d : Duplex) : UInt64 × Duplex :=
   let e := drawCall d
   (wordAt (output e.st) e.pos, { e with pos := e.pos + 1 })
 
@@ -113,7 +195,7 @@ inductive Op where
   | draw
 
 /-- Run a schedule: the words drawn and the final transcript. -/
-def run : List Op → Duplex → List UInt64 × Duplex
+def run [Permutation] : List Op → Duplex → List UInt64 × Duplex
   | [], d => ([], d)
   | .absorb w :: ops, d => run ops (absorb d w)
   | .draw :: ops, d =>
@@ -166,15 +248,18 @@ theorem wordsBytes_length (ws : List UInt64) : (wordsBytes ws).length = 8 * ws.l
   | nil => rfl
   | cons w ws ih => simp only [wordsBytes, List.length_append, ih, List.length_cons]; simp [wordBytes]; omega
 
-/-- Absorbing a call's padded block, as `TurboSHAKE256` absorbs a full block, is the call. -/
-theorem absorb_padBlock (st : KeccakState) (sigma : List UInt64) (h : sigma.length ≤ blockWords) :
-    absorbByteList (padBlock sigma) st 0 = (call st sigma, 0) := by
+/-- The bytes of a call before its last one: the words, the pad byte, zeros up to byte 135. -/
+theorem absorbByteList_body (st : KeccakState) (sigma : List UInt64) (h : sigma.length ≤ blockWords) :
+    absorbByteList (wordsBytes sigma ++ [domain] ++
+        List.replicate (keccakRate - 2 - 8 * sigma.length) 0) st 0 =
+      (xorByteKs (absorbByteList (wordsBytes sigma) st 0).1 (absorbByteList (wordsBytes sigma) st 0).2
+        domain, keccakRate - 1) := by
   have hk := wordsBytes_length sigma
   have hr : keccakRate = 136 := rfl
   unfold blockWords at h
   have hpos : (absorbByteList (wordsBytes sigma) st 0).2 = 8 * sigma.length := by
     rw [absorbByteList_pos _ _ _ (by omega)]; omega
-  simp only [padBlock, List.append_assoc, absorbByteList_append]
+  simp only [List.append_assoc, absorbByteList_append]
   generalize hs : absorbByteList (wordsBytes sigma) st 0 = r at hpos
   obtain ⟨s1, p⟩ := r
   simp only at hpos
@@ -183,8 +268,95 @@ theorem absorb_padBlock (st : KeccakState) (sigma : List UInt64) (h : sigma.leng
   simp only [absorbByteList, hne, Bool.false_eq_true, ↓reduceIte]
   rw [absorbByteList_zeros _ _ _ (by omega)]
   have hend : 8 * sigma.length + 1 + (keccakRate - 2 - 8 * sigma.length) = keccakRate - 1 := by omega
+  rw [hend]
+
+theorem absorbWith_append (p : KeccakState → KeccakState) (l₁ l₂ : List UInt8) (st : KeccakState)
+    (pos : Nat) :
+    absorbWith p (l₁ ++ l₂) st pos =
+      absorbWith p l₂ (absorbWith p l₁ st pos).1 (absorbWith p l₁ st pos).2 := by
+  induction l₁ generalizing st pos with
+  | nil => rfl
+  | cons b bs ih =>
+    simp only [List.cons_append, absorbWith]
+    split <;> exact ih _ _
+
+/-- Bytes that end before the rate boundary are absorbed without a permutation, whichever it is. -/
+theorem absorbWith_lt (p q : KeccakState → KeccakState) (l : List UInt8) (st : KeccakState)
+    (pos : Nat) (h : pos + l.length < keccakRate) : absorbWith p l st pos = absorbWith q l st pos := by
+  induction l generalizing st pos with
+  | nil => rfl
+  | cons b bs ih =>
+    have hne : (pos + 1 == keccakRate) = false := by
+      simp only [List.length_cons] at h; simp only [beq_eq_false_iff_ne]; omega
+    simp only [absorbWith, hne, Bool.false_eq_true, ↓reduceIte]
+    exact ih _ _ (by simp only [List.length_cons] at h; omega)
+
+/-- Bytes squeezed within the first rate block are read without a permutation, whichever it is. -/
+theorem squeezeWith_lt (p q : KeccakState → KeccakState) :
+    ∀ (n pos : Nat) (st : KeccakState), pos + n ≤ keccakRate →
+      squeezeWith p n pos st = squeezeWith q n pos st
+  | 0, _, _, _ => rfl
+  | n + 1, pos, st, h => by
+    have hb : (pos + 1 == keccakRate && decide (n > 0)) = false := by
+      by_cases hn : n = 0
+      · subst hn; simp
+      · have hne : (pos + 1 == keccakRate) = false := by simp only [beq_eq_false_iff_ne]; omega
+        rw [hne, Bool.false_and]
+    simp only [squeezeWith, hb, Bool.false_eq_true, ↓reduceIte]
+    rw [squeezeWith_lt p q n (pos + 1) st (by omega)]
+
+/-- Absorbing a call's padded block, as the sponge over the instance's permutation absorbs a full
+block, is the call. -/
+theorem absorbWith_padBlock [H : Permutation] (st : KeccakState) (sigma : List UInt64)
+    (h : sigma.length ≤ blockWords) : absorbWith H.perm (padBlock sigma) st 0 = (call st sigma, 0) := by
+  have hk := wordsBytes_length sigma
+  have hr : keccakRate = 136 := rfl
+  have h' := h
+  unfold blockWords at h'
+  have hlen : (wordsBytes sigma ++ [domain] ++
+      List.replicate (keccakRate - 2 - 8 * sigma.length) 0).length = keccakRate - 1 := by
+    simp only [List.length_append, List.length_singleton, List.length_replicate, hk]; omega
+  have hsplit : padBlock sigma = (wordsBytes sigma ++ [domain] ++
+      List.replicate (keccakRate - 2 - 8 * sigma.length) 0) ++ [0x80] := rfl
+  rw [hsplit, absorbWith_append, absorbWith_lt H.perm keccakP12 (wordsBytes sigma ++ [domain] ++
+      List.replicate (keccakRate - 2 - 8 * sigma.length) 0) st 0 (by rw [hlen]; omega),
+    absorbWith_keccakP12, absorbByteList_body st sigma h]
   have heq : (keccakRate - 1 + 1 == keccakRate) = true := by simp only [beq_iff_eq]; omega
-  simp only [hend, heq, ↓reduceIte, call, hs]
+  simp only [absorbWith, heq, ↓reduceIte, call]
+
+theorem absorbWith_blocks [H : Permutation] (pre : List (List UInt64)) (st : KeccakState)
+    (h : ∀ s ∈ pre, s.length ≤ blockWords) :
+    absorbWith H.perm (blocks pre) st 0 = (chain pre st, 0) := by
+  induction pre generalizing st with
+  | nil => rfl
+  | cons s ss ih =>
+    simp only [blocks, absorbWith_append, absorbWith_padBlock st s (h s (by simp)), chain]
+    exact ih _ (fun t ht => h t (by simp [ht]))
+
+/-- **Each call is a block of the sponge over the permutation.** For every instance, after the
+calls `pre` (at most 16 words each), the output of `call(sigma)` (at most 16 words) is the first
+136 bytes of the instance's sponge with domain byte `0x30` of the earlier calls' padded blocks
+followed by this call's words. -/
+theorem call_output_eq_sponge [H : Permutation] (pre : List (List UInt64)) (sigma : List UInt64)
+    (h : ∀ s ∈ pre, s.length ≤ blockWords) (hs : sigma.length ≤ blockWords) :
+    output (call (chain pre {}) sigma) = H.sponge (blocks pre ++ wordsBytes sigma) domain keccakRate := by
+  have hk := wordsBytes_length sigma
+  have hr : keccakRate = 136 := rfl
+  unfold blockWords at hs
+  rw [H.sponge_eq]
+  simp only [spongeWith, absorbWith_append, absorbWith_blocks pre {} h]
+  rw [absorbWith_lt H.perm keccakP12 _ _ _ (by omega), absorbWith_keccakP12]
+  simp only [output, call]
+  generalize absorbByteList (wordsBytes sigma) (chain pre {}) 0 = r
+  obtain ⟨s1, pos⟩ := r
+  simp only
+  rw [squeezeWith_lt H.perm keccakP12 keccakRate 0 _ (by omega), squeezeWith_keccakP12]
+
+/-- Absorbing a call's padded block, as `TurboSHAKE256` absorbs a full block, is the call. -/
+theorem absorb_padBlock (st : KeccakState) (sigma : List UInt64) (h : sigma.length ≤ blockWords) :
+    absorbByteList (padBlock sigma) st 0 = (call st sigma, 0) := by
+  rw [← absorbWith_keccakP12]
+  exact absorbWith_padBlock st sigma h
 
 theorem absorb_blocks (pre : List (List UInt64)) (st : KeccakState)
     (h : ∀ s ∈ pre, s.length ≤ blockWords) : absorbByteList (blocks pre) st 0 = (chain pre st, 0) := by
@@ -202,10 +374,11 @@ theorem call_output_eq_turboShake256 (pre : List (List UInt64)) (sigma : List UI
     output (call (chain pre {}) sigma) =
       turboShake256List (blocks pre ++ wordsBytes sigma) domain keccakRate := by
   simp only [turboShake256List, absorbByteList_append, absorb_blocks pre {} h, output, call]
+  rfl
 
 /-! ## The transcript draws those outputs -/
 
-theorem chain_append (pre : List (List UInt64)) (sigma : List UInt64) (st : KeccakState) :
+theorem chain_append [Permutation] (pre : List (List UInt64)) (sigma : List UInt64) (st : KeccakState) :
     chain (pre ++ [sigma]) st = call (chain pre st) sigma := by
   induction pre generalizing st with
   | nil => rfl
@@ -213,13 +386,13 @@ theorem chain_append (pre : List (List UInt64)) (sigma : List UInt64) (st : Kecc
 
 /-- What every transcript reached from `init` satisfies: its state is the chain of its calls, each
 call took at most 16 words, at most 16 words are pending, and it has made a call once it draws. -/
-structure Inv (d : Duplex) : Prop where
+structure Inv [Permutation] (d : Duplex) : Prop where
   st_eq : d.st = chain d.calls {}
   calls_le : ∀ s ∈ d.calls, s.length ≤ blockWords
   pending_le : d.pending.length ≤ blockWords
   squeezing_calls : d.squeezing = true → d.calls ≠ []
 
-theorem Inv.doCall {d : Duplex} (h : Inv d) (sigma : List UInt64) (hs : sigma.length ≤ blockWords) :
+theorem Inv.doCall [Permutation] {d : Duplex} (h : Inv d) (sigma : List UInt64) (hs : sigma.length ≤ blockWords) :
     (d.doCall sigma).st = chain (d.doCall sigma).calls {} ∧
       ∀ s ∈ (d.doCall sigma).calls, s.length ≤ blockWords := by
   refine ⟨?_, ?_⟩
@@ -230,10 +403,10 @@ theorem Inv.doCall {d : Duplex} (h : Inv d) (sigma : List UInt64) (hs : sigma.le
     · exact h.calls_le s hm
     · exact hs
 
-theorem inv_init : Inv init :=
+theorem inv_init [Permutation] : Inv init :=
   ⟨rfl, fun _ h => by simp [init] at h, by simp [init, blockWords], by simp [init]⟩
 
-theorem inv_absorb {d : Duplex} (h : Inv d) (w : UInt64) : Inv (absorb d w) := by
+theorem inv_absorb [Permutation] {d : Duplex} (h : Inv d) (w : UInt64) : Inv (absorb d w) := by
   -- the output dropped
   have h1 : Inv (if d.squeezing then { d with squeezing := false, pending := [] } else d) := by
     split
@@ -258,12 +431,12 @@ theorem inv_absorb {d : Duplex} (h : Inv d) (w : UInt64) : Inv (absorb d w) := b
   obtain ⟨a, b⟩ := h2 _ h1
   exact h3 _ a b
 
-theorem absorb_squeezing (d : Duplex) (w : UInt64) : (absorb d w).squeezing = false := by
+theorem absorb_squeezing [Permutation] (d : Duplex) (w : UInt64) : (absorb d w).squeezing = false := by
   simp only [absorb]
   split <;> split <;> simp_all [Duplex.doCall]
 
 /-- `drawCall` makes the transcript squeeze, keeps the invariant, and reads within the 17 words. -/
-theorem inv_drawCall {d : Duplex} (h : Inv d) (hpos : d.squeezing = true → d.pos ≤ rateWords) :
+theorem inv_drawCall [Permutation] {d : Duplex} (h : Inv d) (hpos : d.squeezing = true → d.pos ≤ rateWords) :
     Inv (drawCall d) ∧ (drawCall d).squeezing = true ∧ (drawCall d).pos < rateWords := by
   unfold drawCall
   split
@@ -279,12 +452,12 @@ theorem inv_drawCall {d : Duplex} (h : Inv d) (hpos : d.squeezing = true → d.p
       exact ⟨h, hs, by have := hpos hs; omega⟩
 
 /-- The transcripts a schedule reaches from `init`. -/
-inductive Reachable : Duplex → Prop where
+inductive Reachable [Permutation] : Duplex → Prop where
   | init : Reachable init
   | absorb {d : Duplex} (w : UInt64) : Reachable d → Reachable (absorb d w)
   | draw {d : Duplex} : Reachable d → Reachable (draw d).2
 
-theorem reachable_inv {d : Duplex} (h : Reachable d) :
+theorem reachable_inv [Permutation] {d : Duplex} (h : Reachable d) :
     Inv d ∧ (d.squeezing = true → d.pos ≤ rateWords) := by
   induction h with
   | init => exact ⟨inv_init, by simp [init]⟩
@@ -295,12 +468,13 @@ theorem reachable_inv {d : Duplex} (h : Reachable d) :
     exact ⟨⟨hinv.st_eq, hinv.calls_le, hinv.pending_le, fun _ => hinv.squeezing_calls hsq⟩,
       fun _ => by simp only [draw]; omega⟩
 
-/-- **The transcript draws `TurboSHAKE256` output.** On every transcript a schedule reaches, the
-word `draw` returns is word `pos < 17` of the first 136 bytes of `TurboSHAKE256` with domain byte
-`0x30` of the padded blocks of every call before the last, followed by the last call's words. -/
-theorem draw_eq_turboShake256 {d : Duplex} (h : Reachable d) :
+/-- **The transcript draws the sponge's output.** For every instance, on every transcript a schedule
+reaches, the word `draw` returns is word `pos < 17` of the first 136 bytes of the instance's sponge
+with domain byte `0x30` of the padded blocks of every call before the last, followed by the last
+call's words. -/
+theorem draw_eq_sponge [H : Permutation] {d : Duplex} (h : Reachable d) :
     ∃ pre sigma, (drawCall d).calls = pre ++ [sigma] ∧ (drawCall d).pos < rateWords ∧
-      (draw d).1 = wordAt (turboShake256List (blocks pre ++ wordsBytes sigma) domain keccakRate)
+      (draw d).1 = wordAt (H.sponge (blocks pre ++ wordsBytes sigma) domain keccakRate)
         (drawCall d).pos := by
   obtain ⟨hinv, hsq, hlt⟩ := inv_drawCall (reachable_inv h).1 (reachable_inv h).2
   obtain ⟨pre, sigma, hcalls⟩ : ∃ pre sigma, (drawCall d).calls = pre ++ [sigma] := by
@@ -310,9 +484,21 @@ theorem draw_eq_turboShake256 {d : Duplex} (h : Reachable d) :
   refine ⟨pre, sigma, hcalls, hlt, ?_⟩
   have hpre : ∀ s ∈ pre, s.length ≤ blockWords :=
     fun s hs => hinv.calls_le s (by rw [hcalls]; simp [hs])
-  rw [← call_output_eq_turboShake256 pre sigma hpre, ← chain_append, ← hcalls, ← hinv.st_eq]
+  have hsig : sigma.length ≤ blockWords := hinv.calls_le sigma (by rw [hcalls]; simp)
+  rw [← call_output_eq_sponge pre sigma hpre hsig, ← chain_append, ← hcalls, ← hinv.st_eq]
   rfl
 
+/-- **The transcript draws `TurboSHAKE256` output.** On every transcript a schedule reaches, the
+word `draw` returns is word `pos < 17` of the first 136 bytes of `TurboSHAKE256` with domain byte
+`0x30` of the padded blocks of every call before the last, followed by the last call's words. -/
+theorem draw_eq_turboShake256 {d : Duplex} (h : Reachable d) :
+    ∃ pre sigma, (drawCall d).calls = pre ++ [sigma] ∧ (drawCall d).pos < rateWords ∧
+      (draw d).1 = wordAt (turboShake256List (blocks pre ++ wordsBytes sigma) domain keccakRate)
+        (drawCall d).pos :=
+  draw_eq_sponge h
+
+#assert_std_axioms absorbWith_keccakP12 squeezeWith_keccakP12 spongeWith_keccakP12 keccak_eq_of
+  absorbWith_padBlock call_output_eq_sponge draw_eq_sponge
 #assert_std_axioms absorb_padBlock call_output_eq_turboShake256 draw_eq_turboShake256
 
 end Dsig.Emit.Duplex
