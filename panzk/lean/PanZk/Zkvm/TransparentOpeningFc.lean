@@ -113,4 +113,82 @@ theorem finalCodeword_fcS (r : Dsig.ConcreteSecurity.BinPcsPlan.Row) (tws : Subs
 
 #assert_std_axioms fcLayer_size fcLayer_getD layerF_congr fcS_congr foldl_layers finalCodeword_fcS
 
+/-! ## Where a layer finds its pair -/
+
+/-- The low `k` bits of `c` reversed. -/
+def rev : Nat → Nat → Nat
+  | 0, _ => 0
+  | k + 1, c => 2 * rev k c + c / 2 ^ k % 2
+
+theorem rev_lt (c : Nat) : ∀ k, rev k c < 2 ^ k
+  | 0 => by simp [rev]
+  | k + 1 => by
+    have := rev_lt c k
+    have : c / 2 ^ k % 2 < 2 := Nat.mod_lt _ (by decide)
+    rw [rev, Nat.pow_succ]; omega
+
+/-- Adding `2^k` leaves the low `n ≤ k` bits. -/
+theorem rev_add_pow (c k : Nat) : ∀ n, n ≤ k → rev n (c + 2 ^ k) = rev n c
+  | 0, _ => rfl
+  | n + 1, hn => by
+    rw [rev, rev, rev_add_pow c k n (by omega)]
+    have e : c + 2 ^ k = c + 2 ^ (k - n) * 2 ^ n := by rw [← Nat.pow_add]; congr 2; omega
+    rw [e, Nat.add_mul_div_right _ _ (Nat.two_pow_pos _)]
+    have : 2 ^ (k - n) % 2 = 0 := by
+      rw [show k - n = (k - n - 1) + 1 by omega, Nat.pow_succ, Nat.mul_mod_left]
+    omega
+
+/-- Position `c` of coset `β` after `k` layers: `c`'s bits above `k`, then `β` (`C` bits), then
+`c`'s low `k` bits reversed. -/
+def fcIdx (C k β c : Nat) : Nat := (c / 2 ^ k * 2 ^ C + β) * 2 ^ k + rev k c
+
+/-- **A layer's butterfly**: layer `k` pairs positions `c` and `c + 2^k` (bit `k` of `c` clear) of
+coset `β`, with the twiddle at `β` above `c`'s low `k` bits reversed. -/
+theorem fcS_step (tws : Subspaces) (tf V C : Nat) (f0 : Nat → E) (k β c : Nat) (hβ : β < 2 ^ C)
+    (hc : c / 2 ^ k % 2 = 0) :
+    fcS tws tf V C f0 (k + 1) (fcIdx C (k + 1) β c) =
+      CommRingOps.add (fcS tws tf V C f0 k (fcIdx C k β c))
+        (mulG (fcS tws tf V C f0 k (fcIdx C k β (c + 2 ^ k))) (twiddle tws (tf + (V - 1 - k)) (β * 2 ^ k + rev k c))) ∧
+    fcS tws tf V C f0 (k + 1) (fcIdx C (k + 1) β (c + 2 ^ k)) =
+      CommRingOps.add (CommRingOps.add (fcS tws tf V C f0 k (fcIdx C k β c))
+        (mulG (fcS tws tf V C f0 k (fcIdx C k β (c + 2 ^ k))) (twiddle tws (tf + (V - 1 - k)) (β * 2 ^ k + rev k c))))
+        (fcS tws tf V C f0 k (fcIdx C k β (c + 2 ^ k))) := by
+  show layerF tws (tf + (V - 1 - k)) (2 ^ (C + k)) (fcS tws tf V C f0 k) _ = _ ∧
+    layerF tws (tf + (V - 1 - k)) (2 ^ (C + k)) (fcS tws tf V C f0 k) _ = _
+  have hu : 0 < 2 ^ k := Nat.two_pow_pos _
+  have hr := rev_lt c k
+  have hr' : rev k (c + 2 ^ k) = rev k c := rev_add_pow c k k (Nat.le_refl _)
+  have hh : 2 ^ (C + k) = 2 ^ C * 2 ^ k := Nat.pow_add _ _ _
+  have hdiv : ∀ y, y / 2 ^ (k + 1) = y / 2 ^ k / 2 := fun y => by rw [Nat.pow_succ, Nat.div_div_eq_div_mul]
+  have hx : c / 2 ^ k = 2 * (c / 2 ^ (k + 1)) := by rw [hdiv]; omega
+  have hx' : (c + 2 ^ k) / 2 ^ k = 2 * (c / 2 ^ (k + 1)) + 1 := by rw [Nat.add_div_right _ hu, hdiv]; omega
+  have hx2 : (c + 2 ^ k) / 2 ^ (k + 1) = c / 2 ^ (k + 1) := by rw [hdiv, hdiv, Nat.add_div_right _ hu]; omega
+  have hb' : (c + 2 ^ k) / 2 ^ k % 2 = 1 := by rw [hx']; omega
+  have hβu : β * 2 ^ k + rev k c < 2 ^ (C + k) := by
+    have : (β + 1) * 2 ^ k ≤ 2 ^ C * 2 ^ k := Nat.mul_le_mul_right _ hβ
+    rw [Nat.add_mul, Nat.one_mul] at this; rw [hh]; omega
+  have i0 : fcIdx C (k + 1) β c = 2 * 2 ^ (C + k) * (c / 2 ^ (k + 1)) + 2 * (β * 2 ^ k + rev k c) := by
+    unfold fcIdx; rw [rev, hc, hh, Nat.pow_succ 2 k]; grind
+  have i1 : fcIdx C (k + 1) β (c + 2 ^ k) =
+      2 * 2 ^ (C + k) * (c / 2 ^ (k + 1)) + (2 * (β * 2 ^ k + rev k c) + 1) := by
+    unfold fcIdx; rw [rev, hb', hr', hx2, hh, Nat.pow_succ 2 k]; grind
+  have l0 : fcIdx C k β c = 2 * 2 ^ (C + k) * (c / 2 ^ (k + 1)) + (β * 2 ^ k + rev k c) := by
+    unfold fcIdx; rw [hx, hh]; grind
+  have l1 : fcIdx C k β (c + 2 ^ k) = 2 * 2 ^ (C + k) * (c / 2 ^ (k + 1)) + 2 ^ (C + k) + (β * 2 ^ k + rev k c) := by
+    unfold fcIdx; rw [hx', hr', hh]; grind
+  have hd : ∀ y, y < 2 * 2 ^ (C + k) → (2 * 2 ^ (C + k) * (c / 2 ^ (k + 1)) + y) / (2 * 2 ^ (C + k)) =
+      c / 2 ^ (k + 1) ∧ (2 * 2 ^ (C + k) * (c / 2 ^ (k + 1)) + y) % (2 * 2 ^ (C + k)) = y := fun y hy =>
+    ⟨by rw [Nat.mul_add_div (by omega), Nat.div_eq_of_lt hy, Nat.add_zero],
+     by rw [Nat.mul_add_mod, Nat.mod_eq_of_lt hy]⟩
+  unfold layerF
+  dsimp only
+  rw [i0, i1, (hd _ (by omega)).1, (hd _ (by omega)).2, (hd _ (by omega)).1, (hd _ (by omega)).2, l0, l1,
+    show 2 * (β * 2 ^ k + rev k c) / 2 = β * 2 ^ k + rev k c by omega,
+    show (2 * (β * 2 ^ k + rev k c) + 1) / 2 = β * 2 ^ k + rev k c by omega,
+    show 2 * (β * 2 ^ k + rev k c) % 2 = 0 by omega, show (2 * (β * 2 ^ k + rev k c) + 1) % 2 = 1 by omega,
+    Nat.mul_comm (c / 2 ^ (k + 1)) (2 * 2 ^ (C + k))]
+  exact ⟨rfl, rfl⟩
+
+#assert_std_axioms rev_lt rev_add_pow fcS_step
+
 end PanZk.Zkvm.TransparentOpeningFc
