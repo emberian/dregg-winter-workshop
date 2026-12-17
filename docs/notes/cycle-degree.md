@@ -10,16 +10,20 @@ These are the values of `Form::degree` in `transition/prefix/cycle.rs`,
 and 81 is what `PanZk.Zkvm.CycleSound.budget` charges every round. This is
 an algebraic bound on the lifted evaluator on arbitrary lines over
 $E=\mathrm{GF}(2^{320})$. It also applies when neither endpoint could
-have been produced by a transcript. Two of its three parts are Lean
-theorems in `panzk/lean/PanZk/Zkvm/CycleDegree.lean`: the selectors add
-exactly two degrees to the keys' own maps (`blend_bounded`,
-`maps_bounded`), and every row of the table below is at most 79 inside the
-registration envelope (`row_le`, `tableMax_le`), so `tree_degree` gives
-`CycleSound.adaptive` its `Bounded 81`/`Bounded 80` premises from
-`KeyDegree` of the four keys. `KeyDegree`, that one key's
-`Query::evaluate_at` along a line stays within its rows, is the part still
-argued here by hand ("Why these degrees hold off the fresh locus"): no
-Lean model of the lifted evaluator exists.
+have been produced by a transcript. All three parts are Lean theorems:
+the selectors add exactly two degrees to the keys' own maps
+(`PanZk.Zkvm.CycleDegree.blend_bounded`, `maps_bounded`), every row of the
+table below is at most 79 inside the registration envelope
+(`PanZk.Zkvm.KeyWeightDegree.row_le`, `tableMax_le`), and each key's
+weight and correction stay within their rows
+(`PanZk.Zkvm.KeyWeightDegree.key_degree`, for the Lean evaluator
+`PanZk.Zkvm.KeyWeight.Key.weight` and `Key.correction` of any key that
+`Key.Fits` the envelope, at any point whose coordinates are affine along
+lines). `CycleDegree.evaluated_degree` composes them into the
+`Bounded 81`/`Bounded 80` premises of `CycleSound.adaptive`. What is not
+yet a theorem is that the receiver's `Query::evaluate_at` computes
+`KeyWeight.Key.weight`: the Rust `linear_query` is still a separate
+implementation of the same definition.
 
 The implementation paths below are relative to
 [`dsig-sheetpan/src`](../../dsig-v2/crates/dsig-sheetpan/src).
@@ -115,56 +119,29 @@ that can itself change the registered shape.
 
 ## Why these degrees hold off the fresh locus
 
-**Address equalities.** An equality to a fixed index uses at most one
-linear factor per coordinate. Equality between two variable points in
-characteristic two has one factor $1+x_i+y_i$ per pair. This identity
-holds for arbitrary field inputs. A restricted sum of address pairs can
-instead cost both sets of coordinates. The carry recurrence in
-`structured::eq_shifted_range` consumes each bit pair exactly once per
-path. Zero padding adds no degree. `eval_strided_word_sum` peels off a
-disjoint low address prefix. Skipping a zero accumulator or scale only
-omits a zero summand.
+`panzk/lean/PanZk/Zkvm/KeyWeightDegree.lean` proves each contribution's
+degree with `LineFold`'s rules, counting every kernel by the degrees of
+the coordinates it reads (a padding zero counts nothing):
 
-**Regions.** In `structured.rs` the algebraic weights are sums over
-registered terms. Each uses one row selector, a lane pairing, a bit map
-and a word or slot address. The segment selector completes the $n$ table
-coordinates. The word outer width already includes its six bit
-coordinates. The largest algebraic scalar is gamma squared. A cross
-term uses the destination segment's coordinates and only one gamma.
-Public constant sums omit the table coordinates, so the additional
-factor $b$ fits within this same bound.
+* address equalities: `eqIdx_bounded` (one factor per coordinate),
+  `eqPair_bounded` (one factor `1 + x + y` per pair), and the carry
+  recurrences `shifted_bounded`, `rangeSum_bounded`, `child_bounded`,
+  `stride4_bounded`, `laneWeight_bounded` (each bit pair consumed once);
+* word regions with their cross operands: `wordWeight_bounded`,
+  `wordCross_bounded`, `wordConst_bounded`;
+* extension regions and their tails, the Frobenius indices selecting
+  fixed basis constants: `extWeight_bounded`, `extConst_bounded`;
+* links and the dynamic pin weight: `strided_bounded`,
+  `linkWeight_bounded`, `dynWeight_bounded`;
+* the FFT claims: `fftWeight_bounded`;
+* stream offsets as squarefree monomials over the whole offset, the duplex
+  rate splitting `16p + w` and the special word carrying eta:
+  `trWeight_bounded`, `trTarget_bounded`, `sqWeight_bounded`, with
+  `liftWidth_ge` (a nonempty tape has width at least four) and
+  `monoDeg_block`.
 
-The Frobenius indices select **fixed basis constants** in
-`dsig-slab/src/binext_mul.rs` and `structured::tilde_beta_gf64`. The
-argument coordinates still enter as products of affine factors.
-Applying Frobenius to an interpolated challenge instead would invalidate
-this count. For an extension tail of width $m=9+\text{slots}+\text{lanes}$,
-the low six paired bits cost six degrees in total. The other paired axes
-can cost both sets, including the packed-slot exception and partial lane
-ranges. With the segment selector and gamma cubed the cost is
-$(n-m)+6+2(m-6)+3=n-3+m$.
-
-**Links.** In `unified.rs`, `link_weight` costs at most $R+n-6$ for
-the three link axes and high address, plus one for the triple coefficient.
-The grouped fixed-address path factors disjoint address bits and sums the
-same entries. The low equality contributes six degrees in total. Dynamic
-positions use only the rule axis, 21 high bits, six basis bits and one
-coefficient. These are separate summands. The FFT similarly pairs its
-address axes with `eq_eval` and uses the remaining bits for segment,
-subsegment and basis factors.
-
-**Stream offsets.** In `transcript_tape/lifted.rs` an offset selects a
-squarefree product of binary powers. Products are indexed by the entire
-offset. Splitting a sum across a carry and multiplying the two monomials
-would only be justified on fresh power ladders. The duplex rate does
-split $16p+w$ for $0\le w<16$, where the bit sets are disjoint.
-The special word uses eta times the monomial for $16p$, leaving four
-unused low bits. For any nonempty duplex tape its width is at least four.
-Consequently even eta fits the stated width. The rate uses five address
-bits, the taps use the remaining high bits, and the basis uses six low
-bits. The public target needs at most the ladder width plus one for $b$.
-Squeeze source and destination terms each use a whole offset and a single
-address. No fresh-power identity is used in these estimates.
+`key_weight` and `key_correction` place each contribution under its row of
+`rowBounds`. No fresh-power identity is used.
 
 ## Consequence for the fold
 
