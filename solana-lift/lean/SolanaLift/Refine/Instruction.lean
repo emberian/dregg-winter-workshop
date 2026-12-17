@@ -188,7 +188,7 @@ set_option maxHeartbeats 1000000 in
     cost and 76, and the account table with the source's and destination's
     data replaced. The leaf's published effect is those two changes. -/
 theorem transfer_executeTopLevel {s x tt : List Word} (rel : Relation transferStep ports s x tt)
-    (env : Svm.ExecEnv) {elf : ByteArray} (rc : RuntimeCertificate env.features elf)
+    (env : Svm.ExecEnv) {elf : ByteArray} (rc : RuntimeCertificate env.features elf) (tc : Decompile.SplToken.Certificate elf)
     {t : Svm.TxnCtx} {instr : Svm.InstrInfo} {pk k₀ k₁ k₂ : Svm.Pubkey} {a₀ a₁ a₂ : Svm.Account}
     {n : UInt64} (prog : t.programKey? instr = some pk)
     (call : TransferCall t instr k₀ k₁ k₂ a₀ a₁ a₂ (view s x) n)
@@ -207,7 +207,7 @@ theorem transfer_executeTopLevel {s x tt : List Word} (rel : Relation transferSt
       (view s x) n := TransferCall.of_accounts (t := t) rfl rfl call
   have rules' : TransferRules { pushed t instr index with returnData := {} } instr pk a₂ :=
     ⟨rules.writable₀, rules.writable₁, rules.program, rules.growth, rules.authLamports⟩
-  obtain ⟨d₀, d₁, run, eff, sz₀, sz₁⟩ := transfer_effect rel (Svm.executeInstrN 4 env) env rc
+  obtain ⟨d₀, d₁, run, eff, sz₀, sz₁⟩ := transfer_effect rel (Svm.executeInstrN 4 env) env rc tc
     (t := { pushed t instr index with returnData := {} }) prog call' src dst rules' cu hcu heap
     heapMax budget
   have pa' : ProgramAccount (pushed t instr index) instr elf := ⟨pa.account⟩

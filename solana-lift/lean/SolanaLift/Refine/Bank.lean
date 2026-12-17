@@ -119,7 +119,8 @@ set_option maxHeartbeats 2000000 in
     the compute budget's limits. -/
 theorem transfer_commit {s x tt : List Word} (rel : Relation transferStep ports s x tt)
     (b : Svm.SlotBank) (tx : Svm.Txn) (a : Svm.Admitted) {elf : ByteArray}
-    (rc : RuntimeCertificate b.features elf) (admit : Svm.admitTxn b.toBank tx = .ok a)
+    (rc : RuntimeCertificate b.features elf) (tc : Decompile.SplToken.Certificate elf)
+    (admit : Svm.admitTxn b.toBank tx = .ok a)
     (unseen : (a.nonce.isNone && b.toBank.alreadyProcessed tx) = false)
     {ix : Svm.CompiledInstr} (hin : tx.instrs = #[ix]) {L : Nat}
     (hfee : (if tx.isWritableInMessage 0 then
@@ -162,7 +163,7 @@ theorem transfer_commit {s x tt : List Word} (rel : Relation transferStep ports 
       rw [Array.getElem?_eq_none (by omega)]
       rfl
     · exact p
-  obtain ⟨d₀, d₁, t', exec, hafter, eff⟩ := transfer_executeAdmitted rel b.toBank tx a rc hin hfee
+  obtain ⟨d₀, d₁, t', exec, hafter, eff⟩ := transfer_executeAdmitted rel b.toBank tx a rc tc hin hfee
     hload hsize hpos hsys prog call src dst rules pa hcu heap heapMax budget
   -- The leaf's two accounts in the key list.
   have count := call.count
