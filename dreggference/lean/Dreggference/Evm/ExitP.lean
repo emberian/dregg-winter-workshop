@@ -53,9 +53,9 @@ private def sparse (obj : Json) : Except String P3ExitRegular.Sparse := do
 
 private def wiring (data : ByteArray) :
     Except String (EvmProg × P3NativeOrdinary.Plan × P3ExitRegular.Sparse) := do
-  if data.size != 216031 ||
+  if data.size != 216047 ||
       (keccak256Word data.data.toList).toNat !=
-        0xfd86d6164fe2ee6e499e98f5c1e3d8310aa583ce71f6f0b029a894eb61dda76f then
+        0x19481cfbf17dea1408241ccebe61dca17f841fb4216556831f4bd69b071c71e5 then
     throw "unexpected ExitP wiring graph"
   let some txt := String.fromUTF8? data | throw "malformed graph"
   let plan ← Lean.Json.parse txt
