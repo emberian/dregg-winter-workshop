@@ -204,7 +204,9 @@ def liftOne (d : RunDump.Run) : ExceptT String IO Lifted := do
     unless (final.regs[0]!).eval (spaceEnv prog space) == d.r0 do throw "register 0 differs from the record"
     unless (d.cu : Int) - final.used == d.cuLeft do throw "units left differ from the record"
     unless conds.all (condHolds (spaceEnv prog space)) do throw "the run does not take its own path"
-    return { d, sh, space, known, hints, gs, final, conds, P := exitSpec prog.version final conds,
+    -- a run that returns an error code keeps nothing but the code; one that succeeds, its writes
+    let P := if d.r0 == 0 then writeSpec cx final conds else exitSpec prog.version final conds
+    return { d, sh, space, known, hints, gs, final, conds, P,
              env := spaceEnv prog space }
   | .ok (.next σ, _, _) => throw s!"the run from the hints stopped at pc {σ.pc}"
   | .error e => throw s!"the run from the hints: {e}"
@@ -227,6 +229,7 @@ def liftMain (files : List String) (outDir : Option String) : IO UInt32 := do
       IO.println s!"run {M.d.index} of tx {M.d.tx} takes another path or shape than the first"; return 1
   IO.println s!"{lifted.size} runs take one path of one shape"
   IO.println s!"address values the path takes: {L.gs}"
+  IO.println s!"stores: {(writes L.final).length} into the first region, {(extWrites L.final).length} into further regions; outputs {P.outs.length}"
   for x in L.conds.reverse do IO.println s!"  condition {condStr x}"
   let muls := L.conds.foldl (fun n c => match c with | .jcc _ _ a b _ => n + mulsOf a + mulsOf b) 0
   IO.println s!"atoms ({P.atoms.length}): {P.atoms.map eStr}"
