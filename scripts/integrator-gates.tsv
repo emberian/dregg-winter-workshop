@@ -257,3 +257,5 @@ certcall-response	panzk-zkvm	test:witnessed_response	-	the_fixture_response_body
 certcall-response	panzk-zkvm	lib	-	witnessed_response::	light	-	-
 toolcalls	keygate-witness	test:tool_call	-	-	heavy	-	--nocapture
 mesh-market	dreggference-node	test:market_pool5	-	market_settles_on_pool5_deposit_retain_onward_and_withdraw	heavy	-	--ignored --nocapture --exact
+ethlc	panzk-zkvm	test:eth_light_step	-	recorded_mainnet_bootstraps_and_updates_prove_one_by_one	light	DSIG_THREADS=4	--nocapture
+ethlc	panzk-zkvm	test:eth_light_cycle	-	six_mainnet_periods_fold_into_one_receipt	heavy	ETH_STEP_DIR=/tank/lanes/dww-integ/eth-step DSIG_THREADS=4 RAYON_NUM_THREADS=4	--ignored --nocapture

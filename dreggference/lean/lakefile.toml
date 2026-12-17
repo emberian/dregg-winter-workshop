@@ -132,3 +132,9 @@ root = "R1ScheduleWeb"
 [[lean_exe]]
 name = "eth-light-check"
 root = "Dreggference.Finality.EthereumCheckMain"
+
+# The Ethereum update circuits (Dreggference.Finality.EthStep) and full witnesses of recorded updates:
+# `eth-step-emit OUT ../../consensus/research/eth/mainnet-periods-1934-1939.json ../../consensus/research/eth/mainnet.json`.
+[[lean_exe]]
+name = "eth-step-emit"
+root = "Dreggference.Finality.EthStepEmit"
