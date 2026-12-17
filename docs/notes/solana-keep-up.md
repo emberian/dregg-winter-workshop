@@ -6,10 +6,13 @@ blocks arrive (400 ms slots), so that the lag behind the chain is finite?
 **Short answer.** Yes in structure, not yet in cost. Blocks can be proved in
 parallel, so the lag is finite exactly when (core-seconds per slot) / 0.4 s
 cores are available. At today's measured prices one captured mainnet slot
-costs about 67 core-seconds for the parts that have a price (range 61 to 152),
-which is about 170 cores (150 to 380) for a slot that is below the chain's
-average size, and two of the parts have no price at all yet. Execution is not
-the largest part: the accounts lattice hash and the transaction signatures are.
+costs about 135 core-seconds for the parts that have a price (range 129 to
+220), which is about 340 cores (320 to 550) for a slot that is below the
+chain's average size, and two of the parts have no price at all yet. Execution
+is not the largest part: the transaction signatures and the accounts lattice
+hash are. `panzk-zkvm/tests/solana_block.rs` (`one_slot_every_part`) is the
+measured form of this table: it proves every part that has a prover on one
+captured slot, receives each, and prints the same rows.
 
 ## The slot
 
@@ -36,7 +39,7 @@ measured unit price by a count taken from the slot; E = estimated.
 
 | part | count | unit price | core-s | |
 |---|---|---|---|---|
-| Signatures, Ed25519 in the native-field prover | 554 | 32 ms each in a batch of 1,024 (sidecar, hbox; thread count not stated, asked) | 17.7 | M unit |
+| Signatures, Ed25519 in the native-field prover | 554 | 154 ms each: the slot's own 554 in one batch, 85.3 s, 12.6 GB peak, one thread (`solana_block.rs`, hbox at load 12-31, not a bench core) | 85.3 | M |
 | SHA-512 of each signed message (the challenge `k`) | about 6,100 compressions | about 0.8 ms (E, from 0.93 µs per committed word) | 4.9 | E |
 | Link from the signature batch to the binary side | | not measured for Ed25519 batches; the secp256k1 link is 34.0 s against 13.5 s standalone at 320 copies | ? | none |
 | Execution, function-path templates | 7.65M instructions | 1.03 µs (model from measured unit prices and the slot's counts) | 7.9 | E |
@@ -51,8 +54,8 @@ measured unit price by a count taken from the slot; E = estimated.
 | Joins, four children each | 1/3 join per block | 5.4 s wall on 4 threads | 1.8 to 7.2 | M |
 | A block's proofs as one leaf of the join tree | 1 | not built | ? | none |
 
-Sum of the priced parts: **about 67 core-seconds** (61 with whole-run
-templates and one fast certificate; 152 with segment templates, whole-image
+Sum of the priced parts: **about 135 core-seconds** (129 with whole-run
+templates and one fast certificate; 220 with segment templates, whole-image
 hashing, three certificates and a signature link at the secp256k1 ratio).
 
 What the root's figures become on a real slot:
@@ -62,8 +65,8 @@ What the root's figures become on a real slot:
   and the 90th percentile image), rewritten in every slot. Each image costs 32 compressions for its 2,048-byte
   lattice term whatever its size, so 85,000 compressions (15.5 s) are fixed.
 * Ed25519 through the multiplier circuit (2.3 s each) would be 1,274 s. The
-  batch form already exists and is 72 times cheaper; it is still the second
-  largest part.
+  batch form already exists and is 15 times cheaper; it is the largest part.
+  (An earlier 32 ms a signature here was a multi-threaded wall time.)
 * PoH is no longer a hash chain to grind through: after Alpenglow an entry is
   one hash.
 * Execution at the measured mix is 5 to 18 core-seconds. The best measured
@@ -75,12 +78,12 @@ What the root's figures become on a real slot:
 
 | assumption | core-s per slot | cores at 400 ms |
 |---|---|---|
-| today, this slot | 67 (61 to 152) | 170 (150 to 380) |
-| today, mean slot (1.3× the transactions, 1.7× the instructions) | 91 | 230 |
-| hiding mode (measured 1.78× on lanes; the bank step's hiding form is within 10% of its transparent one) | 73 | 185 |
-| binary-field commitment on a GPU, 2.4× to 7.7× (commitment and opening are about 55% of the hash and lane provers) | 53 to 46 | 133 to 115 plus the GPUs |
-| hash prover at Flock's measured rate here (19.3 µs per BLAKE3 against 183) | 35 | 88 |
-| ... and signatures at half today's price | 26 | 65 |
+| today, this slot | 135 (129 to 220) | 340 (320 to 550) |
+| today, mean slot (1.3× the transactions and signatures, 1.7× the instructions) | 179 | 450 |
+| hiding mode (measured 1.78× on lanes; the bank step's hiding form is within 10% of its transparent one) | 141 | 350 |
+| binary-field commitment on a GPU, 2.4× to 7.7× (commitment and opening are about 55% of the hash and lane provers) | 121 to 114 | 300 to 285 plus the GPUs |
+| hash prover at Flock's measured rate here (19.3 µs per BLAKE3 against 183) | 103 | 257 |
+| ... and signatures at half today's price | 60 | 150 |
 
 The GPU factor applies to the binary-field commitment only; the native-field
 prover (signatures, certificates) spends 84% of its time in its own
