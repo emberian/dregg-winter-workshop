@@ -15,56 +15,30 @@ or paid fees. No proof went to a network service.
 
 ## Reproduce
 
-Run from the workshop root with the web dependencies and single-thread
-wallet WASM installed. The [driver](../../scripts/fi-private-exchange.py)
-uses the same pinned public deployment as the [pool provisioner](../../scripts/fi-provision-pool.py).
-The first command reads public program bytes, pool and key, checks rent,
-then asks Devnet to simulate two fixed unsigned packets with missing stages.
-The second runs fully offline with cached program images and warm dependencies.
+Both captures were recorded at 130a5a721 against the pinned public
+`dreggference_program.so` and `dsig_solana_sbf.so` images, with the pool
+header of the [current deployment](fi-operations.md). Each run generated
+and verified new proofs, so proof lengths and timings vary. The capture
+contains public statements, proof hashes, commitment paths and
+measurements.
+
+The same two-wallet exchange (A pays 100 of 125, B pays 250 of 300) runs
+natively as the paired RFQ in LiteSVM: separate custody and writers,
+independent D12 proofs, a rejected isolated leg, an expired quote and a
+substituted refund address that leave every tracked account unchanged,
+replay refused by the order nullifiers, and cold recovery of both wallets.
+Point `DREGG_PROGRAM_SO` and `DSIG_SOLANA_SBF_SO` at the two images.
 
 ```sh
-uv run --script scripts/fi-private-exchange.py --devnet
-uv run --offline --script scripts/fi-private-exchange.py --images "$images"
+cargo test --locked -p dreggference-sdk --test pool5_payword102_and_relayer_litesvm \
+  -- --ignored --exact independent_rfq_d12
 ```
-
-The image directory must contain the pinned `dreggference_program.so` and
-`dsig_solana_sbf.so`. The driver checks both hashes. Runtime and proof
-length vary with the machine and fresh randomness. The capture contains
-public statements, proof hashes, commitment paths and measurements. Each
-fresh run generates and verifies new proofs.
-
-To replay a public browser fixture, add `--bundle FILE` to either command.
-The [wallet harness](../../scripts/fi-private-exchange.mjs) can make one.
-
-```sh
-dir=$(mktemp -d)
-node scripts/fi-private-exchange.mjs --export > "$dir/pair.json"
-uv run --offline --script scripts/fi-private-exchange.py --images "$images" --bundle "$dir/pair.json"
-```
-
-The bundle has `format: "fi-private-exchange/v1"`, `leaves` (2–4096 ordered
-32-byte hex commitments) and `legs` (two records). Each leg has a hex
-`writer`, `joinsplit` from `spendProofToJson(proof, 12)`, a hex `memo_hash`
-and two base64 `drgdisc3_memos`. Each wallet uses its own fresh writer for
-both public account fields, the real pool scope for both scopes, Everyday80,
-the direct SBF key, zero withdrawal and zero fee. The private payment is
-output 0 and change is output 1. Both legs open the same root in this test.
-
-Imported bundles are checked locally. Their report sets `fixture` and
-`proveMs` to null. A bundle supplies only the public tree, proofs and sealed
-frames. The driver cannot determine the agreed price, validate private
-ownership, recover notes or establish live unspentness from it. Only use test
-data. A released proof and its public fields may be linkable.
 
 ## Signed rollback and recovery in an isolated bank
 
 The [signed capture](fi-private-exchange-signed.json) is an independent run.
-It uses new proofs, commitments, blockhash and disposable signers. It requires
-the cached public images and rejects both external bundles and network mode.
-
-```sh
-uv run --offline --script scripts/fi-private-exchange.py --images "$images" --signed-local
-```
+It uses new proofs, commitments, blockhash and disposable signers on the
+cached public images.
 
 All stage packets and the final pair were signed and sent to the same
 in-memory LiteSVM bank with signature checks enabled. Three fresh keys

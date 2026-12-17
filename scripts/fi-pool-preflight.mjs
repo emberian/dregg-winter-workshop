@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import { gunzipSync } from "node:zlib";
 import { keccak_256 } from "../dreggference/web/node_modules/@noble/hashes/sha3.js";
 
-// Same deployment as scripts/fi-provision-pool.py. Never accept a
+// The deployment dreggfi-devnetd provisioned (docs/notes/fi-operations.md). Never accept a
 // supplied endpoint, wallet, key file, or a daemon-selected authority.
 const genesis = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
 const program = "4wrNLFWSEBbQPbPRT6rJYJnd7aULW8V62YgtTBh9UW4a";
