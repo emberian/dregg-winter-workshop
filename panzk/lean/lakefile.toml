@@ -77,8 +77,10 @@ root = "HashCostEmit"
 name = "panzk-arx-emit"
 root = "ArxEmit"
 
-# The BLS sidecar's epoch, certificate and pairing copies of a mainnet Alpenglow certificate's
-# finalize aggregate (AlpenglowCertEmit.lean): `lake exe alpenglow-cert-emit VOTERS FOOTER OUT_DIR`.
+# Mainnet Alpenglow certificates received (Votor's quorum with blsVerify, the opening of the
+# certified BlockId to its bank hash) and the BLS sidecar's epoch, certificate and pairing copies of
+# their aggregates (AlpenglowCertEmit.lean):
+# `lake exe alpenglow-cert-emit OUT_DIR (FOOTER.json FOOTER.solcap OPENING.json CERTIFIED.solcap)...`.
 [[lean_exe]]
 name = "alpenglow-cert-emit"
 root = "AlpenglowCertEmit"

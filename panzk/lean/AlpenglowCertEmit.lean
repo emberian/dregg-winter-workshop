@@ -1,24 +1,47 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
 import Lean.Data.Json
-import Solana.Consensus
+import Solana.AlpenglowBlock
 import Dsig.Sidecar.Bls.CertWitness
 import Dsig.Sidecar.Bls.PairingWitness
 
 /-!
-# The BLS sidecar witnesses of a mainnet Alpenglow certificate
+# Mainnet Alpenglow certificates received, and their BLS sidecar witnesses
 
-`alpenglow-cert-emit OUT (FOOTER SOLCAP)...` reads captured block footers of one epoch `E`
-(`FOOTER`, such as `consensus/helius/mainnet/block-482658310.footer.json`: bitmaps, rank lists,
-signatures, BlockId, shred version) with each block's `SOLCAP01` sidecar (`SOLCAP`: the snapshot's
-epoch stakes, from which `admitted` takes the voters as Agave's rank map does), reads each footer's
-final certificate at its slot `S` as a `Votor.Certificate` (`finalCert`: a footer certificate
-without a `notarize` aggregate is a fast one, whose `finalize` aggregate signs the notarize
-payload), and writes into `OUT`:
+`alpenglow-cert-emit OUT (FOOTER STAKES OPENING CERTIFIED)...` reads, for each certificate of one
+epoch `E`:
+
+* a captured block footer (`FOOTER`, `solcap`'s `block-N.footer.json`: bitmaps, rank lists,
+  signatures, BlockId, shred version), whose final certificate at its slot `S` it reads as a
+  `Votor.Certificate` (`finalCert`: a footer certificate without a `notarize` aggregate is a fast
+  one, whose `finalize` aggregate signs the notarize payload);
+* that block's `SOLCAP01` sidecar (`STAKES`), for the epoch's stakes from the snapshot: the staked
+  vote accounts with node, stake and BLS key, from which `admitted` takes the voters as Agave's
+  rank map does. That map is not what `getVoteAccounts` answers during the epoch (stake as it
+  activates then, the next map's input): for epoch 1117 that gave 680 voters where the map has 644,
+  in another order from rank 16 on, and `blsVerify` rejects the aggregate over them;
+* the opening of block `S` at its BlockId (`OPENING`, written by `solcap opening`: the batch
+  roots, five data shreds with their paths, the parent), a `Solana.AlpenglowBlock.Witness`;
+* block `S`'s own `SOLCAP01` sidecar (`CERTIFIED`), for the bank hash Svm's replay of block `S` is
+  checked against (`svm-test mainnet-chain`).
+
+For each it evaluates `Votor.receive (AlpenglowBlock.runChecks w) s [] c ⟨t, 0⟩`, with `s` the
+schedule of the admitted voters, `c` the certificate and `t` the target the opening `w` gives at
+the certificate's `(S, shred version, BlockId)` (`certificate`): `s` is `Votor.wellFormed`, `S` is
+in its epoch, `Votor.quorum` accepts the certificate with the executable specification
+`Dsig.Bls12381.blsVerify` on the vote's wire payload (the stake thresholds and every aggregate's
+signature), and `w` opens the certified BlockId to the target's bank hash, last blockhash and
+producer time. By `AlpenglowBlock.run_finalizes` that is
+`(Consensus.alpenglow AlpenglowBlock.opensTarget transition).Finalizes (s, []) (c, ⟨t, 0⟩) S bank`,
+what `SolanaLift.Consensus.Finality.finalized_is_execution` asks of a receipt's last bank hash.
+It then checks that `bank` is the bank hash of `CERTIFIED`, and that every bitmap decodes
+(`Votor.decodeBitmap`) to exactly the footer's rank list and the sidecar's.
+
+It writes into `OUT`:
 
 * `alpenglow_keys_E.wit`: the epoch's key copies (`Dsig.Sidecar.Bls.Key.Witness.epoch`), one per
   ranked voter, the keys of `Consensus.keyTable (Votor.ranks s) bits` for every bitmap
   (`Consensus.keyTable_keys`);
-* per aggregate of the certificate, `V` its vote (`notarize`, and `finalize` on the slow path):
+* per aggregate of a certificate, `V` its vote (`notarize`, and `finalize` on the slow path):
   `alpenglow_cert_S_V.wit`, the certificate's copies over the epoch's decoded table with the
   bitmap's bits, chained from the identity (`Dsig.Sidecar.Bls.Cert.Witness.chain`), and
   `alpenglow_pairing_S_V.wit`, the pairing copy on the signature, the chain's end and
@@ -26,19 +49,13 @@ payload), and writes into `OUT`:
 
 These are the copies `Dsig.Sidecar.Bls.Received msg (keyTable (ranks s) bits) sig` speaks of, so a
 receiver of their proofs passes `Consensus.circuitChecks`' BLS check of Votor's vote
-(`Consensus.received_bls`).
+(`Consensus.received_bls`). Before writing, it checks that the footers give one schedule, that
+every key, certificate and pairing copy satisfies its circuit (`checksVanish`), and that each
+certificate chain ends at the aggregate of its included keys. It stops at the first failure and
+names it.
 
-Before writing, it checks: the footers give one schedule `s`, which is `Votor.wellFormed`; each
-certified slot is in its carrier's epoch (`Votor.matchesTarget`'s
-`epoch = slot / width`); every bitmap decodes (`Votor.decodeBitmap`) to exactly the footer's rank
-list; `Votor.quorum` accepts the certificate with `Consensus.checks`' BLS check, the executable
-specification `Dsig.Bls12381.blsVerify` on the vote's wire payload (`blsChecks`: the stake
-thresholds and every aggregate's signature); every key, certificate and pairing copy satisfies its
-circuit (`checksVanish`); and each certificate chain ends at the aggregate of its included keys. It
-stops at the first failure and names it.
-
-The schedule's `network` and `anchor` are 0: `ranks`, `wellFormed`, `quorum` and the payloads do
-not read them.
+The schedule's and the target's `network` and the schedule's `anchor` are 0: `ranks`,
+`wellFormed`, `quorum`, the payloads and the opening do not read them.
 -/
 
 namespace Solana.AlpenglowCertEmit
@@ -83,9 +100,9 @@ structure Row where
   keyOk : Bool
 
 /-- The `SOLCAP01` sidecar of a captured block (`consensus/solcap/src/blockctx.rs` `sidecar`): its
-slot, the footer certificates' slots and ranks, and the rows of the block's epoch stakes from the
+slot, its footer's bank hash, the footer certificates' slots and ranks, and the rows of the block's epoch stakes from the
 snapshot (`stakes_for(manifest, epoch)`, every staked vote account, by vote account). -/
-def solcap (b : ByteArray) : Except String (Nat × List (Nat × List Nat) × List Row) := do
+def solcap (b : ByteArray) : Except String (Nat × List UInt8 × List (Nat × List Nat) × List Row) := do
   unless b.size ≥ 8 && slice b 0 8 == "SOLCAP01".toUTF8.toList do throw "not a SOLCAP01 sidecar"
   let slot := le b 8 8
   let mut o := 8 + 8 + 32 + 1
@@ -111,7 +128,7 @@ def solcap (b : ByteArray) : Except String (Nat × List (Nat × List Nat) × Lis
     let r := o + 121 * i
     (⟨beNat (slice b r 32), beNat (slice b (r + 32) 32), le b (r + 64) 8, slice b (r + 72) 48,
       b.get! (r + 120) == 1⟩ : Row)
-  return (slot, certs.toList, rows)
+  return (slot, slice b 16 32, certs.toList, rows)
 
 /-- The epoch's voters as Agave's rank map admits them (`BLSPubkeyToRankMap::new`, Agave 4.5
 `runtime/src/epoch_stakes.rs`): staked rows with a BLS key that decompresses, dropping every row
@@ -162,12 +179,23 @@ def line (s : String) : IO Unit := do
   IO.println s
   (← IO.getStdout).flush
 
-/-- `Consensus.checks`' BLS check (the executable specification `blsVerify` on the vote's wire
-payload), with the footer opening and the succession left to their own receivers. -/
-def blsChecks : Checks :=
-  ⟨fun v keys sig => (v.payload.map fun msg =>
-      Dsig.Bls12381.blsVerify msg (keys.map (beBytes 48)) (beBytes 96 sig)).getD false,
-    fun _ _ => true, fun _ _ => true⟩
+/-- The opening of a block at its BlockId as `solcap opening` writes it: the parent slot and
+BlockId, the roots of the batches before the last three (20 bytes each), and five data shreds, each
+its 24 header bytes, its data, and the chained root followed by six 20-byte siblings. -/
+def opening (j : Lean.Json) : Except String AlpenglowBlock.Witness := do
+  let hex (x : Lean.Json) : Except String (List UInt8) := do unhex (← x.getStr?)
+  let #[parentSlot, parent] ← (← field j "parent").getArr? | throw "parent is not a slot and a BlockId"
+  let roots ← (← (← field j "prefix").getArr?).toList.mapM hex
+  let shreds ← (← (← field j "shreds").getArr?).toList.mapM fun x => do
+    let #[h, b, t] ← (← x.getArr?).mapM hex | throw "a shred is not header, data and path"
+    unless t.length == 152 do throw "a shred's chained root and path are not 152 bytes"
+    return (⟨h, b, t.take 32, (List.range 6).map fun k => (t.drop (32 + 20 * k)).take 20⟩ :
+      AlpenglowBlock.Packet)
+  let [before, first, stop, tick, last] := shreds | throw "the opening does not hold five shreds"
+  return ⟨roots, before, first, stop, tick, last, ← parentSlot.getNat?, ← hex parent⟩
+
+def hexOf (b : List UInt8) : String :=
+  String.ofList (b.flatMap fun x => [Nat.digitChar (x.toNat / 16), Nat.digitChar (x.toNat % 16)])
 
 /-- The certificate and pairing copies of one aggregate over the epoch's key copies `ks`, for the
 vote `v` and the decoded bits `bits`, checked; the vote's name for the file names. -/
@@ -188,15 +216,19 @@ def aggWitnesses (s : Schedule) (ks : Array (Array Dsig.Bls12381.Fp)) (v : Vote)
     fail "the pairing copy does not satisfy the pairing circuit"
   return (Bls.Key.Witness.encodeAll cs, encodeWitness pw)
 
-/-- A captured footer's final certificate with its epoch's schedule, checked: the admitted voters
-are `wellFormed`, the certified slot is in the carrier's epoch, every bitmap decodes to the
-footer's rank list and the sidecar's, and `Votor.quorum` accepts the certificate with `blsChecks`.
-With it, the signature bytes of the notarize aggregate and of the finalize aggregate if any. -/
-def certificate (footerPath solcapPath : System.FilePath) :
+/-- A captured footer's final certificate with its epoch's schedule, received: every bitmap decodes
+to the footer's rank list and the sidecar's, and `Votor.receive` with `AlpenglowBlock.runChecks`
+of the opening accepts the certificate (the admitted voters are `wellFormed`, the certified slot is
+in their epoch, `Votor.quorum` with `blsVerify`, the opening of the certified BlockId) for a
+target whose bank hash is the certified block's sidecar's. With it, the signature bytes of the
+notarize aggregate and of the finalize aggregate if any. -/
+def certificate (footerPath solcapPath openingPath certifiedPath : System.FilePath) :
     IO (Schedule × Certificate × List UInt8 × Option (List UInt8)) := do
   let (version, slot, block, notar, final) ←
     ok (finalCert (← ok (Lean.Json.parse (← IO.FS.readFile footerPath))))
-  let (carrier, certs, rows) ← ok (solcap (← IO.FS.readBinFile solcapPath))
+  let (carrier, _, certs, rows) ← ok (solcap (← IO.FS.readBinFile solcapPath))
+  let w ← ok (opening (← ok (Lean.Json.parse (← IO.FS.readFile openingPath))))
+  let (certified, bank, _, _) ← ok (solcap (← IO.FS.readBinFile certifiedPath))
   let epoch := carrier / width
   unless slot / width == epoch do fail s!"the certified slot {slot} is not in the carrier's epoch {epoch}"
   let vs := admitted rows
@@ -214,17 +246,26 @@ def certificate (footerPath solcapPath : System.FilePath) :
     | some a => some <$> decode a
     | none => pure none
   let c : Certificate := ⟨slot, block, n, f⟩
-  unless quorum blsChecks s c do fail "Votor's quorum check with blsVerify rejects the certificate"
+  let some t := AlpenglowBlock.target 0 slot version block w
+    | fail s!"the witness does not open slot {slot}'s BlockId to a footer and a final tick"
+  unless matchesTarget s c t do fail "the target is not the certificate's in the schedule's epoch"
+  let some got := receive (AlpenglowBlock.runChecks w) s [] c ⟨t, 0⟩
+    | fail "Votor's quorum check with blsVerify rejects the certificate"
   line s!"block {carrier}: slot {slot} (epoch {epoch}, shred version {version}, \
     {if f.isSome then "slow" else "fast"} path); {rows.length} staked vote accounts, {vs.length} \
-    admitted; Votor.quorum with blsVerify accepts it"
+    admitted; Votor.receive accepts it with blsVerify and the opening of its BlockId"
+  line s!"slot {got.slot} finalized: bank hash {hexOf (beBytes 32 got.bank)}, last blockhash \
+    {hexOf (beBytes 32 got.last)}, parent slot {w.parentSlot}, producer time {got.nanos} ns"
+  unless certified == slot && bank == beBytes 32 got.bank do
+    fail s!"the finalized bank hash is not the bank hash of block {certified}'s sidecar"
+  line s!"slot {slot}: that is the bank hash its replay is checked against"
   return (s, c, notar.sig, final.map (·.sig))
 
-/-- Check each footer's certificate and write the witnesses: the epoch's key copies once, which
+/-- Receive each footer's certificate and write the witnesses: the epoch's key copies once, which
 every certificate's copies are chained over, and each aggregate's certificate and pairing copies.
 The footers' schedules must be one schedule. -/
-def emit (dir : System.FilePath) (footers : List (System.FilePath × System.FilePath)) : IO Unit := do
-  let cs ← footers.mapM fun (f, c) => certificate f c
+def emit (dir : System.FilePath) (footers : List (Array System.FilePath)) : IO Unit := do
+  let cs ← footers.mapM fun p => certificate p[0]! p[1]! p[2]! p[3]!
   let (s, _) :: _ := cs | fail "no footer"
   unless cs.all (·.1 == s) do fail "the footers' schedules differ"
   let some ks := Bls.Key.Witness.epoch ((keyTable (ranks s) []).map (·.1)) | fail "a key does not decode"
@@ -248,14 +289,16 @@ def emit (dir : System.FilePath) (footers : List (System.FilePath × System.File
 
 end Solana.AlpenglowCertEmit
 
-/-- `OUT_DIR`, then each footer as its JSON and its `SOLCAP01` sidecar. -/
-def pairs : List String → Option (List (System.FilePath × System.FilePath))
+/-- `OUT_DIR`, then per certificate the carrying footer's JSON and `SOLCAP01` sidecar, the certified
+block's opening and its `SOLCAP01` sidecar. -/
+def groups : List String → Option (List (Array System.FilePath))
   | [] => some []
-  | f :: c :: rest => (pairs rest).map (((f : System.FilePath), (c : System.FilePath)) :: ·)
+  | f :: c :: o :: b :: rest => (groups rest).map (#[f, c, o, b] :: ·)
   | _ => none
 
 def main (args : List String) : IO UInt32 := do
-  let out :: rest := args | IO.eprintln "usage: alpenglow-cert-emit OUT_DIR (FOOTER.json FOOTER.solcap)..."; return 2
-  let some ps := pairs rest | IO.eprintln "usage: alpenglow-cert-emit OUT_DIR (FOOTER.json FOOTER.solcap)..."; return 2
-  Solana.AlpenglowCertEmit.emit out ps
+  let usage := "usage: alpenglow-cert-emit OUT_DIR (FOOTER.json FOOTER.solcap OPENING.json CERTIFIED.solcap)..."
+  let out :: rest := args | IO.eprintln usage; return 2
+  let some gs := groups rest | IO.eprintln usage; return 2
+  Solana.AlpenglowCertEmit.emit out gs
   return 0

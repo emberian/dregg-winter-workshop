@@ -211,16 +211,28 @@ def receive (h : Checks) (initial : Schedule) (changes : List Schedule)
   let s ← follow h initial changes
   verify h s c f
 
-/-! ### A stronger BLS check receives less
+/-! ### Stronger checks receive less
 
-`receive` uses the BLS check only as a condition to pass, so replacing it by one that implies it
-(the same footer opening and succession) can only remove receipts: what a receiver that checks
-proofs of the BLS circuits receives, the receiver that computes `blsVerify` receives too. -/
+`receive` uses its three checks only as conditions to pass, so replacing each by one that implies it
+can only remove receipts: what a receiver that checks proofs of the BLS circuits receives, the
+receiver that computes `blsVerify` receives too, and what a receiver that is handed one opening
+receives, the receiver that asks only for some opening receives too. -/
 
-theorem follow_congr {h h' : Checks} (e : h.transition = h'.transition) :
-    ∀ (a : Schedule) (l : List Schedule), follow h a l = follow h' a l
-  | _, [] => rfl
-  | a, b :: bs => by rw [follow, follow, follow_congr e b bs, advance, advance, e]
+theorem follow_mono {h h' : Checks}
+    (transition : ∀ a b, h.transition a b = true → h'.transition a b = true) :
+    ∀ (a : Schedule) (l : List Schedule) {s : Schedule},
+      follow h a l = some s → follow h' a l = some s
+  | _, [], _, e => e
+  | a, b :: bs, s, e => by
+    simp only [follow] at e ⊢
+    split at e
+    · next adv =>
+      have adv' : advance h' a b = true := by
+        simp only [advance, Bool.and_eq_true] at adv ⊢
+        exact ⟨adv.1, transition _ _ adv.2⟩
+      simp only [adv', ite_true]
+      exact follow_mono transition b bs e
+    · exact nomatch e
 
 theorem votes_mono {h h' : Checks}
     (bls : ∀ v keys sig, h.bls v keys sig = true → h'.bls v keys sig = true)
@@ -243,15 +255,16 @@ theorem quorum_mono {h h' : Checks}
 
 theorem receive_mono {h h' : Checks}
     (bls : ∀ v keys sig, h.bls v keys sig = true → h'.bls v keys sig = true)
-    (opens : h.opens = h'.opens) (transition : h.transition = h'.transition)
+    (opens : ∀ t proof, h.opens t proof = true → h'.opens t proof = true)
+    (transition : ∀ a b, h.transition a b = true → h'.transition a b = true)
     {initial : Schedule} {changes : List Schedule} {c : Certificate} {f : Footer} {t : Target}
     (r : receive h initial changes c f = some t) : receive h' initial changes c f = some t := by
   unfold receive at r ⊢
-  rw [← follow_congr transition]
   cases hw : wellFormed initial <;> cases hs : follow h initial changes <;>
-    simp [hw, hs, verify] at r ⊢
+    simp [hw, hs, verify] at r
   obtain ⟨⟨⟨wf, q⟩, o⟩, rt⟩ := r
-  exact ⟨⟨⟨wf, quorum_mono bls q⟩, opens ▸ o⟩, rt⟩
+  subst rt
+  simp [follow_mono transition _ _ hs, verify, wf.1, wf.2, quorum_mono bls q, opens _ _ o]
 
 
 /- Any two notarizations accepted against this very same ranked table
