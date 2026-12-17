@@ -2,8 +2,7 @@
 import Dreggference.Evm.P3S03Forms
 
 /-- Write the files `dreggference-p3` includes, from the definitions the
-library build compares them with:
-`lake env lean --run EmitP3Graphs.lean Dreggference/Evm`. -/
+library build compares them with: `lake exe emit-p3-graphs Dreggference/Evm`. -/
 def main : List String → IO Unit
   | [dir] => do
     let dir := System.FilePath.mk dir

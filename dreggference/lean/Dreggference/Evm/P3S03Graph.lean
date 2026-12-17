@@ -24,7 +24,7 @@ The direct Pool5 transfer proves 2^16 word gates `a & b = c` over a table of
 `dreggference-p3` parses in `p3_native_trace.rs`. `P3S03Graph.bin` beside
 this file holds those bytes. The crate includes that file and pins its digest,
 and `#assert_pinned_graph` below compares it with `encode` byte for byte on
-every build. `EmitP3Graphs.lean` writes it.
+every build. The executable `emit-p3-graphs` writes it.
 -/
 namespace Dreggference.Evm.P3S03Graph
 set_option autoImplicit false
