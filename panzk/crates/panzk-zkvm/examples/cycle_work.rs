@@ -5,7 +5,7 @@ use dsig_sheetpan::{
     transition::join::prefix::{FoldProfile, cycle_work, payment_digest},
 };
 use panzk_zkvm::{
-    fixed_point_recursion::checkpoint::EndpointJournal,
+    fixed_point_recursion::checkpoint::{EndpointJournal, PaymentRequest},
     sem_vm::{HashSpongeKind, SemVmProgram},
     word_ivc::sem::{EndpointIvc, Frontier, Invocation},
 };
@@ -14,32 +14,12 @@ use std::{env, fs, time::Instant};
 const LANES: usize = 4;
 const PRIOR: usize = 3 * LANES;
 const HASH: HashSpongeKind = HashSpongeKind::TurboShake12;
-// Sharp merged-opening bound for this registered two-seal graph, plus
-// eight bytes for the actual length. Other graphs require a new bound.
-const PAYMENT_FRAME: usize = 334_632;
 type Balances = [u64; 3];
 type Digest = [u64; 4];
 
-fn pack_payment(raw: &[u8]) -> Vec<u8> {
-    assert!(raw.starts_with(b"SCW1\0\0\0\0") && raw.len() <= PAYMENT_FRAME - 8);
-    let mut frame = vec![0; PAYMENT_FRAME];
-    frame[..8].copy_from_slice(&(raw.len() as u64).to_le_bytes());
-    frame[8..8 + raw.len()].copy_from_slice(raw);
-    frame
-}
-
-fn unpack_payment(frame: &[u8]) -> Option<&[u8]> {
-    if frame.len() != PAYMENT_FRAME {
-        return None;
-    }
-    let size = usize::try_from(u64::from_le_bytes(frame[..8].try_into().ok()?)).ok()?;
-    if !(16..=PAYMENT_FRAME - 8).contains(&size) || frame[8 + size..].iter().any(|&word| word != 0)
-    {
-        return None;
-    }
-    let raw = &frame[8..8 + size];
-    raw.starts_with(b"SCW1\0\0\0\0").then_some(raw)
-}
+#[cfg(feature = "full")]
+#[path = "math_support/payment_anchor.rs"]
+mod payment_anchor;
 
 fn root([payer, recipient, fees]: Balances) -> Digest {
     HASH.hash64([0x4452475041590001, payer, recipient, fees, 17, 19, 23, 29])
@@ -121,6 +101,53 @@ fn main() {
     }
     assert_eq!(balances, [999_633, 351, 16]);
     let anchor = key.extend(genesis, &requests[..LANES]).unwrap();
+    if matches!(action.as_str(), "order" | "journal") {
+        assert_eq!(branch, "live");
+        let pin = fs::read("checkpoint-pin").unwrap().try_into().unwrap();
+        let checkpoint = journal.resume(&fs::read("image").unwrap(), pin).unwrap();
+        let mut journal = checkpoint
+            .payment_cycle(requests[LANES..].try_into().unwrap(), balances)
+            .unwrap();
+        let mut order = journal.payment_request(balances).unwrap();
+        if action == "order" {
+            for n in 0..count {
+                let ops = cycle_work::block(first(n));
+                for pair in ops.chunks_exact(2) {
+                    balances = update(balances, [pair[0], pair[1]]);
+                }
+                order.append(ops, balances).unwrap();
+            }
+            fs::write("order", order.to_bytes()).unwrap();
+            fs::write("order-pin", order.pin()).unwrap();
+            println!(
+                "prepared {}-byte order for {count} blocks",
+                order.to_bytes().len()
+            );
+        } else {
+            let image = fs::read("order").unwrap();
+            let pin = fs::read("order-pin").unwrap().try_into().unwrap();
+            let order = PaymentRequest::restore(&image, pin).unwrap();
+            let mut bad = image;
+            bad[36] ^= 1;
+            assert!(PaymentRequest::restore(&bad, pin).is_err());
+            let now = Instant::now();
+            let checked = journal
+                .verify_payment_frame(&order, &fs::read("candidate").unwrap())
+                .unwrap();
+            assert_eq!(checked.head().count(), u32::try_from(first(count)).unwrap());
+            println!(
+                "cold journal verified {} calls in {:?}",
+                checked.head().count(),
+                now.elapsed()
+            );
+            #[cfg(feature = "full")]
+            payment_anchor::publish(&mut journal, &checked);
+            #[cfg(not(feature = "full"))]
+            journal.advance(&checked).unwrap();
+            assert!(journal.advance(&checked).is_err());
+        }
+        return;
+    }
     let middle = key.extend(anchor, &requests[LANES..2 * LANES]).unwrap();
     let mut current = middle;
     if detached {
@@ -191,7 +218,7 @@ fn main() {
         let child = if count == 0 {
             child_wire.as_slice()
         } else {
-            unpack_payment(&child_wire).expect("noncanonical predecessor frame")
+            EndpointJournal::unframe_payment(&child_wire).expect("noncanonical predecessor frame")
         };
         let mut seed = [57; 32];
         seed[..4].copy_from_slice(&count.to_le_bytes());
@@ -209,7 +236,7 @@ fn main() {
             cycle.pay(tip, count - 1, &child, ops, seed)
         }
         .unwrap();
-        let packet = pack_payment(&raw);
+        let packet = EndpointJournal::frame_payment(&raw).unwrap();
         println!(
             "{branch} count={count} from {} to {} bytes setup={setup:?} issue={:?}",
             child.len(),
@@ -222,7 +249,7 @@ fn main() {
     assert_eq!(action, "check");
     assert_eq!(fs::read("pin").unwrap(), pin);
     let wire = fs::read("candidate").unwrap();
-    let packet = unpack_payment(&wire).expect("noncanonical payment frame");
+    let packet = EndpointJournal::unframe_payment(&wire).expect("noncanonical payment frame");
     let (state, history) = expected(balances, count, bad_payment);
     let t = Instant::now();
     let decision = cycle.verify_payments(&outputs, count, &packet, state, history);
@@ -307,6 +334,6 @@ fn main() {
     );
     let mut bad_frame = wire;
     *bad_frame.last_mut().unwrap() = 1;
-    assert!(unpack_payment(&bad_frame).is_none());
+    assert!(EndpointJournal::unframe_payment(&bad_frame).is_err());
     println!("refused altered balances, history, middle, prior tip, count and proof");
 }

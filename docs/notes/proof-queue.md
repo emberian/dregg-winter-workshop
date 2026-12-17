@@ -11,6 +11,37 @@ the child is never a premise.
 
 ## Current boundary
 
+The milestone is a cold receiver checking a theorem or upgrade from two
+independently issued parents, one of which was itself joined. The receiver
+chooses the judgment, import environment and Lair policy. The producer may
+choose a cheaper derivation with the same judgment and assumptions. The
+recursive proof has to establish the child claims. A host can prepare a
+witness or evaluate a fixed public polynomial against bound coordinates.
+A native child verdict has no authority in the recursive relation.
+
+Use the existing HOL diamond and zkLean export linker as acceptance
+workloads. The diamond supplies a shared theorem, two dependent
+certificates, and a useful joined result. Its present verifier uses a
+local cache of checked imports. A fresh receiver needs either those
+certificates or a separately authenticated result covering their
+verification. Before pricing a new backend, exercise a parent above that
+join with the producer gone and the original proof bodies absent from the
+receiver. Change the shared import or use a valid certificate for another
+goal and require refusal. Record the complete wire size, registration and
+receiver work, including anything prepared before proof verification.
+
+The earlier 32-bit Sheetpan cycle is the regression for one predecessor.
+The wide counter checks whether exact depth can be carried cheaply and
+provides a rank for Lean extraction. Neither length is a prerequisite for
+the two-parent benchmark. The first outstanding tree task is to prove
+the outer opening of the existing parent and establish its precise
+interface, then consume that interface under a recurring key. Separately,
+the SemVM book must independently derive each leaf obligation. A q22
+opening checked alone only covers the arithmetic of one child. Two
+children of the same profile also exercise the compiler's activation
+addresses, and an honest parent plus a reproved false child are the
+acceptance pair.
+
 [Static copy and XOR queries](matrix-accumulator.md) now fold across
 payment siblings. All twelve layer queries matched literal incidence
 and the registered response vectors. Every layer had a distinct ID.
