@@ -114,6 +114,7 @@ import PanZk.Zkvm.FoldedPrivacy
 import PanZk.Zkvm.MatrixFold
 import PanZk.Zkvm.LineFold
 import PanZk.Zkvm.ForestRound
+import PanZk.Zkvm.ForestIndex
 import PanZk.Zkvm.CycleCounter
 import PanZk.Zkvm.CycleCount
 import PanZk.Zkvm.CycleSound
