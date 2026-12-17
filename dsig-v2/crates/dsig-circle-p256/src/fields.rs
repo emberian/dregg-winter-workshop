@@ -73,7 +73,18 @@ impl MontParams<6> for PBls381 {
     const MODULUS_BITS: u32 = 381;
     /// `p = 3 mod 4`, so `-1` is a non-residue (`F_p2 = F_p[u] / (u^2 + 1)`, as in BLS12-381).
     const EXT2_NR: i64 = -1;
-    const ECFFT: Option<EcfftRaw<6>> = None;
+    /// `y^2 = x (x - 1) (x - 0xfdab6)`: found by `ecfft_search_bls381` on hbox after 1,044,317
+    /// curves (24 threads, 538 s).
+    const ECFFT: Option<EcfftRaw<6>> = Some(EcfftRaw {
+        a2: [0xb9feffffffefcff4, 0x1eabfffeb153ffff, 0x6730d2a0f6b0f624, 0x64774b84f38512bf, 0x4b1ba7b6434bacd7, 0x1a0111ea397fe69a],
+        a4: [0x00000000000fdab6, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000],
+        a6: [0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000],
+        gx: [0xf0c73ef33aaa8a94, 0x222cf965c14725e1, 0xfefc83f33739c2fb, 0xa1fe45b48e0408f6, 0x2bdffe34ee216206, 0x103b981296effe2b],
+        gy: [0x9cc3dc10edc0c9d4, 0x7246307c5b9c6aa7, 0x51ee826ef053a60a, 0xb8968977094913f8, 0x0f04b1bfa7d82873, 0x0647d1b5e7695230],
+        px: [0x0000000000000003, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000],
+        py: [0x882596fe987f7180, 0x31c686a51d3dbe1c, 0xf38e1b923c44d74c, 0x7cad2ed0e45c1987, 0x59cab0a6f6455ba9, 0x198cedad022831d3],
+        log_order: 22,
+    });
     const NAME: &'static str = "bls12-381";
 }
 
@@ -166,6 +177,16 @@ mod tests {
                 assert_eq!(batch[k], folded_evals[i]);
             }
         }
+    }
+
+    #[test]
+    fn pinned_ecfft_trees_check_and_build_domains() {
+        use crate::ecfft::ecfft_domain;
+        assert!(Fp25519::ecfft_params().check());
+        assert!(FpSecp256k1::ecfft_params().check());
+        assert!(FpBls381::ecfft_params().check());
+        assert_eq!(ecfft_domain(&FpSecp256k1::ecfft_params(), 12).fold_depth(), 12);
+        assert_eq!(ecfft_domain(&FpBls381::ecfft_params(), 12).fold_depth(), 12);
     }
 
     #[test]
