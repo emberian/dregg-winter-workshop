@@ -285,7 +285,7 @@ Models the exact arithmetic invariants of an inner-Ajtai Pay-Per-Bit Transpose-D
    signed challenge digits `|u_r| ≤ 2^15`, every folded coordinate `w_j = ∑_r M_{r,j} * u_r` satisfies
    `2 * |w_j| ≤ 2 * (1024 * 2^15 * 2^15) = 2^41 < p61`, guaranteeing **zero `mod p61` wraparound**!
    (A raw inner-Ajtai opening sends `O(m) = O(√N)` folded elements
-   unless paired with an outer `LaBRADOR`/`Akita` norm-and-dot-product compressor.)
+   unless paired with an outer `LaBRADOR`/`OuterLab71` norm-and-dot-product compressor.)
 2. **Mandatory `{0, 1}` Booleanity Pairing (`falsifier theorem falsifier_rowsis_norm_alone_admits_nonbinary`)**:
    Norm bound `|w_j| ≤ 1024 * 2^15` alone admits small non-binary integers (`2`, `-1`); pairing
    `Row-SIS` with the `b * (b - 1) = 0` zerocheck rejects every value outside `{0, 1}`! -/

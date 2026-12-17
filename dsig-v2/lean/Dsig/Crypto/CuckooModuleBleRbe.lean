@@ -4,7 +4,7 @@ import Dsig.Tooth
 import Dsig.Tactics.StdAxioms
 import Dsig.Prelude.CountingGame
 import Dsig.Prelude.ProbabilisticRelationalHoare
-import Dsig.Crypto.CoAkita71
+import Dsig.Crypto.CoOuterLab71
 import Dsig.Crypto.TensorZoda
 
 /-!
@@ -1525,13 +1525,13 @@ theorem modq_dot_uniform_bijection_zero_loss {q m : Nat} (pm : PrimeMod q)
 
 /-- Modular smudging distribution `ofIntMod q (u + v)` for `u ← [-B, B]`. -/
 def smudgeModQ (q B : Nat) (hq : 0 < q) (v : Int) : Dist (2 * B + 1) (Fin q) :=
-  fun u => intModFin q hq (CoAkita71.smudgeDist B v u)
+  fun u => intModFin q hq (CoOuterLab71.smudgeDist B v u)
 
-/-- Modular smudging shift bound lifted from `CoAkita71.smudging_drowning_prhl_triple`. -/
+/-- Modular smudging shift bound lifted from `CoOuterLab71.smudging_drowning_prhl_triple`. -/
 theorem modq_smudge_prhl_triple (q B Δ : Nat) (hq : 0 < q) (v₀ v₁ : Int)
     (hDiff : (v₁ - v₀).natAbs ≤ Δ) (hΔ : Δ ≤ 2 * B + 1) :
     PrhlTriple (2 * B + 1) (smudgeModQ q B hq v₀) (smudgeModQ q B hq v₁) Eq Δ := by
-  rcases CoAkita71.smudging_drowning_prhl_triple B Δ v₀ v₁ hDiff hΔ with ⟨π₁, π₂, bad, hπ₁, hπ₂, hR, hbad⟩
+  rcases CoOuterLab71.smudging_drowning_prhl_triple B Δ v₀ v₁ hDiff hΔ with ⟨π₁, π₂, bad, hπ₁, hπ₂, hR, hbad⟩
   refine ⟨π₁, π₂, bad, hπ₁, hπ₂, ?_, hbad⟩
   intro i hbi
   unfold smudgeModQ
@@ -1808,7 +1808,7 @@ theorem ble_level_hop_reduces_to_mlwe_and_smudge {q n m nR nE nNext : Nat}
           Int.toNat_of_nonneg hnn
         rw [hcast, Int.sub_emod, Int.emod_emod, ← Int.sub_emod]
         congr 1; omega
-      · unfold smudgeModQ CoAkita71.smudgeDist
+      · unfold smudgeModQ CoOuterLab71.smudgeDist
         rw [intModFin_eq_iff]
         let r0 := inst.rSamp (finProdSplit (finProdSplit (finProdSplit (Fin.cast hlen.symm w)).1).1).1
         let e0 := inst.eSamp (finProdSplit (finProdSplit (finProdSplit (Fin.cast hlen.symm w)).1).1).2
@@ -1913,7 +1913,7 @@ theorem ble_level_hop_reduces_to_mlwe_and_smudge {q n m nR nE nNext : Nat}
         unfold ModEqQ
         have hsub : ((u0 col).val : Int) - sh col = ((u0 col).val : Int) + -sh col := by omega
         rw [hsub]
-      · unfold smudgeModQ CoAkita71.smudgeDist
+      · unfold smudgeModQ CoOuterLab71.smudgeDist
         rw [intModFin_eq_iff]
         have hcoord : ∀ col, ModEqQ q
             ((decodeModTuple q m (encodeModTuple q m (vecAddModQ q m inst.hq u0 (fun c => -sh c))) col).val : Int)
@@ -2543,7 +2543,7 @@ theorem ble_leaf_corrupted_roommate_hop {q n mLeaf mTag nR nELeaf nETag nAux : N
         rw [hcast, Int.sub_emod, Int.emod_emod, ← Int.sub_emod]
         congr 1; dsimp only [rL, eL, el_et, re]; omega
       · refine Prod.ext rfl ?_
-        unfold smudgeModQ CoAkita71.smudgeDist
+        unfold smudgeModQ CoOuterLab71.smudgeDist
         rw [intModFin_eq_iff]
         have hpk_coord : ∀ j : Fin mLeaf, ModEqQ q
             ((intModFin q hq (vecMatInt rL inst.A ⟨j.val, by omega⟩ + inst.eSamp re.2 ⟨j.val, by omega⟩)).val : Int)
@@ -2684,7 +2684,7 @@ theorem ble_leaf_corrupted_roommate_hop {q n mLeaf mTag nR nELeaf nETag nAux : N
           (auxSamp (finProdSplit (finProdSplit w).2).1).2.1 j)
       rw [hLowEq j]
     · refine Prod.ext rfl ?_
-      unfold smudgeModQ CoAkita71.smudgeDist
+      unfold smudgeModQ CoOuterLab71.smudgeDist
       rw [intModFin_eq_iff]
       have hPkDotEq : dotInt mLeaf (fun j => (decodeModTuple q (mLeaf + mTag) (encodeModTuple q (mLeaf + mTag) u1) ⟨j.val, by omega⟩).val) wPkBob =
           dotInt mLeaf (fun j => (u0 ⟨j.val, by omega⟩).val) wPkBob := by

@@ -52,7 +52,7 @@ binds them. When `lv + wv < 6` (`zkPartVars_gt_iff`) a prover wrote any record w
 `en` there and a call port read it. `branch_even` of `oblivious_branch_and_loop` has 11 words
 (`wv = 4`) and runs once (`lv = 0`): its data half has 4 lanes, lanes 1..3 unconstrained
 (`branch_even_zk_part_has_free_lane`); `tooth_unconstrained_lane_forges` is the forged trace (the
-entry returns `999` where `evalProc` gives `0x1111 + 2`). The transparent and Akita modes always
+entry returns `999` where `evalProc` gives `0x1111 + 2`). The transparent and OuterLab71 modes always
 used `lanes = lv`.
 
 The Rust now gives every part exactly `2^lv` lanes in every mode, which is the hypothesis `hcov`

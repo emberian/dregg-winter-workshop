@@ -87,7 +87,7 @@ def leanXmssVerifyPerms : Nat := 186
 def ring71Std128Beta : Nat := 499
 /-- `SecurityTier::Standard128` quantum Core-SVP in tenths of a bit (`1282` = `128.2` bits). -/
 def ring71Std128QCoreSvpTenths : Nat := 1282
-/-- Maximum `Ring71` `AkitaShape::with_tier` bit variables (`28`). -/
+/-- Maximum `Ring71` `OuterLab71Shape::with_tier` bit variables (`28`). -/
 def ring71Std128MaxBitVars : Nat := 28
 /-- `UniformPlan` (`ZKU1`) uniform row count (`J = 16`). -/
 def uniformPlanJ : Nat := 16

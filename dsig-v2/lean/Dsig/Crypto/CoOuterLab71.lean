@@ -7,10 +7,10 @@ import Dsig.Prelude.CountingGame
 import Dsig.Prelude.ProbabilisticRelationalHoare
 
 /-!
-# `Dsig.Crypto.CoAkita71` — Mechanized Non-Wraparound, Homomorphic `Ring71` Commitment Aggregation, `pRHL` Smudging Drowning, `#tooth` `FastBool` Leakage Falsifier & `ePrint 2025/1026` Pre-Opening Gate Soundness
+# `Dsig.Crypto.CoOuterLab71` — Mechanized Non-Wraparound, Homomorphic `Ring71` Commitment Aggregation, `pRHL` Smudging Drowning, `#tooth` `FastBool` Leakage Falsifier & `ePrint 2025/1026` Pre-Opening Gate Soundness
 
 Mechanizes the five cryptographic obligations of the malicious `(t, N)` homomorphic `Ring71`
-collaborative prover `coAkita71` (`dsig-v2/crates/dsig-lattice-pcs/src/co_akita71.rs`) with
+collaborative prover `coOuterLab71` (`dsig-v2/crates/dsig-lattice-pcs/src/co_outerlab71.rs`) with
 zero Mathlib, zero custom axioms, and complete proofs throughout:
 
 1. **4-Limb Base-`2^11` + 40-Bit Smudging Non-Wraparound Below `p61 = 2^61 - 2^54 + 1`:**
@@ -18,7 +18,7 @@ zero Mathlib, zero custom axioms, and complete proofs throughout:
      telescoping 40-bit-smudged integer shares sum **identically** to `w` over `ℤ` and fit inside
      `4` balanced base-`2^11` limbs (`≤ 8_791_795_956_735 < 2^43`).
    - `no_mod_p61_wrap_of_bounded_shares`: for every `N ≤ 2^16 = 65_536` (covering the runtime cap
-     `coAkitaProtocolMaxSeats = 256`) and any `N` 4-limb base-`2^11` shares,
+     `coOuterLabProtocolMaxSeats = 256`) and any `N` 4-limb base-`2^11` shares,
      `|∑_{i < N} [w]_i| < (p61 - 1) / 2` and the centered modulo-`p61` lift of
      `∑_{i < N} ([w]_i mod p61)` equals the exact integer sum `∑_{i < N} [w]_i` (`0` wraparound!).
    - `signed_subset_range_gate_sound`: boolean subset-sum range constraints `b_j (b_j - 1) = 0` and
@@ -54,7 +54,7 @@ zero Mathlib, zero custom axioms, and complete proofs throughout:
      **exact `0` `pRHL` loss**!
 -/
 
-namespace Dsig.Crypto.CoAkita71
+namespace Dsig.Crypto.CoOuterLab71
 
 set_option autoImplicit false
 
@@ -76,29 +76,29 @@ theorem halfP61_eq : halfP61 = (p61 - 1) / 2 ∧ 2 * halfP61 + 1 = p61 := by
   unfold halfP61 p61 Dsig.Piop.p61; decide
 
 /-- Witness share limb width (`11` bits) and count (`4` limbs = `44` bits). -/
-def coAkitaLimbBits : Nat := 11
-def coAkitaLimbs : Nat := 4
-def coAkitaLimbInf : Nat := 1024
-def coAkitaSmudgeBound : Nat := 2 ^ 40
-def coAkitaMaxWitnessAbs : Nat := 2 ^ 30
-def coAkitaProtocolMaxSeats : Nat := 256
-def coAkitaMaxSeats : Nat := 65536
+def coOuterLabLimbBits : Nat := 11
+def coOuterLabLimbs : Nat := 4
+def coOuterLabLimbInf : Nat := 1024
+def coOuterLabSmudgeBound : Nat := 2 ^ 40
+def coOuterLabMaxWitnessAbs : Nat := 2 ^ 30
+def coOuterLabProtocolMaxSeats : Nat := 256
+def coOuterLabMaxSeats : Nat := 65536
 
 /-- Exact symmetric coverage `1023 * (2^44 - 1) / 2047 = 8_791_795_956_735` of 4 balanced base-`2^11`
 digits in `[-1023, 1024]`. -/
-def coAkitaBalancedCoverage : Nat := 8791795956735
+def coOuterLabBalancedCoverage : Nat := 8791795956735
 
-theorem coAkitaBalancedCoverage_eq :
-    coAkitaBalancedCoverage = 1023 * (2 ^ 44 - 1) / 2047 := by
-  unfold coAkitaBalancedCoverage; decide
+theorem coOuterLabBalancedCoverage_eq :
+    coOuterLabBalancedCoverage = 1023 * (2 ^ 44 - 1) / 2047 := by
+  unfold coOuterLabBalancedCoverage; decide
 
 /-- Worst-case magnitude `1024 * (1 + 2^11 + 2^22 + 2^33) = 8_800_390_087_680` of any 4 digits
 with `|d_l| ≤ 1024`. -/
-def coAkita4LimbMax : Nat := 8800390087680
+def coOuterLab4LimbMax : Nat := 8800390087680
 
-theorem coAkita4LimbMax_eq :
-    coAkita4LimbMax = coAkitaLimbInf * (1 + 2 ^ 11 + 2 ^ 22 + 2 ^ 33) := by
-  unfold coAkita4LimbMax coAkitaLimbInf; decide
+theorem coOuterLab4LimbMax_eq :
+    coOuterLab4LimbMax = coOuterLabLimbInf * (1 + 2 ^ 11 + 2 ^ 22 + 2 ^ 33) := by
+  unfold coOuterLab4LimbMax coOuterLabLimbInf; decide
 
 /-- Recompose 4 base-`2^11` signed integer digits `(d₀, d₁, d₂, d₃)` over `ℤ`. -/
 def recompose4Limbs (d₀ d₁ d₂ d₃ : Int) : Int :=
@@ -110,12 +110,12 @@ def centeredModP61 (x : Int) : Int :=
   if r ≤ (halfP61 : Int) then r else r - (p61 : Int)
 
 theorem recompose4Limbs_natAbs_le (d₀ d₁ d₂ d₃ : Int)
-    (h0 : d₀.natAbs ≤ coAkitaLimbInf)
-    (h1 : d₁.natAbs ≤ coAkitaLimbInf)
-    (h2 : d₂.natAbs ≤ coAkitaLimbInf)
-    (h3 : d₃.natAbs ≤ coAkitaLimbInf) :
-    (recompose4Limbs d₀ d₁ d₂ d₃).natAbs ≤ coAkita4LimbMax := by
-  unfold recompose4Limbs coAkita4LimbMax coAkitaLimbInf at *
+    (h0 : d₀.natAbs ≤ coOuterLabLimbInf)
+    (h1 : d₁.natAbs ≤ coOuterLabLimbInf)
+    (h2 : d₂.natAbs ≤ coOuterLabLimbInf)
+    (h3 : d₃.natAbs ≤ coOuterLabLimbInf) :
+    (recompose4Limbs d₀ d₁ d₂ d₃).natAbs ≤ coOuterLab4LimbMax := by
+  unfold recompose4Limbs coOuterLab4LimbMax coOuterLabLimbInf at *
   omega
 
 /-- Telescoping 40-bit-smudged `(t, N)` share (`N = m + 2 ≥ 2`):
@@ -161,31 +161,31 @@ theorem telescopingShare_exact_sum (m : Nat) (w : Int) (s : Fin (m + 1) → Int)
   simp only [hne0, ↓reduceDIte]
   omega
 
-/-- Every 40-bit-smudged telescoping share fits strictly inside `coAkitaBalancedCoverage`
+/-- Every 40-bit-smudged telescoping share fits strictly inside `coOuterLabBalancedCoverage`
 (`4` balanced base-`2^11` limbs) for **all** `N = m + 2 ≥ 2`! -/
 theorem telescopingShare_fits_coverage (m : Nat) (w : Int) (s : Fin (m + 1) → Int)
-    (hw : w.natAbs ≤ coAkitaMaxWitnessAbs)
-    (hs : ∀ k : Fin (m + 1), (s k).natAbs ≤ coAkitaSmudgeBound)
+    (hw : w.natAbs ≤ coOuterLabMaxWitnessAbs)
+    (hs : ∀ k : Fin (m + 1), (s k).natAbs ≤ coOuterLabSmudgeBound)
     (i : Fin (m + 2)) :
-    (telescopingShare m w s i).natAbs ≤ coAkitaBalancedCoverage := by
-  have hsm : coAkitaSmudgeBound = 1099511627776 := by unfold coAkitaSmudgeBound; decide
-  have hmw : coAkitaMaxWitnessAbs = 1073741824 := by unfold coAkitaMaxWitnessAbs; decide
+    (telescopingShare m w s i).natAbs ≤ coOuterLabBalancedCoverage := by
+  have hsm : coOuterLabSmudgeBound = 1099511627776 := by unfold coOuterLabSmudgeBound; decide
+  have hmw : coOuterLabMaxWitnessAbs = 1073741824 := by unfold coOuterLabMaxWitnessAbs; decide
   unfold telescopingShare
   by_cases h0 : i.val = 0
   · simp only [h0, ↓reduceDIte]
     have h1 := hs ⟨0, Nat.zero_lt_succ m⟩
-    unfold coAkitaBalancedCoverage at *
+    unfold coOuterLabBalancedCoverage at *
     omega
   · simp only [h0, ↓reduceDIte]
     by_cases hlast : i.val = m + 1
     · simp only [hlast, ↓reduceDIte]
       have h1 := hs ⟨m, Nat.lt_succ_self m⟩
-      unfold coAkitaBalancedCoverage at *
+      unfold coOuterLabBalancedCoverage at *
       omega
     · simp only [hlast, ↓reduceDIte]
       have h1 := hs ⟨i.val, by omega⟩
       have h2 := hs ⟨i.val - 1, by omega⟩
-      unfold coAkitaBalancedCoverage at *
+      unfold coOuterLabBalancedCoverage at *
       omega
 
 private theorem qsumInt_natAbs_le_sum : ∀ (n : Nat) (f : Fin n → Int),
@@ -233,23 +233,23 @@ theorem centeredModP61_of_natAbs_le_half (S : Int) (hS : S.natAbs ≤ halfP61) :
 
 /-- **Guardrail 1 Main Theorem (`no_mod_p61_wrap_of_bounded_shares`).**
 For any seat count `N ≤ 2^16 = 65_536` and any `N` 4-limb base-`2^11` witness shares
-(`∀ i, |share i| ≤ coAkita4LimbMax`, covering both `coAkitaBalancedCoverage` and `±1024` 4-limb
+(`∀ i, |share i| ≤ coOuterLab4LimbMax`, covering both `coOuterLabBalancedCoverage` and `±1024` 4-limb
 digits):
 1. The exact integer sum `∑_{i < N} share_i` satisfies `|∑_{i < N} share_i| < (p61 - 1) / 2`, and
 2. The centered `mod p61` representative of the modular share sum `∑_{i < N} (share_i mod p61)`
    is **identically equal** to the exact integer sum `∑_{i < N} share_i` (`0` wraparound!). -/
-theorem no_mod_p61_wrap_of_bounded_shares (N : Nat) (hN : N ≤ coAkitaMaxSeats)
-    (share : Fin N → Int) (hBound : ∀ i : Fin N, (share i).natAbs ≤ coAkita4LimbMax) :
+theorem no_mod_p61_wrap_of_bounded_shares (N : Nat) (hN : N ≤ coOuterLabMaxSeats)
+    (share : Fin N → Int) (hBound : ∀ i : Fin N, (share i).natAbs ≤ coOuterLab4LimbMax) :
     (qsumInt N share).natAbs < halfP61 ∧
       centeredModP61 (qsumInt N (fun i => (share i) % (p61 : Int))) = qsumInt N share := by
   have h1 : (qsumInt N share).natAbs ≤ qsum N (fun i => (share i).natAbs) :=
     qsumInt_natAbs_le_sum N share
-  have h2 : qsum N (fun i => (share i).natAbs) ≤ N * coAkita4LimbMax :=
+  have h2 : qsum N (fun i => (share i).natAbs) ≤ N * coOuterLab4LimbMax :=
     qsum_le_mul hBound
-  have h3 : N * coAkita4LimbMax ≤ coAkitaMaxSeats * coAkita4LimbMax :=
-    Nat.mul_le_mul_right coAkita4LimbMax hN
-  have hlt : coAkitaMaxSeats * coAkita4LimbMax < halfP61 := by
-    unfold coAkitaMaxSeats coAkita4LimbMax halfP61
+  have h3 : N * coOuterLab4LimbMax ≤ coOuterLabMaxSeats * coOuterLab4LimbMax :=
+    Nat.mul_le_mul_right coOuterLab4LimbMax hN
+  have hlt : coOuterLabMaxSeats * coOuterLab4LimbMax < halfP61 := by
+    unfold coOuterLabMaxSeats coOuterLab4LimbMax halfP61
     decide
   have habs_lt : (qsumInt N share).natAbs < halfP61 := by omega
   refine ⟨habs_lt, ?_⟩
@@ -549,17 +549,17 @@ theorem smudging_drowning_distinguisher_bound (B Δ : Nat) (v₀ v₁ : Int)
 `v₀, v₁ ∈ {-1, 0, 1}` (`|v₁ - v₀| ≤ 2`) and `B = 2^40`, distinguishing advantage is `≤ 2^-40`! -/
 theorem smudging_drowning_40bit_frac_bound (v₀ v₁ : Int)
     (hDiff : (v₁ - v₀).natAbs ≤ 2) (D : Int → Bool) :
-    (⟨natAbsDiff ((smudgeDist coAkitaSmudgeBound v₀).mass D)
-                 ((smudgeDist coAkitaSmudgeBound v₁).mass D),
-      2 * coAkitaSmudgeBound + 1, Nat.succ_pos (2 * coAkitaSmudgeBound)⟩ : Frac) ≤
+    (⟨natAbsDiff ((smudgeDist coOuterLabSmudgeBound v₀).mass D)
+                 ((smudgeDist coOuterLabSmudgeBound v₁).mass D),
+      2 * coOuterLabSmudgeBound + 1, Nat.succ_pos (2 * coOuterLabSmudgeBound)⟩ : Frac) ≤
       Frac.twoNeg 40 := by
-  have hΔ : 2 ≤ 2 * coAkitaSmudgeBound + 1 := by
-    unfold coAkitaSmudgeBound; omega
-  have hmass := smudging_drowning_distinguisher_bound coAkitaSmudgeBound 2 v₀ v₁ hDiff hΔ D
+  have hΔ : 2 ≤ 2 * coOuterLabSmudgeBound + 1 := by
+    unfold coOuterLabSmudgeBound; omega
+  have hmass := smudging_drowning_distinguisher_bound coOuterLabSmudgeBound 2 v₀ v₁ hDiff hΔ D
   rw [Frac.le_twoNeg_iff]
   dsimp
   have hmul := Nat.mul_le_mul_right (2 ^ 40) hmass
-  unfold coAkitaSmudgeBound at *
+  unfold coOuterLabSmudgeBound at *
   omega
 
 /-- Reference uniform distribution on `[-(A : Int), (A : Int))` (`2 * A` equiprobable integers). -/
@@ -901,7 +901,7 @@ leaks via BOTH the rejection rate (`2 * M` vs `2 * M - 1` accepted coins) AND th
   rfl
 
 /-- Boolean subset-sum signed integer range gate soundness (`BoundedLinearActivation` &
-`HadamardGatedPayload` in `co_akita71.rs`): if every bit `b_j` satisfies `b_j * (b_j - 1) = 0` over
+`HadamardGatedPayload` in `co_outerlab71.rs`): if every bit `b_j` satisfies `b_j * (b_j - 1) = 0` over
 `ℤ` and `w = ∑_{j < K} W_j * b_j - maxAbs` with `∑_{j < K} W_j = 2 * maxAbs`, then `|w| ≤ maxAbs`! -/
 private theorem qsumInt_subset_bounds : ∀ (K : Nat) (W : Fin K → Nat) (b : Fin K → Int),
     (∀ j : Fin K, b j = 0 ∨ b j = 1) →
@@ -993,7 +993,7 @@ def balancedDigit11 (cur : Int) : Int × Int :=
     let (d1, c1) := balancedDigit11 700
     let (d2, c2) := balancedDigit11 700
     let (dSum, cSum) := balancedDigit11 (700 + 700)
-    (d1 + d2, c1 + c2) ≠ (dSum, cSum) ∧ (d1 + d2).natAbs > coAkitaLimbInf := by
+    (d1 + d2, c1 + c2) ≠ (dSum, cSum) ∧ (d1 + d2).natAbs > coOuterLabLimbInf := by
   decide
 
 /-! ## 4. `ePrint 2025/1026` Pre-Opening Randomized Check `[lambda] * [R_batch] == 0` Soundness -/
@@ -1393,4 +1393,4 @@ theorem ext5_pre_open_randomized_check_unconditional
   ext5ToFin_finToExt5
   ext5_pre_open_randomized_check_unconditional
 
-end Dsig.Crypto.CoAkita71
+end Dsig.Crypto.CoOuterLab71

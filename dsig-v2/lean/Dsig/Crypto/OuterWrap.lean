@@ -35,7 +35,7 @@ stages between the inner protocol and the lattice opening.
 
 ## What is assumed and not proved here
 
-* **The outer extractor.** That an accepted `Akita` / `LaBRADOR` opening yields a bit table,
+* **The outer extractor.** That an accepted `OuterLab71` / `LaBRADOR` opening yields a bit table,
   fixed before the challenges, of which the linear form is true (knowledge soundness and
   binding of the lattice layer) is not proved in Lean. `wrap_end_to_end_sound` (§10) takes it as
   the explicit hypothesis `extractor`, with its error `eOpen` added to the bound, and states the
@@ -665,7 +665,7 @@ challenge triple (in the protocol, the table the commitment binds, fixed before 
 the commitment itself is not modelled), and a set `openBad` of at most `eOpen` challenge triples
 (the opening's own error), such that every accepted triple outside `openBad` passes the check
 `Check` (in the protocol, the `GF(2^320)` check) on the claimed parities and has the bridge's
-linear form true of `ext`. That is what knowledge soundness and binding of `Akita` / `LaBRADOR` would provide; it is
+linear form true of `ext`. That is what knowledge soundness and binding of `OuterLab71` / `LaBRADOR` would provide; it is
 not proved here. `truth ext` are the extracted table's values at the inner protocol's claimed
 points, and `inner` and `link` are the inner protocol's contracts, stated for the extracted
 table.
