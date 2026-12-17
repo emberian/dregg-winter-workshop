@@ -1,6 +1,6 @@
 name = "panzk"
 version = "0.1.0"
-defaultTargets = ["PanZk"]
+defaultTargets = ["PanZk", "SemPayment", "PanZkTools", "PanZkTests"]
 
 [[lean_lib]]
 name = "PanZk"
@@ -41,3 +41,38 @@ root = "PasskeyDfaEmit"
 [[require]]
 name = "dsig"
 path = "../../dsig-v2/lean"
+
+# The SemVM payment fixture (panzk-zkvm/tests/sem_payment): the book whose encoding is
+# payment.sembook (`lake exe payment-book-emit` writes it) and its checkpoint arithmetic.
+[[lean_lib]]
+name = "SemPayment"
+srcDir = "../crates/panzk-zkvm/tests/sem_payment"
+roots = ["PaymentBook", "PaymentCheckpoint"]
+
+[[lean_exe]]
+name = "payment-book-emit"
+srcDir = "../crates/panzk-zkvm/tests/sem_payment"
+root = "PaymentBook"
+
+# Emitters at the package root that no executable target named before.
+[[lean_lib]]
+name = "PanZkTools"
+roots = ["Pool5EvmPortsEmit", "ZkLeanSlabEmit", "ZkLeanUpgradeEmit"]
+
+[[lean_exe]]
+name = "pool5-evm-ports-emit"
+root = "Pool5EvmPortsEmit"
+
+[[lean_exe]]
+name = "zklean-slab-emit"
+root = "ZkLeanSlabEmit"
+
+[[lean_exe]]
+name = "zklean-upgrade-emit"
+root = "ZkLeanUpgradeEmit"
+
+# The ZkLean certificate checks in tests/ (the shell checks there run panzk-art).
+[[lean_lib]]
+name = "PanZkTests"
+srcDir = "tests"
+roots = ["SharedCert", "SpineBench", "SpineCut", "SpineReuse"]

@@ -29,3 +29,14 @@ root = "KatMain"
 [[lean_exe]]
 name = "dsigc"
 root = "Dsigc"
+
+# Fixture generators for dsig-certs' Horn and linear tests.
+[[lean_exe]]
+name = "horn-fixtures"
+srcDir = "scripts"
+root = "HornFixtures"
+
+[[lean_exe]]
+name = "linear-fixtures"
+srcDir = "scripts"
+root = "LinearFixtures"

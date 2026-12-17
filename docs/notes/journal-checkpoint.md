@@ -118,26 +118,5 @@ injectivity or joint hiding is assumed.
 
 ## Recheck
 
-With warm Lean dependencies, use a private output directory from
-`panzk/lean`. The main results pass `#assert_std_axioms`.
-
-```sh
-export DSIG_THREADS=2 LEAN_NUM_THREADS=2
-D=$(mktemp -d)
-mkdir -p "$D/PanZk/Zkvm"
-lake env sh -ec '
-T=../crates/panzk-zkvm/tests/sem_payment
-lean -j2 --root="$T" -o "$1/PaymentBook.olean" "$T/PaymentBook.lean"
-lean -j2 -o "$1/PanZk/Zkvm/JournalInduction.olean" PanZk/Zkvm/JournalInduction.lean
-for rel in PanZk PanZk/Zkvm; do
-  for file in "$PWD/.lake/build/lib/lean/$rel/"*; do
-    name=${file##*/}
-    case "$name" in JournalCheckpoint.*|JournalInduction.*) continue;; esac
-    test -e "$1/$rel/$name" || ln -s "$file" "$1/$rel/"
-  done
-done
-export LEAN_PATH="$1:$LEAN_PATH"
-lean -j2 -o "$1/PanZk/Zkvm/JournalCheckpoint.olean" PanZk/Zkvm/JournalCheckpoint.lean
-lean -j2 "$T/PaymentCheckpoint.lean"
-' sh "$D"
-```
+`lake build SemPayment` in `panzk/lean` builds the payment book and the checkpoint
+arithmetic as part of the panzk project. The main results pass `#assert_std_axioms`.

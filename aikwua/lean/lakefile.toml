@@ -1,6 +1,6 @@
 name = "aikwua"
 version = "0.1.0"
-defaultTargets = ["Aikwua", "aikwua-emit"]
+defaultTargets = ["Aikwua", "AikwuaAxioms", "aikwua-emit"]
 
 [[lean_lib]]
 name = "Aikwua"
@@ -15,3 +15,7 @@ root = "Emit"
 [[require]]
 name = "dsig"
 path = "../../dsig-v2/lean"
+
+[[lean_lib]]
+name = "AikwuaAxioms"
+roots = ["Axioms"]
