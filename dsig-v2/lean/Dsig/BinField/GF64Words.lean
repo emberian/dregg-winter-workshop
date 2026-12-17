@@ -422,6 +422,69 @@ theorem rmul_eq_gmul {a b : Nat} (ha : a < 2 ^ 64) (hb : b < 2 ^ 64) : rmul a b 
     (fun x y hx hy => gmul_xor_right hx hy)
     (fun j hj => basis_agree hi hj) b hb
 
+/-! ## The compiled product on machine words
+
+`rmul` is the specification the field is built on; evaluated as written it
+shifts natural numbers of up to 128 bits. `hmulU` is `hmul` on `UInt64`
+(`hmulU_toNat`), and `rmul_eq_fast` (a `@[csimp]` lemma) makes every
+compiled caller of `rmul` run `hmulU` on two words, through
+`rmul_eq_gmul`. -/
+
+def mulXU (r : UInt64) : UInt64 := (r <<< 1) ^^^ (if (r >>> 63) &&& 1 = 1 then 0x1b else 0)
+
+def hmulU (b : UInt64) : Nat → UInt64 → UInt64 → UInt64
+  | 0, _, r => r
+  | n + 1, a, r => hmulU b n a (mulXU r ^^^ (if (a >>> n.toUInt64) &&& 1 = 1 then b else 0))
+
+theorem bitU (x : UInt64) (n : Nat) (hn : n < 64) :
+    ((x >>> n.toUInt64) &&& 1 = 1) ↔ x.toNat.testBit n = true := by
+  rw [← UInt64.toNat_inj, UInt64.toNat_and, UInt64.toNat_shiftRight, UInt64.toNat_one,
+    Nat.toUInt64_eq, UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by omega : n < 2 ^ 64),
+    Nat.mod_eq_of_lt hn, Nat.and_one_is_mod]
+  rw [Nat.testBit, Nat.one_and_eq_mod_two]
+  constructor <;> intro h <;> simp_all
+
+theorem mulXU_toNat (r : UInt64) : (mulXU r).toNat = mulX r.toNat := by
+  unfold mulXU mulX shl64 mask64
+  rw [UInt64.toNat_xor, UInt64.toNat_shiftLeft, Nat.and_two_pow_sub_one_eq_mod]
+  have hb := bitU r 63 (by decide)
+  rw [show (63 : Nat).toUInt64 = 63 from rfl] at hb
+  congr 1
+  by_cases h : r.toNat.testBit 63 = true
+  · rw [ite_eq_left (hb.2 h), ite_eq_left h]
+    rfl
+  · rw [ite_eq_right (fun e => h (hb.1 e)), ite_eq_right h]
+    rfl
+
+theorem hmulU_toNat (b : UInt64) : ∀ (n : Nat) (a r : UInt64), n ≤ 64 →
+    (hmulU b n a r).toNat = hmul b.toNat n a.toNat r.toNat
+  | 0, _, _, _ => rfl
+  | n + 1, a, r, hn => by
+    rw [hmulU, hmul, hmulU_toNat b n a _ (by omega), UInt64.toNat_xor, mulXU_toNat]
+    congr 2
+    by_cases h : a.toNat.testBit n = true
+    · rw [ite_eq_left ((bitU a n (by omega)).2 h), ite_eq_left h]
+    · rw [ite_eq_right (fun e => h ((bitU a n (by omega)).1 e)), ite_eq_right h]
+      rfl
+
+/-- `rmul` through the word-level shift-and-add when both operands are words. -/
+def rmulFast (a b : Nat) : Nat :=
+  if a < 2 ^ 64 ∧ b < 2 ^ 64 then (hmulU b.toUInt64 64 a.toUInt64 0).toNat else reduce128 (clmul a b)
+
+theorem toNat_toUInt64 {a : Nat} (h : a < 2 ^ 64) : a.toUInt64.toNat = a := by
+  rw [Nat.toUInt64_eq, UInt64.toNat_ofNat', Nat.mod_eq_of_lt h]
+
+/-- **The compiled `rmul` runs on machine words.** -/
+@[csimp] theorem rmul_eq_fast : @rmul = @rmulFast := by
+  funext a b
+  unfold rmulFast
+  split
+  · rename_i h
+    rw [hmulU_toNat _ 64 _ _ (Nat.le_refl _), toNat_toUInt64 h.1, toNat_toUInt64 h.2,
+      rmul_eq_gmul h.1 h.2]
+    rfl
+  · rfl
+
 end GF64
 
 
