@@ -4,10 +4,9 @@
 use crate::bshout::BinExtShoutProof;
 use crate::fft_gkr::{Radix4FftGkrProof, Radix4FftLayerProof};
 use crate::gadgets::{
-    SumcheckHighDegLayout, emit_sumcheck_deg3_rows, fill_sumcheck_deg2, fill_sumcheck_deg3,
-    fill_sumcheck_deg4_monomial,
+    SumcheckHighDegLayout, fill_sumcheck_deg2, fill_sumcheck_deg3, fill_sumcheck_deg4_monomial,
 };
-use crate::lean_piece::{deg2_chain, deg4_chain};
+use crate::lean_piece::{deg2_chain, deg3_chain, deg4_chain};
 use crate::structured::{RowBinExtLin as L, RowBinExtRegion as Region, RowBinExtTerm as T};
 use crate::transcript_tape::{SqueezeDstSpan, TranscriptRecorder};
 use crate::unified::{UnifiedStepProof, UnifiedStepSpec};
@@ -468,7 +467,7 @@ fn record_core(
     s.r_outer = wr.rounds(OUTER, &proof.outer);
     s.outer_final = (OUTER + n) * 8;
     reg.push_lin(OUTER, 1, L::same(0));
-    emit_sumcheck_deg3_rows(&mut reg, OUTER, n);
+    deg3_chain(&mut reg, OUTER, n)?;
     let r = wr.values(&s.r_outer);
     fill_sumcheck_deg3(wr.words, OUTER, E::ZERO, &proof.outer, &r);
     s.word_finals = proof
@@ -514,7 +513,7 @@ fn record_core(
         s.bs_zp = wr.rounds(OH, &bs.oh_rounds);
         s.bs_oh_final = (OH + bs.oh_rounds.len()) * 8;
         reg.push_lin(OH, 1, L::same(0));
-        emit_sumcheck_deg3_rows(&mut reg, OH, bs.oh_rounds.len());
+        deg3_chain(&mut reg, OH, bs.oh_rounds.len())?;
         let r = wr.values(&s.bs_zp);
         fill_sumcheck_deg3(wr.words, OH, E::ZERO, &bs.oh_rounds, &r);
         s.bs_oh_finals = wr.message(&bs.oh_finals);

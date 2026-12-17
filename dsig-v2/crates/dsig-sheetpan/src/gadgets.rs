@@ -314,44 +314,6 @@ pub fn fill_sumcheck_deg3_monomial_boundary(seg_words: &mut [u64], lane: usize, 
     }
 }
 
-/// Emit 4 `RowBinExtRow`s enforcing `count` chained degree-3 Lagrange rounds (`[p0, p2, p3]`).
-pub fn emit_sumcheck_deg3_rows(reg: &mut RowBinExtRegion, start: usize, count: usize) {
-    if count == 0 {
-        return;
-    }
-    let node_x = BinExt::domain_node(2);
-    let x2_plus_x = node_x.square() ^ node_x;
-
-    reg.push_mul(start, count, RowBinExtLin::same(0), RowBinExtLin::same(4), RowBinExtLin::same(5));
-    reg.push_mul(
-        start,
-        count,
-        RowBinExtLin::same(2).with_term(RowBinExtTerm::same(3)),
-        RowBinExtLin::same(4).with_const(node_x),
-        RowBinExtLin::same(6),
-    );
-    reg.push_mul(
-        start,
-        count,
-        RowBinExtLin::same(4).with_term(RowBinExtTerm::same_frob(4, 1)),
-        RowBinExtLin::same(2)
-            .with_term(RowBinExtTerm::same(1))
-            .with_term(RowBinExtTerm::same(5))
-            .with_term(RowBinExtTerm::same(6)),
-        RowBinExtLin::same(7),
-    );
-    reg.push_mul(
-        start,
-        count,
-        RowBinExtLin::zero()
-            .with_term(RowBinExtTerm::shifted(0, 0, 1))
-            .with_term(RowBinExtTerm::same(1))
-            .with_term(RowBinExtTerm::same(5)),
-        RowBinExtLin::constant(x2_plus_x),
-        RowBinExtLin::same(7),
-    );
-}
-
 /// Fill `count` chained degree-3 `[p0, p2, p3]` rounds starting at `start`, returning `f_final`.
 pub fn fill_sumcheck_deg3(
     seg_words: &mut [u64],
@@ -2069,7 +2031,7 @@ mod tests {
             let mut reg = RowBinExtRegion::new(seg, 10, 3);
             crate::lean_piece::deg2_chain(&mut reg, 0, 5).unwrap();
             emit_sumcheck_gruen_rows(&mut reg, 10, 4);
-            emit_sumcheck_deg3_rows(&mut reg, 20, 4);
+            crate::lean_piece::deg3_chain(&mut reg, 20, 4).unwrap();
             let hd8 = SumcheckHighDegLayout { base_lane: 32, count: 13, deg: 8 };
             let hd9 = SumcheckHighDegLayout { base_lane: 224, count: 17, deg: 9 };
             let hd10 = SumcheckHighDegLayout { base_lane: 384, count: 12, deg: 10 };
@@ -2162,7 +2124,7 @@ mod tests {
             // 2 gruen chains (len 2 + boundary + len 2 -> 5 active lanes at 20..25)
             emit_sumcheck_gruen_rows(&mut reg, 20, 5);
             // 2 deg-3 chains (len 2 + boundary + len 2 -> 5 active lanes at 30..35)
-            emit_sumcheck_deg3_rows(&mut reg, 30, 5);
+            crate::lean_piece::deg3_chain(&mut reg, 30, 5).unwrap();
             // 2 deg-4 monomial chains (len 2 + boundary + len 2 -> 5 active lanes at 40..45, t3 at 50..55)
             crate::lean_piece::deg4_chain(&mut reg, 40, 5, 50).unwrap();
             // 2 deg-3 monomial chains (len 2 + boundary + len 2 -> 5 active lanes at 60..65)

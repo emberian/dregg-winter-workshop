@@ -10,8 +10,7 @@
 //! acceptance flag or separate inter-segment copy is needed here.
 
 use crate::gadgets::{
-    emit_sumcheck_deg2_lagrange_rows, emit_sumcheck_deg3_rows, fill_sumcheck_deg2_lagrange,
-    fill_sumcheck_deg3,
+    emit_sumcheck_deg2_lagrange_rows, fill_sumcheck_deg2_lagrange, fill_sumcheck_deg3,
 };
 use crate::structured::{RowBinExtLin as L, RowBinExtRegion as Region, RowBinExtTerm as T};
 use crate::transcript_tape::{SqueezeDstSpan, TranscriptRecorder};
@@ -204,7 +203,8 @@ impl Lookup {
         let (k, _, _, q, oh) = self.form.shape();
         let mut chains = Region::new(self.seg, 8, 3);
         emit_sumcheck_deg2_lagrange_rows(&mut chains, ADDRESS, k);
-        emit_sumcheck_deg3_rows(&mut chains, HOT, oh);
+        crate::lean_piece::deg3_chain(&mut chains, HOT, oh)
+            .expect("Dsig.Sheetpan.Chain.deg3 at the one-hot chain of a registered lookup");
         emit_sumcheck_deg2_lagrange_rows(&mut chains, LINEAR, q);
         let mut other = Region::new(self.seg, 5, 6);
         other.tail_lane_end = 0; // The chain region checks all slot tails.

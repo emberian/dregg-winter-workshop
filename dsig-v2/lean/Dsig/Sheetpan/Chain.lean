@@ -30,7 +30,22 @@ Parameter words: `0` the region's lane variables, `1` start, `2` count,
     t = r c2
     next = r (claim + c2 + t) + c0
 
-Parameter words: `0` lane variables, `1` start, `2` count. `Dsig.Sheetpan.ChainSound.deg4_chain` states
+Parameter words: `0` lane variables, `1` start, `2` count.
+
+`deg3`: the degree-three rounds `[p0, p2, p3]` of `dsig_field::sumcheck`
+(`reduce_round` at degree 3: the values of the round polynomial at the
+nodes `0`, `node 2`, `node 3`, with `p(1) = claim + p0`). `BinExt`'s nodes
+are `0, 1, x, x + 1` with `x = from_gf64(2)`. Lane `start + k` holds
+`0: claim, 1: p0, 2: p2, 3: p3, 4: r, 5: a, 6: b, 7: c`:
+
+    a = claim r
+    b = (p2 + p3) (r + x)
+    c = (r + r^2) (p2 + p0 + a + b)
+    (next + p0 + a) (x^2 + x) = c
+
+Parameter words: `0` lane variables, `1` start, `2` count.
+
+`Dsig.Sheetpan.ChainSound.deg4_chain`, `deg2_chain` and `deg3_chain` state
 what a satisfying table holds.
 -/
 
@@ -76,5 +91,34 @@ def deg2Region : TRegion :=
   { seg := 0, laneVars := P 0, slotVars := 3, rows := .when (P 2) (ofList deg2Rows) }
 
 def deg2 : Tmpl := .one (.region deg2Region)
+
+/-- A form from terms and a constant, in canonical order. -/
+def Lc (ts : List TTerm) (c : Limbs) : TLin := { terms := ts, const := c, sort := true }
+
+/-- `Field::domain_node(2)` of `BinExt`: `from_gf64(2)`. -/
+def nodeX : Limbs := gfL Dsig.BinField.GF2_64.X
+
+/-- `x^2 + x` for `x = domain_node(2)`, computed in `GF(2^64)`. -/
+def nodeK : Limbs :=
+  gfL (Dsig.Piop.CommRingOps.add (Dsig.Piop.CommRingOps.mul Dsig.BinField.GF2_64.X Dsig.BinField.GF2_64.X)
+    Dsig.BinField.GF2_64.X)
+
+#guard nodeX.c0 = 2 && nodeK.c0 = 6
+
+/-- Slot 4 after one squaring: `r^2`. -/
+def rSq : TTerm := { slot := .lit 4, frob := .lit 1 }
+
+/-- The four rows of `count` degree-three rounds from `start`. -/
+def deg3Rows : List TRow :=
+  [row [s 0] [s 4] [s 5],
+   { start := P 1, count := P 2, a := L [s 2, s 3], b := Lc [s 4] nodeX, c := L [s 6] },
+   row [s 4, rSq] [s 1, s 2, s 5, s 6] [s 7],
+   { start := P 1, count := P 2, a := L [s 1, s 5, next], b := Lc [] nodeK, c := L [s 7] }]
+
+/-- The rows, none when `count` is zero. -/
+def deg3Region : TRegion :=
+  { seg := 0, laneVars := P 0, slotVars := 3, rows := .when (P 2) (ofList deg3Rows) }
+
+def deg3 : Tmpl := .one (.region deg3Region)
 
 end Dsig.Sheetpan.Chain

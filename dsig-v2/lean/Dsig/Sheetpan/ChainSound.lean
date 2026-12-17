@@ -17,6 +17,12 @@ to another region with eight slots to a lane (`Piece::extend`).
 `deg2_chain`: the same for `Chain.deg2`, whose rounds are
 `structured::verify_quad_inner`'s (`Sumcheck.quadRounds`), the challenge of
 lane `l` in its slot 3.
+
+`deg3_chain`: the same for `Chain.deg3`, whose rounds are
+`dsig_field::sumcheck::reduce_round` at degree three (`Sumcheck.rounds`,
+with `poly::interpolate_at` and its batch inversion), the challenge of lane
+`l` in its slot 4. It holds for any nodes `0, 1, x, x + 1` with `x` the
+reading of `Chain.nodeX` and any `inv` that inverts `(x^2 + x)^4`.
 -/
 
 namespace Dsig.Sheetpan.ChainSound
@@ -65,6 +71,9 @@ theorem deg4_rows (ps : List Nat)
 
 theorem solve (hd : d.Lawful) {a b c : F} (h : a + (b + c) = 0) : c = a + b := by
   have := hd.char2 (a + b); grind
+
+theorem eq_of_add (hd : d.Lawful) {m n : F} (h : m + n = 0) : n = m := by
+  have := hd.char2 m; grind
 
 theorem term_s (hd : d.Lawful) (ps : List Nat) (l i : Nat) :
     Term.eval d 3 w l ((s i).inst ps []) = C d w l i := by
@@ -219,5 +228,167 @@ theorem deg2_chain (hd : d.Lawful) (ps : List Nat) (h : ∀ r ∈ deg2Rows, (r.i
     have e : ps.getD 1 0 + j + (n + 1) = ps.getD 1 0 + (j + 1) + n := by omega
     rw [e, this]
     simp only [quadMsgs, Nat.succ_eq_add_one, Nat.add_assoc, Nat.add_comm 1]
+
+/-! ## Degree three -/
+
+variable (d w) in
+/-- The messages `[p0, p2, p3]` of `n` lanes from `start`. -/
+def cubicMsgs (start n : Nat) : List (List F) :=
+  (List.range n).map fun k => [C d w (start + k) 1, C d w (start + k) 2, C d w (start + k) 3]
+
+variable (d w) in
+/-- The challenge of lane `l` of a degree-three chain. -/
+def cubicCh (l : Nat) : F := C d w l 4
+
+theorem deg3_rows (ps : List Nat)
+    (h : ∀ r ∈ (deg3Region.inst ps []).rows, r.Holds d 3 w) : ∀ r ∈ deg3Rows, (r.inst ps []).Holds d 3 w := by
+  intro r hm
+  by_cases h0 : ps.getD 2 0 = 0
+  · intro l h1 h2
+    simp only [List.getD_eq_getElem?_getD] at h0
+    simp only [deg3Rows, List.mem_cons, List.mem_nil_iff, or_false] at hm
+    rcases hm with rfl | rfl | rfl | rfl <;> simp [row, TRow.inst, Ex.eval, P, h0] at h1 h2 <;> omega
+  · simp only [deg3Region, TRegion.inst, Many.eval, Ex.eval, P] at h
+    simp only [h0, ↓reduceIte, GatesSound.ofList_eval] at h
+    exact h _ (List.mem_map.2 ⟨r, hm, rfl⟩)
+
+theorem term_rSq (hd : d.Lawful) (ps : List Nat) (l : Nat) :
+    Term.eval d 3 w l (rSq.inst ps []) = C d w l 4 * C d w l 4 := by
+  simp [rSq, TTerm.inst, TLane.inst, Term.eval, LaneRef.resolve, hd.frob, C, Ex.eval]; grind
+
+theorem lin_Lc (hd : d.Lawful) (ps : List Nat) (l : Nat) (ts : List TTerm) (c : Limbs) :
+    ((Lc ts c).inst ps []).eval d 3 w l =
+      ts.foldr (fun t acc => Term.eval d 3 w l (t.inst ps []) + acc) (Limbs.eval d c) := by
+  simp only [Lc, TLin.inst, ite_true, Lin.eval_canon d hd]
+  simp only [Lin.eval, List.foldr_map]
+
+/-- One degree-three round, as the rows state it: with `x` and `K` the
+    readings of `Chain.nodeX` and `Chain.nodeK`,
+    `(next + p0 + claim r) K = (r + r^2) (p0 + p2 + claim r + (p2 + p3) (r + x))`. -/
+theorem deg3_step (hd : d.Lawful) (ps : List Nat) (h : ∀ r ∈ deg3Rows, (r.inst ps []).Holds d 3 w)
+    (k : Nat) (hk : k < ps.getD 2 0) :
+    (C d w (ps.getD 1 0 + k + 1) 0 + C d w (ps.getD 1 0 + k) 1 +
+        C d w (ps.getD 1 0 + k) 0 * C d w (ps.getD 1 0 + k) 4) * Limbs.eval d nodeK =
+      (C d w (ps.getD 1 0 + k) 4 + C d w (ps.getD 1 0 + k) 4 * C d w (ps.getD 1 0 + k) 4) *
+        (C d w (ps.getD 1 0 + k) 1 + C d w (ps.getD 1 0 + k) 2 +
+          C d w (ps.getD 1 0 + k) 0 * C d w (ps.getD 1 0 + k) 4 +
+          (C d w (ps.getD 1 0 + k) 2 + C d w (ps.getD 1 0 + k) 3) *
+            (C d w (ps.getD 1 0 + k) 4 + Limbs.eval d nodeX)) := by
+  have on : ∀ r ∈ deg3Rows,
+      (r.a.inst ps []).eval d 3 w (ps.getD 1 0 + k) * (r.b.inst ps []).eval d 3 w (ps.getD 1 0 + k) +
+        (r.c.inst ps []).eval d 3 w (ps.getD 1 0 + k) = 0 := fun r hm => by
+    have hr := h r hm (ps.getD 1 0 + k)
+    simp only [deg3Rows, List.mem_cons, List.mem_nil_iff, or_false] at hm
+    simp only [List.getD_eq_getElem?_getD] at hk
+    rcases hm with rfl | rfl | rfl | rfl <;>
+      exact hr (by simp [row, TRow.inst, Ex.eval, P]) (by simp [row, TRow.inst, Ex.eval, P]; omega)
+  have e1 := on (row [s 0] [s 4] [s 5]) (by simp [deg3Rows])
+  have e2 := on { start := P 1, count := P 2, a := L [s 2, s 3], b := Lc [s 4] nodeX, c := L [s 6] }
+    (by simp [deg3Rows])
+  have e3 := on (row [s 4, rSq] [s 1, s 2, s 5, s 6] [s 7]) (by simp [deg3Rows])
+  have e4 := on { start := P 1, count := P 2, a := L [s 1, s 5, next], b := Lc [] nodeK, c := L [s 7] }
+    (by simp [deg3Rows])
+  simp only [row, lin_L hd, lin_Lc hd, List.foldr_cons, List.foldr_nil, term_s hd, term_rSq hd,
+    term_next hd] at e1 e2 e3 e4
+  generalize C d w (ps.getD 1 0 + k) 0 = cl at e1 ⊢
+  generalize C d w (ps.getD 1 0 + k) 1 = p0 at e3 e4 ⊢
+  generalize C d w (ps.getD 1 0 + k) 2 = p2 at e2 e3 ⊢
+  generalize C d w (ps.getD 1 0 + k) 3 = p3 at e2 ⊢
+  generalize C d w (ps.getD 1 0 + k) 4 = r at e1 e2 e3 ⊢
+  generalize C d w (ps.getD 1 0 + k) 5 = a at e1 e3 e4
+  generalize C d w (ps.getD 1 0 + k) 6 = b at e2 e3
+  generalize C d w (ps.getD 1 0 + k) 7 = c at e3 e4
+  generalize C d w (ps.getD 1 0 + k + 1) 0 = nx at e4 ⊢
+  generalize Limbs.eval d nodeX = x at e2 ⊢
+  generalize Limbs.eval d nodeK = K at e4 ⊢
+  have h1 : a = cl * r := by have := eq_of_add hd e1; clear e1 e2 e3 e4; grind
+  have h2 : b = (p2 + p3) * (r + x) := by have := eq_of_add hd e2; clear e1 e2 e3 e4 h1; grind
+  have h3 : c = (r + r * r) * (p0 + p2 + a + b) := by have := eq_of_add hd e3; clear e1 e2 e3 e4 h1 h2; grind
+  have h4 : c = (nx + p0 + a) * K := by have := eq_of_add hd e4; clear e1 e2 e3 e4 h1 h2 h3; grind
+  clear e1 e2 e3 e4
+  rw [← h1, ← h2, ← h4, h3]
+
+omit d w in
+/-- `reduce_round` at degree three over the nodes `0, 1, x, x + 1` in
+    characteristic two: the value the rows of `Chain.deg3` pin. -/
+theorem reduce3 (c2 : ∀ a : F, a + a = 0) (node : Nat → F) (inv : F → F) (x K : F)
+    (h0 : node 0 = 0) (h1 : node 1 = 1) (h2 : node 2 = x) (h3 : node 3 = x + 1) (hK : K = x * x + x)
+    (hinv : inv (K * K * K * K) * (K * K * K * K) = 1) (cl p0 p2 p3 r nx : F)
+    (hs : (nx + p0 + cl * r) * K = (r + r * r) * (p0 + p2 + cl * r + (p2 + p3) * (r + x))) :
+    Spine.Sumcheck.reduceRound node inv cl [p0, p2, p3] 3 r = some nx := by
+  simp [Spine.Sumcheck.reduceRound, Spine.Sumcheck.decodeRoundEvals, Spine.Sumcheck.interpolateAt,
+    Spine.Sumcheck.prodExcept, show List.range 4 = [0, 1, 2, 3] from rfl, List.filter, h0, h1, h2, h3]
+  have two : (2 : F) = 0 := by have := c2 1; grind
+  obtain ⟨u, hu⟩ : ∃ u, u = inv (K * K * K * K) := ⟨_, rfl⟩
+  have key : ∀ D : F, D = K * K * K * K → inv D = u := by intro D h; rw [h, hu]
+  rw [key]
+  · rw [← hu] at hinv
+    have hn : nx * K = (p0 + cl * r) * K + (r + r * r) * (p0 + p2 + cl * r + (p2 + p3) * (r + x)) := by
+      have := c2 ((p0 + cl * r) * K); grind
+    have e1 : nx = u * (K * K * K) * (nx * K) := by grind
+    rw [e1, hn]
+    clear e1 hn hs hinv key hu h0 h1 h2 h3
+    subst hK
+    grind
+  · subst hK; clear hs hinv key hu
+    grind
+
+/-- **The degree-three chain.** Wherever the rows of `Chain.deg3` at `ps`
+    hold over eight slots to a lane, `dsig_field::sumcheck`'s degree-three
+    rounds (`Sumcheck.rounds`: `reduce_round` with `interpolate_at`) accept
+    the lanes' `[p0, p2, p3]` messages from the claim at lane `start`, each
+    at the challenge in its slot 4, and reduce it to the claim at lane
+    `start + count`. `hd` is discharged per reading; `h0`-`h3` say the nodes
+    are `0, 1, x, x + 1` for `x` the reading of `Chain.nodeX`
+    (`Field::domain_node` of `BinExt`), `hK` that `Chain.nodeK` reads as
+    `x^2 + x`, and `hinv` that `inv` inverts its fourth power (`Field::inverse`
+    on a nonzero element); `CyclePieces.cubic_chain` discharges all four
+    over `BinExt320`. -/
+theorem deg3_chain (hd : d.Lawful) (ps : List Nat) (h : ∀ r ∈ deg3Rows, (r.inst ps []).Holds d 3 w)
+    (node : Nat → F) (inv : F → F) (h0 : node 0 = 0) (h1 : node 1 = 1) (h2 : node 2 = Limbs.eval d nodeX)
+    (h3 : node 3 = Limbs.eval d nodeX + 1)
+    (hK : Limbs.eval d nodeK = Limbs.eval d nodeX * Limbs.eval d nodeX + Limbs.eval d nodeX)
+    (hinv : inv (Limbs.eval d nodeK * Limbs.eval d nodeK * Limbs.eval d nodeK * Limbs.eval d nodeK) *
+      (Limbs.eval d nodeK * Limbs.eval d nodeK * Limbs.eval d nodeK * Limbs.eval d nodeK) = 1) :
+    Spine.Sumcheck.rounds node inv 3 (cubicCh d w) (ps.getD 1 0) (C d w (ps.getD 1 0) 0)
+        (cubicMsgs d w (ps.getD 1 0) (ps.getD 2 0)) =
+      some (C d w (ps.getD 1 0 + ps.getD 2 0) 0) := by
+  suffices ∀ n j, j + n = ps.getD 2 0 →
+      Spine.Sumcheck.rounds node inv 3 (cubicCh d w) (ps.getD 1 0 + j) (C d w (ps.getD 1 0 + j) 0)
+          (cubicMsgs d w (ps.getD 1 0 + j) n) =
+        some (C d w (ps.getD 1 0 + j + n) 0) by
+    simpa using this (ps.getD 2 0) 0 (by omega)
+  intro n
+  induction n with
+  | zero => intro j _; simp [cubicMsgs, Spine.Sumcheck.rounds]
+  | succ n ih =>
+    intro j hj
+    have step := deg3_step hd ps h j (by omega)
+    have red := reduce3 hd.char2 node inv _ _ h0 h1 h2 h3 hK hinv _ _ _ _ _ _ step
+    have := ih (j + 1) (by omega)
+    simp only [cubicMsgs, List.range_succ_eq_map, List.map_cons, List.map_map, Spine.Sumcheck.rounds,
+      Nat.add_zero, Function.comp_def]
+    rw [show cubicCh d w (ps.getD 1 0 + j) = C d w (ps.getD 1 0 + j) 4 from rfl, red]
+    have e : ps.getD 1 0 + j + (n + 1) = ps.getD 1 0 + (j + 1) + n := by omega
+    rw [e, ← this]
+    simp only [cubicMsgs, Nat.succ_eq_add_one, Nat.add_assoc, Nat.add_comm 1, Option.bind_eq_bind,
+      Option.bind_some]
+
+omit d w in
+/-- The rounds read only the challenges at their own positions. -/
+theorem rounds_congr (node : Nat → F) (inv : F → F) (deg : Nat) (ch ch' : Nat → F) :
+    ∀ (msgs : List (List F)) (pos pos' : Nat) (claim : F),
+      (∀ i, i < msgs.length → ch (pos + i) = ch' (pos' + i)) →
+      Spine.Sumcheck.rounds node inv deg ch pos claim msgs = Spine.Sumcheck.rounds node inv deg ch' pos' claim msgs
+  | [], _, _, _, _ => rfl
+  | m :: rest, pos, pos', claim, h => by
+    simp only [Spine.Sumcheck.rounds]
+    rw [show ch pos = ch' pos' from by simpa using h 0 (by simp)]
+    cases Spine.Sumcheck.reduceRound node inv claim m deg (ch' pos') with
+    | none => rfl
+    | some nx =>
+      simp only [Option.bind_eq_bind, Option.bind_some]
+      exact rounds_congr node inv deg ch ch' rest (pos + 1) (pos' + 1) nx fun i hi => by
+        simpa [Nat.add_assoc, Nat.add_comm 1] using h (i + 1) (by simp; omega)
 
 end Dsig.Sheetpan.ChainSound
