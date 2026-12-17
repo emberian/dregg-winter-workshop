@@ -31,8 +31,18 @@ read from that table. This crate regenerates the round, copy and statement gates
 with the Lean gates through the digest in
 [P3S03Forms.keccak](../../lean/Dreggference/Evm/P3S03Forms.keccak).
 
+[P3S03Program.lean](../../lean/Dreggference/Evm/P3S03Program.lean) reads every gate bit
+as three linear forms in the bits of the table and the 71 gate masks from words 65024
+onward, as the prover does. `laws` proves both of `NativePaymentSound.Laws` for that program
+at every table, and `sound_joinsplit` gives the interactive bound for it: unless the
+committed table carries a valid JoinSplit for the statement, at most 137 |S|^68 of the
+|S|^69 challenge tuples pass with an authenticated opening, plus those where the opening is
+false. Still assumed there: the copy count fits its gate range (evaluated on every build,
+not proved), the committed table is a table of bits, the opening error, and that the Rust
+and EVM wiring evaluators compute the multilinear extension of the program's weights.
+
 The [ExitP graph](../../lean/Dreggference/Evm/ExitP.json) is a pinned file with no Lean
-source yet. The build checks its digest and encodes it in Rust. The program key is asserted
+source yet, and the Python that produced it was retired in fc2a0e94c. The build checks its digest and encodes it in Rust. The program key is asserted
 against the local S03 vault plan. No Python, external compiler driver, generated witness,
 local Plonky3 checkout, browser, or Anvil is needed by Cargo.
 
