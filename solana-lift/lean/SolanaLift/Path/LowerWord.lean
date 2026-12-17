@@ -248,14 +248,19 @@ theorem sub64_sound (w : Nat → BitVec 64) (a b : SlabLin) :
 
 /-! ## Multiplication -/
 
-/-- The low and high words of the 128-bit product: one multiplication row. -/
+/-- The low and high words of the 128-bit product: one multiplication row on four bare words (an
+operand that is not one word is committed first, `asWordW`), as a lane's multiplier proves it and
+as `Dsig.Compiler.SlabCall.Def.mul` defines its result words. -/
 def mulL (a b : SlabLin) : SlabM (SlabLin × SlabLin) := do
+  let i ← asWordW a
+  let j ← asWordW b
   let lo ← allocPrivWord
   let hi ← allocPrivWord
-  emitMulRow ⟨a, b, lo.lin, hi.lin⟩
+  emitMulRow ⟨SlabLin.word i, SlabLin.word j, lo.lin, hi.lin⟩
   return (lo.lin, hi.lin)
 
 theorem mulL_noPub (a b : SlabLin) : NoPub (mulL a b) :=
+  NoPub.bind (noPub_asWordW _) fun _ => NoPub.bind (noPub_asWordW _) fun _ =>
   NoPub.bind noPub_alloc fun _ => NoPub.bind noPub_alloc fun _ =>
     NoPub.bind (noPub_emitMulRow _) fun _ => NoPub.pure _
 
@@ -263,11 +268,13 @@ theorem mulL_sound (w : Nat → BitVec 64) (a b : SlabLin) :
     SlabSound w (mulL a b) (fun r => r.1.eval w = a.eval w * b.eval w ∧
       (r.2.eval w).toNat = (a.eval w).toNat * (b.eval w).toNat / 2 ^ 64) := by
   unfold mulL
+  apply (asWordW_sound w a).step; intro i hi'
+  apply (asWordW_sound w b).step; intro j hj
   apply (allocPrivWord_sound w).step; intro lo _
   apply (allocPrivWord_sound w).step; intro hi _
   apply (emitMulRow_sound w _).step; intro _ h
   apply SlabSound.pure
-  simp only [SlabMul64Row.Sat, WWord.eval_lin] at h ⊢
+  simp only [SlabMul64Row.Sat, WWord.eval_lin, eval_word, hi', hj] at h ⊢
   have hl := (lo.val w).isLt
   refine ⟨BitVec.eq_of_toNat_eq ?_, ?_⟩
   · rw [BitVec.toNat_mul, h]

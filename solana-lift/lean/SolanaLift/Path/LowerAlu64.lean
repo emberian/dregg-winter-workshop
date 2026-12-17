@@ -1,4 +1,5 @@
 import SolanaLift.Path.LowerBytes
+import Dsig.Compiler.SlabDiv
 
 /-!
 # 64-bit ALU operations as word circuits
@@ -12,7 +13,7 @@ the result for every witness satisfying the emitted rows, when `alu64Lowered op 
 | `add`, `sub`, `neg` | 1 carry word, 1 AND row            |
 | `mul`         | 2 words, 1 multiplication row            |
 | `uhmul`       | the same, the high word (+1 AND row for an immediate) |
-| `div`, `mod`  | `divModW` on one limb (advice quotient and remainder, `q d + r = n`, `r < d`, a zero divisor gives `0` as `getD 0` does) |
+| `div`, `mod`  | `Dsig.Compiler.SlabDiv.divW` (8 words, 9 AND rows, 1 multiplication row; advice quotient and remainder, `q d + r = n`, `r < d`, a zero divisor gives `0` as `getD 0` does) |
 | `and`, `or`   | 1 word, 1 AND row                        |
 | `xor`, `mov`  | nothing                                  |
 | `lsh`, `rsh` by a constant | nothing on a bare-word form, else 1 word and 1 row |
@@ -39,38 +40,31 @@ theorem constOf_eval {ρ : Env} {e : E} {c : UInt64} (h : constOf e = some c) : 
 
 /-! ## One-limb division -/
 
-theorem single_of_length {l : List SlabLin} (h : l.length = 1) : l = [l.headD SlabLin.zero] := by
-  match l, h with
-  | [x], _ => rfl
-
-theorem linsVal_single (w : Nat → BitVec 64) (l : SlabLin) : linsVal w [l] = (l.eval w).toNat := by
-  simp [linsVal]
-
-/-- Quotient and remainder of one word by one word. -/
+/-- Quotient and remainder of one word by one word: `Dsig.Compiler.SlabDiv.divW` on the operands
+as words (an operand that is not one word is committed first, `asWordW`), its quotient and
+remainder advice that `Dsig.Compiler.SlabCall.Def.div` defines. -/
 def divMod1 (x d : SlabLin) : SlabM (SlabLin × SlabLin) := do
-  let r ← divModW [x] [d]
-  return (r.1.headD SlabLin.zero, r.2.headD SlabLin.zero)
+  let n ← asWordW x
+  let m ← asWordW d
+  let r ← Dsig.Compiler.SlabDiv.divW n m
+  return (SlabLin.word r.1, SlabLin.word r.2)
+
+theorem divW_noPub (n d : Nat) : NoPub (Dsig.Compiler.SlabDiv.divW n d) := fun _ => rfl
 
 theorem divMod1_noPub (x d : SlabLin) : NoPub (divMod1 x d) :=
-  NoPub.bind (fun s => divModW_pubIoRev _ _ s) fun _ => NoPub.pure _
+  NoPub.bind (noPub_asWordW _) fun _ => NoPub.bind (noPub_asWordW _) fun _ =>
+    NoPub.bind (divW_noPub _ _) fun _ => NoPub.pure _
 
 theorem divMod1_sound (w : Nat → BitVec 64) (x d : SlabLin) :
     SlabSound w (divMod1 x d) (fun r => r.1.eval w = x.eval w / d.eval w ∧
       r.2.eval w = if d.eval w = 0#64 then 0#64 else x.eval w % d.eval w) := by
   unfold divMod1
-  apply (divModW_sound w [x] [d]).step; intro r ⟨h1, h2, hq, hr⟩
+  apply (asWordW_sound w x).step; intro n hn
+  apply (asWordW_sound w d).step; intro m hm
+  apply (Dsig.Compiler.SlabDiv.divW_sound w n m).step; intro r ⟨hq, hr⟩
   apply SlabSound.pure
-  rw [single_of_length h1, linsVal_single, linsVal_single, linsVal_single] at hq
-  rw [single_of_length h2, linsVal_single, linsVal_single, linsVal_single] at hr
-  refine ⟨BitVec.eq_of_toNat_eq (by rw [hq, BitVec.toNat_udiv]), ?_⟩
-  by_cases hd : d.eval w = 0#64
-  · rw [if_pos hd]
-    apply BitVec.eq_of_toNat_eq
-    rw [hr, if_pos (show (d.eval w).toNat = 0 by rw [hd]; rfl)]; rfl
-  · rw [if_neg hd]
-    apply BitVec.eq_of_toNat_eq
-    rw [hr, if_neg (show ¬ (d.eval w).toNat = 0 from fun h => hd (BitVec.eq_of_toNat_eq h)),
-      BitVec.toNat_umod]
+  rw [eval_word, eval_word, hq, hr, hn, hm]
+  exact ⟨rfl, rfl⟩
 
 /-! ## Value lemmas -/
 
