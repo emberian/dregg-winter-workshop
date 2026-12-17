@@ -2,7 +2,7 @@
 import Dreggference.Evm.CompileSound
 import Dsig.Tactics.StdAxioms
 
--- The caller supplies the derived opening claim and the final 168-byte request.
+-- The caller supplies the derived opening claim and the final 168-byte Exit2 or 352-byte ExitP request.
 namespace Dreggference.Evm.P3ExitPCS
 set_option autoImplicit false
 open Dreggference.Evm EvmDsl
@@ -41,7 +41,6 @@ private def polyBytes := 32 * 24
 private def finalAt := polyAt + polyBytes
 private def adviceAt := finalAt + 5 * 48
 private def adviceBytes := 3624
-private def requestBytes := 168
 
 private def n0 := 27
 private def n1 := 22
@@ -59,7 +58,7 @@ private def constraintsPrefix := drawsBytes + 48 + 3 * 24 + (4 + 3 + 3 + 5) * 48
 
 -- The value enters the ring-switch check. WHIR's transcript receives the
 -- same point and tensor, without that extra field element.
-private def transcript (addr : Nat) := seqList [
+private def transcript (addr requestBytes : Nat) := seqList [
   read work 0 valueAt, read (work + valueAt) tensorAt (adviceAt - tensorAt),
   calldataCopy (c (work + adviceAt - 24)) (eSub eCalldataSize (c requestBytes)) (c requestBytes),
   invoke addr (c (adviceAt - 24 + requestBytes)) coins (drawsBytes + indicesBytes)]
@@ -83,7 +82,7 @@ private def readTree (dst root rowSrc rowSize firstQuery count : Nat) := seqList
   move (dst + rootBytes + rowSize + 64 * count)
     (coins + drawsBytes + 4 * firstQuery) (4 * count)]
 
-private def authenticate (addr : Nat) :=
+private def authenticate (addr requestBytes : Nat) :=
   let t0 := treeBytes row0 n0
   let t1 := treeBytes row1 n1
   let frameSize := t0 + t1 + treeBytes row2 n2
@@ -118,10 +117,11 @@ private def decide (addr : Nat) :=
     read (finalDst + 5 * 48) polyAt polyBytes,
     check addr (c (constraintsPrefix + foldBytes))]
 
-def prog (ring transcriptKernel merkle fold constraints : Nat) (meter : Bool) : EvmProg :=
+def profile (ring transcriptKernel merkle fold constraints : Nat) (meter wallet : Bool) : EvmProg :=
+  let requestBytes := if wallet then 352 else 168
   let start := siblingsAt + requestBytes
   let maxPaths := 32 * (19 * n0 + 18 * n1 + 17 * n2)
-  let calls := [transcript transcriptKernel, switchRing ring, authenticate merkle,
+  let calls := [transcript transcriptKernel requestBytes, switchRing ring, authenticate merkle requestBytes,
     foldRows fold, decide constraints]
   let mark := fun i => if meter then put (32 * i) eGas else .skip
   { fns := #[]
@@ -132,6 +132,19 @@ def prog (ring transcriptKernel merkle fold constraints : Nat) (meter : Bool) : 
       mark 0, seqList (calls.zipIdx.flatMap fun (action, i) => [action, mark (i + 1)]),
       if meter then returnWords ((List.range 6).map fun i => atM (32 * i))
       else returnWords [c 1]] }
+
+def prog (ring transcriptKernel merkle fold constraints : Nat) (meter : Bool) :=
+  profile ring transcriptKernel merkle fold constraints meter false
+
+theorem profile_refines (ring transcriptKernel merkle fold constraints : Nat) (meter : Bool)
+    (wallet : Bool) (code : ByteArray) (hc : (profile ring transcriptKernel merkle fold constraints meter wallet).compile = .ok code)
+    (ctx : Jaune.CallContext) (hCode : ctx.code = code) (frame : Jaune.Frame.State)
+    (hEmpty : frame.machine.stack = []) :
+    ExitObsEq (Jaune.Frame.run ⟨0,ctx,frame⟩)
+      ((profile ring transcriptKernel merkle fold constraints meter wallet).eval ctx frame) :=
+  evmCompile_sound_jaune_exit _ code hc ctx hCode frame hEmpty
+
+#assert_std_axioms profile_refines
 
 theorem prog_refines (ring transcriptKernel merkle fold constraints : Nat) (meter : Bool)
     (code : ByteArray) (hc : (prog ring transcriptKernel merkle fold constraints meter).compile = .ok code)

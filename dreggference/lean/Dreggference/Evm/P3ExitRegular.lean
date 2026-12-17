@@ -8,7 +8,8 @@ Exit2 round-major wiring. State indices 16r+p cover 16 paths.
 are at 480+p and 508+p. All states use a stride of 32 words.
 
 Input [[u;20], [v;20], gamma, request] uses LE192 field words.
-The 168-byte request participates in the ordinary evaluator.
+The last bytes are unused here. ExitP activates the fourth auxiliary port,
+uses two short-call halves and adds two permutations in the spare lanes.
 Returns the packed affine offset and weight over the hash gates.
 -/
 namespace Dreggference.Evm.P3ExitRegular
@@ -102,13 +103,16 @@ private def rc : List Nat :=
 -- three-port block the high two coordinates must both be one and
 -- the low two cannot both be one. The missing fourth has weight
 -- u₀u₁v₀v₁. For Iota we only need the gate side of this marginal.
-private def portWeights (wide : Bool) :=
+private def portWeights (wide wallet : Bool) :=
   let bit := fun src i => get src (11+i)
   let matchBit := fun i => flip (plus (bit u i) (bit v i))
   let low := mul (matchBit 0) (matchBit 1)
   if wide then seqList [
     put ports (mul low (mul (matchBit 2) (matchBit 3))),
     put activeU (c 1)]
+  else if wallet then seqList [
+    set 5 (mul (bit u 7) (bit u 8)), set 6 (mul (bit v 7) (bit v 8)),
+    put ports (mul low (mul (t 5) (t 6))), put activeU (t 5)]
   else seqList [
     set 3 (mul (bit u 0) (bit u 1)), set 4 (mul (bit v 0) (bit v 1)),
     set 5 (mul (bit u 7) (bit u 8)), set 6 (mul (bit v 7) (bit v 8)),
@@ -117,12 +121,16 @@ private def portWeights (wide : Bool) :=
 
 -- Only the last transition leaves the rectangular block. Its target
 -- has round coordinate 30 in the path block and 31 in the other.
-private def blockRounds (wide : Bool) :=
+private def bank := 0x4000
+private def saveReg (i : Nat) := put (cell bank i)
+private def reg (i : Nat) := get bank i
+
+private def blockRounds (wide wallet : Bool) : EvmStmt :=
   let start := if wide then 15 else 13
   let terminal := if wide then 30 else 31
   let uRow := eMload (t 0)
   seqList [
-    portWeights wide,
+    portWeights wide wallet,
     eqs (cell u start) roundU 5, eqs (cell v start) roundV 5,
     set 0 (c roundU), set 1 (c roundV), set 2 (c weights),
     set 3 (c 0), set 4 (c 0),
@@ -132,26 +140,50 @@ private def blockRounds (wide : Bool) :=
       mstore (t 2) (if wide then uRow else plus (eMload (t 2)) (mul uRow (ld activeU))),
       inc (tmp 0) 32, inc (tmp 1) 32, inc (tmp 2) 32]),
     set 4 (plus (t 4) (mul (get roundU 23) (plus (get roundV 24) (get roundV terminal)))),
+    -- In the four-port block only bits 11 and 12 select the port.
+    -- For ports 2 and 3, round 11 leads to terminal row 30. Keep
+    -- the full-round successors for the two sparse permutations.
+    if !wide && wallet then seqList [
+      saveReg 117 (t 3), saveReg 118 (t 4),
+      set 5 (mul (ld activeU) (get u 12)),
+      set 6 (mul (mul (get v 18) (get v 19)) (get v 12)),
+      set 5 (mul (mul (t 5) (t 6)) (flip (plus (get u 11) (get v 11)))),
+      set 6 (mul (get roundU 11) (plus (get roundV 12) (get roundV 30))),
+      put nextRound (plus (ld nextRound) (mul (t 5) (t 6)))]
+    else .skip,
     put sameRound (plus (ld sameRound) (mul (t 3) (ld ports))),
     put nextRound (plus (ld nextRound) (mul (t 4) (ld ports)))]
 
-private def constantPart :=
+private def iota (p : Nat) :=
+  seqList (set 6 (c 0) :: (List.range 7).map fun i =>
+    let rows := (List.range 24).filterMap fun k =>
+      if rc[k]!.testBit (2^i-1) then some (get p k) else none
+    set 6 (plus (t 6) (mul (get bitW i) (total rows))))
+
+private def constantPart (wallet : Bool) : EvmStmt :=
   let x := get u
   let w := get weights
   let lanes := total ((List.range 25).map (get ul))
   seqList [
-    blockRounds true, blockRounds false,
+    blockRounds true wallet, blockRounds false wallet,
     put off (mul lanes (total ((List.range 24).map w))),
     put bitW (c 1),
     seqList ((List.range 6).map fun i => put (cell bitW (i+1)) (mul (get bitW i) (x i))),
     set 0 (c 1),
     seqList ([5,4,3,2,1,0].flatMap fun i =>
       [set 0 (mul (t 0) (flip (x i))), put (cell bitW i) (mul (get bitW i) (t 0))]),
-    set 6 (c 0),
-    seqList ((List.range 7).map fun i =>
-      let rows := (List.range 24).filterMap fun k =>
-        if rc[k]!.testBit (2^i-1) then some (w k) else none
-      set 6 (plus (t 6) (mul (get bitW i) (total rows)))),
+    if wallet then seqList [
+      saveReg 119 (total ((List.range 24).map (get roundU))),
+      iota roundU, saveReg 120 (t 6),
+      -- In the first twelve rows ports 2 and 3 use Keccak-p[1600,12].
+      -- Shift their share of each gate weight to the final 12 constants.
+      set 4 (mul (ld activeU) (get u 12)),
+      seqList ((List.range 12).map fun k => seqList [
+        set 5 (mul (t 4) (get roundU k)),
+        put (cell weights k) (plus (w k) (t 5)),
+        put (cell weights (k+12)) (plus (w (k+12)) (t 5))])]
+    else .skip,
+    iota weights,
     put off (plus (ld off) (mul (mul (ld g2) (ld ul)) (t 6)))]
 
 -- Pull each term B[dst] back through pi, rho and theta. In chi it
@@ -172,9 +204,9 @@ private def lanes :=
        put linear (plus (ld linear) (mul (t 0) (plus (t 1) (t 2)))),
        put sameLane (plus (ld sameLane) (mul (lane i) (witness i)))])]
 
-private def evaluatePoint := seqList [
+private def evaluatePoint (wallet : Bool) := seqList [
   eqs (cell u 6) ul 5, eqs (cell v 6) vl 5,
-  constantPart, shifts, lanes,
+  constantPart wallet, shifts, lanes,
   set 0 (mul (ld linear) (ld sameRound)),
   set 1 (mul (ld g2) (mul (ld sameLane) (ld corr))),
   set 2 (plus (t 0) (mul (ld nextRound) (t 1)))]
@@ -183,8 +215,60 @@ def prog : EvmProg := {
   fns := P3Wide.fns
   main := seqList [
     require (eAnd (eIsZero eCallvalue) (eEq eCalldataSize (c 1152))) "InvalidExitRegularWiring()",
-    readPoints, evaluatePoint, returnWords [ld off, t 2]]
+    readPoints, evaluatePoint false, returnWords [ld off, t 2]]
 }
+
+-- Static program generated from the two additional 24-round dummy
+-- permutations. Inputs 117 through 120 were saved before correcting
+-- the short calls. Reuse the field decoder's table after the last read.
+structure Sparse where
+  ops : List (Nat × Nat × Nat)
+  offset : Nat
+  linearAt : Nat
+
+-- Compile eight fixed DAG edges per word. The high bit distinguishes
+-- multiplication from addition. The remaining bits are byte addresses
+-- in the packed register bank, always below 0x8000 in this profile.
+private def extra (plan : Sparse) :=
+  let copy := fun i p n => mcopy (c (cell bank i)) (c p) (c (32*n))
+  let stream := 0x8000
+  let pair := eMload (t 0)
+  let x := eMload (eAnd (eShr pair (c 240)) (c 32767))
+  let y := eMload (eAnd (eShr pair (c 224)) (c 65535))
+  let words := (List.range ((plan.ops.length+7)/8)).map fun k =>
+    let word := (List.range 8).foldl (fun z i =>
+      match plan.ops[8*k+i]? with
+      | none => z <<< 32
+      | some (op,l,r) =>
+        (z <<< 32) + (op <<< 31) + ((cell bank l) <<< 16) + cell bank r) (0 : Nat)
+    put (cell stream k) (c word)
+  seqList [
+    saveReg 0 (c 0), saveReg 1 (c 1),
+    copy 2 u 41, copy 43 (cell ul 25) 5, copy 48 (cell vl 25) 5,
+    copy 53 corr 64, seqList words,
+    set 0 (c stream), set 1 (c (cell bank 121)),
+    whileDo (eLt (t 0) (c (stream+4*plan.ops.length))) (seqList [
+      ifThenElse (eShr pair (c 255))
+        (mstore (t 1) (mul x y))
+        (mstore (t 1) (plus x y)),
+      inc (tmp 0) 4, inc (tmp 1) 32]),
+    returnWords [plus (ld off) (reg plan.offset), plus (t 2) (reg plan.linearAt)]]
+
+def privateProfile (plan : Sparse) : EvmProg := {
+  fns := P3Wide.fns
+  main := seqList [
+    require (eAnd (eIsZero eCallvalue) (eEq eCalldataSize (c 1152))) "InvalidExitRegularWiring()",
+    readPoints, evaluatePoint true, extra plan]
+}
+
+theorem privateProfile_refines (plan : Sparse) (code : ByteArray)
+    (hc : (privateProfile plan).compile = .ok code)
+    (ctx : Jaune.CallContext) (hCode : ctx.code = code)
+    (s : Jaune.Frame.State) (hEmpty : s.machine.stack = []) :
+    ExitObsEq (Jaune.Frame.run ⟨0, ctx, s⟩) ((privateProfile plan).eval ctx s) :=
+  evmCompile_sound_jaune_exit _ code hc ctx hCode s hEmpty
+
+#assert_std_axioms privateProfile_refines
 
 theorem prog_refines (code : ByteArray) (hc : prog.compile = .ok code)
     (ctx : Jaune.CallContext) (hCode : ctx.code = code)

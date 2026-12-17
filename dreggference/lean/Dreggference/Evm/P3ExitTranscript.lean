@@ -4,7 +4,7 @@ import Dsig.Tactics.StdAxioms
 
 /-!
 Exit2 Plonky3 binary WHIR transcript. Input is a 3,696-byte opening header
-and the exact 168-byte public withdrawal request. The ring expands six
+and the exact 168-byte Exit2 or 352-byte ExitP public request. The ring expands six
 low coordinates into 64 weights. The other 15 coordinates enter the
 transcript directly with the 192-word tensor.
 
@@ -27,6 +27,19 @@ def contextTag : List Nat := [
   0x000000800a800000000000000a00008000000080818000800000008080800000,
   0x000000800100008000000000088000800000008000013e1c1b242c063714030a,
   0x2b1927292d0f150812023d380e00000000000000000000000000000000000000]
+
+-- The private dummy profile binds the entire 352-byte S03 request to
+-- the same 21-coordinate three-tree schedule.
+def privateContextTag : List Nat := [
+  0x4457572f45786974502f3532382f7175616431362f506f6c7936342d3139322f,
+  0x32312f3433332f3130342f382f73616c74380100000000000000828000000000,
+  0x00008a8000000000008000800080000000808b80000000000000010000800000,
+  0x0000818000800000008009800000000000808a00000000000000880000000000,
+  0x000009800080000000000a000080000000008b800080000000008b0000000000,
+  0x0080898000000000008003800000000000800280000000000080800000000000,
+  0x00800a800000000000000a000080000000808180008000000080808000000000,
+  0x00800100008000000000088000800000008000013e1c1b242c063714030a2b19,
+  0x27292d0f150812023d380e000000000000000000000000000000000000000000]
 
 -- Public protocol labels extracted from the pinned Plonky3 transcript.
 private def commitTag : List Nat := [
@@ -97,7 +110,7 @@ private def read (dst src len : Nat) := calldataCopy (c dst) (c src) (c len)
 private def need (ok : EvmStmt) := require ok "InvalidP3ExitTranscript()"
 private def op (n : Nat) : EvmStmt := .prim (.coreOp (UInt8.ofNat n))
 
--- The largest preimage occupies 4,157 bytes before its domain tag. Subsequent absorptions
+-- The largest preimage occupies 4,339 bytes before its domain tag. Subsequent absorptions
 -- reuse its first 32 bytes as state. The longest squeeze is 240 bytes.
 private def ok := 0x80
 private def low := 0x100
@@ -155,14 +168,17 @@ private def squeeze (len start draws : Nat) (count : Nat := 0) (height : Nat := 
   seqList (rounds ++ [positions count height offset])
 
 -- Bind the whole request before the initial batch of nine field draws.
-private def initial (ring : Nat) : EvmStmt := seqList [
-  tag 0 contextTag, read (buf+269) 3696 168,
-  tag 437 commitTag, read (buf+549) 0 32,
-  tag 581 claimsTag, read (buf+725) 32 360,
+private def initial (ring : Nat) (wallet : Bool) : EvmStmt :=
+  let extra := if wallet then 182 else 0
+  seqList [
+  tag 0 (if wallet then privateContextTag else contextTag),
+  read (buf + if wallet then 267 else 269) 3696 (if wallet then 352 else 168),
+  tag (437+extra) commitTag, read (buf+549+extra) 0 32,
+  tag (581+extra) claimsTag, read (buf+725+extra) 32 360,
   read low 392 144,
-  c 1536, c (buf+1085), c 144, c low, c ring, eGas, op 0xfa,
+  c 1536, c (buf+1085+extra), c 144, c low, c ring, eGas, op 0xfa,
   c ok, op 0x52, need (eAnd (get ok) (eEq eReturndataSize (c 1536))),
-  read (buf+2621) 536 1536, squeeze 4157 0 9]
+  read (buf+2621+extra) 536 1536, squeeze (4157+extra) 0 9]
 
 -- The first pair in each group absorbs a protocol label, including
 -- the distinct label for the final five quadratic rounds.
@@ -178,11 +194,11 @@ private def commitRound (src start count height offset : Nat) : EvmStmt :=
     read (buf+32) src 32, squeeze 64 start 1,
     read (buf+32) (src+32) 24, squeeze 56 (start+1) 1 count height offset]
 
-def prog (ring : Nat) : EvmProg :=
+def profile (ring : Nat) (wallet : Bool) : EvmProg :=
   { fns := #[reverseDigest]
     main := if 0 < ring ∧ ring < 2^160 then seqList [
-      need (eIsZero eCallvalue), need (eEq eCalldataSize (c 3864)),
-      initial ring,
+      need (eIsZero eCallvalue), need (eEq eCalldataSize (c (if wallet then 4048 else 3864))),
+      initial ring wallet,
       tag 32 oodTag, squeeze 200 9 1,
       read (buf+32) 2072 24, tag 56 whirTag, squeeze 672 10 1,
       quadratic 2096 11 4 quad4Tag,
@@ -194,6 +210,17 @@ def prog (ring : Nat) : EvmProg :=
       quadratic 3456 25 5 lastTag,
       c 988, c result, .halt .returnOp]
     else revertErr "InvalidP3ExitConfig()" }
+
+def prog (ring : Nat) := profile ring false
+
+theorem profile_refines (ring : Nat) (wallet : Bool) (code : ByteArray)
+    (hc : (profile ring wallet).compile = .ok code)
+    (ctx : Jaune.CallContext) (hCode : ctx.code = code) (s : Jaune.Frame.State)
+    (hEmpty : s.machine.stack = []) :
+    ExitObsEq (Jaune.Frame.run ⟨0, ctx, s⟩) ((profile ring wallet).eval ctx s) :=
+  evmCompile_sound_jaune_exit _ code hc ctx hCode s hEmpty
+
+#assert_std_axioms profile_refines
 
 theorem prog_refines (ring : Nat) (code : ByteArray)
     (hc : (prog ring).compile = .ok code)
