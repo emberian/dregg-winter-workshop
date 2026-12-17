@@ -15,6 +15,7 @@
 //! the relay serves, and on Devnet it spends about 3 test USDC and the fees.
 use super::*;
 use dreggference_sdk::coreceipt_flash::ix_settle_or_refund_pool5_payword;
+use dreggference_sdk::dreggfi_router::{seal_dreggfi_joinsplit_memo, DreggFiClientWallet};
 use dreggference_wire::coreceipt_flash::SettleOrRefundPool5PayWordArgs;
 use dreggference_wire::pool5::{pool5_off, pool5_owner_root, pool5_pk_prf, Pool5AssetVault, POOL5_QUAD_ZERO_HASHES};
 use dreggference_wire::pool5_payword::{
@@ -165,7 +166,17 @@ pub(super) fn journeys(args: &[String]) -> Result<(), String> {
         setup.insert(0, ix_compute_unit_limit(200_000));
         d.send(&setup, "recipient token account")?;
     }
-    let frames: [Vec<u8>; 2] = [b"journeys frame 0".to_vec(), b"journeys frame 1".to_vec()];
+    // Both outputs go to a fresh wallet, and their discovery frames are sealed to it the way a
+    // wallet seals a send (DRGJSM03 v3 pair), so a relay rebuilding from the logs can place them.
+    let wallet = DreggFiClientWallet::from_os_prf(None).map_err(|e| format!("wallet: {e:?}"))?;
+    let outs = [
+        DrgPool5Note::standard(d.usdc.to_bytes(), 2_000_000, wallet.owner_root(), salt(2)),
+        DrgPool5Note::standard(d.usdc.to_bytes(), 400_000, wallet.owner_root(), salt(3)),
+    ];
+    let frames: Vec<Vec<u8>> = (0..2u8)
+        .map(|slot| seal_dreggfi_joinsplit_memo(&wallet.descriptor(), &scope, &outs, TREE_POOL5_L1, slot))
+        .collect::<Result<_, _>>()
+        .map_err(|e| format!("discovery frames: {e:?}"))?;
     let frame_refs: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
     let memo_hash = pool5_joinsplit_memo_hash(&frame_refs);
     let wit = Pool5JoinSplitWitness {
@@ -186,8 +197,8 @@ pub(super) fn journeys(args: &[String]) -> Result<(), String> {
             Pool5JoinSplitInput::dummy_from_os(depth, sk, guard, d.usdc.to_bytes())
                 .map_err(|e| format!("dummy input: {e:?}"))?,
         ],
-        out_note0: DrgPool5Note::standard(d.usdc.to_bytes(), 2_000_000, owner, salt(2)),
-        out_note1: DrgPool5Note::standard(d.usdc.to_bytes(), 400_000, owner, salt(3)),
+        out_note0: outs[0],
+        out_note1: outs[1],
         relayer_terms: Pool5JoinSplitRelayerTerms {
             recipient: recipient.to_bytes(),
             relayer: relayer_pk.to_bytes(),
