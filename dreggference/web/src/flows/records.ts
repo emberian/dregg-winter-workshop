@@ -25,8 +25,8 @@ export const swap: Flow = {
   chapter: [8.4, "sec-exchange"],
   links: [["Swap", "swap"], ...(recorded ? [["Transaction history", "explorer/" + recorded.signature] as [string, string]] : [])],
   environment: recorded
-    ? solanaName() + " · " + new Date(recorded.block_time * 1000).toISOString().slice(0, 10) + " · Slot " + number(recorded.slot) + " · Everyday80"
-    : solanaName() + " · no swap recorded on this deployment",
+    ? "Recorded on " + solanaName() + " at slot " + number(recorded.slot) + " on " + new Date(recorded.block_time * 1000).toISOString().slice(0, 10) + ", with Everyday80 parameters."
+    : "No swap is recorded on this deployment.",
   actors: ["Trader", "Relayer", "Verifier", "Pool"],
   runs: [
     {
@@ -196,11 +196,11 @@ function paymentRun(batch: PaymentBatch): Run {
 const paymentsFlow: Flow = {
   id: "payments",
   title: "Private payment",
-  platform: "Osaka · Local fixture",
+  platform: "Osaka, local fixture",
   method: "Gas comparison",
   chapter: [19, "ch-browser"],
   links: [["Send", "send"], ["Ethereum receipts", "ethereum"]],
-  environment: "Osaka Anvil · Local fixture · Chrome · Experimental DirectP3Lab",
+  environment: "A local fixture: Osaka Anvil, Chrome and the experimental DirectP3Lab.",
   actors: ["Recipient", "Sender", "Relayer", "Vault"],
   runs: batches.map(paymentRun),
   sources: [
@@ -221,11 +221,11 @@ export const frames = [527256, 526392, 527064, 526872, 526776, 525608, 524376, 5
 const recursion: Flow = {
   id: "recursion",
   title: "Recursive history",
-  platform: "SemVM · Local fixture",
+  platform: "SemVM, local fixture",
   method: "Statement replay",
   chapter: [18, "ch-recursion"],
   links: [["Browser prover", "lab/prover"]],
-  environment: "SemVM payment book · Local fixture · Sheetpan recursion",
+  environment: "A local fixture: the SemVM payment book with Sheetpan recursion.",
   actors: ["Payer", "Issuer", "Successor", "Receiver"],
   runs: [
     {
@@ -284,7 +284,7 @@ const recursion: Flow = {
       retained:
         "The receiver needs the registration for this exact version, trusted initial state, expected final state, number of calls and final proof frame.",
       limit:
-        "This run used public inputs and a specific registered payment program. The browser replays the payment statement and checks the frame fingerprint and two Merkle roots. It does not verify the full recursive proof or establish network consensus.",
+        "This run used public inputs and a specific registered payment program. It establishes no network consensus.",
     },
   ],
   sources: [

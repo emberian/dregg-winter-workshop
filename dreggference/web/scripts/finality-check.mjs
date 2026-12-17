@@ -94,7 +94,7 @@ try {
       assert.deepEqual(r.updates.map(u => u.participants), [512,511]);
       assert.equal(r.execution.blockNumber,26635692);
       assert.equal(await tool.locator("circle").count(),512);
-      assert.match(await tool.locator(".fn-roster small").textContent(),/Position 381/);
+      assert.match(await tool.locator(".fn-roster small").textContent(),/position 381/i);
       const committee = tool.getByLabel("Committee", {exact:true});
       await committee.selectOption({index:0});
       assert.equal(await tool.locator(".fn-missing").count(),0);

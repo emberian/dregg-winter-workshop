@@ -188,7 +188,7 @@ export function mountHistoryCheck(root: HTMLElement): void {
       function run(change: Change) {
         const result = check(change);
         const { match } = result;
-        const totals = `Payer ${number(result.payer)} · Recipient ${result.received} · Fees ${result.fees}`;
+        const totals = `Payer ${number(result.payer)}, recipient ${result.received}, fees ${result.fees}.`;
         output.dataset.status = match ? "ok" : "comparison";
         output.textContent =
           (match
@@ -198,15 +198,15 @@ export function mountHistoryCheck(root: HTMLElement): void {
           const i = slider.valueAsNumber;
           const step = result.blocks[i - 1]!;
           const amounts = result.calls.slice(4 * i - 4, 4 * i).map((c) => (c.b ? `(${c.a} + ${c.b})` : c.a));
-          rows[0]!.textContent = `Issuer ${i} · Calls ${4 * i - 3}–${4 * i} · ${amounts.join(", ")}`;
-          rows[1]!.textContent = `After ${4 * i} calls · Payer ${number(step.payer)} · Recipient ${step.received} · Fees ${step.fees}`;
-          rows[2]!.textContent = `Original run · ${number(frames[i - 1]!)} proof bytes inside a 616,960-byte frame`;
+          rows[0]!.textContent = `Issuer ${i} certified calls ${4 * i - 3} to ${4 * i}: ${amounts.join(", ")}.`;
+          rows[1]!.textContent = `After ${4 * i} calls: payer ${number(step.payer)}, recipient ${step.received}, fees ${step.fees}.`;
+          rows[2]!.textContent = `The original run used ${number(frames[i - 1]!)} proof bytes inside a 616,960-byte frame.`;
         }
         slider.oninput = handoff;
         handoff();
-        codes[0]!.textContent = "Replayed final commitment · " + result.tip;
-        codes[1]!.textContent = "Original final commitment · " + statement.tip;
-        codes[2]!.textContent = "Pinned key digest · " + key;
+        codes[0]!.textContent = "Replayed final commitment: " + result.tip;
+        codes[1]!.textContent = "Original final commitment: " + statement.tip;
+        codes[2]!.textContent = "Pinned key digest: " + key;
         details.hidden = false;
       }
       run("original");

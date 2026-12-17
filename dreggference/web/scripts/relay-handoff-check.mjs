@@ -61,14 +61,14 @@ try {
     await choose("access", "full");
     await check(paid ? /Restart.*64 headers.*3 history/ : /Restart.*48 headers.*2 history/);
     await choose("access", "gap");
-    await check(/Fetch block 47/, "refused");
+    await check(/fetch block 47/, "refused");
     await choose("bank", "settled");
     await check(/No more payment calls/);
     await choose("access", "suffix");
     await choose("bank", "prior");
     await choose("step", { index: 0 });
     await check(/0 of 64.*Start at page 1/);
-    const cursor = Buffer.from((await panel.locator("code").textContent()).split(" · ").at(-1), "hex");
+    const cursor = Buffer.from((await panel.locator("code").textContent()).split(" ").at(-1), "hex");
     assert.equal(cursor.length, 149);
     assert.equal(cursor.toString("ascii", 0, 8), "DRGXHS01");
     assert.deepEqual(cursor.subarray(40, 72), Buffer.from(keccak_256(Buffer.from(osaka[47], "base64"))));

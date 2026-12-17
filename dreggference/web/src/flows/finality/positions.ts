@@ -46,8 +46,8 @@ export function committeeMap(root: HTMLElement, updates: Update[]) {
     }
     svg.replaceChildren(dots);
     const slot = updates[select.selectedIndex]!.attestedSlot.toLocaleString("en-US");
-    caption.textContent = "Attested slot " + slot + " · " + (missing.length === 0 ? "All 512 positions included." :
-      missing.length === 1 ? "Position " + missing[0] + " absent from the aggregate." :
+    caption.textContent = "Attested slot " + slot + ": " + (missing.length === 0 ? "all 512 positions included." :
+      missing.length === 1 ? "position " + missing[0] + " absent from the aggregate." :
         missing.length + " positions absent from the aggregate.") + " Each row shows 64 positions, starting at zero.";
   }
   select.onchange = draw;

@@ -27,11 +27,11 @@ export function deliveryQuote(net: bigint) {
 export const interchain: Flow = {
   id: "interchain",
   title: "Cross-chain payment",
-  platform: "LiteSVM + Osaka · Local fixture",
+  platform: "LiteSVM + Osaka, local fixture",
   method: "History verifier",
   chapter: [20, "ch-foreign"],
   links: [["Ethereum invoices", "ethereum"]],
-  environment: "15 Dec 2026 · Local fixture · Osaka Anvil · Signed LiteSVM transactions · Chrome with test credentials",
+  environment: "Recorded 15 Dec 2026 on a local fixture: Osaka Anvil, signed LiteSVM transactions and Chrome with test credentials.",
   actors: ["Payer", "Escrow", "Solver", "Recipient"],
   runs: [
     {
@@ -170,7 +170,7 @@ export const interchain: Flow = {
           from: recipient,
           to: payer,
           label: "SOL invoice",
-          body: "The recipient created an invoice in Chrome. A separate billing service signed it and sent it encrypted to the payer.",
+          body: "The recipient created a 169-byte invoice in Chrome. A separate billing service signed it and sent it encrypted to the payer.",
           facts: [
             ["Deposit", "0.05 SOL"],
             ["Withdrawal fee", "0.002 SOL"],
@@ -181,7 +181,7 @@ export const interchain: Flow = {
           from: payer,
           to: escrow,
           label: "ETH escrow funding",
-          body: "The payer approved the destination and price, then closed the wallet before the funding receipt arrived. A fresh process checked the encrypted order against the escrow.",
+          body: "The payer approved the destination and price, then closed the wallet before the funding receipt arrived. A fresh process checked the encrypted order, deadline and adapter pin against the escrow.",
           facts: [
             ["Escrow", "0.00125 ETH"],
             ["Service fee included", "0.00025 ETH"],
@@ -192,7 +192,7 @@ export const interchain: Flow = {
           from: solver,
           to: recipient,
           label: "Standby solver",
-          body: "The first solver disappeared. A standby checked the funded order and paid the recipient’s invoice on Solana, also covering account rent and a signature.",
+          body: "The first solver disappeared. A standby checked the funded order, derived the outcome address itself and paid the recipient’s invoice on Solana, also covering account rent and a signature.",
           facts: [
             ["Deposit", "50M lamports"],
             ["Total solver debit", "61,328,320 lamports"],

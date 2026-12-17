@@ -43,13 +43,14 @@ function inspect(panel: HTMLElement, title: string, fields: [string, string][]) 
   panel.append(box);
 }
 
+/** The finality tool. `run` is the recorded interchain run whose page hosts it, or "" on its own page. */
 export function mountFinality(root: HTMLElement, run: string, signal?: AbortSignal, requested?: string) {
   root.innerHTML = `<div class="fn-check">
     <label>Evidence capture
       <select>${Object.entries(captures).map(([key, c]) => `<option value="${key}">${c.title}</option>`).join("")}</select>
     </label>
-    <h3></h3><p data-description></p>
-    ${run ? "<small>This check uses a separate capture from the recorded events on this page.</small>" : ""}
+    <p data-description></p>
+    ${run ? "<small>A separate capture, not this run’s own records.</small>" : ""}
     <fieldset data-anchor hidden><legend>Starting point you trust</legend>
       <label>Beacon root <input data-root spellcheck="false" autocomplete="off" pattern="(0x)?[0-9a-fA-F]{64}"></label>
       <label>Slot <input data-slot inputmode="numeric" autocomplete="off"></label>
@@ -58,15 +59,14 @@ export function mountFinality(root: HTMLElement, run: string, signal?: AbortSign
     </fieldset>
     <div class="fn-actions"><button type="button" class="primary" data-verify>Verify in browser</button>
       <button type="button" data-local>Open file…</button><input type="file" hidden></div>
+    <p class="fn-trust"></p>
     <output aria-live="polite"></output>
-    <ol class="fn-path"></ol>
-    <section class="fn-trust"><b>What you trust</b><p></p></section>
+    <ol class="fn-path" hidden></ol>
     <section data-details></section>
     <div class="fn-actions" data-downloads hidden>
       <button type="button" data-download>Save evidence</button>
       <button type="button" data-report>Save report</button>
     </div>
-    <small>Checks run locally with Rust and Lean in WebAssembly and Noble for BLS signatures. Files stay in your browser. No funds move.</small>
   </div>`;
   const el = root.querySelector<HTMLElement>(".fn-check")!;
   const select = el.querySelector("select")!;
@@ -103,20 +103,18 @@ export function mountFinality(root: HTMLElement, run: string, signal?: AbortSign
     out.dataset.status = kind;
     el.setAttribute("aria-busy", String(kind === "checking"));
   }
+  // The path appears with the check's result for each of its steps.
   function steps(results?: string[]) {
-    path.replaceChildren(...captures[determine()].steps.map((label, i) => {
+    path.hidden = !results;
+    path.replaceChildren(...(results ?? []).map((result, i) => {
       const row = document.createElement("li");
       const name = document.createElement("strong");
-      name.textContent = label;
-      row.append(name);
-      if (results) {
-        const note = document.createElement("span");
-        note.textContent = results[i]!;
-        row.append(note);
-      }
+      name.textContent = captures[determine()].steps[i]!;
+      const note = document.createElement("span");
+      note.textContent = result;
+      row.append(name, note);
       return row;
     }));
-    path.dataset.done = String(!!results);
   }
   function prefill() {
     const c = captures[determine()];
@@ -128,11 +126,10 @@ export function mountFinality(root: HTMLElement, run: string, signal?: AbortSign
   function reset() {
     active?.abort();
     const c = captures[determine()];
-    el.querySelector("h3")!.textContent = c.chain;
     el.querySelector("[data-description]")!.textContent = c.summary;
-    el.querySelector(".fn-trust p")!.textContent = c.scope;
+    el.querySelector(".fn-trust")!.textContent = c.scope;
     fields.hidden = !("anchor" in c);
-    status("Ready to check the bundled capture or your own copy.");
+    status("");
     start.disabled = false;
     start.textContent = "Verify in browser";
     details.replaceChildren();
@@ -160,10 +157,10 @@ export function mountFinality(root: HTMLElement, run: string, signal?: AbortSign
       steps(view.steps);
       if ("updates" in result.report) committeeMap(details, result.report.updates);
       inspect(details, "Inspect trust inputs", view.anchors);
-      inspect(details, "Inspect verified bytes", [...view.details, ["Evidence · SHA-256", result.digest], ["Verifier WASM · SHA-256", result.wasmDigest]]);
+      inspect(details, "Inspect verified bytes", [...view.details, ["Evidence, SHA-256", result.digest], ["Verifier WebAssembly, SHA-256", result.wasmDigest]]);
       const source = document.createElement("small");
-      source.textContent = (file ? "Local file" : "Bundled capture") + " · " + result.bytes.toLocaleString("en-US") +
-        " bytes · " + result.signatures + (result.signatures === 1 ? " aggregate signature" : " aggregate signatures");
+      source.textContent = (file ? "Your file: " : "Bundled capture: ") + result.bytes.toLocaleString("en-US") +
+        " bytes, " + result.signatures + (result.signatures === 1 ? " aggregate signature." : " aggregate signatures.");
       details.append(source);
       el.querySelector<HTMLButtonElement>("[data-download]")!.onclick = () => save(c.name, evidence);
       el.querySelector<HTMLButtonElement>("[data-report]")!.onclick = () =>
@@ -175,7 +172,7 @@ export function mountFinality(root: HTMLElement, run: string, signal?: AbortSign
       start.textContent = "Verify bundled capture";
     } catch (e) {
       if (current.signal.aborted) return;
-      status("Could not verify · " + (e instanceof Error ? e.message : "Unable to read the capture."), "error");
+      status("Could not verify: " + (e instanceof Error ? e.message : "unable to read the capture."), "error");
       start.disabled = false;
     } finally {
       current.abort();

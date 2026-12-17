@@ -22,7 +22,7 @@ export function mountEvmRelay(container: HTMLElement, run: string): void {
   const wei = (gas: number) => BigInt(gas) * BigInt(cap.feeWei);
   container.innerHTML = `<section data-evm-relay>
     <h2>Batch relay</h2>
-    <p>Replay local EVM receipts and model a sponsor covering one phase. Each wallet settles separately.</p>
+    <p>Replay the local Osaka EVM receipts with a sponsor covering one phase; each wallet settles separately. Nothing is signed, submitted or verified.</p>
     <label>Phase<select name="phase"><option value="transfer">Transfer</option><option value="exit">Withdrawal</option></select></label>
     <label>Condition<select name="event">
       <option value="stale">Row 1 settles directly</option>
@@ -40,14 +40,13 @@ export function mountEvmRelay(container: HTMLElement, run: string): void {
     <details>
       <summary>Sponsor budget per attempt</summary>
       <p data-limits></p>
-      <label>Available up front · wei<input type="text" inputmode="numeric" maxlength="32" autocomplete="off"></label>
+      <label>Available up front (wei)<input type="text" inputmode="numeric" maxlength="32" autocomplete="off"></label>
       <button type="button" data-full>Cover all limits</button>
       <button type="button" data-average>Use mean × wallets</button>
       <output aria-live="polite" data-quote></output>
       <p data-exposure></p>
       <small>Count only prepaid funds and the operator’s available loss allowance. A promise to repay counts as zero. Keep every unresolved call reserved, even after a timeout. Withdrawal needs its own budget.</small>
     </details>
-    <small>Local Osaka experiment · receipt replay and fee model only. No signing, submission, fee collection or proof verification.</small>
   </section>`;
   const get = <T extends HTMLElement = HTMLElement>(selector: string) =>
     container.querySelector<T>(selector)!;
