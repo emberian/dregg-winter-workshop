@@ -455,4 +455,268 @@ theorem chain2K_sound (w : Nat → BitVec 64) (kw : WVec 4) (sb sb' : Nat) :
 
 #assert_std_axioms chain2K_sound
 
+
+/-! ## The leaf's path from the key
+
+Below `D` branches the leaf's path is the key's nibbles from `D` on, and its hex-prefix bytes
+are the flag byte and the key's bytes from byte `D / 2` (even `D`), or the flag with nibble `D`
+and the key's bytes from byte `D / 2 + 1` (odd `D`). `leafPathW` spells the RLP string of those
+bytes as segments over the key words. -/
+
+theorem nibOf_cons_succ (b : UInt8) (bs : Raw) (t : Nat) : nibOf (b :: bs) (t + 2) = nibOf bs t := by
+  unfold nibOf
+  rw [show (t + 2) % 2 = t % 2 by omega, show (t + 2) / 2 = t / 2 + 1 by omega]
+  simp
+
+theorem keyNibs_nil : keyNibs [] = [] := rfl
+
+theorem keyNibs_cons (b : UInt8) (bs : Raw) :
+    keyNibs (b :: bs) = b.toNat / 16 :: b.toNat % 16 :: keyNibs bs := by
+  unfold keyNibs
+  rw [show 2 * (b :: bs).length = 2 * bs.length + 1 + 1 by simp; omega, List.range_succ_eq_map,
+    List.range_succ_eq_map]
+  simp only [List.map_cons, List.map_map]
+  refine List.cons_eq_cons.mpr ⟨by simp [nibOf], List.cons_eq_cons.mpr ⟨by simp [nibOf], ?_⟩⟩
+  exact List.map_congr_left fun t _ => nibOf_cons_succ b bs t
+
+theorem keyNibs_length (bs : Raw) : (keyNibs bs).length = 2 * bs.length := by simp [keyNibs]
+
+theorem keyNibs_drop : ∀ (e : Nat) (bs : Raw), (keyNibs bs).drop (2 * e) = keyNibs (bs.drop e)
+  | 0, bs => by simp
+  | e + 1, [] => by simp [keyNibs_nil]
+  | e + 1, b :: bs => by
+    rw [keyNibs_cons, show 2 * (e + 1) = 2 * e + 1 + 1 by omega, List.drop_succ_cons, List.drop_succ_cons,
+      keyNibs_drop e bs, List.drop_succ_cons]
+
+theorem packNibs_keyNibs : ∀ bs : Raw, packNibs (keyNibs bs) = bs
+  | [] => rfl
+  | b :: bs => by
+    rw [keyNibs_cons, packNibs, packNibs_keyNibs bs, show 16 * (b.toNat / 16) + b.toNat % 16 = b.toNat by omega,
+      UInt8.ofNat_toNat]
+
+theorem hp_even (bs : Raw) (e : Nat) :
+    hp ((keyNibs bs).drop (2 * e)) true = UInt8.ofNat 32 :: bs.drop e := by
+  rw [keyNibs_drop]
+  have hl : (keyNibs (bs.drop e)).length % 2 = 0 := by rw [keyNibs_length]; omega
+  simp [hp, hl, packNibs_keyNibs]
+
+theorem hp_odd (bs : Raw) (e : Nat) (he : e < bs.length) :
+    hp ((keyNibs bs).drop (2 * e + 1)) true = UInt8.ofNat (48 + nibOf bs (2 * e + 1)) :: bs.drop (e + 1) := by
+  have hd : (keyNibs bs).drop (2 * e + 1) = bs[e].toNat % 16 :: keyNibs (bs.drop (e + 1)) := by
+    rw [← List.drop_drop, keyNibs_drop, List.drop_eq_getElem_cons he, keyNibs_cons]
+    rfl
+  have hn : nibOf bs (2 * e + 1) = bs[e].toNat % 16 := by
+    unfold nibOf
+    rw [if_neg (by omega), show (2 * e + 1) / 2 = e by omega, List.getD_eq_getElem?_getD,
+      List.getElem?_eq_getElem he]
+    rfl
+  have hl : ((keyNibs (bs.drop (e + 1))).length + 1) % 2 = 1 := by
+    rw [keyNibs_length]; omega
+  rw [hd, hn]
+  simp [hp, hl, packNibs_keyNibs]
+
+theorem byteOf_shr (v : BitVec 64) (r t : Nat) : byteOf (v >>> (8 * r)) t = byteOf v (t + r) := by
+  unfold byteOf
+  rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow, Nat.div_div_eq_div_mul, ← Nat.pow_add,
+    show 8 * r + 8 * t = 8 * (t + r) by omega]
+
+theorem le8_shr_take (v : BitVec 64) (r : Nat) (hr : r < 8) :
+    (le8 (v >>> (8 * r))).take (8 - r) = (le8 v).drop r := by
+  have : r = 0 ∨ r = 1 ∨ r = 2 ∨ r = 3 ∨ r = 4 ∨ r = 5 ∨ r = 6 ∨ r = 7 := by omega
+  rcases this with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+    (simp only [le8, byteOf_shr]; rfl)
+
+theorem byteOf_small (v : BitVec 64) (j m : Nat) (hv : v.toNat < 2 ^ m) (hm : m ≤ 8 * j) : byteOf v j = 0 := by
+  unfold byteOf
+  rw [Nat.div_eq_of_lt (Nat.lt_of_lt_of_le hv (Nat.pow_le_pow_right (by decide) hm))]
+  rfl
+
+theorem shr_lt (v : BitVec 64) (r : Nat) (hr : r ≤ 8) : (v >>> (8 * r)).toNat < 2 ^ (64 - 8 * r) := by
+  rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow, Nat.div_lt_iff_lt_mul (Nat.two_pow_pos _),
+    ← Nat.pow_add, show 64 - 8 * r + 8 * r = 64 by omega]
+  exact v.isLt
+
+theorem le8_len (v : BitVec 64) : (le8 v).length = 8 := rfl
+
+theorem wordBytes_drop (w : Nat → BitVec 64) : ∀ (ws : List Nat) (q r : Nat), q < ws.length → r < 8 →
+    (wordBytes w ws).drop (8 * q + r) = (le8 (w (ws.getD q 0))).drop r ++ wordBytes w (ws.drop (q + 1))
+  | [], _, _, h, _ => by simp at h
+  | x :: xs, 0, r, _, hr => by
+    rw [wordBytes_cons, List.drop_append_of_le_length (by rw [le8_len]; omega)]
+    simp
+  | x :: xs, q + 1, r, h, hr => by
+    rw [wordBytes_cons, List.drop_append, List.drop_of_length_le (by rw [le8_len]; omega), List.nil_append,
+      le8_len, show 8 * (q + 1) + r - 8 = 8 * q + r by omega, wordBytes_drop w xs q r (by simpa using h) hr]
+    simp
+
+theorem idx_getD (kw : WVec 4) (q : Nat) (hq : q < 4) :
+    kw.indices.getD q 0 = (kw.words.getD q default).idx := by
+  obtain ⟨a0, a1, a2, a3, hk⟩ : ∃ a0 a1 a2 a3, kw.words = [a0, a1, a2, a3] := by
+    have := kw.len_eq
+    match kw.words, this with
+    | [a0, a1, a2, a3], _ => exact ⟨a0, a1, a2, a3, rfl⟩
+  simp only [WVec.indices, hk]
+  have : q = 0 ∨ q = 1 ∨ q = 2 ∨ q = 3 := by omega
+  rcases this with h | h | h | h <;> simp [h]
+
+/-- The key's bytes from byte `f` on: the word holding byte `f` shifted down to it, then the
+whole words after it. -/
+def keyRun (kw : WVec 4) (f : Nat) (mk : WWord) : List Seg :=
+  [.r [mk.idx] 0 (8 - f % 8), .r (kw.indices.drop (f / 8 + 1)) 0 (8 * (3 - f / 8))]
+
+theorem keyRun_len (kw : WVec 4) (f : Nat) (hf : f < 32) (mk : WWord) : segsLen (keyRun kw f mk) = 32 - f := by
+  simp only [keyRun, segsLen, Seg.len]; omega
+
+theorem keyRun_eval (w : Nat → BitVec 64) (kw : WVec 4) (f : Nat) (hf : f < 32) (mk : WWord)
+    (hmk : mk.val w = w (kw.indices.getD (f / 8) 0) >>> (8 * (f % 8))) :
+    (keyRun kw f mk).flatMap (Seg.eval w) = (wordBytes w kw.indices).drop f := by
+  have hil : kw.indices.length = 4 := by simp [WVec.indices, kw.len_eq]
+  have h1 : wordBytes w [mk.idx] = le8 (mk.val w) := by simp [wordBytes, WWord.val]
+  have h2 : (wordBytes w (kw.indices.drop (f / 8 + 1))).length ≤ 8 * (3 - f / 8) := by
+    rw [wordBytes_length, List.length_drop, hil]; omega
+  simp only [keyRun, List.flatMap_cons, List.flatMap_nil, Seg.eval, List.drop_zero, List.append_nil]
+  rw [h1, hmk, le8_shr_take _ _ (Nat.mod_lt _ (by decide)), List.take_of_length_le h2,
+    ← wordBytes_drop w kw.indices (f / 8) (f % 8) (by rw [hil]; omega) (Nat.mod_lt _ (by decide)),
+    Nat.div_add_mod]
+
+theorem run_ok_tail (w : Nat → BitVec 64) (ws : List Nat) (pos : Nat) :
+    Seg.Ok w pos (.r ws 0 (8 * ws.length)) := by
+  refine ⟨Nat.zero_le _, by omega, fun j hj => ?_⟩
+  rcases hj with hj | hj
+  · omega
+  · rw [List.getD_eq_getElem?_getD, List.getElem?_eq_none (by rw [wordBytes_length]; omega)]; rfl
+
+theorem keyRun_ok (w : Nat → BitVec 64) (kw : WVec 4) (f : Nat) (hf : f < 32) (mk : WWord)
+    (hmk : mk.val w = w (kw.indices.getD (f / 8) 0) >>> (8 * (f % 8))) (pos : Nat) :
+    segsOk w pos (keyRun kw f mk) := by
+  have hil : kw.indices.length = 4 := by simp [WVec.indices, kw.len_eq]
+  have hr : f % 8 < 8 := Nat.mod_lt _ (by decide)
+  refine ⟨⟨Nat.zero_le _, by simp only [List.length_singleton]; omega, fun j hj => ?_⟩, ?_, trivial⟩
+  · rcases hj with hj | hj
+    · omega
+    · by_cases hj8 : j < 8
+      · rw [wordBytes_getD w _ _ (by simpa using hj8)]
+        have : [mk.idx].getD (j / 8) 0 = mk.idx := by rw [show j / 8 = 0 by omega]; rfl
+        rw [this, show w mk.idx = mk.val w from rfl, hmk, Nat.mod_eq_of_lt hj8]
+        exact byteOf_small _ j _ (shr_lt _ _ (by omega)) (by omega)
+      · rw [List.getD_eq_getElem?_getD, List.getElem?_eq_none (by rw [wordBytes_length]; simp; omega)]; rfl
+  · have hl : (kw.indices.drop (f / 8 + 1)).length = 3 - f / 8 := by rw [List.length_drop, hil]; omega
+    rw [← hl]
+    exact run_ok_tail w _ _
+
+/-- The key's bytes from byte `f` on as segments, over one new word. -/
+def keyRunW (kw : WVec 4) (f : Nat) : SlabM (List Seg) := do
+  let mk ← allocPrivWord
+  emitRow (SlabAndRow.eqLin mk.lin ((kw.words.getD (f / 8) default).shift (.srl (UInt8.ofNat (8 * (f % 8))))))
+  return keyRun kw f mk
+
+theorem keyRunW_noPub (kw : WVec 4) (f : Nat) : Sym.NoPub (keyRunW kw f) :=
+  Sym.NoPub.bind (Sym.NoPub.of fun _ => rfl) fun _ =>
+    Sym.NoPub.bind (Sym.NoPub.of fun _ => rfl) fun _ => Sym.NoPub.pure _
+
+theorem keyRunW_sound (w : Nat → BitVec 64) (kw : WVec 4) (f : Nat) (hf : f < 32) :
+    SlabSound w (keyRunW kw f) (fun ps => ps.flatMap (Seg.eval w) = (wordBytes w kw.indices).drop f ∧
+      (∀ pos, segsOk w pos ps) ∧ segsLen ps = 32 - f) := by
+  unfold keyRunW
+  apply (allocPrivWord_sound w).step; intro mk _
+  apply (emitRow_sound w _).step; intro _ hr
+  apply SlabSound.pure
+  have hmk : mk.val w = w (kw.indices.getD (f / 8) 0) >>> (8 * (f % 8)) := by
+    rw [eqLin_sat_iff, WWord.eval_lin, WWord.eval_shift] at hr
+    have hu : (UInt8.ofNat (8 * (f % 8))).toNat = 8 * (f % 8) := toNat_ofNat_lt (by omega)
+    simp only [SlabShiftOp.eval, hu] at hr
+    rw [if_neg (by omega)] at hr
+    rw [hr, idx_getD kw _ (by omega)]
+    rfl
+  exact ⟨keyRun_eval w kw f hf mk hmk, keyRun_ok w kw f hf mk hmk, keyRun_len kw f hf mk⟩
+
+/-- The length of the RLP string of the leaf's hex-prefix path below `D` branches. -/
+def pathLen (D : Nat) : Nat := if D % 2 = 0 then 34 - D / 2 else 33 - D / 2
+
+/-- The RLP string of the hex-prefix path of the leaf below `D` branches, as segments. -/
+def leafPathW (kw : WVec 4) (D : Nat) : SlabM (List Seg) :=
+  if D % 2 = 0 then do
+    let ps ← keyRunW kw (D / 2)
+    return .c [UInt8.ofNat (128 + (33 - D / 2)), 32] :: ps
+  else do
+    let x ← nibW kw D
+    let hx ← allocPrivWord
+    emitRow (SlabAndRow.eqLin hx.lin (x.lin.xor (SlabLin.const 48#64)))
+    let ps ← keyRunW kw (D / 2 + 1)
+    return .c [UInt8.ofNat (128 + (32 - D / 2))] :: .r [hx.idx] 0 1 :: ps
+
+theorem leafPathW_noPub (kw : WVec 4) (D : Nat) : Sym.NoPub (leafPathW kw D) := by
+  unfold leafPathW
+  split
+  · exact Sym.NoPub.bind (keyRunW_noPub _ _) fun _ => Sym.NoPub.pure _
+  · exact Sym.NoPub.bind (nibW_noPub _ _) fun _ => Sym.NoPub.bind (Sym.NoPub.of fun _ => rfl) fun _ =>
+      Sym.NoPub.bind (Sym.NoPub.of fun _ => rfl) fun _ =>
+      Sym.NoPub.bind (keyRunW_noPub _ _) fun _ => Sym.NoPub.pure _
+
+theorem xor48 : ∀ n, n < 16 → BitVec.ofNat 64 n ^^^ 48#64 = BitVec.ofNat 64 (48 + n) := by decide
+
+theorem leafPathW_sound (w : Nat → BitVec 64) (kw : WVec 4) (D : Nat) (hD : D ≤ 61) :
+    SlabSound w (leafPathW kw D) (fun ps =>
+      ps.flatMap (Seg.eval w) = rlpBytes (hp ((keyNibs (wordBytes w kw.indices)).drop D) true) ∧
+      (∀ pos, segsOk w pos ps) ∧ segsLen ps = pathLen D) := by
+  have hKB : (wordBytes w kw.indices).length = 32 := by simp [wordBytes_length, WVec.indices, kw.len_eq]
+  unfold leafPathW pathLen
+  split
+  · next hev =>
+    apply (keyRunW_sound w kw (D / 2) (by omega)).step; intro ps ⟨he, hok, hl⟩
+    apply SlabSound.pure
+    refine ⟨?_, fun pos => ⟨trivial, hok _⟩, by simp only [segsLen, Seg.len, hl, List.length_cons, List.length_nil]; omega⟩
+    have hDe : (keyNibs (wordBytes w kw.indices)).drop D = (keyNibs (wordBytes w kw.indices)).drop (2 * (D / 2)) := by
+      congr 1; omega
+    rw [hDe, hp_even]
+    have hlen : (UInt8.ofNat 32 :: (wordBytes w kw.indices).drop (D / 2)).length = 33 - D / 2 := by
+      rw [List.length_cons, List.length_drop, hKB]; omega
+    rw [rlpBytes_long (by rw [hlen]; omega) (by rw [hlen]; omega) (fun h => by rw [hlen] at h; omega), hlen]
+    simp only [List.flatMap_cons, Seg.eval, he]
+    rfl
+  · next hod =>
+    apply (nibW_sound w kw D (by omega)).step; intro x hx
+    apply (allocPrivWord_sound w).step; intro hw _
+    apply (emitRow_sound w _).step; intro _ hr
+    apply (keyRunW_sound w kw (D / 2 + 1) (by omega)).step; intro ps ⟨he, hok, hl⟩
+    apply SlabSound.pure
+    have hi := nibOf_lt (wordBytes w kw.indices) D
+    have hv : hw.val w = BitVec.ofNat 64 (48 + nibOf (wordBytes w kw.indices) D) := by
+      rw [eqLin_sat_iff, WWord.eval_lin, eval_xor, WWord.eval_lin, eval_const, hx] at hr
+      rw [hr, xor48 _ hi]
+    have hb1 : wordBytes w [hw.idx] = le8 (hw.val w) := by simp [wordBytes, WWord.val]
+    have hlt : (hw.val w).toNat < 2 ^ 8 := by
+      rw [hv, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]; omega
+    refine ⟨?_, fun pos => ⟨trivial, ⟨Nat.zero_le _, by simp, fun j hj => ?_⟩, hok _⟩,
+      by simp only [segsLen, Seg.len, hl, List.length_cons, List.length_nil]; omega⟩
+    · have hDo : (keyNibs (wordBytes w kw.indices)).drop D =
+          (keyNibs (wordBytes w kw.indices)).drop (2 * (D / 2) + 1) := by congr 1; omega
+      have hno : nibOf (wordBytes w kw.indices) (2 * (D / 2) + 1) = nibOf (wordBytes w kw.indices) D := by
+        congr 1; omega
+      rw [hDo, hp_odd _ _ (by rw [hKB]; omega), hno]
+      have hlen : (UInt8.ofNat (48 + nibOf (wordBytes w kw.indices) D) ::
+          (wordBytes w kw.indices).drop (D / 2 + 1)).length = 32 - D / 2 := by
+        rw [List.length_cons, List.length_drop, hKB]; omega
+      rw [rlpBytes_long (by rw [hlen]; omega) (by rw [hlen]; omega) (fun h => by rw [hlen] at h; omega), hlen]
+      simp only [List.flatMap_cons, Seg.eval, he, hb1, List.drop_zero]
+      have : (le8 (hw.val w)).take 1 = [UInt8.ofNat (48 + nibOf (wordBytes w kw.indices) D)] := by
+        show [byteOf (hw.val w) 0] = _
+        unfold byteOf
+        rw [hv, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+        simp
+      rw [this]
+      rfl
+    · rcases hj with hj | hj
+      · omega
+      · by_cases hj8 : j < 8
+        · rw [hb1]
+          have : (le8 (hw.val w)).getD j 0 = byteOf (hw.val w) j := by
+            have : j = 1 ∨ j = 2 ∨ j = 3 ∨ j = 4 ∨ j = 5 ∨ j = 6 ∨ j = 7 := by omega
+            rcases this with h | h | h | h | h | h | h <;> (subst h; rfl)
+          rw [this]
+          exact byteOf_small _ j 8 hlt (by omega)
+        · rw [List.getD_eq_getElem?_getD, List.getElem?_eq_none (by rw [wordBytes_length]; simp; omega)]; rfl
+
+#assert_std_axioms leafPathW_sound
+
 end Dreggference.Evm.TrieKey
