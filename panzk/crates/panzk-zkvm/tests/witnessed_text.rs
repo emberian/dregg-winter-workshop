@@ -7,7 +7,7 @@
 
 use dsig_binfield::BinTarget;
 use panzk_zkvm::sem_vm::{SemBinPcsPolicy, SemExecution, SemOutcome, SemProveOptions, SemVmProgram};
-use panzk_zkvm::witnessed_text::{STREAM_CELL, str_check_arena, str_check_program};
+use panzk_zkvm::witnessed_text::{REQUEST_EXAMPLE_BYTES, STREAM_CELL, request_example_program, str_check_program, text_arena};
 
 /// A body with the run between `"system":"` and the closing quote; returns the stream and the
 /// run's position and length.
@@ -21,7 +21,7 @@ fn body_with(run: &[u8]) -> (Vec<u8>, u64, u64) {
 }
 
 fn exec(prog: &SemVmProgram, stream: &[u8], pos: u64, len: u64) -> SemExecution {
-    let arena = str_check_arena(prog, stream).unwrap();
+    let arena = text_arena(prog, stream).unwrap();
     prog.execute(0, pos, len, 1 << 40, [0; 4], arena).unwrap()
 }
 
@@ -82,4 +82,61 @@ fn str_check_refuses_runs_that_are_not_canonical_strings() {
     let (stream, pos, _) = body_with(b"ok \\n");
     assert_eq!(exec(&prog, &stream, pos, 4).statement.outcome, SemOutcome::Trap);
     assert_eq!(exec(&prog, &stream, pos, 5).statement.outcome, SemOutcome::Ok);
+}
+
+fn exec_request(prog: &SemVmProgram, request: &[u8]) -> SemExecution {
+    let arena = text_arena(prog, request).unwrap();
+    prog.execute(0, STREAM_CELL, 0, 1 << 40, [0; 4], arena).unwrap()
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> usize {
+    hay.windows(needle.len()).position(|w| w == needle).expect("needle in the request")
+}
+
+#[test]
+fn req_check_accepts_example_request_and_proves() {
+    let prog = request_example_program().unwrap();
+    assert_eq!(prog.regions().iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+        ["req_check", "str_scan_part", "str_scan_full", "str_table", "lit_chain"]);
+    let e = exec_request(&prog, REQUEST_EXAMPLE_BYTES);
+    assert_eq!(e.statement.outcome, SemOutcome::Ok);
+    let proof = prog.prove(&e, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0x5e; 32])).unwrap();
+    prog.verify(&e.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Classical128)).unwrap();
+    println!(
+        "req_check: request {} B, lanes per region {:?}, proof {} B",
+        REQUEST_EXAMPLE_BYTES.len(),
+        e.activation_counts,
+        proof.to_bytes().len()
+    );
+}
+
+#[test]
+fn req_check_refuses_a_changed_literal_byte() {
+    let prog = request_example_program().unwrap();
+    for (needle, at) in [(&b"claude-opus-4-5"[..], 7usize), (&b"Content-Length: "[..], 16), (&b"\"stream\":true"[..], 10), (&b"Host: "[..], 0)] {
+        let mut req = REQUEST_EXAMPLE_BYTES.to_vec();
+        let i = find(&req, needle) + at;
+        req[i] ^= 0x01;
+        assert_eq!(exec_request(&prog, &req).statement.outcome, SemOutcome::Trap, "byte {i} changed");
+    }
+}
+
+#[test]
+fn req_check_refuses_runs_that_break_their_automaton() {
+    let prog = request_example_program().unwrap();
+    // A credential byte that would end the header line.
+    let mut req = REQUEST_EXAMPLE_BYTES.to_vec();
+    let i = find(&req, b"test-credential-") + 4;
+    req[i] = b'\n';
+    assert_eq!(exec_request(&prog, &req).statement.outcome, SemOutcome::Trap);
+    // An escape in the system prompt replaced by a non-canonical one of the same length.
+    let mut req = REQUEST_EXAMPLE_BYTES.to_vec();
+    let i = find(&req, b"\\\"careful") + 1;
+    req[i] = b'/';
+    assert_eq!(exec_request(&prog, &req).statement.outcome, SemOutcome::Trap);
+    // A raw quote inside the user's message.
+    let mut req = REQUEST_EXAMPLE_BYTES.to_vec();
+    let i = find(&req, b"Summarise") + 3;
+    req[i] = b'"';
+    assert_eq!(exec_request(&prog, &req).statement.outcome, SemOutcome::Trap);
 }
