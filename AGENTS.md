@@ -31,29 +31,24 @@ perspective. Check the last review after a restart or context change.
 Coordinate larger reviews to avoid duplicate passes. Small tasks, idle
 windows, and review-only work need no timers or nested rounds of reviewers.
 
-# Builds go through the integrator
+# The integrator: workspace check and heavy jobs
 
-Lanes do not run cargo on the Mac. One agent, xbus peer `integrator`, runs a
-convergence loop over the Mac working tree, uncommitted edits included
-(`scripts/integrator.sh`): every cycle it syncs the tree to hbox, checks the
-whole workspace, runs every registered gate whose crate or a dependency
-changed, and publishes one verdict, `~/.dww-xbus/integrator/verdict.txt`
-(crate checks with errors by owner, each gate green or red at which cycle,
-uncommitted files per lane; a gate due to rerun reads "stale"). A red reaches
-its owner once on the bus. The cycle in flight, its stage and how many builds
-and gates it has done, is `~/.dww-xbus/integrator/progress.txt`.
+Lanes run their own narrow checks and tests on the Mac. One agent, xbus peer
+`integrator` (`scripts/integrator.sh`), syncs the Mac working tree,
+uncommitted edits included, to hbox and on a loop runs
+`cargo check --workspace --all-targets` and the standalone workspaces whose
+files changed. The result is `~/.dww-xbus/integrator/verdict.txt` (errors by
+owner, standalone workspaces, uncommitted files per lane) and
+`latest-errors.txt`; the cycle in flight is `progress.txt`. An owner hears of
+its errors once per change in its error set.
 
-* Register your gate tests once in `scripts/integrator-gates.tsv` (lane,
-  crate, target, features, filters, class, env, args; edit under
-  `xbus lock <you> file:scripts/integrator-gates.tsv`), or send one
-  `test <crate> <target> <filter>` request, which registers it. Name the
-  narrowest test that proves the work; heavy gates run one at a time.
-* Read the verdict instead of asking for checks. When the integrator tells you
-  your files are green, commit them then, by path.
-* One-off things still go by request: `run [-p <crate>] <example> [args]`,
-  `lean <project dir> <targets>`, an SBF build by hand; then
-  `node ~/.dww-xbus/xbus.mjs wait <you> --for-build`.
-* Single-file `lake env lean -M 8000` checks stay with the lanes.
+Send it only what the Mac cannot hold: a run or test over 16 GB, marked
+heavy, or a Lean project build. Wait with
+`node ~/.dww-xbus/xbus.mjs wait <you> --for-build`:
+
+    node ~/.dww-xbus/xbus.mjs send <you> integrator "heavy: test <crate> <target> <filter>... [-- args] [VAR=value]"
+    node ~/.dww-xbus/xbus.mjs send <you> integrator "heavy: run [-p <crate>] [--example|--bin] <name> [-- args]"
+    node ~/.dww-xbus/xbus.mjs send <you> integrator "lean <project dir> <targets>"
 
 # Whole-tree verdict
 
