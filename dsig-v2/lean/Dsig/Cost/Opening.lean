@@ -215,7 +215,8 @@ def Opening.expectedOpened (o : Opening) : List (Opened Float) :=
   | .merged => o.stageLeafBits.map fun h => ⟨expectedDistinct (2 ^ h) q, expectedSiblings h q⟩
   | .canopy => o.stageLeafBits.map fun h => ⟨q, q * (h - o.canopyDepth h).toFloat⟩
 
-/-- The expected bytes of a proof of `claims` claims (`BinPcsParams::expected_proof_bytes`). -/
+/-- The expected bytes of a proof of `claims` claims: what the plan table minimizes
+(`Dsig.Cost.PlanTable`). -/
 def Opening.expectedBytes (o : Opening) (claims : Nat) : Bytes Float :=
   o.bytesWith Nat.toFloat claims o.expectedOpened
 

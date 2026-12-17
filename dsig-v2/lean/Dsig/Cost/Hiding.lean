@@ -95,7 +95,8 @@ def hidingCandidates (n : Nat) (target : Target) (f0 : Nat) : List Candidate :=
       if plan.valid then some ⟨plan, (plan.opening.expectedBytes 1).total⟩ else none
 
 /-- The transparent row of `n` bits at `target`, rate and grinding with the fewest expected bytes at
-one claim, over every schedule (`pcs_plan::best_schedule`'s objective). -/
+one claim, over every schedule of at most six stages (`PlanTable.bestSchedule`'s objective; that
+search covers every stage count). -/
 def bestTransparent (n : Nat) (target : Target) (rate pow : Nat) : Option (Row × Float) :=
   (sizedRows n target rate pow ((List.range 8).map (· + 1))).foldl (fun best r =>
     let b := (Opening.expectedBytes ⟨r, .merged, .full⟩ 1).total

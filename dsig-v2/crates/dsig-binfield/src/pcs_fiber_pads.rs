@@ -796,8 +796,8 @@ fn view_of_fibers(sh: &Shape, subs: &Subspaces, coins: &Coins, fibers: &[Vec<GF2
 /// and a word claim on data words: the opening passes its own check and verifies, a false value
 /// is refused, a prover whose committed table does not satisfy the word claim (it runs the
 /// sum-check on a table that does and opens the committed one) is refused by the query phase,
-/// and the proof's bytes are the transparent opening's of that size, part by part, up to which
-/// fibers the queries opened.
+/// and the proof's bytes are within 5% of a transparent opening's proof of the same table and claim
+/// at that size.
 fn uniform_round_trip(bits: usize, uniform_rows: usize) {
     {
         let plan = if uniform_rows >= uniform::MIN_UNIFORM_ROWS_128 {
@@ -882,20 +882,16 @@ fn uniform_round_trip(bits: usize, uniform_rows: usize) {
         );
 
         let transparent = BinPcsParams::for_target(bits, BinTarget::Classical128).unwrap();
-        let expected = transparent.expected_proof_bytes(1);
-        let parts = plan.params.proof_bytes(1, &OpenedCounts::of(&plan.params, &proof), proof.pow_nonce != 0);
-        let bytes = proof.to_bytes().len() as f64;
-        assert_eq!(parts.total(), bytes);
-        assert_eq!((parts.framing, parts.lane_evals, parts.sumcheck, parts.inner_roots, parts.final_coeffs), (expected.framing, expected.lane_evals, expected.sumcheck, expected.inner_roots, expected.final_coeffs));
-        assert!((bytes - expected.total()).abs() < 0.05 * expected.total(), "{bytes} B against {} B expected of the transparent opening", expected.total());
+        let (_, t_state) = commit(&transparent, &full);
+        let t_proof = open(&transparent, &t_state, &claims, &mut BinTranscript::new(b"uniform")).unwrap();
+        let (bytes, t_bytes) = (proof.to_bytes().len() as f64, t_proof.to_bytes().len() as f64);
+        assert!((bytes - t_bytes).abs() < 0.05 * t_bytes, "{bytes} B against {t_bytes} B of the transparent opening");
         eprintln!(
-            "2^{bits} bits, {uniform_rows} uniform rows of {}: data {} of {} words ({:.1}%), proof {} B (transparent expected {:.0} B)\n  parts {parts:?}",
+            "2^{bits} bits, {uniform_rows} uniform rows of {}: data {} of {} words ({:.1}%), proof {bytes} B (transparent {t_bytes} B)",
             plan.rows(),
             plan.data_words(),
             1usize << k,
             100.0 * plan.data_words() as f64 / (1usize << k) as f64,
-            proof.to_bytes().len(),
-            expected.total()
         );
     }
 }

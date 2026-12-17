@@ -1,18 +1,18 @@
-//! The shapes of the transparent opening [`crate::pcs`]: a calculator and the generated table.
+//! The shapes of the transparent opening [`crate::pcs`]: the generated table.
 //!
 //! A shape is a rate `2^-log_inv_rate`, a fold per stage, a final size `2^final_vars` and
-//! pre-query grinding bits. Under the accounting of [`BinPcsParams`] (which this module does not
-//! change) the rate and the grinding fix the query count, up to the challenge-round count the
-//! QROM envelope charges. [`best_schedule`] finds, for a rate and a grinding level, the folds and
-//! final size with the fewest expected proof bytes ([`BinPcsParams::expected_proof_bytes`]).
-//! Which rate and grinding level a size uses is a trade against prover and verifier time, which
-//! a calculator cannot see; the generator (`examples/binpcs_plan_table.rs`) applies the rule
-//! and writes [`rows`] and the Lean rows (`Dsig.ConcreteSecurity.BinPcsRows`) together.
+//! pre-query grinding bits. Under the accounting of [`BinPcsParams`] the rate and the grinding fix
+//! the query count, up to the challenge-round count the QROM envelope charges. The table is
+//! chosen and written in Lean: `cost-model plan-table-write` (`dsig-v2/lean`,
+//! `Dsig.Cost.PlanTable`) finds each rate and grinding level's byte-optimal folds and final size,
+//! applies the rule that trades proof bytes against the prover and verifier times measured by
+//! `examples/binpcs_plan_table.rs`, and writes [`rows`] and the Lean rows
+//! (`Dsig.ConcreteSecurity.BinPcsShipped`) together.
 //!
 //! The table carries every integer the wire depends on (rate, folds, final size, grinding,
 //! queries), so the opening's parameters are rebuilt from it without floating point.
 
-use crate::pcs::{BinPcsError, BinPcsParams, BinTarget, FINAL_VARS};
+use crate::pcs::{BinPcsError, BinPcsParams, BinTarget};
 
 #[path = "pcs_plan_rows.rs"]
 pub mod rows;
@@ -47,101 +47,6 @@ pub fn plan(bit_vars: usize, target: BinTarget) -> Option<&'static BinPlan> {
 /// its own, the later ones holding more data at more bytes.
 pub fn hiding_plans(bit_vars: usize, target: BinTarget) -> impl Iterator<Item = &'static BinPlan> {
     hiding_rows::HIDING_ROWS.iter().filter(move |p| p.bit_vars == bit_vars && p.target == target)
-}
-
-/// Largest final size and fold the calculator considers (the limits of
-/// [`BinPcsParams::new_with_schedule`]).
-pub const MAX_FINAL_VARS: usize = 12;
-pub const MAX_FOLD: usize = 8;
-
-/// The folds and final size with the fewest expected proof bytes for one claim, at the given
-/// rate and grinding bits; ties go to the fewer stages, then the smaller final size, then the
-/// lexicographically larger fold list. `None` when no schedule reaches the target.
-///
-/// For a fixed final size and stage count the query count is fixed, and the expected bytes
-/// are a sum over stages of a cost that depends only on the stage's fold, its tree size and
-/// whether it is stage 0, so the folds come from a shortest path over (stage, folds so far).
-pub fn best_schedule(bit_vars: usize, target: BinTarget, log_inv_rate: usize, pow_bits: u32) -> Option<BinPcsParams> {
-    let word_vars = bit_vars.checked_sub(6)?;
-    let mut best: Option<(f64, BinPcsParams)> = None;
-    for final_vars in FINAL_VARS..=MAX_FINAL_VARS.min(word_vars.saturating_sub(1)) {
-        let total = word_vars - final_vars;
-        for stages in total.div_ceil(MAX_FOLD)..=total.min(64) {
-            let Some(folds) = shortest_folds(word_vars, log_inv_rate, final_vars, stages, target, pow_bits) else {
-                continue;
-            };
-            let Ok(p) = BinPcsParams::new_with_schedule(bit_vars, log_inv_rate, folds, final_vars, target, pow_bits) else {
-                continue;
-            };
-            let bytes = p.expected_proof_bytes(1).total();
-            if best.as_ref().is_none_or(|(b, _)| bytes < *b) {
-                best = Some((bytes, p));
-            }
-        }
-    }
-    best.map(|(_, p)| p)
-}
-
-/// The fold list of `stages` stages over `word_vars - final_vars` folds that minimizes the
-/// expected bytes at the query count of that stage count.
-fn shortest_folds(
-    word_vars: usize,
-    log_inv_rate: usize,
-    final_vars: usize,
-    stages: usize,
-    target: BinTarget,
-    pow_bits: u32,
-) -> Option<Vec<usize>> {
-    let total = word_vars - final_vars;
-    // Any schedule with this stage count has the queries of the uniform-looking probe.
-    let probe = probe_schedule(total, stages)?;
-    let q = BinPcsParams::new_with_schedule(word_vars + 6, log_inv_rate, probe, final_vars, target, pow_bits).ok()?.queries;
-    let d0 = word_vars + log_inv_rate;
-    let stage_cost = |i: usize, done: usize, k: usize| -> f64 {
-        let leaves = 1usize << (d0 - done - k);
-        let sym = if i == 0 { 8.0 } else { 40.0 };
-        let fibers = crate::accounting::expected_distinct(leaves, q as f64) * (1usize << k) as f64 * sym;
-        fibers + crate::accounting::expected_siblings(leaves, q as f64) * crate::merkle::BIN_DIGEST_BYTES as f64
-    };
-    // cost[i][c]: least cost of stages 0..i having folded c variables.
-    let inf = f64::INFINITY;
-    let mut cost = vec![vec![inf; total + 1]; stages + 1];
-    let mut arg = vec![vec![0usize; total + 1]; stages + 1];
-    cost[0][0] = 0.0;
-    for i in 0..stages {
-        for c in 0..=total {
-            if cost[i][c] == inf {
-                continue;
-            }
-            for k in 1..=MAX_FOLD.min(total - c) {
-                let v = cost[i][c] + stage_cost(i, c, k);
-                // Prefer the larger fold on ties (fewer, wider early stages).
-                if v < cost[i + 1][c + k] || (v == cost[i + 1][c + k] && k > arg[i + 1][c + k]) {
-                    cost[i + 1][c + k] = v;
-                    arg[i + 1][c + k] = k;
-                }
-            }
-        }
-    }
-    if cost[stages][total] == inf {
-        return None;
-    }
-    let mut folds = vec![0; stages];
-    let mut c = total;
-    for i in (0..stages).rev() {
-        folds[i] = arg[i + 1][c];
-        c -= folds[i];
-    }
-    Some(folds)
-}
-
-/// Some schedule of `stages` stages over `total` folds with every fold in `1..=MAX_FOLD`.
-fn probe_schedule(total: usize, stages: usize) -> Option<Vec<usize>> {
-    if stages == 0 || stages > total || total > stages * MAX_FOLD {
-        return None;
-    }
-    let (base, extra) = (total / stages, total % stages);
-    Some((0..stages).map(|i| base + usize::from(i < extra)).collect())
 }
 
 impl BinPcsParams {
@@ -216,16 +121,6 @@ mod tests {
         }
     }
 
-    /// No row is larger than the legacy shape at its size, by the expected bytes.
-    #[test]
-    fn rows_are_no_larger_than_the_legacy_shape() {
-        for row in rows::BIN_PLANS {
-            let p = BinPcsParams::from_row(row).unwrap();
-            let legacy = BinPcsParams::new(row.bit_vars, 2, 3, row.target).unwrap();
-            assert!(p.expected_proof_bytes(1).total() <= legacy.expected_proof_bytes(1).total(), "{row:?}");
-        }
-    }
-
     /// The descriptor (bound into every transcript) tells every row apart, and every row from the
     /// legacy shape at its size.
     #[test]
@@ -244,8 +139,8 @@ mod tests {
         vec![(z.clone(), mle_eval_bits(words, &z))]
     }
 
-    /// Every row up to `2^18` bits opens and verifies a claim; the proof decodes to itself; its
-    /// bytes are the size formula's; a false claim, and a verifier holding the other target's row
+    /// Every row up to `2^18` bits opens and verifies a claim; the proof decodes to itself; a false
+    /// claim, and a verifier holding the other target's row
     /// or the legacy shape, refuse it.
     #[test]
     fn small_rows_round_trip_and_refuse_other_shapes() {
@@ -259,8 +154,6 @@ mod tests {
                 let proof = pcs::open(&p, &state, &claims, &mut BinTranscript::new(b"plan-rt")).unwrap();
                 let wire = proof.to_bytes();
                 assert_eq!(pcs::BinPcsProof::from_bytes(&wire).as_ref(), Some(&proof));
-                let formula = p.proof_bytes(1, &OpenedCounts::of(&p, &proof), proof.pow_nonce != 0).total();
-                assert_eq!(formula, wire.len() as f64, "n = {n} {target:?}");
                 pcs::verify(&p, &comm, &claims, &proof, &mut BinTranscript::new(b"plan-rt")).unwrap();
 
                 let mut bad = claims.clone();
