@@ -3,8 +3,8 @@ import PanZk.Zkvm.SemVmChaCha
 /-! # `PanZk.Zkvm.SemVmChaChaBook` — the book `chachaBook` around the hosted ChaCha20 block
 
 The hosted circuit and its soundness are in `PanZk.Zkvm.SemVmChaCha`; this module holds what
-needs the kernel to run the region compiler or the circuit (more memory than the circuit's
-soundness, so the record book, which only hosts the block, does not import it).
+is about the region around the block (the record book, which only hosts the block, does not
+import it).
 
 * The book `chachaBook`: region `chacha_root` reads, for each of `arg1` blocks, eleven arena
   cells at `arg0 + 11 k` (key, counter and nonce, plaintext, expected ciphertext) and calls region
@@ -12,8 +12,11 @@ soundness, so the record book, which only hosts the block, does not import it).
   when its output differs from the expected words.
 * `chachaLane_block`: in a satisfying enabled lane of the region `chachaBlockSrc`, the log is one
   block query on the lane's first fourteen input words, answered by their ciphertext.
-* Teeth: the RFC 8439 section 2.3.2 lane satisfies the hosted circuit; the same lane with one
-  ciphertext bit flipped does not. -/
+* Teeth: on the RFC 8439 section 2.3.2 lane the specification's ciphertext is the lane's output
+  words (`tooth_rfc_block`), and the same lane with one ciphertext bit flipped fails the hosted
+  circuit. That the whole lane, round sums included, satisfies the circuit is
+  `tooth_rfc_lane_sat` in `PanZk.Zkvm.SemVmChaChaLaneKat`: it makes the kernel build the emitted
+  rows, which nothing else here does. -/
 
 namespace PanZk.Zkvm.SemVmChaCha
 
@@ -31,7 +34,7 @@ set_option autoImplicit false
 are the block's inputs (key, counter and nonce, plaintext), carried inputs `12 .. 20` the expected
 ciphertext. It hosts the block, traps when any output word differs from its expected word, and
 returns the first ciphertext word. -/
-def chachaBlockSrc : SemSrc := SP.regionC 1 "chacha_block" 1 20 do
+def chachaBlockProg : SP Nat := do
   let ins := (List.range 14)
   let outs ← SP.block chachaBlock ins
   let mut acc ← SP.xor (outs.getD 0 0) 14
@@ -41,6 +44,8 @@ def chachaBlockSrc : SemSrc := SP.regionC 1 "chacha_block" 1 20 do
   let bad ← SP.neZero acc
   SP.trapIf bad
   return outs.getD 0 0
+
+def chachaBlockSrc : SemSrc := SP.regionC 1 "chacha_block" 1 20 chachaBlockProg
 
 /-- `chacha_root` (region 0): while `arg1 ≠ 0`, read the eleven cells at `arg0 .. arg0 + 11`,
 call `chacha_block` on their words, and call itself on `(arg0 + 11, arg1 - 1)`; returns the xor of
@@ -101,9 +106,19 @@ theorem fold_silent_log : ∀ (ops : List SOp) (p : ESt × List Dsig.BinField.Bi
     rw [hx]
     exact estep_silent_log p.1 op h.1
 
+/-- The region's operations are its program's, whatever slot base `SP.regionC` settles on. -/
+theorem chachaBlockSrc_run :
+    chachaBlockSrc.ops = (chachaBlockProg.run { nvals := 2 + 20, nexts := 0, ops := [] }).2.ops.reverse := by
+  unfold chachaBlockSrc SP.regionC
+  dsimp only
+  split <;> rfl
+
+/-- The first operation is the hosted block. By unfolding the program: deciding this equation
+would compare the hosted circuit with itself field by field, which evaluates the whole circuit. -/
 theorem chachaBlockSrc_ops :
     chachaBlockSrc.ops = .block chachaBlock (List.range 14) :: chachaBlockSrc.ops.tail := by
-  decide +kernel
+  rw [chachaBlockSrc_run]
+  with_unfolding_all rfl
 
 theorem chachaBlockSrc_tail_silent : chachaBlockSrc.ops.tail.all opSilent = true := by
   decide +kernel
@@ -201,8 +216,9 @@ def rfcLane : List (BitVec 64) :=
 
 def rfcW (i : Nat) : BitVec 64 := rfcLane.getD i 0#64
 
-/-- **The known-answer lane satisfies the hosted block.** -/
-theorem tooth_rfc_lane_sat : chachaBlockCircuit.Sat rfcW := by
+/-- **RFC 8439's block on the specification.** The ciphertext words `chachaOut` computes from the
+lane's fourteen inputs are the lane's output words. -/
+theorem tooth_rfc_block : ∀ i : Fin 8, chachaOut rfcW i = rfcW (174 + i.val) := by
   decide +kernel
 
 /-- Its output words are RFC 8439's keystream block `10 f1 e7 e4 d1 3b 59 15 ...`. -/
@@ -212,13 +228,23 @@ theorem tooth_rfc_lane_keystream :
        0x09aa9f07466482d2#64, 0xa2028bd905d7c214#64, 0xb94e16ded19c12b5#64, 0x4e3c50a2e883d0cb#64] := by
   decide +kernel
 
-/-- **The same lane with one ciphertext bit flipped fails the hosted block.** -/
+/-- **The same lane with one ciphertext bit flipped fails the hosted block.** From soundness: a
+satisfying lane holds `chachaOut` of its inputs at word `177`, which `tooth_rfc_block` gives as the
+unflipped word. -/
 theorem tooth_rfc_lane_flip_unsat :
     ¬ chachaBlockCircuit.Sat (fun i => if i = 177 then rfcW i ^^^ 1#64 else rfcW i) := by
+  intro h
+  have hs := chachaBlock_sound _ h ⟨3, by decide⟩
+  have hc : chachaOut (fun i => if i = 177 then rfcW i ^^^ 1#64 else rfcW i) = chachaOut rfcW :=
+    chachaOut_congr fun k hk => by
+      have : k ≠ 177 := by omega
+      simp only [this, ↓reduceIte]
+  rw [hc, tooth_rfc_block] at hs
+  revert hs
   decide +kernel
 
 end PanZk.Zkvm.SemVmChaCha
 
 #assert_std_axioms PanZk.Zkvm.SemVmChaCha.chachaLane_block
-#assert_std_axioms PanZk.Zkvm.SemVmChaCha.tooth_rfc_lane_sat
+#assert_std_axioms PanZk.Zkvm.SemVmChaCha.tooth_rfc_block
 #assert_std_axioms PanZk.Zkvm.SemVmChaCha.tooth_rfc_lane_flip_unsat
