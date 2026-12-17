@@ -6,8 +6,10 @@ import Dsig.Verifier.WiringSumsSplit
 
 `Dsig.Verifier.WiringC` is the scalar code `dsig-slab` links; its operations
 act on handles and on tokens of a scratch list. Here they act on a field `F`
-itself and on a `List F` (`Model`): the field operations, the coordinates of
-a point, `eq` as `eqVec` of the coordinates it names, and the scratch list
+itself and on a `List F` (`Model`): the field operations, the zero test as
+equality with zero (`mulz_def`: a product skipped for a zero factor is the
+product), the coordinates of a point, `eq` as `eqVec` of the coordinates it
+names, and the scratch list
 with `push` appending and `get` reading an entry (zero past the end). That
 the Rust operations compute these (products and sums of `GF(2^320)`, tables
 of `eq`, a list that refuses a stale token) is outside the proof, as in
@@ -81,7 +83,7 @@ abbrev Model (_ : Env F) : Type := F
 def vec (x : List F) (b n : UInt64) : List F :=
   (List.range n.toNat).map fun u => x.getD (b + UInt64.ofNat u).toNat zero
 
-instance instModel (env : Env F) : Ops (Model env) (List F) where
+noncomputable instance instModel (env : Env F) : Ops (Model env) (List F) where
   mul a b := (mul a b : F)
   add a b := (add a b : F)
   zero := (zero : F)
@@ -92,6 +94,7 @@ instance instModel (env : Env F) : Ops (Model env) (List F) where
   push t h := t ++ [h]
   get t i := t.getD i.toNat (zero : F)
   len t := UInt64.ofNat t.length
+  isZero v := @decide ((v : F) = (CommRingOps.zero : F)) (Classical.propDecidable _)
 
 section model
 
@@ -108,6 +111,15 @@ variable {env : Env F}
 @[simp] theorem get_def (t : List F) (i : UInt64) :
     (Ops.get t i : Model env) = t.getD i.toNat (zero : F) := rfl
 @[simp] theorem len_def (t : List F) : Ops.len (H := Model env) t = UInt64.ofNat t.length := rfl
+theorem isZero_def (a : Model env) :
+    Ops.isZero a = @decide ((a : F) = CommRingOps.zero) (Classical.propDecidable _) := rfl
+
+/-- A product the code skips for a zero first factor is the product. -/
+@[simp] theorem mulz_def (a b : Model env) : (mulz a b : Model env) = (mul (a : F) b : F) := by
+  unfold mulz
+  split
+  · next h => rw [@of_decide_eq_true _ (Classical.propDecidable _) h]; exact (LawfulCommRing.zero_mul _).symm
+  · rfl
 
 end model
 
@@ -312,7 +324,7 @@ theorem term_W {t : List F} {row L s : UInt64} {W : Bool → Nat → F}
   · have hc : (2 * nc + b2u e - (b2u bb + if u = true then s else 0)).toNat =
         2 * nc.toNat + boolNat e - (boolNat bb + (if u then s.toNat else 0)) := by
       rw [u_sub (by rw [htt, hm]; exact h.1), htt, hm]
-    rw [ite_eq_left_of_eq_true _ _ (eq_true (hcond.2 h)), ite_eq_left_of_eq_true _ _ (eq_true h), mul_def, src_W hW hb _ _ _ _ (by rw [hc]; exact h.2), hc]
+    rw [ite_eq_left_of_eq_true _ _ (eq_true (hcond.2 h)), ite_eq_left_of_eq_true _ _ (eq_true h), mulz_def, src_W hW hb _ _ _ _ (by rw [hc]; exact h.2), hc]
   · rw [ite_eq_right_of_eq_false _ _ (eq_false (fun h' => h (hcond.1 h'))),
       ite_eq_right_of_eq_false _ _ (eq_false h), zero_def]
 
@@ -838,7 +850,7 @@ theorem affine_eq (zb K wb n base s count : UInt64) (ht : t.length < 2 ^ 62)
   apply sumTo_congr
   intro c hc'
   have hc64 : (UInt64.ofNat c).toNat = c := u_ofNat (by omega)
-  rw [mul_def, cell_W hW (by rw [hrow, hL]; simp; omega) _ _ (by rw [hc64, hL]; exact hc'), eq_def,
+  rw [mulz_def, cell_W hW (by rw [hrow, hL]; simp; omega) _ _ (by rw [hc64, hL]; exact hc'), eq_def,
     hc64, hcnt, hfull, ← vec_take env.x wb n K hKn, pathSum_take, ← vec_drop env.x wb n K hKn,
     u_add (by rw [u_shr _ _ hK, hc64]; have := Nat.div_le_self base.toNat (2 ^ K.toNat); omega),
     u_shr _ _ hK, hc64]
@@ -900,19 +912,20 @@ theorem strideSum_eq (zb K wb n base stride count : UInt64) (ht : t.length < 2 ^
     apply sumTo_congr
     intro k hk
     have hk64 : k < 2 ^ 64 := Nat.lt_trans hk count.toNat_lt
-    rw [mul_def, eq_def, eq_def, u_ofNat hk64, toNat_add_mul _ _ _ hk64,
+    rw [mulz_def, eq_def, eq_def, u_ofNat hk64, toNat_add_mul _ _ _ hk64,
       WiringSumsSplit.eqVec_mod64 _ (by rw [vec_length]; exact hn)]
+    exact LawfulCommRing.mul_comm _ _
 
-/-- The compiled strided side is the sum. -/
-theorem stridedSide_eq (rkb K rbb B wb n start stride count width : UInt64)
+/-- The strided side's automaton and term-by-term branches compute the sum. -/
+theorem stridedSideCore_eq (rkb K rbb B wb n start stride count width : UInt64)
     (ht : t.length < 2 ^ 61) (hn : n.toNat ≤ 64) :
     ∃ tail : List F,
-      stridedSide (H := Model env) t rkb K rbb B wb n start stride count width = t ++ tail ∧
+      stridedSideCore (H := Model env) t rkb K rbb B wb n start stride count width = t ++ tail ∧
       tail.length ≤ 2 ^ 43 ∧
       top (H := Model env) (t ++ tail) =
         WiringSums.stridedSide (vec env.x rkb K) (vec env.x rbb B) (vec env.x wb n)
           start.toNat stride.toNat count.toNat width.toNat := by
-  unfold stridedSide
+  unfold stridedSideCore
   simp only []
   split
   · rename_i h
@@ -998,8 +1011,85 @@ theorem stridedSide_eq (rkb K rbb B wb n start stride count width : UInt64)
     have hidx : (start + UInt64.ofNat k * stride + UInt64.ofNat b).toNat =
         (start.toNat + k * stride.toNat + b) % 2 ^ 64 := by
       rw [UInt64.toNat_add, toNat_add_mul _ _ _ hk64, u_ofNat hb64, Nat.mod_add_mod]
-    rw [mul_def, mul_def, eq_def, eq_def, eq_def, u_ofNat hk64, u_ofNat hb64, hidx,
+    rw [mulz_def, mul_def, eq_def, eq_def, eq_def, u_ofNat hk64, u_ofNat hb64, hidx,
       WiringSumsSplit.eqVec_mod64 _ (by rw [vec_length]; exact hn)]
+    exact LawfulCommRing.mul_comm _ _
+
+/-- A strided side whose positions all share their bits from `h` on with `start`, at a point
+whose coordinates from `h` on give that common part the factor zero, sums to zero. -/
+theorem stridedSide_far (ρ rk rb : List F) (start stride count width h : Nat) (hh : h ≤ ρ.length)
+    (hc : 0 < count) (hw : 0 < width)
+    (hlast : (start + (count - 1) * stride + (width - 1)) / 2 ^ h = start / 2 ^ h)
+    (hz : eqVec (ρ.drop h) (start / 2 ^ h) = (CommRingOps.zero : F)) :
+    WiringSums.stridedSide rk rb ρ start stride count width = CommRingOps.zero := by
+  unfold WiringSums.stridedSide
+  rw [← sumTo_zero (F := F) count]
+  apply sumTo_congr
+  intro k hk
+  rw [← sumTo_zero (F := F) width]
+  apply sumTo_congr
+  intro b hb
+  have hk' : k * stride ≤ (count - 1) * stride := Nat.mul_le_mul_right _ (by omega)
+  have hlo : start / 2 ^ h ≤ (start + k * stride + b) / 2 ^ h := Nat.div_le_div_right (by omega)
+  have hhi : (start + k * stride + b) / 2 ^ h ≤ start / 2 ^ h := by
+    rw [← hlast]; exact Nat.div_le_div_right (by omega)
+  rw [WiringSumsSplit.eqVec_split ρ h _ hh, show (start + k * stride + b) / 2 ^ h = start / 2 ^ h by omega,
+    hz, mul_zero, mul_zero]
+
+/-- The compiled strided side is the sum: `stridedSideCore_eq`, or zero by `stridedSide_far` where
+the code skips it. -/
+theorem stridedSide_eq (rkb K rbb B wb n start stride count width : UInt64)
+    (ht : t.length < 2 ^ 61) (hn : n.toNat ≤ 64) :
+    ∃ tail : List F,
+      stridedSide (H := Model env) t rkb K rbb B wb n start stride count width = t ++ tail ∧
+      tail.length ≤ 2 ^ 43 ∧
+      top (H := Model env) (t ++ tail) =
+        WiringSums.stridedSide (vec env.x rkb K) (vec env.x rbb B) (vec env.x wb n)
+          start.toNat stride.toNat count.toNat width.toNat := by
+  unfold stridedSide
+  simp only []
+  split
+  · rename_i h
+    simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, bne_iff_ne, ne_eq] at h
+    obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨hc, hw⟩, hst⟩, hsd⟩, hct⟩, hwd⟩, hh64⟩, hhn⟩, hsh⟩, hz⟩ := h
+    refine ⟨[_], rfl, by simp, ?_⟩
+    rw [top_append _ _ (by omega)]
+    generalize hH : bitLen (start ^^^ (start + (count - 1) * stride + (width - 1))) = H at hh64 hhn hsh hz
+    have hH' : H.toNat < 64 := UInt64.lt_iff_toNat_lt.1 hh64
+    have hHn : H.toNat ≤ n.toNat := UInt64.le_iff_toNat_le.1 hhn
+    have hc' : 0 < count.toNat := by
+      rcases Nat.eq_zero_or_pos count.toNat with e | e
+      · exact absurd (UInt64.toNat_inj.mp (by rw [e]; rfl)) hc
+      · exact e
+    have hw' : 0 < width.toNat := by
+      rcases Nat.eq_zero_or_pos width.toNat with e | e
+      · exact absurd (UInt64.toNat_inj.mp (by rw [e]; rfl)) hw
+      · exact e
+    have hst' : start.toNat < 2 ^ 62 := by
+      have := UInt64.lt_iff_toNat_lt.1 hst; rwa [pow2_toNat 62 (by decide)] at this
+    have hsd' : stride.toNat < 2 ^ 30 := by
+      have := UInt64.lt_iff_toNat_lt.1 hsd; rwa [pow2_toNat 30 (by decide)] at this
+    have hct' : count.toNat ≤ 2 ^ 30 := by
+      have := UInt64.le_iff_toNat_le.1 hct; rwa [pow2_toNat 30 (by decide)] at this
+    have hwd' : width.toNat ≤ 2 ^ 30 := by
+      have := UInt64.le_iff_toNat_le.1 hwd; rwa [pow2_toNat 30 (by decide)] at this
+    have hc1 : (count - 1).toNat = count.toNat - 1 := u_sub (by simp only [UInt64.reduceToNat]; omega)
+    have hw1 : (width - 1).toNat = width.toNat - 1 := u_sub (by simp only [UInt64.reduceToNat]; omega)
+    have hm : (count.toNat - 1) * stride.toNat ≤ 2 ^ 30 * 2 ^ 30 :=
+      Nat.mul_le_mul (by omega) (by omega)
+    have hmul : ((count - 1) * stride).toNat = (count.toNat - 1) * stride.toNat := by
+      rw [u_mul (by rw [hc1]; omega), hc1]
+    have hlast : (start + (count - 1) * stride + (width - 1)).toNat =
+        start.toNat + (count.toNat - 1) * stride.toNat + (width.toNat - 1) := by
+      rw [u_add (by rw [u_add (by rw [hmul]; omega), hmul, hw1]; omega), u_add (by rw [hmul]; omega),
+        hmul, hw1]
+    have hsh' := congrArg UInt64.toNat hsh
+    rw [u_shr _ _ hH', u_shr _ _ hH', hlast] at hsh'
+    rw [isZero_def] at hz
+    have hz := @of_decide_eq_true _ (Classical.propDecidable _) hz
+    rw [eq_def, u_shr _ _ hH', ← vec_drop env.x wb n H hHn] at hz
+    exact (stridedSide_far _ _ _ _ _ _ _ _ (by rw [vec_length]; exact hHn) hc' hw' hsh'.symm hz).symm
+  · exact stridedSideCore_eq env _ _ _ _ _ _ _ _ _ _ _ ht hn
 
 end kernels2
 

@@ -7,7 +7,9 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     #[cfg(feature = "lean-wiring")]
     lean_c_link::link(
-        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lean"),
+        // The manifest directory of this run, not of the build script's compilation: a target
+        // directory shared by two checkouts reuses one build script binary for both.
+        &std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../../lean"),
         "Dsig/Verifier/WiringC.lean",
         &[
             ("sw_stride_sum", "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)"),

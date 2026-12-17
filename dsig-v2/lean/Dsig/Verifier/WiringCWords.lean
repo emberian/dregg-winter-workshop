@@ -532,7 +532,7 @@ theorem itemVars_toNat (j : UInt64) (hj : j.toNat < nItemsW (decode env.w)) :
   rw [nItems_decode] at hj
   obtain ⟨hc, hwd⟩ := item_toNat hw j hj
   rw [itemAt_eq _ _ (by rw [nItems_decode]; exact hj)]
-  unfold itemVars itemOn itemB itemK
+  unfold itemVars; dsimp only
   have hon : (itemCount (Model env) j != 0 && itemWidth (Model env) j != 0) =
       decide (cntOf (decode env.w) j.toNat ≠ 0 ∧ widthOf (decode env.w) j.toNat ≠ 0) := by
     rw [Bool.eq_iff_iff]
