@@ -88,6 +88,60 @@ theorem transferSpec_shape : transferSpec.plan.loads.length = 2 ∧ transferSpec
   decide +kernel
 
 set_option maxRecDepth 100000 in
+/-- `transfer_proved` from the transfer path's conclusion on words `pub` with values `vs`, for the
+transfer path inside a larger circuit (`Weth9Tx`). `hP` is `lowerPath_body_sound` of
+`transferSpec`; the other hypotheses are `transfer_proved`'s, about `vs`. -/
+theorem transfer_of {w : Nat → BitVec 64} (pub : List WWord) (hlen : pub.length = transferSpec.size)
+    (hP : ∀ env, PathHyp w env transferSpec pub → PathConcl w env transferSpec pub)
+    (ctx : CallContext) (hcode : ctx.code = code) (args : Bytes) (hargs : args.length = 64)
+    (hcd : ctx.calldata = [0xa9, 0x05, 0x9c, 0xbb] ++ args)
+    (s : Frame.State) (hs : s.machine.stack = []) (hm : s.machine.memory = .empty)
+    (hvalue : pubNat (pub.map (·.val w)) 0 = ctx.value.toNat)
+    (hcaller : pubNat (pub.map (·.val w)) 1 = ctx.caller.toU256.toNat)
+    (hwad : pubNat (pub.map (·.val w)) 2 = (Bytes.toU256 (ctx.calldata.sliceD 36 32 0)).toNat)
+    (hto : pubNat (pub.map (·.val w)) 3 = (Bytes.toU256 (ctx.calldata.sliceD 4 32 0)).toNat)
+    (hreadA : (storeOf ctx s (Nat.toU256 (pubNat (pub.map (·.val w)) 4))).toNat = pubNat (pub.map (·.val w)) 6)
+    (hreadB : (storeOf ctx s (Nat.toU256 (pubNat (pub.map (·.val w)) 5))).toNat = pubNat (pub.map (·.val w)) 7) :
+    Res.of (Frame.run ⟨0, ctx, s⟩) = .halted ∨
+      ∃ e', Res.of (Frame.run ⟨0, ctx, s⟩) = .finished (Nat.toU256 1).toBytes e' ∧
+        storeOf ctx e' = applyPairs
+          [(Nat.toU256 (pubNat (pub.map (·.val w)) 8), Nat.toU256 (pubNat (pub.map (·.val w)) 9)),
+           (Nat.toU256 (pubNat (pub.map (·.val w)) 10), Nat.toU256 (pubNat (pub.map (·.val w)) 11))]
+          (storeOf ctx s) := by
+  have hw := transfer_walk
+  have hsh := transferSpec_shape
+  generalize transferPath = p at hw hsh
+  obtain ⟨cs, t'⟩ := p
+  obtain ⟨hnl, hcs, houts, hwl, hleaf⟩ := hsh
+  rw [transfer_rel ctx hcode args hargs hcd s hs hm]
+  have := path_statement_of hw transferSpec hcs [.lit 1] houts hleaf pub hlen hP
+    ⟨ctx, storeOf ctx s⟩ ?_ ?_ (strip s) rfl
+  · rcases this with h | ⟨e', h, hst⟩
+    · exact Or.inl h
+    · right
+      refine ⟨e', h, ?_⟩
+      · rw [hst, hwl]
+        have hnb : transferSpec.nb = 4 := by unfold PathSpec.nb; rw [transferSpec_base]; rfl
+        have hnl' : transferSpec.nl = 2 := hnl
+        rw [hnb, hnl']
+        rfl
+  · intro j e he
+    rw [transferSpec_base] at he
+    match j, he with
+    | 0, he => cases he; exact hvalue
+    | 1, he => cases he; exact hcaller
+    | 2, he => cases he; exact hwad
+    | 3, he => cases he; exact hto
+  · intro j hj
+    have hnb : transferSpec.nb = 4 := by unfold PathSpec.nb; rw [transferSpec_base]; rfl
+    have hnl' : transferSpec.nl = 2 := hnl
+    rw [hnb, hnl']
+    rw [hnl'] at hj
+    match j, hj with
+    | 0, _ => exact hreadA
+    | 1, _ => exact hreadB
+
+set_option maxRecDepth 100000 in
 /-- **A proof of WETH9's transfer circuit pins the deployed contract's run.** If a witness
 satisfies `transferCircuit` with public words `pubIo`, then for every call context running the
 deployed WETH9 bytes on `transfer` call data and every frame state at its first instruction
@@ -118,41 +172,15 @@ theorem transfer_proved {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
         storeOf ctx e' = applyPairs
           [(Nat.toU256 (pubNat pubIo 8), Nat.toU256 (pubNat pubIo 9)),
            (Nat.toU256 (pubNat pubIo 10), Nat.toU256 (pubNat pubIo 11))] (storeOf ctx s) := by
-  have hw := transfer_walk
-  have hsh := transferSpec_shape
-  generalize transferPath = p at hw hsh
-  obtain ⟨cs, t'⟩ := p
-  obtain ⟨hnl, hcs, houts, hwl, hleaf⟩ := hsh
   unfold transferCircuit at hsat
-  rw [transfer_rel ctx hcode args hargs hcd s hs hm]
-  have := path_statement hw transferSpec hcs [.lit 1] houts hleaf transferSpec_ok hsat
-    ⟨ctx, storeOf ctx s⟩ ?_ ?_ (strip s) rfl
-  · rcases this with h | ⟨e', h, hst⟩
-    · exact Or.inl h
-    · right
-      refine ⟨e', h, ?_⟩
-      · rw [hst, hwl]
-        have hnb : transferSpec.nb = 4 := by unfold PathSpec.nb; rw [transferSpec_base]; rfl
-        have hnl' : transferSpec.nl = 2 := hnl
-        rw [hnb, hnl']
-        rfl
-  · intro j e he
-    rw [transferSpec_base] at he
-    match j, he with
-    | 0, he => cases he; exact hvalue
-    | 1, he => cases he; exact hcaller
-    | 2, he => cases he; exact hwad
-    | 3, he => cases he; exact hto
-  · intro j hj
-    have hnb : transferSpec.nb = 4 := by unfold PathSpec.nb; rw [transferSpec_base]; rfl
-    have hnl' : transferSpec.nl = 2 := hnl
-    rw [hnb, hnl']
-    rw [hnl'] at hj
-    match j, hj with
-    | 0, _ => exact hreadA
-    | 1, _ => exact hreadB
+  obtain ⟨hpub, hP⟩ := SlabM.run_sound (lowerPath_sound w transferSpec transferSpec_ok) hsat
+  generalize ((lowerPath transferSpec).run SlabSt.empty).1 = pub at hpub hP
+  have hvals : pubIo = pub.words.map (·.val w) := hpub
+  subst hvals
+  exact transfer_of pub.words pub.len_eq hP ctx hcode args hargs hcd s hs hm hvalue hcaller hwad hto
+    hreadA hreadB
 
-#assert_std_axioms transfer_proved
+#assert_std_axioms transfer_of transfer_proved
 
 /-! ## Reverting paths -/
 

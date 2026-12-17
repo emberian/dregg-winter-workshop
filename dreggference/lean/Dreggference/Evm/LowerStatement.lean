@@ -128,30 +128,29 @@ theorem flatMap_pair_length : ∀ ws : List (Expr × Expr),
       List.length_nil]
     omega
 
-/-- **An accepted path circuit pins the run.** `hw`, `hcs`, `houts`, `hleaf` and `hok` are facts
-about the lifted tree and the path's spec, which an instance proves by kernel evaluation
-(`Weth9Prove`); `hsat` is the proof's verification; `hatoms` and `hreads` are what the verifier
-checks of the published words against the call and against the pre-state storage openings. -/
-theorem path_statement {t : Tree} {ds : List Bool} {cs : List (Expr × Bool)} {t' : Tree}
+/-- **What a path circuit's conclusion says about the run.** The words `pub` of a path circuit
+(`lowerPath`, or the same body inside a larger circuit), with values `vs`: if for every
+environment agreeing with them the path's conclusion holds (`hP`, which `lowerPath_body_sound`
+gives), then for an environment whose atoms and entry storage are those words, the tree's run
+halts exceptionally or ends as the path's leaf with the words' writes. `hw`, `hcs`, `houts` and
+`hleaf` are facts about the lifted tree, which an instance proves by kernel evaluation;
+`hatoms` and `hreads` relate the words to the call and to the entry storage. -/
+theorem path_statement_of {t : Tree} {ds : List Bool} {cs : List (Expr × Bool)} {t' : Tree}
     (hw : t.walk ds = some (cs, t')) (P : PathSpec) (hcs : P.conds = cs)
     (rd : List Expr) (houts : P.outs = (t'.writes.flatMap fun (k, v) => [k, v]) ++ rd)
-    {o : Ending} {d : Data} {n : Nat} (hleaf : t'.leaf = some (o, d, n)) (hok : P.Ok = true)
-    {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
-    (hsat : (SlabM.build (lowerPath P)).Sat pubIo w) (env : Env)
-    (hatoms : ∀ j e, P.plan.base[j]? = some e → pubNat pubIo j = (e.eval env).toNat)
-    (hreads : ∀ j, j < P.nl →
-      (env.store (Nat.toU256 (pubNat pubIo (P.nb + j)))).toNat = pubNat pubIo (P.nb + P.nl + j))
+    {o : Ending} {d : Data} {n : Nat} (hleaf : t'.leaf = some (o, d, n))
+    {w : Nat → BitVec 64} (pub : List WWord) (hlen : pub.length = P.size)
+    (hP : ∀ env, PathHyp w env P pub → PathConcl w env P pub) (env : Env)
+    (hatoms : ∀ j e, P.plan.base[j]? = some e → pubNat (pub.map (·.val w)) j = (e.eval env).toNat)
+    (hreads : ∀ j, j < P.nl → (env.store (Nat.toU256 (pubNat (pub.map (·.val w)) (P.nb + j)))).toNat =
+      pubNat (pub.map (·.val w)) (P.nb + P.nl + j))
     (e : Frame.State) (hst : storeOf env.ctx e = env.store) :
     t.run env e = .halted ∨ ∃ e', t.run env e = o.res ((d.bytes env).take n) e' ∧
-      storeOf env.ctx e' = applyPairs (pubWrites pubIo (P.nb + 2 * P.nl) t'.writes.length) env.store := by
-  obtain ⟨hpub, hP⟩ := SlabM.run_sound (lowerPath_sound w P hok) hsat
-  generalize hpubDef : ((lowerPath P).run SlabSt.empty).1 = pub at hpub hP
-  have hvals : pubIo = pub.words.map (·.val w) := hpub
-  have hlen : pub.words.length = P.size := pub.len_eq
+      storeOf env.ctx e' = applyPairs (pubWrites (pub.map (·.val w)) (P.nb + 2 * P.nl) t'.writes.length)
+        env.store := by
   have hsize : P.size = 4 * (P.plan.base.length + 2 * P.plan.loads.length + P.outs.length) := rfl
-  have hch : ∀ i, linsVal w (chunk pub.words i) = pubNat pubIo i := by
-    intro i; rw [linsVal_chunk, ← hvals]
-  have hyp : PathHyp w env P pub.words := by
+  have hch : ∀ i, linsVal w (chunk pub i) = pubNat (pub.map (·.val w)) i := linsVal_chunk w pub
+  have hyp : PathHyp w env P pub := by
     refine ⟨fun e' c hm => ?_, fun k kc vc hm => ?_⟩
     · obtain ⟨j, hj, rfl⟩ := mkIns_get hm
       have hjl : j < P.plan.base.length := (List.getElem?_eq_some_iff.mp hj).1
@@ -176,10 +175,32 @@ theorem path_statement {t : Tree} {ds : List Bool} {cs : List (Expr × Bool)} {t
     have hget : P.outs[j]? = some ex := by
       rw [houts, List.getElem?_append_left (by rw [flatMap_pair_length]; exact hj)]
       exact hex
-    have hmem := mkIns_of_get (pub := pub.words) (i := P.nb + 2 * P.nl) hget
+    have hmem := mkIns_of_get (pub := pub) (i := P.nb + 2 * P.nl) hget
     rw [← hch]
     exact hc.outs ex _ hmem
 
-#assert_std_axioms path_statement
+/-- **An accepted path circuit pins the run.** `hw`, `hcs`, `houts`, `hleaf` and `hok` are facts
+about the lifted tree and the path's spec, which an instance proves by kernel evaluation
+(`Weth9Prove`); `hsat` is the proof's verification; `hatoms` and `hreads` are what the verifier
+checks of the published words against the call and against the pre-state storage openings. -/
+theorem path_statement {t : Tree} {ds : List Bool} {cs : List (Expr × Bool)} {t' : Tree}
+    (hw : t.walk ds = some (cs, t')) (P : PathSpec) (hcs : P.conds = cs)
+    (rd : List Expr) (houts : P.outs = (t'.writes.flatMap fun (k, v) => [k, v]) ++ rd)
+    {o : Ending} {d : Data} {n : Nat} (hleaf : t'.leaf = some (o, d, n)) (hok : P.Ok = true)
+    {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
+    (hsat : (SlabM.build (lowerPath P)).Sat pubIo w) (env : Env)
+    (hatoms : ∀ j e, P.plan.base[j]? = some e → pubNat pubIo j = (e.eval env).toNat)
+    (hreads : ∀ j, j < P.nl →
+      (env.store (Nat.toU256 (pubNat pubIo (P.nb + j)))).toNat = pubNat pubIo (P.nb + P.nl + j))
+    (e : Frame.State) (hst : storeOf env.ctx e = env.store) :
+    t.run env e = .halted ∨ ∃ e', t.run env e = o.res ((d.bytes env).take n) e' ∧
+      storeOf env.ctx e' = applyPairs (pubWrites pubIo (P.nb + 2 * P.nl) t'.writes.length) env.store := by
+  obtain ⟨hpub, hP⟩ := SlabM.run_sound (lowerPath_sound w P hok) hsat
+  generalize ((lowerPath P).run SlabSt.empty).1 = pub at hpub hP
+  have hvals : pubIo = pub.words.map (·.val w) := hpub
+  subst hvals
+  exact path_statement_of hw P hcs rd houts hleaf pub.words pub.len_eq hP env hatoms hreads e hst
+
+#assert_std_axioms path_statement_of path_statement
 
 end Dreggference.Evm.Sym
