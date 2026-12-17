@@ -79,12 +79,59 @@ def leW (a b : W) : Bool := !decide (b.toNat < a.toNat)
 /-- The word with every bit set. -/
 def maxW : W := 18446744073709551615#64
 
+/-- The low word of `m * f` for `m` below `2 ^ 32`, by shift and add: for
+    each of the low thirty-two bits of `m`, `f` shifted by that bit's place
+    when the bit is set. It is `m * f` (`mul32W_eq`). A class multiplies
+    with it because the cycle's step programs have no integer-multiply
+    rows. -/
+def mul32W (m f : W) : W :=
+  (List.range 32).foldl (fun (acc : W) (i : Nat) => acc + ((0 - ((m >>> i) &&& 1)) &&& (f <<< i))) 0
+
+private theorem mul_term (m f : W) (i : Nat) :
+    (0 - ((m >>> i) &&& 1)) &&& (f <<< i) = BitVec.ofNat 64 (m.toNat / 2 ^ i % 2 * 2 ^ i * f.toNat) := by
+  have bit : (m >>> i) &&& 1 = BitVec.ofNat 64 (m.toNat / 2 ^ i % 2) := by
+    apply BitVec.eq_of_toNat_eq
+    have lt : m.toNat / 2 ^ i % 2 < 2 ^ 64 := by omega
+    simp only [BitVec.toNat_and, BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow,
+      BitVec.toNat_ofNat, Nat.mod_eq_of_lt lt]
+    exact Nat.and_one_is_mod _
+  rw [bit]
+  rcases Nat.mod_two_eq_zero_or_one (m.toNat / 2 ^ i) with z | o
+  · rw [z]
+    simp
+  · rw [o]
+    have ones : (0 : W) - BitVec.ofNat 64 1 = BitVec.allOnes 64 := by decide
+    rw [ones, BitVec.allOnes_and, Nat.one_mul]
+    apply BitVec.eq_of_toNat_eq
+    simp only [BitVec.toNat_shiftLeft, Nat.shiftLeft_eq, BitVec.toNat_ofNat]
+    rw [Nat.mul_comm]
+
+private theorem mul_partial (m f : W) (n : Nat) :
+    (List.range n).foldl (fun (acc : W) (i : Nat) => acc + ((0 - ((m >>> i) &&& 1)) &&& (f <<< i))) 0 =
+      BitVec.ofNat 64 (m.toNat % 2 ^ n * f.toNat) := by
+  induction n with
+  | zero => simp [Nat.mod_one]
+  | succ n ih =>
+    rw [List.range_succ, List.foldl_append, ih]
+    simp only [List.foldl]
+    rw [mul_term, ← BitVec.ofNat_add]
+    congr 1
+    rw [Nat.mod_pow_succ, Nat.add_mul, Nat.mul_comm (2 ^ n)]
+
+/-- **The shift-and-add product is the product**, for `m` below `2 ^ 32`. -/
+theorem mul32W_eq (m f : W) (hm : m.toNat < 2 ^ 32) : mul32W m f = m * f := by
+  unfold mul32W
+  rw [mul_partial, Nat.mod_eq_of_lt hm]
+  apply BitVec.eq_of_toNat_eq
+  simp [BitVec.toNat_mul]
+
 /-- The product `m * f` fits a word, for `m` below `2 ^ 32`: the high half of
     `f` times `m` fits thirty-two bits, and adding the low half's product
     does not carry (`mulFitsW_iff`). -/
 def mulFitsW (m f : W) : Bool :=
-  (m * (f >>> 32)) >>> 32 == 0 &&
-    leW ((m * (f >>> 32)) <<< 32) ((m * (f >>> 32)) <<< 32 + m * ((f <<< 32) >>> 32))
+  (mul32W m (f >>> 32)) >>> 32 == 0 &&
+    leW ((mul32W m (f >>> 32)) <<< 32)
+      ((mul32W m (f >>> 32)) <<< 32 + mul32W m ((f <<< 32) >>> 32))
 
 theorem mulFitsW_iff (m f : W) (hm : m.toNat < 2 ^ 32) :
     mulFitsW m f = true ↔ m.toNat * f.toNat < 2 ^ 64 := by
@@ -108,6 +155,7 @@ theorem mulFitsW_iff (m f : W) (hm : m.toNat < 2 ^ 32) :
     simp only [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
   have z : (0 : W).toNat = 0 := rfl
   unfold mulFitsW
+  rw [mul32W_eq m (f >>> 32) hm, mul32W_eq m ((f <<< 32) >>> 32) hm]
   generalize f >>> 32 = fh at hi ⊢
   generalize (f <<< 32) >>> 32 = fl at lo ⊢
   simp only [Bool.and_eq_true, beq_iff_eq, leW_iff, ← BitVec.toNat_inj,
@@ -222,6 +270,12 @@ theorem step_some {tag : C → W} {refuse : S → Y → R} {arms : List (W × Ar
     rw [t]
     exact List.mem_of_find?_eq_some hf
 
+/-- The word expression of `mul32W`: thirty-two masked shifts added up, with
+    no multiply. -/
+def mul32 (m f : BExp) : BExp :=
+  (List.range 32).foldl
+    (fun acc i => .add acc (.and (.sub (.lit 0) (.and (.shr m i) (.lit 1))) (.shl f i))) (.lit 0)
+
 /-! ## Guards -/
 
 /-- A guard: comparisons of words joined by `and` and `or`. -/
@@ -277,9 +331,9 @@ def any : List G → G
 
 /-- `m * f` fits a word (`mulFitsW`). -/
 def mulFits (m f : BExp) : G :=
-  all [eq (.shr (.mul m (.shr f 32)) 32) (.lit 0),
-    le (.shl (.mul m (.shr f 32)) 32)
-      (.add (.shl (.mul m (.shr f 32)) 32) (.mul m (.shr (.shl f 32) 32)))]
+  all [eq (.shr (mul32 m (.shr f 32)) 32) (.lit 0),
+    le (.shl (mul32 m (.shr f 32)) 32)
+      (.add (.shl (mul32 m (.shr f 32)) 32) (mul32 m (.shr (.shl f 32) 32)))]
 
 end G
 
@@ -540,6 +594,6 @@ macro "join_link" : tactic => `(tactic| exact ⟨rfl, by kernel_rfl, by kernel_r
 macro "arm_link" K:term : tactic =>
   `(tactic| exact arm_run $K _ _ _ _ (by kernel_rfl) (by kernel_rfl))
 
-#assert_std_axioms mulFitsW_iff guards_run arm_run dispatch_run joinStep_some joinProg_run
+#assert_std_axioms mul32W_eq mulFitsW_iff guards_run arm_run dispatch_run joinStep_some joinProg_run
 
 end PanZk.Bushel.Kit

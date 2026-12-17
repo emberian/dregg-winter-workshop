@@ -11,6 +11,11 @@ ordering spine and releasing it, freezing it for another ordering domain and
 activating it there, moving it between domains, pinning a PayWord chain to
 it and settling a voucher of that chain.
 
+Products. The cycle's step programs have no integer-multiply rows, so a
+PayWord amount `ticks * fee` is `Kit.mul32W`, thirty-two masked shifts added
+up, which is the product for the tick counts the checks admit
+(`Kit.mul32W_eq`; `accepted_voucher` states the amounts as products).
+
 `step c s` is the whole machine: a call `c` (thirty words) on a state
 `s` (fifty-one words) is one of eleven operations, or names none. Each
 operation is a list of checks, each with the reason it refuses for, and the
@@ -411,7 +416,7 @@ def pin : Arm where
      (c.p12 != 0 && leW c.p12 maxTicks && c.p13 != 0 && c.p14 != 0 &&
         (c.p0 ||| c.p1 ||| c.p2 ||| c.p3) != 0 && (c.p8 ||| c.p9 ||| c.p10 ||| c.p11) != 0 &&
         mulFitsW c.p12 c.p13 && leW s.settled s.budget &&
-        leW (c.p12 * c.p13) (s.budget - s.settled), .badParams)]
+        leW (mul32W c.p12 c.p13) (s.budget - s.settled), .badParams)]
   ok c s :=
     ⟨{ s with pwTicks := 0, pwMax := c.p12, pwFee := c.p13, pwStep := c.p14,
               pwId := ⟨c.p0, c.p1, c.p2, c.p3⟩, pwChain := ⟨c.p4, c.p5, c.p6, c.p7⟩,
@@ -433,12 +438,12 @@ def voucher : Arm where
         leW c.p0 (s.pwMax - s.pwTicks), .staleOrOutOfRange),
      (leW c.p0 s.pwStep, .stepTooLarge),
      (mulFitsW c.p0 s.pwFee && leW s.settled s.budget &&
-        leW (c.p0 * s.pwFee) (s.budget - s.settled), .budgetExceeded),
-     (c.p0 * s.pwFee != 0, .staleTick)]
+        leW (mul32W c.p0 s.pwFee) (s.budget - s.settled), .budgetExceeded),
+     (mul32W c.p0 s.pwFee != 0, .staleTick)]
   ok c s :=
-    ⟨{ s with settled := s.settled + c.p0 * s.pwFee, pwTicks := s.pwTicks + c.p0,
+    ⟨{ s with settled := s.settled + mul32W c.p0 s.pwFee, pwTicks := s.pwTicks + c.p0,
               pwTip := ⟨c.p1, c.p2, c.p3, c.p4⟩, seq := s.seq + 1 },
-      s.asset, 0 - c.p0 * s.pwFee, 0, 1⟩
+      s.asset, 0 - mul32W c.p0 s.pwFee, 0, 1⟩
 
 /-- The operations by tag. -/
 def arms : List (W × Arm) :=
@@ -757,13 +762,13 @@ theorem step_conserves {c : Call} {s : St} {r : Result} (h : step c s = some r) 
       have sub : (s.budget - s.settled).toNat = s.budget.toNat - s.settled.toNat :=
         BitVec.toNat_sub_of_le (BitVec.le_def.mpr le)
       rw [sub] at fits
-      have add : (s.settled + c.p0 * s.pwFee).toNat = s.settled.toNat + (c.p0 * s.pwFee).toNat := by
+      have add : (s.settled + mul32W c.p0 s.pwFee).toNat = s.settled.toNat + (mul32W c.p0 s.pwFee).toNat := by
         rw [BitVec.toNat_add]
         exact Nat.mod_eq_of_lt (by omega)
-      refine ⟨fun _ => ⟨by show (s.settled + c.p0 * s.pwFee).toNat ≤ s.budget.toNat; omega, i2⟩, ?_⟩
+      refine ⟨fun _ => ⟨by show (s.settled + mul32W c.p0 s.pwFee).toNat ≤ s.budget.toNat; omega, i2⟩, ?_⟩
       rw [escrowed_open (voucher.ok c s).st (next _ hm) hc, escrowed_open s hv hc, net_one _ rfl]
-      show ((s.budget.toNat - (s.settled + c.p0 * s.pwFee).toNat : Nat) : Int) =
-        _ + (0 - c.p0 * s.pwFee).toInt
+      show ((s.budget.toNat - (s.settled + mul32W c.p0 s.pwFee).toNat : Nat) : Int) =
+        _ + (0 - mul32W c.p0 s.pwFee).toInt
       rw [toInt_neg _ (by omega), add]
       omega
   · rw [e]
@@ -810,7 +815,10 @@ theorem accepted_voucher {c : Call} {s : St} {r : Result} (h : Accepted c s r) (
   obtain ⟨-, -, -, -, -, -, -, -, ⟨⟨id, chain⟩, tip⟩, ⟨⟨⟨nz, small⟩, within⟩, room⟩, stepb,
     ⟨⟨fits, le⟩, fund⟩, -⟩ := all
   have small' : c.p0.toNat < 2 ^ 32 := small
-  have exact := mul_toNat_of_fits _ _ ((mulFitsW_iff _ _ small').mp fits)
+  have pe : mul32W c.p0 s.pwFee = c.p0 * s.pwFee := mul32W_eq _ _ small'
+  have exact : (mul32W c.p0 s.pwFee).toNat = c.p0.toNat * s.pwFee.toNat := by
+    rw [pe]
+    exact mul_toNat_of_fits _ _ ((mulFitsW_iff _ _ small').mp fits)
   have sub : (s.budget - s.settled).toNat = s.budget.toNat - s.settled.toNat := by
     rw [BitVec.toNat_sub_of_le (BitVec.le_def.mpr le)]
   have sub' : (s.pwMax - s.pwTicks).toNat = s.pwMax.toNat - s.pwTicks.toNat := by
@@ -820,7 +828,7 @@ theorem accepted_voucher {c : Call} {s : St} {r : Result} (h : Accepted c s r) (
   have ticks : (s.pwTicks + c.p0).toNat = s.pwTicks.toNat + c.p0.toNat := by
     rw [BitVec.toNat_add]
     exact Nat.mod_eq_of_lt (by have := s.pwMax.isLt; omega)
-  have settled : (s.settled + c.p0 * s.pwFee).toNat = s.settled.toNat + c.p0.toNat * s.pwFee.toNat := by
+  have settled : (s.settled + mul32W c.p0 s.pwFee).toNat = s.settled.toNat + c.p0.toNat * s.pwFee.toNat := by
     rw [BitVec.toNat_add, exact]
     exact Nat.mod_eq_of_lt (by have := s.budget.isLt; omega)
   have pos : 0 < c.p0.toNat := by
@@ -829,9 +837,9 @@ theorem accepted_voucher {c : Call} {s : St} {r : Result} (h : Accepted c s r) (
     · exact p
   refine ⟨id, chain, tip, rfl, rfl, rfl, ticks,
     by show (s.pwTicks + c.p0).toNat ≤ _; omega, pos, stepb, rfl, ?_, settled,
-    by show (s.settled + c.p0 * s.pwFee).toNat ≤ _; omega⟩
-  show (0 - (0 - c.p0 * s.pwFee)).toNat = _
-  rw [show (0 : W) - (0 - c.p0 * s.pwFee) = c.p0 * s.pwFee by bv_omega, exact]
+    by show (s.settled + mul32W c.p0 s.pwFee).toNat ≤ _; omega⟩
+  show (0 - (0 - mul32W c.p0 s.pwFee)).toNat = _
+  rw [show (0 : W) - (0 - mul32W c.p0 s.pwFee) = mul32W c.p0 s.pwFee by bv_omega, exact]
 
 /-- The claim a voucher call states on its published words: iterating the
     chain's hash `delta` times from the revealed preimage reaches the stated
