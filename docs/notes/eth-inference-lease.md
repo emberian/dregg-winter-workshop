@@ -125,17 +125,17 @@ gas above about 0.00984 gwei per gas consumes more than the worker earns.
 Allow for testnet subsidies and keep the service cap separate from
 network fees.
 
-The [deployment helper](../../dreggference/scripts/evm_lease.py) prepares
-two unsigned creation transactions in a new directory. It uses an isolated
-Anvil to check exact nonces, runtime hashes, the escrow receipt and the
-five immutable fields. A separate read-only command can compare an actual
-deployment with a fresh local build. No command below broadcasts a public
-transaction.
+The [deployment helper](../../dreggference/crates/dreggference-lease/src/driver/deployment.rs)
+prepares two unsigned creation transactions. It deploys both on an isolated
+Anvil as the deployer to record exact nonces and runtime hashes. A separate
+read-only command rebuilds the plan, checks the escrow creation transaction,
+both runtimes and the five immutable fields at the receipt block, and writes
+the deployment record. For the Sepolia escrow below it reproduces
+[the served record](../../dreggference/web/public/inference-deployment.json)
+byte for byte. No command broadcasts a public transaction.
 
 ```sh
-python3 dreggference/scripts/evm_lease.py plan --chain-id 11155111 \
-  --deployer "$DEPLOYER" --nonce "$FIRST_NONCE" --worker "$WORKER" \
-  --wei-per-tick 1000000000000 --output "$DIR"
-python3 dreggference/scripts/evm_lease.py verify "$DIR" \
-  --rpc "$RPC" --tx-hash "$ESCROW_DEPLOYMENT_TX"
+lease() { cargo run --locked -p dreggference-lease --bin dreggference-lease -- deployment "$@"; }
+lease plan 11155111 "$DEPLOYER" "$FIRST_NONCE" "$WORKER" 1000000000000 "$DIR/plan.json"
+lease verify "$DIR/plan.json" "$RPC" "$ESCROW_DEPLOYMENT_TX" "$DIR/inference-deployment.json"
 ```
