@@ -541,7 +541,10 @@ impl Order<'_> {
         for field in ["operator", "endpoint", "worker_owner", "worker_ed448_pk", "worker_mldsa44_hash"] {
             require(offer.get(field) == self.first.get(field), "Worker changed between leases")?;
         }
-        let path = self.directory.join(format!("lease-{}", offset / 4 + 1));
+        // Every later lease sits beside the first in the purchase directory (purchase/lease-N),
+        // where the Compute page's status, use-funded and refund commands look for it.
+        let root = self.args.directory.as_deref().ok_or(USAGE)?;
+        let path = root.join(format!("lease-{}", offset / 4 + 1));
         self.offer = offer;
         self.fund(host, &path, offset, count)?;
         self.directory = path;

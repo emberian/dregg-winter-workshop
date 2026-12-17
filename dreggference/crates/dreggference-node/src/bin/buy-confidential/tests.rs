@@ -336,6 +336,8 @@ async fn tunnel_admits_only_the_buyer_secret_and_preserves_bytes() {
                     }
                     seen.push(d.to_vec());
                     if count >= total {
+                        // A worker ends its stream with a close frame.
+                        ws.close(None).await.ok();
                         break;
                     }
                 }
