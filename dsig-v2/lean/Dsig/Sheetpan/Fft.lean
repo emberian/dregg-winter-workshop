@@ -200,8 +200,10 @@ def region (p : Profile) : TRegion :=
 def template : Tmpl :=
   profiles.foldr (fun p t => .app (.when (selects p) (.one (.region (region p)))) t) .nil
 
-/-! The scratch rows fit below `scratchEnd`, every layer has a round, and
+/-! The row lists nest logarithmically (`lean_piece.rs` decodes at most 64
+levels), the scratch rows fit below `scratchEnd`, every layer has a round, and
 the twiddle bases are long enough for every layer. -/
+#guard profiles.all fun p => manyDepth (ofList (rows p)) ≤ 12
 #guard profiles.all fun p => scratchTop p ≤ scratchEnd
 #guard profiles.all fun p => p.d ≤ maxD && p.finalVars ≤ maxFinalVars
 #guard profiles.all fun p => (List.range p.layers).all fun l =>

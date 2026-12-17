@@ -97,4 +97,7 @@ def template : Tmpl := .one (.region region)
 /-- The scratch rows stay below the indicator target. -/
 example : base + 38 + 11 ≤ indTarget := by decide
 
+-- The row list nests logarithmically (`lean_piece.rs` decodes at most 64 levels).
+#guard manyDepth (ofList rows) ≤ 10
+
 end Dsig.Sheetpan.Bs
