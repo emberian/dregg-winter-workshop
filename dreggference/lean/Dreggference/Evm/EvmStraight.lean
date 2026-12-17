@@ -349,10 +349,13 @@ def pcore (cd : Bytes) (n : Nat) (F : Nat → UInt8) (st : List Nat) : Option PS
   | 0x18, a :: c :: r => some (F, (a ^^^ c) :: r)
   | 0x1b, a :: c :: r => some (F, (c <<< a) % 2 ^ 256 :: r)
   | 0x1c, a :: c :: r => some (F, (c >>> a) :: r)
+  | 0x20, a :: c :: r => some (F, (Bytes.keccak (rd F a c)).toNat :: r)
   | 0x35, a :: r => some (F, Bytes.toNat (cd.sliceD a 32 0) :: r)
+  | 0x37, d :: o :: n :: r => some (upd F d (cd.sliceD o n 0), r)
   | 0x50, _ :: r => some (F, r)
   | 0x51, a :: r => some (F, Bytes.toNat (rd F a 32) :: r)
   | 0x52, a :: v :: r => some (upd F a (Nat.toU256 v).toBytes, r)
+  | 0x5e, d :: o :: n :: r => some (upd F d (rd F o n), r)
   | _, _ => none
 
 def pstep (cd : Bytes) : PrimOp → PS → Option PS
@@ -404,6 +407,66 @@ theorem mulmod_toNat (x y z : U256) :
   by_cases h : z = 0
   · subst h; rw [U256.mulmod, ite_eq_left rfl]; rfl
   · rw [U256.toNat_mulmod h, ite_eq_right (U256.toNat_ne_zero h)]
+
+/-- `KECCAK256` pushes the hash of the bytes it reads and keeps world and memory. -/
+theorem line_keccak256 (hR : HaltOk R) (a n : Nat) (r : List Nat) :
+    EvmHoare fns ctx rank hidden (Line w F (a :: n :: r))
+      (Line w F ((Bytes.keccak (rd F a n)).toNat :: r)) R (.prim (.coreOp 0x20)) :=
+  hoare_plainH hR (op := .keccak256) (by decide) fun s hs s' hst => by
+    obtain ⟨x, y, rest, hl, hx, hy, hr⟩ := map_cons2 hs.2.2
+    obtain ⟨e, k⟩ := keccak_post hst (by rw [pad_stack, hl]; rfl)
+    have := line_post hs k (_ :: rest) (by rw [e]; rfl)
+    simp only [List.map_cons, hr] at this
+    rwa [read_rd, hx, hy, show mb (padHiddenStack hidden s).machine.memory = F from hs.2.1] at this
+
+/-- `MCOPY` copies `n` bytes from `o` to `d` and keeps the world. -/
+theorem line_memcopy (hR : HaltOk R) (d o n : Nat) (r : List Nat) :
+    EvmHoare fns ctx rank hidden (Line w F (d :: o :: n :: r)) (Line w (upd F d (rd F o n)) r) R
+      (.prim (.coreOp 0x5e)) :=
+  hoare_plainH hR (op := .mcopy) (by decide) fun s0 hs s' hst => by
+    obtain ⟨x, y, z, rest, hl, hx, hy, hz, hr⟩ := map_cons3 hs.2.2
+    obtain ⟨m', hm, rfl⟩ := mem_ok rfl hst
+    obtain ⟨_, ⟨a, b, c⟩, rest', pushed, hstk, _, happ, hout, _, _⟩ := MemoryRow.step_ok hm
+    have e : x :: y :: z :: (rest ++ List.replicate hidden 0) =
+        (a : U256) :: (b : U256) :: (c : U256) :: rest' := by
+      rw [← List.cons_append, ← List.cons_append, ← List.cons_append, ← hl]; exact hstk
+    injection e with e1 e2
+    injection e2 with e2 e3
+    injection e3 with e3 e4
+    subst e1; subst e2; subst e3; subst e4
+    simp only [MemoryEffect.apply, Option.some.injEq, Prod.mk.injEq] at happ
+    obtain ⟨hmem, hp⟩ := happ
+    subst hp
+    refine ⟨hs.1, ?_, ?_⟩
+    · show mb m'.memory = _
+      have e : ∀ (m : Memory) (i n : Nat), (m.read i n).2 = m.extend i n := fun _ _ _ => rfl
+      rw [← hmem, mb_write', e, Dreggference.Evm.mb_extend, read_rd,
+        show mb (padHiddenStack hidden s0).machine.memory = F from hs.2.1, hx, hy, hz]
+    · rw [strip_stack hidden _ rest (by show m'.stack = _; rw [hout]; rfl), hr]
+
+/-- `CALLDATACOPY` copies `n` call-data bytes from `o` (zero past the end) to `d` and keeps the
+world. -/
+theorem line_cdcopy (hR : HaltOk R) (d o n : Nat) (r : List Nat) :
+    EvmHoare fns ctx rank hidden (Line w F (d :: o :: n :: r))
+      (Line w (upd F d (ctx.calldata.sliceD o n 0)) r) R (.prim (.coreOp 0x37)) :=
+  hoare_plainH hR (op := .calldatacopy) (by decide) fun s0 hs s' hst => by
+    obtain ⟨x, y, z, rest, hl, hx, hy, hz, hr⟩ := map_cons3 hs.2.2
+    obtain ⟨m', hm, rfl⟩ := mem_ok rfl hst
+    obtain ⟨_, ⟨a, b, c⟩, rest', pushed, hstk, _, happ, hout, _, _⟩ := MemoryRow.step_ok hm
+    have e : x :: y :: z :: (rest ++ List.replicate hidden 0) =
+        (a : U256) :: (b : U256) :: (c : U256) :: rest' := by
+      rw [← List.cons_append, ← List.cons_append, ← List.cons_append, ← hl]; exact hstk
+    injection e with e1 e2
+    injection e2 with e2 e3
+    injection e3 with e3 e4
+    subst e1; subst e2; subst e3; subst e4
+    simp only [MemoryEffect.apply, Option.some.injEq, Prod.mk.injEq] at happ
+    obtain ⟨hmem, hp⟩ := happ
+    subst hp
+    refine ⟨hs.1, ?_, ?_⟩
+    · show mb m'.memory = _
+      rw [← hmem, mb_write', show mb (padHiddenStack hidden s0).machine.memory = F from hs.2.1, hx, hy, hz]
+    · rw [strip_stack hidden _ rest (by show m'.stack = _; rw [hout]; rfl), hr]
 
 theorem pcore_sound (hR : HaltOk R) (b : UInt8) {F : Nat → UInt8} {st : List Nat} {σ : PS}
     (h : pcore ctx.calldata b.toNat F st = some σ) :
@@ -457,12 +520,15 @@ theorem pcore_sound (hR : HaltOk R) (b : UInt8) {F : Nat → UInt8} {st : List N
           (g := fun a c => (c <<< a) % 2 ^ 256) (fun x y => U256.toNat_shiftLeft y x.toNat) _ _ _
       · exact line_binary hR (b := UInt8.ofNat 0x1c) (op := .shr) (by decide) rfl
           (g := fun a c => c >>> a) (fun x y => U256.toNat_shiftRight y x.toNat) _ _ _
+      · exact line_keccak256 hR _ _ _
       · exact line_unary hR (b := UInt8.ofNat 0x35) (op := .calldataload) (by decide) rfl
           (g := fun a => Bytes.toNat (ctx.calldata.sliceD a 32 0))
           (fun x _ _ _ _ => Sym.Bytes.toU256_toNat _ (by simp [List.sliceD])) _ _
+      · exact line_cdcopy hR _ _ _ _
       · exact line_pop hR _ _
       · exact line_mload hR _ _
       · exact line_mstore hR _ _ _
+      · exact line_memcopy hR _ _ _ _
 
 theorem pstep_sound (hR : HaltOk R) (p : PrimOp) {F : Nat → UInt8} {st : List Nat} {σ : PS}
     (h : pstep ctx.calldata p (F, st) = some σ) :
