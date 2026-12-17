@@ -227,6 +227,11 @@ impl TransferStats {
     }
 }
 
+fn traffic_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DSIG_VK_TRAFFIC").is_some_and(|v| v != "0"))
+}
+
 /// An open GPU with every kernel pipeline built and a persistent VRAM buffer pool.
 /// Single-threaded: jobs are synchronous. [`service::GpuService`] owns one on its own thread and
 /// serves provers on other threads.
@@ -343,8 +348,11 @@ impl Device {
     }
 
     /// Run `steps` as one submission and pass borrowed `HOST_CACHED` staging slices directly to `f`.
+    /// `DSIG_VK_TRAFFIC=1` prints every job that moves at least 64 KiB, with its caller's line.
+    #[track_caller]
     pub(crate) fn run_with<R>(&self, steps: &[Step<'_>], f: impl FnOnce(&[&[u8]]) -> R) -> Result<R, Error> {
-        let mut traffic = self.transfers.get();
+        let before = self.transfers.get();
+        let mut traffic = before;
         traffic.jobs += 1;
         for s in steps {
             match s {
@@ -364,6 +372,13 @@ impl Device {
             }
         }
         self.transfers.set(traffic);
+        if traffic_trace() {
+            let moved = traffic.since(&before);
+            if moved.upload_bytes + moved.download_bytes >= 1 << 16 {
+                let at = std::panic::Location::caller();
+                eprintln!("[vk] up {:>11} B  down {:>11} B  {}:{}", moved.upload_bytes, moved.download_bytes, at.file(), at.line());
+            }
+        }
         let ops: Vec<Op<'_>> = steps
             .iter()
             .map(|s| match s {
