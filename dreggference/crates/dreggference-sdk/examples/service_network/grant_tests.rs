@@ -182,8 +182,10 @@ fn invalid_reservations_do_not_enroll_principals_or_reach_wallet() {
                 host.cap_turn_seq(BUYER)
             )
         );
+        // The host's Mldsa44Keyring holds verifying keys only, so no refusal leaves it able to
+        // sign as BUYER or AGENT; both keys stay enrolled for the valid award below.
         for who in [BUYER, AGENT] {
-            assert!(host.authenticator_mut().tag(who, METHOD).is_none());
+            assert!(host.authenticator_mut().key(who).is_some());
         }
     }
     // A valid award can still use the same controller after preflight refusals.
