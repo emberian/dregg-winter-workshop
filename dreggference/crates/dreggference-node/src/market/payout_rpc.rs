@@ -1,7 +1,7 @@
 //! One signed collection per pinned private QUIC connection. An interrupted
 //! reply may follow a committed payment. Retry the same claim with a fresh
 //! exporter signature; the ledger host owns idempotence.
-use super::{close, resident};
+use super::{close, payout::HostMode, resident};
 use dreggference_node::paid_service::peer;
 use dreggference_sdk::dreggfi_router::ledger::MAX_LEDGER_BYTES;
 use iroh::{endpoint::Connection, Endpoint};
@@ -138,7 +138,12 @@ pub(super) fn call(
     })
 }
 
-async fn exchange(conn: Connection, root: Arc<PathBuf>, workers: Arc<Semaphore>, compact: bool) {
+async fn exchange(
+    conn: Connection,
+    root: Arc<PathBuf>,
+    workers: Arc<Semaphore>,
+    compact: HostMode,
+) {
     let Ok(Ok(Some(PayoutMessage::Submit(request)))) = timeout(
         Duration::from_secs(10),
         read_request::<PayoutProtocol>(&conn),
@@ -173,7 +178,7 @@ async fn exchange(conn: Connection, root: Arc<PathBuf>, workers: Arc<Semaphore>,
         let _ = timeout(Duration::from_secs(10), conn.closed()).await;
     }
 }
-async fn open(listen: &str, state: &Path, compact: bool) -> super::Result<(File, Endpoint)> {
+async fn open(listen: &str, state: &Path, compact: HostMode) -> super::Result<(File, Endpoint)> {
     let mut addr: SocketAddr = listen.parse()?;
     if !state.try_exists()? {
         fs::DirBuilder::new().mode(0o700).create(state)?
@@ -186,7 +191,11 @@ async fn open(listen: &str, state: &Path, compact: bool) -> super::Result<(File,
     lock.try_lock()?;
     let provider = state.join("provider");
     // Do not silently reopen a compact endpoint with greater disclosure.
-    let mode = if compact { b"paths" } else { b"whole" };
+    let mode = match compact {
+        HostMode::Compact => b"paths",
+        HostMode::Full => b"whole",
+        HostMode::Retain => b"notes",
+    };
     let marker = state.join("disclosure");
     if marker.try_exists()? {
         if close::read(&marker, mode.len())? != mode {
@@ -225,7 +234,12 @@ async fn open(listen: &str, state: &Path, compact: bool) -> super::Result<(File,
     Ok((lock, endpoint))
 }
 
-pub(super) fn serve(listen: &str, state: &Path, root: &Path, compact: bool) -> super::Result<()> {
+pub(super) fn serve(
+    listen: &str,
+    state: &Path,
+    root: &Path,
+    compact: HostMode,
+) -> super::Result<()> {
     let rt = peer::runtime()?;
     let (_lock, endpoint) = rt.block_on(open(listen, state, compact))?;
     eprintln!(
@@ -269,13 +283,19 @@ mod tests {
         let mut prior = None;
         for (concurrency, error) in [(0, PayoutError::Unavailable), (1, PayoutError::Refused)] {
             let rt = peer::runtime()?;
-            let (_lock, endpoint) = rt.block_on(open("127.0.0.1:0", &state, false))?;
+            let (_lock, endpoint) = rt.block_on(open("127.0.0.1:0", &state, HostMode::Full))?;
             let remote = peer::descriptor(&endpoint)?;
             let root = Arc::new(dir.path().join("absent-ledger"));
             let server = rt.spawn(async move {
                 let conn = endpoint.accept().await.unwrap().await.unwrap();
                 let binding = peer::binding(&conn).unwrap();
-                exchange(conn, root, Arc::new(Semaphore::new(concurrency)), false).await;
+                exchange(
+                    conn,
+                    root,
+                    Arc::new(Semaphore::new(concurrency)),
+                    HostMode::Full,
+                )
+                .await;
                 endpoint.close().await;
                 binding
             });
@@ -296,11 +316,11 @@ mod tests {
         }
         assert!(!dir.path().join("absent-ledger").exists());
         assert!(peer::runtime()?
-            .block_on(open("127.0.0.1:0", &state, true))
+            .block_on(open("127.0.0.1:0", &state, HostMode::Compact))
             .is_err());
         fs::remove_file(state.join("payout.iroh"))?;
         assert!(peer::runtime()?
-            .block_on(open("127.0.0.1:0", &state, false))
+            .block_on(open("127.0.0.1:0", &state, HostMode::Full))
             .is_err());
         assert!(!state.join("payout.iroh").exists());
         Ok(())

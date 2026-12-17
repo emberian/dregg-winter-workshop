@@ -46,16 +46,15 @@ fn destination() -> [u8; 32] {
     pool5_spend_binding(&[1; 32], &[3; 32], &[81; 32], &[82; 32], 0, &[0; 32])
 }
 
-/// Return nf0, nf1, three output commitments, then the raw D12 spend proof.
-/// Cached responses are reverified against this exact opened receipt and root.
-pub fn spend(
+/// Check the claim proof and open exactly the authorized proceeds. No
+/// spend authorization is produced here, even for a full-value receipt.
+fn check_claim(
     claim: &Delivery<'_>,
     due: u64,
     first: u32,
     paths: &[Vec<QuadStep>],
     settled_root: [u8; 32],
-    cached: Option<&[u8]>,
-) -> Result<Vec<u8>> {
+) -> Result<Pool5VaultInput> {
     let s = claim.stmt;
     let scope = ChainDomain::Solana {
         cluster_genesis: [2; 32],
@@ -114,8 +113,34 @@ pub fn spend(
     }
     dsig_solana_wire::prover::verify_solana_slab_host_min_tier(vk, claim.proof, claim.tier)
         .map_err(|e| format!("claim proof refused: {e:?}"))?;
-    let vault = claim.vault;
-    let mut notes = if count == 2 {
+    open_proceeds(
+        claim.vault,
+        scope,
+        due,
+        first,
+        paths,
+        settled_root,
+        cms,
+        &frames,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_proceeds(
+    vault: &WasmPool5Vault,
+    scope: [u8; 32],
+    due: u64,
+    first: u32,
+    paths: &[Vec<QuadStep>],
+    settled_root: [u8; 32],
+    cms: [[u8; 32]; 2],
+    frames: &[&[u8]],
+) -> Result<Pool5VaultInput> {
+    if frames.len() != paths.len() || !(1..=2).contains(&frames.len()) {
+        return Err("wrong delivery shape".into());
+    }
+    let memo = pool5_joinsplit_memo_hash(frames);
+    let notes = if frames.len() == 2 {
         vault.scan_pool5_joinsplit_memos(
             &scope,
             TREE_POOL5_L1,
@@ -148,31 +173,71 @@ pub fn spend(
     {
         return Err("opened receipt differs from authorized payout".into());
     }
-    let expected_nf = note.nullifier;
+    Ok(Pool5VaultInput {
+        note: note.note.clone(),
+        is_dummy: false,
+        leaf_idx: first.into(),
+        path: paths[0].clone(),
+    })
+}
+
+/// Return nf0, nf1, three output commitments, then the raw D12 spend proof.
+/// Cached responses are reverified against this exact opened receipt and root.
+pub fn spend(
+    claim: &Delivery<'_>,
+    due: u64,
+    first: u32,
+    paths: &[Vec<QuadStep>],
+    settled_root: [u8; 32],
+    cached: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    let input = check_claim(claim, due, first, paths, settled_root)?;
+    let scope = claim.stmt.pool_scope;
+    let vault = claim.vault;
+    Ok(prove_opened(input, vault, scope, settled_root, claim.tier, cached)?.1)
+}
+
+/// Re-verify the refreshed position before proving an independent full exit.
+/// The caller authenticates the receipt and signs the separate spend intent.
+pub fn prove_opened(
+    input: Pool5VaultInput,
+    vault: &WasmPool5Vault,
+    scope: [u8; 32],
+    settled_root: [u8; 32],
+    tier: SolanaSecurityTier,
+    cached: Option<&[u8]>,
+) -> Result<(Pool5SpendPublic, Vec<u8>)> {
+    if input.is_dummy
+        || !input.note.is_standard()
+        || input.note.asset_id != QUOTE
+        || input.note.owner_root != vault.owner_root()
+        || input.note.amount == 0
+    {
+        return Err("expected standard positive operator receipt".into());
+    }
+    tree::check_path(
+        input.note.commitment(),
+        input.leaf_idx.try_into()?,
+        settled_root,
+        &input.path,
+    )?;
+    let due = input.note.amount;
+    let expected_nf = vault.compute_nullifier(&input.note.commitment(), input.leaf_idx, &scope);
     let response = if let Some(bytes) = cached {
         if bytes.len() <= 160 || bytes.len() > 16 << 20 {
             return Err("invalid cached spend length".into());
         }
         bytes.to_vec()
     } else {
-        let note = notes.pop().ok_or("missing receipt")?;
         let owner = vault.owner_root();
         let zero = || -> Result<_> { Ok(DrgPool5Note::standard(QUOTE, 0, owner, entropy()?)) };
         let request = Pool5SpendRequest {
             mode: Pool5DepthMode::ProductionD12,
-            tier: claim.tier,
+            tier: tier,
             pool_scope: scope,
             pool_root: settled_root,
             tx_asset_id: QUOTE,
-            inputs: [
-                Pool5VaultInput {
-                    note: note.note,
-                    is_dummy: false,
-                    leaf_idx: first.into(),
-                    path: paths[0].clone(),
-                },
-                Pool5VaultInput::dummy(12, owner, entropy()?),
-            ],
+            inputs: [input, Pool5VaultInput::dummy(12, owner, entropy()?)],
             outputs: [zero()?, zero()?, zero()?],
             pub_out: due,
             reveal_pub_asset_when_zero: false,
@@ -213,14 +278,8 @@ pub fn spend(
     {
         return Err("spend differs from receipt or has invalid markers".into());
     }
-    verify_pool5_proof(
-        Pool5DepthMode::ProductionD12,
-        &statement,
-        claim.tier,
-        claim.tier,
-        proof,
-    )?;
-    Ok(response)
+    verify_pool5_proof(Pool5DepthMode::ProductionD12, &statement, tier, tier, proof)?;
+    Ok((statement, response))
 }
 
 /// Joint opening of the retained funding note and the current append edge.
@@ -245,6 +304,27 @@ impl FundingWitness<'_> {
         )?
         .0)
     }
+    /// Verify a claim and the private receipt against the current unspent
+    /// funding witness. Return the post-claim root without authorizing a debit.
+    pub fn retain(&self, delivery: &Delivery<'_>, nf: [u8; 32], due: u64) -> Result<[u8; 32]> {
+        let s = delivery.stmt;
+        if s.pool_root != self.root || s.nf != nf {
+            return Err("wrong claim root or channel".into());
+        }
+        let outputs = [s.payee_proceeds_cm, s.payer_refund_cm];
+        let n = 1 + usize::from(outputs[1] != [0; 32]);
+        let (_, paths, settled) = tree::verify(
+            self.bytes,
+            self.leaf,
+            self.index,
+            self.first,
+            self.root,
+            &outputs[..n],
+        )?;
+        check_claim(delivery, due, self.first, &paths, settled)?;
+        Ok(settled)
+    }
+
     /// Verify a claim on this root, open the worker receipt and prove its
     /// spend. Return the withdrawal packet and expected final note-tree root.
     /// Neither is a receipt of host acceptance.
@@ -276,5 +356,67 @@ impl FundingWitness<'_> {
         }
         let (_, _, final_root) = verify(&output)?;
         Ok((packet, final_root))
+    }
+}
+
+/// Reopen an already authorized payment. Caller authenticates the signed
+/// predecessor and ordered effect. Only ciphertexts and public path data
+/// need to survive a restart. Check freshness separately before a new spend.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct RetainedNote {
+    pub first: u32,
+    pub prior_root: [u8; 32],
+    pub witness: Vec<u8>,
+    pub commitments: [[u8; 32]; 2],
+    pub envelopes: Vec<Vec<u8>>,
+}
+
+impl RetainedNote {
+    pub fn open(
+        &self,
+        vault: &WasmPool5Vault,
+        terms: dreggference_sdk::dreggfi_router::local_market::RetainTerms,
+        expected_effect: [u8; 32],
+    ) -> Result<(Pool5VaultInput, [u8; 32])> {
+        use dreggference_sdk::dreggfi_router::local_market::retain_effect;
+        let scope = ChainDomain::Solana {
+            cluster_genesis: [2; 32],
+            program_id: [1; 32],
+            pool_id: [3; 32],
+        }
+        .pool_scope();
+        let count = 1 + usize::from(terms.due < terms.reserved);
+        if terms.asset != QUOTE
+            || self.envelopes.len() != count
+            || (self.commitments[1] == [0; 32]) != (count == 1)
+        {
+            return Err("wrong retained receipt".into());
+        }
+        let outputs = &self.commitments[..count];
+        let (_, paths, root) = tree::verify(
+            &self.witness,
+            terms.funding,
+            terms.index,
+            self.first,
+            self.prior_root,
+            outputs,
+        )?;
+        if retain_effect(terms, scope, self.first, root, outputs, &self.envelopes)?
+            != expected_effect
+        {
+            return Err("retained proceeds differ from signed approval".into());
+        }
+        let frames: Vec<_> = self.envelopes.iter().map(Vec::as_slice).collect();
+        let input = open_proceeds(
+            vault,
+            scope,
+            terms.due,
+            self.first,
+            &paths,
+            root,
+            self.commitments,
+            &frames,
+        )?;
+        Ok((input, root))
     }
 }

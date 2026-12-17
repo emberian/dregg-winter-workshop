@@ -38,11 +38,7 @@ fn copy_private(source: &Path, target: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Mode {
-    Full,
-    Compact,
-}
+use super::HostMode as Mode;
 
 // Measure the actual signed fetch path on this exact host. A smaller local
 // output directory alone would not establish a smaller network transfer.
@@ -59,17 +55,24 @@ fn fetch_size(
         let request = match request_mode {
             Mode::Full => Request::Fetch { payment: wire },
             Mode::Compact => Request::CompactFetch { payment: wire },
+            Mode::Retain => Request::RetainFetch { payment: wire },
         };
         let packet = signed(key, [7; 32], leaf, &bincode::serialize(&request)?)?;
-        handle(ledger, [7; 32], &packet, mode == Mode::Compact)
+        handle(ledger, [7; 32], &packet, mode)
     };
     let mut wire = payment.wire();
     let reply = fetch(payment.key(), &wire, mode)?;
     assert!(matches!(
         (mode, decode::<Reply<'_>>(&reply)?),
-        (Mode::Full, Reply::Active { .. }) | (Mode::Compact, Reply::Compact { .. })
+        (Mode::Full, Reply::Active { .. }) | (Mode::Compact | Mode::Retain, Reply::Compact { .. })
     ));
-    if mode == Mode::Compact {
+    if mode != Mode::Full {
+        let wrong = if mode == Mode::Retain {
+            Mode::Compact
+        } else {
+            Mode::Retain
+        };
+        assert!(fetch(payment.key(), &wire, wrong).is_err());
         assert!(
             fetch(payment.key(), &wire, Mode::Full).is_err(),
             "compact host served a full ledger"
@@ -94,6 +97,12 @@ fn compact_worker_after_intent_and_host_death() -> Result<()> {
     replay(Mode::Compact)
 }
 
+#[test]
+#[ignore = "requires DREGG_NETWORK_RUN from check-market-node paid and VERIFIED_PURCHASE"]
+fn retained_worker_after_intent_and_host_death() -> Result<()> {
+    replay(Mode::Retain)
+}
+
 fn replay(mode: Mode) -> Result<()> {
     let run = PathBuf::from(env::var_os("DREGG_NETWORK_RUN").ok_or("missing paid run")?);
     let node = fs::canonicalize(env::var("VERIFIED_PURCHASE")?)?;
@@ -105,6 +114,7 @@ fn replay(mode: Mode) -> Result<()> {
             Some(fs::canonicalize(env::var("EARNED_EXIT")?)?),
         ),
         Mode::Compact => ("compact-payout-host", "compact-payout", "compact", None),
+        Mode::Retain => ("retain-host", "compact-retain", "compact", None),
     };
     let work = tempfile::tempdir()?;
     fs::set_permissions(work.path(), fs::Permissions::from_mode(0o700))?;
@@ -145,7 +155,7 @@ fn replay(mode: Mode) -> Result<()> {
 
     let size = |which, head| fetch_size(which, &ledger, &operator, reservation.leaf, head);
     let initial = size(mode, pin)?;
-    let full_initial = if mode == Mode::Compact {
+    let full_initial = if mode != Mode::Full {
         size(Mode::Full, pin)?
     } else {
         initial
@@ -159,8 +169,13 @@ fn replay(mode: Mode) -> Result<()> {
     }
     assert!(!pool.is_known_root(&old));
     let before = pool.vault_balance(&QUOTE);
+    let expected_reserve = if mode == Mode::Retain {
+        before
+    } else {
+        before - 3
+    };
     let moved = LocalMarket::open(&ledger)?.commit(pool)?;
-    if mode == Mode::Compact {
+    if mode != Mode::Full {
         let full = size(Mode::Full, moved)?;
         let compact = size(mode, moved)?;
         eprintln!("Fetch reply bytes after {} more deposits, full {full_initial} -> {full}, compact {initial} -> {compact}", POOL5_RECENT_ROOTS_CAP + 1);
@@ -217,12 +232,12 @@ fn replay(mode: Mode) -> Result<()> {
         let market = LocalMarket::open(&ledger)?;
         assert!(market.pin() == Some(moved) && market.first_spend(observation.nf)?.is_none());
     }
-    let suffix = if mode == Mode::Compact { "-1" } else { "" };
+    let suffix = if mode != Mode::Full { "-1" } else { "" };
     let attempt = target.join(format!(
         "{prefix}-{}{suffix}",
         bs58::encode(moved).into_string()
     ));
-    let saved = if mode == Mode::Compact {
+    let saved = if mode != Mode::Full {
         let cut = worker(&operator, "1")
             .env("DREGG_CUT_PAYOUT_INTENT", "1")
             .output()?;
@@ -238,29 +253,54 @@ fn replay(mode: Mode) -> Result<()> {
             .map(|e| e.unwrap().file_name())
             .collect::<Vec<_>>();
         names.sort();
-        assert_eq!(names, ["claim.bin", "claim.tag", "spend.bin"]);
+        if mode == Mode::Retain {
+            assert_eq!(names, ["claim.bin", "claim.tag"]);
+        } else {
+            assert_eq!(names, ["claim.bin", "claim.tag", "spend.bin"]);
+        }
         let claim = fs::read(attempt.join("claim.bin"))?;
-        let spend = fs::read(attempt.join("spend.bin"))?;
+        let spend = if mode == Mode::Retain {
+            vec![]
+        } else {
+            fs::read(attempt.join("spend.bin"))?
+        };
         // Neither a fresh signature over the wrong effect nor an old
         // predecessor authorizes publication, even with two valid proofs.
         {
             use super::{decode, handle, operator_claim, signed, Reply, Request};
             let worker = operator_claim::recover(&operator, reservation.leaf, 1)?;
             let submit = |base| -> Result<Vec<u8>> {
-                let encoded = bincode::serialize(&Request::CompactSubmit {
-                    payment: &worker.wire(),
-                    base,
-                    effect: [0; 32],
-                    due: 3,
-                    claim: &claim,
-                    spend: &spend,
-                })?;
+                let sig = worker
+                    .key()
+                    .sign_message(
+                        &[0; 32],
+                        dreggference_sdk::dreggfi_router::local_market::RETAIN_CONTEXT,
+                    )
+                    .unwrap();
+                let encoded = if mode == Mode::Retain {
+                    bincode::serialize(&Request::RetainSubmit {
+                        payment: &worker.wire(),
+                        base,
+                        effect: [0; 32],
+                        signature: &sig,
+                        claim: &claim,
+                    })?
+                } else {
+                    bincode::serialize(&Request::CompactSubmit {
+                        payment: &worker.wire(),
+                        base,
+                        effect: [0; 32],
+                        due: 3,
+                        claim: &claim,
+                        spend: &spend,
+                    })?
+                };
                 let packet = signed(worker.key(), [19; 32], reservation.leaf, &encoded)?;
-                handle(&ledger, [19; 32], &packet, true)
+                handle(&ledger, [19; 32], &packet, mode)
             };
             assert!(matches!(decode::<Reply<'_>>(&submit(pin)?)?, Reply::Moved));
             let err = submit(moved).unwrap_err();
-            assert!(err.to_string().contains("disagree on transition"), "{err}");
+            assert!(err.to_string().contains("disagree on"), "{err}");
             assert_eq!(LocalMarket::open(&ledger)?.pin(), Some(moved));
         }
         Some((claim, spend))
@@ -278,7 +318,10 @@ fn replay(mode: Mode) -> Result<()> {
             )
         })?;
         assert!(market.pin() == Some(accepted) && market.predecessor(accepted)? == Some(moved));
-        assert_eq!(market.pool().unwrap().vault_balance(&QUOTE), before - 3);
+        assert_eq!(
+            market.pool().unwrap().vault_balance(&QUOTE),
+            expected_reserve
+        );
         accepted
     };
     assert_eq!(server.0.wait()?.code(), Some(75));
@@ -286,7 +329,11 @@ fn replay(mode: Mode) -> Result<()> {
     // host rejects altered proof bytes without mutating the input snapshot.
 
     let claim = fs::read(attempt.join("claim.bin"))?;
-    let mut spend = fs::read(attempt.join("spend.bin"))?;
+    let mut spend = if mode == Mode::Retain {
+        vec![]
+    } else {
+        fs::read(attempt.join("spend.bin"))?
+    };
     if let Some((before_claim, before_spend)) = saved {
         assert!(
             claim == before_claim && spend == before_spend,
@@ -294,13 +341,28 @@ fn replay(mode: Mode) -> Result<()> {
         );
     }
     let prior = LocalMarket::open(&ledger)?.snapshot(moved)?;
-    spend[200] ^= 1;
-    assert!(payout_apply::apply(prior.clone(), observation.nf, 3, &claim, &spend).is_err());
-    assert!(prior.export_ledger()?.1 == moved);
-    spend[200] ^= 1;
-    assert!(payout_apply::apply(prior.clone(), observation.nf, 4, &claim, &spend).is_err());
-    assert!(prior.export_ledger()?.1 == moved);
-    assert!(payout_apply::apply(prior, observation.nf, 3, &claim, &spend)?.1 == terminal);
+    if mode == Mode::Retain {
+        let settled = LocalMarket::open(&ledger)?.snapshot(terminal)?;
+        let (first, start) = settled.retained_claim_since(&prior, observation.nf, true)?;
+        assert_eq!(first, prior.tree().len());
+        assert_eq!(start, prior.published_memos().len());
+        assert!(settled
+            .payout_effect_since(&prior, moved, observation.nf, QUOTE, 3)
+            .is_err());
+        let mut bad = claim.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 1;
+        assert!(payout_apply::claim_only(prior.clone(), observation.nf, 3, &bad).is_err());
+        assert!(payout_apply::apply(prior, observation.nf, 3, &claim, &[]).is_err());
+    } else {
+        spend[200] ^= 1;
+        assert!(payout_apply::apply(prior.clone(), observation.nf, 3, &claim, &spend).is_err());
+        assert!(prior.export_ledger()?.1 == moved);
+        spend[200] ^= 1;
+        assert!(payout_apply::apply(prior.clone(), observation.nf, 4, &claim, &spend).is_err());
+        assert!(prior.export_ledger()?.1 == moved);
+        assert!(payout_apply::apply(prior, observation.nf, 3, &claim, &spend)?.1 == terminal);
+    }
     // Start a different process with the same pinned endpoint and no buyer.
     let mut restarted = Server(
         command(work.path())
@@ -321,7 +383,7 @@ fn replay(mode: Mode) -> Result<()> {
         let mut pool = market.pool().unwrap().clone();
         pool.deposit_note(DrgPool5Note::standard([19; 32], 1, [20; 32], [99; 24]))
             .map_err(|e| format!("{e:?}"))?;
-        assert_eq!(pool.vault_balance(&QUOTE), before - 3);
+        assert_eq!(pool.vault_balance(&QUOTE), expected_reserve);
         market.commit(pool)?
     };
     assert!(later != terminal);
@@ -351,6 +413,13 @@ fn replay(mode: Mode) -> Result<()> {
     };
     let name = if mode == Mode::Full {
         format!("candidate-{}", bs58::encode(terminal).into_string())
+    } else if mode == Mode::Retain {
+        let mut intents = fs::read_dir(&target)?
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|s| s.starts_with("retain-intent-"));
+        let name = intents.next().ok_or("worker lost retained approval")?;
+        assert!(intents.next().is_none());
+        name
     } else {
         let host = LocalMarket::open(&ledger)?;
         let receipt = super::compact::recover(&host, terminal, observation.nf, 3)?;
@@ -393,9 +462,16 @@ fn replay(mode: Mode) -> Result<()> {
     for root in [&bulky, &compact, &compact] {
         let retry = collect_from(root, "1")?;
         assert!(retry.status.success() && retry.stdout == terminal);
+        if mode == Mode::Retain {
+            let archived = root.join("jobs").join(&leaf).join("retained-note.bin");
+            assert!(archived.is_file() && fs::metadata(archived)?.len() < 8192);
+        }
         let market = LocalMarket::open(&ledger)?;
         assert_eq!(market.pin(), Some(later));
-        assert_eq!(market.pool().unwrap().vault_balance(&QUOTE), before - 3);
+        assert_eq!(
+            market.pool().unwrap().vault_balance(&QUOTE),
+            expected_reserve
+        );
     }
     assert!(!compact_job
         .join(attempt.file_name().unwrap())
@@ -413,6 +489,47 @@ fn replay(mode: Mode) -> Result<()> {
         );
         assert!(LocalMarket::open(&ledger)?.pin() == Some(later));
     }
+    if mode == Mode::Retain {
+        let redeem = || {
+            command(&compact)
+                .env("DREGG_LOCAL_WORKER", "43")
+                .arg("compact-redeem")
+                .arg(&compact)
+                .args([&leaf, "1"])
+                .arg(compact.join("provider"))
+                .output()
+        };
+        let exit = redeem()?;
+        assert!(
+            exit.status.success(),
+            "{}",
+            String::from_utf8_lossy(&exit.stderr)
+        );
+        let exit_pin: [u8; 32] = exit.stdout.try_into().unwrap();
+        {
+            let mut host = LocalMarket::open(&ledger)?;
+            assert_eq!(host.pin(), Some(exit_pin));
+            let mut after = host.snapshot(exit_pin)?;
+            assert!(!after.has_retained(observation.nf));
+            assert_eq!(after.vault_balance(&QUOTE), before - 3);
+            assert_eq!(after.tree().len(), host.snapshot(later)?.tree().len() + 3);
+            after
+                .deposit_note(DrgPool5Note::standard([19; 32], 1, [20; 32], [100; 24]))
+                .map_err(|e| format!("{e:?}"))?;
+            host.commit(after)?;
+        }
+        let retried = redeem()?;
+        assert!(retried.status.success() && retried.stdout == exit_pin);
+        let original = collect_from(&compact, "1")?;
+        assert!(original.status.success() && original.stdout == terminal);
+        assert_eq!(
+            LocalMarket::open(&ledger)?
+                .pool()
+                .unwrap()
+                .vault_balance(&QUOTE),
+            before - 3
+        );
+    }
     drop(restarted);
     assert!(!order.try_exists()?);
     fs::DirBuilder::new().mode(0o700).create(&order)?;
@@ -428,9 +545,19 @@ fn replay(mode: Mode) -> Result<()> {
             .args(["3", "3", "1", &funded]);
         c
     };
-    let recovered = balance("recover-balance").output()?;
+    let (recover_command, balance_command) = if mode == Mode::Retain {
+        assert!(!balance("recover-balance").output()?.status.success());
+        ("recover-retained-balance", "retained-balance")
+    } else {
+        assert!(!balance("recover-retained-balance")
+            .output()?
+            .status
+            .success());
+        ("recover-balance", "balance")
+    };
+    let recovered = balance(recover_command).output()?;
     assert!(recovered.status.success(), "buyer recovery failed");
-    let mut child = balance("balance")
+    let mut child = balance(balance_command)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -438,7 +565,11 @@ fn replay(mode: Mode) -> Result<()> {
     child.stdin.take().unwrap().write_all(&terminal)?;
     let direct = child.wait_with_output()?;
     assert!(direct.status.success(), "receipt check failed");
-    let bill = serde_json::from_slice::<serde_json::Value>(&fs::read(run.join("host/paid.bill"))?)?;
+    let mut bill =
+        serde_json::from_slice::<serde_json::Value>(&fs::read(run.join("host/paid.bill"))?)?;
+    if mode == Mode::Retain {
+        bill["settlement"] = serde_json::json!("local_worker_retained");
+    }
     for output in [recovered, direct] {
         assert!(serde_json::from_slice::<serde_json::Value>(&output.stdout)? == bill);
     }

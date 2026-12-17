@@ -86,6 +86,7 @@ pub(super) fn collect(
     paid: &operator_claim::Payment,
     leaf: Word,
     expected: u32,
+    retaining: bool,
     call: impl Fn(Request<'_>) -> Result<Vec<u8>>,
 ) -> Result<Option<Word>> {
     // An operator running from volatile memory must seal the exact intent
@@ -102,10 +103,20 @@ pub(super) fn collect(
         leaf,
         expected,
     };
+    let keep = super::retain::Authorization {
+        job,
+        paid,
+        leaf,
+        expected,
+    };
     let payment = &paid.wire();
     for _ in 0..3 {
-        let reply = call(Request::CompactFetch { payment })?;
-        if reply.len() > 4300 {
+        let reply = call(if retaining {
+            Request::RetainFetch { payment }
+        } else {
+            Request::CompactFetch { payment }
+        })?;
+        if reply.len() > if retaining { 8192 } else { 4300 } {
             return Err("oversized compact payout reply".into());
         }
         let (index, nf, reservation, head, buyer, first, root, witness) = match decode(&reply)? {
@@ -123,13 +134,14 @@ pub(super) fn collect(
                 paid.check_funding(funding)?;
                 (index, nf, reservation, head, buyer, first, root, witness)
             }
+            Reply::Retained { .. } if retaining => return Ok(Some(keep.finish(&reply, None)?)),
             Reply::CompactSpent {
                 funding,
                 index,
                 nf,
                 reservation,
                 receipt,
-            } => {
+            } if !retaining => {
                 paid.check_funding(funding)?;
                 let due = paid.check_host(index, nf, reservation)?;
                 intent.check(nf, reservation, due, receipt.base, receipt.effect, false)?;
@@ -176,6 +188,37 @@ pub(super) fn collect(
             vault: &vault,
             tier: tier(),
         };
+        if retaining {
+            let terms = keep.terms(index, nf, reservation, head)?;
+            let root = funding.retain(&delivery, nf, due)?;
+            let cms = [opened.stmt.payee_proceeds_cm, opened.stmt.payer_refund_cm];
+            let effect = dreggference_sdk::dreggfi_router::local_market::retain_effect(
+                terms,
+                opened.stmt.pool_scope,
+                first,
+                root,
+                &cms[..opened.envelopes.len()],
+                &opened.envelopes,
+            )?;
+            let signature = keep.intent(effect, !submit)?;
+            if prepare {
+                return Ok(None);
+            }
+            if std::env::var_os("DREGG_CUT_PAYOUT_INTENT").is_some() {
+                std::process::exit(76)
+            }
+            let result = call(Request::RetainSubmit {
+                payment,
+                base: head,
+                effect,
+                signature: &signature,
+                claim: &claim,
+            })?;
+            if matches!(decode::<Reply<'_>>(&result)?, Reply::Moved) {
+                continue;
+            }
+            return Ok(Some(keep.finish(&result, Some((head, effect)))?));
+        }
         let path = attempt.join("spend.bin");
         let cached = if path.try_exists()? {
             Some(close::read(&path, LIMIT)?)
@@ -210,7 +253,9 @@ pub(super) fn collect(
         })?;
         match decode(&result)? {
             Reply::Moved => continue,
-            Reply::CompactAccepted(r) if r.base == head && r.effect == id => return Ok(Some(r.terminal)),
+            Reply::CompactAccepted(r) if r.base == head && r.effect == id => {
+                return Ok(Some(r.terminal))
+            }
             _ => return Err("wrong compact payout confirmation".into()),
         }
     }

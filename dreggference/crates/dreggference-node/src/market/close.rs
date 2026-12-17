@@ -70,7 +70,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     // Consume stdin before taking the shared host lock. A piped withdrawal
     // must be able to advance the ledger before it writes its terminal pin.
     let mut terminal = [0; 32];
-    if mode == "--balance" {
+    if mode == "--balance" || mode == "--retained-balance" {
         let mut input = std::io::stdin().lock();
         input.read_exact(&mut terminal)?;
         if input.read(&mut [0])? != 0 {
@@ -132,8 +132,16 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     match mode.as_str() {
         "--timeout" => order.timeout(slot, market),
         "--collect" => order.collect(tick, due, market),
-        "--balance" => order.balance(tick, due, amount, market, terminal, false),
-        "--recover-balance" => {
+        "--balance" | "--retained-balance" => order.balance(
+            tick,
+            due,
+            amount,
+            market,
+            terminal,
+            false,
+            mode == "--retained-balance",
+        ),
+        "--recover-balance" | "--recover-retained-balance" => {
             // The worker may have settled elsewhere and lost the reply.
             // Resolve only the receipt from ordered history. The funding
             // pin and expected tick remain independent buyer inputs.
@@ -141,7 +149,15 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             let accepted = host
                 .first_spend(nf)?
                 .ok_or("no accepted close for this channel")?;
-            order.balance(tick, due, amount, Some(host), accepted, false)
+            order.balance(
+                tick,
+                due,
+                amount,
+                Some(host),
+                accepted,
+                false,
+                mode == "--recover-retained-balance",
+            )
         }
         _ => Err("unknown close mode".into()),
     }
@@ -149,7 +165,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
 
 /// The encrypted buyer keeps the funding pin, nullifier and total
 /// independently of the proof producer. Its unit is 24 projections.
-pub(super) fn encrypted_balance(dir: &Path, authority: &Path) -> Result<()> {
+pub(super) fn encrypted_balance(dir: &Path, authority: &Path, retained: bool) -> Result<()> {
     let a = read(authority, 72)?;
     if a.len() != 72 {
         return Err("invalid exit authority".into());
@@ -211,6 +227,7 @@ pub(super) fn encrypted_balance(dir: &Path, authority: &Path) -> Result<()> {
         Some(market),
         terminal,
         true,
+        retained,
     )
 }
 
@@ -664,6 +681,7 @@ impl Order<'_> {
         market: Option<LocalMarket>,
         terminal: Word,
         encrypted: bool,
+        retained: bool,
     ) -> Result<()> {
         let Self {
             dir,
@@ -674,7 +692,12 @@ impl Order<'_> {
         } = self;
         let index = u64::from(opening.index);
         let channel = terms.channel_note(QUOTE, amount, &opening.secret, opening.salt);
-        let status = if tick == 0 {
+        let status = if retained {
+            if tick == 0 || market.is_none() {
+                return Err("retained collection requires a positive tick and ordered host".into());
+            }
+            "local_worker_retained"
+        } else if tick == 0 {
             "local_timeout_refunded"
         } else {
             "local_worker_withdrawn"
@@ -682,6 +705,15 @@ impl Order<'_> {
         // Validate only the ordered transition that spent our channel. Test
         // current spendability after any unrelated intervening appends.
         let check = |before: &Pool, after: &Pool| -> Result<()> {
+            if retained {
+                if before.chain() != pool.chain()
+                    || before.leaf_commitment(index) != Some(channel.commitment())
+                {
+                    return Err("wrong retained funding".into());
+                }
+                after.retained_claim_since(before, nf, due < amount)?;
+                return Ok(());
+            }
             if after.chain() != pool.chain()
                 || before.is_nullifier_spent(&nf)
                 || !after.is_nullifier_spent(&nf)
@@ -904,7 +936,7 @@ mod tests {
                 terms,
                 nf,
             }
-            .balance(0, 0, 12, Some(host), pin, false)
+            .balance(0, 0, 12, Some(host), pin, false, false)
         };
         assert!(balance(prior).is_err());
         assert!(balance(current).is_err());
