@@ -214,8 +214,9 @@ private def finalMLE := seqList ((List.range 6).map fun j => seqList [
     mstore (g dst) (plus (g x) (times (g (r (9+j))) (plus (g x) (g y)))),
     inc src 64, inc dst 32])])
 
-def prog : EvmProg :=
-  let (n0,n1) := (23,17)
+/-- The kernel for `n0` first-tree and `n1` final-tree queries (the selector widths, 10 and 6,
+and the folds stay those of the (5, 4) opening). -/
+def progAt (n0 n1 : Nat) : EvmProg :=
   let positions := values+32*(n0+n1)
   let second := positions+32*10*n0
   let size := second+32*6*n1
@@ -232,6 +233,9 @@ def prog : EvmProg :=
       need (eEq (g sigma) (times (g weight) (g poly))),
       returnWords [c 1]] }
 
+/-- The deployed kernel: 23 and 17 queries, after 15 and 13 bits of query grinding. -/
+def prog : EvmProg := progAt 23 17
+
 #guard match prog.compile with | .ok code => code.size ≤ 24576 | .error _ => false
 
 theorem prog_refines (code : ByteArray)
@@ -242,4 +246,13 @@ theorem prog_refines (code : ByteArray)
   evmCompile_sound_jaune_exit _ code hc ctx hCode s hEmpty
 
 #assert_std_axioms prog_refines
+
+theorem progAt_refines (n0 n1 : Nat) (code : ByteArray)
+    (hc : (progAt n0 n1).compile = .ok code)
+    (ctx : Jaune.CallContext) (hCode : ctx.code = code) (s : Jaune.Frame.State)
+    (hEmpty : s.machine.stack = []) :
+    ExitObsEq (Jaune.Frame.run ⟨0, ctx, s⟩) ((progAt n0 n1).eval ctx s) :=
+  evmCompile_sound_jaune_exit _ code hc ctx hCode s hEmpty
+
+#assert_std_axioms progAt_refines
 end Dreggference.Evm.P3ExitConstraints

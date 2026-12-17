@@ -206,7 +206,9 @@ private def commitRound (src start count height offset bits : Nat) : EvmStmt :=
     read (buf+32) src 32, squeeze 64 start 1,
     read (buf+32) (src+32) 32, squeeze 64 (start+1) 1 count height offset bits]
 
-def profile (ring : Nat) (wallet : Bool) : EvmProg :=
+/-- The transcript for `n0` first-tree and `n1` final-tree queries after `bits0` and `bits1` bits
+of query grinding (a phase with no grinding still absorbs its 8-byte witness and checks nothing). -/
+def profileAt (n0 n1 bits0 bits1 : Nat) (ring : Nat) (wallet : Bool) : EvmProg :=
   { fns := #[reverseDigest]
     main := if 0 < ring ∧ ring < 2^160 then seqList [
       need (eIsZero eCallvalue), need (eEq eCalldataSize (c (if wallet then 4776 else 4592))),
@@ -214,12 +216,15 @@ def profile (ring : Nat) (wallet : Bool) : EvmProg :=
       tag 32 oodTag, squeeze 200 9 1,
       read (buf+32) 2072 24, tag 56 whirTag, squeeze 632 10 1,
       quadratic 2096 11 5 quad5Tag,
-      commitRound 2336 16 23 18 0 15,
+      commitRound 2336 16 n0 18 0 bits0,
       quadratic 2400 18 4 quad4Tag,
-      read (buf+32) 2592 1544, squeeze 1576 22 0 17 17 23 13,
+      read (buf+32) 2592 1544, squeeze 1576 22 0 n1 17 n0 bits1,
       quadratic 4136 22 6 lastTag,
-      c 832, c result, .halt .returnOp]
+      c (672 + 4*(n0+n1)), c result, .halt .returnOp]
     else revertErr "InvalidP3ExitConfig()" }
+
+/-- The deployed transcript: 23 queries after 15 bits, then 17 after 13. -/
+def profile := profileAt 23 17 15 13
 
 def prog (ring : Nat) := profile ring false
 
@@ -240,4 +245,13 @@ theorem prog_refines (ring : Nat) (code : ByteArray)
   evmCompile_sound_jaune_exit _ code hc ctx hCode s hEmpty
 
 #assert_std_axioms prog_refines
+
+theorem profileAt_refines (n0 n1 bits0 bits1 ring : Nat) (wallet : Bool) (code : ByteArray)
+    (hc : (profileAt n0 n1 bits0 bits1 ring wallet).compile = .ok code)
+    (ctx : Jaune.CallContext) (hCode : ctx.code = code) (s : Jaune.Frame.State)
+    (hEmpty : s.machine.stack = []) :
+    ExitObsEq (Jaune.Frame.run ⟨0, ctx, s⟩) ((profileAt n0 n1 bits0 bits1 ring wallet).eval ctx s) :=
+  evmCompile_sound_jaune_exit _ code hc ctx hCode s hEmpty
+
+#assert_std_axioms profileAt_refines
 end Dreggference.Evm.P3ExitTranscript

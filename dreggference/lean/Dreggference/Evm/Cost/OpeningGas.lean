@@ -173,6 +173,54 @@ def Merkle.gas (m : Merkle) (seed : UInt64 := 1) : Bool × Nat × Nat := Id.run 
     | none => return (false, gasAt o (addr 0), k)
   return (false, 0, 0)
 
+/-- What `P3Merkle`'s loops do on one tree's indices in transcript order: repeated leaves,
+scan steps of the sorted insertion (each also moves one 64-byte frontier entry), parent hashes,
+parents that read a sibling digest, and the largest frontier. -/
+structure TreeCounts where
+  repeats : Nat
+  steps : Nat
+  parents : Nat
+  siblings : Nat
+  frontier : Nat
+  deriving Repr
+
+/-- One level of the pruned path over a sorted frontier: parents, parents that read a sibling
+digest, and the parent level. -/
+def pairUp : List Nat → Nat × Nat × List Nat
+  | a :: b :: rest =>
+    if b == (a ^^^ 1) then let (p, s, up) := pairUp rest; (p + 1, s, a / 2 :: up)
+    else let (p, s, up) := pairUp (b :: rest); (p + 1, s + 1, a / 2 :: up)
+  | [a] => (1, 1, [a / 2])
+  | [] => (0, 0, [])
+
+def treeCounts (height : Nat) (indices : List Nat) : TreeCounts := Id.run do
+  let mut front : Array Nat := #[]
+  let mut repeats := 0
+  let mut steps := 0
+  for x in indices do
+    let larger := (front.filter (· > x)).size
+    if front.contains x then
+      repeats := repeats + 1
+      steps := steps + larger
+    else
+      steps := steps + larger
+      front := (front.push x).qsort (· < ·)
+  let size := front.size
+  let mut parents := 0
+  let mut siblings := 0
+  let mut level := front.toList
+  for _ in [0:height] do
+    let (p, s, up) := pairUp level
+    parents := parents + p
+    siblings := siblings + s
+    level := up
+  return ⟨repeats, steps, parents, siblings, size⟩
+
+/-- The counts of every tree of `m` on the indices `Merkle.calldata m seed` draws. -/
+def Merkle.counts (m : Merkle) (seed : UInt64) : List TreeCounts :=
+  m.trees.zipIdx.map fun ((height, count, _), i) =>
+    treeCounts height (stratified (seed + 1 + i.toUInt64) count height)
+
 /-! ## The whole opening: PCS and its five modules -/
 
 /-- One opening verifier: six programs, the PCS's calldata before the siblings, its trailing
@@ -209,23 +257,39 @@ def Opening.measure (o : Opening) (seed : UInt64 := 1) : Result :=
   let out := run world (addr 5) cd
   ⟨out.finished, k, cd, out⟩
 
+/-- Each frame's address index (0..5 in `Opening.world` order), depth, inclusive gas and gas less
+its children's, in exit order. -/
+def Result.frames (r : Result) : List (Nat × Nat × Nat × Nat) :=
+  let fs := r.outcome.frames.toList
+  fs.zipIdx.map fun (f, i) =>
+    let inner := ((fs.take i).reverse.takeWhile (·.depth > f.depth)).filter (·.depth == f.depth + 1)
+    let k := (List.range 6).find? (fun a => addr a == f.address) |>.getD 99
+    (k, f.depth, f.gas, f.gas - (inner.map (·.gas)).sum)
+
 /-- Inclusive gas, calls and forced checks per label, in ring, transcript, Merkle, fold,
 constraints, PCS order. -/
 def Result.rows (r : Result) : List (Nat × Nat × Nat) :=
   (List.range 6).map fun i => (gasAt r.outcome (addr i), callsAt r.outcome (addr i), flippedAt r.outcome (addr i))
 
-/-! ### ExitP at the deployed (5, 4) opening -/
+/-! ### ExitP at the (5, 4) opening over 2^14-word shares -/
 
-def exitMerkle : Merkle := ⟨true, 0x800, [(18, 23, 256), (17, 17, 384)]⟩
+def exitMerkleAt (n0 n1 : Nat) : Merkle := ⟨true, 0x800, [(18, n0, 256), (17, n1, 384)]⟩
 
-def exitP : Opening :=
+def exitMerkle : Merkle := exitMerkleAt 23 17
+
+/-- ExitP's opening verifier for `n0` first-tree and `n1` final-tree queries after `bits0` and
+`bits1` bits of grinding (`P3ExitPCS.profileAt` and the modules it calls). -/
+def exitAt (n0 n1 bits0 bits1 : Nat) : Opening :=
   { labels := ["exit_ring", "exit_transcript", "exit_merkle", "exit_fold", "exit_constraints", "exit_pcs"]
-    progs := [P3ExitRing.prog, P3ExitTranscript.profile (0x5000 + 0) true, P3Merkle.exit1,
-      P3NativeFold.exit1, P3ExitConstraints.prog,
-      P3ExitPCS.profile (0x5000 + 0) (0x5000 + 1) (0x5000 + 2) (0x5000 + 3) (0x5000 + 4) false true]
-    head := 8072 + 23 * 256 + 17 * 384 + 64 * (23 + 17)
+    progs := [P3ExitRing.prog, P3ExitTranscript.profileAt n0 n1 bits0 bits1 (0x5000 + 0) true,
+      P3Merkle.exitAt n0 n1, P3NativeFold.exitAt n0 n1, P3ExitConstraints.progAt n0 n1,
+      P3ExitPCS.profileAt n0 n1 (0x5000 + 0) (0x5000 + 1) (0x5000 + 2) (0x5000 + 3) (0x5000 + 4) false true]
+    head := 8072 + n0 * 256 + n1 * 384 + 64 * (n0 + n1)
     request := 352
-    merkle := exitMerkle }
+    merkle := exitMerkleAt n0 n1 }
+
+/-- The deployed ExitP opening: 23 and 17 queries after 15 and 13 bits. -/
+def exitP : Opening := exitAt 23 17 15 13
 
 /-! ### S03 (rate 8, three trees) -/
 

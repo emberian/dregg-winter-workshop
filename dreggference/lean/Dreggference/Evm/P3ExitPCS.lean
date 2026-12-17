@@ -45,24 +45,23 @@ private def finalAt := polyAt + polyBytes + 8
 private def adviceAt := finalAt + 6 * 48
 private def adviceBytes := 3624
 
-private def n0 := 23
-private def n1 := 17
-private def row0 := n0 * 32 * 8
-private def row1 := n1 * 16 * 24
+-- `n0` first-tree and `n1` final-tree queries; the deployed profile has 23 and 17.
+private def row0 (n0 : Nat) := n0 * 32 * 8
+private def row1 (n1 : Nat) := n1 * 16 * 24
 private def rowsAt := adviceAt + adviceBytes
-private def saltsAt := rowsAt + row0 + row1
-private def siblingsAt := saltsAt + 64 * (n0 + n1)
+private def saltsAt (n0 n1 : Nat) := rowsAt + row0 n0 + row1 n1
+private def siblingsAt (n0 n1 : Nat) := saltsAt n0 n1 + 64 * (n0 + n1)
 private def drawsBytes := 28 * 24
-private def indicesBytes := 4 * (n0 + n1)
-private def foldBytes := 32 * (11 * n0 + 7 * n1)
+private def indicesBytes (n0 n1 : Nat) := 4 * (n0 + n1)
+private def foldBytes (n0 n1 : Nat) := 32 * (11 * n0 + 7 * n1)
 private def constraintsPrefix := drawsBytes + 48 + 2 * 24 + (5 + 4 + 6) * 48 + polyBytes
 
 -- The value enters the ring-switch check. WHIR's transcript receives the
 -- same point and tensor, without that extra field element.
-private def transcript (addr requestBytes : Nat) := seqList [
+private def transcript (n0 n1 addr requestBytes : Nat) := seqList [
   read work 0 valueAt, read (work + valueAt) tensorAt (adviceAt - tensorAt),
   calldataCopy (c (work + adviceAt - 24)) (eSub eCalldataSize (c requestBytes)) (c requestBytes),
-  invoke addr (c (adviceAt - 24 + requestBytes)) coins (drawsBytes + indicesBytes)]
+  invoke addr (c (adviceAt - 24 + requestBytes)) coins (drawsBytes + indicesBytes n0 n1)]
 
 private def switchRing (addr : Nat) := seqList [
   read work valueAt 24,
@@ -76,32 +75,32 @@ private def switchRing (addr : Nat) := seqList [
 -- sibling digests follow those three groups, in proof order.
 private def treeBytes (rows count : Nat) := rootBytes + rows + count * (64 + 4)
 
-private def readTree (dst root rowSrc rowSize firstQuery count : Nat) := seqList [
+private def readTree (saltsAt dst root rowSrc rowSize firstQuery count : Nat) := seqList [
   read dst root rootBytes,
   read (dst + rootBytes) rowSrc rowSize,
   read (dst + rootBytes + rowSize) (saltsAt + 64 * firstQuery) (64 * count),
   move (dst + rootBytes + rowSize + 64 * count)
     (coins + drawsBytes + 4 * firstQuery) (4 * count)]
 
-private def authenticate (addr requestBytes : Nat) :=
-  let t0 := treeBytes row0 n0
-  let frameSize := t0 + treeBytes row1 n1
-  let trailing := eSub eCalldataSize (c (siblingsAt + requestBytes))
+private def authenticate (n0 n1 addr requestBytes : Nat) :=
+  let t0 := treeBytes (row0 n0) n0
+  let frameSize := t0 + treeBytes (row1 n1) n1
+  let trailing := eSub eCalldataSize (c (siblingsAt n0 n1 + requestBytes))
   seqList [
-    readTree work 0 rowsAt row0 0 n0,
-    readTree (work + t0) root1 (rowsAt + row0) row1 n0 n1,
-    calldataCopy (c (work + frameSize)) (c siblingsAt) trailing,
+    readTree (saltsAt n0 n1) work 0 rowsAt (row0 n0) 0 n0,
+    readTree (saltsAt n0 n1) (work + t0) root1 (rowsAt + row0 n0) (row1 n1) n0 n1,
+    calldataCopy (c (work + frameSize)) (c (siblingsAt n0 n1)) trailing,
     check addr (eAdd (c frameSize) trailing)]
 
 -- The fold reads the same draw order and the same row bytes. The folded
 -- values and selectors directly follow the constraints kernel's frameSize.
-private def foldRows (addr : Nat) := seqList [
-  move work coins (drawsBytes + indicesBytes),
-  read (work + drawsBytes + indicesBytes) rowsAt (row0 + row1),
-  invoke addr (c (drawsBytes + indicesBytes + row0 + row1))
-    (work + constraintsPrefix) foldBytes]
+private def foldRows (n0 n1 addr : Nat) := seqList [
+  move work coins (drawsBytes + indicesBytes n0 n1),
+  read (work + drawsBytes + indicesBytes n0 n1) rowsAt (row0 n0 + row1 n1),
+  invoke addr (c (drawsBytes + indicesBytes n0 n1 + row0 n0 + row1 n1))
+    (work + constraintsPrefix) (foldBytes n0 n1)]
 
-private def decide (addr : Nat) :=
+private def decide (n0 n1 addr : Nat) :=
   let oodDst := work + drawsBytes + 48
   let pairsDst := oodDst + 2 * 24
   let finalDst := pairsDst + (5 + 4) * 48
@@ -113,14 +112,16 @@ private def decide (addr : Nat) :=
     read (pairsDst + 5 * 48) pairs1 (4 * 48),
     read finalDst finalAt (6 * 48),
     read (finalDst + 6 * 48) polyAt polyBytes,
-    check addr (c (constraintsPrefix + foldBytes))]
+    check addr (c (constraintsPrefix + foldBytes n0 n1))]
 
-def profile (ring transcriptKernel merkle fold constraints : Nat) (meter wallet : Bool) : EvmProg :=
+/-- The PCS for `n0` first-tree and `n1` final-tree queries. -/
+def profileAt (n0 n1 : Nat) (ring transcriptKernel merkle fold constraints : Nat) (meter wallet : Bool) :
+    EvmProg :=
   let requestBytes := if wallet then 352 else 168
-  let start := siblingsAt + requestBytes
+  let start := siblingsAt n0 n1 + requestBytes
   let maxPaths := 32 * (18 * n0 + 17 * n1)
-  let calls := [transcript transcriptKernel requestBytes, switchRing ring, authenticate merkle requestBytes,
-    foldRows fold, decide constraints]
+  let calls := [transcript n0 n1 transcriptKernel requestBytes, switchRing ring,
+    authenticate n0 n1 merkle requestBytes, foldRows n0 n1 fold, decide n0 n1 constraints]
   let mark := fun i => if meter then put (32 * i) eGas else .skip
   { fns := #[]
     main := seqList [
@@ -130,6 +131,9 @@ def profile (ring transcriptKernel merkle fold constraints : Nat) (meter wallet 
       mark 0, seqList (calls.zipIdx.flatMap fun (action, i) => [action, mark (i + 1)]),
       if meter then returnWords ((List.range 6).map fun i => atM (32 * i))
       else returnWords [c 1]] }
+
+/-- The deployed PCS: 23 and 17 queries. -/
+def profile := profileAt 23 17
 
 def prog (ring transcriptKernel merkle fold constraints : Nat) (meter : Bool) :=
   profile ring transcriptKernel merkle fold constraints meter false
@@ -153,4 +157,15 @@ theorem prog_refines (ring transcriptKernel merkle fold constraints : Nat) (mete
   evmCompile_sound_jaune_exit _ code hc ctx hCode frame hEmpty
 
 #assert_std_axioms prog_refines
+
+theorem profileAt_refines (n0 n1 ring transcriptKernel merkle fold constraints : Nat) (meter : Bool)
+    (wallet : Bool) (code : ByteArray)
+    (hc : (profileAt n0 n1 ring transcriptKernel merkle fold constraints meter wallet).compile = .ok code)
+    (ctx : Jaune.CallContext) (hCode : ctx.code = code) (frame : Jaune.Frame.State)
+    (hEmpty : frame.machine.stack = []) :
+    ExitObsEq (Jaune.Frame.run ⟨0,ctx,frame⟩)
+      ((profileAt n0 n1 ring transcriptKernel merkle fold constraints meter wallet).eval ctx frame) :=
+  evmCompile_sound_jaune_exit _ code hc ctx hCode frame hEmpty
+
+#assert_std_axioms profileAt_refines
 end Dreggference.Evm.P3ExitPCS
