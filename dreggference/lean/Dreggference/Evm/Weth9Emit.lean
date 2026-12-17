@@ -48,7 +48,14 @@ and `.sec` (the execution's other 36 words, the storage roots before, between an
 writes, the sixteen child digests of each level of write A's path and of write B's, and the
 account's stub digests), the account under two full
 branches over deterministic stub digests (the fixture has no account proof). The same circuit at
-mainnet depth (`Weth9Tx.deepTx`) is only measured.
+mainnet depth (`Weth9Tx.deepTx`) is measured.
+
+For the recursive cycle (`Weth9Cycle`): `weth9_tx_step.wprg`, the rows of `fixTx` with its input
+words declared and the state root out at word 4, and `weth9_tx_chain.in`, the input words of
+eight transfers of half an ether in sequence from the fixture's pre-state (the public words,
+then the private inputs, per transfer). With a third argument `<bigDir>` it writes there
+`weth9_deep_step.wprg` and `weth9_deep_chain.in`: `deepTx` and four transfers in sequence on a
+storage trie with both balances under six full branches (about 23 MB, not kept in git).
 -/
 
 namespace Dreggference.Evm.Weth9Emit
@@ -116,7 +123,44 @@ def openSlot (root : Nat) (ps : List SlotProof) (slot : Nat) : Except String Nat
   | some none => return 0
   | none => throw s!"storage proof for slot {slot} does not check under root {root}"
 
-def run (fixture outDir : String) : ExceptT String IO Unit := do
+/-- The input words of one transfer of `amount` between the fixture's caller and recipient on
+the storage trie `t` holding their balances `balA` and `balB`, for a transaction circuit with
+storage shape `shape` and account update `AU`: the 24 public words then the private inputs, in
+`Weth9Tx.txBody`'s order; and the trie and balances after. `ctx` is the call without its
+amount; `input` the recorded call data, whose selector and recipient are kept. -/
+def txInputs (ctx : CallContext) (input : List UInt8) (AU : TrieCircuit.AcctUpdate)
+    (shape : List (List Bool)) (amount : Nat) (t : StateTrie.Node) (balA balB : Nat) :
+    Except String (List UInt64 × StateTrie.Node × Nat × Nat) := do
+  let store : U256 → U256 := fun k =>
+    Nat.toU256 (if k.toNat = StateTrie.slotA then balA else if k.toNat = StateTrie.slotB then balB else 0)
+  let env : Env := ⟨{ ctx with calldata := input.take 36 ++ be32 amount }, store⟩
+  let P := transferSpec
+  let ev : Sym.Expr → Nat := fun e => (e.eval env).toNat
+  let keys := P.plan.loads.map ev
+  let words : List Nat :=
+    P.plan.base.map ev ++ keys ++ keys.map (fun k => (store (Nat.toU256 k)).toNat) ++ P.outs.map ev
+  let writes : List (Nat × Nat) := (transferPath.2.writes).map fun (k, v) => (ev k, ev v)
+  let some (_, vA') := writes.find? (·.1 = StateTrie.slotA) | throw "the path does not write the sender's slot"
+  let some (_, vB') := writes.find? (·.1 = StateTrie.slotB) | throw "the path does not write the recipient's slot"
+  let some t1 := t.store (StateTrie.slotKey StateTrie.slotA) vA' | throw "write A does not apply"
+  let some t2 := t1.store (StateTrie.slotKey StateTrie.slotB) vB' | throw "write B does not apply"
+  let execLimbs := words.flatMap limbs
+  let (tp, ts) := Weth9Trie.acctWitness AU (StateTrie.rootOf t) (StateTrie.rootOf t2)
+  return (tp.take 8 ++ execLimbs ++ Weth9Trie.leWords (StateTrie.rootOf t) ++
+    Weth9Trie.leWords (StateTrie.rootOf t1) ++ Weth9Trie.leWords (StateTrie.rootOf t2) ++
+    Weth9Trie.kidWords t (StateTrie.slotKey StateTrie.slotA) shape ++
+    Weth9Trie.kidWords t1 (StateTrie.slotKey StateTrie.slotB) shape ++ ts, t2, vA', vB')
+
+/-- `n` transfers of `amount` in sequence from the trie `t`: the input words of each. -/
+def txChain (ctx : CallContext) (input : List UInt8) (AU : TrieCircuit.AcctUpdate)
+    (shape : List (List Bool)) (amount : Nat) :
+    Nat → StateTrie.Node → Nat → Nat → Except String (List (List UInt64))
+  | 0, _, _, _ => pure []
+  | n + 1, t, balA, balB => do
+    let (ws, t', a', b') ← txInputs ctx input AU shape amount t balA balB
+    return ws :: (← txChain ctx input AU shape amount n t' a' b')
+
+def run (fixture outDir : String) (bigDir : Option String) : ExceptT String IO Unit := do
   let text ← IO.FS.readFile fixture
   let j ← liftExcept (Json.parse text)
   let input ← liftExcept (hexBytes (← liftExcept (getStr j ["tx", "input"])))
@@ -220,28 +264,41 @@ def run (fixture outDir : String) : ExceptT String IO Unit := do
   TrieCall.emitCalls outDir "weth9_account_deep" ca (16 + as.length)
   -- The whole transfer as one circuit (`Weth9Tx.fixTx`): public words are the state roots
   -- before and after and the four call words; the private inputs follow in `txBody`'s order.
-  let vA' ← match writes.find? (·.1 = StateTrie.slotA) with
-    | some (_, v) => pure v
-    | none => throw "the path does not write the sender's slot"
-  let vB' ← match writes.find? (·.1 = StateTrie.slotB) with
-    | some (_, v) => pure v
-    | none => throw "the path does not write the recipient's slot"
-  let some t1 := t0.store (StateTrie.slotKey StateTrie.slotA) vA' | throw "write A does not apply"
-  let some t2 := t1.store (StateTrie.slotKey StateTrie.slotB) vB' | throw "write B does not apply"
+  let balOf (k : Nat) : Nat := ((preVals.find? (·.1 = k)).map (·.2)).getD 0
+  let amount := words.getD 2 0
+  let (txIn, t2, _, _) ← liftExcept
+    (txInputs ctx input Weth9Tx.acctShallow Weth9Tx.fixShape.shape amount t0 (balOf StateTrie.slotA)
+      (balOf StateTrie.slotB))
   unless StateTrie.rootOf t2 = Trie.word postRoot do throw "the transaction's storage root after is not the fixture's"
-  let execLimbs := words.flatMap limbs
-  let (tp, ts) := Weth9Trie.acctWitness Weth9Tx.acctShallow (StateTrie.rootOf t0) (StateTrie.rootOf t2)
-  let txPub := tp.take 8 ++ execLimbs.take 16
-  let txSec := execLimbs.drop 16 ++ Weth9Trie.leWords (StateTrie.rootOf t0) ++
-    Weth9Trie.leWords (StateTrie.rootOf t1) ++ Weth9Trie.leWords (StateTrie.rootOf t2) ++
-    Weth9Trie.kidWords t0 (StateTrie.slotKey StateTrie.slotA) Weth9Tx.fixShape.shape ++
-    Weth9Trie.kidWords t1 (StateTrie.slotKey StateTrie.slotB) Weth9Tx.fixShape.shape ++ ts
+  let txPub := txIn.take 24
+  let txSec := txIn.drop 24
   let ct := Weth9Tx.fixTx
   IO.FS.writeBinFile s!"{outDir}/weth9_tx.pub" (bytesOf txPub)
   IO.FS.writeBinFile s!"{outDir}/weth9_tx.sec" (bytesOf txSec)
   IO.println s!"transfer as one circuit: circuit words {ct.numWords}, rows {ct.andRows.length}, private inputs {txSec.length}"
   TrieCall.emitCalls outDir "weth9_tx" ct (24 + txSec.length)
-  -- The same at mainnet depth: its size only (no witness is emitted).
+  -- The transaction as a step program of the recursive cycle (`Weth9Cycle.txStep`): its rows as
+  -- `WPRG` with the state root out at word 4, and the input words of eight transfers of half an
+  -- ether in sequence from the fixture's pre-state.
+  let half := 500000000000000000
+  let chain ← liftExcept (txChain ctx input Weth9Tx.acctShallow Weth9Tx.fixShape.shape half 8 t0
+    (balOf StateTrie.slotA) (balOf StateTrie.slotB))
+  IO.FS.writeBinFile s!"{outDir}/weth9_tx_step.wprg"
+    (PanZk.Pool.PoolSpend.encodeSlabCircuitWprg ct txIn.length 4 4)
+  IO.FS.writeBinFile s!"{outDir}/weth9_tx_chain.in" (bytesOf chain.flatten)
+  IO.println s!"transaction step program: {txIn.length} input words, {chain.length} transfers in sequence"
+  -- The same at mainnet depth, into `bigDir` when given: both balances under six full branches
+  -- of deterministic stub digests (`Weth9Trie.deepStorage`), the account under seven.
+  if let some big := bigDir then
+    let td := Weth9Trie.deepStorage 6 (balOf StateTrie.slotA) (balOf StateTrie.slotB)
+    let dchain ← liftExcept (txChain ctx input Weth9Trie.acctDeep Weth9Tx.deepShape.shape half 4 td
+      (balOf StateTrie.slotA) (balOf StateTrie.slotB))
+    IO.FS.createDirAll big
+    IO.FS.writeBinFile s!"{big}/weth9_deep_step.wprg"
+      (PanZk.Pool.PoolSpend.encodeSlabCircuitWprg Weth9Tx.deepTx (dchain.headD []).length 4 4)
+    IO.FS.writeBinFile s!"{big}/weth9_deep_chain.in" (bytesOf dchain.flatten)
+    IO.println s!"mainnet-depth step program: {(dchain.headD []).length} input words, {dchain.length} transfers in sequence"
+  -- The size of the mainnet-depth transaction with calls.
   let cdt := Weth9Tx.deepTx
   match PanZk.Keccak.KeccakCall.liftKeccak cdt with
   | none => throw "the Keccak lift refused the mainnet-depth transaction"
@@ -253,8 +310,8 @@ end Dreggference.Evm.Weth9Emit
 
 def main (args : List String) : IO UInt32 := do
   match args with
-  | [fixture, outDir] =>
-    match ← (Dreggference.Evm.Weth9Emit.run fixture outDir).run with
+  | [fixture, outDir] | [fixture, outDir, _] =>
+    match ← (Dreggference.Evm.Weth9Emit.run fixture outDir (args[2]?)).run with
     | .ok () => return 0
     | .error e => IO.eprintln e; return 1
-  | _ => IO.eprintln "usage: emit-evm-weth9 <fixture.json> <outDir>"; return 2
+  | _ => IO.eprintln "usage: emit-evm-weth9 <fixture.json> <outDir> [<bigDir>]"; return 2
