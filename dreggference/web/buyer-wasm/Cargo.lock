@@ -396,6 +396,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "dregg-authmesh"
+version = "0.1.0"
+dependencies = [
+ "dregg-mldsa44",
+ "dsig-field",
+]
+
+[[package]]
 name = "dregg-id"
 version = "0.1.0"
 dependencies = [
@@ -433,6 +441,8 @@ dependencies = [
  "dsig-solana-wire",
  "flate2",
  "hfhss-wire",
+ "pqtlsn-sol-wire",
+ "pqtlsn-wire",
  "sha2",
  "zeroize",
 ]
@@ -769,6 +779,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "pqtlsn-sbf-crypto"
+version = "0.1.0"
+source = "git+https://github.com/emberian/pqtlsn.git?rev=296709103ac728834a562b2f72ebd53415d8da29#296709103ac728834a562b2f72ebd53415d8da29"
+
+[[package]]
+name = "pqtlsn-sol-wire"
+version = "0.1.0"
+source = "git+https://github.com/emberian/pqtlsn.git?rev=296709103ac728834a562b2f72ebd53415d8da29#296709103ac728834a562b2f72ebd53415d8da29"
+dependencies = [
+ "pqtlsn-sbf-crypto",
+ "pqtlsn-wire",
+]
+
+[[package]]
+name = "pqtlsn-wire"
+version = "0.1.0"
+source = "git+https://github.com/emberian/pqtlsn.git?rev=296709103ac728834a562b2f72ebd53415d8da29#296709103ac728834a562b2f72ebd53415d8da29"
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -845,6 +874,8 @@ dependencies = [
 name = "qsag-policy"
 version = "0.1.0"
 dependencies = [
+ "dregg-authmesh",
+ "dregg-mldsa44",
  "qsag-accel",
  "qsag-addr",
  "qsag-asm",

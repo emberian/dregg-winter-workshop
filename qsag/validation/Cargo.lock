@@ -306,6 +306,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "dregg-authmesh"
+version = "0.1.0"
+dependencies = [
+ "dregg-mldsa44",
+ "dsig-field",
+]
+
+[[package]]
 name = "dregg-id"
 version = "0.1.0"
 dependencies = [
@@ -314,6 +322,13 @@ dependencies = [
  "dsig-realcrypto",
  "subtle",
  "zeroize",
+]
+
+[[package]]
+name = "dregg-mldsa44"
+version = "0.1.0"
+dependencies = [
+ "dsig-field",
 ]
 
 [[package]]
@@ -326,6 +341,9 @@ dependencies = [
 [[package]]
 name = "dsig-field"
 version = "0.1.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "dsig-realcrypto"
@@ -1002,6 +1020,8 @@ dependencies = [
  "blake3",
  "blstrs",
  "curve25519-dalek",
+ "dregg-authmesh",
+ "dregg-mldsa44",
  "ed25519-dalek",
  "ff",
  "fips204",
@@ -1073,6 +1093,8 @@ dependencies = [
 name = "qsag-policy"
 version = "0.1.0"
 dependencies = [
+ "dregg-authmesh",
+ "dregg-mldsa44",
  "qsag-accel",
  "qsag-addr",
  "qsag-asm",
