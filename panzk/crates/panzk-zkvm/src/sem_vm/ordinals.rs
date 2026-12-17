@@ -50,9 +50,15 @@ impl SemVmProgram {
         // so each arm sees its concrete verifier-owned coprocessor.
         macro_rules! dimensions {
             (0, $co:expr, $p:expr) => {
-                // WordAnd has one product. IntMul has two grand-product
-                // trees and one bilinear product. Both end in a linear check.
+                // WordAnd has one product check and ends in a linear check.
                 (1, $p + 1)
+            };
+            (11, $co:expr, $p:expr) => {
+                // IntMul: one check per product (each layer of the variable,
+                // base and product trees, and the Frobenius twist), then the
+                // base leaf, product leaf, gather and mask checks. It returns
+                // the multiplication segment's claim and the mask segment's.
+                (2, $p + 4)
             };
             (1, $co:expr, $p:expr) => {{
                 let n = ($co).num_regions();
