@@ -14,11 +14,11 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
-    io::{Read, Write},
+    io::{Read, Seek, Write},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    process::Command,
-    time::{SystemTime, UNIX_EPOCH},
+    process::{Command, Stdio},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 fn now() -> Result<u64> {
@@ -57,7 +57,7 @@ fn once<T: Serialize>(dir: &Path, name: &str, item: &T) -> Result<()> {
     Ok(())
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Pins {
     ed448: String,
@@ -182,18 +182,65 @@ pub fn unconditional(root: &Path, ch: &Word) -> Result<Permit> {
 }
 
 struct Evidence {
+    pins: Pins,
     query: Request,
     reply: Reply,
     observation: Observation,
     proof: Checked,
 }
 
+/// Only the initial certification needs arithmetic replay. After a commit,
+/// recovery can read the exact archive from custody with no model installed.
+struct Source<'a> {
+    capture: &'a Path,
+    replay: Option<(&'a Path, &'a Path)>,
+}
+
+// A failed or stalled checker supplies no authority. File-backed output
+// avoids blocking on a full pipe while waiting for the pinned process.
+fn check_output(command: &mut Command, dir: &Path, limit: Duration) -> Result<Value> {
+    let mut out = tempfile::tempfile_in(dir)?;
+    let mut err = tempfile::tempfile_in(dir)?;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(out.try_clone()?)
+        .stderr(err.try_clone()?)
+        .spawn()?;
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if start.elapsed() >= limit || out.metadata()?.len() > 4096 || err.metadata()?.len() > 65536
+        {
+            let _ = child.kill();
+            child.wait()?;
+            bail!("R1 checker exceeded time or output budget");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    if !status.success() {
+        err.rewind()?;
+        let mut error = Vec::new();
+        err.take(256).read_to_end(&mut error)?;
+        bail!(
+            "native R1 verifier refused: {}",
+            String::from_utf8_lossy(&error)
+        );
+    }
+    ensure!(
+        out.metadata()?.len() <= 4096,
+        "oversized R1 checker verdict"
+    );
+    out.rewind()?;
+    Ok(serde_json::from_reader(out.take(4096))?)
+}
+
 impl Evidence {
     fn verify(
         root: &Path,
-        source: &Path,
-        model: &Path,
-        verifier: &Path,
+        source: Source<'_>,
+        saved: Option<Winner>,
         m: &Mandate,
         lease: &Lease,
     ) -> Result<Self> {
@@ -202,16 +249,55 @@ impl Evidence {
             pins.ed448 == hex::encode(m.context.worker_ed448) && pins.ml == m.context.mldsa44_pin,
             "operator identity differs from payer mandate"
         );
+        let query: Request = load(&source.capture.join("request.json"), 8 << 20)?;
+        let reply: Reply = load(&source.capture.join("receipt.json"), 8 << 20)?;
+        let observation = Observation::read(source.capture)?;
+        // Only a new observation needs a live time check. An archived one
+        // must match the prior verification exactly, including its time.
+        let at = if saved.is_some() {
+            observation.observed
+        } else {
+            now()?
+        };
+        authority::check(m, &query, &reply, &observation, at)?;
+        let qa = query.qauth()?;
+        let observed = observation.observed;
+        // Conditional.archive_replay. Hash the entire typed input, including
+        // signatures and current checker policy. The mandate covers the
+        // registered model, original lease, request, prefix and deadline.
+        let result = digest(&serde_json::to_vec(&(
+            "DWW/R1/checked-archive/v1",
+            m.id(),
+            &pins,
+            &query,
+            &reply,
+            &observation,
+        ))?);
+        let proof = Checked {
+            grant: m.id(),
+            request: query.digest()?,
+            seq: query.seq,
+            observed,
+            result,
+        };
+        if let Some(w) = saved {
+            ensure!(
+                w.mandate == proof.grant && w.choice == Choice::Fulfilled(result),
+                "archive or checker differs from committed decision"
+            );
+            return Ok(Self {
+                pins,
+                query,
+                reply,
+                observation,
+                proof,
+            });
+        }
+        let (model, verifier) = source.replay.context("no checked decision to recover")?;
         ensure!(
             approved(verifier)? == pins.verifier,
             "different node verifier"
         );
-        let query: Request = load(&source.join("request.json"), 8 << 20)?;
-        let reply: Reply = load(&source.join("receipt.json"), 8 << 20)?;
-        let observation = Observation::read(source)?;
-        authority::check(m, &query, &reply, &observation, now()?)?;
-        let qa = query.qauth()?;
-        let observed = observation.observed;
         let expected = json!({
             "request_sha256":hex::encode(m.request),
             "channel":hex::encode(m.context.channel),
@@ -229,25 +315,19 @@ impl Evidence {
         once(dir, "request.json", &query)?;
         once(dir, "receipt.json", &reply)?;
         once(dir, "expected.json", &expected)?;
-        let verified = Command::new(verifier)
-            .env_clear()
-            .env("RAYON_NUM_THREADS", "2")
-            .env("DSIG_THREADS", "2")
-            .arg("verify")
-            .arg(dir.join("request.json"))
-            .arg(dir.join("receipt.json"))
-            .arg(dir.join("expected.json"))
-            .arg(model)
-            .output()?;
-        ensure!(
-            verified.status.success() && verified.stdout.len() <= 4096,
-            "native R1 verifier refused: {}",
-            String::from_utf8_lossy(&verified.stderr)
-                .chars()
-                .take(200)
-                .collect::<String>()
-        );
-        let report: Value = serde_json::from_slice(&verified.stdout)?;
+        let report = check_output(
+            Command::new(verifier)
+                .env_clear()
+                .env("RAYON_NUM_THREADS", "2")
+                .env("DSIG_THREADS", "2")
+                .arg("verify")
+                .arg(dir.join("request.json"))
+                .arg(dir.join("receipt.json"))
+                .arg(dir.join("expected.json"))
+                .arg(model),
+            dir,
+            Duration::from_secs(30),
+        )?;
         let response = digest(&reply.response()?);
         let receipt = hex::decode(&reply.receipt_wire_hex)?;
         ensure!(receipt.len() == 4135, "wrong receipt size");
@@ -260,21 +340,12 @@ impl Evidence {
                 && report["seq"] == query.seq,
             "verifier reported different bytes"
         );
-        let mut request = [0; 32];
-        hex::decode_to_slice(
-            report["request_sha256"]
-                .as_str()
-                .context("missing digest")?,
-            &mut request,
-        )?;
-        let proof = Checked {
-            grant: m.id(),
-            request,
-            seq: query.seq,
-            observed,
-            result: digest(&[id.as_slice(), &response, &observed.to_le_bytes()].concat()),
-        };
+        ensure!(
+            report["request_sha256"] == hex::encode(proof.request),
+            "verifier checked a different request"
+        );
         Ok(Self {
+            pins,
             query,
             reply,
             observation,
@@ -286,18 +357,27 @@ impl Evidence {
 fn resume(
     root: &Path,
     custody: &Path,
-    source: Option<(&Path, &Path, &Path)>,
+    source: Option<Source<'_>>,
     stop_after_commit: bool,
 ) -> Result<Option<Settlement>> {
     let ch = channel(custody)?;
     let dir = worker(root, &ch);
     let bank = Bank::open(root)?;
     let initial = bank.lease(&ch)?;
+    let initial_winner = Winner::read(&dir)?;
+    // A saved lapse can be recovered with just the worker's record, even
+    // if the caller no longer has the deputy directory. Recover never
+    // creates a decision on the strength of the archive alone.
+    let source = match (source, initial_winner.map(|w| w.choice)) {
+        (Some(Source { replay: None, .. }), Some(Choice::Lapsed)) => None,
+        (input, _) => input,
+    };
     // A disappeared deputy cannot indefinitely withhold a *prior* voucher.
     // The worker's authenticated fence and irrevocable choice are enough for
     // that decision. Exercising the new right always requires full custody.
+    let has_custody = source.is_some();
     let pinned = |lease: &Lease| -> Result<Mandate> {
-        if source.is_some() {
+        if has_custody {
             authority::load(custody, &dir, &bank, lease, &ch)
         } else {
             authority::fence(&dir, &bank, lease, &ch)?.context("missing worker fence")
@@ -305,21 +385,33 @@ fn resume(
     };
     let m = pinned(&initial)?;
     let evidence = source
-        .map(|(capture, model, checker)| {
-            Evidence::verify(root, capture, model, checker, &m, &initial)
-        })
+        .map(|src| Evidence::verify(root, src, initial_winner, &m, &initial))
         .transpose()?;
 
+    // Only the short publication path needs serialization. A slow replay
+    // cannot block the cutoff on this or any other channel. The existing
+    // immutable fence is the per-channel lock. The bank locks the signer.
+    let guard = File::open(dir.join("conditional.json"))?;
+    guard.lock()?;
+    if let Some(e) = &evidence {
+        ensure!(
+            load::<Pins>(&root.join("checker.json"), 2048)? == e.pins,
+            "checker changed during verification"
+        );
+    }
     // Each loop makes one durable step, or returns. Re-read the exact
     // grant, lease and decision on every transition, including after a
     // slow arithmetic check. No saved PC or old clock reading can authorize
-    // a new release. Cooperative processes hold the operator root lock.
+    // a new release.
     for _ in 0..4 {
         let (timestamp, _) = bank.pin()?;
         let lease = bank.lease(&ch)?;
         let again = pinned(&lease)?;
         ensure!(again == m, "different order at readback");
         let winner = Winner::read(&dir)?;
+        if initial_winner.is_some() {
+            ensure!(winner == initial_winner, "committed decision changed");
+        }
         if let Some(w) = winner {
             ensure!(w.mandate == m.id(), "different mandate at restart");
         }
@@ -432,6 +524,9 @@ fn resume(
 }
 
 pub enum Operation<'a> {
+    Recover {
+        custody: &'a Path,
+    },
     Check {
         custody: &'a Path,
         capture: &'a Path,
@@ -455,8 +550,6 @@ pub fn execute(root: &Path, action: Operation<'_>) -> Result<Option<Settlement>>
         root.is_dir() && root.metadata()?.mode() & 0o077 == 0,
         "private root required"
     );
-    let lock = File::open(root)?;
-    lock.lock()?;
     match action {
         Operation::Check {
             custody,
@@ -464,10 +557,45 @@ pub fn execute(root: &Path, action: Operation<'_>) -> Result<Option<Settlement>>
             model,
             verifier,
             decide_only,
-        } => resume(root, custody, Some((capture, model, verifier)), decide_only),
+        } => resume(
+            root,
+            custody,
+            Some(Source {
+                capture,
+                replay: Some((model, verifier)),
+            }),
+            decide_only,
+        ),
+        Operation::Recover { custody } => resume(
+            root,
+            custody,
+            Some(Source {
+                capture: custody,
+                replay: None,
+            }),
+            false,
+        ),
         Operation::Select { channel } => resume(root, Path::new(channel), None, false),
         Operation::Relay { package, hash } => {
             eth::relay(&Bank::open(root)?, package, &hash).map(Some)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn silent_checker_cannot_issue_a_decision() -> Result<()> {
+        let snapshot = tempfile::tempdir()?;
+        let error = check_output(
+            Command::new("sleep").arg("5"),
+            snapshot.path(),
+            Duration::from_millis(40),
+        )
+        .unwrap_err();
+        ensure!(error.to_string().contains("time or output budget"));
+        ensure!(snapshot.path().read_dir()?.next().is_none());
+        Ok(())
     }
 }

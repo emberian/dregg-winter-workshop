@@ -9,7 +9,7 @@ delivery as a separate offer. No change to the payment agreement was made.
 
 ## Two executions with the same worker counters
 
-[check-activity-cut](../../scripts/check-activity-cut) runs the native
+[The workspace test](../../dreggference/crates/dreggference-lease/tests/native_r1.rs) runs the native
 confidential buyer twice. A local transport observes complete DPW1 frames.
 Each worker answered 96 projections. Reply 96 had 18,113 payload bytes.
 Both control connections ended with three received vouchers. Both local
@@ -35,7 +35,7 @@ uses ephemeral state. A public replay of its arithmetic cannot decrypt an
 orphaned response. A local output record also needs independent order,
 lease and predecessor pins before a third party can treat it as evidence.
 
-In the [positive control](../../scripts/check-activity-buyer), a worker
+In the [positive control](../../dreggference/crates/dreggference-lease/src/driver.rs), a worker
 accepted all four vouchers and died after durably selecting a transaction
 but before broadcast. After removal of the original private fixture, a
 contract accepted an earlier three-tick voucher derived from voucher
@@ -47,34 +47,12 @@ collection](../../activities/README.md) after authorization.
 
 ## Reproduce
 
-Use the [operator dependencies](eth-operator.md), cached Foundry tools,
-a pinned Bonsai PTQ1 2B model, a native confidential buyer and a Vulkan
-worker with its sibling `libggml-base.so.0`. Set `BUYER`, `WORKER` and
-`GGUF` to the paths. Use a new mode-0700 private sketch directory or a
-compatible private cache. Run on a reserved workshop GPU with loopback only.
+Use the [native buyer departure test](conditional-projection.md#reproduce).
+The two interrupt cases count the actual signed answers, authorized tick
+and recoverable result independently. The control hands off the selected
+claim to a fresh relay. All three cases use a private Anvil instance.
 
-```sh
-export PRIVATE_SKETCH_DIR="$PWD/sketch"
-export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json
-export DPW_STREAM_CPU_SCAN=1 DPW_FHAT_CACHE_MB=3072 DPW_WINDOW_BLOCKS=8
-swarm-build taskset -c 4,5 scripts/check-activities
-swarm-build taskset -c 4,5 python3 -I scripts/check-activity-buyer "$BUYER" "$WORKER" "$GGUF"
-swarm-build taskset -c 4,5 python3 -I scripts/check-activity-cut "$BUYER" "$WORKER" "$GGUF"
-```
-
-The buyer control prepares the sketch. On the final run the warm control
-took 13.83 s and the paired cuts took 21.70 s. SHA-256 prefixes of the actual
-warm binaries were `849b0aca012d` (buyer), `c5a96b3dc77e` (worker) and
-`7e97e2636aec` (GGML). The checkout's buyer and launcher were undergoing
-concurrent changes. These timings cover the pinned binaries.
-
-Independent reviews prompted checks of replay ambiguity, ticket
-persistence and tick decoding. R1 permits only offset zero. Both runs
-exercised the contract's 64-bit swap and shift. The channel cap is 16,
-so the one-byte ACK cannot wrap in this lease. It still cannot serve
-as durable independent evidence of payment.
-
-## What FAEST would add
+## What the adaptor establishes
 
 The [adaptor implementation](https://github.com/zama-ai/adaptor-faest)
 uses standard FAEST-128f v2. The [round-three submission](https://faest.info/resources.html)
@@ -113,30 +91,18 @@ per uniquely encoded order and reject substitution by another valid pair.
 
 The [published timings](https://opencryptology.org/2026/2155.pdf#page=24)
 cover an AES-128 relation, with a 5,940-byte presignature and 11,912-byte
-completion. We did not run FAEST. A witness for one AES pair alone leaves
+completion. The [native experiment](faest-applications.md) recovered a selected claim. A witness for one AES pair alone leaves
 open whether the extracted key decrypts a correct, available answer.
 The [existing escrow](../../dreggference/evm/script/InferenceLease.sol)
 accepts worker-submitted PayWords. It cannot verify an adaptor completion.
 
-## Experiment to distinguish the two service promises
 
-Start at projection 24 with a separately negotiated ciphertext service.
-The buyer signs a mandate for the exact request, accepted prefix, worker,
-matrix, geometry, session, model, price, expiry and funded lease. Today's
-fresh QAUTH key and zero per-query fee carry no such payment authority.
-Before forwarding the request, require an independently trusted deputy
-to acknowledge custody of the exact next voucher. Persist an unresolved
-decision before the worker can close at a lower tick on disconnect.
+## Two service promises
 
-Require the deputy to authenticate the packet, [recompute the R1 answer
-at offset zero](../../dreggference/crates/dreggference-node/src/stream_dispute/packed_replay.rs)
-and durably publish the retrievable bytes before releasing that voucher.
-Try a valid different request, a worker-signed incorrect answer, and a
-crash on each side of publication. Require a deadline and a unique final
-decision before claim selection. This still leaves exposure on the first
-23 answers and requires trust in custody, release and availability.
-
-For the original fourth tick, require either a surviving buyer verifier
-or durable evidence of its completed check. A changed agreement could
-allow prior private staging of a locally computed result plus a receipt
-for encrypted service. Test both agreements against the two cuts above.
+The [conditional projection](conditional-projection.md) now exercises
+the ciphertext agreement at the second tick, including a lost ACK,
+a valid different request, a worker-signed arithmetic fault and a change
+in funding. It leaves the first 23 answers of each group exposed until
+that boundary. For the original fourth tick the buyer still needs to
+perform its private result check. Public replay cannot reconstruct the
+session secrets or replace that check.

@@ -45,7 +45,8 @@ to the shipped file byte for byte and audits the proof dependencies.
   funding. It passes the corresponding digests, counters and clock
   observations to the compiled Lean function. The [build](../dreggference/crates/dreggference-lease/build.rs)
   checks the proofs and pins the executable's SHA-256 in the Rust host.
-  The proof covers the temporal choice and its connection to delivery.
+  The proofs cover the temporal choice, its connection to delivery and
+  the post-commit use of retained evidence without another model replay.
   The host must implement non-replacing writes on a single ordered journal.
   See the [native exercise](../docs/notes/conditional-projection.md).
 * [Core](Core.lean) compiles finite, Boolean-branching requests with shared
@@ -89,7 +90,7 @@ copy has left the signer, the absence of a transaction at one RPC
 provider cannot establish that no future submission is possible.
 
 On persvati the native check audited 54 theorem dependencies for the
-activity compiler and lease programs plus 10 for conditional decisions, compared
+activity compiler and lease programs plus 11 for conditional decisions, compared
 335 terminal traces and 331 interrupted dispatches, and checked 64
 capacity cases including maximum-width values. A stateful callback test
 preserved one selection after losing the publication reply, interrupted

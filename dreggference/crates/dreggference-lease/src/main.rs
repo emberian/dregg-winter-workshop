@@ -13,7 +13,7 @@ fn main() -> anyhow::Result<()> {
         }
     }
     let [op, base, folder, rest @ ..] = args.as_slice() else {
-        bail!("resume|decide ROOT CUSTODY CAPTURE GGUF VERIFIER | recover ROOT CUSTODY GGUF VERIFIER | select ROOT CHANNEL | relay PUBLIC_ROOT PACKAGE HASH | exercise BUYER WORKER GGUF VERIFIER");
+        bail!("resume|decide ROOT CUSTODY CAPTURE GGUF VERIFIER | recover ROOT CUSTODY | select ROOT CHANNEL | relay PUBLIC_ROOT PACKAGE HASH | exercise BUYER WORKER GGUF VERIFIER");
     };
     let dir = Path::new(folder);
     let action = match (op.as_str(), rest) {
@@ -24,13 +24,7 @@ fn main() -> anyhow::Result<()> {
             verifier: Path::new(verifier),
             decide_only: op == "decide",
         },
-        ("recover", [model, verifier]) => Operation::Check {
-            custody: dir,
-            capture: dir,
-            model: Path::new(model),
-            verifier: Path::new(verifier),
-            decide_only: false,
-        },
+        ("recover", []) => Operation::Recover { custody: dir },
         ("select", []) => Operation::Select { channel: folder },
         ("relay", [pin]) => {
             let mut hash = [0; 32];
