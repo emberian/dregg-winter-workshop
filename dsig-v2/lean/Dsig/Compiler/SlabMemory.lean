@@ -612,6 +612,57 @@ theorem holds_of_sat (hwf : L.WF) (w : Nat → Word) (hcall : L.call.Sat w)
     exact (ltRows_sound fun r hr => hrows r (List.mem_flatMap.2 ⟨a0, hmem, hr⟩)).1
   exact (valid_of_checks hinit hbal hord).1
 
+/-! ### Initial cells the table supplies itself -/
+
+/-- A memory cell the table puts in the initial memory itself (a zero-initialised stack or heap
+cell, which no publisher holds): its enable word and its one key word. -/
+structure ZeroPort where
+  en : Nat
+  key : Nat
+  deriving DecidableEq, Repr
+
+/-- Its initial entry: key `[key]`, value `vw` copies of the word `z` (a word the circuit fixes
+to zero). -/
+def zeroEntry (vw z : Nat) (p : ZeroPort) : EntryPorts := ⟨p.en, [p.key], List.replicate vw z⟩
+
+/-- **Consistent memory with table-supplied initial cells, without hypotheses on the table.**
+`L.init` is the publishers' entries `pub` followed by the table's cells `zp`; the table's key
+words are strictly increasing (`sortedRows`, one gap word per neighbour pair) and carry the field
+`c` (`fieldRow`). Who discharges the rest: the publishers, that their enabled keys are distinct
+and none is one word with field `c` (a stack or heap address is not an input-region address). -/
+theorem valid_of_sat_zero (hwf : L.WF) (w : Nat → Word) (hcall : L.call.Sat w)
+    (hrows : ∀ r ∈ L.orderRows, r.Sat w) (pub : List EntryPorts) (z : Nat) (zp : List ZeroPort)
+    (ds : List Nat) (sh : UInt8) (hs : sh.toNat < 64) (mask c : Word)
+    (hinit : L.init = pub ++ zp.map (zeroEntry L.vw z))
+    (hlen : zp.length ≤ ds.length + 1)
+    (hsort : ∀ r ∈ sortedRows (zp.map (·.key)) ds, r.Sat w)
+    (hfield : ∀ p ∈ zp, (fieldRow p.key sh mask c).Sat w)
+    (hpub : ((pub.filter fun e => on w e.en).map fun e => e.key.map w).Nodup)
+    (hdisj : ∀ e ∈ pub, on w e.en = true → ∀ x, e.key.map w = [x] → (x >>> sh.toNat) &&& mask ≠ c) :
+    Valid (L.initEntries w) (L.records w) (finVals (L.finTokens w)) := by
+  apply L.holds_of_sat hwf w hcall hrows
+  have hsorted := sorted_of_rows w (zp.map (·.key)) ds (by simpa using hlen) hsort
+  rw [List.pairwise_map, List.pairwise_map] at hsorted
+  unfold initEntries
+  rw [hinit, List.filter_append, List.map_append, List.map_append, List.map_map, List.map_map]
+  refine List.nodup_append.2 ⟨?_, ?_, ?_⟩
+  · simpa [Function.comp_def] using hpub
+  · rw [List.filter_map, List.map_map]
+    refine List.pairwise_map.2 ((hsorted.sublist List.filter_sublist).imp fun h he => ?_)
+    simp only [Function.comp_apply, zeroEntry, List.map_cons, List.map_nil, List.cons.injEq,
+      and_true] at he
+    rw [he] at h
+    exact Nat.lt_irrefl _ h
+  · intro a ha b hb hab
+    obtain ⟨e, he, rfl⟩ := List.mem_map.1 ha
+    rw [List.filter_map, List.map_map] at hb
+    obtain ⟨p, hp, rfl⟩ := List.mem_map.1 hb
+    have hpz := (List.mem_filter.1 hp).1
+    simp only [Function.comp_apply, zeroEntry, List.map_cons, List.map_nil] at hab
+    have hf := (fieldRow_sat_iff w p.key sh hs mask c).1 (hfield p hpz)
+    have he' := List.mem_filter.1 he
+    exact hdisj e he'.1 he'.2 _ hab hf
+
 end MemLayout
 
 end Dsig.Compiler.SlabMemory
