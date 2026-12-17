@@ -1153,6 +1153,106 @@ mod measured {
         }
     }
 
+    /// The screen over `shared_kernel` beside the deployed one at the
+    /// payment test's withdrawal, 8 seeds: each one's report and time.
+    #[test]
+    #[ignore = "a measurement over 8 proofs"]
+    fn exitp_shared_kernel_beside_the_deployed_one() {
+        let (statement, opening) = crate::exit_opening(&crate::p3_native::sample_exit()).unwrap();
+        let public = request_words(&crate::encode(&statement));
+        let mut passed = [0; 2];
+        for seed in 0..8u8 {
+            let (cs, packet) = attempt(&KECCAK, &public, &opening, [seed; 32]).unwrap();
+            let recorder = Recorder::default();
+            let verified = verify(&KECCAK, &public, &packet, recorder.clone()).unwrap();
+            let (draws, index) =
+                p3_native_ring::extract(&recorder.recorded(), [27, 18], [6, 4], 6).unwrap();
+            let tape = hiding::exit_tape(verified.meta, &draws, &index).unwrap();
+            let sides = |emit: &mut dyn FnMut(usize, usize, &[Term])| forms(&cs, emit);
+            for shared in [false, true] {
+                crate::clock::phases();
+                crate::clock::mark("start");
+                let report = hiding::rank_with(&hiding::EXIT, &sides, used(&cs), &tape, shared);
+                crate::clock::mark("screen: done");
+                let total: f64 = crate::clock::phases().iter().map(|p| p.1).sum();
+                eprintln!("ExitP seed {seed} shared {shared}: {report:?}, screen {total:.1} ms");
+                passed[shared as usize] += report.is_ok() as usize;
+            }
+        }
+        eprintln!("ExitP screens passed over 8 seeds: deployed {}, shared {}", passed[0], passed[1]);
+    }
+
+    /// The graph's free words for a first fold of 5 over 32-word cells: per
+    /// cell, the words no gate side reads and no gate mask holds, and the
+    /// rank of a 5-fold restricted to them at one packet's coins (the low
+    /// side needs 3). Lists the cells short of either.
+    #[test]
+    fn exitp_cells_for_a_first_fold_of_5() {
+        let (statement, _) = crate::exit_opening(&crate::p3_native::sample_exit()).unwrap();
+        let public = request_words(&crate::encode(&statement));
+        let cs = Circuit::build(&KECCAK, &public, None);
+        let mut reserved = used(&cs);
+        for i in 0..5 + 3 * ROUNDS {
+            for j in 0..3 {
+                reserved[MASK_AT + 4 * i + j] = true;
+            }
+        }
+        let coins: Vec<F> = (1..=5u64)
+            .map(|i| F::new([K::new(0x9e37_79b9_7f4a_7c15u64.wrapping_mul(i)), K::new(i), K::new(!i)]))
+            .collect();
+        let ranks = hiding::low_ranks(&reserved, 5, &coins);
+        let spare: Vec<usize> =
+            reserved.chunks_exact(32).map(|c| c.iter().filter(|u| !**u).count()).collect();
+        let mut histogram = std::collections::BTreeMap::new();
+        for &n in &spare {
+            *histogram.entry(n).or_insert(0) += 1;
+        }
+        let short: Vec<(usize, usize, usize)> = (0..spare.len())
+            .filter(|&c| ranks[c] < 3)
+            .map(|c| (c, spare[c], ranks[c]))
+            .collect();
+        let whole: Vec<usize> = (0..spare.len()).filter(|&c| spare[c] == 32).collect();
+        eprintln!(
+            "ExitP 32-word cells: free words per cell {histogram:?}; {} free words in all, {} beyond 3 per cell; whole free cells {whole:?}; cells with rank under 3 (cell, free, rank): {short:?}",
+            spare.iter().sum::<usize>(),
+            spare.iter().map(|&n| n.saturating_sub(3)).sum::<usize>()
+        );
+    }
+
+    /// The opening's bits and proof shape at each schedule the table
+    /// compares, `BitCommitment` at log inverse rate 8, target 104.
+    #[test]
+    fn exitp_opening_schedules() {
+        for (vars, first, reduction, folding, grinding) in [
+            (22, 6, 2, 4, 0),
+            (21, 6, 2, 3, 0),
+            (21, 5, 2, 4, 0),
+            (21, 5, 2, 4, 12),
+            (21, 5, 2, 4, 16),
+            (21, 4, 2, 3, 0),
+        ] {
+            let params = CommitmentParams {
+                security_bits: 104,
+                query_grinding: grinding,
+                log_inv_rate: 8,
+                first_folding: first,
+                first_reduction: reduction,
+                folding,
+                commitment_ood: true,
+            };
+            match Pcs::<salted::Tag<2>>::new(vars, &params, 1, salted::factory([0; 32])) {
+                Ok(pcs) => {
+                    let bits = pcs.pcs().readings_security(1, false).map(|s| s.error().bits());
+                    let shape = pcs.pcs().proof_shape(1, false);
+                    eprintln!(
+                        "{vars} variables, folds ({first}, {folding}), reduction {reduction}, grinding {grinding}: {bits:?} bits; {shape:?}"
+                    );
+                }
+                Err(e) => eprintln!("{vars} variables, folds ({first}, {folding}), grinding {grinding}: {e:?}"),
+            }
+        }
+    }
+
     /// How often the screen before release refuses the payment test's
     /// withdrawal: proved at 64 seeds, each outcome counted by its reason.
     #[test]
