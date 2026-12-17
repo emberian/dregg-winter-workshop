@@ -13,7 +13,12 @@ specification (`Statement.recordNonce`, `Primitives.chacha20Block`, `polyClamp`)
 * `nonceHi_eq`: the region's `ivHi ^^^ bswap64 seq` is the little-endian word of those eight
   xored bytes;
 * `clamp_of_words`: the region's masked one-time key words are the two words of RFC 8439's
-  clamped `r`. -/
+  clamped `r`;
+* `chachaBlock_bridge`: a satisfying assignment of the hosted ChaCha20 block on the words
+  `chacha20Block key ctr nonce` reads (`chachaIns`) holds at output word `j` its input word
+  `6 + j` xor word `j` of RFC 8439's block (`ksWord`);
+* `ptWord_chunk`: a record's plaintext word `y / 8 + i` is a chunk's ciphertext word xor that
+  block word. -/
 
 namespace PanZk.WitnessedCall.RecordBook
 
@@ -22,6 +27,7 @@ open PanZk.Zkvm.SemBookWP
 open PanZk.Zkvm.SemVmRefine (maskOf SRec)
 open PanZk.Zkvm.WordCompile (ShiftOp)
 open PanZk.WitnessedCall.Text (streamByte streamBytes byteOf byteOf_lt)
+open PanZk.ZkTls.ChaChaPolyEmit (chachaInitBV chacha20RoundsBV add32Pair)
 
 set_option autoImplicit false
 
@@ -196,6 +202,141 @@ theorem clamp_of_words (o0 o1 : BitVec 64) :
     have : (o1.toNat &&& 1152921487695413244) < 2 ^ 64 := Nat.lt_of_le_of_lt Nat.and_le_left o1.isLt
     omega
 
+/-! ## 4. Bytes of words -/
+
+/-- Byte `k` of the little-endian value of a byte string is its byte `k`. -/
+theorem leNat_byte : ∀ (s : Bytes), ByteRange s → ∀ k, leNat s / 256 ^ k % 256 = s.getD k 0
+  | [], _, k => by simp [leNat]
+  | x :: s, hs, k => by
+    have hx : x < 256 := hs x List.mem_cons_self
+    have hl : leNat (x :: s) = x + 256 * leNat s := by simp [leNat]
+    rw [hl]
+    cases k with
+    | zero => simp; omega
+    | succ k =>
+      rw [Nat.pow_succ, Nat.mul_comm (256 ^ k) 256, ← Nat.div_div_eq_div_mul,
+        show (x + 256 * leNat s) / 256 = leNat s by omega, List.getD_cons_succ]
+      exact leNat_byte s (fun b hb => hs b (List.mem_cons_of_mem _ hb)) k
+
+theorem byteOf_ofNat_leNat (s : Bytes) (hs : ByteRange s) (hl : s.length ≤ 8) (k : Nat) :
+    byteOf (BitVec.ofNat 64 (leNat s)) k = s.getD k 0 := by
+  have hlt : leNat s < 2 ^ 64 :=
+    Nat.lt_of_lt_of_le (leNat_lt s hs) (by
+      rw [show (2 : Nat) ^ 64 = 256 ^ 8 by decide]; exact Nat.pow_le_pow_right (by decide) hl)
+  rw [byteOf, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hlt, Nat.pow_mul, show (2 : Nat) ^ 8 = 256 from rfl]
+  exact leNat_byte s hs k
+
+theorem byteOf_xor (a b : BitVec 64) (k : Nat) : byteOf (a ^^^ b) k = byteOf a k ^^^ byteOf b k := by
+  apply Nat.eq_of_testBit_eq
+  intro j
+  by_cases hj : j < 8
+  · rw [testBit_byteOf _ _ _ hj, Nat.testBit_xor, testBit_byteOf _ _ _ hj, testBit_byteOf _ _ _ hj,
+      BitVec.getLsbD_xor]
+  · have hp : (256 : Nat) ≤ 2 ^ j :=
+      (show (256 : Nat) = 2 ^ 8 from rfl) ▸ Nat.pow_le_pow_right (by decide) (by omega)
+    rw [Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le (byteOf_lt _ k) hp), Nat.testBit_xor,
+      Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le (byteOf_lt _ k) hp),
+      Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le (byteOf_lt _ k) hp)]
+    rfl
+
+/-- A word is the little-endian value of its eight bytes. -/
+theorem word_of_bytes (w : BitVec 64) (f : Nat → Nat) (h : ∀ k < 8, f k = byteOf w k) :
+    BitVec.ofNat 64 (leNat ((List.range 8).map f)) = w := by
+  have hr : ∀ b ∈ (List.range 8).map f, b < 256 := by
+    intro b hb
+    obtain ⟨k, hk, rfl⟩ := List.mem_map.mp hb
+    rw [h k (List.mem_range.mp hk)]
+    exact byteOf_lt _ _
+  apply BitVec.eq_of_getLsbD_eq
+  intro j hj
+  rw [BitVec.getLsbD_ofNat, decide_eq_true hj, Bool.true_and, RecordKdf.testBit_leNat' _ hr,
+    List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range (by omega), Option.map_some,
+    Option.getD_some, h _ (by omega), testBit_byteOf _ _ _ (Nat.mod_lt _ (by decide))]
+  congr 1; omega
+
+/-! ## 5. The hosted ChaCha20 block against RFC 8439 -/
+
+/-- The hosted block's input words for a key, a block counter and a nonce, as `chacha20Block`
+reads them. -/
+def chachaIns (key : Bytes) (ctr : Nat) (nonce : Bytes) : Nat → BitVec 64 :=
+  fun i => (leWords 4 key ++ leWords 2 (leBytes 4 ctr ++ nonce)).getD i 0#64
+
+/-- Word `j` of the ChaCha20 block of a key, a block counter and a nonce. -/
+def ksWord (key : Bytes) (ctr : Nat) (nonce : Bytes) (j : Nat) : BitVec 64 :=
+  BitVec.ofNat 64 (leNat (slice (chacha20Block key ctr nonce) (8 * j) 8))
+
+theorem length_flatMap_range8 (g : Nat → Bytes) : ∀ n, (∀ i < n, (g i).length = 8) →
+    ((List.range n).flatMap g).length = 8 * n
+  | 0, _ => rfl
+  | n + 1, hg => by
+    rw [List.range_succ, List.flatMap_append, List.length_append,
+      length_flatMap_range8 g n (fun i hi => hg i (by omega))]
+    simp [hg n (by omega)]
+    omega
+
+theorem slice_flatMap_range8 (g : Nat → Bytes) : ∀ n, (∀ i < n, (g i).length = 8) → ∀ j < n,
+    slice ((List.range n).flatMap g) (8 * j) 8 = g j
+  | 0, _, j, hj => absurd hj (Nat.not_lt_zero _)
+  | n + 1, hg, j, hj => by
+    have hA := length_flatMap_range8 g n (fun i hi => hg i (by omega))
+    rw [List.range_succ, List.flatMap_append, slice]
+    simp only [List.flatMap_cons, List.flatMap_nil, List.append_nil]
+    by_cases hjn : j < n
+    · rw [List.drop_append_of_le_length (by omega), List.take_append_of_le_length (by rw [List.length_drop, hA]; omega)]
+      exact slice_flatMap_range8 g n (fun i hi => hg i (by omega)) j hjn
+    · have : j = n := by omega
+      subst this
+      rw [List.drop_append_of_le_length (by omega), List.drop_of_length_le (by omega), List.nil_append,
+        List.take_of_length_le (Nat.le_of_eq (hg j (by omega)))]
+
+theorem ksWord_eq (key : Bytes) (ctr : Nat) (nonce : Bytes) (j : Nat) (hj : j < 8) :
+    ksWord key ctr nonce j =
+      add32Pair (chacha20RoundsBV 10 (chachaInitBV (chachaIns key ctr nonce)) ⟨j, hj⟩)
+        (chachaInitBV (chachaIns key ctr nonce) ⟨j, hj⟩) := by
+  unfold ksWord chacha20Block
+  rw [slice_flatMap_range8 _ 8 (fun i hi => by simp [hi, wordBytes]) j hj]
+  simp only [hj, ↓reduceDIte, leNat_wordBytes]
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (BitVec.isLt _)]
+  rfl
+
+/-- **The hosted block computes RFC 8439's.** In a satisfying assignment of the hosted ChaCha20
+block whose key, counter and nonce words are those `chacha20Block key ctr nonce` reads, output
+word `j` is input word `6 + j` xor word `j` of the RFC 8439 block. -/
+theorem chachaBlock_bridge (w : Nat → BitVec 64) (hs : PanZk.Zkvm.SemVmChaCha.chachaBlock.val.Sat w)
+    (key nonce : Bytes) (ctr : Nat) (hin : ∀ i < 6, w i = chachaIns key ctr nonce i) (j : Nat) (hj : j < 8) :
+    w (174 + j) = w (6 + j) ^^^ ksWord key ctr nonce j := by
+  rw [PanZk.Zkvm.SemVmChaCha.chachaBlock_sound w hs ⟨j, hj⟩, PanZk.Zkvm.SemVmChaCha.chachaOut,
+    PanZk.Zkvm.SemVmChaCha.chachaInitBV_congr hin, ksWord_eq _ _ _ _ hj]
+
+theorem byteOf_ksWord (key : Bytes) (ctr : Nat) (nonce : Bytes) (j k : Nat) (hk : k < 8) :
+    byteOf (ksWord key ctr nonce j) k = (chacha20Block key ctr nonce).getD (8 * j + k) 0 := by
+  have hl := chacha20Block_length key ctr nonce
+  have hb := chacha20Block_byteRange key ctr nonce
+  have hsr : ByteRange (slice (chacha20Block key ctr nonce) (8 * j) 8) :=
+    fun x hx => hb x (List.mem_of_mem_drop (List.mem_of_mem_take hx))
+  unfold ksWord
+  rw [byteOf_ofNat_leNat _ hsr (by simp [slice]; omega), slice, List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD]
+  simp only [List.getElem?_take, hk, ↓reduceIte, List.getElem?_drop]
+
+/-- **A plaintext word of a chunk.** Plaintext word `y / 8 + i` of a record (`y` a multiple of
+64, `i < 8`) is ciphertext word `i` of the chunk's cells at `hp + 1 + y / 16` xor word `i` of the
+ChaCha20 block with counter `1 + y / 64`. -/
+theorem ptWord_chunk (mem : Heap) (hp : BitVec 64) (key nonce : Bytes) (y i : Nat) (hy : y % 64 = 0)
+    (hi : i < 8) :
+    ptWord mem hp key nonce (y / 8 + i) =
+      (if i % 2 = 1 then (mem (hp + 1 + BitVec.ofNat 64 (y / 16 + i / 2))).2
+        else (mem (hp + 1 + BitVec.ofNat 64 (y / 16 + i / 2))).1) ^^^ ksWord key (1 + y / 64) nonce i := by
+  apply word_of_bytes
+  intro k hk
+  rw [byteOf_xor, byteOf_ksWord _ _ _ _ _ hk, ptByte, ctByte]
+  rw [streamByte_word _ _ _ _ hk]
+  have h1 : (y / 8 + i) % 2 = i % 2 := by omega
+  have h2 : (y / 8 + i) / 2 = y / 16 + i / 2 := by omega
+  have h3 : (8 * (y / 8 + i) + k) / 64 = y / 64 := by omega
+  have h4 : (8 * (y / 8 + i) + k) % 64 = 8 * i + k := by omega
+  rw [h1, h2, h3, h4]
+
 end PanZk.WitnessedCall.RecordBook
 
 #assert_std_axioms
@@ -203,3 +344,5 @@ end PanZk.WitnessedCall.RecordBook
   PanZk.WitnessedCall.RecordBook.recordNonce_split
   PanZk.WitnessedCall.RecordBook.nonceHi_eq
   PanZk.WitnessedCall.RecordBook.clamp_of_words
+  PanZk.WitnessedCall.RecordBook.chachaBlock_bridge
+  PanZk.WitnessedCall.RecordBook.ptWord_chunk
