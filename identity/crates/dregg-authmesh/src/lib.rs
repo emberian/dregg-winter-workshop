@@ -23,7 +23,14 @@
 //! 50-byte TurboSHAKE256 digest. `links_checked_sound` says what a checked chain then is. A
 //! folded presentation rests instead on the soundness of its proof system and on
 //! `capFold_registry_sound`.
-
+//!
+//! **Where a principal id comes from.** A [`PrincipalId`] is 64 bits, and an operation done by a
+//! caller whose id equals a grant's root is done for that root (`actsForOn` answers the caller,
+//! which is then the root). So an id must never be one a presenter can choose: it is the index
+//! of an enrolled verifying key ([`PrincipalGenesis::of_key`], [`Mldsa44Keyring::enroll_key`],
+//! which refuses an index another key holds), whose tag the verifier checks, or for a bearer
+//! presentation a fixed id derived from a label. An id hashed from data the presenter picks (a
+//! nullifier, a nonce) can be ground to equal any root in about 2^64 evaluations.
 //!
 //! **Without `std`.** With `default-features = false` the crate is `no_std` and needs no
 //! allocator: only [`word`] (the linked decisions on words, [`GrantScope`] and the budget
