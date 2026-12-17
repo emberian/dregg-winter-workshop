@@ -21,8 +21,8 @@ use dregg_mldsa44::MLDSA44_PK_LEN;
 
 use crate::ctx::{AuthCtx, AuthFailure};
 use crate::grant::{
-    AuthGrant, CallEvidence, DelegationLink, Digest50, GrantScope, digest50, HostId, PrincipalGenesis, PrincipalId, Target, ThirdPartyCaveat,
-    host_bound_message, link_message,
+    AuthGrant, CallEvidence, DelegationLink, Digest50, GrantScope, digest50, HostId, PrincipalGenesis, PrincipalId, SignedDischarge, Target,
+    ThirdPartyCaveat, host_bound_message, link_message,
 };
 use crate::keyring::Mldsa44Keyring;
 use crate::verify::{CallAuthority, ConsumedDischarges, PolicyGate, Presentation, Verifier};
@@ -251,10 +251,23 @@ impl GrantRecord {
     /// The 50 bytes the holder signs, under [`crate::MLDSA44_AUTH_CONTEXT`], to present this chain
     /// for `action` on `target` to a verifier of deployment `host_id` ([`Self::authorize`]).
     pub fn presentation_message(&self, host_id: &HostId, holder_key: &[u8; MLDSA44_PK_LEN], target: Target, action: Digest50) -> Option<Digest50> {
+        self.presentation_message_discharged(host_id, holder_key, target, action, &[])
+    }
+
+    /// [`Self::presentation_message`] of a presentation that carries `discharges` for the grant's
+    /// third-party caveats ([`Self::authorize_ops_discharged`]).
+    pub fn presentation_message_discharged(
+        &self,
+        host_id: &HostId,
+        holder_key: &[u8; MLDSA44_PK_LEN],
+        target: Target,
+        action: Digest50,
+        discharges: &[SignedDischarge],
+    ) -> Option<Digest50> {
         let root = self.root()?;
         let holder = PrincipalGenesis::of_key(holder_key).id();
         let authority = CallAuthority::<core::convert::Infallible>::Chain(self.links.clone());
-        let evidence: CallEvidence = CallEvidence::default();
+        let evidence: CallEvidence = CallEvidence { amplifier: None, discharges: discharges.to_vec() };
         Some(host_bound_message(host_id, &Presentation { caller: holder, root, target, action, authority: &authority, evidence: &evidence }.message()))
     }
 
@@ -273,16 +286,42 @@ impl GrantRecord {
         tag: &[u8],
         era: u64,
     ) -> Result<AuthCtx, RecordError> {
+        self.authorize_ops_discharged(host_id, root, holder_key, target, required_ops_mask, action, tag, era, &[], &[], &ConsumedDischarges::default())
+    }
+
+    /// [`Self::authorize_ops`] of a presentation that carries `discharges` for the grant's
+    /// third-party caveats (its tag covers them, [`Self::presentation_message_discharged`]). Each
+    /// discharge is tagged by its verifier, whose ML-DSA-44 key is among `verifier_keys` (enrolled
+    /// as the principal its bytes name), live at `era`, presented once and not in `consumed`; the
+    /// gate counts the caveats they discharge. The caller consumes the keys a call used
+    /// ([`ConsumedDischarges::admit`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn authorize_ops_discharged(
+        &self,
+        host_id: &HostId,
+        root: &PrincipalPin,
+        holder_key: &[u8; MLDSA44_PK_LEN],
+        target: Target,
+        required_ops_mask: u64,
+        action: Digest50,
+        tag: &[u8],
+        era: u64,
+        discharges: &[SignedDischarge],
+        verifier_keys: &[&[u8; MLDSA44_PK_LEN]],
+        consumed: &ConsumedDischarges,
+    ) -> Result<AuthCtx, RecordError> {
         let root_id = self.rooted(root)?;
         let caller = PrincipalGenesis::of_key(holder_key).id();
         if self.links.last().map(|l| l.grant.holder) != Some(caller) {
             return Err(RecordError::WrongHolder);
         }
-        let ring = self.keyring(&[holder_key])?;
+        let mut keys = vec![holder_key];
+        keys.extend_from_slice(verifier_keys);
+        let ring = self.keyring(&keys)?;
         let authority = CallAuthority::<core::convert::Infallible>::Chain(self.links.clone());
-        let evidence: CallEvidence = CallEvidence::default();
+        let evidence: CallEvidence = CallEvidence { amplifier: None, discharges: discharges.to_vec() };
         let p = Presentation { caller, root: root_id, target, action, authority: &authority, evidence: &evidence };
-        let ctx = Verifier { auth: &ring, host_id }.authorize(&ConsumedDischarges::default(), &p, &p.message(), tag, era)?;
+        let ctx = Verifier { auth: &ring, host_id }.authorize(consumed, &p, &p.message(), tag, era)?;
         Self::gate(root_id, &ctx, target, required_ops_mask)?;
         Ok(ctx)
     }
