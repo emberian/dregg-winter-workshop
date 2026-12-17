@@ -194,10 +194,6 @@ end Layout
 
 /-! ## Soundness -/
 
-/-- `Fp2` has the inverse law (`Fp2.mul_inv`). -/
-theorem fp2InvLaw : InvLaw Fp2 :=
-  ⟨fun h => absurd (congrArg Quad.c0 h) (by decide), fun _ h => Fp2.mul_inv h⟩
-
 /-- `S` as the circuit holds it. -/
 def sOf (L : Layout) (input : Nat → Fp) : Pt Fp2 := L.sPt.ev input
 
