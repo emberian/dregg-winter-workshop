@@ -38,6 +38,8 @@ This module states both as sums over a list of entries that is a function of the
 * `weightOf es sides r ρ = Σ_{e ∈ es} s_{e.side} · eq(r_i, e.row) · eq(ρ_w, e.word) ·
   kernel e.op r_j ρ_j`, and `constOf cs sides r = Σ_{c ∈ cs} s_{c.side} · eq(r_i, c.row) ·
   opBits c.op c.value r_j`.
+* `WordSys.rowDot τ_i r_i = Σ_{p ∈ WordSys.rows} eq(τ_i, p) · eq(r_i, p)` over the positions of
+  the active rows (`eval_i_dot`, the outer zero-check's row weight).
 
 The theorems, in characteristic two, for every list of entries whose rows are below `2^m` and
 words below `2^n`, at points of `6 + m` and `6 + n` coordinates:
@@ -257,6 +259,11 @@ def WordSys.entries (S : WordSys) : List Entry :=
 def WordSys.consts (S : WordSys) : List ConstEntry :=
   S.placed.flatMap (S.itemRows Row.consts Block.rowConsts)
 
+/-- The positions of the active rows, sub-cube by sub-cube in placement order: flat row `i` at
+`base + i`, block instance `k`, template row `t` at `base + (t + 2^tv k)`. -/
+def WordSys.rows (S : WordSys) : List Nat :=
+  S.placed.flatMap (S.itemRows (fun p _ => [p]) (fun _ _ p _ => [p]))
+
 /-- The term entries of a key: those of its circuit's word system. -/
 def _root_.Dsig.Compiler.SlabKey.Key.wordEntries (k : Dsig.Compiler.SlabKey.Key) : List Entry :=
   k.base.wordSys.entries
@@ -330,6 +337,10 @@ def WordSys.weight (S : WordSys) (sides r ρ : List F) : F := weightOf S.entries
 
 /-- `compute_const_sum_sides` of a word system. -/
 def WordSys.constSum (S : WordSys) (sides r : List F) : F := constOf S.consts sides r
+
+/-- `eval_i_dot`, the outer zero-check's row weight: `Σ_{active row i} eq(τ_i, i) · eq(r_i, i)`. -/
+def WordSys.rowDot (S : WordSys) (τI rI : List F) : F :=
+  sumList (S.rows.map fun p => mul (eqVec τI p) (eqVec rI p))
 
 /-! ### The sparse tables -/
 
@@ -822,6 +833,7 @@ private def tiny : WordSys where
 #guard tiny.entries.map (fun e => (e.row, e.side, e.word, e.op)) =
   [(0, 0, 4, 0), (1, 2, 4, 2), (2, 0, 6, 0), (3, 2, 6, 2), (4, 0, 8, 0), (5, 2, 8, 2), (8, 0, 1, 0),
     (8, 2, 2, 257)]
+#guard tiny.rows = [0, 1, 2, 3, 4, 5, 8]
 #guard tiny.consts.map (fun c => (c.row, c.side, c.op, c.value)) =
   [(0, 1, 0, 1), (0, 1, 5, 7), (2, 1, 0, 1), (2, 1, 5, 8), (4, 1, 0, 1), (4, 1, 5, 9), (8, 0, 0, 5)]
 
