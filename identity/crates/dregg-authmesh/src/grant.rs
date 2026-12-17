@@ -6,7 +6,7 @@ use dsig_field::keccak::digest50_framed;
 
 use crate::decide;
 
-pub use crate::word::{BushelId, GrantScope, InstanceId, PrincipalId, Target};
+pub use crate::word::{GrantScope, PrincipalId, Target};
 pub type Digest50 = [u8; 50];
 
 /// `TurboSHAKE256` over a label and length-prefixed parts, 50 bytes.
