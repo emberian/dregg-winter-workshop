@@ -240,4 +240,55 @@ theorem widths_bounds (c : Circuit) (n : Nat) (pubIo : List (BitVec 64)) (w : Na
 /-- The number of low bits a mask spans. -/
 def maskWidth (m : BitVec 64) : Nat := if m = 0#64 then 0 else m.toNat.log2 + 1
 
+/-! ## Words no satisfying witness sets
+
+A word whose mask is zero is zero in every satisfying witness. `zeroElim c n` substitutes the
+constant zero for each such word that is neither public nor read by a call or a table
+(`Dsig.Compiler.SlabLinElim.elimWith`), so no row reads it and `Circuit.compact` drops it; rows
+that become trivial are dropped. `zeroElim_sound` and `zeroElim_complete` carry the witness both
+ways (the substitution holds on every satisfying witness: `zeroSubst_holds`, from
+`widths_bounds`). -/
+
+open Dsig.Compiler.SlabLinElim (Subst Holds elimWith elimWith_sound elimWith_complete fixedWords
+  marks)
+
+/-- Zero for each word whose mask is zero, except public words and words a call or table reads. -/
+def zeroSubst (c : Circuit) (n : Nat) : Subst :=
+  let M := widths c n
+  let held := marks c.base.numWords (c.base.pubIoWords ++ fixedWords [] c)
+  (Array.range c.base.numWords).map fun i =>
+    if M.get i == 0#64 && !held.getD i false then some (SlabLin.const 0#64) else none
+
+theorem zeroSubst_holds (c : Circuit) (n : Nat) : Holds (zeroSubst c n) c := by
+  intro pubIo w hs i e he
+  have hb := widths_bounds c n pubIo w hs i
+  simp only [zeroSubst, Dsig.Compiler.SlabLinElim.Subst.get, Array.getD_eq_getD_getElem?,
+    Array.getElem?_map, Array.getElem?_range] at he
+  split at he
+  · simp only [Option.map_some, Option.getD_some] at he
+    split at he
+    · rename_i hz
+      simp only [Option.some.injEq] at he
+      subst he
+      simp only [Bool.and_eq_true, beq_iff_eq] at hz
+      rw [hz.1, BitVec.and_zero] at hb
+      rw [eval_const, hb]
+    · cases he
+  · simp at he
+
+/-- Substitute zero for the words `widths c n` bounds by zero. -/
+def zeroElim (c : Circuit) (n : Nat) : Option Circuit := elimWith (zeroSubst c n) [] c
+
+/-- **Soundness.** A satisfying witness `w` of the result, with every substituted word read as
+zero, satisfies `c`. Who discharges `h`: the emitter. -/
+theorem zeroElim_sound {c c' : Circuit} {n : Nat} (h : zeroElim c n = some c')
+    (pubIo : List (BitVec 64)) (w : Nat → BitVec 64) (hs : c'.Sat pubIo w) :
+    c.Sat pubIo ((zeroSubst c n).view w) :=
+  (elimWith_sound h pubIo w hs).1
+
+/-- **Completeness.** Every satisfying witness of `c` satisfies the result as it is. -/
+theorem zeroElim_complete {c c' : Circuit} {n : Nat} (h : zeroElim c n = some c')
+    (pubIo : List (BitVec 64)) (w : Nat → BitVec 64) (hs : c.Sat pubIo w) : c'.Sat pubIo w :=
+  elimWith_complete h (zeroSubst_holds c n) pubIo w hs
+
 end Dsig.Compiler.SlabWidth
