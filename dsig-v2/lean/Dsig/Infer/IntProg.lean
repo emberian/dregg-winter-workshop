@@ -110,15 +110,13 @@ def Instr.exec (tabs : Array (Array Int)) (ins : Array Int) (cur : Nat) (reg : A
     let v := reg.getD b 0 + reg.getD f 0 * (reg.getD a 0 - reg.getD b 0)
     reg.push v
 
+/-- One instruction of a run: the registers so far and the number of inputs read. -/
+def runStep (tabs : Array (Array Int)) (inputs : Array Int) : Array Int × Nat → Instr → Array Int × Nat
+  | (reg, cur), i => (i.exec tabs inputs cur reg, if i.isInput then cur + 1 else cur)
+
 /-- Every register of a run on the public inputs `ins`. -/
-def Prog.regs (p : Prog) (ins : List Int) : Array Int := Id.run do
-  let inputs := ins.toArray
-  let mut reg : Array Int := Array.mkEmpty p.code.size
-  let mut cur := 0
-  for i in p.code do
-    reg := i.exec p.tables inputs cur reg
-    if i.isInput then cur := cur + 1
-  return reg
+def Prog.regs (p : Prog) (ins : List Int) : Array Int :=
+  (p.code.foldl (runStep p.tables ins.toArray) (Array.mkEmpty p.code.size, 0)).1
 
 /-- **The canonical computation.** -/
 def Prog.run (p : Prog) (ins : List Int) : List Int :=
