@@ -2,17 +2,16 @@
 
 [Difference.lean](Difference.lean) checks the algebraic implication in
 [bank binding](../../../docs/notes/solana-bank-binding.md). Run on hbox
-from this directory using the capture's Python environment with the
-[Agave requirements](../../agave/requirements.txt) installed.
+from this directory using the workshop Lean toolchain and Rust crate.
 
 ```sh
 SWARM_MEM_MAX=3G swarm-build lean +leanprover/lean4:v4.37.0-rc2 -j2 Difference.lean
-SWARM_MEM_MAX=3G swarm-build python3 -B audit.py
+SWARM_MEM_MAX=3G swarm-build cargo test --locked -j2 --manifest-path ../../Cargo.toml --lib delta::tests::audit
 ```
 
 Write W for the proposed delta, D for the actual one. Let P and N denote
 the lists of present postimages and preimages in each. Treat each image
-as the full byte string from [Image.preimage](../bank/delta.py), including
+as the byte stream fed to BLAKE3 by [Image::vector](../../src/delta.rs), including
 its key. The fixed LE64 prefix and fixed executable, owner and key suffix
 leave exactly the account data between them. Zero lamports means absence.
 Rent epoch is outside this encoding. Unique keys and rejection of unchanged
@@ -40,7 +39,7 @@ The example uses a toy lattice map to show the algebraic possibility. It
 makes no statement about finding such images for BLAKE3.
 
 `roll_eq` checks that wrapping each signed addition is equivalent to one
-final modular reduction. The Python differential check compares the actual
+final modular reduction. The Rust differential check compares the actual
 per-term fold against the unwrapped integer sum for every retained Agave
 edge and rebuilds the frozen hash. Hbox passed all six entries. Counts
 below are rows / present old / present new.

@@ -127,7 +127,7 @@ The two banks in `consensus/agave/code-opening.json.gz` use receiver policy from
 
 ```sh
 python3 -B dreggference/scripts/bank_gate/replay.py --path
-uv run --offline consensus/research/eth/replay.py --controls
+scripts/check-consensus-wave eth
 ```
 
 For the recovery exercise in #link(<ch-operations>)[Chapter 22], take the sender offline. Retain the funded terms, independent chain and program pins, evidence for the selected history and each escrow's status. Restart and recover the observations. After refund finalization, check whether the maker still needs to collect. If the vault paid the solver, a second successful read should still leave the solver with exactly one payment.

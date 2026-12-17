@@ -4,6 +4,7 @@ Run from the workshop root with python3 -B dreggference/scripts/bank_gate/check_
 The finite oracle contains the exact SHA-256 evaluations from the reference
 openings, not a verified SHA-256 primitive.
 """
+import hashlib
 import os
 from pathlib import Path
 import struct
@@ -11,10 +12,10 @@ import subprocess
 import sys
 import tempfile
 
-from bank_footer import HERE, ROOT
+from bank_footer import HERE, ROOT, fixtures
 
-sys.path.insert(0, str(ROOT / "consensus/research/bank"))
-import footer
+sys.path.insert(0, str(ROOT / "panzk/research/bank"))
+from receive import opening
 
 
 def vector(w):
@@ -22,13 +23,12 @@ def vector(w):
     f = w["footer"]
     slot, version = w["slot"], w["version"]
     block = bytes.fromhex(w["block"])
-    bank, last, _ = footer.extract(slot, version, block, f)
+    opened = opening(slot, version, block, f)
+    bank, last = bytes.fromhex(opened["bank"]), bytes.fromhex(opened["last"])
     rows = []
     roots = list(map(bytes.fromhex, f["prefix"]))
     n = len(roots) + 3
-    start = (n-2)*32
-    prev, _ = footer.packet_root(slot, version, start-1, f["shreds"][0], 0x40)
-    roots.append(prev[:20])
+    roots.append(bytes.fromhex(opened["prev"])[:20])
     prior = roots.copy()
     parent = struct.pack("<Q", f["parent"][0]) + bytes.fromhex(f["parent"][1])
 
@@ -39,7 +39,7 @@ def vector(w):
         return "(ByteArray.mk #[" + ",".join(map(str, b)) + "])"
 
     def pair(a, b):
-        h = footer.pair(a, b)
+        h = hashlib.sha256(b"\x01SOLANA_MERKLE_SHREDS_NODE" + a[:20] + b[:20]).digest()
         rows.append(f"(.node {val(a)} {val(b)}, {val(h)})")
         return h
 
@@ -49,7 +49,7 @@ def vector(w):
         header, body, tail = map(bytes.fromhex, f["shreds"][i])
         assert body[14:46] == content if i == 1 else body[16:48] == content
         leaf = header + body.ljust(963 if header[0] == 0x96 else 899, b"\0") + tail[:32]
-        root = footer.h(b"\x00SOLANA_MERKLE_SHREDS_LEAF" + leaf)
+        root = hashlib.sha256(b"\x00SOLANA_MERKLE_SHREDS_LEAF" + leaf).digest()
         shreds.append(data(leaf))
         rows.append(f"(.shred {data(leaf)}, {val(root)})")
         path = [tail[i:i+20] for i in range(32, 152, 20)]
@@ -57,7 +57,7 @@ def vector(w):
             root = pair(root, sibling)
         paths.append(path)
         roots.append(root)
-    link = footer.h(parent + struct.pack("<I", n))
+    link = hashlib.sha256(parent + struct.pack("<I", n)).digest()
     rows.append(f"(.link {n} {data(parent)}, {val(link)})")
     roots.append(link)
     while len(roots) > 1:
@@ -82,12 +82,7 @@ def oracle (a : Input) : Digest := (query a).getD 0
 
 
 def main():
-    import gzip
-    import json
-    with gzip.open(ROOT / "consensus/agave/changes.json.gz") as f:
-        cases = json.load(f)
-    cases["archived"] = dict(slot=footer.SLOT, version=footer.VERSION,
-                             block=footer.BLOCK.hex(), footer=json.loads(footer.WITNESS.read_text()))
+    cases = fixtures()
     src = (HERE / "BankFooter.lean").read_text() + "\nopen BankFooter\n"
     for i, w in enumerate(cases.values()):
         src += f"namespace Case{i}\n" + vector(w) + f"end Case{i}\n"

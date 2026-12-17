@@ -1,6 +1,6 @@
 import Std
 
-/-! Conditional algebra for bank/delta.py. A term is the whole serialized
+/-! Conditional algebra for consensus/src/delta.rs. A term is the whole serialized
 live image, including the account key. Absence contributes no term. -/
 namespace SignedDifference
 

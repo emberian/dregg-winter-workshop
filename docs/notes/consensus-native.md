@@ -33,34 +33,57 @@ produces SemVM methods. The new adapter calls the Rust Lair obligation
 book directly. There is no claim of a compiled Bushel method or of a
 Lean refinement proof for these Rust calls.
 
-## Audit of earlier results
+## Native replacement ledger
 
-| Work | What remains valid | What Python decided or persisted |
+The 16 December migration removed all 48 Python files from `consensus/`,
+the departure controller, rescue signer and signer tests in dreggference,
+and the proof-retention adapter. The captures remain versioned. No new
+Python module replaces them. The separate PanZK and bank-gate fixture
+scripts still use Python to invoke [footer-open](../../consensus/src/bin/footer-open.rs).
+They no longer implement the authenticated footer opening. A private hbox
+source tree without the retired files ran both funded modes below.
+
+| Retired files | Current decision path | Evidence and limit |
 |---|---|---|
-| [Private relay](../../consensus/src/lib.rs) and [Ethereum replay](../../consensus/research/eth/replay.py) | The Rust relay authenticates its own committee updates and the Rust query code checks historical requests from an accepted execution tip. | The separate Ethereum experiment checks sync-committee updates and a receipt in Python. Neither the relay nor its historical query proves Ethereum consensus. |
-| [Agave departure](recovery-compiler.md) | Local signed transfers, on-chain stage transitions, actual wallet reopening and executable Lean price and schedule bounds. | The controller chose the live inputs, held capacity in SQLite, constructed and signed transfers, saved the pending wires and reconciled RPC replies. This is a mixed research harness. |
-| [Policy history](consensus-wave.md#A-policy-window-can-disappear-between-reads) | Program execution in LiteSVM, a Lean cutoff theorem and Rust journal readback against the supplied clocks. | The reader enrolled local pins, checked the ordered history and supplied the clock. The live worker has a separate current-config RPC implementation. |
-| [Frozen banks](frozen-bank.md) and [epoch succession](../../consensus/research/epoch/authority/README.md) | Captured bank hashes, native Votor checks, Lean block replay and the sole-voter versus three-voter distinction. | Python joins the local snapshot to replay outputs, checks the target sequence and combines footer, bank, account and deployment evidence into the requested result. No single native client yet owns that complete verdict. |
-| [Run10 routes](../../consensus/recovery/route_compare.py) and [receipt retention](receipt-retention.md) | The measured fixture costs and the Lean minimum over supplied candidates. | Python builds candidates, establishes coverage through consumers, and in the retention exercise interprets operations and publishes SQLite state. The proof is conditional on those inputs and effects. |
-| [Worker journal](meter-defense.md) and [personal finish](finish-repair.md) | Rust owns frame compaction, the original finish gate and live grant check. | The older measurement, cut and validator scripts drive fixtures. The ordinary worker compactor and SDK finish gate do not import those scripts. |
+| 9 Agave, 4 bank, deployment and difference | [Capture and fund](../../consensus/agave/native-capture.md), [bank receiver](../../consensus/src/bank.rs), [delta](../../consensus/src/delta.rs) | Three 197-byte EVM records. A signed difference constrains the aggregate of account images. Correct membership depends on the stated [difference assumptions](solana-bank-binding.md). |
+| 6 epoch, 3 Lean replay drivers, 1 Votor | [Votor vectors](../../consensus/research/votor/src/bin/replay_vectors/README.md), [authority](../../consensus/research/epoch/authority/README.md), [Lean replay](../../consensus/research/lean-client/README.md) | 35 targets from a retained checkpoint, 46 replay blocks and 20 historical verdicts. The captured signer kept one key. It cannot demonstrate admission of a successor key. |
+| 1 Ethereum, 2 history examples | [Historical Fulu replay](ethereum-finality.md) and [historical reads](history-queries.md) | The replay authenticates its pinned fixture through the receipt. The Osaka example takes a separately trusted execution tip. There is no automatic bridge between those two experiments. |
+| 3 policy, 1 proof adapter | [policy-history](../../consensus/src/bin/policy-history.rs), [interval trees](proof-retention/README.md) | Fresh LiteSVM paths yielded watermarks 65,000 and 55,000 despite equal final policy. The signed meter distinguished them. A consumer still needs independently held endpoints and complete events. |
+| 1 compiler, 11 recovery, 3 wallet scripts | [Lean compiler and tests](recovery-synthesis.md), [SDK reservations and node dispatch](recovery-compiler.md) | 102,400 forward/backward checks and 256 CLI cases. The signed rehearsal uses direct private deposits and browser invoices. It exercises neither EVM funding nor an R1 purchase. |
+| 4 recovery evidence, 3 retention | [Route selection](../../consensus/src/bin/route-compare.rs), [retention](receipt-retention.md), [journal cuts](meter-defense.md) | The eight routes agree on all three records. An independent process recovered without the ELF within 20,364 bytes. Both publisher orders restored seven readers. Recovery grants no spend authority. |
 
-The discarded negotiation prototype defined new JSON offers, temporary
-Ed25519 issuers and a separate SQLite decision store. Its planner
-preselected the installed compute route. Neither that selection nor a
-model proposal was signed into the actual R1 reservation. The meaningful
-regressions are a lost hold reply, refusal of a substituted sibling,
-expiry after successful collection and a controller that must recover a
-partially published decision. Those belong with the native consumers.
+Run [scripts/check-consensus-wave](../../scripts/check-consensus-wave)
+with the [mode and prerequisite table](consensus-wave.md#run-the-checks).
+The separate [retention gate](../../scripts/check-retention) also checks
+the actual publisher cut and the two forwarding orders. The shared broker
+below remains independent of the wallet and the funded bank runs.
 
-The earlier Python research remains available for reproducing captures,
-costs and counterexamples. Do not call it a native runtime. A replacement
-for the paired Agave experiment needs the existing
-[SponsorBook](../../dreggference/crates/dreggference-node/src/chain/payword/risk.rs)
-and [row-service liquidity model](../../dreggference/crates/dreggference-sdk/src/pool_tab/row/market.rs)
-to account for both funded stages. SponsorBook already persists pending
-packets and reserves fees. The experimental purse also transfers principal
-to two other actors. Those are distinct debits. Replaying a signed fee
-ticket alone would not reproduce that result.
+### Review findings and outstanding work
+
+* The controller can die between reserving funds and saving the wires.
+  Recovery at the retained head preserves both holds and refuses a competing
+  lamport. Progress at that cut still needs the signer. Once both wires and
+  the pin survive, losing the signer after submission is recoverable. A pruned
+  transaction and an expired blockhash leave the hold unresolved. A balance
+  alone cannot identify a particular transfer.
+* The [SDK book](../../dreggference/crates/dreggference-sdk/src/pool_tab/row/rescue.rs)
+  replays its local history on each operation. Checkpointed state needs a
+  verified prefix, head comparison and concurrency tests before scaling this
+  beyond the short purse. The book and chain do not commit atomically.
+* Reversed allowances strand cash even with zero purse slack.
+  [Departure.reversed_idle_exact](../../consensus/compiler/Departure.lean)
+  proves the idle amount equals capacity minus twice the smaller debit
+  when the pair fits. Adding 17 lamports distinguishes this amount from
+  the shortfall of the two independent maxima.
+* A marker may remain after an upgrade. The code-opening path checks
+  deployment and credits in a single authenticated opening. The proof path
+  still relies on stopped-ledger replay for deployment. The separate
+  verifier's two wrong-proof controls exited by panic. Clean typed refusal
+  in the PanZK verifier remains open.
+
+The discarded negotiation prototype had invented a separate offer format,
+issuer and decision store. The actual broker uses the SDK and node interfaces
+above. No model suggestion is needed for a reservation.
 
 ## Check
 

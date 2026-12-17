@@ -4,6 +4,14 @@ set -euo pipefail
 cd "$(dirname "$0")/../../.."
 export DSIG_THREADS=2 RAYON_NUM_THREADS=2 LEAN_NUM_THREADS=2
 here=$PWD/dreggference/scripts/bank_gate
+if [[ -z "${FOOTER_OPEN:-}" ]]; then
+    runner=()
+    if command -v swarm-build >/dev/null; then runner=(swarm-build); fi
+    SWARM_MEM_MAX=${SWARM_MEM_MAX:-3G} "${runner[@]}" cargo build --offline --locked -j2 \
+        --manifest-path consensus/Cargo.toml --bin footer-open
+    export FOOTER_OPEN="${CARGO_TARGET_DIR:-$PWD/consensus/target}/debug/footer-open"
+fi
+[[ -x "$FOOTER_OPEN" ]] || { echo "Footer verifier unavailable" >&2; exit 2; }
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 tc=$(cat dsig-v2/lean/lean-toolchain)

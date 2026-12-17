@@ -13,12 +13,12 @@ from its private replay directory. No RPC rank table enters this path.
 | 63 | 64 | Snapshot epoch 1 | 999,999,997,717,120 |
 | 64 | 65 | Replay at 32, epoch 2 | 1,000,099,995,434,240 |
 
-[verify.py](verify.py) pins the SHA-256 of the complete local snapshot
+[epoch-authority](../../../src/bin/epoch-authority.rs) pins the SHA-256 of the complete local snapshot
 archive and shred version 19904. This control includes the initial keys,
 epoch schedule, account commitment and BlockId. The digest was recorded
 from our own stopped ledger and serves only as an independent test input.
 [slot30.json](slot30.json) is the compact footer from that ledger's slot
-30, extracted with `consensus/agave/export.py:open_footer`. The last FEC
+30, opened with the [native footer reader](../../../src/footer.rs). The last FEC
 root comes from this opening. The reader requires its BlockId, bank hash
 and last tick to agree with the pinned manifest.
 
@@ -34,8 +34,10 @@ derivation. The final returned target is 64. Slot 65 is its carrier.
 
 ## Evidence and limits
 
-Private hbox run on 16 December 2026 passed all 35 target checks in both
-implementations. Target 64 had bank
+The private hbox run on 16 December 2026 passed all 35 target checks in
+both implementations. A fresh Rust extraction from the stopped ledger
+reproduced all 36 LSBLOCK1 inputs byte for byte. The Rust host emitted the
+same verified result from that input. Target 64 had bank
 `220bfc72f31af2d8e7d55c8dc2414567fa6627d2d741e4b5c416b6918ddea570`.
 Controls rejected a different snapshot, short output, different bank,
 slot substitution, different expected target, stale exported weight,
@@ -73,13 +75,16 @@ same run. Keep the fixture private. The native executable is the
 A=$PWD/consensus/research/epoch/authority
 export SWARM_MEM_MAX=3G RAYON_NUM_THREADS=2
 "$A/build.sh" "$FORK" "$NEW_OUTPUT"
-swarm-build taskset -c 8,9 python3 -B "$A/verify.py" \
+swarm-build cargo build --offline --locked -j2 --manifest-path consensus/Cargo.toml --bin epoch-authority
+swarm-build taskset -c 8,9 consensus/target/debug/epoch-authority \
   "$NEW_OUTPUT/checked" "$NEW_OUTPUT/schedule" "$NATIVE" \
   "$SNAPSHOT" "$BLOCKS" --controls
 ```
 
 The hbox fixture paths are under `/home/hbox/lanes/dww-compare.ee13D0`
-in `epoch-snapshot/` and `epoch-blocks/`. The replay directory is
+in `epoch-snapshot/` and `epoch-blocks/`. To regenerate the blocks use
+`lean-replay spool "$CAPTURE" "$NEW_BLOCKS" 30 66` as described in the
+[Run10 reproduction](../../lean-client/README.md). The replay directory is
 always new and populated only from those bytes. The upstream client
 source remains untouched. For the optional reference check from the
 output directory, point LEAN_PATH to the fork's compatible built library

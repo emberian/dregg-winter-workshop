@@ -91,17 +91,37 @@ choosing among overlapping receipt sets for theorem consumers.
 
 ## Reproduce
 
-From the root with the [local Osaka prerequisites](solana-fill-evidence.md),
-Rust and the wasm32-unknown-unknown target, use a fresh output directory.
-The capture requires Anvil, cast, and the Lean-emitted vault artifacts.
-The packaged page has no network dependencies.
+Run from the workshop root on a Unix host with Rust and the
+`wasm32-unknown-unknown` target. The [native capture](../../consensus/examples/capture_history.rs)
+starts its own Anvil process and talks to it over a private Unix socket.
+It uses the [Lean-emitted vault artifacts](solana-fill-evidence.md) in
+`dreggference/evm/artifacts` and the local SDK order fixture. The two
+receipt paths use the fixed three-transaction fill block and two-transaction
+publication block. The capture checks the mined order against the original
+852-byte browser export and reconstructs both receipt roots. It stops
+Anvil before verifying the queries. The [packer](../../consensus/examples/pack_history.rs)
+checks the same evidence before embedding it in the offline page.
 
 ```sh
 out=$(mktemp -d)
-python3 -B consensus/examples/capture_history.py "$out/run"
+cargo run -j2 --locked --manifest-path consensus/Cargo.toml --example capture_history -- "$out/run"
 cargo run -j2 --locked --manifest-path consensus/Cargo.toml --example history -- "$out/run/reader" "$out/run/archive"
 cargo build -j2 --release --locked --manifest-path consensus/Cargo.toml --target wasm32-unknown-unknown --example history_web
-python3 -B consensus/examples/pack_history.py "$out/run" \
+cargo run -j2 --locked --manifest-path consensus/Cargo.toml --example pack_history -- "$out/run" \
   "${CARGO_TARGET_DIR:-consensus/target}/wasm32-unknown-unknown/release/examples/history_web.wasm" "$out/history.html"
 (cd panzk/lean && lean -j2 ../../docs/notes/HistoryQuery.lean && lean -j2 ../../docs/notes/FinalityCut.lean)
 ```
+
+To work offline from an existing capture, append `--from "$saved"` to the
+first Cargo command. The saved directory must contain the original
+`reader` and `archive` directories. Trust the reader's orders, tip and
+the local WASM build independently. Bundling them with the archive makes
+the exercise portable. It does not establish finality.
+
+On hbox the native importer reproduced all 69 original files byte for
+byte. A fresh Anvil capture used 38,997 header bytes plus 7,146 evidence
+bytes for the combined query. Running each page's embedded WASM in Node
+gave the same two facts with 46,143 bytes on the new history and 46,137
+on the original. A 63-link budget failed before any archive read.
+Changing header 17 prevented delivery verification while the gap remained
+readable. Removing the gap proof left delivery readable.

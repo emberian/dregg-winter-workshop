@@ -2,14 +2,33 @@
 import argparse
 import gzip
 import json
+import os
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parents[2] / "consensus/research/bank"))
-import footer
+# experiment.isolate ships the verifier alongside this file in a cold reader.
+FOOTER_OPEN = HERE / "footer-open"
+if not FOOTER_OPEN.is_file():
+    FOOTER_OPEN = Path(os.environ.get("FOOTER_OPEN", HERE.parents[2] / "consensus/target/debug/footer-open"))
+
+
+def check(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def opening(slot, version, block, witness):
+    """Ask the native verifier to open a receiver-selected block."""
+    request = dict(slot=slot, version=version, block=block.hex(), footer=witness)
+    try:
+        result = subprocess.run([FOOTER_OPEN], input=json.dumps(request), text=True,
+                                capture_output=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValueError("build footer-open or set FOOTER_OPEN") from exc
+    check(result.returncode == 0, result.stderr.strip() or "footer refused")
+    return json.loads(result.stdout)
 
 
 def load(path):
@@ -23,12 +42,12 @@ def load(path):
 
 def receive(policy, edge, proof, schedule, fragments=None):
     block = bytes.fromhex(policy["block"])
-    bank, last, _ = footer.extract(policy["slot"], policy["version"], block, edge["footer"])
+    opened = opening(policy["slot"], policy["version"], block, edge["footer"])
     # Construct exactly one normalized input. Never reopen the sender's path
     # between validating the footer and proving the bank relation.
     witness = {k: edge[k] for k in ("genesis", "parent_inner", "parent_raw", "signatures", "changes")}
-    witness["last"] = last.hex()
-    local = dict(bank=bank.hex(), routes=policy["routes"])
+    witness["last"] = opened["last"]
+    local = dict(bank=opened["bank"], routes=policy["routes"])
     if schedule in ("fragment","frontier","reuse","cached","classical-reuse","classical-cached"):
         if (proof is None) != (schedule=="frontier"):
             raise ValueError("wrong mode for selected evidence")
@@ -47,7 +66,7 @@ def receive(policy, edge, proof, schedule, fragments=None):
         result = json.loads(subprocess.check_output(cmd))
     if schedule in ("classical-reuse","classical-cached"):
         result["security"] = "Classical128"
-    return dict(result, slot=policy["slot"], block=block.hex(), bank=bank.hex(),
+    return dict(result, slot=policy["slot"], block=block.hex(), bank=opened["bank"],
                 genesis=witness["genesis"], method=method)
 
 

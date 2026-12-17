@@ -1,6 +1,6 @@
 # What it costs to check a finalized execution block
 
-15 December 2026 · [host probe](../../consensus/research/cost/probe.rs) · [two-period replay](../../consensus/research/eth/replay.py) · [relay boundary](consensus.md)
+15 December 2026 · [host probe](../../consensus/research/cost/probe.rs) · [two-period replay](../../consensus/src/bin/eth-replay.rs) · [relay boundary](consensus.md)
 
 **Pay once per accepted checkpoint, then answer many questions under it.**
 A consumer with a trusted starting state can check the public signature
@@ -82,7 +82,7 @@ by checking the exact RLP header against that hash, or open more SSZ
 fields. A full light-client update may separately require validity of
 the attested execution header. Retain those checks for that relation.
 
-The [workshop replay](../../consensus/research/eth/replay.py) actually
+The [workshop replay](../../consensus/src/bin/eth-replay.rs) actually
 checks both full headers on each update. Each costs 50 pairs including
 its beacon header. Bootstrap costs 50 + 1,031, handoff costs
 2 × 50 + 7 + 2 + 1,031, and finality costs 2 × 50 + 7 + 2. Total

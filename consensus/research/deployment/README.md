@@ -1,68 +1,104 @@
 # Reusing approved Solana code in a bank opening
 
-The Run10 [capture](../../agave/code-opening.json.gz) contains a credit
+The [Run10 capture](../../agave/code-opening.json.gz) contains a credit
 to a fill marker and a later bank with credits to two expiry markers.
 Both banks include the executable Program and its ProgramData account.
 Each ProgramData image contains the same 45 bytes of loader metadata
-and 2,382,344 bytes of ELF. The lamport balances differ. The test
-receiver holds its own approved ELF and [policy snapshot](pins.json).
-The snapshot is transcribed from the workshop run to reproduce it.
-In use, the receiver must select the validator anchor, deployment and
-funded requests independently of the packet.
+and 2,382,344 bytes of ELF. The lamport balances differ.
 
-Keep the metadata, complete-data digest, keys, balances, owners and
-executable flags. Replace only the shared ELF suffix with a reference
-to locally held bytes. Reconstruct both sides before checking every
-signed change. Compare the approved code hash and the restored blob
-digest, then require the native certificate, footer, complete bank
-difference, actual deployment images, outcome and exact EVM input.
-No digest substitutes for account data in the lattice hash.
+The [transport](../../src/deployment.rs) keeps the metadata, digest of
+the complete account data, keys, balances, owners and executable flags.
+A receiver with the approved ELF can restore its bytes locally. This
+reduces transmission costs while retaining every old and new image in
+the signed bank difference. The same BLAKE3 XOF work remains.
 
-## Transport baseline on hbox
-
-With the original Run10 verification schedule and identical policy
-and results excluded from both packets, the full gzip was 1,038,757
-bytes and the code-elided gzip was 19,153 bytes. Across seven alternating
-trials the median for all three records was 67.1 and 58.9 ms respectively.
-This includes decompression, byte reconstruction and verification with
-the debug certificate binary. It excludes disk reads of the packet,
-policy and ELF. The dominant saving is network traffic for repeat
-receivers. A first receiver must provision the ELF. The native hash work
-on all 1,024 coordinates remains. No PanZK proving cost is reduced by
-this transport measurement.
-
-The test compares every record and singleton root with the original
-Anvil results. Wrong local code, missing code, injected anchor,
-altered metadata, missing ProgramData side, missing row, missing blob
-and changed balance fail. Recomputing all blob references after
-changing metadata passes blob integrity but fails the certified bank.
-
-## Replay
-
-From consensus/agave with the [Run10 prerequisites](../../../docs/notes/frozen-bank.md),
-the local ELF SHA-256 must be
+The [receiver](../../src/bank.rs) uses independently enrolled deployment,
+validator and funded order policy. The [fixture pins](pins.json) are
+a snapshot for replay. Their approved ELF SHA-256 is
 `e0f8bb2d89821817af666383010c83ead568d98c122da30b55f142760d374f5d`.
-The hbox private run used swarm-build restricted to two CPUs.
+On a first read, use full transport or obtain a matching local executable.
+This experiment inherits the [genesis-only loader policy, single-validator
+trust and signed-difference assumption](../../../docs/notes/frozen-bank.md).
+
+## Cold replay
+
+From the consensus directory, build the certificate verifier and CLI
+on hbox. The CLI uses `agave/target/debug/frozen-cert` by default.
+Set `FROZEN_CERT` to the path of your own trusted build if needed.
 
 ```sh
-D=../research/deployment
-env/bin/python -B "$D/compact.py" test approved.so
-env/bin/python -B "$D/compact.py" pack code-opening.json.gz /tmp/run10.packet
-env/bin/python -B "$D/compact.py" receive /tmp/run10.packet "$D/pins.json" approved.so
+swarm-build cargo build --manifest-path agave/Cargo.toml --locked -j2
+swarm-build cargo build --release --locked -j2 --bin bank-replay
+B=target/release/bank-replay
+A=agave/code-opening.json.gz
+P=research/deployment/pins.json
+D=$(mktemp -d)
+swarm-build "$B" test
+swarm-build "$B" pack "$A" "$D/full.gz" --full
+swarm-build "$B" receive "$D/full.gz" "$P" --full
+swarm-build "$B" pack "$A" "$D/compact.gz"
+swarm-build "$B" receive "$D/compact.gz" "$P" approved.so
+swarm-build "$B" pack "$A" "$D/history.gz" --history
+swarm-build "$B" receive "$D/history.gz" "$P" approved.so --history
 ```
 
-The last command also ran from a separate working directory with
-the binary under target/debug and no archive in that directory. Missing
-or changed code requires a fresh deployment check. This experiment
-inherits the genesis-only loader policy and signed-difference assumption.
+Each receive command emits the same JSON object holding three hex-encoded
+197-byte EVM inputs. Both expiry requests share one authenticated bank.
+History mode authenticates only the later bank's certificate and opens
+the older bank via the later bank's SlotHashes. It requires a corresponding
+entry in that authenticated window. The older bank still needs its full
+account changes, vector opening, execution clock and last tick.
 
-## After sharing reads
+The [test command](../../src/bin/bank_replay/controls.rs) can take an
+independent ELF path. With no argument, it provisions the fixture ELF
+from the archive solely for the regression. The receive command never
+uses that fallback. Tests check all three EVM inputs and singleton roots,
+swapped request order, atomic rejection of mixed batches, wrong ELF,
+missing code, injected anchor, altered metadata, missing row, missing
+blob and changed balance. Recomputing all references after altering
+loader metadata passes blob integrity but fails the certified bank.
+The same command also checks the separate Run7 deployment-history
+control and the recorded second boundary during a fill.
 
-The current receiver calls `observe_credits` once per bank. The expiry
-bank supplies two independently selected requests. Packing omits the
-second copy of the bank and sender-suggested order metadata. In the same
-seven-trial harness full and compact were 1,037,570 and 17,906 bytes,
-with medians of 38.0 and 29.69 ms for all three answers. Timings are
-local samples. Approval, disk access and initial provisioning still cost
-extra. `observe.py` also checks swapped request order and atomic refusal
-of mixed valid and invalid batches.
+## hbox measurements
+
+| Run10 packet | Compressed bytes | Warm native receiver |
+|---|---:|---:|
+| Full account data | 1,052,154 | 25.9 ms |
+| Approved ELF held locally | 19,253 | 18.2 ms |
+| Approved ELF and SlotHashes | 17,699 | 15.9 ms |
+
+One warm sample per mode from the release Rust CLI with the debug
+certificate verifier and two CPUs. Timing includes decompression,
+reconstruction and authentication of all three records. It excludes
+packing, disk reads of the packet and policy, and provisioning the ELF.
+The original gzip of 1,042,144 bytes used a different compressor and
+included test-only fields. Use the table's common encoder for comparisons.
+The separate receiver commands also reproduced byte-identical output
+between modes and refused incompatible mode flags and wrong policy.
+
+## From a stopped capture
+
+With Agave 4.5.0's `agave-ledger-tool` on PATH and RocksDB's `ldb` on PATH
+or selected by `LDB`, run from the consensus directory. The capture
+directory contains `policy.json`, `ranks.json` and a stopped `ledger`.
+Supply the approved program independently. The output must be new.
+
+```sh
+swarm-build cargo build --release --locked -j2 --bin bank-export
+D=$(mktemp -d)
+swarm-build target/release/bank-export "$CAPTURE" approved.so "$D/export"
+swarm-build target/release/bank-export "$UPGRADE_CAPTURE" approved.so "$D/diagnostic" --upgrade replacement.so
+```
+
+The exporter copies only genesis and RocksDB data into scratch, reads
+the public freeze and finality log, and replays full accounts including
+sysvars from genesis at each target slot. It compares the live and
+replayed freezes, checks full-state and net-change arithmetic, opens
+the linked shreds and checks native fast certificates. Output files
+describe this captured run. Enrollment remains a separate decision.
+On hbox, Run10 regenerated the same seven JSON values after sorting
+object keys. The upgrade control verifies the original binary before
+the upgrade and the replacement afterward. It confirms that the old
+marker still opens after a credit while the deployment policy fails.
+Diagnostic mode emits no settlement files or anchor.

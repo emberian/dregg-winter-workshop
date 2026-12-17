@@ -4,7 +4,9 @@ Experiment E, 15 December 2026. The private hbox run executes the workshop
 SBF program under Agave 4.5.0 Alpenglow, independently replays its ledger,
 and opens the resulting bank through its own finalized block. It supplies
 real account changes to [experiment F](panzk-bank.md).
-[Source and cold controls](../../consensus/agave/controls.py).
+[Native cold controls](../../consensus/src/bin/bank_replay/controls.rs).
+The December 15 funded runs below describe the original capture. The
+current Rust replay consumes the retained evidence offline.
 
 The local genesis and sole validator remain trusted. No mainnet state was
 used for this settlement. The EVM still accepts roots from a local signer.
@@ -123,43 +125,36 @@ availability, proof composition analysis and an EVM acceptance mechanism.
 
 The committed public captures are in `consensus/agave/changes.json.gz`.
 The separate `pins.json` contains receiver test policy. `results.json`
-contains public local settlement results. The additional `code-opening.json.gz` stores both actual code-inclusive
-edges with data blobs deduplicated by SHA-256. Run `code_opening.py`
-for cold verification. Its enclosed anchor is a test pin and must be held
-independently when using the verifier against an untrusted sender.
-No validator secret, ledger
-identity file or unrelated user data is included. Full ledgers, replayed
-accounts and proof archives remain on hbox in run7 and later private
-directories. They are deliberately not bulk-committed.
+contains public local settlement results. The additional `code-opening.json.gz`
+stores both code-inclusive edges with data blobs deduplicated by SHA-256.
+The Run10 replay uses [separate test pins](../../consensus/research/deployment/pins.json).
+Real receivers must hold independent validator, deployment and order policy.
+The retained evidence excludes private validator files. The full private
+ledger is unnecessary for cold replay.
 
-From the workshop root on hbox, create a private checkout and run
+From the workshop root in a private checkout on hbox, run
 
 ```sh
-cd consensus/agave
-python3 -m venv env
-env/bin/pip install -r requirements.txt
-CARGO_BUILD_JOBS=2 SWARM_MEM_MAX=8G swarm-build cargo build --locked
-SWARM_MEM_MAX=8G swarm-build env/bin/python -B controls.py
-SWARM_MEM_MAX=8G swarm-build env/bin/python -B code_opening.py
+export CARGO_BUILD_JOBS=2 SWARM_MEM_MAX=8G
+swarm-build cargo fetch --locked --manifest-path consensus/Cargo.toml
+swarm-build cargo build --locked -j2 --manifest-path consensus/agave/Cargo.toml --bin frozen-cert
+export FROZEN_CERT="${CARGO_TARGET_DIR:-$PWD/consensus/agave/target}/debug/frozen-cert"
+scripts/check-consensus-wave bank
 ```
 
-For a new capture, install Agave 4.5.0 in a private tool directory and
-put its bin directory on PATH. Build the current SBF with
-`cargo-build-sbf --arch v3 -j2 --features row-verifier` and copy that
-ELF to `program.so` in this crate's working directory. Compile
-`gcc -shared -fPIC loopback.c -ldl -o loopback.so`. This also restricts
-the test validator's normally wildcard faucet listener to loopback.
-Use unused ports 18892, 19892 and 21000–21100.
+The [Rust CLI](../../consensus/src/bin/bank-replay.rs) checks Run7,
+the clock boundary, Run10, repeated requests and recovery through
+SlotHashes. Pass `RUN10_APPROVED` as the path to a receiver-approved
+ELF for compact reconstruction. Without it, test mode extracts the
+ELF from the full fixture for comparison. This is fixture provisioning.
+The [compact receiver](../../consensus/research/deployment/README.md)
+requires independently approved code.
 
-Build F's `panzk/research/bank` release binary with two jobs. Install
-Anvil, Forge, Cast and solc 0.8.30. Set PYTHONPATH to the workshop's
-dreggference/scripts and panzk/research/bank directories, then run
-`env/bin/python -B join.py NEW_PRIVATE_DIRECTORY` under swarm-build
-with CARGO_BUILD_JOBS, RAYON_NUM_THREADS, SOLANA_RAYON_THREADS and
-DSIG_THREADS set to 2. The `--open-code` option uses native verification
-for the larger code-inclusive difference. The unflagged path exercises
-F's proof while relying on the independently replayed deployment history.
-Never reuse an existing capture directory.
+For fresh signed transactions and ledger replay, follow the
+[native capture instructions](../../consensus/agave/native-capture.md).
+The validator-only fixture generates unfunded terms. Comparing retained
+records to the original Anvil results does not execute a new transfer.
+The [PanZK experiment](panzk-bank.md) covers the arithmetic proof path.
 
 The independent Kimi review requested authenticated code continuity,
 independently sourced funding policy, explicit publisher provenance,

@@ -17,6 +17,12 @@ agave="$PWD/consensus/agave"
 export DSIG_THREADS=2 RAYON_NUM_THREADS=2 SWARM_MEM_MAX=3G
 runner=()
 if command -v swarm-build >/dev/null; then runner=(swarm-build); fi
+if [[ -z "${FOOTER_OPEN:-}" ]]; then
+    "${runner[@]}" cargo build --offline --locked -j2 --manifest-path consensus/Cargo.toml --bin footer-open
+    export FOOTER_OPEN="${CARGO_TARGET_DIR:-$PWD/consensus/target}/debug/footer-open"
+fi
+[[ -x "$FOOTER_OPEN" ]] || { echo "Footer verifier unavailable" >&2; exit 2; }
+if [[ "$FOOTER_OPEN" != /* ]]; then export FOOTER_OPEN="$PWD/$FOOTER_OPEN"; fi
 if [[ -z "${PUBLIC_AGENT_CERT:-}" ]]; then
     "${runner[@]}" cargo build --offline --locked -j2 --manifest-path "$agave/Cargo.toml" --bin frozen-cert
     export PUBLIC_AGENT_CERT="$agave/target/debug/frozen-cert"

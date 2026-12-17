@@ -27,33 +27,40 @@ def pack(witness):
     return bytes(out)
 
 
+def fixtures():
+    with gzip.open(ROOT / "consensus/agave/changes.json.gz") as f:
+        cases = json.load(f)
+    archived = ROOT / "consensus/research/bank/footer-473100911.json"
+    cases["archived"] = dict(slot=473_100_911, version=50093,
+                             block="3edf18b21d8b10d336483fd39b8150434fb8b4e1a3b16e1530eb1fb85951f0f1",
+                             footer=json.loads(archived.read_text()))
+    return cases
+
+
 def exercise():
-    sys.path.insert(0, str(ROOT / "consensus/research/bank"))
+    sys.path.insert(0, str(ROOT / "panzk/research/bank"))
     sys.path.insert(0, str(HERE.parent))
-    import footer
+    from receive import opening
     from row_effects import compile_control, local_osaka, sig, transaction_sender, word
 
     if not __debug__:
         raise RuntimeError("Enable assertions")
     code = compile_control((HERE / "BankFooter.sol").read_text(), "BankFooter")
-    with gzip.open(ROOT / "consensus/agave/changes.json.gz") as f:
-        cases = json.load(f)
-    cases["archived"] = dict(slot=footer.SLOT, version=footer.VERSION,
-                             block=footer.BLOCK.hex(), footer=json.loads(footer.WITNESS.read_text()))
     with local_osaka() as rpc:
         send = transaction_sender(rpc)
         deployment = send(code)
         address = deployment["contractAddress"]
         selector = sig("verify(bytes32,uint64,uint16,bytes)")
         print("deployment", int(deployment["gasUsed"], 16), "gas")
-        for name, case in cases.items():
+        for name, case in fixtures().items():
             slot, version = case["slot"], case["version"]
             block = bytes.fromhex(case["block"])
             f = case["footer"]
-            bank, last, _ = footer.extract(slot, version, block, f)
+            opened = opening(slot, version, block, f)
+            bank, last = bytes.fromhex(opened["bank"]), bytes.fromhex(opened["last"])
             if "bank" in case:
                 assert bank.hex() == case["bank"] and last.hex() == case["last"]
-            stamp = int.from_bytes(bytes.fromhex(f["shreds"][1][1])[46:54], "little") // 10**9
+            stamp = opened["producer_ns"] // 10**9
             payload = pack(case)
 
             def call(b=payload, root=block, s=slot, v=version):

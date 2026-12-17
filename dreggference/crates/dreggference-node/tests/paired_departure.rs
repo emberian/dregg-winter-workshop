@@ -7,7 +7,7 @@ use dreggference_node::chain::{
         rescue::{Assignment, Pair},
         Progress,
     },
-    ChainClient, RpcChainClient,
+    ChainClient, RpcChainClient, TxReceipt,
 };
 use dreggference_sdk::{
     pool_tab::row::{
@@ -198,7 +198,7 @@ fn browser(rpc: &RpcChainClient, vault: RowVault, request: &str) -> Option<Vec<u
     answer
 }
 
-fn send(rpc: &mut RpcChainClient, payer: &Keypair, mut packet: Vec<Instruction>) -> String {
+fn send(rpc: &mut RpcChainClient, payer: &Keypair, mut packet: Vec<Instruction>) -> TxReceipt {
     packet.insert(
         0,
         ComputeBudgetInstruction::set_compute_unit_limit(1_400_000),
@@ -228,7 +228,7 @@ fn send(rpc: &mut RpcChainClient, payer: &Keypair, mut packet: Vec<Instruction>)
     let expected =
         Message::new_with_blockhash(&packet, Some(&payer.pubkey()), &tx.message.recent_blockhash);
     assert_eq!(tx.message, expected);
-    receipt.signature
+    receipt
 }
 
 fn quote(
@@ -519,7 +519,12 @@ fn funding_authority() {
     let path = root.join("pair");
     let pin = pair.save(&path).unwrap();
     println!("@@{}", hex(&pin));
-    assert_eq!(input.next().unwrap().unwrap(), "dispatch");
+    let index: usize = input.next().unwrap().unwrap().parse().unwrap();
+    assert!(index < 2);
+    assert_eq!(book.held(tickets[index].job).unwrap(), Some(tickets[index]));
+    if index == 1 {
+        assert_eq!(book.held(tickets[0].job).unwrap(), None);
+    }
     let pair = Pair::open(
         &path,
         pin,
@@ -529,7 +534,10 @@ fn funding_authority() {
         assignments,
     )
     .unwrap();
-    assert!(matches!(pair.step(&rpc, 0).unwrap(), Progress::Pending(_)));
+    assert!(matches!(
+        pair.step(&rpc, index).unwrap(),
+        Progress::Pending(_)
+    ));
     // Give the test supervisor a kill point, not a settlement result.
     println!("@@cut");
     let _ = input.next();
@@ -635,6 +643,12 @@ fn complete(
         actor,
         vec![lease.reclaim(vault.verifier, stage.writer, false)],
     );
+    assert_eq!(terminal.slot < lease.deadline, payment);
+    assert!(recall.slot >= lease.deadline && recall.slot >= terminal.slot);
+    eprintln!(
+        "terminal {} deadline {} recall {}",
+        terminal.slot, lease.deadline, recall.slot
+    );
     assert_eq!(rpc.get_lamports(&reserve).unwrap(), 0);
     assert_eq!(
         rpc.get_lamports(&lease.sponsor).unwrap(),
@@ -645,14 +659,24 @@ fn complete(
         &job.ticket.commitment,
         actor.pubkey().as_ref(),
         signature.as_bytes(),
-        terminal.as_bytes(),
-        recall.as_bytes(),
+        terminal.signature.as_bytes(),
+        recall.signature.as_bytes(),
     ])
 }
 
 #[test]
 #[ignore = "private Agave, row-verifier SBF, Chrome invoice wallet and native Lean required"]
 fn signed_paired_departure() {
+    paired_departure(0);
+}
+
+#[test]
+#[ignore = "same local fixture, drop the second funding acknowledgment"]
+fn signed_paired_departure_second() {
+    paired_departure(1);
+}
+
+fn paired_departure(cut: usize) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let mut child = child_process(root, "funding_authority");
@@ -771,27 +795,40 @@ fn signed_paired_departure() {
     assert_eq!(rpc.get_lamports(&payer).unwrap(), CAP + FLOOR);
     book.check_pair(a, b, PAY).unwrap();
     eprintln!("controller killed before signing, both holds replayed, no unsigned progress");
+    assert!(!jobs[0].check(&rpc) && jobs[1].check(&rpc));
+    assert!(rpc.get_slot().unwrap() <= latest);
     writeln!(input,"{}",json!({"genesis":vault.genesis,"payer":payer.to_string(),"scope":scope,"tip":tip,"jobs":rows})).unwrap();
     let pin = unhex(&reply(&mut lines)).try_into().unwrap();
+    let mut changed = assignments;
+    changed[1].destination = Address::new_unique();
+    assert!(Pair::open(&path, pin, payer, vault.genesis, CAP + FLOOR, changed).is_err());
     let open = || Pair::open(&path, pin, payer, vault.genesis, CAP + FLOOR, assignments).unwrap();
     let original = open();
     assert!(original.step(&rpc, 1).is_err());
-    writeln!(input, "dispatch").unwrap();
-    assert_eq!(reply(&mut lines), "cut");
-    child.0.kill().unwrap();
-    assert!(!child.0.wait().unwrap().success());
     drop(original);
     drop(book);
-    let book = Book::open_at(&book_path, scope, CAP, tip).unwrap();
-    book.check_pair(a, b, PAY).unwrap();
-    let pair = open();
-    eprintln!("signer killed after first dispatch, both signed transfers recovered");
+    let mut checkpoint = tip;
     for (i, job) in jobs.iter().enumerate() {
-        assert_eq!(book.held(job.ticket.job).unwrap(), Some(job.ticket));
+        assert_eq!(job.check(&rpc), i == 1);
+        let held = Book::open_at(&book_path, scope, CAP, checkpoint).unwrap();
+        assert_eq!(held.held(job.ticket.job).unwrap(), Some(job.ticket));
         if i == 1 {
+            assert_eq!(held.held(a.job).unwrap(), None);
             assert!(rpc.get_slot().unwrap() <= latest);
+        } else {
+            held.check_pair(a, b, PAY).unwrap();
         }
-        let funding = reconcile(&pair, &rpc, i);
+        drop(held);
+        if i == cut {
+            writeln!(input, "{i}").unwrap();
+            assert_eq!(reply(&mut lines), "cut");
+            child.0.kill().unwrap();
+            assert!(!child.0.wait().unwrap().success());
+            eprintln!("signer killed after dispatch {i}, reopening both signed transfers");
+        }
+        let book = Book::open_at(&book_path, scope, CAP, checkpoint).unwrap();
+        assert_eq!(book.held(job.ticket.job).unwrap(), Some(job.ticket));
+        let funding = reconcile(&open(), &rpc, i);
         let receipt = complete(&mut rpc, vault, job, &actors[i], i == 1, &funding);
         assert!(book
             .release(job.ticket, receipt, job.ticket.amount)
@@ -800,9 +837,32 @@ fn signed_paired_departure() {
             .release(job.ticket, receipt, job.ticket.amount)
             .unwrap());
         assert_eq!(reconcile(&open(), &rpc, i), funding);
+        checkpoint = book.tip().unwrap();
     }
+    let book = Book::open_at(&book_path, scope, CAP, checkpoint).unwrap();
+    assert_eq!(book.held(a.job).unwrap(), None);
+    assert_eq!(book.held(b.job).unwrap(), None);
     assert_eq!(rpc.get_lamports(&payer).unwrap(), FLOOR);
     assert_eq!(book.available().unwrap(), 0);
+    // Confirm the complete history of the dedicated genesis account. Two
+    // successful signatures, including all retries, must explain every debit.
+    let response: Value = ureq::post(RPC)
+        .send_json(
+            json!({"jsonrpc":"2.0","id":1,"method":"getSignaturesForAddress",
+            "params":[payer.to_string(),{"commitment":"confirmed","limit":3}]}),
+        )
+        .unwrap()
+        .into_json()
+        .unwrap();
+    let history = response["result"].as_array().unwrap();
+    assert_eq!(history.len(), 2);
+    let pair = open();
+    for i in 0..2 {
+        let signature = pair.signature(i).unwrap();
+        assert!(history
+            .iter()
+            .any(|tx| tx["signature"] == signature && tx.get("err") == Some(&Value::Null)));
+    }
     let onward = Address::new_unique();
     send(
         &mut rpc,

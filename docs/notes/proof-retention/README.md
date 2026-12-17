@@ -23,8 +23,15 @@ The new statements connect the arithmetic to a receiver-selected stream.
 
 ## Exercise the receiver
 
-From the workspace root, run the local controls with
-`python3 -B docs/notes/proof-retention/check.py`. They use the two
+From a private workshop checkout with Lean 4.37.0-rc2 installed,
+run the local controls from the workspace root.
+
+```sh
+swarm-build cargo run --manifest-path consensus/Cargo.toml --offline --locked -j2 --bin policy-history -- tree
+```
+
+The command builds the Lean modules in a fresh temporary directory.
+It checks 33 tree cases and rejects eight invalid captures using the two
 [LiteSVM captures](../../../consensus/policy/fixture/) and the distinct
 [receiver pins](../../../consensus/policy/receiver.json). At slot 65,000
 for issue 10,002 the two histories have identical first and last
@@ -35,8 +42,9 @@ configuration bytes and the following outcomes.
 | Steady | 63,432 | 11,570 | 65,000 | No |
 | Temporary extension | 71,030 | 1,570 | 55,000 | Yes |
 
-The existing Python reader derives the first column. The Lean checker
-computes the remaining columns. The controls cover cutoff boundaries,
+The Rust reader derives the first column from the full capture and
+checks its own flat reduction against the Lean interval tree. The
+controls cover cutoff boundaries,
 future skew, omitted and reordered updates, and a synthetic case in which
 several writes share one slot. The temporary window in that case matters
 even though its only opening slot is 32,000. Both bracketings of the
@@ -49,12 +57,14 @@ the two preceding subtrees in order. For a segment without updates use
 `empty`. The default builds a balanced tree.
 
 ```sh
-python3 -B docs/notes/proof-retention/check.py "$CAPTURE" "$START_PIN" "$END_PIN" 10002 --plan '0,1,+'
+swarm-build cargo run --manifest-path consensus/Cargo.toml --offline --locked -j2 --bin policy-history -- \
+    tree "$CAPTURE" "$START_PIN" "$END_PIN" 10002 --plan '0,1,+'
 ```
 
 ## Evidence still required
 
-The [adapter](check.py) first runs the [consensus reader](../../../consensus/policy/history.py)
+The [tree adapter](../../../consensus/src/bin/policy_history/tree.rs) first runs the
+[consensus reader](../../../consensus/src/bin/policy_history/log.rs)
 on the full capture. It derives the points, update ordinals and hash
 seals, then passes those values to [Run.lean](Run.lean). The endpoint
 pin for the last actual write and the end pin through the horizon

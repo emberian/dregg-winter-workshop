@@ -11,9 +11,10 @@ inserts the parent slot and bank hash. Lean Client's RunReplay.slotHashesWith
 implements the same bounded history. These entries are bank hashes, distinct
 from block IDs and recent transaction blockhashes.
 
-[history.py](../../consensus/agave/history.py) removes the credit bank's
+The [history transport](../../consensus/src/deployment.rs) removes the credit bank's
 signature, bitmap, footer, BlockId and reported bank. Starting at the
-independently enrolled local validator, it checks the slot 12 certificate,
+independently enrolled local validator, [bank::recover](../../consensus/src/bank.rs)
+checks the slot 12 certificate,
 footer, complete signed difference, deployment and both expiry requests.
 It checks the SlotHashes address, owner, length, count and descending
 order and looks up slot 10. The resulting digest fixes the expected bank
@@ -21,14 +22,16 @@ for the old account opening. The old tick is checked inside the bank
 equation. The historical Clock is compared with the bank's nanosecond
 clock account. No independent old footer timestamp is claimed.
 
-On hbox from consensus/agave with the [approved ELF](../../consensus/research/deployment/README.md)
-and frozen-cert installed, run
+From the workshop root on hbox, follow the [bank replay prerequisites](frozen-bank.md).
+For a receiver with an [approved ELF](../../consensus/research/deployment/README.md), run
 
 ```sh
-SWARM_MEM_MAX=4G swarm-build env/bin/python -B history.py approved.so
+RUN10_APPROVED=/path/to/approved.so scripts/check-consensus-wave bank
 ```
 
-The gzip fell from 17,906 to 16,471 bytes. All three 197-byte records
+In the original December 15 measurement the gzip fell from 17,906 to
+16,471 bytes. The Rust control prints its own sizes and timings.
+All three 197-byte records
 matched the two-certificate native receiver. A wrong tick, wrong parent
 digest, mislabelled slot, injected bank field, wrong historical lookup
 and future slot failed. The control uses the original evidence for
