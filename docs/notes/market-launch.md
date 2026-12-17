@@ -1,10 +1,12 @@
-# Buy four verified steps and recover the change
+# Four-step local service demo
 
 15 December 2026 · [Choose a route](market-map.html) · [Read a local bill](../../dreggference/web/market.html) · [Compare model guarantees](market-guarantees.md)
 
+**For a native purchase, start with the [Rust market node](market-node.md#what-runs-in-the-workshop).** Its buyer checks signed offers and authorizes a reservation against recovered funds. The following older SDK example uses a Python launcher for budget approval, bill reconciliation and result publication. The four-step numbers use a synthetic model and fixture wallets. Running this example does not demonstrate a full DreggOS application.
+
 **The local buyer recovers 140 quote units from an auction, reserves 20 and pays eight.** Two workers each earn four for two verified steps. The buyer keeps 120 outside the leases and recovers 12 unused units, finishing with 132. The two workers withdraw independently. A separate encrypted computation paid eight to **one** worker for a different unit of work.
 
-## Try the local purchase
+## Reproduce the older SDK example
 
 From the workshop root, preview the four-layer synthetic job. The preview requires no model download, wallet or RPC.
 

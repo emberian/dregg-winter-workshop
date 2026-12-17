@@ -176,7 +176,7 @@ See docs/notes/market-resident.md for restart and settlement commands."#;
 
 pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
     match args.first().map(String::as_str) {
-        Some("--audit-prove" | "--audit-verify") => return audit::run(&args),
+        Some("--audit-prove" | "--audit-verify" | "--audit-verify-many") => return audit::run(&args),
         Some("--audit-identity" | "--audit-serve" | "--audit-fetch") => {
             return audit_rpc::run(&args)
         }
