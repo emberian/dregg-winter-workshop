@@ -26,11 +26,14 @@ use crate::bshout::{BinExtShoutProof, BinExtShoutSpec};
 use crate::fft_gkr::{Radix4FftGkrProof, Radix4FftGkrSpec};
 use crate::ring_frob_gkr::{RingFrobGkrProof, RingFrobGkrSpec};
 use crate::structured::{
-    LaneRef, LinkRangeRule, LinkTripleRule, RowBinExtRegion, RowSimdBinExtCo, StructWordRegion,
-    StructuredError, StructuredWordCo, eq_range_sum, eq_shifted_range, eval_strided_word_sum,
+    LaneRef, LinkRangeRule, LinkTripleRule, RangeSums, RowBinExtRegion, RowSimdBinExtCo, StridedSums,
+    StructWordRegion, StructuredError, StructuredWordCo, eq_prefix, eq_range_sum, eq_shifted_range,
     expand_binext_frob_weights, expand_gf64_frob_weights, read_quad_rounds, shift_bilinear,
     tilde_beta_gf64, write_quad_rounds,
 };
+#[cfg(test)]
+use crate::structured::eval_strided_word_sum;
+use dsig_slab::word_ops::ShiftOp;
 use crate::transcript_tape::{SqueezeCheckSpec, TranscriptCheckSpec};
 
 #[path = "transition/inner_stream.rs"]
@@ -203,6 +206,7 @@ impl UnifiedStepSpec {
         let eq_tp = eq_table(tau_p);
         let mut w_link = BinExt::ZERO;
         let mut fixed = FixedQuery::new(rho_hi, &eq_tp);
+        let mut strided = StridedSums::new(tau_l, rho_hi);
         let lane_zero = eq_at_index(tau_l, 0);
 
         for (ri, r) in self.link_ranges.iter().enumerate() {
@@ -217,8 +221,8 @@ impl UnifiedStepSpec {
                 continue;
             }
             for (pi, &(sw, dw)) in r.word_pairs.iter().enumerate() {
-                let s_w = eval_strided_word_sum(tau_l, rho_hi, s_start + sw, r.src_stride_log, r.count);
-                let d_w = eval_strided_word_sum(tau_l, rho_hi, d_start + dw, r.dst_stride_log, r.count);
+                let s_w = strided.get(0, s_start + sw, r.src_stride_log, r.count);
+                let d_w = strided.get(1, d_start + dw, r.dst_stride_log, r.count);
                 w_link ^= (er * eq_tp[pi]) * (s_w ^ d_w);
             }
         }
@@ -231,9 +235,9 @@ impl UnifiedStepSpec {
             let b_start = layout.word_range(r.b_seg).start + r.b_word_base;
             let c_start = layout.word_range(r.c_seg).start + r.c_word_base;
             for (pi, &(aw, bw, cw)) in r.word_triples.iter().enumerate() {
-                let aw_s = eval_strided_word_sum(tau_l, rho_hi, a_start + aw, r.a_stride_log, r.count);
-                let bw_s = eval_strided_word_sum(tau_l, rho_hi, b_start + bw, r.b_stride_log, r.count);
-                let cw_s = eval_strided_word_sum(tau_l, rho_hi, c_start + cw, r.c_stride_log, r.count);
+                let aw_s = strided.get(0, a_start + aw, r.a_stride_log, r.count);
+                let bw_s = strided.get(1, b_start + bw, r.b_stride_log, r.count);
+                let cw_s = strided.get(2, c_start + cw, r.c_stride_log, r.count);
                 w_link ^= (et * eq_tp[pi]) * (aw_s ^ bw_s ^ cw_s);
             }
         }
@@ -1058,70 +1062,82 @@ impl<'a> UnifiedStepCo<'a> {
         }
 
         // 3b. Word regions inner weights (shared `gamma_w` across disjoint word regions!).
+        // A term adds `coeff * eq(r_j, dst)` at bit `src(dst)` of one word per lane, so the terms
+        // of one operation share its 64 bit weights and each lane emits a word and a coefficient.
         if k_w > 0 {
             let gamma = tx.draw_challenge();
             let g2 = gamma.square();
             let eq_r_j = eq_table(&r_outer[..BIT_VARS]);
+            let scales: Vec<BinExt> = self.spec.word_regions.iter().map(|_| next_a()).collect();
+            let mut ops: Vec<ShiftOp> = Vec::new();
             for reg in &self.spec.word_regions {
-                let sc = next_a();
-                let rv = reg.row_vars();
-                let eq_r_i = eq_table(&r_outer[BIT_VARS..BIT_VARS + rv]);
-                let r_lane = &r_outer[BIT_VARS + rv..BIT_VARS + rv + reg.lane_vars];
-                let eq_r_lane = eq_table(r_lane);
-                let seg_bit_start = layout.segment(reg.seg).offset;
-
-                for (i, row) in reg.rows.iter().enumerate() {
-                    let ei = sc * eq_r_i[i];
-                    if ei == BinExt::ZERO || row.active_count == 0 {
-                        continue;
-                    }
-                    let side_g = [BinExt::ONE, gamma, g2];
-                    for (side, lin) in [&row.a, &row.b, &row.c].iter().enumerate() {
-                        if lin.terms.is_empty() {
-                            continue;
+                for row in &reg.rows {
+                    let terms = [&row.a, &row.b, &row.c].into_iter().flat_map(|lin| lin.terms.iter().map(|t| t.op));
+                    for op in terms.chain(row.b_cross.map(|bc| bc.op)) {
+                        if !ops.contains(&op) {
+                            ops.push(op);
                         }
-                        let eg = ei * side_g[side];
-                        for &term in &lin.terms {
-                            match term.lane_ref {
-                                LaneRef::Fixed(fl) => {
-                                    let coeff = eg * eq_range_sum(r_lane, row.active_start, row.active_count);
-                                    let base = seg_bit_start + ((((fl as usize) << reg.word_vars) | (term.word_idx as usize)) << BIT_VARS);
-                                    for dst_bit in 0..64 {
-                                        if let Some(src_bit) = term.op.src_bit(dst_bit) {
-                                            w_table.add(base | src_bit, coeff * eq_r_j[dst_bit]);
-                                        }
-                                    }
+                    }
+                }
+            }
+            // Per region: the row coefficients and the lane table, shared by every operation.
+            let mut regions: Vec<_> = self.spec.word_regions.iter().zip(&scales).map(|(reg, &sc)| {
+                let rv = reg.row_vars();
+                let mut eq_r_i = eq_prefix(&r_outer[BIT_VARS..BIT_VARS + rv], reg.rows.len());
+                for e in &mut eq_r_i {
+                    *e *= sc;
+                }
+                let r_lane = &r_outer[BIT_VARS + rv..BIT_VARS + rv + reg.lane_vars];
+                (eq_r_i, eq_table(r_lane), RangeSums::new(r_lane))
+            }).collect();
+            let side_g = [BinExt::ONE, gamma, g2];
+            for op in ops {
+                let mut bits = [BinExt::ZERO; 64];
+                for dst_bit in 0..64 {
+                    if let Some(src_bit) = op.src_bit(dst_bit) {
+                        bits[src_bit] ^= eq_r_j[dst_bit];
+                    }
+                }
+                w_table.add_word_product(&bits, |add| {
+                    for (reg, (eq_r_i, eq_r_lane, ranges)) in self.spec.word_regions.iter().zip(&mut regions) {
+                        let seg_word_start = layout.segment(reg.seg).offset >> BIT_VARS;
+                        for (i, row) in reg.rows.iter().enumerate() {
+                            let ei = eq_r_i[i];
+                            if ei == BinExt::ZERO || row.active_count == 0 {
+                                continue;
+                            }
+                            let lanes = row.active_start..row.active_start + row.active_count;
+                            for (side, lin) in [&row.a, &row.b, &row.c].iter().enumerate() {
+                                if !lin.terms.iter().any(|t| t.op == op) {
+                                    continue;
                                 }
-                                _ => {
-                                    for l in row.active_start..row.active_start + row.active_count {
-                                        let coeff = eg * eq_r_lane[l];
-                                        let dst_l = term.lane_ref.resolve(l);
-                                        let base = seg_bit_start + (((dst_l << reg.word_vars) | (term.word_idx as usize)) << BIT_VARS);
-                                        for dst_bit in 0..64 {
-                                            if let Some(src_bit) = term.op.src_bit(dst_bit) {
-                                                w_table.add(base | src_bit, coeff * eq_r_j[dst_bit]);
+                                let eg = ei * side_g[side];
+                                for term in lin.terms.iter().filter(|t| t.op == op) {
+                                    match term.lane_ref {
+                                        LaneRef::Fixed(fl) => {
+                                            let coeff = eg * ranges.get(row.active_start, row.active_count);
+                                            add(&[seg_word_start + (((fl as usize) << reg.word_vars) | (term.word_idx as usize))], coeff);
+                                        }
+                                        _ => {
+                                            for l in lanes.clone() {
+                                                let dst_l = term.lane_ref.resolve(l);
+                                                add(&[seg_word_start + ((dst_l << reg.word_vars) | (term.word_idx as usize))], eg * eq_r_lane[l]);
                                             }
                                         }
                                     }
                                 }
                             }
-                        }
-                    }
-                    if let Some(bc) = row.b_cross {
-                        let eg = ei * gamma;
-                        let bc_bit_start = layout.segment(bc.seg).offset;
-                        for l in row.active_start..row.active_start + row.active_count {
-                            let coeff = eg * eq_r_lane[l];
-                            let bl = bc.lane_base + (l - row.active_start);
-                            let base = bc_bit_start + (((bl << bc.word_vars) | (bc.word_idx as usize)) << BIT_VARS);
-                            for dst_bit in 0..64 {
-                                if let Some(src_bit) = bc.op.src_bit(dst_bit) {
-                                    w_table.add(base | src_bit, coeff * eq_r_j[dst_bit]);
+                            if let Some(bc) = row.b_cross.filter(|bc| bc.op == op) {
+                                let eg = ei * gamma;
+                                let bc_word_start = layout.segment(bc.seg).offset >> BIT_VARS;
+                                for l in lanes.clone() {
+                                    let bl = bc.lane_base + (l - row.active_start);
+                                    add(&[bc_word_start + ((bl << bc.word_vars) | (bc.word_idx as usize))], eg * eq_r_lane[l]);
                                 }
                             }
                         }
                     }
-                }
+                });
             }
         }
 
@@ -1146,7 +1162,7 @@ impl<'a> UnifiedStepCo<'a> {
                 let rv = reg.row_vars();
                 let r_i = &r_outer[..rv];
                 let r_lane = &r_outer[rv..rv + reg.lane_vars];
-                let eq_r_i = eq_table(r_i);
+                let eq_r_i = eq_prefix(r_i, reg.rows.len());
                 let eq_r_lane = eq_table(r_lane);
                 let seg_bit_start = layout.segment(reg.seg).offset;
 
@@ -1643,7 +1659,7 @@ impl<'a> UnifiedStepCo<'a> {
                     let seg_w = StructuredWordCo::eval_region_weight(reg, &eq_r_j, r_i, r_lane, &rho[..reg.segment_vars()], gamma);
                     w_total ^= sc * seg_selector_eq(layout, reg.seg, rho) * seg_w;
                     if reg.rows.iter().any(|r| r.b_cross.is_some()) {
-                        let eq_r_i = eq_table(r_i);
+                        let eq_r_i = eq_prefix(r_i, reg.rows.len());
                         let eq_rho_j = eq_table(&rho[..BIT_VARS]);
                         for (i, row) in reg.rows.iter().enumerate() {
                             if let Some(bc) = row.b_cross {
@@ -1700,8 +1716,11 @@ impl<'a> UnifiedStepCo<'a> {
                     self.spec.link_weight(layout, &eq_tr, &tau_l, &tau_p, beta_t, rho_hi)
                 });
                 let mut w_dyn = BinExt::ZERO;
-                for (fi, &wp) in self.spec.dynamic_positions.iter().enumerate() {
-                    w_dyn ^= eq_tr[fi] * eq_at_index(rho_hi, wp);
+                if !self.spec.dynamic_positions.is_empty() {
+                    let words = WordEquality::new(rho_hi);
+                    for (fi, &wp) in self.spec.dynamic_positions.iter().enumerate() {
+                        w_dyn ^= eq_tr[fi] * words.get(wp);
+                    }
                 }
                 w_total ^= sc_link * ((eq_lo * w_link) ^ (beta_f * tilde_beta_gf64(0, rho_lo) * w_dyn));
             }

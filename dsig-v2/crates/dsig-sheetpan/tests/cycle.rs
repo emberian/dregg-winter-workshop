@@ -96,6 +96,13 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// A 64-bit FNV-1a checksum of a receipt, printed so that a change to the prover that should
+/// leave every proof byte in place can be compared before and after. Not pinned.
+fn checksum(bytes: &[u8]) -> String {
+    let sum = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+    format!("{sum:016x}")
+}
+
 /// Registration alone, without proving. Prints the Base and Step key
 /// digests for both starts, so a change to how the verifier's rows are
 /// produced can be compared before and after in about a second. The
@@ -241,6 +248,7 @@ fn constant_leaf(size: Size, bytes: std::ops::Range<usize>) {
         "{size:?}: registration {registered:?}, leaf {leaf:?}, steps {steps:?}, mean verification {verified:?}, receipts {sizes:?}, total {:?}",
         started.elapsed()
     );
+    eprintln!("{size:?}: receipt checksums {:?}", receipts.iter().map(|r| checksum(r)).collect::<Vec<_>>());
 }
 
 /// Base, four steps with changing state, and a receiver that registers from
