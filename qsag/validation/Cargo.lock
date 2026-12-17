@@ -306,6 +306,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "dregg-id"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "dsig-field",
+ "dsig-realcrypto",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "dregg-tab"
+version = "0.1.0"
+dependencies = [
+ "dsig-field",
+]
+
+[[package]]
+name = "dsig-field"
+version = "0.1.0"
+
+[[package]]
+name = "dsig-realcrypto"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "dsig-field",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
 name = "ecdsa"
 version = "0.16.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -922,6 +954,7 @@ dependencies = [
 name = "qsag-addr"
 version = "0.1.0"
 dependencies = [
+ "dregg-id",
  "qsag-accel",
  "qsag-verified",
 ]
@@ -952,6 +985,7 @@ dependencies = [
 name = "qsag-cred"
 version = "0.1.0"
 dependencies = [
+ "dregg-tab",
  "qsag-accel",
  "qsag-addr",
  "qsag-agg",
@@ -1051,6 +1085,7 @@ dependencies = [
 name = "qsag-quorum"
 version = "0.1.0"
 dependencies = [
+ "dregg-id",
  "qsag-asm",
  "qsag-core",
  "qsag-fts",
