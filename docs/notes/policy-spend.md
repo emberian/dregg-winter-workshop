@@ -22,7 +22,7 @@ occurs. A recipient with the expected asset, owner root and salt checks
 the standard note commitment in output zero against their invoice. The
 verifier compares its full 128-bit amount to the widened 16-bit fill.
 
-The pinned Compact20 book must return success on the expected facts
+The pinned book, proved under `SemHidingPolicy::Compact`, must return success on the expected facts
 and window. The verifier recomputes the supported and possible masks,
 requires fill authorization and checks the bus result. This experiment
 uses the bus salt position for a **public context**, the domain-separated
@@ -53,7 +53,7 @@ DSIG_THREADS=2 DSIG_SLAB_TRACE=1 cargo run --profile test -p panzk-zkvm --exampl
 ```
 
 The [example](../../panzk/crates/panzk-zkvm/examples/policy_spend.rs)
-executes the pinned fill book, proves and verifies it with Compact20 and
+executes the pinned fill book, proves and verifies it with `SemHidingPolicy::Compact` and
 reuses its actual tiled segments with the
 [Quarter layout](../../dreggference/scripts/note_frontier.py).
 The slab trace supplies the seven standalone coprocessor slot counts.
