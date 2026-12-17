@@ -154,3 +154,9 @@ root = "Dreggference.Finality.EthereumCheckMain"
 [[lean_exe]]
 name = "eth-step-emit"
 root = "Dreggference.Finality.EthStepEmit"
+
+# The plain transfers of a recorded mainnet block, each one circuit between two state roots
+# (TxPlainCircuit.plain_root), with its Keccak permutations as coprocessor calls.
+[[lean_exe]]
+name = "emit-evm-plain"
+root = "Dreggference.Evm.TxPlainEmit"
