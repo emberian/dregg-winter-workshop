@@ -29,13 +29,14 @@ namespace Dreggference.Evm.Sym
 open Jaune
 set_option autoImplicit false
 
-/-- How a creation ends on the real and the bare state: both halt; or both go on with related
+/-- How a creation ends on the real and the bare state: both halt, with the same halt view; or
+both go on with related
 states, the bare one with memory of `N` bytes and no return data; or both spawn the same message
 under the same pending creation target, with related checkpoints, the bare one with an empty stack
 and memory of `N` bytes. -/
 def CreateOut (rest : List U256) (M0 B0 : Memory) (N : Nat) :
     MessageOp.Outcome → MessageOp.Outcome → Prop
-  | .done (.error _), .done (.error _) => True
+  | .done (.error (_, t)), .done (.error (_, b)) => HaltView.of t = HaltView.of b
   | .done (.ok t), .done (.ok b) =>
     CallRel rest M0 B0 t b ∧ b.machine.memory.size = N ∧ b.machine.returnData = []
   | .spawn c p, .spawn c' p' =>
@@ -46,13 +47,20 @@ def CreateOut (rest : List U256) (M0 B0 : Memory) (N : Nat) :
 
 variable {rest : List U256} {M0 B0 : Memory} {N : Nat}
 
+/-- The halt view of the state a check halts with, from whichever relation in context relates
+it. -/
+local macro "relview" : tactic => `(tactic| first
+  | exact CallRel.view ‹_›
+  | (rename_i hh; exact CallRel.view hh)
+  | assumption)
+
 theorem CreateOut.bind {α : Type} {P : α → α → Prop} {x y : Except (ExceptionalHalt × Frame.State) α}
     {f g : α → Except (ExceptionalHalt × Frame.State) MessageOp.Outcome}
     (h : RelE P x y) (hk : ∀ a b, P a b → CreateOut rest M0 B0 N (.ofExcept (f a)) (.ofExcept (g b))) :
     CreateOut rest M0 B0 N (.ofExcept (x >>= f)) (.ofExcept (y >>= g)) := by
   cases x with
   | error e => cases y with
-    | error e' => trivial
+    | error e' => obtain ⟨_, _⟩ := e; obtain ⟨_, _⟩ := e'; exact h
     | ok b => cases h
   | ok a => cases y with
     | error e' => cases h
@@ -107,6 +115,7 @@ theorem chargeStateGas' (h : CallRel rest M0 B0 t b) (c : Nat) :
       exact ⟨⟨h.world, h.substate, h.trail, h.stack, rfl, rfl, h.returnData, h.size, h.mem, h.bmem⟩,
         by first | trivial | rfl, by first | trivial | rfl, by first | trivial | rfl⟩
     · simp only [h1, h2, ite_false, RelE]
+      exact h.view
 
 /-- Pushing the failure status: the bare state's memory and return data are kept. -/
 theorem pushZero (h : CallRel rest M0 B0 t b) (hroom : rest.length < 1024) (hb : b.machine.stack = [])
@@ -133,10 +142,10 @@ theorem prepareCreate_rel {t b : Frame.State} (h : CallRel rest M0 B0 t b) (ctx 
   subst ha
   unfold prepareCreate.step
   simp only [Frame.State.memory, sliceD_of_rel h hin, Frame.State.gasLeft, h.gas]
-  refine CreateOut.bind (CallRel.assert _ _ _) fun _ _ _ => ?_
+  refine CreateOut.bind (CallRel.assert _ _ _ (by relview)) fun _ _ _ => ?_
   have h1 := (h.withGasLeft (g := b.machine.gasLeft - except64th b.machine.gasLeft)
     (g' := b.machine.gasLeft - except64th b.machine.gasLeft) rfl)
-  refine CreateOut.bind (CallRel.assert _ _ _) fun _ _ _ => ?_
+  refine CreateOut.bind (CallRel.assert _ _ _ (by relview)) fun _ _ _ => ?_
   have h2 := h1.withReturnData []
   refine CreateOut.ite (by simp only [Frame.State.account, Frame.State.state, h2.world]) (fun _ => ?_) (fun _ => ?_)
   · exact (h2.withGasLeft (by simp only [h2.gas])).pushZero hroom hb rfl hsz
@@ -218,7 +227,7 @@ theorem createA_rel (ctx : CallContext) (state : StateGasRules) (hn : ctx.block.
       (MessageOp.step ctx t .create) (MessageOp.step ctx b .create) := by
   have ht : t.machine.stack = a0 :: a1 :: a2 :: rest := by rw [h.stack, hb]; rfl
   simp only [MessageOp.step, hn]
-  refine CreateOut.bind (CallRel.assert _ _ _) fun _ _ _ => ?_
+  refine CreateOut.bind (CallRel.assert _ _ _ (by relview)) fun _ _ _ => ?_
   have h1 := h.popped
   pops
   generalize (⟨⟨rest, t.machine.memory, t.machine.gasLeft, t.machine.stateGas, t.machine.returnData⟩, t.world, t.substate, t.trail⟩ : Frame.State) = t1 at h1 ⊢
@@ -227,7 +236,7 @@ theorem createA_rel (ctx : CallContext) (state : StateGasRules) (hn : ctx.block.
   have hb1z : b1.machine.memory.size = b.machine.memory.size := by rw [← hb1]
   simp only [Frame.State.memoryExpansionCost, Machine.memoryExpansionCost, h1.size]
   refine CreateOut.bind (h1.chargeGas _) fun tv bv ⟨hv, hbv, hbvm⟩ => ?_
-  refine CreateOut.bind (CallRel.assert _ _ _) fun _ _ _ => ?_
+  refine CreateOut.bind (CallRel.assert _ _ _ (by relview)) fun _ _ _ => ?_
   refine prepareCreateAmsterdam_rel (hv.extend _) _ _ _
     (by simp only [Frame.State.account, Frame.State.state, hv.world]) _ _ hin hroom (by show bv.machine.stack = []; rw [hbv, hb1s]) ?_
   show memorySizeAfterAccesses bv.machine.memory.size _ = _
@@ -256,7 +265,7 @@ theorem create2_rel (ctx : CallContext) (hn : ctx.block.rules.stateGas = none) {
     show memorySizeAfterAccesses bv.machine.memory.size _ = _
     rw [hbvm, hb1z]
   · simp only [hc2, Bool.false_eq_true, ite_false]
-    trivial
+    exact h.view
 
 theorem create2A_rel (ctx : CallContext) (state : StateGasRules) (hn : ctx.block.rules.stateGas = some state)
     {t b : Frame.State} (a0 a1 a2 a3 : U256) (h : CallRel rest M0 B0 t b) (hb : b.machine.stack = [a0, a1, a2, a3])
@@ -267,7 +276,7 @@ theorem create2A_rel (ctx : CallContext) (state : StateGasRules) (hn : ctx.block
   simp only [MessageOp.step]
   by_cases hc2 : ctx.block.rules.opcodes.create2 = true
   · simp only [hc2, ite_true, hn]
-    refine CreateOut.bind (CallRel.assert _ _ _) fun _ _ _ => ?_
+    refine CreateOut.bind (CallRel.assert _ _ _ (by relview)) fun _ _ _ => ?_
     have h1 := h.popped
     pops
     generalize (⟨⟨rest, t.machine.memory, t.machine.gasLeft, t.machine.stateGas, t.machine.returnData⟩, t.world, t.substate, t.trail⟩ : Frame.State) = t1 at h1 ⊢
@@ -276,14 +285,14 @@ theorem create2A_rel (ctx : CallContext) (state : StateGasRules) (hn : ctx.block
     have hb1z : b1.machine.memory.size = b.machine.memory.size := by rw [← hb1]
     simp only [Frame.State.memoryExpansionCost, Machine.memoryExpansionCost, h1.size]
     refine CreateOut.bind (h1.chargeGas _) fun tv bv ⟨hv, hbv, hbvm⟩ => ?_
-    refine CreateOut.bind (CallRel.assert _ _ _) fun _ _ _ => ?_
+    refine CreateOut.bind (CallRel.assert _ _ _ (by relview)) fun _ _ _ => ?_
     refine prepareCreateAmsterdam_rel (hv.extend _) _ _ _
       (congrArg (create2NewAddress _ _) (sliceD_of_rel (hv.extend _) hin)) _ _ hin hroom
       (by show bv.machine.stack = []; rw [hbv, hb1s]) ?_
     show memorySizeAfterAccesses bv.machine.memory.size _ = _
     rw [hbvm, hb1z]
   · simp only [hc2, Bool.false_eq_true, ite_false]
-    trivial
+    exact h.view
 
 /-- **A creation does not read the stack below its operands, nor the memory outside its init
 code.** On a real frame state `t` and a bare one `b` with the same world, substate, trail, gas and
