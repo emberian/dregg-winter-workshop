@@ -1154,6 +1154,7 @@ impl DpwPackedStream {
 pub struct DpwPackedGpuClient {
     stream: DpwPackedStream,
     broken: bool,
+    before_send: Option<Box<dyn FnMut(u32, &[u8]) -> Result<(), InferenceError> + Send>>,
     pub cfg: DpwPackedGpuConfig,
     pub worker_info: DpwPackedWorkerInfo,
     groups: HashMap<String, RegisteredLocalPackedGroup>,
@@ -1303,6 +1304,7 @@ impl DpwPackedGpuClient {
         Ok(Self {
             stream,
             broken: false,
+            before_send: None,
             cfg,
             worker_info: DpwPackedWorkerInfo {
                 backend,
@@ -1331,6 +1333,22 @@ impl DpwPackedGpuClient {
             pending_slash_evidence: Vec::new(),
             stats: DpwPackedGpuStats::default(),
         })
+    }
+
+    /// Run a local authorization step against the exact DPW payload before
+    /// writing it. The callback may persist a pending decision or ask a
+    /// wallet. An error retires this connection, including its private
+    /// query state, without sending the frame. The callback must finish its
+    /// own durability work before returning success.
+    pub fn set_before_send(
+        &mut self,
+        hook: impl FnMut(u32, &[u8]) -> Result<(), InferenceError> + Send + 'static,
+    ) -> Result<(), InferenceError> {
+        if self.before_send.is_some() {
+            return Err(client_err("before-send hook already installed"));
+        }
+        self.before_send = Some(Box::new(hook));
+        Ok(())
     }
 
     /// Pin the 0-based canonical `ModelManifest` index (`0..m`) for `weight_name`.
@@ -1474,6 +1492,12 @@ impl DpwPackedGpuClient {
 
     fn write_frame_checked(&mut self, msg_type: u32, payload: &[u8]) -> Result<(), InferenceError> {
         self.ensure_connected()?;
+        if let Some(hook) = self.before_send.as_mut() {
+            if let Err(err) = hook(msg_type, payload) {
+                self.mark_broken();
+                return Err(err);
+            }
+        }
         if let Err(err) = write_dpw_frame(&mut self.stream, msg_type, payload) {
             self.mark_broken();
             return Err(err);
