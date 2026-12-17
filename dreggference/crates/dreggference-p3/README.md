@@ -25,7 +25,7 @@ The S03 graph is authored in Lean.
 depth-16 JoinSplit glue circuit in the table and lists every gate. The Lake build compares
 the encoding with [P3S03Graph.bin](../../lean/Dreggference/Evm/P3S03Graph.bin), the bytes
 this crate includes and [the build](build.rs) pins
-([P3S03Pins.lean](../../lean/Dreggference/Evm/P3S03Pins.lean)). The theorem `valid` there says that a table
+([P3GraphPins.lean](../../lean/Dreggference/Evm/P3GraphPins.lean)). The theorem `valid` there says that a table
 satisfying every gate carries a valid JoinSplit for the statement, with both input openings
 read from that table. This crate regenerates the round, copy and statement gates in
 `Plan::forms`. The test `forms_are_the_lean_gates` compares that expansion, term for term,
@@ -42,9 +42,14 @@ false. Still assumed there: the copy count fits its gate range (evaluated on eve
 not proved), the committed table is a table of bits, the opening error, and that the Rust
 and EVM wiring evaluators compute the multilinear extension of the program's weights.
 
-The [ExitP graph](../../lean/Dreggference/Evm/ExitP.json) is a pinned file with no Lean
-source yet, and the Python that produced it was retired in fc2a0e94c. The build checks its digest and encodes it in Rust. The program key is asserted
-against the local S03 vault plan. No Python, external compiler driver, generated witness,
+The [ExitP graph](../../lean/Dreggference/Evm/ExitP.json) is authored in Lean as well:
+[P3ExitGraph.lean](../../lean/Dreggference/Evm/P3ExitGraph.lean) lists its 528 Keccak rounds
+and 724 ordinary rows as a function of the withdrawal relation, and the Lake build compares
+its `json` with the file this crate pins. The EVM wiring schedule inside it (`ordinaryTape`,
+`ordinaryFields`, `extraKernel`) is still carried verbatim from
+[ExitPOrdinary.json](../../lean/Dreggference/Evm/ExitPOrdinary.json). The build checks the
+file's digest and encodes it in Rust. The program key is asserted against the local S03 vault
+plan. No Python, external compiler driver, generated witness,
 local Plonky3 checkout, browser, or Anvil is needed by Cargo.
 
 ## What the profile buys

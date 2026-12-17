@@ -1,0 +1,25 @@
+-- SPDX-License-Identifier: Apache-2.0 OR MIT
+import Dreggference.Evm.P3S03Forms
+import Dreggference.Evm.P3OrdinaryTape
+import Dreggference.Evm.P3ExitGraph
+
+/-!
+# The P3 files `dreggference-p3` includes are the ones Lean compiles
+
+`lake exe emit-p3-graphs Dreggference/Evm` writes four files beside this
+one: the S03 graph (`P3S03Graph.encode`), the digest of its gate forms
+(`P3S03Forms.digest`), the S03 ordinary wiring tape with its register fields
+(`P3OrdinaryTape.json`), and the ExitP graph (`P3ExitGraph.json`, with the
+EVM wiring schedule carried from `ExitPOrdinary.json`). Every library build
+compares each file with the definition it came from, here and not in the
+defining modules, so the executable still builds when a file is stale and can
+rewrite it.
+-/
+namespace Dreggference.Evm
+
+#assert_pinned_graph "P3S03Graph.bin"
+#assert_pinned_forms "P3S03Forms.keccak"
+#assert_pinned_tape "P3S03Ordinary.json"
+#assert_pinned_exit "ExitP.json" "ExitPOrdinary.json"
+
+end Dreggference.Evm
