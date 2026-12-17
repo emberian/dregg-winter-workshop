@@ -1,6 +1,7 @@
 import { balancesByTree } from "./pool5-balances";
 import { auctionSlot, freshAuctionSlot, SWAP_UNCERTAIN } from "./swap-review";
-import { PROGRAM, deployment, fundingBinding, routeKey, swapDescriptorNonce, type PoolKeys, type Route } from "./pool5-deployment";
+import { PROGRAM, deployment, fundingBinding, poolScope, routeKey, swapDescriptorNonce, type PoolKeys, type Route } from "./pool5-deployment";
+import { readPoolHistory, rebuildFromChain } from "./chain-recovery";
 import pins from "./flows/service-pins.json";
 import { OperationRecovery } from "./operation-recovery";
 import { normalizeContactName, SessionContacts } from "./contacts";
@@ -233,7 +234,7 @@ function renderNetwork(): void {
   setText("hero-pool-root", network.poolRoot ? shortHash(network.poolRoot) : "Not initialized");
   byId("hero-pool-root").setAttribute("title", network.poolRoot ? bytesToHex(network.poolRoot) : "");
   setText("hero-leaf-count", network.leafCount.toLocaleString());
-  setText("hero-spine-tip", network.spineTip.toLocaleString());
+  setText("hero-spine-tip", network.spineLeafCount.toLocaleString());
   renderRecentTransactions();
   renderBalances();
 }
@@ -245,10 +246,8 @@ const transactions = new Map<string, [string, string]>([
   ["flash_swap_usdc_to_wsol", ["Atomic swap", "USDC → wSOL"]],
   ["flash_swap_wsol_to_usdc", ["Atomic swap", "wSOL → USDC"]],
   ["joinsplit_direct_l1", ["Private send", "Pool5"]],
-  ["joinsplit_layerless_spine", ["Private send", "Spine"]],
   ["withdraw_direct_l1", ["Withdrawal", "Pool5 → wallet"]],
   ["init_pool5", ["Pool creation", "Pool5"]],
-  ["init_zk_spine_vault", ["Vault creation", "Spine"]],
   ["init_wsol_usdc_amm", ["Market creation", "wSOL / USDC"]],
 ]);
 
@@ -535,7 +534,6 @@ async function syncNotes(): Promise<ReadonlyMap<string, SendPlacement> | undefin
       poolDepth: next.poolDepth ?? network.poolDepth,
       leafCount: next.leafCount ?? network.leafCount,
       spineLeafCount: next.spine?.leafCount ?? network.spineLeafCount,
-      spineTip: next.spineTip ?? network.spineTip,
       cleanAssociationRoot: next.cleanAssociationRoot ?? network.cleanAssociationRoot,
       badGapRoot: next.badGapRoot ?? network.badGapRoot,
     };
@@ -1531,6 +1529,52 @@ button("check-send").addEventListener("click", async () => {
   catch (error) { toast(errorMessage(error), true); }
   finally { setBusy(check, false); }
 });
+/**
+ * Find this wallet's notes from the pool's Devnet history alone: every leaf, spent marker,
+ * deposit and published frame the program logged, the tree rebuilt in the vault and its root
+ * checked against the pool account. The relay is not asked. The result is compared with the
+ * relay's last snapshot, so a withheld note shows.
+ */
+async function rebuildWithoutRelay(): Promise<void> {
+  const control = button("chain-rebuild");
+  const session = descriptor;
+  setBusy(control, true);
+  try {
+    const { vault: activeVault, descriptor: activeDescriptor } = requireVault();
+    setText("chain-rebuild-status", "Reading the pool's Devnet history…");
+    const history = await readPoolHistory(pins.pool, read => {
+      if (descriptor === session) setText("chain-rebuild-status", `Reading the pool's Devnet history · ${read} transactions`);
+    });
+    const account = await chainPoolAccount(pins.pool);
+    const depth = account[232]!;
+    const { notes: found } = await rebuildFromChain(activeVault, history, {
+      program: base58ToBytes(PROGRAM), scope: poolScope(account.slice(8, 40)), depth,
+      ownerRoot: activeDescriptor.ownerRoot, poolAccount: account,
+    });
+    if (descriptor !== session) return;
+    const unspent = found.filter(note => !note.spent && note.amount > 0n);
+    const totals = new Map<string, bigint>();
+    for (const note of unspent) totals.set(bytesToHex(note.assetId), (totals.get(bytesToHex(note.assetId)) ?? 0n) + note.amount);
+    const label = (id: string) => Object.values(network?.assets ?? {}).find(a => a && bytesToHex(a.id) === id);
+    const balances = [...totals].map(([id, amount]) => {
+      const asset = label(id);
+      return asset ? `${formatUnits(amount, asset.decimals)} ${asset.symbol}` : `${amount} of ${id.slice(0, 8)}…`;
+    });
+    const missing = unspent.filter(note => ![...notes.values()].some(own =>
+      own.tree === "pool5_l1" && own.leafIndex === note.leafIndex && bytesToHex(own.commitment) === bytesToHex(note.commitment)));
+    setText("chain-rebuild-status", [
+      `${history.transactions} transactions · ${history.leaves.length} leaves · root checked on Devnet`,
+      `${unspent.length} unspent ${unspent.length === 1 ? "note" : "notes"}${balances.length ? `: ${balances.join(", ")}` : ""}`,
+      syncState ? (missing.length ? `${missing.length} not in the relay's snapshot` : "The relay's snapshot holds all of them") : "No relay snapshot to compare",
+    ].join(" · "));
+  } catch (error) {
+    if (descriptor === session) setText("chain-rebuild-status", errorMessage(error));
+  } finally {
+    setBusy(control, false);
+  }
+}
+
+button("chain-rebuild").addEventListener("click", () => void rebuildWithoutRelay());
 button("copy-address").addEventListener("click", async () => {
   if (!descriptor) return;
   const address = byId("receiving-address");

@@ -36,11 +36,9 @@ export async function readPool():Promise<Inspectable>{
   offerObject({id:"live/verifier",title:"SBF verifier",kind:"Program",source,
     fields:{address:String(r.dsig_verifier_program_id),"direct JoinSplit":String(r.direct_joinsplit_vk_digest),
       funding:String(r.coreceipt_funding_vk_digest)},refs:{pool:"pool"}});
-  offerObject({id:"live/spine",title:"Spine",kind:"Ledger",source,
-    fields:{height:String(r.spine_tip_height),address:String(r.spine_vault_pda)},refs:{pool:"pool"}});
   offerObject({id:"live/queue",title:"Swap pool",kind:"Market",source,
     fields:{AMM:String(r.amm_pool_pda)},refs:{pool:"pool"}});
   const item:Inspectable={...poolObject(),fields,source,state:"live",refs:{
-    verifier:"live/verifier",spine:"live/spine",market:"live/queue",...refs}};
+    verifier:"live/verifier",market:"live/queue",...refs}};
   return item;
 }
