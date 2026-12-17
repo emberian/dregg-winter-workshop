@@ -46,6 +46,26 @@ def request_wire(qauth_wire, query_wire, ksk_wire):
     return REQUEST_DOMAIN + b"".join(struct.pack("<I", len(part)) + part for part in parts)
 
 
+def request_tick(wire, channel):
+    """Parse one canonical R1 request before granting cumulative payment."""
+    require(type(wire) is bytes and wire.startswith(REQUEST_DOMAIN))
+    pos = len(REQUEST_DOMAIN)
+    parts = []
+    for _ in range(3):
+        require(pos + 4 <= len(wire))
+        size, = struct.unpack_from("<I", wire, pos)
+        pos += 4
+        require(0 < size <= 1 << 20 and pos + size <= len(wire))
+        parts.append(wire[pos:pos + size])
+        pos += size
+    require(pos == len(wire) and len(parts[0]) == 291)
+    qauth = parts[0]
+    require(qauth[:32] == channel)
+    seq, = struct.unpack_from("<Q", qauth, 32)
+    require(seq in (24, 48, 72, 96))
+    return seq // 24
+
+
 def hex_fixed(value, size):
     require(type(value) is str and len(value) == size * 2)
     try:
@@ -82,6 +102,7 @@ def signed(account, *, channel, payer, worker, worker_ed448, mldsa44_pin,
            model_sha256, session, scope,
            request, prefix_sha256, voucher, tick, price, max_ticks, lease_expiry, deadline,
            descriptor_sha256=None):
+    require(tick == request_tick(request, bytes.fromhex(hex32(channel))))
     body = dict(domain=DOMAIN, channel=hex32(channel), payer=payer.lower(),
                 worker=worker.lower(), worker_ed448=hex_fixed(worker_ed448, 57),
                 mldsa44_pin=hex32(mldsa44_pin), model_sha256=hex32(model_sha256),
@@ -124,6 +145,7 @@ def check_authority(mandate, *, channel, lease, owner, bank, request, prefix_sha
     require(not lease.closed and not lease.refunded and lease.paid == 0)
     require(body["deadline"] <= lease.expiry and now < body["deadline"])
     require(body["request_sha256"] == digest(request) and body["prefix_sha256"] == prefix_sha256)
+    require(body["tick"] == request_tick(request, channel))
     require(body["voucher_sha256"] == digest(voucher))
     require(lease.payer[12:] == bytes.fromhex(body["payer"][2:]))
     lease.verify(voucher, body["tick"], owner)
