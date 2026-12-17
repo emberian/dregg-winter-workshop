@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Linux private validator. No CLI profile, existing ledger or public RPC.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export DSIG_THREADS=2 RAYON_NUM_THREADS=1 SOLANA_RAYON_THREADS=2 TOKIO_WORKER_THREADS=2
+: "${POOL5_AGAVE_TEST:?absolute path to the pool5_agave integration test}"
+: "${DREGG_PROGRAM_SO:?absolute path to dreggference_program.so}"
+: "${DSIG_SOLANA_SBF_SO:?absolute path to dsig_solana_sbf.so}"
+: "${DREGG_PAIR_CAPTURE:?absolute path to a synthetic Chrome paired capture}"
+umask 077
+w=$(mktemp -d)
+pid=
+cleanup() {
+  if [[ -n $pid ]]; then kill "$pid" 2>/dev/null || :; wait "$pid" || :; fi
+  rm -rf -- "$w"
+}
+trap cleanup EXIT
+gcc -shared -fPIC consensus/agave/loopback.c -ldl -o "$w/loopback.so"
+cd "$w"
+export DREGG_PAIR_CAPTURE
+DREGG_AGAVE_SETUP=1 "$POOL5_AGAVE_TEST" --ignored --exact agave_payment --nocapture
+p=$(cat payer)
+solana-test-validator --version
+LD_PRELOAD="$w/loopback.so" solana-test-validator --bind-address 127.0.0.1 \
+  --ticks-per-slot 16 --ledger "$w/bank" --rpc-port 18844 --faucet-port 18846 --gossip-port 21446 \
+  --dynamic-port-range 21300-21399 --url http://127.0.0.1:18844 --quiet --mint "$p" \
+  --upgradeable-program 4wrNLFWSEBbQPbPRT6rJYJnd7aULW8V62YgtTBh9UW4a "$DREGG_PROGRAM_SO" "$p" \
+  --bpf-program BjY7RhDXchJM1QKXgnzjV3WWU14EgBDBf9j9ubmTZ1PS "$DSIG_SOLANA_SBF_SO" \
+  --account - "$w/mint.json" --account - "$w/source.json" --account - "$w/vk.json" >validator.log 2>&1 &
+pid=$!
+for ((i=0;i<180;i++)); do
+  if ! kill -0 "$pid" 2>/dev/null; then
+    tail -12 validator.log; tail -12 bank/validator*.log 2>/dev/null || :; exit 1
+  fi
+  if curl --noproxy '*' -sf --max-time 2 -H "Content-Type: application/json" -d '{"jsonrpc":"2.0","id":1,"method":"getSlot","params":[{"commitment":"confirmed"}]}' http://127.0.0.1:18844 |jq -e ".result > 3" >/dev/null; then
+    "$POOL5_AGAVE_TEST" --ignored --exact agave_payment --nocapture || { tail -n32 bank/validator*.log |cut -c1-255; exit 1; }
+    exit 0
+  fi
+  sleep 0.2
+done
+echo "Validator startup timeout" >&2
+exit 1
