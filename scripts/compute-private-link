@@ -329,6 +329,8 @@ def bridge():
 
 if __name__ == "__main__":
     os.umask(0o077)
+    if sys.argv[1:] == ["--check-adapter"]:
+        sys.exit(0)
     if sys.argv[1:2] == ["serve"] and len(sys.argv) == 5:
         serve(*map(Path, sys.argv[2:]))
     else:

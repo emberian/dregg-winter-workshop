@@ -87,7 +87,15 @@ pub(super) fn collect(
     leaf: Word,
     expected: u32,
     call: impl Fn(Request<'_>) -> Result<Vec<u8>>,
-) -> Result<Word> {
+) -> Result<Option<Word>> {
+    // An operator running from volatile memory must seal the exact intent
+    // outside that memory before a request with an irreversible effect.
+    let (prepare, submit) = match std::env::var("DREGG_PAYOUT_PHASE").as_deref() {
+        Err(std::env::VarError::NotPresent) => (false, false),
+        Ok("prepare") => (true, false),
+        Ok("submit") => (false, true),
+        _ => return Err("expected payout phase prepare or submit".into()),
+    };
     let intent = Intent {
         job,
         paid,
@@ -125,7 +133,7 @@ pub(super) fn collect(
                 paid.check_funding(funding)?;
                 let due = paid.check_host(index, nf, reservation)?;
                 intent.check(nf, reservation, due, receipt.base, receipt.effect, false)?;
-                return Ok(receipt.terminal);
+                return Ok(Some(receipt.terminal));
             }
             _ => return Err("unexpected compact payout reply".into()),
         };
@@ -185,7 +193,10 @@ pub(super) fn collect(
             due,
             &opened.envelopes,
         );
-        intent.check(nf, reservation, due, head, id, true)?;
+        intent.check(nf, reservation, due, head, id, !submit)?;
+        if prepare {
+            return Ok(None);
+        }
         if std::env::var_os("DREGG_CUT_PAYOUT_INTENT").is_some() {
             std::process::exit(76)
         }
@@ -199,7 +210,7 @@ pub(super) fn collect(
         })?;
         match decode(&result)? {
             Reply::Moved => continue,
-            Reply::CompactAccepted(r) if r.base == head && r.effect == id => return Ok(r.terminal),
+            Reply::CompactAccepted(r) if r.base == head && r.effect == id => return Ok(Some(r.terminal)),
             _ => return Err("wrong compact payout confirmation".into()),
         }
     }
