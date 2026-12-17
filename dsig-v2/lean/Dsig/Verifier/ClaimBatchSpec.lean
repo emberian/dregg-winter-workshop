@@ -280,21 +280,12 @@ theorem terms_length (L : Shape) (hL : L.WF) (z : List R) (hz : z.length = L.bit
 claims is false of the logical table `L.logical W`, the challenge pairs `(γ, ρ)` on which the
 verifier accepts (checking the last round against `L.batchWeight γ zs ρ · e`) and the reduced
 claim `W~(ρ) = e` is nevertheless true are at most `((K - 1) |S| + |S| · 2 nc) · |S|^nc / |S|`.
-`ClaimBatch.claim_batch_sound` at the claims' linear claims; its sum-check hypotheses (`Tsum`,
-`G` and their ties `hinit`, `hfinal`) are the honest round polynomials of the batched sum on `W`,
-as there. `hL` and `hz` are what `Dsig.Verifier.ClaimBatchCSound` derives from the words the
-compiled code reads. -/
+`ClaimBatch.claim_batch_sound` at the claims' linear claims. Hypotheses: `hL` and `hz`, what
+`Dsig.Verifier.ClaimBatchCSound` derives from the words the compiled code reads; `hS`; `hfalse`.
+The prover strategy `P` and its reduced values `e` are arbitrary. -/
 theorem shape_claim_batch_sound [DecidableEq R] (L : Shape) (hL : L.WF) (S : List R) (hS : S.Nodup)
     (W : List Bool → R) (claims : List (Claim R)) (hz : ∀ c ∈ claims, c.1.length = L.bitVars)
     (hfalse : ∃ c ∈ claims, ¬ c.Holds (L.logical W))
-    (Tsum : R → List R → R) (G : R → List R → UniPoly R)
-    (hinit : ∀ γ, Tsum γ [] = batchSum L.committedVars W γ (claims.map L.linClaim))
-    (hG : ∀ γ pref x, pref.length < L.committedVars → (G γ pref).eval x = Tsum γ (pref ++ [x]))
-    (hdeg : ∀ γ pref, pref.length < L.committedVars → (G γ pref).coeffs.length ≤ 3)
-    (hsum : ∀ γ pref, pref.length < L.committedVars →
-      Tsum γ pref = add (Tsum γ (pref ++ [zero])) (Tsum γ (pref ++ [one])))
-    (hfinal : ∀ γ ρ, ρ.length = L.committedVars →
-      Tsum γ ρ = mul (mle ρ (ClaimBatch.batchWeight γ (claims.map L.linClaim))) (mle ρ W))
     (P : R → List R → UniPoly R) (e : R → List R → R) :
     ((coinPairs S (tuples S L.committedVars)).filter
         (fun p => batchAccepts (claims.map L.linClaim) P e p.1 p.2 && decide (mle p.2 W = e p.1 p.2))).length
@@ -308,7 +299,7 @@ theorem shape_claim_batch_sound [DecidableEq R] (L : Shape) (hL : L.WF) (S : Lis
     (by
       obtain ⟨c, hc, hbad⟩ := hfalse
       exact ⟨L.linClaim c, List.mem_map_of_mem hc, fun h => hbad ((holds_iff L hL W c (hz c hc)).2 h)⟩)
-    Tsum G hinit hG hdeg hsum hfinal P e
+    P e
   rwa [List.length_map] at h
 
 end Lawful

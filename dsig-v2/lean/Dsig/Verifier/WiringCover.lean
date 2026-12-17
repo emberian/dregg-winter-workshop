@@ -33,7 +33,7 @@ namespace Dsig.Verifier.WiringCover
 
 open Dsig.Piop Dsig.Piop.Twist CommRingOps LawfulCommRing
 open Dsig.Spine.Wiring (Constraint constraintWeight wiringWeight wiringTarget defects blockSum
-  wiring_blocks_sound)
+  blockTab wiring_blocks_sound)
 open Dsig.Verifier.WiringSpec
 
 set_option autoImplicit false
@@ -526,9 +526,10 @@ Hypotheses: `h2` (characteristic two), `hS` (the challenge set has no repeats), 
 receiver's checks; `hbits`: the layout is the wiring's), `hr` (the protocol draws `μ`
 challenges), `hnonzero` (the weighted defects do not vanish at the drawn `r`: if the lists fail on
 the table, `wiring_zero_test` and `sum_eq_target_count` bound the draws where it does), and
-`htotal` (the shares `s` pass the verifier's total check). The prover's round polynomials `Tsum`,
-`G`, `P` are quantified, not assumed. Conclusion: some share is false, and its block's sum-check
-accepts on at most `2 v_i · |S|^(v_i - 1)` challenge tuples.
+`htotal` (the shares `s` pass the verifier's total check). The prover strategy `P` is quantified.
+Conclusion: some share is false, and its block's sum-check ends at the block's
+`W~_i(ρ) m~_i(ρ)` (`blockTab`: the weight and the table read from the block's offset) on at most
+`2 v_i · |S|^(v_i - 1)` challenge tuples.
 
 What this leaves to others: the table values the block sum-checks end at (the opening of the
 returned block claims `m~(ρ_B ‖ sel_B)`), and the challenges being the transcript's
@@ -540,18 +541,13 @@ theorem slab_wiring_blocks_sound (h2 : Char2 F) (S : List F) (hS : S.Nodup) (W :
     ∃ i, i < (W.blocks L).length ∧
       s i ≠ blockSum m W.constraints r (fun j => ((W.blocks L).getD j (0, 0)).1)
         (fun j => ((W.blocks L).getD j (0, 0)).2) i ∧
-      ∀ (Tsum : List F → F) (G : List F → UniPoly F),
-        Tsum [] = blockSum m W.constraints r (fun j => ((W.blocks L).getD j (0, 0)).1)
-          (fun j => ((W.blocks L).getD j (0, 0)).2) i →
-        (∀ pref x, pref.length < ((W.blocks L).getD i (0, 0)).2 →
-          (G pref).eval x = Tsum (pref ++ [x])) →
-        (∀ pref, pref.length < ((W.blocks L).getD i (0, 0)).2 → (G pref).coeffs.length ≤ 3) →
-        (∀ pref, pref.length < ((W.blocks L).getD i (0, 0)).2 →
-          Tsum pref = add (Tsum (pref ++ [zero])) (Tsum (pref ++ [one]))) →
-        ∀ P : List F → UniPoly F,
-          ((tuples S ((W.blocks L).getD i (0, 0)).2).filter
-              (fun ρ => decide (scRun P (fun _ => 2) [] (s i) ρ = some (Tsum ρ)))).length * S.length
-            ≤ (2 * ((W.blocks L).getD i (0, 0)).2) * S.length ^ ((W.blocks L).getD i (0, 0)).2 := by
+      ∀ P : List F → UniPoly F,
+        ((tuples S ((W.blocks L).getD i (0, 0)).2).filter
+            (fun ρ => decide (scRun P (fun _ => 2) [] (s i) ρ
+              = some (mul (mle (blockTab (wiringWeight W.constraints r)
+                    (fun j => ((W.blocks L).getD j (0, 0)).1) i) ρ)
+                  (mle (blockTab m (fun j => ((W.blocks L).getD j (0, 0)).1) i) ρ))))).length * S.length
+          ≤ (2 * ((W.blocks L).getD i (0, 0)).2) * S.length ^ ((W.blocks L).getD i (0, 0)).2 := by
   have hget : ∀ i (hi : i < (W.blocks L).length), (W.blocks L).getD i (0, 0) = (W.blocks L)[i] := by
     intro i hi
     rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hi]

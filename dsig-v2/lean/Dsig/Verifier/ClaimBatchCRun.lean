@@ -25,9 +25,8 @@ Hypotheses and who discharges them: `Char2 F` holds of `GF(2^320)`; `wordsOk` an
 the receiver's own first check (a statement that fails them fails the evaluation); `hvs`
 (one value per claim) and `hpts` (the point starts with the claims' `K n` coordinates) are how
 `claim_batch_lean::receive` lays out its input; `hρ`/`hch` say which challenges the run draws.
-The sum-check hypotheses of `receive_sound` (`Tsum`, `G`, `hinit`, `hG`, `hdeg`, `hsum`,
-`hfinal`) are `shape_claim_batch_sound`'s: the honest round polynomials of the batched sum on the
-committed table, facts about the table and not about the receiver. That the Rust operations
+`receive_sound` assumes only `Char2`, the receiver's own checks, the input layout, `S.Nodup` and
+the false claim. That the Rust operations
 compute what the model's do is the contract of `claim_batch_lean.rs` (`ClaimBatchCDyn`'s module
 documentation).
 -/
@@ -388,21 +387,13 @@ compiled receiver, run against the prover strategy `env.P` with the challenges `
 accepts and the reduced claim `W~(ρ) = e` is nevertheless true are at most
 `((K - 1) |S| + |S| · 2 nc) · |S|^nc / |S|`. Hypotheses: `Char2 F` (true of `GF(2^320)`);
 `hok`, `hK`, the receiver's own first check; `hvs`, `hpts`, the input layout of
-`claim_batch_lean::receive`; `hS`, the challenges' set; `hfalse`, the claim that is false; and
-`Tsum`, `G`, `hinit`, `hG`, `hdeg`, `hsum`, `hfinal`, the honest round polynomials of the batched
-sum on `W` (`shape_claim_batch_sound`'s, facts about the table). -/
+`claim_batch_lean::receive`; `hS`, the challenges' set has no repeats; `hfalse`, the claim that is
+false. Nothing else: the prover strategy `env.P` is arbitrary, and the honest round polynomials
+the count goes through are defined and proved in `Dsig.Spine.HonestRounds`. -/
 theorem receive_sound (h2 : Char2 F) (env : Env F) (hok : wordsOk (Model env) = true) (K : UInt64)
     (hK : countOk K = true) (vs : List F) (hvs : vs.length = K.toNat)
     (hpts : env.pts.length = K.toNat * (env.w 1).toNat) (S : List F) (hS : S.Nodup) (W : List Bool → F)
-    (hfalse : ∃ c ∈ claimsOf env K vs, ¬ c.Holds ((decode env.w).logical W))
-    (Tsum : F → List F → F) (G : F → List F → UniPoly F)
-    (hinit : ∀ γ, Tsum γ [] = batchSum (env.w 2).toNat W γ ((claimsOf env K vs).map (decode env.w).linClaim))
-    (hG : ∀ γ pref x, pref.length < (env.w 2).toNat → (G γ pref).eval x = Tsum γ (pref ++ [x]))
-    (hdeg : ∀ γ pref, pref.length < (env.w 2).toNat → (G γ pref).coeffs.length ≤ 3)
-    (hsum : ∀ γ pref, pref.length < (env.w 2).toNat →
-      Tsum γ pref = add (Tsum γ (pref ++ [zero])) (Tsum γ (pref ++ [one])))
-    (hfinal : ∀ γ ρ, ρ.length = (env.w 2).toNat →
-      Tsum γ ρ = mul (mle ρ (ClaimBatch.batchWeight γ ((claimsOf env K vs).map (decode env.w).linClaim))) (mle ρ W)) :
+    (hfalse : ∃ c ∈ claimsOf env K vs, ¬ c.Holds ((decode env.w).logical W)) :
     ((coinPairs S (tuples S (env.w 2).toNat)).filter (fun p =>
         (receive (H := Model (envAt env p.1 p.2)) (T := St F) ⟨vs, 0, true⟩ K false).ok
           && decide (mle p.2 W = eOf env p.1 p.2))).length * S.length
@@ -431,7 +422,7 @@ theorem receive_sound (h2 : Char2 F) (env : Env F) (hok : wordsOk (Model env) = 
     (fun c hc => by
       simp only [claimsOf] at hc
       exact claimPoints_length (env := env.wenv) K.toNat c.1 (List.of_mem_zip hc).1)
-    hfalse Tsum G hinit hG hdeg hsum hfinal (stratOf env vs) (eOf env)
+    hfalse (stratOf env vs) (eOf env)
   rw [hlen] at h
   exact h
 

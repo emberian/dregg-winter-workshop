@@ -151,14 +151,6 @@ theorem fold_public_matrix_claims_sound_domain (S : List R) (hS : S.Nodup) (n : 
     (M : List Bool → R) (claims : List (PublicMatrixClaim R))
     (hlen : ∀ c ∈ claims, c.1.length = n)
     (hfalse : ∃ c ∈ claims, ¬ c.Holds M)
-    (Tsum : R → List R → R) (G : R → List R → UniPoly R)
-    (hinit : ∀ α, Tsum α [] = foldSum n M α claims)
-    (hG : ∀ α pref x, pref.length < n → (G α pref).eval x = Tsum α (pref ++ [x]))
-    (hdeg : ∀ α pref, pref.length < n → (G α pref).coeffs.length ≤ 3)
-    (hsum : ∀ α pref, pref.length < n →
-      Tsum α pref = add (Tsum α (pref ++ [zero])) (Tsum α (pref ++ [one])))
-    (hfinal : ∀ α rStar, rStar.length = n →
-      Tsum α rStar = mul (mle rStar (foldWeight α claims)) (mle rStar M))
     (P : R → List R → UniPoly R) (vStar : R → List R → R) :
     ((coinPairs S (tuples S n)).filter
         (fun p => foldAccepts claims P vStar p.1 p.2 && decide (mle p.2 M = vStar p.1 p.2))).length
@@ -171,8 +163,7 @@ theorem fold_public_matrix_claims_sound_domain (S : List R) (hS : S.Nodup) (n : 
   have hfalse' : ∃ lc ∈ claims.map ofClaim, ¬ lc.Holds M := by
     rcases hfalse with ⟨c, hc, hbad⟩
     exact ⟨ofClaim c, List.mem_map.mpr ⟨c, hc, rfl⟩, fun h => hbad ((ofClaim_holds M c).mp h)⟩
-  have hcb := claim_batch_sound S hS n M (claims.map ofClaim) hlen' hfalse' Tsum G hinit hG hdeg
-    hsum hfinal P vStar
+  have hcb := claim_batch_sound S hS n M (claims.map ofClaim) hlen' hfalse' P vStar
   have hfilt : (coinPairs S (tuples S n)).filter
         (fun p => foldAccepts claims P vStar p.1 p.2 && decide (mle p.2 M = vStar p.1 p.2))
       = (coinPairs S (tuples S n)).filter
@@ -197,20 +188,11 @@ theorem fold_public_matrix_claims_sound_count (S : List R) (hS : S.Nodup) (hpos 
     (n : Nat) (M : List Bool → R) (claims : List (PublicMatrixClaim R))
     (hlen : ∀ c ∈ claims, c.1.length = n)
     (hfalse : ∃ c ∈ claims, ¬ c.Holds M)
-    (Tsum : R → List R → R) (G : R → List R → UniPoly R)
-    (hinit : ∀ α, Tsum α [] = foldSum n M α claims)
-    (hG : ∀ α pref x, pref.length < n → (G α pref).eval x = Tsum α (pref ++ [x]))
-    (hdeg : ∀ α pref, pref.length < n → (G α pref).coeffs.length ≤ 3)
-    (hsum : ∀ α pref, pref.length < n →
-      Tsum α pref = add (Tsum α (pref ++ [zero])) (Tsum α (pref ++ [one])))
-    (hfinal : ∀ α rStar, rStar.length = n →
-      Tsum α rStar = mul (mle rStar (foldWeight α claims)) (mle rStar M))
     (P : R → List R → UniPoly R) (vStar : R → List R → R) :
     ((coinPairs S (tuples S n)).filter
         (fun p => foldAccepts claims P vStar p.1 p.2 && decide (mle p.2 M = vStar p.1 p.2))).length
       ≤ (claims.length - 1 + 2 * n) * S.length ^ n := by
-  have h := fold_public_matrix_claims_sound_domain S hS n M claims hlen hfalse Tsum G hinit hG
-    hdeg hsum hfinal P vStar
+  have h := fold_public_matrix_claims_sound_domain S hS n M claims hlen hfalse P vStar
   rw [Nat.pow_succ, ← Nat.mul_assoc] at h
   exact Nat.le_of_mul_le_mul_right h hpos
 
@@ -227,15 +209,6 @@ theorem fold_public_matrix_claims_sound (n : Nat) (M : List Bool → BinExt320)
     (claims : List (PublicMatrixClaim BinExt320))
     (hlen : ∀ c ∈ claims, c.1.length = n)
     (hfalse : ∃ c ∈ claims, ¬ c.Holds M)
-    (Tsum : BinExt320 → List BinExt320 → BinExt320)
-    (G : BinExt320 → List BinExt320 → UniPoly BinExt320)
-    (hinit : ∀ α, Tsum α [] = foldSum n M α claims)
-    (hG : ∀ α pref x, pref.length < n → (G α pref).eval x = Tsum α (pref ++ [x]))
-    (hdeg : ∀ α pref, pref.length < n → (G α pref).coeffs.length ≤ 3)
-    (hsum : ∀ α pref, pref.length < n →
-      Tsum α pref = add (Tsum α (pref ++ [zero])) (Tsum α (pref ++ [one])))
-    (hfinal : ∀ α rStar, rStar.length = n →
-      Tsum α rStar = mul (mle rStar (foldWeight α claims)) (mle rStar M))
     (P : BinExt320 → List BinExt320 → UniPoly BinExt320)
     (vStar : BinExt320 → List BinExt320 → BinExt320) :
     ((coinPairs BinExt320.elems (tuples BinExt320.elems n)).filter
@@ -243,7 +216,7 @@ theorem fold_public_matrix_claims_sound (n : Nat) (M : List Bool → BinExt320)
         * 2 ^ 320
       ≤ (claims.length - 1 + 2 * n) * (2 ^ 320) ^ (n + 1) := by
   have h := fold_public_matrix_claims_sound_domain BinExt320.elems BinExt320.nodup_elems n M claims
-    hlen hfalse Tsum G hinit hG hdeg hsum hfinal P vStar
+    hlen hfalse P vStar
   rwa [BinExt320.length_elems] at h
 
 /-! ## Exact `k = 1` 0-round alignment with `crates/dsig-slab/src/carried_public.rs` -/
@@ -292,15 +265,6 @@ theorem fold_public_matrix_claims_exact_sound (n : Nat) (M : List Bool → BinEx
     (claims : List (PublicMatrixClaim BinExt320)) (roundsEmpty : Bool)
     (hlen : ∀ c ∈ claims, c.1.length = n)
     (hfalse : ∃ c ∈ claims, ¬ c.Holds M)
-    (Tsum : BinExt320 → List BinExt320 → BinExt320)
-    (G : BinExt320 → List BinExt320 → UniPoly BinExt320)
-    (hinit : ∀ α, Tsum α [] = foldSum n M α claims)
-    (hG : ∀ α pref x, pref.length < n → (G α pref).eval x = Tsum α (pref ++ [x]))
-    (hdeg : ∀ α pref, pref.length < n → (G α pref).coeffs.length ≤ 3)
-    (hsum : ∀ α pref, pref.length < n →
-      Tsum α pref = add (Tsum α (pref ++ [zero])) (Tsum α (pref ++ [one])))
-    (hfinal : ∀ α rStar, rStar.length = n →
-      Tsum α rStar = mul (mle rStar (foldWeight α claims)) (mle rStar M))
     (P : BinExt320 → List BinExt320 → UniPoly BinExt320)
     (vStar : BinExt320 → List BinExt320 → BinExt320) :
     ((coinPairs BinExt320.elems (tuples BinExt320.elems n)).filter
@@ -339,8 +303,7 @@ theorem fold_public_matrix_claims_exact_sound (n : Nat) (M : List Bool → BinEx
       rw [hf, List.length_nil, Nat.zero_mul]
       exact Nat.zero_le _
     | false =>
-      have hsub := fold_public_matrix_claims_sound n M (c0 :: c1 :: cs) hlen hfalse Tsum G hinit hG
-        hdeg hsum hfinal P vStar
+      have hsub := fold_public_matrix_claims_sound n M (c0 :: c1 :: cs) hlen hfalse P vStar
       have heq :
           (fun p : BinExt320 × List BinExt320 =>
             foldAcceptsExact (c0 :: c1 :: cs) false P vStar p.1 p.2 &&

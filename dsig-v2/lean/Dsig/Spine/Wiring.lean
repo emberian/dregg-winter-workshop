@@ -1,5 +1,6 @@
 import Dsig.Piop.TwistZeroCheck
 import Dsig.Piop.TwistSumcheck
+import Dsig.Spine.HonestRounds
 
 /-! # `Dsig.Spine.Wiring` — the random weighting, rearrangement, and sumcheck soundness of wiring
 
@@ -13,8 +14,8 @@ the defect `d_i = m(p) - m(q)` or `m(p) - c`, and the verifier tests the single 
 * `wiring_rearrangement`: `Σ_i eq(r, i) d_i = Σ_{x < 2^k} W_r(x) m(x) - target(r)`, the exact
   rearrangement `crates/dsig-spine/src/wiring.rs` computes `W_r` and `target` from.
 * `wiring_sumcheck_sound`: at any `r` where `mle (defects m cs) r ≠ 0`, the degree-2 sumcheck
-  claiming `Σ_{x < 2^k} W_r(x) m(x) = target(r)` accepts on at most `2 k · |S|^(k - 1)` sumcheck
-  challenge tuples `ρ ∈ S^k`.
+  claiming `Σ_{x < 2^k} W_r(x) m(x) = target(r)` ends at `W_r~(ρ) m~(ρ)` on at most
+  `2 k · |S|^(k - 1)` sumcheck challenge tuples `ρ ∈ S^k`.
 * falsifiers: unweighted defect cancellation, weighted rejection, and a copy-forgery refutation showing
   `Σ_x W_r(x) m(x) ≠ target(r)` on a forged copied bit. -/
 
@@ -255,27 +256,20 @@ theorem wiring_zero_test (S : List R) (hS : S.Nodup) (m : Nat → R) (cs : List 
 
 /-- **Sum-check soundness for wiring.** At any `r` where `mle (defects m cs) r ≠ 0`, by
 `wiring_rearrangement` the claimed inner product `target(r)` disagrees with the true sum
-`Σ_{x < 2^k} W_r(x) m(x)`, so any prover strategy `P` passes the `k`-round degree-2 sumcheck on at
-most `2 k · |S|^(k - 1)` challenge tuples `ρ ∈ S^k`. -/
+`Σ_{x < 2^k} W_r(x) m(x)`, so a `k`-round degree-2 sumcheck run against any prover strategy `P`
+ends at `W_r~(ρ) m~(ρ)` on at most `2 k · |S|^(k - 1)` challenge tuples `ρ ∈ S^k`
+(`Dsig.Spine.HonestRounds.honest_sumcheck_sound`). Hypotheses: `hS`, `hlen` and `hb` (the list
+fits `r` and the table) and `hnonzero`. -/
 theorem wiring_sumcheck_sound (S : List R) (hS : S.Nodup) (m : Nat → R) (cs : List (Constraint R))
     (r : List R) (k : Nat) (hlen : cs.length ≤ 2 ^ r.length)
     (hb : ∀ c ∈ cs, c.InBounds (2 ^ k)) (hnonzero : mle (defects m cs) r ≠ zero)
-    (Tsum : List R → R) (G : List R → UniPoly R)
-    (hinit : Tsum [] = sumTo (fun x => mul (wiringWeight cs r x) (m x)) (2 ^ k))
-    (hG : ∀ pref x, pref.length < k → (G pref).eval x = Tsum (pref ++ [x]))
-    (hdeg : ∀ pref, pref.length < k → (G pref).coeffs.length ≤ 3)
-    (hsum : ∀ pref, pref.length < k → Tsum pref = add (Tsum (pref ++ [zero])) (Tsum (pref ++ [one])))
     (P : List R → UniPoly R) :
     ((tuples S k).filter
-        (fun ρ => decide (scRun P (fun _ => 2) [] (wiringTarget cs r) ρ = some (Tsum ρ)))).length * S.length
+        (fun ρ => decide (scRun P (fun _ => 2) [] (wiringTarget cs r) ρ
+          = some (mul (mle (wiringWeight cs r) ρ) (mle m ρ))))).length * S.length
       ≤ (2 * k) * S.length ^ k := by
-  have hfalse : wiringTarget cs r ≠ Tsum [] := by
-    intro heq
-    apply hnonzero
-    rw [wiring_rearrangement m cs r (2 ^ k) hlen hb, ← hinit, ← heq, sub_self]
-  have h := sumcheck_sound S hS k (fun _ => 2) Tsum G hG hdeg hsum P (wiringTarget cs r) hfalse
-  rw [degSum_const _ 2 k 0 (fun _ _ => rfl), Nat.mul_comm k 2] at h
-  exact h
+  refine HonestRounds.honest_sumcheck_sound S hS k _ _ P _ (fun heq => hnonzero ?_)
+  rw [wiring_rearrangement m cs r (2 ^ k) hlen hb, ← heq, sub_self]
 
 end Domain
 

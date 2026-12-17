@@ -35,15 +35,17 @@ claim `(ρ, e)` goes to `BinPcs`.
   before drawing `η`; and a claim's coefficients are part of it (dropping them changes its true
   value).
 
-As in `sumcheck_sound` and `Dsig.Spine.WiringBlocks`, the true partial sums `Tsum` and their
-round polynomials `G` are hypotheses; their endpoints are tied to the table here: `hinit` to
-`batchSum` (so to the true values) and `hfinal` to `K~_η(ρ) · m~(ρ)`.
+The sum-check is the one of `Dsig.Spine.HonestRounds` (`honest_sumcheck_sound`) on the tables
+`y ↦ K_η(lsbBits y)` and `y ↦ m(lsbBits y)`, whose extensions at `ρ` are `K~_η(ρ)` and `m~(ρ)`
+(`mle_eq_twist`): the honest round polynomials are defined there, not assumed.
 -/
 import Dsig.Spine.Batch
+import Dsig.Spine.HonestRounds
 
 namespace Dsig.Spine.ClaimBatch
 
-open Dsig.Piop Dsig.Piop.Twist Dsig.Category Dsig.Spine Dsig.Crypto.RingSwitchSubfield
+open Dsig.Piop Dsig.Category Dsig.Spine Dsig.Crypto.RingSwitchSubfield
+open Dsig.Piop.Twist hiding mle
 open CommRingOps LawfulCommRing
 
 set_option autoImplicit false
@@ -146,6 +148,33 @@ theorem mle_mul_left_fn (c : R) : ∀ (ρ : List R) (f : List Bool → R),
     simp only [mle, mle_mul_left_fn c ρ (fun bs => f (false :: bs)),
       mle_mul_left_fn c ρ (fun bs => f (true :: bs))]
     field_alg
+
+theorem mle_sub_fn : ∀ (ρ : List R) (f g : List Bool → R),
+    mle ρ (fun bs => sub (f bs) (g bs)) = sub (mle ρ f) (mle ρ g)
+  | [], _, _ => rfl
+  | _ :: ρ, f, g => by
+    simp only [mle, mle_sub_fn ρ (fun bs => f (false :: bs)) (fun bs => g (false :: bs)),
+      mle_sub_fn ρ (fun bs => f (true :: bs)) (fun bs => g (true :: bs))]
+    field_alg
+
+/-- **The extension of a table on bit strings is the extension of the table read at
+little-endian indices** (`Dsig.Piop.Twist.mle`, which binds the low variable first). -/
+theorem mle_eq_twist : ∀ (ρ : List R) (t : List Bool → R),
+    mle ρ t = Twist.mle (fun y => t (lsbBits ρ.length y)) ρ
+  | [], _ => rfl
+  | r :: ρ, t => by
+    have ih := mle_eq_twist ρ
+      (fun bs => add (t (false :: bs)) (mul r (sub (t (true :: bs)) (t (false :: bs)))))
+    have hfold : foldLow (fun y => t (lsbBits (ρ.length + 1) y)) r
+        = fun y => add (t (false :: lsbBits ρ.length y))
+            (mul r (sub (t (true :: lsbBits ρ.length y)) (t (false :: lsbBits ρ.length y)))) := by
+      funext y
+      simp only [foldLow, lsbBits_even, lsbBits_odd]
+    show _ = Twist.mle (foldLow (fun y => t (lsbBits (ρ.length + 1) y)) r) ρ
+    rw [hfold, ← ih, mle_add_fn ρ (fun bs => t (false :: bs)),
+      mle_mul_left_fn r ρ (fun bs => sub (t (true :: bs)) (t (false :: bs))),
+      mle_sub_fn ρ (fun bs => t (true :: bs)) (fun bs => t (false :: bs))]
+    rfl
 
 /-- The extension of a product weight at `ρ` is the product formula. -/
 theorem mle_weightCube : ∀ (w : Weight R) (ρ : List R), w.length = ρ.length → mle ρ (weightCube w) = weightPt w ρ
@@ -285,6 +314,20 @@ theorem ofClaim_length (c : Claim R) : ∀ t ∈ (ofClaim c).1, t.2.length = c.1
   subst ht
   simp [eqPairs]
 
+theorem rsum_eq_sumTo (f : Nat → R) : ∀ k, rsum k f = sumTo f k
+  | 0 => rfl
+  | k + 1 => by
+    show add (rsum k f) (f k) = add (sumTo f k) (f k)
+    rw [rsum_eq_sumTo f k]
+
+/-- The batched sum as the sum of the two tables the sum-check runs on. -/
+theorem batchSum_eq_sumTo (n : Nat) (m : List Bool → R) (η : R) (claims : List (LinClaim R)) :
+    batchSum n m η claims
+      = sumTo (fun y => mul (batchWeight η claims (lsbBits n y)) (m (lsbBits n y))) (2 ^ n) := by
+  unfold batchSum
+  rw [rsum_eq_sumTo]
+  exact sumTo_congr _ (fun y _ => mul_comm _ _)
+
 end Lawful
 
 /-! ## Soundness -/
@@ -304,17 +347,12 @@ def batchAccepts (claims : List (LinClaim R)) (P : R → List R → UniPoly R) (
 
 /-- **Soundness of the claim batch.** If some linear claim is false, the challenge pairs
 `(η, ρ)` with `ρ ∈ S^n` on which the verifier accepts and the reduced claim `m~(ρ) = e` is
-nevertheless true are at most `((K - 1) |S| + |S| · 2n) · |S|^n / |S|`, `K` the number of claims. -/
+nevertheless true are at most `((K - 1) |S| + |S| · 2n) · |S|^n / |S|`, `K` the number of claims.
+Hypotheses: `hS` (the challenge set has no repeats), `hlen` (every weight has `n` pairs) and
+`hfalse`; the prover strategy `P` and its reduced values `e` are arbitrary. -/
 theorem claim_batch_sound (S : List R) (hS : S.Nodup) (n : Nat) (m : List Bool → R)
     (claims : List (LinClaim R)) (hlen : ∀ c ∈ claims, ∀ t ∈ c.1, t.2.length = n)
     (hfalse : ∃ c ∈ claims, ¬ c.Holds m)
-    (Tsum : R → List R → R) (G : R → List R → UniPoly R)
-    (hinit : ∀ η, Tsum η [] = batchSum n m η claims)
-    (hG : ∀ η pref x, pref.length < n → (G η pref).eval x = Tsum η (pref ++ [x]))
-    (hdeg : ∀ η pref, pref.length < n → (G η pref).coeffs.length ≤ 3)
-    (hsum : ∀ η pref, pref.length < n →
-      Tsum η pref = add (Tsum η (pref ++ [zero])) (Tsum η (pref ++ [one])))
-    (hfinal : ∀ η ρ, ρ.length = n → Tsum η ρ = mul (mle ρ (batchWeight η claims)) (mle ρ m))
     (P : R → List R → UniPoly R) (e : R → List R → R) :
     ((coinPairs S (tuples S n)).filter
         (fun p => batchAccepts claims P e p.1 p.2 && decide (mle p.2 m = e p.1 p.2))).length * S.length
@@ -330,14 +368,16 @@ theorem claim_batch_sound (S : List R) (hS : S.Nodup) (n : Nat) (m : List Bool �
     (fun η => decide (rlc η (claims.map fun c => termsVal m c.1) = rlc η (claims.map fun c => c.2)))
     (fun p => batchAccepts claims P e p.1 p.2 && decide (mle p.2 m = e p.1 p.2))
     (claims.length - 1) (n * 2) S.length h1 (fun η _ hgood => by
-      have hclaim : rlc η (claims.map fun c => c.2) ≠ Tsum η [] := by
-        rw [hinit, batchSum_eq_rlc n m η claims hlen]
+      have hclaim : rlc η (claims.map fun c => c.2)
+          ≠ sumTo (fun y => mul (batchWeight η claims (lsbBits n y)) (m (lsbBits n y))) (2 ^ n) := by
+        rw [← batchSum_eq_sumTo, batchSum_eq_rlc n m η claims hlen]
         intro h
         rw [h] at hgood
         exact absurd hgood (by simp)
-      have hsc := sumcheck_sound S hS n (fun _ => 2) (Tsum η) (G η) (hG η) (hdeg η) (hsum η) (P η)
+      have hsc := HonestRounds.honest_sumcheck_sound S hS n
+        (fun y => batchWeight η claims (lsbBits n y)) (fun y => m (lsbBits n y)) (P η)
         (rlc η (claims.map fun c => c.2)) hclaim
-      rw [degSum_const _ 2 n 0 (fun _ _ => rfl)] at hsc
+      rw [Nat.mul_comm 2 n] at hsc
       refine Nat.le_trans (Nat.mul_le_mul_right S.length (length_filter_mono (tuples S n) _ _
         (fun ρ hρ hacc => ?_))) (by rw [length_tuples_eq]; exact hsc)
       have hρl := mem_tuples_length S n ρ hρ
@@ -348,7 +388,7 @@ theorem claim_batch_sound (S : List R) (hS : S.Nodup) (n : Nat) (m : List Bool �
       · rename_i c hrun
         have hc := of_decide_eq_true hacc
         apply decide_eq_true
-        rw [hrun, hc, hfinal η ρ hρl, mle_batchWeight η claims ρ
+        rw [hrun, hc, ← hρl, ← mle_eq_twist, ← mle_eq_twist, mle_batchWeight η claims ρ
           (fun c hc t ht => by rw [hlen c hc t ht, hρl]), htrue]
       · exact absurd hacc (by decide))
   rw [length_tuples_eq] at h
