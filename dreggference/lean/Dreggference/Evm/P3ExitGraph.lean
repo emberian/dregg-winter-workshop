@@ -1,0 +1,321 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+import Dreggference.Evm.P3S03Graph
+
+/-!
+# The ExitP withdrawal graph
+
+ExitP proves 2^14 word gates `a & b = c` over a table of 2^14 words. It
+withdraws one vault note in full: a real input with its depth-16 path to the
+public root, and a zero-value dummy input under the same key whose note salt
+is private, with the nullifiers of both. This file is the source of those
+gates, written from the relation:
+
+* `lane p r j` is lane `j` of Keccak state `r` of port `p`. Ports `0 ..< 16`
+  hash the path nodes, `16` and `17` the two blocks of the real note, `18` the
+  key's public half (`pkPrf5`), `19` the owner root, `20` and `21` the two
+  nullifiers, and `22`, `23` the two blocks of the dummy note. Ports `18` to
+  `21` run the last twelve Keccak rounds (one-block `TurboSHAKE256`), the
+  others all twenty-four.
+* `roundGates` are the chi rows of every round, each at the gate of its
+  source lane.
+* `ordinary k` are the 724 rows at gates `ordinaryAt ..< ordinaryAt + 724`:
+  sixteen path levels of 32 rows (position bits, node framing, child
+  selection, zero capacity), then the initial states of ports 18, 19, 16, 17,
+  20 and 21, the twelve statement equalities, and the initial states of ports
+  22 and 23. Each initial-state row places the words of a hash preimage in a
+  padded rate block (`frame`).
+* `k s` is the statement's projection `s` (`projections`). The emitted graph
+  carries `marker + s` in its place, and `dreggference-p3` substitutes
+  projection `s` of the request it proves or checks.
+
+`json` writes `ExitP.json`, which `dreggference-p3` parses in `exit_plan.rs`
+and `p3_private_exit.rs`, and the ExitP linker in `ExitP.lean` reads. Its
+`ordinaryTape`, `ordinaryFields` and `extraKernel` entries (the EVM wiring
+schedule) are carried from `ExitPOrdinary.json` verbatim.
+-/
+namespace Dreggference.Evm.P3ExitGraph
+set_option autoImplicit false
+open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabKeccak Dsig.Compiler.SlabGadgets
+open PanZk.Pool.Pool5JoinSplitEvm PanZk.Pool.Pool5Spend
+open PanZk.Keccak.Keccak256Slab
+
+def wordCount := 16384
+def maskAt := 15872
+def maskWords := 260
+def ordinaryAt := 15360
+def marker : Nat := 0xeeee000000000000
+
+/-! ## Keccak states -/
+
+/-- One-block `TurboSHAKE256` ports run the last twelve rounds. -/
+def short (p : Nat) : Bool := 18 ≤ p && p < 22
+
+def roundsOf (p : Nat) : Nat := if short p then 12 else 24
+
+/-- Round constant index of round `r` of port `p`. -/
+def rcAt (p r : Nat) : BitVec 64 := rcF ((if short p then 12 else 0) + r)
+
+/-- The 32-word cell of state `r` of port `p < 22`. -/
+def state (p r : Nat) : Nat :=
+  if p < 16 then (if r < 24 then 16 * r + p else 480 + p)
+  else if r = roundsOf p then [508, 509, 506, 507, 510, 511].getD (p - 16) 0
+  else 384 + 4 * (r + (if 20 ≤ p then 12 else 0)) + (if p < 18 then p - 16 else 2 + p % 2)
+
+/-- Ports 22 and 23 use words 25 to 29 of cells the other ports occupy. -/
+def sparse (p r j : Nat) : Nat :=
+  32 * (128 * (1 + j / 5 / 2) + 4 * (if r = 24 then 31 else r) + 2 * (j / 5 % 2) + p) + 25 + j % 5
+
+def lane (p r j : Nat) : Nat := if p < 22 then 32 * state p r + j else sparse (p - 22) r j
+
+/-- `rhoPiLimb` of the state whose lane `j` is word `src j`, as a linear form. -/
+def bAt (src : Nat → Nat) (i : Nat) : SlabLin :=
+  ⟨0#64, (bLin 0 i).terms.map fun t => (src t.1, t.2)⟩
+
+/-- Chi row of lane `j` in round `r` of port `p`. -/
+def roundRow (p r j : Nat) : SlabAndRow :=
+  ⟨(bAt (lane p r) ((j + 1) % 5 + 5 * (j / 5))).not, bAt (lane p r) ((j + 2) % 5 + 5 * (j / 5)),
+    ((SlabLin.word (lane p (r + 1) j)).xor (bAt (lane p r) j)).xor
+      (SlabLin.const (if j = 0 then rcAt p r else 0#64))⟩
+
+/-- Every round, port by port, in the order of the emitted `rounds`. -/
+def roundList : List (Nat × Nat) :=
+  ([18, 19, 16, 17] ++ List.range 16 ++ [20, 21, 22, 23]).flatMap fun p =>
+    (List.range (roundsOf p)).map (p, ·)
+
+def roundGates : List (Nat × SlabAndRow) :=
+  roundList.flatMap fun x => (List.range 25).map fun j => (lane x.1 x.2 j, roundRow x.1 x.2 j)
+
+/-! ## Rate blocks -/
+
+/-- Terms of limb `j` from message words placed from byte `p`, each word the
+XOR of the table words it lists. -/
+def fieldTerms (j : Nat) : Nat → List (List Nat) → List (Nat × SlabShiftOp)
+  | _, [] => []
+  | p, m :: ms =>
+    (if j = p / 8 then m.map (·, shlOp (8 * (p % 8))) else []) ++
+      (if p % 8 ≠ 0 ∧ j = p / 8 + 1 then m.map (·, shrOp (64 - 8 * (p % 8))) else []) ++
+      fieldTerms j (p + 8) ms
+
+/-- Limb `j` of the padded blocks of `data` with `domain`, the words of each
+field XORed in at its byte offset. `data` holds zeros where fields go. -/
+def frame (data : List UInt8) (domain : UInt8) (fields : List (Nat × List (List Nat)))
+    (j : Nat) : SlabLin :=
+  ⟨limbOfBytes (padAt data domain (k256Last data.length)) j,
+    fields.flatMap fun f => fieldTerms j f.1 f.2⟩
+
+def words (at' n : Nat) : List (List Nat) := (List.range n).map fun i => [at' + i]
+
+/-- Private key, guardian root, salt and dummy salt. -/
+def keyAt := 16160
+def guardAt := 16164
+def saltAt := 16168
+def dummySaltAt := 16171
+
+/-- Lanes `0 ..< 4` of the last state of port `p`: its digest. -/
+def digest (p : Nat) : List (List Nat) := (List.range 4).map fun i => [lane p (roundsOf p) i]
+
+/-! ## Statement projections -/
+
+/-- The 160 bytes whose words the ordinary rows take from the statement: the
+withdrawn amount (low 16 bytes of `pubOut`) at byte 7, the scope at byte 31
+followed by the nullifier domain byte, then root and both nullifiers. -/
+def projBytes (pub : List (BitVec 64)) : List UInt8 :=
+  let req := pub.flatMap le8
+  List.replicate 7 0 ++ (req.drop 272).take 16 ++ List.replicate 8 0 ++ req.take 32 ++ [31] ++
+    (req.drop 32).take 96
+
+def projections (pub : List (BitVec 64)) (s : Nat) : BitVec 64 :=
+  limbOfBytes (byteAt (projBytes pub)) s
+
+/-- The part of projection `s` that does not depend on the statement. -/
+def projLit (s : Nat) : BitVec 64 := projections (List.replicate 44 0#64) s
+
+/-! ## Ordinary rows -/
+
+def zeroRow : SlabAndRow := ⟨SlabLin.zero, SlabLin.zero, SlabLin.zero⟩
+
+/-- `w x = l` as a gate with an all-ones left side. -/
+def eqRow (x : Nat) (l : SlabLin) : SlabAndRow :=
+  ⟨SlabLin.const (BitVec.allOnes 64), SlabLin.word x, l⟩
+
+/-- Word `x` is limb `l`, whose constant is projection `s` of the statement
+when `slot = some s`. The rest of the limb's constant stays on the left. -/
+def limbRow (k : Nat → BitVec 64) (x : Nat) (l : SlabLin) : Option Nat → SlabAndRow
+  | none => eqRow x l
+  | some s => ⟨SlabLin.const (BitVec.allOnes 64), ⟨l.constWord ^^^ projLit s, [(x, .id)]⟩,
+      ⟨k s, l.terms⟩⟩
+
+/-- The 25 rows fixing the first state of port `p`. -/
+def absorb (k : Nat → BitVec 64) (p : Nat) (limb : Nat → SlabLin) (slot : Nat → Option Nat) :
+    List SlabAndRow :=
+  (List.range 25).map fun j => limbRow k (lane p 0 j) (limb j) (slot j)
+
+/-- First block of a framed message, then zero capacity. -/
+def firstBlock (f : Nat → SlabLin) (j : Nat) : SlabLin := if j < 17 then f j else SlabLin.zero
+
+/-- Second block: the first block's output with the next 17 limbs XORed in. -/
+def secondBlock (p : Nat) (f : Nat → SlabLin) (j : Nat) : SlabLin :=
+  if j < 17 then ⟨(f (17 + j)).constWord, (lane p 24 j, .id) :: (f (17 + j)).terms⟩
+  else SlabLin.word (lane p 24 j)
+
+/-- Path level `l`: cells for the two position bits and the eight selection products. -/
+def cellAt (l n : Nat) : Nat := 32 * l + (if n < 6 then 25 + n else 512 + 25 + (n - 6))
+
+/-- Child word `j` of the 135-byte node message held in lanes `32 l ..< 32 l + 17`. -/
+def child (l j : Nat) : List (Nat × SlabShiftOp) :=
+  [(32 * l + j, .srl 56), (32 * l + j + 1, .sll 8)]
+
+/-- The node below level `l`: the real note for level 0. -/
+def below (l k : Nat) : Nat := if l = 0 then lane 17 24 k else lane (l - 1) 24 k
+
+def lin (ts : List (Nat × SlabShiftOp)) : SlabLin := ⟨0#64, ts⟩
+
+/-- The index word is the XOR of the 32 position-bit products. -/
+def indexWord : List Nat := (List.range 16).flatMap fun l => [cellAt l 1, cellAt l 3]
+
+def levelRows (l : Nat) : List SlabAndRow :=
+  let m0 := cellAt l 0
+  let m1 := cellAt l 2
+  [eqRow m0 (SlabLin.shift m0 (.sar 63)), ⟨SlabLin.word m0, SlabLin.const (1#64 <<< (2 * l)),
+      SlabLin.word (cellAt l 1)⟩,
+    eqRow m1 (SlabLin.shift m1 (.sar 63)), ⟨SlabLin.word m1, SlabLin.const (1#64 <<< (2 * l + 1)),
+      SlabLin.word (cellAt l 3)⟩,
+    ⟨SlabLin.word (32 * l), SlabLin.const 0x00ffffffffffffff#64,
+      SlabLin.const (limbOfBytes (byteAt drgqn5kTag) 0)⟩,
+    ⟨SlabLin.word (32 * l + 16), SlabLin.const 0xff00000000000000#64,
+      SlabLin.const 0x8100000000000000#64⟩] ++
+  (List.range 4).flatMap (fun k =>
+    let left := cellAt l (4 + 2 * k)
+    let right := cellAt l (5 + 2 * k)
+    [⟨SlabLin.word m0, lin (child l k ++ child l (k + 4)), SlabLin.word left⟩,
+     ⟨SlabLin.word m0, lin (child l (k + 8) ++ child l (k + 12)), SlabLin.word right⟩,
+     ⟨SlabLin.word m1, lin (child l k ++ [(left, .id)] ++ child l (k + 8) ++ [(right, .id)]),
+       lin (child l k ++ [(left, .id)] ++ [(below l k, .id)])⟩]) ++
+  (List.range' 17 8).map (fun j => eqRow (32 * l + j) SlabLin.zero) ++
+  List.replicate 6 zeroRow
+
+/-- `"DRGPN5K" || asset || amount || owner || appTag || salt` with every field zero. -/
+def noteData : List UInt8 := drgpn5kTag ++ List.replicate 136 0
+
+def noteFrame (owner : List (List Nat)) (salt : Nat) : Nat → SlabLin :=
+  frame noteData 1 [(55, owner), (119, words salt 3)]
+
+/-- `"DRGNF5\x01" || key || note || index || scope` with key, note and scope zero. -/
+def nullifierData (index : BitVec 64) : List UInt8 :=
+  nf5Tag ++ List.replicate 64 0 ++ le8 index ++ List.replicate 32 0
+
+def pkFrame : Nat → SlabLin := frame (pk5Tag ++ List.replicate 32 0) 31 [(14, words keyAt 4)]
+
+def ownerFrame : Nat → SlabLin :=
+  frame (own5Tag ++ List.replicate 64 0) 31 [(9, digest 18), (41, words guardAt 4)]
+
+def realNote : Nat → SlabLin := noteFrame (digest 19) saltAt
+def dummyNote : Nat → SlabLin := noteFrame (digest 19) dummySaltAt
+
+def realNullifier : Nat → SlabLin :=
+  frame (nullifierData 0#64) 31 [(7, words keyAt 4), (39, digest 17), (71, [indexWord])]
+
+def dummyNullifier : Nat → SlabLin :=
+  frame (nullifierData 0#64) 31 [(7, words keyAt 4), (39, digest 23)]
+
+/-- The amount sits in limbs 4 to 6 of the real note, the scope in limbs 9 to
+13 of each nullifier block. -/
+def noteSlot (j : Nat) : Option Nat := if 4 ≤ j ∧ j < 7 then some (j - 4) else none
+def scopeSlot (j : Nat) : Option Nat := if 9 ≤ j ∧ j < 14 then some (j - 6) else none
+
+/-- Root and both nullifiers: projections 8 to 19. -/
+def outRows (k : Nat → BitVec 64) : List SlabAndRow :=
+  ([15, 20, 21].zipIdx.flatMap fun x =>
+    (List.range 4).map fun i => eqRow (lane x.1 (roundsOf x.1) i) (SlabLin.const (k (8 + 4 * x.2 + i))))
+
+def ordinary (k : Nat → BitVec 64) : List SlabAndRow :=
+  (List.range 16).flatMap levelRows ++
+  absorb k 18 (firstBlock pkFrame) (fun _ => none) ++
+  absorb k 19 (firstBlock ownerFrame) (fun _ => none) ++
+  absorb k 16 (firstBlock realNote) noteSlot ++
+  absorb k 17 (secondBlock 16 realNote) (fun _ => none) ++
+  absorb k 20 (firstBlock realNullifier) scopeSlot ++
+  absorb k 21 (firstBlock dummyNullifier) scopeSlot ++
+  outRows k ++
+  absorb k 22 (firstBlock dummyNote) (fun _ => none) ++
+  absorb k 23 (secondBlock 22 dummyNote) (fun _ => none)
+
+/-- Each nonzero gate with its index. All other gates are `0 & 0 = 0`. -/
+def gates (k : Nat → BitVec 64) : List (Nat × SlabAndRow) :=
+  roundGates ++ (ordinary k).zipIdx.map fun r => (ordinaryAt + r.2, r.1)
+
+/-- The ExitP relation on a table for a 44-word statement. -/
+def Sat (pub : List (BitVec 64)) (table : Nat → BitVec 64) : Prop :=
+  pub.length = 44 ∧ ∀ g ∈ gates (projections pub), g.2.Sat table
+
+/-! ## The emitted file -/
+
+/-- The graph `dreggference-p3` and the linker read: projection `s` is the
+constant `marker + s`. -/
+def emitted : Nat → BitVec 64 := fun s => BitVec.ofNat 64 (marker + s)
+
+def joinMap {α : Type} (f : α → String) (xs : List α) : String := ",".intercalate (xs.map f)
+
+def sideJson (l : SlabLin) : String :=
+  "[" ++ toString l.constWord.toNat ++ ",[" ++ joinMap (fun t : Nat × SlabShiftOp =>
+    "[" ++ toString t.1 ++ "," ++ toString t.2.toPair.1.toNat ++ "," ++
+      toString t.2.toPair.2.toNat ++ "]") l.terms ++ "]]"
+
+def rowJson (r : SlabAndRow) : String :=
+  "[" ++ sideJson r.a ++ "," ++ sideJson r.b ++ "," ++ sideJson r.c ++ "]"
+
+def roundJson (x : Nat × Nat) : String :=
+  "[[" ++ joinMap (fun j => toString (lane x.1 x.2 j)) (List.range 25) ++ "],[" ++
+    joinMap (fun j => toString (lane x.1 (x.2 + 1) j)) (List.range 25) ++ "]," ++
+    toString (rcAt x.1 x.2).toNat ++ "]"
+
+/-- Everything but the EVM wiring schedule. -/
+def graphJson : String :=
+  "{\"format\":\"Pool5/S03/private-dummy/528/experiment1\",\"words\":" ++ toString wordCount ++
+    ",\"maskAt\":" ++ toString maskAt ++ ",\"maskWords\":" ++ toString maskWords ++
+    ",\"ordinaryAt\":" ++ toString ordinaryAt ++ ",\"publicMarker\":" ++ toString marker ++
+    ",\"ordinary\":[" ++ joinMap rowJson (ordinary emitted) ++
+    "],\"rho\":[" ++ joinMap (fun l => toString (rhoOff l)) (List.range 25) ++
+    "],\"rounds\":[" ++ joinMap roundJson roundList ++ "]"
+
+/-- `ExitP.json`: the graph, then the entries of `schedule`, a JSON object. -/
+def json (schedule : String) : String :=
+  graphJson ++ "," ++ String.ofList ((schedule.toList.reverse.dropWhile Char.isWhitespace).reverse.drop 1)
+
+/-- Strictly increasing after sorting: no two gates share an index. -/
+def distinct (xs : List Nat) : Bool :=
+  let a := xs.toArray.qsort (· < ·)
+  (List.range (a.size - 1)).all fun i => a[i]! < a[i + 1]!
+
+/-- Everything the fixed-width fields, the gate ranges and the Rust reader
+rely on: 528 rounds and 724 rows, distinct gates below 2^14, terms that
+read table words outside the masks, fewer than 256 terms a side, and no
+constant of the graph that the reader would take for a projection. -/
+def fits : Bool :=
+  let o := ordinary emitted
+  let literal := (ordinary fun _ => 0#64).flatMap fun r => [r.a, r.b, r.c]
+  let all := (gates emitted).flatMap fun g => [g.2.a, g.2.b, g.2.c]
+  roundList.length == 528 && o.length == 724 &&
+    distinct ((gates emitted).map (·.1)) &&
+    (gates emitted).all (fun g => g.1 < wordCount) &&
+    all.all (fun l => l.terms.length < 256 && l.terms.all fun t =>
+      t.1 < maskAt || (maskAt + maskWords ≤ t.1 && t.1 < wordCount)) &&
+    literal.all (fun l => l.constWord.toNat < marker || marker + 20 ≤ l.constWord.toNat)
+
+open Lean Elab Command in
+/-- Compare `json` of the carried schedule with the file the crate pins. -/
+elab "#assert_pinned_exit " path:str schedule:str : command => do
+  let dir := (System.FilePath.mk (← getFileName)).parent.getD "."
+  let pinned ← IO.FS.readFile (dir / path.getString)
+  let sched ← IO.FS.readFile (dir / schedule.getString)
+  let (ok, got) ← liftTermElabM <| unsafe do
+    let ok ← Meta.evalExpr Bool (mkConst ``Bool) (mkConst ``fits)
+    let got ← Meta.evalExpr String (mkConst ``String) (mkConst ``graphJson)
+    pure (ok, got)
+  unless ok do throwError "the ExitP graph does not fit its layout"
+  let got := got ++ "," ++
+    String.ofList ((sched.toList.reverse.dropWhile Char.isWhitespace).reverse.drop 1)
+  unless got == pinned do
+    throwError "the ExitP graph is {got.length} characters and differs from the pinned {pinned.length}"
+
+end Dreggference.Evm.P3ExitGraph
