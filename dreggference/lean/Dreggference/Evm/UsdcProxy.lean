@@ -648,7 +648,8 @@ def proxyTree : Tree := proxyTraced.toOption.getD .invalid
 
 /-- The callee statement: the implementation's traced tree, for a child that runs its code. -/
 def implCallee (t : Tree) : Callees := fun _ cr =>
-  if cr.context.code.data.toList == implBytes then some (t, entryEnv cr implRunEnv.obs implRunEnv.rd)
+  if cr.context.code.data.toList == implBytes then
+    some (t.run (entryEnv cr implRunEnv.obs implRunEnv.rd) (strip cr.state))
   else none
 
 def resOutput : Res → Option (Bool × Bytes)
