@@ -19,18 +19,24 @@ const archive = Object.fromEntries(
     "coreceipt-vk.bin",
     "dregg_explorer.wasm",
     "dregg_history.wasm",
+    "dregg_finality.wasm",
+    "finality/mainnet.json",
+    "finality/paid.bin",
+    "finality/run10.bin",
     "dreggfi_vault.wasm",
   ].map((key) => [key, encode("public/" + key)]),
 );
 // Use the same worker and pinned circuit when opened from a file.
 // The existing explorer Wasm in the archive is shared by both verifiers.
-const claim = await build({
-  entryPoints: ["src/flows/local-claim.worker.ts"],
-  define: { "import.meta.env.BASE_URL": '""' },
-  loader: { ".gz": "dataurl" },
-  write: false, bundle: true, minify: true, format: "iife", target: "es2022",
-});
-archive["local-claim.worker.js"] = Buffer.from(claim.outputFiles[0].contents).toString("base64");
+for (const worker of ["local-claim", "finality/check"]) {
+  const claim = await build({
+    entryPoints: ["src/flows/" + worker + ".worker.ts"],
+    define: { "import.meta.env.BASE_URL": '""' },
+    loader: { ".gz": "dataurl" },
+    write: false, bundle: true, minify: true, format: "iife", target: "es2022",
+  });
+  archive[worker + ".worker.js"] = Buffer.from(claim.outputFiles[0].contents).toString("base64");
+}
 const { outputFiles } = await build({
   define: { "import.meta.url": "document.baseURI" },
   entryPoints: ["src/flows/app.ts"],

@@ -323,3 +323,59 @@
 }
 
 .df-protocol [data-quote-output] {white-space:pre-wrap;overflow-wrap:anywhere}
+
+/* Cross-chain evidence keeps its own trust inputs beside the derived result. */
+.fn-check label { width: 100%; gap: 6px }
+.fn-check select { width: 100%; font-weight: 520 }
+.fn-check h3 { margin-top: 10px }
+.fn-actions { display: flex; flex-wrap: wrap; gap: 0 4px }
+.fn-actions[hidden] { display: none }
+.fn-check output[data-status="checking"] { color: var(--blue) }
+.fn-path {
+  counter-reset: check;
+  padding: 0;
+  margin: 15px 0;
+  list-style: none;
+}
+.fn-path li {
+  position: relative;
+  counter-increment: check;
+  padding: 1px 0 13px 34px;
+  color: var(--muted);
+}
+.fn-path li:last-child { padding-bottom: 0 }
+.fn-path li::before {
+  content: counter(check);
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border: 1px solid var(--control-border);
+  border-radius: 50%;
+  background: var(--panel);
+  color: var(--ink);
+  font: 12px var(--mono);
+  position: absolute;
+  left: 0;
+  top: 0;
+}
+.fn-path li:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  left: 11px;
+  inset-block: 24px 0;
+  border-left: 1px solid var(--control-border);
+}
+.fn-path[data-done=true] li::before {
+  content: "✓";
+  background: var(--positive);
+  border-color: var(--positive);
+  color: light-dark(white, #10221c);
+  font: 600 14px var(--sans);
+}
+.fn-path strong { color: var(--ink); font-weight: 560 }
+.fn-path span { display: block; font-size: 13px; font-variant-numeric: tabular-nums }
+.fn-trust { margin-block: 16px 8px; padding-block: 12px; border-block: 1px solid var(--rule); font-size: 13px }
+.fn-trust b { font-weight: 580 }
+.fn-trust p { margin-block: 4px 0 }
+.fn-check code { overflow-wrap: anywhere; user-select: all }
