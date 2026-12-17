@@ -224,8 +224,10 @@ pub fn issue() -> (Hash, Vec<Receipt>, Head, Hash) {
             r.path.push(layer[(usize::from(r.index) >> level) ^ 1]);
         }
         layer = layer
-            .chunks_exact(2)
-            .map(|p| node(level, p[0], p[1]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[left, right]| node(level, left, right))
             .collect();
     }
     let old = bag(8, &[rs[0].branch(3, true)]);

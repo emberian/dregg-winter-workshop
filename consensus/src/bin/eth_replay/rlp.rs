@@ -94,7 +94,7 @@ impl<'a> Item<'a> {
 }
 
 fn nibble(path: &[u8], i: usize) -> u8 {
-    if i % 2 == 0 {
+    if i.is_multiple_of(2) {
         path[i / 2] >> 4
     } else {
         path[i / 2] & 15

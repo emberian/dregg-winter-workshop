@@ -120,26 +120,14 @@ fn main() -> Result<()> {
         });
     let policy = read(&input.join("policy.json"))?;
     let rank = read(&input.join("ranks.json"))?;
-    let [v] = rank["validators"]
-        .as_array()
-        .ok_or("validators")?
-        .as_slice()
-    else {
-        return Err("one validator only".into());
-    };
-    check(
-        rank["epoch"] == 0 && v["rank"] == 0 && rank["totalStake"] == v["stake"],
-        "validator rank",
-    )?;
-    let key = bs58::decode(string(&v["blsPubkeyCompressed"])?).into_vec()?;
-    check(key.len() == 48, "BLS key")?;
+    let (v, key) = bank::local::sole_voter(&rank)?;
     let vote = log::b58(string(&v["votePubkey"])?)?;
     let ledger = ledger::Ledger::copy(&input.join("ledger"))?;
     let original = fs::read(program)?;
     let anchor = json!({
         "genesis":hex::encode(ledger.genesis),
         "version":ledger.version,
-        "key":hex::encode(&key),
+        "key":hex::encode(key),
         "stake":v["stake"],
         "program":hex::encode(bank::program()),
         "elf":hex::encode(Sha256::digest(&original))

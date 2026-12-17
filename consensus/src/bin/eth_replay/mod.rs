@@ -69,7 +69,11 @@ fn keccak(b: &[u8]) -> Word {
 fn tree(mut leaves: Vec<Word>) -> Word {
     leaves.resize(leaves.len().next_power_of_two(), [0; 32]);
     while leaves.len() > 1 {
-        leaves = leaves.chunks_exact(2).map(|p| pair(p[0], p[1])).collect();
+        let parents = leaves.len() / 2;
+        for i in 0..parents {
+            leaves[i] = pair(leaves[2 * i], leaves[2 * i + 1]);
+        }
+        leaves.truncate(parents);
     }
     leaves[0]
 }
@@ -143,7 +147,7 @@ fn payload(e: &Value) -> Check<Word> {
         padded(&bytes(&e["fee_recipient"], 20)?),
         word(&e["state_root"])?,
         word(&e["receipts_root"])?,
-        tree(bloom.chunks_exact(32).map(padded).collect()),
+        tree(bloom.as_chunks::<32>().0.to_vec()),
         word(&e["prev_randao"])?,
         chunk(number(&e["block_number"])?),
         chunk(number(&e["gas_limit"])?),
@@ -245,7 +249,7 @@ fn advance<'a>(
         .map(|(_, k)| k)
         .collect();
     require(3 * participating.len() >= 2 * 512, "quorum")?;
-    require(411392 * 32 <= sig - 1 && sig - 1 < OBSERVED, "domain fork")?;
+    require(411392 * 32 < sig && sig <= OBSERVED, "domain fork")?;
     let fork = pair(padded(&[6, 0, 0, 0]), fixed(GENESIS));
     let mut domain = [0; 32];
     domain[0] = 7;
