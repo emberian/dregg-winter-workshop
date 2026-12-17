@@ -182,9 +182,9 @@ impl CircleBaseFoldParams {
     /// Sanity-check structural invariants (and verify `PAD_SLOTS` covers all opened symbols).
     pub fn validate(&self) -> Result<(), BaseFoldError> {
         if self.log_deg < 11
-            || self.log_deg > 18
+            || self.log_deg > 22
             || !(3..=8).contains(&self.log_inv_rate)
-            || self.log_domain() > 24
+            || self.log_domain() > 26
             || !(2..=4).contains(&self.fold0)
             || self.log_deg <= self.fold0
             || self.queries == 0
