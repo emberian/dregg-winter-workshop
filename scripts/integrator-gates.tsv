@@ -319,3 +319,5 @@ circuit-ir-bench	panzk-zkvm	test:class_lanes	-	sixteen_escrow_lanes	light	DSIG_T
 semvm-consts	panzk-zkvm	lib	-	lean_ties_match_rust	light	-	-
 semvm-consts	panzk-zkvm	lib	-	entry_product_matches_native_sparse_bank	light	-	-
 profile	dsig-binfield	lib	-	pcs_plan::tests	light	-	-
+lv-wordrows	dsig-slab	lib	-	word_rows_lean::tests::compiled_word_rows_match_the_rust_evaluators	light	-	-
+solblock	panzk-zkvm	test:solana_block	-	one_slot_every_part	heavy	DSIG_THREADS=1 SOLANA_STEP_DIR=/tank/lanes/solcons/step:/home/ember/mdpool/solcons/step	--ignored --exact --nocapture
