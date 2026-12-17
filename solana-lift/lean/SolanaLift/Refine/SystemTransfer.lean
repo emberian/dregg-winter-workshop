@@ -489,7 +489,7 @@ theorem systemTransfer_commit (b : Svm.SlotBank) (tx : Svm.Txn) (a : Svm.Admitte
         · rfl)
     (by rw [cb, cs]; omega) check
   -- The commit.
-  obtain ⟨r, exec', runC, mem, cls⟩ := commit_of_after b tx a admit unseen exec (n := 2)
+  obtain ⟨r, exec', runC, mem, cls, -, -⟩ := commit_of_after b tx a admit unseen exec (n := 2)
     (idx := fun i => idxOf (tx.instrInfo a.writable ix) i) (k := fun i => if i = 0 then k₀ else k₁)
     (new := fun i => if i = 0 then { a₀ with lamports := a₀.lamports - amt }
       else { a₁ with lamports := a₁.lamports + amt })

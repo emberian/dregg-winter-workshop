@@ -13,7 +13,8 @@ Transfer circuit and a transaction the runtime model admits against a bank:
 * the bank holds the source and the destination as the step's images;
 * both changes of the leaf's published effect are among the commit's;
 * every other change is the fee payer's, or leaves its account as it was
-  (the authority's, when it does not pay).
+  (the authority's, when it does not pay); the fee payer's change is
+  `commitAt` of the fee payer charged.
 -/
 
 namespace SolanaLift.Refine
@@ -75,7 +76,11 @@ theorem transfer_commit {s x tt : List Word} (rel : Relation transferStep ports 
       b.account k₀ = some a₀ ∧ b.account k₁ = some a₁ ∧
       (∀ c ∈ (effect s tt).changes, c ∈ txnChanges b r) ∧
       (∀ c ∈ txnChanges b r,
-        c ∈ (effect s tt).changes ∨ c.key = keyOf (a.keys.getD 0 default) ∨ c.old = c.new) := by
+        c ∈ (effect s tt).changes ∨ c.key = keyOf (a.keys.getD 0 default) ∨ c.old = c.new) ∧
+      (∀ c ∈ txnChanges b r, c.key = keyOf (a.keys.getD 0 default) →
+        c = commitAt b (a.keys.getD 0 default) (paidPayer a L)) ∧
+      (a.writable[0]? = some true →
+        commitAt b (a.keys.getD 0 default) (paidPayer a L) ∈ txnChanges b r) := by
   have count := call.count
   have cb : Svm.computeBudgetUnits = 150 := rfl
   have hm : m < tx.instrs.size := by
@@ -154,7 +159,7 @@ theorem transfer_commit {s x tt : List Word} (rel : Relation transferStep ports 
   rw [instrInfo_writable tx a.writable ix 0 (by omega)] at wr₀
   have wr₁ := rules.writable₁
   rw [instrInfo_writable tx a.writable ix 1 (by omega)] at wr₁
-  obtain ⟨r, exec, runC, held, mem, cls⟩ := dataLeaf_commit b tx a rc admit unseen hfee hload hsys hix
+  obtain ⟨r, exec, runC, held, mem, cls, payerOf⟩ := dataLeaf_commit b tx a rc admit unseen hfee hload hsys hix
     budgetIxs room prog (rules.program ▸ token_not_precompile) pa (fun i hi => call.fresh i (by omega))
     hacc hkey sizes (by rw [cb]; omega) run (by rw [heapEnv, cb]; omega)
   have bank₀ : b.account k₀ = some a₀ := by
@@ -169,7 +174,16 @@ theorem transfer_commit {s x tt : List Word} (rel : Relation transferStep ports 
     (i := 1) bank₁ live₁
   have kept₂' : recordData B' (recOff (transferAcc a₀ a₁ a₂) 2) (transferAcc a₀ a₁ a₂ 2).data.size =
       (transferAcc a₀ a₁ a₂ 2).data := kept₂
-  refine ⟨r, exec, runC, bank₀, bank₁, ?_, ?_⟩
+  have kept : ∀ i, i < (tx.instrInfo a.writable ix).accounts.size → idxOf (tx.instrInfo a.writable ix) i = 0 →
+      recordData B' (recOff (transferAcc a₀ a₁ a₂) i) (transferAcc a₀ a₁ a₂ i).data.size =
+        (transferAcc a₀ a₁ a₂ i).data := by
+    intro i hi z
+    rcases (by omega : i = 0 ∨ i = 1 ∨ i = 2) with rfl | rfl | rfl
+    · exact absurd z ne₀
+    · exact absurd z ne₁
+    · exact kept₂'
+  obtain ⟨payerIs, payerIn⟩ := payerOf kept
+  refine ⟨r, exec, runC, bank₀, bank₁, ?_, ?_, payerIs, payerIn⟩
   · rw [eff]
     intro c hc
     simp only [List.mem_cons, List.mem_nil_iff, or_false] at hc

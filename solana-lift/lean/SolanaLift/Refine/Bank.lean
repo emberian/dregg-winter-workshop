@@ -115,7 +115,9 @@ set_option maxHeartbeats 1000000 in
     the fee payer's as it was: `Svm.executeTxn` executes it; committing it is
     a run of its changes from the bank's state to the next bank's state; the
     change at each writable position `idx i` is `commitAt b (k i) (new i)`;
-    and every change is the fee payer's, a no-op, or one of those.
+    every change is the fee payer's, a no-op, or one of those; and the fee
+    payer's change is `commitAt` of the fee payer's address and the account
+    the transaction left there.
 
     Program-independent: a leaf supplies `exec` (its transaction theorem) and
     what its instruction left (`hnew`, `hother`). -/
@@ -133,11 +135,15 @@ theorem commit_of_after (b : Svm.SlotBank) (tx : Svm.Txn) (a : Svm.Admitted)
         some (stateOf (b.commitAccounts tx.numSignatures (.executed r none)).account) ∧
       (∀ i, i < n → a.writable[idx i]? = some true → commitAt b (k i) (new i) ∈ txnChanges b r) ∧
       (∀ c ∈ txnChanges b r, c.key = keyOf (a.keys.getD 0 default) ∨ c.old = c.new ∨
-        ∃ i, i < n ∧ c = commitAt b (k i) (new i)) := by
-  obtain ⟨hk, hbefore, -⟩ := admitTxn_ok admit
+        ∃ i, i < n ∧ c = commitAt b (k i) (new i)) ∧
+      (∀ c ∈ txnChanges b r, c.key = keyOf (a.keys.getD 0 default) →
+        ∃ v, t'.accounts[0]? = some v ∧ c = commitAt b (a.keys.getD 0 default) v) ∧
+      (∀ v, t'.accounts[0]? = some v → a.writable[0]? = some true →
+        commitAt b (a.keys.getD 0 default) v ∈ txnChanges b r) := by
+  obtain ⟨hk, hbefore, hwr, -⟩ := admitTxn_ok admit
   have distinctKeys := admissionKeys_distinct hk
   let r := executedRun b.toBank tx a L t' cu'
-  refine ⟨r, ?_, commitAccounts_run b _ r distinctKeys, ?_, ?_⟩
+  refine ⟨r, ?_, commitAccounts_run b _ r distinctKeys, ?_, ?_, ?_, ?_⟩
   · rw [executeTxn_admitted b.toBank tx a admit unseen, exec]
     rfl
   · intro i hi hw
@@ -175,5 +181,36 @@ theorem commit_of_after (b : Svm.SlotBank) (tx : Svm.Txn) (a : Svm.Admitted)
       show (b.account kk).map ofSvm = v.stored?.map ofSvm
       have hv' : (b.account kk).getD Svm.emptyAccount = v := Option.some.inj hv
       rw [← hv', get_stored]
+  · intro c hc hkey0
+    rw [txnChanges, mem_commitChanges] at hc
+    obtain ⟨j, hj, hc⟩ := hc
+    obtain ⟨kk, v, hk', hv, rfl⟩ := mem_commitChange hc
+    change a.keys[j]? = some kk at hk'
+    change t'.accounts[j]? = some v at hv
+    have pos : 0 < a.keys.size := by
+      rcases Nat.eq_zero_or_pos a.keys.size with e | p
+      · rw [Array.getElem?_eq_none (by omega)] at hk'; cases hk'
+      · exact p
+    have k0 : a.keys[0]? = some (a.keys.getD 0 default) := by
+      rw [Array.getD_eq_getD_getElem?, Array.getElem?_eq_getElem pos]; rfl
+    have same : kk = a.keys.getD 0 default := keyOf_injective hkey0
+    have j0 : j = 0 := by
+      rcases Nat.eq_zero_or_pos j with h | h
+      · exact h
+      · exact absurd (by rw [k0, hk', same]) (distinctKeys 0 j h hj)
+    subst j0
+    exact ⟨v, hv, by rw [same]; rfl⟩
+  · intro v hv hw
+    rw [txnChanges, mem_commitChanges]
+    have pos : 0 < a.keys.size := by
+      have ws : a.writable.size = a.keys.size := by rw [hwr]; simp
+      rcases Nat.eq_zero_or_pos a.keys.size with e | p
+      · rw [Array.getElem?_eq_none (by omega)] at hw; cases hw
+      · exact p
+    refine ⟨0, pos, ?_⟩
+    have k0 : a.keys[0]? = some (a.keys.getD 0 default) := by
+      rw [Array.getD_eq_getD_getElem?, Array.getElem?_eq_getElem pos]; rfl
+    rw [show r.admitted = a from rfl, show r.after = t'.accounts from rfl, commitChange_of k0 hv hw]
+    exact List.mem_singleton_self _
 
 end SolanaLift.Refine
