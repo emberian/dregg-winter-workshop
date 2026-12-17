@@ -1,0 +1,202 @@
+//! How far each candidate reference computation is from the float model.
+//!
+//! `cargo run --release -p dreggference-node --example numerics_probe -- <gguf> [tokens]`
+//!
+//! The reference is the float model: exact FP32 projections (`ClearFp32Backend`), exact FP32
+//! delta-net state, platform transcendentals. Its greedy continuation of a fixed prompt is the
+//! text every candidate is teacher-forced on, so errors do not compound across different
+//! histories. Per candidate and position: top-1 agreement, top-5 overlap, mean and max absolute
+//! logit error (and the max relative to the reference's logit range), KL(reference || candidate)
+//! at temperature 1. Then each candidate's own greedy continuation from the prompt, and the
+//! number of tokens it agrees with the reference before it first differs.
+//!
+//! Candidates ([`probe::Policy`]): 16-bit float tables (`bf16`, `fp16`), the 8-bit integer
+//! design of `Dsig.Infer.Model`, and the served replay (`ChunkBuf` state, 10-bit column-quantized
+//! activations, portable arithmetic, integer-quantized LM head).
+use dreggference_node::bonsai_engine::probe::{Half16, Policy};
+use bonsai_model::layer_rns::ChunkBufConfig;
+use dreggference_node::bonsai_engine::*;
+use dreggference_node::gguf_import::ScaleQuantMode;
+use dreggference_node::inference::InferenceError;
+use std::path::Path;
+use std::time::Instant;
+
+const PROMPT: [u32; 5] = [760, 6511, 314, 9338, 369];
+const Q: (ScaleQuantMode, u8) = (ScaleQuantMode::ColMaxNorm7, 10);
+
+struct Served;
+impl BonsaiProjectionBackend for Served {
+    fn prepare_weight(&mut self, _: &BonsaiPtq1Weight) -> Result<(), InferenceError> {
+        Ok(())
+    }
+    fn project_rotated(&mut self, w: &BonsaiPtq1Weight, x: &[f32], rows: usize) -> Result<Vec<f32>, InferenceError> {
+        w.apply_col_quant_rows(x, rows, Q.0, Q.1)
+    }
+    fn stats(&self) -> BonsaiProjStats {
+        BonsaiProjStats::default()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Candidate {
+    Float,
+    Probe(Policy),
+    Served,
+}
+
+/// One forward position: the next-token logits after `token`.
+fn step(
+    m: &BonsaiGgufModel,
+    c: Candidate,
+    state: &mut BonsaiModelState,
+    token: u32,
+) -> Result<Vec<f32>, InferenceError> {
+    Ok(match c {
+        Candidate::Float => forward_tokens(m, &mut ClearFp32Backend::default(), state, &[token], false, None)?.1,
+        Candidate::Probe(p) => forward_tokens_probe(m, &mut ClearFp32Backend::default(), state, &[token], p)?.1,
+        Candidate::Served => {
+            forward_tokens_verifiable(m, &mut Served, state, &[token], VerifiableTokenMode::ChunkBuf, false, Some(Q))?.1
+        }
+    })
+}
+
+fn fresh(m: &BonsaiGgufModel, c: Candidate) -> BonsaiModelState {
+    match c {
+        Candidate::Served => BonsaiModelState::new_for_model(m, ChunkBufConfig { chunk_size: 8, decayed_ef: true }),
+        _ => BonsaiModelState::new_exact_fp32(&m.config),
+    }
+}
+
+fn argmax(l: &[f32]) -> u32 {
+    let mut best = 0;
+    for (i, v) in l.iter().enumerate() {
+        if *v > l[best] {
+            best = i;
+        }
+    }
+    best as u32
+}
+
+fn top5(l: &[f32]) -> Vec<usize> {
+    let mut idx: Vec<usize> = (0..l.len()).collect();
+    idx.select_nth_unstable_by(4, |a, b| l[*b].total_cmp(&l[*a]));
+    idx.truncate(5);
+    idx
+}
+
+fn log_softmax(l: &[f32]) -> Vec<f64> {
+    let mx = l.iter().fold(f64::MIN, |a, &v| a.max(f64::from(v)));
+    let z: f64 = l.iter().map(|&v| (f64::from(v) - mx).exp()).sum();
+    l.iter().map(|&v| f64::from(v) - mx - z.ln()).collect()
+}
+
+#[derive(Default)]
+struct Tally {
+    n: usize,
+    top1: usize,
+    top5: usize,
+    abs_sum: f64,
+    abs_max: f64,
+    rel_max: f64,
+    kl_sum: f64,
+    kl_max: f64,
+}
+
+impl Tally {
+    fn add(&mut self, r: &[f32], c: &[f32]) {
+        self.n += 1;
+        self.top1 += usize::from(argmax(r) == argmax(c));
+        let (tr, tc) = (top5(r), top5(c));
+        self.top5 += tr.iter().filter(|i| tc.contains(i)).count();
+        let range = r.iter().fold(f32::MIN, |a, &v| a.max(v)) - r.iter().fold(f32::MAX, |a, &v| a.min(v));
+        let mut mx = 0f64;
+        let mut sum = 0f64;
+        for (a, b) in r.iter().zip(c) {
+            let e = (f64::from(*a) - f64::from(*b)).abs();
+            mx = mx.max(e);
+            sum += e;
+        }
+        self.abs_sum += sum / r.len() as f64;
+        self.abs_max = self.abs_max.max(mx);
+        self.rel_max = self.rel_max.max(mx / f64::from(range));
+        let (lr, lc) = (log_softmax(r), log_softmax(c));
+        let kl: f64 = lr.iter().zip(&lc).map(|(a, b)| a.exp() * (a - b)).sum();
+        self.kl_sum += kl;
+        self.kl_max = self.kl_max.max(kl);
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().collect();
+    let path = args.get(1).ok_or("usage: numerics_probe <gguf> [tokens]")?;
+    let n: usize = args.get(2).map(|s| s.parse()).transpose()?.unwrap_or(200);
+    let t = Instant::now();
+    let m = BonsaiGgufModel::load(Path::new(path), true)?;
+    eprintln!("loaded {} in {:?}: {} layers, hidden {}", path, t.elapsed(), m.config.num_layers, m.config.hidden_size);
+
+    // The reference text: the float model's greedy continuation.
+    let t = Instant::now();
+    let mut seq = PROMPT.to_vec();
+    let mut reference = vec![];
+    let mut st = fresh(&m, Candidate::Float);
+    for i in 0..PROMPT.len() + n - 1 {
+        let l = step(&m, Candidate::Float, &mut st, seq[i])?;
+        if i + 1 >= seq.len() {
+            seq.push(argmax(&l));
+        }
+        reference.push(l);
+    }
+    eprintln!("reference: {} positions in {:?}", reference.len(), t.elapsed());
+    println!("text: {:?}", m.decode_tokens_lossy(&seq));
+    println!("tokens: {:?}", seq);
+
+    let candidates = [
+        ("float (rerun)", Candidate::Float),
+        ("bf16 tables", Candidate::Probe(Policy::Half(Half16::Bf16))),
+        ("fp16 tables", Candidate::Probe(Policy::Half(Half16::Fp16))),
+        ("int8 design", Candidate::Probe(Policy::Int8)),
+        ("served replay", Candidate::Served),
+    ];
+    println!(
+        "candidate\tpositions\ttop1\ttop5_overlap\tmean_abs_logit_err\tmax_abs_logit_err\tmax_err/logit_range\tmean_KL\tmax_KL\tgreedy_agree\tseconds"
+    );
+    for (name, c) in candidates {
+        let t = Instant::now();
+        let mut tally = Tally::default();
+        let mut st = fresh(&m, c);
+        for (i, r) in reference.iter().enumerate() {
+            let l = step(&m, c, &mut st, seq[i])?;
+            tally.add(r, &l);
+        }
+        // Free-running greedy from the prompt.
+        let mut st = fresh(&m, c);
+        let mut own = PROMPT.to_vec();
+        let mut agree = None;
+        for i in 0..PROMPT.len() + n - 1 {
+            let l = step(&m, c, &mut st, own[i])?;
+            if i + 1 >= own.len() {
+                let tok = argmax(&l);
+                if agree.is_none() && tok != seq[own.len()] {
+                    agree = Some(own.len() - PROMPT.len());
+                    break;
+                }
+                own.push(tok);
+            }
+        }
+        let p = tally.n as f64;
+        println!(
+            "{name}\t{}\t{:.4}\t{:.4}\t{:.5}\t{:.4}\t{:.5}\t{:.3e}\t{:.3e}\t{}\t{:.0}",
+            tally.n,
+            tally.top1 as f64 / p,
+            tally.top5 as f64 / (5.0 * p),
+            tally.abs_sum / p,
+            tally.abs_max,
+            tally.rel_max,
+            tally.kl_sum / p,
+            tally.kl_max,
+            agree.map_or(format!(">= {n}"), |a| a.to_string()),
+            t.elapsed().as_secs_f64()
+        );
+    }
+    Ok(())
+}

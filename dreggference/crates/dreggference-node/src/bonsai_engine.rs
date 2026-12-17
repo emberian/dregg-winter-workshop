@@ -26,6 +26,7 @@
 
 pub mod compact_epoch;
 pub mod meter;
+pub mod probe;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
@@ -187,6 +188,25 @@ enum TokenMathMode {
     #[default]
     Platform,
     Portable,
+    /// A candidate reference computation ([`probe`]): platform arithmetic with its tensors and
+    /// nonlinearities moved to the candidate's formats.
+    Probe(probe::Policy),
+}
+
+impl TokenMathMode {
+    /// Move a projection input to the candidate's format; nothing outside a probe.
+    fn act(self, xs: &mut [f32]) {
+        if let Self::Probe(p) = self {
+            p.act(xs);
+        }
+    }
+
+    /// Move the residual stream to the candidate's format; nothing outside a probe.
+    fn resid(self, xs: &mut [f32]) {
+        if let Self::Probe(p) = self {
+            p.resid(xs);
+        }
+    }
 }
 
 impl VerifiableTokenMode {
@@ -1765,6 +1785,7 @@ fn silu_f64_mode(x: f64, mode: TokenMathMode) -> f64 {
     match mode {
         TokenMathMode::Platform => bonsai_model::model::silu(x),
         TokenMathMode::Portable => crate::verifiable_math::silu(x),
+        TokenMathMode::Probe(p) => p.silu(x),
     }
 }
 
@@ -1773,6 +1794,7 @@ fn sigmoid_f64_mode(x: f64, mode: TokenMathMode) -> f64 {
     match mode {
         TokenMathMode::Platform => bonsai_model::model::sigmoid(x),
         TokenMathMode::Portable => crate::verifiable_math::sigmoid(x),
+        TokenMathMode::Probe(p) => p.sigmoid(x),
     }
 }
 
@@ -1781,6 +1803,7 @@ fn softplus_f64_mode(x: f64, mode: TokenMathMode) -> f64 {
     match mode {
         TokenMathMode::Platform => bonsai_model::model::softplus(x),
         TokenMathMode::Portable => crate::verifiable_math::softplus(x),
+        TokenMathMode::Probe(p) => p.softplus(x),
     }
 }
 
@@ -1789,6 +1812,7 @@ fn exp_f64_mode(x: f64, mode: TokenMathMode) -> f64 {
     match mode {
         TokenMathMode::Platform => x.exp(),
         TokenMathMode::Portable => crate::verifiable_math::exp(x),
+        TokenMathMode::Probe(p) => p.exp(x),
     }
 }
 
@@ -1843,7 +1867,7 @@ fn apply_partial_rope_mode(
     if half == 0 || rows == 0 || n_heads == 0 {
         return Ok(());
     }
-    if matches!(math, TokenMathMode::Platform) {
+    if matches!(math, TokenMathMode::Platform | TokenMathMode::Probe(_)) {
         bonsai_model::trunk::apply_partial_rope_f32(x, n_heads, head_dim, rot_dim, theta, pos0, rows);
         return Ok(());
     }
@@ -10981,6 +11005,7 @@ fn run_layer_ffn_tail_mode<B: BonsaiProjectionBackend>(
     for i in 0..rows * d {
         h1[i] = x[i] + attn_out[i];
     }
+    math.resid(&mut h1);
 
     ffn_from_residual(model, backend, lw, &h1, rows, math)
 }
@@ -11018,7 +11043,8 @@ fn ffn_from_residual<B: BonsaiProjectionBackend>(
 ) -> Result<Vec<f32>, InferenceError> {
     let cfg = &model.config;
     let d = cfg.hidden_size;
-    let xn2 = norm_rows_mode(h1, &lw.post_attention_norm, rows, d, cfg.rms_norm_eps, lw.post_norm_mode)?;
+    let mut xn2 = norm_rows_mode(h1, &lw.post_attention_norm, rows, d, cfg.rms_norm_eps, lw.post_norm_mode)?;
+    math.act(&mut xn2);
     let [gt, up] = run_fused_projection(model, backend, &lw.ffn_gate_up, &xn2, rows)?;
     let act: Vec<f32> = match lw.ffn_mode {
         FfnMode::BilinearGlu => gt
@@ -11037,6 +11063,7 @@ fn ffn_from_residual<B: BonsaiProjectionBackend>(
     for i in 0..rows * d {
         h2[i] = h1[i] + dn[i];
     }
+    math.resid(&mut h2);
     Ok(h2)
 }
 
@@ -11062,7 +11089,8 @@ fn run_layer_mode<B: BonsaiProjectionBackend>(
 ) -> Result<Vec<f32>, InferenceError> {
     let cfg = &model.config;
     let d = cfg.hidden_size;
-    let xn1 = norm_rows_mode(x, &lw.attn_norm, rows, d, cfg.rms_norm_eps, lw.attn_norm_mode)?;
+    let mut xn1 = norm_rows_mode(x, &lw.attn_norm, rows, d, cfg.rms_norm_eps, lw.attn_norm_mode)?;
+    math.act(&mut xn1);
 
     match (&lw.mixer, st) {
         (BonsaiMixerWeights::Gdn(gdn), BonsaiLayerState::Gdn(gst)) => {
@@ -11507,7 +11535,7 @@ fn forward_tokens_impl<B: BonsaiProjectionBackend>(
     let pos0 = state.pos;
     let mut transcript = match math {
         TokenMathMode::Portable => Some(activation_transcript(token_ids)),
-        TokenMathMode::Platform => None,
+        TokenMathMode::Platform | TokenMathMode::Probe(_) => None,
     };
 
     let (x, layer_traces) = forward_trunk(
@@ -11558,7 +11586,7 @@ fn forward_tokens_impl<B: BonsaiProjectionBackend>(
     let activation_digest = transcript.map(|h| h.finalize().into());
     let logit_digest = match math {
         TokenMathMode::Portable => Some(verifiable_logit_digest(&logits)),
-        TokenMathMode::Platform => None,
+        TokenMathMode::Platform | TokenMathMode::Probe(_) => None,
     };
     Ok(ForwardTokenOutput {
         hidden: last_hidden,
@@ -11633,6 +11661,21 @@ pub fn forward_tokens<B: BonsaiProjectionBackend>(
         local_lm_quant,
         TokenMathMode::Platform,
         None,
+    )?;
+    Ok((out.hidden, out.logits))
+}
+
+/// [`forward_tokens`] under a candidate reference computation ([`probe::Policy`]), for
+/// measuring its distance from the float model. Not a served path.
+pub fn forward_tokens_probe<B: BonsaiProjectionBackend>(
+    model: &BonsaiGgufModel,
+    backend: &mut B,
+    state: &mut BonsaiModelState,
+    token_ids: &[u32],
+    policy: probe::Policy,
+) -> Result<(Vec<f32>, Vec<f32>), InferenceError> {
+    let out = forward_tokens_impl(
+        model, backend, state, token_ids, false, None, TokenMathMode::Probe(policy), None,
     )?;
     Ok((out.hidden, out.logits))
 }
