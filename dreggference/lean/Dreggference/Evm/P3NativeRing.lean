@@ -75,9 +75,10 @@ private def Layout.adviceStart (l : Layout) := l.drawStart + 24 * l.drawCount
 private def paymentLayout : Layout :=
   ⟨[31,30,29,28,27,26,25,24,23,20,19,18,17,14,13,12,11], 32, "P3Ring/native/v1"⟩
 
--- ExitP folds 6 (draws 11..16), then 3 (19..21), then the last 6 (22..27).
+-- ExitP folds 7 (draws 11..17), then 3 (20..22), then the last 6 (23..28),
+-- over 16 packed variables.
 private def exitLayout : Layout :=
-  ⟨[27,26,25,24,23,22,21,20,19,16,15,14,13,12,11], 28, "P3Ring/exit6/v03"⟩
+  ⟨[28,27,26,25,24,23,22,21,20,17,16,15,14,13,12,11], 29, "P3Ring/exit7/v04"⟩
 
 private def eqs := 0x1000
 private def table := 0x2000
