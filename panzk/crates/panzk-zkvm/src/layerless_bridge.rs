@@ -1160,8 +1160,7 @@ mod tests {
     use dreggference_wire::pool5::pool5_scope;
     use dsig_dark_coord::dark_fba::{self, Custodian, Order, Outcome};
     use dsig_slab::blinded_port::sample_port_salt;
-    use panzk_zktls::pqtlsn_receipt::pqtlsn_wire::statement::{Core, Release, Shared, Statement};
-    use panzk_zktls::pqtlsn_receipt::{seat_key_digest, seat_key_pair, seat_pins_digest, seat_sign};
+    use panzk_zktls::pqtlsn_receipt::{NotarizedFact, verify_receipt};
 
     use super::*;
     use crate::bushel_host::{
@@ -1330,55 +1329,45 @@ mod tests {
             payload: SemBusDischargePayload::ZoleanTheorem(Box::new(zcert)),
         };
 
-        // 4. A `pqtlsn/statement` v1 signed by two of three pinned ML-DSA-87 seats.
-        let seats: Vec<_> = [[0x11u8; 32], [0x12; 32], [0x13; 32]].iter().map(seat_key_pair).collect();
-        let seat_pins: Vec<[u8; 32]> = seats.iter().map(|(pk, _)| seat_key_digest(pk)).collect();
-        let server_id = [0x7E; 32];
-        let template = [0x8F; 32];
-        let statement = Statement::Shared(Shared {
-            core: Core {
-                sid: [0x01; 32],
-                context: [0x02; 32],
-                time_unix: 1_797_200_000,
-                group: 0x11EC,
-                suite: 0x1303,
-                server_id,
-                template,
-                req_commit: [0x03; 32],
-                sats_commit: [0x04; 32],
-                cats_commit: [0x09; 32],
-                seat_keys: seat_pins_digest(&seat_pins),
-                share_root: [0x06; 32],
-            },
-            engine: 1,
-            binding: 2,
-            split: 1,
-            seats: 3,
-            threshold: 2,
-            transcript_id: [0x07; 32],
-            release: Release::Relayed { resp_commit: [0x08; 32] },
-        })
-        .to_bytes()
-        .to_vec();
-        let signatures = vec![
-            seat_sign(0, &seats[0].0, &seats[0].1, &statement).unwrap(),
-            seat_sign(2, &seats[2].0, &seats[2].1, &statement).unwrap(),
-        ];
-        let pq_commit48 = pqtlsn_statement_commit48(0x5051_544C_534E, &statement);
+        // 4. A real `pqtlsn-receipt/6` (the `zktls-oracle-price` fixture: three seats, threshold
+        //    two, `GET /v1/price` on `api.oracle.example`) as a fact: its signed message, chain and
+        //    signatures, pinned by the server's name and the fixture's test root.
+        const PRICE: &[u8] = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../panzk-zktls/tests/fixtures/pqtlsn/zktls-oracle-price.pqtlsn"
+        ));
+        const PRICE_PINS: &str = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../panzk-zktls/tests/fixtures/pqtlsn/zktls-oracle-price.pins.hex"
+        ));
+        const PRICE_ROOT: &[u8] = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../panzk-zktls/tests/fixtures/pqtlsn/zktls-oracle-price.root.der"
+        ));
+        let seat_pins: Vec<[u8; 32]> = PRICE_PINS
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(|l| core::array::from_fn(|i| u8::from_str_radix(&l[2 * i..2 * i + 2], 16).unwrap()))
+            .collect();
+        let receipt = verify_receipt(PRICE, &seat_pins).expect("the fixture verifies under its seats");
+        let at = receipt.statement.core.time_unix;
+        let pq_commit48 = pqtlsn_statement_commit48(0x5051_544C_534E, &receipt.statement_bytes);
         let pin_pq = SemBusPredicatePin {
             bus_schema: 0x5051_544C_534E,
             required_commit48: Some(pq_commit48),
             kind: SemBusPredicateKind::PqTlsnFact {
                 seat_pins,
-                expected_server_id: server_id,
-                expected_template: Some(template),
-                min_timestamp: 1_797_100_000,
-                max_timestamp: 1_797_300_000,
+                server_name: b"api.oracle.example".to_vec(),
+                trust_anchors: vec![PRICE_ROOT.to_vec()],
+                expected_template: Some(receipt.statement.core.template),
+                min_timestamp: at - 300,
+                max_timestamp: at + 300,
             },
         };
         let dis_pq = SemBusPredicateDischarge {
             commit48: pq_commit48,
-            payload: SemBusDischargePayload::PqTlsnFact { statement, signatures },
+            payload: SemBusDischargePayload::PqTlsnFact(Box::new(NotarizedFact::of(&receipt))),
         };
 
         let mut host = make_host(profile);

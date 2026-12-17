@@ -54,7 +54,7 @@ use dsig_slab::blinded_port::{
     verify_blinded_port_composition,
 };
 use dsig_slab::slab_circuit::LoadedSlabCircuit;
-use panzk_zktls::pqtlsn_receipt::{SeatSignature, pqtlsn_wire, read_shared_statement, statement_digest, verify_signed_statement};
+use panzk_zktls::pqtlsn_receipt::{NotarizedFact, SeatSignature, pqtlsn_wire, statement_digest};
 
 use crate::bushel_host::{
     AssetDelta, AuthGrant, BushelId, CapTurn, Digest50, InstanceId, PrincipalId, digest50,
@@ -382,6 +382,15 @@ pub fn derive_bound_port_salt(
     }
 }
 
+/// Bounds of a `PqTlsnFact` pin and discharge on the wire: a DNS name, the trust anchors and
+/// certificates (DER), the chain's length, and the signed message (a statement, the server's
+/// name and key, the handshake digests and one share commitment per seat).
+const MAX_SERVER_NAME: usize = 253;
+const MAX_TRUST_ANCHORS: usize = 64;
+const MAX_CERTIFICATE: usize = 16_384;
+const MAX_CHAIN: usize = 8;
+const MAX_SIGNED_MESSAGE: usize = 4_096;
+
 /// Canonical 48-byte `DRGLINK/BUS/v1` commitment of a signed `pqtlsn/statement` v1, from its
 /// Keccak-256 digest (`pqtlsn_mpc::quorum::statement_digest`).
 pub fn pqtlsn_statement_commit48(bus_schema: u64, statement: &[u8]) -> BinDigest {
@@ -411,13 +420,19 @@ pub enum SemBusPredicateKind {
         env_root: BinDigest,
         goal_expr_hash: BinDigest,
     },
-    /// A fact a pqtlsn notary signed: a `pqtlsn/statement` v1 signed by at least its threshold of
-    /// the pinned seats (ML-DSA-87 under `pqtlsn/statement/v1`).
+    /// A fact a pqtlsn notary signed about a server: a `pqtlsn/statement` signed by at least its
+    /// threshold of the pinned seats, whose preimage names `server_name` and whose certificate
+    /// chain validates for that name to one of `trust_anchors` at the statement's time
+    /// ([`NotarizedFact::verify`]). The pin names the server and its roots, not a leaf key: a
+    /// provider that rotates its certificate key still meets it.
     PqTlsnFact {
         /// SHA3-256 of each seat's ML-DSA-87 key, seat by seat; their
         /// `pqtlsn_wire::digest::seat_keys` must be the statement's `seat_keys`.
         seat_pins: Vec<[u8; 32]>,
-        expected_server_id: [u8; 32],
+        /// The server's DNS name (compared ASCII case-insensitively).
+        server_name: Vec<u8>,
+        /// DER roots the chain must validate to.
+        trust_anchors: Vec<Vec<u8>>,
         expected_template: Option<[u8; 32]>,
         min_timestamp: u64,
         max_timestamp: u64,
@@ -478,7 +493,8 @@ impl SemBusPredicatePin {
             }
             SemBusPredicateKind::PqTlsnFact {
                 seat_pins,
-                expected_server_id,
+                server_name,
+                trust_anchors,
                 expected_template,
                 min_timestamp,
                 max_timestamp,
@@ -488,7 +504,11 @@ impl SemBusPredicatePin {
                 for pin in seat_pins {
                     out.raw(pin);
                 }
-                out.raw(expected_server_id);
+                out.blob(server_name);
+                out.u32(u32::try_from(trust_anchors.len()).expect("anchor count fits u32"));
+                for anchor in trust_anchors {
+                    out.blob(anchor);
+                }
                 match expected_template {
                     Some(t) => {
                         out.flag(true);
@@ -544,7 +564,12 @@ impl SemBusPredicatePin {
                     let pin: [u8; 32] = r.arr()?;
                     seat_pins.push(pin);
                 }
-                let expected_server_id: [u8; 32] = r.arr()?;
+                let server_name = r.blob(MAX_SERVER_NAME)?.to_vec();
+                let anchors = r.count(4, MAX_TRUST_ANCHORS)?;
+                let mut trust_anchors = Vec::with_capacity(anchors);
+                for _ in 0..anchors {
+                    trust_anchors.push(r.blob(MAX_CERTIFICATE)?.to_vec());
+                }
                 let expected_template = if r.flag()? {
                     let t: [u8; 32] = r.arr()?;
                     Some(t)
@@ -555,7 +580,8 @@ impl SemBusPredicatePin {
                 let max_timestamp = r.u64()?;
                 SemBusPredicateKind::PqTlsnFact {
                     seat_pins,
-                    expected_server_id,
+                    server_name,
+                    trust_anchors,
                     expected_template,
                     min_timestamp,
                     max_timestamp,
@@ -577,11 +603,9 @@ pub enum SemBusDischargePayload {
     },
     DefeasiblePolicy(Box<DefeasiblePolicyCert>),
     ZoleanTheorem(Box<ZoleanCert>),
-    /// The signed statement's bytes (355 for a shared handshake) and the seats' signatures.
-    PqTlsnFact {
-        statement: Vec<u8>,
-        signatures: Vec<SeatSignature>,
-    },
+    /// The fact without its records: the signed message (the statement and the preimage that
+    /// names the server and its key), the server's certificate chain and the seats' signatures.
+    PqTlsnFact(Box<NotarizedFact>),
 }
 
 /// Verified `DRGLINK/BUS/v1` (`48`-byte `commit48`) discharge attached to a [`CounterpartyFill`].
@@ -633,11 +657,15 @@ impl SemBusPredicateDischarge {
                 out.u8(2);
                 out.blob(&cert.to_bytes());
             }
-            SemBusDischargePayload::PqTlsnFact { statement, signatures } => {
+            SemBusDischargePayload::PqTlsnFact(fact) => {
                 out.u8(3);
-                out.blob(statement);
-                out.u32(u32::try_from(signatures.len()).expect("signatures fit u32"));
-                for s in signatures {
+                out.blob(&fact.signed_message);
+                out.u32(u32::try_from(fact.certificate_chain.len()).expect("chain length fits u32"));
+                for cert in &fact.certificate_chain {
+                    out.blob(cert);
+                }
+                out.u32(u32::try_from(fact.signatures.len()).expect("signatures fit u32"));
+                for s in &fact.signatures {
                     out.usize(s.seat);
                     out.blob(&s.public_key);
                     out.blob(&s.signature);
@@ -708,8 +736,12 @@ impl SemBusPredicateDischarge {
                 SemBusDischargePayload::ZoleanTheorem(Box::new(cert))
             }
             3 => {
-                let statement = r.blob(pqtlsn_wire::statement::MAX_LEN)?.to_vec();
-                read_shared_statement(&statement).map_err(|_| WireError::Invalid("pqtlsn/statement"))?;
+                let signed_message = r.blob(MAX_SIGNED_MESSAGE)?.to_vec();
+                let certs = r.count(4, MAX_CHAIN)?;
+                let mut certificate_chain = Vec::with_capacity(certs);
+                for _ in 0..certs {
+                    certificate_chain.push(r.blob(MAX_CERTIFICATE)?.to_vec());
+                }
                 let n = r.count(16, usize::from(pqtlsn_wire::statement::MAX_SEATS))?;
                 let mut signatures = Vec::with_capacity(n);
                 for _ in 0..n {
@@ -718,7 +750,9 @@ impl SemBusPredicateDischarge {
                     let signature = r.blob(32_768)?.to_vec();
                     signatures.push(SeatSignature { seat, public_key, signature });
                 }
-                SemBusDischargePayload::PqTlsnFact { statement, signatures }
+                let fact = NotarizedFact { signed_message, certificate_chain, signatures };
+                fact.statement_bytes().map_err(|_| WireError::Invalid("pqtlsn signed message"))?;
+                SemBusDischargePayload::PqTlsnFact(Box::new(fact))
             }
             _ => return Err(WireError::Invalid("SemBusDischargePayload tag")),
         };
@@ -853,20 +887,23 @@ impl SemBusPredicateDischarge {
             (
                 SemBusPredicateKind::PqTlsnFact {
                     seat_pins,
-                    expected_server_id,
+                    server_name,
+                    trust_anchors,
                     expected_template,
                     min_timestamp,
                     max_timestamp,
                 },
-                SemBusDischargePayload::PqTlsnFact { statement, signatures },
+                SemBusDischargePayload::PqTlsnFact(fact),
             ) => {
-                let (st, _signers) = verify_signed_statement(statement, seat_pins, signatures)
+                let verified = fact
+                    .verify(seat_pins, trust_anchors)
                     .map_err(|e| CoReceiptError::SemBusPredicateRejected(format!("PqTlsnFact: {e:?}")))?;
-                if &st.core.server_id != expected_server_id {
+                if !verified.server_name.eq_ignore_ascii_case(server_name) {
                     return Err(CoReceiptError::SemBusPredicateRejected(
-                        "PqTlsnFact server_id mismatch".into(),
+                        "PqTlsnFact names another server".into(),
                     ));
                 }
+                let st = &verified.statement;
                 if let Some(req_tmpl) = expected_template {
                     if &st.core.template != req_tmpl {
                         return Err(CoReceiptError::SemBusPredicateRejected(
@@ -879,7 +916,7 @@ impl SemBusPredicateDischarge {
                         "PqTlsnFact timestamp outside window".into(),
                     ));
                 }
-                if pqtlsn_statement_commit48(pin.bus_schema, statement) != self.commit48 {
+                if pqtlsn_statement_commit48(pin.bus_schema, &verified.statement_bytes) != self.commit48 {
                     return Err(CoReceiptError::SemBusPredicateRejected(
                         "PqTlsnFact commit48 does not match attested statement".into(),
                     ));
@@ -2791,6 +2828,80 @@ mod tests {
     fn sample_captured_membrane(hidden: [u64; 2], salt: [u64; 4]) -> CapturedMembrane {
         let (tables, spec) = canonical_vault_caveat_spec();
         capture_membrane(&tables, &spec, &[0u64, 0x3, 100], &hidden, salt).unwrap()
+    }
+
+    /// A `PqTlsnFact` pin names a server and pins roots. The `zktls-oracle-price` receipt's fact
+    /// (`api.oracle.example`) discharges a pin of that name under its own root, and not under the
+    /// `otc-quote` fixture's root, for `otc.test`, or with the other receipt's chain.
+    #[test]
+    fn a_pqtlsn_fact_discharges_a_pin_naming_its_server_under_its_roots() {
+        use panzk_zktls::pqtlsn_receipt::verify_receipt;
+        const PRICE: &[u8] = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../panzk-zktls/tests/fixtures/pqtlsn/zktls-oracle-price.pqtlsn"
+        ));
+        const PRICE_PINS: &str = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../panzk-zktls/tests/fixtures/pqtlsn/zktls-oracle-price.pins.hex"
+        ));
+        const PRICE_ROOT: &[u8] = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../panzk-zktls/tests/fixtures/pqtlsn/zktls-oracle-price.root.der"
+        ));
+        const OTC: &[u8] = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../panzk-zktls/tests/fixtures/pqtlsn/otc-quote.pqtlsn"
+        ));
+        const OTC_PINS: &str = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../panzk-zktls/tests/fixtures/pqtlsn/otc-quote.pins.hex"
+        ));
+        const OTC_ROOT: &[u8] = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../panzk-zktls/tests/fixtures/pqtlsn/otc-quote.root.der"
+        ));
+        const SCHEMA: u64 = 0x5051_544C_534E;
+        let pins = |hex: &str| -> Vec<[u8; 32]> {
+            hex.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(|l| core::array::from_fn(|i| u8::from_str_radix(&l[2 * i..2 * i + 2], 16).unwrap()))
+                .collect()
+        };
+        let price = verify_receipt(PRICE, &pins(PRICE_PINS)).unwrap();
+        let fact = NotarizedFact::of(&price);
+        let at = price.statement.core.time_unix;
+        let pin = |name: &[u8], roots: &[&[u8]]| SemBusPredicatePin {
+            bus_schema: SCHEMA,
+            required_commit48: None,
+            kind: SemBusPredicateKind::PqTlsnFact {
+                seat_pins: pins(PRICE_PINS),
+                server_name: name.to_vec(),
+                trust_anchors: roots.iter().map(|r| r.to_vec()).collect(),
+                expected_template: Some(price.statement.core.template),
+                min_timestamp: at - 300,
+                max_timestamp: at + 300,
+            },
+        };
+        let discharge = |fact: NotarizedFact| SemBusPredicateDischarge {
+            commit48: pqtlsn_statement_commit48(SCHEMA, &price.statement_bytes),
+            payload: SemBusDischargePayload::PqTlsnFact(Box::new(fact)),
+        };
+        let ok = |d: &SemBusPredicateDischarge, p: &SemBusPredicatePin| d.verify(p, 0, BinZkProfile::Everyday80).is_ok();
+        let honest = discharge(fact.clone());
+        let named = pin(b"api.oracle.example", &[PRICE_ROOT]);
+        assert!(ok(&honest, &named));
+        assert!(ok(&honest, &pin(b"API.Oracle.example", &[OTC_ROOT, PRICE_ROOT])));
+        assert_eq!(SemBusPredicateDischarge::from_wire_bytes(&honest.to_wire_bytes()).unwrap(), honest);
+        assert_eq!(SemBusPredicatePin::from_wire_bytes(&named.to_wire_bytes()).unwrap(), named);
+
+        assert!(!ok(&honest, &pin(b"api.oracle.example", &[OTC_ROOT])));
+        assert!(!ok(&honest, &pin(b"otc.test", &[PRICE_ROOT])));
+        let otc = NotarizedFact::of(&verify_receipt(OTC, &pins(OTC_PINS)).unwrap());
+        let other_chain = discharge(NotarizedFact { certificate_chain: otc.certificate_chain, ..fact.clone() });
+        assert!(!ok(&other_chain, &pin(b"api.oracle.example", &[OTC_ROOT, PRICE_ROOT])));
+        let one_seat = discharge(NotarizedFact { signatures: fact.signatures[..1].to_vec(), ..fact });
+        assert!(!ok(&one_seat, &named));
     }
 
     #[test]

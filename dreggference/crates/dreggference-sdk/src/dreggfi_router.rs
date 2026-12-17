@@ -47,7 +47,7 @@ use dreggference_wire::coreceipt_flash::{
     PartialFillCoReceipt, ShieldedCoReceiptTerms,
     SCHEMA_CORECEIPT_FILL_V1, SCHEMA_PQTLSN_ORACLE_V1,
 };
-use dreggference_wire::interchain::{evm_pool_scope, layerless_spine_scope, pqtlsn_rail_scope};
+use dreggference_wire::interchain::{evm_pool_scope, layerless_spine_scope, pqtlsn_rail_scope, pqtlsn_server_name_hash};
 use dreggference_wire::pool5::{
     pool5_nullifier, pool5_scope, DrgPool5Note, Pool5Error, SparsePool5Tree,
     POOL5_NOTE_PREIMAGE_LEN, POOL5_RECENT_ROOTS_CAP,
@@ -75,7 +75,7 @@ use panzk_passkey::prf_custody::{
     FaceIdPrfCustody, GuardianPolicy, NoteDiscoveryEnvelope, PrfDirectoryEntry,
     MAX_NOTE_DISCOVERY_PLAINTEXT, NOTE_DISCOVERY_MAGIC,
 };
-use panzk_zktls::pqtlsn_receipt::{seat_pins_digest, SeatSignature};
+use panzk_zktls::pqtlsn_receipt::{seat_pins_digest, NotarizedFact};
 use panzk_zktls::ZkTlsError;
 use panzk_zkvm::bushel_host::PrincipalId;
 use panzk_zkvm::co_receipt::pqtlsn_statement_commit48;
@@ -203,10 +203,11 @@ pub enum ChainDomain {
         genesis_tip_root: [u8; 32],
     },
     /// Off-chain `pqtlsn` fiat/OTC rail, scoped by the digest of the pinned notary seat list
-    /// ([`seat_pins_digest`], the statement's `seat_keys`) and the attested server identity.
+    /// ([`seat_pins_digest`], the statement's `seat_keys`) and the server's name
+    /// ([`pqtlsn_server_name_hash`]).
     OffchainPqtlsn {
         seat_pins_digest: [u8; 32],
-        server_id: [u8; 32],
+        server_name_hash: [u8; 32],
     },
 }
 
@@ -230,8 +231,8 @@ impl ChainDomain {
             } => layerless_spine_scope(spine_id, genesis_tip_root),
             Self::OffchainPqtlsn {
                 seat_pins_digest,
-                server_id,
-            } => pqtlsn_rail_scope(seat_pins_digest, server_id),
+                server_name_hash,
+            } => pqtlsn_rail_scope(seat_pins_digest, server_name_hash),
         }
     }
 
@@ -262,7 +263,7 @@ impl ChainDomain {
                 out
             }
             Self::LayerlessSpine { spine_id, .. } => *spine_id,
-            Self::OffchainPqtlsn { server_id, .. } => *server_id,
+            Self::OffchainPqtlsn { server_name_hash, .. } => *server_name_hash,
         }
     }
 
@@ -2300,6 +2301,8 @@ pub struct PqtlsnOtcQuote {
 /// must name, and the venue's assets for that pair's two sides.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PqtlsnOtcTerms {
+    /// The desk's DNS name: the receipt's statement names it and its chain validates for it.
+    pub server_name: String,
     /// The attested request opens with these public bytes (for example
     /// `GET /v1/quote?pair=SOL-USDC&side=sell `).
     pub request_prefix: String,
@@ -2315,16 +2318,15 @@ pub struct PqtlsnOtcTerms {
 /// `pqtlsn` seats.
 ///
 /// `seat_pins` is the seat list (SHA3-256 of each seat's ML-DSA-87 key, seat by seat). A quote is
-/// accepted when its receipt verifies under those seats, its certificate chain validates to
-/// [`PqtlsnOtcTerms::trust_anchors`], its statement names the pinned server and
-/// a time in the freshness window, its request opens with [`PqtlsnOtcTerms::request_prefix`], and
+/// accepted when its receipt verifies under those seats, its statement names
+/// [`PqtlsnOtcTerms::server_name`] and its certificate chain validates for that name to
+/// [`PqtlsnOtcTerms::trust_anchors`], its statement's time is in the freshness window, its request opens with [`PqtlsnOtcTerms::request_prefix`], and
 /// its response is a JSON quote for [`PqtlsnOtcTerms::pair`]: the rate is
 /// `rate_num / rate_den` buy units per sell unit, up to `max_sell` sell units.
 #[derive(Clone)]
 pub struct PqtlsnOtcVenue {
     pub venue_id: String,
     pub seat_pins: Vec<[u8; 32]>,
-    pub expected_server_id: [u8; 32],
     pub min_timestamp: u64,
     pub max_timestamp: u64,
     pub terms: PqtlsnOtcTerms,
@@ -2351,7 +2353,6 @@ impl PqtlsnOtcVenue {
     pub fn new(
         venue_id: impl Into<String>,
         seat_pins: Vec<[u8; 32]>,
-        expected_server_id: [u8; 32],
         min_timestamp: u64,
         max_timestamp: u64,
         terms: PqtlsnOtcTerms,
@@ -2361,7 +2362,6 @@ impl PqtlsnOtcVenue {
         let mut venue = Self {
             venue_id: venue_id.into(),
             seat_pins,
-            expected_server_id,
             min_timestamp,
             max_timestamp,
             terms,
@@ -2385,10 +2385,10 @@ impl PqtlsnOtcVenue {
             self.terms.request_prefix.as_bytes(),
         )
             .map_err(zk)?;
-        let core = &call.verified.statement.core;
-        if !ct_eq_32(&core.server_id, &self.expected_server_id) {
-            return Err(DreggFiRouterError::ZkTls("pqtlsn server_id mismatch".into()));
+        if !call.verified.server_name.eq_ignore_ascii_case(self.terms.server_name.as_bytes()) {
+            return Err(DreggFiRouterError::ZkTls("pqtlsn quote names another server".into()));
         }
+        let core = &call.verified.statement.core;
         if core.time_unix < self.min_timestamp || core.time_unix > self.max_timestamp {
             return Err(DreggFiRouterError::ZkTls(
                 "pqtlsn quote timestamp outside freshness window".into(),
@@ -2475,7 +2475,7 @@ impl ExternalLiquidityVenue for PqtlsnOtcVenue {
     fn chain(&self) -> ChainDomain {
         ChainDomain::OffchainPqtlsn {
             seat_pins_digest: seat_pins_digest(&self.seat_pins),
-            server_id: self.expected_server_id,
+            server_name_hash: pqtlsn_server_name_hash(self.terms.server_name.as_bytes()),
         }
     }
 
@@ -4773,6 +4773,8 @@ impl OnionBlindRelayerIngress {
 /// the bank whose request opens with `request_prefix` and whose JSON response names the payment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PqtlsnFiatPaymentSpec {
+    /// The bank's DNS name: the receipt's statement names it and its chain validates for it.
+    pub server_name: String,
     /// The attested request opens with these public bytes (for example `GET /v1/transfers/`).
     pub request_prefix: String,
     /// Required `"status"` (e.g. `"COMPLETED"`).
@@ -4801,14 +4803,17 @@ pub struct VerifiedFiatPayment {
     /// ([`PqtlsnSessionReplayGuard`]).
     pub sid: [u8; 32],
     pub transcript_id: [u8; 32],
-    /// The signed statement and the seats' signatures, as a `PqTlsnFact` discharge carries them.
+    /// The signed statement's bytes.
     pub statement: Vec<u8>,
-    pub signatures: Vec<SeatSignature>,
+    /// The receipt's fact (signed message, chain, signatures), as a `PqTlsnFact` discharge
+    /// carries it.
+    pub fact: NotarizedFact,
 }
 
-/// Check `receipt` under `seat_pins`, its certificate chain validated to one of `trust_anchors`
-/// (DER roots the verifier pins), as the payer's confirmation of the payment `spec` names: the
-/// statement names `expected_server_id` and a time in `[min_timestamp, max_timestamp]`, the
+/// Check `receipt` under `seat_pins`, as the payer's confirmation of the payment `spec` names:
+/// the statement names `spec.server_name` and its certificate chain validates for that name to
+/// one of `trust_anchors` (DER roots the verifier pins), its time is in
+/// `[min_timestamp, max_timestamp]`, the
 /// request opens with `spec.request_prefix`, and the response's JSON `status`, `reference`,
 /// `recipient_iban_hash` and `currency` are the spec's and its `amount_cents` is at least
 /// `spec.min_amount_cents`. Settlement must also consume the session exactly once.
@@ -4816,17 +4821,16 @@ pub fn verify_fiat_payment_receipt(
     receipt: &[u8],
     seat_pins: &[[u8; 32]],
     trust_anchors: &[Vec<u8>],
-    expected_server_id: &[u8; 32],
     min_timestamp: u64,
     max_timestamp: u64,
     spec: &PqtlsnFiatPaymentSpec,
 ) -> Result<VerifiedFiatPayment, DreggFiRouterError> {
     let zk = |e: ZkTlsError| DreggFiRouterError::ZkTls(format!("pqtlsn payment receipt: {e:?}"));
     let call = NotarizedJsonCall::read(receipt, seat_pins, trust_anchors, spec.request_prefix.as_bytes()).map_err(zk)?;
-    let st = &call.verified.statement;
-    if !ct_eq_32(&st.core.server_id, expected_server_id) {
-        return Err(DreggFiRouterError::ZkTls("pqtlsn server_id mismatch".into()));
+    if !call.verified.server_name.eq_ignore_ascii_case(spec.server_name.as_bytes()) {
+        return Err(DreggFiRouterError::ZkTls("pqtlsn payment receipt names another server".into()));
     }
+    let st = &call.verified.statement;
     if st.core.time_unix < min_timestamp || st.core.time_unix > max_timestamp {
         return Err(DreggFiRouterError::ZkTls(
             "pqtlsn statement timestamp outside the escrow's window".into(),
@@ -4859,7 +4863,7 @@ pub fn verify_fiat_payment_receipt(
         sid: st.core.sid,
         transcript_id: st.transcript_id,
         statement: call.statement_bytes().to_vec(),
-        signatures: call.seat_signatures(),
+        fact: call.fact(),
     })
 }
 

@@ -228,10 +228,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut pqtlsn_otc = PqtlsnOtcVenue::new(
         "pqtlsn-otc-sol-usdc",
         pins,
-        notarized.statement.core.server_id,
         at - 1_000,
         at + 1_000,
         PqtlsnOtcTerms {
+            server_name: "otc.test".to_string(),
             request_prefix: "GET /v1/quote?pair=SOL-USDC&side=sell ".to_string(),
             trust_anchors: vec![OTC_ROOT.to_vec()],
             pair: "SOL-USDC".to_string(),

@@ -29,6 +29,11 @@
 //! The WebPKI chain is checked separately ([`verify_chain`], this crate's path validation), under
 //! roots the verifier chooses: the seats' roots are not in the statement.
 //!
+//! A [`NotarizedFact`] is a receipt without its records: the signed message, the chain and the
+//! seats' signatures. [`NotarizedFact::verify`] runs the same checks on it (seats, the preimage
+//! naming the server and its key, the leaf carrying that key, the chain to the verifier's roots),
+//! so a consumer of a fact names a server and pins roots, never a leaf key.
+//!
 //! Consumers that read a response today read it from the disclosed `SATS_0`
 //! ([`VerifiedReceipt::response`]); the witnessed-call proof (`PanZk.WitnessedCall.Statement`,
 //! whose witness [`witness`] produces) replaces that disclosure with a proof about the hidden
@@ -297,12 +302,7 @@ pub fn verify_receipt(bytes: &[u8], pins: &[[u8; 32]]) -> Result<VerifiedReceipt
         .filter_map(|s| receipt.seat_keys.get(s.seat).map(|k| SeatSignature { seat: s.seat, public_key: k.clone(), signature: s.signature.clone() }))
         .collect();
     let (_, signers) = verify_signed_statement(signed.signed, pins, &signatures)?;
-    // The server: the carried leaf is the key the seats verified.
-    let Some(leaf) = receipt.certificate_chain.first() else { return refused("the receipt carries no certificate") };
-    let (_, cert) = x509_parser::parse_x509_certificate(leaf).or_else(|_| refused("the leaf certificate does not parse"))?;
-    if crate::key_schedule::spki_sha256(cert.public_key().raw) != signed.server_key {
-        return refused("the leaf certificate's key is not the one the seats verified");
-    }
+    check_leaf_key(&receipt.certificate_chain, &signed.server_key)?;
     // The hellos the seats hashed.
     let (Some(hellos), Some(t)) = (&receipt.hellos, &signed.transcript) else { return refused("a shared-handshake receipt carries its hellos") };
     let hello_hash: [u8; 32] = sha2::Sha256::new().chain_update(&hellos.client_hello).chain_update(&hellos.server_hello).finalize().into();
@@ -365,18 +365,105 @@ pub fn verify_receipt(bytes: &[u8], pins: &[[u8; 32]]) -> Result<VerifiedReceipt
     })
 }
 
-/// Re-validate the receipt's certificate chain for its server name at the statement's time under
-/// `anchors`, the verifier's own DER trust anchors (the seats' roots are not in the statement):
-/// a WebPKI server-authentication path to an anchor
-/// (`tee_verify_core::x509_chain::verify_server_auth_chain`) and a leaf naming the server.
-pub fn verify_chain(v: &VerifiedReceipt, anchors: &[Vec<u8>]) -> Result<(), ZkTlsError> {
-    let chain: Vec<&[u8]> = v.receipt.certificate_chain.iter().map(Vec::as_slice).collect();
-    let Some(leaf) = chain.first() else { return refused("the receipt carries no certificate") };
-    let at = i64::try_from(v.statement.core.time_unix).or_else(|_| refused("the statement's time is out of range"))?;
+/// The chain's leaf certificate carries the key the seats verified: SHA-256 of its
+/// SubjectPublicKeyInfo is the signed `server_key`.
+fn check_leaf_key(certificate_chain: &[Vec<u8>], server_key: &[u8; 32]) -> Result<(), ZkTlsError> {
+    let Some(leaf) = certificate_chain.first() else { return refused("no certificate is carried") };
+    let (_, cert) = x509_parser::parse_x509_certificate(leaf).or_else(|_| refused("the leaf certificate does not parse"))?;
+    if crate::key_schedule::spki_sha256(cert.public_key().raw) != *server_key {
+        return refused("the leaf certificate's key is not the one the seats verified");
+    }
+    Ok(())
+}
+
+/// Validate `certificate_chain` for `server_name` at `time_unix` under `anchors`, the verifier's
+/// own DER trust anchors (the seats' roots are not in the statement): a WebPKI
+/// server-authentication path to an anchor (`tee_verify_core::x509_chain::verify_server_auth_chain`)
+/// and a leaf naming the server.
+fn verify_server_chain(certificate_chain: &[Vec<u8>], server_name: &[u8], time_unix: u64, anchors: &[Vec<u8>]) -> Result<(), ZkTlsError> {
+    let chain: Vec<&[u8]> = certificate_chain.iter().map(Vec::as_slice).collect();
+    let Some(leaf) = chain.first() else { return refused("no certificate is carried") };
+    let at = i64::try_from(time_unix).or_else(|_| refused("the statement's time is out of range"))?;
     tee_verify_core::x509_chain::verify_server_auth_chain(&chain, anchors, at)
         .map_err(|e| ZkTlsError::Handshake(format!("the chain does not verify to an anchor at the statement's time: {e}")))?;
     let leaf = tee_verify_core::x509_chain::parse_cert(leaf).map_err(ZkTlsError::Handshake)?;
-    crate::key_schedule::check_leaf_for_server_name(&leaf, &v.server_name)
+    crate::key_schedule::check_leaf_for_server_name(&leaf, server_name)
+}
+
+/// Re-validate the receipt's certificate chain for its server name at the statement's time under
+/// `anchors`, the verifier's own DER trust anchors (see [`verify_server_chain`]).
+pub fn verify_chain(v: &VerifiedReceipt, anchors: &[Vec<u8>]) -> Result<(), ZkTlsError> {
+    verify_server_chain(&v.receipt.certificate_chain, &v.server_name, v.statement.core.time_unix, anchors)
+}
+
+/// A notarized fact without its records: the signed message (the statement and its preimage,
+/// which names the server and its key), the server's certificate chain and the seats'
+/// signatures on the statement. It is what an application carries to show what a pqtlsn
+/// session's statement says about a server under roots the reader chooses, revealing neither the
+/// records nor a traffic secret.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotarizedFact {
+    pub signed_message: Vec<u8>,
+    pub certificate_chain: Vec<Vec<u8>>,
+    pub signatures: Vec<SeatSignature>,
+}
+
+/// A [`NotarizedFact`] that verified ([`NotarizedFact::verify`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedFact {
+    /// The statement the seats signed, and its bytes as signed.
+    pub statement: Shared,
+    pub statement_bytes: Vec<u8>,
+    /// The DNS name the chain was validated for, as the signed preimage states it.
+    pub server_name: Vec<u8>,
+    /// SHA-256 of the leaf certificate's SubjectPublicKeyInfo.
+    pub server_key: [u8; 32],
+    /// The seats whose signature verified.
+    pub signers: Vec<usize>,
+}
+
+impl NotarizedFact {
+    /// The fact a verified receipt carries.
+    #[must_use]
+    pub fn of(v: &VerifiedReceipt) -> Self {
+        let r = &v.receipt;
+        Self {
+            signed_message: r.signed_message.clone(),
+            certificate_chain: r.certificate_chain.clone(),
+            signatures: r
+                .signatures
+                .iter()
+                .filter_map(|s| r.seat_keys.get(s.seat).map(|k| SeatSignature { seat: s.seat, public_key: k.clone(), signature: s.signature.clone() }))
+                .collect(),
+        }
+    }
+
+    /// The statement at the head of the signed message, as the seats signed it.
+    pub fn statement_bytes(&self) -> Result<&[u8], ZkTlsError> {
+        Signed::parse(&PqtlsnKeccak, &self.signed_message)
+            .map(|s| s.signed)
+            .or_else(|e| refused(format!("the signed message does not parse: {e:?}")))
+    }
+
+    /// Check the fact under `pins` and the verifier's `anchors`: the signed message parses and its
+    /// preimage hashes to the statement's `server_id` (the server's name and key), at least the
+    /// statement's threshold of the pinned seats signed the statement
+    /// ([`verify_signed_statement`]), the chain's leaf carries that key, and the chain validates
+    /// for that name at the statement's time to one of `anchors` ([`verify_server_chain`]).
+    pub fn verify(&self, pins: &[[u8; 32]], anchors: &[Vec<u8>]) -> Result<VerifiedFact, ZkTlsError> {
+        let signed = Signed::parse(&PqtlsnKeccak, &self.signed_message)
+            .or_else(|e| refused(format!("the signed message does not parse: {e:?}")))?;
+        let (statement, signers) = verify_signed_statement(signed.signed, pins, &self.signatures)?;
+        check_leaf_key(&self.certificate_chain, &signed.server_key)?;
+        verify_server_chain(&self.certificate_chain, signed.server_name, statement.core.time_unix, anchors)?;
+        Ok(VerifiedFact {
+            statement,
+            statement_bytes: signed.signed.to_vec(),
+            server_name: signed.server_name.to_vec(),
+            server_key: signed.server_key,
+            signers,
+        })
+    }
 }
 
 /// The public instance of a witnessed call that the receipt fixes

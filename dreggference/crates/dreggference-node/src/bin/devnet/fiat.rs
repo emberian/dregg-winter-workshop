@@ -7,7 +7,8 @@
 //!   one transaction: from then on the program holds the escrow note's spend.
 //! * Settlement (onion route 3): the taker sends the bank's `pqtlsn` receipt, the payment the
 //!   escrow pins (`payment_terms`) and the opening of its proceeds note, which the statement's
-//!   context names. As the operator of the devnet seats, the relay checks the receipt's response
+//!   context names. As the operator of the devnet seats, the relay checks the receipt for the
+//!   payment's bank name under `config.json` `fiat_trust_anchors_der_b64` and its response
 //!   against the payment ([`verify_fiat_payment_receipt`]) and endorses, for each seat whose
 //!   ML-DSA-87 signature on the statement checks, with that seat's Jorts key; then it posts the
 //!   statement and releases. The program decides each step (`FiatRelease`).
@@ -253,6 +254,7 @@ pub(super) fn handle_escrow(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u
 fn payment_spec(v: &Value, total_sell: u64) -> Result<PqtlsnFiatPaymentSpec, (u16, Value)> {
     let text = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string).ok_or_else(|| bad(format!("missing payment.{k}")));
     Ok(PqtlsnFiatPaymentSpec {
+        server_name: text("server_name")?,
         request_prefix: text("request_prefix")?,
         expected_status: text("expected_status")?,
         expected_reference: text("expected_reference")?,
@@ -309,7 +311,7 @@ pub(super) fn handle_settlement(state: &Arc<Mutex<DaemonState>>, body: &Value) -
         Err(err) => return (500, json!({"error": format!("config.json fiat_trust_anchors_der_b64: {err}")})),
     };
     let paid = match verify_fiat_payment_receipt(
-        &receipt, &st.pqtlsn_seats.seat_pins, &anchors, &e.spec.server_id, e.spec.not_before, e.spec.not_after, &payment,
+        &receipt, &st.pqtlsn_seats.seat_pins, &anchors, e.spec.not_before, e.spec.not_after, &payment,
     ) {
         Ok(p) => p,
         Err(err) => return bad(format!("pqtlsn payment receipt refused: {err:?}")),
@@ -322,7 +324,7 @@ pub(super) fn handle_settlement(state: &Arc<Mutex<DaemonState>>, body: &Value) -
     if facts != fact::ALL {
         return bad(format!("the statement does not release this escrow to this proceeds note (facts {facts:#04x})"));
     }
-    let signers = match verify_signed_statement(&paid.statement, &st.pqtlsn_seats.seat_pins, &paid.signatures) {
+    let signers = match verify_signed_statement(&paid.statement, &st.pqtlsn_seats.seat_pins, &paid.fact.signatures) {
         Ok((_, s)) => s,
         Err(err) => return bad(format!("seat signatures: {err:?}")),
     };
