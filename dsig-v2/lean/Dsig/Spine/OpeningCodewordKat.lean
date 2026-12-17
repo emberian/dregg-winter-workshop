@@ -47,7 +47,13 @@ def agrees (line : String) : Bool :=
 
 #guard codewordLines.length == 2 && codewordLines.all agrees
 
+/-- `line` with its last hexadecimal digit changed. -/
+def changed (line : String) : String :=
+  match line.toList.reverse with
+  | c :: rest => String.ofList ((if c == '0' then '1' else '0') :: rest).reverse
+  | [] => line
+
 -- A case whose last codeword digit is changed does not agree.
-#guard codewordLines.all fun l => !agrees (l.dropRight 1 ++ (if l.back == '0' then "1" else "0"))
+#guard codewordLines.all fun l => !agrees (changed l)
 
 end Dsig.Spine.OpeningCodewordKat
