@@ -266,31 +266,54 @@ Per term, what each number rests on:
 | Solana compute units and transactions | `solcost` run16 prices (one run; opening part only: queries x trees x 4,307 + uploads) |
 | EVM gas | calldata only (16 gas a byte); the binary-field verifier's work per query on the EVM is not modelled |
 
-### Rows by destination (`Dsig.Cost.Profile`, `Dsig.ConcreteSecurity.CommonRows`)
+### Rows by destination (`Dsig.Cost.Profile`; `EverydayRows`, `CommonRows`)
 
-`Destination.chain` values one-core proving at 10 ms a kilobyte (bytes first), `offchain` at 0.3 ms
-a kilobyte (prover first); `bestFor d n target` minimises expected bytes plus prover time at that
-exchange over rates 1/2 to 1/512, the grinding levels and every schedule. Consumers pick by
-destination: `commonChainRows` / `commonHidingChainRows` for proofs posted to or verified on a
-chain; `commonOffchainRows` / `commonHidingOffchainRows` for proofs only folded or joined off
-chain. `cost-model profile <lo> <hi>` prints the table; transparent, one claim, opening only:
+The chooser `bestFor d n target` searches rates 1/2 to 1/512, the grinding levels (to 30 bits) and
+every schedule. `chain` takes the fewest expected bytes among rows whose prover wall time is at most
+`chainProverCap` (4) times the fastest row's, ties to fewer Solana compute units, then to less time
+(ember: bytes first on chain); `offchain` the least bytes plus prover time at 0.3 ms a kilobyte.
+Prover time is the opening's commitment and opening on one core (`Timing.runHead`, refitted after
+`ca708129f`) plus the expected grinding over 10 threads (`grindThreadsBox`: grinding runs on idle
+cores). Consumers pick by tier and destination: `everydayChainRows` / `everydayHidingChainRows` and
+the off-chain sets (the default tier), `commonChainRows` and the rest (comparison only).
 
-| bits | today, Classical128 (48 B) | common128, chain | common128, off chain |
-|---|---|---|---|
-| 2^18 | 1/8 q134 51 KB 1 ms, 0.59M CU 14 tx | 1/256 q29 25 KB 18 ms, 0.13M CU 7 tx | 1/16 q60 32 KB 1 ms, 0.27M CU 9 tx |
-| 2^20 | 1/8 q127 82 KB 4 ms, 0.56M CU 22 tx | 1/128 q33 41 KB 38 ms, 0.15M CU 11 tx | 1/8 q80 57 KB 4 ms, 0.36M CU 16 tx |
-| 2^22 | 1/4 q181 156 KB 24 ms, 1.59M CU 41 tx | 1/64 q38 58 KB 93 ms, 0.34M CU 16 tx | 1/8 q80 85 KB 17 ms, 0.71M CU 23 tx |
-| 2^24 | 1/8 q120 186 KB 85 ms, 1.07M CU 49 tx | 1/32 q46 85 KB 206 ms, 0.61M CU 23 tx | 1/4 q121 146 KB 54 ms, 1.59M CU 39 tx |
-| 2^26 | 1/16 q88 207 KB 527 ms, 1.18M CU 55 tx | 1/16 q57 122 KB 493 ms, 0.76M CU 33 tx | 1/2 q246 307 KB 178 ms, 4.30M CU 81 tx |
-| 2^28 | 1/8 q116 309 KB 1.47 s, 1.56M CU 82 tx | 1/8 q76 181 KB 1.30 s, 1.35M CU 48 tx | 1/2 q234 392 KB 0.73 s, 4.11M CU 103 tx |
-| 2^30 | 1/8 q116 378 KB 6.07 s, 2.07M CU 100 tx | 1/4 q113 288 KB 3.80 s, 2.49M CU 76 tx | 1/2 q234 497 KB 2.97 s, 5.14M CU 131 tx |
+`cost-model profile 13 40` at 2026-12-17 (`~/.dww-xbus/costmodel/profile-13-40-v2.tsv`); one claim,
+opening only, `GF(2^320)` symbols, each tier at its own digest; Solana opening compute units and
+upload transactions at `solcost`'s run16 prices; calldata at 16 gas a byte:
 
-Prover times include the expected grinding (today's 2^30 row grinds 24 bits: 0.58 s of its 6.07 s).
-Calldata gas is 16 gas a byte of the column's bytes. The whole table 2^18-2^30 with the hiding
-leads is `cost-model profile 18 30`. The chain rows are 37-50% of today's bytes up to 2^24 (at more prover time: tens of milliseconds
-where today's rows take a few), 58-59% at 2^25-2^26 at the same prover time, and 59-76% from 2^27
-at less. Every chain row's opening from 2^18 to 2^30 is under the 300 KiB the Ethereum requirement
-allows a whole proof.
+chain:
+
+| bits | today (Everyday80 on Classical128 rows, 48 B) | Everyday80 | common128 (comparison) | Classical128 |
+|---|---|---|---|---|
+| 2^16 | 1/2 q452 pow8: 22.5 KB (d48), 1 ms, 1.95M CU 6 tx, 0.36M gas | 1/256 q42 pow16: 22.1 KB (d32), 4 ms, 0.19M CU 6 tx, 0.35M gas | 1/128 q33 pow18: 18.1 KB (d32), 3 ms, 0.15M CU 5 tx, 0.29M gas | 1/2 q423 pow20: 22.4 KB (d48), 4 ms, 1.83M CU 6 tx, 0.36M gas |
+| 2^18 | 1/8 q134 pow0: 51.0 KB (d48), 2 ms, 0.59M CU 14 tx, 0.82M gas | 1/128 q48 pow12: 33.0 KB (d32), 10 ms, 0.21M CU 9 tx, 0.53M gas | 1/128 q33 pow16: 26.2 KB (d32), 10 ms, 0.15M CU 7 tx, 0.42M gas | 1/128 q52 pow16: 41.0 KB (d48), 10 ms, 0.23M CU 11 tx, 0.66M gas |
+| 2^20 | 1/8 q127 pow8: 82.1 KB (d48), 7 ms, 0.56M CU 22 tx, 1.31M gas | 1/64 q55 pow16: 53.4 KB (d32), 22 ms, 0.25M CU 15 tx, 0.86M gas | 1/64 q39 pow16: 43.8 KB (d32), 22 ms, 0.35M CU 12 tx, 0.70M gas | 1/64 q60 pow16: 63.7 KB (d48), 22 ms, 0.27M CU 17 tx, 1.02M gas |
+| 2^22 | 1/4 q181 pow18: 155.7 KB (d48), 16 ms, 1.59M CU 41 tx, 2.49M gas | 1/32 q66 pow16: 82.2 KB (d32), 48 ms, 0.59M CU 22 tx, 1.32M gas | 1/32 q45 pow20: 62.4 KB (d32), 51 ms, 0.40M CU 17 tx, 1.00M gas | 1/32 q71 pow20: 103.8 KB (d48), 51 ms, 0.63M CU 28 tx, 1.66M gas |
+| 2^24 | 1/8 q120 pow18: 185.8 KB (d48), 65 ms, 1.07M CU 49 tx, 2.97M gas | 1/16 q82 pow20: 124.8 KB (d32), 109 ms, 1.08M CU 33 tx, 2.00M gas | 1/16 q55 pow22: 91.8 KB (d32), 119 ms, 0.73M CU 25 tx, 1.47M gas | 1/16 q87 pow22: 154.1 KB (d48), 119 ms, 0.78M CU 41 tx, 2.47M gas |
+| 2^26 | 1/16 q88 pow20: 207.2 KB (d48), 411 ms, 1.18M CU 55 tx, 3.32M gas | 1/16 q82 pow18: 161.5 KB (d32), 409 ms, 1.09M CU 43 tx, 2.58M gas | 1/16 q57 pow18: 122.0 KB (d32), 409 ms, 0.76M CU 33 tx, 1.95M gas | 1/16 q90 pow18: 210.8 KB (d48), 409 ms, 1.21M CU 56 tx, 3.37M gas |
+| 2^28 | 1/8 q116 pow22: 308.6 KB (d48), 922 ms, 1.56M CU 82 tx, 4.94M gas | 1/8 q107 pow26: 237.4 KB (d32), 1.14 s, 1.89M CU 63 tx, 3.80M gas | 1/8 q70 pow26: 169.9 KB (d32), 1.14 s, 1.24M CU 45 tx, 2.72M gas | 1/8 q113 pow26: 302.5 KB (d48), 1.14 s, 1.52M CU 80 tx, 4.84M gas |
+| 2^30 | 1/8 q116 pow24: 378.1 KB (d48), 3.74 s, 2.07M CU 100 tx, 6.05M gas | 1/8 q106 pow28: 290.0 KB (d32), 4.61 s, 1.88M CU 77 tx, 4.64M gas | 1/8 q69 pow28: 203.6 KB (d32), 4.61 s, 1.23M CU 54 tx, 3.26M gas | 1/8 q113 pow28: 369.8 KB (d48), 4.61 s, 2.02M CU 98 tx, 5.92M gas |
+
+off chain:
+
+| bits | today (Everyday80 on Classical128 rows, 48 B) | Everyday80 | common128 (comparison) | Classical128 |
+|---|---|---|---|---|
+| 2^16 | 1/2 q452 pow8: 22.5 KB (d48), 1 ms, 1.95M CU 6 tx, 0.36M gas | 1/2 q404 pow8: 22.2 KB (d32), 1 ms, 1.74M CU 6 tx, 0.36M gas | 1/32 q50 pow12: 19.9 KB (d32), 1 ms, 0.22M CU 6 tx, 0.32M gas | 1/2 q452 pow8: 22.5 KB (d48), 1 ms, 1.95M CU 6 tx, 0.36M gas |
+| 2^18 | 1/8 q134 pow0: 51.0 KB (d48), 2 ms, 0.59M CU 14 tx, 0.82M gas | 1/16 q84 pow12: 37.6 KB (d32), 3 ms, 0.37M CU 10 tx, 0.60M gas | 1/16 q60 pow12: 31.9 KB (d32), 3 ms, 0.27M CU 9 tx, 0.51M gas | 1/16 q91 pow16: 46.0 KB (d48), 3 ms, 0.40M CU 13 tx, 0.74M gas |
+| 2^20 | 1/8 q127 pow8: 82.1 KB (d48), 7 ms, 0.56M CU 22 tx, 1.31M gas | 1/8 q112 pow12: 68.6 KB (d32), 7 ms, 0.50M CU 19 tx, 1.10M gas | 1/8 q77 pow16: 56.2 KB (d32), 7 ms, 0.34M CU 15 tx, 0.90M gas | 1/16 q91 pow16: 72.4 KB (d48), 9 ms, 0.41M CU 20 tx, 1.16M gas |
+| 2^22 | 1/4 q181 pow18: 155.7 KB (d48), 16 ms, 1.59M CU 41 tx, 2.49M gas | 1/8 q110 pow16: 103.8 KB (d32), 20 ms, 0.97M CU 28 tx, 1.66M gas | 1/8 q77 pow16: 82.8 KB (d32), 20 ms, 0.68M CU 22 tx, 1.32M gas | 1/8 q121 pow16: 130.9 KB (d48), 20 ms, 1.07M CU 35 tx, 2.09M gas |
+| 2^24 | 1/8 q120 pow18: 185.8 KB (d48), 65 ms, 1.07M CU 49 tx, 2.97M gas | 1/4 q167 pow16: 183.6 KB (d32), 44 ms, 2.20M CU 49 tx, 2.94M gas | 1/4 q117 pow16: 142.1 KB (d32), 44 ms, 1.54M CU 38 tx, 2.27M gas | 1/4 q181 pow16: 231.0 KB (d48), 44 ms, 1.61M CU 61 tx, 3.70M gas |
+| 2^26 | 1/16 q88 pow20: 207.2 KB (d48), 411 ms, 1.18M CU 55 tx, 3.32M gas | 1/2 q334 pow16: 392.6 KB (d32), 103 ms, 4.39M CU 104 tx, 6.28M gas | 1/2 q233 pow18: 294.3 KB (d32), 103 ms, 4.07M CU 78 tx, 4.71M gas | 1/4 q179 pow18: 317.1 KB (d48), 147 ms, 2.38M CU 84 tx, 5.07M gas |
+| 2^28 | 1/8 q116 pow22: 308.6 KB (d48), 922 ms, 1.56M CU 82 tx, 4.94M gas | 1/2 q332 pow18: 514.0 KB (d32), 347 ms, 5.82M CU 136 tx, 8.22M gas | 1/2 q229 pow18: 385.1 KB (d32), 347 ms, 4.02M CU 102 tx, 6.16M gas | 1/2 q363 pow18: 666.3 KB (d48), 347 ms, 6.39M CU 176 tx, 10.66M gas |
+| 2^30 | 1/8 q116 pow24: 378.1 KB (d48), 3.74 s, 2.07M CU 100 tx, 6.05M gas | 1/2 q332 pow18: 657.9 KB (d32), 1.28 s, 7.28M CU 173 tx, 10.53M gas | 1/2 q229 pow18: 488.4 KB (d32), 1.28 s, 5.03M CU 129 tx, 7.81M gas | 1/2 q363 pow18: 851.4 KB (d48), 1.28 s, 6.42M CU 224 tx, 13.62M gas |
+
+No Everyday80 chain row is bigger than today's row of its size (2^24: 125 against 186 KB; 2^30:
+290 against 378 KB); the Everyday80 and common128 chain rows are under the 300 KiB the Ethereum requirement allows a
+whole proof at every size to 2^30; today's rows exceed it from 2^28 (309 KB), Classical128's from 2^29. The chain rows spend more prover time than
+today's where grinding buys bytes (2^30: 4.6 s against 3.7 s, 28 bits on 10 threads), within the
+cap. Off chain the chooser takes rate 1/2 from 2^26 (Everyday80: 103 ms at 2^26 against 411 ms
+today, at 1.9x the bytes). Over `GF(2^192)` the Everyday80 and common128 rows keep their query
+counts and lose another 16-18% of their bytes ("The challenge field's width by tier").
 
 ### 32-byte digests, priced
 
