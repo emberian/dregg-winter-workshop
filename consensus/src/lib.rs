@@ -16,6 +16,9 @@ pub mod delta;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod deployment;
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "bin/eth_replay/mod.rs"]
+pub mod ethereum;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod footer;
 pub mod query;
 

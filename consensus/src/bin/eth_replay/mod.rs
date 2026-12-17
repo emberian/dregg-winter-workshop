@@ -182,11 +182,30 @@ fn fulu(w: &Value) -> Check<&Value> {
     require(w["version"] == "fulu", "fork")?;
     Ok(&w["data"])
 }
-fn bootstrap(w: &Value) -> Check<Vec<PublicKey>> {
+/// Receiver-owned finalized beacon checkpoint, genesis validators root and
+/// cutoff. Limit acceptance to the Fulu fork and a short trusted interval.
+#[derive(Debug, Clone, Copy)]
+pub struct Anchor {
+    pub beacon: Word,
+    pub slot: u64,
+    pub genesis: Word,
+    pub observed: u64,
+}
+
+pub fn historical_mainnet() -> Anchor {
+    Anchor {
+        beacon: fixed(CHECKPOINT),
+        slot: ANCHOR,
+        genesis: fixed(GENESIS),
+        observed: OBSERVED,
+    }
+}
+
+fn bootstrap(w: &Value, pin: Anchor) -> Check<Vec<PublicKey>> {
     let d = fulu(w)?;
     let h = &d["header"];
-    require(header(h)? == fixed(CHECKPOINT), "anchor")?;
-    require(number(&h["beacon"]["slot"])? == ANCHOR, "slot")?;
+    require(header(h)? == pin.beacon, "anchor")?;
+    require(number(&h["beacon"]["slot"])? == pin.slot, "slot")?;
     committee(
         d,
         word(&h["beacon"]["state_root"])?,
@@ -204,7 +223,9 @@ fn advance<'a>(
     w: &'a Value,
     previous: u64,
     keys: &[PublicKey],
+    period: u64,
     handoff: bool,
+    pin: Anchor,
 ) -> Check<Advance<'a>> {
     let d = fulu(w)?;
     let a = &d["attested_header"];
@@ -213,10 +234,9 @@ fn advance<'a>(
     let att = number(&a["beacon"]["slot"])?;
     let fin = number(&f["beacon"]["slot"])?;
     require(
-        OBSERVED >= sig && sig > att && att >= fin && fin > previous,
+        pin.observed >= sig && sig > att && att >= fin && fin > previous,
         "slots",
     )?;
-    let period = previous / PERIOD + u64::from(!handoff);
     require(
         sig / PERIOD == period && att / PERIOD == period && fin / PERIOD == period,
         "period",
@@ -249,8 +269,8 @@ fn advance<'a>(
         .map(|(_, k)| k)
         .collect();
     require(3 * participating.len() >= 2 * 512, "quorum")?;
-    require(411392 * 32 < sig && sig <= OBSERVED, "domain fork")?;
-    let fork = pair(padded(&[6, 0, 0, 0]), fixed(GENESIS));
+    require(411392 * 32 < sig && sig <= pin.observed, "domain fork")?;
+    let fork = pair(padded(&[6, 0, 0, 0]), pin.genesis);
     let mut domain = [0; 32];
     domain[0] = 7;
     domain[4..].copy_from_slice(&fork[..28]);
@@ -281,6 +301,51 @@ fn advance<'a>(
         participants: participating.len(),
     })
 }
+/// Returned only after authenticating the finalized SSZ branch, execution
+/// payload and aggregate signature. An attested execution hash is insufficient.
+#[derive(Debug)]
+pub struct Finalized {
+    pub slot: u64,
+    pub beacon: Word,
+    pub block: Word,
+}
+
+fn checked<'a>(pin: Anchor, d: &'a Value) -> Check<(Option<Advance<'a>>, Advance<'a>)> {
+    require(
+        pin.observed > pin.slot && pin.observed - pin.slot <= 2 * PERIOD,
+        "trust interval",
+    )?;
+    let keys = bootstrap(&d["bootstrap"], pin)?;
+    let period = pin.slot / PERIOD;
+    let first = d
+        .get("update")
+        .map(|w| advance(w, pin.slot, &keys, period, true, pin))
+        .transpose()?;
+    let last = match &first {
+        Some(first) => advance(
+            &d["finality"],
+            first.slot,
+            first.next.as_ref().ok_or("handoff")?,
+            period + 1,
+            false,
+            pin,
+        )?,
+        None => advance(&d["finality"], pin.slot, &keys, period, false, pin)?,
+    };
+    Ok((first, last))
+}
+
+pub fn finalized(pin: Anchor, evidence: &[u8]) -> Check<Finalized> {
+    require(evidence.len() <= 192 * 1024, "update budget")?;
+    let d: Value = serde_json::from_slice(evidence).map_err(|_| "update JSON")?;
+    let (_, last) = checked(pin, &d)?;
+    Ok(Finalized {
+        slot: last.slot,
+        beacon: header(&d["finality"]["data"]["finalized_header"])?,
+        block: word(&last.execution["block_hash"])?,
+    })
+}
+
 fn be_u64(b: &[u8]) -> Check<u64> {
     require(
         b.len() <= 8 && b.first() != Some(&0),
@@ -342,14 +407,8 @@ fn transfer(fields: &[Vec<u8>], d: &Value) -> Check<u64> {
     be_u64(body[6].bytes()?)
 }
 fn replay(d: &Value) -> Check<String> {
-    let keys = bootstrap(&d["bootstrap"])?;
-    let first = advance(&d["update"], ANCHOR, &keys, true)?;
-    let last = advance(
-        &d["finality"],
-        first.slot,
-        first.next.as_ref().ok_or("handoff")?,
-        false,
-    )?;
+    let (first, last) = checked(historical_mainnet(), d)?;
+    let first = first.ok_or("handoff")?;
     let p = parent(last.execution, &d["headers"])?;
     let value = transfer(&p, d)?;
     Ok(format!("Finalized beacon slots {} ({}/512), {} ({}/512)\nFinalized EL {} {}\nEL {} index 2, success, {} wei",first.slot,first.participants,last.slot,last.participants,number(&last.execution["block_number"])?,last.execution["block_hash"].as_str().ok_or("block hash")?,be_u64(&p[8])?,value))
@@ -392,11 +451,19 @@ fn controls(d: &Value) -> Check<()> {
             "negative control classification",
         )?;
     }
-    let keys = bootstrap(&d["bootstrap"])?;
-    let first = advance(&d["update"], ANCHOR, &keys, true)?;
+    let pin = historical_mainnet();
+    let keys = bootstrap(&d["bootstrap"], pin)?;
+    let first = advance(&d["update"], ANCHOR, &keys, ANCHOR / PERIOD, true, pin)?;
     require(
         matches!(
-            advance(&d["finality"], first.slot, &keys, false),
+            advance(
+                &d["finality"],
+                first.slot,
+                &keys,
+                ANCHOR / PERIOD + 1,
+                false,
+                pin
+            ),
             Err("aggregate")
         ),
         "old committee control",

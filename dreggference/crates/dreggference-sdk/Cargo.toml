@@ -34,6 +34,13 @@ solana-transaction = { version = "4.1.5", features = ["verify", "wincode"] }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+dreggference-eth-checkpoint = { path = "../dreggference-eth-checkpoint" }
+solana-program-runtime = "4.3.2"
+solana-transaction-error = "3.4.0"
+serde_json = "1"
+blst = "0.3"
+sha2 = "0.10"
+hex = "0.4"
 dragons-breath-condenser = { path = "../../../dragons-breath/crates/dragons-breath-condenser" }
 dragons-breath-core = { path = "../../../dragons-breath/crates/dragons-breath-core", features = ["std"] }
 dreggference-node = { path = "../dreggference-node", features = ["litesvm-harness"] }

@@ -1,0 +1,10 @@
+[package]
+name = "dreggference-eth-checkpoint"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+checkpoint-relay = { path = "../../../consensus" }
+dreggference-wire = { path = "../dreggference-wire" }
+solana-program-runtime = { version = "4.3.2", features = ["agave-unstable-api"] }
