@@ -2,10 +2,10 @@
 import Dreggference.Evm.P3Wide
 
 /-!
-Terminal WHIR checks for ExitP's 16 packed variables and suffix folds 7/3/6.
+Terminal WHIR checks for ExitP's 16 packed variables and suffix folds 6/4/6.
 Input is 29 draws, ring sum and weight, two OOD answers, 16 quadratic
 pairs and 64 final coefficients in little-endian Poly192. The remaining
-words are 44 packed folded values, then selector rows of widths 9/6 in
+words are 45 packed folded values, then selector rows of widths 10/6 in
 tree and query order. The caller authenticates the opened rows and derives
 the transcript and selectors.
 -/
@@ -52,7 +52,7 @@ private def buf := 0x1c00
 private def pairs := 0x2000
 private def table := 0x3600
 private def values := 129*24
-private def coinIds := [11,12,13,14,15,16,17,20,21,22,23,24,25,26,27,28]
+private def coinIds := [11,12,13,14,15,16,19,20,21,22,23,24,25,26,27,28]
 #guard raw 129 ≤ coins
 #guard r 16 ≤ buf ∧ buf + 32*32 ≤ pairs
 
@@ -83,8 +83,7 @@ private def ood (start draw : Nat) := seqList [
     put eqVal (times (g eqVal) (plus (c 1) (plus (g z) (eMload (g src))))),
     inc src 32])]
 
--- The query batch of the first tree pairs r7..r14 and handles r15
--- separately. Cache each pair's three operands a,b,ab in all six GF32
+-- The query batch of the first tree pairs r6..r15. Cache each pair's three operands a,b,ab in all six GF32
 -- planes.
 private def mask := (2^256-1)/255
 private def modulus := 2^256-2^56-2^24-2^16-1
@@ -150,10 +149,10 @@ private def scale (a b : EvmStmt) := seqList [
 
 -- The carried claim takes exponent zero. The new OOD claim takes
 -- exponent one and the sampled query claims begin at exponent two. The
--- first tree's 27 queries carry 9 selector coordinates: four cached pairs
--- (r7..r14) and r15.
+-- first tree's 27 queries carry 10 selector coordinates: five cached pairs
+-- (r6..r15).
 private def batch (count valEnd pointEnd : Nat) :=
-  let alpha := g (raw 19)
+  let alpha := g (raw 18)
   let nextPair := EvmStmt.callFn P3Wide.fns.size
   seqList [
     put lastVal (c valEnd), put lastPoint (c pointEnd),
@@ -161,17 +160,14 @@ private def batch (count valEnd pointEnd : Nat) :=
     whileDo (eGt (g lastVal) (c (valEnd-count*32))) (seqList [
       dec lastVal 32,
       put ptr (c pairs), nextPair, put part (g term),
-      whileDo (eLt (g ptr) (c (pairs + 4*pairBytes))) (seqList [
+      whileDo (eLt (g ptr) (c (pairs + 5*pairBytes))) (seqList [
         nextPair, put part (times (g part) (g term))]),
-      dec lastPoint 32,
-      put term (scale (g (r 15)) (plus (c 1) (eCalldataLoad (g lastPoint)))),
-      put part (times (g part) (plus (c 1) (g term))),
       put sumY (times alpha (plus (g sumY) (eCalldataLoad (g lastVal)))),
       put sumW (times alpha (plus (g sumW) (g part)))]),
-    ood 7 18,
+    ood 6 17,
     put sigma (plus (g sigma) (times alpha (plus (g (raw 32)) (g sumY)))),
     put weight (plus (g weight) (times alpha (plus (g eqVal) (g sumW)))),
-    rounds 7 3]
+    rounds 6 4]
 
 -- Check every remaining STIR claim on the 64 coefficients. The
 -- direct evaluation uses a + x*b. The final multilinear evaluation
@@ -213,9 +209,9 @@ private def finalMLE := seqList ((List.range 6).map fun j =>
     put (poly+32*i) (plus a (times (g (r (10+j))) (plus a b)))))
 
 def prog : EvmProg :=
-  let (n0,n1) := (27,17)
+  let (n0,n1) := (27,18)
   let positions := values+32*(n0+n1)
-  let second := positions+32*9*n0
+  let second := positions+32*10*n0
   let size := second+32*6*n1
   let alpha := g (raw 10)
   { fns := P3Wide.fns ++ #[pairFn, scaleFn, stirPairFn]
@@ -224,7 +220,7 @@ def prog : EvmProg :=
       decode, ood 0 9,
       put sigma (plus (g (raw 31)) (times alpha (g (raw 29)))),
       put weight (plus (g eqVal) (times alpha (g (raw 30)))),
-      cache 7 4 0, rounds 0 7,
+      cache 6 5 0, rounds 0 6,
       batch n0 (values+32*n0) second,
       rounds 10 6, finalSTIR positions size n1, finalMLE,
       need (eEq (g sigma) (times (g weight) (g poly))),
