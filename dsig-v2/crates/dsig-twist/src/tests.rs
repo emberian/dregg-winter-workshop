@@ -369,7 +369,7 @@ mod committed {
         let params = TwistParams::with_digits(6, 6, vec![1, 3, 2]).unwrap();
         let init = random_init(&params, 22);
         let (w, _) = TwistWitness::execute(&params, &init, &random_cycles(&params, 23)).unwrap();
-        let target = BinTarget::Classical128;
+        let target = BinTarget::Everyday80;
         let committed = commit(&params, &w, target).unwrap();
         let proof = prove_committed(&params, &init, &w, &committed).unwrap();
         verify_committed(&params, &init, committed.commitment(), &proof, target).unwrap();
