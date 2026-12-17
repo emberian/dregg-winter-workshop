@@ -1,5 +1,5 @@
 import PanZk.WitnessedCall.RecordPoly
-import PanZk.Zkvm.SemBookFacts
+import PanZk.Zkvm.SemBookFactsCache
 
 /-! # `PanZk.WitnessedCall.RecordRoot` — `dir_root` satisfies its contract
 
@@ -226,10 +226,13 @@ theorem forall_mem5 {α : Type} {P : α → Prop} {a b c d e : α} (ha : P a) (h
 theorem recordBook_srcs : recordBook.srcs = [rootSrc, kdfSrc, recStartSrc, chunkSrc, recEndSrc] := by
   unfold recordBook; rfl
 
+-- The facts of `recordBook`'s regions, each checked by the kernel over its own region.
+book_facts recordFacts := recordBook
+
 /-- **The record book passes the anchor gate and makes one row-0 call a target**, decided over its
 regions' facts (`SemBookFacts.anchors_of_facts`), which read the operations and compile nothing. -/
 theorem recordBook_anchors : checkBookAnchors recordBook 0 = true ∧ row0Once recordBook 0 = true :=
-  PanZk.Zkvm.SemBookFacts.anchors_of_facts _ _ (by decide +kernel)
+  PanZk.Zkvm.SemBookFacts.anchors_of_facts _ _ (by rw [recordFacts_eq]; decide +kernel)
 
 attribute [local irreducible] RegionSatisfiesContract in
 /-- **The record book from its regions.** When every record region satisfies its contract, every

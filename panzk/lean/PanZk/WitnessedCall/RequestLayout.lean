@@ -196,6 +196,62 @@ def litBytes (o : Nat) (ps : List RPiece) : List (Nat × Nat) :=
     | .lit s => (List.range s.length).map fun j => (q.1 + j, s.getD j 0)
     | _ => []
 
+/-- The positions and bytes one piece at `o` adds to `litBytes`. -/
+def litHere (o : Nat) : RPiece → List (Nat × Nat)
+  | .lit s => (List.range s.length).map fun j => (o + j, s.getD j 0)
+  | _ => []
+
+theorem litBytes_nil (o : Nat) : litBytes o [] = [] := rfl
+
+theorem litBytes_cons (o : Nat) (p : RPiece) (ps : List RPiece) :
+    litBytes o (p :: ps) = litHere o p ++ litBytes (o + p.len) ps := by
+  cases p <;> simp [litBytes, offsets, litHere, List.flatMap_cons]
+
+theorem litHere_bounds (o : Nat) (p : RPiece) : ∀ x ∈ (litHere o p).map (·.1), o ≤ x ∧ x < o + p.len := by
+  intro x hx
+  cases p with
+  | lit s =>
+    simp only [litHere, List.map_map, List.mem_map, List.mem_range, Function.comp_def] at hx
+    obtain ⟨j, hj, rfl⟩ := hx
+    simp only [RPiece.len]
+    omega
+  | body _ _ => simp [litHere] at hx
+  | cred _ _ => simp [litHere] at hx
+
+theorem litHere_sorted (o : Nat) (p : RPiece) : ((litHere o p).map (·.1)).Pairwise (· < ·) := by
+  cases p with
+  | lit s =>
+    simp only [litHere, List.map_map, Function.comp_def]
+    exact List.pairwise_map.mpr (List.pairwise_lt_range.imp fun h => by omega)
+  | body _ _ => simp [litHere]
+  | cred _ _ => simp [litHere]
+
+theorem litBytes_bounds : ∀ (ps : List RPiece) (o : Nat), ∀ x ∈ (litBytes o ps).map (·.1),
+    o ≤ x ∧ x < o + piecesLen ps
+  | [], o, x, hx => by simp [litBytes_nil] at hx
+  | p :: ps, o, x, hx => by
+    rw [litBytes_cons, List.map_append, List.mem_append] at hx
+    have hl : piecesLen (p :: ps) = p.len + piecesLen ps := by simp [piecesLen]
+    rw [hl]
+    rcases hx with hx | hx
+    · have := litHere_bounds o p x hx
+      omega
+    · have := litBytes_bounds ps (o + p.len) x hx
+      omega
+
+/-- **The literal positions of every layout increase**, so they are distinct. -/
+theorem litBytes_sorted : ∀ (ps : List RPiece) (o : Nat), ((litBytes o ps).map (·.1)).Pairwise (· < ·)
+  | [], _ => by simp [litBytes_nil]
+  | p :: ps, o => by
+    rw [litBytes_cons, List.map_append, List.pairwise_append]
+    refine ⟨litHere_sorted o p, litBytes_sorted ps (o + p.len), fun a ha b hb => ?_⟩
+    have h1 := litHere_bounds o p a ha
+    have h2 := litBytes_bounds ps (o + p.len) b hb
+    omega
+
+theorem litBytes_nodup (o : Nat) (ps : List RPiece) : ((litBytes o ps).map (·.1)).Nodup :=
+  (litBytes_sorted ps o).imp Nat.ne_of_lt
+
 theorem bytesAt_lit (f : Nat → Nat) (o : Nat) (s : Bytes) (h : ∀ j < s.length, f (o + j) = s.getD j 0) :
     bytesAt f o s.length = s := by
   apply List.ext_getElem (by simp [bytesAt])
