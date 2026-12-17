@@ -3,13 +3,23 @@ import SolanaLift.Refine.Syscalls
 /-!
 # The memory and log syscalls, key by key
 
-Each `*_keyRel` is `KeyRelOn StackLow` for one key of trjitt's
+Each `*_keyRel` is `KeyRelOn` (on `StackLow` states) for one key of trjitt's
 `solanaBuiltinSyscallHandler` against the runtime's `Svm.syscallHandler`,
 for every feature set and invoker: whenever trjitt's handler continues from
 a related state whose stack has no gaps or is one frame long, the runtime's
 syscall body runs to completion on the related state, charges the same
 units, reads and writes the same bytes, sets `r0 = 0` and leaves the context
 as it was. `p.vasAdjust = false` is `ProgRel.vas`.
+
+`sol_set_return_data` moves the context (`ReturnDataMoves`: the
+transaction's return data) and needs the instruction's program id in it.
+
+Not here: `sol_memcmp_` and `sol_log_data`. The runtime checks the alignment
+of their result pointer (4) and descriptor array (8) on the host address
+(`Svm.Sys.finishTranslate`, Agave's `translate_type_mut` with
+`check_aligned`) unless the program uses the deprecated loader; trjitt's
+handler checks neither, so it continues on a misaligned pointer where the
+runtime fails.
 -/
 
 namespace SolanaLift.Refine
@@ -111,7 +121,7 @@ theorem copy_rel {p : Svm.Program} (hv : p.vasAdjust = false) {j : VmState} {s :
 /-- **`sol_memcpy_`.** -/
 theorem memcpy_keyRel {p : Svm.Program} (hv : p.vasAdjust = false) (f : Svm.FeatureSet)
     (invoke : Svm.Invoker) :
-    KeyRelOn (StackLow p) p Eq SYS_SOL_MEMCPY solanaBuiltinSyscallHandler
+    KeyRelOn (fun j _ => StackLow p j) p Eq SYS_SOL_MEMCPY solanaBuiltinSyscallHandler
       (Svm.syscallHandler f p.memCfg invoke) := by
   intro j s env hs hg
   rw [memcpy_eq]
@@ -181,7 +191,7 @@ theorem memmove_eq (j : VmState) : solanaBuiltinSyscallHandler SYS_SOL_MEMMOVE j
 /-- **`sol_memmove_`.** -/
 theorem memmove_keyRel {p : Svm.Program} (hv : p.vasAdjust = false) (f : Svm.FeatureSet)
     (invoke : Svm.Invoker) :
-    KeyRelOn (StackLow p) p Eq SYS_SOL_MEMMOVE solanaBuiltinSyscallHandler
+    KeyRelOn (fun j _ => StackLow p j) p Eq SYS_SOL_MEMMOVE solanaBuiltinSyscallHandler
       (Svm.syscallHandler f p.memCfg invoke) := by
   intro j s env hs hg
   rw [memmove_eq]
@@ -243,7 +253,7 @@ theorem logCost_toNat (x : UInt64) : (if x ≥ 100 then x else 100).toNat = max 
 /-- **`sol_log_`.** The message bytes trjitt checks are the bytes `Svm` reads,
     and trjitt's UTF-8 check implies Lean's (`Utf8.validateUTF8_of_slice`). -/
 theorem log_keyRel {p : Svm.Program} (f : Svm.FeatureSet) (invoke : Svm.Invoker) :
-    KeyRelOn (StackLow p) p Eq SYS_SOL_LOG solanaBuiltinSyscallHandler
+    KeyRelOn (fun j _ => StackLow p j) p Eq SYS_SOL_LOG solanaBuiltinSyscallHandler
       (Svm.syscallHandler f p.memCfg invoke) := by
   intro j s env hs hg
   rw [log_eq]
@@ -377,7 +387,7 @@ theorem logPubkey_eq (j : VmState) : solanaBuiltinSyscallHandler SYS_SOL_LOG_PUB
 
 /-- **`sol_log_pubkey`.** -/
 theorem logPubkey_keyRel {p : Svm.Program} (f : Svm.FeatureSet) (invoke : Svm.Invoker) :
-    KeyRelOn (StackLow p) p Eq SYS_SOL_LOG_PUBKEY solanaBuiltinSyscallHandler
+    KeyRelOn (fun j _ => StackLow p j) p Eq SYS_SOL_LOG_PUBKEY solanaBuiltinSyscallHandler
       (Svm.syscallHandler f p.memCfg invoke) := by
   intro j s env hs hg
   rw [logPubkey_eq]
@@ -438,7 +448,7 @@ theorem toUInt8_eq (x : UInt64) : x.toUInt8 = UInt8.ofNat (x.toNat % 256) := by
 /-- **`sol_memset_`.** -/
 theorem memset_keyRel {p : Svm.Program} (hv : p.vasAdjust = false) (f : Svm.FeatureSet)
     (invoke : Svm.Invoker) :
-    KeyRelOn (StackLow p) p Eq SYS_SOL_MEMSET solanaBuiltinSyscallHandler
+    KeyRelOn (fun j _ => StackLow p j) p Eq SYS_SOL_MEMSET solanaBuiltinSyscallHandler
       (Svm.syscallHandler f p.memCfg invoke) := by
   intro j s env hs hg
   rw [memset_eq]
@@ -520,5 +530,121 @@ theorem memset_keyRel {p : Svm.Program} (hv : p.vasAdjust = false) (f : Svm.Feat
     · rw [ite_eq_left ⟨hin, hi⟩, ite_eq_left hin, replicate_get! _ (by omega), toUInt8_eq]
     · rw [ite_eq_right (fun h => hin h.1), ite_eq_right hin]
       exact hold i hi
+
+
+/-! ### `sol_set_return_data` -/
+
+theorem key_setReturnData (f : Svm.FeatureSet) :
+    Svm.syscallByKey f false SYS_SOL_SET_RETURN_DATA = some "sol_set_return_data" := by
+  unfold Svm.syscallByKey Svm.registeredSyscalls
+  cases f.active .enable_sha512_syscall <;> cases f.active .get_sysvar_syscall_enabled <;>
+    cases f.active .enable_get_epoch_stake_syscall <;>
+    cases f.active .enable_big_mod_exp_syscall <;> decide +kernel
+
+theorem setReturnData_eq (j : VmState) : solanaBuiltinSyscallHandler SYS_SOL_SET_RETURN_DATA j =
+    match consumeCu j (j.getReg 2 / 250 + 100) with
+    | none => .halt .outOfCompute { j with cu := -1 }
+    | some s1 =>
+      if j.getReg 2 > MAX_RETURN_DATA then .halt .syscallAbort s1
+      else
+        match readGuestSlice s1.mem (j.getReg 1) (j.getReg 2) with
+        | none => .halt .accessViolation s1
+        | some payload =>
+          let pid := if s1.returnProgramId.size == 32 then s1.returnProgramId else zeroPubkey32
+          .cont ({ s1 with returnData := payload, returnProgramId := pid }.setReg 0 0) := rfl
+
+/-- The context moves only in the transaction's return data. -/
+def ReturnDataMoves (a b : Svm.InvokeCtx) : Prop :=
+  ∃ rd, b = { a with txn := { a.txn with returnData := rd } }
+
+theorem Sys.Ret.modifyCtx (f : Svm.InvokeCtx → Svm.InvokeCtx) (s : Svm.SysState) :
+    Sys.Ret (Svm.Sys.modifyCtx f) s () { s with ctx := f s.ctx } := rfl
+
+theorem StateRel.returnData {p : Svm.Program} {j : VmState} {s : Svm.VmState} (h : StateRel p j s)
+    (a b : ByteArray) : StateRel p { j with returnData := a, returnProgramId := b } s := { h with }
+
+/-- **`sol_set_return_data`.** The data goes to trjitt's state and to the
+    runtime's transaction context, which `StateRel` does not relate; the
+    runtime also needs the instruction's program id, which every context the
+    runtime runs a program in has (`bpfExecute` runs only a program it found
+    by that id). -/
+theorem setReturnData_keyRel {p : Svm.Program} (f : Svm.FeatureSet) (invoke : Svm.Invoker) :
+    KeyRelOn (fun j env => StackLow p j ∧ (env.txn.programKey? env.instr).isSome) p ReturnDataMoves
+      SYS_SOL_SET_RETURN_DATA solanaBuiltinSyscallHandler (Svm.syscallHandler f p.memCfg invoke) := by
+  intro j s env hs ⟨hg, hpk⟩
+  obtain ⟨pk, hpk'⟩ := Option.isSome_iff_exists.mp hpk
+  rw [setReturnData_eq]
+  cases h1 : consumeCu j (j.getReg 2 / 250 + 100) with
+  | none => trivial
+  | some s1 =>
+  obtain ⟨e1, hpos, e3⟩ := Decompile.Contract.consume_some h1
+  have hm1 : s1.mem = j.mem := by rw [e1]
+  dsimp only
+  by_cases hbig : j.getReg 2 > MAX_RETURN_DATA
+  · rw [ite_eq_left hbig]; trivial
+  rw [ite_eq_right hbig]
+  cases h2 : readGuestSlice s1.mem (j.getReg 1) (j.getReg 2) with
+  | none => trivial
+  | some payload =>
+  dsimp only
+  rw [hm1] at h2
+  have r1 : s.getReg 1 = j.getReg 1 := hs.arg 1 (by decide)
+  have r2 : s.getReg 2 = j.getReg 2 := hs.arg 2 (by decide)
+  have hcu := hs.cu_toInt
+  have hgaps : p.memCfg.stackGaps = false ∨ j.mem.stack.data.size ≤ 4096 := hg
+  have hsmall : (j.getReg 2).toNat ≤ 1024 := by
+    have : MAX_RETURN_DATA.toNat = 1024 := rfl
+    simp only [gt_iff_lt, UInt64.lt_iff_toNat_lt] at hbig
+    omega
+  have hcost : (j.getReg 2 / 250 + 100).toNat = 100 + (j.getReg 2).toNat / 250 := by
+    rw [UInt64.toNat_add, UInt64.toNat_div]; simp; omega
+  rw [hcost] at e3
+  have hc : 100 + (j.getReg 2).toNat / 250 ≤ s.cu := by omega
+  let st0 : Svm.SysState := { vm := s, ctx := env, memCfg := p.memCfg }
+  let st1 := Sys.withCu st0 (100 + (j.getReg 2).toNat / 250)
+  have hrd : ∃ l? data, Sys.Ret (Svm.Sys.sliceLd (j.getReg 1).toNat 1 (j.getReg 2).toNat) st1 l? st1 ∧
+      Sys.Ret (Svm.Sys.readSlice l? (j.getReg 2).toNat) st1 data st1 := by
+    by_cases hz : j.getReg 2 = 0
+    · have hz' : (j.getReg 2).toNat = 0 := by simp [hz]
+      rw [hz']
+      exact ⟨_, _, Sys.Ret.sliceLd_zero _, Sys.Ret.readSlice_none _ _⟩
+    · have hnz : (j.getReg 2).toNat ≠ 0 := fun h0 => hz (UInt64.toNat_inj.mp (by simpa using h0))
+      obtain ⟨buf, off, hres⟩ : ∃ buf off, resolveReadSlice j.mem (j.getReg 1) (j.getReg 2) =
+          some (buf, off) := by
+        unfold readGuestSlice at h2
+        split at h2
+        · cases h2
+        · exact ⟨_, _, by assumption⟩
+      obtain ⟨l, ht, hu, -, -, -⟩ := read_slice hs.mem hgaps hz hres
+      exact ⟨_, _, Sys.Ret.sliceLd (by unfold Svm.Sys.longMax; omega) hnz
+        (by rw [UInt64.ofNat_toNat]; exact ht) hu (fun _ => Nat.mod_one _), Sys.Ret.readSlice_some _ _ _⟩
+  obtain ⟨l?, data, hl, hd⟩ := hrd
+  have hret : Sys.Ret (Svm.Sys.setReturnData (s.getReg 1).toNat (s.getReg 2).toNat (s.getReg 3).toNat
+      (s.getReg 4).toNat (s.getReg 5).toNat) st0 ()
+      (Sys.withR0 { st1 with ctx := { env with txn := { env.txn with
+        returnData := { programId := pk, data } } } } 0) := by
+    rw [r1, r2]
+    unfold Svm.Sys.setReturnData
+    refine Sys.Ret.bind (Sys.Ret.charge (by
+      show _ ≤ s.cu
+      simp only [Svm.Bytes.satAdd, Svm.Bytes.u64Max, Svm.Sys.syscallBaseCost, Svm.Sys.cpiBytesPerUnit]
+      omega)) ?_
+    refine Sys.Ret.ite_neg (c := (j.getReg 2).toNat > Svm.Sys.returnDataMax)
+      (by unfold Svm.Sys.returnDataMax; omega) ?_
+    refine Sys.Ret.bind ?_ (Sys.Ret.bind hd (Sys.Ret.bind (Sys.Ret.getCtx _) ?_))
+    · simp only [Svm.Bytes.satAdd, Svm.Bytes.u64Max, Svm.Sys.syscallBaseCost, Svm.Sys.cpiBytesPerUnit]
+      rw [show min (100 + (j.getReg 2).toNat / 250) (2 ^ 64 - 1) = 100 + (j.getReg 2).toNat / 250 by
+        omega]
+      exact hl
+    · show Sys.Ret (match env.txn.programKey? env.instr with
+        | some programId => _
+        | _ => _) _ _ _
+      rw [hpk']
+      exact Sys.Ret.bind (Sys.Ret.modifyCtx _ _) (Sys.Ret.setR0 _ _)
+  refine ⟨_, _, handler_exit (key_setReturnData f) rfl hret, ⟨_, rfl⟩, ?_, rfl⟩
+  show StateRel p _ ⟨_, min (s.cu - _) s.cu⟩
+  rw [Nat.min_eq_left (by omega), e1]
+  exact StateRel.returnData (rel_result hs (c := 100 + (j.getReg 2).toNat / 250) (by rw [e3]) hc hs.mem)
+    _ _
 
 end SolanaLift.Refine
