@@ -36,6 +36,10 @@ that is public anyway (the batch's keys, digests and signatures). `mac`, `mac_co
 * `parity_of_eq`, `lin_count`: an equation modulo `P` between unwrapped sides is an equation
   over `ℕ`; a random linear combination of equations not all zero vanishes on at most
   `|K|^(M-1)` of `|K|^M` challenges.
+* `lin_modP`: the `γ`-combined claim in a field of characteristic `P` gives every equation
+  modulo `P`, or `γ` lies in a set of at most `|K|^(M-1)` of `|K|^M` challenges.
+* `link_sound`: the whole link: equal bits, or the MAC challenge in `mac_reps_count`'s set, or
+  `γ` in `lin_modP`'s set.
 * `link_rep`, `link_bits`: the deterministic core, for any decomposition
   `primeSum_c = 2 q_c + μ_c` with `μ_c` the binary side's MAC bit: the two MACs are equal in `F`;
   over `R` repetitions, either the two bit strings are equal at every position or the challenge
@@ -830,6 +834,43 @@ theorem lin_count {K : Type} [Lean.Grind.Field K] [DecidableEq K] (univ : List K
         rw [← Nat.pow_succ', show (M - 1).succ = M by omega]] at this
       exact this
 
+section modP
+
+attribute [local instance] Lean.Grind.Semiring.natCast
+
+variable {K : Type} [Lean.Grind.Field K] [DecidableEq K] {P : Nat} [Lean.Grind.IsCharP K P]
+
+/-- The `γ`-combination of the equations `A m = B m` in `K`. -/
+def linComb (A B : Nat → Nat) (M : Nat) (γ : List K) : K :=
+  fsum M fun i => γ.getD i 0 * ((A i : K) - (B i : K))
+
+/-- **The `γ`-combined claim in a field of characteristic `P`.** If `Σ_m γ_m (A m - B m) = 0` in
+`K`, then either `A m ≡ B m (mod P)` for every `m < M`, or `γ` lies in a set fixed by `A` and `B`
+of at most `|univ|^(M-1)` of the `|univ|^M` challenges (`lin_count`). -/
+theorem lin_modP (univ : List K) (hnd : univ.Nodup) (M : Nat) (A B : Nat → Nat) (γ : List K)
+    (hγ : γ ∈ prodN univ M) (hcheck : linComb A B M γ = 0) :
+    (∀ m, m < M → A m % P = B m % P) ∨
+      (γ ∈ (prodN univ M).filter (fun γ => decide (linComb A B M γ = 0)) ∧
+        ((prodN univ M).filter fun γ => decide (linComb A B M γ = 0)).length ≤ univ.length ^ (M - 1)) := by
+  by_cases h : ∀ m, m < M → A m % P = B m % P
+  · exact Or.inl h
+  · right
+    refine ⟨List.mem_filter.2 ⟨hγ, decide_eq_true hcheck⟩, ?_⟩
+    obtain ⟨m, hm, hne⟩ : ∃ m, m < M ∧ ¬ A m % P = B m % P :=
+      Classical.byContradiction fun hn => h fun m hm => Classical.byContradiction fun hne => hn ⟨m, hm, hne⟩
+    have hE : (A m : K) - (B m : K) ≠ 0 := fun he =>
+      hne ((Lean.Grind.IsCharP.natCast_ext_iff (α := K) P).1 (by grind))
+    have hc := lin_count univ hnd M (fun i => (A i : K) - (B i : K)) 0 ⟨m, hm, hE⟩
+    have e : (prodN univ M).filter (fun γ => decide (linComb A B M γ = 0)) =
+        (prodN univ M).filter fun γ => decide (0 + fsum M (fun i => γ.getD i 0 * ((A i : K) - (B i : K))) = 0) :=
+      List.filter_congr fun γ _ => by
+        simp only [linComb]
+        exact decide_eq_decide.2 ⟨fun h => by grind, fun h => by grind⟩
+    rw [e]
+    exact hc
+
+end modP
+
 /-- **The bound is below secp256k1's `P`** for `k ≤ 14` (at most `2^21` positions). -/
 theorem bound_lt_secpP {k : Nat} (hk : k ≤ 14) : bound k < secpP := by
   have hm : 129 ^ k ≤ 129 ^ 14 := Nat.pow_le_pow_right (by decide) hk
@@ -1001,6 +1042,56 @@ theorem BitRep.link_bits_revealed (univ : List F) (hnd : univ.Nodup) (k Rn : Nat
   have := hmod r c hr hc
   rw [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)] at this
   omega
+
+attribute [local instance] Lean.Grind.Semiring.natCast
+
+/-- **The parity link's soundness, deterministic part.** Repetition `r`'s challenge is `A[r]`
+over the binary field `F`; the prime side reveals `S r c`; the prime proof checks one claim in a
+field `K` of characteristic `P`, `Σ_{r,c} γ_{128 r + c} (primeSum_{r,c}(x) - S r c) = 0`. If the
+verifier's checks pass (`S ≤ 2^7 · 129^k`, `S mod 2` the binary side's MAC bit) and both sides'
+linked values are bits, then the bits agree at every position below `2^(7+k)`, or `A` lies in the
+set of `mac_reps_count` (at most `((k+1) |univ|^k)^R` of `|univ|^((k+1) R)`), or `γ` lies in the
+set of `lin_modP` (at most `|univK|^(128 R - 1)` of `|univK|^(128 R)`); both sets are fixed by
+what was committed or revealed before the challenge that selects from them.
+
+Who discharges: `hx`, `hx'` the two circuits' bit checks; `hS`, `hμ` the verifier's checks;
+`hcheck` the prime proof's opening (with `SuccinctChain.chainBlock_weight`: the claim's weights
+are the lift); `hP` `bound_lt_secpP` for `k ≤ 14`. -/
+theorem BitRep.link_sound {K : Type} [Lean.Grind.Field K] [DecidableEq K] {P : Nat} [Lean.Grind.IsCharP K P]
+    (univ : List F) (hnd : univ.Nodup) (univK : List K) (hndK : univK.Nodup) (k Rn : Nat)
+    (A : List (List F)) (hA : A ∈ prodN (prodN univ (k + 1)) Rn) (γ : List K) (hγ : γ ∈ prodN univK (128 * Rn))
+    (x x' : Nat → Nat) (hx : ∀ p, p < 2 ^ (7 + k) → x p ≤ 1) (hx' : ∀ p, p < 2 ^ (7 + k) → x' p ≤ 1)
+    (hP : bound k < P) (S : Nat → Nat → Nat)
+    (hS : ∀ r c, r < Rn → c < 128 → S r c ≤ bound k)
+    (hμ : ∀ r c, r < Rn → c < 128 →
+      S r c % 2 = (R.bit (macL (A.getD r []) (R.blocks x') 0) c).toNat)
+    (hcheck : linComb (fun m => R.primeSum ((A.getD (m / 128) []).headD 0) (A.getD (m / 128) []).tail x (m % 128))
+      (fun m => S (m / 128) (m % 128)) (128 * Rn) γ = 0) :
+    (∀ p, p < 2 ^ (7 + k) → x p = x' p) ∨
+      (allReps (repAgree (R.blocks x) (R.blocks x') (fun _ => 0) (fun _ => 0)) A 0 = true ∧
+        ((prodN (prodN univ (k + 1)) Rn).filter fun A =>
+          allReps (repAgree (R.blocks x) (R.blocks x') (fun _ => 0) (fun _ => 0)) A 0).length ≤
+          ((k + 1) * univ.length ^ k) ^ Rn) ∨
+      (∃ m, m < 128 * Rn ∧ ¬ R.primeSum ((A.getD (m / 128) []).headD 0) (A.getD (m / 128) []).tail x (m % 128) % P =
+          S (m / 128) (m % 128) % P) ∧
+        ((prodN univK (128 * Rn)).filter fun γ => decide (linComb
+          (fun m => R.primeSum ((A.getD (m / 128) []).headD 0) (A.getD (m / 128) []).tail x (m % 128))
+          (fun m => S (m / 128) (m % 128)) (128 * Rn) γ = 0)).length ≤ univK.length ^ (128 * Rn - 1) := by
+  by_cases h : ∀ m, m < 128 * Rn →
+      R.primeSum ((A.getD (m / 128) []).headD 0) (A.getD (m / 128) []).tail x (m % 128) % P =
+        S (m / 128) (m % 128) % P
+  · have hmod : ∀ r c, r < Rn → c < 128 →
+        R.primeSum ((A.getD r []).headD 0) (A.getD r []).tail x c % P = S r c % P := by
+      intro r c hr hc
+      have := h (128 * r + c) (by omega)
+      rwa [show (128 * r + c) / 128 = r by omega, show (128 * r + c) % 128 = c by omega] at this
+    rcases R.link_bits_revealed univ hnd k Rn A hA x x' hx hx' P hP S hS hmod hμ with h1 | h1
+    · exact Or.inl h1
+    · exact Or.inr (Or.inl h1)
+  · rcases lin_modP univK hndK (128 * Rn) _ _ γ hγ hcheck with h' | ⟨_, hc⟩
+    · exact absurd h' h
+    · exact Or.inr (Or.inr ⟨Classical.byContradiction fun hn => h fun m hm =>
+        Classical.byContradiction fun hne => hn ⟨m, hm, hne⟩, hc⟩)
 
 end link
 
