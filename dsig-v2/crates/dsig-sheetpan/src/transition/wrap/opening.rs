@@ -44,8 +44,9 @@ use dsig_slab::{Deferred, SelfShoutProof, SlabProver, SlabVerifier, keccak::GkrP
 const BAD: &str = "invalid verifier proof packet";
 /// The last part of a held packet: its root and claim batch.
 const HELD: &[u8; 4] = b"SPD1";
-/// The transcript of a bundle's one opening.
-const BUNDLE: &[u8] = b"dsig-sheetpan/cycle/bundle/v1";
+/// The transcript of one opening of several nodes' tables: of a bundle,
+/// and of the children of a shared-opening Join.
+pub(in crate::transition) const BUNDLE: &[u8] = b"dsig-sheetpan/cycle/bundle/v1";
 
 fn part<'a>(r: &mut Reader<'a>) -> Option<&'a [u8]> {
     let n = r.count()?;
@@ -67,6 +68,21 @@ pub(in crate::transition) struct Held {
     tx: BinTranscript,
 }
 
+impl Held {
+    /// The coprocessor proofs, in the order of a packet's parts, and the
+    /// root of the committed table.
+    pub(in crate::transition) fn evidence(&self) -> (&[Vec<u8>], [u8; 48]) {
+        (&self.parts, self.deferred.state.commitment().root)
+    }
+
+    /// Whether an opening of the table proves exactly one claim, with no
+    /// claim batch before it: the shape a cycle key's in-circuit verifier
+    /// takes.
+    pub(in crate::transition) fn single(&self) -> bool {
+        self.deferred.batch.is_none() && self.deferred.claims.len() == 1
+    }
+}
+
 /// A held packet as a receiver replays it ([`Key::replay_held`]).
 pub(in crate::transition) struct Replayed {
     root: BinCommitment,
@@ -85,7 +101,10 @@ struct Parts<'p> {
 
 // The bundle's transcript starts from every node's last state, in order, so
 // its challenges come after every node's root, statement, coprocessor
-// proofs and claim batch.
+// proofs and claim batch: each state is a function of them, as the state
+// an opening inside a proof starts from is. The opening therefore absorbs
+// no statement of its own (`bound = true`), and a circuit that verifies it
+// absorbs the states it already holds linked to its Keccak rows.
 fn bundle_transcript<'e>(ends: impl Iterator<Item = &'e [u64; 25]>) -> BinTranscript {
     let mut t = BinTranscript::new(BUNDLE);
     for end in ends {
@@ -95,8 +114,8 @@ fn bundle_transcript<'e>(ends: impl Iterator<Item = &'e [u64; 25]>) -> BinTransc
 }
 
 /// One opening of the tables of `2^k` held proofs under the one parameter
-/// set `params`. The forest binds the statement itself (`bound = false`):
-/// the parameters, each root with its claims, and the table count.
+/// set `params`, on the transcript that starts from every node's last
+/// state.
 pub(in crate::transition) fn open_bundle(
     params: &BinPcsParams,
     nodes: &[Held],
@@ -104,7 +123,7 @@ pub(in crate::transition) fn open_bundle(
     let states: Vec<_> = nodes.iter().map(|n| &n.deferred.state).collect();
     let claims: Vec<&forest::Claims> = nodes.iter().map(|n| &n.deferred.claims[..]).collect();
     let mut t = bundle_transcript(nodes.iter().map(|n| n.tx.state()));
-    forest::open(params, &states, &claims, false, &mut t).map_err(reason)
+    forest::open(params, &states, &claims, true, &mut t).map_err(reason)
 }
 
 /// The receiver's check of [`open_bundle`] over the replayed nodes, in the
@@ -117,7 +136,7 @@ pub(in crate::transition) fn verify_bundle(
     let roots: Vec<_> = nodes.iter().map(|n| n.root.clone()).collect();
     let claims: Vec<&forest::Claims> = nodes.iter().map(|n| &n.claims[..]).collect();
     let mut t = bundle_transcript(nodes.iter().map(|n| &n.end));
-    forest::verify(params, &roots, &claims, proof, false, &mut t).map_err(reason)
+    forest::verify(params, &roots, &claims, proof, true, &mut t).map_err(reason)
 }
 
 impl Key {

@@ -131,13 +131,19 @@ fn load_chain(shreds: &Path, parent: u64, first: u64, last: u64) -> Result<Vec<B
     Ok(chain)
 }
 
-/// The accounts every capture includes: sysvars, builtins, the Alpenglow accounts, and each
-/// vote account of the epoch stakes with its identity and collectors.
-fn common_keys(m: &Manifest) -> Result<HashSet<Key>, String> {
+/// The accounts every block's context includes: sysvars, builtins and the Alpenglow accounts.
+fn fixed_keys() -> Result<HashSet<Key>, String> {
     let mut keys: HashSet<Key> = ids::SYSVARS.iter().chain(ids::BUILTINS.iter()).map(|s| b58(s)).collect();
     for seed in ids::ALPENGLOW_SEEDS {
         keys.insert(ids::find_pda(&[seed.as_bytes()], &ids::ALPENGLOW_FEATURE).ok_or("no Alpenglow PDA")?);
     }
+    Ok(keys)
+}
+
+/// Each vote account of the epoch stakes with its identity and collectors; a chain's first
+/// context holds them.
+fn vote_keys(m: &Manifest) -> HashSet<Key> {
+    let mut keys = HashSet::new();
     for (_, s) in &m.epoch_stakes {
         for (k, stake, a) in &s.vote_accounts {
             keys.insert(*k);
@@ -146,7 +152,7 @@ fn common_keys(m: &Manifest) -> Result<HashSet<Key>, String> {
             }
         }
     }
-    Ok(keys)
+    keys
 }
 
 /// The keys a block names: its transactions' keys and lookup tables.
@@ -236,9 +242,10 @@ pub fn cmd_capture(a: &CaptureArgs) -> Result<(), String> {
     log(&format!("epoch {epoch}: {} vote accounts in T-2 (leader schedule), {} in T-1", t2.len(), t1.len()));
 
     // The accounts to look up.
-    let common = common_keys(&m)?;
+    let fixed = fixed_keys()?;
+    let votes = vote_keys(&m);
     let mut tables: HashSet<Key> = HashSet::new();
-    let mut named: HashSet<Key> = common.clone();
+    let mut named: HashSet<Key> = fixed.union(&votes).copied().collect();
     for b in &chain {
         let (k, t) = block_keys(b);
         named.extend(k);
@@ -311,8 +318,9 @@ pub fn cmd_capture(a: &CaptureArgs) -> Result<(), String> {
     }
     log(&format!("{} active features the model knows; {} it does not: {:?}", features.len(), unknown.len(), unknown));
 
-    // One context per block: the first holds the common accounts and the feature accounts;
-    // each holds the accounts its own transactions can read, as of the snapshot.
+    // One context per block, each with the sysvars, builtins and Alpenglow accounts and the
+    // accounts its own transactions can read, as of the snapshot; the first also with the vote
+    // accounts and the feature accounts.
     let write = |name: String, bytes: &[u8]| -> Result<(), String> {
         let p = out.join(name);
         fs::write(&p, bytes).map_err(|e| format!("writing {}: {e}", p.display()))
@@ -325,8 +333,9 @@ pub fn cmd_capture(a: &CaptureArgs) -> Result<(), String> {
                 k.extend(table_addresses(&acc));
             }
         }
+        k.extend(fixed.iter().copied());
         if i == 0 {
-            k.extend(common.iter().copied());
+            k.extend(votes.iter().copied());
         }
         let k = with_programdata(&k);
         let mut accounts: BTreeMap<Key, Account> = k.iter().filter_map(|key| lookup(&state, key).map(|acc| (*key, acc))).collect();
@@ -351,6 +360,12 @@ pub fn cmd_capture(a: &CaptureArgs) -> Result<(), String> {
         parent.slot = b.slot;
     }
     write(format!("parent-{}.manifest.txt", m.slot), manifest_text(&m, &inc.version).as_bytes())?;
+    let first = &chain[0];
+    for (i, leaf) in transfer_checked_leaves(first, &|k: &Key| lookup(&state, k)) {
+        let j = serde_json::to_string_pretty(&leaf).map_err(|e| e.to_string())?;
+        write(format!("transfer-checked-{}-{i}.json", first.slot), j.as_bytes())?;
+        log(&format!("block {} transaction {i}: a TransferChecked whose accounts no other transaction of the block writes", first.slot));
+    }
     if let Some(e) = &end {
         write(format!("end-{}.manifest.txt", e.slot), manifest_text(e, "").as_bytes())?;
     }
@@ -370,4 +385,88 @@ fn manifest_text(m: &Manifest, version: &str) -> String {
         m.block_height,
         show(&blake3_32(&m.lt_hash))
     )
+}
+
+/// The accounts a transaction may write, by the message header (static keys) and its lookups
+/// (writable indices). A key a program-id or reserved-account rule demotes is still counted.
+fn writable_keys(t: &crate::tx::Tx, table: &dyn Fn(&Key) -> Option<Account>) -> Vec<Key> {
+    let [nrs, nros, nrou] = t.header.map(|x| x as usize);
+    let n = t.keys.len();
+    let mut out: Vec<Key> = t
+        .keys
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i < nrs.saturating_sub(nros) || (*i >= nrs && *i < n.saturating_sub(nrou)))
+        .map(|(_, k)| *k)
+        .collect();
+    for l in &t.lookups {
+        if let Some(a) = table(&l.table) {
+            let addrs = table_addresses(&a);
+            out.extend(l.writable.iter().filter_map(|&i| addrs.get(i as usize).copied()));
+        }
+    }
+    out
+}
+
+/// Transactions of `b` holding an SPL Token or Token-2022 `TransferChecked` (instruction 12)
+/// whose accounts no other transaction of the block writes, so the state before the block is
+/// the state before the transaction: the transaction's message and signatures, and each
+/// account it names with its full image before.
+fn transfer_checked_leaves(b: &Block, state: &dyn Fn(&Key) -> Option<Account>) -> Vec<(usize, serde_json::Value)> {
+    use serde_json::json;
+    let token = [b58("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"), b58("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb")];
+    let txs: Vec<&crate::tx::Tx> = b.transactions().collect();
+    let writes: Vec<Vec<Key>> = txs.iter().map(|t| writable_keys(t, state)).collect();
+    let hex = |d: &[u8]| -> String { d.iter().map(|x| format!("{x:02x}")).collect() };
+    let mut out = Vec::new();
+    for (i, t) in txs.iter().enumerate() {
+        let checked: Vec<usize> = t
+            .instrs
+            .iter()
+            .enumerate()
+            .filter(|(_, ix)| t.keys.get(ix.program as usize).is_some_and(|p| token.contains(p)) && ix.data.first() == Some(&12))
+            .map(|(j, _)| j)
+            .collect();
+        if checked.is_empty() || !t.lookups.is_empty() {
+            continue;
+        }
+        let mine: HashSet<Key> = t.keys.iter().copied().collect();
+        let shared = writes.iter().enumerate().any(|(j, w)| j != i && w.iter().any(|k| mine.contains(k)));
+        if shared {
+            continue;
+        }
+        let accounts: Vec<serde_json::Value> = t
+            .keys
+            .iter()
+            .enumerate()
+            .map(|(idx, k)| {
+                let image = state(k).map(|a| {
+                    json!({ "lamports": a.lamports, "owner": show(&a.owner), "executable": a.executable,
+                            "data_len": a.data.len(),
+                            "data_hex": if a.executable || a.data.len() > 4096 { serde_json::Value::Null } else { json!(hex(&a.data)) } })
+                });
+                json!({ "index": idx, "address": show(k), "writable": writes[i].contains(k), "before": image })
+            })
+            .collect();
+        let instrs: Vec<serde_json::Value> = t
+            .instrs
+            .iter()
+            .map(|ix| json!({ "program": show(&t.keys[ix.program as usize]), "accounts": ix.accounts, "data_hex": hex(&ix.data) }))
+            .collect();
+        out.push((
+            i,
+            json!({
+                "slot": b.slot,
+                "transaction_index": i,
+                "signature": bs58::encode(t.signatures[0]).into_string(),
+                "version": format!("{:?}", t.version),
+                "wire_hex": hex(&t.wire),
+                "transfer_checked_instructions": checked,
+                "instructions": instrs,
+                "accounts": accounts,
+                "before": "each account as the snapshot of the parent slot holds it; no other transaction of the block writes any of them, so this is also the state before the transaction",
+            }),
+        ));
+    }
+    out
 }

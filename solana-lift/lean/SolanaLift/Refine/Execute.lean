@@ -256,14 +256,14 @@ theorem transfer_deserialize (cfg : Svm.SerializeCfg) (hc : cfg.vasAdjust = fals
   rw [off₁, src.size, dst.size]
   rfl
 
-/-- The image after the stores of an account whose record's header and
-    padding the stores do not touch. -/
-theorem AccountWords.after {b : ByteArray} {h : Nat} {signer : Bool} {k : Svm.Pubkey}
+/-- The image after two word stores, at `i` and `j`, of an account whose
+    record's header and padding the stores do not touch. -/
+theorem AccountWords.after {b : ByteArray} {h i j : Nat} {signer : Bool} {k : Svm.Pubkey}
     {a : Svm.Account} {w : Nat → Word} {o : Nat} (r : RecordAt b h signer k a) (y z : UInt64)
-    (img : ImageAt (write64 (write64 b 160 y) 10664 z) h w o) (lam : a.lamports < 2 ^ 64)
-    (size : a.data.size = 165) (d₁ : h + 88 ≤ 160 ∨ 168 ≤ h) (d₂ : h + 88 ≤ 10664 ∨ 10672 ≤ h)
-    (p₁ : h + 256 ≤ 160 ∨ 168 ≤ h + 253) (p₂ : h + 256 ≤ 10664 ∨ 10672 ≤ h + 253) :
-    AccountWords k { a with data := recordData (write64 (write64 b 160 y) 10664 z) h 165 } w o :=
+    (img : ImageAt (write64 (write64 b i y) j z) h w o) (lam : a.lamports < 2 ^ 64)
+    (size : a.data.size = 165) (d₁ : h + 88 ≤ i ∨ i + 8 ≤ h) (d₂ : h + 88 ≤ j ∨ j + 8 ≤ h)
+    (p₁ : h + 256 ≤ i ∨ i + 8 ≤ h + 253) (p₂ : h + 256 ≤ j ∨ j + 8 ≤ h + 253) :
+    AccountWords k { a with data := recordData (write64 (write64 b i y) j z) h 165 } w o :=
   AccountWords.of_buffer img (by rw [write64_size, write64_size]; have := r.fits; omega)
     (by rw [read_after _ _ _ _ (by omega) (by omega)]; exact r.lamports) lam
     (by rw [get_after _ _ _ _ (by omega) (by omega)]; exact r.executable)

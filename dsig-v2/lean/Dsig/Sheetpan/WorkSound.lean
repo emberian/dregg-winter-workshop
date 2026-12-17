@@ -527,21 +527,29 @@ theorem mem_one {α β : Type} (inst : List Nat → List Nat → α → β) (ps 
 section links
 variable (r : Reg) (seg : Nat → Seg)
 
-/-- **Children's state.** Lane 0's state-in words are the children's
-    state words, read from their pins: child `ch` fills state-in words
-    `ch * s` to `ch * s + s`. -/
+theorem children_eval (env : List Nat) : Work.children.eval r.params env = r.children := by
+  simp only [Work.children, Reg.children, eval_add, eval_mul, eval_ofNat, join_eval, copies_eval]
+  split <;> simp
+
+/-- **Children's state.** Child `ch`'s state words, read from its pins,
+    are state-in words `min ch 1 * s` to `min ch 1 * s + s` of lane
+    `ch - 1`: child 0 starts lane 0, a Join's child `ch ≥ 1` is the right
+    state of lane `ch - 1`. -/
 theorem state_link (hin : r.stateIn.length = (1 + if r.join then 1 else 0) * r.s)
     (h : (template.piece r.params).Linked seg) :
-    ∀ ch < 1 + (if r.join then 1 else 0), ∀ j < r.s,
-      lane r.wordVars (seg 0) 0 (r.stateIn.getD (ch * r.s + j) 0) = seg (2 + ch) (pinAt r.pinWord (r.pos + j)) := by
+    ∀ ch < r.children, ∀ j < r.s,
+      lane r.wordVars (seg 0) (ch - 1) (r.stateIn.getD (min ch 1 * r.s + j) 0) =
+        seg (2 + ch) (pinAt r.pinWord (r.pos + j)) := by
   intro ch hch j hj
   have hg : j / 240 < (r.s + 239) / 240 := by omega
   have ht : j % 240 < min 240 (r.s - 240 * (j / 240)) := by omega
-  have hidx : ch * r.s + j < r.stateIn.length := by
+  have hidx : min ch 1 * r.s + j < r.stateIn.length := by
     rw [hin]
-    have : ch * r.s + j < (ch + 1) * r.s := by rw [Nat.succ_mul]; omega
+    have h1 : min ch 1 ≤ if r.join then 1 else 0 := by
+      simp only [Reg.children] at hch; split at hch <;> simp_all <;> omega
+    have : min ch 1 * r.s + j < (min ch 1 + 1) * r.s := by rw [Nat.succ_mul]; omega
     exact Nat.lt_of_lt_of_le this (Nat.mul_le_mul_right _ (by omega))
-  have hm := h _ (link_mem (in_stateLinks (mem_range _ _ _ _ _ ch (by simpa [Ex.eval] using hch)
+  have hm := h _ (link_mem (in_stateLinks (mem_range _ _ _ _ _ ch (by rw [children_eval]; exact hch)
     (mem_range _ _ _ _ _ (j / 240) (by simpa [Ex.eval] using hg) (mem_one _ _ _ _)))))
   have hp := hm 0 (by simp [TLink.inst, Ex.eval])
     (pairInst r.params [j % 240, j / 240, ch] _)
@@ -551,26 +559,29 @@ theorem state_link (hin : r.stateIn.length = (1 + if r.join then 1 else 0) * r.s
   simp only [TLink.inst, pairInst, compact_eval, pinWord_eval, eval_add, pos_eval, eval_mul, eval_ofNat,
     Ex.eval, List.getD_cons_zero, List.getD_cons_succ, e, Nat.zero_mul, Nat.add_zero, Nat.zero_add] at hp
   rw [stateIn_eval r _ _ (by simpa [Ex.eval, e] using hidx)] at hp
-  simp only [eval_add, eval_mul, state_eval, Ex.eval, List.getD_cons_zero, List.getD_cons_succ, e] at hp
-  simp only [lane, Nat.zero_mul, Nat.zero_add, pinAt]
+  simp only [eval_add, eval_mul, eval_sub, state_eval, wordVars_eval, Ex.eval, List.getD_cons_zero,
+    List.getD_cons_succ, e] at hp
+  simp only [lane, pinAt]
   exact hp.symm
 
 /-- Message word `t ≥ lead` of a lane: a published word, then the new state. -/
 def msgAt (r : Reg) (t : Nat) : Nat :=
   if t - r.lead < r.own then r.pub.getD (t - r.lead) 0 else r.stateOut.getD (t - r.lead - r.own) 0
 
-/-- **Children's digests.** The first digest block carries the (left)
-    child's digest, and a Join's first message words are the right child's. -/
+/-- **Children's digests.** The first block of application 0 carries child
+    0's digest, and the first message words of the first block of
+    application `ch - 1` are a Join's child `ch ≥ 1`'s digest. -/
 theorem digest_link (h : (template.piece r.params).Linked seg) :
-    ∀ ch < 1 + (if r.join then 1 else 0), ∀ i < 4,
-      seg (2 + ch) (pinAt r.pinWord (r.pinned + i)) = seg 1 (r.first * 32 + (4 * ch + i)) := by
+    ∀ ch < r.children, ∀ i < 4,
+      seg (2 + ch) (pinAt r.pinWord (r.pinned + i)) =
+        seg 1 ((r.first + (ch - 1)) * 32 + (4 * min ch 1 + i)) := by
   intro ch hch i hi
-  have hlink := h _ (link_mem (in_digestLinks (mem_range _ _ _ _ _ ch (by simpa [Ex.eval] using hch)
+  have hlink := h _ (link_mem (in_digestLinks (mem_range _ _ _ _ _ ch (by rw [children_eval]; exact hch)
     (mem_one _ _ _ _))))
   have hp := hlink 0 (by simp [TLink.inst, Ex.eval]) (pairInst r.params [i, ch] _)
     (by simp only [TLink.inst]; exact mem_range _ _ _ _ _ i (by simpa using hi) (mem_one _ _ _ _))
   simp only [TLink.inst, pairInst, compact_eval, pinWord_eval, pinned_eval, input_eval, first_eval,
-    eval_add, eval_mul, eval_ofNat, Ex.eval, List.getD_cons_zero, List.getD_cons_succ,
+    eval_add, eval_mul, eval_sub, eval_ofNat, Ex.eval, List.getD_cons_zero, List.getD_cons_succ,
     Nat.zero_mul, Nat.add_zero, Nat.zero_add] at hp
   simpa [pinAt] using hp
 
@@ -734,9 +745,9 @@ variable {K : Chain} {ps : List Nat} (V : ChainAt K ps) (seg : Nat → Seg)
 def blocks : Nat := (V.len + 15) / 16
 
 /-- Message word `u` of chain `c`: below `lead`, input word `4 + u` of the
-    first block of chain 0; then word `msgWord u` of chain `c`'s lane. -/
+    first block of chain `c`; then word `msgWord u` of chain `c`'s lane. -/
 def word (c u : Nat) : UInt64 :=
-  if u < V.lead then seg V.seg (V.first * 32 + 4 + u)
+  if u < V.lead then seg V.seg ((V.first + c) * 32 + 4 + u)
   else seg V.msgSeg (c * 2 ^ V.msgStride + V.msgWord u)
 
 /-- The message chain `c` absorbs. -/
@@ -909,7 +920,7 @@ theorem pad_hold (hid : ∀ x, ops 0 x = x)
 theorem input_word (hid : ∀ x, ops 0 x = x)
     (hI : ∀ x ∈ K.items.eval TItem.inst ps env, x ∈ p.items)
     (hR : ∀ row ∈ K.padRows.eval TWRow.inst ps env, row.Holds ops 5 seg V.seg) (hL : p.Linked seg)
-    (hlead : 0 < V.lead → V.copies = 1) (h16 : V.lead ≤ 16) :
+    (h16 : V.lead ≤ 16) :
     ∀ c < V.copies, ∀ j < V.blocks, ∀ t < 25,
       seg V.seg ((V.first + j * V.copies + c) * 32 + t) =
         (blockInput V.domain (V.carriedIn seg c j) (chunkAt (V.message seg c) j)).getD t 0 := by
@@ -940,8 +951,7 @@ theorem input_word (hid : ∀ x, ops 0 x = x)
       rw [V.message_get seg c _ hu, word]
       by_cases hl : 16 * j + (t - 4) < V.lead
       · have hj0 : j = 0 := by omega
-        have hc0 : c = 0 := by have := hlead (by omega); omega
-        subst hj0; subst hc0
+        subst hj0
         rw [ite_eq_left hl]; congr 1; omega
       · rw [ite_eq_right hl, V.message_link seg p env hI hL j hj c hc (t - 4) (by omega) (by omega) hu]
         congr 1; omega
@@ -964,14 +974,12 @@ theorem input_word (hid : ∀ x, ops 0 x = x)
     its padding rows hold, which the user's template and its word region
     give; `hL` and `hP` are the checks of `StructuredLinkCo` and the Keccak
     coprocessor (`perm` is Keccak-p[1600,12] there); `hid` is the reading
-    of shift code 0; `hlead`, `h16` and `hlen` are the shape of the
-    user's chain (lead words only with one chain, inside the first block,
-    a nonempty message). -/
+    of shift code 0; `h16` and `hlen` are the shape of the user's chain
+    (lead words inside the first block, a nonempty message). -/
 theorem chain_holds (hid : ∀ x, ops 0 x = x)
     (hI : ∀ x ∈ K.items.eval TItem.inst ps env, x ∈ p.items)
     (hR : ∀ row ∈ K.padRows.eval TWRow.inst ps env, row.Holds ops 5 seg V.seg)
-    (hL : p.Linked seg) (hP : p.Permuted perm seg)
-    (hlead : 0 < V.lead → V.copies = 1) (h16 : V.lead ≤ 16) (hlen : 0 < V.len) :
+    (hL : p.Linked seg) (hP : p.Permuted perm seg) (h16 : V.lead ≤ 16) (hlen : 0 < V.len) :
     ∀ c < V.copies, V.entering seg (c + 1) = digestChain perm V.domain (V.entering seg c) (V.message seg c) := by
   intro c hc
   have block : ∀ j < V.blocks, V.out seg (V.first + j * V.copies + c) =
@@ -983,7 +991,7 @@ theorem chain_holds (hid : ∀ x, ops 0 x = x)
       have hin : state25 (seg V.seg) ((V.first + 0 * V.copies + c) * 32) =
           blockInput V.domain (V.carriedIn seg c 0) (chunkAt (V.message seg c) 0) :=
         eq_of_getD (by simp [state25]) (blockInput_length _ _ _) fun t ht => by
-          rw [state25_get _ _ _ ht]; exact V.input_word seg ops p env hid hI hR hL hlead h16 c hc 0 hj t ht
+          rw [state25_get _ _ _ ht]; exact V.input_word seg ops p env hid hI hR hL h16 c hc 0 hj t ht
       show (state25 (seg V.seg) ((V.instances + (V.first + 0 * V.copies + c)) * 32)).take 4 = _
       rw [V.chain_perm seg perm p env hI hP c hc 0 hj, hin]
       rfl
@@ -992,7 +1000,7 @@ theorem chain_holds (hid : ∀ x, ops 0 x = x)
       have hin : state25 (seg V.seg) ((V.first + (j + 1) * V.copies + c) * 32) =
           blockInput V.domain (V.carriedIn seg c (j + 1)) (chunkAt (V.message seg c) (j + 1)) :=
         eq_of_getD (by simp [state25]) (blockInput_length _ _ _) fun t ht => by
-          rw [state25_get _ _ _ ht]; exact V.input_word seg ops p env hid hI hR hL hlead h16 c hc (j + 1) hj t ht
+          rw [state25_get _ _ _ ht]; exact V.input_word seg ops p env hid hI hR hL h16 c hc (j + 1) hj t ht
       have hc' : V.carriedIn seg c (j + 1) = V.out seg (V.first + j * V.copies + c) := by
         simp only [carriedIn, Nat.add_one_ne_zero, ite_false, Nat.add_sub_cancel]
       rw [hc', ih (by omega)] at hin
@@ -1014,17 +1022,17 @@ variable (perm : List UInt64 → List UInt64) (r : Reg) (seg : Nat → Seg)
 def childDigest (ch : Nat) : List UInt64 :=
   (List.range 4).map fun i => seg (2 + ch) (pinAt r.pinWord (r.pinned + i))
 
-/-- The message lane `c` absorbs: a Join's right digest, its published
-    words, its new state. -/
+/-- The message lane `c` absorbs: a Join's right digest (child `c + 1`'s),
+    its published words, its new state. -/
 def laneMessage (c : Nat) : List UInt64 :=
-  (if r.join then childDigest r seg 1 else []) ++ r.pub.map (lane r.wordVars (seg 0) c) ++
+  (if r.join then childDigest r seg (c + 1) else []) ++ r.pub.map (lane r.wordVars (seg 0) c) ++
     r.stateOut.map (lane r.wordVars (seg 0) c)
 
 /-- The first four output words of digest instance `i`. -/
 def outDigest (i : Nat) : List UInt64 := (state25 (seg 1) ((r.instances + i) * 32)).take 4
 
-/-- The digest entering application `c`: the (left) child's, then the
-    output of the last block of application `c - 1`. -/
+/-- The digest entering application `c`: child 0's, then the output of
+    the last block of application `c - 1`. -/
 def entering : Nat → List UInt64
   | 0 => childDigest r seg 0
   | c + 1 => outDigest r seg (r.first + (r.blocks - 1) * r.copies + c)
@@ -1035,7 +1043,7 @@ theorem laneMessage_length (c : Nat) : (laneMessage r seg c).length = r.mlen := 
 
 theorem laneMessage_get (c u : Nat) (hl : r.lead ≤ u) (hu : u < r.mlen) :
     (laneMessage r seg c).getD u 0 = lane r.wordVars (seg 0) c (msgAt r u) := by
-  have hlen : (if r.join then childDigest r seg 1 else []).length = r.lead := by
+  have hlen : (if r.join then childDigest r seg (c + 1) else []).length = r.lead := by
     simp only [Reg.lead]; split <;> simp [childDigest]
   simp only [laneMessage, List.append_assoc]
   rw [getD_right 0 (by omega), hlen, msgAt]
@@ -1050,7 +1058,7 @@ theorem laneMessage_get (c u : Nat) (hl : r.lead ≤ u) (hu : u < r.mlen) :
     simp [List.getD, List.getElem?_eq_getElem this, Reg.own]
 
 theorem laneMessage_lead (c u : Nat) (hj : r.join) (hu : u < 4) :
-    (laneMessage r seg c).getD u 0 = seg 3 (pinAt r.pinWord (r.pinned + u)) := by
+    (laneMessage r seg c).getD u 0 = seg (2 + (c + 1)) (pinAt r.pinWord (r.pinned + u)) := by
   simp only [laneMessage, hj, ite_true, List.append_assoc]
   rw [getD_left 0 (by simp [childDigest]; omega)]
   simp [childDigest, List.getD, hu]
@@ -1105,8 +1113,7 @@ theorem msgWord_at (r : Reg) (u : Nat) (hl : r.lead ≤ u) (hu : u < r.mlen) :
     entering application `c + 1` is the block chain of application `c`'s
     message from the digest entering it: `ChainAt.chain_holds` for
     `chainK`, with the children's digests linked into the first block. -/
-theorem digest_hold (ops : Nat → UInt64 → UInt64) (hid : ∀ x, ops 0 x = x)
-    (hj1 : r.join → r.copies = 1) (hs : 0 < r.s)
+theorem digest_hold (ops : Nat → UInt64 → UInt64) (hid : ∀ x, ops 0 x = x) (hs : 0 < r.s)
     (hW : (template.piece r.params).WordsHold ops seg) (hL : (template.piece r.params).Linked seg)
     (hP : (template.piece r.params).Permuted perm seg) :
     ∀ c < r.copies, entering r seg (c + 1) = digestChain perm r.dom (entering r seg c) (laneMessage r seg c) := by
@@ -1119,13 +1126,6 @@ theorem digest_hold (ops : Nat → UInt64 → UInt64) (hid : ∀ x, ops 0 x = x)
     · exact in_chain h
   have hR : ∀ row ∈ chainK.padRows.eval TWRow.inst r.params [], row.Holds ops 5 seg (workChain r).seg :=
     fun row h => constants_rows ops r seg hW row (List.mem_append_left _ h)
-  have hlead : 0 < (workChain r).lead → (workChain r).copies = 1 := by
-    intro h
-    show r.copies = 1
-    apply hj1
-    change 0 < r.lead at h
-    simp only [Reg.lead] at h
-    split at h <;> simp_all
   have h16 : (workChain r).lead ≤ 16 := by
     show r.lead ≤ 16
     simp only [Reg.lead]; split <;> omega
@@ -1139,11 +1139,11 @@ theorem digest_hold (ops : Nat → UInt64 → UInt64) (hid : ∀ x, ops 0 x = x)
       show childDigest r seg 0 = (List.range 4).map fun i => seg 1 (r.first * 32 + i)
       apply List.map_congr_left
       intro i hi
-      have := digest_link r seg hL 0 (by split <;> omega) i (List.mem_range.1 hi)
+      have := digest_link r seg hL 0 (by simp only [Reg.children]; omega) i (List.mem_range.1 hi)
       simpa using this
     | succ c => rfl
-  have hmsg : ∀ c, laneMessage r seg c = (workChain r).message seg c := by
-    intro c
+  have hmsg : ∀ c < r.copies, laneMessage r seg c = (workChain r).message seg c := by
+    intro c hc
     refine eq_of_getD (n := r.mlen) (laneMessage_length r seg c) ((workChain r).message_length seg c)
       fun u hu => ?_
     rw [(workChain r).message_get seg c u hu, ChainAt.word]
@@ -1151,15 +1151,15 @@ theorem digest_hold (ops : Nat → UInt64 → UInt64) (hid : ∀ x, ops 0 x = x)
     · have hjn : r.join := by simp only [Reg.lead] at hl; split at hl <;> simp_all
       have hu4 : u < 4 := by simp only [Reg.lead, hjn, ite_true] at hl; omega
       rw [ite_eq_left (show u < (workChain r).lead from hl), laneMessage_lead r seg c u hjn hu4,
-        digest_link r seg hL 1 (by simp [hjn]) u hu4]
-      show seg 1 _ = seg 1 (r.first * 32 + 4 + u)
+        digest_link r seg hL (c + 1) (by simp only [Reg.children, hjn, ite_true]; omega) u hu4]
+      show seg 1 _ = seg 1 ((r.first + c) * 32 + 4 + u)
       congr 1; omega
     · rw [ite_eq_right (show ¬ u < (workChain r).lead from hl), laneMessage_get r seg c u (by omega) hu,
         msgWord_at r u (by omega) hu]
       rfl
   intro c hc
-  rw [hent, hent, hmsg]
-  exact (workChain r).chain_holds seg ops perm _ [] hid hI hR hL hP hlead h16 hlen c hc
+  rw [hent, hent, hmsg c hc]
+  exact (workChain r).chain_holds seg ops perm _ [] hid hI hR hL hP h16 hlen c hc
 
 end digest
 
@@ -1600,11 +1600,12 @@ end ports
 
     * every lane below `copies` satisfies every program row and fixed word;
     * each state-in word of lane `l + 1` is the matching state-out word of
-      lane `l`, and lane 0's state-in words are the children's pinned
-      state words;
+      lane `l` (a Join's left state); child 0's pinned state words are
+      lane 0's state-in words, and a Join's child `ch ≥ 1`'s are the right
+      state-in words of lane `ch - 1`;
     * the digest entering application `c + 1` is the block chain of lane
-      `c`'s message from the digest entering `c`, which for `c = 0` is the
-      (left) child's pinned digest;
+      `c`'s message (with a Join's child `c + 1`'s digest first) from the
+      digest entering `c`, which for `c = 0` is child 0's pinned digest;
     * every hash port of every lane outputs the first words of the
       sponge of its input words (`perm` over rate-seventeen blocks, domain
       byte `0x1f`), when it has at most 25 output words;
@@ -1612,15 +1613,14 @@ end ports
       padding and the digest after the last lane.
 
     Hypotheses: `hid` (shift code 0 is the identity) holds for the reading
-    of `ShiftOp::pack` codes; `hk`, `hs`, `hj1` and `hin` are what
-    `Program::new`, `Program::repeated` and `work::join` require before
-    registering. `hW`, `hL`, `hP` and `hX` are the checks of the key:
+    of `ShiftOp::pack` codes; `hk`, `hs` and `hin` are what
+    `Program::new` and `Program::repeated` require before registering. `hW`, `hL`, `hP` and `hX` are the checks of the key:
     `StructuredWordCo` (word rows), `StructuredLinkCo` (links), the Keccak
     coprocessor over the tree segment (`perm` is Keccak-p[1600,12] there)
     and the statement's binding of `dynamic_positions`. -/
 theorem apply_holds (ops : Nat → UInt64 → UInt64) (perm : List UInt64 → List UInt64) (r : Reg)
     (seg : Nat → Seg) (x : Nat → UInt64) (hid : ∀ v, ops 0 v = v)
-    (hk : 0 < r.copies) (hs : 0 < r.s) (hj1 : r.join → r.copies = 1)
+    (hk : 0 < r.copies) (hs : 0 < r.s)
     (hin : r.stateIn.length = (1 + if r.join then 1 else 0) * r.s)
     (hW : (template.piece r.params).WordsHold ops seg) (hL : (template.piece r.params).Linked seg)
     (hP : (template.piece r.params).Permuted perm seg) (hX : (template.piece r.params).Published seg x) :
@@ -1628,8 +1628,8 @@ theorem apply_holds (ops : Nat → UInt64 → UInt64) (perm : List UInt64 → Li
     (∀ l < r.copies, ∀ i < r.rows.length, RowSat ops (w l) (r.rows.getD i noRow)) ∧
     (∀ l < r.copies, ∀ j < r.fixed.length, w l (r.fixed.getD j (0, 0)).1 = UInt64.ofNat (r.fixed.getD j (0, 0)).2) ∧
     (∀ l, l + 1 < r.copies → ∀ j < r.s, w (l + 1) (r.stateIn.getD j 0) = w l (r.stateOut.getD j 0)) ∧
-    (∀ ch < 1 + (if r.join then 1 else 0), ∀ j < r.s,
-      w 0 (r.stateIn.getD (ch * r.s + j) 0) = seg (2 + ch) (pinAt r.pinWord (r.pos + j))) ∧
+    (∀ ch < r.children, ∀ j < r.s,
+      w (ch - 1) (r.stateIn.getD (min ch 1 * r.s + j) 0) = seg (2 + ch) (pinAt r.pinWord (r.pos + j))) ∧
     (∀ c < r.copies, entering r seg (c + 1) = digestChain perm r.dom (entering r seg c) (laneMessage r seg c)) ∧
     (∀ q < r.hashes.length, ∀ c < r.copies, (portOut r q).length ≤ 25 →
       (portOut r q).map (w c) = (sponge perm ((portIn r q).map (w c))).take (portOut r q).length) ∧
@@ -1641,7 +1641,7 @@ theorem apply_holds (ops : Nat → UInt64 → UInt64) (perm : List UInt64 → Li
   have hp := published r seg x hX
   refine ⟨rows_hold ops r seg hW, fixed_hold ops r seg hid hW,
     carry_hold ops r seg hid (by rw [hin]; exact Nat.le_mul_of_pos_left _ (by omega)) hW,
-    state_link r seg hin hL, digest_hold perm r seg ops hid hj1 hs hW hL hP,
+    state_link r seg hin hL, digest_hold perm r seg ops hid hs hW hL hP,
     hash_hold ops perm r seg hid hW hL hP, hp.1, hp.2.1, ?_, ?_⟩
   · intro j hj
     rw [hp.2.2.1 j hj, show r.words + 4 + j = r.words + (4 + j) by omega]
@@ -1825,8 +1825,7 @@ theorem base_holds (ops : Nat → UInt64 → UInt64) (perm : List UInt64 → Lis
     intro y hy; rw [items_eq']; simp [hy]
   have hR : ∀ row ∈ leafChain.padRows.eval TWRow.inst r.params [], row.Holds ops 5 seg V.seg :=
     fun row h => htree row (by simp only [Many.eval, List.mem_append]; exact .inl h)
-  have hchain := V.chain_holds seg ops perm _ [] hid hI hR hL hP (fun _ => rfl)
-    (Nat.zero_le 16) hs 0 Nat.one_pos
+  have hchain := V.chain_holds seg ops perm _ [] hid hI hR hL hP (Nat.zero_le 16) hs 0 Nat.one_pos
   have henter : V.entering seg 0 = [0, 0, 0, 0] := by
     show (List.range 4).map (fun i => seg 1 (r.first * 32 + i)) = _
     have z : ∀ i < 4, seg 1 (r.first * 32 + i) = 0 := by

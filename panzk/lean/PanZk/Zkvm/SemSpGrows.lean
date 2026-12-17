@@ -1,4 +1,5 @@
 import PanZk.Zkvm.SemVmQueryPhase
+import PanZk.Zkvm.TransparentReplaySound
 import Dsig.Tactics.StdAxioms
 
 /-! # A region builder only adds operations
@@ -7,33 +8,41 @@ A region's source program is an `SP` computation (`SemVmRegionsEmit.SP`, a
 state monad over the operations built so far, last first). `Grows m` says that
 `m` keeps every operation already built and puts its own in front of them, so
 that a region's operation list is the operations of a prefix of its program
-followed by those of the rest. Every primitive of `SP` grows (`emit`,
-`emitE`), and growing is closed under `pure`, `bind`, `if`, `match`, and the
-loops `forIn`, `mapM` and `foldlM`; the tactic `grows` applies these rules.
-`qpEntryMerged_grows` proves it for the bound opening's query-phase entry. -/
+followed by those of the rest; that the value counter advances by the values
+its operations append (`outsSum`), so its operations' value ids follow on from
+the prefix's; and that its operations are word operations, reads, traps and
+calls (`TransparentReplay.simple`), whose equations `TransparentReplay.run_sat`
+gives in a status-`0` run. Every word primitive of `SP` grows, and growing is
+closed under `pure`, `bind`, `if`, `match`, and the loops `forIn`, `mapM` and
+`foldlM`; the tactic `grows` applies these rules. `qpEntryMerged_grows` proves
+it for the bound opening's query-phase entry. -/
 
 namespace PanZk.Zkvm.SpGrows
 
 open PanZk.Zkvm.SemVmRegionsEmit
+open PanZk.Zkvm.TransparentReplay (simple outsSum outsSum_append)
 
 set_option autoImplicit false
 
-/-- `m` keeps the operations built before it and adds its own in front. -/
+/-- `m` keeps the operations built before it and adds its own `X` in front (last first), the
+value counter advancing by the values they append, all of them `simple`. -/
 structure Grows {α : Type} (m : SP α) : Prop where
-  ops : ∀ s : PB, ∃ X, (m.run s).2.ops = X ++ s.ops
+  ops : ∀ s : PB, ∃ X, (m.run s).2.ops = X ++ s.ops ∧ (m.run s).2.nvals = s.nvals + outsSum X.reverse ∧
+    X.all simple = true
 
-theorem grows_pure {α : Type} (a : α) : Grows (pure a : SP α) := ⟨fun _ => ⟨[], rfl⟩⟩
+theorem grows_pure {α : Type} (a : α) : Grows (pure a : SP α) := ⟨fun _ => ⟨[], rfl, rfl, rfl⟩⟩
 
 theorem grows_bind {α β : Type} {m : SP α} {f : α → SP β} (hm : Grows m) (hf : ∀ a, Grows (f a)) :
     Grows (m >>= f) := by
   refine ⟨fun s => ?_⟩
-  obtain ⟨X, hX⟩ := hm.ops s
-  obtain ⟨Y, hY⟩ := (hf (m.run s).1).ops (m.run s).2
-  exact ⟨Y ++ X, by rw [List.append_assoc, ← hX, ← hY]; rfl⟩
+  obtain ⟨X, hX, nX, sX⟩ := hm.ops s
+  obtain ⟨Y, hY, nY, sY⟩ := (hf (m.run s).1).ops (m.run s).2
+  refine ⟨Y ++ X, by rw [List.append_assoc, ← hX, ← hY]; rfl, ?_, by rw [List.all_append, sX, sY]; rfl⟩
+  show ((f (m.run s).1).run (m.run s).2).2.nvals = _
+  rw [nY, nX, List.reverse_append, outsSum_append, Nat.add_assoc]
 
-theorem grows_emit (op : SOp) : Grows (SP.emit op) := ⟨fun _ => ⟨[op], rfl⟩⟩
-
-theorem grows_emitE (op : SOp) : Grows (SP.emitE op) := ⟨fun _ => ⟨[op], rfl⟩⟩
+theorem grows_emit (op : SOp) (h : simple op = true) : Grows (SP.emit op) :=
+  ⟨fun s => ⟨[op], rfl, by show s.nvals + op.outs = s.nvals + (op.outs + 0); rfl, by simp [h]⟩⟩
 
 theorem grows_ite {α : Type} (c : Prop) [Decidable c] {a b : SP α} (ha : Grows a) (hb : Grows b) :
     Grows (if c then a else b) := by
@@ -68,26 +77,26 @@ theorem grows_foldlM {α β : Type} (f : β → α → SP β) (hf : ∀ b a, Gro
 section Prims
 variable (a b c m t f p k : Nat) (x : BitVec 64) (ins cs : List Nat) (sh : PanZk.Zkvm.WordCompile.ShiftOp) (u : UInt8)
   (n : Nat)
-theorem grows_const : Grows (SP.const x) := grows_emit _
-theorem grows_xor : Grows (SP.xor a b) := grows_emit _
-theorem grows_or : Grows (SP.or a b) := grows_emit _
-theorem grows_and : Grows (SP.and a b) := grows_emit _
-theorem grows_not : Grows (SP.not a) := grows_emit _
-theorem grows_neZero : Grows (SP.neZero a) := grows_emit _
-theorem grows_isZero : Grows (SP.isZero a) := grows_emit _
-theorem grows_ltu : Grows (SP.ltu a b) := grows_emit _
-theorem grows_shift : Grows (SP.shift a sh) := grows_emit _
-theorem grows_shl : Grows (SP.shl a u) := grows_emit _
-theorem grows_shr : Grows (SP.shr a u) := grows_emit _
-theorem grows_add : Grows (SP.add a b) := grows_emit _
-theorem grows_mux : Grows (SP.mux m t f) := grows_emit _
-theorem grows_callC : Grows (SP.callC c k a b cs) := grows_emit _
-theorem grows_addK : Grows (SP.addK a x) := grows_bind (grows_emit _) fun _ => grows_emit _
-theorem grows_eq : Grows (SP.eq a b) := grows_bind (grows_emit _) fun _ => grows_emit _
-theorem grows_trapIf : Grows (SP.trapIf c) := grows_bind (grows_emit _) fun _ => grows_pure _
-theorem grows_consRead : Grows (SP.consRead c p) := grows_bind (grows_emit _) fun _ => grows_pure _
-theorem grows_hashAl : Grows (SP.hashAl ins n) := grows_emit _
-theorem grows_perm : Grows (SP.perm ins) := grows_bind (grows_emit _) fun _ => grows_pure _
+theorem grows_const : Grows (SP.const x) := grows_emit _ rfl
+theorem grows_xor : Grows (SP.xor a b) := grows_emit _ rfl
+theorem grows_or : Grows (SP.or a b) := grows_emit _ rfl
+theorem grows_and : Grows (SP.and a b) := grows_emit _ rfl
+theorem grows_not : Grows (SP.not a) := grows_emit _ rfl
+theorem grows_neZero : Grows (SP.neZero a) := grows_emit _ rfl
+theorem grows_isZero : Grows (SP.isZero a) := grows_emit _ rfl
+theorem grows_ltu : Grows (SP.ltu a b) := grows_emit _ rfl
+theorem grows_shift : Grows (SP.shift a sh) := grows_emit _ rfl
+theorem grows_shl : Grows (SP.shl a u) := grows_emit _ rfl
+theorem grows_shr : Grows (SP.shr a u) := grows_emit _ rfl
+theorem grows_add : Grows (SP.add a b) := grows_emit _ rfl
+theorem grows_mux : Grows (SP.mux m t f) := grows_emit _ rfl
+theorem grows_callC : Grows (SP.callC c k a b cs) := grows_emit _ rfl
+theorem grows_addK : Grows (SP.addK a x) := grows_bind (grows_emit _ rfl) fun _ => grows_emit _ rfl
+theorem grows_eq : Grows (SP.eq a b) := grows_bind (grows_emit _ rfl) fun _ => grows_emit _ rfl
+theorem grows_trapIf : Grows (SP.trapIf c) := grows_bind (grows_emit _ rfl) fun _ => grows_pure _
+theorem grows_consRead : Grows (SP.consRead c p) := grows_bind (grows_emit _ rfl) fun _ => grows_pure _
+theorem grows_hashAl : Grows (SP.hashAl ins n) := grows_emit _ rfl
+theorem grows_perm : Grows (SP.perm ins) := grows_bind (grows_emit _ rfl) fun _ => grows_pure _
 end Prims
 
 /-- Apply the growing rules to an `SP` program built from the primitives. -/

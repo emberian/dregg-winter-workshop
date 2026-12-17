@@ -138,6 +138,37 @@ elab "sop_toNat_eqs" : tactic => withMainContext do
   for nm in added do
     evalTactic (← `(tactic| try simp only [BitVec.toNat_ofNat] at $(mkIdent nm):ident))
 
+/-- Propagates the decided guard bits of a region: every hypothesis `decide p = true` (or
+`= false`) rewrites the other hypotheses, after `neZeroMask64` / `isZeroMask64` masks are read
+as `decide`, so reads muxed on such a bit become the read itself and guards on it fire or drop.
+The goal is left as it is. -/
+elab "sop_mux_facts" : tactic => withMainContext do
+  let goal ← getMainGoal
+  let mut thms : SimpTheorems := {}
+  for n in [``maskOf_getLsbD_zero, ``Bool.true_and, ``Bool.and_true, ``Bool.false_and,
+      ``Bool.and_false, ``Bool.true_or, ``Bool.or_true, ``Bool.false_or, ``Bool.or_false,
+      ``Bool.not_true, ``Bool.not_false, ``decide_true, ``decide_false, ``true_implies,
+      ``false_implies, ``Bool.false_eq_true, ``eq_self_iff_true, ``implies_true] do
+    thms ← thms.addConst n
+  thms ← thms.addDeclToUnfold ``neZeroMask64
+  thms ← thms.addDeclToUnfold ``isZeroMask64
+  let mut targets : Array FVarId := #[]
+  for decl in ← getLCtx do
+    if decl.isImplementationDetail || decl.isLet then continue
+    let ty ← instantiateMVars decl.type
+    unless ← isProp ty do continue
+    targets := targets.push decl.fvarId
+    if ty.isAppOfArity ``Eq 3 && (ty.getArg! 1).isAppOfArity ``decide 2 then
+      let rhs := ty.getArg! 2
+      if rhs.isConstOf ``Bool.true || rhs.isConstOf ``Bool.false then
+        thms ← thms.add (.fvar decl.fvarId) #[] (mkFVar decl.fvarId)
+  let ctx ← Simp.mkContext (simpTheorems := #[thms]) (congrTheorems := ← getSimpCongrTheorems)
+  let (r, _) ← simpGoal goal ctx #[← Simp.getSimprocs] (simplifyTarget := false)
+    (fvarIdsToSimp := targets)
+  match r with
+  | none => replaceMainGoal []
+  | some (_, g) => replaceMainGoal [g]
+
 end PruneWiresElab
 
 theorem pack_kind_depth_base (kind depth baseIdx : Nat)

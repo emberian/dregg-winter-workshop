@@ -1,5 +1,5 @@
 import PanZk.Zkvm.TransparentOpeningCoins
-import PanZk.Zkvm.SemSpGrows
+import PanZk.Zkvm.SemSpTri
 
 /-! # The opening's entry calls its transcript chain from the arena's state
 
@@ -92,7 +92,7 @@ theorem entry_ops (L : Nat) (ar : TxArena) (nq c : Nat) (more : List Nat → Nat
     ∃ R, (txEntrySrc L ar nq .merged (some c) more o).ops = headOps L c o ++ R := by
   unfold txEntrySrc SP.region
   rw [PanZk.Zkvm.TransparentRun.regionC_ops, run_bind_eq, head_run]
-  obtain ⟨X, hX⟩ := (txEntryTail_grows ar nq more hmore o 2 4 ((List.range 25).map (cwId 7)) 57).ops
+  obtain ⟨X, hX, -, -⟩ := (txEntryTail_grows ar nq more hmore o 2 4 ((List.range 25).map (cwId 7)) 57).ops
     ⟨58, 0, (headOps L c o).reverse⟩
   exact ⟨X.reverse, by simp only []; rw [hX, List.reverse_append, List.reverse_reverse]⟩
 
@@ -230,6 +230,172 @@ theorem entry_chain (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) 
 
 #assert_std_axioms cells13_sat headOps_simple outsSum_cells13 entry_chain
 
+/-! ## The entry's tail, by the values of its operations
+
+The operations after the head are the tail's (`txEntryTail` with the head's constants `1`, `0`,
+the state's words and the chain's value), numbered from `58`. `entry_tri` gives the valuation of a
+status-`0` run of the entry (its heap, sponge, log and values, `SpTri.Env`): every logged reply is
+allowed, every logged call's record derives, and every triple of the tail from `58` holds. -/
+
+open PanZk.Zkvm.SpTri (Env Tri tri_seq tri_bind tri_conseq tri_frame tri_grows tri_assume tri_ite tri_ret tri_const
+  tri_trapIf tri_arenaWordsAt tri_neqWords tri_neqWords_lt tri_orAll)
+
+theorem tri_txEntryTail (E : Env) (ar : TxArena) (nq : Nat) (more : List Nat → Nat → Nat → SP Nat) (o one z : Nat)
+    (st : List Nat) (r : Nat) (Q : Nat → Nat → Prop) (hmore : ∀ a b c, Tri E (fun _ => True) (more a b c) Q) :
+    Tri E (fun _ => True) (txEntryTail ar nq .merged more o one z st r) Q := by
+  have t : ∀ n n' : Nat, n ≤ n' → True → True := fun _ _ _ h => h
+  unfold txEntryTail
+  simp only
+  split
+  · exact hmore _ _ _
+  · exact tri_seq E (SpGrows.grows_const _) t fun _ => tri_seq E (SpGrows.grows_const _) t fun _ =>
+      tri_seq E (SpGrows.grows_consRead _ _) t fun _ => tri_seq E (SpGrows.grows_const _) t fun _ =>
+      tri_seq E (SpGrows.grows_ltu _ _) t fun _ => tri_seq E (SpGrows.grows_trapIf _) t fun _ =>
+      tri_seq E (SpGrows.grows_callC _ _ _ _ _) t fun _ => hmore _ _ _
+
+/-- **The valuation of a status-`0` run of the bound entry.** In a book whose sources with the
+entry's id `o` are the bound merged entry, a record of the entry that derives with status `0` has a
+valuation with the book's heap and sponge whose logged replies are allowed and whose logged calls'
+records derive, under which every triple of the entry's tail from the counter `58` holds. -/
+theorem entry_tri (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop)
+    (L : Nat) (ar : TxArena) (nq c : Nat) (more : List Nat → Nat → Nat → SP Nat)
+    (o : Nat) (hsrc : ∀ src ∈ b.srcs, BitVec.ofNat 64 src.regionId = BitVec.ofNat 64 o →
+      src = txEntrySrc L ar nq .merged (some c) more o)
+    (r : SRec) (hder : BookSem b heap sponge r) (hreg : r.region = BitVec.ofNat 64 o) (hstatus : r.status = 0#64) :
+    ∃ E : Env, E.heap = heap ∧ E.sponge = sponge ∧ (∀ q ∈ E.log, ReplyOk heap sponge q) ∧
+      (∀ (k a0 a1 f : BitVec 64) (cs : List (BitVec 64)) (rep : Reply), (Query.call k a0 a1 f cs, rep) ∈ E.log →
+        BookSem b heap sponge ⟨k, a0, a1, f, rep.getD 0 0#64, rep.getD 1 0#64, rep.getD 2 0#64, cs⟩) ∧
+      ∀ Q : Nat → Nat → Prop, Tri E (fun _ => True)
+        (txEntryTail ar nq .merged more o 2 4 ((List.range 25).map (cwId 7)) 57) Q → ∃ a n, Q a n := by
+  cases hder with
+  | mk _ rc hruns hall =>
+    obtain ⟨src, hmem, hid, hcl, rs, -, -, hst0, hcalls, hlog⟩ := hruns
+    have hs := hsrc src hmem (hid.trans hreg)
+    subst hs
+    have hnc : (txEntrySrc L ar nq .merged (some c) more o).ncarry = 0 := by
+      unfold txEntrySrc SP.region; exact PanZk.Zkvm.TransparentRun.regionC_ncarry ..
+    rw [hnc] at hcl
+    unfold evalSrc at hst0 hcalls hlog
+    dsimp only at hst0 hcalls hlog
+    refine ⟨⟨heap, sponge, _, ((txEntrySrc L ar nq .merged (some c) more o).ops.foldl estepX
+      (einit (txEntrySrc L ar nq .merged (some c) more o) r.arg0 r.arg1 r.fuelIn r.carry rs, [])).1.v⟩, rfl, rfl, hlog, fun k a0 a1 f cs rep hq => hall _ ?_, fun Q hQ => ?_⟩
+    · rw [← hcalls]
+      exact List.mem_filterMap.mpr ⟨_, hq, rfl⟩
+    obtain ⟨X, hX, -, hsX, qX⟩ := hQ ⟨58, 0, (headOps L c o).reverse⟩
+    have hops : (txEntrySrc L ar nq .merged (some c) more o).ops = headOps L c o ++ X.reverse := by
+      unfold txEntrySrc SP.region
+      rw [PanZk.Zkvm.TransparentRun.regionC_ops, run_bind_eq, head_run]
+      simp only []
+      rw [hX, List.reverse_append, List.reverse_reverse]
+    have hsimple : (txEntrySrc L ar nq .merged (some c) more o).ops.all simple = true := by
+      rw [hops, List.all_append, headOps_simple, List.all_reverse, hsX]; rfl
+    obtain ⟨-, -, -, -, hcond⟩ := run_sat heap sponge _ hsimple
+      (einit (txEntrySrc L ar nq .merged (some c) more o) r.arg0 r.arg1 r.fuelIn r.carry rs) []
+    obtain ⟨-, -, hsat⟩ := hcond (hst0.trans hstatus) hlog
+    have hl0 : (einit (txEntrySrc L ar nq .merged (some c) more o) r.arg0 r.arg1 r.fuelIn r.carry rs).vals.length = 2 := by
+      show ([r.arg0, r.arg1] ++ r.carry).length = 2
+      rw [List.length_append, List.length_eq_zero_iff.mp hcl]; rfl
+    rw [hl0] at hsat
+    conv at hsat => arg 6; rw [hops]
+    have h56 : 2 + outsSum (headOps L c o) = 58 := by
+      unfold headOps
+      rw [TransparentReplay.outsSum_append, TransparentReplay.outsSum_append, outsSum_cells13]; rfl
+    rw [opsSat_append, h56] at hsat
+    exact ⟨_, _, qX hsat.2 trivial⟩
+
+#assert_std_axioms tri_txEntryTail entry_tri
+
+/-! ## The open lemma `nonce` from the entry's values
+
+With no grinding, the entry reads the arena's nonce word (`arenaWordsAt one fd.noncePos 1`),
+compares it with `0` (`neqWords nw [z]`), and traps on the `or` of its checks. In a status-`0` run
+the trap's condition is clear, so every disjunct is (`SpTri.tri_orAll`), so the nonce word is `0`. -/
+
+open PanZk.Zkvm.SemVmQueryPhase (qpEntryMerged QpStage FcShape FdShape)
+
+/-- What the entry has established before its stage loop: the constants `1` and `0` and the
+statement check's value. -/
+def NInv (E : Env) (one z badD : Nat) (n : Nat) : Prop :=
+  one < n ∧ z < n ∧ badD < n ∧ E.w one = 1#64 ∧ E.w z = 0#64
+
+theorem nInv_mono (E : Env) (one z badD : Nat) : ∀ n n', n ≤ n' → NInv E one z badD n → NInv E one z badD n' :=
+  fun _ _ h ⟨h1, h2, h3, h4, h5⟩ => ⟨by omega, by omega, by omega, h4, h5⟩
+
+set_option maxHeartbeats 1000000 in
+/-- **The entry checks the nonce**: a run of the bound query-phase entry with no grinding whose
+operations hold leaves the heap's word `fd.noncePos` from cell `0` at `0`. -/
+theorem qpEntryMerged_nonce (E : Env) (pws : List (BitVec 64)) (ar : TxArena) (sts : List QpStage)
+    (fs : FcShape) (fd : FdShape) (powBits : Nat) (o : Nat) (sp : List Nat) (kk r : Nat) :
+    Tri E (fun _ => True) (qpEntryMerged pws ar sts fs fd powBits {} o sp kk r)
+      (fun _ _ => powBits = 0 → heapStream E.heap 0#64 fd.noncePos = 0#64) := by
+  unfold qpEntryMerged
+  refine tri_bind E (tri_const E _ 1#64) fun one => ?_
+  refine tri_bind E (tri_const E _ 0#64) fun z => ?_
+  dsimp only
+  have hm0 : ∀ n n', n ≤ n' → (one < n ∧ z < n ∧ E.w one = 1#64 ∧ E.w z = 0#64) →
+      (one < n' ∧ z < n' ∧ E.w one = 1#64 ∧ E.w z = 0#64) := fun _ _ h ⟨h1, h2, h3, h4⟩ => ⟨by omega, by omega, h3, h4⟩
+  refine tri_conseq E (P := fun n => one < n ∧ z < n ∧ E.w one = 1#64 ∧ E.w z = 0#64) ?_
+    (fun n ⟨⟨_, hz, h1⟩, hn, h0⟩ => ⟨by omega, by omega, h1, h0⟩) fun _ _ h => h
+  refine tri_seq E (SpGrows.grows_const _) hm0 fun dc => ?_
+  refine tri_seq E (SpGrows.readCells_grows ..) hm0 fun dw => ?_
+  refine tri_seq E (SpGrows.stmtWords_grows ..) hm0 fun sw => ?_
+  refine tri_bind E (tri_conseq E (tri_frame E (tri_neqWords_lt E dw sw) _ hm0) (fun _ h => ⟨trivial, h⟩)
+    fun _ _ h => h) fun badD => ?_
+  have hm1 := nInv_mono E one z badD
+  refine tri_conseq E (P := NInv E one z badD) ?_ (fun n ⟨h1, h2, h3, h4, h5⟩ => ⟨h2, h3, h1, h4, h5⟩)
+    fun _ _ h => h
+  refine tri_seq E (SpGrows.grows_const _) hm1 fun nc => ?_
+  refine tri_seq E (SpGrows.grows_consRead ..) hm1 fun x => ?_
+  obtain ⟨_, pFC⟩ := x
+  dsimp only
+  refine tri_seq E (SpGrows.grows_const _) hm1 fun qOn => ?_
+  refine tri_seq E (SpGrows.runFieldHalf_grows ..) hm1 fun _ => ?_
+  refine tri_seq E (SpGrows.grows_const _) hm1 fun pPrev => ?_
+  refine tri_seq E (by
+    grows
+    all_goals first | exact SpGrows.readCells_grows .. | exact SpGrows.neqWords_grows ..) hm1 fun lp => ?_
+  refine tri_ite E _ (fun hc => ?_) fun hc => ?_
+  · refine tri_bind E (tri_conseq E (tri_frame E (tri_assume E ((E.w one).getLsbD 0 = true)
+        (SpGrows.arenaWordsAt_grows ..) fun hen => tri_arenaWordsAt E one fd.noncePos 1 hen) _ hm1)
+      (fun n h => ⟨⟨by rw [h.2.2.2.1]; rfl, h.1⟩, h⟩) fun _ _ h => h) fun nw => ?_
+    have hm3 : ∀ n n', n ≤ n' → (NInv E one z badD n ∧ nw.length = 1 ∧ (∀ x ∈ nw, x < n) ∧
+        E.w (nw.getD 0 0) = heapStream E.heap 0#64 fd.noncePos) → (NInv E one z badD n' ∧ nw.length = 1 ∧
+        (∀ x ∈ nw, x < n') ∧ E.w (nw.getD 0 0) = heapStream E.heap 0#64 fd.noncePos) :=
+      fun n n' h ⟨h1, h2, h3, h4⟩ => ⟨hm1 n n' h h1, h2, fun x hx => by have := h3 x hx; omega, h4⟩
+    refine tri_conseq E (P := fun n => NInv E one z badD n ∧ nw.length = 1 ∧ (∀ x ∈ nw, x < n) ∧
+        E.w (nw.getD 0 0) = heapStream E.heap 0#64 fd.noncePos) ?_ (fun n ⟨⟨_, hl, hx, hw⟩, hI⟩ =>
+        ⟨hI, hl, hx, by simpa using hw 0 (by omega)⟩) fun _ _ h => h
+    refine tri_bind E (tri_conseq E (tri_frame E (tri_neqWords E nw [z]) _ hm3)
+      (fun n h => ⟨fun x hx => ?_, h⟩) fun _ _ h => h) fun b => ?_
+    · rcases List.mem_append.mp hx with hx | hx
+      · exact h.2.2.1 x hx
+      · rw [List.mem_singleton.mp hx]; exact h.1.2.1
+    have hm4 : ∀ n n', n ≤ n' → (NInv E one z badD n ∧ b < n ∧
+        ((E.w b).getLsbD 0 = false → heapStream E.heap 0#64 fd.noncePos = 0#64)) → (NInv E one z badD n' ∧ b < n' ∧
+        ((E.w b).getLsbD 0 = false → heapStream E.heap 0#64 fd.noncePos = 0#64)) :=
+      fun n n' h ⟨h1, h2, h3⟩ => ⟨hm1 n n' h h1, by omega, h3⟩
+    refine tri_conseq E (P := fun n => NInv E one z badD n ∧ b < n ∧
+        ((E.w b).getLsbD 0 = false → heapStream E.heap 0#64 fd.noncePos = 0#64)) ?_
+      (fun n ⟨⟨hb, heq⟩, hI, hl, _, hw⟩ => ⟨hI, hb, fun hb0 => by
+        obtain ⟨x, rfl⟩ := List.length_eq_one_iff.mp hl
+        have := heq hb0 (x, z) (by simp)
+        rw [← hw]
+        exact this.trans hI.2.2.2.2⟩) fun _ _ h => h
+    rw [List.append_assoc, List.singleton_append]
+    refine tri_bind E (tri_conseq E (tri_frame E (tri_orAll E _ [b, badD]) _ hm4)
+      (fun n h => ⟨fun x hx => ?_, h⟩) fun _ _ h => h) fun bad => ?_
+    · rcases List.mem_cons.mp hx with rfl | hx
+      · exact h.2.1
+      · rw [List.mem_singleton.mp hx]; exact h.1.2.2.1
+    refine tri_bind E (tri_trapIf E _ bad) fun _ => tri_ret E _ fun n ⟨a, ⟨⟨hba, hz⟩, _, _, hnz⟩, _, htr⟩ _ =>
+      hnz ((hz (htr hba)) b (by simp))
+  · refine tri_conseq E (tri_grows E (by
+      grows
+      all_goals first | exact SpGrows.orAll_grows ..) _ hm1) (fun _ h => h) fun _ _ _ hp => ?_
+    simp [hp] at hc
+
+#assert_std_axioms nInv_mono qpEntryMerged_nonce
+
 /-! ## The open lemma `coins` from the derivation -/
 
 open PanZk.Zkvm.TransparentOpening (openingChecked planChecked coinsChecked shapeChecked openingPlan openingBook
@@ -299,6 +465,41 @@ theorem openingBook_src1 (r : Row) (desc : List Nat) (o : Nat) :
   simp only [show (openingPlan r).encoding = .merged from rfl]
   rfl
 
+/-- **The opening's entry, from the derivation.** For the book the emitter writes (`hop`, `hchk`),
+in an accepted run over the real sponge (`hder`, `hreg`, `hsel`, `hstatus`), the book's sources with
+the opening's base id are the bound merged entry with the opening's query-phase entry
+(`qpEntryMerged`, every check on), and a record of it derives with status `0`. -/
+theorem opening_entry (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
+    (desc : List Nat) (rootPos claimOff : Nat)
+    (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
+      (stateWord r) (rootWord r) (claimWord r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
+    (hchk : bookChecked steps calls op = true)
+    (heap : BitVec 64 → BitVec 64 × BitVec 64) (r0 : SRec)
+    (hder : BookSem (book steps calls op) heap (realSponge 12 0x1F) r0)
+    (hreg : r0.region = 0#64) (hsel : r0.arg1 = 0#64) (hstatus : r0.status = 0#64) :
+    (∀ src ∈ (book steps calls op).srcs, BitVec.ofNat 64 src.regionId = BitVec.ofNat 64 (4 + nRegions steps) →
+      src = txEntrySrc (openingPlan r).lanes.length (openingPlan r).arena (openingPlan r).nq .merged
+        (some (SemVmQueryPhase.spCell (openingPlan r).arena r.folds.length))
+        (SemVmQueryPhase.qpEntryMerged (TransparentOpening.paramsWordsOf desc) (openingPlan r).arena
+          (SemVmQueryPhase.qpStages r (openingPlan r)) (SemVmQueryPhase.fcShape r (openingPlan r))
+          (SemVmQueryPhase.fdShape r (openingPlan r)) r.powBits {} (4 + nRegions steps)) (4 + nRegions steps)) ∧
+    ∃ re : SRec, BookSem (book steps calls op) heap (realSponge 12 0x1F) re ∧
+      re.region = BitVec.ofNat 64 (4 + nRegions steps) ∧ re.status = 0#64 := by
+  obtain ⟨-, -, -, f, ret, fuel, hent⟩ := TransparentDuplex.opening_inputs steps calls op rootPos claimOff r.bitVars
+    (stateWord r) (rootWord r) (claimWord r) (by rw [hop]) hchk heap 12 0x1F r0 hder hreg hsel hstatus
+  obtain ⟨-, -, -, -, -, -, -, -, hoc, hsize, -⟩ := TransparentDuplex.bookChecked_facts steps calls op hchk
+  rw [hop] at hoc hsize
+  obtain ⟨-, -, -, hids⟩ := openingChecked_facts _ _ _ _ hoc
+  have hb := book_opening_at steps calls op (by rw [hop]; exact hids) (by rw [hop]; exact hsize)
+  have e0 := openingBook_src0 r desc (4 + nRegions steps)
+  rw [List.getElem?_eq_some_iff] at e0
+  obtain ⟨h0, e0⟩ := e0
+  refine ⟨fun src hs hid => ?_, _, hent, rfl, rfl⟩
+  have := hb 0 (by rw [hop]; exact h0) src hs (by rw [Nat.add_zero]; exact hid)
+  rw [this]
+  simp only [hop]
+  exact e0
+
 /-- **The opening's transcript chain, from the derivation.** For the book the emitter writes
 (`hop`, `hchk`), in an accepted run over the real sponge (`hder`, `hreg`, `hsel`, `hstatus`), the
 opening's plan passes the emitter's checks and its transcript chain meets `TxCalls` over the real
@@ -319,8 +520,8 @@ theorem opening_chain (steps : List Step) (calls : List (Nat × Bool)) (op : Ope
         (BitVec.ofNat 64 (if (openingPlan r).bits = 0 then 0 else 2 ^ (openingPlan r).bits - 1))
         (BitVec.ofNat 64 (if (openingPlan r).powBits = 0 then 0 else 2 ^ (openingPlan r).powBits - 1))
         (openingPlan r).lanes ((List.range 25).map fun j => heapStream heap 0#64 (stateWord r + j)) := by
-  obtain ⟨-, -, -, f, ret, fuel, hent⟩ := TransparentDuplex.opening_inputs steps calls op rootPos claimOff r.bitVars
-    (stateWord r) (rootWord r) (claimWord r) (by rw [hop]) hchk heap 12 0x1F r0 hder hreg hsel hstatus
+  obtain ⟨hentry, re, hent, hre, hres⟩ := opening_entry steps calls op r desc rootPos claimOff hop hchk heap r0 hder
+    hreg hsel hstatus
   obtain ⟨-, -, -, -, -, -, -, -, hoc, hsize, -⟩ := TransparentDuplex.bookChecked_facts steps calls op hchk
   rw [hop] at hoc hsize
   obtain ⟨hplan, hco, hsh, hids⟩ := openingChecked_facts _ _ _ _ hoc
@@ -330,25 +531,11 @@ theorem opening_chain (steps : List Step) (calls : List (Nat × Bool)) (op : Ope
     rw [List.getElem?_eq_some_iff] at h1
     obtain ⟨h, -⟩ := h1
     omega
-  have e0 := openingBook_src0 r desc (4 + nRegions steps)
   have e1 := openingBook_src1 r desc (4 + nRegions steps)
-  rw [List.getElem?_eq_some_iff] at e0 e1
-  obtain ⟨_, e0⟩ := e0
+  rw [List.getElem?_eq_some_iff] at e1
   obtain ⟨_, e1⟩ := e1
-  -- the entry's record calls the chain on the arena's state
-  have hentry : ∀ src ∈ (book steps calls op).srcs, BitVec.ofNat 64 src.regionId = BitVec.ofNat 64 (4 + nRegions steps) →
-      src = txEntrySrc (openingPlan r).lanes.length (openingPlan r).arena (openingPlan r).nq .merged
-        (some (SemVmQueryPhase.spCell (openingPlan r).arena r.folds.length))
-        (SemVmQueryPhase.qpEntryMerged (TransparentOpening.paramsWordsOf desc) (openingPlan r).arena
-          (SemVmQueryPhase.qpStages r (openingPlan r)) (SemVmQueryPhase.fcShape r (openingPlan r))
-          (SemVmQueryPhase.fdShape r (openingPlan r)) r.powBits {} (4 + nRegions steps)) (4 + nRegions steps) := by
-    intro src hs hid
-    have := hb 0 (by rw [hop]; omega) src hs (by rw [Nat.add_zero]; exact hid)
-    rw [this]
-    simp only [hop]
-    exact e0
   obtain ⟨r', hder', hreg', harg', hcar', hst'⟩ := entry_chain _ heap _ _ _ _ _ _
-    (fun a b c => SpGrows.qpEntryMerged_grows _ _ _ _ _ _ _ _ a b c) _ hentry _ hent rfl rfl
+    (fun a b c => SpGrows.qpEntryMerged_grows _ _ _ _ _ _ _ _ a b c) _ hentry _ hent hre hres
   have htx : ∀ src ∈ (book steps calls op).srcs, BitVec.ofNat 64 src.regionId = BitVec.ofNat 64 (4 + nRegions steps + 1) →
       src = txSrc (openingPlan r).lanes.length (openingPlan r).bits (openingPlan r).powBits (openingPlan r).table {}
         (4 + nRegions steps) := by
