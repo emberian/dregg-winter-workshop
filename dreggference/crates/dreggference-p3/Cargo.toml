@@ -27,3 +27,4 @@ zeroize.workspace = true
 [build-dependencies]
 serde_json.workspace = true
 sha2 = "0.10"
+tiny-keccak = { version = "2.0.2", features = ["keccak"] }

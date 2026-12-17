@@ -11,6 +11,7 @@ def main : List String → IO Unit
     let dir := System.FilePath.mk dir
     IO.FS.writeBinFile (dir / "P3S03Graph.bin") Dreggference.Evm.P3S03Graph.encode
     IO.FS.writeBinFile (dir / "P3S03Forms.keccak") Dreggference.Evm.P3S03Forms.digest
+    IO.FS.writeBinFile (dir / "P3S03Graph.key") Dreggference.Evm.P3S03Forms.key
     IO.FS.writeFile (dir / "P3S03Ordinary.json")
       (Dreggference.Evm.P3OrdinaryTape.json Dreggference.Evm.P3OrdinaryTape.s03)
     IO.FS.writeFile (dir / "ExitP.json") Dreggference.Evm.P3ExitTape.exitJson

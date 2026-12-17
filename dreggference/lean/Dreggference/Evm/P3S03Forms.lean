@@ -71,4 +71,28 @@ elab "#assert_pinned_forms " path:str : command => do
   unless got.data == pinned.data do
     throwError "the S03 gate forms hash to {got.data} and the pinned file holds {pinned.data}"
 
+/-- The S03 key of a graph file, `dreggference_p3::transfer_key`: Keccak-256 of
+the tag `DWWP3S03`, role 3, the profile label, the log inverse rate 8 and the
+file's bytes (`p3_key::preimage`). The S03 router and AIR are linked to it. -/
+def keyOf (graph : ByteArray) : ByteArray :=
+  keccak256 ((("DWWP3S03".toUTF8.push 3) ++
+    "Pool5/Poly64-192/Keccak256/23/104/4/2/4/ood1/pow0/salt8/fold6/".toUTF8).push 8 ++ graph)
+
+/-- The S03 key of the graph Lean compiles. -/
+def key : ByteArray := keyOf encode
+
+open Lean Elab Command in
+/-- Compare `keyOf` of the pinned graph file with the pinned key file, which the
+crate's build compares with the key it computes from the same graph file. With
+`#assert_pinned_graph` the key is that of `encode`. -/
+elab "#assert_pinned_key " path:str graph:str : command => do
+  let dir := (System.FilePath.mk (← getFileName)).parent.getD "."
+  let pinned ← IO.FS.readBinFile (dir / path.getString)
+  let file ← IO.FS.readBinFile (dir / graph.getString)
+  let f ← liftTermElabM <| unsafe Meta.evalExpr (ByteArray → ByteArray)
+    (mkForall `graph .default (mkConst ``ByteArray) (mkConst ``ByteArray)) (mkConst ``keyOf)
+  let got := f file
+  unless got.data == pinned.data do
+    throwError "the S03 key of {graph.getString} is {got.data} and the pinned file holds {pinned.data}"
+
 end Dreggference.Evm.P3S03Forms

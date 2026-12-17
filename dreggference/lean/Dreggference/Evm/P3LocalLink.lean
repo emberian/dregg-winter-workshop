@@ -9,6 +9,7 @@ import Dreggference.Evm.P3NativePCS
 import Dreggference.Evm.P3NativeRegular
 import Dreggference.Evm.P3NativeOrdinary
 import Dreggference.Evm.P3OrdinaryTape
+import Dreggference.Evm.P3S03Forms
 import Dreggference.Evm.P3NativeAir
 import Lean.Data.Json
 
@@ -29,10 +30,11 @@ def create (sender nonce : Nat) : Nat :=
   let tag := if nonce = 0 then 0x80 else nonce
   (keccak256Word ([0xd6, 0x94] ++ natToBytesBE 20 sender ++ [UInt8.ofNat tag])).toNat % (2^160)
 
-/-- The S03 key `dreggference_p3::transfer_key`: `salted::program` of
-P3S03Graph.bin at rate 8. It changes with the graph; `deployment::Schedule::read`
-compares the two and prints both. -/
-def vk := 0x0e396c0150f7044e6f7ac8f53ceed8c711ec483871a6703d3917e513efe07e8c
+/-- The S03 key of the graph Lean compiles (`P3S03Forms.key`), so it changes
+with the graph. The crate's build compares the emitted `P3S03Graph.key` with
+`dreggference_p3::transfer_key`, and `deployment::Schedule::read` compares a
+schedule's key with it again. -/
+def vk : Nat := bytesToNatBE P3S03Forms.key.data.toList
 
 def linkAt (deployer first : Nat) (router : NativePayment.Links → EvmProg) :
     Except String (List (String × EvmProg)) := do
