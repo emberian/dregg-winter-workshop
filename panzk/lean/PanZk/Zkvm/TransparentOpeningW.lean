@@ -927,4 +927,46 @@ theorem tri_wProg (E : Env) (rid : Nat) (fd : FdShape) (la : AdvLay) (ip0 b0 p0 
 
 #assert_std_axioms tri_wProg
 
+/-! ## The weight chain's sum -/
+
+/-- Term `i`'s product on the claim's coordinates `zs` and weight `w`:
+`w^(2^i) Π_{t < wv} (1 + r'_t + z_t^(2^i))`. -/
+def wQ (wv : Nat) (rp zs : Nat → BinExt320) (w : BinExt320) (i : Nat) : BinExt320 :=
+  (List.range wv).foldl (fun p t => CommRingOps.mul p
+    (CommRingOps.add (CommRingOps.add CommRingOps.one (rp t)) (Dsig.BinField.sqIter (zs t) i))) (Dsig.BinField.sqIter w i)
+
+/-- The sum of the first `n` terms `sT (i mod 64) tT (i mod 5) wQ i`. -/
+def gSum (α : BinExt320) (wv : Nat) (rp zs : Nat → BinExt320) (w : BinExt320) (n : Nat) : BinExt320 :=
+  (List.range n).foldl (fun acc i => CommRingOps.add acc
+    (CommRingOps.mul (CommRingOps.mul (sT α (i % 64)) (tT α (i % 5))) (wQ wv rp zs w i))) CommRingOps.zero
+
+theorem gSum_succ (α : BinExt320) (wv : Nat) (rp zs : Nat → BinExt320) (w : BinExt320) (n : Nat) :
+    gSum α wv rp zs w (n + 1) = CommRingOps.add (gSum α wv rp zs w n)
+      (CommRingOps.mul (CommRingOps.mul (sT α (n % 64)) (tT α (n % 5))) (wQ wv rp zs w n)) := by
+  unfold gSum
+  rw [List.range_succ, List.foldl_append]
+  rfl
+
+/-- On the values raised to the `2^ip`, a lane's term `k` product is term `ip + k`'s. -/
+theorem wP_sq (wv : Nat) (rp zs : Nat → BinExt320) (w : BinExt320) (ip k : Nat) :
+    wP wv rp (fun t => Dsig.BinField.sqIter (zs t) ip) k (Dsig.BinField.sqIter w ip) = wQ wv rp zs w (ip + k) := by
+  unfold wP wQ
+  show List.foldl _ (Dsig.BinField.sqIter (Dsig.BinField.sqIter w ip) k) _ = _
+  rw [Dsig.BinField.BinExt320.sqIter_add]
+  congr 1
+  funext p t
+  show CommRingOps.mul p (CommRingOps.add _ (Dsig.BinField.sqIter (Dsig.BinField.sqIter (zs t) ip) k)) = _
+  rw [Dsig.BinField.BinExt320.sqIter_add]
+
+/-- **A lane's sum is the chain's sum so far**: from the values raised to the `2^ip` and the sum of
+the first `ip` terms, a lane's first `m` terms make the sum of the first `ip + m`. -/
+theorem wSum_eq (α : BinExt320) (wv : Nat) (rp zs : Nat → BinExt320) (w : BinExt320) (ip : Nat) :
+    ∀ m, wSum α wv rp (fun t => Dsig.BinField.sqIter (zs t) ip) (Dsig.BinField.sqIter w ip) (gSum α wv rp zs w ip) ip m =
+      gSum α wv rp zs w (ip + m)
+  | 0 => by unfold wSum; rw [List.range_zero, List.foldl_nil, Nat.add_zero]
+  | m + 1 => by
+    rw [wSum_succ, wSum_eq α wv rp zs w ip m, wP_sq, ← Nat.add_assoc, gSum_succ]
+
+#assert_std_axioms gSum_succ wP_sq wSum_eq
+
 end PanZk.Zkvm.TransparentOpeningW
