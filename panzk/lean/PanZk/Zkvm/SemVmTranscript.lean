@@ -501,14 +501,11 @@ def qSrc (ar : TxArena) (nq : Nat) (o : Nat := 0) : SemSrc := SP.region (o + 2) 
   let r ← SP.callNext more selfId i1 k
   SP.mux more r i
 
-/-- The entry (region `o`): runs the duplex chain (region `o + 1`) from either the zero sponge
-(`.fresh`) or the 25-word aligned `DuplexState` at cells `sp ..` (`.bound`), then for `.merged`
-runs `qSrc` (region `o + 2`) on the deduplicated query count `K ≤ Q`, then calls `more st k r`
-(`SemVmQueryPhase` or `pure r`). A book that holds the opening's regions after regions of its own
-builds them at the base `o` where they start; a standalone book has `o = 0`. -/
-def txEntrySrc (L : Nat) (ar : TxArena) (nq : Nat) (enc : OpeningEncoding) (sp : Option Nat := none)
-    (more : List Nat → Nat → Nat → SP Nat := fun _ _ r => pure r) (o : Nat := 0) : SemSrc :=
-    SP.region o "binpcs_transcript_entry" 1 do
+/-- The entry's head: the constants `1`, the chain's id, `0` and `L`, the start state (the zero
+sponge for `.fresh`, the 25 words at cells `sp ..` for `.bound`) and the call of the duplex chain
+(region `o + 1`) on lane `0`; it returns the constants `1` and `0`, the state's words and the
+chain's return value. -/
+def txEntryHead (L : Nat) (sp : Option Nat) (o : Nat) : SP (Nat × Nat × List Nat × Nat) := do
   let one ← SP.const 1#64
   let txId ← SP.const (BitVec.ofNat 64 (o + 1))
   let z ← SP.const 0#64
@@ -524,11 +521,17 @@ def txEntrySrc (L : Nat) (ar : TxArena) (nq : Nat) (enc : OpeningEncoding) (sp :
         ws := ws ++ [x, y]
       pure (ws.take 25)
   let r ← SP.callC one txId z lc (if st.isEmpty then List.replicate 25 z else st)
+  return (one, z, st, r)
+
+/-- The entry's tail: for `.merged` the query list (region `o + 2`) on the deduplicated query
+count `K ≤ Q`, then `more st k r`. -/
+def txEntryTail (ar : TxArena) (nq : Nat) (enc : OpeningEncoding) (more : List Nat → Nat → Nat → SP Nat) (o : Nat)
+    (one z : Nat) (st : List Nat) (r : Nat) : SP Nat :=
   match enc with
   | .merged =>
     if nq = 0 then
       more st z r
-    else
+    else do
       let qId ← SP.const (BitVec.ofNat 64 (o + 2))
       let kc ← SP.const (BitVec.ofNat 64 ar.kCell)
       let (k, _) ← SP.consRead one kc
@@ -537,9 +540,20 @@ def txEntrySrc (L : Nat) (ar : TxArena) (nq : Nat) (enc : OpeningEncoding) (sp :
       SP.trapIf kq
       let _ ← SP.callC one qId z k []
       more st k r
-  | .canopyPaths =>
+  | .canopyPaths => do
     let qc ← SP.const (BitVec.ofNat 64 nq)
     more st qc r
+
+/-- The entry (region `o`): runs the duplex chain (region `o + 1`) from either the zero sponge
+(`.fresh`) or the 25-word aligned `DuplexState` at cells `sp ..` (`.bound`), then for `.merged`
+runs `qSrc` (region `o + 2`) on the deduplicated query count `K ≤ Q`, then calls `more st k r`
+(`SemVmQueryPhase` or `pure r`). A book that holds the opening's regions after regions of its own
+builds them at the base `o` where they start; a standalone book has `o = 0`. -/
+def txEntrySrc (L : Nat) (ar : TxArena) (nq : Nat) (enc : OpeningEncoding) (sp : Option Nat := none)
+    (more : List Nat → Nat → Nat → SP Nat := fun _ _ r => pure r) (o : Nat := 0) : SemSrc :=
+    SP.region o "binpcs_transcript_entry" 1 do
+  let (one, z, st, r) ← txEntryHead L sp o
+  txEntryTail ar nq enc more o one z st r
 
 /-- The transcript alone, for a fresh plan. -/
 def txBook (name : String) (p : TxPlan) (ck : TxChecks := {}) : SemBook :=
