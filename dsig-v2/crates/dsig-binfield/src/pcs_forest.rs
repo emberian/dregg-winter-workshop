@@ -10,11 +10,14 @@
 //! `(z, i)`. The opening of `T` is the opening of [`super`] with `k` rounds in front that bind
 //! the table index:
 //!
-//! 1. *Lanes, `eta`, `alpha`.* Each claim sends its 64 lane evaluations of its own table and is
-//!    weighted by a power of `eta` counted over all claims of all tables. Table `i` gets the
-//!    claim `sigma_i` ([`ring_sigma`] of its combined lanes) and the dual weight
-//!    `W_i = phi_alpha(sum eta^j z_j^c)` over its claims, so `<p_i, W_i> = sigma_i` for its
-//!    committed coefficients `p_i`, and the claim proved is `sum_i <p_i, W_i> = sum_i sigma_i`.
+//! 1. *Lanes, `eta`, `alpha`, `gamma`.* Each claim sends its 64 lane evaluations of its own
+//!    table; then `eta`, `alpha` and `gamma` are drawn. Claim `j` of a table is weighted by
+//!    `eta^j`, counted within the table from `1`, exactly as that table's own opening weights it.
+//!    Table `i` gets the claim `sigma_i` ([`ring_sigma`] of its combined lanes) and the dual
+//!    weight `W_i = phi_alpha(sum_j eta^j z_j^c)`, so `<p_i, W_i> = sigma_i` for its committed
+//!    coefficients `p_i` is the ring-switched claim of its own opening. The tables are combined
+//!    by powers of `gamma` outside `phi_alpha`: the claim proved is
+//!    `sum_i gamma^i <p_i, W_i> = sum_i gamma^i sigma_i`, with weights `gamma^i W_i`.
 //! 2. *Index rounds.* Round `j` pairs the tables `(2a, 2a + 1)` and sends `(c0, c2)` of the
 //!    quadratic `g(X) = sum_a <p_2a + X (p_2a + p_(2a+1)), W_2a + X (W_2a + W_(2a+1))>`, whose
 //!    values at `0` and `1` sum to the claim. At the challenge `r_j` the claim becomes `g(r_j)`
@@ -31,15 +34,19 @@
 //!
 //! Each root is opened once, with all its claims: inside the Johnson radius a root fixes a short
 //! list of codewords, and two openings of one root in different transcripts may bind different
-//! members of it. The index rounds are a sum-check: a false claim survives a round for at most
-//! two values of `r_j` (`PanZk.Zkvm.ForestRound.round_bound`). The combination `sum_i e_i c_i`
-//! is a line through the words of each pair, `k` times: by the proximity gap for lines (BCIKS20,
+//! members of it. `gamma` is drawn after every lane evaluation, `eta` and `alpha`, so each
+//! difference `<p_i, W_i> - sigma_i` is fixed before it; if one is not zero, their combination
+//! `sum_i gamma^i (<p_i, W_i> - sigma_i)` is a nonzero polynomial of degree at most `N - 1` in
+//! `gamma` and vanishes for at most `N - 1` values. The index rounds are a sum-check: a false
+//! claim survives a round for at most two values of `r_j` (`PanZk.Zkvm.ForestRound.round_bound`).
+//! The combination `sum_i e_i c_i` is a line through the words of each pair, `k` times: by the proximity gap for lines (BCIKS20,
 //! Theorem 1.4, any evaluation domain, radius up to the Johnson bound), if the combination is
 //! within the opening's radius of the code for more than a `k eps` fraction of `r`, the words
 //! agree with codewords on one common set, with `eps` of order `n^2 / (rho^(3/2) |F|)`
 //! (`2^-235` at `n = 2^25`, rate `1/16`, `|F| = 2^320`). The query count and the agreement of
-//! the opening are unchanged; the ledger gains `k (eps + 2 / |F|)`. The line gap is taken from
-//! the paper; the tree's kernel-checked statement is the affine combiner of the fold rounds.
+//! the opening are unchanged; the ledger gains `(N - 1) / |F| + k (eps + 2 / |F|)`. The line
+//! gap is taken from the paper; the tree's kernel-checked statement is the affine combiner of the
+//! fold rounds.
 //!
 //! # Cost
 //!
@@ -163,12 +170,13 @@ pub fn index_weights(r: &[BinExt]) -> Vec<BinExt> {
     e
 }
 
-/// Each claim's power of `eta`, counted over the claims of all tables in order.
+/// Each claim's power of `eta`, counted within its own table from `1`: a table's claims are
+/// batched as its own opening batches them.
 fn eta_powers(eta: BinExt, claims: &[&Claims]) -> Vec<Vec<BinExt>> {
-    let mut cur = BinExt::ONE;
     claims
         .iter()
         .map(|table| {
+            let mut cur = BinExt::ONE;
             table
                 .iter()
                 .map(|_| {
@@ -178,6 +186,23 @@ fn eta_powers(eta: BinExt, claims: &[&Claims]) -> Vec<Vec<BinExt>> {
                 })
                 .collect()
         })
+        .collect()
+}
+
+/// `gamma^i` for each of `n` tables.
+fn gamma_powers(gamma: BinExt, n: usize) -> Vec<BinExt> {
+    core::iter::successors(Some(BinExt::ONE), |&g| Some(g * gamma)).take(n).collect()
+}
+
+/// Each table's weight at the sum-check point `r'`: `gamma^i W_i~(r')`, where `W_i~(r')` is the
+/// weight of table `i`'s own opening (its claims at the powers of `eta` from `1`). `gamma^i`
+/// multiplies outside `phi_alpha`, as `e_i` does.
+fn table_weights(frob: &RingFrobCoeffs, r_prime: &[BinExt], claims: &[&Claims], eta: BinExt, gamma: BinExt) -> Vec<BinExt> {
+    claims
+        .iter()
+        .zip(eta_powers(eta, claims))
+        .zip(gamma_powers(gamma, claims.len()))
+        .map(|((table, eps), g)| g * frob.eval_sum(r_prime, table.iter().zip(eps).map(|((z, _), ep)| (&z[6..], ep))))
         .collect()
 }
 
@@ -283,23 +308,29 @@ pub fn open(
     }
     let eta = t.challenge_ext();
     let alpha = t.challenge_ext();
+    let gamma = t.challenge_ext();
     let pows = powers_alpha(alpha);
     let phi = PhiLut::new(&pows);
     let powers = eta_powers(eta, claims);
+    let gammas = gamma_powers(gamma, tables.len());
 
     let subs = params.subspaces(params.word_vars + 1);
     let total_folds = params.total_folds();
     let scales_at = |step: usize| subs.times_y_scales(step + 1, params.word_vars - step - 1);
     let mut scales = scales_at(0);
 
-    // Each table's weight, and the claim `sum_i sigma_i`.
+    // Each table's weight `gamma^i W_i`, and the claim `sum_i gamma^i sigma_i`.
     let mut claim = BinExt::ZERO;
     let mut weights: Vec<Vec<BinExt>> = Vec::with_capacity(tables.len());
-    for ((state, table), (lanes, eps)) in tables.iter().zip(claims).zip(lane_evals.iter().zip(&powers)) {
-        claim ^= table_sigma(lanes, eps, &pows);
+    for (((state, table), (lanes, eps)), &g) in tables.iter().zip(claims).zip(lane_evals.iter().zip(&powers)).zip(&gammas) {
+        claim ^= g * table_sigma(lanes, eps, &pows);
         let monos: Vec<(StreamingEq, BinExt)> =
             table.iter().zip(eps).map(|((z, _), &ep)| (StreamingEq::new_monomial(&z[6..]), ep)).collect();
-        weights.push(first_round(&state.coeffs, &monos, &phi, &scales, None).0);
+        let mut w = first_round(&state.coeffs, &monos, &phi, &scales, None).0;
+        if g != BinExt::ONE {
+            par::for_each_chunk_mut(&mut w, CHUNK, |_, chunk| chunk.iter_mut().for_each(|x| *x *= g));
+        }
+        weights.push(w);
     }
     trace.lap(format_args!("forest: lanes and weights of {} tables", tables.len()));
 
@@ -508,11 +539,12 @@ pub fn verify(
     }
     let eta = t.challenge_ext();
     let alpha = t.challenge_ext();
+    let gamma = t.challenge_ext();
     let pows = powers_alpha(alpha);
     let powers = eta_powers(eta, claims);
     let mut claim = BinExt::ZERO;
-    for (lanes, eps) in proof.lane_evals.iter().zip(&powers) {
-        claim ^= table_sigma(lanes, eps, &pows);
+    for ((lanes, eps), g) in proof.lane_evals.iter().zip(&powers).zip(gamma_powers(gamma, roots.len())) {
+        claim ^= g * table_sigma(lanes, eps, &pows);
     }
     let r_index: Vec<BinExt> = proof.index_rounds.iter().map(|msg| sumcheck_challenge(t, &mut claim, *msg)).collect();
     let e = index_weights(&r_index);
@@ -539,13 +571,10 @@ pub fn verify(
     let mut final_hyp = rest.final_coeffs[..low].to_vec();
     hypercube_monomial_transform(&mut final_hyp);
     let final_mle = crate::poly::mle_eval(&final_hyp, &r_prime[total_folds..]);
-    // `W*~(r') = sum_i e_i W_i~(r')`: `e_i` multiplies outside `phi_alpha`, so each table's
-    // weight is evaluated on its own.
+    // `W*~(r') = sum_i e_i gamma^i W_i~(r')`: `e_i` and `gamma^i` multiply outside `phi_alpha`,
+    // so each table's weight is evaluated on its own.
     let frob = RingFrobCoeffs::new(&pows);
-    let mut w_eval = BinExt::ZERO;
-    for ((table, eps), &ei) in claims.iter().zip(&powers).zip(&e) {
-        w_eval ^= ei * frob.eval_sum(&r_prime, table.iter().zip(eps).map(|((z, _), &ep)| (&z[6..], ep)));
-    }
+    let w_eval = table_weights(&frob, &r_prime, claims, eta, gamma).iter().zip(&e).fold(BinExt::ZERO, |acc, (&w, &ei)| acc ^ (ei * w));
     if claim != final_mle * w_eval {
         return Err(BinPcsError::Sumcheck);
     }
@@ -737,6 +766,23 @@ mod tests {
         assert!(verify(&params, &roots, &claims, &proof, true, &mut BinTranscript::new(b"forest-test")).is_err());
         let same = [a.commitment.clone(), a.commitment.clone()];
         assert_eq!(verify(&params, &same, &claims, &proof, true, &mut BinTranscript::new(b"forest-test")), Ok(()));
+    }
+
+    /// The tables are batched outside the ring switch: with two tables of one claim each, the
+    /// weight the verifier evaluates for table 1 is that table's own single-opening weight
+    /// (its one claim at power `1`) times `gamma`, and table 0's is its own unscaled.
+    #[test]
+    fn a_table_keeps_the_weight_of_its_own_opening() {
+        let mut rng = SplitMix64::new(0x6A_33A);
+        let point = |rng: &mut SplitMix64| -> Vec<BinExt> { (0..19).map(|_| rand_ext(rng)).collect() };
+        let a = vec![(point(&mut rng), rand_ext(&mut rng))];
+        let b = vec![(point(&mut rng), rand_ext(&mut rng))];
+        let claims: Vec<&Claims> = vec![&a[..], &b[..]];
+        let (eta, gamma) = (rand_ext(&mut rng), rand_ext(&mut rng));
+        let frob = RingFrobCoeffs::new(&powers_alpha(rand_ext(&mut rng)));
+        let r_prime: Vec<BinExt> = (0..13).map(|_| rand_ext(&mut rng)).collect();
+        let own = |c: &[(Vec<BinExt>, BinExt)]| frob.eval_sum(&r_prime, [(&c[0].0[6..], BinExt::ONE)]);
+        assert_eq!(table_weights(&frob, &r_prime, &claims, eta, gamma), vec![own(&a[..]), gamma * own(&b[..])]);
     }
 
     /// The counts a fixed-shape verifier pays at the parameters of the 27-variable recursion key:
