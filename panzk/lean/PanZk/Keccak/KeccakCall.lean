@@ -120,9 +120,8 @@ theorem liftKeccak_carries (c : SlabCircuit) (c' : Circuit) (h : liftKeccak c = 
     exact compact_carries c1 c' h pubIo Spec
       (fun w1 h1 => lift_carries gadget (slotBases c) c c1 hl pubIo Spec hspec w1 h1) w hs
 
-/-- `liftKeccak c` together with, for each of its words, the word of `c` it is. A prover takes a
-witness of `c` restricted to those words; that the restriction satisfies the lifted circuit is
-not proved here, and `dsig_slab::slab_circuit` checks the witness it is given. -/
+/-- `liftKeccak c` together with, for each of its words, the word of `c` it is
+(`liftKeccakWith_complete`: a witness of `c` restricted to those words satisfies it). -/
 def liftKeccakWith (c : SlabCircuit) : Option (Circuit × Array Nat) :=
   (lift gadget (slotBases c) c).bind fun c1 => c1.compact.map fun c2 => (c2, c1.keep)
 
@@ -140,6 +139,23 @@ theorem liftKeccakWith_fst (c : SlabCircuit) (c' : Circuit) (k : Array Nat)
       simp only [Option.bind_some, hc, Option.map_some, Option.some.injEq, Prod.mk.injEq] at h
       simp [hc, h.1]
 
-#assert_std_axioms gadget liftKeccak_carries
+/-- **The pass is complete.** A satisfying witness of the row circuit, restricted by the map
+`liftKeccakWith` returns, satisfies the circuit with calls. -/
+theorem liftKeccakWith_complete (c : SlabCircuit) (c' : Circuit) (k : Array Nat)
+    (h : liftKeccakWith c = some (c', k)) (pubIo : List (BitVec 64)) (w : Nat → BitVec 64)
+    (hs : c.Sat pubIo w) : c'.Sat pubIo fun j => w (k.getD j 0) := by
+  unfold liftKeccakWith at h
+  cases hl : lift gadget (slotBases c) c with
+  | none => simp [hl] at h
+  | some c1 =>
+    rw [hl] at h
+    cases hc : c1.compact with
+    | none => simp [hc] at h
+    | some c2 =>
+      simp only [Option.bind_some, hc, Option.map_some, Option.some.injEq, Prod.mk.injEq] at h
+      obtain ⟨rfl, rfl⟩ := h
+      exact compact_complete c1 c2 hc pubIo w (lift_complete gadget (slotBases c) c c1 hl pubIo w hs)
+
+#assert_std_axioms gadget liftKeccak_carries liftKeccakWith_complete
 
 end PanZk.Keccak.KeccakCall
