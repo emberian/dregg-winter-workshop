@@ -1,32 +1,8 @@
 #!/usr/bin/env bash
-# Compile against the already built workshop and P3 libraries.
+# Local ExitP issuer and public verifier from the pinned workshop crate.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 exe=${1:?supply a new executable path}
-deps=${P3_DEPS:-$(echo /tmp/dww-p3.*/target/release/deps)}
-work=$(mktemp -d)
-trap 'rm -rf -- "$work"' EXIT
 export DSIG_THREADS=2 RAYON_NUM_THREADS=1
-plan=dreggference/lean/Dreggference/Evm/ExitP.json
-echo "3d5597461207ea7374fe55b665fef155177f89104aba83967fe01def19724ec3  $plan" | shasum -a 256 -c -
-library() {
-  local candidates=("$1/lib$2-"*.rlib)
-  if [[ ${#candidates[@]} != 1 || ! -f "${candidates[0]}" ]]; then
-    echo "Select one warm $2 library in $1." >&2
-    exit 1
-  fi
-  printf '%s' "${candidates[0]}"
-}
-host=target/debug/deps
-json=( "$host"/libserde_json-*.rlib )
-rustc --edition=2021 -Ccodegen-units=1 -L "dependency=$host" \
-  --extern "dsig_field=$(library "$host" dsig_field)" --extern "serde_json=${json[0]}" \
-  dreggference/scripts/exit_private_plan.rs -o "$work/plan"
-"$work/plan" "$work"
-export EXIT_PRIVATE_PLAN="$work/plan.bin" EXIT_PRIVATE_TEST_KEY="$work/fixture.bin"
-args=()
-for name in p3_binary_field p3_binary_pcs p3_challenger p3_keccak p3_merkle_tree p3_whir p3_multilinear_util p3_symmetric postcard rand serde_json; do
-  args+=(--extern "$name=$(library "$deps" "$name")")
-done
-rustc +nightly --edition=2024 --cfg exit_private -O -Ccodegen-units=1 -Ctarget-cpu=native \
-  -L "dependency=$deps" "${args[@]}" dreggference/scripts/p3_exit.rs -o "$exe"
+cargo build --locked -j2 -p dreggference-p3 --bin pool5-private
+cp "${CARGO_TARGET_DIR:-target}/debug/pool5-private" "$exe"

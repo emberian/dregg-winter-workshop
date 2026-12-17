@@ -174,6 +174,17 @@ async function run() {
   await reserve(1003);
   console.log("Funding encrypted transfer with S03 Wasm");
   const transfer=control("send").data;
+  // Recheck the Wasm packet using only the two public ABI arguments.
+  const calldata=bytes(transfer);
+  const arg=i=>{
+    const wordAt=p=>Number(BigInt(hex(calldata.subarray(p,p+32))));
+    const start=4+wordAt(4+32*i);
+    return calldata.subarray(start+32,start+32+wordAt(start));
+  };
+  assert.equal(hex(arg(0).subarray(320)),hash(arg(1)));
+  writeFileSync(join(tmp,"request"),arg(0));
+  writeFileSync(join(tmp,"proof"),arg(2));
+  execFileSync(resolve(issuer),["verify-transfer",tmp],{stdio:"inherit"});
   const originalSend=gas(await send(1,transfer,router));
   await reserve(1003);
   console.log("Recovering in a new Wasm process and authorizing withdrawal");
