@@ -895,6 +895,65 @@ theorem accRows_sound (add : Bool) (a : Nat) (x : SlabLin) (c s : Nat) (w : Nat 
     have := (x.eval w).isLt
     omega
 
+/-! ## The accumulation as one uniform row block
+
+The 1024 coordinate updates are one template over two coordinates (`accTemplate`: coordinate
+`2 r` reads the low half of root output word `r`, coordinate `2 r + 1` its high half) at 512
+strided positions (`accBlock`): the accumulator words advance by `2 A.2` per instance, the root
+output word by `1`, the carry and sum words by `4`. -/
+
+/-- Accumulator word `i` when the accumulator's words advance by `A.2` from `A.1`. -/
+def accAt (A : Nat × Nat) (i : Fin 1024) : Nat := A.1 + A.2 * i.val
+
+/-- Two coordinates over word codes: accumulator words `0`, `1`, root output word `2`, carry and
+sum words `3`, `4` and `5`, `6`. -/
+def accTemplate (add : Bool) : List SlabAndRow :=
+  accRows add 0 (wd 2) 3 4 ++ accRows add 1 (SlabLin.shift 2 (.srl 16)) 5 6
+
+/-- The 1024 coordinates added (`add`) to or subtracted from the accumulator `A`, from the root
+output words at `n`, carry and sum words from `c`. -/
+def accBlock (add : Bool) (A : Nat × Nat) (n c : Nat) : UniformRowBlock :=
+  ⟨512, 0, [.affine A.1 (2 * A.2), .affine (A.1 + A.2) (2 * A.2), .affine n 1, .affine c 4,
+    .affine (c + 1) 4, .affine (c + 2) 4, .affine (c + 3) 4], accTemplate add, []⟩
+
+/-- **The block computes every coordinate.** On a trace satisfying the block's rows, the sum
+word of coordinate `i` is its accumulator word plus (or minus) coordinate `i` of the root output,
+modulo `2^16`. -/
+theorem accBlock_sound (add : Bool) (A : Nat × Nat) (n c : Nat) (w : Nat → BitVec 64)
+    (h : ∀ r ∈ (accBlock add A n c).unrollAnd, r.Sat w) (i : Fin 1024) :
+    ((w (c + 2 * i.val + 1)).toNat % 65536 : Int) =
+      (((w (accAt A i)).toNat % 65536 : Int) +
+        (if add then 1 else -1) * (((coordLin n i.val).eval w).toNat % 65536 : Int)) % 65536 := by
+  obtain ⟨i, hi⟩ := i
+  let r := i / 2
+  have hr : r < 512 := by omega
+  have tm : ∀ row ∈ accTemplate add, row.Sat ((accBlock add A n c).view r w) := fun row hrow =>
+    (Dsig.Compiler.SlabGadgets.UniformRowBlock.instAnd_sat _ r w row).1
+      (h _ (List.mem_flatMap.2 ⟨r, List.mem_range.2 hr, List.mem_map.2 ⟨row, hrow, rfl⟩⟩))
+  have v : ∀ k off st, (accBlock add A n c).refs[k]? = some (.affine off st) →
+      (accBlock add A n c).view r w k = w (off + r * st) := by
+    intro k off st e
+    simp [UniformRowBlock.view, e, BlockRef.value]
+  have xw : xofLoc n (i / 32) ((i % 32) / 2) = n + r * 1 := by unfold xofLoc compWords; omega
+  by_cases ev : i % 2 = 0
+  · have s := accRows_sound add 0 (wd 2) 3 4 _ (fun row hr => tm row (List.mem_append_left _ hr))
+    rw [v 4 (c + 1) 4 rfl, v 0 A.1 (2 * A.2) rfl, eval_word, v 2 n 1 rfl] at s
+    have cl : (coordLin n i).eval w = w (n + r * 1) := by
+      simp only [coordLin, ev, ↓reduceIte, eval_word, xw]
+    rw [cl, show c + 2 * i + 1 = c + 1 + r * 4 by omega,
+      show accAt A ⟨i, hi⟩ = A.1 + r * (2 * A.2) by
+        simp only [accAt]; rw [show i = 2 * r by omega]; ac_rfl]
+    exact s
+  · have s := accRows_sound add 1 (SlabLin.shift 2 (.srl 16)) 5 6 _
+      (fun row hr => tm row (List.mem_append_right _ hr))
+    rw [v 6 (c + 3) 4 rfl, v 1 (A.1 + A.2) (2 * A.2) rfl, eval_shift, v 2 n 1 rfl] at s
+    have cl : (coordLin n i).eval w = SlabShiftOp.eval (.srl 16) (w (n + r * 1)) := by
+      simp only [coordLin, ev, ↓reduceIte, eval_shift, xw]
+    rw [cl, show c + 2 * i + 1 = c + 3 + r * 4 by omega,
+      show accAt A ⟨i, hi⟩ = A.1 + A.2 + r * (2 * A.2) by
+        simp only [accAt]; rw [show i = 2 * r + 1 by omega, Nat.mul_add, Nat.mul_one]; ac_rfl]
+    exact s
+
 /-! ## One image -/
 
 def constWords : Nat := constCount + 8
@@ -956,12 +1015,25 @@ def flatPlace (len b : Nat) : Place where
 def treeOf (len b : Nat) : OutLoc × List (List Nat × List Nat) :=
   nodeEmit b (imageBase b) (xconstBase len b) len (flatPlace len b) 0 (chunkCount len)
 
+/-- The new accumulator of a term: coordinate `i` at `sumLoc len b i`. -/
+def sumAcc (len b : Nat) : Nat × Nat := (accBase len b + 1, 2)
+
+theorem accAt_sumAcc (len b : Nat) (i : Fin 1024) : accAt (sumAcc len b) i = sumLoc len b i.val := by
+  simp only [accAt, sumAcc, sumLoc]; omega
+
+/-- The AND rows of one image of `len` bytes that are not the accumulation: constants, the last
+image word's mask, the chunk counters. -/
+def termFixed (len b : Nat) : List SlabAndRow :=
+  constRows b ++ maskRows (imageBase b) len ++ xconstRows (xconstBase len b) (chunkCount len)
+
+/-- Its accumulation into the accumulator `A` as one block. -/
+def termBlock (len : Nat) (add : Bool) (A : Nat × Nat) (b : Nat) : UniformRowBlock :=
+  accBlock add A (rootBase len b) (accBase len b)
+
 /-- The AND rows for one image of `len` bytes added (`add`) to or subtracted from the accumulator
-whose coordinate `i` is word `accIn i`. -/
-def termRows (len : Nat) (add : Bool) (accIn : Fin 1024 → Nat) (b : Nat) : List SlabAndRow :=
-  constRows b ++ maskRows (imageBase b) len ++ xconstRows (xconstBase len b) (chunkCount len) ++
-    (List.finRange 1024).flatMap fun i =>
-      accRows add (accIn i) (coordLin (rootBase len b) i.val) (accBase len b + 2 * i.val) (sumLoc len b i.val)
+whose coordinate `i` is word `accAt A i`: the fixed rows and the block's rows. -/
+def termRows (len : Nat) (add : Bool) (A : Nat × Nat) (b : Nat) : List SlabAndRow :=
+  termFixed len b ++ (termBlock len add A b).unrollAnd
 
 /-- Its BLAKE3 compressions by families (`treeInsts`), then the 32 root compressions. -/
 def termInsts (len b : Nat) : List (List Nat × List Nat) :=
@@ -983,6 +1055,39 @@ def readsWritten (insts : List (List Nat × List Nat)) (lo hi : Nat) : Bool :=
     (termInsts len 0).length == treeComps len + 32 &&
     readsWritten (termInsts len 0) (rootBase len 0) (accBase len 0) &&
     ((termInsts len 0).flatMap (·.2)).mergeSort (· ≤ ·) == List.range' (rootBase len 0) (accBase len 0 - rootBase len 0)
+
+/-- A row is among the fixed rows `F` or the rows of a block of `B`: how a circuit with uniform
+row blocks holds the rows a soundness proof reads. -/
+def Cov (F : List SlabAndRow) (B : List UniformRowBlock) (r : SlabAndRow) : Prop :=
+  r ∈ F ∨ ∃ blk ∈ B, r ∈ blk.unrollAnd
+
+theorem Cov.mono {F F' : List SlabAndRow} {B B' : List UniformRowBlock} {r : SlabAndRow}
+    (hF : ∀ x ∈ F, x ∈ F') (hB : ∀ blk ∈ B, blk ∈ B') (h : Cov F B r) : Cov F' B' r := by
+  rcases h with h | ⟨blk, hb, h⟩
+  · exact .inl (hF _ h)
+  · exact .inr ⟨blk, hB _ hb, h⟩
+
+theorem Cov.sat {F : List SlabAndRow} {B : List UniformRowBlock} {w : Nat → BitVec 64}
+    (hF : ∀ r ∈ F, r.Sat w) (hB : ∀ blk ∈ B, ∀ r ∈ blk.unrollAnd, r.Sat w) {r : SlabAndRow}
+    (h : Cov F B r) : r.Sat w := by
+  rcases h with h | ⟨blk, hb, h⟩
+  · exact hF r h
+  · exact hB blk hb r h
+
+/-- A circuit's rows are covered by its fixed rows and blocks. -/
+theorem SlabCircuit.sat_cov {c : SlabCircuit} {w : Nat → BitVec 64} (h : ∀ r ∈ c.allAndRows, r.Sat w)
+    {F : List SlabAndRow} {B : List UniformRowBlock} (hF : ∀ x ∈ F, x ∈ c.andRows)
+    (hB : ∀ blk ∈ B, blk ∈ c.blocks) {r : SlabAndRow} (hr : Cov F B r) : r.Sat w := by
+  rcases hr with hr | ⟨blk, hb, hr⟩
+  · exact h r (List.mem_append_right _ (hF r hr))
+  · exact h r (List.mem_append_left _ (List.mem_flatMap.2 ⟨blk, hB blk hb, hr⟩))
+
+theorem termRows_cov (len : Nat) (add : Bool) (A : Nat × Nat) (b : Nat) :
+    ∀ r ∈ termRows len add A b, Cov (termFixed len b) [termBlock len add A b] r := by
+  intro r hr
+  rcases List.mem_append.1 hr with hr | hr
+  · exact .inl hr
+  · exact .inr ⟨_, List.mem_singleton_self _, hr⟩
 
 theorem u_toNat (x : BitVec 64) : (u x).toNat = x.toNat % 2 ^ 32 := by
   simp [u, BitVec.toNat_setWidth]
@@ -1010,12 +1115,12 @@ coordinate `i` of the image the trace holds, modulo `2^16`. Any length up to `2^
 Solana's largest account image is `73 + 10 MiB`. The compression instances are discharged by the
 circuit's add-rotate-xor block (`termCircuit_sound`) or by any other gadget computing them. -/
 theorem termRows_sound (len : Nat) (hl : 0 < len) (hl' : len ≤ 2 ^ 32) (add : Bool)
-    (accIn : Fin 1024 → Nat) (b : Nat) (w : Nat → BitVec 64) (h : ∀ r ∈ termRows len add accIn b, r.Sat w)
+    (A : Nat × Nat) (b : Nat) (w : Nat → BitVec 64) (h : ∀ r ∈ termRows len add A b, r.Sat w)
     (hb : ∀ x ∈ termInsts len b, InstSat w x) :
     ∀ i : Fin 1024, ((w (sumLoc len b i.val)).toNat % 65536 : Int) =
-      (((w (accIn i)).toNat % 65536 : Int) +
+      (((w (accAt A i)).toNat % 65536 : Int) +
         (if add then 1 else -1) * ((lattice (imageOf w (imageBase b) len) i).val : Int)) % 65536 := by
-  simp only [termRows, List.mem_append] at h
+  simp only [termRows, termFixed, List.mem_append] at h
   have k := consts_of b w (fun r hr => h r (.inl (.inl (.inl hr))))
   have hmask : ∀ r ∈ maskRows (imageBase b) len, r.Sat w := fun r hr => h r (.inl (.inl (.inr hr)))
   have hx : ∀ r ∈ xconstRows (xconstBase len b) (chunkCount len), r.Sat w :=
@@ -1039,9 +1144,8 @@ theorem termRows_sound (len : Nat) (hl : 0 < len) (hl' : len ≤ 2 ^ 32) (add : 
   have hroot := rootInsts_sound w b k _ (rootOutput img) (rootBase len b)
     (fun x hx => hb x (List.mem_append_right _ hx)) tree.cv tree.msg tree.len tree.flags tree.lenLe tree.rootLt
   intro ⟨i, hi⟩
-  have acc := accRows_sound add (accIn ⟨i, hi⟩) (coordLin (rootBase len b) i) (accBase len b + 2 * i)
-    (sumLoc len b i) w (fun r hr => h r (.inr (List.mem_flatMap.2 ⟨⟨i, hi⟩, List.mem_finRange _, hr⟩)))
-  rw [acc]
+  have acc := accBlock_sound add A (rootBase len b) (accBase len b) w (fun r hr => h r (.inr hr)) ⟨i, hi⟩
+  rw [show sumLoc len b i = accBase len b + 2 * i + 1 from rfl, acc]
   have word := hroot (i / 32) (by omega) ⟨(i % 32) / 2, by omega⟩
   have x := congrArg UInt32.toNat word
   rw [u_toNat] at x
@@ -1116,7 +1220,8 @@ def termCircuit (len : Nat) : SlabArxCircuit where
   base :=
     { numWords := termWords len + 1024
       pubIoWords := (List.finRange 1024).map (accInLoc len) ++ (List.range 1024).map (sumLoc len 0)
-      andRows := termRows len true (accInLoc len) 0 }
+      andRows := termFixed len 0
+      blocks := [termBlock len true (termWords len, 1) 0] }
   arx := [⟨32, Blake3Arx.prog, termInsts len 0⟩]
 
 /-- **What the emitted circuit says.** A satisfying trace of `termCircuit len` with public words
@@ -1128,10 +1233,14 @@ theorem termCircuit_sound (len : Nat) (hl : 0 < len) (hl' : len ≤ 2 ^ 32)
       (((w (accInLoc len i)).toNat % 65536 : Int) +
         ((lattice (imageOf w (imageBase 0) len) i).val : Int)) % 65536 := by
   intro i
-  have rows : ∀ r ∈ termRows len true (accInLoc len) 0, r.Sat w :=
-    fun r hr => h.1.2.2.1 r (List.mem_append_right _ hr)
+  have rows : ∀ r ∈ termRows len true (termWords len, 1) 0, r.Sat w := by
+    intro r hr
+    rcases List.mem_append.1 hr with hr | hr
+    · exact h.1.2.2.1 r (List.mem_append_right _ hr)
+    · exact h.1.2.2.1 r (List.mem_append_left _ (List.mem_flatMap.2 ⟨_, List.mem_singleton_self _, hr⟩))
   have insts : ∀ x ∈ termInsts len 0, InstSat w x := h.2 _ (List.mem_singleton_self _)
-  have := termRows_sound len hl hl' true (accInLoc len) 0 w rows insts i
+  have := termRows_sound len hl hl' true (termWords len, 1) 0 w rows insts i
+  rw [show accAt (termWords len, 1) i = accInLoc len i by simp [accAt, accInLoc]] at this
   simp only [↓reduceIte, Int.one_mul] at this
   exact this
 

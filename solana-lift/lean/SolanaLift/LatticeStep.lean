@@ -64,9 +64,18 @@ def termImage (k : Nat) : Nat := if k = 0 then 0 else if k = 1 then 31 else if k
 def termAcc (k : Nat) (c : Fin 1024) : Nat :=
   if k = 0 then 62 + c.val else LatticeSlab.sumLoc 238 (termBase (k - 1)) c.val
 
+/-- The same accumulator as a base word and a stride (`LatticeSlab.accAt`). -/
+def termAccA (k : Nat) : Nat × Nat := if k = 0 then (62, 1) else LatticeSlab.sumAcc 238 (termBase (k - 1))
+
+theorem accAt_termAccA (k : Nat) (c : Fin 1024) : LatticeSlab.accAt (termAccA k) c = termAcc k c := by
+  unfold termAccA termAcc
+  split
+  · simp [LatticeSlab.accAt]
+  · exact LatticeSlab.accAt_sumAcc _ _ c
+
 def termRowsAt (k : Nat) : List WordAndRow :=
   packRows (termBase k) (termImage k) ++
-    (LatticeSlab.termRows 238 (2 ≤ k) (termAcc k) (termBase k) ++ compRows k).map slabRowToWord
+    (LatticeSlab.termRows 238 (2 ≤ k) (termAccA k) (termBase k) ++ compRows k).map slabRowToWord
 
 def outRows : List WordAndRow :=
   (List.range 1024).map fun c =>
@@ -105,7 +114,7 @@ private theorem mem_term {k : Nat} {r : WordAndRow} {w : Nat → Word} (hk : k <
 
 private theorem term_parts {k : Nat} {w : Nat → Word} (hk : k < 4) (h : ∀ r ∈ latticeRows, r.Sat w) :
     (∀ r ∈ packRows (termBase k) (termImage k), r.Sat w) ∧
-    (∀ r ∈ LatticeSlab.termRows 238 (2 ≤ k) (termAcc k) (termBase k), r.Sat w) ∧
+    (∀ r ∈ LatticeSlab.termRows 238 (2 ≤ k) (termAccA k) (termBase k), r.Sat w) ∧
     ∀ r ∈ compRows k, r.Sat w := by
   refine ⟨?_, ?_, ?_⟩
   · intro r hr
@@ -118,11 +127,11 @@ private theorem term_parts {k : Nat} {w : Nat → Word} (hk : k < 4) (h : ∀ r 
     exact (slabRowToWord_sat_iff r w).1 this
 
 private theorem mask_of {k : Nat} {w : Nat → Word}
-    (h : ∀ r ∈ LatticeSlab.termRows 238 (2 ≤ k) (termAcc k) (termBase k), r.Sat w) :
+    (h : ∀ r ∈ LatticeSlab.termRows 238 (2 ≤ k) (termAccA k) (termBase k), r.Sat w) :
     ∀ r ∈ LatticeSlab.maskRows (LatticeSlab.imageBase (termBase k)) 238, r.Sat w := by
   intro r hr
   apply h
-  unfold LatticeSlab.termRows
+  unfold LatticeSlab.termRows LatticeSlab.termFixed
   simp only [List.mem_append]
   exact .inl (.inl (.inr hr))
 
@@ -145,7 +154,7 @@ private theorem term_sound {k : Nat} {w : Nat → Word} (hk : k < 4) (h : ∀ r 
         % 65536 := by
   obtain ⟨pack, term, comp⟩ := term_parts hk h
   have consts := LatticeSlab.consts_of (termBase k) w (fun r hr => term r (by
-    unfold LatticeSlab.termRows
+    unfold LatticeSlab.termRows LatticeSlab.termFixed
     simp only [List.mem_append]
     exact .inl (.inl (.inl hr))))
   have hb : ∀ x ∈ LatticeSlab.termInsts 238 (termBase k), Blake3Arx.InstSat w x := by
@@ -160,8 +169,9 @@ private theorem term_sound {k : Nat} {w : Nat → Word} (hk : k < 4) (h : ∀ r 
     · intro i
       have := consts.ivFull ⟨i.val, by omega⟩
       simpa [ivAt, LatticeSlab.ivCv] using this
-  have s := LatticeSlab.termRows_sound 238 (by decide) (by decide) (2 ≤ k) (termAcc k) (termBase k) w
+  have s := LatticeSlab.termRows_sound 238 (by decide) (by decide) (2 ≤ k) (termAccA k) (termBase k) w
     term hb c
+  rw [accAt_termAccA] at s
   rw [pack_image w (termBase k) (termImage k) pack (mask_of term) exec tail] at s
   simpa using s
 
