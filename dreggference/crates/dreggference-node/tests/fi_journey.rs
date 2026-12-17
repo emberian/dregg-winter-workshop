@@ -34,12 +34,16 @@
 //!    under.
 //! 5. **Inference is bought.** `resume-buy` sends the prompt, replays the
 //!    operator's signed step with its own weights and pays one tick. The
-//!    test replays the retained receipt in-process with the same weights
-//!    and reads the same token.
-//! 6. **The worker withdraws.** With serving stopped, the operator's compact
-//!    wallet claims its 3 units through a payout host on the ledger. The
-//!    pool's vault falls by exactly 3. On a public network the claim would
-//!    be a transaction to the pool program and the vault its token account.
+//!    first attempt is cut right after it records its admitted step (exit
+//!    76) and leaves no result; the second finishes on the same lease,
+//!    reconnecting past the first response and the first payment
+//!    acknowledgement the operator drops. The test replays the retained
+//!    receipt in-process with the same weights and reads the same token.
+//! 6. **The worker withdraws.** With serving stopped and the buyer's order
+//!    directory moved away, the operator's compact wallet claims its 3 units
+//!    through a payout host on the ledger, which refuses a full payout. The
+//!    pool's vault falls by exactly 3. On a Pool5 network the worker keeps or
+//!    withdraws its earnings on chain instead (`tests/market_pool5.rs`).
 //! 7. **The buyer recovers its change.** `recover-balance` finds the
 //!    accepted close in the ordered history: 3 paid, 6 of the reservation
 //!    refunded, 131 change, 137 left of the 140.
@@ -435,8 +439,21 @@ pub fn funded_signed_replay_purchase_settles_on_the_local_stack() {
         "{listed}"
     );
 
-    // 1. Bring-up.
-    let mut stack = Stack::up(Path::new(LOCAL), &run);
+    // 1. Bring-up. The operator loses its first response and its first
+    // payment acknowledgement (DREGG_DROP_FIRST_*), as a cut connection would.
+    let mut cut = description.clone();
+    let operator_role = cut["stack"]["processes"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|p| p["name"] == "operator")
+        .unwrap();
+    for name in ["DREGG_DROP_FIRST_RESPONSE", "DREGG_DROP_FIRST_PAYMENT"] {
+        operator_role["env"][name] = "1".into();
+    }
+    let cut_description = tmp.path().canonicalize().unwrap().join("local-cut.json");
+    fs::write(&cut_description, serde_json::to_vec(&cut).unwrap()).unwrap();
+    let mut stack = Stack::up(&cut_description, &run);
     if let Err(code) = stack.wait_line("up local ", Duration::from_secs(300)) {
         panic!(
             "fi-stack exited with {code:?}: {:?}\n{}\noperator log:\n{}",
@@ -562,10 +579,33 @@ pub fn funded_signed_replay_purchase_settles_on_the_local_stack() {
         downgraded.stderr
     );
 
-    // 5. Inference: one verified token for the prompt.
+    // 5. Inference: one verified token for the prompt. The buyer is cut off
+    // right after it records its first admitted step (exit 76). The order is
+    // not yet a result; the next resume-buy finishes it on the same lease,
+    // reconnecting past the response and the payment acknowledgement the
+    // operator drops.
+    let mut cut = buyer.command(&["resume-buy", "-", "order"]);
+    let cut = cut
+        .env("DREGG_CUT_BUYER_ADMISSION", "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(cut.status.code(), Some(76), "{}", String::from_utf8_lossy(&cut.stderr));
+    let incomplete = buyer.run(&["recover-result", "-", "order"], None);
+    assert!(!incomplete.status.success() && incomplete.stdout.is_empty());
+    assert!(
+        incomplete
+            .stderr
+            .contains("purchase has no completely acknowledged result"),
+        "{}",
+        incomplete.stderr
+    );
     let bought = buyer.ok(&["resume-buy", "-", "order"], None);
     let result = bought.json();
     assert_eq!(result["profile"], "signed-replay", "{result}");
+    assert_eq!(result["buyer_resumed"], true, "{result}");
+    assert!(result["reconnects"].as_u64().unwrap() >= 1, "{result}");
     assert_eq!(result["funding"], "local_auction");
     assert_eq!(result["budget"], 12);
     assert_eq!(result["prompt"], serde_json::json!(PROMPT));
@@ -653,6 +693,15 @@ pub fn funded_signed_replay_purchase_settles_on_the_local_stack() {
         env: vec![],
     };
     let operator_state = run.join("operator");
+    // The payout needs nothing of the buyer's: its order directory is away.
+    let offline = run.join("keys/offline-order");
+    fs::rename(run.join("buyer/order"), &offline).unwrap();
+    // A compact host refuses a full payout and returns nothing.
+    let full = operator.run(
+        &["payout", text(&operator_state), leaf.as_str(), "1", text(&payout_peer)],
+        None,
+    );
+    assert!(!full.status.success() && full.stdout.is_empty(), "{}", full.stderr);
     let withdraw = [
         "compact-payout",
         text(&operator_state),
@@ -664,6 +713,8 @@ pub fn funded_signed_replay_purchase_settles_on_the_local_stack() {
     assert_eq!(terminal.len(), 32);
     assert_eq!(operator.ok(&withdraw, None).stdout, terminal);
     let terminal_pin: [u8; 32] = terminal.clone().try_into().unwrap();
+    fs::rename(&offline, run.join("buyer/order")).unwrap();
+    assert!(!run.join("buyer/order/exit").exists());
     {
         let market = LocalMarket::open(&run.join("ledger")).unwrap();
         let before = market
