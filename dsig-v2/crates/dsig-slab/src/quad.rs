@@ -50,9 +50,28 @@ fn gpu_rounds(
     vars: usize,
     round: &mut impl FnMut([BinExt; 2]) -> BinExt,
 ) -> Result<(BinExt, BinExt), (Vec<BinExt>, Vec<BinExt>, usize)> {
-    let Some((mut session, auto)) = crate::gpu::maybe_start_dense_gpu(&w, &m) else {
+    let Some(session) = crate::gpu::maybe_start_dense_gpu(&w, &m) else {
         return Err((w, m, vars));
     };
+    let (bound, start) = match session_rounds(session, vars, round) {
+        Ok(at_point) => return Ok(at_point),
+        Err(rest) => rest,
+    };
+    for &r in &bound {
+        w = fold(&w, r);
+        m = fold(&m, r);
+    }
+    Err((w, m, vars - start))
+}
+
+/// Every round on a started session: `(w, m)` at the point, or after an automatic session's
+/// error the challenges it bound and the first round not yet sent.
+#[cfg(feature = "vulkan")]
+fn session_rounds(
+    (mut session, auto): (crate::gpu::ServiceDenseSumcheck, bool),
+    vars: usize,
+    round: &mut impl FnMut([BinExt; 2]) -> BinExt,
+) -> Result<(BinExt, BinExt), (Vec<BinExt>, usize)> {
     let mut bound = Vec::with_capacity(vars);
     let mut resume = None;
     for i in 0..vars {
@@ -73,15 +92,13 @@ fn gpu_rounds(
         }
     }
     crate::gpu::record_dense_session_stats(session.stats());
-    let Some(start) = resume else {
-        return Ok(session.final_wm().expect("every variable bound"));
-    };
-    crate::gpu::record_cpu_fallback();
-    for &r in &bound {
-        w = fold(&w, r);
-        m = fold(&m, r);
+    match resume {
+        None => Ok(session.final_wm().expect("every variable bound")),
+        Some(start) => {
+            crate::gpu::record_cpu_fallback();
+            Err((bound, start))
+        }
     }
-    Err((w, m, vars - start))
 }
 
 /// [`c02_rounds`] sending each message on `tx` under `label` and drawing its challenge there
@@ -101,11 +118,34 @@ pub fn prove_c02_rounds(w: Vec<BinExt>, m: Vec<BinExt>, label: &[u8], tx: &mut T
 
 /// [`c02_rounds`] with `m` the table's 64-bit words at a bound point of their bit variables:
 /// `m[i] = sum_b bit_b(words[i]) eq6[b]`.
-pub fn c02_rounds_on_words(w: Vec<BinExt>, words: &[u64], eq6: &[BinExt; 64], round: impl FnMut([BinExt; 2]) -> BinExt) -> (BinExt, BinExt) {
+/// On the GPU only the words cross the bus (`8 B` an entry instead of `40 B`) and the device
+/// expands them.
+pub fn c02_rounds_on_words(w: Vec<BinExt>, words: &[u64], eq6: &[BinExt; 64], mut round: impl FnMut([BinExt; 2]) -> BinExt) -> (BinExt, BinExt) {
     assert_eq!(w.len(), words.len());
+    assert!(w.len().is_power_of_two());
+    #[cfg(feature = "vulkan")]
+    if let Some(session) = crate::gpu::maybe_start_dense_gpu_on_words(&w, words, eq6) {
+        let vars = w.len().trailing_zeros() as usize;
+        let m = || word_values(words, eq6);
+        return match session_rounds(session, vars, &mut round) {
+            Ok(at_point) => at_point,
+            Err((bound, start)) => {
+                let (mut w, mut m) = (w, m());
+                for &r in &bound {
+                    w = fold(&w, r);
+                    m = fold(&m, r);
+                }
+                cpu_rounds(w, m, vars - start, &mut round)
+            }
+        };
+    }
+    c02_rounds(w, word_values(words, eq6), &mut round)
+}
+
+/// `m[i] = sum_b bit_b(words[i]) eq6[b]` on the CPU.
+fn word_values(words: &[u64], eq6: &[BinExt; 64]) -> Vec<BinExt> {
     let map = WordBitMap::new(eq6);
-    let m = dsig_field::par::map_range(words.len(), 1024, |i| map.eval(words[i]));
-    c02_rounds(w, m, round)
+    dsig_field::par::map_range(words.len(), 1024, |i| map.eval(words[i]))
 }
 
 /// [`c02_rounds_on_words`] sending each message on `tx` under `label`, appending the rounds as

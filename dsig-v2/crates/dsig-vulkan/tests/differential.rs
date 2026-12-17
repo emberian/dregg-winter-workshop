@@ -510,6 +510,48 @@ fn radix8_ajtai_matches_cpu_bit_for_bit() {
 }
 
 #[test]
+fn dense_session_on_words_has_the_cpu_messages() {
+    use dsig_binfield::poly::{WordBitMap, fold};
+    use dsig_binfield::{BinExt, GF2_64};
+    use dsig_vulkan::sumcheck::GpuDenseSumcheck;
+
+    let Some(dev) = gpu("dense_session_on_words") else { return };
+    if !dev.info().has_subgroup_size_control_32 {
+        eprintln!("dense_session_on_words: skipped (no subgroup size 32 control)");
+        return;
+    }
+    let mut rng = SplitMix64::new(0x3070_5D5E_u64);
+    let mut rand_ext = |rng: &mut SplitMix64| BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())));
+    for (log_n, thresh) in [(6usize, 4usize), (13, 1024), (18, 1024)] {
+        let n = 1usize << log_n;
+        let eq6: [BinExt; 64] = core::array::from_fn(|_| rand_ext(&mut rng));
+        let w: Vec<BinExt> = (0..n).map(|_| rand_ext(&mut rng)).collect();
+        // Zero words, single bits, all ones and random words.
+        let words: Vec<u64> = (0..n)
+            .map(|i| match i % 5 {
+                0 => 0,
+                1 => 1u64 << (i % 64),
+                2 => u64::MAX,
+                _ => rng.next_u64(),
+            })
+            .collect();
+        let map = WordBitMap::new(&eq6);
+        let mut m_cpu: Vec<BinExt> = words.iter().map(|&x| map.eval(x)).collect();
+        let mut w_cpu = w.clone();
+        let mut session = GpuDenseSumcheck::start_c02_on_words_with_threshold(&dev, &w, &words, &eq6, thresh).unwrap();
+        for round in 0..log_n {
+            let [c0, _, c2] = session.round_pair_products().unwrap();
+            assert_eq!([c0, c2], dsig_binfield::ext::pair_products_c02(&w_cpu, &m_cpu), "log_n={log_n} round={round}");
+            let r = rand_ext(&mut rng);
+            session.bind_checked(r).unwrap();
+            w_cpu = fold(&w_cpu, r);
+            m_cpu = fold(&m_cpu, r);
+        }
+        assert_eq!(session.final_wm(), Some((w_cpu[0], m_cpu[0])), "final log_n={log_n}");
+    }
+}
+
+#[test]
 fn bitsliced_binext_mul_and_sumcheck_match_cpu_bit_for_bit() {
     use dsig_binfield::{BinExt, GF2_64};
     use dsig_binfield::poly::fold;

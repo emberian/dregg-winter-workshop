@@ -1,0 +1,57 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+
+// The table's 64-bit words at a bound point of their six bit variables:
+//   m[i] = sum_{b : bit b of words[i] is set} eq6[b]   (GF(2^320), XOR sum)
+// a GF(2)-linear map of each word, done by sixteen 4-bit split tables in shared memory
+// (tab[n][v] = sum_{k : bit k of v} eq6[4 n + k]): 16 lookups and 15 XORs of 10 words per entry,
+// no multiplication. Bit-identical to dsig_binfield::poly::WordBitMap::eval.
+//
+// Bindings: 0 words (2 uint per word, little-endian), 1 eq6 (64 x 10 uint), 2 m (10 uint per word).
+// Push: count = number of words.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer BufWords { uint words[]; };
+layout(std430, set = 0, binding = 1) readonly buffer BufEq { uint eq6[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer BufM { uint m_out[]; };
+
+layout(push_constant) uniform Push {
+    uint count;
+} pc;
+
+shared uint tab[16u * 16u * 10u];
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    // Entry (n, v) = t of the 256 split-table entries.
+    {
+        uint n = t >> 4u;
+        uint v = t & 15u;
+        uint acc[10];
+        [[unroll]] for (uint l = 0u; l < 10u; ++l) acc[l] = 0u;
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+            if (((v >> k) & 1u) != 0u) {
+                uint src = (4u * n + k) * 10u;
+                [[unroll]] for (uint l = 0u; l < 10u; ++l) acc[l] ^= eq6[src + l];
+            }
+        }
+        [[unroll]] for (uint l = 0u; l < 10u; ++l) tab[t * 10u + l] = acc[l];
+    }
+    barrier();
+    uint stride = gl_NumWorkGroups.x * 256u;
+    for (uint i = gl_GlobalInvocationID.x; i < pc.count; i += stride) {
+        uint lo = words[2u * i];
+        uint hi = words[2u * i + 1u];
+        uint acc[10];
+        [[unroll]] for (uint l = 0u; l < 10u; ++l) acc[l] = 0u;
+        if ((lo | hi) != 0u) {
+            [[unroll]] for (uint n = 0u; n < 16u; ++n) {
+                uint v = ((n < 8u ? lo : hi) >> (4u * (n & 7u))) & 15u;
+                uint at = (n * 16u + v) * 10u;
+                [[unroll]] for (uint l = 0u; l < 10u; ++l) acc[l] ^= tab[at + l];
+            }
+        }
+        [[unroll]] for (uint l = 0u; l < 10u; ++l) m_out[10u * i + l] = acc[l];
+    }
+}
