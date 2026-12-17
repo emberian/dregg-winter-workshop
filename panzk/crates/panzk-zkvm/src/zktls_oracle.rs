@@ -40,7 +40,7 @@ use std::collections::BTreeMap;
 use panzk_zktls::http::{check_http11_response_head, response_body_pieces};
 use panzk_zktls::pqtlsn_receipt::pqtlsn_wire::statement::ENGINE_AUTHENTICATED;
 use panzk_zktls::pqtlsn_receipt::pqtlsn_wire::template::Template;
-use panzk_zktls::pqtlsn_receipt::{VerifiedReceipt, seat_pins_digest, verify_receipt};
+use panzk_zktls::pqtlsn_receipt::{VerifiedReceipt, seat_pins_digest, verify_chain, verify_receipt};
 use panzk_zktls::{
     BinZkProfile, ExchangeWire, JsonPathSegment, NotarizedHttpExchangeReceipt, NotaryCommittee,
     ProxyProvenancePolicy, SessionHttpExchangeReceipt, ThresholdSessionPolicy, ZkTlsError,
@@ -272,6 +272,16 @@ fn caveat_path(path: &[CaveatJsonSegment]) -> Result<Vec<JsonPathSegment<'_>>, Z
                 .map_err(|_| ZkTlsError::InvalidStatement("a JSON path index exceeds usize".into())),
         })
         .collect()
+}
+
+/// The canonical bytes of a list of DER trust anchors: each length-prefixed, in order.
+pub(crate) fn anchors_bytes(anchors: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = (anchors.len() as u64).to_le_bytes().to_vec();
+    for a in anchors {
+        out.extend_from_slice(&(a.len() as u64).to_le_bytes());
+        out.extend_from_slice(a);
+    }
+    out
 }
 
 /// The canonical bytes of a caveat's JSON path, as its digest commits to them.
@@ -562,7 +572,8 @@ impl<'a> AttestedRequest<'a> {
 ///
 /// The discharge carries a `pqtlsn-receipt/6` ([`PqTlsnOracleTranscript`]). It counts iff the
 /// receipt verifies under [`Self::seat_pins`] (at least the statement's signed threshold of those
-/// seats signed it), the session's key exchange is one of [`Self::allowed_groups`], its time is in
+/// seats signed it), its certificate chain validates for the server at the statement's time to one
+/// of [`Self::trust_anchors`], the session's key exchange is one of [`Self::allowed_groups`], its time is in
 /// the window, the server is [`Self::sni_hostname`], the one attested request has the pinned
 /// method and target (and shows the pinned body range, or is the pinned JSON body template), and
 /// the response is one framed `HTTP/1.1 200 OK` whose JSON body holds exactly
@@ -577,6 +588,9 @@ pub struct PqTlsnOracleCaveat {
     /// The TLS `NamedGroup` code points the session's key exchange may have used.
     pub allowed_groups: Vec<u16>,
     pub sni_hostname: Vec<u8>,
+    /// The DER trust anchors the server's certificate chain must validate to
+    /// ([`panzk_zktls::pqtlsn_receipt::verify_chain`]); the seats' own roots are not in the statement.
+    pub trust_anchors: Vec<Vec<u8>>,
     pub min_timestamp: u64,
     pub max_timestamp: u64,
     /// [`panzk_zktls::request_commitment`] of the request's method and target, if pinned.
@@ -605,13 +619,14 @@ impl PqTlsnOracleCaveat {
         let body = self.request_body_reveal.as_ref().map(|(_, bytes)| bytes.as_slice()).unwrap_or_default();
         let groups: Vec<u8> = self.allowed_groups.iter().flat_map(|g| g.to_le_bytes()).collect();
         let terms = digest50(
-            b"bushel.authmesh.pqtlsn_caveat.v2",
+            b"bushel.authmesh.pqtlsn_caveat.v3",
             &[
                 &self.notary.to_le_bytes(),
                 &self.caveat_id.to_le_bytes(),
                 &seat_pins_digest(&self.seat_pins),
                 &groups,
                 &self.sni_hostname,
+                &anchors_bytes(&self.trust_anchors),
                 &self.min_timestamp.to_le_bytes(),
                 &self.max_timestamp.to_le_bytes(),
                 &request,
@@ -624,7 +639,7 @@ impl PqTlsnOracleCaveat {
         );
         match &self.request_template {
             None => terms,
-            Some(t) => digest50(b"bushel.authmesh.pqtlsn_caveat.json.v2", &[&terms, &t.bytes()]),
+            Some(t) => digest50(b"bushel.authmesh.pqtlsn_caveat.json.v3", &[&terms, &t.bytes()]),
         }
     }
 
@@ -640,6 +655,7 @@ impl PqTlsnOracleCaveat {
         if !v.server_name.eq_ignore_ascii_case(&self.sni_hostname) {
             return refuse(ZkTlsError::Provenance("the notarized server is not the caveat's".into()));
         }
+        verify_chain(&v, &self.trust_anchors).map_err(ZkTlsOracleError::Proof)?;
         if core.time_unix < self.min_timestamp || core.time_unix > self.max_timestamp {
             return refuse(ZkTlsError::Provenance("the session's time is outside the caveat's window".into()));
         }
@@ -1328,6 +1344,15 @@ pub(crate) mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../panzk-zktls/tests/fixtures/pqtlsn/zktls-oracle-quote.pins.hex"
         ));
+        /// The test server's root, the one trust anchor each fixture's chain validates to.
+        const PRICE_ROOT: &[u8] = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../panzk-zktls/tests/fixtures/pqtlsn/zktls-oracle-price.root.der"
+        ));
+        const QUOTE_ROOT: &[u8] = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../panzk-zktls/tests/fixtures/pqtlsn/zktls-oracle-quote.root.der"
+        ));
         const QUOTE_TARGET: &[u8] = b"POST /v1/quote";
         const QUOTE_BODY_LEAD: &[u8] = b"{\"mint\":\"SOL\",";
         const QUOTE_BODY: &[u8] = b"{\"mint\":\"SOL\",\"side\":\"bid\"}";
@@ -1382,6 +1407,7 @@ pub(crate) mod tests {
                 seat_pins,
                 allowed_groups: vec![v.statement.core.group],
                 sni_hostname: SNI.to_vec(),
+                trust_anchors: vec![QUOTE_ROOT.to_vec()],
                 min_timestamp: v.statement.core.time_unix - 300,
                 max_timestamp: v.statement.core.time_unix + 300,
                 expected_request_commitment: Some(request_commitment(QUOTE_TARGET)),
@@ -1406,6 +1432,7 @@ pub(crate) mod tests {
                 seat_pins: fixture_pins(PRICE),
                 allowed_groups: vec![v.statement.core.group],
                 sni_hostname: SNI.to_vec(),
+                trust_anchors: vec![PRICE_ROOT.to_vec()],
                 min_timestamp: v.statement.core.time_unix - 300,
                 max_timestamp: v.statement.core.time_unix + 300,
                 expected_request_commitment: Some(request_commitment(REQUEST_PRICE)),
@@ -1474,6 +1501,10 @@ pub(crate) mod tests {
             ));
             assert!(provenance(with(&|c| c.expected_request_commitment = Some(request_commitment(REQUEST_ECHO)))));
             assert!(provenance(with(&|c| c.sni_hostname = b"evil.example".to_vec())));
+            // No anchor, or only a root (another fixture's) that the chain does not lead to.
+            let handshake = |r: Result<(), ZkTlsOracleError>| matches!(r, Err(ZkTlsOracleError::Proof(ZkTlsError::Handshake(_))));
+            assert!(handshake(with(&|c| c.trust_anchors.clear())));
+            assert!(handshake(with(&|c| c.trust_anchors = vec![QUOTE_ROOT.to_vec()])));
             assert!(provenance(with(&|c| c.max_timestamp = c.min_timestamp + 1)));
             assert!(provenance(with(&|c| c.min_timestamp = c.max_timestamp - 1)));
             assert!(matches!(
@@ -1545,6 +1576,7 @@ pub(crate) mod tests {
                 seat_pins: caveat.seat_pins.clone(),
                 allowed_groups: caveat.allowed_groups.clone(),
                 sni_hostname: SNI.to_vec(),
+                trust_anchors: caveat.trust_anchors.clone(),
                 min_timestamp: caveat.min_timestamp,
                 max_timestamp: caveat.max_timestamp,
                 request_commitment: request_commitment(QUOTE_TARGET),

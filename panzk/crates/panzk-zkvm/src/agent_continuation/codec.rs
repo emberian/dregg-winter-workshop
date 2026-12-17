@@ -19,6 +19,8 @@ const MAX_COHORT: usize = 4096;
 const MAX_JSON_SEGMENTS: usize = 4096;
 const MAX_SEATS: usize = MAX_SEATS_U8 as usize;
 const MAX_GROUPS: usize = 16;
+const MAX_ANCHORS: usize = 16;
+const MAX_ANCHOR_BYTES: usize = 16 * 1024;
 
 fn finish(w: WireWriter) -> Result<Vec<u8>, String> {
     if w.bytes.len() > MAX_WIRE_BYTES {
@@ -257,6 +259,9 @@ fn put_spec(w: &mut WireWriter, spec: &ToolCallSpec) -> Result<(), String> {
             if https.allowed_groups.len() > MAX_GROUPS {
                 return Err("too many allowed groups".into());
             }
+            if https.trust_anchors.len() > MAX_ANCHORS || https.trust_anchors.iter().any(|a| a.len() > MAX_ANCHOR_BYTES) {
+                return Err("trust anchors exceed their limits".into());
+            }
             // Distinct framing keeps an absent template from consuming the
             // first field of the continuation following the tool spec.
             if let Some(t) = &https.request_template {
@@ -330,6 +335,18 @@ fn get_spec(r: &mut WireReader<'_>) -> Result<ToolCallSpec, WireError> {
             }
             let allowed_groups = (0..g).map(|_| r.u16()).collect::<Result<_, _>>()?;
             let sni_hostname = bytes64(r)?;
+            let a = r.usize()?;
+            if a > MAX_ANCHORS {
+                return Err(WireError::Limit("trust anchors"));
+            }
+            let mut trust_anchors = Vec::with_capacity(a);
+            for _ in 0..a {
+                let n = r.usize()?;
+                if n > MAX_ANCHOR_BYTES {
+                    return Err(WireError::Limit("trust anchor bytes"));
+                }
+                trust_anchors.push(r.take(n)?.to_vec());
+            }
             let min_timestamp = r.u64()?;
             let max_timestamp = r.u64()?;
             let request_commitment = r.arr()?;
@@ -347,7 +364,7 @@ fn get_spec(r: &mut WireReader<'_>) -> Result<ToolCallSpec, WireError> {
                 });
             }
             ToolCallSpec::PqTlsnHttps(PqTlsnHttpsToolSpec {
-                seat_pins, allowed_groups, sni_hostname, min_timestamp, max_timestamp,
+                seat_pins, allowed_groups, sni_hostname, trust_anchors, min_timestamp, max_timestamp,
                 request_commitment, json_path, require_peek_resistant: r.flag()?,
                 max_result_len: r.u32()?,
                 request_template: if kind == 5 {
