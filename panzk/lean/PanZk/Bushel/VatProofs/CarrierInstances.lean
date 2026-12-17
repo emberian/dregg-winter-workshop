@@ -14,7 +14,7 @@ open PanZk.Bushel.PrefixSpine
 open Dsig.Compiler.SlabCircuit
 open Dsig.Compiler.SlabGadgets
 open Dsig.Compiler.SlabKeccak
-open PanZk.Authmesh.CapFold (boolRow muxRow pw capDomain wordDigest wordHash)
+open PanZk.Authmesh.CapFold (boolRow muxRow pw capDomain wordHash)
 
 set_option autoImplicit false
 
@@ -168,7 +168,8 @@ parameters because `SpineWordModel` constrains only branch nodes. -/
 def spineUmemHash (emptyHash : Digest50) (leafHash : UmemLeaf → Digest50) : UmemHash where
   emptyHash := emptyHash
   leafHash := leafHash
-  branchHash a b := wordDigest nodeTag (a.toWords ++ b.toWords)
+  branchHash a b :=
+    turboShake256Block50Digest (nodeTag ++ (a.toWords ++ b.toWords).flatMap le8) capDomain
 
 /-- Canonical `Digest50` words instantiate the locked word model exactly. -/
 def spineWordModel (emptyHash : Digest50) (leafHash : UmemLeaf → Digest50) :
@@ -177,7 +178,7 @@ def spineWordModel (emptyHash : Digest50) (leafHash : UmemLeaf → Digest50) :
   words_len := Digest50.toWords_length
   node := by
     intro a b
-    simpa only [spineUmemHash, PrefixSpine.nodeHash, wordDigest, wordHash] using
+    simpa only [spineUmemHash, PrefixSpine.nodeHash, wordHash] using
       (turboShake256Block50Digest_toWords
         (nodeTag ++ (a.toWords ++ b.toWords).flatMap le8) capDomain)
 
