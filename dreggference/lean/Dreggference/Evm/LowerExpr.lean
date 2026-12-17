@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
 import Dreggference.Evm.SymSimp
 import Dreggference.Evm.LowerArith
+import Dreggference.Evm.LowerBits
 
 /-!
 # Lowering lifted EVM expressions to word-circuit limbs
@@ -11,8 +12,9 @@ in `ins` as limbs the circuit already holds (its public inputs); everything else
 literals as constants, `ADD`/`SUB` through the carry chain, `LT`/`GT` from the subtraction's
 borrow, `EQ`/`ISZERO` through the zero test, `AND`/`OR`/`XOR`/`NOT` limb-wise, the
 multiplicative operations through the multiplier (`LowerArith`: `MUL`, `DIV`, `MOD`, `SDIV`,
-`SMOD`, `ADDMOD`, `MULMOD`, `EXP` by a literal), and a storage read after writes as a select on
-key equality.
+`SMOD`, `ADDMOD`, `MULMOD`, `EXP` by a literal), the bit operations (`LowerBits`: `SHL`, `SHR`,
+`SAR`, `BYTE`, `SIGNEXTEND` as wiring when the amount or index is a literal, through its bits
+otherwise; `SLT`, `SGT`, `CLZ`), and a storage read after writes as a select on key equality.
 
 `compileE_sound`: when every atom's limbs hold the atom's value in `env`, the returned limbs hold
 `e.eval env`, for every expression `Supported` accepts. Keccak-256 is lowered in `LowerKeccak`.
@@ -41,9 +43,17 @@ theorem Inputs.not_mem_of_find {ins : Inputs} {e : Expr} (h : ins.find e = none)
   subst he
   exact absurd (decide_eq_true rfl) (h _ hm2)
 
+/-- The literal an expression is, if it is one. -/
+def Expr.litOf? : Expr → Option Nat
+  | .lit n => some n
+  | _ => none
+
+theorem Expr.litOf?_some {e : Expr} {n : Nat} (h : e.litOf? = some n) : e = .lit n := by
+  cases e <;> simp [Expr.litOf?] at h; rw [h]
+
 /-- The one-operand operations `compileE` lowers. -/
 def Op1.lowered : Op1 → Bool
-  | .iszero | .not => true
+  | .iszero | .not | .clz => true
   | _ => false
 
 /-- The two-operand operations `compileE` lowers, given the second operand: `EXP` needs a
@@ -51,7 +61,6 @@ literal exponent. -/
 def Op2.lowered : Op2 → Expr → Bool
   | .exp, .lit _ => true
   | .exp, _ => false
-  | .byte, _ | .signextend, _ | .shl, _ | .shr, _ | .sar, _ | .slt, _ | .sgt, _ => false
   | _, _ => true
 
 mutual
@@ -167,6 +176,52 @@ def compileE (ins : Inputs) (e : Expr) : SlabM (List SlabLin) :=
     | .op2 .exp a (.lit n) => do
       let x ← compileE ins a
       expK x (Nat.toU256 n).toNat
+    | .op2 .shl a b => do
+      let y ← compileE ins b
+      match a.litOf? with
+      | some n => shlK n y
+      | none => do
+        let x ← compileE ins a
+        shlL x y
+    | .op2 .shr a b => do
+      let y ← compileE ins b
+      match a.litOf? with
+      | some n => shrK n y
+      | none => do
+        let x ← compileE ins a
+        shrL x y
+    | .op2 .sar a b => do
+      let y ← compileE ins b
+      match a.litOf? with
+      | some n => sarK n y
+      | none => do
+        let x ← compileE ins a
+        sarL x y
+    | .op2 .byte a b => do
+      let y ← compileE ins b
+      match a.litOf? with
+      | some n => byteK n y
+      | none => do
+        let x ← compileE ins a
+        byteL x y
+    | .op2 .signextend a b => do
+      let y ← compileE ins b
+      match a.litOf? with
+      | some n => signextendK n y
+      | none => do
+        let x ← compileE ins a
+        signextendL x y
+    | .op2 .slt a b => do
+      let x ← compileE ins a
+      let y ← compileE ins b
+      sltL x y
+    | .op2 .sgt a b => do
+      let x ← compileE ins a
+      let y ← compileE ins b
+      sgtL x y
+    | .op1 .clz a => do
+      let x ← compileE ins a
+      clzL x
     | .op3 .addmod a b c => do
       let x ← compileE ins a
       let y ← compileE ins b
@@ -445,6 +500,86 @@ theorem compileE_sound (w : Nat → BitVec 64) (env : Env) (ins : Inputs)
       show Holds w r (U256.exp (a.eval env) (Nat.toU256 n))
       rw [← expK_exp]; exact hr
     | _ => simp [Supported, Op2.lowered] at hs
+  | .op2 .shl a b, hs =>
+    refine compileE_cases w env ins hins _ (fun hf => ?_)
+    rw [compileE, hf]
+    simp only [Supported, Op2.lowered, Bool.true_and, Bool.and_eq_true] at hs
+    apply (compileE_sound w env ins hins b hs.2).step; intro y hy
+    cases hl : a.litOf? with
+    | some n =>
+      rw [Expr.litOf?_some hl]
+      exact shlK_sound w _ _ _ hy
+    | none =>
+      apply (compileE_sound w env ins hins a hs.1).step; intro x hx
+      exact shlL_sound w _ _ _ _ hx hy
+  | .op2 .shr a b, hs =>
+    refine compileE_cases w env ins hins _ (fun hf => ?_)
+    rw [compileE, hf]
+    simp only [Supported, Op2.lowered, Bool.true_and, Bool.and_eq_true] at hs
+    apply (compileE_sound w env ins hins b hs.2).step; intro y hy
+    cases hl : a.litOf? with
+    | some n =>
+      rw [Expr.litOf?_some hl]
+      exact shrK_sound w _ _ _ hy
+    | none =>
+      apply (compileE_sound w env ins hins a hs.1).step; intro x hx
+      exact shrL_sound w _ _ _ _ hx hy
+  | .op2 .sar a b, hs =>
+    refine compileE_cases w env ins hins _ (fun hf => ?_)
+    rw [compileE, hf]
+    simp only [Supported, Op2.lowered, Bool.true_and, Bool.and_eq_true] at hs
+    apply (compileE_sound w env ins hins b hs.2).step; intro y hy
+    cases hl : a.litOf? with
+    | some n =>
+      rw [Expr.litOf?_some hl]
+      exact sarK_sound w _ _ _ hy
+    | none =>
+      apply (compileE_sound w env ins hins a hs.1).step; intro x hx
+      exact sarL_sound w _ _ _ _ hx hy
+  | .op2 .byte a b, hs =>
+    refine compileE_cases w env ins hins _ (fun hf => ?_)
+    rw [compileE, hf]
+    simp only [Supported, Op2.lowered, Bool.true_and, Bool.and_eq_true] at hs
+    apply (compileE_sound w env ins hins b hs.2).step; intro y hy
+    cases hl : a.litOf? with
+    | some n =>
+      rw [Expr.litOf?_some hl]
+      exact byteK_sound w _ _ _ hy
+    | none =>
+      apply (compileE_sound w env ins hins a hs.1).step; intro x hx
+      exact byteL_sound w _ _ _ _ hx hy
+  | .op2 .signextend a b, hs =>
+    refine compileE_cases w env ins hins _ (fun hf => ?_)
+    rw [compileE, hf]
+    simp only [Supported, Op2.lowered, Bool.true_and, Bool.and_eq_true] at hs
+    apply (compileE_sound w env ins hins b hs.2).step; intro y hy
+    cases hl : a.litOf? with
+    | some n =>
+      rw [Expr.litOf?_some hl]
+      exact signextendK_sound w _ _ _ hy
+    | none =>
+      apply (compileE_sound w env ins hins a hs.1).step; intro x hx
+      exact signextendL_sound w _ _ _ _ hx hy
+  | .op2 .slt a b, hs =>
+    refine compileE_cases w env ins hins _ (fun hf => ?_)
+    rw [compileE, hf]
+    simp only [Supported, Op2.lowered, Bool.true_and, Bool.and_eq_true] at hs
+    apply (compileE_sound w env ins hins a hs.1).step; intro x hx
+    apply (compileE_sound w env ins hins b hs.2).step; intro y hy
+    exact sltL_sound w _ _ _ _ hx hy
+  | .op2 .sgt a b, hs =>
+    refine compileE_cases w env ins hins _ (fun hf => ?_)
+    rw [compileE, hf]
+    simp only [Supported, Op2.lowered, Bool.true_and, Bool.and_eq_true] at hs
+    apply (compileE_sound w env ins hins a hs.1).step; intro x hx
+    apply (compileE_sound w env ins hins b hs.2).step; intro y hy
+    exact sgtL_sound w _ _ _ _ hx hy
+  | .op1 .clz a, hs =>
+    refine compileE_cases w env ins hins _ (fun hf => ?_)
+    rw [compileE, hf]
+    simp only [Supported, Op1.lowered, Bool.true_and] at hs
+    apply (compileE_sound w env ins hins a hs).step; intro x hx
+    exact clzL_sound w _ _ hx
   | .op3 .addmod a b c, hs =>
     refine compileE_cases w env ins hins _ (fun hf => ?_)
     rw [compileE, hf]
@@ -467,36 +602,12 @@ theorem compileE_sound (w : Nat → BitVec 64) (env : Env) (ins : Inputs)
   | .rdsize _, hs =>
     refine compileE_cases w env ins hins _ (fun hf => ?_)
     simp [Supported, Inputs.not_mem_of_find hf] at hs
-  | .op1 .clz _, hs =>
-    refine compileE_cases w env ins hins _ (fun hf => ?_)
-    simp [Supported, Op1.lowered] at hs
   | .op1 .blobhash _, hs =>
     refine compileE_cases w env ins hins _ (fun hf => ?_)
     simp [Supported, Op1.lowered] at hs
   | .op1 .blockhash _, hs =>
     refine compileE_cases w env ins hins _ (fun hf => ?_)
     simp [Supported, Op1.lowered] at hs
-  | .op2 .slt _ _, hs =>
-    refine compileE_cases w env ins hins _ (fun hf => ?_)
-    simp [Supported, Op2.lowered] at hs
-  | .op2 .sgt _ _, hs =>
-    refine compileE_cases w env ins hins _ (fun hf => ?_)
-    simp [Supported, Op2.lowered] at hs
-  | .op2 .byte _ _, hs =>
-    refine compileE_cases w env ins hins _ (fun hf => ?_)
-    simp [Supported, Op2.lowered] at hs
-  | .op2 .signextend _ _, hs =>
-    refine compileE_cases w env ins hins _ (fun hf => ?_)
-    simp [Supported, Op2.lowered] at hs
-  | .op2 .shl _ _, hs =>
-    refine compileE_cases w env ins hins _ (fun hf => ?_)
-    simp [Supported, Op2.lowered] at hs
-  | .op2 .shr _ _, hs =>
-    refine compileE_cases w env ins hins _ (fun hf => ?_)
-    simp [Supported, Op2.lowered] at hs
-  | .op2 .sar _ _, hs =>
-    refine compileE_cases w env ins hins _ (fun hf => ?_)
-    simp [Supported, Op2.lowered] at hs
 termination_by sizeOf e
 
 end Dreggference.Evm.Sym

@@ -466,6 +466,31 @@ theorem compileE_noPub (ins : Inputs) (e : Expr) : NoPub (compileE ins e) := by
     · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.bind (compileE_noPub ins _) fun _ =>
         NoPub.of (smodL_pubIoRev _ _)
     · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.of (expK_pubIoRev _ _)
+    · refine NoPub.bind (compileE_noPub ins _) fun _ => ?_
+      split
+      · exact NoPub.of (shlK_pubIoRev _ _)
+      · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.of (shlL_pubIoRev _ _)
+    · refine NoPub.bind (compileE_noPub ins _) fun _ => ?_
+      split
+      · exact NoPub.of (shrK_pubIoRev _ _)
+      · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.of (shrL_pubIoRev _ _)
+    · refine NoPub.bind (compileE_noPub ins _) fun _ => ?_
+      split
+      · exact NoPub.of (sarK_pubIoRev _ _)
+      · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.of (sarL_pubIoRev _ _)
+    · refine NoPub.bind (compileE_noPub ins _) fun _ => ?_
+      split
+      · exact NoPub.of (byteK_pubIoRev _ _)
+      · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.of (byteL_pubIoRev _ _)
+    · refine NoPub.bind (compileE_noPub ins _) fun _ => ?_
+      split
+      · exact NoPub.of (signextendK_pubIoRev _ _)
+      · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.of (signextendL_pubIoRev _ _)
+    · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.bind (compileE_noPub ins _) fun _ =>
+        NoPub.of (fun s => by simp [sltL])
+    · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.bind (compileE_noPub ins _) fun _ =>
+        NoPub.of (fun s => by simp [sgtL, sltL])
+    · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.of (fun s => by simp [clzL])
     · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.bind (compileE_noPub ins _) fun _ =>
         NoPub.bind (compileE_noPub ins _) fun _ => NoPub.of (addmodL_pubIoRev _ _ _)
     · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.bind (compileE_noPub ins _) fun _ =>
