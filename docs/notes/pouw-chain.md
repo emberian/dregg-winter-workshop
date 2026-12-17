@@ -220,8 +220,9 @@ structured weights.
 ### Q2. What is a block, and what does a light client hold?
 
 Today a block is `CheckpointBlock { turns, nft_proof, mortal_proofs, ephemeral_links, dpwt, now_ms }`
-(`layerless_spine.rs:2417`); the DPWT ticket's `tx_root` binds the content commitment
-(`bind_job_sigma_to_content`), so the mining is bound to the block body. A full node checks every turn
+(`layerless_spine.rs`); the DPWT ticket's `tx_root` binds the block's content (turns root, post
+nullifier root, burned fee) through the chain class's `content`, `sigma` and `bound` hash ports
+(`ChainClass::template`, checked as `why.unbound`), so the mining is bound to the block body. A full node checks every turn
 proof; a light client checks only the sheetpan nullifier step, and the cursor a node exports is its
 claim of the rest (`spine_sheetpan.rs`).
 
