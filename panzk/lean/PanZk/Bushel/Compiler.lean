@@ -2163,10 +2163,14 @@ its word count does. For a concrete circuit this is seven numeric facts. -/
 def CountsFit (c : WordCircuit) : Prop :=
   (c.numWords < 2 ^ 32 → ∀ lin ∈ c.allLins, ∀ t ∈ lin.terms, t.1 < 2 ^ 32) → c.FitsU32
 
-/-- Decide the seven size counters of a concrete circuit. -/
+theorem countsFit_of_counters (c : WordCircuit) (h : c.CountersFit) : CountsFit c :=
+  fun hb => ⟨h.1, h.2.1, h.2.2.1, h.2.2.2.1, h.2.2.2.2.1, h.2.2.2.2.2.1, h.2.2.2.2.2.2, hb h.1⟩
+
+/-- Decide the seven size counters of a concrete circuit, as one conjunction: the kernel then
+compiles the circuit once (its cache does not cross declarations, so seven separate checks
+compiled it seven times). -/
 macro "bushel_counts" : tactic =>
-  `(tactic| (intro h; unfold WordCircuit.FitsU32
-             refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, h ?_⟩ <;> decide +kernel))
+  `(tactic| exact countsFit_of_counters _ (by decide +kernel))
 
 /-- **The circuit of every program fits the `WPRG` format** once its counters do: the bound on
 the word indices, the one clause of `FitsU32` that ranges over every term, comes from the
