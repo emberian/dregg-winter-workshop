@@ -112,6 +112,9 @@ import PanZk.Zkvm.LineFold
 import PanZk.Zkvm.CycleCounter
 import PanZk.Zkvm.CycleSound
 import PanZk.Zkvm.CyclePayment
+import PanZk.Zkvm.CycleTab
+import PanZk.Zkvm.CyclePieces
+import PanZk.Zkvm.CycleSeal
 import PanZk.Zkvm.ThreeStageFold
 import PanZk.Zkvm.TreeSound
 import PanZk.Zkvm.StraightlineIvcReduction

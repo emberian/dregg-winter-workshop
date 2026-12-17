@@ -1,5 +1,6 @@
 import Dsig.Sheetpan.PinGate
 import Dsig.Sheetpan.Target
+import Dsig.Sheetpan.Fft
 
 /-!
 Emit the templates of `Dsig.Sheetpan` that `dsig-sheetpan` loads, and the
@@ -17,10 +18,13 @@ def consts : String :=
   let line (name : String) (value : Nat) := s!"pub const {name}: usize = {value};\n"
   "// Emitted by `lake exe sheetpan-pieces` from dsig-v2/lean/Dsig/Sheetpan. Do not edit.\n" ++
   line "PIN_VARS" PinGate.vars ++ line "PIN_STATIC" PinGate.static ++ line "PIN_TOTAL" PinGate.total ++
-  line "TARGET_BASE" Target.base ++ line "TARGET_MAX_TRIPLES" Target.maxTriples
+  line "TARGET_BASE" Target.base ++ line "TARGET_MAX_TRIPLES" Target.maxTriples ++
+  line "FFT_CW_SLOT" Fft.cwOut ++ line "FFT_COEFFS_SLOT" Fft.coeffsOut ++ line "FFT_R0_SLOT" Fft.r0Out ++
+  line "FFT_R_COEFFS_SLOT" Fft.rCoeffsOut
 
 def outputs : List (String × ByteArray) :=
   [("pin_gate.spg", PinGate.template.bytes), ("target.spg", Target.template.bytes),
+   ("fft.spg", Fft.template.bytes),
    ("sheetpan_pieces.rs", consts.toUTF8)]
 
 def main (args : List String) : IO UInt32 := do

@@ -38,6 +38,8 @@ pub mod consts {
 pub const PIN_GATE: &[u8] = include_bytes!("../descriptors/pin_gate.spg");
 /// `Dsig.Sheetpan.Target.template`.
 pub const TARGET: &[u8] = include_bytes!("../descriptors/target.spg");
+/// `Dsig.Sheetpan.Fft.template`.
+pub const FFT: &[u8] = include_bytes!("../descriptors/fft.spg");
 
 const MAGIC: u64 = 0x3147_5053;
 const DEPTH: usize = 64;

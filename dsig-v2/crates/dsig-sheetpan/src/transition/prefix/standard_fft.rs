@@ -1,28 +1,57 @@
 //! Radix-four FFT-GKR finals for SFR2 and projected proofs. The recorder
 //! supplies the round chains and their challenges. These rows bind the
 //! chains to one another and to the two outgoing linear obligations.
-use super::{
-    standard_bs::{Gates, at},
-    standard_unified::{SEGMENT_VARS, Slots},
-};
+//!
+//! The rows are `Dsig.Sheetpan.Fft.template`, loaded from
+//! `descriptors/fft.spg`: one region per supported profile, written out in
+//! Lean layer by layer with the twiddles of `Subspaces::coset` computed
+//! there. `Dsig.Sheetpan.FftSound.accepts` states that on every satisfying
+//! table each layer's final claim is the check of
+//! `Radix4FftGkrSpec::verify`, the claims chain from the codeword claim to
+//! the coefficient claim, and the outputs hold the claims, `r0` and the
+//! coefficient point.
+use super::standard_unified::{SEGMENT_VARS, Slots};
 use crate::fft_gkr::{CodewordOrder, Radix4FftGkrSpec};
-use crate::structured::RowBinExtLin as L;
+use crate::lean_piece::{FFT, Template, consts};
 use crate::unified::UnifiedStepSpec;
-use dsig_binfield::{BinExt as E, pcs::Subspaces};
 use dsig_slab::{Layout, SegId};
+use std::sync::OnceLock;
 
-const MAX_D: usize = 15;
-const MAX_FINAL_VARS: usize = 12;
-const START: usize = 7000;
-
-// Fixed output starts for both profiles, in segment-relative words.
+// Fixed output starts for every profile, in segment-relative words.
 // Active extents are d_final and final_vars, respectively. Inactive
 // suffixes never enter the lookup or query. Each slot is eight words.
-pub const CW_WORD: usize = 8 * START;
-pub const COEFFS_WORD: usize = CW_WORD + 8;
-pub const R0_WORD: usize = COEFFS_WORD + 8;
-pub const R_COEFFS_WORD: usize = R0_WORD + 8 * MAX_D;
-const SCRATCH: usize = R_COEFFS_WORD / 8 + MAX_FINAL_VARS;
+pub const CW_WORD: usize = 8 * consts::FFT_CW_SLOT;
+pub const COEFFS_WORD: usize = 8 * consts::FFT_COEFFS_SLOT;
+#[cfg(test)]
+const R0_WORD: usize = 8 * consts::FFT_R0_SLOT;
+pub const R_COEFFS_WORD: usize = 8 * consts::FFT_R_COEFFS_SLOT;
+
+/// The parameter words of `Dsig.Sheetpan.Fft.template`: the profile, the
+/// codeword and coefficient claims, `r0`, then per layer its initial and
+/// final claims, its four finals, its two betas and its round challenges.
+fn params(fg: &Radix4FftGkrSpec, slots: &Slots) -> Vec<u64> {
+    let order = match fg.order {
+        CodewordOrder::Planar => 0,
+        CodewordOrder::Tuple => 1,
+    };
+    let mut ps = vec![
+        order,
+        fg.d0 as u64,
+        fg.total_folds as u64,
+        fg.final_vars as u64,
+        fg.log_inv_rate as u64,
+        slots.fft_cw_val as u64,
+        slots.fft_coeffs_val as u64,
+    ];
+    ps.extend(slots.fft_r0.iter().map(|&x| x as u64));
+    for layer in 0..slots.fft_rho.len() {
+        ps.extend([slots.fft_initial[layer], slots.fft_final[layer]].map(|x| x as u64));
+        ps.extend(slots.fft_finals[layer].map(|x| x as u64));
+        ps.extend(slots.fft_betas[layer].map(|x| x as u64));
+        ps.extend(slots.fft_rho[layer].iter().map(|&x| x as u64));
+    }
+    ps
+}
 
 pub fn finish(
     layout: &Layout,
@@ -32,21 +61,6 @@ pub fn finish(
     words: &mut [u64],
     spec: &mut UnifiedStepSpec,
 ) -> Result<(), String> {
-    // A first projection contains the original 26-bit planar FFT.
-    // A second projection consumes a 27-bit tuple FFT. Subsequent
-    // projected children use the same tuple terminal at d0 = 25.
-    match (
-        fg.order,
-        fg.d0,
-        fg.total_folds,
-        fg.final_vars,
-        fg.log_inv_rate,
-    ) {
-        (CodewordOrder::Planar, 26, 11, 12, 3)
-        | (CodewordOrder::Tuple, 27, 14, 10, 3)
-        | (CodewordOrder::Tuple, 25, 12, 10, 3) => (),
-        _ => return Err("unsupported FFT profile".into()),
-    }
     let d = fg.d_final();
     let layers = fg.num_layers();
     if words.len() != layout.words()
@@ -60,9 +74,47 @@ pub fn finish(
         || slots.fft_rho.len() != layers
         || slots.fft_finals.len() != layers
         || slots.fft_betas.len() != layers
+        || (0..layers).any(|l| slots.fft_rho[l].len() + 2 * l + 2 != d)
     {
         return Err("FFT finals layout".into());
     }
+    static TEMPLATE: OnceLock<Result<Template, String>> = OnceLock::new();
+    let regions = spec.binext_regions.len();
+    TEMPLATE
+        .get_or_init(|| Template::decode(FFT))
+        .as_ref()
+        .map_err(Clone::clone)?
+        .piece(&params(fg, slots))?
+        .install(layout, &[main], words, spec)?;
+    // The template has a region only for the profiles Lean writes out:
+    // the first projection's planar 26-bit FFT, the second projection's
+    // 27-bit tuple FFT, and later projected children's tuple FFT at d0 = 25.
+    if spec.binext_regions.len() != regions + 1 {
+        return Err("unsupported FFT profile".into());
+    }
+    Ok(())
+}
+
+/// The rows as this file wrote them by hand before they came from Lean,
+/// kept only to compare the two registrations. Removed once compared.
+#[cfg(test)]
+mod hand {
+    use super::super::standard_bs::{Gates, at};
+    use super::*;
+    use crate::structured::RowBinExtLin as L;
+    use dsig_binfield::{BinExt as E, pcs::Subspaces};
+    const SCRATCH: usize = R_COEFFS_WORD / 8 + 12;
+
+    pub(super) fn finish(
+        layout: &Layout,
+        main: SegId,
+        slots: &Slots,
+        fg: &Radix4FftGkrSpec,
+        words: &mut [u64],
+        spec: &mut UnifiedStepSpec,
+    ) -> Result<(), String> {
+    let d = fg.d_final();
+    let layers = fg.num_layers();
     let mut chain = Gates::new(main, &mut words[layout.word_range(main)], SCRATCH);
     let subs = Subspaces::coset(fg.d0, fg.total_folds + fg.final_vars);
     let mut r = slots.fft_r0.clone();
@@ -124,9 +176,79 @@ pub fn finish(
     for (i, &x) in r.iter().rev().take(fg.final_vars).enumerate() {
         output(R_COEFFS_WORD / 8 + i, x);
     }
-    debug_assert!(chain.next <= START + 400);
     spec.binext_regions.push(chain.row);
     Ok(())
+    }
+}
+
+/// The Lean template registers the hand rows: same spec digest, same
+/// filled table, for every profile and two slot assignments each.
+#[test]
+fn lean_fft_rows_equal_the_hand_rows() {
+    use crate::transition::join::wrap::opening::empty;
+    use dsig_binfield::BinTranscript;
+    let layout = Layout::new(&[("main", SEGMENT_VARS)]).unwrap();
+    let main = layout.id("main").unwrap();
+    let mut tx = BinTranscript::new(b"fft-lean-hand");
+    let mut compared = 0;
+    for (order, d0, total_folds, final_vars) in [
+        (CodewordOrder::Planar, 26, 11, 12),
+        (CodewordOrder::Tuple, 27, 14, 10),
+        (CodewordOrder::Tuple, 25, 12, 10),
+        (CodewordOrder::Tuple, 26, 13, 10),
+    ] {
+        let fg = Radix4FftGkrSpec {
+            d0,
+            total_folds,
+            final_vars,
+            log_inv_rate: 3,
+            order,
+            cw_seg: main,
+            coeffs_seg: main,
+            coeffs_sub: 0,
+            batch_vars: 0,
+        };
+        let d = fg.d_final();
+        for spread in [1, 37] {
+            let mut next = 0;
+            let mut fresh = || {
+                next += spread;
+                next % 6900
+            };
+            let mut s = Slots::default();
+            s.fft_cw_val = fresh();
+            s.fft_coeffs_val = fresh();
+            s.fft_r0 = (0..d).map(|_| fresh()).collect();
+            for l in 0..fg.num_layers() {
+                s.fft_initial.push(fresh());
+                s.fft_final.push(fresh());
+                s.fft_finals.push([(); 4].map(|_| fresh()));
+                s.fft_betas.push([(); 2].map(|_| fresh()));
+                s.fft_rho.push((0..d - 2 * l - 2).map(|_| fresh()).collect());
+            }
+            let mut words = vec![0; layout.words()];
+            let w = &mut words[layout.word_range(main)];
+            for i in 0..6900 {
+                crate::structured::RowBinExtRegion::write_slot(w, 0, i, 0, tx.challenge_ext());
+            }
+            let mut other = words.clone();
+            let (mut a, mut b) = (empty(), empty());
+            finish(&layout, main, &s, &fg, &mut words, &mut a).unwrap();
+            hand::finish(&layout, main, &s, &fg, &mut other, &mut b).unwrap();
+            assert_eq!(a.spec_digest(), b.spec_digest(), "{order:?} d0={d0} spread={spread}");
+            assert!(words == other, "{order:?} d0={d0} spread={spread}");
+            compared += 1;
+            // The same slots under a profile Lean does not write out.
+            let unsupported = Radix4FftGkrSpec {
+                d0: d0 + 10,
+                total_folds: total_folds + 10,
+                ..fg
+            };
+            let mut c = empty();
+            assert!(finish(&layout, main, &s, &unsupported, &mut words, &mut c).is_err());
+        }
+    }
+    println!("compared {compared} registrations");
 }
 
 #[test]
@@ -144,7 +266,7 @@ fn projected_fft_layer_finals_match_native() {
 fn compare_fft(order: CodewordOrder, d0: usize, total_folds: usize, final_vars: usize) {
     use crate::fft_gkr::{deg4_monomial_next_claim, eval_additive_fft_layers, write_planar_cw};
     use crate::structured::RowBinExtRegion as Region;
-    use dsig_binfield::{BinTranscript, GF2_64};
+    use dsig_binfield::{BinExt as E, BinTranscript, GF2_64};
     use dsig_field::rng::SplitMix64;
     use dsig_slab::Bits;
     let d = final_vars + 3;
@@ -252,7 +374,7 @@ fn compare_fft(order: CodewordOrder, d0: usize, total_folds: usize, final_vars: 
         assert_eq!(Region::read_slot(out, 0, i, 0), target);
     }
     for i in (0..n)
-        .chain(START..R0_WORD / 8 + d)
+        .chain(CW_WORD / 8..R0_WORD / 8 + d)
         .chain(R_COEFFS_WORD / 8..R_COEFFS_WORD / 8 + final_vars)
     {
         let at = layout.word_range(main).start + 8 * i;
