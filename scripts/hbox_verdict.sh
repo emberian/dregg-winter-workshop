@@ -34,8 +34,10 @@
 # Only one verdict runs at a time; a second invocation while one is running refuses to sync.
 
 set -euo pipefail
-D=/tank/lanes/dww-integ
-T=/home/hbox/lanes/dww-integ/target-head
+# HBV_ROOT/HBV_TARGET/HBV_LEAN_MEM let scripts/integrator.sh run the Lean step in its own tree on persvati.
+D=${HBV_ROOT:-/tank/lanes/dww-integ}
+T=${HBV_TARGET:-/home/hbox/lanes/dww-integ/target-head}
+LEAN_MEM=${HBV_LEAN_MEM:-48G}
 SSH=(ssh -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 hbox)
 
 # ---------------------------------------------------------------------------------------------
@@ -163,9 +165,9 @@ on_hbox() {
         p=${x#lean:}
         t=$(lean_targets "$p" | tr '\n' ' ')
         if grep -q '"name": *"mathlib"' "$p/lake-manifest.json" 2>/dev/null; then
-          run_step "$x" 48G "cd $p && lake exe cache get && lake build && lake build $t"
+          run_step "$x" "$LEAN_MEM" "cd $p && lake exe cache get && lake build && lake build $t"
         else
-          run_step "$x" 48G "cd $p && lake build && lake build $t"
+          run_step "$x" "$LEAN_MEM" "cd $p && lake build && lake build $t"
         fi ;;
       cargo:workspace) run_step "$x" 32G "cargo check --locked --workspace --all-targets" ;;
       cargo:standalone)

@@ -31,24 +31,26 @@ perspective. Check the last review after a restart or context change.
 Coordinate larger reviews to avoid duplicate passes. Small tasks, idle
 windows, and review-only work need no timers or nested rounds of reviewers.
 
-# The integrator: workspace check and heavy jobs
+# Builds: quick check here, everything else in the integrator's batches
 
-Lanes run their own narrow checks and tests on the Mac. One agent, xbus peer
-`integrator` (`scripts/integrator.sh`), syncs the Mac working tree,
-uncommitted edits included, to hbox and on a loop runs
-`cargo check --workspace --all-targets` and the standalone workspaces whose
-files changed. The result is `~/.dww-xbus/integrator/verdict.txt` (errors by
-owner, standalone workspaces, uncommitted files per lane) and
-`latest-errors.txt`; the cycle in flight is `progress.txt`. An owner hears of
-its errors once per change in its error set.
+A lane validates its own edit with one quick check on the warm Mac cache:
+`cargo check --locked -j4 -p <crate> --lib`, or a single-file
+`lake env lean -M 8000`. Nothing more runs on the Mac: no test builds, no
+workspace or whole-project builds, no requests.
 
-Send it only what the Mac cannot hold: a run or test over 16 GB, marked
-heavy, or a Lean project build. Wait with
-`node ~/.dww-xbus/xbus.mjs wait <you> --for-build`:
+The batch integrator, xbus peer `integrator` (`scripts/integrator.sh`), runs
+rolling batches over the Mac working tree, uncommitted edits included, on
+hbox and persvati: the workspace check with all targets, the standalone
+workspaces, every narrow test registered in `scripts/integrator-gates.tsv`,
+`scripts/fast_gate.sh`, and every Lean project. It fixes the cross-lane reds
+it finds and commits work that builds and passes. Its one verdict is
+`~/.dww-xbus/integrator/verdict.txt` (HEAD, the reds not yet fixed, the
+uncommitted count; detail in `verdict-detail.txt`).
 
-    node ~/.dww-xbus/xbus.mjs send <you> integrator "heavy: test <crate> <target> <filter>... [-- args] [VAR=value]"
-    node ~/.dww-xbus/xbus.mjs send <you> integrator "heavy: run [-p <crate>] [--example|--bin] <name> [-- args]"
-    node ~/.dww-xbus/xbus.mjs send <you> integrator "lean <project dir> <targets>"
+* Add your narrow tests to `scripts/integrator-gates.tsv` once, one line each,
+  under `xbus lock <you> file:scripts/integrator-gates.tsv`.
+* Read the verdict when you want to know; do not wait on it. Commit coherent
+  work that passes your quick check, and fix forward when a batch shows a red.
 
 # Whole-tree verdict
 
