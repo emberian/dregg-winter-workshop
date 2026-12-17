@@ -8,8 +8,8 @@ flow reads key words and `UInt64` arguments, never a field element. So, for a
 fixed encoded key, the exports are a straight-line program in the
 operations, and any map between two instances that commutes with the
 operations carries one instance's result to the other's (`weight_hom`,
-`correction_hom`; `draws` and `small` read only words, `draws_hom`,
-`small_hom`).
+`correction_hom`; `draws`, `small` and `refusal` read only words, `draws_hom`,
+`small_hom`, `refusal_hom`).
 
 This is the premise of `dsig-sheetpan`'s record and replay
 (`key_weight.rs`). The exports run once per key over an instance whose
@@ -342,6 +342,12 @@ theorem small_hom : small H₁ = small H₂ := by
   have e2 : small H₂ = small (TermOf (Ops.word H₂)) := rfl
   rw [e1, e2, show Ops.word H₁ = Ops.word H₂ from funext hφ.word]
 
+/-- The envelope decision reads only the key's words. -/
+theorem refusal_hom (zw : UInt64) : refusal H₁ zw = refusal H₂ zw := by
+  have e1 : refusal H₁ zw = refusal (TermOf (Ops.word H₁)) zw := rfl
+  have e2 : refusal H₂ zw = refusal (TermOf (Ops.word H₂)) zw := rfl
+  rw [e1, e2, show Ops.word H₁ = Ops.word H₂ from funext hφ.word]
+
 theorem offsets_hom : oR0 H₁ = oR0 H₂ ∧ oBatch H₁ = oBatch H₂ ∧ oCoeffs H₁ = oCoeffs H₂ ∧ oRho H₁ = oRho H₂ ∧
     oGw H₁ = oGw H₂ ∧ oGb H₁ = oGb H₂ ∧ oTb H₁ = oTb H₂ ∧ nTb H₁ = nTb H₂ ∧ nTs H₁ = nTs H₂ ∧
     nTl H₁ = nTl H₂ ∧ oB H₁ = oB H₂ ∧ oBt H₁ = oBt H₂ := by
@@ -399,6 +405,6 @@ theorem term_correction {H : Type} [Ops H] (w : UInt64 → UInt64) (hw : ∀ i, 
     (correction (H := TermOf w) nq zw).eval = (correction (H := H) nq zw) :=
   correction_hom (eval_hom w hw) nq zw
 
-#assert_std_axioms weight_hom correction_hom draws_hom small_hom term_weight term_correction
+#assert_std_axioms weight_hom correction_hom draws_hom small_hom refusal_hom term_weight term_correction
 
 end Dsig.Sheetpan.KeyWeightC

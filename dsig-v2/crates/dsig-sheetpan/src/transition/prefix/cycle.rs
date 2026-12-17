@@ -238,46 +238,6 @@ fn decode(words: &[u64]) -> Vec<E> {
         .collect()
 }
 impl Maps {
-    fn check(key: &Key, form: Form) -> Result<(), String> {
-        let spec = &key.spec;
-        let (r, l, p) = spec.link_dims();
-        // The fresh point's binary powers of the transcript coordinate
-        // (`Powers::zeta`) index the stream words of a key's whole tape,
-        // sixteen words a permutation call.
-        if let Some(t) = spec.transcript.as_ref().filter(|t| t.lift_width() > form.lift) {
-            return Err(format!(
-                "a key's transcript of {} permutation calls is past the {} that the fresh \
-                 point's {} transcript powers index ({} regions, links {})",
-                t.t_calls,
-                1usize << (form.lift - 4),
-                form.lift,
-                spec.word_regions.len() + spec.binext_regions.len(),
-                r + l + p
-            ));
-        }
-        if !matches!(key.layout.bit_vars(), 27 | 28)
-            || spec.max_outer_vars() > 31
-            || r + l + p > 43
-            || spec.word_regions.len() + spec.binext_regions.len() > 128
-            || !(LIFT..=MAX_LIFT).contains(&form.lift)
-            || spec.transcript.as_ref().is_none_or(|t| t.lift_width() > form.lift)
-            || spec.squeeze.as_ref().is_none_or(|t| t.lift_width() > SQUEEZE)
-            || spec.bshout.is_some()
-            || spec.ring_frob.is_some()
-            || spec
-                .fft_gkr
-                .as_ref()
-                .is_none_or(|f| f.final_vars != 10 || f.d_final() != 13)
-        {
-            return Err(format!(
-                "outside compact line degree budget: links {}, regions {}, outer {}",
-                r + l + p,
-                spec.word_regions.len() + spec.binext_regions.len(),
-                spec.max_outer_vars()
-            ));
-        }
-        Ok(())
-    }
     fn power(&self, x: &[E]) -> Powers {
         let [a, z, q] = self.taps;
         let [(alpha, _), (zeta, squarings), (squeeze, _)] = self.form.ladders();
@@ -1214,11 +1174,6 @@ impl Cycle {
                     {
                         return Err("a recursive key did not reproduce its registration".into());
                     }
-                }
-                Maps::check(&step, form)?;
-                Maps::check(&base, form)?;
-                for key in [&join_key, &shared_key].into_iter().flatten() {
-                    Maps::check(key, form)?;
                 }
                 let mut arena = crate::key_weight::Arena::default();
                 let mut code = |k: Option<&Key>| -> Result<Option<crate::key_weight::Code>, String> {

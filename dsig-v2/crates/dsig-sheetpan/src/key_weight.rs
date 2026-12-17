@@ -18,6 +18,7 @@ use std::sync::OnceLock;
 unsafe extern "C" {
     fn sp_small(cx: u64) -> u64;
     fn sp_draws(cx: u64, nq: u64) -> u64;
+    fn sp_refusal(cx: u64, zw: u64) -> u64;
     fn sp_weight(cx: u64, nq: u64, zw: u64) -> u64;
     fn sp_correction(cx: u64, nq: u64, zw: u64) -> u64;
 }
@@ -557,6 +558,34 @@ impl Tape {
     }
 }
 
+/// Why `sp_refusal` refused a key (its code, `Dsig.Sheetpan.KeyWeightC.refusal`).
+fn refused(code: u64, spec: &UnifiedStepSpec, zw: usize) -> String {
+    let regions = spec.word_regions.len() + spec.binext_regions.len();
+    let (r, l, p) = spec.link_dims();
+    let why = match code {
+        1 => "a table of other than 27 or 28 variables".to_string(),
+        2 => format!("{regions} regions, past 128"),
+        3 => format!("an outer point of {} variables, past 31", spec.max_outer_vars()),
+        4 => format!("link dimensions of {} in all, past 43", r + l + p),
+        5 => match &spec.transcript {
+            // The ladder's binary powers index the stream words of the key's whole tape,
+            // sixteen words a permutation call.
+            Some(t) if (16..=18).contains(&zw) => format!(
+                "a transcript of {} permutation calls, past the {} that a ladder of {zw} transcript powers indexes",
+                t.t_calls,
+                1usize << (zw - 4)
+            ),
+            _ => format!("a transcript ladder of {zw}, outside 16 to 18"),
+        },
+        6 => "a squeeze wider than its 16 powers".to_string(),
+        7 => "an FFT other than 10 final and 13 folded variables".to_string(),
+        8 => "a word region whose segment is not 6 + word + lane variables".to_string(),
+        9 => "an extension region whose segment is not 9 + slot + lane variables within the table".to_string(),
+        _ => "FFT segments of the wrong size".to_string(),
+    };
+    format!("outside the envelope the line degree is proved in: {why} (links {}, regions {regions})", r + l + p)
+}
+
 /// The query coordinates followed by the alpha, transcript and squeeze ladders.
 fn point_of(coords: &[E], ladders: &Ladders<'_>) -> Vec<E> {
     let mut p = coords.to_vec();
@@ -578,7 +607,9 @@ pub(crate) struct Code {
 impl Code {
     /// The encoding of `(layout, spec)`, if `sp_small` admits it, its draws (`Key.draws`)
     /// are `nq` and the transcript ladder `zw` is below 256: `PanZk.Zkvm.KeyWeightCMain.compiled_eq`
-    /// makes the two exports `KeyWeight`'s for such keys (`KeyWeightCSmall.small_sound`).
+    /// makes the two exports `KeyWeight`'s for such keys (`KeyWeightCSmall.small_sound`). And
+    /// `sp_refusal` must be zero: the key is inside the envelope the cycle's line degree is
+    /// proved in (`PanZk.Zkvm.KeyWeightCFits.fits_sound`: `Key.Fits compact`).
     /// Records the steps of `sp_correction` and `sp_weight`, and refuses the key unless
     /// replaying them at a point drawn from the key gives what the compiled code computes there
     /// directly.
@@ -603,6 +634,10 @@ impl Code {
             }
             if unsafe { sp_draws(at, nq as u64) } != 1 {
                 return Err("the query draws a different number of coordinates".into());
+            }
+            let refusal = unsafe { sp_refusal(at, zw as u64) };
+            if refusal != 0 {
+                return Err(refused(refusal, spec, zw));
             }
         }
         arena.reset(&[], coords, true);
