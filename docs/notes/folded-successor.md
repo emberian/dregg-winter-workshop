@@ -53,8 +53,8 @@ refused it at OuterFinal even when asked about its actual final tip.
 
 ## Inside the next verifier
 
-[SFT1](../../dsig-v2/crates/dsig-sheetpan/src/transition/wrap/successor.rs)
-is an isolated proof of the opening transcript and terminal algebra **of
+SFT1
+was an isolated proof of the opening transcript and terminal algebra **of
 SFR2 itself**. It is never a journal credential. The receiver registers
 without the assignment. The incoming state, roots, point and value are
 public ports. So are the fold challenges, ordered raw draws and five-limb

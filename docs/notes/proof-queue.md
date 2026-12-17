@@ -77,7 +77,7 @@ The authenticated opening and the original
 [SFR2](folded-join.md) has taken the two-key SDW1 prefix and
 opening into a single 29-variable proof. Both outer verifiers, the
 ordered reduction and the alignment into the PCS are constrained.
-All 187 external opening words of [SDC1](compact-join.md) have been
+All 187 external opening words of SDC1 have been
 replaced by shared wires. The new verifier registers before seeing
 the issued bytes. This discharges the earlier tasks 1a–c for SDW1.
 

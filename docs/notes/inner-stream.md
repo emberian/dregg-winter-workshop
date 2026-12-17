@@ -29,7 +29,7 @@ These are three different inputs on one implementation. The [older
 pair. It is not a matched RSS control. The new dense differential runs
 at 14, 15, 16 and 18 joint variables. It checks actual word-system
 prefixes, overlapping pins, prior claims, all messages, point, value
-and subsequent squeeze. The [compact replay](compact-join.md) separately
+and subsequent squeeze. The compact replay separately
 alters the first final value and reaches the joint inner equation.
 The original two bad joins fail earlier.
 
