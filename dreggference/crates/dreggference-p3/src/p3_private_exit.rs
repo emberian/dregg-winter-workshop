@@ -272,3 +272,51 @@ pub(super) const PERMUTATION: Permutation = Permutation {
         14,
     ],
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `P3ExitForms.lean` serializes every side of every nonzero gate of the
+    /// Lean graph `P3ExitGraph.gates`, in gate-index order, for the statement
+    /// 1..=44, and pins the digest. `Circuit::build` must expand the same
+    /// forms, projections included: `u32 gate, u8 side, u64 constant, u8
+    /// count`, then `u32 word, u8 tag, u8 arg` per term.
+    #[test]
+    fn exit_forms_are_the_lean_gates() {
+        let public: Request = std::array::from_fn(|i| i as u64 + 1);
+        let cs = Circuit::build(&KECCAK, &public, None);
+        let mut bytes = Vec::new();
+        let mut count = 0;
+        for (gate, sides) in cs.gates.iter().enumerate() {
+            if sides.iter().all(|s| s.constant == 0 && s.terms.is_empty()) {
+                continue;
+            }
+            count += 1;
+            for (side, s) in sides.iter().enumerate() {
+                bytes.extend((gate as u32).to_le_bytes());
+                bytes.push(side as u8);
+                bytes.extend(s.constant.to_le_bytes());
+                bytes.push(s.terms.len() as u8);
+                for t in &s.terms {
+                    bytes.extend((t.word as u32).to_le_bytes());
+                    bytes.extend([t.tag, t.arg]);
+                }
+            }
+        }
+        // 528 rounds of 25 chi rows, and the 724 ordinary rows less the six
+        // empty rows closing each of the 16 path levels.
+        assert_eq!(count, 528 * 25 + 724 - 16 * 6);
+        let digest: [u8; 32] = Keccak256Hash.hash_slice(&bytes);
+        assert_eq!(
+            digest,
+            *include_bytes!("../../../lean/Dreggference/Evm/ExitPForms.keccak")
+        );
+
+        // One changed rotation, constant or word moves the digest.
+        let at = bytes.len() / 2;
+        bytes[at] ^= 1;
+        let other: [u8; 32] = Keccak256Hash.hash_slice(&bytes);
+        assert_ne!(other, digest);
+    }
+}
