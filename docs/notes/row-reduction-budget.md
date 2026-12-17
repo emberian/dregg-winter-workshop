@@ -14,7 +14,7 @@ The algebraic entry point is `Defects`. At each clean prefix give a nonzero poly
 
 | New checks | Draws | D | Why |
 |---|---:|---:|---|
-| [Six layers](../../dreggference/scripts/row_layers.py) | 2 | 116 | 1 for combining two errors and 115 for the curve |
+| Six layers | 2 | 116 | 1 for combining two errors and 115 for the curve |
 | [Public leaf](incremental-fold-research.md) | 1 | 22 | Project 23 answers onto powers 0 through 22 |
 | Ordered merge | 1 | 45 | Sorted degree-45 map on a line |
 | [Terminal scalar](phi-reduction.md) per child | 15 | 144 | Nine quadratics and six degree-21 lines |
@@ -26,7 +26,7 @@ For the layer check, pick one wrong node. Its pair of errors cannot both vanish.
 
 ## A width check before attempting Fiat–Shamir
 
-The [layer](../../dreggference/scripts/RowLayers.sol.in), stream and scalar experiments derive 32-byte challenges and leave eight bytes zero. A 40-byte storage slot does not imply a uniform 320-bit draw.
+The layer, stream and scalar experiments derive 32-byte challenges and leave eight bytes zero. A 40-byte storage slot does not imply a uniform 320-bit draw.
 
 As a sensitivity calculation only, substitute D / 2^w for the round-by-round input to [accounting.rs](../../dsig-v2/crates/dsig-binfield/src/accounting.rs). Let w be challenge width and h be the digest parameter. Use T = 2^40 or 2^64 in the quantum expression and C = 2^64 for the classical expression. Give these extra rounds zero grinding credit.
 

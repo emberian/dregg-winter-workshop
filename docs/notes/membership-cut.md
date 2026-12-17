@@ -18,7 +18,7 @@ This is a bijection between the 128 child bytes and rates with those two boundar
 
 Number the 32 private hash ports first, by input and level, then the ten note permutations and six short permutations. Use four 32-word rows per logical port. Each row keeps its first 25 lanes for a checkpoint. Place rate words 0 through 15 four per row at positions 28 through 31 and rate word 16 at position 27 of the first row. Place logical port p at 128 times (p XOR 48), leaving the first 2,048 words available for public and ordinary data. The first 44 words keep their public indices.
 
-Retain the two-block sponge linkage. The second note permutation reads the first permutation’s eight final capacity lanes. For each short permutation use the final two six-round segments. In unused logical positions, duplicate a valid active port from 32 places below, including its actual state boundaries. Segment 2 reads an initial rate for a genuine short port and a checkpoint for a full port. The literal checks cover all mixed and padded positions. This layout adapts the [four-by-four rate gather](../../dreggference/scripts/row_uniform.py) to the earlier 48-port wire semantics.
+Retain the two-block sponge linkage. The second note permutation reads the first permutation’s eight final capacity lanes. For each short permutation use the final two six-round segments. In unused logical positions, duplicate a valid active port from 32 places below, including its actual state boundaries. Segment 2 reads an initial rate for a genuine short port and a checkpoint for a full port. The literal checks cover all mixed and padded positions. This layout adapts the four-by-four rate gather to the earlier 48-port wire semantics.
 
 Each step occupies a 32-row block padded with four identically zero rows. Split its location into five local bits, four level bits and one input bit. The grouped public evaluation uses equality for the current state and masks, a four-bit decrement for the previous state, and a separate level-zero term for the second note permutation. The index gates use equality on level bits against the selected bit number. The remaining rows use the [existing sparse rank method](../../dsig-v2/crates/dsig-solana-wire/src/row_bank/word/compile.py). This is related to [Thaler, section 7](https://people.cs.georgetown.edu/jthaler/TimeOptimalIPs.html) on sharing regular wiring. The decrement and level-zero terms are essential because these steps form a chain.
 
@@ -54,20 +54,11 @@ The isolated Osaka GF192 control ran 13 immutable pages on two synthetic tapes. 
 
 The [earlier aligned 43-port control](verification-costs.md) cost 8,348,559 gas. This 48-port candidate saves 1,064,945 gas or 12.8% against that arithmetic control, retaining the old hash functions and full-depth anonymity. This comparison includes a changed allocation and page partition. It does not establish a percentage saving for a funded payment. Most pointer savings already existed in the aligned control. The incremental gain is concentrated in the word equations.
 
-Combining this candidate map with the [six-layer curve reduction](../../dreggference/scripts/row_layers.py) left **3,670 live products and 7,255 operations**. The 4,840-byte advice was generated at the three original public points. All 579 arithmetic outputs matched the *uncombined candidate* and the additional check was zero each time in GF320. This is a graph census with algebraic tests. The Osaka receipt above is for the uncombined candidate.
+Combining this candidate map with the six-layer curve reduction left **3,670 live products and 7,255 operations**. The 4,840-byte advice was generated at the three original public points. All 579 arithmetic outputs matched the *uncombined candidate* and the additional check was zero each time in GF320. This is a graph census with algebraic tests. The Osaka receipt above is for the uncombined candidate.
 
 Keep the quoted distinction between live cells and physical footprint. The host still has 8,192 addresses, including unused locations. The experiment retains the 12-row-bit challenge tape for direct pricing. The candidate also fits an 11-row-bit axis, but shortening the schedule requires a new challenge allocation and hidden-message layout. The descriptor, zkLean relation, proof generator, origin readers and receipt key would need to change together. A full verifier must re-establish masking and boundary conditions and independently recover and spend both notes. The path change by itself leaves per-child authentication, row projection and the terminal scalar due. Even a free path would not establish a $15 spend.
 
 ## Reproduce
 
-Run from the repository root with the captured browser exports and warmed Rust and Lean dependencies. Use a matching wire library with the alloc feature and the public layer helper. Omit the two helper flags to run only the path and dense public map checks. Without fixture arguments the command uses a deterministic synthetic point.
-
-```sh
-export DSIG_THREADS=2 LEAN_NUM_THREADS=2
-rustc --edition=2024 -O -C codegen-units=1 -L dependency=target/debug/deps \
-  --extern dsig_binfield=target/debug/deps/libdsig_binfield-06e621f831cb3f37.rlib \
-  dreggference/scripts/row_layer_prover.rs -o /tmp/dww-member-layers
-python3 -B dreggference/scripts/member_cut.py --osaka \
-  --wire-rlib target/debug/deps/libdreggference_wire-9a89faff95d091f8.rlib \
-  --layer-prover /tmp/dww-member-layers /tmp/dww-row-{transfer,withdraw,standard}
-```
+The path elimination driver, the public layer helper and the Osaka
+measurement are in git history (`git log -- dreggference/scripts/member_cut.py`).

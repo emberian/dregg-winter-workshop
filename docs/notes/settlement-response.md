@@ -29,7 +29,7 @@ The test changes all six to domain-separated Keccak-256 while preserving the thr
 
 The EVM domain allows only a canonical 160-bit asset or native zero. Omitting the four zeros gives a 131-byte variant. The 135-byte pair aligns every later field and exercises the single-byte 0x81 padding case. The native Solana amount is a proposed width for this framing. A joint circuit would need to pin the host and range checks. This keeps the destination's full 32-byte binding separate from asset encoding.
 
-I ran the [uniform reference](../../dreggference/scripts/row_uniform.py) on two small 75 + 25 → 70 + 29 + 1 examples. Each has two different owners and two paths into one depth-16 quaternary tree. The EVM opcode and compiled Rust Solana host hash agreed on all 130 vectors, including setup and maximum amounts. A dense Keccak round implementation matched every digest and all 256 six-round transitions per example. This tests the hash schedule and addresses. It does not exercise a Solana syscall on-chain, regenerate the word circuit, emulate the passkey provider, or authorize an exit.
+I ran the uniform reference on two small 75 + 25 → 70 + 29 + 1 examples. Each has two different owners and two paths into one depth-16 quaternary tree. The EVM opcode and compiled Rust Solana host hash agreed on all 130 vectors, including setup and maximum amounts. A dense Keccak round implementation matched every digest and all 256 six-round transitions per example. This tests the hash schedule and addresses. It does not exercise a Solana syscall on-chain, regenerate the word circuit, emulate the passkey provider, or authorize an exit.
 
 ## Make the address polynomial small
 
@@ -45,7 +45,7 @@ This turns a sum over dozens of irregular addresses into one bounded equality on
 
 ## What the compiled arithmetic costs
 
-The [Lean emitter](../../dreggference/lean/Dreggference/Evm/RowBinary.lean) specializes the register addresses and operation of each live instruction at deployment. EvmDsl checks the stack, internal calls and bytecode size. The page theorem connects successful compilation to Jaune execution. It proves compiler refinement only. The [driver](../../dreggference/scripts/row_binary.py) synchronously calls immutable arithmetic pages in a single transaction. The only calldata is a prepared 371-word input tape. No program bytes go through the user transaction.
+The [Lean emitter](../../dreggference/lean/Dreggference/Evm/RowBinary.lean) specializes the register addresses and operation of each live instruction at deployment. EvmDsl checks the stack, internal calls and bytecode size. The page theorem connects successful compilation to Jaune execution. It proves compiler refinement only. The driver synchronously calls immutable arithmetic pages in a single transaction. The only calldata is a prepared 371-word input tape. No program bytes go through the user transaction.
 
 The kernel works over GF(2³²) with modulus x³²+x⁷+x³+x²+1, then t²=t+x²⁵ and v²=v+x²⁵t. The two trace-one checks support these quadratic extensions. A field element occupies four bit planes in one EVM word. Integer MULMOD at radix 256 computes the unreduced parity lanes in each base product. With both inputs all ones, reduction gives maximum integer coefficient 128, too small to carry into the next byte. Masking at subsequent multiplication and output boundaries leaves XORs cheap. Three quadratic products and two final constant products take 14 MULMODs.
 
@@ -102,7 +102,7 @@ These counts matter especially to an outer proof which must prove the hashes. Th
 * A 32 × 144 matrix holds 4,608 base words. Even granting just the proposed 3,900 checkpoint words, the same 578 masks cost 1,156 more at GF128, bringing the total to 5,056 before other witness data and pads. The 43-port test uses 5,031 words for the states and rate inputs alone. A smaller architecture needs a different hiding and commitment layout.
 * Using the transfer's actual 42 leaves and 486 siblings, even 216-byte leaves and 32-byte siblings need 24,624 bytes. A GF128 projection of 144 coefficients and the current style of quotient and weights raise that to 28,896 bytes. The 571 sends would raise it to 38,032 before other fields. For 56 leaves and 644 siblings at 48 bytes, the comparable GF256 figures are 50,880 and 69,152. A new tree can change these numbers. Slots, degree, domain, sibling distribution, query schedule and proof framing have to be quoted together.
 * A 32 × 384 batch projection represents at most 98,304 bytes of base words before reserving pads. It accommodates 2,457 packed GF320 elements or 1,536 [aligned slots](../../dsig-v2/crates/dsig-slab/src/binext_mul.rs). The suggested 67,000 products exceed 65,536 rows even with a single gate per row. Three GF320 cells per gate would occupy 8,040,000 bytes. Virtual oracles or another reduction could bridge this gap. The proposal needs to exhibit that reduction and price it.
-* Substituting the real sibling counts into the suggested two-tree certificate and using the [current hint rule](../../dreggference/scripts/row_quotient.py) gives 114,000 and 129,888 bytes. This leaves the challenge-dependent helper commitment, its authentication, additional claims and framing to specify. A Merkle root for a static wiring list provides sampled entries. The efficient decider in [Holography Accumulation](https://eprint.iacr.org/2026/538) uses homomorphic commitments to matrix polynomials. A replacement must explain how it verifies the matrix evaluation. An ordinary additive log derivative also loses even multiplicities in characteristic two, so the wiring argument needs a compatible permutation or lookup check.
+* Substituting the real sibling counts into the suggested two-tree certificate and using the current hint rule gives 114,000 and 129,888 bytes. This leaves the challenge-dependent helper commitment, its authentication, additional claims and framing to specify. A Merkle root for a static wiring list provides sampled entries. The efficient decider in [Holography Accumulation](https://eprint.iacr.org/2026/538) uses homomorphic commitments to matrix polynomials. A replacement must explain how it verifies the matrix evaluation. An ordinary additive log derivative also loses even multiplicities in characteristic two, so the wiring argument needs a compatible permutation or lookup check.
 
 ### Vault effects and recipient delivery
 
@@ -137,15 +137,6 @@ Make the repeated word constraints regular enough that the verifier can evaluate
 
 ## Reproduce the controls
 
-From the repository root with warm Lean artifacts, Foundry, Rust and Python. The final command accepts any matching browser export directories from the [joined run](joined-row.md). Omitting the arguments runs the fixture-independent checks.
-
-```sh
-export DSIG_THREADS=2 LEAN_NUM_THREADS=2
-python3 -B dreggference/scripts/row_binary.py
-python3 -B dreggference/scripts/row_binary.py --uniform
-python3 -B dreggference/scripts/row_uniform.py
-python3 -B dreggference/scripts/row_effects.py
-python3 -B dreggference/scripts/row_proposal.py /tmp/dww-row-{transfer,withdraw,standard}
-```
-
-All transaction tests launch fresh loopback Osaka Anvil nodes. The hash control invokes only the standalone Rust host module. No public network, asset transfer or rollout is required.
+The binary pages come from `lake exe emit-evm-probes --row-binary TAPE` in
+`dreggference/lean`. The table compilers and Osaka drivers are in git
+history (`git log -- dreggference/scripts/row_binary.py`). All transaction tests launched fresh loopback Osaka Anvil nodes. The hash control invokes only the standalone Rust host module. No public network, asset transfer or rollout is required.

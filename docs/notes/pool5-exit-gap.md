@@ -104,7 +104,7 @@ in two six-word gaps between Keccak states. Each level uses 26 of
 12 digest equalities the ordinary schedule occupies 674 slots.
 
 The compiler combines the Exit2 factorization
-with [S03 shifts](../../dreggference/scripts/row_word_opt.py). The best
+with S03 shifts. The best
 of 30 tested split pairs by product count was 5 and 6. It emits 6,400
 bytes, 1,589 instructions and 718 field products. The 26 public
 projections are derived quantities, including shifted amount and scope

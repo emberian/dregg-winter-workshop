@@ -115,16 +115,9 @@ fb78a4ceae60ba90 (3188, previously recorded) and 6f75c2e45718c3229 (3324).
 
 ## Reproduce and next question
 
-Use the browser fixtures from joined-row.md and a compatible warm
-row-lab dsig-binfield library. The Rust helper builds outside the shared
-target directory.
-
-    DSIG_THREADS=2 python3 -B dreggference/scripts/row_accumulate.py \
-      /tmp/dww-row-transfer /tmp/dww-row-withdraw \
-      --rlib target/debug/deps/libdsig_binfield-06e621f831cb3f37.rlib --negative
-
-The library filename depends on the machine and build. The pair driver
-reuses the emitted Lean arithmetic runtime and closes local Anvil on exit.
+The pair driver (in git history, `git log -- dreggference/scripts/row_accumulate.py`)
+reused the emitted Lean arithmetic runtime on the browser fixtures from
+joined-row.md.
 The wallet still deploys the ordinary single-proof verifier.
 
 A larger fixed-size batch requires pricing its terminal decision and all

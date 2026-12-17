@@ -116,7 +116,7 @@ decision had no EVM authority.
 
 ## What the vault accepts
 
-The [stage contract](../../dreggference/scripts/RowStages.sol.in) is deployed
+The stage contract is deployed
 before the browser proves. Its public program is compiled from the fixed
 JSP2 circuit, address tables and field equations. The vault fixes the
 verifier address and the program digest. The verifier builds the 509-byte
@@ -124,7 +124,7 @@ statement from the spend inputs and binds the proof root in the transcript.
 RowPrefix replays 264 Keccak pairs. The 5,748 fixed address words compress
 to 972 bytes of runs in the runtime.
 
-The [arithmetic compiler](../../dreggference/scripts/row_program.py) emits
+The arithmetic compiler emits
 20,918 operations including 7,960 extension products. It uses the same
 WordAnd plan as Solana. It evaluates public wiring, Keccak linear maps
 and round constants, pointer links, final claim batch, product openings
@@ -178,10 +178,9 @@ for the stronger control. From the repository root, run
 
 ```sh
 ROW_BROWSER_ENVELOPE=/tmp/browser-row.bin ROW_FIXTURES=/tmp/browser-row DSIG_THREADS=2 cargo test --offline --locked -j2 -p dreggference-wire --features row-lab --lib -- evm_joinsplit::tests::browser_row_replay --ignored --nocapture
-DSIG_THREADS=2 python3 -B dreggference/scripts/row_quotient.py --fixtures /tmp/browser-row --osaka /tmp/browser-row.bin
 ```
 
-Set `DREGG_ROW_TIER=Standard128` for both commands when using that control.
+Set `DREGG_ROW_TIER=Standard128` when using that control.
 Emit RowBind, RowPrefix, RowPrefixEveryday, RowStatement,
 RowStatementEveryday, RowScalar, RowPage, RowFunctional, RowSlots and RowWord with EmitMain
 before running Forge. The earlier sections below retain the prior isolated
@@ -215,7 +214,7 @@ Rust verifies the full statement, then exports the reconstructed columns. The EV
 
 The fixture inputs total 81,616 bytes, comprising 46,448 tree bytes, 18,240 projection bytes, 480 transcript bytes and 16,448 hint bytes. They overlap the native proof. Do not add the entire fixture to the native proof. Expanding the omitted five words in each of 56 leaves costs 2,240 bytes. The hint adds another 16,448. With the 87,008-byte proof that makes 105,696 bytes before any framing changes, assuming indices are reconstructed. This is a size calculation, not a submitted transaction.
 
-The [tree](../../dreggference/lean/Dreggference/Evm/Jsp2Keccak400.lean) and [fold](../../dreggference/lean/Dreggference/Evm/RowFold.lean) are Lean-emitted runtimes. Their compiler theorems relate DSL execution to Jaune bytecode execution. Field correctness still relies on differential tests. The [transcript replay](../../dreggference/scripts/RowTranscript.sol.in) uses inline carryless arithmetic and reuses the projection buffer for a query bitmap. It and the [quotient](../../dreggference/scripts/row_quotient.py) are test instruments. To close the verifier, derive the frame and root from the statement and proof, verify hidden circuit and claim reductions, and enforce the sumcheck scalar recurrence and final dot product against the folded functional. Then connect the result to vault state and price an actual transaction.
+The [tree](../../dreggference/lean/Dreggference/Evm/Jsp2Keccak400.lean) and [fold](../../dreggference/lean/Dreggference/Evm/RowFold.lean) are Lean-emitted runtimes. Their compiler theorems relate DSL execution to Jaune bytecode execution. Field correctness still relies on differential tests. The transcript replay uses inline carryless arithmetic and reuses the projection buffer for a query bitmap. It and the quotient are test instruments. To close the verifier, derive the frame and root from the statement and proof, verify hidden circuit and claim reductions, and enforce the sumcheck scalar recurrence and final dot product against the folded functional. Then connect the result to vault state and price an actual transaction.
 
 ## What transfers
 
@@ -236,10 +235,9 @@ From the repository root with the local Rust, Lean and Forge toolchains, run
     lake env lean --run Dreggference/Evm/EmitMain.lean --only "$name" || exit 1
   done)
 ROW_FIXTURES="$PWD/dreggference/evm/test/fixtures" DSIG_THREADS=2 cargo test --offline --locked -j2 -p dreggference-wire --features row-lab --lib -- evm_joinsplit::tests::quarter_row_lab --nocapture
-python3 -B dreggference/scripts/row_quotient.py
 ```
 
-The last accepted seed supplies the fixture. Omit ROW_FIXTURES to time native verification without writing files. The temporary Foundry project uses the repository's Cancun configuration and solc 0.8.30. The three tests check the joined path and changed round messages, nonce, position, leaf, fold weight, projection, quotient and interpolation weights.
+The last accepted seed supplies the fixture. Omit ROW_FIXTURES to time native verification without writing files. The joined Forge run (in git history, `git log -- dreggference/scripts/RowJoined.t.sol.in`) used the repository's Cancun configuration and solc 0.8.30. Its three tests checked the joined path and changed round messages, nonce, position, leaf, fold weight, projection, quotient and interpolation weights.
 
 ## Scalar consumer on the same Rust spend
 

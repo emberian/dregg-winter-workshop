@@ -84,9 +84,8 @@ degree-five product.
 
 ## Full 255-butterfly fold
 
-Run `python3 dreggference/scripts/tower_fold.py` from the repository root
-with Forge and solc 0.8.30 installed. The [generator](../../dreggference/scripts/tower_fold.py)
-copies the SWAR fixture harness into a temporary project and runs both
+The generator
+copied the SWAR fixture harness into a temporary project and ran both
 implementations. All six tests passed, including the Rust fixture and the
 dense and sparse coefficient checks against the Lean runtime.
 
