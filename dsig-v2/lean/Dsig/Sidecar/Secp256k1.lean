@@ -31,9 +31,10 @@ The layout of `Dsig.Sidecar.Weierstrass` with:
 | `1537 .. 1942` | field elements, table and accumulators |
 
 `pubBits` and `linkRange` are both slots `1 .. 1281`, `Q_x | Q_y | e | r | s | v`: proved on its
-own, the verifier pins them; in linked mode the MAC link ties all of them to the binary side,
-which hashes `Q` to the sender address, computes `e` from the transaction and reads `r`, `s`
-and `v` from its signature (`Linked`, `linked_ecrecover`).
+own, the verifier pins them; in linked mode the parity link (`Dsig.Sidecar.ParityLink`) ties all
+of them, at link positions `2^11 i + s`, to the binary side, which hashes `Q` to the sender
+address, computes `e` from the transaction and reads `r`, `s` and `v` from its signature
+(`linkBit`, `slotBit`, `linked_of_bits_eq`, `Linked`, `linked_ecrecover`).
 -/
 
 namespace Dsig.Sidecar.Secp256k1
@@ -162,13 +163,15 @@ theorem secp256k1Sidecar_batch_sound (n : Nat) (hn : 0 < n)
 
 /-! ## `n` copies linked to a binary-side proof
 
-In linked mode the MAC over `GF(2^128)` ties each copy's public bits to the words of a proof on the
-binary side (`dsig-sidecar/src/mac_link.rs`; for the EVM, the transaction's words in evmlift's
-signature circuit, `Dreggference.Evm.TxSigCircuit`). The string the MAC covers is `linkString`:
-copy after copy, each copy's 1,281 bits `Q_x | Q_y | e | r | s | v` (256 bits each, least
-significant first, then the parity), in 128-bit blocks (bit `j` of block `k` is bit `128 k + j` of
-the string, zero past its end). `Linked` is the equality those MACs bind, and `linked_ecrecover`
-reads the batch's statement on the binary side's integers. -/
+In linked mode a tensor MAC over `GF(2^128)` ties each copy's public bits to the words of a proof
+on the binary side (`Dsig.Sidecar.ParityLink`, `dsig-sidecar/src/parity_link.rs`; for the EVM,
+the transaction's words in evmlift's signature circuit, `Dreggference.Evm.TxSigCircuit`). Both
+sides lay their bits out at link positions `p = 2^11 i + s`, copy `i`'s slot `s` (the block stride,
+`circuit.lgStride 0 = 11`): slots `1 .. 1281` of copies `i < n` carry `Q_x | Q_y | e | r | s | v`
+(256 bits each, least significant first, then the parity), every other position is `0`. The binary
+side's bit is `linkBit`, the sidecar's `slotBit`. `ParityLink.BitRep.link_bits` gives `slotBit =
+linkBit` at every position (or a challenge in a set it counts), `linked_of_bits_eq` turns that into
+`Linked`, and `linked_ecrecover` reads the batch's statement on the binary side's integers. -/
 
 /-- The integers one copy links: the key, the digest, the signature and the parity. -/
 structure LinkVals where
@@ -184,35 +187,59 @@ structure LinkVals where
 def LinkVals.bit (x : LinkVals) (t : Nat) : Bool :=
   if t < 1280 then ([x.qx, x.qy, x.e, x.r, x.s].getD (t / 256) 0).testBit (t % 256) else x.v.testBit 0
 
-/-- **The MAC's string** for `n` copies: copy `i`'s bits at positions `1281 i .. 1281 i + 1280`. -/
-def linkString (vals : Nat → LinkVals) (n : Nat) : List Bool :=
-  (List.range n).flatMap fun i => (List.range 1281).map (vals i).bit
+/-- **The binary side's bit at link position `p = 2^11 i + s`**: bit `s - 1` of copy `i`'s linked
+integers when `i < n` and `1 ≤ s ≤ 1281`, else `0`. -/
+def linkBit (vals : Nat → LinkVals) (n p : Nat) : Nat :=
+  if p / 2 ^ 11 < n ∧ 1 ≤ p % 2 ^ 11 ∧ p % 2 ^ 11 ≤ 1281 then
+    ((vals (p / 2 ^ 11)).bit (p % 2 ^ 11 - 1)).toNat
+  else 0
 
-theorem linkString_length (vals : Nat → LinkVals) : ∀ n, (linkString vals n).length = 1281 * n
-  | 0 => rfl
-  | n + 1 => by
-    rw [linkString, @List.range_succ n, List.flatMap_append, List.length_append, ← linkString,
-      linkString_length vals n]
-    simp [Nat.mul_succ]
-
-theorem linkString_getD (vals : Nat → LinkVals) :
-    ∀ n i t, i < n → t < 1281 → (linkString vals n).getD (1281 * i + t) false = (vals i).bit t
-  | 0, _, _, hi, _ => absurd hi (Nat.not_lt_zero _)
-  | n + 1, i, t, hi, ht => by
-    rw [linkString, @List.range_succ n, List.flatMap_append, ← linkString]
-    rcases Nat.lt_or_ge i n with h | h
-    · rw [List.getD_eq_getElem?_getD, List.getElem?_append_left (by rw [linkString_length]; omega),
-        ← List.getD_eq_getElem?_getD, linkString_getD vals n i t h ht]
-    · have hi : i = n := by omega
-      subst hi
-      rw [List.getD_eq_getElem?_getD, List.getElem?_append_right (by rw [linkString_length]; omega),
-        linkString_length, show 1281 * i + t - 1281 * i = t by omega]
-      simp [ht]
+/-- **The sidecar's bit at link position `p = 2^11 i + s`**: copy `i`'s slot `s` when `i < n` and
+`1 ≤ s ≤ 1281`, else `0`. -/
+def slotBit (n : Nat) (input : Nat → K) (p : Nat) : Nat :=
+  if p / 2 ^ 11 < n ∧ 1 ≤ p % 2 ^ 11 ∧ p % 2 ^ 11 ≤ 1281 then
+    (sblock circuit circuit.lgStride (p / 2 ^ 11) input (p % 2 ^ 11)).val
+  else 0
 
 /-- **The equality the MAC binds**, copy by copy: slot `1 + t` of copy `i`'s block holds bit `t` of
-copy `i`'s linked string (`linkString_getD`: bit `1281 i + t` of `linkString vals n`). -/
+copy `i`'s linked integers. -/
 def Linked (n : Nat) (input : Nat → K) (vals : Nat → LinkVals) : Prop :=
   ∀ i, i < n → ∀ t, t < 1281 → (sblock circuit circuit.lgStride i input (1 + t)).val = ((vals i).bit t).toNat
+
+/-- **Equal bits at every link position give `Linked`**: position `2^11 i + 1 + t` is slot `1 + t`
+of copy `i` on the sidecar and bit `t` of copy `i`'s integers on the binary side. -/
+theorem linked_of_bits_eq {n : Nat} {input : Nat → K} {vals : Nat → LinkVals}
+    (h : ∀ p, p < 2 ^ 11 * n → slotBit n input p = linkBit vals n p) : Linked n input vals := by
+  intro i hi t ht
+  have hlt : 2 ^ 11 * i + (1 + t) < 2 ^ 11 * n := by
+    have : 2 ^ 11 * (i + 1) ≤ 2 ^ 11 * n := Nat.mul_le_mul_left _ hi
+    rw [Nat.mul_succ] at this
+    omega
+  have e := h _ hlt
+  have hd : (2 ^ 11 * i + (1 + t)) / 2 ^ 11 = i := by omega
+  have hm : (2 ^ 11 * i + (1 + t)) % 2 ^ 11 = 1 + t := by omega
+  have hc : i < n ∧ 1 ≤ 1 + t ∧ 1 + t ≤ 1281 := ⟨hi, by omega, by omega⟩
+  simp only [slotBit, linkBit, hd, hm, hc, and_self, ↓reduceIte, show 1 + t - 1 = t by omega] at e
+  exact e
+
+/-- **The sidecar's link bits are bits** when the batch holds with every copy's slot `0` one
+(`ParityLink.BitRep.link_bits` asks this of the prime side). -/
+theorem slotBit_le_one {n : Nat} (hn : 0 < n) {input : Nat → K}
+    (h : (stack n circuit circuit.lgStride).Holds input)
+    (hones : ∀ i, i < n → input (stackIdx (circuit.lgStride 0) i 0) = 1) (p : Nat) :
+    slotBit n input p ≤ 1 := by
+  unfold slotBit
+  split
+  · rename_i hc
+    have hb := pubBits_bits (Weierstrass.batch_sound inst n hn h hones _ hc.1)
+    apply hb
+    have hp : circuit.pubBits = (List.range 1281).map (· + 1) := by
+      show (Weierstrass.circuit inst).pubBits = _
+      unfold Weierstrass.circuit
+      exact compile_pubBits ..
+    rw [hp, List.mem_map]
+    exact ⟨p % 2 ^ 11 - 1, List.mem_range.2 (by omega), by omega⟩
+  · exact Nat.zero_le _
 
 /-- Slots holding the bits of an integer below `2^256` hold its value. -/
 theorem bitsVal_of_bits {input : Nat → K} {base x : Nat} (hx : x < 2 ^ 256)
@@ -239,10 +266,11 @@ every copy's slot `0` one, the copies are `Linked` to `vals`, and each copy's in
 `ecdsaVerify (Q_x, Q_y) e r s`.
 
 Who discharges the hypotheses: `hG` is `DsigReal.Secp256k1Group.groupLaw` (`dsig-v2/lean-real`);
-`h` and `hones` the sidecar proof's verification (`secp256k1Sidecar_batch_sound`); `hL` the MAC
-link: the sidecar's MACs of its committed bits and the binary proof's MACs of `linkString vals n`
-are equal, which for two different strings happens for at most a `2^-128` fraction of the
-challenges per repetition (`PanZk.Passkey.MacLink.mac_reps_sound`); `hv` the binary side's words
+`h` and `hones` the sidecar proof's verification (`secp256k1Sidecar_batch_sound`); `hL` the
+parity link: `ParityLink.BitRep.link_bits` with the sidecar's bits `slotBit n input` (bits by
+`slotBit_le_one`) and the binary side's `linkBit vals n` gives equal bits at every position below
+`2^11 n` unless the challenge lies in a set of at most `((k+1) 2^(128 k))^R` of the `2^(128 (k+1) R)`
+challenges, and `linked_of_bits_eq` turns equal bits into `hL`; `hv` the binary side's words
 (each 256-bit word is below `2^256`; the parity word is checked to be a bit there). -/
 theorem linked_ecrecover (hG : GroupLaw) (n : Nat) (hn : 0 < n)
     (h : (stack n circuit circuit.lgStride).Holds input)
