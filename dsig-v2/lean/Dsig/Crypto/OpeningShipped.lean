@@ -1,4 +1,5 @@
 import Dsig.Crypto.CosetPads
+import Dsig.Crypto.RowRank
 
 /-!
 # `Dsig.Crypto.OpeningShipped`
@@ -32,7 +33,8 @@ commits the table, from the two ranks the prover checks before it returns an ope
   `Reaches` at `N0` and `KernelReachesEarlyKer`. `code_maskedKer`: the same for the code's opened
   fibers `codeFib`. `gf64_shipped_maskedKer`: over `GF(2^64)` on the coset `X^D + span(X^i)` with
   the step-`f0` domain the code reaches (`codeBasis`, in the code's scale), `N0 = 1`;
-  `gf64_shipped_points`: its opened points are `Subspaces::point(f0, idx)`. `leastBound 16 = 1`,
+  `gf64_shipped_points`: its opened points are `Subspaces::point(f0, idx)`. Its first rank
+  hypothesis is the pivot count the prover computes (`RowRank`). `leastBound 16 = 1`,
   `padBits`, and the shapes of `UniformPlan::for_slab_128` (`planShapeOk`) are `#guard`s.
 
 ## Tooth
@@ -41,10 +43,10 @@ commits the table, from the two ranks the prover checks before it returns an ope
 
 ## What stays a hypothesis
 
-* The two ranks: `Reaches (pencil c0) (pencil c1) 1` is the rank of `pencil_flat(weights, n0)`
-  that `UniformPlan::family` checks, and `KernelReachesEarlyKer` the rank
-  `UniformPlan::general_position` checks; the statement that full row rank gives `Reaches` is not
-  formalized here.
+* The second rank: `KernelReachesEarlyKer` is the rank `UniformPlan::general_position` checks.
+  The first is not a hypothesis: `gf64_shipped_maskedKer` takes the pivot count of
+  `FlatMatrix::eliminate` on `pencil_flat(weights, 1)` (`RowRank.eliminate`, `RowRank.pencilMat`)
+  and `RowRank.reaches_of_rank` gives `Reaches (pencil c0) (pencil c1) 1` from it.
 * The weights `c_u0, c_u1` are parameters: that they are the stage's weights of the unit rows
   (`first_stage` on a unit row, `FiberPads.affine_fold_weights`) is not restated.
 * `stage` is observed as the function `w ↦ S(w)`; the code sends its coefficients, which that
@@ -870,18 +872,22 @@ def planShapeOk (bitVars logInvRate f0 padBits J : Nat) : Bool :=
 by `UniformPlan::commit` on the coset `X^D + span(X^0, .., X^(D-1))` (`D < 64`); `q ≤ 2^s` opened
 stage-0 fibers; the stage polynomial in the coordinate `w` of the code's step-`f0` domain
 (`twiddleBasis (codeBasis X^i f0)`, whose points are `Subspaces::point(f0, idx)`,
-`codePoint_eq`). Hypotheses: `hreach` is the first rank `UniformPlan::family` checks (the pencil
-of the uniform rows' weights at `n0 = 1`), `hearly` the second rank `UniformPlan::general_position`
-checks; the prover checks both before it returns an opening, from coins and public values only.
-`hW`, `hWu`: the word claim is linear and reads no uniform word (`UniformPlan::open`). The rest is
-the plan's shape (`planShapeOk`, `check_shape`). -/
-theorem gf64_shipped_maskedKer {R KL KW : Type} (D f0 s n q J : Nat) (hD : D < 64)
-    (hfsn : f0 + s + n ≤ D) (hq : q ≤ 2 ^ s) (hn : 1 ≤ n) (hJ : J ≤ 2 ^ f0) (idx : Nat → Nat)
-    (hidx : ∀ i, i < q → idx i < 2 ^ (D - f0))
-    (hdist : ∀ i j, i < q → j < q → i ≠ j → idx i ≠ idx j) (c0 c1 : Nat → R → GF2_64)
+`codePoint_eq`). The weights `c0 u`, `c1 u` of row `u` are in `GF(2^64)^5` (`Fin 5` the limbs).
+Hypotheses, each a check the prover makes before it returns an opening, from coins and public
+values only: `hrank`, that `FlatMatrix::eliminate` finds a pivot in each of the `10` rows of the
+uniform rows' pencil `pencil_flat(weights, 1)` (`UniformPlan::family`; `RowRank.reaches_of_rank`
+turns it into `Reaches` at `n0 = 1`); `hearly`, the second rank `UniformPlan::general_position`
+checks. `hW`, `hWu`: the word claim is linear and reads no uniform word (`UniformPlan::open`
+refuses one that does). The rest is the plan's shape (`planShapeOk`, `check_shape`). -/
+theorem gf64_shipped_maskedKer {KL KW : Type} (D f0 s n q J : Nat) (hD : D < 64)
+    (hfsn : f0 + s + n ≤ D) (hq : q ≤ 2 ^ s) (hn : 1 ≤ n) (hJ0 : 0 < J) (hJ : J ≤ 2 ^ f0)
+    (idx : Nat → Nat) (hidx : ∀ i, i < q → idx i < 2 ^ (D - f0))
+    (hdist : ∀ i j, i < q → j < q → i ≠ j → idx i ≠ idx j) (c0 c1 : Nat → Fin 5 → GF2_64)
     (LR : (Nat × Nat → GF2_64) → KL → GF2_64) (W : (Nat × Nat → GF2_64) → KW → GF2_64)
     (hW : Additive W) (hWu : VanishesOn (uniform (blockPad s) (uniRow (2 ^ f0) J)) W)
-    (hreach : Reaches (pencil (2 ^ f0) J c0) (pencil (2 ^ f0) J c1) 1)
+    (hrank : (RowRank.eliminate (5 * (1 + 1)) (J * 1)
+      (RowRank.pencilMat J 1 (fun v => c0 (2 ^ f0 - J + v)) (fun v => c1 (2 ^ f0 - J + v)))).2.length
+        = 5 * (1 + 1))
     (hearly : KernelReachesEarlyKer (uniRow (2 ^ f0) J)
       (blockFib (U := Nat) (twiddleBasis (codeBasis gf64StdBasis f0))
         (normKappa (twiddleBasis (codeBasis gf64StdBasis f0))) (s + n) q
@@ -891,6 +897,8 @@ theorem gf64_shipped_maskedKer {R KL KW : Type} (D f0 s n q J : Nat) (hD : D < 6
     MaskedKer (uniform (blockPad s) (uniRow (2 ^ f0) J)) (codeFib gf64StdBasis f0 (s + n) q D idx)
       (stage (twiddleBasis (codeBasis gf64StdBasis f0))
         (normKappa (twiddleBasis (codeBasis gf64StdBasis f0))) (s + n) (2 ^ f0) c0 c1) LR W := by
+  have hreach : Reaches (pencil (2 ^ f0) J c0) (pencil (2 ^ f0) J c1) 1 :=
+    RowRank.reaches_of_rank gf2_64_two_eq_zero J 1 hJ0 _ _ hrank
   have hind := gf64_independent hD
   obtain ⟨c, hc, hcb⟩ := codeBasis_eq_foldedBasis gf2_64_two_eq_zero hind f0 (by omega)
   have hb0 : foldedBasis gf64StdBasis f0 c 0 ≠ 0 :=
