@@ -771,7 +771,7 @@ fn prove_index(
                     fallback_from = Some(i);
                     break;
                 }
-                Err(e) => panic!("Vulkan PointerLinkCo index sumcheck round failed inside with_vulkan_device scope: {e}"),
+                Err(e) => panic!("Vulkan PointerLinkCo index sumcheck round failed inside try_with_gpu scope: {e}"),
             };
             let r = send(&[h0, at_node2_claim(claim, h0, c2)]);
             claim = h0 ^ (r * ((claim ^ c2) ^ (r * c2)));
@@ -783,7 +783,7 @@ fn prove_index(
                     fallback_from = Some(i + 1);
                     break;
                 }
-                panic!("Vulkan PointerLinkCo index sumcheck bind failed inside with_vulkan_device scope: {e}");
+                panic!("Vulkan PointerLinkCo index sumcheck bind failed inside try_with_gpu scope: {e}");
             }
         }
         crate::gpu::record_dense_session_stats(session.stats());
@@ -1137,7 +1137,7 @@ fn prove_row_sumcheck_gruen(
                     }
                 }
                 Err(e) => panic!(
-                    "Vulkan PointerLinkCo row sumcheck bind failed inside with_vulkan_device scope: {e}"
+                    "Vulkan PointerLinkCo row sumcheck bind failed inside try_with_gpu scope: {e}"
                 ),
             }
             continue;
@@ -1723,7 +1723,7 @@ impl PointerLinkCo {
                         break;
                     }
                     Err(e) => panic!(
-                        "Vulkan PointerLinkCo claim-batch round failed inside with_vulkan_device scope: {e}"
+                        "Vulkan PointerLinkCo claim-batch round failed inside try_with_gpu scope: {e}"
                     ),
                 };
                 let sent = tx.send(LABEL_BATCH, &[h0, at_node2_claim(claim, h0, c2)]);
@@ -1739,7 +1739,7 @@ impl PointerLinkCo {
                         break;
                     }
                     panic!(
-                        "Vulkan PointerLinkCo claim-batch bind failed inside with_vulkan_device scope: {e}"
+                        "Vulkan PointerLinkCo claim-batch bind failed inside try_with_gpu scope: {e}"
                     );
                 }
             }

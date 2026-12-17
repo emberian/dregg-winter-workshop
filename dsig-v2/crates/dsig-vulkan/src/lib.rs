@@ -41,6 +41,7 @@ pub mod pointer_link;
 pub mod pow;
 pub mod radix8;
 pub mod ring;
+pub mod service;
 pub mod sumcheck;
 pub mod whir;
 
@@ -192,11 +193,37 @@ pub(crate) fn spirv_words(bytes: &[u8]) -> Vec<u32> {
     words
 }
 
+/// Host<->device traffic of a [`Device`] since it opened: every upload, download and gathered
+/// download of its jobs, and how many jobs (one submission each) carried them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TransferStats {
+    pub jobs: u64,
+    pub uploads: u64,
+    pub upload_bytes: u64,
+    pub downloads: u64,
+    pub download_bytes: u64,
+}
+
+impl TransferStats {
+    /// The traffic between `earlier` and `self`.
+    pub fn since(&self, earlier: &Self) -> Self {
+        Self {
+            jobs: self.jobs - earlier.jobs,
+            uploads: self.uploads - earlier.uploads,
+            upload_bytes: self.upload_bytes - earlier.upload_bytes,
+            downloads: self.downloads - earlier.downloads,
+            download_bytes: self.download_bytes - earlier.download_bytes,
+        }
+    }
+}
+
 /// An open GPU with every kernel pipeline built and a persistent VRAM buffer pool.
-/// Single-threaded: jobs are synchronous.
+/// Single-threaded: jobs are synchronous. [`service::GpuService`] owns one on its own thread and
+/// serves provers on other threads.
 pub struct Device {
     eng: Rc<Engine>,
     last_kernel_ns: Cell<Option<f64>>,
+    transfers: Cell<TransferStats>,
     ntt_tables_buf: OnceCell<Buffer>,
     scratch_words: RefCell<Vec<u64>>,
 }
@@ -262,6 +289,7 @@ impl Device {
         Ok(Self {
             eng: Rc::new(eng),
             last_kernel_ns: Cell::new(None),
+            transfers: Cell::new(TransferStats::default()),
             ntt_tables_buf: OnceCell::new(),
             scratch_words: RefCell::new(Vec::new()),
         })
@@ -280,6 +308,11 @@ impl Device {
     /// queue supports timestamps.
     pub fn last_kernel_ms(&self) -> Option<f64> {
         self.last_kernel_ns.get().map(|ns| ns / 1e6)
+    }
+
+    /// Host<->device traffic of every job run on this device so far.
+    pub fn transfer_stats(&self) -> TransferStats {
+        self.transfers.get()
     }
 
     pub(crate) fn buffer(&self, bytes: u64) -> Result<Buffer, Error> {
@@ -301,6 +334,26 @@ impl Device {
 
     /// Run `steps` as one submission and pass borrowed `HOST_CACHED` staging slices directly to `f`.
     pub(crate) fn run_with<R>(&self, steps: &[Step<'_>], f: impl FnOnce(&[&[u8]]) -> R) -> Result<R, Error> {
+        let mut traffic = self.transfers.get();
+        traffic.jobs += 1;
+        for s in steps {
+            match s {
+                Step::Upload(_, data) | Step::UploadAt(_, _, data) => {
+                    traffic.uploads += 1;
+                    traffic.upload_bytes += data.len() as u64;
+                }
+                Step::Download(_, _, len) => {
+                    traffic.downloads += 1;
+                    traffic.download_bytes += len;
+                }
+                Step::DownloadGather(_, offsets, elem_len) => {
+                    traffic.downloads += 1;
+                    traffic.download_bytes += offsets.len() as u64 * elem_len;
+                }
+                _ => {}
+            }
+        }
+        self.transfers.set(traffic);
         let ops: Vec<Op<'_>> = steps
             .iter()
             .map(|s| match s {

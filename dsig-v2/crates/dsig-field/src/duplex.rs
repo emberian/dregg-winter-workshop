@@ -169,6 +169,14 @@ pub fn without_duplex_tap<R>(f: impl FnOnce() -> R) -> R {
     scoped_tap(None, f).0
 }
 
+/// Put `tap` in this thread's recorder slot and return what was there. A transcript that
+/// continues on another thread (a GPU service running one prover's opening) carries the
+/// recorder with it: take it out here, install it there, and bring it back the same way.
+#[cfg(feature = "std")]
+pub fn swap_duplex_tap(tap: Option<DuplexTap>) -> Option<DuplexTap> {
+    ACTIVE_DUPLEX_TAP.with(|slot| slot.replace(tap))
+}
+
 /// Snapshot `(flushed_absorbed_words, squeeze_blocks, total_calls)` on the active thread-local [`DuplexTap`].
 #[cfg(feature = "std")]
 pub fn duplex_tap_cursor() -> (usize, usize, usize) {

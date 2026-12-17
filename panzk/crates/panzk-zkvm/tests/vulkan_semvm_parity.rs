@@ -7,31 +7,26 @@
 #![cfg(feature = "vulkan")]
 
 use std::collections::BTreeSet;
-use std::rc::Rc;
 use std::time::Instant;
 
 use dsig_binfield::{BinTarget, BinZkProfile};
-use dsig_slab::gpu::{Device, try_with_vulkan_device};
+use dsig_slab::gpu::{GpuService, try_with_gpu};
 use panzk_zkvm::zklean::{DEFAULT_WIT, ZkLeanTables};
 use panzk_zkvm::zolean::{ZoleanCert, ZoleanWitness, zklean_semvm_program};
 use panzk_zkvm::sem_vm::{SemBinPcsPolicy, SemHidingPolicy, SemProveOptions};
 
-fn gpu(test: &str) -> Option<Rc<Device>> {
-    match Device::open() {
-        Ok(d) => {
-            assert!(
-                d.info().has_subgroup_size_control_32,
-                "{test}: GPU lacks compute subgroup size 32 control"
-            );
-            eprintln!("{test}: running on {} (Vulkan {:?})", d.info().name, d.info().api_version);
-            Some(Rc::new(d))
+fn gpu(test: &str) -> Option<GpuService> {
+    match GpuService::start() {
+        Ok(service) => {
+            eprintln!("{test}: running on {} (Vulkan {:?})", service.info().name, service.info().api_version);
+            Some(service)
         }
         Err(e) => {
             assert!(
                 std::env::var_os("DSIG_VULKAN_REQUIRE_GPU").is_none(),
                 "{test}: GPU required but unavailable: {e}"
             );
-            eprintln!("{test}: skipped: no Vulkan device ({e})");
+            eprintln!("{test}: skipped: no Vulkan device with subgroup-32 compute ({e})");
             None
         }
     }
@@ -39,7 +34,8 @@ fn gpu(test: &str) -> Option<Rc<Device>> {
 
 #[test]
 fn sem_vm_zolean_zk_uniform_and_binpcs_gpu_matches_cpu_bit_for_bit() {
-    let Some(dev) = gpu("sem_vm_zolean_vulkan_parity") else { return };
+    let Some(service) = gpu("sem_vm_zolean_vulkan_parity") else { return };
+    let dev = service.client();
 
     let parsed = ZkLeanTables::parse(DEFAULT_WIT).expect("parse zklean_default.zlwit");
     let (env, wit) = ZoleanWitness::from_zlwit(&parsed, &BTreeSet::new()).expect("convert zlwit");
@@ -132,7 +128,7 @@ fn sem_vm_zolean_zk_uniform_and_binpcs_gpu_matches_cpu_bit_for_bit() {
         );
     }
 
-    // 3. End-to-end `.zolean` (`ZoleanCert::prove_zklean_zk_with_fixed_seed_for_testing`) inside `try_with_vulkan_device`:
+    // 3. End-to-end `.zolean` (`ZoleanCert::prove_zklean_zk_with_fixed_seed_for_testing`) inside `try_with_gpu`:
     let t_cpu_zl = Instant::now();
     let cpu_cert = ZoleanCert::prove_zklean_zk_with_fixed_seed_for_testing(
         &env,
@@ -144,7 +140,7 @@ fn sem_vm_zolean_zk_uniform_and_binpcs_gpu_matches_cpu_bit_for_bit() {
     let cpu_zl_ms = t_cpu_zl.elapsed().as_secs_f64() * 1e3;
 
     let t_gpu_zl = Instant::now();
-    let (gpu_cert_res, stats_zl) = try_with_vulkan_device(dev.clone(), || {
+    let (gpu_cert_res, stats_zl) = try_with_gpu(&dev, || {
         ZoleanCert::prove_zklean_zk_with_fixed_seed_for_testing(
             &env,
             &wit,
