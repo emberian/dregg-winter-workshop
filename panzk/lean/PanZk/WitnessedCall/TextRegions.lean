@@ -14,7 +14,7 @@ The string-body automaton (`TextScan.lean`) runs one byte per arena read: its `1
 transition table lies at cells `tb .. tb + 4096` (`TableOk`), and the next state is the first
 word of cell `tb + 256 s + b`. The table copy is certified in the proof by `str_table`, a chain of
 4096 lanes anchored at row `0`, lane `u` comparing cell `tb + u` with row `u` of the public table
-`strScanTable`.
+`textTable` (the scanner's step in the first word, a second automaton of the book in the second).
 
 Regions of `strCheckBook`:
 
@@ -58,6 +58,10 @@ def streamBytes (mem : Heap) (base : BitVec 64) (off len : Nat) : Bytes :=
   (List.range len).map fun t => streamByte mem base (off + t)
 
 theorem byteOf_lt (w : BitVec 64) (k : Nat) : byteOf w k < 256 := Nat.mod_lt _ (by decide)
+
+/-- Bytes `0 .. 32` as four little-endian words (a 32-byte commitment in a hash record). -/
+def leWords4 (b : Bytes) : List (BitVec 64) :=
+  (List.range 4).map fun k => BitVec.ofNat 64 (((b.drop (8 * k)).take 8).foldr (fun x acc => x + 256 * acc) 0)
 
 theorem streamBytes_byteRange (mem : Heap) (base : BitVec 64) (off len : Nat) :
     ByteRange (streamBytes mem base off len) := by
@@ -112,9 +116,35 @@ theorem cellBytes (mem : Heap) (p : BitVec 64) (j : Nat) (hj : j < 16) :
 
 /-! ## 2. The transition table in the arena -/
 
-/-- Cells `tb .. tb + 4096` hold the string-body automaton's transitions in their first words. -/
-def TableOk (mem : Heap) (tb : BitVec 64) : Prop :=
-  ∀ v < 4096, (mem (tb + BitVec.ofNat 64 v)).1 = BitVec.ofNat 64 (strScanStep (v / 256) (v % 256))
+/-- Cells `tb .. tb + 4096` hold the transitions of a sixteen-state byte automaton `step` in their
+first words: cell `tb + 256 s + b` holds `step s b`. -/
+def TableFor (step : Nat → Nat → Nat) (mem : Heap) (tb : BitVec 64) : Prop :=
+  ∀ v < 4096, (mem (tb + BitVec.ofNat 64 v)).1 = BitVec.ofNat 64 (step (v / 256) (v % 256))
+
+/-- The string-body automaton's table. -/
+abbrev TableOk (mem : Heap) (tb : BitVec 64) : Prop := TableFor strScanStep mem tb
+
+/-- A byte automaton over a run of bytes (`strScanRun` is `scanRun strScanStep`). -/
+def scanRun (step : Nat → Nat → Nat) (s : Nat) (b : Bytes) : Nat := b.foldl step s
+
+@[simp] theorem scanRun_nil (step : Nat → Nat → Nat) (s : Nat) : scanRun step s [] = s := rfl
+@[simp] theorem scanRun_cons (step : Nat → Nat → Nat) (s x : Nat) (b : Bytes) :
+    scanRun step s (x :: b) = scanRun step (step s x) b := rfl
+theorem scanRun_append (step : Nat → Nat → Nat) (s : Nat) (a b : Bytes) :
+    scanRun step s (a ++ b) = scanRun step (scanRun step s a) b := by
+  simp [scanRun, List.foldl_append]
+theorem strScanRun_eq (s : Nat) (b : Bytes) : strScanRun s b = scanRun strScanStep s b := rfl
+
+theorem scanRun_lt (step : Nat → Nat → Nat) (hstep : ∀ s b, step s b < 16) (s : Nat) (hs : s < 16)
+    (b : Bytes) : scanRun step s b < 16 := by
+  induction b generalizing s with
+  | nil => exact hs
+  | cons x b ih => exact ih _ (hstep _ _)
+
+theorem toNat_scanRun (step : Nat → Nat → Nat) (hstep : ∀ s b, step s b < 16) (s : Nat) (hs : s < 16)
+    (b : Bytes) : (BitVec.ofNat 64 (scanRun step s b)).toNat = scanRun step s b := by
+  have := scanRun_lt step hstep s hs b
+  rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
 
 /-! ## 3. One byte: extract it, read the transition -/
 
@@ -151,10 +181,10 @@ theorem stepAddr (s w : BitVec 64) (k : Nat) (hk : k < 8) (hs : s.toNat < 16) :
 theorem bwp_stepByteW {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop}
     {V : Nat → BitVec 64} {g : W .mask} {n : Nat} {es : ESt}
     {tb s w : W .u64} {k : Nat} (hk : k < 8) (htb : tb.id < n) (hs : s.id < n) (hw : w.id < n)
-    (hsl : (V s.id).toNat < 16) (htab : TableOk mem (V tb.id)) :
+    (hsl : (V s.id).toNat < 16) {step : Nat → Nat → Nat} (htab : TableFor step mem (V tb.id)) :
     SemBWP mem sponge CallOk V g true n es (stepByteW tb s w k) (fun out n' _ =>
       n < n' ∧ out.id < n' ∧
-      V out.id = BitVec.ofNat 64 (strScanStep (V s.id).toNat (byteOf (V w.id) k))) := by
+      V out.id = BitVec.ofNat 64 (step (V s.id).toNat (byteOf (V w.id) k))) := by
   unfold stepByteW
   refine (SemBWP.of_semWP (wp_shrW hw)).step ?_
   intro x n1 _ _ ⟨hn1, hx, _, hxv⟩
@@ -192,18 +222,22 @@ private theorem agreeAt {V : Nat → BitVec 64} {es es' : ESt} {i : Nat}
     (hext : es.Extends es') (hAg : Agree V es') (hi : i < es.vals.length) : es.v i = V i :=
   ((Agree.of_extends hext hAg) i hi).symm
 
-/-- A one-word read of a public table, in an enabled lane: some row `j` of the table is named by
-the key, and the value is that row's word. -/
-theorem bwp_treadW1 {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop}
+theorem getD_range_map (n m k : Nat) (hk : k < m) :
+    ((List.range m).map fun i => (⟨n + i⟩ : W .u64)).getD k ⟨0⟩ = ⟨n + k⟩ := by
+  simp [List.getD_eq_getElem?_getD, hk]
+
+/-- An `m`-word read of a public table, in an enabled lane: some row `j` is named by the key and
+the values are its words. -/
+theorem bwp_treadW {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop}
     {V : Nat → BitVec 64} {g : W .mask} {n : Nat} {es : ESt}
-    {key : W .u64} {tbl : List (List (BitVec 64))} {pos : StaticAt} (hkey : key.id < n) :
-    SemBWP mem sponge CallOk V g true n es (treadW key tbl pos 1) (fun out n' _ =>
-      n < n' ∧ (out.headD ⟨0⟩).id < n' ∧
+    {key : W .u64} {tbl : List (List (BitVec 64))} {pos : StaticAt} {m : Nat} (hkey : key.id < n) :
+    SemBWP mem sponge CallOk V g true n es (treadW key tbl pos m) (fun out n' _ =>
+      n ≤ n' ∧ (∀ k < m, (out.getD k ⟨0⟩).id < n') ∧
       ∃ j < tbl.length, V key.id = BitVec.ofNat 64 j ∧
-        V (out.headD ⟨0⟩).id = (tbl.getD j []).getD 0 0#64) := ⟨by
+        ∀ k < m, V (out.getD k ⟨0⟩).id = (tbl.getD j []).getD k 0#64) := ⟨by
   intro hlen hg hgVal hAg hSt hLog
   dsimp only [runSem, treadW] at hAg hSt hLog ⊢
-  let op : SOp := .tread g.id key.id tbl pos 1
+  let op : SOp := .tread g.id key.id tbl pos m
   have hnf : op.noField = true := rfl
   change Agree V (estep es op) at hAg
   change (estep es op).status = 0#64 at hSt
@@ -214,21 +248,30 @@ theorem bwp_treadW1 {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop}
   have hvk := agreeAt hext hAg (hlen ▸ hkey)
   have hruns : es.runs (es.v g.id) = true := by
     unfold ESt.runs; simp only [hSt₀, decide_true, Bool.true_and, hvg, hgVal]
-  have hes' : estep es op = (es.ask (.table (normTbl 1 tbl) (V key.id))).pushAll
-      ((List.range 1).map fun i => es.reply.getD i 0#64) := by
+  have hes' : estep es op = (es.ask (.table (normTbl m tbl) (V key.id))).pushAll
+      ((List.range m).map fun i => es.reply.getD i 0#64) := by
     simp only [op, estep, treadOp, hruns, ↓reduceIte, hvk]
-  have hmem : (Query.table (normTbl 1 tbl) (V key.id), es.reply) ∈ (estep es op).log := by
+  have hmem : (Query.table (normTbl m tbl) (V key.id), es.reply) ∈ (estep es op).log := by
     rw [hes']; simp [ESt.pushAll, ESt.ask]
   obtain ⟨j, hj, hkj, hrep⟩ := (hLog _ hmem).1
-  have hval : V n = es.reply.getD 0 0#64 := by
-    rw [hAg n (by rw [hes']; simp [ESt.pushAll, ESt.ask]; omega), hes']
-    simp [ESt.pushAll, ESt.ask, ESt.v, hlen]
-  refine ⟨show n < n + 1 by omega, show n < n + 1 by omega, j,
-    by simpa [normTbl_length] using hj, hkj, ?_⟩
-  change V n = _
-  rw [hval, hrep]
   have hj' : j < tbl.length := by simpa [normTbl_length] using hj
-  simp [normTbl, normRow, List.getD_eq_getElem?_getD, hj']⟩
+  have hval : ∀ k < m, V (n + k) = es.reply.getD k 0#64 := by
+    intro k hk
+    rw [hAg (n + k) (by rw [hes']; simp [ESt.pushAll, ESt.ask]; omega), hes']
+    simp only [ESt.pushAll, ESt.ask, ESt.v, List.getD_eq_getElem?_getD]
+    rw [List.getElem?_append_right (by omega)]
+    have hsub : n + k - es.vals.length = k := by omega
+    rw [hsub]
+    simp [hk]
+  show n ≤ n + m ∧ (∀ k < m, (((List.range m).map fun i => (⟨n + i⟩ : W .u64)).getD k ⟨0⟩).id < n + m) ∧
+    ∃ j < tbl.length, V key.id = BitVec.ofNat 64 j ∧
+      ∀ k < m, V (((List.range m).map fun i => (⟨n + i⟩ : W .u64)).getD k ⟨0⟩).id = (tbl.getD j []).getD k 0#64
+  refine ⟨by omega, fun k hk => by rw [getD_range_map n m k hk]; show n + k < n + m; omega, j, hj', hkj,
+    fun k hk => ?_⟩
+  rw [getD_range_map n m k hk]
+  show V (n + k) = _
+  rw [hval k hk, hrep]
+  simp [normTbl, normRow, List.getD_eq_getElem?_getD, hj', hk]⟩
 
 /-! ## 4. A cell's sixteen bytes -/
 
@@ -247,29 +290,30 @@ def laneBytes (w0 w1 : BitVec 64) (js : List Nat) : Bytes :=
   js.map fun j => byteOf (if j < 8 then w0 else w1) (j % 8)
 
 theorem bwp_scanBytesW {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop}
-    {V : Nat → BitVec 64} {g : W .mask} {tb w0 w1 : W .u64} (htab : TableOk mem (V tb.id)) :
+    {V : Nat → BitVec 64} {g : W .mask} {tb w0 w1 : W .u64} {step : Nat → Nat → Nat}
+    (hstep : ∀ s b, step s b < 16) (htab : TableFor step mem (V tb.id)) :
     ∀ (js : List Nat) (s : W .u64) (n : Nat) (es : ESt), tb.id < n → w0.id < n → w1.id < n →
       s.id < n → (V s.id).toNat < 16 →
       SemBWP mem sponge CallOk V g true n es (scanBytesW tb w0 w1 s js) (fun out n' _ =>
         n ≤ n' ∧ out.id < n' ∧
-        V out.id = BitVec.ofNat 64 (strScanRun (V s.id).toNat (laneBytes (V w0.id) (V w1.id) js)))
+        V out.id = BitVec.ofNat 64 (scanRun step (V s.id).toNat (laneBytes (V w0.id) (V w1.id) js)))
   | [], s, n, es, _, _, _, hs, hsl => by
     refine SemBWP.pure (fun _ _ _ => ⟨Nat.le_refl _, hs, ?_⟩)
-    simp [laneBytes, strScanRun]
+    simp [laneBytes, scanRun]
   | j :: js, s, n, es, htb, h0, h1, hs, hsl => by
     simp only [scanBytesW]
     have hcw : (cellWord w0 w1 j).id < n := by unfold cellWord; split <;> assumption
     refine (bwp_stepByteW (Nat.mod_lt _ (by decide)) htb hs hcw hsl htab).step ?_
     intro v n1 es1 _ ⟨hn1, hv, hvv⟩
     have hvl : (V v.id).toNat < 16 := by
-      rw [hvv, BitVec.toNat_ofNat]; exact Nat.lt_of_le_of_lt (Nat.mod_le _ _) (strScanStep_lt _ _)
-    refine (bwp_scanBytesW htab js v n1 es1 (by omega) (by omega) (by omega) hv hvl).weaken ?_
+      rw [hvv, BitVec.toNat_ofNat]; exact Nat.lt_of_le_of_lt (Nat.mod_le _ _) (hstep _ _)
+    refine (bwp_scanBytesW hstep htab js v n1 es1 (by omega) (by omega) (by omega) hv hvl).weaken ?_
     intro out n' es' _ ⟨hn', hout, hov⟩
     refine ⟨by omega, hout, ?_⟩
-    rw [hov, hvv, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (Nat.lt_trans (strScanStep_lt _ _) (by decide))]
+    rw [hov, hvv, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (Nat.lt_trans (hstep _ _) (by decide))]
     have hw : V (cellWord w0 w1 j).id = if j < 8 then V w0.id else V w1.id := by
       unfold cellWord; split <;> rfl
-    simp [laneBytes, strScanRun_cons, hw]
+    simp [laneBytes, scanRun_cons, hw]
 
 /-- The automaton over bytes `js` of a cell, each step kept only for `lo ≤ j < e`. -/
 def scanActW (tb lo e w0 w1 : W .u64) : W .u64 → List Nat → SemM (W .u64)
@@ -285,17 +329,18 @@ def scanActW (tb lo e w0 w1 : W .u64) : W .u64 → List Nat → SemM (W .u64)
     scanActW tb lo e w0 w1 s' js
 
 theorem bwp_scanActW {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop}
-    {V : Nat → BitVec 64} {g : W .mask} {tb lo e w0 w1 : W .u64} (htab : TableOk mem (V tb.id)) :
+    {V : Nat → BitVec 64} {g : W .mask} {tb lo e w0 w1 : W .u64} {step : Nat → Nat → Nat}
+    (hstep : ∀ s b, step s b < 16) (htab : TableFor step mem (V tb.id)) :
     ∀ (js : List Nat) (s : W .u64) (n : Nat) (es : ESt), (∀ j ∈ js, j < 16) →
       tb.id < n → lo.id < n → e.id < n → w0.id < n → w1.id < n →
       s.id < n → (V s.id).toNat < 16 →
       SemBWP mem sponge CallOk V g true n es (scanActW tb lo e w0 w1 s js) (fun out n' _ =>
         n ≤ n' ∧ out.id < n' ∧
-        V out.id = BitVec.ofNat 64 (strScanRun (V s.id).toNat (laneBytes (V w0.id) (V w1.id)
+        V out.id = BitVec.ofNat 64 (scanRun step (V s.id).toNat (laneBytes (V w0.id) (V w1.id)
           (js.filter fun j => decide ((V lo.id).toNat ≤ j ∧ j < (V e.id).toNat)))))
   | [], s, n, es, _, _, _, _, _, _, hs, hsl => by
     refine SemBWP.pure (fun _ _ _ => ⟨Nat.le_refl _, hs, ?_⟩)
-    simp [laneBytes, strScanRun]
+    simp [laneBytes, scanRun]
   | j :: js, s, n, es, hjs, htb, hlo, he, h0, h1, hs, hsl => by
     simp only [scanActW]
     have hj : j < 16 := hjs j (by simp)
@@ -321,10 +366,10 @@ theorem bwp_scanActW {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop}
         maskOf_getLsbD_zero, maskOf_getLsbD_zero]
       by_cases h1 : j < (V lo.id).toNat <;> by_cases h2 : j < (V e.id).toNat <;> simp [h1, h2] <;> omega
     have hvl : (V v.id).toNat < 16 := by
-      rw [hvv, BitVec.toNat_ofNat]; exact Nat.lt_of_le_of_lt (Nat.mod_le _ _) (strScanStep_lt _ _)
+      rw [hvv, BitVec.toNat_ofNat]; exact Nat.lt_of_le_of_lt (Nat.mod_le _ _) (hstep _ _)
     have hs'l : (V s'.id).toNat < 16 := by
       rw [hs'v]; split <;> assumption
-    refine (bwp_scanActW htab js s' n7 es7 (fun j' hj' => hjs j' (by simp [hj'])) (by omega)
+    refine (bwp_scanActW hstep htab js s' n7 es7 (fun j' hj' => hjs j' (by simp [hj'])) (by omega)
       (by omega) (by omega) (by omega) (by omega) hs' hs'l).weaken ?_
     intro out n' es' _ ⟨hn', hout, hov⟩
     refine ⟨by omega, hout, ?_⟩
@@ -334,8 +379,8 @@ theorem bwp_scanActW {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop}
     rw [hs'v, hactb]
     by_cases hact' : (V lo.id).toNat ≤ j ∧ j < (V e.id).toNat
     · rw [ite_eq_left_of_eq_true _ _ (eq_true (decide_eq_true hact')), List.filter_cons_of_pos (by simpa using hact')]
-      simp only [laneBytes, List.map_cons, strScanRun_cons]
-      rw [hvv, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (Nat.lt_trans (strScanStep_lt _ _) (by decide)), hw]
+      simp only [laneBytes, List.map_cons, scanRun_cons]
+      rw [hvv, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (Nat.lt_trans (hstep _ _) (by decide)), hw]
     · rw [ite_eq_right_of_eq_false _ _ (eq_false (by simpa using hact')), List.filter_cons_of_neg (by simpa using hact')]
 
 /-- The positions of a cell from `lo` to the end of the run, in order. -/
@@ -367,8 +412,19 @@ theorem laneBytes_stream (mem : Heap) (p : BitVec 64) (lo k : Nat) (hk : lo + k 
 
 /-! ## 5. The regions -/
 
-/-- `str_scan_part` (1): `(p, r)` and carried `[tb, s, lo]`. -/
-def scanPartProg : SemM (W .u64) := do
+/-- The region ids the scanner and its table take in a book. The book that holds them chooses
+them (`strIds` in `strCheckBook`); the regions call each other by these ids. -/
+structure TextIds where
+  part : Nat
+  full : Nat
+  table : Nat
+  deriving DecidableEq, Repr
+
+/-- The ids fit in a word. -/
+def TextIds.Small (ids : TextIds) : Prop := ids.part < 2 ^ 64 ∧ ids.full < 2 ^ 64 ∧ ids.table < 2 ^ 64
+
+/-- `str_scan_part` (`ids.part`): `(p, r)` and carried `[tb, s, lo]`. -/
+def scanPartProg (ids : TextIds) : SemM (W .u64) := do
   let p ← arg0W
   let r ← arg1W
   let tb ← carryInW 0
@@ -385,16 +441,16 @@ def scanPartProg : SemM (W .u64) := do
   let callFull ← andW more big
   let nbig ← notW big
   let callPart ← andW more nbig
-  let fullId ← constW 2#64
-  let partId ← constW 1#64
+  let fullId ← constW (BitVec.ofNat 64 ids.full)
+  let partId ← constW (BitVec.ofNat 64 ids.part)
   let z ← constW 0#64
   let x ← withGuard callFull (callW fullId p1 rest [tb, s16])
   let y ← withGuard callPart (callW partId p1 rest [tb, s16, z])
   let t ← muxW callPart y s16
   muxW callFull x t
 
-/-- `str_scan_full` (2): `(p, r)` with `r ≥ 16` and carried `[tb, s]`. -/
-def scanFullProg : SemM (W .u64) := do
+/-- `str_scan_full` (`ids.full`): `(p, r)` with `r ≥ 16` and carried `[tb, s]`. -/
+def scanFullProg (ids : TextIds) : SemM (W .u64) := do
   let p ← arg0W
   let r ← arg1W
   let tb ← carryInW 0
@@ -408,104 +464,111 @@ def scanFullProg : SemM (W .u64) := do
   let nz ← neZeroW rest
   let nbig ← notW big
   let small ← andW nz nbig
-  let fullId ← constW 2#64
-  let partId ← constW 1#64
+  let fullId ← constW (BitVec.ofNat 64 ids.full)
+  let partId ← constW (BitVec.ofNat 64 ids.part)
   let z ← constW 0#64
   let x ← withGuard big (callNextW fullId p1 rest [tb, s16])
   let y ← withGuard small (callW partId p1 rest [tb, s16, z])
   let t ← muxW small y s16
   muxW big x t
 
-/-- `str_table` (3): lane `u` with carried `[tb]` checks cell `tb + u` against row `u` of the
-public table and continues in the next lane while `u + 1 < 4096`. -/
-def tableProg : SemM (W .u64) := do
+/-- The public table of a sixteen-state byte automaton: row `v` is `[step (v / 256) (v % 256)]`. -/
+def stepTable (step : Nat → Nat → Nat) : List (List (BitVec 64)) :=
+  (List.range 4096).map fun v => [BitVec.ofNat 64 (step (v / 256) (v % 256))]
+
+theorem stepTable_length (step : Nat → Nat → Nat) : (stepTable step).length = 4096 := by
+  simp [stepTable]
+
+theorem stepTable_getD (step : Nat → Nat → Nat) (v : Nat) (hv : v < 4096) :
+    ((stepTable step).getD v []).getD 0 0#64 = BitVec.ofNat 64 (step (v / 256) (v % 256)) := by
+  simp [stepTable, List.getD_eq_getElem?_getD, hv]
+
+/-- `str_table` (region `id`): lane `u` with carried `[tb]` checks cell `tb + u` against row `u`
+of the public table of `step` and continues in the next lane while `u + 1 < 4096`. A book anchors
+its row `0` once (`callRow0W id`), from a region every run of its entry reaches. A book may hold
+several, one per automaton, each with its own id and `tb`. -/
+def tableProg (id : Nat) (step : Nat → Nat → Nat) : SemM (W .u64) := do
   let u ← arg0W
   let a1 ← arg1W
   let tb ← carryInW 0
-  let row ← treadW u strScanTable (.shift 0) 1
-  let e := row.headD ⟨0⟩
+  let row ← treadW u (stepTable step) (.shift 0) 1
   let a ← addW tb u
   let (x, _) ← consReadW a.toConsPtr
-  requireEqW x e
+  requireEqW x (row.getD 0 ⟨0⟩)
   let u1 ← addKW u 1#64
   let c ← constW 4096#64
   let more ← ltW u1 c
-  let selfId ← constW 3#64
+  let selfId ← constW (BitVec.ofNat 64 id)
   let _ ← withGuard more (callNextW selfId u1 a1 [tb])
   pure u
 
-/-- The stream the entry scans starts at this cell; the table is at cell `0`. -/
-def streamBase : BitVec 64 := 4096#64
-
-/-- `str_check` (0, entry): `(pos, len)`. -/
-def checkProg : SemM (W .u64) := do
-  let pos ← arg0W
-  let len ← arg1W
-  let z ← constW 0#64
-  let lim ← constW (BitVec.ofNat 64 (2 ^ 60))
-  requireLtW pos lim
-  requireLtW len lim
-  let _ ← callRow0W 3 z z [z]
-  let q ← shrW pos 4
-  let base ← constW streamBase
-  let p ← addW base q
-  let m15 ← constW 15#64
-  let lo ← andW pos m15
-  let partId ← constW 1#64
-  let s ← callW partId p len [z, z, lo]
-  requireEqW s z
-  pure s
-
-def checkSrc : SemSrc := SemM.region 0 "str_check" 1 checkProg
-def scanPartSrc : SemSrc := SemM.regionC 1 "str_scan_part" 1 3 scanPartProg
-def scanFullSrc : SemSrc := SemM.regionC 2 "str_scan_full" 1 2 scanFullProg
-def tableSrc : SemSrc := SemM.regionC 3 "str_table" 1 1 tableProg
-
-def strCheckBook : SemBook :=
-  { name := "witnessed_call_str_check", hashKind := .keccak256, rootMode := .retWord,
-    srcs := [checkSrc, scanPartSrc, scanFullSrc, tableSrc] }
+def scanPartSrc (ids : TextIds) : SemSrc := SemM.regionC ids.part "str_scan_part" 1 3 (scanPartProg ids)
+def scanFullSrc (ids : TextIds) : SemSrc := SemM.regionC ids.full "str_scan_full" 1 2 (scanFullProg ids)
+def tableSrc (id : Nat) (step : Nat → Nat → Nat) : SemSrc := SemM.regionC id "str_table" 1 1 (tableProg id step)
 
 /-! ## 6. Contracts -/
 
-/-- What each region of a text book establishes about its lanes: the scanner and table regions
-`1 .. 3` as here, the entry `0` and a further region `4` as the book says (`entry`, `extra`). The
-region proofs below hold for every book and every `entry`, `extra`. -/
-def textContracts (book : SemBook) (entry extra : RegionContract) : BookContracts book
-  | 0, mem, a0, a1, cs, ret => entry mem a0 a1 cs ret
-  | 1, mem, p, r, [tb, s, lo], ret =>
-    TableOk mem tb → s.toNat < 16 → lo.toNat < 16 → r.toNat < 2 ^ 62 →
-      ret = BitVec.ofNat 64 (strScanRun s.toNat (streamBytes mem p lo.toNat r.toNat))
-  | 2, mem, p, r, [tb, s], ret =>
-    TableOk mem tb → s.toNat < 16 → 16 ≤ r.toNat → r.toNat < 2 ^ 62 →
-      ret = BitVec.ofNat 64 (strScanRun s.toNat (streamBytes mem p 0 r.toNat))
-  | 3, mem, u, _, [tb], _ =>
-    u.toNat < 4096 → ∀ v, u.toNat ≤ v → v < 4096 →
-      (mem (tb + BitVec.ofNat 64 v)).1 = BitVec.ofNat 64 (strScanStep (v / 256) (v % 256))
-  | 4, mem, a0, a1, cs, ret => extra mem a0 a1 cs ret
-  | _, _, _, _, _, _ => True
-
-/-- `str_check`'s contract. -/
-def strCheckEntry : RegionContract
-  | mem, pos, len, [], ret =>
-    ret = 0#64 ∧ ∃ v, streamBytes mem streamBase pos.toNat len.toNat = esc v ∧ Utf8 v
+/-- `str_scan_part` on `(p, r)`, carried `[tb, s, lo]`: for every sixteen-state automaton whose
+table is at `tb`, the automaton from state `s` over the `r` bytes from byte `lo` of the stream at
+cell `p`. -/
+def partC : RegionContract
+  | mem, p, r, [tb, s, lo], ret => ∀ step : Nat → Nat → Nat, (∀ s b, step s b < 16) →
+    TableFor step mem tb → s.toNat < 16 → lo.toNat < 16 → r.toNat < 2 ^ 62 →
+      ret = BitVec.ofNat 64 (scanRun step s.toNat (streamBytes mem p lo.toNat r.toNat))
   | _, _, _, _, _ => True
 
-def strContracts : BookContracts strCheckBook := textContracts strCheckBook strCheckEntry (fun _ _ _ _ _ => True)
+/-- `str_scan_full` on `(p, r)` with `16 ≤ r`, carried `[tb, s]`. -/
+def fullC : RegionContract
+  | mem, p, r, [tb, s], ret => ∀ step : Nat → Nat → Nat, (∀ s b, step s b < 16) →
+    TableFor step mem tb → s.toNat < 16 → 16 ≤ r.toNat → r.toNat < 2 ^ 62 →
+      ret = BitVec.ofNat 64 (scanRun step s.toNat (streamBytes mem p 0 r.toNat))
+  | _, _, _, _, _ => True
 
-theorem strScanTable_length : strScanTable.length = 4096 := by simp [strScanTable]
+/-- `str_table` of `step`, lane `u`, carried `[tb]`: rows `u .. 4096` of the table are at `tb`. -/
+def tableC (step : Nat → Nat → Nat) : RegionContract
+  | mem, u, _, [tb], _ =>
+    u.toNat < 4096 → ∀ v, u.toNat ≤ v → v < 4096 →
+      (mem (tb + BitVec.ofNat 64 v)).1 = BitVec.ofNat 64 (step (v / 256) (v % 256))
+  | _, _, _, _, _ => True
 
-theorem strScanTable_getD (j : Nat) (hj : j < 4096) :
-    (strScanTable.getD j []).getD 0 0#64 = BitVec.ofNat 64 (strScanStep (j / 256) (j % 256)) := by
-  simp [strScanTable, List.getD_eq_getElem?_getD, hj]
+/-- Row `0` of a table region on `[tb]` certifies the whole table. -/
+theorem table_of_row0 (mem : Heap) (step : Nat → Nat → Nat) (a1 tb ret : BitVec 64)
+    (h : tableC step mem 0#64 a1 [tb] ret) : TableFor step mem tb :=
+  fun v hv => h (by decide) v (Nat.zero_le _) hv
 
-theorem table_satisfies (book : SemBook) (entry extra : RegionContract) (sponge : SpongeRel) :
-    RegionSatisfiesContract book sponge (textContracts book entry extra) tableSrc := by
+/-- A book's contract table gives the text regions these contracts at their ids. Every region
+proof below holds for every book and every table that agrees. -/
+def TextIds.Agrees (ids : TextIds) (C : Nat → RegionContract) : Prop :=
+  C ids.part = partC ∧ C ids.full = fullC ∧ C ids.table = tableC strScanStep
+
+/-- The text regions' contracts at `ids`, `other` elsewhere. -/
+def textContracts (ids : TextIds) (other : Nat → RegionContract) : Nat → RegionContract := fun k =>
+  if k = ids.part then partC else if k = ids.full then fullC else if k = ids.table then tableC strScanStep
+  else other k
+
+theorem textContracts_agrees (ids : TextIds) (other : Nat → RegionContract)
+    (h1 : ids.part ≠ ids.full) (h2 : ids.part ≠ ids.table) (h3 : ids.full ≠ ids.table) :
+    ids.Agrees (textContracts ids other) := by
+  refine ⟨?_, ?_, ?_⟩ <;> funext <;> simp [textContracts, Ne.symm h1, Ne.symm h2, Ne.symm h3]
+
+theorem textContracts_other (ids : TextIds) (other : Nat → RegionContract) (k : Nat)
+    (h1 : k ≠ ids.part) (h2 : k ≠ ids.full) (h3 : k ≠ ids.table) :
+    textContracts ids other k = other k := by
+  simp [textContracts, h1, h2, h3]
+
+theorem toNat_id (k : Nat) (hk : k < 2 ^ 64) : (BitVec.ofNat 64 k).toNat = k := by
+  rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hk]
+
+theorem table_satisfies (book : SemBook) (id : Nat) (hid : id < 2 ^ 64) (step : Nat → Nat → Nat)
+    (C : BookContracts book) (hC : C id = tableC step) (sponge : SpongeRel) :
+    RegionSatisfiesContract book sponge C (tableSrc id step) := by
   apply regionSatisfiesContract_of_bwp
   intro mem a0 a1 cs hcs V es₁ h0 h1 hvc
   obtain ⟨tb, rfl⟩ : ∃ tb, cs = [tb] := by
     match cs, hcs with
     | [tb], _ => exact ⟨tb, rfl⟩
   have htbV : V 2 = tb := hvc 0 (by decide)
+  rw [hC]
   unfold tableProg
   refine (SemBWP.of_semWP (wp_arg0W _ (by omega))).step ?_
   intro u n1 es1 _ ⟨rfl, rfl, hu, _, huv⟩
@@ -513,14 +576,13 @@ theorem table_satisfies (book : SemBook) (entry extra : RegionContract) (sponge 
   intro a1w n2 es2 _ ⟨rfl, rfl, ha1, _, _⟩
   refine (SemBWP.of_semWP (wp_carryInW 0 _ (by omega))).step ?_
   intro tbw n3 es3 _ ⟨rfl, rfl, htbw, _, htbwv⟩
-  refine (bwp_treadW1 (by omega)).step ?_
+  refine (bwp_treadW (m := 1) (by omega)).step ?_
   intro row n4 es4 _ ⟨hn4, he, j, hj, hkj, hev⟩
-  dsimp only
   refine (SemBWP.of_semWP (wp_addW (by omega) (by omega))).step ?_
   intro a n5 es5 _ ⟨hn5, ha, _, hav⟩
   refine (bwp_consReadW (p := a.toConsPtr) (by exact ha)).step ?_
   intro x n6 es6 _ ⟨hn6, hx1, _, hxT, _⟩
-  refine (SemBWP.of_semWP (wp_requireEqW (by omega) (by omega))).step ?_
+  refine (SemBWP.of_semWP (wp_requireEqW (by omega) (by have := he 0 (by decide); omega))).step ?_
   intro _ n7 es7 _ ⟨hn7, _, hreq⟩
   refine (SemBWP.of_semWP (wp_addKW (by omega))).step ?_
   intro u1 n8 es8 _ ⟨hn8, hu1, _, hu1v⟩
@@ -536,28 +598,37 @@ theorem table_satisfies (book : SemBook) (entry extra : RegionContract) (sponge 
   intro ret n12 es12 _ ⟨hn12, _, hcT, _⟩
   refine SemBWP.pure (fun _ _ _ => ?_)
   -- the contract
+  show tableC step mem a0 a1 [tb] _
   intro hu4096 v hle hv
   have hxv : V x.1.id = (mem (V a.id)).1 := (hxT rfl).1
-  have hxe : V x.1.id = V (row.headD ⟨0⟩).id := hreq rfl
-  have huN : (V u.id).toNat = j := by rw [hkj, BitVec.toNat_ofNat]; simp [strScanTable_length] at hj; omega
+  have hxe : V x.1.id = V (row.getD 0 ⟨0⟩).id := hreq rfl
+  rw [stepTable_length] at hj
+  have huN : (V u.id).toNat = j := by rw [hkj, BitVec.toNat_ofNat]; omega
   have ha0 : V u.id = a0 := by rw [huv]; exact h0
   rw [ha0] at huN
   by_cases hveq : v = a0.toNat
   · subst hveq
     have hcell : tb + BitVec.ofNat 64 a0.toNat = V a.id := by
       rw [hav, htbwv, Nat.add_zero, htbV, ha0, BitVec.ofNat_toNat, BitVec.setWidth_eq]
-    rw [hcell, ← hxv, hxe, hev, huN]
-    exact strScanTable_getD j (by simp [strScanTable_length] at hj; omega)
+    rw [hcell, ← hxv, hxe, hev 0 (by decide), huN]
+    exact stepTable_getD step j hj
   · have hlt : a0.toNat + 1 < 4096 := by omega
     have hu1N : (V u1.id).toNat = a0.toNat + 1 := by
       rw [hu1v, ha0, BitVec.toNat_add, show (1#64).toNat = 1 from rfl, Nat.mod_eq_of_lt (by omega)]
     have hmoreT : (V more.id).getLsbD 0 = true := by
       rw [hmorev, hcv, maskOf_getLsbD_zero, hu1N]; simp; omega
     have hc := hcT (by rw [hmoreT]; rfl) rfl
-    simp only [hsidv, show (3#64 : BitVec 64).toNat = 3 from rfl, textContracts, List.map_cons,
-      List.map_nil] at hc
+    simp only [hsidv, toNat_id _ hid, hC, tableC, List.map_cons, List.map_nil] at hc
     have := hc (by rw [hu1N]; omega) v (by rw [hu1N]; omega) hv
     rwa [htbwv, Nat.add_zero, htbV] at this
+
+/-- A run satisfies every postcondition of a family when it satisfies each. -/
+theorem SemBWP.all {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop}
+    {V : Nat → BitVec 64} {g : W .mask} {gVal : Bool} {n : Nat} {es : ESt}
+    {α : Type} {m : SemM α} {ι : Sort _} {P : ι → α → Nat → ESt → Prop}
+    (h : ∀ i, SemBWP mem sponge CallOk V g gVal n es m (P i)) :
+    SemBWP mem sponge CallOk V g gVal n es m (fun a n' es' => ∀ i, P i a n' es') :=
+  ⟨fun h1 h2 h3 h4 h5 h6 i => (h i).hold h1 h2 h3 h4 h5 h6⟩
 
 /-- A call under a guard, read through the callee's contract. -/
 theorem bwp_guardCall {book : SemBook} {Contracts : BookContracts book} {mem : Heap}
@@ -604,18 +675,9 @@ theorem streamBytes_split (mem : Heap) (p : BitVec 64) (lo k q : Nat) (hk : lo +
     streamBytes mem p lo (k + q) = streamBytes mem p lo k ++ streamBytes mem (p + 1#64) 0 q := by
   rw [streamBytes_add, hk, streamBytes_next]
 
-theorem strScanRun_lt (s : Nat) (hs : s < 16) (b : Bytes) : strScanRun s b < 16 := by
-  induction b generalizing s with
-  | nil => exact hs
-  | cons x b ih => exact ih _ (strScanStep_lt _ _)
-
-theorem toNat_strScan (s : Nat) (hs : s < 16) (b : Bytes) :
-    (BitVec.ofNat 64 (strScanRun s b)).toNat = strScanRun s b := by
-  have := strScanRun_lt s hs b
-  rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
-
-theorem full_satisfies (book : SemBook) (entry extra : RegionContract) (sponge : SpongeRel) :
-    RegionSatisfiesContract book sponge (textContracts book entry extra) scanFullSrc := by
+theorem full_satisfies (book : SemBook) (ids : TextIds) (hids : ids.Small) (C : BookContracts book)
+    (hC : ids.Agrees C) (sponge : SpongeRel) :
+    RegionSatisfiesContract book sponge C (scanFullSrc ids) := by
   apply regionSatisfiesContract_of_bwp
   intro mem a0 a1 cs hcs V es₁ h0 h1 hvc
   obtain ⟨tb, s, rfl⟩ : ∃ tb s, cs = [tb, s] := by
@@ -623,10 +685,16 @@ theorem full_satisfies (book : SemBook) (entry extra : RegionContract) (sponge :
     | [tb, s], _ => exact ⟨tb, s, rfl⟩
   have htbV : V 2 = tb := hvc 0 (by decide)
   have hsV : V 3 = s := hvc 1 (by decide)
-  refine (Classical.em (TableOk mem tb ∧ s.toNat < 16 ∧ 16 ≤ a1.toNat ∧ a1.toNat < 2 ^ 62)).elim
+  rw [hC.2.1]
+  refine (SemBWP.all (P := fun (step : Nat → Nat → Nat) (ret : W .u64) (_ : Nat) (_ : ESt) =>
+      (∀ x y, step x y < 16) → TableFor step mem tb → s.toNat < 16 → 16 ≤ a1.toNat → a1.toNat < 2 ^ 62 →
+        V ret.id = BitVec.ofNat 64 (scanRun step s.toNat (streamBytes mem a0 0 a1.toNat)))
+    (fun step => ?_)).weaken (fun _ _ _ _ h => h)
+  refine (Classical.em ((∀ x y, step x y < 16) ∧ TableFor step mem tb ∧ s.toNat < 16 ∧ 16 ≤ a1.toNat ∧
+      a1.toNat < 2 ^ 62)).elim
     (fun hpre => ?_)
-    (fun hpre => ⟨fun _ _ _ _ _ _ => fun h1 h2 h3 h4 => absurd ⟨h1, h2, h3, h4⟩ hpre⟩)
-  obtain ⟨htab, hsl, hr16, hr62⟩ := hpre
+    (fun hpre => ⟨fun _ _ _ _ _ _ => fun h0 h1 h2 h3 h4 => absurd ⟨h0, h1, h2, h3, h4⟩ hpre⟩)
+  obtain ⟨hstep, htab, hsl, hr16, hr62⟩ := hpre
   unfold scanFullProg
   refine (SemBWP.of_semWP (wp_arg0W _ (by omega))).step ?_
   intro pw n1 es1 _ ⟨rfl, rfl, _, _, hpv⟩
@@ -647,7 +715,7 @@ theorem full_satisfies (book : SemBook) (entry extra : RegionContract) (sponge :
   change V w.1.id = (mem (V pw.id)).1 at hw0v
   change V w.2.id = (mem (V pw.id)).2 at hw1v
   rw [hpv] at hw0v hw1v
-  refine (bwp_scanBytesW (tb := tbw) (w0 := w.1) (w1 := w.2) (by rwa [htbwv]) (List.range 16) sw n5
+  refine (bwp_scanBytesW (tb := tbw) (w0 := w.1) (w1 := w.2) hstep (by rwa [htbwv]) (List.range 16) sw n5
     es5 (by omega) hw0 hw1 (by omega) (by rwa [hswv])).step ?_
   intro s16 n6 es6 _ ⟨hn6, hs16, hs16v⟩
   rw [hw0v, hw1v, laneBytes_full, hswv] at hs16v
@@ -684,9 +752,9 @@ theorem full_satisfies (book : SemBook) (entry extra : RegionContract) (sponge :
   refine (SemBWP.of_semWP (wp_muxW (by omega) (by omega) (by omega))).weaken ?_
   intro ret n20 es20 _ ⟨_, _, _, hretv⟩
   -- the contract
-  intro _ _ _ _
-  obtain ⟨S, hS⟩ : ∃ S, S = strScanRun s.toNat (streamBytes mem a0 0 16) := ⟨_, rfl⟩
-  have hSl : S < 16 := hS ▸ strScanRun_lt _ hsl _
+  intro _ _ _ _ _
+  obtain ⟨S, hS⟩ : ∃ S, S = scanRun step s.toNat (streamBytes mem a0 0 16) := ⟨_, rfl⟩
+  have hSl : S < 16 := hS ▸ scanRun_lt step hstep _ hsl _
   rw [← hS] at hs16v
   have hs16N : (V s16.id).toNat = S := by
     rw [hs16v, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
@@ -696,9 +764,9 @@ theorem full_satisfies (book : SemBook) (entry extra : RegionContract) (sponge :
       streamBytes mem a0 0 16 ++ streamBytes mem (a0 + 1#64) 0 (a1.toNat - 16) := by
     rw [← streamBytes_split mem a0 0 16 _ rfl]; congr 1; omega
   have hgoal : ∀ q, q = a1.toNat - 16 →
-      BitVec.ofNat 64 (strScanRun s.toNat (streamBytes mem a0 0 a1.toNat)) =
-        BitVec.ofNat 64 (strScanRun S (streamBytes mem (a0 + 1#64) 0 q)) := by
-    intro q hq; rw [hbytes, strScanRun_append, ← hS, hq]
+      BitVec.ofNat 64 (scanRun step s.toNat (streamBytes mem a0 0 a1.toNat)) =
+        BitVec.ofNat 64 (scanRun step S (streamBytes mem (a0 + 1#64) 0 q)) := by
+    intro q hq; rw [hbytes, scanRun_append, ← hS, hq]
   have hbigb : (V big.id).getLsbD 0 = decide (16 ≤ a1.toNat - 16) := by
     rw [hbigv, maskOf_getLsbD_zero, hc16v, hqN]; rfl
   have hnzb : (V nz.id).getLsbD 0 = decide (a1.toNat - 16 ≠ 0) := by
@@ -712,15 +780,15 @@ theorem full_satisfies (book : SemBook) (entry extra : RegionContract) (sponge :
     rw [hsmallv, BitVec.getLsbD_and, hnbigv, BitVec.getLsbD_not, hnzb, hbigb]
     by_cases h1 : a1.toNat - 16 = 0 <;> by_cases h2 : 16 ≤ a1.toNat - 16 <;> simp [h1, h2] <;> omega
   rw [hretv]
-  show _ = BitVec.ofNat 64 (strScanRun s.toNat (streamBytes mem a0 0 a1.toNat))
+  show _ = BitVec.ofNat 64 (scanRun step s.toNat (streamBytes mem a0 0 a1.toNat))
   rw [hgoal _ rfl]
   by_cases hq16 : 16 ≤ a1.toNat - 16
   · have hb : (V big.id).getLsbD 0 = true := by rw [hbigb]; simpa using hq16
     simp only [hb, ↓reduceIte]
     have hc := hxT hb
-    simp only [hfullv, show (2#64 : BitVec 64).toNat = 2 from rfl, textContracts, List.map_cons,
+    simp only [hfullv, toNat_id _ hids.2.1, hC.2.1, fullC, List.map_cons,
       List.map_nil] at hc
-    rw [hc (by rwa [htbwv]) (by omega) (by omega) (by omega), hs16N, hp1v, hpv, hqN]
+    rw [hc step hstep (by rwa [htbwv]) (by omega) (by omega) (by omega), hs16N, hp1v, hpv, hqN]
   · have hb : (V big.id).getLsbD 0 = false := by rw [hbigb]; simpa using hq16
     simp only [hb, Bool.false_eq_true, ↓reduceIte]
     rw [htv]
@@ -732,18 +800,19 @@ theorem full_satisfies (book : SemBook) (entry extra : RegionContract) (sponge :
     · have hs : (V small.id).getLsbD 0 = true := by rw [hsmallb]; simp; omega
       simp only [hs, ↓reduceIte]
       have hc := hyT hs
-      simp only [hpartv, show (1#64 : BitVec 64).toNat = 1 from rfl, textContracts, List.map_cons,
+      simp only [hpartv, toNat_id _ hids.1, hC.1, partC, List.map_cons,
         List.map_nil] at hc
-      rw [hc (by rwa [htbwv]) (by omega) (by rw [hzv]; decide) (by omega), hs16N, hp1v, hpv, hqN,
+      rw [hc step hstep (by rwa [htbwv]) (by omega) (by rw [hzv]; decide) (by omega), hs16N, hp1v, hpv, hqN,
         hzv]
       rfl
 
 set_option maxRecDepth 8000 in
-theorem part_satisfies (book : SemBook) (entry extra : RegionContract) (sponge : SpongeRel) :
-    RegionSatisfiesContract book sponge (textContracts book entry extra) scanPartSrc := by
+theorem part_satisfies (book : SemBook) (ids : TextIds) (hids : ids.Small) (C : BookContracts book)
+    (hC : ids.Agrees C) (sponge : SpongeRel) :
+    RegionSatisfiesContract book sponge C (scanPartSrc ids) := by
   unfold scanPartSrc
-  refine regionSatisfiesContract_of_bwp book sponge (textContracts book entry extra) 1 "str_scan_part" 1 3
-    scanPartProg ?_
+  refine regionSatisfiesContract_of_bwp book sponge C ids.part "str_scan_part" 1 3
+    (scanPartProg ids) ?_
   intro mem a0 a1 cs hcs V es₁ h0 h1 hvc
   obtain ⟨tb, s, lo, rfl⟩ : ∃ tb s lo, cs = [tb, s, lo] := by
     match cs, hcs with
@@ -751,10 +820,16 @@ theorem part_satisfies (book : SemBook) (entry extra : RegionContract) (sponge :
   have htbV : V 2 = tb := hvc 0 (by decide)
   have hsV : V 3 = s := hvc 1 (by decide)
   have hloV : V 4 = lo := hvc 2 (by decide)
-  refine (Classical.em (TableOk mem tb ∧ s.toNat < 16 ∧ lo.toNat < 16 ∧ a1.toNat < 2 ^ 62)).elim
+  rw [hC.1]
+  refine (SemBWP.all (P := fun (step : Nat → Nat → Nat) (ret : W .u64) (_ : Nat) (_ : ESt) =>
+      (∀ x y, step x y < 16) → TableFor step mem tb → s.toNat < 16 → lo.toNat < 16 → a1.toNat < 2 ^ 62 →
+        V ret.id = BitVec.ofNat 64 (scanRun step s.toNat (streamBytes mem a0 lo.toNat a1.toNat)))
+    (fun step => ?_)).weaken (fun _ _ _ _ h => h)
+  refine (Classical.em ((∀ x y, step x y < 16) ∧ TableFor step mem tb ∧ s.toNat < 16 ∧ lo.toNat < 16 ∧
+      a1.toNat < 2 ^ 62)).elim
     (fun hpre => ?_)
-    (fun hpre => ⟨fun _ _ _ _ _ _ => fun h1 h2 h3 h4 => absurd ⟨h1, h2, h3, h4⟩ hpre⟩)
-  obtain ⟨htab, hsl, hlol, hr62⟩ := hpre
+    (fun hpre => ⟨fun _ _ _ _ _ _ => fun h0 h1 h2 h3 h4 => absurd ⟨h0, h1, h2, h3, h4⟩ hpre⟩)
+  obtain ⟨hstep, htab, hsl, hlol, hr62⟩ := hpre
   unfold scanPartProg
   refine (SemBWP.of_semWP (wp_arg0W _ (by omega))).step ?_
   intro pw n1 es1 _ ⟨rfl, rfl, _, _, hpv⟩
@@ -780,7 +855,7 @@ theorem part_satisfies (book : SemBook) (entry extra : RegionContract) (sponge :
   rw [hpv] at hw0v hw1v
   refine (SemBWP.of_semWP (wp_addW (by omega) (by omega))).step ?_
   intro e n7 es7 _ ⟨hn7, he, _, hev⟩
-  refine (bwp_scanActW (tb := tbw) (lo := low) (e := e) (w0 := w.1) (w1 := w.2) (by rwa [htbwv])
+  refine (bwp_scanActW (tb := tbw) (lo := low) (e := e) (w0 := w.1) (w1 := w.2) hstep (by rwa [htbwv])
     (List.range 16) sw n7 es7 (fun j hj => List.mem_range.mp hj) (by omega) (by omega) (by omega)
     (by omega) (by omega) (by omega) (by rwa [hswv])).step ?_
   intro s16 n8 es8 _ ⟨hn8, hs16, hs16v⟩
@@ -823,19 +898,19 @@ theorem part_satisfies (book : SemBook) (entry extra : RegionContract) (sponge :
   refine (SemBWP.of_semWP (wp_muxW (by omega) (by omega) (by omega))).weaken ?_
   intro ret n23 es23 _ ⟨_, _, _, hretv⟩
   -- the contract
-  intro _ _ _ _
+  intro _ _ _ _ _
   rw [hretv]
-  show _ = BitVec.ofNat 64 (strScanRun s.toNat (streamBytes mem a0 lo.toNat a1.toNat))
+  show _ = BitVec.ofNat 64 (scanRun step s.toNat (streamBytes mem a0 lo.toNat a1.toNat))
   have hc16N : (V c16.id).toNat = 16 := by rw [hc16v]; rfl
   have hmoreb : (V more.id).getLsbD 0 = decide (16 < lo.toNat + a1.toNat) := by
     rw [hmorev, maskOf_getLsbD_zero, hc16N, heN]
   by_cases hE : 16 < lo.toNat + a1.toNat
   · have hk : min 16 (lo.toNat + a1.toNat) - lo.toNat = 16 - lo.toNat := by omega
     rw [hk] at hs16v
-    obtain ⟨S, hS⟩ : ∃ S, S = strScanRun s.toNat (streamBytes mem a0 lo.toNat (16 - lo.toNat)) :=
+    obtain ⟨S, hS⟩ : ∃ S, S = scanRun step s.toNat (streamBytes mem a0 lo.toNat (16 - lo.toNat)) :=
       ⟨_, rfl⟩
     rw [← hS] at hs16v
-    have hSl : S < 16 := hS ▸ strScanRun_lt _ hsl _
+    have hSl : S < 16 := hS ▸ scanRun_lt step hstep _ hsl _
     have hs16N : (V s16.id).toNat = S := by
       rw [hs16v, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
     have hqN : (V rest.id).toNat = lo.toNat + a1.toNat - 16 := by
@@ -844,7 +919,7 @@ theorem part_satisfies (book : SemBook) (entry extra : RegionContract) (sponge :
         streamBytes mem a0 lo.toNat (16 - lo.toNat) ++
           streamBytes mem (a0 + 1#64) 0 (lo.toNat + a1.toNat - 16) := by
       rw [← streamBytes_split mem a0 lo.toNat (16 - lo.toNat) _ (by omega)]; congr 1; omega
-    rw [hbytes, strScanRun_append, ← hS]
+    rw [hbytes, scanRun_append, ← hS]
     have hbigb : (V big.id).getLsbD 0 = decide (16 ≤ lo.toNat + a1.toNat - 16) := by
       rw [hbigv, maskOf_getLsbD_zero, hc16N, hqN]
     by_cases hq16 : 16 ≤ lo.toNat + a1.toNat - 16
@@ -852,9 +927,9 @@ theorem part_satisfies (book : SemBook) (entry extra : RegionContract) (sponge :
         rw [hcfv, BitVec.getLsbD_and, hmoreb, hbigb]; simp [hE, hq16]
       simp only [hb, ↓reduceIte]
       have hc := hxT hb
-      simp only [hfullv, show (2#64 : BitVec 64).toNat = 2 from rfl, textContracts, List.map_cons,
+      simp only [hfullv, toNat_id _ hids.2.1, hC.2.1, fullC, List.map_cons,
         List.map_nil] at hc
-      rw [hc (by rwa [htbwv]) (by omega) (by omega) (by omega), hs16N, hp1v, hpv, hqN]
+      rw [hc step hstep (by rwa [htbwv]) (by omega) (by omega) (by omega), hs16N, hp1v, hpv, hqN]
     · have hb : (V callFull.id).getLsbD 0 = false := by
         rw [hcfv, BitVec.getLsbD_and, hmoreb, hbigb]; simp [hq16]
       have hp : (V callPart.id).getLsbD 0 = true := by
@@ -863,9 +938,9 @@ theorem part_satisfies (book : SemBook) (entry extra : RegionContract) (sponge :
       rw [htv]
       simp only [hp, ↓reduceIte]
       have hc := hyT hp
-      simp only [hpartv, show (1#64 : BitVec 64).toNat = 1 from rfl, textContracts, List.map_cons,
+      simp only [hpartv, toNat_id _ hids.1, hC.1, partC, List.map_cons,
         List.map_nil] at hc
-      rw [hc (by rwa [htbwv]) (by omega) (by rw [hzv]; decide) (by omega), hs16N, hp1v, hpv, hqN,
+      rw [hc step hstep (by rwa [htbwv]) (by omega) (by rw [hzv]; decide) (by omega), hs16N, hp1v, hpv, hqN,
         hzv]
       rfl
   · have hk : min 16 (lo.toNat + a1.toNat) - lo.toNat = a1.toNat := by omega
@@ -879,8 +954,57 @@ theorem part_satisfies (book : SemBook) (entry extra : RegionContract) (sponge :
     simp only [hp, Bool.false_eq_true, ↓reduceIte]
     exact hs16v
 
+/-! ## 7. The string-check book -/
+
+/-- The ids of the text regions in `strCheckBook`. -/
+def strIds : TextIds := { part := 1, full := 2, table := 3 }
+
+theorem strIds_small : strIds.Small := ⟨by decide, by decide, by decide⟩
+
+/-- The stream the entry scans starts at this cell; the table is at cell `0`. -/
+def streamBase : BitVec 64 := 4096#64
+
+/-- `str_check` (0, entry): `(pos, len)`. -/
+def checkProg : SemM (W .u64) := do
+  let pos ← arg0W
+  let len ← arg1W
+  let z ← constW 0#64
+  let lim ← constW (BitVec.ofNat 64 (2 ^ 60))
+  requireLtW pos lim
+  requireLtW len lim
+  let _ ← callRow0W strIds.table z z [z]
+  let q ← shrW pos 4
+  let base ← constW streamBase
+  let p ← addW base q
+  let m15 ← constW 15#64
+  let lo ← andW pos m15
+  let partId ← constW (BitVec.ofNat 64 strIds.part)
+  let s ← callW partId p len [z, z, lo]
+  requireEqW s z
+  pure s
+
+def checkSrc : SemSrc := SemM.region 0 "str_check" 1 checkProg
+
+def strCheckBook : SemBook :=
+  { name := "witnessed_call_str_check", hashKind := .keccak256, rootMode := .retWord,
+    srcs := [checkSrc, scanPartSrc strIds, scanFullSrc strIds, tableSrc strIds.table strScanStep] }
+
+/-- `str_check`'s contract. -/
+def strCheckEntry : RegionContract
+  | mem, pos, len, [], ret =>
+    ret = 0#64 ∧ ∃ v, streamBytes mem streamBase pos.toNat len.toNat = esc v ∧ Utf8 v
+  | _, _, _, _, _ => True
+
+def strContracts : BookContracts strCheckBook :=
+  textContracts strIds fun k => if k = 0 then strCheckEntry else fun _ _ _ _ _ => True
+
+theorem strContracts_agrees : strIds.Agrees strContracts :=
+  textContracts_agrees _ _ (by decide) (by decide) (by decide)
+
 theorem check_satisfies (sponge : SpongeRel) :
     RegionSatisfiesContract strCheckBook sponge strContracts checkSrc := by
+  have hent : strContracts 0 = strCheckEntry := by
+    funext; simp [strContracts, textContracts, strIds]
   unfold checkSrc
   refine regionSatisfiesContract_of_bwp0 strCheckBook sponge strContracts 0 "str_check" 1
     checkProg ?_
@@ -923,17 +1047,16 @@ theorem check_satisfies (sponge : SpongeRel) :
   intro _ n15 es15 _ ⟨hn15, _, hseq⟩
   refine SemBWP.pure (fun _ _ _ => ?_)
   -- the contract
+  rw [hent]
+  show strCheckEntry mem a0 a1 [] _
   have hpos : a0.toNat < 2 ^ 60 := by have := hposlt rfl; rw [hpv, hlimv] at this; simpa using this
   have hlen : a1.toNat < 2 ^ 60 := by have := hlenlt rfl; rw [hlv, hlimv] at this; simpa using this
   have htabC := htT rfl rfl
-  simp only [show (BitVec.ofNat 64 3).toNat = 3 from rfl, strContracts, textContracts, List.map_cons, List.map_nil,
-    hzv] at htabC
-  have htab : TableOk mem 0#64 := by
-    intro v hv
-    have := htabC (by decide) v (Nat.zero_le _) hv
-    exact this
+  simp only [toNat_id _ strIds_small.2.2, strContracts_agrees.2.2, tableC, List.map_cons,
+    List.map_nil, hzv] at htabC
+  have htab : TableOk mem 0#64 := fun v hv => htabC (by decide) v (Nat.zero_le _) hv
   have hsC := hsT rfl rfl
-  simp only [hpartv, show (1#64 : BitVec 64).toNat = 1 from rfl, strContracts, textContracts,
+  simp only [hpartv, toNat_id _ strIds_small.1, strContracts_agrees.1, partC,
     List.map_cons, List.map_nil, hzv] at hsC
   have hloN : (V lo.id).toNat = a0.toNat % 16 := by
     rw [hlov, hpv, hm15v, BitVec.toNat_and, show (15#64).toNat = 2 ^ 4 - 1 from rfl,
@@ -945,7 +1068,7 @@ theorem check_satisfies (sponge : SpongeRel) :
     rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow, BitVec.toNat_ofNat,
       Nat.mod_eq_of_lt (by omega)]
     rfl
-  have hsv := hsC htab (by decide) (by rw [hloN]; omega) (by rw [hlv]; omega)
+  have hsv := hsC strScanStep strScanStep_lt htab (by decide) (by rw [hloN]; omega) (by rw [hlv]; omega)
   rw [hloN, hlv, hpE, ← streamBytes_cell] at hsv
   have hz0 : V sret.id = 0#64 := by rw [hseq rfl, hzv]
   refine ⟨hz0, ?_⟩
@@ -953,8 +1076,8 @@ theorem check_satisfies (sponge : SpongeRel) :
   simp only [show (0#64 : BitVec 64).toNat = 0 from rfl] at hsv
   have hrun : strScanRun 0 (streamBytes mem streamBase a0.toNat a1.toNat) = 0 := by
     have h1 := congrArg BitVec.toNat hsv
-    rw [toNat_strScan 0 (by decide)] at h1
-    simpa using h1.symm
+    rw [toNat_scanRun strScanStep strScanStep_lt 0 (by decide)] at h1
+    simpa [strScanRun_eq] using h1.symm
   exact (strScan_iff _ (streamBytes_byteRange _ _ _ _)).mp hrun
 
 set_option maxRecDepth 100000 in
@@ -973,22 +1096,25 @@ theorem strCheckBook_sound (mem : Heap) (sponge : SpongeRel) (rec : SRec)
   have h := prove_sembook_sound strCheckBook 0 strCheckBook_anchors sponge strContracts
     (by
       intro src hsrc
-      change src ∈ [checkSrc, scanPartSrc, scanFullSrc, tableSrc] at hsrc
+      change src ∈ [checkSrc, scanPartSrc strIds, scanFullSrc strIds, tableSrc strIds.table strScanStep] at hsrc
       rcases List.mem_cons.mp hsrc with h | h
       · rw [h]; exact check_satisfies sponge
       rcases List.mem_cons.mp h with h | h
-      · rw [h]; exact part_satisfies _ _ _ sponge
+      · rw [h]; exact part_satisfies _ _ strIds_small _ strContracts_agrees sponge
       rcases List.mem_cons.mp h with h | h
-      · rw [h]; exact full_satisfies _ _ _ sponge
+      · rw [h]; exact full_satisfies _ _ strIds_small _ strContracts_agrees sponge
       rcases List.mem_cons.mp h with h | h
-      · rw [h]; exact table_satisfies _ _ _ sponge
+      · rw [h]; exact table_satisfies _ _ strIds_small.2.2 _ _ strContracts_agrees.2.2 sponge
       · exact absurd h List.not_mem_nil)
     mem rec hsem hentry hok
   rw [hcarry] at h
+  have hent : strContracts 0 = strCheckEntry := by
+    funext; simp [strContracts, textContracts, strIds]
+  rw [hent] at h
   obtain ⟨_, v, hv, hu⟩ := h
   exact ⟨v, hv, hu, by rw [hv]; exact strBody_esc v []⟩
 
-/-! ## 7. Emission -/
+/-! ## 8. Emission -/
 
 /-- Write `witnessed_call_str_check.sembook` into `outDir` and print each region's size. -/
 def emitStrCheckBook (outDir : String) : IO Unit := do

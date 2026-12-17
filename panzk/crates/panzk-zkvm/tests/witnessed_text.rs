@@ -3,11 +3,18 @@
 //! the string-body automaton, one table read per byte, and ends `Ok` exactly when the run is the
 //! canonical escaped form of a UTF-8 string (Lean `strCheckBook_sound`, `strScan_iff`).
 //!
+//! The request check (`witnessed_call_request.sembook`, Lean `RequestRegions.reqBook`) checks a
+//! whole request against its layout, given as hashed arena data, and returns the layout's chain
+//! digest as the public root (Lean `reqBook_request`).
+//!
 //! The runs below are written out as the bytes that sit in a request body, escapes included.
 
 use dsig_binfield::BinTarget;
 use panzk_zkvm::sem_vm::{SemBinPcsPolicy, SemExecution, SemOutcome, SemProveOptions, SemVmProgram};
-use panzk_zkvm::witnessed_text::{REQUEST_EXAMPLE_BYTES, STREAM_CELL, request_example_program, str_check_program, text_arena};
+use panzk_zkvm::witnessed_text::{
+    REQUEST_EXAMPLE_BYTES, REQUEST_EXAMPLE_LAYOUT, STREAM_CELL, layout_blocks, layout_digest, request_arena,
+    request_program, str_check_program, text_arena,
+};
 
 /// A body with the run between `"system":"` and the closing quote; returns the stream and the
 /// run's position and length.
@@ -84,9 +91,9 @@ fn str_check_refuses_runs_that_are_not_canonical_strings() {
     assert_eq!(exec(&prog, &stream, pos, 5).statement.outcome, SemOutcome::Ok);
 }
 
-fn exec_request(prog: &SemVmProgram, request: &[u8]) -> SemExecution {
-    let arena = text_arena(prog, request).unwrap();
-    prog.execute(0, STREAM_CELL, 0, 1 << 40, [0; 4], arena).unwrap()
+fn exec_request(prog: &SemVmProgram, request: &[u8], blocks: &[[u64; 4]]) -> (SemExecution, u64) {
+    let (arena, lay) = request_arena(prog, request, blocks).unwrap();
+    (prog.execute(0, STREAM_CELL, lay, 1 << 40, [0; 4], arena).unwrap(), lay)
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> usize {
@@ -95,16 +102,20 @@ fn find(hay: &[u8], needle: &[u8]) -> usize {
 
 #[test]
 fn req_check_accepts_example_request_and_proves() {
-    let prog = request_example_program().unwrap();
+    let prog = request_program().unwrap();
     assert_eq!(prog.regions().iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
-        ["req_check", "str_scan_part", "str_scan_full", "str_table", "lit_chain"]);
-    let e = exec_request(&prog, REQUEST_EXAMPLE_BYTES);
+        ["req_main", "str_scan_part", "str_scan_full", "str_table", "req_check", "req_lits", "req_runs"]);
+    let blocks = layout_blocks(REQUEST_EXAMPLE_LAYOUT).unwrap();
+    let (e, lay) = exec_request(&prog, REQUEST_EXAMPLE_BYTES, &blocks);
     assert_eq!(e.statement.outcome, SemOutcome::Ok);
+    assert_eq!(e.statement.ret0, lay + 4);
+    assert_eq!(e.statement.settled_root, layout_digest(prog.hash_kind(), [0; 4], &blocks));
     let proof = prog.prove(&e, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0x5e; 32])).unwrap();
     prog.verify(&e.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Classical128)).unwrap();
     println!(
-        "req_check: request {} B, lanes per region {:?}, proof {} B",
+        "req_check: request {} B, layout {} blocks, lanes per region {:?}, proof {} B",
         REQUEST_EXAMPLE_BYTES.len(),
+        blocks.len(),
         e.activation_counts,
         proof.to_bytes().len()
     );
@@ -112,31 +123,53 @@ fn req_check_accepts_example_request_and_proves() {
 
 #[test]
 fn req_check_refuses_a_changed_literal_byte() {
-    let prog = request_example_program().unwrap();
+    let prog = request_program().unwrap();
+    let blocks = layout_blocks(REQUEST_EXAMPLE_LAYOUT).unwrap();
     for (needle, at) in [(&b"claude-opus-4-5"[..], 7usize), (&b"Content-Length: "[..], 16), (&b"\"stream\":true"[..], 10), (&b"Host: "[..], 0)] {
         let mut req = REQUEST_EXAMPLE_BYTES.to_vec();
         let i = find(&req, needle) + at;
         req[i] ^= 0x01;
-        assert_eq!(exec_request(&prog, &req).statement.outcome, SemOutcome::Trap, "byte {i} changed");
+        assert_eq!(exec_request(&prog, &req, &blocks).0.statement.outcome, SemOutcome::Trap, "byte {i} changed");
     }
 }
 
 #[test]
 fn req_check_refuses_runs_that_break_their_automaton() {
-    let prog = request_example_program().unwrap();
+    let prog = request_program().unwrap();
+    let blocks = layout_blocks(REQUEST_EXAMPLE_LAYOUT).unwrap();
     // A credential byte that would end the header line.
     let mut req = REQUEST_EXAMPLE_BYTES.to_vec();
     let i = find(&req, b"test-credential-") + 4;
     req[i] = b'\n';
-    assert_eq!(exec_request(&prog, &req).statement.outcome, SemOutcome::Trap);
+    assert_eq!(exec_request(&prog, &req, &blocks).0.statement.outcome, SemOutcome::Trap);
     // An escape in the system prompt replaced by a non-canonical one of the same length.
     let mut req = REQUEST_EXAMPLE_BYTES.to_vec();
     let i = find(&req, b"\\\"careful") + 1;
     req[i] = b'/';
-    assert_eq!(exec_request(&prog, &req).statement.outcome, SemOutcome::Trap);
+    assert_eq!(exec_request(&prog, &req, &blocks).0.statement.outcome, SemOutcome::Trap);
     // A raw quote inside the user's message.
     let mut req = REQUEST_EXAMPLE_BYTES.to_vec();
     let i = find(&req, b"Summarise") + 3;
     req[i] = b'"';
-    assert_eq!(exec_request(&prog, &req).statement.outcome, SemOutcome::Trap);
+    assert_eq!(exec_request(&prog, &req, &blocks).0.statement.outcome, SemOutcome::Trap);
+}
+
+/// A request checked against a layout with one literal byte changed (the model name, changed in the
+/// request too) runs `Ok`, and its public root is that layout's digest, not the template's.
+#[test]
+fn req_check_root_is_the_digest_of_the_layout_it_checked() {
+    let prog = request_program().unwrap();
+    let blocks = layout_blocks(REQUEST_EXAMPLE_LAYOUT).unwrap();
+    let mut req = REQUEST_EXAMPLE_BYTES.to_vec();
+    let i = find(&req, b"claude-opus-4-5") + 7;
+    let (cell, j) = ((i / 16) as u64, i % 16);
+    req[i] ^= 0x01;
+    let mut other = blocks.clone();
+    let nl = blocks[0][2] as usize;
+    let row = other[1..1 + nl].iter_mut().find(|b| b[0] == cell).expect("a literal row for the cell");
+    row[1 + j / 8] ^= 1u64 << (8 * (j % 8));
+    let (e, _) = exec_request(&prog, &req, &other);
+    assert_eq!(e.statement.outcome, SemOutcome::Ok);
+    assert_eq!(e.statement.settled_root, layout_digest(prog.hash_kind(), [0; 4], &other));
+    assert_ne!(e.statement.settled_root, layout_digest(prog.hash_kind(), [0; 4], &blocks));
 }
