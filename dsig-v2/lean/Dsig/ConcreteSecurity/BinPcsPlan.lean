@@ -50,11 +50,19 @@ open Dsig.Spine (BinPcsShape binPcsRbrErrorPow classicalRomEnvelope qromEnvelope
 /-- The security targets (`BinTarget::Classical128`, `BinTarget::Qrom128`, `BinTarget::Qrom148`).
 `qrom148` is the QROM target with `20` bits of headroom for a recursive `DagPcd` causal cone of at
 most `2^20` nodes; `BinPcsParams::for_target` gives it the `qrom128` row's shape and witness with
-the query count sized here. -/
+the query count sized here.
+
+`common128` is the level other deployed hash-based proof systems report and the Ethereum
+Foundation's zkEVM requirement asks (128-bit provable security as `soundcalc` estimates it, by the
+end of 2026): every round's round-by-round error at most `2^-128` in a proven decoding regime (here
+the Johnson radius with the `[CWYZ26]` affine fold), grinding credited in full on the query round,
+256-bit digests, and no adversary query budget charged against the level. It asks less than
+`classical128`, which holds the same error to `2^-192` so that `2^64` hash queries leave `2^-128`. -/
 inductive Target
   | classical128
   | qrom128
   | qrom148
+  | common128
   deriving DecidableEq, Repr
 
 /-- The target's code in descriptor lines and the measurement table: `c`, `q`, `q148`. -/
@@ -62,6 +70,12 @@ def Target.code : Target → String
   | .classical128 => "c"
   | .qrom128 => "q"
   | .qrom148 => "q148"
+  | .common128 => "common128"
+
+/-- The Merkle digest width of the target's openings, in bytes: 48, and 32 at `common128`. -/
+def Target.digestBytes : Target → Nat
+  | .common128 => 32
+  | _ => 48
 
 /-- One plan row (`BinPlan`). -/
 structure Row where
@@ -94,7 +108,7 @@ def challengeRounds (r : Row) : Nat :=
 /-- Grinding bits credited: all of them classically, `⌊powBits / 2⌋` in the QROM (Grover). -/
 def credit (r : Row) : Nat :=
   match r.target with
-  | .classical128 => r.powBits
+  | .classical128 | .common128 => r.powBits
   | .qrom128 | .qrom148 => r.powBits / 2
 
 /-- The most claims one opening accepts (`bind_pcs_statement`, `MAX_CLAIMS`). -/
@@ -104,32 +118,37 @@ def maxClaims : Nat := 1024
 def rbr (r : Row) : Frac := binPcsRbrErrorPow r.shape r.credit r.shape.listBound maxClaims
 
 /-- The round-by-round level the targets are held to: `2^-192` classical, `2^-264` QROM, `2^-284`
-QROM-148 (`2^-(148 + 136)`). -/
+QROM-148 (`2^-(148 + 136)`), `2^-128` common. -/
 def rbrBits (r : Row) : Nat :=
   match r.target with
   | .classical128 => 192
   | .qrom128 => 264
   | .qrom148 => 284
+  | .common128 => 128
 
-/-- The verifier's accepting fraction on a false claim, `2^-(rbrBits - 8)`: `2^-184`, `2^-256` and
-`2^-276`. -/
+/-- The verifier's accepting fraction on a false claim, `2^-(rbrBits - 8)`: `2^-184`, `2^-256`,
+`2^-276` and `2^-120`. -/
 def openingBits (r : Row) : Nat :=
   match r.target with
   | .classical128 => 184
   | .qrom128 => 256
   | .qrom148 => 276
+  | .common128 => 120
 
-/-- The soundness the target asks at `2^64` adversary queries: `2^-128`, or `2^-148` for QROM-148. -/
+/-- The soundness the target asks at `2^64` adversary queries: `2^-128`, or `2^-148` for QROM-148.
+At `common128` it is the round-by-round level itself: the common convention charges no queries. -/
 def soundnessBits (r : Row) : Nat :=
   match r.target with
-  | .classical128 | .qrom128 => 128
+  | .classical128 | .qrom128 | .common128 => 128
   | .qrom148 => 148
 
-/-- The soundness error at `2^64` adversary queries for the row's target. -/
+/-- The soundness error at `2^64` adversary queries for the row's target; at `common128`, the
+round-by-round error, with no envelope. -/
 def soundness (r : Row) : Frac :=
   match r.target with
   | .classical128 => classicalRomEnvelope r.rbr
   | .qrom128 | .qrom148 => qromEnvelope r.challengeRounds r.rbr
+  | .common128 => r.rbr
 
 /-- The shape limits of `BinPcsParams::new_with_schedule`, and at least one query. -/
 def shapeOk (r : Row) : Bool :=
@@ -255,6 +274,7 @@ theorem Row.credit_le (r : Row) : r.credit ≤ r.powBits := by
   · exact Nat.le_refl _
   · exact Nat.div_le_self _ _
   · exact Nat.div_le_self _ _
+  · exact Nat.le_refl _
 
 /-- The conditional verifier argument uses the error and round bounds.
 Keeping those premises explicit allows a research schedule to be checked

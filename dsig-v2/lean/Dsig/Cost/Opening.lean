@@ -25,7 +25,8 @@ polynomial fixes, single stage only, `crates/dsig-binfield/src/pcs_reduced.rs`).
   beyond the opened fibers (`Dsig.Crypto.UniformZkWholeProofHvzk`, `pad_null`).
 
 The wire constants are those of `crates/dsig-binfield`: `COUNT_BYTES = 8`, `BIN_EXT_BYTES = 40`,
-`BIN_DIGEST_BYTES = 48` (the proof system's digests), an 8-byte `GF(2^64)` base symbol, and the
+`BIN_DIGEST_BYTES = 48` (the proof system's digests; 32 at the `common128` target,
+`Target.digestBytes`), an 8-byte `GF(2^64)` base symbol, and the
 8-byte grinding nonce word written whether or not it is zero.
 -/
 
@@ -35,6 +36,7 @@ open Dsig.ConcreteSecurity.BinPcsPlan
 
 def countBytes : Nat := 8
 def extBytes : Nat := 40
+/-- The proof system's digest at every target but `common128` (`Target.digestBytes`). -/
 def digestBytes : Nat := 48
 def baseBytes : Nat := 8
 /-- The base symbols of a stage-0 fiber the reduced wire leaves out: five `GF(2^64)` equations. -/
@@ -119,15 +121,15 @@ def bytesWith {α} [Add α] [Mul α] [Sub α] (c : Nat → α) (o : Opening) (cl
     | .canopy => stages
   let canopyBytes : List Nat := match o.encoding with
     | .merged => o.stageLeafBits.map fun _ => 0
-    | .canopy => o.stageLeafBits.map fun h => 2 ^ o.canopyDepth h * digestBytes
+    | .canopy => o.stageLeafBits.map fun h => 2 ^ o.canopyDepth h * o.row.target.digestBytes
   { framing := c (countBytes * (7 + 3 * stages + canopyWords))
     laneEvals := c (claims * 64 * extBytes)
     sumcheck := c ((2 * o.wordVars + 2 * o.totalFolds) * extBytes)
-    innerRoots := c ((stages - 1) * digestBytes)
+    innerRoots := c ((stages - 1) * o.row.target.digestBytes)
     finalCoeffs := c ((2 ^ o.row.finalVars + 1) * extBytes)
     fibers := fiberBytes
     siblings := (List.range stages).map fun i =>
-      (opened.getD i ⟨c 0, c 0⟩).siblings * c digestBytes + c (canopyBytes.getD i 0)
+      (opened.getD i ⟨c 0, c 0⟩).siblings * c o.row.target.digestBytes + c (canopyBytes.getD i 0)
     powWord := c 8 }
 
 /-- The exact bytes of a proof that opened `opened` (`BinPcsParams::proof_bytes`). -/
