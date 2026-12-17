@@ -1,45 +1,52 @@
 import Std
 
 /-! Conditional algebra for consensus/src/delta.rs. A term is the whole serialized
-live image, including the account key. Absence contributes no term. -/
+live image, including the account key (`Image`), or anything a lattice hash is taken of: the
+algebra is stated for terms of any type `T` with decidable equality (`DeltaOn T`, `LatticeOn T`).
+Absence contributes no term. -/
 namespace SignedDifference
 
 abbrev Image := List UInt8
 abbrev Coord := Fin 1024
-abbrev Lattice := Image → Coord → Fin 65536
+abbrev LatticeOn (T : Type) := T → Coord → Fin 65536
+abbrev Lattice := LatticeOn Image
 
-structure Delta where
-  post : List Image
-  pre : List Image
+structure DeltaOn (T : Type) where
+  post : List T
+  pre : List T
+
+abbrev Delta := DeltaOn Image
+
+variable {T : Type} [DecidableEq T]
 
 /-- Weakened consequences of one row per key and no unchanged rows.
 The budget counts live images separately on each side. -/
-structure Canonical (d : Delta) (budget : Nat) : Prop where
+structure Canonical (d : DeltaOn T) (budget : Nat) : Prop where
   postUnique : d.post.Nodup
   preUnique : d.pre.Nodup
   noCancellation : ∀ x ∈ d.post, x ∉ d.pre
   postBound : d.post.length ≤ budget
   preBound : d.pre.length ≤ budget
 
-def sum (xs : List Image) (f : Image → Int) := (xs.map f).sum
+def sum (xs : List T) (f : T → Int) := (xs.map f).sum
 
-def value (L : Lattice) (i : Coord) (x : Image) : Int := (L x i).val
+def value (L : LatticeOn T) (i : Coord) (x : T) : Int := (L x i).val
 
-def net (d : Delta) (L : Lattice) (i : Coord) : Int :=
+def net (d : DeltaOn T) (L : LatticeOn T) (i : Coord) : Int :=
   sum d.post (value L i) - sum d.pre (value L i)
 
-def advance (parent : Coord → Int) (d : Delta) (L : Lattice) (i : Coord) :=
+def advance (parent : Coord → Int) (d : DeltaOn T) (L : LatticeOn T) (i : Coord) :=
   (parent i + net d L i) % 65536
 
-def bit (xs : List Image) (x : Image) : Int := if x ∈ xs then 1 else 0
+def bit (xs : List T) (x : T) : Int := if x ∈ xs then 1 else 0
 
-def signed (d : Delta) (x : Image) : Int := bit d.post x - bit d.pre x
+def signed (d : DeltaOn T) (x : T) : Int := bit d.post x - bit d.pre x
 
-def distinct : List Image → List Image
+def distinct : List T → List T
   | [] => []
   | x :: xs => if x ∈ xs then distinct xs else x :: distinct xs
 
-@[simp] theorem distinct_mem (x : Image) (xs : List Image) :
+@[simp] theorem distinct_mem (x : T) (xs : List T) :
     x ∈ distinct xs ↔ x ∈ xs := by
   induction xs with
   | nil => simp [distinct]
@@ -51,7 +58,7 @@ def distinct : List Image → List Image
       exact ⟨Or.inr, fun e => e.elim (fun eq => eq.symm ▸ h) id⟩
     · simp only [List.mem_cons, ih]
 
-theorem distinct_spec (xs : List Image) :
+theorem distinct_spec (xs : List T) :
     (distinct xs).Nodup ∧ (distinct xs).length ≤ xs.length := by
   induction xs with
   | nil => simp [distinct]
@@ -62,7 +69,8 @@ theorem distinct_spec (xs : List Image) :
     · rename_i h
       exact ⟨List.nodup_cons.mpr ⟨by simpa using h, ih.1⟩, Nat.succ_le_succ ih.2⟩
 
-theorem sum_sub (xs : List Image) (f g : Image → Int) :
+omit [DecidableEq T] in
+theorem sum_sub (xs : List T) (f g : T → Int) :
     sum xs (fun x => f x - g x) = sum xs f - sum xs g := by
   induction xs with
   | nil => simp [sum]
@@ -70,7 +78,8 @@ theorem sum_sub (xs : List Image) (f g : Image → Int) :
     simp only [sum, List.map_cons, List.sum_cons] at *
     omega
 
-theorem sum_add (xs : List Image) (f g : Image → Int) :
+omit [DecidableEq T] in
+theorem sum_add (xs : List T) (f g : T → Int) :
     sum xs (fun x => f x + g x) = sum xs f + sum xs g := by
   induction xs with
   | nil => simp [sum]
@@ -78,12 +87,13 @@ theorem sum_add (xs : List Image) (f g : Image → Int) :
     simp only [sum, List.map_cons, List.sum_cons] at *
     omega
 
-theorem sum_zero (xs : List Image) : sum xs (fun _ => 0) = 0 := by
+omit [DecidableEq T] in
+theorem sum_zero (xs : List T) : sum xs (fun _ => 0) = 0 := by
   induction xs with
   | nil => simp [sum]
   | cons a l ih => simpa [sum] using ih
 
-theorem single (xs : List Image) (x : Image) (v : Int) (h : xs.Nodup) :
+theorem single (xs : List T) (x : T) (v : Int) (h : xs.Nodup) :
     sum xs (fun y => if y = x then v else 0) = if x ∈ xs then v else 0 := by
   induction xs with
   | nil => simp [sum]
@@ -96,7 +106,7 @@ theorem single (xs : List Image) (x : Image) (v : Int) (h : xs.Nodup) :
       simp [e, hn]
     · simp [e, eq, Ne.symm eq]
 
-theorem masked (xs ys : List Image) (f : Image → Int) (hx : xs.Nodup)
+theorem masked (xs ys : List T) (f : T → Int) (hx : xs.Nodup)
     (hy : ys.Nodup) (covered : ∀ x ∈ ys, x ∈ xs) :
     sum xs (fun x => bit ys x * f x) = sum ys f := by
   induction ys with
@@ -117,7 +127,7 @@ theorem masked (xs ys : List Image) (f : Image → Int) (hx : xs.Nodup)
     rw [terms,sum_add,head,tail]
     simp [sum]
 
-theorem expand (d : Delta) (L : Lattice) (i : Coord) (xs : List Image)
+theorem expand (d : DeltaOn T) (L : LatticeOn T) (i : Coord) (xs : List T)
     {n : Nat} (hd : Canonical d n) (hu : xs.Nodup)
     (hp : ∀ x ∈ d.post, x ∈ xs) (hn : ∀ x ∈ d.pre, x ∈ xs) :
     sum xs (fun x => signed d x * value L i x) = net d L i := by
@@ -126,24 +136,24 @@ theorem expand (d : Delta) (L : Lattice) (i : Coord) (xs : List Image)
 
 /-- A nontrivial bounded relation in the Agave lattice, supported on
 distinct encodings, with a positive coefficient on the disputed image. -/
-def Relation (L : Lattice) (limit : Nat) (target : Image) : Prop :=
-  ∃ (xs : List Image) (c : Image → Int), xs.Nodup ∧ xs.length ≤ limit ∧
+def Relation (L : LatticeOn T) (limit : Nat) (target : T) : Prop :=
+  ∃ (xs : List T) (c : T → Int), xs.Nodup ∧ xs.length ≤ limit ∧
     target ∈ xs ∧ 0 < c target ∧
     (∀ x, -2 ≤ c x ∧ c x ≤ 2) ∧
     ∀ i, sum xs (fun x => c x * value L i x) % 65536 = 0
 
 /-- W is a submitted net change table, D the actual net changes. If W
 introduces a false live image at the same endpoints, exhibit a relation. -/
-def Extracted (L : Lattice) (limit : Nat) (W D : Delta) (target : Image) : Prop :=
+def Extracted (L : LatticeOn T) (limit : Nat) (W D : DeltaOn T) (target : T) : Prop :=
   let xs := distinct (W.post ++ W.pre ++ D.post ++ D.pre)
   let c := fun x => signed W x - signed D x
   xs.Nodup ∧ xs.length ≤ limit ∧ target ∈ xs ∧ 0 < c target ∧
     (∀ x, -2 ≤ c x ∧ c x ≤ 2) ∧
     ∀ i, sum xs (fun x => c x * value L i x) % 65536 = 0
 
-theorem extraction {W D : Delta} {m n : Nat} (hw : Canonical W m)
-    (hd : Canonical D n) (parent : Coord → Int) (L : Lattice)
-    (same : advance parent W L = advance parent D L) (target : Image)
+theorem extraction {W D : DeltaOn T} {m n : Nat} (hw : Canonical W m)
+    (hd : Canonical D n) (parent : Coord → Int) (L : LatticeOn T)
+    (same : advance parent W L = advance parent D L) (target : T)
     (shown : target ∈ W.post) (falseClaim : target ∉ D.post) :
     Extracted L (2*m + 2*n) W D target := by
 
@@ -172,9 +182,9 @@ theorem extraction {W D : Delta} {m n : Nat} (hw : Canonical W m)
     rw [Int.emod_eq_emod_iff_emod_sub_eq_zero] at eq
     rwa [show net W L i - net D L i = parent i + net W L i - (parent i + net D L i) by omega]
 
-theorem false_positive {W D : Delta} {m n : Nat} (hw : Canonical W m)
-    (hd : Canonical D n) (parent : Coord → Int) (L : Lattice)
-    (same : advance parent W L = advance parent D L) (target : Image)
+theorem false_positive {W D : DeltaOn T} {m n : Nat} (hw : Canonical W m)
+    (hd : Canonical D n) (parent : Coord → Int) (L : LatticeOn T)
+    (same : advance parent W L = advance parent D L) (target : T)
     (shown : target ∈ W.post) (falseClaim : target ∉ D.post) :
     Relation L (2*m + 2*n) target := by
   exact ⟨distinct (W.post ++ W.pre ++ D.post ++ D.pre),
