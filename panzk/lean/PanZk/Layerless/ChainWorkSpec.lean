@@ -68,7 +68,8 @@ theorem workProg_spec (E : List W) (r : WorkRange E) :
         (if nv E (o Op.useful) ≠ 0 then min (nv E (o Op.fee) * opv E Op.hintPB)
           (opv E Op.hintW - idleOf E) else 0)) ∧
       valL E w.cumWork =
-        (valL E [c Cell.cumWork, c (Cell.cumWork + 1)] + opv E Op.work) % 2 ^ 128 := by
+        (valL E [c Cell.cumWork, c (Cell.cumWork + 1)] + opv E Op.work) % 2 ^ 128 ∧
+      w.cumWork.length = 2 := by
   have z : nv E (.lit 0) = 0 := nv_lit E 0 (by decide)
   have hW : valL E [o Op.hintW, o (Op.hintW + 1)] = opv E Op.hintW := valL_two E _ _
   have hI : valL E [o Op.hintI, o (Op.hintI + 1)] = opv E Op.hintI := valL_two E _ _
@@ -132,7 +133,7 @@ theorem workProg_spec (E : List W) (r : WorkRange E) :
     fun wk ⟨ewk, _, lwk⟩ => ?_
   refine Holds.bind_ (addL_spec E [c Cell.cumWork, c (Cell.cumWork + 1)] [o Op.work, o (Op.work + 1)]
     (.lit 0) rfl (by rw [z]; omega)) fun cw ⟨ecw, bcw, lcw⟩ => Holds.pure_ ?_
-  refine ⟨?_, ?_, ?_, lwk, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, lwk, ?_, ?_, lcw⟩
   · rw [eokW, epw, valL_one, hW, valL_two, z, nv_lit E _ (by decide)]
   · rw [eokI, epi, eni, valL_one, hW, hI]
   · rw [eokPB, epp, enum]

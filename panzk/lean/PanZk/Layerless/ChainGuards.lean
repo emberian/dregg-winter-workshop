@@ -111,6 +111,7 @@ structure BlockFacts (E : List W) (b : BlockOut) : Prop where
       (opv E Op.hintW - idleOf E) else 0)
   cumWork : valL E b.w.cumWork =
     (valL E [c Cell.cumWork, c (Cell.cumWork + 1)] + opv E Op.work) % 2 ^ 128
+  cumWorkLen : b.w.cumWork.length = 2
   okEM : b.okEM.eval E = boolWord (decide
     (opv E Op.hintEM * nv E (c Cell.emaWindow) ≤
       emaOf E * (nv E (c Cell.emaWindow) - 1) + feeUOf E * 65536 ∧
@@ -154,11 +155,11 @@ theorem blockProg_spec (E : List W) (r : BlockRange E) : Holds E blockProg (Bloc
             rw [h0, Nat.mul_zero, Nat.zero_add] at this; omega
           simp [hb', this]
         · omega)) fun req ereq => ?_
-  refine Holds.bind_ (workProg_spec E r.work) fun w ⟨ewW, ewI, ewPB, ewl, ewk, ecw⟩ => ?_
+  refine Holds.bind_ (workProg_spec E r.work) fun w ⟨ewW, ewI, ewPB, ewl, ewk, ecw, ecl⟩ => ?_
   refine Holds.bind_ (emaProg_spec E r.w0 r.w r.work.ema) fun ⟨ne, okEM⟩ eem => ?_
   refine Holds.bind_ (countProg_spec E) fun ⟨cnt, len⟩ ⟨ecnt, elen⟩ => ?_
   refine Holds.bind_ (eraProg_spec E r.eraPos r.era) fun ⟨ep, er⟩ ⟨eep, eer⟩ => Holds.pure_ ?_
-  exact ⟨eaT, eokQ, enq, fun hq => by rw [ereq hq, em hq], ewW, ewI, ewPB, ewl, ewk, ecw, eem,
+  exact ⟨eaT, eokQ, enq, fun hq => by rw [ereq hq, em hq], ewW, ewI, ewPB, ewl, ewk, ecw, ecl, eem,
     ecnt, elen, eep, eer⟩
 
 /-! ## Guards -/
