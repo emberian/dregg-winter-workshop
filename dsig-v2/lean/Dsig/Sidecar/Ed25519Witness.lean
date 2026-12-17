@@ -1,4 +1,5 @@
 import Dsig.Sidecar.Ed25519
+import Dsig.Sidecar.Eval
 import Dsig.Curves.Spec
 
 /-!
@@ -6,8 +7,8 @@ import Dsig.Curves.Spec
 
 `witness msg key sig` fills the 3343 input slots of `Ed25519.circuit` for a signature, following
 the layout in `Dsig.Sidecar.Ed25519` with the same formulas (`Edwards.edAdd`, `Edwards.edDbl`,
-`Ladder.ladder` over `Core.scalarPairs`, `Strict.times8`), and `checksVanish` evaluates the
-circuit layer by layer on arrays. The `#guard` below shows the circuit holds on the witness of
+`Ladder.ladder` over `Core.scalarPairs`, `Strict.times8`), and `checksVanish` (`Dsig.Sidecar.Eval`)
+evaluates the circuit layer by layer on arrays. The `#guard` below shows the circuit holds on the witness of
 RFC 8032's first test vector: the hypothesis of `ed25519Sidecar_sound` is satisfiable, and the
 prover's witness generator has a reference (`lake exe sidecar-emit` also writes the vector).
 -/
@@ -87,17 +88,6 @@ def witness (msg key sig : List UInt8) : Option (Array (Fin p)) := do
   let a := putLt a ltS s ModL.ellNat
   return a
 
-/-! ## Evaluating a circuit on arrays -/
-
-def sumArr {q : Nat} [NeZero q] (V : Array (Fin q)) (ts : List (Term q)) : Fin q :=
-  ts.foldl (fun acc t => acc + t.coeff * V.getD t.left 0 * V.getD t.right 0) 0
-
-/-- Every zero check of `c` vanishes on `input`, evaluated height by height. -/
-def checksVanish {q : Nat} [NeZero q] (c : QCircuit q) (input : Array (Fin q)) : Bool :=
-  (c.layers.foldl (fun (acc : Bool × Array (Fin q)) l =>
-    (acc.1 && l.checks.all (fun chk => sumArr acc.2 chk == 0),
-      (l.wires.map (sumArr acc.2)).toArray)) (true, input)).1
-
 /-- RFC 8032 section 7.1, test 1 (empty message). -/
 def tv1Key : List UInt8 :=
   [0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64, 0x07, 0x3a,
@@ -109,10 +99,6 @@ def tv1Sig : List UInt8 :=
    0xd2, 0x5b, 0xf5, 0xf0, 0x59, 0x5b, 0xbe, 0x24, 0x65, 0x51, 0x41, 0x43, 0x8e, 0x7a, 0x10, 0x0b]
 
 def tv1 : Option (Array (Fin p)) := witness [] tv1Key tv1Sig
-
-/-- The vector as bytes: `inSize` field elements of 32 little-endian bytes. -/
-def encodeWitness (a : Array (Fin p)) : ByteArray :=
-  a.foldl (fun b x => putLE b 32 x.val) ByteArray.empty
 
 #guard (tv1.map (checksVanish circuit)) == some true
 
