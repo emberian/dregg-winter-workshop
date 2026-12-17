@@ -918,6 +918,64 @@ def frobTabs (pows : List Nat) (pow64 : List Nat) : SP (List Nat × List Nat) :=
       if (masks.getD v 0).testBit d then some (pow64.getD v 0, 0, y ^ d) else none)
   return (sTab, tTab)
 
+/-- Row `u` of `frobTabs`' squarings: `d_u^(2^a)` for `a < 64`, each from the one before. -/
+def frobSqRows (dual : List GF2_64) : List (List GF2_64) :=
+  (List.range 64).map fun u =>
+    Dsig.Spine.BinPcsVerify.iterList (Dsig.Spine.BinPcsVerify.sqIterG 1) 64 (dual.getD u (GF2_64.ofNat 0))
+
+/-- `sqIterG a (dual.getD u 0)` read from `frobSqRows` (computed directly outside the table). -/
+def frobSqAt (dual : List GF2_64) (rows : List (List GF2_64)) (a u : Nat) : GF2_64 :=
+  if a < 64 ∧ u < 64 then (rows.getD u []).getD a (GF2_64.ofNat 0)
+  else Dsig.Spine.BinPcsVerify.sqIterG a (dual.getD u (GF2_64.ofNat 0))
+
+theorem iterList_sq_getD : ∀ (n a : Nat) (d z : GF2_64), a < n →
+    (Dsig.Spine.BinPcsVerify.iterList (Dsig.Spine.BinPcsVerify.sqIterG 1) n d).getD a z =
+      Dsig.Spine.BinPcsVerify.sqIterG a d
+  | 0, _, _, _, h => absurd h (Nat.not_lt_zero _)
+  | n + 1, 0, d, _, _ => rfl
+  | n + 1, a + 1, d, z, h => by
+    show (Dsig.Spine.BinPcsVerify.iterList (Dsig.Spine.BinPcsVerify.sqIterG 1) n
+      (Dsig.Spine.BinPcsVerify.sqIterG 1 d)).getD a z = _
+    rw [iterList_sq_getD n a _ z (by omega)]
+    rfl
+
+theorem frobSqAt_eq (dual : List GF2_64) (a u : Nat) :
+    frobSqAt dual (frobSqRows dual) a u = Dsig.Spine.BinPcsVerify.sqIterG a (dual.getD u (GF2_64.ofNat 0)) := by
+  unfold frobSqAt
+  split
+  · rename_i h
+    have hu : (frobSqRows dual).getD u [] =
+        Dsig.Spine.BinPcsVerify.iterList (Dsig.Spine.BinPcsVerify.sqIterG 1) 64 (dual.getD u (GF2_64.ofNat 0)) := by
+      simp [frobSqRows, List.getD_eq_getElem?_getD, h.2]
+    rw [hu, iterList_sq_getD 64 a _ _ h.1]
+  · rfl
+
+/-- `frobTabs` with the squarings read from `rows` (`frobSqAt`). -/
+def frobTabsWith (dual : List GF2_64) (rows : List (List GF2_64)) (pows : List Nat) (pow64 : List Nat) :
+    SP (List Nat × List Nat) := do
+  let sTab ← (List.range 64).mapM fun a =>
+    SP.extLinC 0 ((List.range 64).map fun u =>
+      (pows.getD u 0, 0, gfE (frobSqAt dual rows a u)))
+  let y : BinExt320 := BinExt320.ofWords 0 1 0 0 0
+  let tTab ← (List.range 5).mapM fun b =>
+    let masks := Dsig.Spine.BinPcsVerify.dualYFrob b
+    SP.extLinC 0 ((List.range 5).flatMap fun v => (List.range 5).filterMap fun d =>
+      if (masks.getD v 0).testBit d then some (pow64.getD v 0, 0, y ^ d) else none)
+  return (sTab, tTab)
+
+set_option compiler.extract_closed false in
+/-- `frobTabs` as compiled code runs it: each `d_u^(2^a)` from `d_u^(2^(a-1))` (`frobSqRows`,
+`64 × 64` squarings, computed once per call and passed to `frobTabsWith`) instead of `a`
+squarings from `d_u` (`frobTabs`, `64 × 64 × 63 / 2`). -/
+def frobTabsF (pows : List Nat) (pow64 : List Nat) : SP (List Nat × List Nat) :=
+  frobTabsWith Dsig.Spine.BinPcsVerify.dualBasis (frobSqRows Dsig.Spine.BinPcsVerify.dualBasis) pows pow64
+
+@[csimp] theorem frobTabs_eq_frobTabsF : @frobTabs = @frobTabsF := by
+  funext pows pow64
+  simp only [frobTabs, frobTabsF, frobTabsWith, frobSqAt_eq]
+
+#assert_std_axioms frobTabs_eq_frobTabsF
+
 /-- Claims region (`colsOk`, combined lane prefix tables, starts each claim's `W` chain).
 `pP` and `pL` are arena word offsets (no byte shifts). -/
 def colsSrc (rid wId : Nat) (fd : FdShape) (la : AdvLay) (ck : QpChecks) : SemSrc :=
