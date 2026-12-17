@@ -1,5 +1,5 @@
 import PanZk.Keccak.Keccak256Slab
-import Dsig.Compiler.SlabCall
+import Dsig.Compiler.SlabRun
 
 /-!
 # `Keccak-f[1600]` as a declared coprocessor, and its 600-row slot as a gadget
@@ -156,6 +156,45 @@ theorem liftKeccakWith_complete (c : SlabCircuit) (c' : Circuit) (k : Array Nat)
       obtain ⟨rfl, rfl⟩ := h
       exact compact_complete c1 c2 hc pubIo w (lift_complete gadget (slotBases c) c c1 hl pubIo w hs)
 
-#assert_std_axioms gadget liftKeccak_carries liftKeccakWith_complete
+/-! ## Running a lifted circuit -/
+
+/-- `Keccak-f[1600]` as the function the coprocessor computes. -/
+def keccakFRun (i : List (BitVec 64)) : List (BitVec 64) :=
+  (List.range 25).map (keccakF fun j => i.getD j 0)
+
+theorem keccakFRun_det (i o : List (BitVec 64)) (h : keccakFCo.Rel i o) : o = keccakFRun i := by
+  obtain ⟨_, ho, hk⟩ := h
+  apply List.ext_getElem (by simp [keccakFRun, ho])
+  intro n h1 _
+  have hn : n < 25 := by rw [ho] at h1; exact h1
+  have := hk n hn
+  rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem h1, Option.getD_some] at this
+  simp [keccakFRun, this]
+
+/-- Every call block of a lifted circuit runs `keccakFRun`. -/
+def fns : Fns := fun _ => some keccakFRun
+
+theorem fns_ok (c : SlabCircuit) (c' : Circuit) (h : liftKeccak c = some c') : FnOk c' fns := by
+  unfold liftKeccak at h
+  cases hl : lift gadget (slotBases c) c with
+  | none => simp [hl] at h
+  | some c1 =>
+    rw [hl] at h
+    intro k b run hb hrun i o hrel
+    obtain ⟨b0, hb0, hco⟩ := compact_calls_co c1 c' h b (List.mem_of_getElem? hb)
+    rw [hco, lift_calls_co gadget (slotBases c) c c1 hl b0 hb0] at hrel
+    cases hrun
+    exact keccakFRun_det i o hrel
+
+/-- **Running a lifted circuit's definitions gives its witness**: for every satisfying witness `w`,
+the run from the input words of `w` is `w` on every word of the circuit. Who discharges `hok`:
+the emitter, which writes the definitions only when `Circuit.runOk` accepts them. -/
+theorem liftKeccak_run_eq (c : SlabCircuit) (c' : Circuit) (h : liftKeccak c = some c')
+    (inputs : List Nat) (ds : List Def) (hok : c'.runOk fns inputs ds = true)
+    (pubIo : List (BitVec 64)) (w w0 : Nat → BitVec 64) (hs : c'.Sat pubIo w)
+    (hw0 : ∀ i ∈ inputs, w0 i = w i) : ∀ k, k < c'.base.numWords → c'.run fns ds w0 k = w k :=
+  Circuit.run_eq c' fns (fns_ok c c' h) inputs ds hok pubIo w w0 hs hw0
+
+#assert_std_axioms gadget liftKeccak_carries liftKeccakWith_complete liftKeccak_run_eq
 
 end PanZk.Keccak.KeccakCall
