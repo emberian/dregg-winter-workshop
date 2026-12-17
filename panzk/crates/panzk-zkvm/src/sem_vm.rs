@@ -5783,17 +5783,53 @@ impl SemVmProgram {
         profile: BinZkProfile,
         proof: &SemVmZkProof,
     ) -> Result<ExtractedChildZkTrace, SemVmError> {
-        self.record_zk_child(stmt, profile, proof, #[cfg(test)] None)
+        self.record_zk_child(stmt, profile, proof, None)
     }
 
-    // The test-only inline book consumes the opening inside its own
-    // execution. Only this explicit branch can defer the native PCS check.
+    /// Inspect the hidden opening claims after the complete ordinary
+    /// child verification succeeds. The callback is diagnostic only.
+    /// It cannot change the verifier transcript or authorize a receipt.
+    pub fn inspect_zk_opening(
+        &self,
+        stmt: &SemVmStatement,
+        profile: BinZkProfile,
+        proof: &SemVmZkProof,
+        mut observer: impl FnMut(
+            &[(Vec<BinExt>, dsig_slab::hidden::Hid)],
+            &[dsig_binfield::zk_masks::SparseQuery],
+            &BinTranscript,
+        ),
+    ) -> Result<(BinExt, Vec<BinExt>), SemVmError> {
+        let trace = self.record_zk_child_with_observer(
+            stmt, profile, proof, None, Some(&mut observer),
+        )?;
+        Ok((trace.batch_weight, trace.code_point_rho))
+    }
+
+    // A receiver-registered opening book consumes the PCS suffix in its own
+    // execution. Only an explicitly supplied advice plan may defer the
+    // native PCS decision.
     pub(crate) fn record_zk_child(
         &self,
         stmt: &SemVmStatement,
         profile: BinZkProfile,
         proof: &SemVmZkProof,
-        #[cfg(test)] inline: Option<&std::path::Path>,
+        inline: Option<&pcs_advice::PcsAdviceSelection>,
+    ) -> Result<ExtractedChildZkTrace, SemVmError> {
+        self.record_zk_child_with_observer(stmt, profile, proof, inline, None)
+    }
+
+    fn record_zk_child_with_observer(
+        &self,
+        stmt: &SemVmStatement,
+        profile: BinZkProfile,
+        proof: &SemVmZkProof,
+        inline: Option<&pcs_advice::PcsAdviceSelection>,
+        observer: Option<&mut dyn FnMut(
+            &[(Vec<BinExt>, dsig_slab::hidden::Hid)],
+            &[dsig_binfield::zk_masks::SparseQuery],
+            &BinTranscript,
+        )>,
     ) -> Result<ExtractedChildZkTrace, SemVmError> {
         let shape = &proof.trace_shape;
         self.validate_shape(shape, true)?;
@@ -5911,6 +5947,7 @@ impl SemVmProgram {
         let (_, sq_before_cb, _) = dsig_field::duplex::duplex_tap_cursor();
         #[cfg(test)]
         let weight_check = std::env::var_os("DREGG_WEIGHT_BOOK").map(|path| (path, t.clone()));
+        let observed = observer.as_ref().map(|_| (all_sparse.len(), t.clone()));
         let (reduced, batch_q, _batch_initial, batch_weight) =
             dsig_slab::claim_batch::verify_claim_batch_hidden_with_weights(
                 &reserved, &all_claims, mask_base, &opening.batch, &mut t,
@@ -5962,23 +5999,30 @@ impl SemVmProgram {
             &[(code_point_rho.clone(), batch_final_val)],
         );
 
-        #[cfg(test)]
-        let pcs_view = query_tests::fp_pcs::prepare(
+        let pcs_view = pcs_advice::fp_pcs::prepare(
             &uplan, opening, aligned_duplex_state, &code_point_rho, batch_final_val,
             num_masks, word_claim.as_ref(), inline,
         );
+        if inline.is_some() && pcs_view.is_none() {
+            return Err(SemVmError::Opening("registered child PCS advice mismatch".into()));
+        }
 
         // The book consumes the aligned prefix. Verify the host-only PCS
         // suffix immediately on this transcript without copying the proof.
-        let check_opening = || dsig_field::duplex::without_duplex_tap(|| {
-            uplan.verify_bound(&bound, &opening.commitment, &[(rho, batch_final_val)],
-                word_claim.as_ref(), &opening.pcs, &mut t)
-        }).map_err(|e| SemVmError::Opening(format!("child PCS: {e:?}")));
-        #[cfg(not(test))]
-        check_opening()?;
-        #[cfg(test)]
+        let observe_pcs_tape = observer.is_some();
+        let check_opening = || {
+            let run = || uplan.verify_bound(&bound, &opening.commitment, &[(rho, batch_final_val)],
+                word_claim.as_ref(), &opening.pcs, &mut t);
+            let checked = if observe_pcs_tape { run() }
+                else { dsig_field::duplex::without_duplex_tap(run) };
+            checked.map_err(|e| SemVmError::Opening(format!("child PCS: {e:?}")))
+        };
         if pcs_view.is_none() {
             check_opening()?;
+        }
+
+        if let (Some(observer), Some((sparse_len, pre))) = (observer, observed) {
+            observer(&all_claims, &all_sparse[..sparse_len], &pre);
         }
 
         Ok(ExtractedChildZkTrace {
@@ -6000,7 +6044,6 @@ impl SemVmProgram {
             code_point_rho,
             opening_stmt_digest,
             coprocessors: cop_steps,
-            #[cfg(test)]
             pcs_view,
         })
     }
@@ -6067,7 +6110,6 @@ pub(crate) struct ExtractedCoprocessorStep {
 #[derive(Clone, Debug)]
 pub(crate) struct ExtractedChildZkTrace {
     pub uniform_plan: dsig_binfield::pcs::uniform::UniformPlan,
-    #[cfg(test)]
     pub pcs_view: Option<([u64;4], Vec<u64>)>,
     pub stmt_total_words: usize,
     pub a_params_off: usize,
@@ -6996,6 +7038,9 @@ pub enum SemVmProof {
 #[cfg(test)]
 #[path = "sem_vm_transcript_tests.rs"]
 mod transcript_tests;
+
+#[path = "sem_vm_pcs_advice.rs"]
+pub(crate) mod pcs_advice;
 
 #[cfg(test)]
 #[path = "sem_vm_query_tests.rs"]

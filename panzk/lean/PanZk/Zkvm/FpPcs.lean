@@ -225,6 +225,7 @@ def batchTail (rid : Nat) : SemSrc := SP.regionC rid "fp_batch_tail" 1 6 do
 
 structure Route where
   parent : Bool
+  occurrence : Option Nat
   width : Nat
   start : Nat
   stmt : Nat
@@ -273,6 +274,15 @@ def checkTail (grammars : List Grammar) (route : Route) (mode : FixedPointSemVmV
   else if mode == .holPair then
     FpBank.checkHolBatchPower en v.childCops v.cumCops v.pCops
       v.aUnifOff v.start v.nClaims v.bits count coeff lambda scale
+  else if mode == .parallel then
+    let mut hits := (← SP.const 0#64)
+    for g in grammars.filter (·.bits == route.width) do
+      let selected ← SP.and en (← SP.and (← SP.eq count (← SP.const (BitVec.ofNat 64 g.masks)))
+        (← SP.eq v.nClaims (← SP.const (BitVec.ofNat 64 g.claims))))
+      FpBank.checkRegisteredWithTwist g.runs selected v.childCops v.cumCops v.pCops
+        v.aUnifOff v.start v.nClaims v.bits count coeff lambda scale
+      hits ← SP.add hits selected
+    SP.trapIf (← SP.neZero (← SP.xor hits en))
   else if route.parent || route.width == 20 || upgrade then
     FpBank.checkBatchPower route.parent upgrade en v.childCops v.cumCops v.pCops
       v.aUnifOff v.start v.nClaims v.bits count coeff lambda scale
@@ -292,6 +302,7 @@ def inlineBook (leaf : Row) (parents : List Row) (leafMode : FixedPointSemVmVeri
   let parent := FixedPointSemVmVerifier.fixedPointSemVmVerifierBook
   let mut regions := parent.srcs
   let mut plans : List Route := []
+  let mut position := 0
   for (isParent, r) in ((leaf :: extraLeaves).map (false, ·) ++ parents.map (true, ·)) do
     let p := txPlan r (.bound .merged) 1
     let start := regions.length
@@ -302,19 +313,30 @@ def inlineBook (leaf : Row) (parents : List Row) (leafMode : FixedPointSemVmVeri
     let fs := fcShape r p
     let fd := fdShape r p
     let la : AdvLay := ⟨2 ^ (fs.fv + fs.lir), fd.K⟩
-    plans := ⟨isParent, r.bitVars, start, stmtCell p.arena r.folds.length, pad,
+    plans := ⟨isParent, (if leafMode == .parallel && !isParent then some position else none),
+      r.bitVars, start, stmtCell p.arena r.folds.length, pad,
       qpHdr p.arena + 4 * r.folds.length, la.fe + 3, 6 + 3 * chunks fd * chunkSize fd⟩ :: plans
     regions := regions ++ FpPcsLink.relocate start child
+    position := position + 1
   let routes := plans
+  let sharedTail := leafMode == .parallel &&
+    match routes.find? (fun r => !r.parent) with
+    | none => false
+    | some shared => (routes.filter (fun r => !r.parent)).all (fun r =>
+        r.width == shared.width && r.pad == shared.pad &&
+        r.fcCell == shared.fcCell && r.bankOffset == shared.bankOffset &&
+        r.coeffOffset == shared.coeffOffset)
   let tailId := regions.length
   let check : FixedPointSemVmVerifier.OpeningCheck := fun v ordinary acc => do
     let base := v.base
     let z ← SP.const 0#64
     let two ← SP.const 2#64
-    let leafRole ← SP.isZero v.secondRoute
-    let parentRole ← SP.bit0 v.secondRoute
+    let leafRole ← if leafMode == .parallel then SP.isZero (← SP.shr v.secondRoute 1) else SP.isZero v.secondRoute
+    let parentRole ← if leafMode == .parallel then SP.bit0 (← SP.shr v.secondRoute 1) else SP.bit0 v.secondRoute
     let chain ← SP.bit0 v.mode
-    let enabled ← if parents.isEmpty && leafMode != .journal then SP.and chain leafRole else pure chain
+    let enabled ← if leafMode == .parallel then
+        SP.and (← SP.isZero chain) leafRole
+      else if parents.isEmpty && leafMode != .journal then SP.and chain leafRole else pure chain
     -- Validate the relocation before following pFC from its header.
     SP.trapIf (← orAll [← SP.bit0 base, ← SP.neZero (← SP.shr base 32),
       ← SP.and (← SP.isZero enabled) (← SP.neZero base),
@@ -324,11 +346,20 @@ def inlineBook (leaf : Row) (parents : List Row) (leafMode : FixedPointSemVmVeri
     for route in routes do
       let role := if route.parent then parentRole else leafRole
       let sameWidth ← SP.eq v.bits (← SP.const (BitVec.ofNat 64 route.width))
-      let active ← SP.and enabled (← SP.and role sameWidth)
-      checkTail grammars route leafMode tailId active v
+      let samePosition ← match route.occurrence with
+        | none => SP.const (BitVec.allOnes 64)
+        | some i => SP.eq v.secondRoute (← SP.const (BitVec.ofNat 64 i))
+      let active ← SP.and enabled (← SP.and role (← SP.and sameWidth samePosition))
+      if !sharedTail then
+        checkTail grammars route leafMode tailId active v
       let _ ← FpPcsLink.checkBound route.start route.stmt active base ordinary (d0,d1,d2,d3)
       matched ← SP.add matched active
     SP.trapIf (← SP.neZero (← SP.xor enabled matched))
+    -- Both parallel q22 occurrences have the same bank layout. Check the
+    -- selected child's bank once after the exact-one occurrence match.
+    if sharedTail then
+      if let some route := routes.find? (fun r => !r.parent) then
+        checkTail grammars route leafMode tailId enabled v
     let extended ← FixedPointSemVmVerifier.ts12Al (acc.getD 0 z) (acc.getD 1 z)
       (acc.getD 2 z) (acc.getD 3 z) d0 d1 d2 d3
     (List.range 4).mapM fun j => SP.mux enabled (extended.getD j z) (acc.getD j z)
@@ -337,6 +368,7 @@ def inlineBook (leaf : Row) (parents : List Row) (leafMode : FixedPointSemVmVeri
       | .upgrade _ => "fixed_point_with_upgrade_opening"
       | .holPair => "fixed_point_with_hol_pair"
       | .journal => "fixed_point_statement_journal"
+      | .parallel => "fixed_point_with_parallel_opening"
       | .transition => if parents.isEmpty then "fixed_point_with_leaf_opening" else "fixed_point_with_both_openings"
     srcs := (regions ++ [batchTail tailId]).set 3 (FixedPointSemVmVerifier.fpChildPlanRowWith (some check) leafMode) }
 
@@ -400,11 +432,29 @@ The caller remains responsible for the cryptographic schedule. -/
 def main (args : List String) : IO Unit := do
   let positional := args.head? == some "--positional"
   let args := if positional then args.tail else args
-  unless !positional || ["--inline", "--hol-pair", "--upgrade", "--journal"].contains (args.headD "") do
+  unless !positional || ["--inline", "--hol-pair", "--upgrade", "--journal", "--parallel"].contains (args.headD "") do
     throw (IO.userError "--positional requires a registered opening book")
   if args.head? == some "--journal" then
     let _ :: dest :: paths :: schedules := args | throw (IO.userError "expected --journal dir grammar[,grammar...] [parentBits/queries...]")
     return ← PanZk.Zkvm.FpPcs.emitJournal dest (paths.splitOn ",") schedules positional
+  if args.head? == some "--parallel" then
+    let [_, dest, bits, queries, grammarPaths] := args
+      | throw (IO.userError "expected --parallel directory bits queries grammar[,grammar...]")
+    let row ← PanZk.Zkvm.FpPcs.parseRow bits queries
+    let mut registered : List PanZk.Zkvm.FpPcs.Grammar := []
+    for path in grammarPaths.splitOn "," do
+      let some g := PanZk.Zkvm.FpPcs.grammar (← IO.FS.readFile path)
+        | throw (IO.userError s!"invalid parallel grammar {path}")
+      unless g.bits == row.bitVars && g.queries == row.queries do
+        throw (IO.userError "parallel grammar does not match PCS schedule")
+      if registered.any (fun p => p.masks == g.masks && p.claims == g.claims) then
+        throw (IO.userError "ambiguous parallel grammars")
+      registered := registered ++ [g]
+    PanZk.Zkvm.FpPcs.emit dest row (Nat.log2 (row.queries + 1) + 1) false true
+    let book := PanZk.Zkvm.FpPcs.inlineBook row [] .parallel positional registered [row]
+    IO.FS.writeBinFile s!"{dest}/fp_with_leaf.sembook" (PanZk.Zkvm.SemVmRegionsEmit.encodeSemBook book)
+    IO.println s!"Emitted {book.name} with {book.srcs.length} regions"
+    return
   let pair := args.head? == some "--hol-pair"
   if pair || args.head? == some "--upgrade" then
     let [_, dest] := args | throw (IO.userError "expected --hol-pair or --upgrade and directory")

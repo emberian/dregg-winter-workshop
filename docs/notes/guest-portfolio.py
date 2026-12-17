@@ -11,12 +11,12 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 
 
-def libraries(build, selected, extra=()):
+def libraries(build, selected):
     # The filename hashes are not the fingerprints. Match the exact dependency
     # fingerprints of the chosen crate, so parallel feature builds cannot mix.
     fp = build / ".fingerprint"
     deps = build / "deps"
-    wanted = {"dsig_binfield", "dsig_slab", "panzk_zktls", *extra}
+    wanted = {"dsig_binfield", "dsig_slab", "panzk_zktls"}
     candidates = []
     for path in fp.glob("panzk-zkvm-*/lib-panzk_zkvm.json"):
         suffix = path.parent.name.split("-")[-1]

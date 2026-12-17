@@ -1,11 +1,69 @@
 # Parallel child PCS inside the fixed-point book
 
-16 December 2026. This is an unfinished registered route for the real
-four-shard RAM fixture. It concerns the q22 Qrom148 openings of the two
-leaves in each first-level parent. The existing 13-region book still
-uses native child PCS verification in ordinary production.
+16 December 2026. The registered production route verifies both q22
+Qrom148 leaf PCS openings inside each first-level parent of the real
+four-shard RAM fixture. The ordinary 13-region book remains available.
 
-## What the diagnostic established
+## Accepted production route
+
+The 48-region Lean book and its q22 plan bytes are pinned under
+`panzk/crates/panzk-zkvm/artifacts/sem_vm/fp_parallel_q22/`; `digests.txt`
+records their exact lengths, SHA-256 hashes and the book's 48-byte SemVM
+digest. The same directory retains both verifier-owned 21-run grammars
+used during emission. The receiver selects that book and retains its digest before
+receiving a proof. `FixedPointRegistration::from_book` checks the pin,
+and the issuer hashes both plan files at registration and checks the
+identical bytes when constructing advice. An absent or changed plan
+fails rather than falling back to a native child PCS decision.
+
+The book has two positional q22 verifier ranges, one per leaf. It
+authenticates the verifier transcript and opening view, checks the
+21-run grammar selected by the authenticated mask count, the exact
+query ordinal `Q = 223`, every registered product-pair bank scale, and
+the 22-round reverse ClaimBatch bank-tail relation. The RAM leaf also
+has a following Twist descriptor; that descriptor is counted and pinned
+separately from the 21 SemVM runs. Native diagnostics on the two leaf
+shapes independently confirmed the per-run scales and final λ²²³.
+
+A non-test Rust issuer produced a two-level parent from four real RAM
+shards using `fold_leaves_into_closed_fixed_point_zk_registered`. A fresh
+receiver process, given only its own book, retained digest, public
+frontier and the latest receipt, accepted it. The full source tree
+preflight was skipped on this registered route. The accepted bytes and
+logs are in `/tmp/dww-fp-full-accept2.Udxc6mQ4/`.
+
+| Complete local run | Ordinary 13-region book | Registered full-tail book |
+| --- | ---: | ---: |
+| Root receipt | 989,176 B | 1,074,496 B |
+| Cold root verification | 54 ms | 67.8 ms |
+| Registered issuer, four shards | — | 101.6 s |
+
+The full-tail receipt is 85,320 B larger than the ordinary receipt.
+These are complete randomized runs, not a component-level wire saving
+measurement. The same non-test issuer with the earlier no-tail book
+produced a 1,067,608 B control receipt that a fresh verifier accepted;
+the sound full-tail book added 6,888 B to that control. The registered
+issuer makes **zero native leaf PCS suffix
+decisions** for its four q22 leaves. It still performs four native Twist
+turn verifications, replays the four leaf SemVM coprocessor transcripts
+and ClaimBatch proofs to construct authenticated advice, natively
+verifies the two recursive child PCS openings at the root, and decides
+their public matrix groups. The fresh receiver verifies the one top
+SemVM proof and its terminal public matrix claims. It does not receive
+or traverse the four child receipts.
+
+This is a real recursive child subclaim, not yet a closed general
+recursion theorem. `FixedPointLeafSound.Q22BookExtraction` remains the
+weakest-precondition bridge from successful emitted-book execution to
+the two checked child batch relations and frontier fields.
+`FpTwistSource.Q22TwistExtraction` and the Twist continuation/PCS
+soundness needed to remove the four native Twist checks are also open.
+Rust lowering, primitive opening soundness, the Fiat–Shamir good event
+and full correlated hiding of the four child proofs, two parents and
+root remain explicit assumptions or obligations. The two root-level
+recursive child PCS checks are another concrete migration target.
+
+## Earlier diagnostic that found the route
 
 The q22 leaf has a `[5,2]` fold schedule and 190 PCS queries. Its
 standalone opening book and a relocated one-child caller both accepted
@@ -39,27 +97,15 @@ recursive child PCS openings still receive native decisions. Twist,
 child coprocessor replay, public matrix evaluation and the rest of the
 SemVM transcript remain outside this inline PCS subclaim.
 
-## Why the route is still blocked
+## Historical bank-tail blocker and repair
 
-The full q22 `FpPcs.checkTail` checks a reverse ClaimBatch bank
-coefficient recurrence. Its header checks, mask count, pad width and
-λ-to-scale nonzero condition all passed on the real parent. Adding the
-reverse recurrence caused the honest book to trap. A native diagnostic
-read the actual 22 coefficient pairs from the opening advice, inverted
-`UniformPlan::code_point` to recover the actual round challenges, and
-found that every pair satisfies the same formula
-`c2 = c0·ρ·(1+ρ)`. The mismatch is in the book's pointer or challenge
-handoff. Omitting this recurrence for admission would leave the bank
-coefficient source insufficiently constrained.
-
-The route also remains test-only. `sem_vm_query_tests::fp_pcs::prepare`
-constructs its opening advice, and `record_zk_child` skips native PCS
-only under the explicit test registration. Moving that advice
-constructor into a production module and selecting its Lean book from
-a receiver-pinned registration are required before ordinary admission
-can use it. No host-supplied ClaimBatch weight or offset was removed.
-
-Joint hiding is not established by these runs. The four child proofs,
-their opening views, the two parents and root form one correlated
-release. Any hiding claim must cover their commitments, roots,
-challenge retries and complete PCS messages together.
+The diagnostic initially omitted the reverse ClaimBatch coefficient
+recurrence and therefore could not authorize the PCS subclaim. The full
+book first trapped because its parent row disabled the coprocessor
+descriptor pointer read in parallel mode. After that read was enabled,
+the registered grammar compared all 22 RAM child coprocessors with its
+21 SemVM runs, overlooking the following Twist descriptor. The final
+book authenticates that extra family-10 descriptor and retains the
+complete bank-tail recurrence. The accepted production receipt above
+uses this repaired relation. No host-supplied ClaimBatch weight or
+offset was removed in this step.

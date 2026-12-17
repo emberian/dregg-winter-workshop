@@ -7,6 +7,16 @@ trace shape. One unused private Arena bit differs at committed word
 one change to the masked witness could preserve all measured verifier
 equations on that tape.
 
+The [native example](../../panzk/crates/panzk-zkvm/examples/guest_opening.rs)
+uses a read-only SemVM callback after complete child verification. It
+requires no generated verifier copy. Run the scoped Rust example under
+both profiles.
+
+```sh
+DSIG_THREADS=2 cargo run --offline --locked -j2 -p panzk-zkvm --example guest_opening
+DSIG_THREADS=2 cargo run --offline --locked -j2 -p panzk-zkvm --example guest_opening -- --qrom148
+```
+
 For each tape, the answer was yes across all 15 hidden claims, 61 sparse
 bank checks, 21 ClaimBatch round pairs, the folded WordClaim, every
 first-stage fiber, 64 clear lanes and the final clear evaluation. The

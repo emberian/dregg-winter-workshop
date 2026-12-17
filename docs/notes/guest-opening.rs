@@ -121,7 +121,13 @@ pub fn main() {
         let (proof, pt) = with_duplex_tap(|| book.prove_zk(exec, profile, [0; 32]).unwrap());
         let bytes = proof.to_bytes();
         let proof = SemVmZkProof::from_bytes(&bytes).unwrap();
-        let (_, vt) = with_duplex_tap(|| book.verify_zk(&a.statement, profile, &proof).unwrap());
+        let mut captured = None;
+        let ((batch_weight, code_point_rho), vt) = with_duplex_tap(|| {
+            book.inspect_zk_opening(&a.statement, profile, &proof, |claims, sparse, pre| {
+                captured = Some(observe(claims, sparse, pre));
+            })
+            .unwrap()
+        });
         let recipe = book
             .zk_successor(&a.statement, &proof.trace_shape, profile)
             .unwrap();
@@ -195,19 +201,18 @@ pub fn main() {
                 .all(|range| range.end <= j / width * width
                     || range.start >= (j / width + 1) * width)
         );
-        let observer = crate::sem_vm::SemVmProgram::from_lean_book_bytes(raw)
-            .unwrap()
-            .with_hash_kind(crate::sem_vm::HashSpongeKind::Keccak256);
-        let own = observer
-            .execute(0, 17, 0, 2, root, vec![100, 0, 0, 0, 17, 19, 23, 29, 0, 0])
-            .unwrap();
-        let owned = crate::sem_vm::SemVmZkProof::from_bytes(&bytes).unwrap();
-        let (observed, _) = with_duplex_tap(|| {
-            observer
-                .verify_zk_and_record(&own.statement, profile, &owned)
-                .unwrap()
+        let mut damaged = proof.clone();
+        let ZkSlabOpening::Uniform(opening) = &mut damaged.opening;
+        opening.pcs.final_coeffs[0] ^= BinExt::ONE;
+        let mut called_on_failure = false;
+        let (bad, _) = with_duplex_tap(|| {
+            book.inspect_zk_opening(&a.statement, profile, &damaged, |_, _, _| {
+                called_on_failure = true;
+            })
         });
-        let (claims, sparse, gamma, pre) = CLAIMS.take().unwrap();
+        assert!(bad.is_err());
+        assert!(!called_on_failure, "diagnostic callback authorized a failed opening");
+        let (claims, sparse, gamma, pre) = captured.take().unwrap();
         let mut power = BinExt::ONE;
         let mut weight = BinExt::ZERO;
         let mut touched = Vec::new();
@@ -221,8 +226,8 @@ pub fn main() {
             power *= gamma;
         }
         assert_eq!(touched, [(3, 1)]);
-        assert_eq!(weight, observed.batch_weight);
-        assert_eq!(observed.code_point_rho, plan.code_point(&rho));
+        assert_eq!(weight, batch_weight);
+        assert_eq!(code_point_rho, plan.code_point(&rho));
         println!("{} claims, affected claim #3", claims.len());
         let mut batch = Batch::new(
             reserved,
@@ -417,10 +422,11 @@ fn test(plan: &UniformPlan, queries: &[usize], rho: &[BinExt], data: &[u64], bat
 use dsig_slab::{claim_batch::ClaimView, hidden::Hid};
 type Claims = Vec<(Vec<BinExt>, Hid)>;
 type Observation = (Claims, Vec<SparseQuery>, BinExt, BinTranscript);
-thread_local! {
-    static CLAIMS: std::cell::Cell<Option<Observation>> = const{std::cell::Cell::new(None)};
-}
-pub fn observe(claims: &[(Vec<BinExt>, Hid)], sparse: &[SparseQuery], pre: BinTranscript) {
+fn observe(
+    claims: &[(Vec<BinExt>, Hid)],
+    sparse: &[SparseQuery],
+    pre: &BinTranscript,
+) -> Observation {
     let mut t = pre.clone();
     let gamma = dsig_field::duplex::without_duplex_tap(|| {
         t.absorb_count(b"dsig-slab/claim-batch/v1", claims.len());
@@ -429,7 +435,7 @@ pub fn observe(claims: &[(Vec<BinExt>, Hid)], sparse: &[SparseQuery], pre: BinTr
         }
         t.challenge_ext()
     });
-    CLAIMS.set(Some((claims.to_vec(), sparse.to_vec(), gamma, pre)));
+    (claims.to_vec(), sparse.to_vec(), gamma, pre.clone())
 }
 
 use dsig_binfield::{BinTranscript, ext::pair_products_c02, poly::fold, zk_masks::SparseQuery};
