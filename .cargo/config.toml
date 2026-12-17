@@ -1,0 +1,9 @@
+# x86-64 builds assume PCLMULQDQ (carry-less multiply; every x86-64 CPU since 2010 has it), so
+# the GF(2^64) multiply of dsig-binfield is inlined at its call sites instead of reached through
+# a `#[target_feature]` function: 0.98 ns instead of 2.0 ns for the carry-less product on a
+# Ryzen AI 9 HX 370. The wider kernels (VPCLMULQDQ, AVX2, AVX-512, GFNI) are still chosen at run
+# time. aarch64 and wasm32 builds are unaffected: this table matches x86-64 targets only.
+#
+# An environment RUSTFLAGS replaces these flags; a script that sets it must repeat the feature.
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-C", "target-feature=+pclmulqdq"]
