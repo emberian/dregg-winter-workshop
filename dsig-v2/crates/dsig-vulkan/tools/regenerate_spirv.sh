@@ -1,10 +1,28 @@
 #!/bin/sh
-# Recompile the shader sources and Merkle variants to shaders/*.spv (checked in; the crate embeds them with
+# Recompile the shader sources and Merkle variants to shaders/*.spv (the crate embeds them with
 # include_bytes! and builds without glslang). Requires glslangValidator and spirv-val on PATH.
-# Usage: tools/regenerate_spirv.sh [--check]   (--check: compile to a temp dir and compare)
+# The bytes depend on the glslang release: shaders/GLSLANG_VERSION names the one that wrote them
+# (glslang 14.3.0 reproduces them exactly; 16.x writes different, equally valid modules).
+# Usage: tools/regenerate_spirv.sh [--check] [--out DIR]
+#   --check     compile to a temp dir and compare with shaders/*.spv
+#   --out DIR   write the .spv files to DIR instead of shaders/ (scripts/emit-all)
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
-mode=${1:-write}
+mode=write
+out=$root/shaders
+while [ $# -gt 0 ]; do
+    case $1 in
+        --check) mode=--check ;;
+        --out) out=$2; shift ;;
+        *) echo "usage: tools/regenerate_spirv.sh [--check] [--out DIR]" >&2; exit 2 ;;
+    esac
+    shift
+done
+installed=$(glslangValidator --version | head -n 1)
+if [ "$installed" != "$(cat "$root/shaders/GLSLANG_VERSION")" ]; then
+    echo "note: $installed, shaders/GLSLANG_VERSION is $(cat "$root/shaders/GLSLANG_VERSION")" >&2
+fi
+mkdir -p "$out"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 status=0
@@ -19,7 +37,7 @@ compile() {
             status=1
         fi
     else
-        cp "$tmp/$output.spv" "$root/shaders/$output.spv"
+        cp "$tmp/$output.spv" "$out/$output.spv"
     fi
 }
 for src in "$root"/shaders/*.comp; do
@@ -29,7 +47,7 @@ for src in "$root"/shaders/*.comp; do
         merkle_leaf|merkle_node) compile "salted_$name" -DTREE_SALTED=1 ;;
     esac
 done
-if [ "$mode" != "--check" ]; then
-    glslangValidator --version | head -n 1 > "$root/shaders/GLSLANG_VERSION"
+if [ "$mode" != "--check" ] && [ "$out" = "$root/shaders" ]; then
+    echo "$installed" > "$root/shaders/GLSLANG_VERSION"
 fi
 exit $status
