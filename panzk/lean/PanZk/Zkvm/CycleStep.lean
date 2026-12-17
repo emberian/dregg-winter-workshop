@@ -167,6 +167,20 @@ def StepKey.Holds (perm : List UInt64 → List UInt64) (k : StepKey) (kb : Diges
 
 /-! ## What a Step shell reads from its table -/
 
+/-- Lane `l` of a line segment. -/
+def lane (w : Seg) (l : Nat) : E := Dsig.Sheetpan.LineSound.C reading w l
+
+/-- The claim at lanes `o + i` of a line segment: 222 coordinates, the mix
+    and the value. -/
+def claimAt (w : Seg) (o : Nat) : Carry ι := ⟨fun i => lane w (o + i.val), lane w (o + 222), lane w (o + 223)⟩
+
+/-- The quotient's 80 coefficients. -/
+def quot (w : Seg) : List E := (List.range 80).map fun i => lane w (Line.quot + i)
+
+theorem quot_length (w : Seg) : (quot w).length = 80 := by simp [quot]
+
+
+
 /-- The kind a kind word names: 0 a leaf, 1 a Step, 2 a Join over closed
     receipts, 3 a shared-opening Join. -/
 def kindOf (v : UInt64) : Kind :=
@@ -177,7 +191,7 @@ namespace Segs
 variable (s : Segs)
 
 /-- Lane `l` of the line segment. -/
-def C (l : Nat) : E := Dsig.Sheetpan.LineSound.C reading s.line l
+def C (l : Nat) : E := lane s.line l
 
 /-- The fold challenge and the projection challenge. -/
 def t : E := s.C Line.chal
@@ -185,12 +199,12 @@ def b : E := s.C (Line.fresh + 222)
 
 /-- The fresh point and the fresh claim. -/
 def point : ι → E := fun i => s.C (Line.fresh + i.val)
-def fresh : Carry ι := ⟨s.point, s.b, s.C (Line.fresh + 223)⟩
+def fresh : Carry ι := claimAt s.line Line.fresh
 
 /-- The quotient's 80 coefficients. -/
-def quotient : List E := (List.range 80).map fun i => s.C (Line.quot + i)
+def quotient : List E := quot s.line
 
-theorem quotient_length : s.quotient.length = 80 := by simp [quotient]
+theorem quotient_length : s.quotient.length = 80 := quot_length s.line
 
 /-- The child's statement words as its pins in the main segment hold them. -/
 def pins (pw : Nat) : Nat → UInt64 := fun i => s.main (pinAt pw i)
@@ -283,6 +297,91 @@ theorem selector {b : Prop} [Decidable b] (w : Seg) (l : Nat) (u : UInt64) (h0 :
   · simp only [hb, ite_false] at hu ⊢
     obtain rfl := word_eq (n := 0) hu; exact ofWords_zero
 
+/-! ## Claims on a line segment -/
+
+theorem lane_eq (w : Seg) (l : Nat) : lane w l = ext5 w (8 * l) := C_eq w l
+
+/-- Two lanes are equal when their five limbs are. -/
+theorem lane_link {w v : Seg} {a b : Nat} (h : ∀ k < 5, w (8 * a + k) = v (8 * b + k)) : lane w a = lane v b := by
+  rw [lane_eq, lane_eq]; exact ext5_congr h
+
+/-- Two claims are equal when the limbs of their 224 lanes are. -/
+theorem claim_link {w v : Seg} {a b : Nat} (h : ∀ j < 224, ∀ k < 5, w (8 * a + 8 * j + k) = v (8 * b + 8 * j + k)) :
+    claimAt w a = claimAt v b := by
+  have l : ∀ j < 224, lane w (a + j) = lane v (b + j) := fun j hj =>
+    lane_link fun k hk => by rw [Nat.mul_add, Nat.mul_add]; exact h j hj k hk
+  simp only [claimAt]
+  congr 1
+  · funext i; exact l i.val (by omega)
+  · exact l 222 (by decide)
+  · exact l 223 (by decide)
+
+/-- A claim is the carry of statement words `x` from `p` when the limbs of
+    its 224 lanes are those words. -/
+theorem carry_link {w : Seg} {x : Nat → UInt64} {a p : Nat}
+    (h : ∀ j < 224, ∀ k < 5, w (8 * a + 8 * j + k) = x (p + 5 * j + k)) : claimAt w a = carryOf x p := by
+  have l : ∀ j < 224, lane w (a + j) = ext5 x (p + 5 * j) := fun j hj => by
+    rw [lane_eq]; exact ext5_congr fun k hk => by rw [Nat.mul_add]; exact h j hj k hk
+  simp only [claimAt, carryOf]
+  congr 1
+  · funext i; exact l i.val (by omega)
+  · exact l 222 (by decide)
+  · exact l 223 (by decide)
+
+/-- **One fold's rows on its line.** For every table whose rows satisfy the
+    fold piece on line segment `w`, the lanes of `w` satisfy `Rows` between
+    its old, fresh and folded claims at its weight, correction, challenge,
+    quotient, Horner lanes and interpolated answer. `h` is discharged by
+    `RowSimdBinExtCo` on the key `line_gate::build` registers. -/
+theorem fold_rows (w : Seg) (h : fold.Holds reading (segsOf [w])) :
+    Rows (claimAt w Line.old) (claimAt w Line.fresh) (claimAt w Line.out) (lane w Line.weight) (lane w Line.corr)
+      (lane w Line.chal) (quot w) (fun i => lane w (Line.horner + i)) (lane w Line.line) := by
+  have eqs : Dsig.Sheetpan.LineSound.Eqs (lane w) 224 80 :=
+    Dsig.Sheetpan.LineSound.eqs (ps := [224, 80]) reading_lawful (by decide) h
+  refine ⟨eqs.given, fun j => eqs.coords j.val (by omega), eqs.coords 222 (by decide), eqs.answer, ?_, ?_, ?_⟩
+  · rw [quot_length]; exact eqs.stop
+  · intro i hi
+    rw [quot_length] at hi
+    simp only [quot, List.getElem_map, List.getElem_range]
+    exact eqs.chain i hi
+  · have := eqs.final
+    simp only [Nat.reduceSub] at this
+    show (lane w Line.chal + Dsig.BinField.sqIter (lane w Line.chal) 1) * lane w (Line.horner + 0) =
+      lane w (Line.out + 223) + lane w Line.line
+    rw [← this, Nat.add_zero]
+    show (lane w Line.chal + lane w Line.chal * lane w Line.chal) * _ = _
+    grind
+
+/-- **A merge's rows.** For every table whose rows satisfy the fold piece on
+    line segment `w`, `Rows` holds between its old, fresh and folded claims
+    at weight the fresh claim's value and correction zero, the form of
+    `Merges`: a merge projects no fresh query. `h` as in `fold_rows`. -/
+theorem merge_rows (w : Seg) (h : fold.Holds reading (segsOf [w])) :
+    Rows (claimAt w Line.old) (claimAt w Line.fresh) (claimAt w Line.out) (claimAt w Line.fresh).val 0
+      (lane w Line.chal) (quot w) (fun i => lane w (Line.horner + i)) (lane w Line.line) := by
+  have r := fold_rows w h
+  refine ⟨?_, r.coords, r.proj, r.answer, r.stop, r.horner, r.final⟩
+  have := reading_lawful.char2 (claimAt w Line.fresh).val
+  grind
+
+/-- The selector coordinates of a fresh point whose selector lanes hold the
+    gate's selector words of a kind word `kw`. -/
+theorem flag_of (w : Seg) (kw lw hw : UInt64) (bLo : w ((Line.fresh + 220) * 8) = lw)
+    (bHi : w ((Line.fresh + 221) * 8) = hw)
+    (fLo : ∀ j, 1 ≤ j → j < 5 → w ((Line.fresh + 220 + 0) * 8 + j) = 0)
+    (fHi : ∀ j, 1 ≤ j → j < 5 → w ((Line.fresh + 220 + 1) * 8 + j) = 0)
+    (kinds : word kw = 0#64 ∨ word kw = 1#64 ∨ word kw = 2#64 ∨ word kw = 3#64)
+    (hl : word lw = if word kw = 1#64 ∨ word kw = 3#64 then 1#64 else 0#64)
+    (hh : word hw = if word kw = 2#64 ∨ word kw = 3#64 then 1#64 else 0#64) :
+    lane w (Line.fresh + 220) = (kindOf kw).lo ∧ lane w (Line.fresh + 221) = (kindOf kw).hi := by
+  rw [lane_eq, lane_eq]
+  have vlo := selector w (Line.fresh + 220) lw (by rw [Nat.mul_comm]; exact bLo)
+    (fun j h1 h2 => by rw [Nat.mul_comm]; simpa using fLo j h1 h2) hl
+  have vhi := selector w (Line.fresh + 221) hw (by rw [Nat.mul_comm]; exact bHi)
+    (fun j h1 h2 => by rw [Nat.mul_comm]; simpa [Nat.add_assoc] using fHi j h1 h2) hh
+  rw [vlo, vhi]
+  rcases kinds with h | h | h | h <;> rw [word_eq h] <;> simp [kindOf, Kind.lo, Kind.hi, word] <;> decide
+
 /-- The registered Base digest at the gate's Base words: what `Line.Fixed`
     at `fixedPs words kb` gives, for every table satisfying its word rows. -/
 theorem fixed_base (words : Nat) (kb : Digest) (c : Seg) (hW : (fixed words kb).WordsHold ops (segsOf [c])) :
@@ -366,8 +465,6 @@ theorem step_field (perm : List UInt64 → List UInt64) {A : Type} (e : Experime
   obtain ⟨hW, hL, hP, hX, hG, hFx, hF, hB, hBW, hA, hPub⟩ := hH
   have rel := step_one perm sk.c sk.p sk.hs sk.y (segsOf [s.work, s.tree, s.main]) x hmul hk1 hs0 hlen hports
     hW hL hP hX
-  have eqs : Dsig.Sheetpan.LineSound.Eqs s.C 224 80 :=
-    Dsig.Sheetpan.LineSound.eqs (ps := [224, 80]) reading_lawful (by decide) hF
   have bnd := Dsig.Sheetpan.LineSound.bound (ps := sk.bindParams) _ hB.2
   have flg := Dsig.Sheetpan.LineSound.flagged (ps := sk.bindParams) ops ops_zero _ hBW
   have ans := Dsig.Sheetpan.LineSound.answered [sk.static, sk.weight] _ hA
@@ -388,47 +485,18 @@ theorem step_field (perm : List UInt64 → List UInt64) {A : Type} (e : Experime
   have aW : ∀ i < 5, s.line (8 * Line.weight + i) = s.claims (sk.weight + i) := ans.2
   have pSize : ∀ i < 5, x (sk.base + 27 - 5 + i) = s.counter (41 + i) := pub.2.1
   have pCarry : ∀ j < 224, ∀ i < 5, x (sk.base + 27 + 5 * j + i) = s.line (8 * Line.out + 8 * j + i) := pub.2.2
-  -- Cells of the line segment.
-  have cell : ∀ l, s.C l = ext5 s.line (8 * l) := fun l => C_eq s.line l
-  have hprev : ∀ j < 224, ext5 (s.pins sk.y.pinWord) (sk.base + 27 + 5 * j) = s.C j := fun j hj => by
-    rw [cell]; refine ext5_congr fun i hi => ?_
-    simp only [Segs.pins]; rw [Nat.add_assoc (sk.base + 27)]; exact (bCarry j hj i hi).symm
-  have hout : ∀ j < 224, ext5 x (sk.base + 27 + 5 * j) = s.C (Line.out + j) := fun j hj => by
-    rw [cell]; refine ext5_congr fun i hi => ?_
-    rw [pCarry j hj i hi]; congr 1; simp only [Line.out, Line.cap]; omega
-  have hw : sk.weightOf s = s.C Line.weight := by
-    rw [cell]; exact ext5_congr fun i hi => (aW i hi).symm
-  have hc : sk.corrOf s = s.C Line.corr := by
-    rw [cell]; exact ext5_congr fun i hi => (aC i hi).symm
-  -- The fold.
-  have rows : Rows (sk.prev s) s.fresh (carryOf x (sk.base + 27)) (sk.weightOf s) (sk.corrOf s) s.t s.quotient
-      (fun i => s.C (Line.horner + i)) (s.C Line.line) := by
-    have co := eqs.coords
-    simp only [Line.old, Nat.zero_add] at co
-    refine ⟨?_, fun j => ?_, ?_, ?_, ?_, fun i hi => ?_, ?_⟩
-    · have g := eqs.given
-      rw [hw, hc]; exact g
-    · have := co j.val (by have := j.isLt; omega)
-      simp only [StepKey.prev, carryOf, Segs.fresh, Segs.point, Segs.t, hprev j.val (by omega),
-        hout j.val (by omega)]
-      exact this
-    · have := co 222 (by decide)
-      simp only [StepKey.prev, carryOf, Segs.fresh, Segs.b, Segs.t, hprev 222 (by decide), hout 222 (by decide)]
-      exact this
-    · have := eqs.answer
-      simp only [Line.old, Nat.zero_add] at this
-      simp only [StepKey.prev, carryOf, Segs.fresh, Segs.t, hprev 223 (by decide)]
-      exact this
-    · simp only [s.quotient_length]; exact eqs.stop
-    · rw [s.quotient_length] at hi
-      have := eqs.chain i hi
-      simp only [Segs.quotient, List.getElem_map, List.getElem_range, Segs.t]
-      exact this
-    · have := eqs.final
-      simp only [carryOf, hout 223 (by decide), Segs.t]
-      rw [← this]
-      show (s.C Line.chal + s.C Line.chal * s.C Line.chal) * _ = _
-      grind
+  -- The fold: its old claim is the pinned carry, its folded claim the
+  -- statement's, its answers the child verifier's.
+  have hprev : claimAt s.line Line.old = sk.prev s := carry_link fun j hj i hi => by
+    simp only [Line.old, Nat.mul_zero, Nat.zero_add]
+    rw [bCarry j hj i hi]; simp only [Segs.pins, Nat.add_assoc]
+  have hout : claimAt s.line Line.out = carryOf x (sk.base + 27) := carry_link fun j hj i hi => (pCarry j hj i hi).symm
+  have hw : lane s.line Line.weight = sk.weightOf s := by
+    rw [lane_eq]; exact ext5_congr fun i hi => aW i hi
+  have hc : lane s.line Line.corr = sk.corrOf s := by
+    rw [lane_eq]; exact ext5_congr fun i hi => aC i hi
+  have rows := fold_rows s.line hF
+  rw [hprev, hout, hw, hc] at rows
   -- The size.
   have size : value (countOf x (sk.base + 22)) = value (sk.old s) + 1 := by
     have hn : countOf x (sk.base + 22) = fun i => word (s.counter (41 + i.val)) := by
@@ -446,18 +514,10 @@ theorem step_field (perm : List UInt64 → List UInt64) {A : Type} (e : Experime
     simp only [Segs.pins]; rw [bKind]
   have flag : s.point k.lo = (sk.kind s).lo ∧ s.point k.hi = (sk.kind s).hi := by
     obtain ⟨kinds, -, -, -, -, -, hl, hh, -⟩ := gate
+    have f := flag_of s.line (s.counter 28) _ _ bLo bHi fLo fHi kinds hl hh
+    rw [bKind] at f
     rw [hlo, hhi]
-    simp only [Segs.point, cell]
-    have vlo := selector s.line (Line.fresh + 220) (s.counter 50) (by rw [Nat.mul_comm]; exact bLo)
-      (fun j h1 h2 => by rw [Nat.mul_comm]; simpa using fLo j h1 h2) hl
-    have vhi := selector s.line (Line.fresh + 221) (s.counter 47) (by rw [Nat.mul_comm]; exact bHi)
-      (fun j h1 h2 => by rw [Nat.mul_comm]; simpa [Nat.add_assoc] using fHi j h1 h2) hh
-    show ext5 s.line (8 * (Line.fresh + 220)) = _ ∧ ext5 s.line (8 * (Line.fresh + 221)) = _
-    rw [vlo, vhi, hkind]
-    simp only [StepKey.kind]
-    rw [hkind] at kinds
-    generalize s.pins sk.y.pinWord sk.base = v at kinds ⊢
-    rcases kinds with h | h | h | h <;> rw [word_eq h] <;> simp [kindOf, Kind.lo, Kind.hi, word] <;> decide
+    exact f
   -- The digest the gate selects for the child.
   have hsel : selected s.counter 34 = k.digest (sk.kind s) := by
     obtain ⟨kinds, sel, -⟩ := gate
@@ -522,6 +582,6 @@ example {A : Type} {J : List Word → List Word → List Word → List Word → 
     base := base_field perm e k p b sk _ (fun _ _ => trivial) hs hwidth hne
     step := step_field perm _ k p sk hlo hhi hmul hk1 hs0 hlen hports }
 
-#assert_std_axioms step_field base_field
+#assert_std_axioms fold_rows merge_rows flag_of fixed_base select step_field base_field
 
 end PanZk.Zkvm.CycleStep
