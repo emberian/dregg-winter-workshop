@@ -65,31 +65,37 @@ def value (op : VOp) : VM V :=
 
 def check (op : VOp) : VM Unit := modify fun st => { st with rops := op :: st.rops }
 
+/-- `Duplex::absorb` on the position: the cursor after it and the call it
+makes, `[(16, false)]` when it flushes a full block. -/
+def Cursor.absorb (c : Cursor) : Cursor × List (Nat × Bool) :=
+  let c := if c.squeezing then { c with squeezing := false, pend := 0, spos := 0 } else c
+  if c.pend = 16 then ({ c with pend := 1, apos := c.apos + 1 }, [(16, false)])
+  else ({ c with pend := c.pend + 1, apos := c.apos + 1 }, [])
+
+/-- `Duplex::draw` on the position: the drawn word's offset in stream 1, the
+cursor after it and the call it makes. -/
+def Cursor.draw (c : Cursor) : Nat × Cursor × List (Nat × Bool) :=
+  if !c.squeezing then
+    (17 * c.sblocks, { c with pend := 0, squeezing := true, spos := 1, sblocks := c.sblocks + 1 }, [(c.pend, true)])
+  else if c.spos = 17 then (17 * c.sblocks, { c with spos := 1, sblocks := c.sblocks + 1 }, [(0, true)])
+  else (17 * (c.sblocks - 1) + c.spos, { c with spos := c.spos + 1 }, [])
+
+/-- `Duplex::align` on the position: the cursor after it and the call it makes. -/
+def Cursor.align (c : Cursor) : Cursor × List (Nat × Bool) :=
+  ({ c with squeezing := false, pend := 0, spos := 0 },
+    if !c.squeezing && c.pend > 0 then [(c.pend, false)] else [])
+
 /-- `Duplex::absorb`: the absorbed word's offset in stream 0. -/
 def tickAbsorb : VM Nat := modifyGet fun st =>
-  let c := st.cur
-  let c := if c.squeezing then { c with squeezing := false, pend := 0, spos := 0 } else c
-  let full := c.pend == 16
-  let calls := if full then (16, false) :: st.rcalls else st.rcalls
-  let pend := if full then 0 else c.pend
-  (c.apos, { st with cur := { c with pend := pend + 1, apos := c.apos + 1 }, rcalls := calls })
+  (st.cur.apos, { st with cur := st.cur.absorb.1, rcalls := st.cur.absorb.2.reverse ++ st.rcalls })
 
 /-- `Duplex::draw`: the drawn word's offset in stream 1. -/
 def tickDraw : VM Nat := modifyGet fun st =>
-  let c := st.cur
-  let (c, calls) :=
-    if !c.squeezing then
-      ({ c with pend := 0, squeezing := true, spos := 0, sblocks := c.sblocks + 1 }, (c.pend, true) :: st.rcalls)
-    else if c.spos == 17 then
-      ({ c with spos := 0, sblocks := c.sblocks + 1 }, (0, true) :: st.rcalls)
-    else (c, st.rcalls)
-  (17 * (c.sblocks - 1) + c.spos, { st with cur := { c with spos := c.spos + 1 }, rcalls := calls })
+  (st.cur.draw.1, { st with cur := st.cur.draw.2.1, rcalls := st.cur.draw.2.2.reverse ++ st.rcalls })
 
 /-- `Duplex::align`. -/
 def align : VM Unit := modify fun st =>
-  let c := st.cur
-  let calls := if !c.squeezing && c.pend > 0 then (c.pend, false) :: st.rcalls else st.rcalls
-  { st with cur := { c with squeezing := false, pend := 0, spos := 0 }, rcalls := calls }
+  { st with cur := st.cur.align.1, rcalls := st.cur.align.2.reverse ++ st.rcalls }
 
 /-- Absorb a word the schedule fixes (a header word, a run counter, a count). -/
 def absorbConst (w : BitVec 64) : VM Unit := do
