@@ -310,14 +310,47 @@ def shape (b : Bank) : List BankStep.Change :=
       | _, _ => 0
     ⟨c.old.map (·.size), c.new.map (·.size), diff⟩
 
-/-- `BankStep.stepCircuit` of the whole bank and its vector: every image, the parent coordinates
-and the bank hash's message words, then the frozen bank hash. -/
-def emitStep (dir : System.FilePath) (b : Bank) : IO Unit := do
+/-- A shape as bytes, the code a bank's key is a function of: little-endian `u64`s, the number of
+changes, then per change the old image's length, the new image's length (`0`: absent; a live
+image has at least 73 bytes) and the differing word. -/
+def encodeShape (s : List BankStep.Change) : ByteArray :=
+  s.foldl (fun out c => pushU64 (pushU64 (pushU64 out (c.old.getD 0).toUInt64) (c.new.getD 0).toUInt64)
+    c.diff.toUInt64) (pushU64 (ByteArray.emptyWithCapacity (8 + 24 * s.length)) s.length.toUInt64)
+
+@[inline] def readU64 (b : ByteArray) (i : Nat) : Nat := Id.run do
+  let mut x : UInt64 := 0
+  for k in [0:8] do x := x ||| (byteAt b (8 * i + k) <<< (8 * k).toUInt64)
+  return x.toNat
+
+/-- The shape `encodeShape` wrote; refused when the length is not the one its count gives. -/
+def decodeShape (b : ByteArray) : Except String (List BankStep.Change) := do
+  let n := readU64 b 0
+  unless b.size = 8 + 24 * n do throw s!"shape of {n} changes in {b.size} bytes"
+  let side (x : Nat) : Option Nat := if x = 0 then none else some x
+  return (List.range n).map fun i =>
+    ⟨side (readU64 b (1 + 3 * i)), side (readU64 b (2 + 3 * i)), readU64 b (3 + 3 * i)⟩
+
+/-- **The key of a shape, from the shape alone**: the circuit a node recomputes
+(`Dreggference.Finality.SolanaBankKey.bankKey`), as the bytes a prover and a verifier load. -/
+def emitKey (out : System.FilePath) (shapeFile : System.FilePath) : IO Unit := do
+  let s ← IO.ofExcept (decodeShape (← IO.FS.readBinFile shapeFile))
+  let c := BankStep.stepCircuit s
+  IO.FS.writeBinFile out (encodeCircuit c)
+  IO.println s!"bank key of {s.length} changes: {stats c}"
+
+/-- `BankStep.stepCircuit` of the whole bank and its vector: every image, the parent coordinates,
+the message words of the bank hash and of the parent opening (the parent's inner hash, then the
+parent vector), then the frozen bank hash. With a `tag`, the files are
+`solana_bank_step_<tag>.{shape,slcl,vec}`. -/
+def emitStep (dir : System.FilePath) (b : Bank) (tag : String := "") : IO Unit := do
   let s := shape b
   let c := BankStep.stepCircuit s
-  IO.FS.writeBinFile (dir / "solana_bank_step.slcl") (encodeCircuit c)
-  let h ← IO.FS.Handle.mk (dir / "solana_bank_step.vec") .write
+  let stem := if tag.isEmpty then "solana_bank_step" else s!"solana_bank_step_{tag}"
+  IO.FS.writeBinFile (dir / s!"{stem}.shape") (encodeShape s)
+  IO.FS.writeBinFile (dir / s!"{stem}.slcl") (encodeCircuit c)
+  let h ← IO.FS.Handle.mk (dir / s!"{stem}.vec") .write
   let mut v := (Vec.empty.bankHash b 0).fill 1024 (coord BankStep.parentAcc) (lane b.parent)
+  v := v.fill 528 (BankStep.openMsg s) (beWord (sha256Padded (b.parentInner ++ b.parent)))
   let mut placed := BankStep.place s BankStep.changesBase
   for ch in b.changes do
     let p :: rest := placed | throw (IO.userError "placement is shorter than the change table")
@@ -325,7 +358,7 @@ def emitStep (dir : System.FilePath) (b : Bank) : IO Unit := do
     if let (some x, some (_, base)) := (ch.old, p.old) then v ← (v.image x base).drain h
     if let (some x, some (_, base)) := (ch.new, p.new) then v ← (v.image x base).drain h
   h.write (v.finish b.frozen)
-  IO.println s!"bank step, {b.changes.size} changes: {stats c}"
+  IO.println s!"bank step {tag}, {b.changes.size} changes: {stats c}"
 
 open PanZk.Solana.FoldJoin in
 open PanZk.Solana.Fold (stateWords tagAt h0At hAt kAt nAt firstAt lastAt accAt) in
