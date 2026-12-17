@@ -3,11 +3,20 @@
 // For a local Ethereum worker, set BUYER_ANVIL_PORT to your loopback Anvil
 // port. Uses real escrow on chain 31337 instead of the simulated bank.
 // Set BUYER_WEBGPU=1 for local WebGPU preparation instead of WASM CPU.
+// BUYER_CAPTURE=1 stops the buyer with a saved final reply, before decryption.
+// A second Worker after reload recovers the one-token answer without a payer.
+// Set BUYER_ANSWER_ROOT and BUYER_ANSWER_SUPERVISOR to instead drop the final
+// reply at the transport and retrieve a signed copy from the local operator.
+// Optional BUYER_WAIT_SLOT_FILE lets a private workshop run prepare on CPU,
+// then wait for its GPU reservation before funding or opening any socket.
 // The test accepts only an alternate identity on loopback. Chrome routes
 // the pinned site to a disposable local TLS server. No real transactions.
 import assert from "node:assert/strict";
 import { buyerTestOrigin, buyerTestArgs } from "./buyer-test-origin.mjs";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { setTimeout as sleep } from "node:timers/promises";
+import { execFileSync } from "node:child_process";
+import { tmpdir } from "node:os";
 import { createServer } from "node:https";
 import { createRequire } from "node:module";
 import { connect } from "node:net";
@@ -23,6 +32,12 @@ const pins = require("../src/flows/service-pins.json");
 const origin = "https://fi-demo.dregg.pro";
 const [, , rawPort, gguf, amount = "1", bank] = process.argv;
 const port = Number(rawPort), tokens = Number(amount);
+const capture = process.env.BUYER_CAPTURE === "1";
+const answerRoot = process.env.BUYER_ANSWER_ROOT;
+const supervisor = process.env.BUYER_ANSWER_SUPERVISOR;
+const detached = !!(answerRoot || supervisor);
+if (detached) assert(capture && supervisor && answerRoot);
+if (capture) assert.equal(tokens, 1);
 assert(Number.isInteger(port) && port > 1023 && port < 65536);
 assert(Number.isInteger(tokens) && tokens >= 1 && tokens <= 64 && gguf);
 
@@ -55,10 +70,11 @@ const main = await build({
     contents: `
       import { BuyerRuntime, compileBuyer } from "./runtime";
       import { paymentStorage } from "./payment-storage";
+      import { recoverAnswer } from "./private-recovery";
       import * as session from "./session";
       import { connectEth, ethStatus } from "./eth-payment";
       Object.assign(window, { connectEth, ethStatus });
-      Object.assign(window, { session, paymentStorage, BuyerRuntime, compileBuyer });
+      Object.assign(window, { session, paymentStorage, BuyerRuntime, compileBuyer, recoverAnswer });
     `,
     resolveDir: resolve("src/buyer"),
   },
@@ -118,6 +134,16 @@ let browser;
 try {
   browser = await chromium.launch({ channel: "chrome", args: buyerTestArgs(pin, tls.address().port) });
   const page = await browser.newPage();
+  if (process.env.BUYER_WAIT_SLOT_FILE) {
+    assert(!webgpu, "CPU preparation only before acquiring a GPU slot");
+    await page.exposeFunction("__slot", async () => {
+      const until = Date.now() + 600_000;
+      while (!existsSync(process.env.BUYER_WAIT_SLOT_FILE)) {
+        if (Date.now() > until) throw Error("The GPU reservation did not arrive.");
+        await sleep(500);
+      }
+    });
+  }
   const start = Date.now();
   page.on("console", m => console.log((Date.now() - start) / 1000, m.text()));
   page.on("pageerror", e => console.error(e.message));
@@ -139,7 +165,7 @@ try {
   }
   await page.goto(origin);
   await page.setInputFiles("input", gguf);
-  await page.evaluate(async ({ tokens, webgpu, unit }) => {
+  await page.evaluate(async ({ tokens, webgpu, unit, capture, detached }) => {
     const storage = await paymentStorage(new Uint8Array(32).fill(12));
     const model = document.querySelector("input").files[0];
     const prompt = "The capital of France is";
@@ -151,13 +177,38 @@ try {
       last = Date.now();
       console.log(backend, p.phase, p.bytes);
     };
+    const stop = new AbortController();
+    if (detached) {
+      // Let the real query reach the worker. On the first read of its
+      // response, close the buyer before any bytes enter the Wasm guest.
+      const buy = runtime.buy.bind(runtime);
+      let pending = false;
+      runtime.buy = (prompt, count, pins, h) => buy(prompt, count, pins, {
+        ...h,
+        async checkpoint(part, bytes) {
+          if (part !== "query") throw Error("Final response reached the buyer.");
+          await h.checkpoint(part, bytes);
+          pending = true;
+        },
+        async read(...args) {
+          const data = await h.read(...args);
+          if (pending && data.length) {
+            data.fill(0);
+            stop.abort();
+            throw Error("Disconnected before consuming the final reply.");
+          }
+          return data;
+        },
+      });
+    }
     try {
       console.log("Preparing buyer");
       await runtime.prepare(prompt, { webgpu });
       if (backend !== (webgpu ? "webgpu" : "cpu")) throw Error("Unexpected preparation backend.");
       console.log("Prepared", backend);
+      if (window.__slot) await window.__slot();
       await session.buy({
-        storage, runtime, prompt, tokens, signal: new AbortController().signal,
+        storage, runtime, prompt, tokens, signal: stop.signal,
         ...(unit ? { maxWei: BigInt(unit) * BigInt(tokens * 4), payer: await connectEth() } : {
         maxLamports: tokens * 4, fund: async ({ offset, count }) => {
           const { grant, prefix, signature } = await reserve(offset, count);
@@ -166,14 +217,66 @@ try {
         onProgress(order) {
           const l = order.leases.at(-1);
           console.log(order.phase, l?.authorized ?? 0, l?.acknowledged ?? 0, l?.dpwBytesIn ?? 0);
+          if (capture && order.pending?.replyPin && order.phase === "computing") {
+            if (l.authorized !== 3 || order.result) throw Error("Too late to interrupt the final projection.");
+            // The Worker is waiting on the durable-write acknowledgement.
+            stop.abort();
+          }
         },
       });
+      if (capture) throw Error("Buyer completed before the recovery cut.");
+    } catch (error) {
+      if (!capture || !stop.signal.aborted) throw error;
     } finally {
       runtime.dispose();
     }
-  }, { tokens, webgpu, unit: anvil?.deployment.service.unit_price });
+  }, { tokens, webgpu, unit: anvil?.deployment.service.unit_price, capture, detached });
   await page.reload();
-  const result = await page.evaluate(async ({ tokens, ethereum }) => {
+  if (capture) {
+    await page.setInputFiles("input", gguf);
+    if (detached) {
+      const { channel, requestSha256 } = await page.evaluate(async ethereum => {
+        const storage = await paymentStorage(new Uint8Array(32).fill(12));
+        const [order] = await session.listOrders(storage, ethereum);
+        if (!order.pending || order.pending.replyPin) throw Error("Expected query-only recovery.");
+        return { channel: order.pending.channel, requestSha256: order.pending.requestSha256 };
+      }, ethereum);
+      const temp = mkdtempSync(resolve(tmpdir(), "answer-"));
+      try {
+        assert.match(channel, /^[0-9a-f]{64}$/);
+        const ready = resolve(answerRoot, "leases", channel, "answer-96");
+        const deadline = Date.now() + 10_000;
+        while (!existsSync(ready) && Date.now() < deadline) await sleep(100);
+        const output = resolve(temp, "signed.bin");
+        execFileSync(supervisor, ["answer", "--root", answerRoot, "--channel", channel,
+          "--request", requestSha256, "--output", output], { timeout: 15000 });
+        await page.evaluate(() => {
+          const file = document.createElement("input");
+          file.type = "file";
+          file.id = "reply";
+          document.body.append(file);
+        });
+        await page.setInputFiles("#reply", { name: "signed.bin", mimeType: "application/octet-stream",
+          buffer: readFileSync(output) });
+      } finally {
+        rmSync(temp, { recursive: true, force: true });
+      }
+    }
+    await page.evaluate(async ({ethereum, detached}) => {
+      const storage = await paymentStorage(new Uint8Array(32).fill(12));
+      const [order] = await session.listOrders(storage, ethereum);
+      if (!order.pending || !!order.pending.replyPin === detached || order.phase !== "stopped" || order.result || order.recovered ||
+          order.leases.length !== 1 || order.leases[0].acknowledged !== 3 ||
+          (await storage.keys("session.private.")).length !== (detached ? 1 : 2)) throw Error("Missing recovery cut.");
+      const reader = new BuyerRuntime(await compileBuyer(), document.querySelector("input").files[0]);
+      try {
+        await recoverAnswer(storage, order, reader, "The capital of France is", new AbortController().signal,
+          document.querySelector("#reply")?.files[0]);
+      } finally { reader.dispose(); }
+    }, { ethereum, detached });
+    await page.reload();
+  }
+  const result = await page.evaluate(async ({ tokens, ethereum, capture }) => {
     const storage = await paymentStorage(new Uint8Array(32).fill(12));
     const [order] = await session.listOrders(storage, ethereum);
     const summary = session.publicReceipt(order);
@@ -187,6 +290,17 @@ try {
       }
     }
     const evidence = await session.signedReceipt(storage, order);
+    if ((await storage.keys("session.private.")).length !== 0)
+      throw Error("The verified answer did not retire its private key.");
+    if (capture) {
+      if (order.result || order.pending || order.recovered?.seq !== 96 || order.recovered.channel !== order.leases[0].channel ||
+          order.leases[0].authorized !== 3 || order.leases[0].acknowledged !== 3 || evidence.receipts.length !== 72 ||
+          summary.verifiedTokens !== 0 || JSON.stringify(evidence).includes(order.recovered.reply_pin))
+        throw Error("Recovery changed payment or shared private state.");
+      const { channel, request_sha256, reply_pin } = order.recovered;
+      return { count: 1, tokens: order.recovered.tokens, text: order.recovered.text,
+        reference: { channel, request_sha256, reply_pin } };
+    }
     if (evidence.receipts.length !== 96 * tokens || evidence.result || order.phase !== "complete")
       throw Error("Incomplete saved order.");
     const probes = [0, 23, 24, 96 * tokens - 1];
@@ -204,7 +318,7 @@ try {
       if (!rejected) throw Error("Accepted a corrupted receipt.");
     }
     return { count: summary.verifiedTokens, tokens: order.result.tokens, text: order.result.text };
-  }, { tokens, ethereum });
+  }, { tokens, ethereum, capture });
   assert.equal(result.count, tokens);
   assert.equal(result.tokens.length, tokens + 1);
   // Fixed prompt and pinned model, independently replayed by the native buyer.
@@ -214,7 +328,12 @@ try {
     assert.equal(anvil.sends.reduce((sum, tx) => sum + BigInt(tx.value), 0n), BigInt(tokens * 4) * BigInt(service.unit_price));
   } else assert.equal(funded, tokens);
   assert.deepEqual(connections, Array(Math.ceil(tokens / 4)).fill(sockets).flat());
-  console.log("Browser purchase, reload and signed projection checks passed", result);
+  if (capture && process.env.BUYER_CAPTURE_RECORD) {
+    for (const field of Object.values(result.reference)) assert.match(field, /^[0-9a-f]{64}$/);
+    writeFileSync(process.env.BUYER_CAPTURE_RECORD, JSON.stringify(result.reference), { mode: 0o600, flag: "wx" });
+  }
+  console.log(capture ? "Browser recovery verified projection 96 after reload with three voucher ACKs and one funding call."
+    : "Browser purchase, reload and signed projection checks passed");
 } finally {
   await browser?.close();
   tls.closeAllConnections();

@@ -191,14 +191,8 @@ impl Chain {
         Ok(order)
     }
 
-    // Stop at the browser handoff so the service test can exercise the
-    // real grant admission boundary against this same funded contract.
-    pub(super) fn fund_order(
-        &self,
-        root: &Path,
-        code: &[u8],
-        verifier: &[u8],
-    ) -> Result<(Order, Word, Bank)> {
+    // A browser can fund its own order against this fresh installation.
+    pub(super) fn deploy_bank(&self, root: &Path, code: &[u8], verifier: &[u8]) -> Result<Bank> {
         directory(root)?;
         directory(&root.join("leases"))?;
         let p12 = bytes20(&self.send(None, verifier)?["contractAddress"])?;
@@ -232,6 +226,19 @@ impl Chain {
         rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut worker_key);
         atomic_write(&root.join("worker.key"), &worker_key)?;
         atomic_write(&root.join("signer.key"), &signer_key)?;
+        Bank::open(root)
+    }
+
+    // Stop at the browser handoff so the service test can exercise the
+    // real grant admission boundary against this same funded contract.
+    pub(super) fn fund_order(
+        &self,
+        root: &Path,
+        code: &[u8],
+        verifier: &[u8],
+    ) -> Result<(Order, Word, Bank)> {
+        let bank = self.deploy_bank(root, code, verifier)?;
+        let (contract, signer, owner, model) = (bank.contract, bank.worker, bank.owner, bank.model);
         let payer_key = random::<Word>();
         let payer = address(&payer_key)?;
         self.fund(payer)?;
@@ -287,7 +294,6 @@ impl Chain {
             domain,
             signer_balance: self.balance(signer)?,
         };
-        let bank = Bank::open(root)?;
         order.open(self, &bank, expiry)?;
         Ok((order, secret, bank))
     }
