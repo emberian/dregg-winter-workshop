@@ -21,9 +21,11 @@ The rules: one per primitive (`tri_emit`, `tri_emitE`, and their instances
 `tri_ite`, `tri_forIn`, consequence (`tri_conseq`) and framing (`tri_frame`,
 and `tri_grows` for a program that only `Grows`, about whose values nothing is
 needed). From them, the meaning of the reading and comparing builders of the
-query phase: `readCells` and `arenaWordsAt` read the heap's words,
-`neqWords` with a clear bit means the words agree, and `orAll` with a clear bit
-means every disjunct's bit is clear. -/
+query phase: `readCells`, `arenaWordsAt` and `arenaWordsDyn` read the heap's
+words, `neqWords` with a clear bit means the words agree, `orAll` with a clear
+bit means every disjunct's bit is clear, and `runFieldHalf` makes the field
+half's calls (`FieldCalls`). `src_sat` and `region_tri` give the valuation of a
+status-`0` record of a region, under which every triple of its program holds. -/
 
 namespace PanZk.Zkvm.SpTri
 
@@ -33,7 +35,7 @@ open PanZk.Zkvm.TransparentReplay (simple OpSat OpsSat outsSum outsSum_append op
 open PanZk.Zkvm.TransparentRun (heapStream)
 open PanZk.Zkvm.SpGrows (Grows simpleX xouts xoutsSum xoutsSum_append)
 open PanZk.Zkvm.SemVmTranscript (cellWord_ofNat)
-open PanZk.Zkvm.SemVmQueryPhase (readCells neqWords orAll arenaWordsAt)
+open PanZk.Zkvm.SemVmQueryPhase (readCells neqWords orAll arenaWordsAt arenaWordsDyn)
 open PanZk.Zkvm.BinExtRecursion (frob)
 open Dsig.BinField (BinExt320)
 
@@ -357,6 +359,15 @@ theorem tri_sub (x y : Nat) :
     Tri E P (SP.sub x y) (fun a n e => P a e ∧ n = a + 1 ∧ (x < a → y < a → E.w a = E.w x - E.w y)) :=
   tri_emit E (.sub x y) rfl rfl P
 
+theorem tri_shift (x : Nat) (op : PanZk.Zkvm.WordCompile.ShiftOp) :
+    Tri E P (SP.shift x op) (fun a n e => P a e ∧ n = a + 1 ∧ (x < a → E.w a = op.eval (E.w x))) :=
+  tri_emit E (.shift x op) rfl rfl P
+
+theorem tri_mux (m t f : Nat) :
+    Tri E P (SP.mux m t f)
+      (fun a n e => P a e ∧ n = a + 1 ∧ (m < a → t < a → f < a → E.w a = if (E.w m).getLsbD 0 then E.w t else E.w f)) :=
+  tri_emit E (.mux m t f) rfl rfl P
+
 theorem tri_neZero (x : Nat) :
     Tri E P (SP.neZero x) (fun a n e => P a e ∧ n = a + 1 ∧ (x < a → E.w a = maskOf (decide (E.w x ≠ 0#64)))) :=
   tri_emit E (.neZero x) rfl rfl P
@@ -590,6 +601,111 @@ theorem tri_orAll (A B : List Nat) :
   exact h
 
 end Read
+
+/-! ## Dynamic reads -/
+
+section Dyn
+
+variable (E : Env)
+
+/-- A `mux` per element of `l`, on the selector `m`. -/
+theorem tri_muxMap (m : Nat) (a b : Nat → Nat) : ∀ l : List Nat,
+    Tri E (fun n _ => m < n ∧ ∀ i ∈ l, a i < n ∧ b i < n) (l.mapM fun i => SP.mux m (a i) (b i))
+      (fun rs n _ => rs.length = l.length ∧ (∀ x ∈ rs, x < n) ∧ ∀ j (hj : j < l.length),
+        E.w (rs.getD j 0) = if (E.w m).getLsbD 0 then E.w (a l[j]) else E.w (b l[j]))
+  | [] => tri_ret E [] fun _ _ _ => ⟨rfl, fun _ h => (nomatch h), fun _ h => absurd h (Nat.not_lt_zero _)⟩
+  | i :: l => by
+    rw [List.mapM_cons]
+    refine tri_bind E (tri_mux E _ m (a i) (b i)) fun x => ?_
+    refine tri_bind E (tri_conseq E (tri_frame E (tri_muxMap m a b l) (fun n _ => x < n ∧
+      E.w x = if (E.w m).getLsbD 0 then E.w (a i) else E.w (b i)) fun _ _ _ _ h _ ⟨h1, h2⟩ => ⟨by omega, h2⟩)
+      (fun n _ ⟨⟨hm, hl⟩, hn, hw⟩ => ⟨⟨by omega, fun j hj => by
+        have := hl j (List.mem_cons_of_mem _ hj); omega⟩, by omega,
+        hw hm (hl i List.mem_cons_self).1 (hl i List.mem_cons_self).2⟩) fun _ _ _ h => h) fun rs => ?_
+    refine tri_ret E _ fun n _ ⟨⟨hl, hrs, hw⟩, hx, hxw⟩ => ⟨by simp [hl], fun y hy => ?_, fun j hj => ?_⟩
+    · rcases List.mem_cons.mp hy with rfl | hy
+      · exact hx
+      · exact hrs y hy
+    · cases j with
+      | zero => exact hxw
+      | succ j => exact hw j (by simp at hj; omega)
+
+theorem srl1_ofNat (t : Nat) (ht : t < 2 ^ 64) :
+    (PanZk.Zkvm.WordCompile.ShiftOp.srl 1).eval (BitVec.ofNat 64 t) = BitVec.ofNat 64 (t / 2) := by
+  rw [PanZk.Zkvm.TransparentReplay.eval_srl1]
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.toNat_ushiftRight, PanZk.Zkvm.TransparentReplay.toNat_small t ht,
+    PanZk.Zkvm.TransparentReplay.toNat_small _ (by omega), Nat.shiftRight_eq_div_pow]
+
+/-- **`arenaWordsDyn`.** Under an enabled reader, from an address word holding `t`, word `j` read is
+word `t + j` of the heap's words from cell `0`, whether the parity is resolved when the program is
+built (`par = some (t % 2)`) or when it runs (`par = none`). -/
+theorem tri_arenaWordsDyn (en wa k t : Nat) (par : Option Nat) (hen : (E.w en).getLsbD 0 = true)
+    (ht : E.w wa = BitVec.ofNat 64 t) (htl : t < 2 ^ 64) (hpar : par = none ∨ par = some (t % 2)) :
+    Tri E (fun n _ => en < n ∧ wa < n) (arenaWordsDyn en wa k par) (fun ws n _ => ws.length = k ∧
+      (∀ x ∈ ws, x < n) ∧ ∀ j < k, E.w (ws.getD j 0) = heapStream E.heap 0#64 (t + j)) := by
+  unfold arenaWordsDyn
+  refine tri_bind E (tri_const E _ 0#64) fun z => ?_
+  refine tri_bind E (tri_conseq E (tri_shift E _ wa _) (fun _ _ h => h) fun ca n e ⟨⟨⟨h1, h2⟩, hz, _⟩, hn, hw⟩ =>
+    (show (en < n ∧ ca < n) ∧ (z < n ∧ wa < n ∧ E.w ca = BitVec.ofNat 64 (t / 2)) from
+      ⟨⟨by omega, by omega⟩, by omega, by omega, by rw [hw (by omega), ht, srl1_ofNat t htl]⟩)) fun ca => ?_
+  have hcell : ∀ m, cellWord E.heap (BitVec.ofNat 64 (t / 2)) m = heapStream E.heap 0#64 (2 * (t / 2) + m) :=
+    fun m => cellWord_ofNat E.heap (t / 2) m
+  have hmono : ∀ (c : Nat) (ws : List Nat) (i : Nat) (F : Prop),
+      Mono fun n e => CellsInv E en c i ws n e ∧ F := fun c ws i F _ _ _ _ h _ ⟨⟨h1, h2, h3, h4, h5⟩, hF⟩ =>
+    ⟨⟨by omega, by omega, h3, fun x hx => by have := h4 x hx; omega, h5⟩, hF⟩
+  have hgetD : ∀ (l : List Nat) (i d d' : Nat), i < l.length → l.getD i d = l.getD i d' := fun l i d d' h => by
+    simp only [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem h, Option.getD_some]
+  rcases hpar with rfl | rfl
+  · dsimp only
+    refine tri_bind E (tri_frame E (tri_readCells E en ca ((k + 2) / 2) hen) _
+      fun _ _ _ _ h _ ⟨h1, h2, h3⟩ => ⟨by omega, by omega, h3⟩) fun ws => ?_
+    refine tri_conseq E (tri_frame E (tri_muxMap E wa (fun i => ws.getD (i + 1) z) (fun i => ws.getD i z) (List.range k))
+      _ (hmono ca ws ((k + 2) / 2) (E.w ca = BitVec.ofNat 64 (t / 2))))
+      (fun n e ⟨hc, hz, hwa, hca⟩ => ⟨⟨hwa, fun i _ => ⟨?_, ?_⟩⟩, hc, hca⟩)
+      fun rs n _ ⟨⟨hl, hrs, hw⟩, ⟨_, _, hl', _, h5⟩, hca⟩ => ⟨by simp [hl], hrs, fun j hj => ?_⟩
+    · simp only [List.getD_eq_getElem?_getD]
+      cases h : ws[i + 1]? with
+      | none => exact hz
+      | some v => exact hc.2.2.2.1 v (List.mem_of_getElem? h)
+    · simp only [List.getD_eq_getElem?_getD]
+      cases h : ws[i]? with
+      | none => exact hz
+      | some v => exact hc.2.2.2.1 v (List.mem_of_getElem? h)
+    · rw [hw j (by simpa using hj), ht, BitVec.getLsbD_ofNat, Nat.testBit_zero]
+      simp only [List.getElem_range]
+      rcases Nat.mod_two_eq_zero_or_one t with h0 | h1
+      · simp only [h0, show ¬(0 = 1) by omega, decide_false, Bool.and_false, Bool.false_eq_true, ite_false]
+        rw [hgetD ws j z 0 (by omega), h5 j (by omega), hca, hcell]
+        congr 1; omega
+      · simp only [h1, decide_true, Bool.and_true, show 0 < 64 by omega, ite_true]
+        rw [hgetD ws (j + 1) z 0 (by omega), h5 (j + 1) (by omega), hca, hcell]
+        congr 1; omega
+  · rcases Nat.mod_two_eq_zero_or_one t with h0 | h1
+    · rw [h0]
+      dsimp only
+      refine tri_bind E (tri_frame E (tri_readCells E en ca ((k + 1) / 2) hen) _
+        fun _ _ _ _ h _ ⟨h1, h2, h3⟩ => ⟨by omega, by omega, h3⟩) fun ws => ?_
+      refine tri_ret E _ fun n e ⟨⟨_, _, hl, hws, h5⟩, _, _, hca⟩ => ⟨?_, fun x hx => ?_, fun j hj => ?_⟩
+      · simp only [List.drop_zero, List.length_take, hl]; omega
+      · exact hws x (List.mem_of_mem_drop (List.mem_of_mem_take hx))
+      · have hg : ((ws.drop 0).take k).getD j 0 = ws.getD j 0 := by
+          simp only [List.drop_zero, List.getD_eq_getElem?_getD, List.getElem?_take, hj, ite_true]
+        rw [hg, h5 j (by omega), hca, hcell]
+        congr 1; omega
+    · rw [h1]
+      dsimp only
+      refine tri_bind E (tri_frame E (tri_readCells E en ca ((k + 2) / 2) hen) _
+        fun _ _ _ _ h _ ⟨h1, h2, h3⟩ => ⟨by omega, by omega, h3⟩) fun ws => ?_
+      refine tri_ret E _ fun n e ⟨⟨_, _, hl, hws, h5⟩, _, _, hca⟩ => ⟨?_, fun x hx => ?_, fun j hj => ?_⟩
+      · simp only [List.length_take, List.length_drop, hl]; omega
+      · exact hws x (List.mem_of_mem_drop (List.mem_of_mem_take hx))
+      · have hg : ((ws.drop 1).take k).getD j 0 = ws.getD (1 + j) 0 := by
+          simp only [List.getD_eq_getElem?_getD, List.getElem?_take, hj, ite_true, List.getElem?_drop]
+        rw [hg, h5 (1 + j) (by omega), hca, hcell]
+        congr 1; omega
+
+end Dyn
 
 /-! ## Constants and calls -/
 
@@ -847,5 +963,6 @@ theorem region_tri (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) (
   tri_emit tri_emitE tri_forIn tri_consRead tri_trapIf tri_addK tri_extLinC tri_extMul tri_extFromWords
   tri_extToWords tri_readCells tri_arenaWordsAt tri_xorMap tri_orFold_lt tri_orFold tri_neqWords_lt tri_neqWords
   tri_orAll tri_constMap tri_called tri_calledK known_ids tri_runFieldHalf FieldCallsP.mono src_sat region_tri
+  tri_muxMap srl1_ofNat tri_arenaWordsDyn
 
 end PanZk.Zkvm.SpTri
