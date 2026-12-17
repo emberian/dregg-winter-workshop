@@ -46,11 +46,12 @@ theorem order_eq : secp256k1.curveOrder = Dsig.Curves.Secp256k1.n := rfl
 `r`, `s` in `[1, n)`: when `Dsig.Curves.Secp256k1.ecrecover` gives the key `Q`, Jaune's
 `secp256k1.recover` gives `Q`'s address.
 
-Who discharges it: a proof that both programs compute `r⁻¹ (s R − h G)` in `E(F_p)`: Jaune's
-`jointMul` (Jacobian, Jaune/EC.lean) and Dsig's `Curve.shamir` (affine, `Dsig.Curves.Core`) each
-agree with the group law (for Dsig's side, `Secp256k1.GroupLaw`, which
-`DsigReal.Secp256k1Group.groupLaw` derives from Mathlib's group law and `MsmSound`). Neither
-agreement is proved yet; this is the one place the bridge assumes it. -/
+Who discharges it: the `sidecar` lane, by proving both programs compute `r⁻¹ (s R − h G)` in
+`E(F_p)`: Jaune's `jointMul` (Jacobian, Jaune/EC.lean) and Dsig's `Curve.shamir` (affine,
+`Dsig.Curves.Core`). It cannot be proved in the Mathlib project `dsig-v2/lean-real` while Jaune
+declares Mathlib's order names at the root, so it waits on that rename in Jaune or on a
+Mathlib-free proof of Jaune's Jacobian formulas against the affine law. This is the one place
+the bridge assumes it. -/
 def RecoverAgrees : Prop :=
   ∀ (h r s : U256) (v : Bool) (Q : Nat × Nat),
     0 < r.toNat → r.toNat < secp256k1.curveOrder → 0 < s.toNat → s.toNat < secp256k1.curveOrder →
