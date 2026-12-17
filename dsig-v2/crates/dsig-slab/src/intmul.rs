@@ -72,9 +72,12 @@
 //! tree of depth `kb`, the Frobenius sum-check `3 n / 2^320`, the forest's batching
 //! `kappa / 2^320`, the bit point, the slot point and the gather's batching
 //! `(6 + slot variables + runs - 1) / 2^320`, the gather `2 m / 2^320` for `2^m` words, the mask
-//! reduction `(1 + 2 (kb + 9)) / 2^320`. Lean `Dsig.Spine.IntMulExponent.errorNumerator` is the
-//! sum for one product and one run. The row's map to words is bound into the transcript by its
-//! digest before the first challenge, and the shape by its widths and weights.
+//! reduction `(1 + 2 (kb + 9)) / 2^320`. Lean `Dsig.Spine.IntMulExponent.errorNumerator` is that
+//! sum for any shape, and `Dsig.Spine.IntMulSound` proves each step's bound
+//! (`errorNumerator_eq_steps`); the composition of the steps into one statement is not yet
+//! proved. The generator's order is `Dsig.Spine.IntMulOrder.generator_hasOrder`. The row's map to
+//! words is bound into the transcript by its digest before the first challenge, and the shape by
+//! its widths and weights.
 
 use std::sync::OnceLock;
 
