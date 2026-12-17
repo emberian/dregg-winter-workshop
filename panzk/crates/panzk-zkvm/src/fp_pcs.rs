@@ -77,30 +77,10 @@ pub(crate) fn prepare(
     let tx_bytes = std::fs::read(stem.with_extension("txplan")).ok()?;
     let qp_bytes = std::fs::read(stem.with_extension("qpplan")).ok()?;
     if !selected.accepts(&tx_bytes, &qp_bytes) { return None; }
-    let tx = tx_plan(&tx_bytes);
-    let qp = qp_plan(&qp_bytes);
-    if !(tx.is_bound && qp.is_bound && qp.encoding == OpeningEncoding::Merged)
-        || p.queries != tx.nq || p.pow_bits as usize != qp.pow_bits {
-        return None;
-    }
-    let pf = &opening.pcs;
-    let k = kat_of(
-        Vec::new(),
-        p,
-        &opening.commitment.root,
-        &[(point.to_vec(), value)],
-        pf,
-        Some(state),
-    );
-    if !encodable(pf, p, &k, 1) { return None; }
-    let (rep, native) = replay(&k, p);
-    let qs = queries(&sampled(&native, &tx));
-    let folds = stage_folds_merged(p, pf, &qs.s, &fold_challenges(&native, p))?;
-    let subs = Subspaces::coset(p.word_vars + p.log_inv_rate, p.word_vars + 1);
-    let fcw = final_codeword(p, &pf.final_coeffs, &subs);
-    let field = field_advice(p, pf, &k, &native, &subs);
-    let adv = advice(&qp, pf, &qs.s, &folds, &fcw, field, &k);
-    let mut words = lay_out(arena(&rep, &tx, &qs), &qp, &adv);
+    let BoundArena { mut words, stmt, native } = bound_opening_arena(
+        &tx_bytes, &qp_bytes, p, &opening.commitment.root, point, value, &opening.pcs, state)?;
+    #[cfg(test)]
+    let (tx, qp) = (tx_plan(&tx_bytes), qp_plan(&qp_bytes));
     let end = words.len() - 64;
     words.truncate(end);
 
@@ -122,7 +102,7 @@ pub(crate) fn prepare(
         .collect::<Vec<_>>();
     words.extend_from_slice(&ext_words(&bank.value));
     words.push(num_masks as u64);
-    let mut expected = digest(&[&[0x324b4e4142504644u64][..], &adv.stmt, &words[end..]].concat());
+    let mut expected = digest(&[&[0x324b4e4142504644u64][..], &stmt, &words[end..]].concat());
     words.extend_from_slice(&ext_words(&code.mle(&rp)));
     words.push(0);
 
@@ -192,7 +172,7 @@ pub(crate) fn prepare(
         let base = header.len() / 2;
         header[0] = base as u64;
         header[4..8].copy_from_slice(&expected);
-        header[8..12].copy_from_slice(&adv.stmt);
+        header[8..12].copy_from_slice(&stmt);
         header.append(&mut words);
         words = header;
         2 * base
