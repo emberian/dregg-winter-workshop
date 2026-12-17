@@ -50,6 +50,8 @@ fn chain(e: crate::chain::ChainError) -> String {
 struct OneDeposit<'a> {
     key: &'a dyn Signer,
     dir: &'a Path,
+    /// The file in `dir` that keeps the signature.
+    name: &'a str,
     issued: OnceCell<(Vec<u8>, Signature)>,
 }
 
@@ -71,12 +73,7 @@ impl Signer for OneDeposit<'_> {
             ));
         }
         let signature = self.key.try_sign_message(message)?;
-        save(
-            self.dir,
-            "deposit.signature",
-            signature.to_string().as_bytes(),
-            false,
-        )
+        save(self.dir, self.name, signature.to_string().as_bytes(), false)
         .map_err(|_| SignerError::Custom("cannot persist deposit ID".into()))?;
         self.issued
             .set((message.to_vec(), signature))
@@ -254,6 +251,7 @@ pub fn deposit(
     let once = OneDeposit {
         key: payer,
         dir,
+        name: "deposit.signature",
         issued: OnceCell::new(),
     };
     let receipt = rpc.send_and_confirm(&[ix], &once, &[&once]).map_err(chain)?;
@@ -285,6 +283,60 @@ pub fn deposit(
         slot,
         signature: receipt.signature,
     })
+}
+
+/// The openings of `leaves` appended in order to `state`, each at the root right after its own
+/// append, which the pool keeps among its recent roots.
+pub fn append_openings(state: &Pool5State<Vec<u8>>, leaves: &[[u8; 32]]) -> Result<Vec<Opening>> {
+    let mut state = Pool5State::load(state.as_bytes().to_vec()).ok_or("invalid Pool5 data")?;
+    let mut out = Vec::with_capacity(leaves.len());
+    for leaf in leaves {
+        out.push(opening(&state, state.next_leaf_index(), Hex(*leaf))?);
+        state.insert_leaf(*leaf).map_err(|e| format!("{e:?}"))?;
+    }
+    Ok(out)
+}
+
+/// Deposit (`97`) the standard `note` from `payer`'s native SOL, signed once (the signature is
+/// kept in `dir/name`). Returns the note's opening and the transaction signature; the opening's
+/// root is checked among the pool's recent roots after confirmation.
+pub fn deposit_note(
+    dir: &Path,
+    name: &str,
+    pool: &FundingPool,
+    rpc: &mut RpcChainClient,
+    payer: &dyn Signer,
+    note: dreggference_wire::pool5::DrgPool5Note,
+) -> Result<(Opening, String)> {
+    check_cluster(pool, rpc)?;
+    if note.asset_id != pool.asset {
+        return Err("the note is in another asset than the pool's".into());
+    }
+    let before = state(pool, rpc)?;
+    let ix = ix_deposit_pool5_note(
+        &pool.program,
+        &payer.pubkey(),
+        &pool.pool_id,
+        &DepositPool5NoteArgs { note, decimals: 0 },
+        None,
+    );
+    rpc.set_compute_unit_price(None);
+    let once = OneDeposit {
+        key: payer,
+        dir,
+        name,
+        issued: OnceCell::new(),
+    };
+    let receipt = rpc.send_and_confirm(&[ix], &once, &[&once]).map_err(chain)?;
+    let cm = note.commitment();
+    let [opening] = append_openings(&before, &[cm])?
+        .try_into()
+        .map_err(|_| "one opening")?;
+    let after = state(pool, rpc)?;
+    if !after.is_known_root(&quad_path_root(&cm, &opening.path())) {
+        return Err("deposit landed amid competing appends. Refresh its opening from public history".into());
+    }
+    Ok((opening, receipt.signature))
 }
 
 #[test]
@@ -342,6 +394,7 @@ fn deposit_retries_cannot_authorize_another_blockhash() {
     let payer = || OneDeposit {
         key: &Stub,
         dir: tmp.path(),
+        name: "deposit.signature",
         issued: OnceCell::new(),
     };
     let first = payer();
