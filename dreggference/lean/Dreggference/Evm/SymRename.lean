@@ -279,4 +279,183 @@ theorem cont_rename_iff (env : Env) (f : Nat → Nat) (σ : SymState) (t : Tree)
     have := h s ((match_rename_iff env f σ s).1 hs)
     simpa [SymState.rename, Tree.run_rename] using this
 
+/-! ## The lifter commutes with a shift of the observations -/
+
+section Shift
+
+variable (b : Nat)
+
+@[simp] theorem Expr.rename_shift_eq_iff' {e e' : Expr} :
+    e.rename (fun x => b + x) = e'.rename (fun x => b + x) ↔ e = e' :=
+  Expr.rename_shift_eq_iff
+
+theorem Data.mkPart_rename (e : Expr) (s l : Nat) (ws : Data) :
+    (Data.mkPart e s l ws).rename (b + ·) = Data.mkPart (e.rename (b + ·)) s l (ws.rename (b + ·)) := by
+  unfold Data.mkPart Data.wordPart
+  cases ws <;> simp only [Data.rename] <;> (repeat' split) <;> simp_all [Data.rename]
+
+theorem Data.wordPart_rename (e : Expr) (s l : Nat) (ws : Data) :
+    (Data.wordPart e s l ws).rename (b + ·) = Data.wordPart (e.rename (b + ·)) s l (ws.rename (b + ·)) := by
+  unfold Data.wordPart; (repeat' split) <;> simp [Data.rename]
+
+theorem Data.mkCd_rename (c : Expr) (o l : Nat) (ws : Data) :
+    (Data.mkCd c o l ws).rename (b + ·) = Data.mkCd (c.rename (b + ·)) o l (ws.rename (b + ·)) := by
+  unfold Data.mkCd
+  cases ws <;> simp only [Data.rename] <;> (repeat' split) <;> simp_all [Data.rename]
+
+theorem Data.mkRd_rename (j o l : Nat) (ws : Data) :
+    (Data.mkRd j o l ws).rename (b + ·) = Data.mkRd (b + j) o l (ws.rename (b + ·)) := by
+  unfold Data.mkRd
+  cases ws <;> simp only [Data.rename] <;> (repeat' split) <;> simp_all [Data.rename]
+
+theorem Data.mkLit_rename (bs : List UInt8) (ws : Data) :
+    (Data.mkLit bs ws).rename (b + ·) = Data.mkLit bs (ws.rename (b + ·)) := by
+  unfold Data.mkLit
+  cases bs <;> cases ws <;> simp [Data.rename]
+
+theorem Data.mkZeros_rename (l : Nat) (ws : Data) :
+    (Data.mkZeros l ws).rename (b + ·) = Data.mkZeros l (ws.rename (b + ·)) := by
+  unfold Data.mkZeros
+  cases ws <;> simp only [Data.rename] <;> (repeat' split) <;> simp_all [Data.rename]
+
+theorem Data.mkMem_rename (h : Mem) (c : Expr) (o l : Nat) (ws : Data) :
+    (Data.mkMem h c o l ws).rename (b + ·) =
+      Data.mkMem (h.rename (b + ·)) (c.rename (b + ·)) o l (ws.rename (b + ·)) := by
+  unfold Data.mkMem; (repeat' split) <;> simp [Data.rename]
+
+theorem Data.cat_rename : ∀ (d e : Data),
+    (d.cat e).rename (b + ·) = (d.rename (b + ·)).cat (e.rename (b + ·))
+  | .nil, _ => rfl
+  | .cons w ws, e => by simp only [Data.cat, Data.rename, Data.cat_rename ws e]
+  | .part x s l ws, e => by simp only [Data.cat, Data.rename, Data.mkPart_rename, Data.cat_rename ws e]
+  | .cd c o l ws, e => by simp only [Data.cat, Data.rename, Data.mkCd_rename, Data.cat_rename ws e]
+  | .lit bs ws, e => by simp only [Data.cat, Data.rename, Data.mkLit_rename, Data.cat_rename ws e]
+  | .rd j o l ws, e => by simp only [Data.cat, Data.rename, Data.mkRd_rename, Data.cat_rename ws e]
+  | .zeros l ws, e => by simp only [Data.cat, Data.rename, Data.mkZeros_rename, Data.cat_rename ws e]
+  | .mem h c o l ws, e => by simp only [Data.cat, Data.rename, Data.mkMem_rename, Data.cat_rename ws e]
+
+theorem Data.slice_rename : ∀ (d : Data) (a l : Nat),
+    (d.slice a l).rename (b + ·) = (d.rename (b + ·)).slice a l
+  | .nil, a, l => by
+    show (Data.nil.slice a l).rename _ = Data.nil.slice a l
+    rw [Data.slice]; split <;> rfl
+  | .cons w ws, a, l => by
+    rw [Data.slice, Data.rename, Data.slice]
+    (repeat' split) <;> simp only [Data.rename, Data.mkPart_rename, Data.slice_rename ws]
+  | .part x s n ws, a, l => by
+    rw [Data.slice, Data.rename, Data.slice]
+    (repeat' split) <;> simp only [Data.rename, Data.mkPart_rename, Data.slice_rename ws]
+  | .cd c o n ws, a, l => by
+    rw [Data.slice, Data.rename, Data.slice]
+    (repeat' split) <;> simp only [Data.rename, Data.mkCd_rename, Data.slice_rename ws]
+  | .lit bs ws, a, l => by
+    rw [Data.slice, Data.rename, Data.slice]
+    (repeat' split) <;> simp only [Data.rename, Data.mkLit_rename, Data.slice_rename ws]
+  | .rd j o n ws, a, l => by
+    rw [Data.slice, Data.rename, Data.slice]
+    (repeat' split) <;> simp only [Data.rename, Data.mkRd_rename, Data.slice_rename ws]
+  | .zeros n ws, a, l => by
+    rw [Data.slice, Data.rename, Data.slice]
+    (repeat' split) <;> simp only [Data.rename, Data.mkZeros_rename, Data.slice_rename ws]
+  | .mem h c o n ws, a, l => by
+    rw [Data.slice, Data.rename, Data.slice]
+    (repeat' split) <;> simp only [Data.rename, Data.mkMem_rename, Data.slice_rename ws]
+
+@[simp] theorem Expr.rename_eq_lit {f : Nat → Nat} {e : Expr} {n : Nat} : e.rename f = .lit n ↔ e = .lit n := by
+  cases e <;> simp [Expr.rename]
+
+theorem mk_rename (cfg : Cfg) (e : Expr) : mk cfg (e.rename (b + ·)) = (mk cfg e).rename (b + ·) := by
+  cases e with
+  | op1 o a =>
+    cases a <;> simp only [Expr.rename, mk] <;> (repeat' split) <;> simp_all [Expr.rename]
+  | op2 o a c =>
+    cases a <;> cases c <;> simp only [Expr.rename, mk] <;> (repeat' split) <;> simp_all [Expr.rename]
+  | env x =>
+    cases x <;> simp only [Expr.rename, mk] <;> (repeat' split) <;> simp_all [Expr.rename]
+  | _ => simp only [Expr.rename, mk]
+
+theorem Data.size_rename : ∀ d : Data, (d.rename (b + ·)).size = d.size
+  | .nil => rfl
+  | .cons _ ws | .part _ _ _ ws | .cd _ _ _ ws | .lit _ ws | .rd _ _ _ ws | .zeros _ ws | .mem _ _ _ _ ws => by
+    simp only [Data.rename, Data.size, Data.size_rename ws]
+
+theorem wordOf_rename (d : Data) : wordOf (d.rename (b + ·)) = (wordOf d).rename (b + ·) := by
+  cases d with
+  | cons w ws => cases ws <;> simp [Data.rename, wordOf, Expr.rename]
+  | cd c o l ws =>
+    cases ws <;> simp only [Data.rename, wordOf, Expr.rename] <;> (repeat' split) <;> simp_all [Expr.rename, Data.rename]
+  | zeros l ws =>
+    cases ws <;> simp only [Data.rename, wordOf, Expr.rename] <;> (repeat' split) <;> simp_all [Expr.rename, Data.rename]
+  | lit bs ws =>
+    cases ws <;> simp only [Data.rename, wordOf, Expr.rename] <;> (repeat' split) <;> simp_all [Expr.rename, Data.rename]
+  | _ => simp [Data.rename, wordOf, Expr.rename]
+
+theorem offBase_rename (x : Expr) : offBase (x.rename (b + ·)) = (offBase x).rename (b + ·) := by
+  cases x <;> rfl
+
+theorem offDisp_rename (x : Expr) : offDisp (x.rename (b + ·)) = offDisp x := by
+  cases x <;> rfl
+
+theorem Mem.put_rename (h : Mem) (x : Expr) (d : Data) :
+    (h.put x d).rename (b + ·) = (h.rename (b + ·)).put (x.rename (b + ·)) (d.rename (b + ·)) := by
+  simp only [Mem.put, Mem.rename, offBase_rename, offDisp_rename]
+
+theorem readLit_rename : ∀ (h : Mem) (off len : Nat),
+    (readLit h off len).rename (b + ·) = readLit (h.rename (b + ·)) off len
+  | .zero, off, len => by simp only [readLit, Mem.rename, Data.mkZeros_rename]; rfl
+  | .entry _, off, len => by simp only [readLit, Mem.rename, Data.mkMem_rename]; rfl
+  | .write h c o d, off, len => by
+    cases c with
+    | lit n =>
+      simp only [Mem.rename, Expr.rename, readLit]
+      simp only [Data.size_rename]
+      (repeat' split) <;>
+        simp_all [Data.rename, Data.cat_rename, Data.slice_rename, readLit_rename h,
+          Data.mkMem_rename, Mem.rename, Expr.rename] <;> (try (exfalso; omega))
+    | _ => simp [Mem.rename, Expr.rename, readLit, Data.mkMem_rename, Data.rename]
+
+theorem readSym_rename (h : Mem) (x : Expr) (len : Nat) :
+    (readSym h x len).rename (b + ·) = readSym (h.rename (b + ·)) (x.rename (b + ·)) len := by
+  cases h with
+  | zero => simp only [readSym, Mem.rename, Data.mkZeros_rename]; rfl
+  | entry _ => simp only [readSym, Mem.rename, Data.mkMem_rename]; rfl
+  | write h c o d =>
+    cases o with
+    | zero =>
+      simp only [readSym, Mem.rename, Expr.rename_shift_eq_iff', Data.size_rename]
+      split <;> simp [Data.slice_rename, Data.mkMem_rename, Mem.rename, Data.rename]
+    | succ o => simp only [readSym, Mem.rename, Data.mkMem_rename]; rfl
+
+theorem readAt_rename (h : Mem) (x : Expr) (len : Nat) :
+    (readAt h x len).rename (b + ·) = readAt (h.rename (b + ·)) (x.rename (b + ·)) len := by
+  cases x with
+  | lit o => simp only [readAt, Expr.rename, readLit_rename]
+  | _ => simp only [readAt, Expr.rename, readSym_rename]
+
+theorem Size.grow_rename (sz : Size) (x : Expr) (l : Nat) :
+    (sz.grow x l).rename (b + ·) = (sz.rename (b + ·)).grow (x.rename (b + ·)) l := by
+  unfold Size.grow
+  cases sz <;> cases x <;> simp only [Size.rename, Expr.rename] <;> (repeat' split) <;>
+    simp_all [Size.rename, Expr.rename]
+
+theorem Size.grows_rename : ∀ (sz : Size) (rs : List (Expr × Nat)),
+    (sz.grows rs).rename (b + ·) = (sz.rename (b + ·)).grows (rs.map fun r => (r.1.rename (b + ·), r.2))
+  | sz, [] => rfl
+  | sz, (x, l) :: rs => by
+    simp only [Size.grows, List.map_cons, Size.grows_rename _ rs, Size.grow_rename]
+
+theorem litRanges_rename : ∀ rs : List (Expr × Nat),
+    litRanges (rs.map fun r => (r.1.rename (b + ·), r.2)) = litRanges rs
+  | [] => rfl
+  | (x, l) :: rs => by cases x <;> simp [litRanges, Expr.rename, litRanges_rename rs]
+
+theorem chargeMem_rename (n : Nat) (sz : Size) (rs : List (Expr × Nat)) (k : Tree) :
+    (chargeMem n sz rs k).rename (b + ·) =
+      chargeMem n (sz.rename (b + ·)) (rs.map fun r => (r.1.rename (b + ·), r.2)) (k.rename (b + ·)) := by
+  unfold chargeMem
+  rw [litRanges_rename]
+  cases sz <;> cases litRanges rs <;> simp [Tree.rename, Size.rename]
+
+end Shift
+
 end Dreggference.Evm.Sym
