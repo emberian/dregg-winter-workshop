@@ -2,15 +2,16 @@
 //! `PanZk.WitnessedCall.Run.runBook`, `panzk-zkvm-emit witnessed-call-artifacts`).
 //!
 //! The book is the call book's regions ([`super::WITNESSED_CALL_SEMBOOK`]: its entry `call_root`
-//! at [`super::CALL_ROOT`], the response check at 14 .. 40, the call itself `call_body` at 41),
-//! then `run_step` (42) and the entry `run_root` (43). The entry makes the row-0 calls `call_root`
-//! makes for one call (the two automata's tables), once for the run (a book run makes one row-0
-//! call to a region at most; Lean `row0Once`), then runs `call_body` once a call, in the order the calls are listed, and returns the hash record of
-//! `foldRoots H g [r0, .., r(n-1)]`: from the run identifier's four words `g`, one sponge hash of
-//! the accumulator and each call's root (Lean `rootC`, `root_satisfies`, `step_satisfies`,
-//! `foldRoots_pins`). The statement's `arg1` is the number of calls.
+//! at [`super::CALL_ROOT`], the response check, the call itself `call_body`), then `run_step` and
+//! the entry `run_root` ([`RUN_ROOT`]). The entry makes the row-0 calls `call_root` makes for one
+//! call (the two automata's tables), once for the run (a book run makes one row-0 call to a region
+//! at most; Lean `row0Once`), then runs `call_body` once a call, in the order the calls are
+//! listed, and returns the hash record of `foldRoots H g [r0, .., r(n-1)]`: from the run
+//! identifier's four words `g`, one sponge hash of the accumulator and each call's root (Lean
+//! `rootC`, `root_satisfies`, `step_satisfies`, `foldRoots_pins`). The statement's `arg1` is the
+//! number of calls.
 //!
-//! What a verifier holds and checks beside the proof ([`check_run_statement`], [`check_chain`]):
+//! What a verifier holds and checks beside the proof ([`RunEnvelope::statement`], [`check_chain`]):
 //! each call's signed statement (under the seats it pins), its records and its template's layout,
 //! and each call's reveals (the shown model and stop reason, the answer's commitment), from which
 //! it recomputes each call's root ([`super::call_settled_root`]) and the fold; and the chain of the
@@ -20,14 +21,41 @@
 //! request's hole committed to the same 32 bytes carries the earlier answer's text (Lean
 //! `Run.CarryOk`: the equality of the two commitments is a check on public data).
 //!
+//! **The proof is control-flow oblivious under a public envelope.** Without one a hiding
+//! `sem_vm` proof publishes which regions ran and each region's activation count rounded up to a
+//! power of two, and the size classes of its arena and sponge table: of a call, roughly how many
+//! header lines, chunks, events, JSON values, scanned and copied bytes it had. A run is proved
+//! under [`RunEnvelope`] instead, a function of the run's public parameters ([`RunParams`]) and
+//! its number of calls, which prover and verifier compute alike: every region gets the lanes the
+//! parameters allow it, the arena is laid out to [`RunEnvelope::arena_cells`] cells and the sponge
+//! table to its bound, and the statement's remaining fuel is the envelope's ceiling. A verifier
+//! builds the statement from public data alone ([`RunEnvelope::statement`]) and verifies the proof
+//! under [`RunEnvelope::policy`]; a proof under any other envelope has another trace shape and is
+//! refused.
+//!
+//! What a verifier still learns: the parameters and the number of calls; per call the signed
+//! statement, the records (so each direction's record count, each record's length, the timing the
+//! statements carry), the template's layout (its literal bytes, and the position and length of
+//! each hidden run, so the request's length), the shown model and stop reason and the answer's
+//! commitment; and the proof's `ret0`, the cell of the run's root record, which is
+//! [`RunEnvelope::arena_cells`] plus two cells for each hash record the run allocates before it, a
+//! count fixed by the number of calls and the committed runs of their layouts. It does not learn
+//! the response's header lines, chunks, events, JSON values or how many bytes they span beyond what
+//! the record lengths bound, nor any key update.
+//!
 //! The arena: the two tables at cells 0 and 4096; at [`CALL_ADVICE`] the run advice,
 //! three cells `(list, 0)`, `(g0, g1)`, `(g2, g3)`; then the list, one cell `(call advice, 0)` a
-//! call; then each call's area as [`super::append_call`] lays it.
+//! call; then each call's area as [`super::append_call`] lays it; then zero cells up to
+//! [`RunEnvelope::arena_cells`].
 
 use panzk_zktls::pqtlsn_receipt::{PqtlsnKeccak, pqtlsn_wire::Keccak as _, statement_digest};
 
 use super::{Arena, CALL_ADVICE, CallReveals, CallSide, FUEL, append_call};
-use crate::sem_vm::{HashSpongeKind, SemExecution, SemOutcome, SemVmError, SemVmProgram, SemVmStatement};
+use crate::sem_vm::{
+    ArenaShape, CondSClkEnvelope, HashSpongeKind, SemExecution, SemHidingPolicy, SemOutcome, SemVmError, SemVmProgram,
+    SemVmStatement,
+};
+use dsig_binfield::BinZkProfile;
 
 /// The book (Lean `PanZk.WitnessedCall.Run.runBook`).
 pub const WITNESSED_RUN_SEMBOOK: &[u8] = include_bytes!("../../artifacts/sem_vm/witnessed_run.sembook");
@@ -56,10 +84,368 @@ fn words4(b: &[u8; 32]) -> [u64; 4] {
     core::array::from_fn(|i| u64::from_le_bytes(b[8 * i..8 * i + 8].try_into().expect("8 bytes")))
 }
 
-/// Lay out the run's arena and run the book natively on the run `run_id` of `calls`, in order;
-/// with the execution, what each call's response reveals (public: the verifier's input to
-/// [`super::call_settled_root`]).
-pub fn execute_run(prog: &SemVmProgram, run_id: &[u8; 32], calls: &[RunCall<'_>]) -> Result<(SemExecution, Vec<CallReveals>), SemVmError> {
+/// The public parameters of a run: for every call, the most of each quantity the envelope makes
+/// room for. A prover and its verifier agree on them, as on the book; a call that exceeds one
+/// cannot be proved under the envelope. "Bytes" of a direction are its records' ciphertext
+/// lengths summed (each record's inner plaintext: content, type byte and padding), an upper bound
+/// of the direction's application data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunParams {
+    /// Records of the request direction.
+    pub request_records: u64,
+    /// Ciphertext bytes of the request direction.
+    pub request_bytes: u64,
+    /// Hidden runs of the template's layout (body holes and credential values).
+    pub request_runs: u64,
+    /// Of those, the committed ones.
+    pub committed_runs: u64,
+    /// Records of the response direction, `close_notify` and tickets included.
+    pub response_records: u64,
+    /// Ciphertext bytes of the response direction.
+    pub response_bytes: u64,
+    /// `KeyUpdate` messages in each direction.
+    pub key_updates: u64,
+    /// Header lines of the response.
+    pub header_lines: u64,
+    /// HTTP chunks of the response, the last, empty one included.
+    pub chunks: u64,
+    /// Server-sent events of the body.
+    pub events: u64,
+    /// JSON values in the events' data, all events together (each member's value and each array
+    /// element counts, and each event's top value).
+    pub json_nodes: u64,
+}
+
+impl RunParams {
+    /// A short agent turn: a request of up to 16 KiB (the system prompt, a few turns of
+    /// conversation and the tool definitions, as a template with up to 16 hidden runs, 8 of them
+    /// committed) in up to 16 records, and a streamed answer of up to 16 KiB in up to 64 records:
+    /// up to 128 events of a few hundred bytes each (a `content_block_delta` carries a handful of
+    /// tokens in about 130 bytes and six JSON values; `message_start` about 20 values), one HTTP
+    /// chunk an event, 32 header lines, one key update a direction. About 500 tokens of answer.
+    pub const AGENT_TURN: RunParams = RunParams {
+        request_records: 16,
+        request_bytes: 16 << 10,
+        request_runs: 16,
+        committed_runs: 8,
+        response_records: 64,
+        response_bytes: 16 << 10,
+        key_updates: 1,
+        header_lines: 32,
+        chunks: 128,
+        events: 128,
+        json_nodes: 1024,
+    };
+
+    fn fields(&self) -> [u64; 11] {
+        [
+            self.request_records,
+            self.request_bytes,
+            self.request_runs,
+            self.committed_runs,
+            self.response_records,
+            self.response_bytes,
+            self.key_updates,
+            self.header_lines,
+            self.chunks,
+            self.events,
+            self.json_nodes,
+        ]
+    }
+}
+
+/// Hexadecimal digits of `n` (at least one).
+fn hex_digits(n: u64) -> u64 {
+    (64 - n.leading_zeros() as u64).div_ceil(4).max(1)
+}
+
+/// The quantities of one call the region bounds are written in, each an upper bound from
+/// [`RunParams`].
+struct CallBounds {
+    /// Records of both directions.
+    records: u64,
+    /// Ciphertext bytes of both directions.
+    bytes: u64,
+    /// `chunk` lanes: 64-byte ciphertext chunks, `Σ ⌈ct / 64⌉ ≤ (bytes + 63 records) / 64` per
+    /// direction (Lean `recStartSrc`: `nch = (ctLen + 63) >> 6`).
+    ct_chunks: u64,
+    /// Literal rows of the layout: one per request stream cell holding a literal byte (Lean
+    /// `litBlocks`), so at most `⌈request bytes / 16⌉`.
+    lit_rows: u64,
+    /// Scanner calls (each `str_scan_part` once, then `str_scan_full` per whole 16 bytes, then
+    /// `str_scan_part` once more at most; Lean `scanPartProg`, `scanFullProg`): one per hidden run
+    /// (`runsProg`), the reason phrase (`entryProg`), two per header line (`hdrProg`), one per
+    /// chunk size line (`chunkProg`), one per event's line before its data (`preW`), one per
+    /// string, number and member key (`strProg`, `numProg`, `keyW`).
+    scans: u64,
+    /// Value commitments: the committed runs, the two shown values, the answer.
+    commits: u64,
+}
+
+impl CallBounds {
+    fn of(p: &RunParams) -> Self {
+        let dir_chunks = |bytes: u64, records: u64| (bytes + 63 * records).div_ceil(64);
+        CallBounds {
+            records: p.request_records + p.response_records,
+            bytes: p.request_bytes + p.response_bytes,
+            ct_chunks: dir_chunks(p.request_bytes, p.request_records) + dir_chunks(p.response_bytes, p.response_records),
+            lit_rows: p.request_bytes.div_ceil(16),
+            scans: p.request_runs + 1 + 2 * p.header_lines + p.chunks + p.events + 2 * p.json_nodes,
+            commits: p.committed_runs + 3,
+        }
+    }
+}
+
+/// The activations one call makes of the region named `name`, at most, under `p`; `None` for a
+/// region a call does not make (the run's own and the tables, [`per_run_lanes`]) or one this
+/// function does not know. Each bound is read off the region's Lean program (named in brackets):
+///
+/// * records (`RecordBook`): `dir_root` once a direction; `kdf` once a direction and once a key
+///   update (`recEndSrc`); `rec_start` once a record and once more where the request's records end
+///   (a zero header); `chunk` once a 64-byte chunk; `rec_end` once a record.
+/// * request (`RequestRegions`, `ValueCommit`): `req_check` once; `req_lits` once a literal row;
+///   `req_runs` once a hidden run; `val_commit` once a commitment; `val_commit_block` once a
+///   136-byte block of `salt ‖ value` (`blockProg`), the committed values spanning at most the
+///   request's bytes and, shown and committed ones of the response, its bytes.
+/// * scanner (`TextRegions`): `str_scan_part` twice a scanner call; `str_scan_full` once a whole
+///   16 bytes scanned, the scanned spans lying in the request and the response once each.
+/// * response (`ResponseStream`, `ResponseHttp`, `ResponseBody`, `ResponseJson`,
+///   `ResponseReveal`): `resp_check`, `resp_body` once; `http_hdr` once a header line and once at
+///   the blank line; `http_chunk` once a chunk; `hex_run` once a size digit and once at the end,
+///   a size having at most the digits of the response's length; `sse_ev` once an event and once at
+///   the end; `json_val` and each kind's region once a value at most; `json_tail` and
+///   `json_members` once an element or member and once a container; `copy_run` once a byte and
+///   once at the end of each copy (the body from the chunks, the shown values, the answer's
+///   strings: each at most the response's bytes); `find_key` once a member it passes and once an
+///   object's end, at most once an event for each object it searches; `first_at` once an event;
+///   `text_at` once an event and once at the end; `json_lex` once a byte of an event's data;
+///   `json_cp` once a `\u` escape (six bytes).
+/// * `call_body` once.
+fn call_lanes(name: &str, p: &RunParams) -> Option<u64> {
+    let b = CallBounds::of(p);
+    let (n, e, c, rs) = (p.json_nodes, p.events, p.chunks, p.response_bytes);
+    Some(match name {
+        "dir_root" => 2,
+        "kdf" => 2 + 2 * p.key_updates,
+        "rec_start" => b.records + 1,
+        "chunk" => b.ct_chunks,
+        "rec_end" => b.records,
+        "req_check" | "resp_check" | "resp_body" | "call_body" => 1,
+        "req_lits" => b.lit_rows,
+        "req_runs" => p.request_runs,
+        "val_commit" => b.commits,
+        "val_commit_block" => (32 * b.commits + p.request_bytes + rs) / 136 + b.commits,
+        "str_scan_part" => 2 * b.scans,
+        "str_scan_full" => b.bytes / 16,
+        "json_val" | "json_null" | "json_true" | "json_false" | "json_num" | "json_str" | "json_arr" | "json_obj" => n,
+        "json_tail" | "json_members" => 2 * n,
+        "sse_ev" => e + 1,
+        "copy_run" => 2 * rs + c + e + 2,
+        "find_key" => n + e,
+        "first_at" => e,
+        "text_at" => e + 1,
+        "hex_run" => c * (hex_digits(rs) + 1),
+        "http_hdr" => p.header_lines + 1,
+        "http_chunk" => c,
+        "json_lex" => rs,
+        "json_cp" => rs / 6 + 1,
+        _ => return None,
+    })
+}
+
+/// The activations a run makes of the regions it makes independently of its calls: each table
+/// region its 4096 rows, `run_root` once, `run_step` once a call and once at the end, and the call
+/// book's own entry `call_root` never (a run anchors the tables itself).
+fn per_run_lanes(name: &str, calls: u64) -> Option<u64> {
+    Some(match name {
+        "str_table" => crate::witnessed_text::TABLE_ROWS as u64,
+        "run_root" => 1,
+        "run_step" => calls + 1,
+        "call_root" => 0,
+        _ => return None,
+    })
+}
+
+/// `⌈log2 n⌉` (`0` for `n ≤ 1`).
+fn log2_ceil(n: u64) -> usize {
+    n.max(1).next_power_of_two().trailing_zeros() as usize
+}
+
+/// Hash records a call allocates: each direction's root (`dir_root`), each value commitment's
+/// (`val_commit_block` on its last block), the call's root (`call_body`) and the run's accumulator
+/// after it (`run_step`).
+fn call_allocations(committed: u64) -> u64 {
+    2 + committed + 3 + 1 + 1
+}
+
+/// The committed runs of a layout: the runs whose kind word is not zero (`RequestRegions`, "The
+/// layout in the arena": the header block `[tag, N, nl, nr]`, `nl` literal rows, two blocks a run,
+/// the first `[pos, len, state, kind]`).
+pub fn committed_runs(blocks: &[[u64; 4]]) -> Result<u64, SemVmError> {
+    let header = blocks.first().ok_or_else(|| SemVmError::InvalidProgram("empty layout".into()))?;
+    let (nl, nr) = (header[2] as usize, header[3] as usize);
+    let runs = blocks.get(1 + nl..).filter(|r| r.len() == 2 * nr).ok_or_else(|| {
+        SemVmError::InvalidProgram(format!("layout of {} blocks for {nl} rows and {nr} runs", blocks.len()))
+    })?;
+    Ok(runs.chunks_exact(2).filter(|r| r[0][3] != 0).count() as u64)
+}
+
+/// The public envelope of a run: its parameters, its number of calls, the cells its arena is laid
+/// out to and the [`CondSClkEnvelope`] the proof is padded to. A function of [`RunParams`] and the
+/// number of calls only ([`Self::for_params`]); the prover and the verifier each compute it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunEnvelope {
+    pub params: RunParams,
+    pub calls: u64,
+    /// The cells of every run's arena under this envelope before the book runs: tables, advice,
+    /// each call's area, then zero cells. Even, so the hash records the run allocates follow it
+    /// two cells apart.
+    pub arena_cells: u64,
+    pub envelope: CondSClkEnvelope,
+}
+
+impl RunEnvelope {
+    /// The envelope of a run of `calls` calls under `params` for the run book `prog`: each
+    /// region's lanes `⌈log2⌉` of `calls` times [`call_lanes`] plus [`per_run_lanes`], keyed by the
+    /// region's name in the book (a region whose name neither knows is refused, so a new region
+    /// gets its bound before a run can be proved); the arena of [`Self::arena_cells`] cells and
+    /// the hash records the run allocates; the sponge table of the run's one-block hashes; the
+    /// fuel ceiling the lanes give.
+    pub fn for_params(prog: &SemVmProgram, params: &RunParams, calls: u64) -> Result<Self, SemVmError> {
+        if calls == 0 || calls >= 1 << 16 || params.fields().iter().any(|&f| f >= 1 << 32) {
+            return Err(SemVmError::InvalidProgram(format!("run parameters out of range: {calls} calls, {params:?}")));
+        }
+        let mut region_lane_vars = Vec::with_capacity(prog.regions().len());
+        for r in prog.regions() {
+            let lanes = match (call_lanes(&r.name, params), per_run_lanes(&r.name, calls)) {
+                (Some(n), None) => calls * n,
+                (None, Some(n)) => n,
+                _ => return Err(SemVmError::InvalidProgram(format!("the run envelope has no bound for region {}", r.name))),
+            };
+            region_lane_vars.push(log2_ceil(lanes));
+        }
+        let b = CallBounds::of(params);
+        // A call's area (`append_call`): three advice cells; per direction (`append_direction`)
+        // eleven root advice cells, two cells and four a chunk per record, a zero cell, six advice
+        // cells a record, the stream (a cell a 16 bytes) and two zero cells; the layout
+        // (`append_layout`): an alignment cell, six header cells, two a literal row, six a run; the
+        // response's cells (`append_response`): eleven advice and public cells, two a header line
+        // and two at the end, two a chunk, the body stream and two zero cells, two an event and
+        // two at the end, the trees (two a value, at most two more as a member and two for its
+        // container), the shown values' and the answer's streams (at most the response's bytes,
+        // two zero cells each), the salt (two cells and two zero cells) and the commitment (two);
+        // three cells of the shown values' salt.
+        let dir = |records: u64, bytes: u64| 11 + 8 * records + 4 * (bytes + 63 * records).div_ceil(64) + 1 + bytes.div_ceil(16) + 2;
+        let response_cells = 11
+            + 2 * (params.header_lines + 1)
+            + 2 * params.chunks
+            + params.response_bytes.div_ceil(16)
+            + 2
+            + 2 * (params.events + 1)
+            + 6 * params.json_nodes
+            + params.response_bytes.div_ceil(16)
+            + 3
+            + 6
+            + 4
+            + 2;
+        let call_cells = 3
+            + dir(params.request_records, params.request_bytes)
+            + dir(params.response_records, params.response_bytes)
+            + 1
+            + 6
+            + 2 * b.lit_rows
+            + 6 * params.request_runs
+            + response_cells
+            + 3;
+        let arena_cells = (CALL_ADVICE + 3 + calls + calls * call_cells).next_multiple_of(2);
+        let allocations = 1 + calls * call_allocations(params.committed_runs);
+        let mut log_k = log2_ceil(2 * (arena_cells + 2 * allocations));
+        log_k += log_k % 2;
+        // One-block hashes: two a chunk (`chunkSrc`), one a record (`recEndSrc`), one a direction
+        // (`rootSrc`), five a call (`callBodySrc`), one for the layout's header, one a literal
+        // row, two a run (`checkProgR`, `litsProg`, `runsProg`), one a call's fold (`stepProg`).
+        let hashes = calls * (2 * b.ct_chunks + b.records + 2 + 5 + 1 + b.lit_rows + 2 * params.request_runs + 1);
+        let envelope = CondSClkEnvelope::new(region_lane_vars, Some(ArenaShape { log_k }), Some(log2_ceil(hashes).max(1)));
+        envelope.to_trace_shape(prog)?;
+        Ok(RunEnvelope { params: *params, calls, arena_cells, envelope })
+    }
+
+    /// The hiding policy a run under this envelope is proved and verified with.
+    pub fn policy(&self, profile: BinZkProfile) -> SemHidingPolicy<'_> {
+        SemHidingPolicy::oblivious(profile, &self.envelope)
+    }
+
+    /// The cell of the run's root record: the last of the hash records the run allocates after
+    /// its [`Self::arena_cells`] cells, two cells apart (`run_root`'s accumulator, then per call
+    /// [`call_allocations`] of its layout's committed runs).
+    pub fn root_cell(&self, committed: &[u64]) -> u64 {
+        let allocations: u64 = 1 + committed.iter().map(|&k| call_allocations(k)).sum::<u64>();
+        self.arena_cells + 2 * (allocations - 1)
+    }
+
+    /// The statement a verifier checks a run's proof against, from public data alone: the entry
+    /// `run_root` on the run advice, the number of calls, the fuel ceiling of the envelope,
+    /// outcome `Ok`, the root record's cell ([`Self::root_cell`] of each call's layout), and the
+    /// settled root of the identifier and the calls' roots ([`run_settled_root`]), each recomputed
+    /// from that call's signed commitments, records, template layout and reveals
+    /// ([`super::call_settled_root`]).
+    pub fn statement(
+        &self,
+        prog: &SemVmProgram,
+        run_id: &[u8; 32],
+        call_roots: &[[u64; 4]],
+        layouts: &[&[[u64; 4]]],
+    ) -> Result<SemVmStatement, SemVmError> {
+        if call_roots.len() as u64 != self.calls || layouts.len() as u64 != self.calls {
+            return Err(SemVmError::InvalidStatement(format!(
+                "a run of {} calls under an envelope of {}",
+                call_roots.len(),
+                self.calls
+            )));
+        }
+        let committed = layouts.iter().map(|l| committed_runs(l)).collect::<Result<Vec<_>, _>>()?;
+        Ok(SemVmStatement {
+            entry_region: RUN_ROOT,
+            arg0: CALL_ADVICE,
+            arg1: self.calls,
+            fuel_limit: FUEL,
+            pre_root: [0; 4],
+            ret0: self.root_cell(&committed),
+            fuel_out: FUEL.saturating_sub(self.envelope.resolved_fuel_bucket(prog).fuel_envelope),
+            outcome: SemOutcome::Ok,
+            settled_root: run_settled_root(run_id, call_roots),
+            args: vec![],
+            outs: vec![],
+        })
+    }
+
+    /// Whether a native execution fits the envelope, naming the first region that does not.
+    fn check_fits(&self, prog: &SemVmProgram, exec: &SemExecution) -> Result<(), SemVmError> {
+        for (r, (&n, &lv)) in prog.regions().iter().zip(exec.activation_counts.iter().zip(&self.envelope.region_lane_vars)) {
+            if n > 1 << lv {
+                return Err(SemVmError::Execution(format!(
+                    "region {} ran {n} times, more than the {} lanes the run's parameters allow",
+                    r.name,
+                    1u64 << lv
+                )));
+            }
+        }
+        self.envelope.check_execution_fits_for(prog, exec)
+    }
+}
+
+/// Lay out the run's arena to the envelope's cells and run the book natively on the run `run_id`
+/// of `calls`, in order; with the execution, what each call's response reveals (public: the
+/// verifier's input to [`super::call_settled_root`]). Refuses a run that does not fit `envelope`.
+pub fn execute_run(
+    prog: &SemVmProgram,
+    envelope: &RunEnvelope,
+    run_id: &[u8; 32],
+    calls: &[RunCall<'_>],
+) -> Result<(SemExecution, Vec<CallReveals>), SemVmError> {
+    if calls.len() as u64 != envelope.calls {
+        return Err(SemVmError::Execution(format!("a run of {} calls under an envelope of {}", calls.len(), envelope.calls)));
+    }
     let mut ar = Arena::with_tables(prog)?;
     let g = words4(run_id);
     let adv = ar.cell(0, 0);
@@ -79,30 +465,23 @@ pub fn execute_run(prog: &SemVmProgram, run_id: &[u8; 32], calls: &[RunCall<'_>]
         reveals.push(r);
     }
     debug_assert_eq!(adv, CALL_ADVICE);
-    Ok((prog.execute(RUN_ROOT, CALL_ADVICE, calls.len() as u64, FUEL, [0; 4], ar.0)?, reveals))
+    let cells = (ar.0.len() / 2) as u64;
+    if cells > envelope.arena_cells {
+        return Err(SemVmError::Execution(format!(
+            "the run's arena takes {cells} cells, more than the {} its parameters allow",
+            envelope.arena_cells
+        )));
+    }
+    ar.0.resize(2 * envelope.arena_cells as usize, 0);
+    let exec = prog.execute(RUN_ROOT, CALL_ADVICE, envelope.calls, FUEL, [0; 4], ar.0)?;
+    envelope.check_fits(prog, &exec)?;
+    Ok((exec, reveals))
 }
 
 /// The run's settled root (Lean `foldRoots`): from the identifier's words, one sponge hash of the
 /// accumulator and each call's root ([`super::call_settled_root`]), in order.
 pub fn run_settled_root(run_id: &[u8; 32], call_roots: &[[u64; 4]]) -> [u64; 4] {
     call_roots.iter().fold(words4(run_id), |a, r| SPONGE.hash64([a[0], a[1], a[2], a[3], r[0], r[1], r[2], r[3]]))
-}
-
-/// What a verifier checks of a run's statement beside the proof: the entry `run_root` on the run
-/// advice, `arg1` calls, outcome `Ok`, and the settled root of the identifier and the calls'
-/// roots, each recomputed from that call's signed commitments, records and template layout.
-pub fn check_run_statement(stmt: &SemVmStatement, run_id: &[u8; 32], call_roots: &[[u64; 4]]) -> Result<(), SemVmError> {
-    if stmt.entry_region != RUN_ROOT
-        || stmt.arg0 != CALL_ADVICE
-        || stmt.arg1 != call_roots.len() as u64
-        || stmt.fuel_limit != FUEL
-        || stmt.pre_root != [0; 4]
-        || stmt.outcome != SemOutcome::Ok
-        || stmt.settled_root != run_settled_root(run_id, call_roots)
-    {
-        return Err(SemVmError::InvalidStatement("not the witnessed-run statement of this run and these calls".into()));
-    }
-    Ok(())
 }
 
 /// The context of the call at `index` of run `run` after the call whose signed statement has
