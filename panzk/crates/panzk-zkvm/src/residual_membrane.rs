@@ -564,7 +564,8 @@ const SLBC_LCNF_MULTIBLOCK_XOR_EQ: &[u8] =
 const SLBC_DARK_FBA_CLEARING_H10: &[u8] =
     include_bytes!("../descriptors/futamura_membrane_dark_fba_h10.slbc");
 
-pub(crate) fn canonical_vault_caveat_spec() -> (Vec<Vec<u64>>, BushelMembraneSpec) {
+/// Tables and expressions of the canonical Lean-emitted vault caveat.
+pub fn canonical_vault_caveat_spec() -> (Vec<Vec<u64>>, BushelMembraneSpec) {
     let tables = vec![vec![5, 10, 25, 50], vec![1, 2, 3, 5]];
     let masked_tier = MembraneExpr::bin_op(
         WordLcnfBinOp::And64,

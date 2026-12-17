@@ -191,6 +191,8 @@ pub enum ReceiptError {
 /// What [`verify_calltree_receipt`] establishes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedCallTree {
+    /// Exact public bytes signed under the second hop, for application context binding.
+    pub policy_request: Vec<u8>,
     pub call_id: [u8; 16],
     pub action: PublicAction,
     pub charge_amount: u64,
@@ -541,6 +543,8 @@ pub fn verify_statement(
         })
         .ok_or(ReceiptError::NotAuthorized(vec!["charge_amount"]))?;
     Ok(VerifiedCallTree {
+        policy_request: r.hops[1].public_bytes(Role::Request)
+            .ok_or(ReceiptError::Shape { hop: HOP_POLICY, what: "private policy request" })?,
         call_id: r.call_id,
         action: outbound.action,
         charge_amount,

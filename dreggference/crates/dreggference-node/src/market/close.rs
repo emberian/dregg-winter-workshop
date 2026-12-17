@@ -908,9 +908,22 @@ impl Order<'_> {
             &[LeaseUsage { terms, paid: due }],
         )?;
         let accounting: serde_json::Value = serde_json::from_str(&bill.json_accounting()?)?;
+        let unit = if encrypted {
+            "24_projections"
+        } else {
+            "verified_token"
+        };
+        let charge = dreggference_sdk::calltree_delivery::settlement_reference(
+            pool.pool_scope(),
+            channel.commitment(),
+            terminal,
+            status,
+            unit,
+            &bill,
+        )?;
         println!(
             "{}",
-            serde_json::json!({"funding":"local_auction","settlement":status,"unit":if encrypted {"24_projections"}else{"verified_token"},"accounting":accounting})
+            serde_json::json!({"funding":"local_auction","settlement":status,"unit":unit,"charge":charge,"accounting":accounting})
         );
         Ok(())
     }
