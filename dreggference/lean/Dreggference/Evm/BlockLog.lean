@@ -35,6 +35,8 @@ write before it, or the `before` entry), and each `post` gives the next `pre`.
 * `runBody_view`: the same for `Block.runBody`, the whole body of a block.
 * `upd_after`: the writes in order and the `after` entries (one per key, the last write) update a
   view the same way when the `after` entries are the log's last entries.
+* `withdrawalsStmt`: the withdrawals step as an `OpStmt`. A plain transfer's is
+  `TxPlainTmpl.plainStmt`.
 
 The trie side (openings of the touched keys once before the block, one write per touched key
 after it) is `BlockTrie`.
@@ -447,16 +449,11 @@ theorem memValid_iff_keys : ∀ (t : List (List (Key × Val) × List (Key × Val
 
 #assert_std_axioms look_of_source Stmts.fits_of_wired Stmts.fits_iff memValid_iff_keys
 
-/-! ## A plain transfer's statement
+/-! ## Code hashes
 
-`plainStmt`: the statement `TxPlain.plain_transfer` gives an EIP-1559 transfer with no call data
-and no access list, as a `TxStmt`. It reads three accounts (the sender with no code, the
-recipient with no code, the coinbase) and writes the same three; it needs the block's gas used so
-far to be `G` and leaves `G + 21000`. The words it is built from are the plain-transfer circuit's
-(`TxPlainCircuit`): the conditions below are that circuit's checks on them. -/
-
-/-- The effective price of an EIP-1559 transaction. -/
-def price (block : BlockContext) (prio maxFee : Nat) : Nat := min prio (maxFee - block.baseFeePerGas) + block.baseFeePerGas
+A key's word holds an account's code as Keccak-256 of its bytes: the hash of no code is the code
+of no bytes, unless Keccak-256 has a collision. A plain transfer's statement on these views is
+`TxPlainTmpl.plainStmt`. -/
 
 theorem code_size_of_kec {acc : Account} (h : kec acc.code.data.toList = kec []) (hc : ¬ Collision) :
     acc.code.size = 0 := by
@@ -466,177 +463,6 @@ theorem kec_code_of_size {c : ByteArray} (h : c.size = 0) : kec c.data.toList = 
   rcases c with ⟨d⟩
   have : d.toList = [] := List.eq_nil_of_length_eq_zero (by rw [Array.length_toList]; exact h)
   simp [this]
-
-/-- **A plain transfer inhabits `TxStmt`.** Who discharges the hypotheses: `hrec` is the
-signature (the `sidecar` lane's secp256k1 circuit); `htype`, `hdata` the block's decoding of the
-transaction; the rest are the plain-transfer circuit's checks on the published words (admission,
-fee caps, balances that fit, the recipient and coinbase left nonempty) and on the fork. -/
-def plainStmt {block : BlockContext} {tx : Jaune.Transaction} {index : Nat} {prio maxFee : Nat}
-    {snd t : Address} (G bs nt bt nc bc : Nat) (cc : Raw)
-    (hfork : block.fork ≠ .amsterdam)
-    (htype : tx.type = .eip1559 block.chainId prio maxFee (some t) [])
-    (hdata : tx.data = []) (hrec : recoverSender block.chainId tx = .ok snd)
-    (hblock : tx.gasLimit ≤ block.gasLimit - G)
-    (hts : t ≠ snd) (hsc : snd ≠ block.coinbase) (htc : t ≠ block.coinbase)
-    (hpre : ¬ block.rules.isPrecompile t)
-    (hgas : 21000 ≤ tx.gasLimit) (hcap : ∀ m, block.rules.tx.maxGas = some m → tx.gasLimit ≤ m)
-    (hnmax : tx.nonce ≠ UInt64.max) (hprio : prio ≤ maxFee) (hbase : block.baseFeePerGas ≤ maxFee)
-    (hover : tx.gasLimit * maxFee ≤ U256.max.toNat) (hbal : tx.gasLimit * maxFee + tx.value ≤ bs)
-    (htfit : bt + tx.value < 2 ^ 256)
-    (hcfit : bc + 21000 * (price block prio maxFee - block.baseFeePerGas) < 2 ^ 256)
-    (htne : ¬ (nt = 0 ∧ bt + tx.value = 0))
-    (hcne : ¬ (nc = 0 ∧ bc + 21000 * (price block prio maxFee - block.baseFeePerGas) = 0 ∧ cc = kec [])) :
-    TxStmt block tx index where
-  reads := [(.acct snd, .acct ⟨tx.nonce.toNat, bs, kec []⟩), (.acct t, .acct ⟨nt, bt, kec []⟩),
-    (.acct block.coinbase, .acct ⟨nc, bc, cc⟩)]
-  writes := [(.acct snd, .acct ⟨tx.nonce.toNat + 1, bs - 21000 * price block prio maxFee - tx.value, kec []⟩),
-    (.acct t, .acct ⟨nt, bt + tx.value, kec []⟩),
-    (.acct block.coinbase, .acct ⟨nc, bc + 21000 * (price block prio maxFee - block.baseFeePerGas), cc⟩)]
-  pre := fun o => o.blockGasUsed = G
-  post := fun o => o.blockGasUsed = G + 21000
-  run := fun hc st bout hr hG => by
-    have rS : acctW (st.get snd) = ⟨tx.nonce.toNat, bs, kec []⟩ := by
-      have := hr _ (List.mem_cons_self ..); simpa [view] using this
-    have rT : acctW (st.get t) = ⟨nt, bt, kec []⟩ := by
-      have := hr _ (List.mem_cons_of_mem _ (List.mem_cons_self ..)); simpa [view] using this
-    have rC : acctW (st.get block.coinbase) = ⟨nc, bc, cc⟩ := by
-      have := hr _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_self ..))); simpa [view] using this
-    simp only [acctW, AcctW.mk.injEq] at rS rT rC
-    have hsg : block.rules.stateGas = none := TxEnvelope.stateGas_none block.fork hfork
-    have hto : tx.type.to? = some t := by rw [htype]; rfl
-    have hal : tx.accessList = [] := by unfold Transaction.accessList; rw [htype]; rfl
-    have hauth : tx.authorizationList = [] := by unfold Transaction.authorizationList; rw [htype]
-    have hbare := TxPlain.intrinsicGas_bare hsg hto hdata hal hauth
-    have hbase21 : block.rules.gas.txBase = 21000 := TxPlain.txBase block.fork hfork
-    have hadm := TxEnvelope.admit_eip1559 (index := index) (bout := bout) hsg htype rfl hrec
-      (by rw [hG]; exact hblock) (by rw [hbare, hbase21]; exact hgas)
-      (by rw [hbare, hbase21]; split <;> omega) hcap hnmax hprio hbase hover
-      (UInt64.toNat_inj.mp rS.1) (by rw [rS.2.1]; exact hbal) (code_size_of_kec rS.2.2 hc)
-    have hgu := TxPlain.plain_gasUsed (index := index) hfork hto hdata hal hauth hadm
-    obtain ⟨r, out', hrun, hgs, hn', hb', hcode', _, htb', htn', htc', hcb', hcn', hcc', hoth, hstorage,
-      _, _, hblk, _⟩ :=
-      TxPlain.plain_transfer hsg hto hauth hpre hadm (code_size_of_kec rT.2.2 hc) hts hsc htc
-    simp only at hgu hgs hn' hb' hcode' hcb' hblk hoth hstorage
-    rw [hgu] at hb' hcb' hblk
-    have hblob : TxEnvelope.blobFee block tx = 0 := by
-      unfold TxEnvelope.blobFee; simp [Transaction.isEip4844, htype]
-    rw [hblob] at hb'
-    refine ⟨r, out', hrun, by rw [hblk, hG], ?_⟩
-    have hnonce' : (r.state.get snd).nonce.toNat = tx.nonce.toNat + 1 := by
-      rw [hn', UInt64.toNat_add]
-      have := tx.nonce.toNat_lt_size
-      have hne : tx.nonce.toNat ≠ 2 ^ 64 - 1 := fun h => hnmax (UInt64.toNat_inj.mp (by rw [h]; rfl))
-      show (tx.nonce.toNat + 1) % 2 ^ 64 = _
-      rw [Nat.mod_eq_of_lt (by have : UInt64.size = 2 ^ 64 := rfl; omega)]
-    have htbal : (r.state.get t).balance.toNat = bt + tx.value := by
-      rw [htb', ← rT.2.1]; exact U256.toNat_add_toU256_of_lt (by rw [rT.2.1]; exact htfit)
-    have hcbal : (r.state.get block.coinbase).balance.toNat =
-        bc + 21000 * (price block prio maxFee - block.baseFeePerGas) := by
-      rw [hcb', ← rC.2.1, show (min prio (maxFee - block.baseFeePerGas) + block.baseFeePerGas) =
-        price block prio maxFee from rfl]
-      exact U256.toNat_add_toU256_of_lt (by rw [rC.2.1]; exact hcfit)
-    have hsbal : (r.state.get snd).balance.toNat = bs - 21000 * price block prio maxFee - tx.value := by
-      rw [hb', rS.2.1]; rfl
-    -- the three accounts are left nonempty, so they keep their storage
-    have hsE : ¬ (r.state.get snd).isEmpty := fun h => TxEnvelope.nonce_succ_ne_zero hnmax (hn' ▸ h.2.1)
-    have htE : ¬ (r.state.get t).isEmpty := fun h => htne ⟨by rw [← rT.1, ← htn', h.2.1]; rfl,
-      by rw [← htbal, h.2.2]; rfl⟩
-    have hcE : ¬ (r.state.get block.coinbase).isEmpty := fun h => hcne ⟨by rw [← rC.1, ← hcn', h.2.1]; rfl,
-      by rw [← hcbal, h.2.2]; rfl, by rw [← rC.2.2, ← hcc']; exact kec_code_of_size h.1⟩
-    have hne := And.intro hts (And.intro hsc (And.intro htc (And.intro (Ne.symm hts) (And.intro (Ne.symm hsc)
-      (Ne.symm htc)))))
-    funext k
-    cases k with
-    | acct a =>
-      by_cases hac : a = block.coinbase
-      · subst hac
-        simp [view, upd, look, acctW, hne, hcn', hcbal, hcc', rC.2.2, rC.1]
-      by_cases hat : a = t
-      · subst hat
-        simp [view, upd, look, acctW, hne, hac, htn', htbal, htc', rT.2.2, rT.1]
-      by_cases has : a = snd
-      · subst has
-        simp [view, upd, look, acctW, hne, hac, hat, hnonce', hsbal, hcode', rS.2.2]
-      · simp [view, upd, look, Ne.symm hac, Ne.symm hat, Ne.symm has, hoth a has hat hac]
-    | slot a x =>
-      have hst : (r.state.get a).storage = (st.get a).storage := by
-        by_cases hac : a = block.coinbase
-        · subst hac; exact hstorage _ hcE
-        by_cases hat : a = t
-        · subst hat; exact hstorage _ htE
-        by_cases has : a = snd
-        · subst has; exact hstorage _ hsE
-        · rw [hoth a has hat hac]
-      simp [view, upd, look, hst]
-
-/-! ### A recorded plain transfer meets `plainStmt`'s conditions
-
-Transaction 24 of mainnet block 26651203 (`consensus/ethcap/mainnet/26651203`; its words as
-`evm-block-access` prints them): an EIP-1559 transfer of 0.0477 ether with no call data, on BPO2.
-Its signature recovers to the recorded sender, every condition of `plainStmt` holds on the
-words of the three accounts before it and the block gas used before it, and Jaune's run on a
-state with those words writes `plainStmt`'s words. -/
-
-def recBlock : BlockContext :=
-  { fork := .bpo2, chainId := 1, gasLimit := 60000000, blockHashes := []
-    coinbase := 0x396343362be2a4da1ce0c1c210945346fb82aa49, number := 26651203
-    baseFeePerGas := 376532539, timestamp := 0, prevRandao := 0, excessBlobGas := 0
-    parentBeaconBlockRoot := 0 }
-
-def recRaw : Bytes := TxEnvelope.hexBytes
-  "02f874018302d7fb849502f90084b5920ce982520894f5edc0c3d663e3e8248ed2c43bcb38700164704087010f88d56cd07580c001a09a45c197e43db8bfcd18afd484e775b86e5357500b0f9729dd6c3ede74663ef2a01c8a0d6d2165efedf2b0934260f9eaaf29a79f2f0b840eb19ae26ca821c24e59"
-
-def recSender : Address := 0x6928f3e126dbac9923d52300fdef714b280b305c
-def recRecipient : Address := 0xf5edc0c3d663e3e8248ed2c43bcb387001647040
-
-/-- The three accounts with the recorded words before the transaction (their storage is empty
-in the recording: all three have no code). -/
-def recState : State :=
-  (((∅ : State).set recSender ⟨186363, (43190284150614418033 : Nat).toU256, .empty, .empty⟩).set recRecipient
-    ⟨162, (301778168070679 : Nat).toU256, .empty, .empty⟩).set recBlock.coinbase
-    ⟨1142103, (4965055333388592231 : Nat).toU256, .empty, .empty⟩
-
--- plainStmt's conditions on transaction 24's words: G = 2643048 is the block gas used before it,
--- bs, nt, bt, nc, bc the recorded words, the coinbase's code hash that of no code.
-#guard match Bytes.toExceptTransaction recRaw with
-  | .ok tx =>
-    match tx.type with
-    | .eip1559 cid prio maxFee (some t) al =>
-      let G := 2643048
-      let bs := 43190284150614418033
-      let nt := 162
-      let bt := 301778168070679
-      let nc := 1142103
-      let bc := 4965055333388592231
-      let p := price recBlock prio maxFee
-      cid == recBlock.chainId && al.isEmpty && tx.data.isEmpty && t == recRecipient &&
-      (match recoverSender recBlock.chainId tx with | .ok s => s == recSender | .error _ => false) &&
-      decide (tx.gasLimit ≤ recBlock.gasLimit - G) && t != recSender && recSender != recBlock.coinbase &&
-      t != recBlock.coinbase && !(decide (recBlock.rules.isPrecompile t)) && decide (21000 ≤ tx.gasLimit) &&
-      (match recBlock.rules.tx.maxGas with | some m => decide (tx.gasLimit ≤ m) | none => true) &&
-      tx.nonce != UInt64.max && tx.nonce.toNat == 186363 && decide (prio ≤ maxFee) &&
-      decide (recBlock.baseFeePerGas ≤ maxFee) && decide (tx.gasLimit * maxFee ≤ U256.max.toNat) &&
-      decide (tx.gasLimit * maxFee + tx.value ≤ bs) && decide (bt + tx.value < 2 ^ 256) &&
-      decide (bc + 21000 * (p - recBlock.baseFeePerGas) < 2 ^ 256) &&
-      !(nt == 0 && bt + tx.value == 0) && nc != 0
-    | _ => false
-  | .error _ => false
-
--- Jaune's run on the recorded words gives plainStmt's writes: the sender's nonce and balance,
--- the recipient's balance, the coinbase's balance.
-#guard match Bytes.toExceptTransaction recRaw with
-  | .ok tx =>
-    match tx.type, Transaction.run recBlock recState BlockOutput.init tx 0 with
-    | .eip1559 _ prio maxFee _ _, .ok (r, out) =>
-      let p := price recBlock prio maxFee
-      (r.state.get recSender).nonce.toNat == 186364 &&
-      (r.state.get recSender).balance.toNat == 43190284150614418033 - 21000 * p - tx.value &&
-      (r.state.get recRecipient).balance.toNat == 301778168070679 + tx.value &&
-      (r.state.get recBlock.coinbase).balance.toNat ==
-        4965055333388592231 + 21000 * (p - recBlock.baseFeePerGas) &&
-      out.blockGasUsed == 21000
-    | _, _ => false
-  | .error _ => false
 
 /-! ## Withdrawals
 
@@ -728,6 +554,6 @@ def withdrawalsStmt (block : BlockContext) (ws : List Withdrawal) (index : Nat) 
     have := hr _ (List.mem_map_of_mem (f := fun w => (Key.acct w.address, Val.acct (cur w.address))) hw)
     simpa [view] using this
 
-#assert_std_axioms plainStmt view_processWithdrawals withdrawalsStmt
+#assert_std_axioms code_size_of_kec view_processWithdrawals withdrawalsStmt
 
 end Dreggference.Evm.BlockLog
