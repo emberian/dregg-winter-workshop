@@ -90,8 +90,7 @@ def inst : Inst p where
   sBase := 1025
   fb := 1281
   ybits := false
-  yLow := []
-  yHigh := []
+  yBitSlots := []
   y_len := fun h => absurd h (by decide)
   pubLen := 768
   pub_mem := fun t ht => by

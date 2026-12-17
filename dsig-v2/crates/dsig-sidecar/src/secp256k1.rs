@@ -11,8 +11,9 @@
 //! (`secp256k1Sidecar_ecrecover`).
 //!
 //! Public bits per signature (input slots `1 .. 1281`, each integer least significant bit first):
-//! `Q_x | Q_y | e` (256 each, the 768 bits the MAC link ties to the binary prover), then `v`, `r`,
-//! `s`. Witnesses come from the Lean witness generator (`Dsig.Sidecar.Secp256k1.Witness.witness`),
+//! `Q_x | Q_y | e` (256 each, the 768 bits the MAC link ties to the binary prover), then `r`, `s`
+//! and the parity `v`.  For `n` copies linked to a binary-side proof, the Lean statement is
+//! `Dsig.Sidecar.Secp256k1.linked_ecrecover` over the string `linkString`. Witnesses come from the Lean witness generator (`Dsig.Sidecar.Secp256k1.Witness.witness`),
 //! `IN_SIZE` field elements of 32 little-endian bytes per signature (`circuits/*.wit`).
 
 use crate::basefold::{BatchRate, CircleP256Profile};
@@ -20,13 +21,13 @@ use crate::field::{PrimeField, Scalar};
 use crate::fields::FpSecp256k1;
 use crate::sidecar::{Opening, Sidecar, SidecarError};
 
-/// The circuit, `QCR1` bytes (FNV-1a-64 7342271130838737647, pinned by `#guard` in Lean).
+/// The circuit, `QCR1` bytes (FNV-1a-64 14144512438939459657, pinned by `#guard` in Lean).
 pub const SECP256K1_QCIR: &[u8] = include_bytes!("../circuits/secp256k1_ecdsa.qcir");
 
 /// Input slots of one signature, the one included.
 pub const IN_SIZE: usize = 1943;
 
-/// Public bits per signature: `Q_x`, `Q_y`, `e`, `v`, `r`, `s`.
+/// Public bits per signature: `Q_x`, `Q_y`, `e`, `r`, `s`, `v`.
 pub const PUBLIC_BITS: usize = 1281;
 
 /// Bits tied to the binary prover by the MAC link: `Q_x | Q_y | e`.
@@ -60,17 +61,17 @@ fn be_bits(out: &mut Vec<bool>, bytes: &[u8; 32]) {
     }
 }
 
-/// The public bits of one signature from the key `(Q_x, Q_y)`, the digest `e`, the parity `v`
-/// (`0` or `1`: an Ethereum `v` less 27, or less `35 + 2 chain_id`) and `(r, s)`, all 32-byte
-/// big-endian integers as Ethereum writes them.
-pub fn public_bits(qx: &[u8; 32], qy: &[u8; 32], e: &[u8; 32], v: bool, r: &[u8; 32], s: &[u8; 32]) -> Vec<bool> {
+/// The public bits of one signature from the key `(Q_x, Q_y)`, the digest `e`, `(r, s)`, all
+/// 32-byte big-endian integers as Ethereum writes them, and the parity `v` (`0` or `1`: an
+/// Ethereum `v` less 27, or less `35 + 2 chain_id`).
+pub fn public_bits(qx: &[u8; 32], qy: &[u8; 32], e: &[u8; 32], r: &[u8; 32], s: &[u8; 32], v: bool) -> Vec<bool> {
     let mut out = Vec::with_capacity(PUBLIC_BITS);
     be_bits(&mut out, qx);
     be_bits(&mut out, qy);
     be_bits(&mut out, e);
-    out.push(v);
     be_bits(&mut out, r);
     be_bits(&mut out, s);
+    out.push(v);
     out
 }
 
@@ -83,7 +84,7 @@ pub fn batch<S: Scalar<Base = FpSecp256k1>>(
 }
 
 /// A prover for one signature in linked mode ([`crate::linked`]): `Q_x | Q_y | e` (the circuit's
-/// `linkRange`) tied to the binary prover by the MAC, `v`, `r`, `s` pinned.
+/// `linkRange`) tied to the binary prover by the MAC, `r`, `s`, `v` pinned.
 pub fn linked<S: Scalar<Base = FpSecp256k1>>(profile: CircleP256Profile) -> Result<Sidecar<FpSecp256k1>, SidecarError> {
     Sidecar::new_linked::<S>(SECP256K1_QCIR, profile, Opening::Batch(BatchRate::Sixteenth))
 }
@@ -111,9 +112,9 @@ mod tests {
             &hex32(QX),
             &hex32(QY),
             &hex32(E),
-            false,
             &hex32("28ef61340bd939bc2195fe537567866003e1a15d3c71ff63e1590620aa636276"),
             &hex32("67cbe9d8997f761aecb703304b3800ccf555c9f3dc64214b297fb1966a3b6d83"),
+            false,
         )
     }
 
@@ -136,7 +137,7 @@ mod tests {
         assert!(sc.verify(&other, &proof).is_err());
         // The other parity: the proof does not verify.
         let mut other = pubs.clone();
-        other[PUBLIC_BITS + 768] ^= true;
+        other[PUBLIC_BITS + 1280] ^= true;
         assert!(sc.verify(&other, &proof).is_err());
         // A changed committed slot: the circuit no longer holds.
         let mut bad = copies;

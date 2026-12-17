@@ -29,7 +29,7 @@ power-of-two blocks (`stack n (circuit I) (circuit I).lgStride`), each copy with
 | `1 .. 256` | bits of `Q_x`, `t`-th at `1 + t` (least significant first) |
 | `257 .. 512` | bits of `Q_y` |
 | `513 .. 768` | bits of `e` |
-| `769 .. fb - 1` | bits of `r` (from `I.rBase`), `s` (from `I.sBase`) and, if `I.ybits`, `y_R` (`I.yLow ++ I.yHigh`) |
+| `769 .. fb - 1` | bits of `r` (from `I.rBase`), `s` (from `I.sBase`) and, if `I.ybits`, `y_R` (`I.yBitSlots`) |
 | `fb .. fb + 6` | `Q_x, Q_y, r, s, y_R, r⁻¹, s⁻¹` as field elements |
 | `fb + 7 .. fb + 18` | `G + Q`, `G - R`, `Q - R`, `G + Q - R` (projective, three slots each) |
 | `fb + 19 .. fb + 405` | the accumulator `A_c` after `2 c` bit positions, `c = 0 .. 128`, three slots each |
@@ -84,19 +84,17 @@ structure Inst (p : Nat) [NeZero p] where
   /-- The first of the field-element slots `x_Q, y_Q, r, s, y_R, r⁻¹, s⁻¹`, then the table and
   the accumulators. -/
   fb : Nat
-  /-- `y_R` is also committed as 256 bits (`yLow ++ yHigh`), packed into its field-element slot
+  /-- `y_R` is also committed as 256 bits (`yBitSlots`), packed into its field-element slot
   and compared with `p` in the layers, so a statement can read its parity. Otherwise `y_R` is
   only its field-element slot. -/
   ybits : Bool
-  /-- The bits of `y_R`, least significant first, are `yLow ++ yHigh`; `yLow` sits between the
-  bits of `e` and `r` in the order of the booleanity checks. -/
-  yLow : List Nat
-  yHigh : List Nat
-  y_len : ybits = true → yLow.length + yHigh.length = 256
+  /-- The slots of the bits of `y_R`, least significant first. -/
+  yBitSlots : List Nat
+  y_len : ybits = true → yBitSlots.length = 256
   /-- The public bits are slots `1 .. pubLen`, all committed bits. -/
   pubLen : Nat
   pub_mem : ∀ t, t < pubLen →
-    t + 1 ∈ qxSlots ++ qySlots ++ eSlots ++ yLow ++ slots rBase 256 ++ slots sBase 256 ++ yHigh
+    t + 1 ∈ qxSlots ++ qySlots ++ eSlots ++ slots rBase 256 ++ slots sBase 256 ++ yBitSlots
 
 section Circuit
 
@@ -123,7 +121,7 @@ def inSize : Nat := I.fb + 406
 
 def rSlots : List Nat := slots I.rBase 256
 def sSlots : List Nat := slots I.sBase 256
-def yBits : List Nat := I.yLow ++ I.yHigh
+def yBits : List Nat := I.yBitSlots
 
 /-- Selections read bit `k` of word `w`: words `0 .. 3` are `e`, `4 .. 7` are `r`, `8 .. 11` are
 `s` (other words fold onto `s`, so every selection reads a committed bit). -/
@@ -132,7 +130,7 @@ def bit (w k : Nat) : Nat :=
   else I.sBase + 64 * ((w - 8) % 4) + k
 
 /-- Every committed bit: those of `Q`, `e`, `r`, `s` and `y_R`. -/
-def bitSlots : List Nat := qxSlots ++ qySlots ++ eSlots ++ I.yLow ++ rSlots I ++ sSlots I ++ I.yHigh
+def bitSlots : List Nat := qxSlots ++ qySlots ++ eSlots ++ rSlots I ++ sSlots I ++ yBits I
 
 def onCurveG (x y : Nat) : Gadget p := .prog [x, y] I.curveProg [] [I.curveOut]
 
@@ -411,10 +409,9 @@ theorem sound (h : (circuit I).Holds input) :
       (I.ybits = true → y = bitsVal input (yBits I)) := by
     cases hc : I.ybits
     · exact ⟨_, rfl, (input (yR I)).isLt, fun h => absurd h (by simp)⟩
-    · have bY : Bits input (yBits I) := hcore _ fun x hx => by
-        rcases List.mem_append.1 hx with m | m <;> simp [bitSlots, m]
+    · have bY : Bits input (yBits I) := hcore _ fun x hx => by simp [bitSlots, hx]
       have hlen : (yBits I).length = 2 ^ 8 := by
-        simp only [yBits, List.length_append, I.y_len hc]
+        simp only [yBits, I.y_len hc]
       have lY := LtTree.cmp_sound (k := 8) h2 hlen (by rw [hlen]; exact I.small) h0 bY (hselb _)
         (hw _ (by simp [cmps, hc]))
       have pY := pack_sound (hpk _ (by simp [packs, hc]) : (pack (q := p) (yBits I) (yR I)).Sem (bit I) input)
@@ -552,7 +549,7 @@ theorem pubBits_bits (h : (circuit I).Holds input) : Bits input (circuit I).pubB
   rw [hp, List.mem_map] at hs
   obtain ⟨t, ht, rfl⟩ := hs
   have hm := I.pub_mem t (List.mem_range.1 ht)
-  exact (sound I h).1 _ (by simpa [bitSlots, rSlots, sSlots, List.append_assoc] using hm)
+  exact (sound I h).1 _ (by simpa [bitSlots, rSlots, sSlots, yBits, List.append_assoc] using hm)
 
 /-- **Batches.** `n ≥ 1` signatures in power-of-two blocks (`stack n (circuit I) (circuit I).lgStride`):
 on every input on which the batch holds and every copy's slot `0` is one, each copy's block
