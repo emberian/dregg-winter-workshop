@@ -364,58 +364,53 @@ for `u ≤ 128` (at `L + 513` and `L + 642`), then the bit weights
 /-! ## Sum-check rounds
 
 A round of degree `d` sends its values at the nodes `0, 2, …, d` (`poly::interpolate_at`'s
-nodes are `node 0 .. node d`); the value at `node 1` is the claim less the value at `node 0`.
-The next claim is the interpolant's value at the challenge (`Algebra::reduce_round`). -/
+nodes are `node 0 .. node d`); the value at `node 1` is the claim less the value at `node 0`
+(`decode_round_evals`). The next claim is the interpolant's value at the challenge
+(`Algebra::reduce_round`), in the form of `Dsig.Piop.Twist.interpAt`:
+`Σ_i y_i Π_{k ≠ i} (r - node k) / Π_{k ≠ i} (node i - node k)`, the inverses of the
+denominators read from the table `denTab` pushes once. -/
 
-/-- `interpolate_at` of `[m0, claim - m0, m1, m2]` at nodes `0 .. 3`, at `r`. -/
-@[inline] def cubicNext (claim m0 m1 m2 r : H) : H :=
-  let n0 : H := Ops.node 0
-  let n1 : H := Ops.node 1
-  let n2 : H := Ops.node 2
-  let n3 : H := Ops.node 3
-  let e1 := claim ⊟ m0
-  let d0 := (n0 ⊟ n1) ⊠ (n0 ⊟ n2) ⊠ (n0 ⊟ n3)
-  let d1 := (n1 ⊟ n0) ⊠ (n1 ⊟ n2) ⊠ (n1 ⊟ n3)
-  let d2 := (n2 ⊟ n0) ⊠ (n2 ⊟ n1) ⊠ (n2 ⊟ n3)
-  let d3 := (n3 ⊟ n0) ⊠ (n3 ⊟ n1) ⊠ (n3 ⊟ n2)
-  let dInv := Ops.inv (d0 ⊠ d1 ⊠ d2 ⊠ d3)
-  m0 ⊠ (dInv ⊠ (d1 ⊠ d2 ⊠ d3)) ⊠ ((r ⊟ n1) ⊠ (r ⊟ n2) ⊠ (r ⊟ n3))
-    ⊞ e1 ⊠ (dInv ⊠ (d0 ⊠ d2 ⊠ d3)) ⊠ ((r ⊟ n0) ⊠ (r ⊟ n2) ⊠ (r ⊟ n3))
-    ⊞ m1 ⊠ (dInv ⊠ (d0 ⊠ d1 ⊠ d3)) ⊠ ((r ⊟ n0) ⊠ (r ⊟ n1) ⊠ (r ⊟ n3))
-    ⊞ m2 ⊠ (dInv ⊠ (d0 ⊠ d1 ⊠ d2)) ⊠ ((r ⊟ n0) ⊠ (r ⊟ n1) ⊠ (r ⊟ n2))
+/-- `Π_{k < n, k ≠ i} f k`, the first factor innermost (`Dsig.Piop.Twist.prodSkip`). -/
+@[inline] def pskip (f : UInt64 → H) (i n : UInt64) : H :=
+  loop n (fun acc k => acc ⊠ (if k == i then one else f k)) 0 one
 
-/-- `interpolate_at` of `[m0, claim - m0, m1]` at nodes `0 .. 2`, at `r`. -/
-@[inline] def quadNext (claim m0 m1 r : H) : H :=
-  let n0 : H := Ops.node 0
-  let n1 : H := Ops.node 1
-  let n2 : H := Ops.node 2
-  let e1 := claim ⊟ m0
-  let d0 := (n0 ⊟ n1) ⊠ (n0 ⊟ n2)
-  let d1 := (n1 ⊟ n0) ⊠ (n1 ⊟ n2)
-  let d2 := (n2 ⊟ n0) ⊠ (n2 ⊟ n1)
-  let dInv := Ops.inv (d0 ⊠ d1 ⊠ d2)
-  m0 ⊠ (dInv ⊠ (d1 ⊠ d2)) ⊠ ((r ⊟ n1) ⊠ (r ⊟ n2))
-    ⊞ e1 ⊠ (dInv ⊠ (d0 ⊠ d2)) ⊠ ((r ⊟ n0) ⊠ (r ⊟ n2))
-    ⊞ m1 ⊠ (dInv ⊠ (d0 ⊠ d1)) ⊠ ((r ⊟ n0) ⊠ (r ⊟ n1))
+/-- Push `(Π_{k ≠ i} (node i - node k))⁻¹` over the nodes `0 .. d` for `i ≤ d`, for `d = 2`
+then `d = 3`: seven entries, the degree-two round's at `0 .. 2`, the degree-three round's at
+`3 .. 6`. -/
+@[inline] def denTab (t : T) : T :=
+  pushAll (H := H) t 7 fun _ e =>
+    let n : UInt64 := if e < 3 then 3 else 4
+    let i := if e < 3 then e else e - 3
+    Ops.inv (pskip (fun k => Ops.node i ⊟ Ops.node k) i n)
+
+/-- The decoded value at node `i` of a round message `m0 m1 m2` against `claim`. -/
+@[inline] def decoded (claim m0 m1 m2 : H) (i : UInt64) : H :=
+  if i == 0 then m0 else if i == 1 then claim ⊟ m0 else if i == 2 then m1 else m2
+
+/-- `interpolate_at` of `[m0, claim - m0, m1, …]` at the nodes `0 .. n - 1`, at `r`, with the
+inverse denominators from `dn`. -/
+@[inline] def nodeNext (t : T) (dn n : UInt64) (claim m0 m1 m2 r : H) : H :=
+  sum n fun i => decoded claim m0 m1 m2 i ⊠ (pskip (fun k => r ⊟ Ops.node k) i n ⊠ Ops.get t (dn + i))
 
 /-- `vars` rounds of degree three of message `tag` from `claim`, pushed: the claim, then per
-round `m0 m1 m2 r claim'`. -/
-@[specialize] def cubicRounds (t : T) (claim : H) (vars tag : UInt64) : T :=
+round `m0 m1 m2 r claim'`. `dn` is `denTab`'s first entry. -/
+@[specialize] def cubicRounds (t : T) (dn : UInt64) (claim : H) (vars tag : UInt64) : T :=
   loop vars (fun (t' : T) _ =>
     let c : H := top t'
     let t4 := Ops.draw (H := H) (Ops.recv (H := H) t' tag 3)
     let L := Ops.len (H := H) t4
-    Ops.push t4 (cubicNext c (Ops.get t4 (L - 4)) (Ops.get t4 (L - 3)) (Ops.get t4 (L - 2)) (Ops.get t4 (L - 1))))
+    Ops.push t4 (nodeNext t4 (dn + 3) 4 c (Ops.get t4 (L - 4)) (Ops.get t4 (L - 3)) (Ops.get t4 (L - 2))
+      (Ops.get t4 (L - 1))))
     0 (Ops.push t claim)
 
 /-- `vars` rounds of degree two of message `tag` from `claim`, pushed: the claim, then per round
 `m0 m1 r claim'`. -/
-@[specialize] def quadRounds (t : T) (claim : H) (vars tag : UInt64) : T :=
+@[specialize] def quadRounds (t : T) (dn : UInt64) (claim : H) (vars tag : UInt64) : T :=
   loop vars (fun (t' : T) _ =>
     let c : H := top t'
     let t3 := Ops.draw (H := H) (Ops.recv (H := H) t' tag 2)
     let L := Ops.len (H := H) t3
-    Ops.push t3 (quadNext c (Ops.get t3 (L - 3)) (Ops.get t3 (L - 2)) (Ops.get t3 (L - 1))))
+    Ops.push t3 (nodeNext t3 dn 3 c (Ops.get t3 (L - 3)) (Ops.get t3 (L - 2)) zero (Ops.get t3 (L - 1))))
     0 (Ops.push t claim)
 
 /-- Push the challenges of `vars` rounds whose first entry (the claim) is at `rb`, each `w`
@@ -596,12 +591,14 @@ the values (`per` of them per part: sub-slot A's, then B's when the slot is spli
   let t4 := Ops.recv (H := H) t3 0 128
   let lam := al + 129
   let t5 := Ops.draw (H := H) t4
-  let lg := Ops.len (H := H) t5
-  let t6 := lagTab (H := H) t5 lam
+  let dn := Ops.len (H := H) t5
+  let t5' := denTab (H := H) t5
+  let lg := Ops.len (H := H) t5'
+  let t6 := lagTab (H := H) t5' lam
   let qlam : H := sum 128 fun i => Ops.get t6 (al + 1 + i) ⊠ Ops.get t6 (lg + lagPW + i)
   -- the row rounds and the outer check
   let rc := Ops.len (H := H) t6
-  let t7 := cubicRounds t6 qlam V 1
+  let t7 := cubicRounds t6 dn qlam V 1
   let red1 : H := top t7
   let sB := Ops.len (H := H) t7
   let t8 := pointOf (H := H) t7 rc 5 V
@@ -626,7 +623,7 @@ the values (`per` of them per part: sub-slot A's, then B's when the slot is spli
         ⊠ pow g3 m
   -- the positions rounds and the values
   let rq := Ops.len (H := H) t12
-  let t13 := quadRounds t12 target P 3
+  let t13 := quadRounds t12 dn target P 3
   let red2 : H := top t13
   let rho := Ops.len (H := H) t13
   let t14 := pointOf (H := H) t13 rq 4 P
