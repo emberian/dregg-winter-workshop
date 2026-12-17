@@ -582,4 +582,28 @@ end Join
 #assert_std_axioms Join.relation_join Join.Rel.at Join.tree_inv Join.history
 #assert_std_axioms Class.circuit_fits Class.bytes_sound Join.circuit_fits Join.bytes_sound
 
+/-! ## Where a cell's sequence number and name are -/
+
+/-- Where a class keeps, among its state words, the sequence number (`0` in
+    a vacant cell) and the seven words of the name its opening call gave the
+    cell. A runtime that keeps cells at addresses (an account's key, an
+    ordering domain's key) reads these words to bind an open cell to its
+    address: the class writes the name from the opening call's operands and
+    never changes it, and the runtime compares it with the address. -/
+structure Named {C S R Y : Type} (cl : Class C S R Y) where
+  seq : S → W
+  name : S → Name
+  seqAt : Nat
+  nameAt : Nat
+  seq_at : ∀ s, (cl.cells s).getD seqAt 0 = seq s
+  name_at : ∀ s, ((cl.cells s).drop nameAt).take 7 = (name s).words
+
+/-- The vacant cell has sequence number `0`. -/
+theorem Named.seq_vacant {C S R Y : Type} {cl : Class C S R Y} (n : Named cl) :
+    n.seq cl.vacant = 0 := by
+  rw [← n.seq_at, cl.cells_vacant, List.getD_eq_getElem?_getD, List.getElem?_replicate]
+  split <;> rfl
+
+#assert_std_axioms Named.seq_vacant
+
 end PanZk.Bushel.Kit

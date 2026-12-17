@@ -302,4 +302,9 @@ theorem circuit_fits : cls.circuit.FitsU32 := cls.circuit_fits circuit_cost
 
 #assert_std_axioms circuit_fits
 
+/-- An escrow's sequence number is state word `8` and its name words
+    `44 .. 50`; state word `43` is the class word of the object it is. -/
+def named : Kit.Named cls :=
+  ⟨St.seq, fun s => s.self.name, 8, 44, fun _ => rfl, fun _ => rfl⟩
+
 end PanZk.Bushel.Escrow

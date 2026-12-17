@@ -214,4 +214,7 @@ theorem circuit_fits : cls.circuit.FitsU32 := cls.circuit_fits circuit_cost
 
 #assert_std_axioms circuit_fits
 
+/-- A voice's sequence number is state word `0` and its name words `2 .. 8`. -/
+def named : Kit.Named cls := ⟨St.seq, St.self, 0, 2, fun _ => rfl, fun _ => rfl⟩
+
 end PanZk.Bushel.Voice
