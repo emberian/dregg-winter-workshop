@@ -170,7 +170,9 @@ on_hbox() {
         p=${x#lean:}
         t=$(lean_targets "$p" | tr '\n' ' ')
         # Every module Lake compiles is timed and logged (scripts/lean_budget.sh; traces unchanged).
-        budget="eval \"\$(bash scripts/lean_budget.sh env $p $D/cache/lean-budget)\"; export LEAN_BUDGET_LOG=$LOGDIR/lean-budget.tsv;"
+        # Lake runs as many modules at once as the box has threads, and each lean process would size
+        # its own pool the same way: one thread per module keeps the step near the box's thread count.
+        budget="eval \"\$(bash scripts/lean_budget.sh env $p $D/cache/lean-budget)\"; export LEAN_BUDGET_LOG=$LOGDIR/lean-budget.tsv LEAN_NUM_THREADS=${HBV_LEAN_THREADS:-1};"
         if grep -q '"name": *"mathlib"' "$p/lake-manifest.json" 2>/dev/null; then
           run_step "$x" "$LEAN_MEM" "$budget cd $p && lake exe cache get && lake build && lake build $t"
         else
