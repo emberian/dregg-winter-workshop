@@ -199,6 +199,19 @@ root = "Dreggference.Evm.BlockStateEmit"
 name = "emit-evm-path"
 root = "Dreggference.Evm.PathEmitMain"
 
+# One recorded transaction whole: every frame that runs code as its path template's circuit
+# (PathKey.pathKey), its witness checked against every row, the call records compared parent to
+# child, and the root linked through them (CallTree) against Jaune's run.
+[[lean_exe]]
+name = "emit-evm-tx"
+root = "Dreggference.Evm.TxEmitMain"
+
+# A recorded block's cost from the same keys: every code-running frame's template circuit, the
+# distinct templates and their reuse, the envelope, plain transfers, state access and signatures.
+[[lean_exe]]
+name = "evm-block-cost"
+root = "Dreggference.Evm.BlockCostMain"
+
 # The S03 and ExitP opening verifiers' gas under Jaune, per module as osaka.json records it, and
 # the fold and Merkle kernels at the layouts osaka.json measured (Dreggference.Evm.Cost).
 [[lean_exe]]
