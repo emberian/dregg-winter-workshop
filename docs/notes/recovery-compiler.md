@@ -16,8 +16,8 @@ Build the native programs on a private Linux checkout with Lean
 4.37.0-rc2. From the workshop root on hbox, run
 
 ```sh
-out=$(mktemp -d)
-SWARM_MEM_MAX=4G swarm-build consensus/compiler/build-wave.sh "$out"
+(cd consensus && SWARM_MEM_MAX=4G swarm-build lake build)
+out=consensus/.lake/build/bin
 "$out/departure" assess example complete 10 85 2078120 1 1
 "$out/departure" assess example partial 10 85 2078120 1 1
 ```

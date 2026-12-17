@@ -480,14 +480,14 @@ specific to this schedule and excludes the local last reply. The
 experiment provides neither a scheduler nor a storage promise.
 
 After `scripts/check-public-agent`, reuse its evidence and verifier.
-The fixture suite includes the activity replay. Rebuilding the table
-additionally requires the Personal lane's `activities/{Core,Lease,Projection}.lean`.
-The [check](../../panzk/research/public_agent/check-activity.sh)
-builds them in a temporary directory and compares the compiled output.
+The fixture suite includes the activity replay. `lake build` in `consensus/` builds the
+table's reader (`receipt-activity`, with `activities/{Core,Lease,Projection}.lean`);
+`scripts/check-retention` compares its output with `receipt_activity.table`.
 
     PA=panzk/research/public_agent
     PUBLIC_AGENT_FIXTURES=/tmp/watch-run/evidence
     PUBLIC_AGENT_CERT=${PUBLIC_AGENT_CERT:-consensus/agave/target/debug/frozen-cert}
-    "$PA/check-activity.sh"
+    (cd consensus && lake build receipt-activity)
+    consensus/.lake/build/bin/receipt-activity | cmp - "$PA/receipt_activity.table"
     SWARM_MEM_MAX=2G DSIG_THREADS=2 RAYON_NUM_THREADS=2 swarm-build \
       python3 -B "$PA/receipt_activity.py" "$PUBLIC_AGENT_FIXTURES" "$PUBLIC_AGENT_CERT"
