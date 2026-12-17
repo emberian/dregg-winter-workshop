@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dreggference/web/o
 import conditional_mandate as m
 import bonsai_eth as eth
 from eth_account import Account
+from eth_account.messages import encode_defunct
 
 
 def verifier(body, request, response):
@@ -53,7 +54,10 @@ class Mandate(unittest.TestCase):
         self.worker_directory = Path(self.tmp.name) / "worker" / self.channel.hex()
         self.worker_directory.mkdir(mode=0o700, parents=True)
         (self.worker_directory / "credit").write_bytes(self.channel + b"\0")
-        self.qauth, self.query, self.ksk = os.urandom(291), os.urandom(451), os.urandom(81)
+        qauth = bytearray(os.urandom(291))
+        qauth[:32] = self.channel
+        qauth[32:40] = (24).to_bytes(8, "little")
+        self.qauth, self.query, self.ksk = bytes(qauth), os.urandom(451), os.urandom(81)
         self.request = m.request_wire(self.qauth, self.query, self.ksk)
         self.prefix = hashlib.sha256(b"checked preceding 23").hexdigest()
         self.session = os.urandom(32)
@@ -122,6 +126,15 @@ class Mandate(unittest.TestCase):
         other = m.request_wire(self.qauth, self.query[:-1] + bytes([self.query[-1] ^ 1]), self.ksk)
         with self.assertRaises(m.Refused):
             self.admit(request=other)
+        prior = self.mandate
+        changed = dict(prior["body"], tick=2)
+        self.mandate = {"body": changed, "signature": Account.sign_message(
+            encode_defunct(primitive=m.canonical(changed)), self.payer.key).signature.hex()}
+        try:
+            with self.assertRaises(m.Refused):
+                self.admit()
+        finally:
+            self.mandate = prior
         with self.assertRaises(m.Refused):
             self.admit(voucher=self.voucher[:-1] + bytes([self.voucher[-1] ^ 1]))
         with self.assertRaises(m.Refused):
