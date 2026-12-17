@@ -1,0 +1,11 @@
+import PanZk.Zkvm.CycleSegment
+
+/-! Write the bytes of `CycleSegment.segStep` and `CycleSegment.segJoin`. Run from panzk/lean:
+`lake env lean -M 8000 --run PanZk/Zkvm/CycleSegmentEmit.lean ../crates/panzk-zkvm/artifacts`. -/
+
+open PanZk.Zkvm.CycleSegment PanZk.Zkvm.WordCompile
+
+def main (args : List String) : IO Unit := do
+  let [dir] := args | throw (IO.userError "expected artifact directory")
+  IO.FS.writeBinFile s!"{dir}/segment_step.wprg" (encodeWordCircuitWprg segStep)
+  IO.FS.writeBinFile s!"{dir}/segment_join.wprg" (encodeWordCircuitWprg segJoin)
