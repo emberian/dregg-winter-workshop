@@ -32,8 +32,6 @@ structure Plan where
   keccaks : List Data := []
   loads : List Expr := []
 
-deriving instance DecidableEq for Data
-
 def addU {α : Type} [DecidableEq α] (l : List α) (x : α) : List α := if x ∈ l then l else l ++ [x]
 
 mutual
@@ -112,27 +110,30 @@ theorem assertLins_sound (w : Nat → BitVec 64) (xs ys : List SlabLin) (hl : xs
       show (x.eval w).toNat + 2 ^ 64 * linsVal w xs = (y.eval w).toNat + 2 ^ 64 * linsVal w ys
       rw [hxy, ih ys (by simpa using hl) h.2]
 
+/-- Each Keccak-256 term's digest, through the memo; returns the memo with each term's digest
+(the Keccak terms are atoms of everything after the pass). -/
 def keccakPass (ins : Inputs) : List Data → SlabM Inputs
   | [] => pure ins
   | ws :: rest => do
-    let ls ← keccakW ins ws
-    keccakPass (ins ++ [(.keccak ws, ls)]) rest
+    let r ← keccakW ins ws
+    keccakPass ((.keccak ws, r.1) :: r.2) rest
 
-/-- Check each expression against its chunk. -/
-def checkOuts (ins : Inputs) : Inputs → SlabM Unit
-  | [] => pure ()
+/-- Check each expression against its chunk, through the memo; returns the memo. -/
+def checkOuts (ins : Inputs) : Inputs → SlabM Inputs
+  | [] => pure ins
   | (e, c) :: rest => do
-    let x ← compileE ins e
-    assertLins x c
-    checkOuts ins rest
+    let r ← compileE ins e
+    assertLins r.1 c
+    checkOuts r.2 rest
 
-def checkConds (ins : Inputs) : List (Expr × Bool) → SlabM Unit
-  | [] => pure ()
+/-- Check each branch condition's direction, through the memo; returns the memo. -/
+def checkConds (ins : Inputs) : List (Expr × Bool) → SlabM Inputs
+  | [] => pure ins
   | (c, d) :: rest => do
-    let x ← compileE ins c
-    let f ← isZeroW x
+    let r ← compileE ins c
+    let f ← isZeroW r.1
     emitRow (SlabAndRow.eqLin f (SlabLin.const (if d then 0#64 else 1#64)))
-    checkConds ins rest
+    checkConds r.2 rest
 
 /-! ## The path circuit -/
 
@@ -144,18 +145,28 @@ structure PathSpec where
 def PathSpec.size (P : PathSpec) : Nat :=
   4 * (P.plan.base.length + 2 * P.plan.loads.length + P.outs.length)
 
+def PathSpec.nb (P : PathSpec) : Nat := P.plan.base.length
+def PathSpec.nl (P : PathSpec) : Nat := P.plan.loads.length
+
+/-- The path circuit's rows after its public words `pub`. One memo serves the whole path: the
+Keccak pass, the storage keys, the conditions and the outputs, so a subterm they share is
+lowered once. -/
+def pathBody (P : PathSpec) (pub : WVec P.size) : SlabM (WVec P.size) := do
+  let lds := mkLoads pub.words P.nb (P.nb + P.nl) P.plan.loads
+  let m1 ← keccakPass (mkIns pub.words 0 P.plan.base) P.plan.keccaks
+  let m2 ← checkOuts m1 (lds.map fun (k, kc, _) => (k, kc))
+  let m3 ← checkConds (loadIns lds ++ m2) P.conds
+  let _ ← checkOuts m3 (mkIns pub.words (P.nb + 2 * P.nl) P.outs)
+  return pub
+
 def lowerPath (P : PathSpec) : SlabM (WVec P.size) := do
   let pub ← allocPubVec P.size
-  let nb := P.plan.base.length
-  let nl := P.plan.loads.length
-  let ins0 := mkIns pub.words 0 P.plan.base
-  let ins1 ← keccakPass ins0 P.plan.keccaks
-  let lds := mkLoads pub.words nb (nb + nl) P.plan.loads
-  checkOuts ins1 (lds.map fun (k, kc, _) => (k, kc))
-  let ins2 := ins1 ++ loadIns lds
-  checkConds ins2 P.conds
-  checkOuts ins2 (mkIns pub.words (nb + 2 * nl) P.outs)
-  return pub
+  pathBody P pub
+
+theorem pathBody_run (P : PathSpec) (pub : WVec P.size) (s : SlabSt) :
+    ((pathBody P pub).run s).1 = pub := by
+  unfold pathBody
+  simp only [SlabM.run_bind, SlabM.run_pure]
 
 /-! ## Soundness -/
 
@@ -171,122 +182,104 @@ theorem SlabSound.forall_imp {w : Nat → BitVec 64} {α ι : Type} {m : SlabM �
     SlabSound w m (fun a => ∀ i, H i → P i a) :=
   ⟨fun s hs i hi => (h i hi).hold s hs⟩
 
-mutual
-theorem Supported_mono (keys more : List Expr) : ∀ e : Expr, Supported keys e = true →
-    Supported (keys ++ more) e = true
-  | .lit _, _ => by simp [Supported]
-  | .op1 o a, h => by
-    simp only [Supported, Bool.and_eq_true] at h ⊢
-    exact ⟨h.1, Supported_mono keys more a h.2⟩
-  | .op2 o a b, h => by
-    simp only [Supported, Bool.and_eq_true] at h ⊢
-    exact ⟨⟨h.1.1, Supported_mono keys more a h.1.2⟩, Supported_mono keys more b h.2⟩
-  | .op3 o a b c, h => by
-    simp only [Supported, Bool.and_eq_true] at h ⊢
-    exact ⟨⟨Supported_mono keys more a h.1.1, Supported_mono keys more b h.1.2⟩,
-      Supported_mono keys more c h.2⟩
-  | .load hh x, h => by
-    rw [supported_load] at h ⊢
-    simp only [Bool.or_eq_true, decide_eq_true_eq, Bool.and_eq_true] at h ⊢
-    rcases h with hm | ⟨hx, hl⟩
-    · exact Or.inl (List.mem_append_left _ hm)
-    · exact Or.inr ⟨Supported_mono keys more x hx, supLoad_mono keys more hh x hl⟩
-  | .arg _, h | .env _, h | .obs _, h | .keccak _, h | .word _, h
-  | .rdsize _, h => by
-    simp only [Supported, decide_eq_true_eq] at h ⊢
-    exact List.mem_append_left _ h
-theorem supLoad_mono (keys more : List Expr) : ∀ (h : Store) (x : Expr), supLoad keys h x = true →
-    supLoad (keys ++ more) h x = true
-  | .init, _, h => by simp [supLoad] at h
-  | .write hh k v, x, h => by
-    rw [supLoad] at h ⊢
-    simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at h ⊢
-    obtain ⟨⟨hk, hv⟩, hr⟩ := h
-    refine ⟨⟨Supported_mono keys more k hk, Supported_mono keys more v hv⟩, ?_⟩
-    rcases hr with hr | hr
-    · exact Or.inl (List.mem_append_left _ hr)
-    · exact Or.inr (supLoad_mono keys more hh x hr)
-end
-
 /-- Each Keccak term's words are supported by the atoms and the Keccak terms before it. -/
 def KeccaksOk (keys : List Expr) : List Data → Bool
   | [] => true
   | ws :: rest =>
     ws.whole && ws.toList.all (Supported keys) && KeccaksOk (keys ++ [.keccak ws]) rest
 
+theorem KeccaksOk_mono : ∀ {keys keys' : List Expr}, keys ⊆ keys' → ∀ ks : List Data,
+    KeccaksOk keys ks = true → KeccaksOk keys' ks = true
+  | _, _, _, [], _ => rfl
+  | _, _, hk, ws :: rest, h => by
+    simp only [KeccaksOk, Bool.and_eq_true, List.all_eq_true] at h ⊢
+    refine ⟨⟨h.1.1, fun e he => Supported_mono hk e (h.1.2 e he)⟩, ?_⟩
+    exact KeccaksOk_mono
+      (List.append_subset.2 ⟨hk.trans (List.subset_append_left _ _), List.subset_append_right _ _⟩)
+      rest h.2
+
 theorem keccakPass_sound (w : Nat → BitVec 64) (env : Env) :
     ∀ (ks : List Data) (ins : Inputs), InputsHold w env ins →
       KeccaksOk (ins.map Prod.fst) ks = true →
       SlabSound w (keccakPass ins ks) (fun ins' =>
-        InputsHold w env ins' ∧ ins'.map Prod.fst = ins.map Prod.fst ++ ks.map Expr.keccak)
-  | [], ins, hins, _ => SlabSound.pure w _ ⟨hins, by simp⟩
+        InputsHold w env ins' ∧ ins.map Prod.fst ++ ks.map Expr.keccak ⊆ ins'.map Prod.fst)
+  | [], ins, hins, _ => SlabSound.pure w _ ⟨hins, fun x hx => by simpa using hx⟩
   | ws :: rest, ins, hins, hok => by
     simp only [KeccaksOk, Bool.and_eq_true, List.all_eq_true] at hok
     unfold keccakPass
-    apply (keccakW_sound w env ins hins ws hok.1.1 hok.1.2).step; intro ls hls
-    have hins' : InputsHold w env (ins ++ [(Expr.keccak ws, ls)]) := by
-      intro e c hm
-      rcases List.mem_append.mp hm with hm | hm
-      · exact hins e c hm
-      · simp only [List.mem_singleton, Prod.mk.injEq] at hm
-        obtain ⟨rfl, rfl⟩ := hm
-        exact hls
-    have hok' : KeccaksOk ((ins ++ [(Expr.keccak ws, ls)]).map Prod.fst) rest = true := by
-      simpa using hok.2
-    refine (keccakPass_sound w env rest _ hins' hok').weaken fun ins' ⟨h1, h2⟩ => ⟨h1, ?_⟩
-    rw [h2]; simp
+    apply (keccakW_sound w env ins hins ws hok.1.1 hok.1.2).step; intro r hr
+    have hsub : ins.map Prod.fst ++ [Expr.keccak ws] ⊆
+        ((Expr.keccak ws, r.1) :: r.2).map Prod.fst := by
+      intro x hx
+      rcases List.mem_append.mp hx with hx | hx
+      · exact List.mem_cons_of_mem _ (hr.keys hx)
+      · rw [List.mem_singleton.mp hx]; exact List.mem_cons_self
+    refine (keccakPass_sound w env rest _ (hr.memo.cons hr.holds)
+      (KeccaksOk_mono hsub rest hok.2)).weaken fun ins' ⟨h1, h2⟩ => ⟨h1, ?_⟩
+    intro x hx
+    rcases List.mem_append.mp hx with hx | hx
+    · exact h2 (List.mem_append_left _ (List.mem_cons_of_mem _ (hr.keys hx)))
+    · rcases List.mem_cons.mp hx with hx | hx
+      · rw [hx]; exact h2 (List.mem_append_left _ List.mem_cons_self)
+      · exact h2 (List.mem_append_right _ hx)
 
-theorem checkOuts_sound (w : Nat → BitVec 64) (env : Env) (ins : Inputs)
-    (hins : InputsHold w env ins) : ∀ outs : Inputs,
+theorem checkOuts_sound (w : Nat → BitVec 64) (env : Env) : ∀ (ins : Inputs),
+    InputsHold w env ins → ∀ outs : Inputs,
       (∀ e c, (e, c) ∈ outs → Supported (ins.map Prod.fst) e = true ∧ c.length = 4) →
-      SlabSound w (checkOuts ins outs) (fun _ => ∀ e c, (e, c) ∈ outs → linsVal w c = (e.eval env).toNat)
-  | [], _ => SlabSound.pure w _ (fun _ _ h => by cases h)
-  | (e, c) :: rest, hs => by
+      SlabSound w (checkOuts ins outs) (fun ins' =>
+        (∀ e c, (e, c) ∈ outs → linsVal w c = (e.eval env).toNat) ∧
+        InputsHold w env ins' ∧ ins.map Prod.fst ⊆ ins'.map Prod.fst)
+  | _, hins, [], _ => SlabSound.pure w _ ⟨fun _ _ h => (by cases h), hins, List.Subset.refl _⟩
+  | ins, hins, (e, c) :: rest, hs => by
     unfold checkOuts
     obtain ⟨hse, hc⟩ := hs e c List.mem_cons_self
-    apply (compileE_sound w env ins hins e hse).step; intro x hx
-    apply (assertLins_sound w x c (by rw [hx.1, hc])).step; intro _ heq
-    refine (checkOuts_sound w env ins hins rest
-      (fun e' c' h => hs e' c' (List.mem_cons_of_mem _ h))).weaken fun _ hr => ?_
+    apply (compileE_sound w env ins hins e hse).step; intro r hr
+    apply (assertLins_sound w r.1 c (by rw [hr.holds.1, hc])).step; intro _ heq
+    refine (checkOuts_sound w env r.2 hr.memo rest (fun e' c' h =>
+      let h' := hs e' c' (List.mem_cons_of_mem _ h)
+      ⟨Supported_mono hr.keys e' h'.1, h'.2⟩)).weaken fun ins' ⟨hr', hm', hk'⟩ => ?_
+    refine ⟨?_, hm', hr.keys.trans hk'⟩
     intro e' c' h
     rcases List.mem_cons.mp h with h | h
     · simp only [Prod.mk.injEq] at h
       obtain ⟨rfl, rfl⟩ := h
-      rw [← heq, hx.2]
-    · exact hr e' c' h
+      rw [← heq, hr.holds.2]
+    · exact hr' e' c' h
 
-theorem checkConds_sound (w : Nat → BitVec 64) (env : Env) (ins : Inputs)
-    (hins : InputsHold w env ins) : ∀ cs : List (Expr × Bool),
+theorem checkConds_sound (w : Nat → BitVec 64) (env : Env) : ∀ (ins : Inputs),
+    InputsHold w env ins → ∀ cs : List (Expr × Bool),
       (∀ c ∈ cs, Supported (ins.map Prod.fst) c.1 = true) →
-      SlabSound w (checkConds ins cs) (fun _ => CondsHold env cs)
-  | [], _ => SlabSound.pure w _ (fun _ h => by cases h)
-  | (c, d) :: rest, hs => by
+      SlabSound w (checkConds ins cs) (fun ins' =>
+        CondsHold env cs ∧ InputsHold w env ins' ∧ ins.map Prod.fst ⊆ ins'.map Prod.fst)
+  | _, hins, [], _ => SlabSound.pure w _ ⟨fun _ h => (by cases h), hins, List.Subset.refl _⟩
+  | ins, hins, (c, d) :: rest, hs => by
     unfold checkConds
-    apply (compileE_sound w env ins hins c (hs _ List.mem_cons_self)).step; intro x hx
-    apply (isZeroW_sound w x).step; intro f ⟨_, hfv⟩
+    apply (compileE_sound w env ins hins c (hs _ List.mem_cons_self)).step; intro r hr
+    apply (isZeroW_sound w r.1).step; intro f ⟨_, hfv⟩
     apply (emitRow_sound w _).step; intro _ hrow
-    refine (checkConds_sound w env ins hins rest
-      (fun c' h => hs c' (List.mem_cons_of_mem _ h))).weaken fun _ hr => ?_
+    refine (checkConds_sound w env r.2 hr.memo rest
+      (fun c' h => Supported_mono hr.keys _ (hs c' (List.mem_cons_of_mem _ h)))).weaken
+      fun ins' ⟨hr', hm', hk'⟩ => ⟨?_, hm', hr.keys.trans hk'⟩
     intro c' h
     rcases List.mem_cons.mp h with h | h
     · subst h
       rw [eqLin_sat_iff, eval_const] at hrow
       rw [hrow] at hfv
-      have hv : linsVal w x = (c.eval env).toNat := hx.2
+      have hv : linsVal w r.1 = (c.eval env).toNat := hr.holds.2
       show decide (c.eval env ≠ 0) = d
       by_cases h0 : c.eval env = 0
-      · have h1 : linsVal w x = 0 := by rw [hv, h0]; rfl
+      · have h1 : linsVal w r.1 = 0 := by rw [hv, h0]; rfl
         rw [if_pos h1] at hfv
         cases d
         · simp [h0]
         · simp at hfv
-      · have h1 : linsVal w x ≠ 0 := by
+      · have h1 : linsVal w r.1 ≠ 0 := by
           rw [hv]; intro h; exact h0 ((toNat_eq_zero_iff _).mp h)
         rw [if_neg h1] at hfv
         cases d
         · simp at hfv
         · simp [h0]
-    · exact hr c' h
+    · exact hr' c' h
 
 /-! ## The path circuit's statement -/
 
@@ -320,9 +313,6 @@ theorem mkLoads_map_load (pub : List WWord) : ∀ (ks vs : Nat) (ls : List Expr)
   | _, _, [] => rfl
   | ks, vs, x :: ls => by simp [mkLoads, mkLoads_map_load pub (ks + 1) (vs + 1) ls]
 
-def PathSpec.nb (P : PathSpec) : Nat := P.plan.base.length
-def PathSpec.nl (P : PathSpec) : Nat := P.plan.loads.length
-
 def PathSpec.keys1 (P : PathSpec) : List Expr := P.plan.base ++ P.plan.keccaks.map Expr.keccak
 def PathSpec.keys2 (P : PathSpec) : List Expr :=
   P.keys1 ++ P.plan.loads.map (Expr.load .init)
@@ -349,60 +339,52 @@ structure PathConcl (w : Nat → BitVec 64) (env : Env) (P : PathSpec) (pub : Li
 
 theorem lowerPath_body_sound (w : Nat → BitVec 64) (P : PathSpec) (hok : P.Ok = true)
     (pub : WVec P.size) (env : Env) (hyp : PathHyp w env P pub.words) :
-    SlabSound w (do
-      let ins1 ← keccakPass (mkIns pub.words 0 P.plan.base) P.plan.keccaks
-      checkOuts ins1 ((mkLoads pub.words P.plan.base.length (P.plan.base.length + P.plan.loads.length)
-        P.plan.loads).map fun (k, kc, _) => (k, kc))
-      checkConds (ins1 ++ loadIns (mkLoads pub.words P.plan.base.length
-        (P.plan.base.length + P.plan.loads.length) P.plan.loads)) P.conds
-      checkOuts (ins1 ++ loadIns (mkLoads pub.words P.plan.base.length
-        (P.plan.base.length + P.plan.loads.length) P.plan.loads))
-        (mkIns pub.words (P.plan.base.length + 2 * P.plan.loads.length) P.outs)
-      return pub) (fun _ => PathConcl w env P pub.words) := by
+    SlabSound w (pathBody P pub) (fun _ => PathConcl w env P pub.words) := by
   simp only [PathSpec.Ok, Bool.and_eq_true, List.all_eq_true] at hok
   obtain ⟨⟨⟨hk, hl⟩, hc⟩, ho⟩ := hok
   have hlen : pub.words.length = P.size := pub.len_eq
-  have hsize : P.size = 4 * (P.plan.base.length + 2 * P.plan.loads.length + P.outs.length) := rfl
+  have hsize : P.size = 4 * (P.nb + 2 * P.nl + P.outs.length) := rfl
+  have hnl : P.nl = P.plan.loads.length := rfl
+  unfold pathBody
   apply (keccakPass_sound w env P.plan.keccaks _ hyp.atoms (by rw [mkIns_fst]; exact hk)).step
-  intro ins1 ⟨hins1, hkeys1⟩
-  have hk1 : ins1.map Prod.fst = P.keys1 := by rw [hkeys1, mkIns_fst]; rfl
-  apply (checkOuts_sound w env ins1 hins1 _ ?_).step
-  · intro _ hkeys
+  intro m1 ⟨hm1, hk1⟩
+  rw [mkIns_fst] at hk1
+  apply (checkOuts_sound w env m1 hm1 _ ?_).step
+  · intro m2 ⟨hkeys, hm2, hk2⟩
     have hkeysC : ∀ k kc vc, (k, kc, vc) ∈ mkLoads pub.words P.nb (P.nb + P.nl) P.plan.loads →
         linsVal w kc = (k.eval env).toNat := by
       intro k kc vc hm
       exact hkeys k kc (List.mem_map.mpr ⟨(k, kc, vc), hm, rfl⟩)
-    have hins2 : InputsHold w env (ins1 ++ loadIns (mkLoads pub.words P.plan.base.length
-        (P.plan.base.length + P.plan.loads.length) P.plan.loads)) := by
+    have hins2 : InputsHold w env
+        (loadIns (mkLoads pub.words P.nb (P.nb + P.nl) P.plan.loads) ++ m2) := by
+      refine InputsHold.append ?_ hm2
       intro e c hm
-      rcases List.mem_append.mp hm with hm | hm
-      · exact hins1 e c hm
-      · simp only [loadIns, List.mem_map, Prod.mk.injEq] at hm
-        obtain ⟨⟨k, kc, vc⟩, hmem, rfl, rfl⟩ := hm
-        obtain ⟨j, hj, _, hvc, _⟩ := mem_mkLoads hmem
-        refine ⟨by rw [hvc]; apply chunk_length; rw [hlen, hsize]; omega, ?_⟩
-        rw [← hyp.reads k kc vc hmem, hkeysC k kc vc hmem, toU256_toNat]
-        rfl
-    have hk2 : (ins1 ++ loadIns (mkLoads pub.words P.plan.base.length
-        (P.plan.base.length + P.plan.loads.length) P.plan.loads)).map Prod.fst = P.keys2 := by
-      rw [List.map_append, hk1, loadIns_fst]
-      unfold PathSpec.keys2
-      rw [mkLoads_map_load]
-    apply (checkConds_sound w env _ hins2 P.conds (by rw [hk2]; exact hc)).step
-    intro _ hconds
-    apply (checkOuts_sound w env _ hins2 _ ?_).step
-    · intro _ houts
-      apply SlabSound.pure
-      exact ⟨hconds, hkeysC, houts⟩
+      simp only [loadIns, List.mem_map, Prod.mk.injEq] at hm
+      obtain ⟨⟨k, kc, vc⟩, hmem, rfl, rfl⟩ := hm
+      obtain ⟨j, hj, _, hvc, _⟩ := mem_mkLoads hmem
+      refine ⟨by rw [hvc]; apply chunk_length; rw [hlen, hsize]; omega, ?_⟩
+      rw [← hyp.reads k kc vc hmem, hkeysC k kc vc hmem, toU256_toNat]
+      rfl
+    have hk2' : P.keys2 ⊆
+        (loadIns (mkLoads pub.words P.nb (P.nb + P.nl) P.plan.loads) ++ m2).map Prod.fst := by
+      rw [List.map_append, loadIns_fst, mkLoads_map_load]
+      exact List.append_subset.2 ⟨(hk1.trans hk2).trans (List.subset_append_right _ _),
+        List.subset_append_left _ _⟩
+    apply (checkConds_sound w env _ hins2 P.conds
+      (fun c hm => Supported_mono hk2' _ (hc c hm))).step
+    intro m3 ⟨hconds, hm3, hk3⟩
+    apply (checkOuts_sound w env m3 hm3 _ ?_).step
+    · intro _ ⟨houts, _, _⟩
+      exact SlabSound.pure w _ ⟨hconds, hkeysC, houts⟩
     · intro e c hm
       obtain ⟨j, hj, hcj, he⟩ := mem_mkIns hm
-      refine ⟨by rw [hk2]; exact ho e he, ?_⟩
+      refine ⟨Supported_mono (hk2'.trans hk3) _ (ho e he), ?_⟩
       rw [hcj]; apply chunk_length; rw [hlen, hsize]; omega
   · intro e c hm
     simp only [List.mem_map, Prod.mk.injEq] at hm
     obtain ⟨⟨k, kc, vc⟩, hmem, rfl, rfl⟩ := hm
     obtain ⟨j, hj, hkc, _, hkm⟩ := mem_mkLoads hmem
-    refine ⟨by rw [hk1]; exact hl k hkm, ?_⟩
+    refine ⟨Supported_mono hk1 _ (hl k hkm), ?_⟩
     rw [hkc]; apply chunk_length; rw [hlen, hsize]; omega
 
 /-! ## Public words -/
@@ -430,74 +412,81 @@ theorem selectW_noPub (f : SlabLin) (as bs : List SlabLin) : NoPub (selectW f as
   refine NoPub.bind (NoPub.of (andW_pubIoRev _ _)) fun d => ?_
   exact NoPub.pure _
 
+theorem op1L_noPub (o : Op1) (x : List SlabLin) : NoPub (op1L o x) := by
+  cases o with
+  | iszero => exact NoPub.bind (NoPub.of (isZeroW_pubIoRev _)) fun _ => NoPub.pure _
+  | not => exact NoPub.pure _
+  | clz => exact NoPub.of (fun s => by simp [op1L, clzL])
+  | blobhash | blockhash => exact NoPub.pure _
+
+theorem op2L_noPub (o : Op2) (a b : Expr) (x y : List SlabLin) : NoPub (op2L o a b x y) := by
+  cases o <;> simp only [op2L]
+  case add => exact NoPub.of (addW_pubIoRev _ _)
+  case sub | lt | gt =>
+    exact NoPub.bind (NoPub.of (subW_pubIoRev _ _)) fun _ => NoPub.pure _
+  case eq => exact NoPub.bind (NoPub.of (isZeroW_pubIoRev _)) fun _ => NoPub.pure _
+  case and => exact NoPub.of (andW_pubIoRev _ _)
+  case xor => exact NoPub.pure _
+  case or => exact NoPub.bind (NoPub.of (andW_pubIoRev _ _)) fun _ => NoPub.pure _
+  case mul => exact NoPub.of (mulL_pubIoRev _ _)
+  case div | mod => exact NoPub.bind (NoPub.of (divModL_pubIoRev _ _)) fun _ => NoPub.pure _
+  case sdiv => exact NoPub.of (sdivL_pubIoRev _ _)
+  case smod => exact NoPub.of (smodL_pubIoRev _ _)
+  case exp =>
+    split
+    · exact NoPub.of (expK_pubIoRev _ _)
+    · exact NoPub.pure _
+  case shl =>
+    split
+    · exact NoPub.of (shlK_pubIoRev _ _)
+    · exact NoPub.of (shlL_pubIoRev _ _)
+  case shr =>
+    split
+    · exact NoPub.of (shrK_pubIoRev _ _)
+    · exact NoPub.of (shrL_pubIoRev _ _)
+  case sar =>
+    split
+    · exact NoPub.of (sarK_pubIoRev _ _)
+    · exact NoPub.of (sarL_pubIoRev _ _)
+  case byte =>
+    split
+    · exact NoPub.of (byteK_pubIoRev _ _)
+    · exact NoPub.of (byteL_pubIoRev _ _)
+  case signextend =>
+    split
+    · exact NoPub.of (signextendK_pubIoRev _ _)
+    · exact NoPub.of (signextendL_pubIoRev _ _)
+  case slt => exact NoPub.of (fun s => by simp [sltL])
+  case sgt => exact NoPub.of (fun s => by simp [sgtL, sltL])
+
+theorem op3L_noPub (o : Op3) (x y z : List SlabLin) : NoPub (op3L o x y z) := by
+  cases o with
+  | addmod => exact NoPub.of (addmodL_pubIoRev _ _ _)
+  | mulmod => exact NoPub.of (mulmodL_pubIoRev _ _ _)
+
+theorem readThroughW_noPub (key k v old : List SlabLin) : NoPub (readThroughW key k v old) :=
+  NoPub.bind (NoPub.of (isZeroW_pubIoRev _)) fun _ => selectW_noPub _ _ _
+
 theorem compileE_noPub (ins : Inputs) (e : Expr) : NoPub (compileE ins e) := by
   unfold compileE
   split
   · exact NoPub.pure _
   · split
     · exact NoPub.pure _
-    · exact NoPub.bind (compileE_noPub ins _) fun x =>
-        NoPub.bind (NoPub.of (isZeroW_pubIoRev _)) fun _ => NoPub.pure _
-    · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.pure _
-    · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.bind (compileE_noPub ins _) fun _ =>
-        NoPub.of (addW_pubIoRev _ _)
-    · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.bind (compileE_noPub ins _) fun _ =>
-        NoPub.bind (NoPub.of (subW_pubIoRev _ _)) fun _ => NoPub.pure _
-    · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.bind (compileE_noPub ins _) fun _ =>
-        NoPub.bind (NoPub.of (subW_pubIoRev _ _)) fun _ => NoPub.pure _
-    · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.bind (compileE_noPub ins _) fun _ =>
-        NoPub.bind (NoPub.of (subW_pubIoRev _ _)) fun _ => NoPub.pure _
-    · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.bind (compileE_noPub ins _) fun _ =>
-        NoPub.bind (NoPub.of (isZeroW_pubIoRev _)) fun _ => NoPub.pure _
-    · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.bind (compileE_noPub ins _) fun _ =>
-        NoPub.of (andW_pubIoRev _ _)
-    · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.bind (compileE_noPub ins _) fun _ =>
-        NoPub.pure _
-    · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.bind (compileE_noPub ins _) fun _ =>
-        NoPub.bind (NoPub.of (andW_pubIoRev _ _)) fun _ => NoPub.pure _
-    · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.bind (compileE_noPub ins _) fun _ =>
-        NoPub.of (mulL_pubIoRev _ _)
-    · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.bind (compileE_noPub ins _) fun _ =>
-        NoPub.bind (NoPub.of (divModL_pubIoRev _ _)) fun _ => NoPub.pure _
-    · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.bind (compileE_noPub ins _) fun _ =>
-        NoPub.bind (NoPub.of (divModL_pubIoRev _ _)) fun _ => NoPub.pure _
-    · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.bind (compileE_noPub ins _) fun _ =>
-        NoPub.of (sdivL_pubIoRev _ _)
-    · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.bind (compileE_noPub ins _) fun _ =>
-        NoPub.of (smodL_pubIoRev _ _)
-    · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.of (expK_pubIoRev _ _)
-    · refine NoPub.bind (compileE_noPub ins _) fun _ => ?_
-      split
-      · exact NoPub.of (shlK_pubIoRev _ _)
-      · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.of (shlL_pubIoRev _ _)
-    · refine NoPub.bind (compileE_noPub ins _) fun _ => ?_
-      split
-      · exact NoPub.of (shrK_pubIoRev _ _)
-      · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.of (shrL_pubIoRev _ _)
-    · refine NoPub.bind (compileE_noPub ins _) fun _ => ?_
-      split
-      · exact NoPub.of (sarK_pubIoRev _ _)
-      · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.of (sarL_pubIoRev _ _)
-    · refine NoPub.bind (compileE_noPub ins _) fun _ => ?_
-      split
-      · exact NoPub.of (byteK_pubIoRev _ _)
-      · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.of (byteL_pubIoRev _ _)
-    · refine NoPub.bind (compileE_noPub ins _) fun _ => ?_
-      split
-      · exact NoPub.of (signextendK_pubIoRev _ _)
-      · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.of (signextendL_pubIoRev _ _)
-    · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.bind (compileE_noPub ins _) fun _ =>
-        NoPub.of (fun s => by simp [sltL])
-    · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.bind (compileE_noPub ins _) fun _ =>
-        NoPub.of (fun s => by simp [sgtL, sltL])
-    · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.of (fun s => by simp [clzL])
-    · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.bind (compileE_noPub ins _) fun _ =>
-        NoPub.bind (compileE_noPub ins _) fun _ => NoPub.of (addmodL_pubIoRev _ _ _)
-    · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.bind (compileE_noPub ins _) fun _ =>
-        NoPub.bind (compileE_noPub ins _) fun _ => NoPub.of (mulmodL_pubIoRev _ _ _)
-    · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.bind (compileE_noPub ins _) fun _ =>
-        NoPub.bind (compileE_noPub ins _) fun _ => NoPub.bind (compileE_noPub ins _) fun _ =>
-        NoPub.bind (NoPub.of (isZeroW_pubIoRev _)) fun _ => selectW_noPub _ _ _
+    · exact NoPub.bind (compileE_noPub ins _) fun _ =>
+        NoPub.bind (op1L_noPub _ _) fun _ => NoPub.pure _
+    · exact NoPub.bind (compileE_noPub ins _) fun ra =>
+        NoPub.bind (compileE_noPub ra.2 _) fun _ =>
+        NoPub.bind (op2L_noPub _ _ _ _ _) fun _ => NoPub.pure _
+    · exact NoPub.bind (compileE_noPub ins _) fun ra =>
+        NoPub.bind (compileE_noPub ra.2 _) fun rb =>
+        NoPub.bind (compileE_noPub rb.2 _) fun _ =>
+        NoPub.bind (op3L_noPub _ _ _ _) fun _ => NoPub.pure _
+    · exact NoPub.bind (compileE_noPub ins _) fun rx =>
+        NoPub.bind (compileE_noPub rx.2 _) fun rk =>
+        NoPub.bind (compileE_noPub rk.2 _) fun rv =>
+        NoPub.bind (compileE_noPub rv.2 _) fun _ =>
+        NoPub.bind (readThroughW_noPub _ _ _ _) fun _ => NoPub.pure _
     · exact NoPub.pure _
 termination_by sizeOf e
 
@@ -541,12 +530,12 @@ theorem wordMsgW_noPub (ls : List SlabLin) : NoPub (wordMsgW ls) := by
   refine NoPub.bind (NoPub.of (PanZk.Keccak.Keccak256Slab.bswap64W_pubIoRev _)) fun _ => ?_
   exact NoPub.pure _
 
-theorem dataMsgW_noPub (ins : Inputs) : ∀ ws : List Expr, NoPub (dataMsgW ins ws)
-  | [] => NoPub.pure _
-  | w :: ws => by
+theorem dataMsgW_noPub : ∀ (ins : Inputs) (ws : List Expr), NoPub (dataMsgW ins ws)
+  | _, [] => NoPub.pure _
+  | ins, w :: ws => by
     unfold dataMsgW
-    exact NoPub.bind (compileE_noPub ins w) fun _ => NoPub.bind (wordMsgW_noPub _) fun _ =>
-      NoPub.bind (dataMsgW_noPub ins ws) fun _ => NoPub.pure _
+    exact NoPub.bind (compileE_noPub ins w) fun r => NoPub.bind (wordMsgW_noPub _) fun _ =>
+      NoPub.bind (dataMsgW_noPub r.2 ws) fun _ => NoPub.pure _
 
 theorem keccakW_noPub (ins : Inputs) (ws : Data) : NoPub (keccakW ins ws) := by
   unfold keccakW
@@ -564,20 +553,24 @@ theorem keccakPass_noPub : ∀ (ins : Inputs) (ks : List Data), NoPub (keccakPas
     unfold keccakPass
     exact NoPub.bind (keccakW_noPub ins ws) fun _ => keccakPass_noPub _ rest
 
-theorem checkOuts_noPub (ins : Inputs) : ∀ outs : Inputs, NoPub (checkOuts ins outs)
-  | [] => NoPub.pure _
-  | (e, c) :: rest => by
+theorem checkOuts_noPub : ∀ (ins : Inputs) (outs : Inputs), NoPub (checkOuts ins outs)
+  | _, [] => NoPub.pure _
+  | ins, (e, c) :: rest => by
     unfold checkOuts
-    exact NoPub.bind (compileE_noPub ins e) fun _ =>
-      NoPub.bind (NoPub.of (assertLins_pubIoRev _ _)) fun _ => checkOuts_noPub ins rest
+    exact NoPub.bind (compileE_noPub ins e) fun r =>
+      NoPub.bind (NoPub.of (assertLins_pubIoRev _ _)) fun _ => checkOuts_noPub r.2 rest
 
-theorem checkConds_noPub (ins : Inputs) : ∀ cs : List (Expr × Bool), NoPub (checkConds ins cs)
-  | [] => NoPub.pure _
-  | (c, d) :: rest => by
+theorem checkConds_noPub : ∀ (ins : Inputs) (cs : List (Expr × Bool)), NoPub (checkConds ins cs)
+  | _, [] => NoPub.pure _
+  | ins, (c, d) :: rest => by
     unfold checkConds
-    exact NoPub.bind (compileE_noPub ins c) fun _ =>
+    exact NoPub.bind (compileE_noPub ins c) fun r =>
       NoPub.bind (NoPub.of (isZeroW_pubIoRev _)) fun _ =>
-      NoPub.bind (NoPub.of (emitRow_pubIoRev _)) fun _ => checkConds_noPub ins rest
+      NoPub.bind (NoPub.of (emitRow_pubIoRev _)) fun _ => checkConds_noPub r.2 rest
+
+theorem pathBody_noPub (P : PathSpec) (pub : WVec P.size) : NoPub (pathBody P pub) :=
+  NoPub.bind (keccakPass_noPub _ _) fun _ => NoPub.bind (checkOuts_noPub _ _) fun _ =>
+    NoPub.bind (checkConds_noPub _ _) fun _ => NoPub.bind (checkOuts_noPub _ _) fun _ => NoPub.pure _
 
 /-- **The path circuit's statement.** Every witness satisfying the circuit publishes words
 `pub` such that, for every environment whose atoms and entry storage agree with the published
@@ -587,29 +580,12 @@ theorem lowerPath_sound (w : Nat → BitVec 64) (P : PathSpec) (hok : P.Ok = tru
     SlabSoundPub w (lowerPath P) (fun pub => pub.vals w)
       (fun pub => ∀ env, PathHyp w env P pub.words → PathConcl w env P pub.words) := by
   unfold lowerPath
-  refine SlabSoundPub.then_priv (allocPubVec_pubSound w P.size) ?_ (fun _ _ => ?_) ?_
-  · intro pub s
-    exact (NoPub.bind (keccakPass_noPub _ _) fun _ => NoPub.bind (checkOuts_noPub _ _) fun _ =>
-      NoPub.bind (checkConds_noPub _ _) fun _ => NoPub.bind (checkOuts_noPub _ _) fun _ =>
-      NoPub.pure _) s
-  · have hret : ∀ (pub : WVec P.size) (s : SlabSt), ((do
-        let ins1 ← keccakPass (mkIns pub.words 0 P.plan.base) P.plan.keccaks
-        checkOuts ins1 ((mkLoads pub.words P.plan.base.length
-          (P.plan.base.length + P.plan.loads.length) P.plan.loads).map fun (k, kc, _) => (k, kc))
-        checkConds (ins1 ++ loadIns (mkLoads pub.words P.plan.base.length
-          (P.plan.base.length + P.plan.loads.length) P.plan.loads)) P.conds
-        checkOuts (ins1 ++ loadIns (mkLoads pub.words P.plan.base.length
-          (P.plan.base.length + P.plan.loads.length) P.plan.loads))
-          (mkIns pub.words (P.plan.base.length + 2 * P.plan.loads.length) P.outs)
-        return pub : SlabM (WVec P.size)).run s).1 = pub := by
-      intro pub s
-      simp only [SlabM.run_bind, SlabM.run_pure]
-    simp only [hret]
-  · intro pub _
-    refine (SlabSound.and (⟨fun s _ => ?_⟩ : SlabSound w _ (fun r => r = pub))
-      (SlabSound.forall_imp fun env hyp => lowerPath_body_sound w P hok pub env hyp)).weaken ?_
-    · simp only [SlabM.run_bind, SlabM.run_pure]
-    · rintro r ⟨rfl, h⟩
-      exact h
+  refine SlabSoundPub.then_priv (allocPubVec_pubSound w P.size) (fun pub s => pathBody_noPub P pub s)
+    (fun pub s => by rw [pathBody_run]) ?_
+  intro pub _
+  refine (SlabSound.and (⟨fun s _ => pathBody_run P pub s⟩ : SlabSound w _ (fun r => r = pub))
+    (SlabSound.forall_imp fun env hyp => lowerPath_body_sound w P hok pub env hyp)).weaken ?_
+  rintro r ⟨rfl, h⟩
+  exact h
 
 end Dreggference.Evm.Sym

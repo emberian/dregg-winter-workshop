@@ -5,11 +5,12 @@ import Dreggference.Evm.KeccakBridge
 /-!
 # Lowering `KECCAK256` of lifted words
 
-`keccakW ins ws` lowers `keccak(w₁ ‖ … ‖ wₙ)` of lifted 32-byte words: each word's limbs, byte
-swapped into the order of its big-endian bytes, are the message words of `keccak256FlatW`, and
-the digest words, byte swapped back, are the limbs of the result. `keccakW_sound` states that
-the result holds `(Expr.keccak ws).eval env`, Jaune's Keccak-256 of the words' bytes, through
-`KeccakBridge.keccak256Words_eq_jaune`.
+`keccakW ins ws` lowers `keccak(w₁ ‖ … ‖ wₙ)` of lifted 32-byte words: each word's limbs (from
+`compileE` through the memo `ins`), byte swapped into the order of its big-endian bytes, are the
+message words of `keccak256FlatW`, and the digest words, byte swapped back, are the limbs of the
+result. `keccakW_sound` states that the result holds `(Expr.keccak ws).eval env`, Jaune's
+Keccak-256 of the words' bytes, through `KeccakBridge.keccak256Words_eq_jaune`, and that the
+returned memo extends `ins`.
 -/
 
 namespace Dreggference.Evm.Sym
@@ -92,22 +93,25 @@ def wordMsgW (ls : List SlabLin) : SlabM (List WWord) := do
   let d ← bswap64W (xs.getD 0 default)
   return [a, b, c, d]
 
-def dataMsgW (ins : Inputs) : List Expr → SlabM (List WWord)
-  | [] => pure []
+/-- The message words of the words `ws`, lowered through the memo `ins`; returns the memo
+extended by what `compileE` computed. -/
+def dataMsgW (ins : Inputs) : List Expr → SlabM (List WWord × Inputs)
+  | [] => pure ([], ins)
   | w :: ws => do
-    let ls ← compileE ins w
-    let m ← wordMsgW ls
-    let r ← dataMsgW ins ws
-    return m ++ r
+    let r ← compileE ins w
+    let m ← wordMsgW r.1
+    let rs ← dataMsgW r.2 ws
+    return (m ++ rs.1, rs.2)
 
-def keccakW (ins : Inputs) (ws : Data) : SlabM (List SlabLin) := do
+/-- The digest limbs of `keccak(ws)`, and the memo extended by the words' lowering. -/
+def keccakW (ins : Inputs) (ws : Data) : SlabM (List SlabLin × Inputs) := do
   let msg ← dataMsgW ins ws.toList
-  let dg ← keccak256FlatW (n := msg.length) [] ⟨msg, rfl⟩
+  let dg ← keccak256FlatW (n := msg.1.length) [] ⟨msg.1, rfl⟩
   let d0 ← bswap64W (dg.words.getD 3 default)
   let d1 ← bswap64W (dg.words.getD 2 default)
   let d2 ← bswap64W (dg.words.getD 1 default)
   let d3 ← bswap64W (dg.words.getD 0 default)
-  return [d0.lin, d1.lin, d2.lin, d3.lin]
+  return ([d0.lin, d1.lin, d2.lin, d3.lin], msg.2)
 
 theorem wordMsgW_sound (w : Nat → BitVec 64) (ls : List SlabLin) (x : U256) (h : Holds w ls x) :
     SlabSound w (wordMsgW ls) (fun m => (m.map (·.val w)).flatMap le8 = x.toBytes) := by
@@ -129,19 +133,22 @@ theorem wordMsgW_sound (w : Nat → BitVec 64) (ls : List SlabLin) (x : U256) (h
   rw [← msg_bytes]
   simp only [List.map_cons, List.map_nil, ha, hb, hc, hd, h0, h1, h2, h3]
 
-theorem dataMsgW_sound (w : Nat → BitVec 64) (env : Env) (ins : Inputs)
-    (hins : InputsHold w env ins) : ∀ ws : List Expr, (∀ e ∈ ws, Supported (ins.map Prod.fst) e = true) →
-    SlabSound w (dataMsgW ins ws) (fun m =>
-      (m.map (·.val w)).flatMap le8 = (ws.map fun e => (e.eval env).toBytes).flatten)
-  | [], _ => SlabSound.pure w _ rfl
-  | e :: ws, hs => by
+theorem dataMsgW_sound (w : Nat → BitVec 64) (env : Env) : ∀ (ins : Inputs),
+    InputsHold w env ins → ∀ ws : List Expr, (∀ e ∈ ws, Supported (ins.map Prod.fst) e = true) →
+    SlabSound w (dataMsgW ins ws) (fun r =>
+      (r.1.map (·.val w)).flatMap le8 = (ws.map fun e => (e.eval env).toBytes).flatten ∧
+      InputsHold w env r.2 ∧ ins.map Prod.fst ⊆ r.2.map Prod.fst)
+  | _, hins, [], _ => SlabSound.pure w _ ⟨rfl, hins, List.Subset.refl _⟩
+  | ins, hins, e :: ws, hs => by
     unfold dataMsgW
-    apply (compileE_sound w env ins hins e (hs e List.mem_cons_self)).step; intro ls hls
-    apply (wordMsgW_sound w ls _ hls).step; intro m hm
-    apply (dataMsgW_sound w env ins hins ws (fun x hx => hs x (List.mem_cons_of_mem _ hx))).step
-    intro r hr
+    apply (compileE_sound w env ins hins e (hs e List.mem_cons_self)).step; intro r hr
+    apply (wordMsgW_sound w r.1 _ hr.holds).step; intro m hm
+    apply (dataMsgW_sound w env r.2 hr.memo ws
+      (fun x hx => Supported_mono hr.keys x (hs x (List.mem_cons_of_mem _ hx)))).step
+    intro rs ⟨hrs, hmemo, hkeys⟩
     apply SlabSound.pure
-    rw [List.map_append, List.flatMap_append, hm, hr]
+    refine ⟨?_, hmemo, hr.keys.trans hkeys⟩
+    rw [List.map_append, List.flatMap_append, hm, hrs]
     rfl
 
 theorem Data.bytes_toList (env : Env) : ∀ ws : Data, ws.whole = true →
@@ -155,11 +162,11 @@ theorem Data.bytes_toList (env : Env) : ∀ ws : Data, ws.whole = true →
 theorem keccakW_sound (w : Nat → BitVec 64) (env : Env) (ins : Inputs)
     (hins : InputsHold w env ins) (ws : Data) (hw : ws.whole = true)
     (hs : ∀ e ∈ ws.toList, Supported (ins.map Prod.fst) e = true) :
-    SlabSound w (keccakW ins ws) (fun ls => Holds w ls ((Expr.keccak ws).eval env)) := by
+    SlabSound w (keccakW ins ws) (Compiled w env ins (.keccak ws)) := by
   unfold keccakW
-  apply (dataMsgW_sound w env ins hins ws.toList hs).step; intro msg hmsg
-  apply (keccak256FlatW_sound w [] ⟨msg, rfl⟩).step; intro dg hdg
-  have hmsgv : (⟨msg, rfl⟩ : WVec msg.length).vals w = msg.map (·.val w) := rfl
+  apply (dataMsgW_sound w env ins hins ws.toList hs).step; intro msg ⟨hmsg, hmemo, hkeys⟩
+  apply (keccak256FlatW_sound w [] ⟨msg.1, rfl⟩).step; intro dg hdg
+  have hmsgv : (⟨msg.1, rfl⟩ : WVec msg.1.length).vals w = msg.1.map (·.val w) := rfl
   rw [hmsgv, List.nil_append, hmsg, ← Data.bytes_toList env ws hw] at hdg
   have hk := KeccakBridge.keccak256Words_eq_jaune (ws.bytes env)
   rw [← hdg] at hk
@@ -189,6 +196,7 @@ theorem keccakW_sound (w : Nat → BitVec 64) (env : Env) (ins : Inputs)
   apply (bswap64W_sound w _).step; intro d2 h2
   apply (bswap64W_sound w _).step; intro d3 h3
   apply SlabSound.pure
+  refine ⟨?_, hmemo, hkeys⟩
   apply Holds.of_limbs
   simp only [List.getD_cons_succ, List.getD_cons_zero] at h0 h1 h2 h3
   show _ = u256Limbs ((ws.bytes env).keccak)

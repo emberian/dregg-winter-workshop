@@ -39,7 +39,7 @@ Every later word is defined by a row.
 
 ## Rows
 
-1. Per transfer, the transfer path's rows (`Weth9Tx.pathBody transferSpec`) on 52 words that are
+1. Per transfer, the transfer path's rows (`Sym.pathBody transferSpec`) on 52 words that are
    all shared: the transfer's value, its sender's holder address, its amount, its recipient's
    holder address, the two slots' slot words, the *current* words of the two slots, the slot
    words again as the written keys, the two written words, the returned word. The current word
