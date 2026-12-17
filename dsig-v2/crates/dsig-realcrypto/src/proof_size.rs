@@ -160,8 +160,8 @@ pub fn breakdown(label: &str, proof: &ZkPiopProof) -> String {
         WhirOpenings::Ring71Tail(tp) => {
             let n = tp.to_packed_bytes().len();
             let root_b = tp.root_g.to_wire_bytes().len();
-            let akita_b = tp.akita_proof.wire_bytes();
-            let _ = writeln!(lines, "  WHIR-R0 + Ring71 tail (61-bit packed): {n} B (root_g {root_b} B, akita {akita_b} B)");
+            let outerlab_b = tp.outerlab_proof.wire_bytes();
+            let _ = writeln!(lines, "  WHIR-R0 + Ring71 tail (61-bit packed): {n} B (root_g {root_b} B, outerlab {outerlab_b} B)");
             (n, 0)
         }
     };
