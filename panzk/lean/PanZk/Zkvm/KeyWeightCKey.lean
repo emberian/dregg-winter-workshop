@@ -52,7 +52,7 @@ theorem getD_append_left (coords rest : List E) (i : Nat) (h : i < coords.length
   simp [List.getD_eq_getElem?_getD, List.getElem?_append_left h]
 
 theorem pv_mid (a b c : List E) (O n : UInt64) (hO : O.toNat = a.length) (hn : n.toNat = b.length)
-    (ha : a.length < 2 ^ 32) (hb : b.length < 2 ^ 8) :
+    (ha : a.length < 2 ^ 40) (hb : b.length < 2 ^ 8) :
     pv (a ++ (b ++ c)) O n n = b := by
   rw [← List.append_assoc]
   have : O = UInt64.ofNat a.length := by rw [← hO, UInt64.ofNat_toNat]
