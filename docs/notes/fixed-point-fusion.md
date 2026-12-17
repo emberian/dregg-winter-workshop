@@ -7,6 +7,17 @@ SemVM book measured here still has the child opening, Twist and transcript
 grammar obligations stated below. No result from the cycle silently
 discharges those book-specific checks.
 
+For the original holographic query, compiling the matrix walk against
+authenticated transcript views removes its separate matrix block
+descriptors and repeated source-claim traffic. In the measured
+four-shard Qrom148 comparison, Arena words fell from 273,462 to
+188,992 and the non-opening SemVM portion fell by 3,208 bytes. The
+complete receipts were 990,280 and 991,520 bytes because the second
+randomized opening was 4,448 bytes larger. The host still verified the
+child PCS openings and Twist transition and recorded full native duplex
+blocks. Thus the fixed communication saving is real, while this book
+alone did not remove the host verifier dependency.
+
 The current 13-region book derives the ClaimBatch starting value in its additional region. See the [sequential counter](portal-recursion.md) for the wire experiment and the later 13-region comparison below.
 
 ## Earlier 12-region measurement
