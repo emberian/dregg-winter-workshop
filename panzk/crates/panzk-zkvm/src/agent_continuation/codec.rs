@@ -394,7 +394,7 @@ impl AgentPendingForm {
     /// owner armed an action. Only the commitment to hidden state is carried.
     pub fn to_wire_bytes(&self) -> Result<Vec<u8>, String> {
         let mut w = WireWriter::new();
-        w.raw(b"APF1");
+        w.raw(b"APF2");
         w.words(&[self.owner, self.bushel_id, self.instance_id]);
         put_blob(&mut w, &self.pre_boundary.to_wire_bytes()?)?;
         put_blob(&mut w, &self.tool_use_id)?;
@@ -430,7 +430,6 @@ impl AgentPendingForm {
             w.raw(&parent);
         }
         w.u8(self.profile.id());
-        w.u8(dsig_slab::zk::UNIFORM_OPENING_WIRE_TAG);
         finish(w)
     }
 
@@ -440,7 +439,7 @@ impl AgentPendingForm {
 
     fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         let mut r = WireReader::new(bytes)?;
-        if r.take(4)? != b"APF1" {
+        if r.take(4)? != b"APF2" {
             return Err(WireError::Invalid("agent form magic"));
         }
         let owner = r.u64()?;
@@ -472,9 +471,6 @@ impl AgentPendingForm {
         let expiry_era = r.flag()?.then(|| r.u64()).transpose()?;
         let parent = r.flag()?.then(|| r.arr()).transpose()?;
         let profile = get_profile(&mut r)?;
-        if r.u8()? != dsig_slab::zk::UNIFORM_OPENING_WIRE_TAG {
-            return Err(WireError::Invalid("agent PCS mode"));
-        }
         r.end()?;
         Ok(Self {
             owner, bushel_id, instance_id, pre_boundary, tool_use_id, spec, result_cell,

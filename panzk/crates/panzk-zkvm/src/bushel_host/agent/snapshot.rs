@@ -1,4 +1,4 @@
-//! Owner-local agent section of BUSHSNP2. The caller must authenticate the
+//! Owner-local agent section of the agent snapshot (`AGENT_MAGIC`). The caller must authenticate the
 //! checkpoint. Rechecking parked evidence cannot authenticate a pending
 //! reservation, its grant, or a mailbox against the journal. Maps have a
 //! canonical order and expiry buckets are derived on restore.
@@ -217,7 +217,7 @@ mod tests {
         let fresh = genesis.build_host().unwrap();
         let base = fresh.bushel_host();
         let legacy = base.snapshot_bytes().unwrap();
-        assert_eq!(&legacy[..8], b"BUSHSNP1");
+        assert_eq!(&legacy[..8], crate::bushel_host::snapshot::MAGIC);
         let mut host = base.clone();
         let target = (META_BUSHEL_ID, 87);
         let parent = [0x83u8; 50];
@@ -269,7 +269,7 @@ mod tests {
         host.agents.slots.insert(target, slot);
 
         let bytes = host.snapshot_bytes().unwrap();
-        assert_eq!(&bytes[..8], b"BUSHSNP2");
+        assert_eq!(&bytes[..8], crate::bushel_host::snapshot::AGENT_MAGIC);
         let mut restored = BushelHost::from_snapshot_bytes(base, &bytes).unwrap();
         assert_eq!(restored.snapshot_bytes().unwrap(), bytes);
         let saved = &restored.agents.slots[&target];

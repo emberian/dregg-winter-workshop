@@ -139,16 +139,6 @@ fn get_profile(r: &mut WireReader<'_>) -> Result<BinZkProfile, WireError> {
     BinZkProfile::from_id(r.u8()?).ok_or(WireError::Invalid("proof profile"))
 }
 
-fn put_opening_tag(out: &mut WireWriter) {
-    out.u8(dsig_slab::zk::UNIFORM_OPENING_WIRE_TAG);
-}
-
-fn check_opening_tag(r: &mut WireReader<'_>) -> Result<(), WireError> {
-    if r.u8()? != dsig_slab::zk::UNIFORM_OPENING_WIRE_TAG {
-        return invalid("PCS mode");
-    }
-    Ok(())
-}
 
 fn put_slab_proof(out: &mut WireWriter, proof: &SlabCircuitProof) {
     out.blob(&proof.to_wire_bytes());
@@ -299,7 +289,6 @@ fn put_co_receipt(out: &mut WireWriter, co: &CoReceipt) {
         out.blob(&pin.to_wire_bytes());
     }
     put_profile(out, co.profile);
-    put_opening_tag(out);
 }
 
 fn get_co_receipt(r: &mut WireReader<'_>) -> Result<CoReceipt, WireError> {
@@ -327,7 +316,6 @@ fn get_co_receipt(r: &mut WireReader<'_>) -> Result<CoReceipt, WireError> {
         None
     };
     let profile = get_profile(r)?;
-    check_opening_tag(r)?;
     Ok(CoReceipt {
         owner_a,
         bushel_id,
@@ -507,7 +495,7 @@ fn get_permuted_proof(r: &mut WireReader<'_>) -> Result<PermutedConservationK4Pr
 impl AssembledCoReceipt {
     pub fn to_wire_bytes(&self) -> Vec<u8> {
         let mut out = WireWriter::new();
-        out.raw(b"ACR1");
+        out.raw(b"ACR2");
         put_co_receipt(&mut out, &self.co_receipt);
         put_fill(&mut out, &self.fill);
         out.blob(&self.conservation.to_wire_bytes());
@@ -516,7 +504,7 @@ impl AssembledCoReceipt {
 
     pub fn from_wire_bytes(bytes: &[u8]) -> Result<Self, WireError> {
         let mut r = WireReader::new(bytes)?;
-        if r.take(4)? != b"ACR1" {
+        if r.take(4)? != b"ACR2" {
             return invalid("assembled co-receipt magic");
         }
         let co_receipt = get_co_receipt(&mut r)?;
@@ -602,7 +590,7 @@ fn get_dark_settlement(r: &mut WireReader<'_>) -> Result<DarkFbaSettlement, Wire
 impl BatchCoReceipt {
     pub fn to_wire_bytes(&self) -> Vec<u8> {
         let mut out = WireWriter::new();
-        out.raw(b"BCR1");
+        out.raw(b"BCR2");
         out.u32(u32::try_from(self.edges.len()).expect("batch edge count fits u32"));
         for edge in &self.edges {
             put_co_receipt(&mut out, &edge.co_receipt);
@@ -625,7 +613,7 @@ impl BatchCoReceipt {
 
     pub fn from_wire_bytes(bytes: &[u8]) -> Result<Self, WireError> {
         let mut r = WireReader::new(bytes)?;
-        if r.take(4)? != b"BCR1" {
+        if r.take(4)? != b"BCR2" {
             return invalid("batch co-receipt magic");
         }
         let n_edges = r.count(1, MAX_BATCH_HALF_TURNS / 2)?;
