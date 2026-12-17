@@ -1081,6 +1081,7 @@ dependencies = [
 name = "panzk-passkey"
 version = "0.1.0"
 dependencies = [
+ "dregg-authmesh",
  "dregg-tab",
  "dsig-binfield",
  "dsig-circle-p256",
