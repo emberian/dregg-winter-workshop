@@ -24,11 +24,12 @@ model in `Dsig.Spine.Batch` is stated over.
 * `Classical128`: `classicalRomEnvelope` (`t eps + 4 t^2 / 2^384` at `t = 2^64`) at most `2^-128`;
 * `Qrom128`: `qromEnvelope k` (`slack (320 (t + k + 1)(t + k) eps + 6380 t^3 / 2^384)`) at most
   `2^-128`, with `k = Row.challengeRounds`, the same function of the shape as
-  `BinPcsParams::challenge_rounds_of`.
+  `BinPcsParams::challenge_rounds_of`;
+* `Qrom148`: the same envelope at most `2^-148` (`accounting::meets_qrom_bits` at `148`).
 
 `Row.meets` decides the shape limits of `BinPcsParams::new_with_schedule`, that the proximity
 analysis holds at the row's witness, the round-by-round level (`2^-192` classical, `2^-264` QROM,
-`accounting::meets`) and the target; `Row.tight` that one query fewer misses that level or the
+`2^-284` QROM-148; `accounting::meets`, `meets_qrom_bits`) and the target (`2^-soundnessBits`); `Row.tight` that one query fewer misses that level or the
 target (the row's count is the least `least_affine_queries` admits). The generated module
 `Dsig.ConcreteSecurity.BinPcsShipped` holds the rows and proves both for each by kernel reduction;
 `Dsig.ConcreteSecurity.BinPcsShippedTeeth` checks that every row's agreement is inside the Johnson
@@ -36,8 +37,8 @@ radius and outside unique decoding.
 
 `rows_opening_sound` is the verifier statement at each row's shape and grinding: under
 `CWYZ26_AffineBaseFoldSound` at the row's shape, for any committed word whose list members all
-fail some claim, the verifier accepts on at most `2^-184` (classical) or `2^-256` (QROM) of the
-joint grinding words and coins. -/
+fail some claim, the verifier accepts on at most `2^-184` (classical), `2^-256` (QROM) or `2^-276`
+(QROM-148) of the joint grinding words and coins. -/
 
 namespace Dsig.ConcreteSecurity.BinPcsPlan
 
@@ -46,11 +47,21 @@ set_option exponentiation.threshold 8192
 open Dsig.ConcreteSecurity
 open Dsig.Spine (BinPcsShape binPcsRbrErrorPow classicalRomEnvelope qromEnvelope)
 
-/-- The two security targets (`BinTarget::Classical128`, `BinTarget::Qrom128`). -/
+/-- The security targets (`BinTarget::Classical128`, `BinTarget::Qrom128`, `BinTarget::Qrom148`).
+`qrom148` is the QROM target with `20` bits of headroom for a recursive `DagPcd` causal cone of at
+most `2^20` nodes; `BinPcsParams::for_target` gives it the `qrom128` row's shape and witness with
+the query count sized here. -/
 inductive Target
   | classical128
   | qrom128
+  | qrom148
   deriving DecidableEq, Repr
+
+/-- The target's code in descriptor lines and the measurement table: `c`, `q`, `q148`. -/
+def Target.code : Target → String
+  | .classical128 => "c"
+  | .qrom128 => "q"
+  | .qrom148 => "q148"
 
 /-- One plan row (`BinPlan`). -/
 structure Row where
@@ -84,7 +95,7 @@ def challengeRounds (r : Row) : Nat :=
 def credit (r : Row) : Nat :=
   match r.target with
   | .classical128 => r.powBits
-  | .qrom128 => r.powBits / 2
+  | .qrom128 | .qrom148 => r.powBits / 2
 
 /-- The most claims one opening accepts (`bind_pcs_statement`, `MAX_CLAIMS`). -/
 def maxClaims : Nat := 1024
@@ -92,23 +103,33 @@ def maxClaims : Nat := 1024
 /-- The round-by-round error of the row under the accounting, at the row's list bound. -/
 def rbr (r : Row) : Frac := binPcsRbrErrorPow r.shape r.credit r.shape.listBound maxClaims
 
-/-- The round-by-round level the targets are held to: `2^-192` classical, `2^-264` QROM. -/
+/-- The round-by-round level the targets are held to: `2^-192` classical, `2^-264` QROM, `2^-284`
+QROM-148 (`2^-(148 + 136)`). -/
 def rbrBits (r : Row) : Nat :=
   match r.target with
   | .classical128 => 192
   | .qrom128 => 264
+  | .qrom148 => 284
 
-/-- The verifier's accepting fraction on a false claim, `2^-(rbrBits - 8)`: `2^-184` and `2^-256`. -/
+/-- The verifier's accepting fraction on a false claim, `2^-(rbrBits - 8)`: `2^-184`, `2^-256` and
+`2^-276`. -/
 def openingBits (r : Row) : Nat :=
   match r.target with
   | .classical128 => 184
   | .qrom128 => 256
+  | .qrom148 => 276
+
+/-- The soundness the target asks at `2^64` adversary queries: `2^-128`, or `2^-148` for QROM-148. -/
+def soundnessBits (r : Row) : Nat :=
+  match r.target with
+  | .classical128 | .qrom128 => 128
+  | .qrom148 => 148
 
 /-- The soundness error at `2^64` adversary queries for the row's target. -/
 def soundness (r : Row) : Frac :=
   match r.target with
   | .classical128 => classicalRomEnvelope r.rbr
-  | .qrom128 => qromEnvelope r.challengeRounds r.rbr
+  | .qrom128 | .qrom148 => qromEnvelope r.challengeRounds r.rbr
 
 /-- The shape limits of `BinPcsParams::new_with_schedule`, and at least one query. -/
 def shapeOk (r : Row) : Bool :=
@@ -122,7 +143,7 @@ def shapeOk (r : Row) : Bool :=
 
 /-- The accounting's level and target at the row's query count (`accounting::meets`). -/
 def levelOk (r : Row) : Bool :=
-  decide (r.rbr ≤ Frac.twoNeg r.rbrBits) && decide (r.soundness ≤ Frac.twoNeg 128)
+  decide (r.rbr ≤ Frac.twoNeg r.rbrBits) && decide (r.soundness ≤ Frac.twoNeg r.soundnessBits)
 
 /-- The row is a valid shape, every fold's `[CWYZ26]` Theorem 4.10 hypotheses hold at its witness
 and the list is bounded (`proximity`), its round-by-round error is at most `2^-rbrBits`, and it
@@ -136,20 +157,39 @@ def tight (r : Row) : Bool := !{ r with queries := r.queries - 1 }.levelOk
 
 /-- The descriptor line the gate test `crates/dsig-binfield/tests/lean_binpcs_plan.rs` recomputes. -/
 def line (r : Row) : String :=
-  let t := match r.target with
-    | .classical128 => "c"
-    | .qrom128 => "q"
-  s!"binpcs n={r.bitVars} target={t} rate={r.logInvRate} folds={",".intercalate (r.folds.map toString)} final={r.finalVars} pow={r.powBits} theta={r.agreement} m={r.mcaM} D={r.mcaD} q={r.queries} k={r.challengeRounds}"
+  s!"binpcs n={r.bitVars} target={r.target.code} rate={r.logInvRate} folds={",".intercalate (r.folds.map toString)} final={r.finalVars} pow={r.powBits} theta={r.agreement} m={r.mcaM} D={r.mcaD} q={r.queries} k={r.challengeRounds}"
 
 theorem rbr_le_of_meets {r : Row} (h : r.meets = true) : r.rbr ≤ Frac.twoNeg r.rbrBits := by
   unfold meets levelOk at h
   simp only [Bool.and_eq_true, decide_eq_true_eq] at h
   exact h.2.1
 
-theorem soundness_le_of_meets {r : Row} (h : r.meets = true) : r.soundness ≤ Frac.twoNeg 128 := by
+theorem rbr_le_of_levelOk {r : Row} (h : r.levelOk = true) : r.rbr ≤ Frac.twoNeg r.rbrBits := by
+  unfold levelOk at h
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+  exact h.1
+
+/-- At its level a row's soundness error is at most `2^-128`, whatever its target
+(`soundnessBits ≥ 128`). -/
+theorem soundness_le_of_levelOk {r : Row} (h : r.levelOk = true) : r.soundness ≤ Frac.twoNeg 128 := by
+  unfold levelOk at h
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+  refine Frac.le_trans h.2 ?_
+  have h128 : 128 ≤ r.soundnessBits := by unfold soundnessBits; cases r.target <;> decide
+  rw [Frac.le_def]
+  simp only [Frac.twoNeg, Nat.one_mul]
+  exact Nat.pow_le_pow_right (by decide) h128
+
+theorem soundness_le_soundnessBits_of_meets {r : Row} (h : r.meets = true) :
+    r.soundness ≤ Frac.twoNeg r.soundnessBits := by
   unfold meets levelOk at h
   simp only [Bool.and_eq_true, decide_eq_true_eq] at h
   exact h.2.2
+
+theorem soundness_le_of_meets {r : Row} (h : r.meets = true) : r.soundness ≤ Frac.twoNeg 128 := by
+  unfold meets at h
+  simp only [Bool.and_eq_true] at h
+  exact soundness_le_of_levelOk h.2
 
 /-- A valid shape has at most `256` rounds (`wordVars ≤ 59`). -/
 theorem rounds_le_256_of_meets {r : Row} (h : r.meets = true) : 3 + r.shape.wordVars ≤ 256 := by
@@ -213,6 +253,7 @@ def Row.OpeningSound (r : Row) : Prop :=
 theorem Row.credit_le (r : Row) : r.credit ≤ r.powBits := by
   unfold Row.credit; cases r.target
   · exact Nat.le_refl _
+  · exact Nat.div_le_self _ _
   · exact Nat.div_le_self _ _
 
 /-- The conditional verifier argument uses the error and round bounds.

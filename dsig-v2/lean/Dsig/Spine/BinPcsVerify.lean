@@ -242,6 +242,7 @@ def decodeProof (bytes : Bytes) : Option Proof :=
 def tag : Target → Nat
   | .classical128 => 0
   | .qrom128 => 1
+  | .qrom148 => 3
 
 def wordVars (r : Row) : Nat := r.shape.wordVars
 def totalFolds (r : Row) : Nat := r.shape.totalFolds

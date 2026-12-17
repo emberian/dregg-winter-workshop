@@ -142,10 +142,7 @@ def encName : Encoding → String
 
 def gateLine (r : Row) (e : Encoding) (claims : Nat) : String :=
   let (k, fib, sib) := Opening.linearBytes ⟨r, e, .full⟩ claims
-  let t := match r.target with
-    | .classical128 => "c"
-    | .qrom128 => "q"
-  s!"bytes n={r.bitVars} target={t} rate={r.logInvRate} folds={",".intercalate (r.folds.map toString)} final={r.finalVars} pow={r.powBits} q={r.queries} enc={encName e} claims={claims} const={k} fibers={",".intercalate (fib.map toString)} siblings={",".intercalate (sib.map toString)}"
+  s!"bytes n={r.bitVars} target={r.target.code} rate={r.logInvRate} folds={",".intercalate (r.folds.map toString)} final={r.finalVars} pow={r.powBits} q={r.queries} enc={encName e} claims={claims} const={k} fibers={",".intercalate (fib.map toString)} siblings={",".intercalate (sib.map toString)}"
 
 /--
 info: bytes n=13 target=c rate=1 folds=1 final=6 pow=0 q=463 enc=merged claims=1 const=5888 fibers=16 siblings=48
