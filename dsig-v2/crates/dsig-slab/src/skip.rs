@@ -526,8 +526,8 @@ mod x86 {
 /// One region of a skip zerocheck, for the prover: `2^v` rows `a`, `b` of [`WORDS`] words each;
 /// its `C` side is `a & b`.
 pub struct SkipRegion {
-    pub a: Vec<u64>,
-    pub b: Vec<u64>,
+    pub a: dsig_field::arena::Buf<u64>,
+    pub b: dsig_field::arena::Buf<u64>,
 }
 
 /// The messages of a skip zerocheck, as sent.

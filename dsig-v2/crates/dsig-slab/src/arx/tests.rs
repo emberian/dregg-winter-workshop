@@ -578,7 +578,8 @@ fn the_lane_kernel_computes_the_operand_words() {
             let co = ArxCo::new(p, &[(SegId(0), sb.map(|_| SegId(1)))], n).unwrap();
             let seg_a = arbitrary_words(((n << sa) / 64).max(1), &mut rng);
             let seg_b = sb.map_or_else(Vec::new, |sb| arbitrary_words(((n << sb) / 64).max(1), &mut rng));
-            assert_eq!(co.operand_tables(n, &seg_a, &seg_b), operand_tables_by_slot(&co, n, &seg_a, &seg_b), "w {} n {n}", p.width);
+            let [a, b] = co.operand_tables(n, &seg_a, &seg_b);
+            assert_eq!([a.to_vec(), b.to_vec()], operand_tables_by_slot(&co, n, &seg_a, &seg_b), "w {} n {n}", p.width);
         }
     }
 }
