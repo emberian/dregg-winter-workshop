@@ -6,6 +6,10 @@ publish = false
 
 [lib]
 crate-type = ["cdylib"]
+# The explorer has no tests of its own. The SDK sources it includes by path
+# carry the SDK's unit tests, which need the SDK's dev-dependencies and run
+# in dreggference-sdk.
+test = false
 
 [dependencies]
 bs58 = "0.5"
