@@ -176,7 +176,8 @@ def VerifierSound : Prop :=
     ∃ d, Authenticated pins signer context receipt d ∧ Authorized action id d
 
 /-- A result cell receives the digest of the very receipt that entails
-the policy automaton, JSON run, segment openings and outbound template. -/
+the policy automaton, JSON run, segment openings and outbound template,
+assuming `VerifierSound`. No Lean instance of that hypothesis exists. -/
 theorem authorized_write (sound : VerifierSound c Authenticated)
     (ok : accept c caps spent f r act now = some o) :
     (∃ d, Authenticated f.spec.pins f.spec.signer (c.formDigest f) r d ∧
@@ -254,7 +255,8 @@ theorem confined (ok : accept c caps spent f r (some a) now = some o) :
 
 /-- A charge accepted at this hop is exactly the DSIG policy amount,
 also bounded by the live capability's remaining slice (see confined).
-The decoded recipient and charge identifier are the ones preauthorized. -/
+The decoded recipient and charge identifier are the ones preauthorized.
+Conditional on `VerifierSound`, which nothing in Lean instantiates. -/
 theorem paid_amount (sound : VerifierSound c Authenticated)
     (ok : accept c caps spent f r (some a) now = some o) :
     ∃ d, Authenticated f.spec.pins f.spec.signer (c.formDigest f) r d ∧
