@@ -19,10 +19,10 @@ and 23, the two blocks of the dummy note, which sit in the spare lanes 25 to
   coordinates: 6 bit, 10 row, 4 top) at inputs 2 to 21, `v` (20: 6 bit, 14
   word) at 22 to 41, `gamma` at 42 and the 20 statement projections, each on
   the bit weights of `u[0:6]`, at 43 to 62, as `progLayout _ _ 984 1144`
-  places them. A side constant that is the marker of projection `s`
-  (`P3ExitGraph.emitted`) is read from input `43 + s` (`projForm`); every
-  other constant is a literal (`P3ExitGraph.fits` keeps literals off the
-  markers).
+  places them. The rows are those of the zero statement; the c constant
+  that `P3ExitGraph.projSlots` names projection `s` for is read from input
+  `43 + s` (`projForm`), and every other constant is a literal
+  (`P3ExitGraph.ordinary_proj`).
 * The kernel's 121 registers (`P3ExitRegular.extra`) hold zero, one, `u`,
   `v`, `gamma`, the lane weights 25 to 29 of `u[6:11]` and of `v[6:11]`, the
   64 rotation correlations `rot s = Σ_i U[i + s mod 64] V[i]` of the bit
@@ -49,13 +49,9 @@ def vIn : List Nat := (List.range 20).map (· + 22)
 def gammaIn := 42
 def projAt := 43
 
-/-- The ordinary rows as `ExitP.json` carries them: projection `s` is the
-constant `marker + s`. -/
-def rows : List SlabAndRow := ordinary emitted
-
-/-- The projection a side constant stands for. -/
-def slot (c : BitVec 64) : Option Nat :=
-  if marker ≤ c.toNat ∧ c.toNat < marker + 20 then some (c.toNat - marker) else none
+/-- The ordinary rows of the zero statement: the projections' c constants
+are zero. -/
+def rows : List SlabAndRow := ordinary fun _ => 0#64
 
 def termEntries : List (Nat × SlabShiftOp × Nat × Nat) :=
   rows.zipIdx.flatMap fun (row, i) =>
@@ -65,12 +61,11 @@ def termEntries : List (Nat × SlabShiftOp × Nat × Nat) :=
 def litEntries : List (Nat × BitVec 64 × Nat) :=
   rows.zipIdx.flatMap fun (row, i) =>
     (sides row).zipIdx.filterMap fun (l, side) =>
-      if l.constWord = 0#64 ∨ (slot l.constWord).isSome then none else some (side, l.constWord, i)
+      if l.constWord = 0#64 then none else some (side, l.constWord, i)
 
-/-- The projection constants: side, projection and row. -/
+/-- The projection constants: side (always c), projection and row. -/
 def projEntries : List (Nat × Nat × Nat) :=
-  rows.zipIdx.flatMap fun (row, i) =>
-    (sides row).zipIdx.filterMap fun (l, side) => (slot l.constWord).map fun s => (side, s, i)
+  projSlots.zipIdx.filterMap fun (s, i) => s.map fun s => (2, s, i)
 
 def projKeys : List (Nat × Nat) := (projEntries.map fun e => (e.1, e.2.1)).eraseDups
 
