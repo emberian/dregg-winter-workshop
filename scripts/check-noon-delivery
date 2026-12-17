@@ -2,6 +2,11 @@
 # Local Anvil and isolated browser contexts only. No deployed funds.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+export NOON_TOGETHER=0
+if [[ ${1:-} == --together ]]; then
+  export NOON_TOGETHER=1
+  shift
+fi
 wasm=${1:-dreggference/web/public/dreggfi_vault_mt.wasm}
 export SOLC=${SOLC:-solc}
 if ! command -v "$SOLC" >/dev/null; then
@@ -21,3 +26,6 @@ trap 'rm -rf "$work"' EXIT
 P3_NOON=1 python3 -B dreggference/scripts/p3_native.py --wasm "$wasm" \
   --rate 8 --folded --delivery --salted | tee "$work/results"
 grep -q '^{"noon":true,' "$work/results"
+if [[ $NOON_TOGETHER == 1 ]]; then
+  grep -q '^{"noon":true,"comparison":' "$work/results"
+fi

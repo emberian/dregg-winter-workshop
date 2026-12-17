@@ -8,6 +8,8 @@ Working forelog, 16 December 2026. [Paper v0.2](https://doi.org/10.5281/zenodo.2
 
 [Noon delivery now runs on local Anvil](noon-delivery.md). The worker made an onward payment. The same five proofs worked across seven histories. Simply assigning an earlier claim shifted collection work to the first redeemer. The buyer can require the issuer to keep direct backing instead. The open question is whether private coordination across independent issuers can improve on a bilateral assignment at the same holder budgets and disclosure rights.
 
+[When does a payment need a meeting?](noon-together.md) Live and advance consent each removed one spend while exposing the downstream invoice to Alice. Can the worker direct that unit privately while keeping the one-spend benefit? Charge for communication, failures and the information the payer obtains even if nothing settles.
+
 Start with a single asset X, a common public maturity T, one ledger and identical recourse. Test treating a funded unit due at T as a separate asset series. The issuing vault locks X. The series itself circulates through ordinary shielded transfers. At or after T, extinguish the claim and release X exactly once. A holder must be able to split and transfer a claim before T. Locking an ordinary X note until T without providing that transfer operation fails the point of the experiment.
 
 The hypothesis is that maturity and cover can be enforced at issuance and redemption while the existing transfer relation only needs to preserve the asset identity and amount. A new series would need an actual enforceable mint and redemption rule. Merely writing a series identifier into a commitment creates no such authority. Measure series identity, reserve changes, public exits and cohort size separately.
