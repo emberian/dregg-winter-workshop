@@ -1335,7 +1335,71 @@ theorem opening_climbs (steps : List Step) (calls : List (Nat × Bool)) (op : Op
   have hs64 : s < 2 ^ 64 := by simp only at hsize; omega
   exact climb_chain _ heap _ s _ hsrc hs64 _ hrec rfl rfl
 
-#assert_std_axioms flatMap_two_odd openingBook_climb opening_climbs
+/-- The siblings the climb reads are the opening's siblings as `arenaProof` reads them
+(`TransparentOpeningSound.stageOpening`): digest `i` at the word `2 (pSib + 3 i)`. -/
+theorem sibsOf_eq (heap : BitVec 64 → BitVec 64 × BitVec 64) (pSib nsib : BitVec 64) :
+    sibsOf heap pSib 0 nsib.toNat = (List.range nsib.toNat).map fun i =>
+      TransparentOpeningSound.digestW (heapStream heap 0#64) (2 * (pSib.toNat + 3 * i)) := by
+  unfold sibsOf
+  simp only [Nat.sub_zero, Nat.zero_add]
+  apply List.map_congr_left
+  intro i _
+  unfold sibAt TransparentOpeningSound.digestW dig6
+  apply TransparentOpeningSound.flatMap_congr
+  intro k _
+  rw [← SemVmTranscript.cellWord_ofNat, BitVec.ofNat_add, BitVec.ofNat_toNat, BitVec.setWidth_eq]
+
+open PanZk.Zkvm.TransparentOpening (openingBook openingPlan bindProg bindPairs stateWord rootWord claimWord) in
+open PanZk.Zkvm.TransparentEmit (Step Opening book bookChecked nRegions) in
+open PanZk.Zkvm.TransparentOpeningQuery (StageCall hv) in
+open Dsig.Spine.BinPcsVerify (increasing rootFromOpening) in
+/-- **Every stage's opening reaches its root, given its queue.** For the book the emitter writes, in
+an accepted run over the real sponge, with `Ks` the counts the leaf chains return (`StageCall`):
+for every stage `s` (height `h`, root at `rootPos`), whenever the `Ks s` items of its queue are
+leaves `(2 ^ h + q, d)` of nonempty, increasing positions `q < 2 ^ h`, `rootFromOpening` of the
+leaves and the stage's siblings as `arenaProof` reads them is the root digest at `rootPos`
+(`opening_climbs`, `climb_root`, `sibsOf_eq`). The queue's contents are what the stage's leaf
+chain checks. Hypotheses as `TransparentOpeningEntry.opening_chain`'s. -/
+theorem opening_roots (steps : List Step) (calls : List (Nat × Bool)) (op : Opening)
+    (r : Dsig.ConcreteSecurity.BinPcsPlan.Row) (desc : List Nat) (rootPos claimOff : Nat)
+    (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
+      (stateWord r) (rootWord r) (claimWord r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
+    (hchk : bookChecked steps calls op = true)
+    (heap : BitVec 64 → BitVec 64 × BitVec 64) (r0 : SRec)
+    (hder : BookSem (book steps calls op) heap (PanZk.Zkvm.TransparentDuplex.realSponge 12 0x1F) r0)
+    (hreg : r0.region = 0#64) (hsel : r0.arg1 = 0#64) (hstatus : r0.status = 0#64) :
+    ∃ Ks : Nat → BitVec 64, Ks 0 = (heap (BitVec.ofNat 64 (openingPlan r).arena.kCell)).1 ∧
+      ∀ s < r.folds.length, StageCall heap
+        (fun k a0 a1 cs => ∃ f ret fuel, BookSem (book steps calls op) heap
+          (PanZk.Zkvm.TransparentDuplex.realSponge 12 0x1F) ⟨k, a0, a1, f, ret, fuel, 0#64, cs⟩)
+        (fun k a0 a1 cs ret => ∃ f fuel, BookSem (book steps calls op) heap
+          (PanZk.Zkvm.TransparentDuplex.realSponge 12 0x1F) ⟨k, a0, a1, f, ret, fuel, 0#64, cs⟩)
+        (openingPlan r).arena (qpStages r (openingPlan r)) (4 + nRegions steps)
+        (heap (BitVec.ofNat 64 (qpHdr (openingPlan r).arena + 4 * r.folds.length))).2 Ks s ∧
+      ∀ leaves : List Item,
+        climbQ heap (hv heap (openingPlan r).arena s 5) 0 (Ks s).toNat =
+          leaves.map (fun (i, d) => (2 ^ ((qpStages r (openingPlan r)).getD s default).h + i, d)) →
+        leaves ≠ [] → increasing (leaves.map (·.1)) = true →
+        (∀ x ∈ leaves, x.1 < 2 ^ ((qpStages r (openingPlan r)).getD s default).h) →
+        rootFromOpening s ((qpStages r (openingPlan r)).getD s default).h leaves
+          ((List.range (hv heap (openingPlan r).arena s 2).toNat).map fun i =>
+            TransparentOpeningSound.digestW (heapStream heap 0#64) (2 * ((hv heap (openingPlan r).arena s 3).toNat + 3 * i))) =
+          some (TransparentOpeningSound.digestW (heapStream heap 0#64) ((qpStages r (openingPlan r)).getD s default).rootPos) := by
+  obtain ⟨-, -, -, hh, -⟩ := TransparentOpeningQuery.queryChecked_facts _ _
+    (TransparentOpeningQuery.opening_queryChecked steps calls op r desc rootPos claimOff hop hchk)
+  obtain ⟨Ks, hK0, hst⟩ := opening_climbs steps calls op r desc rootPos claimOff hop hchk heap r0 hder hreg hsel hstatus
+  refine ⟨Ks, hK0, fun s hs => ⟨(hst s hs).1, fun leaves hq hne hinc hlt => ?_⟩⟩
+  have hmem : (qpStages r (openingPlan r)).getD s default ∈ qpStages r (openingPlan r) := by
+    rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by
+      rw [TransparentOpeningEntry.qpStages_length]; exact hs)]
+    exact List.getElem_mem _
+  obtain ⟨h1, h56⟩ := hh _ hmem
+  have hG := (hst s hs).2
+  rw [(by simp : Ks s = BitVec.ofNat 64 (Ks s).toNat)] at hG
+  rw [← sibsOf_eq]
+  exact climb_root heap s _ _ (Ks s).toNat _ _ _ leaves hG (by omega) h56 hq hne hinc hlt
+
+#assert_std_axioms flatMap_two_odd openingBook_climb opening_climbs sibsOf_eq opening_roots
 
 #assert_std_axioms increasing_lt increasing_length climbQ_length phi_leaves climb_root climb_chain climb_close toNat_add_small climbQ_split qstep_merge qstep_single getLsbD0 climb_step climbQ_cons climbQ_snoc sibsOf_cons sibsOf_nil phi_cons phi_append log2_half shl2_ofNat
   idx3_ofNat ofNat4_succ
