@@ -5,7 +5,7 @@ import RvLift
 
 It prints the SHA-256 of the ELF bytes, the number of instructions executed, how the
 machine stopped and the public output. The run is `RvLift.Run.runI` from
-`RvLift.Elf.initI`; by `RvLift.Run.runI_eq` and `RvLift.Elf.abs_initI` the count, status
+`RvLift.Elf.initI` (with a decode cache of the executable segments); by `RvLift.Run.runI_eq` and `RvLift.Elf.abs_initI` the count, status
 and output printed are those of `RvLift.Isa.run fuel (elf.initState input)`.
 -/
 
@@ -53,8 +53,9 @@ def main (args : List String) : IO UInt32 := do
     | some f => pure (← IO.FS.readBinFile f).toList
     | none => pure []
   let s0 := elf.initI input
+  let cache := elf.codeCache s0.mem
   let t0 ← IO.monoNanosNow
-  let (n, s) := runI o.fuel s0
+  let (n, s) := runI cache o.fuel s0
   let t1 ← IO.monoNanosNow
   let out := String.fromUTF8? (ByteArray.mk s.output) |>.getD "<not UTF-8>"
   IO.println s!"instructions {n}"

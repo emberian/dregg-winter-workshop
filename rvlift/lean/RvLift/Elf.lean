@@ -117,9 +117,21 @@ def initI (e : Elf) (input : List UInt8) : IState where
   output := #[]
   status := .running
 
+/-- The decode cache over the executable segments of the loaded image. -/
+def codeCache (e : Elf) (m : PMem) : DCache :=
+  let xs := e.segments.filter fun seg => seg.flags &&& PF_X != 0
+  match xs with
+  | [] => DCache.empty
+  | seg :: rest =>
+    let lo := rest.foldl (fun a s => min a s.vaddr) seg.vaddr
+    let hi := rest.foldl (fun a s => max a (s.vaddr + s.memsz)) (seg.vaddr + seg.memsz)
+    DCache.build m lo ((hi - lo).toNat / 4)
+
 theorem abs_empty : PMem.empty.abs = fun _ => 0 := by
   funext a
-  simp [PMem.abs, PMem.get, PMem.empty]
+  simp only [PMem.abs, PMem.get, PMem.pageAt, PMem.empty, Std.HashMap.getD_empty]
+  rw [getElem!_pos _ _ (by simp only [zeroPage, ByteArray.size, Array.size_replicate]; exact PMem.offOf_lt _)]
+  simp [zeroPage, ByteArray.getElem_eq_getElem_data]
 
 theorem abs_initPMem (e : Elf) : e.initPMem.abs = e.initMem := by
   simp only [initPMem, initMem]
