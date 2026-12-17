@@ -1,4 +1,5 @@
 import PanZk.Zkvm.TransparentOpeningSponge
+import PanZk.Zkvm.TransparentOpeningFold
 
 /-! # Stage `0`'s leaf lanes from their runs
 
@@ -24,7 +25,10 @@ open PanZk.Zkvm.TransparentOpeningClimb (dig6 dig6_congr Ids tri_thenK tri_const
   tri_ltuI tri_shiftI tri_muxI tri_addKI tri_idx3I tri_readCellsI tri_neqI tri_orAllI tri_trapI tri_callNextI
   getD_mem_of zip_getD_mem take_getD)
 open PanZk.Zkvm.TransparentOpeningSponge (stAfter tri_spongeStateI ids_app ids_cons ids_nil ids_mono)
-open Dsig.Spine.BinPcsVerify (Subspaces)
+open Dsig.Spine.BinPcsVerify (Subspaces foldFiber)
+open PanZk.Zkvm.TransparentOpeningSound (advVal)
+open PanZk.Zkvm.TransparentOpeningFold (chalArr tri_fold0K)
+open Dsig.Crypto.RingSwitchSubfield (ofLimb0)
 
 set_option autoImplicit false
 
@@ -50,19 +54,6 @@ theorem tri_growsI {α : Type} (I : List Nat) (m : SP α) (hm : SpGrows.Grows m)
     Tri E (fun n _ => Ids I n) m (fun _ n _ => Ids I n ∧ True) :=
   tri_conseq E (tri_grows E hm _ (fun _ _ _ _ h _ hI x hx => by have := hI x hx; omega :
     Mono fun n (_ : Nat) => Ids I n)) (fun _ _ h => h) fun _ _ _ h => ⟨h, trivial⟩
-
-theorem streamExt_grows (en w0 : Nat) : SpGrows.Grows (streamExt en w0) := by
-  unfold streamExt
-  exact SpGrows.grows_bind (SpGrows.arenaWordsAt_grows ..) fun _ => SpGrows.grows_extFromWords _
-
-theorem stageChals_grows (en : Nat) (st : QpStage) : SpGrows.Grows (stageChals en st) := by
-  unfold stageChals
-  exact SpGrows.grows_mapM _ (fun _ => SpGrows.grows_bind (streamExt_grows ..) fun _ =>
-    SpGrows.grows_bind (streamExt_grows ..) fun _ => SpGrows.grows_pure _) _
-
-theorem foldSP_grows (tws : Subspaces) (step k h q : Nat) (ab : List (Nat × Nat)) (syms : List Nat) :
-    SpGrows.Grows (foldSP tws step k h q ab syms) := by
-  unfold foldSP; grows
 
 theorem tri_extToWordsI (I : List Nat) (y : Nat) :
     Tri E (fun n _ => Ids I n) (SP.extToWords y) (fun ws n _ => Ids (ws ++ I) n ∧ ws.length = 5) :=
@@ -151,15 +142,21 @@ def fibWords (H : BitVec 64 → BitVec 64 × BitVec 64) (fc : BitVec 64) (k : Na
 symbols', queue and fold-table pointers `E.w 2 .. E.w 4`: with `q` the first word of the cell
 `sCell + j` and the fiber the `2 * 2^(k-1)` words of the cells from `pSym + j 2^(k-1)`, queue item
 `j` (the cells from `pQ + 4 j`) is `q + 2^h` and the first six lanes of the sponge over the fiber's
-words and `q` under `0x1A`, and lane `j + 1` is called when `j + 1 < K`. -/
-def Leaf0Lane (E : Env) (ar : TxArena) (st : QpStage) (o : Nat) : Prop :=
+words and `q` under `0x1A`; when `q < 2^h`, the fold-table cell `pF + 3 idx` (`idx` the query on the
+last stage, else `j`) holds the fiber's fold on the challenges the arena holds; and lane `j + 1` is
+called when `j + 1 < K`. -/
+def Leaf0Lane (E : Env) (ar : TxArena) (tws : Subspaces) (st : QpStage) (last : Bool) (o : Nat) : Prop :=
   let H := E.heap
   let q := (H (E.w 0 + BitVec.ofNat 64 ar.sCell)).1
   let fc := E.w 2 + (PanZk.Zkvm.WordCompile.ShiftOp.sll (st.k - 1).toUInt8).eval (E.w 0)
   let qa := E.w 3 + E.w 0 <<< 2
   let U := fibWords H fc st.k ++ [q]
+  let idx := if last then q else E.w 0
   cellWord H qa 0 = q + BitVec.ofNat 64 (2 ^ st.h) ∧
   dig6 (fun i => cellWord H qa (1 + i)) = dig6 (stAfter U 0x1A (U.length / 17 + 1) (U.length / 17 + 1)) ∧
+  (q.toNat < 2 ^ st.h → advVal H (E.w 4 + ((idx <<< 1) + idx)) =
+    foldFiber tws (chalArr (heapStream H 0#64) st) q.toNat st.k st.step
+      ((fibWords H fc st.k).map fun w => ofLimb0 (Dsig.BinField.GF2_64.ofNat w.toNat))) ∧
   ((E.w 0 + 1#64).toNat < (E.w 1).toNat →
     Called E (BitVec.ofNat 64 (o + 3)) (E.w 0 + 1#64) (E.w 1) [E.w 2, E.w 3, E.w 4])
 
@@ -168,8 +165,10 @@ theorem leafAddrWord_zero (q : Nat) : leafAddrWord 0 q = pure q := rfl
 /-- **A leaf lane of stage `0`** (`leaf0Prog`), over the real sponge, from its arguments and carried
 words (value ids `0 .. 4`): `Leaf0Lane`. -/
 theorem tri_leaf0Prog (E : Env) (hE : E.sponge = PanZk.Zkvm.TransparentDuplex.realSponge 12 0x1F)
-    (ar : TxArena) (tws : Subspaces) (st : QpStage) (last : Bool) (o : Nat) :
-    Tri E (fun n _ => Ids (List.range 5) n) (leaf0Prog ar tws st last {} o) (fun _ _ _ => Leaf0Lane E ar st o) := by
+    (ar : TxArena) (tws : Subspaces) (st : QpStage) (last : Bool) (o : Nat) (hab : st.ab.length = st.k)
+    (hh : st.h < 64) (hk : 1 ≤ st.k) :
+    Tri E (fun n _ => Ids (List.range 5) n) (leaf0Prog ar tws st last {} o)
+      (fun _ _ _ => Leaf0Lane E ar tws st last o) := by
   unfold leaf0Prog
   simp only [leafAddrWord_zero, ite_true, List.singleton_append]
   refine tri_thenK E (tri_constI E _ 1#64) fun one => ?_
@@ -202,11 +201,14 @@ theorem tri_leaf0Prog (E : Env) (hE : E.sponge = PanZk.Zkvm.TransparentDuplex.re
     · rcases List.mem_cons.mp hx with rfl | hx
       · simp
       · simp [hx]) fun bad => ?_
-  refine tri_thenK E (tri_growsI E _ _ (stageChals_grows ..)) fun chs => ?_
-  refine tri_thenK E (tri_growsI E _ _ (SpGrows.grows_mapM _ (fun _ => SpGrows.grows_extFromWords _) _))
-    fun syms => ?_
-  refine tri_thenK E (tri_growsI E _ _ (foldSP_grows ..)) fun f => ?_
-  refine tri_thenK E (tri_foldBadI E _ (2 + 2) _ f (by simp) (by split <;> simp)) fun badF => ?_
+  refine tri_fold0K E tws st _ one z q (2 + 2) (if last then q else 0) fib ?m1 ?m2 ?m3 ?m4 ?m5 ?m6 hab hh _ _
+    fun badF => ?_
+  case m1 => simp
+  case m2 => simp
+  case m3 => simp
+  case m4 => simp
+  case m5 => split <;> simp
+  case m6 => exact fun x hx => by simp [hx]
   refine tri_thenK E (tri_orAllI E _ [bad, badF] (by simp)) fun bads => ?_
   refine tri_thenK E (tri_trapI E _ bads (by simp)) fun _ => ?_
   refine tri_thenK E (tri_addKI E _ 0 1#64 (by simp)) fun j1 => ?_
@@ -215,7 +217,7 @@ theorem tri_leaf0Prog (E : Env) (hE : E.sponge = PanZk.Zkvm.TransparentDuplex.re
     (by simp) (by simp)) fun r => ?_
   refine tri_conseq E (tri_grows E (SpGrows.grows_mux ..) (fun _ _ => True) fun _ _ _ _ _ _ _ => trivial)
     (fun _ _ _ => trivial) fun _ _ _ _ => ?_
-  rintro h_call h_more h_j1 h_trap h_bads - - - - h_bad ⟨h_iteml, h_item⟩ h_qc h_qo h_n ⟨h_dl, h_d⟩ ⟨h_fibl, h_fib⟩
+  rintro h_call h_more h_j1 h_trap h_bads h_fold h_bad ⟨h_iteml, h_item⟩ h_qc h_qo h_n ⟨h_dl, h_d⟩ ⟨h_fibl, h_fib⟩
     h_fc h_off h_q h_sa h_z h_self h_one
   unfold Leaf0Lane
   dsimp only
@@ -238,7 +240,7 @@ theorem tri_leaf0Prog (E : Env) (hE : E.sponge = PanZk.Zkvm.TransparentDuplex.re
     rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem h1, Option.getD_some] at this
     simp [fibWords, this]
   have hUl : (fib ++ [q]).length = ((fib ++ [q]).map E.w).length := by simp
-  refine ⟨?_, ?_, fun hlt => ?_⟩
+  refine ⟨?_, ?_, fun hql => ?_, fun hlt => ?_⟩
   · have := hz _ (zip_getD_mem (item.take 7) (n :: d) 0 (by simp; omega) (by simp))
     rw [take_getD item 7 0 0 (by omega) (by omega), List.getD_cons_zero, h_item hb1 0 (by omega), hqcv, h_n,
       hqv] at this
@@ -250,28 +252,43 @@ theorem tri_leaf0Prog (E : Env) (hE : E.sponge = PanZk.Zkvm.TransparentDuplex.re
       h_d i hi, hUl, hU] at this
     rw [Nat.add_comm 1 i]
     exact this
+  · have hfl : fib.length = 2 ^ st.k := by
+      rw [h_fibl, ← Nat.pow_succ']; congr 1; omega
+    have hF := h_fold h_one h_z (by rw [hqv]; exact hql) hfl (h_bads h_trap badF (by simp))
+    have hfw : fib.map E.w = fibWords E.heap (E.w 2 + (PanZk.Zkvm.WordCompile.ShiftOp.sll
+        (st.k - 1).toUInt8).eval (E.w 0)) st.k := by
+      have := congrArg (List.take fib.length) hU
+      rwa [List.map_append, List.take_left' (by simp), List.take_left' (by simp [fibWords, h_fibl])] at this
+    rw [← hfw, List.map_map, ← hqv]
+    have hidx : E.w (if last then q else 0) = if last then E.w q else E.w 0 := by split <;> rfl
+    rw [← hidx]
+    exact hF
   · have hm : (E.w more).getLsbD 0 = true := by
       rw [h_more, h_j1, PanZk.Zkvm.TransparentReplay.maskOf_bit]; simpa using hlt
     have := h_call hm
     rw [h_self, h_j1] at this
     simpa using this
 
-#assert_std_axioms tri_consReadI tri_growsI streamExt_grows stageChals_grows foldSP_grows tri_extToWordsI tri_foldBadI
+#assert_std_axioms tri_consReadI tri_growsI tri_extToWordsI tri_foldBadI
   tri_spongeWords48I leaf0Src_eq leafAddrWord_zero tri_leaf0Prog
 
 /-! ## Along the chain -/
 
-/-- Queue item `j` of stage `0` as lane `j` checks it, with the carried sent-symbol and queue
-pointers `cs[0]`, `cs[1]`. -/
-def ItemOk (H : BitVec 64 → BitVec 64 × BitVec 64) (ar : TxArena) (st : QpStage) (cs : List (BitVec 64)) (j : Nat) :
-    Prop :=
+/-- Queue item `j` of stage `0` as lane `j` checks it, with the carried sent-symbol, queue and
+fold-table pointers `cs[0]`, `cs[1]`, `cs[2]`, and the fold-table cell the lane checks. -/
+def ItemOk (H : BitVec 64 → BitVec 64 × BitVec 64) (ar : TxArena) (tws : Subspaces) (st : QpStage) (last : Bool)
+    (cs : List (BitVec 64)) (j : Nat) : Prop :=
   let jb := BitVec.ofNat 64 j
   let q := (H (jb + BitVec.ofNat 64 ar.sCell)).1
   let fc := cs.getD 0 0#64 + (PanZk.Zkvm.WordCompile.ShiftOp.sll (st.k - 1).toUInt8).eval jb
   let qa := cs.getD 1 0#64 + jb <<< 2
   let U := fibWords H fc st.k ++ [q]
+  let idx := if last then q else jb
   cellWord H qa 0 = q + BitVec.ofNat 64 (2 ^ st.h) ∧
-  dig6 (fun i => cellWord H qa (1 + i)) = dig6 (stAfter U 0x1A (U.length / 17 + 1) (U.length / 17 + 1))
+  dig6 (fun i => cellWord H qa (1 + i)) = dig6 (stAfter U 0x1A (U.length / 17 + 1) (U.length / 17 + 1)) ∧
+  (q.toNat < 2 ^ st.h → advVal H (cs.getD 2 0#64 + ((idx <<< 1) + idx)) =
+    foldFiber tws (chalArr (heapStream H 0#64) st) q.toNat st.k st.step
+      ((fibWords H fc st.k).map fun w => ofLimb0 (Dsig.BinField.GF2_64.ofNat w.toNat)))
 
 attribute [local irreducible] SP.regionC in
 /-- **Stage `0`'s leaf chain.** In a book whose sources with the id `o + 3` are stage `0`'s leaf
@@ -279,17 +296,18 @@ region, every status-`0` record of it on lane `a0` and count `K` makes queue ite
 says for lane `a0` and every `j` with `a0 ≤ j < K`: each lane's run gives `Leaf0Lane`
 (`tri_leaf0Prog`), and the lane it calls the rest (`SpTri.region_ind`). -/
 theorem leaf0_chain (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) (ar : TxArena) (tws : Subspaces)
-    (st : QpStage) (last : Bool) (o : Nat)
+    (st : QpStage) (last : Bool) (o : Nat) (hab : st.ab.length = st.k) (hh : st.h < 64) (hk : 1 ≤ st.k)
     (hsrc : ∀ src ∈ b.srcs, BitVec.ofNat 64 src.regionId = BitVec.ofNat 64 (o + 3) → src = leaf0Src ar tws st last {} o) :
     ∀ r : SRec, BookSem b heap (PanZk.Zkvm.TransparentDuplex.realSponge 12 0x1F) r → r.region = BitVec.ofNat 64 (o + 3) →
-      r.status = 0#64 → ∀ j, r.arg0.toNat ≤ j → (j = r.arg0.toNat ∨ j < r.arg1.toNat) → ItemOk heap ar st r.carry j := by
+      r.status = 0#64 → ∀ j, r.arg0.toNat ≤ j → (j = r.arg0.toNat ∨ j < r.arg1.toNat) →
+        ItemOk heap ar tws st last r.carry j := by
   refine region_ind b heap _ (o + 3) "binpcs_leaf0" 1 3 (leaf0Prog ar tws st last {} o)
     (fun src hs hid => (hsrc src hs hid).trans (leaf0Src_eq _ _ _ _ _ _)) _ ?_
   intro r _ _ hcl E hE1 hE2 _ _ hIH htri
   let Hin : Prop := ∀ i < 2 + 3, E.w i = ([r.arg0, r.arg1] ++ r.carry).getD i 0#64
   obtain ⟨_, _, _, ⟨hlane, hin⟩, -⟩ := htri (fun n _ => Ids (List.range 5) n ∧ Hin)
-    (fun _ _ _ => Leaf0Lane E ar st o ∧ Hin)
-    (tri_frame E (tri_leaf0Prog E hE2 ar tws st last o) (fun _ _ => Hin) fun _ _ _ _ _ _ h => h)
+    (fun _ _ _ => Leaf0Lane E ar tws st last o ∧ Hin)
+    (tri_frame E (tri_leaf0Prog E hE2 ar tws st last o hab hh hk) (fun _ _ => Hin) fun _ _ _ _ _ _ h => h)
     fun hin => ⟨fun x hx => List.mem_range.mp hx, hin⟩
   have hw : ∀ i < 3, E.w (2 + i) = r.carry.getD i 0#64 := fun i hi => by
     rw [hin (2 + i) (by omega), getD_append_ge _ _ _ _ (by simp), show 2 + i - [r.arg0, r.arg1].length = i by simp]
@@ -304,13 +322,13 @@ theorem leaf0_chain (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) 
     rw [← this]
     obtain rfl | rfl | rfl : i = 0 ∨ i = 1 ∨ i = 2 := by omega
     all_goals rfl
-  obtain ⟨hq0, hd, hcall⟩ := hlane
+  obtain ⟨hq0, hd, hfold, hcall⟩ := hlane
   intro j hj hj'
   by_cases hje : j = r.arg0.toNat
   · subst hje
     unfold ItemOk
-    rw [BitVec.ofNat_toNat, BitVec.setWidth_eq, ← h0, ← hw 0 (by omega), ← hw 1 (by omega), ← hE1]
-    exact ⟨hq0, hd⟩
+    rw [BitVec.ofNat_toNat, BitVec.setWidth_eq, ← h0, ← hw 0 (by omega), ← hw 1 (by omega), ← hw 2 (by omega), ← hE1]
+    exact ⟨hq0, hd, hfold⟩
   · have hlt : r.arg0.toNat < j := by omega
     have hjK : j < r.arg1.toNat := hj'.resolve_left hje
     have hsmall : (E.w 0 + 1#64).toNat = (E.w 0).toNat + 1 := by
