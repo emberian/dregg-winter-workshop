@@ -1,26 +1,51 @@
 import PanZk.WitnessedCall.TextRegions
 import PanZk.WitnessedCall.RequestLayout
 import PanZk.WitnessedCall.Example
+import PanZk.Zkvm.SemVmLinks
+import Dsig.Emit.TurboShake
 
 /-! # `PanZk.WitnessedCall.RequestRegions` — the request of a witnessed call checked against its template
 
-For a request layout `ps` (`RequestLayout.lean`: the template's literal bytes and the lengths of
-its hidden runs, all public), the book `reqBook ps` checks a request stream in the arena:
+One book checks the request of every call template and every choice of hidden lengths. The
+request layout (`RequestLayout.lean`: the template's literal bytes at their positions, shown holes
+among them, and the hidden runs with their positions and lengths) is public, so it is data in the
+arena, and the proof states which layout it checked by a digest of it.
 
-* `lit_chain` (region 4): a chain of lanes anchored at row `0`, lane `u` reading row `u` of the
-  public table `litRows ps` (a cell of the stream, its expected literal bytes and a byte mask) and
-  that stream cell, and requiring the masked bytes equal (`RowOk`). `rows_cover_lits`: when every
-  row holds, every literal byte of the layout is in the stream.
-* `req_check` (region 0, the entry, on the stream's first cell): certifies the scanner's table
-  (region 3) and the literal chain (region 4), and runs the scanner (regions 1, 2) over each hidden
-  run: a body hole from state `0` back to `0` (an escaped UTF-8 string), a credential from `14`
-  back to `14` (a header value).
+## The layout in the arena (`layoutCells`, from cell `lay`, `lay` even)
 
-`reqBook_sound`: on any heap, a run of `req_check` with status `0` has the stream equal, over the
-whole layout, to the layout filled with some UTF-8 strings and header-safe credentials, each
-string's escaped form of its layout length; with `requestPieces_fill`, that is `requestBytes` of the
-template with the body rendered (`reqBook_requestBytes`). The layout must place each literal byte
-once, below `256`, and use each hole and credential once (`LayoutOk`, decided per template). -/
+* `(tag, N)`, `(nl, nr)`: the format tag, the request length, the number of literal rows and runs.
+* `M` (two cells) and `D` (two cells): the digest after the literal rows and the final digest
+  (advice; `D` is where `req_check` returns its hash record).
+* `nl` literal rows of two cells, `(c, e0) (e1, mm)`: stream cell `c` holds the literal bytes of
+  `e0`, `e1` (little-endian) at the byte positions whose bit is set in `mm`.
+* `nr` runs of four cells, `(pos, len) (state, kind) (c0, c1) (c2, c3)`: bytes `pos .. pos + len`
+  of the stream run the scanner from `state` back to `state` (`0` a body hole: an escaped UTF-8
+  string; `14` a credential: a header value); `kind` `1` marks a committed hole and `c0 .. c3` its
+  commitment (zero otherwise).
+
+The digest is a chain of the book's one-block sponge (`hash8W`) over four-word blocks, from zero:
+the header block `[tag, N, nl, nr]`, each literal row, each run's two blocks (`layoutBlocks`).
+
+## Regions (ids chosen by the book, `ReqIds`)
+
+* `req_check` on `(base, lay)`, carried `[tb]`: hashes the header, runs `req_lits` from the first
+  row with the header's digest towards `M` and `req_runs` from `M` towards `D` (or requires `M = D`
+  when there is no run), returns `lay + 4`, the hash record `D`.
+* `req_lits` on `(q, r)`, carried `[base, h, d]`: one literal row per lane, the masked comparison
+  with the stream cell, one sponge step, the next lane by `callW` while `1 < r`, `h = d` in the last.
+* `req_runs` on `(q, r)`, carried `[base, tb, h, d]`: one run per lane through the scanner region,
+  two sponge steps, as `req_lits`.
+
+No region of the request is a chain anchored at row `0`, so a book may check any number of
+requests; the table of the scanner is anchored once by the book's entry.
+
+`checkC`: every status-`0` run of `req_check`, on any heap, gives `ReqChecked`: the rows and runs in
+the arena hold of the stream, and `D` is the chain digest of the layout in the arena. With the
+book's real sponge the digest is a function of the layout (`hashChain_real`), and
+`request_of_checked`: when the layout in the arena is `layoutBlocks` of a template's layout, the
+stream over the request's length is `requestBytes` of the template with its body rendered from
+UTF-8 strings that hold the shown values, and header-safe credentials. A verifier compares the
+public digest with `chainDigest` of the layout it computes from the template and the lengths. -/
 
 namespace PanZk.WitnessedCall.Text
 
@@ -34,7 +59,7 @@ open PanZk.WitnessedCall
 
 set_option autoImplicit false
 
-/-! ## 1. Literal rows -/
+/-! ## 1. Bytes, words and masks -/
 
 /-- The literal byte at position `p`, if any. -/
 def litAt (lits : List (Nat × Nat)) (p : Nat) : Option Nat :=
@@ -47,30 +72,6 @@ def packN (bs : Nat → Nat) : Nat :=
 
 def packW (bs : Nat → Nat) : BitVec 64 := BitVec.ofNat 64 (packN bs)
 
-/-- The row of cell `c`: `[c, expected words, mask words]`. -/
-def litRow (lits : List (Nat × Nat)) (c : Nat) : List (BitVec 64) :=
-  let e (j : Nat) := (litAt lits (16 * c + j)).getD 0
-  let m (j : Nat) := if (litAt lits (16 * c + j)).isSome then 255 else 0
-  [BitVec.ofNat 64 c, packW e, packW (fun j => e (8 + j)), packW m, packW (fun j => m (8 + j))]
-
-/-- One row per stream cell holding a literal byte. -/
-def litRows (ps : List RPiece) : List (List (BitVec 64)) :=
-  let lits := litBytes 0 ps
-  (lits.map (·.1 / 16)).eraseDups.map (litRow lits)
-
-/-- A row holds of the stream at cell `base`. -/
-def RowOk (mem : Heap) (base : BitVec 64) (row : List (BitVec 64)) : Prop :=
-  let c := mem (base + row.getD 0 0#64)
-  ((c.1 ^^^ row.getD 1 0#64) &&& row.getD 3 0#64) ||| ((c.2 ^^^ row.getD 2 0#64) &&& row.getD 4 0#64)
-    = 0#64
-
-/-- What the request book needs of a layout: literal positions distinct, literal bytes below
-`256`, a short request, a row to start the chain, and each hole and credential used once. -/
-def LayoutOk (ps : List RPiece) : Prop :=
-  ((litBytes 0 ps).map (·.1)).Nodup ∧ (∀ q ∈ litBytes 0 ps, q.2 < 256) ∧ piecesLen ps < 2 ^ 60 ∧
-    litRows ps ≠ [] ∧ (bodyIdx ps).Nodup ∧ (credIdx ps).Nodup ∧ (litRows ps).length < 2 ^ 60
-
-instance (ps : List RPiece) : Decidable (LayoutOk ps) := by unfold LayoutOk; infer_instance
 
 theorem byte_packN (bs : Nat → Nat) (h : ∀ k < 8, bs k < 256) (j : Nat) (hj : j < 8) :
     packN bs / 2 ^ (8 * j) % 256 = bs j := by
@@ -151,301 +152,329 @@ theorem litAt_lt (lits : List (Nat × Nat)) (h : ∀ q ∈ lits, q.2 < 256) (p :
   | none => simp
   | some q => simp only [Option.map_some, Option.getD_some]; exact h q (List.mem_of_find?_eq_some hf)
 
-/-- **The rows cover the literal bytes.** -/
-theorem rows_cover_lits (mem : Heap) (base : BitVec 64) (ps : List RPiece) (hok : LayoutOk ps)
-    (hrows : ∀ row ∈ litRows ps, RowOk mem base row) :
-    ∀ q ∈ litBytes 0 ps, streamByte mem base q.1 = q.2 := by
-  intro ⟨p, x⟩ hq
-  obtain ⟨hnd, hlt, _⟩ := hok
-  have hat := litAt_of_mem p x _ hnd hq
-  have hrow := hrows (litRow (litBytes 0 ps) (p / 16)) (by
-    simp only [litRows, List.mem_map]
-    exact ⟨p / 16, List.mem_eraseDups.mpr (List.mem_map.mpr ⟨(p, x), hq, rfl⟩), rfl⟩)
-  simp only [RowOk, litRow, List.getD_cons_zero, List.getD_cons_succ] at hrow
-  rw [or_eq_zero_iff_and] at hrow
-  have hp : 16 * (p / 16) + p % 16 = p := by omega
-  have he : ∀ j, (litAt (litBytes 0 ps) (16 * (p / 16) + j)).getD 0 < 256 :=
-    fun j => litAt_lt _ hlt _
-  unfold streamByte
-  simp only
-  by_cases hj : p % 16 < 8
-  · rw [if_pos hj]
-    have hm := byteOf_packW (fun j => if (litAt (litBytes 0 ps) (16 * (p / 16) + j)).isSome then 255 else 0)
-      (fun k _ => by split <;> omega) (p % 16) hj
-    have hpm : p % 8 = p % 16 := by omega
-    rw [hpm, byteOf_of_masked _ _ _ _ hrow.1 (by rw [hm, hp, hat]; rfl),
-      byteOf_packW _ (fun k _ => he k) _ hj, hp, hat]
-    rfl
-  · rw [if_neg hj]
-    have hj8 : p % 16 - 8 < 8 := by omega
-    have hm := byteOf_packW (fun j => if (litAt (litBytes 0 ps) (16 * (p / 16) + (8 + j))).isSome then 255 else 0)
-      (fun k _ => by split <;> omega) (p % 16 - 8) hj8
-    have hpm : p % 8 = p % 16 - 8 := by omega
-    have hp' : 16 * (p / 16) + (8 + (p % 16 - 8)) = p := by omega
-    rw [hpm, byteOf_of_masked _ _ _ _ hrow.2 (by rw [hm, hp', hat]; rfl),
-      byteOf_packW _ (fun k _ => he (8 + k)) _ hj8, hp', hat]
+
+
+/-- Booleans as the bits of a number, the first the lowest. -/
+def bitsOf : List Bool → Nat
+  | [] => 0
+  | b :: bs => (if b then 1 else 0) + 2 * bitsOf bs
+
+theorem testBit_bitsOf : ∀ (bs : List Bool) (j : Nat), (bitsOf bs).testBit j = bs.getD j false
+  | [], j => by simp [bitsOf]
+  | b :: bs, 0 => by
+    cases b <;> simp [bitsOf, Nat.testBit_zero] <;> omega
+  | b :: bs, j + 1 => by
+    rw [Nat.testBit_succ]
+    have : (bitsOf (b :: bs)) / 2 = bitsOf bs := by cases b <;> simp [bitsOf] <;> omega
+    rw [this, testBit_bitsOf bs j]
     rfl
 
-/-! ## 2. A public-table read of several words -/
+theorem bitsOf_lt : ∀ bs : List Bool, bitsOf bs < 2 ^ bs.length
+  | [] => by simp [bitsOf]
+  | b :: bs => by
+    have := bitsOf_lt bs
+    simp only [bitsOf, List.length_cons, Nat.pow_succ]
+    split <;> omega
 
-private theorem agreeAt' {V : Nat → BitVec 64} {es es' : ESt} {i : Nat}
-    (hext : es.Extends es') (hAg : Agree V es') (hi : i < es.vals.length) : es.v i = V i :=
-  ((Agree.of_extends hext hAg) i hi).symm
+/-- The byte mask of the bits of `b`: byte `j` is `0xff` where bit `j` is set. -/
+def maskWord (b : Nat) : BitVec 64 := packW fun j => if b.testBit j then 255 else 0
 
-theorem getD_range_map (n m k : Nat) (hk : k < m) :
-    ((List.range m).map fun i => (⟨n + i⟩ : W .u64)).getD k ⟨0⟩ = ⟨n + k⟩ := by
-  simp [List.getD_eq_getElem?_getD, hk]
+theorem byteOf_maskWord (b j : Nat) (hj : j < 8) :
+    byteOf (maskWord b) j = if b.testBit j then 255 else 0 :=
+  byteOf_packW _ (fun k _ => by split <;> omega) j hj
 
-/-- An `m`-word read of a public table, in an enabled lane: some row `j` is named by the key and
-the values are its words. -/
-theorem bwp_treadW {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop}
-    {V : Nat → BitVec 64} {g : W .mask} {n : Nat} {es : ESt}
-    {key : W .u64} {tbl : List (List (BitVec 64))} {pos : StaticAt} {m : Nat} (hkey : key.id < n) :
-    SemBWP mem sponge CallOk V g true n es (treadW key tbl pos m) (fun out n' _ =>
-      n ≤ n' ∧ (∀ k < m, (out.getD k ⟨0⟩).id < n') ∧
-      ∃ j < tbl.length, V key.id = BitVec.ofNat 64 j ∧
-        ∀ k < m, V (out.getD k ⟨0⟩).id = (tbl.getD j []).getD k 0#64) := ⟨by
-  intro hlen hg hgVal hAg hSt hLog
-  dsimp only [runSem, treadW] at hAg hSt hLog ⊢
-  let op : SOp := .tread g.id key.id tbl pos m
-  have hnf : op.noField = true := rfl
-  change Agree V (estep es op) at hAg
-  change (estep es op).status = 0#64 at hSt
-  change ∀ qr ∈ (estep es op).log, EnvLogOk mem sponge CallOk qr at hLog
-  have hext : es.Extends (estep es op) := (estep_vals_len_and_extends es op hnf).2
-  have hSt₀ : es.status = 0#64 := estep_status_zero es op hSt
-  have hvg := agreeAt' hext hAg (hlen ▸ hg)
-  have hvk := agreeAt' hext hAg (hlen ▸ hkey)
-  have hruns : es.runs (es.v g.id) = true := by
-    unfold ESt.runs; simp only [hSt₀, decide_true, Bool.true_and, hvg, hgVal]
-  have hes' : estep es op = (es.ask (.table (normTbl m tbl) (V key.id))).pushAll
-      ((List.range m).map fun i => es.reply.getD i 0#64) := by
-    simp only [op, estep, treadOp, hruns, ↓reduceIte, hvk]
-  have hmem : (Query.table (normTbl m tbl) (V key.id), es.reply) ∈ (estep es op).log := by
-    rw [hes']; simp [ESt.pushAll, ESt.ask]
-  obtain ⟨j, hj, hkj, hrep⟩ := (hLog _ hmem).1
-  have hj' : j < tbl.length := by simpa [normTbl_length] using hj
-  have hval : ∀ k < m, V (n + k) = es.reply.getD k 0#64 := by
-    intro k hk
-    rw [hAg (n + k) (by rw [hes']; simp [ESt.pushAll, ESt.ask]; omega), hes']
-    simp only [ESt.pushAll, ESt.ask, ESt.v, List.getD_eq_getElem?_getD]
-    rw [List.getElem?_append_right (by omega)]
-    have hsub : n + k - es.vals.length = k := by omega
-    rw [hsub]
-    simp [hk, List.getD_eq_getElem?_getD]
-  show n ≤ n + m ∧ (∀ k < m, (((List.range m).map fun i => (⟨n + i⟩ : W .u64)).getD k ⟨0⟩).id < n + m) ∧
-    ∃ j < tbl.length, V key.id = BitVec.ofNat 64 j ∧
-      ∀ k < m, V (((List.range m).map fun i => (⟨n + i⟩ : W .u64)).getD k ⟨0⟩).id = (tbl.getD j []).getD k 0#64
-  refine ⟨by omega, fun k hk => by rw [getD_range_map n m k hk]; show n + k < n + m; omega, j, hj', hkj,
-    fun k hk => ?_⟩
-  rw [getD_range_map n m k hk]
-  show V (n + k) = _
-  rw [hval k hk, hrep]
-  simp [normTbl, normRow, List.getD_eq_getElem?_getD, hj', hk]⟩
+/-- The public table of byte masks: row `b` is `[maskWord b]`. -/
+def maskTable : List (List (BitVec 64)) := (List.range 256).map fun b => [maskWord b]
 
-/-! ## 3. The literal chain -/
+theorem maskTable_length : maskTable.length = 256 := by simp [maskTable]
 
-/-- `lit_chain` (4): lane `u` on `(u, base)` checks row `u` of `rows` against the stream at
-`base`, continuing in the next lane while `u + 1 < rows.length`. -/
-def litChainProg (rows : List (List (BitVec 64))) : SemM (W .u64) := do
-  let u ← arg0W
-  let base ← arg1W
-  let row ← treadW u rows (.shift 0) 5
-  let a ← addW base (row.getD 0 ⟨0⟩)
-  let (w0, w1) ← consReadW a.toConsPtr
-  let x0 ← xorW w0 (row.getD 1 ⟨0⟩)
-  let y0 ← andW x0 (row.getD 3 ⟨0⟩)
-  let x1 ← xorW w1 (row.getD 2 ⟨0⟩)
-  let y1 ← andW x1 (row.getD 4 ⟨0⟩)
+theorem maskTable_getD (b : Nat) (hb : b < 256) : (maskTable.getD b []).getD 0 0#64 = maskWord b := by
+  simp [maskTable, List.getD_eq_getElem?_getD, hb]
+
+/-- The four words of cells `q` and `q + 1`. -/
+def quad (mem : Heap) (q : BitVec 64) : List (BitVec 64) :=
+  [(mem q).1, (mem q).2, (mem (q + 1#64)).1, (mem (q + 1#64)).2]
+
+/-! ## 2. Literal rows -/
+
+/-- Row `[c, e0, e1, mm]` holds of the stream at `base`: every byte of cell `c` whose bit is set in
+`mm` is the byte of `e0` (bytes `0 .. 8`) or `e1` (bytes `8 .. 16`) at that position. -/
+def LitOk (mem : Heap) (base : BitVec 64) (row : List (BitVec 64)) : Prop :=
+  ∀ j < 16, (row.getD 3 0#64).toNat.testBit j = true →
+    streamByte mem (base + row.getD 0 0#64) j =
+      byteOf (if j < 8 then row.getD 1 0#64 else row.getD 2 0#64) (j % 8)
+
+/-- The literal row of stream cell `c`. -/
+def litRow (lits : List (Nat × Nat)) (c : Nat) : List (BitVec 64) :=
+  let e (j : Nat) := (litAt lits (16 * c + j)).getD 0
+  [BitVec.ofNat 64 c, packW e, packW (fun j => e (8 + j)),
+   BitVec.ofNat 64 (bitsOf ((List.range 16).map fun j => (litAt lits (16 * c + j)).isSome))]
+
+/-- One row per stream cell holding a literal byte of the layout. -/
+def litBlocks (ps : List RPiece) : List (List (BitVec 64)) :=
+  let lits := litBytes 0 ps
+  (lits.map (·.1 / 16)).eraseDups.map (litRow lits)
+
+/-! ## 3. Runs -/
+
+/-- A run's first block `[pos, len, state, kind]` holds of the stream at `base`: the scanner from
+`state` over bytes `pos .. pos + len` ends in `state`, and the run is not committed. -/
+def RunOk (mem : Heap) (base : BitVec 64) (row : List (BitVec 64)) : Prop :=
+  (row.getD 0 0#64).toNat < 2 ^ 60 ∧ (row.getD 1 0#64).toNat < 2 ^ 60 ∧ (row.getD 2 0#64).toNat < 16 ∧
+    row.getD 3 0#64 = 0#64 ∧
+    strScanRun (row.getD 2 0#64).toNat
+      (streamBytes mem base (row.getD 0 0#64).toNat (row.getD 1 0#64).toNat) = (row.getD 2 0#64).toNat
+
+/-- `1` for a committed hole. -/
+def kindOf (views : Nat → HoleView) (i : Nat) : Nat :=
+  match views i with
+  | .committed _ => 1
+  | _ => 0
+
+/-- The commitment of a committed hole as four words, zero for any other. -/
+def commitOf (views : Nat → HoleView) (i : Nat) : List (BitVec 64) :=
+  match views i with
+  | .committed c => leWords4 c
+  | _ => [0#64, 0#64, 0#64, 0#64]
+
+/-- Each hidden run of a layout: its two blocks. -/
+def runPairs (views : Nat → HoleView) (ps : List RPiece) : List (List (BitVec 64) × List (BitVec 64)) :=
+  (offsets 0 ps).filterMap fun q => match q.2 with
+    | .body i l => some ([BitVec.ofNat 64 q.1, BitVec.ofNat 64 l, 0#64, BitVec.ofNat 64 (kindOf views i)],
+        commitOf views i)
+    | .cred _ l => some ([BitVec.ofNat 64 q.1, BitVec.ofNat 64 l, 14#64, 0#64], [0#64, 0#64, 0#64, 0#64])
+    | .lit _ => none
+
+def pairBlocks (pr : List (BitVec 64) × List (BitVec 64)) : List (List (BitVec 64)) := [pr.1, pr.2]
+
+/-! ## 4. The layout and its digest -/
+
+/-- The format tag, the little-endian word of `wc/req/1`. -/
+def layoutTag : BitVec 64 := BitVec.ofNat 64 (leNat (ascii "wc/req/1"))
+
+/-- The blocks a layout's digest is the chain of. -/
+def layoutBlocks (views : Nat → HoleView) (ps : List RPiece) : List (List (BitVec 64)) :=
+  [layoutTag, BitVec.ofNat 64 (piecesLen ps), BitVec.ofNat 64 (litBlocks ps).length,
+    BitVec.ofNat 64 (runPairs views ps).length] ::
+    (litBlocks ps ++ (runPairs views ps).flatMap pairBlocks)
+
+/-- The literal rows at cell `q`, two cells each. -/
+def litBlocksAt (mem : Heap) : BitVec 64 → Nat → List (List (BitVec 64))
+  | _, 0 => []
+  | q, k + 1 => quad mem q :: litBlocksAt mem (q + 2#64) k
+
+/-- The runs at cell `q`, four cells each. -/
+def runPairsAt (mem : Heap) : BitVec 64 → Nat → List (List (BitVec 64) × List (BitVec 64))
+  | _, 0 => []
+  | q, k + 1 => (quad mem q, quad mem (q + 2#64)) :: runPairsAt mem (q + 4#64) k
+
+/-- The layout in the arena at `lay`, read by its header. -/
+def layoutBlocksAt (mem : Heap) (lay : BitVec 64) : List (List (BitVec 64)) :=
+  let nl := (mem (lay + 1#64)).1.toNat
+  let nr := (mem (lay + 1#64)).2.toNat
+  quad mem lay :: (litBlocksAt mem (lay + 6#64) nl ++
+    (runPairsAt mem (lay + 6#64 + BitVec.ofNat 64 (2 * nl)) nr).flatMap pairBlocks)
+
+/-- One step of the book's one-block sponge: `out` is the four words it returns for `inp`. -/
+def SpongeStep (sponge : SpongeRel) (inp out : List (BitVec 64)) : Prop :=
+  ∃ rep : List (BitVec 64), sponge (inp ++ rep) ∧
+    out = [rep.getD 0 0#64, rep.getD 1 0#64, rep.getD 2 0#64, rep.getD 3 0#64]
+
+/-- A chain of sponge steps from `h` over the blocks, ending in `d`. -/
+def HashChain (sponge : SpongeRel) : List (BitVec 64) → List (List (BitVec 64)) → List (BitVec 64) → Prop
+  | h, [], d => h = d
+  | h, b :: bs, d => ∃ g, SpongeStep sponge (h ++ b) g ∧ HashChain sponge g bs d
+
+theorem hashChain_append (sponge : SpongeRel) :
+    ∀ (h m d : List (BitVec 64)) (a b : List (List (BitVec 64))),
+      HashChain sponge h a m → HashChain sponge m b d → HashChain sponge h (a ++ b) d
+  | h, m, d, [], b, ha, hb => by simp only [HashChain] at ha; subst ha; exact hb
+  | h, m, d, x :: a, b, ⟨g, hs, ha⟩, hb => ⟨g, hs, hashChain_append sponge g m d a b ha hb⟩
+
+/-- The four words of the hash record at `p` (cells `p` and `p ^^^ 1`). -/
+def digestAt (mem : Heap) (p : BitVec 64) : List (BitVec 64) :=
+  [(mem p).1, (mem p).2, (mem (p ^^^ 1#64)).1, (mem (p ^^^ 1#64)).2]
+
+/-- What a run of `req_check` on `(base, lay)` establishes. -/
+def ReqChecked (sponge : SpongeRel) (mem : Heap) (base lay : BitVec 64) : Prop :=
+  let nl := (mem (lay + 1#64)).1.toNat
+  let nr := (mem (lay + 1#64)).2.toNat
+  1 ≤ nl ∧ nl < 2 ^ 60 ∧ nr < 2 ^ 60 ∧
+    (∀ row ∈ litBlocksAt mem (lay + 6#64) nl, LitOk mem base row) ∧
+    (∀ pr ∈ runPairsAt mem (lay + 6#64 + BitVec.ofNat 64 (2 * nl)) nr, RunOk mem base pr.1) ∧
+    HashChain sponge [0#64, 0#64, 0#64, 0#64] (layoutBlocksAt mem lay) (digestAt mem (lay + 4#64))
+
+/-! ## 5. The regions -/
+
+/-- The ids of the request regions and of the text regions they call. -/
+structure ReqIds where
+  text : TextIds
+  check : Nat
+  lits : Nat
+  runs : Nat
+  deriving DecidableEq, Repr
+
+def ReqIds.Small (ids : ReqIds) : Prop :=
+  ids.text.Small ∧ ids.check < 2 ^ 64 ∧ ids.lits < 2 ^ 64 ∧ ids.runs < 2 ^ 64
+
+/-- The chain's last step of a lane: the next lane of region `sid` on `(q', r - 1)` with carried
+`pre ++ g ++ d` while `1 < r`; in the last lane the digest `g` is the claimed `d`. -/
+def chainTailW (sid : Nat) (q' r : W .u64) (pre : List (W .u64))
+    (g0 g1 g2 g3 d0 d1 d2 d3 : W .u64) : SemM Unit := do
+  let one ← constW 1#64
+  let more ← ltW one r
+  let r1 ← subKW r 1#64
+  let k ← constW (BitVec.ofNat 64 sid)
+  let _ ← withGuard more (callW k q' r1 (pre ++ [g0, g1, g2, g3, d0, d1, d2, d3]))
+  let t0 ← muxW more d0 g0
+  requireEqW t0 d0
+  let t1 ← muxW more d1 g1
+  requireEqW t1 d1
+  let t2 ← muxW more d2 g2
+  requireEqW t2 d2
+  let t3 ← muxW more d3 g3
+  requireEqW t3 d3
+
+/-- `req_lits` on `(q, r)`, carried `[base, h0 .. h3, d0 .. d3]`. -/
+def litsProg (ids : ReqIds) : SemM (W .u64) := do
+  let q ← arg0W
+  let r ← arg1W
+  let base ← carryInW 0
+  let h0 ← carryInW 1
+  let h1 ← carryInW 2
+  let h2 ← carryInW 3
+  let h3 ← carryInW 4
+  let d0 ← carryInW 5
+  let d1 ← carryInW 6
+  let d2 ← carryInW 7
+  let d3 ← carryInW 8
+  let (c, e0) ← consReadW q.toConsPtr
+  let q1 ← addKW q 1#64
+  let (e1, mm) ← consReadW q1.toConsPtr
+  let a ← addW base c
+  let (s0, s1) ← consReadW a.toConsPtr
+  let ff ← constW 0xff#64
+  let lo8 ← andW mm ff
+  let hi ← shrW mm 8
+  let hi8 ← andW hi ff
+  let m0 ← treadW lo8 maskTable (.shift 0) 1
+  let m1 ← treadW hi8 maskTable (.shift 0) 1
+  let x0 ← xorW s0 e0
+  let y0 ← andW x0 (m0.getD 0 ⟨0⟩)
+  let x1 ← xorW s1 e1
+  let y1 ← andW x1 (m1.getD 0 ⟨0⟩)
   let o ← orW y0 y1
   let z ← constW 0#64
   requireEqW o z
-  let u1 ← addKW u 1#64
-  let cnt ← constW (BitVec.ofNat 64 rows.length)
-  let more ← ltW u1 cnt
-  let sid ← constW 4#64
-  let _ ← withGuard more (callNextW sid u1 base [])
-  pure u
-
-def litChainSrc (rows : List (List (BitVec 64))) : SemSrc :=
-  SemM.region 4 "lit_chain" 1 (litChainProg rows)
-
-/-- `lit_chain`'s contract: from lane `u` on, every row holds of the stream at `base`. -/
-def litChain (rows : List (List (BitVec 64))) : RegionContract
-  | mem, u, base, [], _ =>
-    u.toNat < rows.length → ∀ v, u.toNat ≤ v → v < rows.length → RowOk mem base (rows.getD v [])
-  | _, _, _, _, _ => True
-
-theorem litChain_satisfies (book : SemBook) (entry : RegionContract) (rows : List (List (BitVec 64)))
-    (hrows : rows.length < 2 ^ 60) (sponge : SpongeRel) :
-    RegionSatisfiesContract book sponge (textContracts book entry (litChain rows)) (litChainSrc rows) := by
-  unfold litChainSrc
-  refine regionSatisfiesContract_of_bwp0 book sponge _ 4 "lit_chain" 1 (litChainProg rows) ?_
-  intro mem a0 a1 V es₁ h0 h1
-  unfold litChainProg
-  refine (SemBWP.of_semWP (wp_arg0W _ (by omega))).step ?_
-  intro u n1 es1 _ ⟨hn1e, _, _, _, huv⟩
-  refine (SemBWP.of_semWP (wp_arg1W _ (by omega))).step ?_
-  intro bw n2 es2 _ ⟨hn2e, _, _, _, hbv⟩
-  rw [h0] at huv
-  rw [h1] at hbv
-  refine (bwp_treadW (m := 5) (by omega)).step ?_
-  intro row n3 es3 _ ⟨hn3, hrowid, j, hj, hkj, hrowv⟩
-  refine (SemBWP.of_semWP (wp_addW (by omega) (hrowid 0 (by decide)))).step ?_
-  intro a n4 es4 _ ⟨hn4, ha, _, hav⟩
-  refine (bwp_consReadW (p := a.toConsPtr) (by exact ha)).step ?_
-  intro w n5 es5 _ ⟨hn5, hw0, hw1, hwT, _⟩
-  have hr := fun k (hk : k < 5) => Nat.lt_of_lt_of_le (hrowid k hk) (by omega : n3 ≤ n5)
-  refine (SemBWP.of_semWP (wp_xorW hw0 (hr 1 (by decide)))).step ?_
-  intro x0 n6 es6 _ ⟨hn6, hx0, _, hx0v⟩
-  refine (SemBWP.of_semWP (wp_andW hx0 (by have := hr 3 (by decide); omega))).step ?_
-  intro y0 n7 es7 _ ⟨hn7, hy0, _, hy0v⟩
-  refine (SemBWP.of_semWP (wp_xorW (by omega) (by have := hr 2 (by decide); omega))).step ?_
-  intro x1 n8 es8 _ ⟨hn8, hx1, _, hx1v⟩
-  refine (SemBWP.of_semWP (wp_andW hx1 (by have := hr 4 (by decide); omega))).step ?_
-  intro y1 n9 es9 _ ⟨hn9, hy1, _, hy1v⟩
-  refine (SemBWP.of_semWP (wp_orW (by omega) hy1)).step ?_
-  intro o n10 es10 _ ⟨hn10, ho, _, hov⟩
-  refine (SemBWP.of_semWP (wp_constW _)).step ?_
-  intro z n11 es11 _ ⟨hn11, hz, _, hzv⟩
-  refine (SemBWP.of_semWP (wp_requireEqW (by omega) hz)).step ?_
-  intro _ n12 es12 _ ⟨hn12, _, hreq⟩
-  refine (SemBWP.of_semWP (wp_addKW (by omega))).step ?_
-  intro u1 n13 es13 _ ⟨hn13, hu1, _, hu1v⟩
-  refine (SemBWP.of_semWP (wp_constW _)).step ?_
-  intro cnt n14 es14 _ ⟨hn14, hcnt, _, hcntv⟩
-  refine (SemBWP.of_semWP (wp_ltW (by omega) (by omega))).step ?_
-  intro more n15 es15 _ ⟨hn15, hmore, _, hmorev⟩
-  refine (SemBWP.of_semWP (wp_constW _)).step ?_
-  intro sid n16 es16 _ ⟨hn16, hsid, _, hsidv⟩
-  refine bwp_guardCallNext (by omega) (by omega) (by omega) (by omega)
-    (by intro w' hw'; simp at hw') ?_
-  intro ret n17 es17 _ _ hcT _
-  refine SemBWP.pure (fun _ _ _ => ?_)
-  -- the contract
-  show litChain rows mem a0 a1 [] (V u.id)
-  intro hu v hle hv
-  have hjN : j = a0.toNat := by
-    have := congrArg BitVec.toNat hkj
-    rw [huv, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)] at this
-    exact this.symm
-  by_cases hveq : v = a0.toNat
-  · subst hveq
-    have hwv := hwT rfl
-    change V w.1.id = (mem (V a.id)).1 ∧ V w.2.id = (mem (V a.id)).2 at hwv
-    have hz' := hreq rfl
-    rw [hov, hy0v, hy1v, hx0v, hx1v, hwv.1, hwv.2, hav, hzv, hbv] at hz'
-    rw [hrowv 0 (by decide), hrowv 1 (by decide), hrowv 2 (by decide), hrowv 3 (by decide),
-      hrowv 4 (by decide), hjN] at hz'
-    exact hz'
-  · have hlt : a0.toNat + 1 < rows.length := by omega
-    have hu1N : (V u1.id).toNat = a0.toNat + 1 := by
-      rw [hu1v, huv, BitVec.toNat_add, show (1#64).toNat = 1 from rfl, Nat.mod_eq_of_lt (by omega)]
-    have hmoreT : (V more.id).getLsbD 0 = true := by
-      rw [hmorev, hcntv, maskOf_getLsbD_zero, hu1N, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
-      simpa using hlt
-    have hc := hcT hmoreT
-    simp only [hsidv, show (4#64 : BitVec 64).toNat = 4 from rfl, textContracts, litChain,
-      List.map_nil] at hc
-    rw [hbv] at hc
-    exact hc (by rw [hu1N]; omega) v (by rw [hu1N]; omega) hv
-
-/-! ## 4. The request entry -/
-
-/-- Each hidden run of the layout: position, length, and the state the scanner starts and must
-end in (`0` for a body hole, `14` for a credential). -/
-def holeList (ps : List RPiece) : List (Nat × Nat × Nat) :=
-  (offsets 0 ps).filterMap fun q => match q.2 with
-    | .body _ l => some (q.1, l, 0)
-    | .cred _ l => some (q.1, l, 14)
-    | .lit _ => none
-
-/-- Scan each run with `str_scan_part` and require its end state. -/
-def holeChecksW (base z : W .u64) : List (Nat × Nat × Nat) → SemM Unit
-  | [] => pure ()
-  | (o, l, s0) :: hs => do
-    let p ← addKW base (BitVec.ofNat 64 (o / 16))
-    let lw ← constW (BitVec.ofNat 64 l)
-    let sw ← constW (BitVec.ofNat 64 s0)
-    let low ← constW (BitVec.ofNat 64 (o % 16))
-    let pid ← constW 1#64
-    let r ← callW pid p lw [z, sw, low]
-    requireEqW r sw
-    holeChecksW base z hs
-
-theorem bwp_holeChecksW {book : SemBook} {entry extra : RegionContract} {mem : Heap}
-    {sponge : SpongeRel} {V : Nat → BitVec 64} {g : W .mask} {base z : W .u64}
-    (hz0 : V z.id = 0#64) (htab : TableOk mem 0#64) :
-    ∀ (hs : List (Nat × Nat × Nat)) (n : Nat) (es : ESt), base.id < n → z.id < n →
-      (∀ h ∈ hs, h.1 + h.2.1 < 2 ^ 60 ∧ h.2.2 < 16) →
-      SemBWP mem sponge (ContractCallOk (textContracts book entry extra) mem) V g true n es
-        (holeChecksW base z hs) (fun _ n' _ =>
-          n ≤ n' ∧ ∀ h ∈ hs, strScanRun h.2.2 (streamBytes mem (V base.id) h.1 h.2.1) = h.2.2)
-  | [], n, es, _, _, _ => SemBWP.pure (fun _ _ _ => ⟨Nat.le_refl _, fun h hh => by simp at hh⟩)
-  | (o, l, s0) :: hs, n, es, hb, hzn, hbound => by
-    obtain ⟨hol, hs0⟩ := hbound (o, l, s0) (by simp)
-    simp only at hol hs0
-    simp only [holeChecksW]
-    refine (SemBWP.of_semWP (wp_addKW hb)).step ?_
-    intro p n1 es1 _ ⟨hn1, hp, _, hpv⟩
-    refine (SemBWP.of_semWP (wp_constW _)).step ?_
-    intro lw n2 es2 _ ⟨hn2, hlw, _, hlwv⟩
-    refine (SemBWP.of_semWP (wp_constW _)).step ?_
-    intro sw n3 es3 _ ⟨hn3, hsw, _, hswv⟩
-    refine (SemBWP.of_semWP (wp_constW _)).step ?_
-    intro low n4 es4 _ ⟨hn4, hlow, _, hlowv⟩
-    refine (SemBWP.of_semWP (wp_constW _)).step ?_
-    intro pid n5 es5 _ ⟨hn5, hpid, _, hpidv⟩
-    refine (bwp_callW (by omega) (by omega) (by omega) (by
-      intro w' hw'; simp only [List.mem_cons, List.not_mem_nil, or_false] at hw'
-      rcases hw' with rfl | rfl | rfl <;> omega)).step ?_
-    intro r n6 es6 _ ⟨hn6, hr, hrT, _⟩
-    refine (SemBWP.of_semWP (wp_requireEqW hr (by omega))).step ?_
-    intro _ n7 es7 _ ⟨hn7, _, hreq⟩
-    refine (bwp_holeChecksW hz0 htab hs n7 es7 (by omega) (by omega)
-      (fun h hh => hbound h (by simp [hh]))).weaken ?_
-    intro _ n' _ _ ⟨hn', hrest⟩
-    refine ⟨by omega, ?_⟩
-    have hc := hrT rfl rfl
-    simp only [hpidv, show (1#64 : BitVec 64).toNat = 1 from rfl, textContracts, List.map_cons,
-      List.map_nil, hz0] at hc
-    have hsN : (V sw.id).toNat = s0 := by rw [hswv, BitVec.toNat_ofNat]; omega
-    have hloN : (V low.id).toNat = o % 16 := by rw [hlowv, BitVec.toNat_ofNat]; omega
-    have hlN : (V lw.id).toNat = l := by rw [hlwv, BitVec.toNat_ofNat]; omega
-    have hrv := hc htab (by rw [hsN]; omega) (by rw [hloN]; omega) (by rw [hlN]; omega)
-    rw [hsN, hloN, hlN, hpv, ← streamBytes_cell] at hrv
-    have heq := hreq rfl
-    rw [hrv, hswv] at heq
-    have hrun : strScanRun s0 (streamBytes mem (V base.id) o l) = s0 := by
-      have := congrArg BitVec.toNat heq
-      rw [toNat_strScan s0 hs0, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)] at this
-      exact this
-    intro h hh
-    simp only [List.mem_cons] at hh
-    rcases hh with rfl | hh
-    · exact hrun
-    · exact hrest h hh
-
-/-- `req_check` (0, entry) on the request stream's first cell. -/
-def reqEntryProg (ps : List RPiece) : SemM (W .u64) := do
-  let base ← arg0W
-  let _a1 ← arg1W
-  let z ← constW 0#64
-  let _ ← callRow0W 3 z z [z]
-  let _ ← callRow0W 4 z base []
-  holeChecksW base z (holeList ps)
+  let g ← hash8W h0 h1 h2 h3 c e0 e1 mm
+  let q2 ← addKW q 2#64
+  chainTailW ids.lits q2 r [base] g.1 g.2.1 g.2.2.1 g.2.2.2 d0 d1 d2 d3
   pure z
 
-def reqEntrySrc (ps : List RPiece) : SemSrc := SemM.region 0 "req_check" 1 (reqEntryProg ps)
+/-- `req_runs` on `(q, r)`, carried `[base, tb, h0 .. h3, d0 .. d3]`. -/
+def runsProg (ids : ReqIds) : SemM (W .u64) := do
+  let q ← arg0W
+  let r ← arg1W
+  let base ← carryInW 0
+  let tb ← carryInW 1
+  let h0 ← carryInW 2
+  let h1 ← carryInW 3
+  let h2 ← carryInW 4
+  let h3 ← carryInW 5
+  let d0 ← carryInW 6
+  let d1 ← carryInW 7
+  let d2 ← carryInW 8
+  let d3 ← carryInW 9
+  let (pos, len) ← consReadW q.toConsPtr
+  let q1 ← addKW q 1#64
+  let (st, kind) ← consReadW q1.toConsPtr
+  let q2 ← addKW q 2#64
+  let (c0, c1) ← consReadW q2.toConsPtr
+  let q3 ← addKW q 3#64
+  let (c2, c3) ← consReadW q3.toConsPtr
+  let lim ← constW (BitVec.ofNat 64 (2 ^ 60))
+  requireLtW pos lim
+  requireLtW len lim
+  let c16 ← constW 16#64
+  requireLtW st c16
+  let z ← constW 0#64
+  requireEqW kind z
+  let cq ← shrW pos 4
+  let p ← addW base cq
+  let m15 ← constW 15#64
+  let lo ← andW pos m15
+  let pid ← constW (BitVec.ofNat 64 ids.text.part)
+  let s' ← callW pid p len [tb, st, lo]
+  requireEqW s' st
+  let g ← hash8W h0 h1 h2 h3 pos len st kind
+  let k ← hash8W g.1 g.2.1 g.2.2.1 g.2.2.2 c0 c1 c2 c3
+  let q4 ← addKW q 4#64
+  chainTailW ids.runs q4 r [base, tb] k.1 k.2.1 k.2.2.1 k.2.2.2 d0 d1 d2 d3
+  pure z
 
-/-- What `req_check` establishes: the stream is the layout filled with UTF-8 strings and
-header-safe credentials. -/
-def reqEntry (ps : List RPiece) : RegionContract
-  | mem, base, _, [], _ =>
-    ∃ σ cred : Nat → Bytes, streamBytes mem base 0 (piecesLen ps) = fillAll σ cred ps ∧
-      (∀ i, Utf8 (σ i)) ∧ (∀ i, HeaderSafe (cred i)) ∧
-      (∀ o i l, (o, RPiece.body i l) ∈ offsets 0 ps → (esc (σ i)).length = l)
+/-- `req_check` on `(base, lay)`, carried `[tb]`. -/
+def checkProgR (ids : ReqIds) : SemM (W .u64) := do
+  let base ← arg0W
+  let lay ← arg1W
+  let tb ← carryInW 0
+  let z ← constW 0#64
+  let (tag, n) ← consReadW lay.toConsPtr
+  let l1 ← addKW lay 1#64
+  let (nl, nr) ← consReadW l1.toConsPtr
+  let l2 ← addKW lay 2#64
+  let (m0, m1) ← consReadW l2.toConsPtr
+  let l3 ← addKW lay 3#64
+  let (m2, m3) ← consReadW l3.toConsPtr
+  let l4 ← addKW lay 4#64
+  let d ← hashReadW l4.toHashPtr
+  let lim ← constW (BitVec.ofNat 64 (2 ^ 60))
+  requireLtW z nl
+  requireLtW nl lim
+  requireLtW nr lim
+  let h ← hash8W z z z z tag n nl nr
+  let l6 ← addKW lay 6#64
+  let lid ← constW (BitVec.ofNat 64 ids.lits)
+  let _ ← callW lid l6 nl [base, h.1, h.2.1, h.2.2.1, h.2.2.2, m0, m1, m2, m3]
+  let nl2 ← shlW nl 1
+  let qr ← addW l6 nl2
+  let nz ← neZeroW nr
+  let rid ← constW (BitVec.ofNat 64 ids.runs)
+  let _ ← withGuard nz (callW rid qr nr [base, tb, m0, m1, m2, m3, d.1, d.2.1, d.2.2.1, d.2.2.2])
+  let t0 ← muxW nz d.1 m0
+  requireEqW t0 d.1
+  let t1 ← muxW nz d.2.1 m1
+  requireEqW t1 d.2.1
+  let t2 ← muxW nz d.2.2.1 m2
+  requireEqW t2 d.2.2.1
+  let t3 ← muxW nz d.2.2.2 m3
+  requireEqW t3 d.2.2.2
+  pure l4
+
+def litsSrc (ids : ReqIds) : SemSrc := SemM.regionC ids.lits "req_lits" 1 9 (litsProg ids)
+def runsSrc (ids : ReqIds) : SemSrc := SemM.regionC ids.runs "req_runs" 1 10 (runsProg ids)
+def checkSrcR (ids : ReqIds) : SemSrc := SemM.regionC ids.check "req_check" 1 1 (checkProgR ids)
+
+/-! ## 6. Contracts -/
+
+def litsC (sponge : SpongeRel) : RegionContract
+  | mem, q, r, [base, h0, h1, h2, h3, d0, d1, d2, d3], _ => 1 ≤ r.toNat →
+    (∀ row ∈ litBlocksAt mem q r.toNat, LitOk mem base row) ∧
+    HashChain sponge [h0, h1, h2, h3] (litBlocksAt mem q r.toNat) [d0, d1, d2, d3]
   | _, _, _, _, _ => True
+
+def runsC (sponge : SpongeRel) : RegionContract
+  | mem, q, r, [base, tb, h0, h1, h2, h3, d0, d1, d2, d3], _ => TableOk mem tb → 1 ≤ r.toNat →
+    (∀ pr ∈ runPairsAt mem q r.toNat, RunOk mem base pr.1) ∧
+    HashChain sponge [h0, h1, h2, h3] ((runPairsAt mem q r.toNat).flatMap pairBlocks) [d0, d1, d2, d3]
+  | _, _, _, _, _ => True
+
+def checkC (sponge : SpongeRel) : RegionContract
+  | mem, base, lay, [tb], ret => TableOk mem tb → ret = lay + 4#64 ∧ ReqChecked sponge mem base lay
+  | _, _, _, _, _ => True
+
+/-- A contract table agrees with the request regions and the text regions at their ids. -/
+def ReqIds.Agrees (ids : ReqIds) (sponge : SpongeRel) (C : Nat → RegionContract) : Prop :=
+  ids.text.Agrees C ∧ C ids.check = checkC sponge ∧ C ids.lits = litsC sponge ∧ C ids.runs = runsC sponge
 
 theorem offsets_bound : ∀ (ps : List RPiece) (o : Nat) (q : Nat × RPiece), q ∈ offsets o ps →
     o ≤ q.1 ∧ q.1 + q.2.len ≤ o + piecesLen ps
@@ -459,156 +488,1007 @@ theorem offsets_bound : ∀ (ps : List RPiece) (o : Nat) (q : Nat × RPiece), q 
       simp only [piecesLen] at this
       omega
 
-theorem reqEntry_satisfies (book : SemBook) (ps : List RPiece) (hok : LayoutOk ps)
-    (sponge : SpongeRel) :
-    RegionSatisfiesContract book sponge (textContracts book (reqEntry ps) (litChain (litRows ps)))
-      (reqEntrySrc ps) := by
-  unfold reqEntrySrc
-  refine regionSatisfiesContract_of_bwp0 book sponge _ 0 "req_check" 1 (reqEntryProg ps) ?_
-  intro mem a0 a1 V es₁ h0 h1
-  unfold reqEntryProg
+/-! ## 7. Region proofs -/
+
+theorem litBlocksAt_length (mem : Heap) : ∀ (q : BitVec 64) (k : Nat), (litBlocksAt mem q k).length = k
+  | _, 0 => rfl
+  | q, k + 1 => by simp [litBlocksAt, litBlocksAt_length mem _ k]
+
+theorem runPairsAt_length (mem : Heap) : ∀ (q : BitVec 64) (k : Nat), (runPairsAt mem q k).length = k
+  | _, 0 => rfl
+  | q, k + 1 => by simp [runPairsAt, runPairsAt_length mem _ k]
+
+theorem toNat_sub_one (r : BitVec 64) (h : 1 ≤ r.toNat) : (r - 1#64).toNat = r.toNat - 1 := by
+  rw [BitVec.toNat_sub_of_le (by rw [BitVec.le_def]; exact h)]; rfl
+
+/-- The chain's last step, read through the callee's contract. -/
+theorem bwp_chainTailW {book : SemBook} {C : BookContracts book} {mem : Heap} {sponge : SpongeRel}
+    {V : Nat → BitVec 64} {g : W .mask} {n : Nat} {es : ESt}
+    {sid : Nat} (hsid : sid < 2 ^ 64) {q' r : W .u64} {pre : List (W .u64)}
+    {g0 g1 g2 g3 d0 d1 d2 d3 : W .u64}
+    (hq : q'.id < n) (hr : r.id < n) (hpre : ∀ w ∈ pre, w.id < n)
+    (hg0 : g0.id < n) (hg1 : g1.id < n) (hg2 : g2.id < n) (hg3 : g3.id < n)
+    (hd0 : d0.id < n) (hd1 : d1.id < n) (hd2 : d2.id < n) (hd3 : d3.id < n) :
+    SemBWP mem sponge (ContractCallOk C mem) V g true n es
+      (chainTailW sid q' r pre g0 g1 g2 g3 d0 d1 d2 d3)
+      (fun _ n' _ => n ≤ n' ∧
+        (1 < (V r.id).toNat → ∃ ret, C sid mem (V q'.id) (V r.id - 1#64)
+            ((pre ++ [g0, g1, g2, g3, d0, d1, d2, d3]).map fun w => V w.id) ret) ∧
+        (¬ 1 < (V r.id).toNat →
+          [V g0.id, V g1.id, V g2.id, V g3.id] = [V d0.id, V d1.id, V d2.id, V d3.id])) := by
+  unfold chainTailW
+  refine (SemBWP.of_semWP (wp_constW _)).step ?_
+  intro one n1 es1 _ ⟨hn1, hone, _, honev⟩
+  refine (SemBWP.of_semWP (wp_ltW (by omega) (by omega))).step ?_
+  intro more n2 es2 _ ⟨hn2, hmore, _, hmorev⟩
+  refine (SemBWP.of_semWP (wp_subKW (by omega))).step ?_
+  intro r1 n3 es3 _ ⟨hn3, hr1, _, hr1v⟩
+  refine (SemBWP.of_semWP (wp_constW _)).step ?_
+  intro k n4 es4 _ ⟨hn4, hk, _, hkv⟩
+  refine bwp_guardCall (by omega) (by omega) (by omega) (by omega) (by
+    intro w hw
+    simp only [List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at hw
+    rcases hw with hw | hw | hw | hw | hw | hw | hw | hw | hw
+    · have := hpre w hw; omega
+    all_goals (subst hw; omega)) ?_
+  intro x n5 es5 hn5 _ hxT _
+  refine (SemBWP.of_semWP (wp_muxW (by omega) (by omega) (by omega))).step ?_
+  intro t0 n6 es6 _ ⟨hn6, ht0, _, ht0v⟩
+  refine (SemBWP.of_semWP (wp_requireEqW (by omega) (by omega))).step ?_
+  intro _ n7 es7 _ ⟨hn7, _, hq0⟩
+  refine (SemBWP.of_semWP (wp_muxW (by omega) (by omega) (by omega))).step ?_
+  intro t1 n8 es8 _ ⟨hn8, ht1, _, ht1v⟩
+  refine (SemBWP.of_semWP (wp_requireEqW (by omega) (by omega))).step ?_
+  intro _ n9 es9 _ ⟨hn9, _, hq1⟩
+  refine (SemBWP.of_semWP (wp_muxW (by omega) (by omega) (by omega))).step ?_
+  intro t2 n10 es10 _ ⟨hn10, ht2, _, ht2v⟩
+  refine (SemBWP.of_semWP (wp_requireEqW (by omega) (by omega))).step ?_
+  intro _ n11 es11 _ ⟨hn11, _, hq2⟩
+  refine (SemBWP.of_semWP (wp_muxW (by omega) (by omega) (by omega))).step ?_
+  intro t3 n12 es12 _ ⟨hn12, ht3, _, ht3v⟩
+  refine (SemBWP.of_semWP (wp_requireEqW (by omega) (by omega))).weaken ?_
+  intro _ n13 es13 _ ⟨hn13, _, hq3⟩
+  have hmb : (V more.id).getLsbD 0 = decide (1 < (V r.id).toNat) := by
+    rw [hmorev, maskOf_getLsbD_zero, honev]; rfl
+  refine ⟨by omega, fun hm => ?_, fun hm => ?_⟩
+  · have hb : (V more.id).getLsbD 0 = true := by rw [hmb]; simpa using hm
+    have hc := hxT hb
+    rw [hkv, toNat_id _ hsid, hr1v] at hc
+    exact ⟨_, hc⟩
+  · have hb : (V more.id).getLsbD 0 = false := by rw [hmb]; simpa using hm
+    have e0 := hq0 rfl
+    have e1 := hq1 rfl
+    have e2 := hq2 rfl
+    have e3 := hq3 rfl
+    rw [ht0v, hb] at e0
+    rw [ht1v, hb] at e1
+    rw [ht2v, hb] at e2
+    rw [ht3v, hb] at e3
+    simp only [Bool.false_eq_true, ↓reduceIte] at e0 e1 e2 e3
+    rw [e0, e1, e2, e3]
+
+/-- The masked comparison of a row with its stream cell gives `LitOk`. -/
+theorem litOk_of_masked (mem : Heap) (base c e0 e1 mm : BitVec 64)
+    (hz : (((mem (base + c)).1 ^^^ e0) &&& maskWord (mm.toNat % 256)) |||
+      (((mem (base + c)).2 ^^^ e1) &&& maskWord (mm.toNat / 256 % 256)) = 0#64) :
+    LitOk mem base [c, e0, e1, mm] := by
+  rw [or_eq_zero_iff_and] at hz
+  intro j hj hbit
+  simp only [List.getD_cons_zero, List.getD_cons_succ] at hbit ⊢
+  rw [cellBytes mem (base + c) j hj]
+  by_cases h8 : j < 8
+  · simp only [h8, ↓reduceIte]
+    apply byteOf_of_masked _ _ _ _ hz.1
+    rw [byteOf_maskWord _ _ (by omega), Nat.mod_eq_of_lt h8]
+    have : (mm.toNat % 2 ^ 8).testBit j = true := by
+      rw [Nat.testBit_mod_two_pow, hbit]; simpa using h8
+    simp [this]
+  · simp only [h8, ↓reduceIte]
+    apply byteOf_of_masked _ _ _ _ hz.2
+    rw [byteOf_maskWord _ _ (by omega)]
+    have hjj : j % 8 + 8 = j := by omega
+    have : (mm.toNat / 2 ^ 8 % 2 ^ 8).testBit (j % 8) = true := by
+      rw [Nat.testBit_mod_two_pow, Nat.testBit_div_two_pow, hjj, hbit]
+      simp only [Bool.and_true, decide_eq_true_eq]; omega
+    simp [this]
+
+theorem byteOf_and_ff (x : BitVec 64) : ((x &&& 0xff#64).toNat) = x.toNat % 256 := by
+  rw [BitVec.toNat_and, show (0xff#64).toNat = 2 ^ 8 - 1 by rfl, Nat.and_two_pow_sub_one_eq_mod]
+
+set_option maxRecDepth 8000 in
+theorem lits_satisfies (book : SemBook) (ids : ReqIds) (hids : ids.Small) (sponge : SpongeRel)
+    (C : BookContracts book) (hC : ids.Agrees sponge C) :
+    RegionSatisfiesContract book sponge C (litsSrc ids) := by
+  apply regionSatisfiesContract_of_bwp
+  intro mem a0 a1 cs hcs V es₁ hv0 hv1 hvc
+  obtain ⟨base, h0, h1, h2, h3, d0, d1, d2, d3, rfl⟩ :
+      ∃ base h0 h1 h2 h3 d0 d1 d2 d3, cs = [base, h0, h1, h2, h3, d0, d1, d2, d3] := by
+    match cs, hcs with
+    | [a, b, c, d, e, f, g, h, i], _ => exact ⟨a, b, c, d, e, f, g, h, i, rfl⟩
+  have hc0 : V 2 = base := hvc 0 (by decide)
+  have hc1 : V 3 = h0 := hvc 1 (by decide)
+  have hc2 : V 4 = h1 := hvc 2 (by decide)
+  have hc3 : V 5 = h2 := hvc 3 (by decide)
+  have hc4 : V 6 = h3 := hvc 4 (by decide)
+  have hc5 : V 7 = d0 := hvc 5 (by decide)
+  have hc6 : V 8 = d1 := hvc 6 (by decide)
+  have hc7 : V 9 = d2 := hvc 7 (by decide)
+  have hc8 : V 10 = d3 := hvc 8 (by decide)
+  rw [hC.2.2.1]
+  unfold litsProg
+  refine (SemBWP.of_semWP (wp_arg0W _ (by omega))).step ?_
+  intro q n1 es1 _ ⟨rfl, rfl, _, _, hqv⟩
+  refine (SemBWP.of_semWP (wp_arg1W _ (by omega))).step ?_
+  intro r n2 es2 _ ⟨rfl, rfl, _, _, hrv⟩
+  refine (SemBWP.of_semWP (wp_carryInW 0 _ (by omega))).step ?_
+  intro wb _ _ _ ⟨rfl, rfl, hwb, _, hwbv⟩
+  refine (SemBWP.of_semWP (wp_carryInW 1 _ (by omega))).step ?_
+  intro wh0 _ _ _ ⟨rfl, rfl, hwh0, _, hwh0v⟩
+  refine (SemBWP.of_semWP (wp_carryInW 2 _ (by omega))).step ?_
+  intro wh1 _ _ _ ⟨rfl, rfl, hwh1, _, hwh1v⟩
+  refine (SemBWP.of_semWP (wp_carryInW 3 _ (by omega))).step ?_
+  intro wh2 _ _ _ ⟨rfl, rfl, hwh2, _, hwh2v⟩
+  refine (SemBWP.of_semWP (wp_carryInW 4 _ (by omega))).step ?_
+  intro wh3 _ _ _ ⟨rfl, rfl, hwh3, _, hwh3v⟩
+  refine (SemBWP.of_semWP (wp_carryInW 5 _ (by omega))).step ?_
+  intro wd0 _ _ _ ⟨rfl, rfl, hwd0, _, hwd0v⟩
+  refine (SemBWP.of_semWP (wp_carryInW 6 _ (by omega))).step ?_
+  intro wd1 _ _ _ ⟨rfl, rfl, hwd1, _, hwd1v⟩
+  refine (SemBWP.of_semWP (wp_carryInW 7 _ (by omega))).step ?_
+  intro wd2 _ _ _ ⟨rfl, rfl, hwd2, _, hwd2v⟩
+  refine (SemBWP.of_semWP (wp_carryInW 8 _ (by omega))).step ?_
+  intro wd3 _ _ _ ⟨rfl, rfl, hwd3, _, hwd3v⟩
+  rw [hv0] at hqv
+  rw [hv1] at hrv
+  refine (bwp_consReadW (p := q.toConsPtr) (by show q.id < _; omega)).step ?_
+  intro ce n3 es3 _ ⟨hn3, hce1, hce2, hceT, _⟩
+  refine (SemBWP.of_semWP (wp_addKW (by omega))).step ?_
+  intro q1 n4 es4 _ ⟨hn4, hq1, _, hq1v⟩
+  refine (bwp_consReadW (p := q1.toConsPtr) (by exact hq1)).step ?_
+  intro em n5 es5 _ ⟨hn5, hem1, hem2, hemT, _⟩
+  refine (SemBWP.of_semWP (wp_addW (by omega) (by omega))).step ?_
+  intro a n6 es6 _ ⟨hn6, ha, _, hav⟩
+  refine (bwp_consReadW (p := a.toConsPtr) (by exact ha)).step ?_
+  intro sw n7 es7 _ ⟨hn7, hs1, hs2, hsT, _⟩
+  refine (SemBWP.of_semWP (wp_constW _)).step ?_
+  intro ff n8 es8 _ ⟨hn8, hff, _, hffv⟩
+  refine (SemBWP.of_semWP (wp_andW (by omega) (by omega))).step ?_
+  intro lo8 n9 es9 _ ⟨hn9, hlo8, _, hlo8v⟩
+  refine (SemBWP.of_semWP (wp_shrW (by omega))).step ?_
+  intro hi n10 es10 _ ⟨hn10, hhi, _, hhiv⟩
+  refine (SemBWP.of_semWP (wp_andW (by omega) (by omega))).step ?_
+  intro hi8 n11 es11 _ ⟨hn11, hhi8, _, hhi8v⟩
+  refine (bwp_treadW (m := 1) (by omega)).step ?_
+  intro m0 n12 es12 _ ⟨hn12, hm0, j0, hj0, hk0, hm0v⟩
+  refine (bwp_treadW (m := 1) (by omega)).step ?_
+  intro m1 n13 es13 _ ⟨hn13, hm1, j1, hj1, hk1, hm1v⟩
+  have hm0' := hm0 0 (by decide)
+  have hm1' := hm1 0 (by decide)
+  refine (SemBWP.of_semWP (wp_xorW (by omega) (by omega))).step ?_
+  intro x0 n14 es14 _ ⟨hn14, hx0, _, hx0v⟩
+  refine (SemBWP.of_semWP (wp_andW (by omega) (by omega))).step ?_
+  intro y0 n15 es15 _ ⟨hn15, hy0, _, hy0v⟩
+  refine (SemBWP.of_semWP (wp_xorW (by omega) (by omega))).step ?_
+  intro x1 n16 es16 _ ⟨hn16, hx1, _, hx1v⟩
+  refine (SemBWP.of_semWP (wp_andW (by omega) (by omega))).step ?_
+  intro y1 n17 es17 _ ⟨hn17, hy1, _, hy1v⟩
+  refine (SemBWP.of_semWP (wp_orW (by omega) (by omega))).step ?_
+  intro o n18 es18 _ ⟨hn18, ho, _, hov⟩
+  refine (SemBWP.of_semWP (wp_constW _)).step ?_
+  intro z n19 es19 _ ⟨hn19, hz, _, hzv⟩
+  refine (SemBWP.of_semWP (wp_requireEqW (by omega) (by omega))).step ?_
+  intro _ n20 es20 _ ⟨hn20, _, hreq⟩
+  refine (bwp_hash8W (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
+    (by omega)).step ?_
+  intro gg n21 es21 _ ⟨hn21, hg0, hg1, hg2, hg3, hgT⟩
+  refine (SemBWP.of_semWP (wp_addKW (by omega))).step ?_
+  intro q2 n22 es22 _ ⟨hn22, hq2, _, hq2v⟩
+  refine (bwp_chainTailW hids.2.2.1 (by omega) (by omega)
+    (by intro w hw; simp only [List.mem_cons, List.not_mem_nil, or_false] at hw; subst hw; omega)
+    (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)).step ?_
+  intro _ n23 es23 _ ⟨hn23, hmoreT, hlastT⟩
+  refine SemBWP.pure (fun _ _ _ => ?_)
+  -- the contract
+  show litsC sponge mem a0 a1 [base, h0, h1, h2, h3, d0, d1, d2, d3] _
+  intro hr1
+  have hceq := hceT rfl
+  have hemq := hemT rfl
+  have hsq := hsT rfl
+  change V ce.1.id = (mem (V q.id)).1 ∧ V ce.2.id = (mem (V q.id)).2 at hceq
+  change V em.1.id = (mem (V q1.id)).1 ∧ V em.2.id = (mem (V q1.id)).2 at hemq
+  change V sw.1.id = (mem (V a.id)).1 ∧ V sw.2.id = (mem (V a.id)).2 at hsq
+  rw [hq1v, hqv] at hemq
+  rw [hqv] at hceq
+  -- the masks
+  have hj0N : j0 = (V em.2.id).toNat % 256 := by
+    rw [maskTable_length] at hj0
+    have := congrArg BitVec.toNat hk0
+    rw [hlo8v, hffv, byteOf_and_ff, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (show j0 < 2 ^ 64 by omega)] at this
+    exact this.symm
+  have hj1N : j1 = (V em.2.id).toNat / 256 % 256 := by
+    rw [maskTable_length] at hj1
+    have := congrArg BitVec.toNat hk1
+    rw [hhi8v, hffv, byteOf_and_ff, hhiv, BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow,
+      BitVec.toNat_ofNat, Nat.mod_eq_of_lt (show j1 < 2 ^ 64 by omega),
+      show (2 : Nat) ^ (UInt8.toNat 8) = 256 from rfl] at this
+    exact this.symm
+  have hM0 : V (m0.getD 0 ⟨0⟩).id = maskWord ((V em.2.id).toNat % 256) := by
+    rw [hm0v 0 (by decide), hj0N]; exact maskTable_getD _ (Nat.mod_lt _ (by decide))
+  have hM1 : V (m1.getD 0 ⟨0⟩).id = maskWord ((V em.2.id).toNat / 256 % 256) := by
+    rw [hm1v 0 (by decide), hj1N]; exact maskTable_getD _ (Nat.mod_lt _ (by decide))
+  have hrow : LitOk mem base (quad mem a0) := by
+    have hz' := hreq rfl
+    rw [hov, hy0v, hy1v, hx0v, hx1v, hM0, hM1, hzv, hsq.1, hsq.2, hav, hwbv, hc0] at hz'
+    rw [hceq.1] at hz'
+    have := litOk_of_masked mem base _ _ _ _ (by rw [hceq.2, hemq.1] at hz'; exact hz')
+    simpa [quad, hceq.1, hemq.2] using this
+  have hstep : SpongeStep sponge ([h0, h1, h2, h3] ++ quad mem a0)
+      [V gg.1.id, V gg.2.1.id, V gg.2.2.1.id, V gg.2.2.2.id] := by
+    obtain ⟨rep, hsp, e0, e1, e2, e3⟩ := hgT rfl
+    refine ⟨rep, ?_, by rw [e0, e1, e2, e3]⟩
+    rw [hwh0v, hwh1v, hwh2v, hwh3v, hceq.1, hceq.2, hemq.1, hemq.2] at hsp
+    simp only [show 2 + 1 = 3 from rfl, show 2 + 2 = 4 from rfl,
+      show 2 + 3 = 5 from rfl, show 2 + 4 = 6 from rfl, hc1, hc2, hc3, hc4] at hsp
+    simpa [quad] using hsp
+  obtain ⟨k, hk⟩ : ∃ k, a1.toNat = k + 1 := ⟨a1.toNat - 1, by omega⟩
+  rw [hk, litBlocksAt]
+  by_cases hm : 1 < a1.toNat
+  · obtain ⟨ret, hc⟩ := hmoreT (by rw [hrv]; exact hm)
+    rw [hC.2.2.1] at hc
+    simp only [List.map_cons, List.map_nil, List.cons_append, List.nil_append] at hc
+    have hcall := hc (by rw [hrv, toNat_sub_one _ (by omega)]; omega)
+    rw [hrv, toNat_sub_one _ (by omega), hk, Nat.add_sub_cancel, hq2v, hqv, hwbv, hwd0v, hwd1v, hwd2v,
+      hwd3v] at hcall
+    simp only [Nat.add_zero, show 2 + 5 = 7 from rfl, show 2 + 6 = 8 from rfl, show 2 + 7 = 9 from rfl,
+      show 2 + 8 = 10 from rfl, hc0, hc5, hc6, hc7, hc8] at hcall
+    refine ⟨?_, ⟨_, hstep, hcall.2⟩⟩
+    intro row hrowm
+    simp only [List.mem_cons] at hrowm
+    rcases hrowm with rfl | hrowm
+    · exact hrow
+    · exact hcall.1 row hrowm
+  · have hk0 : k = 0 := by omega
+    subst hk0
+    have hlast := hlastT (by rw [hrv]; exact hm)
+    rw [hwd0v, hwd1v, hwd2v, hwd3v] at hlast
+    simp only [show 2 + 5 = 7 from rfl, show 2 + 6 = 8 from rfl, show 2 + 7 = 9 from rfl,
+      show 2 + 8 = 10 from rfl, hc5, hc6, hc7, hc8] at hlast
+    refine ⟨?_, ⟨_, hstep, by simp only [litBlocksAt, HashChain]; exact hlast⟩⟩
+    intro row hrowm
+    simp only [litBlocksAt, List.mem_cons, List.not_mem_nil, or_false] at hrowm
+    rw [hrowm]; exact hrow
+
+theorem add_two_one (q : BitVec 64) : q + 2#64 + 1#64 = q + 3#64 := by
+  rw [BitVec.add_assoc]; rfl
+
+set_option maxRecDepth 8000 in
+theorem runs_satisfies (book : SemBook) (ids : ReqIds) (hids : ids.Small) (sponge : SpongeRel)
+    (C : BookContracts book) (hC : ids.Agrees sponge C) :
+    RegionSatisfiesContract book sponge C (runsSrc ids) := by
+  apply regionSatisfiesContract_of_bwp
+  intro mem a0 a1 cs hcs V es₁ hv0 hv1 hvc
+  obtain ⟨base, tb, h0, h1, h2, h3, d0, d1, d2, d3, rfl⟩ :
+      ∃ base tb h0 h1 h2 h3 d0 d1 d2 d3, cs = [base, tb, h0, h1, h2, h3, d0, d1, d2, d3] := by
+    match cs, hcs with
+    | [a, b, c, d, e, f, g, h, i, j], _ => exact ⟨a, b, c, d, e, f, g, h, i, j, rfl⟩
+  have hc0 : V 2 = base := hvc 0 (by decide)
+  have hc1 : V 3 = tb := hvc 1 (by decide)
+  have hc2 : V 4 = h0 := hvc 2 (by decide)
+  have hc3 : V 5 = h1 := hvc 3 (by decide)
+  have hc4 : V 6 = h2 := hvc 4 (by decide)
+  have hc5 : V 7 = h3 := hvc 5 (by decide)
+  have hc6 : V 8 = d0 := hvc 6 (by decide)
+  have hc7 : V 9 = d1 := hvc 7 (by decide)
+  have hc8 : V 10 = d2 := hvc 8 (by decide)
+  have hc9 : V 11 = d3 := hvc 9 (by decide)
+  rw [hC.2.2.2]
+  unfold runsProg
+  refine (SemBWP.of_semWP (wp_arg0W _ (by omega))).step ?_
+  intro q n1 es1 _ ⟨rfl, rfl, _, _, hqv⟩
+  refine (SemBWP.of_semWP (wp_arg1W _ (by omega))).step ?_
+  intro r n2 es2 _ ⟨rfl, rfl, _, _, hrv⟩
+  refine (SemBWP.of_semWP (wp_carryInW 0 _ (by omega))).step ?_
+  intro wb _ _ _ ⟨rfl, rfl, hwb, _, hwbv⟩
+  refine (SemBWP.of_semWP (wp_carryInW 1 _ (by omega))).step ?_
+  intro wtb _ _ _ ⟨rfl, rfl, hwtb, _, hwtbv⟩
+  refine (SemBWP.of_semWP (wp_carryInW 2 _ (by omega))).step ?_
+  intro wh0 _ _ _ ⟨rfl, rfl, hwh0, _, hwh0v⟩
+  refine (SemBWP.of_semWP (wp_carryInW 3 _ (by omega))).step ?_
+  intro wh1 _ _ _ ⟨rfl, rfl, hwh1, _, hwh1v⟩
+  refine (SemBWP.of_semWP (wp_carryInW 4 _ (by omega))).step ?_
+  intro wh2 _ _ _ ⟨rfl, rfl, hwh2, _, hwh2v⟩
+  refine (SemBWP.of_semWP (wp_carryInW 5 _ (by omega))).step ?_
+  intro wh3 _ _ _ ⟨rfl, rfl, hwh3, _, hwh3v⟩
+  refine (SemBWP.of_semWP (wp_carryInW 6 _ (by omega))).step ?_
+  intro wd0 _ _ _ ⟨rfl, rfl, hwd0, _, hwd0v⟩
+  refine (SemBWP.of_semWP (wp_carryInW 7 _ (by omega))).step ?_
+  intro wd1 _ _ _ ⟨rfl, rfl, hwd1, _, hwd1v⟩
+  refine (SemBWP.of_semWP (wp_carryInW 8 _ (by omega))).step ?_
+  intro wd2 _ _ _ ⟨rfl, rfl, hwd2, _, hwd2v⟩
+  refine (SemBWP.of_semWP (wp_carryInW 9 _ (by omega))).step ?_
+  intro wd3 _ _ _ ⟨rfl, rfl, hwd3, _, hwd3v⟩
+  rw [hv0] at hqv
+  rw [hv1] at hrv
+  refine (bwp_consReadW (p := q.toConsPtr) (by show q.id < _; omega)).step ?_
+  intro pl n3 es3 _ ⟨hn3, hpl1, hpl2, hplT, _⟩
+  refine (SemBWP.of_semWP (wp_addKW (by omega))).step ?_
+  intro q1 n4 es4 _ ⟨hn4, hq1, _, hq1v⟩
+  refine (bwp_consReadW (p := q1.toConsPtr) (by exact hq1)).step ?_
+  intro sk n5 es5 _ ⟨hn5, hsk1, hsk2, hskT, _⟩
+  refine (SemBWP.of_semWP (wp_addKW (by omega))).step ?_
+  intro q2 n6 es6 _ ⟨hn6, hq2, _, hq2v⟩
+  refine (bwp_consReadW (p := q2.toConsPtr) (by exact hq2)).step ?_
+  intro ca n7 es7 _ ⟨hn7, hca1, hca2, hcaT, _⟩
+  refine (SemBWP.of_semWP (wp_addKW (by omega))).step ?_
+  intro q3 n8 es8 _ ⟨hn8, hq3, _, hq3v⟩
+  refine (bwp_consReadW (p := q3.toConsPtr) (by exact hq3)).step ?_
+  intro cb n9 es9 _ ⟨hn9, hcb1, hcb2, hcbT, _⟩
+  refine (SemBWP.of_semWP (wp_constW _)).step ?_
+  intro lim n10 es10 _ ⟨hn10, hlim, _, hlimv⟩
+  refine (SemBWP.of_semWP (wp_requireLtW (by omega) (by omega))).step ?_
+  intro _ n11 es11 _ ⟨hn11, _, hposlt⟩
+  refine (SemBWP.of_semWP (wp_requireLtW (by omega) (by omega))).step ?_
+  intro _ n12 es12 _ ⟨hn12, _, hlenlt⟩
+  refine (SemBWP.of_semWP (wp_constW _)).step ?_
+  intro c16 n13 es13 _ ⟨hn13, hc16, _, hc16v⟩
+  refine (SemBWP.of_semWP (wp_requireLtW (by omega) (by omega))).step ?_
+  intro _ n14 es14 _ ⟨hn14, _, hstlt⟩
+  refine (SemBWP.of_semWP (wp_constW _)).step ?_
+  intro z n15 es15 _ ⟨hn15, hz, _, hzv⟩
+  refine (SemBWP.of_semWP (wp_requireEqW (by omega) (by omega))).step ?_
+  intro _ n16 es16 _ ⟨hn16, _, hkind⟩
+  refine (SemBWP.of_semWP (wp_shrW (by omega))).step ?_
+  intro cq n17 es17 _ ⟨hn17, hcq, _, hcqv⟩
+  refine (SemBWP.of_semWP (wp_addW (by omega) (by omega))).step ?_
+  intro p n18 es18 _ ⟨hn18, hp, _, hpv⟩
+  refine (SemBWP.of_semWP (wp_constW _)).step ?_
+  intro m15 n19 es19 _ ⟨hn19, hm15, _, hm15v⟩
+  refine (SemBWP.of_semWP (wp_andW (by omega) (by omega))).step ?_
+  intro lo n20 es20 _ ⟨hn20, hlo, _, hlov⟩
+  refine (SemBWP.of_semWP (wp_constW _)).step ?_
+  intro pid n21 es21 _ ⟨hn21, hpid, _, hpidv⟩
+  refine (bwp_callW (by omega) (by omega) (by omega) (by
+    intro w hw; simp only [List.mem_cons, List.not_mem_nil, or_false] at hw
+    rcases hw with rfl | rfl | rfl <;> omega)).step ?_
+  intro sret n22 es22 _ ⟨hn22, hs, hsT, _⟩
+  refine (SemBWP.of_semWP (wp_requireEqW (by omega) (by omega))).step ?_
+  intro _ n23 es23 _ ⟨hn23, _, hseq⟩
+  refine (bwp_hash8W (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
+    (by omega)).step ?_
+  intro gg n24 es24 _ ⟨hn24, hg0, hg1, hg2, hg3, hgT⟩
+  refine (bwp_hash8W (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
+    (by omega)).step ?_
+  intro kk n25 es25 _ ⟨hn25, hk0, hk1, hk2, hk3, hkT⟩
+  refine (SemBWP.of_semWP (wp_addKW (by omega))).step ?_
+  intro q4 n26 es26 _ ⟨hn26, hq4, _, hq4v⟩
+  refine (bwp_chainTailW hids.2.2.2 (by omega) (by omega)
+    (by intro w hw; simp only [List.mem_cons, List.not_mem_nil, or_false] at hw
+        rcases hw with rfl | rfl <;> omega)
+    (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)).step ?_
+  intro _ n27 es27 _ ⟨hn27, hmoreT, hlastT⟩
+  refine SemBWP.pure (fun _ _ _ => ?_)
+  -- the contract
+  show runsC sponge mem a0 a1 [base, tb, h0, h1, h2, h3, d0, d1, d2, d3] _
+  intro htab hr1
+  have hplq := hplT rfl
+  have hskq := hskT rfl
+  have hcaq := hcaT rfl
+  have hcbq := hcbT rfl
+  change V pl.1.id = (mem (V q.id)).1 ∧ V pl.2.id = (mem (V q.id)).2 at hplq
+  change V sk.1.id = (mem (V q1.id)).1 ∧ V sk.2.id = (mem (V q1.id)).2 at hskq
+  change V ca.1.id = (mem (V q2.id)).1 ∧ V ca.2.id = (mem (V q2.id)).2 at hcaq
+  change V cb.1.id = (mem (V q3.id)).1 ∧ V cb.2.id = (mem (V q3.id)).2 at hcbq
+  rw [hqv] at hplq
+  rw [hq1v, hqv] at hskq
+  rw [hq2v, hqv] at hcaq
+  rw [hq3v, hqv, ← add_two_one] at hcbq
+  have hpos : (V pl.1.id).toNat < 2 ^ 60 := by
+    have := hposlt rfl; rw [hlimv] at this; simpa using this
+  have hlen : (V pl.2.id).toNat < 2 ^ 60 := by
+    have := hlenlt rfl; rw [hlimv] at this; simpa using this
+  have hst : (V sk.1.id).toNat < 16 := by
+    have := hstlt rfl; rw [hc16v] at this; simpa using this
+  have hkd : V sk.2.id = 0#64 := by rw [hkind rfl, hzv]
+  -- the run through the scanner
+  have hsC := hsT rfl rfl
+  simp only [hpidv, toNat_id _ hids.1.1, hC.1.1, partC, List.map_cons, List.map_nil] at hsC
+  have hloN : (V lo.id).toNat = (V pl.1.id).toNat % 16 := by
+    rw [hlov, hm15v, BitVec.toNat_and, show (15#64).toNat = 2 ^ 4 - 1 from rfl,
+      Nat.and_two_pow_sub_one_eq_mod]
+  have hpE : V p.id = base + BitVec.ofNat 64 ((V pl.1.id).toNat / 16) := by
+    rw [hpv, hwbv, hc0, hcqv]
+    congr 1
+    apply BitVec.eq_of_toNat_eq
+    rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow, BitVec.toNat_ofNat,
+      Nat.mod_eq_of_lt (by omega)]
+    rfl
+  have htb' : TableOk mem (V wtb.id) := by rw [hwtbv, hc1]; exact htab
+  have hsv := hsC strScanStep strScanStep_lt htb' hst (by rw [hloN]; omega) (by omega)
+  rw [hloN, hpE, ← streamBytes_cell] at hsv
+  have hrun : strScanRun (V sk.1.id).toNat (streamBytes mem base (V pl.1.id).toNat (V pl.2.id).toNat) =
+      (V sk.1.id).toNat := by
+    have heq := hseq rfl
+    rw [hsv] at heq
+    have := congrArg BitVec.toNat heq
+    rw [toNat_scanRun strScanStep strScanStep_lt _ hst] at this
+    exact this
+  have hrunOk : RunOk mem base (quad mem a0) := by
+    simp only [RunOk, quad, List.getD_cons_zero, List.getD_cons_succ]
+    rw [← hplq.1, ← hplq.2, ← hskq.1, ← hskq.2]
+    exact ⟨hpos, hlen, hst, hkd, hrun⟩
+  have hstep1 : SpongeStep sponge ([h0, h1, h2, h3] ++ quad mem a0)
+      [V gg.1.id, V gg.2.1.id, V gg.2.2.1.id, V gg.2.2.2.id] := by
+    obtain ⟨rep, hsp, e0, e1, e2, e3⟩ := hgT rfl
+    refine ⟨rep, ?_, by rw [e0, e1, e2, e3]⟩
+    rw [hwh0v, hwh1v, hwh2v, hwh3v, hplq.1, hplq.2, hskq.1, hskq.2] at hsp
+    simp only [show 2 + 2 = 4 from rfl, show 2 + 3 = 5 from rfl, show 2 + 4 = 6 from rfl,
+      show 2 + 5 = 7 from rfl, hc2, hc3, hc4, hc5] at hsp
+    simpa [quad] using hsp
+  have hstep2 : SpongeStep sponge ([V gg.1.id, V gg.2.1.id, V gg.2.2.1.id, V gg.2.2.2.id] ++ quad mem (a0 + 2#64))
+      [V kk.1.id, V kk.2.1.id, V kk.2.2.1.id, V kk.2.2.2.id] := by
+    obtain ⟨rep, hsp, e0, e1, e2, e3⟩ := hkT rfl
+    refine ⟨rep, ?_, by rw [e0, e1, e2, e3]⟩
+    rw [hcaq.1, hcaq.2, hcbq.1, hcbq.2] at hsp
+    simpa [quad] using hsp
+  obtain ⟨k, hk⟩ : ∃ k, a1.toNat = k + 1 := ⟨a1.toNat - 1, by omega⟩
+  rw [hk, runPairsAt]
+  simp only [List.flatMap_cons, pairBlocks, List.cons_append, List.nil_append]
+  by_cases hm : 1 < a1.toNat
+  · obtain ⟨ret, hc⟩ := hmoreT (by rw [hrv]; exact hm)
+    rw [hC.2.2.2] at hc
+    simp only [List.map_cons, List.map_nil, List.cons_append, List.nil_append] at hc
+    rw [hwbv, hwtbv, hc0, hc1] at hc
+    have hcall := hc htab (by rw [hrv, toNat_sub_one _ (by omega)]; omega)
+    rw [hrv, toNat_sub_one _ (by omega), hk, Nat.add_sub_cancel, hq4v, hqv, hwd0v, hwd1v, hwd2v,
+      hwd3v] at hcall
+    simp only [show 2 + 6 = 8 from rfl, show 2 + 7 = 9 from rfl, show 2 + 8 = 10 from rfl,
+      show 2 + 9 = 11 from rfl, hc6, hc7, hc8, hc9] at hcall
+    refine ⟨?_, ⟨_, hstep1, _, hstep2, hcall.2⟩⟩
+    intro pr hprm
+    simp only [List.mem_cons] at hprm
+    rcases hprm with rfl | hprm
+    · exact hrunOk
+    · exact hcall.1 pr hprm
+  · have hk0 : k = 0 := by omega
+    subst hk0
+    have hlast := hlastT (by rw [hrv]; exact hm)
+    rw [hwd0v, hwd1v, hwd2v, hwd3v] at hlast
+    simp only [show 2 + 6 = 8 from rfl, show 2 + 7 = 9 from rfl, show 2 + 8 = 10 from rfl,
+      show 2 + 9 = 11 from rfl, hc6, hc7, hc8, hc9] at hlast
+    refine ⟨?_, ⟨_, hstep1, _, hstep2, by simp only [runPairsAt, List.flatMap_nil, HashChain]; exact hlast⟩⟩
+    intro pr hprm
+    simp only [runPairsAt, List.mem_cons, List.not_mem_nil, or_false] at hprm
+    rw [hprm]; exact hrunOk
+
+set_option maxRecDepth 8000 in
+theorem check_satisfiesR (book : SemBook) (ids : ReqIds) (hids : ids.Small) (sponge : SpongeRel)
+    (C : BookContracts book) (hC : ids.Agrees sponge C) :
+    RegionSatisfiesContract book sponge C (checkSrcR ids) := by
+  apply regionSatisfiesContract_of_bwp
+  intro mem a0 a1 cs hcs V es₁ hv0 hv1 hvc
+  obtain ⟨tb, rfl⟩ : ∃ tb, cs = [tb] := by
+    match cs, hcs with
+    | [tb], _ => exact ⟨tb, rfl⟩
+  have hc0 : V 2 = tb := hvc 0 (by decide)
+  rw [hC.2.1]
+  unfold checkProgR
+  refine (SemBWP.of_semWP (wp_arg0W _ (by omega))).step ?_
+  intro bw n1 es1 _ ⟨rfl, rfl, _, _, hbv⟩
+  refine (SemBWP.of_semWP (wp_arg1W _ (by omega))).step ?_
+  intro lw n2 es2 _ ⟨rfl, rfl, _, _, hlv⟩
+  refine (SemBWP.of_semWP (wp_carryInW 0 _ (by omega))).step ?_
+  intro wtb _ _ _ ⟨rfl, rfl, hwtb, _, hwtbv⟩
+  rw [hv0] at hbv
+  rw [hv1] at hlv
+  refine (SemBWP.of_semWP (wp_constW _)).step ?_
+  intro z n3 es3 _ ⟨hn3, hz, _, hzv⟩
+  refine (bwp_consReadW (p := lw.toConsPtr) (by show lw.id < _; omega)).step ?_
+  intro tn n4 es4 _ ⟨hn4, htn1, htn2, htnT, _⟩
+  refine (SemBWP.of_semWP (wp_addKW (by omega))).step ?_
+  intro l1 n5 es5 _ ⟨hn5, hl1, _, hl1v⟩
+  refine (bwp_consReadW (p := l1.toConsPtr) (by exact hl1)).step ?_
+  intro cnt n6 es6 _ ⟨hn6, hcnt1, hcnt2, hcntT, _⟩
+  refine (SemBWP.of_semWP (wp_addKW (by omega))).step ?_
+  intro l2 n7 es7 _ ⟨hn7, hl2, _, hl2v⟩
+  refine (bwp_consReadW (p := l2.toConsPtr) (by exact hl2)).step ?_
+  intro ma n8 es8 _ ⟨hn8, hma1, hma2, hmaT, _⟩
+  refine (SemBWP.of_semWP (wp_addKW (by omega))).step ?_
+  intro l3 n9 es9 _ ⟨hn9, hl3, _, hl3v⟩
+  refine (bwp_consReadW (p := l3.toConsPtr) (by exact hl3)).step ?_
+  intro mb n10 es10 _ ⟨hn10, hmb1, hmb2, hmbT, _⟩
+  refine (SemBWP.of_semWP (wp_addKW (by omega))).step ?_
+  intro l4 n11 es11 _ ⟨hn11, hl4, _, hl4v⟩
+  refine (bwp_hashReadW (p := l4.toHashPtr) (by exact hl4)).step ?_
+  intro dd n12 es12 _ ⟨hn12, hd0, hd1, hd2, hd3, hdT, _⟩
+  refine (SemBWP.of_semWP (wp_constW _)).step ?_
+  intro lim n13 es13 _ ⟨hn13, hlim, _, hlimv⟩
+  refine (SemBWP.of_semWP (wp_requireLtW (by omega) (by omega))).step ?_
+  intro _ n14 es14 _ ⟨hn14, _, hnl1⟩
+  refine (SemBWP.of_semWP (wp_requireLtW (by omega) (by omega))).step ?_
+  intro _ n15 es15 _ ⟨hn15, _, hnllt⟩
+  refine (SemBWP.of_semWP (wp_requireLtW (by omega) (by omega))).step ?_
+  intro _ n16 es16 _ ⟨hn16, _, hnrlt⟩
+  refine (bwp_hash8W (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
+    (by omega)).step ?_
+  intro hh n17 es17 _ ⟨hn17, hh0, hh1, hh2, hh3, hhT⟩
+  refine (SemBWP.of_semWP (wp_addKW (by omega))).step ?_
+  intro l6 n18 es18 _ ⟨hn18, hl6, _, hl6v⟩
+  refine (SemBWP.of_semWP (wp_constW _)).step ?_
+  intro lid n19 es19 _ ⟨hn19, hlid, _, hlidv⟩
+  refine (bwp_callW (by omega) (by omega) (by omega) (by
+    intro w hw; simp only [List.mem_cons, List.not_mem_nil, or_false] at hw
+    rcases hw with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> omega)).step ?_
+  intro lret n20 es20 _ ⟨hn20, _, hlT, _⟩
+  refine (SemBWP.of_semWP (wp_shlW (by omega))).step ?_
+  intro nl2 n21 es21 _ ⟨hn21, hnl2, _, hnl2v⟩
+  refine (SemBWP.of_semWP (wp_addW (by omega) (by omega))).step ?_
+  intro qr n22 es22 _ ⟨hn22, hqr, _, hqrv⟩
+  refine (SemBWP.of_semWP (wp_neZeroW (by omega))).step ?_
+  intro nz n23 es23 _ ⟨hn23, hnz, _, hnzv⟩
+  refine (SemBWP.of_semWP (wp_constW _)).step ?_
+  intro rid n24 es24 _ ⟨hn24, hrid, _, hridv⟩
+  refine bwp_guardCall (by omega) (by omega) (by omega) (by omega) (by
+    intro w hw; simp only [List.mem_cons, List.not_mem_nil, or_false] at hw
+    rcases hw with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> omega) ?_
+  intro rret n25 es25 hn25 _ hrT _
+  refine (SemBWP.of_semWP (wp_muxW (by omega) (by omega) (by omega))).step ?_
+  intro t0 n26 es26 _ ⟨hn26, ht0, _, ht0v⟩
+  refine (SemBWP.of_semWP (wp_requireEqW (by omega) (by omega))).step ?_
+  intro _ n27 es27 _ ⟨hn27, _, hq0⟩
+  refine (SemBWP.of_semWP (wp_muxW (by omega) (by omega) (by omega))).step ?_
+  intro t1 n28 es28 _ ⟨hn28, ht1, _, ht1v⟩
+  refine (SemBWP.of_semWP (wp_requireEqW (by omega) (by omega))).step ?_
+  intro _ n29 es29 _ ⟨hn29, _, hq1⟩
+  refine (SemBWP.of_semWP (wp_muxW (by omega) (by omega) (by omega))).step ?_
+  intro t2 n30 es30 _ ⟨hn30, ht2, _, ht2v⟩
+  refine (SemBWP.of_semWP (wp_requireEqW (by omega) (by omega))).step ?_
+  intro _ n31 es31 _ ⟨hn31, _, hq2⟩
+  refine (SemBWP.of_semWP (wp_muxW (by omega) (by omega) (by omega))).step ?_
+  intro t3 n32 es32 _ ⟨hn32, ht3, _, ht3v⟩
+  refine (SemBWP.of_semWP (wp_requireEqW (by omega) (by omega))).step ?_
+  intro _ n33 es33 _ ⟨hn33, _, hq3⟩
+  refine SemBWP.pure (fun _ _ _ => ?_)
+  -- the contract
+  show checkC sponge mem a0 a1 [tb] _
+  intro htab
+  refine ⟨by rw [hl4v, hlv], ?_⟩
+  have htnq := htnT rfl
+  have hcntq := hcntT rfl
+  have hmaq := hmaT rfl
+  have hmbq := hmbT rfl
+  have hdq := hdT rfl
+  change V tn.1.id = (mem (V lw.id)).1 ∧ V tn.2.id = (mem (V lw.id)).2 at htnq
+  change V cnt.1.id = (mem (V l1.id)).1 ∧ V cnt.2.id = (mem (V l1.id)).2 at hcntq
+  change V ma.1.id = (mem (V l2.id)).1 ∧ V ma.2.id = (mem (V l2.id)).2 at hmaq
+  change V mb.1.id = (mem (V l3.id)).1 ∧ V mb.2.id = (mem (V l3.id)).2 at hmbq
+  change V dd.1.id = (mem (V l4.id)).1 ∧ V dd.2.1.id = (mem (V l4.id)).2 ∧
+    V dd.2.2.1.id = (mem (V l4.id ^^^ 1#64)).1 ∧ V dd.2.2.2.id = (mem (V l4.id ^^^ 1#64)).2 at hdq
+  rw [hlv] at htnq
+  rw [hl1v, hlv] at hcntq
+  rw [hl2v, hlv] at hmaq
+  rw [hl3v, hlv] at hmbq
+  rw [hl4v, hlv] at hdq
+  have hnl1' : 1 ≤ (V cnt.1.id).toNat := by
+    have := hnl1 rfl; rw [hzv] at this; simp at this; omega
+  have hnl' : (V cnt.1.id).toNat < 2 ^ 60 := by
+    have := hnllt rfl; rw [hlimv] at this; simpa using this
+  have hnr' : (V cnt.2.id).toNat < 2 ^ 60 := by
+    have := hnrlt rfl; rw [hlimv] at this; simpa using this
+  -- the literal rows
+  have hlC := hlT rfl rfl
+  simp only [hlidv, toNat_id _ hids.2.2.1, hC.2.2.1, litsC, List.map_cons, List.map_nil] at hlC
+  have hl := hlC hnl1'
+  rw [hl6v, hlv, hbv] at hl
+  -- the header step
+  have hstep0 : SpongeStep sponge ([0#64, 0#64, 0#64, 0#64] ++ quad mem a1)
+      [V hh.1.id, V hh.2.1.id, V hh.2.2.1.id, V hh.2.2.2.id] := by
+    obtain ⟨rep, hsp, e0, e1, e2, e3⟩ := hhT rfl
+    refine ⟨rep, ?_, by rw [e0, e1, e2, e3]⟩
+    rw [hzv, htnq.1, htnq.2, hcntq.1, hcntq.2] at hsp
+    simpa [quad] using hsp
+  have hqrE : V qr.id = a1 + 6#64 + BitVec.ofNat 64 (2 * (V cnt.1.id).toNat) := by
+    rw [hqrv, hl6v, hlv, hnl2v]
+    congr 1
+  have hD : [V dd.1.id, V dd.2.1.id, V dd.2.2.1.id, V dd.2.2.2.id] = digestAt mem (a1 + 4#64) := by
+    simp only [digestAt, hdq.1, hdq.2.1, hdq.2.2.1, hdq.2.2.2]
+  have hruns : (∀ pr ∈ runPairsAt mem (a1 + 6#64 + BitVec.ofNat 64 (2 * (V cnt.1.id).toNat))
+        (V cnt.2.id).toNat, RunOk mem a0 pr.1) ∧
+      HashChain sponge [V ma.1.id, V ma.2.id, V mb.1.id, V mb.2.id]
+        ((runPairsAt mem (a1 + 6#64 + BitVec.ofNat 64 (2 * (V cnt.1.id).toNat)) (V cnt.2.id).toNat).flatMap
+          pairBlocks) [V dd.1.id, V dd.2.1.id, V dd.2.2.1.id, V dd.2.2.2.id] := by
+    by_cases hnr0 : (V cnt.2.id).toNat = 0
+    · have hz' : V cnt.2.id = 0#64 := BitVec.eq_of_toNat_eq (by rw [hnr0]; rfl)
+      have hb : (V nz.id).getLsbD 0 = false := by rw [hnzv, maskOf_getLsbD_zero]; simp [hz']
+      have e0 := hq0 rfl
+      have e1 := hq1 rfl
+      have e2 := hq2 rfl
+      have e3 := hq3 rfl
+      rw [ht0v, hb] at e0
+      rw [ht1v, hb] at e1
+      rw [ht2v, hb] at e2
+      rw [ht3v, hb] at e3
+      simp only [Bool.false_eq_true, ↓reduceIte] at e0 e1 e2 e3
+      rw [hnr0]
+      refine ⟨fun pr h => by simp [runPairsAt] at h, ?_⟩
+      simp only [runPairsAt, List.flatMap_nil, HashChain, e0, e1, e2, e3]
+    · have hz' : V cnt.2.id ≠ 0#64 := fun h => hnr0 (by rw [h]; rfl)
+      have hb : (V nz.id).getLsbD 0 = true := by rw [hnzv, maskOf_getLsbD_zero]; simp [hz']
+      have hrC := hrT hb
+      simp only [hridv, toNat_id _ hids.2.2.2, hC.2.2.2, runsC, List.map_cons, List.map_nil] at hrC
+      rw [hqrE, hwtbv, hc0, hbv] at hrC
+      exact hrC htab (by omega)
+  have e1 : (mem (a1 + 1#64)).1 = V cnt.1.id := hcntq.1.symm
+  have e2 : (mem (a1 + 1#64)).2 = V cnt.2.id := hcntq.2.symm
+  simp only [ReqChecked, layoutBlocksAt, e1, e2]
+  rw [← hD]
+  exact ⟨hnl1', hnl', hnr', hl.1, hruns.1, _, hstep0, hashChain_append sponge _ _ _ _ _ hl.2 hruns.2⟩
+
+/-! ## 8. The request book -/
+
+/-- The ids of `reqBook`: the entry `0`, the text regions `1 .. 3`, the request regions `4 .. 6`. -/
+def reqIds : ReqIds := { text := strIds, check := 4, lits := 5, runs := 6 }
+
+theorem reqIds_small : reqIds.Small := ⟨strIds_small, by decide, by decide, by decide⟩
+
+/-- `req_main` (0, entry) on `(base, lay)`: anchors the scanner's table at cell `0` and checks the
+request; returns the hash record of the layout's digest. -/
+def mainProg : SemM (W .u64) := do
+  let base ← arg0W
+  let lay ← arg1W
+  let z ← constW 0#64
+  let _ ← callRow0W reqIds.text.table z z [z]
+  let cid ← constW (BitVec.ofNat 64 reqIds.check)
+  callW cid base lay [z]
+
+def mainSrc : SemSrc := SemM.region 0 "req_main" 1 mainProg
+
+/-- The request book: one book for every call template and every choice of hidden lengths. -/
+def reqBook : SemBook :=
+  { name := "witnessed_call_request", hashKind := .turboShake12, rootMode := .arenaHashPtr,
+    srcs := [mainSrc, scanPartSrc strIds, scanFullSrc strIds, tableSrc strIds.table strScanStep,
+      checkSrcR reqIds, litsSrc reqIds, runsSrc reqIds] }
+
+def mainC (sponge : SpongeRel) : RegionContract
+  | mem, base, lay, [], ret => ret = lay + 4#64 ∧ ReqChecked sponge mem base lay
+  | _, _, _, _, _ => True
+
+def reqContracts (sponge : SpongeRel) : BookContracts reqBook :=
+  textContracts strIds fun k => if k = 0 then mainC sponge else if k = 4 then checkC sponge
+    else if k = 5 then litsC sponge else if k = 6 then runsC sponge else fun _ _ _ _ _ => True
+
+theorem reqContracts_agrees (sponge : SpongeRel) : reqIds.Agrees sponge (reqContracts sponge) := by
+  refine ⟨textContracts_agrees _ _ (by decide) (by decide) (by decide), ?_, ?_, ?_⟩ <;>
+    simp [reqContracts, textContracts, reqIds, strIds]
+
+theorem reqContracts_main (sponge : SpongeRel) : reqContracts sponge 0 = mainC sponge := by
+  simp [reqContracts, textContracts, strIds]
+
+theorem main_satisfies (sponge : SpongeRel) :
+    RegionSatisfiesContract reqBook sponge (reqContracts sponge) mainSrc := by
+  unfold mainSrc
+  refine regionSatisfiesContract_of_bwp0 reqBook sponge _ 0 "req_main" 1 mainProg ?_
+  intro mem a0 a1 V es₁ hv0 hv1
+  rw [reqContracts_main]
+  unfold mainProg
   refine (SemBWP.of_semWP (wp_arg0W _ (by omega))).step ?_
   intro bw n1 es1 _ ⟨hn1e, _, _, _, hbv⟩
   refine (SemBWP.of_semWP (wp_arg1W _ (by omega))).step ?_
-  intro _ n2 es2 _ ⟨hn2e, _, _, _, _⟩
-  rw [h0] at hbv
+  intro lw n2 es2 _ ⟨hn2e, _, _, _, hlv⟩
+  rw [hv0] at hbv
+  rw [hv1] at hlv
   refine (SemBWP.of_semWP (wp_constW _)).step ?_
   intro z n3 es3 _ ⟨hn3, hz, _, hzv⟩
   refine (bwp_callRow0W (by omega) (by omega) (by
     intro w hw; simp only [List.mem_cons, List.not_mem_nil, or_false] at hw; subst hw; omega)).step ?_
   intro _ n4 es4 _ ⟨hn4, _, htT, _⟩
-  refine (bwp_callRow0W (by omega) (by omega) (by intro w hw; simp at hw)).step ?_
-  intro _ n5 es5 _ ⟨hn5, _, hlT, _⟩
+  refine (SemBWP.of_semWP (wp_constW _)).step ?_
+  intro cid n5 es5 _ ⟨hn5, hcid, _, hcidv⟩
+  refine (bwp_callW (by omega) (by omega) (by omega) (by
+    intro w hw; simp only [List.mem_cons, List.not_mem_nil, or_false] at hw; subst hw; omega)).weaken ?_
+  intro ret n6 es6 _ ⟨hn6, _, hcT, _⟩
+  show mainC sponge mem a0 a1 [] _
   have htabC := htT rfl rfl
-  simp only [show (BitVec.ofNat 64 3).toNat = 3 from rfl, textContracts, List.map_cons, List.map_nil,
-    hzv] at htabC
-  have htab : TableOk mem 0#64 := by
-    intro v hv
-    exact htabC (by decide) v (Nat.zero_le _) hv
-  have hlitC := hlT rfl rfl
-  simp only [show (BitVec.ofNat 64 4).toNat = 4 from rfl, textContracts, litChain, List.map_nil,
-    hzv] at hlitC
-  have hrows : ∀ row ∈ litRows ps, RowOk mem a0 row := by
-    intro row hrow
-    obtain ⟨v, hv, rfl⟩ := List.getElem_of_mem hrow
-    have := hlitC (by have := hok.2.2.2.1; cases h : litRows ps <;> simp_all) v (Nat.zero_le _) hv
-    rw [hbv] at this
-    simpa [List.getD_eq_getElem?_getD, hv] using this
-  have hlits := rows_cover_lits mem a0 ps hok hrows
-  refine (bwp_holeChecksW hzv htab (holeList ps) n5 es5 (by omega) (by omega) ?_).step ?_
-  · intro h hh
-    simp only [holeList, List.mem_filterMap] at hh
-    obtain ⟨q, hq, hqh⟩ := hh
-    have hb := offsets_bound ps 0 q hq
-    have := hok.2.2.1
-    obtain ⟨o, p⟩ := q
-    cases p <;> simp at hqh <;> subst hqh <;> simp [RPiece.len] at hb ⊢ <;> omega
-  intro _ n6 es6 _ ⟨hn6, hholes⟩
-  refine SemBWP.pure (fun _ _ _ => ?_)
-  show reqEntry ps mem a0 a1 [] (V z.id)
-  rw [hbv] at hholes
-  obtain ⟨hfill, hutf, hcred, hlen⟩ := layout_of_checks (streamByte mem a0) ps ⟨hok.2.2.2.2.1, hok.2.2.2.2.2.1⟩
-    hlits
-    (fun o i l h => by
-      have := hholes (o, l, 0) (by simp only [holeList, List.mem_filterMap]; exact ⟨_, h, rfl⟩)
-      exact (strScan_iff _ (streamBytes_byteRange _ _ _ _)).mp this)
-    (fun o i l h => by
-      have := hholes (o, l, 14) (by simp only [holeList, List.mem_filterMap]; exact ⟨_, h, rfl⟩)
-      exact (strScan_header_iff _).mp this)
-  exact ⟨_, _, hfill, hutf, hcred, hlen⟩
+  have hk3 : (BitVec.ofNat 64 reqIds.text.table).toNat = reqIds.text.table := by decide
+  rw [hk3, (reqContracts_agrees sponge).1.2.2] at htabC
+  simp only [List.map_cons, List.map_nil, hzv] at htabC
+  have htab : TableOk mem 0#64 := fun v hv => htabC (by decide) v (Nat.zero_le _) hv
+  have hc := hcT rfl rfl
+  simp only [hcidv, toNat_id _ reqIds_small.2.1, (reqContracts_agrees sponge).2.1, checkC,
+    List.map_cons, List.map_nil, hzv, hbv, hlv] at hc
+  exact hc htab
 
-/-! ## 5. The book and its soundness -/
-
-def reqBook (ps : List RPiece) : SemBook :=
-  { name := "witnessed_call_request", hashKind := .keccak256, rootMode := .retWord,
-    srcs := [reqEntrySrc ps, scanPartSrc, scanFullSrc, tableSrc, litChainSrc (litRows ps)] }
+set_option maxRecDepth 100000 in
+theorem reqBook_anchors : checkBookAnchors reqBook 0 = true := by decide +kernel
 
 set_option maxRecDepth 8000 in
-/-- **Soundness of the request check.** For a layout `ps` that `LayoutOk` accepts and whose book
-passes `checkBookAnchors` (both decided on the public layout), on any heap, every run of
-`req_check` on `(base, _)` with status `0` has the stream at cell `base`, over the layout's length,
-equal to the layout filled with UTF-8 strings `σ i` (each escaped form of its layout length) and
-header-safe credentials `cred i`. -/
-theorem reqBook_sound (ps : List RPiece) (hok : LayoutOk ps)
-    (hanch : checkBookAnchors (reqBook ps) 0 = true)
-    (mem : Heap) (sponge : SpongeRel) (rec : SRec)
-    (hsem : BookSem (reqBook ps) mem sponge rec) (hentry : rec.region = 0#64)
+/-- **Soundness of the request book.** On any heap, every run of the entry `req_main` on
+`(base, lay)` that ends with status `0` returns the hash record at `lay + 4` and establishes
+`ReqChecked`: the layout's literal rows and runs in the arena hold of the stream at `base`, and the
+record holds the chain digest of that layout. -/
+theorem reqBook_checked (mem : Heap) (sponge : SpongeRel) (rec : SRec)
+    (hsem : BookSem reqBook mem sponge rec) (hentry : rec.region = 0#64)
     (hcarry : rec.carry = []) (hst : rec.status = 0#64) :
-    ∃ σ cred : Nat → Bytes, streamBytes mem rec.arg0 0 (piecesLen ps) = fillAll σ cred ps ∧
-      (∀ i, Utf8 (σ i)) ∧ (∀ i, HeaderSafe (cred i)) ∧
-      (∀ o i l, (o, RPiece.body i l) ∈ offsets 0 ps → (esc (σ i)).length = l) := by
-  have h := prove_sembook_sound (reqBook ps) 0 hanch sponge
-    (textContracts (reqBook ps) (reqEntry ps) (litChain (litRows ps)))
+    rec.ret = rec.arg1 + 4#64 ∧ ReqChecked sponge mem rec.arg0 rec.arg1 := by
+  have h := prove_sembook_sound reqBook 0 reqBook_anchors sponge (reqContracts sponge)
     (by
       intro src hsrc
-      change src ∈ [reqEntrySrc ps, scanPartSrc, scanFullSrc, tableSrc, litChainSrc (litRows ps)] at hsrc
+      have hA := reqContracts_agrees sponge
+      change src ∈ [mainSrc, scanPartSrc strIds, scanFullSrc strIds, tableSrc strIds.table strScanStep,
+        checkSrcR reqIds, litsSrc reqIds, runsSrc reqIds] at hsrc
       rcases List.mem_cons.mp hsrc with h | h
-      · rw [h]; exact reqEntry_satisfies _ ps hok sponge
+      · rw [h]; exact main_satisfies sponge
       rcases List.mem_cons.mp h with h | h
-      · rw [h]; exact part_satisfies _ _ _ sponge
+      · rw [h]; exact part_satisfies _ _ strIds_small _ hA.1 sponge
       rcases List.mem_cons.mp h with h | h
-      · rw [h]; exact full_satisfies _ _ _ sponge
+      · rw [h]; exact full_satisfies _ _ strIds_small _ hA.1 sponge
       rcases List.mem_cons.mp h with h | h
-      · rw [h]; exact table_satisfies _ _ _ sponge
+      · rw [h]; exact table_satisfies _ _ strIds_small.2.2 _ _ hA.1.2.2 sponge
       rcases List.mem_cons.mp h with h | h
-      · rw [h]; exact litChain_satisfies _ _ _ hok.2.2.2.2.2.2 sponge
+      · rw [h]; exact check_satisfiesR _ _ reqIds_small sponge _ hA
+      rcases List.mem_cons.mp h with h | h
+      · rw [h]; exact lits_satisfies _ _ reqIds_small sponge _ hA
+      rcases List.mem_cons.mp h with h | h
+      · rw [h]; exact runs_satisfies _ _ reqIds_small sponge _ hA
       · exact absurd h List.not_mem_nil)
     mem rec hsem hentry hst
-  rw [hcarry] at h
+  rw [hcarry, reqContracts_main] at h
   exact h
 
-theorem mem_offsets (p : RPiece) : ∀ (ps : List RPiece) (o : Nat), p ∈ ps → ∃ o', (o', p) ∈ offsets o ps
-  | [], _, h => by simp at h
-  | q :: ps, o, h => by
-    simp only [List.mem_cons] at h
-    rcases h with rfl | h
-    · exact ⟨o, by simp [offsets]⟩
-    · obtain ⟨o', h'⟩ := mem_offsets p ps (o + q.len) h
-      exact ⟨o', by simp [offsets, h']⟩
+/-! ## 9. What a checked layout says about the request -/
 
-theorem body_mem_bodyPieces (lens : Nat → Nat) :
-    ∀ (skel : List Piece) (i : Nat), i ∈ skelHoles skel → RPiece.body i (lens i) ∈ bodyPieces lens skel
-  | [], _, h => by simp [skelHoles] at h
-  | .lit _ :: ps, i, h => List.mem_cons_of_mem _ (body_mem_bodyPieces lens ps i h)
-  | .hole j :: ps, i, h => by
-    simp only [skelHoles, List.mem_cons] at h
-    rcases h with rfl | h
-    · simp [bodyPieces]
-    · exact List.mem_cons_of_mem _ (body_mem_bodyPieces lens ps i h)
+/-- What a layout needs for its checks to determine the request: literal positions distinct and
+bytes below `256`, a short request, each hole and credential used once, and counts that fit the
+header (decided on the public layout). -/
+def LayoutOk (ps : List RPiece) : Prop :=
+  ((litBytes 0 ps).map (·.1)).Nodup ∧ (∀ q ∈ litBytes 0 ps, q.2 < 256) ∧ piecesLen ps < 2 ^ 60 ∧
+    (bodyIdx ps).Nodup ∧ (credIdx ps).Nodup ∧ (litBlocks ps).length < 2 ^ 60 ∧
+    (offsets 0 ps).length < 2 ^ 60
 
-/-- **The request a run of `req_check` attests.** For the layout of a call template (request
-line, `Host`, the template's headers with credential values of the given lengths, the body
-skeleton with holes of the given lengths), a run with status `0` has the request stream equal to
-`requestBytes` of the template with some UTF-8 strings in the body's holes and some header-safe
-credentials. -/
-theorem reqBook_requestBytes (method target host : Bytes) (headers : List (Bytes × HeaderValue))
-    (skel : List Piece) (bodyLens credLens : Nat → Nat)
-    (hok : LayoutOk (requestPieces method target host headers skel bodyLens credLens))
-    (hanch : checkBookAnchors (reqBook (requestPieces method target host headers skel bodyLens credLens)) 0 = true)
-    (mem : Heap) (sponge : SpongeRel) (rec : SRec)
-    (hsem : BookSem (reqBook (requestPieces method target host headers skel bodyLens credLens)) mem sponge rec)
-    (hentry : rec.region = 0#64) (hcarry : rec.carry = []) (hst : rec.status = 0#64) :
+instance (ps : List RPiece) : Decidable (LayoutOk ps) := by unfold LayoutOk; infer_instance
+
+/-- **The literal rows of a layout cover its literal bytes.** -/
+theorem lits_of_rows (mem : Heap) (base : BitVec 64) (ps : List RPiece)
+    (hnd : ((litBytes 0 ps).map (·.1)).Nodup) (hlt : ∀ q ∈ litBytes 0 ps, q.2 < 256)
+    (hrows : ∀ row ∈ litBlocks ps, LitOk mem base row) :
+    ∀ q ∈ litBytes 0 ps, streamByte mem base q.1 = q.2 := by
+  intro ⟨p, x⟩ hq
+  have hat := litAt_of_mem p x _ hnd hq
+  have hrow := hrows (litRow (litBytes 0 ps) (p / 16)) (by
+    simp only [litBlocks, List.mem_map]
+    exact ⟨p / 16, List.mem_eraseDups.mpr (List.mem_map.mpr ⟨(p, x), hq, rfl⟩), rfl⟩)
+  have hp : 16 * (p / 16) + p % 16 = p := by omega
+  have hj : p % 16 < 16 := Nat.mod_lt _ (by decide)
+  have hbl := bitsOf_lt ((List.range 16).map fun j => (litAt (litBytes 0 ps) (16 * (p / 16) + j)).isSome)
+  simp only [List.length_map, List.length_range] at hbl
+  have hbit : ((litRow (litBytes 0 ps) (p / 16)).getD 3 0#64).toNat.testBit (p % 16) = true := by
+    simp only [litRow, List.getD_cons_succ, List.getD_cons_zero]
+    rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega), testBit_bitsOf]
+    simp [List.getD_eq_getElem?_getD, hj, hp, hat]
+  have hb := hrow (p % 16) hj hbit
+  simp only [litRow, List.getD_cons_succ, List.getD_cons_zero] at hb
+  rw [← streamByte_shift, hp] at hb
+  show streamByte mem base p = x
+  rw [hb]
+  have he : ∀ j, (litAt (litBytes 0 ps) (16 * (p / 16) + j)).getD 0 < 256 := fun j => litAt_lt _ hlt _
+  by_cases h8 : p % 16 < 8
+  · simp only [h8, ↓reduceIte]
+    rw [byteOf_packW _ (fun k _ => he k) _ (Nat.mod_lt _ (by decide)), Nat.mod_eq_of_lt h8, hp, hat]
+    rfl
+  · simp only [h8, ↓reduceIte]
+    rw [byteOf_packW _ (fun k _ => he (8 + k)) _ (Nat.mod_lt _ (by decide))]
+    have : 8 + p % 16 % 8 = p % 16 := by omega
+    rw [this, hp, hat]
+    rfl
+
+/-- **The runs of a layout are the scanned runs.** -/
+theorem runs_of_pairs (mem : Heap) (base : BitVec 64) (views : Nat → HoleView) (ps : List RPiece)
+    (hlen : piecesLen ps < 2 ^ 60) (hruns : ∀ pr ∈ runPairs views ps, RunOk mem base pr.1) :
+    (∀ o i l, (o, RPiece.body i l) ∈ offsets 0 ps → strScanRun 0 (streamBytes mem base o l) = 0) ∧
+    (∀ o i l, (o, RPiece.cred i l) ∈ offsets 0 ps → strScanRun 14 (streamBytes mem base o l) = 14) := by
+  constructor
+  · intro o i l h
+    have hb := offsets_bound ps 0 _ h
+    simp only [RPiece.len] at hb
+    have := (hruns _ (List.mem_filterMap.mpr ⟨_, h, rfl⟩)).2.2.2.2
+    simp only [List.getD_cons_zero, List.getD_cons_succ, toNat_id o (by omega), toNat_id l (by omega)] at this
+    exact this
+  · intro o i l h
+    have hb := offsets_bound ps 0 _ h
+    simp only [RPiece.len] at hb
+    have := (hruns _ (List.mem_filterMap.mpr ⟨_, h, rfl⟩)).2.2.2.2
+    simp only [List.getD_cons_zero, List.getD_cons_succ, toNat_id o (by omega), toNat_id l (by omega)] at this
+    exact this
+
+theorem pairBlocks_inj : ∀ xs ys : List (List (BitVec 64) × List (BitVec 64)),
+    xs.flatMap pairBlocks = ys.flatMap pairBlocks → xs = ys
+  | [], [], _ => rfl
+  | [], _ :: _, h => by simp [pairBlocks] at h
+  | _ :: _, [], h => by simp [pairBlocks] at h
+  | x :: xs, y :: ys, h => by
+    simp only [List.flatMap_cons, pairBlocks, List.cons_append, List.nil_append, List.cons.injEq] at h
+    obtain ⟨h1, h2, h3⟩ := h
+    rw [pairBlocks_inj xs ys h3, Prod.ext h1 h2]
+
+/-- A layout in the arena equal to a template's layout has its rows and its runs. -/
+theorem layout_split (mem : Heap) (lay : BitVec 64) (views : Nat → HoleView) (ps : List RPiece)
+    (hlb : (litBlocks ps).length < 2 ^ 60) (hrp : (runPairs views ps).length < 2 ^ 60)
+    (h : layoutBlocksAt mem lay = layoutBlocks views ps) :
+    litBlocksAt mem (lay + 6#64) (mem (lay + 1#64)).1.toNat = litBlocks ps ∧
+    runPairsAt mem (lay + 6#64 + BitVec.ofNat 64 (2 * (mem (lay + 1#64)).1.toNat))
+      (mem (lay + 1#64)).2.toNat = runPairs views ps := by
+  simp only [layoutBlocksAt, layoutBlocks, List.cons.injEq, quad] at h
+  obtain ⟨⟨_, _, hnl, hnr, _⟩, hrest⟩ := h
+  have hnlN : (mem (lay + 1#64)).1.toNat = (litBlocks ps).length := by
+    rw [hnl, toNat_id _ (by omega)]
+  have hnrN : (mem (lay + 1#64)).2.toNat = (runPairs views ps).length := by
+    rw [hnr, toNat_id _ (by omega)]
+  have hsplit := List.append_inj hrest (by rw [litBlocksAt_length, hnlN])
+  exact ⟨hsplit.1, pairBlocks_inj _ _ hsplit.2⟩
+
+theorem runPairs_length_le (views : Nat → HoleView) (ps : List RPiece) :
+    (runPairs views ps).length ≤ (offsets 0 ps).length := List.length_filterMap_le _ _
+
+/-- **A checked request is the template's request.** For the layout of a call template (request
+line, `Host`, the template's headers with credential values of the given lengths, the body skeleton
+with each shown hole the shown value and every other hole a run of the given length), if a run of
+`req_check` established `ReqChecked` and the layout in the arena is the template's, then the
+stream over the request's length is `requestBytes` of the template with its body rendered from
+UTF-8 strings that are the shown values where the template shows one, with header-safe
+credentials. Who discharges `hlay`: the verifier, comparing the proof's public digest with
+`chainDigest` of `layoutBlocks` it computes from the template and the lengths (`hashChain_real`),
+under collision resistance of the book's sponge. `hok` and `hshown` are decided on the template. -/
+theorem request_of_checked (method target host : Bytes) (headers : List (Bytes × HeaderValue))
+    (skel : List Piece) (views : Nat → HoleView) (bodyLens credLens : Nat → Nat)
+    (hok : LayoutOk (requestPieces method target host headers skel views bodyLens credLens))
+    (hshown : ∀ i ∈ skelHoles skel, ShownOk views i)
+    (sponge : SpongeRel) (mem : Heap) (base lay : BitVec 64) (hchk : ReqChecked sponge mem base lay)
+    (hlay : layoutBlocksAt mem lay =
+      layoutBlocks views (requestPieces method target host headers skel views bodyLens credLens)) :
     ∃ σ cred : Nat → Bytes,
-      streamBytes mem rec.arg0 0 (piecesLen (requestPieces method target host headers skel bodyLens credLens)) =
+      streamBytes mem base 0 (piecesLen (requestPieces method target host headers skel views bodyLens credLens)) =
         requestBytes method target host headers cred (render σ skel) ∧
-      (∀ i, Utf8 (σ i)) ∧ (∀ i, HeaderSafe (cred i)) := by
-  obtain ⟨σ, cred, hfill, hu, hc, hlen⟩ := reqBook_sound _ hok hanch mem sponge rec hsem hentry hcarry hst
-  refine ⟨σ, cred, ?_, hu, hc⟩
-  rw [hfill, requestPieces_fill]
-  intro i hi
-  obtain ⟨o, ho⟩ := mem_offsets (RPiece.body i (bodyLens i))
-    (requestPieces method target host headers skel bodyLens credLens) 0 (by
-      simp only [requestPieces, List.mem_append]
-      exact Or.inr (body_mem_bodyPieces bodyLens skel i hi))
-  exact hlen o i _ ho
+      (∀ i ∈ skelHoles skel, Utf8 (σ i) ∧ ByteRange (σ i) ∧ ∀ v, views i = .shown v → σ i = v) ∧
+      (∀ i, HeaderSafe (cred i)) := by
+  obtain ⟨hnd, hlt, hlen, hbnd, hcnd, hlb, hof⟩ := hok
+  obtain ⟨_, _, _, hlits, hruns, _⟩ := hchk
+  obtain ⟨hL, hR⟩ := layout_split mem lay views _ hlb
+    (Nat.lt_of_le_of_lt (runPairs_length_le _ _) hof) hlay
+  rw [hL] at hlits
+  rw [hR] at hruns
+  have hlitB := lits_of_rows mem base _ hnd hlt hlits
+  obtain ⟨hb, hc⟩ := runs_of_pairs mem base views _ hlen hruns
+  obtain ⟨hfill, hutf, hbr, hcred, hlens⟩ := layout_of_checks (streamByte mem base) _
+    (fun k => byteOf_lt _ _) ⟨hbnd, hcnd⟩ hlitB
+    (fun o i l h => (strScan_iff _ (streamBytes_byteRange _ _ _ _)).mp (hb o i l h))
+    (fun o i l h => (strScan_header_iff _).mp (hc o i l h))
+  obtain ⟨hreq, hsh⟩ := request_of_layout method target host headers skel views bodyLens credLens _ _
+    (streamBytes mem base 0 _) hfill hlens
+  refine ⟨_, _, hreq, fun i hi => ?_, hcred⟩
+  by_cases hv : ∃ v, views i = .shown v
+  · obtain ⟨v, hv⟩ := hv
+    have hs := hshown i hi
+    unfold ShownOk at hs
+    rw [hv] at hs
+    rw [(hsh i).1 v hv]
+    exact ⟨hs.1, hs.2, fun v' hv' => by rw [hv] at hv'; cases hv'; rfl⟩
+  · have hv' : ∀ v, views i ≠ .shown v := fun v h => hv ⟨v, h⟩
+    rw [(hsh i).2 hv']
+    exact ⟨hutf i, hbr i, fun v h => absurd h (hv' v)⟩
 
-/-! ## 6. The example request (`Example.lean`'s messages body) -/
+/-! ## 10. The digest with the book's sponge -/
+
+open PanZk.Zkvm.SemVmLinks (SpongeReal)
+
+/-- The one-block sponge of a `turboShake12` book on eight words: the first four words of
+`Keccak-p[1600, 12]` of them padded with the domain byte `0x1F`. -/
+def spongeOut (inp : List (BitVec 64)) : List (BitVec 64) :=
+  (List.range 4).map fun j => keccakPRounds 12 12 (sponge64InitState 0x1F fun i => inp.getD i 0#64) j
+
+/-- The chain digest a verifier computes. -/
+def chainDigest : List (BitVec 64) → List (List (BitVec 64)) → List (BitVec 64)
+  | h, [] => h
+  | h, b :: bs => chainDigest (spongeOut (h ++ b)) bs
+
+theorem spongeStep_real (inp out : List (BitVec 64)) (hinp : inp.length = 8)
+    (h : SpongeStep (SpongeReal 12 0x1F) inp out) : out = spongeOut inp := by
+  obtain ⟨rep, ⟨hl, hv⟩, rfl⟩ := h
+  have hinit : sponge64InitState 0x1F (fun i => (inp ++ rep).getD i 0#64) =
+      sponge64InitState 0x1F (fun i => inp.getD i 0#64) := by
+    funext j
+    unfold sponge64InitState
+    split
+    · simp only [List.getD_eq_getElem?_getD]
+      rw [List.getElem?_append_left (by omega)]
+    · rfl
+  have hr : ∀ j < 4, rep.getD j 0#64 =
+      keccakPRounds 12 12 (sponge64InitState 0x1F fun i => inp.getD i 0#64) j := by
+    intro j hj
+    have := hv j hj
+    rw [hinit] at this
+    rw [← this]
+    simp only [List.getD_eq_getElem?_getD]
+    rw [List.getElem?_append_right (by omega), hinp, show 8 + j - 8 = j by omega]
+  rw [hr 0 (by decide), hr 1 (by decide), hr 2 (by decide), hr 3 (by decide)]
+  simp [spongeOut, List.range_succ]
+
+/-- **With the one-block sponge the chain is a function.** -/
+theorem hashChain_real : ∀ (h : List (BitVec 64)) (bs : List (List (BitVec 64))) (d : List (BitVec 64)),
+    h.length = 4 → (∀ b ∈ bs, b.length = 4) → HashChain (SpongeReal 12 0x1F) h bs d →
+      d = chainDigest h bs
+  | h, [], d, _, _, hc => by simp only [HashChain] at hc; rw [hc]; rfl
+  | h, b :: bs, d, hh, hb, ⟨g, hs, hc⟩ => by
+    have hg := spongeStep_real _ _ (by rw [List.length_append, hh, hb b List.mem_cons_self]) hs
+    subst hg
+    exact hashChain_real _ bs d (by simp [spongeOut]) (fun b' hb' => hb b' (List.mem_cons_of_mem _ hb'))
+      hc
+
+theorem quad_length (mem : Heap) (q : BitVec 64) : (quad mem q).length = 4 := rfl
+
+theorem layoutBlocksAt_lengths (mem : Heap) (lay : BitVec 64) :
+    ∀ b ∈ layoutBlocksAt mem lay, b.length = 4 := by
+  have hl : ∀ (q : BitVec 64) (k : Nat), ∀ b ∈ litBlocksAt mem q k, b.length = 4 := by
+    intro q k
+    induction k generalizing q with
+    | zero => simp [litBlocksAt]
+    | succ k ih =>
+      intro b hb
+      simp only [litBlocksAt, List.mem_cons] at hb
+      rcases hb with rfl | hb
+      · rfl
+      · exact ih _ b hb
+  have hr : ∀ (q : BitVec 64) (k : Nat), ∀ b ∈ (runPairsAt mem q k).flatMap pairBlocks, b.length = 4 := by
+    intro q k
+    induction k generalizing q with
+    | zero => simp [runPairsAt]
+    | succ k ih =>
+      intro b hb
+      simp only [runPairsAt, List.flatMap_cons, pairBlocks, List.cons_append, List.nil_append,
+        List.mem_cons] at hb
+      rcases hb with rfl | rfl | hb
+      · rfl
+      · rfl
+      · exact ih _ b hb
+  intro b hb
+  simp only [layoutBlocksAt, List.mem_cons, List.mem_append] at hb
+  rcases hb with rfl | hb | hb
+  · rfl
+  · exact hl _ _ b hb
+  · exact hr _ _ b hb
+
+/-- **The request a proof of the request book attests.** A run of `req_main` on `(base, lay)` with
+status `0`, with the book's one-block sponge, returns the hash record of
+`chainDigest` of the layout in the arena (its public root); when that layout is the template's
+(the verifier compares the root with `chainDigest` of `layoutBlocks` of the template's layout),
+the request stream is the template's request with UTF-8 strings in its holes, the shown values in
+the shown holes, and header-safe credentials. -/
+theorem reqBook_request (method target host : Bytes) (headers : List (Bytes × HeaderValue))
+    (skel : List Piece) (views : Nat → HoleView) (bodyLens credLens : Nat → Nat)
+    (hok : LayoutOk (requestPieces method target host headers skel views bodyLens credLens))
+    (hshown : ∀ i ∈ skelHoles skel, ShownOk views i)
+    (mem : Heap) (rec : SRec) (hsem : BookSem reqBook mem (SpongeReal 12 0x1F) rec)
+    (hentry : rec.region = 0#64) (hcarry : rec.carry = []) (hst : rec.status = 0#64) :
+    rec.ret = rec.arg1 + 4#64 ∧
+      digestAt mem rec.ret = chainDigest [0#64, 0#64, 0#64, 0#64] (layoutBlocksAt mem rec.arg1) ∧
+      (layoutBlocksAt mem rec.arg1 =
+          layoutBlocks views (requestPieces method target host headers skel views bodyLens credLens) →
+        ∃ σ cred : Nat → Bytes,
+          streamBytes mem rec.arg0 0
+              (piecesLen (requestPieces method target host headers skel views bodyLens credLens)) =
+            requestBytes method target host headers cred (render σ skel) ∧
+          (∀ i ∈ skelHoles skel, Utf8 (σ i) ∧ ByteRange (σ i) ∧ ∀ v, views i = .shown v → σ i = v) ∧
+          (∀ i, HeaderSafe (cred i))) := by
+  obtain ⟨hret, hchk⟩ := reqBook_checked mem _ rec hsem hentry hcarry hst
+  refine ⟨hret, ?_, fun hlay =>
+    request_of_checked method target host headers skel views bodyLens credLens hok hshown _ mem _ _ hchk hlay⟩
+  rw [hret]
+  exact hashChain_real _ _ _ rfl (layoutBlocksAt_lengths mem _) hchk.2.2.2.2.2
+
+/-! ## 11. The example request (`Example.lean`'s messages body) -/
 
 namespace ReqExample
 
-open PanZk.WitnessedCall.Example in
 /-- A streaming messages call: the credential header, two public headers, and the example body
-(hole `0` the system prompt, hole `1` the user's message). -/
+(hole `0` the system prompt, hole `1` the user's message, both hidden). -/
 def headers : List (Bytes × HeaderValue) :=
   [(ascii "x-api-key", .credential 0), (ascii "anthropic-version", .shown (ascii "2023-06-01")),
    (ascii "content-type", .shown (ascii "application/json"))]
@@ -618,12 +1498,14 @@ def cred : Nat → Bytes
   | 0 => ascii "test-credential-0123456789-abcdefghijklmnopqrstuvwxyz-ABCDEFGHIJKLMNOPQRSTUVWXYZ-0123456789"
   | _ => []
 
+def views : Nat → HoleView := fun _ => .hidden
+
 def bodyLens (i : Nat) : Nat := (esc (Example.σ i)).length
 def credLens (i : Nat) : Nat := (cred i).length
 
 def pieces : List RPiece :=
   requestPieces (ascii "POST") (ascii "/v1/messages") (ascii "api.anthropic.com") headers
-    Example.chatTemplate.skel bodyLens credLens
+    Example.chatTemplate.skel views bodyLens credLens
 
 /-- The request bytes the example layout is for. -/
 def request : Bytes :=
@@ -632,28 +1514,35 @@ def request : Bytes :=
 
 theorem pieces_ok : LayoutOk pieces := by decide +kernel
 
-set_option maxRecDepth 100000 in
-theorem book_anchors : checkBookAnchors (reqBook pieces) 0 = true := by decide +kernel
-
 #guard fillAll Example.σ cred pieces == request
 #guard piecesLen pieces == request.length
 
 end ReqExample
 
-/-- Write the example request book and its request bytes into `outDir`. -/
-def emitRequestExample (outDir : String) : IO Unit := do
+/-! ## 12. Emission -/
+
+/-- Little-endian bytes of words. -/
+def wordsLE (ws : List (BitVec 64)) : ByteArray :=
+  ByteArray.mk (ws.flatMap fun w => (List.range 8).map fun k => (byteOf w k).toUInt8).toArray
+
+/-- Write `witnessed_call_request.sembook`, and for the example request its bytes and its layout
+blocks (`layoutBlocks`, four little-endian words a block), into `outDir`. -/
+def emitRequestBook (outDir : String) : IO Unit := do
   IO.FS.createDirAll outDir
-  let book := reqBook ReqExample.pieces
-  let bytes := encodeSemBook book
-  IO.FS.writeBinFile s!"{outDir}/witnessed_call_request_example.sembook" bytes
+  let bytes := encodeSemBook reqBook
+  IO.FS.writeBinFile s!"{outDir}/witnessed_call_request.sembook" bytes
   IO.FS.writeBinFile s!"{outDir}/witnessed_call_request_example.bin"
     (ByteArray.mk (ReqExample.request.map (·.toUInt8)).toArray)
-  IO.println s!"SEMBOOK {outDir}/witnessed_call_request_example.sembook (regions={book.regions.length}, bytes={bytes.size}, request={ReqExample.request.length} B, literal rows={(litRows ReqExample.pieces).length})"
-  for r in book.regions do
+  let blocks := layoutBlocks ReqExample.views ReqExample.pieces
+  IO.FS.writeBinFile s!"{outDir}/witnessed_call_request_example.layout" (wordsLE blocks.flatten)
+  IO.println s!"SEMBOOK {outDir}/witnessed_call_request.sembook (regions={reqBook.regions.length}, bytes={bytes.size}); example request={ReqExample.request.length} B, literal rows={(litBlocks ReqExample.pieces).length}, runs={(runPairs ReqExample.views ReqExample.pieces).length}"
+  for r in reqBook.regions do
     IO.println s!"  region {r.src.name}: words={r.circuit.numWords}, andRows={r.circuit.andRows.length}, effects={r.effects.length}"
 
 end PanZk.WitnessedCall.Text
 
-#assert_std_axioms PanZk.WitnessedCall.Text.reqBook_sound PanZk.WitnessedCall.Text.reqBook_requestBytes
-  PanZk.WitnessedCall.Text.rows_cover_lits PanZk.WitnessedCall.Text.ReqExample.pieces_ok
-  PanZk.WitnessedCall.Text.ReqExample.book_anchors
+#assert_std_axioms PanZk.WitnessedCall.Text.reqBook_checked PanZk.WitnessedCall.Text.reqBook_request
+  PanZk.WitnessedCall.Text.request_of_checked PanZk.WitnessedCall.Text.hashChain_real
+  PanZk.WitnessedCall.Text.lits_satisfies PanZk.WitnessedCall.Text.runs_satisfies
+  PanZk.WitnessedCall.Text.check_satisfiesR PanZk.WitnessedCall.Text.reqBook_anchors
+  PanZk.WitnessedCall.Text.ReqExample.pieces_ok

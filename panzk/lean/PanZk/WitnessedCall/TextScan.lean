@@ -20,8 +20,8 @@ form. The UTF-8 automaton runs over the raw bytes; escapes are ASCII and keep it
   automaton lands over `s` (refused maps to `15`).
 * `strScan_iff`: for every run of bytes, the automaton ends in state `0` from state `0` iff the
   run is `esc s` of a UTF-8 string `s`; `strScan_iff_strBody` says the same with `strBody`.
-* `strScanTable`: the `16 × 256` transition table, row `s · 256 + b`, as the public
-  table a circuit certifies its arena copy against. -/
+* `strScanStep_lt`: every step lands in one of the sixteen states, so the transition table has
+  `16 × 256` rows (`TextRegions.textTable`). -/
 
 namespace PanZk.WitnessedCall
 
@@ -270,12 +270,7 @@ theorem strScan_header_iff (b : Bytes) : strScanRun 14 b = 14 ↔ (∀ x ∈ b, 
     · have : strScanStep 14 x = 15 := by simp [strScanStep, hx]
       rw [this, strScanRun_15]; simp [hx]
 
-/-! ## The transition table -/
-
-/-- Row `s · 256 + b` of the table is `[strScanStep s b]`: the public table a circuit certifies
-its arena copy of the automaton against. -/
-def strScanTable : List (List (BitVec 64)) :=
-  (List.range 4096).map fun i => [BitVec.ofNat 64 (strScanStep (i / 256) (i % 256))]
+/-! ## The step stays in the sixteen states -/
 
 theorem strScanStep_lt (s b : Nat) : strScanStep s b < 16 := by
   have := utf8Step_le s b

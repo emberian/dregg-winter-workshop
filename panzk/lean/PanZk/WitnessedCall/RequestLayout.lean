@@ -60,11 +60,25 @@ def offsets : Nat → List RPiece → List (Nat × RPiece)
   | _, [] => []
   | o, p :: ps => (o, p) :: offsets (o + p.len) ps
 
-/-- A body skeleton's pieces, hole `i` taking `lens i` bytes. -/
-def bodyPieces (lens : Nat → Nat) : List Piece → List RPiece
+/-- The piece a hole of the body becomes: a shown hole is the literal escaped value the verifier
+is told, any other hole a run of `lens i` bytes. -/
+def holePiece (views : Nat → HoleView) (lens : Nat → Nat) (i : Nat) : RPiece :=
+  match views i with
+  | .shown v => .lit (esc v)
+  | _ => .body i (lens i)
+
+/-- A body skeleton's pieces. -/
+def bodyPieces (views : Nat → HoleView) (lens : Nat → Nat) : List Piece → List RPiece
   | [] => []
-  | .lit s :: ps => .lit s :: bodyPieces lens ps
-  | .hole i :: ps => .body i (lens i) :: bodyPieces lens ps
+  | .lit s :: ps => .lit s :: bodyPieces views lens ps
+  | .hole i :: ps => holePiece views lens i :: bodyPieces views lens ps
+
+/-- Hole `i` filled with `σ i` fits the layout: a shown hole holds the shown value, any other hole's
+escaped value has the layout's length. -/
+def Fits (views : Nat → HoleView) (lens : Nat → Nat) (σ : Nat → Bytes) (i : Nat) : Prop :=
+  match views i with
+  | .shown v => σ i = v
+  | _ => (esc (σ i)).length = lens i
 
 /-- The header lines after `Host`, a credential's value a run of `credLens i` bytes. -/
 def headerPieces (credLens : Nat → Nat) : List (Bytes × HeaderValue) → List RPiece
@@ -76,8 +90,8 @@ def headerPieces (credLens : Nat → Nat) : List (Bytes × HeaderValue) → List
 /-- The whole request as pieces: request line and `Host`, the headers, `Content-Length` of the
 body the layout gives, the body. -/
 def requestPieces (method target host : Bytes) (headers : List (Bytes × HeaderValue))
-    (skel : List Piece) (bodyLens credLens : Nat → Nat) : List RPiece :=
-  let body := bodyPieces bodyLens skel
+    (skel : List Piece) (views : Nat → HoleView) (bodyLens credLens : Nat → Nat) : List RPiece :=
+  let body := bodyPieces views bodyLens skel
   [.lit (method ++ [32] ++ target ++ ascii " HTTP/1.1" ++ [13, 10] ++ ascii "Host" ++ ascii ": " ++
       host ++ [13, 10])] ++
     headerPieces credLens headers ++
@@ -96,28 +110,42 @@ theorem fillAll_append (σ cred : Nat → Bytes) (a b : List RPiece) :
     fillAll σ cred (a ++ b) = fillAll σ cred a ++ fillAll σ cred b := by
   simp [fillAll, List.flatMap_append]
 
-theorem bodyPieces_fill (σ cred : Nat → Bytes) (lens : Nat → Nat) :
-    ∀ ps : List Piece, fillAll σ cred (bodyPieces lens ps) = render σ ps
-  | [] => rfl
-  | .lit s :: ps => by
-    simp only [bodyPieces, fillAll, List.flatMap_cons, RPiece.fill, render_cons_lit]
-    exact congrArg _ (bodyPieces_fill σ cred lens ps)
-  | .hole i :: ps => by
-    simp only [bodyPieces, fillAll, List.flatMap_cons, RPiece.fill, render_cons_hole]
-    exact congrArg _ (bodyPieces_fill σ cred lens ps)
+theorem holePiece_fill (views : Nat → HoleView) (lens : Nat → Nat) (σ cred : Nat → Bytes) (i : Nat)
+    (h : Fits views lens σ i) :
+    (holePiece views lens i).fill σ cred = esc (σ i) ∧ (holePiece views lens i).len = (esc (σ i)).length := by
+  unfold Fits at h
+  unfold holePiece
+  split
+  · rename_i v hv; rw [hv] at h; simp [RPiece.fill, RPiece.len, h]
+  · rename_i hv; split at h
+    · rename_i v hv'; exact absurd hv' (hv v)
+    · simp [RPiece.fill, RPiece.len, h]
 
-theorem bodyPieces_len (σ : Nat → Bytes) (lens : Nat → Nat) :
-    ∀ ps : List Piece, (∀ i ∈ skelHoles ps, (esc (σ i)).length = lens i) →
-      piecesLen (bodyPieces lens ps) = (render σ ps).length
+theorem bodyPieces_fill (views : Nat → HoleView) (σ cred : Nat → Bytes) (lens : Nat → Nat) :
+    ∀ ps : List Piece, (∀ i ∈ skelHoles ps, Fits views lens σ i) →
+      fillAll σ cred (bodyPieces views lens ps) = render σ ps
   | [] => fun _ => rfl
   | .lit s :: ps => fun h => by
-    have := bodyPieces_len σ lens ps h
+    simp only [bodyPieces, fillAll, List.flatMap_cons, RPiece.fill, render_cons_lit]
+    exact congrArg _ (bodyPieces_fill views σ cred lens ps h)
+  | .hole i :: ps => fun h => by
+    simp only [bodyPieces, fillAll, List.flatMap_cons, render_cons_hole]
+    rw [(holePiece_fill views lens σ cred i (h i (by simp [skelHoles]))).1]
+    exact congrArg _ (bodyPieces_fill views σ cred lens ps (fun j hj => h j (by simp [skelHoles, hj])))
+
+theorem bodyPieces_len (views : Nat → HoleView) (σ : Nat → Bytes) (lens : Nat → Nat) :
+    ∀ ps : List Piece, (∀ i ∈ skelHoles ps, Fits views lens σ i) →
+      piecesLen (bodyPieces views lens ps) = (render σ ps).length
+  | [] => fun _ => rfl
+  | .lit s :: ps => fun h => by
+    have := bodyPieces_len views σ lens ps h
     simp only [piecesLen, bodyPieces, List.map_cons, List.sum_cons, RPiece.len] at this ⊢
     rw [this, render_cons_lit, List.length_append]
   | .hole i :: ps => fun h => by
-    have := bodyPieces_len σ lens ps (fun j hj => h j (by simp [skelHoles, hj]))
-    simp only [piecesLen, bodyPieces, List.map_cons, List.sum_cons, RPiece.len] at this ⊢
-    rw [this, render_cons_hole, List.length_append, h i (by simp [skelHoles])]
+    have := bodyPieces_len views σ lens ps (fun j hj => h j (by simp [skelHoles, hj]))
+    simp only [piecesLen, bodyPieces, List.map_cons, List.sum_cons] at this ⊢
+    rw [this, render_cons_hole, List.length_append,
+      (holePiece_fill views lens σ σ i (h i (by simp [skelHoles]))).2]
 
 theorem headerPieces_fill (σ cred : Nat → Bytes) (credLens : Nat → Nat)
     (hs : List (Bytes × HeaderValue)) :
@@ -134,12 +162,12 @@ theorem headerPieces_fill (σ cred : Nat → Bytes) (credLens : Nat → Nat)
 
 /-- **The filled layout is the request.** -/
 theorem requestPieces_fill (method target host : Bytes) (headers : List (Bytes × HeaderValue))
-    (skel : List Piece) (bodyLens credLens : Nat → Nat) (σ cred : Nat → Bytes)
-    (hlen : ∀ i ∈ skelHoles skel, (esc (σ i)).length = bodyLens i) :
-    fillAll σ cred (requestPieces method target host headers skel bodyLens credLens) =
+    (skel : List Piece) (views : Nat → HoleView) (bodyLens credLens : Nat → Nat) (σ cred : Nat → Bytes)
+    (hfit : ∀ i ∈ skelHoles skel, Fits views bodyLens σ i) :
+    fillAll σ cred (requestPieces method target host headers skel views bodyLens credLens) =
       requestBytes method target host headers cred (render σ skel) := by
-  simp only [requestPieces, fillAll_append, headerPieces_fill, bodyPieces_fill,
-    bodyPieces_len σ bodyLens skel hlen, requestBytes]
+  simp only [requestPieces, fillAll_append, headerPieces_fill, bodyPieces_fill views σ cred bodyLens skel hfit,
+    bodyPieces_len views σ bodyLens skel hfit, requestBytes]
   simp [fillAll, RPiece.fill, List.append_assoc]
   rfl
 
@@ -320,13 +348,14 @@ bytes, every body run reads as an escaped string and every credential run is hea
 hole and credential index occurs once, then over the whole layout `f` is the layout filled with
 the decoded strings and the credential runs, every string is valid UTF-8 and every credential is
 header-safe. -/
-theorem layout_of_checks (f : Nat → Nat) (ps : List RPiece)
+theorem layout_of_checks (f : Nat → Nat) (ps : List RPiece) (hf : ∀ k, f k < 256)
     (hnd : (bodyIdx ps).Nodup ∧ (credIdx ps).Nodup)
     (hlit : ∀ q ∈ litBytes 0 ps, f q.1 = q.2)
     (hbody : ∀ o i l, (o, RPiece.body i l) ∈ offsets 0 ps → ∃ v, bytesAt f o l = esc v ∧ Utf8 v)
     (hcred : ∀ o i l, (o, RPiece.cred i l) ∈ offsets 0 ps → HeaderSafe (bytesAt f o l)) :
     bytesAt f 0 (piecesLen ps) = fillAll (runsOf f ps).1 (runsOf f ps).2 ps ∧
-      (∀ i, Utf8 ((runsOf f ps).1 i)) ∧ (∀ i, HeaderSafe ((runsOf f ps).2 i)) ∧
+      (∀ i, Utf8 ((runsOf f ps).1 i)) ∧ (∀ i, ByteRange ((runsOf f ps).1 i)) ∧
+      (∀ i, HeaderSafe ((runsOf f ps).2 i)) ∧
       (∀ o i l, (o, RPiece.body i l) ∈ offsets 0 ps → (esc ((runsOf f ps).1 i)).length = l) := by
   have hb : ∀ o i l, (o, RPiece.body i l) ∈ offsets 0 ps →
       bytesAt f o l = esc ((runsOf f ps).1 i) ∧ Utf8 ((runsOf f ps).1 i) := by
@@ -334,7 +363,7 @@ theorem layout_of_checks (f : Nat → Nat) (ps : List RPiece)
     obtain ⟨v, hv, hu⟩ := hbody o i l h
     simp only [runsOf, findBody_of_mem i ps 0 o l hnd.1 h, hv, decodeRun_esc]
     exact ⟨by simp, hu⟩
-  refine ⟨bytesAt_of_pieces f _ _ ps 0 ?_, ?_, ?_, ?_⟩
+  refine ⟨bytesAt_of_pieces f _ _ ps 0 ?_, ?_, ?_, ?_, ?_⟩
   · intro q hq
     obtain ⟨o, p⟩ := q
     cases p with
@@ -358,12 +387,166 @@ theorem layout_of_checks (f : Nat → Nat) (ps : List RPiece)
   · intro i
     simp only [runsOf]
     split
+    · rename_i o l hf'
+      have := (hb o i l (findBody_mem i ps 0 o l hf')).1
+      apply byteRange_of_esc
+      simp only [runsOf, hf'] at this
+      rw [← this]
+      intro x hx
+      simp only [bytesAt, List.mem_map] at hx
+      obtain ⟨_, _, rfl⟩ := hx
+      exact hf _
+    · intro x hx; simp at hx
+  · intro i
+    simp only [runsOf]
+    split
     · rename_i o l hf
       exact hcred o i l (findCred_mem i ps 0 o l hf)
     · intro x hx; simp at hx
   · intro o i l h
     rw [← (hb o i l h).1]; simp [bytesAt]
 
+/-! ## The request a checked layout holds -/
+
+theorem mem_offsets_of_mem (p : RPiece) : ∀ (ps : List RPiece) (o : Nat), p ∈ ps → ∃ o', (o', p) ∈ offsets o ps
+  | [], _, h => by simp at h
+  | q :: ps, o, h => by
+    simp only [List.mem_cons] at h
+    rcases h with rfl | h
+    · exact ⟨o, by simp [offsets]⟩
+    · obtain ⟨o', h'⟩ := mem_offsets_of_mem p ps (o + q.len) h
+      exact ⟨o', by simp [offsets, h']⟩
+
+/-- The strings with every shown hole set to its shown value. -/
+def withShown (views : Nat → HoleView) (σ : Nat → Bytes) (i : Nat) : Bytes :=
+  match views i with
+  | .shown v => v
+  | _ => σ i
+
+/-- A shown value of the template is UTF-8 text of bytes (decided on the template). -/
+def ShownOk (views : Nat → HoleView) (i : Nat) : Prop :=
+  match views i with
+  | .shown v => Utf8 v ∧ ByteRange v
+  | _ => True
+
+instance (views : Nat → HoleView) (i : Nat) : Decidable (ShownOk views i) := by
+  unfold ShownOk
+  cases views i with
+  | shown v => exact decidable_of_iff (utf8Run 0 v = 0 ∧ ∀ b ∈ v, b < 256) Iff.rfl
+  | hidden => exact instDecidableTrue
+  | committed _ => exact instDecidableTrue
+
+theorem fillAll_congr (σ σ' cred : Nat → Bytes) :
+    ∀ ps : List RPiece, (∀ i l, RPiece.body i l ∈ ps → σ i = σ' i) →
+      fillAll σ cred ps = fillAll σ' cred ps
+  | [], _ => rfl
+  | p :: ps, h => by
+    have ih := fillAll_congr σ σ' cred ps (fun i l hm => h i l (List.mem_cons_of_mem _ hm))
+    simp only [fillAll, List.flatMap_cons] at ih ⊢
+    rw [ih]
+    cases p with
+    | body i l => simp [RPiece.fill, h i l List.mem_cons_self]
+    | _ => rfl
+
+theorem body_of_bodyPieces (views : Nat → HoleView) (lens : Nat → Nat) (i l : Nat) :
+    ∀ skel : List Piece, RPiece.body i l ∈ bodyPieces views lens skel →
+      i ∈ skelHoles skel ∧ l = lens i ∧ ∀ v, views i ≠ .shown v
+  | [], h => by simp [bodyPieces] at h
+  | .lit _ :: ps, h => by
+    simp only [bodyPieces, List.mem_cons] at h
+    rcases h with h | h
+    · cases h
+    · obtain ⟨h1, h2, h3⟩ := body_of_bodyPieces views lens i l ps h
+      exact ⟨by simpa [skelHoles] using h1, h2, h3⟩
+  | .hole j :: ps, h => by
+    simp only [bodyPieces, List.mem_cons] at h
+    rcases h with h | h
+    · unfold holePiece at h
+      split at h
+      · cases h
+      · rename_i hv
+        simp only [RPiece.body.injEq] at h
+        obtain ⟨rfl, rfl⟩ := h
+        exact ⟨by simp [skelHoles], rfl, hv⟩
+    · obtain ⟨h1, h2, h3⟩ := body_of_bodyPieces views lens i l ps h
+      exact ⟨by simp [skelHoles, h1], h2, h3⟩
+
+theorem headerPieces_no_body (credLens : Nat → Nat) (i l : Nat) :
+    ∀ hs : List (Bytes × HeaderValue), RPiece.body i l ∉ headerPieces credLens hs
+  | [] => by simp [headerPieces]
+  | (_, .shown _) :: hs => by
+    simp only [headerPieces, List.mem_cons, reduceCtorEq, false_or]
+    exact headerPieces_no_body credLens i l hs
+  | (_, .credential _) :: hs => by
+    simp only [headerPieces, List.mem_cons, reduceCtorEq, false_or]
+    exact headerPieces_no_body credLens i l hs
+
+theorem body_of_requestPieces (method target host : Bytes) (headers : List (Bytes × HeaderValue))
+    (skel : List Piece) (views : Nat → HoleView) (bodyLens credLens : Nat → Nat) (i l : Nat)
+    (h : RPiece.body i l ∈ requestPieces method target host headers skel views bodyLens credLens) :
+    i ∈ skelHoles skel ∧ l = bodyLens i ∧ ∀ v, views i ≠ .shown v := by
+  simp only [requestPieces, List.mem_append] at h
+  rcases h with ((h | h) | h) | h
+  · simp at h
+  · exact absurd h (headerPieces_no_body credLens i l headers)
+  · simp at h
+  · exact body_of_bodyPieces views bodyLens i l skel h
+
+/-- **A checked layout of a request is the request of the template.** If the bytes `b` are the
+pieces of a request layout filled with strings `σ` (each body run's escaped string of its layout
+length) and credentials `cred`, they are `requestBytes` of the template with its body rendered
+from `withShown views σ`: shown holes hold their shown values, every other hole its string. -/
+theorem request_of_layout (method target host : Bytes) (headers : List (Bytes × HeaderValue))
+    (skel : List Piece) (views : Nat → HoleView) (bodyLens credLens : Nat → Nat) (σ cred : Nat → Bytes)
+    (b : Bytes)
+    (hfill : b = fillAll σ cred (requestPieces method target host headers skel views bodyLens credLens))
+    (hlen : ∀ o i l, (o, RPiece.body i l) ∈
+      offsets 0 (requestPieces method target host headers skel views bodyLens credLens) →
+        (esc (σ i)).length = l) :
+    b = requestBytes method target host headers cred (render (withShown views σ) skel) ∧
+      ∀ i, (∀ v, views i = .shown v → withShown views σ i = v) ∧
+        ((∀ v, views i ≠ .shown v) → withShown views σ i = σ i) := by
+  have hsh : ∀ i, (∀ v, views i = .shown v → withShown views σ i = v) ∧
+      ((∀ v, views i ≠ .shown v) → withShown views σ i = σ i) := by
+    intro i
+    refine ⟨fun v hv => by simp [withShown, hv], fun hv => ?_⟩
+    unfold withShown; split
+    · rename_i v hv'; exact absurd hv' (hv v)
+    · rfl
+  refine ⟨?_, hsh⟩
+  rw [hfill, fillAll_congr σ (withShown views σ) cred _ (fun i l hm =>
+    ((hsh i).2 (body_of_requestPieces method target host headers skel views bodyLens credLens i l hm).2.2).symm)]
+  apply requestPieces_fill
+  intro i hi
+  unfold Fits
+  split
+  · rename_i v hv; simp [withShown, hv]
+  · rename_i hv
+    rw [(hsh i).2 hv]
+    have hmem : RPiece.body i (bodyLens i) ∈ requestPieces method target host headers skel views bodyLens credLens := by
+      simp only [requestPieces, List.mem_append]
+      refine Or.inr ?_
+      clear hlen hfill hsh
+      induction skel with
+      | nil => simp [skelHoles] at hi
+      | cons q qs ih =>
+        cases q with
+        | lit s => exact List.mem_cons_of_mem _ (ih (by simpa [skelHoles] using hi))
+        | hole j =>
+          simp only [skelHoles, List.mem_cons] at hi
+          rcases hi with rfl | hi
+          · have hp : holePiece views bodyLens i = .body i (bodyLens i) := by
+              unfold holePiece; split
+              · rename_i v hv'; exact absurd hv' (hv v)
+              · rfl
+            simp only [bodyPieces, hp]; exact List.mem_cons_self
+          · exact List.mem_cons_of_mem _ (ih hi)
+    obtain ⟨o, ho⟩ : ∃ o, (o, RPiece.body i (bodyLens i)) ∈
+        offsets 0 (requestPieces method target host headers skel views bodyLens credLens) := by
+      exact mem_offsets_of_mem _ _ 0 hmem
+    exact hlen o i _ ho
+
 end PanZk.WitnessedCall
 
 #assert_std_axioms PanZk.WitnessedCall.requestPieces_fill PanZk.WitnessedCall.layout_of_checks
+  PanZk.WitnessedCall.request_of_layout
