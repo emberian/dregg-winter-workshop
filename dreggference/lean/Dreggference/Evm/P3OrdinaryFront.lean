@@ -162,8 +162,8 @@ theorem decode_eq (sb : Nat) : P3NativeOrdinary.decode sb =
 
 theorem store_read_run (cd : Bytes) (G : Nat → UInt8) :
     prun cd (EvmDsl.mstore (ldS 0x420) (P3Wide.readF 0x5000 (ldS 0x400))) (G, []) =
-      some (upd G (val G 0x420) (word (readV G (cdw cd (val G 0x400)))), []) := by
-  simp only [EvmDsl.mstore, P3WideRead.prun_seqList, List.foldlM_cons, List.foldlM_nil, ldS, readF_run,
+      some (upd G (val G 0x420) (word (readV 0x5000 G (cdw cd (val G 0x400)))), []) := by
+  simp only [EvmDsl.mstore, P3WideRead.prun_seqList, List.foldlM_cons, List.foldlM_nil, ldS, readF_run (T := 0x5000) (by decide) cd G (show 0x400 < 2 ^ 256 by decide),
     P3WideRead.bind_some', ldS_run' cd G 0x420]
   rfl
 
@@ -174,7 +174,7 @@ variable {fns : Array EvmFn} {ctx : CallContext} {rank hidden : Nat}
 
 /-- The decode loop after `i` scalars. -/
 structure DecAt (G : Nat → UInt8) (i : Nat) : Prop where
-  rows : Rows G
+  rows : Rows 0x5000 G
   tape : Above T G
   pos : val G 0x400 = 24 * i
   dst : val G 0x420 = regAt (2 + i)
@@ -232,7 +232,7 @@ theorem decode_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (h0 : inp 0 = zer
   rw [decode_eq]
   refine hoare_ex fun F => ?_
   intro s ⟨hs, hT⟩
-  refine (hoare_seq (init_spec hR hE F) ?_) s hs
+  refine (hoare_seq (init_spec (T := 0x5000) (by decide) hR hE F) ?_) s hs
   refine hoare_ex fun G1 => ?_
   intro s ⟨hs, rows, fr1⟩
   have hsbl : sb < 2 ^ 256 := by omega
@@ -282,7 +282,7 @@ theorem decode_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (h0 : inp 0 = zer
         subst this; exact hd
     · refine hoare_ex fun G => hoare_ex fun i => ?_
       intro s ⟨hs, hd, hi⟩
-      have hr := readV_eq hd.rows (hl i hi)
+      have hr := readV_eq (by decide) hd.rows (hl i hi)
       have e1 := store_read_run ctx.calldata G
       rw [hd.pos, hd.dst, hr] at e1
       exact hp hR e1 (hp hR (incS_run _ _ _ _ (by decide) []) (hq hR (incS_run _ _ _ _ (by decide) [])
