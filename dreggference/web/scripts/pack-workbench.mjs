@@ -6,7 +6,11 @@ import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 
 const path = process.argv[2];
-if (!path) throw Error("Usage: node scripts/pack-workbench.mjs OUTPUT.html");
+if (!path || (process.argv[3] && process.argv[3] !== "--finality"))
+  throw Error("Usage: node scripts/pack-workbench.mjs OUTPUT.html [--finality]");
+const entry = process.argv[3] === "--finality"
+  ? 'if (!location.hash) location.replace("#protocol/interchain/sol-eth-paid/finality/mainnet");'
+  : "";
 const file = resolve(path);
 process.chdir(fileURLToPath(new URL("../", import.meta.url)));
 const read = (name) => readFileSync(name, "utf8");
@@ -99,7 +103,7 @@ const content = `<!doctype html>
     <a href="https://fi-demo.dregg.pro/#explorer" target="_blank" rel="noopener">Explorer ↗</a>
     <a href="https://fi-demo.dregg.pro/#lab" target="_blank" rel="noopener">Lab ↗</a></nav>
   </footer>
-  <script>window.DREGG_FILES=${JSON.stringify(archive)};${outputFiles[0].text}</script>
+  <script>${entry}window.DREGG_FILES=${JSON.stringify(archive)};${outputFiles[0].text}</script>
 </body>
 </html>`;
 writeFileSync(file, content, { flag: "wx" });
