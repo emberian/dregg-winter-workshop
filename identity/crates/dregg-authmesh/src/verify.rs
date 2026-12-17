@@ -4,7 +4,9 @@
 //! call, a broker releasing a secret, a custodian opening a gated envelope, a directory taking
 //! a name operation. It checks who tagged what and asks [`crate::decide`] everything else.
 
-use std::collections::BTreeSet;
+#[allow(unused_imports)]
+use crate::prelude::*;
+use alloc::collections::BTreeSet;
 
 use crate::ctx::{AuthCtx, AuthFailure};
 use crate::word;

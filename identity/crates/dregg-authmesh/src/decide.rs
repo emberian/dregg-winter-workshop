@@ -1,6 +1,8 @@
 //! The typed side of the linked decisions: each wrapper reads the words of this crate's grant
 //! types and calls [`crate::word`].
 
+#[allow(unused_imports)]
+use crate::prelude::*;
 use crate::grant::{AuthGrant, DischargeToken, ThirdPartyCaveat};
 use crate::word::{self, DischargeWords, GrantWords, Target};
 

@@ -8,13 +8,15 @@ publish.workspace = true
 
 [features]
 default = ["std"]
-# Grants, contexts, the verifier and the keyrings. Without it only `word` remains (no_std, no
-# allocator), for on-chain programs.
-std = ["dep:dsig-field", "dep:dreggference-wire"]
+# Grants, contexts, the verifier, the keyrings and grant records, with an allocator and without
+# std (a no_std consumer such as qsag-policy enables this alone). Without it only `word` remains
+# (no allocator), for on-chain programs.
+alloc = ["dep:dsig-field", "dep:dregg-mldsa44"]
+std = ["alloc", "dsig-field/std"]
 
 [dependencies]
-dsig-field = { workspace = true, features = ["std"], optional = true }
-dreggference-wire = { workspace = true, features = ["alloc"], optional = true }
+dsig-field = { workspace = true, optional = true }
+dregg-mldsa44 = { workspace = true, optional = true }
 
 [lints]
 workspace = true

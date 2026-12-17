@@ -409,6 +409,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "dregg-mldsa44"
+version = "0.1.0"
+dependencies = [
+ "dsig-field",
+]
+
+[[package]]
 name = "dregg-tab"
 version = "0.1.0"
 dependencies = [
@@ -420,6 +427,7 @@ name = "dreggference-wire"
 version = "0.1.0"
 dependencies = [
  "dregg-id",
+ "dregg-mldsa44",
  "dregg-tab",
  "dsig-field",
  "dsig-solana-wire",

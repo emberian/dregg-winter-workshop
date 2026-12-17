@@ -24,6 +24,8 @@
 //!
 //! [`mldsa44_verify`] runs all three. The cursor serializes to [`MLDSA44_CURSOR_LEN`] bytes.
 
+#![no_std]
+
 use dsig_field::keccak::RC;
 
 pub const MLDSA44_PK_LEN: usize = 1312;

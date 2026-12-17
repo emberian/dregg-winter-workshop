@@ -28,7 +28,7 @@ pub mod ed25519_strict;
 pub mod ed448_slash;
 pub mod interchain;
 pub mod solana_fill;
-pub mod mldsa44;
+pub use dregg_mldsa44 as mldsa44;
 pub mod operator_endpoint;
 pub mod pay_channel;
 pub mod pool5;

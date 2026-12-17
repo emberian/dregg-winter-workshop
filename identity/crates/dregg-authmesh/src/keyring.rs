@@ -1,8 +1,10 @@
 //! The two authenticators every deployment shares.
 
-use std::collections::BTreeMap;
+#[allow(unused_imports)]
+use crate::prelude::*;
+use alloc::collections::BTreeMap;
 
-use dreggference_wire::mldsa44::{MLDSA44_PK_LEN, mldsa44_verify};
+use dregg_mldsa44::{MLDSA44_PK_LEN, mldsa44_verify};
 
 use crate::grant::{AuthGrant, Digest50, IdCommit, PrincipalGenesis, PrincipalId, digest50};
 use crate::verify::CallAuthenticator;
