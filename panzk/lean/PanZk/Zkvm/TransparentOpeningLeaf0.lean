@@ -97,39 +97,6 @@ end Steps
 
 /-! ## A leaf lane of stage `0` -/
 
-/-- Stage `0`'s leaf region's program: `leaf0Src`'s body (`leaf0Src_eq`). -/
-def leaf0Prog (ar : TxArena) (tws : Subspaces) (st : QpStage) (last : Bool) (ck : QpChecks) (o : Nat) : SP Nat := do
-  let one ← SP.const 1#64
-  let selfId ← SP.const (BitVec.ofNat 64 (o + 3))
-  let z ← SP.const 0#64
-  let j ← SP.arg0
-  let kk ← SP.arg1
-  let pSym ← SP.carryIn 0
-  let pQ ← SP.carryIn 1
-  let pF ← SP.carryIn 2
-  let sa ← SP.addK j (BitVec.ofNat 64 ar.sCell)
-  let (q, _) ← SP.consRead one sa
-  let off ← SP.shl j (st.k - 1).toUInt8
-  let fc ← SP.add pSym off
-  let fib ← readCells one fc (2 ^ (st.k - 1))
-  let addr ← leafAddrWord 0 q
-  let d ← spongeWords48 (fib ++ [addr]) 0x1A
-  let n ← SP.addK q (BitVec.ofNat 64 (2 ^ st.h))
-  let qo ← SP.shl j 2
-  let qc ← SP.add pQ qo
-  let item ← readCells one qc 4
-  let bad ← neqWords (item.take 7) (n :: d)
-  let chs ← stageChals one st
-  let syms ← fib.mapM fun w => SP.extFromWords [w, z, z, z, z]
-  let f ← foldSP tws st.step st.k st.h q chs syms
-  let badF ← foldBad pF (if last then q else j) f
-  let bads ← orAll ((if ck.leaf then [bad] else []) ++ (if ck.fold then [badF] else []))
-  SP.trapIf bads
-  let j1 ← SP.addK j 1#64
-  let more ← SP.ltu j1 kk
-  let r ← SP.callNext more selfId j1 kk [pSym, pQ, pF]
-  SP.mux more r j1
-
 theorem leaf0Src_eq (ar : TxArena) (tws : Subspaces) (st : QpStage) (last : Bool) (ck : QpChecks) (o : Nat) :
     leaf0Src ar tws st last ck o = SP.regionC (o + 3) "binpcs_leaf0" 1 3 (leaf0Prog ar tws st last ck o) := rfl
 
