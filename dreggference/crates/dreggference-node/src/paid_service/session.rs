@@ -5,9 +5,12 @@
 //! actual serving actor, and verify before releasing a prompt or payment.
 use super::LiveLease;
 use crate::receipt_pq::ReceiptPqKey;
-use dreggference_sdk::provider_market::{Acceptance, ReservationRequest, RESERVATION_DOMAIN};
+use dreggference_sdk::provider_market::{
+    workshop::signed_replay_policy, Acceptance, ReservationRequest, RESERVATION_DOMAIN,
+};
 use dreggference_wire::mldsa44::{mldsa44_verify, MLDSA44_PK_LEN, MLDSA44_SIG_LEN};
 use dreggference_wire::receipt::sha256;
+use dsig_solana_wire::pcs::SolanaSecurityTier;
 
 type Word = [u8; 32];
 /// Maximum transport delay allowed for an unauthenticated challenge.
@@ -20,6 +23,7 @@ pub struct SessionChallenge {
     statement: Word,
     nonce: Word,
     operator_key: [u8; MLDSA44_PK_LEN],
+    receipt_hold: Option<Word>,
     lease: Word,
     plan: Word,
     issued: u64,
@@ -45,6 +49,8 @@ impl SessionResponse {
 
 /// Locally verified session, deliberately without a public constructor.
 pub struct VerifiedSession {
+    operator_key: [u8; MLDSA44_PK_LEN],
+    receipt_hold: Option<Word>,
     lease: Word,
     plan: Word,
     issued: u64,
@@ -64,6 +70,11 @@ pub(crate) fn lease_binding(lease: &LiveLease) -> Word {
 }
 
 impl SessionChallenge {
+    /// The checked reservation policy selects the only accepted response profile.
+    pub(super) fn is_signed_replay(&self) -> bool {
+        self.receipt_hold.is_some()
+    }
+
     /// Recheck the selected offer and its signed capacity acceptance against
     /// an independently admitted funded lease. accepted_at is the retained
     /// acceptance slot, not the reconnect slot: a live lease may reconnect
@@ -169,6 +180,13 @@ impl SessionChallenge {
             statement,
             nonce,
             operator_key,
+            receipt_hold: [
+                SolanaSecurityTier::Everyday80,
+                SolanaSecurityTier::Standard128,
+            ]
+            .into_iter()
+            .any(|tier| request.policy == signed_replay_policy(tier.tag()))
+            .then_some(held),
             lease: lease_pin,
             plan: request.model_plan,
             issued,
@@ -217,6 +235,8 @@ impl SessionChallenge {
             return Err("invalid or expired serving session response".into());
         }
         Ok(VerifiedSession {
+            operator_key: self.operator_key,
+            receipt_hold: self.receipt_hold,
             lease: self.lease,
             plan: self.plan,
             issued: self.issued,
@@ -226,6 +246,19 @@ impl SessionChallenge {
     }
 }
 impl VerifiedSession {
+    // Pin the signed award across fresh transport challenges. The hold
+    // includes the selected policy, operator, terms and proposed leaf.
+    pub(super) fn receipt_hold(&self) -> Option<Word> {
+        self.receipt_hold
+    }
+
+    // Only verified signed-replay sessions expose the operator key. The
+    // stable lease digest includes the observed Pool5 position, never the
+    // ephemeral session nonce or the observation slot.
+    pub(super) fn receipt_identity(&self) -> Option<([u8; MLDSA44_PK_LEN], Word)> {
+        self.receipt_hold.map(|_| (self.operator_key, self.lease))
+    }
+
     pub fn digest(&self) -> Word {
         self.statement
     }
@@ -409,6 +442,48 @@ mod tests {
         let expired = challenge([5; 32]);
         let expired_response = expired.answer(&key).unwrap();
         assert!(expired.verify(&expired_response, 500).is_err());
+
+        assert!(verified.receipt_identity().is_none());
+        let mut previous = None;
+        for tier in [
+            SolanaSecurityTier::Everyday80,
+            SolanaSecurityTier::Standard128,
+        ] {
+            // A fresh operator signature on each new connection authenticates
+            // one stable receipt identity across nonces and observations.
+            let mut signed = reservation.clone();
+            signed.operator = key.pk_hash();
+            signed.plan.request.policy = signed_replay_policy(tier.tag());
+            signed.offer = Offer {
+                request: signed.plan.request,
+                ..signed.offer.offer
+            }
+            .sign(*key.pk(), |m, c| key.sign_message(m, c))
+            .unwrap();
+            let hold = signed
+                .plan
+                .reservation_digest(0, &signed.reservation(), 400)
+                .unwrap();
+            let signature = key.sign_message(&hold, RESERVATION_DOMAIN).unwrap();
+            assert!(
+                SessionChallenge::for_lease(&signed, &acceptance, &live, 400, 402, [9; 32])
+                    .is_err()
+            );
+            for (lease, now, nonce) in [(&live, 402, [9; 32]), (&server_lease, 403, [10; 32])] {
+                let challenge =
+                    SessionChallenge::for_lease(&signed, &signature, lease, 400, now, nonce)
+                        .unwrap();
+                let reply = challenge.answer(&key).unwrap();
+                let session = challenge.verify(&reply, now).unwrap();
+                assert_eq!(
+                    session.receipt_identity(),
+                    Some((*key.pk(), lease_binding(&live)))
+                );
+                assert_eq!(session.receipt_hold(), Some(hold));
+                assert_ne!(session.receipt_hold(), previous);
+            }
+            previous = Some(hold);
+        }
 
         let mut corrupt = acceptance;
         corrupt[0] ^= 1;

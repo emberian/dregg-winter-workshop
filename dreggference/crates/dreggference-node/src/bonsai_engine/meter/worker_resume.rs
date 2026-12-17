@@ -7,6 +7,7 @@ use super::super::{
     StapledBonsaiBackend, StapledStepChain, STAPLED_REPLAY_MAGIC,
 };
 use super::{handoff::GenerationHandoff, journal::Journal, replay, VrfServerCommitment};
+use crate::receipt_pq::ReceiptPqKey;
 use dreggference_wire::{
     pool5_payword::{
         Pool5PayWordChannelTerms, ShieldedPayWordVerifier, POOL5_PAYWORD_DEFAULT_MAX_STEPS,
@@ -138,6 +139,57 @@ impl RegisteredWorkerCache {
         slot: u64,
     ) -> Result<VrfServerCommitment, InferenceError> {
         worker.check_offer(prompt, temperature_q16, slot, || self.plan())
+    }
+
+    // Signed replay keeps the registered model and draws, but the stored
+    // session must never reopen as an Akita offer or under a new signer.
+    pub(crate) fn signed_session(
+        &self,
+        worker: &WorkerMeter,
+        prompt: &[u32],
+        temp: u32,
+        lease: [u8; 32],
+        key: &ReceiptPqKey,
+    ) -> Result<[u8; 32], InferenceError> {
+        if worker.handoff.is_some() || worker.migrated_step.is_some() {
+            return Err(engine_err("signed replay cannot inherit a generation"));
+        }
+        let plan = sha256(&[
+            b"DRGPAYW/generation/signed-replay/v1",
+            super::signed::MAGIC,
+            &self.plan()?,
+            &lease,
+            &key.pk_hash(),
+        ]);
+        worker.session_for(plan, prompt, temp)
+    }
+
+    pub(crate) fn signed_generation<'a>(
+        &'a self,
+        worker: &mut WorkerMeter,
+        prompt: &[u32],
+        temperature_q16: u32,
+        lease: [u8; 32],
+        key: &ReceiptPqKey,
+    ) -> Result<WorkerGeneration<'a>, InferenceError> {
+        worker.check_generation()?;
+        let session = self.signed_session(worker, prompt, temperature_q16, lease, key)?;
+        let (state, input, chain) =
+            replay::rebuild(&self.verifier(97)?, &self.config, prompt, &worker.accepted)?;
+        worker.bind_generation(session)?;
+        Ok(WorkerGeneration {
+            model: &self.model,
+            state,
+            input,
+            chain,
+            temperature_q16,
+            session,
+            backend: GenerationBackend::Signed {
+                lease,
+                signer: key.pk_hash(),
+            },
+            poisoned: false,
+        })
     }
 
     pub(crate) fn generation<'a>(
@@ -319,7 +371,9 @@ impl WorkerMeter {
                 } else {
                     body
                 };
-                if !bytes.starts_with(STAPLED_REPLAY_MAGIC) {
+                if !bytes.starts_with(STAPLED_REPLAY_MAGIC)
+                    && !(*tag == RESPONSE && bytes.starts_with(super::signed::MAGIC))
+                {
                     return Err(engine_err("invalid pending response"));
                 }
                 let token = u32::from_le_bytes([*a, *b, *c, *d]);
@@ -407,6 +461,27 @@ impl WorkerMeter {
             {
                 return Err(engine_err("pending response differs from paid prefix"));
             }
+        }
+        Ok(bytes)
+    }
+
+    /// Replay the durable bytes, including the original signature. Validate
+    /// the saved token as well, since it becomes the next input upon payment.
+    pub(crate) fn pending_signed(
+        &self,
+        prompt: &[u32],
+        temp: u32,
+        challenge: [u8; 32],
+        lease: [u8; 32],
+        key: &ReceiptPqKey,
+    ) -> Result<Vec<u8>, InferenceError> {
+        let Phase::AwaitingPayment(token, _, _) = self.phase else {
+            return Err(engine_err("no pending signed reply"));
+        };
+        let bytes = self.pending_response()?;
+        let chain = self.paid_chain(stapled_prompt_digest_for_tokens(prompt));
+        if super::signed::retry(&bytes, &chain, temp, challenge, lease, key)? != token {
+            return Err(engine_err("signed reply differs from pending token"));
         }
         Ok(bytes)
     }
@@ -551,6 +626,14 @@ impl WorkerMeter {
         })
     }
 
+    pub(crate) fn pinned_offer(&self) -> Result<VrfServerCommitment, InferenceError> {
+        if !self.can_generate || self.session == [0; 32] {
+            return Err(engine_err("worker lease unavailable"));
+        }
+        self.pending_offer()
+            .ok_or_else(|| engine_err("missing worker offer"))
+    }
+
     fn check_offer(
         &self,
         prompt: &[u32],
@@ -558,12 +641,10 @@ impl WorkerMeter {
         slot: u64,
         plan: impl FnOnce() -> Result<[u8; 32], InferenceError>,
     ) -> Result<VrfServerCommitment, InferenceError> {
-        if !self.can_generate || self.session == [0; 32] || slot >= self.terms.expiry_slot {
+        if slot >= self.terms.expiry_slot {
             return Err(engine_err("worker lease unavailable"));
         }
-        let commitment = self
-            .pending_offer()
-            .ok_or_else(|| engine_err("missing worker offer"))?;
+        let commitment = self.pinned_offer()?;
         self.session_for(plan()?, prompt, temperature_q16)?;
         Ok(commitment)
     }
@@ -641,6 +722,16 @@ impl WorkerMeter {
         Ok(())
     }
 
+    fn bind_generation(&mut self, session: [u8; 32]) -> Result<(), InferenceError> {
+        if self.session == [0; 32] {
+            self.phase = Phase::Failed;
+            self.session = session;
+            self.journal.save(&[&self.snapshot_prefix()], false)?;
+            self.phase = Phase::Ready;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn restore_generation<'a>(
         &mut self,
@@ -655,12 +746,7 @@ impl WorkerMeter {
         let history = [self.inherited(), &self.accepted].concat();
         let (state, input, chain) =
             replay::rebuild_cached(model, config, prompt, &history, &cache)?;
-        if self.session == [0; 32] {
-            self.phase = Phase::Failed;
-            self.session = session;
-            self.journal.save(&[&self.snapshot_prefix()], false)?;
-            self.phase = Phase::Ready;
-        }
+        self.bind_generation(session)?;
         let backend = StapledBonsaiBackend::with_shared_cache(
             ClearFp32Backend::default(),
             "Bonsai",
@@ -677,7 +763,7 @@ impl WorkerMeter {
             chain,
             temperature_q16,
             session,
-            backend,
+            backend: GenerationBackend::Stapled(backend),
             poisoned: false,
         })
     }
@@ -795,11 +881,16 @@ impl WorkerMeter {
     }
 }
 
+enum GenerationBackend {
+    Stapled(StapledBonsaiBackend<ClearFp32Backend>),
+    Signed { lease: [u8; 32], signer: [u8; 32] },
+}
+
 /// Worker-owned forward state. Callers may inspect the current input and
 /// chain but cannot substitute an unchecked state or input into the next pass.
 pub struct WorkerGeneration<'a> {
     model: &'a BonsaiGgufModel,
-    backend: StapledBonsaiBackend<ClearFp32Backend>,
+    backend: GenerationBackend,
     state: BonsaiModelState,
     input: Vec<u32>,
     chain: StapledStepChain,
@@ -827,6 +918,15 @@ impl WorkerGeneration<'_> {
         challenge: [u8; 32],
         slot: u64,
     ) -> Result<(u32, Vec<u8>), InferenceError> {
+        self.respond_with(worker, challenge, slot, None)
+    }
+    pub(crate) fn respond_with(
+        &mut self,
+        worker: &mut WorkerMeter,
+        challenge: [u8; 32],
+        slot: u64,
+        signing_key: Option<&ReceiptPqKey>,
+    ) -> Result<(u32, Vec<u8>), InferenceError> {
         if slot >= worker.terms.expiry_slot {
             return Err(engine_err("expired worker offer"));
         }
@@ -845,21 +945,43 @@ impl WorkerGeneration<'_> {
         // tip. Even pairing this object with a reopened meter must then fail.
         worker.phase = Phase::Failed;
         self.poisoned = true;
-        let pass = run_stapled_bonsai_pass(
-            self.model,
-            &mut self.backend,
-            &mut self.state,
-            &self.input,
-            &self.chain,
-            self.temperature_q16,
-            challenge,
-            VrfServerCommitment::commit(&secret),
-            secret,
-            self.chain.steps_taken(),
-            None,
-        )?;
-        let token = pass.bundle.selected_token;
-        let bytes = super::census::encode(pass.bundle);
+        let (token, bytes) = match (&mut self.backend, signing_key) {
+            (GenerationBackend::Stapled(backend), None) => {
+                let pass = run_stapled_bonsai_pass(
+                    self.model,
+                    backend,
+                    &mut self.state,
+                    &self.input,
+                    &self.chain,
+                    self.temperature_q16,
+                    challenge,
+                    VrfServerCommitment::commit(&secret),
+                    secret,
+                    self.chain.steps_taken(),
+                    None,
+                )?;
+                (
+                    pass.bundle.selected_token,
+                    super::census::encode(pass.bundle),
+                )
+            }
+            (GenerationBackend::Signed { lease, signer }, Some(key))
+                if *signer == key.pk_hash() =>
+            {
+                super::signed::issue(
+                    self.model,
+                    &mut self.state,
+                    &self.input,
+                    &self.chain,
+                    self.temperature_q16,
+                    challenge,
+                    secret,
+                    *lease,
+                    key,
+                )?
+            }
+            _ => return Err(engine_err("wrong generation backend or signer")),
+        };
         if !worker.inherited().is_empty() {
             let step = u8::try_from(expected.steps_taken())
                 .map_err(|_| engine_err("step bound exceeded"))?;
@@ -1064,9 +1186,14 @@ mod tests {
         let gb = shared.generation(&mut b, &[3, 4], 0, &other).unwrap();
         let warm = start.elapsed();
         assert!(!other.exists());
+        let (GenerationBackend::Stapled(left), GenerationBackend::Stapled(right)) =
+            (&ga.backend, &gb.backend)
+        else {
+            panic!("expected stapled generations")
+        };
         assert!(Arc::ptr_eq(
-            ga.backend.shared_cache.as_ref().unwrap(),
-            gb.backend.shared_cache.as_ref().unwrap()
+            left.shared_cache.as_ref().unwrap(),
+            right.shared_cache.as_ref().unwrap()
         ));
         assert_ne!(ga.session, gb.session);
         assert_eq!(ga.input(), &[1, 2]);

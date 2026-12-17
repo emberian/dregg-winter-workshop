@@ -178,7 +178,7 @@ impl Provider {
             self.price,
             job_digest,
         )?;
-        let mut worker = PaidWorker::open(
+        let worker = PaidWorker::open(
             &self.model,
             &lease,
             terms.payee_owner_root,
@@ -189,6 +189,7 @@ impl Provider {
             &self.state.join("rows"),
         )?
         .with_session_key(ReceiptPqKey::from_xi(&self.seed));
+        let mut worker = super::serving_profile(worker);
         send(stream, PROMPT, &[])?;
         stream.set_read_timeout(Some(Duration::from_secs(1800)))?;
         let start = Instant::now();

@@ -13,6 +13,11 @@ mod market;
 const HELP: &str = r#"market-node COMMAND [ARGUMENTS]
 
 Private registered inference and local D12 settlement. No live transactions.
+For fast non-confidential purchases set DREGG_INFERENCE_PROFILE=signed-replay
+on the operator, buyer and funding host, including retries. Both compute the
+full registered step. The buyer retains an ML-DSA signed .step-N.receipt
+beside its outbox. Receipt verification requires local weights. No Akita
+opening. Default DREGG_INFERENCE_PROFILE=stapled keeps the original proof.
 
 Open-weight prefill audit for trusted participants
   audit-prove MODEL REQUESTS_JSON NEW_ARCHIVE

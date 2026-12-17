@@ -26,6 +26,7 @@ pub struct PaidWorker<'a> {
     observed_slot: u64,
     job: Option<Job<'a>>,
     serving_key: Option<crate::receipt_pq::ReceiptPqKey>,
+    signed_replay: bool,
     session_lease: [u8; 32],
 }
 
@@ -50,10 +51,25 @@ impl<'a> PaidWorker<'a> {
         self
     }
 
+    /// Select locally replayed operator signatures for this generation.
+    /// Their offers and paid prefixes are disjoint from stapled proofs.
+    pub fn with_signed_replay(mut self) -> Self {
+        if !self.signed_replay {
+            if let Some(job) = &mut self.job {
+                job.generation = None;
+            }
+            self.signed_replay = true;
+        }
+        self
+    }
+
     pub fn authenticate_session(
         &self,
         challenge: &super::session::SessionChallenge,
     ) -> Result<super::session::SessionResponse, String> {
+        if challenge.is_signed_replay() != self.signed_replay {
+            return Err("serving profile differs from the funded offer".into());
+        }
         challenge.answer_for_worker(
             self.serving_key
                 .as_ref()
@@ -87,6 +103,7 @@ impl<'a> PaidWorker<'a> {
             index: lease.index,
             observed_slot: lease.observed_slot,
             job: None,
+            signed_replay: false,
             serving_key: None,
             session_lease: super::session::lease_binding(lease),
         })
@@ -126,6 +143,9 @@ impl<'a> PaidWorker<'a> {
     /// Attach the controller-authenticated prefix before starting or
     /// reconstructing an inherited generation. Redelivery alone needs no grant.
     pub fn accept_handoff(&mut self, grant: &GenerationHandoff) -> Result<(), String> {
+        if self.signed_replay {
+            return Err("signed replay does not support handoff".into());
+        }
         self.meter
             .accept_handoff(grant)
             .map_err(|_| "invalid worker handoff".into())
@@ -138,6 +158,25 @@ impl<'a> PaidWorker<'a> {
         let job = self.job.as_mut().ok_or("collection-only worker")?;
         if job.generation.is_none() {
             let model: &'a PaidModel = job.model;
+            if self.signed_replay {
+                let key = self
+                    .serving_key
+                    .as_ref()
+                    .ok_or("signed replay requires an operator key")?;
+                job.generation = Some(
+                    model
+                        .weights
+                        .signed_generation(
+                            &mut self.meter,
+                            &job.prompt,
+                            job.temp,
+                            self.session_lease,
+                            key,
+                        )
+                        .map_err(|e| e.to_string())?,
+                );
+                return Ok(());
+            }
             job.generation = Some(
                 model
                     .weights
@@ -160,6 +199,17 @@ impl<'a> PaidWorker<'a> {
             if job.generation.is_some() {
                 return Ok(commitment);
             }
+            if self.signed_replay {
+                let key = self
+                    .serving_key
+                    .as_ref()
+                    .ok_or("signed replay requires an operator key")?;
+                job.model
+                    .weights
+                    .signed_session(&self.meter, &job.prompt, job.temp, self.session_lease, key)
+                    .map_err(|e| e.to_string())?;
+                return self.meter.pinned_offer().map_err(|e| e.to_string());
+            }
             return job
                 .model
                 .weights
@@ -178,6 +228,21 @@ impl<'a> PaidWorker<'a> {
     /// return the exact saved bytes. Do not rerun the sampler on a retry.
     pub fn respond(&mut self, nonce: [u8; 32], slot: u64) -> Result<Vec<u8>, String> {
         if self.meter.pending_offer().is_none() {
+            if self.signed_replay {
+                let key = self
+                    .serving_key
+                    .as_ref()
+                    .ok_or("signed replay requires an operator key")?;
+                let job = self.job.as_ref().ok_or("collection-only worker")?;
+                job.model
+                    .weights
+                    .signed_session(&self.meter, &job.prompt, job.temp, self.session_lease, key)
+                    .map_err(|e| e.to_string())?;
+                return self
+                    .meter
+                    .pending_signed(&job.prompt, job.temp, nonce, self.session_lease, key)
+                    .map_err(|_| "pending response does not match request".into());
+            }
             let job = self
                 .job
                 .as_ref()
@@ -194,7 +259,16 @@ impl<'a> PaidWorker<'a> {
             .and_then(|job| job.generation.as_mut())
             .ok_or("worker generation unavailable")?;
         generation
-            .respond(&mut self.meter, nonce, slot)
+            .respond_with(
+                &mut self.meter,
+                nonce,
+                slot,
+                if self.signed_replay {
+                    self.serving_key.as_ref()
+                } else {
+                    None
+                },
+            )
             .map(|(_, bytes)| bytes)
             .map_err(|_| "worker failed to prove response".into())
     }
