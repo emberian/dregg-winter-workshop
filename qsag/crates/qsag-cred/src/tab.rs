@@ -3555,19 +3555,19 @@ impl TabEscrowState {
 // Canonical Binary Wire Codec Primitives
 // ============================================================================
 
-struct WireReader<'a> {
+pub(crate) struct WireReader<'a> {
     buf: &'a [u8],
     pos: usize,
 }
 
 impl<'a> WireReader<'a> {
     #[inline]
-    fn new(buf: &'a [u8]) -> Self {
+    pub(crate) fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
     }
 
     #[inline]
-    fn read_slice(&mut self, len: usize) -> Result<&'a [u8], TabError> {
+    pub(crate) fn read_slice(&mut self, len: usize) -> Result<&'a [u8], TabError> {
         let end = self.pos.checked_add(len).ok_or(TabError::MalformedWire)?;
         if end > self.buf.len() {
             return Err(TabError::MalformedWire);
@@ -3578,7 +3578,7 @@ impl<'a> WireReader<'a> {
     }
 
     #[inline]
-    fn expect_magic(&mut self, magic: &[u8; 8]) -> Result<(), TabError> {
+    pub(crate) fn expect_magic(&mut self, magic: &[u8; 8]) -> Result<(), TabError> {
         let got = self.read_slice(8)?;
         if !ct_eq_bytes(got, magic) {
             return Err(TabError::MalformedWire);
@@ -3598,13 +3598,13 @@ impl<'a> WireReader<'a> {
     }
 
     #[inline]
-    fn read_u32(&mut self) -> Result<u32, TabError> {
+    pub(crate) fn read_u32(&mut self) -> Result<u32, TabError> {
         let s = self.read_slice(4)?;
         Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
     }
 
     #[inline]
-    fn read_u64(&mut self) -> Result<u64, TabError> {
+    pub(crate) fn read_u64(&mut self) -> Result<u64, TabError> {
         let s = self.read_slice(8)?;
         let mut w = [0u8; 8];
         w.copy_from_slice(s);
@@ -3612,7 +3612,7 @@ impl<'a> WireReader<'a> {
     }
 
     #[inline]
-    fn read_array32(&mut self) -> Result<[u8; 32], TabError> {
+    pub(crate) fn read_array32(&mut self) -> Result<[u8; 32], TabError> {
         let s = self.read_slice(32)?;
         let mut out = [0u8; 32];
         out.copy_from_slice(s);
@@ -3638,7 +3638,7 @@ impl<'a> WireReader<'a> {
     }
 
     #[inline]
-    fn finish(&self) -> Result<(), TabError> {
+    pub(crate) fn finish(&self) -> Result<(), TabError> {
         if self.pos != self.buf.len() {
             return Err(TabError::MalformedWire);
         }
@@ -3646,7 +3646,7 @@ impl<'a> WireReader<'a> {
     }
 }
 
-fn encode_verifier_key(vk: &PqVerifierKey, out: &mut Vec<u8>) {
+pub(crate) fn encode_verifier_key(vk: &PqVerifierKey, out: &mut Vec<u8>) {
     match vk {
         PqVerifierKey::WotsFanout64 { authority_pk } => {
             out.push(PqScheme::WotsFanout64 as u8);
@@ -3660,7 +3660,7 @@ fn encode_verifier_key(vk: &PqVerifierKey, out: &mut Vec<u8>) {
     }
 }
 
-fn decode_verifier_key(r: &mut WireReader<'_>) -> Result<PqVerifierKey, TabError> {
+pub(crate) fn decode_verifier_key(r: &mut WireReader<'_>) -> Result<PqVerifierKey, TabError> {
     match PqScheme::from_byte(r.read_u8()?).ok_or(TabError::MalformedWire)? {
         PqScheme::WotsFanout64 => Ok(PqVerifierKey::WotsFanout64 {
             authority_pk: r.read_array32()?,
@@ -3713,7 +3713,7 @@ fn decode_leaf_sig(r: &mut WireReader<'_>) -> Result<WotsLeafSig, TabError> {
     })
 }
 
-fn encode_signature(sig: &PqSignature, out: &mut Vec<u8>) {
+pub(crate) fn encode_signature(sig: &PqSignature, out: &mut Vec<u8>) {
     match sig {
         PqSignature::WotsFanout64(s) => {
             out.push(PqScheme::WotsFanout64 as u8);
@@ -3730,7 +3730,7 @@ fn encode_signature(sig: &PqSignature, out: &mut Vec<u8>) {
     }
 }
 
-fn decode_signature(r: &mut WireReader<'_>) -> Result<PqSignature, TabError> {
+pub(crate) fn decode_signature(r: &mut WireReader<'_>) -> Result<PqSignature, TabError> {
     match PqScheme::from_byte(r.read_u8()?).ok_or(TabError::MalformedWire)? {
         PqScheme::WotsFanout64 => {
             let subtree = r.read_u8()?;
