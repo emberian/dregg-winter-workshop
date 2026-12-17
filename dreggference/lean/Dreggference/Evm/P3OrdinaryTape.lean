@@ -411,12 +411,20 @@ def proposal : List ((Nat × Nat × Nat) × Form) :=
 /-- The distinct (side, shift) pairs of the matrix. -/
 def keys : List (Nat × SlabShiftOp) := (entries.map fun e => (e.1, e.2.1)).eraseDups
 
-/-- The matrix of one key: `Σ R[row] S[word]` over its entries. -/
-def keyForm (key : Nat × SlabShiftOp) : Form :=
-  let naive := Form.sum ((entries.filter fun e => (e.1, e.2.1) = key).map fun e => mono e.2.2.1 e.2.2.2)
-  match proposal.find? (·.1 == (key.1, shiftKey key.2)) with
-  | some p => Form.checked p.2 naive
-  | none => naive
+/-- The matrix of one key as the plain sum `Σ R[row] S[word]` over its entries. -/
+def keyNaive (key : Nat × SlabShiftOp) : Form :=
+  Form.sum ((entries.filter fun e => (e.1, e.2.1) = key).map fun e => mono e.2.2.1 e.2.2.2)
+
+/-- The matrix of one key, written as the expression `props` proposes for the
+key when `Form.checked` accepts it. The proposals and the plain sum stay
+behind their own names so that a proof about the value never has to reduce
+`proposal` or `entries`. -/
+def keyFormOf (props : List ((Nat × Nat × Nat) × Form)) (key : Nat × SlabShiftOp) : Form :=
+  match props.find? (·.1 == (key.1, shiftKey key.2)) with
+  | some p => Form.checked p.2 (keyNaive key)
+  | none => keyNaive key
+
+def keyForm (key : Nat × SlabShiftOp) : Form := keyFormOf proposal key
 
 def horner (f : Nat → Form) : Form := .add (f 0) (.mul gamma (.add (f 1) (.mul gamma (f 2))))
 
@@ -705,8 +713,7 @@ def tight : Bool :=
   let ((bits, c, m), dag) := compile.run {}
   fits && agrees dag bits c m (schedule dag bits c m) &&
   keys.all fun key => (proposal.find? (·.1 == (key.1, shiftKey key.2))).any fun p =>
-    p.2.norm = (Form.sum ((entries.filter fun e => (e.1, e.2.1) = key).map
-      fun e => mono e.2.2.1 e.2.2.2)).norm
+    p.2.norm = (keyNaive key).norm
 
 open Lean Elab Command in
 /-- Compare `json` with the file `dreggference-p3` reads, and require
