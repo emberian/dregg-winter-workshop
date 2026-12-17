@@ -13,8 +13,8 @@ physical lead to its linked object.
 * [CPU · SIMD](https://fi-demo.dregg.pro/#image/inference/simd) fixes the first
   projection and broadcasts eight editable inputs across 64 columns. The
   public weights are extracted from the actual pinned model. The test row
-  is independent of the buyer. Run
-  `python3 scripts/bonsai-slice.py MODEL.gguf --check` to verify that sample.
+  is independent of the buyer. The [extraction](src/plates/bonsai-slice.json)
+  records the GGUF digest it was read from.
 * [WebGPU checks](https://fi-demo.dregg.pro/#image/inference/gpu) shows
   256 local threads and their slots for the selected shape. It illustrates
   the optional browser backend. The recorded two-token purchase used CPU setup.
@@ -740,7 +740,7 @@ the web root.
 * `node scripts/rebuild-transfer.mjs /path/to/cache` reads the saved transaction
   results named by signature, `events.json`, `pool.json`, `status.json` and
   `paths.json`. It rebuilds the frozen key from the JoinSplit circuit.
-* `python3 scripts/rebuild-coreceipt.py /path/to/cache` accepts an empty cache
+* `node scripts/rebuild-coreceipt.mjs /path/to/cache` accepts an empty cache
   or finalized getTransaction results named by signature with a `.json`
   suffix. Rerun after provider throttling. The key payload starts after the
   84-byte header of Devnet account

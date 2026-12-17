@@ -71,7 +71,7 @@ export type Account = { context: { slot: number }; value: { owner: string; data:
 export type Event = { slot: number; signature: string; blockTime: number };
 export type Capture = { transaction: Tx; pool: Account; history: Event[]; path: Step[]; leaf: number };
 
-// scripts/rebuild-coreceipt.py emits this digest for the featured capture.
+// scripts/rebuild-coreceipt.mjs emits this digest for the featured capture.
 // Pin ordered signatures AND all cost fields, separately from the replay proof hash.
 const COST_CAPTURE = "83ee6ea9c0682ebc77c4e94f747cd621c7e838ffa7082ea77d20f96a0aa88185";
 export function capturedCosts(history: Event[], archive: Archive, finalFee: number): Archive | undefined {
