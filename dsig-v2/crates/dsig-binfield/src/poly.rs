@@ -874,6 +874,23 @@ fn for_each_block_mut<T: Send>(data: &mut [T], block: usize, min_len: usize, f: 
     par::for_each_aligned_chunk_mut(data, block, min_len.div_ceil(block).max(1), |_, part| f(part));
 }
 
+/// The Möbius layers of `values` (a power-of-two length) whose half is `from_half` or more:
+/// `values[j + half] ^= values[j]` in each block of `2 half`, `half = from_half, 2 from_half, ..`.
+/// With `from_half = 1` the whole transform of a block in cache; with `from_half = 2^b` the layers
+/// of the index bits from `b` up, which act on rows of `2^b` words as on single words.
+pub fn mobius_layers(values: &mut [GF2_64], from_half: usize) {
+    let mut half = from_half;
+    while half < values.len() {
+        for pair in values.chunks_exact_mut(half << 1) {
+            let (lo, hi) = pair.split_at_mut(half);
+            for (a, b) in lo.iter().zip(hi.iter_mut()) {
+                *b ^= *a;
+            }
+        }
+        half <<= 1;
+    }
+}
+
 /// In-place binary Möbius (= zeta) transform over `{0, 1}^k`: pure `u64` XORs, in two passes over
 /// memory. The layers inside blocks of `2^13` words run block by block; the rest act on the columns of
 /// the `(n / 2^13) x 2^13` matrix of blocks, and run on `64` columns at a time.
@@ -883,19 +900,7 @@ pub fn mobius_gf64(values: &mut [GF2_64]) {
     let n = values.len();
     assert!(n.is_power_of_two());
     let c = n.min(C);
-    let xor_layers = |blk: &mut [GF2_64]| {
-        let mut half = 1;
-        while half < blk.len() {
-            for pair in blk.chunks_exact_mut(half << 1) {
-                let (lo, hi) = pair.split_at_mut(half);
-                for (a, b) in lo.iter().zip(hi.iter_mut()) {
-                    *b ^= *a;
-                }
-            }
-            half <<= 1;
-        }
-    };
-    par::for_each_aligned_chunk_mut(values, c, 1, |_, part| part.chunks_exact_mut(c).for_each(xor_layers));
+    par::for_each_aligned_chunk_mut(values, c, 1, |_, part| part.chunks_exact_mut(c).for_each(|blk| mobius_layers(blk, 1)));
     dsig_field::traffic::pass::<GF2_64>(n, 1, 1);
     let rows = n / c;
     if rows == 1 {

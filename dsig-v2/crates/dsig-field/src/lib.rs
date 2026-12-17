@@ -28,12 +28,16 @@ pub mod keccak;
 #[cfg(feature = "alloc")]
 pub mod libra;
 #[cfg(feature = "std")]
+pub mod arena;
+#[cfg(feature = "std")]
 pub mod memstat;
 #[cfg(feature = "alloc")]
 pub mod merkle;
 pub mod opcount;
 pub mod pack;
 pub mod par;
+#[cfg(feature = "alloc")]
+pub mod tile;
 #[cfg(feature = "alloc")]
 pub mod poly;
 pub mod poseidon2;
