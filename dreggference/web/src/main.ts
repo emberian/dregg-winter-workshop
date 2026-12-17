@@ -1,6 +1,7 @@
 import { balancesByTree } from "./pool5-balances";
 import { auctionSlot, freshAuctionSlot, SWAP_UNCERTAIN } from "./swap-review";
-import { deployment, fundingBinding, routeKey, swapDescriptorNonce, type PoolKeys, type Route } from "./pool5-deployment";
+import { PROGRAM, deployment, fundingBinding, routeKey, swapDescriptorNonce, type PoolKeys, type Route } from "./pool5-deployment";
+import pins from "./flows/service-pins.json";
 import { OperationRecovery } from "./operation-recovery";
 import { normalizeContactName, SessionContacts } from "./contacts";
 import { swapOutcome, describeSend, relayFailure } from "./settlement";
@@ -11,8 +12,8 @@ import {
   objectString, objectValue, responseSignature,
 } from "./api";
 import {
-  bytesToBase64, bytesToBase64Url, bytesToHex, formatUnits,
-  asArrayBuffer, parseDecimal, randomBytes, textBytes,
+  base58ToBytes, bytesToBase64, bytesToBase64Url, bytesToHex, formatUnits,
+  asArrayBuffer, hexToBytes, parseDecimal, randomBytes, textBytes,
 } from "./encoding";
 import { joinSplitPayload, pairedPayload, PAIR_WIRE } from "./joinsplit-wire";
 import { associationWitness, readNetworkStatus, scanSyncPages, sealTransfer } from "./sync";
@@ -25,6 +26,7 @@ import type {
   PoiProveInput, PoiWitnessInput, ProverInfo, QuadPathStep, VaultInput, WalletDescriptor,
 } from "./vault";
 import { installCipherclerkBridge } from "./cipherclerk";
+import { chainPayout, chainPoolAccount, withdrawalRecipient } from "./solana-chain";
 import {
   createDemoPasskey, createHardwarePasskey, demoPasskeyAvailable, unlockHardwarePasskey,
 } from "./webauthn_prf";
@@ -154,10 +156,11 @@ function renderRoutes(): void {
   if (!offerPair) input("pair-proof").checked = false;
   input("settlement-layerless").disabled = !spine;
   setText("direct-route-status", direct ? "Both notes settle in the Devnet pool." : "The relay has no matching Pool5 registration.");
-  setText("spine-route-status", spine ? "Outputs stay on the Spine. Only Spine sends can spend them." : "No matching Spine key available.");
+  setText("spine-route-status", spine ? "Spends Spine notes only. The relay settles them in its own ledger, with no Devnet transaction." : "No matching Spine key available.");
   setText("swap-route-status", swap ? "This order uses Pool5 notes. The relay pays the network fee." :
     "This relay has no available atomic swap route with encrypted change.");
-  for (const [id, available] of [["faucet-submit", direct || spine], ["send-submit", input("settlement-direct").checked ? direct : spine], ["swap-submit", swap]] as const) {
+  setText("exit-route-status", direct ? "Opcode 103 pays the public amount from the Devnet pool." : "The relay has no matching Pool5 registration.");
+  for (const [id, available] of [["faucet-submit", direct || spine], ["send-submit", input("settlement-direct").checked ? direct : spine], ["exit-submit", direct], ["swap-submit", swap]] as const) {
     const action = button(id);
     action.disabled = !available || action.classList.contains("is-busy");
   }
@@ -243,6 +246,7 @@ const transactions = new Map<string, [string, string]>([
   ["flash_swap_wsol_to_usdc", ["Atomic swap", "wSOL → USDC"]],
   ["joinsplit_direct_l1", ["Private send", "Pool5"]],
   ["joinsplit_layerless_spine", ["Private send", "Spine"]],
+  ["withdraw_direct_l1", ["Withdrawal", "Pool5 → wallet"]],
   ["init_pool5", ["Pool creation", "Pool5"]],
   ["init_zk_spine_vault", ["Vault creation", "Spine"]],
   ["init_wsol_usdc_amm", ["Market creation", "wSOL / USDC"]],
@@ -262,7 +266,7 @@ function renderRecentTransactions(): void {
     row.insertCell().textContent = route;
     const link = document.createElement("a");
     link.title = signature;
-    if (kind.startsWith("flash_swap_") || kind === "joinsplit_direct_l1") {
+    if (kind.startsWith("flash_swap_") || kind === "joinsplit_direct_l1" || kind === "withdraw_direct_l1") {
       link.href = "#explorer/" + signature;
     } else {
       link.href = explorerTransactionUrl(signature);
@@ -301,7 +305,7 @@ async function refreshStatus(): Promise<boolean> {
       syncState = undefined;
       replaceDeliveries([]);
       byId("faucet-next").hidden = true;
-      for (const id of ["faucet-result", "swap-result", "send-result"]) byId(id).hidden = true;
+      for (const id of ["faucet-result", "swap-result", "send-result", "exit-result"]) byId(id).hidden = true;
       toast("The Devnet pool changed. Reading its notes now.", true);
     }
     keys = localKeys;
@@ -395,6 +399,7 @@ function renderBalances(): void {
   byId("spine-holdings").hidden = !spineBalances.length;
   setText("spine-amounts", spineBalances.join(" / "));
   renderSendAvailable();
+  renderExitAvailable();
   const sellKey = select("swap-sell-asset").value as AssetKey;
   const asset = network?.assets[sellKey];
   const total = asset ? spendLimit(asset, "pool5_l1") : 0n;
@@ -479,6 +484,23 @@ function renderRecovery(placements?: ReadonlyMap<string, SendPlacement>): void {
   ].filter(Boolean).join(" · "));
 }
 
+/** The relay's Pool5 root must be a recent or checkpoint root of the pinned pool account on Devnet. */
+async function chainRoot(activeVault: VaultWasm, root: Uint8Array | undefined) {
+  if (!network) throw new Error("Connect to the Devnet relay before scanning notes.");
+  if (!root) throw new Error("The relay snapshot has no Pool5 root.");
+  const pool = deployment(network.raw);
+  if (pool.address !== pins.pool) throw new Error("The relay announces a pool other than this site's Devnet pool.");
+  for (let attempt = 0; ; ++attempt) {
+    try {
+      return await activeVault.checkPoolRoot(base58ToBytes(PROGRAM), hexToBytes(pool.scope, 32), await chainPoolAccount(pins.pool), root);
+    } catch (error) {
+      // The public RPC can trail the relay's confirmed view by a few slots.
+      if (attempt >= 3) throw error;
+      await new Promise(resolve => setTimeout(resolve, 1500));
+    }
+  }
+}
+
 let latestScan = 0;
 async function syncNotes(): Promise<ReadonlyMap<string, SendPlacement> | undefined> {
   const { vault: activeVault, descriptor: activeDescriptor } = requireVault();
@@ -499,6 +521,10 @@ async function syncNotes(): Promise<ReadonlyMap<string, SendPlacement> | undefin
       }
       return page;
     }, network);
+    if (descriptor !== activeDescriptor || scan !== latestScan) return;
+    // Every Pool5 path above was checked against the relay's root. Accept that
+    // root only if the pool account read from Devnet lists it.
+    const chain = await chainRoot(activeVault, next.poolRoot);
     if (descriptor !== activeDescriptor || scan !== latestScan) return;
     // Only publish a completed snapshot. A failed placement check must leave
     // both the old spend witnesses and their original roots intact.
@@ -523,7 +549,8 @@ async function syncNotes(): Promise<ReadonlyMap<string, SendPlacement> | undefin
     setText("send-placement", reference.trim() ? describeSend(reference, sendPlacements) :
       deliveries.length ? "" : "No paired change found in this scan. A delayed send may still settle.");
     const elapsed = performance.now() - started;
-    setText("scan-status-text", `${envelopeCount} envelopes → ${found.length} owned notes · ${elapsed.toFixed(1)} ms`);
+    const behind = chain.leafCount - (next.leafCount ?? 0);
+    setText("scan-status-text", `${envelopeCount} envelopes → ${found.length} owned notes · ${elapsed.toFixed(1)} ms · root on Devnet${behind > 0 ? ` · ${behind} newer leaves on chain` : ""}`);
     byId("scan-status").querySelector(".status-dot")?.classList.add("online");
     renderNetwork();
     cipherclerk.emit("sync", { envelopes: envelopeCount, found: found.length, ownedTotal: notes.size });
@@ -632,7 +659,7 @@ function lockWallet(): void {
   spentNullifiers = new Set();
   syncState = undefined;
   byId<HTMLDialogElement>("audit-dialog").close();
-  for (const id of ["audit-form", "send-form", "swap-form", "faucet-form"]) byId<HTMLFormElement>(id).reset();
+  for (const id of ["audit-form", "send-form", "exit-form", "swap-form", "faucet-form"]) byId<HTMLFormElement>(id).reset();
   for (const id of ["identity-short", "custody-badge", "receiving-address", "owner-root", "credential-id"]) setText(id, "");
   byId("owner-root").removeAttribute("title");
   renderIdentity();
@@ -654,6 +681,8 @@ function lockWallet(): void {
   byId("faucet-result").hidden = true;
   byId("swap-result").replaceChildren();
   byId("swap-result").hidden = true;
+  byId("exit-result").replaceChildren();
+  byId("exit-result").hidden = true;
   renderRoutes();
   if (closing) toast("Wallet locked. Clearing custody…");
 }
@@ -715,21 +744,26 @@ async function faucet(event: SubmitEvent): Promise<void> {
   let submitted = false;
   byId("faucet-next").hidden = true;
   try {
-    const { descriptor: activeDescriptor } = requireVault();
+    const { vault: activeVault, descriptor: activeDescriptor } = requireVault();
     const key = select("faucet-asset").value as AssetKey;
     const asset = requireAsset(key);
     const amount = parseDecimal(input("faucet-amount").value, asset.decimals, "Faucet amount");
     const { scope } = requirePool();
+    // The wallet draws the salt and computes the commitment it expects.
+    const salt = randomBytes(24);
+    const cm = bytesToHex(await activeVault.noteCommitment(makeStandardNote(asset.id, amount, activeDescriptor.ownerRoot, salt)));
     showResult("faucet-result", { title: "Requesting a shielded Devnet deposit", pending: true });
     submitted = true;
     const response = await api.faucet(bytesToHex(activeDescriptor.ownerRoot), bytesToBase64(activeDescriptor.raw),
-      bytesToHex(scope), key, amount.toString());
+      bytesToHex(scope), key, amount.toString(), bytesToHex(salt));
     if (session !== descriptor) return;
     signature = responseSignature(response);
     const leaf = objectString(response, "leaf_index");
-    const cm = objectString(response, "note_cm");
-    if (response.pool_scope !== bytesToHex(scope) || !signature || !leaf || !/^\d+$/.test(leaf) || !cm || !/^[0-9a-f]{64}$/.test(cm)) {
+    if (response.pool_scope !== bytesToHex(scope) || !signature || !leaf || !/^\d+$/.test(leaf)) {
       throw new Error("Incomplete deposit receipt. Scan before requesting more funds.");
+    }
+    if (objectString(response, "note_cm") !== cm) {
+      throw new Error("The relay deposited a different note than this wallet's opening. Scan before requesting more funds.");
     }
     showResult("faucet-result", { title: "Checking your encrypted delivery and Merkle path", pending: true, signature });
     await syncNotes();
@@ -742,7 +776,7 @@ async function faucet(event: SubmitEvent): Promise<void> {
     }
     showResult("faucet-result", {
       title: `${formatUnits(amount, asset.decimals)} ${asset.symbol} found in your wallet`,
-      fields: [["Pool5 leaf", leaf], ["Delivery", "Decrypted and checked against the relay’s pool root"]],
+      fields: [["Pool5 leaf", leaf], ["Delivery", "Decrypted, opened with this wallet's salt, and checked against the pool root read from Devnet"]],
       signature,
     });
     byId("faucet-next").hidden = false;
@@ -987,6 +1021,137 @@ button("forget-contact").addEventListener("click", () => {
   }
 });
 
+type Settlement = "direct_l1" | "layerless_spine";
+
+/** One 2×2 JoinSplit the wallet proves and hands to the relay. */
+interface JoinSplitIntent {
+  asset: AssetInfo;
+  settlement: Settlement;
+  /** Trees the inputs may come from, in order of preference. */
+  trees: readonly LeafTree[];
+  /** Value the outputs do not keep: amount sent or withdrawn, plus the fee. */
+  required: bigint;
+  fee: bigint;
+  withdrawal: bigint;
+  /** Account bound as the opcode 103 recipient. Zero on the Spine. */
+  publicRecipient: Uint8Array;
+  outputs(inputTotal: bigint): { recipients: [WalletDescriptor, WalletDescriptor]; notes: [Uint8Array, Uint8Array] };
+  paired: boolean;
+  /** Throws when the form or session changed while the proofs were made. */
+  stillCurrent(): void;
+}
+
+async function prepareJoinSplit(intent: JoinSplitIntent) {
+  const { vault: activeVault } = requireVault();
+  const { asset, settlement, fee, withdrawal, publicRecipient, paired } = intent;
+  requireRoute(settlement);
+  const { inputs, real, tree, root } = selectInputs(asset, intent.required, intent.trees);
+  const inputTotal = inputs.reduce((sum, item) => sum + (item.isDummy ? 0n : readNoteAmount(item.note)), 0n);
+  const { scope, depth } = requirePool();
+  if (!network?.relayer) throw new Error("The daemon status must provide its relayer_pubkey.");
+  const relayer = network.relayer;
+  const { recipients, notes: outNotes } = intent.outputs(inputTotal);
+  const outputTree: LeafTree = settlement === "direct_l1" ? "pool5_l1" : "layerless_spine";
+  const { memos, relayFields } = await sealTransfer(activeVault, scope, recipients, outNotes, outputTree);
+  const busSalts: [Uint8Array, Uint8Array] = [randomBytes(32), randomBytes(32)];
+  try {
+    const joinSplitStarted = performance.now();
+    const proof = await activeVault.proveJoinSplit({
+      depth, tier: spendTier(), poolRoot: root, poolScope: scope, assetId: asset.id, inputs, busSalts,
+      settlement, outNotes, recipient: publicRecipient, relayer,
+      relayerFee: fee, publicWithdrawAmount: withdrawal, targetChainScope: scope, memos, entropy: randomBytes(32),
+    });
+    const joinSplitMs = performance.now() - joinSplitStarted;
+    const poiStarted = performance.now();
+    const poiDepth = syncState?.poiDepth ?? 2;
+    const inputTree = treeSync(tree);
+    if (!inputTree.poolRoot || bytesToHex(inputTree.poolRoot) !== bytesToHex(root)) {
+      throw new Error("Notes changed during proving. Review your balance and try again.");
+    }
+    const { cleanAssociationRoot, badGapRoot } = inputTree;
+    if (!cleanAssociationRoot || !badGapRoot) throw new Error(`The daemon must provide ${tree} clean_assoc_root and bad_gap_root.`);
+    const witnesses = await Promise.all(inputs.map(async (item, index): Promise<PoiWitnessInput> => {
+      const realNote = real[index];
+      if (!realNote) {
+        const dummy = associationWitness([], undefined, true, busSalts[index]!, poiDepth);
+        return { ...dummy, noteCommitment: await activeVault.noteCommitment(item.note) };
+      }
+      return associationWitness(inputTree.associationWitnesses, realNote, false, busSalts[index]!, poiDepth);
+    })) as [PoiWitnessInput, PoiWitnessInput];
+    const poiMode = "Both";
+    const policy: PoiProveInput = {
+      depth: poiDepth, poolScope: scope, cleanAssociationRoot,
+      badGapRoot, mode: poiMode, witnesses, entropy: [randomBytes(32), randomBytes(32)],
+    };
+    const evidence = paired ? await activeVault.provePoiPairLab(policy, proof) : await activeVault.provePoi(policy);
+    if (Array.isArray(evidence)) evidence.forEach((poi, index) => {
+      const expected = proof.statement[`poi_link_commit${index}`];
+      if (poi.statement.poi_link_commit !== expected) throw new Error(`PoI link ${index} does not match the JoinSplit statement.`);
+    });
+    const poiMs = performance.now() - poiStarted;
+    const confirmed = await confirmRoute(settlement, scope, proof.vkDigest);
+    intent.stillCurrent();
+    if (proof.tier !== spendTier()) throw new Error("Proof tier changed. Rebuild the request.");
+    if (!network.poolScope || bytesToHex(scope) !== bytesToHex(network.poolScope)) throw new Error("Pool changed. Rescan before sending.");
+    if (proof.statement.public_withdraw_amount !== withdrawal.toString() || proof.statement.relayer_fee !== fee.toString()) {
+      throw new Error("The proof does not state the requested public amounts.");
+    }
+    const request = {
+      memo_hash: bytesToHex(proof.memoHash),
+      output_tree: relayFields.output_tree,
+      poi_mode: poiMode, settlement_mode: settlement,
+      recipient: bytesToHex(publicRecipient), target_chain_scope: bytesToHex(scope),
+      relayer_fee: fee.toString(), public_withdraw_amount: withdrawal.toString(),
+      input_tree: tree,
+    };
+    if (paired && (!canPair(confirmed) || !confirmed.cleanAssociationRoot || !confirmed.badGapRoot ||
+        bytesToHex(confirmed.cleanAssociationRoot) !== bytesToHex(cleanAssociationRoot) ||
+        bytesToHex(confirmed.badGapRoot) !== bytesToHex(badGapRoot)))
+      throw new Error("The relay or association roots changed. Scan again before approving a new send.");
+    const payload = Array.isArray(evidence)
+      ? joinSplitPayload(confirmed.raw.joinsplit_wire, request, depth, proof, evidence, memos)
+      : pairedPayload(request, proof, evidence, memos, cleanAssociationRoot, badGapRoot);
+    return { request, payload, relayFields, joinSplitMs, poiMs };
+  } finally {
+    busSalts.forEach((salt) => salt.fill(0));
+  }
+}
+
+type PreparedJoinSplit = Awaited<ReturnType<typeof prepareJoinSplit>>;
+
+/** Save the reference, submit, and look for both outputs where the relay says it placed them. */
+async function relayPrepared(prepared: PreparedJoinSplit, resultId: string, onSubmit: () => void) {
+  const { request, payload, relayFields } = prepared;
+  const { descriptor: activeDescriptor } = requireVault();
+  const { scope } = requirePool();
+  new OperationRecovery(scope, activeDescriptor.ownerRoot, sessionStorage).beginSend(request.memo_hash);
+  select("recovered-send").value = "";
+  input("send-reference").value = request.memo_hash;
+  renderRecovery();
+  byId<HTMLDetailsElement>("send-lookup").open = true;
+  setText("send-placement", "Awaiting the relay. Save the reference before closing this tab.");
+  onSubmit();
+  showResult(resultId, { title: "Waiting for Devnet settlement", pending: true, fields: [["Reference", request.memo_hash]] });
+  const response = await api.relayJoinSplit(payload);
+  const signature = responseSignature(response);
+  const verified = objectBoolean(response, "poi_verified") === true;
+  showResult(resultId, { title: "Checking output placement", pending: true, ...(signature ? { signature } : {}) });
+  const placements = await syncNotes().catch(error => {
+    toast(`Receipt received. Wallet refresh failed. ${errorMessage(error)}`, true);
+    return undefined;
+  });
+  const placement = placements?.get(request.memo_hash);
+  // A Spine send is a relay-ledger append with no transaction.
+  const settled = request.settlement_mode === "layerless_spine" ? response.settled_on_chain === false : !!signature;
+  const consistent = !!(verified && settled && placement && placement.tree === relayFields.output_tree &&
+    objectString(response, "out0_leaf_index") === String(placement.firstIndex) &&
+    objectString(response, "out1_leaf_index") === String(placement.firstIndex + 1n) &&
+    response.settlement_mode === request.settlement_mode &&
+    objectString(response, "public_withdraw_amount") === request.public_withdraw_amount &&
+    response.output_tree === relayFields.output_tree && /^[0-9a-f]{64}$/.test(objectString(response, "output_tree_root") ?? ""));
+  return { response, signature, verified, consistent };
+}
+
 async function send(event: SubmitEvent): Promise<void> {
   event.preventDefault();
   const submit = button("send-submit");
@@ -1003,7 +1168,6 @@ async function send(event: SubmitEvent): Promise<void> {
   setText("poi-status", "PROVING");
   showResult("send-result", { title: "Sealing memos and proving the 2×2 JoinSplit", pending: true });
   let submitted = false;
-  let busSalts: [Uint8Array, Uint8Array] | undefined;
   const session = descriptor;
   const revision = recipientRevision;
   const contact = contactPicker.value;
@@ -1023,109 +1187,32 @@ async function send(event: SubmitEvent): Promise<void> {
     const asset = requireAsset(select("send-asset").value as AssetKey);
     const amount = parseDecimal(input("send-amount").value, asset.decimals, "Send amount");
     const fee = parseDecimal(input("send-fee").value, asset.decimals, "Relayer fee", true);
-    const settlementMode = input('settlement-layerless').checked ? "layerless_spine" : "direct_l1";
-    requireRoute(settlementMode);
-    // DRGPOOL5 only knows its own roots; the Layerless Spine can spend notes from either tree.
-    const { inputs, real, tree, root } = selectInputs(
-      asset, amount + fee, settlementMode === "direct_l1" ? ["pool5_l1"] : ["pool5_l1", "layerless_spine"],
-    );
-    const inputTotal = inputs.reduce((sum, item) => sum + (item.isDummy ? 0n : readNoteAmount(item.note)), 0n);
-    const { scope, depth } = requirePool();
+    const settlementMode: Settlement = input("settlement-layerless").checked ? "layerless_spine" : "direct_l1";
     if (!network?.relayer) throw new Error("The daemon status must provide its relayer_pubkey.");
-    const relayer = network.relayer;
-    // The L1 instruction binds the relayer account even when withdrawal is
-    // zero. The shielded recipient remains inside the output note.
-    const publicRecipient = settlementMode === "direct_l1" ? relayer : new Uint8Array(32);
-    const out0 = makeStandardNote(asset.id, amount, recipient.ownerRoot);
-    const out1 = makeStandardNote(asset.id, inputTotal - amount - fee, activeDescriptor.ownerRoot);
-    const { memos, relayFields } = await sealTransfer(
-      activeVault, scope, [recipient, activeDescriptor], [out0, out1],
-      settlementMode === "direct_l1" ? "pool5_l1" : "layerless_spine",
-    );
-    busSalts = [randomBytes(32), randomBytes(32)];
-    const activeBusSalts = busSalts;
-    const joinSplitStarted = performance.now();
-    const proof = await activeVault.proveJoinSplit({
-      depth, tier: spendTier(), poolRoot: root, poolScope: scope, assetId: asset.id, inputs, busSalts,
-      settlement: settlementMode, outNotes: [out0, out1], recipient: publicRecipient, relayer,
-      relayerFee: fee, publicWithdrawAmount: 0n, targetChainScope: scope, memos, entropy: randomBytes(32),
-    });
-    const joinSplitMs = performance.now() - joinSplitStarted;
-    const poiStarted = performance.now();
-    const poiDepth = syncState?.poiDepth ?? 2;
-    const inputTree = treeSync(tree);
-    if (!inputTree.poolRoot || bytesToHex(inputTree.poolRoot) !== bytesToHex(root)) {
-      throw new Error("Notes changed during proving. Review your balance and try again.");
-    }
-    const { cleanAssociationRoot, badGapRoot } = inputTree;
-    if (!cleanAssociationRoot || !badGapRoot) throw new Error(`The daemon must provide ${tree} clean_assoc_root and bad_gap_root.`);
-    const witnesses = await Promise.all(inputs.map(async (item, index): Promise<PoiWitnessInput> => {
-      const realNote = real[index];
-      if (!realNote) {
-        const dummy = associationWitness([], undefined, true, activeBusSalts[index]!, poiDepth);
-        return { ...dummy, noteCommitment: await activeVault.noteCommitment(item.note) };
-      }
-      return associationWitness(inputTree.associationWitnesses, realNote, false, activeBusSalts[index]!, poiDepth);
-    })) as [PoiWitnessInput, PoiWitnessInput];
-    const poiMode = "Both";
-    const policy: PoiProveInput = {
-      depth: poiDepth, poolScope: scope, cleanAssociationRoot,
-      badGapRoot, mode: poiMode, witnesses, entropy: [randomBytes(32), randomBytes(32)],
-    };
-    const evidence = paired ? await activeVault.provePoiPairLab(policy, proof) : await activeVault.provePoi(policy);
-    if (Array.isArray(evidence)) evidence.forEach((poi, index) => {
-      const expected = proof.statement[`poi_link_commit${index}`];
-      if (poi.statement.poi_link_commit !== expected) throw new Error(`PoI link ${index} does not match the JoinSplit statement.`);
-    });
-    const poiMs = performance.now() - poiStarted;
-    const confirmed = await confirmRoute(settlementMode, scope, proof.vkDigest);
-    if (!input(settlementMode === "direct_l1" ? "settlement-direct" : "settlement-layerless").checked) {
-      throw new Error("Settlement route changed. Review the destination and try again.");
-    }
-    if (descriptor !== session) return;
-    if (proof.tier !== spendTier()) throw new Error("Proof tier changed. Rebuild the send.");
-    checkRecipient();
-    if (!network.poolScope || bytesToHex(scope) !== bytesToHex(network.poolScope)) throw new Error("Pool changed. Rescan before sending.");
-    const request = {
-      memo_hash: bytesToHex(proof.memoHash),
-      output_tree: relayFields.output_tree,
-      poi_mode: poiMode, settlement_mode: settlementMode,
-      recipient: bytesToHex(publicRecipient), target_chain_scope: bytesToHex(scope),
-      relayer_fee: fee.toString(), public_withdraw_amount: "0",
-      input_tree: tree,
-    };
-    if (paired && (!canPair(confirmed) || !input("pair-proof").checked ||
-        !confirmed.cleanAssociationRoot || !confirmed.badGapRoot ||
-        bytesToHex(confirmed.cleanAssociationRoot) !== bytesToHex(cleanAssociationRoot) ||
-        bytesToHex(confirmed.badGapRoot) !== bytesToHex(badGapRoot)))
-      throw new Error("The relay or association roots changed. Scan again before approving a new send.");
-    const payload = Array.isArray(evidence)
-      ? joinSplitPayload(confirmed.raw.joinsplit_wire, request, depth, proof, evidence, memos)
-      : pairedPayload(request,proof,evidence,memos,cleanAssociationRoot,badGapRoot);
-    new OperationRecovery(scope, activeDescriptor.ownerRoot, sessionStorage).beginSend(request.memo_hash);
-    select("recovered-send").value = "";
-    input("send-reference").value = request.memo_hash;
-    renderRecovery();
-    byId<HTMLDetailsElement>("send-lookup").open = true;
-    setText("send-placement", "Awaiting the relay. Save the reference before closing this tab.");
-    submitted = true;
-    showResult("send-result", { title: "Waiting for Devnet settlement", pending: true, fields: [["Send reference", request.memo_hash]] });
-    const response = await api.relayJoinSplit(payload);
-    if (descriptor !== session) return;
-    const signature = responseSignature(response);
-    const verified = objectBoolean(response, "poi_verified") === true;
-    showResult("send-result", { title: "Checking output placement", pending: true, ...(signature ? { signature } : {}) });
-    const placements = await syncNotes().catch(error => {
-      toast(`Receipt received. Wallet refresh failed. ${errorMessage(error)}`, true);
-      return undefined;
+    const prepared = await prepareJoinSplit({
+      asset, settlement: settlementMode, required: amount + fee, fee, withdrawal: 0n, paired,
+      // Pool5 notes settle on chain (opcode 103). The relay settles Spine-tree
+      // notes in its own ledger and refuses Pool5 inputs there.
+      trees: settlementMode === "direct_l1" ? ["pool5_l1"] : ["layerless_spine"],
+      // The L1 instruction binds the relayer account even when withdrawal is
+      // zero. The shielded recipient remains inside the output note.
+      publicRecipient: settlementMode === "direct_l1" ? network.relayer : new Uint8Array(32),
+      outputs: inputTotal => ({
+        recipients: [recipient, activeDescriptor],
+        notes: [makeStandardNote(asset.id, amount, recipient.ownerRoot),
+          makeStandardNote(asset.id, inputTotal - amount - fee, activeDescriptor.ownerRoot)],
+      }),
+      stillCurrent: () => {
+        if (!input(settlementMode === "direct_l1" ? "settlement-direct" : "settlement-layerless").checked) {
+          throw new Error("Settlement route changed. Review the destination and try again.");
+        }
+        checkRecipient();
+        if (paired && !input("pair-proof").checked) throw new Error("The proof option changed. Prepare the send again.");
+      },
     });
     if (descriptor !== session) return;
-    const placement = placements?.get(request.memo_hash);
-    const consistent = verified && signature && placement && placement.tree === relayFields.output_tree &&
-      objectString(response, "out0_leaf_index") === String(placement.firstIndex) &&
-      objectString(response, "out1_leaf_index") === String(placement.firstIndex + 1n) &&
-      response.settlement_mode === settlementMode &&
-      response.output_tree === relayFields.output_tree && /^[0-9a-f]{64}$/.test(objectString(response, "output_tree_root") ?? "");
+    const { signature, verified, consistent, response } = await relayPrepared(prepared, "send-result", () => { submitted = true; });
+    if (descriptor !== session) return;
     setText("poi-status", verified ? "VERIFIED" : "NOT VERIFIED");
     byId("poi-status").className = `badge ${verified ? "success" : "failure"}`;
     showResult("send-result", {
@@ -1134,9 +1221,9 @@ async function send(event: SubmitEvent): Promise<void> {
       fields: [
         ["Recipient", `${contact || "Manual"} · ${shortHash(recipient.ownerRoot)}`],
         ["Amount", `${formatUnits(amount, asset.decimals)} ${asset.symbol}`],
-        ["JoinSplit wall time", `${joinSplitMs.toFixed(1)} ms`],
+        ["JoinSplit wall time", `${prepared.joinSplitMs.toFixed(1)} ms`],
         ["Association proof", paired ? "Paired Qrom148 Uniform · local test" : "Two Qrom128 proofs"],
-        ["PoI wall time", `${poiMs.toFixed(1)} ms · CleanInclusion / BadGapExclusion`],
+        ["PoI wall time", `${prepared.poiMs.toFixed(1)} ms · CleanInclusion / BadGapExclusion`],
         ["Proof of Innocence", verified ? "Relay verified" : "Unverified"],
         ["Settlement", objectString(response, "settlement_mode") ?? "Unknown"],
         ["Output tree", objectString(response, "output_tree") ?? "Unknown"],
@@ -1153,9 +1240,88 @@ async function send(event: SubmitEvent): Promise<void> {
     byId("poi-status").className = "badge failure";
     showResult("send-result", relayFailure(error, submitted ? "Send outcome unknown · sync before retrying" : "Send was not submitted"));
   } finally {
-    busSalts?.forEach((salt) => salt.fill(0));
     input("pair-proof").checked = false;
     input("pair-proof").disabled = false;
+    setBusy(submit, false);
+    renderRoutes();
+  }
+}
+
+function renderExitAvailable(): void {
+  const asset = network?.assets[select("exit-asset").value as AssetKey];
+  if (!asset || !syncState) return setText("exit-available", "Available —");
+  setText("exit-available", `Max incl. fee ${formatUnits(spendLimit(asset, "pool5_l1"), asset.decimals)} ${asset.symbol} · Pool5 notes only`);
+}
+
+/**
+ * Withdraw Pool5 value to a public Solana wallet with opcode 103. The wallet
+ * proves the JoinSplit with `public_withdraw_amount` bound to the recipient;
+ * both outputs (a zero note and the change) return to this wallet. After the
+ * relay reports a signature, the payout is read back from a public Devnet RPC.
+ */
+async function exit(event: SubmitEvent): Promise<void> {
+  event.preventDefault();
+  const submit = button("exit-submit");
+  if (submit.disabled) return;
+  if (savedSend) {
+    byId<HTMLDetailsElement>("send-lookup").open = true;
+    byId("restore-send").focus();
+    toast("Review your previous send or withdrawal before starting another.", true);
+    return;
+  }
+  setBusy(submit, true);
+  showResult("exit-result", { title: "Sealing your change and proving the withdrawal", pending: true });
+  let submitted = false;
+  const session = descriptor;
+  const address = input("exit-recipient").value.trim();
+  await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+  try {
+    if (descriptor !== session) return;
+    const { descriptor: activeDescriptor } = requireVault();
+    const recipient = withdrawalRecipient(address);
+    const asset = requireAsset(select("exit-asset").value as AssetKey);
+    const amount = parseDecimal(input("exit-amount").value, asset.decimals, "Withdrawal amount");
+    const fee = parseDecimal(input("exit-fee").value, asset.decimals, "Relayer fee", true);
+    const owner = activeDescriptor.ownerRoot;
+    const prepared = await prepareJoinSplit({
+      asset, settlement: "direct_l1", trees: ["pool5_l1"], required: amount + fee, fee, withdrawal: amount,
+      publicRecipient: recipient, paired: false,
+      outputs: inputTotal => ({
+        recipients: [activeDescriptor, activeDescriptor],
+        notes: [makeStandardNote(asset.id, 0n, owner), makeStandardNote(asset.id, inputTotal - amount - fee, owner)],
+      }),
+      stillCurrent: () => {
+        if (descriptor !== session || input("exit-recipient").value.trim() !== address) {
+          throw new Error("The withdrawal changed during preparation. Review it and try again.");
+        }
+      },
+    });
+    if (descriptor !== session) return;
+    const { signature, consistent } = await relayPrepared(prepared, "exit-result", () => { submitted = true; });
+    if (descriptor !== session) return;
+    if (!signature) throw new Error("The relay returned no transaction signature.");
+    showResult("exit-result", { title: "Reading the payout from Devnet", pending: true, signature });
+    const paid = await chainPayout(signature, address, asset.mint);
+    if (descriptor !== session) return;
+    const exact = paid.declared === amount && paid.received === amount;
+    showResult("exit-result", {
+      title: exact && consistent ? "Withdrawal paid on Devnet" : "Withdrawal outcome needs review · scan before retrying",
+      fields: [
+        ["Paid to", address],
+        ["Amount", `${formatUnits(paid.received, asset.decimals)} ${asset.symbol} received · ${formatUnits(paid.declared, asset.decimals)} stated`],
+        ["Read from", `Public Devnet RPC · slot ${paid.slot.toLocaleString()}`],
+        ["Change", consistent ? "Found in the relay snapshot" : "Not yet found · scan again"],
+        ["JoinSplit wall time", `${prepared.joinSplitMs.toFixed(1)} ms`],
+        ["Gas paid by browser", "0 SOL"],
+      ],
+      signature,
+      error: !(exact && consistent),
+    });
+  } catch (error) {
+    if (descriptor !== session) return;
+    if (submitted) setText("send-placement", "Withdrawal outcome unknown. Save the reference and check it before withdrawing again.");
+    showResult("exit-result", relayFailure(error, submitted ? "Withdrawal outcome unknown · scan before retrying" : "Withdrawal was not submitted"));
+  } finally {
     setBusy(submit, false);
     renderRoutes();
   }
@@ -1184,7 +1350,7 @@ if (!liveService) {
 }
 
 const actions = new Map([
-  ["faucet", "Devnet faucet"], ["send", "Private send"],
+  ["faucet", "Devnet faucet"], ["send", "Private send"], ["exit", "Withdraw to Solana"],
   ["receive", "Receive"], ["swap", "Atomic swap"],
 ]);
 let walletRoute = "wallet";
@@ -1379,6 +1545,8 @@ button("copy-address").addEventListener("click", async () => {
 byId("faucet-form").addEventListener("submit", (event) => void faucet(event));
 byId("swap-form").addEventListener("submit", (event) => void swap(event));
 byId("send-form").addEventListener("submit", (event) => void send(event));
+byId("exit-form").addEventListener("submit", (event) => void exit(event));
+select("exit-asset").addEventListener("change", renderExitAvailable);
 byId("audit-form").addEventListener("submit", (event) => void exportAuditKey(event));
 button("open-audit-export").addEventListener("click", () => byId<HTMLDialogElement>("audit-dialog").showModal());
 button("close-audit").addEventListener("click", () => byId<HTMLDialogElement>("audit-dialog").close());

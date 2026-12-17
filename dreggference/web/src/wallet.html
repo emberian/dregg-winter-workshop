@@ -41,6 +41,7 @@
         <nav class="transfers" aria-label="Wallet actions">
           <a href="#send" id="tab-send"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 10 22 2 14 22l-3-9z" fill="currentColor" fill-opacity=".19"/><path d="M11 13 22 2"/></svg>Send</a>
           <a href="#receive" id="tab-receive"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2v12M7 9l5 5 5-5"/><path d="M3 14v7h18v-7" fill="currentColor" fill-opacity=".17"/></svg>Receive</a>
+          <a href="#exit" id="tab-exit"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v16h-6" fill="currentColor" fill-opacity=".17"/><path d="M3 12h12m-4-4 4 4-4 4"/></svg>Withdraw</a>
           <a href="#swap" id="tab-swap"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8h18l-5-5m5 13H3l5 5"/></svg>Swap</a>
           <a href="#faucet" id="tab-faucet"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2C10 6 5 11 5 15a7 7 0 1 0 14 0C19 11 14 6 12 2Z" fill="currentColor" fill-opacity=".19"/><path d="M9 15a3 3 0 0 0 3 3"/></svg>Faucet</a>
         </nav>
@@ -79,7 +80,7 @@
       </table>
       <div id="spine-holdings" class="panel-row" hidden>
         <div><strong>Layerless Spine</strong><p id="spine-amounts"></p>
-          <small>These notes use the relay’s Spine ledger. You can send them on the Spine. You cannot withdraw them directly from the Solana pool.</small>
+          <small>These notes use the relay’s Spine ledger. You can send them on the Spine. Only Pool5 notes can be withdrawn to a Solana wallet.</small>
         </div>
       </div>
       <div id="balance-lock" class="panel-row">
@@ -208,6 +209,27 @@
             <p>If a reply is lost, check the saved order before retrying.</p>
             <button class="primary" id="swap-submit" type="submit" aria-describedby="swap-privacy" disabled>Prove and submit swap</button>
             <div class="operation-result" id="swap-result" aria-live="polite" hidden></div>
+          </form>
+        </div>
+
+        <div id="panel-exit" hidden>
+          <form class="stack" id="exit-form">
+            <div class="form-row">
+              <label>Asset<select id="exit-asset"><option value="usdc">USDC</option><option value="wsol">wSOL</option><option value="dregg">DREGG</option></select></label>
+              <label>Amount<input id="exit-amount" inputmode="decimal" value="1" required></label>
+            </div>
+            <p id="exit-available">Available —</p>
+            <label>Solana wallet address<input id="exit-recipient" autocomplete="off" spellcheck="false" placeholder="Base58 address" required></label>
+            <label>Relayer fee<input id="exit-fee" inputmode="decimal" value="0" required></label>
+            <div class="swap-visibility" id="exit-visibility">
+              <strong>Public payout · shielded inputs</strong>
+              <p>Devnet publishes the amount, the token and the receiving address. Your browser proves the withdrawal and keeps the change as a private note. The program pays the token account owned by that address and nothing else.</p>
+              <p>wSOL arrives as wrapped SOL. The relay creates the token account if it is missing and pays the network fee.</p>
+            </div>
+            <p id="exit-route-status" role="status">Checking Pool5 registration…</p>
+            <button class="primary" id="exit-submit" type="submit" aria-describedby="exit-visibility" disabled>Prove and withdraw</button>
+            <p>This tab keeps a reference until a scan finds your change. <a href="#recover">Check a previous withdrawal →</a></p>
+            <div class="operation-result" id="exit-result" aria-live="polite" hidden></div>
           </form>
         </div>
 

@@ -65,7 +65,7 @@ function current() {
   const id = hash.split("/")[0]!;
   if (["payments", "market", "inference", "authority", "interchain", "recursion"].includes(id)
       || (id === "swap" && hash.includes("/"))) return "protocol/" + hash;
-  if (/^(wallet|sepolia|receive|send|swap|recover|faucet|ai|buy|network|activity|explorer|image|ethereum|lab|protocol)(\/|$)/.test(hash))
+  if (/^(wallet|sepolia|receive|send|exit|swap|recover|faucet|ai|buy|network|activity|explorer|image|ethereum|lab|protocol)(\/|$)/.test(hash))
     return hash;
   return query.get("lab") === "1" ? "lab" : (query.get("task") || "wallet");
 }

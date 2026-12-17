@@ -65,6 +65,23 @@ function tree(items, depth) {
   return { paths: {...paths}, root: hex(layer[0] ?? empty) };
 }
 
+// The DRGPOOL5 account a Devnet RPC would return for a snapshot: the header
+// Pool5State::load checks and the snapshot root in its recent-root slot.
+export async function poolAccount(server, root, count) {
+  const { base58ToBytes } = await server.ssrLoadModule("/src/encoding.ts");
+  const { DEVNET_GENESIS } = await server.ssrLoadModule("/src/pool5-deployment.ts");
+  const account = Buffer.alloc(10_096);
+  account.write("DRGPOOL5", 0);
+  bytes(deployment.pool_id).copy(account, 8);
+  Buffer.from(base58ToBytes(DEVNET_GENESIS)).copy(account, 40);
+  Buffer.from(base58ToBytes(deployment.dsig_verifier_program_id)).copy(account, 72);
+  for (let i = 0; i < 4; ++i) account.fill(0x61 + i, 104 + 32 * i, 136 + 32 * i);
+  account[232] = 12; account[233] = 255; account[234] = 1;
+  account.writeUInt32LE(count, 236);
+  bytes(root).copy(account, 1392 + (count % 208) * 32);
+  return account.toString("base64");
+}
+
 export async function fixture(server) {
   const { VaultWasm, descriptorFromBytes } = await server.ssrLoadModule("/src/vault.ts");
   const previous = globalThis.document;
@@ -85,8 +102,8 @@ export async function fixture(server) {
         bad_gap_lo:"0",bad_gap_hi:String(2n**64n-1n),gap_slot_idx:"0",gap_path:gap.paths[0],
       })) };
   }
-  async function deposit(desc,asset,amount) {
-    const note = Buffer.concat([Buffer.from("DRGPN5\x01"),bytes(asset),word(amount),desc.ownerRoot,Buffer.alloc(32),randomBytes(24)]);
+  async function deposit(desc,asset,amount,salt) {
+    const note = Buffer.concat([Buffer.from("DRGPN5\x01"),bytes(asset),word(amount),desc.ownerRoot,Buffer.alloc(32),salt]);
     const cm = await vault.noteCommitment(note);
     deposits.push(note);
     const index = commitments.length;
@@ -103,7 +120,8 @@ export async function fixture(server) {
       const desc=descriptorFromBytes(Buffer.from(body.receive_descriptor,"base64"));
       assert.equal(body.ownerRoot5,hex(desc.ownerRoot));
       assert.equal(body.pool_scope,status.pool_scope);
-      return {tx_signature,pool_scope:status.pool_scope,...await deposit(desc,status.assets[body.asset],body.amount)};
+      assert.match(body.note_salt,/^[0-9a-f]{48}$/);
+      return {tx_signature,pool_scope:status.pool_scope,...await deposit(desc,status.assets[body.asset],body.amount,bytes(body.note_salt))};
     }
     if (path === "/v1/intent/swap") {
       assert.deepEqual(Object.keys(body).sort(), ["buy_asset","coreceipt_proof","drgdisc3_memos","fill_secret",
@@ -134,7 +152,7 @@ export async function fixture(server) {
       pairs.push({first_leaf_index:String(commitments.length+1),cm_out0:stmt.cm_out1,cm_out1:stmt.cm_out2,
         atomic_swap:true,memo_hash:body.memo_hash,memos:body.drgdisc3_memos});
       commitments.push(bytes(stmt.cm_out0),bytes(stmt.cm_out1),bytes(stmt.cm_out2));
-      const proceeds = await deposit(desc,status.assets.wsol,20000000n);
+      const proceeds = await deposit(desc,status.assets.wsol,20000000n,randomBytes(24));
       return {tx_signature,order_id:stmt.cm_out0,settlement_route:"atomic_flash_swap",sold_amount:"10000000",
         buy_delivered:"20000000",buy_proceeds_cm:proceeds.note_cm};
     }
@@ -162,9 +180,10 @@ export async function fixture(server) {
       pairs.push({first_leaf_index:String(first),cm_out0:stmt.cm_out0,cm_out1:stmt.cm_out1,memo_hash:body.memo_hash,memos:body.drgdisc3_memos});
       spent.push(stmt.nf0,stmt.nf1);
       return {tx_signature,poi_verified:true,settlement_mode:body.settlement_mode,output_tree:"pool5_l1",
-        out0_leaf_index:String(first),out1_leaf_index:String(first+1),output_tree_root:snapshot().pool_root};
+        out0_leaf_index:String(first),out1_leaf_index:String(first+1),output_tree_root:snapshot().pool_root,
+        public_withdraw_amount:body.public_withdraw_amount};
     }
     throw new Error("Unexpected request " + path);
   }
-  return {status,handle,deposits};
+  return {status,handle,deposits,poolAccount};
 }
