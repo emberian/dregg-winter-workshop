@@ -24,6 +24,10 @@ The kernels equal their `Dsig.Spine.Sumcheck` functions for every input:
   is the claim `Sumcheck.verifyRounds` at degree three returns for the
   messages it received, at the challenges it drew (`cubicRounds_verify`).
 * `quadRounds_eq`, `quadRounds_verify`: the same for `Sumcheck.verifyQuad`.
+* `quartRounds_eq`, `quartRounds_chain`: `quartRounds` appends `quartTail`
+  and its last entry is `Radix4FftGkr.chain` of the claim through the
+  messages it received at the challenges it drew: the rounds of one FFT-GKR
+  layer.
 
 Each needs the scratch list to stay below `2 ^ 64` entries.
 -/
@@ -454,7 +458,120 @@ theorem quadRounds_verify (t : Tok env) (claim : F) (vars : UInt64)
   rw [Option.some.inj hl]
   rfl
 
+/-! ## FFT-GKR layer rounds -/
+
+/-- `Radix4FftGkr.roundNext` of the message received from position `i` at the challenge drawn at
+    `j`. -/
+def quartV (i j : Nat) (c : F) : F :=
+  Radix4FftGkr.roundNext c (env.rs i, env.rs (i + 1), env.rs (i + 2), env.rs (i + 3)) (env.ch j)
+
+/-- The scratch entries `quartRounds` appends after the claim `c`. -/
+def quartTail : Nat → Nat → F → Nat → List F
+  | _, _, _, 0 => []
+  | i, j, c, m + 1 =>
+    [env.rs i, env.rs (i + 1), env.rs (i + 2), env.rs (i + 3), env.ch j, quartV env i j c] ++
+      quartTail (i + 4) (j + 1) (quartV env i j c) m
+
+/-- The messages `quartRounds` receives from position `i`. -/
+def quartMsgs (i q : Nat) : List (F × F × F × F) :=
+  (List.range q).map fun k => (env.rs (i + 4 * k), env.rs (i + 4 * k + 1), env.rs (i + 4 * k + 2), env.rs (i + 4 * k + 3))
+
+theorem quartRound_eq (p : List F) (c : F) (i j : Nat) (ok : Bool) (h : p.length + 7 < 2 ^ 64) :
+    quartRound (H := Model env) (⟨p ++ [c], i, j, ok⟩ : Tok env) =
+      ⟨p ++ [c, env.rs i, env.rs (i + 1), env.rs (i + 2), env.rs (i + 3), env.ch j, quartV env i j c],
+        i + 4, j + 1, ok⟩ := by
+  unfold quartRound
+  rw [top_eq env p c i j ok (by omega)]
+  simp only [Ops.recv, Ops.draw, Ops.len, Ops.get, Ops.push, List.append_assoc, List.cons_append, List.nil_append]
+  have hl : (p ++ [c, env.rs i, env.rs (i + 1), env.rs (i + 2), env.rs (i + 3), env.ch j]).length = p.length + 6 := by
+    simp
+  have g : ∀ k, k ≤ 5 → (UInt64.ofNat (p ++ [c, env.rs i, env.rs (i + 1), env.rs (i + 2), env.rs (i + 3),
+      env.ch j]).length - UInt64.ofNat k).toNat = p.length + (6 - k) := by
+    intro k hk; rw [hl, u_sub_ofNat (by omega) (by omega)]; omega
+  rw [show (5 : UInt64) = UInt64.ofNat 5 from rfl, show (4 : UInt64) = UInt64.ofNat 4 from rfl,
+    show (3 : UInt64) = UInt64.ofNat 3 from rfl, show (2 : UInt64) = UInt64.ofNat 2 from rfl,
+    show (1 : UInt64) = UInt64.ofNat 1 from rfl, g 5 (by decide), g 4 (by decide), g 3 (by decide),
+    g 2 (by decide), g 1 (by decide), getD_mid, getD_mid, getD_mid, getD_mid, getD_mid]
+  simp [Nat.add_assoc, quartNext, quartV, Radix4FftGkr.roundNext]
+  rfl
+
+theorem quart_iter (m : Nat) : ∀ (p : List F) (c : F) (i j : Nat) (ok : Bool), p.length + 1 + 6 * m < 2 ^ 64 →
+    iter (quartRound (H := Model env)) m (⟨p ++ [c], i, j, ok⟩ : Tok env) =
+      ⟨p ++ c :: quartTail env i j c m, i + 4 * m, j + m, ok⟩ := by
+  induction m with
+  | zero => intro p c i j ok _; simp [quartTail, iter]
+  | succ m ih =>
+    intro p c i j ok h
+    rw [iter, quartRound_eq env p c i j ok (by omega)]
+    have e : p ++ [c, env.rs i, env.rs (i + 1), env.rs (i + 2), env.rs (i + 3), env.ch j, quartV env i j c] =
+        (p ++ [c, env.rs i, env.rs (i + 1), env.rs (i + 2), env.rs (i + 3), env.ch j]) ++ [quartV env i j c] := by
+      simp
+    rw [e, ih _ _ _ _ _ (by simp; omega), show i + 4 + 4 * m = i + 4 * (m + 1) by omega,
+      show j + 1 + m = j + (m + 1) by omega]
+    simp [quartTail]
+
+/-- **`quartRounds` appends its rounds**: the claim, then per round the four values received,
+    the challenge drawn and the next claim. -/
+theorem quartRounds_eq (t : Tok env) (claim : F) (q : UInt64) (h : t.s.length + 1 + 6 * q.toNat < 2 ^ 64) :
+    quartRounds (H := Model env) t claim q =
+      ⟨t.s ++ claim :: quartTail env t.i t.j claim q.toNat, t.i + 4 * q.toNat, t.j + q.toNat, t.ok⟩ := by
+  unfold quartRounds
+  rw [loop_iter]
+  exact quart_iter env q.toNat t.s claim t.i t.j t.ok h
+
+theorem quart_last : ∀ (m i j : Nat) (p : List F) (c : F),
+    (p ++ c :: quartTail env i j c m).getLast? =
+      some (Radix4FftGkr.chain c (quartMsgs env i m) ((List.range m).map fun k => env.ch (j + k))) := by
+  intro m
+  induction m with
+  | zero => intro i j p c; simp [quartTail, quartMsgs, Radix4FftGkr.chain]
+  | succ m ih =>
+    intro i j p c
+    have hm : quartMsgs env i (m + 1) =
+        (env.rs i, env.rs (i + 1), env.rs (i + 2), env.rs (i + 3)) :: quartMsgs env (i + 4) m := by
+      simp only [quartMsgs, List.range_succ_eq_map, List.map_cons, List.map_map, Nat.mul_zero, Nat.add_zero,
+        Function.comp_def]
+      congr 1
+      exact List.map_congr_left fun k _ => by
+        simp only [show i + 4 * (k + 1) = i + 4 + 4 * k by omega]
+    have hr : (List.range (m + 1)).map (fun k => env.ch (j + k)) =
+        env.ch j :: (List.range m).map fun k => env.ch (j + 1 + k) := by
+      simp only [List.range_succ_eq_map, List.map_cons, List.map_map, Nat.add_zero, Function.comp_def]
+      congr 1
+      exact List.map_congr_left fun k _ => by rw [show j + (k + 1) = j + 1 + k by omega]
+    rw [hm, hr, Radix4FftGkr.chain]
+    simp only [quartTail]
+    have := ih (i + 4) (j + 1) (p ++ [c, env.rs i, env.rs (i + 1), env.rs (i + 2), env.rs (i + 3), env.ch j])
+      (quartV env i j c)
+    simpa [quartV] using this
+
+/-- **`quartRounds` is a layer's rounds.** For every state with room, the last entry
+    `quartRounds` pushes is `Radix4FftGkr.chain` of the claim through the `q` messages it
+    received at the challenges it drew. -/
+theorem quartRounds_chain (t : Tok env) (claim : F) (q : UInt64) (h : t.s.length + 1 + 6 * q.toNat < 2 ^ 64) :
+    top (H := Model env) (quartRounds (H := Model env) t claim q) =
+      Radix4FftGkr.chain claim (quartMsgs env t.i q.toNat) ((List.range q.toNat).map fun k => env.ch (t.j + k)) := by
+  rw [quartRounds_eq env t claim q h]
+  have hl := quart_last env q.toNat t.i t.j t.s claim
+  obtain ⟨pre, x, hpx⟩ : ∃ pre x, t.s ++ claim :: quartTail env t.i t.j claim q.toNat = pre ++ [x] :=
+    ⟨(t.s ++ claim :: quartTail env t.i t.j claim q.toNat).dropLast,
+      (t.s ++ claim :: quartTail env t.i t.j claim q.toNat).getLast (by simp),
+      (List.dropLast_concat_getLast _).symm⟩
+  rw [hpx] at hl ⊢
+  have hlen : pre.length + 1 < 2 ^ 64 := by
+    have := congrArg List.length hpx
+    have hc : ∀ (i j : Nat) (c : F) (m : Nat), (quartTail env i j c m).length = 6 * m := by
+      intro i j c m
+      induction m generalizing i j c with
+      | zero => rfl
+      | succ m ih => simp [quartTail, ih]; omega
+    simp [hc] at this; omega
+  rw [top_eq env pre x _ _ _ hlen]
+  simp only [List.getLast?_append, List.getLast?_singleton, Option.some_or] at hl
+  exact Option.some.inj hl
+
 #assert_std_axioms loop_iter top_eq eqFrom_eq foldr_eqEval eqVec_eq cubicNext_eq cubicRound_eq cubicRounds_eq
-  cubic_last cubic_rounds cubicRounds_verify quadRound_eq quadRounds_eq quad_last quadRounds_verify
+  cubic_last cubic_rounds cubicRounds_verify quadRound_eq quadRounds_eq quad_last quadRounds_verify quartRound_eq
+  quartRounds_eq quart_last quartRounds_chain
 
 end Dsig.Verifier.UnifiedCSound
