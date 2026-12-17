@@ -8,8 +8,9 @@ The parity link (`Dsig.Sidecar.ParityLink`) asks the sidecar's opening for one l
 `⟨W, V_D⟩ = u` whose weight at the committed slot of position `p` is `Σ_c γ_c lift β_0 βs p c`.
 `linear_form.rs` keeps `W` as a `ChainTerm`: a row `ρ` (128 entries) and blocks of digit lists,
 and `W(i) = ρ · (ops of i's digits, lowest digit first) e_0`, summed over the subcubes holding
-`i`. This module states that representation over any commutative ring `F` and proves the fold the
-verifier computes.
+`i`. This module states that representation over any commutative ring `F` and proves the two facts
+the prover and verifier rely on: the fold the verifier computes, and that `chain_term`'s blocks
+weigh each committed slot by the lift.
 
 ## Folding (`ChainTerm::fold_into`)
 
@@ -24,6 +25,32 @@ disagrees or `j` has bits past the digits. `blockVal ρ b i` is `W(i)` for one `
 * `foldAll_block_ge` (`|rs| ≥ e`, the low length) and `foldAll_block_lt` (`|rs| < e`): the two
   branches of `fold_into`, with the sums over the low and high subcubes where the Rust puts them.
 * `foldAll_chain`: a chain term (a list of blocks) folds block by block.
+
+## The weights are the lift (`parity_link::chain_term`)
+
+For the ops of `chain_term` (`liftOp`: `shiftOp d` for position digits `d < 7`, `mulOp` of
+`β_{d-6}`, the 0/1 matrix of multiplication in the binary field, for `d ≥ 7`) and the row
+`liftRow`, `ρ_a = Σ_c γ_c [bit c of β_0 z^a]`:
+
+* `pos_weight`: `ρ` times the ops of position `p`'s `7 + k` digits applied to `e_0` is
+  `Σ_c γ_c lift β_0 βs p c` (`ParityLink.BitRep.lift`, cast to `F`): the shifts build
+  `e_{p mod 128}` and the multiplications are `chainLow`'s.
+* `dyadic` is `parity_link::dyadic`'s loop; `dyadic_cover`: its aligned pieces cover `[a, b)`
+  once.
+* `chainBlock` is `chain_term`'s block for one region of `InputLayout` (slots `lo .. lo + 2^e` of
+  every copy at `base + x + 2^e c`): `cubeDigits` subcubes of the region's linked slots on the
+  low digits; on the high digits subcubes of the copies `c < n`, the region's index fixed
+  (`regionDigits`), and the ops of `lo`'s digits `e .. lb` prefixed to the first digit
+  (`prefixD`). A region without linked slots gets no low subcubes, so its block weighs `0`, as
+  the Rust's skipped region does.
+* `chainBlock_weight`: the block weighs the committed slot of copy `c`'s slot `lo + u` by
+  `Σ_c' γ_c' lift β_0 βs (2^lb c + lo + u) c'` when `c < n` and `ls ≤ lo + u < le`, and by `0`
+  otherwise; `chainBlock_outside`: it weighs every slot outside its region by `0`.
+
+The hypotheses of `chainBlock_weight` are the layout's shape, which `InputLayout::new` and
+`ParityShape::new` establish: the positions have `lb + lc = 7 + k` digits, the region is aligned
+inside a block (`lo % 2^e = 0`, `lo + 2^e ≤ 2^lb`) and in the committed vector
+(`base % 2^(e + lc) = 0`, `base < 2^L`), and `n ≤ 2^lc`.
 -/
 
 namespace Dsig.Sidecar.SuccinctChain
@@ -347,5 +374,620 @@ theorem foldAll_chain (row : Nat → F) (bs : List (ChainBlock F)) (rs : List F)
   foldAll_lsum _ bs rs i
 
 end generic
+
+
+/-! ## Ops on bits -/
+
+section bitops
+
+variable {F : Type} [Lean.Grind.CommRing F]
+
+theorem applySeq_append : ∀ (a b : List (LinOp F)) (v : Nat → F), applySeq (a ++ b) v = applySeq b (applySeq a v)
+  | [], _, _ => rfl
+  | o :: a, b, v => applySeq_append a b (o.app v)
+
+theorem dotRow_zero (row : Nat → F) : dotRow row (fun _ => 0) = 0 := by
+  simp only [dotRow]
+  rw [lsum_congr _ (fun _ => (0 : F)) _ fun _ _ => by grind, lsum_zero]
+
+/-- The ops `op (s + t)` of the set bits `t < n` of `x`, lowest first. -/
+def bitOps (op : Nat → LinOp F) : Nat → Nat → Nat → List (LinOp F)
+  | _, 0, _ => []
+  | s, n + 1, x => (if x % 2 = 1 then [op s] else []) ++ bitOps op (s + 1) n (x / 2)
+
+theorem bitOps_add (op : Nat → LinOp F) : ∀ (s n m x : Nat),
+    bitOps op s (n + m) x = bitOps op s n x ++ bitOps op (s + n) m (x / 2 ^ n)
+  | s, 0, m, x => by simp [bitOps]
+  | s, n + 1, m, x => by
+    rw [show n + 1 + m = (n + m) + 1 by omega]
+    simp only [bitOps, List.append_assoc]
+    rw [bitOps_add op (s + 1) n m (x / 2), Nat.div_div_eq_div_mul, ← Nat.pow_succ',
+      show s + 1 + n = s + (n + 1) by omega]
+
+theorem bitOps_mod (op : Nat → LinOp F) : ∀ (s n x : Nat), bitOps op s n x = bitOps op s n (x % 2 ^ n)
+  | _, 0, _ => rfl
+  | s, n + 1, x => by
+    have e3 : x % 2 ^ (n + 1) % 2 = x % 2 := by rw [Nat.pow_succ, Nat.mul_comm, Nat.mod_mul_right_mod]
+    have e2 : x % 2 ^ (n + 1) / 2 = x / 2 % 2 ^ n := by
+      rw [Nat.pow_succ, Nat.mul_comm, Nat.mod_mul_right_div_self]
+    simp only [bitOps, e3, e2]
+    rw [← bitOps_mod op (s + 1) n (x / 2)]
+
+theorem bitOps_shift (op : Nat → LinOp F) (k : Nat) : ∀ (s n x : Nat),
+    bitOps (fun t => op (t + k)) s n x = bitOps op (s + k) n x
+  | _, 0, _ => rfl
+  | s, n + 1, x => by
+    simp only [bitOps]
+    rw [bitOps_shift op k (s + 1) n (x / 2), show s + 1 + k = s + k + 1 by omega]
+
+/-- `e_y`. -/
+def eV (y : Nat) : Nat → F := fun a => if a = y then 1 else 0
+
+/-- `v'[a + 2^d] = v[a]` (`LiftOp::Shift`). -/
+def shiftOp (d : Nat) : LinOp F where
+  app v a := if 2 ^ d ≤ a ∧ a < 128 then v (a - 2 ^ d) else 0
+  lin := by intro a b v w; funext x; simp only; split <;> grind
+
+theorem shift_eV (d y : Nat) (h : y + 2 ^ d < 128) :
+    (shiftOp (F := F) d).app (eV y) = eV (y + 2 ^ d) := by
+  funext a
+  simp only [shiftOp, eV]
+  by_cases h1 : a = y + 2 ^ d
+  · subst h1
+    simp only [show 2 ^ d ≤ y + 2 ^ d by omega, h, and_self, ↓reduceIte, show y + 2 ^ d - 2 ^ d = y by omega]
+  · by_cases h2 : 2 ^ d ≤ a ∧ a < 128
+    · simp only [h2, and_self, ↓reduceIte, h1, show a - 2 ^ d ≠ y by omega]
+    · simp only [h2, ↓reduceIte, h1]
+
+end bitops
+
+/-! ## The weights are the lift -/
+
+section lift
+
+open Dsig.Sidecar.ParityLink (BitRep fsum unit)
+
+attribute [local instance] Lean.Grind.Semiring.natCast
+
+variable {F : Type} [Lean.Grind.CommRing F] {G : Type} [Lean.Grind.Field G] (R : BitRep G)
+
+/-- The integer vector `v` in `F`. -/
+def castV (v : Nat → Nat) : Nat → F := fun a => (v a : F)
+
+theorem castV_unit (y : Nat) : castV (F := F) (unit y) = eV y := by
+  funext a
+  simp only [castV, unit, eV]
+  split
+  · exact Lean.Grind.Semiring.natCast_one
+  · exact Lean.Grind.Semiring.natCast_zero
+
+theorem natCast_fsum (f : Nat → Nat) : ∀ n, ((fsum n f : Nat) : F) = lsum (List.range n) fun i => (f i : F)
+  | 0 => by simp only [fsum, List.range_zero, lsum_nil]; exact Lean.Grind.Semiring.natCast_zero
+  | n + 1 => by
+    simp only [fsum]
+    rw [Lean.Grind.Semiring.natCast_add, natCast_fsum f n, lsum_range_succ]
+
+/-- The 0/1 matrix of multiplication by `g`, over `F` (`LiftOp::Mul`): column `a` holds the bits of
+`g z^a`. -/
+def mulOp (g : G) : LinOp F where
+  app v c := lsum (List.range 128) fun a => ((R.mat g c a : Nat) : F) * v a
+  lin := by
+    intro a b v w; funext c; simp only
+    rw [lsum_mul_left, lsum_mul_left, ← lsum_add]
+    exact lsum_congr _ _ _ fun _ _ => by grind
+
+theorem mulOp_castV (g : G) (v : Nat → Nat) : (mulOp (F := F) R g).app (castV v) = castV (R.liftVec g v) := by
+  funext c
+  simp only [mulOp, castV, BitRep.liftVec]
+  rw [natCast_fsum]
+  exact lsum_congr _ _ _ fun a _ => (Lean.Grind.Semiring.natCast_mul _ _).symm
+
+/-- `parity_link::chain_term`'s op at position digit `d`: `Shift d` below 7, else multiplication
+by `β_{d-6}` (`βs[d-7]`, `βs` the challenges after `β_0`). -/
+def liftOp (βs : List G) (d : Nat) : LinOp F := if d < 7 then shiftOp d else mulOp R (βs.getD (d - 7) 0)
+
+/-- `ρ_a = Σ_c γ_c [bit c of β_0 z^a]` (`chain_term`'s row). -/
+def liftRow (β0 : G) (γ : Nat → F) : Nat → F :=
+  fun a => lsum (List.range 128) fun c => γ c * ((R.mat β0 c a : Nat) : F)
+
+/-- The low seven position digits build `e_ℓ` from `e_0` by shifts. -/
+theorem low_bits_eV (βs : List G) : ∀ (T s x y : Nat), s + T ≤ 7 → y < 2 ^ s →
+    applySeq (bitOps (liftOp (F := F) R βs) s T x) (eV y) = eV (y + 2 ^ s * (x % 2 ^ T))
+  | 0, s, x, y, _, _ => by simp [bitOps, applySeq, Nat.mod_one]
+  | T + 1, s, x, y, h, hy => by
+    simp only [bitOps, applySeq_append]
+    have hs : s < 7 := by omega
+    have hop : liftOp (F := F) R βs s = shiftOp s := by simp [liftOp, hs]
+    have h2 : 2 ^ (s + 1) ≤ 2 ^ 7 := Nat.pow_le_pow_right (by decide) (by omega)
+    have hp1 : 2 ^ (s + 1) = 2 ^ s * 2 := by rw [Nat.pow_succ]
+    have step : applySeq (if x % 2 = 1 then [liftOp (F := F) R βs s] else []) (eV y) =
+        eV (y + 2 ^ s * (x % 2)) := by
+      rcases Nat.mod_two_eq_zero_or_one x with h0 | h1
+      · simp [h0, applySeq]
+      · simp only [h1, ↓reduceIte, applySeq, hop]
+        rw [shift_eV s y (by rw [hp1] at h2; simp at h2; omega), Nat.mul_one]
+    have hy' : y + 2 ^ s * (x % 2) < 2 ^ (s + 1) := by
+      have : x % 2 ≤ 1 := by omega
+      have := Nat.mul_le_mul_left (2 ^ s) this
+      omega
+    rw [step, low_bits_eV βs T (s + 1) (x / 2) _ (by omega) hy']
+    congr 1
+    rw [hp1, Nat.pow_succ', Nat.mod_mul]
+    grind
+
+/-- The position digits from 7 on apply the multiplications of `chainLow`. -/
+theorem high_bits (βs : List G) : ∀ (n t j : Nat) (v : Nat → Nat), t + n = βs.length → j < 2 ^ n →
+    applySeq (bitOps (liftOp (F := F) R βs) (7 + t) n j) (castV v) = castV (R.chainLow (βs.drop t) j v)
+  | 0, t, j, v, ht, hj => by
+    have : j = 0 := by simpa using hj
+    subst this
+    rw [List.drop_eq_nil_of_le (by omega)]
+    rfl
+  | n + 1, t, j, v, ht, hj => by
+    have htl : t < βs.length := by omega
+    rw [List.drop_eq_getElem_cons htl]
+    simp only [bitOps, applySeq_append, BitRep.chainLow]
+    have hop : liftOp (F := F) R βs (7 + t) = mulOp R βs[t] := by
+      simp only [liftOp, show ¬ 7 + t < 7 by omega, ↓reduceIte, show 7 + t - 7 = t by omega,
+        List.getD_eq_getElem?_getD, List.getElem?_eq_getElem htl, Option.getD_some]
+    have hj2 : j / 2 < 2 ^ n := by rw [Nat.pow_succ] at hj; omega
+    rcases Nat.mod_two_eq_zero_or_one j with h0 | h1
+    · simp only [h0, Nat.zero_ne_one, ↓reduceIte, applySeq]
+      rw [show 7 + t + 1 = 7 + (t + 1) by omega]
+      exact high_bits βs n (t + 1) (j / 2) v (by omega) hj2
+    · simp only [h1, ↓reduceIte, applySeq, hop, mulOp_castV]
+      rw [show 7 + t + 1 = 7 + (t + 1) by omega]
+      exact high_bits βs n (t + 1) (j / 2) _ (by omega) hj2
+
+/-- **The ops of a position's digits give the lift**: the row times the ops of `p`'s `7 + k`
+digits applied to `e_0` is `Σ_c γ_c lift β_0 βs p c`. -/
+theorem pos_weight (β0 : G) (βs : List G) (γ : Nat → F) (p : Nat) (hp : p < 2 ^ (7 + βs.length)) :
+    dotRow (liftRow R β0 γ) (applySeq (bitOps (liftOp R βs) 0 (7 + βs.length) p) unit0) =
+      lsum (List.range 128) fun c => γ c * ((R.lift β0 βs p c : Nat) : F) := by
+  rw [bitOps_add, applySeq_append]
+  have h1 : applySeq (bitOps (liftOp (F := F) R βs) 0 7 p) unit0 = eV (p % 128) := by
+    rw [show (unit0 : Nat → F) = eV 0 from rfl]
+    have := low_bits_eV (F := F) R βs 7 0 p 0 (by decide) (by decide)
+    simpa using this
+  have hj : p / 2 ^ 7 < 2 ^ βs.length := by
+    rw [Nat.pow_add] at hp
+    exact (Nat.div_lt_iff_lt_mul (Nat.two_pow_pos 7)).2 (by rw [Nat.mul_comm]; exact hp)
+  rw [h1, show (0 : Nat) + 7 = 7 + 0 from rfl, ← castV_unit,
+    high_bits R βs βs.length 0 (p / 2 ^ 7) _ (by omega) hj, List.drop_zero]
+  simp only [dotRow, liftRow, castV, BitRep.lift, show (2 : Nat) ^ 7 = 128 from rfl]
+  rw [lsum_congr _ _ _ fun a _ => lsum_mul_right _ _ _, lsum_comm]
+  refine lsum_congr _ _ _ fun c _ => ?_
+  simp only [BitRep.liftVec]
+  rw [natCast_fsum, lsum_mul_left]
+  exact lsum_congr _ _ _ fun a _ => by rw [Lean.Grind.Semiring.natCast_mul]; grind
+
+/-! ### The digit lists of `chain_term` -/
+
+/-- The digits of the subcube `val .. val + 2^f` over `bits` digits, `op t` at digit `t`
+(`parity_link::cube_digits`). -/
+def cubeDigits (val f bits : Nat) (op : Nat → LinOp F) : List (Digit F) :=
+  (List.range bits).map fun t =>
+    if t < f then .free [] [op t] else if val / 2 ^ t % 2 = 1 then .fixed true [op t] else .fixed false []
+
+theorem cubeDigits_length (val f bits : Nat) (op : Nat → LinOp F) : (cubeDigits val f bits op).length = bits := by
+  simp [cubeDigits]
+
+theorem cubeDigits_succ (val f bits : Nat) (op : Nat → LinOp F) :
+    cubeDigits val f (bits + 1) op =
+      (if 0 < f then .free [] [op 0] else if val % 2 = 1 then .fixed true [op 0] else .fixed false []) ::
+        cubeDigits (val / 2) (f - 1) bits (fun t => op (t + 1)) := by
+  simp only [cubeDigits, List.range_succ_eq_map, List.map_cons, List.map_map]
+  congr 1
+  · simp
+  · apply List.map_congr_left
+    intro t _
+    have e1 : (t + 1 < f) ↔ (t < f - 1) := by omega
+    have e2 : val / 2 ^ (t + 1) = val / 2 / 2 ^ t := by rw [Nat.div_div_eq_div_mul, Nat.pow_succ']
+    simp only [Function.comp, Nat.succ_eq_add_one, e1, e2]
+
+theorem runD_zero (ds : List (Digit F)) (j : Nat) : runD ds j (fun _ => 0) = fun _ => 0 := (runD_lin ds j).zero
+
+/-- **A subcube's digits**: index `x` is in the subcube when its digits from `f` on are `val`'s,
+and then its digits' ops are applied. -/
+theorem runD_cube : ∀ (bits val f x : Nat) (op : Nat → LinOp F) (v : Nat → F), f ≤ bits → val < 2 ^ bits →
+    x < 2 ^ bits →
+    runD (cubeDigits val f bits op) x v = if x / 2 ^ f = val / 2 ^ f then applySeq (bitOps op 0 bits x) v else fun _ => 0
+  | 0, val, f, x, op, v, hf, hv, hx => by
+    have h1 : val = 0 := by simpa using hv
+    have h2 : x = 0 := by simpa using hx
+    have h3 : f = 0 := by omega
+    subst h1 h2 h3
+    simp [cubeDigits, runD, bitOps, applySeq]
+  | bits + 1, val, f, x, op, v, hf, hv, hx => by
+    rw [cubeDigits_succ]
+    have hv2 : val / 2 < 2 ^ bits := by rw [Nat.pow_succ] at hv; omega
+    have hx2 : x / 2 < 2 ^ bits := by rw [Nat.pow_succ] at hx; omega
+    have ih := fun w => runD_cube bits (val / 2) (f - 1) (x / 2) (fun t => op (t + 1)) w (by omega) hv2 hx2
+    have hb : bitOps op 0 (bits + 1) x =
+        (if x % 2 = 1 then [op 0] else []) ++ bitOps (fun t => op (t + 1)) 0 bits (x / 2) := by
+      rw [bitOps_shift]; rfl
+    rw [hb, applySeq_append]
+    simp only [runD]
+    rw [ih]
+    by_cases hf0 : 0 < f
+    · simp only [hf0, ↓reduceIte, Digit.step]
+      have e : x / 2 / 2 ^ (f - 1) = x / 2 ^ f ∧ val / 2 / 2 ^ (f - 1) = val / 2 ^ f := by
+        rw [Nat.div_div_eq_div_mul, Nat.div_div_eq_div_mul, ← Nat.pow_succ', Nat.succ_eq_add_one,
+          Nat.sub_add_cancel hf0]
+        exact ⟨rfl, rfl⟩
+      rw [e.1, e.2]
+      rcases Nat.mod_two_eq_zero_or_one x with h | h <;> simp [h]
+    · have hf0' : f = 0 := by omega
+      subst hf0'
+      have hxv : x = val ↔ x % 2 = val % 2 ∧ x / 2 = val / 2 := by omega
+      simp only [Nat.lt_irrefl, ↓reduceIte, Nat.pow_zero, Nat.div_one, Nat.zero_sub]
+      rcases Nat.mod_two_eq_zero_or_one val with hv' | hv' <;>
+        rcases Nat.mod_two_eq_zero_or_one x with hx' | hx' <;>
+        by_cases hq : x / 2 = val / 2 <;>
+        simp [hv', hx', hq, hxv, Digit.step, applySeq,
+          (applySeq_lin (bitOps (fun t => op (t + 1)) 0 bits (val / 2))).zero]
+
+/-- Digits that hold only the bits of `q` (`chain_term`'s region index). -/
+def regionDigits (m q : Nat) : List (Digit F) := (List.range m).map fun t => .fixed (q / 2 ^ t % 2 = 1) []
+
+theorem runD_region : ∀ (m q j : Nat) (v : Nat → F), q < 2 ^ m →
+    runD (regionDigits m q) j v = if j = q then v else fun _ => 0
+  | 0, q, j, v, hq => by
+    have : q = 0 := by simpa using hq
+    subst this; rfl
+  | m + 1, q, j, v, hq => by
+    have hs : regionDigits (F := F) (m + 1) q = .fixed (q % 2 = 1) [] :: regionDigits m (q / 2) := by
+      simp only [regionDigits, List.range_succ_eq_map, List.map_cons, List.map_map]
+      congr 1
+      · simp
+      · apply List.map_congr_left
+        intro t _
+        simp only [Function.comp, Nat.succ_eq_add_one, Nat.div_div_eq_div_mul, ← Nat.pow_succ']
+    have hq2 : q / 2 < 2 ^ m := by rw [Nat.pow_succ] at hq; omega
+    rw [hs]
+    simp only [runD, Digit.step]
+    have hjq : j = q ↔ j % 2 = q % 2 ∧ j / 2 = q / 2 := by omega
+    by_cases hb : decide (q % 2 = 1) = decide (j % 2 = 1)
+    · simp only [hb, ↓reduceIte, applySeq]
+      rw [runD_region m (q / 2) (j / 2) v hq2]
+      have : j % 2 = q % 2 := by
+        rcases Nat.mod_two_eq_zero_or_one q with h | h <;> rcases Nat.mod_two_eq_zero_or_one j with h' | h' <;>
+          simp [h, h'] at hb ⊢
+      by_cases h : j / 2 = q / 2 <;> simp [h, hjq, this]
+    · simp only [hb, ↓reduceIte, runD_zero]
+      have : ¬ j % 2 = q % 2 := fun h => hb (by rw [h])
+      simp [hjq, this]
+
+/-- Prefix the ops of the first digit by `mid` (`chain_term`'s `prefix`). -/
+def prefixD (mid : List (LinOp F)) : List (Digit F) → List (Digit F)
+  | [] => []
+  | .free z o :: ds => .free (mid ++ z) (mid ++ o) :: ds
+  | .fixed b ops :: ds => .fixed b (mid ++ ops) :: ds
+
+theorem runD_prefix (mid : List (LinOp F)) (d : Digit F) (ds : List (Digit F)) (j : Nat) (v : Nat → F) :
+    runD (prefixD mid (d :: ds)) j v = runD (d :: ds) j (applySeq mid v) := by
+  cases d with
+  | free z o =>
+    simp only [prefixD, runD, Digit.step]
+    split <;> rw [applySeq_append]
+  | fixed b ops =>
+    simp only [prefixD, runD, Digit.step]
+    split <;> simp [applySeq_append]
+
+/-! ### Aligned pieces of an interval (`parity_link::dyadic`) -/
+
+/-- Trailing zeros. -/
+def tz (a : Nat) : Nat := if a ≠ 0 ∧ a % 2 = 0 then tz (a / 2) + 1 else 0
+termination_by a
+decreasing_by omega
+
+/-- The largest `f ≤ f0` with `a + 2^f ≤ b` (or `0`). -/
+def down (a b : Nat) : Nat → Nat
+  | 0 => 0
+  | f + 1 => if a + 2 ^ (f + 1) ≤ b then f + 1 else down a b f
+
+/-- `dyadic`'s loop, with fuel. -/
+def dyadicGo (b : Nat) : Nat → Nat → List (Nat × Nat)
+  | 0, _ => []
+  | fuel + 1, a =>
+    if a < b then (a, down a b (if a = 0 then 63 else tz a)) :: dyadicGo b fuel (a + 2 ^ down a b (if a = 0 then 63 else tz a))
+    else []
+
+/-- Aligned blocks `(start, free bits)` covering `[a, b)`. -/
+def dyadic (a b : Nat) : List (Nat × Nat) := dyadicGo b (b - a) a
+
+theorem tz_dvd : ∀ a, 2 ^ tz a ∣ a := by
+  intro a
+  induction a using Nat.strongRecOn with
+  | ind a ih =>
+    rw [tz]
+    split
+    · rename_i h
+      have := ih (a / 2) (by omega)
+      obtain ⟨k, hk⟩ := this
+      refine ⟨k, ?_⟩
+      rw [Nat.pow_succ, Nat.mul_comm (2 ^ _) 2, Nat.mul_assoc, ← hk]
+      omega
+    · exact Nat.one_dvd a
+
+theorem down_le (a b : Nat) : ∀ f, down a b f ≤ f
+  | 0 => Nat.le_refl _
+  | f + 1 => by
+    simp only [down]
+    split
+    · exact Nat.le_refl _
+    · exact Nat.le_succ_of_le (down_le a b f)
+
+theorem down_fits (a b : Nat) (h : a < b) : ∀ f, a + 2 ^ down a b f ≤ b
+  | 0 => by simp [down]; omega
+  | f + 1 => by
+    simp only [down]
+    split
+    · assumption
+    · exact down_fits a b h f
+
+theorem piece_aligned (a b : Nat) : a % 2 ^ down a b (if a = 0 then 63 else tz a) = 0 := by
+  by_cases h : a = 0
+  · subst h; simp
+  · simp only [h, ↓reduceIte]
+    exact Nat.mod_eq_zero_of_dvd (Nat.dvd_trans (Nat.pow_dvd_pow 2 (down_le a b _)) (tz_dvd a))
+
+theorem mem_dyadicGo (b : Nat) : ∀ (fuel a : Nat) (pc : Nat × Nat), pc ∈ dyadicGo b fuel a →
+    pc.1 % 2 ^ pc.2 = 0 ∧ pc.1 + 2 ^ pc.2 ≤ b ∧ a ≤ pc.1
+  | 0, _, _, h => by simp [dyadicGo] at h
+  | fuel + 1, a, pc, h => by
+    simp only [dyadicGo] at h
+    split at h
+    · rename_i hab
+      rcases List.mem_cons.1 h with rfl | h
+      · exact ⟨piece_aligned a b, down_fits a b hab _, Nat.le_refl _⟩
+      · obtain ⟨h1, h2, h3⟩ := mem_dyadicGo b fuel _ pc h
+        exact ⟨h1, h2, Nat.le_trans (Nat.le_add_right _ _) h3⟩
+    · simp at h
+
+/-- In an aligned piece: `x / 2^f = a / 2^f` exactly when `a ≤ x < a + 2^f`. -/
+theorem div_eq_iff_mem (a f x : Nat) (ha : a % 2 ^ f = 0) :
+    x / 2 ^ f = a / 2 ^ f ↔ a ≤ x ∧ x < a + 2 ^ f := by
+  obtain ⟨q, rfl⟩ : ∃ q, a = 2 ^ f * q := ⟨a / 2 ^ f, (Nat.mul_div_cancel' (Nat.dvd_of_mod_eq_zero ha)).symm⟩
+  rw [Nat.mul_div_cancel_left _ (Nat.two_pow_pos f)]
+  have hp := Nat.two_pow_pos f
+  constructor
+  · intro h
+    have h1 := Nat.div_mul_le_self x (2 ^ f)
+    have h2 := Nat.lt_mul_div_succ x hp
+    rw [h] at h1 h2
+    rw [Nat.mul_comm] at h1
+    rw [Nat.mul_succ] at h2
+    exact ⟨h1, h2⟩
+  · rintro ⟨h1, h2⟩
+    exact Nat.div_eq_of_lt_le (by rw [Nat.mul_comm]; exact h1) (by rw [Nat.succ_mul, Nat.mul_comm]; exact h2)
+
+/-- **The pieces cover `[a, b)` once.** -/
+theorem dyadicGo_cover (b x : Nat) : ∀ (fuel a : Nat), b - a ≤ fuel →
+    lsum (dyadicGo b fuel a) (fun pc => if x / 2 ^ pc.2 = pc.1 / 2 ^ pc.2 then (1 : F) else 0) =
+      if a ≤ x ∧ x < b then 1 else 0
+  | 0, a, h => by
+    simp only [dyadicGo, lsum_nil]
+    split
+    · omega
+    · rfl
+  | fuel + 1, a, h => by
+    simp only [dyadicGo]
+    split
+    · rename_i hab
+      have hf := down_fits a b hab (if a = 0 then 63 else tz a)
+      have hp := Nat.two_pow_pos (down a b (if a = 0 then 63 else tz a))
+      rw [lsum_cons, dyadicGo_cover b x fuel _ (by omega)]
+      simp only
+      have hiff := div_eq_iff_mem a _ x (piece_aligned a b)
+      by_cases h1 : x / 2 ^ down a b (if a = 0 then 63 else tz a) = a / 2 ^ down a b (if a = 0 then 63 else tz a)
+      · have h1' := hiff.1 h1
+        have h2 : ¬ (a + 2 ^ down a b (if a = 0 then 63 else tz a) ≤ x ∧ x < b) := by omega
+        have h3 : a ≤ x ∧ x < b := by omega
+        simp only [h1, h3, ↓reduceIte]
+        grind
+      · have h1' := mt hiff.2 h1
+        by_cases h2 : a + 2 ^ down a b (if a = 0 then 63 else tz a) ≤ x ∧ x < b
+        · have h3 : a ≤ x ∧ x < b := by omega
+          simp only [h1, h2, h3, ↓reduceIte]
+          grind
+        · have h3 : ¬ (a ≤ x ∧ x < b) := by omega
+          simp only [h1, h2, h3, ↓reduceIte]
+          grind
+    · simp only [lsum_nil]
+      split
+      · omega
+      · rfl
+
+theorem dyadic_cover (a b x : Nat) :
+    lsum (dyadic a b) (fun pc => if x / 2 ^ pc.2 = pc.1 / 2 ^ pc.2 then (1 : F) else 0) =
+      if a ≤ x ∧ x < b then 1 else 0 :=
+  dyadicGo_cover b x (b - a) a (Nat.le_refl _)
+
+theorem mem_dyadic (a b : Nat) (pc : Nat × Nat) (h : pc ∈ dyadic a b) :
+    pc.1 % 2 ^ pc.2 = 0 ∧ pc.1 + 2 ^ pc.2 ≤ b :=
+  let ⟨h1, h2, _⟩ := mem_dyadicGo b (b - a) a pc h
+  ⟨h1, h2⟩
+
+theorem dyadic_ne_nil (a b : Nat) (h : a < b) : dyadic a b ≠ [] := by
+  simp only [dyadic]
+  obtain ⟨f, hf⟩ : ∃ f, b - a = f + 1 := ⟨b - a - 1, by omega⟩
+  rw [hf]
+  simp [dyadicGo, h]
+
+/-! ### `chain_term`'s block of one region -/
+
+/-- **The block of one input region** (`parity_link::chain_term`): the region holds slots
+`lo .. lo + 2^e` of every copy at `base + x + 2^e c` in `2^L` committed slots; copies sit at
+position `2^lb c`, `lc` copy bits, `n` copies, linked slots `ls .. le`. The low subcubes cover the
+region's linked slots, the high ones the copies `c < n`, the ops of `lo`'s digits from `e` to
+`lb` are prefixed to the first high digit, and the region's index is fixed above. -/
+def chainBlock (βs : List G) (L lb lc n ls le lo e base : Nat) : ChainBlock F where
+  low := (dyadic (max ls lo - lo) (min le (lo + 2 ^ e) - lo)).map fun pc => cubeDigits pc.1 pc.2 e (liftOp R βs)
+  high := (dyadic 0 n).map fun pc => prefixD (bitOps (liftOp R βs) e (lb - e) (lo / 2 ^ e))
+    (cubeDigits pc.1 pc.2 lc (fun t => liftOp R βs (t + lb)) ++ regionDigits (L - (e + lc)) (base / 2 ^ (e + lc)))
+
+theorem lsum_ite_one {α : Type} (l : List α) (P : α → Prop) [DecidablePred P] (X : F) :
+    lsum l (fun a => if P a then X else 0) = lsum l (fun a => if P a then (1 : F) else 0) * X := by
+  rw [lsum_mul_right]
+  exact lsum_congr _ _ _ fun a _ => by split <;> grind
+
+/-- **`chain_term` weighs every slot of its region by the lift.** At the committed slot
+`base + u + 2^e c` of copy `c`'s slot `lo + u`, the block weighs `Σ_c' γ_c' lift β_0 βs p c'` with
+`p = 2^lb c + lo + u` when `c < n` and `ls ≤ lo + u < le`, and `0` otherwise. -/
+theorem chainBlock_weight (β0 : G) (βs : List G) (γ : Nat → F) (L lb lc n ls le lo e base u c : Nat)
+    (hk : lb + lc = 7 + βs.length) (he : e ≤ lb) (hlo : lo % 2 ^ e = 0) (hlob : lo + 2 ^ e ≤ 2 ^ lb)
+    (hbase : base % 2 ^ (e + lc) = 0) (hbL : base < 2 ^ L) (hL : e + lc ≤ L) (hL' : e < L)
+    (hn : n ≤ 2 ^ lc) (hu : u < 2 ^ e) (hc : c < 2 ^ lc) :
+    blockVal (liftRow R β0 γ) (chainBlock R βs L lb lc n ls le lo e base) (base + u + 2 ^ e * c) =
+      if c < n ∧ ls ≤ lo + u ∧ lo + u < le then
+        lsum (List.range 128) fun c' => γ c' * ((R.lift β0 βs (2 ^ lb * c + lo + u) c' : Nat) : F)
+      else 0 := by
+  -- the index
+  obtain ⟨Q, rfl⟩ : ∃ Q, base = 2 ^ (e + lc) * Q :=
+    ⟨_, (Nat.mul_div_cancel' (Nat.dvd_of_mod_eq_zero hbase)).symm⟩
+  have hQ : 2 ^ (e + lc) * Q / 2 ^ (e + lc) = Q := Nat.mul_div_cancel_left _ (Nat.two_pow_pos _)
+  have hQL : Q < 2 ^ (L - (e + lc)) := by
+    rw [← hQ, Nat.div_lt_iff_lt_mul (Nat.two_pow_pos _), ← Nat.pow_add, Nat.sub_add_cancel hL]; exact hbL
+  have hpe : 2 ^ (e + lc) = 2 ^ e * 2 ^ lc := Nat.pow_add 2 e lc
+  have hidx : 2 ^ (e + lc) * Q + u + 2 ^ e * c = u + 2 ^ e * (c + 2 ^ lc * Q) := by
+    rw [hpe, Nat.mul_add, Nat.mul_assoc]; omega
+  have hmodi : (u + 2 ^ e * (c + 2 ^ lc * Q)) % 2 ^ e = u := by
+    rw [Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hu]
+  have hdivi : (u + 2 ^ e * (c + 2 ^ lc * Q)) / 2 ^ e = c + 2 ^ lc * Q := by
+    rw [Nat.add_mul_div_left _ _ (Nat.two_pow_pos e), Nat.div_eq_of_lt hu, Nat.zero_add]
+  have hcm : (c + 2 ^ lc * Q) % 2 ^ lc = c := by rw [Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hc]
+  have hcd : (c + 2 ^ lc * Q) / 2 ^ lc = Q := by
+    rw [Nat.add_mul_div_left _ _ (Nat.two_pow_pos lc), Nat.div_eq_of_lt hc, Nat.zero_add]
+  -- the position
+  obtain ⟨q0, rfl⟩ : ∃ q0, lo = 2 ^ e * q0 := ⟨_, (Nat.mul_div_cancel' (Nat.dvd_of_mod_eq_zero hlo)).symm⟩
+  have hlb : 2 ^ lb = 2 ^ e * 2 ^ (lb - e) := by rw [← Nat.pow_add, Nat.add_sub_cancel' he]
+  have hq0 : q0 < 2 ^ (lb - e) := by
+    have : 2 ^ e * (q0 + 1) ≤ 2 ^ e * 2 ^ (lb - e) := by rw [Nat.mul_succ, ← hlb]; exact hlob
+    have := Nat.le_of_mul_le_mul_left this (Nat.two_pow_pos e)
+    omega
+  have hlo2 : 2 ^ e * q0 / 2 ^ e = q0 := Nat.mul_div_cancel_left _ (Nat.two_pow_pos e)
+  generalize hp : 2 ^ lb * c + 2 ^ e * q0 + u = p
+  have hpx : p = u + 2 ^ e * (q0 + 2 ^ (lb - e) * c) := by
+    rw [← hp, hlb, Nat.mul_add, Nat.mul_assoc]; omega
+  have hpk : p < 2 ^ (7 + βs.length) := by
+    rw [← hk, Nat.pow_add, ← hp]
+    have h1 : 2 ^ e * q0 + u < 2 ^ lb := by
+      have : u + 2 ^ e * q0 < 2 ^ e + 2 ^ e * q0 := by omega
+      rw [hlb]; have := Nat.mul_le_mul_left (2 ^ e) (show q0 + 1 ≤ 2 ^ (lb - e) by omega)
+      rw [Nat.mul_succ] at this; omega
+    have h2 := Nat.mul_le_mul_left (2 ^ lb) (show c + 1 ≤ 2 ^ lc by omega)
+    rw [Nat.mul_succ] at h2
+    omega
+  -- the ops of the position's digits
+  let op := liftOp (F := F) R βs
+  have hops : ∀ w : Nat → F, applySeq (bitOps (fun t => op (t + lb)) 0 lc c)
+      (applySeq (bitOps op e (lb - e) q0) (applySeq (bitOps op 0 e u) w)) =
+        applySeq (bitOps op 0 (7 + βs.length) p) w := by
+    intro w
+    rw [← hk, show lb + lc = e + ((lb - e) + lc) by omega, bitOps_add, bitOps_add, applySeq_append,
+      applySeq_append, bitOps_shift, Nat.zero_add, Nat.zero_add, show e + (lb - e) = lb by omega,
+      bitOps_mod op 0 e p, bitOps_mod op e (lb - e) (p / 2 ^ e)]
+    have h1 : p % 2 ^ e = u := by rw [hpx, Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hu]
+    have h2 : p / 2 ^ e = q0 + 2 ^ (lb - e) * c := by
+      rw [hpx, Nat.add_mul_div_left _ _ (Nat.two_pow_pos e), Nat.div_eq_of_lt hu, Nat.zero_add]
+    have h3 : (q0 + 2 ^ (lb - e) * c) % 2 ^ (lb - e) = q0 := by
+      rw [Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hq0]
+    have h4 : (q0 + 2 ^ (lb - e) * c) / 2 ^ (lb - e) = c := by
+      rw [Nat.add_mul_div_left _ _ (Nat.two_pow_pos _), Nat.div_eq_of_lt hq0, Nat.zero_add]
+    rw [h1, h2, h3, h4]
+  have hW := pos_weight R β0 βs γ p hpk
+  generalize hWd : lsum (List.range 128) (fun c' => γ c' * ((R.lift β0 βs p c' : Nat) : F)) = W at hW
+  -- the block
+  obtain ⟨a, ha⟩ : ∃ a, a = max ls (2 ^ e * q0) - 2 ^ e * q0 := ⟨_, rfl⟩
+  obtain ⟨b, hb⟩ : ∃ b, b = min le (2 ^ e * q0 + 2 ^ e) - 2 ^ e * q0 := ⟨_, rfl⟩
+  have hb2 : b ≤ 2 ^ e := by omega
+  have hab : (a ≤ u ∧ u < b) ↔ (ls ≤ 2 ^ e * q0 + u ∧ 2 ^ e * q0 + u < le) := by omega
+  by_cases hlow : dyadic a b = []
+  · have : ¬ (a ≤ u ∧ u < b) := fun h => dyadic_ne_nil a b (by omega) hlow
+    simp only [blockVal, chainBlock, ← ha, ← hb, hlow, List.map_nil, lsum_nil]
+    have h' : ¬ (c < n ∧ ls ≤ 2 ^ e * q0 + u ∧ 2 ^ e * q0 + u < le) := fun h => this (hab.2 ⟨h.2.1, h.2.2⟩)
+    simp only [h', ↓reduceIte]
+  have hlen : (chainBlock (F := F) R βs L lb lc n ls le (2 ^ e * q0) e (2 ^ (e + lc) * Q)).lowLen = e := by
+    obtain ⟨pc, rest, hpc⟩ := List.exists_cons_of_ne_nil hlow
+    simp [ChainBlock.lowLen, chainBlock, ← ha, ← hb, hpc, cubeDigits_length]
+  have term : ∀ pc ∈ dyadic a b, ∀ pc' ∈ dyadic 0 n,
+      dotRow (liftRow R β0 γ) (runD (prefixD (bitOps op e (lb - e) (2 ^ e * q0 / 2 ^ e))
+          (cubeDigits pc'.1 pc'.2 lc (fun t => op (t + lb)) ++ regionDigits (L - (e + lc)) (2 ^ (e + lc) * Q / 2 ^ (e + lc))))
+        (c + 2 ^ lc * Q) (runD (cubeDigits pc.1 pc.2 e op) u unit0)) =
+      (if u / 2 ^ pc.2 = pc.1 / 2 ^ pc.2 then (1 : F) else 0) *
+        ((if c / 2 ^ pc'.2 = pc'.1 / 2 ^ pc'.2 then (1 : F) else 0) * W) := by
+    intro pc hpc pc' hpc'
+    obtain ⟨_, h2⟩ := mem_dyadic a b pc hpc
+    obtain ⟨_, h2'⟩ := mem_dyadic 0 n pc' hpc'
+    have hf : pc.2 ≤ e := by
+      have : 2 ^ pc.2 ≤ 2 ^ e := by omega
+      exact (Nat.pow_le_pow_iff_right (by decide)).1 this
+    have hf' : pc'.2 ≤ lc := by
+      have : 2 ^ pc'.2 ≤ 2 ^ lc := by omega
+      exact (Nat.pow_le_pow_iff_right (by decide)).1 this
+    have hne : cubeDigits (F := F) pc'.1 pc'.2 lc (fun t => op (t + lb)) ++
+        regionDigits (L - (e + lc)) Q ≠ [] := by
+      intro h
+      have := congrArg List.length h
+      simp [cubeDigits_length, regionDigits] at this
+      omega
+    obtain ⟨d, ds, hd⟩ := List.exists_cons_of_ne_nil hne
+    rw [hlo2, hQ, runD_cube e pc.1 pc.2 u op unit0 hf (by omega) hu, hd, runD_prefix, ← hd,
+      runD_append, cubeDigits_length, hcm, hcd, runD_region _ _ _ _ hQL]
+    simp only [↓reduceIte]
+    rw [runD_cube lc pc'.1 pc'.2 c _ _ hf' (by omega) hc]
+    have z1 : ∀ l : List (LinOp F), applySeq l (fun _ => 0) = fun _ => 0 := fun l => (applySeq_lin l).zero
+    by_cases h1 : u / 2 ^ pc.2 = pc.1 / 2 ^ pc.2 <;> by_cases h2 : c / 2 ^ pc'.2 = pc'.1 / 2 ^ pc'.2 <;>
+      simp only [h1, h2, ↓reduceIte, z1, dotRow_zero, hops] <;> grind
+  simp only [blockVal, hlen]
+  rw [hidx, hmodi, hdivi]
+  simp only [chainBlock, ← ha, ← hb, lsum_map]
+  rw [lsum_congr _ _ _ fun pc hpc => lsum_congr _ _ _ fun pc' hpc' => term pc hpc pc' hpc']
+  have e1' : ∀ X : F, lsum (dyadic 0 n) (fun pc' => X * ((if c / 2 ^ pc'.2 = pc'.1 / 2 ^ pc'.2 then (1 : F) else 0) * W)) =
+      X * ((if 0 ≤ c ∧ c < n then (1 : F) else 0) * W) := by
+    intro X
+    rw [← dyadic_cover (F := F) 0 n c, lsum_mul_right, lsum_mul_left]
+  simp only [e1']
+  rw [← lsum_mul_right, dyadic_cover]
+  by_cases h1 : a ≤ u ∧ u < b <;> by_cases h2 : 0 ≤ c ∧ c < n
+  · have h3 : c < n ∧ ls ≤ 2 ^ e * q0 + u ∧ 2 ^ e * q0 + u < le := ⟨h2.2, (hab.1 h1).1, (hab.1 h1).2⟩
+    simp only [h1, h2, h3, and_self, ↓reduceIte]
+    rw [← hWd]; grind
+  · have h3 : ¬ (c < n ∧ ls ≤ 2 ^ e * q0 + u ∧ 2 ^ e * q0 + u < le) := fun h => h2 ⟨Nat.zero_le _, h.1⟩
+    simp only [h1, h2, h3, and_self, ↓reduceIte]; grind
+  · have h3 : ¬ (c < n ∧ ls ≤ 2 ^ e * q0 + u ∧ 2 ^ e * q0 + u < le) := fun h => h1 (hab.2 ⟨h.2.1, h.2.2⟩)
+    simp only [h1, h2, and_self, ↓reduceIte]; grind
+  · have h3 : ¬ (c < n ∧ ls ≤ 2 ^ e * q0 + u ∧ 2 ^ e * q0 + u < le) := fun h => h1 (hab.2 ⟨h.2.1, h.2.2⟩)
+    simp only [h1, h2, h3, ↓reduceIte]; grind
+
+/-- **Outside its region the block weighs `0`.** -/
+theorem chainBlock_outside (β0 : G) (βs : List G) (γ : Nat → F) (L lb lc n ls le lo e base i : Nat)
+    (hbL : base < 2 ^ L) (hL : e + lc ≤ L) (hL' : e < L)
+    (hi : i / 2 ^ (e + lc) ≠ base / 2 ^ (e + lc)) :
+    blockVal (liftRow R β0 γ) (chainBlock R βs L lb lc n ls le lo e base) i = 0 := by
+  have hQL : base / 2 ^ (e + lc) < 2 ^ (L - (e + lc)) := by
+    rw [Nat.div_lt_iff_lt_mul (Nat.two_pow_pos _), ← Nat.pow_add, Nat.sub_add_cancel hL]; exact hbL
+  by_cases hlow : dyadic (max ls lo - lo) (min le (lo + 2 ^ e) - lo) = []
+  · simp only [blockVal, chainBlock, hlow, List.map_nil, lsum_nil]
+  have hlen : (chainBlock (F := F) R βs L lb lc n ls le lo e base).lowLen = e := by
+    obtain ⟨pc, rest, hpc⟩ := List.exists_cons_of_ne_nil hlow
+    simp [ChainBlock.lowLen, chainBlock, hpc, cubeDigits_length]
+  simp only [blockVal, hlen]
+  simp only [chainBlock, lsum_map]
+  rw [lsum_congr _ (fun _ => (0 : F)) _ fun pc _ => ?_, lsum_zero]
+  rw [lsum_congr _ (fun _ => (0 : F)) _ fun pc' _ => ?_, lsum_zero]
+  have hne : cubeDigits (F := F) pc'.1 pc'.2 lc (fun t => liftOp R βs (t + lb)) ++
+      regionDigits (L - (e + lc)) (base / 2 ^ (e + lc)) ≠ [] := by
+    intro h
+    have := congrArg List.length h
+    simp [cubeDigits_length, regionDigits] at this
+    omega
+  obtain ⟨d, ds, hd⟩ := List.exists_cons_of_ne_nil hne
+  rw [hd, runD_prefix, ← hd, runD_append, cubeDigits_length, runD_region _ _ _ _ hQL,
+    Nat.div_div_eq_div_mul, ← Nat.pow_add]
+  simp only [hi, ↓reduceIte, dotRow_zero]
+
+end lift
 
 end Dsig.Sidecar.SuccinctChain
