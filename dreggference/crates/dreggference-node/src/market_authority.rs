@@ -28,11 +28,25 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use dregg_authmesh::{
     digest50, AuthCtx, AuthGrant, Digest50, GrantRecord, GrantScope, HostId, Meter, PrincipalGenesis, PrincipalPin, RecordError,
-    MLDSA44_AUTH_CONTEXT,
+    Target, MLDSA44_AUTH_CONTEXT,
 };
 use dreggference_wire::mldsa44::MLDSA44_PK_LEN;
 use dreggference_wire::receipt::sha256;
-use dreggference_wire::service_offer::authority::{serve_target, spend_target, PURCHASE, SERVE, SPEND_BUSHEL};
+use dreggference_wire::service_offer::authority::{PURCHASE, SERVE, SPEND_BUSHEL};
+use dreggference_wire::service_offer::authority;
+
+/// The Authmesh object a model is served as: model ids are registry indices, named by
+/// [`dregg_authmesh::ObjectName::index`].
+pub fn serve_target(model_id: u64) -> Target {
+    let (bushel, model) = authority::serve_target(model_id);
+    Target::index(bushel, model)
+}
+
+/// The Authmesh object a model is bought as.
+pub fn spend_target(model_id: u64) -> Target {
+    let (bushel, model) = authority::spend_target(model_id);
+    Target::index(bushel, model)
+}
 use dreggference_wire::service_offer::SignedServiceOffer;
 use serde::{Deserialize, Serialize};
 
@@ -88,7 +102,6 @@ pub fn delegate(record: &mut GrantRecord, issuer: &ReceiptPqKey, host: &HostId, 
 /// `model_id` until `expires_unix_s`.
 pub fn serve_grant(root: &ReceiptPqKey, host: &HostId, operator: &PublicKey, model_id: u64, expires_unix_s: u64) -> Result<GrantRecord, AuthorityError> {
     let mut record = GrantRecord::default();
-    let (bushel, model) = serve_target(model_id);
     delegate(
         &mut record,
         root,
@@ -96,7 +109,7 @@ pub fn serve_grant(root: &ReceiptPqKey, host: &HostId, operator: &PublicKey, mod
         AuthGrant {
             root: PrincipalGenesis::of_key(root.pk()).id(),
             holder: PrincipalGenesis::of_key(operator).id(),
-            scope: GrantScope::Object(bushel, model),
+            scope: GrantScope::on(serve_target(model_id)),
             ops_mask: 1 << SERVE,
             offset: 0,
             cap: 0,
@@ -112,7 +125,8 @@ pub fn serve_grant(root: &ReceiptPqKey, host: &HostId, operator: &PublicKey, mod
 /// caller checks it ([`SignedServiceOffer::verify`]).
 pub fn serving(signed: &SignedServiceOffer, record: &GrantRecord, serve_root: &PrincipalPin, now_unix_s: u64) -> Result<AuthCtx, RecordError> {
     let claim = signed.serving_claim();
-    record.grant_to(&claim.host, serve_root, &signed.mldsa44_pk, claim.target, SERVE, &claim.message, now_unix_s)
+    let (bushel, model) = claim.target;
+    record.grant_to(&claim.host, serve_root, &signed.mldsa44_pk, Target::index(bushel, model), SERVE, &claim.message, now_unix_s)
 }
 
 /// A buyer's grant to its agent: `PURCHASE` on `model_id` (every model for `None`), spending at
@@ -127,7 +141,7 @@ pub fn spend_grant(
 ) -> Result<GrantRecord, AuthorityError> {
     let mut record = GrantRecord::default();
     let scope = match model_id {
-        Some(m) => GrantScope::Object(SPEND_BUSHEL, m),
+        Some(m) => GrantScope::on(spend_target(m)),
         None => GrantScope::Bushel(SPEND_BUSHEL),
     };
     delegate(

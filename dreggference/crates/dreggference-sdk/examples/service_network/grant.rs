@@ -100,7 +100,7 @@ impl Purchase {
         AuthGrant {
             root: BUYER,
             holder,
-            scope: GrantScope::Object(self.object.0, self.object.1),
+            scope: GrantScope::on(self.object),
             ops_mask: 1 << RESERVE,
             offset: 0,
             cap: self.ceiling,

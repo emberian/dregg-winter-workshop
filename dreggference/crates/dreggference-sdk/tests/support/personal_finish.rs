@@ -71,7 +71,7 @@ fn grant(r: &FinishRight, ops_mask: u64) -> CapTurn {
     let child = AuthGrant {
         root: r.owner,
         holder: r.holder(),
-        scope: GrantScope::Object(r.target.0, r.target.1),
+        scope: GrantScope::on(r.target),
         offset: 0,
         cap: 0,
         ops_mask,

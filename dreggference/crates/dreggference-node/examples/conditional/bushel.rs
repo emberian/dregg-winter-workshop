@@ -131,7 +131,7 @@ pub(super) fn open_purchase(
     let grant = AuthGrant {
         root: 77,
         holder: OWNER,
-        scope: GrantScope::Object(7, 1),
+        scope: GrantScope::Object(7, dregg_authmesh::ObjectName::index(1)),
         ops_mask: 1,
         offset: 0,
         cap: 4,

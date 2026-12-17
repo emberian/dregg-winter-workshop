@@ -82,7 +82,7 @@ impl DeliveryPolicy {
         }
         let scope = RegionScope::Region {
             bushel_id: form.bushel_id,
-            instance_id: form.instance_id,
+            instance_id: dregg_authmesh::ObjectName::index(form.instance_id),
             prefix: form.result_cell.clone(),
         };
         let policy = compute_authmesh_policy_id(

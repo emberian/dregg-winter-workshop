@@ -162,7 +162,7 @@ impl Seller {
         let signed = self.signer.sign(offer).map_err(|e| anyhow::anyhow!("offer not signable: {e:?}"))?;
         let claim = signed.serving_claim();
         self.grant
-            .grant_to(&claim.host, &self.serve_root, self.signer.pk(), claim.target, authority::SERVE, &claim.message, checked)
+            .grant_to(&claim.host, &self.serve_root, self.signer.pk(), dregg_authmesh::Target::index(claim.target.0, claim.target.1), authority::SERVE, &claim.message, checked)
             .map_err(|e| anyhow::anyhow!("serve.grant does not let this key serve model {}: {e:?}", self.model_id))?;
         let wire = hex::encode(claim.message);
         *cache = Some((checked, wire.clone()));
@@ -201,7 +201,7 @@ pub fn put_test_grant(root: &Path, expires_unix_s: u64) {
     let child = AuthGrant {
         root: root_id,
         holder: PrincipalGenesis::of_key(operator.pk()).id(),
-        scope: GrantScope::Object(bushel, model),
+        scope: GrantScope::Object(bushel, dregg_authmesh::ObjectName::index(model)),
         ops_mask: 1 << authority::SERVE,
         offset: 0,
         cap: 0,

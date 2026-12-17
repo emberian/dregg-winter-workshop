@@ -62,8 +62,7 @@ impl WatchAuthority {
             &self.owner.to_le_bytes(),
             &self.holder.to_le_bytes(),
             &self.slot.to_le_bytes(),
-            &self.target.0.to_le_bytes(),
-            &self.target.1.to_le_bytes(),
+            &self.target.bytes(),
             cap,
             pin,
         ])
