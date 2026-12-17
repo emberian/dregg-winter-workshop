@@ -3,6 +3,7 @@ module
 public import Qsag.Exec.TwoSlotHwmCrashModel
 public import Qsag.Oracle.Sponge
 import Qsag.Tactic.AssuranceKit
+import Qsag.Machine.Tactic.KernelRfl
 
 /-!
 # Qsag.Tests.TwoSlotHwmTeeth — Keyed `cSHAKE256` MAC Codec for the Two-Slot Crash Model
@@ -37,16 +38,30 @@ set_option autoImplicit false
 private def kZeroState : KState :=
   ⟨0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0⟩
 
+/-- Little-endian lane `laneIdx` of a rate block, read after one walk to the lane. -/
 private def kLoadLe64 (block : List UInt8) (laneIdx : Nat) : UInt64 :=
-  let base := 8 * laneIdx
-  (block.getD base 0).toUInt64 |||
-  ((block.getD (base + 1) 0).toUInt64 <<< 8) |||
-  ((block.getD (base + 2) 0).toUInt64 <<< 16) |||
-  ((block.getD (base + 3) 0).toUInt64 <<< 24) |||
-  ((block.getD (base + 4) 0).toUInt64 <<< 32) |||
-  ((block.getD (base + 5) 0).toUInt64 <<< 40) |||
-  ((block.getD (base + 6) 0).toUInt64 <<< 48) |||
-  ((block.getD (base + 7) 0).toUInt64 <<< 56)
+  let lane := block.drop (8 * laneIdx)
+  (lane.getD 0 0).toUInt64 |||
+  ((lane.getD 1 0).toUInt64 <<< 8) |||
+  ((lane.getD 2 0).toUInt64 <<< 16) |||
+  ((lane.getD 3 0).toUInt64 <<< 24) |||
+  ((lane.getD 4 0).toUInt64 <<< 32) |||
+  ((lane.getD 5 0).toUInt64 <<< 40) |||
+  ((lane.getD 6 0).toUInt64 <<< 48) |||
+  ((lane.getD 7 0).toUInt64 <<< 56)
+
+/-- Lane `i` is block bytes `8i, ..., 8i+7`, little-endian (zero past the end). -/
+private theorem kLoadLe64_eq (block : List UInt8) (laneIdx : Nat) :
+    kLoadLe64 block laneIdx =
+      ((block.getD (8 * laneIdx) 0).toUInt64 |||
+      ((block.getD (8 * laneIdx + 1) 0).toUInt64 <<< 8) |||
+      ((block.getD (8 * laneIdx + 2) 0).toUInt64 <<< 16) |||
+      ((block.getD (8 * laneIdx + 3) 0).toUInt64 <<< 24) |||
+      ((block.getD (8 * laneIdx + 4) 0).toUInt64 <<< 32) |||
+      ((block.getD (8 * laneIdx + 5) 0).toUInt64 <<< 40) |||
+      ((block.getD (8 * laneIdx + 6) 0).toUInt64 <<< 48) |||
+      ((block.getD (8 * laneIdx + 7) 0).toUInt64 <<< 56)) := by
+  simp only [kLoadLe64, List.getD_eq_getElem?_getD, List.getElem?_drop, Nat.add_zero]
 
 private def kXorRate136 (s : KState) (block : List UInt8) : KState :=
   { s with
@@ -89,10 +104,38 @@ private def walMacPrefix136 : List UInt8 :=
    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
 
-/-- Keyed 256-bit NIST SP 800-185 `cSHAKE256` (`keccakF1600`, domain `0x04`) authenticator. -/
+/-- The sponge state after absorbing `walMacPrefix136` (`walPrefixState_eq`). -/
+private def walPrefixState : KState :=
+  ⟨0x1A61B315EA4B7E10, 0x42EC2979CEAFB432, 0xD711304992C77B7A, 0x626B5E2F54914E69,
+   0x6C8EBAB9E10FF20C, 0x58BBBA7F00AD6F01, 0x33C00D3AAE48E3B6, 0x4CF5C40BF3E4F536,
+   0x93678CF35C1EACCA, 0x0BCD7401F5304F83, 0x690A3E50462AD1CC, 0x6F257939109700AC,
+   0xB2C3DBAA873B4022, 0x21D58B71D5CA8BCD, 0x7B525ED6383155FB, 0x10E3C256CC3BA70C,
+   0x0DCA4ACE06503DB0, 0xD32CCBF4D80EC1C6, 0x06740CC65437A309, 0x97F4F02B5572D306,
+   0x59DD7A8882329B01, 0x577A0CF2C356BCD1, 0xB43840C328D75918, 0xB8A1343B55B77E94,
+   0xDED2933DAB0BDE82⟩
+
+private theorem walPrefixState_eq :
+    keccakF1600 (kXorRate136 kZeroState walMacPrefix136) = walPrefixState := by
+  kernel_rfl
+
+/-- Keyed 256-bit NIST SP 800-185 `cSHAKE256` (`keccakF1600`, domain `0x04`) authenticator,
+    continued from the state after the customization block and evaluated through
+    `keccakF1600Fast` (`cshakeWalMac256_eq_evalSponge`). -/
 def cshakeWalMac256 (role : UInt8) (walKey payload : List UInt8) : BitVec 256 :=
-  let framed := walMacPrefix136 ++ (role :: (be 8 walKey.length ++ walKey ++ payload))
-  BitVec.ofNat 256 (ofBE (evalSponge 136 0x04 keccakF1600 kZeroState kXorRate136 kRateBlockBytes framed 32))
+  BitVec.ofNat 256 (ofBE (spongeSqueeze 136 keccakF1600Fast kRateBlockBytes 32
+    (spongeAbsorbBlocks keccakF1600Fast kXorRate136 walPrefixState
+      (absorbPayload 136 0x04 (role :: (be 8 walKey.length ++ walKey ++ payload))))))
+
+/-- `cshakeWalMac256` is the whole `keccakF1600` cSHAKE256 sponge over the customization block,
+    the role byte, the framed key and the payload. -/
+private theorem cshakeWalMac256_eq_evalSponge (role : UInt8) (walKey payload : List UInt8) :
+    cshakeWalMac256 role walKey payload =
+      BitVec.ofNat 256 (ofBE (evalSponge 136 0x04 keccakF1600 kZeroState kXorRate136 kRateBlockBytes
+        (walMacPrefix136 ++ (role :: (be 8 walKey.length ++ walKey ++ payload))) 32)) := by
+  rw [evalSponge_block_prefix (r := 136) (by decide) 0x04 keccakF1600 kZeroState kXorRate136
+    kRateBlockBytes walMacPrefix136 _ 32 rfl, walPrefixState_eq]
+  unfold cshakeWalMac256
+  rw [keccakF1600Fast_eq]
 
 def marker : Slot → UInt8
   | .a => 0xA1

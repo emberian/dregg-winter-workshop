@@ -268,6 +268,34 @@ theorem spongeAbsorbBlocks_append {σ : Type} (π : σ → σ) (xorBlk : σ → 
   let absorbed := spongeAbsorbBlocks π xorBlk s0 (absorbPayload r domByte msg)
   spongeSqueeze r π extractRate outLen absorbed
 
+/-- A full rate block in front of the message is padded through unchanged. -/
+theorem pad10star1_block_prefix {r : Nat} (hr : 0 < r) (domByte : UInt8) (p m : List UInt8)
+    (hp : p.length = r) : pad10star1 r domByte (p ++ m) = p ++ pad10star1 r domByte m := by
+  unfold pad10star1
+  have hr0 : r ≠ 0 := by omega
+  rw [if_neg hr0, if_neg hr0, List.length_append, hp, Nat.add_mod_left]
+  by_cases h : r - m.length % r = 1
+  · rw [if_pos h, if_pos h, List.append_assoc]
+  · rw [if_neg h, if_neg h]
+    simp only [List.append_assoc]
+
+/-- A full rate block in front of the message is absorbed first, on its own. -/
+theorem absorbPayload_block_prefix {r : Nat} (hr : 0 < r) (domByte : UInt8) (p m : List UInt8)
+    (hp : p.length = r) : absorbPayload r domByte (p ++ m) = p :: absorbPayload r domByte m := by
+  simp only [absorbPayload, pad10star1_block_prefix hr domByte p m hp, List.length_append, hp]
+  rw [Nat.add_comm r, Nat.add_div_right _ hr]
+  simp only [sliceBlocks, List.take_left' hp, List.drop_left' hp]
+
+/-- The sponge over a full rate block followed by a message continues from the state after
+    that block; a fixed customization block can be absorbed once, ahead of time. -/
+theorem evalSponge_block_prefix {σ : Type} {r : Nat} (hr : 0 < r) (domByte : UInt8) (π : σ → σ)
+    (s0 : σ) (xorBlk : σ → List UInt8 → σ) (extractRate : σ → List UInt8) (p m : List UInt8)
+    (outLen : Nat) (hp : p.length = r) :
+    evalSponge r domByte π s0 xorBlk extractRate (p ++ m) outLen =
+      spongeSqueeze r π extractRate outLen
+        (spongeAbsorbBlocks π xorBlk (π (xorBlk s0 p)) (absorbPayload r domByte m)) := by
+  simp only [evalSponge, absorbPayload_block_prefix hr domByte p m hp, spongeAbsorbBlocks]
+
 private theorem spongeSqueezeFuel_length {σ : Type} {r : Nat} (hr : 0 < r) (π : σ → σ)
     (extractRate : σ → List UInt8) (hRate : ∀ s, (extractRate s).length = r) :
     ∀ (fuel outLen : Nat) (s : σ), outLen ≤ r * fuel →
