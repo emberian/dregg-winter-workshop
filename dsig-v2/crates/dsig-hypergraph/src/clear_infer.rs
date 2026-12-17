@@ -49,6 +49,7 @@ use crate::shout_lookup::{ShoutParams, ShoutProof};
 pub const CLEAR_INFER_NANO_PIN: &str = "321552ba992c45b2db0aea2a1b7b1cbc49e5de29ac56eeba78917972fe6f63fd";
 
 const PIN_DOMAIN: u8 = 0x21;
+const MAX_MODEL_BYTES: usize = 1 << 30;
 const PROOF_MAGIC: &[u8; 8] = b"DSGCINF1";
 const TRANSCRIPT: &[u8] = b"dsig-hypergraph/clear-infer/v1";
 
@@ -514,7 +515,14 @@ fn one_hot(n: usize, i: u32) -> impl Iterator<Item = i64> {
 impl Model {
     /// Load a model file. Its pin is the model commitment.
     pub fn load(bytes: &[u8]) -> Result<Self, ClearError> {
-        let item = loader::canonical_cbor(bytes)?;
+        // A model file holds its weights, so it is not held to the loader's fixture limit.
+        if bytes.len() > MAX_MODEL_BYTES {
+            return Err(ClearError::Load(LoadError::Cbor));
+        }
+        let item = dsig_field::dcbor::decode(bytes).ok_or(ClearError::Load(LoadError::Cbor))?;
+        if dsig_field::dcbor::encode_to_vec(&item) != bytes {
+            return Err(ClearError::Load(LoadError::Cbor));
+        }
         if loader::uint(field(&item, "version")?)? != 1 {
             return Err(ClearError::Shape);
         }
