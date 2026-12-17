@@ -305,7 +305,7 @@ fn compile_mode(
         Some(job) => cycle::close(job, &layout, &mut folds, &mut rec, &mut dst)?,
         None => None,
     };
-    successor::seal(pcs, &layout, rec, &dst, &mut opened, &mut words, &mut spec)?;
+    successor::seal(pcs, &layout, rec, &dst, &opened, &mut words, &mut spec)?;
     let scope = if registration {
         Scope::Register
     } else {

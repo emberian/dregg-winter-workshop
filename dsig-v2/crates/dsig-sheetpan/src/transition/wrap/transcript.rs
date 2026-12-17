@@ -148,13 +148,12 @@ pub(in crate::transition::join) fn compile_with_tail(
     if let Some(append) = tail {
         append(&mut rec, &mut dst)?;
     }
-    let mut opened = opened;
     let auth_start = seal(
         layout,
         segs.keccak,
         rec,
         &dst,
-        &mut [&mut opened],
+        &[&opened],
         words,
         spec,
         params,
@@ -279,6 +278,12 @@ pub(in crate::transition::join) fn record(
     t.rec.absorb_witness_words(data, nonce, &[p.pow_nonce]);
     t.word(pow);
     let raw_queries = (0..params.queries).map(|i| t.word(query + i)).collect();
+    // The stream ends with its last draw. What the enclosing key appends
+    // to the tape is not part of it.
+    let calls = t.rec.calls() - prior;
+    if calls > INSTANCES {
+        return Err("PCS transcript call overflow".into());
+    }
     let mut ctrl = StructWordRegion::new(data, 11, 5);
     ctrl.push_and(
         pow / 32,
@@ -306,7 +311,7 @@ pub(in crate::transition::join) fn record(
             folds,
             raw_queries,
             pins,
-            calls: 0,
+            calls,
         },
         prior,
     ))
@@ -315,34 +320,22 @@ pub(in crate::transition::join) fn record(
 /// Close the tape after the last recorded opening and whatever the
 /// enclosing key appended: one transcript argument over the Keccak
 /// segment covers every absorb, squeeze and capacity handoff, including
-/// each prefix-to-opening permutation. Sets every opening's `calls` to
-/// the length of its own stream and returns the total number of calls.
+/// each prefix-to-opening permutation. Returns the total number of calls.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::transition::join) fn seal(
     layout: &Layout,
     keccak: SegId,
     recorder: TranscriptRecorder,
     dst: &[SqueezeDstSpan],
-    opened: &mut [&mut (Ports, usize)],
+    opened: &[&(Ports, usize)],
     words: &mut [u64],
     spec: &mut UnifiedStepSpec,
     params: &BinPcsParams,
 ) -> Result<usize, String> {
     let rec = recorder.finish();
     let total = rec.call_inputs.len();
-    for stream in opened.iter_mut() {
-        let (ports, prior) = &mut **stream;
-        // A stream ends where the next duplex starts, or with the tape.
-        let end = rec
-            .restarts
-            .iter()
-            .copied()
-            .find(|&next| next > *prior)
-            .unwrap_or(total);
-        ports.calls = end - *prior;
-        if ports.calls > INSTANCES || ports.calls > layout.word_range(keccak).len() / 64 {
-            return Err("PCS transcript call overflow".into());
-        }
+    if total > layout.word_range(keccak).len() / 64 {
+        return Err("PCS transcript call overflow".into());
     }
     if compact(params)? || params.total_folds() == 14 {
         let limit = super::rows(layout, keccak, params)?.base;
