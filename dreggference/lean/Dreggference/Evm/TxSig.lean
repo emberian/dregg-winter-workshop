@@ -148,7 +148,8 @@ parity are the transaction's (for a typed transaction, `v` itself), `s` is low, 
 its key is `snd`, then `recoverSender chainId tx = .ok snd`.
 
 Who discharges the hypotheses: `hG` is the sidecar lane's group-law step
-(`Secp256k1.GroupLaw`); `hA` the curve agreement (`RecoverAgrees`); `hc` the sidecar proof's
+(`Secp256k1.GroupLaw`, proved as `DsigReal.Secp256k1Group.groupLaw` in the Mathlib project
+`dsig-v2/lean-real`, which this project does not import); `hA` the curve agreement (`RecoverAgrees`); `hc` the sidecar proof's
 verification; `he` the signing-hash circuit (Keccak-256 of the transaction's signing payload,
 linked to the sidecar's digest words); `hr`, `hs`, `hv` the transaction's signature words,
 published as the sidecar's public bits; `hslow` a comparison of `s` with `n / 2` on the
