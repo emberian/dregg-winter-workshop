@@ -944,16 +944,29 @@ impl<'a> ArxCo<'a> {
         layout.position(seg, ((i - part.first) << sv) | bit)
     }
 
-    /// The table point at which the table's extension is slot word `word` of the instances of a
-    /// one-part coprocessor (a power of two of instances), its bit at `bit_point` (`log2 w`
-    /// coordinates) and its instance at `instance_point` (one coordinate per instance variable):
-    /// for a Boolean point, bit `b` of word `word` of instance `i`, the bit at
-    /// [`ArxCo::word_position`].
+    /// [`ArxCo::word_point_in`] for a one-part coprocessor (a power of two of instances).
     pub fn word_point(&self, layout: &Layout, word: usize, bit_point: &[BinExt], instance_point: &[BinExt]) -> Vec<BinExt> {
-        let lw = self.program.width.trailing_zeros() as usize;
         assert!(self.parts.len() == 1, "one part");
-        assert!(bit_point.len() == lw && instance_point.len() == self.log_instances(), "one coordinate per variable");
-        let (seg, sv, bit) = self.locate(&self.parts[0], word, 0);
+        self.word_point_in(layout, &self.parts[0], word, bit_point, instance_point)
+    }
+
+    /// The table point at which the table's extension is slot word `word` of the instances of
+    /// `part` (one of [`ArxCo::parts`]), its bit at `bit_point` (`log2 w` coordinates) and its
+    /// instance within the part at `instance_point` (one coordinate per instance variable of the
+    /// part): for a Boolean point, bit `b` of word `word` of instance `part.first + i`, the bit at
+    /// [`ArxCo::word_position`].
+    pub fn word_point_in(
+        &self,
+        layout: &Layout,
+        part: &ArxPart,
+        word: usize,
+        bit_point: &[BinExt],
+        instance_point: &[BinExt],
+    ) -> Vec<BinExt> {
+        let lw = self.program.width.trailing_zeros() as usize;
+        let log_n = part.instances.trailing_zeros() as usize;
+        assert!(bit_point.len() == lw && instance_point.len() == log_n, "one coordinate per variable");
+        let (seg, sv, bit) = self.locate(part, word, 0);
         let mut z = bit_point.to_vec();
         z.extend((lw..sv).map(|j| BinExt::from_bit((bit >> j) & 1 == 1)));
         z.extend_from_slice(instance_point);

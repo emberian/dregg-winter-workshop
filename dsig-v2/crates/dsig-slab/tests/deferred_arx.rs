@@ -1,16 +1,21 @@
-//! Three steps of the Lean-emitted one-block SHA-256 circuit (`descriptors/sha256_one_block.slcl`,
-//! Lean `Dsig.Compiler.SlabArx.sha256OneBlock`) proved with their arx blocks deferred into one
-//! table proved once (`dsig_slab::deferred`, Lean `Dsig.Compiler.SlabCallDefer.block_sat`).
-//! A fresh receiver accepts; a changed link value, table entry or port word is not accepted.
+//! Steps of the Lean-emitted one-block SHA-256 circuit (`descriptors/sha256_one_block.slcl`,
+//! Lean `Dsig.Compiler.SlabArx.sha256OneBlock`), and of a circuit of five such compressions, proved
+//! with their arx blocks deferred into one table proved once (`dsig_slab::deferred`, Lean
+//! `Dsig.Compiler.SlabCallDefer.sat_of_calls`). A fresh receiver accepts; a changed link value,
+//! table entry or port word is not accepted; the table holds exactly the blocks' capacities; the
+//! proof's bytes decode to the proof, and a truncated or extended byte string does not decode.
 
-use dsig_binfield::BinTarget;
+use dsig_binfield::{BinExt, BinTarget};
 use dsig_field::rng::XofRng;
+use dsig_slab::arx::{ArxCo, ArxProgram};
 use dsig_slab::deferred::{
-    DeferredBlockProof, DeferredError, prove_deferred_block, prove_deferred_block_unchecked, verify_deferred_block,
+    DeferredBlockProof, DeferredError, prove_deferred_block, prove_deferred_block_unchecked, table_instances,
+    verify_deferred_block,
 };
 use dsig_slab::slab_circuit::LoadedSlabCircuit;
 
 const SLCL: &[u8] = include_bytes!("../descriptors/sha256_one_block.slcl");
+const SHA256_ARXP: &[u8] = include_bytes!("../descriptors/sha256_compress.arxp");
 const TARGET: BinTarget = BinTarget::Classical128;
 const CONTEXT: &[u8] = b"dsig-slab/tests/deferred_arx";
 
@@ -23,40 +28,95 @@ fn circuit() -> LoadedSlabCircuit {
     LoadedSlabCircuit::from_slcl_bytes(SLCL).expect("sha256_one_block.slcl loads")
 }
 
-/// Step `s`: the chaining value `IV`, a message block that differs per step (the first is "abc"),
-/// and the compression written by `fill_arx`. The public words are the outputs, words `24 .. 32`.
+fn u32_at(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
+}
+
+/// `n` SHA-256 compressions in one circuit: the Lean-emitted one-block circuit with `32 n` words
+/// and its one arx family of `n` instances at stride 32 (instance `r` reads words
+/// `32 r .. 32 r + 24` and writes `32 r + 24 .. 32 r + 32`). Its public words stay instance 0's
+/// outputs, words `24 .. 32`.
+fn compressions(n: u32) -> LoadedSlabCircuit {
+    let mut b = SLCL.to_vec();
+    // `SLCL` magic and version, the `SLBC` part's length; in the part, `SLBC` magic, version, words.
+    let slbc = u32_at(&b, 8) as usize;
+    assert_eq!(u32_at(&b, 20), 32);
+    b[20..24].copy_from_slice(&(32 * n).to_le_bytes());
+    let mut at = 12 + slbc;
+    assert_eq!(u32_at(&b, at), 1, "one call block");
+    at += 4;
+    at += 4 + u32_at(&b, at) as usize; // tag
+    at += 4 + u32_at(&b, at) as usize; // program
+    let ports = (u32_at(&b, at) + u32_at(&b, at + 4)) as usize;
+    assert_eq!(u32_at(&b, at + 8), 1, "one family");
+    at += 12;
+    assert_eq!(u32_at(&b, at), 1, "one instance");
+    b[at..at + 4].copy_from_slice(&n.to_le_bytes());
+    at += 4;
+    for q in 0..ports {
+        assert_eq!(u32_at(&b, at + 8 * q) as usize, q);
+        b[at + 8 * q + 4..at + 8 * q + 8].copy_from_slice(&32u32.to_le_bytes());
+    }
+    assert_eq!(at + 8 * ports, b.len());
+    LoadedSlabCircuit::from_slcl_bytes(&b).expect("the derived circuit loads")
+}
+
+/// Step `s` on a circuit of `c.num_words() / 32` compressions: each the chaining value `IV` and a
+/// message block that differs per step and instance (step 0's instance 0 is "abc"), written by
+/// `fill_arx`. The public words are instance 0's outputs, words `24 .. 32`.
 fn witness(c: &LoadedSlabCircuit, s: u64) -> Vec<u64> {
     let mut w = vec![0u64; c.num_words()];
-    w[..8].copy_from_slice(&IV);
-    w[8..24].copy_from_slice(&ABC);
-    w[9] = s.wrapping_mul(0x9e37_79b9) & 0xffff_ffff;
+    for r in 0..c.num_words() / 32 {
+        let x = &mut w[32 * r..32 * r + 24];
+        x[..8].copy_from_slice(&IV);
+        x[8..].copy_from_slice(&ABC);
+        x[9] = (s * 8 + r as u64).wrapping_mul(0x9e37_79b9) & 0xffff_ffff;
+    }
     c.fill_arx(&mut w);
     w
 }
 
 struct Block {
-    circuit: LoadedSlabCircuit,
+    circuits: Vec<LoadedSlabCircuit>,
     witnesses: Vec<Vec<u64>>,
     pub_ios: Vec<Vec<u64>>,
 }
 
-fn block() -> Block {
-    let circuit = circuit();
-    let witnesses: Vec<Vec<u64>> = (0..3).map(|s| witness(&circuit, s)).collect();
-    assert_eq!(witnesses[0][24..32], DIGEST);
+/// One step per circuit.
+fn block_of(circuits: Vec<LoadedSlabCircuit>) -> Block {
+    let witnesses: Vec<Vec<u64>> = circuits.iter().enumerate().map(|(s, c)| witness(c, s as u64)).collect();
     let pub_ios: Vec<Vec<u64>> = witnesses.iter().map(|w| w[24..32].to_vec()).collect();
-    Block { circuit, witnesses, pub_ios }
+    Block { circuits, witnesses, pub_ios }
+}
+
+/// Three steps of the one-block circuit.
+fn block() -> Block {
+    let b = block_of((0..3).map(|_| circuit()).collect());
+    assert_eq!(b.witnesses[0][24..32], DIGEST);
+    b
+}
+
+/// Five compressions, one, five: blocks of capacity 6 (ranges 4 and 2), 2 and 6.
+fn split_block() -> Block {
+    block_of(vec![compressions(5), circuit(), compressions(5)])
 }
 
 impl Block {
+    fn receiver(&self) -> Vec<(&LoadedSlabCircuit, &[u64])> {
+        self.circuits.iter().zip(&self.pub_ios).map(|(c, io)| (c, io.as_slice())).collect()
+    }
+
+    fn circuit_refs(&self) -> Vec<&LoadedSlabCircuit> {
+        self.circuits.iter().collect()
+    }
+
     fn verify(&self, proof: &DeferredBlockProof) -> Result<(), DeferredError> {
-        let steps: Vec<(&LoadedSlabCircuit, &[u64])> = self.pub_ios.iter().map(|io| (&self.circuit, io.as_slice())).collect();
-        verify_deferred_block(&steps, CONTEXT, TARGET, proof).map(|_| ())
+        verify_deferred_block(&self.receiver(), CONTEXT, TARGET, proof).map(|_| ())
     }
 }
 
 fn steps(b: &Block) -> Vec<(&LoadedSlabCircuit, &[u64], &[u64])> {
-    b.pub_ios.iter().zip(&b.witnesses).map(|(io, w)| (&b.circuit, io.as_slice(), w.as_slice())).collect()
+    b.circuits.iter().zip(&b.pub_ios).zip(&b.witnesses).map(|((c, io), w)| (c, io.as_slice(), w.as_slice())).collect()
 }
 
 #[test]
@@ -65,7 +125,9 @@ fn deferred_arx_block_of_three_sha256_steps_is_accepted() {
     let (proof, times) = prove_deferred_block(&steps(&b), CONTEXT, TARGET, &mut XofRng::from_seed([3; 32])).unwrap();
     assert_eq!(proof.mains.len(), 3);
     assert_eq!(proof.table.arx.len(), 1);
-    // 24 input and 8 output ports per step, one block each.
+    // One range of two entries per step: the table is their sum.
+    assert_eq!(table_instances(&b.circuit_refs()), vec![6]);
+    // 24 input and 8 output ports per step, one range each.
     assert!(proof.mains.iter().all(|m| m.link.len() == 32));
     assert_eq!(b.verify(&proof), Ok(()));
     println!(
@@ -80,12 +142,71 @@ fn deferred_arx_block_of_three_sha256_steps_is_accepted() {
     );
 
     // Another step's public words are not what the block proves.
-    let mut other = Block { circuit: circuit(), witnesses: b.witnesses.clone(), pub_ios: b.pub_ios.clone() };
+    let mut other = block();
     other.pub_ios[1][3] ^= 1;
     assert!(other.verify(&proof).is_err());
     // Fewer steps than the proof has.
-    let two: Vec<(&LoadedSlabCircuit, &[u64])> = b.pub_ios[..2].iter().map(|io| (&b.circuit, io.as_slice())).collect();
-    assert_eq!(verify_deferred_block(&two, CONTEXT, TARGET, &proof), Err(DeferredError::ProofShape));
+    let receiver = b.receiver();
+    assert_eq!(verify_deferred_block(&receiver[..2], CONTEXT, TARGET, &proof), Err(DeferredError::ProofShape));
+}
+
+/// Blocks of five compressions take ranges of 4 and 2 entries (`ArxCo::capacity(5) = 6`), the
+/// one-compression block one of 2; the table holds exactly their sum, 14, in three parts
+/// (8, 4, 2), and every range's link is checked in the part that holds it.
+#[test]
+fn deferred_arx_split_blocks_fill_an_exact_table() {
+    let prog = ArxProgram::from_bytes(SHA256_ARXP).unwrap();
+    assert_eq!(ArxCo::capacity(&prog, 5), 6);
+    let b = split_block();
+    assert_eq!(table_instances(&b.circuit_refs()), vec![6 + 2 + 6]);
+    let (proof, _) = prove_deferred_block(&steps(&b), CONTEXT, TARGET, &mut XofRng::from_seed([7; 32])).unwrap();
+    assert_eq!(proof.mains.iter().map(|m| m.link.len()).collect::<Vec<_>>(), vec![64, 32, 64]);
+    assert_eq!(b.verify(&proof), Ok(()));
+
+    // A link value of the second range of step 2.
+    let mut changed = proof.clone();
+    changed.mains[2].link[40] ^= BinExt::ONE;
+    assert!(b.verify(&changed).is_err());
+
+    // Entries: step 0's range of 4 at 0, step 2's at 4, then the ranges of 2: step 0's at 8,
+    // step 1's at 10, step 2's at 12 (its instance 4; entry 13 is padding), in the table's third
+    // part.
+    for entry in [1, 8, 12] {
+        let mut edit = |p: usize, inputs: &mut [Vec<u64>]| {
+            assert_eq!((p, inputs.len()), (0, 14));
+            inputs[entry][3] ^= 1 << 11;
+        };
+        let proved = prove_deferred_block_unchecked(&steps(&b), CONTEXT, TARGET, &mut XofRng::from_seed([8; 32]), &mut edit);
+        if let Ok((proof, _)) = proved {
+            assert!(b.verify(&proof).is_err(), "table entry {entry}");
+        }
+    }
+}
+
+/// The proof's bytes decode, against the steps' circuits, to the proof the receiver accepts; a
+/// truncated or extended byte string, another version or another block's circuits do not decode.
+#[test]
+fn deferred_arx_proof_bytes_decode_to_the_proof() {
+    let b = split_block();
+    let (proof, _) = prove_deferred_block(&steps(&b), CONTEXT, TARGET, &mut XofRng::from_seed([9; 32])).unwrap();
+    let bytes = proof.to_bytes();
+    assert_eq!(bytes.len(), proof.byte_len());
+    let circuits = b.circuit_refs();
+    let decoded = DeferredBlockProof::from_bytes(&bytes, &circuits).expect("decodes");
+    assert_eq!(decoded, proof);
+    assert_eq!(b.verify(&decoded), Ok(()));
+
+    assert!(DeferredBlockProof::from_bytes(&bytes[..bytes.len() - 1], &circuits).is_none());
+    assert!(DeferredBlockProof::from_bytes(&bytes[..bytes.len() - 8], &circuits).is_none());
+    assert!(DeferredBlockProof::from_bytes(&[bytes.as_slice(), &[0]].concat(), &circuits).is_none());
+    assert!(DeferredBlockProof::from_bytes(&[bytes.as_slice(), &[0; 8]].concat(), &circuits).is_none());
+    let mut version = bytes.clone();
+    version[8] ^= 2;
+    assert!(DeferredBlockProof::from_bytes(&version, &circuits).is_none());
+    // Three one-compression steps: another table and other link counts.
+    let other = block();
+    assert!(DeferredBlockProof::from_bytes(&bytes, &other.circuit_refs()).is_none());
+    assert!(DeferredBlockProof::from_bytes(&bytes, &circuits[..2]).is_none());
 }
 
 #[test]
@@ -94,7 +215,7 @@ fn deferred_arx_changed_link_value_is_not_accepted() {
     let (proof, _) = prove_deferred_block(&steps(&b), CONTEXT, TARGET, &mut XofRng::from_seed([4; 32])).unwrap();
     for (step, q) in [(0, 0), (1, 30), (2, 31)] {
         let mut changed = proof.clone();
-        changed.mains[step].link[q] ^= dsig_binfield::BinExt::ONE;
+        changed.mains[step].link[q] ^= BinExt::ONE;
         assert!(b.verify(&changed).is_err(), "link value {q} of step {step}");
     }
 }

@@ -323,12 +323,6 @@ impl SlabArxBlock {
         ArxCo::capacity(&self.program, self.instances.len())
     }
 
-    /// Instances of the block's range in a deferred table: a power of two, at least two when
-    /// `w = 32`.
-    fn padded(&self) -> usize {
-        self.instances.len().next_power_of_two().max(64 / self.program.width)
-    }
-
     fn mask(&self) -> u64 {
         if self.program.width == 64 { u64::MAX } else { (1u64 << self.program.width) - 1 }
     }
@@ -1342,12 +1336,17 @@ impl LoadedSlabCircuit {
         Ok((word_co, mul_cos, shout_cos))
     }
 
-    /// The arx call blocks, in order: per block its program, per instance (families in order,
-    /// instances in order: Lean `CallBlock.ports`) the witness words of its inputs and outputs,
-    /// and the instance count of its range in a deferred table (a power of two, at least two when
-    /// `w = 32`).
-    pub(crate) fn arx_blocks(&self) -> impl Iterator<Item = (&ArxProgram, &[(Vec<usize>, Vec<usize>)], usize)> {
-        self.arx.iter().map(|b| (&b.program, b.instances.as_slice(), b.padded()))
+    /// The arx call blocks, in order: per block its program and, per instance (families in order,
+    /// instances in order: Lean `CallBlock.ports`), the witness words of its inputs and outputs.
+    pub(crate) fn arx_blocks(&self) -> impl Iterator<Item = (&ArxProgram, &[(Vec<usize>, Vec<usize>)])> {
+        self.arx.iter().map(|b| (&b.program, b.instances.as_slice()))
+    }
+
+    /// The numbers of multiplier, lookup and Keccak-f call coprocessors of the circuit's plan
+    /// ([`Self::build_plan`], [`Self::build_deferred_plan`]): one per entry of `mul_rows`, per
+    /// shout batch and per call block.
+    pub(crate) fn coprocessor_counts(&self) -> [usize; 3] {
+        [usize::from(!self.mul_slots.is_empty()) + self.sum_rows.len(), self.shout_batches.len(), self.calls.len()]
     }
 
     /// The plan of [`Self::build_plan`] with the arx blocks deferred ([`crate::deferred`]): no
