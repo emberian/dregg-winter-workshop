@@ -250,10 +250,17 @@ ordinary gates' share on the EVM, for S03 and for ExitP (`s03_frame`,
 first byte, whatever contract sits at the book address, either returns exactly
 the packed constant and matrix of the ordinary gates or does not return
 normally, unless the tape has an explicit Keccak-256 collision. Its fetch
-reaches the tape only through its digest check. Not yet theorems: that the
-round-gate evaluator (`P3NativeRegular`, `P3ExitRegular` with ExitP's extra
-kernel) and the mask evaluator compute their parts, that the Rust evaluator
-does, and the rest of the verifier.
+reaches the tape only through its digest check. The round-gate evaluators are
+proved on the deployed bytes too: `P3RegularS03Run.regular_frame` and
+`P3ExitRegularRun.exit_frame` (ExitP's with its extra kernel) return the round
+gates' closed forms, and
+[P3PaymentClosing.lean](../../lean/Dreggference/Evm/P3PaymentClosing.lean)
+(`s03_closing`, `exit_closing`) joins them with the ordinary evaluators: the
+words the AIR contracts combine are the programs' constant and weight extension
+minus the masks' closed form. Not yet theorems: that the AIR contracts' mask
+word is the masks' closed form (`P3MaskContract.lean` states the contracted form
+`maskWeight` evaluates), that the Rust evaluator computes its parts, and the
+rest of the verifier.
 
 The browser wallet creates the transfer and both withdrawal proofs in Wasm.
 The native verifier independently checks the transfer. A new wallet reconstructs
