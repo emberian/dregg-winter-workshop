@@ -73,6 +73,71 @@ elab "sop_prune_wires" : tactic => withMainContext do
   evalTactic (← `(tactic|
     try simp (config := { decide := true }) only [UInt8.reduceToNat, ↓reduceIte] at *))
 
+/-- `sop_fire` for guard facts stated over a proof's `let` abbreviations: each hypothesis that
+mentions a non-wire `let` gets a copy with those abbreviations unfolded (pair projections as
+applications), so `sop_fire` can match it against guards that `sop_prune_wires` unfolded; the
+copies are cleared afterwards. -/
+elab "sop_fire_zeta" : tactic => withMainContext do
+  let lctx ← getLCtx
+  let abbrevs := lctx.foldl (init := #[]) fun acc decl =>
+    if decl.isLet && !isSopWireName decl.userName && !decl.isImplementationDetail then
+      acc.push decl.fvarId else acc
+  let mut goal ← getMainGoal
+  let mut copies : Array FVarId := #[]
+  for decl in lctx do
+    if !decl.isImplementationDetail && !decl.isLet then
+      let ty ← instantiateMVars decl.type
+      if (← isProp ty) && ty.hasAnyFVar (fun f => abbrevs.contains f) then
+        let ty' ← prodProjToApp (← zetaDeltaFVars ty abbrevs)
+        if ty' != ty then
+          let g ← goal.assert `hzeta ty' (mkFVar decl.fvarId)
+          let (f, g') ← g.intro1P
+          goal := g'
+          copies := copies.push f
+  replaceMainGoal [goal]
+  evalTactic (← `(tactic| sop_fire))
+  let mut g ← getMainGoal
+  for f in copies.reverse do
+    g ← g.tryClear f
+  replaceMainGoal [g]
+
+/-- Unfolds every `let` abbreviation of the proof in the hypotheses and the goal (pair projections
+as applications), then for every hypothesis `a = b` between 64-bit words adds `a.toNat = b.toNat`
+with `BitVec.toNat_ofNat` applied, so `omega` sees one atom per heap word when it combines a
+region's word equations with the `Nat` indices of the specification. -/
+elab "sop_toNat_eqs" : tactic => withMainContext do
+  let bv64 := mkApp (mkConst ``BitVec) (mkNatLit 64)
+  let toNat := mkApp (mkConst ``BitVec.toNat) (mkNatLit 64)
+  let lctx ← getLCtx
+  let lets := lctx.foldl (init := #[]) fun acc decl =>
+    if decl.isLet && !decl.isImplementationDetail then acc.push decl.fvarId else acc
+  let mut goal ← getMainGoal
+  for decl in lctx do
+    if !decl.isImplementationDetail && !decl.isLet then
+      let ty ← instantiateMVars decl.type
+      let ty' ← prodProjToApp (← zetaDeltaFVars ty lets)
+      if ty' != ty then goal ← goal.replaceLocalDeclDefEq decl.fvarId ty'
+  let tgt ← instantiateMVars (← goal.getType)
+  goal ← goal.replaceTargetDefEq (← prodProjToApp (← zetaDeltaFVars tgt lets))
+  let (goal', added) ← goal.withContext do
+    let mut g := goal
+    let mut added : Array Name := #[]
+    for decl in ← getLCtx do
+      if decl.isImplementationDetail || decl.isLet then continue
+      let ty ← instantiateMVars decl.type
+      if ty.isAppOfArity ``Eq 3 then
+        if ← withReducible (isDefEq ty.getAppArgs[0]! bv64) then
+          let pf ← mkAppM ``congrArg #[toNat, mkFVar decl.fvarId]
+          let nm := Name.mkSimple s!"htn{added.size}"
+          let g1 ← g.assert nm (← inferType pf) pf
+          let (_, g2) ← g1.intro1P
+          g := g2
+          added := added.push nm
+    return (g, added)
+  replaceMainGoal [goal']
+  for nm in added do
+    evalTactic (← `(tactic| try simp only [BitVec.toNat_ofNat] at $(mkIdent nm):ident))
+
 end PruneWiresElab
 
 theorem pack_kind_depth_base (kind depth baseIdx : Nat)

@@ -22,14 +22,23 @@ set_option autoImplicit false
 set_option maxRecDepth 8192
 set_option maxHeartbeats 800000
 
+/-- A 64-bit word equal to the literal of a 32-bit number has that number as its value. -/
+private theorem bv64_toNat_of_eq_ofNat {x : BitVec 64} {n : Nat} (h : x = BitVec.ofNat 64 n)
+    (hn : n < 2 ^ 32) : x.toNat = n := by
+  rw [h, BitVec.toNat_ofNat]; omega
+
 theorem zhStepSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
-    RegionSatisfiesContract zkHolSemBook (ScopedSemSponge H QRun) (zkHolContracts H QRun QRun) zhStepSrc := by
-  apply regionSatisfiesContract_of_opsBWP0 zkHolSemBook (ScopedSemSponge H QRun) (zkHolContracts H QRun QRun)
+    RegionSatisfiesContract zkHolSemBook (ScopedSemSponge H QRun) (zkHolContracts H QRun) zhStepSrc := by
+  apply regionSatisfiesContract_of_opsBWP0 zkHolSemBook (ScopedSemSponge H QRun) (zkHolContracts H QRun)
     zhStepSrc rfl (by decide +kernel)
   intro mem itemPtr bundlePtr fuelIn
   sop_bvcgen
   sop_norm_traps
-  dsimp only [zkHolContracts]
+  -- The header checks are gated on the constant-one wire `v2`:
+  have hOne : v2.getLsbD 0 = true := by show (1#64 : BitVec 64).getLsbD 0 = true; simp
+  simp only [hOne, true_implies] at *
+  sop_prune_wires
+  simp only [zkHolContracts, show zhStepSrc.regionId = 7 from rfl]
   obtain ⟨hRet0, hRet1⟩ := ‹mem _ = _ ∧ mem (_ ^^^ 1#64) = _›
   refine ⟨readHash4_of_alloc hRet0 hRet1, ?_⟩
   intro hTab hItemEq hkLt
@@ -38,6 +47,7 @@ theorem zhStepSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
   refine ⟨hTab, fun hMemoPin hStepPin tbExt => ?_⟩
   let ar := extractHolArena mem bundlePtr
   let D  := extractHolDag mem bundlePtr tbExt
+  have hDar : D.w.ar = extractHolArena mem bundlePtr := rfl
   let semAt := extractHolSemAt mem bundlePtr
   let nA := ((mem (bundlePtr + 13#64)).2 &&& 0xFFFF#64).toNat
   let nM := (((mem (bundlePtr + 13#64)).2 >>> 16) &&& 0xFFFF#64).toNat
@@ -61,7 +71,7 @@ theorem zhStepSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
   let o4Bv   := o3_o4 >>> 32
 
   -- Shared `stepOk` header (`concl` is a closed `bool` term, `hyps` is a list):
-  have hRuleLt11 : ruleBv.toNat < 11 := ‹_ < 11›
+  have hRuleLt11 : ruleBv.toNat < 11 := ‹ruleBv.toNat < 11›
   have hConclLtNA : conclBv.toNat < nA := ‹conclBv.toNat < nA›
   have hHypsLtNA  : hypsBv.toNat < nA := ‹hypsBv.toNat < nA›
   let rConcl := (mem ((mem (bundlePtr + 2#64)).1 + conclBv)).2
@@ -83,16 +93,15 @@ theorem zhStepSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
   have hConclBool : viewAt ar (tyAt ar conclBv.toNat) = .tyop0 NAME_BOOL := by
     have hTyEq : tyAt ar conclBv.toNat = cTyBv.toNat := by
       unfold tyAt; rw [(viewAt_extractHolArena hConclLtNA).1, decodeHolNode_view_ty hCTmB]
-    rw [hTyEq, (viewAt_of_tag hCTyLtNA).2.1 (by simpa [hMuxCTy] using ‹(_ &&& 0xFF#64) = 1#64›)]
+    rw [hTyEq, (viewAt_of_tag hCTyLtNA).2.1 (by rw [← hMuxCTy]; assumption)]
     have hn2 : ((mem (mem ((mem (bundlePtr + 2#64)).1 + cTyBv)).2).1 >>> 32) = 2#64 := by
-      simpa [hMuxCTy] using ‹(_ >>> 32) = 2#64›
+      rw [← hMuxCTy]; assumption
     rw [hn2]; rfl
   have hHypsIsList : (viewAt ar hypsBv.toNat).isList = true := by
     rw [(viewAt_extractHolArena hHypsLtNA).1, decodeHolNode_view_isList]
     have h := ‹(decide (((mem rHyps).1 &&& 0xFF#64) = 9#64) || decide (((mem rHyps).1 &&& 0xFF#64) = 10#64)) = true›
     simpa [Bool.or_eq_true, decide_eq_true_eq] using h
 
-  dsimp only
   unfold stepOk
   change (((viewAt ar conclBv.toNat).isTm &&
     (viewAt ar (tyAt ar conclBv.toNat) == View.tyop0 NAME_BOOL) &&
@@ -100,17 +109,25 @@ theorem zhStepSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
     (viewAt ar hypsBv.toNat).isList &&
     ruleOk D myIdx (decodeHolStep mem bundlePtr myIdx rule_aux p0_p1 hyps_concl o1_o2 o3_o4)) = true) ∧ _
   rw [hConclIsTm, hConclBool, hConclRng0, hHypsIsList]
-  dsimp only [beq_self_eq_true, Bool.true_and]
+  simp only [beq_self_eq_true, Bool.true_and]
+
+  have hkEq : ((readHash4 mem itemPtr).1 &&& 0xFFFFFFFF#64).toNat = myIdx := rfl
+  have hItemEq' : (mem ((mem ((mem (bundlePtr + 14#64)).1 + 1#64)).1 + BitVec.ofNat 64 myIdx)).2 =
+      itemPtr := hItemEq.symm
+  have hkLt' : myIdx < (((mem (bundlePtr + 13#64)).2 >>> 32) &&& 0xFFFF#64).toNat := hkLt
 
   match hRN : ruleBv.toNat with
   | 0 =>
     have hR : ruleBv = 0#64 := BitVec.eq_of_toNat_eq hRN
-    sop_fire; sop_prune_lets
-    refine ⟨?_, fun h10 => by rw [hR] at h10; exact absurd h10 (by decide)⟩
-    have hEqC := ‹ContractCallOk (zkHolContracts H QRun QRun) mem ⟨8#64, conclBv, bundlePtr, _, _, _, 0#64, []⟩› rfl
+    have hRNk : (rule_aux &&& 0xFFFFFFFF#64).toNat = 0 := hRN
+    have hRk : (mem itemPtr).2 &&& 0xFFFFFFFF#64 = 0#64 := hR
+    sop_fire
+    simp (config := { decide := true }) only [hRk, ↓reduceIte] at *
+    refine ⟨?_, fun h10 => h10.elim⟩
+    have hEqC := ‹ContractCallOk (zkHolContracts H QRun) mem ⟨8#64, conclBv, bundlePtr, _, _, _, 0#64, []⟩› rfl
     dsimp only [zkHolContracts] at hEqC
     obtain ⟨cL, cR, cAl, hcL32, hcR32, _, hEqPartsC, hRetEqC⟩ := hEqC
-    unfold ruleOk decodeHolStep; dsimp only; rw [hRN]
+    unfold ruleOk decodeHolStep; dsimp only; rw [hRNk]
     change (match eqParts ar conclBv.toNat with | some (l, r, _) => l == r | none => false) = true
     rw [hEqPartsC]
     have hLR : BitVec.ofNat 64 cL = BitVec.ofNat 64 cR := by
@@ -121,16 +138,19 @@ theorem zhStepSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
     simp [nat_eq_of_bv64_lt32 hcL32 hcR32 hLR]
   | 1 =>
     have hR : ruleBv = 1#64 := BitVec.eq_of_toNat_eq hRN
-    sop_fire; sop_prune_lets
-    refine ⟨?_, fun h10 => by rw [hR] at h10; exact absurd h10 (by decide)⟩
+    have hRNk : (rule_aux &&& 0xFFFFFFFF#64).toNat = 1 := hRN
+    have hRk : (mem itemPtr).2 &&& 0xFFFFFFFF#64 = 1#64 := hR
+    sop_fire
+    simp (config := { decide := true }) only [hRk, ↓reduceIte] at *
+    refine ⟨?_, fun h10 => h10.elim⟩
     have hp0Lt : p0Bv.toNat < myIdx := ‹_›
     have hp1Lt : p1Bv.toNat < myIdx := ‹_›
     obtain ⟨s0H, s0C⟩ := stepAt_of_stepPinned (tbExt := tbExt) hStepPin (Nat.lt_trans hp0Lt hkLt)
     obtain ⟨s1H, s1C⟩ := stepAt_of_stepPinned (tbExt := tbExt) hStepPin (Nat.lt_trans hp1Lt hkLt)
     simp only [hR, decide_true, Bool.true_or, Bool.or_true, ↓reduceIte] at *
-    have hEqC := ‹ContractCallOk (zkHolContracts H QRun QRun) mem ⟨8#64, conclBv, bundlePtr, _, _, _, 0#64, []⟩› rfl
-    have hEq0 := ‹ContractCallOk (zkHolContracts H QRun QRun) mem ⟨8#64, (mem (mem ((mem (bundlePtr + 3#64)).1 + p0Bv)).2).2, bundlePtr, _, _, _, 0#64, []⟩› rfl
-    have hEq1 := ‹ContractCallOk (zkHolContracts H QRun QRun) mem ⟨8#64, (mem (mem ((mem (bundlePtr + 3#64)).1 + p1Bv)).2).2, bundlePtr, _, _, _, 0#64, []⟩› rfl
+    have hEqC := ‹ContractCallOk (zkHolContracts H QRun) mem ⟨8#64, conclBv, bundlePtr, _, _, _, 0#64, []⟩› rfl
+    have hEq0 := ‹ContractCallOk (zkHolContracts H QRun) mem ⟨8#64, (mem (mem ((mem (bundlePtr + 3#64)).1 + p0Bv)).2).2, bundlePtr, _, _, _, 0#64, []⟩› rfl
+    have hEq1 := ‹ContractCallOk (zkHolContracts H QRun) mem ⟨8#64, (mem (mem ((mem (bundlePtr + 3#64)).1 + p1Bv)).2).2, bundlePtr, _, _, _, 0#64, []⟩› rfl
     dsimp only [zkHolContracts] at hEqC hEq0 hEq1
     obtain ⟨cL, cR, cAl, hcL32, hcR32, hcAl32, hEPC, hRC⟩ := hEqC
     obtain ⟨e0L, e0R, e0Al, he0L32, he0R32, he0Al32, hEP0, hR0⟩ := hEq0
@@ -143,31 +163,36 @@ theorem zhStepSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
       (expK := 8#64) (expC := 0#64)
       (expS := (mem (mem ((mem (bundlePtr + 3#64)).1 + p1Bv)).2).1) (expE := hypsBv)
       (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4])
-    dsimp only [normalizeMemoEnv, reduceCtorEq, or_self, ↓reduceIte] at hOb1 hOb2
-    unfold ruleOk decodeHolStep; dsimp only; rw [hRN]
+    unfold ruleOk decodeHolStep; dsimp only; rw [hRNk]
     change (decide (p0Bv.toNat < myIdx) && decide (p1Bv.toNat < myIdx) && _) = true
     rw [s0C, s1C, s0H, s1H]; dsimp only [readHash4] at s0C s1C s0H s1H ⊢
-    rw [hEP0, hEP1, hEPC]
+    rw [hDar, hEP0, hEP1, hEPC]
     dsimp only [readHash4] at hRC hR0 hR1
     have em : e0R = e1L := nat_eq_of_bv64_lt32 he0R32 he1L32 ((congrArg (·.2.1) hR0).symm.trans (‹_ = _›.trans (congrArg Prod.fst hR1)))
     have ea : e0Al = e1Al := nat_eq_of_bv64_lt32 he0Al32 he1Al32 ((congrArg (·.2.2.1) hR0).symm.trans (‹_ = _›.trans (congrArg (·.2.2.1) hR1)))
     have el : cL = e0L := nat_eq_of_bv64_lt32 hcL32 he0L32 ((congrArg Prod.fst hRC).symm.trans (‹_ = _›.trans (congrArg Prod.fst hR0)))
     have er : cR = e1R := nat_eq_of_bv64_lt32 hcR32 he1R32 ((congrArg (·.2.1) hRC).symm.trans (‹_ = _›.trans (congrArg (·.2.1) hR1)))
     have eca : cAl = e0Al := nat_eq_of_bv64_lt32 hcAl32 he0Al32 ((congrArg (·.2.2.1) hRC).symm.trans (‹_ = _›.trans (congrArg (·.2.2.1) hR0)))
-    simp [hp0Lt, hp1Lt, em, ea, el, er, eca, hOb1, hOb2]
+    simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq]
+    repeat' apply And.intro
+    all_goals first | assumption | omega
   | 2 =>
     have hR : ruleBv = 2#64 := BitVec.eq_of_toNat_eq hRN
-    sop_fire; sop_prune_lets
-    refine ⟨?_, fun h10 => by rw [hR] at h10; exact absurd h10 (by decide)⟩
+    have hRNk : (rule_aux &&& 0xFFFFFFFF#64).toNat = 2 := hRN
+    have hRk : (mem itemPtr).2 &&& 0xFFFFFFFF#64 = 2#64 := hR
+    sop_fire
+    simp (config := { decide := true }) only [hRk, ↓reduceIte] at *
+    refine ⟨?_, fun h10 => h10.elim⟩
     have hp0Lt : p0Bv.toNat < myIdx := ‹_›
     have hp1Lt : p1Bv.toNat < myIdx := ‹_›
     obtain ⟨s0H, s0C⟩ := stepAt_of_stepPinned (tbExt := tbExt) hStepPin (Nat.lt_trans hp0Lt hkLt)
     obtain ⟨s1H, s1C⟩ := stepAt_of_stepPinned (tbExt := tbExt) hStepPin (Nat.lt_trans hp1Lt hkLt)
-    simp only [hR, muxVal64, maskOf_getLsbD_zero, decide_true, decide_false,
-      Bool.true_or, Bool.or_true, Bool.false_or, Bool.or_false, ↓reduceIte, reduceCtorEq] at *
-    have hEqC := ‹ContractCallOk (zkHolContracts H QRun QRun) mem ⟨8#64, conclBv, bundlePtr, _, _, _, 0#64, []⟩› rfl
-    have hEq0 := ‹ContractCallOk (zkHolContracts H QRun QRun) mem ⟨8#64, (mem (mem ((mem (bundlePtr + 3#64)).1 + p0Bv)).2).2, bundlePtr, _, _, _, 0#64, []⟩› rfl
-    have hEq1 := ‹ContractCallOk (zkHolContracts H QRun QRun) mem ⟨8#64, (mem (mem ((mem (bundlePtr + 3#64)).1 + p1Bv)).2).2, bundlePtr, _, _, _, 0#64, []⟩› rfl
+    simp (config := { decide := true }) only [hR, muxVal64, maskOf_getLsbD_zero, decide_true,
+      decide_false, Bool.true_or, Bool.or_true, Bool.false_or, Bool.or_false, ↓reduceIte,
+      reduceCtorEq] at *
+    have hEqC := ‹ContractCallOk (zkHolContracts H QRun) mem ⟨8#64, conclBv, bundlePtr, _, _, _, 0#64, []⟩› rfl
+    have hEq0 := ‹ContractCallOk (zkHolContracts H QRun) mem ⟨8#64, (mem (mem ((mem (bundlePtr + 3#64)).1 + p0Bv)).2).2, bundlePtr, _, _, _, 0#64, []⟩› rfl
+    have hEq1 := ‹ContractCallOk (zkHolContracts H QRun) mem ⟨8#64, (mem (mem ((mem (bundlePtr + 3#64)).1 + p1Bv)).2).2, bundlePtr, _, _, _, 0#64, []⟩› rfl
     dsimp only [zkHolContracts] at hEqC hEq0 hEq1
     obtain ⟨cL, cR, cAl, hcL32, hcR32, hcAl32, hEPC, hRC⟩ := hEqC
     obtain ⟨e0L, e0R, e0Al, he0L32, he0R32, he0Al32, hEP0, hR0⟩ := hEq0
@@ -180,55 +205,58 @@ theorem zhStepSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
       (expK := 8#64) (expC := 0#64)
       (expS := (mem (mem ((mem (bundlePtr + 3#64)).1 + p1Bv)).2).1) (expE := hypsBv)
       (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4])
-    dsimp only [normalizeMemoEnv, reduceCtorEq, or_self, ↓reduceIte] at hOb1 hOb2
     dsimp only [readHash4] at hRC hR0 hR1 s0C s1C s0H s1H
-    have he0AlBv : (mem (_ ^^^ 1#64)).1 = BitVec.ofNat 64 e0Al := congrArg (·.2.2.1) hR0
-    have hcLBv : (mem _).1 = BitVec.ofNat 64 cL := congrArg Prod.fst hRC
-    have hcRBv : (mem _).2 = BitVec.ofNat 64 cR := congrArg (·.2.1) hRC
-    have vn1 := (viewAt_of_tag (idx := (readHash4 mem _).2.2.1) ‹_ < nA›).2.2.2.1 ‹_ = 3#64›
-    have vn2 := (viewAt_of_tag (idx := (readHash4 mem _).1) ‹_ < nA›).2.2.2.2.2.2.2.1 ‹_ = 7#64›
-    have vn3 := (viewAt_of_tag (idx := (readHash4 mem _).2.1) ‹_ < nA›).2.2.2.2.2.2.2.1 ‹_ = 7#64›
-    unfold ruleOk decodeHolStep; dsimp only; rw [hRN]
+    simp only [Prod.mk.injEq] at hRC hR0 hR1
+    obtain ⟨hcL, hcR, hcAl, -⟩ := hRC
+    obtain ⟨he0L, he0R, he0Al, -⟩ := hR0
+    obtain ⟨he1L, he1R, he1Al, -⟩ := hR1
+    have vn1 := (viewAt_of_tag (idx := (mem (v232 ^^^ 1#64)).1) ‹_ < nA›).2.2.2.1 ‹_ = 3#64›
+    have vn2 := (viewAt_of_tag (idx := (mem v224).1) ‹_ < nA›).2.2.2.2.2.2.2.1 ‹_ = 7#64›
+    have vn3 := (viewAt_of_tag (idx := (mem v224).2) ‹_ < nA›).2.2.2.2.2.2.2.1 ‹_ = 7#64›
+    rw [bv64_toNat_of_eq_ofNat he0Al he0Al32] at vn1
+    rw [bv64_toNat_of_eq_ofNat hcL hcL32] at vn2
+    rw [bv64_toNat_of_eq_ofNat hcR hcR32] at vn3
+    unfold ruleOk decodeHolStep; dsimp only; rw [hRNk]
     change (decide (p0Bv.toNat < myIdx) && decide (p1Bv.toNat < myIdx) && _) = true
-    rw [s0C, s1C, s0H, s1H, hEP0, hEP1, hEPC]
-    have hE0AlNat : (readHash4 mem _).2.2.1.toNat = e0Al := by
-      rw [congrArg (·.2.2.1) hR0, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
-    have hCLNat : (readHash4 mem _).1.toNat = cL := by
-      rw [congrArg Prod.fst hRC, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
-    have hCRNat : (readHash4 mem _).2.1.toNat = cR := by
-      rw [congrArg (·.2.1) hRC, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
-    rw [hE0AlNat] at vn1; rw [hCLNat] at vn2; rw [hCRNat] at vn3
-    rw [vn1, vn2, vn3]
-    simp_all only [readHash4, Prod.mk.injEq, BitVec.toNat_ofNat,
-      Nat.mod_eq_of_lt (Nat.lt_trans hcL32 (by decide : 2 ^ 32 < 2 ^ 64)),
-      Nat.mod_eq_of_lt (Nat.lt_trans hcR32 (by decide : 2 ^ 32 < 2 ^ 64)),
-      Nat.mod_eq_of_lt (Nat.lt_trans hcAl32 (by decide : 2 ^ 32 < 2 ^ 64)),
-      Nat.mod_eq_of_lt (Nat.lt_trans he0L32 (by decide : 2 ^ 32 < 2 ^ 64)),
-      Nat.mod_eq_of_lt (Nat.lt_trans he0R32 (by decide : 2 ^ 32 < 2 ^ 64)),
-      Nat.mod_eq_of_lt (Nat.lt_trans he0Al32 (by decide : 2 ^ 32 < 2 ^ 64)),
-      Nat.mod_eq_of_lt (Nat.lt_trans he1L32 (by decide : 2 ^ 32 < 2 ^ 64)),
-      Nat.mod_eq_of_lt (Nat.lt_trans he1R32 (by decide : 2 ^ 32 < 2 ^ 64)),
-      Nat.mod_eq_of_lt (Nat.lt_trans he1Al32 (by decide : 2 ^ 32 < 2 ^ 64)),
-      NAME_ARROW, beq_self_eq_true, Bool.and_self, decide_true]
+    rw [s0C, s1C, s0H, s1H, hDar, hEP0, hEP1, hEPC]
+    dsimp only
+    rw [vn1]; dsimp only
+    rw [vn2, vn3]
+    sop_toNat_eqs
+    simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, View.app.injEq, NAME_ARROW]
+    repeat' apply And.intro
+    all_goals first | assumption | omega
   | 3 =>
     have hR : ruleBv = 3#64 := BitVec.eq_of_toNat_eq hRN
-    sop_fire; sop_prune_lets
-    refine ⟨?_, fun h10 => by rw [hR] at h10; exact absurd h10 (by decide)⟩
+    have hRNk : (rule_aux &&& 0xFFFFFFFF#64).toNat = 3 := hRN
+    have hRk : (mem itemPtr).2 &&& 0xFFFFFFFF#64 = 3#64 := hR
+    sop_fire
+    simp (config := { decide := true }) only [hRk, ↓reduceIte] at *
+    refine ⟨?_, fun h10 => h10.elim⟩
     have hp0Lt : p0Bv.toNat < myIdx := ‹_›
     obtain ⟨s0H, s0C⟩ := stepAt_of_stepPinned (tbExt := tbExt) hStepPin (Nat.lt_trans hp0Lt hkLt)
-    simp only [hR, muxVal64, maskOf_getLsbD_zero, decide_true, decide_false,
-      Bool.true_or, Bool.or_true, Bool.false_or, Bool.or_false, ↓reduceIte, reduceCtorEq] at *
-    have hEqC := ‹ContractCallOk (zkHolContracts H QRun QRun) mem ⟨8#64, conclBv, bundlePtr, _, _, _, 0#64, []⟩› rfl
-    have hEq0 := ‹ContractCallOk (zkHolContracts H QRun QRun) mem ⟨8#64, (mem (mem ((mem (bundlePtr + 3#64)).1 + p0Bv)).2).2, bundlePtr, _, _, _, 0#64, []⟩› rfl
+    simp (config := { decide := true }) only [hR, muxVal64, maskOf_getLsbD_zero, decide_true,
+      decide_false, Bool.true_or, Bool.or_true, Bool.false_or, Bool.or_false, ↓reduceIte,
+      reduceCtorEq] at *
+    have hEqC := ‹ContractCallOk (zkHolContracts H QRun) mem ⟨8#64, conclBv, bundlePtr, _, _, _, 0#64, []⟩› rfl
+    have hEq0 := ‹ContractCallOk (zkHolContracts H QRun) mem ⟨8#64, (mem (mem ((mem (bundlePtr + 3#64)).1 + p0Bv)).2).2, bundlePtr, _, _, _, 0#64, []⟩› rfl
     dsimp only [zkHolContracts] at hEqC hEq0
     obtain ⟨cL, cR, cAl, hcL32, hcR32, hcAl32, hEPC, hRC⟩ := hEqC
     obtain ⟨e0L, e0R, e0Al, he0L32, he0R32, he0Al32, hEP0, hR0⟩ := hEq0
+    dsimp only [readHash4] at hRC hR0 s0C s0H
+    simp only [Prod.mk.injEq] at hRC hR0
+    obtain ⟨hcL, hcR, hcAl, -⟩ := hRC
+    obtain ⟨he0L, he0R, he0Al, -⟩ := hR0
     have hOb1 := obD_of_memoPinned (tbExt := tbExt) hMemoPin ‹o1Bv.toNat < nM›
-      (expK := 1#64) (expC := 0#64) (expE := auxBv)
-      (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4])
+      (expK := 1#64) (expC := 0#64) (expS := (mem v232).1) (expE := auxBv)
+      (expD := (mem (mem ((mem (bundlePtr + 2#64)).1 + (mem v224).1)).2).2 &&& 0xFFFFFFFF#64)
+      (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4])
+      (by simpa [readHash4])
     have hOb2 := obD_of_memoPinned (tbExt := tbExt) hMemoPin ‹o2Bv.toNat < nM›
-      (expK := 1#64) (expC := 0#64) (expE := auxBv)
-      (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4])
+      (expK := 1#64) (expC := 0#64) (expS := (mem v232).2) (expE := auxBv)
+      (expD := (mem (mem ((mem (bundlePtr + 2#64)).1 + (mem v224).2)).2).2 &&& 0xFFFFFFFF#64)
+      (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4])
+      (by simpa [readHash4])
     have hOb3 := obN_of_memoPinned (tbExt := tbExt) hMemoPin ‹o3Bv.toNat < nM›
       (expK := 9#64) (expC := 0#64)
       (expS := (mem (mem ((mem (bundlePtr + 3#64)).1 + p0Bv)).2).1) (expE := auxBv)
@@ -237,83 +265,93 @@ theorem zhStepSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
       (expK := 8#64) (expC := 0#64)
       (expS := (mem (mem ((mem (bundlePtr + 3#64)).1 + p0Bv)).2).1) (expE := hypsBv)
       (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4])
-    dsimp only [normalizeMemoEnv, reduceCtorEq, or_self, ↓reduceIte] at hOb1 hOb2 hOb3 hOb4
-    have vn1 := (viewAt_of_tag (idx := auxBv) ‹auxBv.toNat < nA›).2.2.2.2.2.1 ‹_ = 5#64›
-    have vn2 := (viewAt_of_tag ‹_ < nA›).2.2.2.1 ‹_ = 3#64›
-    have vn3 := (viewAt_of_tag ‹_ < nA›).2.2.2.2.2.2.2.2.1 ‹_ = 8#64›
-    have vcr := (viewAt_of_tag ‹_ < nA›).2.2.2.2.2.2.2.2.1 ‹_ = 8#64›
-    unfold ruleOk decodeHolStep; dsimp only; rw [hRN]
-    dsimp only [reduceCtorEq, or_self, ↓reduceIte]
+    rw [bv64_toNat_of_eq_ofNat he0L he0L32] at hOb1
+    rw [bv64_toNat_of_eq_ofNat he0R he0R32] at hOb2
+    have vn1 := (viewAt_of_tag (idx := rule_aux >>> 32) ‹_ < nA›).2.2.2.2.2.1 ‹_ = 5#64›
+    have vn2 := (viewAt_of_tag (idx := (mem (v224 ^^^ 1#64)).1) ‹_ < nA›).2.2.2.1 ‹_ = 3#64›
+    have vn3 := (viewAt_of_tag (idx := (mem v224).1) ‹_ < nA›).2.2.2.2.2.2.2.2.1 ‹_ = 8#64›
+    have vcr := (viewAt_of_tag (idx := (mem v224).2) ‹_ < nA›).2.2.2.2.2.2.2.2.1 ‹_ = 8#64›
+    rw [bv64_toNat_of_eq_ofNat hcAl hcAl32] at vn2
+    rw [bv64_toNat_of_eq_ofNat hcL hcL32] at vn3
+    rw [bv64_toNat_of_eq_ofNat hcR hcR32] at vcr
+    unfold ruleOk decodeHolStep; dsimp only; rw [hRNk]
     change (decide (p0Bv.toNat < myIdx) && _) = true
-    dsimp only [readHash4] at hRC hR0 s0C s0H
-    rw [s0C, s0H, vn1, hEP0, hEPC]
-    have hCAlNat : ((mem (_ ^^^ 1#64)).1).toNat = cAl := by
-      rw [congrArg (·.2.2.1) hRC, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
-    have hCLNat : ((mem _).1).toNat = cL := by
-      rw [congrArg Prod.fst hRC, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
-    have hCRNat : ((mem _).2).toNat = cR := by
-      rw [congrArg (·.2.1) hRC, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
-    rw [hCAlNat] at vn2; rw [hCLNat] at vn3; rw [hCRNat] at vcr
-    rw [vn3, vcr, vn2]
-    simp_all only [readHash4, Prod.mk.injEq, BitVec.toNat_ofNat,
-      Nat.mod_eq_of_lt (Nat.lt_trans hcL32 (by decide : 2 ^ 32 < 2 ^ 64)),
-      Nat.mod_eq_of_lt (Nat.lt_trans hcR32 (by decide : 2 ^ 32 < 2 ^ 64)),
-      Nat.mod_eq_of_lt (Nat.lt_trans hcAl32 (by decide : 2 ^ 32 < 2 ^ 64)),
-      Nat.mod_eq_of_lt (Nat.lt_trans he0L32 (by decide : 2 ^ 32 < 2 ^ 64)),
-      Nat.mod_eq_of_lt (Nat.lt_trans he0R32 (by decide : 2 ^ 32 < 2 ^ 64)),
-      Nat.mod_eq_of_lt (Nat.lt_trans he0Al32 (by decide : 2 ^ 32 < 2 ^ 64)),
-      NAME_ARROW, beq_self_eq_true, Bool.and_self, decide_true]
+    try simp (config := { decide := true }) only [↓reduceIte, or_self]
+    rw [s0C, s0H, hDar, hEP0, hEPC, vn1]
+    dsimp only
+    rw [vn3, vcr]
+    dsimp only
+    rw [vn2]
+    sop_toNat_eqs
+    simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, View.tyop2.injEq, NAME_ARROW]
+    repeat' apply And.intro
+    all_goals first | assumption | omega
   | 4 =>
     have hR : ruleBv = 4#64 := BitVec.eq_of_toNat_eq hRN
-    sop_fire; sop_prune_lets
-    refine ⟨?_, fun h10 => by rw [hR] at h10; exact absurd h10 (by decide)⟩
-    simp only [hR, muxVal64, maskOf_getLsbD_zero, decide_true, decide_false,
-      Bool.true_or, Bool.or_true, Bool.false_or, Bool.or_false, ↓reduceIte, reduceCtorEq] at *
-    have hEqC := ‹ContractCallOk (zkHolContracts H QRun QRun) mem ⟨8#64, conclBv, bundlePtr, _, _, _, 0#64, []⟩› rfl
+    have hRNk : (rule_aux &&& 0xFFFFFFFF#64).toNat = 4 := hRN
+    have hRk : (mem itemPtr).2 &&& 0xFFFFFFFF#64 = 4#64 := hR
+    sop_fire
+    simp (config := { decide := true }) only [hRk, ↓reduceIte] at *
+    refine ⟨?_, fun h10 => h10.elim⟩
+    simp (config := { decide := true }) only [hR, muxVal64, maskOf_getLsbD_zero, decide_true,
+      decide_false, Bool.true_or, Bool.or_true, Bool.false_or, Bool.or_false, ↓reduceIte,
+      reduceCtorEq] at *
+    have hEqC := ‹ContractCallOk (zkHolContracts H QRun) mem ⟨8#64, conclBv, bundlePtr, _, _, _, 0#64, []⟩› rfl
     dsimp only [zkHolContracts] at hEqC
     obtain ⟨cL, cR, cAl, hcL32, hcR32, hcAl32, hEPC, hRC⟩ := hEqC
+    dsimp only [readHash4] at hRC
+    simp only [Prod.mk.injEq] at hRC
+    obtain ⟨hcL, hcR, hcAl, -⟩ := hRC
     have hOb1 := obD_of_memoPinned (tbExt := tbExt) hMemoPin ‹o1Bv.toNat < nM›
       (expK := 0#64) (expC := 0#64)
-      (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4])
-    dsimp only [normalizeMemoEnv, reduceCtorEq, or_self, ↓reduceIte] at hOb1
-    dsimp only [readHash4] at hRC
-    have vn1 := (viewAt_of_tag ‹_ < nA›).2.2.2.2.2.2.2.1 ‹_ = 7#64›
-    have vn2 := (viewAt_of_tag ‹_ < nA›).2.2.2.2.2.2.2.2.1 ‹_ = 8#64›
-    have vn3 := (viewAt_of_tag ‹_ < nA›).2.2.2.1 ‹_ = 3#64›
-    unfold ruleOk decodeHolStep; dsimp only; rw [hRN]
+      (expS := (mem (mem ((mem (bundlePtr + 2#64)).1 + ((mem (mem ((mem (bundlePtr + 2#64)).1 + (mem v224).1)).2).1 >>> 32))).2).2 &&& 0xFFFFFFFF#64)
+      (expE := (mem (mem ((mem (bundlePtr + 2#64)).1 + (mem v224).1)).2).2 &&& 0xFFFFFFFF#64)
+      (expD := (mem v224).2)
+      (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4])
+      (by simpa [readHash4])
+    rw [bv64_toNat_of_eq_ofNat hcR hcR32] at hOb1
+    have vn1 := (viewAt_of_tag (idx := (mem v224).1) ‹_ < nA›).2.2.2.2.2.2.2.1 ‹_ = 7#64›
+    have vn2 := (viewAt_of_tag (idx := (mem (mem ((mem (bundlePtr + 2#64)).1 + (mem v224).1)).2).1 >>> 32) ‹_ < nA›).2.2.2.2.2.2.2.2.1 ‹_ = 8#64›
+    have vn3 := (viewAt_of_tag (idx := (mem (mem ((mem (bundlePtr + 2#64)).1 + ((mem (mem ((mem (bundlePtr + 2#64)).1 + (mem v224).1)).2).1 >>> 32))).2).2 >>> 32) ‹_ < nA›).2.2.2.1 ‹_ = 3#64›
+    rw [bv64_toNat_of_eq_ofNat hcL hcL32] at vn1
+    unfold ruleOk decodeHolStep; dsimp only; rw [hRNk]
     change (match eqParts ar conclBv.toNat with | some (L, res, cod) => _ | none => false) = true
-    rw [hEPC]
-    have hCLNat : ((mem _).1).toNat = cL := by
-      rw [congrArg Prod.fst hRC, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
-    rw [hCLNat] at vn1
-    rw [vn1, vn2, vn3]
-    simp_all only [readHash4, Prod.mk.injEq, BitVec.toNat_ofNat,
-      Nat.mod_eq_of_lt (Nat.lt_trans hcL32 (by decide : 2 ^ 32 < 2 ^ 64)),
-      Nat.mod_eq_of_lt (Nat.lt_trans hcR32 (by decide : 2 ^ 32 < 2 ^ 64)),
-      Nat.mod_eq_of_lt (Nat.lt_trans hcAl32 (by decide : 2 ^ 32 < 2 ^ 64)),
-      NAME_ARROW, beq_self_eq_true, Bool.and_self]
+    rw [hDar, hEPC]; dsimp only
+    rw [vn1]; dsimp only
+    rw [vn2]; dsimp only
+    rw [vn3]
+    sop_toNat_eqs
+    simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, View.tyop2.injEq, NAME_ARROW]
+    repeat' apply And.intro
+    all_goals first | assumption | omega
   | 5 =>
     have hR : ruleBv = 5#64 := BitVec.eq_of_toNat_eq hRN
-    sop_fire; sop_prune_lets
-    refine ⟨?_, fun h10 => by rw [hR] at h10; exact absurd h10 (by decide)⟩
+    have hRNk : (rule_aux &&& 0xFFFFFFFF#64).toNat = 5 := hRN
+    have hRk : (mem itemPtr).2 &&& 0xFFFFFFFF#64 = 5#64 := hR
+    sop_fire
+    simp (config := { decide := true }) only [hRk, ↓reduceIte] at *
+    refine ⟨?_, fun h10 => h10.elim⟩
     simp only [hR, decide_false, Bool.not_false] at *
     have hOb1 := obN_of_memoPinned (tbExt := tbExt) hMemoPin ‹o1Bv.toNat < nM›
       (expK := 7#64) (expC := 0#64) (expS := hypsBv) (expE := conclBv)
       (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4])
-    dsimp only [normalizeMemoEnv, reduceCtorEq, or_self, ↓reduceIte] at hOb1
-    unfold ruleOk decodeHolStep; dsimp only; rw [hRN]
+    unfold ruleOk decodeHolStep; dsimp only; rw [hRNk]
     exact hOb1
   | 6 =>
     have hR : ruleBv = 6#64 := BitVec.eq_of_toNat_eq hRN
-    sop_fire; sop_prune_lets
-    refine ⟨?_, fun h10 => by rw [hR] at h10; exact absurd h10 (by decide)⟩
+    have hRNk : (rule_aux &&& 0xFFFFFFFF#64).toNat = 6 := hRN
+    have hRk : (mem itemPtr).2 &&& 0xFFFFFFFF#64 = 6#64 := hR
+    sop_fire
+    simp (config := { decide := true }) only [hRk, ↓reduceIte] at *
+    refine ⟨?_, fun h10 => h10.elim⟩
     have hp0Lt : p0Bv.toNat < myIdx := ‹_›
     have hp1Lt : p1Bv.toNat < myIdx := ‹_›
     obtain ⟨s0H, s0C⟩ := stepAt_of_stepPinned (tbExt := tbExt) hStepPin (Nat.lt_trans hp0Lt hkLt)
     obtain ⟨s1H, s1C⟩ := stepAt_of_stepPinned (tbExt := tbExt) hStepPin (Nat.lt_trans hp1Lt hkLt)
-    simp only [hR, muxVal64, maskOf_getLsbD_zero, decide_true, decide_false,
-      Bool.true_or, Bool.or_true, Bool.false_or, Bool.or_false, ↓reduceIte, reduceCtorEq] at *
-    have hEq0 := ‹ContractCallOk (zkHolContracts H QRun QRun) mem ⟨8#64, (mem (mem ((mem (bundlePtr + 3#64)).1 + p0Bv)).2).2, bundlePtr, _, _, _, 0#64, []⟩› rfl
+    simp (config := { decide := true }) only [hR, muxVal64, maskOf_getLsbD_zero, decide_true,
+      decide_false, Bool.true_or, Bool.or_true, Bool.false_or, Bool.or_false, ↓reduceIte,
+      reduceCtorEq] at *
+    have hEq0 := ‹ContractCallOk (zkHolContracts H QRun) mem ⟨8#64, (mem (mem ((mem (bundlePtr + 3#64)).1 + p0Bv)).2).2, bundlePtr, _, _, _, 0#64, []⟩› rfl
     dsimp only [zkHolContracts] at hEq0
     obtain ⟨e0L, e0R, e0Al, he0L32, he0R32, he0Al32, hEP0, hR0⟩ := hEq0
     have hOb1 := obN_of_memoPinned (tbExt := tbExt) hMemoPin ‹o1Bv.toNat < nM›
@@ -324,31 +362,35 @@ theorem zhStepSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
       (expK := 8#64) (expC := 0#64)
       (expS := (mem (mem ((mem (bundlePtr + 3#64)).1 + p1Bv)).2).1) (expE := hypsBv)
       (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4])
-    dsimp only [normalizeMemoEnv, reduceCtorEq, or_self, ↓reduceIte] at hOb1 hOb2
     dsimp only [readHash4] at hR0 s0C s1C s0H s1H
-    have vn1 := (viewAt_of_tag ‹_ < nA›).2.1 ‹_ = 1#64›
-    have hE0AlNat : ((mem (_ ^^^ 1#64)).1).toNat = e0Al := by
-      rw [congrArg (·.2.2.1) hR0, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
-    rw [hE0AlNat] at vn1
-    unfold ruleOk decodeHolStep; dsimp only; rw [hRN]
+    simp only [Prod.mk.injEq] at hR0
+    obtain ⟨he0L, he0R, he0Al, -⟩ := hR0
+    have vn1 := (viewAt_of_tag (idx := (mem (v232 ^^^ 1#64)).1) ‹_ < nA›).2.1 ‹_ = 1#64›
+    rw [bv64_toNat_of_eq_ofNat he0Al he0Al32] at vn1
+    unfold ruleOk decodeHolStep; dsimp only; rw [hRNk]
     change (decide (p0Bv.toNat < myIdx) && decide (p1Bv.toNat < myIdx) && _) = true
-    rw [s0C, s1C, s0H, s1H, hEP0, vn1]
-    simp_all only [readHash4, Prod.mk.injEq, BitVec.toNat_ofNat,
-      Nat.mod_eq_of_lt (Nat.lt_trans he0L32 (by decide : 2 ^ 32 < 2 ^ 64)),
-      Nat.mod_eq_of_lt (Nat.lt_trans he0R32 (by decide : 2 ^ 32 < 2 ^ 64)),
-      Nat.mod_eq_of_lt (Nat.lt_trans he0Al32 (by decide : 2 ^ 32 < 2 ^ 64)),
-      NAME_BOOL, beq_self_eq_true, Bool.and_self, decide_true]
+    rw [s0C, s1C, s0H, s1H, hDar, hEP0]
+    dsimp only
+    rw [vn1]
+    sop_toNat_eqs
+    simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, View.tyop0.injEq, NAME_BOOL]
+    repeat' apply And.intro
+    all_goals first | assumption | omega
   | 7 =>
     have hR : ruleBv = 7#64 := BitVec.eq_of_toNat_eq hRN
-    sop_fire; sop_prune_lets
-    refine ⟨?_, fun h10 => by rw [hR] at h10; exact absurd h10 (by decide)⟩
+    have hRNk : (rule_aux &&& 0xFFFFFFFF#64).toNat = 7 := hRN
+    have hRk : (mem itemPtr).2 &&& 0xFFFFFFFF#64 = 7#64 := hR
+    sop_fire
+    simp (config := { decide := true }) only [hRk, ↓reduceIte] at *
+    refine ⟨?_, fun h10 => h10.elim⟩
     have hp0Lt : p0Bv.toNat < myIdx := ‹_›
     have hp1Lt : p1Bv.toNat < myIdx := ‹_›
     obtain ⟨s0H, s0C⟩ := stepAt_of_stepPinned (tbExt := tbExt) hStepPin (Nat.lt_trans hp0Lt hkLt)
     obtain ⟨s1H, s1C⟩ := stepAt_of_stepPinned (tbExt := tbExt) hStepPin (Nat.lt_trans hp1Lt hkLt)
-    simp only [hR, muxVal64, maskOf_getLsbD_zero, decide_true, decide_false,
-      Bool.true_or, Bool.or_true, Bool.false_or, Bool.or_false, ↓reduceIte, reduceCtorEq] at *
-    have hEqC := ‹ContractCallOk (zkHolContracts H QRun QRun) mem ⟨8#64, conclBv, bundlePtr, _, _, _, 0#64, []⟩› rfl
+    simp (config := { decide := true }) only [hR, muxVal64, maskOf_getLsbD_zero, decide_true,
+      decide_false, Bool.true_or, Bool.or_true, Bool.false_or, Bool.or_false, ↓reduceIte,
+      reduceCtorEq] at *
+    have hEqC := ‹ContractCallOk (zkHolContracts H QRun) mem ⟨8#64, conclBv, bundlePtr, _, _, _, 0#64, []⟩› rfl
     dsimp only [zkHolContracts] at hEqC
     obtain ⟨cL, cR, cAl, hcL32, hcR32, hcAl32, hEPC, hRC⟩ := hEqC
     have hOb1 := obN_of_memoPinned (tbExt := tbExt) hMemoPin ‹o1Bv.toNat < nM›
@@ -361,126 +403,136 @@ theorem zhStepSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
       (expC := (mem (mem ((mem (bundlePtr + 3#64)).1 + p0Bv)).2).2 + 1#64)
       (expS := (mem (mem ((mem (bundlePtr + 3#64)).1 + p1Bv)).2).1) (expE := hypsBv)
       (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4])
-    dsimp only [normalizeMemoEnv, reduceCtorEq, or_self, ↓reduceIte] at hOb1 hOb2
     dsimp only [readHash4] at hRC s0C s1C s0H s1H
-    have vn1 := (viewAt_of_tag ‹_ < nA›).2.1 ‹_ = 1#64›
-    have hCAlNat : ((mem (_ ^^^ 1#64)).1).toNat = cAl := by
-      rw [congrArg (·.2.2.1) hRC, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
-    rw [hCAlNat] at vn1
-    have hS0EqCL : (mem (mem ((mem (bundlePtr + 3#64)).1 + p0Bv)).2).2 = BitVec.ofNat 64 cL :=
-      ‹_ = _›.symm.trans (congrArg Prod.fst hRC)
-    have hS1EqCR : (mem (mem ((mem (bundlePtr + 3#64)).1 + p1Bv)).2).2 = BitVec.ofNat 64 cR :=
-      ‹_ = _›.symm.trans (congrArg (·.2.1) hRC)
+    simp only [Prod.mk.injEq] at hRC
+    obtain ⟨hcL, hcR, hcAl, -⟩ := hRC
+    have vn1 := (viewAt_of_tag (idx := (mem (v224 ^^^ 1#64)).1) ‹_ < nA›).2.1 ‹_ = 1#64›
+    rw [bv64_toNat_of_eq_ofNat hcAl hcAl32] at vn1
+    have hS0Lt : (mem (mem ((mem (bundlePtr + 3#64)).1 + p0Bv)).2).2.toNat < 2 ^ 32 := by
+      sop_toNat_eqs; omega
+    have hS1Lt : (mem (mem ((mem (bundlePtr + 3#64)).1 + p1Bv)).2).2.toNat < 2 ^ 32 := by
+      sop_toNat_eqs; omega
     have hAddS0 : ((mem (mem ((mem (bundlePtr + 3#64)).1 + p0Bv)).2).2 + 1#64).toNat =
         (mem (mem ((mem (bundlePtr + 3#64)).1 + p0Bv)).2).2.toNat + 1 := by
-      rw [hS0EqCL, BitVec.toNat_add, BitVec.toNat_ofNat, show (1#64 : BitVec 64).toNat = 1 by decide]
-      omega
+      rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega
     have hAddS1 : ((mem (mem ((mem (bundlePtr + 3#64)).1 + p1Bv)).2).2 + 1#64).toNat =
         (mem (mem ((mem (bundlePtr + 3#64)).1 + p1Bv)).2).2.toNat + 1 := by
-      rw [hS1EqCR, BitVec.toNat_add, BitVec.toNat_ofNat, show (1#64 : BitVec 64).toNat = 1 by decide]
-      omega
+      rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega
     rw [hAddS1] at hOb1; rw [hAddS0] at hOb2
-    unfold ruleOk decodeHolStep; dsimp only; rw [hRN]
+    unfold ruleOk decodeHolStep; dsimp only; rw [hRNk]
     change (decide (p0Bv.toNat < myIdx) && decide (p1Bv.toNat < myIdx) && _) = true
-    rw [s0C, s1C, s0H, s1H, hEPC, vn1]
-    simp_all only [readHash4, Prod.mk.injEq, BitVec.toNat_ofNat,
-      Nat.mod_eq_of_lt (Nat.lt_trans hcL32 (by decide : 2 ^ 32 < 2 ^ 64)),
-      Nat.mod_eq_of_lt (Nat.lt_trans hcR32 (by decide : 2 ^ 32 < 2 ^ 64)),
-      Nat.mod_eq_of_lt (Nat.lt_trans hcAl32 (by decide : 2 ^ 32 < 2 ^ 64)),
-      NAME_BOOL, beq_self_eq_true, Bool.and_self, decide_true]
+    rw [s0C, s1C, s0H, s1H, hDar, hEPC]
+    dsimp only
+    rw [vn1]
+    sop_toNat_eqs
+    simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, View.tyop0.injEq, NAME_BOOL]
+    repeat' apply And.intro
+    all_goals first | assumption | omega
   | 8 =>
     have hR : ruleBv = 8#64 := BitVec.eq_of_toNat_eq hRN
-    sop_fire; sop_prune_lets
-    refine ⟨?_, fun h10 => by rw [hR] at h10; exact absurd h10 (by decide)⟩
+    have hRNk : (rule_aux &&& 0xFFFFFFFF#64).toNat = 8 := hRN
+    have hRk : (mem itemPtr).2 &&& 0xFFFFFFFF#64 = 8#64 := hR
+    sop_fire
+    simp (config := { decide := true }) only [hRk, ↓reduceIte] at *
+    refine ⟨?_, fun h10 => h10.elim⟩
     have hp0Lt : p0Bv.toNat < myIdx := ‹_›
     obtain ⟨s0H, s0C⟩ := stepAt_of_stepPinned (tbExt := tbExt) hStepPin (Nat.lt_trans hp0Lt hkLt)
-    simp only [hR, decide_true, decide_false, Bool.true_or, Bool.or_true,
-      Bool.false_or, Bool.or_false, Bool.not_false, ↓reduceIte, reduceCtorEq] at *
+    simp (config := { decide := true }) only [hR, decide_true, decide_false, Bool.true_or,
+      Bool.or_true, Bool.false_or, Bool.or_false, Bool.not_false, ↓reduceIte, reduceCtorEq] at *
     have hOb1 := obD_of_memoPinned (tbExt := tbExt) hMemoPin ‹o1Bv.toNat < nM›
       (expK := 6#64) (expC := 0#64)
       (expS := (mem (mem ((mem (bundlePtr + 3#64)).1 + p0Bv)).2).2) (expE := auxBv) (expD := conclBv)
-      (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4])
+      (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4])
+      (by simpa [readHash4])
     have hOb2 := obD_of_memoPinned (tbExt := tbExt) hMemoPin ‹o2Bv.toNat < nM›
       (expK := 10#64) (expC := 0#64)
       (expS := (mem (mem ((mem (bundlePtr + 3#64)).1 + p0Bv)).2).1) (expE := auxBv) (expD := hypsBv)
-      (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4])
-    dsimp only [normalizeMemoEnv, reduceCtorEq, true_or, or_true, ↓reduceIte] at hOb1 hOb2
+      (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4])
+      (by simpa [readHash4])
+    simp (config := { decide := true }) only [normalizeMemoEnv, BitVec.toNat_ofNat, ↓reduceIte] at hOb1 hOb2
     dsimp only [readHash4] at s0H s0C
-    unfold ruleOk decodeHolStep; dsimp only; rw [hRN]
-    dsimp only [reduceCtorEq, true_or, ↓reduceIte]
-    change (decide (p0Bv.toNat < myIdx) && _) = true
+    unfold ruleOk decodeHolStep; dsimp only; rw [hRNk]
+    change (decide (p0Bv.toNat < myIdx) && _ && _) = true
+    try simp (config := { decide := true }) only [↓reduceIte, or_true, true_or]
     rw [s0C, s0H]
-    simp [hp0Lt, hOb1, hOb2]
+    simp only [Bool.and_eq_true, decide_eq_true_eq]
+    exact ⟨⟨hp0Lt, hOb1⟩, hOb2⟩
   | 9 =>
     have hR : ruleBv = 9#64 := BitVec.eq_of_toNat_eq hRN
-    sop_fire; sop_prune_lets
-    refine ⟨?_, fun h10 => by rw [hR] at h10; exact absurd h10 (by decide)⟩
+    have hRNk : (rule_aux &&& 0xFFFFFFFF#64).toNat = 9 := hRN
+    have hRk : (mem itemPtr).2 &&& 0xFFFFFFFF#64 = 9#64 := hR
+    sop_fire
+    simp (config := { decide := true }) only [hRk, ↓reduceIte] at *
+    refine ⟨?_, fun h10 => h10.elim⟩
     have hp0Lt : p0Bv.toNat < myIdx := ‹_›
     obtain ⟨s0H, s0C⟩ := stepAt_of_stepPinned (tbExt := tbExt) hStepPin (Nat.lt_trans hp0Lt hkLt)
-    simp only [hR, decide_true, decide_false, Bool.true_or, Bool.or_true,
-      Bool.false_or, Bool.or_false, Bool.not_false, ↓reduceIte, reduceCtorEq] at *
+    simp (config := { decide := true }) only [hR, decide_true, decide_false, Bool.true_or,
+      Bool.or_true, Bool.false_or, Bool.or_false, Bool.not_false, ↓reduceIte, reduceCtorEq] at *
     have hOb1 := obD_of_memoPinned (tbExt := tbExt) hMemoPin ‹o1Bv.toNat < nM›
       (expK := 5#64) (expC := 0#64)
       (expS := (mem (mem ((mem (bundlePtr + 3#64)).1 + p0Bv)).2).2) (expE := auxBv) (expD := conclBv)
-      (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4])
+      (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4])
+      (by simpa [readHash4])
     have hOb2 := obD_of_memoPinned (tbExt := tbExt) hMemoPin ‹o2Bv.toNat < nM›
       (expK := 10#64) (expC := 1#64)
       (expS := (mem (mem ((mem (bundlePtr + 3#64)).1 + p0Bv)).2).1) (expE := auxBv) (expD := hypsBv)
-      (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4])
-    dsimp only [normalizeMemoEnv, reduceCtorEq, true_or, or_true, ↓reduceIte] at hOb1 hOb2
+      (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4])
+      (by simpa [readHash4])
+    simp (config := { decide := true }) only [normalizeMemoEnv, BitVec.toNat_ofNat, ↓reduceIte] at hOb1 hOb2
     dsimp only [readHash4] at s0H s0C
-    unfold ruleOk decodeHolStep; dsimp only; rw [hRN]
-    dsimp only [reduceCtorEq, or_true, ↓reduceIte]
-    change (decide (p0Bv.toNat < myIdx) && _) = true
+    unfold ruleOk decodeHolStep; dsimp only; rw [hRNk]
+    change (decide (p0Bv.toNat < myIdx) && _ && _) = true
+    try simp (config := { decide := true }) only [↓reduceIte, or_true, true_or]
     rw [s0C, s0H]
-    simp [hp0Lt, hOb1, hOb2]
+    simp only [Bool.and_eq_true, decide_eq_true_eq]
+    exact ⟨⟨hp0Lt, hOb1⟩, hOb2⟩
   | 10 =>
     have hR : ruleBv = 10#64 := BitVec.eq_of_toNat_eq hRN
-    sop_fire; sop_elim_hashes; sop_prune_lets
-    simp only [hR, muxVal64, maskOf_getLsbD_zero, decide_true, decide_false,
-      Bool.true_or, Bool.or_true, Bool.false_or, Bool.or_false, Bool.not_false,
+    have hRNk : (rule_aux &&& 0xFFFFFFFF#64).toNat = 10 := hRN
+    have hRk : (mem itemPtr).2 &&& 0xFFFFFFFF#64 = 10#64 := hR
+    sop_fire; sop_elim_hashes
+    simp (config := { decide := true }) only [hRk, ↓reduceIte] at *
+    simp (config := { decide := true }) only [hR, muxVal64, maskOf_getLsbD_zero, decide_true,
+      decide_false, Bool.true_or, Bool.or_true, Bool.false_or, Bool.or_false, Bool.not_false,
       ↓reduceIte, reduceCtorEq] at *
     let o1Rec := (mem ((mem (bundlePtr + 2#64)).2 + o1Bv)).2
-    let o1S   := (mem (o1Rec ^^^ 1#64)).1 &&& 0xFFFFFFFF#64
+    let o1S   := (mem o1Rec).2 &&& 0xFFFFFFFF#64
     have hO1SLtNA : o1S.toNat < nA := ‹_ < nA›
     have hOb1 := obN_of_memoPinned (tbExt := tbExt) hMemoPin ‹o1Bv.toNat < nM›
       (expK := 8#64) (expC := 0#64) (expS := o1S) (expE := hypsBv)
-      (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4])
-    dsimp only [normalizeMemoEnv, reduceCtorEq, or_self, ↓reduceIte] at hOb1
-    -- 1. Prove `ruleOk = true` via `filtRange_getElem?_at`:
+      (by simpa [readHash4]) (by simpa [readHash4]) rfl (by simpa [readHash4])
+    have hAh : (holAxiomPairAt mem bundlePtr myIdx).1 = o1S.toNat := by
+      unfold holAxiomPairAt; dsimp only; rw [hItemEq']; rfl
+    have hAc : (holAxiomPairAt mem bundlePtr myIdx).2 = conclBv.toNat := by
+      unfold holAxiomPairAt; dsimp only; rw [hItemEq']; rfl
     have hIsAxK : isHolAxiomStepAt mem bundlePtr myIdx = true := by
-      unfold isHolAxiomStepAt
-      dsimp only
-      rw [← hItemEq]
-      dsimp only [readHash4]
-      exact beq_iff_eq.mpr hR
+      unfold isHolAxiomStepAt; dsimp only; rw [hItemEq']
+      exact beq_iff_eq.mpr (BitVec.eq_of_toNat_eq hRNk)
     have hAxsGet : D.axs[(holAxiomStepIndices mem bundlePtr myIdx).length]? =
         some (o1S.toNat, conclBv.toNat) := by
       unfold D extractHolDag holAxiomStepIndices
       dsimp only
-      rw [List.getElem?_map, filtRange_getElem?_at (isHolAxiomStepAt mem bundlePtr) hkLt hIsAxK]
-      dsimp only [Option.map_some, Option.some.injEq]
-      unfold holAxiomPairAt
-      dsimp only
-      rw [← hItemEq]
-      rfl
+      rw [List.getElem?_map, filtRange_getElem?_at (isHolAxiomStepAt mem bundlePtr) hkLt' hIsAxK]
+      show some (holAxiomPairAt mem bundlePtr myIdx) = _
+      rw [← hAh, ← hAc]
     refine ⟨?_, ?_⟩
-    · unfold ruleOk decodeHolStep; dsimp only; rw [hRN]
-      dsimp only [↓reduceIte]
+    · unfold ruleOk decodeHolStep; dsimp only; rw [hRNk]
       change (match D.axs[(holAxiomStepIndices mem bundlePtr myIdx).length]? with
         | some (ah, ac) => ac == conclBv.toNat && obN D o1Bv.toNat 8 ah hypsBv.toNat 0
         | none => false) = true
       rw [hAxsGet]
-      simp [hOb1]
-    · -- 2. Prove `R_AXIOM` Merkle opening against `readHash4 mem bundlePtr`:
-      intro _
-      have hArLen : D.w.ar.length = nA := by
-        simpa [D, extractHolDag, extractHolWitness] using extractHolArena_length mem bundlePtr
-      have hAhAr : (holAxiomPairAt mem bundlePtr myIdx).1 < D.w.ar.length := by
-        unfold holAxiomPairAt; dsimp only; rw [← hItemEq, hArLen]; exact hO1SLtNA
-      have hAcAr : (holAxiomPairAt mem bundlePtr myIdx).2 < D.w.ar.length := by
-        unfold holAxiomPairAt; dsimp only; rw [← hItemEq, hArLen]; exact hConclLtNA
-      have hOpen := ‹ContractCallOk (zkHolContracts H QRun QRun) mem ⟨2#64, _, _, _, _, _, 0#64, []⟩› rfl
+      dsimp only
+      simp only [beq_self_eq_true, Bool.true_and]
+      exact hOb1
+    · intro _
+      have hLen : (extractHolDag mem bundlePtr tbExt).w.ar.length = nA := extractHolArena_length mem bundlePtr
+      have hSemAh : extractHolSemAt mem bundlePtr o1S.toNat =
+          readHash4 mem ((mem ((mem (bundlePtr + 2#64)).1 + o1S)).2 + 2#64) := by
+        unfold extractHolSemAt; dsimp only; rw [bv64_ofNat_toNat]
+      have hSemAc : extractHolSemAt mem bundlePtr conclBv.toNat =
+          readHash4 mem ((mem ((mem (bundlePtr + 2#64)).1 + conclBv)).2 + 2#64) := by
+        unfold extractHolSemAt; dsimp only; rw [bv64_ofNat_toNat]
+      have hOpen := ‹ContractCallOk (zkHolContracts H QRun) mem ⟨2#64, _, _, _, _, _, 0#64, []⟩› rfl
       dsimp only [zkHolContracts] at hOpen
       obtain ⟨path, hPLen, hPIdx, hPBlocks, hPClimb⟩ := hOpen
       let thDBv := (mem (bundlePtr + 13#64)).1 &&& 0xFF#64
@@ -491,16 +543,20 @@ theorem zhStepSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
         rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]; have := rule_aux.isLt; omega
       obtain ⟨uD, uI⟩ := pack_depth_idx_16 hThDLt16 hAuxLt48
       obtain ⟨hReq0, hReq1⟩ := ‹mem _ = (thDBv ||| (auxBv <<< 16), _) ∧ mem (_ ^^^ 1#64) = (bundlePtr, 0#64)›
-      rw [hReq0, hReq1, uD, uI] at hPLen hPIdx hPClimb
-      dsimp only at hPClimb
+      obtain ⟨hLeaf0, hLeaf1⟩ := ‹mem v886 = _ ∧ mem (v886 ^^^ 1#64) = _›
+      obtain ⟨hqPair, e0, e1, e2, e3⟩ := ‹QRun _ ∧ v877 = _ ∧ _›
+      subst e0 e1 e2 e3
+      obtain ⟨hqLeaf, f0, f1, f2, f3⟩ := ‹QRun (domHolLeaf, _, _, _, _, _, _, _) ∧ v882 = _ ∧ _›
+      subst f0 f1 f2 f3
+      rw [readHash4_of_alloc hLeaf0 hLeaf1, hReq0] at hPBlocks hPClimb
+      rw [hReq0] at hPLen hPIdx
+      rw [hReq1] at hPClimb
+      dsimp only at hPLen hPIdx hPBlocks hPClimb
+      rw [uD] at hPLen
+      rw [uI] at hPIdx hPBlocks hPClimb
       rw [hPLen] at hPIdx
-      refine ⟨hAhAr, hAcAr, hPIdx, path, hPLen, ?_⟩
-      unfold holAxiomPairAt; dsimp only; rw [← hItemEq]; dsimp only [readHash4]
-      unfold semAt extractHolSemAt; dsimp only
-      rw [bv64_ofNat_toNat o1S, bv64_ofNat_toNat conclBv, bv64_ofNat_toNat auxBv]
-      obtain ⟨hLeaf0, hLeaf1⟩ := ‹mem _ = _ ∧ mem (_ ^^^ 1#64) = _›
-      rw [readHash4_of_alloc hLeaf0 hLeaf1] at hPClimb hPBlocks
-      simp_all only [readHash4, hashPair, hashPairBlock, and_self]
+      rw [hkEq, hAh, hAc, hSemAh, hSemAc, bv64_ofNat_toNat, hLen]
+      exact ⟨hO1SLtNA, hConclLtNA, hPIdx, path, hPLen, hqPair, hqLeaf, hPBlocks, hPClimb⟩
   | _ + 11 => omega
 
 
