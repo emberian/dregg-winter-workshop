@@ -29,6 +29,11 @@ commits the table, from the two ranks the prover checks before it returns an ope
   uniform rows' weights, `uniTable` the rows `V e_v` (`UniformPlan::family`'s `V w^i`).
   `stage_rowsReach`: H2 from `Reaches (pencil c0) (pencil c1) N0` and `N0 + q ≤ 2^rb`, with
   `hfac` and `hstage` of `OpeningMask.rowsReach_of_reaches` proved.
+* Coefficients from values. `coeffs_zero_of_roots`: a polynomial of `n` coefficients vanishing
+  at `n` distinct points has zero coefficients; `basis_coeffs_zero_of_roots` the same in a
+  triangular basis; `gf64_novel_coeffs_unique`: over `GF(2^64)` the coefficients in the novel
+  basis (up to `2^64` of them) are a function of the polynomial's values. So `stage`, observed as
+  the function `w ↦ S(w)`, determines the coefficients `first_stage` sends.
 * Assembled. `coset_maskedKer`: `MaskedKer` on a coset from H1 (`CosetPads.coset_pads_reach`),
   `Reaches` at `N0` and `KernelReachesEarlyKer`. `code_maskedKer`: the same for the code's opened
   fibers `codeFib`. `gf64_shipped_maskedKer`: over `GF(2^64)` on the coset `X^D + span(X^i)` with
@@ -49,8 +54,6 @@ commits the table, from the two ranks the prover checks before it returns an ope
   and `RowRank.reaches_of_rank` gives `Reaches (pencil c0) (pencil c1) 1` from it.
 * The weights `c_u0, c_u1` are parameters: that they are the stage's weights of the unit rows
   (`first_stage` on a unit row, `FiberPads.affine_fold_weights`) is not restated.
-* `stage` is observed as the function `w ↦ S(w)`; the code sends its coefficients, which that
-  function determines when `2^rb < |F|` (uniqueness of the coefficients is not proved here).
 * The converse of `codeFib_zero` (the fiber map over the rows is injective) is not needed for
   `MaskedKer` and is not proved.
 -/
@@ -556,6 +559,86 @@ theorem lin_identity (w : F) (n N : Nat) (c0 c1 : Nat → F) (a : Nat → Nat �
   apply lin_identity_core w N (fun d => psum n (fun v => c0 v * a d v)) (fun d => psum n (fun v => c1 v * a d v))
   rw [psum_congr n _ (fun _ => 0) (fun v _ => by rw [ha v]; grind), psum_zero']
 
+/-- **Coefficients from values.** A polynomial `Σ_(i < n) a_i X^i` that vanishes at `n` distinct
+points has every coefficient zero. -/
+theorem coeffs_zero_of_roots : ∀ (n : Nat) (a x : Nat → F),
+    (∀ i j, i < n → j < n → i ≠ j → x i ≠ x j) →
+    (∀ j, j < n → psum n (fun i => a i * x j ^ i) = 0) → ∀ i, i < n → a i = 0
+  | 0, _, _, _, _, i, hi => absurd hi (Nat.not_lt_zero _)
+  | n + 1, a, x, hdist, hroot, i, hi => by
+    obtain ⟨g, ⟨m, hm⟩, hgw⟩ := Dsig.Crypto.PadsInterpolation.monicDeg_pprod_linear x n
+    have hP : ∀ X, psum n (fun t => (a t - a n * m t) * X ^ t)
+        = psum (n + 1) (fun t => a t * X ^ t) - a n * pprod n (fun k => X - x k) := by
+      intro X
+      have hg := hgw X
+      simp only at hg
+      rw [hg, hm X]
+      simp only [psum]
+      rw [psum_congr n _ (fun t => a t * X ^ t - a n * (m t * X ^ t)) (fun t _ => by grind), psum_sub,
+        psum_mul_left]
+      grind
+    have hlow : ∀ t, t < n → a t - a n * m t = 0 := by
+      apply coeffs_zero_of_roots n (fun t => a t - a n * m t) x
+        (fun i j hi hj hij => hdist i j (by omega) (by omega) hij)
+      intro j hj
+      rw [hP (x j), hroot j (by omega), pprod_eq_zero _ j (by grind) n hj]
+      grind
+    have han : a n = 0 := by
+      have h0 := hP (x n)
+      rw [hroot n (by omega), psum_congr n _ (fun _ => 0) (fun t ht => by rw [hlow t ht]; grind),
+        psum_zero'] at h0
+      have hV : pprod n (fun k => x n - x k) ≠ 0 :=
+        pprod_ne_zero _ n fun k hk h0 => hdist n k (by omega) (by omega) (by omega) (by grind)
+      exact eq_zero_of_mul_eq_zero (show pprod n (fun k => x n - x k) * a n = 0 by grind) hV
+    by_cases hin : i = n
+    · rw [hin]; exact han
+    · have := hlow i (by omega); rw [han] at this; grind
+
+/-- **Coefficients in a triangular basis from values.** If `Σ_(j < n) d_j h_j`, `h_j = basis C j`
+of degree `j` with `C j j ≠ 0`, vanishes at `n` distinct points, every `d_j` is zero. -/
+theorem basis_coeffs_zero_of_roots (C : Nat → Nat → F) (hlead : ∀ j, C j j ≠ 0) :
+    ∀ (n : Nat) (d x : Nat → F), (∀ i j, i < n → j < n → i ≠ j → x i ≠ x j) →
+      (∀ k, k < n → psum n (fun j => d j * basis C j (x k)) = 0) → ∀ j, j < n → d j = 0
+  | 0, _, _, _, _, j, hj => absurd hj (Nat.not_lt_zero _)
+  | n + 1, d, x, hdist, hroot, j, hj => by
+    let e : Nat → F := fun t => psum (n + 1) (fun i => if t < i + 1 then d i * C i t else 0)
+    have hexp : ∀ X, psum (n + 1) (fun i => d i * basis C i X) = psum (n + 1) (fun t => e t * X ^ t) := by
+      intro X
+      have hrow : ∀ i, i < n + 1 → d i * basis C i X
+          = psum (n + 1) (fun t => (if t < i + 1 then d i * C i t else 0) * X ^ t) := by
+        intro i hi
+        unfold basis
+        rw [← psum_mul_left, ← Dsig.Crypto.ZkSumcheckChar2.psum_below _ (i + 1) (n - i),
+          show i + 1 + (n - i) = n + 1 by omega]
+        exact psum_congr _ _ _ fun t _ => by by_cases ht : t < i + 1 <;> simp only [ht, ↓reduceIte] <;> grind
+      rw [psum_congr _ _ _ hrow, psum_comm]
+      exact psum_congr _ _ _ fun t _ => by
+        simp only [e]
+        rw [← psum_congr (n + 1) (fun i => (if t < i + 1 then d i * C i t else 0) * X ^ t) _ (fun _ _ => rfl)]
+        induction n + 1 with
+        | zero => simp only [psum]; grind
+        | succ k ih => simp only [psum]; rw [ih]; grind
+    have hen : e n = d n * C n n := by
+      simp only [e, psum]
+      rw [psum_congr n _ (fun _ => 0) (fun i hi => by simp only [show ¬ n < i + 1 by omega, ↓reduceIte]),
+        psum_zero']
+      simp only [show n < n + 1 by omega, ↓reduceIte]
+      grind
+    have he := coeffs_zero_of_roots (n + 1) e x hdist (fun k hk => by rw [← hexp]; exact hroot k hk) n
+      (by omega)
+    have hdn : d n = 0 := by
+      rw [hen] at he
+      exact eq_zero_of_mul_eq_zero (show C n n * d n = 0 by grind) (hlead n)
+    by_cases hjn : j = n
+    · rw [hjn]; exact hdn
+    · apply basis_coeffs_zero_of_roots C hlead n d x
+        (fun i j hi hj hij => hdist i j (by omega) (by omega) hij) _ j (by omega)
+      intro k hk
+      have := hroot k (by omega)
+      simp only [psum] at this
+      rw [hdn] at this
+      grind
+
 end Polys
 
 /-! ## H2 on the rows as polynomials in `w` -/
@@ -921,6 +1004,49 @@ theorem gf64_shipped_points (D f0 idx : Nat) (hD : D < 64) (hf : f0 ≤ D) (hidx
     rw [hcb]; exact mul_ne_zero' hc (basis_norm_ne_zero hind (show f0 + 0 ≤ D by omega))
   exact (codePoint_eq _ hb0 hidx).symm
 
+/-- `GF2_64::new` is injective below `2^64`. -/
+theorem gf64_ofNat_ne {i j : Nat} (hi : i < 2 ^ 64) (hj : j < 2 ^ 64) (hij : i ≠ j) :
+    GF2_64.ofNat i ≠ GF2_64.ofNat j := by
+  intro h
+  have := congrArg GF2_64.val h
+  simp only [GF2_64.ofNat, Nat.mod_eq_of_lt hi, Nat.mod_eq_of_lt hj] at this
+  exact hij this
+
+/-- **Over `GF(2^64)` a polynomial's coefficients are a function of its values.** In a triangular
+basis (`basis C`, `C j j ≠ 0`) with at most `2^64` coefficients, two coefficient vectors with
+the same polynomial function are equal. -/
+theorem gf64_basis_coeffs_unique (C : Nat → Nat → GF2_64) (hlead : ∀ j, C j j ≠ 0) (n : Nat)
+    (hn : n ≤ 2 ^ 64) (d d' : Nat → GF2_64)
+    (h : ∀ X, psum n (fun j => d j * basis C j X) = psum n (fun j => d' j * basis C j X)) :
+    ∀ j, j < n → d j = d' j := by
+  intro j hj
+  have hz := basis_coeffs_zero_of_roots C hlead n (fun j => d j - d' j) GF2_64.ofNat
+    (fun i k hi hk hik => gf64_ofNat_ne (by omega) (by omega) hik)
+    (fun k _ => by
+      rw [psum_congr n _ (fun j => d j * basis C j (GF2_64.ofNat k) - d' j * basis C j (GF2_64.ofNat k))
+        (fun _ _ => by grind), psum_sub, h]
+      grind) j hj
+  have : d j - d' j = 0 := hz
+  grind
+
+/-- **The stage polynomial's coefficients are a function of `stage`.** The opening sends the
+polynomial after the first stage as its coefficients in the novel basis of the step-`f0` domain
+(`first_stage`: `2^rb` low coefficients and the high one); `stage` observes it as the function
+`w ↦ S(w)`. The novel basis is triangular (`PadsInterpolation.novelBasis_eq_basis`), so two
+tables whose `stage` functions agree send the same coefficients, for any number of coefficients
+up to `2^64`. -/
+theorem gf64_novel_coeffs_unique (β : Nat → GF2_64) (n : Nat) (hn : n ≤ 2 ^ 64) (d d' : Nat → GF2_64)
+    (h : ∀ X, psum n (fun j => d j * Dsig.Crypto.PadsInterpolation.novelBasis β j X)
+      = psum n (fun j => d' j * Dsig.Crypto.PadsInterpolation.novelBasis β j X)) :
+    ∀ j, j < n → d j = d' j := by
+  obtain ⟨C, -, hlead, hC⟩ := novelBasis_eq_basis β
+  exact gf64_basis_coeffs_unique C hlead n hn d d' fun X => by
+    rw [psum_congr n _ (fun j => d j * Dsig.Crypto.PadsInterpolation.novelBasis β j X)
+        (fun j _ => by rw [hC]),
+      psum_congr n (fun j => d' j * basis C j X) (fun j => d' j * Dsig.Crypto.PadsInterpolation.novelBasis β j X)
+        (fun j _ => by rw [hC])]
+    exact h X
+
 /-- **Tooth of the factor theorem: repeated points.** `X` vanishes at `0` and `0` but is not
 `X^2` times a polynomial of degree below `2 - 2`: `poly_vanish` needs distinct points. -/
 theorem poly_vanish_repeated_fails :
@@ -984,5 +1110,10 @@ end Shipped
 #assert_std_axioms gf64_shipped_maskedKer
 #assert_std_axioms gf64_shipped_points
 #assert_std_axioms poly_vanish_repeated_fails
+#assert_std_axioms coeffs_zero_of_roots
+#assert_std_axioms basis_coeffs_zero_of_roots
+#assert_std_axioms gf64_ofNat_ne
+#assert_std_axioms gf64_basis_coeffs_unique
+#assert_std_axioms gf64_novel_coeffs_unique
 
 end Dsig.Crypto.OpeningShipped
