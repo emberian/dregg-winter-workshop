@@ -77,9 +77,12 @@ def native (k : Key) (wa wz ws : Nat) (coords : List E) : Point E :=
     (squares (coords.getD k.taps.2.2 0) ws)
 
 /-- A child proof as the child verifier reads it: the prior claims, the
-    unified argument's proof and challenges, and the rest. -/
+    statement's pinned words, the unified argument's proof and challenges, and
+    the rest. -/
 structure ChildProof (Q : Type) where
   priors : List (List E × E)
+  /-- The child statement's words at the key's dynamic positions. -/
+  pins : List GF2_64
   pf : Dsig.Verifier.UnifiedDyn.Proof E
   ch : Nat → E
   rest : Q
@@ -111,10 +114,10 @@ def Parts.verifier (V : Parts A ι Q) : ChildVerifier A ι where
   Proof := ChildProof Q
   recorded := V.recorded
   dyn d π x w c := ∃ sh k o, V.key d = some (sh, k) ∧
-    Dsig.Verifier.UnifiedDyn.dyn V.node V.inv V.emb sh π.priors π.pf π.ch c w = some o ∧
+    Dsig.Verifier.UnifiedDyn.dyn V.node V.inv V.emb sh π.priors π.pins π.pf π.ch c w = some o ∧
     (V.point d).at x = native k V.wa V.wz V.ws o.coords ∧ V.rest d π.rest π.priors (o.rho, o.tableVal)
   accepts d π := ∃ sh k o, V.key d = some (sh, k) ∧
-    Dsig.Verifier.UnifiedDyn.dyn V.node V.inv V.emb sh π.priors π.pf π.ch
+    Dsig.Verifier.UnifiedDyn.dyn V.node V.inv V.emb sh π.priors π.pins π.pf π.ch
       (k.correction V.consts (native k V.wa V.wz V.ws o.coords))
       (k.weight V.consts (native k V.wa V.wz V.ws o.coords)) = some o ∧
     V.rest d π.rest π.priors (o.rho, o.tableVal)
