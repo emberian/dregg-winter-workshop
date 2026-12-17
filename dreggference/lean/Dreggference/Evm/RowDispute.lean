@@ -155,9 +155,9 @@ theorem incentive_iff (retainer work chance denominator reward penalty : Nat) :
 theorem no_free_check (retainer work : Nat) (h : 0 < work) :
     ¬ retainer+work ≤ retainer := by omega
 
--- A single local disagreement suffices to stop a false history. This
--- version needs coverage somewhere and does not assume that all links
--- are known to one party.
+-- For any three predicates on nine links: if some invalid link is asked
+-- whenever one exists, every answered link is valid and every asked link
+-- is answered, then every link is valid. Monitor and judge are premises.
 theorem one_contest {valid asked answered : Fin 9 → Prop}
     (watch : (∃ i, ¬valid i) → ∃ j, ¬valid j ∧ asked j)
     (judge : ∀ i, answered i → valid i)
