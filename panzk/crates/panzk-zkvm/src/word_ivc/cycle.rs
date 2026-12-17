@@ -81,6 +81,12 @@ impl StepProgram {
         &self.program
     }
 
+    /// How many words a caller gives [`Self::witness`] for one application:
+    /// the state, then the step's own inputs.
+    pub fn given_words(&self) -> usize {
+        self.given.len()
+    }
+
     /// Solve every program word of every application from the given ones.
     /// The result satisfies the rows only if the inputs are in the
     /// relation, which [`Program::check`] and the proof decide.
@@ -178,10 +184,18 @@ pub fn ports_from_lean(bytes: &[u8]) -> Result<Ports, StepError> {
 /// every satisfying trace under these ports is one call of `tabStep`. A
 /// caller gives the state and the seven argument words.
 pub fn tab_step() -> Result<StepProgram, WordIvcError> {
-    use crate::bushel_host::TAB_STEP_WPROG_BYTES;
-    let bundle = WordCircuitBundle::from_lean_wprg_bytes(TAB_STEP_WPROG_BYTES)
-        .map_err(|_| StepError::Codec)?;
-    let ports = ports_from_lean(TAB_STEP_PORTS)?;
+    class_step(crate::bushel_host::TAB_STEP_WPROG_BYTES, TAB_STEP_PORTS)
+}
+
+/// A compiled bushel operation as a cycle program: the `WPRG` bytes Lean
+/// compiled, registered under the `WPRT` ports Lean emitted for them
+/// (`PanZk.Bushel.Cell.ports`). A caller gives the state words and the
+/// argument words: the published words among the declared inputs.
+/// `PanZk.Bushel.Cell.sound`: every satisfying trace under these ports is
+/// one accepted run of the operation.
+pub fn class_step(wprg: &[u8], ports: &[u8]) -> Result<StepProgram, WordIvcError> {
+    let bundle = WordCircuitBundle::from_lean_wprg_bytes(wprg).map_err(|_| StepError::Codec)?;
+    let ports = ports_from_lean(ports)?;
     let given: Vec<usize> = ports
         .state_in
         .iter()
