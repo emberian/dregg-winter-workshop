@@ -886,8 +886,8 @@ pub(crate) fn bit_reversed(src: &[GF2_64]) -> Vec<GF2_64> {
 /// The transform is `m` layers, the one with half `2^(d - s - 1)` for `s = m - 1` down to `0`; a layer
 /// works inside blocks of twice its half ([`crate::clmul::additive_fft_chunk`]). The layers whose
 /// blocks fit in `2^FFT_CACHE_BITS` words run on one such block at a time, from the coefficients to
-/// the block's words in memory; the rest run three at a time
-/// ([`crate::clmul::additive_fft_group`]), one pass over the codeword per three layers.
+/// the block's words in memory; the rest run up to six at a time through tiles that fit in cache
+/// ([`fft_tile_pass`]), one pass over the codeword per six layers.
 pub(crate) fn additive_fft(coeffs_rev: &[GF2_64], d: usize, subs: &Subspaces) -> Vec<GF2_64> {
     let m = coeffs_rev.len().trailing_zeros() as usize;
     let luts: Vec<[[GF2_64; 256]; 4]> = (0..m).map(|s| subs.byte_luts(s)).collect();
@@ -923,7 +923,7 @@ fn additive_fft_luts(coeffs_rev: &[GF2_64], d: usize, luts: &[[[GF2_64; 256]; 4]
             spread(i << c, &mut a);
             let mut s = m;
             while s > s_cache {
-                let g = fft_layers_in_one_pass(d, s, s_cache);
+                let g = fft_layers_in_one_pass(d, s, s_cache, false);
                 fft_pass(&a, &mut b, 0, d, s, g, luts);
                 core::mem::swap(&mut a, &mut b);
                 s -= g;
@@ -938,7 +938,7 @@ fn additive_fft_luts(coeffs_rev: &[GF2_64], d: usize, luts: &[[[GF2_64; 256]; 4]
                 spread(off + (i << c), &mut a);
                 let mut s = m;
                 while s > s_cache {
-                    let g = fft_layers_in_one_pass(d, s, s_cache);
+                    let g = fft_layers_in_one_pass(d, s, s_cache, false);
                     fft_pass(&a, &mut b, 0, d, s, g, luts);
                     core::mem::swap(&mut a, &mut b);
                     s -= g;
@@ -953,7 +953,7 @@ fn additive_fft_luts(coeffs_rev: &[GF2_64], d: usize, luts: &[[[GF2_64; 256]; 4]
     let mut next: Vec<GF2_64> = Vec::new();
     let mut s = s_cache;
     while s > stop {
-        let g = fft_layers_in_one_pass(d, s, stop);
+        let g = fft_layers_in_one_pass(d, s, stop, true);
         let src = &cur[..];
         if n < (1 << 16) {
             if next.is_empty() {
@@ -962,10 +962,12 @@ fn additive_fft_luts(coeffs_rev: &[GF2_64], d: usize, luts: &[[[GF2_64; 256]; 4]
             fft_pass(src, &mut next, 0, d, s, g, luts);
         } else {
             let pass = |off: usize, out: &mut [GF2_64]| fft_pass(src, out, off, d, s, g, luts);
+            // A tile pass hands each task whole tiles; the others, runs of 64 words.
+            let (align, min_units) = if g > 3 { (FFT_TILE_ROW << g, 1) } else { (1 << 6, 1 << 7) };
             if next.is_empty() {
-                next = par::fill_vec_aligned(n, GF2_64::ZERO, 1 << 6, 1 << 7, pass);
+                next = par::fill_vec_aligned(n, GF2_64::ZERO, align, min_units, pass);
             } else {
-                par::for_each_aligned_chunk_mut(&mut next, 1 << 6, 1 << 7, pass);
+                par::for_each_aligned_chunk_mut(&mut next, align, min_units, pass);
             }
         }
         core::mem::swap(&mut cur, &mut next);
@@ -976,11 +978,55 @@ fn additive_fft_luts(coeffs_rev: &[GF2_64], d: usize, luts: &[[[GF2_64; 256]; 4]
     cur
 }
 
-/// How many of the layers `s - 1, s - 2, ..` (down to `s_lo`) one pass runs: three when their halves
-/// hold a run of [`crate::clmul::additive_fft_group_lanes`] words, else one.
-fn fft_layers_in_one_pass(d: usize, s: usize, s_lo: usize) -> usize {
+/// How many of the layers `s - 1, s - 2, ..` (down to `s_lo`) one pass runs: up to six through
+/// tiles ([`fft_tile_pass`], with `tiles`: the passes over the whole codeword) when a tile fits the
+/// codeword and its rows fit the halves, three when the halves hold a run of
+/// [`crate::clmul::additive_fft_group_lanes`] words, else one.
+fn fft_layers_in_one_pass(d: usize, s: usize, s_lo: usize, tiles: bool) -> usize {
     let half = 1usize << (d - s);
-    if half >= crate::clmul::additive_fft_group_lanes() { (s - s_lo).min(3) } else { 1 }
+    let lanes = crate::clmul::additive_fft_group_lanes();
+    let g = (s - s_lo).min(FFT_TILE_LAYERS);
+    if tiles && g > 3 && half >= FFT_TILE_ROW && FFT_TILE_ROW.is_multiple_of(lanes) && d >= (FFT_TILE_ROW << g).trailing_zeros() as usize {
+        g
+    } else if half >= lanes {
+        g.min(3)
+    } else {
+        1
+    }
+}
+
+/// Offsets of a half one tile covers: a tile is `2^g` rows of this many words.
+const FFT_TILE_ROW: usize = 1 << 8;
+/// Layers of one tile pass.
+const FFT_TILE_LAYERS: usize = 6;
+
+/// Layers `s - 1` down to `s - g` (`3 < g <= 6`) of the transform from `src` to `out`, the part of
+/// the output at `out_off`, in one pass over memory. A layer with half `h` sends the pair at offset
+/// `j` of a block of `2h` words to `2j, 2j + 1`, so the `2^g` outputs `B b + 2^g j + q` (`B = half
+/// << g`) depend only on the inputs `B b + j + k half`, `k < 2^g`. A tile is the `FFT_TILE_ROW`
+/// offsets `j` from `j0` of one block. Its first three layers read the codeword in place: they are
+/// the runs `8 half (2^(g-3) b + u) + 8 j0` of the three-layer pass, `u < 2^(g-3)`, laid side by side
+/// in a scratch. The scratch is then the same transform with half `8 FFT_TILE_ROW` and twiddles at
+/// offset `8 j0`, and its last `g - 3` layers write the tile's run of `FFT_TILE_ROW << g` outputs at
+/// `B b + 2^g j0` ([`crate::clmul::additive_fft_group`] for both steps).
+fn fft_tile_pass(src: &[GF2_64], out: &mut [GF2_64], out_off: usize, d: usize, s: usize, g: usize, luts: &[[[GF2_64; 256]; 4]]) {
+    let row = FFT_TILE_ROW;
+    let half = 1usize << (d - s);
+    let (tile, block) = (row << g, half << g);
+    assert!((4..=6).contains(&g), "three layers in place and up to three in the scratch");
+    assert!(half >= row && out_off.is_multiple_of(tile) && out.len().is_multiple_of(tile), "whole tiles");
+    let first: Vec<&[[GF2_64; 256]; 4]> = (0..3).map(|t| &luts[s - 1 - t]).collect();
+    let rest: Vec<&[[GF2_64; 256]; 4]> = (3..g).map(|t| &luts[s - 1 - t]).collect();
+    let run = 8 * row;
+    let mut scratch = vec![GF2_64::ZERO; tile];
+    for (n, dst) in out.chunks_exact_mut(tile).enumerate() {
+        let at = out_off + n * tile;
+        let (b, j0) = (at / block, (at % block) >> g);
+        for (u, part) in scratch.chunks_exact_mut(run).enumerate() {
+            crate::clmul::additive_fft_group(src, part, 8 * half * ((b << (g - 3)) + u) + 8 * j0, half, &first, 0);
+        }
+        crate::clmul::additive_fft_group(&scratch, dst, 0, run, &rest, 8 * j0);
+    }
 }
 
 /// Layers `s - 1` down to `s - g` of the transform from `src` to `out`, the part of the output at
@@ -989,9 +1035,11 @@ fn fft_pass(src: &[GF2_64], out: &mut [GF2_64], out_off: usize, d: usize, s: usi
     let half_bits = d - s;
     let half = 1usize << half_bits;
     let lanes = crate::clmul::additive_fft_group_lanes();
-    if half >= lanes && out.len().is_multiple_of(lanes << g) {
+    if g > 3 {
+        fft_tile_pass(src, out, out_off, d, s, g, luts);
+    } else if half >= lanes && out.len().is_multiple_of(lanes << g) {
         let layer_luts: Vec<&[[GF2_64; 256]; 4]> = (0..g).map(|t| &luts[s - 1 - t]).collect();
-        crate::clmul::additive_fft_group(src, out, out_off, half, &layer_luts);
+        crate::clmul::additive_fft_group(src, out, out_off, half, &layer_luts, 0);
     } else {
         assert_eq!(g, 1, "a pass of one layer");
         let pairs: &mut [[GF2_64; 2]] = out.as_chunks_mut::<2>().0;
@@ -3829,7 +3877,9 @@ mod tests {
             let want: Vec<GF2_64> = (0..1usize << m).map(|i| GF2_64(bit_reverse(i, m) as u64)).collect();
             assert_eq!(bit_reversed(&v), want, "bit reversal of 2^{m}");
         }
-        for (m, r) in [(0, 1), (1, 1), (3, 2), (6, 1), (9, 4), (12, 2), (13, 1), (14, 3), (15, 2), (16, 1), (13, 4)] {
+        // `(17, 2)`, `(16, 4)` and `(18, 4)` leave 5, 6 and 8 layers past the cache blocks: one tile
+        // pass of five, one of six, and one of six followed by a pass of two.
+        for (m, r) in [(0, 1), (1, 1), (3, 2), (6, 1), (9, 4), (12, 2), (13, 1), (14, 3), (15, 2), (16, 1), (13, 4), (17, 2), (16, 4), (18, 4)] {
             let d = m + r;
             let coeffs: Vec<GF2_64> = (0..1usize << m).map(|_| GF2_64(rng.next_u64())).collect();
             let subs = Subspaces::coset(d, m);

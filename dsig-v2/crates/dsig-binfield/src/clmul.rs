@@ -1258,12 +1258,18 @@ pub(crate) fn additive_fft_group_lanes() -> usize {
 /// the `2^g` inputs `src[B b + j + k half]`, `k < 2^g`; they are computed in registers for
 /// [`additive_fft_group_lanes`] consecutive `j` at a time. `dst` is the part of the output that
 /// starts at `dst_off`; both are multiples of `lanes << g`, and `half >= lanes`.
+///
+/// Layer `t` takes its twiddles at offset `2^t (jbase + j)` instead of `2^t j`: `src` is then a
+/// gathered part of a larger transform whose halves are `2^t half'` and whose offsets in them start
+/// at `jbase` ([`crate::pcs`]'s tiles). `jbase` is a multiple of `lanes`, so the twiddles' affine
+/// split into the run's base and the lane stays exact.
 pub(crate) fn additive_fft_group(
     src: &[crate::gf64::GF2_64],
     dst: &mut [crate::gf64::GF2_64],
     dst_off: usize,
     half: usize,
     luts: &[&[[crate::gf64::GF2_64; 256]; 4]],
+    jbase: usize,
 ) {
     let g = luts.len();
     assert!((1..=3).contains(&g), "one to three layers");
@@ -1274,14 +1280,15 @@ pub(crate) fn additive_fft_group(
     // worker owns only a short output slice inside it.
     assert!(half <= src.len() >> g && src.len().is_multiple_of(half << g), "whole input blocks");
     assert!(dst_off <= src.len() && dst.len() <= src.len() - dst_off, "output within input");
+    assert!(jbase.is_multiple_of(lanes), "the twiddle base is a multiple of the lanes");
     dsig_field::opcount::count(dsig_field::opcount::Op::BaseMul, (dst.len() / 2 * g) as u64);
     dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, (dst.len() / 2 * g) as u64);
     macro_rules! dispatch {
         ($f:ident) => {
             match g {
-                1 => $f::<1>(src, dst, dst_off, half, luts),
-                2 => $f::<2>(src, dst, dst_off, half, luts),
-                _ => $f::<3>(src, dst, dst_off, half, luts),
+                1 => $f::<1>(src, dst, dst_off, half, luts, jbase),
+                2 => $f::<2>(src, dst, dst_off, half, luts, jbase),
+                _ => $f::<3>(src, dst, dst_off, half, luts, jbase),
             }
         };
     }
@@ -1306,7 +1313,7 @@ pub(crate) fn additive_fft_group(
 /// `$store(ptr, v)`, `$xor`, `$mul(twiddles, values)`, `$set(&[u64; $lanes])`, functions with the
 /// caller's target features so that they inline.
 macro_rules! additive_fft_group_body {
-    ($G:ident, $src:ident, $dst:ident, $dst_off:ident, $half:ident, $luts:ident,
+    ($G:ident, $src:ident, $dst:ident, $dst_off:ident, $half:ident, $luts:ident, $jbase:ident,
      $lanes:literal, $zero:expr, $load:ident, $store:ident, $xor:ident, $mul:ident, $set:ident) => {{
         let n_out: usize = 1 << $G;
         let lanes: usize = $lanes;
@@ -1341,7 +1348,7 @@ macro_rules! additive_fft_group_body {
                 *slot = $load(src_ptr.add(base + k * $half));
             }
             for t in 0..$G {
-                let tb = byte_lut_twiddle($luts[t], j0 << t) ^ at_zero[t];
+                let tb = byte_lut_twiddle($luts[t], ($jbase + j0) << t) ^ at_zero[t];
                 let tbv = $set(&[tb; $lanes]);
                 let mut y = [$zero; 8];
                 for a in 0..n_out >> (t + 1) {
@@ -1375,6 +1382,7 @@ fn additive_fft_group_scalar<const G: usize>(
     dst_off: usize,
     half: usize,
     luts: &[&[[crate::gf64::GF2_64; 256]; 4]],
+    jbase: usize,
 ) {
     #[inline(always)]
     unsafe fn load(p: *const u64) -> u64 {
@@ -1400,7 +1408,7 @@ fn additive_fft_group_scalar<const G: usize>(
     }
 
     // SAFETY: the body reads and writes `lanes` words where it passes a pointer.
-    unsafe { additive_fft_group_body!(G, src, dst, dst_off, half, luts, 1, 0u64, load, store, xor, mul, set) }
+    unsafe { additive_fft_group_body!(G, src, dst, dst_off, half, luts, jbase, 1, 0u64, load, store, xor, mul, set) }
 }
 
 /// Process adjacent butterflies together across up to three layers. Keep both
@@ -1413,6 +1421,7 @@ unsafe fn additive_fft_group_arm<const G: usize>(
     dst_off: usize,
     half: usize,
     luts: &[&[[crate::gf64::GF2_64; 256]; 4]],
+    jbase: usize,
 ) {
     use core::arch::aarch64::*;
     #[inline]
@@ -1430,7 +1439,7 @@ unsafe fn additive_fft_group_arm<const G: usize>(
     // comprises whole pairs. Stage loads and scratch stores are unaligned.
     unsafe {
         additive_fft_group_body!(
-            G, src, dst, dst_off, half, luts, 2, vdupq_n_u64(0), vld1q_u64, vst1q_u64, veorq_u64, mul2, set
+            G, src, dst, dst_off, half, luts, jbase, 2, vdupq_n_u64(0), vld1q_u64, vst1q_u64, veorq_u64, mul2, set
         )
     }
 }
@@ -1443,6 +1452,7 @@ unsafe fn additive_fft_group_avx2<const G: usize>(
     dst_off: usize,
     half: usize,
     luts: &[&[[crate::gf64::GF2_64; 256]; 4]],
+    jbase: usize,
 ) {
     use core::arch::x86_64::*;
 
@@ -1488,7 +1498,7 @@ unsafe fn additive_fft_group_avx2<const G: usize>(
     }
 
     // SAFETY: the body reads and writes `lanes` words where it passes a pointer.
-    unsafe { additive_fft_group_body!(G, src, dst, dst_off, half, luts, 4, _mm256_setzero_si256(), load, store, xor, mul4, set) }
+    unsafe { additive_fft_group_body!(G, src, dst, dst_off, half, luts, jbase, 4, _mm256_setzero_si256(), load, store, xor, mul4, set) }
 }
 
 /// [`additive_fft_group_avx2`] for CPUs with `pclmulqdq` but not `vpclmulqdq` (four 128-bit
@@ -1501,6 +1511,7 @@ unsafe fn additive_fft_group_pclmul_avx2<const G: usize>(
     dst_off: usize,
     half: usize,
     luts: &[&[[crate::gf64::GF2_64; 256]; 4]],
+    jbase: usize,
 ) {
     use core::arch::x86_64::*;
 
@@ -1546,7 +1557,7 @@ unsafe fn additive_fft_group_pclmul_avx2<const G: usize>(
     }
 
     // SAFETY: the body reads and writes `lanes` words where it passes a pointer.
-    unsafe { additive_fft_group_body!(G, src, dst, dst_off, half, luts, 4, _mm256_setzero_si256(), load, store, xor, mul4, set) }
+    unsafe { additive_fft_group_body!(G, src, dst, dst_off, half, luts, jbase, 4, _mm256_setzero_si256(), load, store, xor, mul4, set) }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1557,6 +1568,7 @@ unsafe fn additive_fft_group_avx512<const G: usize>(
     dst_off: usize,
     half: usize,
     luts: &[&[[crate::gf64::GF2_64; 256]; 4]],
+    jbase: usize,
 ) {
     use core::arch::x86_64::*;
 
@@ -1617,7 +1629,7 @@ unsafe fn additive_fft_group_avx512<const G: usize>(
         // SAFETY: by the bounds above (`additive_fft_group` asserts whole blocks and runs).
         let x = |k: usize| unsafe { _mm512_loadu_si512(src_ptr.add(base + k * half).cast()) };
         let w = |t: usize, q: usize| {
-            let at = byte_lut_twiddle(luts[t], j0 << t) ^ at_zero[t];
+            let at = byte_lut_twiddle(luts[t], (jbase + j0) << t) ^ at_zero[t];
             _mm512_xor_si512(_mm512_set1_epi64(at as i64), small[t][q])
         };
         // SAFETY: as above.
@@ -2253,7 +2265,7 @@ mod tests {
                     }
                     let dst_off = off_runs * run;
                     let mut got = vec![GF2_64::ZERO; len_runs * run];
-                    additive_fft_group(&src, &mut got, dst_off, half, &lut_refs);
+                    additive_fft_group(&src, &mut got, dst_off, half, &lut_refs, 0);
                     assert_eq!(&got[..], &seq[dst_off..dst_off + got.len()], "g={g} half={half} off={dst_off}");
                 }
             }
