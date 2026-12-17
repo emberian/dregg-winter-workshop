@@ -31,7 +31,17 @@ RFC 8439 (`aeadOpen_of`, `aeadTag_words`) to a `TLSInnerPlaintext` whose content
 plaintext bytes and whose type is the carried one (`innerSplit_of`), its application data is the
 stream from the position (the last stream word through `checkWordW_streamByte`), and its chain
 digest is the hash `rec_end` computes; `appStream_app`, `appStream_ku`, `appStream_nst` and
-`appStream_close` are `appStream`'s step on such a record. -/
+`appStream_close` are `appStream`'s step on such a record.
+
+`end_satisfies`: the emitted `rec_end` region satisfies `endC`. `sop_bvcgen (kernel)` leaves the
+region's failure word, which is `endBadW` (the tag, the type byte, the last stream word, the
+handshake and alert forms, the final checks at `close_notify`, the position and sequence-number
+bounds); `end_post` reads it, applies `end_record`, and closes each record kind: application
+data continues with `rec_start` at the stream position after the content, a `KeyUpdate`
+continues under the next secret, whose key schedule `kdf`'s contract gives from the advice
+(`kdfC_words`, `bytesOfWords_leWords4`), a `NewSessionTicket` (its 24-bit length, `nst_len`)
+continues under the same secret, and `close_notify` ends the direction with the stream whole and
+the chain digest final. -/
 
 namespace PanZk.WitnessedCall.RecordBook
 
@@ -1111,6 +1121,413 @@ theorem start_satisfies (H : Hash8) :
   exact start_post H mem a0 a1 v247 x v55 v56 v57 v58 rfl htrap24 htrap58 w98 hsat98 hin98 v215 v218 v221 rfl
     v247 (fun h => hcallT181 h rfl)
 
+/-! ## 9. `rec_end` -/
+
+/-- `rec_end`'s `KeyUpdate` mask: plaintext word 0 is `24 0 0 1 x` with `x ≤ 1`, `L = 5`, type 22. -/
+def isKuW (x : Nat → BitVec 64) : BitVec 64 :=
+  (isZeroMask64 ((x 46 &&& 1095216660479#64) ^^^ 16777240#64) &&& isZeroMask64 (x 32 ^^^ 5#64)) &&&
+    isZeroMask64 (x 33 ^^^ 22#64)
+
+/-- `rec_end`'s `NewSessionTicket` mask: plaintext byte 0 is 4, bytes 1 .. 4 big-endian are
+`L - 4`, `L ≥ 4`. -/
+def isNstW (x : Nat → BitVec 64) : BitVec 64 :=
+  (isZeroMask64 ((x 46 &&& 255#64) ^^^ 4#64) &&&
+    isZeroMask64 (((ShiftOp.sll 16).eval ((ShiftOp.srl 8).eval (x 46) &&& 255#64) ^^^
+      (ShiftOp.sll 8).eval ((ShiftOp.srl 16).eval (x 46) &&& 255#64) ^^^
+      ((ShiftOp.srl 24).eval (x 46) &&& 255#64)) ^^^ (x 32 - 4#64))) &&& ltuMask64 3#64 (x 32)
+
+/-- The stream position after the record: `pos + L` for application data. -/
+def endPos (x : Nat → BitVec 64) : BitVec 64 := muxVal64 (isZeroMask64 (x 33 ^^^ 23#64)) (x 16 + x 32) (x 16)
+
+/-- `rec_end`'s failure word over the tag cell `(t0, t1)` and the chain hash `d0 .. d3`. -/
+def endBadW (mem : Heap) (x : Nat → BitVec 64) (t0 t1 d0 d1 d2 d3 : BitVec 64) : BitVec 64 :=
+  let cwd := checkWordW mem 0#64 (x 38) (x 37) (x 39) (x 40) (x 41) (x 48) (x 43) (x 44) (x 42) (x 15) (x 49) (x 31)
+    (x 32)
+  let h := polyStepW (x 23) (x 24) (x 25) (x 26) (x 27) (x 28) 5#64 (x 31)
+  let g := polyTagW h.1 h.2.1 h.2.2 (x 29) (x 30)
+  let tw := shlVarW (x 33) (maskOf ((x 32).getLsbD 0)) (maskOf (((ShiftOp.srl 1).eval (x 32)).getLsbD 0))
+    (maskOf (((ShiftOp.srl 2).eval (x 32)).getLsbD 0))
+  let bad := ((neZeroMask64 cwd.1 ||| neZeroMask64 (g.1 ^^^ t0)) ||| neZeroMask64 (g.2 ^^^ t1)) |||
+    neZeroMask64 (tw ^^^ (x 45 ||| cwd.2.1))
+  let kuB := ~~~(isKuW x ||| isNstW x) &&& isZeroMask64 (x 33 ^^^ 22#64)
+  let cnB := neZeroMask64 ((x 46 &&& 65535#64) ^^^ 1#64) ||| neZeroMask64 (x 32 ^^^ 2#64)
+  let dxBad := (((neZeroMask64 (endPos x ^^^ x 17) ||| neZeroMask64 (d0 ^^^ x 18)) ||| neZeroMask64 (d1 ^^^ x 19)) |||
+    neZeroMask64 (d2 ^^^ x 20)) ||| neZeroMask64 (d3 ^^^ x 21)
+  let fin := (cnB ||| dxBad) &&& isZeroMask64 (x 33 ^^^ 21#64)
+  let bounds := (ltuMask64 (endPos x) (x 16) ||| ltuMask64 (x 17) (endPos x)) ||| isZeroMask64 (x 6 + 1#64)
+  ((bad ||| kuB) ||| fin) ||| bounds
+
+/-- Advice word `k` of a `KeyUpdate`'s cells (`adv + 1 .. adv + 6`), read when the record is one. -/
+def endAdvW (mem : Heap) (x : Nat → BitVec 64) (k : Nat) : BitVec 64 :=
+  if (isKuW x).getLsbD 0 = true then
+    (if k % 2 = 0 then (mem (x 22 + BitVec.ofNat 64 (k / 2 + 1))).1 else (mem (x 22 + BitVec.ofNat 64 (k / 2 + 1))).2)
+  else 0#64
+
+/-- The carried state `rec_end` passes to `rec_start`. -/
+def endCarry (mem : Heap) (x : Nat → BitVec 64) (d0 d1 d2 d3 : BitVec 64) : List (BitVec 64) :=
+  [muxVal64 (isKuW x) (endAdvW mem x 0) (x 0), muxVal64 (isKuW x) (endAdvW mem x 1) (x 1),
+    muxVal64 (isKuW x) (endAdvW mem x 2) (x 2), muxVal64 (isKuW x) (endAdvW mem x 3) (x 3),
+    muxVal64 (isKuW x) (endAdvW mem x 4) (x 4), muxVal64 (isKuW x) (endAdvW mem x 5) (x 5),
+    muxVal64 (isKuW x) 0#64 (x 6 + 1#64), muxVal64 (isKuW x) (endAdvW mem x 6) (x 7),
+    muxVal64 (isKuW x) (endAdvW mem x 7) (x 8), muxVal64 (isKuW x) (endAdvW mem x 8) (x 9),
+    muxVal64 (isKuW x) (endAdvW mem x 9) (x 10), d0, d1, d2, d3, x 15, endPos x, x 17, x 18, x 19, x 20, x 21,
+    x 22 + 6#64] ++ (List.range 28).map fun k => x (23 + k)
+
+theorem byteOf_mask (w : BitVec 64) (c k : Nat) :
+    byteOf (w &&& BitVec.ofNat 64 c) k = byteOf w k &&& byteOf (BitVec.ofNat 64 c) k := by
+  apply Nat.eq_of_testBit_eq
+  intro j
+  by_cases hj : j < 8
+  · rw [testBit_byteOf _ _ _ hj, Nat.testBit_and, testBit_byteOf _ _ _ hj, testBit_byteOf _ _ _ hj,
+      BitVec.getLsbD_and]
+  · have hp : (256 : Nat) ≤ 2 ^ j :=
+      (show (256 : Nat) = 2 ^ 8 from rfl) ▸ Nat.pow_le_pow_right (by decide) (by omega)
+    rw [Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le (byteOf_lt _ k) hp), Nat.testBit_and,
+      Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le (byteOf_lt _ k) hp)]
+    rfl
+
+/-- The bytes `k < 8` of a word whose masked value is known. -/
+theorem byteOf_of_mask (w : BitVec 64) (c v k : Nat)
+    (h : w &&& BitVec.ofNat 64 c = BitVec.ofNat 64 v) :
+    byteOf w k &&& byteOf (BitVec.ofNat 64 c) k = byteOf (BitVec.ofNat 64 v) k := by
+  rw [← byteOf_mask w c k, h]
+
+theorem neZero_false (a b : BitVec 64) (h : (neZeroMask64 (a ^^^ b)).getLsbD 0 = false) : a = b :=
+  (xor_eq_zero_iff_eq a b).mp (RecordKdf.eq_zero_of_neZero_bit _ h)
+
+theorem isZero_bit (a : BitVec 64) : (isZeroMask64 a).getLsbD 0 = decide (a = 0#64) := maskOf_bit0 _
+
+theorem ltu_bit (a b : BitVec 64) : (ltuMask64 a b).getLsbD 0 = decide (a.toNat < b.toNat) := maskOf_bit0 _
+
+theorem mux_bit (m a b : BitVec 64) : muxVal64 m a b = if m.getLsbD 0 then a else b := rfl
+
+theorem and255 (b : Nat) (hb : b < 256) : b &&& 255 = b := by
+  rw [show (255 : Nat) = 2 ^ 8 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]; exact Nat.mod_eq_of_lt hb
+
+theorem low_bit_byte (b : Nat) (hb : b < 256) (h : b &&& 254 = 0) : b ≤ 1 := by
+  obtain ⟨q, r, hr, rfl⟩ : ∃ q r, r < 2 ∧ b = 2 ^ 1 * q + r := ⟨b / 2, b % 2, Nat.mod_lt _ (by decide), by omega⟩
+  rw [show (254 : Nat) = 2 ^ 1 * 127 + 0 from rfl, and_two_pow_mul_add _ _ _ _ _ hr (by decide)] at h
+  have hq : q &&& 127 = q := by
+    rw [show (127 : Nat) = 2 ^ 7 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]; exact Nat.mod_eq_of_lt (by omega)
+  rw [hq] at h
+  omega
+
+theorem toNat_eq_of (a : BitVec 64) (c : Nat) (hc : c < 2 ^ 64) (h : a.toNat = c) : a = BitVec.ofNat 64 c :=
+  BitVec.eq_of_toNat_eq (by rw [h, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hc])
+
+theorem srl_byte (w : BitVec 64) (k : Nat) (sh : UInt8) (hsh : sh.toNat = 8 * k) (hk : k < 8) :
+    ((ShiftOp.srl sh).eval w &&& 255#64).toNat = byteOf w k := by
+  rw [BitVec.toNat_and, srl_eval _ _ (by omega), BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow, hsh]
+  simp only [BitVec.toNat_ofNat, byteOf]
+  rw [show 255 % 2 ^ 64 = 2 ^ 8 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]
+
+/-- The 24-bit big-endian length `rec_end` reads from plaintext bytes 1 .. 4. -/
+theorem nst_len (w : BitVec 64) :
+    ((ShiftOp.sll 16).eval ((ShiftOp.srl 8).eval w &&& 255#64) ^^^
+      (ShiftOp.sll 8).eval ((ShiftOp.srl 16).eval w &&& 255#64) ^^^ ((ShiftOp.srl 24).eval w &&& 255#64)).toNat =
+      65536 * byteOf w 1 + 256 * byteOf w 2 + byteOf w 3 := by
+  have b1 := srl_byte w 1 8 rfl (by decide)
+  have b2 := srl_byte w 2 16 rfl (by decide)
+  have b3 := srl_byte w 3 24 rfl (by decide)
+  have l1 := byteOf_lt w 1
+  have l2 := byteOf_lt w 2
+  have l3 := byteOf_lt w 3
+  rw [BitVec.toNat_xor, BitVec.toNat_xor, sll_eval _ _ (by decide), sll_eval _ _ (by decide),
+    BitVec.toNat_shiftLeft, BitVec.toNat_shiftLeft, b1, b2, b3, Nat.shiftLeft_eq, Nat.shiftLeft_eq]
+  simp only [show (16 : UInt8).toNat = 16 from rfl, show (8 : UInt8).toNat = 8 from rfl]
+  rw [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega), Nat.mul_comm (byteOf w 1), Nat.mul_comm (byteOf w 2),
+    xor_two_pow_mul _ _ 16 (by omega), show 2 ^ 16 * byteOf w 1 + 2 ^ 8 * byteOf w 2 = 2 ^ 8 * (256 * byteOf w 1 + byteOf w 2)
+      by omega, xor_two_pow_mul _ _ 8 l3]
+
+theorem endCarry_key (mem : Heap) (x : Nat → BitVec 64) (d0 d1 d2 d3 : BitVec 64) (i : Nat) (hi : i < 11)
+    (h6 : i ≠ 6) : cw (endCarry mem x d0 d1 d2 d3) i =
+      muxVal64 (isKuW x) (endAdvW mem x (if i < 6 then i else i - 1)) (x i) := by
+  match i, hi, h6 with
+  | 0, _, _ => rfl | 1, _, _ => rfl | 2, _, _ => rfl | 3, _, _ => rfl | 4, _, _ => rfl | 5, _, _ => rfl
+  | 7, _, _ => rfl | 8, _, _ => rfl | 9, _, _ => rfl | 10, _, _ => rfl
+
+theorem kdfC_words (mem : Heap) (ret : BitVec 64) (a b c d : BitVec 64)
+    (nk : List (BitVec 64)) (h : kdfC mem 0#64 0#64 ([a, b, c, d] ++ nk) ret) :
+    nk = keyState (bytesOfWords [a, b, c, d]) := h
+
+/-- **What a status-0 run of `rec_end` establishes, over its operations' words.** Stated over the
+words `sop_bvcgen` leaves (the tag cell `(t0, t1)`, the chain hash `d0 .. d3` the sponge returned,
+the failure word `endBadW`, the call to `kdf` on a `KeyUpdate`'s advice and the call to
+`rec_start` with the carried state `endCarry`): `endC`. -/
+theorem end_post (H : Hash8) (mem : Heap) (a0 a1 ret : BitVec 64) (x : Nat → BitVec 64) (t0 t1 : BitVec 64)
+    (hmt : mem a0 = (t0, t1)) (d0 d1 d2 d3 : BitVec 64)
+    (hhash : [d0, d1, d2, d3] = H [x 11, x 12, x 13, x 14, x 47, x 31, t0, t1])
+    (htrap : (endBadW mem x t0 t1 d0 d1 d2 d3).getLsbD 0 = false) (retk : BitVec 64)
+    (hkdf : (isKuW x).getLsbD 0 = true →
+      kdfC mem 0#64 0#64 ([x 7, x 8, x 9, x 10] ++ (List.range 10).map (endAdvW mem x)) retk)
+    (hstart : (~~~isZeroMask64 (x 33 ^^^ 21#64)).getLsbD 0 = true →
+      startC H mem (a0 + 1#64) 0#64 (endCarry mem x d0 d1 d2 d3) ret) :
+    endC H mem a0 a1 ((List.range 51).map x) ret := by
+  intro s dg0 hs hkey hR hy
+  have hx : ∀ k < 51, cw ((List.range 51).map x) k = x k := fun k hk => cw_range x 51 k hk
+  have htyps := hR.2.2.2.2.1
+  have hLn := hR.2.2.2.1
+  have hn16 := hR.2.2.1
+  simp only [endBadW, BitVec.getLsbD_or, Bool.or_eq_false_iff] at htrap
+  obtain ⟨⟨⟨⟨⟨⟨hb0, hg0⟩, hg1⟩, hty⟩, hkuB⟩, hfin⟩, ⟨hw1, hw2⟩, hsq⟩ := htrap
+  have hb0' := RecordKdf.eq_zero_of_neZero_bit _ hb0
+  have hg0' := neZero_false _ _ hg0
+  have hg1' := neZero_false _ _ hg1
+  have hty' := neZero_false _ _ hty
+  rw [show ((checkWordW mem 0#64 (x 38) (x 37) (x 39) (x 40) (x 41) (x 48) (x 43) (x 44) (x 42) (x 15) (x 49) (x 31)
+    (x 32)).2.1 : BitVec 64) = 0#64 from BitVec.zero_and, BitVec.or_zero] at hty'
+  have hp8 : ∀ j < 3, ((x 32).toNat % 8).testBit j = (x 32).toNat.testBit j := by
+    intro j hj
+    rw [show (8 : Nat) = 2 ^ 3 from rfl, Nat.testBit_mod_two_pow, decide_eq_true hj, Bool.true_and]
+  have hbm : (maskOf ((x 32).getLsbD 0), maskOf (((ShiftOp.srl 1).eval (x 32)).getLsbD 0),
+      maskOf (((ShiftOp.srl 2).eval (x 32)).getLsbD 0)) = bitMasks ((x 32).toNat % 8) := by
+    simp only [bitMasks, getLsbD_srl _ _ (show (1 : UInt8).toNat < 64 by decide),
+      getLsbD_srl _ _ (show (2 : UInt8).toNat < 64 by decide), hp8 0 (by decide), hp8 1 (by decide),
+      hp8 2 (by decide)]
+    rfl
+  have htw : shlVarW (x 33) (maskOf ((x 32).getLsbD 0)) (maskOf (((ShiftOp.srl 1).eval (x 32)).getLsbD 0))
+      (maskOf (((ShiftOp.srl 2).eval (x 32)).getLsbD 0)) = x 33 <<< (8 * ((x 32).toNat % 8)) := by
+    have e := shlVarW_eq (x 33) _ (Nat.mod_lt (x 32).toNat (show 0 < 8 by decide))
+    rw [← hbm] at e
+    exact e
+  rw [htw] at hty'
+  -- the record
+  have htag : polyTagW (polyStepW (cw ((List.range 51).map x) iH) (cw ((List.range 51).map x) (iH + 1))
+      (cw ((List.range 51).map x) (iH + 2)) (cw ((List.range 51).map x) iR0) (cw ((List.range 51).map x) iR1)
+      (cw ((List.range 51).map x) iS1) 5#64 (cw ((List.range 51).map x) iCt)).1
+      (polyStepW (cw ((List.range 51).map x) iH) (cw ((List.range 51).map x) (iH + 1))
+      (cw ((List.range 51).map x) (iH + 2)) (cw ((List.range 51).map x) iR0) (cw ((List.range 51).map x) iR1)
+      (cw ((List.range 51).map x) iS1) 5#64 (cw ((List.range 51).map x) iCt)).2.1
+      (polyStepW (cw ((List.range 51).map x) iH) (cw ((List.range 51).map x) (iH + 1))
+      (cw ((List.range 51).map x) (iH + 2)) (cw ((List.range 51).map x) iR0) (cw ((List.range 51).map x) iR1)
+      (cw ((List.range 51).map x) iS1) 5#64 (cw ((List.range 51).map x) iCt)).2.2
+      (cw ((List.range 51).map x) iSk) (cw ((List.range 51).map x) (iSk + 1)) = (t0, t1) := by
+    simp (disch := decide) only [hx]
+    exact Prod.ext hg0' hg1'
+  have htyp : cw ((List.range 51).map x) iTypAcc =
+      cw ((List.range 51).map x) iTyp <<< (8 * ((cw ((List.range 51).map x) iL).toNat % 8)) := by
+    simp (disch := decide) only [hx]
+    exact hty'.symm
+  have hlast : (checkWordW mem 0#64 (cw ((List.range 51).map x) iPrev) (cw ((List.range 51).map x) iY)
+      (cw ((List.range 51).map x) iSb) (cw ((List.range 51).map x) (iSb + 1)) (cw ((List.range 51).map x) (iSb + 2))
+      (cw ((List.range 51).map x) iLs) (cw ((List.range 51).map x) iLowM) (cw ((List.range 51).map x) iOn)
+      (cw ((List.range 51).map x) iK0) (cw ((List.range 51).map x) iBase) (cw ((List.range 51).map x) iL1)
+      (cw ((List.range 51).map x) iCt) (cw ((List.range 51).map x) iL)).1 = 0#64 := by
+    simp (disch := decide) only [hx]
+    exact hb0'
+  obtain ⟨rec, hRA, hnext, hchain, hh3, hopen, hstr, hpt0⟩ :=
+    end_record H mem a0 _ s dg0 hR hy t0 t1 hmt htag htyp hlast
+  have hchain' : recChain H dg0 rec = [d0, d1, d2, d3] := by
+    rw [hchain, hhash, cws_eq4]
+    simp (disch := decide) only [hx]
+    rfl
+  unfold StateTail DirTail
+  rw [cws_eq4]
+  simp (disch := decide) only [hx] at htyps hLn hopen hstr hpt0 ⊢
+  simp only [iTyp, iL, iCt, iSeq, iBase, iPos, iSlen, iDx, iClose, iPt0, Nat.reduceAdd] at htyps hLn hopen hstr hpt0 ⊢
+  generalize hhp : hdrCell a0 ((List.range 51).map x) = hp at hRA hnext hopen hstr hpt0 ⊢
+  generalize hpt : ptByte mem hp (trafficKeyIv realPrimitives s).1
+    (recordNonce (trafficKeyIv realPrimitives s).2 (x 6).toNat) = pt at hopen hstr hpt0
+  have hopen' : opened s (x 6).toNat rec = some ((List.range (x 32).toNat).map pt, (x 33).toNat) := hopen
+  have hb := fun k (hk : k < 8) => (hpt0 k hk).symm
+  have eCl : cw (endCarry mem x d0 d1 d2 d3) iClose = x 50 := rfl
+  have eSeq : cw (endCarry mem x d0 d1 d2 d3) iSeq = muxVal64 (isKuW x) 0#64 (x 6 + 1#64) := rfl
+  have ePos : cw (endCarry mem x d0 d1 d2 d3) iPos = endPos x := rfl
+  have eBase : cw (endCarry mem x d0 d1 d2 d3) iBase = x 15 := rfl
+  have eSlen : cw (endCarry mem x d0 d1 d2 d3) iSlen = x 17 := rfl
+  have eDg : cws (endCarry mem x d0 d1 d2 d3) iDg 4 = [d0, d1, d2, d3] := rfl
+  have eDx : cws (endCarry mem x d0 d1 d2 d3) iDx 4 = [x 18, x 19, x 20, x 21] := rfl
+  have hs6 : (x 6 + 1#64).toNat = (x 6).toNat + 1 := by
+    rw [isZero_bit] at hsq
+    have : x 6 + 1#64 ≠ 0#64 := by simpa using hsq
+    rw [BitVec.toNat_add]
+    have h6 := (x 6).isLt
+    by_cases hc : (x 6).toNat + 1 < 2 ^ 64
+    · simp [Nat.mod_eq_of_lt hc]
+    · exfalso; apply this; apply BitVec.eq_of_toNat_eq; simp [BitVec.toNat_add]; omega
+  rw [ltu_bit] at hw1 hw2
+  simp only [decide_eq_false_iff_not, Nat.not_lt] at hw1 hw2
+  have hb5 := fun k (hk : k < 8) => hb k hk
+  rcases htyps with h21 | h22 | h23
+  · -- close_notify
+    have e21 : x 33 = 21#64 := toNat_eq_of _ _ (by decide) h21
+    have hpos : endPos x = x 16 := by rw [endPos, mux_bit, isZero_bit, e21]; rfl
+    simp only [e21, isZero_bit, show (21#64 ^^^ 21#64 : BitVec 64) = 0#64 from rfl, decide_true,
+      BitVec.getLsbD_and, Bool.and_true, BitVec.getLsbD_or, Bool.or_eq_false_iff] at hfin
+    obtain ⟨⟨hcn, h2⟩, ⟨⟨⟨⟨hp17, e0⟩, e1⟩, e2⟩, e3⟩⟩ := hfin
+    have hcn' := neZero_false _ _ hcn
+    have h2' := neZero_false _ _ h2
+    rw [neZero_false _ _ e0, neZero_false _ _ e1, neZero_false _ _ e2, neZero_false _ _ e3] at hchain'
+    rw [neZero_false _ _ hp17] at hpos
+    have hm0 := byteOf_of_mask (x 46) 65535 1 0 hcn'
+    have hm1 := byteOf_of_mask (x 46) 65535 1 1 hcn'
+    rw [show byteOf (BitVec.ofNat 64 65535) 0 = 255 from rfl, show byteOf (BitVec.ofNat 64 1) 0 = 1 from rfl,
+      and255 _ (byteOf_lt _ _)] at hm0
+    rw [show byteOf (BitVec.ofNat 64 65535) 1 = 255 from rfl, show byteOf (BitVec.ofNat 64 1) 1 = 0 from rfl,
+      and255 _ (byteOf_lt _ _)] at hm1
+    have hC : (List.range (x 32).toNat).map pt = [1, 0] := by
+      rw [h2', show (2#64 : BitVec 64).toNat = 2 from rfl]
+      show [pt 0, pt 1] = [1, 0]
+      rw [hb 0 (by decide), hb 1 (by decide), hm0, hm1]
+    rw [hC, h21] at hopen'
+    refine ⟨by simp [hpos], [rec], ⟨hRA, trivial⟩, by simp [chainDigest, hchain'], ?_⟩
+    rw [appStream_close _ _ _ _ hh3 hopen', hpos, Nat.sub_self]
+    rfl
+  · -- a handshake record: a KeyUpdate or a NewSessionTicket
+    have e22 : x 33 = 22#64 := toNat_eq_of _ _ (by decide) h22
+    have hpos : endPos x = x 16 := by rw [endPos, mux_bit, isZero_bit, e22]; rfl
+    have h21f : (~~~isZeroMask64 (x 33 ^^^ 21#64)).getLsbD 0 = true := by rw [e22]; rfl
+    simp only [BitVec.getLsbD_and, BitVec.getLsbD_not, BitVec.getLsbD_or, isZero_bit, e22,
+      show (22#64 ^^^ 22#64 : BitVec 64) = 0#64 from rfl, decide_true, Bool.and_true, Nat.zero_lt_succ,
+      Bool.true_and, Bool.not_eq_false', Bool.or_eq_true] at hkuB
+    have hseq := hs6
+    rw [hpos] at hw1 hw2
+    by_cases hku : (isKuW x).getLsbD 0 = true
+    · -- KeyUpdate: the next secret's key schedule from `kdf`
+      have hku' := hku
+      simp only [isKuW, BitVec.getLsbD_and, isZero_bit, Bool.and_eq_true, decide_eq_true_eq,
+        BitVec.xor_eq_zero_iff] at hku'
+      obtain ⟨⟨hm, h5⟩, _⟩ := hku'
+      have hL5 : (x 32).toNat = 5 := by rw [h5]; rfl
+      have hm' : x 46 &&& BitVec.ofNat 64 1095216660479 = BitVec.ofNat 64 16777240 := hm
+      have m0 := byteOf_of_mask (x 46) _ _ 0 hm'
+      have m1 := byteOf_of_mask (x 46) _ _ 1 hm'
+      have m2 := byteOf_of_mask (x 46) _ _ 2 hm'
+      have m3 := byteOf_of_mask (x 46) _ _ 3 hm'
+      have m4 := byteOf_of_mask (x 46) _ _ 4 hm'
+      rw [show byteOf (BitVec.ofNat 64 1095216660479) 0 = 255 from rfl, and255 _ (byteOf_lt _ _),
+        show byteOf (BitVec.ofNat 64 16777240) 0 = 24 from rfl] at m0
+      rw [show byteOf (BitVec.ofNat 64 1095216660479) 1 = 255 from rfl, and255 _ (byteOf_lt _ _),
+        show byteOf (BitVec.ofNat 64 16777240) 1 = 0 from rfl] at m1
+      rw [show byteOf (BitVec.ofNat 64 1095216660479) 2 = 255 from rfl, and255 _ (byteOf_lt _ _),
+        show byteOf (BitVec.ofNat 64 16777240) 2 = 0 from rfl] at m2
+      rw [show byteOf (BitVec.ofNat 64 1095216660479) 3 = 255 from rfl, and255 _ (byteOf_lt _ _),
+        show byteOf (BitVec.ofNat 64 16777240) 3 = 1 from rfl] at m3
+      rw [show byteOf (BitVec.ofNat 64 1095216660479) 4 = 254 from rfl,
+        show byteOf (BitVec.ofNat 64 16777240) 4 = 0 from rfl] at m4
+      have hC : (List.range (x 32).toNat).map pt = [24, 0, 0, 1, pt 4] := by
+        rw [hL5]
+        show [pt 0, pt 1, pt 2, pt 3, pt 4] = _
+        rw [hb 0 (by decide), hb 1 (by decide), hb 2 (by decide), hb 3 (by decide), m0, m1, m2, m3]
+      have hb4 : pt 4 ≤ 1 := by rw [hb 4 (by decide)]; exact low_bit_byte _ (byteOf_lt _ _) m4
+      have hnk := kdfC_words mem retk _ _ _ _ _ (hkdf hku)
+      obtain ⟨-, -, -, -, hs'⟩ := keySched_bytes s hs
+      have hnx := (keyIn_words _ _ hkey).2.2.2
+      simp (disch := decide) only [hx] at hnx
+      rw [hnx, bytesOfWords_leWords4 _ hs'.1 hs'.2] at hnk
+      have hKI : KeyIn (endCarry mem x d0 d1 d2 d3) (nextSecret realPrimitives s) := by
+        unfold KeyIn
+        rw [← hnk]
+        show [cw (endCarry mem x d0 d1 d2 d3) 0, cw (endCarry mem x d0 d1 d2 d3) 1, cw (endCarry mem x d0 d1 d2 d3) 2,
+          cw (endCarry mem x d0 d1 d2 d3) 3, cw (endCarry mem x d0 d1 d2 d3) 4, cw (endCarry mem x d0 d1 d2 d3) 5] ++
+          [cw (endCarry mem x d0 d1 d2 d3) 7, cw (endCarry mem x d0 d1 d2 d3) 8, cw (endCarry mem x d0 d1 d2 d3) 9,
+          cw (endCarry mem x d0 d1 d2 d3) 10] = _
+        rw [endCarry_key _ _ _ _ _ _ 0 (by decide) (by decide), endCarry_key _ _ _ _ _ _ 1 (by decide) (by decide),
+          endCarry_key _ _ _ _ _ _ 2 (by decide) (by decide), endCarry_key _ _ _ _ _ _ 3 (by decide) (by decide),
+          endCarry_key _ _ _ _ _ _ 4 (by decide) (by decide), endCarry_key _ _ _ _ _ _ 5 (by decide) (by decide),
+          endCarry_key _ _ _ _ _ _ 7 (by decide) (by decide), endCarry_key _ _ _ _ _ _ 8 (by decide) (by decide),
+          endCarry_key _ _ _ _ _ _ 9 (by decide) (by decide), endCarry_key _ _ _ _ _ _ 10 (by decide) (by decide)]
+        simp only [mux_bit, hku, ↓reduceIte]
+        rfl
+      have hst := hstart h21f _ hs' hKI
+      unfold DirTail at hst
+      rw [eCl, eSeq, ePos, eBase, eSlen, eDg, eDx, mux_bit, hku, hpos] at hst
+      obtain ⟨hle, recs', hRA', hcd', hap'⟩ := hst
+      refine ⟨hle, rec :: recs', ⟨hRA, by rw [hnext]; exact hRA'⟩, ?_, ?_⟩
+      · show chainDigest H (recChain H dg0 rec) recs' = _
+        rw [hchain']; exact hcd'
+      · rw [hC, h22] at hopen'
+        rw [appStream_ku _ _ _ _ _ _ hh3 hopen' hb4]
+        exact hap'
+    · -- NewSessionTicket
+      have hnst : (isNstW x).getLsbD 0 = true := by
+        rcases hkuB with h | h
+        · exact absurd h hku
+        · exact h
+      simp only [isNstW, BitVec.getLsbD_and, isZero_bit, ltu_bit, Bool.and_eq_true, decide_eq_true_eq,
+        BitVec.xor_eq_zero_iff] at hnst
+      obtain ⟨⟨hm, hnl⟩, h3⟩ := hnst
+      have hL4 : 4 ≤ (x 32).toNat := by
+        have : (3#64 : BitVec 64).toNat = 3 := rfl
+        omega
+      have hlen := congrArg BitVec.toNat hnl
+      rw [nst_len, BitVec.toNat_sub_of_le (by
+        show (4#64 : BitVec 64).toNat ≤ (x 32).toNat; exact hL4)] at hlen
+      have hm' : x 46 &&& BitVec.ofNat 64 255 = BitVec.ofNat 64 4 := hm
+      have m0 := byteOf_of_mask (x 46) _ _ 0 hm'
+      rw [show byteOf (BitVec.ofNat 64 255) 0 = 255 from rfl, and255 _ (byteOf_lt _ _),
+        show byteOf (BitVec.ofNat 64 4) 0 = 4 from rfl] at m0
+      have hC : (List.range (x 32).toNat).map pt =
+          4 :: pt 1 :: pt 2 :: pt 3 :: ((List.range (x 32).toNat).map pt).drop 4 := by
+        conv => lhs; rw [← List.take_append_drop 4 ((List.range (x 32).toNat).map pt)]
+        rw [← List.map_take, List.take_range, Nat.min_eq_left hL4]
+        show [pt 0, pt 1, pt 2, pt 3] ++ _ = _
+        rw [hb 0 (by decide), m0]
+        rfl
+      have hKI : KeyIn (endCarry mem x d0 d1 d2 d3) s := keyIn_congr _ _ s hkey (fun i hi h6 => by
+        rw [endCarry_key _ _ _ _ _ _ _ hi h6, mux_bit, Bool.eq_false_of_ne_true hku, hx i (by omega)]; rfl)
+      have hst := hstart h21f s hs hKI
+      unfold DirTail at hst
+      rw [eCl, eSeq, ePos, eBase, eSlen, eDg, eDx, mux_bit, Bool.eq_false_of_ne_true hku, hpos] at hst
+      simp only [Bool.false_eq_true, ↓reduceIte, hseq] at hst
+      obtain ⟨hle, recs', hRA', hcd', hap'⟩ := hst
+      refine ⟨hle, rec :: recs', ⟨hRA, by rw [hnext]; exact hRA'⟩, ?_, ?_⟩
+      · show chainDigest H (recChain H dg0 rec) recs' = _
+        rw [hchain']; exact hcd'
+      · rw [hC, h22] at hopen'
+        rw [appStream_nst _ _ _ _ _ _ _ _ _ hh3 hopen' (by
+          rw [hb 1 (by decide), hb 2 (by decide), hb 3 (by decide), hlen]; simp)]
+        exact hap'
+  · -- application data
+    have e23 : x 33 = 23#64 := toNat_eq_of _ _ (by decide) h23
+    have hku : (isKuW x).getLsbD 0 = false := by
+      simp only [isKuW, BitVec.getLsbD_and, isZero_bit, e23, show (23#64 ^^^ 22#64 : BitVec 64) = 1#64 from rfl,
+        show (1#64 : BitVec 64) = 0#64 ↔ False from by decide, decide_false, Bool.and_false]
+    have hpos : endPos x = x 16 + x 32 := by rw [endPos, mux_bit, isZero_bit, e23]; rfl
+    have h21f : (~~~isZeroMask64 (x 33 ^^^ 21#64)).getLsbD 0 = true := by rw [e23]; rfl
+    have hKI : KeyIn (endCarry mem x d0 d1 d2 d3) s := keyIn_congr _ _ s hkey (fun i hi h6 => by
+      rw [endCarry_key _ _ _ _ _ _ _ hi h6, mux_bit, hku, hx i (by omega)]; rfl)
+    have hst := hstart h21f s hs hKI
+    unfold DirTail at hst
+    rw [eCl, eSeq, ePos, eBase, eSlen, eDg, eDx, mux_bit, hku, hpos] at hst
+    simp only [Bool.false_eq_true, ↓reduceIte, hs6] at hst
+    obtain ⟨hle, recs', hRA', hcd', hap'⟩ := hst
+    rw [hpos] at hw1 hw2
+    have hadd : (x 16 + x 32).toNat = (x 16).toNat + (x 32).toNat := by
+      rw [BitVec.toNat_add] at hw1 ⊢
+      have := (x 16).isLt
+      have := (x 32).isLt
+      omega
+    rw [hadd] at hle hap'
+    refine ⟨by omega, rec :: recs', ⟨hRA, by rw [hnext]; exact hRA'⟩, ?_, ?_⟩
+    · show chainDigest H (recChain H dg0 rec) recs' = _
+      rw [hchain']; exact hcd'
+    · rw [h23] at hopen'
+      rw [appStream_app _ _ _ _ _ _ hh3 hopen', hap', hstr h23,
+        show (x 17).toNat - (x 16).toNat = (x 32).toNat + ((x 17).toNat - ((x 16).toNat + (x 32).toNat)) by omega,
+        PanZk.WitnessedCall.Text.streamBytes_add]
+      rfl
+
+set_option maxHeartbeats 4000000 in
+/-- **`rec_end` satisfies `endC`.** Every status-0 run of the emitted `rec_end` region, whose heap,
+sponge and hosted-circuit replies are the ones `ReplyOk` allows and whose calls to `kdf` and
+`rec_start` satisfied their contracts, establishes `endC`: given what the record's cells
+established (`RecSoFar`) with all of them done, the direction's tail from the record's header
+cell, the record included (`Statement.appStream`'s step for application data, a `KeyUpdate`, a
+`NewSessionTicket` or `close_notify`). -/
+theorem end_satisfies (H : Hash8) :
+    RegionSatisfiesContract recordBook (spongeOf H) (recordContracts H) recEndSrc := by
+  unfold recEndSrc
+  refine regionSatisfiesContract_regionC _ _ _ _ _ _ _ _ ?_
+  refine regionSatisfiesContract_of_carried _ _ _ _ (by decide +kernel) rfl ?_
+  intro mem a0 a1 fuelIn x
+  sop_bvcgen (kernel)
+  change endC H mem a0 a1 ((List.range 51).map x) v404
+  have hh : [v275, v276, v277, v278] = H [x 11, x 12, x 13, x 14, x 47, x 31, v55, v56] := by
+    simpa [spongeOf] using hhash214
+  exact end_post H mem a0 a1 v404 x v55 v56 rfl v275 v276 v277 v278 hh htrap299 v384 (fun h => hcallT316 h rfl)
+    (fun h => hcallT336 h rfl)
+
 end PanZk.WitnessedCall.RecordBook
 
 #assert_std_axioms
@@ -1122,3 +1539,5 @@ end PanZk.WitnessedCall.RecordBook
   PanZk.WitnessedCall.RecordBook.ptWord_chunk
   PanZk.WitnessedCall.RecordBook.start_satisfies
   PanZk.WitnessedCall.RecordBook.end_record
+  PanZk.WitnessedCall.RecordBook.end_post
+  PanZk.WitnessedCall.RecordBook.end_satisfies
