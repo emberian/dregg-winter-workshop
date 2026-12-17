@@ -484,10 +484,10 @@ theorem wp_hash8W_ok {V : Nat → BitVec 64} {g : W .mask} {n : Nat} {es : ESt}
   obtain ⟨hn, ho0, ho1, ho2, ho3, hT, _⟩ := h
   obtain ⟨hlog, hv0, hv1, hv2, hv3⟩ := hT rfl
   refine ⟨hn, ho0, ho1, ho2, ho3, ⟨_, hlog⟩, fun hok => ?_⟩
-  have hmem : (.hash [V w0.id, V w1.id, V w2.id, V w3.id, V w4.id, V w5.id, V w6.id, V w7.id], es.reply) ∈ es'.log := by
+  have hmem : (.hash [V w0.id, V w1.id, V w2.id, V w3.id, V w4.id, V w5.id, V w6.id, V w7.id] 4, es.reply) ∈ es'.log := by
     rw [hlog]; simp
-  have hrep := hok _ hmem
-  simp only [ReplyOk, spongeRel] at hrep
+  have hrep := (hok _ hmem).2
+  simp only [spongeRel] at hrep
   obtain ⟨u0, u1, u2, u3, u4, u5, u6, u7, heq⟩ := hrep
   simp only [List.cons_append, List.nil_append] at heq
   have hcons := List.cons.inj heq
