@@ -101,8 +101,8 @@ pub(super) struct Frame {
     pub trace: Vec<u8>,
 }
 
-/// The opening of one packet in EVM order: the 4,408-byte wire (root, claim
-/// point, tensor rows, out-of-domain answers, the second root, sumchecks and
+/// The opening of one packet in EVM order: the 4,480-byte wire (root, the
+/// 22-coordinate claim point, tensor rows, out-of-domain answers, the second root, sumchecks and
 /// final polynomial), then the opened rows, their salts and the siblings.
 pub(super) struct Layout {
     pub wire: Vec<u8>,
@@ -115,7 +115,7 @@ pub(super) fn layout(root: &[u8], point: &[F], proof: &salted::Proof) -> Result<
     let mut all_rows = Vec::new();
     let mut all_salts = Vec::new();
     let mut all_siblings = Vec::new();
-    let mut wire = Vec::with_capacity(4408);
+    let mut wire = Vec::with_capacity(4480);
     wire.extend_from_slice(root);
     wire.extend(encode(point));
 
@@ -129,7 +129,7 @@ pub(super) fn layout(root: &[u8], point: &[F], proof: &salted::Proof) -> Result<
     let opening = &proof.opening;
     // (queries, row width, folds) per tree, then the six terminal variables.
     let (schedule, tail, wire_size): (&[(usize, usize, usize)], usize, usize) =
-        (&[(27, 64, 6), (18, 8, 3)], 6, 4408);
+        (&[(27, 128, 7), (17, 8, 3)], 6, 4480);
     if opening.rounds.len() + 1 != schedule.len() {
         return Err("wrong number of commitment trees".into());
     }
@@ -218,7 +218,7 @@ pub(super) fn layout(root: &[u8], point: &[F], proof: &salted::Proof) -> Result<
 #[cfg(test)]
 pub(super) fn algebra(point: &[F], proof: &salted::Proof) -> Result<Vec<u8>, String> {
     let l = layout(&[0; 32], point, proof)?;
-    Ok([&l.wire[536..2384], &l.wire[2416..4408], &l.rows].concat())
+    Ok([&l.wire[560..2456], &l.wire[2488..4480], &l.rows].concat())
 }
 
 pub(super) fn frame(
@@ -234,14 +234,14 @@ pub(super) fn frame(
     } = layout(&packet[..32], &verified.point, &verified.opening)?;
     let trace = recorder.0.lock().map_err(|_| "poisoned record")?.clone();
     let mut ring = encode(&[verified.value]);
-    ring.extend_from_slice(&wire[32..2072]);
+    ring.extend_from_slice(&wire[32..2096]);
     let advice = super::p3_native_ring::exit_advice(&ring, &trace, |msg| {
         p3_keccak::Keccak256Hash.hash_slice(msg)
     })
     .ok_or("invalid exit ring advice")?;
     let body = [
         &packet[..OUTER_BYTES],
-        &wire[536..],
+        &wire[560..],
         &advice,
         &rows,
         &salts,

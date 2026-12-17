@@ -103,12 +103,16 @@ fn select(index: u32) -> Vec<K> {
 }
 
 /// The sizes of one relation that the screen depends on. The committed
-/// table is two shares of `words` logical words; the opening sees it as
-/// 512 high positions (8 word variables and the share) times blocks of
-/// `2^low` words, and the screen's low side is the WHIR folds over a block.
+/// table is two shares of `table` words, of which the first `words` are the
+/// logical words the wiring reads; the opening sees it as 512 high positions
+/// (8 table word variables and the share) times blocks of `2^low` words, and
+/// the screen's low side is the WHIR folds over a block.
 pub(crate) struct Shape {
-    /// Logical words of one share.
+    /// Logical words of one share: the words the wiring reads.
     words: usize,
+    /// Committed words of one share. Words from `words` on are read by no
+    /// gate and opened at a claim point whose extra word coordinates are 0.
+    table: usize,
     /// Word variables inside one low block.
     low: usize,
     /// Folds of the first WHIR group: one opened base row has `2^group` lanes.
@@ -125,6 +129,7 @@ pub(crate) struct Shape {
 /// S03: 2^16 words, two fold groups of 4 below the high positions.
 pub(crate) const S03: Shape = Shape {
     words: 1 << 16,
+    table: 1 << 16,
     low: 8,
     group: 4,
     gates: 22,
@@ -133,29 +138,48 @@ pub(crate) const S03: Shape = Shape {
     vectors: 1,
 };
 
-/// ExitP: 2^14 words, one fold group of 6 below the high positions. One
-/// kernel vector gives 57 × 64 = 3,648 correction bits against 39 × 192 =
-/// 7,488 wiring bits, so the screen takes three (P3ExitGraph.lean, "Layout
-/// and the screen before release").
+/// ExitP: 2^14 logical words in a committed table of 2^15 words per share,
+/// one fold group of 7 below the high positions. The upper half of the first
+/// share gives 128 free blocks. One kernel vector gives 121 × 64 = 7,744
+/// correction bits against 39 × 192 = 7,488 wiring bits; the screen takes two
+/// (P3ExitGraph.lean, "Layout and the screen before release").
 pub(crate) const EXIT: Shape = Shape {
     words: 1 << 14,
-    low: 6,
-    group: 6,
+    table: 1 << 15,
+    low: 7,
+    group: 7,
     gates: 20,
     mask_at: 15872,
     masks: 65,
-    vectors: 3,
+    vectors: 2,
 };
 
 impl Shape {
-    /// Word variables of the table.
+    /// Word variables of the wiring.
     fn word_vars(&self) -> usize {
         self.words.trailing_zeros() as usize
     }
     /// Wiring fields sent before the determined last pair: the selector
     /// coefficient, six bit pairs, then the word pairs except the last.
     fn fields(&self) -> usize {
-        13 + 2 * (self.low + 7)
+        13 + 2 * (self.word_vars() - 1)
+    }
+    /// Word rounds of the wiring above the low block whose pairs are sent.
+    fn tails(&self) -> usize {
+        self.word_vars() - 1 - self.low
+    }
+    /// The 9 high coordinates of the opening's claim point, least significant
+    /// first, from the wiring point `v`: the wiring's word coordinates above
+    /// the low block, a zero for each committed word variable the wiring does
+    /// not read, then the share selector.
+    fn high_point(&self, v: &[F]) -> Vec<F> {
+        let w = 6 + self.word_vars();
+        let extra = (self.table / self.words).trailing_zeros() as usize;
+        let mut p = v[6 + self.low..w].to_vec();
+        p.extend(core::iter::repeat_n(Z, extra));
+        p.push(v[w]);
+        assert_eq!(p.len(), 9);
+        p
     }
     fn width(&self) -> usize {
         3 * self.fields()
@@ -187,7 +211,7 @@ pub(crate) struct Tape {
 // reading and each row the opening returns before the low fold.
 fn high(shape: &Shape, tape: &Tape) -> Vec<Vec<K>> {
     let v = &tape.meta[shape.gates + 2..];
-    let h = eq(&v[6 + shape.low..]);
+    let h = eq(&shape.high_point(v));
     // Every K-coordinate of the switching tensor and of the bit opening.
     let mut m: Vec<Vec<K>> = (0..192)
         .map(|j| {
@@ -356,6 +380,23 @@ const NF: usize = 43;
 const WIDTH: usize = 3 * NF;
 type Col = [u64; WIDTH];
 
+// The kernel vectors the screen takes: the last non-pivot columns of the
+// eliminated high system that are entirely free blocks with an odd index.
+// A vector supported on share pairs alone is P · (1 + W_8) on the high
+// domain, zero at its 256 positions 256..511 whether or not they are opened;
+// a free block g contributes X_g, which on those positions is the product
+// of W_k over the bits k of g: injective when bit 0 is set (W_0 is the
+// identity), and repeating its values when it is not. Checked over all 256
+// blocks for the Poly64 Cantor basis. `free` lists the free blocks in the
+// order of the columns after the 256 pairs.
+fn kernel_columns(piv: &[usize], free: &[usize], width: usize, vectors: usize) -> Vec<usize> {
+    (256..width)
+        .rev()
+        .filter(|&c| !piv.contains(&c) && free[c - 256] % 2 == 1)
+        .take(vectors)
+        .collect()
+}
+
 fn kernel_row(a: &[Vec<K>], piv: &[usize], free: usize) -> Vec<K> {
     let mut d = vec![O; a[0].len()];
     d[free] = J;
@@ -373,7 +414,7 @@ fn kernel_row(a: &[Vec<K>], piv: &[usize], free: usize) -> Vec<K> {
 // Store one 256+128+...+2 triangle and 14 tail elements per basis bit.
 struct WordResponses {
     triangles: Vec<Vec<Vec<F>>>,
-    tails: Vec<[[F; 2]; 7]>,
+    tails: Vec<Vec<[F; 2]>>,
     prefix: Vec<Vec<F>>,
     low: usize,
 }
@@ -390,14 +431,16 @@ fn selected(mut bits: u64, weights: &[F]) -> F {
 impl WordResponses {
     fn new(shape: &Shape, d: &[K], ws: &[Vec<F>], v: &[F], e: &[F]) -> Self {
         let low = shape.low;
+        let tails = shape.tails();
         let share = v[6 + shape.word_vars()];
         let prefix = (0..=low).map(|i| eq(&v[6..6 + i])).collect();
-        let high: Vec<_> = (0..7).map(|i| eq(&v[6 + low..6 + low + i])).collect();
+        let high: Vec<_> = (0..tails).map(|i| eq(&v[6 + low..6 + low + i])).collect();
         let response = |q: usize| {
             let mut table = vec![Z; 1 << low];
-            let mut tail = [[Z; 2]; 7];
+            let mut tail = vec![[Z; 2]; tails];
             let shift = K::new(1 << q);
-            for g in 0..256 {
+            // Blocks past the wiring's words carry no weight.
+            for g in 0..shape.words >> low {
                 let a = d[g];
                 let b = d[g + 256];
                 if a == O && b == O {
@@ -412,7 +455,7 @@ impl WordResponses {
                         *x += w * y
                     }
                 }
-                for k in 0..7 {
+                for k in 0..tails {
                     let bin = (g >> k) & !1;
                     let z = if k == 0 {
                         w
@@ -447,7 +490,7 @@ impl WordResponses {
 
     fn write(&self, j: usize, q: usize, out: &mut Col) {
         let low = self.low;
-        for k in 0..low + 7 {
+        for k in 0..low + self.tails[q].len() {
             let terms = if k < low {
                 let bin = (j >> k) & !1;
                 let pair = &self.triangles[q][k][bin..bin + 2];
@@ -486,6 +529,9 @@ fn make_rows(
                 continue;
             }
             let j = (g << shape.low) + block * lanes + i;
+            if j >= shape.words {
+                continue;
+            }
             let mut word = sparse.cell(j);
             if word.iter().all(|&x| x == Z) {
                 continue;
@@ -688,14 +734,13 @@ fn test_extra(d: &[K], selected: &[u32], depth: usize) -> Result<(), Error> {
     let mut n = 0;
     for (i, k) in known.iter().enumerate() {
         let x = table[i];
-        if *k {
-            if x != O {
-                return Err(Error::BadRoot);
-            }
-        } else {
-            if x == O {
-                return Err(Error::BadRoot);
-            }
+        if *k == (x != O) {
+            return Err(Error::BadRoot {
+                position: i,
+                opened: *k,
+            });
+        }
+        if !*k {
             table[n] = x;
             n += 1;
         }
@@ -718,7 +763,12 @@ pub enum Error {
     LowRank,
     HighRank,
     Endpoint,
-    BadRoot,
+    /// D at a domain position of the opened tree: nonzero where the opening
+    /// returned the row, or zero where it did not.
+    BadRoot {
+        position: usize,
+        opened: bool,
+    },
     RepeatedScale,
     BadMaskColumn,
     WireRank,
@@ -741,6 +791,7 @@ pub(crate) fn rank(
     tape: &Tape,
 ) -> Result<Report, Error> {
     let block = shape.block();
+    used.resize(shape.table, false);
     for i in 0..shape.masks {
         for j in 0..3 {
             let h = shape.mask_at + 4 * i + j;
@@ -808,12 +859,7 @@ pub(crate) fn rank(
     if last * ws[words - 1][0] + (I + last) * ws[words - 1][1] == Z {
         return Err(Error::Endpoint);
     }
-    // The last free columns of the eliminated system, one per vector.
-    let chosen: Vec<_> = (0..matrix[0].len())
-        .rev()
-        .filter(|x| !piv.contains(x))
-        .take(shape.vectors)
-        .collect();
+    let chosen = kernel_columns(&piv, &free, matrix[0].len(), shape.vectors);
     if chosen.len() != shape.vectors {
         return Err(Error::HighRank);
     }
@@ -853,6 +899,7 @@ pub(crate) fn rank(
 /// free-block columns; and the number of free blocks.
 #[cfg(test)]
 pub(crate) fn high_ranks(shape: &Shape, mut used: Vec<bool>, tape: &Tape) -> String {
+    used.resize(shape.table, false);
     for i in 0..shape.masks {
         for j in 0..3 {
             used[shape.mask_at + 4 * i + j] = true;
@@ -1155,12 +1202,12 @@ fn s03_rank(plan: &Plan, tape: &Tape) -> Result<Report, Error> {
 }
 
 /// ExitP's coins, read from the verifier's recorded challenger: `draws` are
-/// its 28 field draws and `index_words` the raw words of the first tree's 27
+/// its 29 field draws and `index_words` the raw words of the first tree's 27
 /// queries (`p3_native_ring::extract`). The tree's index width is 17 bits
-/// (15 packed variables, rate 8, 64-lane rows). One out-of-domain point,
-/// squared past the 6 low variables; the 6 first-group fold coins.
+/// (16 packed variables, rate 8, 128-lane rows). One out-of-domain point,
+/// squared past the 7 low variables; the 7 first-group fold coins.
 pub(crate) fn exit_tape(meta: Vec<F>, draws: &[u8], index_words: &[u64]) -> Result<Tape, Error> {
-    if draws.len() != 28 * 24 || index_words.len() < 27 || meta.len() != EXIT.gates + 23 {
+    if draws.len() != 29 * 24 || index_words.len() < 27 || meta.len() != EXIT.gates + 23 {
         return Err(Error::Length);
     }
     let draws: Vec<F> = draws.chunks_exact(24).map(field).collect();
@@ -1171,7 +1218,7 @@ pub(crate) fn exit_tape(meta: Vec<F>, draws: &[u8], index_words: &[u64]) -> Resu
         meta,
         ood: vec![(draws[9], EXIT.low)],
         selected,
-        low: draws[11..17].to_vec(),
+        low: draws[11..11 + EXIT.group].to_vec(),
         depth: 17,
     })
 }
@@ -1487,11 +1534,7 @@ pub(crate) mod measured {
             for j in 0..s.fields() {
                 target[3 * j..3 * j + 3].copy_from_slice(&to_bits(current[j] + view.wire[j]));
             }
-            let chosen: Vec<_> = (0..width)
-                .rev()
-                .filter(|i| !piv.contains(i))
-                .take(s.vectors)
-                .collect();
+            let chosen = kernel_columns(&piv, &free, width, s.vectors);
             assert_eq!(chosen.len(), s.vectors);
             let vectors: Vec<Vec<K>> = chosen
                 .into_iter()

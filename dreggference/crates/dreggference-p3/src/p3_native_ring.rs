@@ -183,12 +183,12 @@ pub fn exit_advice(
     trace: &[u8],
     hash: impl Fn(&[u8]) -> [u8; 32],
 ) -> Option<Vec<u8>> {
-    if opening.len() != 2064 {
+    if opening.len() != 2088 {
         return None;
     }
-    let (draws, _) = extract(trace, [27, 18], [6, 3], 6)?;
+    let (draws, _) = extract(trace, [27, 17], [7, 3], 6)?;
     let input = [opening, &draws].concat();
-    fold_advice::<15>(&input, b"P3Ring/exit6/v03", (11..17).chain(19..28), hash)
+    fold_advice::<16>(&input, b"P3Ring/exit7/v04", (11..18).chain(20..29), hash)
 }
 
 fn fold_advice<const HIGH: usize>(
@@ -198,7 +198,7 @@ fn fold_advice<const HIGH: usize>(
     hash: impl Fn(&[u8]) -> [u8; 32],
 ) -> Option<Vec<u8>> {
     let orbit = orbit::<HIGH>(core::array::from_fn(|j| field(&input[24 + 24 * j..])));
-    // Exit1 has two fewer equality factors. Unused coordinates of the
+    // ExitP has one fewer equality factor. Unused coordinates of the
     // common degree-25 line evaluator stay zero.
     let mut xs = [Z; 25];
     let draw_start = (HIGH + 7) * 24 + 1536;
