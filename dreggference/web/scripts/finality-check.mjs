@@ -1,14 +1,18 @@
-// Run after the regular web build, optionally with a packed workbench path.
+// Run after the regular web build (`- DIR` serves a build in DIR), or pass a
+// packed workbench path.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
+import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { preview } from "vite";
 
 const { chromium } = createRequire(import.meta.url)("playwright");
-const file = process.argv[2];
-const server = file ? null : await preview({ preview: { host: "127.0.0.1", port: 0, strictPort: false } });
+const [arg, dir] = process.argv.slice(2);
+const file = arg && arg !== "-" ? arg : undefined;
+const server = file ? null : await preview({ preview: { host: "127.0.0.1", port: 0, strictPort: false },
+  ...(dir && { build: { outDir: resolve(dir) } }) });
 const url = file ? pathToFileURL(file) : new URL(server.resolvedUrls.local[0]);
 const root = url.href + "#protocol/interchain/";
 const browser = await chromium.launch({channel: process.env.CHROME_CHANNEL || "chrome"});
@@ -35,12 +39,15 @@ try {
     console.log("Offline launch verified the mainnet selection.");
   }
   if (!file) {
+    // In the site the check is Interchain's Chain finality tab.
     await page.goto(url.href + "#protocol");
     await page.locator("#find-page").click();
-    await page.locator("#df-jump input").fill("Chain finality");
-    await page.locator("#jump-results").getByText("Chain finality", { exact: true }).click();
-    await page.waitForURL(root + "sol-eth-paid/finality/mainnet");
+    await page.locator("#df-jump input").fill("chain finality");
+    await page.locator('#jump-results a[href="#verify/finality"]').click();
+    await page.waitForURL(url.href + "#verify/finality");
     await page.getByLabel("Evidence capture").waitFor();
+    assert.equal(await page.locator(".df-nav a[aria-current=page]").textContent(),"Interchain");
+    assert.equal(await page.locator(".df-tabs a[aria-current=page]").textContent(),"Chain finality");
     assert.equal(await page.getByLabel("Evidence capture").inputValue(),"mainnet");
   }
   await page.goto(root + "sol-eth-paid/finality");
@@ -106,7 +113,7 @@ try {
     if (process.env.DWW_SCREENSHOTS) {
       await page.screenshot({ path: process.env.DWW_SCREENSHOTS + "/" + value + ".png" });
     }
-    await tool.locator("input").setInputFiles({name,mimeType:"application/octet-stream",buffer:raw});
+    await tool.locator("input[type=file]").setInputFiles({name,mimeType:"application/octet-stream",buffer:raw});
     await finish();
     await page.setViewportSize({width:375,height:812});
     await tool.getByText("Inspect verified bytes").click();
