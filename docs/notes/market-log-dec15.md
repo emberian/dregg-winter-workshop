@@ -111,7 +111,7 @@ The [backlog](market-backlog-dec15.md) originally included one implementation re
 
 Of the first round's 66 proposed fixes, 65 were marked resolved. R041-2 became a design problem. A theorem export carries a proposition hash. The DAG payment consumer expects an epoch, cumulative value, state tag and history accumulator. Passing a missing environment alone cannot supply the economic transition. The proof lane subsequently [separated the consumers](theorem-parents.md) in commit 63ffc422.
 
-The local notebook at `output/kimi-review-1215/blitz/index.html` includes the original questions and decisions. With the local assignments present, `scripts/review-cycle --followup output/kimi-review-1215/fresh/review.json` verifies the two source sets and regenerates the queue data. It checks assignment identity, coverage and nonempty explanations. It cannot judge the evidence.
+The local notebook at `output/kimi-review-1215/blitz/index.html` includes the original questions and decisions.
 
 | Participant | Observed result | Evidence boundary |
 | --- | --- | --- |

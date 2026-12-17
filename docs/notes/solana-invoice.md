@@ -203,8 +203,7 @@ saves 1,544,320. The route saves 3,576,320 over five spends, or 3,251,200
 after the two larger deposit records. These are locked balances. They are
 distinct from signature charges and the recoverable stage advance.
 
-Run [scripts/solana-state-cost](../../scripts/solana-state-cost) for a
-candidate layout for general three-output spends. Keep both exact 32-byte nullifiers, the published
+A candidate layout for general three-output spends: Keep both exact 32-byte nullifiers, the published
 root and all three output commitments. Store 64 entries per page,
 with a 56-byte header. Spread the spent set over 256 prefixes. Each
 spend is still independent. On the observed local rent schedule, the

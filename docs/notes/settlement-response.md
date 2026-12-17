@@ -145,7 +145,6 @@ python3 -B dreggference/scripts/row_binary.py
 python3 -B dreggference/scripts/row_binary.py --uniform
 python3 -B dreggference/scripts/row_uniform.py
 python3 -B dreggference/scripts/row_effects.py
-scripts/solana-terminal-costs --usd 56
 python3 -B dreggference/scripts/row_proposal.py /tmp/dww-row-{transfer,withdraw,standard}
 ```
 

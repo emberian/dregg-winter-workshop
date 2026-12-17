@@ -111,8 +111,7 @@ the same-proof comparison.
 
 ## A common template across five flat programs
 
-Run [scripts/solana-factor-wprg](../../scripts/solana-factor-wprg).
-The offline experiment reads Lean's original compressed programs. For
+An offline experiment reads Lean's original compressed programs. For
 each 25-row candidate it tests term equality, operation arguments,
 five-lane wraparound and consecutive outputs. It retains constants
 independently, including irregular round constants. An unmatched row

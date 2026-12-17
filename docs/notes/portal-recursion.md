@@ -170,7 +170,7 @@ The December 15 depth-two Qrom148 RAM rerun produced a 1,000,952-byte receipt. A
 
 The 1,000,952-byte rerun exceeds the local proof limit by 869,880 bytes. The earlier 997,128-byte public receipt has an opening breakdown. Removing all 563,336 opening bytes from that sample still leaves 433,792 bytes, or 302,720 too many. The 132-byte selector, arguments and dynamic length in the internal verifier call sit outside the proof limit, as does word padding.
 
-Run `python3 -B scripts/check-evidence-costs.py --proof-bytes 1000952` for a deliberate refusal. The [checker](../../scripts/check-evidence-costs.py) reports separate deficits for the local proof and a modeled whole verifier call. Set `--limit` for the latter and `--extra-bytes` for any extra measured framing. These are necessary size checks. The emitted call is internal to the vault. An actual submitted transaction has its own encoding and admission rules.
+The vault's own limit is `vaultMaxProofBytes` in [DreggFiVaultHelpers.lean](../../dreggference/lean/Dreggference/Evm/DreggFiVaultHelpers.lean), and the emitted verifier refuses a longer proof. These are necessary size checks. The emitted call is internal to the vault. An actual submitted transaction has its own encoding and admission rules.
 
 A second application can use [auction proceeds](participant-flows.md) to fund a capped inference request. Start on the same chain so the experiment can isolate the actual metering boundary. Preserve the distinction between the Pool5 shielded channel and the DRGTAB01 escrow. Shared tick framing does not make their hash chains or settlement rules interchangeable. A response, client verification, latest voucher, worker collection and return of the unused reservation are five separate milestones.
 

@@ -26,7 +26,7 @@ The [Keccak preset](https://github.com/Plonky3/Plonky3/blob/0d803737b681774186cd
 
 A sweep on the same transfer brought the PCS to **68,892 bytes**, 182 of them zero, at inverse rate 32, fold four, first reduction two. The PCS-only floor was **2,771,220 gas**. With the 1,329 other bytes above, the partial argument uses 70,221 bytes before framing. Fold four at inverse rates 8 and 16 used 87,959 and 75,699 bytes. Higher inverse rates make the prover encode more symbols.
 
-For the 70,221-byte partial argument, unknown zero counts in the extra 1,329 bytes give a floor range of 2,784,510 to 2,824,380 gas before framing. Run `python3 -B scripts/check-evidence-costs.py` to check the three PCS rows and that range. The [checker](../../scripts/check-evidence-costs.py) also sums the measured hybrid calls by recorded transaction hash and cross-checks publication, total and independent exit against the [local record](p3-settlement.json). It checks recorded arithmetic only. See the [subsequent wiring experiment](p3-wiring.md) for the joint constraint and its remaining obligations.
+For the 70,221-byte partial argument, unknown zero counts in the extra 1,329 bytes give a floor range of 2,784,510 to 2,824,380 gas before framing. The measured hybrid calls are recorded by transaction hash, with publication, total and independent exit, in the [local record](p3-settlement.json). See the [subsequent wiring experiment](p3-wiring.md) for the joint constraint and its remaining obligations.
 
 ## Where the next test should fail if the circuit is incomplete
 

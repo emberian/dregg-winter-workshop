@@ -35,16 +35,7 @@ A paid inference step can return the right token and still leave the worker unab
 
 The first 164 read-only reports covered 1,073 files as they stood at 16:04 EST, including working edits. Ten deputies classified all 344 retained leads. After repairs, 66 were proposed fixes, 73 tests, 21 proofs, 59 measurements, 61 design questions, two uncertain, 26 resolved and 36 dismissed. Multiple leads can concern the same behavior. At 16:45, 981 files still matched. Another 28 readers took the full source of the other 92 plus 74 new files. Their 66 retained hypotheses are a separate queue. The proof lane reports a repair for F003-1 on board #620, including a signer refusal followed by an identical retry.
 
-Local output under `output/kimi-review-1215/` includes the original notebook, `cycle/index.html` with a decision filter, and `fresh/index.html` with the later reports. The reports are local artifacts. Use [review-cycle](../../scripts/review-cycle) to split a new notebook once, then reconcile assignments without modifying the original reports.
-
-```sh
-scripts/review-cycle --test
-scripts/review-cycle path/to/review.json --split
-# Each NAME.results.json contains an array with id, decision, why and next per lead.
-scripts/review-cycle path/to/review.json
-```
-
-Reconciliation checks IDs, assignment contents and decision completeness, then records the current source digests alongside the reviewed digests. A changed digest calls for rereading the caller. An unchanged digest says nothing about a newly added consumer.
+Local output under `output/kimi-review-1215/` includes the original notebook, `cycle/index.html` with a decision filter, and `fresh/index.html` with the later reports. The reports are local artifacts. Each assignment's results carry id, decision, why and next per lead, beside the reviewed source digests. A changed digest calls for rereading the caller. An unchanged digest says nothing about a newly added consumer.
 
 ## First interruption experiment
 
