@@ -99,7 +99,7 @@ pub(in crate::market) fn recover_encrypted(
     let terms = request.terms;
     if request.leaf != leaf
         || (terms.max_ticks == 5 && master[0] != 43)
-        || request.offer.attestation.pk != *keys.mldsa44.pk()
+        || request.offer.pk() != keys.mldsa44.pk()
         || terms.payee_owner_root != escrow::descriptor(*wallet)?.owner_root
     {
         return Err("encrypted award differs from selected operator or leaf".into());

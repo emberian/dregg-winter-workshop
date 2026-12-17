@@ -1104,7 +1104,7 @@ fn market() -> Result<()> {
         // Keep the local runner's receipt lines stable for existing users.
         println!(
             "3 signed offers ({} B) → two proposed leases, cap {}",
-            3 * dreggference_sdk::provider_market::SignedOffer::LEN,
+            award.bid_bytes,
             plan.reserved
         );
         let pinned_plan = plan.request.model_plan;

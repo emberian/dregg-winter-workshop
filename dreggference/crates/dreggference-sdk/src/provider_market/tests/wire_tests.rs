@@ -31,8 +31,9 @@ fn wire_award_honors_caps_independent_pins_and_conflicts() {
     let q = request();
     let a = sign(0, offer(0, 2, 5)).to_bytes();
     let b = sign(1, offer(1, 1, 5)).to_bytes();
-    let mut bad = a;
-    bad[SignedOffer::LEN - 1] ^= 1;
+    let mut bad = a.clone();
+    let last = bad.len() - 1;
+    bad[last] ^= 1;
     let fake = sign(2, offer(0, 1, 10)).to_bytes();
     let mut m = Market::default();
     assert_eq!(
@@ -99,7 +100,9 @@ fn private_proposal_round_trips_operator_signature_and_schedule() {
             };
             let msg = ReservationRequest::new(&plan, i, hold).unwrap();
             let wire = msg.to_bytes().unwrap();
-            assert_eq!(wire.len(), ReservationRequest::MAX_LEN - 84 * (2 - count));
+            // Header, operator, leaf, pay root, activation slot, the bid and 84 bytes per lease.
+            assert_eq!(wire.len(), 11 + 3 * 32 + 8 + 2 + bids[i].to_bytes().len() + 84 * count);
+            assert!(wire.len() <= ReservationRequest::MAX_LEN);
             assert!(ReservationRequest::from_bytes(&wire[..wire.len() - 1]).is_err());
             let mut extra = wire.clone();
             extra.push(0);
@@ -168,8 +171,9 @@ fn preview_and_commit_share_verified_offers_without_consuming_a_declined_lot() {
     let q = request();
     let a = sign(0, offer(0, 2, 5)).to_bytes();
     let b = sign(1, offer(1, 1, 5)).to_bytes();
-    let mut forged = b;
-    forged[SignedOffer::LEN - 1] ^= 1;
+    let mut forged = b.clone();
+    let last = forged.len() - 1;
+    forged[last] ^= 1;
     let declined = market
         .prepare_wire(&q, &policy(), &pins(), &[&a, &forged], 400)
         .unwrap();
@@ -187,7 +191,7 @@ fn preview_and_commit_share_verified_offers_without_consuming_a_declined_lot() {
     let quote = pricing::preview_plan(&selection, 1024).unwrap();
     assert_eq!(quote.plan, *selection.plan());
     assert_eq!(quote.plan.reserved, 15);
-    assert_eq!(selection.bid_bytes(), 3 * SignedOffer::LEN);
+    assert_eq!(selection.bid_bytes(), forged.len() + a.len() + b.len());
     assert_eq!(selection.bidder_count(), 3);
     let committed = selection.commit();
     assert_eq!(committed, quote.plan);

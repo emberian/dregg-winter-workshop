@@ -54,7 +54,14 @@ pub(super) fn order(
         ready_at: 20,
         slots_per_tick: 1,
     }
-    .sign(*key.pk(), |m, c| key.sign_message(m, c))
+    .sign(
+            dreggference_node::market_authority::workshop_standing(
+                [5; 32],
+                dreggference_node::market_authority::local_endpoint("/operator.sock").unwrap(),
+            ),
+            *key.pk(),
+            |m, c| key.sign_message(m, c),
+        )
     .unwrap();
     let plan = Market::default()
         .award(

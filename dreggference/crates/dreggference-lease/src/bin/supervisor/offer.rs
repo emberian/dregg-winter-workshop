@@ -32,7 +32,7 @@ use super::*;
 use dreggference_wire::dregg_id::ed448::{Ed448SigningKey, PUBLIC_KEY_LEN};
 use dreggference_wire::operator_endpoint::{kind, push_entry};
 use dregg_authmesh::{GrantRecord, PrincipalPin};
-use dreggference_wire::service_offer::authority::{self, serve_target};
+use dreggference_wire::service_offer::authority;
 use dreggference_wire::service_offer::{OfferSigner, ServiceOffer, Settlement};
 use serde::Deserialize;
 
@@ -157,21 +157,14 @@ impl Seller {
             worker_ed448_pk: self.ed448_pk,
             issued_unix_s: checked,
             expires_unix_s: checked + OFFER_TTL_S,
+            quote: None,
         };
         let signed = self.signer.sign(offer).map_err(|e| anyhow::anyhow!("offer not signable: {e:?}"))?;
-        let wire = signed.to_bytes();
+        let claim = signed.serving_claim();
         self.grant
-            .grant_to(
-                &signed.offer.authority_host(),
-                &self.serve_root,
-                self.signer.pk(),
-                serve_target(self.model_id),
-                authority::SERVE,
-                &wire,
-                checked,
-            )
+            .grant_to(&claim.host, &self.serve_root, self.signer.pk(), claim.target, authority::SERVE, &claim.message, checked)
             .map_err(|e| anyhow::anyhow!("serve.grant does not let this key serve model {}: {e:?}", self.model_id))?;
-        let wire = hex::encode(wire);
+        let wire = hex::encode(claim.message);
         *cache = Some((checked, wire.clone()));
         Ok(wire)
     }
@@ -204,7 +197,7 @@ pub fn put_test_grant(root: &Path, expires_unix_s: u64) {
     let operator = OfferSigner::from_ed448_seed(&seed);
     let (root_pk, root_sk) = test_root();
     let root_id = PrincipalGenesis::of_key(&root_pk).id();
-    let (bushel, model) = serve_target(1);
+    let (bushel, model) = authority::serve_target(1);
     let child = AuthGrant {
         root: root_id,
         holder: PrincipalGenesis::of_key(operator.pk()).id(),

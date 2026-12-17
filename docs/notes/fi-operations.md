@@ -773,6 +773,15 @@ description.
    `offline`. Renewal: before the expiry, issue a new grant, replace the
    file and restart. Way back: stop the supervisor. Its offers lapse 60 s
    after its last bank check.
+   A `market-node` operator keeps the same three files in one directory
+   and names it with `DREGG_OPERATOR_OFFER`: `worker.key` (a 57-byte seed
+   from `market-grant worker-key --out worker.key`), `serve.grant` (issued
+   with `market-grant serve ... --worker-key worker.key`), and `offer.json`
+   with `operator` (its bond key), `model_id`, `model_root` and
+   `model_sha256` (hex). The program, cluster and pool are the network
+   description's. Check: `market-node quotes ...` from a buyer lists the
+   operator; a buyer takes no bid whose grant is for another root or model.
+   Way back: stop the operator. Its bids lapse 60 s after they are signed.
 5. An agent's allowance. The buyer runs `market-grant key --out agent.key`
    for its agent. The agent's host keeps that key. The buyer then runs
    `market-grant spend --buyer-key buyer.key --agent <agent public_key>

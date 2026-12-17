@@ -67,7 +67,7 @@ fn two_native_holds_survive_owner_exit_and_interrupted_publication() {
             ready_at: 510,
             slots_per_tick: 2,
         }
-        .sign(*key.pk(), |msg, ctx| key.sign_message(msg, ctx))
+        .sign(crate::service_offer::fixture_standing(), *key.pk(), |msg, ctx| key.sign_message(msg, ctx))
         .unwrap()
         .to_bytes()
     });

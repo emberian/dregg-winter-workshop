@@ -156,7 +156,7 @@ pub(super) fn recover(root: &Path, leaf: Word, expected: u32) -> Result<Payment>
     if expected == 0
         || leaf != r.leaf
         || r.operator != key.pk_hash()
-        || r.offer.attestation.pk != *key.pk()
+        || r.offer.pk() != key.pk()
     {
         return Err("wrong operator, leaf or payment tick".into());
     }

@@ -30,6 +30,8 @@ struct Winner {
 
 pub struct Award {
     pub plan: Plan,
+    /// The bytes of the signed offers the tender drew.
+    pub bid_bytes: usize,
     request: Request,
     selected: [Winner; 2],
     activated: OnceCell<Digest>,
@@ -287,17 +289,19 @@ pub fn award(model: &StapledReplayModel, scope: [u8; 32]) -> Result<Award> {
         Ok(bids.swap_remove(index))
     };
     let selected = [take(0)?, take(1)?];
+    let bid_bytes = wire.iter().map(|w| w.len()).sum::<usize>();
     println!(
         "{} signed offers ({} B) → two proposed leases, cap {}",
         wire.len(),
-        wire.len() * SignedOffer::LEN,
+        bid_bytes,
         plan.reserved
     );
     eprintln!(
         "Three operator processes. Tender payloads {} B, signed offers {} B. Two leases for {} quote (cap {})",
-        wire.len() * Request::LEN, wire.len() * SignedOffer::LEN, plan.reserved, POLICY.cap
+        wire.len() * Request::LEN, bid_bytes, plan.reserved, POLICY.cap
     );
     Ok(Award {
+        bid_bytes,
         plan,
         request,
         selected,

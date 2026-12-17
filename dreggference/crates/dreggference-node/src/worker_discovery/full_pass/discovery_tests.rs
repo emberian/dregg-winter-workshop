@@ -23,7 +23,7 @@ fn pin<'a>(state: &'a OperatorChainState, endpoint: &'a str, payee: u8) -> Bidde
     }
 }
 
-fn ask(key: &ReceiptPqKey, bytes: &[u8], payee: u8, price: u64) -> [u8; SignedOffer::LEN] {
+fn ask(key: &ReceiptPqKey, bytes: &[u8], payee: u8, price: u64) -> Vec<u8> {
     Offer {
         request: Request::from_bytes(bytes).unwrap(),
         payee: [payee; 32],
@@ -32,7 +32,7 @@ fn ask(key: &ReceiptPqKey, bytes: &[u8], payee: u8, price: u64) -> [u8; SignedOf
         ready_at: 501,
         slots_per_tick: 3,
     }
-    .sign(*key.pk(), |m, c| key.sign_message(m, c))
+    .sign(crate::service_offer::fixture_standing(), *key.pk(), |m, c| key.sign_message(m, c))
     .unwrap()
     .to_bytes()
 }
@@ -176,7 +176,7 @@ fn wire_auction_rechecks_routes_and_refuses_price_substitution() {
     let wire = inv.tender.request().to_bytes();
     let alpha = ask(&ka, &wire, 43, 2);
     let mut mutated = SignedOffer::from_bytes(&alpha).unwrap();
-    mutated.offer.unit_price = 1;
+    mutated.signed.offer.unit_price = 1;
     let wrong_wallet = ask(&kb, &wire, 43, 1);
     let old_request = ask(&ka, &request(4).to_bytes(), 43, 1);
     let mut market = Market::default();

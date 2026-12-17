@@ -149,23 +149,30 @@ impl Peers {
         identity(&self.pins[i])
     }
     fn exchange<const N: usize>(&self, i: usize, msg: &[u8]) -> Result<[u8; N]> {
+        self.call(i, msg, N)?
+            .try_into()
+            .map_err(|_| "wrong signer response length".into())
+    }
+    /// A reply of at most `max` bytes.
+    fn call(&self, i: usize, msg: &[u8], max: usize) -> Result<Vec<u8>> {
         let mut socket = UnixStream::connect(self.dir.join(format!("{}.sock", worker(i))))?;
         socket.set_write_timeout(Some(TIMEOUT))?;
         socket.set_read_timeout(Some(TIMEOUT))?;
         socket.write_all(msg)?;
         socket.shutdown(Shutdown::Write)?;
         let mut response = Vec::new();
-        socket.take(N as u64 + 1).read_to_end(&mut response)?;
+        socket.take(max as u64 + 1).read_to_end(&mut response)?;
         // Advisory only. No short reply can authorize a spend or a grant.
         if response.as_slice() == seat::BUSY {
             return Err(seat::Busy.into());
         }
-        response
-            .try_into()
-            .map_err(|_| "wrong signer response length".into())
+        if response.len() > max {
+            return Err("signer response too long".into());
+        }
+        Ok(response)
     }
     pub(super) fn bid(&self, i: usize, req: &Request) -> Result<SignedOffer> {
-        let raw = self.exchange::<{ SignedOffer::LEN }>(i, &req.to_bytes())?;
+        let raw = self.call(i, &req.to_bytes(), dreggference_wire::service_offer::SignedServiceOffer::MAX_LEN)?;
         Ok(SignedOffer::from_bytes(&raw)?)
     }
     pub(super) fn reserve(
@@ -332,7 +339,8 @@ impl Signer {
         }
         if packet.len() == Request::LEN {
             let offer = self.offer(Request::from_bytes(packet)?)?;
-            let signed = offer.sign(*self.key.pk(), |m, c| self.key.sign_message(m, c))?;
+            let standing = super::standing(identity(&self.public), self.public[..57].try_into()?, root(self.id));
+            let signed = offer.sign(standing, *self.key.pk(), |m, c| self.key.sign_message(m, c))?;
             return Ok(signed.to_bytes().to_vec());
         }
         let compact = packet.starts_with(channel::HOLD);
@@ -349,7 +357,7 @@ impl Signer {
             || hold.plan.switches != 0
             || hold.operator != identity(&self.public)
             || hold.activate_before != NOW + 1
-            || hold.offer.attestation.pk != *self.key.pk()
+            || hold.offer.pk() != self.key.pk()
             || hold.offer.offer != ask
             || hold.plan.leases[0].ticks != ask.capacity
             || hold.plan.leases[0].finish_by != NOW + self.duration * u64::from(ask.capacity)

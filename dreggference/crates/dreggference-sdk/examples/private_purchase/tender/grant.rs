@@ -153,14 +153,14 @@ fn deliver(mut socket: UnixStream, r: &ReservationRequest, channel: &Channel) ->
     let challenge = sha256(&[PROVE, &nonce, &r.to_bytes()?]);
     let mut sig: Acceptance = [0; dreggference_wire::mldsa44::MLDSA44_SIG_LEN];
     socket.read_exact(&mut sig)?;
-    if !mldsa44_verify(&r.offer.attestation.pk, &challenge, PROVE, &sig) {
+    if !mldsa44_verify(r.offer.pk(), &challenge, PROVE, &sig) {
         return Err("wrong opening recipient".into());
     }
     socket.write_all(channel)?;
     socket.shutdown(Shutdown::Write)?;
     socket.read_exact(&mut sig)?;
     let ack = sha256(&[ACK, &challenge, channel]);
-    if !mldsa44_verify(&r.offer.attestation.pk, &ack, ACK, &sig) || socket.read(&mut [0])? != 0 {
+    if !mldsa44_verify(r.offer.pk(), &ack, ACK, &sig) || socket.read(&mut [0])? != 0 {
         return Err("invalid opening acknowledgement".into());
     }
     Ok(())

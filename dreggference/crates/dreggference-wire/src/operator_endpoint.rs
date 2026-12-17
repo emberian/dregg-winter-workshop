@@ -39,6 +39,9 @@ pub mod kind {
     pub const UDP: u8 = 5;
     /// `wss://` URL of an inference session endpoint.
     pub const SESSION: u8 = 6;
+    /// Path of a Unix socket on the buyer's own host: an operator on the same machine. It
+    /// reaches nobody elsewhere, so a published endpoint record has no use for it.
+    pub const LOCAL: u8 = 7;
     /// Kinds whose bytes are a URL.
     pub const fn is_url(kind: u8) -> bool {
         matches!(kind, OFFER | IROH_RELAY | SESSION)
@@ -51,9 +54,9 @@ pub mod kind {
             _ => true,
         }
     }
-    /// Kinds a buyer can reach a worker by: a session URL or an iroh endpoint.
+    /// Kinds a buyer can reach a worker by: a session URL, an iroh endpoint or a local socket.
     pub const fn reaches(kind: u8) -> bool {
-        matches!(kind, SESSION | IROH_ID)
+        matches!(kind, SESSION | IROH_ID | LOCAL)
     }
 }
 

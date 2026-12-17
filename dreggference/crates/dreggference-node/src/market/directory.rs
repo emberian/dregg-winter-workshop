@@ -18,6 +18,7 @@
 //! the same payee as the entry (`SignedOffer::verify`).
 use super::transport::{connect_timeout, is_disconnect, recv, send};
 use dreggference_node::{
+    market_authority::{ServedBid, Seller},
     market_network::{Deployment, Roster},
     receipt_pq::ReceiptPqKey,
     worker_discovery::{registered_operators, RegisteredOperator},
@@ -245,7 +246,7 @@ fn check_tender(net: &Deployment, t: &Request, at: u64) -> Result<(), String> {
 
 /// Send all local bids before collecting replies. Keep the original
 /// index through every refusal or timeout so signatures cannot shift pins.
-fn local_bids(peers: &[(PathBuf, WorkerPin)], tender: Request) -> Vec<Option<SignedOffer>> {
+fn local_bids(peers: &[(PathBuf, WorkerPin)], tender: Request) -> Vec<Option<ServedBid>> {
     let request = tender.to_bytes();
     let mut replies = vec![None; peers.len()];
     let mut pending = Vec::with_capacity(peers.len());
@@ -272,9 +273,9 @@ fn local_bids(peers: &[(PathBuf, WorkerPin)], tender: Request) -> Vec<Option<Sig
                 stream: &mut stream,
                 deadline,
             },
-            SignedOffer::LEN,
+            ServedBid::MAX_LEN,
         ) {
-            replies[idx] = SignedOffer::from_bytes(&reply).ok();
+            replies[idx] = ServedBid::from_bytes(&reply).ok();
         }
     }
     replies
@@ -322,17 +323,19 @@ pub(super) fn ranked_for(
 fn rank_replies(
     net: &Deployment,
     peers: Vec<(PathBuf, WorkerPin)>,
-    replies: Vec<Option<SignedOffer>>,
+    replies: Vec<Option<ServedBid>>,
     tender: Request,
     policy: BuyerPolicy,
 ) -> Result<Vec<Candidate>, String> {
     if replies.len() != peers.len() {
         return Err("provider reply count differs from roster".into());
     }
+    let serve_root = net.serve_root.ok_or("the network description pins no serving root (authority.serve_root)")?;
+    let now_unix_s = super::unix_now()?;
     let now = net.now()?;
     let mut candidates = Vec::with_capacity(peers.len());
     for ((socket, pin), reply) in peers.into_iter().zip(replies) {
-        let Some(signed) = reply else {
+        let Some(served) = reply else {
             eprintln!(
                 "No usable reply from operator {}",
                 bs58::encode(pin.key_hash).into_string()
@@ -345,6 +348,11 @@ fn rank_replies(
                 bs58::encode(pin.key_hash).into_string()
             )
         };
+        if let Err(e) = served.check(&serve_root, now_unix_s) {
+            reason(&format!("no serving grant from the network's root: {e:?}"));
+            continue;
+        }
+        let signed = served.bid;
         let ask = signed.offer;
         if !net.schedule.offer_is_current(ask.ready_at, now)
             || ask.slots_per_tick != net.schedule.slots_per_tick
@@ -518,39 +526,38 @@ pub(super) fn hold_reply(
 pub(super) fn bid_reply(
     net: &Deployment,
     request: Request,
-    key: &ReceiptPqKey,
+    seller: &Seller,
     price: u64,
     capacity: u32,
     holds: &super::capacity::Capacity,
-) -> Result<SignedOffer, String> {
+) -> Result<ServedBid, String> {
     if !holds.available() {
         return Err("provider busy".into());
     }
-    signed_quote(net, request, key, price, capacity)
+    signed_quote(net, request, seller, price, capacity)
 }
 
 #[cfg(test)]
 fn quote(
     net: &Deployment,
     data: &[u8],
-    key: &ReceiptPqKey,
+    seller: &Seller,
     price: u64,
     capacity: u32,
 ) -> Result<Vec<u8>, String> {
     let tender = Request::from_bytes(data).map_err(|e| e.to_string())?;
-    Ok(signed_quote(net, tender, key, price, capacity)?
-        .to_bytes()
-        .to_vec())
+    Ok(signed_quote(net, tender, seller, price, capacity)?.to_bytes())
 }
 
-/// The operator dates the offer at its own current slot.
+/// The operator dates the offer at its own current slot and signs it, with its serving grant,
+/// for its clock's window.
 fn signed_quote(
     net: &Deployment,
     request: Request,
-    key: &ReceiptPqKey,
+    seller: &Seller,
     price: u64,
     capacity: u32,
-) -> Result<SignedOffer, String> {
+) -> Result<ServedBid, String> {
     let now = net.now()?;
     check_tender(net, &request, now)?;
     let offer = Offer {
@@ -561,9 +568,7 @@ fn signed_quote(
         ready_at: now,
         slots_per_tick: net.schedule.slots_per_tick,
     };
-    offer
-        .sign(*key.pk(), |msg, ctx| key.sign_message(msg, ctx))
-        .map_err(|e| e.to_string())
+    seller.bid(offer, super::unix_now()?).map_err(|e| e.to_string())
 }
 
 pub(super) fn answer(
@@ -571,16 +576,17 @@ pub(super) fn answer(
     stream: &mut impl Write,
     tag: u8,
     data: &[u8],
-    key: &ReceiptPqKey,
+    seller: &Seller,
     price: u64,
     capacity: u32,
     holds: &mut super::capacity::Capacity,
 ) -> Result<(), String> {
+    let key = seller.key();
     let reply = match tag {
         BID => Request::from_bytes(data)
             .map_err(|e| e.to_string())
-            .and_then(|r| bid_reply(net, r, key, price, capacity, holds))
-            .map(|offer| offer.to_bytes().to_vec()),
+            .and_then(|r| bid_reply(net, r, seller, price, capacity, holds))
+            .map(|bid| bid.to_bytes()),
         RESERVE => ReservationRequest::from_bytes(data)
             .map_err(|e| e.to_string())
             .and_then(|r| {
@@ -614,6 +620,16 @@ mod tests {
     /// The built-in workshop network with its own manual clock at slot 20.
     fn net() -> Deployment {
         Deployment::workshop()
+    }
+
+    /// A workshop operator whose bids carry the workshop root's serving grant.
+    fn seller(seed: u8) -> Seller {
+        Seller::workshop(
+            [seed; 57],
+            dreggference_node::market_authority::local_endpoint("/operator.sock").unwrap(),
+            4_000_000_000,
+        )
+        .unwrap()
     }
 
     #[test]
@@ -651,7 +667,8 @@ mod tests {
             socket.set_nonblocking(true).unwrap();
             let (tx, rx) = mpsc::channel();
             workers.push(thread::spawn(move || {
-                let key = ReceiptPqKey::from_xi(&[30 + i as u8; 32]);
+                let seller = seller(30 + i as u8);
+                let key = seller.receipt_key();
                 let state = tempfile::tempdir().unwrap();
                 let mut holds =
                     super::super::capacity::Capacity::open(state.path(), key.pk_hash(), false, net().schedule)
@@ -676,7 +693,7 @@ mod tests {
                         .set_read_timeout(Some(Duration::from_secs(5)))
                         .unwrap();
                     let (tag, bytes) = recv(&mut stream, ReservationRequest::MAX_LEN).unwrap();
-                    answer(&net(), &mut stream, tag, &bytes, &key, price, capacity, &mut holds).unwrap();
+                    answer(&net(), &mut stream, tag, &bytes, &seller, price, capacity, &mut holds).unwrap();
                 }
             }));
             let pin = rx.recv().unwrap();
@@ -743,7 +760,8 @@ mod tests {
         assert_eq!(unsafe { libc::listen(blocked.as_raw_fd(), 0) }, 0);
         let _queued = std::os::unix::net::UnixStream::connect(&busy).unwrap();
         let listener = UnixListener::bind(&good).unwrap();
-        let key = ReceiptPqKey::from_xi(&[44; 32]);
+        let seller = seller(44);
+        let key = seller.receipt_key();
         let roster = dir.path().join("directory");
         fs::write(
             &roster,
@@ -784,7 +802,7 @@ mod tests {
             let (BID, body) = recv(&mut s, Request::LEN).unwrap() else {
                 panic!("expected bid")
             };
-            send(&mut s, BID, &quote(&net(), &body, &key, 3, 2).unwrap()).unwrap();
+            send(&mut s, BID, &quote(&net(), &body, &seller, 3, 2).unwrap()).unwrap();
         });
         let (chosen, _, _) = select(&net(), &roster, tender, policy).unwrap();
         let _ = release.send(());
@@ -800,8 +818,10 @@ mod tests {
         let second = root.path().join("next");
         let primary = UnixListener::bind(&first).unwrap();
         let fallback = UnixListener::bind(&second).unwrap();
-        let a = ReceiptPqKey::from_xi(&[78; 32]);
-        let b = ReceiptPqKey::from_xi(&[79; 32]);
+        let sa = seller(78);
+        let a = sa.receipt_key();
+        let sb = seller(79);
+        let b = sb.receipt_key();
         let payee = super::super::escrow::worker_root().unwrap();
         let directory = root.path().join("directory");
         let mut roster = String::new();
@@ -840,7 +860,7 @@ mod tests {
             };
             drop(primary);
             heard.recv_timeout(Duration::from_secs(2)).unwrap();
-            send(&mut s, BID, &quote(&net(), &bytes, &a, 1, 3).unwrap()).unwrap();
+            send(&mut s, BID, &quote(&net(), &bytes, &sa, 1, 3).unwrap()).unwrap();
         });
         let two = thread::spawn(move || {
             let state = tempfile::tempdir().unwrap();
@@ -867,7 +887,7 @@ mod tests {
                     assert!(!holds.available());
                     continue;
                 }
-                answer(&net(), &mut s, tag, &bytes, &b, 3, 3, &mut holds).unwrap();
+                answer(&net(), &mut s, tag, &bytes, &sb, 3, 3, &mut holds).unwrap();
             }
             assert!(!holds.available());
         });
@@ -917,7 +937,8 @@ mod tests {
 
     #[test]
     fn activation_rechecks_the_original_operator_terms_for_each_buyer() {
-        let key = ReceiptPqKey::from_xi(&[50; 32]);
+        let seller = seller(50);
+        let key = seller.receipt_key();
         let other = ReceiptPqKey::from_xi(&[51; 32]);
         let policy = BuyerPolicy {
             ticks: 3,
@@ -937,8 +958,8 @@ mod tests {
                 buyer: [id; 32],
                 deadline: 500,
             };
-            let bytes = quote(&net(), &tender.to_bytes(), &key, 3, 5).unwrap();
-            let signed = SignedOffer::from_bytes(&bytes).unwrap();
+            let bytes = quote(&net(), &tender.to_bytes(), &seller, 3, 5).unwrap();
+            let signed = ServedBid::from_bytes(&bytes).unwrap().bid;
             let pin = WorkerPin {
                 key_hash: key.pk_hash(),
                 payee: super::super::escrow::worker_root().unwrap(),
@@ -981,7 +1002,7 @@ mod tests {
             }
             let mut changed = tender;
             changed.policy[0] ^= 1;
-            assert!(quote(&net(), &changed.to_bytes(), &key, 3, 5).is_err());
+            assert!(quote(&net(), &changed.to_bytes(), &seller, 3, 5).is_err());
             prior = Some(signature);
         }
     }
@@ -1017,7 +1038,8 @@ mod tests {
     #[test]
     fn typed_bid_positions_and_acceptance_must_match_original_pins() -> super::super::Result<()> {
         let tmp = tempfile::tempdir()?;
-        let key = ReceiptPqKey::from_xi(&[71; 32]);
+        let seller = seller(71);
+        let key = seller.receipt_key();
         let mut holds = super::super::capacity::Capacity::open(tmp.path(), key.pk_hash(), false, net().schedule)?;
         let tender = Request {
             id: [1; 32],
@@ -1035,8 +1057,8 @@ mod tests {
             incumbent: None,
             switch_cost: 0,
         };
-        let ask = bid_reply(&net(), tender, &key, 3, 2, &holds)?;
-        let payee = ask.offer.payee;
+        let ask = bid_reply(&net(), tender, &seller, 3, 2, &holds)?;
+        let payee = ask.bid.offer.payee;
         let slots = vec![
             (
                 PathBuf::from("first"),
@@ -1078,7 +1100,7 @@ mod tests {
             },
         )?;
         let sig = hold_reply(&net(), &r, &key, 3, 2, &mut holds)?;
-        assert!(bid_reply(&net(), tender, &key, 3, 2, &holds).is_err());
+        assert!(bid_reply(&net(), tender, &seller, 3, 2, &holds).is_err());
         assert_eq!(hold_reply(&net(), &r, &key, 3, 2, &mut holds)?, sig);
         plan.verify_reservations(&[r.reservation()], &[sig], SLOT)?;
         Ok(())
@@ -1148,7 +1170,7 @@ mod tests {
             plan,
             0,
             Reservation {
-                operator: offer.attestation.pk_hash(dreggference_wire::receipt::sha256),
+                operator: offer.pk_hash(),
                 offer,
                 terms,
                 leaf,
@@ -1168,12 +1190,13 @@ mod tests {
     fn workshop_network_signs_the_slots_it_always_has() -> super::super::Result<()> {
         let net = net();
         let tmp = tempfile::tempdir()?;
-        let key = ReceiptPqKey::from_xi(&[72; 32]);
+        let seller = seller(72);
+        let key = seller.receipt_key();
         let mut holds =
             super::super::capacity::Capacity::open(tmp.path(), key.pk_hash(), false, net.schedule)?;
         assert_eq!(net.schedule.deadline(net.now()?)?, 500);
         let tender = tender_for(&net, 5, 500);
-        let ask = bid_reply(&net, tender, &key, 3, 2, &holds)?;
+        let ask = bid_reply(&net, tender, &seller, 3, 2, &holds)?;
         let fixed = Offer {
             request: tender,
             payee: super::super::escrow::worker_root()?,
@@ -1182,10 +1205,10 @@ mod tests {
             ready_at: 20,
             slots_per_tick: 1,
         };
-        assert_eq!(ask.offer, fixed);
+        assert_eq!(ask.bid.offer, fixed);
         // ML-DSA signing here is deterministic, so equal statements give equal bytes.
-        let resigned = fixed.sign(*key.pk(), |m, c| key.sign_message(m, c))?;
-        assert!(ask.to_bytes() == resigned.to_bytes());
+        let resigned = fixed.sign(ask.bid.signed.offer.clone(), *key.pk(), |m, c| key.sign_message(m, c))?;
+        assert!(ask.bid.to_bytes() == resigned.to_bytes());
         let pin = WorkerPin {
             key_hash: key.pk_hash(),
             payee: fixed.payee,
@@ -1233,7 +1256,8 @@ mod tests {
         };
         let (buyer, operator) = (party(1_000)?, party(1_002)?);
         let tmp = tempfile::tempdir()?;
-        let key = ReceiptPqKey::from_xi(&[73; 32]);
+        let seller = seller(73);
+        let key = seller.receipt_key();
         let open = |resume| {
             super::super::capacity::Capacity::open(
                 tmp.path(),
@@ -1246,12 +1270,12 @@ mod tests {
         let tender = tender_for(&buyer, 6, buyer.schedule.deadline(buyer.now()?)?);
         assert_eq!(tender.deadline, 1_400);
         // A tender written for another horizon is not this network's.
-        assert!(bid_reply(&operator, tender_for(&buyer, 7, 1_500), &key, 3, 2, &holds).is_err());
-        let ask = bid_reply(&operator, tender, &key, 3, 2, &holds)?;
-        assert_eq!((ask.offer.ready_at, ask.offer.slots_per_tick), (1_002, 2));
+        assert!(bid_reply(&operator, tender_for(&buyer, 7, 1_500), &seller, 3, 2, &holds).is_err());
+        let ask = bid_reply(&operator, tender, &seller, 3, 2, &holds)?;
+        assert_eq!((ask.bid.offer.ready_at, ask.bid.offer.slots_per_tick), (1_002, 2));
         let pin = WorkerPin {
             key_hash: key.pk_hash(),
-            payee: ask.offer.payee,
+            payee: ask.bid.offer.payee,
         };
         let rank = |net: &Deployment| {
             rank_replies(
@@ -1320,14 +1344,15 @@ mod tests {
         net.schedule.activation_slots = 4;
         net.schedule.horizon_slots = 100;
         let tmp = tempfile::tempdir()?;
-        let key = ReceiptPqKey::from_xi(&[74; 32]);
+        let seller = seller(74);
+        let key = seller.receipt_key();
         let mut holds =
             super::super::capacity::Capacity::open(tmp.path(), key.pk_hash(), false, net.schedule)?;
         let tender = tender_for(&net, 8, 120);
-        let ask = bid_reply(&net, tender, &key, 3, 2, &holds)?;
+        let ask = bid_reply(&net, tender, &seller, 3, 2, &holds)?;
         let pin = WorkerPin {
             key_hash: key.pk_hash(),
-            payee: ask.offer.payee,
+            payee: ask.bid.offer.payee,
         };
         let ranked = rank_replies(
             &net,
@@ -1514,14 +1539,15 @@ mod tests {
         // The hint's payee has no authority. An offer signed by the registered
         // key is taken only when it names the entry's payee itself.
         let net = net();
-        let operator = ReceiptPqKey::from_xi(&[81; 32]);
+        let operator_seller = seller(81);
+        let operator = operator_seller.receipt_key();
         let tender = tender_for(&net, 9, 500);
-        let offer = signed_quote(&net, tender, &operator, 3, 2)?;
+        let offer = signed_quote(&net, tender, &operator_seller, 3, 2)?;
         let hinted = WorkerPin {
             key_hash: operator.pk_hash(),
             payee: [9; 32],
         };
-        assert_ne!(offer.offer.payee, hinted.payee);
+        assert_ne!(offer.bid.offer.payee, hinted.payee);
         let rank = |pin| {
             rank_replies(
                 &net,
@@ -1533,7 +1559,7 @@ mod tests {
         };
         assert!(rank(hinted).is_err());
         assert!(rank(WorkerPin {
-            payee: offer.offer.payee,
+            payee: offer.bid.offer.payee,
             ..hinted
         })
         .is_ok());

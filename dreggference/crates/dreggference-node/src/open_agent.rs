@@ -68,6 +68,8 @@ use panzk_zkvm::{
 };
 use std::collections::BTreeMap;
 
+pub mod keeper;
+
 /// Weights with the plan and commitment their receipts name.
 pub struct OpenModel {
     model: BonsaiGgufModel,

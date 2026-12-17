@@ -195,7 +195,7 @@ impl SessionChallenge {
         {
             return Err("serving session does not match live funded lease".into());
         }
-        let operator_key = reservation.offer.attestation.pk;
+        let operator_key = *reservation.offer.pk();
         if !mldsa44_verify(&operator_key, &held, RESERVATION_DOMAIN, acceptance) {
             return Err("invalid operator capacity acceptance".into());
         }
@@ -346,7 +346,7 @@ mod tests {
             ready_at: 399,
             slots_per_tick: 1,
         }
-        .sign(*key.pk(), |m, c| key.sign_message(m, c))
+        .sign(crate::service_offer::fixture_standing(), *key.pk(), |m, c| key.sign_message(m, c))
         .unwrap();
         let plan = Plan {
             request,
@@ -494,7 +494,7 @@ mod tests {
                 request: signed.plan.request,
                 ..signed.offer.offer
             }
-            .sign(*key.pk(), |m, c| key.sign_message(m, c))
+            .sign(crate::service_offer::fixture_standing(), *key.pk(), |m, c| key.sign_message(m, c))
             .unwrap();
             let hold = signed
                 .plan

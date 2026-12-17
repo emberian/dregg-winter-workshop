@@ -99,13 +99,14 @@ export async function report(data: JsonObject, service: ServicePins = pins, sign
       detail: "chain_id" in service && state === "settlement_pending"
         ? "New orders reopen after the previous Ethereum payment settles." : detail };
   }
-  if (available !== true || status !== "ready" || typeof data.offer !== "string") return unavailable;
+  if (available !== true || status !== "ready" || typeof data.offer !== "string" || typeof data.serve_grant !== "string")
+    return unavailable;
   let offer: VerifiedOffer;
   try {
-    offer = await verifyOffer(data.offer, signal ?? AbortSignal.timeout(15_000));
+    offer = await verifyOffer(data.offer, data.serve_grant, signal ?? AbortSignal.timeout(15_000));
   } catch (error) {
     return { state: "mismatch", title: "Offer refused",
-      detail: `The Devnet registry does not confirm this worker's signed offer (${(error as Error).message}). Funding is disabled.` };
+      detail: `The Devnet registry or the serving root does not confirm this worker's signed offer (${(error as Error).message}). Funding is disabled.` };
   }
   if (!acceptsTerms(offer, service))
     return { state: "mismatch", title: "Offer mismatch",

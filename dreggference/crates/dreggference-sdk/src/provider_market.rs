@@ -7,6 +7,13 @@
 //! authenticate asks, not throughput, availability or delivered inference.
 //! Only the controller verifying a pass can release the next payment.
 //!
+//! A bid is the network's one signed offer: a `DRGOFFR1` offer
+//! ([`dreggference_wire::service_offer`]) whose quote answers the tender,
+//! signed by the operator's registered `ML-DSA-44` key. The market reads its
+//! lot ([`Offer`]) from the signed terms and checks nothing else about it; a
+//! buyer that discovers operators through the registry has checked the rest
+//! of the offer against the registry accounts first.
+//!
 //! Keep one authoritative Market with the controller. Persist its consumed
 //! IDs alongside awards. Providers must reserve their own capacity across
 //! unrelated buyers. This local policy cannot enforce global exclusivity.
@@ -14,8 +21,8 @@
 use dreggference_wire::{
     mldsa44::{mldsa44_verify, MLDSA44_PK_LEN, MLDSA44_SIG_LEN},
     pool5_payword::{Pool5PayWordChannelTerms, POOL5_PAYWORD_DEFAULT_MAX_STEPS},
-    pq_receipt::PqAttestation,
     receipt::sha256,
+    service_offer::{Quote, ServiceOffer, Settlement, SignedServiceOffer, MLDSA44_CTX},
 };
 use std::{
     cmp::Reverse,
@@ -32,9 +39,6 @@ pub mod workshop;
 pub use wire::{PreparedAward, ReservationRequest, MAX_BIDDERS, MAX_BIDS};
 
 type Digest = [u8; 32];
-const DOMAIN: &[u8] = b"dreggference/inference/offer/v1";
-const MAGIC: &[u8; 8] = b"DRGASK01";
-const BODY: usize = 8 + 7 * 32 + 4 * 8 + 4;
 const MAX: u32 = POOL5_PAYWORD_DEFAULT_MAX_STEPS as u32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +113,9 @@ pub struct WorkerPin {
     pub payee: Digest,
 }
 
+/// The lot a bid offers for one tender, as its signed `DRGOFFR1` terms state it: `capacity`
+/// ticks (`max_ticks`) at `unit_price` to `payee` (`payee_owner`), from slot `ready_at` at
+/// `slots_per_tick`, for the tender `request`, whose asset is the offer's Pool5 settlement's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Offer {
     pub request: Request,
@@ -125,6 +132,7 @@ impl Offer {
             || self.payee == [0; 32]
             || self.payee == self.request.buyer
             || self.capacity == 0
+            || self.capacity > u32::from(u16::MAX)
             || self.unit_price == 0
             || self.slots_per_tick == 0
             || self.ready_at >= self.request.deadline
@@ -134,115 +142,128 @@ impl Offer {
         Ok(())
     }
 
-    fn body(&self) -> [u8; BODY] {
-        let r = self.request;
-        let mut out = [0; BODY];
-        out[..8].copy_from_slice(MAGIC);
-        for (chunk, word) in out[8..232].chunks_exact_mut(32).zip([
-            r.id,
-            r.model_plan,
-            r.policy,
-            r.scope,
-            r.asset,
-            r.buyer,
-            self.payee,
-        ]) {
-            chunk.copy_from_slice(&word);
+    /// The lot a quoted offer states. One tick is one token.
+    pub fn of(o: &ServiceOffer) -> Result<Self, MarketError> {
+        let (Some(q), Settlement::SolanaPool5 { asset, .. }) = (o.quote, o.settlement) else {
+            return Err(MarketError::InvalidOffer);
+        };
+        if o.ticks_per_token != 1 {
+            return Err(MarketError::InvalidOffer);
         }
-        out[232..240].copy_from_slice(&r.deadline.to_le_bytes());
-        out[240..248].copy_from_slice(&self.unit_price.to_le_bytes());
-        out[248..252].copy_from_slice(&self.capacity.to_le_bytes());
-        out[252..260].copy_from_slice(&self.ready_at.to_le_bytes());
-        out[260..].copy_from_slice(&self.slots_per_tick.to_le_bytes());
-        out
+        let offer = Self {
+            request: Request {
+                id: q.request,
+                model_plan: q.model_plan,
+                policy: q.policy,
+                scope: q.scope,
+                asset,
+                buyer: q.buyer,
+                deadline: q.deadline,
+            },
+            payee: o.payee_owner,
+            unit_price: u64::try_from(o.unit_price).map_err(|_| MarketError::InvalidOffer)?,
+            capacity: u32::from(o.max_ticks),
+            ready_at: q.ready_at,
+            slots_per_tick: q.slots_per_tick,
+        };
+        offer.validate()?;
+        Ok(offer)
     }
 
-    /// The node's ReceiptPqKey supplies the signing closure. The SDK
-    /// never receives the provider's secret key.
+    /// The operator's standing offer `standing` (its deployment, identity, model, endpoints,
+    /// Pool5 pool and validity window) as a bid of this lot: the quote, price, capacity and
+    /// payee are this lot's, the asset the tender's.
+    pub fn bid(self, standing: ServiceOffer) -> Result<ServiceOffer, MarketError> {
+        self.validate()?;
+        let Settlement::SolanaPool5 { pool, .. } = standing.settlement else {
+            return Err(MarketError::InvalidOffer);
+        };
+        let r = self.request;
+        let bid = ServiceOffer {
+            settlement: Settlement::SolanaPool5 { pool, asset: r.asset },
+            payee_owner: self.payee,
+            unit_price: u128::from(self.unit_price),
+            max_ticks: u16::try_from(self.capacity).map_err(|_| MarketError::InvalidOffer)?,
+            ticks_per_token: 1,
+            quote: Some(Quote {
+                request: r.id,
+                model_plan: r.model_plan,
+                policy: r.policy,
+                scope: r.scope,
+                buyer: r.buyer,
+                deadline: r.deadline,
+                ready_at: self.ready_at,
+                slots_per_tick: self.slots_per_tick,
+            }),
+            ..standing
+        };
+        if Self::of(&bid)? != self {
+            return Err(MarketError::InvalidOffer);
+        }
+        Ok(bid)
+    }
+
+    /// Sign this lot as a bid under `standing` with the operator's `ML-DSA-44` key `pk`. The
+    /// node's ReceiptPqKey supplies the signing closure; the SDK never receives the secret key.
     pub fn sign(
         self,
+        standing: ServiceOffer,
         pk: [u8; MLDSA44_PK_LEN],
         sign: impl FnOnce(&[u8], &[u8]) -> Option<[u8; MLDSA44_SIG_LEN]>,
     ) -> Result<SignedOffer, MarketError> {
-        self.validate()?;
-        let signature = sign(&self.body(), DOMAIN).ok_or(MarketError::BadSignature)?;
+        let offer = self.bid(standing)?;
+        let signature =
+            sign(&SignedServiceOffer::message(&offer, &pk), MLDSA44_CTX).ok_or(MarketError::BadSignature)?;
         Ok(SignedOffer {
             offer: self,
-            attestation: PqAttestation { pk, signature },
+            signed: SignedServiceOffer { offer, mldsa44_pk: pk, signature },
         })
     }
 }
 
+/// A bid: a signed `DRGOFFR1` offer with a quote, and the lot it states.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedOffer {
     pub offer: Offer,
-    pub attestation: PqAttestation,
+    pub signed: SignedServiceOffer,
 }
 
 impl SignedOffer {
-    pub const LEN: usize = BODY + PqAttestation::LEN;
-
-    pub fn to_bytes(&self) -> [u8; Self::LEN] {
-        let mut out = [0; Self::LEN];
-        out[..BODY].copy_from_slice(&self.offer.body());
-        out[BODY..BODY + MLDSA44_PK_LEN].copy_from_slice(&self.attestation.pk);
-        out[BODY + MLDSA44_PK_LEN..].copy_from_slice(&self.attestation.signature);
-        out
+    /// The `DRGOFFR1` wire bytes.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        self.signed.to_bytes()
     }
 
-    /// Strict framing only. Verify the decoded ask against the buyer's
+    /// Strict framing only. Verify the decoded bid against the buyer's
     /// independent pins and request before assigning capacity.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, MarketError> {
-        if bytes.len() != Self::LEN || !bytes.starts_with(MAGIC) {
-            return Err(MarketError::InvalidWire);
-        }
-        let word = |i: usize| bytes[i..i + 32].try_into().unwrap();
-        let number = |i: usize| u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
-        let offer = Offer {
-            request: Request {
-                id: word(8),
-                model_plan: word(40),
-                policy: word(72),
-                scope: word(104),
-                asset: word(136),
-                buyer: word(168),
-                deadline: number(232),
-            },
-            payee: word(200),
-            unit_price: number(240),
-            capacity: u32::from_le_bytes(bytes[248..252].try_into().unwrap()),
-            ready_at: number(252),
-            slots_per_tick: number(260),
-        };
-        offer.validate()?;
-        Ok(Self {
-            offer,
-            attestation: PqAttestation {
-                pk: bytes[BODY..BODY + MLDSA44_PK_LEN].try_into().unwrap(),
-                signature: bytes[BODY + MLDSA44_PK_LEN..].try_into().unwrap(),
-            },
-        })
+        let signed = SignedServiceOffer::from_bytes(bytes).map_err(|_| MarketError::InvalidWire)?;
+        Ok(Self { offer: Offer::of(&signed.offer)?, signed })
+    }
+
+    /// The operator's `ML-DSA-44` key, which signs the bid and its reservation acceptances.
+    pub fn pk(&self) -> &[u8; MLDSA44_PK_LEN] {
+        &self.signed.mldsa44_pk
+    }
+
+    /// SHA-256 of [`Self::pk`]: what a buyer's pin and the registry identity name.
+    pub fn pk_hash(&self) -> Digest {
+        self.signed.mldsa44_pk_hash()
     }
 
     pub fn verify(&self, request: &Request, pin: WorkerPin, now: u64) -> Result<(), MarketError> {
-        self.offer.validate()?;
+        if Offer::of(&self.signed.offer)? != self.offer {
+            return Err(MarketError::InvalidOffer);
+        }
         if self.offer.request != *request || now >= request.deadline {
             return Err(MarketError::BadRequest);
         }
-        if self.offer.payee != pin.payee || self.attestation.pk_hash(sha256) != pin.key_hash {
+        if self.offer.payee != pin.payee || self.pk_hash() != pin.key_hash {
             return Err(MarketError::InvalidPins);
         }
         #[cfg(test)]
         OFFER_CHECKS.with(|count| count.set(count.get() + 1));
-        if !mldsa44_verify(
-            &self.attestation.pk,
-            &self.offer.body(),
-            DOMAIN,
-            &self.attestation.signature,
-        ) {
-            return Err(MarketError::BadSignature);
-        }
-        Ok(())
+        self.signed.verify_signature().map_err(|_| MarketError::BadSignature)
     }
 }
 
@@ -375,7 +396,7 @@ impl Plan {
                 return Err(MarketError::InvalidReservation);
             }
             let digest = self.reservation_digest(i, r, now)?;
-            if !mldsa44_verify(&r.offer.attestation.pk, &digest, RESERVATION_DOMAIN, sig) {
+            if !mldsa44_verify(r.offer.pk(), &digest, RESERVATION_DOMAIN, sig) {
                 return Err(MarketError::BadSignature);
             }
         }
@@ -568,7 +589,7 @@ impl Market {
         let mut conflicts = BTreeSet::new();
         for frame in offers {
             let signed = frame.borrow();
-            let Some(&i) = priorities.get(&signed.attestation.pk_hash(sha256)) else {
+            let Some(&i) = priorities.get(&signed.pk_hash()) else {
                 continue;
             };
             if conflicts.contains(&i)
@@ -701,6 +722,36 @@ mod tests {
 
     mod wire_tests;
 
+    /// Every bid of these tests is made under this standing offer: the deployment's program
+    /// `[1; 32]`, cluster `[2; 32]` and pool `[3; 32]`, one session endpoint.
+    pub(super) fn standing() -> ServiceOffer {
+        let mut endpoints = Vec::new();
+        dreggference_wire::operator_endpoint::push_entry(
+            &mut endpoints,
+            dreggference_wire::operator_endpoint::kind::SESSION,
+            b"wss://operator.example/market",
+        )
+        .unwrap();
+        ServiceOffer {
+            program_id: [1; 32],
+            cluster_genesis: [2; 32],
+            operator: [5; 32],
+            model_id: 1,
+            model_root: [6; 32],
+            model_sha256: [7; 32],
+            endpoints,
+            settlement: Settlement::SolanaPool5 { pool: [3; 32], asset: [0; 32] },
+            payee_owner: [8; 32],
+            unit_price: 1,
+            max_ticks: 1,
+            ticks_per_token: 1,
+            worker_ed448_pk: [9; 57],
+            issued_unix_s: 1_800_000_000,
+            expires_unix_s: 1_800_000_060,
+            quote: None,
+        }
+    }
+
     fn request() -> Request {
         Request {
             id: [1; 32],
@@ -748,7 +799,7 @@ mod tests {
 
     fn sign(i: usize, offer: Offer) -> SignedOffer {
         offer
-            .sign(*key(i).pk(), |m, c| key(i).sign_message(m, c))
+            .sign(standing(), *key(i).pk(), |m, c| key(i).sign_message(m, c))
             .unwrap()
     }
 
@@ -835,7 +886,7 @@ mod tests {
     fn exact_wire_scope_and_operator_pins() {
         let bid = sign(0, offer(0, 2, 5));
         let wire = bid.to_bytes();
-        assert_eq!(wire.len(), 4000);
+        assert!(wire.starts_with(b"DRGOFFR1"));
         let decoded = SignedOffer::from_bytes(&wire).unwrap();
         assert_eq!(decoded, bid);
         let pin = pins()[0];
@@ -845,25 +896,9 @@ mod tests {
         extra.push(0);
         assert!(SignedOffer::from_bytes(&extra).is_err());
         assert!(SignedOffer::from_bytes(&wire[..wire.len() - 1]).is_err());
-        // One mutation in every signed field, the public key and signature.
-        for byte in [
-            0,
-            8,
-            40,
-            72,
-            104,
-            136,
-            168,
-            200,
-            232,
-            240,
-            248,
-            252,
-            260,
-            BODY,
-            BODY + MLDSA44_PK_LEN,
-        ] {
-            let mut altered = wire;
+        // A change anywhere in the signed body, the public key or the signature.
+        for byte in (0..wire.len()).step_by(37).chain([wire.len() - 1]) {
+            let mut altered = wire.clone();
             altered[byte] ^= 1;
             assert!(SignedOffer::from_bytes(&altered)
                 .and_then(|b| b.verify(&request(), pin, 400))
@@ -1034,7 +1069,7 @@ mod tests {
             MAX, 16,
             "review award search bound if registered channel size changes"
         );
-        let abundant = [0, 1].map(|i| sign(i, offer(i, 1, u32::MAX)));
+        let abundant = [0, 1].map(|i| sign(i, offer(i, 1, u32::from(u16::MAX))));
         let all = award(
             BuyerPolicy {
                 ticks: u32::MAX,
@@ -1087,7 +1122,7 @@ mod tests {
             incumbent: Some(pins()[2].key_hash),
             switch_cost: u64::MAX,
         };
-        let huge = sign(1, offer(1, u64::MAX, u32::MAX));
+        let huge = sign(1, offer(1, u64::MAX, u32::from(u16::MAX)));
         let late = sign(
             0,
             Offer {
@@ -1097,7 +1132,7 @@ mod tests {
         );
         let plan = award(p, &[late, huge]);
         assert_eq!((plan.reserved, plan.leases[0].ticks), (u64::MAX, 1));
-        let abundant = award(p, &[sign(0, offer(0, 1, u32::MAX))]);
+        let abundant = award(p, &[sign(0, offer(0, 1, u32::from(u16::MAX)))]);
         assert_eq!(abundant.leases[0].ticks, MAX);
     }
 }

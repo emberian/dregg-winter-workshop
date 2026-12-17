@@ -248,9 +248,18 @@ fn check_close(
         // The independently verified auction retained the winning bid in
         // buyer custody. Match the grant to that bid, including the job ID.
         let award = fs::read(dir.join("award"))?;
+        // The award is the nonce, then each bid after its length (`u16`), then the signature.
         let bid = grant.reservation.offer.to_bytes();
-        let offset = 32 + usize::from(state[0] == 45) * bid.len();
-        if award.get(offset..offset + bid.len()) != Some(bid.as_slice()) {
+        let mut rest = award.get(32..).ok_or("short award")?;
+        let mut bids = Vec::with_capacity(2);
+        for _ in 0..2 {
+            let (len, tail) = rest.split_first_chunk::<2>().ok_or("short award")?;
+            let (frame, tail) =
+                tail.split_at_checked(usize::from(u16::from_le_bytes(*len))).ok_or("short award")?;
+            bids.push(frame);
+            rest = tail;
+        }
+        if bids[usize::from(state[0] == 45)] != bid.as_slice() {
             return Err("grant differs from signed suffix bid".into());
         }
     }

@@ -32,7 +32,7 @@ fn award() -> (Plan, [Terms; 2]) {
             ready_at: NOW,
             slots_per_tick: 1,
         }
-        .sign(*keys[i].pk(), |msg, context| {
+        .sign(crate::operator::standing(i, [0x5d; 57], pins[i].payee), *keys[i].pk(), |msg, context| {
             keys[i].sign_message(msg, context)
         })
         .unwrap()

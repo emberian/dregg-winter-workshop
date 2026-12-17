@@ -184,3 +184,32 @@ impl Registry {
         }
     }
 }
+
+/// The standing offer of an operator no registry lists, for tests that sign market bids
+/// ([`dreggference_sdk::provider_market::Offer::sign`]): the fixture deployment (program
+/// `[1; 32]`, cluster `[2; 32]`, pool `[3; 32]`) and a session endpoint under the reserved
+/// `.invalid` domain.
+#[cfg(test)]
+pub(crate) fn fixture_standing() -> ServiceOffer {
+    let mut endpoints = Vec::new();
+    dreggference_wire::operator_endpoint::push_entry(&mut endpoints, kind::SESSION, b"wss://operator.invalid/test")
+        .expect("one short entry");
+    ServiceOffer {
+        program_id: [1; 32],
+        cluster_genesis: [2; 32],
+        operator: [5; 32],
+        model_id: 1,
+        model_root: [6; 32],
+        model_sha256: [7; 32],
+        endpoints,
+        settlement: dreggference_wire::service_offer::Settlement::SolanaPool5 { pool: [3; 32], asset: [0; 32] },
+        payee_owner: [8; 32],
+        unit_price: 1,
+        max_ticks: 1,
+        ticks_per_token: 1,
+        worker_ed448_pk: [9; 57],
+        issued_unix_s: 1_800_000_000,
+        expires_unix_s: 1_800_000_060,
+        quote: None,
+    }
+}

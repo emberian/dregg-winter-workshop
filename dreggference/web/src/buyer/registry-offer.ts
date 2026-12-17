@@ -2,9 +2,11 @@
 // The page knows the deployment (program and genesis) and nothing about any operator: the
 // operator's keys, bond, model root and endpoints are read from the chain, and the offer is
 // accepted only if it is signed by the registered ML-DSA-44 key and agrees with all of them.
-// The gateway that relays the offer cannot change one that passes.
+// The gateway that relays the offer cannot change one that passes, and the operator's authority
+// to serve the model is its serving grant from the deployment's serving root, checked here too.
 import { base64ToBytes, base58ToBytes, hexToBytes, textBytes, u64le } from "../encoding";
 import { DEVNET_GENESIS, PROGRAM, programAddress } from "../pool5-deployment";
+import { serveRoot } from "../site";
 import { VaultWasm } from "../vault";
 import { base58, checkGenesis, rpc, type Context } from "./funding-chain";
 
@@ -51,9 +53,10 @@ function registryData(account: Account | undefined): Uint8Array {
   return base64ToBytes(account.data[0]);
 }
 
-/** Accept the hex offer of a `ready` worker report, or throw the reason it is refused. */
-export async function verifyOffer(offerHex: string, signal: AbortSignal): Promise<VerifiedOffer> {
+/** Accept the hex offer and serving grant of a `ready` worker report, or throw the reason it is refused. */
+export async function verifyOffer(offerHex: string, grantHex: string, signal: AbortSignal): Promise<VerifiedOffer> {
   const wire = hexToBytes(offerHex);
+  const serving = { grant: hexToBytes(grantHex), root: hexToBytes(serveRoot()) };
   const wasm = await offerVault();
   const { operator, modelId } = await wasm.offerSubject(wire);
   await checkGenesis(signal);
@@ -70,6 +73,6 @@ export async function verifyOffer(offerHex: string, signal: AbortSignal): Promis
   const [config, identity, bond, model, endpoint] = read.value.map(registryData) as
     [Uint8Array, Uint8Array, Uint8Array, Uint8Array, Uint8Array];
   const json = await wasm.verifyOffer(wire, base58ToBytes(PROGRAM), base58ToBytes(DEVNET_GENESIS),
-    { config, identity, bond, model, endpoint }, Math.floor(Date.now() / 1000));
+    { config, identity, bond, model, endpoint }, serving, Math.floor(Date.now() / 1000));
   return JSON.parse(json) as VerifiedOffer;
 }

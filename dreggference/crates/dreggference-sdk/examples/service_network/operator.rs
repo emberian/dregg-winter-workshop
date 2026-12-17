@@ -17,7 +17,10 @@ use dreggference_sdk::{
     },
 };
 use dreggference_wire::{
+    dregg_id::ed448::Ed448SigningKey,
     mldsa44::mldsa44_verify,
+    operator_endpoint::{kind, push_entry},
+    service_offer::{ServiceOffer, Settlement, SignedServiceOffer},
     pool5::{pool5_scope, POOL5_QUAD_DEPTH},
     pool_spend::{quad_path_root, QuadStep},
     receipt::sha256,
@@ -45,6 +48,33 @@ fn read<const N: usize>(input: &mut impl Read) -> io::Result<[u8; N]> {
     let mut bytes = [0; N];
     input.read_exact(&mut bytes)?;
     Ok(bytes)
+}
+
+/// The standing offer fixture operator `index` bids under: the fixture deployment (program
+/// `[1; 32]`, cluster `[2; 32]`, pool `[3; 32]`), its Ed448 identity `worker_ed448_pk` and its
+/// payee, reached over its parent's pipe, which the session endpoint under the reserved
+/// `.invalid` domain says.
+pub fn standing(index: usize, worker_ed448_pk: [u8; 57], payee: Word) -> ServiceOffer {
+    let mut endpoints = Vec::new();
+    push_entry(&mut endpoints, kind::SESSION, b"wss://operator.invalid/pipe").expect("one short entry");
+    ServiceOffer {
+        program_id: [1; 32],
+        cluster_genesis: [2; 32],
+        operator: [80 + index as u8; 32],
+        model_id: 1,
+        model_root: [0x5b; 32],
+        model_sha256: [0x5c; 32],
+        endpoints,
+        settlement: Settlement::SolanaPool5 { pool: [3; 32], asset: QUOTE },
+        payee_owner: payee,
+        unit_price: 1,
+        max_ticks: 1,
+        ticks_per_token: 1,
+        worker_ed448_pk,
+        issued_unix_s: 1_800_000_000,
+        expires_unix_s: 1_800_000_060,
+        quote: None,
+    }
 }
 
 fn payee(index: usize) -> Result<Word, String> {
@@ -96,6 +126,31 @@ impl Process {
         }
     }
 
+    /// A bid: the reply is its length (`u16`) and its `DRGOFFR1` bytes.
+    fn call_bid(&mut self, body: &[u8]) -> Result<Vec<u8>, String> {
+        let len = u32::try_from(body.len()).map_err(|_| "oversize operator request")?;
+        let bytes = body.to_vec();
+        self.transact(Duration::from_secs(60), move |input, output| {
+            input.write_all(&[BID])?;
+            input.write_all(&len.to_le_bytes())?;
+            input.write_all(&bytes)?;
+            input.flush()?;
+            match read::<1>(output)?[0] {
+                REFUSED => Ok(None),
+                BID => {
+                    let n = usize::from(u16::from_le_bytes(read(output)?));
+                    if n > SignedServiceOffer::MAX_LEN {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    let mut bid = vec![0; n];
+                    output.read_exact(&mut bid)?;
+                    Ok(Some(bid))
+                }
+                _ => Err(io::ErrorKind::InvalidData.into()),
+            }
+        })?
+        .ok_or_else(|| "operator refused proposal".to_string())
+    }
     fn call<const N: usize>(&mut self, op: u8, body: &[u8]) -> Result<[u8; N], String> {
         let len = u32::try_from(body.len()).map_err(|_| "oversize operator request")?;
         let bytes = Zeroizing::new(body.to_vec());
@@ -168,7 +223,7 @@ impl Operator {
         let bytes = self
             .process
             .borrow_mut()
-            .call::<{ SignedOffer::LEN }>(BID, &request.to_bytes())?;
+            .call_bid(&request.to_bytes())?;
         let offer = SignedOffer::from_bytes(&bytes).map_err(|e| e.to_string())?;
         offer
             .verify(request, self.pin, SLOT)
@@ -299,7 +354,7 @@ impl Activation {
             return Err("activation opening mismatch".into());
         }
         let digest = activation_digest(offer, hold_digest, opening.leaf, opening.index, slot, root);
-        if !mldsa44_verify(&offer.attestation.pk, &digest, ACT_DOMAIN, &self.0) {
+        if !mldsa44_verify(offer.pk(), &digest, ACT_DOMAIN, &self.0) {
             return Err("wrong activation signature".into());
         }
         Ok(digest)
@@ -315,6 +370,7 @@ struct Held {
 struct Signer {
     index: usize,
     key: ReceiptPqKey,
+    ed448: [u8; 57],
     payee: Word,
     plan: Word,
     quoted: Option<SignedOffer>,
@@ -326,10 +382,12 @@ impl Signer {
     fn new(index: usize, plan: Word) -> Result<Self, String> {
         let payee = payee(index)?;
         let seed =
-            Zeroizing::new(draw_os_bytes::<32>().map_err(|_| "operator entropy unavailable")?);
+            Zeroizing::new(draw_os_bytes::<57>().map_err(|_| "operator entropy unavailable")?);
+        let identity = Ed448SigningKey::from_seed(*seed);
         Ok(Self {
             index,
-            key: ReceiptPqKey::from_xi(&seed),
+            key: ReceiptPqKey::from_ed448(&identity),
+            ed448: identity.verifying_key().0,
             payee,
             plan,
             quoted: None,
@@ -364,7 +422,7 @@ impl Signer {
             slots_per_tick: 1,
         };
         let signed = offer
-            .sign(*self.key.pk(), |m, c| self.key.sign_message(m, c))
+            .sign(standing(self.index, self.ed448, self.payee), *self.key.pk(), |m, c| self.key.sign_message(m, c))
             .map_err(|e| e.to_string())?;
         self.quoted = Some(signed.clone());
         Ok(signed)
@@ -498,7 +556,10 @@ pub fn serve() -> super::Result<()> {
             BID => Request::from_bytes(&frame)
                 .map_err(|e| e.to_string())
                 .and_then(|r| signer.quote(r))
-                .map(|s| s.to_bytes().to_vec()),
+                .map(|s| {
+                    let wire = s.to_bytes();
+                    [(wire.len() as u16).to_le_bytes().as_slice(), &wire].concat()
+                }),
             RESERVE => signer.reserve(&frame).map(|s| s.to_vec()),
             ACTIVATE => signer.activate(&frame).map(|s| s.to_vec()),
             _ => unreachable!(),

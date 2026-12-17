@@ -139,6 +139,7 @@ fn an_operator_enrols_from_nothing_and_its_signed_offer_checks_against_the_regis
         worker_ed448_pk: ed448.verifying_key().0,
         issued_unix_s: issued,
         expires_unix_s: issued + 60,
+        quote: None,
     };
     let wire = signer.sign(offer.clone()).unwrap().to_bytes();
     let accepted = registry.accept_report(&rpc, &report(&wire), now()).unwrap();

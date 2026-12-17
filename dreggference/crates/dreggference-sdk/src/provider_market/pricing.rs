@@ -334,7 +334,7 @@ mod tests {
     struct Roster {
         request: Request,
         pins: Vec<WorkerPin>,
-        frames: Vec<[u8; SignedOffer::LEN]>,
+        frames: Vec<Vec<u8>>,
     }
 
     impl Roster {
@@ -366,7 +366,7 @@ mod tests {
                         ready_at,
                         slots_per_tick,
                     }
-                    .sign(*key.pk(), |m, c| key.sign_message(m, c))
+                    .sign(super::super::tests::standing(), *key.pk(), |m, c| key.sign_message(m, c))
                     .unwrap()
                     .to_bytes(),
                 );
@@ -616,11 +616,12 @@ mod tests {
         assert_eq!(
             a.negotiation_bytes,
             2 * (Request::LEN
-                + SignedOffer::LEN
+                + r.frames[0].len()
                 + ReservationRequest::MAX_LEN
                 + std::mem::size_of::<Acceptance>()) as u64
         );
-        r.frames[0][SignedOffer::LEN - 1] ^= 1;
+        let last = r.frames[0].len() - 1;
+        r.frames[0][last] ^= 1;
         assert_eq!(
             preview(&r),
             Err(MarketError::NoCompleteLot { available: 5 })

@@ -281,7 +281,7 @@ pub fn check_delivery(
 ) -> Result<(), String> {
     let digest = delivery_digest(r, funding, wire)?;
     if !dreggference_wire::mldsa44::mldsa44_verify(
-        &r.offer.attestation.pk,
+        r.offer.pk(),
         &digest,
         ACK_DOMAIN,
         ack,
@@ -371,7 +371,7 @@ mod tests {
             ready_at: NOW,
             slots_per_tick: 2,
         }
-        .sign(*key.pk(), |m, c| key.sign_message(m, c))
+        .sign(crate::service_offer::fixture_standing(), *key.pk(), |m, c| key.sign_message(m, c))
         .unwrap();
         let plan = Market::default()
             .award(

@@ -314,6 +314,7 @@ fn sign(spec: &Value) -> Result<Value> {
             worker_ed448_pk: Ed448SigningKey::from_seed(signer_seed).verifying_key().0,
             issued_unix_s: uint(o, "issued_unix_s")?,
             expires_unix_s: uint(o, "expires_unix_s")?,
+            quote: None,
         };
         let signed = OfferSigner::from_ed448_seed(&signer_seed)
             .sign(offer)

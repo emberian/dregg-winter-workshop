@@ -97,7 +97,7 @@ impl Proposal<'_> {
     /// with the exact output commitment from the locally prepared spend.
     pub fn verify(&self, obs: Observation<'_>, receipt: &Acceptance) -> Result<Digest, String> {
         let digest = self.checked(obs, obs.slot)?;
-        if !mldsa44_verify(&self.offer.attestation.pk, &digest, DOMAIN, receipt) {
+        if !mldsa44_verify(self.offer.pk(), &digest, DOMAIN, receipt) {
             return Err("wrong reservation signature".into());
         }
         Ok(digest)
@@ -442,7 +442,7 @@ impl<'a> Queue<'a> {
             return Err("lease exceeds operator retention horizon".into());
         }
         let digest = p.checked(obs, obs.slot)?;
-        if self.signer.pk() != &p.offer.attestation.pk
+        if self.signer.pk() != p.offer.pk()
             || p.activate_before - obs.slot > self.max_hold
         {
             return Err("wrong operator or excessive hold".into());
@@ -862,7 +862,7 @@ mod tests {
                 ready_at: 550,
                 slots_per_tick: 5,
             }
-            .sign(*key.pk(), |m, c| key.sign_message(m, c))
+            .sign(crate::service_offer::fixture_standing(), *key.pk(), |m, c| key.sign_message(m, c))
             .unwrap();
             let policy = BuyerPolicy {
                 ticks: 3,
