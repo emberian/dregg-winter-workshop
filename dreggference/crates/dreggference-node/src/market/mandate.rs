@@ -62,6 +62,18 @@ fn route(socket: Option<&Path>, key: Word, payee: Word) -> Word {
     ])
 }
 
+/// The route of an operator a registry roster lists: its receipt key, its Solana key and where
+/// it is reached. Its payee is the one its bid names, taken only when the registry accepts the
+/// bid ([`directory::check_registered`]).
+fn registered_route(socket: &Path, key: Word, operator: Word) -> Word {
+    sha256(&[
+        b"market/route/registered/v1",
+        &key,
+        &operator,
+        socket.as_os_str().as_encoded_bytes(),
+    ])
+}
+
 fn domain(
     request: &PurchaseRequest,
     tender: Word,
@@ -112,13 +124,12 @@ impl Pending {
                 .into_iter()
                 .filter(|(_, pin)| selected.is_none_or(|id| id == pin.key_hash()))
                 .map(|(path, pin)| match pin {
-                    directory::Pin::Pinned(pin) => Ok(route(Some(&path), pin.key_hash, pin.payee)),
-                    // A registered operator's payee is known only from its bid.
-                    directory::Pin::Registered { .. } => {
-                        Err("a mandate pins each route's payee: issue it over a trusted directory")
+                    directory::Pin::Pinned(pin) => route(Some(&path), pin.key_hash, pin.payee),
+                    directory::Pin::Registered { operator, key_hash } => {
+                        registered_route(&path, key_hash, operator)
                     }
                 })
-                .collect::<std::result::Result<Vec<_>, _>>()?
+                .collect::<Vec<_>>()
         } else {
             vec![route(
                 None,
@@ -156,6 +167,21 @@ impl Pending {
         socket: Option<&Path>,
     ) -> Result<u64> {
         directory::check_selection(super::net(), r)?;
+        let pinned = self
+            .mandate
+            .routes
+            .contains(&route(socket, r.operator, r.terms.payee_owner_root));
+        let registered = !pinned
+            && socket.is_some_and(|socket| {
+                self.mandate.routes.contains(&registered_route(
+                    socket,
+                    r.operator,
+                    r.offer.signed.offer.operator,
+                ))
+            });
+        if registered {
+            directory::check_registered(super::net(), &r.offer)?;
+        }
         let policy = quotes::policy(request.max_ticks, self.mandate.max_price, request.budget)?;
         r.plan.check_budget(&policy)?;
         let amount = request.reservation()?;
@@ -167,10 +193,7 @@ impl Pending {
                 request.buyer,
                 request.expiry_slot,
             )
-            || !self
-                .mandate
-                .routes
-                .contains(&route(socket, r.operator, r.terms.payee_owner_root))
+            || !(pinned || registered)
             || self.domain
                 != domain(
                     request,

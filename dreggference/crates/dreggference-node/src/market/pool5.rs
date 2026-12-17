@@ -360,7 +360,11 @@ pub(super) fn reopen(dir: &Path, r: &ReservationRequest, read_only: bool) -> Res
             .map_err(|_| "invalid funded.slot")?,
     );
     if read_only {
-        return Ok(grant.recorded(&pool()?.pool, floor.min(terms.expiry_slot.saturating_sub(1)))?);
+        // The live run dated every statement of its controller at a network slot no later than
+        // now and before the channel's expiry: a retained result replays at that slot.
+        let now = net().now()?;
+        let slot = floor.max(now).min(terms.expiry_slot.saturating_sub(1));
+        return Ok(grant.recorded(&pool()?.pool, slot)?);
     }
     Ok(grant.admit(&pool()?.pool, &mut chain()?, terms, floor)?.0)
 }

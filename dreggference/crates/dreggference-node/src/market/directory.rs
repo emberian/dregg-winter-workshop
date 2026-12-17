@@ -141,6 +141,22 @@ fn registry(net: &Deployment) -> Result<service_offer::Registry, String> {
     })
 }
 
+/// That the registry of `net`'s registry roster, as it reads now, accepts `bid`'s signed offer
+/// at the time the bid was signed ([`service_offer::Registry::verify`]), with the roster's least
+/// bond: its signer is the registered receipt key of the operator it names, whose payee it then
+/// names. The bid's freshness was checked when it was ranked; a reservation made on it is
+/// rechecked here from its own bytes, when it is made and whenever a buyer resumes it.
+pub(super) fn check_registered(net: &Deployment, bid: &SignedOffer) -> Result<(), String> {
+    let Roster::Registry { min_bond } = &net.roster else {
+        return Err("a registered route outside a registry roster".into());
+    };
+    let chain = net.chain()?;
+    registry(net)?
+        .verify(&chain, &bid.signed.to_bytes(), *min_bond, bid.signed.offer.issued_unix_s)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 /// The admitted operators whose endpoint record names an iroh route, largest bond first, at
 /// most [`MAX_BIDDERS`].
 fn registered(
