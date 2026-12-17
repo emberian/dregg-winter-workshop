@@ -1,8 +1,9 @@
 //! High-throughput SIMD `RowBinExtRegion` gadgets for flat `SpineStep` recursive verification:
-//! 1. Sum-check chains: degree-2 (`[c0, c2]`), Gruen (`[c1, c2]`), degree-3 Lagrange
-//!    (`[p0, p2, p3]`) and degree-3 monomial (`[c0, c2, c3]`);
-//! 2. [`SumcheckHighDegLayout`]: degree-8 (`bshout.prod`) and degree-9 (`SelfShout.prod`) Lagrange
-//!    chains using zero-mul char-2 pair polynomials `q_m(r) = r^2 ^ r ^ C_m`;
+//! 1. Sum-check chains: the witness of the degree-2 (`[c0, c2]`, `[p0, p2]`), Gruen (`[c1, c2]`),
+//!    degree-3 (`[p0, p2, p3]`, `[c0, c2, c3]`) and degree-4 chains; their rows are the Lean
+//!    templates of `Dsig.Sheetpan.Chain` ([`crate::lean_piece`]);
+//! 2. [`SumcheckHighDegLayout`]: the cells and witness of the degree-8, 9 and 10 Lagrange chains,
+//!    whose rows are `Dsig.Sheetpan.HighDeg` ([`crate::lean_piece::high_deg_chain`]);
 //! 3. (the Keccak GKR verifier is [`crate::keccak_gkr`]);
 //! 4. [`FinalMleTree`]: variable-depth binary-tree `final_mle` evaluation;
 //! 5. [`Layer0BaseFoldLayout`] & [`Layer1BaseFoldLayout`]: the affine BaseFold
@@ -102,49 +103,6 @@ pub fn fill_sumcheck_deg2_boundary(seg_words: &mut [u64], lane: usize, final_cla
     }
 }
 
-/// Emit 4 `RowBinExtRow`s enforcing `count` chained degree-2 Lagrange `[p0, p2]` rounds
-/// (`verify_rounds(..., deg = 2)` used by `SelfShoutCo` `k_rounds` and `lin_rounds`).
-///
-/// Lane `l` holds: `0: claim, 1: p0, 2: p2, 3: r, 4: c2, 5: claim * X, 6: (r^2 ^ r) * c2`
-/// (`slot 7` remains free!). Writes `next_claim` into `Shift(+1)` `slot 0`.
-pub fn emit_sumcheck_deg2_lagrange_rows(reg: &mut RowBinExtRegion, start: usize, count: usize) {
-    if count == 0 {
-        return;
-    }
-    let node_x = BinExt::domain_node(2);
-    let x2_plus_x = node_x.square() ^ node_x;
-
-    // 1. `slot 5 = claim * X`.
-    reg.push_mul(start, count, RowBinExtLin::same(0), RowBinExtLin::constant(node_x), RowBinExtLin::same(5));
-    // 2. `c2 * (X^2 ^ X) == p2 ^ p0 ^ (claim * X)`.
-    reg.push_mul(
-        start,
-        count,
-        RowBinExtLin::same(4),
-        RowBinExtLin::constant(x2_plus_x),
-        RowBinExtLin::same(2).with_term(RowBinExtTerm::same(1)).with_term(RowBinExtTerm::same(5)),
-    );
-    // 3. `slot 6 = (r^2 ^ r) * c2`.
-    reg.push_mul(
-        start,
-        count,
-        RowBinExtLin::same(3).with_term(RowBinExtTerm::same_frob(3, 1)),
-        RowBinExtLin::same(4),
-        RowBinExtLin::same(6),
-    );
-    // 4. `claim * r == next_claim ^ p0 ^ slot 6`.
-    reg.push_mul(
-        start,
-        count,
-        RowBinExtLin::same(0),
-        RowBinExtLin::same(3),
-        RowBinExtLin::zero()
-            .with_term(RowBinExtTerm::shifted(0, 0, 1))
-            .with_term(RowBinExtTerm::same(1))
-            .with_term(RowBinExtTerm::same(6)),
-    );
-}
-
 /// Fill `count` chained degree-2 Lagrange `[p0, p2]` rounds starting at `start`, returning `f_final`.
 pub fn fill_sumcheck_deg2_lagrange(
     seg_words: &mut [u64],
@@ -191,30 +149,6 @@ pub fn fill_sumcheck_deg2_lagrange_boundary(seg_words: &mut [u64], lane: usize, 
     RowBinExtRegion::write_slot(seg_words, 3, lane, 6, BinExt::ZERO);
 }
 
-/// Emit 3 `RowBinExtRow`s enforcing `count` chained Gruen degree-2 sumcheck rounds (`KeccakCo` main).
-///
-/// Lane `l` holds: `0: claim, 1: c1, 2: c2, 3: r_t, 4: r, 5: t0, 6: t1` (`slot 7` remains free!).
-pub fn emit_sumcheck_gruen_rows(reg: &mut RowBinExtRegion, start: usize, count: usize) {
-    if count == 0 {
-        return;
-    }
-    reg.push_mul(
-        start,
-        count,
-        RowBinExtLin::same(3),
-        RowBinExtLin::same(1).with_term(RowBinExtTerm::same(2)),
-        RowBinExtLin::same(5),
-    );
-    reg.push_mul(start, count, RowBinExtLin::same(4), RowBinExtLin::same(2), RowBinExtLin::same(6));
-    reg.push_mul(
-        start,
-        count,
-        RowBinExtLin::same(4),
-        RowBinExtLin::same(1).with_term(RowBinExtTerm::same(6)),
-        RowBinExtLin::same(0).with_term(RowBinExtTerm::same(5)).with_term(RowBinExtTerm::shifted(0, 0, 1)),
-    );
-}
-
 /// Fill `count` chained Gruen rounds starting at `start`, returning `f_final`.
 pub fn fill_sumcheck_gruen(
     seg_words: &mut [u64],
@@ -259,26 +193,6 @@ pub fn fill_sumcheck_gruen_boundary(seg_words: &mut [u64], lane: usize, final_cl
     RowBinExtRegion::write_slot(seg_words, 3, lane, 4, BinExt::ZERO);
     RowBinExtRegion::write_slot(seg_words, 3, lane, 5, diff);
     RowBinExtRegion::write_slot(seg_words, 3, lane, 6, BinExt::ZERO);
-}
-
-/// Emit 3 `RowBinExtRow`s enforcing `count` chained degree-3 monomial rounds `[c0, c2, c3]`
-/// (`c1 = claim + c2 + c3`, next claim `c0 + r (c1 + r (c2 + r c3))`: the Keccak GKR positions).
-///
-/// Lane `l` holds: `0: claim, 1: c0, 2: c2, 3: c3, 4: r, 5: t = r c3, 6: u = r (c2 + t)` (`slot 7` free).
-/// Writes `next_claim` into `Shift(+1)` `slot 0`.
-pub fn emit_sumcheck_deg3_monomial_rows(reg: &mut RowBinExtRegion, start: usize, count: usize) {
-    if count == 0 {
-        return;
-    }
-    reg.push_mul(start, count, RowBinExtLin::same(4), RowBinExtLin::same(3), RowBinExtLin::same(5));
-    reg.push_mul(start, count, RowBinExtLin::same(4), RowBinExtLin::same(2).with_same(5), RowBinExtLin::same(6));
-    reg.push_mul(
-        start,
-        count,
-        RowBinExtLin::same(4),
-        RowBinExtLin::same(0).with_same(2).with_same(3).with_same(6),
-        RowBinExtLin::same(1).with_term(RowBinExtTerm::shifted(0, 0, 1)),
-    );
 }
 
 /// Fill `count` chained degree-3 monomial `[c0, c2, c3]` rounds starting at `start`, returning `f_final`.
@@ -427,32 +341,14 @@ fn barycentric_weights(deg: usize) -> Vec<BinExt> {
         .collect()
 }
 
-/// Shift every `LaneRef::Shift` / `LaneRef::Same` term in `lin` by `delta`.
-fn shift_lin(lin: &RowBinExtLin, delta: i32) -> RowBinExtLin {
-    let mut out = RowBinExtLin::constant(lin.constant);
-    for &t in &lin.terms {
-        let lr = match t.lane_ref {
-            LaneRef::Same => if delta == 0 { LaneRef::Same } else { LaneRef::Shift(delta) },
-            LaneRef::Shift(d) => {
-                let nd = d + delta;
-                if nd == 0 { LaneRef::Same } else { LaneRef::Shift(nd) }
-            }
-            other => other,
-        };
-        out.terms.push(RowBinExtTerm { slot: t.slot, frob: t.frob, gf64_word: t.gf64_word, lane_ref: lr });
-    }
-    out.canonicalize();
-    out
-}
-
-/// Compact `16`-aligned `RowBinExtRegion` gadget verifying `count <= 15` chained degree-8 (`bshout.prod`)
-/// or degree-9 (`SelfShout.prod`) Lagrange sumcheck rounds (`[p0, p2, ..., pD]`).
-///
-/// Block layout (`stride = 16`, `base_lane` must be a multiple of `16`):
-/// - Block `0` (`base + 0..16`): `slot 0 = claim` (lane `count` holds `f_final`!), `slot 1 = r`, `slots 2..8 = p0, p2, p3, p4, p5, p6`.
-/// - Block `1` (`base + 16..32`): `slots 0..2 = p7, p8` (plus `slot 2 = p9` for `deg = 9`).
-/// - Blocks `2..5` (`deg = 9`, `5 * 16 = 80` lanes, `24` rows) or `2..6` (`deg = 8`, `6 * 16 = 96` lanes, `27` rows):
-///   intermediate products.
+/// The cells of `count < 32` chained degree-8, 9 or 10 Lagrange sum-check rounds
+/// (`[p0, p2, ..., pD]`) in blocks of 32 lanes from `base_lane`, a multiple of 32; the rows are
+/// the Lean template `Dsig.Sheetpan.HighDeg` ([`crate::lean_piece::high_deg_chain`],
+/// `HighDegSound.deg8_chain` / `deg9_chain` / `deg10_chain`).
+/// - Block `0`: `slot 0 = claim` (lane `base + count` holds `f_final`), `slot 1 = r`,
+///   `slots 2..8 = p0, p2, ..., p6`.
+/// - Block `1`: `slots 0.. = p7, p8, ...`.
+/// - Blocks `2..`: the products ([`Self::fill`] writes them in the rows' order).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SumcheckHighDegLayout {
     pub base_lane: usize,
@@ -496,215 +392,6 @@ impl SumcheckHighDegLayout {
             (self.base_lane + k, 2 + idx)
         } else {
             (self.base_lane + Self::STRIDE + k, idx - 6)
-        }
-    }
-
-    pub fn emit_rows(&self, reg: &mut RowBinExtRegion) {
-        assert!(self.base_lane.is_multiple_of(Self::STRIDE));
-        assert!(self.count > 0 && self.count < Self::STRIDE);
-        let base = self.base_lane;
-        let cnt = self.count;
-        let s = Self::STRIDE as i32;
-        let rref = |blk: usize, sl: u32| -> RowBinExtLin {
-            if blk == 0 {
-                RowBinExtLin::same(sl)
-            } else {
-                RowBinExtLin::zero().with_term(RowBinExtTerm::shifted(sl, 0, blk as i32 * s))
-            }
-        };
-        let mut cur = 2 * 8usize; // blocks 2..
-        let mut alloc = || -> (usize, u32) {
-            let idx = cur;
-            cur += 1;
-            (idx / 8, (idx % 8) as u32)
-        };
-        let emit_mul = |reg: &mut RowBinExtRegion, blk: usize, sl: u32, a: &RowBinExtLin, b: &RowBinExtLin| {
-            let delta = -(blk as i32 * s);
-            reg.push_mul(base + blk * Self::STRIDE, cnt, shift_lin(a, delta), shift_lin(b, delta), RowBinExtLin::same(sl));
-        };
-
-        let claim = rref(0, 0);
-        let next_claim = RowBinExtLin::zero().with_term(RowBinExtTerm::shifted(0, 0, 1));
-        let r = rref(0, 1);
-        let r_sq_plus_r = RowBinExtLin::same(1).with_term(RowBinExtTerm::same_frob(1, 1));
-        // `y[0] = p0`, `y[1] = claim ^ p0`, `y[j] = msg[j - 1]` for `j >= 2`.
-        let p0 = rref(0, 2);
-        let mut y: Vec<RowBinExtLin> = Vec::with_capacity(self.deg + 1);
-        y.push(p0.clone());
-        y.push(claim.xor_with(&p0));
-        for idx in 1..self.deg {
-            if idx < 6 {
-                y.push(rref(0, (2 + idx) as u32));
-            } else {
-                y.push(rref(1, (idx - 6) as u32));
-            }
-        }
-        let q_pair = |m: usize| -> RowBinExtLin {
-            let xm = BinExt::domain_node((2 * m) as u64);
-            let cm = xm.square() ^ xm;
-            r_sq_plus_r.clone().with_const(cm)
-        };
-        let w = barycentric_weights(self.deg);
-
-        // Shared `p01 = q0 * q1`, `p23 = q2 * q3`, `p0123 = p01 * p23`.
-        let (b_p01, s_p01) = alloc();
-        emit_mul(reg, b_p01, s_p01, &q_pair(0), &q_pair(1));
-        let p01 = rref(b_p01, s_p01);
-
-        let (b_p23, s_p23) = alloc();
-        emit_mul(reg, b_p23, s_p23, &q_pair(2), &q_pair(3));
-        let p23 = rref(b_p23, s_p23);
-
-        let (b_p0123, s_p0123) = alloc();
-        emit_mul(reg, b_p0123, s_p0123, &p01, &p23);
-        let p0123 = rref(b_p0123, s_p0123);
-
-        if self.deg == 10 {
-            // deg == 10: 5 pairs (asymmetric weights) + singleton `x_10`.
-            let p4 = q_pair(4);
-            let t10 = r.clone().with_const(BinExt::domain_node(10));
-            let (b_p4t, s_p4t) = alloc();
-            emit_mul(reg, b_p4t, s_p4t, &p4, &t10);
-            let p4t = rref(b_p4t, s_p4t);
-
-            let (b_p23t, s_p23t) = alloc();
-            emit_mul(reg, b_p23t, s_p23t, &p23, &p4t);
-            let p23t = rref(b_p23t, s_p23t);
-
-            let (b_p01t, s_p01t) = alloc();
-            emit_mul(reg, b_p01t, s_p01t, &p01, &p4t);
-            let p01t = rref(b_p01t, s_p01t);
-
-            let mut big_q = Vec::with_capacity(6);
-            for (a, b) in [
-                (&q_pair(1), &p23t),
-                (&q_pair(0), &p23t),
-                (&q_pair(3), &p01t),
-                (&q_pair(2), &p01t),
-                (&p0123, &t10),
-                (&p0123, &p4),
-            ] {
-                let (bq, sq) = alloc();
-                emit_mul(reg, bq, sq, a, b);
-                big_q.push(rref(bq, sq));
-            }
-
-            let mut terms = Vec::with_capacity(5);
-            for m in 0..5usize {
-                let xm = BinExt::domain_node((2 * m) as u64);
-                let (ba, sa) = alloc();
-                emit_mul(reg, ba, sa, &y[2 * m], &RowBinExtLin::constant(w[2 * m]));
-                let a_ref = rref(ba, sa);
-                let (bb, sb) = alloc();
-                emit_mul(reg, bb, sb, &y[2 * m + 1], &RowBinExtLin::constant(w[2 * m + 1]));
-                let b_ref = rref(bb, sb);
-                let (bu, su) = alloc();
-                emit_mul(reg, bu, su, &a_ref.xor_with(&b_ref), &r.clone().with_const(xm));
-                let (bt, st) = alloc();
-                emit_mul(reg, bt, st, &a_ref.xor_with(&rref(bu, su)), &big_q[m]);
-                terms.push(rref(bt, st));
-            }
-            let (b10, s10) = alloc();
-            emit_mul(reg, b10, s10, &y[10], &RowBinExtLin::constant(w[10]));
-            let a10 = rref(b10, s10);
-            let mut rhs = next_claim;
-            for t_lin in &terms {
-                rhs = rhs.xor_with(t_lin);
-            }
-            let delta = -(b10 as i32 * s);
-            reg.push_mul(
-                base + b10 * Self::STRIDE,
-                cnt,
-                shift_lin(&a10, delta),
-                shift_lin(&big_q[5], delta),
-                shift_lin(&rhs, delta),
-            );
-            debug_assert!(cur <= self.num_blocks() * 8);
-            return;
-        }
-
-        let tail_fac = if self.deg == 9 { q_pair(4) } else { r.clone().with_const(BinExt::domain_node(8)) };
-        let (b_p23t, s_p23t) = alloc();
-        emit_mul(reg, b_p23t, s_p23t, &p23, &tail_fac);
-        let p23t = rref(b_p23t, s_p23t);
-
-        let (b_p01t, s_p01t) = alloc();
-        emit_mul(reg, b_p01t, s_p01t, &p01, &tail_fac);
-        let p01t = rref(b_p01t, s_p01t);
-
-        let mut big_q = Vec::with_capacity(5);
-        for (a, b) in [(&q_pair(1), &p23t), (&q_pair(0), &p23t), (&q_pair(3), &p01t), (&q_pair(2), &p01t)] {
-            let (bq, sq) = alloc();
-            emit_mul(reg, bq, sq, a, b);
-            big_q.push(rref(bq, sq));
-        }
-        big_q.push(p0123);
-
-        if self.deg == 9 {
-            // 5 symmetric pairs: `w[2m] == w[2m+1]`.
-            let mut terms = Vec::with_capacity(4);
-            for m in 0..5usize {
-                let xm = BinExt::domain_node((2 * m) as u64);
-                let (bl, sl) = alloc();
-                emit_mul(reg, bl, sl, &y[2 * m].xor_with(&y[2 * m + 1]), &r.clone().with_const(xm));
-                let pair_val = y[2 * m].xor_with(&rref(bl, sl));
-                let (bu, su) = alloc();
-                emit_mul(reg, bu, su, &pair_val, &RowBinExtLin::constant(w[2 * m]));
-                let u_ref = rref(bu, su);
-                if m < 4 {
-                    let (bt, st) = alloc();
-                    emit_mul(reg, bt, st, &u_ref, &big_q[m]);
-                    terms.push(rref(bt, st));
-                } else {
-                    // Fold `m == 4` directly into `next_claim ^ t0 ^ t1 ^ t2 ^ t3 == u_4 * Q_4`!
-                    let mut rhs = next_claim.clone();
-                    for t_lin in &terms {
-                        rhs = rhs.xor_with(t_lin);
-                    }
-                    let delta = -(bu as i32 * s);
-                    reg.push_mul(
-                        base + bu * Self::STRIDE,
-                        cnt,
-                        shift_lin(&u_ref, delta),
-                        shift_lin(&big_q[4], delta),
-                        shift_lin(&rhs, delta),
-                    );
-                }
-            }
-            debug_assert!(cur <= self.num_blocks() * 8);
-        } else {
-            // deg == 8: 4 pairs (asymmetric weights) + singleton `x_8`.
-            let mut terms = Vec::with_capacity(4);
-            for m in 0..4usize {
-                let xm = BinExt::domain_node((2 * m) as u64);
-                let (ba, sa) = alloc();
-                emit_mul(reg, ba, sa, &y[2 * m], &RowBinExtLin::constant(w[2 * m]));
-                let a_ref = rref(ba, sa);
-                let (bb, sb) = alloc();
-                emit_mul(reg, bb, sb, &y[2 * m + 1], &RowBinExtLin::constant(w[2 * m + 1]));
-                let b_ref = rref(bb, sb);
-                let (bu, su) = alloc();
-                emit_mul(reg, bu, su, &a_ref.xor_with(&b_ref), &r.clone().with_const(xm));
-                let (bt, st) = alloc();
-                emit_mul(reg, bt, st, &a_ref.xor_with(&rref(bu, su)), &big_q[m]);
-                terms.push(rref(bt, st));
-            }
-            let (b8, s8) = alloc();
-            emit_mul(reg, b8, s8, &y[8], &RowBinExtLin::constant(w[8]));
-            let a8 = rref(b8, s8);
-            let mut rhs = next_claim;
-            for t_lin in &terms {
-                rhs = rhs.xor_with(t_lin);
-            }
-            let delta = -(b8 as i32 * s);
-            reg.push_mul(
-                base + b8 * Self::STRIDE,
-                cnt,
-                shift_lin(&a8, delta),
-                shift_lin(&big_q[4], delta),
-                shift_lin(&rhs, delta),
-            );
-            debug_assert!(cur <= self.num_blocks() * 8);
         }
     }
 
@@ -2019,34 +1706,6 @@ mod tests {
     use dsig_field::sumcheck::{encode_round_evals, verify_rounds};
     use dsig_slab::Layout;
 
-    /// The Lean chain templates emit the hand emitters' rows term for term.
-    #[test]
-    fn lean_chain_rows_equal_the_hand_rows() {
-        let layout = Layout::new(&[("sc", 22)]).unwrap();
-        let seg = layout.id("sc").unwrap();
-        let pair = || (RowBinExtRegion::new(seg, 10, 3), RowBinExtRegion::new(seg, 10, 3));
-        for (start, count) in [(0, 1), (3, 5), (10, 13), (100, 30), (7, 0)] {
-            let (mut a, mut b) = pair();
-            emit_sumcheck_deg2_lagrange_rows(&mut a, start, count);
-            crate::lean_piece::deg2l_chain(&mut b, start, count).unwrap();
-            assert_eq!(a.rows, b.rows, "deg2l {start} {count}");
-            let (mut a, mut b) = pair();
-            emit_sumcheck_gruen_rows(&mut a, start, count);
-            crate::lean_piece::gruen_chain(&mut b, start, count).unwrap();
-            assert_eq!(a.rows, b.rows, "gruen {start} {count}");
-            let (mut a, mut b) = pair();
-            emit_sumcheck_deg3_monomial_rows(&mut a, start, count);
-            crate::lean_piece::deg3m_chain(&mut b, start, count).unwrap();
-            assert_eq!(a.rows, b.rows, "deg3m {start} {count}");
-        }
-        for (deg, base, count) in [(8, 32, 13), (8, 64, 10), (8, 0, 31), (9, 224, 17), (9, 32, 1), (10, 384, 12)] {
-            let (mut a, mut b) = pair();
-            SumcheckHighDegLayout { base_lane: base, count, deg }.emit_rows(&mut a);
-            crate::lean_piece::high_deg_chain(&mut b, deg, base, count).unwrap();
-            assert_eq!(a.rows, b.rows, "deg {deg} at {base}, {count}");
-        }
-    }
-
     #[test]
     fn all_compact_gadgets_match_ground_truth_verifiers() {
         let mut rng = SplitMix64::new(0xC0DE_4242);
@@ -2058,14 +1717,14 @@ mod tests {
             let seg = layout.id("sc").unwrap();
             let mut reg = RowBinExtRegion::new(seg, 10, 3);
             crate::lean_piece::deg2_chain(&mut reg, 0, 5).unwrap();
-            emit_sumcheck_gruen_rows(&mut reg, 10, 4);
+            crate::lean_piece::gruen_chain(&mut reg, 10, 4).unwrap();
             crate::lean_piece::deg3_chain(&mut reg, 20, 4).unwrap();
             let hd8 = SumcheckHighDegLayout { base_lane: 32, count: 13, deg: 8 };
             let hd9 = SumcheckHighDegLayout { base_lane: 224, count: 17, deg: 9 };
             let hd10 = SumcheckHighDegLayout { base_lane: 384, count: 12, deg: 10 };
-            hd8.emit_rows(&mut reg);
-            hd9.emit_rows(&mut reg);
-            hd10.emit_rows(&mut reg);
+            for hd in [hd8, hd9, hd10] {
+                crate::lean_piece::high_deg_chain(&mut reg, hd.deg, hd.base_lane, hd.count).unwrap();
+            }
 
             let mut seg_w = vec![0u64; layout.words()];
 
@@ -2148,15 +1807,15 @@ mod tests {
             // 2 deg-2 chains (len 3 + boundary + len 2 -> 6 active lanes at 0..6, 7 total 0..7)
             crate::lean_piece::deg2_chain(&mut reg, 0, 6).unwrap();
             // 2 deg-2 lagrange chains (len 2 + boundary + len 2 -> 5 active lanes at 10..15)
-            emit_sumcheck_deg2_lagrange_rows(&mut reg, 10, 5);
+            crate::lean_piece::deg2l_chain(&mut reg, 10, 5).unwrap();
             // 2 gruen chains (len 2 + boundary + len 2 -> 5 active lanes at 20..25)
-            emit_sumcheck_gruen_rows(&mut reg, 20, 5);
+            crate::lean_piece::gruen_chain(&mut reg, 20, 5).unwrap();
             // 2 deg-3 chains (len 2 + boundary + len 2 -> 5 active lanes at 30..35)
             crate::lean_piece::deg3_chain(&mut reg, 30, 5).unwrap();
             // 2 deg-4 monomial chains (len 2 + boundary + len 2 -> 5 active lanes at 40..45, t3 at 50..55)
             crate::lean_piece::deg4_chain(&mut reg, 40, 5, 50).unwrap();
             // 2 deg-3 monomial chains (len 2 + boundary + len 2 -> 5 active lanes at 60..65)
-            emit_sumcheck_deg3_monomial_rows(&mut reg, 60, 5);
+            crate::lean_piece::deg3m_chain(&mut reg, 60, 5).unwrap();
 
             let mut w = vec![0u64; layout.words()];
             let r2a: Vec<[BinExt; 2]> = (0..3).map(|_| [ext(&mut rng), ext(&mut rng)]).collect();
