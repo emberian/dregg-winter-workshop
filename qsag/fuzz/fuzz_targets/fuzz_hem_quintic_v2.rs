@@ -75,7 +75,12 @@ fn fixtures() -> &'static Hqm2Fixtures {
             std::slice::from_ref(&sig0),
         )
         .expect("turbo seed proof");
-        assert!(verify_hem_quintic_128(&pks, &mode, &turbo));
+        assert!(verify_hem_quintic_128(
+            HemQuinticProfile::TurboShake400,
+            &pks,
+            &mode,
+            &turbo
+        ));
 
         let gl24 = prove_hem_quintic_128(
             HemQuinticProfile::Poseidon2Gl24,
@@ -85,7 +90,12 @@ fn fixtures() -> &'static Hqm2Fixtures {
             std::slice::from_ref(&sig0),
         )
         .expect("gl24 seed proof");
-        assert!(verify_hem_quintic_128(&pks, &mode, &gl24));
+        assert!(verify_hem_quintic_128(
+            HemQuinticProfile::Poseidon2Gl24,
+            &pks,
+            &mode,
+            &gl24
+        ));
 
         Hqm2Fixtures {
             pks,
@@ -127,7 +137,10 @@ fuzz_target!(init: {
     for candidate in [rest, prefixed.as_slice()] {
         if let Some(proof) = HemQuinticProof::from_bytes(candidate) {
             assert_eq!(proof.to_bytes(), candidate, "non-canonical HemQuinticProof decode");
+            // A receiver pins one profile. Pinning the decoded one reaches the
+            // whole verifier of either profile.
             let _ = verify_hem_quintic_128(
+                proof.profile,
                 &fx.pks,
                 &SigningMode::SharedMessage(MSG_SHARED),
                 &proof,
@@ -136,6 +149,7 @@ fuzz_target!(init: {
                 .map(|i| if i & 1 == 0 { &b"m0"[..] } else { &b"m1"[..] })
                 .collect();
             let _ = verify_hem_quintic_128(
+                proof.profile,
                 &fx.pks,
                 &SigningMode::PerSignerMessages(&per_msgs),
                 &proof,
@@ -145,10 +159,10 @@ fuzz_target!(init: {
 
     // 2. Seeded differential byte-mutation over real TurboShake400 and Poseidon2Gl24 proofs
     if sel & 3 == 0 {
-        let base = if sel & 4 == 0 {
-            &fx.turbo_wire
+        let (base, profile) = if sel & 4 == 0 {
+            (&fx.turbo_wire, HemQuinticProfile::TurboShake400)
         } else {
-            &fx.gl24_wire
+            (&fx.gl24_wire, HemQuinticProfile::Poseidon2Gl24)
         };
         let mutated = mutate_seed(base, rest);
         if mutated == *base {
@@ -158,11 +172,12 @@ fuzz_target!(init: {
             assert_eq!(proof.to_bytes(), mutated);
             assert!(
                 !verify_hem_quintic_128(
+                    profile,
                     &fx.pks,
                     &SigningMode::SharedMessage(MSG_SHARED),
                     &proof,
                 ),
-                "mutated HemQuinticProof forged verification"
+                "a changed HemQuinticProof verified"
             );
         }
     }
