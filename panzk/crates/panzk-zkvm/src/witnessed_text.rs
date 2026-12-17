@@ -235,13 +235,17 @@ mod tests {
 
     #[test]
     fn the_call_book_holds_the_response_regions_from_id_14() {
+        // The book's length and the regions after the response's are Lean's (`CallBook.callBook`,
+        // `#guard` on its ids); the driver finds them by name. Here: ids are positions, the head
+        // the driver lays out is where it expects it, and every region it names exists once.
         let prog = crate::witnessed_call::call_program().unwrap();
         let names: Vec<&str> = prog.regions().iter().map(|r| r.name.as_str()).collect();
-        assert_eq!(names.len(), 42);
+        assert!(prog.regions().iter().enumerate().all(|(i, r)| r.region_id == i as u64));
         assert_eq!(&names[5..9], ["call_root", "str_scan_part", "str_scan_full", "str_table"]);
         assert_eq!(&names[12..16], ["val_commit", "val_commit_block", "resp_check", "str_table"]);
-        assert_eq!(names[26], "sse_ev");
-        assert_eq!(&names[37..42], ["resp_body", "hex_run", "http_hdr", "http_chunk", "call_body"]);
+        for name in ["call_body", "sse_ev", "json_lex", "shape_model", "shape_json", "shape_json_cl", "json_reveals"] {
+            assert_eq!(names.iter().filter(|n| **n == name).count(), 1, "{name}");
+        }
     }
 
     #[test]
