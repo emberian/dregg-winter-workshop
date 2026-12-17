@@ -1551,4 +1551,31 @@ mod tests {
     fn table_logical(shares: &[u64]) -> Vec<u64> {
         (0..N).map(|i| shares[i] ^ shares[i + N]).collect()
     }
+
+    /// The S03 packet and the screen's report at one fixed seed. A change
+    /// to the prover, the transcript or the screen that moves either shows
+    /// here first. The packet length, its digest, the high rank and the
+    /// vector count below are placeholders: the first run prints the real
+    /// values, which are then written here and the test enabled.
+    #[test]
+    #[ignore = "awaiting the values its first run prints"]
+    fn s03_packet_and_screen_report_at_a_fixed_seed() {
+        let s = sample([97; 32]);
+        let report = prepublication(PLAN, &program(), &s.public, &s.proof, RATE, true).unwrap();
+        let digest: String = keccak(&s.proof).iter().map(|b| format!("{b:02x}")).collect();
+        eprintln!("S03 packet {} bytes, keccak {digest}, {report:?}", s.proof.len());
+        assert_eq!(
+            (s.proof.len(), digest.as_str()),
+            (0, "0000000000000000000000000000000000000000000000000000000000000000")
+        );
+        assert_eq!(
+            (
+                report.high_rank,
+                report.wire_rank,
+                report.vector,
+                report.high_positions
+            ),
+            (0, WIDTH * 64, 0, 1 << 19)
+        );
+    }
 }
