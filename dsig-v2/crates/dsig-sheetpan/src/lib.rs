@@ -10,7 +10,8 @@
 //! (`Dsig.Spine.SheetpanReceiptSlabEmit`) and pinned as `SLBC` bytes: a receipt extends a chain
 //! when its nullifier is strictly above the chain's last, its deadline is not before the chain's
 //! anchor era, its asset is the chain's, and the chain's running balance stays exact and
-//! non-negative; the chain digest binds all eleven words of the receipt. See [`receipt_step`].
+//! non-negative; the chain digest binds all eleven fields (35 words) of the receipt. See
+//! [`receipt_step`].
 //!
 //! * [`step`] is the flat recursive IVC (`[HKKTW26]` PoW grinding, top-`8` Merkle canopy,
 //!   optional `SlabAkitaProof` (`SPA1`) tip compression). Each step folds `64` receipts: the
