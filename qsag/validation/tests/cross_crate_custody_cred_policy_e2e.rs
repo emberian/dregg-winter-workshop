@@ -828,7 +828,7 @@ fn e2e_policy_authmesh_grant_to_threshold_mldsa_signing() {
     let pin = root.pin();
     let (agent, runner) = (PrincipalGenesis::of_key(&agent_pk).id(), PrincipalGenesis::of_key(&runner_pk).id());
     let target = capability_target(&policy, &intent_b1);
-    let scope = GrantScope::Object(target.0, target.1);
+    let scope = GrantScope::on(target);
     let delegate = |record: &mut GrantRecord, issuer_pk: &[u8; MLDSA44_PK_LEN], issuer_sk, child: AuthGrant| {
         let tag = sign(issuer_sk, &record.delegation_message(&host, root.id(), &child));
         record.push(*issuer_pk, child, tag);
