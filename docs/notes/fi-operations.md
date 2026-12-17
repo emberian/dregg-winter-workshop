@@ -349,6 +349,79 @@ direct send, it rebuilds from the logs. Earlier swap settlements (opcodes
 
 ### Enrolling an operator
 
+An operator is whoever the program's registry lists: a verified node
+identity, an active `$DREGG` bond and an endpoint record. Buyers take
+nothing else on trust. The worker's offer is signed with its ML-DSA-44
+receipt key, and the buyer accepts it only if the registry pins that key
+for the named operator, the bond is active and not unbonding, the model
+record matches and the endpoint record lists every endpoint the offer
+names. The gateway relays the signed bytes and cannot change them.
+`dreggference-node enrol` needs the upgraded program: the endpoint record
+is opcode 11, which the image deployed on 2026-12-13 lacks. Run it after
+the program upgrade above.
+
+From zero, on the operator's own machine (`$P` is
+`4wrNLFWSEBbQPbPRT6rJYJnd7aULW8V62YgtTBh9UW4a`, `$RPC` a Devnet RPC URL):
+
+1. Keys. `solana-keygen new -o operator.json` makes the Solana key that
+   owns the bond. `dreggference-node operator-keys --keypair operator.json
+   --write-ed448-key worker.key` writes the worker's 57-byte Ed448 seed
+   (mode 0600) and prints the Ed448, X448, ML-DSA-44 hash and operator id
+   derived from it. Check: the printed `mldsa44_pk_hash` is what the
+   worker reports in its HELLO when started with `--key-file worker.key`.
+   Way back: the files are only local until step 3.
+2. Funds. The operator key needs about 0.05 SOL for rent and fees and at
+   least the program's `min_operator_bond` of `$DREGG` in its Token-2022
+   account. Check: `dreggference-node --rpc-url $RPC --program-id $P status`
+   prints the config, including `min_operator_bond`.
+3. Enrol. `dreggference-node --rpc-url $RPC --program-id $P enrol --keypair
+   operator.json --offer-url https://<host>/v1/inference/offer --session-url
+   wss://<host>/bonsai --model-id 1 [--bond ATOMS]`. If model 1 is not
+   registered yet, add the `register-model` flags (`--import-dir DIR` from
+   `import-gguf`, or `--w-mat-root-hex` and the dimensions) and the command
+   registers it first. It then bonds the missing amount, registers the node
+   identity and runs its Ed448 proof of possession on chain (about 60
+   transactions at 1.4M compute units each), and publishes the endpoint
+   record. Every step is read from the chain first: rerun the same command
+   after any failure and it resumes; on an enrolled operator it sends
+   nothing. Check: it prints `verified=1` and an `enrol offer.json | {…}`
+   line. Way back: `dreggference-node unbond`, then `withdraw-unbond` after
+   the cooldown, then `close-operator`, which returns the rent of the bond,
+   vault and identity. Publishing an empty endpoint record
+   (`PUBLISH_OPERATOR_ENDPOINT` with no entries) withdraws the operator from
+   buyers at once and returns that record's rent.
+4. Worker. Put the JSON object printed after `enrol offer.json |` in
+   `<operator root>/offer.json` beside `deployment.json`, then start the
+   supervisor with `worker.key` as its key file. It refuses to start if the
+   worker's HELLO keys are not the ones `worker.key` derives. Check: `GET
+   https://<host>/v1/inference/offer` returns `"version":2,"status":"ready"`
+   with an `offer` field, and `buy-confidential` (or the site) finds the
+   operator through the registry. Way back: stop the supervisor; its offers
+   expire 60 seconds after its last bank check.
+
+The present Bonsai worker on persvati keeps its own `worker.key`. Enrol it
+with `--ed448-key /…/operator/worker.key --x448-pk HEX --ed448-pq-root HEX`
+in place of the derived keys (take the X448 key and PQ root that
+`operator-keys` prints for the operator key: the Bonsai worker does not use
+them, but the identity records them). Its offers stop verifying until the
+site build that reads the registry is installed, so install that build, the
+supervisor and `offer.json` together.
+
+Ethereum Sepolia. The inference escrow `0xddaa…51af` fixes its `worker`,
+`workerOwner`, model and price in its constructor, so it serves one
+operator. A second operator deploys its own `InferenceLease` (same source,
+its own constructor arguments) and names it in its signed offer: the offer's
+Ethereum settlement binds the escrow, the worker address, the voucher kernel
+and the price. The buyer then reads `worker()`, `workerOwner()`,
+`modelSha256()`, `weiPerTick()` and `p12()` from that escrow and compares
+them with the signed offer, as `eth-payment.ts` already does for the one
+escrow; the pinned `code_hash` becomes a check of the escrow's runtime code
+with its five immutable words masked. One escrow per worker needs no
+contract change. A single escrow that serves every enrolled operator
+(per-channel worker and terms, the worker registering its terms by
+signature) would save each operator a deployment, but it is a new contract
+and a new Sepolia deployment; it is not built.
+
 ### Reaching a worker
 
 ### Names and grants
