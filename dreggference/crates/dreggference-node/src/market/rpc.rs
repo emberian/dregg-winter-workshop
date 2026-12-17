@@ -60,14 +60,14 @@ macro_rules! respond {
     };
     ($rt:expr,$tx:expr,$result:expr,$error:ty) => {{
         let reply: Result<_, $error> = $result;
-        let refused = reply.is_err();
+        let refused = reply.as_ref().err().map(|e| format!("market request refused: {e:?}"));
         $rt.block_on(async {
             tokio::time::timeout(Duration::from_secs(10), $tx.send(reply)).await
         })
         .map_err(|_| "RPC send expired")?
         .map_err(|_| "RPC response lost")?;
-        if refused {
-            return Err("market request refused".into());
+        if let Some(reason) = refused {
+            return Err(reason.into());
         }
     }};
 }

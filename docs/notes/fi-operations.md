@@ -450,10 +450,20 @@ which `fi-stack deploy` now writes.
    `ORDER/deposit.signature` is a confirmed Devnet transaction. Way back: the
    channel's lamports stay in the pool; the order keeps `grant.json`, never
    redeposit.
+   A buyer that holds a note pays from it instead: `market-node owner`
+   prints the wallet's owner root; a payer puts a note in the pool for it
+   with `market-node deposit OWNER AMOUNT note.json` (97) or pays it from a
+   held note with `market-node pay NOTE OWNER AMOUNT payee.note change.note`
+   (98) and hands over `payee.note`. With `DREGG_BUYER_NOTE=payee.note` the
+   same `buy` funds its channel by spending that note (98) and keeps the
+   change in `ORDER/change.note`. Check: each command prints its confirmed
+   signature.
 4. After a job, on the operator host with `DREGG_OPERATOR_PAYER=operator.json`
    as well: `market-node retain STATE LEAF` (118), then
    `market-node release STATE LEAF withdraw RECIPIENT AMOUNT` or
-   `… onward PURCHASE_JSON` (119). Check: `retain` prints the ticket;
+   `… onward PURCHASE_JSON` (119), where the buyer's agent wrote
+   `PURCHASE_JSON` with `market-grant purchase` under its spending grant
+   (`market-grant spend`). Check: `retain` prints the ticket;
    `release` prints the withdrawn or paid amount, and the ticket account is
    gone. Way back: a stopped run resumes from `STATE/sponsor-book`; rerun the
    same command.

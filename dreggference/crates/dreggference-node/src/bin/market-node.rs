@@ -123,6 +123,16 @@ On a Pool5 network (market.ledger = {"solana_pool5": {}})
   refund ORDER
   After its channel expires unspent, return an order's reservation to the
   buyer's wallet as a shielded note (102 refund), paid from DREGG_BUYER_PAYER.
+  owner
+  Print the owner root of the wallet DREGG_BUYER_PRF, which a payer names.
+  deposit OWNER AMOUNT OUT
+  Put a note of AMOUNT lamports for the wallet OWNER into the pool (97) from
+  DREGG_BUYER_PAYER and write the held note to OUT.
+  pay NOTE OWNER AMOUNT OUT CHANGE
+  Pay AMOUNT of the held NOTE privately (98) to the wallet OWNER. OUT is the
+  payee's note, a file to hand over; CHANGE is this wallet's change.
+  With DREGG_BUYER_NOTE set to a held note, buy funds the channel by spending
+  that note (98) and keeps the change in ORDER/change.note.
 
 Buyer on the funding host
   buy MODEL ORDER PROMPT_CSV STEPS CAPACITY MAX_PRICE BUDGET DIRECTORY

@@ -335,6 +335,9 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
     if args[0] == "--pay" {
         return pool5::pay(&args);
     }
+    if args[0] == "--owner" {
+        return pool5::owner(&args);
+    }
     if args[0] == "--timeout" && pool5::deployment().is_some() {
         return Err("on a Pool5 network an expired order is refunded with: refund ORDER".into());
     }

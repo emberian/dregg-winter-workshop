@@ -177,10 +177,12 @@ fn spend_held(
     }
     let path = held.opening.path().to_vec();
     let root = dreggference_wire::pool_spend::quad_path_root(&note.commitment(), &path);
-    let input = |note, is_dummy, leaf_idx| Pool5InputWitness {
+    // The dummy input sits at the spent note's own index: a path is checked against the digits
+    // of its index for either input.
+    let input = |note, is_dummy| Pool5InputWitness {
         note,
         is_dummy,
-        leaf_idx,
+        leaf_idx: held.opening.index,
         sk_spend: *custody.sk_spend(),
         guardian_policy_root: [0; 32],
         path: path.clone(),
@@ -192,8 +194,8 @@ fn spend_held(
         pool_scope: pool.pool.scope,
         tx_asset_id: asset,
         in_notes: [
-            input(note, false, held.opening.index),
-            input(DrgPool5Note::standard(asset, 0, owner, draw_salt()?), true, 0),
+            input(note, false),
+            input(DrgPool5Note::standard(asset, 0, owner, draw_salt()?), true),
         ],
         out_notes: [first, second, DrgPool5Note::standard(asset, 0, owner, draw_salt()?)],
         pub_out: 0,
@@ -378,7 +380,8 @@ pub(super) fn activation(dir: &Path, r: &ReservationRequest, challenge: Vec<u8>)
 }
 
 /// Admit the lease of an activation on the cluster. Returns the lease, the
-/// observation the capacity book keeps and the checked grant, which the
+/// observation the capacity book keeps (pinned to the pool root the channel
+/// opens under) and the checked grant, which the
 /// operator retains beside the job for its collection.
 pub(super) fn admit(r: &ReservationRequest, a: &Activate) -> Result<(LiveLease, Observation, Vec<u8>)> {
     if a.grant.len() > 16 << 10 {
@@ -395,7 +398,10 @@ pub(super) fn admit(r: &ReservationRequest, a: &Activate) -> Result<(LiveLease, 
     if slot >= terms.expiry_slot {
         return Err("lease expired before activation".into());
     }
-    let obs = funding::inspect(r, [0; 32], a.index, a.secret, a.salt)?;
+    // The observation's pin is the pool root the grant's opening reaches, which
+    // the admission just read on the cluster.
+    let root = dreggference_wire::pool_spend::quad_path_root(&grant.opening.commitment.0, &grant.path());
+    let obs = funding::inspect(r, root, a.index, a.secret, a.salt)?;
     Ok((lease, obs, a.grant.clone()))
 }
 
@@ -722,10 +728,11 @@ pub(super) fn release(args: &[String]) -> Result<()> {
         Ok(o) => DrgPool5Note::standard(asset, pay, hex_word("seller", &o.seller)?, draw()?),
         Err(_) => DrgPool5Note::standard(asset, 0, owner, draw()?),
     };
-    let input = |note, is_dummy, leaf_idx| Pool5InputWitness {
+    // The dummy input sits at the proceeds' own index, as its path requires.
+    let input = |note, is_dummy| Pool5InputWitness {
         note,
         is_dummy,
-        leaf_idx,
+        leaf_idx: retained.proceeds_index,
         sk_spend: *custody.sk_spend(),
         guardian_policy_root: [0; 32],
         path: path.clone(),
@@ -736,8 +743,8 @@ pub(super) fn release(args: &[String]) -> Result<()> {
         pool_scope: pool.pool.scope,
         tx_asset_id: asset,
         in_notes: [
-            input(proceeds, false, retained.proceeds_index),
-            input(DrgPool5Note::standard(asset, 0, owner, draw()?), true, 0),
+            input(proceeds, false),
+            input(DrgPool5Note::standard(asset, 0, owner, draw()?), true),
         ],
         out_notes: [
             seller_note,
@@ -816,9 +823,15 @@ fn store_book(state: &Path, book: &PurchaseBook) -> Result<()> {
     Ok(save(state, "purchases.bin", &bincode::serialize(book)?, true)?)
 }
 
-/// The buyer's wallet descriptor on a Pool5 network.
-#[allow(dead_code)]
-pub(super) fn buyer() -> Result<WalletPublicDescriptor> {
+/// `--owner`: print the owner root of this wallet (`DREGG_BUYER_PRF`), which a
+/// payer names in `deposit` and `pay`.
+pub(super) fn owner(args: &[String]) -> Result<()> {
+    let [_] = args else {
+        return Err("usage: --owner".into());
+    };
+    pool()?;
     required("DREGG_BUYER_PRF")?;
-    Ok(escrow::descriptor(escrow::buyer_prf()?)?)
+    let wallet: WalletPublicDescriptor = escrow::descriptor(escrow::buyer_prf()?)?;
+    println!("{}", hex::encode(wallet.owner_root));
+    Ok(())
 }
