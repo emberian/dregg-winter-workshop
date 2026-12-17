@@ -196,9 +196,81 @@ pub fn fund_with_opening(
     secret: [u8; 32],
     salt: [u8; 24],
 ) -> Result<Escrow, String> {
+    let (bank, ()) = fund_authorized(host, delivery, terms, secret, salt, |amount| {
+        let change = amount
+            .amount()
+            .checked_sub(reserve(&terms)?)
+            .ok_or("insufficient auction proceeds")?;
+        Ok(((), change))
+    })?;
+    Ok(bank)
+}
+/// Only buyer_quote can admit a fresh balance. In particular the buyer CLI
+/// cannot pass a quoted price, a JSON report or a prior receipt in its place.
+pub(super) struct Proceeds(u64);
+impl Proceeds {
+    pub(super) fn amount(&self) -> u64 {
+        self.0
+    }
+}
+
+/// Reopen the exact workshop funding snapshot. The auction appends the
+/// seller pair then the buyer pair. The next spend appends the channel and
+/// its change, with one new discovery memo. Do not use the later live tip.
+#[allow(dead_code)]
+pub(super) fn verify_reserve_source(
+    pool: &ChainShieldedPool,
+    index: u32,
+    terms: &Pool5PayWordChannelTerms,
+) -> Result<u64, String> {
+    let first_leaf = index.checked_sub(2).ok_or("missing buyer auction pair")?;
+    let memos = pool.published_memos();
+    let first_memo = memos.len().checked_sub(3).ok_or("missing funding memos")?;
+    let frames = &memos[first_memo..];
+    let delivery = AuctionDelivery {
+        first_leaf,
+        first_memo,
+        memo_hash: pool5_joinsplit_memo_hash(&[&frames[0], &frames[1]]),
+    };
+    let wallet = WasmPool5Vault::open(buyer_prf()?, None)?;
+    let pair = fixture::scan_pair(pool, delivery, &wallet)?;
+    let [goods, quote] = pair.as_slice() else {
+        return Err("missing original auction delivery".into());
+    };
+    let remaining = wallet.scan_pool5_discovery_memos(&pool.pool_scope(), &[&frames[2]]);
+    let change = recovered(pool, &remaining)?;
+    if (goods.note.asset_id, goods.note.amount) != (fixture::GOODS, 10)
+        || quote.note.asset_id != QUOTE
+        || quote.leaf_idx + 1 != u64::from(index)
+        || !pool.is_nullifier_spent(&quote.nullifier)
+        || remaining[0].leaf_idx != u64::from(index) + 1
+        || change.checked_add(reserve(terms)?) != Some(quote.note.amount)
+    {
+        return Err("historical auction debit or change mismatch".into());
+    }
+    Ok(quote.note.amount)
+}
+
+/// Pass the actual decrypted, unspent auction proceeds to the local buyer.
+/// Its authorized remainder must equal the D12 change before proving the spend.
+pub(super) fn fund_authorized<T>(
+    host: ChainShieldedPool,
+    delivery: AuctionDelivery,
+    terms: Pool5PayWordChannelTerms,
+    secret: [u8; 32],
+    salt: [u8; 24],
+    approve: impl FnOnce(Proceeds) -> Result<(T, u64), String>,
+) -> Result<(Escrow, T), String> {
     let wallet = WasmPool5Vault::open(buyer_prf()?, None)?;
     let quote = buyer_quote(&host, delivery, &wallet)?;
-    fund_input(host, terms, secret, salt, wallet, quote)
+    let (approval, change) = approve(Proceeds(quote.note.amount))?;
+    if change.checked_add(reserve(&terms)?) != Some(quote.note.amount) {
+        return Err("approved remainder differs from Pool5 change".into());
+    }
+    Ok((
+        fund_input(host, terms, secret, salt, wallet, quote)?,
+        approval,
+    ))
 }
 
 /// The original channel is immutable. Spend its buyer change into an

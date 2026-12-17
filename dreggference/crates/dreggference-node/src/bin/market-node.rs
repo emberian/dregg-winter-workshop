@@ -84,6 +84,8 @@ Encrypted local buyer (private workshop, one Bonsai continuation)
 Buyer on the funding host
   buy MODEL ORDER PROMPT_CSV STEPS CAPACITY MAX_PRICE BUDGET DIRECTORY
   prepare-buy MODEL ORDER PROMPT_CSV STEPS CAPACITY MAX_PRICE BUDGET DIRECTORY
+  check-reserve ORDER
+  Verify the funded mandate against buyer and market heads. No model or operator required.
   resume-buy MODEL ORDER
   recover-result MODEL ORDER
   archive-result MODEL ORDER NEW_RESCUE_KEY SHARD_A SHARD_B SHARD_C

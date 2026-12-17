@@ -14,9 +14,10 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const MAGIC: &[u8; 8] = b"DRGMKT01";
-const FILES: [&str; 7] = [
+const MAGIC: &[u8; 8] = b"DRGMKT02";
+const FILES: [&str; 8] = [
     "order.json",
+    "reserve.bin",
     "opening",
     "operator.pin",
     "funded.bin",

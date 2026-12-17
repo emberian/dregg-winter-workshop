@@ -4,6 +4,7 @@ mod access;
 mod audit;
 mod audit_rpc;
 mod funding;
+mod mandate;
 mod rpc;
 mod rpc_bids;
 mod rpc_client;
@@ -176,7 +177,9 @@ See docs/notes/market-resident.md for restart and settlement commands."#;
 
 pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
     match args.first().map(String::as_str) {
-        Some("--audit-prove" | "--audit-verify" | "--audit-verify-many") => return audit::run(&args),
+        Some("--audit-prove" | "--audit-verify" | "--audit-verify-many") => {
+            return audit::run(&args)
+        }
         Some("--audit-identity" | "--audit-serve" | "--audit-fetch") => {
             return audit_rpc::run(&args)
         }
@@ -227,6 +230,13 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
         return operator_claim::export(&args);
     }
     escrow::configure_buyer_from_env()?;
+    if args[0] == "--check-reserve" {
+        let [_, dir] = args.as_slice() else {
+            return Err("expected check-reserve ORDER".into());
+        };
+        require_market()?;
+        return recovery::check_reserve(std::path::Path::new(dir));
+    }
     if args[0] == "--quotes" {
         return quotes::run(&args);
     }
@@ -325,6 +335,7 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
         resident::validate_dir(&dir)?;
         let request = proposed.as_ref().ok_or("missing order")?;
         let key = access::PendingKey::new()?;
+        let mandate = mandate::Pending::issue(&key, request, Some(std::path::Path::new(&args[8])))?;
         let plan = verifier.plan_digest();
         if plan != workshop::BONSAI_PLAN {
             return Err("buyer model differs from registered quote plan".into());
@@ -332,7 +343,7 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
         let tender = quotes::request(key.id(), plan, request.buyer);
         let policy = quotes::policy(request.max_ticks, request.unit_price, request.budget)?;
         let bids = quotes::discover(std::path::Path::new(&args[8]), tender, policy)?;
-        Some((key, bids))
+        Some((key, mandate, bids))
     } else {
         None
     };
@@ -344,6 +355,7 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
     }
     let _service_lock = close::lock(&dir)?;
     let outbox;
+    let admission;
     let (
         request,
         reservation,
@@ -357,6 +369,7 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
         saved,
     ) = if restart {
         let cold = recovery::reopen(&dir, read_only)?;
+        admission = cold.admission;
         outbox = dir.join(format!(
             "buyer-{}",
             bs58::encode(cold.reservation.operator).into_string()
@@ -390,17 +403,22 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
         let mut request = proposed.ok_or("missing new order")?;
         let scope = request.scope;
         let mut local_key = None;
-        let bids = if let Some((key, bids)) = discovery {
+        let mandate;
+        let bids = if let Some((key, issued, bids)) = discovery {
             key.persist(&dir)?;
+            mandate = issued;
             bids.into_iter()
                 .map(|(path, plan, bid)| (Some(path), plan, bid))
                 .collect::<Vec<_>>()
         } else {
-            let tender = quotes::request(
-                draw_os_bytes().map_err(|e| format!("{e:?}"))?,
-                verifier.plan_digest(),
-                request.buyer,
-            );
+            if std::env::var_os("DREGG_MARKET_ROOT").is_some() {
+                return Err("isolated fixtures cannot fund a shared market".into());
+            }
+            let key = access::PendingKey::new()?;
+            mandate = mandate::Pending::issue(&key, &request, None)?;
+            let id = key.id();
+            drop(key);
+            let tender = quotes::request(id, verifier.plan_digest(), request.buyer);
             let policy = BuyerPolicy {
                 ticks: request.max_ticks,
                 cap: request.budget,
@@ -465,6 +483,7 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
                     activate_before: 21,
                 },
             )?;
+            mandate.check(&request, &reservation, socket.as_deref())?;
             let funding_guard = if network {
                 capacity::funding_guard(leaf)?
             } else {
@@ -535,15 +554,29 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
                 bs58::encode(reservation.leaf).into_string()
             );
         }
-        eprintln!("LOCAL FIXTURE ONLY: {approval}");
-        purchase.approve(&approval)?;
         let mut shared = shared_market()?;
         let (pool, delivery) = escrow::auction_on(shared.as_ref().and_then(|m| m.pool()).cloned())?;
         if pool.pool_scope() != scope {
             return Err("unexpected auction deployment".into());
         }
 
-        let bank = escrow::fund_with_opening(pool, delivery, terms, secret, salt)?;
+        let (bank, authorized) =
+            escrow::fund_authorized(pool, delivery, terms, secret, salt, |recovered| {
+                let decision = mandate
+                    .admit(
+                        &dir,
+                        &request,
+                        &reservation,
+                        socket.as_deref(),
+                        &acceptance,
+                        &approval,
+                        recovered,
+                    )
+                    .map_err(|e| e.to_string())?;
+                purchase.approve(&approval)?;
+                Ok(decision)
+            })?;
+        admission = authorized;
         let opening = bank.opening()?;
         let index = u64::from(opening.index);
         let lease = LiveLease::admit_local(
@@ -567,6 +600,7 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
             Some(recovery::Records::new(
                 &dir,
                 recovery::Order {
+                    mandate_pin: admission.pin,
                     prompt: request.prompt.clone(),
                     temperature: request.temperature_q16,
                     steps: request.steps,
@@ -640,18 +674,22 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
             sha256(&[b"local session", &session_nonce, &counter.to_le_bytes()]),
         )
     };
-    let mut lair = observer::observer(20);
+    let mandate::Admission {
+        home: mut lair,
+        mut portal,
+        constraint,
+        ..
+    } = admission;
     let mut registry = MembraneRegistry::new();
     registry
-        .create_membrane(1, lair.lair_id, [4; 50])
+        .create_membrane(1, lair.lair_id, constraint)
         .map_err(|e| format!("{e:?}"))?;
-    let mut portal = AnchorPortalHost::new([5; 32], 20, 6, false).map_err(|e| format!("{e:?}"))?;
     let mut policy = InferencePolicy {
         portal: &mut portal,
         lair: &mut lair,
         registry: &registry,
         membrane: 1,
-        constraint_book: [4; 50],
+        constraint_book: constraint,
         publication: None,
     };
     if read_only {

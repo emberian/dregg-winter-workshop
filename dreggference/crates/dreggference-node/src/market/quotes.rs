@@ -44,12 +44,8 @@ pub(super) fn request(id: [u8; 32], model_plan: [u8; 32], buyer: [u8; 32]) -> Re
     }
 }
 
-pub(super) fn discover(
-    directory: &Path,
-    tender: Request,
-    policy: BuyerPolicy,
-) -> Result<Vec<(PathBuf, Plan, SignedOffer)>> {
-    let pinned = std::env::var_os("DREGG_OPERATOR_PIN")
+pub(super) fn operator_pin() -> std::result::Result<Option<[u8; 32]>, String> {
+    std::env::var_os("DREGG_OPERATOR_PIN")
         .map(|raw| {
             let text = raw.to_str().ok_or("invalid operator pin")?;
             let mut pin = [0; 32];
@@ -61,7 +57,15 @@ pub(super) fn discover(
             }
             Ok(pin)
         })
-        .transpose()?;
+        .transpose()
+        .map_err(Into::into)
+}
+pub(super) fn discover(
+    directory: &Path,
+    tender: Request,
+    policy: BuyerPolicy,
+) -> Result<Vec<(PathBuf, Plan, SignedOffer)>> {
+    let pinned = operator_pin()?;
     let mut ranked = directory::ranked_for(directory, tender, policy, pinned)?;
     ranked.retain(|(_, plan, _)| {
         let lease = plan.leases[0];

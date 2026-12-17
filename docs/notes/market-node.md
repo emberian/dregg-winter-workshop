@@ -18,6 +18,38 @@ The registered buyer and operator speak typed irpc over an authenticated iroh co
 
 The tested configuration runs separate processes on hbox loopback. It uses direct private UDP addresses, no public relay, no DNS lookup and no public transactions. The observer is a trusted local authority. The buyer and payout wallet still use the workshop identities and clock. Anyone with access to the same Unix account may be able to read its files. The service operator sees the prompt. The encrypted projection service uses its own contract.
 
+## Check the buyer's authority
+
+The local buyer command is the issuer. Before discovery it creates a one-order ML-DSA owner key and a separate tender key. The tender ID binds both. The owner signs a Bushel delegation and drops its source and routing slots. Only the tender key persists. This separates permissions inside one buyer process. Independent owner custody would require an external issuer.
+
+The [mandate](../../dreggference/crates/dreggference-node/src/market/mandate.rs) covers the prompt, sampling parameters, step count, original spending and price limits, eligible routes with operator and payout keys, model, asset, policy and deadline. A declined operator may be skipped. Before each hold the buyer checks the live capability and the signed policy. After acceptance the exercise binds the exact reservation, operator signature, channel leaf, approval nonce and recovered balance.
+
+The wallet decrypts the auction pair and checks the quote's inclusion and unspent status. The [Lean reserve book](../../dreggference/crates/dreggference-node/src/market/mandate/Reserve.lean) uses Bushel's existing debit region with a scalar return. The successful compiled lane theorem establishes the spending ceiling, exact debit conservation and an empty effect log. SemVM checks the public balance, packed command and expected change. The order digest is transcript context. The wallet supplies the authenticated input and checks that the change used by D12 agrees. SemVM alone cannot establish a funded note or the buyer's identity.
+
+The agent signs the award and drops its last slot. The same Lair dispatches the Anchorcall, burns the mandate predecessor in its local portal and signs the resulting latch. Every eligible operator competes for the same predecessor under a fixed kernel. A trusted market directory records one winner with the existing successor publication primitive. The resulting authority digest becomes the membrane policy bound into the inference controller. Only successful registered replay can release a service tick. The reservation itself earns nothing.
+
+After stopping the buyer, keep the original market directory, protected buyer head and adjacent job key. With the same buyer and tier, inspect an approved, active or settled order locally.
+
+```sh
+DREGG_MARKET_ROOT="$LEDGER" DREGG_BUYER_HEAD="$HEAD" market-node check-reserve "$ORDER"
+```
+
+The command needs neither model nor operator. It checks the pinned order, replays the grant and debit proof, checks the original publication and reopens the spent quote and change in the funded snapshot. The report describes funding. Use the settlement commands for the final payout. A live writer locks the checkpoint. Keep the order private, including the plaintext prompt and `reserve.bin`. The new DRGMKT02 backup includes this evidence. Prior orders and archive generations lack the mandate.
+
+The host still owns the static era, the ledger and the exclusive local publication directory. Losing that directory loses the independent record of which award won. A crash after publication and before funded checkpoint creation may strand the grant. This implementation refuses to choose a replacement. The SemVM proof covers the debit, while signed Bushel turns, admission and ledger ordering rely on local Rust hosts.
+
+On hbox the buyer recovered 140, reserved 9 under a ceiling of 12 and kept 131 in change. After an admission cut, a fresh process verified a 20,138,843-byte registered reply and recovered from a lost payment acknowledgment. The operator independently withdrew 3. The buyer recovered 6 unused and finished with 137. The reservation reports matched across settlement. Two of three 64,740-byte backup pieces restored the identical controller result. Separate admission testing recovered a full timeout refund.
+
+To reproduce the book with the workshop Lean artifacts, run from the repository root.
+
+```sh
+cd panzk/lean
+m=../../dreggference/crates/dreggference-node/src/market/mandate
+out=$(mktemp)
+lake env lean -j2 --run "$m/Reserve.lean" "$out"
+cmp "$out" "$m/reserve.sembook"
+```
+
 ## Shop before funding
 
 Given a trusted operator directory, ask for a three-tick lease at up to nine quote per tick and a total ceiling of 30. The optional last argument writes a new private file. Keep the SHA-256 from standard output independently.
