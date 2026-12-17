@@ -3,7 +3,6 @@
   <symbol id="wallet-refresh-icon" viewBox="0 0 24 24"><path d="M20 10a8 8 0 0 0-14-3L3 10m0-6v6h6m-5 4a8 8 0 0 0 14 3l3-3m0 6v-6h-6"/></symbol>
   <symbol id="wallet-copy-icon" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 5V4a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h1"/></symbol>
   <linearGradient id="wallet-sol-foil" x2=".4" y2="1"><stop stop-color="#63ffbf"/><stop offset=".54" stop-color="#64c9f9"/><stop offset="1" stop-color="#bc8cff"/></linearGradient>
-  <linearGradient id="wallet-glass" x2="0" y2="1"><stop stop-color="#fff" stop-opacity=".48"/><stop offset=".48" stop-color="#fff" stop-opacity=".13"/><stop offset=".5" stop-opacity=".08"/><stop offset="1" stop-opacity=".2"/></linearGradient>
   <symbol id="wallet-sol-icon" viewBox="0 0 32 32">
     <circle cx="16" cy="16" r="16" fill="#13203b"/>
     <path d="m6 12 3.5-4H26l-3.5 4zm0 2h16.5l3.5 4H9.5zm0 10 3.5-4H26l-3.5 4z" fill="url(#wallet-sol-foil)"/>
@@ -13,10 +12,6 @@
 <div class="account-heading">
   <div class="title-group">
     <h1><a id="tab-wallet" href="#wallet">Portfolio</a><span id="wallet-route"></span></h1>
-    <div class="wallet-chain">
-      <svg class="coin" aria-hidden="true" viewBox="0 0 32 32"><use href="#wallet-sol-icon"/><circle cx="16" cy="16" r="15" fill="url(#wallet-glass)"/></svg>
-      Solana Devnet · test assets
-    </div>
     <p id="passkey-help">Your wallet's keys come from a passkey on this device. Your browser makes each proof; a relay submits it and pays the fee.</p>
   </div>
   <div id="locked-actions" class="actions">
@@ -56,7 +51,7 @@
                 <span>USDC<small>USD Coin</small></span>
               </span>
             </th>
-            <td><a id="mint-usdc">—</a></td><td id="notes-usdc">—</td><td id="balance-usdc">—</td>
+            <td><a id="mint-usdc"></a></td><td id="notes-usdc"></td><td id="balance-usdc"></td>
           </tr>
           <tr>
             <th scope="row">
@@ -65,7 +60,7 @@
                 <span>wSOL<small>Wrapped SOL</small></span>
               </span>
             </th>
-            <td><a id="mint-wsol">—</a></td><td id="notes-wsol">—</td><td id="balance-wsol">—</td>
+            <td><a id="mint-wsol"></a></td><td id="notes-wsol"></td><td id="balance-wsol"></td>
           </tr>
           <tr>
             <th scope="row">
@@ -74,7 +69,7 @@
                 <span>DREGG<small>Dregg</small></span>
               </span>
             </th>
-            <td><a id="mint-dregg">—</a></td><td id="notes-dregg">—</td><td id="balance-dregg">—</td>
+            <td><a id="mint-dregg"></a></td><td id="notes-dregg"></td><td id="balance-dregg"></td>
           </tr>
         </tbody>
       </table>
@@ -125,15 +120,6 @@
           </div>
         </details>
       </div>
-    </section>
-
-    <section class="panel ledger" aria-labelledby="ledger-heading">
-      <div class="panel-heading"><h2 id="ledger-heading">Recent network activity</h2><a href="#activity">View all →</a></div>
-      <table>
-        <thead><tr><th>Transaction</th><th>Route</th><th>Signature</th></tr></thead>
-        <tbody id="recent-transactions"><tr><td colspan="3">Checking the relay…</td></tr></tbody>
-      </table>
-      <div class="panel-row"><span>Public Solana Devnet transactions</span><a href="#explorer">Inspect a proof →</a></div>
     </section>
   </div>
 
@@ -297,7 +283,7 @@
           <div><dt>Proof parameters</dt><dd id="spend-tier">—</dd></div>
         </dl>
         <label class="check"><input id="require-standard" type="checkbox">Always use Standard128</label>
-        <p>Parameter sets are named for their estimated security against the best known attacks, not for a proved bound.</p>
+        <p>Parameter sets are named for their estimated security against the best known methods, not for a proved bound.</p>
         <details class="drawer">
           <summary>Use another relay</summary>
           <form id="endpoint-form" class="stack">
@@ -312,7 +298,7 @@
   </div>
 </div>
 
-<button id="demo-passkey" type="button" hidden>Temporary test wallet · lost on lock</button>
+<button id="demo-passkey" type="button" hidden>Temporary test wallet, lost on lock</button>
 <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 <dialog id="audit-dialog" aria-labelledby="audit-title">
   <form id="audit-form" method="dialog" class="stack">

@@ -9,7 +9,7 @@ import { swapOutcome, describeSend, relayFailure } from "./settlement";
 import { recoveredSends, type RecoveredSend } from "./recovered-sends";
 import {
   DreggFiApi, configuredApiBase, explorerTransactionUrl, objectBoolean,
-  objectString, objectValue, responseSignature,
+  objectString, responseSignature,
 } from "./api";
 import {
   base58ToBytes, bytesToBase64, bytesToBase64Url, bytesToHex, formatUnits,
@@ -232,55 +232,7 @@ function renderNetwork(): void {
   setText("hero-pool-root", network.poolRoot ? shortHash(network.poolRoot) : "Not initialized");
   byId("hero-pool-root").setAttribute("title", network.poolRoot ? bytesToHex(network.poolRoot) : "");
   setText("hero-leaf-count", network.leafCount.toLocaleString());
-  renderRecentTransactions();
   renderBalances();
-}
-
-const transactions = new Map<string, [string, string]>([
-  ["faucet_usdc", ["Faucet deposit", "USDC"]],
-  ["faucet_wsol", ["Faucet deposit", "wSOL"]],
-  ["faucet_dregg", ["Faucet deposit", "DREGG"]],
-  ["flash_swap_usdc_to_wsol", ["Atomic swap", "USDC → wSOL"]],
-  ["flash_swap_wsol_to_usdc", ["Atomic swap", "wSOL → USDC"]],
-  ["joinsplit_direct_l1", ["Private send", "Pool5"]],
-  ["withdraw_direct_l1", ["Withdrawal", "Pool5 → wallet"]],
-  ["init_pool5", ["Pool creation", "Pool5"]],
-  ["init_wsol_usdc_amm", ["Market creation", "wSOL / USDC"]],
-]);
-
-function renderRecentTransactions(): void {
-  const container = byId("recent-transactions");
-  const value = objectValue(network?.raw, "recent_txs");
-  const fragment = document.createDocumentFragment();
-  for (const entry of Array.isArray(value) ? value.slice(-6).reverse() : []) {
-    const signature = responseSignature(entry);
-    if (!signature) continue;
-    const kind = objectString(entry, "kind", "type", "label") ?? "Transaction";
-    const [label, route] = transactions.get(kind) ?? [kind.replaceAll("_", " "), "—"];
-    const row = document.createElement("tr");
-    row.insertCell().textContent = label;
-    row.insertCell().textContent = route;
-    const link = document.createElement("a");
-    link.title = signature;
-    if (kind.startsWith("flash_swap_") || kind === "joinsplit_direct_l1" || kind === "withdraw_direct_l1") {
-      link.href = "#explorer/" + signature;
-    } else {
-      link.href = explorerTransactionUrl(signature);
-      link.target = "_blank";
-      link.rel = "noopener noreferrer";
-    }
-    link.textContent = `${signature.slice(0, 8)}…${signature.slice(-6)} ${link.target ? "↗" : "→"}`;
-    row.insertCell().append(link);
-    fragment.append(row);
-  }
-  if (!fragment.childElementCount) {
-    const row = document.createElement("tr");
-    const cell = row.insertCell();
-    cell.colSpan = 3;
-    cell.textContent = online ? "No recent transactions reported." : "Relay history unavailable.";
-    fragment.append(row);
-  }
-  container.replaceChildren(fragment);
 }
 
 let statusGeneration = 0;
@@ -318,10 +270,7 @@ async function refreshStatus(): Promise<boolean> {
     renderRoutes();
     updateNetworkPresence(false);
     setText("network-error", errorMessage(error));
-    if (!network) {
-      setText("network-updated", "No snapshot");
-      renderRecentTransactions();
-    }
+    if (!network) setText("network-updated", "No snapshot");
     return false;
   }
 }
@@ -375,8 +324,8 @@ function renderBalances(): void {
     const owned = asset ? availableNotes(asset) : [];
     const direct = poolBalance(owned);
     addressLink(`mint-${key}`, asset?.mint);
-    setText(`notes-${key}`, asset && syncState ? direct.count.toLocaleString() : "—");
-    setText(`balance-${key}`, asset && syncState ? formatUnits(direct.amount, asset.decimals) : "—");
+    setText(`notes-${key}`, asset && syncState ? direct.count.toLocaleString() : "");
+    setText(`balance-${key}`, asset && syncState ? formatUnits(direct.amount, asset.decimals) : "");
   }
   renderSendAvailable();
   renderExitAvailable();
