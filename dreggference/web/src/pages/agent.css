@@ -1,22 +1,11 @@
-/* The agent: three instruments in the order of one turn, then its log. */
+/* The agent: its mail, its memory once it has thought, its vault and grant, then its turns. */
 #agent-view {
   .ag {display:grid;gap:16px}
   .bn-head {margin-bottom:0}
-  .ag-plates {grid-template-columns:repeat(6,minmax(0,1fr))}
-  .ag-flow {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:28px;align-items:stretch;position:relative}
-  .ag-flow>.bn-panel {grid-template-rows:auto 1fr auto;position:relative}
-  .ag-flow>.bn-panel:first-child {grid-template-rows:auto 1fr auto auto}
-  /* The arrow from one instrument to the next. */
-  .ag-flow>.bn-panel+.bn-panel::before {
-    content:"";position:absolute;left:-22px;top:50%;width:16px;height:16px;margin-top:-8px;
-    background:var(--engrave);clip-path:polygon(0 35%,55% 35%,55% 8%,100% 50%,55% 92%,55% 65%,0 65%);opacity:.7;
-  }
-  .ag-step {
-    display:inline-grid;place-items:center;width:22px;height:22px;border-radius:50%;flex:none;
-    font:650 12px var(--mono);color:#fff;background:var(--key-cap);box-shadow:inset 0 1px #ffffff55,0 1px 1px #00183055;
-  }
-  .ag-queue {display:grid;align-content:start;min-height:74px;max-height:260px;overflow:auto;background:var(--panel);border-bottom:1px solid var(--rule)}
-  .ag-queue:empty::before {content:attr(data-empty);padding:16px;color:var(--muted);font-size:13px}
+  .ag-plates {grid-template-columns:repeat(4,minmax(0,1fr))}
+  .ag-flow {display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px;align-items:start}
+  .ag-queue {display:grid;align-content:start;max-height:260px;overflow:auto;background:var(--panel);border-bottom:1px solid var(--rule)}
+  .ag-queue:empty {display:none}
   .ag-queue li {display:grid;gap:1px;padding:8px 16px;border-top:1px solid var(--rule);font-size:13px;box-shadow:inset 3px 0 var(--tangerine)}
   .ag-queue li:first-child {border-top:0}
   .ag-queue li[data-new] {animation:bn-enter .5s ease-out}
@@ -26,11 +15,13 @@
   .ag-gas {flex:0 0 92px!important}
   .ag-gas input {width:100%}
   .bn-row {align-items:end}
+  .ag-self {align-items:center}
+  .ag-self label {display:flex;align-items:center;gap:8px;font-size:13px;color:var(--muted)}
+  .ag-self input {width:84px}
   .ag-cortex {
-    display:flex;flex-wrap:wrap;gap:7px;padding:12px;border-radius:7px;min-height:74px;align-content:center;
+    display:flex;flex-wrap:wrap;gap:7px;padding:12px;border-radius:7px;align-content:center;
     background:var(--bn-lcd);box-shadow:inset 0 2px 5px #05162999;
   }
-  .ag-cortex:empty::before {content:attr(data-empty);color:var(--bn-lcd-dim);font-size:13px}
   .ag-tok {display:inline-grid;grid-template-columns:repeat(2,7px);grid-auto-rows:7px;gap:3px;padding:5px 6px 3px;border-radius:5px;background:#0b1f2e;box-shadow:inset 0 0 0 1px #2c4f66}
   .ag-tok i {border-radius:50%;background:#234458}
   .ag-tok i[data-on] {background:#7ef0c4;box-shadow:0 0 5px #68eec877}
@@ -40,17 +31,13 @@
   .ag-inline {display:inline-flex;gap:4px;vertical-align:middle;margin-right:4px}
   .ag-inline .ag-tok {grid-template-columns:repeat(2,4px);grid-auto-rows:4px;gap:2px;padding:3px}
   .ag-inline .ag-tok b {display:none}
-  .ag-rules {display:grid;gap:4px;font-size:12.5px;color:var(--muted);line-height:1.45}
-  .ag-rules b {color:var(--ink);font-weight:620}
-  .ag-rules b::after {content:" ·"}
+  .ag-receipt {display:inline}
+  .ag-receipt>summary {display:inline;cursor:pointer;color:var(--blue)}
+  .ag-receipt>summary code {color:var(--ink)}
+  .ag-receipt[open] {display:block}
+  .ag-receipt ul {display:grid;gap:3px;margin-top:5px;padding:7px 10px;border-radius:6px;background:var(--soft);font:11.5px/1.45 var(--mono);color:var(--ink)}
   .ag-outside {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}
   .ag-outside .bn-key {white-space:normal;line-height:1.2;min-height:40px;font-size:12.5px;box-shadow:var(--rim),inset 3px 0 var(--negative)}
   .bn-log {--bn-log-height:460px}
-  @media(max-width:1080px) {
-    .ag-flow {grid-template-columns:minmax(0,1fr);gap:26px}
-    .ag-flow>.bn-panel+.bn-panel::before {left:50%;top:-21px;margin:0 0 0 -8px;transform:rotate(90deg)}
-    .ag-plates {grid-template-columns:repeat(3,minmax(0,1fr))}
-    .ag-plates .bn-plate {border-radius:0}
-  }
   @media(max-width:560px) {.ag-plates {grid-template-columns:repeat(2,minmax(0,1fr))}}
 }

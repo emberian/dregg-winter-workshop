@@ -31,13 +31,13 @@ type Held = {
 };
 /** What the page knows about the directory, from its last answer. */
 type Directory = {
-  epoch?: number | undefined; count?: number | undefined; capacity?: number | undefined; root?: string | undefined; gapRoot?: string | undefined; recordRoot?: string | undefined;
-  scope?: string | undefined; depth?: number | undefined; labOwner?: string | undefined; slots: Map<number, JsonObject>; read: "route" | "answers" | "none";
+  epoch?: number | undefined; count?: number | undefined; capacity?: number | undefined; root?: string | undefined;
+  scope?: string | undefined; labOwner?: string | undefined; slots: Map<number, JsonObject>; read: "route" | "answers" | "none";
 };
 /** The object the card shows. */
 type Opened = {
   name: string; mode: Mode; key?: string | undefined; held?: Held | undefined; record?: JsonObject | undefined;
-  epoch?: number | undefined; root?: string | undefined; gap?: { lo: string; hi: string; slot: number } | undefined;
+  epoch?: number | undefined; gap?: { lo: string; hi: string; slot: number } | undefined;
 };
 
 function loadHeld(): Held[] {
@@ -78,7 +78,7 @@ function refusal(r: LabReply): [string, string] {
   if (/holds \d+ registrations/.test(error)) return [`the lab directory is full (${CAP_SLOTS} names)`, "Start a fresh directory below the slots to continue."];
   if (/NameAlreadyRegistered/.test(error)) return ["already registered", "Its key falls in no gap of the directory, so a second claim has nowhere to go. " + error];
   if (/FeeNullifierAlreadySpent/.test(error)) return ["fee nullifier already spent", error];
-  if (/requires a VerifiedWebAttestation/.test(error)) return ["no web attestation", "A domain is claimed only with a pqtlsn receipt of its /.well-known/dregg.json page (pqtlsn_receipt_b64, seat_pins_hex, pk_prf_hex, owner_cap_commit_hex), and the lab runs no TLS session."];
+  if (/requires a VerifiedWebAttestation/.test(error)) return ["no web attestation", "A domain is claimed only with a pqtlsn receipt of its /.well-known/dregg.json page (pqtlsn_receipt_b64, seat_pins_hex, trust_anchors_der_b64, pk_prf_hex, owner_cap_commit_hex), and the lab runs no TLS session."];
   if (inner) return [inner[2]!, `${error.split(":")[0]} · HTTP ${r.status}`];
   return [error || "HTTP " + r.status, ""];
 }
@@ -92,24 +92,22 @@ const copyKey = (value: string, label = "copy") => {
   });
   return k;
 };
-const hexRow = (value: string | undefined, head = 8, tail = 6): Node =>
-  value ? h("span", { class: "nm-hex" }, h("code", { title: value }, short(value, head, tail)), copyKey(value)) : document.createTextNode("—");
-const bytes = (n: unknown) => num(n) === undefined ? "—" : (n as number).toLocaleString() + " B";
+const hexRow = (value: string, head = 8, tail = 6): Node =>
+  h("span", { class: "nm-hex" }, h("code", { title: value }, short(value, head, tail)), copyKey(value));
+const bytes = (n: unknown) => (num(n) ?? 0).toLocaleString() + " B";
 const ms = (n: unknown) => num(n) === undefined ? "" : (n as number) >= 1000 ? ((n as number) / 1000).toFixed(2) + " s" : Math.round(n as number) + " ms";
 
 export function mountNames(root: HTMLElement, path: string): () => void {
   let alive = true;
   let held = loadHeld();
   const dir: Directory = { slots: new Map(), read: "none" };
+  const mark = badge("local");
   let opened: Opened | undefined;
-  let lookups = 0;
   let inspected: number | undefined;
   let marks: { hit?: number | undefined; gap?: number | undefined; fresh?: number | undefined } = {};
 
-  // Readouts.
+  // Readouts, each absent until an answer gives it a value.
   const pEpoch = plate("Epoch"), pCount = plate("Names held"), pRoot = plate("Directory root");
-  const pLookup = plate("Last private lookup"), pYours = plate("Yours, in this browser");
-  pLookup.set("—", "none yet", "wait");
 
   // The directory: slot 0 is the gap leaf every directory starts with, then one cell per
   // registration the lab accepts.
@@ -117,7 +115,7 @@ export function mountNames(root: HTMLElement, path: string): () => void {
   const grid = h("div", { class: "nm-cells", role: "group", "aria-label": "Directory slots 1 to " + CAP_SLOTS });
   for (let i = 0; i <= CAP_SLOTS; i++) {
     const cell = h("button", { type: "button", class: i ? "nm-cell" : "nm-cell nm-floor", "data-slot": i, "aria-label": "Slot " + i },
-      h("span", {}, String(i)), i ? null : h("small", {}, "the first gap, from the lowest key"));
+      h("span", {}, String(i)), i ? null : h("small", {}, "the first gap"));
     cell.addEventListener("click", () => {
       inspectSlot(i);
       const mine = held.find(n => currentHeld(n) && n.slot === i);
@@ -126,23 +124,16 @@ export function mountNames(root: HTMLElement, path: string): () => void {
     cells.push(cell);
     if (i) grid.append(cell);
   }
-  const slotLine = h("p", { class: "nm-slotline", "aria-live": "polite" });
-  const dirMark = badge("local");
-  const dirFacts = h("div", {});
+  const slotLine = h("p", { class: "nm-slotline", "aria-live": "polite", hidden: true });
   const resetKey = key("Start a fresh directory", "quiet");
   const dirPanel = h("section", { class: "bn-panel nm-dir", "aria-label": "Directory" },
-    h("header", {}, h("h2", {}, icon("names"), "The directory"), dirMark),
-    h("div", { class: "bn-body" },
-      cells[0]!, grid,
-      h("ul", { class: "nm-legend" },
-        h("li", { "data-state": "yours" }, "yours"), h("li", { "data-state": "held" }, "someone's"),
-        h("li", { "data-state": "empty" }, "empty"), h("li", { "data-state": "floor" }, "first gap")),
-      slotLine, dirFacts),
-    h("footer", {}, h("span", {}, "It holds keys and sealed records, never names."), resetKey));
+    h("header", {}, h("h2", {}, icon("names"), "The directory")),
+    h("div", { class: "bn-body" }, cells[0]!, grid, slotLine),
+    h("footer", {}, resetKey));
 
   // Reach in: one name, two verbs.
   const nameInput = h("input", { class: "nm-name", placeholder: "a name, like alice-lab", spellcheck: "false", autocomplete: "off",
-    autocapitalize: "off", "aria-label": "A name", maxlength: 253 });
+    autocapitalize: "off", "aria-label": "A name", maxlength: 253, "aria-describedby": "nm-sees" });
   const claimKey = key("Claim", "primary");
   const lookKey = h("button", { type: "submit", class: "bn-key" }, "Look up");
   let mode: Mode = "global_handle";
@@ -152,65 +143,59 @@ export function mountNames(root: HTMLElement, path: string): () => void {
     return b;
   });
   const modeWho = h("p", { class: "nm-who" });
-  const secretInput = h("input", { type: "password", placeholder: "64 hex characters · blank: the lab makes one when you claim",
+  const secretInput = h("input", { type: "password", placeholder: "64 hex characters, or blank for the lab to make one",
     spellcheck: "false", autocomplete: "off", "aria-label": "Secret" });
-  const ownerInput = h("input", { placeholder: "64 hex characters · blank: the lab's owner root", spellcheck: "false", autocomplete: "off", "aria-label": "Owner root" });
+  const ownerInput = h("input", { placeholder: "64 hex characters, or blank for the lab's owner root", spellcheck: "false", autocomplete: "off", "aria-label": "Owner root" });
   const secretField = h("label", { class: "bn-field" }, h("span", {}, "Secret"), secretInput);
   const ownerField = h("label", { class: "bn-field" }, h("span", {}, "Owner root"), ownerInput);
   const form = h("form", { class: "nm-ask" }, nameInput, claimKey, lookKey);
   const reach = h("section", { class: "bn-panel nm-reach", "aria-label": "Claim or look up a name" },
-    h("header", {}, h("h2", {}, "Claim a name, or look one up"), badge("local")),
     h("div", { class: "bn-body" },
       form,
-      h("div", { class: "nm-modes" }, h("span", { class: "bn-label" }, "Who can find it"),
-        h("div", { class: "nm-seg", role: "radiogroup", "aria-label": "Who can find it" }, ...modeButtons)),
+      h("p", { id: "nm-sees", class: "nm-sees" }, "The lab service sees the name you type. A client that computed the key itself would send only the key."),
+      h("div", { class: "nm-modes" }, h("span", { id: "nm-who-label" }, "Who can find it"),
+        h("div", { class: "nm-seg", role: "radiogroup", "aria-labelledby": "nm-who-label" }, ...modeButtons)),
       modeWho, secretField, ownerField));
 
-  // What the last turn showed the directory.
-  const learned = h("div", { class: "bn-body nm-learned-body" },
-    h("p", { class: "bn-note" }, "Claim or look up a name. This panel then lists what the directory received and what it did not, with the numbers from the answer."));
-  const learnedPanel = h("section", { class: "bn-panel nm-learned", "aria-label": "What the directory learned" },
-    h("header", {}, h("h2", {}, "What the directory learned")), learned);
+  // What the last turn showed the directory; built by its first answer.
+  const learnedPanel = h("section", { class: "bn-panel nm-learned", "aria-label": "What the directory learned", hidden: true });
 
   const log = turnLog(60);
-  const logPanel = h("section", { class: "bn-panel nm-log", "aria-label": "Turns" },
-    h("header", {}, h("h2", {}, "Turns"), h("span", { class: "bn-label" }, "newest first")), log.el);
+  const logPanel = h("section", { class: "bn-panel nm-log", "aria-label": "Turns", "data-until-turn": true },
+    h("header", {}, h("h2", {}, "Turns")), log.el);
 
   // The object card and the names this browser holds.
-  const card = h("section", { class: "bn-panel nm-card", "aria-label": "Name" });
+  const card = h("section", { class: "bn-panel nm-card", "aria-label": "Name", hidden: true });
   const heldList = h("ol", { class: "nm-held" });
-  const heldPanel = h("section", { class: "bn-panel nm-mine", "aria-label": "Your names" },
-    h("header", {}, h("h2", {}, "Your names"), h("span", { class: "bn-label" }, "kept in this browser")), heldList);
+  const heldPanel = h("section", { class: "bn-panel nm-mine", "aria-label": "Claimed in this browser", hidden: true },
+    h("header", {}, h("h2", {}, "Claimed in this browser")), heldList);
 
   const strip = claims(
     [
-      h("span", {}, "The circuit's bit-plane byte test accepts exactly ", h("code", {}, "[a-z0-9-]"), " on all 256 byte values (", h("code", {}, "swarByte_equiv_all256"), ")."),
-      h("span", {}, "In the Lean model of the directory, a second registration of a registered key is refused and an overdue forced registration blocks the next epoch (", h("code", {}, "zero_reveal_name_syntax_and_gap_uniqueness_sound"), ")."),
-      h("span", {}, "A gap opening that verifies against a root means the key is absent from it, or it exhibits a hash collision (", h("code", {}, "pir_lookup_gap_verifies_existence_and_nonexistence"), ")."),
-      h("span", {}, "In an idealized masked-query model, the mirror's view of two different bucket queries is one distribution (", h("code", {}, "pir_query_zero_leak_pRHL"), "); for secret-holder names the published key and ciphertext do not depend on the name (", h("code", {}, "directory_zone_non_enumerable_pRHL"), ")."),
+      h("span", {}, "The circuit's byte test accepts exactly ", h("code", {}, "[a-z0-9-]"), " on all 256 byte values (", h("code", {}, "swarByte_equiv_all256"), ")."),
+      h("span", {}, "In the Lean model of the directory, a registered key cannot be registered again, and an overdue forced registration blocks the next epoch (", h("code", {}, "zero_reveal_name_syntax_and_gap_uniqueness_sound"), ")."),
+      h("span", {}, "A gap opening that verifies against a root shows the key is absent, or exhibits a hash collision (", h("code", {}, "pir_lookup_gap_verifies_existence_and_nonexistence"), ")."),
+      h("span", {}, "In an idealized masked-query model, the mirror sees two different bucket queries as one distribution (", h("code", {}, "pir_query_zero_leak_pRHL"), "), and a secret-holders name's key and ciphertext do not depend on the name (", h("code", {}, "directory_zone_non_enumerable_pRHL"), ")."),
     ],
     [
-      "Each 50-byte key, recomputed from the name with TurboSHAKE256 in this browser and compared with the key the lab used.",
-      "A handle's claim: the proof's 33 public words against the reported key, owner, directory and fee nullifier, and the action digest recomputed from them.",
+      "Each 50-byte key, recomputed from the name with TurboSHAKE256 and compared with the lab's.",
+      "A handle's claim: the proof's 33 public words against the reported key, owner, directory and fee nullifier, and the action digest.",
       "A miss, when the lab returns the path: the gap's bounds around the key and its Merkle path to the gap root.",
     ],
     [
-      "The lab service runs the registration and the PIR client for you, so it sees names, secrets and queries in plain text. A client computing them itself would send only what the panel above lists.",
-      "The directory root: every answer is relative to the root the lab reports, and nothing on this page authenticates that root.",
-      "The zero-knowledge proof of a handle's claim and the web notary's signatures are checked by the lab service, not here.",
+      "The directory root: every answer is relative to the root the lab reports, and nothing here authenticates it.",
+      "The zero-knowledge proof of a handle's claim and the web notary's signatures, which the lab service checks.",
     ]);
 
   root.replaceChildren(h("div", { class: "bn nm" },
     h("header", { class: "bn-head" },
       h("div", {},
-        h("h1", {}, "Names", badge("local")),
-        h("p", {}, "A directory that stores keys, never names. Claim a name, look one up without saying which, then open it: its record, its owner, and what you can do with it.")),
-      h("a", { class: "bn-key", "data-kind": "quiet", href: "#lab/ble" }, "Seal a message to a slot →")),
-    h("div", { class: "bn-plates nm-plates" }, pEpoch.el, pCount.el, pRoot.el, pLookup.el, pYours.el),
+        h("h1", {}, "Names", mark),
+        h("p", {}, "The directory holds 50-byte keys and sealed records, never names."))),
+    h("div", { class: "bn-plates nm-plates" }, pEpoch.el, pCount.el, pRoot.el),
     h("div", { class: "nm-bench" },
-      h("div", { class: "nm-left" }, dirPanel, heldPanel),
-      h("div", { class: "nm-mid" }, reach, learnedPanel, logPanel),
-      h("div", { class: "nm-right" }, card)),
+      h("div", { class: "nm-main" }, reach, h("div", { class: "nm-result" }, card, learnedPanel), logPanel),
+      h("div", { class: "nm-side" }, dirPanel, heldPanel)),
     strip));
 
   // ---------------------------------------------------------------------------------------------
@@ -228,12 +213,10 @@ export function mountNames(root: HTMLElement, path: string): () => void {
 
   function paintDirectory() {
     const count = dir.count;
-    pEpoch.set(dir.epoch === undefined ? "—" : String(dir.epoch), "advances with every claim", dir.epoch === undefined ? "wait" : "ok");
-    pCount.set(count === undefined ? "—" : `${count} / ${dir.capacity ?? CAP_SLOTS}`, dir.depth ? `of ${2 ** dir.depth} leaf positions` : "lab cap", count === undefined ? "wait" : "ok");
-    pRoot.set(dir.root ? short(dir.root, 8, 4) : "—", dir.gapRoot ? "gap " + dir.gapRoot.slice(0, 8) + " · record " + (dir.recordRoot ?? "").slice(0, 8) : "", dir.root ? "ok" : "wait");
-    const mine = held.filter(currentHeld);
-    pYours.set(String(mine.length), held.length > mine.length ? `${held.length - mine.length} from an earlier directory` : "claimed here", "ok");
-    const yours = new Map(mine.map(n => [n.slot, n]));
+    pEpoch.set(dir.epoch === undefined ? "" : String(dir.epoch));
+    pCount.set(count === undefined ? "" : `${count} of ${dir.capacity ?? CAP_SLOTS}`);
+    pRoot.set(dir.root ? short(dir.root, 8, 4) : "");
+    const yours = new Map(held.filter(currentHeld).map(n => [n.slot, n]));
     cells.forEach((cell, i) => {
       const occupied = i > 0 && (dir.read === "route" ? dir.slots.has(i) : count !== undefined && i <= count);
       const state = i === 0 ? "floor" : yours.has(i) ? "yours" : occupied ? "held" : count === undefined ? "unknown" : "empty";
@@ -247,19 +230,12 @@ export function mountNames(root: HTMLElement, path: string): () => void {
       if (marks.fresh === i) { cell.removeAttribute("data-new"); void cell.offsetWidth; cell.setAttribute("data-new", ""); }
     });
     marks.fresh = undefined;
-    const rows: [string, Node | string, boolean?][] = [];
-    if (dir.read === "none") rows.push(["Read", "not yet", true]);
-    if (dir.depth) rows.push(["Shape", `depth ${dir.depth} · ${2 ** dir.depth} leaf positions · lab cap ${dir.capacity ?? CAP_SLOTS}`, true]);
-    if (dir.scope) rows.push(["Scope", hexRow(dir.scope)]);
-    dirFacts.replaceChildren(facts(rows));
     if (inspected !== undefined) inspectSlot(inspected);
-    else if (dir.read === "none") slotLine.textContent = "Reading the directory…";
-    else if (dir.count === undefined) slotLine.textContent = "This lab build has no directory read. The first claim or lookup returns the epoch, the count and the roots.";
-    else slotLine.textContent = "Choose a slot to see what the directory holds there." + (dir.read === "answers" ? " The count and roots come from the last answer: this lab build has no directory read." : "");
   }
 
   function inspectSlot(i: number) {
     inspected = i;
+    slotLine.hidden = false;
     const mine = held.find(n => currentHeld(n) && n.slot === i);
     if (mine) {
       slotLine.replaceChildren(h("b", {}, `Slot ${i} `), "holds your ", h("code", {}, mine.name), `, as key `, h("code", {}, short(mine.key, 8, 6)), ". The directory has the key and a sealed record; the name is known only here.");
@@ -268,7 +244,7 @@ export function mountNames(root: HTMLElement, path: string): () => void {
     const entry = dir.slots.get(i);
     if (i === 0) slotLine.replaceChildren(h("b", {}, "Slot 0 "), "is the gap leaf every directory starts with, from the lowest key. A miss below the first key is proved by it.");
     else if (entry) slotLine.replaceChildren(h("b", {}, `Slot ${i} `), "holds key ", h("code", { title: str(entry.name_key_hex) ?? "" }, short(str(entry.name_key_hex) ?? "", 10, 6)),
-      ` and a sealed record of ${bytes(entry.sealed_record_bytes)}, record ${String(entry.record_seq ?? 0)}, lease era ${String(entry.lease_era ?? "—")}. That is all the directory has; the name is not in it.`);
+      ` and a sealed record of ${bytes(entry.sealed_record_bytes)} (record ${String(entry.record_seq ?? 0)}, lease era ${String(entry.lease_era ?? 0)}). That is all the directory has; the name is not in it.`);
     else if (dir.count !== undefined && i <= dir.count) slotLine.replaceChildren(h("b", {}, `Slot ${i} `), "holds someone's 50-byte key and sealed record. The directory cannot say whose name it is.");
     else slotLine.replaceChildren(h("b", {}, `Slot ${i} `), "is empty. The next claim fills the lowest empty slot.");
   }
@@ -277,12 +253,12 @@ export function mountNames(root: HTMLElement, path: string): () => void {
     heldList.replaceChildren(...held.map(n => {
       const current = currentHeld(n);
       const row = h("li", { "data-current": current ? "true" : dir.scope ? "false" : "unknown" },
-        h("button", { type: "button" }, h("strong", {}, n.name), h("span", {}, modeText[n.mode].label + " · slot " + n.slot),
-          h("small", {}, current ? "in this directory" : dir.scope ? "an earlier directory" : "claimed " + new Date(n.at).toLocaleDateString())));
+        h("button", { type: "button" }, h("strong", {}, n.name), h("span", {}, `${modeText[n.mode].label}, slot ${n.slot}`),
+          h("small", {}, current ? "in this directory" : dir.scope ? "an earlier directory" : new Date(n.at).toLocaleDateString())));
       row.querySelector("button")!.addEventListener("click", () => openHeld(n));
       return row;
     }));
-    if (!held.length) heldList.append(h("li", { class: "nm-none" }, "Names you claim from this browser are kept here, with their secrets."));
+    heldPanel.hidden = !held.length;
   }
 
   function absorb(d: JsonObject) {
@@ -290,10 +266,7 @@ export function mountNames(root: HTMLElement, path: string): () => void {
     dir.epoch = n("epoch") ?? dir.epoch;
     dir.count = n("registered_count") ?? dir.count;
     dir.capacity = n("capacity") ?? dir.capacity;
-    dir.depth = n("depth") ?? dir.depth;
     dir.root = str(d.directory_root_hex) ?? dir.root;
-    dir.gapRoot = str(d.gap_root_hex) ?? dir.gapRoot;
-    dir.recordRoot = str(d.record_root_hex) ?? dir.recordRoot;
     const scope = str(d.directory_scope_hex);
     if (scope && scope !== dir.scope) { dir.scope = scope; dir.slots.clear(); }
   }
@@ -310,11 +283,12 @@ export function mountNames(root: HTMLElement, path: string): () => void {
         const slot = num(e.slot_idx);
         if (slot !== undefined) dir.slots.set(slot, e);
       }
-      setBadge(dirMark, "local");
+      setBadge(mark, "local");
     } else if (r.status === 404) {
       if (dir.read === "none") dir.read = "answers";
     } else {
-      setBadge(dirMark, "down");
+      setBadge(mark, "down");
+      slotLine.hidden = false;
       slotLine.textContent = "The lab service did not answer: " + (str(r.data.error) ?? "HTTP " + r.status);
     }
     paintDirectory();
@@ -367,7 +341,7 @@ export function mountNames(root: HTMLElement, path: string): () => void {
 
   function refuse(verb: string, req: JsonObject, r: LabReply) {
     const [title, detail] = refusal(r);
-    log.add({ kind: "refused", title: `${verb} ${String(req.name)} · ${title}`, tag: ms(r.ms), detail: detail ? [detail] : [] });
+    log.add({ kind: "refused", title: `${verb} ${String(req.name)}: ${title}`, tag: ms(r.ms), detail: detail ? [detail] : [] });
     if (r.status === 409 && /registrations/.test(str(r.data.error) ?? "")) resetKey.dataset.kind = "primary";
     if (r.data.registered_count !== undefined) absorb(r.data);
   }
@@ -383,8 +357,8 @@ export function mountNames(root: HTMLElement, path: string): () => void {
     const entry: Held = {
       name, mode: m, slot, key: key0, scope: str(d.directory_scope_hex), epoch: num(d.epoch) ?? 0, at: Date.now(),
       owner: str(d.owner_auth_root_hex), secret, ownerRoot: str(d.owner_root_hex),
-      proof: num(d.proof_bytes) ? `${str(d.proof_backend) ?? "proof"} · ${bytes(d.proof_bytes)}` : undefined,
-      attestation: att ? `pqtlsn receipt · statement ${short(str(att.statement_digest_hex) ?? "", 8, 6)}` : undefined,
+      proof: num(d.proof_bytes) ? `${str(d.proof_backend) ?? "proof"}, ${bytes(d.proof_bytes)}` : undefined,
+      attestation: att ? `pqtlsn receipt, statement ${short(str(att.statement_digest_hex) ?? "", 8, 6)}` : undefined,
     };
     held = [entry, ...held.filter(n => !(n.name === name && n.mode === m && n.scope === entry.scope))];
     saveHeld(held);
@@ -395,7 +369,7 @@ export function mountNames(root: HTMLElement, path: string): () => void {
     const checks: [boolean | undefined, string][] = [[local === undefined ? undefined : local === key0,
       local === undefined ? "Key not recomputed: an input it needs is not known here." : local === key0 ? "Key recomputed here from the name: the same 50 bytes." : "Key recomputed here differs from the lab's: " + short(local, 10, 6)]];
     if (m === "global_handle" && !str(d.public_io_le_b64)) {
-      checks.push([undefined, "The proof's public words not re-checked here: this lab build returns the proof's size, not its bytes. The lab verified the proof before inserting the key."]);
+      checks.push([undefined, "The proof's public words are not re-checked here: the lab returned the proof's size, not its bytes."]);
     } else if (m === "global_handle") {
       try {
         const c = checkAction(base64ToBytes(str(d.public_io_le_b64)!), d);
@@ -403,10 +377,10 @@ export function mountNames(root: HTMLElement, path: string): () => void {
           : `The proof's public words differ from the report (key ${c.keyMatches ? "ok" : "differs"}, owner ${c.ownerMatches ? "ok" : "differs"}, terms ${c.termsMatch ? "ok" : "differ"}, digest ${c.digestMatches ? "ok" : "differs"}).`]);
       } catch (error) { checks.push([false, "The public words could not be read: " + (error instanceof Error ? error.message : String(error))]); }
     }
-    const what = m === "global_handle" ? `zero-knowledge proof ${bytes(d.proof_bytes)} · proved ${ms(d.prove_ms)} · verified ${ms(d.verify_ms)}`
-      : m === "web_attested" ? `pqtlsn receipt verified in ${ms(d.verify_ms)}` : "authenticated insertion, no proof in this mode";
-    log.add({ kind: "ok", title: `Claimed ${name} · slot ${slot}`, tag: ms(r.ms),
-      detail: [modeText[m].label + " · key ", h("code", {}, short(key0, 8, 6)), ` · epoch ${String(d.epoch)} · ${what}`] });
+    const what = m === "global_handle" ? `A zero-knowledge proof of ${bytes(d.proof_bytes)}, proved in ${ms(d.prove_ms)} and verified in ${ms(d.verify_ms)}.`
+      : m === "web_attested" ? `A pqtlsn receipt, verified in ${ms(d.verify_ms)}.` : "An authenticated insertion; this mode takes no proof.";
+    log.add({ kind: "ok", title: `Claimed ${name} at slot ${slot}`, tag: ms(r.ms),
+      detail: [`${modeText[m].label}, key `, h("code", {}, short(key0, 8, 6)), `, epoch ${String(d.epoch)}. ${what}`] });
 
     const saw: Node[] = [h("li", {}, "The 50-byte key ", h("code", {}, short(key0, 8, 6)), ", which becomes the lower end of a new gap at slot " + slot + ".")];
     saw.push(h("li", {}, m === "scoped_public"
@@ -422,8 +396,8 @@ export function mountNames(root: HTMLElement, path: string): () => void {
       : "A guess of both the owner's root and the name does reach its key."));
     hidden.push(h("li", {}, m === "scoped_secret" ? "The record: it is sealed under a key derived from the secret and the name."
       : m === "scoped_public" ? "The record: only the reader's key opens it." : "The record: it is sealed under a key derived from the name."));
-    showLearned("Claim", saw, hidden, checks, name);
-    open({ name, mode: m, key: key0, held: entry, epoch: num(d.epoch), root: str(d.directory_root_hex) });
+    showLearned(saw, hidden, checks);
+    open({ name, mode: m, key: key0, held: entry, epoch: num(d.epoch) });
   }
 
   function onLookup(req: JsonObject, r: LabReply) {
@@ -431,24 +405,22 @@ export function mountNames(root: HTMLElement, path: string): () => void {
     if (!r.ok) { refuse("Look up", req, r); return; }
     const d = r.data;
     absorb(d);
-    lookups++;
     const key0 = str(d.name_key_hex) ?? "";
     const owner = str(req.owner_root_hex) ?? dir.labOwner ?? held.find(n => n.mode === "scoped_public" && currentHeld(n))?.ownerRoot;
     const local = deriveKey(m, name, str(req.scope_secret_hex), owner);
     const checks: [boolean | undefined, string][] = [[local === undefined ? undefined : local === key0,
       local === undefined ? "Key not recomputed here: the lab's owner root has not been seen on this page yet." : local === key0 ? "Key recomputed here from the name: the same 50 bytes the lab looked for." : "Key recomputed here differs from the lab's."]];
     const gapRows = num(d.gap_table_rows), recRows = num(d.record_table_rows);
-    pLookup.set(ms(d.pir_ms) || "—", `${gapRows ?? "—"} gap rows · ${recRows ?? "—"} record rows`);
     const result = str(d.result);
     const record = isObject(d.record) ? d.record : undefined;
     const heldOne = held.find(n => n.name === name && n.mode === m && currentHeld(n));
     if (result === "hit" && record) {
       const slot = num(record.slot_idx) ?? 0;
       marks = { hit: slot };
-      log.add({ kind: "ok", title: `Found ${name} · slot ${slot}`, tag: ms(r.ms),
-        detail: [`${modeText[m].label} · two private queries answered in ${ms(d.pir_ms)} · ${String(d.sk_reads ?? "—")} answers decrypted · the record's Merkle path checked by the client`
-          + (d.compile_cached === false ? ` · the mirror rebuilt its tables for the new root in ${ms(d.compile_ms)}` : "")] });
-      open({ name, mode: m, key: key0, record, held: heldOne, epoch: num(d.epoch), root: str(d.directory_root_hex) });
+      log.add({ kind: "ok", title: `Found ${name} at slot ${slot}`, tag: ms(r.ms),
+        detail: [`${modeText[m].label}. Two private queries answered in ${ms(d.pir_ms)}, ${String(d.sk_reads ?? 0)} answers decrypted, the record's Merkle path checked by the client.`
+          + (d.compile_cached === false ? ` The mirror rebuilt its tables for the new root in ${ms(d.compile_ms)}.` : "")] });
+      open({ name, mode: m, key: key0, record, held: heldOne, epoch: num(d.epoch) });
     } else if (result === "gap_miss") {
       const lo = str(d.gap_lo_hex) ?? "", hi = str(d.gap_hi_hex) ?? "", slot = num(d.gap_slot_idx) ?? 0;
       marks = { gap: slot };
@@ -461,34 +433,36 @@ export function mountNames(root: HTMLElement, path: string): () => void {
             : `The gap opening does not check here (key inside the gap: ${g.inside ? "yes" : "no"}; root ${g.rootMatches ? "matches" : "differs"}).`]);
         } catch (error) { checks.push([false, "The gap opening could not be read: " + (error instanceof Error ? error.message : String(error))]); }
       } else {
-        checks.push([undefined, `Gap opening not re-checked here: this lab build does not return its path. The lab reports ${d.non_existence_verified === true ? "it verified" : "it did not verify"} the opening.`]);
+        checks.push([undefined, `The gap opening is not re-checked here: the lab returned no path. It reports ${d.non_existence_verified === true ? "that it verified" : "that it did not verify"} the opening.`]);
       }
-      log.add({ kind: "ok", title: `Looked up ${name} · not registered`, tag: ms(r.ms),
+      log.add({ kind: "ok", title: `${name} is not registered`, tag: ms(r.ms),
         detail: ["The answer proves the gap between ", h("code", {}, short(lo, 6, 4)), " and ", h("code", {}, short(hi, 6, 4)), ` (slot ${slot}), and the key falls inside it.`] });
-      open({ name, mode: m, key: key0, epoch: num(d.epoch), root: str(d.directory_root_hex), gap: { lo, hi, slot } });
+      open({ name, mode: m, key: key0, epoch: num(d.epoch), gap: { lo, hi, slot } });
     } else {
-      log.add({ kind: "refused", title: `Look up ${name} · ${result ?? "no result"}`, tag: ms(r.ms), detail: [str(d.non_existence_error) ?? ""] });
+      log.add({ kind: "refused", title: `Look up ${name}: ${result ?? "no result"}`, tag: ms(r.ms), detail: [str(d.non_existence_error) ?? ""] });
     }
     const saw: Node[] = [
-      h("li", {}, `Two encrypted queries of the same shape: one over all ${gapRows ?? "—"} rows of the gap table, one over all ${recRows ?? "—"} rows of the record table.`),
-      h("li", {}, `That a lookup happened at epoch ${String(d.epoch ?? "—")}.`),
+      h("li", {}, `Two encrypted queries of the same shape: one over all ${gapRows ?? 0} rows of the gap table, one over all ${recRows ?? 0} rows of the record table.`),
+      h("li", {}, `That a lookup happened at epoch ${String(d.epoch ?? 0)}.`),
     ];
     const hidden: Node[] = [
-      h("li", {}, "Which name, or which of the " + (gapRows ?? "—") + " key buckets the client asked for."),
+      h("li", {}, `Which name, or which of the ${gapRows ?? 0} key buckets the client asked for.`),
       h("li", {}, "Which slot: the second query goes out on a miss too, to slot 0, so a hit and a miss look the same."),
-      h("li", {}, `Whether it was found. The client decrypted ${String(d.sk_reads ?? "—")} answers either way.`),
+      h("li", {}, `Whether it was found. The client decrypted ${String(d.sk_reads ?? 0)} answers either way.`),
     ];
-    showLearned("Lookup", saw, hidden, checks, name);
+    showLearned(saw, hidden, checks);
   }
 
-  function showLearned(verb: string, saw: Node[], hidden: Node[], checks: [boolean | undefined, string][], name: string) {
-    learned.replaceChildren(
-      h("div", { class: "nm-two" },
-        h("div", {}, h("h3", {}, "It received"), h("ul", {}, ...saw)),
-        h("div", {}, h("h3", {}, "It did not see"), h("ul", {}, ...hidden))),
-      h("div", { class: "nm-checks" }, h("h3", {}, "Checked in this browser"),
-        h("ul", {}, ...checks.map(([ok, text]) => h("li", { "data-ok": ok === undefined ? "na" : String(ok) }, text)))),
-      h("p", { class: "nm-caveat" }, `${verb} of “${name}” ran on the lab service, which computed it for you and so also saw the name. A client that computes the key and the queries itself sends only the left column.`));
+  function showLearned(saw: Node[], hidden: Node[], checks: [boolean | undefined, string][]) {
+    learnedPanel.hidden = false;
+    learnedPanel.replaceChildren(
+      h("header", {}, h("h2", {}, "What the directory learned")),
+      h("div", { class: "bn-body" },
+        h("div", { class: "nm-two" },
+          h("div", {}, h("h3", {}, "It received"), h("ul", {}, ...saw)),
+          h("div", {}, h("h3", {}, "It did not see"), h("ul", {}, ...hidden))),
+        h("div", { class: "nm-checks" }, h("h3", {}, "Checked in this browser"),
+          h("ul", {}, ...checks.map(([ok, text]) => h("li", { "data-ok": ok === undefined ? "na" : String(ok) }, text))))));
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -501,42 +475,28 @@ export function mountNames(root: HTMLElement, path: string): () => void {
   function open(o: Opened) {
     opened = o;
     const n = o.held, rec = o.record;
-    const principal = o.mode === "global_handle"
-      ? "none: a handle's record holds the guardian policy root, and its proof of the spending secret authorizes it"
-      : o.mode === "web_attested" ? "none: a domain is authorized by its attestation"
-      : "not served by this lab build: its records carry the lab's guardian root where a scoped record pins its controller's key";
-    const rows: [string, Node | string, boolean?][] = [["Who finds it", modeText[o.mode].who, true]];
-    if (o.gap) rows.push(["Status", `not registered at epoch ${o.epoch ?? "—"}`, true],
-      ["Proved by", h("span", {}, "the gap at slot " + o.gap.slot + ": ", h("code", {}, short(o.gap.lo, 6, 4)), " < key < ", h("code", {}, short(o.gap.hi, 6, 4))), true]);
-    else rows.push(["Slot", String(num(rec?.slot_idx) ?? n?.slot ?? "—")]);
-    rows.push(["Key", hexRow(o.key)]);
-    if (!o.gap) {
-      rows.push(["Owner", hexRow(str(rec?.owner_auth_root_hex) ?? n?.owner)]);
-      rows.push(["Principal", principal, true]);
+    const rows: [string, Node | string, boolean?][] = [];
+    const hex = (label: string, value: string | undefined) => { if (value) rows.push([label, hexRow(value)]); };
+    if (o.gap) rows.push(["Status", `not registered at epoch ${o.epoch ?? 0}`, true],
+      ["Proved by", h("span", {}, `the gap at slot ${o.gap.slot}: `, h("code", {}, short(o.gap.lo, 6, 4)), " < key < ", h("code", {}, short(o.gap.hi, 6, 4))), true]);
+    else {
+      const slot = num(rec?.slot_idx) ?? n?.slot;
+      if (slot !== undefined) rows.push(["Slot", String(slot)]);
     }
+    hex("Key", o.key);
+    if (!o.gap) hex("Owner", str(rec?.owner_auth_root_hex) ?? n?.owner);
     if (rec) {
-      rows.push(["Record", `sealed · ML-KEM-1024 key ${bytes(rec.ek_mlkem1024_bytes)} · reply envelope ${bytes(rec.onion_surb_bytes)} (${str(rec.onion_surb_mode) ?? "—"})`, true]);
-      rows.push(["Encryption key", hexRow(str(rec.ek_mlkem1024_sha256_hex))]);
-      rows.push(["Directory id", hexRow(str(rec.dir_id_hex))]);
-      rows.push(["Sequence", `record ${String(rec.record_seq ?? 0)} · lease era ${String(rec.lease_era ?? "—")}`, true]);
+      rows.push(["Record", `sealed, with a ${bytes(rec.ek_mlkem1024_bytes)} ML-KEM-1024 key and a ${bytes(rec.onion_surb_bytes)} reply envelope${str(rec.onion_surb_mode) ? ` (${str(rec.onion_surb_mode)})` : ""}`, true]);
+      hex("Encryption key", str(rec.ek_mlkem1024_sha256_hex));
+      hex("Directory id", str(rec.dir_id_hex));
+      rows.push(["Sequence", `record ${String(rec.record_seq ?? 0)}, lease era ${String(rec.lease_era ?? 0)}`, true]);
     }
-    if (n?.ownerRoot && o.mode === "scoped_public") rows.push(["Under owner", hexRow(n.ownerRoot)]);
+    if (o.mode === "scoped_public") hex("Under owner", n?.ownerRoot);
     if (n?.secret) rows.push(["Secret", h("span", { class: "nm-hex" }, "held in this browser", copyKey(n.secret))]);
     if (n?.proof) rows.push(["Claim proof", n.proof, true]);
     if (n?.attestation) rows.push(["Attestation", n.attestation, true]);
-    rows.push([rec || o.gap ? "Resolved at" : "Claimed at", h("span", {}, `epoch ${o.epoch ?? "—"}`, o.root ? h("code", { title: o.root }, " · " + short(o.root, 6, 4)) : "")]);
+    if (o.epoch !== undefined && !o.gap) rows.push([rec ? "Resolved at" : "Claimed at", `epoch ${o.epoch}`]);
 
-    const verbs = h("div", { class: "nm-verbs" });
-    if (o.gap) {
-      const claim = key("Claim " + o.name, "primary");
-      claim.addEventListener("click", () => { nameInput.value = o.name; selectMode(o.mode); void act("claim"); });
-      verbs.append(claim);
-    } else {
-      const pay = key("Pay this name", "primary", { disabled: true, "aria-describedby": "nm-pay-why" });
-      const grant = h("a", { class: "bn-key", href: "#grants/to/" + encodeURIComponent(o.name) }, "Grant to this name →");
-      verbs.append(pay, grant, h("p", { id: "nm-pay-why", class: "nm-why" },
-        "Pay needs a Pool5 receive descriptor (1,728 B). A name record carries no receive precommitment, and this lab build returns only a digest of its encryption key."));
-    }
     const again = key("Look up again");
     again.addEventListener("click", () => {
       nameInput.value = o.name;
@@ -544,26 +504,18 @@ export function mountNames(root: HTMLElement, path: string): () => void {
       if (o.mode === "scoped_secret" && n?.secret && !secretInput.value.trim()) secretInput.value = n.secret;
       void act("lookup");
     });
-    verbs.prepend(again);
+    const verbs = h("div", { class: "nm-verbs" }, again);
+    if (o.gap) {
+      const claim = key("Claim " + o.name, "primary");
+      claim.addEventListener("click", () => { nameInput.value = o.name; selectMode(o.mode); void act("claim"); });
+      verbs.append(claim);
+    }
 
+    card.hidden = false;
     card.replaceChildren(
       h("header", {},
-        h("div", { class: "nm-title" }, h("h2", {}, o.name), h("span", { class: "nm-chip", "data-mode": o.mode }, modeText[o.mode].label)),
-        badge("local")),
-      h("div", { class: "bn-body" }, facts(rows), verbs),
-      h("footer", {}, h("span", {}, n ? (currentHeld(n) ? "Claimed from this browser" : "Claimed from this browser, in an earlier directory")
-        : o.gap ? "Nobody holds it" : "Looked up; not claimed here"), h("span", {}, rec ? "read by private lookup" : "")));
-  }
-
-  function emptyCard() {
-    card.replaceChildren(
-      h("header", {}, h("h2", {}, "A name, opened"), badge("local")),
-      h("div", { class: "bn-body nm-empty" },
-        h("p", {}, "Claim a name or look one up, and it opens here as an object: its slot, its key, its owner, the principal it resolves to, and what you can do with it."),
-        h("ul", { class: "nm-steps" },
-          h("li", {}, h("b", {}, "1"), h("span", {}, "Write a name and press Claim.")),
-          h("li", {}, h("b", {}, "2"), h("span", {}, "Look it up, then one nobody has claimed.")),
-          h("li", {}, h("b", {}, "3"), h("span", {}, "Pay it, or grant it a capability.")))));
+        h("div", { class: "nm-title" }, h("h2", {}, o.name), h("span", { class: "nm-chip", "data-mode": o.mode }, modeText[o.mode].label))),
+      h("div", { class: "bn-body" }, facts(rows), verbs));
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -596,7 +548,6 @@ export function mountNames(root: HTMLElement, path: string): () => void {
   });
 
   selectMode("global_handle");
-  emptyCard();
   paintDirectory();
   paintHeld();
 
