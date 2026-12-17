@@ -6,6 +6,7 @@ pub mod evidence;
 mod funding;
 mod host;
 mod publication;
+mod schedule;
 
 use super::{r1, REGISTERED};
 use crate::{
@@ -28,8 +29,29 @@ use std::{
 use zeroize::Zeroizing;
 
 type Word = [u8; 32];
-const GROUP: u32 = 24;
 const ZERO: Word = [0; 32];
+
+/// Absolute matrix position and cumulative D12 settlement for one group.
+/// The primary retains a refund even after the terminal group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GroupPlan {
+    pub first: u32,
+    pub terminal: bool,
+    pub earned: u64,
+    pub refund: u64,
+}
+
+/// First match in the table emitted by Dreggference.R1Session.Policy.
+/// This checks numeric terms only. The caller must authenticate the
+/// channel and its evidence before using an answer to release or collect.
+pub fn plan(terms: &Terms, tick: u32) -> Result<GroupPlan, String> {
+    let key = (terms.max_ticks, terms.unit_price, terms.expiry_slot, tick);
+    schedule::ROWS
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, row)| *row)
+        .ok_or_else(|| "unexpected R1 schedule or exhausted work".into())
+}
 
 struct Active {
     host: GroupHost,
@@ -47,8 +69,7 @@ pub struct Buyer {
     worker: [u8; 57],
     pq: Word,
     request: Word,
-    offset: u32,
-    next: u32,
+    next: Option<(u32, GroupPlan)>,
     prior: Word,
     live: Arc<Mutex<Option<Active>>>,
 }
@@ -135,11 +156,7 @@ impl Buyer {
         prompt: Word,
     ) -> Result<Self, String> {
         let funding = funding::check(&outbox, &terms, scope, leaf)?;
-        let offset = match terms.max_ticks {
-            5 => 0,
-            n @ 1..=3 => (4 - n as u32) * GROUP,
-            _ => return Err("unexpected R1 channel capacity".into()),
-        };
+        let initial = plan(&terms, 1)?;
         let request = sha256(&[
             b"R1/buyer/v1",
             &scope,
@@ -150,7 +167,7 @@ impl Buyer {
             &pq,
             &REGISTERED,
             &prompt,
-            &offset.to_le_bytes(),
+            &initial.first.to_le_bytes(),
         ]);
         Ok(Self {
             outbox,
@@ -162,49 +179,47 @@ impl Buyer {
             worker,
             pq,
             request,
-            offset,
-            next: 1,
+            next: Some((1, initial)),
             prior: ZERO,
             live: Arc::new(Mutex::new(None)),
         })
     }
 
-    fn first(&self) -> u32 {
-        self.offset + (self.next - 1) * GROUP
+    fn current(&self) -> Result<(u32, GroupPlan), String> {
+        self.next.ok_or_else(|| "R1 work exhausted".into())
     }
 
-    fn binding(&self) -> Word {
+    fn binding(&self, tick: u32) -> Word {
         sha256(&[
             b"R1/authority/v1",
             &self.request,
             &self.prior,
-            &self.next.to_le_bytes(),
+            &tick.to_le_bytes(),
         ])
     }
 
     fn check_live(&self) -> Result<(), String> {
-        if self.first() >= 96
-            || funding::check(&self.outbox, &self.terms, self.scope, self.leaf)? != self.funding
-        {
-            return Err("R1 funding changed or work exhausted".into());
+        if funding::check(&self.outbox, &self.terms, self.scope, self.leaf)? != self.funding {
+            return Err("R1 funding changed".into());
         }
         Ok(())
     }
 
     fn begin(&self) -> Result<(), String> {
+        let (tick, row) = self.current()?;
         self.check_live()?;
-        if publication::recover(&self.outbox, self.leaf, self.next)?.is_some() {
+        if publication::recover(&self.outbox, self.leaf, tick)?.is_some() {
             return Err("R1 decision already committed, recover it before dispatch".into());
         }
-        let binding = self.binding();
+        let binding = self.binding(tick);
         // Persist the exact funding and job mandate before the first query.
         let tag = sign(&self.key, &binding);
         r1::immutable(
-            &self.outbox.join(format!("r1-mandate-{}", self.next)),
+            &self.outbox.join(format!("r1-mandate-{tick}")),
             tag.as_bytes(),
         )?;
-        let host = GroupHost::new(*self.key, binding, u64::from(self.first() + 1))?;
-        let evidence = GroupEvidence::new(self.leaf, self.worker, self.pq, self.first())?;
+        let host = GroupHost::new(*self.key, binding, u64::from(row.first + 1))?;
+        let evidence = GroupEvidence::new(self.leaf, self.worker, self.pq, row.first)?;
         *self.live.lock().map_err(|_| "R1 lock")? = Some(Active {
             host,
             evidence,
@@ -263,8 +278,8 @@ impl Buyer {
         Ok(())
     }
 
-    fn delivery(&self) -> Result<Word, String> {
-        if self.first() + GROUP != 96 {
+    fn delivery(&self, row: GroupPlan) -> Result<Word, String> {
+        if !row.terminal {
             return Ok(ZERO);
         }
         // private_step has already compared the local replay, published
@@ -278,7 +293,8 @@ impl Buyer {
 
     pub fn commit(&self, tick: u32) -> Result<(), String> {
         let start = Instant::now();
-        if tick != self.next {
+        let (expected, row) = self.current()?;
+        if tick != expected {
             return Err("out of order R1 commit".into());
         }
         let active = self
@@ -292,13 +308,16 @@ impl Buyer {
         self.check_live()?;
         let mut bytes = Zeroizing::new(Vec::with_capacity(image.len() + 164));
         bytes.extend_from_slice(&group.digest());
-        bytes.extend_from_slice(&self.delivery()?);
+        bytes.extend_from_slice(&self.delivery(row)?);
         bytes.extend_from_slice(&pin);
         bytes.extend_from_slice(&root);
         bytes.extend_from_slice(&image);
-        let bytes = encrypt(&self.key, &self.binding(), &bytes)?;
+        let bytes = encrypt(&self.key, &self.binding(tick), &bytes)?;
         publication::commit(&self.outbox, self.leaf, tick, &bytes)?;
-        eprintln!("R1 committed tick={tick} first={} count=24 bytes={} terminal={} turns_us={} commit_us={}",self.first()+1,bytes.len(),self.first()+GROUP==96,active.spent.as_micros(),start.elapsed().as_micros());
+        eprintln!(
+            "R1 committed tick={tick} first={} count=24 bytes={} terminal={} turns_us={} commit_us={}",
+            row.first + 1, bytes.len(), row.terminal, active.spent.as_micros(), start.elapsed().as_micros()
+        );
         Ok(())
     }
 
@@ -306,10 +325,11 @@ impl Buyer {
     /// may be sent to the existing D12 payer. Keys and outbox are private.
     pub fn authorize(&mut self, tick: u32) -> Result<(), String> {
         let start = Instant::now();
-        if tick != self.next {
+        let (expected, row) = self.current()?;
+        if tick != expected {
             return Err("out of order R1 release".into());
         }
-        let binding = self.binding();
+        let binding = self.binding(tick);
         let mandate = r1::read(&self.outbox.join(format!("r1-mandate-{tick}")), 32)?;
         if mandate.as_slice() != sign(&self.key, &binding).as_bytes() {
             return Err("R1 mandate mismatch".into());
@@ -318,14 +338,14 @@ impl Buyer {
             publication::recover(&self.outbox, self.leaf, tick)?.ok_or("no committed R1 group")?;
         let body = decrypt(&self.key, &binding, &bytes)?;
         // evidence digest, delivery digest, host pin, boundary, image
-        if body.len() <= 164 || body[..32] == ZERO || body[32..64] != self.delivery()? {
+        if body.len() <= 164 || body[..32] == ZERO || body[32..64] != self.delivery(row)? {
             return Err("R1 decision or delivery mismatch".into());
         }
         let pin = body[64..114].try_into().unwrap();
         let root = GroupHost::recover(
             *self.key,
             binding,
-            u64::from(self.first() + 1),
+            u64::from(row.first + 1),
             &body[164..],
             &pin,
         )?;
@@ -333,8 +353,12 @@ impl Buyer {
             return Err("R1 checkpoint root mismatch".into());
         }
         self.check_live()?;
+        self.next = if row.terminal {
+            None
+        } else {
+            Some((tick + 1, plan(&self.terms, tick + 1)?))
+        };
         self.prior = sha256(&[&bytes]);
-        self.next += 1;
         eprintln!(
             "R1 restored tick={tick} authorize_us={}",
             start.elapsed().as_micros()
@@ -345,16 +369,17 @@ impl Buyer {
     /// Only an armed, unselected group can be abandoned on controller
     /// recovery. Corrupt or missing selected bytes are always an error.
     pub fn incomplete(&self) -> Result<bool, String> {
+        let (tick, _) = self.current()?;
         self.check_live()?;
-        let tag = r1::read(&self.outbox.join(format!("r1-mandate-{}", self.next)), 32)?;
-        if tag.as_slice() != sign(&self.key, &self.binding()).as_bytes() {
+        let tag = r1::read(&self.outbox.join(format!("r1-mandate-{tick}")), 32)?;
+        if tag.as_slice() != sign(&self.key, &self.binding(tick)).as_bytes() {
             return Err("R1 recovery mandate mismatch".into());
         }
-        Ok(publication::recover(&self.outbox, self.leaf, self.next)?.is_none())
+        Ok(publication::recover(&self.outbox, self.leaf, tick)?.is_none())
     }
 
     pub fn advance(&self) -> Result<(), String> {
-        if self.first() < 96 {
+        if self.next.is_some() {
             self.begin()?;
         }
         Ok(())
@@ -389,6 +414,67 @@ fn authorization(frame: &[u8]) -> Result<WorkerQueryAuth, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn planned_groups_agree_with_payword_settlement_outputs() {
+        use dreggference_wire::{
+            pool5::{pool5_owner_root, pool5_pk_prf, SparsePool5Tree, POOL5_QUAD_DEPTH},
+            pool5_payword::{
+                Pool5PayWordSettleWitness, ShieldedPayWordPayer, POOL5_PAYWORD_DEFAULT_MAX_STEPS,
+            },
+        };
+        let owner = pool5_owner_root(&pool5_pk_prf(&[3; 32]), &[4; 32]);
+        for (capacity, start) in [(5, 0), (3, 24), (2, 48), (1, 72)] {
+            let mut payer =
+                ShieldedPayWordPayer::new([1; 32], [2; 32], capacity, 2, 500, owner, [5; 32])
+                    .unwrap();
+            let terms = *payer.terms();
+            let deposit_amt = terms.registered_amount().unwrap();
+            let note = terms.channel_note([6; 32], deposit_amt, &[7; 32], [8; 24]);
+            let mut tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH).unwrap();
+            let (index, pool_root) = tree.insert(note.commitment()).unwrap();
+            let mut tick = 1;
+            for first in (start..96).step_by(24) {
+                let row = plan(&terms, tick).unwrap();
+                assert_eq!((row.first, row.terminal), (first, first == 72));
+                let witness = Pool5PayWordSettleWitness {
+                    depth: tree.depth(),
+                    max_steps: POOL5_PAYWORD_DEFAULT_MAX_STEPS,
+                    pool_root,
+                    pool_scope: [2; 32],
+                    asset_id: note.asset_id,
+                    deposit_amt,
+                    salt_in: note.salt,
+                    leaf_idx: index.into(),
+                    chan_secret: [7; 32],
+                    terms,
+                    path: tree.opening(index).unwrap().0,
+                    k: tick.into(),
+                    tick_preimage: payer.issue_tick(tick).unwrap().preimage,
+                    payee_salt: [9; 24],
+                    auth_sk: [3; 32],
+                    auth_guardian_policy_root: [4; 32],
+                    binding: [10; 32],
+                };
+                let (stmt, _) = witness.build_statement_and_trace().unwrap();
+                let proceeds =
+                    terms.payee_proceeds_note(note.asset_id, row.earned, witness.payee_salt);
+                assert_eq!(stmt.payee_proceeds_cm, proceeds.commitment());
+                let refund = terms.payer_refund_note(note.asset_id, row.refund, note.salt);
+                let expected = if row.refund == 0 {
+                    ZERO
+                } else {
+                    refund.commitment()
+                };
+                assert_eq!(stmt.payer_refund_cm, expected);
+                tick += 1;
+            }
+            // Only the primary still has a valid hash preimage here.
+            assert_eq!(payer.issue_tick(tick).is_ok(), capacity == 5);
+            assert!(plan(&terms, tick).is_err());
+        }
+    }
+
     #[test]
     fn before_send_accepts_only_one_signed_zero_fee_row() {
         let key = dregg_id::ed448::Ed448SigningKey::from_seed([7; 57]);

@@ -54,12 +54,8 @@ fn check_at(
     scope: Word,
     leaf: Word,
 ) -> Result<Word, String> {
-    if scope != pool5_scope(&[1; 32], &[2; 32], &[3; 32])
-        || !matches!(terms.max_ticks, 1..=3 | 5)
-        || terms.unit_price != 2
-        || terms.expiry_slot != 500
-        || leaf == [0; 32]
-    {
+    super::plan(terms, 1)?;
+    if scope != pool5_scope(&[1; 32], &[2; 32], &[3; 32]) || leaf == [0; 32] {
         return Err("unexpected managed R1 terms".into());
     }
     let mut saved = open(&outbox.join("claim.pin"))?;

@@ -107,10 +107,7 @@ pub(super) fn run(dir: &Path) -> Result<()> {
     }
     let frame = exact::<108>(File::open(dir.join("earned"))?)?;
     let tick = verify(terms, o.scope, &frame)?;
-    if !(1..=4).contains(&tick) || u64::from(tick) > terms.max_ticks || terms.unit_price != 2 {
-        return Err("invalid earned tick or price".into());
-    }
-    let amount = terms.unit_price * u64::from(tick);
+    let row = dreggference_node::paid_service::r1_group::plan(&terms, tick)?;
     let (index, secret) = (o.index, o.secret);
     let reserved = terms.registered_amount().map_err(|_| "invalid reserve")?;
     let channel = terms.channel_note(QUOTE, reserved, &o.secret, o.salt);
@@ -121,17 +118,17 @@ pub(super) fn run(dir: &Path) -> Result<()> {
         o.index.into(),
         &o.scope,
     );
-    if authority[32..64] != nf || authority[64..] != amount.to_le_bytes() {
+    if authority[32..64] != nf || authority[64..] != row.earned.to_le_bytes() {
         return Err("earned frame disagrees with original authority".into());
     }
     // A valid older voucher for the same channel has the same nullifier.
     // The deterministic refund commitment also fixes the exact paid amount.
     // An exhausted successor has no refund output.
-    let refund = if amount == reserved {
+    let refund = if row.refund == 0 {
         [0; 32]
     } else {
         terms
-            .payer_refund_note(QUOTE, reserved - amount, o.salt)
+            .payer_refund_note(QUOTE, row.refund, o.salt)
             .commitment()
     };
     let pointer = dir.join("renewed.pin");
