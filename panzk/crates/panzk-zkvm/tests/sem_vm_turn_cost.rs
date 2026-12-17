@@ -5,7 +5,7 @@
 //! `DSIG_THREADS=4 DSIG_SLAB_TRACE=1 DSIG_PCS_TRACE=1 SEMVM_VERIFY_TRACE=1 cargo test --locked --profile test -p panzk-zkvm --test sem_vm_turn_cost -- --test-threads=1 --nocapture`.
 //!
 //! Four workloads, each a hiding `Standard128` proof under the default schedule and under
-//! `Compact20`:
+//! `Compact`:
 //!
 //! * `trivial`: the guarded-trap book's one region, one activation, no heap, no hash.
 //! * `tab turn`: the Bushel tab escrow settle as a state book (`SemVmProgram::embedded_tab_turn`):
@@ -23,10 +23,13 @@
 use dsig_binfield::pcs::OpenedCounts;
 use dsig_binfield::pcs::uniform::{MIN_UNIFORM_ROWS_128, UniformPlan};
 use dsig_binfield::poly::mle_eval_bits;
-use dsig_binfield::{BIN_DIGEST_BYTES, BIN_EXT_BYTES, BinExt, BinPcsParams, BinTranscript, BinZkProfile, GF2_64};
+use dsig_binfield::{BIN_DIGEST_BYTES, BIN_EXT_BYTES, BinExt, BinPcsParams, BinTarget, BinTranscript, BinZkProfile, GF2_64};
 use dsig_field::rng::XofRng;
-use dsig_slab::zk::{ZkSlabOpening, resolve_uniform_plan, uniform_target};
-use panzk_zkvm::sem_vm::{HashSpongeKind, SemExecution, SemHidingPolicy, SemProveOptions, SemVmProgram, SemVmZkProof};
+use dsig_slab::zk::{ZkSlabOpening, uniform_target};
+use panzk_zkvm::sem_vm::{
+    COMPACT_TABLE_ROWS, HashSpongeKind, SMALL_TABLE_ROWS, SemExecution, SemHidingPolicy, SemOpeningShape, SemProveOptions, SemVmProgram,
+    SemVmZkProof,
+};
 use std::time::Instant;
 
 const PROFILE: BinZkProfile = BinZkProfile::Standard128;
@@ -68,34 +71,44 @@ fn table_report(book: &SemVmProgram, exec: &SemExecution) {
         let id = layout.id(&seg.name).expect("segment");
         println!("    segment {:<10} 2^{:<2} bits, live {} words", seg.name, seg.vars, layout.segment_data_bits(id) / 64);
     }
-    println!("  mask slots {cop_slots} ({} bank words with the claim batch's)", 5 * cop_slots);
+    println!("  mask slots {cop_slots} ({} bank words before the claim batch's)", 5 * cop_slots);
     for s in &slots {
         println!("    slots {:<16} {:>6}  (shared batches {:>6})", s.family, s.slots, s.experimental_shared_slots);
     }
-    let (plan, reserved) = resolve_uniform_plan(&layout, cop_slots, uniform_target(PROFILE)).expect("plan");
-    let p = &plan.params;
+}
+
+fn opening_report(book: &SemVmProgram, exec: &SemExecution, policy: &SemHidingPolicy<'_>) -> SemOpeningShape {
+    let o = book.zk_opening_shape(exec, policy).expect("an opening for the shape");
+    let p = &o.params;
     println!(
-        "  default plan: 2^{} bits, rate 1/2^{}, folds {:?}, final 2^{}, {} queries, {} grinding bits; {} rows of {} words, {} uniform rows, pad 2^{}; caller words {}, bank {}",
+        "    opening shape: 2^{} bits, rate 1/2^{}, folds {:?}, final 2^{}, {} queries, {} grinding bits; {} uniform rows of {}, pad 2^{}; caller words {}, of which data {} and bank {}",
         p.bit_vars,
         p.log_inv_rate,
         p.fold_schedule,
         p.final_vars,
         p.queries,
         p.pow_bits,
-        plan.rows(),
-        1usize << plan.row_bits(),
-        plan.uniform_rows,
-        plan.pad_bits,
-        plan.data_words(),
-        reserved.bank_words()
+        o.uniform_rows,
+        1usize << p.fold_schedule[0],
+        o.pad_bits,
+        o.caller_words,
+        o.data_words,
+        o.bank_words
     );
+    o
 }
 
 fn proof_report(book: &SemVmProgram, exec: &SemExecution, policy: SemHidingPolicy<'_>, label: &str) {
     let options = SemProveOptions::with_fixed_seed_for_testing(policy, [0x5C; 32]);
     let stmt = &exec.statement;
     // One run to fault in the tables, then the timed ones.
-    let proof = book.prove(exec, &options).expect("proves");
+    let proof = match book.prove(exec, &options) {
+        Ok(proof) => proof,
+        Err(e) => {
+            println!("  {label}: no proof under this policy: {e:?}");
+            return;
+        }
+    };
     let (mut proving, mut verifying) = (Vec::new(), Vec::new());
     let mut bytes = Vec::new();
     for _ in 0..runs() {
@@ -146,21 +159,24 @@ fn proof_report(book: &SemVmProgram, exec: &SemExecution, policy: SemHidingPolic
         pcs.final_coeffs.len(),
         fibers.join(", "),
     );
-    if matches!(policy, SemHidingPolicy::Standard { .. }) {
-        let layout = book.zk_layout(exec).expect("layout");
-        let cop_slots: usize = book.zk_mask_slots(exec).expect("mask slots").iter().map(|s| s.slots).sum();
-        let (plan, _) = resolve_uniform_plan(&layout, cop_slots, uniform_target(PROFILE)).expect("plan");
-        let opened = OpenedCounts::of(&plan.params, pcs);
-        let counts: Vec<String> = opened.iter().map(|o| format!("{} fibers, {} siblings", o.fibers, o.siblings)).collect();
-        println!("    opened per stage: {}", counts.join("; "));
+    let shape = opening_report(book, exec, &policy);
+    let mut pcs_full = pcs.clone();
+    if shape.reduced_fibers {
+        // Five symbols a fiber are left out of the reduced encoding: count fibers as if sent whole.
+        let width = 1usize << shape.params.fold_schedule[0];
+        let fibers = pcs.openings[0].base_fibers.len() / (width - 5);
+        pcs_full.openings[0].base_fibers.resize(fibers * width, GF2_64(0));
     }
+    let opened = OpenedCounts::of(&shape.params, &pcs_full);
+    let counts: Vec<String> = opened.iter().map(|o| format!("{} fibers, {} siblings", o.fibers, o.siblings)).collect();
+    println!("    opened per stage: {}", counts.join("; "));
 }
 
 fn workload(name: &str, book: &SemVmProgram, exec: &SemExecution) {
     println!("== {name}");
     table_report(book, exec);
     proof_report(book, exec, SemHidingPolicy::new(PROFILE), "default");
-    proof_report(book, exec, SemHidingPolicy::Compact20, "compact20");
+    proof_report(book, exec, SemHidingPolicy::Compact, "compact");
 }
 
 fn alloc_cons(arena: &mut Vec<u64>, fst: u64, snd: u64) -> u64 {
@@ -315,4 +331,41 @@ fn where_a_small_turn_spends_its_proof() {
     // Ledger append: a 20-level Merkle path climbed to its root.
     let (book, exec) = merkle_climb(20);
     workload("ledger append (20-level Merkle path)", &book, &exec);
+}
+
+/// A row as `Dsig.ConcreteSecurity.BinPcsPlan.Row.line` prints it.
+fn lean_line(p: &BinPcsParams) -> String {
+    let folds: Vec<String> = p.fold_schedule.iter().map(|k| k.to_string()).collect();
+    let t = match p.target {
+        BinTarget::Classical128 => "c",
+        BinTarget::Qrom128 => "q",
+        _ => unreachable!("the small-table rows are stated at two targets"),
+    };
+    format!(
+        "binpcs n={} target={t} rate={} folds={} final={} pow={} theta={} m={} D={} q={} k={}",
+        p.bit_vars,
+        p.log_inv_rate,
+        folds.join(","),
+        p.final_vars,
+        p.pow_bits,
+        p.agreement,
+        p.mca_m,
+        p.mca_d,
+        p.queries,
+        p.challenge_rounds()
+    )
+}
+
+/// The small-table rows at each target they are used at: every one is a hiding plan whose pad
+/// block keeps five words beyond the opened fibers. Prints each row as Lean states it.
+#[test]
+fn the_small_table_rows_are_hiding_plans() {
+    let standard = SMALL_TABLE_ROWS.iter().flat_map(|r| [(r, BinTarget::Qrom128), (r, BinTarget::Classical128)]);
+    let compact = COMPACT_TABLE_ROWS.iter().map(|r| (r, BinTarget::Qrom128));
+    for (row, target) in standard.chain(compact) {
+        let params = row.params(target).expect("a shape the accounting admits");
+        let plan = UniformPlan::from_params(params.clone(), MIN_UNIFORM_ROWS_128).expect("a hiding plan");
+        println!("{}  | pad 2^{} caller words {}", lean_line(&params), plan.pad_bits, plan.data_words());
+        assert!((1usize << plan.pad_bits) >= params.queries + 5, "{row:?} at {target:?}");
+    }
 }

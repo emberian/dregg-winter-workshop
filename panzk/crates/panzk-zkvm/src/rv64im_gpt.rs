@@ -2163,12 +2163,12 @@ mod tests {
         if std::env::var_os("RV64_PROFILE_OPENINGS").is_some() {
             prog.profile_rv64_openings(&exec);
         }
-        match prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::Compact20, [0x67; 32])) {
-            Ok(proof) => prog.verify(&exec.statement, &proof, &SemHidingPolicy::Compact20).unwrap(),
+        match prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::Compact, [0x67; 32])) {
+            Ok(proof) => prog.verify(&exec.statement, &proof, &SemHidingPolicy::Compact).unwrap(),
             Err(SemVmError::Prove(reason)) if reason == "zk commit: TableSize" => {
-                eprintln!("rv64im_gpt_mmap exceeds the Compact20 table");
+                eprintln!("rv64im_gpt_mmap exceeds the compact rows");
             }
-            Err(err) => panic!("unexpected Compact20 failure: {err:?}"),
+            Err(err) => panic!("unexpected compact failure: {err:?}"),
         }
 
         // Change the request, leaving the valid certificate and all its internal links intact.
@@ -2213,17 +2213,17 @@ mod tests {
         let start = std::time::Instant::now();
         let exec = prog.execute(8, 5, 3, 16, [0; 4], vec![0; 4]).unwrap();
         assert_eq!(exec.statement, stmt);
-        let compact = prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::Compact20, [0x51; 32])).unwrap();
+        let compact = prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::Compact, [0x51; 32])).unwrap();
         let prove = start.elapsed();
         let start = std::time::Instant::now();
-        prog.verify(&stmt, &compact, &SemHidingPolicy::Compact20).unwrap();
+        prog.verify(&stmt, &compact, &SemHidingPolicy::Compact).unwrap();
         let verify = start.elapsed();
         let mut wrong = stmt.clone();
         wrong.settled_root[0] ^= 1;
-        assert!(prog.verify(&wrong, &compact, &SemHidingPolicy::Compact20).is_err());
+        assert!(prog.verify(&wrong, &compact, &SemHidingPolicy::Compact).is_err());
         assert!(compact.to_bytes().len() < proof.to_bytes().len());
         eprintln!(
-            "rv64_static_lift Compact20 ops=8 prove={prove:.2?} verify={verify:.2?} sem_proof={}B of_which_opening={}B",
+            "rv64_static_lift compact ops=8 prove={prove:.2?} verify={verify:.2?} sem_proof={}B of_which_opening={}B",
             compact.to_bytes().len(), compact.opening.to_bytes().len()
         );
 

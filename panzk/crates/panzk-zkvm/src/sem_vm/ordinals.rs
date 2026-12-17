@@ -225,7 +225,7 @@ mod tests {
     use crate::dag_pcd::DagPcdSecurityBudget;
     use crate::fixed_point_recursion::{FixedPointVerifier, fixed_point_semvm_verifier_program};
     use dsig_slab::hidden::run_coprocessor_verifier;
-    use dsig_slab::zk::{fold_bank_queries, resolve_uniform_plan, uniform_target};
+    use dsig_slab::zk::fold_bank_queries;
 
     include!("ordinals/registration.rs");
 
@@ -277,13 +277,17 @@ mod tests {
         let cos = prog.hidden_coprocessors(&plan, stmt, shape, None)?;
         let shapes = cos.mask_shapes(layout, proof)?;
         let ZkSlabOpening::Uniform(opening) = &proof.opening;
+        let schedule = SemZkSchedule::standard(opening.profile, false);
+        let cop_slots: usize = shapes.iter().flatten().flatten().map(|d| d + 1).sum();
+        let pinned = schedule.opening_plan(layout, cop_slots).unwrap().pinned;
         let mut t = BinTranscript::new(PROTOCOL_ZK);
-        let _verifier = ZkSlabVerifier::new_uniform(
+        let _verifier = ZkSlabVerifier::new_uniform_with_params(
             layout.clone(),
             &shapes,
             opening,
             &prog.statement_bytes(stmt, shape),
             opening.profile,
+            pinned,
             &mut t,
         )
         .unwrap();
@@ -313,8 +317,7 @@ mod tests {
         }
         visit_hidden!(cos, proof, replay);
         assert_eq!(i, runs.len());
-        let (plan, reserved) =
-            resolve_uniform_plan(layout, slots, uniform_target(opening.profile)).unwrap();
+        let SemOpeningPlan { plan, reserved, .. } = schedule.opening_plan(layout, slots).unwrap();
         let (_, batch) = dsig_slab::claim_batch::verify_claim_batch_hidden(
             &reserved,
             &claims,
