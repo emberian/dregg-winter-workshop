@@ -353,6 +353,208 @@ theorem checked_relation_effect {s x t : List Word} (rel : Relation checkedStep 
 
 #assert_std_axioms checked_relation_effect
 
+/-! ## Every TransferChecked the program makes is a step of the rows -/
+
+private theorem mintImageRows_complete {one o helper : Nat} {w : Nat → Word} (unit : w one = 1#64)
+    (img : MintImage w o) (bound : (w o).toNat = (w helper).toNat + 1) :
+    ∀ r ∈ mintImageRows one o helper, r.Sat w := by
+  simp only [mintImageRows, List.forall_mem_append, List.forall_mem_cons, List.not_mem_nil,
+    false_imp_iff, implies_true, and_true, Transfer.forall_range_map, addRows_iff,
+    WordAndRow.sat_eqLin_iff, wd, WordLin.eval_word, WordLin.eval_const]
+  have u : (w one).toNat = 1 := by rw [unit]; rfl
+  refine ⟨⟨by omega, img.data, ?_⟩, img.program⟩
+  rw [WordAndRow.sat_iff]
+  simp only [WordLin.eval_const, WordLin.eval_word]
+  exact img.tail
+
+/-- **Every TransferChecked is a satisfying trace**, with the solved words:
+    the constant one, the amount less one, the authority's length XOR 355 and
+    that less one, and each image's lamports less one. The converse of
+    `checkedRows_sound`. -/
+theorem checkedRows_complete {w : Nat → Word} (tok : CheckedToken w) (one : w oneW = 1#64)
+    (h91 : (w amountW).toNat = (w 91).toNat + 1) (h92 : w 92 = w authLenW ^^^ 355#64)
+    (h93 : (w 92).toNat = (w 93).toNat + 1) (h177 : (w srcW).toNat = (w 177).toNat + 1)
+    (h178 : (w mintW).toNat = (w 178).toNat + 1) (h179 : (w dstW).toNat = (w 179).toNat + 1) :
+    ∀ r ∈ checkedRows, r.Sat w := by
+  simp only [checkedRows, mintFrameRows, List.forall_mem_append, List.forall_mem_cons,
+    List.not_mem_nil, false_imp_iff, implies_true, and_true, Transfer.forall_range_map,
+    Transfer.frameRows_iff,
+    addRows_iff, WordAndRow.sat_eqLin_iff, wd, WordLin.eval_word,
+    WordLin.eval_const, WordLin.eval_xor]
+  have u : (w oneW).toNat = 1 := by rw [one]; rfl
+  refine ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨one, by omega⟩, h92⟩, by omega⟩, tok.mint⟩, tok.owner⟩, tok.mintKey⟩,
+    ⟨?_, ?_, ?_, ?_, ?_⟩⟩, Transfer.imageRows_complete one tok.srcImage h177⟩,
+    mintImageRows_complete one tok.mintImage h178⟩, Transfer.imageRows_complete one tok.dstImage h179⟩,
+    by have := tok.debit; omega⟩, Transfer.wrapAdd_complete tok.credit⟩, tok.srcFrame⟩, tok.mintFrame⟩,
+    tok.dstFrame⟩
+  all_goals rw [WordAndRow.sat_iff]
+  all_goals simp only [WordLin.eval_shift, WordLin.eval_const, WordLin.eval_word, eval_srl32,
+    eval_srl40]
+  · rw [tok.srcState]
+  · rw [tok.dstState]
+  · rw [tok.noDelegate]
+  · rw [tok.decimals]
+  · rw [tok.mintInitialized]
+
+/-- What the TransferChecked path asks of a step's given words `v` (the 83
+    state words, then the seven published ones): `Transfer.Accepts`'s checks
+    on the source and the destination, the mint account at the source's mint
+    address, initialized, a live data account of the token program, and the
+    published decimals its decimals byte. -/
+structure Accepts (v : Nat → Word) : Prop where
+  positive : 1 ≤ (v amountW).toNat
+  ordinary : v authLenW ≠ 355#64
+  mint : ∀ i, i < 4 → v (srcW + 1 + i) = v (dstW + 1 + i)
+  owner : ∀ i, i < 4 → v (srcW + 5 + i) = v (authW + i)
+  mintKey : ∀ i, i < 4 → v (mintW + 17 + i) = v (srcW + 1 + i)
+  srcState : (v (srcW + 14) >>> 32) &&& 0xffff#64 = 1#64
+  dstState : (v (dstW + 14) >>> 32) &&& 0xff#64 = 1#64
+  noDelegate : v (srcW + 10) &&& 0xff#64 = 0#64
+  decimals : (v (mintW + 6) >>> 32) &&& 0xff#64 = v decimalsW
+  mintInitialized : (v (mintW + 6) >>> 40) &&& 0xff#64 = 1#64
+  srcImage : Transfer.Image v srcW
+  mintImage : MintImage v mintW
+  dstImage : Transfer.Image v dstW
+  funds : (v amountW).toNat ≤ (v (srcW + 9)).toNat
+
+/-- The given words of a step: the state, then the published words. -/
+def given (s x : List Word) (i : Nat) : Word := if i < 83 then at! s i else at! x (i - 83)
+
+/-- The state after the step: the source debited, the destination credited
+    modulo 2^64, every other word (the mint's included) kept. -/
+def stepOut (s x : List Word) (j : Nat) : Word :=
+  if j = 9 then at! s 9 - at! x 0 else if j = 61 then at! s 61 + at! x 0 else at! s j
+
+/-- The trace of a step: the given words, the solved words, the state after. -/
+def trace (s x : List Word) (i : Nat) : Word :=
+  if i < 90 then given s x i
+  else if i = 90 then 1#64
+  else if i = 91 then at! x 0 - 1#64
+  else if i = 92 then at! x 6 ^^^ 355#64
+  else if i = 93 then (at! x 6 ^^^ 355#64) - 1#64
+  else if i < 177 then stepOut s x (i - 94)
+  else if i = 177 then at! s 0 - 1#64
+  else if i = 178 then at! s 31 - 1#64
+  else at! s 52 - 1#64
+
+set_option maxHeartbeats 1000000 in
+/-- **The rows accept every TransferChecked the program makes.** For state
+    words `s` and published words `x` of the right lengths whose given words
+    the TransferChecked path accepts, the registered relation holds from `s`
+    with `x` to the state with the source debited, the destination credited
+    and the mint kept. -/
+theorem relation_of_accepts {s x : List Word} (hs : s.length = 83) (hx : x.length = 7)
+    (acc : Accepts (given s x)) :
+    Relation checkedStep checkedPorts s x ((List.range 83).map (stepOut s x)) := by
+  have g : ∀ i, i < 90 → trace s x i = given s x i := fun i hi => by
+    unfold trace; rw [ite_eq_left hi]
+  have gs : ∀ i, i < 83 → given s x i = at! s i := fun i hi => by unfold given; rw [ite_eq_left hi]
+  have gx : ∀ i, i < 7 → given s x (83 + i) = at! x i := fun i hi => by
+    unfold given; rw [ite_eq_right (by omega)]; congr 1; omega
+  have out : ∀ j, j < 83 → trace s x (94 + j) = stepOut s x j := fun j hj => by
+    unfold trace
+    rw [ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega),
+      ite_eq_right (by omega), ite_eq_left (by omega)]
+    congr 1; omega
+  have amt : given s x amountW = at! x 0 := gx 0 (by decide)
+  have len : given s x authLenW = at! x 6 := gx 6 (by decide)
+  have b9 : given s x (srcW + 9) = at! s 9 := gs 9 (by decide)
+  have b61 : given s x (dstW + 9) = at! s 61 := gs 61 (by decide)
+  have tok : CheckedToken (trace s x) := {
+    positive := by rw [g _ (by decide)]; exact acc.positive
+    ordinary := by rw [g _ (by decide)]; exact acc.ordinary
+    mint := fun i hi => by rw [g _ (by omega), g _ (by omega)]; exact acc.mint i hi
+    owner := fun i hi => by rw [g _ (by omega), g _ (by omega)]; exact acc.owner i hi
+    mintKey := fun i hi => by rw [g _ (by omega), g _ (by omega)]; exact acc.mintKey i hi
+    srcState := by rw [g _ (by decide)]; exact acc.srcState
+    dstState := by rw [g _ (by decide)]; exact acc.dstState
+    noDelegate := by rw [g _ (by decide)]; exact acc.noDelegate
+    decimals := by rw [g _ (by decide), g _ (by decide)]; exact acc.decimals
+    mintInitialized := by rw [g _ (by decide)]; exact acc.mintInitialized
+    srcImage := ⟨by rw [g _ (by decide)]; exact acc.srcImage.live,
+      by rw [g _ (by decide)]; exact acc.srcImage.data, by rw [g _ (by decide)]; exact acc.srcImage.tail,
+      fun i hi => by rw [g _ (by omega)]; exact acc.srcImage.program i hi⟩
+    mintImage := ⟨by rw [g _ (by decide)]; exact acc.mintImage.live,
+      by rw [g _ (by decide)]; exact acc.mintImage.data, by rw [g _ (by decide)]; exact acc.mintImage.tail,
+      fun i hi => by rw [g _ (by omega)]; exact acc.mintImage.program i hi⟩
+    dstImage := ⟨by rw [g _ (by decide)]; exact acc.dstImage.live,
+      by rw [g _ (by decide)]; exact acc.dstImage.data, by rw [g _ (by decide)]; exact acc.dstImage.tail,
+      fun i hi => by rw [g _ (by omega)]; exact acc.dstImage.program i hi⟩
+    debit := by
+      rw [show srcOutW + 9 = 94 + 9 from rfl, out 9 (by decide), g _ (by decide), g _ (by decide), amt, b9]
+      have f := acc.funds
+      rw [amt, b9] at f
+      show (at! s 9 - at! x 0).toNat + (at! x 0).toNat = (at! s 9).toNat
+      rw [BitVec.toNat_sub_of_le (by rw [BitVec.le_def]; exact f)]
+      omega
+    credit := by
+      rw [show dstOutW + 9 = 94 + 61 from rfl, out 61 (by decide), g _ (by decide), g _ (by decide), amt,
+        b61]
+      rfl
+    srcFrame := fun j hj ne => by
+      rw [show srcOutW + j = 94 + j from rfl, out j (by omega), g _ (by omega), gs _ (by omega)]
+      unfold stepOut
+      rw [ite_eq_right ne, ite_eq_right (by omega), Nat.zero_add]
+    mintFrame := fun j hj => by
+      rw [show mintOutW + j = 94 + (31 + j) by omega, out _ (by omega), g _ (by omega), gs _ (by omega)]
+      unfold stepOut
+      rw [ite_eq_right (by omega), ite_eq_right (by omega)]
+    dstFrame := fun j hj ne => by
+      rw [show dstOutW + j = 94 + (52 + j) by omega, out _ (by omega), g _ (by omega), gs _ (by omega)]
+      unfold stepOut
+      rw [ite_eq_right (by omega), ite_eq_right (by omega)] }
+  refine ⟨trace s x, ⟨checkedRows_complete tok rfl ?_ rfl ?_ ?_ ?_ ?_,
+    fun r h => by simp [checkedStep] at h⟩, fun q h => by simp [checkedPorts] at h, ?_, ?_, ?_⟩
+  · rw [g _ (by decide), amt]
+    show (at! x 0).toNat = (at! x 0 - 1#64).toNat + 1
+    have p := acc.positive
+    rw [amt] at p
+    exact Transfer.sub_one_toNat p
+  · show (at! x 6 ^^^ 355#64).toNat = ((at! x 6 ^^^ 355#64) - 1#64).toNat + 1
+    apply Transfer.sub_one_toNat
+    have o := acc.ordinary
+    rw [len] at o
+    have ne : at! x 6 ^^^ 355#64 ≠ 0#64 := fun e => o (by
+      have := congrArg (· ^^^ 355#64) e
+      simpa [BitVec.xor_assoc] using this)
+    have := BitVec.toNat_ne_iff_ne.mpr ne
+    simp only [BitVec.toNat_ofNat, Nat.zero_mod] at this
+    omega
+  · rw [g _ (by decide)]
+    show (given s x srcW).toNat = (at! s 0 - 1#64).toNat + 1
+    rw [← gs 0 (by decide)]
+    exact Transfer.sub_one_toNat acc.srcImage.live
+  · rw [g _ (by decide)]
+    show (given s x mintW).toNat = (at! s 31 - 1#64).toNat + 1
+    rw [← gs 31 (by decide)]
+    exact Transfer.sub_one_toNat acc.mintImage.live
+  · rw [g _ (by decide)]
+    show (given s x dstW).toNat = (at! s 52 - 1#64).toNat + 1
+    rw [← gs 52 (by decide)]
+    exact Transfer.sub_one_toNat acc.dstImage.live
+  · show (List.range 83).map (trace s x) = s
+    have e : (List.range 83).map (at! s) = s := by
+      have := Transfer.range_map_at s; rwa [hs] at this
+    refine Eq.trans (List.map_congr_left ?_) e
+    intro i hi
+    rw [g i (by have := List.mem_range.1 hi; omega), gs i (List.mem_range.1 hi)]
+  · show ((List.range 7).map (83 + ·)).map (trace s x) = x
+    rw [List.map_map]
+    have e : (List.range 7).map (at! x) = x := by
+      have := Transfer.range_map_at x; rwa [hx] at this
+    refine Eq.trans (List.map_congr_left ?_) e
+    intro i hi
+    have := List.mem_range.1 hi
+    show trace s x (83 + i) = at! x i
+    rw [g _ (by omega), gx i this]
+  · rw [show checkedPorts.stateOut = (List.range 83).map (· + 94) from rfl, List.map_map]
+    apply List.map_congr_left
+    intro i hi
+    show trace s x (i + 94) = stepOut s x i
+    rw [show i + 94 = 94 + i by omega, out i (List.mem_range.1 hi)]
+
+#assert_std_axioms checkedRows_complete relation_of_accepts
+
 /-- Instance check, not a theorem about the construction: the emitted bytes
     of the step decode back to it. -/
 theorem checkedStep_decode :
