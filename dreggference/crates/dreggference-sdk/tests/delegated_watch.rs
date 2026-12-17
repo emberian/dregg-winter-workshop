@@ -16,7 +16,7 @@ use dreggference_wire::{
     pool5_payword::{Pool5PayWordChannelTerms, ShieldedPayWordPayer},
 };
 use panzk_passkey::prf_custody::FaceIdPrfCustody;
-use panzk_zkvm::bushel_host::CapTurn;
+use panzk_zkvm::bushel_host::{CapTurn, Target};
 #[path = "support/watch_authority.rs"]
 mod watch_authority;
 use watch_authority::*;
