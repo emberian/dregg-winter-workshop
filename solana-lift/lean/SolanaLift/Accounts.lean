@@ -1,4 +1,5 @@
 import SolanaLift.Transfer
+import SolanaLift.Pack
 
 /-!
 # The step's accounts are the accounts in the serialized buffers
@@ -20,18 +21,6 @@ set_option autoImplicit false
 
 /-- `n` bytes of `b` from `p`. -/
 def bytesAt (b : ByteArray) (p n : Nat) : Bytes := (List.range n).map fun k => b.get! (p + k)
-
-theorem leBytes_eq_map (k n : Nat) :
-    leBytes k n = (List.range k).map fun i => UInt8.ofNat (n / 256 ^ i % 256) := by
-  induction k generalizing n with
-  | zero => rfl
-  | succ k ih =>
-    rw [leBytes, ih, List.range_succ_eq_map, List.map_cons, List.map_map]
-    congr 1
-    · simp
-    · apply List.map_congr_left
-      intro i _
-      simp only [Function.comp, Nat.div_div_eq_div_mul, Nat.pow_succ, Nat.mul_comm]
 
 /-- Byte `k` of a little-endian word read is the `k`-th byte read. -/
 theorem byte_of_read (b : ByteArray) (p k : Nat) (hk : k < 8) :
