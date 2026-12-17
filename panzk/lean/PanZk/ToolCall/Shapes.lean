@@ -155,11 +155,11 @@ def σ : Nat → Bytes := fun i => if i = 0 then ascii "a\"b" else ascii "line\n
 
 #guard hex notesAppend.digest == "2814bced0de50fe02cadf836777a951e9e224c8a16cdcb3d3f013e933b6bbb55"
 #guard notesAppend.objectOf.bushelId.toNat == 18392347506161314862
-#guard notesAppend.objectOf.instanceId.toNat == 16145375037132379176
-#guard hex auth.digest == "b1942476413d88849ae9820cb737c07d64accb57b30513c06a5bc5c7bcebe2d2"
-#guard hex refused.digest == "e38748468b22d75aafd7e63043cdb52c133ebd57c17609e34acd3da07e8d0e41"
+#guard notesAppend.name.toNat == leNat notesAppend.digest
+#guard hex auth.digest == "b0591e4cb310bedc9016ee761677e73bd66f8ba79c76a3f859a8d37e8e55a7c5"
+#guard hex refused.digest == "3f10dfac551b7fbefab3242474e4add338c0472320cb423883bd2a54b95a78c0"
 #guard hex (Run.context (List.replicate 32 3) 2 (List.replicate 32 4) auth.digest) ==
-  "a146adfdc5a42dabc46f630fe237ca46570d90eeaf1461f65831239842e6d296"
+  "c32959e72f70f8708a4d0d93953ddf75460fbe7bd6162cf5adb2a63ee3e20507"
 #guard hex (requestBytes notesAppend.method notesAppend.target notesAppend.server notesAppend.headers
     (fun _ => ascii "Bearer sk-test") (render σ notesAppend.body.skel)) ==
   "504f5354202f76312f6e6f74657320485454502f312e310d0a486f73743a206e6f7465732e6578616d706c652e746573740d0a617574686f72697a6174696f6e3a2042656172657220736b2d746573740d0a636f6e74656e742d747970653a206170706c69636174696f6e2f6a736f6e0d0a636f6e6e656374696f6e3a20636c6f73650d0a436f6e74656e742d4c656e6774683a2034320d0a0d0a7b227469746c65223a22615c2262222c2274657874223a226c696e655c6e6e6578745c7530303031227d"

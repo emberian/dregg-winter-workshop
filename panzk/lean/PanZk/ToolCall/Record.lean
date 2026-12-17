@@ -14,9 +14,9 @@ record establishes.
   `credential` hole, the body's JSON skeleton), the holes the capability pins itself (a system
   prompt committed, a literal shown), the named slots the caller fills, how the response is read,
   and the price of a call in units of a grant's budget slice.
-* A capability is an Authmesh object (`Capability.target`): its **host** is the bushel (the index
-  of the digest of its server name) and its **call shape** the instance (the index of the digest
-  of the whole capability). So a grant scoped to a bushel covers every capability of one host, a
+* A capability is an Authmesh object (`Capability.objectOf`): its **host** is the bushel (the
+  index of the digest of its server name) and its **call shape** the instance, named by the
+  digest of the whole capability. So a grant scoped to a bushel covers every capability of one host, a
   grant scoped to an object covers one call shape, and an operation bit is an HTTP method
   (`methodBit`, keygate's order). Scope, operations, budget slice and expiry of a tool grant are
   Authmesh's own.
@@ -62,11 +62,12 @@ theorem keccak_byteRange (label : String) (msg : Bytes) : ByteRange (keccak labe
 /-- The 64-bit index of a digest: its first eight bytes, little-endian. -/
 def index (d : Bytes) : BitVec 64 := BitVec.ofNat 64 (leNat (d.take 8))
 
-/-- `GrantScope::bytes`: the tag, then the bushel and instance words. -/
+/-- `GrantScope::bytes`: the tag, the bushel word, then the object's 50-byte name (zeros unless the
+scope names one object). -/
 def scopeBytes : GrantScope → Bytes
-  | .any => [0] ++ le8 0 ++ le8 0
-  | .bushel b => [1] ++ le8 b.toNat ++ le8 0
-  | .object b i => [2] ++ le8 b.toNat ++ le8 i.toNat
+  | .any => [0] ++ le8 0 ++ List.replicate 50 0
+  | .bushel b => [1] ++ le8 b.toNat ++ List.replicate 50 0
+  | .object b i => [2] ++ le8 b.toNat ++ leBytes 50 i.toNat
 
 /-- `AuthGrant::bytes`: root, holder, mask, offset, cap, expiry, the scope, then the caveats. -/
 def grantBytes (g : AuthGrant) : Bytes :=
@@ -144,8 +145,12 @@ def digest (cap : Capability) : Bytes := keccak "toolcall/capability/v1" cap.byt
 /-- The bushel of a host: the index of the digest of its server name. -/
 def hostBushel (server : Bytes) : BushelId := index (keccak "toolcall/host/v1" server)
 
-/-- The Authmesh object of a capability: its host's bushel, and the index of its digest. -/
-def objectOf (cap : Capability) : Target := ⟨hostBushel cap.server, index cap.digest⟩
+/-- The capability's name as an Authmesh object name: its 32-byte digest, zero-extended to 50
+bytes (`ObjectName::from_bytes`). -/
+def name (cap : Capability) : ObjectName := BitVec.ofNat 400 (leNat cap.digest)
+
+/-- The Authmesh object of a capability: its host's bushel, and its name. -/
+def objectOf (cap : Capability) : Target := ⟨hostBushel cap.server, cap.name⟩
 
 /-- What a verifier is told about hole `i` of a call whose caller's slot fills are `args`: the
 caller's view for a hole one of its slots names, the capability's own for a pinned hole, and
