@@ -132,6 +132,114 @@ impl Policy {
     }
 }
 
+/// Write the model file of the reference computation `Dsig.Infer.Reference` (the layout is in
+/// `dsig-v2/lean/InferRef.lean`): the configuration, `ε` and the rotary base as `binary64`
+/// bits, and every tensor as the GGUF holds it (`PTQ1_0` blocks, `binary32` vectors), with the
+/// sign vector of each rotated projection. Only the stock architecture has a reference
+/// computation: RMSNorm, the Gated DeltaNet and softmax attention mixers, SwiGLU, `PTQ1_0`.
+pub fn write_reference_model(
+    m: &super::BonsaiGgufModel,
+    out: &mut impl std::io::Write,
+) -> Result<(), super::InferenceError> {
+    use super::{
+        engine_err, BonsaiMixerWeights, BonsaiPtq1Weight, BonsaiWeightQuant, FfnMode, MixerMode, NormMode,
+    };
+    let c = &m.config;
+    let io = |e: std::io::Error| engine_err(format!("reference model file: {e}"));
+    if m.hadamard.gdn_v_grouped && c.linear_num_value_heads > c.linear_num_key_heads {
+        return Err(engine_err("reference model file: grouped delta-net value heads are not supported"));
+    }
+    let signs = |k: usize| -> Vec<u8> {
+        m.hadamard.signs_for_width(k).map_or_else(|| vec![1u8; k], |s| s.iter().map(|&v| v as u8).collect())
+    };
+    let mut buf: Vec<u8> = b"INFREF01".to_vec();
+    for v in [
+        c.num_layers,
+        c.hidden_size,
+        c.intermediate_size,
+        c.vocab_size,
+        c.linear_num_key_heads,
+        c.linear_num_value_heads,
+        c.linear_head_dim,
+        c.linear_conv_kernel_dim,
+        c.num_attention_heads,
+        c.num_key_value_heads,
+        c.head_dim,
+        c.rotary_dim,
+        m.hadamard.block_size as usize,
+    ] {
+        buf.extend_from_slice(&(v as u32).to_le_bytes());
+    }
+    buf.extend_from_slice(&c.rms_norm_eps.to_bits().to_le_bytes());
+    buf.extend_from_slice(&c.rope_theta.to_bits().to_le_bytes());
+    let f32s = |buf: &mut Vec<u8>, v: &[f32]| {
+        buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+        for x in v {
+            buf.extend_from_slice(&x.to_le_bytes());
+        }
+    };
+    let proj = |buf: &mut Vec<u8>, w: &BonsaiPtq1Weight, rotated: bool| -> Result<(), super::InferenceError> {
+        if w.quant != BonsaiWeightQuant::Ptq1_0 {
+            return Err(engine_err(format!("reference model file: {} is not PTQ1_0", w.name)));
+        }
+        buf.extend_from_slice(&(w.n as u32).to_le_bytes());
+        buf.extend_from_slice(&(w.k as u32).to_le_bytes());
+        buf.push(u8::from(rotated));
+        if rotated {
+            buf.extend_from_slice(&signs(w.k));
+        }
+        buf.extend_from_slice(&(w.raw_blocks.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&w.raw_blocks);
+        Ok(())
+    };
+    for lw in &m.layers {
+        if lw.attn_norm_mode != NormMode::RmsNorm
+            || lw.post_norm_mode != NormMode::RmsNorm
+            || lw.ffn_mode != FfnMode::SwiGlu
+            || !matches!(lw.mixer_mode, MixerMode::Gdn | MixerMode::SoftmaxGqa)
+        {
+            return Err(engine_err(format!(
+                "reference model file: layer {} is not the stock architecture",
+                lw.layer_idx
+            )));
+        }
+        match &lw.mixer {
+            BonsaiMixerWeights::Gdn(g) => {
+                buf.push(0);
+                f32s(&mut buf, &lw.attn_norm);
+                proj(&mut buf, &g.in_proj.weight, g.in_proj.weight.rotated)?;
+                for v in [&g.ssm_conv1d, &g.ssm_a, &g.ssm_dt_bias, &g.ssm_alpha, &g.ssm_beta, &g.ssm_norm] {
+                    f32s(&mut buf, v);
+                }
+                proj(&mut buf, &g.ssm_out, g.ssm_out.rotated)?;
+            }
+            BonsaiMixerWeights::FullAttn(a) => {
+                buf.push(1);
+                f32s(&mut buf, &lw.attn_norm);
+                proj(&mut buf, &a.in_proj.weight, a.in_proj.weight.rotated)?;
+                f32s(&mut buf, &a.attn_q_norm);
+                f32s(&mut buf, &a.attn_k_norm);
+                proj(&mut buf, &a.attn_output, a.attn_output.rotated)?;
+            }
+        }
+        f32s(&mut buf, &lw.post_attention_norm);
+        proj(&mut buf, &lw.ffn_gate_up.weight, lw.ffn_gate_up.weight.rotated)?;
+        proj(&mut buf, &lw.ffn_down, lw.ffn_down.rotated)?;
+    }
+    f32s(&mut buf, &m.output_norm);
+    proj(&mut buf, &m.lm_head, m.lm_head.rotated)?;
+    let embed = BonsaiPtq1Weight {
+        name: "token_embd.weight".into(),
+        k: c.hidden_size,
+        n: c.vocab_size,
+        rotated: m.token_embd_inverse_rotated,
+        quant: BonsaiWeightQuant::Ptq1_0,
+        raw_blocks: m.token_embd_raw().to_vec(),
+    };
+    proj(&mut buf, &embed, embed.rotated)?;
+    out.write_all(&buf).map_err(io)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

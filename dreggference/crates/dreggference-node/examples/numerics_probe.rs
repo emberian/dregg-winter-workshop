@@ -1,6 +1,16 @@
 //! How far each candidate reference computation is from the float model.
 //!
-//! `cargo run --release -p dreggference-node --example numerics_probe -- <gguf> [tokens]`
+//! `cargo run --release -p dreggference-node --example numerics_probe -- <gguf> [tokens] [flags]`
+//!
+//! * `--export <file>`: write the model file of the reference computation
+//!   (`probe::write_reference_model`, read by the Lean `infer-ref`) and exit.
+//! * `--tokens-out <file>`: write the reference text's tokens (the input of each position) as
+//!   little-endian `u32`s, for `infer-ref`, and exit.
+//! * `--lean <file>`: the logits `infer-ref` wrote for those tokens become a candidate row
+//!   beside the 16-bit float tables (the other candidates are skipped). Its free-running
+//!   agreement is read off the teacher-forced logits: while a candidate agrees its history is
+//!   the reference's, so its own continuation first differs where its sample from those logits
+//!   does.
 //!
 //! The reference is the float model: exact FP32 projections (`ClearFp32Backend`), exact FP32
 //! delta-net state, platform transcendentals. Its continuation of a fixed prompt, sampled at
@@ -14,7 +24,7 @@
 //! Candidates ([`probe::Policy`]): 16-bit float tables (`bf16`, `fp16`), the 8-bit integer
 //! design of `Dsig.Infer.Model`, and the served replay (`ChunkBuf` state, 10-bit column-quantized
 //! activations, portable arithmetic, integer-quantized LM head).
-use dreggference_node::bonsai_engine::probe::{Half16, Policy};
+use dreggference_node::bonsai_engine::probe::{write_reference_model, Half16, Policy};
 use bonsai_model::layer_rns::ChunkBufConfig;
 use dreggference_node::bonsai_engine::*;
 use dreggference_node::gguf_import::ScaleQuantMode;
@@ -148,13 +158,32 @@ impl Tally {
     }
 }
 
+fn flag(args: &[String], name: &str) -> Option<String> {
+    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
+}
+
+/// `infer-ref`'s logits: `positions` rows of `vocab` little-endian `binary32`s.
+fn read_logits(path: &str, vocab: usize) -> Result<Vec<Vec<f32>>, Box<dyn std::error::Error>> {
+    let b = std::fs::read(path)?;
+    Ok(b.chunks_exact(4 * vocab)
+        .map(|row| row.chunks_exact(4).map(|x| f32::from_le_bytes([x[0], x[1], x[2], x[3]])).collect())
+        .collect())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
-    let path = args.get(1).ok_or("usage: numerics_probe <gguf> [tokens]")?;
-    let n: usize = args.get(2).map(|s| s.parse()).transpose()?.unwrap_or(200);
+    let path = args.get(1).ok_or("usage: numerics_probe <gguf> [tokens] [--export F] [--tokens-out F] [--lean F]")?;
+    let n: usize = args.get(2).filter(|a| !a.starts_with("--")).map(|s| s.parse()).transpose()?.unwrap_or(200);
     let t = Instant::now();
     let m = BonsaiGgufModel::load(Path::new(path), true)?;
     eprintln!("loaded {} in {:?}: {} layers, hidden {}", path, t.elapsed(), m.config.num_layers, m.config.hidden_size);
+    if let Some(out) = flag(&args, "--export") {
+        let mut f = std::io::BufWriter::new(std::fs::File::create(&out)?);
+        write_reference_model(&m, &mut f)?;
+        std::io::Write::flush(&mut f)?;
+        eprintln!("wrote {out}");
+        return Ok(());
+    }
 
     // The reference text: the float model's greedy continuation.
     let t = Instant::now();
@@ -171,14 +200,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("reference: {} positions in {:?}", reference.len(), t.elapsed());
     println!("text: {:?}", m.decode_tokens_lossy(&seq));
     println!("tokens: {:?}", seq);
+    if let Some(out) = flag(&args, "--tokens-out") {
+        let fed: Vec<u8> = seq[..reference.len()].iter().flat_map(|t| t.to_le_bytes()).collect();
+        std::fs::write(&out, fed)?;
+        return Ok(());
+    }
+    let lean = flag(&args, "--lean").map(|f| read_logits(&f, m.config.vocab_size)).transpose()?;
 
-    let candidates = [
+    let all = [
         ("float (rerun)", Candidate::Float),
         ("bf16 tables", Candidate::Probe(Policy::Half(Half16::Bf16))),
         ("fp16 tables", Candidate::Probe(Policy::Half(Half16::Fp16))),
         ("int8 design", Candidate::Probe(Policy::Int8)),
         ("served replay", Candidate::Served),
     ];
+    let candidates: Vec<_> = if lean.is_some() { vec![all[2]] } else { all.to_vec() };
     println!(
         "candidate\tpositions\ttop1\ttop5_overlap\tmean_abs_logit_err\tmax_abs_logit_err\tmax_err/logit_range\tmean_KL\tmax_KL\tfree_run_agree\tseconds"
     );
@@ -218,6 +254,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             tally.kl_max,
             agree.map_or(format!(">= {n}"), |a| a.to_string()),
             t.elapsed().as_secs_f64()
+        );
+    }
+    if let Some(rows) = &lean {
+        let mut tally = Tally::default();
+        let mut agree = None;
+        for (i, (r, l)) in reference.iter().zip(rows).enumerate() {
+            tally.add(r, l);
+            if agree.is_none() && i + 1 >= PROMPT.len() && sample(l, draw(i)) != seq[i + 1] {
+                agree = Some(i + 1 - PROMPT.len());
+            }
+        }
+        let p = tally.n as f64;
+        println!(
+            "lean fp16 reference\t{}\t{:.4}\t{:.4}\t{:.5}\t{:.4}\t{:.5}\t{:.3e}\t{:.3e}\t{}\t-",
+            tally.n,
+            tally.top1 as f64 / p,
+            tally.top5 as f64 / (5.0 * p),
+            tally.abs_sum / p,
+            tally.abs_max,
+            tally.rel_max,
+            tally.kl_sum / p,
+            tally.kl_max,
+            agree.map_or(format!(">= {}", tally.n + 1 - PROMPT.len()), |a| a.to_string()),
         );
     }
     Ok(())
