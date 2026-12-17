@@ -102,24 +102,31 @@ fn the_kernel_computes_the_weighted_products() {
     let mut rng = SplitMix64::new(5);
     for v in 0..=11usize {
         let tau = tau_of(d, v, &mut rng);
-        let (a, b, c) = (rows(&mut rng, WORDS << v), rows(&mut rng, WORDS << v), rows(&mut rng, WORDS << v));
-        assert_eq!(d.products(&tau, &a, &b, &c), d.products_by_definition(&tau, &a, &b, &c), "{v} row variables");
+        let (a, b) = (rows(&mut rng, WORDS << v), rows(&mut rng, WORDS << v));
+        let c: Vec<u64> = a.iter().zip(&b).map(|(x, y)| x & y).collect();
+        assert_eq!(d.products(&tau, &a, &b), d.products_by_definition(&tau, &a, &b, &c), "{v} row variables");
     }
     for n in [1usize, 7, 8, 9, 64, 65, 200, 256] {
-        let (a, b, c) = (rows(&mut rng, WORDS * n), rows(&mut rng, WORDS * n), rows(&mut rng, WORDS * n));
+        let (a, b) = (rows(&mut rng, WORDS * n), rows(&mut rng, WORDS * n));
         let (mut x, mut y) = ([BinExt::ZERO; BITS], [BinExt::ZERO; BITS]);
-        d.block(&a, &b, &c, &mut x);
-        d.block_portable(&a, &b, &c, &mut y);
+        d.block(&a, &b, &mut x);
+        d.block_portable(&a, &b, &mut y);
         assert_eq!(x, y, "{n} rows");
     }
 }
 
 /// One run of the reduction on regions of the given row variables with `C = A & B`; `change`
-/// flips one bit of region 0's `A` where `B` is set. Returns whether the verifier's checks hold.
-fn run(vars: &[usize], seed: u64, change: bool) -> bool {
+/// flips one bit of region 0's `A` where `B` is set; `zero` sets that drawn coordinate of `tau` to
+/// zero (the prover then runs those rounds one at a time). Returns whether the verifier's checks
+/// hold.
+fn run(vars: &[usize], seed: u64, change: bool, zero: Option<usize>) -> bool {
     let d = domain();
     let mut rng = SplitMix64::new(seed);
-    let tau = tau_of(d, vars[0], &mut rng);
+    let mut tau = tau_of(d, vars[0], &mut rng);
+    if let Some(q) = zero {
+        assert!(q >= PINNED.min(vars[0]), "a drawn coordinate");
+        tau[q] = BinExt::ZERO;
+    }
     let alpha = ext(&mut rng);
     let mut regions = Vec::new();
     let mut tables = Vec::new();
@@ -131,8 +138,8 @@ fn run(vars: &[usize], seed: u64, change: bool) -> bool {
             let x = (0..a.len()).find(|&x| b[x] != 0).expect("a row with a set bit");
             a[x] ^= 1 << b[x].trailing_zeros();
         }
-        tables.push((a.clone(), b.clone(), c.clone()));
-        regions.push(SkipRegion { a, b, c });
+        tables.push((a.clone(), b.clone(), c));
+        regions.push(SkipRegion { a, b });
     }
     let mut tp = BinTranscript::new(b"skip-test");
     let mut tx = Tx::plain(&mut tp);
@@ -161,15 +168,35 @@ fn run(vars: &[usize], seed: u64, change: bool) -> bool {
 
 #[test]
 fn the_reduction_accepts_rows_that_satisfy_the_relation() {
-    for (seed, vars) in [(1, vec![0]), (2, vec![1]), (3, vec![5]), (4, vec![9]), (5, vec![12]), (6, vec![10, 9, 3]), (7, vec![9, 9]), (8, vec![4, 0]), (9, vec![13, 2, 1, 0])] {
-        assert!(run(&vars, seed, false), "regions {vars:?}");
+    for (seed, vars) in [
+        (1, vec![0]),
+        (2, vec![1]),
+        (3, vec![5]),
+        (4, vec![9]),
+        (5, vec![12]),
+        (6, vec![10, 9, 3]),
+        (7, vec![9, 9]),
+        (8, vec![4, 0]),
+        (9, vec![13, 2, 1, 0]),
+        (10, vec![2]),
+        (11, vec![3]),
+        (12, vec![4]),
+        (13, vec![6, 5, 4]),
+        (14, vec![7, 7, 6]),
+        (15, vec![8, 3, 2]),
+    ] {
+        assert!(run(&vars, seed, false, None), "regions {vars:?}");
+    }
+    // A drawn coordinate of zero: a round whose `t1` the claim does not give.
+    for (seed, vars, q) in [(21, vec![12], 8), (22, vec![11, 10], 9), (23, vec![13, 5], 12)] {
+        assert!(run(&vars, seed, false, Some(q)), "regions {vars:?}, zero at {q}");
     }
 }
 
 #[test]
 fn a_row_whose_product_differs_from_its_c_side_is_not_accepted() {
     for (seed, vars) in [(11, vec![0]), (12, vec![5]), (13, vec![9]), (14, vec![10, 9, 3]), (15, vec![12, 4])] {
-        assert!(!run(&vars, seed, true), "regions {vars:?}");
+        assert!(!run(&vars, seed, true, None), "regions {vars:?}");
     }
 }
 
@@ -183,10 +210,9 @@ fn kernel_time() {
     let tau = tau_of(d, v, &mut rng);
     let a: Vec<u64> = (0..WORDS << v).map(|_| rng.next_u64()).collect();
     let b: Vec<u64> = (0..WORDS << v).map(|_| rng.next_u64()).collect();
-    let c: Vec<u64> = a.iter().zip(&b).map(|(x, y)| x & y).collect();
     for _ in 0..3 {
         let t = std::time::Instant::now();
-        let out = d.products(&tau, &a, &b, &c);
+        let out = d.products(&tau, &a, &b);
         let s = t.elapsed().as_secs_f64();
         println!("skip kernel: 2^{v} rows in {:.1} ms, {:.2} ns per row, threads {} ({:?})", s * 1e3, s / (1u64 << v) as f64 * 1e9, par::threads(), out[0].0[0]);
     }

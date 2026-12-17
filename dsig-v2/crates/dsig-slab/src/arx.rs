@@ -1184,35 +1184,30 @@ impl<'a> ArxCo<'a> {
         self.parts.iter().map(|p| self.program.k_vars() - 1 + self.group_vars(p)).collect()
     }
 
-    /// The operand words `A`, `B`, `C` of a part of `instances` runs, words `k + K g`, from its
-    /// sub-slot segments ([`lanes::Rows`], eight groups at a time).
-    fn operand_tables(&self, instances: usize, seg_a: &[u64], seg_b: &[u64]) -> [Vec<u64>; 3] {
+    /// The operand words `A`, `B` of a part of `instances` runs, words `k + K g`, from its
+    /// sub-slot segments ([`lanes::Rows`], eight groups at a time). The zerocheck's prover forms
+    /// the `C` side as `A & B`, which it is on every honest slot.
+    fn operand_tables(&self, instances: usize, seg_a: &[u64], seg_b: &[u64]) -> [Vec<u64>; 2] {
         let p = self.program;
         let kp = 1usize << p.k_vars();
         let groups = instances / p.per_word();
         let rows = lanes::Rows::new(p);
         let mut a = vec![0u64; kp * groups];
         let mut b = vec![0u64; kp * groups];
-        let mut c = vec![0u64; kp * groups];
-        let (b_at, c_at) = (SendPtr(b.as_mut_ptr()), SendPtr(c.as_mut_ptr()));
+        let b_at = SendPtr(b.as_mut_ptr());
         par::for_each_aligned_chunk_mut(&mut a, kp * lanes::LANES, 4, |off, chunk_a| {
-            // SAFETY: the chunks of `a` are disjoint, and so are the same ranges of `b` and `c`,
-            // which have the length of `a` and outlive this call.
-            let (chunk_b, chunk_c) = unsafe {
-                (
-                    core::slice::from_raw_parts_mut(b_at.get().add(off), chunk_a.len()),
-                    core::slice::from_raw_parts_mut(c_at.get().add(off), chunk_a.len()),
-                )
-            };
+            // SAFETY: the chunks of `a` are disjoint, and so are the same ranges of `b`, which has
+            // the length of `a` and outlives this call.
+            let chunk_b = unsafe { core::slice::from_raw_parts_mut(b_at.get().add(off), chunk_a.len()) };
             let mut scratch = rows.scratch();
             let g_first = off / kp;
             let step = kp * lanes::LANES;
-            for (n, ((ca, cb), cc)) in chunk_a.chunks_mut(step).zip(chunk_b.chunks_mut(step)).zip(chunk_c.chunks_mut(step)).enumerate() {
+            for (n, (ca, cb)) in chunk_a.chunks_mut(step).zip(chunk_b.chunks_mut(step)).enumerate() {
                 let g0 = g_first + n * lanes::LANES;
-                rows.eval(seg_a, seg_b, g0, ca.len() / kp, kp, &mut scratch, [ca, cb, cc]);
+                rows.eval(seg_a, seg_b, g0, ca.len() / kp, kp, &mut scratch, [ca, cb]);
             }
         });
-        [a, b, c]
+        [a, b]
     }
 
     /// `X~(r_i, pos)` for every position of a block of `2^sv` bits: a part's segment folded over
@@ -1376,8 +1371,8 @@ impl Coprocessor for ArxCo<'_> {
             .iter()
             .enumerate()
             .map(|(m, part)| {
-                let [a, b, c] = self.operand_tables(part.instances, segs_a[m], segs_b[m]);
-                SkipRegion { a, b, c }
+                let [a, b] = self.operand_tables(part.instances, segs_a[m], segs_b[m]);
+                SkipRegion { a, b }
             })
             .collect();
         phase.lap("arx: operand words");
