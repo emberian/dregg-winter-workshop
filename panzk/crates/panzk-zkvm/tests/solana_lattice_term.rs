@@ -220,11 +220,23 @@ fn bank_step_with_tree_openings_proves_agaves_frozen_bank() {
     prove_bank_step("solana_bank_step_open", "bank step with tree openings (11 changes, bank hash)");
 }
 
+/// The file `name` from the first directory of `$SOLANA_STEP_DIR` (`:`-separated, so one
+/// registration names each build box's lane directory) that holds it.
+fn step_file(name: &str) -> Vec<u8> {
+    let dirs = std::env::var("SOLANA_STEP_DIR")
+        .expect("SOLANA_STEP_DIR names the directories that may hold the emitted bank step");
+    let path = dirs
+        .split(':')
+        .map(|d| std::path::Path::new(d).join(name))
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| panic!("no directory of SOLANA_STEP_DIR={dirs} holds {name}"));
+    std::fs::read(path).unwrap()
+}
+
 fn prove_bank_step(stem: &str, label: &str) {
-    let dir = std::env::var("SOLANA_STEP_DIR").expect("SOLANA_STEP_DIR");
     let t = Instant::now();
-    let slcl = std::fs::read(format!("{dir}/{stem}.slcl")).unwrap();
-    let vec = std::fs::read(format!("{dir}/{stem}.vec")).unwrap();
+    let slcl = step_file(&format!("{stem}.slcl"));
+    let vec = step_file(&format!("{stem}.vec"));
     let circuit = LoadedSlabCircuit::from_slcl_bytes(&slcl).unwrap();
     let load_ms = t.elapsed().as_secs_f64() * 1e3;
     let (index, values, frozen) = placed(&vec);
