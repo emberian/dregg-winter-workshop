@@ -467,7 +467,7 @@ fn the_interpreter_is_the_only_slbc_loader() {
 // ------------------------------------------------------------------------------------------------
 
 /// Files whose non-test code opens a transparent (non-zero-knowledge) slab proof:
-/// `SlabProver::commit`, `SlabProver::commit_with_params` or `SlabAkitaProver::commit`, with
+/// `SlabProver::commit`, `SlabProver::commit_with_params` or `SlabOuterLabProver::commit`, with
 /// their pinned site counts. Every proof over private witness data (pool spends, veiled pages,
 /// passkeys, zkTLS records, spine answers, agent continuations, membrane fills, Sheetpan object
 /// proofs) goes through the hiding `ZkSlabProver` instead, and its envelope states
@@ -478,7 +478,7 @@ fn the_interpreter_is_the_only_slbc_loader() {
 ///   nullifiers and tree paths).
 /// * Hazards with no private-witness production caller (examples, the dev harness, tests), to be
 ///   gated or deleted: `panzk-xorand` `prove_blake3_compress` / `prove_chacha20_poly1305` and the
-///   `BinPcs` / `Akita` modes of `SemVmProgram::prove`.
+///   `BinPcs` / `OuterLab71` modes of `SemVmProgram::prove`.
 const TRANSPARENT_PROVER_ALLOWLIST: &[(&str, usize)] = &[
     ("dsig-v2/crates/dsig-sheetpan/src/nft_step.rs", 1),
     ("dsig-v2/crates/dsig-sheetpan/src/sorted_gap_nft.rs", 1),
@@ -500,7 +500,7 @@ fn transparent_sites(src: &str) -> Vec<usize> {
     (0..t.len())
         .filter(|&k| {
             let commit = matches!(at(k + 2), "commit" | "commit_with_params");
-            matches!(at(k), "SlabProver" | "SlabAkitaProver") && at(k + 1) == "::" && commit
+            matches!(at(k), "SlabProver" | "SlabOuterLabProver") && at(k + 1) == "::" && commit
         })
         .map(|k| t[k].line)
         .collect()
@@ -539,7 +539,7 @@ fn the_transparent_rule_bites_on_code_and_not_on_the_hiding_prover() {
     let planted = r#"
         fn leak(w: Vec<u64>) { let p = SlabProver::commit(l, w, t, s, &mut tr); }
         fn leak2(w: Vec<u64>) { let p = dsig_slab::SlabProver::commit_with_params(l, w, pp, s, &mut tr); }
-        fn tip(w: Vec<u64>) { let p = SlabAkitaProver::commit(a, l, w, s, &mut r, &mut tr); }
+        fn tip(w: Vec<u64>) { let p = SlabOuterLabProver::commit(a, l, w, s, &mut r, &mut tr); }
         fn hide(w: &[u64]) { let p = ZkSlabProver::commit(l, w, &sh, s, &mut r, &mut tr); }
         // SlabProver::commit(l, w, t, s, &mut tr) in prose
         #[cfg(test)]
@@ -579,7 +579,7 @@ const GATED_IDENTIFIERS: &[&str] = &[
     "IntMul64Row",
     "WordCircuitBundle",
     "SlabProver",
-    "SlabAkitaProver",
+    "SlabOuterLabProver",
     "ZoleanDeclKind",
 ];
 

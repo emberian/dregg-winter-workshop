@@ -27,7 +27,7 @@
 //! The slab ([`crate::slab`]) runs it whenever there are two claims or more, or the layout is
 //! tiled, so its `BinPcs` opening always proves one plain claim: the opening's per-claim cost
 //! (64 lane values, 2,560 bytes, and a pass over the claim's words) is paid once. `dsig-compress`
-//! uses it for the claims its Akita wrap discharges.
+//! uses it for the claims its OuterLab71 wrap discharges.
 //!
 //! **Prover.** Nothing of size `2^n` is built per claim. A term's word point has a Boolean tail
 //! (a claim lifted from a segment, a piece's selector), so `eq(point, .)` lives on one aligned
