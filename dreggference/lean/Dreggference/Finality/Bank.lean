@@ -45,9 +45,13 @@ theorem canonical {d : Delta} (ok : shape d) :
     h.imp (by intro a b lt eq; subst b; exact List.lt_irrefl _ lt)
   exact ⟨⟨nd post,nd pre,by simpa using different,Nat.le_max_right ..,Nat.le_max_left ..⟩,pre,post⟩
 
-def flip (d : Delta) : Delta := ⟨d.pre,d.post⟩
+section Terms
+variable {T : Type} [DecidableEq T]
 
-theorem swap {w d : Delta} (p : Vector) (L : Lattice)
+def flip (d : DeltaOn T) : DeltaOn T := ⟨d.pre,d.post⟩
+
+omit [DecidableEq T] in
+theorem swap {w d : DeltaOn T} (p : Vector) (L : LatticeOn T)
     (same : advance p w L = advance p d L) :
     advance p (flip w) L = advance p (flip d) L := by
   funext i
@@ -55,20 +59,22 @@ theorem swap {w d : Delta} (p : Vector) (L : Lattice)
   simp only [advance, net, flip] at *
   omega
 
-theorem reversed {d : Delta} {n : Nat} (h : Canonical d n) : Canonical (flip d) n :=
+omit [DecidableEq T] in
+theorem reversed {d : DeltaOn T} {n : Nat} (h : Canonical d n) : Canonical (flip d) n :=
   ⟨h.preUnique,h.postUnique,fun x a b => h.noCancellation x b a,h.preBound,h.postBound⟩
 
 /-- The relation is existential evidence of a hardness obligation, not an
 assumption that all short mathematical relations are impossible. -/
-def SideFailure (L : Lattice) (w d : Delta) (m n : Nat) : Prop :=
+def SideFailure (L : LatticeOn T) (w d : DeltaOn T) (m n : Nat) : Prop :=
   ∃ x, Extracted L (2*m + 2*n) w d x ∨ Extracted L (2*m + 2*n) d w x
 
-def RelationFound (L : Lattice) (w d : Delta) (m n : Nat) : Prop :=
+def RelationFound (L : LatticeOn T) (w d : DeltaOn T) (m n : Nat) : Prop :=
   SideFailure L w d m n ∨ SideFailure L (flip w) (flip d) m n
 
-private theorem side {w d : Delta} {m n : Nat}
+private theorem side {w d : DeltaOn T} {m n : Nat} (k : T → Bytes)
     (cw : Canonical w m) (cd : Canonical d n)
-    (ow : ordered w.post) (od : ordered d.post) (p : Vector) (L : Lattice)
+    (ow : w.post.Pairwise (fun a b => k a < k b)) (od : d.post.Pairwise (fun a b => k a < k b))
+    (p : Vector) (L : LatticeOn T)
     (same : advance p w L = advance p d L) :
     w.post = d.post ∨ SideFailure L w d m n := by
   by_cases equal : ∀ x, x ∈ w.post ↔ x ∈ d.post
@@ -90,19 +96,31 @@ private theorem side {w d : Delta} {m n : Nat}
       rw [Nat.add_comm] at bad
       exact no ⟨x,.inr bad⟩
 
-def size (d : Delta) := max d.pre.length d.post.length
+def size (d : DeltaOn T) := max d.pre.length d.post.length
+
+/-- Two canonical tables of terms, each side strictly increasing under a key `k`, that advance a
+vector alike: equal, or an explicit relation. -/
+theorem exact_or_relation_by {w d : DeltaOn T} {m n : Nat} (k : T → Bytes)
+    (cw : Canonical w m) (cd : Canonical d n)
+    (pre : w.pre.Pairwise (fun a b => k a < k b)) (post : w.post.Pairwise (fun a b => k a < k b))
+    (pre' : d.pre.Pairwise (fun a b => k a < k b)) (post' : d.post.Pairwise (fun a b => k a < k b))
+    (p : Vector) (L : LatticeOn T) (same : advance p w L = advance p d L) :
+    w = d ∨ RelationFound L w d m n := by
+  rcases side k cw cd post post' p L same with a|r
+  · rcases side k (reversed cw) (reversed cd) pre pre' p L (swap p L same) with b|r
+    · left
+      cases w; cases d; simp_all [flip]
+    · exact .inr (.inr r)
+  · exact .inr (.inl r)
+
+end Terms
 
 theorem exact_or_relation {w d : Delta} (hw : shape w) (hd : shape d)
     (p : Vector) (L : Lattice) (same : advance p w L = advance p d L) :
     w = d ∨ RelationFound L w d (size w) (size d) := by
   obtain ⟨cw,pre,post⟩ := canonical hw
   obtain ⟨cd,pre',post'⟩ := canonical hd
-  rcases side cw cd post post' p L same with a|r
-  · rcases side (reversed cw) (reversed cd) pre pre' p L (swap p L same) with b|r
-    · left
-      cases w; cases d; simp_all [flip]
-    · exact .inr (.inr r)
-  · exact .inr (.inl r)
+  exact exact_or_relation_by key cw cd pre post pre' post' p L same
 
 /-- Arguments to the concrete cryptographic operations. outer is SHA256
 of a 32-byte digest and the 1024 little-endian 16-bit coordinates. inner
