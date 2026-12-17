@@ -1,5 +1,6 @@
 import PanZk.Zkvm.TransparentVm
 import PanZk.Zkvm.TransparentReplay
+import PanZk.Zkvm.TransparentClosing
 import PanZk.Zkvm.TransparentLinks
 import PanZk.Zkvm.TransparentMults
 
@@ -84,6 +85,9 @@ def families : List (String × Family) :=
 /-- The header's program: every word is the receiver's. -/
 def headerProg (words : List Nat) : VM Unit :=
   words.forM fun w => absorbConst (BitVec.ofNat 64 w)
+
+/-- The selector of the closing step (the claim batch after the last run). -/
+def closingSelector : Nat := 900
 
 /-- The selector of the duplex replay step. -/
 def replaySelector : Nat := 1000
@@ -180,22 +184,34 @@ def emit (dir : String) : IO Unit := do
   let mut steps : List Step := [⟨1, "header", 0, st.cur.apos, st.prog⟩]
   for r in runRows do
     let idx :: fam :: params := r | throw (IO.userError "runs.txt: expected <run index> <family> <parameter>..")
-    let some i := parseNat idx | throw (IO.userError s!"runs.txt: bad run index {idx}")
-    let some start := cursors[i]? | throw (IO.userError s!"runs.txt: no run {i}")
-    let some next := cursors[i + 1]? | throw (IO.userError s!"runs.txt: run {i} has no successor cursor")
-    let some family := families.lookup fam | throw (IO.userError s!"runs.txt: unknown family {fam}")
-    let some ps := params.mapM parseNat | throw (IO.userError s!"runs.txt: bad parameters for run {i}")
-    let some body := family ps | throw (IO.userError s!"runs.txt: family {fam} rejects {ps}")
-    let (_, st) := (do absorbConst (BitVec.ofNat 64 i); body : VM Unit).run { cur := start.cur, epos := start.epos }
+    let some ps := params.mapM parseNat | throw (IO.userError s!"runs.txt: bad parameters for {idx} {fam}")
+    -- A run starts at its cursor and absorbs its index first (`SlabVerifier::run`); the
+    -- closing step `end closing ..` runs from the cursor named `end` to `opening_start`.
+    let (selector, start, next, body) ←
+      if idx == "end" then
+        let some start := cursors.find? (·.name == "end") | throw (IO.userError "cursors.txt: no end line")
+        let some next := cursors.find? (·.name == "opening_start")
+          | throw (IO.userError "cursors.txt: no opening_start line")
+        unless fam == "closing" do throw (IO.userError s!"runs.txt: {fam} is not the closing step")
+        let some body := TransparentClosing.family ps | throw (IO.userError s!"runs.txt: closing rejects {ps}")
+        pure (closingSelector, start, next, body)
+      else
+        let some i := parseNat idx | throw (IO.userError s!"runs.txt: bad run index {idx}")
+        let some start := cursors[i]? | throw (IO.userError s!"runs.txt: no run {i}")
+        let some next := cursors[i + 1]? | throw (IO.userError s!"runs.txt: run {i} has no successor cursor")
+        let some family := families.lookup fam | throw (IO.userError s!"runs.txt: unknown family {fam}")
+        let some body := family ps | throw (IO.userError s!"runs.txt: family {fam} rejects {ps}")
+        pure (i + 2, start, next, (do absorbConst (BitVec.ofNat 64 i); body : VM Unit))
+    let (_, st) := body.run { cur := start.cur, epos := start.epos }
     unless st.cur == next.cur do
-      throw (IO.userError s!"run {i} ({fam}) ends at {repr st.cur}, the next run starts at {repr next.cur}")
+      throw (IO.userError s!"{idx} ({fam}) ends at {repr st.cur}, the next step starts at {repr next.cur}")
     unless st.calls == (calls.drop start.ncalls).take (next.ncalls - start.ncalls) do
-      throw (IO.userError s!"run {i} ({fam}): its duplex calls are not the native verifier's calls {start.ncalls}..{next.ncalls}")
+      throw (IO.userError s!"{idx} ({fam}): its duplex calls are not the native verifier's calls {start.ncalls}..{next.ncalls}")
     unless st.epos == next.epos do
-      throw (IO.userError s!"run {i} ({fam}) leaves the exports stream at word {st.epos}, the next run's part starts at {next.epos}")
+      throw (IO.userError s!"{idx} ({fam}) leaves the exports stream at word {st.epos}, the next step's part starts at {next.epos}")
     unless wellFormed 1 st.prog do
-      throw (IO.userError s!"run {i} ({fam}) names a stream the region does not have")
-    steps := steps ++ [⟨i + 2, start.name, start.cur.apos, next.cur.apos, st.prog⟩]
+      throw (IO.userError s!"{idx} ({fam}) names a stream the region does not have")
+    steps := steps ++ [⟨selector, start.name, start.cur.apos, next.cur.apos, st.prog⟩]
   let book := book steps calls
   IO.FS.writeBinFile s!"{dir}/transparent_runs.sembook" (encodeSemBook book)
   let total := calls.foldl (fun acc c => acc + c.1) 0
