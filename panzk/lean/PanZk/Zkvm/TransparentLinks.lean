@@ -5,7 +5,7 @@ import PanZk.Zkvm.TransparentVm
 `dsig_slab::pointer_link::PointerLinkCo::verify_in` in the transparent mode,
 as a `TransparentVm.VM` program. SemVM's transparent verifier
 (`SemVmProgram::verify_transparent`) runs it as the runs `arena_link`,
-`hash_link`, `exec_link` and each `wide_exec_link`; all four are this one
+`hash_link` and each `exec_link` (one per record width); all are this one
 family at different shapes (`Link`).
 
 **What it checks.** Every enabled port of every host lane holds the columns
