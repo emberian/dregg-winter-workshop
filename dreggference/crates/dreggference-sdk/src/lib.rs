@@ -28,7 +28,6 @@ pub mod pool5_short;
 pub mod pool_tab;
 pub mod pq_receipt;
 pub mod pq_tab;
-pub mod pqtlsn_https;
 pub mod preflight;
 pub mod provider_market;
 pub mod root_refresh;

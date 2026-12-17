@@ -4511,6 +4511,26 @@ fn handle_onion_submit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, V
 // `DRGWIBE1` Pre-Onboarding Escrow Deposit / Blinded Claim / Auto-`DRGDISC2` Graduation & `DRGRABE1`
 // -------------------------------------------------------------------------------------------------
 
+/// A pqtlsn gate's notary as a condition names it: `seat_pins_hex` (SHA3-256 of each seat's
+/// ML-DSA-87 key, in seat order) and `trust_anchors_der_b64` (the DER roots the server's
+/// certificate chain must validate to).
+fn parse_pinned_notary_json(val: &Value) -> Result<(Vec<[u8; 32]>, Vec<Vec<u8>>), String> {
+    let list = |k: &str| val.get(k).and_then(Value::as_array).ok_or(format!("condition.{k} missing"));
+    let seat_pins = list("seat_pins_hex")?
+        .iter()
+        .map(|v| v.as_str().ok_or("a seat pin is not a string".to_string()).and_then(hex_decode_fixed::<32>))
+        .collect::<Result<Vec<_>, _>>()?;
+    let trust_anchors = list("trust_anchors_der_b64")?
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .ok_or("a trust anchor is not a string".to_string())
+                .and_then(|s| BASE64.decode(s).map_err(|e| format!("invalid trust anchor base64: {e}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((seat_pins, trust_anchors))
+}
+
 fn parse_gate_condition_json(val: &Value) -> Result<GateCondition, String> {
     let kind = val
         .get("kind")
@@ -4523,15 +4543,8 @@ fn parse_gate_condition_json(val: &Value) -> Result<GateCondition, String> {
                 .and_then(Value::as_str)
                 .ok_or("condition.handle_lc missing")?
                 .to_ascii_lowercase();
-            let notary_quorum_root = hex_decode_fixed::<32>(
-                val.get("notary_quorum_root")
-                    .and_then(Value::as_str)
-                    .ok_or("condition.notary_quorum_root missing")?,
-            )?;
-            Ok(GateCondition::PqtlsnGithubHandle {
-                handle_lc,
-                notary_quorum_root,
-            })
+            let (seat_pins, trust_anchors) = parse_pinned_notary_json(val)?;
+            Ok(GateCondition::PqtlsnGithubHandle { handle_lc, seat_pins, trust_anchors })
         }
         "pqtlsn_dns" => {
             let domain_lc = val
@@ -4539,21 +4552,9 @@ fn parse_gate_condition_json(val: &Value) -> Result<GateCondition, String> {
                 .and_then(Value::as_str)
                 .ok_or("condition.domain_lc missing")?
                 .to_ascii_lowercase();
-            let well_known_path_hash = hex_decode_fixed::<32>(
-                val.get("well_known_path_hash")
-                    .and_then(Value::as_str)
-                    .ok_or("condition.well_known_path_hash missing")?,
-            )?;
-            let notary_quorum_root = hex_decode_fixed::<32>(
-                val.get("notary_quorum_root")
-                    .and_then(Value::as_str)
-                    .ok_or("condition.notary_quorum_root missing")?,
-            )?;
-            Ok(GateCondition::PqtlsnDnsOrigin {
-                domain_lc,
-                well_known_path_hash,
-                notary_quorum_root,
-            })
+            let well_known_path = json_str(val, "well_known_path", "condition")?.to_string();
+            let (seat_pins, trust_anchors) = parse_pinned_notary_json(val)?;
+            Ok(GateCondition::PqtlsnDnsOrigin { domain_lc, well_known_path, seat_pins, trust_anchors })
         }
         "dkim_email" => {
             let email_lc = val
@@ -4765,57 +4766,12 @@ fn parse_gate_witness_json(val: &Value) -> Result<GatePredicateWitness, String> 
     // Authmesh presentation states none: the claimant's tag covers the one in the request.
     let eph_root =
         || -> Result<[u8; 32], String> { hex_decode_fixed::<32>(json_str(val, "eph_root", "witness")?) };
+    let witness_receipt = || -> Result<Vec<u8>, String> {
+        BASE64.decode(json_str(val, "receipt_b64", "witness")?).map_err(|e| format!("invalid receipt_b64: {e}"))
+    };
     match kind {
-        "pqtlsn_github" => {
-            let handle_lc = val
-                .get("handle_lc")
-                .and_then(Value::as_str)
-                .ok_or("witness.handle_lc missing")?
-                .to_ascii_lowercase();
-            let transcript_bytes = BASE64
-                .decode(
-                    val.get("transcript_b64")
-                        .and_then(Value::as_str)
-                        .ok_or("witness.transcript_b64 missing")?,
-                )
-                .map_err(|e| format!("invalid transcript_b64: {e}"))?;
-            let notary_attestation =
-                parse_optional_pq_attestation(val, "notary_pk_b64", "notary_sig_b64")?;
-            Ok(GatePredicateWitness::PqtlsnGithubReceipt {
-                handle_lc,
-                transcript_bytes,
-                eph_root: eph_root()?,
-                notary_attestation,
-            })
-        }
-        "pqtlsn_dns" => {
-            let domain_lc = val
-                .get("domain_lc")
-                .and_then(Value::as_str)
-                .ok_or("witness.domain_lc missing")?
-                .to_ascii_lowercase();
-            let well_known_path_hash = hex_decode_fixed::<32>(
-                val.get("well_known_path_hash")
-                    .and_then(Value::as_str)
-                    .ok_or("witness.well_known_path_hash missing")?,
-            )?;
-            let transcript_bytes = BASE64
-                .decode(
-                    val.get("transcript_b64")
-                        .and_then(Value::as_str)
-                        .ok_or("witness.transcript_b64 missing")?,
-                )
-                .map_err(|e| format!("invalid transcript_b64: {e}"))?;
-            let notary_attestation =
-                parse_optional_pq_attestation(val, "notary_pk_b64", "notary_sig_b64")?;
-            Ok(GatePredicateWitness::PqtlsnDnsReceipt {
-                domain_lc,
-                well_known_path_hash,
-                transcript_bytes,
-                eph_root: eph_root()?,
-                notary_attestation,
-            })
-        }
+        "pqtlsn_github" => Ok(GatePredicateWitness::PqtlsnGithubReceipt { receipt: witness_receipt()?, eph_root: eph_root()? }),
+        "pqtlsn_dns" => Ok(GatePredicateWitness::PqtlsnDnsReceipt { receipt: witness_receipt()?, eph_root: eph_root()? }),
         "dkim_email" => {
             let email_lc = val
                 .get("email_lc")
@@ -7690,7 +7646,9 @@ mod tests {
             );
         }
 
-        // 0. Create notary PQ keypair for the `pqtlsn` GitHub witness.
+        // 0. Create the DKIM attester's PQ keypair. (The pqtlsn identity gates are claimed with a
+        //    real receipt whose statement context is the claimant's eph_root; dsig-dark-coord tests
+        //    them against such receipts.)
         let mut notary_rng = XofRng::from_seed([0x99u8; 32]);
         let (notary_pk, notary_sk) = PqSecretKey::keygen_with_rng(
             PqAdaptorParams::new(SecurityTier::Everyday80),
@@ -7698,18 +7656,18 @@ mod tests {
         )
         .unwrap();
         let notary_anchor = GatePredicateWitness::vk_anchor_digest(&notary_pk);
-        let github_cond_json = json!({
-            "kind": "pqtlsn_github",
-            "handle_lc": "emberian",
-            "notary_quorum_root": hex_encode(&notary_anchor),
+        let gate_cond_json = json!({
+            "kind": "dkim_email",
+            "email_lc": "emberian@dregg.org",
+            "selector_domain_root": hex_encode(&notary_anchor),
         });
 
-        // 1. Pre-onboarding `POST /v1/wibe/deposit` (50 USDC to `github:emberian` BEFORE onboarding!).
+        // 1. Pre-onboarding `POST /v1/wibe/deposit` (50 USDC to `emberian@dregg.org` BEFORE onboarding!).
         let auth_grant_sample = b"AuthGrant(root=org7,scope=prefix:101,ops=read+spend)";
         let (st1, dep1) = handle_wibe_deposit(
             &state,
             &json!({
-                "condition": github_cond_json,
+                "condition": gate_cond_json,
                 "asset": "usdc",
                 "amount": "50000000",
                 "auth_grant_b64": BASE64.encode(auth_grant_sample),
@@ -7732,14 +7690,14 @@ mod tests {
         let bob_owner_root = bob_custody.owner_root(&bob_guard_root);
         let eph_tree = derive_wibe_ephemeral_kem_tree(&bob_prf, &[0xC1u8; 32], 3).unwrap();
 
-        let gh_transcript = br#"{"login":"emberian","id":1}"#.to_vec();
-        let gh_digest = GatePredicateWitness::github_receipt_digest(
+        let dkim_header = b"DKIM-Signature: v=1; d=dregg.org".to_vec();
+        let dkim_digest = GatePredicateWitness::dkim_receipt_digest(
             &notary_anchor,
-            "emberian",
+            "emberian@dregg.org",
             &eph_tree.eph_root,
-            &gh_transcript,
+            &dkim_header,
         );
-        let gh_sig = pq_sign(&notary_sk, &gh_digest).unwrap();
+        let dkim_sig = pq_sign(&notary_sk, &dkim_digest).unwrap();
 
         let seat_reqs: Vec<Value> = [0usize, 2usize]
             .iter()
@@ -7759,15 +7717,15 @@ mod tests {
         let claim_extract_req = json!({
             "action": "extract_blinded_shares",
             "escrow_id": escrow_id,
-            "condition": github_cond_json,
+            "condition": gate_cond_json,
             "eph_root": hex_encode(&eph_tree.eph_root),
             "witness": {
-                "kind": "pqtlsn_github",
-                "handle_lc": "emberian",
+                "kind": "dkim_email",
+                "email_lc": "emberian@dregg.org",
                 "eph_root": hex_encode(&eph_tree.eph_root),
-                "transcript_b64": BASE64.encode(&gh_transcript),
-                "notary_pk_b64": BASE64.encode(notary_pk.to_bytes()),
-                "notary_sig_b64": BASE64.encode(gh_sig.to_bytes()),
+                "dkim_header_b64": BASE64.encode(&dkim_header),
+                "dkim_pk_b64": BASE64.encode(notary_pk.to_bytes()),
+                "dkim_sig_b64": BASE64.encode(dkim_sig.to_bytes()),
             },
             "seat_requests": seat_reqs,
         });
@@ -7937,7 +7895,7 @@ mod tests {
             memo_hash,
         };
 
-        // `#4` Negative refuter: Mallory tries to hijack `github:emberian` graduation with an
+        // `#4` Negative refuter: Mallory tries to hijack `emberian@dregg.org` graduation with an
         // UNRELATED valid Standard128 JoinSplit (consuming Mallory's own 50 USDC note, NOT `escrow_id`)!
         let mallory_custody = FaceIdPrfCustody::from_prf_secret([0xEEu8; 32]).unwrap();
         let mallory_dir = mallory_custody.directory_entry();
@@ -8179,11 +8137,11 @@ mod tests {
                 st.oblivious_dir.directory_root().root_digest);
         }
 
-        // 5. Subsequent send to `github:emberian` AUTOMATICALLY graduates to `0`-cohort `2,126 B` scoped `DRGDISC2`!
+        // 5. Subsequent send to `emberian@dregg.org` AUTOMATICALLY graduates to `0`-cohort `2,126 B` scoped `DRGDISC2`!
         let (st2, dep2) = handle_wibe_deposit(
             &state,
             &json!({
-                "condition": github_cond_json,
+                "condition": gate_cond_json,
                 "asset": "usdc",
                 "amount": "25000000",
             }),
@@ -8239,7 +8197,7 @@ mod tests {
         ] {
             for force in [false, true] {
                 let (status, _) = handle_wibe_deposit(&state, &json!({
-                    "condition": github_cond_json, "amount": 1, "force_wibe": force,
+                    "condition": gate_cond_json, "amount": 1, "force_wibe": force,
                     "rabe1_memo_b64": attached,
                 }));
                 assert_eq!(status, expected);
@@ -9024,7 +8982,8 @@ mod tests {
             "condition": {
                 "kind": "pqtlsn_github",
                 "handle_lc": "emberian",
-                "notary_quorum_root": hex_encode(&[0x51; 32]),
+                "seat_pins_hex": [hex_encode(&[0x51; 32])],
+                "trust_anchors_der_b64": [BASE64.encode([0x30, 0x00])],
             },
             "asset": "usdc", "amount": "50000000",
         }));

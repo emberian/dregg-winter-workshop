@@ -87,7 +87,7 @@ use solana_address::Address;
 use zeroize::Zeroizing;
 
 use crate::coreceipt_flash::build_atomic_flash_fill_instructions;
-use crate::pqtlsn_https::NotarizedJsonCall;
+use panzk_zktls::pqtlsn_https::NotarizedJsonCall;
 
 /// Canonical wire magic for a pool-scope-bound `DRGPOOL5` note-discovery payload inside a
 /// `DRGDISC2` envelope (`DRGPM5\x02\0 || pool_scope(32) || note_preimage(135) || leaf_idx(8)`).
@@ -2303,6 +2303,8 @@ pub struct PqtlsnOtcTerms {
     /// The attested request opens with these public bytes (for example
     /// `GET /v1/quote?pair=SOL-USDC&side=sell `).
     pub request_prefix: String,
+    /// The DER roots the desk's certificate chain must validate to at the statement's time.
+    pub trust_anchors: Vec<Vec<u8>>,
     /// The response's `"pair"` member.
     pub pair: String,
     pub sell_asset: [u8; 32],
@@ -2313,7 +2315,8 @@ pub struct PqtlsnOtcTerms {
 /// `pqtlsn` seats.
 ///
 /// `seat_pins` is the seat list (SHA3-256 of each seat's ML-DSA-87 key, seat by seat). A quote is
-/// accepted when its receipt verifies under those seats, its statement names the pinned server and
+/// accepted when its receipt verifies under those seats, its certificate chain validates to
+/// [`PqtlsnOtcTerms::trust_anchors`], its statement names the pinned server and
 /// a time in the freshness window, its request opens with [`PqtlsnOtcTerms::request_prefix`], and
 /// its response is a JSON quote for [`PqtlsnOtcTerms::pair`]: the rate is
 /// `rate_num / rate_den` buy units per sell unit, up to `max_sell` sell units.
@@ -2375,7 +2378,12 @@ impl PqtlsnOtcVenue {
     /// request line, and read the quote from its response.
     pub fn verify_quote(&self, quote: &PqtlsnOtcQuote) -> Result<VerifiedOtcQuote, DreggFiRouterError> {
         let zk = |e: ZkTlsError| DreggFiRouterError::ZkTls(format!("pqtlsn quote: {e:?}"));
-        let call = NotarizedJsonCall::read(&quote.receipt, &self.seat_pins, self.terms.request_prefix.as_bytes())
+        let call = NotarizedJsonCall::read(
+            &quote.receipt,
+            &self.seat_pins,
+            &self.terms.trust_anchors,
+            self.terms.request_prefix.as_bytes(),
+        )
             .map_err(zk)?;
         let core = &call.verified.statement.core;
         if !ct_eq_32(&core.server_id, &self.expected_server_id) {
@@ -4758,7 +4766,7 @@ impl OnionBlindRelayerIngress {
 // 8. Non-Custodial Private Fiat / Web2 HTTPS -> Shielded `CoReceipt` Settlement (`PqTlsnFact`)
 //
 // A payment is read from a `pqtlsn` receipt's response opened under the disclosed `SATS_0`
-// (`crate::pqtlsn_https`); that disclosure is temporary: the witnessed-call proof replaces it.
+// (`panzk_zktls::pqtlsn_https`); that disclosure is temporary: the witnessed-call proof replaces it.
 // =================================================================================================
 
 /// What a maker's escrow asks of the payer's bank confirmation: a `pqtlsn` receipt of one call to
@@ -4798,21 +4806,23 @@ pub struct VerifiedFiatPayment {
     pub signatures: Vec<SeatSignature>,
 }
 
-/// Check `receipt` under `seat_pins` as the payer's confirmation of the payment `spec` names:
-/// the statement names `expected_server_id` and a time in `[min_timestamp, max_timestamp]`, the
+/// Check `receipt` under `seat_pins`, its certificate chain validated to one of `trust_anchors`
+/// (DER roots the verifier pins), as the payer's confirmation of the payment `spec` names: the
+/// statement names `expected_server_id` and a time in `[min_timestamp, max_timestamp]`, the
 /// request opens with `spec.request_prefix`, and the response's JSON `status`, `reference`,
 /// `recipient_iban_hash` and `currency` are the spec's and its `amount_cents` is at least
 /// `spec.min_amount_cents`. Settlement must also consume the session exactly once.
 pub fn verify_fiat_payment_receipt(
     receipt: &[u8],
     seat_pins: &[[u8; 32]],
+    trust_anchors: &[Vec<u8>],
     expected_server_id: &[u8; 32],
     min_timestamp: u64,
     max_timestamp: u64,
     spec: &PqtlsnFiatPaymentSpec,
 ) -> Result<VerifiedFiatPayment, DreggFiRouterError> {
     let zk = |e: ZkTlsError| DreggFiRouterError::ZkTls(format!("pqtlsn payment receipt: {e:?}"));
-    let call = NotarizedJsonCall::read(receipt, seat_pins, spec.request_prefix.as_bytes()).map_err(zk)?;
+    let call = NotarizedJsonCall::read(receipt, seat_pins, trust_anchors, spec.request_prefix.as_bytes()).map_err(zk)?;
     let st = &call.verified.statement;
     if !ct_eq_32(&st.core.server_id, expected_server_id) {
         return Err(DreggFiRouterError::ZkTls("pqtlsn server_id mismatch".into()));

@@ -262,18 +262,26 @@ pub enum GateCondition {
         beacon_scope: [u8; 32],
         epoch: u64,
     },
-    /// Pre-onboarding `pqtlsn` GitHub identity gate (`api.github.com/user` lowercase login handle
-    /// notarized by the encryptor-pinned `(t_notary, N_notary)` `pqtlsn` notary quorum).
+    /// Pre-onboarding GitHub identity gate: a `pqtlsn` receipt, under the encryptor's seat pins and
+    /// roots, of `GET /user` on `api.github.com` whose JSON `login` is `handle_lc`
+    /// ([`GatePredicateWitness::PqtlsnGithubReceipt`]).
     PqtlsnGithubHandle {
         handle_lc: String,
-        notary_quorum_root: [u8; 32],
+        /// The `pqtlsn` notary seats: SHA3-256 of each seat's ML-DSA-87 key, in seat order.
+        seat_pins: Vec<[u8; 32]>,
+        /// DER roots the server's certificate chain must validate to at the statement's time.
+        trust_anchors: Vec<Vec<u8>>,
     },
-    /// Pre-onboarding `pqtlsn` WebPKI HTTPS origin gate (`https://<domain>/.well-known/...`
-    /// notarized under `notary_quorum_root`).
+    /// Pre-onboarding WebPKI HTTPS origin gate: a `pqtlsn` receipt, under the encryptor's seat pins
+    /// and roots, of `GET <well_known_path>` on `domain_lc` whose JSON `eph_root` names the
+    /// claimant's one-time root, so the domain's operator stated it
+    /// ([`GatePredicateWitness::PqtlsnDnsReceipt`]).
     PqtlsnDnsOrigin {
         domain_lc: String,
-        well_known_path_hash: [u8; 32],
-        notary_quorum_root: [u8; 32],
+        /// The origin-form path the page is served at (for example `/.well-known/dregg-gate.json`).
+        well_known_path: String,
+        seat_pins: Vec<[u8; 32]>,
+        trust_anchors: Vec<Vec<u8>>,
     },
     /// Pre-onboarding DKIM / JMAP email identity gate bound to `selector_domain_root`.
     DkimEmail {
@@ -324,13 +332,16 @@ impl GateCondition {
                     return Err(GateReleaseError::InvalidParameters);
                 }
             }
-            Self::PqtlsnGithubHandle { handle_lc, .. } => {
-                if !is_canonical_github_handle(handle_lc) {
+            Self::PqtlsnGithubHandle { handle_lc, seat_pins, trust_anchors } => {
+                if !is_canonical_github_handle(handle_lc) || !is_pinned_notary(seat_pins, trust_anchors) {
                     return Err(GateReleaseError::InvalidParameters);
                 }
             }
-            Self::PqtlsnDnsOrigin { domain_lc, .. } => {
-                if !is_canonical_dns_domain(domain_lc) {
+            Self::PqtlsnDnsOrigin { domain_lc, well_known_path, seat_pins, trust_anchors } => {
+                if !is_canonical_dns_domain(domain_lc)
+                    || !is_canonical_origin_path(well_known_path)
+                    || !is_pinned_notary(seat_pins, trust_anchors)
+                {
                     return Err(GateReleaseError::InvalidParameters);
                 }
             }
@@ -375,27 +386,21 @@ impl GateCondition {
                 h.absorb(beacon_scope);
                 h.absorb_u64(*epoch);
             }
-            Self::PqtlsnGithubHandle {
-                handle_lc,
-                notary_quorum_root,
-            } => {
-                h.absorb(b"DRG/WIBE/ID/v1/pqtlsn-github");
+            Self::PqtlsnGithubHandle { handle_lc, seat_pins, trust_anchors } => {
+                h.absorb(b"DRG/WIBE/ID/v2/pqtlsn-github");
                 let norm = handle_lc.to_ascii_lowercase();
                 h.absorb_u64(norm.len() as u64);
                 h.absorb(norm.as_bytes());
-                h.absorb(notary_quorum_root);
+                absorb_pinned_notary(&mut h, seat_pins, trust_anchors);
             }
-            Self::PqtlsnDnsOrigin {
-                domain_lc,
-                well_known_path_hash,
-                notary_quorum_root,
-            } => {
-                h.absorb(b"DRG/WIBE/ID/v1/pqtlsn-dns");
+            Self::PqtlsnDnsOrigin { domain_lc, well_known_path, seat_pins, trust_anchors } => {
+                h.absorb(b"DRG/WIBE/ID/v2/pqtlsn-dns");
                 let norm = domain_lc.to_ascii_lowercase();
                 h.absorb_u64(norm.len() as u64);
                 h.absorb(norm.as_bytes());
-                h.absorb(well_known_path_hash);
-                h.absorb(notary_quorum_root);
+                h.absorb_u64(well_known_path.len() as u64);
+                h.absorb(well_known_path.as_bytes());
+                absorb_pinned_notary(&mut h, seat_pins, trust_anchors);
             }
             Self::DkimEmail {
                 email_lc,
@@ -438,22 +443,17 @@ pub enum GatePredicateWitness {
     TemporalVdfProof {
         vdf_proof: PqVdfCheckpointProof,
     },
-    /// `pqtlsn` notarized GitHub login receipt binding `handle_lc` and the claimant's one-time
-    /// `eph_root`.
+    /// A `pqtlsn-receipt/6` of the claimant's `GET /user` on `api.github.com`. The statement's
+    /// `context` is the claimant's one-time `eph_root`, so the seats signed it.
     PqtlsnGithubReceipt {
-        handle_lc: String,
-        transcript_bytes: Vec<u8>,
+        receipt: Vec<u8>,
         eph_root: [u8; 32],
-        notary_attestation: Option<(PqPublicKey, PqSignature)>,
     },
-    /// `pqtlsn` notarized WebPKI HTTPS origin receipt binding `domain_lc`, `well_known_path_hash`,
-    /// and the claimant's one-time `eph_root`.
+    /// A `pqtlsn-receipt/6` of `GET <well_known_path>` on the domain, whose JSON `eph_root` (64
+    /// lowercase hex) is the claimant's one-time `eph_root`, as is the statement's `context`.
     PqtlsnDnsReceipt {
-        domain_lc: String,
-        well_known_path_hash: [u8; 32],
-        transcript_bytes: Vec<u8>,
+        receipt: Vec<u8>,
         eph_root: [u8; 32],
-        notary_attestation: Option<(PqPublicKey, PqSignature)>,
     },
     /// DKIM / JMAP email ownership receipt binding `email_lc` and the claimant's one-time `eph_root`.
     DkimEmailReceipt {
@@ -532,6 +532,60 @@ fn is_canonical_email(s: &str) -> bool {
         && is_canonical_dns_domain(domain)
 }
 
+/// An origin-form path a gate's page is fetched at: `/` then visible ASCII, at most 256 bytes.
+fn is_canonical_origin_path(s: &str) -> bool {
+    s.starts_with('/') && s.len() <= 256 && s.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// A pinned `pqtlsn` notary: 1 to `MAX_SEATS` seat pins and at least one trust anchor.
+fn is_pinned_notary(seat_pins: &[[u8; 32]], trust_anchors: &[Vec<u8>]) -> bool {
+    !seat_pins.is_empty()
+        && seat_pins.len() <= usize::from(panzk_zktls::pqtlsn_receipt::pqtlsn_wire::statement::MAX_SEATS)
+        && !trust_anchors.is_empty()
+        && trust_anchors.iter().all(|a| !a.is_empty())
+}
+
+fn absorb_pinned_notary(h: &mut TurboShake256, seat_pins: &[[u8; 32]], trust_anchors: &[Vec<u8>]) {
+    h.absorb_u64(seat_pins.len() as u64);
+    for pin in seat_pins {
+        h.absorb(pin);
+    }
+    h.absorb_u64(trust_anchors.len() as u64);
+    for anchor in trust_anchors {
+        h.absorb_u64(anchor.len() as u64);
+        h.absorb(anchor);
+    }
+}
+
+/// Read a gate's `pqtlsn` receipt: it verifies under `seat_pins`, its chain validates to one of
+/// `trust_anchors` at the statement's time, its server is `server`, its one request opens with the
+/// public `request_line`, its statement's `context` (the 32 bytes the session signs for its
+/// caller) is the claimant's `eph_root`, and its response is one HTTP/1.1 `200 OK` with a JSON
+/// body. The response is read from the plaintext opened under the disclosed `SATS_0`; that
+/// disclosure is temporary: the witnessed-call proof replaces it.
+/// What names a `pqtlsn` receipt's session for replay: Keccak-256 of its signed message (the
+/// statement and its preimage), which re-serializing the receipt or dropping a signature does not
+/// change; the receipt's bytes when they do not parse (such a receipt never verifies).
+fn receipt_session_digest(receipt: &[u8]) -> [u8; 32] {
+    match panzk_zktls::pqtlsn_receipt::pqtlsn_wire::receipt::Receipt::from_bytes(receipt) {
+        Ok(r) => panzk_zktls::pqtlsn_receipt::statement_digest(&r.signed_message),
+        Err(_) => panzk_zktls::pqtlsn_receipt::statement_digest(receipt),
+    }
+}
+
+fn read_gate_receipt(
+    receipt: &[u8],
+    seat_pins: &[[u8; 32]],
+    trust_anchors: &[Vec<u8>],
+    server: &str,
+    request_line: &[u8],
+    eph_root: &[u8; 32],
+) -> Option<panzk_zktls::pqtlsn_https::NotarizedJsonCall> {
+    let call = panzk_zktls::pqtlsn_https::NotarizedJsonCall::read(receipt, seat_pins, trust_anchors, request_line).ok()?;
+    (call.verified.server_name.eq_ignore_ascii_case(server.as_bytes()) && call.verified.statement.core.context == *eph_root)
+        .then_some(call)
+}
+
 impl GatePredicateWitness {
     /// Return the claimant's `eph_root` bound inside this witness, if any.
     pub const fn bound_eph_root(&self) -> Option<[u8; 32]> {
@@ -567,22 +621,15 @@ impl GatePredicateWitness {
                 h.absorb_u64(vdf_proof.total_steps);
                 h.absorb(&vdf_proof.output);
             }
-            Self::PqtlsnGithubReceipt { handle_lc, transcript_bytes, eph_root: r, .. } => {
+            Self::PqtlsnGithubReceipt { receipt, eph_root: r } => {
                 h.absorb(&[0x04]);
-                h.absorb_u64(handle_lc.len() as u64);
-                h.absorb(handle_lc.as_bytes());
                 h.absorb(r);
-                h.absorb_u64(transcript_bytes.len() as u64);
-                h.absorb(transcript_bytes);
+                h.absorb(&receipt_session_digest(receipt));
             }
-            Self::PqtlsnDnsReceipt { domain_lc, well_known_path_hash, transcript_bytes, eph_root: r, .. } => {
+            Self::PqtlsnDnsReceipt { receipt, eph_root: r } => {
                 h.absorb(&[0x05]);
-                h.absorb_u64(domain_lc.len() as u64);
-                h.absorb(domain_lc.as_bytes());
-                h.absorb(well_known_path_hash);
                 h.absorb(r);
-                h.absorb_u64(transcript_bytes.len() as u64);
-                h.absorb(transcript_bytes);
+                h.absorb(&receipt_session_digest(receipt));
             }
             Self::DkimEmailReceipt { email_lc, dkim_header_bytes, eph_root: r, .. } => {
                 h.absorb(&[0x06]);
@@ -636,44 +683,6 @@ impl GatePredicateWitness {
         h.absorb(predicate_digest);
         h.absorb_u64(attestation_payload.len() as u64);
         h.absorb(attestation_payload);
-        h.digest32()
-    }
-
-    /// Compute canonical `pqtlsn` GitHub witness digest bound to `(notary_quorum_root, handle_lc, eph_root, transcript)`.
-    pub fn github_receipt_digest(
-        notary_quorum_root: &[u8; 32],
-        handle_lc: &str,
-        eph_root: &[u8; 32],
-        transcript_bytes: &[u8],
-    ) -> [u8; 32] {
-        let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
-        h.absorb(b"DRG/WIBE/GITHUB-WIT/v1");
-        h.absorb(notary_quorum_root);
-        h.absorb_u64(handle_lc.len() as u64);
-        h.absorb(handle_lc.as_bytes());
-        h.absorb(eph_root);
-        h.absorb_u64(transcript_bytes.len() as u64);
-        h.absorb(transcript_bytes);
-        h.digest32()
-    }
-
-    /// Compute canonical `pqtlsn` DNS HTTPS origin witness digest bound to `(notary_quorum_root, domain_lc, well_known_path_hash, eph_root, transcript)`.
-    pub fn dns_receipt_digest(
-        notary_quorum_root: &[u8; 32],
-        domain_lc: &str,
-        well_known_path_hash: &[u8; 32],
-        eph_root: &[u8; 32],
-        transcript_bytes: &[u8],
-    ) -> [u8; 32] {
-        let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
-        h.absorb(b"DRG/WIBE/DNS-WIT/v1");
-        h.absorb(notary_quorum_root);
-        h.absorb_u64(domain_lc.len() as u64);
-        h.absorb(domain_lc.as_bytes());
-        h.absorb(well_known_path_hash);
-        h.absorb(eph_root);
-        h.absorb_u64(transcript_bytes.len() as u64);
-        h.absorb(transcript_bytes);
         h.digest32()
     }
 
@@ -799,62 +808,36 @@ impl GatePredicateWitness {
                     .is_ok()
             }
             (
-                GateCondition::PqtlsnGithubHandle {
-                    handle_lc,
-                    notary_quorum_root,
-                },
-                Self::PqtlsnGithubReceipt {
-                    handle_lc: wit_handle,
-                    transcript_bytes,
-                    eph_root,
-                    notary_attestation,
-                },
+                GateCondition::PqtlsnGithubHandle { handle_lc, seat_pins, trust_anchors },
+                Self::PqtlsnGithubReceipt { receipt, eph_root },
             ) => {
-                if !is_canonical_lower_ascii_nonempty(handle_lc)
-                    || wit_handle != handle_lc
-                    || transcript_bytes.is_empty()
-                    || *eph_root == [0u8; 32]
-                {
+                if !is_canonical_github_handle(handle_lc) || *eph_root == [0u8; 32] {
                     return false;
                 }
-                let digest = Self::github_receipt_digest(
-                    notary_quorum_root,
-                    wit_handle,
-                    eph_root,
-                    transcript_bytes,
-                );
-                check_anchor(digest, notary_quorum_root, notary_attestation)
+                let Some(call) =
+                    read_gate_receipt(receipt, seat_pins, trust_anchors, "api.github.com", b"GET /user HTTP/1.1
+", eph_root)
+                else {
+                    return false;
+                };
+                call.json_str("login").is_ok_and(|login| login.to_ascii_lowercase() == *handle_lc)
             }
             (
-                GateCondition::PqtlsnDnsOrigin {
-                    domain_lc,
-                    well_known_path_hash,
-                    notary_quorum_root,
-                },
-                Self::PqtlsnDnsReceipt {
-                    domain_lc: wit_domain,
-                    well_known_path_hash: wit_path_hash,
-                    transcript_bytes,
-                    eph_root,
-                    notary_attestation,
-                },
+                GateCondition::PqtlsnDnsOrigin { domain_lc, well_known_path, seat_pins, trust_anchors },
+                Self::PqtlsnDnsReceipt { receipt, eph_root },
             ) => {
-                if !is_canonical_lower_ascii_nonempty(domain_lc)
-                    || wit_domain != domain_lc
-                    || wit_path_hash != well_known_path_hash
-                    || transcript_bytes.is_empty()
-                    || *eph_root == [0u8; 32]
-                {
+                if !is_canonical_dns_domain(domain_lc) || !is_canonical_origin_path(well_known_path) || *eph_root == [0u8; 32] {
                     return false;
                 }
-                let digest = Self::dns_receipt_digest(
-                    notary_quorum_root,
-                    wit_domain,
-                    wit_path_hash,
-                    eph_root,
-                    transcript_bytes,
-                );
-                check_anchor(digest, notary_quorum_root, notary_attestation)
+                let request_line = format!("GET {well_known_path} HTTP/1.1
+");
+                let Some(call) =
+                    read_gate_receipt(receipt, seat_pins, trust_anchors, domain_lc, request_line.as_bytes(), eph_root)
+                else {
+                    return false;
+                };
+                let stated: String = eph_root.iter().map(|b| format!("{b:02x}")).collect();
+                call.json_str("eph_root").is_ok_and(|s| s == stated)
             }
             (
                 GateCondition::DkimEmail {
@@ -5866,62 +5849,13 @@ mod tests {
         let notary_anchor = GatePredicateWitness::vk_anchor_digest(&notary_pk);
 
         // Q = 40 distinct claims (more than SecGatedRelease's ~25 SelectorCollision cap) with zero
-        // SelectorCollision, over the three identity gates and the theorem gate. Authmesh gates
-        // have their own test below.
+        // SelectorCollision, over the DKIM identity gate and the theorem gate. The pqtlsn identity
+        // gates are claimed with real receipts, each fixing one `eph_root` (its statement's
+        // context), and Authmesh gates have their own tests below.
         for q_idx in 0..40u32 {
             let (eph_root, _seeds, dks, paths) = build_test_eph_tree((q_idx as u8).wrapping_add(1), 3);
             let (cond, wit) = match q_idx % 4 {
-                0 => {
-                    let handle = format!("ember_user_{q_idx}");
-                    let transcript = format!(r#"{{"login":"{handle}"}}"#).into_bytes();
-                    let d = GatePredicateWitness::github_receipt_digest(
-                        &notary_anchor,
-                        &handle,
-                        &eph_root,
-                        &transcript,
-                    );
-                    let sig = pq_sign(&notary_sk, &d).unwrap();
-                    (
-                        GateCondition::PqtlsnGithubHandle {
-                            handle_lc: handle.clone(),
-                            notary_quorum_root: notary_anchor,
-                        },
-                        GatePredicateWitness::PqtlsnGithubReceipt {
-                            handle_lc: handle,
-                            transcript_bytes: transcript,
-                            eph_root,
-                            notary_attestation: Some((notary_pk.clone(), sig)),
-                        },
-                    )
-                }
-                1 => {
-                    let domain = format!("u{q_idx}.ember.software");
-                    let path_hash = [q_idx as u8; 32];
-                    let transcript = b"well-known/dregg-claim verified".to_vec();
-                    let d = GatePredicateWitness::dns_receipt_digest(
-                        &notary_anchor,
-                        &domain,
-                        &path_hash,
-                        &eph_root,
-                        &transcript,
-                    );
-                    let sig = pq_sign(&notary_sk, &d).unwrap();
-                    (
-                        GateCondition::PqtlsnDnsOrigin {
-                            domain_lc: domain.clone(),
-                            well_known_path_hash: path_hash,
-                            notary_quorum_root: notary_anchor,
-                        },
-                        GatePredicateWitness::PqtlsnDnsReceipt {
-                            domain_lc: domain,
-                            well_known_path_hash: path_hash,
-                            transcript_bytes: transcript,
-                            eph_root,
-                            notary_attestation: Some((notary_pk.clone(), sig)),
-                        },
-                    )
-                }
-                2 => {
+                0..=2 => {
                     let email = format!("alice{q_idx}@dregg.org");
                     let dkim_hdr = b"DKIM-Signature: v=1; d=dregg.org".to_vec();
                     let d = GatePredicateWitness::dkim_receipt_digest(
@@ -6032,17 +5966,17 @@ mod tests {
         )
         .unwrap();
         let anchor = GatePredicateWitness::vk_anchor_digest(&notary_pk);
-        let cond = GateCondition::PqtlsnGithubHandle {
-            handle_lc: "emberian".to_string(),
-            notary_quorum_root: anchor,
+        let cond = GateCondition::DkimEmail {
+            email_lc: "emberian@dregg.org".to_string(),
+            selector_domain_root: anchor,
         };
-        let tx = br#"{"login":"emberian"}"#.to_vec();
-        let d = GatePredicateWitness::github_receipt_digest(&anchor, "emberian", &eph_root, &tx);
-        let wit = GatePredicateWitness::PqtlsnGithubReceipt {
-            handle_lc: "emberian".to_string(),
-            transcript_bytes: tx,
+        let hdr = b"DKIM-Signature: v=1; d=dregg.org".to_vec();
+        let d = GatePredicateWitness::dkim_receipt_digest(&anchor, "emberian@dregg.org", &eph_root, &hdr);
+        let wit = GatePredicateWitness::DkimEmailReceipt {
+            email_lc: "emberian@dregg.org".to_string(),
+            dkim_header_bytes: hdr,
             eph_root,
-            notary_attestation: Some((notary_pk, pq_sign(&notary_sk, &d).unwrap())),
+            dkim_attestation: Some((notary_pk, pq_sign(&notary_sk, &d).unwrap())),
         };
 
         let ct = encrypt_witness_kem_os(&params, &mpk, &cond, b"escrow-secret-50-usdc").unwrap();
@@ -6216,33 +6150,34 @@ mod tests {
         // M-12: uppercase handle rejected identically at encryption time.
         let bad_upper_cond = GateCondition::PqtlsnGithubHandle {
             handle_lc: "Alice".to_string(),
-            notary_quorum_root: anchor,
+            seat_pins: vec![[0x11; 32]],
+            trust_anchors: vec![vec![0x30]],
         };
         assert_eq!(
             encrypt_witness_kem_os(&params, &mpk, &bad_upper_cond, b"nope"),
             Err(GateReleaseError::InvalidParameters)
         );
 
-        let cond = GateCondition::PqtlsnGithubHandle {
-            handle_lc: "alice".to_string(),
-            notary_quorum_root: anchor,
+        let cond = GateCondition::DkimEmail {
+            email_lc: "alice@dregg.org".to_string(),
+            selector_domain_root: anchor,
         };
         let (eph_root_1, _s1, dks_1, paths_1) = build_test_eph_tree(0x11, 3);
         let (eph_root_2, _s2, dks_2, paths_2) = build_test_eph_tree(0x22, 3);
-        let tx = br#"{"login":"alice"}"#.to_vec();
-        let d1 = GatePredicateWitness::github_receipt_digest(&anchor, "alice", &eph_root_1, &tx);
-        let wit1 = GatePredicateWitness::PqtlsnGithubReceipt {
-            handle_lc: "alice".to_string(),
-            transcript_bytes: tx.clone(),
+        let hdr = b"DKIM-Signature: v=1; d=dregg.org".to_vec();
+        let d1 = GatePredicateWitness::dkim_receipt_digest(&anchor, "alice@dregg.org", &eph_root_1, &hdr);
+        let wit1 = GatePredicateWitness::DkimEmailReceipt {
+            email_lc: "alice@dregg.org".to_string(),
+            dkim_header_bytes: hdr.clone(),
             eph_root: eph_root_1,
-            notary_attestation: Some((notary_pk.clone(), pq_sign(&notary_sk, &d1).unwrap())),
+            dkim_attestation: Some((notary_pk.clone(), pq_sign(&notary_sk, &d1).unwrap())),
         };
-        let d2 = GatePredicateWitness::github_receipt_digest(&anchor, "alice", &eph_root_2, &tx);
-        let wit2 = GatePredicateWitness::PqtlsnGithubReceipt {
-            handle_lc: "alice".to_string(),
-            transcript_bytes: tx,
+        let d2 = GatePredicateWitness::dkim_receipt_digest(&anchor, "alice@dregg.org", &eph_root_2, &hdr);
+        let wit2 = GatePredicateWitness::DkimEmailReceipt {
+            email_lc: "alice@dregg.org".to_string(),
+            dkim_header_bytes: hdr,
             eph_root: eph_root_2,
-            notary_attestation: Some((notary_pk, pq_sign(&notary_sk, &d2).unwrap())),
+            dkim_attestation: Some((notary_pk, pq_sign(&notary_sk, &d2).unwrap())),
         };
 
         // H-18: repeated `m_rand` on two equal-length plaintexts produces independent keystreams!

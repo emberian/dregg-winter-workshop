@@ -50,6 +50,7 @@ pub mod json;
 pub mod key_schedule;
 pub mod mpc_circuit;
 pub mod mpc_ot;
+pub mod pqtlsn_https;
 pub mod pqtlsn_receipt;
 pub mod provenance;
 mod schedule_circuit;

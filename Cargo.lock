@@ -2318,6 +2318,7 @@ dependencies = [
  "num-integer",
  "num-rational",
  "num-traits",
+ "panzk-zktls",
  "sha2 0.10.9",
 ]
 

@@ -37,10 +37,10 @@
 use core::ops::Range;
 use std::collections::BTreeMap;
 
-use panzk_zktls::http::{check_http11_response_head, response_body_pieces};
 use panzk_zktls::pqtlsn_receipt::pqtlsn_wire::statement::ENGINE_AUTHENTICATED;
 use panzk_zktls::pqtlsn_receipt::pqtlsn_wire::template::Template;
-use panzk_zktls::pqtlsn_receipt::{VerifiedReceipt, seat_pins_digest, verify_chain, verify_receipt};
+use panzk_zktls::pqtlsn_https::NotarizedJsonCall;
+use panzk_zktls::pqtlsn_receipt::{VerifiedReceipt, seat_pins_digest};
 use panzk_zktls::{
     BinZkProfile, ExchangeWire, JsonPathSegment, NotarizedHttpExchangeReceipt, NotaryCommittee,
     ProxyProvenancePolicy, SessionHttpExchangeReceipt, ThresholdSessionPolicy, ZkTlsError,
@@ -643,19 +643,21 @@ impl PqTlsnOracleCaveat {
         }
     }
 
-    /// Verify `transcript`'s receipt under [`Self::seat_pins`] and check every term against it;
-    /// returns the verified receipt.
+    /// Read `transcript`'s receipt with [`NotarizedJsonCall::read`] (verified under
+    /// [`Self::seat_pins`], its chain validated to [`Self::trust_anchors`], its response one
+    /// `200 OK` with a JSON body) and check every term against it; returns the verified receipt.
     pub fn verify_transcript_receipt(&self, transcript: &PqTlsnOracleTranscript) -> Result<VerifiedReceipt, ZkTlsOracleError> {
         let refuse = |e: ZkTlsError| Err(ZkTlsOracleError::Proof(e));
         if self.request_template.is_some() && self.request_body_reveal.is_some() {
             return refuse(ZkTlsError::InvalidStatement("a JSON request template excludes a separate body disclosure".into()));
         }
-        let v = verify_receipt(&transcript.receipt, &self.seat_pins).map_err(ZkTlsOracleError::Proof)?;
+        let call = NotarizedJsonCall::read(&transcript.receipt, &self.seat_pins, &self.trust_anchors, b"")
+            .map_err(ZkTlsOracleError::Proof)?;
+        let v = &call.verified;
         let core = &v.statement.core;
         if !v.server_name.eq_ignore_ascii_case(&self.sni_hostname) {
             return refuse(ZkTlsError::Provenance("the notarized server is not the caveat's".into()));
         }
-        verify_chain(&v, &self.trust_anchors).map_err(ZkTlsOracleError::Proof)?;
         if core.time_unix < self.min_timestamp || core.time_unix > self.max_timestamp {
             return refuse(ZkTlsError::Provenance("the session's time is outside the caveat's window".into()));
         }
@@ -665,11 +667,14 @@ impl PqTlsnOracleCaveat {
         if self.require_peek_resistant && v.statement.engine != ENGINE_AUTHENTICATED {
             return refuse(ZkTlsError::Provenance("the session did not run pqtlsn's authenticated engine".into()));
         }
-        self.check_request(&v).map_err(ZkTlsOracleError::Proof)?;
-        if self.response_value(&v).map_err(ZkTlsOracleError::Proof)? != self.expected_value {
+        self.check_request(v).map_err(ZkTlsOracleError::Proof)?;
+        let found = caveat_path(&self.json_path)
+            .and_then(|path| extract_json_path(&call.body, &vec![false; call.body.len()], &path))
+            .map_err(ZkTlsOracleError::Proof)?;
+        if call.body[found.span] != self.expected_value[..] {
             return refuse(ZkTlsError::InvalidStatement("the JSON value at the path is not the caveat's".into()));
         }
-        Ok(v)
+        Ok(call.verified)
     }
 
     /// Accept iff `transcript` satisfies [`Self::verify_transcript_receipt`].
@@ -704,23 +709,6 @@ impl PqTlsnOracleCaveat {
         Ok(())
     }
 
-    /// The bytes of the JSON value at the path in the response opened under the disclosed
-    /// `SATS_0`.
-    fn response_value(&self, v: &VerifiedReceipt) -> Result<Vec<u8>, ZkTlsError> {
-        let Some(response) = &v.response else {
-            return Err(ZkTlsError::Provenance("the receipt does not disclose SATS_0, so its response is not read".into()));
-        };
-        if !response.close_notify {
-            return Err(ZkTlsError::Framing("the response does not end with the server's close_notify".into()));
-        }
-        let content = response.plaintext.as_slice();
-        let visible = vec![false; content.len()];
-        let head = check_http11_response_head(content, &visible)?;
-        let body: Vec<u8> =
-            response_body_pieces(content, &visible, &head)?.into_iter().flat_map(|r| content[r].iter().copied()).collect();
-        let found = extract_json_path(&body, &vec![false; body.len()], &caveat_path(&self.json_path)?)?;
-        Ok(body[found.span].to_vec())
-    }
 }
 
 /// A pqtlsn notarization as a discharge carries it: the `pqtlsn-receipt/6` bytes as pqtlsn
@@ -1318,7 +1306,7 @@ pub(crate) mod tests {
             PqTlsnHttpsToolSpec, ToolCallSpec, ToolEvidence, ToolKernels, verify_tool_evidence,
         };
         use panzk_zktls::pqtlsn_receipt::pqtlsn_wire::receipt::Receipt;
-        use panzk_zktls::pqtlsn_receipt::{seat_key_digest, seat_key_pair};
+        use panzk_zktls::pqtlsn_receipt::{seat_key_digest, seat_key_pair, verify_receipt};
 
         /// `GET /v1/price` to `api.oracle.example` with the `Authorization` value private, answered
         /// `200 OK` with `{"mint":"SOL","price":"187.42","ts":1765152000}`; `SATS_0` disclosed.

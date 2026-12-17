@@ -30,6 +30,10 @@ const OTC_PINS_HEX: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../panzk/crates/panzk-zktls/tests/fixtures/pqtlsn/otc-quote.pins.hex"
 ));
+const OTC_ROOT: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../panzk/crates/panzk-zktls/tests/fixtures/pqtlsn/otc-quote.root.der"
+));
 use panzk_zkvm::dark_batch::DarkSettlementTerms;
 use solana_address::Address;
 
@@ -229,6 +233,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         at + 1_000,
         PqtlsnOtcTerms {
             request_prefix: "GET /v1/quote?pair=SOL-USDC&side=sell ".to_string(),
+            trust_anchors: vec![OTC_ROOT.to_vec()],
             pair: "SOL-USDC".to_string(),
             sell_asset: asset_x,
             buy_asset: asset_y,

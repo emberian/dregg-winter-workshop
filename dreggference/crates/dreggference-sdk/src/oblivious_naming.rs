@@ -110,7 +110,7 @@ use dsig_slab::slab_circuit::{
 use panzk_passkey::prf_custody::{
     compute_dir_id, compute_owner_root, derive_pk_prf, seal_note_discovery, NoteDiscoveryEnvelope,
 };
-use crate::pqtlsn_https::NotarizedJsonCall;
+use panzk_zktls::pqtlsn_https::NotarizedJsonCall;
 use zeroize::Zeroizing;
 
 // ------------------------------------------------------------------------------------------------
@@ -2124,9 +2124,10 @@ fn hex_decode_32(bytes: &[u8]) -> Option<[u8; 32]> {
 /// (`AUDIT_W5_09 C1`).
 ///
 /// The only constructor is [`Self::verify_receipt`]: the receipt verifies under the verifier's
-/// pinned notary seats, the seats checked the certificate and SNI against `domain`, the request is
+/// pinned notary seats, its certificate chain validates for `domain` to the verifier's roots, the
+/// seats checked the certificate and SNI against `domain`, the request is
 /// `GET <well_known_path>`, and the JSON response states `owner_auth_root`. The response is read
-/// from the plaintext opened under the disclosed `SATS_0` ([`crate::pqtlsn_https`]); that
+/// from the plaintext opened under the disclosed `SATS_0` ([`panzk_zktls::pqtlsn_https`]); that
 /// disclosure is temporary: the witnessed-call proof replaces it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedWebAttestation {
@@ -2138,14 +2139,17 @@ pub struct VerifiedWebAttestation {
 }
 
 impl VerifiedWebAttestation {
-    /// Check `receipt` under `seat_pins` (SHA3-256 of each seat's ML-DSA-87 key, seat by seat) as
-    /// `https://<domain><well_known_path>` serving `owner_auth_root` as the 64-hex JSON string at
+    /// Check `receipt` under `seat_pins` (SHA3-256 of each seat's ML-DSA-87 key, seat by seat), its
+    /// certificate chain validated for `domain` to one of `trust_anchors` (DER roots the verifier
+    /// pins), as `https://<domain><well_known_path>` serving `owner_auth_root` as the 64-hex JSON string at
     /// the top-level member `owner_json_key`, notarized at or after `not_before_unix`.
+    #[allow(clippy::too_many_arguments)]
     pub fn verify_receipt(
         domain: &str,
         owner_auth_root: [u8; 32],
         receipt: &[u8],
         seat_pins: &[[u8; 32]],
+        trust_anchors: &[Vec<u8>],
         well_known_path: &str,
         owner_json_key: &str,
         not_before_unix: u64,
@@ -2153,7 +2157,7 @@ impl VerifiedWebAttestation {
         validate_web_domain(domain)?;
         let fail = |e: panzk_zktls::ZkTlsError| NamingError::WebAttestationFailed(format!("pqtlsn receipt: {e:?}"));
         let request_prefix = format!("GET {well_known_path} HTTP/1.1\r\n");
-        let call = NotarizedJsonCall::read(receipt, seat_pins, request_prefix.as_bytes()).map_err(fail)?;
+        let call = NotarizedJsonCall::read(receipt, seat_pins, trust_anchors, request_prefix.as_bytes()).map_err(fail)?;
         if call.verified.server_name != domain.as_bytes() {
             return Err(NamingError::WebAttestationFailed(
                 "the notarized server is not the claimed domain".into(),
@@ -4289,10 +4293,14 @@ impl PetnameBook {
 pub struct WibeWebMissContext<'a> {
     pub params: &'a WitnessKemParams,
     pub mpk: &'a WitnessKemMasterPk,
-    /// Pinned `(t_notary, N_notary)` `pqtlsn` notary quorum root for the web/GitHub/Bluesky gate.
-    pub notary_quorum_root: [u8; 32],
-    /// Canonical `.well-known` / endpoint path hash bound into [`GateCondition::PqtlsnDnsOrigin`].
-    pub well_known_path_hash: [u8; 32],
+    /// The `pqtlsn` notary seats the claimant's receipt must verify under: SHA3-256 of each
+    /// seat's ML-DSA-87 key, in seat order.
+    pub seat_pins: Vec<[u8; 32]>,
+    /// DER roots the domain's certificate chain must validate to.
+    pub trust_anchors: Vec<Vec<u8>>,
+    /// The origin-form path the domain states the claimant's `eph_root` at, bound into
+    /// [`GateCondition::PqtlsnDnsOrigin`].
+    pub well_known_path: String,
 }
 
 /// Configuration for air-gapped hiding-ZK `DRGBLE1` (`Phi71LnpLiteZk`) fallback when the sender has
@@ -4432,8 +4440,9 @@ impl UnifiedAddressResolver {
                         if let Some(wibe) = wibe_web_fallback {
                             let gate_condition = GateCondition::PqtlsnDnsOrigin {
                                 domain_lc: domain.clone(),
-                                well_known_path_hash: wibe.well_known_path_hash,
-                                notary_quorum_root: wibe.notary_quorum_root,
+                                well_known_path: wibe.well_known_path.clone(),
+                                seat_pins: wibe.seat_pins.clone(),
+                                trust_anchors: wibe.trust_anchors.clone(),
                             };
                             let ciphertext = encrypt_witness_kem_os(
                                 wibe.params,
@@ -5507,8 +5516,16 @@ mod tests {
         .filter(|l| !l.trim().is_empty())
         .map(|l| hex_decode_32(l.trim().as_bytes()).expect("pin is 64 hex"))
         .collect();
+        let web_root = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../panzk/crates/panzk-zktls/tests/fixtures/pqtlsn/web-owner.root.der"
+        ))
+        .to_vec();
+        let verify_web_under = |domain: &str, owner: [u8; 32], pins: &[[u8; 32]], roots: &[Vec<u8>], path: &str| {
+            VerifiedWebAttestation::verify_receipt(domain, owner, web_receipt, pins, roots, path, "owner_auth_root", 0)
+        };
         let verify_web = |domain: &str, owner: [u8; 32], pins: &[[u8; 32]], path: &str| {
-            VerifiedWebAttestation::verify_receipt(domain, owner, web_receipt, pins, path, "owner_auth_root", 0)
+            verify_web_under(domain, owner, pins, std::slice::from_ref(&web_root), path)
         };
         let verified_web = verify_web("alice.test", web_owner, &web_pins, "/.well-known/dregg.json")
             .expect("the fixture attests alice.test's owner root");
@@ -5517,6 +5534,13 @@ mod tests {
         assert!(verify_web("alice.test", [0x99; 32], &web_pins, "/.well-known/dregg.json").is_err());
         assert!(verify_web("alice.test", web_owner, &[[0x55; 32]], "/.well-known/dregg.json").is_err());
         assert!(verify_web("alice.test", web_owner, &web_pins, "/.well-known/other.json").is_err());
+        // No root, or a root the chain does not lead to.
+        assert!(verify_web_under("alice.test", web_owner, &web_pins, &[], "/.well-known/dregg.json").is_err());
+        let stranger = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../panzk/crates/panzk-zktls/tests/fixtures/pqtlsn/otc-quote.root.der"
+        ));
+        assert!(verify_web_under("alice.test", web_owner, &web_pins, &[stranger.to_vec()], "/.well-known/dregg.json").is_err());
         dir.register_web_attested(&verified_web, &web_rec)
             .expect("register WebAttested alice.test");
 
@@ -5628,7 +5652,6 @@ mod tests {
         let unregistered_gh = NamingScopeMode::WebAttested {
             domain: "newcomer.github.io".into(),
         };
-        let notary_root32 = panzk_zktls::pqtlsn_receipt::seat_pins_digest(&web_pins);
         let delivery_wibe = UnifiedAddressResolver::resolve_and_seal(
             &mut book,
             &unregistered_gh,
@@ -5644,8 +5667,9 @@ mod tests {
             Some(WibeWebMissContext {
                 params: &wibe_params,
                 mpk: &wibe_mpk,
-                notary_quorum_root: notary_root32,
-                well_known_path_hash: tshake32(&[b"/.well-known/dregg.json"]),
+                seat_pins: web_pins.clone(),
+                trust_anchors: vec![web_root.clone()],
+                well_known_path: "/.well-known/dregg-gate.json".into(),
             }),
             None,
         )

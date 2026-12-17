@@ -1,6 +1,6 @@
-// SPDX-License-Identifier: AGPL-3.0-or-later
 //! What a `pqtlsn` receipt says one HTTPS call returned: the receipt checked under the verifier's
-//! pinned notary seats ([`verify_receipt`]), the request as every seat checked it (the attested
+//! pinned notary seats ([`verify_receipt`]) and its certificate chain validated to the verifier's own
+//! roots ([`verify_chain`]), the request as every seat checked it (the attested
 //! templates), and the response read as one strict HTTP/1.1 `200 OK` whose body is a JSON
 //! document.
 //!
@@ -8,10 +8,10 @@
 //! ([`VerifiedReceipt::response`]). That disclosure is temporary: the witnessed-call proof
 //! (`PanZk.WitnessedCall.Statement`) replaces it with a proof about the hidden plaintext.
 
-use panzk_zktls::http::{check_http11_response_head, response_body_pieces};
-use panzk_zktls::json::{extract_json_path, JsonKind, JsonPathSegment};
-use panzk_zktls::pqtlsn_receipt::{statement_digest, verify_receipt, SeatSignature, VerifiedReceipt};
-use panzk_zktls::ZkTlsError;
+use crate::http::{check_http11_response_head, response_body_pieces};
+use crate::json::{extract_json_path, JsonKind, JsonPathSegment};
+use crate::pqtlsn_receipt::{statement_digest, verify_chain, verify_receipt, SeatSignature, VerifiedReceipt};
+use crate::ZkTlsError;
 
 fn refused<T>(why: impl Into<String>) -> Result<T, ZkTlsError> {
     Err(ZkTlsError::Provenance(why.into()))
@@ -27,13 +27,21 @@ pub struct NotarizedJsonCall {
 }
 
 impl NotarizedJsonCall {
-    /// Check `receipt` under `seat_pins` (SHA3-256 of each seat's ML-DSA-87 key, seat by seat) and
-    /// read its one request and its response. The request's attested template must open with
+    /// Check `receipt` under `seat_pins` (SHA3-256 of each seat's ML-DSA-87 key, seat by seat),
+    /// validate its certificate chain for its server name at the statement's time to one of
+    /// `trust_anchors` (DER roots the verifier chooses; the seats' roots are not in the statement),
+    /// and read its one request and its response. The request's attested template must open with
     /// `request_prefix` (for example `b"GET /v1/transfers/"`), every byte of it public; the
     /// response must be a complete HTTP/1.1 `200 OK` (canonical `Content-Length` or chunked) that
     /// ends with the server's `close_notify`.
-    pub fn read(receipt: &[u8], seat_pins: &[[u8; 32]], request_prefix: &[u8]) -> Result<Self, ZkTlsError> {
+    pub fn read(
+        receipt: &[u8],
+        seat_pins: &[[u8; 32]],
+        trust_anchors: &[Vec<u8>],
+        request_prefix: &[u8],
+    ) -> Result<Self, ZkTlsError> {
         let verified = verify_receipt(receipt, seat_pins)?;
+        verify_chain(&verified, trust_anchors)?;
         let [request] = verified.requests.as_slice() else {
             return refused("the receipt does not carry exactly one request");
         };
@@ -86,7 +94,7 @@ impl NotarizedJsonCall {
             .map_or_else(|| refused(format!("JSON member {key:?} does not fit in u64")), Ok)
     }
 
-    fn json_value(&self, key: &str) -> Result<panzk_zktls::json::JsonValue, ZkTlsError> {
+    fn json_value(&self, key: &str) -> Result<crate::json::JsonValue, ZkTlsError> {
         extract_json_path(&self.body, &vec![false; self.body.len()], &[JsonPathSegment::Key(key.as_bytes())])
     }
 
