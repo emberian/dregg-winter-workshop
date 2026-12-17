@@ -49,7 +49,7 @@ theorem checkedElim_relation {c2 : Circuit} {kept : Array Nat}
     (h : checkedElim = some (c2, kept)) {s x t : List Word} (hs : s.length = 83)
     (hx : x.length = 7) (ht : t.length = 83) :
     Relation checkedStep checkedPorts s x t ↔ ∃ w, c2.Sat (s ++ x ++ t ++ [1#64]) w :=
-  stepElim_relation rfl (fun w hc => by simp [checkedStep_one hc]) h
+  stepElim_relation (fun w hc => by simp [checkedStep_one hc]) h
     (by simpa [checkedPorts] using hs) (by simpa [checkedPorts] using hx)
     (by simpa [checkedPorts] using ht)
 
