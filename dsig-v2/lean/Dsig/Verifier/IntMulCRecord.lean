@@ -1,5 +1,6 @@
 import Dsig.Compiler.Trace
 import Dsig.Verifier.IntMulCSound
+import Dsig.Verifier.WiringCRecord
 
 /-! # The compiled multiplier receiver as a straight-line program
 
@@ -11,7 +12,20 @@ form of `Dsig.Verifier.WiringCRecord`.
 
 * `Hom φ ψ`: a map of handles and of tokens that commutes with every operation of
   `IntMulC.Ops` (the scratch list, `recv`, `draw` and `assertZero` included) and reads the same
-  words. Each definition of `IntMulC` is carried through it (`*_hom`).
+  words. Each definition of `IntMulC` is carried through it (`*_hom`), up to `receive_hom`
+  (proved one `let` at a time: `extract_lets`, then the hom lemma of each operation).
+* `instTree w`: the recording instance on `WiringCRecord.TreeOf w`, its token `RTok` the scratch
+  list of trees, the draws so far and the asserted trees. `recv` pushes the leaves
+  `recv tag d i`, `draw` the leaf `draw d`, `gpow` and `basis` the constants `cst 0 o 0` and
+  `cst 1 t j`, `frob` a Frobenius power.
+* `evalHom`: tree evaluation is a `Hom` to `IntMulCSound.model` at an environment the leaves
+  read (`AtEnv`: prover messages, challenges, constants); a token maps to its trees' values, its
+  draws and whether every asserted tree is zero (`evalTok`).
+* `recordReceive w`: `Trace.linearizeAll` of the asserted trees, then the outputs (the last
+  `outCount w` entries).
+* `recordReceive_ok`: **for every environment**, the model run of `receive` has every
+  `assertZero` hold iff every asserted register replays to zero; `recordReceive_out`: the
+  output registers replay to the model run's outputs. Hypothesis: `AtEnv`.
 -/
 
 namespace Dsig.Verifier.IntMulCRecord
@@ -560,5 +574,213 @@ theorem receive_hom (t : T₁) : ψ (receive (H := H₁) t) = receive (H := H₂
   exact pushAll_hom hφ _ _ _ _ (fun t q => by simp only [apply_ite φ, hφ.get, *])
 
 end hom
+
+/-! ## The recording instance -/
+
+open Dsig.Compiler.Trace
+open Dsig.Verifier.IntMulCSound (Env Model Tok St weight)
+open Dsig.Piop Dsig.Piop.Twist CommRingOps
+open Dsig.BinField (npow sqIter)
+
+/-- The recording instance's token: the scratch list (operation trees), the number of challenges
+    drawn, and the trees `assertZero` was given, in order. -/
+structure RTok where
+  s : Array Tree
+  d : Nat
+  asserts : Array Tree
+
+/-- `eqTab` of trees: `x` for a set bit, `1 - x` for a clear one, low bit first. -/
+def eqTabT : List Tree → Nat → Tree
+  | [], _ => oneT
+  | r :: rs, x => mkMul (if x % 2 = 1 then r else mkSub oneT r) (eqTabT rs (x / 2))
+
+/-- The recording instance over the statement's words `w`: handles are operation trees; `recv`
+    pushes the leaves `recv tag d i` (value `i` of message `tag` after `d` challenges), `draw` the
+    leaf `draw d`; `gpow o` and `basis t j` are the statement's and the field's constants
+    (`cst 0 o 0`, `cst 1 t j`); `frob` records a Frobenius power (no row, `TraceRows`); `isZero`,
+    which `receive` never calls, is `false`. -/
+instance instTree (w : UInt64 → UInt64) : Ops (WiringCRecord.TreeOf w) RTok where
+  mul := mkMul
+  add := mkAdd
+  sub := mkSub
+  zero := zeroT
+  one := oneT
+  isZero _ := false
+  frob h j := mkFrob h j.toNat
+  gpow o := .leaf (.cst 0 o 0)
+  basis t j := .leaf (.cst 1 t j)
+  eqIdx t b n i := eqTabT ((List.range n.toNat).map fun k => t.s.getD (b.toNat + k) zeroT) i.toNat
+  word := w
+  push t h := { t with s := t.s.push h }
+  get t i := t.s.getD i.toNat zeroT
+  len t := UInt64.ofNat t.s.size
+  recv t tag k := { t with s := t.s ++ ((List.range k.toNat).map fun i => Tree.leaf (.recv tag.toNat t.d i)).toArray }
+  draw t := { t with s := t.s.push (.leaf (.draw t.d)), d := t.d + 1 }
+  assertZero t h := { t with asserts := t.asserts.push h }
+
+variable {F : Type} [LawfulCommRing F]
+
+/-- The leaves read the model's environment: prover messages, challenges, and the constants
+    `gpow` and `basis` stand for. -/
+structure AtEnv (I : Interp F) (env : Env F) : Prop where
+  recv : ∀ tag d i, I.recv tag d i = (env.P (env.ch.take d) tag).getD i CommRingOps.zero
+  draw : ∀ d, I.draw d = env.ch.getD d CommRingOps.zero
+  gpow : ∀ o, I.cst 0 o 0 = npow env.g (weight env o)
+  basis : ∀ t j, I.cst 1 t j = sqIter (env.basis t.toNat) j.toNat
+
+/-- A token's state at the model: the trees' values, the draws, and whether every asserted tree
+    is zero. -/
+noncomputable def evalTok (I : Interp F) (t : RTok) : St F :=
+  ⟨t.s.toList.map (Tree.eval I), t.d,
+    @decide (∀ a ∈ t.asserts.toList, a.eval I = CommRingOps.zero) (Classical.propDecidable _)⟩
+
+theorem eqTabT_eval (I : Interp F) : ∀ (l : List Tree) (x : Nat),
+    (eqTabT l x).eval I = eqTab (l.map (Tree.eval I)) x
+  | [], _ => rfl
+  | r :: rs, x => by
+    simp only [eqTabT, List.map_cons, eqTab, mkMul_eval, eqTabT_eval I rs]
+    congr 1
+    split
+    · rfl
+    · rw [mkSub_eval]; rfl
+
+theorem getD_eval (I : Interp F) (s : Array Tree) (i : Nat) :
+    (s.getD i zeroT).eval I = (s.toList.map (Tree.eval I)).getD i CommRingOps.zero := by
+  rw [Array.getD_eq_getD_getElem?, List.getD_eq_getElem?_getD, List.getElem?_map, Array.getElem?_toList]
+  cases s[i]? <;> rfl
+
+/-- **Tree evaluation is a map of instances** from the recording instance to the model whose
+    environment the leaves read. -/
+theorem evalHom {I : Interp F} {env : Env F} (hI : AtEnv I env) :
+    Hom (H₁ := WiringCRecord.TreeOf env.w) (T₁ := RTok) (H₂ := Model env) (T₂ := Tok env)
+      (Tree.eval I) (evalTok I) where
+  mul a b := mkMul_eval _ a b
+  add a b := mkAdd_eval _ a b
+  sub a b := mkSub_eval _ a b
+  zero := rfl
+  one := rfl
+  frob h j := mkFrob_eval _ h j.toNat
+  gpow o := hI.gpow o
+  basis t j := hI.basis t j
+  eqIdx t b n i := by
+    show (eqTabT _ _).eval I = eqTab (IntMulCSound.vec _ _ _) _
+    rw [eqTabT_eval, List.map_map]
+    congr 1
+    simp only [IntMulCSound.vec, evalTok]
+    exact List.map_congr_left fun k _ => getD_eval I t.s _
+  word _ := rfl
+  push t h := by
+    show (⟨(t.s.push h).toList.map (Tree.eval I), t.d, _⟩ : St F) = ⟨t.s.toList.map (Tree.eval I) ++ [h.eval I], t.d, _⟩
+    congr 1
+    exact (congrArg (List.map _) Array.toList_push).trans (List.map_append ..)
+  get t i := getD_eval I t.s i.toNat
+  len t := by simp [evalTok, Ops.len]
+  recv t tag k := by
+    show (⟨(t.s ++ ((List.range k.toNat).map fun i => Tree.leaf (.recv tag.toNat t.d i)).toArray).toList.map
+        (Tree.eval I), t.d, _⟩ : St F) =
+      ⟨t.s.toList.map (Tree.eval I) ++ (List.range k.toNat).map fun i =>
+        (env.P (env.ch.take t.d) tag.toNat).getD i CommRingOps.zero, t.d, _⟩
+    congr 1
+    refine (congrArg (List.map (Tree.eval I)) (Array.toList_append ..)).trans ?_
+    rw [List.map_append, List.toList_toArray, List.map_map]
+    congr 1
+    exact List.map_congr_left fun i _ => hI.recv _ _ _
+  draw t := by
+    show (⟨(t.s.push (.leaf (.draw t.d))).toList.map (Tree.eval I), t.d + 1, _⟩ : St F) =
+      ⟨t.s.toList.map (Tree.eval I) ++ [env.ch.getD t.d CommRingOps.zero], t.d + 1, _⟩
+    rw [Array.toList_push, List.map_append]
+    simp only [List.map_cons, List.map_nil, Tree.eval, Leaf.eval, hI.draw]
+    rfl
+  assertZero t h := by
+    show (⟨t.s.toList.map (Tree.eval I), t.d,
+        @decide (∀ a ∈ (t.asserts.push h).toList, a.eval I = CommRingOps.zero) (Classical.propDecidable _)⟩ : St F) =
+      ⟨t.s.toList.map (Tree.eval I), t.d,
+        (@decide (∀ a ∈ t.asserts.toList, a.eval I = CommRingOps.zero) (Classical.propDecidable _)) &&
+          @decide (h.eval I = CommRingOps.zero) (Classical.propDecidable _)⟩
+    congr 1
+    have e : (t.asserts.push h).toList = t.asserts.toList ++ [show Tree from h] := Array.toList_push
+    rw [Bool.eq_iff_iff, Bool.and_eq_true, @decide_eq_true_iff _ (Classical.propDecidable _),
+      @decide_eq_true_iff _ (Classical.propDecidable _), @decide_eq_true_iff _ (Classical.propDecidable _), e]
+    simp only [List.mem_append, or_imp, forall_and]
+    exact and_congr_right fun _ => ⟨fun k => k h (List.mem_singleton_self _),
+      fun k x hx => (List.mem_singleton.1 hx) ▸ k⟩
+
+/-- The receiver's outputs: the last `14 + m + depth (5 lb)` entries (`receive`'s doc), none for a
+    statement that fails `planOk`. -/
+def outCount (w : UInt64 → UInt64) : Nat :=
+  if planOk (WiringCRecord.TreeOf w) then
+    (14 + mOf (WiringCRecord.TreeOf w) + depth (5 * lbTot (WiringCRecord.TreeOf w))).toNat
+  else 0
+
+/-- The recorded receiver for the words `w`: the asserted trees, then the outputs. -/
+def recordedRoots (w : UInt64 → UInt64) : List Tree × List Tree :=
+  let t := receive (H := WiringCRecord.TreeOf w) (⟨#[], 0, #[]⟩ : RTok)
+  (t.asserts.toList, t.s.toList.drop (t.s.size - outCount w))
+
+/-- **The program of the receiver**: `linearizeAll` of the asserted trees and the outputs; the
+    asserted trees' registers come first. -/
+def recordReceive (w : UInt64 → UInt64) : Array Step × List Nat :=
+  linearizeAll ((recordedRoots w).1 ++ (recordedRoots w).2)
+
+theorem recordReceive_def (w : UInt64 → UInt64) :
+    recordReceive w = linearizeAll ((recordedRoots w).1 ++ (recordedRoots w).2) := rfl
+
+theorem recordedRoots_fst (w : UInt64 → UInt64) :
+    (recordedRoots w).1 = (receive (H := WiringCRecord.TreeOf w) (⟨#[], 0, #[]⟩ : RTok)).asserts.toList := rfl
+
+/-- The model's run of the receiver from the empty state. -/
+noncomputable def modelRun (env : Env F) : St F := receive (H := Model env) (⟨[], 0, true⟩ : Tok env)
+
+theorem modelRun_eq {I : Interp F} {env : Env F} (hI : AtEnv I env) :
+    modelRun env = evalTok I (receive (H := WiringCRecord.TreeOf env.w) (⟨#[], 0, #[]⟩ : RTok)) := by
+  have e := receive_hom (evalHom hI) (⟨#[], 0, #[]⟩ : RTok)
+  have e0 : evalTok I (⟨#[], 0, #[]⟩ : RTok) = (⟨[], 0, true⟩ : St F) := by
+    simp [evalTok]
+  rw [e0] at e
+  exact e.symm
+
+/-- **The recorded receiver accepts exactly when the compiled receiver does.** For every
+    environment (prover messages, challenges, the statement's constants) and leaves `I` reading
+    it (`AtEnv`), the model's run of `IntMulC.receive` has every `assertZero` hold if and only if
+    every asserted register of `recordReceive env.w` replays to zero. Hypothesis: `AtEnv I env`,
+    which the caller's layout of the transcript values and constants discharges. -/
+theorem recordReceive_ok {I : Interp F} {env : Env F} (hI : AtEnv I env) :
+    (modelRun env).ok = true ↔
+      ∀ k < (recordedRoots env.w).1.length,
+        (replay I (recordReceive env.w).1).getD ((recordReceive env.w).2.getD k 0) CommRingOps.zero =
+          CommRingOps.zero := by
+  rw [modelRun_eq hI, recordReceive_def]
+  show @decide _ (Classical.propDecidable _) = true ↔ _
+  rw [← recordedRoots_fst]
+  constructor
+  · intro h k hk
+    rw [linearizeAll_eval I _ k (by rw [List.length_append]; omega), List.getElem_append_left hk]
+    exact @of_decide_eq_true _ (Classical.propDecidable _) h _ (List.getElem_mem hk)
+  · intro h
+    refine @decide_eq_true _ (Classical.propDecidable _) fun a ha => ?_
+    obtain ⟨k, hk, rfl⟩ := List.getElem_of_mem ha
+    have := h k hk
+    rwa [linearizeAll_eval I _ k (by rw [List.length_append]; omega), List.getElem_append_left hk] at this
+
+/-- **The recorded outputs are the compiled receiver's.** Output `k` (the segment's value, the
+    mask's, then the two points) replays to the model run's entry `k` of its last `outCount`. -/
+theorem recordReceive_out {I : Interp F} {env : Env F} (hI : AtEnv I env) (k : Nat)
+    (hk : k < (recordedRoots env.w).2.length) :
+    (replay I (recordReceive env.w).1).getD
+        ((recordReceive env.w).2.getD ((recordedRoots env.w).1.length + k) 0) CommRingOps.zero =
+      ((modelRun env).s.drop ((modelRun env).s.length - outCount env.w)).getD k CommRingOps.zero := by
+  rw [recordReceive_def, linearizeAll_eval I _ _ (by rw [List.length_append]; omega),
+    List.getElem_append_right (by omega)]
+  simp only [Nat.add_sub_cancel_left]
+  rw [modelRun_eq hI]
+  generalize hR : receive (H := WiringCRecord.TreeOf env.w) (⟨#[], 0, #[]⟩ : RTok) = R at hk ⊢
+  have e : (recordedRoots env.w).2 = R.s.toList.drop (R.s.size - outCount env.w) := by
+    rw [← hR]; rfl
+  simp only [e] at hk ⊢
+  simp only [evalTok, List.length_map, Array.length_toList, ← List.map_drop]
+  rw [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_eq_getElem hk]
+  rfl
+
+#assert_std_axioms receive_hom recordReceive_ok recordReceive_out
 
 end Dsig.Verifier.IntMulCRecord
