@@ -180,15 +180,17 @@ def compile : List (List Nat) → Nat → List FOp → Piece × List (List Nat) 
     let r := compile (regs ++ [opOut base op]) (base + opWords op) ops
     (opPiece regs base op ++ r.1, r.2.1, r.2.2)
 
-/-- What an instruction computes from the register values `vs` and the trace's words. -/
-def evalOp (w : Nat → BitVec 64) (vs : List (Fin p)) : FOp → Fin p
+/-- What an instruction computes from the register values `vs` and the trace's words, over the
+integers modulo any `q` (the binary circuit uses `q = p`; the prime-field sidecar circuits of
+`Dsig.Sidecar` use other moduli too). -/
+def evalOp {q : Nat} [NeZero q] (w : Nat → BitVec 64) (vs : List (Fin q)) : FOp → Fin q
   | .add i j => vs.getD i 0 + vs.getD j 0
   | .sub i j => vs.getD i 0 - vs.getD j 0
   | .mul i j => vs.getD i 0 * vs.getD j 0
-  | .const c => Fin.ofNat p c
+  | .const c => Fin.ofNat q c
   | .sel s k i j => if bitOf (w s) k then vs.getD i 0 else vs.getD j 0
 
-def evalProg (w : Nat → BitVec 64) : List (Fin p) → List FOp → List (Fin p)
+def evalProg {q : Nat} [NeZero q] (w : Nat → BitVec 64) : List (Fin q) → List FOp → List (Fin q)
   | vs, [] => vs
   | vs, op :: ops => evalProg w (vs ++ [evalOp w vs op]) ops
 
@@ -304,7 +306,7 @@ theorem compile_regs_length : ∀ (ops : List FOp) (regs : List (List Nat)) (bas
       List.length_cons, List.length_nil]
     omega
 
-theorem evalProg_length (w : Nat → BitVec 64) : ∀ (ops : List FOp) (vs : List (Fin p)),
+theorem evalProg_length {q : Nat} [NeZero q] (w : Nat → BitVec 64) : ∀ (ops : List FOp) (vs : List (Fin q)),
     (evalProg w vs ops).length = vs.length + ops.length
   | [], _ => by simp [evalProg]
   | op :: ops, vs => by
@@ -320,7 +322,11 @@ open Dsig.Curves.FpOps Dsig.Curves.Fp25519
 
 /-! ## Composing programs: appending and relocating blocks -/
 
-theorem evalProg_append (w : Nat → BitVec 64) : ∀ (a b : List FOp) (vs : List (Fin p)),
+section Generic
+
+variable {q : Nat} [NeZero q]
+
+theorem evalProg_append (w : Nat → BitVec 64) : ∀ (a b : List FOp) (vs : List (Fin q)),
     evalProg w vs (a ++ b) = evalProg w (evalProg w vs a) b
   | [], _, _ => rfl
   | op :: a, b, vs => evalProg_append w a b _
@@ -343,7 +349,7 @@ def FOp.reloc (f : Nat → Nat) : FOp → FOp
 /-- A block written over registers `0 .. ins.length - 1` (its inputs), placed after `n` registers. -/
 def relocate (ins : List Nat) (n : Nat) (ops : List FOp) : List FOp := ops.map (FOp.reloc (relocReg ins n))
 
-theorem relocReg_getD {ins : List Nat} {vs out : List (Fin p)} (hn : ∀ i ∈ ins, i < vs.length)
+theorem relocReg_getD {ins : List Nat} {vs out : List (Fin q)} (hn : ∀ i ∈ ins, i < vs.length)
     {r : Nat} (hr : r < ins.length + out.length) :
     (vs ++ out).getD (relocReg ins vs.length r) 0 = (ins.map (fun i => vs.getD i 0) ++ out).getD r 0 := by
   simp only [relocReg, List.getD_eq_getElem?_getD]
@@ -358,7 +364,7 @@ theorem relocReg_getD {ins : List Nat} {vs out : List (Fin p)} (hn : ∀ i ∈ i
     congr 2
     omega
 
-theorem evalOp_reloc {w : Nat → BitVec 64} {ins : List Nat} {vs out : List (Fin p)}
+theorem evalOp_reloc {w : Nat → BitVec 64} {ins : List Nat} {vs out : List (Fin q)}
     (hn : ∀ i ∈ ins, i < vs.length) {op : FOp} (hwf : op.WF (ins.length + out.length)) :
     evalOp w (vs ++ out) (op.reloc (relocReg ins vs.length)) =
       evalOp w (ins.map (fun i => vs.getD i 0) ++ out) op := by
@@ -371,8 +377,8 @@ theorem evalOp_reloc {w : Nat → BitVec 64} {ins : List Nat} {vs out : List (Fi
 
 /-- **Relocation.** A block placed after `n = vs.length` registers appends exactly the values
 the block computes on its inputs' values. -/
-theorem evalProg_relocate (w : Nat → BitVec 64) {ins : List Nat} {vs : List (Fin p)}
-    (hn : ∀ i ∈ ins, i < vs.length) : ∀ (ops : List FOp) (out : List (Fin p)),
+theorem evalProg_relocate (w : Nat → BitVec 64) {ins : List Nat} {vs : List (Fin q)}
+    (hn : ∀ i ∈ ins, i < vs.length) : ∀ (ops : List FOp) (out : List (Fin q)),
     ProgWF (ins.length + out.length) ops →
     evalProg w (vs ++ out) (ops.map (FOp.reloc (relocReg ins vs.length))) =
       vs ++ (evalProg w (ins.map (fun i => vs.getD i 0) ++ out) ops).drop ins.length
@@ -406,5 +412,7 @@ theorem relocate_wf {ins : List Nat} {n : Nat} (hn : ∀ i ∈ ins, i < n) :
     | mul i j => exact ⟨key i h1.1, key j h1.2⟩
     | const c => exact h1
     | sel s k i j => exact ⟨h1.1, key i h1.2.1, key j h1.2.2⟩
+
+end Generic
 
 end Dsig.Curves.FieldProg
