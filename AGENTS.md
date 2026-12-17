@@ -75,3 +75,23 @@ Every Lean file belongs to a Lake project. A generator or check run by a
 script is a `lean_exe` (or a `lean_lib` root) in the project it imports, so the
 build covers it; never `lean --run` a file outside a target or hand-build
 oleans with `LEAN_PATH`.
+
+# Generated artifacts are emitted, not committed
+
+Books, circuits, descriptors, vectors and wasm packages that a program in this repository
+writes are not in Git. `scripts/artifacts.tsv` lists each one with the program that writes it;
+`scripts/emit-all` builds those programs (`lake build <exe>`, cargo) and writes every artifact to
+the path its consumers read. A fresh clone runs `scripts/emit-all` once before any cargo build
+(on hbox or persvati: `EMIT_WRAP='env SWARM_MEM_MAX={cap}G swarm-build' scripts/emit-all`);
+`scripts/emit-all <job|family>` refreshes some, and `scripts/emit-all --check` reports which
+files on disk differ from what the sources emit. `scripts/hbox_verdict.sh` runs it as its `emit`
+step before the cargo steps.
+
+* When you change an emitter, commit the emitter and any pin of the artifact's hash; the
+  artifact is ignored and `git commit -- <artifact>` refuses it. Run `scripts/emit-all <job>`
+  so your builds and the integrator's synced tree read the new bytes.
+* A new artifact gets a line in `scripts/artifacts.tsv` and an exact entry in the emit-all
+  blocks of `.gitignore` (`xbus lock <you> file:<path>` for both).
+* Captured data no program here can regenerate (chain captures, browser-made proofs, recorded
+  sessions, standards vectors, measurements, external tool exports) stays tracked, as do the
+  SPIR-V shaders (two glslang releases) and generated source files.
