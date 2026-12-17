@@ -97,7 +97,69 @@ theorem field_layout (bl : Nat → R) (k : Nat) (S : List R) (hS : S.length = 9 
   intro l _
   ac_rfl
 
+/-! ## The contraction by coordinate, for every layout -/
+
+/-- The limb coordinates' contraction. -/
+def limbCoords (bl : Nat → R) (S : List R) : R := sumTo (fun l => mul (bl l) (tab (S.take 2) l)) 3
+
+/-- **The masks' closed form as the AIR contracts evaluate it**: for masks at word
+`512 (2^k - 1)` among `9 + k` word coordinates and at most 128 fields, the bit contraction times
+the limb coordinates' contraction times the high coordinates' all-ones weight, times the endpoint
+masks' and the round masks' combination of the seven field coordinates' equality table `E`. -/
+theorem maskClosed_layout (bx bl : Nat → R) (k n : Nat) (hn : 1 ≤ n) (h128 : 5 + 3 * n ≤ 128) (u : List R)
+    (hu : u.length = n) (g e : R) (V S : List R) (hS : S.length = 9 + k) :
+    maskClosed (fun j => mul (bx (j % 64)) (bl (j / 64))) (512 * (2 ^ k - 1)) n u g e V S =
+      mul (mul (bitPart bx V) (mul (limbCoords bl S) (tab (S.drop 9) (2 ^ k - 1))))
+        (add (add (mul (add (mul (u.headD zero) (u.headD zero)) (u.headD zero)) (tab ((S.drop 2).take 7) 0))
+            (mul g (add (mul (add (mul (u.headD zero) (u.headD zero)) (u.headD zero)) (tab ((S.drop 2).take 7) 1))
+              (mul g (mul (add (mul (u.headD zero) (u.headD zero)) (u.headD zero)) (tab ((S.drop 2).take 7) 2))))))
+          (mul e (blind (maskPacket (tab ((S.drop 2).take 7))) 0 zero u))) := by
+  rw [weight_closed n hn u hu g e (tab ((S.drop 2).take 7)) _ rfl
+    (fun i h1 _ => by unfold maskPacket; rw [if_neg (by omega)]), ← sumTo_mul_left]
+  unfold maskClosed
+  apply sumTo_congr
+  intro f hf
+  rw [field_contract _ bx bl (fun _ _ => rfl), field_layout bl k S hS f (by omega)]
+  unfold limbCoords
+  ac_rfl
+
+/-! ## The bit contraction as a product -/
+
+theorem ringPow_add' (x : R) (a : Nat) : ∀ b, ringPow x (a + b) = mul (ringPow x a) (ringPow x b)
+  | 0 => by rw [Nat.add_zero]; exact (LawfulCommRing.mul_one _).symm
+  | b + 1 => by
+    show mul x (ringPow x (a + b)) = mul (ringPow x a) (mul x (ringPow x b))
+    rw [ringPow_add' x a b]; ac_rfl
+
+/-- The product of the bit factors `1 + v_i (x_i + 1)` from factor `i` on. -/
+def bitProd (xs : Nat → R) (i : Nat) : List R → R
+  | [] => one
+  | w :: ws => mul (add one (mul w (add (xs i) one))) (bitProd xs (i + 1) ws)
+
+/-- **The bit contraction is a product of bit factors**: `Σ_b x^(2^i b) tab V b` over the range is
+`Π_j (1 + V_j (x^(2^(i + j)) + 1))`. -/
+theorem sum_pow_tab (x : R) : ∀ (V : List R) (i : Nat),
+    sumTo (fun b => mul (ringPow x (2 ^ i * b)) (tab V b)) (2 ^ V.length) = bitProd (fun j => ringPow x (2 ^ j)) i V
+  | [], i => by
+    show add zero (mul (ringPow x (2 ^ i * 0)) one) = one
+    rw [Nat.mul_zero, zero_add, LawfulCommRing.mul_one]; rfl
+  | w :: ws, i => by
+    rw [List.length_cons, Nat.pow_succ, Nat.mul_comm, sumTo_mul_split _ 2]
+    rw [sumTo_congr (g := fun hi => mul (add one (mul w (add (ringPow x (2 ^ i)) one)))
+      (mul (ringPow x (2 ^ (i + 1) * hi)) (tab ws hi))) _ fun hi _ => by
+        show add (add zero (mul (ringPow x (2 ^ i * (0 + 2 * hi))) (tab (w :: ws) (0 + 2 * hi))))
+          (mul (ringPow x (2 ^ i * (1 + 2 * hi))) (tab (w :: ws) (1 + 2 * hi))) = _
+        rw [show 0 + 2 * hi = 2 * hi by omega, show 1 + 2 * hi = 2 * hi + 1 by omega, tab_even, tab_odd,
+          show 2 ^ i * (2 * hi) = 2 ^ (i + 1) * hi by rw [Nat.pow_succ]; ac_rfl,
+          show 2 ^ i * (2 * hi + 1) = 2 ^ i + 2 ^ (i + 1) * hi by
+            rw [Nat.pow_succ, Nat.mul_add, Nat.mul_one, Nat.add_comm, Nat.mul_assoc],
+          ringPow_add']
+        simp only [zero_add, left_distrib, right_distrib, LawfulCommRing.mul_one, LawfulCommRing.one_mul]
+        ac_rfl,
+      sumTo_mul_left, sum_pow_tab x ws (i + 1)]
+    rfl
+
 end Dreggference.Evm.P3MaskClosed
 
 open Dreggference.Evm.P3MaskClosed in
-#assert_std_axioms field_contract maskClosed_contract field_layout
+#assert_std_axioms field_contract maskClosed_contract field_layout maskClosed_layout sum_pow_tab
