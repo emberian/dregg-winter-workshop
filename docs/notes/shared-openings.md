@@ -56,7 +56,7 @@ The one-column control never selects the new path. The Standard128 full time wen
 
 ## A verifier reduction for shared coordinates
 
-The [terminal experiment](../../dreggference/scripts/shared_openings.rs.in) checks an additional identity against the exact [generic weighted sum](../../dsig-v2/crates/dsig-whir/src/sumcheck.rs). For a complete family of 2ᵈ selectors j, suppose the low point z is shared and the coefficient of j is γ^(a+bj). The family may be interleaved with others at stride b. Set ξᵢ = (γᵇ)^(2ⁱ). Its weight tensor is rank one, with global factor γᵃ and the following coordinate pairs.
+The terminal experiment checks an additional identity against the exact [generic weighted sum](../../dsig-v2/crates/dsig-whir/src/sumcheck.rs). For a complete family of 2ᵈ selectors j, suppose the low point z is shared and the coefficient of j is γ^(a+bj). The family may be interleaved with others at stride b. Set ξᵢ = (γᵇ)^(2ⁱ). Its weight tensor is rank one, with global factor γᵃ and the following coordinate pairs.
 
 | Coordinate | Weights (u,v) on the Boolean endpoints |
 |---|---|
@@ -72,8 +72,4 @@ The experiment matches 128 cases including γ=0,1,−1, random γ, zero or one p
 
 [Mkhida and Iguider](https://eprint.iacr.org/2026/1469) study representation changes for multilinear sumcheck. [Arnon et al.](https://eprint.iacr.org/2026/448), §1.3, explicitly distinguish their univariate batch evaluation method from multilinear evaluation. [Couplet](https://eprint.iacr.org/2026/2106) explores polynomial-specific preprocessing for repeated queries using algebraic groups. Its timings and assumptions do not transfer to the Keccak path. [Canopy](https://eprint.iacr.org/2026/2790) moves vector openings into additional proximity claims, a potentially complementary reduction if the remaining Merkle costs dominate. The arithmetic here needs none of those protocol substitutions.
 
-Run from the workshop root with an existing compatible dsig-field release rlib. The [driver](../../dreggference/scripts/shared_openings.py) instruments only a temporary copy of the WHIR source. The default finds the newest local release artifact. Pass `--rlib PATH` for a specific one. The test compares the exact verifier, serialized proofs and rejected statements for both dispatch choices.
-
-```sh
-DSIG_THREADS=2 python3 -B dreggference/scripts/shared_openings.py
-```
+The driver instrumented a temporary copy of the WHIR source and compared the exact verifier, serialized proofs and rejected statements for both dispatch choices.

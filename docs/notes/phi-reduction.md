@@ -47,18 +47,9 @@ Divide by d²+1. This follows from the dual power basis for X^64+X^4+X^3+X+1 and
 
 The [host control](../../dreggference/scripts/phi_host.rs) matched all 512 original weights, the bank and final scalar, the linearized coefficients, each line and the sparse terminal on transfer, withdrawal and Standard128. A changed starting scalar with the same fold messages failed. The six quotient interpolations took about 6.2–6.6 ms on these runs with the warm test library. The additional 145 scalars comprise 18 column messages, one H claim and 126 line elements.
 
-The [Osaka probe](../../dreggference/scripts/phi_osaka.py) priced the binary maps in isolation. All six m and 315 are multiples of five. They preserve Y and only require a fixed 64-bit map per limb. It measured 911,178 gas above intrinsic for 220 sets of five limb maps, including the 56 final forward squares' limb transforms. Forward squaring also needs a small Y permutation and XOR, omitted from the meter. It uses real fixture words as representative inputs and validates each limb independently.
+The Osaka probe priced the binary maps in isolation. All six m and 315 are multiples of five. They preserve Y and only require a fixed 64-bit map per limb. It measured 911,178 gas above intrinsic for 220 sets of five limb maps, including the 56 final forward squares' limb transforms. Forward squaring also needs a small Y permutation and XOR, omitted from the meter. It uses real fixture words as representative inputs and validates each limb independently.
 
 A screen charges at most 511 full products for dense Y evaluation, 19 for sumcheck and its last product, 276 for the lines, 5 × 29 for final terms plus the initial alpha powers. At 6,009 gas per multiplication plus the measured map work this is roughly 6.7M gas before decoding, staging, transcript and call overhead. It targets the 20.46M basis and projection pair. Keeping the 13.94M start and 8.91M opening would still leave roughly 29.6M per proof after the public maps. This is not a $30 solution. Only the limb-map component was measured on Osaka.
 
 A second 64-term phi candidate is included for contrast. It agrees with its own dense expansion but changes the original scalar. It would require a new prover, hiding argument and transcript. The six-line construction above uses the original 320-term function.
 
-## Reproduce
-
-From the repository root with the existing browser exports and a matching warm library:
-
-```sh
-export DSIG_THREADS=2
-python3 -B dreggference/scripts/phi_reduce.py --rlib target/debug/deps/libdsig_binfield-06e621f831cb3f37.rlib /tmp/dww-row-{transfer,withdraw,standard}
-python3 -B dreggference/scripts/phi_osaka.py /tmp/dww-row-{transfer,withdraw,standard}
-```

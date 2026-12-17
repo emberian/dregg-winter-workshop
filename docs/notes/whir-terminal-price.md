@@ -32,12 +32,6 @@ The same emitter also checks four canonical limbs at once, uses a zero sentinel 
 
 ## Reproduce
 
-From the workshop root, with warm Lean imports and Foundry available locally, run
-
-```sh
-DSIG_THREADS=2 python3 -B dreggference/scripts/whir_terminal.py
-```
-
-The [driver](../../dreggference/scripts/whir_terminal.py) emits into a temporary directory and deploys the existing artifact and fresh candidate separately on loopback Osaka. It checks both verifier return values and opening digests on the same public fixtures, and checks 146 altered inputs against the candidate. It compares 378 prepared products, 63 boundary loads and 64 combinations of shift blocks against independent reference calculations. If the repository artifacts are regenerated from the new source, the same script compares the candidate with itself. The previous measurements above used the original artifacts from the cost catalog.
+`lake exe emit-evm-probes OUT` in `dreggference/lean` emits the standalone kernels as `WhirProbe` and `WhirShiftProbe`; the verifiers come from `emit-dreggfi-evm`. The Osaka driver deployed the existing artifact and the fresh candidate separately on loopback Osaka. It checked both verifier return values and opening digests on the same public fixtures, and checked 146 altered inputs against the candidate. It compared 378 prepared products, 63 boundary loads and 64 combinations of shift blocks against independent reference calculations. The previous measurements above used the original artifacts from the cost catalog.
 
 The literature search used the [WHIR paper](https://eprint.iacr.org/2024/1586) and [hash-based PCS survey](https://eprint.iacr.org/2026/1367), both already in paperbin. The optimizations here are specific to this deployment's prime, tower and round schedule. [Batching openings across multiple claims](shared-openings.md) is a separate lever.

@@ -4,11 +4,9 @@ Reusing each challenge transform for a full round saves **98,348 gas**
 inside the tower fold compared with the original five diagonals and ten
 pairs. SWAR still wins for a single evaluation on the original wire.
 
-Run `python3 -B dreggference/scripts/toom_cost.py` from the repository root
-with Forge and solc 0.8.30 installed. The [generator](../../dreggference/scripts/toom_cost.py)
-uses the [same harness](evm-convolution.md) for all rows, with Cancun,
-via IR and 10,000 optimizer runs. The Rust fixture and dense and sparse
-checks against the Lean runtime passed in each temporary project.
+The generator used the [same harness](evm-convolution.md) for all rows,
+with Cancun, via IR and 10,000 optimizer runs. The Rust fixture and dense
+and sparse checks against the Lean runtime passed in each temporary project.
 
 | Schedule | 255 butterflies including round setup | With wire conversions |
 |---|---:|---:|

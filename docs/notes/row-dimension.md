@@ -84,9 +84,5 @@ conditional Lean bound and three verified native spends, with the
 [wire and rank checks](../WORKSHOP_STATE.md).
 All three retain the assumed proximity theorem, 18 grinding bits with nine
 credited, 64-round envelope and independent uniform sampling. The new map passed the 365-rank test on the three spends and a
-fixed-coin joint batch test on a small word-and-wiring instance. The script checks the permutation, counts and inequalities.
-It takes the executable rank conditions as hypotheses.
-
-```sh
-python3 -B dreggference/scripts/row_dimension.py
-```
+fixed-coin joint batch test on a small word-and-wiring instance. The script checked the permutation, counts and inequalities.
+It took the executable rank conditions as hypotheses.

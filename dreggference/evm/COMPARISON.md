@@ -49,7 +49,7 @@ The direct payment route bypasses general SemVM recursion. The [fixed-point veri
 
 ### Earlier December 15 model for a single call
 
-Run [row_spend_budget.py](../scripts/row_spend_budget.py) after generating the standard JSP2 statement and [joined row fixtures](../../docs/notes/joined-row.md). This models a full-leaf encoding with derived positions, the actual hint and the same eleven public fields. No contract accepts this proposed encoding yet.
+A spend-budget model over the standard JSP2 statement and [joined row fixtures](../../docs/notes/joined-row.md) priced a full-leaf encoding with derived positions, the actual hint and the same eleven public fields. No contract accepts this proposed encoding yet.
 
 | Seed 25 | Amount |
 | --- | ---: |
@@ -126,8 +126,8 @@ the receipt cells empty until a real terminal verifier checks the spend.
 
 ### Target for the terminal verifier
 
-Run `python3 dreggference/scripts/opening_budget.py` to split the seeded
-proof into components and vary the fold width, rate and cost of paths.
+An opening budget split the seeded proof into components and varied the
+fold width, rate and cost of paths.
 The [recursive proof budget](../../docs/foundations/recursive-proof-budget.md)
 compares these estimates with Mina's approach and distinguishes a lattice
 fold from a complete settlement proof.

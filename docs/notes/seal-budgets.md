@@ -56,7 +56,7 @@ the error after accounting for oracle queries.
 
 ## Match one cost at a time
 
-The [seeded fixture parser](../../dreggference/scripts/opening_budget.py#L12-L66)
+The seeded fixture parser
 counts 21,672 B of circuit messages, 5,960 B of other opening data
 (including one root), 10,280 B of coefficients, 27,376 B of samples
 and 28,368 B of siblings. Repricing only the 591 siblings and root
@@ -66,7 +66,7 @@ at the same indices. Changing the hash would also change the transcript.
 For expected sizes keep the circuit, 40-byte field encoding, five
 omitted words per leaf, interpolation witness and height-17 tree fixed.
 Let q be the verifier sample count and b the digest width in bytes.
-Use [estimate(9, 6, q, b)](../../dreggference/scripts/opening_budget.py#L69-L101)
+Use estimate(9, 6, q, b)
 with independent uniform draws. Total bytes are
 `27,584 + b + sum(estimate(9, 6, q, b))`. The estimator includes
 coefficients and counts shared siblings only once. Only the first row
@@ -91,7 +91,7 @@ keeps 48-byte digests and uses ideal Johnson agreement.
 
 ## Changing the budget reverses the layout decision
 
-[The shape comparison](../../dreggference/scripts/opening_budget.py) reuses
+The shape comparison reuses
 the same occupancy model for the [degree-455 row proof](row-dimension.md).
 The latter saves 256 B per distinct sampled leaf, but opens a taller tree and
 sends a longer final projection. At the same 19 draws, 32 B digests and

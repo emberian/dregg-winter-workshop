@@ -2,7 +2,7 @@
 
 The best first target for an independent relay is the **public polynomial part** of a verifier. It can already be evaluated at arbitrary field points using only a registered circuit and public proof bytes. It need not carry the original witness into the next session. A fresh relay can combine the resulting pending claims and leave one evaluation to a final verifier.
 
-I tested that particular operation on the existing browser JoinSplit verifier. The new [host control](../../dreggference/scripts/row_public_fold.py) reduces all 23 public map answers to a *single scalar relation closed under the next merge*. A fresh process took two serialized pending claims, with no browser fixture arguments, and produced a third. The root equation agreed on both a chain and a balanced tree. This is an algebra experiment. The accepted payment path, proof profiles and custody rules remain unchanged.
+I tested that particular operation on the existing browser JoinSplit verifier. The new host control reduces all 23 public map answers to a *single scalar relation closed under the next merge*. A fresh process took two serialized pending claims, with no browser fixture arguments, and produced a third. The root equation agreed on both a chain and a balanced tree. This is an algebra experiment. The accepted payment path, proof profiles and custody rules remain unchanged.
 
 ## One extra coordinate makes the relation reusable
 
@@ -88,15 +88,5 @@ For disclosure, a relay that already knows every ordinary public packet can reco
 - [WARP, 2025/753](https://eprint.iacr.org/2025/753), §1 and Theorem 1, has a linear-time prover and a split accumulator. Both the prover and decider use the long witness component. [Canopy, 2026/2790](https://eprint.iacr.org/2026/2790), §§6 and 8, replaces some paths with claims about a codeword of subtree roots. Its final decider is linear. Table 2 at N = 2^24 with eight fresh inputs reports 18,840 expected verifier hashes versus 21,140 for a rate-1/4 Merkle baseline, excluding the final decision. That ratio and the 5,322 inner permutations in a different payment circuit measure different workloads. Public witness data can sometimes be reconstructed from an archive of child proofs. If that data disappears, a small accumulator instance is insufficient for the next prover.
 - [Zheng, Gao and Liu, 2026/289](https://eprint.iacr.org/2026/289), Theorems 1 and 3, separate the compliance predicate from accumulation verification in a zero-knowledge PCD construction. Their constant-depth compiler inherits quantum security only conditionally. Their example requires a hiding, binding homomorphic commitment. [Collaborative IVC, 2026/410](https://eprint.iacr.org/2026/410), §2, keeps shares of the folded witness. [Authenticated outsourced IVMPC, 2026/2721](https://eprint.iacr.org/2026/2721), §5, moves public work to an external prover while committees retain secret shares. These are options for a service with a continuing committee. They solve a different availability problem from letting an unrelated relay resume with public records alone.
 - Two December ideas worth separate experiments are [Hotwire, 2026/3226](https://eprint.iacr.org/2026/3226), §§4–5, for one-hot links among unordered tables in binary fields, and [FUSE, 2026/3324](https://eprint.iacr.org/2026/3324), Lemma 7.1, for checking ties between raw and encoded operands during existing proximity queries. Hotwire's pointers could represent the wiring needed to prove the pending-transition log. FUSE requires commitments before the challenge and the right sampling independence. Neither paper establishes soundness of a replacement for our row opening.
-
-### Reproduction
-
-Run from the worktree root. This uses the [existing Rust line evaluator](../../dreggference/scripts/row_pair.rs) compiled in a temporary directory against a warm library. Paths can be replaced with other exports from [joined-row](joined-row.md) and the matching library. No shared build, live network, proof acceptance or wallet signing occurs.
-
-```sh
-DSIG_THREADS=2 python3 -B dreggference/scripts/row_public_fold.py \
-  --rlib target/debug/deps/libdsig_binfield-06e621f831cb3f37.rlib \
-  /tmp/dww-row-transfer /tmp/dww-row-withdraw /tmp/dww-row-standard
-```
 
 The December 15 literature pass used the local mirror, paperbin and Kagi through research.py. Saved new primary PDFs and searchable text in paperbin include collaborative IVC (410), IVC without extraction (2219), Hotwire (3226), PCD from multi-folding (2023/1282) and FUSE (3324). The iO-based [IVC without extraction](https://eprint.iacr.org/2026/2219) result and the [Bulletproofs multi-folding instantiation](https://eprint.iacr.org/2023/1282) would change the assumptions of the payment experiment.

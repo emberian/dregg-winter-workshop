@@ -17,7 +17,7 @@ Dregg wants to retain post-quantum assumptions. The transferable question is **w
 
 ## Where the Quarter proof goes
 
-Run `python3 dreggference/scripts/opening_budget.py` from the repository root. The [accounting script](../../dreggference/scripts/opening_budget.py) reads the seeded two-input [Quarter fixture](../../dreggference/evm/README.md), checks the opening vector lengths, reconstructs the sibling count from expanded query indices, and compares the sibling bytes. Rust and Wasm handle cryptographic verification. The EVM lacks a complete verifier for this spend.
+The accounting script read the seeded two-input [Quarter fixture](../../dreggference/evm/README.md), checks the opening vector lengths, reconstructs the sibling count from expanded query indices, and compares the sibling bytes. Rust and Wasm handle cryptographic verification. The EVM lacks a complete verifier for this spend.
 
 | Component | Bytes | What consumes them |
 | --- | ---: | --- |
