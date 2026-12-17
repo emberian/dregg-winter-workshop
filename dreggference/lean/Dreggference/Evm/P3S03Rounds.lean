@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.P3RoundClosed
+import Dreggference.Evm.P3OrdinarySound
 
 /-!
 # The S03 round gates in closed form
@@ -199,9 +200,31 @@ theorem roundMatrix_closed (two : ∀ x : R, add x x = zero) (pub : List (BitVec
     (by simp [hw]) (fun n h => by simpa [hu] using s03Gates_lt n h)
     (fun n h l hl x hx => by simpa [hw] using s03_fit pub n h l hl x hx) g
 
+/-- **The S03 closing values with the round gates in closed form.** For the
+S03 program of a statement, in every integral domain of characteristic two,
+the constant the verifier's last check uses is the round gates' closed form
+plus the ordinary tape's constant register, and the extension of the
+weights at the logical point (share coordinate `v[22]` lowest) is the round
+gates' closed form, plus the tape's matrix register, plus the masks' part.
+`lay` is evaluated by `P3S03Graph.fits` on every build. -/
+theorem close_closed (two : ∀ x : R, add x x = zero) (lay : P3S03Program.Layout) (basis : Nat → R)
+    (u v : List R) (g e : R) (pub : List (BitVec 64)) (hu : u.length = 22) (hv : v.length = 23) :
+    (P3S03Program.system basis pub).program.constant u g e =
+        add (krConstClosed s03Cells (u.take 6) ((u.drop 6).take 5) (u.drop 11) g)
+          (den s03.inputCount (program s03).ops (inputs u v g pub) (program s03).constant) ∧
+      mle (NativePaymentSound.dup ((P3S03Program.system basis pub).program.weight u g e)).tab
+          (v.getD 22 zero :: v.take 22) =
+        add (add (krMatrixClosed s03Cells (u.take 6) ((v.take 22).take 6) ((u.drop 6).take 5) (u.drop 11)
+              (((v.take 22).drop 6).take 5) ((v.take 22).drop 11) g)
+          (den s03.inputCount (program s03).ops (inputs u v g pub) (program s03).matrix))
+          (maskMatrix basis u g e (v.take 22)) := by
+  rw [← roundConst_closed two pub u g hu, ← roundMatrix_closed two pub u (v.take 22) g hu (by simp [hv])]
+  exact close_values two lay basis u v g e pub hu hv
+
 end Ring
 
 end Dreggference.Evm.P3OrdinaryTape
 
 open Dreggference.Evm.P3OrdinaryTape in
 #assert_std_axioms s03Row_keccak s03Gates_sorted s03Cells_placed roundConst_closed roundMatrix_closed
+  close_closed
