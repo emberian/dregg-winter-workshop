@@ -1,9 +1,9 @@
-# Each lane's narrow tests, which lanes run themselves on the Mac (heavy ones, over 16 GB, go to
-# the integrator as "heavy: test ..."). One per line, tab-separated: lane, crate (or path:<dir> for a standalone
+# Each lane's narrow tests; scripts/integrator.sh runs them in its rolling batches on hbox and
+# persvati. One per line, tab-separated: lane, crate (or path:<dir> for a standalone
 # workspace), target (lib | test:<name> | bin:<name> | example:<name> | all), features, filters
 # (space-separated; the narrowest that proves the work), class (light | heavy: tens of GB or minutes),
 # env (VAR=value ...), test args (--nocapture, --ignored, --exact ...); "-" for none.
-# Nothing runs these automatically. Edit your own lines under xbus lock
+# A batch runs a gate when its crate or a dependency changed. Edit your own lines under xbus lock
 # file:scripts/integrator-gates.tsv.
 authmesh	dregg-authmesh	lib	-	tests::	light	-	-
 authmesh	panzk-zkvm	lib	-	agent_continuation::	light	-	-
@@ -19,7 +19,6 @@ authmesh	panzk-zkvm	lib	-	refused_on_another	light	-	-
 authmesh	panzk-zkvm	lib	-	settle_needs	light	-	-
 authmesh	panzk-zkvm	lib	-	slot_grant	light	-	-
 authmesh	panzk-zkvm	lib	-	tooth_h7	light	-	-
-curves	dsig-curves	test:fieldmul	-	fieldmul	light	-	--nocapture
 hiding	dreggference-p3	lib	-	forms_are_the_lean_gates	light	-	-
 int-market	dreggference-node	bin:market-node	-	directory::tests capacity::tests quotes::tests mandate::anchor rpc_bids rpc_start prompt_tests renewal_test	light	-	-
 int-market	dreggference-node	lib	-	market_network funding_peer paid_service::session	light	-	-
@@ -81,7 +80,7 @@ semvm-api	panzk-zkvm	test:sem_vm_payment	-	two_payments_independent_or_shared	li
 semvm-api	panzk-zkvm	test:sem_vm_v2	-	scenario7_oblivious_cond_sclk	light	-	--nocapture
 semvm-api	panzk-zkvm	test:zz_semvm_api_control	-	semvm_api_control	light	-	--nocapture
 semvm-cert	panzk-zkvm	test:zkhol_library_theorem	-	-	heavy	-	--include-ignored --nocapture --test-threads=1
-semvm-trace	panzk-zkvm	lib	-	transparent_child::tests::	light	-	--nocapture
+semvm-trace	panzk-zkvm	test:transparent_child	-	-	light	-	--nocapture
 sp-cleanup	dsig-sheetpan	lib	-	transition::	light	-	-
 sp-cleanup	dsig-sheetpan	test:cycle	-	-	light	-	--nocapture
 sp-hiding	dsig-slab	lib	-	keccak::hidden_tests	light	-	-
@@ -90,9 +89,7 @@ sp-join	dsig-sheetpan	test:cycle	-	mixer_cycle_registration_digests mixer_cycle_
 sp-join	panzk-zkvm	test:cycle_payment	-	-	light	-	-
 sp-lanes	dsig-sheetpan	lib	-	work::tests	light	-	-
 sp-lanes	panzk-zkvm	lib	-	word_ivc::cycle	light	-	-
-sp-leanverifier	dsig-sheetpan	lib	-	lean_pin_rows_equal_the_hand_rows	light	-	--nocapture
 sp-leanverifier	dsig-sheetpan	lib	-	lean_target_rows_equal_the_hand_rows lean_pin_rows_equal_the_hand_rows target pin_gate	light	-	--nocapture
-sp-leanverifier	dsig-sheetpan	lib	-	pin_gate	light	-	--nocapture
 sp-leanverifier	dsig-sheetpan	test:cycle	-	mixer_cycle_registration_digests	light	-	--nocapture
 sp-leanverifier	dsig-sheetpan	test:lean_pieces	-	-	light	-	-
 sp-ssp1	dsig-sheetpan	test:counter_receipt	-	-	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
@@ -114,20 +111,17 @@ keygate-authmesh	keygate	bin:keygate-worker	-	grant_ tooth_pod_claim_token every
 int-stack	dreggference-node	test:fi_journey	-	funded_signed_replay_purchase_settles_on_the_local_stack stack_stops_the_other_roles_when_one_fails	light	-	--nocapture --test-threads=1
 int-sponsor	dreggference-lease	test:sponsor_desk	-	only_a_fresh the_desk a_lease	light	-	-
 int-sponsor	dreggference-lease	bin:supervisor	-	sponsor cold_earned publish_requires only_an_executed websocket_admission caps_and_wallet	light	-	-
-semvm-trace	panzk-zkvm	lib	-	transparent_child::tests::	heavy	-	--nocapture --include-ignored
 authmesh	dsig-calltree	test:tamper_matrix	-	t05_	light	-	-
 authmesh	dsig-calltree	test:tamper_matrix	-	t06_	light	-	-
 authmesh	dsig-calltree	test:tamper_matrix	-	t07_any	light	-	-
 authmesh	dsig-calltree	test:tamper_matrix	-	t14_	light	-	-
 authmesh	dsig-calltree	test:tamper_matrix	-	t15_	light	-	-
 mesh-reach	dreggference-node	test:fi_journey_relay	-	funded_purchase_settles_with_every_endpoint_behind_a_relay	light	-	--nocapture
-semvm-links	panzk-zkvm	lib	-	transparent_child::tests::emitted_run_regions_follow_the_trace	heavy	-	--exact --include-ignored --nocapture
-curves	dsig-curves	test:ed25519	-	ed25519_verify	light	-	--nocapture
+semvm-links	panzk-zkvm	test:transparent_child	-	emitted_run_regions_follow_the_trace	light	-	--exact --nocapture
 mesh-offers	dreggference-lease	bin:fi-roles	-	offer	light	-	-
 mesh-offers	dreggference-lease	bin:gateway	-	worker_routes_and_unavailable_fallback	light	-	-
 mesh-spine	dreggference-node	bin:dreggfi-devnetd	-	layerless_spine_joinsplit_outputs_keep_pool5_parity failed_spine_joinsplit_commit_rolls_back discovery_v3_overlapping_spine_appends cross_layer_l1_nullifiers_are_refused	light	-	-
 sp-lanes	dsig-sheetpan	test:cycle_journal	-	-	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
-curves	dsig-curves	test:unit_costs	-	measure_	heavy	-	--ignored --nocapture --test-threads=1
 pyret-g1	dreggference-sdk	example:private_purchase	-	tender::grant	light	-	-
 semvm	panzk-zkvm	test:sem_vm_payment	-	two_payments_independent_or_shared	light	-	--test-threads=1 --nocapture
 semvm	panzk-zkvm	test:zkhol_library_theorem	-	-	light	-	--test-threads=1 --nocapture
@@ -141,9 +135,17 @@ mesh-offers	dreggference-node	test:full_system_litesvm_acceptance	-	enrolment re
 pyret-g5	dreggference-node	bin:buy-confidential	-	-	light	-	-
 pyret-g5	dreggference-node	example:private_step	-	delivery::tests	light	-	-
 pyret-g5	dreggference-sdk	example:private_purchase	-	tender::tests	light	-	-
-sp-leanverifier	dsig-sheetpan	lib	-	lean_target_rows_equal_the_hand_rows lean_pin_rows_equal_the_hand_rows	light	-	--nocapture
-solana-lift	panzk-zkvm	test:cycle_spl_transfer	-	step_program_matches_the_reference_runs spl_transfer_cycle spl_transfer_lattice_cycle	light	-	--nocapture --test-threads=1
 evmlift	dreggference-sdk	test:evm_weth9_transfer	-	weth9_transfer	light	-	--nocapture
 mesh-principals	dreggference-node	lib	-	open_agent::tests::mail_is_sealed_thought_about_paid_for_and_kept	light	-	--nocapture
 solcons	panzk-zkvm	test:solana_lattice_term	-	proves	light	-	--nocapture
-curves	dsig-curves	test:ed25519	-	-	light	-	--nocapture
+mesh-reach	dreggference-lease	bin:supervisor	-	sponsor_routes_need_the_fee_payer_signature_on_the_sponsor_port origins_are_exactly_what_a_browser_sends websocket_admission_origin_single_nonce_and_offer	light	-	-
+mesh-reach	dreggference-lease	bin:model-status	-	status_is_one_uncached_snapshot_per_connection	light	-	-
+mesh-reach	dreggference-wire	lib	-	a_route_is_the_same_as_text_and_as_entries entry_lists_are_framed_exactly	light	-	-
+mesh-finality	path:consensus	lib	-	ethereum:: paid::	light	-	-
+mesh-finality	dreggference-eth-decision	lib	-	tests::	light	-	-
+sp-join	dsig-sheetpan	lib	-	two_duplexes_share_one_tape lifted_transcript_matches_native_coefficients radix4_fft_gkr_matches_weights_and_proves_round_trip	light	-	-
+curves	dsig-curves	test:fieldmul	-	fieldmul	light	-	--nocapture
+curves	dsig-curves	test:ed25519	-	ed25519_accepts ed25519_rejects	light	-	--nocapture
+curves	dsig-curves	test:unit_costs	-	measure_	heavy	-	--ignored --nocapture --test-threads=1
+curves	dsig-curves	test:ed25519	-	measure_ed25519_proof	heavy	-	--ignored --nocapture
+mesh-offers	dreggference-node	example:offer_fixture	-	signed_fixture_offers_meet_the_registry_the_fixture_packs	light	-	-
