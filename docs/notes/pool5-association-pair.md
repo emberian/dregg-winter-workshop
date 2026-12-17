@@ -77,11 +77,12 @@ The pool scope, bus schema v1, clean root, bad-deposit gap root and
 Both mode are fixed for the pair. Each four-word link must occupy its
 own JoinSplit position. There is no second set of prover-selected roots.
 For the two-input route the context is
-`DWW/Pool5/PoI/SLB1/D6/both/standard128/v1`. The native tests cover
-swapped links, a changed statement field on either side, mismatched
-profile and context, malformed proof, and a valid real-plus-dummy
-alternative checked against its own two links. The JS fixture runs
-the receiver again with each of its five public 32-byte fields changed.
+`DWW/Pool5/PoI/SLB1/D6/both/standard128/v1`. The cargo test
+`association_pair_batch_receiver_checks` in
+[panzk-zkvm](../../panzk/crates/panzk-zkvm/tests/pool5_joinsplit_poi.rs)
+covers swapped and repeated links, a changed statement word on either
+side, mismatched profile and context, truncated and altered proofs, and
+a valid real-plus-dummy alternative checked against its own two links.
 
 A live receiver would derive both links from a separately verified
 JoinSplit and obtain the policy from its pinned local state. It must

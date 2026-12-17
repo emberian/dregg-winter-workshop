@@ -211,29 +211,6 @@ function directJoin(call,inputs,outputs,delivery,packet,leaves) {
   });
   const association = {proofBytes:proofs.map(p=>p[6].length),
     produceAndSelfCheckMs:Math.round(performance.now()-began)};
-  if (process.argv[2] === "--association-pair") {
-    // Test-only native prover beside this synthetic wallet. No witness file,
-    // argument or log. The independent receiver gets only public fields.
-    const {execFileSync} = require("node:child_process");
-    const run = (mode,input) => execFileSync(process.argv[3],[mode],{input,maxBuffer:16<<20});
-    const query = Buffer.concat([scope,cleanRoot,gap.root,fields[12],fields[13]]);
-    const local = Buffer.concat([query,...inputs.flatMap((record,k)=>[record.index,salts[k]]),...leaves]);
-    let paired;
-    try { paired = run("--prove",local); }
-    finally { local.fill(0); }
-    assert.equal(paired.subarray(0,4).toString(),"SLB1");
-    const request = Buffer.concat([query,paired]);
-    run("--verify",request);
-    for (const i of [0,32,64,96,128]) {
-      const different = Buffer.from(request);
-      different[i] ^= 1;
-      assert.throws(()=>run("--verify",different),e=>e.status===1);
-    }
-    const blobs = [fields[17],paired,...delivery.frames];
-    association.nativePair = {profile:"Standard128 Uniform",proofBytes:paired.length,
-      rawBytes:blobs.reduce((n,b)=>n+b.length,0),
-      base64Bytes:blobs.reduce((n,b)=>n+b.toString("base64").length,0)};
-  }
   salts.forEach(s=>s.fill(0));
   const blobs = [fields[17],...proofs.map(p=>p[6]),...delivery.frames];
   const relayBlobs = {

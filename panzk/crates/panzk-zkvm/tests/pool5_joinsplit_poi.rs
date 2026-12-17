@@ -352,3 +352,158 @@ fn joinsplit_2x2_linked_to_zero_wait_poi_bundle_e2e() {
         Pool5PoiError::RelayerTermsMismatch
     );
 }
+
+/// Two depth-6 association statements of one JoinSplit proved together as one SLB1 batch
+/// (Standard128, Uniform), as the browser vault's `poi_pair` does. The receiver rebuilds both
+/// statements from its own query (scope, clean root, gap root and the two JoinSplit links) and
+/// accepts only that ordered pair: swapped links, another context or profile, any changed
+/// statement word on either side, a truncated or altered proof, and a dummy-padded pair checked
+/// against the two real links all fail, while the dummy-padded pair verifies against its own links.
+#[test]
+fn association_pair_batch_receiver_checks() {
+    use dsig_slab::slab_circuit::{
+        prove_slab_circuit_batch, verify_slab_circuit_batch, SlabBatchItem, SlabBatchProof,
+    };
+    use dsig_slab::zk::ZkPcsMode;
+    use panzk_zkvm::pool5_joinsplit_poi::{loaded_poi_circuit, Pool5PoiPublic};
+
+    const DEPTH: usize = 6;
+    const PROFILE: BinZkProfile = BinZkProfile::Standard128;
+    const MODE: ZkPcsMode = ZkPcsMode::Uniform;
+    const CONTEXT: &[u8] = b"DWW/Pool5/PoI/SLB1/D6/both/standard128/v1";
+    type Word = [u8; 32];
+
+    #[derive(Clone, Copy)]
+    struct Request {
+        scope: Word,
+        clean: Word,
+        gap: Word,
+        links: [Word; 2],
+    }
+    impl Request {
+        fn statements(&self) -> [[u64; 18]; 2] {
+            self.links.map(|poi_link_commit| {
+                Pool5PoiPublic {
+                    pool_scope: self.scope,
+                    bus_schema: POOL5_POI_BUS_SCHEMA_V1,
+                    poi_link_commit,
+                    clean_assoc_root: self.clean,
+                    bad_gap_root: self.gap,
+                    mode: PoiMode::Both,
+                }
+                .public_words()
+            })
+        }
+    }
+    fn items(words: &[[u64; 18]; 2]) -> [SlabBatchItem<'_>; 2] {
+        let circuit = loaded_poi_circuit(DEPTH).unwrap();
+        words.each_ref().map(|pub_io| SlabBatchItem { circuit, pub_io, context: CONTEXT })
+    }
+    fn check(request: &Request, bytes: &[u8]) -> bool {
+        if request.links[0] == request.links[1] {
+            return false;
+        }
+        let Ok(proof) = SlabBatchProof::from_wire_bytes(bytes) else {
+            return false;
+        };
+        verify_slab_circuit_batch(&items(&request.statements()), PROFILE, MODE, &proof).is_ok()
+    }
+    fn prove(request: &Request, witnesses: &[Pool5PoiWitness; 2], seed: u8) -> Vec<u8> {
+        let words = request.statements();
+        let traces = witnesses.each_ref().map(|w| w.build_statement_and_trace().unwrap());
+        for ((statement, _), expected) in traces.iter().zip(words) {
+            assert_eq!(statement.public_words(), expected);
+        }
+        prove_slab_circuit_batch(
+            &items(&words),
+            &[&traces[0].1, &traces[1].1],
+            PROFILE,
+            MODE,
+            &mut XofRng::from_seed([seed; 32]),
+        )
+        .unwrap()
+        .to_wire_bytes()
+    }
+
+    // Six clean deposits; deposit 3 is sanctioned; the pair spends deposits 2 and 4.
+    let scope = [19u8; 32];
+    let leaves: Vec<Word> = (1..=6).map(|x| [x; 32]).collect();
+    let mut tree = CleanAssociationTree::new(DEPTH).unwrap();
+    let mut gaps = BadDepositGapTree::new(DEPTH).unwrap();
+    for (i, &cm) in leaves.iter().enumerate() {
+        tree.insert_clean(i as u64, cm).unwrap();
+    }
+    gaps.sanction_deposit(3).unwrap();
+    let salts = [[27u8; 32], [28u8; 32]];
+    let ws: [Pool5PoiWitness; 2] = std::array::from_fn(|k| {
+        let idx = [2u64, 4][k];
+        let note_cm = leaves[idx as usize];
+        let (assoc_leaf_idx, clean_path) = tree.inclusion_proof(idx, note_cm).unwrap();
+        let (bad_gap_lo, bad_gap_hi, gap_slot_idx, gap_path) = gaps.exclusion_proof(idx).unwrap();
+        Pool5PoiWitness {
+            depth: DEPTH,
+            pool_scope: scope,
+            bus_schema: POOL5_POI_BUS_SCHEMA_V1,
+            clean_assoc_root: tree.root(),
+            bad_gap_root: gaps.root(),
+            mode: PoiMode::Both,
+            is_dummy: false,
+            note_cm,
+            deposit_leaf_idx: idx,
+            bus_salt: salts[k],
+            assoc_leaf_idx,
+            clean_path,
+            bad_gap_lo,
+            bad_gap_hi,
+            gap_slot_idx,
+            gap_path,
+        }
+    });
+    assert_ne!(ws[0].gap_slot_idx, ws[1].gap_slot_idx);
+    let statements = ws.each_ref().map(|w| w.build_statement_and_trace().unwrap().0);
+    let req = Request {
+        scope,
+        clean: ws[0].clean_assoc_root,
+        gap: ws[0].bad_gap_root,
+        links: statements.map(|s| s.poi_link_commit),
+    };
+
+    let batch = prove(&req, &ws, 0x51);
+    assert!(check(&req, &batch));
+    let decoded = SlabBatchProof::from_wire_bytes(&batch).unwrap();
+    let ordered = req.statements();
+
+    let mut other = items(&ordered);
+    other[1].context = b"other application";
+    assert!(verify_slab_circuit_batch(&other, PROFILE, MODE, &decoded).is_err());
+    assert!(verify_slab_circuit_batch(&items(&ordered), BinZkProfile::Everyday80, MODE, &decoded).is_err());
+
+    let mut reversed = req;
+    reversed.links.swap(0, 1);
+    assert!(!check(&reversed, &batch));
+    let mut same = req;
+    same.links[1] = same.links[0];
+    assert!(!check(&same, &batch));
+
+    for i in [0, 4, 5, 9, 13, 17] {
+        for k in 0..2 {
+            let mut wrong = req.statements();
+            wrong[k][i] ^= 1;
+            assert!(verify_slab_circuit_batch(&items(&wrong), PROFILE, MODE, &decoded).is_err());
+        }
+    }
+    assert!(!check(&req, &batch[1..]));
+    assert!(!check(&req, &batch[..batch.len() - 1]));
+    let mut altered = batch.clone();
+    *altered.last_mut().unwrap() ^= 1;
+    assert!(!check(&req, &altered));
+
+    let dummy = Pool5PoiWitness::dummy_for_joinsplit(
+        DEPTH, req.scope, req.clean, req.gap, PoiMode::Both, [45; 32], 0, [55; 32],
+    );
+    let mut padded_req = req;
+    padded_req.links[1] = dummy.build_statement_and_trace().unwrap().0.poi_link_commit;
+    let padded = prove(&padded_req, &[ws[0].clone(), dummy], 0x52);
+    assert!(check(&padded_req, &padded));
+    assert!(!check(&req, &padded));
+}
