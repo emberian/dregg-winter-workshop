@@ -504,8 +504,14 @@ call port reads it.
   and for Lean-emitted books that field and the circuit's constant come from the same `SemSrc`.
 
 **Still open.**
-* The link soundness, the heap, and the sponge circuit's soundness are the hypotheses of
-  `book_sound`; they are not composed with the `dsig-slab` lookup theorems into one statement.
+* Composed 2026-12-17 (`PanZk.Zkvm.SemVmLinks`, `SemVmLinkChecks`): every link is built from the
+  compiled regions' ports and a committed trace, the heap is the committed arena and the sponge
+  the committed sponge tables, and `trace_sound` says the lanes are in the book's semantics or
+  some link's defect (`rowsDefect`, `adjRowsShiftDefect`, `adjRowsDefect`, `alignedVal`, on those
+  same links) is zero on at most `coins / |S|` of its coins. What is still a hypothesis or another
+  layer's: that an accepting verifier means the defect is zero at its coins (the links'
+  sum-checks, claim batches and the opening), the one-hot check of the pointer chunks, the region
+  circuits' own coprocessors, and the sponge coprocessors (`trace_sound_real` names them).
 * The masked sum-check's soundness and the hiding argument are not modelled.
 
 ## 9. The prover reads the target as bits (2026-12-11)
