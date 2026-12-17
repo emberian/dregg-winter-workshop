@@ -50,7 +50,7 @@ name = "BankResearch"
 srcDir = "../../panzk/research/bank"
 roots = ["Fragment", "Joint", "Sampling"]
 
-# research/evm-write: the recovered fill relation (written by research/evm-write/render.py).
+# research/evm-write: the recovered fill relation (see docs/notes/evm-write.md).
 [[lean_lib]]
 name = "EvmWrite"
 srcDir = "../research/evm-write"

@@ -41,7 +41,7 @@ def Frame.commit : Frame → Option Effects
   | .revert .. => none
   | .ok e => some e
 
-/-- The slot and value of the sole frontier write. `render.py` recognizes
+/-- The slot and value of the sole frontier write. The renderer recognized
     this recurrence by matching all 17 lifted success leaves. -/
 def carry (h : Hashes) (pos base node : Nat) : Nat → Nat × Nat
   | 0 => (base, node)
