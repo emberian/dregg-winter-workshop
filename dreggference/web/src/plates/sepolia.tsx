@@ -177,7 +177,7 @@ export default function Sepolia(props:Plate){
       </div>
     </div>
     <p class="eth-note"><strong>Wallet test · 200 = 150 + 50 + 0 wei.</strong> Bob received 150, Alice kept 50 and one note was empty.
-      The transfer shows two spent nullifiers, three commitments and zero public payout. It hides the amount in each slot.
+      The transfer shows two spent nullifiers, three commitments and zero public payout. No slot of the statement carries an amount. The proof bytes are checked and measured for hiding them, not proved to.
       Both exits use the published root. The same address paid all five fees and received both payouts.</p>
     <div class="im-switch">
       <strong>{journey[active()]}</strong>
