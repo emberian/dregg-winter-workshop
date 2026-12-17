@@ -264,9 +264,10 @@ structure SignatureFacts where
 
 /-- The signature facts with Ed25519 discharged by a circuit: `ed25519 msg key sig` is that some
 trace satisfies the emitted Ed25519 circuit for those bytes (`Dsig.Curves.Ed25519.Accepts`;
-`accepts_sound`: `k = SHA-512(R ‖ A ‖ msg) mod L`, `key` and `R` decode, `S < L` and
-`[S]B + [k](-A) = R`, RFC 8032 verification without `verify_strict`'s small-order rejections).
-The BLS aggregate stays a parameter until the `curves` lane has its circuit. -/
+`accepts_sound`: `k = SHA-512(R ‖ A ‖ msg) mod L`, `key` and `R` decode, `S < L`,
+`[S]B + [k](-A) = R`, and neither `A` nor `R` has small order (`NotSmallOrder`: `X([8]P) ≠ 0`),
+the checks of `verify_strict`). The BLS aggregate stays a parameter until the `curves` lane has
+its circuit. -/
 def withEd25519Circuit (aggregate : Bytes → List Bytes → Bytes → Prop) : SignatureFacts :=
   ⟨aggregate, Dsig.Curves.Ed25519.Accepts⟩
 
