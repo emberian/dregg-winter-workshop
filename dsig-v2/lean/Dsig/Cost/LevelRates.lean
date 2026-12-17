@@ -1,5 +1,6 @@
 import Dsig.Cost.Hiding
 import Dsig.Cost.Timing
+import Dsig.Cost.Profile
 import Dsig.ConcreteSecurity.BinPcsLevels
 
 /-!
@@ -29,6 +30,12 @@ combination coin. This module sizes such openings under that accounting and pric
   at: a prediction, until a per-level prover runs.
 * hiding: the data bits a hiding plan of the first segment's first fold and query count leaves
   (`Dsig.Cost.Opening.HidingPlan`, 16 uniform rows).
+* by destination (`Dsig.Cost.Profile`): `bestLevel d n target` takes the single-rate row
+  `Profile.bestFor` chooses and searches per-level splits of its stages (the first segment's rate
+  `1/2 .. 1/16` over its first one or two stages, the rest at a rate `2` to `32` times lower, not
+  grinding) for the least `Profile.score`-style score: expected bytes plus one-core prover time at
+  the destination's exchange, both priced here so the single-rate row and the splits are compared by
+  the same functions.
 -/
 
 namespace Dsig.Cost.LevelRates
@@ -196,6 +203,37 @@ def line (n : Nat) (target : Target) (p : Priced) : String :=
 
 def header : String :=
   "n\ttarget\tschedule\tkB\tencode_ms\topen_ms\tgrind_ms\ttotal_ms\thiding_data_pct\tsegments"
+
+/-! ## By destination -/
+
+open Dsig.Cost.Profile (Destination) in
+/-- Expected bytes plus one-core prover time at the destination's exchange. -/
+def score (d : Destination) (p : Priced) : Float :=
+  p.bytes + p.secs.total * 1.0e12 / d.psPerByte.toFloat
+
+/-- Per-level splits of a row's stages: first segment rate and stage count, later rate. -/
+def searchSplits (row : Row) : List (String × List (Nat × Nat)) :=
+  let k := row.folds.length
+  [1, 2, 3, 4].flatMap fun r0 => [1, 2].flatMap fun k0 =>
+    if k ≤ k0 then [] else [1, 2, 3, 4, 5].filterMap fun dr =>
+      let r1 := r0 + dr
+      if 9 < r1 then none
+      else some (s!"1/{2 ^ r0} x{k0} then 1/{2 ^ r1}", [(r0, k0), (r1, k)])
+
+def leastBy {α} (f : α → Float) : List α → Option α
+  | [] => none
+  | x :: xs => some (xs.foldl (fun b y => if f y < f b then y else b) x)
+
+open Dsig.Cost.Profile (Destination bestFor) in
+/-- The destination's single-rate row, priced here, and the per-level split of its stages with the
+least score. -/
+def bestLevel (d : Destination) (n : Nat) (target : Target) : Option (Priced × Option Priced) := do
+  let (row, _) ← bestFor d n target
+  let single ← (sizeLevel n target [⟨row.logInvRate, row.folds, row.powBits⟩] row.finalVars).map
+    (price "single")
+  let splits := (searchSplits row).filterMap fun (name, split) =>
+    (sizeLevel n target (schedule row split 0) row.finalVars).map (price name)
+  return (single, leastBy (score d) splits)
 
 /-! ## Checks -/
 
