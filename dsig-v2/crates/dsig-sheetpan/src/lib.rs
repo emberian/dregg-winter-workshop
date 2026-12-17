@@ -58,6 +58,7 @@ pub mod circuit_vm;
 pub mod clock_wheel;
 pub mod counter;
 pub mod fft_gkr;
+pub mod lean_piece;
 pub mod gadgets;
 pub mod keccak_gkr;
 pub mod nft_step;
