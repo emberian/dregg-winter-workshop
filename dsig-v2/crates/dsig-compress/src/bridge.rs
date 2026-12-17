@@ -8,7 +8,7 @@
 //!
 //! Bit `t` of `S_v` is the parity of the integer
 //! `c[v][t] = #{u : b(u, v) = 1 and bit t of alpha_u is 1} <= 2^l1`.
-//! The lattice opening publishes the table's exact Hamming weight in `AkitaProof.weight`.
+//! The lattice opening publishes the table's exact Hamming weight in `OuterLab71Proof.weight`.
 //! The finite masks preserve count parities and can leak information about individual counts
 //! near their range boundaries. The prover sends
 //! `c'[v][t] = c[v][t] + 2 * m[v][t]`

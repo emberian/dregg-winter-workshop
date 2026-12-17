@@ -1,17 +1,17 @@
-//! `dsig-compress`: an outer `Akita` / `LaBRADOR` wrap for proofs whose bulk is the opening of
+//! `dsig-compress`: an outer `OuterLab71` / `LaBRADOR` wrap for proofs whose bulk is the opening of
 //! one committed bit table.
 //!
 //! The wired `Keccak-GKR` proofs of `dsig-agg` (the leanXMSS aggregate) commit their
 //! `Input || Output` bit table in `BinPcs` and end in a `BinPcs` opening, which is most of the
-//! proof. [`wrap`] commits the same table as an `Akita` bit column instead and replaces the
+//! proof. [`wrap`] commits the same table as an `OuterLab71` bit column instead and replaces the
 //! opening by three steps on one transcript:
 //!
 //! * [`dsig_slab::claim_batch`]: the `GF(2^320)` claims on the table (two GKR boundaries and the wiring claim, or
-//!   arbitrary `dsig-slab` coprocessor claims via [`SlabAkitaProof`]) become one claim at a fresh
+//!   arbitrary `dsig-slab` coprocessor claims via [`SlabOuterLabProof`]) become one claim at a fresh
 //!   point, by a degree-2 sumcheck;
 //! * [`bridge`]: that claim crosses to `Fp61` as integer counts whose parities are checked in
 //!   `GF(2^320)` and whose values are bound by one linear form on the committed bits;
-//! * the linear form is opened on the `Akita` commitment by
+//! * the linear form is opened on the `OuterLab71` commitment by
 //!   [`dsig_lattice_pcs::prover::prove_open_linear_with_mask`], which also proves the column is
 //!   boolean.
 //!
@@ -77,9 +77,9 @@ pub use slab_circuit_slbz::{
     prove_slab_circuit_slbz_v2, slab_circuit_slbz_params, verify_slab_circuit_slbz_v2,
 };
 pub use wrap::{
-    DEFAULT_SLAB_BRIDGE_L2, SLAB_AKITA_MAGIC, SlabAkitaBytes, SlabAkitaCommitState,
-    SlabAkitaParams, SlabAkitaProof, SlabAkitaProver, SlabAkitaVerifier, WrapError,
-    WrapParams, WrappedBytes, WrappedProof, bind_slab_akita, commit_slab_akita,
-    commit_slab_akita_os, prove_slab_akita, prove_wrapped, prove_wrapped_with_rng,
-    verify_slab_akita, verify_wrapped,
+    DEFAULT_SLAB_BRIDGE_L2, SLAB_OUTERLAB_MAGIC, SlabOuterLabBytes, SlabOuterLabCommitState,
+    SlabOuterLabParams, SlabOuterLabProof, SlabOuterLabProver, SlabOuterLabVerifier, WrapError,
+    WrapParams, WrappedBytes, WrappedProof, bind_slab_outerlab, commit_slab_outerlab,
+    commit_slab_outerlab_os, prove_slab_outerlab, prove_wrapped, prove_wrapped_with_rng,
+    verify_slab_outerlab, verify_wrapped,
 };

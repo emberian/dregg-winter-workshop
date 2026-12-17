@@ -7,7 +7,7 @@ use dsig_binfield::{BinExt, BinTranscript, GF2_64};
 use dsig_compress::{
     AggregatedLaBinius71Params, AggregatedLaBinius71Proof, LaBinius71Error, R243_DEG,
     SLAB_LABINIUS71_AGG_MAGIC, SLAB_LABINIUS71_MAGIC, SLAB_LABINIUS71_ZK_MAGIC,
-    SlabAkitaParams, SlabAkitaProver, SlabAkitaVerifier, SlabLaBinius71Params,
+    SlabOuterLabParams, SlabOuterLabProver, SlabOuterLabVerifier, SlabLaBinius71Params,
     SlabLaBinius71Proof, SlabLaBinius71Prover, SlabLaBinius71Verifier,
     SlabLaBinius71ZkParams, SlabLaBinius71ZkProof, SlabLaBinius71ZkProver,
     SlabLaBinius71ZkVerifier, aggregate_labinius71_into_single_outer_lab, aggregate_valid_subset,
@@ -180,7 +180,7 @@ fn run_and_compare_at_scale(bit_vars: usize) {
     assert!(lab_params.tier0_delta0() <= 1.0045);
     assert!(lab_params.root_delta0() <= 1.0045);
 
-    let akita_params = SlabAkitaParams::for_layout(&inst.layout).unwrap();
+    let outerlab_params = SlabOuterLabParams::for_layout(&inst.layout).unwrap();
 
     // --- 1. Prove & Verify with SlabLaBinius71Prover / Verifier ---
     let mut rng_lab = XofRng::from_seed([0xA1; 32]);
@@ -239,12 +239,12 @@ fn run_and_compare_at_scale(bit_vars: usize) {
     let lab_verify_ms = lab_verify_total_ms / verify_reps as f64;
     let lab_open_verify_ms = lab_open_verify_total_ms / verify_reps as f64;
 
-    // --- 2. Prove & Verify with SlabAkitaProver / Verifier on the identical instance ---
+    // --- 2. Prove & Verify with SlabOuterLabProver / Verifier on the identical instance ---
     let mut rng_ak = XofRng::from_seed([0xA1; 32]);
-    let mut tp_ak = BinTranscript::new(b"akita-bench");
+    let mut tp_ak = BinTranscript::new(b"outerlab-bench");
     let t_ak_commit_start = Instant::now();
-    let mut sp_ak = SlabAkitaProver::commit(
-        akita_params.clone(),
+    let mut sp_ak = SlabOuterLabProver::commit(
+        outerlab_params.clone(),
         inst.layout.clone(),
         inst.words.clone(),
         b"multi-co-bench",
@@ -261,16 +261,16 @@ fn run_and_compare_at_scale(bit_vars: usize) {
     let t_ak_open_start = Instant::now();
     let ak_proof = sp_ak.open(&mut tp_ak).unwrap();
     let ak_open_ms = t_ak_open_start.elapsed().as_secs_f64() * 1e3;
-    let ak_wire = ak_proof.to_bytes(&akita_params);
-    let ak_sizes = ak_proof.bytes(&akita_params);
+    let ak_wire = ak_proof.to_bytes(&outerlab_params);
+    let ak_sizes = ak_proof.bytes(&outerlab_params);
 
     let mut ak_verify_total_ms = 0.0f64;
     let mut ak_open_verify_total_ms = 0.0f64;
     for _ in 0..verify_reps {
         let t0 = Instant::now();
-        let mut tv = BinTranscript::new(b"akita-bench");
-        let mut sv = SlabAkitaVerifier::new(
-            akita_params.clone(),
+        let mut tv = BinTranscript::new(b"outerlab-bench");
+        let mut sv = SlabOuterLabVerifier::new(
+            outerlab_params.clone(),
             inst.layout.clone(),
             &ak_proof.root,
             b"multi-co-bench",
@@ -289,14 +289,14 @@ fn run_and_compare_at_scale(bit_vars: usize) {
     let ak_open_verify_ms = ak_open_verify_total_ms / verify_reps as f64;
 
     eprintln!(
-        "\n=== [bit_vars={bit_vars}] SlabLaBinius71 (R_243 -> Ring71) vs SlabAkita (Ring71 + Bridge) ===\n\
+        "\n=== [bit_vars={bit_vars}] SlabLaBinius71 (R_243 -> Ring71) vs SlabOuterLab (Ring71 + Bridge) ===\n\
          LaBinius71 shape: {}x{} k0={} (d0={:.4}) k_root={} (d0={:.4}) w1_len={}\n\
          LaBinius71 proof: {:.2} KiB ({} B) | {:?}\n\
-         Akita      proof: {:.2} KiB ({} B) | {:?}\n\
+         OuterLab71      proof: {:.2} KiB ({} B) | {:?}\n\
          LaBinius71 prover: commit={:.2} ms, open={:.2} ms, total(commit+open)={:.2} ms\n\
-         Akita      prover: commit={:.2} ms, open={:.2} ms, total(commit+open)={:.2} ms\n\
+         OuterLab71      prover: commit={:.2} ms, open={:.2} ms, total(commit+open)={:.2} ms\n\
          LaBinius71 verify: total={:.2} ms, opening_only={:.2} ms\n\
-         Akita      verify: total={:.2} ms, opening_only={:.2} ms\n\
+         OuterLab71      verify: total={:.2} ms, opening_only={:.2} ms\n\
          Verifier opening speedup: {:.2}x",
         lab_params.shape.m_rows,
         lab_params.shape.n_col,
@@ -326,12 +326,12 @@ fn run_and_compare_at_scale(bit_vars: usize) {
 }
 
 #[test]
-fn labinius71_multi_coprocessor_bit_vars_16_and_compare_akita() {
+fn labinius71_multi_coprocessor_bit_vars_16_and_compare_outerlab() {
     run_and_compare_at_scale(16);
 }
 
 #[test]
-fn labinius71_multi_coprocessor_bit_vars_20_and_compare_akita() {
+fn labinius71_multi_coprocessor_bit_vars_20_and_compare_outerlab() {
     run_and_compare_at_scale(20);
 }
 

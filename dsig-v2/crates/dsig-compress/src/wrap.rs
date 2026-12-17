@@ -21,12 +21,12 @@ use dsig_binfield::{BinExt, BinTarget, BinTranscript};
 use dsig_field::keccak::{RC, State, keccak_f, round};
 use dsig_field::rng::XofRng;
 use dsig_keccak_gkr::{Boundary, GkrError, GkrProof, ROW_VARS, Variant, boundary_words, stacked_boundary_words};
-use dsig_lattice_pcs::commit::{AkitaCommitment, AkitaMaskedProverState, commit_bits_packed_with_mask};
+use dsig_lattice_pcs::commit::{OuterLab71Commitment, OuterLab71MaskedProverState, commit_bits_packed_with_mask};
 use dsig_lattice_pcs::fold_rel::BridgeMaskClaim;
-use dsig_lattice_pcs::params::{AkitaParams, ColumnKind};
-use dsig_lattice_pcs::prover::AkitaProof;
+use dsig_lattice_pcs::params::{OuterLab71Params, ColumnKind};
+use dsig_lattice_pcs::prover::OuterLab71Proof;
 use dsig_lattice_pcs::ring71::SecurityTier;
-use dsig_lattice_pcs::verifier::{AkitaVerifyError, verify_open_linear_with_mask};
+use dsig_lattice_pcs::verifier::{OuterLab71VerifyError, verify_open_linear_with_mask};
 use dsig_slab::{Bits, Claim, CoProver, CoVerifier, Layout, PaddingError};
 
 use dsig_slab::claim_batch::{
@@ -47,28 +47,29 @@ pub const CRS_SEED: [u8; 32] = *b"dsig-compress/ring71-crs/v2\0\0\0\0\0";
 /// while halving `bridge::weight_at` (`2^(n - 2)`) so total verification stays `<= 15 ms`.
 pub const DEFAULT_BRIDGE_L2: usize = 2;
 
-/// Default bridge high-bit split for [`SlabAkitaParams::new`]: `l2 = 0` (`320` blinded counts =
+/// Default bridge high-bit split for [`SlabOuterLabParams::new`]: `l2 = 0` (`320` blinded counts =
 /// `1.40 KiB`), minimizing bridge overhead so `root + batch + bridge` stays `~4.2 KiB` alongside
-/// the `Ring71` `AkitaProof` opening (`~31–36 KiB`, well below `BinPcs`).
+/// the `Ring71` `OuterLab71Proof` opening (47,268 B at 2^18 and 58,023 B at 2^20 bits, Everyday80,
+/// measured 2026-12-17).
 pub const DEFAULT_SLAB_BRIDGE_L2: usize = 0;
 
-/// Canonical 4-byte magic prefix for [`SlabAkitaProof::to_bytes`].
-pub const SLAB_AKITA_MAGIC: [u8; 4] = *b"SPA1";
+/// Canonical 4-byte magic prefix for [`SlabOuterLabProof::to_bytes`].
+pub const SLAB_OUTERLAB_MAGIC: [u8; 4] = *b"SPA1";
 
-const LABEL_SPINE_PARAMS: &[u8] = b"dsig-compress/spine-akita/params";
-const LABEL_SPINE_ROOT: &[u8] = b"dsig-compress/spine-akita/root";
-const LABEL_SPINE_OPEN: &[u8] = b"dsig-compress/spine-akita/open";
-const LABEL_SPINE_STATEMENT: &[u8] = b"dsig-compress/spine-akita/statement";
-const LABEL_SPINE_RUN: &[u8] = b"dsig-compress/spine-akita/run";
+const LABEL_SPINE_PARAMS: &[u8] = b"dsig-compress/spine-outerlab/params";
+const LABEL_SPINE_ROOT: &[u8] = b"dsig-compress/spine-outerlab/root";
+const LABEL_SPINE_OPEN: &[u8] = b"dsig-compress/spine-outerlab/open";
+const LABEL_SPINE_STATEMENT: &[u8] = b"dsig-compress/spine-outerlab/statement";
+const LABEL_SPINE_RUN: &[u8] = b"dsig-compress/spine-outerlab/run";
 
-fn cached_akita(bit_vars: usize, mask_counts: usize, tier: SecurityTier) -> Option<Arc<AkitaParams>> {
-    type AkitaCache = Mutex<HashMap<(usize, usize, SecurityTier), Arc<AkitaParams>>>;
-    static CACHE: OnceLock<AkitaCache> = OnceLock::new();
+fn cached_outerlab(bit_vars: usize, mask_counts: usize, tier: SecurityTier) -> Option<Arc<OuterLab71Params>> {
+    type OuterLab71Cache = Mutex<HashMap<(usize, usize, SecurityTier), Arc<OuterLab71Params>>>;
+    static CACHE: OnceLock<OuterLab71Cache> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(existing) = cache.lock().unwrap().get(&(bit_vars, mask_counts, tier)).cloned() {
         return Some(existing);
     }
-    let built = Arc::new(AkitaParams::setup_norm1_with_mask_for_tier(bit_vars, mask_counts, tier, CRS_SEED)?);
+    let built = Arc::new(OuterLab71Params::setup_norm1_with_mask_for_tier(bit_vars, mask_counts, tier, CRS_SEED)?);
     let mut guard = cache.lock().unwrap();
     Some(guard.entry((bit_vars, mask_counts, tier)).or_insert_with(|| built.clone()).clone())
 }
@@ -85,7 +86,7 @@ pub struct WrapParams {
     /// Low index bits the bridge sums over; the bridge verifier's work is `2^bridge_l1`.
     pub bridge_l1: usize,
     /// Cached transparent `Ring71` PCS parameters (shared across calls via `OnceLock`).
-    pub akita: Arc<AkitaParams>,
+    pub outerlab: Arc<OuterLab71Params>,
 }
 
 impl WrapParams {
@@ -139,13 +140,13 @@ impl WrapParams {
             return None;
         }
         let mask_counts = BIN_BITS << l2;
-        let akita = cached_akita(bit_vars, mask_counts, tier)?;
-        Some(Self { variant, instances, io_vars, bit_vars, bridge_l1: bit_vars - l2, akita })
+        let outerlab = cached_outerlab(bit_vars, mask_counts, tier)?;
+        Some(Self { variant, instances, io_vars, bit_vars, bridge_l1: bit_vars - l2, outerlab })
     }
 
-    /// Security tier of the underlying `Ring71` `AkitaParams`.
+    /// Security tier of the underlying `Ring71` `OuterLab71Params`.
     pub fn tier(&self) -> SecurityTier {
-        self.akita.shape.tier
+        self.outerlab.shape.tier
     }
 
     /// Whether the committed table carries the midpoint states (the checkpointed GKR).
@@ -170,10 +171,10 @@ impl WrapParams {
             && self.io_vars == io_vars
             && self.bit_vars == bit_vars
             && crate::bridge::check_split(bit_vars, self.bridge_l1).is_ok()
-            && self.akita.shape.num_vars == bit_vars
-            && self.akita.shape.leaf_limbs == 1
-            && self.akita.shape.mask_counts == expected_masks
-            && self.akita.crs_seed == CRS_SEED;
+            && self.outerlab.shape.num_vars == bit_vars
+            && self.outerlab.shape.leaf_limbs == 1
+            && self.outerlab.shape.mask_counts == expected_masks
+            && self.outerlab.crs_seed == CRS_SEED;
         if ok { Ok(()) } else { Err(WrapError::Shape) }
     }
 
@@ -192,7 +193,7 @@ impl WrapParams {
         for v in [self.instances, self.bit_vars, self.bridge_l1] {
             out.extend_from_slice(&(v as u64).to_le_bytes());
         }
-        out.extend_from_slice(&self.akita.transcript_descriptor());
+        out.extend_from_slice(&self.outerlab.transcript_descriptor());
         out
     }
 }
@@ -200,11 +201,11 @@ impl WrapParams {
 /// The table commitment and everything that discharges the claims on it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WrappedProof {
-    pub root: AkitaCommitment,
+    pub root: OuterLab71Commitment,
     pub gkr: GkrProof,
     pub batch: ClaimBatchProof,
     pub bridge: BridgeProof,
-    pub opening: AkitaProof,
+    pub opening: OuterLab71Proof,
 }
 
 /// Byte sizes of the parts of a [`WrappedProof`].
@@ -236,7 +237,7 @@ pub enum WrapError {
     Gkr(GkrError),
     Batch(ClaimBatchError),
     Bridge(BridgeError),
-    Opening(AkitaVerifyError),
+    Opening(OuterLab71VerifyError),
     Proving(dsig_lattice_pcs::jl::ProveError),
     /// The logical table is not the tiled view of a committed table under its tiled [`Layout`].
     Padding(PaddingError),
@@ -263,7 +264,7 @@ impl From<BridgeError> for WrapError {
 impl WrappedProof {
     pub fn bytes(&self, params: &WrapParams) -> WrappedBytes {
         WrappedBytes {
-            root: params.akita.commit_wire_bytes(),
+            root: params.outerlab.commit_wire_bytes(),
             gkr: self.gkr.proof_size_bytes(),
             batch: self.batch.byte_len(),
             bridge: BridgeProof::byte_len_for(params.bridge_l1, params.bridge_l2()),
@@ -284,15 +285,15 @@ impl WrappedProof {
 
     /// Decode a proof for `params`; `None` unless `bytes` is exactly one well-formed encoding.
     pub fn from_bytes(params: &WrapParams, gkr_len: usize, bytes: &[u8]) -> Option<Self> {
-        let (root, rest) = bytes.split_at_checked(params.akita.commit_wire_bytes())?;
-        let root = AkitaCommitment::from_wire_bytes(params.akita.shape.kappa_0, root)?;
+        let (root, rest) = bytes.split_at_checked(params.outerlab.commit_wire_bytes())?;
+        let root = OuterLab71Commitment::from_wire_bytes(params.outerlab.shape.kappa_0, root)?;
         let (gkr, rest) = rest.split_at_checked(gkr_len)?;
         let gkr = GkrProof::from_bytes(gkr)?;
         let (batch, rest) = rest.split_at_checked((2 * params.bit_vars + 1) * dsig_binfield::BIN_EXT_BYTES)?;
         let batch = ClaimBatchProof::from_bytes(params.bit_vars, batch)?;
         let (bridge, rest) = rest.split_at_checked(BridgeProof::byte_len_for(params.bridge_l1, params.bridge_l2()))?;
         let bridge = BridgeProof::from_bytes(params.bridge_l1, params.bridge_l2(), bridge)?;
-        let opening = AkitaProof::from_bytes(&params.akita, ColumnKind::Bit, rest)?;
+        let opening = OuterLab71Proof::from_bytes(&params.outerlab, ColumnKind::Bit, rest)?;
         Some(Self { root, gkr, batch, bridge, opening })
     }
 }
@@ -403,7 +404,7 @@ pub fn prove_wrapped_with_rng<X, E: From<WrapError>>(
     let mut blinder_seed = [0u8; 32];
     rng.fill(&mut blinder_seed);
     let masks = sample_bridge_masks(params.bridge_l2(), rng);
-    let state = commit_bits_packed_with_mask(&params.akita, &stacked, masks, blinder_seed);
+    let state = commit_bits_packed_with_mask(&params.outerlab, &stacked, masks, blinder_seed);
     let root_bytes = state.root().to_wire_bytes();
     t.absorb_header(b"dsig-compress/params", &params.descriptor());
 
@@ -421,7 +422,7 @@ pub fn prove_wrapped_with_rng<X, E: From<WrapError>>(
     let (batch, point) = prove_claim_batch(&stacked, &claims, t).map_err(WrapError::from)?;
     let (root, value, opening, (bridge, form_val)) = state
         .open_once(
-            &params.akita,
+            &params.outerlab,
             t,
             |mask_raw, tr| {
                 let (bridge, form) = prove_bridge_with_masks(&stacked, &point, params.bridge_l1, mask_raw, tr)?;
@@ -462,7 +463,7 @@ pub fn verify_wrapped<E: From<WrapError>>(
         verify_bridge(&point, value, params.bridge_l1, &proof.bridge, t).map_err(WrapError::from)?;
     let mc = BridgeMaskClaim { eta_powers: &form.eta_powers, mask_eval: form.mask_eval };
     verify_open_linear_with_mask(
-        &params.akita,
+        &params.outerlab,
         &proof.root,
         &form,
         form.value,
@@ -476,21 +477,21 @@ pub fn verify_wrapped<E: From<WrapError>>(
 }
 
 // ------------------------------------------------------------------------------------------------
-// Generalized `dsig-slab` outer Akita wrap (`SlabAkitaParams` / `SlabAkitaProof`)
+// Generalized `dsig-slab` outer OuterLab71 wrap (`SlabOuterLabParams` / `SlabOuterLabProof`)
 // ------------------------------------------------------------------------------------------------
 
 /// Public parameters for compressing arbitrary `dsig-slab` multilinear claims on a `2^bit_vars`-bit
-/// table into one `Ring71` `AkitaProof` opening.
+/// table into one `Ring71` `OuterLab71Proof` opening.
 #[derive(Clone)]
-pub struct SlabAkitaParams {
+pub struct SlabOuterLabParams {
     pub bit_vars: usize,
     /// Low index bits summed over by the parity bridge (`bridge_l2 = bit_vars - bridge_l1`).
     pub bridge_l1: usize,
     /// Cached transparent `Ring71` PCS parameters (shared across calls via `OnceLock`).
-    pub akita: Arc<AkitaParams>,
+    pub outerlab: Arc<OuterLab71Params>,
 }
 
-impl SlabAkitaParams {
+impl SlabOuterLabParams {
     /// Build parameters for a `2^bit_vars`-bit table using [`DEFAULT_SLAB_BRIDGE_L2`] (`l2 = 0`)
     /// at the default [`SecurityTier::Everyday80`] tier.
     pub fn new(bit_vars: usize) -> Option<Self> {
@@ -539,13 +540,13 @@ impl SlabAkitaParams {
             return None;
         }
         let mask_counts = BIN_BITS << l2;
-        let akita = cached_akita(bit_vars, mask_counts, tier)?;
-        Some(Self { bit_vars, bridge_l1: bit_vars - l2, akita })
+        let outerlab = cached_outerlab(bit_vars, mask_counts, tier)?;
+        Some(Self { bit_vars, bridge_l1: bit_vars - l2, outerlab })
     }
 
-    /// Security tier of the underlying `Ring71` `AkitaParams`.
+    /// Security tier of the underlying `Ring71` `OuterLab71Params`.
     pub fn tier(&self) -> SecurityTier {
-        self.akita.shape.tier
+        self.outerlab.shape.tier
     }
 
     pub fn bridge_l2(&self) -> usize {
@@ -561,44 +562,44 @@ impl SlabAkitaParams {
                 return Err(WrapError::Shape);
             };
         let ok = crate::bridge::check_split(self.bit_vars, self.bridge_l1).is_ok()
-            && self.akita.shape.num_vars == self.bit_vars
-            && self.akita.shape.leaf_limbs == 1
-            && self.akita.shape.mask_counts == expected_masks
-            && self.akita.crs_seed == CRS_SEED;
+            && self.outerlab.shape.num_vars == self.bit_vars
+            && self.outerlab.shape.leaf_limbs == 1
+            && self.outerlab.shape.mask_counts == expected_masks
+            && self.outerlab.crs_seed == CRS_SEED;
         if ok { Ok(()) } else { Err(WrapError::Shape) }
     }
 
-    /// Canonical transcript encoding of the spine Akita parameters.
+    /// Canonical transcript encoding of the spine OuterLab71 parameters.
     pub fn descriptor(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(4 + 16 + 64);
-        out.extend_from_slice(&SLAB_AKITA_MAGIC);
+        out.extend_from_slice(&SLAB_OUTERLAB_MAGIC);
         out.extend_from_slice(&(self.bit_vars as u64).to_le_bytes());
         out.extend_from_slice(&(self.bridge_l1 as u64).to_le_bytes());
-        out.extend_from_slice(&self.akita.transcript_descriptor());
+        out.extend_from_slice(&self.outerlab.transcript_descriptor());
         out
     }
 }
 
-/// Prover commitment state returned by [`commit_slab_akita`] and consumed by [`prove_slab_akita`].
+/// Prover commitment state returned by [`commit_slab_outerlab`] and consumed by [`prove_slab_outerlab`].
 ///
-/// The inner [`AkitaMaskedProverState`] (containing the one-time parity mask `mask_raw`) is private
+/// The inner [`OuterLab71MaskedProverState`] (containing the one-time parity mask `mask_raw`) is private
 /// and non-`Clone`, so callers cannot extract or reuse the commitment's parity mask across two
 /// openings in safe Rust.
-pub struct SlabAkitaCommitState {
-    state: AkitaMaskedProverState,
+pub struct SlabOuterLabCommitState {
+    state: OuterLab71MaskedProverState,
     /// The committed table when the layout is tiled (else the logical table is committed).
     dense: Option<Vec<u64>>,
 }
 
-impl SlabAkitaCommitState {
-    pub fn root(&self) -> &AkitaCommitment {
+impl SlabOuterLabCommitState {
+    pub fn root(&self) -> &OuterLab71Commitment {
         self.state.root()
     }
 }
 
-/// Byte breakdown of a serialized [`SlabAkitaProof`].
+/// Byte breakdown of a serialized [`SlabOuterLabProof`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SlabAkitaBytes {
+pub struct SlabOuterLabBytes {
     pub magic: usize,
     pub root: usize,
     pub batch: usize,
@@ -606,26 +607,26 @@ pub struct SlabAkitaBytes {
     pub opening: usize,
 }
 
-impl SlabAkitaBytes {
+impl SlabOuterLabBytes {
     pub fn total(&self) -> usize {
         self.magic + self.root + self.batch + self.bridge + self.opening
     }
 }
 
-/// Compressed `Ring71` Akita opening discharging an arbitrary slice of `dsig-slab` [`Claim`]s.
+/// Compressed `Ring71` OuterLab71 opening discharging an arbitrary slice of `dsig-slab` [`Claim`]s.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SlabAkitaProof {
-    pub root: AkitaCommitment,
+pub struct SlabOuterLabProof {
+    pub root: OuterLab71Commitment,
     pub batch: ClaimBatchProof,
     pub bridge: BridgeProof,
-    pub opening: AkitaProof,
+    pub opening: OuterLab71Proof,
 }
 
-impl SlabAkitaProof {
-    pub fn bytes(&self, params: &SlabAkitaParams) -> SlabAkitaBytes {
-        SlabAkitaBytes {
-            magic: SLAB_AKITA_MAGIC.len(),
-            root: params.akita.commit_wire_bytes(),
+impl SlabOuterLabProof {
+    pub fn bytes(&self, params: &SlabOuterLabParams) -> SlabOuterLabBytes {
+        SlabOuterLabBytes {
+            magic: SLAB_OUTERLAB_MAGIC.len(),
+            root: params.outerlab.commit_wire_bytes(),
             batch: self.batch.byte_len(),
             bridge: BridgeProof::byte_len_for(params.bridge_l1, params.bridge_l2()),
             opening: self.opening.wire_bytes(),
@@ -633,9 +634,9 @@ impl SlabAkitaProof {
     }
 
     /// Canonical binary encoding: `b"SPA1" | root | batch | bridge | opening`.
-    pub fn to_bytes(&self, params: &SlabAkitaParams) -> Vec<u8> {
+    pub fn to_bytes(&self, params: &SlabOuterLabParams) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.bytes(params).total());
-        out.extend_from_slice(&SLAB_AKITA_MAGIC);
+        out.extend_from_slice(&SLAB_OUTERLAB_MAGIC);
         out.extend_from_slice(&self.root.to_wire_bytes());
         out.extend_from_slice(&self.batch.to_bytes());
         out.extend_from_slice(&self.bridge.to_bytes(params.bridge_l1));
@@ -643,34 +644,34 @@ impl SlabAkitaProof {
         out
     }
 
-    /// Decode a canonical [`SlabAkitaProof`]; returns `None` on bad magic, invalid params,
+    /// Decode a canonical [`SlabOuterLabProof`]; returns `None` on bad magic, invalid params,
     /// truncation, or trailing bytes.
-    pub fn from_bytes(params: &SlabAkitaParams, bytes: &[u8]) -> Option<Self> {
+    pub fn from_bytes(params: &SlabOuterLabParams, bytes: &[u8]) -> Option<Self> {
         params.check().ok()?;
-        let (magic, rest) = bytes.split_at_checked(SLAB_AKITA_MAGIC.len())?;
-        if magic != SLAB_AKITA_MAGIC {
+        let (magic, rest) = bytes.split_at_checked(SLAB_OUTERLAB_MAGIC.len())?;
+        if magic != SLAB_OUTERLAB_MAGIC {
             return None;
         }
-        let (root, rest) = rest.split_at_checked(params.akita.commit_wire_bytes())?;
-        let root = AkitaCommitment::from_wire_bytes(params.akita.shape.kappa_0, root)?;
+        let (root, rest) = rest.split_at_checked(params.outerlab.commit_wire_bytes())?;
+        let root = OuterLab71Commitment::from_wire_bytes(params.outerlab.shape.kappa_0, root)?;
         let (batch, rest) = rest.split_at_checked((2 * params.bit_vars + 1) * dsig_binfield::BIN_EXT_BYTES)?;
         let batch = ClaimBatchProof::from_bytes(params.bit_vars, batch)?;
         let (bridge, rest) = rest.split_at_checked(BridgeProof::byte_len_for(params.bridge_l1, params.bridge_l2()))?;
         let bridge = BridgeProof::from_bytes(params.bridge_l1, params.bridge_l2(), bridge)?;
-        let opening = AkitaProof::from_bytes(&params.akita, ColumnKind::Bit, rest)?;
+        let opening = OuterLab71Proof::from_bytes(&params.outerlab, ColumnKind::Bit, rest)?;
         Some(Self { root, batch, bridge, opening })
     }
 }
 
 /// Commit a `dsig-slab` [`Bits`] table (its layout's committed table: the dense table of the
-/// pieces when the layout is tiled) under [`SlabAkitaParams`] using `rng` and bind the parameters
+/// pieces when the layout is tiled) under [`SlabOuterLabParams`] using `rng` and bind the parameters
 /// and commitment root into `t` before any coprocessor runs.
-pub fn commit_slab_akita(
-    params: &SlabAkitaParams,
+pub fn commit_slab_outerlab(
+    params: &SlabOuterLabParams,
     table: &Bits<'_>,
     rng: &mut XofRng,
     t: &mut BinTranscript,
-) -> Result<SlabAkitaCommitState, WrapError> {
+) -> Result<SlabOuterLabCommitState, WrapError> {
     params.check()?;
     if table.layout.committed_vars() != params.bit_vars || table.words.len() != table.layout.words() {
         return Err(WrapError::Shape);
@@ -679,31 +680,31 @@ pub fn commit_slab_akita(
     let mut blinder_seed = [0u8; 32];
     rng.fill(&mut blinder_seed);
     let masks = sample_bridge_masks(params.bridge_l2(), rng);
-    let state = commit_bits_packed_with_mask(&params.akita, dense.as_deref().unwrap_or(table.words), masks, blinder_seed);
+    let state = commit_bits_packed_with_mask(&params.outerlab, dense.as_deref().unwrap_or(table.words), masks, blinder_seed);
     t.absorb_header(LABEL_SPINE_PARAMS, &params.descriptor());
     // `Ring71` elements packed at 61 bits a coefficient (`RING71_WIRE_BYTES` each), not whole words.
     t.absorb_header(LABEL_SPINE_ROOT, &state.root().to_wire_bytes());
-    Ok(SlabAkitaCommitState { state, dense })
+    Ok(SlabOuterLabCommitState { state, dense })
 }
 
-/// [`commit_slab_akita`] seeded from the OS CSPRNG (`XofRng::from_os()`).
-pub fn commit_slab_akita_os(
-    params: &SlabAkitaParams,
+/// [`commit_slab_outerlab`] seeded from the OS CSPRNG (`XofRng::from_os()`).
+pub fn commit_slab_outerlab_os(
+    params: &SlabOuterLabParams,
     table: &Bits<'_>,
     t: &mut BinTranscript,
-) -> Result<SlabAkitaCommitState, WrapError> {
+) -> Result<SlabOuterLabCommitState, WrapError> {
     let mut rng = XofRng::from_os().expect("OS CSPRNG unavailable");
-    commit_slab_akita(params, table, &mut rng, t)
+    commit_slab_outerlab(params, table, &mut rng, t)
 }
 
-/// Verifier-side binding matching [`commit_slab_akita`]: call before running coprocessor verifiers.
-pub fn bind_slab_akita(
-    params: &SlabAkitaParams,
-    root: &AkitaCommitment,
+/// Verifier-side binding matching [`commit_slab_outerlab`]: call before running coprocessor verifiers.
+pub fn bind_slab_outerlab(
+    params: &SlabOuterLabParams,
+    root: &OuterLab71Commitment,
     t: &mut BinTranscript,
 ) -> Result<(), WrapError> {
     params.check()?;
-    if root.0.len() != params.akita.shape.kappa_0 {
+    if root.0.len() != params.outerlab.shape.kappa_0 {
         return Err(WrapError::Shape);
     }
     t.absorb_header(LABEL_SPINE_PARAMS, &params.descriptor());
@@ -712,32 +713,32 @@ pub fn bind_slab_akita(
 }
 
 /// Discharge an arbitrary non-empty slice of `dsig-slab` [`Claim`]s (on the logical table of
-/// `table.layout`) against a committed [`SlabAkitaCommitState`] on the shared [`BinTranscript`].
+/// `table.layout`) against a committed [`SlabOuterLabCommitState`] on the shared [`BinTranscript`].
 ///
 /// Consumes `commit` by value so the commit-time one-time parity mask `mask_raw` cannot be reused
 /// across two openings.
-pub fn prove_slab_akita(
-    params: &SlabAkitaParams,
+pub fn prove_slab_outerlab(
+    params: &SlabOuterLabParams,
     table: &Bits<'_>,
-    commit: SlabAkitaCommitState,
+    commit: SlabOuterLabCommitState,
     claims: &[Claim],
     t: &mut BinTranscript,
-) -> Result<SlabAkitaProof, WrapError> {
-    prove_slab_akita_inner(params, table, commit, claims, None, t)
+) -> Result<SlabOuterLabProof, WrapError> {
+    prove_slab_outerlab_inner(params, table, commit, claims, None, t)
 }
 
-fn prove_slab_akita_inner(
-    params: &SlabAkitaParams,
+fn prove_slab_outerlab_inner(
+    params: &SlabOuterLabParams,
     table: &Bits<'_>,
-    commit: SlabAkitaCommitState,
+    commit: SlabOuterLabCommitState,
     claims: &[Claim],
     bound: Option<&BoundClaims>,
     t: &mut BinTranscript,
-) -> Result<SlabAkitaProof, WrapError> {
+) -> Result<SlabOuterLabProof, WrapError> {
     params.check()?;
     if table.layout.committed_vars() != params.bit_vars
         || table.words.len() != table.layout.words()
-        || commit.state.root().0.len() != params.akita.shape.kappa_0
+        || commit.state.root().0.len() != params.outerlab.shape.kappa_0
         || claims.is_empty()
         || claims.iter().any(|(z, _)| z.len() != table.layout.bit_vars())
     {
@@ -745,7 +746,7 @@ fn prove_slab_akita_inner(
     }
     t.absorb_header(LABEL_SPINE_OPEN, &params.descriptor());
     t.absorb_header(LABEL_SPINE_OPEN, &commit.state.root().to_wire_bytes());
-    let SlabAkitaCommitState { state, dense } = commit;
+    let SlabOuterLabCommitState { state, dense } = commit;
     let words = dense.as_deref().unwrap_or(table.words);
     let (batch, point) = match bound {
         Some(b) => prove_claim_batch_bound_in(b, table.layout, words, claims, t)?,
@@ -753,7 +754,7 @@ fn prove_slab_akita_inner(
     };
     let (root, value, opening, (bridge, form_val)) = state
         .open_once(
-            &params.akita,
+            &params.outerlab,
             t,
             |mask_raw, tr| {
                 let (bridge, form) = prove_bridge_with_masks(words, &point, params.bridge_l1, mask_raw, tr)?;
@@ -769,41 +770,41 @@ fn prove_slab_akita_inner(
             Err(pe) => WrapError::Proving(pe),
         })?;
     debug_assert_eq!(value, form_val);
-    Ok(SlabAkitaProof { root, batch, bridge, opening })
+    Ok(SlabOuterLabProof { root, batch, bridge, opening })
 }
 
-/// Verify a [`SlabAkitaProof`] discharging `claims` on the committed table itself against
+/// Verify a [`SlabOuterLabProof`] discharging `claims` on the committed table itself against
 /// `expected_root` on the shared [`BinTranscript`].
-pub fn verify_slab_akita(
-    params: &SlabAkitaParams,
-    expected_root: &AkitaCommitment,
+pub fn verify_slab_outerlab(
+    params: &SlabOuterLabParams,
+    expected_root: &OuterLab71Commitment,
     claims: &[Claim],
-    proof: &SlabAkitaProof,
+    proof: &SlabOuterLabProof,
     t: &mut BinTranscript,
 ) -> Result<(), WrapError> {
-    verify_slab_akita_in(params, &Identity(params.bit_vars), expected_root, claims, proof, t)
+    verify_slab_outerlab_in(params, &Identity(params.bit_vars), expected_root, claims, proof, t)
 }
 
-/// [`verify_slab_akita`] for claims on the table `view` makes of the committed table (a
+/// [`verify_slab_outerlab`] for claims on the table `view` makes of the committed table (a
 /// [`Layout`]'s logical table).
-pub fn verify_slab_akita_in<V: ClaimView + ?Sized>(
-    params: &SlabAkitaParams,
+pub fn verify_slab_outerlab_in<V: ClaimView + ?Sized>(
+    params: &SlabOuterLabParams,
     view: &V,
-    expected_root: &AkitaCommitment,
+    expected_root: &OuterLab71Commitment,
     claims: &[Claim],
-    proof: &SlabAkitaProof,
+    proof: &SlabOuterLabProof,
     t: &mut BinTranscript,
 ) -> Result<(), WrapError> {
-    verify_slab_akita_inner(params, view, expected_root, claims, None, proof, t)
+    verify_slab_outerlab_inner(params, view, expected_root, claims, None, proof, t)
 }
 
-fn verify_slab_akita_inner<V: ClaimView + ?Sized>(
-    params: &SlabAkitaParams,
+fn verify_slab_outerlab_inner<V: ClaimView + ?Sized>(
+    params: &SlabOuterLabParams,
     view: &V,
-    expected_root: &AkitaCommitment,
+    expected_root: &OuterLab71Commitment,
     claims: &[Claim],
     bound: Option<&BoundClaims>,
-    proof: &SlabAkitaProof,
+    proof: &SlabOuterLabProof,
     t: &mut BinTranscript,
 ) -> Result<(), WrapError> {
     params.check()?;
@@ -812,7 +813,7 @@ fn verify_slab_akita_inner<V: ClaimView + ?Sized>(
     }
     if claims.is_empty()
         || view.committed_vars() != params.bit_vars
-        || proof.root.0.len() != params.akita.shape.kappa_0
+        || proof.root.0.len() != params.outerlab.shape.kappa_0
         || claims.iter().any(|(z, _)| z.len() != view.claim_vars())
     {
         return Err(WrapError::Shape);
@@ -826,7 +827,7 @@ fn verify_slab_akita_inner<V: ClaimView + ?Sized>(
     let form = verify_bridge(&point, value, params.bridge_l1, &proof.bridge, t)?;
     let mc = BridgeMaskClaim { eta_powers: &form.eta_powers, mask_eval: form.mask_eval };
     verify_open_linear_with_mask(
-        &params.akita,
+        &params.outerlab,
         &proof.root,
         &form,
         form.value,
@@ -839,22 +840,22 @@ fn verify_slab_akita_inner<V: ClaimView + ?Sized>(
     .map_err(WrapError::Opening)
 }
 
-/// High-level `dsig-slab` prover driver backed by [`SlabAkitaProof`] instead of `BinPcs`.
-pub struct SlabAkitaProver {
-    params: SlabAkitaParams,
+/// High-level `dsig-slab` prover driver backed by [`SlabOuterLabProof`] instead of `BinPcs`.
+pub struct SlabOuterLabProver {
+    params: SlabOuterLabParams,
     layout: Layout,
     words: Vec<u64>,
-    commit: SlabAkitaCommitState,
+    commit: SlabOuterLabCommitState,
     claims: Vec<Claim>,
     bound_claims: BoundClaims,
     runs: usize,
 }
 
-impl SlabAkitaProver {
+impl SlabOuterLabProver {
     /// Commit the logical table `words` (length `layout.words()`; under a tiled layout its
-    /// committed table), bind `statement` and the Akita root into `t`.
+    /// committed table), bind `statement` and the OuterLab71 root into `t`.
     pub fn commit(
-        params: SlabAkitaParams,
+        params: SlabOuterLabParams,
         layout: Layout,
         words: Vec<u64>,
         statement: &[u8],
@@ -866,7 +867,7 @@ impl SlabAkitaProver {
         }
         t.absorb_header(LABEL_SPINE_STATEMENT, statement);
         let bits = Bits { layout: &layout, words: &words };
-        let commit = commit_slab_akita(&params, &bits, rng, t)?;
+        let commit = commit_slab_outerlab(&params, &bits, rng, t)?;
         Ok(Self { params, layout, words, commit, claims: Vec::new(), bound_claims: BoundClaims::empty(), runs: 0 })
     }
 
@@ -874,7 +875,7 @@ impl SlabAkitaProver {
         &self.layout
     }
 
-    pub fn root(&self) -> &AkitaCommitment {
+    pub fn root(&self) -> &OuterLab71Commitment {
         self.commit.root()
     }
 
@@ -896,29 +897,29 @@ impl SlabAkitaProver {
         self.claims.extend(added);
     }
 
-    /// Discharge all collected claims into one compressed [`SlabAkitaProof`].
-    pub fn open(self, t: &mut BinTranscript) -> Result<SlabAkitaProof, WrapError> {
+    /// Discharge all collected claims into one compressed [`SlabOuterLabProof`].
+    pub fn open(self, t: &mut BinTranscript) -> Result<SlabOuterLabProof, WrapError> {
         let bits = Bits { layout: &self.layout, words: &self.words };
-        prove_slab_akita_inner(&self.params, &bits, self.commit, &self.claims, Some(&self.bound_claims), t)
+        prove_slab_outerlab_inner(&self.params, &bits, self.commit, &self.claims, Some(&self.bound_claims), t)
     }
 }
 
-/// High-level `dsig-slab` verifier driver matching [`SlabAkitaProver`].
-pub struct SlabAkitaVerifier {
-    params: SlabAkitaParams,
+/// High-level `dsig-slab` verifier driver matching [`SlabOuterLabProver`].
+pub struct SlabOuterLabVerifier {
+    params: SlabOuterLabParams,
     layout: Layout,
-    root: AkitaCommitment,
+    root: OuterLab71Commitment,
     claims: Vec<Claim>,
     bound_claims: BoundClaims,
     runs: usize,
 }
 
-impl SlabAkitaVerifier {
+impl SlabOuterLabVerifier {
     /// Bind `statement` and `root` into `t` before running coprocessor verifiers.
     pub fn new(
-        params: SlabAkitaParams,
+        params: SlabOuterLabParams,
         layout: Layout,
-        root: &AkitaCommitment,
+        root: &OuterLab71Commitment,
         statement: &[u8],
         t: &mut BinTranscript,
     ) -> Result<Self, WrapError> {
@@ -926,11 +927,11 @@ impl SlabAkitaVerifier {
             return Err(WrapError::Shape);
         }
         t.absorb_header(LABEL_SPINE_STATEMENT, statement);
-        bind_slab_akita(&params, root, t)?;
+        bind_slab_outerlab(&params, root, t)?;
         Ok(Self { params, layout, root: root.clone(), claims: Vec::new(), bound_claims: BoundClaims::empty(), runs: 0 })
     }
 
-    pub fn root(&self) -> &AkitaCommitment {
+    pub fn root(&self) -> &OuterLab71Commitment {
         &self.root
     }
 
@@ -952,10 +953,10 @@ impl SlabAkitaVerifier {
     }
 
     /// Verify `opening` against the bound root and every recorded claim.
-    pub fn finish(self, opening: &SlabAkitaProof, t: &mut BinTranscript) -> Result<(), WrapError> {
+    pub fn finish(self, opening: &SlabOuterLabProof, t: &mut BinTranscript) -> Result<(), WrapError> {
         if opening.root != self.root {
             return Err(WrapError::RootMismatch);
         }
-        verify_slab_akita_inner(&self.params, &self.layout, &self.root, &self.claims, Some(&self.bound_claims), opening, t)
+        verify_slab_outerlab_inner(&self.params, &self.layout, &self.root, &self.claims, Some(&self.bound_claims), opening, t)
     }
 }

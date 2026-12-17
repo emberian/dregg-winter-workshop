@@ -2,7 +2,7 @@
 //! compressor (`labinius71.rs`).
 //!
 //! Replaces the `Ring71` bit-table commitment, degree-3 `ZeroCheck::Bool`, and `O(2^N)` parity
-//! bridge of [`crate::wrap::SlabAkitaProver`] with a 2-tier inert-2 cyclotomic lattice hierarchy:
+//! bridge of [`crate::wrap::SlabOuterLabProver`] with a 2-tier inert-2 cyclotomic lattice hierarchy:
 //!
 //! 1. **Tier-0 (`R_243 = Z[X] / Phi_243(X)`, `Phi_243(X) = X^162 + X^81 + 1`)**:
 //!    - Because `ord_243(2) = phi(243) = 162`, `Phi_243(X)` is irreducible over `F_2`, so
@@ -59,7 +59,7 @@ use dsig_field::fp::{Fp, P};
 use dsig_field::par;
 use dsig_field::rng::XofRng;
 use dsig_field::transcript::{Transcript, WordChannel};
-use dsig_lattice_pcs::commit::AkitaCommitment;
+use dsig_lattice_pcs::commit::OuterLab71Commitment;
 use dsig_lattice_pcs::jl::{JL_COPIES, ProveError, TailError, ceil_sqrt, jl_proven_sq};
 use dsig_lattice_pcs::lnp_lite::{
     LnpLiteCrs, LnpLiteProof, LnpLiteShape, LnpLiteStats, LnpSegment, LnpStatement,
@@ -1702,7 +1702,7 @@ impl SlabLaBinius71Bytes {
 /// Compressed 2-tier `LaBinius (R_243)` -> `Ring71 OuterLab` proof discharging `dsig-slab` claims.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlabLaBinius71Proof {
-    pub root: AkitaCommitment,
+    pub root: OuterLab71Commitment,
     pub batch: ClaimBatchProof,
     pub ring_switch: RingSwitchProof,
     pub row_evals: Vec<Gf162>,
@@ -1804,7 +1804,7 @@ impl SlabLaBinius71Proof {
             return None;
         }
         let (root_b, rest) = rest.split_at_checked(params.shape.commit_wire_bytes())?;
-        let root = AkitaCommitment::from_wire_bytes(params.shape.kappa_root, root_b)?;
+        let root = OuterLab71Commitment::from_wire_bytes(params.shape.kappa_root, root_b)?;
         let (batch_b, rest) = rest.split_at_checked((2 * params.bit_vars + 1) * BIN_EXT_BYTES)?;
         let batch = ClaimBatchProof::from_bytes(params.bit_vars, batch_b)?;
         let (rs_b, rest) = rest.split_at_checked(RingSwitchProof::byte_len_for(params.bit_vars))?;
@@ -1916,13 +1916,13 @@ pub struct SlabLaBinius71CommitState {
     /// Decomposed digits of `mask_raw` packed into `Ring71Coeff` rings.
     g_m: Vec<Ring71Coeff>,
     /// Compact `Ring71` root commitment `B * (g_t || blinders || g_m)`.
-    root: AkitaCommitment,
+    root: OuterLab71Commitment,
     /// Exact count of nonzero bit additions performed in Tier-0 leaf commitment (`0` muls!).
     tier0_adds: usize,
 }
 
 impl SlabLaBinius71CommitState {
-    pub fn root(&self) -> &AkitaCommitment {
+    pub fn root(&self) -> &OuterLab71Commitment {
         &self.root
     }
 
@@ -1979,7 +1979,7 @@ fn finish_root_from_tier0(
         blinders,
         mask_raw,
         g_m,
-        root: AkitaCommitment(root_vec),
+        root: OuterLab71Commitment(root_vec),
         tier0_adds,
     }
 }
@@ -2306,7 +2306,7 @@ fn build_round0_extra_traces<T: WordChannel>(
 /// `sum_{r < kappa_root} alpha^{r+1} (B[r] * root_w) + sum_{t < 3} gamma_t * <l_tr[t], W_1>`.
 fn build_round0_aggregated_lane(
     params: &SlabLaBinius71Params,
-    root: &AkitaCommitment,
+    root: &OuterLab71Commitment,
     alpha: &Ring71Ntt,
     gammas: &[[Fp; 3]; JL_COPIES],
     ws: &[Vec<Fp>; JL_COPIES],
@@ -2673,7 +2673,7 @@ pub fn commit_slab_labinius71_os(
 /// Verifier-side binding matching [`commit_slab_labinius71`]: call before running coprocessors.
 pub fn bind_slab_labinius71(
     params: &SlabLaBinius71Params,
-    root: &AkitaCommitment,
+    root: &OuterLab71Commitment,
     t: &mut BinTranscript,
 ) -> Result<(), LaBinius71Error> {
     params.check()?;
@@ -2723,7 +2723,7 @@ pub fn prove_slab_labinius71_raw_leaves(
 /// [`BinTranscript`].
 pub fn verify_slab_labinius71(
     params: &SlabLaBinius71Params,
-    expected_root: &AkitaCommitment,
+    expected_root: &OuterLab71Commitment,
     claims: &[Claim],
     proof: &SlabLaBinius71Proof,
     t: &mut BinTranscript,
@@ -2733,7 +2733,7 @@ pub fn verify_slab_labinius71(
 
 fn verify_slab_labinius71_inner(
     params: &SlabLaBinius71Params,
-    expected_root: &AkitaCommitment,
+    expected_root: &OuterLab71Commitment,
     claims: &[Claim],
     bound: Option<&BoundClaims>,
     proof: &SlabLaBinius71Proof,
@@ -2860,7 +2860,7 @@ impl SlabLaBinius71Prover {
         &self.layout
     }
 
-    pub fn root(&self) -> &AkitaCommitment {
+    pub fn root(&self) -> &OuterLab71Commitment {
         self.commit.root()
     }
 
@@ -2895,7 +2895,7 @@ impl SlabLaBinius71Prover {
 pub struct SlabLaBinius71Verifier {
     params: SlabLaBinius71Params,
     layout: Layout,
-    root: AkitaCommitment,
+    root: OuterLab71Commitment,
     claims: Vec<Claim>,
     bound_claims: BoundClaims,
     runs: usize,
@@ -2906,7 +2906,7 @@ impl SlabLaBinius71Verifier {
     pub fn new(
         params: SlabLaBinius71Params,
         layout: Layout,
-        root: &AkitaCommitment,
+        root: &OuterLab71Commitment,
         statement: &[u8],
         t: &mut BinTranscript,
     ) -> Result<Self, LaBinius71Error> {
@@ -2918,7 +2918,7 @@ impl SlabLaBinius71Verifier {
         Ok(Self { params, layout, root: root.clone(), claims: Vec::new(), bound_claims: BoundClaims::empty(), runs: 0 })
     }
 
-    pub fn root(&self) -> &AkitaCommitment {
+    pub fn root(&self) -> &OuterLab71Commitment {
         &self.root
     }
 
@@ -4099,12 +4099,12 @@ pub struct SlabLaBinius71ZkCommitState {
     blinders: Vec<Ring71Coeff>,
     mask_raw: [i64; R243_DEG],
     g_m: Vec<Ring71Coeff>,
-    root: AkitaCommitment,
+    root: OuterLab71Commitment,
     tier0_adds: usize,
 }
 
 impl SlabLaBinius71ZkCommitState {
-    pub fn root(&self) -> &AkitaCommitment {
+    pub fn root(&self) -> &OuterLab71Commitment {
         &self.root
     }
 
@@ -4152,11 +4152,11 @@ impl SlabLaBinius71ZkBytes {
 /// scope note for exactly what is simulated and the two statistical terms).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlabLaBinius71ZkProof {
-    pub root: AkitaCommitment,
+    pub root: OuterLab71Commitment,
     /// Optional hiding `Ring71` commitment to coprocessor `MaskBank` + sparse `b = 1` blinding
     /// prefix (`Some` iff `params.shape.cop_bits_len > 0`).
-    pub u_cop_commit: Option<AkitaCommitment>,
-    pub u_zk_commit: AkitaCommitment,
+    pub u_cop_commit: Option<OuterLab71Commitment>,
+    pub u_zk_commit: OuterLab71Commitment,
     pub batch_mask_sum: BinExt,
     pub batch_rounds: Vec<[BinExt; 2]>,
     pub masked_s_evals: [BinExt; R243_LEAF_BITS],
@@ -4235,15 +4235,15 @@ impl SlabLaBinius71ZkProof {
             return None;
         }
         let (root_b, rest) = rest.split_at_checked(s.commit_wire_bytes())?;
-        let root = AkitaCommitment::from_wire_bytes(s.kappa_root, root_b)?;
+        let root = OuterLab71Commitment::from_wire_bytes(s.kappa_root, root_b)?;
         let (u_cop_commit, rest) = if s.cop_bits_len > 0 {
             let (cop_b, rest) = rest.split_at_checked(s.commit_wire_bytes())?;
-            (Some(AkitaCommitment::from_wire_bytes(s.kappa_root, cop_b)?), rest)
+            (Some(OuterLab71Commitment::from_wire_bytes(s.kappa_root, cop_b)?), rest)
         } else {
             (None, rest)
         };
         let (uzk_b, rest) = rest.split_at_checked(s.commit_wire_bytes())?;
-        let u_zk_commit = AkitaCommitment::from_wire_bytes(s.kappa_root, uzk_b)?;
+        let u_zk_commit = OuterLab71Commitment::from_wire_bytes(s.kappa_root, uzk_b)?;
 
         let (bms_b, rest) = rest.split_at_checked(BIN_EXT_BYTES)?;
         let batch_mask_sum = BinExt::from_bytes(bms_b.try_into().ok()?);
@@ -4406,7 +4406,7 @@ fn finish_zk_root_from_tier0(
         blinders,
         mask_raw,
         g_m,
-        root: AkitaCommitment(root_vec),
+        root: OuterLab71Commitment(root_vec),
         tier0_adds,
     }
 }
@@ -4469,7 +4469,7 @@ pub fn commit_slab_labinius71_zk_os(
 /// Verifier-side binding matching [`commit_slab_labinius71_zk`].
 pub fn bind_slab_labinius71_zk(
     params: &SlabLaBinius71ZkParams,
-    root: &AkitaCommitment,
+    root: &OuterLab71Commitment,
     t: &mut BinTranscript,
 ) -> Result<(), LaBinius71Error> {
     params.check()?;
@@ -5036,9 +5036,9 @@ fn build_zk_round0_extra_traces<T: WordChannel>(
 /// into one `<lin, W_1> = rhs`.
 fn build_zk_w1_relation(
     params: &SlabLaBinius71ZkParams,
-    root: &AkitaCommitment,
-    u_zk_commit: &AkitaCommitment,
-    u_cop_commit: Option<&AkitaCommitment>,
+    root: &OuterLab71Commitment,
+    u_zk_commit: &OuterLab71Commitment,
+    u_cop_commit: Option<&OuterLab71Commitment>,
     alpha: &Ring71Ntt,
 ) -> (Vec<Ring71Ntt>, Ring71Coeff) {
     let s = &params.shape;
@@ -5050,7 +5050,7 @@ fn build_zk_w1_relation(
     let len_cop = s.len_cop_witness();
     let mut cur = *alpha;
     let mut rhs_acc = Ring71Acc::ZERO;
-    let mut pows = |commit: &AkitaCommitment, acc: &mut Ring71Acc| -> Vec<Ring71Ntt> {
+    let mut pows = |commit: &OuterLab71Commitment, acc: &mut Ring71Acc| -> Vec<Ring71Ntt> {
         (0..s.kappa_root)
             .map(|r| {
                 let w = cur;
@@ -5093,9 +5093,9 @@ fn build_zk_w1_relation(
 #[allow(clippy::too_many_arguments)]
 fn zk_w1_statement<T: WordChannel>(
     params: &SlabLaBinius71ZkParams,
-    root: &AkitaCommitment,
-    u_zk_commit: &AkitaCommitment,
-    u_cop_commit: Option<&AkitaCommitment>,
+    root: &OuterLab71Commitment,
+    u_zk_commit: &OuterLab71Commitment,
+    u_cop_commit: Option<&OuterLab71Commitment>,
     c_rows: &[[i8; R243_DEG]],
     beta_col: &[Gf162],
     omega_hat: &[Gf162],
@@ -5119,7 +5119,7 @@ fn zk_w1_statement<T: WordChannel>(
 /// Optional prover-side coprocessor witness (`blind_prefix` + `MaskBank`) discharged inside one
 /// `SLBZ` v2 proof alongside `ZkClaim`s on the `(bit_vars + 1)`-variable `ZkBits` table.
 struct CopOpenWitness<'a> {
-    u_cop_commit: AkitaCommitment,
+    u_cop_commit: OuterLab71Commitment,
     cop_bits: &'a [u8],
     cop_bit_rings: Vec<Ring71Coeff>,
     blinders_cop: Vec<Ring71Coeff>,
@@ -5130,7 +5130,7 @@ struct CopOpenWitness<'a> {
 
 /// Optional verifier-side coprocessor claims (hidden claims + `MaskBank` `SparseQuery`s).
 struct CopVerifyClaims<'a> {
-    expected_cop_commit: &'a AkitaCommitment,
+    expected_cop_commit: &'a OuterLab71Commitment,
     cop_mask_slots: usize,
     hidden_claims: &'a [(Vec<BinExt>, Hid)],
     mask_queries: &'a [SparseQuery],
@@ -5238,7 +5238,7 @@ fn prove_zk_core(
     for b in &blinders_zk {
         zk_w_ntt.push(b.to_ntt());
     }
-    let u_zk_commit = AkitaCommitment(par::map_range(s.kappa_root, 1, |r| {
+    let u_zk_commit = OuterLab71Commitment(par::map_range(s.kappa_root, 1, |r| {
         dot71(&params.inner.zk_b_ntt[r], &zk_w_ntt)
     }));
     t.absorb_header(LABEL_ZK_UZK, &u_zk_commit.to_wire_bytes());
@@ -5863,7 +5863,7 @@ pub fn prove_slab_labinius71_zk_raw_leaves(
 /// Verify a [`SlabLaBinius71ZkProof`] (`SLBZ` v2) against `expected_root` and `claims`.
 pub fn verify_slab_labinius71_zk(
     params: &SlabLaBinius71ZkParams,
-    expected_root: &AkitaCommitment,
+    expected_root: &OuterLab71Commitment,
     claims: &[Claim],
     proof: &SlabLaBinius71ZkProof,
     t: &mut BinTranscript,
@@ -5873,7 +5873,7 @@ pub fn verify_slab_labinius71_zk(
 
 fn verify_slab_labinius71_zk_inner(
     params: &SlabLaBinius71ZkParams,
-    expected_root: &AkitaCommitment,
+    expected_root: &OuterLab71Commitment,
     claims: &[Claim],
     cop: Option<CopVerifyClaims<'_>>,
     proof: &SlabLaBinius71ZkProof,
@@ -6147,7 +6147,7 @@ impl SlabLaBinius71ZkProver {
         &self.layout
     }
 
-    pub fn root(&self) -> &AkitaCommitment {
+    pub fn root(&self) -> &OuterLab71Commitment {
         self.commit.root()
     }
 
@@ -6194,7 +6194,7 @@ impl SlabLaBinius71ZkProver {
 pub struct SlabLaBinius71ZkVerifier {
     params: SlabLaBinius71ZkParams,
     layout: Layout,
-    root: AkitaCommitment,
+    root: OuterLab71Commitment,
     claims: Vec<Claim>,
     runs: usize,
 }
@@ -6203,7 +6203,7 @@ impl SlabLaBinius71ZkVerifier {
     pub fn new(
         params: SlabLaBinius71ZkParams,
         layout: Layout,
-        root: &AkitaCommitment,
+        root: &OuterLab71Commitment,
         statement: &[u8],
         t: &mut BinTranscript,
     ) -> Result<Self, LaBinius71Error> {
@@ -6215,7 +6215,7 @@ impl SlabLaBinius71ZkVerifier {
         Ok(Self { params, layout, root: root.clone(), claims: Vec::new(), runs: 0 })
     }
 
-    pub fn root(&self) -> &AkitaCommitment {
+    pub fn root(&self) -> &OuterLab71Commitment {
         &self.root
     }
 
@@ -6286,7 +6286,7 @@ pub struct ZkSlabLaBinius71Prover {
     layout: Layout,
     data_words: Vec<u64>,
     commit: SlabLaBinius71ZkCommitState,
-    u_cop_commit: AkitaCommitment,
+    u_cop_commit: OuterLab71Commitment,
     cop_bits: Vec<u8>,
     cop_bit_rings: Vec<Ring71Coeff>,
     blinders_cop: Vec<Ring71Coeff>,
@@ -6352,7 +6352,7 @@ impl ZkSlabLaBinius71Prover {
         for b in &blinders_cop {
             cop_w_ntt.push(b.to_ntt());
         }
-        let u_cop_commit = AkitaCommitment(par::map_range(s.kappa_root, 1, |r| {
+        let u_cop_commit = OuterLab71Commitment(par::map_range(s.kappa_root, 1, |r| {
             dot71(&params.inner.cop_b_ntt[r], &cop_w_ntt)
         }));
 
@@ -6384,11 +6384,11 @@ impl ZkSlabLaBinius71Prover {
         &self.params
     }
 
-    pub fn root(&self) -> &AkitaCommitment {
+    pub fn root(&self) -> &OuterLab71Commitment {
         self.commit.root()
     }
 
-    pub fn cop_commit(&self) -> &AkitaCommitment {
+    pub fn cop_commit(&self) -> &OuterLab71Commitment {
         &self.u_cop_commit
     }
 
@@ -6450,8 +6450,8 @@ impl ZkSlabLaBinius71Prover {
 pub struct ZkSlabLaBinius71Verifier {
     params: SlabLaBinius71ZkParams,
     layout: Layout,
-    root: AkitaCommitment,
-    u_cop_commit: AkitaCommitment,
+    root: OuterLab71Commitment,
+    u_cop_commit: OuterLab71Commitment,
     cop_mask_slots: usize,
     shapes: Vec<HiddenShape>,
     slot_bases: Vec<usize>,
@@ -7266,12 +7266,12 @@ impl AggregatedLaBinius71Params {
 /// binding, not hiding, and equal tables give equal roots.
 pub struct AggregatedClientCommitState {
     tier0: Vec<Vec<Vec<[i16; R243_DEG]>>>,
-    root: AkitaCommitment,
+    root: OuterLab71Commitment,
     tier0_adds: usize,
 }
 
 impl AggregatedClientCommitState {
-    pub fn root(&self) -> &AkitaCommitment {
+    pub fn root(&self) -> &OuterLab71Commitment {
         &self.root
     }
 
@@ -7283,7 +7283,7 @@ impl AggregatedClientCommitState {
 /// Public per-client Tier-0 opening transcript shipped inside [`AggregatedLaBinius71Proof`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tier0ClientTranscript {
-    pub root: AkitaCommitment,
+    pub root: OuterLab71Commitment,
     pub batch: ClaimBatchProof,
     pub ring_switch: RingSwitchProof,
     pub row_evals: Vec<Gf162>,
@@ -7315,7 +7315,7 @@ impl Tier0ClientTranscript {
     fn take_bytes<'a>(params: &AggregatedLaBinius71Params, bytes: &'a [u8]) -> Option<(Self, &'a [u8])> {
         let s = &params.shape;
         let (root_b, rest) = bytes.split_at_checked(s.commit_wire_bytes())?;
-        let root = AkitaCommitment::from_wire_bytes(s.kappa_root, root_b)?;
+        let root = OuterLab71Commitment::from_wire_bytes(s.kappa_root, root_b)?;
         let (batch_b, rest) = rest.split_at_checked((2 * params.bit_vars + 1) * BIN_EXT_BYTES)?;
         let batch = ClaimBatchProof::from_bytes(params.bit_vars, batch_b)?;
         let (rs_b, rest) = rest.split_at_checked(RingSwitchProof::byte_len_for(params.bit_vars))?;
@@ -7356,7 +7356,7 @@ impl core::fmt::Debug for Tier0FoldedSubmission {
 }
 
 impl Tier0FoldedSubmission {
-    pub fn root(&self) -> &AkitaCommitment {
+    pub fn root(&self) -> &OuterLab71Commitment {
         &self.transcript.root
     }
 
@@ -7558,7 +7558,7 @@ impl AggregatedLaBinius71Proof {
 fn agg_tier0_root(
     params: &AggregatedLaBinius71Params,
     tier0: &[Vec<Vec<[i16; R243_DEG]>>],
-) -> (Vec<Ring71Coeff>, AkitaCommitment) {
+) -> (Vec<Ring71Coeff>, OuterLab71Commitment) {
     let s = &params.shape;
     let flat_t: Vec<i64> = tier0
         .iter()
@@ -7566,7 +7566,7 @@ fn agg_tier0_root(
         .collect();
     let g_t = decompose_scalars_into_ring71(&flat_t, s.b_t, s.d_t, s.rings_gt());
     let root_w_ntt: Vec<Ring71Ntt> = par::map_range(g_t.len(), 32, |i| g_t[i].to_ntt());
-    let root = AkitaCommitment(par::map_range(s.kappa_root, 1, |r| {
+    let root = OuterLab71Commitment(par::map_range(s.kappa_root, 1, |r| {
         dot71(&params.inner.root_b_ntt[r], &root_w_ntt)
     }));
     (g_t, root)
@@ -7611,7 +7611,7 @@ pub fn commit_tier0_for_aggregation(
 /// Verifier/aggregator-side binding matching [`commit_tier0_for_aggregation`].
 pub fn bind_tier0_for_aggregation(
     params: &AggregatedLaBinius71Params,
-    root: &AkitaCommitment,
+    root: &OuterLab71Commitment,
     t: &mut BinTranscript,
 ) -> Result<(), LaBinius71Error> {
     params.check()?;
@@ -7776,7 +7776,7 @@ struct VerifiedClientTier0 {
 
 fn verify_tier0_client_transcript(
     params: &AggregatedLaBinius71Params,
-    expected_root: &AkitaCommitment,
+    expected_root: &OuterLab71Commitment,
     claims: &[Claim],
     tr_client: &Tier0ClientTranscript,
     t: &mut BinTranscript,
@@ -8335,7 +8335,7 @@ pub fn aggregate_valid_subset(
 /// [`LaBinius71Error::Client`] with its batch index. Returns the verified batch indices.
 pub fn verify_aggregated_labinius71_subset(
     params: &AggregatedLaBinius71Params,
-    expected_roots: &[AkitaCommitment],
+    expected_roots: &[OuterLab71Commitment],
     client_claims: &[&[Claim]],
     proof: &AggregatedLaBinius71Proof,
     client_transcripts: &mut [BinTranscript],
@@ -8397,7 +8397,7 @@ pub fn verify_aggregated_labinius71_subset(
 /// [`verify_aggregated_labinius71_subset`] to accept them.
 pub fn verify_aggregated_labinius71(
     params: &AggregatedLaBinius71Params,
-    expected_roots: &[AkitaCommitment],
+    expected_roots: &[OuterLab71Commitment],
     client_claims: &[&[Claim]],
     proof: &AggregatedLaBinius71Proof,
     client_transcripts: &mut [BinTranscript],
@@ -8844,8 +8844,8 @@ mod tests {
             let s = &params.shape;
             let mut rng = XofRng::from_seed([0x5b ^ tier as u8; 32]);
             let mut rand_ring = || Ring71Coeff(core::array::from_fn(|_| rng.fp()));
-            let root = AkitaCommitment((0..s.kappa_root).map(|_| rand_ring()).collect());
-            let u_zk = AkitaCommitment((0..s.kappa_root).map(|_| rand_ring()).collect());
+            let root = OuterLab71Commitment((0..s.kappa_root).map(|_| rand_ring()).collect());
+            let u_zk = OuterLab71Commitment((0..s.kappa_root).map(|_| rand_ring()).collect());
             let mut coins = Transcript::new(b"slbz-v2-hvzk-coins");
             let c_rows = sample_r243_chals_zk(&mut coins, s.m_rows);
             let mut g = || Gf162::from_raw_masked([rng.next_u64(), rng.next_u64(), rng.next_u64()]);

@@ -4,12 +4,12 @@
 
 use dsig_binfield::BinExt;
 use dsig_compress::{
-    SLAB_CIRCUIT_SLBZ_MAGIC, SlabAkitaCommitState, SlabCircuitSlbzError, SlabCircuitSlbzProof,
+    SLAB_CIRCUIT_SLBZ_MAGIC, SlabOuterLabCommitState, SlabCircuitSlbzError, SlabCircuitSlbzProof,
     SlabLaBinius71CommitState, SlabLaBinius71ZkCommitState, prove_slab_circuit_slbz_v2,
     slab_circuit_slbz_params, verify_slab_circuit_slbz_v2,
 };
 use dsig_field::rng::XofRng;
-use dsig_lattice_pcs::commit::AkitaMaskedProverState;
+use dsig_lattice_pcs::commit::OuterLab71MaskedProverState;
 use dsig_lattice_pcs::ring71::{Ring71Coeff, SecurityTier};
 use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitError};
 
@@ -244,12 +244,12 @@ fn one_time_commit_states_are_non_clone_and_opaque() {
     fn _accept_once(
         _a: SlabLaBinius71CommitState,
         _b: SlabLaBinius71ZkCommitState,
-        _c: SlabAkitaCommitState,
-        _d: AkitaMaskedProverState,
+        _c: SlabOuterLabCommitState,
+        _d: OuterLab71MaskedProverState,
     ) {
     }
     AssertNotClone::<SlabLaBinius71CommitState>::check();
     AssertNotClone::<SlabLaBinius71ZkCommitState>::check();
-    AssertNotClone::<SlabAkitaCommitState>::check();
-    AssertNotClone::<AkitaMaskedProverState>::check();
+    AssertNotClone::<SlabOuterLabCommitState>::check();
+    AssertNotClone::<OuterLab71MaskedProverState>::check();
 }
