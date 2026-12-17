@@ -172,7 +172,7 @@ theorem run_shards {init : State} {log : Log} {t : List Word}
     simp only [List.length_append, la, lb, steps]
     omega
 
-variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {k : Keys ι} {p : Play ι}
+variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {k : KeyList ι} {p : Play ι}
   {e : Experiment A ι} {a : A} {f : Frame} {κ : Kind}
   {count : CycleCounter.Counter} {coins : List LineFold.E}
 

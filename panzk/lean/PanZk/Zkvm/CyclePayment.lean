@@ -271,7 +271,7 @@ theorem executed_path {init : State} {es : List Entry} {t : List Word}
     simp only [List.length_append, List.length_cons, len, Ops.calls, List.length_nil]
     omega
 
-variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {k : Keys ι} {p : Play ι}
+variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {k : KeyList ι} {p : Play ι}
   {e : Experiment A ι} {a : A} {f : Frame} {κ : Kind}
   {count : CycleCounter.Counter} {coins : List LineFold.E}
 

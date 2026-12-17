@@ -1,20 +1,25 @@
-import PanZk.Zkvm.LineFold
-import PanZk.Zkvm.CycleCounter
+import PanZk.Zkvm.CycleKeyList
 import PanZk.Zkvm.WordCompile
 
 /-! # Induction for recursive trees of a registered program
 
-One construction: a leaf key (Base), a Step key that verifies one child
-and two Join keys that verify several, a five-word size, line folds
-carrying one claim per receipt, a registered step program and a registered
-join program. The two Join keys apply the same join program and differ in
+One construction: a list of keys (`CycleKeyList.KeyList`) indexed by the
+kind word a receipt states (`Kind.index`): a leaf key (Base, 0), a Step key
+that verifies one child (1) and two Join keys that verify several (2, 3), a
+five-word size, line folds carrying one claim per receipt, a registered
+step program and a registered join program. A fresh claim's selector
+coordinates are the bits of its child's kind (`Link.flag`), so the one
+carried claim on the blended maps binds each child to the key its kind
+names. A chain registration is the list of the first two keys over one
+selector, a tree registration the list of all four over two; a kind the
+list does not have (`KeyList.Has`) has no shells to account for. The two Join keys apply the same join program and differ in
 how they open their children (`Opening`): one verifies each child's own
 opening, so its children are closed receipts anyone may hold; the other
 verifies one opening of all its children's committed tables, which only a
 prover that still holds those tables can produce.
 
 The arity of a Join is data of the registration, as its kind is:
-`Keys.fan o` is the number of children of the Join key with opening `o`.
+`KeyList.fan o` is the number of children of the Join key with opening `o`.
 A Join of `n` children proves in one node a left comb (`Comb`) of `n - 1`
 applications of the same binary join program: the first joins children
 one and two, each later one joins the previous result with the next child.
@@ -58,8 +63,9 @@ relations are the satisfaction of the emitted circuits.
 -/
 namespace PanZk.Zkvm.CycleSound
 open Dsig.Piop Dsig.Category Dsig.BinField
-open PanZk.Zkvm.LineFold PanZk.Zkvm.CycleCounter
+open PanZk.Zkvm.LineFold PanZk.Zkvm.CycleCounter PanZk.Zkvm.CycleKeyList
 open PanZk.Zkvm.WordCompile (WordCircuit)
+export PanZk.Zkvm.CycleKeyList (KeyList)
 set_option autoImplicit false
 
 /-! ## The relation of a registered program -/
@@ -85,7 +91,7 @@ def Relation (c : WordCircuit) (p : Ports) (s x t : List Word) : Prop :=
 def JoinRelation (c : WordCircuit) (p : Ports) (l r x t : List Word) : Prop :=
   Relation c p (l ++ r) x t
 
-/-! ## Keys and the terminal claim -/
+/-! ## Kinds and keys -/
 
 /-- How a Join key opens its children. -/
 inductive Opening where
@@ -106,22 +112,13 @@ inductive Kind where
   | join (o : Opening)
   deriving DecidableEq
 
-def Kind.pick {α : Type} : Kind → α → α → α → α → α
-  | .base, a, _, _, _ => a
-  | .step, _, b, _, _ => b
-  | .join .closed, _, _, c, _ => c
-  | .join .shared, _, _, _, d => d
-
-/-- The two selector coordinates of a fresh claim: the bits of the kind
-    word 0, 1, 2, 3. -/
-def Kind.lo : Kind → E
+/-- The key a receipt of kind `κ` is accepted under: its index in the
+    registration's key list, the kind word its statement carries. -/
+def Kind.index : Kind → Nat
+  | .base => 0
   | .step => 1
-  | .join .shared => 1
-  | _ => 0
-
-def Kind.hi : Kind → E
-  | .join _ => 1
-  | _ => 0
+  | .join .closed => 2
+  | .join .shared => 3
 
 variable {ι : Type}
 
@@ -131,63 +128,24 @@ abbrev Play (ι : Type) := Strategy ι 79
 
 def neutral : Carry ι := ⟨fun _ => 0, 0, 0⟩
 
-/-- `ι` indexes the point coordinates a receipt serializes, and `lo`, `hi`
-    are the two that select the map. Mixed points use all four maps.
-    `join` and `merge` are the digest and maps of the Join key over closed
-    receipts, `shared` and `pooled` those of the shared-opening Join key. -/
-structure Keys (ι : Type) where
-  base : Digest
-  step : Digest
-  join : Digest
-  shared : Digest
-  lo : ι
-  hi : ι
-  first : Maps ι
-  later : Maps ι
-  merge : Maps ι
-  pooled : Maps ι
-  /-- The number of children of the Join key with each opening. A Join
-      applies the join program at least once (`Comb`), so under `Residual`
-      a key registered with fewer than two children accepts no shell. -/
-  fan : Opening → Nat
-  zero : first.weight (fun _ => 0) = 0
+/-- The digest of the key of kind `κ`. -/
+def _root_.PanZk.Zkvm.CycleKeyList.KeyList.digest (K : KeyList ι) (κ : Kind) : Digest := K.digests κ.index
 
-def Keys.digest (k : Keys ι) (κ : Kind) : Digest := κ.pick k.base k.step k.join k.shared
+/-- The maps of the key of kind `κ`. -/
+def _root_.PanZk.Zkvm.CycleKeyList.KeyList.of (K : KeyList ι) (κ : Kind) : Maps ι := K.maps κ.index
 
-def Keys.of (k : Keys ι) (κ : Kind) : Maps ι := κ.pick k.first k.later k.merge k.pooled
+/-- The number of children of the Join key with opening `o`. A Join applies
+    the join program at least once (`Comb`), so under `Residual` a key
+    registered with fewer than two children accepts no shell. -/
+def _root_.PanZk.Zkvm.CycleKeyList.KeyList.fan (K : KeyList ι) (o : Opening) : Nat := K.fans (Kind.join o).index
 
-/-- The four maps over the two selector coordinates: bilinear, so one
-    degree in each selector whichever map a point selects. -/
-def blend (lo hi : ι) (f g h i : (ι → E) → E) (x : ι → E) : E :=
-  lerp (lerp (f x) (g x) (x lo)) (lerp (h x) (i x) (x lo)) (x hi)
+/-- The registration has a key of kind `κ`. -/
+def _root_.PanZk.Zkvm.CycleKeyList.KeyList.Has (K : KeyList ι) (κ : Kind) : Prop := κ.index < 2 ^ K.sel.length
 
-def Keys.maps (k : Keys ι) : Maps ι :=
-  ⟨blend k.lo k.hi k.first.weight k.later.weight k.merge.weight k.pooled.weight,
-   blend k.lo k.hi k.first.correction k.later.correction k.merge.correction
-     k.pooled.correction⟩
-
-/-- The terminal decision in Maps::at uses the selectors after mixing
-    weight and correction. It is linear in each selector even off the cube. -/
-theorem terminal (k : Keys ι) (c : Carry ι) :
-    c.Holds k.maps ↔ c.val = lerp
-      (lerp (k.first.weight c.x + c.mix * k.first.correction c.x)
-        (k.later.weight c.x + c.mix * k.later.correction c.x) (c.x k.lo))
-      (lerp (k.merge.weight c.x + c.mix * k.merge.correction c.x)
-        (k.pooled.weight c.x + c.mix * k.pooled.correction c.x) (c.x k.lo))
-      (c.x k.hi) := by
-  unfold Claim.Holds Keys.maps blend lerp
-  simp only
-  grind
-
-theorem neutral_valid (k : Keys ι) : (neutral : Carry ι).Holds k.maps := by
-  simp [terminal,neutral,k.zero]; grind
-
-theorem at_kind (k : Keys ι) (κ : Kind) (x : ι → E)
-    (hlo : x k.lo = κ.lo) (hhi : x k.hi = κ.hi) :
-    k.maps.weight x = (k.of κ).weight x ∧
-    k.maps.correction x = (k.of κ).correction x := by
-  rcases κ with _ | _ | (_ | _) <;> simp only [Kind.lo, Kind.hi] at hlo hhi <;>
-    simp [Keys.maps, blend, Keys.of, Kind.pick, hlo, hhi]
+theorem neutral_valid (k : KeyList ι) : (neutral : Carry ι).Holds k.blended := by
+  rw [k.at_index neutral 0 (selects_zero k.sel)]
+  show (0 : E) = (k.maps 0).weight (fun _ => 0) + 0 * (k.maps 0).correction (fun _ => 0)
+  rw [k.zero]; grind
 
 /-- Every round is charged the line degree. A projection round costs 1. -/
 def budget (_ : Nat) : Nat := 81
@@ -197,26 +155,26 @@ def budget (_ : Nat) : Nat := 81
 /-- Two cuts per verified child. The fresh query and both proposed answers
     precede b. The quotient may depend on b, but must precede t. The
     selector coordinates of the fresh point are the bits of the child's
-    kind. -/
-structure Link (k : Keys ι) (play : Play ι) (past : List E) (b t : E)
+    kind's index (`Selects`). -/
+structure Link (k : KeyList ι) (play : Play ι) (past : List E) (b t : E)
     (κ : Kind) (a out : Carry ι) (x : ι → E) (w c : E) : Prop where
-  flag : x k.lo = κ.lo ∧ x k.hi = κ.hi
+  flag : Selects k.sel x κ.index
   leaf : play past.reverse = .leaf x w c
   gate : ∃ (fresh : Carry ι) (q : List E) (size : q.length = 80) (h : Nat → E) (s : E),
     fresh.x = x ∧ fresh.mix = b ∧ Rows a fresh out w c t q h s ∧
     play (b :: past).reverse = .fold a fresh ⟨q⟩ size
 
-variable {k : Keys ι} {play : Play ι} {past : List E} {b t : E}
+variable {k : KeyList ι} {play : Play ι} {past : List E} {b t : E}
   {κ : Kind} {a out : Carry ι} {x : ι → E} {w c : E}
 
 theorem unwind (h : Link k play past b t κ a out x w c)
-    (clean : ¬Leak budget play k.maps (t :: b :: past))
-    (final : out.Holds k.maps) :
-    ¬Leak budget play k.maps past ∧ a.Holds k.maps ∧
+    (clean : ¬Leak budget play k.blended (t :: b :: past))
+    (final : out.Holds k.blended) :
+    ¬Leak budget play k.blended past ∧ a.Holds k.blended ∧
     w = (k.of κ).weight x ∧ c = (k.of κ).correction x := by
   obtain ⟨fresh,q,size,hor,s,fx,fb,rows,fold⟩ := h.gate
   obtain ⟨eq,merged⟩ := rows.correct
-  have valid : (play (b :: past).reverse).valid k.maps := by
+  have valid : (play (b :: past).reverse).valid k.blended := by
     apply Classical.byContradiction
     intro bad
     apply clean
@@ -227,7 +185,7 @@ theorem unwind (h : Link k play past b t κ a out x w c)
     · rw [fold,Step.out,← merged]
       exact final
   rw [fold,Step.valid] at valid
-  have leaf : (play past.reverse).valid k.maps := by
+  have leaf : (play past.reverse).valid k.blended := by
     apply Classical.byContradiction
     intro bad
     apply clean
@@ -238,7 +196,7 @@ theorem unwind (h : Link k play past b t κ a out x w c)
       simp [budget]
     · rw [h.leaf,Step.out,← fx,← fb,← eq]
       exact valid.2
-  obtain ⟨hw,hc⟩ := at_kind k κ x h.flag.1 h.flag.2
+  obtain ⟨hw,hc⟩ := k.maps_at x κ.index h.flag
   rw [h.leaf,Step.valid,hw,hc] at leaf
   exact ⟨fun hh => clean (.inl (.inl hh)),valid.1,leaf⟩
 
@@ -343,7 +301,7 @@ theorem drawn_length (past : List E) (cs : List (Child ι)) :
 /-- The links of a Join's children in order: each child is verified on the
     tape after the two coins of every child before it. `ms` are the
     results. -/
-inductive Links (k : Keys ι) (play : Play ι) :
+inductive Links (k : KeyList ι) (play : Play ι) :
     List E → List (Child ι) → List (Carry ι) → Prop where
   | nil {past : List E} : Links k play past [] []
   | cons {past : List E} {c : Child ι} {cs : List (Child ι)} {m : Carry ι}
@@ -370,7 +328,7 @@ inductive Merges (play : Play ι) :
     `3n - 1` for `n` children (`Fan.count`). With two children this is one
     link from `past`, one from the tape after the first child's two coins
     and one fold of the two results: five coins. -/
-def Fan (k : Keys ι) (play : Play ι) (past : List E) (cs : List (Child ι)) (ss : List E)
+def Fan (k : KeyList ι) (play : Play ι) (past : List E) (cs : List (Child ι)) (ss : List E)
     (out : Carry ι) : Prop :=
   ∃ m ms, Links k play past cs (m :: ms) ∧ Merges play (drawn past cs) m ms ss out
 
@@ -394,9 +352,9 @@ theorem Fan.count {cs : List (Child ι)} {ss : List E} (h : Fan k play past cs s
 
 theorem Links.holds {past : List E} {cs : List (Child ι)} {ms : List (Carry ι)}
     (h : Links k play past cs ms) :
-    ¬Leak budget play k.maps (drawn past cs) → (∀ m ∈ ms, m.Holds k.maps) →
-    ¬Leak budget play k.maps past ∧ ∀ c ∈ cs, c.carry.Holds k.maps ∧
-      c.w = (k.of c.kind).weight c.x ∧ c.c = (k.of c.kind).correction c.x := by
+    ¬Leak budget play k.blended (drawn past cs) → (∀ m ∈ ms, m.Holds k.blended) →
+    ¬Leak budget play k.blended past ∧ ∀ c ∈ cs, c.carry.Holds k.blended ∧
+      c.w = (k.of c.kind).weight c.x ∧ c.c = (k.of c.kind).correction c.x ∧ k.Has c.kind := by
   induction h with
   | nil => intro clean _; exact ⟨clean, by simp⟩
   | @cons past c cs m ms link _ ih =>
@@ -405,13 +363,13 @@ theorem Links.holds {past : List E} {cs : List (Child ι)} {ms : List (Carry ι)
     obtain ⟨ok, holds, hw, hc⟩ := unwind link below (final m List.mem_cons_self)
     refine ⟨ok, fun d hd => ?_⟩
     rcases List.mem_cons.mp hd with rfl | hd
-    · exact ⟨holds, hw, hc⟩
+    · exact ⟨holds, hw, hc, link.flag.lt⟩
     · exact rest d hd
 
 theorem Merges.holds {tape : List E} {r out : Carry ι} {ms : List (Carry ι)} {ss : List E}
     (h : Merges play tape r ms ss out) :
-    ¬Leak budget play k.maps (ss.reverse ++ tape) → out.Holds k.maps →
-    ¬Leak budget play k.maps tape ∧ r.Holds k.maps ∧ ∀ m ∈ ms, m.Holds k.maps := by
+    ¬Leak budget play k.blended (ss.reverse ++ tape) → out.Holds k.blended →
+    ¬Leak budget play k.blended tape ∧ r.Holds k.blended ∧ ∀ m ∈ ms, m.Holds k.blended := by
   induction h with
   | nil => intro clean final; exact ⟨by simpa using clean, final, by simp⟩
   | @cons tape r m next out ms s ss q size hor sc rows fold _ ih =>
@@ -419,7 +377,7 @@ theorem Merges.holds {tape : List E} {r out : Carry ι} {ms : List (Carry ι)} {
     simp only [List.reverse_cons, List.append_assoc, List.singleton_append] at clean
     obtain ⟨above, holds, rest⟩ := ih clean final
     obtain ⟨_, merged⟩ := rows.correct
-    have valid : (play tape.reverse).valid k.maps := by
+    have valid : (play tape.reverse).valid k.blended := by
       apply Classical.byContradiction
       intro bad
       apply above
@@ -437,13 +395,13 @@ theorem Merges.holds {tape : List E} {r out : Carry ι} {ms : List (Carry ι)} {
 
 /-- A Join's line fold, a true final claim and no fold failure on the
     node's tape leave no fold failure below the node's coins, and for every
-    child a true carried claim and the two exact static answers of its
-    kind. With two children this is `unwind` twice under one merge. -/
+    child a true carried claim, the two exact static answers of its kind
+    and that the registration has that kind. With two children this is `unwind` twice under one merge. -/
 theorem unfan {cs : List (Child ι)} {ss : List E} (h : Fan k play past cs ss out)
-    (clean : ¬Leak budget play k.maps (ss.reverse ++ drawn past cs))
-    (final : out.Holds k.maps) :
-    ¬Leak budget play k.maps past ∧ ∀ c ∈ cs, c.carry.Holds k.maps ∧
-      c.w = (k.of c.kind).weight c.x ∧ c.c = (k.of c.kind).correction c.x := by
+    (clean : ¬Leak budget play k.blended (ss.reverse ++ drawn past cs))
+    (final : out.Holds k.blended) :
+    ¬Leak budget play k.blended past ∧ ∀ c ∈ cs, c.carry.Holds k.blended ∧
+      c.w = (k.of c.kind).weight c.x ∧ c.c = (k.of c.kind).correction c.x ∧ k.Has c.kind := by
   obtain ⟨m, ms, links, merges⟩ := h
   obtain ⟨below, first, rest⟩ := merges.holds clean final
   refine links.holds below fun x hx => ?_
@@ -781,7 +739,7 @@ structure Pending (ι : Type) where
   c : E
 
 /-- What a Join's verifier equations take of a child on the tape `q.1`. -/
-def Child.pending (k : Keys ι) (q : List E × Child ι) : Pending ι :=
+def Child.pending (k : KeyList ι) (q : List E × Child ι) : Pending ι :=
   ⟨q.1, k.digest q.2.kind, q.2.frame, q.2.count, q.2.carry, q.2.x, q.2.w, q.2.c⟩
 
 /-- A family of proof experiments under one fixed registration. `A` indexes
@@ -835,9 +793,14 @@ variable {A : Type}
       this field for the experiment whose Step shells are the tables on
       which the key's Lean pieces and gate hold (`Work.template`,
       `quadStepGate`, `Line.template`, `Line.Bind`, `Line.Answers`,
-      `Line.Publish`) at the tape of the table's two challenges, with the
-      play and `pending` the shell records; `CycleStep.base_field` keeps
-      `base` a theorem on the same experiment. Left to the cryptographic
+      `Line.Publish`, `Header.template`) at the tape of the table's two
+      challenges, with the play and `pending` the shell records under the
+      digest the child verifier absorbs from its header;
+      `CycleStep.base_field` keeps `base` a theorem on the same experiment.
+      For the Step key of a chain registration (`stepGate`, one selector)
+      `CycleStep.chain_step_field` and `chain_base_field` do the same, and
+      the chain `example` of `CycleStep` fills `base`, `step`, `join` and
+      `shared`. Left to the cryptographic
       assumptions: that an accepted Step receipt is such a shell (knowledge
       soundness of the Slab proof under the Step key, Fiat–Shamir for the
       transcript that absorbs the child's statement, the fresh point, both
@@ -929,23 +892,27 @@ variable {A : Type}
       proximity of the combined stage-0 word (the line proximity gap the
       Rust module documentation cites).
 
+    `step`, `join` and `shared` are asked only of a registration that has
+    the key (`KeyList.Has`): a chain registration has no Join keys, and a
+    receipt of a kind the registration lacks is not accepted (`Decision`).
+
     Empty experiments satisfy all six fields. The theorems below are
     therefore about whatever experiments do satisfy them, and say nothing
     until the lowering is established for the real keys. -/
 structure Residual (R : List Word → List Word → List Word → Prop)
     (J : List Word → List Word → List Word → List Word → Prop)
     (L : Leaf) (H : Compress) (G : Combine)
-    (k : Keys ι) (p : Play ι) (e : Experiment A ι) : Prop where
-  base : ∀ tape a f c y, e.shell tape k.base a f c y →
+    (k : KeyList ι) (p : Play ι) (e : Experiment A ι) : Prop where
+  base : ∀ tape a f c y, e.shell tape (k.digest .base) a f c y →
     ∃ s, e.start a s ∧ f.state = s ∧ f.digest = L s ∧ value c = 0 ∧ y = neutral
-  step : ∀ tape a f new out, e.shell tape k.step a f new out →
+  step : k.Has .step → ∀ tape a f new out, e.shell tape (k.digest .step) a f new out →
     ∃ t b past g old κ prev x w c, tape = t :: b :: past ∧
       Link k p past b t κ prev out x w c ∧
       value new = value old + 1 ∧
       R g.state f.pub f.state ∧
       H g.digest f.pub f.state = f.digest ∧
       e.pending past (k.digest κ) a g old prev x w c
-  join : ∀ tape a f new out, e.shell tape k.join a f new out →
+  join : k.Has (.join .closed) → ∀ tape a f new out, e.shell tape (k.digest (.join .closed)) a f new out →
     ∃ (cs : List (Child ι)) (ss : List E), cs.length = k.fan .closed ∧
       tape = ss.reverse ++ drawn (stacked [] cs) cs ∧
       Fan k p (stacked [] cs) cs ss out ∧
@@ -953,7 +920,8 @@ structure Residual (R : List Word → List Word → List Word → Prop)
       Comb J G (cs.map Child.frame) f ∧
       ∀ q ∈ placed [] cs,
         e.pending q.1 (k.digest q.2.kind) a q.2.frame q.2.count q.2.carry q.2.x q.2.w q.2.c
-  shared : ∀ tape a f new out, e.shell tape k.shared a f new out →
+  shared : k.Has (.join .shared) → ∀ tape a f new out,
+    e.shell tape (k.digest (.join .shared)) a f new out →
     ∃ (cs : List (Child ι)) (ss : List E), cs.length = k.fan .shared ∧
       tape = ss.reverse ++ drawn (stacked [] cs) cs ∧
       Fan k p (stacked [] cs) cs ss out ∧
@@ -970,7 +938,7 @@ structure Residual (R : List Word → List Word → List Word → Prop)
 
 variable {R : List Word → List Word → List Word → Prop}
   {J : List Word → List Word → List Word → List Word → Prop}
-  {L : Leaf} {H : Compress} {G : Combine} {k : Keys ι}
+  {L : Leaf} {H : Compress} {G : Combine} {k : KeyList ι}
 
 /-- The extracted lineage of an accepted receipt: leaves at starts the
     registration admits, with the leaf digest of their start, and one
@@ -980,7 +948,7 @@ variable {R : List Word → List Word → List Word → Prop}
 inductive History (R : List Word → List Word → List Word → Prop)
     (J : List Word → List Word → List Word → List Word → Prop)
     (L : Leaf) (H : Compress) (G : Combine)
-    (k : Keys ι) (e : Experiment A ι) (a : A) :
+    (k : KeyList ι) (e : Experiment A ι) (a : A) :
     List E → Counter → Frame → Carry ι → Prop where
   | leaf {tape f c} (s : List Word) : value c = 0 → e.start a s → f.state = s →
       f.digest = L s → History R J L H G k e a tape c f neutral
@@ -988,7 +956,7 @@ inductive History (R : List Word → List Word → List Word → Prop)
       History R J L H G k e a past old g prev →
       value new = value old + 1 →
       R g.state f.pub f.state → H g.digest f.pub f.state = f.digest →
-      out.Holds k.maps →
+      out.Holds k.blended →
       History R J L H G k e a (t::b::past) new f out
   | join {cs : List (Child ι)} {ss : List E} {new : Counter} {f : Frame} {out : Carry ι}
       (o : Opening) :
@@ -996,13 +964,13 @@ inductive History (R : List Word → List Word → List Word → Prop)
       (∀ q ∈ placed [] cs, History R J L H G k e a q.1 q.2.count q.2.frame q.2.carry) →
       value new = (cs.map fun c => value c.count).sum + (cs.length - 1) →
       Comb J G (cs.map Child.frame) f →
-      out.Holds k.maps →
+      out.Holds k.blended →
       History R J L H G k e a (ss.reverse ++ drawn (stacked [] cs) cs) new f out
 
 theorem History.reaches {e : Experiment A ι} {a : A}
     {tape : List E} {count : Counter} {f : Frame} {y : Carry ι}
     (tr : History R J L H G k e a tape count f y) :
-    y.Holds k.maps ∧
+    y.Holds k.blended ∧
     ∃ log : Log, log.size = value count ∧ Run R J (e.start a) log f.state ∧
       log.digest L H G = f.digest := by
   induction tr with
@@ -1036,18 +1004,19 @@ theorem History.reaches {e : Experiment A ι} {a : A}
 
 /-- What either Join key leaves of an accepted shell with a true carry and
     no earlier fold failure, for a key of arity `n`: `n` children in order,
-    each an accepted shell on its own tape with a true carry, the tape of
+    each an accepted shell on its own tape with a true carry and a kind the
+    registration has, the tape of
     the node (`n - 1` merge coins over two coins per child over the
     children's subtrees), no fold failure below the node's coins, the size
     and the comb of the children's frames into the statement. -/
 def Children (J : List Word → List Word → List Word → List Word → Prop) (G : Combine)
-    (k : Keys ι) (p : Play ι) (e : Experiment A ι) (a : A) (n : Nat)
+    (k : KeyList ι) (p : Play ι) (e : Experiment A ι) (a : A) (n : Nat)
     (tape : List E) (f : Frame) (count : Counter) : Prop :=
   ∃ (cs : List (Child ι)) (ss : List E), cs.length = n ∧ ss.length + 1 = n ∧
     tape = ss.reverse ++ drawn (stacked [] cs) cs ∧
     (∀ q ∈ placed [] cs, e.shell q.1 (k.digest q.2.kind) a q.2.frame q.2.count q.2.carry ∧
-      q.2.carry.Holds k.maps) ∧
-    ¬Leak budget p k.maps (stacked [] cs) ∧
+      q.2.carry.Holds k.blended ∧ k.Has q.2.kind) ∧
+    ¬Leak budget p k.blended (stacked [] cs) ∧
     value count = (cs.map fun c => value c.count).sum + (cs.length - 1) ∧
     Comb J G (cs.map Child.frame) f
 
@@ -1062,16 +1031,16 @@ def Children (J : List Word → List Word → List Word → List Word → Prop) 
 theorem closed_children {e : Experiment A ι} {p : Play ι}
     (res : Residual R J L H G k p e) (a : A) (tape : List E) (f : Frame)
     (count : Counter) (y : Carry ι)
-    (outer : e.shell tape k.join a f count y)
-    (last : y.Holds k.maps) (clean : ¬Leak budget p k.maps tape) :
+    (has : k.Has (.join .closed)) (outer : e.shell tape (k.digest (.join .closed)) a f count y)
+    (last : y.Holds k.blended) (clean : ¬Leak budget p k.blended tape) :
     Children J G k p e a (k.fan .closed) tape f count := by
-  obtain ⟨cs, ss, arity, rfl, fan, inc, comb, pend⟩ := res.join tape a f count y outer
+  obtain ⟨cs, ss, arity, rfl, fan, inc, comb, pend⟩ := res.join has tape a f count y outer
   obtain ⟨ok, each⟩ := unfan fan clean last
   refine ⟨cs, ss, arity, by rw [← arity]; exact fan.count, rfl, fun q mem => ?_, ok, inc, comb⟩
-  obtain ⟨holds, hw, hc⟩ := each q.2 (placed_mem mem)
+  obtain ⟨holds, hw, hc, hk⟩ := each q.2 (placed_mem mem)
   have pq := pend q mem
   rw [hw, hc] at pq
-  exact ⟨res.resolve q.1 a q.2.frame q.2.count q.2.carry q.2.x q.2.kind pq, holds⟩
+  exact ⟨res.resolve q.1 a q.2.frame q.2.count q.2.carry q.2.x q.2.kind pq, holds, hk⟩
 
 /-- **A shared-opening Join.** The children are accepted only together:
     the equations of every child verifier and the one opening of all the
@@ -1085,64 +1054,65 @@ theorem closed_children {e : Experiment A ι} {p : Play ι}
 theorem shared_children {e : Experiment A ι} {p : Play ι}
     (res : Residual R J L H G k p e) (a : A) (tape : List E) (f : Frame)
     (count : Counter) (y : Carry ι)
-    (outer : e.shell tape k.shared a f count y)
-    (last : y.Holds k.maps) (clean : ¬Leak budget p k.maps tape) :
+    (has : k.Has (.join .shared)) (outer : e.shell tape (k.digest (.join .shared)) a f count y)
+    (last : y.Holds k.blended) (clean : ¬Leak budget p k.blended tape) :
     Children J G k p e a (k.fan .shared) tape f count := by
-  obtain ⟨cs, ss, arity, rfl, fan, inc, comb, pool⟩ := res.shared tape a f count y outer
+  obtain ⟨cs, ss, arity, rfl, fan, inc, comb, pool⟩ := res.shared has tape a f count y outer
   obtain ⟨ok, each⟩ := unfan fan clean last
-  have acc := res.resolve2 a cs (fun c mem => ⟨(each c mem).2.1, (each c mem).2.2⟩) pool
+  have acc := res.resolve2 a cs (fun c mem => ⟨(each c mem).2.1, (each c mem).2.2.1⟩) pool
   exact ⟨cs, ss, arity, by rw [← arity]; exact fan.count, rfl,
-    fun q mem => ⟨acc q mem, (each q.2 (placed_mem mem)).1⟩, ok, inc, comb⟩
+    fun q mem => ⟨acc q mem, (each q.2 (placed_mem mem)).1, (each q.2 (placed_mem mem)).2.2.2⟩, ok, inc, comb⟩
 
 private theorem lineage {e : Experiment A ι} {p : Play ι}
     (localOK : Residual R J L H G k p e) (a : A) (n : Nat) :
     ∀ (tape : List E), tape.length = n → ∀ (κ : Kind) (count : Counter) (f : Frame)
-      (y : Carry ι), e.shell tape (k.digest κ) a f count y → y.Holds k.maps →
-      ¬Leak budget p k.maps tape → History R J L H G k e a tape count f y := by
+      (y : Carry ι), k.Has κ → e.shell tape (k.digest κ) a f count y → y.Holds k.blended →
+      ¬Leak budget p k.blended tape → History R J L H G k e a tape count f y := by
   induction n using Nat.strongRecOn with
   | _ n ih =>
-    intro tape len κ count f y outer last clean
+    intro tape len κ count f y has outer last clean
     cases κ with
     | base =>
       obtain ⟨s,st,hs,dg,z,rfl⟩ := localOK.base tape a f count y outer
       exact .leaf s z st hs dg
     | step =>
       obtain ⟨t,b,past,g,old,κ',prev,x,w,c,rfl,h,inc,rel,dig,pend⟩ :=
-        localOK.step tape a f count y outer
+        localOK.step has tape a f count y outer
       obtain ⟨ok,holds,hw,hc⟩ := unwind h clean last
       rw [hw,hc] at pend
       have acc := localOK.resolve past a g old prev x κ' pend
       have shorter : past.length < n := by
         simp only [List.length_cons] at len
         omega
-      exact .step (ih past.length shorter past rfl κ' old g prev acc holds ok) inc rel dig last
+      exact .step (ih past.length shorter past rfl κ' old g prev h.flag.lt acc holds ok) inc rel dig last
     | join o =>
       have kids : Children J G k p e a (k.fan o) tape f count := by
         cases o with
-        | closed => exact closed_children localOK a tape f count y outer last clean
-        | shared => exact shared_children localOK a tape f count y outer last clean
+        | closed => exact closed_children localOK a tape f count y has outer last clean
+        | shared => exact shared_children localOK a tape f count y has outer last clean
       obtain ⟨cs, ss, arity, _, rfl, accepted, ok, inc, comb⟩ := kids
       refine .join o arity (fun q mem => ?_) inc comb last
-      obtain ⟨acc, holds⟩ := accepted q mem
+      obtain ⟨acc, holds, hk⟩ := accepted q mem
       obtain ⟨pre, eq⟩ := placed_suffix mem
       have shorter : q.1.length < n := by
         have pos : 0 < cs.length := List.length_pos_of_mem (placed_mem mem)
         have hl := congrArg List.length eq
         simp only [List.length_append, List.length_reverse, drawn_length, hl] at len hl
         omega
-      exact ih q.1.length shorter q.1 rfl q.2.kind q.2.count q.2.frame q.2.carry acc holds
+      exact ih q.1.length shorter q.1 rfl q.2.kind q.2.count q.2.frame q.2.carry hk acc holds
         (fun hh => ok (by rw [eq]; exact Leak.append pre hh))
 
-/-- **Full induction at any node.** An accepted shell of any kind with a
+/-- **Full induction at any node.** An accepted shell of any kind the
+    registration has, with a
     true final carry and no earlier fold failure has a complete lineage.
     The measure is the tape: no assumption is made about any child. -/
 theorem induction_at {e : Experiment A ι} {p : Play ι}
     (localOK : Residual R J L H G k p e) (a : A)
-    (tape : List E) (κ : Kind) (count : Counter) (f : Frame) (y : Carry ι)
+    (tape : List E) (κ : Kind) (count : Counter) (f : Frame) (y : Carry ι) (has : k.Has κ)
     (outer : e.shell tape (k.digest κ) a f count y)
-    (last : y.Holds k.maps) (clean : ¬Leak budget p k.maps tape) :
+    (last : y.Holds k.blended) (clean : ¬Leak budget p k.blended tape) :
     History R J L H G k e a tape count f y :=
-  lineage localOK a tape.length tape rfl κ count f y outer last clean
+  lineage localOK a tape.length tape rfl κ count f y has outer last clean
 
 #assert_std_axioms closed_children shared_children History.reaches induction_at
 
@@ -1155,30 +1125,30 @@ theorem induction_at {e : Experiment A ι} {p : Play ι}
 def Failure (A : Type) (R : List Word → List Word → List Word → Prop)
     (J : List Word → List Word → List Word → List Word → Prop)
     (L : Leaf) (H : Compress) (G : Combine)
-    (k : Keys ι) (p : Play ι) (κ : Kind) (count : Counter) (coins : List E) : Prop :=
+    (k : KeyList ι) (p : Play ι) (κ : Kind) (count : Counter) (coins : List E) : Prop :=
   ∃ (e : Experiment A ι) (a : A) (f : Frame) (y : Carry ι), Residual R J L H G k p e ∧
-    e.shell coins.reverse (k.digest κ) a f count y ∧ y.Holds k.maps ∧
+    k.Has κ ∧ e.shell coins.reverse (k.digest κ) a f count y ∧ y.Holds k.blended ∧
     ¬ History R J L H G k e a coins.reverse count f y
 
-private noncomputable def escaped (k : Keys ι) (p : Play ι) (coins : List E) : Bool := by
+private noncomputable def escaped (k : KeyList ι) (p : Play ι) (coins : List E) : Bool := by
   classical
-  exact decide (Leak budget p k.maps coins.reverse)
+  exact decide (Leak budget p k.blended coins.reverse)
 
-private theorem escape (k : Keys ι) (p : Play ι)
-    (hw : Bounded 81 k.maps.weight) (hc : Bounded 80 k.maps.correction)
+private theorem escape (k : KeyList ι) (p : Play ι)
+    (hw : Bounded 81 k.blended.weight) (hc : Bounded 80 k.blended.correction)
     (S : List E) (nd : S.Nodup) (pre : List E)
     (clean : escaped k p pre = false) :
     (S.filter fun t => escaped k p (pre ++ [t])).length ≤ budget pre.length := by
   classical
-  have old : ¬ Leak budget p k.maps pre.reverse := by simpa [escaped] using clean
+  have old : ¬ Leak budget p k.blended pre.reverse := by simpa [escaped] using clean
   have esc (t) (h : escaped k p (pre ++ [t]) = true) :
-      ((p pre).cost ≤ budget pre.length ∧ ¬ (p pre).valid k.maps) ∧
-      ((p pre).out t).Holds k.maps := by
+      ((p pre).cost ≤ budget pre.length ∧ ¬ (p pre).valid k.blended) ∧
+      ((p pre).out t).Holds k.blended := by
     simpa [escaped,Leak,old] using h
   by_cases ex : ∃ t, escaped k p (pre ++ [t]) = true
   · obtain ⟨t,h⟩ := ex
     obtain ⟨⟨cost,bad⟩,_⟩ := esc t h
-    refine Nat.le_trans ?_ (Nat.le_trans (step_bound S nd k.maps hw hc (p pre) bad) cost)
+    refine Nat.le_trans ?_ (Nat.le_trans (step_bound S nd k.blended hw hc (p pre) bad) cost)
     apply Twist.length_filter_mono
     exact fun x _ hx => decide_eq_true (esc x hx).2
   · rw [List.filter_eq_nil_iff.mpr (fun t _ h => ex ⟨t,h⟩)]
@@ -1192,7 +1162,7 @@ private theorem escape (k : Keys ι) (p : Play ι)
     rounds. -/
 noncomputable def failures (A : Type) (R : List Word → List Word → List Word → Prop)
     (J : List Word → List Word → List Word → List Word → Prop)
-    (L : Leaf) (H : Compress) (G : Combine) (k : Keys ι) (p : Play ι) (κ : Kind) (count : Counter)
+    (L : Leaf) (H : Compress) (G : Combine) (k : KeyList ι) (p : Play ι) (κ : Kind) (count : Counter)
     (rounds : Nat) (S : List E) : Nat := by
   classical
   exact ((Twist.tuples S rounds).filter fun xs =>
@@ -1209,8 +1179,8 @@ noncomputable def failures (A : Type) (R : List Word → List Word → List Word
 theorem adaptive (A : Type) (R : List Word → List Word → List Word → Prop)
     (J : List Word → List Word → List Word → List Word → Prop)
     (L : Leaf) (H : Compress) (G : Combine)
-    (k : Keys ι) (p : Play ι) (κ : Kind) (count : Counter) (rounds : Nat)
-    (hw : Bounded 81 k.maps.weight) (hc : Bounded 80 k.maps.correction)
+    (k : KeyList ι) (p : Play ι) (κ : Kind) (count : Counter) (rounds : Nat)
+    (hw : Bounded 81 k.blended.weight) (hc : Bounded 80 k.blended.correction)
     (S : List E) (nd : S.Nodup) :
     failures A R J L H G k p κ count rounds S * S.length ≤
       81 * rounds * S.length^rounds := by
@@ -1221,12 +1191,12 @@ theorem adaptive (A : Type) (R : List Word → List Word → List Word → Prop)
     unfold failures
     apply Twist.length_filter_mono
     intro tape _ ha
-    obtain ⟨e, a, f, y, ok, outer, final, bad⟩ := of_decide_eq_true ha
+    obtain ⟨e, a, f, y, ok, has, outer, final, bad⟩ := of_decide_eq_true ha
     unfold h escaped
     apply decide_eq_true
     apply Classical.byContradiction
     intro clean
-    exact bad (induction_at ok a _ κ count f y outer final clean)
+    exact bad (induction_at ok a _ κ count f y has outer final clean)
   have init : h [] = false := by simp [h,escaped,Leak]
   have b := Twist.rbr_count S h budget rounds (fun pre _ c => escape k p hw hc S nd pre c)
     rounds [] (by simp) init
@@ -1240,8 +1210,8 @@ set_option exponentiation.threshold 321 in
 theorem full_field (A : Type) (R : List Word → List Word → List Word → Prop)
     (J : List Word → List Word → List Word → List Word → Prop)
     (L : Leaf) (H : Compress) (G : Combine)
-    (k : Keys ι) (p : Play ι) (κ : Kind) (count : Counter) (rounds : Nat)
-    (hw : Bounded 81 k.maps.weight) (hc : Bounded 80 k.maps.correction) :
+    (k : KeyList ι) (p : Play ι) (κ : Kind) (count : Counter) (rounds : Nat)
+    (hw : Bounded 81 k.blended.weight) (hc : Bounded 80 k.blended.correction) :
     failures A R J L H G k p κ count rounds BinExt320.elems * 2^320 ≤
       81 * rounds * (2^320)^rounds := by
   have h := adaptive A R J L H G k p κ count rounds hw hc BinExt320.elems BinExt320.nodup_elems
@@ -1255,11 +1225,12 @@ theorem full_field (A : Type) (R : List Word → List Word → List Word → Pro
 variable {p : Play ι} {e : Experiment A ι} {a : A} {f : Frame} {κ : Kind}
   {count : Counter} {coins : List E}
 
-/-- Kind and size are read by the receiver. The outer proof has to use
-    the key of that kind and finish the line claim. -/
-def Decision (k : Keys ι) (e : Experiment A ι) (a : A) (f : Frame) (κ : Kind)
+/-- Kind and size are read by the receiver. The kind is one the
+    registration has, and the outer proof has to use the key of that kind
+    and finish the line claim. -/
+def Decision (k : KeyList ι) (e : Experiment A ι) (a : A) (f : Frame) (κ : Kind)
     (count : Counter) (coins : List E) : Prop :=
-  ∃ y, e.shell coins.reverse (k.digest κ) a f count y ∧ y.Holds k.maps
+  k.Has κ ∧ ∃ y, e.shell coins.reverse (k.digest κ) a f count y ∧ y.Holds k.blended
 
 /-- **The statement of an accepted receipt, for any registered relations.**
     Outside the failure event the state is the root of a tree with exactly
@@ -1271,10 +1242,10 @@ theorem reaches (res : Residual R J L H G k p e) (ok : Decision k e a f κ count
     (clean : ¬ Failure A R J L H G k p κ count coins) :
     ∃ log : Log, log.size = value count ∧
       Run R J (e.start a) log f.state ∧ log.digest L H G = f.digest := by
-  obtain ⟨y,accepted,last⟩ := ok
+  obtain ⟨has,y,accepted,last⟩ := ok
   have tr : History R J L H G k e a coins.reverse count f y :=
     Classical.byContradiction fun h =>
-      clean ⟨e,a,f,y,res,accepted,last,h⟩
+      clean ⟨e,a,f,y,res,has,accepted,last,h⟩
   exact tr.reaches.2
 
 /-- A registration without a Join key: the state is reached from a start

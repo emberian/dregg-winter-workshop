@@ -87,7 +87,7 @@ def Step (s x t : List W) : Prop :=
 theorem relation_step {s x t : List W} (h : Relation circuit ports s x t) : Step s x t :=
   cls.relation_step h
 
-variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {keys : Keys ι} {play : Play ι}
+variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {keys : KeyList ι} {play : Play ι}
   {e : Experiment A ι} {a : A} {f : Frame} {κ : Kind}
   {count : PanZk.Zkvm.CycleCounter.Counter} {coins : List PanZk.Zkvm.LineFold.E}
   {J : List W → List W → List W → List W → Prop}

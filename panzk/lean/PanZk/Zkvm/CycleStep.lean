@@ -1,12 +1,14 @@
 import PanZk.Zkvm.CycleBase
 import PanZk.Zkvm.CyclePieces
 import Dsig.Sheetpan.LineSound
+import Dsig.Sheetpan.HeaderSound
 
-/-! # The `step` field of `CycleSound.Residual`, for the registered Step key
+/-! # The `step` field of `CycleSound.Residual`, for the registered Step keys
 
-The Step key of a tree registration verifies one child and folds the
-claim the child carries with the fresh claim of that verification. Its
-table carries, besides the child verifier, these Lean pieces and circuits:
+The Step key of a registration verifies one child and folds the claim the
+child carries with the fresh claim of that verification. The Step key of a
+tree registration carries, besides the child verifier, these Lean pieces
+and circuits:
 
 * `Work.template` (`work::step`), one copy: `CycleWork.step_one` states
   that the child's pinned frame and the statement are related by the
@@ -30,7 +32,12 @@ table carries, besides the child verifier, these Lean pieces and circuits:
   the child verifier's: `LineSound.answered`;
 * `Line.Publish` (`cycle::publish`): the statement's kind, carried
   digests, size and carry are the gate's kind, carried digest words, new
-  size and the folded claim: `LineSound.published`, `published_digests`.
+  size and the folded claim: `LineSound.published`, `published_digests`;
+* `Header.template` (`dynamic_header::record`): the seven digest words the
+  child verifier absorbs from the child's statement header are the
+  counter's words from the gate's selected word, its raw pins the child's
+  pins and its packed words `SFP1 ‖ digest ‖ pins`:
+  `HeaderSound.absorbed_eq`, `headed`, `packed`.
 
 A table on which they all hold is `StepKey.Holds`. The Step shells of the
 experiment `stepped e k p perm sk` are, by definition, the statements of
@@ -40,8 +47,8 @@ challenge, where the strategy `p` played the fresh point with the proposed
 answers at `past` and the fold of the pinned carry with the fresh claim at
 `b :: past`, and where the child's pinned statement, the fresh point and
 the proposed answers were recorded for verification (`e.pending`) under
-the digest the gate selects for the child (`selected`), the seven words
-the child verifier's statement header is linked to. A statement read as
+the digest the child verifier absorbs from the child's statement header
+(`headerDigest`). A statement read as
 `Cycle::read` reads it carries the registration's Step, Join and Shared
 digests (`carries`: `Cycle::public` writes them). The
 coins are drawn by the key's transcript after the child's statement, the
@@ -55,26 +62,38 @@ and Fiat–Shamir for its transcript, the assumptions outside `Residual`.
 `H := stepDigest perm`: every row fact of the field (the line fold `Rows`,
 the selector coordinates, the size, `R`, `H`, that the old claim, the
 size, the kind and the frame are the child's pinned statement and the
-proposed answers the child verifier's, and that the selected digest is
-`k.digest` of the child's kind, `select`) is a theorem about the emitted
-pieces above; the play, the tape and `pending` are what the experiment's
+proposed answers the child verifier's, and that the digest the child
+verifier absorbs is `k.digest` of the child's kind: `header_selected`,
+`select`) is a theorem about the emitted pieces above; the play, the tape and `pending` are what the experiment's
 shells are. `base_field` is `CycleBase.base_field` on the same experiment
 with Base shells `CycleBase.baseShell`, so one experiment has both fields
 as theorems and the last `example` fills them. `CycleJoin` adds the Join
 and shared-opening Join shells to the same experiment and fills `join`
 and `shared`; `resolve` and `resolve2` remain assumed.
 
+The Step key of a chain registration (`Gate::Chain`, a key list of a leaf
+and a Step over the one selector coordinate 221, `cycle.rs` `Form::lo`)
+carries the same pieces at its own parameters, with the gate
+`CycleCounter.stepGate` (`stepGate_sound`: the kind is 0 or 1, the
+selected digest the Base digest at 0 and the carried Step digest at 1, the
+size the child's plus one) and a fold of degree 80, whose quotient has 79
+coefficients. Its shells (`chainShell`) play that quotient with a zero
+leading coefficient, which leaves every value of the fold unchanged
+(`rows_pad`). `chain_step_field` is `Residual.step` and
+`chain_base_field` `Residual.base` on one experiment (`chained`), and the
+chain `example` fills `base`, `step`, and `join` and `shared`, which a
+key list without Join keys does not ask for.
+
 Not covered here: that the child verifier's equations hold at the pinned
 statement, the queried coordinates (which `LineSound.bound` ties to the
 fresh point's first coordinates) and the proposed answers, which is what
-`pending` records and `resolve` consumes; and the chain registration's
-Step key (`stepGate`, one selector), which a `Keys` with two selector
-coordinates does not describe.
+`pending` records and `resolve` consumes.
 -/
 
 namespace PanZk.Zkvm.CycleStep
 
 open PanZk.Zkvm.CycleSound PanZk.Zkvm.CycleCounter PanZk.Zkvm.CycleWork PanZk.Zkvm.CycleLanes
+open PanZk.Zkvm.CycleKeyList (Selects selects_one selects_two)
 open PanZk.Zkvm.LineFold
 open PanZk.Zkvm.CycleBase (ι countOf ext5 carryOf)
 open PanZk.Zkvm.CyclePieces (reading reading_lawful)
@@ -86,7 +105,9 @@ set_option autoImplicit false
 
 /-! ## The registered key -/
 
-/-- The segments of a Step key's table its pieces read. -/
+/-- The segments of a Step key's table its pieces read: besides the work,
+    tree, main, counter, line, pin and claims segments, the child's
+    statement header. -/
 structure Segs where
   work : Seg
   tree : Seg
@@ -95,17 +116,20 @@ structure Segs where
   line : Seg
   pin : Seg
   claims : Seg
+  header : Seg
 
 /-- Piece-local segments from a list. -/
 def segsOf (l : List Seg) : Nat → Seg := fun i => l.getD i fun _ => 0
 
-/-- What a Step key of a tree registration registers besides the parts
-    every key shares: the step program `c` under ports `p` with hash ports
-    `hs` and the work layout `y` (one copy), the statement position of the
-    head (`cycle::prepare`'s `base`), the first ladder coordinate and the
-    three tapped coordinates, the main slots of the child verifier's
-    queried coordinates, and the pin and claims words of its static
-    correction and weight. -/
+/-- What a Step key registers besides the parts every key shares: the step
+    program `c` under ports `p` with hash ports `hs` and the work layout `y`
+    (one copy), the statement position of the head (`cycle::prepare`'s
+    `base`), the first ladder coordinate and the three tapped coordinates,
+    the main slots of the child verifier's queried coordinates, the pin and
+    claims words of its static correction and weight, the number of words
+    of the child's statement (`npins`), the header segment's lane variables
+    (`hvars`, its variables less six) and the counter segment's word
+    variables (`cv`, its variables less six). -/
 structure StepKey where
   c : WordCircuit
   p : Ports
@@ -119,13 +143,19 @@ structure StepKey where
   slots : List Nat
   static : Nat
   weight : Nat
+  npins : Nat
+  hvars : Nat
+  cv : Nat
 
 /-- The work piece (`work::step`). -/
 def StepKey.work (k : StepKey) : Piece := Work.template.piece (reg k.c k.p k.hs false k.y).params
 
-/-- The fold's rows at the tree registration's claim width (`cycle.rs`
-    `WIDTH` = 224) and quotient length (degree 81 less one). -/
-def fold : Piece := Line.template.piece [224, 80]
+/-- The fold's rows at the registration's claim width (`cycle.rs` `WIDTH` =
+    224) and `q` quotient coefficients: 80 in a tree (degree 81), 79 in a
+    chain (degree 80). -/
+def foldq (q : Nat) : Piece := Line.template.piece [224, q]
+
+def fold : Piece := foldq 80
 
 /-- `cycle::prepare`'s parameters for the one child of a tree Step key:
     head 27 words, carry width 224, the slot words of `quadStepGate` (kind
@@ -143,27 +173,34 @@ def StepKey.answers (k : StepKey) : Piece := Line.Answers.template.piece [k.stat
     size 41, the carried digests at counter words 0, 7 and 14. -/
 def StepKey.publish (k : StepKey) : Piece := Line.Publish.template.piece [k.base, 46, 41, 27, 224, 1, 0, 7, 14]
 
-/-- `cycle_key::build`'s parameters for `Line.Fixed` on a tree gate of
-    `words` words (counter word variables 7, Base digest words from 21) and
-    the registered Base digest `kb`. -/
-def fixedPs (words : Nat) (kb : Digest) : List Nat :=
-  [7, 21, words] ++ (List.range 7).map fun m => if h : m < 7 then (kb ⟨m, h⟩).toNat else 0
+/-- `dynamic_header::record` for the child, whose digest the gate selects
+    at counter word `chosen`. -/
+def StepKey.header (k : StepKey) (chosen : Nat) : Piece :=
+  Header.template.piece [chosen, k.npins, k.hvars, k.y.pinWord]
+
+/-- `cycle_key::build`'s parameters for `Line.Fixed` on a counter of `wv`
+    word variables, a gate of `words` words whose Base digest words start at
+    `bw`, and the registered Base digest `kb`. -/
+def fixedPs (wv bw words : Nat) (kb : Digest) : List Nat :=
+  [wv, bw, words] ++ (List.range 7).map fun m => if h : m < 7 then (kb ⟨m, h⟩).toNat else 0
 
 /-- What a key fixes in its counter segment besides its gate's rows. -/
-def fixed (words : Nat) (kb : Digest) : Piece := Line.Fixed.template.piece (fixedPs words kb)
+def fixed (wv bw words : Nat) (kb : Digest) : Piece := Line.Fixed.template.piece (fixedPs wv bw words kb)
 
-/-- A table on which the Step key's pieces and gate hold, with statement
-    words `x` and registered Base digest `kb`. -/
+/-- A table on which the tree Step key's pieces and gate hold, with
+    statement words `x` and registered Base digest `kb`. -/
 def StepKey.Holds (perm : List UInt64 → List UInt64) (k : StepKey) (kb : Digest) (s : Segs) (x : Nat → UInt64) :
     Prop :=
   k.work.WordsHold ops (segsOf [s.work, s.tree, s.main]) ∧ k.work.Linked (segsOf [s.work, s.tree, s.main]) ∧
   k.work.Permuted perm (segsOf [s.work, s.tree, s.main]) ∧ k.work.Published (segsOf [s.work, s.tree, s.main]) x ∧
-  quadStepGate.Sat (fun i => word (s.counter i)) ∧ (fixed 70 kb).WordsHold ops (segsOf [s.counter]) ∧
+  quadStepGate.Sat (fun i => word (s.counter i)) ∧ (fixed k.cv 21 70 kb).WordsHold ops (segsOf [s.counter]) ∧
   fold.Holds reading (segsOf [s.line]) ∧
   k.bind.Holds reading (segsOf [s.main, s.counter, s.line]) ∧
   k.bind.WordsHold ops (segsOf [s.main, s.counter, s.line]) ∧
   k.answers.Linked (segsOf [s.pin, s.claims, s.line]) ∧
-  k.publish.Published (segsOf [s.counter, s.line]) x
+  k.publish.Published (segsOf [s.counter, s.line]) x ∧
+  (k.header 34).Linked (segsOf [s.counter, s.main, s.header]) ∧
+  (k.header 34).WordsHold ops (segsOf [s.counter, s.main, s.header])
 
 /-! ## What a Step shell reads from its table -/
 
@@ -174,17 +211,37 @@ def lane (w : Seg) (l : Nat) : E := Dsig.Sheetpan.LineSound.C reading w l
     and the value. -/
 def claimAt (w : Seg) (o : Nat) : Carry ι := ⟨fun i => lane w (o + i.val), lane w (o + 222), lane w (o + 223)⟩
 
-/-- The quotient's 80 coefficients. -/
-def quot (w : Seg) : List E := (List.range 80).map fun i => lane w (Line.quot + i)
+/-- The quotient's `q` coefficients. -/
+def quotq (w : Seg) (q : Nat) : List E := (List.range q).map fun i => lane w (Line.quot + i)
 
-theorem quot_length (w : Seg) : (quot w).length = 80 := by simp [quot]
+theorem quotq_length (w : Seg) (q : Nat) : (quotq w q).length = q := by simp [quotq]
 
+/-- A tree fold's 80 coefficients. -/
+def quot (w : Seg) : List E := quotq w 80
 
+theorem quot_length (w : Seg) : (quot w).length = 80 := quotq_length w 80
+
+/-- A chain fold's 79 coefficients and a zero leading one: the quotient a
+    chain shell plays. -/
+def quotPad (w : Seg) : List E := quotq w 79 ++ [0]
+
+theorem quotPad_length (w : Seg) : (quotPad w).length = 80 := by simp [quotPad, quotq_length]
 
 /-- The kind a kind word names: 0 a leaf, 1 a Step, 2 a Join over closed
     receipts, 3 a shared-opening Join. -/
 def kindOf (v : UInt64) : Kind :=
   if v = 0 then .base else if v = 1 then .step else if v = 2 then .join .closed else .join .shared
+
+/-- The selector coordinates of a tree registration (`Form::hi`, `Form::lo`),
+    the high bit first. -/
+def treeSel : List ι := [221, 220]
+
+/-- The selector coordinate of a chain registration (`Form::lo`). -/
+def chainSel : List ι := [221]
+
+/-- The seven digest words the child verifier absorbs from a header of a
+    child with `n` statement words (`HeaderSound.absorbed`). -/
+def headerDigest (h : Seg) (n : Nat) : Digest := fun m => word (HeaderSound.absorbed h n m.val)
 
 namespace Segs
 
@@ -215,7 +272,8 @@ namespace StepKey
 
 variable (k : StepKey) (s : Segs)
 
-/-- The child's carry, size, kind and frame, read from its pins. -/
+/-- The child's carry, size, kind and frame, read from its pins, for a head
+    of 27 words (a tree). -/
 def prev : Carry ι := carryOf (s.pins k.y.pinWord) (k.base + 27)
 def old : Counter := countOf (s.pins k.y.pinWord) (k.base + 22)
 def kind : Kind := kindOf (s.pins k.y.pinWord k.base)
@@ -230,29 +288,30 @@ end StepKey
 /-- The statement words from `base + 1` are the registration's Step, Join
     and Shared key digests: `Cycle::public` writes them into the statement
     a receipt is verified against. -/
-def carries (k : Keys ι) (x : Nat → UInt64) (base : Nat) : Prop :=
-  ∀ m : Fin 7, word (x (base + 1 + m.val)) = k.step m ∧ word (x (base + 8 + m.val)) = k.join m ∧
-    word (x (base + 15 + m.val)) = k.shared m
+def carries (k : KeyList ι) (x : Nat → UInt64) (base : Nat) : Prop :=
+  ∀ m : Fin 7, word (x (base + 1 + m.val)) = k.digest .step m ∧
+    word (x (base + 8 + m.val)) = k.digest (.join .closed) m ∧
+    word (x (base + 15 + m.val)) = k.digest (.join .shared) m
 
 /-- The digest the gate selects for a child from counter word `sel`: the
     seven words the child verifier's statement header is linked to
-    (`dynamic_header::record`). -/
+    (`Header.template`). -/
 def selected (counter : Seg) (sel : Nat) : Digest := fun m => word (counter (sel + m.val))
 
 /-- The Step shells: the statement of a table on which the Step key's
     pieces hold, read as `Cycle::read` reads it, at the tape whose last two
     coins are the table's challenges, where `play` played the table's fresh
     point and fold and the child's pinned statement was recorded for
-    verification under the digest the gate selects for it. -/
-def stepShell {A : Type} (e : Experiment A ι) (k : Keys ι) (play : Play ι) (perm : List UInt64 → List UInt64)
+    verification under the digest its verifier absorbs from its header. -/
+def stepShell {A : Type} (e : Experiment A ι) (k : KeyList ι) (play : Play ι) (perm : List UInt64 → List UInt64)
     (sk : StepKey) : List E → A → Frame → Counter → Carry ι → Prop :=
-  fun tape a f n y => ∃ (s : Segs) (x : Nat → UInt64) (past : List E), sk.Holds perm k.base s x ∧
+  fun tape a f n y => ∃ (s : Segs) (x : Nat → UInt64) (past : List E), sk.Holds perm (k.digest .base) s x ∧
     f = statementFrame x sk.y.pos sk.p.stateOut.length sk.p.pub.length sk.y.pad ∧
     n = countOf x (sk.base + 22) ∧ y = carryOf x (sk.base + 27) ∧ carries k x sk.base ∧
     tape = s.t :: s.b :: past ∧
     play past.reverse = .leaf s.point (sk.weightOf s) (sk.corrOf s) ∧
     play (s.b :: past).reverse = .fold (sk.prev s) s.fresh ⟨s.quotient⟩ s.quotient_length ∧
-    e.pending past (selected s.counter 34) a (sk.child s) (sk.old s) (sk.prev s) s.point (sk.weightOf s)
+    e.pending past (headerDigest s.header sk.npins) a (sk.child s) (sk.old s) (sk.prev s) s.point (sk.weightOf s)
       (sk.corrOf s)
 
 /-- The experiment `e` whose shells under key digest `kd` are `sh`. -/
@@ -261,9 +320,9 @@ def withShell {A : Type} (e : Experiment A ι) (kd : Digest)
   { e with shell := fun tape d a f n y => (d = kd ∧ sh tape a f n y) ∨ (d ≠ kd ∧ e.shell tape d a f n y) }
 
 /-- The experiment whose Step shells are `stepShell`. -/
-def stepped {A : Type} (e : Experiment A ι) (k : Keys ι) (play : Play ι) (perm : List UInt64 → List UInt64)
+def stepped {A : Type} (e : Experiment A ι) (k : KeyList ι) (play : Play ι) (perm : List UInt64 → List UInt64)
     (sk : StepKey) : Experiment A ι :=
-  withShell e k.step (stepShell e k play perm sk)
+  withShell e (k.digest .step) (stepShell e k play perm sk)
 
 /-! ## Cells -/
 
@@ -328,29 +387,35 @@ theorem carry_link {w : Seg} {x : Nat → UInt64} {a p : Nat}
   · exact l 222 (by decide)
   · exact l 223 (by decide)
 
-/-- **One fold's rows on its line.** For every table whose rows satisfy the
-    fold piece on line segment `w`, the lanes of `w` satisfy `Rows` between
-    its old, fresh and folded claims at its weight, correction, challenge,
-    quotient, Horner lanes and interpolated answer. `h` is discharged by
-    `RowSimdBinExtCo` on the key `line_gate::build` registers. -/
-theorem fold_rows (w : Seg) (h : fold.Holds reading (segsOf [w])) :
+/-- **One fold's rows on its line.** For every quotient length `q` and every
+    table whose rows satisfy the fold piece at `q` on line segment `w`, the
+    lanes of `w` satisfy `Rows` between its old, fresh and folded claims at
+    its weight, correction, challenge, quotient, Horner lanes and
+    interpolated answer. `h` is discharged by `RowSimdBinExtCo` on the key
+    `line_gate::build` registers. -/
+theorem fold_rowsq (w : Seg) (q : Nat) (h : (foldq q).Holds reading (segsOf [w])) :
     Rows (claimAt w Line.old) (claimAt w Line.fresh) (claimAt w Line.out) (lane w Line.weight) (lane w Line.corr)
-      (lane w Line.chal) (quot w) (fun i => lane w (Line.horner + i)) (lane w Line.line) := by
-  have eqs : Dsig.Sheetpan.LineSound.Eqs (lane w) 224 80 :=
-    Dsig.Sheetpan.LineSound.eqs (ps := [224, 80]) reading_lawful (by decide) h
+      (lane w Line.chal) (quotq w q) (fun i => lane w (Line.horner + i)) (lane w Line.line) := by
+  have eqs : Dsig.Sheetpan.LineSound.Eqs (lane w) 224 q :=
+    Dsig.Sheetpan.LineSound.eqs (ps := [224, q]) reading_lawful (by simp) h
   refine ⟨eqs.given, fun j => eqs.coords j.val (by omega), eqs.coords 222 (by decide), eqs.answer, ?_, ?_, ?_⟩
-  · rw [quot_length]; exact eqs.stop
+  · rw [quotq_length]; exact eqs.stop
   · intro i hi
-    rw [quot_length] at hi
-    simp only [quot, List.getElem_map, List.getElem_range]
+    rw [quotq_length] at hi
+    simp only [quotq, List.getElem_map, List.getElem_range]
     exact eqs.chain i hi
   · have := eqs.final
-    simp only [Nat.reduceSub] at this
     show (lane w Line.chal + Dsig.BinField.sqIter (lane w Line.chal) 1) * lane w (Line.horner + 0) =
       lane w (Line.out + 223) + lane w Line.line
     rw [← this, Nat.add_zero]
     show (lane w Line.chal + lane w Line.chal * lane w Line.chal) * _ = _
     grind
+
+/-- `fold_rowsq` at the tree's 80 coefficients. -/
+theorem fold_rows (w : Seg) (h : fold.Holds reading (segsOf [w])) :
+    Rows (claimAt w Line.old) (claimAt w Line.fresh) (claimAt w Line.out) (lane w Line.weight) (lane w Line.corr)
+      (lane w Line.chal) (quot w) (fun i => lane w (Line.horner + i)) (lane w Line.line) :=
+  fold_rowsq w 80 h
 
 /-- **A merge's rows.** For every table whose rows satisfy the fold piece on
     line segment `w`, `Rows` holds between its old, fresh and folded claims
@@ -364,8 +429,29 @@ theorem merge_rows (w : Seg) (h : fold.Holds reading (segsOf [w])) :
   have := reading_lawful.char2 (claimAt w Line.fresh).val
   grind
 
-/-- The selector coordinates of a fresh point whose selector lanes hold the
-    gate's selector words of a kind word `kw`. -/
+/-- **A zero leading coefficient changes no row's value.** Rows with
+    quotient `q` and Horner lanes `h` are rows with quotient `q ++ [0]` and
+    the Horner lanes `h` up to `q.length`, zero above. -/
+theorem rows_pad {a b out : Carry ι} {w c t s : E} {q : List E} {h : Nat → E}
+    (r : Rows a b out w c t q h s) :
+    Rows a b out w c t (q ++ [0]) (fun i => if i ≤ q.length then h i else 0) s := by
+  refine ⟨r.fresh, r.coords, r.proj, r.answer, ?_, fun i hi => ?_, by simpa using r.final⟩
+  · simp only [List.length_append, List.length_singleton, show ¬ q.length + 1 ≤ q.length by omega, ite_false]
+  simp only [List.length_append, List.length_singleton] at hi
+  by_cases hq : i < q.length
+  · have := r.horner i hq
+    simp only [show i + 1 ≤ q.length by omega, show i ≤ q.length by omega, ite_true,
+      List.getElem_append_left hq]
+    exact this
+  · have hi' : i = q.length := by omega
+    subst hi'
+    simp only [Nat.le_refl, ite_true, show ¬ q.length + 1 ≤ q.length by omega, ite_false, r.stop,
+      List.getElem_append_right (Nat.le_refl _), Nat.sub_self, List.getElem_singleton]
+    grind
+
+/-- **The tree selectors.** A fresh point whose selector lanes 220 and 221
+    hold the gate's selector words of a kind word `kw` (0 to 3) selects
+    the key of the kind that word names, over `treeSel`. -/
 theorem flag_of (w : Seg) (kw lw hw : UInt64) (bLo : w ((Line.fresh + 220) * 8) = lw)
     (bHi : w ((Line.fresh + 221) * 8) = hw)
     (fLo : ∀ j, 1 ≤ j → j < 5 → w ((Line.fresh + 220 + 0) * 8 + j) = 0)
@@ -373,36 +459,57 @@ theorem flag_of (w : Seg) (kw lw hw : UInt64) (bLo : w ((Line.fresh + 220) * 8) 
     (kinds : word kw = 0#64 ∨ word kw = 1#64 ∨ word kw = 2#64 ∨ word kw = 3#64)
     (hl : word lw = if word kw = 1#64 ∨ word kw = 3#64 then 1#64 else 0#64)
     (hh : word hw = if word kw = 2#64 ∨ word kw = 3#64 then 1#64 else 0#64) :
-    lane w (Line.fresh + 220) = (kindOf kw).lo ∧ lane w (Line.fresh + 221) = (kindOf kw).hi := by
-  rw [lane_eq, lane_eq]
+    Selects treeSel (fun i : ι => lane w (Line.fresh + i.val)) (kindOf kw).index := by
   have vlo := selector w (Line.fresh + 220) lw (by rw [Nat.mul_comm]; exact bLo)
     (fun j h1 h2 => by rw [Nat.mul_comm]; simpa using fLo j h1 h2) hl
   have vhi := selector w (Line.fresh + 221) hw (by rw [Nat.mul_comm]; exact bHi)
     (fun j h1 h2 => by rw [Nat.mul_comm]; simpa [Nat.add_assoc] using fHi j h1 h2) hh
-  rw [vlo, vhi]
-  rcases kinds with h | h | h | h <;> rw [word_eq h] <;> simp [kindOf, Kind.lo, Kind.hi, word] <;> decide
+  rw [← lane_eq] at vlo vhi
+  rcases kinds with h | h | h | h <;>
+    exact selects_two _ (220 : ι) (221 : ι) _ (by rw [word_eq h]; decide)
+      (by show lane w (Line.fresh + 220) = _; rw [vlo, word_eq h]; simp [kindOf, Kind.index, word])
+      (by show lane w (Line.fresh + 221) = _; rw [vhi, word_eq h]; simp [kindOf, Kind.index, word])
+
+/-- **The chain selector.** A fresh point whose selector lane 221 holds a
+    kind word `kw` (0 or 1, the chain gate's one selector) selects the key
+    of the kind that word names, over `chainSel`. -/
+theorem flag_one (w : Seg) (kw : UInt64) (bLo : w ((Line.fresh + 221) * 8) = kw)
+    (fLo : ∀ j, 1 ≤ j → j < 5 → w ((Line.fresh + 221 + 0) * 8 + j) = 0)
+    (kinds : word kw = 0#64 ∨ word kw = 1#64) :
+    Selects chainSel (fun i : ι => lane w (Line.fresh + i.val)) (kindOf kw).index := by
+  have v := selector (b := word kw = 1#64) w (Line.fresh + 221) kw (by rw [Nat.mul_comm]; exact bLo)
+    (fun j h1 h2 => by rw [Nat.mul_comm]; simpa using fLo j h1 h2)
+    (by rcases kinds with h | h <;> simp [h])
+  rw [← lane_eq] at v
+  rcases kinds with h | h <;>
+    exact selects_one _ (221 : ι) _ (by rw [word_eq h]; decide)
+      (by show lane w (Line.fresh + 221) = _; rw [v, word_eq h]; simp [kindOf, Kind.index, word])
 
 /-- The registered Base digest at the gate's Base words: what `Line.Fixed`
-    at `fixedPs words kb` gives, for every table satisfying its word rows. -/
-theorem fixed_base (words : Nat) (kb : Digest) (c : Seg) (hW : (fixed words kb).WordsHold ops (segsOf [c])) :
-    ∀ m : Fin 7, word (c (21 + m.val)) = kb m := by
+    at `fixedPs wv bw words kb` gives, for every table satisfying its word
+    rows. -/
+theorem fixed_base (wv bw words : Nat) (kb : Digest) (c : Seg) (hW : (fixed wv bw words kb).WordsHold ops (segsOf [c])) :
+    ∀ m : Fin 7, word (c (bw + m.val)) = kb m := by
   intro m
   have h := (Dsig.Sheetpan.LineSound.fixed_words ops ops_zero _ _ hW).1 m.val m.isLt
-  have e : (fixedPs words kb).getD (3 + m.val) 0 = (kb m).toNat := by
+  have e : (fixedPs wv bw words kb).getD (3 + m.val) 0 = (kb m).toNat := by
     rw [show 3 + m.val = m.val + 1 + 1 + 1 by omega]
     simp [fixedPs, List.getD_eq_getElem?_getD]
-  have e1 : (fixedPs words kb).getD 1 0 = 21 := rfl
+  have e1 : (fixedPs wv bw words kb).getD 1 0 = bw := rfl
   rw [e, e1] at h
-  have h' : c (21 + m.val) = UInt64.ofNat (kb m).toNat := h
-  change (c (21 + m.val)).toBitVec = kb m
+  have h' : c (bw + m.val) = UInt64.ofNat (kb m).toNat := h
+  change (c (bw + m.val)).toBitVec = kb m
   rw [h']
   simp
 
-/-- The digest `pick4` selects by a kind word 0 to 3 among four digests is
-    the one `Kind.pick` selects by the kind that word names. -/
-theorem pick_kind (v : UInt64) (kinds : word v = 0#64 ∨ word v = 1#64 ∨ word v = 2#64 ∨ word v = 3#64)
-    (b s j f : Digest) (m : Fin 7) : pick4 (word v) (b m) (s m) (j m) (f m) = (kindOf v).pick b s j f m := by
-  rcases kinds with h | h | h | h <;> rw [h] <;> rw [word_eq h] <;> simp [kindOf, pick4, Kind.pick] <;> decide
+/-- The digest `pick4` selects by a kind word 0 to 3 among a key list's
+    Base, Step, Join and Shared digests is the digest of the kind that word
+    names. -/
+theorem pick_kind (k : KeyList ι) (v : UInt64)
+    (kinds : word v = 0#64 ∨ word v = 1#64 ∨ word v = 2#64 ∨ word v = 3#64) (m : Fin 7) :
+    pick4 (word v) (k.digest .base m) (k.digest .step m) (k.digest (.join .closed) m) (k.digest (.join .shared) m) =
+      k.digest (kindOf v) m := by
+  rcases kinds with h | h | h | h <;> rw [h] <;> rw [word_eq h] <;> simp [kindOf, pick4] <;> decide
 
 /-- **The selected digest is the registered digest of the child's kind.**
     For every gate trace `w` whose words from `sel` are `pick4` of a kind
@@ -412,47 +519,86 @@ theorem pick_kind (v : UInt64) (kinds : word v = 0#64 ∨ word v = 1#64 ∨ word
     registered Step, Join and Shared digests (`Line.Publish` and the
     statement `Cycle::public` writes), the seven words from `sel` are
     `k.digest (kindOf v)`. -/
-theorem select (k : Keys ι) (w : Nat → Word) (v : UInt64) (sel : Nat)
+theorem select (k : KeyList ι) (w : Nat → Word) (v : UInt64) (sel : Nat)
     (kinds : word v = 0#64 ∨ word v = 1#64 ∨ word v = 2#64 ∨ word v = 3#64)
     (hsel : ∀ i < 7, w (sel + i) = pick4 (word v) (w (21 + i)) (w i) (w (7 + i)) (w (14 + i)))
-    (hb : ∀ m : Fin 7, w (21 + m.val) = k.base m) (hs : ∀ m : Fin 7, w m.val = k.step m)
-    (hj : ∀ m : Fin 7, w (7 + m.val) = k.join m) (hf : ∀ m : Fin 7, w (14 + m.val) = k.shared m) :
+    (hb : ∀ m : Fin 7, w (21 + m.val) = k.digest .base m) (hs : ∀ m : Fin 7, w m.val = k.digest .step m)
+    (hj : ∀ m : Fin 7, w (7 + m.val) = k.digest (.join .closed) m)
+    (hf : ∀ m : Fin 7, w (14 + m.val) = k.digest (.join .shared) m) :
     (fun m : Fin 7 => w (sel + m.val)) = k.digest (kindOf v) := by
   funext m
-  rw [hsel m.val m.isLt, hb m, hs m, hj m, hf m, pick_kind v kinds]
-  rfl
+  rw [hsel m.val m.isLt, hb m, hs m, hj m, hf m, pick_kind k v kinds]
+
+/-- **The chain gate's selected digest is the registered digest of the
+    child's kind.** For every gate trace `w` whose words from 20 are the
+    Base words from 13 at a kind word `v` of 0 and the carried Step words
+    from 0 at 1 (`stepGate_sound`), when those are the registered Base and
+    Step digests, the seven words from 20 are `k.digest (kindOf v)`. -/
+theorem select_one (k : KeyList ι) (w : Nat → Word) (v : UInt64) (kinds : word v = 0#64 ∨ word v = 1#64)
+    (hsel : ∀ i : Fin 7, w (20 + i.val) = if word v = 0#64 then w (13 + i.val) else w i.val)
+    (hb : ∀ m : Fin 7, w (13 + m.val) = k.digest .base m) (hs : ∀ m : Fin 7, w m.val = k.digest .step m) :
+    (fun m : Fin 7 => w (20 + m.val)) = k.digest (kindOf v) := by
+  funext m
+  rw [hsel m]
+  rcases kinds with h | h
+  · simp only [h, ite_true, hb m]
+    rw [word_eq h]; simp [kindOf]
+  · simp only [h, show (1#64 : Word) ≠ 0#64 by decide, ite_false, hs m]
+    rw [word_eq h]; simp [kindOf]
+
+/-- **The digest the child verifier absorbs is the selected one.** On every
+    table whose links satisfy the header piece at `[chosen, n, hv, pw]`
+    over the counter `c`, the child's main segment and its header `h`, the
+    seven digest words absorbed from `h` are the counter's from `chosen`. -/
+theorem header_selected (chosen n hv pw : Nat) (c mn h : Seg)
+    (hL : (Header.template.piece [chosen, n, hv, pw]).Linked (segsOf [c, mn, h])) :
+    headerDigest h n = selected c chosen := by
+  funext m
+  have := HeaderSound.absorbed_eq (ps := [chosen, n, hv, pw]) _ hL m.val m.isLt
+  simp only [segsOf] at this
+  simp only [headerDigest, selected]
+  exact congrArg word (by simpa using this)
 
 /-- The carried digest words of a Step or Join key's counter are the
     statement's (`Line.Publish` at a tree key's parameters), hence the
     registered ones on a statement `carries` describes. -/
-theorem carried (k : Keys ι) (c : Seg) (x : Nat → UInt64) (base : Nat) (hc : carries k x base)
+theorem carried (k : KeyList ι) (c : Seg) (x : Nat → UInt64) (base : Nat) (hc : carries k x base)
     (hd : (∀ m < 7, x (base + 1 + m) = c (0 + m)) ∧
       ((1 : Nat) ≠ 0 → ∀ m < 7, x (base + 8 + m) = c (7 + m) ∧ x (base + 15 + m) = c (14 + m))) :
-    (∀ m : Fin 7, word (c m.val) = k.step m) ∧ (∀ m : Fin 7, word (c (7 + m.val)) = k.join m) ∧
-      ∀ m : Fin 7, word (c (14 + m.val)) = k.shared m := by
+    (∀ m : Fin 7, word (c m.val) = k.digest .step m) ∧ (∀ m : Fin 7, word (c (7 + m.val)) = k.digest (.join .closed) m) ∧
+      ∀ m : Fin 7, word (c (14 + m.val)) = k.digest (.join .shared) m := by
   refine ⟨fun m => ?_, fun m => ?_, fun m => ?_⟩
   · rw [← (hc m).1, hd.1 m.val m.isLt, Nat.zero_add]
   · rw [← (hc m).2.1, ((hd.2 (by decide)) m.val m.isLt).1]
   · rw [← (hc m).2.2, ((hd.2 (by decide)) m.val m.isLt).2]
 
-/-- **`Residual.step` for the registered Step key.** Every Step shell of
-    `stepped e k p perm sk` is on a tape `t :: b :: past` and exposes the
+/-- The carried Step digest words of a chain Step key's counter are the
+    statement's (`Line.Publish` at a chain key's parameters), hence the
+    registered one on a statement `carriesStep` describes. -/
+theorem carriedStep (k : KeyList ι) (c : Seg) (x : Nat → UInt64) (base : Nat) (hc : ∀ m : Fin 7,
+    word (x (base + 1 + m.val)) = k.digest .step m) (hd : ∀ m < 7, x (base + 1 + m) = c (0 + m)) :
+    ∀ m : Fin 7, word (c m.val) = k.digest .step m := fun m => by
+  rw [← hc m, hd m.val m.isLt, Nat.zero_add]
+
+/-- **`Residual.step` for the registered tree Step key.** Every Step shell
+    of `stepped e k p perm sk` is on a tape `t :: b :: past` and exposes the
     child's pinned frame `g`, size `old`, kind `κ` and carry `prev`, the
     fresh point `x` and the proposed answers `w`, `c` with the line-fold
     equations of `Link`, size `old + 1`, the registered relation with hash
     ports from `g.state` to `f.state` publishing `f.pub`, the digest
-    `stepDigest perm`, and `pending` of the child.
+    `stepDigest perm`, and `pending` of the child under the digest of its
+    kind.
 
-    Hypotheses: `hlo` and `hhi` say the keys' selector coordinates are the
-    tree registration's (`cycle.rs` `Form::lo`, `Form::hi`); `hmul`,
-    `hk1`, `hs0`, `hlen` and `hports` are what `Program::from_bundle`,
+    Hypotheses: `hsel` says the key list's selector coordinates are the
+    tree registration's (`cycle.rs` `Form::hi`, `Form::lo`); `hmul`, `hk1`,
+    `hs0`, `hlen` and `hports` are what `Program::from_bundle`,
     `Program::new` and the Step key's one copy (`work::step`) check, as in
     `CycleWork.step_one`. -/
-theorem step_field (perm : List UInt64 → List UInt64) {A : Type} (e : Experiment A ι) (k : Keys ι)
-    (p : Play ι) (sk : StepKey) (hlo : k.lo = 220) (hhi : k.hi = 221)
+theorem step_field (perm : List UInt64 → List UInt64) {A : Type} (e : Experiment A ι) (k : KeyList ι)
+    (p : Play ι) (sk : StepKey) (hsel : k.sel = treeSel)
     (hmul : sk.c.mulRows = []) (hk1 : sk.y.copies = 1) (hs0 : 0 < sk.p.stateOut.length)
     (hlen : sk.p.stateIn.length = sk.p.stateOut.length) (hports : ∀ q ∈ sk.hs, q.output.length ≤ 17) :
-    ∀ tape a f new out, (stepped e k p perm sk).shell tape k.step a f new out →
+    ∀ tape a f new out, (stepped e k p perm sk).shell tape (k.digest .step) a f new out →
       ∃ t b past g old κ prev x w c, tape = t :: b :: past ∧
         Link k p past b t κ prev out x w c ∧
         value new = value old + 1 ∧
@@ -462,7 +608,7 @@ theorem step_field (perm : List UInt64 → List UInt64) {A : Type} (e : Experime
   intro tape a f new out hsh
   rcases hsh with ⟨-, s, x, past, hH, rfl, rfl, rfl, hcar, htape, hleaf, hfold, hpend⟩ | ⟨hne, -⟩
   case inr => exact absurd rfl hne
-  obtain ⟨hW, hL, hP, hX, hG, hFx, hF, hB, hBW, hA, hPub⟩ := hH
+  obtain ⟨hW, hL, hP, hX, hG, hFx, hF, hB, hBW, hA, hPub, hHL, -⟩ := hH
   have rel := step_one perm sk.c sk.p sk.hs sk.y (segsOf [s.work, s.tree, s.main]) x hmul hk1 hs0 hlen hports
     hW hL hP hX
   have bnd := Dsig.Sheetpan.LineSound.bound (ps := sk.bindParams) _ hB.2
@@ -510,37 +656,25 @@ theorem step_field (perm : List UInt64 → List UInt64) {A : Type} (e : Experime
     rw [hn, ho]
     exact gate.2.2.1
   -- The selector coordinates.
-  have hkind : word (s.counter 28) = word (s.pins sk.y.pinWord sk.base) := by
-    simp only [Segs.pins]; rw [bKind]
-  have flag : s.point k.lo = (sk.kind s).lo ∧ s.point k.hi = (sk.kind s).hi := by
+  have flag : Selects k.sel s.point (sk.kind s).index := by
     obtain ⟨kinds, -, -, -, -, -, hl, hh, -⟩ := gate
     have f := flag_of s.line (s.counter 28) _ _ bLo bHi fLo fHi kinds hl hh
     rw [bKind] at f
-    rw [hlo, hhi]
+    rw [hsel]
     exact f
-  -- The digest the gate selects for the child.
-  have hsel : selected s.counter 34 = k.digest (sk.kind s) := by
+  -- The digest the child verifier absorbs is the one the gate selects for the child.
+  have hsel' : headerDigest s.header sk.npins = k.digest (sk.kind s) := by
+    rw [header_selected 34 sk.npins sk.hvars sk.y.pinWord s.counter s.main s.header hHL]
     obtain ⟨kinds, sel, -⟩ := gate
-    have hkw : word (s.counter 28) = word (s.pins sk.y.pinWord sk.base) := hkind
+    have hkw : word (s.counter 28) = word (s.pins sk.y.pinWord sk.base) := by
+      simp only [Segs.pins]; rw [bKind]
     rw [hkw] at kinds sel
-    exact select k (fun i => word (s.counter i)) _ 34 kinds sel (fixed_base 70 k.base s.counter hFx)
+    exact select k (fun i => word (s.counter i)) _ 34 kinds sel (fixed_base sk.cv 21 70 (k.digest .base) s.counter hFx)
       dig.1 dig.2.1 dig.2.2
-  rw [hsel] at hpend
+  rw [hsel'] at hpend
   exact ⟨s.t, s.b, past, sk.child s, sk.old s, sk.kind s, sk.prev s, s.point, sk.weightOf s, sk.corrOf s, htape,
     ⟨flag, hleaf, s.fresh, s.quotient, s.quotient_length, fun i => s.C (Line.horner + i), s.C Line.line, rfl, rfl,
       rows, hfold⟩, size, rel.1, rel.2, hpend⟩
-
-/-- The theorem fills the `step` field of `Residual` for its experiment:
-    replacing that field of any instance by it typechecks. -/
-example {A : Type} {J : List Word → List Word → List Word → List Word → Prop} {L : Leaf} {G : Combine}
-    (perm : List UInt64 → List UInt64) (e : Experiment A ι) (k : Keys ι) (p : Play ι) (sk : StepKey)
-    (hlo : k.lo = 220) (hhi : k.hi = 221) (hmul : sk.c.mulRows = []) (hk1 : sk.y.copies = 1)
-    (hs0 : 0 < sk.p.stateOut.length) (hlen : sk.p.stateIn.length = sk.p.stateOut.length)
-    (hports : ∀ q ∈ sk.hs, q.output.length ≤ 17)
-    (h : Residual (Hashed.Relation (portHash perm) sk.c sk.p sk.hs) J L (stepDigest perm) G k p
-      (stepped e k p perm sk)) :
-    Residual (Hashed.Relation (portHash perm) sk.c sk.p sk.hs) J L (stepDigest perm) G k p (stepped e k p perm sk) :=
-  { h with step := step_field perm e k p sk hlo hhi hmul hk1 hs0 hlen hports }
 
 /-- Shells under any other digest are `e`'s. -/
 theorem withShell_other {A : Type} {e : Experiment A ι} {kd d : Digest}
@@ -556,12 +690,13 @@ theorem withShell_other {A : Type} {e : Experiment A ι} {kd d : Digest}
     when the two keys' digests differ (`hne`: the registration's Base and
     Step keys are distinct keys; their digests are hashes of different
     specs). The other hypotheses are `base_field`'s. -/
-theorem base_field (perm : List UInt64 → List UInt64) {A : Type} (e : Experiment A ι) (k : Keys ι) (p : Play ι)
+theorem base_field (perm : List UInt64 → List UInt64) {A : Type} (e : Experiment A ι) (k : KeyList ι) (p : Play ι)
     (b : CycleBase.BaseKey) (sk : StepKey) (St : List Word → Prop) (hst : ∀ s, b.Allows perm s → St s)
-    (hs : 0 < b.p.stateOut.length) (hwidth : 224 ≤ b.leaf.getD 4 0) (hne : k.base ≠ k.step) :
+    (hs : 0 < b.p.stateOut.length) (hwidth : 224 ≤ b.leaf.getD 4 0) (hne : k.digest .base ≠ k.digest .step) :
     ∀ tape a f n y,
-      (stepped (CycleBase.registered e k.base St (CycleBase.baseShell perm b)) k p perm sk).shell tape k.base a f n y →
-      ∃ s, (stepped (CycleBase.registered e k.base St (CycleBase.baseShell perm b)) k p perm sk).start a s ∧
+      (stepped (CycleBase.registered e (k.digest .base) St (CycleBase.baseShell perm b)) k p perm sk).shell tape
+        (k.digest .base) a f n y →
+      ∃ s, (stepped (CycleBase.registered e (k.digest .base) St (CycleBase.baseShell perm b)) k p perm sk).start a s ∧
         f.state = s ∧ f.digest = leafDigest perm s ∧ value n = 0 ∧ y = neutral :=
   fun tape a f n y h => CycleBase.base_field perm e k b St hst hs hwidth tape a f n y (withShell_other hne h)
 
@@ -569,19 +704,211 @@ theorem base_field (perm : List UInt64 → List UInt64) {A : Type} (e : Experime
     whose Base and Step shells are the tables of its two keys: four fields
     remain. -/
 example {A : Type} {J : List Word → List Word → List Word → List Word → Prop} {G : Combine}
-    (perm : List UInt64 → List UInt64) (e : Experiment A ι) (k : Keys ι) (p : Play ι) (b : CycleBase.BaseKey)
-    (sk : StepKey) (hs : 0 < b.p.stateOut.length) (hwidth : 224 ≤ b.leaf.getD 4 0) (hne : k.base ≠ k.step)
-    (hlo : k.lo = 220) (hhi : k.hi = 221) (hmul : sk.c.mulRows = []) (hk1 : sk.y.copies = 1)
-    (hs0 : 0 < sk.p.stateOut.length) (hlen : sk.p.stateIn.length = sk.p.stateOut.length)
+    (perm : List UInt64 → List UInt64) (e : Experiment A ι) (k : KeyList ι) (p : Play ι) (b : CycleBase.BaseKey)
+    (sk : StepKey) (hs : 0 < b.p.stateOut.length) (hwidth : 224 ≤ b.leaf.getD 4 0)
+    (hne : k.digest .base ≠ k.digest .step) (hsel : k.sel = treeSel) (hmul : sk.c.mulRows = [])
+    (hk1 : sk.y.copies = 1) (hs0 : 0 < sk.p.stateOut.length) (hlen : sk.p.stateIn.length = sk.p.stateOut.length)
     (hports : ∀ q ∈ sk.hs, q.output.length ≤ 17)
     (h : Residual (Hashed.Relation (portHash perm) sk.c sk.p sk.hs) J (leafDigest perm) (stepDigest perm) G k p
-      (stepped (CycleBase.registered e k.base (fun _ => True) (CycleBase.baseShell perm b)) k p perm sk)) :
+      (stepped (CycleBase.registered e (k.digest .base) (fun _ => True) (CycleBase.baseShell perm b)) k p perm sk)) :
     Residual (Hashed.Relation (portHash perm) sk.c sk.p sk.hs) J (leafDigest perm) (stepDigest perm) G k p
-      (stepped (CycleBase.registered e k.base (fun _ => True) (CycleBase.baseShell perm b)) k p perm sk) :=
+      (stepped (CycleBase.registered e (k.digest .base) (fun _ => True) (CycleBase.baseShell perm b)) k p perm sk) :=
   { h with
     base := base_field perm e k p b sk _ (fun _ _ => trivial) hs hwidth hne
-    step := step_field perm _ k p sk hlo hhi hmul hk1 hs0 hlen hports }
+    step := fun _ => step_field perm _ k p sk hsel hmul hk1 hs0 hlen hports }
 
-#assert_std_axioms fold_rows merge_rows flag_of fixed_base select step_field base_field
+/-! ## The Step key of a chain registration -/
+
+namespace StepKey
+
+variable (k : StepKey)
+
+/-- `cycle::prepare`'s parameters for the child of a chain Step key: head
+    13 words, carry width 224, no tree, the slot words of `stepGate` (kind
+    7, size 8, and the kind word itself as the one selector), selector
+    coordinate 221, the carried Step digest at counter word 0. -/
+def chainBindParams : List Nat :=
+  [k.y.pinWord, k.base, 13, 224, 0, 7, 8, 7, 0, 221, 0, 0, 0, 0, k.taps, k.tap0, k.tap1, k.tap2,
+    k.slots.length] ++ k.slots
+
+def chainBind : Piece := Line.Bind.template.piece k.chainBindParams
+
+/-- `cycle::publish` for a chain Step key: the gate's constant-one word 33
+    as the kind, new size 27, the carried Step digest at counter word 0. -/
+def chainPublish : Piece := Line.Publish.template.piece [k.base, 33, 27, 13, 224, 0, 0, 0, 0]
+
+/-- A table on which the chain Step key's pieces and gate hold, with
+    statement words `x` and registered Base digest `kb`. -/
+def ChainHolds (perm : List UInt64 → List UInt64) (kb : Digest) (s : Segs) (x : Nat → UInt64) : Prop :=
+  k.work.WordsHold ops (segsOf [s.work, s.tree, s.main]) ∧ k.work.Linked (segsOf [s.work, s.tree, s.main]) ∧
+  k.work.Permuted perm (segsOf [s.work, s.tree, s.main]) ∧ k.work.Published (segsOf [s.work, s.tree, s.main]) x ∧
+  stepGate.Sat (fun i => word (s.counter i)) ∧ (fixed k.cv 13 39 kb).WordsHold ops (segsOf [s.counter]) ∧
+  (foldq 79).Holds reading (segsOf [s.line]) ∧
+  k.chainBind.Holds reading (segsOf [s.main, s.counter, s.line]) ∧
+  k.chainBind.WordsHold ops (segsOf [s.main, s.counter, s.line]) ∧
+  k.answers.Linked (segsOf [s.pin, s.claims, s.line]) ∧
+  k.chainPublish.Published (segsOf [s.counter, s.line]) x ∧
+  (k.header 20).Linked (segsOf [s.counter, s.main, s.header]) ∧
+  (k.header 20).WordsHold ops (segsOf [s.counter, s.main, s.header])
+
+variable (s : Segs)
+
+/-- The child's carry and size read from its pins, for a head of 13 words
+    (a chain). -/
+def chainPrev : Carry ι := carryOf (s.pins k.y.pinWord) (k.base + 13)
+def chainOld : Counter := countOf (s.pins k.y.pinWord) (k.base + 8)
+
+end StepKey
+
+/-- The statement words from `base + 1` are the registration's Step key
+    digest: `Cycle::public` writes it into a chain statement. -/
+def carriesStep (k : KeyList ι) (x : Nat → UInt64) (base : Nat) : Prop :=
+  ∀ m : Fin 7, word (x (base + 1 + m.val)) = k.digest .step m
+
+/-- The Step shells of a chain registration: as `stepShell`, for the chain
+    key's pieces, with the fold's 79 quotient coefficients played under a
+    zero leading one. -/
+def chainShell {A : Type} (e : Experiment A ι) (k : KeyList ι) (play : Play ι) (perm : List UInt64 → List UInt64)
+    (sk : StepKey) : List E → A → Frame → Counter → Carry ι → Prop :=
+  fun tape a f n y => ∃ (s : Segs) (x : Nat → UInt64) (past : List E), sk.ChainHolds perm (k.digest .base) s x ∧
+    f = statementFrame x sk.y.pos sk.p.stateOut.length sk.p.pub.length sk.y.pad ∧
+    n = countOf x (sk.base + 8) ∧ y = carryOf x (sk.base + 13) ∧ carriesStep k x sk.base ∧
+    tape = s.t :: s.b :: past ∧
+    play past.reverse = .leaf s.point (sk.weightOf s) (sk.corrOf s) ∧
+    play (s.b :: past).reverse = .fold (sk.chainPrev s) s.fresh ⟨quotPad s.line⟩ (quotPad_length s.line) ∧
+    e.pending past (headerDigest s.header sk.npins) a (sk.child s) (sk.chainOld s) (sk.chainPrev s) s.point
+      (sk.weightOf s) (sk.corrOf s)
+
+/-- The experiment of a chain registration admitting starts `St`: its Base
+    shells are the tables of the Base key `b`, its Step shells those of the
+    chain Step key `sk`. -/
+def chained {A : Type} (perm : List UInt64 → List UInt64) (e : Experiment A ι) (k : KeyList ι) (play : Play ι)
+    (St : List Word → Prop) (b : CycleBase.BaseKey) (sk : StepKey) : Experiment A ι :=
+  withShell (CycleBase.registered e (k.digest .base) St (CycleBase.baseShell perm b)) (k.digest .step)
+    (chainShell (CycleBase.registered e (k.digest .base) St (CycleBase.baseShell perm b)) k play perm sk)
+
+/-- **`Residual.step` for the registered chain Step key.** Every Step shell
+    of `chained perm e k p St b sk` is on a tape `t :: b :: past` and
+    exposes the child's pinned frame, size, kind and carry, the fresh point
+    and the proposed answers with the line-fold equations of `Link` over
+    the one selector, size `old + 1`, the registered relation with hash
+    ports, the digest `stepDigest perm`, and `pending` of the child under
+    the digest of its kind.
+
+    Hypotheses: `hsel` says the key list's selector coordinate is the chain
+    registration's (`cycle.rs` `Form::lo`); the others are `step_field`'s. -/
+theorem chain_step_field (perm : List UInt64 → List UInt64) {A : Type} (e : Experiment A ι) (k : KeyList ι)
+    (p : Play ι) (St : List Word → Prop) (bk : CycleBase.BaseKey) (sk : StepKey) (hsel : k.sel = chainSel)
+    (hmul : sk.c.mulRows = []) (hk1 : sk.y.copies = 1) (hs0 : 0 < sk.p.stateOut.length)
+    (hlen : sk.p.stateIn.length = sk.p.stateOut.length) (hports : ∀ q ∈ sk.hs, q.output.length ≤ 17) :
+    ∀ tape a f new out, (chained perm e k p St bk sk).shell tape (k.digest .step) a f new out →
+      ∃ t b past g old κ prev x w c, tape = t :: b :: past ∧
+        Link k p past b t κ prev out x w c ∧
+        value new = value old + 1 ∧
+        Hashed.Relation (portHash perm) sk.c sk.p sk.hs g.state f.pub f.state ∧
+        stepDigest perm g.digest f.pub f.state = f.digest ∧
+        (chained perm e k p St bk sk).pending past (k.digest κ) a g old prev x w c := by
+  intro tape a f new out hsh
+  rcases hsh with ⟨-, s, x, past, hH, rfl, rfl, rfl, hcar, htape, hleaf, hfold, hpend⟩ | ⟨hne, -⟩
+  case inr => exact absurd rfl hne
+  obtain ⟨hW, hL, hP, hX, hG, hFx, hF, hB, hBW, hA, hPub, hHL, -⟩ := hH
+  have rel := step_one perm sk.c sk.p sk.hs sk.y (segsOf [s.work, s.tree, s.main]) x hmul hk1 hs0 hlen hports
+    hW hL hP hX
+  have bnd := Dsig.Sheetpan.LineSound.bound (ps := sk.chainBindParams) _ hB.2
+  have flg := Dsig.Sheetpan.LineSound.flagged (ps := sk.chainBindParams) ops ops_zero _ hBW
+  have ans := Dsig.Sheetpan.LineSound.answered [sk.static, sk.weight] _ hA
+  have pub := Dsig.Sheetpan.LineSound.published [sk.base, 33, 27, 13, 224, 0, 0, 0, 0] _ x hPub
+  have pubd := (Dsig.Sheetpan.LineSound.published_digests [sk.base, 33, 27, 13, 224, 0, 0, 0, 0] _ x hPub).1
+  have gate := stepGate_sound _ hG
+  have bCarry : ∀ j < 224, ∀ i < 5, s.line (8 * j + i) = s.main (pinAt sk.y.pinWord (sk.base + 13 + (5 * j + i))) :=
+    bnd.carry
+  have bOld : ∀ i < 5, s.counter (8 + i) = s.main (pinAt sk.y.pinWord (sk.base + 13 - 5 + i)) := bnd.old
+  have bKind : s.counter 7 = s.main (pinAt sk.y.pinWord sk.base) := bnd.kind
+  have bLo : s.line ((Line.fresh + 221) * 8) = s.counter 7 := bnd.lo
+  have fLo : ∀ j, 1 ≤ j → j < 5 → s.line ((Line.fresh + 221 + 0) * 8 + j) = 0 :=
+    flg 0 (by simp [StepKey.chainBindParams])
+  have aC : ∀ i < 5, s.line (8 * Line.corr + i) = s.pin (sk.static + i) := ans.1
+  have aW : ∀ i < 5, s.line (8 * Line.weight + i) = s.claims (sk.weight + i) := ans.2
+  have pSize : ∀ i < 5, x (sk.base + 13 - 5 + i) = s.counter (27 + i) := pub.2.1
+  have pCarry : ∀ j < 224, ∀ i < 5, x (sk.base + 13 + 5 * j + i) = s.line (8 * Line.out + 8 * j + i) := pub.2.2
+  have hprev : claimAt s.line Line.old = sk.chainPrev s := carry_link fun j hj i hi => by
+    simp only [Line.old, Nat.mul_zero, Nat.zero_add]
+    rw [bCarry j hj i hi]; simp only [Segs.pins, Nat.add_assoc]
+  have hout : claimAt s.line Line.out = carryOf x (sk.base + 13) := carry_link fun j hj i hi => (pCarry j hj i hi).symm
+  have hw : lane s.line Line.weight = sk.weightOf s := by
+    rw [lane_eq]; exact ext5_congr fun i hi => aW i hi
+  have hc : lane s.line Line.corr = sk.corrOf s := by
+    rw [lane_eq]; exact ext5_congr fun i hi => aC i hi
+  have rows := rows_pad (fold_rowsq s.line 79 hF)
+  rw [hprev, hout, hw, hc] at rows
+  have size : value (countOf x (sk.base + 8)) = value (sk.chainOld s) + 1 := by
+    have hn : countOf x (sk.base + 8) = fun i => word (s.counter (27 + i.val)) := by
+      funext i
+      simp only [countOf]
+      rw [show sk.base + 8 + i.val = sk.base + 13 - 5 + i.val by omega, pSize i.val i.isLt]
+    have ho : sk.chainOld s = fun i => word (s.counter (8 + i.val)) := by
+      funext i
+      simp only [StepKey.chainOld, countOf, Segs.pins]
+      rw [show sk.base + 8 + i.val = sk.base + 13 - 5 + i.val by omega, bOld i.val i.isLt]
+    rw [hn, ho]
+    exact gate.2.2.1
+  have kinds : word (s.counter 7) = 0#64 ∨ word (s.counter 7) = 1#64 := gate.1
+  have flag : Selects k.sel s.point (sk.kind s).index := by
+    have f := flag_one s.line (s.counter 7) bLo fLo kinds
+    rw [bKind] at f
+    rw [hsel]
+    exact f
+  have hsel' : headerDigest s.header sk.npins = k.digest (sk.kind s) := by
+    rw [header_selected 20 sk.npins sk.hvars sk.y.pinWord s.counter s.main s.header hHL]
+    have hkw : word (s.counter 7) = word (s.pins sk.y.pinWord sk.base) := by
+      simp only [Segs.pins]; rw [bKind]
+    have sel := gate.2.1
+    rw [hkw] at kinds sel
+    exact select_one k (fun i => word (s.counter i)) _ kinds sel
+      (fixed_base sk.cv 13 39 (k.digest .base) s.counter hFx)
+      (carriedStep k s.counter x sk.base hcar pubd)
+  rw [hsel'] at hpend
+  exact ⟨s.t, s.b, past, sk.child s, sk.chainOld s, sk.kind s, sk.chainPrev s, s.point, sk.weightOf s, sk.corrOf s,
+    htape, ⟨flag, hleaf, s.fresh, quotPad s.line, quotPad_length s.line, _, s.C Line.line, rfl, rfl, rows, hfold⟩,
+    size, rel.1, rel.2, hpend⟩
+
+/-- **`Residual.base` for the chain registration's Base key**, on the
+    experiment that also has the chain Step shells: `CycleBase.base_field`,
+    when the Base and Step key digests differ (`hne`). -/
+theorem chain_base_field (perm : List UInt64 → List UInt64) {A : Type} (e : Experiment A ι) (k : KeyList ι)
+    (p : Play ι) (b : CycleBase.BaseKey) (sk : StepKey) (St : List Word → Prop) (hst : ∀ s, b.Allows perm s → St s)
+    (hs : 0 < b.p.stateOut.length) (hwidth : 224 ≤ b.leaf.getD 4 0) (hne : k.digest .base ≠ k.digest .step) :
+    ∀ tape a f n y, (chained perm e k p St b sk).shell tape (k.digest .base) a f n y →
+      ∃ s, (chained perm e k p St b sk).start a s ∧
+        f.state = s ∧ f.digest = leafDigest perm s ∧ value n = 0 ∧ y = neutral :=
+  fun tape a f n y h => CycleBase.base_field perm e k b St hst hs hwidth tape a f n y (withShell_other hne h)
+
+/-- A key list over the chain's one selector has no Join keys. -/
+theorem chain_no_join (k : KeyList ι) (hsel : k.sel = chainSel) (o : Opening) : ¬ k.Has (.join o) := by
+  cases o <;> simp [PanZk.Zkvm.CycleKeyList.KeyList.Has, Kind.index, hsel, chainSel]
+
+/-- **Four fields of `Residual` for a chain registration.** On the
+    experiment whose Base shells are the tables of its Base key and whose
+    Step shells those of its chain Step key, `base` and `step` are
+    `chain_base_field` and `chain_step_field`, and `join` and `shared` hold
+    because the key list has no Join keys: replacing those fields of any
+    instance typechecks, and `resolve` and `resolve2` remain. -/
+example {A : Type} {G : Combine} (perm : List UInt64 → List UInt64) (e : Experiment A ι) (k : KeyList ι)
+    (p : Play ι) (b : CycleBase.BaseKey) (sk : StepKey) (hs : 0 < b.p.stateOut.length)
+    (hwidth : 224 ≤ b.leaf.getD 4 0) (hne : k.digest .base ≠ k.digest .step) (hsel : k.sel = chainSel)
+    (hmul : sk.c.mulRows = []) (hk1 : sk.y.copies = 1) (hs0 : 0 < sk.p.stateOut.length)
+    (hlen : sk.p.stateIn.length = sk.p.stateOut.length) (hports : ∀ q ∈ sk.hs, q.output.length ≤ 17)
+    (h : Residual (Hashed.Relation (portHash perm) sk.c sk.p sk.hs) (fun _ _ _ _ => False) (leafDigest perm)
+      (stepDigest perm) G k p (chained perm e k p (fun _ => True) b sk)) :
+    Residual (Hashed.Relation (portHash perm) sk.c sk.p sk.hs) (fun _ _ _ _ => False) (leafDigest perm)
+      (stepDigest perm) G k p (chained perm e k p (fun _ => True) b sk) :=
+  { h with
+    base := chain_base_field perm e k p b sk _ (fun _ _ => trivial) hs hwidth hne
+    step := fun _ => chain_step_field perm e k p _ b sk hsel hmul hk1 hs0 hlen hports
+    join := fun has => absurd has (chain_no_join k hsel .closed)
+    shared := fun has => absurd has (chain_no_join k hsel .shared) }
+
+#assert_std_axioms fold_rowsq fold_rows merge_rows rows_pad flag_of flag_one fixed_base select select_one
+  header_selected step_field base_field chain_step_field chain_base_field chain_no_join
 
 end PanZk.Zkvm.CycleStep

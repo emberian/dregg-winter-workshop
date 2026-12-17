@@ -163,7 +163,7 @@ theorem relation_step {s x t : List W} (h : Relation cl.circuit cl.ports s x t) 
     (Cell.relation_turn cl.K.sg cl.padded cl.padded_ok cl.hdr cl.k cl.k_le tmp 4#64
       cl.padded_ticks h) len
 
-variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {keys : Keys ι} {play : Play ι}
+variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {keys : KeyList ι} {play : Play ι}
   {e : Experiment A ι} {a : A} {f : Frame} {κ : Kind}
   {count : PanZk.Zkvm.CycleCounter.Counter} {coins : List PanZk.Zkvm.LineFold.E}
   {J : List W → List W → List W → List W → Prop}
@@ -340,7 +340,7 @@ theorem Rel.at {j : Join cl} {l r x t : List W} (h : j.Rel l r x t) {a : S} (hl 
   obtain rfl := cl.cells_inj _ _ ea
   exact ⟨tag, b, c, eb, js, rfl, rfl⟩
 
-variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {keys : Keys ι} {play : Play ι}
+variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {keys : KeyList ι} {play : Play ι}
   {e : Experiment A ι} {a : A} {f : Frame} {κ : Kind}
   {count : PanZk.Zkvm.CycleCounter.Counter} {coins : List PanZk.Zkvm.LineFold.E}
 
