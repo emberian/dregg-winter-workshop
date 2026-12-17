@@ -9,7 +9,6 @@ import { evmLogPages } from "./evm-spent";
 import { SCAN_ADDRESS } from "./evm-scan-memo";
 import { selectEvmPayment } from "./evm-select";
 import { buildEvmSpend, checkExitPDeployment, type EvmRecipient, type EvmSpendDeployment } from "./evm-wallet-spend";
-import { readSepoliaActivity, type SepoliaActivity } from "./ethereum-activity";
 import { fetchDeploymentRecord } from "./ethereum-deployment";
 import { ethDeployment } from "./buyer/eth-pins";
 import type { VaultWasm, WalletDescriptor } from "./vault";
@@ -247,38 +246,6 @@ function EthCoin() {
     <path fill="#afc3ff" d="M16 4v16l7-4zM16 21.5V28l7-10.5z"/>
     <path fill="#fff" opacity=".22" d="M1 15a15 15 0 0 1 30 0q-15 6-30 0"/>
   </svg>;
-}
-
-// Public activity is independent of the provider and never used for balances.
-function RecentSepolia() {
-  const [rows, setRows] = createSignal<SepoliaActivity>();
-  const [notice, setNotice] = createSignal("Reading public calls…");
-  const controller = new AbortController();
-  onMount(async () => {
-    try {
-      const data = await readSepoliaActivity(controller.signal);
-      if (controller.signal.aborted) return;
-      setRows(data);
-      setNotice(data.partial ? "Still checking receipts." : "No calls in these blocks.");
-    } catch {
-      if (!controller.signal.aborted) setNotice("Sepolia history unavailable.");
-    }
-  });
-  onCleanup(() => controller.abort());
-  return <section class="eth-history">
-    <header><h2>Recent contract activity</h2><a href="#activity/ethereum">View all →</a></header>
-    <Show when={rows()?.transactions.length} fallback={<p role="status">{notice()}</p>}>
-      <table>
-        <thead><tr><th>Call</th><th>Block</th><th>Status</th><th>Transaction</th></tr></thead>
-        <tbody><For each={rows()?.transactions.slice(0,6)}>{tx =>
-          <tr><td>{tx.name}</td><td>{tx.block.toLocaleString()}</td>
-            <td>{tx.block <= (rows()?.safe ?? -1) ? "Safe" : "Included"}</td>
-            <td><a href={"#activity/ethereum/" + tx.hash} title={tx.hash}><code>{short(tx.hash)}</code> →</a></td></tr>
-        }</For></tbody>
-      </table>
-    </Show>
-    <footer><p>{rows()?.partial ? "Partial Sepolia history" : "Successful public calls on Sepolia"}</p><a href="#image/sepolia">Trace a sample payment →</a></footer>
-  </section>;
 }
 
 export function EthereumWallet(props: Props) {
@@ -621,9 +588,8 @@ export function EthereumWallet(props: Props) {
   return <div class="eth-wallet">
     <header>
       <div><h1>Portfolio</h1>
-        <div class="eth-chain"><EthCoin/>{network()} · test assets</div>
-        <p>Your notes are encrypted to a passkey on this device and your browser makes each proof. You send the
-          transactions from your own Ethereum account, so it pays the gas and is public. Use test ETH and a dedicated test passkey.</p>
+        <p>Your notes are encrypted to a passkey on this device and your browser makes each proof. You send each
+          transaction from your own Ethereum account, which pays the gas in public.</p>
       </div>
       <div class="eth-row">
         <Show when={session()} fallback={<Show when={props.controls}>
@@ -649,11 +615,11 @@ export function EthereumWallet(props: Props) {
           </header>
           <div class="eth-amount">
             <EthCoin/>
-            <div><strong>ETH</strong><p>{ready() ? notes().length + (notes().length === 1 ? " note" : " notes") : "Dregg vault"}</p></div>
-            <strong id="eth-balance">{ready() ? ether(balance(scan())) : "—"}</strong>
+            <div><strong>ETH</strong><Show when={ready()}><p>{notes().length + (notes().length === 1 ? " note" : " notes")}</p></Show></div>
+            <Show when={ready()}><strong id="eth-balance">{ether(balance(scan()))}</strong></Show>
           </div>
           <For each={scan()?.payments.filter(item => !isEth(item))}>{({ note }) =>
-            <p>{note.amount.toString()} base units · Asset <code>{hex(note.asset)}</code></p>
+            <p>{note.amount.toString()} base units of asset <code>{hex(note.asset)}</code></p>
           }</For>
           <Show when={ready()} fallback={<p>{session() ? "Connect to the vault to find your deposits and payments." : "Unlock your passkey to find your deposits and payments."}</p>}>
             <p>Balances include published deliveries and direct ETH deposits. Deposits forwarded by other contracts may be missing.</p>
@@ -853,7 +819,6 @@ export function EthereumWallet(props: Props) {
             </details>
           </section>
         }</Show>
-        <Show when={deployment() && sepolia()}><RecentSepolia/></Show>
       </div>
       <div class="eth-stack">
         <section>
@@ -866,7 +831,7 @@ export function EthereumWallet(props: Props) {
                 {wrongNetwork() ? "Switch to " + network() : "Connect Ethereum wallet"}
               </button>
             </>}>
-              <strong id="eth-account-balance">{funds() === undefined ? "—" : ether(funds()!)}</strong>
+              <Show when={funds() !== undefined}><strong id="eth-account-balance">{ether(funds()!)}</strong></Show>
               <a href={external("address", sender())} target="_blank" rel="noreferrer"><code>{sender()}</code></a>
               <p>{direct() ? "This account pays for deposits and gas. Withdrawals return here." :
                 "Read only. Switch to a regular Ethereum account. This wallet cannot recover deposits forwarded by a smart account."}</p>

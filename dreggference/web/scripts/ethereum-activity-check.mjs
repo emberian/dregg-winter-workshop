@@ -54,7 +54,7 @@ try {
     assert.equal(response.status, 200);
     feed = await response.json();
     await page.goto(url);
-    await page.locator(".ea .ac-metrics").waitFor();
+    await rows.first().waitFor();
     assert.equal(await rows.count(), feed.transactions.length);
     console.log("Sepolia through", feed.head, "·", feed.transactions.length, "calls");
     feed = archive;
@@ -93,8 +93,11 @@ try {
   await page.locator("#image-view .eth-image").waitFor();
   await picker.selectOption({label: "Recursive history"});
   await page.waitForURL(/#image\/history%2F32$/);
-  await picker.selectOption({label: "Private payment"});
-  await page.waitForURL(/#image\/tx%2F/);
+  // A build whose deployment recorded no private send does not list it.
+  if (await picker.locator("option", {hasText: "Private payment"}).count()) {
+    await picker.selectOption({label: "Private payment"});
+    await page.waitForURL(/#image\/tx%2F/);
+  }
   await picker.selectOption({label: "Ethereum Sepolia"});
   await page.waitForURL(/#image\/sepolia$/);
   assert.equal(await page.locator('.df-nav a[aria-current="page"]').textContent(), "Proofs");
