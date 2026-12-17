@@ -1262,8 +1262,10 @@ impl Wiring {
 
     fn prove_bound(&self, recipe: Option<&[u8; 32]>, table: &Bits<'_>, _rng: &mut XofRng, tx: &mut Tx<'_>) -> Result<(WiringProof, Vec<Claim>), WiringError> {
         let n = table.layout.bit_vars();
+        let mut phase = crate::slab::PhaseTimer::start();
         let (r, _) = tx.bind_public_header(|h| self.challenges_in(table.layout, h, recipe))?;
         let ch = self.weights_for(r)?;
+        phase.lap("wiring: challenges and weights");
         let cover = cover(table.layout);
         let touched = self.touched_blocks(&cover);
         let blocks: Vec<usize> = (0..cover.len()).filter(|&i| touched[i]).collect();
@@ -1382,6 +1384,7 @@ impl Wiring {
             // `touched_blocks` and `for_each_weight` disagree: a bug here, never the prover's input.
             return Err(WiringError::Shape);
         }
+        phase.lap("wiring: weights sorted into blocks");
 
         let block_words = |i: usize| {
             let (off, vars) = cover[i];
@@ -1406,6 +1409,7 @@ impl Wiring {
             })
             .collect();
         let sent_sums = tx.send(LABEL_PARTS, &sums);
+        phase.lap("wiring: block sums");
 
         let mut parts = Vec::with_capacity(blocks.len());
         let mut claims = Vec::with_capacity(blocks.len());
@@ -1420,6 +1424,7 @@ impl Wiring {
             claims.push((block_table_point(&point, off, vars, n), value));
             parts.push(WiringPart { sum: sent_sum, rounds, value: sent_value });
         }
+        phase.lap("wiring: block sum-checks");
         Ok((WiringProof { parts }, claims))
     }
 
