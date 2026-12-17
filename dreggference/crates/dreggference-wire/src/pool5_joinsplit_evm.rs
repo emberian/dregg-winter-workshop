@@ -24,7 +24,7 @@ use dsig_field::keccak::{round, RC, RC12};
 
 #[cfg(feature = "alloc")]
 use crate::pool5::{
-    absorb_one_block, pool5_nullifier, pool5_owner_root, pool5_pk_prf, Pool5Error,
+    absorb_one_block, pool5_input_index, pool5_nullifier, pool5_owner_root, pool5_pk_prf, Pool5Error,
     POOL5_NULLIFIER_TAG, POOL5_OWNER_TAG, POOL5_PK_TAG,
 };
 #[cfg(feature = "alloc")]
@@ -279,9 +279,19 @@ pub struct Pool5JoinSplitEvmInput {
     pub sk_spend: [u8; 32],
     pub guardian_policy_root: [u8; 32],
     pub note: EvmNote,
+    /// Tree position (`< 4^depth`), whose base-4 digits are the path positions. The trace's
+    /// leaf-index word and the nullifier use [`Self::index_word`].
     pub leaf_idx: u64,
     /// Merkle path, bottom level first (`path[t]` climbs from level `t` to `t + 1`).
     pub path: Vec<QuadStep>,
+}
+
+#[cfg(feature = "alloc")]
+impl Pool5JoinSplitEvmInput {
+    /// The leaf-index word the circuit holds: the position, with bit `63` set for a dummy.
+    pub const fn index_word(&self) -> u64 {
+        pool5_input_index(self.leaf_idx, self.is_dummy)
+    }
 }
 
 #[cfg(feature = "alloc")]
@@ -616,7 +626,7 @@ impl Pool5JoinSplitEvmWitness {
         for (i, inp) in self.inputs.iter().enumerate() {
             let owner = pool5_owner_root(&pool5_pk_prf(&inp.sk_spend), &inp.guardian_policy_root);
             let cm = EvmNote { owner_root: owner, ..inp.note }.commitment();
-            nfs[i] = pool5_nullifier(&inp.sk_spend, &cm, inp.leaf_idx, &self.pool_scope);
+            nfs[i] = pool5_nullifier(&inp.sk_spend, &cm, inp.index_word(), &self.pool_scope);
         }
         let pub_asset = if self.pub_out != 0 { self.tx_asset } else { [0u8; 32] };
         let stmt = Pool5JoinSplitEvmPublic {
@@ -661,7 +671,7 @@ impl Pool5JoinSplitEvmWitness {
             tr.push(inp.note.amount as u64);
             tr.push32(&inp.note.app_tag);
             tr.push24(&inp.note.salt);
-            tr.push(inp.leaf_idx);
+            tr.push(inp.index_word());
 
             let pk = tr.tshake(POOL5_PK_TAG, &inp.sk_spend);
             let mut own_body = [0u8; 64];
@@ -679,7 +689,7 @@ impl Pool5JoinSplitEvmWitness {
             let mut nf_body = [0u8; 104];
             nf_body[0..32].copy_from_slice(&inp.sk_spend);
             nf_body[32..64].copy_from_slice(&cm);
-            nf_body[64..72].copy_from_slice(&inp.leaf_idx.to_le_bytes());
+            nf_body[64..72].copy_from_slice(&inp.index_word().to_le_bytes());
             nf_body[72..104].copy_from_slice(&self.pool_scope);
             let nf = tr.tshake(POOL5_NULLIFIER_TAG, &nf_body);
             debug_assert_eq!(nf, nfs[i]);
@@ -841,8 +851,8 @@ pub static POOL5_JS_EVM_D6_WPRG_GZ: &[u8] =
 
 /// SHA-256 of the raw `WPRG` bytes emitted by Lean `emitPool5JoinSplitEvmWprg d`.
 pub const POOL5_JS_EVM_WPRG_SHA256: [(usize, &str); 2] = [
-    (2, "4eea155a35cf6efd4247d4c419a101c58a9131a6b35e794839a45cd29d7198c1"),
-    (6, "ea4877eba219f5318a99716d6d6c357a76c1707cafc0ab41f25cc8cd82d2cd01"),
+    (2, "1866fbc9f427151d92aafe81804ed4488ea07d5d9c24182e655b5a176687c6bd"),
+    (6, "c4b65d1cb17961fcbd4362de7572aa0587d423226c5ad21d419d958988b049bb"),
 ];
 
 #[cfg(feature = "std")]

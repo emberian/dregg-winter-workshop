@@ -144,7 +144,11 @@ fn prove_with(
     let frames = seal(supplier, &owner, &pair)?;
     let scope = domain().pool_scope();
     let dummy = Pool5VaultInput::dummy(POOL5_QUAD_DEPTH, owner.owner_root, entropy()?);
-    let nf1 = worker.compute_nullifier(&dummy.note.commitment(), dummy.leaf_idx, &scope);
+    let nf1 = worker.compute_nullifier(
+        &dummy.note.commitment(),
+        dreggference_wire::pool5::pool5_input_index(dummy.leaf_idx, true),
+        &scope,
+    );
     let request = Pool5SpendRequest {
         mode: Pool5DepthMode::ProductionD12,
         tier,
