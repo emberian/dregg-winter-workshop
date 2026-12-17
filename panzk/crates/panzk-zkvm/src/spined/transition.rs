@@ -333,7 +333,8 @@ mod tests {
     /// Submission, idempotent retry, restart and export of the two mixer
     /// receipts from [`crate::word_ivc::tests::mixer_history`]:
     /// `cargo test --locked -j4 -p panzk-zkvm --lib -- spined::transition --nocapture`
-    /// with `DSIG_THREADS=4 RAYON_NUM_THREADS=4`.
+    /// with `DSIG_THREADS=4 RAYON_NUM_THREADS=4`: 21 s and 1.19 GiB peak RSS on
+    /// hbox (2026-12-17), both mixer proofs included.
     #[test]
     fn transition_tip_replays_across_snapshot_and_retry() {
         let dir = std::env::temp_dir().join(format!(
