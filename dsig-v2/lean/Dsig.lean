@@ -338,6 +338,7 @@ import Dsig.Compiler.ArxRows
 import Dsig.Compiler.SlabCallDefer
 import Dsig.Compiler.SlabCallChain
 import Dsig.Compiler.SlabBlock
+import Dsig.Compiler.SlabLookup
 import Dsig.Compiler.SlabPiece
 import Dsig.Compiler.SlabProgramBlocks
 import Dsig.Compiler.SlabRun
