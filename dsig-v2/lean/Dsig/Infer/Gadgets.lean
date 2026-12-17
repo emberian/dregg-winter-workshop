@@ -13,6 +13,8 @@ hold leave one value, the one `Instr.exec` computes.
 * `divf_pins`: `a = q b + r` with `0 ≤ r ≤ b - 1` gives `q = a / b`.
 * `isqrt_pins`: `0 ≤ a - s² ≤ 2 s` gives `s = floorSqrt a` (`sqrt_pins`, `sqrt_unique`,
   `floorSqrt_spec`).
+* `limbVal_lt`: the limbs of a range check, each below its table's length, hold a value below
+  `2^bits`.
 * `ofInt_add`, `ofInt_mul`, `ofInt_inj`: `ofInt` is a ring homomorphism into `F_p` and is
   injective on `|z| ≤ 2^59`, the bound `Prog.bounds` keeps (`limit`): an equation between
   field wires that hold bounded integers is the equation between the integers.
@@ -68,6 +70,26 @@ theorem sqrt_unique (a s t : Int) (hs : 0 ≤ s) (ht : 0 ≤ t)
   · have := mono s t hs (by omega); omega
   · exact h
   · have := mono t s ht (by omega); omega
+
+/-- The value of little-endian limbs in base `256`. -/
+def limbVal : List Nat → Nat
+  | [] => 0
+  | v :: vs => v + 256 * limbVal vs
+
+/-- **A range check is a range.** Limbs read through identity tables of `256` entries, the top
+one through a table of `2^m` entries, hold a value below `2^(8 n + m)`: what `rangeCheck v bits`
+ties `v` to lies in `[0, 2^bits)`. -/
+theorem limbVal_lt : ∀ (vs : List Nat) (v m : Nat), (∀ x ∈ vs, x < 256) → v < 2 ^ m →
+    limbVal (vs ++ [v]) < 2 ^ (8 * vs.length + m)
+  | [], v, m, _, hv => by simpa [limbVal] using hv
+  | x :: vs, v, m, hx, hv => by
+    have ih := limbVal_lt vs v m (fun y hy => hx y (List.mem_cons_of_mem _ hy)) hv
+    have h0 : x < 256 := hx x (List.mem_cons_self ..)
+    have hp : 2 ^ (8 * (x :: vs).length + m) = 256 * 2 ^ (8 * vs.length + m) := by
+      rw [List.length_cons, show 8 * (vs.length + 1) + m = 8 + (8 * vs.length + m) by omega, Nat.pow_add]
+    simp only [List.cons_append, limbVal]
+    rw [hp]
+    omega
 
 theorem floorSqrtGo_spec (n : Nat) : ∀ (k r : Nat), r * r ≤ n → n < (r + 2 ^ k) * (r + 2 ^ k) →
     floorSqrtGo n k r * floorSqrtGo n k r ≤ n ∧ n < (floorSqrtGo n k r + 1) * (floorSqrtGo n k r + 1)
