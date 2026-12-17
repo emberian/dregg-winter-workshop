@@ -19,14 +19,17 @@
 //! **The request check** ([`request_program`], `witnessed_call_request.sembook`, Lean
 //! `RequestRegions.reqBook`): one book for every call template and every choice of hidden lengths.
 //! The request's layout (literal bytes at their positions, hidden runs with their positions,
-//! lengths and automaton) is public data in the arena, as Lean `layoutBlocks` four-word blocks
-//! ([`request_arena`]); entry `req_main` on `(base, lay)` checks the stream at `base` against the
-//! layout at `lay` and returns the hash record of the layout's chain digest, the proof's public
-//! root ([`layout_digest`], Lean `chainDigest`). Lean `reqBook_request`: a run with outcome `Ok`
-//! returns `chainDigest` of the layout in the arena, and when that layout is the template's the
-//! stream is `requestBytes` of the template with UTF-8 strings in its hidden holes, the shown values
-//! in its shown holes, and header-safe credentials. A verifier holding the template compares the
-//! public root with the digest of the template's layout.
+//! lengths, automaton and, for a committed hole, its commitment) is public data in the arena, as
+//! Lean `layoutBlocks` four-word blocks, each run followed by its salt, 32 bytes of advice no digest
+//! covers ([`request_arena`]). Entry `req_main` on `(base, lay)` checks the stream at `base`
+//! against the layout at `lay`, computes the value commitment of each committed run with its salt
+//! (`val_commit`, Lean `ValueCommit`), and returns the hash record of the layout's chain digest,
+//! the proof's public root ([`layout_digest`], Lean `chainDigest`). Lean `reqBook_request`: a run
+//! with outcome `Ok` returns `chainDigest` of the layout in the arena, and when that layout is the
+//! template's the stream is `requestBytes` of the template with its body rendered from UTF-8
+//! strings that are the shown values in its shown holes and open the commitments in its committed
+//! holes (`HoleAgrees realPrimitives`), and header-safe credentials. A verifier holding the
+//! template compares the public root with the digest of the template's layout.
 //!
 //! Rust holds no copy of the automaton or of the layout: the table comes out of the loaded book and
 //! the layout blocks out of Lean.
@@ -41,13 +44,17 @@ pub const STR_CHECK_SEMBOOK_SHA256: &str = "4430b507c63430c050e9715a2ef30b7be65a
 /// The Lean-emitted request check (Lean `RequestRegions.reqBook`).
 pub const REQUEST_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/witnessed_call_request.sembook");
 /// SHA-256 of [`REQUEST_SEMBOOK`].
-pub const REQUEST_SEMBOOK_SHA256: &str = "11059f0f171123662a9553472a5d5e0cdb15274e86186f3f7d6c86be51f0e7bb";
-/// The example request (Lean `ReqExample.request`): `Example.lean`'s messages body behind a
-/// request line, `Host`, a credential header and two public headers.
+pub const REQUEST_SEMBOOK_SHA256: &str = "f189a48902df23fe69bb3ecefdce056f64a60685cb3787d59c125f8b8ac1ef9e";
+/// The example request (Lean `ReqExample.request`): `Example.lean`'s messages body behind the
+/// headers of the notarized `witnessed-call` fixture's request (a credential header, then three
+/// public headers), with a placeholder credential of the fixture's length.
 pub const REQUEST_EXAMPLE_BYTES: &[u8] = include_bytes!("../artifacts/sem_vm/witnessed_call_request_example.bin");
 /// The example request's layout blocks (Lean `layoutBlocks ReqExample.views ReqExample.pieces`),
 /// four little-endian words a block.
 pub const REQUEST_EXAMPLE_LAYOUT: &[u8] = include_bytes!("../artifacts/sem_vm/witnessed_call_request_example.layout");
+/// The example's salts, 32 bytes a run in the layout's order (Lean `ReqExample.runSalts`): the
+/// system prompt's commitment salt, zeros for the runs that are not committed.
+pub const REQUEST_EXAMPLE_SALTS: &[u8] = include_bytes!("../artifacts/sem_vm/witnessed_call_request_example.salts");
 
 /// The cell where the string-body check reads its transition table (Lean: the entry's `tb`).
 pub const TABLE_CELL: u64 = 0;
@@ -93,35 +100,64 @@ pub fn layout_digest(kind: HashSpongeKind, h: [u64; 4], blocks: &[[u64; 4]]) -> 
     blocks.iter().fold(h, |h, b| kind.hash64([h[0], h[1], h[2], h[3], b[0], b[1], b[2], b[3]]))
 }
 
+/// Run salts from their bytes (32 a run).
+pub fn run_salts(bytes: &[u8]) -> Result<Vec<[u8; 32]>, SemVmError> {
+    if bytes.len() % 32 != 0 {
+        return Err(SemVmError::InvalidProgram(format!("salts of {} bytes", bytes.len())));
+    }
+    Ok(bytes.chunks_exact(32).map(|b| b.try_into().unwrap()).collect())
+}
+
 /// The initial arena of the request book: the transition table at [`TABLE_CELL`], the request
-/// stream at [`STREAM_CELL`], then the layout at the returned cell `lay` (even): its header block,
-/// the digest after the literal rows and the final digest (two cells each), then the rest of the
-/// blocks, two cells a block (Lean `RequestRegions`, "The layout in the arena").
-pub fn request_arena(prog: &SemVmProgram, request: &[u8], blocks: &[[u64; 4]]) -> Result<(Vec<u64>, u64), SemVmError> {
+/// stream at [`STREAM_CELL`], then the layout at the returned cell `lay` ([`append_layout`]).
+pub fn request_arena(
+    prog: &SemVmProgram,
+    request: &[u8],
+    blocks: &[[u64; 4]],
+    salts: &[[u8; 32]],
+) -> Result<(Vec<u64>, u64), SemVmError> {
     let mut arena = text_arena(prog, request)?;
-    let lay = append_layout(&mut arena, prog.hash_kind(), blocks);
+    let lay = append_layout(&mut arena, prog.hash_kind(), blocks, salts)?;
     Ok((arena, lay))
 }
 
-/// Append a layout to an arena at the next even cell, which it returns: its header block, the
-/// digest after the literal rows and the final digest (two cells each), then the rest of the
-/// blocks, two cells a block.
-pub fn append_layout(arena: &mut Vec<u64>, kind: HashSpongeKind, blocks: &[[u64; 4]]) -> u64 {
+/// Append a layout to an arena at the next even cell, which it returns (Lean `RequestRegions`,
+/// "The layout in the arena"): its header block, the digest after the literal rows and the final
+/// digest (two cells each), the literal rows (two cells each), then each run's two blocks and its
+/// salt (`salts[k]` for run `k`, zero where there is none), six cells a run.
+pub fn append_layout(
+    arena: &mut Vec<u64>,
+    kind: HashSpongeKind,
+    blocks: &[[u64; 4]],
+    salts: &[[u8; 32]],
+) -> Result<u64, SemVmError> {
+    let header = *blocks.first().ok_or_else(|| SemVmError::InvalidProgram("empty layout".into()))?;
+    let (nl, nr) = (header[2] as usize, header[3] as usize);
+    if blocks.len() != 1 + nl + 2 * nr || salts.len() > nr {
+        return Err(SemVmError::InvalidProgram(format!(
+            "layout of {} blocks and {} salts for {nl} rows and {nr} runs",
+            blocks.len(),
+            salts.len()
+        )));
+    }
     if arena.len() % 4 != 0 {
         arena.extend([0, 0]);
     }
     let lay = (arena.len() / 2) as u64;
-    let header = blocks[0];
-    let nl = header[2] as usize;
     let mid = layout_digest(kind, [0; 4], &blocks[..1 + nl]);
     let end = layout_digest(kind, [0; 4], blocks);
     arena.extend(header);
     arena.extend(mid);
     arena.extend(end);
-    for b in &blocks[1..] {
+    for b in &blocks[1..1 + nl] {
         arena.extend(b);
     }
-    lay
+    for (k, run) in blocks[1 + nl..].chunks_exact(2).enumerate() {
+        arena.extend(run[0]);
+        arena.extend(run[1]);
+        arena.extend(stream_words(salts.get(k).unwrap_or(&[0; 32])));
+    }
+    Ok(lay)
 }
 
 /// The automaton's transition table as the book carries it: entry `256 s + b` is the state after

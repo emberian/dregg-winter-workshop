@@ -1,4 +1,5 @@
 import PanZk.WitnessedCall.TextRegions
+import PanZk.WitnessedCall.ValueCommit
 import PanZk.WitnessedCall.RequestLayout
 import PanZk.WitnessedCall.Example
 import PanZk.Zkvm.SemVmLinks
@@ -18,13 +19,15 @@ arena, and the proof states which layout it checked by a digest of it.
   (advice; `D` is where `req_check` returns its hash record).
 * `nl` literal rows of two cells, `(c, e0) (e1, mm)`: stream cell `c` holds the literal bytes of
   `e0`, `e1` (little-endian) at the byte positions whose bit is set in `mm`.
-* `nr` runs of four cells, `(pos, len) (state, kind) (c0, c1) (c2, c3)`: bytes `pos .. pos + len`
-  of the stream run the scanner from `state` back to `state` (`0` a body hole: an escaped UTF-8
-  string; `14` a credential: a header value); `kind` `1` marks a committed hole and `c0 .. c3` its
-  commitment (zero otherwise).
+* `nr` runs of six cells, `(pos, len) (state, kind) (c0, c1) (c2, c3) (s0, s1) (s2, s3)`: bytes
+  `pos .. pos + len` of the stream run the scanner from `state` back to `state` (`0` a body hole:
+  an escaped UTF-8 string; `14` a credential: a header value). `kind` `1` marks a committed hole:
+  `c0 .. c3` are its commitment (zero otherwise) and the last two cells hold its salt, 32 bytes of
+  advice, which no digest covers.
 
 The digest is a chain of the book's one-block sponge (`hash8W`) over four-word blocks, from zero:
-the header block `[tag, N, nl, nr]`, each literal row, each run's two blocks (`layoutBlocks`).
+the header block `[tag, N, nl, nr]`, each literal row, each run's first four cells as two blocks
+(`layoutBlocks`).
 
 ## Regions (ids chosen by the book, `ReqIds`)
 
@@ -33,8 +36,11 @@ the header block `[tag, N, nl, nr]`, each literal row, each run's two blocks (`l
   when there is no run), returns `lay + 4`, the hash record `D`.
 * `req_lits` on `(q, r)`, carried `[base, h, d]`: one literal row per lane, the masked comparison
   with the stream cell, one sponge step, the next lane by `callW` while `1 < r`, `h = d` in the last.
-* `req_runs` on `(q, r)`, carried `[base, tb, h, d]`: one run per lane through the scanner region,
-  two sponge steps, as `req_lits`.
+* `req_runs` on `(q, r)`, carried `[base, tb, h, d]`: one run per lane through the scanner region;
+  for a committed run (`kind ≠ 0`) the value commitment (`ValueCommit`: `val_commit` on the run
+  with the salt at `q + 4`) under a guard, its four words compared with `c0 .. c3`; two sponge
+  steps, as `req_lits`.
+* `val_commit`, `val_commit_block` (`ValueCommit.lean`) at `ids.commit`, `ids.commit + 1`.
 
 No region of the request is a chain anchored at row `0`, so a book may check any number of
 requests; the table of the scanner is anchored once by the book's entry.
@@ -44,8 +50,10 @@ the arena hold of the stream, and `D` is the chain digest of the layout in the a
 book's real sponge the digest is a function of the layout (`hashChain_real`), and
 `request_of_checked`: when the layout in the arena is `layoutBlocks` of a template's layout, the
 stream over the request's length is `requestBytes` of the template with its body rendered from
-UTF-8 strings that hold the shown values, and header-safe credentials. A verifier compares the
-public digest with `chainDigest` of the layout it computes from the template and the lengths. -/
+strings that agree with what the template shows of each hole (`HoleAgrees realPrimitives`: UTF-8,
+the shown value where it shows one, a value whose escaped form opens the commitment with the salt
+in the arena where it commits), and header-safe credentials. A verifier compares the public digest
+with `chainDigest` of the layout it computes from the template and the lengths. -/
 
 namespace PanZk.WitnessedCall.Text
 
@@ -274,13 +282,21 @@ def litBlocks (ps : List RPiece) : List (List (BitVec 64)) :=
 
 /-! ## 3. Runs -/
 
-/-- A run's first block `[pos, len, state, kind]` holds of the stream at `base`: the scanner from
-`state` over bytes `pos .. pos + len` ends in `state`, and the run is not committed. -/
-def RunOk (mem : Heap) (base : BitVec 64) (row : List (BitVec 64)) : Prop :=
-  (row.getD 0 0#64).toNat < 2 ^ 60 ∧ (row.getD 1 0#64).toNat < 2 ^ 60 ∧ (row.getD 2 0#64).toNat < 16 ∧
-    row.getD 3 0#64 = 0#64 ∧
+/-- A run `[pos, len, state, kind]` with commitment words `cw` and salt `salt` holds of the stream
+at `base`: the scanner from `state` over bytes `pos .. pos + len` ends in `state`, and when `kind`
+is not zero, `cw` are the four words of `valueCommitBytes salt` of those bytes. -/
+def RunRowOk (mem : Heap) (base : BitVec 64) (row cw : List (BitVec 64)) (salt : Bytes) : Prop :=
+  (row.getD 0 0#64).toNat < 2 ^ 60 ∧ (row.getD 1 0#64).toNat < 2 ^ 40 ∧ (row.getD 2 0#64).toNat < 16 ∧
     strScanRun (row.getD 2 0#64).toNat
-      (streamBytes mem base (row.getD 0 0#64).toNat (row.getD 1 0#64).toNat) = (row.getD 2 0#64).toNat
+      (streamBytes mem base (row.getD 0 0#64).toNat (row.getD 1 0#64).toNat) = (row.getD 2 0#64).toNat ∧
+    (row.getD 3 0#64 ≠ 0#64 →
+      cw = leWords4 (valueCommitBytes salt
+        (streamBytes mem base (row.getD 0 0#64).toNat (row.getD 1 0#64).toNat)))
+
+/-- The run at cell `a` holds of the stream at `base`: its first four cells, its salt in the next
+two. -/
+def RunOk (mem : Heap) (base a : BitVec 64) : Prop :=
+  RunRowOk mem base (quad mem a) (quad mem (a + 2#64)) (streamBytes mem (a + 4#64) 0 32)
 
 /-- `1` for a committed hole. -/
 def kindOf (views : Nat → HoleView) (i : Nat) : Nat :=
@@ -320,10 +336,19 @@ def litBlocksAt (mem : Heap) : BitVec 64 → Nat → List (List (BitVec 64))
   | _, 0 => []
   | q, k + 1 => quad mem q :: litBlocksAt mem (q + 2#64) k
 
-/-- The runs at cell `q`, four cells each. -/
-def runPairsAt (mem : Heap) : BitVec 64 → Nat → List (List (BitVec 64) × List (BitVec 64))
+/-- The cells of `k` runs from cell `q`, six cells each. -/
+def runCells : BitVec 64 → Nat → List (BitVec 64)
   | _, 0 => []
-  | q, k + 1 => (quad mem q, quad mem (q + 2#64)) :: runPairsAt mem (q + 4#64) k
+  | q, k + 1 => q :: runCells (q + 6#64) k
+
+/-- The runs at cell `q`: each run's first four cells as two blocks. -/
+def runPairsAt (mem : Heap) (q : BitVec 64) (k : Nat) : List (List (BitVec 64) × List (BitVec 64)) :=
+  (runCells q k).map fun a => (quad mem a, quad mem (a + 2#64))
+
+theorem runPairsAt_zero (mem : Heap) (q : BitVec 64) : runPairsAt mem q 0 = [] := rfl
+
+theorem runPairsAt_succ (mem : Heap) (q : BitVec 64) (k : Nat) :
+    runPairsAt mem q (k + 1) = (quad mem q, quad mem (q + 2#64)) :: runPairsAt mem (q + 6#64) k := rfl
 
 /-- The layout in the arena at `lay`, read by its header. -/
 def layoutBlocksAt (mem : Heap) (lay : BitVec 64) : List (List (BitVec 64)) :=
@@ -358,21 +383,23 @@ def ReqChecked (sponge : SpongeRel) (mem : Heap) (base lay : BitVec 64) : Prop :
   let nr := (mem (lay + 1#64)).2.toNat
   1 ≤ nl ∧ nl < 2 ^ 60 ∧ nr < 2 ^ 60 ∧
     (∀ row ∈ litBlocksAt mem (lay + 6#64) nl, LitOk mem base row) ∧
-    (∀ pr ∈ runPairsAt mem (lay + 6#64 + BitVec.ofNat 64 (2 * nl)) nr, RunOk mem base pr.1) ∧
+    (∀ a ∈ runCells (lay + 6#64 + BitVec.ofNat 64 (2 * nl)) nr, RunOk mem base a) ∧
     HashChain sponge [0#64, 0#64, 0#64, 0#64] (layoutBlocksAt mem lay) (digestAt mem (lay + 4#64))
 
 /-! ## 5. The regions -/
 
-/-- The ids of the request regions and of the text regions they call. -/
+/-- The ids of the request regions and of the regions they call: the text regions, and the value
+commitment at `commit` (`val_commit`) and `commit + 1` (`val_commit_block`). -/
 structure ReqIds where
   text : TextIds
   check : Nat
   lits : Nat
   runs : Nat
+  commit : Nat
   deriving DecidableEq, Repr
 
 def ReqIds.Small (ids : ReqIds) : Prop :=
-  ids.text.Small ∧ ids.check < 2 ^ 64 ∧ ids.lits < 2 ^ 64 ∧ ids.runs < 2 ^ 64
+  ids.text.Small ∧ ids.check < 2 ^ 64 ∧ ids.lits < 2 ^ 64 ∧ ids.runs < 2 ^ 64 ∧ ids.commit + 1 < 2 ^ 64
 
 /-- The chain's last step of a lane: the next lane of region `sid` on `(q', r - 1)` with carried
 `pre ++ g ++ d` while `1 < r`; in the last lane the digest `g` is the claimed `d`. -/
@@ -451,11 +478,11 @@ def runsProg (ids : ReqIds) : SemM (W .u64) := do
   let (c2, c3) ← consReadW q3.toConsPtr
   let lim ← constW (BitVec.ofNat 64 (2 ^ 60))
   requireLtW pos lim
-  requireLtW len lim
+  let lim40 ← constW (BitVec.ofNat 64 (2 ^ 40))
+  requireLtW len lim40
   let c16 ← constW 16#64
   requireLtW st c16
   let z ← constW 0#64
-  requireEqW kind z
   let cq ← shrW pos 4
   let p ← addW base cq
   let m15 ← constW 15#64
@@ -463,10 +490,22 @@ def runsProg (ids : ReqIds) : SemM (W .u64) := do
   let pid ← constW (BitVec.ofNat 64 ids.text.part)
   let s' ← callW pid p len [tb, st, lo]
   requireEqW s' st
+  let isK ← neZeroW kind
+  let sp ← addKW q 4#64
+  let cid ← constW (BitVec.ofNat 64 ids.commit)
+  let hv ← withGuard isK (callW cid p len [lo, sp] >>= fun ret => hashReadW ret.toHashPtr)
+  let t0 ← muxW isK hv.1 c0
+  requireEqW t0 c0
+  let t1 ← muxW isK hv.2.1 c1
+  requireEqW t1 c1
+  let t2 ← muxW isK hv.2.2.1 c2
+  requireEqW t2 c2
+  let t3 ← muxW isK hv.2.2.2 c3
+  requireEqW t3 c3
   let g ← hash8W h0 h1 h2 h3 pos len st kind
   let k ← hash8W g.1 g.2.1 g.2.2.1 g.2.2.2 c0 c1 c2 c3
-  let q4 ← addKW q 4#64
-  chainTailW ids.runs q4 r [base, tb] k.1 k.2.1 k.2.2.1 k.2.2.2 d0 d1 d2 d3
+  let q6 ← addKW q 6#64
+  chainTailW ids.runs q6 r [base, tb] k.1 k.2.1 k.2.2.1 k.2.2.2 d0 d1 d2 d3
   pure z
 
 /-- `req_check` on `(base, lay)`, carried `[tb]`. -/
@@ -521,7 +560,7 @@ def litsC (sponge : SpongeRel) : RegionContract
 
 def runsC (sponge : SpongeRel) : RegionContract
   | mem, q, r, [base, tb, h0, h1, h2, h3, d0, d1, d2, d3], _ => TableOk mem tb → 1 ≤ r.toNat →
-    (∀ pr ∈ runPairsAt mem q r.toNat, RunOk mem base pr.1) ∧
+    (∀ a ∈ runCells q r.toNat, RunOk mem base a) ∧
     HashChain sponge [h0, h1, h2, h3] ((runPairsAt mem q r.toNat).flatMap pairBlocks) [d0, d1, d2, d3]
   | _, _, _, _, _ => True
 
@@ -531,7 +570,8 @@ def checkC (sponge : SpongeRel) : RegionContract
 
 /-- A contract table agrees with the request regions and the text regions at their ids. -/
 def ReqIds.Agrees (ids : ReqIds) (sponge : SpongeRel) (C : Nat → RegionContract) : Prop :=
-  ids.text.Agrees C ∧ C ids.check = checkC sponge ∧ C ids.lits = litsC sponge ∧ C ids.runs = runsC sponge
+  ids.text.Agrees C ∧ C ids.check = checkC sponge ∧ C ids.lits = litsC sponge ∧ C ids.runs = runsC sponge ∧
+    C ids.commit = commitC ∧ C (ids.commit + 1) = commitBlockC
 
 theorem offsets_bound : ∀ (ps : List RPiece) (o : Nat) (q : Nat × RPiece), q ∈ offsets o ps →
     o ≤ q.1 ∧ q.1 + q.2.len ≤ o + piecesLen ps
@@ -551,9 +591,12 @@ theorem litBlocksAt_length (mem : Heap) : ∀ (q : BitVec 64) (k : Nat), (litBlo
   | _, 0 => rfl
   | q, k + 1 => by simp [litBlocksAt, litBlocksAt_length mem _ k]
 
-theorem runPairsAt_length (mem : Heap) : ∀ (q : BitVec 64) (k : Nat), (runPairsAt mem q k).length = k
+theorem runCells_length : ∀ (q : BitVec 64) (k : Nat), (runCells q k).length = k
   | _, 0 => rfl
-  | q, k + 1 => by simp [runPairsAt, runPairsAt_length mem _ k]
+  | q, k + 1 => by simp [runCells, runCells_length _ k]
+
+theorem runPairsAt_length (mem : Heap) (q : BitVec 64) (k : Nat) : (runPairsAt mem q k).length = k := by
+  simp [runPairsAt, runCells_length]
 
 theorem toNat_sub_one (r : BitVec 64) (h : 1 ≤ r.toNat) : (r - 1#64).toNat = r.toNat - 1 := by
   rw [BitVec.toNat_sub_of_le (by rw [BitVec.le_def]; exact h)]; rfl
@@ -813,6 +856,35 @@ theorem lits_satisfies (book : SemBook) (ids : ReqIds) (hids : ids.Small) (spong
 theorem add_two_one (q : BitVec 64) : q + 2#64 + 1#64 = q + 3#64 := by
   rw [BitVec.add_assoc]; rfl
 
+/-- A call under a guard whose returned hash record is read, through the callee's contract. -/
+theorem bwp_guardCallHash {book : SemBook} {Contracts : BookContracts book} {mem : Heap}
+    {sponge : SpongeRel} {V : Nat → BitVec 64} {g : W .mask} {n : Nat} {es : ESt}
+    {c : W .mask} {k a0 a1 : W .u64} {cs : List (W .u64)} {β : Type}
+    {f : W .u64 × W .u64 × W .u64 × W .u64 → SemM β} {Goal : β → Nat → ESt → Prop}
+    (hc : c.id < n) (hk : k.id < n) (ha0 : a0.id < n) (ha1 : a1.id < n) (hcs : ∀ w ∈ cs, w.id < n)
+    (hf : ∀ h n' es', n < n' → h.1.id < n' → h.2.1.id < n' → h.2.2.1.id < n' → h.2.2.2.id < n' →
+      ((V c.id).getLsbD 0 = true → ∃ ret,
+        Contracts (V k.id).toNat mem (V a0.id) (V a1.id) (cs.map fun w => V w.id) ret ∧
+        [V h.1.id, V h.2.1.id, V h.2.2.1.id, V h.2.2.2.id] =
+          [(mem ret).1, (mem ret).2, (mem (ret ^^^ 1#64)).1, (mem (ret ^^^ 1#64)).2]) →
+      SemBWP mem sponge (ContractCallOk Contracts mem) V g true n' es' (f h) Goal) :
+    SemBWP mem sponge (ContractCallOk Contracts mem) V g true n es
+      (withGuard c (callW k a0 a1 cs >>= fun ret => hashReadW ret.toHashPtr) >>= f) Goal := by
+  refine bwp_withGuard_bind hc (fun g' n₀ es_g hn₀ hg' => ?_)
+  refine (bwp_callW (by omega) (by omega) (by omega) (fun w hw => by have := hcs w hw; omega)).step ?_
+  intro ret n1 es1 _ ⟨hn1, hret, hT, _⟩
+  refine (bwp_hashReadW (p := ret.toHashPtr) hret).weaken ?_
+  intro h n2 es2 _ ⟨hn2, h0, h1, h2, h3, hR, _⟩
+  refine hf h n2 es2 (by omega) h0 h1 h2 h3 (fun hb => ?_)
+  have hg : (true && (V c.id).getLsbD 0) = true := by rw [hb]; rfl
+  obtain ⟨e0, e1, e2, e3⟩ := hR hg
+  refine ⟨V ret.id, hT hg rfl, ?_⟩
+  change V h.1.id = (mem (V ret.id)).1 at e0
+  change V h.2.1.id = (mem (V ret.id)).2 at e1
+  change V h.2.2.1.id = (mem (V ret.id ^^^ 1#64)).1 at e2
+  change V h.2.2.2.id = (mem (V ret.id ^^^ 1#64)).2 at e3
+  rw [e0, e1, e2, e3]
+
 set_option maxRecDepth 8000 in
 theorem runs_satisfies (book : SemBook) (ids : ReqIds) (hids : ids.Small) (sponge : SpongeRel)
     (C : BookContracts book) (hC : ids.Agrees sponge C) :
@@ -833,7 +905,7 @@ theorem runs_satisfies (book : SemBook) (ids : ReqIds) (hids : ids.Small) (spong
   have hc7 : V 9 = d1 := hvc 7 (by decide)
   have hc8 : V 10 = d2 := hvc 8 (by decide)
   have hc9 : V 11 = d3 := hvc 9 (by decide)
-  rw [hC.2.2.2]
+  rw [hC.2.2.2.1]
   unfold runsProg
   refine (SemBWP.of_semWP (wp_arg0W _ (by omega))).step ?_
   intro q n1 es1 _ ⟨rfl, rfl, _, _, hqv⟩
@@ -879,6 +951,8 @@ theorem runs_satisfies (book : SemBook) (ids : ReqIds) (hids : ids.Small) (spong
   intro lim n10 es10 _ ⟨hn10, hlim, _, hlimv⟩
   refine (SemBWP.of_semWP (wp_requireLtW (by omega) (by omega))).step ?_
   intro _ n11 es11 _ ⟨hn11, _, hposlt⟩
+  refine (SemBWP.of_semWP (wp_constW _)).step ?_
+  intro lim40 n11' es11' _ ⟨hn11', hlim40, _, hlim40v⟩
   refine (SemBWP.of_semWP (wp_requireLtW (by omega) (by omega))).step ?_
   intro _ n12 es12 _ ⟨hn12, _, hlenlt⟩
   refine (SemBWP.of_semWP (wp_constW _)).step ?_
@@ -887,8 +961,6 @@ theorem runs_satisfies (book : SemBook) (ids : ReqIds) (hids : ids.Small) (spong
   intro _ n14 es14 _ ⟨hn14, _, hstlt⟩
   refine (SemBWP.of_semWP (wp_constW _)).step ?_
   intro z n15 es15 _ ⟨hn15, hz, _, hzv⟩
-  refine (SemBWP.of_semWP (wp_requireEqW (by omega) (by omega))).step ?_
-  intro _ n16 es16 _ ⟨hn16, _, hkind⟩
   refine (SemBWP.of_semWP (wp_shrW (by omega))).step ?_
   intro cq n17 es17 _ ⟨hn17, hcq, _, hcqv⟩
   refine (SemBWP.of_semWP (wp_addW (by omega) (by omega))).step ?_
@@ -905,19 +977,45 @@ theorem runs_satisfies (book : SemBook) (ids : ReqIds) (hids : ids.Small) (spong
   intro sret n22 es22 _ ⟨hn22, hs, hsT, _⟩
   refine (SemBWP.of_semWP (wp_requireEqW (by omega) (by omega))).step ?_
   intro _ n23 es23 _ ⟨hn23, _, hseq⟩
-  refine (bwp_hash8W (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
-    (by omega)).step ?_
-  intro gg n24 es24 _ ⟨hn24, hg0, hg1, hg2, hg3, hgT⟩
-  refine (bwp_hash8W (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
-    (by omega)).step ?_
-  intro kk n25 es25 _ ⟨hn25, hk0, hk1, hk2, hk3, hkT⟩
+  refine (SemBWP.of_semWP (wp_neZeroW (by omega))).step ?_
+  intro isK n24 es24 _ ⟨hn24, hisK, _, hisKv⟩
   refine (SemBWP.of_semWP (wp_addKW (by omega))).step ?_
-  intro q4 n26 es26 _ ⟨hn26, hq4, _, hq4v⟩
-  refine (bwp_chainTailW hids.2.2.2 (by omega) (by omega)
+  intro sp n25 es25 _ ⟨hn25, hsp, _, hspv⟩
+  refine (SemBWP.of_semWP (wp_constW _)).step ?_
+  intro cid n26 es26 _ ⟨hn26, hcid, _, hcidv⟩
+  refine bwp_guardCallHash (by omega) (by omega) (by omega) (by omega) (by
+    intro w hw; simp only [List.mem_cons, List.not_mem_nil, or_false] at hw
+    rcases hw with rfl | rfl <;> omega) ?_
+  intro hv n27 es27 hn27 hv0 hv1 hv2 hv3 hvT
+  refine (SemBWP.of_semWP (wp_muxW (by omega) (by omega) (by omega))).step ?_
+  intro t0 n28 es28 _ ⟨hn28, ht0, _, ht0v⟩
+  refine (SemBWP.of_semWP (wp_requireEqW (by omega) (by omega))).step ?_
+  intro _ n29 es29 _ ⟨hn29, _, hq0⟩
+  refine (SemBWP.of_semWP (wp_muxW (by omega) (by omega) (by omega))).step ?_
+  intro t1 n30 es30 _ ⟨hn30, ht1, _, ht1v⟩
+  refine (SemBWP.of_semWP (wp_requireEqW (by omega) (by omega))).step ?_
+  intro _ n31 es31 _ ⟨hn31, _, hq1⟩
+  refine (SemBWP.of_semWP (wp_muxW (by omega) (by omega) (by omega))).step ?_
+  intro t2 n32 es32 _ ⟨hn32, ht2, _, ht2v⟩
+  refine (SemBWP.of_semWP (wp_requireEqW (by omega) (by omega))).step ?_
+  intro _ n33 es33 _ ⟨hn33, _, hq2⟩
+  refine (SemBWP.of_semWP (wp_muxW (by omega) (by omega) (by omega))).step ?_
+  intro t3 n34 es34 _ ⟨hn34, ht3, _, ht3v⟩
+  refine (SemBWP.of_semWP (wp_requireEqW (by omega) (by omega))).step ?_
+  intro _ n35 es35 _ ⟨hn35, _, hq3⟩
+  refine (bwp_hash8W (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
+    (by omega)).step ?_
+  intro gg n36 es36 _ ⟨hn36, hg0, hg1, hg2, hg3, hgT⟩
+  refine (bwp_hash8W (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
+    (by omega)).step ?_
+  intro kk n37 es37 _ ⟨hn37, hk0, hk1, hk2, hk3, hkT⟩
+  refine (SemBWP.of_semWP (wp_addKW (by omega))).step ?_
+  intro q6 n38 es38 _ ⟨hn38, hq6, _, hq6v⟩
+  refine (bwp_chainTailW hids.2.2.2.1 (by omega) (by omega)
     (by intro w hw; simp only [List.mem_cons, List.not_mem_nil, or_false] at hw
         rcases hw with rfl | rfl <;> omega)
     (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)).step ?_
-  intro _ n27 es27 _ ⟨hn27, hmoreT, hlastT⟩
+  intro _ n39 es39 _ ⟨hn39, hmoreT, hlastT⟩
   refine SemBWP.pure (fun _ _ _ => ?_)
   -- the contract
   show runsC sponge mem a0 a1 [base, tb, h0, h1, h2, h3, d0, d1, d2, d3] _
@@ -936,11 +1034,10 @@ theorem runs_satisfies (book : SemBook) (ids : ReqIds) (hids : ids.Small) (spong
   rw [hq3v, hqv, ← add_two_one] at hcbq
   have hpos : (V pl.1.id).toNat < 2 ^ 60 := by
     have := hposlt rfl; rw [hlimv] at this; simpa using this
-  have hlen : (V pl.2.id).toNat < 2 ^ 60 := by
-    have := hlenlt rfl; rw [hlimv] at this; simpa using this
+  have hlen : (V pl.2.id).toNat < 2 ^ 40 := by
+    have := hlenlt rfl; rw [hlim40v] at this; simpa using this
   have hst : (V sk.1.id).toNat < 16 := by
     have := hstlt rfl; rw [hc16v] at this; simpa using this
-  have hkd : V sk.2.id = 0#64 := by rw [hkind rfl, hzv]
   -- the run through the scanner
   have hsC := hsT rfl rfl
   simp only [hpidv, toNat_id _ hids.1.1, hC.1.1, partC, List.map_cons, List.map_nil] at hsC
@@ -964,10 +1061,33 @@ theorem runs_satisfies (book : SemBook) (ids : ReqIds) (hids : ids.Small) (spong
     have := congrArg BitVec.toNat heq
     rw [toNat_scanRun strScanStep strScanStep_lt _ hst] at this
     exact this
-  have hrunOk : RunOk mem base (quad mem a0) := by
-    simp only [RunOk, quad, List.getD_cons_zero, List.getD_cons_succ]
-    rw [← hplq.1, ← hplq.2, ← hskq.1, ← hskq.2]
-    exact ⟨hpos, hlen, hst, hkd, hrun⟩
+  -- the commitment of a committed run
+  have hcom : V sk.2.id ≠ 0#64 →
+      [V ca.1.id, V ca.2.id, V cb.1.id, V cb.2.id] = leWords4 (valueCommitBytes
+        (streamBytes mem (a0 + 4#64) 0 32) (streamBytes mem base (V pl.1.id).toNat (V pl.2.id).toNat)) := by
+    intro hk
+    have hb : (V isK.id).getLsbD 0 = true := by rw [hisKv, maskOf_getLsbD_zero]; simpa using hk
+    obtain ⟨ret, hret, hwords⟩ := hvT hb
+    rw [hcidv, toNat_id _ (by have := hids.2.2.2.2; omega), hC.2.2.2.2.1] at hret
+    simp only [List.map_cons, List.map_nil] at hret
+    rw [hspv, hqv] at hret
+    have hcw := hret (by rw [hloN]; omega) (by omega)
+    rw [hloN, hpE, ← streamBytes_cell] at hcw
+    have e0 := hq0 rfl
+    have e1 := hq1 rfl
+    have e2 := hq2 rfl
+    have e3 := hq3 rfl
+    rw [ht0v, hb] at e0
+    rw [ht1v, hb] at e1
+    rw [ht2v, hb] at e2
+    rw [ht3v, hb] at e3
+    simp only [↓reduceIte] at e0 e1 e2 e3
+    rw [← e0, ← e1, ← e2, ← e3, hwords]
+    exact hcw
+  have hrunOk : RunOk mem base a0 := by
+    simp only [RunOk, RunRowOk, quad, List.getD_cons_zero, List.getD_cons_succ]
+    rw [← hplq.1, ← hplq.2, ← hskq.1, ← hskq.2, ← hcaq.1, ← hcaq.2, ← hcbq.1, ← hcbq.2]
+    exact ⟨hpos, hlen, hst, hrun, hcom⟩
   have hstep1 : SpongeStep sponge ([h0, h1, h2, h3] ++ quad mem a0)
       [V gg.1.id, V gg.2.1.id, V gg.2.2.1.id, V gg.2.2.2.id] := by
     obtain ⟨rep, hsp, e0, e1, e2, e3⟩ := hgT rfl
@@ -983,34 +1103,34 @@ theorem runs_satisfies (book : SemBook) (ids : ReqIds) (hids : ids.Small) (spong
     rw [hcaq.1, hcaq.2, hcbq.1, hcbq.2] at hsp
     simpa [quad] using hsp
   obtain ⟨k, hk⟩ : ∃ k, a1.toNat = k + 1 := ⟨a1.toNat - 1, by omega⟩
-  rw [hk, runPairsAt]
+  rw [hk, runPairsAt_succ]
   simp only [List.flatMap_cons, pairBlocks, List.cons_append, List.nil_append]
   by_cases hm : 1 < a1.toNat
   · obtain ⟨ret, hc⟩ := hmoreT (by rw [hrv]; exact hm)
-    rw [hC.2.2.2] at hc
+    rw [hC.2.2.2.1] at hc
     simp only [List.map_cons, List.map_nil, List.cons_append, List.nil_append] at hc
     rw [hwbv, hwtbv, hc0, hc1] at hc
     have hcall := hc htab (by rw [hrv, toNat_sub_one _ (by omega)]; omega)
-    rw [hrv, toNat_sub_one _ (by omega), hk, Nat.add_sub_cancel, hq4v, hqv, hwd0v, hwd1v, hwd2v,
+    rw [hrv, toNat_sub_one _ (by omega), hk, Nat.add_sub_cancel, hq6v, hqv, hwd0v, hwd1v, hwd2v,
       hwd3v] at hcall
     simp only [show 2 + 6 = 8 from rfl, show 2 + 7 = 9 from rfl, show 2 + 8 = 10 from rfl,
       show 2 + 9 = 11 from rfl, hc6, hc7, hc8, hc9] at hcall
     refine ⟨?_, ⟨_, hstep1, _, hstep2, hcall.2⟩⟩
-    intro pr hprm
-    simp only [List.mem_cons] at hprm
-    rcases hprm with rfl | hprm
+    intro a ham
+    simp only [runCells, List.mem_cons] at ham
+    rcases ham with rfl | ham
     · exact hrunOk
-    · exact hcall.1 pr hprm
+    · exact hcall.1 a ham
   · have hk0 : k = 0 := by omega
     subst hk0
     have hlast := hlastT (by rw [hrv]; exact hm)
     rw [hwd0v, hwd1v, hwd2v, hwd3v] at hlast
     simp only [show 2 + 6 = 8 from rfl, show 2 + 7 = 9 from rfl, show 2 + 8 = 10 from rfl,
       show 2 + 9 = 11 from rfl, hc6, hc7, hc8, hc9] at hlast
-    refine ⟨?_, ⟨_, hstep1, _, hstep2, by simp only [runPairsAt, List.flatMap_nil, HashChain]; exact hlast⟩⟩
-    intro pr hprm
-    simp only [runPairsAt, List.mem_cons, List.not_mem_nil, or_false] at hprm
-    rw [hprm]; exact hrunOk
+    refine ⟨?_, ⟨_, hstep1, _, hstep2, by simp only [runPairsAt_zero, List.flatMap_nil, HashChain]; exact hlast⟩⟩
+    intro a ham
+    simp only [runCells, List.mem_cons, List.not_mem_nil, or_false] at ham
+    rw [ham]; exact hrunOk
 
 set_option maxRecDepth 8000 in
 theorem check_satisfiesR (book : SemBook) (ids : ReqIds) (hids : ids.Small) (sponge : SpongeRel)
@@ -1143,8 +1263,8 @@ theorem check_satisfiesR (book : SemBook) (ids : ReqIds) (hids : ids.Small) (spo
     congr 1
   have hD : [V dd.1.id, V dd.2.1.id, V dd.2.2.1.id, V dd.2.2.2.id] = digestAt mem (a1 + 4#64) := by
     simp only [digestAt, hdq.1, hdq.2.1, hdq.2.2.1, hdq.2.2.2]
-  have hruns : (∀ pr ∈ runPairsAt mem (a1 + 6#64 + BitVec.ofNat 64 (2 * (V cnt.1.id).toNat))
-        (V cnt.2.id).toNat, RunOk mem a0 pr.1) ∧
+  have hruns : (∀ a ∈ runCells (a1 + 6#64 + BitVec.ofNat 64 (2 * (V cnt.1.id).toNat))
+        (V cnt.2.id).toNat, RunOk mem a0 a) ∧
       HashChain sponge [V ma.1.id, V ma.2.id, V mb.1.id, V mb.2.id]
         ((runPairsAt mem (a1 + 6#64 + BitVec.ofNat 64 (2 * (V cnt.1.id).toNat)) (V cnt.2.id).toNat).flatMap
           pairBlocks) [V dd.1.id, V dd.2.1.id, V dd.2.2.1.id, V dd.2.2.2.id] := by
@@ -1161,12 +1281,12 @@ theorem check_satisfiesR (book : SemBook) (ids : ReqIds) (hids : ids.Small) (spo
       rw [ht3v, hb] at e3
       simp only [Bool.false_eq_true, ↓reduceIte] at e0 e1 e2 e3
       rw [hnr0]
-      refine ⟨fun pr h => by simp [runPairsAt] at h, ?_⟩
-      simp only [runPairsAt, List.flatMap_nil, HashChain, e0, e1, e2, e3]
+      refine ⟨fun a h => by simp [runCells] at h, ?_⟩
+      simp only [runPairsAt_zero, List.flatMap_nil, HashChain, e0, e1, e2, e3]
     · have hz' : V cnt.2.id ≠ 0#64 := fun h => hnr0 (by rw [h]; rfl)
       have hb : (V nz.id).getLsbD 0 = true := by rw [hnzv, maskOf_getLsbD_zero]; simp [hz']
       have hrC := hrT hb
-      simp only [hridv, toNat_id _ hids.2.2.2, hC.2.2.2, runsC, List.map_cons, List.map_nil] at hrC
+      simp only [hridv, toNat_id _ hids.2.2.2.1, hC.2.2.2.1, runsC, List.map_cons, List.map_nil] at hrC
       rw [hqrE, hwtbv, hc0, hbv] at hrC
       exact hrC htab (by omega)
   have e1 : (mem (a1 + 1#64)).1 = V cnt.1.id := hcntq.1.symm
@@ -1177,10 +1297,11 @@ theorem check_satisfiesR (book : SemBook) (ids : ReqIds) (hids : ids.Small) (spo
 
 /-! ## 8. The request book -/
 
-/-- The ids of `reqBook`: the entry `0`, the text regions `1 .. 3`, the request regions `4 .. 6`. -/
-def reqIds : ReqIds := { text := strIds, check := 4, lits := 5, runs := 6 }
+/-- The ids of `reqBook`: the entry `0`, the text regions `1 .. 3`, the request regions `4 .. 6`,
+the value commitment `7, 8`. -/
+def reqIds : ReqIds := { text := strIds, check := 4, lits := 5, runs := 6, commit := 7 }
 
-theorem reqIds_small : reqIds.Small := ⟨strIds_small, by decide, by decide, by decide⟩
+theorem reqIds_small : reqIds.Small := ⟨strIds_small, by decide, by decide, by decide, by decide⟩
 
 /-- `req_main` (0, entry) on `(base, lay)`: anchors the scanner's table at cell `0` and checks the
 request; returns the hash record of the layout's digest. -/
@@ -1198,7 +1319,7 @@ def mainSrc : SemSrc := SemM.region 0 "req_main" 1 mainProg
 def reqBook : SemBook :=
   { name := "witnessed_call_request", hashKind := .turboShake12, rootMode := .arenaHashPtr,
     srcs := [mainSrc, scanPartSrc strIds, scanFullSrc strIds, tableSrc strIds.table strScanStep,
-      checkSrcR reqIds, litsSrc reqIds, runsSrc reqIds] }
+      checkSrcR reqIds, litsSrc reqIds, runsSrc reqIds, commitSrc 7, commitBlockSrc 8] }
 
 def mainC (sponge : SpongeRel) : RegionContract
   | mem, base, lay, [], ret => ret = lay + 4#64 ∧ ReqChecked sponge mem base lay
@@ -1206,10 +1327,11 @@ def mainC (sponge : SpongeRel) : RegionContract
 
 def reqContracts (sponge : SpongeRel) : BookContracts reqBook :=
   textContracts strIds fun k => if k = 0 then mainC sponge else if k = 4 then checkC sponge
-    else if k = 5 then litsC sponge else if k = 6 then runsC sponge else fun _ _ _ _ _ => True
+    else if k = 5 then litsC sponge else if k = 6 then runsC sponge else if k = 7 then commitC
+    else if k = 8 then commitBlockC else fun _ _ _ _ _ => True
 
 theorem reqContracts_agrees (sponge : SpongeRel) : reqIds.Agrees sponge (reqContracts sponge) := by
-  refine ⟨textContracts_agrees _ _ (by decide) (by decide) (by decide), ?_, ?_, ?_⟩ <;>
+  refine ⟨textContracts_agrees _ _ (by decide) (by decide) (by decide), ?_, ?_, ?_, ?_, ?_⟩ <;>
     simp [reqContracts, textContracts, reqIds, strIds]
 
 theorem reqContracts_main (sponge : SpongeRel) : reqContracts sponge 0 = mainC sponge := by
@@ -1256,9 +1378,12 @@ set_option maxRecDepth 8000 in
 /-- **Soundness of the request book.** On any heap, every run of the entry `req_main` on
 `(base, lay)` that ends with status `0` returns the hash record at `lay + 4` and establishes
 `ReqChecked`: the layout's literal rows and runs in the arena hold of the stream at `base`, and the
-record holds the chain digest of that layout. -/
-theorem reqBook_checked (mem : Heap) (sponge : SpongeRel) (rec : SRec)
-    (hsem : BookSem reqBook mem sponge rec) (hentry : rec.region = 0#64)
+record holds the chain digest of that layout. `hsp`, that the sponge answers 25-word queries with
+`Keccak-p[1600, 12]` (the value commitment's blocks), is the relation
+`SemVmLinkChecks.trace_sound_real` gives a trace of a `turboShake12` book. -/
+theorem reqBook_checked (mem : Heap) (sponge : SpongeRel)
+    (hsp : ∀ io, sponge io → PanZk.Zkvm.SemVmLinks.SpongeReal 12 0x1F io ∨ PanZk.Zkvm.SemVmLinks.PermReal 12 io)
+    (rec : SRec) (hsem : BookSem reqBook mem sponge rec) (hentry : rec.region = 0#64)
     (hcarry : rec.carry = []) (hst : rec.status = 0#64) :
     rec.ret = rec.arg1 + 4#64 ∧ ReqChecked sponge mem rec.arg0 rec.arg1 := by
   have h := prove_sembook_sound reqBook 0 reqBook_anchors sponge (reqContracts sponge)
@@ -1266,7 +1391,7 @@ theorem reqBook_checked (mem : Heap) (sponge : SpongeRel) (rec : SRec)
       intro src hsrc
       have hA := reqContracts_agrees sponge
       change src ∈ [mainSrc, scanPartSrc strIds, scanFullSrc strIds, tableSrc strIds.table strScanStep,
-        checkSrcR reqIds, litsSrc reqIds, runsSrc reqIds] at hsrc
+        checkSrcR reqIds, litsSrc reqIds, runsSrc reqIds, commitSrc 7, commitBlockSrc 8] at hsrc
       rcases List.mem_cons.mp hsrc with h | h
       · rw [h]; exact main_satisfies sponge
       rcases List.mem_cons.mp h with h | h
@@ -1281,6 +1406,10 @@ theorem reqBook_checked (mem : Heap) (sponge : SpongeRel) (rec : SRec)
       · rw [h]; exact lits_satisfies _ _ reqIds_small sponge _ hA
       rcases List.mem_cons.mp h with h | h
       · rw [h]; exact runs_satisfies _ _ reqIds_small sponge _ hA
+      rcases List.mem_cons.mp h with h | h
+      · rw [h]; exact commit_satisfies _ 7 (by decide) _ hA.2.2.2.2.1 hA.2.2.2.2.2 sponge
+      rcases List.mem_cons.mp h with h | h
+      · rw [h]; exact commitBlock_satisfies _ 8 (by decide) _ hA.2.2.2.2.2 sponge hsp
       · exact absurd h List.not_mem_nil)
     mem rec hsem hentry hst
   rw [hcarry, reqContracts_main] at h
@@ -1332,24 +1461,118 @@ theorem lits_of_rows (mem : Heap) (base : BitVec 64) (ps : List RPiece)
     rw [this, hp, hat]
     rfl
 
-/-- **The runs of a layout are the scanned runs.** -/
-theorem runs_of_pairs (mem : Heap) (base : BitVec 64) (views : Nat → HoleView) (ps : List RPiece)
-    (hlen : piecesLen ps < 2 ^ 60) (hruns : ∀ pr ∈ runPairs views ps, RunOk mem base pr.1) :
+/-- Each run of a template's layout is the run at some cell of the arena's layout. -/
+theorem run_of_pair (mem : Heap) (base q : BitVec 64) (k : Nat) (views : Nat → HoleView) (ps : List RPiece)
+    (hR : runPairsAt mem q k = runPairs views ps) (hruns : ∀ a ∈ runCells q k, RunOk mem base a)
+    (pr : List (BitVec 64) × List (BitVec 64)) (hpr : pr ∈ runPairs views ps) :
+    ∃ a, quad mem a = pr.1 ∧ quad mem (a + 2#64) = pr.2 ∧
+      RunRowOk mem base pr.1 pr.2 (streamBytes mem (a + 4#64) 0 32) := by
+  rw [← hR] at hpr
+  simp only [runPairsAt, List.mem_map] at hpr
+  obtain ⟨a, ha, rfl⟩ := hpr
+  exact ⟨a, rfl, rfl, hruns a ha⟩
+
+/-- **The runs of a layout are the scanned runs**, and the run of a committed hole opens its
+commitment with the salt beside it in the arena. -/
+theorem runs_of_pairs (mem : Heap) (base q : BitVec 64) (k : Nat) (views : Nat → HoleView)
+    (ps : List RPiece) (hlen : piecesLen ps < 2 ^ 60) (hR : runPairsAt mem q k = runPairs views ps)
+    (hruns : ∀ a ∈ runCells q k, RunOk mem base a) :
     (∀ o i l, (o, RPiece.body i l) ∈ offsets 0 ps → strScanRun 0 (streamBytes mem base o l) = 0) ∧
-    (∀ o i l, (o, RPiece.cred i l) ∈ offsets 0 ps → strScanRun 14 (streamBytes mem base o l) = 14) := by
-  constructor
-  · intro o i l h
-    have hb := offsets_bound ps 0 _ h
+    (∀ o i l, (o, RPiece.cred i l) ∈ offsets 0 ps → strScanRun 14 (streamBytes mem base o l) = 14) ∧
+    (∀ o i l c, (o, RPiece.body i l) ∈ offsets 0 ps → views i = .committed c →
+      ∃ salt, leWords4 c = leWords4 (valueCommitBytes salt (streamBytes mem base o l))) := by
+  refine ⟨fun o i l h => ?_, fun o i l h => ?_, fun o i l c h hc => ?_⟩
+  · have hb := offsets_bound ps 0 _ h
     simp only [RPiece.len] at hb
-    have := (hruns _ (List.mem_filterMap.mpr ⟨_, h, rfl⟩)).2.2.2.2
+    obtain ⟨_, _, _, hok⟩ := run_of_pair mem base q k views ps hR hruns _ (List.mem_filterMap.mpr ⟨_, h, rfl⟩)
+    have := hok.2.2.2.1
     simp only [List.getD_cons_zero, List.getD_cons_succ, toNat_id o (by omega), toNat_id l (by omega)] at this
     exact this
-  · intro o i l h
-    have hb := offsets_bound ps 0 _ h
+  · have hb := offsets_bound ps 0 _ h
     simp only [RPiece.len] at hb
-    have := (hruns _ (List.mem_filterMap.mpr ⟨_, h, rfl⟩)).2.2.2.2
+    obtain ⟨_, _, _, hok⟩ := run_of_pair mem base q k views ps hR hruns _ (List.mem_filterMap.mpr ⟨_, h, rfl⟩)
+    have := hok.2.2.2.1
     simp only [List.getD_cons_zero, List.getD_cons_succ, toNat_id o (by omega), toNat_id l (by omega)] at this
     exact this
+  · have hb := offsets_bound ps 0 _ h
+    simp only [RPiece.len] at hb
+    obtain ⟨a, _, _, hok⟩ := run_of_pair mem base q k views ps hR hruns _ (List.mem_filterMap.mpr ⟨_, h, rfl⟩)
+    have hcm := hok.2.2.2.2
+    simp only [List.getD_cons_zero, List.getD_cons_succ, toNat_id o (by omega), toNat_id l (by omega)] at hcm
+    refine ⟨streamBytes mem (a + 4#64) 0 32, ?_⟩
+    have hk : BitVec.ofNat 64 (kindOf views i) ≠ 0#64 := by simp [kindOf, hc]
+    have := hcm hk
+    simpa [commitOf, hc] using this
+
+/-! ### Commitments as words -/
+
+theorem leBytes_mod (k : Nat) : ∀ n, leBytes k (n % 256 ^ k) = leBytes k n := by
+  induction k with
+  | zero => intro n; rfl
+  | succ k ih =>
+    intro n
+    simp only [leBytes]
+    rw [Nat.pow_succ', Nat.mod_mul_right_mod, Nat.mod_mul_right_div_self, ih]
+
+theorem leBytes_leNat : ∀ b : Bytes, ByteRange b → leBytes b.length (leNat b) = b
+  | [], _ => rfl
+  | x :: b, h => by
+    have hx : x < 256 := h x (by simp)
+    have ih := leBytes_leNat b (fun y hy => h y (by simp [hy]))
+    unfold leNat at ih
+    simp only [List.length_cons, leBytes, leNat, List.foldr_cons]
+    rw [show (x + 256 * List.foldr (fun x acc => x + 256 * acc) 0 b) / 256 =
+      List.foldr (fun x acc => x + 256 * acc) 0 b by omega, ih]
+    congr 1
+    omega
+
+theorem flatMap_chunks (b : Bytes) : ∀ m : Nat,
+    (List.range m).flatMap (fun k => (b.drop (8 * k)).take 8) = b.take (8 * m)
+  | 0 => by simp
+  | m + 1 => by
+    rw [List.range_succ, List.flatMap_append, flatMap_chunks b m, show 8 * (m + 1) = 8 * m + 8 by omega,
+      List.take_add]
+    simp
+
+/-- A 32-byte commitment is its four words' little-endian bytes. -/
+theorem leWords4_bytes (b : Bytes) (hl : b.length = 32) (hr : ByteRange b) :
+    (leWords4 b).flatMap (fun w => leBytes 8 w.toNat) = b := by
+  unfold leWords4
+  rw [List.flatMap_map]
+  have hk : ∀ k ∈ List.range 4,
+      leBytes 8 (BitVec.ofNat 64 (((b.drop (8 * k)).take 8).foldr (fun x acc => x + 256 * acc) 0)).toNat =
+        (b.drop (8 * k)).take 8 := by
+    intro k hk
+    simp only [List.mem_range] at hk
+    have hlen : ((b.drop (8 * k)).take 8).length = 8 := by simp [hl]; omega
+    have hrange : ByteRange ((b.drop (8 * k)).take 8) :=
+      fun x hx => hr x (List.mem_of_mem_drop (List.mem_of_mem_take hx))
+    rw [BitVec.toNat_ofNat, show (2 : Nat) ^ 64 = 256 ^ 8 by decide, leBytes_mod]
+    have := leBytes_leNat _ hrange
+    rw [hlen] at this
+    unfold leNat at this
+    exact this
+  have hc : (List.range 4).flatMap (fun k =>
+        leBytes 8 (BitVec.ofNat 64 (((b.drop (8 * k)).take 8).foldr (fun x acc => x + 256 * acc) 0)).toNat) =
+      (List.range 4).flatMap (fun k => (b.drop (8 * k)).take 8) := by
+    simp only [List.flatMap_def, List.map_congr_left hk]
+  rw [hc, flatMap_chunks b 4, List.take_of_length_le (by omega)]
+
+theorem leWords4_inj (a b : Bytes) (ha : a.length = 32) (hb : b.length = 32) (hra : ByteRange a)
+    (hrb : ByteRange b) (h : leWords4 a = leWords4 b) : a = b := by
+  rw [← leWords4_bytes a ha hra, ← leWords4_bytes b hb hrb, h]
+
+theorem valueCommitBytes_length (salt v : Bytes) : (valueCommitBytes salt v).length = 32 := by
+  unfold valueCommitBytes ofU8
+  rw [turboShake_eq, squeeze_eq _ 32 0 (by decide)]
+  simp
+
+theorem valueCommitBytes_range (salt v : Bytes) : ByteRange (valueCommitBytes salt v) := by
+  intro x hx
+  unfold valueCommitBytes ofU8 at hx
+  simp only [List.mem_map] at hx
+  obtain ⟨u, _, rfl⟩ := hx
+  exact u.toNat_lt
 
 theorem pairBlocks_inj : ∀ xs ys : List (List (BitVec 64) × List (BitVec 64)),
     xs.flatMap pairBlocks = ys.flatMap pairBlocks → xs = ys
@@ -1385,47 +1608,77 @@ line, `Host`, the template's headers with credential values of the given lengths
 with each shown hole the shown value and every other hole a run of the given length), if a run of
 `req_check` established `ReqChecked` and the layout in the arena is the template's, then the
 stream over the request's length is `requestBytes` of the template with its body rendered from
-UTF-8 strings that are the shown values where the template shows one, with header-safe
-credentials. Who discharges `hlay`: the verifier, comparing the proof's public digest with
-`chainDigest` of `layoutBlocks` it computes from the template and the lengths (`hashChain_real`),
-under collision resistance of the book's sponge. `hok` and `hshown` are decided on the template. -/
+strings that agree with what the template tells of each hole of the skeleton (`HoleAgrees` with
+`realPrimitives`: UTF-8 text, the shown value where it shows one, a value whose escaped form opens
+the commitment with the salt in the arena where it commits one), with header-safe credentials.
+
+Who discharges the hypotheses. `hok` and `hviews` are decided on the template. `hlay`: the
+verifier recomputes `chainDigest` of `layoutBlocks` from the template and the lengths and compares
+it with the proof's public digest (`reqBook_request`); that equal digests mean equal layouts is an
+assumption, not a theorem here: collision resistance of the book's one-block sponge (`spongeOut`,
+`Keccak-p[1600, 12]` with the domain byte `0x1F`). -/
 theorem request_of_checked (method target host : Bytes) (headers : List (Bytes × HeaderValue))
     (skel : List Piece) (views : Nat → HoleView) (bodyLens credLens : Nat → Nat)
     (hok : LayoutOk (requestPieces method target host headers skel views bodyLens credLens))
-    (hshown : ∀ i ∈ skelHoles skel, ShownOk views i)
+    (hviews : ∀ i ∈ skelHoles skel, ViewOk views i)
     (sponge : SpongeRel) (mem : Heap) (base lay : BitVec 64) (hchk : ReqChecked sponge mem base lay)
     (hlay : layoutBlocksAt mem lay =
       layoutBlocks views (requestPieces method target host headers skel views bodyLens credLens)) :
-    ∃ σ cred : Nat → Bytes,
+    ∃ σ cred salt : Nat → Bytes,
       streamBytes mem base 0 (piecesLen (requestPieces method target host headers skel views bodyLens credLens)) =
         requestBytes method target host headers cred (render σ skel) ∧
-      (∀ i ∈ skelHoles skel, Utf8 (σ i) ∧ ByteRange (σ i) ∧ ∀ v, views i = .shown v → σ i = v) ∧
+      (∀ i ∈ skelHoles skel, HoleAgrees realPrimitives (views i) (σ i) (salt i)) ∧
       (∀ i, HeaderSafe (cred i)) := by
   obtain ⟨hnd, hlt, hlen, hbnd, hcnd, hlb, hof⟩ := hok
   obtain ⟨_, _, _, hlits, hruns, _⟩ := hchk
   obtain ⟨hL, hR⟩ := layout_split mem lay views _ hlb
     (Nat.lt_of_le_of_lt (runPairs_length_le _ _) hof) hlay
   rw [hL] at hlits
-  rw [hR] at hruns
   have hlitB := lits_of_rows mem base _ hnd hlt hlits
-  obtain ⟨hb, hc⟩ := runs_of_pairs mem base views _ hlen hruns
-  obtain ⟨hfill, hutf, hbr, hcred, hlens⟩ := layout_of_checks (streamByte mem base) _
+  obtain ⟨hb, hc, hcm⟩ := runs_of_pairs mem base _ _ views _ hlen hR hruns
+  obtain ⟨hfill, hutf, hbr, hcred, hbytes⟩ := layout_of_checks (streamByte mem base) _
     (fun k => byteOf_lt _ _) ⟨hbnd, hcnd⟩ hlitB
     (fun o i l h => (strScan_iff _ (streamBytes_byteRange _ _ _ _)).mp (hb o i l h))
     (fun o i l h => (strScan_header_iff _).mp (hc o i l h))
   obtain ⟨hreq, hsh⟩ := request_of_layout method target host headers skel views bodyLens credLens _ _
-    (streamBytes mem base 0 _) hfill hlens
-  refine ⟨_, _, hreq, fun i hi => ?_, hcred⟩
-  by_cases hv : ∃ v, views i = .shown v
-  · obtain ⟨v, hv⟩ := hv
-    have hs := hshown i hi
-    unfold ShownOk at hs
+    (streamBytes mem base 0 _) hfill (fun o i l h => by rw [← hbytes o i l h]; simp [bytesAt])
+  have hsalt : ∀ i, ∃ s : Bytes, ∀ c, i ∈ skelHoles skel → views i = .committed c →
+      valueCommitBytes s (esc (withShown views (runsOf (streamByte mem base)
+        (requestPieces method target host headers skel views bodyLens credLens)).1 i)) = c := by
+    intro i
+    by_cases hcase : ∃ c, i ∈ skelHoles skel ∧ views i = .committed c
+    · obtain ⟨c, hi, hv⟩ := hcase
+      have hns : ∀ v, views i ≠ .shown v := by intro v h; rw [hv] at h; cases h
+      obtain ⟨o, ho⟩ := hole_run method target host headers skel views bodyLens credLens i hi hns
+      obtain ⟨s, hs⟩ := hcm o i _ c ho hv
+      refine ⟨s, fun c' _ hv' => ?_⟩
+      obtain rfl : c = c' := by rw [hv] at hv'; cases hv'; rfl
+      rw [(hsh i).2 hns, ← hbytes o i _ ho]
+      have hvo := hviews i hi
+      unfold ViewOk at hvo
+      rw [hv] at hvo
+      exact leWords4_inj _ _ (valueCommitBytes_length _ _) hvo.1 (valueCommitBytes_range _ _) hvo.2 hs.symm
+    · exact ⟨[], fun c hi hv => absurd ⟨c, hi, hv⟩ hcase⟩
+  obtain ⟨salt, hsalt⟩ := Classical.skolem.mp hsalt
+  refine ⟨_, _, salt, hreq, fun i hi => ?_, hcred⟩
+  unfold HoleAgrees
+  have hns : (∀ v, views i ≠ .shown v) → withShown views (runsOf (streamByte mem base)
+      (requestPieces method target host headers skel views bodyLens credLens)).1 i =
+        (runsOf (streamByte mem base) (requestPieces method target host headers skel views bodyLens credLens)).1 i :=
+    (hsh i).2
+  cases hv : views i with
+  | shown v =>
+    have hs := hviews i hi
+    unfold ViewOk at hs
     rw [hv] at hs
     rw [(hsh i).1 v hv]
-    exact ⟨hs.1, hs.2, fun v' hv' => by rw [hv] at hv'; cases hv'; rfl⟩
-  · have hv' : ∀ v, views i ≠ .shown v := fun v h => hv ⟨v, h⟩
-    rw [(hsh i).2 hv']
-    exact ⟨hutf i, hbr i, fun v h => absurd h (hv' v)⟩
+    exact ⟨hs.1, hs.2, rfl⟩
+  | hidden =>
+    rw [hns (by intro v h; rw [hv] at h; cases h)]
+    exact ⟨hutf _, hbr _, trivial⟩
+  | committed c =>
+    have hn : ∀ v, views i ≠ .shown v := by intro v h; rw [hv] at h; cases h
+    refine ⟨by rw [hns hn]; exact hutf _, by rw [hns hn]; exact hbr _, hsalt i c hi hv⟩
 
 /-! ## 10. The digest with the book's sponge -/
 
@@ -1491,10 +1744,10 @@ theorem layoutBlocksAt_lengths (mem : Heap) (lay : BitVec 64) :
   have hr : ∀ (q : BitVec 64) (k : Nat), ∀ b ∈ (runPairsAt mem q k).flatMap pairBlocks, b.length = 4 := by
     intro q k
     induction k generalizing q with
-    | zero => simp [runPairsAt]
+    | zero => simp [runPairsAt_zero]
     | succ k ih =>
       intro b hb
-      simp only [runPairsAt, List.flatMap_cons, pairBlocks, List.cons_append, List.nil_append,
+      simp only [runPairsAt_succ, List.flatMap_cons, pairBlocks, List.cons_append, List.nil_append,
         List.mem_cons] at hb
       rcases hb with rfl | rfl | hb
       · rfl
@@ -1508,30 +1761,37 @@ theorem layoutBlocksAt_lengths (mem : Heap) (lay : BitVec 64) :
   · exact hr _ _ b hb
 
 /-- **The request a proof of the request book attests.** A run of `req_main` on `(base, lay)` with
-status `0`, with the book's one-block sponge, returns the hash record of
-`chainDigest` of the layout in the arena (its public root); when that layout is the template's
-(the verifier compares the root with `chainDigest` of `layoutBlocks` of the template's layout),
-the request stream is the template's request with UTF-8 strings in its holes, the shown values in
-the shown holes, and header-safe credentials. -/
+status `0`, with the book's one-block sponge, returns the hash record of `chainDigest` of the
+layout in the arena (its public root); when that layout is the template's, the request stream is
+the template's request with its body rendered from strings that agree with every hole's view
+(`HoleAgrees realPrimitives`: UTF-8, the shown values in the shown holes, openings of the
+commitments in the committed holes) and header-safe credentials.
+
+Who discharges the hypotheses. `hok`, `hviews`: decided on the template. `hsem` over
+`SpongeReal 12 0x1F`: a proof's trace (`SemVmLinkChecks.trace_sound_real` gives the relation
+`SpongeReal ∨ PermReal`, which does not yet fix the reply width of an eight-word query; see the
+lane's report). The premise of the last conjunct: the verifier compares the root with `chainDigest`
+of `layoutBlocks` of the template's layout; equal digests give equal layouts under collision
+resistance of `spongeOut`, an assumption. -/
 theorem reqBook_request (method target host : Bytes) (headers : List (Bytes × HeaderValue))
     (skel : List Piece) (views : Nat → HoleView) (bodyLens credLens : Nat → Nat)
     (hok : LayoutOk (requestPieces method target host headers skel views bodyLens credLens))
-    (hshown : ∀ i ∈ skelHoles skel, ShownOk views i)
+    (hviews : ∀ i ∈ skelHoles skel, ViewOk views i)
     (mem : Heap) (rec : SRec) (hsem : BookSem reqBook mem (SpongeReal 12 0x1F) rec)
     (hentry : rec.region = 0#64) (hcarry : rec.carry = []) (hst : rec.status = 0#64) :
     rec.ret = rec.arg1 + 4#64 ∧
       digestAt mem rec.ret = chainDigest [0#64, 0#64, 0#64, 0#64] (layoutBlocksAt mem rec.arg1) ∧
       (layoutBlocksAt mem rec.arg1 =
           layoutBlocks views (requestPieces method target host headers skel views bodyLens credLens) →
-        ∃ σ cred : Nat → Bytes,
+        ∃ σ cred salt : Nat → Bytes,
           streamBytes mem rec.arg0 0
               (piecesLen (requestPieces method target host headers skel views bodyLens credLens)) =
             requestBytes method target host headers cred (render σ skel) ∧
-          (∀ i ∈ skelHoles skel, Utf8 (σ i) ∧ ByteRange (σ i) ∧ ∀ v, views i = .shown v → σ i = v) ∧
+          (∀ i ∈ skelHoles skel, HoleAgrees realPrimitives (views i) (σ i) (salt i)) ∧
           (∀ i, HeaderSafe (cred i))) := by
-  obtain ⟨hret, hchk⟩ := reqBook_checked mem _ rec hsem hentry hcarry hst
+  obtain ⟨hret, hchk⟩ := reqBook_checked mem _ (fun _ h => Or.inl h) rec hsem hentry hcarry hst
   refine ⟨hret, ?_, fun hlay =>
-    request_of_checked method target host headers skel views bodyLens credLens hok hshown _ mem _ _ hchk hlay⟩
+    request_of_checked method target host headers skel views bodyLens credLens hok hviews _ mem _ _ hchk hlay⟩
   rw [hret]
   exact hashChain_real _ _ _ rfl (layoutBlocksAt_lengths mem _) hchk.2.2.2.2.2
 
@@ -1539,18 +1799,27 @@ theorem reqBook_request (method target host : Bytes) (headers : List (Bytes × H
 
 namespace ReqExample
 
-/-- A streaming messages call: the credential header, two public headers, and the example body
-(hole `0` the system prompt, hole `1` the user's message, both hidden). -/
+/-- The headers of the notarized `witnessed-call` fixture's request
+(`panzk-zktls/tests/fixtures/pqtlsn/witnessed-call.pqtlsn`): the credential, then three public
+headers. -/
 def headers : List (Bytes × HeaderValue) :=
-  [(ascii "x-api-key", .credential 0), (ascii "anthropic-version", .shown (ascii "2023-06-01")),
-   (ascii "content-type", .shown (ascii "application/json"))]
+  [(ascii "x-api-key", .credential 0), (ascii "content-type", .shown (ascii "application/json")),
+   (ascii "anthropic-version", .shown (ascii "2023-06-01")), (ascii "Connection", .shown (ascii "close"))]
 
-/-- A placeholder credential of a fixed length (not a key). -/
+/-- A placeholder credential of the fixture's credential length, 75 bytes (not a key). -/
 def cred : Nat → Bytes
-  | 0 => ascii "test-credential-0123456789-abcdefghijklmnopqrstuvwxyz-ABCDEFGHIJKLMNOPQRSTUVWXYZ-0123456789"
+  | 0 => ascii "test-credential-0123456789-abcdefghijklmnopqrstuvwxyz-ABCDEFGHIJKLMNOPQRSTU"
   | _ => []
 
-def views : Nat → HoleView := fun _ => .hidden
+/-- The salt of the system prompt's commitment (a fixed test value). -/
+def salt : Nat → Bytes
+  | 0 => ascii "witnessed-call/example/salt/0000"
+  | _ => []
+
+/-- The system prompt (hole `0`) hidden and committed, the user's message (hole `1`) hidden. -/
+def views : Nat → HoleView
+  | 0 => .committed (valueCommitBytes (salt 0) (esc (Example.σ 0)))
+  | _ => .hidden
 
 def bodyLens (i : Nat) : Nat := (esc (Example.σ i)).length
 def credLens (i : Nat) : Nat := (cred i).length
@@ -1564,10 +1833,20 @@ def request : Bytes :=
   requestBytes (ascii "POST") (ascii "/v1/messages") (ascii "api.anthropic.com") headers cred
     (render Example.σ Example.chatTemplate.skel)
 
+/-- Each run's salt in the arena, in the layout's order: a committed hole's salt, zeros elsewhere. -/
+def runSalts : List Bytes :=
+  (offsets 0 pieces).filterMap fun q => match q.2 with
+    | .body i _ => some (match views i with | .committed _ => salt i | _ => List.replicate 32 0)
+    | .cred _ _ => some (List.replicate 32 0)
+    | .lit _ => none
+
 theorem pieces_ok : LayoutOk pieces := by decide +kernel
 
 #guard fillAll Example.σ cred pieces == request
 #guard piecesLen pieces == request.length
+#guard request.length == 521 && (cred 0).length == 75 && (salt 0).length == 32
+#guard (skelHoles Example.chatTemplate.skel).all fun i => decide (ViewOk views i)
+#guard runSalts.length == (runPairs views pieces).length
 
 end ReqExample
 
@@ -1577,8 +1856,9 @@ end ReqExample
 def wordsLE (ws : List (BitVec 64)) : ByteArray :=
   ByteArray.mk (ws.flatMap fun w => (List.range 8).map fun k => (byteOf w k).toUInt8).toArray
 
-/-- Write `witnessed_call_request.sembook`, and for the example request its bytes and its layout
-blocks (`layoutBlocks`, four little-endian words a block), into `outDir`. -/
+/-- Write `witnessed_call_request.sembook`, and for the example request its bytes, its layout
+blocks (`layoutBlocks`, four little-endian words a block) and its runs' salts (32 bytes a run),
+into `outDir`. -/
 def emitRequestBook (outDir : String) : IO Unit := do
   IO.FS.createDirAll outDir
   let bytes := encodeSemBook reqBook
@@ -1587,6 +1867,8 @@ def emitRequestBook (outDir : String) : IO Unit := do
     (ByteArray.mk (ReqExample.request.map (·.toUInt8)).toArray)
   let blocks := layoutBlocks ReqExample.views ReqExample.pieces
   IO.FS.writeBinFile s!"{outDir}/witnessed_call_request_example.layout" (wordsLE blocks.flatten)
+  IO.FS.writeBinFile s!"{outDir}/witnessed_call_request_example.salts"
+    (ByteArray.mk (ReqExample.runSalts.flatten.map (·.toUInt8)).toArray)
   IO.println s!"SEMBOOK {outDir}/witnessed_call_request.sembook (regions={reqBook.regions.length}, bytes={bytes.size}); example request={ReqExample.request.length} B, literal rows={(litBlocks ReqExample.pieces).length}, runs={(runPairs ReqExample.views ReqExample.pieces).length}"
   for r in reqBook.regions do
     IO.println s!"  region {r.src.name}: words={r.circuit.numWords}, andRows={r.circuit.andRows.length}, effects={r.effects.length}"
@@ -1596,5 +1878,6 @@ end PanZk.WitnessedCall.Text
 #assert_std_axioms PanZk.WitnessedCall.Text.reqBook_checked PanZk.WitnessedCall.Text.reqBook_request
   PanZk.WitnessedCall.Text.request_of_checked PanZk.WitnessedCall.Text.hashChain_real
   PanZk.WitnessedCall.Text.lits_satisfies PanZk.WitnessedCall.Text.runs_satisfies
+  PanZk.WitnessedCall.Text.runs_of_pairs PanZk.WitnessedCall.Text.leWords4_inj
   PanZk.WitnessedCall.Text.check_satisfiesR PanZk.WitnessedCall.Text.reqBook_anchors
   PanZk.WitnessedCall.Text.ReqExample.pieces_ok

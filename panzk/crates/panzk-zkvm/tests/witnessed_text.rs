@@ -4,7 +4,8 @@
 //! canonical escaped form of a UTF-8 string (Lean `strCheckBook_sound`, `strScan_iff`).
 //!
 //! The request check (`witnessed_call_request.sembook`, Lean `RequestRegions.reqBook`) checks a
-//! whole request against its layout, given as hashed arena data, and returns the layout's chain
+//! whole request against its layout, given as hashed arena data, opens the commitment of each
+//! committed hole with its salt (the example's system prompt), and returns the layout's chain
 //! digest as the public root (Lean `reqBook_request`).
 //!
 //! The runs below are written out as the bytes that sit in a request body, escapes included.
@@ -12,8 +13,8 @@
 use dsig_binfield::BinTarget;
 use panzk_zkvm::sem_vm::{SemBinPcsPolicy, SemExecution, SemOutcome, SemProveOptions, SemVmProgram};
 use panzk_zkvm::witnessed_text::{
-    REQUEST_EXAMPLE_BYTES, REQUEST_EXAMPLE_LAYOUT, STREAM_CELL, layout_blocks, layout_digest, request_arena,
-    request_program, str_check_program, text_arena,
+    REQUEST_EXAMPLE_BYTES, REQUEST_EXAMPLE_LAYOUT, REQUEST_EXAMPLE_SALTS, STREAM_CELL, layout_blocks, layout_digest,
+    request_arena, request_program, run_salts, str_check_program, text_arena,
 };
 
 /// A body with the run between `"system":"` and the closing quote; returns the stream and the
@@ -91,9 +92,13 @@ fn str_check_refuses_runs_that_are_not_canonical_strings() {
     assert_eq!(exec(&prog, &stream, pos, 5).statement.outcome, SemOutcome::Ok);
 }
 
-fn exec_request(prog: &SemVmProgram, request: &[u8], blocks: &[[u64; 4]]) -> (SemExecution, u64) {
-    let (arena, lay) = request_arena(prog, request, blocks).unwrap();
+fn exec_request_salted(prog: &SemVmProgram, request: &[u8], blocks: &[[u64; 4]], salts: &[[u8; 32]]) -> (SemExecution, u64) {
+    let (arena, lay) = request_arena(prog, request, blocks, salts).unwrap();
     (prog.execute(0, STREAM_CELL, lay, 1 << 40, [0; 4], arena).unwrap(), lay)
+}
+
+fn exec_request(prog: &SemVmProgram, request: &[u8], blocks: &[[u64; 4]]) -> (SemExecution, u64) {
+    exec_request_salted(prog, request, blocks, &run_salts(REQUEST_EXAMPLE_SALTS).unwrap())
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> usize {
@@ -104,8 +109,13 @@ fn find(hay: &[u8], needle: &[u8]) -> usize {
 fn req_check_accepts_example_request_and_proves() {
     let prog = request_program().unwrap();
     assert_eq!(prog.regions().iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
-        ["req_main", "str_scan_part", "str_scan_full", "str_table", "req_check", "req_lits", "req_runs"]);
+        ["req_main", "str_scan_part", "str_scan_full", "str_table", "req_check", "req_lits", "req_runs",
+            "val_commit", "val_commit_block"]);
     let blocks = layout_blocks(REQUEST_EXAMPLE_LAYOUT).unwrap();
+    // The system prompt's run is committed (`kind` 1) and the others are not.
+    let nl = blocks[0][2] as usize;
+    let kinds: Vec<u64> = blocks[1 + nl..].chunks_exact(2).map(|r| r[0][3]).collect();
+    assert_eq!(kinds, [0, 1, 0]);
     let (e, lay) = exec_request(&prog, REQUEST_EXAMPLE_BYTES, &blocks);
     assert_eq!(e.statement.outcome, SemOutcome::Ok);
     assert_eq!(e.statement.ret0, lay + 4);
@@ -172,4 +182,26 @@ fn req_check_root_is_the_digest_of_the_layout_it_checked() {
     assert_eq!(e.statement.outcome, SemOutcome::Ok);
     assert_eq!(e.statement.settled_root, layout_digest(prog.hash_kind(), [0; 4], &other));
     assert_ne!(e.statement.settled_root, layout_digest(prog.hash_kind(), [0; 4], &blocks));
+}
+
+/// The system prompt is a committed hole: its text in the request and the salt in the arena must
+/// open the commitment in the layout. A canonical one-byte change of the prompt, or another salt,
+/// stops the run; the uncommitted user message may change freely.
+#[test]
+fn req_check_opens_the_committed_system_prompt() {
+    let prog = request_program().unwrap();
+    let blocks = layout_blocks(REQUEST_EXAMPLE_LAYOUT).unwrap();
+    let salts = run_salts(REQUEST_EXAMPLE_SALTS).unwrap();
+    assert_eq!(salts.len(), 3);
+    let mut req = REQUEST_EXAMPLE_BYTES.to_vec();
+    let i = find(&req, b"careful");
+    req[i] = b'C';
+    assert_eq!(exec_request(&prog, &req, &blocks).0.statement.outcome, SemOutcome::Trap);
+    let mut other = salts.clone();
+    other[1][0] ^= 0x01;
+    assert_eq!(exec_request_salted(&prog, REQUEST_EXAMPLE_BYTES, &blocks, &other).0.statement.outcome, SemOutcome::Trap);
+    let mut req = REQUEST_EXAMPLE_BYTES.to_vec();
+    let i = find(&req, b"Summarise");
+    req[i] = b's';
+    assert_eq!(exec_request(&prog, &req, &blocks).0.statement.outcome, SemOutcome::Ok);
 }

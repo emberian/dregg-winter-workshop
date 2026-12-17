@@ -489,7 +489,9 @@ def Holds (P : Primitives) (inst : CallInstance) (w : CallWitness) : Prop :=
     PqTlsn.Spec.Records.commitment PqTlsn.Spec.Records.requestDomain sh.core.sid
       (w.requestRecords.map toU8) = some sh.core.reqCommit ∧
     sh.core.catsCommit = PqTlsn.Spec.Wire.catsCommitment (toU8 w.cats) ∧
-    (∀ i, HoleAgrees P (inst.template.holes i) (w.holeValues i) (w.holeSalts i)) ∧
+    -- every hole of the body's skeleton (the values the body is rendered from) agrees with its view
+    (∀ i, .hole i ∈ inst.template.body.skel →
+      HoleAgrees P (inst.template.holes i) (w.holeValues i) (w.holeSalts i)) ∧
     (∀ i, HeaderSafe (w.credentials i)) ∧
     inst.template.body.NumsOk ∧ inst.template.body.KeysDistinct ∧
     (∃ closing, appStream P false w.cats 0 w.requestRecords = some closing ∧
@@ -524,18 +526,20 @@ theorem witnessed_body_reads_as_template (P : Primitives) (inst : CallInstance) 
 /-- Shown holes hold the shown values, and committed holes hold values whose escaped form opens
 the commitment: the verifier's view of the body pins every shown string exactly. -/
 theorem witnessed_shown_hole (P : Primitives) (inst : CallInstance) (w : CallWitness)
-    (h : Holds P inst w) (i : Nat) (v : Bytes) (hv : inst.template.holes i = .shown v) :
+    (h : Holds P inst w) (i : Nat) (hi : .hole i ∈ inst.template.body.skel) (v : Bytes)
+    (hv : inst.template.holes i = .shown v) :
     w.holeValues i = v := by
   obtain ⟨_, _, _, _, _, _, _, _, _, _, _, hholes, _⟩ := h
-  have := hholes i
+  have := hholes i hi
   rw [hv] at this
   exact this.2.2
 
-/-- Every filled value is valid UTF-8, so the body is (escaping keeps the UTF-8 automaton's
+/-- Every value the body is rendered from is valid UTF-8, so the body is (escaping keeps the UTF-8 automaton's
 state, `utf8Run_esc`). -/
 theorem witnessed_hole_utf8 (P : Primitives) (inst : CallInstance) (w : CallWitness)
-    (h : Holds P inst w) (i : Nat) : Utf8 (esc (w.holeValues i)) := by
+    (h : Holds P inst w) (i : Nat) (hi : .hole i ∈ inst.template.body.skel) :
+    Utf8 (esc (w.holeValues i)) := by
   obtain ⟨_, _, _, _, _, _, _, _, _, _, _, hholes, _⟩ := h
-  exact (utf8_esc_iff _).mpr (hholes i).1
+  exact (utf8_esc_iff _).mpr (hholes i hi).1
 
 end PanZk.WitnessedCall

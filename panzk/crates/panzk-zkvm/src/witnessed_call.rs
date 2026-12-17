@@ -282,8 +282,14 @@ pub struct CallRun {
 /// Lay out the composed book's arena and run it natively: the text regions' transition table at
 /// cell 0, the call advice at [`ROOT_ADVICE`] (`(respAdv, reqAdv)`, `(lay, 0)`), the response and
 /// request areas, the request layout (`blocks`, Lean `RequestRegions.layoutBlocks` of the call
-/// template).
-pub fn execute_call(prog: &SemVmProgram, request: CallSide<'_>, response: CallSide<'_>, blocks: &[[u64; 4]]) -> Result<CallRun, SemVmError> {
+/// template, with each run's salt from `salts`, `witnessed_text::append_layout`).
+pub fn execute_call(
+    prog: &SemVmProgram,
+    request: CallSide<'_>,
+    response: CallSide<'_>,
+    blocks: &[[u64; 4]],
+    salts: &[[u8; 32]],
+) -> Result<CallRun, SemVmError> {
     let table = crate::witnessed_text::transition_table(prog)?;
     let mut ar = Arena(vec![0; 2 * ROOT_ADVICE as usize]);
     for (v, next) in table.iter().enumerate() {
@@ -293,7 +299,7 @@ pub fn execute_call(prog: &SemVmProgram, request: CallSide<'_>, response: CallSi
     ar.cell(0, 0);
     let (resp_adv, resp_stream, _) = append_direction(&mut ar, response.secret, response.records)?;
     let (req_adv, req_stream, _) = append_direction(&mut ar, request.secret, request.records)?;
-    let lay = crate::witnessed_text::append_layout(&mut ar.0, prog.hash_kind(), blocks);
+    let lay = crate::witnessed_text::append_layout(&mut ar.0, prog.hash_kind(), blocks, salts)?;
     ar.set(call, resp_adv, req_adv);
     ar.set(call + 1, lay, 0);
     let execution = prog.execute(CALL_ROOT, call, 0, FUEL, [0; 4], ar.0)?;
