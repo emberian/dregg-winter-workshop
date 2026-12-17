@@ -35,6 +35,11 @@ root = "KatMain"
 name = "dsigc"
 root = "Dsigc"
 
+# The residual-membrane descriptors panzk-zkvm pins (panzk/crates/panzk-zkvm/descriptors/futamura_membrane_*.slbc).
+[[lean_exe]]
+name = "futamura-emit"
+root = "FutamuraEmit"
+
 # Curve circuits and witness recipes for dsig-v2/crates/dsig-curves/artifacts.
 [[lean_exe]]
 name = "dsig-curves-emit"
