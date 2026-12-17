@@ -432,7 +432,7 @@ impl ConservationK4Proof {
         }
         out.blob(&self.opening.to_bytes());
         let mut coprocessors = Vec::new();
-        encode_coprocessor_proofs(&self.word_proof, None, &[], &self.wiring_proof, &mut coprocessors);
+        encode_coprocessor_proofs(&self.word_proof, &[], &[], &self.wiring_proof, &mut coprocessors);
         out.blob(&coprocessors);
         out.finish()
     }
@@ -457,9 +457,9 @@ impl ConservationK4Proof {
         let opening: ZkSlabOpening = get_primitive(&mut r, "conservation opening", ZkSlabOpening::from_bytes)?;
         let encoded = r.blob(MAX_WIRE_BYTES)?;
         r.end()?;
-        let (word_proof, mul_proof, shout_proofs, wiring_proof, rest) =
+        let (word_proof, mul_proofs, shout_proofs, wiring_proof, rest) =
             decode_coprocessor_proofs(encoded).ok_or(WireError::Invalid("conservation coprocessor proofs"))?;
-        if !rest.is_empty() || mul_proof.is_some() || !shout_proofs.is_empty() {
+        if !rest.is_empty() || !mul_proofs.is_empty() || !shout_proofs.is_empty() {
             return invalid("conservation proof carries extra coprocessors");
         }
         let decoded = Self {
@@ -1540,19 +1540,19 @@ fn get_dpwt(r: &mut WireReader<'_>) -> Result<DpwtCheckpointBlock, WireError> {
 fn put_word_bundle_proof(out: &mut WireWriter, proof: &WordBundleZkProof) {
     out.blob(&proof.opening.to_bytes());
     let mut coprocessors = Vec::new();
-    encode_coprocessor_proofs(&proof.word, proof.intmul.as_ref(), &[], &proof.wiring, &mut coprocessors);
+    encode_coprocessor_proofs(&proof.word, proof.intmul.as_slice(), &[], &proof.wiring, &mut coprocessors);
     out.blob(&coprocessors);
 }
 
 fn get_word_bundle_proof(r: &mut WireReader<'_>) -> Result<WordBundleZkProof, WireError> {
     let opening: ZkUniformOpening = get_primitive(r, "tab opening", ZkUniformOpening::from_bytes)?;
     let encoded = r.blob(MAX_WIRE_BYTES)?;
-    let (word, intmul, shout, wiring, rest) =
+    let (word, mut intmul, shout, wiring, rest) =
         decode_coprocessor_proofs(encoded).ok_or(WireError::Invalid("tab coprocessor proofs"))?;
-    if !rest.is_empty() || !shout.is_empty() {
+    if !rest.is_empty() || !shout.is_empty() || intmul.len() > 1 {
         return invalid("tab coprocessor proof shape");
     }
-    Ok(WordBundleZkProof { opening, word, intmul, wiring })
+    Ok(WordBundleZkProof { opening, word, intmul: intmul.pop(), wiring })
 }
 
 fn put_word_bundle_statement(out: &mut WireWriter, statement: &WordBundleStatement) {
