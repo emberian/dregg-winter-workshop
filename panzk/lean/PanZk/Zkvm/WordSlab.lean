@@ -268,4 +268,355 @@ theorem stepLanes_relation {c : WordCircuit} {p : Ports} {extra : List Nat}
       · rintro ⟨w, f, h3, hp⟩
         exact ⟨_, lanes_sound h2 w f h3 _ hp⟩
 
+/-- Every lane witness and every choice of free values is a satisfying witness of the step whose
+ports are the forms' values: the step's extra words need no check of their own. -/
+theorem stepLanes_sound {c : WordCircuit} {p : Ports} {extra : List Nat}
+    {c3 : Circuit} {forms : List PortForm} {kept : Array Nat}
+    (h : stepLanes c p extra = some (c3, forms, kept)) (w f : Nat → BitVec 64)
+    (hw : c3.Sat [] w) :
+    ∃ w', c.Sat w' ∧ (∀ q ∈ p.fixed, w' q.1 = q.2) ∧
+      forms.map (·.eval w f) = (portWords p extra).map w' := by
+  unfold stepLanes at h
+  cases h1 : stepElim c p extra with
+  | none => simp [h1] at h
+  | some q =>
+    obtain ⟨c2, k2⟩ := q
+    cases h2 : lanes (findRoles c2) c2 with
+    | none => simp [h1, h2] at h
+    | some q3 =>
+      obtain ⟨c3', forms', k3⟩ := q3
+      simp only [h1, h2, Option.map_some, Option.some.injEq, Prod.mk.injEq] at h
+      obtain ⟨rfl, rfl, -⟩ := h
+      have hs := lanes_sound h2 w f hw _ rfl
+      unfold stepElim at h1
+      cases h0 : toSlab? c (portWords p extra) (p.fixed.map fixedRow) with
+      | none => simp [h0] at h1
+      | some sc =>
+        simp only [h0, Option.bind_some] at h1
+        have := elimCompact_sound h1 _ _ hs
+        rw [Circuit.sat_base, toSlab?_sat h0, fixedRows_sat] at this
+        obtain ⟨hc, hf, hv⟩ := this
+        exact ⟨_, hc, hf, hv⟩
+
+/-! ## A chain of lanes, and what its receiver checks
+
+A proof of `n` lanes of the lane form shows each lane's rows (`c3.Sat [] (w u)`), links the state
+positions that are lane words from each lane to the next, binds lane 0's input words to the start
+state, the last lane's output words to the end state and every lane's published words to its row
+of the published table. Constant and free positions are no lane word, so the receiver checks them
+itself, on the emitted forms and the statement it is given:
+
+* `chainOk`: each state position is a lane word on both sides, one constant on both sides, or one
+  free value on both sides (a state word the step passes through);
+* `receiverOk`: a constant state position holds its constant at the start and at the end; a free
+  value a state position names holds the start's value (at the first position naming it) at every
+  state position naming it, at the start and the end, and at every lane's published positions
+  naming it; a free value only published positions name holds one value within each lane; a
+  constant published position holds its constant in every lane.
+
+`stepLanes_chain`: then lane `u` is a step of `Relation c p` from `boundary u` to `boundary (u + 1)`,
+publishing its row of the table; `boundary 0` is the start and `boundary n` the end. -/
+
+/-- Port position `k`'s form. -/
+def formAt (forms : List PortForm) (k : Nat) : PortForm := forms.getD k (.const 0)
+
+/-- Each state position `j < a` is a word on both sides, one constant on both sides, or one free
+value on both sides (input at `j`, output at `a + b + j`). -/
+def chainOk (forms : List PortForm) (a b : Nat) : Bool :=
+  (List.range a).all fun j =>
+    match formAt forms j, formAt forms (a + b + j) with
+    | .word _, .word _ => true
+    | .const c, .const d => c == d
+    | .free v, .free v' => v == v'
+    | _, _ => false
+
+/-- The first input state position naming free value `v`. -/
+def throughPos (forms : List PortForm) (a v : Nat) : Option Nat :=
+  (List.range a).find? fun j => formAt forms j == .free v
+
+/-- The first published position naming free value `v`. -/
+def ownPos (forms : List PortForm) (a b v : Nat) : Option Nat :=
+  (List.range b).find? fun k => formAt forms (a + k) == .free v
+
+/-- The free values of a lane publishing `x`: a value a state position names is the start's at the
+first such position; a value only published positions name is the lane's at the first. -/
+def laneFree (forms : List PortForm) (a b : Nat) (start x : List (BitVec 64)) (v : Nat) :
+    BitVec 64 :=
+  match throughPos forms a v with
+  | some j => start.getD j 0
+  | none =>
+    match ownPos forms a b v with
+    | some k => x.getD k 0
+    | none => 0
+
+/-- What the receiver checks itself, given the start and end states and each lane's published
+words: the positions that are no lane word. -/
+def receiverOk (forms : List PortForm) (a b : Nat) (start stop : List (BitVec 64))
+    (xs : List (List (BitVec 64))) : Bool :=
+  (List.range a).all (fun j =>
+    match formAt forms j with
+    | .word _ => true
+    | .const c => start.getD j 0 == c && stop.getD j 0 == c
+    | .free v => start.getD j 0 == laneFree forms a b start [] v &&
+        stop.getD j 0 == laneFree forms a b start [] v) &&
+  xs.all fun x => (List.range b).all fun k =>
+    match formAt forms (a + k) with
+    | .word _ => true
+    | .const c => x.getD k 0 == c
+    | .free v => x.getD k 0 == laneFree forms a b start x v
+
+/-- The state between lane `u - 1` and lane `u` of `n` lanes: the start, the end, or lane `u`'s
+input positions. -/
+def boundary (forms : List PortForm) (a b n : Nat) (start stop : List (BitVec 64))
+    (w : Nat → Nat → BitVec 64) (u : Nat) : List (BitVec 64) :=
+  if u = 0 then start
+  else if u = n then stop
+  else (List.range a).map fun j => (formAt forms j).eval (w u) (laneFree forms a b start [])
+
+theorem chainOk_pair {forms : List PortForm} {a b : Nat} (h : chainOk forms a b = true) {j : Nat}
+    (hj : j < a) :
+    (∃ i o, formAt forms j = .word i ∧ formAt forms (a + b + j) = .word o) ∨
+    (∃ c, formAt forms j = .const c ∧ formAt forms (a + b + j) = .const c) ∨
+    (∃ v, formAt forms j = .free v ∧ formAt forms (a + b + j) = .free v) := by
+  unfold chainOk at h
+  rw [List.all_eq_true] at h
+  have := h j (List.mem_range.2 hj)
+  revert this
+  generalize formAt forms j = x
+  generalize formAt forms (a + b + j) = y
+  cases x <;> cases y <;> simp <;> exact fun e => e.symm
+
+theorem laneFree_through {forms : List PortForm} {a b j v : Nat} (hj : j < a)
+    (hf : formAt forms j = .free v) (start x y : List (BitVec 64)) :
+    laneFree forms a b start x v = laneFree forms a b start y v := by
+  unfold laneFree
+  cases ht : throughPos forms a v with
+  | some _ => rfl
+  | none =>
+    exfalso
+    unfold throughPos at ht
+    rw [List.find?_eq_none] at ht
+    exact ht j (List.mem_range.2 hj) (by simp [hf])
+
+theorem receiverOk_state {forms : List PortForm} {a b : Nat} {start stop : List (BitVec 64)}
+    {xs : List (List (BitVec 64))} (h : receiverOk forms a b start stop xs = true) {j : Nat}
+    (hj : j < a) :
+    (∀ c, formAt forms j = .const c → start.getD j 0 = c ∧ stop.getD j 0 = c) ∧
+    (∀ v, formAt forms j = .free v →
+      start.getD j 0 = laneFree forms a b start [] v ∧
+        stop.getD j 0 = laneFree forms a b start [] v) := by
+  unfold receiverOk at h
+  simp only [Bool.and_eq_true, List.all_eq_true, List.mem_range] at h
+  have := h.1 j hj
+  refine ⟨fun c hc => ?_, fun v hv => ?_⟩
+  · rw [hc] at this; simpa using this
+  · rw [hv] at this; simpa using this
+
+theorem receiverOk_pub {forms : List PortForm} {a b : Nat} {start stop : List (BitVec 64)}
+    {xs : List (List (BitVec 64))} (h : receiverOk forms a b start stop xs = true)
+    {x : List (BitVec 64)} (hx : x ∈ xs) {k : Nat} (hk : k < b) :
+    (∀ c, formAt forms (a + k) = .const c → x.getD k 0 = c) ∧
+    (∀ v, formAt forms (a + k) = .free v → x.getD k 0 = laneFree forms a b start x v) := by
+  unfold receiverOk at h
+  simp only [Bool.and_eq_true, List.all_eq_true, List.mem_range] at h
+  have := h.2 x hx k hk
+  refine ⟨fun c hc => ?_, fun v hv => ?_⟩
+  · rw [hc] at this; simpa using this
+  · rw [hv] at this; simpa using this
+
+theorem getD_eq {l : List (BitVec 64)} {j : Nat} (h : j < l.length) : l.getD j 0 = l[j] := by
+  simp [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem h]
+
+theorem boundary_length {forms : List PortForm} {a b n : Nat} {start stop : List (BitVec 64)}
+    {w : Nat → Nat → BitVec 64} (hstart : start.length = a) (hstop : stop.length = a) (u : Nat) :
+    (boundary forms a b n start stop w u).length = a := by
+  unfold boundary
+  split
+  · exact hstart
+  · split
+    · exact hstop
+    · simp
+
+/-- **The ports of a lane in a chain.** With the receiver's checks and the proof's links and
+bindings, lane `u`'s forms, its free values those of `laneFree` on its published words, give
+`boundary u` at its input positions, its published words, and `boundary (u + 1)` at its output
+positions. -/
+theorem chain_ports {forms : List PortForm} {a b : Nat} {start stop : List (BitVec 64)}
+    {xs : List (List (BitVec 64))} {w : Nat → Nat → BitVec 64}
+    (shape : chainOk forms a b = true) (recv : receiverOk forms a b start stop xs = true)
+    (hstart : start.length = a) (hstop : stop.length = a) (hxs : ∀ x ∈ xs, x.length = b)
+    (link : ∀ u, u + 1 < xs.length → ∀ j, j < a → ∀ i o, formAt forms j = .word i →
+      formAt forms (a + b + j) = .word o → w (u + 1) i = w u o)
+    (pubs : ∀ u (hu : u < xs.length), ∀ k, k < b → ∀ i, formAt forms (a + k) = .word i →
+      w u i = xs[u].getD k 0)
+    (first : ∀ j, j < a → ∀ i, formAt forms j = .word i → w 0 i = start.getD j 0)
+    (last : ∀ j, j < a → ∀ o, formAt forms (a + b + j) = .word o →
+      w (xs.length - 1) o = stop.getD j 0)
+    {u : Nat} (hu : u < xs.length) :
+    (List.range a).map (fun j => (formAt forms j).eval (w u) (laneFree forms a b start xs[u])) =
+        boundary forms a b xs.length start stop w u ∧
+      (List.range b).map (fun k =>
+        (formAt forms (a + k)).eval (w u) (laneFree forms a b start xs[u])) = xs[u] ∧
+      (List.range a).map (fun j =>
+        (formAt forms (a + b + j)).eval (w u) (laneFree forms a b start xs[u])) =
+        boundary forms a b xs.length start stop w (u + 1) := by
+  have hxu : xs[u].length = b := hxs _ (List.getElem_mem _)
+  refine ⟨?_, ?_, ?_⟩
+  · apply List.ext_getElem
+    · simp [boundary_length hstart hstop]
+    · intro j h1 _
+      have hj : j < a := by simpa using h1
+      simp only [List.getElem_map, List.getElem_range]
+      by_cases hu0 : u = 0
+      · subst hu0
+        simp only [boundary, ↓reduceIte]
+        rw [← getD_eq (by omega)]
+        have R := receiverOk_state recv hj
+        cases hf : formAt forms j with
+        | word i => exact first j hj i hf
+        | const c => exact (R.1 c hf).1.symm
+        | free v =>
+          simp only [PortForm.eval]
+          rw [laneFree_through hj hf start _ [], (R.2 v hf).1]
+      · have hun : u ≠ xs.length := by omega
+        simp only [boundary, hu0, hun, ↓reduceIte, List.getElem_map, List.getElem_range]
+        cases hf : formAt forms j with
+        | word i => rfl
+        | const c => rfl
+        | free v => exact laneFree_through hj hf start _ []
+  · apply List.ext_getElem
+    · simp [hxu]
+    · intro k h1 _
+      have hk : k < b := by simpa using h1
+      simp only [List.getElem_map, List.getElem_range]
+      rw [← getD_eq (by omega)]
+      have R := receiverOk_pub recv (List.getElem_mem hu) hk
+      cases hf : formAt forms (a + k) with
+      | word i => exact pubs u hu k hk i hf
+      | const c => exact (R.1 c hf).symm
+      | free v => exact (R.2 v hf).symm
+  · have R := fun {j} (hj : j < a) => receiverOk_state recv hj
+    by_cases hn : u + 1 = xs.length
+    · have hB : boundary forms a b xs.length start stop w (u + 1) = stop := by
+        simp only [boundary, Nat.add_one_ne_zero, ↓reduceIte]; simp only [hn, ↓reduceIte]
+      rw [hB]
+      apply List.ext_getElem
+      · simp [hstop]
+      · intro j h1 _
+        have hj : j < a := by simpa using h1
+        simp only [List.getElem_map, List.getElem_range]
+        rw [← getD_eq (by omega)]
+        rcases chainOk_pair shape hj with ⟨i, o, hi, ho⟩ | ⟨c, hi, ho⟩ | ⟨v, hi, ho⟩
+        · rw [ho]
+          have := last j hj o ho
+          rwa [show xs.length - 1 = u by omega] at this
+        · rw [ho]; exact ((R hj).1 c hi).2.symm
+        · rw [ho]
+          simp only [PortForm.eval]
+          rw [laneFree_through hj hi start _ [], ((R hj).2 v hi).2]
+    · have hB : boundary forms a b xs.length start stop w (u + 1) =
+          (List.range a).map fun j =>
+            (formAt forms j).eval (w (u + 1)) (laneFree forms a b start []) := by
+        simp only [boundary, Nat.add_one_ne_zero, ↓reduceIte]; simp only [hn, ↓reduceIte]
+      rw [hB]
+      apply List.ext_getElem
+      · simp
+      · intro j h1 _
+        have hj : j < a := by simpa using h1
+        simp only [List.getElem_map, List.getElem_range]
+        rcases chainOk_pair shape hj with ⟨i, o, hi, ho⟩ | ⟨c, hi, ho⟩ | ⟨v, hi, ho⟩
+        · rw [hi, ho]
+          exact (link u (by omega) j hj i o hi ho).symm
+        · rw [hi, ho]; rfl
+        · rw [hi, ho]
+          exact laneFree_through hj hi start _ []
+
+theorem portWords_get {p : Ports} {extra : List Nat} {g : PortForm → BitVec 64}
+    {w' : Nat → BitVec 64} {forms : List PortForm}
+    (H : forms.map g = (portWords p extra).map w') {k : Nat}
+    (hk : k < (portWords p extra).length) :
+    g (formAt forms k) = w' (portWords p extra)[k] := by
+  have hl : forms.length = (portWords p extra).length := by
+    simpa using congrArg List.length H
+  have e := congrArg (fun l => l[k]?) H
+  simp only [List.getElem?_map, List.getElem?_eq_getElem hk,
+    List.getElem?_eq_getElem (hl ▸ hk), Option.map_some, Option.some.injEq] at e
+  rw [← e, formAt, getD_eq_forms (hl ▸ hk)]
+where
+  getD_eq_forms {k : Nat} (h : k < forms.length) : forms.getD k (.const 0) = forms[k] := by
+    simp [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem h]
+
+/-- **A chain of lanes of the lane form is a chain of steps.** `n = xs.length` lanes, lane `u`
+publishing `xs[u]`: lane `u` is a step of `Relation c p` from `boundary u` to `boundary (u + 1)`
+publishing `xs[u]`, where `boundary 0` is the start and `boundary n` the end.
+
+Who discharges each hypothesis: `h`, the emitter, which writes the lane circuit and its forms only
+when `stepLanes` returns them; `shape` and `recv`, the receiver, which evaluates `chainOk` on the
+emitted forms and `receiverOk` on them and the statement it is given (start, end, the published
+words of every lane); `hstart`, `hstop`, `hxs`, the receiver's statement's shape; `sat`, the lane
+proof of the rows (one SIMD word-AND proof of all lanes); `link`, the adjacent link from each lane's
+output words to the next lane's input words, at the state positions that are words on both sides;
+`pubs`, the link of each lane's published words to its row of the published table; `first` and
+`last`, the links of lane 0's input words to the start and of the last lane's output words to the
+end. -/
+theorem stepLanes_chain {c : WordCircuit} {p : Ports} {extra : List Nat}
+    {c3 : Circuit} {forms : List PortForm} {kept : Array Nat}
+    (h : stepLanes c p extra = some (c3, forms, kept)) {a b : Nat}
+    (ha : p.stateIn.length = a) (hb : p.pub.length = b) (hio : p.stateOut.length = a)
+    {start stop : List (BitVec 64)} {xs : List (List (BitVec 64))} {w : Nat → Nat → BitVec 64}
+    (shape : chainOk forms a b = true) (recv : receiverOk forms a b start stop xs = true)
+    (hstart : start.length = a) (hstop : stop.length = a) (hxs : ∀ x ∈ xs, x.length = b)
+    (sat : ∀ u, u < xs.length → c3.Sat [] (w u))
+    (link : ∀ u, u + 1 < xs.length → ∀ j, j < a → ∀ i o, formAt forms j = .word i →
+      formAt forms (a + b + j) = .word o → w (u + 1) i = w u o)
+    (pubs : ∀ u (hu : u < xs.length), ∀ k, k < b → ∀ i, formAt forms (a + k) = .word i →
+      w u i = xs[u].getD k 0)
+    (first : ∀ j, j < a → ∀ i, formAt forms j = .word i → w 0 i = start.getD j 0)
+    (last : ∀ j, j < a → ∀ o, formAt forms (a + b + j) = .word o →
+      w (xs.length - 1) o = stop.getD j 0)
+    (u : Nat) (hu : u < xs.length) :
+    Relation c p (boundary forms a b xs.length start stop w u) xs[u]
+      (boundary forms a b xs.length start stop w (u + 1)) := by
+  obtain ⟨P1, P2, P3⟩ :=
+    chain_ports shape recv hstart hstop hxs link pubs first last hu
+  obtain ⟨w', hc, hf, H⟩ :=
+    stepLanes_sound h (w u) (laneFree forms a b start xs[u]) (sat u hu)
+  have hlen : (portWords p extra).length = a + b + a + extra.length := by
+    simp [portWords, ha, hb, hio]; omega
+  refine ⟨w', hc, hf, ?_, ?_, ?_⟩
+  · rw [← P1]
+    apply List.ext_getElem
+    · simp [ha]
+    · intro j h1 h2
+      have hj : j < a := by simpa [ha] using h1
+      simp only [List.getElem_map, List.getElem_range]
+      rw [portWords_get H (by omega)]
+      congr 1
+      simp only [portWords]
+      rw [List.getElem_append_left (by first | omega | (simp; omega)), List.getElem_append_left (by first | omega | (simp; omega)),
+        List.getElem_append_left (by first | omega | (simp; omega))]
+  · rw [← P2]
+    apply List.ext_getElem
+    · simp [hb]
+    · intro k h1 h2
+      have hk : k < b := by simpa [hb] using h1
+      simp only [List.getElem_map, List.getElem_range]
+      rw [portWords_get H (by omega)]
+      congr 1
+      simp only [portWords]
+      rw [List.getElem_append_left (by first | omega | (simp; omega)), List.getElem_append_left (by first | omega | (simp; omega)),
+        List.getElem_append_right (by first | omega | (simp; omega))]
+      simp [ha]
+  · rw [← P3]
+    apply List.ext_getElem
+    · simp [hio]
+    · intro j h1 h2
+      have hj : j < a := by simpa [hio] using h1
+      simp only [List.getElem_map, List.getElem_range]
+      rw [portWords_get H (by omega)]
+      congr 1
+      simp only [portWords]
+      rw [List.getElem_append_left (by first | omega | (simp; omega)), List.getElem_append_right (by first | omega | (simp; omega))]
+      simp [ha, hb]
+
 end PanZk.Zkvm.WordSlab
