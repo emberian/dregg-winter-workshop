@@ -426,7 +426,7 @@ def Ran (elf : ByteArray) (s x t : List Word) : Prop :=
         Input n out.mem.input.data t x ∧
         ∀ j, ¬within64 160 j → ¬within64 10664 j → out.mem.input.data.get! j = b.get! j
 
-variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {k : Keys ι} {p : Play ι}
+variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {k : PanZk.Zkvm.CycleKeyList.KeyList ι} {p : Play ι}
   {e : Experiment A ι} {a : A} {f : Frame} {κ : Kind}
   {count : PanZk.Zkvm.CycleCounter.Counter} {coins : List PanZk.Zkvm.LineFold.E}
 
