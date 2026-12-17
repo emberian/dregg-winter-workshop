@@ -190,13 +190,13 @@ fn two_children_share_one_opening() {
     let twice = open(&[&children[0], &children[0]]);
     assert!(receive(&layout, &both, &twice).is_err());
 
-    // A child whose table is not what its Keccak proof says: its coprocessor replay passes (its
-    // claims are false of the table) and only the opening can notice. Deferring the opening
-    // must not lose that.
+    // A child whose table is not what its Keccak proof says (one output bit differs): the
+    // receiver does not accept the pair. With this prover the claim batch, computed from the
+    // table, already disagrees with the Keccak proof's claims at replay; the opening-level
+    // checks are those of `pcs::forest::tests`.
     let wrong = prove_child(&layout, table(&layout, &mut rng, true), b"w", &mut rng);
     let proof = open(&[&children[0], &wrong]);
     let (sw, rw) = view(&wrong);
     let pair = [both[0], (&sw[..], &rw, &wrong.gkr, &wrong.deferred)];
-    assert!(replay_child(&layout, &sw, &rw, &wrong.gkr, wrong.deferred.batch.as_ref()).is_ok());
-    assert!(receive(&layout, &pair, &proof).is_err(), "the shared opening binds each child's claims to its own table");
+    assert!(receive(&layout, &pair, &proof).is_err());
 }
