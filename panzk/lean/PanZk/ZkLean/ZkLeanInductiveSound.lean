@@ -388,7 +388,7 @@ theorem zlIndExprPosSrc_eval_sound
   apply evalSrc_of_opsBWP0 zlIndExprPosSrc (by decide +kernel) mem sponge CallOk
     a0 ctxPtr fuelIn rs
     (fun ret => ValidIndExprPosStep mem a0 ctxPtr ret CallOk) ?_ hok hlog
-  sop_bvcgen
+  sop_bvcgen (kernel)
   sop_norm_traps
   dsimp only [ValidIndExprPosStep, readHash4Ind]
   refine ⟨?_, _, _, _, ‹CallOk ⟨12#64, a0 &&& 0xFFFFFFFF#64, (mem ctxPtr).1, _, _, _, 0#64, []⟩›,
@@ -535,7 +535,7 @@ theorem zlIndMerkleFoldSrc_eval_sound
   apply evalSrc_of_opsBWP0 zlIndMerkleFoldSrc (by decide +kernel) mem sponge CallOk
     a0 stPtr fuelIn rs
     (fun ret => ValidIndMerkleFoldStep mem sponge a0 stPtr ret CallOk) ?_ hok hlog
-  sop_bvcgen
+  sop_bvcgen (kernel)
   sop_norm_traps
   dsimp only [ValidIndMerkleFoldStep, readHash4Ind, SpongeHash8]
   refine ⟨?_, ?_, ?_⟩
@@ -662,7 +662,7 @@ theorem zlIndCheckCtorSrc_eval_sound
   apply evalSrc_of_opsBWP0 zlIndCheckCtorSrc (by decide +kernel) mem sponge CallOk
     a0 stPtr fuelIn rs
     (fun ret => ValidIndCheckCtorStep mem a0 stPtr ret CallOk) ?_ hok hlog
-  sop_bvcgen
+  sop_bvcgen (kernel)
   sop_norm_traps
   dsimp only [ValidIndCheckCtorStep, readHash4Ind]
   refine ⟨?_, ?_, ?_, ?_⟩
@@ -755,7 +755,7 @@ theorem zlIndCheckMinorRhsSrc_eval_sound
   apply evalSrc_of_opsBWP0 zlIndCheckMinorRhsSrc (by decide +kernel) mem sponge CallOk
     a0 stPtr fuelIn rs
     (fun ret => ValidIndCheckMinorRhsStep mem a0 stPtr ret CallOk) ?_ hok hlog
-  sop_bvcgen
+  sop_bvcgen (kernel)
   sop_norm_traps
   dsimp only [ValidIndCheckMinorRhsStep, readHash4Ind]
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
@@ -842,7 +842,7 @@ theorem zlIndCheckRecInstSrc_eval_sound
   apply evalSrc_of_opsBWP0 zlIndCheckRecInstSrc (by decide +kernel) mem sponge CallOk
     a0 stPtr fuelIn rs
     (fun ret => ValidIndCheckRecInstStep mem a0 stPtr ret CallOk) ?_ hok hlog
-  sop_bvcgen
+  sop_bvcgen (kernel)
   sop_norm_traps
   dsimp only [ValidIndCheckRecInstStep, readHash4Ind]
   refine ⟨?_, rfl, ?_, ?_⟩
