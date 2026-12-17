@@ -22,7 +22,7 @@ const CONSERVATION_K4_WPROG: &[u8] =
 
 /// Expected SHA-256 of `PanZk.Layerless.WprgEmit.conservationKernelWprg` (`28,246 B`).
 const EXPECTED_SHA256: &str =
-    "295bc340fe68b922b39a4df79a48f4fe00994728b1ec18f1e5881ee74c6d2d73";
+    "d80cb7cbe89e8875738aeab4cf136c5ea129495c235aab2e92f070d1ef650fef";
 
 const PROTOCOL: &[u8] = b"dsig-slab/conservation-k4-byte-identity/v1";
 
@@ -195,7 +195,7 @@ const WRAP64_INFLATION_ENV: [u64; 25] = [
 
 #[test]
 fn lean_conservation_k4_wprog_byte_identity_and_shape() {
-    assert_eq!(CONSERVATION_K4_WPROG.len(), 28_246, "exact Lean conservationKernelWprg byte size");
+    assert_eq!(CONSERVATION_K4_WPROG.len(), 13_858, "exact Lean conservationKernelWprg byte size");
     assert_eq!(
         hex_lower(&sha256(CONSERVATION_K4_WPROG)),
         EXPECTED_SHA256,
@@ -207,12 +207,12 @@ fn lean_conservation_k4_wprog_byte_identity_and_shape() {
     let sys = WordSystem::from_bytes(CONSERVATION_K4_WPROG)
         .expect("WordSystem::from_bytes auto-detects Lean WPRG v1 bytes");
 
-    // Matches `PanZk.Layerless.WprgEmit.conservationCircuit_shape`.
-    assert_eq!(bundle.num_words(), 465);
+    // Matches the `#guard` on `conservationCircuit` in `PanZk.Layerless.WprgEmit`.
+    assert_eq!(bundle.num_words(), 247);
     assert_eq!(bundle.input_words, 25);
-    assert_eq!(bundle.output_offset, 440);
+    assert_eq!(bundle.output_offset, 222);
     assert_eq!(bundle.output_words, 25);
-    assert_eq!(bundle.and_system.num_rows(), 440);
+    assert_eq!(bundle.and_system.num_rows(), 222);
     assert!(bundle.mul_rows.is_empty());
     assert_eq!(bundle.and_system, sys);
 

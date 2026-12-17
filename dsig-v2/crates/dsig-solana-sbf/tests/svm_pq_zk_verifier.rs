@@ -194,7 +194,7 @@ const CONSERVATION_K4_WPROG: &[u8] =
     include_bytes!("../../../../panzk/crates/panzk-zkvm/artifacts/conservation_k4.wprog");
 
 const CONSERVATION_K4_SHA256: &str =
-    "295bc340fe68b922b39a4df79a48f4fe00994728b1ec18f1e5881ee74c6d2d73";
+    "d80cb7cbe89e8875738aeab4cf136c5ea129495c235aab2e92f070d1ef650fef";
 
 /// `STEP_WPRG_WEIGHTS` row chunk keeping each crank over the 440-row kernel under `1.4M CU`.
 const CONSERVATION_K4_ROW_CHUNK: u16 = 224;
@@ -229,10 +229,10 @@ fn conservation_k4_wprg() -> WprgView<'static> {
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
     assert_eq!(hex, CONSERVATION_K4_SHA256, "conservation_k4.wprog must be Lean's conservationKernelWprg");
     let wprg = WprgView::parse(CONSERVATION_K4_WPROG).expect("Lean WPRG v1 bytes parse");
-    // `PanZk.Layerless.WprgEmit.conservationCircuit_shape`.
+    // The `#guard` on `conservationCircuit` in `PanZk.Layerless.WprgEmit`.
     assert_eq!(
         (wprg.num_words, wprg.input_words, wprg.output_offset, wprg.output_words, wprg.num_and_rows),
-        (465, 25, 440, 25, 440)
+        (247, 25, 222, 25, 222)
     );
     wprg
 }

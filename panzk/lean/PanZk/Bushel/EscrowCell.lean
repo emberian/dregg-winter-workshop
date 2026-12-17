@@ -227,4 +227,13 @@ theorem receipt_conserves
 
 #assert_std_axioms relation_step history kept_step run_conserves vacant_of_zeros receipt_conserves
 
+
+/-- The counters of the class's circuit fit 32 bits: one number read off its entry statement. -/
+theorem circuit_cost : progWordCost cls.K.sg cls.padded < 2 ^ 32 := by decide +kernel
+
+/-- The class's circuit fits the `WPRG` format, so its emitted bytes decode to it. -/
+theorem circuit_fits : cls.circuit.FitsU32 := cls.circuit_fits circuit_cost
+
+#assert_std_axioms circuit_fits
+
 end PanZk.Bushel.Escrow

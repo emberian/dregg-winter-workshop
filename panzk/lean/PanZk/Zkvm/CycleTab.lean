@@ -277,13 +277,13 @@ def portsAt (out : Nat) : Ports where
     (21, 0#64), (30, 0#64), (31, 0#64), (32, 0#64), (33, 0#64), (34, 4#64), (35, 1#64),
     (36, 0#64), (37, 0#64), (38, 0#64), (39, 0#64), (out + 37, 1#64)]
 
-/-- The first output port of the emitted circuit. -/
-def out : Nat := circuit.outputOffset
-
-/-- The ports of the registered tab step. `CycleTabEmit` writes them as
+/-- The ports of the registered tab step, its output ports starting at the
+    circuit's first output word. `CycleTabEmit` writes them as
     `panzk-zkvm/artifacts/tab_step.ports`, the file
-    `word_ivc::cycle::tab_steps` registers. -/
-def ports : Ports := portsAt out
+    `word_ivc::cycle::tab_steps` registers. Proofs name that word as
+    `circuit.outputOffset` itself: a definition equal to it would ask the
+    kernel to compare the two by evaluating the circuit. -/
+def ports : Ports := portsAt circuit.outputOffset
 
 private abbrev padded : BushelProg := padProg .small tabStepProg
 
@@ -393,15 +393,18 @@ private theorem cells_sound (o : Nat) (w : Nat → BitVec 64) (s : TabState)
 theorem tabStep_sound (w : Nat → BitVec 64) (sat : circuit.Sat w)
     (fixed : ∀ q ∈ ports.fixed, w q.1 = q.2) :
     ∃ op, opOf (w 0) (w 1) = some op ∧
-      [w (out + 22), w (out + 23), w (out + 24), w (out + 25), w (out + 26), w (out + 27),
-          w (out + 28), w (out + 29)] =
+      [w (circuit.outputOffset + 22), w (circuit.outputOffset + 23),
+          w (circuit.outputOffset + 24), w (circuit.outputOffset + 25),
+          w (circuit.outputOffset + 26), w (circuit.outputOffset + 27),
+          w (circuit.outputOffset + 28), w (circuit.outputOffset + 29)] =
         tabCells (stateAfter ⟨w 22, w 23, w 24, w 25, w 26, w 27, w 28, w 29⟩
           (tabStep (wordCtx (w 2) (w 3) (w 4) (w 5) (w 6))
             ⟨w 22, w 23, w 24, w 25, w 26, w 27, w 28, w 29⟩ op)) ∧
-      [w (out + 30), w (out + 31), w (out + 32), w (out + 33)] =
+      [w (circuit.outputOffset + 30), w (circuit.outputOffset + 31),
+          w (circuit.outputOffset + 32), w (circuit.outputOffset + 33)] =
         resultWords (tabStep (wordCtx (w 2) (w 3) (w 4) (w 5) (w 6))
           ⟨w 22, w 23, w 24, w 25, w 26, w 27, w 28, w 29⟩ op) := by
-  obtain ⟨given, one⟩ := ports_in out w fixed
+  obtain ⟨given, one⟩ := ports_in circuit.outputOffset w fixed
   have hin : ∀ i : Fin (nPortsP (progLayout tabStepSg padded)),
       (w i.val).toNat = encodeP (progLayout tabStepSg padded)
         (progIn [w 0, w 1, w 2, w 3, w 4, w 5, w 6]
@@ -420,7 +423,10 @@ theorem tabStep_sound (w : Nat → BitVec 64) (sat : circuit.Sat w)
   have offset : (progCircuit tabStepSg padded).outputOffset = circuit.outputOffset :=
     congrArg WordCircuit.outputOffset circuit_eq.symm
   rw [padded_layout, run, run_words, offset] at rv mem
-  unfold out at one ⊢
+  -- The returned word's port is `37` before the offset becomes a variable: the kernel compares
+  -- `o + (nPorts _ + 1)` with `o + 37` by evaluating `o`, which with `o` the circuit's offset
+  -- means compiling the circuit.
+  rw [show nPorts ⟨22, 12, tabBase⟩ + 1 = 37 from rfl] at rv
   -- From here the offset is a variable: no step may evaluate the circuit.
   generalize circuit.outputOffset = o at one rv mem ⊢
   exact cells_sound o w _ _ _ _ _ _ _ _ one rv mem

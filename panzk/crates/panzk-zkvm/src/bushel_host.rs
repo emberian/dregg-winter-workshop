@@ -1375,13 +1375,13 @@ pub const TAB_NARGS: usize = 7;
 const TAB_NCELLS: usize = 10;
 pub(crate) const TAB_FUEL: u64 = 4;
 
-/// Exact Lean-emitted `WPRG` v1 bytes for `PanZk.Bushel.Examples.tabProg` (`95,092 B`),
+/// Exact Lean-emitted `WPRG` v1 bytes for `PanZk.Bushel.Examples.tabProg` (`39,784 B`),
 /// emitted by `panzk-cycle-tab-emit`.
 pub const TAB_ESCROW_WPROG_BYTES: &[u8] = include_bytes!("../artifacts/tab_escrow.wprog");
 
 /// Pinned SHA-256 hex digest of [`TAB_ESCROW_WPROG_BYTES`].
 pub const TAB_ESCROW_WPROG_SHA256: &str =
-    "a5c8927bd8594fecf46affa5fd341699274e799188dd9c2f5c65ae03e3506c62";
+    "ff9758e3282b555210e73f534b74093ddaf1db2212de5c36a9a4922ad013c013";
 
 static DEFAULT_TAB_CIRCUIT: OnceLock<Result<TabCircuit, HostError>> = OnceLock::new();
 
@@ -1395,12 +1395,12 @@ pub const TAB_STEP_NCELLS: usize = 12;
 pub const TAB_STEP_NVARS: usize = 22;
 
 /// Exact Lean-emitted `WPRG` v1 bytes for `PanZk.Bushel.Examples.tabStepProg`, the whole tab
-/// escrow step with its refusal reason (`104,446 B`), emitted by `panzk-cycle-tab-emit`.
+/// escrow step with its refusal reason (`43,132 B`), emitted by `panzk-cycle-tab-emit`.
 pub const TAB_STEP_WPROG_BYTES: &[u8] = include_bytes!("../artifacts/tab_step.wprog");
 
 /// Pinned SHA-256 hex digest of [`TAB_STEP_WPROG_BYTES`].
 pub const TAB_STEP_WPROG_SHA256: &str =
-    "154a60614c1a08c51cab0f1345554286e2f0b6d6e9b37bc3efe90dcac09e881c";
+    "8ea365bd1989f5ce2bdfe5c4ebef85593847b5ab9df8572f04c7edd12bd5635a";
 
 static TAB_STEP_CIRCUIT: OnceLock<TabStepCircuit> = OnceLock::new();
 
@@ -6784,8 +6784,8 @@ mod tests {
     fn default_pinned_tab_circuit_matches_tab_step_and_proves_zk() {
         let circuit = TabCircuit::default_pinned().expect("load pinned Lean tab_escrow.wprog");
         assert_eq!(circuit.nvars(), 20);
-        assert_eq!(circuit.bundle().system.word_count, 1_520);
-        assert_eq!(circuit.bundle().system.num_rows(), 1_484);
+        assert_eq!(circuit.bundle().system.word_count, 682);
+        assert_eq!(circuit.bundle().system.num_rows(), 646);
         let cached = TabCircuit::default_pinned().unwrap();
         assert!(std::ptr::eq(circuit.bundle(), cached.bundle()));
 
@@ -6833,12 +6833,12 @@ mod tests {
     #[test]
     fn pinned_tab_step_circuit_loads() {
         assert_eq!(hex_lower(&sha256(TAB_STEP_WPROG_BYTES)), TAB_STEP_WPROG_SHA256);
-        assert_eq!(TAB_STEP_WPROG_BYTES.len(), 104_446);
+        assert_eq!(TAB_STEP_WPROG_BYTES.len(), 43_132);
         let circuit = TabStepCircuit::pinned();
-        // `panzk-cycle-tab-emit sizes`: nvars = 22, ncells = 12, 40 ports, 1,641 rows.
+        // `panzk-cycle-tab-emit sizes`: nvars = 22, ncells = 12, 40 ports, 712 rows.
         assert_eq!(circuit.nvars(), 22);
-        assert_eq!(circuit.bundle.system.word_count, 1_681);
-        assert_eq!(circuit.bundle.system.num_rows(), 1_641);
+        assert_eq!(circuit.bundle.system.word_count, 752);
+        assert_eq!(circuit.bundle.system.num_rows(), 712);
         // The proving circuit's bytes are not a total step (ten cells): refused at load.
         assert!(TabStepCircuit::from_wprg_bytes(TAB_ESCROW_WPROG_BYTES).is_err());
         assert!(TabStepCircuit::from_wprg_bytes(&TAB_STEP_WPROG_BYTES[..35]).is_err());

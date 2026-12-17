@@ -1,6 +1,6 @@
 //! The Bushel tab escrow as the step of the recursive cycle.
 //!
-//! The step program is `tab_step.wprog`, the 1,681-word, 1,641-row circuit
+//! The step program is `tab_step.wprog`, the 752-word, 712-row circuit
 //! Lean compiles from `PanZk.Bushel.Examples.tabStepProg` and the Bushel host
 //! evaluates for every escrow call (`tab_step_circuit_refines`;
 //! `panzk-cycle-tab-emit sizes`). Each receipt proves one more call
@@ -17,7 +17,7 @@
 //! Mac, `DSIG_THREADS=4`), measured when the compiled step tested a cell's
 //! address against every cell on each load and store and had 15,836 words;
 //! it now reads and writes cells at fixed addresses
-//! (`PanZk.Compile.FoldKnown`). The lane rows register the template once over
+//! (`PanZk.Compile.FoldKnown`) and muxes only the ports a branch changes. The lane rows register the template once over
 //! lanes (`Program::repeated`, `PanZk.Zkvm.CycleLanes.step_iff`); they come
 //! from the integrator gate `sp-lanes panzk-zkvm test:cycle_tab
 //! tab_escrow_batch_capacity` on hbox and are pending.
@@ -30,7 +30,7 @@
 //! | lanes    | 8     |         |         |           |        |        |           |          |
 //! | lanes    | 32    |         |         |           |        |        |           |          |
 //!
-//! In the lane form one call has 1,681 words in a 2^11-word lane, so 256
+//! In the lane form one call has 752 words in a 2^10-word lane, so 512
 //! calls fill the 2^25-bit work segment.
 use dsig_sheetpan::StepError;
 use dsig_sheetpan::transition::prefix::Cycle;
@@ -209,8 +209,8 @@ fn peak_since_last() -> Option<u64> {
 }
 
 /// Capacity measurement: escrow calls in one cycle step, for each count in
-/// `PANZK_TAB_COPIES` (comma-separated, default 1,8,32). 256 calls fill the
-/// largest work segment: 2^11 words per call times 2^8 lanes.
+/// `PANZK_TAB_COPIES` (comma-separated, default 1,8,32). 512 calls fill the
+/// largest work segment: 2^10 words per call times 2^9 lanes.
 ///
 /// ```sh
 /// PANZK_TAB_COPIES=1,8,32 DSIG_THREADS=4 RAYON_NUM_THREADS=4 cargo test --locked -p panzk-zkvm --test cycle_tab -- --nocapture --ignored tab_escrow_batch_capacity

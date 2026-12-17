@@ -2166,11 +2166,11 @@ def CountsFit (c : WordCircuit) : Prop :=
 theorem countsFit_of_counters (c : WordCircuit) (h : c.CountersFit) : CountsFit c :=
   fun hb => ⟨h.1, h.2.1, h.2.2.1, h.2.2.2.1, h.2.2.2.2.1, h.2.2.2.2.2.1, h.2.2.2.2.2.2, hb h.1⟩
 
-/-- Decide the seven size counters of a concrete circuit, as one conjunction: the kernel then
-compiles the circuit once (its cache does not cross declarations, so seven separate checks
-compiled it seven times). -/
+/-- Decide the seven size counters of a compiled circuit from one number read off its region's
+syntax, `a + r.wordCost + 4 * b < 2 ^ 32` (`compileWordRegion_countersFit`): the kernel
+evaluates the region's cost and never compiles the circuit. -/
 macro "bushel_counts" : tactic =>
-  `(tactic| exact countsFit_of_counters _ (by decide +kernel))
+  `(tactic| exact countsFit_of_counters _ (compileWordRegion_countersFit _ (by decide +kernel)))
 
 /-- **The circuit of every program fits the `WPRG` format** once its counters do: the bound on
 the word indices, the one clause of `FitsU32` that ranges over every term, comes from the
@@ -2205,10 +2205,120 @@ theorem compileBushelProg_bytes_sound (sg : ProgSig) (p : BushelProg) (h : p.ok 
   cases hdec
   exact compileBushelProg_wprg_sound sg p h args cells tmp clock hargs hcells htmp hcl w hsat hin
 
+/-! ### The size counters, bounded from the procedure statement
+
+`Region.wordCost` adds up what the lowering of a region can emit. On a lowered pure statement it
+is `stmtWordCost`, read off the statement itself; folding a branch on a known condition only
+removes cost (`foldKnown_wordCost`). So the counters of an operation's circuit are bounded by one
+number computed from its entry statement, without folding it or building its region: the kernel
+evaluates this number for a class of fifty-five cells where compiling the circuit would not fit. -/
+
+/-- `Region.wordCost` of a lowered expression. -/
+def expWordCost {k : Nat} : PureExp k → Nat
+  | .const _ => 3
+  | .var _ => 0
+  | .bin _ a b => 13 + expWordCost a + expWordCost b
+
+/-- `Region.wordCost` of a lowered statement. -/
+def stmtWordCost {k : Nat} : PureStmt k → Nat
+  | .assign _ e => expWordCost e
+  | .seq a b => stmtWordCost a + stmtWordCost b
+  | .ite c t e => expWordCost c + stmtWordCost t + stmtWordCost e + 7 * (k + 1)
+  | .rep n b => n * stmtWordCost b
+
+theorem lowerExp_wordCost {k : Nat} : ∀ e : PureExp k, (lowerExp e).wordCost = expWordCost e
+  | .const _ => rfl
+  | .var _ => rfl
+  | .bin _ a b => by
+    simp only [lowerExp, Region.wordCost, expWordCost, lowerExp_wordCost a, lowerExp_wordCost b,
+      dupR]
+    omega
+
+theorem lowerPan_wordCost {k : Nat} : ∀ st : PureStmt k,
+    (lowerPanToRegion st).wordCost = stmtWordCost st
+  | .assign _ e => by
+    simp only [lowerPanToRegion, Region.wordCost, stmtWordCost, lowerExp_wordCost, dupR,
+      Region.idR]
+    omega
+  | .seq a b => by
+    simp only [lowerPanToRegion, Region.wordCost, stmtWordCost, lowerPan_wordCost a,
+      lowerPan_wordCost b]
+  | .ite c t e => by
+    simp only [lowerPanToRegion, Region.wordCost, stmtWordCost, lowerExp_wordCost,
+      lowerPan_wordCost t, lowerPan_wordCost e, dupR, Region.idR]
+    omega
+  | .rep n b => by
+    simp only [lowerPanToRegion, Region.wordCost, stmtWordCost, lowerPan_wordCost b]
+
+/-- Folding a branch on a known condition removes the condition, the other branch and the mux. -/
+theorem foldKnown_wordCost {k : Nat} : ∀ (st : PureStmt k) (K : Known),
+    stmtWordCost (foldKnown st K).1 ≤ stmtWordCost st
+  | .assign _ _, _ => Nat.le_refl _
+  | .seq a b, K => by
+    simp only [foldKnown, stmtWordCost]
+    exact Nat.add_le_add (foldKnown_wordCost a K) (foldKnown_wordCost b _)
+  | .ite c t e, K => by
+    cases hc : knownExp K c with
+    | some n =>
+      have ht := foldKnown_wordCost t K
+      have he := foldKnown_wordCost e K
+      by_cases hn : n = 0
+      · have hf : foldKnown (.ite c t e) K = foldKnown e K := by
+          simp only [foldKnown, hc, hn, ↓reduceIte]
+        rw [hf]
+        simp only [stmtWordCost]
+        omega
+      · have hf : foldKnown (.ite c t e) K = foldKnown t K := by
+          simp only [foldKnown, hc, hn, ↓reduceIte]
+        rw [hf]
+        simp only [stmtWordCost]
+        omega
+    | none =>
+      have hf : foldKnown (.ite c t e) K =
+          (.ite c (foldKnown t K).1 (foldKnown e K).1,
+            Known.meet (foldKnown t K).2 (foldKnown e K).2) := by
+        simp only [foldKnown, hc]
+      rw [hf]
+      simp only [stmtWordCost]
+      have := foldKnown_wordCost t K
+      have := foldKnown_wordCost e K
+      omega
+  | .rep _ _, _ => Nat.le_refl _
+
+theorem zeros_wordCost : ∀ n : Nat, (zeros n).wordCost = 3 * n
+  | 0 => rfl
+  | n + 1 => by
+    simp only [zeros, Region.wordCost, zeros_wordCost n]
+    omega
+
+theorem entryWordRegion_wordCost_le (L : Layout) (body : Stmt) :
+    (entryWordRegion L body).wordCost ≤ 3 * body.bodyK + stmtWordCost (entryStmt L body) := by
+  simp only [entryWordRegion, wrapP, Region.wordCost, Region.idR, zeros_wordCost,
+    lowerPan_wordCost]
+  have := foldKnown_wordCost (entryStmt L body)
+    (Array.replicate (nPorts L + (4 + body.bodyK)) none)
+  omega
+
+/-- The number every size counter of an operation's circuit is at most, read off its entry
+statement (`compileWordRegion_countersFit`, `entryWordRegion_wordCost_le`) without compiling
+the circuit. -/
+def progWordCost (sg : ProgSig) (p : BushelProg) : Nat :=
+  nPortsP (progLayout sg p) +
+    (3 * (progBody sg p).bodyK + stmtWordCost (entryStmt (progLayout sg p) (progBody sg p))) +
+    4 * nPortsP (progLayout sg p)
+
+/-- **An operation's circuit has counters that fit 32 bits once `progWordCost` does.** -/
+theorem progCircuit_countsFit (sg : ProgSig) (p : BushelProg) (h : progWordCost sg p < 2 ^ 32) :
+    CountsFit (progCircuit sg p) :=
+  countsFit_of_counters _ (compileWordRegion_countersFit _
+    (Nat.lt_of_le_of_lt (Nat.add_le_add_right (Nat.add_le_add_left
+      (entryWordRegion_wordCost_le _ _) _) _) h))
+
 #assert_std_axioms progCode_entry
 #assert_std_axioms progBody_exec
 #assert_std_axioms compileBushelProg_wprg_sound
 #assert_std_axioms compileBushelProg_panSem_sound
 #assert_std_axioms compileBushelProg_bytes_sound
+#assert_std_axioms progCircuit_countsFit
 
 end PanZk.Bushel

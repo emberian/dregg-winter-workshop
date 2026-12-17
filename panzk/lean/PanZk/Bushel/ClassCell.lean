@@ -34,6 +34,7 @@ namespace PanZk.Bushel.Kit
 open PanZk.Bushel
 open PanZk.Zkvm.WordCompile
 open PanZk.Zkvm.CycleSound
+open PanZk.Compile.Proc (encodeP nPortsP)
 
 set_option autoImplicit false
 
@@ -221,6 +222,30 @@ theorem run_inv {start : List W → Prop} (P : Log → S → Prop)
     exact ⟨cl.after r, rfl, keep _ c st r header hlen p run⟩
   | join _ _ rel => exact rel.elim
 
+/-- **The circuit fits the `WPRG` format** once `progWordCost`, one number read off the syntax of
+its word region, fits 32 bits. -/
+theorem circuit_fits (h : progWordCost cl.K.sg cl.padded < 2 ^ 32) : cl.circuit.FitsU32 :=
+  compileBushelProg_fitsU32 _ _ cl.padded_ok (progCircuit_countsFit _ _ h)
+
+/-- **Soundness for the emitted bytes.** Any circuit decoded from the `WPRG` bytes of the circuit
+is the circuit, so its satisfying traces carry the run of the padded program on their output
+ports (`compileBushelProg_bytes_sound`). -/
+theorem bytes_sound (h : progWordCost cl.K.sg cl.padded < 2 ^ 32) (C : WordCircuit)
+    (hdec : decodeWordCircuitWprg (encodeWordCircuitWprg cl.circuit) = .ok C)
+    (args cells tmp : List W) (clock : W)
+    (hargs : args.length = (cl.K.sg).nargs) (hcells : cells.length = (cl.K.sg).ncells)
+    (htmp : tmp.length = progTmp cl.K.sg cl.padded)
+    (hcl : 1 + (cl.padded.run cl.K.sg (opEnv args cells)).2.2 ≤ clock.toNat)
+    (w : Nat → BitVec 64) (hsat : C.Sat w)
+    (hin : ∀ i : Fin (nPortsP (progLayout cl.K.sg cl.padded)),
+      (w i.val).toNat = encodeP (progLayout cl.K.sg cl.padded) (progIn args cells tmp clock) i) :
+    ∀ j : Fin (nPortsP (progLayout cl.K.sg cl.padded)),
+      (w (C.outputOffset + j.val)).toNat =
+        encodeP (progLayout cl.K.sg cl.padded)
+          (progOut cl.K.sg cl.padded args cells tmp clock) j :=
+  compileBushelProg_bytes_sound _ _ cl.padded_ok (progCircuit_countsFit _ _ h) C hdec args cells tmp
+    clock hargs hcells htmp hcl w hsat hin
+
 end Class
 
 /-! ## Joins of a class -/
@@ -394,9 +419,33 @@ theorem history
         f.state ∧ log.digest L H G = f.digest :=
   reaches res accepted clean
 
+/-- **The circuit fits the `WPRG` format** once `progWordCost`, one number read off the syntax of
+its word region, fits 32 bits. -/
+theorem circuit_fits (h : progWordCost j.sg j.padded < 2 ^ 32) : j.circuit.FitsU32 :=
+  compileBushelProg_fitsU32 _ _ j.padded_ok (progCircuit_countsFit _ _ h)
+
+/-- **Soundness for the emitted bytes.** Any circuit decoded from the `WPRG` bytes of the circuit
+is the circuit, so its satisfying traces carry the run of the padded program on their output
+ports (`compileBushelProg_bytes_sound`). -/
+theorem bytes_sound (h : progWordCost j.sg j.padded < 2 ^ 32) (C : WordCircuit)
+    (hdec : decodeWordCircuitWprg (encodeWordCircuitWprg j.circuit) = .ok C)
+    (args cells tmp : List W) (clock : W)
+    (hargs : args.length = (j.sg).nargs) (hcells : cells.length = (j.sg).ncells)
+    (htmp : tmp.length = progTmp j.sg j.padded)
+    (hcl : 1 + (j.padded.run j.sg (opEnv args cells)).2.2 ≤ clock.toNat)
+    (w : Nat → BitVec 64) (hsat : C.Sat w)
+    (hin : ∀ i : Fin (nPortsP (progLayout j.sg j.padded)),
+      (w i.val).toNat = encodeP (progLayout j.sg j.padded) (progIn args cells tmp clock) i) :
+    ∀ q : Fin (nPortsP (progLayout j.sg j.padded)),
+      (w (C.outputOffset + q.val)).toNat =
+        encodeP (progLayout j.sg j.padded) (progOut j.sg j.padded args cells tmp clock) q :=
+  compileBushelProg_bytes_sound _ _ j.padded_ok (progCircuit_countsFit _ _ h) C hdec args cells tmp
+    clock hargs hcells htmp hcl w hsat hin
+
 end Join
 
 #assert_std_axioms Class.turn_step Class.relation_step Class.history Class.run_inv
 #assert_std_axioms Join.relation_join Join.Rel.at Join.tree_inv Join.history
+#assert_std_axioms Class.circuit_fits Class.bytes_sound Join.circuit_fits Join.bytes_sound
 
 end PanZk.Bushel.Kit

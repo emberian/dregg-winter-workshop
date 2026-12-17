@@ -4,7 +4,7 @@ import tabUrl from "../../../../panzk/crates/panzk-zkvm/artifacts/tab_step.wprog
 
 // Same program and SHA-256 pin as TabStepCircuit::pinned in bushel_host.rs.
 // The input context is supplied here. Authentication happens outside this circuit.
-const tabDigest = "154a60614c1a08c51cab0f1345554286e2f0b6d6e9b37bc3efe90dcac09e881c";
+const tabDigest = "8ea365bd1989f5ce2bdfe5c4ebef85593847b5ab9df8572f04c7edd12bd5635a";
 let program: Promise<DataView> | undefined;
 
 async function loadProgram(): Promise<DataView> {
