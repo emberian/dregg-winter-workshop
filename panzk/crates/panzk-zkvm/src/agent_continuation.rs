@@ -471,7 +471,8 @@ impl HttpsToolSpec {
 }
 
 /// The terms of a pqtlsn-notarized HTTPS JSON call: the seats (their ML-DSA-87 key digests in seat
-/// order), the key-exchange groups admitted, the server name, the freshness window, the request's
+/// order), the key-exchange groups admitted, the server name and the roots its chain must reach, the
+/// freshness window, the request's
 /// method and target (and, when given, its whole JSON body), the JSON path the result is read at,
 /// and the longest result taken. The evidence is the receipt itself
 /// ([`PqTlsnOracleTranscript`]); the result is read from the response it discloses, a disclosure
@@ -481,6 +482,8 @@ pub struct PqTlsnHttpsToolSpec {
     pub seat_pins: Vec<[u8; 32]>,
     pub allowed_groups: Vec<u16>,
     pub sni_hostname: Vec<u8>,
+    /// DER trust anchors the server's certificate chain must validate to.
+    pub trust_anchors: Vec<Vec<u8>>,
     pub min_timestamp: u64,
     pub max_timestamp: u64,
     /// [`panzk_zktls::request_commitment`] of the exact HTTP/1.1 request method and target.
@@ -503,6 +506,7 @@ impl PqTlsnHttpsToolSpec {
             seat_pins: self.seat_pins.clone(),
             allowed_groups: self.allowed_groups.clone(),
             sni_hostname: self.sni_hostname.clone(),
+            trust_anchors: self.trust_anchors.clone(),
             min_timestamp: self.min_timestamp,
             max_timestamp: self.max_timestamp,
             expected_request_commitment: Some(self.request_commitment),
@@ -538,6 +542,7 @@ impl PqTlsnHttpsToolSpec {
             &groups,
             &(self.sni_hostname.len() as u64).to_le_bytes(),
             &self.sni_hostname,
+            &crate::zktls_oracle::anchors_bytes(&self.trust_anchors),
             &words_bytes(&[self.min_timestamp, self.max_timestamp]),
             &self.request_commitment,
             &(path.len() as u64).to_le_bytes(),
@@ -611,7 +616,7 @@ impl ToolCallSpec {
                 digest50(b"bushel.agent.tool.spec.https.v1", &[&spec.bytes()])
             }
             Self::PqTlsnHttps(spec) => {
-                digest50(b"bushel.agent.tool.spec.pqtlsn_https.v2", &[&spec.bytes()])
+                digest50(b"bushel.agent.tool.spec.pqtlsn_https.v3", &[&spec.bytes()])
             }
             Self::ModelReceipt {
                 channel,
@@ -1558,6 +1563,7 @@ mod tests {
                 seat_pins: terms.seat_pins,
                 allowed_groups: terms.allowed_groups,
                 sni_hostname: terms.sni_hostname,
+                trust_anchors: terms.trust_anchors,
                 min_timestamp: terms.min_timestamp,
                 max_timestamp: terms.max_timestamp,
                 request_commitment: terms.expected_request_commitment.unwrap(),
