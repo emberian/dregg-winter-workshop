@@ -268,4 +268,158 @@ theorem quadRounds_model (h2 : Char2 F) (Q : List F → List F) :
 
 end rounds
 
+/-! ## The outer rounds -/
+
+section cubic
+
+variable {F : Type} [LawfulField F] {env : Env F}
+
+/-- The nodes the outer rounds are sent at: `0, 1, a, a + 1`, which are `domain_node(0 .. 3)` of
+`GF(2^64)` for `a = domain_node(2)` (the bit patterns `0, 1, 2, 3`). -/
+def wNode (a : F) (i : Nat) : F := if i = 0 then zero else if i = 1 then one else if i = 2 then a else add a one
+
+/-- `c (y0 p0 + y1 p1 + y2 p2 + y3 p3)` as `interpAt`'s sum orders it. -/
+theorem scale_sum4 (c y0 y1 y2 y3 p0 p1 p2 p3 : F) :
+    mul c (add (add (add (mul y0 p0) (mul y1 p1)) (mul y2 p2)) (mul y3 p3))
+      = add (add (add (add zero (mul y0 (mul p0 c))) (mul y1 (mul p1 c))) (mul y2 (mul p2 c))) (mul y3 (mul p3 c)) := by
+  have h : ∀ y p : F, mul c (mul y p) = mul y (mul p c) := fun y p => by rw [mul_comm c, mul_assoc]
+  rw [zero_add, left_distrib, left_distrib, left_distrib, h, h, h, h]
+
+/-- **In characteristic two the receiver's degree-three round is `reduce_round`**: `cubicNext`
+with `c = (a² + a)⁻¹` is `nodeNext` at the nodes `0, 1, a, a + 1` of the message `[m0, m1, m2]`
+against the claim, the Lagrange interpolant of `m0, claim - m0, m1, m2` at the challenge
+(`Dsig.Piop.Twist.interpAt`). Every Lagrange denominator over these nodes is `a (a + 1)`. -/
+theorem cubicNext_eq (h2 : Char2 F) (a claim m0 m1 m2 r : F) :
+    (WordRowsC.cubicNext (H := Model env) (LawfulField.inv (add (mul a a) a)) a claim m0 m1 m2 r : F)
+      = nodeNext (wNode a) claim [m0, m1, m2] r := by
+  have e1 : add one (add a one) = a := by rw [add_comm, add_assoc, add_self_char2 h2, add_zero]
+  have e2 : add a (add a one) = one := by rw [← add_assoc, add_self_char2 h2, zero_add]
+  have e3 : add (add a one) one = a := by rw [add_assoc, add_self_char2 h2, add_zero]
+  have e4 : add (add a one) a = one := by rw [add_comm, e2]
+  have hD0 : prodSkip (fun j => sub (wNode a 0) (wNode a j)) 0 4 = mul a (add a one) := by
+    simp [prodSkip, wNode, sub_char2 h2, zero_add, one_mul]
+  have hD1 : prodSkip (fun j => sub (wNode a 1) (wNode a j)) 1 4 = mul a (add a one) := by
+    simp only [prodSkip, wNode, sub_char2 h2]
+    simp [add_zero, one_mul, mul_one, e1, add_comm one a, mul_comm (add a one) a]
+  have hD2 : prodSkip (fun j => sub (wNode a 2) (wNode a j)) 2 4 = mul a (add a one) := by
+    simp [prodSkip, wNode, sub_char2 h2, add_zero, one_mul, mul_one, e2]
+  have hD3 : prodSkip (fun j => sub (wNode a 3) (wNode a j)) 3 4 = mul a (add a one) := by
+    simp only [prodSkip, wNode, sub_char2 h2]
+    simp [add_zero, one_mul, mul_one, e3, e4, mul_comm (add a one) a]
+  have hc : add (mul a a) a = mul a (add a one) := by rw [left_distrib, mul_one]
+  show _ = interpAt (wNode a) (decodeRound claim [m0, m1, m2]) 4 r
+  unfold interpAt
+  simp only [sumTo]
+  rw [hD0, hD1, hD2, hD3]
+  have n0 : prodSkip (fun j => sub r (wNode a j)) 0 4 = mul (add r one) (mul (add r a) (add (add r a) one)) := by
+    simp [prodSkip, wNode, sub_char2 h2, one_mul, mul_assoc, add_assoc]
+  have n1 : prodSkip (fun j => sub r (wNode a j)) 1 4 = mul r (mul (add r a) (add (add r a) one)) := by
+    simp [prodSkip, wNode, sub_char2 h2, one_mul, mul_one, add_zero, mul_assoc, add_assoc]
+  have n2 : prodSkip (fun j => sub r (wNode a j)) 2 4 = mul r (mul (add r one) (add (add r a) one)) := by
+    simp [prodSkip, wNode, sub_char2 h2, one_mul, mul_one, add_zero, mul_assoc, add_assoc]
+  have n3 : prodSkip (fun j => sub r (wNode a j)) 3 4 = mul r (mul (add r one) (add r a)) := by
+    simp [prodSkip, wNode, sub_char2 h2, one_mul, mul_one, add_zero, mul_assoc]
+  rw [n0, n1, n2, n3]
+  simp only [decodeRound, List.getD_cons_zero, List.getD_cons_succ, sub_char2 h2]
+  rw [← hc, ← scale_sum4]
+  rfl
+
+/-- The outer rounds' claims: from the claim `c`, each round's next claim is `nodeNext` at the
+nodes `wNode a` of the message `Q` sends after the challenges so far. -/
+def nodeRun (a : F) (Q : List F → List F) : List F → F → List F → F
+  | _, c, [] => c
+  | pref, c, r :: rs => nodeRun a Q (pref ++ [r]) (nodeNext (wNode a) c (Q pref) r) rs
+
+/-- For a strategy that sends three values a round, `nodeRun` is the node-value sum-check
+verifier `Dsig.Piop.Twist.scRunNodes` of degree three, which `sumcheck_sound_terms_nodes`
+bounds. -/
+theorem scRunNodes_eq_nodeRun [DecidableEq F] (a : F) (Q : List F → List F) (hQ : ∀ p, (Q p).length = 3) :
+    ∀ (rs pref : List F) (c : F), scRunNodes (wNode a) Q (fun _ => 3) pref c rs = some (nodeRun a Q pref c rs)
+  | [], _, _ => rfl
+  | r :: rs, pref, c => by
+    rw [scRunNodes, ite_eq_left_iff.mpr (fun hn => absurd ⟨hQ pref, by rw [hQ pref]; decide⟩ hn), scRunNodes_eq_nodeRun a Q hQ rs]
+    rfl
+
+/-- **The outer rounds.** From a state whose last entry is the claim `c`, `cubicRounds` with
+`c' = (a² + a)⁻¹` over the challenges `rs` (the next `|rs|` the environment draws) pushes five
+entries per round, draws `|rs|` challenges, keeps the verdict, and ends at `nodeRun a Q pref c rs`
+(`hP`: the three values of the message of tag `0` after `j` more challenges are
+`Q (pref ++ rs.take j)`). -/
+theorem cubicRounds_model (h2 : Char2 F) (a : F) (Q : List F → List F) :
+    ∀ (rs pref : List F) (t : St F) (k : UInt64), k.toNat = rs.length →
+      t.s.length + 5 * rs.length < 2 ^ 64 →
+      (∀ j, j < rs.length → env.ch.getD (t.d + j) zero = rs.getD j zero) →
+      (∀ j, j < rs.length → (List.range 3).map (fun i => (env.P (env.ch.take (t.d + j)) 0).getD i zero)
+        = Q (pref ++ rs.take j)) →
+      (cubicRounds (H := Model env) (LawfulField.inv (add (mul a a) a)) a k t).d = t.d + rs.length ∧
+        (cubicRounds (H := Model env) (LawfulField.inv (add (mul a a) a)) a k t).ok = t.ok ∧
+        (cubicRounds (H := Model env) (LawfulField.inv (add (mul a a) a)) a k t).s.length = t.s.length + 5 * rs.length ∧
+        (∃ mid, (cubicRounds (H := Model env) (LawfulField.inv (add (mul a a) a)) a k t).s = t.s ++ mid) ∧
+        last (cubicRounds (H := Model env) (LawfulField.inv (add (mul a a) a)) a k t).s = nodeRun a Q pref (last t.s) rs
+  | [], pref, t, k, hk, _, _, _ => by
+    have h : ¬ 0 < k := by intro h; have := UInt64.lt_iff_toNat_lt.1 h; simp at hk this; omega
+    rw [cubicRounds, dite_eq_right_of_eq_false (eq_false h)]
+    exact ⟨rfl, rfl, by simp, ⟨[], by simp⟩, rfl⟩
+  | r :: rs, pref, t, k, hk, hlen, hch, hP => by
+    have h : 0 < k := UInt64.lt_iff_toNat_lt.2 (by simp at hk ⊢; omega)
+    have hk' : (k - 1).toNat = rs.length := by
+      rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by simp at hk ⊢; omega)), hk]; simp
+    have hr : env.ch.getD t.d zero = r := by simpa using hch 0 (by simp)
+    have hm : (List.range 3).map (fun i => (env.P (env.ch.take t.d) 0).getD i zero) = Q pref := by
+      simpa using hP 0 (by simp)
+    simp only [List.length_cons] at hlen
+    have h3' : (3 : UInt64).toNat = 3 := rfl
+    have h0' : (0 : UInt64).toNat = 0 := rfl
+    have hsz : UInt64.size = 2 ^ 64 := rfl
+    have g : ∀ q : Nat, 1 ≤ q → q ≤ 4 →
+        (UInt64.ofNat (t.s.length + 4) - UInt64.ofNat q).toNat = t.s.length + 4 - q := by
+      intro q hq1 hq4
+      rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by
+        rw [UInt64.toNat_ofNat_of_lt' (by omega), UInt64.toNat_ofNat_of_lt' (by omega)]; omega)),
+        UInt64.toNat_ofNat_of_lt' (by omega), UInt64.toNat_ofNat_of_lt' (by omega)]
+    have e3 : List.map (fun i => (env.P (env.ch.take t.d) 0).getD i zero) (List.range 3) = [((env.P (env.ch.take t.d) 0).getD 0 zero), ((env.P (env.ch.take t.d) 0).getD 1 zero), ((env.P (env.ch.take t.d) 0).getD 2 zero)] := rfl
+    have hQ : Q pref = [((env.P (env.ch.take t.d) 0).getD 0 zero), ((env.P (env.ch.take t.d) 0).getD 1 zero), ((env.P (env.ch.take t.d) 0).getD 2 zero)] := by rw [← hm, e3]
+    have hs4 : t.s ++ [((env.P (env.ch.take t.d) 0).getD 0 zero), ((env.P (env.ch.take t.d) 0).getD 1 zero), ((env.P (env.ch.take t.d) 0).getD 2 zero)] ++ [r] = t.s ++ [((env.P (env.ch.take t.d) 0).getD 0 zero), ((env.P (env.ch.take t.d) 0).getD 1 zero), ((env.P (env.ch.take t.d) 0).getD 2 zero), r] := by simp
+    have hstep : cubicRounds (H := Model env) (LawfulField.inv (add (mul a a) a)) a k t
+        = cubicRounds (H := Model env) (LawfulField.inv (add (mul a a) a)) a (k - 1)
+          { s := t.s ++ [((env.P (env.ch.take t.d) 0).getD 0 zero), ((env.P (env.ch.take t.d) 0).getD 1 zero), ((env.P (env.ch.take t.d) 0).getD 2 zero), r, nodeNext (wNode a) (last t.s) (Q pref) r], d := t.d + 1, ok := t.ok } := by
+      rw [cubicRounds, dite_eq_left_of_eq_true (eq_true h)]
+      simp only [recv_def, draw_def, len_def, get_def, push_def, h3', h0', e3, hr, hs4]
+      have hlen4 : (t.s ++ [((env.P (env.ch.take t.d) 0).getD 0 zero), ((env.P (env.ch.take t.d) 0).getD 1 zero), ((env.P (env.ch.take t.d) 0).getD 2 zero), r]).length = t.s.length + 4 := by simp
+      rw [hlen4, show (4 : UInt64) = UInt64.ofNat 4 from rfl, show (3 : UInt64) = UInt64.ofNat 3 from rfl,
+        show (2 : UInt64) = UInt64.ofNat 2 from rfl, show (1 : UInt64) = UInt64.ofNat 1 from rfl,
+        g 4 (by omega) (by omega), g 3 (by omega) (by omega), g 2 (by omega) (by omega), g 1 (by omega) (by omega)]
+      have v0 : (t.s ++ [((env.P (env.ch.take t.d) 0).getD 0 zero), ((env.P (env.ch.take t.d) 0).getD 1 zero), ((env.P (env.ch.take t.d) 0).getD 2 zero), r]).getD (t.s.length + 4 - 4) zero = ((env.P (env.ch.take t.d) 0).getD 0 zero) := by simp [List.getD_eq_getElem?_getD]
+      have v1 : (t.s ++ [((env.P (env.ch.take t.d) 0).getD 0 zero), ((env.P (env.ch.take t.d) 0).getD 1 zero), ((env.P (env.ch.take t.d) 0).getD 2 zero), r]).getD (t.s.length + 4 - 3) zero = ((env.P (env.ch.take t.d) 0).getD 1 zero) := by
+        rw [show t.s.length + 4 - 3 = t.s.length + 1 by omega]; simp [List.getD_eq_getElem?_getD]
+      have v2 : (t.s ++ [((env.P (env.ch.take t.d) 0).getD 0 zero), ((env.P (env.ch.take t.d) 0).getD 1 zero), ((env.P (env.ch.take t.d) 0).getD 2 zero), r]).getD (t.s.length + 4 - 2) zero = ((env.P (env.ch.take t.d) 0).getD 2 zero) := by
+        rw [show t.s.length + 4 - 2 = t.s.length + 2 by omega]; simp [List.getD_eq_getElem?_getD]
+      have v3 : (t.s ++ [((env.P (env.ch.take t.d) 0).getD 0 zero), ((env.P (env.ch.take t.d) 0).getD 1 zero), ((env.P (env.ch.take t.d) 0).getD 2 zero), r]).getD (t.s.length + 4 - 1) zero = r := by
+        rw [show t.s.length + 4 - 1 = t.s.length + 3 by omega]; simp [List.getD_eq_getElem?_getD]
+      rw [v0, v1, v2, v3, top_model t (by omega), cubicNext_eq (env := env) h2, hQ]
+      simp
+    have ih := cubicRounds_model h2 a Q rs (pref ++ [r])
+      { s := t.s ++ [((env.P (env.ch.take t.d) 0).getD 0 zero), ((env.P (env.ch.take t.d) 0).getD 1 zero), ((env.P (env.ch.take t.d) 0).getD 2 zero), r, nodeNext (wNode a) (last t.s) (Q pref) r], d := t.d + 1, ok := t.ok } (k - 1) hk'
+      (by simp; omega)
+      (fun j hj => by
+        have := hch (j + 1) (by simp; omega)
+        simpa [Nat.add_assoc, Nat.add_comm 1 j] using this)
+      (fun j hj => by
+        have := hP (j + 1) (by simp; omega)
+        simpa [Nat.add_assoc, Nat.add_comm 1 j, List.take_succ_cons] using this)
+    rw [hstep]
+    obtain ⟨hd, hok, hl, ⟨mid, hmid⟩, hlast⟩ := ih
+    refine ⟨by rw [hd]; simp; omega, hok, by rw [hl]; simp; omega,
+      ⟨[((env.P (env.ch.take t.d) 0).getD 0 zero), ((env.P (env.ch.take t.d) 0).getD 1 zero), ((env.P (env.ch.take t.d) 0).getD 2 zero), r, nodeNext (wNode a) (last t.s) (Q pref) r] ++ mid, by rw [hmid]; simp⟩, ?_⟩
+    rw [hlast]
+    have hl5 : last (t.s ++ [((env.P (env.ch.take t.d) 0).getD 0 zero), ((env.P (env.ch.take t.d) 0).getD 1 zero), ((env.P (env.ch.take t.d) 0).getD 2 zero), r, nodeNext (wNode a) (last t.s) (Q pref) r])
+        = nodeNext (wNode a) (last t.s) (Q pref) r := by
+      simp [last]
+    rw [hl5]
+    rfl
+
+end cubic
+
+#assert_std_axioms drawN_model roundNext_eval quadRounds_model cubicNext_eq scRunNodes_eq_nodeRun cubicRounds_model
+
 end Dsig.Verifier.WordRowsCDyn
