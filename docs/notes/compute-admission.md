@@ -29,12 +29,12 @@ channel paid. CLI settings alone provide no authentication.
 
 ## How the tests distinguish wrong designs
 
-[compute-admission](../../scripts/compute-admission) builds the actual C++
-window and three deliberately changed copies in an isolated temporary
-directory. Its reference trace starts at local group zero and enumerates
-the remaining matrices. It checks missing, premature, wrong-channel and
-replayed authorizations at the boundaries. The harness calls the success
-callback only when modeling an accepted answer.
+A probe built the actual C++ window and three deliberately changed
+copies in an isolated temporary directory. Its reference trace started at
+local group zero and enumerated the remaining matrices. It checked
+missing, premature, wrong-channel and replayed authorizations at the
+boundaries. The probe called the success callback only when modeling an
+accepted answer.
 
 | Intentional change | Expected first disagreement |
 |---|---|
@@ -46,21 +46,9 @@ All three changes produced their predicted failures. The original window
 accepted 144 legal positions across the three suffixes. This portion
 isolates admission arithmetic. It does not sign or compute any answer.
 
-## Check the built binary as well
+## The built binary
 
-Use an absolute `DPW_LIVE_WORKER_BIN`, `PRIVATE_BUYER` and
-`DREGG_BONSAI_2B_GGUF`. A warm private sketch is optional for capture.
-Use a new directory for the [public registration frames](../../scripts/compute-resident-frames).
-
-```sh
-export SWARM_MEM_MAX=4G OMP_NUM_THREADS=2 RAYON_NUM_THREADS=2
-swarm-build scripts/compute-fair
-swarm-build scripts/compute-resident-frames frames
-swarm-build scripts/compute-admission "$DPW_LIVE_WORKER_BIN" \
-  "$DREGG_BONSAI_2B_GGUF" --registrations frames --journal
-```
-
-The test pins the GGUF and captured public frame digest, then rewrites
+The test pinned the GGUF and captured public frame digest, then rewrote
 only the connection-local GID. On persvati, seven real private socket
 starts and six loopback starts passed, including the three same-channel
 loopback resumes. The worker refused 17 invalid launches before service.

@@ -82,19 +82,10 @@ from the number of actual jobs.
 Use [the private binary setup](compute-automatic.md#configure-once) with a
 current journal-capable worker, short private directory paths, two threads
 and the pinned model. The workshop used scoped Rust 1.99.1 builds against
-warm compatible dependencies and a warm buyer sketch.
-
-```sh
-scripts/compute-exit-model
-scripts/compute-exit-model --trace docs/notes/compute-wave6.jsonl
-scripts/compute-link-test
-export DREGG_TEST_OPERATOR_WALLETS=1
-for mode in finish twice; do
-  swarm-build taskset -c 4,5 scripts/check-compact-order "trial-$mode" "$mode"
-  scripts/compute-exit-model --order "trial-$mode"
-  swarm-build taskset -c 6,7 scripts/compute-retention "trial-$mode" "retain-$mode"
-done
-```
+warm compatible dependencies and a warm buyer sketch. The compact payout
+after a signed intent and a host death replays as
+`market::payout::tests::compact_worker_after_intent_and_host_death` in
+dreggference-node from a completed paid network run.
 
 The two local outcomes were 2 + 6 with a delivered token and 2 + 2
 with no token or third lease. The second buyer recovered 136. Both
@@ -106,18 +97,10 @@ commit the matching 2,420-byte intent can recover the receipt without
 the half-megabyte proof cache. Do not discard the cache while the
 outcome is unresolved. These are measured receipt dependencies only.
 
-For the [cross-host test](../../scripts/check-host-compact), configure
-the same private SSH aliases as [the earlier run](compute-acceptance.md).
-Each argument names a trusted remote shell file exporting WORKSHOP_ROOT,
-MARKET_NODE, PRIVATE_PURCHASE, DPW_LIVE_WORKER_BIN and DREGG_BONSAI_2B_GGUF.
-Hbox additionally needs PRIVATE_BUYER and PRIVATE_SKETCH_DIR. Install
-the scripts under WORKSHOP_ROOT on both hosts. Supply a private IPv4
-address on hbox reachable from persvati. The coordinator runs on the Mac.
-
-```sh
-scripts/check-host-compact "$HBOX_CONFIG" "$PERSVATI_CONFIG" "$PRIVATE_HBOX_IP" >events.jsonl
-scripts/compute-exit-model --trace events.jsonl
-```
+The cross-host rehearsal used the same private SSH aliases as
+[the earlier run](compute-acceptance.md), with a coordinator on the Mac
+and payouts sent directly from each provider to the pinned private QUIC
+peer on hbox.
 
 The ten payout observations matched on four independent launches with
 fresh identities, including the final seat-reuse variant. One timed run

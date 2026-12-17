@@ -22,7 +22,7 @@ The operator checks the active seat against the held request before issuing
 a challenge and again before admission. The buyer checks its pinned public
 identity against the reservation.
 
-The [link](../../scripts/compute-private-link) exchanges 169 bytes before
+The link exchanges 169 bytes before
 the first DPW frame. The buyer sends DRGACT02, leaf, remaining tick count
 and a fresh 32-byte nonce. The operator returns its own 32-byte nonce and
 a 32-byte HMAC-SHA-256 proof. The buyer checks that proof and returns a
@@ -63,10 +63,9 @@ A transport close cannot certify a delivered result.
 
 ## Discriminating tests
 
-Run `scripts/compute-link-test` with Python 3 and no network services.
-[The tests](../../scripts/compute-link-test) create private fixture records,
-socket pairs and a small subprocess probe. They exercise the transport
-independently of the Rust signature checks and C++ admission logic.
+The link tests used private fixture records, socket pairs and a small
+subprocess probe. They exercised the transport independently of the Rust
+signature checks and C++ admission logic.
 
 | Change exactly one condition | Required outcome |
 |---|---|

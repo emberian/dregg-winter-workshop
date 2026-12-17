@@ -35,26 +35,15 @@ Retention grows with admissions. Reclamation requires evidence from
 the ordering authority that a leaf can no longer be used. The worker
 does not prune this history.
 
-## Reproduce
+## How it ran
 
-Set absolute paths PRIVATE_BUYER (private_step), DPW_LIVE_WORKER_BIN and
-DREGG_BONSAI_2B_GGUF as in the [compute notes](compute-log.md). Use Linux,
-a private scratch directory and optionally a compatible private sketch
-for faster capture. Both commands use CPU workers.
-
-```sh
-export SWARM_MEM_MAX=4G OMP_NUM_THREADS=2 RAYON_NUM_THREADS=2
-swarm-build scripts/compute-resident-frames new-frames
-swarm-build /usr/bin/time -v scripts/compute-resident new-frames
-```
-
-The [capture](../../scripts/compute-resident-frames) runs a local buyer
-and worker and intentionally closes before the first KSK upload. The
-only saved frames are the 96 public registration payloads, 14,266 bytes
-in manifest order, checked against a fixed SHA-256. The [replay
-test](../../scripts/compute-resident) verifies both model and frame hashes.
-It uses fresh private directories, a fixture identity, real worker processes
-and loopback sockets. Credit files model supervisor decisions.
+Both runs used CPU workers. The capture ran a local buyer and worker and
+intentionally closed before the first KSK upload. The only saved frames
+were the 96 public registration payloads, 14,266 bytes in manifest order,
+checked against a fixed SHA-256. The replay test verified both model and
+frame hashes. It used fresh private directories, a fixture identity, real
+worker processes and loopback sockets. Credit files modeled supervisor
+decisions.
 
 | Rival explanation | Discriminating observation |
 |---|---|

@@ -8,37 +8,17 @@ advertised slots per tick changes which identity completes the job.
 The other bidder is the original provider offering a fresh process.
 The signing keys match the keys pinned for encrypted stream receipts.
 
-## Reproduce the four conditions
+## The four conditions
 
-Use the [private build and environment](compute-handoff.md#reproduce).
-Use Linux, Python 3 and a warm private sketch. The buyer and operator
-use fresh processes. The relay accepts only an ephemeral loopback listener.
-Use new directories for each run.
-
-```bash
-set -eu
-umask 077
-export DPW_REAL_WORKER="$DPW_LIVE_WORKER_BIN"
-export DPW_LIVE_WORKER_BIN="$PWD/scripts/compute-registration-delay"
-export DPW_STREAM_CPU_SCAN=1 DPW_FHAT_CACHE_MB=10240 DPW_WINDOW_BLOCKS=12
-for ms in 20 0; do
-  export DPW_DELAY_MS=$ms
-  export DREGG_SUFFIX_SLOTS=3,1
-  if [ "$ms" = 0 ]; then export DREGG_SUFFIX_SLOTS=1,3; fi
-  for window in 1 16; do
-    export DPW_REGISTRATION_WINDOW=$window
-    out="registration-$ms-$window"
-    swarm-build taskset -c 4,5 /usr/bin/time -v scripts/check-encrypted-handoff "$out"
-    grep -hE 'registration-delay|suffix winner|prepare .*memo_hits' "$out"/{a,b}.log
-  done
-done
-```
-
-Use the normal operator binary without the relay for ordinary runs.
-The check also accepts `--replacement-first` after the directory. Both
-zero-delay measurements exercised that withdrawal order. Hbox used
-Rust 1.99.1, compatible warm SDK dependencies, two CPU threads and a
-Vulkan RX 6750 XT with CPU scan. The driver used local test assets only.
+Each condition ran the [private build and environment](compute-handoff.md#reproduce)
+on Linux with a warm private sketch, fresh buyer and operator processes
+and new directories. A loopback relay in front of the operator added 20 ms
+or 0 ms of round trip to registration frames only, with registration
+windows of 1 and 16. The 20 ms runs used suffix slots `3,1` and the
+0 ms runs `1,3`. Both zero-delay runs exercised the replacement-first
+withdrawal order. Hbox used Rust 1.99.1, compatible
+warm SDK dependencies, two CPU threads and a Vulkan RX 6750 XT with CPU
+scan. The driver used local test assets only.
 
 ## What is authenticated
 
