@@ -79,16 +79,35 @@ theorem instructionContext_accounts (a : Svm.Admitted) (tx : Svm.Txn) (L : Nat)
       simpa using this
     rw [ite_eq_right ne]
 
-/-- **Accounts that keep their lamports, size and owner pass the check after
-    execution.** `after` is compared with the accounts the instructions
-    started from (the accounts before, with the fee payer charged). -/
-theorem checkAfter_of_start (bank : Svm.Bank) (a : Svm.Admitted) (L : Nat) (after : Array Svm.Account)
+/-- Under the relaxed rule the post-execution state reads `pre = rentExempt`
+    itself, so a relaxed flag that also requires it is the same flag. -/
+theorem postRentState_relaxed (l s mn pl : Nat) (p : Svm.RentState) (r : Bool) :
+    Svm.postRentState l s mn p pl (r && decide (p = .rentExempt)) = Svm.postRentState l s mn p pl r := by
+  unfold Svm.postRentState
+  by_cases h : p = .rentExempt <;> simp [h]
+
+/-- **Accounts that keep their size and owner pass the check after execution
+    when the rent rule and the lamport sum hold.** `after` is compared with
+    the accounts the instructions started from (the accounts before, with
+    the fee payer charged): every account keeps its data size and owner;
+    each writable account keeps its lamports or makes a transition the rent
+    rule allows (`Svm.staticRentTransitionAllowed`, the runtime's rule for an
+    account whose size did not change); and the writable accounts' lamports
+    add up as when the instructions started. -/
+theorem checkAfter_of_fields (bank : Svm.Bank) (a : Svm.Admitted) (L : Nat) (after : Array Svm.Account)
     (hpos : 0 < a.before.size)
-    (h : ∀ i, i < a.keys.size →
-      (after.getD i default).lamports = ((a.before.set! 0 (paidPayer a L)).getD i default).lamports ∧
-      (after.getD i default).data.size =
-        ((a.before.set! 0 (paidPayer a L)).getD i default).data.size ∧
-      (after.getD i default).owner = ((a.before.set! 0 (paidPayer a L)).getD i default).owner) :
+    (fields : ∀ i, i < a.keys.size →
+      (after.getD i default).data.size = ((a.before.set! 0 (paidPayer a L)).getD i default).data.size ∧
+      (after.getD i default).owner = ((a.before.set! 0 (paidPayer a L)).getD i default).owner)
+    (rent : ∀ i, i < a.keys.size → a.writable.getD i false = true →
+      (after.getD i default).lamports = ((a.before.set! 0 (paidPayer a L)).getD i default).lamports ∨
+      Svm.staticRentTransitionAllowed a.rent ((a.before.set! 0 (paidPayer a L)).getD i default).lamports
+        (after.getD i default).lamports ((a.before.set! 0 (paidPayer a L)).getD i default).data.size
+        (bank.features.active .relax_post_exec_min_balance_check) = true)
+    (sum : (((List.range a.keys.size).filter fun i => a.writable.getD i false).map fun i =>
+        ((a.before.set! 0 (paidPayer a L)).getD i default).lamports).sum =
+      (((List.range a.keys.size).filter fun i => a.writable.getD i false).map fun i =>
+        (after.getD i default).lamports).sum) :
     Svm.checkAfter bank a.rent a.keys a.writable a.before after L = .ok () := by
   -- The start accounts against the accounts before.
   have start : ∀ i, ((a.before.set! 0 (paidPayer a L)).getD i default).lamports =
@@ -104,14 +123,8 @@ theorem checkAfter_of_start (bank : Svm.Bank) (a : Svm.Admitted) (L : Nat) (afte
       simp [paidPayer, Array.getElem?_eq_getElem hpos]
     · rw [ite_eq_right (Ne.symm hi), ite_eq_right hi]
       exact ⟨rfl, rfl, rfl⟩
-  have fact : ∀ i, i < a.keys.size →
-      (after.getD i default).lamports = (if i = 0 then L else (a.before.getD i default).lamports) ∧
-      (after.getD i default).data.size = (a.before.getD i default).data.size ∧
-      (after.getD i default).owner = (a.before.getD i default).owner := fun i hi =>
-    ⟨(h i hi).1.trans (start i).1, (h i hi).2.1.trans (start i).2.1,
-      (h i hi).2.2.trans (start i).2.2⟩
   unfold Svm.checkAfter
-  have rent : ((List.range a.keys.size).filter fun i => a.writable.getD i false).all (fun i =>
+  have rentOk : ((List.range a.keys.size).filter fun i => a.writable.getD i false).all (fun i =>
       a.keys.getD i default = Svm.Pubkey.incinerator ||
         Svm.rentTransitionAllowed
           (Svm.preRentState (if i = 0 then L else (a.before.getD i default).lamports)
@@ -135,18 +148,43 @@ theorem checkAfter_of_start (bank : Svm.Bank) (a : Svm.Admitted) (L : Nat) (afte
     rw [List.all_eq_true]
     intro i hi
     have lt : i < a.keys.size := List.mem_range.1 (List.mem_filter.1 hi).1
-    obtain ⟨l, sz, ow⟩ := fact i lt
-    rw [l, sz, ow]
-    rw [rent_same _ _ _ _ _ (fun hr hp => by rw [hp, hr]; simp), Bool.or_true]
-  have sum : (((List.range a.keys.size).filter fun i => a.writable.getD i false).map fun i =>
+    have wr : a.writable.getD i false = true := (List.mem_filter.1 hi).2
+    obtain ⟨sz, ow⟩ := fields i lt
+    obtain ⟨sl, ss, so⟩ := start i
+    rw [sz, ss, ow, so]
+    simp only [ge_iff_le, Nat.le_refl, decide_true, Bool.and_true]
+    rcases rent i lt wr with l | r
+    · rw [l, sl, rent_same _ _ _ _ _ (fun hr hp => by rw [hp, hr]; simp), Bool.or_true]
+    · rw [sl, ss] at r
+      unfold Svm.staticRentTransitionAllowed at r
+      rw [postRentState_relaxed, r, Bool.or_true]
+  have sum' : (((List.range a.keys.size).filter fun i => a.writable.getD i false).map fun i =>
         if i = 0 then L else (a.before.getD i default).lamports).sum =
       (((List.range a.keys.size).filter fun i => a.writable.getD i false).map fun i =>
         (after.getD i default).lamports).sum := by
+    rw [← sum]
+    congr 1
+    apply List.map_congr_left
+    intro i _
+    exact (start i).1.symm
+  simp only [rentOk, sum', Bool.not_true, Bool.false_eq_true, ite_false, ne_eq, not_true_eq_false]
+
+/-- **Accounts that keep their lamports, size and owner pass the check after
+    execution.** `after` is compared with the accounts the instructions
+    started from (the accounts before, with the fee payer charged). -/
+theorem checkAfter_of_start (bank : Svm.Bank) (a : Svm.Admitted) (L : Nat) (after : Array Svm.Account)
+    (hpos : 0 < a.before.size)
+    (h : ∀ i, i < a.keys.size →
+      (after.getD i default).lamports = ((a.before.set! 0 (paidPayer a L)).getD i default).lamports ∧
+      (after.getD i default).data.size =
+        ((a.before.set! 0 (paidPayer a L)).getD i default).data.size ∧
+      (after.getD i default).owner = ((a.before.set! 0 (paidPayer a L)).getD i default).owner) :
+    Svm.checkAfter bank a.rent a.keys a.writable a.before after L = .ok () :=
+  checkAfter_of_fields bank a L after hpos (fun i hi => (h i hi).2) (fun i hi _ => .inl (h i hi).1) (by
     congr 1
     apply List.map_congr_left
     intro i hi
-    exact (fact i (List.mem_range.1 (List.mem_filter.1 hi).1)).1.symm
-  simp only [rent, sum, Bool.not_true, Bool.false_eq_true, ite_false, ne_eq, not_true_eq_false]
+    exact ((h i (List.mem_range.1 (List.mem_filter.1 hi).1)).1).symm)
 
 /-! ## One instruction -/
 

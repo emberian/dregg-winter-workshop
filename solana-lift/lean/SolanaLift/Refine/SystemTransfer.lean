@@ -1,5 +1,6 @@
 import SolanaLift.Refine.Builtins
 import SolanaLift.Refine.Records
+import SolanaLift.Refine.Bank
 
 /-!
 # The System program's Transfer as a leaf of the runtime
@@ -17,6 +18,12 @@ lamports from a signing, data-free, system-owned account to another account.
 * `systemTransfer_executeTopLevel`: at the top level, the instruction
   succeeds, charges 150 compute units, and leaves the account table with the
   two balances moved.
+* `systemTransfer_commit`: a transaction of that instruction among
+  ComputeBudget instructions executes without error and its commit is a run
+  of changes: the two balances moved (`commitAt`), the fee payer's, and
+  no-ops. The rent rule for each moved balance
+  (`Svm.staticRentTransitionAllowed`) is a hypothesis, which the bank's rent
+  sysvar and the two balances decide.
 -/
 
 namespace SolanaLift.Refine
@@ -275,5 +282,236 @@ theorem systemTransfer_executeTopLevel (env : Svm.ExecEnv) (t : Svm.TxnCtx) (ins
     omega
   rw [executeTopLevel_of_dispatch env t instr cu index top.stack key top.trace top.noSysvar hd rfl lam]
   rfl
+
+/-! ## The transaction and the bank -/
+
+/-- A sum over a duplicate-free list in which `f` and `g` differ only at two
+    of its members, where they add up the same. -/
+theorem sum_map_two {l : List Nat} (nd : l.Nodup) {s r : Nat} (hs : s ∈ l) (hr : r ∈ l) (ne : s ≠ r)
+    {f g : Nat → Nat} (same : ∀ j, j ≠ s → j ≠ r → f j = g j) (moved : f s + f r = g s + g r) :
+    (l.map f).sum = (l.map g).sum := by
+  have hr' : r ∈ l.erase s := (List.mem_erase_of_ne (Ne.symm ne)).2 hr
+  have p : l.Perm (s :: r :: (l.erase s).erase r) :=
+    (List.perm_cons_erase hs).trans (List.Perm.cons s (List.perm_cons_erase hr'))
+  have rest : ∀ j ∈ (l.erase s).erase r, f j = g j := by
+    intro j hj
+    obtain ⟨jr, hj⟩ := (nd.erase s).mem_erase_iff.1 hj
+    obtain ⟨js, -⟩ := nd.mem_erase_iff.1 hj
+    exact same j js jr
+  rw [(p.map f).sum_nat, (p.map g).sum_nat]
+  simp only [List.map_cons, List.sum_cons, List.map_congr_left rest]
+  omega
+
+/-- The account table after the transfer: the two balances moved. -/
+theorem afterSystemTransfer_get {t : Svm.TxnCtx} {instr : Svm.InstrInfo} {index : Nat} {a₀ a₁ : Svm.Account}
+    {amt : Nat} (acc₀ : t.accounts[idxOf instr 0]? = some a₀) (acc₁ : t.accounts[idxOf instr 1]? = some a₁)
+    (ne : idxOf instr 0 ≠ idxOf instr 1) (j : Nat) :
+    (afterSystemTransfer t instr index a₀ a₁ amt).accounts[j]? =
+      if idxOf instr 1 = j then some { a₁ with lamports := a₁.lamports + amt }
+      else if idxOf instr 0 = j then some { a₀ with lamports := a₀.lamports - amt } else t.accounts[j]? := by
+  have acc₁' : (t.setAccount (idxOf instr 0) { a₀ with lamports := a₀.lamports - amt }).accounts[
+      idxOf instr 1]? = some a₁ := by
+    rw [setAccount_get _ acc₀, ite_eq_right ne]; exact acc₁
+  show ((t.setAccount (idxOf instr 0) _).setAccount (idxOf instr 1) _).accounts[j]? = _
+  rw [setAccount_get _ acc₁', setAccount_get _ acc₀]
+
+set_option maxHeartbeats 4000000 in
+/-- **A System transfer in the bank.** For a transaction the runtime admits
+    against bank `b` (unseen by its status cache) whose instruction `m` is a
+    System Transfer of `amt` lamports between two distinct writable accounts,
+    from a signing, data-free, system-owned account `a₀` at `k₀` that holds
+    them to an account `a₁` at `k₁` that can take them, and whose other
+    instructions are ComputeBudget instructions, with a fee payer that
+    validates and accounts that load: `Svm.executeTxn` executes it without
+    error; committing it is a run of its changes from the bank's state to the
+    next bank's; the two accounts' changes, their balances moved, are among
+    them (`commitAt`: the bank's account before, the moved account after,
+    none if it is left empty); and every change is the fee payer's, a no-op,
+    or one of those two. The sender may be the fee payer: its change is then
+    the fee payer's, fee and transfer together.
+
+    Hypotheses beyond the instruction's (`dec`, the flags, the program key
+    and its native-loader account, the accounts as the instruction context
+    holds them; discharged by the transaction and the bank): `hfee`, `hload`
+    (evaluations of `Svm.validateFeePayer` and `Svm.loadAccounts`), `hsys`,
+    `budgetIxs`, `room`, the meter, and `rent₀`, `rent₁`: the runtime's rent
+    rule for an account whose size did not change
+    (`Svm.staticRentTransitionAllowed`) allows each balance's move. -/
+theorem systemTransfer_commit (b : Svm.SlotBank) (tx : Svm.Txn) (a : Svm.Admitted)
+    (admit : Svm.admitTxn b.toBank tx = .ok a)
+    (unseen : (a.nonce.isNone && b.toBank.alreadyProcessed tx) = false) {L : Nat}
+    (hfee : (if tx.isWritableInMessage 0 then
+        Svm.validateFeePayer b.toBank a.rent (a.before[0]?.getD Svm.emptyAccount)
+          (min (tx.signatureFee + a.budget.priorityFee) (2 ^ 64 - 1))
+      else .error .accountNotFound) = .ok L)
+    (hload : (Svm.loadAccounts b.toBank tx a.keys (a.instructionContext tx L).accounts
+      a.budget.loadedAccountsDataSizeLimit).2 = .ok ())
+    (hsys : a.keys.findIdx? (· = Svm.Pubkey.sysvarInstructions) = none)
+    {ix : Svm.CompiledInstr} {m : Nat} (hix : tx.instrs[m]? = some ix)
+    (budgetIxs : ∀ j c, j ≠ m → tx.instrs[j]? = some c →
+      BudgetIx (a.instructionContext tx L) (tx.instrInfo a.writable c))
+    (room : tx.instrs.size ≤ Svm.maxInstructionTraceLength)
+    {amt : Nat} {a₀ a₁ : Svm.Account} {k₀ k₁ : Svm.Pubkey}
+    (dec : Svm.System.decode (tx.instrInfo a.writable ix).data = some (.transfer amt))
+    (count : (tx.instrInfo a.writable ix).accounts.size = 2)
+    (prog : (a.instructionContext tx L).programKey? (tx.instrInfo a.writable ix) =
+      some Svm.Pubkey.systemProgram)
+    (acct : ∃ p, (a.instructionContext tx L).accounts[(tx.instrInfo a.writable ix).programIdx]? = some p ∧
+      p.owner = Svm.Pubkey.nativeLoader)
+    (signer : ((tx.instrInfo a.writable ix).accounts.getD 0 default).isSigner = true)
+    (w₀ : ((tx.instrInfo a.writable ix).accounts.getD 0 default).isWritable = true)
+    (w₁ : ((tx.instrInfo a.writable ix).accounts.getD 1 default).isWritable = true)
+    (acc₀ : (a.instructionContext tx L).accounts[idxOf (tx.instrInfo a.writable ix) 0]? = some a₀)
+    (acc₁ : (a.instructionContext tx L).accounts[idxOf (tx.instrInfo a.writable ix) 1]? = some a₁)
+    (key₀ : a.keys[idxOf (tx.instrInfo a.writable ix) 0]? = some k₀)
+    (key₁ : a.keys[idxOf (tx.instrInfo a.writable ix) 1]? = some k₁)
+    (ne : idxOf (tx.instrInfo a.writable ix) 0 ≠ idxOf (tx.instrInfo a.writable ix) 1)
+    (empty : a₀.data.size = 0) (owned : a₀.owner = Svm.Pubkey.systemProgram)
+    (funds : amt ≤ a₀.lamports) (fits : a₁.lamports + amt < 2 ^ 64)
+    (rent₀ : Svm.staticRentTransitionAllowed a.rent a₀.lamports (a₀.lamports - amt) a₀.data.size
+      (b.features.active .relax_post_exec_min_balance_check) = true)
+    (rent₁ : Svm.staticRentTransitionAllowed a.rent a₁.lamports (a₁.lamports + amt) a₁.data.size
+      (b.features.active .relax_post_exec_min_balance_check) = true)
+    (budget : Svm.computeBudgetUnits * (tx.instrs.size - 1) + Svm.System.computeUnits ≤
+      a.budget.unitLimit) :
+    ∃ r : Svm.ExecutedTxn,
+      Svm.executeTxn b.toBank tx = .ok (.executed r none) ∧
+      PanZk.Solana.run (stateOf b.account) (txnChanges b r) =
+        some (stateOf (b.commitAccounts tx.numSignatures (.executed r none)).account) ∧
+      commitAt b k₀ { a₀ with lamports := a₀.lamports - amt } ∈ txnChanges b r ∧
+      commitAt b k₁ { a₁ with lamports := a₁.lamports + amt } ∈ txnChanges b r ∧
+      (∀ c ∈ txnChanges b r, c.key = keyOf (a.keys.getD 0 default) ∨ c.old = c.new ∨
+        c = commitAt b k₀ { a₀ with lamports := a₀.lamports - amt } ∨
+        c = commitAt b k₁ { a₁ with lamports := a₁.lamports + amt }) := by
+  have cb : Svm.computeBudgetUnits = 150 := rfl
+  have cs : Svm.System.computeUnits = 150 := rfl
+  rw [cb, cs] at budget
+  have hm : m < tx.instrs.size := by
+    rcases Nat.lt_or_ge m tx.instrs.size with h | h
+    · exact h
+    · rw [Array.getElem?_eq_none h] at hix; cases hix
+  obtain ⟨hk, hbefore, -⟩ := admitTxn_ok admit
+  have hsize : a.before.size = a.keys.size := by rw [hbefore, Array.size_map]
+  have payer : (a.before[0]?.getD Svm.emptyAccount).lamports ≠ 0 := by
+    split at hfee
+    · exact (validateFeePayer_ok hfee).1
+    · cases hfee
+  have hpos : 0 < a.before.size := by
+    rcases Nat.eq_zero_or_pos a.before.size with e | p
+    · exfalso; apply payer; rw [Array.getElem?_eq_none (by omega)]; rfl
+    · exact p
+  have hctx := instructionContext_accounts a tx L hsize hsys
+  -- The instruction where the loop reaches it.
+  obtain ⟨facc, fkeys, -, ftr⟩ := ranFrom_fields tx a.writable (a.instructionContext tx L) 0 m
+  have top : TopLevel (ranFrom tx a.writable (a.instructionContext tx L) 0 m) :=
+    TopLevel.ranFrom ⟨rfl, (by show (0 : Nat) < Svm.maxInstructionTraceLength; decide), hsys⟩ 0 m (by
+      rw [show (a.instructionContext tx L).trace.size = 0 from rfl]; omega)
+  have leaf := systemTransfer_executeTopLevel (a.executionEnv b.toBank (a.instructionContext tx L).accounts)
+    (ranFrom tx a.writable (a.instructionContext tx L) 0 m) (tx.instrInfo a.writable ix)
+    (a.budget.unitLimit - Svm.computeBudgetUnits * m) m top dec count
+    (by show (ranFrom _ _ _ _ _).keys[_]? = _; rw [fkeys]; exact prog)
+    (by rw [facc]; exact acct) signer w₀ w₁ (by rw [facc]; exact acc₀) (by rw [facc]; exact acc₁) ne
+    empty owned funds fits (by rw [cb, cs]; omega)
+  -- What it leaves.
+  have get := afterSystemTransfer_get (index := m) (amt := amt)
+    (t := ranFrom tx a.writable (a.instructionContext tx L) 0 m) (by rw [facc]; exact acc₀)
+    (by rw [facc]; exact acc₁) ne
+  rw [facc] at get
+  have hlt : ∀ j, (a.instructionContext tx L).accounts[j]?.isSome = true → j < a.keys.size := by
+    intro j h
+    rcases Nat.lt_or_ge j a.keys.size with l | g
+    · exact l
+    · rw [hctx, Array.getElem?_eq_none (by rw [Array.size_set!]; omega)] at h; cases h
+  have lt₀ : idxOf (tx.instrInfo a.writable ix) 0 < a.keys.size := hlt _ (by rw [acc₀]; rfl)
+  have lt₁ : idxOf (tx.instrInfo a.writable ix) 1 < a.keys.size := hlt _ (by rw [acc₁]; rfl)
+  have startD : ∀ j, ((a.before.set! 0 (paidPayer a L)).getD j default) =
+      ((a.instructionContext tx L).accounts.getD j default) := fun j => by rw [hctx]
+  have afterD : ∀ j, ((afterSystemTransfer (ranFrom tx a.writable (a.instructionContext tx L) 0 m)
+      (tx.instrInfo a.writable ix) m a₀ a₁ amt).accounts.getD j default) =
+      if idxOf (tx.instrInfo a.writable ix) 1 = j then { a₁ with lamports := a₁.lamports + amt }
+      else if idxOf (tx.instrInfo a.writable ix) 0 = j then { a₀ with lamports := a₀.lamports - amt }
+      else (a.instructionContext tx L).accounts.getD j default := by
+    intro j
+    simp only [Array.getD_eq_getD_getElem?, get j]
+    split
+    · rfl
+    · split <;> rfl
+  have start₀ : (a.instructionContext tx L).accounts.getD (idxOf (tx.instrInfo a.writable ix) 0) default = a₀ := by
+    rw [Array.getD_eq_getD_getElem?, acc₀]; rfl
+  have start₁ : (a.instructionContext tx L).accounts.getD (idxOf (tx.instrInfo a.writable ix) 1) default = a₁ := by
+    rw [Array.getD_eq_getD_getElem?, acc₁]; rfl
+  -- The check after execution.
+  have wr₀ : a.writable.getD (idxOf (tx.instrInfo a.writable ix) 0) false = true := by
+    have ixs : 1 < ix.accounts.size := by
+      have := count; simp [Svm.Txn.instrInfo] at this; omega
+    exact (instrInfo_writable tx a.writable ix 0 (by omega)).symm.trans w₀
+  have wr₁ : a.writable.getD (idxOf (tx.instrInfo a.writable ix) 1) false = true := by
+    have ixs : 1 < ix.accounts.size := by
+      have := count; simp [Svm.Txn.instrInfo] at this; omega
+    exact (instrInfo_writable tx a.writable ix 1 (by omega)).symm.trans w₁
+  have check := checkAfter_of_fields b.toBank a L
+    (afterSystemTransfer (ranFrom tx a.writable (a.instructionContext tx L) 0 m)
+      (tx.instrInfo a.writable ix) m a₀ a₁ amt).accounts hpos
+    (fun j _ => by
+      rw [afterD, startD]
+      split
+      · rename_i e; subst e; rw [start₁]; exact ⟨rfl, rfl⟩
+      · split
+        · rename_i e; subst e; rw [start₀]; exact ⟨rfl, rfl⟩
+        · exact ⟨rfl, rfl⟩)
+    (fun j _ _ => by
+      rw [afterD, startD]
+      split
+      · rename_i e; subst e; rw [start₁]; exact .inr rent₁
+      · split
+        · rename_i e; subst e; rw [start₀]; exact .inr rent₀
+        · exact .inl rfl)
+    (by
+      apply sum_map_two ((List.nodup_range).filter _)
+        (List.mem_filter.2 ⟨List.mem_range.2 lt₀, wr₀⟩) (List.mem_filter.2 ⟨List.mem_range.2 lt₁, wr₁⟩) ne
+      · intro j h₀ h₁
+        rw [afterD, startD, ite_eq_right (Ne.symm h₁), ite_eq_right (Ne.symm h₀)]
+      · rw [afterD, afterD, startD, startD, ite_eq_right (Ne.symm ne), ite_eq_left rfl, ite_eq_left rfl,
+          start₀, start₁]
+        show a₀.lamports + a₁.lamports = (a₀.lamports - amt) + (a₁.lamports + amt)
+        omega)
+  obtain ⟨t', exec, hafter⟩ := executeAdmitted_leaf b.toBank tx a hfee hload hsys hix budgetIxs room
+    (by rw [cb]; omega) leaf rfl
+    (by show (ranFrom tx a.writable (a.instructionContext tx L) 0 m).keys = _; rw [fkeys]; rfl)
+    (by show ((ranFrom tx a.writable (a.instructionContext tx L) 0 m).trace.push _).size = _
+        rw [Array.size_push, ftr, show (a.instructionContext tx L).trace.size = 0 from rfl, Nat.zero_add])
+    (fun j => by
+      rw [get]
+      split
+      · rename_i e; subst e; rw [acc₁]; rfl
+      · split
+        · rename_i e; subst e; rw [acc₀]; rfl
+        · rfl)
+    (by rw [cb, cs]; omega) check
+  -- The commit.
+  obtain ⟨r, exec', runC, mem, cls⟩ := commit_of_after b tx a admit unseen exec (n := 2)
+    (idx := fun i => idxOf (tx.instrInfo a.writable ix) i) (k := fun i => if i = 0 then k₀ else k₁)
+    (new := fun i => if i = 0 then { a₀ with lamports := a₀.lamports - amt }
+      else { a₁ with lamports := a₁.lamports + amt })
+    (fun i hi => by
+      rcases (by omega : i = 0 ∨ i = 1) with rfl | rfl
+      · exact key₀
+      · exact key₁)
+    (fun i hi => by
+      rw [hafter, get]
+      rcases (by omega : i = 0 ∨ i = 1) with rfl | rfl
+      · rw [ite_eq_right (Ne.symm ne), ite_eq_left rfl]; rfl
+      · rw [ite_eq_left rfl]; rfl)
+    (fun j z hm => by
+      rw [hafter, get, ite_eq_right (hm 1 (by decide)), ite_eq_right (hm 0 (by decide)), hctx,
+        set!_get? _ _ _ _ hpos, ite_eq_right (Ne.symm z)])
+  refine ⟨r, exec', runC, mem 0 (by decide) (getD_true wr₀), mem 1 (by decide) (getD_true wr₁), ?_⟩
+  intro c hc
+  rcases cls c hc with h | h | ⟨i, hi, rfl⟩
+  · exact .inl h
+  · exact .inr (.inl h)
+  · rcases (by omega : i = 0 ∨ i = 1) with rfl | rfl
+    · exact .inr (.inr (.inl rfl))
+    · exact .inr (.inr (.inr rfl))
 
 end SolanaLift.Refine
