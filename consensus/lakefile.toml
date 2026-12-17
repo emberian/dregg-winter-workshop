@@ -1,15 +1,17 @@
 name = "consensus"
 version = "0.1.0"
-defaultTargets = ["ConsensusCompiler", "RetentionCheck", "PublicAgent", "recovery", "message", "dispatch", "policy",
+defaultTargets = ["ConsensusCompiler", "RetentionCheck", "recovery", "message", "dispatch", "policy",
   "departure", "regression", "select", "receipt-activity"]
 
 # The consensus compiler: the decisions behind the native recovery, message, dispatch, policy,
 # departure and regression tools (`lake build` puts them in .lake/build/bin), and their proofs.
+# ReceiptActivity is the returning reader's activity; RetainActivity builds on it, and the
+# `receipt-activity` tool prints its compiled table (compiler/receipt_activity.table).
 [[lean_lib]]
 name = "ConsensusCompiler"
 srcDir = "compiler"
 roots = ["Audit", "Coordination", "Coverage", "Disclosure", "Dispatch", "Exit", "Explain", "Finish",
-  "Journal", "Live", "Message", "Portfolio", "Remedy", "RetainActivity", "Retention"]
+  "Journal", "Live", "Message", "Portfolio", "ReceiptActivity", "Remedy", "RetainActivity", "Retention"]
 
 # Retention selection's proofs together with the activity it retains.
 [[lean_lib]]
@@ -27,11 +29,6 @@ roots = ["ExitLiquidity", "RecoveryRights"]
 name = "ActivityInputs"
 srcDir = "../activities"
 roots = ["Core", "Lease", "Projection"]
-
-[[lean_lib]]
-name = "PublicAgent"
-srcDir = "../panzk/research/public_agent"
-roots = ["ReceiptActivity", "Agent", "Reservations"]
 
 [[lean_exe]]
 name = "recovery"
@@ -70,5 +67,5 @@ root = "Select"
 
 [[lean_exe]]
 name = "receipt-activity"
-srcDir = "../panzk/research/public_agent"
+srcDir = "compiler"
 root = "ReceiptActivity"

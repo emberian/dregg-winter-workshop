@@ -303,7 +303,7 @@ mod tests {
         // The subject here is the footer relation. These expected block
         // IDs are fixture data, not a source of finality.
         let packets: Vec<Value> = serde_json::from_slice(&inflate(include_bytes!(
-            "../../panzk/research/public_agent/fixtures/run10-headers.json.gz"
+            "../research/bank/run10-headers.json.gz"
         )))
         .unwrap();
         assert_eq!(packets.len(), 11);

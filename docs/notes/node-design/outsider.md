@@ -28,7 +28,7 @@ The collection pins the two roles. An offer commits to its collection, interview
 
 ## The missing adapter
 
-Start with one trusted custodian holding encrypted drafts and controlling key release. Its checker authenticates signatures, then uses [the observer's local publication transaction](../../../panzk/research/public_agent/publication.py#L124) to advance the head and record a delivery instruction together. Keep secrets outside that public archive. A replacement dispatcher reads the committed instruction and delivers the same sealed package to a library that deduplicates by decision. [Activity tables](../../../activities/Core.lean) could drive retries. [CapTP revocation](../../../panzk/crates/panzk-zkvm/src/captp_vat.rs#L1227) can retire access to drafts. Neither supplies the race decision. Independent database copies can disagree.
+Start with one trusted custodian holding encrypted drafts and controlling key release. Its checker authenticates signatures, then advances the head and records a delivery instruction together in one local transaction. Keep secrets outside that public archive. A replacement dispatcher reads the committed instruction and delivers the same sealed package to a library that deduplicates by decision. [Activity tables](../../../activities/Core.lean) could drive retries. [CapTP revocation](../../../panzk/crates/panzk-zkvm/src/captp_vat.rs#L1227) can retire access to drafts. Neither supplies the race decision. Independent database copies can disagree.
 
 ## Give this to a stranger
 

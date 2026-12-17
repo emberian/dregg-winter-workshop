@@ -16,7 +16,7 @@ if command -v swarm-build >/dev/null; then runner=(swarm-build); fi
 (cd consensus && "${runner[@]}" lake build select receipt-activity RetentionCheck)
 cp consensus/.lake/build/bin/select "$out/select"
 consensus/.lake/build/bin/receipt-activity > "$out/receipt.table"
-cmp "$out/receipt.table" panzk/research/public_agent/receipt_activity.table
+cmp "$out/receipt.table" consensus/compiler/receipt_activity.table
 (cd consensus && "${runner[@]}" lake env lean compiler/RetainActivity.lean) > "$out/retain.table"
 build_args=(--offline --locked --manifest-path consensus/Cargo.toml -j2)
 "${runner[@]}" cargo test "${build_args[@]}" --bin receipt-retention
