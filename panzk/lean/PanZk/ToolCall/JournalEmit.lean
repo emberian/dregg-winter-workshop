@@ -3,7 +3,7 @@ import PanZk.Zkvm.CycleTab
 
 /-! Write the agent's journal class as the cycle registers it: `tool_journal.wprog`
 (`JournalCell.cls.circuit` as `WPRG` v1) and `tool_journal.ports` (`JournalCell.cls.ports` as
-`WPRT` v2). The bytes are written only when the written bytes decode to a circuit of the same
+`WPRT` v3). The bytes are written only when the written bytes decode to a circuit of the same
 counters. Run from panzk/lean: `lake exe panzk-tool-journal-emit ../crates/panzk-zkvm/artifacts`;
 `scripts/emit-all` writes the two files (job `panzk/tool-journal`). -/
 

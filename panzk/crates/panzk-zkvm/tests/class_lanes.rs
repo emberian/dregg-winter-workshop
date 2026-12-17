@@ -38,7 +38,7 @@ fn artifact(file: &str) -> Vec<u8> {
 fn step(name: &str) -> (StepProgram, usize) {
     let (wprog, ports) = (artifact(&format!("{name}_step.wprog")), artifact(&format!("{name}_step.ports")));
     let inputs = WordCircuitBundle::from_lean_wprg_bytes(&wprog).unwrap().input_words;
-    let args = ports_from_lean(&ports).unwrap().public.iter().filter(|&&i| i < inputs).count();
+    let args = ports_from_lean(&ports).unwrap().0.public.iter().filter(|&&i| i < inputs).count();
     (class_step(&wprog, &ports).unwrap(), args)
 }
 

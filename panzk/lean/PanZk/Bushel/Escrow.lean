@@ -17,7 +17,7 @@ thirty-two masked shifts added up each, which is the product for the tick
 counts the checks admit (`Kit.mulW_eq`; `accepted_voucher` states the
 amounts as products).
 
-`step c s` is the whole machine: a call `c` (thirty words) on a state
+`step c s` is the whole machine: a call `c` (thirty-four words) on a state
 `s` (fifty-one words) is one of eleven operations, or names none. Each
 operation is a list of checks, each with the reason it refuses for, and the
 state and asset delta of the accepted call (`Arm`). A refused call leaves
@@ -25,7 +25,7 @@ the state as it was and reports its reason; it is still a result, so a
 history records refusals as it records acceptances.
 
 `PanZk.Bushel.EscrowProg` is the same machine as a `BushelProg`, with
-`run_words` saying the compiled program computes `step` on every thirty
+`run_words` saying the compiled program computes `step` on every thirty-four
 argument words and every state. `PanZk.Bushel.EscrowCell` registers it as a
 class of the recursive cycle.
 
@@ -39,14 +39,20 @@ receiver's check on each published call, as for the tab escrow
 (`CycleTab.Call.at_context`). `seq` is the sequence number the call was
 signed at: a call is taken only in the state it names (`accepted_seq`).
 
-Hashes. No operation computes a hash. A voucher call states the PayWord
-anchor it settles against and the preimage it reveals, and the step checks
-the stated anchor is the pinned one; that the preimage hashes to the pinned
-tip in `delta` steps is the claim `VoucherClaim`, stated on the published
-words and discharged by a hash receipt joined to the turn. `voucher_chain`
-is what the claim gives along a history. The chain id of a pin and the
-finality of a freeze are claims of the same kind (`PinClaim`,
-`ActivateClaim`).
+Hashes. No operation computes a hash. Every call carries four digest words
+(`p22 .. p25`, `Call.digest`) that the class's hash port
+(`EscrowCell.cls`) states are the first four words of the image of the
+domain word `p21`, the cell's name, the PayWord id `p0 .. p3`, the allowance
+`p17 .. p20` and the two parties `p15`, `p16` (`chainInput`). A pin accepts
+only the domain word `chainDomain`, the cell's own parties and a chain id
+equal to the digest words, so the chain it pins is `chainId` of the cell
+(`pin_chain`). A voucher call states the PayWord anchor it settles against
+and the preimage it reveals, and the step checks the stated anchor is the
+pinned one; that the preimage hashes to the pinned tip in `delta` steps is
+the claim `VoucherClaim`, stated on the published words and discharged by a
+hash receipt joined to the turn. `voucher_chain` is what the claim gives
+along a history. The finality of a freeze is a claim of the same kind
+(`ActivateClaim`).
 -/
 
 namespace PanZk.Bushel.Escrow
@@ -139,9 +145,10 @@ theorem St.cells_inj {s t : St} (h : s.cells = t.cells) : s = t := by
   simp only [St.cells, List.cons.injEq, and_true] at h
   simp [h]
 
-/-- The thirty words of a call: the operation, the six words of its
+/-- The thirty-four words of a call: the operation, the six words of its
     verified context, the sequence number it was signed at, the second
-    signer, and twenty-two operand words whose meaning the operation gives. -/
+    signer, twenty-two operand words whose meaning the operation gives, and
+    the four digest words of the class's hash port (`p22 .. p25`). -/
 structure Call where
   tag : W
   caller : W
@@ -173,17 +180,65 @@ structure Call where
   p19 : W
   p20 : W
   p21 : W
+  p22 : W
+  p23 : W
+  p24 : W
+  p25 : W
 
 def Call.words (c : Call) : List W :=
   [c.tag, c.caller, c.actor, c.floor, c.ceil, c.era, c.seq, c.co,
    c.p0, c.p1, c.p2, c.p3, c.p4, c.p5, c.p6, c.p7, c.p8, c.p9, c.p10, c.p11, c.p12, c.p13,
-   c.p14, c.p15, c.p16, c.p17, c.p18, c.p19, c.p20, c.p21]
+   c.p14, c.p15, c.p16, c.p17, c.p18, c.p19, c.p20, c.p21, c.p22, c.p23, c.p24, c.p25]
 
 def Call.ofFn (g : Nat → W) : Call :=
   ⟨g 0, g 1, g 2, g 3, g 4, g 5, g 6, g 7, g 8, g 9, g 10, g 11, g 12, g 13, g 14, g 15, g 16,
-    g 17, g 18, g 19, g 20, g 21, g 22, g 23, g 24, g 25, g 26, g 27, g 28, g 29⟩
+    g 17, g 18, g 19, g 20, g 21, g 22, g 23, g 24, g 25, g 26, g 27, g 28, g 29, g 30, g 31, g 32,
+    g 33⟩
 
-theorem Call.words_ofFn (g : Nat → W) : (Call.ofFn g).words = (List.range 30).map g := rfl
+theorem Call.words_ofFn (g : Nat → W) : (Call.ofFn g).words = (List.range 34).map g := rfl
+
+/-- The PayWord id a pin states (`p0 .. p3`). -/
+def Call.payword (c : Call) : D4 := ⟨c.p0, c.p1, c.p2, c.p3⟩
+
+/-- The allowance a pin's chain id binds (`p17 .. p20`): `dregg-tab` carries
+    it in every tick and voucher frame and binds it only through the chain
+    id. -/
+def Call.allowance (c : Call) : D4 := ⟨c.p17, c.p18, c.p19, c.p20⟩
+
+/-- The four digest words of the class's hash port (`p22 .. p25`). -/
+def Call.digest (c : Call) : D4 := ⟨c.p22, c.p23, c.p24, c.p25⟩
+
+/-! ## The PayWord chain id -/
+
+/-- The domain word of an escrow's chain id: the bytes `DTABCHN1`, little
+    endian. -/
+def chainDomain : W := 0x314E484342415444#64
+
+/-- The nineteen words a chain id is the image of: a domain word, the cell's
+    name, the PayWord id, the allowance and the two parties. -/
+def chainInput (dom : W) (self : Ident) (id allowance : D4) (payer payee : W) : List W :=
+  [dom, self.cls, self.name.a, self.name.b, self.name.c, self.name.d, self.name.e, self.name.f,
+   self.name.g, id.a, id.b, id.c, id.d, allowance.a, allowance.b, allowance.c, allowance.d,
+   payer, payee]
+
+/-- The first four words of an image. -/
+def first4 (o : List W) : D4 := ⟨o.getD 0 0, o.getD 1 0, o.getD 2 0, o.getD 3 0⟩
+
+/-- **The PayWord chain id of an escrow cell**: the first four words of the
+    image `h` of the domain word, the cell's name `self`, the PayWord id, the
+    allowance and the two parties. For a registration of the cycle `h` is
+    `CycleWork.portHash perm`, the TurboSHAKE12-style sponge the cycle's
+    hash ports compute; `bushel_tab_chain_id` in `panzk-zkvm` computes it with
+    the cycle's own port image. -/
+def chainId (h : List W → List W) (self : Ident) (id allowance : D4) (payer payee : W) : D4 :=
+  first4 (h (chainInput chainDomain self id allowance payer payee))
+
+/-- What the class's hash port says of call `c` on state `s`: its digest
+    words are the first four words of the image of the domain word, the
+    cell's name, the PayWord id and the allowance the call states, and the
+    two parties it states. -/
+def Pinned (h : List W → List W) (c : Call) (s : St) : Prop :=
+  c.digest = first4 (h (chainInput c.p21 s.self c.payword c.allowance c.p15 c.p16))
 
 /-- The object an `open` names the cell: its class word and its name
     (`p14 .. p21`). -/
@@ -403,17 +458,20 @@ def migrate : Arm where
     ⟨{ s with domain := ⟨c.p0, c.p1, c.p2, c.p3, c.p4, c.p5, c.p6⟩, seq := s.seq + 1 },
       0, 0, 0, 0⟩
 
-/-- `pin id chain root max fee step payer payee` (`p0 .. p16`): the payer
-    pins a PayWord chain of `max` ticks at `fee` units a tick, at most
-    `step` ticks a voucher, that fits what is still escrowed. The call states
-    the two parties its chain id binds (`PinClaim`). -/
+/-- `pin id chain root max fee step payer payee allowance domain`
+    (`p0 .. p21`): the payer pins a PayWord chain of `max` ticks at `fee`
+    units a tick, at most `step` ticks a voucher, that fits what is still
+    escrowed. The call states the two parties, the allowance and the domain
+    word its chain id binds, and the chain id must be the call's digest
+    words: the image of those words and the cell's name (`pin_chain`). -/
 def pin : Arm where
   checks c s := live c s ++
     [(s.held == 0, .held),
      (c.actor == s.payer, .unauthorizedCaller),
      (s.closed == 0, .alreadyClosed),
      (s.pwMax == 0, .pinned),
-     (c.p15 == s.payer && c.p16 == s.payee, .anchorMismatch),
+     (c.p15 == s.payer && c.p16 == s.payee && c.p21 == chainDomain &&
+        c.digest.is c.p4 c.p5 c.p6 c.p7, .anchorMismatch),
      (c.p12 != 0 && leW c.p12 maxTicks && c.p13 != 0 && c.p14 != 0 &&
         (c.p0 ||| c.p1 ||| c.p2 ||| c.p3) != 0 && (c.p8 ||| c.p9 ||| c.p10 ||| c.p11) != 0 &&
         mulFitsW c.p12 c.p13 && leW s.settled s.budget &&
@@ -850,13 +908,6 @@ def VoucherClaim (iter : D4 → D4 → D4 → Nat → D4) (c : Call) : Prop :=
   iter ⟨c.p5, c.p6, c.p7, c.p8⟩ ⟨c.p9, c.p10, c.p11, c.p12⟩ ⟨c.p1, c.p2, c.p3, c.p4⟩ c.p0.toNat =
     ⟨c.p13, c.p14, c.p15, c.p16⟩
 
-/-- The claim a pin call states: its chain id is the hash that binds the
-    cell, the chain's id, an allowance and the two parties. `chainId self id
-    payer payee` is that hash for some allowance. The step does not check
-    it. -/
-def PinClaim (chainId : Ident → D4 → W → W → D4 → Prop) (self : Ident) (c : Call) : Prop :=
-  chainId self ⟨c.p0, c.p1, c.p2, c.p3⟩ c.p15 c.p16 ⟨c.p4, c.p5, c.p6, c.p7⟩
-
 /-- The claim an activation states: the ordering domain it names finalized
     this cell frozen at the sequence number the call was signed at. The step
     does not check it. -/
@@ -913,6 +964,31 @@ theorem pin_chained (iter : D4 → D4 → D4 → Nat → D4) (zero : ∀ i ch x,
   case _ => exact zero _ _ _
   case _ => exact absurd tag (ne 10 (by decide) (by decide))
 
+/-- **The chain a pin pins is the cell's own.** If the call's digest words
+    meet the class's hash port (`Pinned`), an accepted pin leaves the cell
+    pinned to `chainId h` of the cell's own name, its own PayWord id, the
+    allowance the call states and the cell's own two parties.
+
+    `port` is the equation the class's hash port makes on every step: the
+    registration discharges it (`EscrowCell.relation_step` gives it of every
+    step of the registered relation). -/
+theorem pin_chain (h : List W → List W) {c : Call} {s : St} {r : Result} (port : Pinned h c s)
+    (acc : Accepted c s r) (tag : c.tag = 9) :
+    r.st.pwChain = chainId h r.st.self r.st.pwId c.allowance r.st.payer r.st.payee := by
+  have opened : s.seq ≠ 0 := by
+    intro z
+    obtain ⟨t3, -⟩ := accepted_born acc z
+    rw [tag] at t3
+    exact absurd t3 (by decide)
+  obtain ⟨-, -, -, payer, payee, -⟩ := step_terms acc.1 opened
+  have self := step_self acc.1 opened
+  obtain ⟨all, rfl⟩ := acc.at (a := pin) (by rw [tag]; simp [arms])
+  arm_facts all
+  obtain ⟨-, -, -, -, -, -, -, -, ⟨⟨⟨p15, p16⟩, dom⟩, dig⟩, -⟩ := all
+  rw [payer, payee, self]
+  show (⟨c.p4, c.p5, c.p6, c.p7⟩ : D4) = chainId h s.self c.payword c.allowance s.payer s.payee
+  rw [← dig, port, chainId, dom, p15, p16]
+
 /-! ## One escrow from opening to expiry
 
 Every operation has a call it accepts and the checks have calls they refuse:
@@ -951,7 +1027,8 @@ private def paidCalls : List Call :=
    .of 0 8 7 4 (era := 50) (ceil := 500) (ps := [400]),
    .of 0 8 7 5 (era := 51) (ceil := 500) (ps := [450]),
    .of 5 7 7 5 (co := 8),
-   .of 9 7 7 6 (ps := [1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 10, 5, 4, 7, 8]),
+   .of 9 7 7 6 (ps := [1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 10, 5, 4, 7, 8, 0, 0, 0, 0, chainDomain,
+     2, 0, 0, 0]),
    .of 10 8 8 7 (ps := [3, 4, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0]),
    .of 6 7 7 8 (ps := [11, 12, 13, 14, 15, 16, 17]),
    .of 8 9 9 8 (ps := [11, 12, 13, 14, 15, 16, 17]),
@@ -979,6 +1056,6 @@ private def movedCalls : List Call :=
 
 #assert_std_axioms step_refused accepted_seq step_self accepted_born step_terms accepted_authority
 #assert_std_axioms accepted_frozen accepted_held step_conserves accepted_voucher voucher_chain
-#assert_std_axioms pin_chained
+#assert_std_axioms pin_chained pin_chain
 
 end PanZk.Bushel.Escrow

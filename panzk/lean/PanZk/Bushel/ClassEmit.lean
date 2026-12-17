@@ -4,7 +4,8 @@ import PanZk.Bushel.CapCell
 
 /-! Write the classes of the kit as the cycle registers them. For each class
 `<name>_step.wprog` is its circuit (`Kit.Class.circuit`, as `WPRG` v1) and
-`<name>_step.ports` its ports (`Kit.Class.ports`, as `WPRT` v2): the escrow
+`<name>_step.ports` its ports and hash ports (`Kit.Class.ports`,
+`Kit.Class.hashPorts`, as `WPRT` v3): the escrow
 (`Escrow.cls`), the voice (`Voice.cls`) and the capability (`Cap.cls`). A
 class with Joins also has `<name>_join.wprog` and `<name>_join.ports`, its
 Join program (`Kit.Join.circuit`, `Kit.Join.ports`), which the cycle
@@ -42,8 +43,9 @@ def sizes (name : String) (cl : Kit.Class C S R Y) : IO Unit := do
   IO.println s!"{name}: every arm, guards only: {rowsOf cl (cl.parms.map fun a => { a with body := .skip })}"
   IO.println s!"{name}: every arm: {rowsOf cl cl.parms}"
 
-/-- Write `<stem>.wprog` and `<stem>.ports` for a circuit under its ports. -/
-def write (dir stem : String) (c : WordCircuit) (ports : PanZk.Zkvm.CycleSound.Ports) : IO Unit := do
+/-- Write `<stem>.wprog` and `<stem>.ports` for a circuit under its ports and hash ports. -/
+def write (dir stem : String) (c : WordCircuit) (ports : PanZk.Zkvm.CycleSound.Ports)
+    (hashes : List PanZk.Zkvm.CycleLanes.HashPort := []) : IO Unit := do
   IO.println s!"{stem}: {c.numWords} words, {c.andRows.length} and rows, {c.mulRows.length} mul rows, output offset {c.outputOffset}"
   let bytes := encodeWordCircuitWprg c
   match decodeWordCircuitWprg bytes with
@@ -53,12 +55,12 @@ def write (dir stem : String) (c : WordCircuit) (ports : PanZk.Zkvm.CycleSound.P
       throw (IO.userError s!"{stem}.wprog does not decode to the circuit")
   | .error _ => throw (IO.userError s!"{stem}.wprog does not decode")
   IO.FS.writeBinFile s!"{dir}/{stem}.wprog" bytes
-  IO.FS.writeBinFile s!"{dir}/{stem}.ports" (PanZk.Zkvm.CycleTab.encodePorts ports)
+  IO.FS.writeBinFile s!"{dir}/{stem}.ports" (PanZk.Zkvm.CycleTab.encodePorts ports hashes)
   IO.println s!"wrote {bytes.size} bytes"
 
 /-- Write `<name>_step.wprog` and `<name>_step.ports` for a class. -/
 def emit (dir name : String) (cl : Kit.Class C S R Y) : IO Unit :=
-  write dir s!"{name}_step" cl.circuit cl.ports
+  write dir s!"{name}_step" cl.circuit cl.ports cl.hashPorts
 
 /-- Write `<name>_join.wprog` and `<name>_join.ports` for a class's Joins. -/
 def emitJoin (dir name : String) {cl : Kit.Class C S R Y} (j : Kit.Join cl) : IO Unit :=

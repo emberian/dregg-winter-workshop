@@ -93,6 +93,7 @@ use crate::residual_membrane::{
 use dsig_field::keccak::{digest50_framed, turboshake256};
 use dsig_field::rng::XofRng;
 use dsig_realcrypto::sha256::sha256;
+use dsig_sheetpan::transition::HashPort;
 use dsig_slab::blinded_port::{digest50_pub_words, salt_words, turboshake12_commit_trace};
 use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit};
 use std::collections::{BTreeMap, BTreeSet};
@@ -972,13 +973,28 @@ pub fn class_turn_states(pub_io: &[u64]) -> Option<(Digest50, Digest50)> {
 // Calls and receipts
 // ---------------------------------------------------------------------------------------------
 
-/// The 32-byte PayWord `chain_id` of a `BushelHost` tab escrow, domain-separated from Solana
-/// `DRGTAB/CHAIN/v1` while using the same `dregg-tab` `DVCH0001` voucher wire format. It is the
-/// only `chain_id` [`HostOp::PinPayword`] accepts for that escrow on the host `host_id`
-/// ([`BushelHost::host_id`]), so a chain anchored on another deployment or another
-/// ledger is never also payable here.
+/// The domain word of an escrow's PayWord chain id: the bytes `DTABCHN1`, little endian
+/// (`PanZk.Bushel.Escrow.chainDomain`).
+pub const TAB_CHAIN_DOMAIN: u64 = u64::from_le_bytes(*b"DTABCHN1");
+
+/// The four little-endian words of 32 bytes.
+fn words32(bytes: &[u8; 32]) -> [u64; 4] {
+    core::array::from_fn(|k| u64::from_le_bytes(bytes[8 * k..8 * k + 8].try_into().expect("eight bytes")))
+}
+
+/// The 32-byte PayWord `chain_id` of the tab escrow cell `(bushel_id, instance_id)`: the chain
+/// id the escrow class computes (`PanZk.Bushel.Escrow.chainId` at the cycle's port image), the
+/// first four words of the cycle's hash-port sponge ([`HashPort::digest`]) of nineteen words:
+/// [`TAB_CHAIN_DOMAIN`], the cell's name (the Authmesh object [`cell_target`] as its bushel
+/// word and the seven words of its name, which is the class's `self`), the PayWord id, the
+/// allowance id and the two parties, each 32-byte id as four little-endian words. It uses the
+/// same `dregg-tab` `DVCH0001` voucher wire format as Solana's `DRGTAB/CHAIN/v1` chain ids and is
+/// domain-separated from them. It is the only `chain_id` [`HostOp::PinPayword`] accepts for that
+/// escrow, so a chain anchored on another cell, for another allowance or between other
+/// parties is never also payable here. It names no host: a cell is the same object on every
+/// host (`PanZk.Bushel.Escrow.Ident`), and a settlement on a host is bound to that host by the
+/// worker's payout tag ([`payword_payout_message`] under the host-bound message).
 pub fn bushel_tab_chain_id(
-    host_id: &HostId,
     bushel_id: BushelId,
     instance_id: InstanceId,
     payword_id: &PaywordTabId,
@@ -986,16 +1002,19 @@ pub fn bushel_tab_chain_id(
     payer: PrincipalId,
     worker: PrincipalId,
 ) -> PaywordDigest32 {
-    let mut pre = Vec::with_capacity(16 + 32 + 16 + 32 + 32 + 16);
-    pre.extend_from_slice(b"DRGTAB/BUSHEL/v2");
-    pre.extend_from_slice(host_id);
-    pre.extend_from_slice(&bushel_id.to_le_bytes());
-    pre.extend_from_slice(&instance_id.to_le_bytes());
-    pre.extend_from_slice(payword_id);
-    pre.extend_from_slice(allowance_id);
-    pre.extend_from_slice(&payer.to_le_bytes());
-    pre.extend_from_slice(&worker.to_le_bytes());
-    sha256(&pre)
+    let name = cell_target(bushel_id, instance_id);
+    let mut input = Vec::with_capacity(19);
+    input.extend([TAB_CHAIN_DOMAIN, name.bushel]);
+    input.extend(name.instance.words());
+    input.extend(words32(payword_id));
+    input.extend(words32(allowance_id));
+    input.extend([payer, worker]);
+    let port = HashPort { input: (0..input.len()).collect(), output: (0..4).collect() };
+    let mut out = [0u8; 32];
+    for (k, w) in port.digest(&input).into_iter().enumerate() {
+        out[8 * k..8 * k + 8].copy_from_slice(&w.to_le_bytes());
+    }
+    out
 }
 
 /// Parameters pinning a `dregg-tab` 24-round `Keccak-256` PayWord stream onto an open `Tab`
@@ -2811,7 +2830,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                 let fits_budget = total_cost
                     .and_then(|c| ts.settled.checked_add(c))
                     .is_some_and(|end| end <= ts.budget);
-                if p.chain_id != bushel_tab_chain_id(&self.host_id, b, i, &p.payword_id, &p.allowance_id, ts.payer, p.worker) {
+                if p.chain_id != bushel_tab_chain_id(b, i, &p.payword_id, &p.allowance_id, ts.payer, p.worker) {
                     return refuse(self, ctx.caller(), era, Refusal::Payword(PaywordRefusal::ForeignChainId));
                 }
                 if p.payword_id == [0u8; 32]
@@ -8544,7 +8563,7 @@ mod tests {
         let (mut h, k) = host_with_tab(10);
         let payword_id = [0x42u8; 32];
         let allowance_id = [0xA1u8; 32];
-        let chain_id = bushel_tab_chain_id(&DEFAULT_LOCAL_HOST_ID, TAB_BUSHEL, 1, &payword_id, &allowance_id, PAYER, PAYEE);
+        let chain_id = bushel_tab_chain_id(TAB_BUSHEL, 1, &payword_id, &allowance_id, PAYER, PAYEE);
         let max_ticks = 200u32;
         let fee_per_tick = 5u64; // 200 * 5 = 1000 == tab.budget
 
@@ -9229,10 +9248,11 @@ mod tests {
     }
 
     /// Two deployments that enrol the same principals under the same keys: a call tagged for one
-    /// is no call on the other, the tab chain of one is foreign to the other, and the worker's
-    /// payout tag for one settles nothing on the other.
+    /// is no call on the other, a tab chain is the escrow cell's own (another cell's chain id or
+    /// another allowance's is refused), and the worker's payout tag for one host settles nothing
+    /// on the other.
     #[test]
-    fn a_tag_or_tab_chain_made_for_one_host_is_refused_on_another() {
+    fn a_tag_or_payout_made_for_one_host_is_refused_on_another() {
         use dregg_tab::{CheckpointedTabPayer, TabTickVerifier};
 
         const HOST_A: HostId = [0xA1; 32];
@@ -9281,13 +9301,14 @@ mod tests {
         assert!(a.submit(&open_a).unwrap().accepted().is_some());
         assert!(b.submit(&call_for(&HOST_B, PAYER, (TAB_BUSHEL, 1), 0, HostOp::OpenTab(params))).unwrap().accepted().is_some());
 
-        // The PayWord chain of the escrow is the chain of one host.
+        // The PayWord chain of the escrow is the cell's own: the chain id of another cell, or of
+        // this cell for another allowance, is refused.
         let (payword_id, allowance_id) = ([0x42u8; 32], [0xA1u8; 32]);
-        let chain_of = |host: &HostId| { bushel_tab_chain_id(host, TAB_BUSHEL, 1, &payword_id, &allowance_id, PAYER, PAYEE)
-        };
-        let (chain_a, chain_b) = (chain_of(&HOST_A), chain_of(&HOST_B));
-        assert_ne!(chain_a, chain_b);
-        assert_ne!(chain_a, chain_of(&UNBOUND_HOST_ID));
+        let chain_b = bushel_tab_chain_id(TAB_BUSHEL, 1, &payword_id, &allowance_id, PAYER, PAYEE);
+        let other_cell = bushel_tab_chain_id(TAB_BUSHEL, 2, &payword_id, &allowance_id, PAYER, PAYEE);
+        let other_allowance = bushel_tab_chain_id(TAB_BUSHEL, 1, &payword_id, &[0xA2; 32], PAYER, PAYEE);
+        assert_ne!(chain_b, other_cell);
+        assert_ne!(chain_b, other_allowance);
         let (max_ticks, fee_per_tick) = (200u32, 5u64);
         let (mut stream_b, root_b) = CheckpointedTabPayer::new(payword_id, allowance_id, chain_b, max_ticks, [0x77u8; 32]).unwrap();
         let pin_b = TabPaywordParams {
@@ -9300,11 +9321,13 @@ mod tests {
             max_step_ticks: 32,
             worker: PAYEE,
         };
-        let foreign = TabPaywordParams { chain_id: chain_a, ..pin_b };
-        assert_eq!(
-            b.submit(&call_for(&HOST_B, PAYER, (TAB_BUSHEL, 1), 1, HostOp::PinPayword(foreign))).unwrap().refusal(),
-            Some(Refusal::Payword(PaywordRefusal::ForeignChainId))
-        );
+        for chain_id in [other_cell, other_allowance] {
+            let foreign = TabPaywordParams { chain_id, ..pin_b };
+            assert_eq!(
+                b.submit(&call_for(&HOST_B, PAYER, (TAB_BUSHEL, 1), 1, HostOp::PinPayword(foreign))).unwrap().refusal(),
+                Some(Refusal::Payword(PaywordRefusal::ForeignChainId))
+            );
+        }
         assert!(b.submit(&call_for(&HOST_B, PAYER, (TAB_BUSHEL, 1), 1, HostOp::PinPayword(pin_b))).unwrap().accepted().is_some());
 
         // Ten ticks of B's chain, and the worker's payout tag: made for A it settles nothing on
@@ -9552,7 +9575,7 @@ mod tests {
         let pin = TabPaywordParams {
             payword_id: [7; 32],
             allowance_id: [8; 32],
-            chain_id: bushel_tab_chain_id(h.host_id(), TAB_BUSHEL, 1, &[7; 32], &[8; 32], PAYER, PAYEE),
+            chain_id: bushel_tab_chain_id(TAB_BUSHEL, 1, &[7; 32], &[8; 32], PAYER, PAYEE),
             pay_root: [9; 32],
             max_ticks: 10,
             fee_per_tick: 1,

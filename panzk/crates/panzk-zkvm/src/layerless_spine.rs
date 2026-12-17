@@ -6302,7 +6302,7 @@ mod tests {
         // Pin a dregg-tab DVCH0001 24-round Keccak-256 PayWord hash chain onto Tab (TAB_BUSHEL, 1)!
         let payword_id = [0x42u8; 32];
         let allowance_id = [0x99u8; 32];
-        let chain_id = bushel_tab_chain_id(&TEST_CHAIN_ID, TAB_BUSHEL, 1, &payword_id, &allowance_id, PAYER, PAYEE);
+        let chain_id = bushel_tab_chain_id(TAB_BUSHEL, 1, &payword_id, &allowance_id, PAYER, PAYEE);
         let max_ticks = 20u32;
         let fee_per_tick = 15u64;
         let (mut payer, pay_root) =

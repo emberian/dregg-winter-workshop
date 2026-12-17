@@ -97,7 +97,7 @@ impl WordIvc {
         };
         let given: Vec<usize> = ports.state_in.iter().chain(advice_indices).copied().collect();
         Ok(Self {
-            step: StepProgram::new(bundle, ports, &given)?.repeated(lanes)?,
+            step: StepProgram::new(bundle, ports, &[], &given)?.repeated(lanes)?,
             arity: advice_indices.len(),
         })
     }

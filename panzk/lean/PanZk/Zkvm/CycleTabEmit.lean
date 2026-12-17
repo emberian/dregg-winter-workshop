@@ -2,7 +2,7 @@ import PanZk.Zkvm.CycleTab
 
 /-! Write the tab's compiled circuits and the ports the cycle registers for its
 step: `tab_step.wprog` (`tabStepWprg`, the total tab step), `tab_step.ports`
-(`CycleTab.ports` as `WPRT` v2) and `tab_escrow.wprog` (`tabWprg`, the tab
+(`CycleTab.ports` as `WPRT` v3) and `tab_escrow.wprog` (`tabWprg`, the tab
 escrow `tabProg`). A `WPRG` file is written only when its bytes decode to a
 circuit of the same counters. Run from panzk/lean:
 `lake exe panzk-cycle-tab-emit ../crates/panzk-zkvm/artifacts`.
