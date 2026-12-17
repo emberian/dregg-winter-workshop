@@ -24,10 +24,10 @@ constant and matrix. This file proves what those two registers hold.
   commutative ring of characteristic two. `kernelProposal` enters only
   through `Form.checked`.
 
-That `kernelNaive` is the share of the round gates of ports 22 and 23 in
-`exitRoundConst` and `exitRoundMatrix` at `kernelRegs` (given `regular`), and
-that the EVM fills registers 117 to 120 as `kernelRegs` says, are not proved
-here.
+`P3ExitDummy.kernel_dummy` proves that at `kernelRegs` (given `regular`) the
+two registers are the share of the round gates of ports 22 and 23 in
+`exitRoundConst` and `exitRoundMatrix`. That the EVM fills registers 117 to
+120 as `kernelRegs` says is not proved here.
 -/
 namespace Dreggference.Evm.P3ExitTape
 set_option autoImplicit false
