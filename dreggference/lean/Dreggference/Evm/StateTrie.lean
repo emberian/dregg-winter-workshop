@@ -1694,6 +1694,151 @@ theorem storage_root_after {n : Nat} {P T : Node} (hT : CanonRoot n T) (h : Refi
 
 #assert_std_axioms storage_root_after
 
+/-! ## Reading RLP back
+
+`readHdr` reads the header of an RLP item: its own length and the payload length. An `Item`
+is a byte string whose header reads off its own length whatever follows, so a concatenation
+of items splits back into the same items (`items_inj`), and `rlpBytes` and `rlpList` are
+injective (`rlpBytes_inj`, `rlpList_inj`). Lengths stay below `2 ^ 64`, as RLP requires. -/
+
+def readHdr : Raw → Option (Nat × Nat)
+  | [] => none
+  | t :: rest =>
+    let n := t.toNat
+    if n < 128 then some (0, 1)
+    else if n < 184 then some (1, n - 128)
+    else if n < 192 then some (1 + (n - 183), Osaka.big (rest.take (n - 183)))
+    else if n < 248 then some (1, n - 192)
+    else some (1 + (n - 247), Osaka.big (rest.take (n - 247)))
+
+def Item (x : Raw) : Prop := ∃ h l, h + l = x.length ∧ ∀ r, readHdr (x ++ r) = some (h, l)
+
+theorem big_append_one (xs : Raw) (b : UInt8) : Osaka.big (xs ++ [b]) = 256 * Osaka.big xs + b.toNat := by
+  simp [Osaka.big, List.foldl_append]
+
+theorem big_beBytes (n : Nat) : Osaka.big (beBytes n) = n := by
+  induction n using Nat.strongRecOn with
+  | ind n ih =>
+    rw [beBytes]
+    split
+    · next h => subst h; rfl
+    · next h =>
+      rw [big_append_one, ih (n / 256) (by omega)]
+      simp [Nat.mod_lt n (by decide : 256 > 0), Nat.mod_eq_of_lt (Nat.mod_lt n (by decide : 256 > 0))]
+      omega
+
+theorem beBytes_length_le : ∀ (k n : Nat), n < 256 ^ k → (beBytes n).length ≤ k := by
+  intro k
+  induction k with
+  | zero => intro n h; simp at h; subst h; simp [beBytes]
+  | succ k ih =>
+    intro n h
+    rw [beBytes]
+    split
+    · simp
+    · simp only [List.length_append, List.length_singleton]
+      have := ih (n / 256) (by rw [Nat.pow_succ] at h; omega)
+      omega
+
+theorem beBytes_pos {n : Nat} (h : 0 < n) : 0 < (beBytes n).length := by
+  rw [beBytes]; split
+  · omega
+  · simp
+
+theorem toNat_ofNat_lt {n : Nat} (h : n < 256) : (UInt8.ofNat n).toNat = n := by
+  simp [Nat.mod_eq_of_lt h]
+
+theorem header_read (base len : Nat) (hb : base = 128 ∨ base = 192) (hl : len < 2 ^ 64) (rest : Raw) :
+    readHdr (rlpHeader base len ++ rest) = some ((rlpHeader base len).length, len) := by
+  unfold rlpHeader
+  split
+  · next hs =>
+    simp only [List.singleton_append, readHdr, List.length_singleton]
+    rcases hb with rfl | rfl
+    · rw [toNat_ofNat_lt (by omega)]
+      simp only [show ¬ (128 + len < 128) by omega, show 128 + len < 184 by omega, ite_false,
+        ite_true, show 128 + len - 128 = len by omega]
+    · rw [toNat_ofNat_lt (by omega)]
+      simp only [show ¬ (192 + len < 128) by omega, show ¬ (192 + len < 184) by omega,
+        show ¬ (192 + len < 192) by omega, show 192 + len < 248 by omega, ite_false, ite_true,
+        show 192 + len - 192 = len by omega]
+  · next hs =>
+    have hL := beBytes_length_le 8 len (by simpa using hl)
+    have hL0 := beBytes_pos (n := len) (by omega)
+    simp only [List.cons_append, readHdr, List.length_cons]
+    have htake : ((beBytes len) ++ rest).take (beBytes len).length = beBytes len := by simp
+    rcases hb with rfl | rfl
+    · rw [toNat_ofNat_lt (by omega)]
+      simp only [show ¬ (128 + 55 + (beBytes len).length < 128) by omega,
+        show ¬ (128 + 55 + (beBytes len).length < 184) by omega,
+        show 128 + 55 + (beBytes len).length < 192 by omega, ite_false, ite_true,
+        show 128 + 55 + (beBytes len).length - 183 = (beBytes len).length by omega, htake, big_beBytes]
+      congr 2; omega
+    · rw [toNat_ofNat_lt (by omega)]
+      simp only [show ¬ (192 + 55 + (beBytes len).length < 128) by omega,
+        show ¬ (192 + 55 + (beBytes len).length < 184) by omega,
+        show ¬ (192 + 55 + (beBytes len).length < 192) by omega,
+        show ¬ (192 + 55 + (beBytes len).length < 248) by omega, ite_false,
+        show 192 + 55 + (beBytes len).length - 247 = (beBytes len).length by omega, htake, big_beBytes]
+      congr 2; omega
+
+theorem header_item (base len : Nat) (hb : base = 128 ∨ base = 192) (hl : len < 2 ^ 64) (body : Raw)
+    (hbody : body.length = len) : Item (rlpHeader base len ++ body) :=
+  ⟨(rlpHeader base len).length, len, by simp [hbody],
+    fun r => by rw [List.append_assoc]; exact header_read base len hb hl _⟩
+
+theorem rlpBytes_item (b : Raw) (hl : b.length < 2 ^ 64) : Item (rlpBytes b) := by
+  unfold rlpBytes
+  split
+  · next h =>
+    obtain ⟨x, rfl⟩ : ∃ x, b = [x] := by
+      match b, h.1 with
+      | [x], _ => exact ⟨x, rfl⟩
+    refine ⟨0, 1, rfl, fun r => ?_⟩
+    simp only [List.singleton_append, readHdr]
+    simp at h; simp [h]
+  · exact header_item 128 b.length (.inl rfl) hl b rfl
+
+theorem rlpList_item (xs : List Raw) (hl : xs.flatten.length < 2 ^ 64) : Item (rlpList xs) :=
+  header_item 192 _ (.inr rfl) hl _ rfl
+
+theorem item_ne_nil {x : Raw} (h : Item x) : x ≠ [] := by
+  obtain ⟨_, _, _, hr⟩ := h
+  intro e; subst e; have := hr []; simp [readHdr] at this
+
+theorem item_split {x y r s : Raw} (hx : Item x) (hy : Item y) (h : x ++ r = y ++ s) : x = y ∧ r = s := by
+  obtain ⟨h1, l1, e1, r1⟩ := hx
+  obtain ⟨h2, l2, e2, r2⟩ := hy
+  have := (r1 r).symm.trans (h ▸ r2 s)
+  simp only [Option.some.injEq, Prod.mk.injEq] at this
+  have hlen : x.length = y.length := by omega
+  exact List.append_inj h hlen
+
+theorem items_inj : ∀ (xs ys : List Raw), (∀ x ∈ xs, Item x) → (∀ y ∈ ys, Item y) →
+    xs.flatten = ys.flatten → xs = ys
+  | [], [], _, _, _ => rfl
+  | x :: xs, [], hx, _, h => by
+    have := item_ne_nil (hx x (List.mem_cons_self ..)); simp_all
+  | [], y :: ys, _, hy, h => by
+    have := item_ne_nil (hy y (List.mem_cons_self ..)); simp_all
+  | x :: xs, y :: ys, hx, hy, h => by
+    simp only [List.flatten_cons] at h
+    obtain ⟨rfl, ht⟩ := item_split (hx x (List.mem_cons_self ..)) (hy y (List.mem_cons_self ..)) h
+    rw [items_inj xs ys (fun z hz => hx z (List.mem_cons_of_mem _ hz))
+      (fun z hz => hy z (List.mem_cons_of_mem _ hz)) ht]
+
+theorem rlpHeader_inj {base a b : Nat} (hb : base = 128 ∨ base = 192) (ha : a < 2 ^ 64) (hb' : b < 2 ^ 64)
+    {A B : Raw} (h : rlpHeader base a ++ A = rlpHeader base b ++ B) : a = b ∧ A = B := by
+  have := (header_read base a hb ha A).symm.trans (h ▸ header_read base b hb hb' B)
+  simp only [Option.some.injEq, Prod.mk.injEq] at this
+  obtain ⟨_, rfl⟩ := this
+  exact ⟨rfl, List.append_cancel_left h⟩
+
+theorem rlpList_inj {xs ys : List Raw} (hxs : ∀ x ∈ xs, Item x) (hys : ∀ y ∈ ys, Item y)
+    (hx : xs.flatten.length < 2 ^ 64) (hy : ys.flatten.length < 2 ^ 64)
+    (h : rlpList xs = rlpList ys) : xs = ys :=
+  items_inj xs ys hxs hys (rlpHeader_inj (.inr rfl) hx hy h).2
+
 /-! ## A recorded storage trie
 
 The WETH9 token's storage on the anvil node of `dreggference/fixtures/evm/weth9-transfer-anvil.json`
