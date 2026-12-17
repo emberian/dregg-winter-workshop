@@ -702,19 +702,53 @@ trace's parent vector is the one the parent's bank hash commits to. -/
 /-- The first word of the opening: the first word after the changes. -/
 def openBase (s : List Change) : Nat := placeEnd s changesBase
 
-/-- The opening chain's initial value, message word `j < 528`, and outputs. -/
-def openIv (s : List Change) (i : Nat) : Nat := openBase s + i
-def openMsg (s : List Change) (j : Nat) : Nat := openBase s + 8 + j
-def openOut (s : List Change) : Nat := openBase s + 536
+/-- The opening chain from word `b`: its initial value, message word `j < 528`, and outputs. -/
+def openIvAt (b i : Nat) : Nat := b + i
+def openMsgAt (b j : Nat) : Nat := b + 8 + j
+def openOutAt (b : Nat) : Nat := b + 536
 
-def openRows (s : List Change) : List SlabAndRow :=
-  hashRows (openIv s) (openMsg s) 2080 33 ++ BankSlab.rawLinkRows parentAcc (openMsg s) ++
+def openRowsAt (b : Nat) : List SlabAndRow :=
+  hashRows (openIvAt b) (openMsgAt b) 2080 33 ++ BankSlab.rawLinkRows parentAcc (openMsgAt b) ++
     (List.range 8).map fun j =>
-      SlabAndRow.eqLin (wd (openOut s + 8 * 32 + j)) (wd (BankSlab.innerMsg 0 j))
+      SlabAndRow.eqLin (wd (openOutAt b + 8 * 32 + j)) (wd (BankSlab.innerMsg 0 j))
 
 /-- The opening's 33 SHA-256 compressions. -/
-def openInsts (s : List Change) : List (List Nat × List Nat) :=
-  chainInsts (openIv s) (openMsg s) (openOut s) 33
+def openInstsAt (b : Nat) : List (List Nat × List Nat) :=
+  chainInsts (openIvAt b) (openMsgAt b) (openOutAt b) 33
+
+def openIv (s : List Change) (i : Nat) : Nat := openIvAt (openBase s) i
+def openMsg (s : List Change) (j : Nat) : Nat := openMsgAt (openBase s) j
+def openOut (s : List Change) : Nat := openOutAt (openBase s)
+def openRows (s : List Change) : List SlabAndRow := openRowsAt (openBase s)
+def openInsts (s : List Change) : List (List Nat × List Nat) := openInstsAt (openBase s)
+
+/-- **An opening opens the parent.** On every trace satisfying the opening's rows and compressions
+from word `b`, the parent bank hash (the first 32 bytes of the inner message) is SHA-256 of some
+32 bytes and `serialize` of the parent's vector. -/
+theorem openRowsAt_sound (b : Nat) (w : Nat → BitVec 64) (rows : ∀ r ∈ openRowsAt b, r.Sat w)
+    (insts : ∀ x ∈ openInstsAt b, ShaSat w x) :
+    ∃ x : Bytes, x.length = 32 ∧ (BankSlab.innerOf w 0).take 32 =
+      PanZk.Passkey.sha256 (x ++ BankSlab.serialize (BankSlab.rawOf w parentAcc)) := by
+  have hr : ∀ r ∈ hashRows (openIvAt b) (openMsgAt b) 2080 (32 + 1), r.Sat w := fun r hr =>
+    rows r (List.mem_append_left _ (List.mem_append_left _ hr))
+  have link : ∀ r ∈ BankSlab.rawLinkRows parentAcc (openMsgAt b), r.Sat w := fun r hr =>
+    rows r (List.mem_append_left _ (List.mem_append_right _ hr))
+  have opening := hash_sound w (openIvAt b) (openMsgAt b) (openOutAt b) 2080 32 (by decide) hr insts
+  rw [BankSlab.rawLink_msg parentAcc (openMsgAt b) w link] at opening
+  refine ⟨(msgBytes (openMsgAt b) (32 + 1) w).take 32, by rw [List.length_take, length_msgBytes]; decide, ?_⟩
+  rw [opening]
+  apply list_ext_getD
+  · rw [List.length_take, BankSlab.innerOf, List.length_take, length_msgBytes, length_digestBytes]
+    decide
+  · intro p hp
+    rw [List.length_take, BankSlab.innerOf, List.length_take, length_msgBytes] at hp
+    have hp : p < 32 := by omega
+    have e := (eqLin_sat_iff w _ _).1 (rows _ (List.mem_append_right _
+      (List.mem_map.2 ⟨p / 4, List.mem_range.2 (by omega), rfl⟩)))
+    rw [eval_word, eval_word] at e
+    rw [getD_take _ _ _ hp, BankSlab.innerOf, getD_take _ _ _ (by omega),
+      msgBytes_getD _ _ _ _ (by omega), digestBytes_getD _ _ hp]
+    simp [outVec, vget, show p / 4 < 8 by omega, e]
 
 /-- The bank of shape `s`: the AND rows, a `Blake3Arx.prog` block running every lattice term's
 compressions and a `Sha256Arx.prog` block running the bank hash's and the parent opening's.
@@ -763,29 +797,8 @@ theorem stepCircuit_opens (s : List Change) (pubIo : List (BitVec 64)) (w : Nat 
     (h : (stepCircuit s).Sat pubIo w) :
     ∃ x : Bytes, x.length = 32 ∧ (BankSlab.innerOf w 0).take 32 =
       PanZk.Passkey.sha256 (x ++ BankSlab.serialize (BankSlab.rawOf w parentAcc)) := by
-  have rows : ∀ r ∈ openRows s, r.Sat w := fun r hr =>
-    h.1.2.2.1 r (List.mem_append_right _ (List.mem_append_right _ hr))
-  have insts : ∀ x ∈ openInsts s, ShaSat w x := fun x hx =>
-    (h.2 _ (List.mem_cons_of_mem _ (List.mem_singleton_self _))) x (List.mem_append_right _ hx)
-  have hr : ∀ r ∈ hashRows (openIv s) (openMsg s) 2080 (32 + 1), r.Sat w := fun r hr =>
-    rows r (List.mem_append_left _ (List.mem_append_left _ hr))
-  have link : ∀ r ∈ BankSlab.rawLinkRows parentAcc (openMsg s), r.Sat w := fun r hr =>
-    rows r (List.mem_append_left _ (List.mem_append_right _ hr))
-  have opening := hash_sound w (openIv s) (openMsg s) (openOut s) 2080 32 (by decide) hr insts
-  rw [BankSlab.rawLink_msg parentAcc (openMsg s) w link] at opening
-  refine ⟨(msgBytes (openMsg s) (32 + 1) w).take 32, by rw [List.length_take, length_msgBytes]; decide, ?_⟩
-  rw [opening]
-  apply list_ext_getD
-  · rw [List.length_take, BankSlab.innerOf, List.length_take, length_msgBytes, length_digestBytes]
-    decide
-  · intro p hp
-    rw [List.length_take, BankSlab.innerOf, List.length_take, length_msgBytes] at hp
-    have hp : p < 32 := by omega
-    have e := (eqLin_sat_iff w _ _).1 (rows _ (List.mem_append_right _
-      (List.mem_map.2 ⟨p / 4, List.mem_range.2 (by omega), rfl⟩)))
-    rw [eval_word, eval_word] at e
-    rw [getD_take _ _ _ hp, BankSlab.innerOf, getD_take _ _ _ (by omega),
-      msgBytes_getD _ _ _ _ (by omega), digestBytes_getD _ _ hp]
-    simp [outVec, vget, show p / 4 < 8 by omega, e]
+  exact openRowsAt_sound (openBase s) w
+    (fun r hr => h.1.2.2.1 r (List.mem_append_right _ (List.mem_append_right _ hr)))
+    (fun x hx => (h.2 _ (List.mem_cons_of_mem _ (List.mem_singleton_self _))) x (List.mem_append_right _ hx))
 
 end PanZk.Solana.BankStep
