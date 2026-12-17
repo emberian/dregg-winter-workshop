@@ -94,7 +94,6 @@ python3 -B dreggference/scripts/cost_floors.py --csv output/pdf/workshop-costs.c
 python3 -B scripts/check-direct-p3-payment --archive
 python3 -B dreggference/scripts/test_cost_floors.py
 python3 -B dreggference/scripts/test_workshop_costs.py
-python3 -B docs/notes/review-claims.py --strict
 python3 -B dreggference/scripts/workshop_pdf.py
 ```
 

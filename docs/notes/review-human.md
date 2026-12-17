@@ -1,6 +1,6 @@
 # Can the participant still see the right receipt?
 
-15 December 2026. The human-facing review covered 26 leads. Ten warrant a change, four need a targeted test, two suggest a new interface and one needs measurement. Three were already resolved and six were dismissed after checking callers. Four gaps reproduced in the [offline schedule probe](review-human.py) and have since been fixed. A second pass exercised timing, archive integrity and gateway behavior.
+15 December 2026. The human-facing review covered 26 leads. Ten warrant a change, four need a targeted test, two suggest a new interface and one needs measurement. Three were already resolved and six were dismissed after checking callers. Four gaps reproduced in an offline schedule probe and have since been fixed. A second pass exercised timing, archive integrity and gateway behavior.
 
 ## The workflow rule
 
@@ -10,18 +10,15 @@ For each asynchronous operation, specify a local identity, a view generation, th
 
 ## A small executable check
 
-From the repository root with Python 3 and Node 22.18+ run
+From the repository root with Node 22.18+ run
 
 ```sh
-python3 docs/notes/review-human.py
-python3 docs/notes/review-human.py --strict --wasm
 (cd dreggference/web && node scripts/explorer-check.mjs)
-(cd dreggference/web/ops && python3 -B -m unittest test_gateway test_model_status)
 ```
 
-Strict mode exits nonzero on any gap. The original baseline passed five cases and failed four. On Node 26.13.0 the expanded probe passes 22 checks plus four using checked-in Wasm. It imports the [receipt matcher](../../dreggference/flappy-dreggon/claim-receipt.mjs), [timeline renderer](../../dreggference/web/src/stage.ts), [lab controls](../../dreggference/web/src/lab-actions.ts) and [poller](../../dreggference/web/src/payword.ts). It runs [game handlers](../../dreggference/flappy-dreggon/app.js) in an isolated JS context. The extractor assumes top-level declarations with unindented closing braces. No browser, actual clipboard, daemon or transactions are involved.
+The schedule probe's original baseline passed five cases and failed four. On Node 26.13.0 the expanded probe passed 22 checks plus four using checked-in Wasm. It imported the [receipt matcher](../../dreggference/flappy-dreggon/claim-receipt.mjs), [timeline renderer](../../dreggference/web/src/stage.ts), [lab controls](../../dreggference/web/src/lab-actions.ts) and [poller](../../dreggference/web/src/payword.ts). It ran [game handlers](../../dreggference/flappy-dreggon/app.js) in an isolated JS context. No browser, actual clipboard, daemon or transactions were involved.
 
-With `--wasm`, the checked-in engine plays preset zero with fog at single steps and 50 ms frames. Both runs clear at tick 758 with identical flap tapes and input commitments. Removing the intermediate decision refresh in memory caused the first difference at tape index 7 even though both runs lasted 758 ticks. Compare inputs as well as outcomes. Each catch-up frame still performs one effects pass.
+In the Wasm run, the checked-in engine plays preset zero with fog at single steps and 50 ms frames. Both runs clear at tick 758 with identical flap tapes and input commitments. Removing the intermediate decision refresh in memory caused the first difference at tape index 7 even though both runs lasted 758 ticks. Compare inputs as well as outcomes. Each catch-up frame still performs one effects pass.
 
 | Schedule | Current behavior |
 | --- | --- |

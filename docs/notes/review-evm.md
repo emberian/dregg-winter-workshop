@@ -1,6 +1,6 @@
 # What did the benchmark establish?
 
-15 December 2026. A workshop review of 38 EVM leads. The [offline pilot](review-evm.py) uses the harness functions with synthetic receipts and recorded samples. It does not execute an EVM proof or measure gas.
+15 December 2026. A workshop review of 38 EVM leads. An offline pilot used the harness functions with synthetic receipts and recorded samples. It did not execute an EVM proof or measure gas.
 
 ## Before the repairs
 
@@ -10,7 +10,7 @@
 | The same function with Python optimization enabled | Both mismatches accepted because the interpreter removed an assertion. |
 | [Saved Plonky3 measurement](../../dreggference/scripts/price_p3.py) | The writer retained all recorded cases and samples but omitted the revision needed to replay the file. |
 
-Run `python3 -B docs/notes/review-evm.py --gate` to check the current checkout. The initial gate exited 1. The sample substitution tests the reporting path only. An operator must independently establish which executable produced a new measurement.
+The initial gate exited 1. The sample substitution tested the reporting path only. An operator must independently establish which executable produced a new measurement.
 
 Both normal and optimized Python now pass the gate. Receipt validation survives optimization. Saving requires a declared revision and the resulting file can be replayed. The declaration alone cannot identify the executable.
 

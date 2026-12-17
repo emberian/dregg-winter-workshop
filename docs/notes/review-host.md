@@ -10,7 +10,7 @@ Use a shared inventory of obligations to generate differential tests for every t
 2. For one typed cell identity, admit each supported kind first and then try every candidate second. Require a second incompatible admission to leave the original occupant unchanged. Repeat across a checkpoint.
 3. For each registered proof component, run the same shape through direct, advice and deferred paths. Compare shape acceptance before evaluating a deferred arithmetic obligation. Compare final verification only after discharging every retained obligation. Repeating an arithmetic check earlier would defeat the purpose of deferral.
 
-The [pilot](review-host.py) emits 40 source-derived test specifications. Run `python3 docs/notes/review-host.py`. It reads Rust functions and looks for direct predicate spellings. It generated four cell occupancy cases, two suspension policy cases and 34 component shape variants across two deferred APIs. A missing direct spelling may be enforced elsewhere. This is a test planner, with no claim that those Rust executions succeeded or failed. The production version should derive variants from a typed schema and use independent executions as its oracle.
+A pilot read Rust functions, looked for direct predicate spellings and emitted 40 test specifications. It generated four cell occupancy cases, two suspension policy cases and 34 component shape variants across two deferred APIs. A missing direct spelling may be enforced elsewhere. This is a test planner, with no claim that those Rust executions succeeded or failed. The production version should derive variants from a typed schema and use independent executions as its oracle.
 
 ## Where to try it
 

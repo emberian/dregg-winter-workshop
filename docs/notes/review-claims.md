@@ -4,9 +4,7 @@ A measured receipt, a derived bound, a protocol obligation and an unimplemented 
 
 ## What the pilot found
 
-Run `python3 -B docs/notes/review-claims.py` from the workshop. Add `--strict` for a nonzero exit on discrepancies. The [checker](review-claims.py) needs only Python 3.10 or newer and the checkout. It re-evaluates written claims. It runs no chain, prover, browser or Lean process.
-
-On December 15 the checker found one discrepancy in 20 accounting and arithmetic checks. The remaining 4,096 checks enumerate the knots of a single softmax construction. The [cost report](verification-costs.md) originally quoted 543,287 gas to deploy CostBatch. Its [receipt table](verification-costs.json) lists 543,299. This establishes a 12-gas discrepancy. The older number may describe a different run. The report now links to the measured row and quotes 543,299.
+On December 15 a recheck of written claims against the checkout's receipts found one discrepancy in 20 accounting and arithmetic checks. The remaining 4,096 checks enumerate the knots of a single softmax construction. The [cost report](verification-costs.md) originally quoted 543,287 gas to deploy CostBatch. Its [receipt table](verification-costs.json) lists 543,299. This establishes a 12-gas discrepancy. The older number may describe a different run. The report now links to the measured row and quotes 543,299.
 
 The follow-up adds 13 checks. The excluded Unique80 fixture reconstructs
 the calldata locally. Its modeled execution is derived from the scoped Forge
