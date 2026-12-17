@@ -47,11 +47,14 @@ fn program(name: &str) -> Result<PathBuf> {
 
 // Never keep the order locked forever waiting for a dead helper. Keep
 // stdout off the heap until the process exits, and limit proof/ACK reads.
-trait Bounded {
-    fn bounded(&mut self, max: usize) -> std::io::Result<std::process::Output>;
+pub(super) trait Bounded {
+    fn bounded(&mut self, max: usize) -> std::io::Result<std::process::Output> {
+        self.bounded_for(max, 600)
+    }
+    fn bounded_for(&mut self, max: usize, seconds: u64) -> std::io::Result<std::process::Output>;
 }
 impl Bounded for Command {
-    fn bounded(&mut self, max: usize) -> std::io::Result<std::process::Output> {
+    fn bounded_for(&mut self, max: usize, seconds: u64) -> std::io::Result<std::process::Output> {
         use std::io::{Error, Seek};
         use std::time::{Duration, Instant};
         let mut file = tempfile::tempfile()?;
@@ -62,7 +65,8 @@ impl Bounded for Command {
             if let Some(status) = child.try_wait()? {
                 break status;
             }
-            if start.elapsed() > Duration::from_secs(600) || file.metadata()?.len() > max as u64 {
+            if start.elapsed() > Duration::from_secs(seconds) || file.metadata()?.len() > max as u64
+            {
                 // All helper commands lead a fresh process group. The child
                 // has not been reaped, so its PID cannot have been reused.
                 unsafe {
@@ -605,8 +609,11 @@ fn refund_if_idle(root: &Path) -> Result<bool> {
 pub(super) fn run(args: &[String]) -> Result<Outcome> {
     let (name, input) = match args {
         [name] => (name, None),
+        [name, flag] if matches!(flag.as_str(), "--prompt-stdin" | "--ids-stdin") => {
+            (name, Some((None, flag == "--ids-stdin")))
+        }
         [name, flag, file] if matches!(flag.as_str(), "--prompt" | "--ids") => {
-            (name, Some((Path::new(file), flag == "--ids")))
+            (name, Some((Some(Path::new(file)), flag == "--ids")))
         }
         _ => return Err("expected buy-encrypted ORDER [--prompt FILE | --ids FILE]".into()),
     };
@@ -709,7 +716,10 @@ pub(super) fn run(args: &[String]) -> Result<Outcome> {
         // Validate the exact model and input before starting either lease.
         let model = dreggference_node::paid_service::PaidModel::load(&order.model)?.into_weights();
         let supplied = input
-            .map(|(path, ids)| prompt::prompt(&model, path, ids))
+            .map(|(path, ids)| match path {
+                Some(path) => prompt::prompt(&model, path, ids),
+                None => prompt::read_prompt(&model, std::io::stdin().lock(), ids),
+            })
             .transpose()?;
         if request.try_exists()? {
             let (saved, tag) = prompt::reopen(&model, &request)?;

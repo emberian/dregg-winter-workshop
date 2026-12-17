@@ -104,6 +104,21 @@ pub fn require_publication(outbox: &std::path::Path, leaf: Word, tick: u32) -> R
 /// must hold the local order lock and check the original lease and expiry.
 /// A selected first group wins even when its voucher hasn't been sent.
 pub fn retire_unissued(outbox: &std::path::Path, leaf: Word, funding: Word) -> Result<(), String> {
+    let idle = idle_digest(outbox, leaf, funding)?;
+    publication::commit(outbox, leaf, 1, &idle)?;
+    Ok(())
+}
+
+/// A cold receipt reader checks the chosen successor without publishing it.
+pub fn require_retirement(outbox: &std::path::Path, leaf: Word, funding: Word) -> Result<(), String> {
+    let idle = idle_digest(outbox, leaf, funding)?;
+    if publication::recover(outbox, leaf, 1)?.as_deref() != Some(idle.as_slice()) {
+        return Err("missing selected R1 retirement".into());
+    }
+    Ok(())
+}
+
+fn idle_digest(outbox: &std::path::Path, leaf: Word, funding: Word) -> Result<Word, String> {
     let mandate = r1::read(&outbox.join("r1-mandate-1"), 32)?;
     if mandate.len() != 32
         || outbox
@@ -113,9 +128,7 @@ pub fn retire_unissued(outbox: &std::path::Path, leaf: Word, funding: Word) -> R
     {
         return Err("missing R1 mandate or existing authorization".into());
     }
-    let idle = sha256(&[b"R1/idle/v1", &leaf, &funding, &mandate]);
-    publication::commit(outbox, leaf, 1, &idle)?;
-    Ok(())
+    Ok(sha256(&[b"R1/idle/v1", &leaf, &funding, &mandate]))
 }
 
 fn encrypt(key: &Word, binding: &Word, image: &[u8]) -> Result<Vec<u8>, String> {
