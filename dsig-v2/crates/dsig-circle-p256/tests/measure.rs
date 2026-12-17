@@ -7,7 +7,10 @@
 //!   (default 9) sets the iteration count; latencies are medians.
 //! * `measure_ed25519_batch`: `n` Ed25519 signatures in one sidecar proof over `GF(2^255 - 19)`
 //!   (the three real vectors of `circuits/ed25519_vectors.wit`, repeated), for each `n` in
-//!   `ED25519_N` (default `1,16,64,256`) and both profiles: prove, verify, proof bytes, `log_deg`.
+//!   `ED25519_N` (default `1,16,64,256`) and both profiles: prove, verify (with the verifier's
+//!   multiplications and Keccak-p permutations under `--features op-count`), proof bytes, `log_deg`.
+//! * `measure_secp256k1_batch`: the same for secp256k1 ECDSA key recovery over secp256k1's base
+//!   field (EIP-155's example transaction repeated), sizes from `SECP256K1_N`.
 //! * `ecfft_search_*`: find an elliptic-curve FFT tree over each prime (a Legendre curve
 //!   `y^2 = x (x - 1) (x - lambda)`, `lambda = 1 - k^2`, with a point of order `2^K`, `K` from
 //!   `ECFFT_TARGET`, default 22: a tree of order `2^22` carries codewords of `2^22` coefficients at
@@ -113,50 +116,79 @@ fn measure_circle_p256() {
     }
 }
 
+/// One batch of `n` copies (the real witnesses repeated) at `profile`: setup, prove, verify, the
+/// verifier's multiplications and permutations (with `--features op-count`), proof bytes.
+fn run_batch<B: dsig_circle_p256::PrimeField, S: dsig_circle_p256::Scalar<Base = B>>(
+    label: &str,
+    new: impl Fn(usize, CircleP256Profile) -> dsig_circle_p256::sidecar::Sidecar<B>,
+    real: &[Vec<B>],
+    n: usize,
+    profile: CircleP256Profile,
+) {
+    let copies: Vec<Vec<B>> = (0..n).map(|i| real[i % real.len()].clone()).collect();
+    let t0 = Instant::now();
+    let sc = new(n, profile);
+    let setup = t0.elapsed().as_secs_f64() * 1e3;
+    let mut rng = XofRng::from_seed([0x42; 32]);
+    // Warm the domain cache once.
+    let _ = sc.prove::<S>(&copies, &mut rng).unwrap();
+    let mut rng = XofRng::from_seed([0x42; 32]);
+    let t1 = Instant::now();
+    let (pubs, proof) = sc.prove::<S>(&copies, &mut rng).unwrap();
+    let prove = t1.elapsed().as_secs_f64() * 1e3;
+    let _ = dsig_circle_p256::op_count::take();
+    let t2 = Instant::now();
+    sc.verify(&pubs, &proof).unwrap();
+    let verify = t2.elapsed().as_secs_f64() * 1e3;
+    // Base-field multiplications and Keccak-p permutations of the verifier (zero unless built
+    // with `--features op-count`).
+    let (muls, perms) = dsig_circle_p256::op_count::take();
+    let bytes = proof.byte_len(&sc.params);
+    println!(
+        "{label} sidecar {:12} n={n:5}: log_deg {:2} | setup {setup:9.1} ms | prove {prove:9.1} ms ({:7.2} ms/sig) | verify {verify:8.1} ms ({muls} mul, {perms} perm) | {bytes:9} B ({:7.1} B/sig)",
+        profile.name(),
+        sc.params.log_deg,
+        prove / n as f64,
+        bytes as f64 / n as f64,
+    );
+}
+
+fn batch_sizes(var: &str) -> Vec<usize> {
+    std::env::var(var)
+        .ok()
+        .map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+        .unwrap_or_else(|| vec![1, 16, 64, 256])
+}
+
 #[test]
 #[ignore = "measurement"]
 fn measure_ed25519_batch() {
     use dsig_circle_p256::ed25519::{batch, parse_witnesses};
     use dsig_circle_p256::fields::{Fp25519, Fp25519Ext2};
-    use dsig_circle_p256::Scalar;
 
     let real = parse_witnesses(include_bytes!("../circuits/ed25519_vectors.wit")).unwrap();
-    let ns: Vec<usize> = std::env::var("ED25519_N")
-        .ok()
-        .map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect())
-        .unwrap_or_else(|| vec![1, 16, 64, 256]);
-
-    fn run<S: Scalar<Base = Fp25519>>(real: &[Vec<Fp25519>], n: usize, profile: CircleP256Profile) {
-        let copies: Vec<Vec<Fp25519>> = (0..n).map(|i| real[i % real.len()].clone()).collect();
-        let t0 = Instant::now();
-        let sc = batch::<S>(n, profile).unwrap();
-        let setup = t0.elapsed().as_secs_f64() * 1e3;
-        let mut rng = XofRng::from_seed([0x42; 32]);
-        // Warm the domain cache once.
-        let _ = sc.prove::<S>(&copies, &mut rng).unwrap();
-        let mut rng = XofRng::from_seed([0x42; 32]);
-        let t1 = Instant::now();
-        let (pubs, proof) = sc.prove::<S>(&copies, &mut rng).unwrap();
-        let prove = t1.elapsed().as_secs_f64() * 1e3;
-        let _ = dsig_circle_p256::op_count::take();
-        let t2 = Instant::now();
-        sc.verify(&pubs, &proof).unwrap();
-        let verify = t2.elapsed().as_secs_f64() * 1e3;
-        // Base-field multiplications and Keccak-p permutations of the verifier (zero unless built
-        // with `--features op-count`).
-        let (muls, perms) = dsig_circle_p256::op_count::take();
-        let bytes = proof.byte_len(&sc.params);
-        println!(
-            "ed25519 sidecar {:12} n={n:5}: log_deg {:2} | setup {setup:9.1} ms | prove {prove:9.1} ms ({:7.2} ms/sig) | verify {verify:8.1} ms ({muls} mul, {perms} perm) | {bytes:9} B ({:7.1} B/sig)",
-            profile.name(),
-            sc.params.log_deg,
-            prove / n as f64,
-            bytes as f64 / n as f64,
-        );
+    for n in batch_sizes("ED25519_N") {
+        run_batch::<Fp25519, Fp25519>("ed25519", |n, p| batch::<Fp25519>(n, p).unwrap(), &real, n, CircleP256Profile::Everyday80);
+        run_batch::<Fp25519, Fp25519Ext2>("ed25519", |n, p| batch::<Fp25519Ext2>(n, p).unwrap(), &real, n, CircleP256Profile::Standard128);
     }
-    for &n in &ns {
-        run::<Fp25519>(&real, n, CircleP256Profile::Everyday80);
-        run::<Fp25519Ext2>(&real, n, CircleP256Profile::Standard128);
+}
+
+#[test]
+#[ignore = "measurement"]
+fn measure_secp256k1_batch() {
+    use dsig_circle_p256::fields::{FpSecp256k1, FpSecp256k1Ext2};
+    use dsig_circle_p256::secp256k1::{batch, parse_witnesses};
+
+    let real = parse_witnesses(include_bytes!("../circuits/secp256k1_eip155.wit")).unwrap();
+    for n in batch_sizes("SECP256K1_N") {
+        run_batch::<FpSecp256k1, FpSecp256k1>("secp256k1", |n, p| batch::<FpSecp256k1>(n, p).unwrap(), &real, n, CircleP256Profile::Everyday80);
+        run_batch::<FpSecp256k1, FpSecp256k1Ext2>(
+            "secp256k1",
+            |n, p| batch::<FpSecp256k1Ext2>(n, p).unwrap(),
+            &real,
+            n,
+            CircleP256Profile::Standard128,
+        );
     }
 }
 
