@@ -30,22 +30,29 @@
 //! block's outs, and block `N − 1`'s outs being `fin`; the prover fills the padding blocks' ins and
 //! outs with `fin`, and a single-copy pin sets copy `n − 1`'s outs to `fin`.
 //!
-//! The transcript binds the circuit's bytes, `n`, the profile, the public bits and the chain's
-//! slots, start and end values before the commitment root, and the zero-check weights `z1, z2` are
-//! drawn after it.
+//! **A table** ([`TablePin`], Lean `Dsig.Sidecar.Bls.TableLinked`): copy `c`'s slots `slots_j`
+//! hold entry `(c, j)` of a table committed as its own small BaseFold vector, so a later proof over
+//! the same rows opens the same table: an epoch's decoded keys, read by each certificate.
+//!
+//! The transcript binds the circuit's bytes, `n`, the profile, the public bits, the chain's
+//! slots, start and end values and the table's slots before the commitment root, then the table's
+//! commitment, and the zero-check weights `z1, z2` are drawn after them.
 
 use dsig_field::Transcript;
 use dsig_field::keccak::keccak256;
 use dsig_field::rng::XofRng;
 
 use crate::basefold::{
-    self, BaseFoldError, CircleBaseFoldParams, CircleBaseFoldProof, CircleCommitment, CircleP256Profile,
+    self, BaseFoldError, BatchRate, CircleBaseFoldParams, CircleBaseFoldProof, CircleCommitment,
+    CircleP256Profile, CircleProverState,
 };
 use crate::domain::eq_table;
 use crate::field::{PrimeField, Scalar};
 use crate::linear_form::{LinearForm, Term, eq_at, eq_pairs, index_pairs};
 use crate::qcir::QCircuit;
-use crate::quad_gkr::{self, GkrError, InputMap, LinearBatch, MaskLayout, QuadGkrMasks, QuadGkrProof};
+use crate::quad_gkr::{
+    self, FinalLinearClaim, GkrError, InputMap, LinearBatch, MaskLayout, QuadGkrMasks, QuadGkrProof,
+};
 use crate::template::{Template, build_z_powers, eval_all, make_layer_views};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -148,6 +155,114 @@ pub struct ChainPin<B: PrimeField> {
     pub ins: Vec<usize>,
     pub outs: Vec<usize>,
     pub init: Vec<B>,
+}
+
+/// A table the copies hold: slot `slots[j]` of copy `c` is entry `(c, j)` of a table committed as its
+/// own BaseFold vector ([`TableLayout`]), for every one of the `2^k` blocks, padding included.
+///
+/// After the GKR the verifier draws `rho` over the copy bits and `gamma`; the prover sends
+/// `u = Σ_c eq(rho, c) Σ_j γ^j T[c, j]`, and `u` is claimed twice: of the committed input,
+/// `Σ_c eq(rho, c) Σ_j γ^j V[slot(c, slots_j)]`, batched into the input's opening under a fresh
+/// `lambda`; and of the table, in the table's own opening, batched under a fresh `mu` with
+/// `T~(zeta) = value`. Two tables that differ in an entry give different `u` except with
+/// probability `(k + 1) / |S|` over `rho, gamma`.
+///
+/// One proof commits the table ([`Sidecar::prove_committing_table`], an epoch's key batch), draws
+/// `zeta` after the table's root and fixes `value`; later proofs open it
+/// ([`Sidecar::prove_on_table`], a certificate). Every opening of the table opens `zeta` too, so the
+/// openings in different proofs, each sound only up to the list of codewords near the committed
+/// word, agree on one table. The table's fibers are revealed in every proof that opens it: a table
+/// is public data (decoded public keys), and its pads hide nothing across proofs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TablePin {
+    pub slots: Vec<usize>,
+}
+
+/// Where a table sits in its committed vector: pads below, entry `(c, j)` at
+/// `base + (c << log_cols) + j` at the top, `2^log_copies` rows of `2^log_cols` columns, opened by
+/// the batch schedule at the smallest size that holds the pads and the rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TableLayout {
+    pub params: CircleBaseFoldParams,
+    pub cols: usize,
+    pub log_cols: usize,
+    pub log_copies: usize,
+    pub base: usize,
+}
+
+impl TableLayout {
+    pub fn new<B: PrimeField>(
+        cols: usize,
+        log_copies: usize,
+        profile: CircleP256Profile,
+        rate: BatchRate,
+    ) -> Result<Self, SidecarError> {
+        let log_cols = cols.next_power_of_two().trailing_zeros() as usize;
+        let rows = 1usize << (log_copies + log_cols);
+        for log_deg in 12..=26 {
+            let params = CircleBaseFoldParams::batch_at(profile, log_deg, rate);
+            if params.pad_slots() + rows <= 1usize << log_deg {
+                params.validate()?;
+                if B::fold_depth(params.log_domain()) < log_deg {
+                    return Err(SidecarError::Layout);
+                }
+                return Ok(Self { params, cols, log_cols, log_copies, base: (1usize << log_deg) - rows });
+            }
+        }
+        Err(SidecarError::Layout)
+    }
+
+    /// The committed slot of entry `(c, j)`.
+    pub fn slot(&self, c: usize, j: usize) -> usize {
+        self.base + (c << self.log_cols) + j
+    }
+
+    /// `Σ_c eq(rho, c) Σ_j gpow_j T[c, j]` as one term: the columns' weights on the low bits, `eq`
+    /// on the copy bits, the region's index above.
+    fn add_rows<S: Scalar>(&self, form: &mut LinearForm<S>, rho: &[S], gpow: &[S]) {
+        let above = self.log_cols + self.log_copies;
+        let mut high: Vec<[S; 2]> = eq_pairs(rho).collect();
+        high.extend(index_pairs::<S>(self.base >> above, self.params.log_deg - above));
+        form.add_term(Term { low_bits: self.log_cols, sparse: gpow.iter().copied().enumerate().collect(), high });
+    }
+}
+
+/// What a receiver keeps of a committed table: its root, the point `zeta` drawn after the root by
+/// the committing proof, and `value = T~(zeta)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableCommitment<S: Scalar> {
+    pub root: CircleCommitment,
+    pub zeta: Vec<S>,
+    pub value: S,
+}
+
+/// A committed table, which its prover keeps to open it in later proofs.
+pub struct TableState<S: Scalar> {
+    pub commitment: TableCommitment<S>,
+    state: CircleProverState<S>,
+}
+
+/// The table pin's part of a proof: in the committing proof the table's root and `T~(zeta)`; `u`;
+/// the table's opening.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableOpening<S: Scalar> {
+    pub committed: Option<(CircleCommitment, S)>,
+    pub u: S,
+    pub opening: CircleBaseFoldProof<S>,
+}
+
+/// Whether a proof commits its table or opens one committed before.
+enum TableMode<'a, S: Scalar> {
+    Off,
+    Commit,
+    Open(&'a TableState<S>),
+}
+
+/// The verifier's side of [`TableMode`].
+enum TableCheck<'a, S: Scalar> {
+    Off,
+    Commit,
+    Open(&'a TableCommitment<S>),
 }
 
 /// The input map of one proof: the layout, the public bits pinned in standalone mode, and the
@@ -314,8 +429,9 @@ impl Phases {
 /// Which opening schedule a layout is built for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Opening {
-    /// The multi-round batch schedules ([`CircleBaseFoldParams::batch`]), at any size.
-    Batch,
+    /// The multi-round batch schedules ([`CircleBaseFoldParams::batch_at`]) at a rate, at any
+    /// size; production uses [`BatchRate::Sixteenth`].
+    Batch(BatchRate),
     /// The one-round schedules of a single P-256 signature over the circle domain
     /// ([`CircleBaseFoldParams::for_profile`], `log_deg` 12 or 13: the sizes
     /// `Dsig.Crypto.CircleP256` pins).
@@ -335,6 +451,7 @@ pub struct Sidecar<B: PrimeField> {
     pub pins: Vec<usize>,
     pub(crate) digest: [u8; 32],
     chain: Option<ChainPin<B>>,
+    table: Option<(TablePin, TableLayout)>,
     pub(crate) linked: Option<crate::linked::LinkedSlots>,
 }
 
@@ -344,11 +461,21 @@ pub struct SidecarProof<S: Scalar> {
     pub commitment: CircleCommitment,
     pub gkr: QuadGkrProof<S>,
     pub basefold: CircleBaseFoldProof<S>,
+    pub table: Option<TableOpening<S>>,
 }
 
 impl<S: Scalar> SidecarProof<S> {
-    pub fn byte_len(&self, params: &CircleBaseFoldParams) -> usize {
-        self.commitment.root.len() + self.gkr.to_bytes().len() + self.basefold.to_bytes(params).len()
+    /// Bytes on the wire for a proof of `sc`.
+    pub fn byte_len<B: PrimeField>(&self, sc: &Sidecar<B>) -> usize {
+        let table = match (&self.table, &sc.table) {
+            (Some(t), Some((_, tl))) => {
+                t.committed.as_ref().map_or(0, |(r, _)| r.root.len() + S::BYTES)
+                    + S::BYTES
+                    + t.opening.to_bytes(&tl.params).len()
+            }
+            _ => 0,
+        };
+        self.commitment.root.len() + self.gkr.to_bytes().len() + self.basefold.to_bytes(&sc.params).len() + table
     }
 }
 
@@ -358,7 +485,17 @@ impl<B: PrimeField> Sidecar<B> {
     /// opening is the multi-round batch schedule ([`CircleBaseFoldParams::batch`], checked in Lean
     /// by `Dsig.Crypto.EcfftSchedules` for every admitted size).
     pub fn new<S: Scalar<Base = B>>(qcr1: &[u8], n: usize, profile: CircleP256Profile) -> Result<Self, SidecarError> {
-        Self::build::<S>(qcr1, n, profile, false, Opening::Batch)
+        Self::build::<S>(qcr1, n, profile, false, Opening::Batch(BatchRate::Sixteenth))
+    }
+
+    /// [`Self::new`] with the batch opening at `rate`.
+    pub fn new_at_rate<S: Scalar<Base = B>>(
+        qcr1: &[u8],
+        n: usize,
+        profile: CircleP256Profile,
+        rate: BatchRate,
+    ) -> Result<Self, SidecarError> {
+        Self::build::<S>(qcr1, n, profile, false, Opening::Batch(rate))
     }
 
     /// One copy of `circuit` over the circle domain with the one-round opening
@@ -387,13 +524,13 @@ impl<B: PrimeField> Sidecar<B> {
         let template = circuit.compile().stacked(n);
         let (log_block, log_copies) = (circuit.log_block(), template.log_copies());
         let sizes = match opening {
-            Opening::Batch => 12..=26,
+            Opening::Batch(_) => 12..=26,
             Opening::OneRound => 12..=13,
         };
         for log_deg in sizes {
             let Some(layout) = InputLayout::new(circuit.in_size, log_block, log_copies, log_deg) else { continue };
             let params = match opening {
-                Opening::Batch => CircleBaseFoldParams::batch(profile, log_deg),
+                Opening::Batch(rate) => CircleBaseFoldParams::batch_at(profile, log_deg, rate),
                 Opening::OneRound => CircleBaseFoldParams::for_profile(profile, log_deg),
             };
             let gkr_mask_base = params.pad_slots();
@@ -412,7 +549,19 @@ impl<B: PrimeField> Sidecar<B> {
                     }
                     None => circuit.pub_bits.clone(),
                 };
-                return Ok(Self { circuit, n, params, template, layout, gkr_mask_base, pins, digest, chain: None, linked });
+                return Ok(Self {
+                    circuit,
+                    n,
+                    params,
+                    template,
+                    layout,
+                    gkr_mask_base,
+                    pins,
+                    digest,
+                    chain: None,
+                    table: None,
+                    linked,
+                });
             }
         }
         Err(SidecarError::Layout)
@@ -439,6 +588,26 @@ impl<B: PrimeField> Sidecar<B> {
 
     pub fn chain(&self) -> Option<&ChainPin<B>> {
         self.chain.as_ref()
+    }
+
+    /// Hold a table at `pin.slots` ([`TablePin`]): distinct slots in `1 .. inSize`, under a batch
+    /// opening. The table is opened at this proof's profile and rate.
+    pub fn with_table(mut self, pin: TablePin) -> Result<Self, SidecarError> {
+        let mut slots = pin.slots.clone();
+        slots.sort_unstable();
+        slots.dedup();
+        let rate = BatchRate::from_inverse(1usize << self.params.log_inv_rate);
+        if slots.is_empty() || slots.len() != pin.slots.len() || slots.iter().any(|&s| s == 0 || s >= self.circuit.in_size) {
+            return Err(SidecarError::Layout);
+        }
+        let (Some(rate), false) = (rate, self.linked.is_some()) else { return Err(SidecarError::Layout) };
+        let tl = TableLayout::new::<B>(pin.slots.len(), self.layout.log_copies, self.params.profile, rate)?;
+        self.table = Some((pin, tl));
+        Ok(self)
+    }
+
+    pub fn table_layout(&self) -> Option<&TableLayout> {
+        self.table.as_ref().map(|(_, tl)| tl)
     }
 
     /// The chain's end values must match its slot count (none without a chain).
@@ -471,6 +640,10 @@ impl<B: PrimeField> Sidecar<B> {
             };
             t.absorb(b"chain init", &field_bytes(&chain.init));
             t.absorb(b"chain fin", &field_bytes(fin));
+        }
+        if let Some((pin, _)) = &self.table {
+            let slots: Vec<u8> = pin.slots.iter().flat_map(|&s| (s as u32).to_le_bytes()).collect();
+            t.absorb(b"table slots", &slots);
         }
         t
     }
@@ -565,7 +738,77 @@ impl<B: PrimeField> Sidecar<B> {
         fin: &[B],
         rng: &mut XofRng,
     ) -> Result<(Vec<bool>, SidecarProof<S>), SidecarError> {
-        if self.linked.is_some() {
+        let (pub_bits, proof, _) = self.prove_inner(copies, fin, TableMode::Off, rng)?;
+        Ok((pub_bits, proof))
+    }
+
+    /// Prove `copies` and commit the table they hold ([`TablePin`]); returns the public bits, the
+    /// proof and the committed table, which later proofs open ([`Self::prove_on_table`]).
+    pub fn prove_committing_table<S: Scalar<Base = B>>(
+        &self,
+        copies: &[Vec<B>],
+        fin: &[B],
+        rng: &mut XofRng,
+    ) -> Result<(Vec<bool>, SidecarProof<S>, TableState<S>), SidecarError> {
+        let (pub_bits, proof, table) = self.prove_inner(copies, fin, TableMode::Commit, rng)?;
+        Ok((pub_bits, proof, table.ok_or(SidecarError::Layout)?))
+    }
+
+    /// Prove `copies` holding the rows of the table `table` committed by an earlier proof.
+    pub fn prove_on_table<S: Scalar<Base = B>>(
+        &self,
+        copies: &[Vec<B>],
+        fin: &[B],
+        table: &TableState<S>,
+        rng: &mut XofRng,
+    ) -> Result<(Vec<bool>, SidecarProof<S>), SidecarError> {
+        let (pub_bits, proof, _) = self.prove_inner(copies, fin, TableMode::Open(table), rng)?;
+        Ok((pub_bits, proof))
+    }
+
+    /// The table pin's challenges after the GKR: `rho` over the copy bits and the powers of `gamma`.
+    fn table_challenges<S: Scalar<Base = B>>(&self, t: &mut Transcript) -> (Vec<S>, Vec<S>) {
+        let (pin, tl) = self.table.as_ref().expect("a table");
+        let rho: Vec<S> = (0..tl.log_copies).map(|_| S::sample_transcript(t)).collect();
+        let gamma = S::sample_transcript(t);
+        let mut gpow = Vec::with_capacity(pin.slots.len());
+        let mut g = S::ONE;
+        for _ in &pin.slots {
+            gpow.push(g);
+            g *= gamma;
+        }
+        (rho, gpow)
+    }
+
+    /// `lambda Σ_c eq(rho, c) Σ_j γ^j V[slot(c, slots_j)] = lambda u`, added to the input's claim.
+    fn add_table_rows<S: Scalar<Base = B>>(&self, lin: &mut FinalLinearClaim<S>, rho: &[S], gpow: &[S], u: S, lambda: S) {
+        let (pin, _) = self.table.as_ref().expect("a table");
+        let l = &self.layout;
+        let copy_pairs: Vec<[S; 2]> = eq_pairs(rho).collect();
+        for (&s, &g) in pin.slots.iter().zip(gpow) {
+            let r = l.region_of(s);
+            lin.form.add_term(Term { low_bits: r.log_size, sparse: vec![(s - r.lo, lambda * g)], high: l.region_high(r, &copy_pairs) });
+        }
+        lin.claim += lambda * u;
+    }
+
+    /// The table's claim: `Σ_c eq(rho, c) Σ_j γ^j T[c, j] + mu T~(zeta) = u + mu value`.
+    fn table_form<S: Scalar<Base = B>>(&self, rho: &[S], gpow: &[S], zeta: &[S], mu: S) -> LinearForm<S> {
+        let (_, tl) = self.table.as_ref().expect("a table");
+        let mut form = LinearForm::new(tl.params.log_deg);
+        tl.add_rows(&mut form, rho, gpow);
+        form.add_eq(mu, zeta);
+        form
+    }
+
+    fn prove_inner<S: Scalar<Base = B>>(
+        &self,
+        copies: &[Vec<B>],
+        fin: &[B],
+        mode: TableMode<'_, S>,
+        rng: &mut XofRng,
+    ) -> Result<(Vec<bool>, SidecarProof<S>, Option<TableState<S>>), SidecarError> {
+        if self.linked.is_some() || self.table.is_some() == matches!(mode, TableMode::Off) {
             return Err(SidecarError::Layout);
         }
         let mut phase = Phases::new();
@@ -578,6 +821,40 @@ impl<B: PrimeField> Sidecar<B> {
         phase.mark("commit");
         let mut t = self.transcript(&pub_bits, fin);
         t.absorb(b"root", &commitment.root);
+        // The table: committed here, or the one an earlier proof committed.
+        let mut committed = None;
+        let table: Option<(TableCommitment<S>, &CircleProverState<S>)> = match &mode {
+            TableMode::Off => None,
+            TableMode::Commit => {
+                let (pin, tl) = self.table.as_ref().expect("a table");
+                let mut t_vec = vec![B::ZERO; 1usize << tl.params.log_deg];
+                for pad in &mut t_vec[..tl.params.pad_slots()] {
+                    *pad = B::sample_rng(rng);
+                }
+                for c in 0..1usize << tl.log_copies {
+                    for (j, &s) in pin.slots.iter().enumerate() {
+                        t_vec[tl.slot(c, j)] = v_in[(c << self.layout.log_block) + s];
+                    }
+                }
+                let (root, st) = basefold::commit::<S>(&tl.params, t_vec, rng)?;
+                t.absorb(b"table root", &root.root);
+                let zeta: Vec<S> = (0..tl.params.log_deg).map(|_| S::sample_transcript(&mut t)).collect();
+                let eq = eq_table(&zeta);
+                let mut acc = S::wide_zero();
+                for (&w, &v) in eq.iter().zip(&st.coeffs) {
+                    S::wide_add_prod_base(&mut acc, w, v);
+                }
+                let value = S::wide_reduce(acc);
+                S::absorb_slice(&mut t, b"table value", &[value]);
+                committed = Some(TableState { commitment: TableCommitment { root, zeta, value }, state: st });
+                None
+            }
+            TableMode::Open(ts) => {
+                Self::absorb_table(&mut t, &ts.commitment);
+                Some((ts.commitment.clone(), &ts.state))
+            }
+        };
+        let table = table.or_else(|| committed.as_ref().map(|ts| (ts.commitment.clone(), &ts.state)));
         let z1 = B::sample_transcript(&mut t);
         let z2 = B::sample_transcript(&mut t);
         let (z1p, z2p) = build_z_powers(self.template.num_checks(), z1, z2);
@@ -587,15 +864,50 @@ impl<B: PrimeField> Sidecar<B> {
             return Err(SidecarError::Witness("the circuit does not hold on this witness"));
         }
         phase.mark("eval");
-        let (gkr, lin) = quad_gkr::prove_layers(&self.input_map(&pub_bits, fin), &layers, &vals, &masks, &mut t)?;
+        let (gkr, mut lin) = quad_gkr::prove_layers(&self.input_map(&pub_bits, fin), &layers, &vals, &masks, &mut t)?;
         drop(vals);
         phase.mark("gkr");
+        let mut table_parts = None;
+        if let Some((tc, tst)) = &table {
+            let (rho, gpow) = self.table_challenges::<S>(&mut t);
+            let eq_rho = eq_table(&rho);
+            let (_, tl) = self.table.as_ref().expect("a table");
+            let mut acc = S::wide_zero();
+            for (c, &e) in eq_rho.iter().enumerate() {
+                for (j, &g) in gpow.iter().enumerate() {
+                    S::wide_add_prod_base(&mut acc, e * g, tst.coeffs[tl.slot(c, j)]);
+                }
+            }
+            let u = S::wide_reduce(acc);
+            S::absorb_slice(&mut t, b"table u", &[u]);
+            let lambda = S::sample_transcript(&mut t);
+            self.add_table_rows(&mut lin, &rho, &gpow, u, lambda);
+            table_parts = Some((tc.clone(), *tst, rho, gpow, u));
+        }
         let weights = lin.form.materialize();
         phase.mark("weights");
         let bf = basefold::open(&state, &weights, lin.claim, &mut t)?;
         phase.mark("open");
+        let table_opening = match table_parts {
+            None => None,
+            Some((tc, tst, rho, gpow, u)) => {
+                let mu = S::sample_transcript(&mut t);
+                let form = self.table_form(&rho, &gpow, &tc.zeta, mu);
+                let opening = basefold::open(tst, &form.materialize(), u + mu * tc.value, &mut t)?;
+                phase.mark("table");
+                let committed = matches!(mode, TableMode::Commit).then(|| (tc.root.clone(), tc.value));
+                Some(TableOpening { committed, u, opening })
+            }
+        };
         phase.print(self.n, self.params.log_deg);
-        Ok((pub_bits, SidecarProof { commitment, gkr, basefold: bf }))
+        Ok((pub_bits, SidecarProof { commitment, gkr, basefold: bf, table: table_opening }, committed))
+    }
+
+    /// A table committed by an earlier proof, as a later proof's transcript binds it.
+    fn absorb_table<S: Scalar>(t: &mut Transcript, tc: &TableCommitment<S>) {
+        t.absorb(b"table root", &tc.root.root);
+        S::absorb_slice(t, b"table zeta", &tc.zeta);
+        S::absorb_slice(t, b"table value", &[tc.value]);
     }
 
     /// [`Self::verify_chained`] for a batch without a chain.
@@ -611,22 +923,94 @@ impl<B: PrimeField> Sidecar<B> {
         fin: &[B],
         proof: &SidecarProof<S>,
     ) -> Result<(), SidecarError> {
+        self.verify_inner(pub_bits, fin, TableCheck::Off, proof).map(|_| ())
+    }
+
+    /// Verify a proof that commits its table; returns the table's commitment, which later proofs
+    /// are verified against ([`Self::verify_on_table`]).
+    pub fn verify_committing_table<S: Scalar<Base = B>>(
+        &self,
+        pub_bits: &[bool],
+        fin: &[B],
+        proof: &SidecarProof<S>,
+    ) -> Result<TableCommitment<S>, SidecarError> {
+        self.verify_inner(pub_bits, fin, TableCheck::Commit, proof)?.ok_or(SidecarError::Layout)
+    }
+
+    /// Verify a proof whose copies hold the rows of the committed table `table`.
+    pub fn verify_on_table<S: Scalar<Base = B>>(
+        &self,
+        pub_bits: &[bool],
+        fin: &[B],
+        table: &TableCommitment<S>,
+        proof: &SidecarProof<S>,
+    ) -> Result<(), SidecarError> {
+        self.verify_inner(pub_bits, fin, TableCheck::Open(table), proof).map(|_| ())
+    }
+
+    fn verify_inner<S: Scalar<Base = B>>(
+        &self,
+        pub_bits: &[bool],
+        fin: &[B],
+        check: TableCheck<'_, S>,
+        proof: &SidecarProof<S>,
+    ) -> Result<Option<TableCommitment<S>>, SidecarError> {
         if pub_bits.len() != self.n * self.pins.len() {
             return Err(SidecarError::PublicInput("public bit count"));
         }
-        if self.linked.is_some() {
+        if self.linked.is_some() || self.table.is_some() == matches!(check, TableCheck::Off) {
             return Err(SidecarError::Layout);
         }
         self.check_fin(fin)?;
         let mut t = self.transcript(pub_bits, fin);
         t.absorb(b"root", &proof.commitment.root);
+        let table = match (&check, &proof.table) {
+            (TableCheck::Off, None) => None,
+            (TableCheck::Commit, Some(TableOpening { committed: Some((root, value)), .. })) => {
+                let (_, tl) = self.table.as_ref().expect("a table");
+                if root.root.len() != tl.params.digest_bytes {
+                    return Err(SidecarError::PublicInput("table root"));
+                }
+                t.absorb(b"table root", &root.root);
+                let zeta: Vec<S> = (0..tl.params.log_deg).map(|_| S::sample_transcript(&mut t)).collect();
+                S::absorb_slice(&mut t, b"table value", &[*value]);
+                Some(TableCommitment { root: root.clone(), zeta, value: *value })
+            }
+            (TableCheck::Open(tc), Some(TableOpening { committed: None, .. })) => {
+                let (_, tl) = self.table.as_ref().expect("a table");
+                if tc.zeta.len() != tl.params.log_deg || tc.root.root.len() != tl.params.digest_bytes {
+                    return Err(SidecarError::PublicInput("table commitment"));
+                }
+                Self::absorb_table(&mut t, tc);
+                Some((*tc).clone())
+            }
+            _ => return Err(SidecarError::PublicInput("table opening")),
+        };
         let z1 = B::sample_transcript(&mut t);
         let z2 = B::sample_transcript(&mut t);
         let (z1p, z2p) = build_z_powers(self.template.num_checks(), z1, z2);
         let layers = make_layer_views(&self.template, &z1p, &z2p);
-        let lin = quad_gkr::verify_layers(&self.input_map(pub_bits, fin), &layers, self.gkr_mask_base, &proof.gkr, &mut t)?;
+        let mut lin =
+            quad_gkr::verify_layers(&self.input_map(pub_bits, fin), &layers, self.gkr_mask_base, &proof.gkr, &mut t)?;
+        let mut table_parts = None;
+        if let (Some(tc), Some(to)) = (&table, &proof.table) {
+            let (rho, gpow) = self.table_challenges::<S>(&mut t);
+            S::absorb_slice(&mut t, b"table u", &[to.u]);
+            let lambda = S::sample_transcript(&mut t);
+            self.add_table_rows(&mut lin, &rho, &gpow, to.u, lambda);
+            table_parts = Some((tc, to, rho, gpow));
+        }
         basefold::verify(&self.params, &proof.commitment, &lin.form, lin.claim, &proof.basefold, &mut t)?;
-        Ok(())
+        if let Some((tc, to, rho, gpow)) = table_parts {
+            let (_, tl) = self.table.as_ref().expect("a table");
+            let mu = S::sample_transcript(&mut t);
+            let form = self.table_form(&rho, &gpow, &tc.zeta, mu);
+            basefold::verify(&tl.params, &tc.root, &form, to.u + mu * tc.value, &to.opening, &mut t)?;
+        }
+        Ok(match check {
+            TableCheck::Commit => table,
+            _ => None,
+        })
     }
 }
 

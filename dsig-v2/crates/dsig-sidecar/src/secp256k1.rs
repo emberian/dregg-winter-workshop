@@ -15,7 +15,7 @@
 //! `s`. Witnesses come from the Lean witness generator (`Dsig.Sidecar.Secp256k1.Witness.witness`),
 //! `IN_SIZE` field elements of 32 little-endian bytes per signature (`circuits/*.wit`).
 
-use crate::basefold::CircleP256Profile;
+use crate::basefold::{BatchRate, CircleP256Profile};
 use crate::field::{PrimeField, Scalar};
 use crate::fields::FpSecp256k1;
 use crate::sidecar::{Opening, Sidecar, SidecarError};
@@ -85,7 +85,7 @@ pub fn batch<S: Scalar<Base = FpSecp256k1>>(
 /// A prover for one signature in linked mode ([`crate::linked`]): `Q_x | Q_y | e` (the circuit's
 /// `linkRange`) tied to the binary prover by the MAC, `v`, `r`, `s` pinned.
 pub fn linked<S: Scalar<Base = FpSecp256k1>>(profile: CircleP256Profile) -> Result<Sidecar<FpSecp256k1>, SidecarError> {
-    Sidecar::new_linked::<S>(SECP256K1_QCIR, profile, Opening::Batch)
+    Sidecar::new_linked::<S>(SECP256K1_QCIR, profile, Opening::Batch(BatchRate::Sixteenth))
 }
 
 #[cfg(test)]

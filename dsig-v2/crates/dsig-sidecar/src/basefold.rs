@@ -126,38 +126,96 @@ pub const BATCH_FOLD_STEP: usize = 3;
 /// `log2` of the clear coefficient count in the batch schedules.
 pub const BATCH_FINAL_LOG: usize = 3;
 
+/// The code rate of a batch opening ([`CircleBaseFoldParams::batch_at`]). Production uses
+/// [`BatchRate::Sixteenth`] ([`CircleBaseFoldParams::batch`]); the others exist to measure the
+/// trade between encoding work (the code length) and queries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchRate {
+    /// Rate `1/4`.
+    Quarter,
+    /// Rate `1/8`.
+    Eighth,
+    /// Rate `1/16`, the batch default.
+    Sixteenth,
+}
+
+impl BatchRate {
+    pub const ALL: [BatchRate; 3] = [BatchRate::Sixteenth, BatchRate::Eighth, BatchRate::Quarter];
+
+    /// `log2` of the inverse rate.
+    pub const fn log_inv_rate(self) -> usize {
+        match self {
+            BatchRate::Quarter => 2,
+            BatchRate::Eighth => 3,
+            BatchRate::Sixteenth => 4,
+        }
+    }
+
+    /// The rate from its inverse (`4`, `8` or `16`).
+    pub const fn from_inverse(inv: usize) -> Option<Self> {
+        match inv {
+            4 => Some(BatchRate::Quarter),
+            8 => Some(BatchRate::Eighth),
+            16 => Some(BatchRate::Sixteenth),
+            _ => None,
+        }
+    }
+}
+
 impl CircleBaseFoldParams {
     /// The batch schedules over elliptic-curve FFT domains (`EcfftSchedules.everyday80Batch`,
     /// `standard128Batch`): rate `1/16`, 16-point base fibers, `m = 2` (101 queries) or `m = 16`
     /// (130 queries), multi-round with [`BATCH_FOLD_STEP`] and [`BATCH_FINAL_LOG`].
     pub const fn batch(profile: CircleP256Profile, log_deg: usize) -> Self {
+        Self::batch_at(profile, log_deg, BatchRate::Sixteenth)
+    }
+
+    /// The batch schedule at `rate` (`EcfftSchedules.batchAt80`, `batchAt128`, checked for every
+    /// admitted size by `rate_schedules_checked_every_size`, query counts least by
+    /// `rate_queries_tight`). `(queries, m)`: `Everyday80` `(101, 2)`, `(132, 3)`, `(203, 4)` at
+    /// `1/16`, `1/8`, `1/4`; `Standard128` `(130, 16)`, `(175, 16)`, `(266, 16)`.
+    pub const fn batch_at(profile: CircleP256Profile, log_deg: usize, rate: BatchRate) -> Self {
         match profile {
-            CircleP256Profile::Everyday80 => Self {
-                profile,
-                log_deg,
-                log_inv_rate: 4,
-                fold0: 4,
-                queries: 101,
-                grind_bits: 20,
-                digest_bytes: 32,
-                salt_bytes: 16,
-                list_m: 2,
-                fold_step: BATCH_FOLD_STEP,
-                final_log: BATCH_FINAL_LOG,
-            },
-            CircleP256Profile::Standard128 => Self {
-                profile,
-                log_deg,
-                log_inv_rate: 4,
-                fold0: 4,
-                queries: 130,
-                grind_bits: 22,
-                digest_bytes: 50,
-                salt_bytes: 32,
-                list_m: 16,
-                fold_step: BATCH_FOLD_STEP,
-                final_log: BATCH_FINAL_LOG,
-            },
+            CircleP256Profile::Everyday80 => {
+                let (queries, list_m) = match rate {
+                    BatchRate::Sixteenth => (101, 2),
+                    BatchRate::Eighth => (132, 3),
+                    BatchRate::Quarter => (203, 4),
+                };
+                Self {
+                    profile,
+                    log_deg,
+                    log_inv_rate: rate.log_inv_rate(),
+                    fold0: 4,
+                    queries,
+                    grind_bits: 20,
+                    digest_bytes: 32,
+                    salt_bytes: 16,
+                    list_m,
+                    fold_step: BATCH_FOLD_STEP,
+                    final_log: BATCH_FINAL_LOG,
+                }
+            }
+            CircleP256Profile::Standard128 => {
+                let queries = match rate {
+                    BatchRate::Sixteenth => 130,
+                    BatchRate::Eighth => 175,
+                    BatchRate::Quarter => 266,
+                };
+                Self {
+                    profile,
+                    log_deg,
+                    log_inv_rate: rate.log_inv_rate(),
+                    fold0: 4,
+                    queries,
+                    grind_bits: 22,
+                    digest_bytes: 50,
+                    salt_bytes: 32,
+                    list_m: 16,
+                    fold_step: BATCH_FOLD_STEP,
+                    final_log: BATCH_FINAL_LOG,
+                }
+            }
         }
     }
 
@@ -283,10 +341,15 @@ impl CircleBaseFoldParams {
     }
 
     /// Sanity-check structural invariants (and verify `PAD_SLOTS` covers all opened symbols).
+    /// Rates from `1/4` (`log_inv_rate = 2`, [`BatchRate::Quarter`]) to `1/256`: the code needs
+    /// only a domain of `2^(log_deg + log_inv_rate)` points (bounded below by `log_domain() <= 26`
+    /// and, in the sidecar, by the field's fold depth) and `2^(log_domain - fold0)` fibers of
+    /// `2^fold0` points to query, which every admitted rate leaves; what a higher rate costs is
+    /// queries, which the schedule check prices.
     pub fn validate(&self) -> Result<(), BaseFoldError> {
         if self.log_deg < 11
             || self.log_deg > 22
-            || !(3..=8).contains(&self.log_inv_rate)
+            || !(2..=8).contains(&self.log_inv_rate)
             || self.log_domain() > 26
             || !(2..=4).contains(&self.fold0)
             || self.log_deg <= self.fold0
@@ -1573,6 +1636,15 @@ mod tests {
     fn multi_round_roundtrip_over_circle_domain() {
         run_roundtrip::<Fp256>(CircleBaseFoldParams::batch(CircleP256Profile::Everyday80, 14));
         run_roundtrip::<Fp256Ext2>(CircleBaseFoldParams::batch(CircleP256Profile::Standard128, 14));
+    }
+
+    /// The batch schedules at rates `1/8` and `1/4` prove, verify and refuse changed proofs.
+    #[test]
+    fn batch_rates_roundtrip_over_circle_domain() {
+        for rate in [BatchRate::Eighth, BatchRate::Quarter] {
+            run_roundtrip::<Fp256>(CircleBaseFoldParams::batch_at(CircleP256Profile::Everyday80, 14, rate));
+            run_roundtrip::<Fp256Ext2>(CircleBaseFoldParams::batch_at(CircleP256Profile::Standard128, 14, rate));
+        }
     }
 
     /// The multi-round mode over the elliptic-curve FFT tree of `2^255 - 19` at the batch

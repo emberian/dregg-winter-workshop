@@ -49,7 +49,7 @@ pub mod sidecar;
 pub mod template;
 
 pub use basefold::{
-    BaseFoldError, CircleBaseFoldParams, CircleBaseFoldProof, CircleCommitment, CircleFoldRound,
+    BaseFoldError, BatchRate, CircleBaseFoldParams, CircleBaseFoldProof, CircleCommitment, CircleFoldRound,
     CircleP256Profile,
 };
 pub use field::{PrimeField, Scalar};

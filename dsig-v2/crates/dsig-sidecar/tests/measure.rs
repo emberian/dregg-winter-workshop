@@ -12,8 +12,9 @@
 //! * `measure_secp256k1_batch`: the same for secp256k1 ECDSA key recovery over secp256k1's base
 //!   field (EIP-155's example transaction repeated), sizes from `SECP256K1_N`.
 //! * `measure_bls12381_aggregate`, `measure_alpenglow_certificate`: BLS12-381 aggregate
-//!   verification as a key batch and a pairing proof, at `BLS_N` keys and at the shape of one
-//!   Alpenglow certificate; `measure_ecfft_bls381_commit_parts`: the multiplication rate, domain
+//!   verification as an epoch's key batch (once per key table) and a certificate's batch and
+//!   pairing proof on the epoch's table, at `BLS_N` keys and at the shape of one Alpenglow
+//!   certificate; `measure_ecfft_bls381_commit_parts`: the multiplication rate, domain
 //!   construction and encoding behind a BLS commitment, with CPU seconds beside wall time.
 //! * `ecfft_search_*`: find an elliptic-curve FFT tree over each prime (a Legendre curve
 //!   `y^2 = x (x - 1) (x - lambda)`, `lambda = 1 - k^2`, with a point of order `2^K`, `K` from
@@ -148,7 +149,7 @@ fn run_batch<B: dsig_sidecar::PrimeField, S: dsig_sidecar::Scalar<Base = B>>(
     // Base-field multiplications and Keccak-p permutations of the verifier (zero unless built
     // with `--features op-count`).
     let (muls, perms) = dsig_sidecar::op_count::take();
-    let bytes = proof.byte_len(&sc.params);
+    let bytes = proof.byte_len(&sc);
     println!(
         "{label} sidecar {:12} n={n:5}: log_deg {:2} | setup {setup:9.1} ms | prove {prove:9.1} ms ({:7.2} ms/sig) | verify {verify:8.1} ms ({muls} mul, {perms} perm) | {bytes:9} B ({:7.1} B/sig)",
         profile.name(),
@@ -220,113 +221,219 @@ fn timed<B: dsig_sidecar::PrimeField, S: dsig_sidecar::Scalar<Base = B>>(
     let t2 = Instant::now();
     sc.verify_chained(&pubs, fin, &proof).unwrap();
     let verify = t2.elapsed().as_secs_f64() * 1e3;
-    let bytes = proof.byte_len(&sc.params);
-    println!(
-        "bls12381 {label:8} {:12} n={:5}: log_deg {:2} | prove {prove:9.1} ms | verify {verify:8.1} ms | {bytes:9} B | peak RSS {}",
-        sc.params.profile.name(),
-        copies.len(),
-        sc.params.log_deg,
-        peak_rss(),
-    );
+    let bytes = proof.byte_len(sc);
+    print_timed(label, sc, copies.len(), prove, verify, bytes);
     (prove, verify, bytes)
 }
 
-/// BLS12-381 aggregate verification (`dsig_sidecar::bls12381`): the key batch at each `n` in
-/// `BLS_N` (default `512,1000`; 512 reads `circuits/bls_keys_sepolia.wit`, the Sepolia committee
-/// with its participation bits, 1000 reads `circuits/bls_keys_1000.wit`, both written by
-/// `lake exe sidecar-emit` and not committed), chained to the last copy's sum; the pairing proof
-/// of the Sepolia aggregate; and at 512 both together through `BlsAggregate`, the pairing's `apk`
-/// the key chain's end. Prove and verify times, proof bytes, the peak resident set so far.
+fn print_timed<B: dsig_sidecar::PrimeField>(
+    label: &str,
+    sc: &dsig_sidecar::sidecar::Sidecar<B>,
+    n: usize,
+    prove: f64,
+    verify: f64,
+    bytes: usize,
+) {
+    println!(
+        "bls12381 {label:8} {:12} n={n:5}: log_deg {:2} | prove {prove:9.1} ms | verify {verify:8.1} ms | {bytes:9} B | peak RSS {}",
+        sc.params.profile.name(),
+        sc.params.log_deg,
+        peak_rss(),
+    );
+}
+
+/// Prove and verify an epoch's key batch, committing its table; print its line; return the prove
+/// and verify milliseconds, the proof bytes and the committed table.
+fn timed_epoch<S: dsig_sidecar::Scalar<Base = dsig_sidecar::fields::FpBls381>>(
+    sc: &dsig_sidecar::sidecar::Sidecar<dsig_sidecar::fields::FpBls381>,
+    copies: &[Vec<dsig_sidecar::fields::FpBls381>],
+) -> (f64, f64, usize, dsig_sidecar::sidecar::TableState<S>) {
+    let mut rng = XofRng::from_seed([0x42; 32]);
+    let t1 = Instant::now();
+    let (pubs, proof, table) = sc.prove_committing_table::<S>(copies, &[], &mut rng).unwrap();
+    let prove = t1.elapsed().as_secs_f64() * 1e3;
+    let t2 = Instant::now();
+    let tc = sc.verify_committing_table(&pubs, &[], &proof).unwrap();
+    let verify = t2.elapsed().as_secs_f64() * 1e3;
+    assert_eq!(tc, table.commitment);
+    let bytes = proof.byte_len(sc);
+    print_timed("epoch", sc, copies.len(), prove, verify, bytes);
+    (prove, verify, bytes, table)
+}
+
+/// Prove and verify a certificate's batch on an epoch's table; print its line; return the prove
+/// and verify milliseconds and the proof bytes.
+fn timed_cert<S: dsig_sidecar::Scalar<Base = dsig_sidecar::fields::FpBls381>>(
+    sc: &dsig_sidecar::sidecar::Sidecar<dsig_sidecar::fields::FpBls381>,
+    copies: &[Vec<dsig_sidecar::fields::FpBls381>],
+    table: &dsig_sidecar::sidecar::TableState<S>,
+) -> (f64, f64, usize) {
+    use dsig_sidecar::bls12381::CHAIN_OUTS;
+    let n = copies.len();
+    let fin: Vec<dsig_sidecar::fields::FpBls381> = CHAIN_OUTS.iter().map(|&s| copies[n - 1][s - 1]).collect();
+    let mut rng = XofRng::from_seed([0x43; 32]);
+    let t1 = Instant::now();
+    let (pubs, proof) = sc.prove_on_table::<S>(copies, &fin, table, &mut rng).unwrap();
+    let prove = t1.elapsed().as_secs_f64() * 1e3;
+    let t2 = Instant::now();
+    sc.verify_on_table(&pubs, &fin, &table.commitment, &proof).unwrap();
+    let verify = t2.elapsed().as_secs_f64() * 1e3;
+    let bytes = proof.byte_len(sc);
+    print_timed("cert", sc, n, prove, verify, bytes);
+    (prove, verify, bytes)
+}
+
+/// The epoch's and the certificate's witnesses of a BLS workload: `n` copies of the emitted key
+/// and certificate files, or `None` when they are absent.
+fn bls_workload(keys: &str, cert: &str, n: usize) -> Option<(Vec<Vec<dsig_sidecar::fields::FpBls381>>, Vec<Vec<dsig_sidecar::fields::FpBls381>>)> {
+    use dsig_sidecar::bls12381::{BLS_CERT_QCIR, BLS_KEY_QCIR, parse_witnesses};
+    use dsig_sidecar::qcir::QCircuit;
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("circuits");
+    let read = |name: &str, qcir: &[u8]| {
+        let Ok(bytes) = std::fs::read(dir.join(name)) else {
+            println!("bls12381: circuits/{name} is absent (lake exe sidecar-emit writes it), skipped");
+            return None;
+        };
+        let in_size = QCircuit::<dsig_sidecar::fields::FpBls381>::from_bytes(qcir).unwrap().in_size;
+        let mut copies = parse_witnesses(&bytes, in_size).unwrap();
+        copies.truncate(n);
+        assert_eq!(copies.len(), n);
+        Some(copies)
+    };
+    Some((read(keys, BLS_KEY_QCIR)?, read(cert, BLS_CERT_QCIR)?))
+}
+
+/// BLS12-381 aggregate verification (`dsig_sidecar::bls12381`) at each `n` in `BLS_N` (default
+/// `512,1000`; 512 reads `circuits/bls_keys_sepolia.wit` and `bls_cert_sepolia.wit`, the Sepolia
+/// committee with its participation bits, 1000 reads `circuits/bls_keys_1000.wit` and
+/// `bls_cert_1000.wit`, every row included, all written by `lake exe sidecar-emit` and not
+/// committed): the epoch's key batch, committing the decoded table, and the certificate's batch on
+/// that table, chained to the last copy's sum; and the pairing proof of the Sepolia aggregate. A
+/// certificate is its batch and a pairing proof. Prove and verify times, proof bytes, the peak
+/// resident set so far.
 #[test]
 #[ignore = "measurement"]
 fn measure_bls12381_aggregate() {
-    use dsig_sidecar::bls12381::{BlsAggregate, CHAIN_OUTS, key_batch, pairing, parse_witnesses};
+    use dsig_sidecar::bls12381::{cert_batch, epoch_batch, pairing, parse_witnesses};
     use dsig_sidecar::fields::{FpBls381, FpBls381Ext2};
 
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("circuits");
-    let pairing_wit = include_bytes!("../circuits/bls_pairing_sepolia.wit");
-
-    fn run<S: dsig_sidecar::Scalar<Base = FpBls381>>(
-        profile: CircleP256Profile,
-        dir: &std::path::Path,
-        pairing_wit: &[u8],
-    ) {
+    fn run<S: dsig_sidecar::Scalar<Base = FpBls381>>(profile: CircleP256Profile) {
         let psc = pairing::<S>(profile).unwrap();
-        let pcopies = parse_witnesses(pairing_wit, psc.circuit.in_size).unwrap();
-        timed::<FpBls381, S>("pairing", &psc, &pcopies, &[]);
+        let pcopies = parse_witnesses(include_bytes!("../circuits/bls_pairing_sepolia.wit"), psc.circuit.in_size).unwrap();
+        let p = timed::<FpBls381, S>("pairing", &psc, &pcopies, &[]);
         for n in batch_sizes("BLS_N") {
-            let file = match n {
-                512 => "bls_keys_sepolia.wit",
-                1000 => "bls_keys_1000.wit",
+            let (keys, cert) = match n {
+                512 => ("bls_keys_sepolia.wit", "bls_cert_sepolia.wit"),
+                1000 => ("bls_keys_1000.wit", "bls_cert_1000.wit"),
                 _ => {
-                    println!("bls12381 keys n={n}: no input vector (512 and 1000 are emitted), skipped");
+                    println!("bls12381 n={n}: no input vector (512 and 1000 are emitted), skipped");
                     continue;
                 }
             };
-            let Ok(bytes) = std::fs::read(dir.join(file)) else {
-                println!("bls12381 keys n={n}: circuits/{file} is absent (lake exe sidecar-emit writes it), skipped");
-                continue;
-            };
-            let sc = key_batch::<S>(n, profile).unwrap();
-            let copies = parse_witnesses(&bytes, sc.circuit.in_size).unwrap();
-            assert_eq!(copies.len(), n);
-            let fin: Vec<FpBls381> = CHAIN_OUTS.iter().map(|&s| copies[n - 1][s - 1]).collect();
-            timed::<FpBls381, S>("keys", &sc, &copies, &fin);
-            if n == 512 {
-                let agg = BlsAggregate { keys: sc, pairing: pairing::<S>(profile).unwrap() };
-                let mut rng = XofRng::from_seed([0x42; 32]);
-                let t1 = Instant::now();
-                let (public, proof) = agg.prove::<S>(&copies, &pcopies[0], &mut rng).unwrap();
-                let prove = t1.elapsed().as_secs_f64() * 1e3;
-                let t2 = Instant::now();
-                agg.verify(&public, &proof).unwrap();
-                let verify = t2.elapsed().as_secs_f64() * 1e3;
-                let bytes = proof.byte_len(&agg);
-                println!(
-                    "bls12381 both     {:12} n={n:5}: prove {prove:9.1} ms | verify {verify:8.1} ms | {bytes:9} B | peak RSS {}",
-                    profile.name(),
-                    peak_rss(),
-                );
-            }
+            let Some((kcopies, ccopies)) = bls_workload(keys, cert, n) else { continue };
+            let (_, _, _, table) = timed_epoch::<S>(&epoch_batch::<S>(n, profile).unwrap(), &kcopies);
+            let c = timed_cert::<S>(&cert_batch::<S>(n, profile).unwrap(), &ccopies, &table);
+            println!(
+                "bls12381 certificate {:12} n={n:5}: prove {:9.1} ms | verify {:8.1} ms | {:9} B | peak RSS {}",
+                profile.name(),
+                c.0 + p.0,
+                c.1 + p.1,
+                c.2 + p.2 + 96,
+                peak_rss(),
+            );
         }
     }
 
-    run::<FpBls381>(CircleP256Profile::Everyday80, &dir, pairing_wit);
-    run::<FpBls381Ext2>(CircleP256Profile::Standard128, &dir, pairing_wit);
+    run::<FpBls381>(CircleP256Profile::Everyday80);
+    run::<FpBls381Ext2>(CircleP256Profile::Standard128);
+}
+
+/// The BLS12-381 aggregate at one batch rate, for comparing rates (`dsig_sidecar::BatchRate`):
+/// `SIDECAR_RATE` (`16`, `8` or `4`, required), `BLS_PROFILE` (`everyday80` or `standard128`) and
+/// `BLS_WORKLOAD`: `aggregate512` (the Sepolia committee's 512-key epoch and certificate and the
+/// pairing proof of its aggregate) or `alpenglow680` (an epoch of the first 680 keys of the
+/// 1,000-key batch, a certificate on it with every row included, and the same pairing proof, the
+/// shape of one Alpenglow aggregate). One rate and profile per process, so the peak resident set
+/// is that rate's: the epoch, the certificate and the pairing are proved twice (`cold`, with the
+/// domains still to build, then `warm`) and verified, each round printing prove and verify times,
+/// bytes, and the peak resident set; `SIDECAR_TRACE=1` adds the phase times (`encode` among them).
+#[test]
+#[ignore = "measurement"]
+fn measure_bls_rate() {
+    use dsig_sidecar::bls12381::{cert_batch_at, epoch_batch_at, pairing_at, parse_witnesses};
+    use dsig_sidecar::fields::{FpBls381, FpBls381Ext2};
+    use dsig_sidecar::BatchRate;
+
+    let inv: usize = std::env::var("SIDECAR_RATE").expect("SIDECAR_RATE=16|8|4").parse().expect("SIDECAR_RATE");
+    let rate = BatchRate::from_inverse(inv).expect("SIDECAR_RATE is 16, 8 or 4");
+    let workload = std::env::var("BLS_WORKLOAD").unwrap_or_else(|_| "aggregate512".into());
+
+    fn run<S: dsig_sidecar::Scalar<Base = FpBls381>>(profile: CircleP256Profile, rate: BatchRate, inv: usize, workload: &str) {
+        let (keys, cert, n) = match workload {
+            "aggregate512" => ("bls_keys_sepolia.wit", "bls_cert_sepolia.wit", 512),
+            "alpenglow680" => ("bls_keys_1000.wit", "bls_cert_1000.wit", 680),
+            other => panic!("BLS_WORKLOAD {other}: aggregate512 or alpenglow680"),
+        };
+        let (kcopies, ccopies) = bls_workload(keys, cert, n).expect("lake exe sidecar-emit writes the witnesses");
+        let esc = epoch_batch_at::<S>(n, profile, rate).unwrap();
+        let csc = cert_batch_at::<S>(n, profile, rate).unwrap();
+        let psc = pairing_at::<S>(profile, rate).unwrap();
+        let pcopies = parse_witnesses(include_bytes!("../circuits/bls_pairing_sepolia.wit"), psc.circuit.in_size).unwrap();
+        for round in ["cold", "warm"] {
+            let (ep, ev, eb, table) = timed_epoch::<S>(&esc, &kcopies);
+            let c = timed_cert::<S>(&csc, &ccopies, &table);
+            let p = timed::<FpBls381, S>("pairing", &psc, &pcopies, &[]);
+            println!(
+                "bls-rate {workload} {:12} rate=1/{inv} queries={} m={} epoch_log_deg={} {round}: epoch prove {ep:9.1} ms | verify {ev:8.1} ms | {eb:9} B; certificate prove {:9.1} ms | verify {:8.1} ms | {:9} B | peak RSS {}",
+                profile.name(),
+                esc.params.queries,
+                esc.params.list_m,
+                esc.params.log_deg,
+                c.0 + p.0,
+                c.1 + p.1,
+                c.2 + p.2,
+                peak_rss(),
+            );
+        }
+    }
+
+    match std::env::var("BLS_PROFILE").as_deref() {
+        Ok("standard128") => run::<FpBls381Ext2>(CircleP256Profile::Standard128, rate, inv, &workload),
+        Ok("everyday80") | Err(_) => run::<FpBls381>(CircleP256Profile::Everyday80, rate, inv, &workload),
+        Ok(other) => panic!("BLS_PROFILE {other}: everyday80 or standard128"),
+    }
 }
 
 /// One Alpenglow certificate (`Solana.Votor.Certificate`, received by `Votor.receive` with
-/// `Consensus.circuitChecks`): each aggregate is one key batch over the whole ranked voter table
-/// (one copy per voter, its inclusion bit the certificate's bitmap bit) and one pairing proof of
-/// the vote's wire payload (a notarize vote is 43 bytes, a finalize vote 11; `H` is computed by
-/// the receiver). A fast certificate carries one aggregate (notarize, 80% of stake), a slow one two
-/// (notarize and finalize, 60% each). `ALPENGLOW_N` voters (default 680, the mainnet table of
-/// epoch 1117 in `consensus/helius/mainnet/voters-epoch1117.json`), read from the first copies
-/// of `circuits/bls_keys_1000.wit` (the cost does not depend on which keys); each aggregate's
-/// key batch and pairing are proved twice, the first time with the domains still to build.
+/// `Consensus.circuitChecks`) over an epoch's ranked voter table: the epoch's key batch (one copy
+/// per voter, once per epoch) and, per aggregate, a certificate batch on its table (one copy per
+/// voter, its inclusion bit the certificate's bitmap bit) and one pairing proof of the vote's wire
+/// payload (a notarize vote is 43 bytes, a finalize vote 11; `H` is computed by the receiver). A
+/// fast certificate carries one aggregate (notarize, 80% of stake), a slow one two (notarize and
+/// finalize, 60% each). `ALPENGLOW_N` voters (default 680, the mainnet table of epoch 1117 in
+/// `consensus/helius/mainnet/voters-epoch1117.json`), read from the first copies of
+/// `circuits/bls_keys_1000.wit` and `bls_cert_1000.wit` (the cost does not depend on which keys or
+/// bits); each proof is proved twice, the first time with the domains still to build.
 #[test]
 #[ignore = "measurement"]
 fn measure_alpenglow_certificate() {
-    use dsig_sidecar::bls12381::{CHAIN_OUTS, key_batch, pairing, parse_witnesses};
+    use dsig_sidecar::bls12381::{cert_batch, epoch_batch, pairing, parse_witnesses};
     use dsig_sidecar::fields::{FpBls381, FpBls381Ext2};
 
     fn run<S: dsig_sidecar::Scalar<Base = FpBls381>>(profile: CircleP256Profile, n: usize) {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("circuits");
-        let Ok(bytes) = std::fs::read(dir.join("bls_keys_1000.wit")) else {
-            println!("alpenglow: circuits/bls_keys_1000.wit is absent (lake exe sidecar-emit writes it), skipped");
-            return;
-        };
-        let sc = key_batch::<S>(n, profile).unwrap();
-        let mut copies = parse_witnesses(&bytes, sc.circuit.in_size).unwrap();
-        copies.truncate(n);
-        let fin: Vec<FpBls381> = CHAIN_OUTS.iter().map(|&s| copies[n - 1][s - 1]).collect();
+        let Some((kcopies, ccopies)) = bls_workload("bls_keys_1000.wit", "bls_cert_1000.wit", n) else { return };
+        let esc = epoch_batch::<S>(n, profile).unwrap();
+        let csc = cert_batch::<S>(n, profile).unwrap();
         let psc = pairing::<S>(profile).unwrap();
         let pcopies = parse_witnesses(include_bytes!("../circuits/bls_pairing_sepolia.wit"), psc.circuit.in_size).unwrap();
         let mut agg = (0.0, 0.0, 0);
+        let mut epoch = (0.0, 0.0, 0);
         for round in ["cold", "warm"] {
-            let k = timed::<FpBls381, S>("keys", &sc, &copies, &fin);
+            let (ep, ev, eb, table) = timed_epoch::<S>(&esc, &kcopies);
+            epoch = (ep, ev, eb);
+            let c = timed_cert::<S>(&csc, &ccopies, &table);
             let p = timed::<FpBls381, S>("pairing", &psc, &pcopies, &[]);
-            agg = (k.0 + p.0, k.1 + p.1, k.2 + p.2);
+            agg = (c.0 + p.0, c.1 + p.1, c.2 + p.2 + 96);
             println!(
                 "alpenglow aggregate {round} {:12} n={n}: prove {:9.1} ms | verify {:8.1} ms | {:9} B",
                 profile.name(),
@@ -336,8 +443,11 @@ fn measure_alpenglow_certificate() {
             );
         }
         println!(
-            "alpenglow certificate {:12} n={n}: fast (1 aggregate) prove {:.1} ms, verify {:.1} ms, {} B | slow (2 aggregates) prove {:.1} ms, verify {:.1} ms, {} B",
+            "alpenglow {:12} n={n}: epoch (once per epoch) prove {:.1} ms, verify {:.1} ms, {} B | fast certificate (1 aggregate) prove {:.1} ms, verify {:.1} ms, {} B | slow (2 aggregates) prove {:.1} ms, verify {:.1} ms, {} B",
             profile.name(),
+            epoch.0,
+            epoch.1,
+            epoch.2,
             agg.0,
             agg.1,
             agg.2,

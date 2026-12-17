@@ -7,16 +7,20 @@
 //! bits, 42..49; the signing root `m`, 50..57). `step_sound` makes a satisfying trace an
 //! `EthereumChain.Step` once `EthStep.Claim bls r bits m` holds, and
 //! `Dreggference.Finality.EthBls.claim_of_receive` gives that claim from what this test's receiver
-//! checks with `BlsAggregate::verify_eth_claim`: the 512 committee keys and the aggregate key hash
-//! to `r` (`eth_committee_root`, SSZ `Ssz.Committee.root`), and the key proof (one copy per key, its
-//! inclusion bit the update's participation bit) and the pairing proof verify against that table,
-//! the signature and `H`, which the receiver hashes itself from `m` (RFC 9380, here by blst).
+//! checks. Once per sync-committee period, `BlsEpoch::verify_eth_committee`: the 512 committee keys
+//! and the aggregate key hash to `r` (`eth_committee_root`, SSZ `Ssz.Committee.root`), and the
+//! epoch proof (one copy per key) verifies on those keys and returns the commitment of their
+//! decoded table. Per update, `BlsCertificate::verify_eth_claim`: the claim's `r` is the period's,
+//! and the certificate proof (one copy per table row, its inclusion bit the update's
+//! participation bit) on that table commitment and the pairing proof verify against the bits, the
+//! signature and `H`, which the receiver hashes itself from `m` (RFC 9380, here by blst).
 //!
 //! Inputs, all written by `scripts/emit-all panzk/eth-light` (`eth-step-emit`) into
 //! `descriptors/eth_light/`: `NAME.k.vec` (the Step witness), `NAME.k.bls` (signing root,
-//! participation bits, signature, aggregate key, 512 keys), `NAME.k.keys.wit` and
-//! `NAME.k.pairing.wit` (the sidecar witnesses, from `Dsig.Sidecar.Bls.Key.Witness.chain` and
-//! `Bls.PairingWitness.witness`, each checked against its circuit by the emitter).
+//! participation bits, signature, aggregate key, 512 keys), `NAME.k.keys.wit`, `NAME.k.cert.wit`
+//! and `NAME.k.pairing.wit` (the sidecar witnesses, from `Dsig.Sidecar.Bls.Key.Witness.epoch`,
+//! `Bls.Cert.Witness.chain` and `Bls.PairingWitness.witness`, each checked against its circuit by
+//! the emitter).
 //!
 //! ```sh
 //! DSIG_THREADS=4 RAYON_NUM_THREADS=4 cargo test --locked -p panzk-zkvm --test eth_light_bls -- --ignored --nocapture
@@ -24,7 +28,9 @@
 use dsig_binfield::BinZkProfile;
 use dsig_field::rng::XofRng;
 use dsig_sidecar::basefold::CircleP256Profile;
-use dsig_sidecar::bls12381::{BlsAggregate, EthClaim, G2Coords, eth_committee_root, g2_from_uncompressed, parse_witnesses};
+use dsig_sidecar::bls12381::{
+    BlsCertificate, BlsEpoch, EthClaim, G2Coords, eth_committee_root, g2_from_uncompressed, parse_witnesses,
+};
 use dsig_sidecar::fields::FpBls381;
 use dsig_slab::slab_circuit::{LoadedSlabCircuit, prove_slab_circuit, verify_slab_circuit};
 use std::time::Instant;
@@ -102,14 +108,19 @@ fn step_proof(circuit: &LoadedSlabCircuit, vec: &[u8], seed: u8) -> (Vec<u64>, u
 }
 
 #[test]
-#[ignore = "proves 512 key copies per update (about 4 GB)"]
+#[ignore = "proves 512 key copies per sync-committee period (about 4 GB)"]
 fn recorded_mainnet_updates_verify_with_their_aggregates_proved() {
     let step = LoadedSlabCircuit::from_slcl_bytes(&read("eth_step.slcl")).unwrap();
     let t = Instant::now();
-    let agg = BlsAggregate::new::<FpBls381>(512, CircleP256Profile::Everyday80).unwrap();
+    let profile = CircleP256Profile::Everyday80;
+    let epoch = BlsEpoch::new::<FpBls381>(512, profile).unwrap();
+    let cert = BlsCertificate::new::<FpBls381>(512, profile).unwrap();
     println!("BLS provers for 512 keys set up in {:?}", t.elapsed());
     let mut store: Option<Vec<u64>> = None;
-    let (mut step_bytes, mut bls_bytes) = (0usize, 0usize);
+    // The period's epoch: the committee root, its proof's table (the prover's) and commitment (the
+    // receiver's).
+    let mut period = None;
+    let (mut step_bytes, mut epoch_bytes, mut cert_bytes, mut epochs) = (0usize, 0usize, 0usize, 0usize);
     for k in 1..=UPDATES {
         let name = format!("{STEM} update {k}");
         let (io, sbytes, sprove, sverify) = step_proof(&step, &read(&format!("{STEM}.{k}.vec")), 0xB0 + k as u8);
@@ -125,45 +136,63 @@ fn recorded_mainnet_updates_verify_with_their_aggregates_proved() {
         assert_eq!(claim.bits, input.bits, "{name}: participation bits");
         assert_eq!(eth_committee_root(&input.keys, &input.aggregate), Some(claim.root), "{name}: committee root");
 
-        // The sidecar proofs of the aggregate.
-        let copies = parse_witnesses(&read(&format!("{STEM}.{k}.keys.wit")), agg.keys.circuit.in_size).unwrap();
+        // The period's epoch, proved and received once per committee.
+        if period.as_ref().is_none_or(|(root, _, _)| *root != claim.root) {
+            let copies = parse_witnesses(&read(&format!("{STEM}.{k}.keys.wit")), epoch.keys.circuit.in_size).unwrap();
+            let mut rng = XofRng::from_seed([0xD0 + k as u8; 32]);
+            let t = Instant::now();
+            let (keys, proof, table) = epoch.prove::<FpBls381>(&copies, &mut rng).unwrap();
+            let eprove = t.elapsed();
+            assert_eq!(keys, input.keys, "{name}: the proved table is the committee");
+            let t = Instant::now();
+            let received = epoch.verify_eth_committee(&claim.root, &input.keys, &input.aggregate, &proof).unwrap();
+            let everify = t.elapsed();
+            let elen = proof.byte_len(&epoch.keys);
+            epoch_bytes += elen;
+            epochs += 1;
+            println!("{name}: new period; epoch proof {elen} B, prove {eprove:?}, receiver (committee root, epoch proof) {everify:?}");
+            period = Some((claim.root, table, received));
+        }
+        let (_, table, received) = period.as_ref().unwrap();
+
+        // The certificate's proofs of the aggregate.
+        let copies = parse_witnesses(&read(&format!("{STEM}.{k}.cert.wit")), cert.cert.circuit.in_size).unwrap();
         let pairing_copy =
-            parse_witnesses(&read(&format!("{STEM}.{k}.pairing.wit")), agg.pairing.circuit.in_size).unwrap().remove(0);
+            parse_witnesses(&read(&format!("{STEM}.{k}.pairing.wit")), cert.pairing.circuit.in_size).unwrap().remove(0);
         let mut rng = XofRng::from_seed([0xC0 + k as u8; 32]);
         let t = Instant::now();
-        let (public, proof) = agg.prove::<FpBls381>(&copies, &pairing_copy, &mut rng).unwrap();
+        let (public, proof) = cert.prove::<FpBls381>(table, &copies, &pairing_copy, &mut rng).unwrap();
         let bprove = t.elapsed();
-        assert_eq!(public.keys, input.keys, "{name}: the proved table is the committee");
         assert_eq!(public.bits, input.bits.to_vec(), "{name}: inclusion bits are the participation bits");
         assert_eq!(public.sig, input.sig, "{name}: signature");
 
-        // The receiver: H from the Step's signing root, then the committee root and both proofs.
+        // The receiver: H from the Step's signing root, then the certificate on the period's table.
         let t = Instant::now();
         let h = hash_to_g2(&claim.msg);
-        agg.verify_eth_claim(&claim, &input.keys, &input.aggregate, &input.sig, &h, &proof).unwrap();
+        cert.verify_eth_claim(received, &claim, &input.sig, &h, &proof).unwrap();
         let bverify = t.elapsed();
 
         // A claim the Step did not publish is refused: another participation bit, another root.
         let mut other = claim.clone();
         other.bits[17] ^= true;
-        assert!(agg.verify_eth_claim(&other, &input.keys, &input.aggregate, &input.sig, &h, &proof).is_err());
+        assert!(cert.verify_eth_claim(received, &other, &input.sig, &h, &proof).is_err());
         let mut other = claim.clone();
         other.root[0] ^= 1;
-        assert!(agg.verify_eth_claim(&other, &input.keys, &input.aggregate, &input.sig, &h, &proof).is_err());
+        assert!(cert.verify_eth_claim(received, &other, &input.sig, &h, &proof).is_err());
 
-        let blen = proof.byte_len(&agg);
+        let blen = proof.byte_len(&cert);
         step_bytes += sbytes;
-        bls_bytes += blen;
+        cert_bytes += blen;
         println!(
             "{name}: {} participants; step proof {sbytes} B, prove {sprove:.1} ms, verify {sverify:.1} ms; \
-             BLS proofs {blen} B, prove {bprove:?}, receiver (H, committee root, both proofs) {bverify:?}",
+             certificate proofs {blen} B, prove {bprove:?}, receiver (H, both proofs) {bverify:?}",
             input.bits.iter().filter(|&&b| b).count(),
         );
     }
     println!(
-        "{UPDATES} updates: step proofs {step_bytes} B, BLS proofs {bls_bytes} B; \
-         keys and signatures the receiver also reads: {} B per update",
-        512 * 48 + 48 + 96 + 64
+        "{UPDATES} updates: step proofs {step_bytes} B, {epochs} epoch proofs {epoch_bytes} B, certificate proofs \
+         {cert_bytes} B; keys the receiver reads once per period: {} B; per update the signature: 96 B",
+        512 * 48 + 48
     );
 }
 

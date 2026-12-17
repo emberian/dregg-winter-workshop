@@ -1,57 +1,66 @@
-//! BLS12-381 aggregate verification (Ethereum's `FastAggregateVerify` over a sync committee)
-//! proved over BLS12-381's base field `p` with two circuits authored and proved in Lean, emitted by
-//! `lake exe sidecar-emit` into `circuits/`:
+//! BLS12-381 aggregate verification (Ethereum's `FastAggregateVerify` over a sync committee, an
+//! Alpenglow certificate's aggregate over an epoch's voters) proved over BLS12-381's base field `p`
+//! with three circuits authored and proved in Lean, emitted by `lake exe sidecar-emit` into
+//! `circuits/`. The key table is fixed for an epoch (Alpenglow) or a period (Ethereum's sync
+//! committee, about 27 hours), so its keys are decoded once, and each certificate is proved over
+//! the decoded table:
 //!
-//! * **the key batch** (`Dsig.Sidecar.Bls.Key`, `circuits/bls_key.qcir`): one copy per committee
-//!   key, `n` copies in one proof, chained by the sidecar's chain pin ([`ChainPin`],
-//!   `Dsig.Sidecar.Succinct.chain_claim`). Copy `c` reads a 48-byte ZCash-compressed key and its
-//!   inclusion bit, decodes the key to a point `P` of `G1` (flags, `x < p`, `y² = x³ + 4`, the sign
-//!   bit, and the `G1` test `[|z|] ([|z|] P) = -endo P` by two 64-bit ladders: `Key.endo_test`,
-//!   which gives `[r] P = O` by `DsigReal.Bls12381Group.endoG1`), and carries the running sum
-//!   `(f, X, Y)` (`O` when `f = 1`) from copy `c - 1`, adding `P` when the inclusion bit is one
-//!   (`Key.sum_step`). The chain starts at `O` (`init = (1, 0, 0)`) and ends at
-//!   `fin = (0, apk.x, apk.y)`: the last copy's sum out is the aggregate key `apk` of the included
-//!   keys.
+//! * **the epoch** ([`BlsEpoch`], `Dsig.Sidecar.Bls.Key`, `circuits/bls_key.qcir`): one copy per
+//!   table key, `n` copies in one proof. Copy `c` reads a 48-byte ZCash-compressed key (its public
+//!   bits), decodes it to a point `P` of `G1` (flags, `x < p`, `y² = x³ + 4`, the sign bit, and the
+//!   `G1` test `[|z|] ([|z|] P) = -endo P` by two 64-bit ladders: `Key.endo_test`, which gives
+//!   `[r] P = O` by `DsigReal.Bls12381Group.endoG1`) and holds `P` at [`KEY_TABLE`]. The proof
+//!   commits the decoded table, `(x, y)` of every key, as its own small BaseFold vector
+//!   ([`TablePin`]); the receiver keeps its [`TableCommitment`].
+//! * **the certificate** ([`BlsCertificate`], `Dsig.Sidecar.Bls.Cert`, `circuits/bls_cert.qcir`):
+//!   one 22-slot copy per table row, `n` copies in one proof, chained by the sidecar's chain pin
+//!   ([`ChainPin`], `Dsig.Sidecar.Succinct.chain_claim`). Copy `c` reads row `c`'s point at
+//!   [`CERT_TABLE`], pinned to the epoch's committed table, and its public inclusion bit, and
+//!   carries the running sum `(f, X, Y)` (`O` when `f = 1`) from copy `c - 1`, adding the point
+//!   when the bit is one (`Cert.sum_step`). The chain starts at `O` and ends at
+//!   `fin = (0, apk.x, apk.y)`.
 //! * **the pairing** (`Dsig.Sidecar.Bls.PairingCircuit`, `circuits/bls_pairing.qcir`): one copy
-//!   per aggregate. Its committed `H`, `apk` are its public bits packed (`packs_sound`), and the
-//!   Miller-loop product `e(apk, H) · e(-g1, S)` has a residue witness, so its final exponentiation
-//!   is `1` (`core_sound`). Today `S` is committed beside the signature's bits; the signature's
-//!   decoding and `G2` subgroup check (`Dsig.Sidecar.Bls.Sig`) are being appended to this circuit,
-//!   which changes `inSize` and the slots after the public ones, so sizes are read from the
-//!   circuit, and only the public layout is a constant here.
+//!   per aggregate. Its committed `H`, `apk` are its public bits packed (`packs_sound`), the
+//!   signature decodes to a point of `G2`, and the Miller-loop product `e(apk, H) · e(-g1, S)` has a
+//!   residue witness, so its final exponentiation is `1` (`core_sound`).
 //!
-//! **The receiver** ([`BlsAggregate::verify`], Lean `Dsig.Sidecar.Bls.receive_blsVerify`) holds
-//! the key table (each key with its inclusion bit: Alpenglow's ranked voter table with a
-//! certificate's bitmap, or an Ethereum sync committee with its participation bits), the 96-byte
-//! signature, and `H = hash_to_curve(msg, DST_POP)` (RFC 9380), which it computes itself from the
-//! message. It pins every key copy's public bits to its table entry and the pairing copy's to the
-//! signature, `H` and `apk`; `apk` travels with the proof, and the same field values are the key
-//! proof's chain end and the pairing proof's `apk` bits, so the two proofs meet at one point
-//! without the receiver adding any key. Then `blsVerify msg (included keys) sig` holds.
-//! [`BlsAggregate::verify_eth_claim`] adds the Ethereum light client's committee root
-//! ([`eth_committee_root`], Lean `Dreggference.Finality.EthBls.claim_of_receive`).
+//! **The receivers** (Lean `Dsig.Sidecar.Bls.received_blsVerify`): [`BlsEpoch::verify`] holds the
+//! table's keys and returns the table commitment (`EpochReceived`); [`BlsCertificate::verify`] holds
+//! that commitment, the inclusion bits, the 96-byte signature and `H = hash_to_curve(msg,
+//! DST_POP)` (RFC 9380), which the receiver computes itself from the message (`CertReceived`).
+//! `apk` travels with the certificate's proofs, and the same field values are the certificate
+//! chain's end and the pairing proof's `apk` bits, so the two proofs meet at one point without the
+//! receiver adding any key. Then `blsVerify msg (included keys) sig` holds.
+//! [`BlsEpoch::verify_eth_committee`] and [`BlsCertificate::verify_eth_claim`] add the Ethereum
+//! light client's committee root ([`eth_committee_root`], Lean
+//! `Dreggference.Finality.EthBls.claim_of_receive`).
 //!
 //! Public layouts (each integer least significant bit first):
-//! * key copy, slots `1 .. 385`: bit `t` of the key's 384-bit big-endian integer at `1 + t`, then
-//!   the inclusion bit at 385; chain slots `(f, X, Y)` in at `386 .. 388`, out at `389 .. 391`;
+//! * key copy, slots `1 .. 384`: bit `t` of the key's 384-bit big-endian integer at `1 + t`;
+//! * certificate copy, slot `1`: the inclusion bit; chain slots `(f, X, Y)` in at `2 .. 4`, out at
+//!   `5 .. 7`;
 //! * pairing, slots `1 .. 3054`: bit `t` of the signature's 768-bit big-endian integer at `1 + t`;
 //!   `H` as `x.c0, x.c1, y.c0, y.c1`, 381 bits each, from 769; `apk` as `x, y` from 2293.
 //!
 //! Witnesses come from the Lean witness generators (`Dsig.Sidecar.Bls.Key.Witness`,
-//! `Dsig.Sidecar.Bls.PairingWitness`), `inSize` field elements of 48 little-endian bytes per copy.
+//! `Dsig.Sidecar.Bls.Cert.Witness`, `Dsig.Sidecar.Bls.PairingWitness`), `inSize` field elements of
+//! 48 little-endian bytes per copy.
 
 use dsig_field::rng::XofRng;
 
-use crate::basefold::CircleP256Profile;
+use crate::basefold::{BatchRate, CircleP256Profile};
 use crate::field::{PrimeField, Scalar};
 use crate::fields::FpBls381;
-use crate::sidecar::{ChainPin, Sidecar, SidecarError, SidecarProof};
+use crate::sidecar::{ChainPin, Sidecar, SidecarError, SidecarProof, TableCommitment, TablePin, TableState};
 
 /// The pairing circuit, `QCR1` bytes.
 pub const BLS_PAIRING_QCIR: &[u8] = include_bytes!("../circuits/bls_pairing.qcir");
 
-/// The key copy circuit, `QCR1` bytes.
+/// The epoch's key copy circuit, `QCR1` bytes.
 pub const BLS_KEY_QCIR: &[u8] = include_bytes!("../circuits/bls_key.qcir");
+
+/// The certificate's copy circuit, `QCR1` bytes.
+pub const BLS_CERT_QCIR: &[u8] = include_bytes!("../circuits/bls_cert.qcir");
 
 /// Bits of a coordinate in `F_p`.
 pub const COORD_BITS: usize = 381;
@@ -62,12 +71,18 @@ const FE_BYTES: usize = 48;
 const ZERO: FpBls381 = <FpBls381 as PrimeField>::ZERO;
 const ONE: FpBls381 = <FpBls381 as PrimeField>::ONE;
 
-/// Public bits per key copy: the key's 384 bits and the inclusion bit.
-pub const KEY_PUBLIC_BITS: usize = 385;
+/// Public bits per key copy: the key's 384 bits.
+pub const KEY_PUBLIC_BITS: usize = 384;
 
-/// The running sum `(f, X, Y)` into a key copy and out of it.
-pub const CHAIN_INS: [usize; 3] = [386, 387, 388];
-pub const CHAIN_OUTS: [usize; 3] = [389, 390, 391];
+/// The decoded point `(x, y)` of a key copy (Lean `Key.tableSlots`).
+pub const KEY_TABLE: [usize; 2] = [385, 387];
+
+/// The row's point `(x, y)` in a certificate copy (Lean `Cert.tableSlots`).
+pub const CERT_TABLE: [usize; 2] = [8, 9];
+
+/// The running sum `(f, X, Y)` into a certificate copy and out of it.
+pub const CHAIN_INS: [usize; 3] = [2, 3, 4];
+pub const CHAIN_OUTS: [usize; 3] = [5, 6, 7];
 
 /// Public bits of the pairing: the signature's 768, `H`'s four coordinates, `apk`'s two.
 pub const SIG_BITS: usize = 768;
@@ -144,11 +159,10 @@ pub fn g2_from_uncompressed(bytes: &[u8; 192]) -> Option<G2Coords> {
     Some([fe_of_be(&bytes[48..96])?, fe_of_be(&bytes[..48])?, fe_of_be(&bytes[144..])?, fe_of_be(&bytes[96..144])?])
 }
 
-/// The public bits of one key copy: the 48-byte compressed key and its inclusion bit.
-pub fn key_public_bits(key: &[u8; 48], included: bool) -> Vec<bool> {
+/// The public bits of one key copy: the 48-byte compressed key.
+pub fn key_public_bits(key: &[u8; 48]) -> Vec<bool> {
     let mut out = Vec::with_capacity(KEY_PUBLIC_BITS);
     be_bits(&mut out, key);
-    out.push(included);
     out
 }
 
@@ -175,73 +189,62 @@ pub fn pairing_public_of_bits(bits: &[bool]) -> Option<([u8; 96], G2Coords, G1Co
     Some((sig, [coord(0)?, coord(1)?, coord(2)?, coord(3)?], [coord(4)?, coord(5)?]))
 }
 
-/// The key chain's end for an affine `apk`: `(f, X, Y) = (0, apk.x, apk.y)`.
+/// The certificate chain's end for an affine `apk`: `(f, X, Y) = (0, apk.x, apk.y)`.
 pub fn chain_end(apk: &G1Coords) -> [FpBls381; 3] {
     [ZERO, apk[0], apk[1]]
 }
 
-/// A batch prover for `n` committee keys at `profile`, chained from `O`.
-pub fn key_batch<S: Scalar<Base = FpBls381>>(n: usize, profile: CircleP256Profile) -> Result<Sidecar<FpBls381>, SidecarError> {
-    Sidecar::new::<S>(BLS_KEY_QCIR, n, profile)?.with_chain(ChainPin {
-        ins: CHAIN_INS.to_vec(),
-        outs: CHAIN_OUTS.to_vec(),
-        init: vec![ONE, ZERO, ZERO],
-    })
+/// An epoch's prover of `n` table keys at `profile`, committing their decoded table.
+pub fn epoch_batch<S: Scalar<Base = FpBls381>>(n: usize, profile: CircleP256Profile) -> Result<Sidecar<FpBls381>, SidecarError> {
+    epoch_batch_at::<S>(n, profile, BatchRate::Sixteenth)
 }
 
-/// The prover of one pairing check at `profile`.
-pub fn pairing<S: Scalar<Base = FpBls381>>(profile: CircleP256Profile) -> Result<Sidecar<FpBls381>, SidecarError> {
-    let sc = Sidecar::new::<S>(BLS_PAIRING_QCIR, 1, profile)?;
-    if sc.circuit.pub_bits.len() != PAIRING_PUBLIC_BITS {
+/// [`epoch_batch`] with the batch opening at `rate`.
+pub fn epoch_batch_at<S: Scalar<Base = FpBls381>>(
+    n: usize,
+    profile: CircleP256Profile,
+    rate: BatchRate,
+) -> Result<Sidecar<FpBls381>, SidecarError> {
+    let sc = Sidecar::new_at_rate::<S>(BLS_KEY_QCIR, n, profile, rate)?.with_table(TablePin { slots: KEY_TABLE.to_vec() })?;
+    if sc.circuit.pub_bits.len() != KEY_PUBLIC_BITS {
         return Err(SidecarError::Layout);
     }
     Ok(sc)
 }
 
-/// What a receiver of an aggregate holds: the key table (every key with its inclusion bit, in table
-/// order: a voter table with a certificate's bitmap, or a sync committee with its participation
-/// bits), the signature, and `H`, which the receiver computes itself as `hash_to_curve(msg,
-/// DST_POP)` (RFC 9380) of the message it expects signed.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BlsAggregatePublic {
-    pub keys: Vec<[u8; 48]>,
-    pub bits: Vec<bool>,
-    pub sig: [u8; 96],
-    pub h: G2Coords,
+/// A certificate's prover over a table of `n` rows at `profile`, chained from `O`, its rows on the
+/// epoch's table.
+pub fn cert_batch<S: Scalar<Base = FpBls381>>(n: usize, profile: CircleP256Profile) -> Result<Sidecar<FpBls381>, SidecarError> {
+    cert_batch_at::<S>(n, profile, BatchRate::Sixteenth)
 }
 
-impl BlsAggregatePublic {
-    /// The keys whose inclusion bit is set, in table order: the keys the aggregate is over.
-    pub fn included(&self) -> Vec<[u8; 48]> {
-        self.keys.iter().zip(&self.bits).filter(|&(_, &b)| b).map(|(k, _)| *k).collect()
+/// [`cert_batch`] with the batch opening at `rate`.
+pub fn cert_batch_at<S: Scalar<Base = FpBls381>>(
+    n: usize,
+    profile: CircleP256Profile,
+    rate: BatchRate,
+) -> Result<Sidecar<FpBls381>, SidecarError> {
+    let sc = Sidecar::new_at_rate::<S>(BLS_CERT_QCIR, n, profile, rate)?
+        .with_chain(ChainPin { ins: CHAIN_INS.to_vec(), outs: CHAIN_OUTS.to_vec(), init: vec![ONE, ZERO, ZERO] })?
+        .with_table(TablePin { slots: CERT_TABLE.to_vec() })?;
+    if sc.circuit.pub_bits != [1] {
+        return Err(SidecarError::Layout);
     }
+    Ok(sc)
+}
 
-    /// The key batch's public bits: each key's 384 bits, then its inclusion bit.
-    fn key_bits(&self) -> Vec<bool> {
-        self.keys.iter().zip(&self.bits).flat_map(|(k, &b)| key_public_bits(k, b)).collect()
+/// The prover of one pairing check at `profile`.
+pub fn pairing<S: Scalar<Base = FpBls381>>(profile: CircleP256Profile) -> Result<Sidecar<FpBls381>, SidecarError> {
+    pairing_at::<S>(profile, BatchRate::Sixteenth)
+}
+
+/// [`pairing`] with the batch opening at `rate`.
+pub fn pairing_at<S: Scalar<Base = FpBls381>>(profile: CircleP256Profile, rate: BatchRate) -> Result<Sidecar<FpBls381>, SidecarError> {
+    let sc = Sidecar::new_at_rate::<S>(BLS_PAIRING_QCIR, 1, profile, rate)?;
+    if sc.circuit.pub_bits.len() != PAIRING_PUBLIC_BITS {
+        return Err(SidecarError::Layout);
     }
-}
-
-/// The key batch's proof and the pairing's, with `apk`, the point both are pinned to: the key
-/// chain's end `(0, apk.x, apk.y)` and the pairing's `apk` bits.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BlsAggregateProof<S: Scalar> {
-    pub apk: G1Coords,
-    pub keys: SidecarProof<S>,
-    pub pairing: SidecarProof<S>,
-}
-
-impl<S: Scalar> BlsAggregateProof<S> {
-    /// Bytes on the wire: `apk` (two 48-byte coordinates) and the two proofs.
-    pub fn byte_len(&self, agg: &BlsAggregate) -> usize {
-        2 * FE_BYTES + self.keys.byte_len(&agg.keys.params) + self.pairing.byte_len(&agg.pairing.params)
-    }
-}
-
-/// The two provers of one aggregate over a table of `n` keys.
-pub struct BlsAggregate {
-    pub keys: Sidecar<FpBls381>,
-    pub pairing: Sidecar<FpBls381>,
+    Ok(sc)
 }
 
 /// The 48 bytes a key copy's 384 public bits spell (big-endian, bit `t` of the integer first).
@@ -253,78 +256,161 @@ fn key_of_bits(bits: &[bool]) -> [u8; 48] {
     key
 }
 
-impl BlsAggregate {
+/// The prover and receiver of an epoch over a table of `n` keys.
+pub struct BlsEpoch {
+    pub keys: Sidecar<FpBls381>,
+}
+
+/// An Ethereum period's epoch as its receiver keeps it: the committee's SSZ root and the decoded
+/// table's commitment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EthEpoch<S: Scalar> {
+    pub root: [u8; 32],
+    pub table: TableCommitment<S>,
+}
+
+impl BlsEpoch {
     pub fn new<S: Scalar<Base = FpBls381>>(n: usize, profile: CircleP256Profile) -> Result<Self, SidecarError> {
-        let keys = key_batch::<S>(n, profile)?;
-        if keys.circuit.pub_bits.len() != KEY_PUBLIC_BITS {
-            return Err(SidecarError::Layout);
-        }
-        Ok(Self { keys, pairing: pairing::<S>(profile)? })
+        Ok(Self { keys: epoch_batch::<S>(n, profile)? })
     }
 
-    /// Prove the key copies (one per table entry) and the pairing copy. `apk` is read off the
-    /// pairing copy's public bits and is the key chain's end, so the key copies must sum to it
-    /// (`Witness` otherwise).
+    /// Prove the key copies (one per table key); returns the keys their public bits spell, the
+    /// proof and the committed table, which the epoch's certificates are proved on.
     pub fn prove<S: Scalar<Base = FpBls381>>(
         &self,
-        key_copies: &[Vec<FpBls381>],
+        copies: &[Vec<FpBls381>],
+        rng: &mut XofRng,
+    ) -> Result<(Vec<[u8; 48]>, SidecarProof<S>, TableState<S>), SidecarError> {
+        let (bits, proof, table) = self.keys.prove_committing_table::<S>(copies, &[], rng)?;
+        Ok((bits.chunks_exact(KEY_PUBLIC_BITS).map(key_of_bits).collect(), proof, table))
+    }
+
+    /// The receiver's check of an epoch (Lean `Dsig.Sidecar.Bls.EpochReceived`): every copy's
+    /// public bits pinned to its key; returns the decoded table's commitment.
+    pub fn verify<S: Scalar<Base = FpBls381>>(
+        &self,
+        keys: &[[u8; 48]],
+        proof: &SidecarProof<S>,
+    ) -> Result<TableCommitment<S>, SidecarError> {
+        if keys.len() != self.keys.n {
+            return Err(SidecarError::PublicInput("key table size"));
+        }
+        let bits: Vec<bool> = keys.iter().flat_map(key_public_bits).collect();
+        self.keys.verify_committing_table(&bits, &[], proof)
+    }
+
+    /// The Ethereum light client's receiver of a period's committee (once per period): the 512
+    /// keys and the aggregate key hash to the committee root `root` the Step proofs publish, and
+    /// the epoch proof verifies on those keys.
+    pub fn verify_eth_committee<S: Scalar<Base = FpBls381>>(
+        &self,
+        root: &[u8; 32],
+        committee: &[[u8; 48]],
+        aggregate: &[u8; 48],
+        proof: &SidecarProof<S>,
+    ) -> Result<EthEpoch<S>, SidecarError> {
+        if eth_committee_root(committee, aggregate) != Some(*root) {
+            return Err(SidecarError::PublicInput("committee root"));
+        }
+        Ok(EthEpoch { root: *root, table: self.verify(committee, proof)? })
+    }
+}
+
+/// What a receiver of a certificate holds besides the epoch's table commitment: the inclusion
+/// bits in table order (a certificate's bitmap, an update's participation bits), the signature,
+/// and `H`, which the receiver computes itself as `hash_to_curve(msg, DST_POP)` (RFC 9380) of the
+/// message it expects signed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlsCertificatePublic {
+    pub bits: Vec<bool>,
+    pub sig: [u8; 96],
+    pub h: G2Coords,
+}
+
+/// The certificate's proof and the pairing's, with `apk`, the point both are pinned to: the
+/// certificate chain's end `(0, apk.x, apk.y)` and the pairing's `apk` bits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlsCertificateProof<S: Scalar> {
+    pub apk: G1Coords,
+    pub cert: SidecarProof<S>,
+    pub pairing: SidecarProof<S>,
+}
+
+impl<S: Scalar> BlsCertificateProof<S> {
+    /// Bytes on the wire: `apk` (two 48-byte coordinates) and the two proofs.
+    pub fn byte_len(&self, c: &BlsCertificate) -> usize {
+        2 * FE_BYTES + self.cert.byte_len(&c.cert) + self.pairing.byte_len(&c.pairing)
+    }
+}
+
+/// The two provers of one certificate over a table of `n` rows.
+pub struct BlsCertificate {
+    pub cert: Sidecar<FpBls381>,
+    pub pairing: Sidecar<FpBls381>,
+}
+
+impl BlsCertificate {
+    pub fn new<S: Scalar<Base = FpBls381>>(n: usize, profile: CircleP256Profile) -> Result<Self, SidecarError> {
+        Ok(Self { cert: cert_batch::<S>(n, profile)?, pairing: pairing::<S>(profile)? })
+    }
+
+    /// Prove the certificate copies (one per table row) on the epoch's table and the pairing copy.
+    /// `apk` is read off the pairing copy's public bits and is the certificate chain's end, so the
+    /// included rows must sum to it (`Witness` otherwise).
+    pub fn prove<S: Scalar<Base = FpBls381>>(
+        &self,
+        table: &TableState<S>,
+        cert_copies: &[Vec<FpBls381>],
         pairing_copy: &[FpBls381],
         rng: &mut XofRng,
-    ) -> Result<(BlsAggregatePublic, BlsAggregateProof<S>), SidecarError> {
+    ) -> Result<(BlsCertificatePublic, BlsCertificateProof<S>), SidecarError> {
         if pairing_copy.len() + 1 != self.pairing.circuit.in_size {
             return Err(SidecarError::Witness("copy count or slot count"));
         }
         let pairing_copies = [pairing_copy.to_vec()];
         let pbits = self.pairing.public_bits(&pairing_copies);
         let (sig, h, apk) = pairing_public_of_bits(&pbits).ok_or(SidecarError::Witness("pairing public bits"))?;
-        let (key_bits, keys) = self.keys.prove_chained::<S>(key_copies, &chain_end(&apk), rng)?;
+        let (bits, cert) = self.cert.prove_on_table::<S>(cert_copies, &chain_end(&apk), table, rng)?;
         let (_, pairing) = self.pairing.prove::<S>(&pairing_copies, rng)?;
-        let table: Vec<&[bool]> = key_bits.chunks_exact(KEY_PUBLIC_BITS).collect();
-        let public = BlsAggregatePublic {
-            keys: table.iter().map(|c| key_of_bits(c)).collect(),
-            bits: table.iter().map(|c| c[KEY_PUBLIC_BITS - 1]).collect(),
-            sig,
-            h,
-        };
-        Ok((public, BlsAggregateProof { apk, keys, pairing }))
+        Ok((BlsCertificatePublic { bits, sig, h }, BlsCertificateProof { apk, cert, pairing }))
     }
 
-    /// The receiver's check (Lean `Dsig.Sidecar.Bls.receive_blsVerify`): the key proof against the
-    /// table (every copy's public bits pinned to its key and inclusion bit, the chain from the
-    /// identity to `(0, apk)`), the pairing proof against the signature, `H` and the same `apk`.
-    /// On success `blsVerify msg (public.included()) sig` holds for the message `H` was hashed from.
+    /// The receiver's check of a certificate (Lean `Dsig.Sidecar.Bls.CertReceived`): the
+    /// certificate proof on the epoch's table commitment (every copy's public bit pinned to its
+    /// inclusion bit, the chain from the identity to `(0, apk)`), the pairing proof against the
+    /// signature, `H` and the same `apk`. With the epoch received on the keys
+    /// ([`BlsEpoch::verify`]), `blsVerify msg (included keys) sig` holds for the message `H` was
+    /// hashed from.
     pub fn verify<S: Scalar<Base = FpBls381>>(
         &self,
-        public: &BlsAggregatePublic,
-        proof: &BlsAggregateProof<S>,
+        table: &TableCommitment<S>,
+        public: &BlsCertificatePublic,
+        proof: &BlsCertificateProof<S>,
     ) -> Result<(), SidecarError> {
-        if public.keys.len() != self.keys.n || public.bits.len() != self.keys.n {
-            return Err(SidecarError::PublicInput("key table size"));
+        if public.bits.len() != self.cert.n {
+            return Err(SidecarError::PublicInput("inclusion bit count"));
         }
-        self.keys.verify_chained(&public.key_bits(), &chain_end(&proof.apk), &proof.keys)?;
+        self.cert.verify_on_table(&public.bits, &chain_end(&proof.apk), table, &proof.cert)?;
         self.pairing.verify(&pairing_public_bits(&public.sig, &public.h, &proof.apk), &proof.pairing)
     }
 
-    /// The Ethereum light client's receiver of an update's aggregate claim with the committee's
-    /// keys public (Lean `Dreggference.Finality.EthBls.claim_of_receive`): the 512 keys and the
-    /// aggregate key hash to the published committee root `claim.root`, and the two proofs verify
-    /// on the table of those keys with the published participation bits. `h` is the receiver's
-    /// own hash to the curve of `claim.msg`. On success the update's `EthStep.Claim bls r bits m`
-    /// holds.
+    /// The Ethereum light client's receiver of an update's aggregate claim (Lean
+    /// `Dreggference.Finality.EthBls.claim_of_receive`): the claim's committee root is the
+    /// period's, and the certificate verifies on the period's table with the published
+    /// participation bits. `h` is the receiver's own hash to the curve of `claim.msg`. On success
+    /// the update's `EthStep.Claim bls r bits m` holds.
     pub fn verify_eth_claim<S: Scalar<Base = FpBls381>>(
         &self,
+        epoch: &EthEpoch<S>,
         claim: &EthClaim,
-        committee: &[[u8; 48]],
-        aggregate: &[u8; 48],
         sig: &[u8; 96],
         h: &G2Coords,
-        proof: &BlsAggregateProof<S>,
+        proof: &BlsCertificateProof<S>,
     ) -> Result<(), SidecarError> {
-        if eth_committee_root(committee, aggregate) != Some(claim.root) {
+        if claim.root != epoch.root {
             return Err(SidecarError::PublicInput("committee root"));
         }
-        let public = BlsAggregatePublic { keys: committee.to_vec(), bits: claim.bits.to_vec(), sig: *sig, h: *h };
-        self.verify(&public, proof)
+        self.verify(&epoch.table, &BlsCertificatePublic { bits: claim.bits.to_vec(), sig: *sig, h: *h }, proof)
     }
 }
 
@@ -396,6 +482,7 @@ mod tests {
 
     const PAIRING_WIT: &[u8] = include_bytes!("../circuits/bls_pairing_sepolia.wit");
     const KEYS8_WIT: &[u8] = include_bytes!("../circuits/bls_keys_sepolia8.wit");
+    const CERT8_WIT: &[u8] = include_bytes!("../circuits/bls_cert_sepolia8.wit");
     /// The Sepolia light-client update of 2026-12-17 (`Dsig.Bls12381.Vectors`).
     const SEPOLIA_JSON: &str = include_str!("../../../../consensus/research/eth/sepolia-2026-12-17.json");
     const SEPOLIA_SIGNATURE: &str = "b53834a0a21e3ada3fadec4cd055375165202fb208be095a52d80ab9addb7e13d32f518f6aa6b48ceacb26abb3d7605308bc302205460a2f053c5ae13703f07fb511f1cf721c7ba6af82cfbbe302d1cd91dac110cefa209e0c58a328e171951d";
@@ -501,14 +588,16 @@ mod tests {
         committee().into_iter().filter(|&(_, b)| b).map(|(k, _)| k).collect()
     }
 
-    /// Every zero check of both loaded circuits (one layer, every check over the input) vanishes
+    /// Every zero check of the three loaded circuits (one layer, every check over the input) vanishes
     /// on the Lean-emitted witnesses, and the compiled one-copy template's output layer (its two
     /// accumulators) is zero on them.
     #[test]
     fn bls_loaded_checks_vanish_and_the_compiled_template_agrees() {
         use crate::qcir::{QCircuit, tests::failing_checks};
         use crate::template::{build_z_powers, eval_all, make_layer_views};
-        for (name, qcir, wit) in [("key", BLS_KEY_QCIR, KEYS8_WIT), ("pairing", BLS_PAIRING_QCIR, PAIRING_WIT)] {
+        for (name, qcir, wit) in
+            [("key", BLS_KEY_QCIR, KEYS8_WIT), ("cert", BLS_CERT_QCIR, CERT8_WIT), ("pairing", BLS_PAIRING_QCIR, PAIRING_WIT)]
+        {
             let c = QCircuit::<FpBls381>::from_bytes(qcir).unwrap();
             assert_eq!(c.depth(), 1, "{name}");
             let copies = parse_witnesses(wit, c.in_size).unwrap();
@@ -553,33 +642,63 @@ mod tests {
         assert!(matches!(sc.prove::<FpBls381>(&bad, &mut rng), Err(SidecarError::Witness(_))));
     }
 
-    /// The key batch over the first eight committee keys, chained from `O`: its public bits are
-    /// the keys and inclusion bits, its end is blst's aggregate of the included ones, and another
-    /// end does not verify. With the full aggregate's pairing copy, the chain end differs from the
-    /// pairing's `apk` and the aggregate prover stops.
+    /// The epoch over the first eight committee keys and a certificate on its table: the epoch's
+    /// public bits are the keys; the certificate's are the participation bits, its chain ends at
+    /// blst's aggregate of the included keys, and both verify. Another end, another table
+    /// commitment or another inclusion bit does not verify; the certificate's rows proved on the
+    /// table of other keys (committee keys 8 to 15) do not prove; with the full aggregate's
+    /// pairing copy the chain end differs from the pairing's `apk` and the prover stops.
     #[test]
-    fn bls_key_batch_chains_eight_sepolia_keys_to_their_aggregate() {
+    fn bls_epoch_and_certificate_on_eight_sepolia_keys() {
         let n = 8;
-        let sc = key_batch::<FpBls381>(n, CircleP256Profile::Everyday80).unwrap();
-        assert_eq!(sc.circuit.pub_bits, (1..=KEY_PUBLIC_BITS).collect::<Vec<_>>());
-        let copies = parse_witnesses(KEYS8_WIT, sc.circuit.in_size).unwrap();
-        assert_eq!(copies.len(), n);
+        let profile = CircleP256Profile::Everyday80;
+        let epoch = BlsEpoch::new::<FpBls381>(n, profile).unwrap();
+        assert_eq!(epoch.keys.circuit.pub_bits, (1..=KEY_PUBLIC_BITS).collect::<Vec<_>>());
+        let key_copies = parse_witnesses(KEYS8_WIT, epoch.keys.circuit.in_size).unwrap();
+        let mut rng = XofRng::from_seed([0xb2; 32]);
+        let (keys, eproof, table) = epoch.prove::<FpBls381>(&key_copies, &mut rng).unwrap();
         let first: Vec<([u8; 48], bool)> = committee().into_iter().take(n).collect();
-        let expect: Vec<bool> = first.iter().flat_map(|(k, b)| key_public_bits(k, *b)).collect();
+        assert_eq!(keys, first.iter().map(|e| e.0).collect::<Vec<_>>());
+        let tc = epoch.verify(&keys, &eproof).unwrap();
+        assert_eq!(tc, table.commitment);
+        let mut other_keys = keys.clone();
+        other_keys[2][47] ^= 1;
+        assert!(epoch.verify(&other_keys, &eproof).is_err());
+
+        let sc = cert_batch::<FpBls381>(n, profile).unwrap();
+        assert_eq!(sc.circuit.pub_bits, vec![1]);
+        let copies = parse_witnesses(CERT8_WIT, sc.circuit.in_size).unwrap();
+        assert_eq!(copies.len(), n);
         let included: Vec<[u8; 48]> = first.iter().filter(|&&(_, b)| b).map(|&(k, _)| k).collect();
         let fin: Vec<FpBls381> = CHAIN_OUTS.iter().map(|&s| copies[n - 1][s - 1]).collect();
         assert_eq!(fin, chain_end(&blst_aggregate(&included)));
-        let mut rng = XofRng::from_seed([0xb2; 32]);
-        let (pubs, proof) = sc.prove_chained::<FpBls381>(&copies, &fin, &mut rng).unwrap();
-        assert_eq!(pubs, expect);
-        sc.verify_chained(&pubs, &fin, &proof).unwrap();
+        let (pubs, proof) = sc.prove_on_table::<FpBls381>(&copies, &fin, &table, &mut rng).unwrap();
+        assert_eq!(pubs, first.iter().map(|e| e.1).collect::<Vec<_>>());
+        sc.verify_on_table(&pubs, &fin, &tc, &proof).unwrap();
         let mut other = fin.clone();
         other[1] += ONE;
-        assert!(sc.verify_chained(&pubs, &other, &proof).is_err());
+        assert!(sc.verify_on_table(&pubs, &other, &tc, &proof).is_err());
+        let mut moved = tc.clone();
+        moved.value += ONE;
+        assert!(sc.verify_on_table(&pubs, &fin, &moved, &proof).is_err());
+        let mut flipped = pubs.clone();
+        flipped[0] ^= true;
+        assert!(sc.verify_on_table(&flipped, &fin, &tc, &proof).is_err());
 
-        let agg = BlsAggregate::new::<FpBls381>(n, CircleP256Profile::Everyday80).unwrap();
-        let pairing_copy = parse_witnesses(PAIRING_WIT, agg.pairing.circuit.in_size).unwrap().remove(0);
-        assert!(matches!(agg.prove::<FpBls381>(&copies, &pairing_copy, &mut rng), Err(SidecarError::Witness(_))));
+        // The table of committee keys 8 to 15, from the emitted committee epoch.
+        let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/circuits/bls_keys_sepolia.wit"))
+            .expect("circuits/bls_keys_sepolia.wit: run scripts/emit-all");
+        let later = parse_witnesses(&bytes, epoch.keys.circuit.in_size).unwrap()[8..16].to_vec();
+        let (_, _, later_table) = epoch.prove::<FpBls381>(&later, &mut rng).unwrap();
+        let moved_rows = sc.prove_on_table::<FpBls381>(&copies, &fin, &later_table, &mut rng);
+        assert!(match moved_rows {
+            Err(_) => true,
+            Ok((p, pr)) => sc.verify_on_table(&p, &fin, &later_table.commitment, &pr).is_err(),
+        });
+
+        let cert = BlsCertificate::new::<FpBls381>(n, profile).unwrap();
+        let pairing_copy = parse_witnesses(PAIRING_WIT, cert.pairing.circuit.in_size).unwrap().remove(0);
+        assert!(matches!(cert.prove::<FpBls381>(&table, &copies, &pairing_copy, &mut rng), Err(SidecarError::Witness(_))));
     }
 
     /// The bootstrap's sync committee of `text` (a light-client JSON): its 512 keys, aggregate
@@ -645,49 +764,71 @@ mod tests {
         assert!(EthClaim::from_step_words(&words[..57]).is_none());
     }
 
-    /// The receiver on the Sepolia sync committee's aggregate (512 key copies, `circuits/
-    /// bls_keys_sepolia.wit`, written by `scripts/emit-all`): the proved table is the committee
-    /// with its participation bits, `H` is blst's hash of the signing root, and the receiver and
-    /// the light client's claim check accept; another participation bit, key, `H`, `apk` or
+    /// The receivers on the Sepolia sync committee's aggregate (512 key copies and 512
+    /// certificate copies, `circuits/bls_keys_sepolia.wit` and `bls_cert_sepolia.wit`, written by
+    /// `scripts/emit-all`): the epoch's keys are the committee, the certificate's bits its
+    /// participation bits, `H` is blst's hash of the signing root, and the receivers and the light
+    /// client's checks accept; another participation bit, key, `H`, `apk`, table commitment or
     /// committee root does not.
     #[test]
     #[ignore = "proves 512 key copies (about 4 GB)"]
-    fn bls_aggregate_receiver_checks_the_sepolia_committee_table() {
-        let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/circuits/bls_keys_sepolia.wit"))
-            .expect("circuits/bls_keys_sepolia.wit: run scripts/emit-all");
-        let agg = BlsAggregate::new::<FpBls381>(512, CircleP256Profile::Everyday80).unwrap();
-        let copies = parse_witnesses(&bytes, agg.keys.circuit.in_size).unwrap();
-        let pairing_copy = parse_witnesses(PAIRING_WIT, agg.pairing.circuit.in_size).unwrap().remove(0);
+    fn bls_receivers_check_the_sepolia_committee_epoch_and_certificate() {
+        let read = |name: &str| {
+            std::fs::read(format!("{}/circuits/{name}", env!("CARGO_MANIFEST_DIR")))
+                .unwrap_or_else(|_| panic!("circuits/{name}: run scripts/emit-all"))
+        };
+        let profile = CircleP256Profile::Everyday80;
+        let epoch = BlsEpoch::new::<FpBls381>(512, profile).unwrap();
+        let cert = BlsCertificate::new::<FpBls381>(512, profile).unwrap();
+        let key_copies = parse_witnesses(&read("bls_keys_sepolia.wit"), epoch.keys.circuit.in_size).unwrap();
+        let cert_copies = parse_witnesses(&read("bls_cert_sepolia.wit"), cert.cert.circuit.in_size).unwrap();
+        let pairing_copy = parse_witnesses(PAIRING_WIT, cert.pairing.circuit.in_size).unwrap().remove(0);
         let mut rng = XofRng::from_seed([0xb3; 32]);
-        let (public, proof) = agg.prove::<FpBls381>(&copies, &pairing_copy, &mut rng).unwrap();
-        let table = committee();
-        assert_eq!(public.keys, table.iter().map(|e| e.0).collect::<Vec<_>>());
-        assert_eq!(public.bits, table.iter().map(|e| e.1).collect::<Vec<_>>());
+        let (keys, eproof, table) = epoch.prove::<FpBls381>(&key_copies, &mut rng).unwrap();
+        let (public, proof) = cert.prove::<FpBls381>(&table, &cert_copies, &pairing_copy, &mut rng).unwrap();
+        let committee = committee();
+        assert_eq!(keys, committee.iter().map(|e| e.0).collect::<Vec<_>>());
+        assert_eq!(public.bits, committee.iter().map(|e| e.1).collect::<Vec<_>>());
         assert_eq!(public.h, blst_hash(&signing_root()));
-        assert_eq!(public.included(), participants());
-        agg.verify(&public, &proof).unwrap();
+        let included: Vec<[u8; 48]> = keys.iter().zip(&public.bits).filter(|&(_, &b)| b).map(|(k, _)| *k).collect();
+        assert_eq!(included, participants());
+        let tc = epoch.verify(&keys, &eproof).unwrap();
+        cert.verify(&tc, &public, &proof).unwrap();
+        println!(
+            "sepolia 512: epoch proof {} B, certificate {} B",
+            eproof.byte_len(&epoch.keys),
+            proof.byte_len(&cert)
+        );
 
         let mut other = public.clone();
         other.bits[7] ^= true;
-        assert!(agg.verify(&other, &proof).is_err());
-        let mut other = public.clone();
-        other.keys[3][20] ^= 1;
-        assert!(agg.verify(&other, &proof).is_err());
+        assert!(cert.verify(&tc, &other, &proof).is_err());
+        let mut other_keys = keys.clone();
+        other_keys[3][20] ^= 1;
+        assert!(epoch.verify(&other_keys, &eproof).is_err());
         let mut other = public.clone();
         other.h[0] += ONE;
-        assert!(agg.verify(&other, &proof).is_err());
+        assert!(cert.verify(&tc, &other, &proof).is_err());
         let mut moved = proof.clone();
         moved.apk[1] += ONE;
-        assert!(agg.verify(&public, &moved).is_err());
+        assert!(cert.verify(&tc, &public, &moved).is_err());
+        let mut moved_tc = tc.clone();
+        moved_tc.zeta[0] += ONE;
+        assert!(cert.verify(&moved_tc, &public, &proof).is_err());
 
-        let (keys, aggregate, _, _) = bootstrap_committee(SEPOLIA_JSON);
-        let mut claim = EthClaim { root: eth_committee_root(&keys, &aggregate).unwrap(), bits: [false; 512], msg: signing_root() };
+        let (boot_keys, aggregate, _, _) = bootstrap_committee(SEPOLIA_JSON);
+        let root = eth_committee_root(&boot_keys, &aggregate).unwrap();
+        let eth = epoch.verify_eth_committee(&root, &boot_keys, &aggregate, &eproof).unwrap();
+        let mut claim = EthClaim { root, bits: [false; 512], msg: signing_root() };
         claim.bits.copy_from_slice(&public.bits);
-        agg.verify_eth_claim(&claim, &keys, &aggregate, &public.sig, &public.h, &proof).unwrap();
+        cert.verify_eth_claim(&eth, &claim, &public.sig, &public.h, &proof).unwrap();
         let mut wrong = claim.clone();
         wrong.root[0] ^= 1;
+        assert!(matches!(cert.verify_eth_claim(&eth, &wrong, &public.sig, &public.h, &proof), Err(SidecarError::PublicInput(_))));
+        let mut wrong_root = root;
+        wrong_root[0] ^= 1;
         assert!(matches!(
-            agg.verify_eth_claim(&wrong, &keys, &aggregate, &public.sig, &public.h, &proof),
+            epoch.verify_eth_committee(&wrong_root, &boot_keys, &aggregate, &eproof),
             Err(SidecarError::PublicInput(_))
         ));
     }
