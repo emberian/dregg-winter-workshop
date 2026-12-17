@@ -22,7 +22,7 @@ use crate::coreceipt_flash::ShieldedCoReceiptTerms;
 use crate::pool5::{absorb_one_block, pool5_owner_root, DrgPool5Note};
 #[cfg(feature = "alloc")]
 use crate::pool5::{
-    pool5_nullifier, pool5_pk_prf, Pool5Error, POOL5_NOTE_TAG, POOL5_NULLIFIER_TAG,
+    pool5_input_index, pool5_nullifier, pool5_pk_prf, Pool5Error, POOL5_NOTE_TAG, POOL5_NULLIFIER_TAG,
     POOL5_OWNER_TAG, POOL5_PK_TAG,
 };
 #[cfg(feature = "alloc")]
@@ -579,6 +579,9 @@ pub struct Pool5JoinSplitInput {
     pub sk_spend: [u8; 32],
     pub guardian_policy_root: [u8; 32],
     pub note: DrgPool5Note,
+    /// Tree position (`< 4^depth`), whose base-4 digits are the path positions. The trace's
+    /// leaf-index word, the nullifier and the PoI link use
+    /// [`pool5_input_index`](crate::pool5::pool5_input_index) of it.
     pub leaf_idx: u64,
     pub path: Vec<QuadStep>,
     /// `32 B` CSPRNG salt blinding this input's `DRGLINK/BUS/v1` Proof-of-Innocence link.
@@ -832,11 +835,12 @@ impl Pool5JoinSplitWitness {
                 ..inp.note
             };
             let cm_in = circuit_note.commitment();
-            let nf = pool5_nullifier(&inp.sk_spend, &cm_in, inp.leaf_idx, &self.pool_scope);
+            let index_word = pool5_input_index(inp.leaf_idx, inp.is_dummy);
+            let nf = pool5_nullifier(&inp.sk_spend, &cm_in, index_word, &self.pool_scope);
             let poi = pool5_poi_bus_commit(
                 POOL5_POI_BUS_SCHEMA_V1,
                 &cm_in,
-                inp.leaf_idx,
+                index_word,
                 &self.pool_scope,
                 inp.is_dummy,
                 &inp.bus_salt,
@@ -930,7 +934,8 @@ impl Pool5JoinSplitWitness {
             tr.push(inp.note.amount);
             tr.push32(&inp.note.app_tag);
             tr.push24(&inp.note.salt);
-            tr.push(inp.leaf_idx);
+            let index_word = pool5_input_index(inp.leaf_idx, inp.is_dummy);
+            tr.push(index_word);
             tr.push32(&inp.bus_salt);
 
             let pk_out = tr.hash(POOL5_PK_TAG, &inp.sk_spend);
@@ -951,7 +956,7 @@ impl Pool5JoinSplitWitness {
             let mut nf_body = [0u8; 104];
             nf_body[0..32].copy_from_slice(&inp.sk_spend);
             nf_body[32..64].copy_from_slice(&cm_out);
-            nf_body[64..72].copy_from_slice(&inp.leaf_idx.to_le_bytes());
+            nf_body[64..72].copy_from_slice(&index_word.to_le_bytes());
             nf_body[72..104].copy_from_slice(&self.pool_scope);
             let nf_out = tr.hash(POOL5_NULLIFIER_TAG, &nf_body);
             debug_assert_eq!(nf_out, nfs[i]);
@@ -959,7 +964,7 @@ impl Pool5JoinSplitWitness {
             let mut poi_body = [0u8; 120];
             poi_body[0..8].copy_from_slice(&POOL5_POI_BUS_SCHEMA_V1.to_le_bytes());
             poi_body[8..40].copy_from_slice(&cm_out);
-            poi_body[40..48].copy_from_slice(&inp.leaf_idx.to_le_bytes());
+            poi_body[40..48].copy_from_slice(&index_word.to_le_bytes());
             poi_body[48..80].copy_from_slice(&self.pool_scope);
             poi_body[80..88].copy_from_slice(&dummy_flag.to_le_bytes());
             poi_body[88..120].copy_from_slice(&inp.bus_salt);
@@ -1132,9 +1137,9 @@ pub static POOL5_JOINSPLIT_BANKED_D16_SLBC_GZ: &[u8] =
 /// SHA-256 of the raw banked `SLBC` bytes at depth 2, 12 and 16, as emitted by Lean
 /// `emitPool5JoinSplitBankedSlbc`.
 pub const POOL5_JOINSPLIT_BANKED_SLBC_SHA256: [(usize, &str); 3] = [
-    (2, "712fa83313a23fb1e3b4a62cbb3d9d42a345393fb7592a0c0b973c303d03085c"),
-    (12, "52335ed54da5019e8f11f16ce990f531bfae38d04edb1d8a96be4543c2485e5e"),
-    (16, "1e2660f7bc4f0e095a03a1fc36c0a51a478b1fbffcc6caea633aa9dfa3fb9834"),
+    (2, "4466fa9c0135151770826381e4b85f0d168ca14b4be15a8d7399ec834112e44b"),
+    (12, "f3eca4beead574faaceaf94519ad4c2e223758c94b15e0b113a595731f5b0386"),
+    (16, "e59ece3bbe2325c87aec1bca0891fd133c4d47209a28c5a550f51cc42edbe631"),
 ];
 
 #[cfg(feature = "std")]

@@ -1,6 +1,6 @@
 //! Law #1 `DRGPOOL5` `2-in / 2-out` gasless `JoinSplit` + zero-wait Association-Set
 //! Proof-of-Innocence (`Pool5AssociationProof`, `SLBC` v2 `UniformRowBlock`) over
-//! `MicroVoleithProver` (`< 60 ms`) and `UniformPlan` (`ZkPcsMode::Uniform`).
+//! `MicroVoleithProver` (`< 60 ms`) and `UniformPlan` (`ZKU1`).
 //!
 //! All circuits are authored single-source in Lean 4 (`PanZk.Pool.Pool5JoinSplitAndPoi`),
 //! pinned as `.slbc` bytes, and proved/verified strictly through `dsig_slab::slab_circuit` and
@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-use dreggference_wire::pool5::{DrgPool5Note, Pool5Error, POOL5_QUAD_DEPTH};
+use dreggference_wire::pool5::{pool5_input_index, DrgPool5Note, Pool5Error, POOL5_QUAD_DEPTH};
 use dreggference_wire::pool5_joinsplit::{
     pool5_assoc_clean_leaf, pool5_assoc_gap_leaf, pool5_joinsplit_words, pool5_poi_bus_commit,
     pool5_poi_words, Pool5JoinSplitPublic, Pool5JoinSplitRelayerTerms, Pool5JoinSplitWitness,
@@ -26,7 +26,6 @@ use dsig_slab::micro_voleith::{
 use dsig_slab::slab_circuit::{
     prove_slab_circuit, verify_slab_circuit, LoadedSlabCircuit, SlabCircuitError, SlabCircuitProof,
 };
-use dsig_slab::zk::ZkPcsMode;
 
 use crate::fresh_zk_seed;
 
@@ -461,6 +460,8 @@ pub struct Pool5PoiWitness {
     /// `DRGLINK/BUS/v1` `poi_link_commit`); passes cleanly without revealing dummy vs real!
     pub is_dummy: bool,
     pub note_cm: [u8; 32],
+    /// The deposit's tree position. The link and the trace hash its leaf-index word,
+    /// `pool5_input_index(deposit_leaf_idx, is_dummy)`, as the JoinSplit input does.
     pub deposit_leaf_idx: u64,
     pub bus_salt: [u8; 32],
     /// Clean association-set leaf slot & 4-ary Merkle path (used when `!is_dummy && mode.requires_clean()`).
@@ -476,7 +477,8 @@ pub struct Pool5PoiWitness {
 
 impl Pool5PoiWitness {
     /// Construct a PoI witness for a zero-value dummy JoinSplit slot (binds `dummyFlag = 1` inside
-    /// `DRGLINK/BUS/v1` and passes all modes cleanly in zero knowledge).
+    /// `DRGLINK/BUS/v1` and passes all modes cleanly in zero knowledge). `dummy_leaf_idx` is the
+    /// dummy input's tree position.
     pub fn dummy_for_joinsplit(
         depth: usize,
         pool_scope: [u8; 32],
@@ -526,8 +528,9 @@ impl Pool5PoiWitness {
         if self.clean_path.len() != d || self.gap_path.len() != d {
             return Err(Pool5PoiError::PathMismatch);
         }
-        let deposit_key = self
-            .deposit_leaf_idx
+        // The word the JoinSplit input hashes: the position, with bit 63 set for a dummy.
+        let deposit = pool5_input_index(self.deposit_leaf_idx, self.is_dummy);
+        let deposit_key = deposit
             .checked_add(1)
             .ok_or(Pool5PoiError::LeafIndexOutOfRange)?;
 
@@ -540,7 +543,7 @@ impl Pool5PoiWitness {
         let poi_link_commit = pool5_poi_bus_commit(
             self.bus_schema,
             &self.note_cm,
-            self.deposit_leaf_idx,
+            deposit,
             &self.pool_scope,
             self.is_dummy,
             &self.bus_salt,
@@ -593,12 +596,12 @@ impl Pool5PoiWitness {
 
         // 2b. Deposit witness & `DRGLINK/BUS/v1` binding (Keccak slot 0):
         push32(&mut trace, &mut cur, &self.note_cm);
-        push_u64(&mut trace, &mut cur, self.deposit_leaf_idx);
+        push_u64(&mut trace, &mut cur, deposit);
         push32(&mut trace, &mut cur, &self.bus_salt);
         let mut poi_body = [0u8; 120];
         poi_body[0..8].copy_from_slice(&self.bus_schema.to_le_bytes());
         poi_body[8..40].copy_from_slice(&self.note_cm);
-        poi_body[40..48].copy_from_slice(&self.deposit_leaf_idx.to_le_bytes());
+        poi_body[40..48].copy_from_slice(&deposit.to_le_bytes());
         poi_body[48..80].copy_from_slice(&self.pool_scope);
         poi_body[80..88].copy_from_slice(&dummy_flag.to_le_bytes());
         poi_body[88..120].copy_from_slice(&self.bus_salt);
@@ -608,7 +611,7 @@ impl Pool5PoiWitness {
         // 2c. Branch A: Clean association-set inclusion (slot 1 + slots `2 ..< 2 + d`):
         push_u64(&mut trace, &mut cur, self.assoc_leaf_idx);
         let mut clean_body = [0u8; 40];
-        clean_body[0..8].copy_from_slice(&self.deposit_leaf_idx.to_le_bytes());
+        clean_body[0..8].copy_from_slice(&deposit.to_le_bytes());
         clean_body[8..40].copy_from_slice(&self.note_cm);
         let mut running_clean = fill_keccak_slot_bytes(
             &mut trace,
@@ -715,7 +718,7 @@ pub fn verify_poi_micro_voleith(
     Ok(())
 }
 
-/// Prove zero-wait `Pool5AssociationProof` under hiding `UniformPlan` (`ZkPcsMode::Uniform`)
+/// Prove zero-wait `Pool5AssociationProof` under hiding `UniformPlan` (`ZKU1`)
 /// using OS `/dev/urandom` CSPRNG entropy mixed with optional `caller_entropy`.
 pub fn prove_poi_uniform(
     wit: &Pool5PoiWitness,
@@ -727,11 +730,11 @@ pub fn prove_poi_uniform(
     let pub_io = stmt.public_words();
     let seed = fresh_zk_seed(POI_MV_CONTEXT, caller_entropy).map_err(|_| Pool5PoiError::OsEntropy)?;
     let mut rng = XofRng::from_seed(seed);
-    let proof = prove_slab_circuit(circ, &pub_io, &trace, POI_MV_CONTEXT, profile, ZkPcsMode::Uniform, &mut rng)?;
+    let proof = prove_slab_circuit(circ, &pub_io, &trace, POI_MV_CONTEXT, profile, &mut rng)?;
     Ok((stmt, proof))
 }
 
-/// Verify a hiding `UniformPlan` (`ZkPcsMode::Uniform`) `Pool5AssociationProof`.
+/// Verify a hiding `UniformPlan` (`ZKU1`) `Pool5AssociationProof`.
 pub fn verify_poi_uniform(
     depth: usize,
     stmt: &Pool5PoiPublic,
@@ -740,7 +743,7 @@ pub fn verify_poi_uniform(
 ) -> Result<(), Pool5PoiError> {
     let circ = loaded_poi_circuit(depth)?;
     let pub_io = stmt.public_words();
-    verify_slab_circuit(circ, &pub_io, POI_MV_CONTEXT, profile, ZkPcsMode::Uniform, proof)?;
+    verify_slab_circuit(circ, &pub_io, POI_MV_CONTEXT, profile, proof)?;
     Ok(())
 }
 
@@ -949,7 +952,7 @@ mod tests {
         bad_dep_wit.note_cm = cm_bad;
         assert!(bad_dep_wit.build_statement_and_trace().is_err());
 
-        // 4. Hiding UniformPlan (`ZkPcsMode::Uniform`, `Everyday80`) at d=2!
+        // 4. Hiding UniformPlan (`ZKU1`, `Everyday80`) at d=2!
         let mut c2 = CleanAssociationTree::new(2).unwrap();
         let (s2_slot, s2_path) = {
             let slot = c2.insert_clean(3, cm_clean).unwrap();

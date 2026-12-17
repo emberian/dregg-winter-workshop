@@ -16,7 +16,8 @@ recipient, memoHash)` under the vault's `poolScope`. This circuit proves exactly
 
 * two inputs, each a real note in the vault tree or a zero-value dummy, with the
   `DRGPOOL5` key, owner and nullifier derivations of `Pool5Spend` (one-block `TurboSHAKE256`,
-  which the vault never recomputes);
+  which the vault never recomputes); a dummy's leaf index has bit `63` set, so its nullifier is
+  that of no tree slot (`Pool5Spend.pool5_dummy_nullifier_collision`);
 * three outputs in the inputs' asset: `cmOut0` (any `appTag`), `cmOut1` and `cmOut2` (standard
   notes). A relayer is paid with `cmOut2`, a shielded note it can open, so a private transfer
   (`pubOut = 0`) shows neither its asset (`pubAsset = 0`) nor any fee;
@@ -51,7 +52,7 @@ open PanZk.Pool.PoolSpend
   (QuadStep StepWF pathIdx poolDomain encodeSlabCircuitWprg wprgTotalTerms)
 open PanZk.Pool.Pool5Spend
   (pk5Tag own5Tag nf5Tag pkPrf5 ownerRoot5 note5Nullifier four_pow_eq_two_pow digit4_of_two_bits
-   mod_next_four_pow pathIdx_cons_zero)
+   mod_next_four_pow pathIdx_cons_zero assertLeafIdxW assertLeafIdxW_pubIoRev assertLeafIdxW_sound)
 open PanZk.Pool.CoReceiptFill (turboShake1Block32_eq_hash32Lo)
 open PanZk.Pool.Pool5Consolidate
   (assertZeroWhenMaskAllOnesVec assertZeroWhenMaskAllOnesVec_pubIoRev
@@ -275,7 +276,8 @@ structure ValidEvmJsInput (d : Nat) (poolRoot poolScope txAsset nf : List (BitVe
   happ          : appTag.length = 4
   hsalt         : salt.length = 3
   hinLt         : inVal < 2 ^ 128
-  hleafBnd      : leafIdx.toNat < 4 ^ d
+  hleafBnd      : isDummy = false → leafIdx.toNat < 4 ^ d
+  hdummyIdx     : isDummy = true → 2 ^ 63 ≤ leafIdx.toNat
   hdummyZero    : isDummy = true → inVal = 0
   hrealAsset    : isDummy = false → asset = txAsset
   hrealStandard : isDummy = false → appTag = List.replicate 4 0#64
@@ -395,7 +397,7 @@ def evmJsInputW (K : K256Hash) (T : JsHash) (k0 t0 d : Nat)
   let nfCalc    ← T.hash (t0 + 2) nf5Tag
     (skSpend ++w cmIn ++w WVec.ofSingle leafIdx ++w poolScope)
   assertEqVec pubNf nfCalc
-  assertShiftRightZeroW leafIdx (2 * d)
+  assertLeafIdxW isDummy leafIdx (2 * d)
   let calcRoot  ← foldRangeM d cmIn
     (fun t cur => quadMerkleStepWithW (fun m => K.hash (k0 + 2 + t) drgqn5kTag m) leafIdx t cur)
   assertGatedEqVec isReal calcRoot poolRoot
@@ -474,7 +476,8 @@ theorem evmJsInputW_soundAt (w : Nat → BitVec 64) (K : K256Hash) (T : JsHash)
   apply (hT (t0 + 2) (by omega) nf5Tag
     (skSpend ++w cmIn ++w WVec.ofSingle leafIdx ++w poolScope) (by decide)).step; intro nfCalc hNfCalc
   apply (assertEqVec_sound w pubNf nfCalc).step; intro _ hNfEq
-  apply (assertShiftRightZeroW_sound w leafIdx (2 * d) hd).step; intro _ hLeafLt2d
+  apply (assertLeafIdxW_sound w isDummy leafIdx (2 * d) (by omega)).step
+  intro _ ⟨hIdxReal, hIdxDummy⟩
   apply (quadMerkleClimbWithW_soundK w d hd (fun t m => K.hash (k0 + 2 + t) drgqn5kTag m)
     (fun t htd m => hK (k0 + 2 + t) drgqn5kTag m (by rw [node_blocks]; omega)) leafIdx cmIn).step
   intro calcRoot ⟨ps, hplen, hpwf, hpcur, hpmod⟩
@@ -497,10 +500,11 @@ theorem evmJsInputW_soundAt (w : Nat → BitVec 64) (K : K256Hash) (T : JsHash)
   have hRealEq : isReal.val w = ~~~ isDummy.val w := by
     rw [eqLin_sat_iff, eval_not, WWord.eval_lin, WWord.eval_lin] at hRealRow
     exact hRealRow
-  have hLeafLt4d : (leafIdx.val w).toNat < 4 ^ d := by
-    rw [four_pow_eq_two_pow]; exact hLeafLt2d
   rcases hBool with hNotDum | hIsDum
   · have hRealOn : isReal.val w = BitVec.allOnes 64 := by rw [hRealEq, hNotDum, BitVec.not_zero]
+    have hLeafLt2d := hIdxReal hNotDum
+    have hLeafLt4d : (leafIdx.val w).toNat < 4 ^ d := by
+      rw [four_pow_eq_two_pow]; exact hLeafLt2d
     have hMem : EvmQuadMemberAt d (poolRoot.vals w)
         (evmNoteCommit (asset.vals w) (amt.val w)
           (ownerRoot5 (pkPrf5 (skSpend.vals w)) (guardRoot.vals w)) (appTag.vals w) (salt.vals w))
@@ -511,8 +515,8 @@ theorem evmJsInputW_soundAt (w : Nat → BitVec 64) (K : K256Hash) (T : JsHash)
     refine ⟨⟨false, skSpend.vals w, guardRoot.vals w, asset.vals w, appTag.vals w, salt.vals w,
       leafIdx.val w, skSpend.vals_length w, guardRoot.vals_length w,
       asset.vals_length w, appTag.vals_length w, salt.vals_length w, amt.val_lt w,
-      hLeafLt4d, (fun h => nomatch h), (fun _ => hAssetEq hRealOn), (fun _ => hAppZero hRealOn),
-      hNfFinal, (fun _ => hMem)⟩, ?_⟩
+      (fun _ => hLeafLt4d), (fun h => nomatch h), (fun h => nomatch h),
+      (fun _ => hAssetEq hRealOn), (fun _ => hAppZero hRealOn), hNfFinal, (fun _ => hMem)⟩, ?_⟩
     exact ⟨fun _ => qD.symm.trans hNotDum, fun h => Bool.noConfusion h, qSk, qGuard, qAsset, qAmt,
       qApp, qSalt, qLeaf⟩
   · have hZero : amt.val w = 0 := by
@@ -522,8 +526,8 @@ theorem evmJsInputW_soundAt (w : Nat → BitVec 64) (K : K256Hash) (T : JsHash)
     refine ⟨⟨true, skSpend.vals w, guardRoot.vals w, asset.vals w, appTag.vals w, salt.vals w,
       leafIdx.val w, skSpend.vals_length w, guardRoot.vals_length w,
       asset.vals_length w, appTag.vals_length w, salt.vals_length w, amt.val_lt w,
-      hLeafLt4d, (fun _ => hZero), (fun h => nomatch h), (fun h => nomatch h),
-      hNfFinal, (fun h => nomatch h)⟩, ?_⟩
+      (fun h => nomatch h), (fun _ => hIdxDummy hIsDum), (fun _ => hZero), (fun h => nomatch h),
+      (fun h => nomatch h), hNfFinal, (fun h => nomatch h)⟩, ?_⟩
     exact ⟨fun h => Bool.noConfusion h, fun _ => qD.symm.trans hIsDum, qSk, qGuard, qAsset, qAmt,
       qApp, qSalt, qLeaf⟩
 

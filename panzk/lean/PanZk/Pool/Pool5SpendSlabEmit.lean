@@ -23,6 +23,10 @@ soundness proof (`0 sorry`) for `DRGPOOL5`:
    = out0.amt + out1.amt + out2.amt + pub_out` over `Nat` (zero 64-bit wraparound via
    `Dsig.Compiler.SlabGadgets.addNoOverflowRows`), asset uniformity across every real input, all
    three outputs, and `pub_asset` whenever `pub_out ≠ 0`, plus dummy-input gating.
+5. **Dummy Inputs Carry Nothing and Burn No Note:** a dummy input's amount is `0` and its leaf
+   index has bit `63` set (`leafIdxRow`), while a real input's index is below `4 ^ d`. A dummy's
+   nullifier is therefore `note5Nullifier` at an index no tree slot has, so it equals a live
+   note's nullifier only through a nullifier collision (`pool5_dummy_nullifier_collision`).
 
 ## Main Theorems
 
@@ -30,7 +34,8 @@ soundness proof (`0 sorry`) for `DRGPOOL5`:
 * `pool5Nullifier_msg_bytes`: a `DRGPOOL5` nullifier preimage is **exactly `111` bytes**.
 * `pool5SpendCircuit_sat_implies_valid`: every satisfying trace yields two input openings (real
   with verified `owner_root`, `note5Commit`, `note5Nullifier` at `leafIdx = pathIdx`, and depth-`d`
-  4-ary membership in `poolRoot`; or dummy contributing `0`), three output notes with verified
+  4-ary membership in `poolRoot`; or dummy with amount `0` and a leaf index at or above `2 ^ 63`),
+  three output notes with verified
   `note5Commit` over `txAsset`, exact natural-number conservation, and `pubOut ≠ 0 → pubAsset = txAsset`.
 * `pool5SpendCircuit_sound`: against any pool `leaves`, satisfaction yields a conserved spend
   whose inputs are the trace's own openings (commitment and leaf-index words of the trace) and
@@ -412,6 +417,71 @@ def idxBit5Rows (d i t : Nat) : List SlabAndRow :=
      (SlabLin.word leafIdx).xor ((SlabLin.word (eW5 d i t 2)).xor (SlabLin.word (eW5 d i t 3))),
      SlabLin.zero⟩ ]
 
+/-! ### The leaf index of a real or dummy input
+
+A real input's leaf index is a slot of the tree, below `2 ^ (2 * d)`. A dummy's leaf index has
+bit `63` set and no other bit from `2 * d` up, so the nullifier a dummy publishes,
+`note5Nullifier` at that index, has an index word no slot has: it equals a live note's nullifier
+only through two distinct nullifier messages with one digest. The dummy mask `m` is `0` (real) or
+all-ones (dummy), and one row `m &&& 2 ^ (63 - bits) = x >>> bits` states both cases. -/
+
+/-- The leaf-index row of an input with dummy mask word `m` and leaf-index word `x`. -/
+def leafIdxRow (m x bits : Nat) : SlabAndRow :=
+  ⟨SlabLin.word m, SlabLin.const (1#64 <<< (63 - bits)),
+   SlabLin.shift x (.srl (UInt8.ofNat bits))⟩
+
+/-- What the leaf-index row states about `x >>> bits` for a dummy mask `m`. -/
+theorem leafIdx_shift_cases {m x : BitVec 64} {bits : Nat} (hb : bits < 64)
+    (h : m &&& (1#64 <<< (63 - bits)) = x >>> bits) :
+    (m = 0#64 → x.toNat < 2 ^ bits) ∧ (m = BitVec.allOnes 64 → 2 ^ 63 ≤ x.toNat) := by
+  constructor
+  · intro hm
+    rw [hm, BitVec.zero_and] at h
+    have h0 := congrArg BitVec.toNat h.symm
+    simp only [BitVec.toNat_ushiftRight, BitVec.toNat_zero, Nat.shiftRight_eq_div_pow] at h0
+    exact (Nat.div_eq_zero_iff_lt (Nat.two_pow_pos bits)).1 h0
+  · intro hm
+    rw [hm, BitVec.allOnes_and] at h
+    have h0 := congrArg BitVec.toNat h.symm
+    simp only [BitVec.toNat_ushiftRight, BitVec.toNat_shiftLeft, BitVec.toNat_ofNat,
+      Nat.shiftRight_eq_div_pow, Nat.shiftLeft_eq] at h0
+    have hp : 2 ^ (63 - bits) < 2 ^ 64 := Nat.pow_lt_pow_right (by decide) (by omega)
+    rw [Nat.one_mod_two_pow (by decide), Nat.one_mul, Nat.mod_eq_of_lt hp] at h0
+    have hle := Nat.div_mul_le_self x.toNat (2 ^ bits)
+    rw [h0, ← Nat.pow_add, show 63 - bits + bits = 63 by omega] at hle
+    exact hle
+
+theorem leafIdxRow_sat {w : Nat → BitVec 64} {m x bits : Nat} (hb : bits < 64)
+    (h : (leafIdxRow m x bits).Sat w) :
+    (w m = 0#64 → (w x).toNat < 2 ^ bits) ∧
+      (w m = BitVec.allOnes 64 → 2 ^ 63 ≤ (w x).toNat) := by
+  unfold leafIdxRow SlabAndRow.Sat at h
+  rw [eval_word, eval_const, eval_shift, eval_srl _ _ (by rw [u8_toNat_ofNat bits (by omega)]; omega),
+    u8_toNat_ofNat bits (by omega), BitVec.xor_eq_zero_iff] at h
+  exact leafIdx_shift_cases hb h
+
+/-- The leaf-index row as a builder step over a dummy mask word and a leaf-index word. -/
+def assertLeafIdxW (isDummy leafIdx : Dsig.Compiler.SlabDsl.WWord) (bits : Nat) :
+    Dsig.Compiler.SlabDsl.SlabM Unit :=
+  Dsig.Compiler.SlabDsl.emitRow
+    ⟨isDummy.lin, SlabLin.const (1#64 <<< (63 - bits)), leafIdx.shift (.srl (UInt8.ofNat bits))⟩
+
+@[simp] theorem assertLeafIdxW_pubIoRev (isDummy leafIdx : Dsig.Compiler.SlabDsl.WWord)
+    (bits : Nat) (s : Dsig.Compiler.SlabDsl.SlabSt) :
+    ((assertLeafIdxW isDummy leafIdx bits).run s).2.pubIoRev = s.pubIoRev := rfl
+
+theorem assertLeafIdxW_sound (w : Nat → BitVec 64) (isDummy leafIdx : Dsig.Compiler.SlabDsl.WWord)
+    (bits : Nat) (hb : bits < 64) :
+    Dsig.Compiler.SlabDsl.SlabSound w (assertLeafIdxW isDummy leafIdx bits)
+      (fun _ => (isDummy.val w = 0#64 → (leafIdx.val w).toNat < 2 ^ bits) ∧
+        (isDummy.val w = BitVec.allOnes 64 → 2 ^ 63 ≤ (leafIdx.val w).toNat)) := by
+  refine (Dsig.Compiler.SlabDsl.emitRow_sound w _).weaken fun _ h => ?_
+  unfold SlabAndRow.Sat at h
+  rw [Dsig.Compiler.SlabDsl.WWord.eval_lin, eval_const, Dsig.Compiler.SlabDsl.WWord.eval_shift,
+    eval_srl _ _ (by rw [u8_toNat_ofNat bits (by omega)]; omega),
+    u8_toNat_ofNat bits (by omega), BitVec.xor_eq_zero_iff] at h
+  exact leafIdx_shift_cases hb h
+
 def sel5Row (d i t p k : Nat) : SlabAndRow :=
   ⟨SlabLin.word (eW5 d i t p),
    (SlabLin.word (cW5 d i t p k)).xor (SlabLin.word (curW5 d i t k)), SlabLin.zero⟩
@@ -450,12 +520,13 @@ def input5Rows (d i : Nat) : List SlabAndRow :=
   hashRows (b + 997) nf5Tag (skWs ++ cmOutWs ++ [leafIdxW] ++ range4 4) poolDomain ++
   (List.range 4).map (fun k => SlabAndRow.eqLin (SlabLin.word (b + 1297 + k)) (SlabLin.word (pubNfBase + k))) ++
   [⟨SlabLin.not (SlabLin.word dummyW), SlabLin.word amtW, SlabLin.word effW⟩] ++
+  [⟨SlabLin.word dummyW, SlabLin.word amtW, SlabLin.zero⟩] ++
   (List.range 4).map (fun k =>
     ⟨SlabLin.not (SlabLin.word dummyW),
      (SlabLin.word (b + 9 + k)).xor (SlabLin.word (37 + k)), SlabLin.zero⟩) ++
   (List.range 4).map (fun k =>
     ⟨SlabLin.not (SlabLin.word dummyW), SlabLin.word (b + 14 + k), SlabLin.zero⟩) ++
-  [SlabAndRow.eqLin (SlabLin.shift leafIdxW (.srl (UInt8.ofNat (2 * d)))) SlabLin.zero] ++
+  [leafIdxRow dummyW leafIdxW (2 * d)] ++
   (List.range d).flatMap (lvl5Rows d i) ++
   (List.range 4).map (fun k =>
     ⟨SlabLin.not (SlabLin.word dummyW),
@@ -803,7 +874,9 @@ structure ValidInput5 (d : Nat) (poolRoot poolScope nf txAsset : List (BitVec 64
   hasset : asset.length = 4
   happ : appTag.length = 4
   hsalt : salt.length = 3
-  hleafIdxBound : leafIdx.toNat < 4 ^ d
+  hleafIdxBound : isDummy = false → leafIdx.toNat < 4 ^ d
+  hdummyIdx : isDummy = true → 2 ^ 63 ≤ leafIdx.toNat
+  hdummyZero : isDummy = true → amt = 0#64
   hnf : nf = note5Nullifier skSpend
     (note5Commit asset amt (ownerRoot5 (pkPrf5 skSpend) guardRoot) appTag salt) leafIdx poolScope
   heff : effAmt = if isDummy then 0#64 else amt
@@ -839,7 +912,8 @@ theorem decode_input5 (w : Nat → BitVec 64) (d i : Nat) (hd : 2 * d < 64)
   let b := inB d i
   unfold input5Rows at h
   simp only [forall_mem_append', forall_mem_singleton', forall_mem_map_range] at h
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hdum, hpk⟩, hown⟩, hcm⟩, hnf⟩, hnfEq⟩, heffRow⟩, hassetRow⟩, happZeroRow⟩, htopZero⟩, hlvl⟩, hrootRow⟩ := h
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hdum, hpk⟩, hown⟩, hcm⟩, hnf⟩, hnfEq⟩, heffRow⟩, hdumAmt⟩, hassetRow⟩,
+    happZeroRow⟩, hleafRow⟩, hlvl⟩, hrootRow⟩ := h
   have hpkS := hashRows_sound _ _ _ _ w hpk
   have hpkEq : w4 w (b + 322) = pkPrf5 (w4 w (b + 1)) :=
     list4_congr (hpkS 0 (by decide)) (hpkS 1 (by decide)) (hpkS 2 (by decide)) (hpkS 3 (by decide))
@@ -874,33 +948,25 @@ theorem decode_input5 (w : Nat → BitVec 64) (d i : Nat) (hd : 2 * d < 64)
     rw [hnfMsg] at h1
     exact h1
   rw [hcmEq] at hnfEq'
-  -- Leaf index upper bound from `(w leafIdx) >>> (2 * d) = 0`.
-  rw [eqLin_sat_iff, eval_shift, eval_zero] at htopZero
-  have hu8 : (UInt8.ofNat (2 * d)).toNat = 2 * d :=
-    u8_toNat_ofNat (2 * d) (by omega)
-  rw [eval_srl _ _ (by omega), hu8] at htopZero
-  have hlt2d : (w (b + 21)).toNat < 2 ^ (2 * d) := by
-    have hdiv0 : (w (b + 21)).toNat / 2 ^ (2 * d) = 0 := by
-      have h0 := congrArg BitVec.toNat htopZero
-      simp only [BitVec.toNat_ushiftRight, BitVec.toNat_zero, Nat.shiftRight_eq_div_pow] at h0
-      exact h0
-    exact (Nat.div_eq_zero_iff.1 hdiv0).resolve_left (Nat.ne_of_gt (Nat.two_pow_pos _))
-  have hlt4d : (w (b + 21)).toNat < 4 ^ d := by
-    rw [four_pow_eq_two_pow]; exact hlt2d
-  -- Path extraction & exact `leafIdx = pathIdx ps 0`.
+  -- The leaf-index row: a real index is below `2 ^ (2 * d)`, a dummy's has bit 63 set.
+  obtain ⟨hidxReal, hidxDummy⟩ := leafIdxRow_sat (w := w) (m := b) (x := b + 21) (by omega) hleafRow
+  -- Path extraction & exact `leafIdx = pathIdx ps 0` for a real input.
   have hlv : ∀ t, t < d → ∀ r ∈ lvl5Rows d i t, r.Sat w := fun t ht r hr =>
     hlvl r (List.mem_flatMap.2 ⟨t, List.mem_range.2 ht, hr⟩)
   obtain ⟨ps, hplen, hpwf, hpcur, hpmod⟩ := cur_path5 w d i hd hlv d (Nat.le_refl _)
-  have hpidx : pathIdx ps 0 = (w (b + 21)).toNat := by
-    rw [← hpmod, Nat.mod_eq_of_lt hlt2d]
   -- Dummy flag cases (`0` = real, `allOnes` = dummy).
   have hdb := boolRow_sat hdum
   have hcur0 : curOf5 w d i 0 = w4 w (b + 972) := rfl
   rcases hdb with hreal | hdummy
   · -- Real input (`dummy = 0`, `~~~dummy = allOnes`).
+    have hlt2d := hidxReal hreal
+    have hlt4d : (w (b + 21)).toNat < 4 ^ d := by
+      rw [four_pow_eq_two_pow]; exact hlt2d
+    have hpidx : pathIdx ps 0 = (w (b + 21)).toNat := by
+      rw [← hpmod, Nat.mod_eq_of_lt hlt2d]
     refine ⟨⟨false, w4 w (b + 1), w4 w (b + 5), w4 w (b + 9), w (b + 13), w4 w (b + 14),
-      w3 w (b + 18), w (b + 21), rfl, rfl, rfl, rfl, rfl, hlt4d, hnfEq', ?_, ?_, ?_, ?_⟩,
-      hcmEq.symm, rfl⟩
+      w3 w (b + 18), w (b + 21), rfl, rfl, rfl, rfl, rfl, fun _ => hlt4d, (fun h => nomatch h),
+      (fun h => nomatch h), hnfEq', ?_, ?_, ?_, ?_⟩, hcmEq.symm, rfl⟩
     · unfold SlabAndRow.Sat at heffRow
       simp only [eval_not, eval_word, hreal, BitVec.not_zero, BitVec.allOnes_and,
         BitVec.xor_eq_zero_iff] at heffRow
@@ -931,9 +997,14 @@ theorem decode_input5 (w : Nat → BitVec 64) (d i : Nat) (hd : 2 * d < 64)
         list4_congr (fr 0 (by decide)) (fr 1 (by decide)) (fr 2 (by decide)) (fr 3 (by decide))
       refine ⟨ps, hplen, hpwf, ?_, hpidx⟩
       rw [← hcmEq, ← hcur0, ← hpcur, htop]
-  · -- Dummy input (`dummy = allOnes`, `~~~dummy = 0`, `effAmt = 0`).
+  · -- Dummy input (`dummy = allOnes`, `~~~dummy = 0`): zero amount, `effAmt = 0`, and a leaf
+    -- index with bit 63 set.
+    have hamt0 : w (b + 13) = 0#64 := by
+      rw [andZero_sat_iff, eval_word, eval_word, hdummy, BitVec.allOnes_and] at hdumAmt
+      exact hdumAmt
     refine ⟨⟨true, w4 w (b + 1), w4 w (b + 5), w4 w (b + 9), w (b + 13), w4 w (b + 14),
-      w3 w (b + 18), w (b + 21), rfl, rfl, rfl, rfl, rfl, hlt4d, hnfEq', ?_,
+      w3 w (b + 18), w (b + 21), rfl, rfl, rfl, rfl, rfl, (fun h => nomatch h),
+      (fun _ => hidxDummy hdummy), (fun _ => hamt0), hnfEq', ?_,
       (fun h => nomatch h), (fun h => nomatch h), (fun h => nomatch h)⟩, hcmEq.symm, rfl⟩
     unfold SlabAndRow.Sat at heffRow
     simp only [eval_not, eval_word, hdummy, BitVec.not_allOnes, BitVec.zero_and,
@@ -964,7 +1035,8 @@ def decode_output5 (w : Nat → BitVec 64) (d j : Nat) (h : ∀ r ∈ output5Row
 Every satisfying trace of `pool5SpendCircuit d` (`2 * d < 64`) proves:
 * two valid inputs (each real with verified `owner_root`, 135-byte `note5Commit`, 111-byte
   deployment-bound `note5Nullifier` at `leafIdx = pathIdx`, and depth-`d` 4-ary path to
-  `poolRoot`; or dummy contributing `0`), input `i` being the trace's own opening: its
+  `poolRoot`; or dummy with amount `0`, contributing `0`, whose leaf index is at or above
+  `2 ^ 63`), input `i` being the trace's own opening: its
   commitment is the trace's words `w4 w (inB d i + 972)` and its leaf index `w (inB d i + 21)`,
 * three valid 135-byte output notes over `txAsset`,
 * **exact natural-number conservation** `effIn0 + effIn1 = out0 + out1 + out2 + pubOut`
@@ -1059,8 +1131,10 @@ theorem validInput5_extract_slot (d : Nat) (leaves : Pool)
 
 /-- **Pool soundness (`DRGPOOL5`):** Against any pool `leaves` with root `pool5Root d leaves`,
 a satisfying trace yields a fully conserved `2-in / 3-out` multi-asset spend whose input `i` is
-the trace's own opening (commitment `w4 w (inB d i + 972)`, leaf index `w (inB d i + 21)`) and,
-when non-dummy, is `SlotResolved` at that `leafIdx < 4 ^ d`: the slot holds the commitment; or
+the trace's own opening (commitment `w4 w (inB d i + 972)`, leaf index `w (inB d i + 21)`).
+A dummy input has amount `0` and a leaf index at or above `2 ^ 63`, so its nullifier is no slot's
+(`pool5_dummy_nullifier_collision`). A non-dummy input is `SlotResolved` at its
+`leafIdx < 4 ^ d`: the slot holds the commitment; or
 the commitment is the empty leaf; or a depth-`d` path from it reaches the root at that index and
 every such path, the trace's own included, has two colliding node calls (`PathsCollide`). -/
 theorem pool5SpendCircuit_sound (d : Nat) (hd : 2 * d < 64) (leaves : Pool)
@@ -1146,6 +1220,29 @@ theorem pool5_scope_separation_collision
     exact hneq esc
   have b1 := pool5Nullifier_msg_bytes sk cm sc1 idx hsk hcm hs1
   have b2 := pool5Nullifier_msg_bytes sk cm sc2 idx hsk hcm hs2
+  exact TraceCollision.pair (by omega) (by omega) hmsg hnf
+
+/-- **A dummy's nullifier is no slot's.** A dummy input's leaf index has bit `63` set
+(`ValidInput5.hdummyIdx`); a note in a tree sits at an index below `2 ^ 63`. Their nullifiers
+are equal only as a one-block `TurboSHAKE256` collision between the two nullifier calls, whatever
+keys, commitments and scopes they hash. -/
+theorem pool5_dummy_nullifier_collision
+    (sk cm scope sk' cm' scope' : List (BitVec 64)) (idx idx' : BitVec 64)
+    (hsk : sk.length = 4) (hcm : cm.length = 4) (hsc : scope.length = 4)
+    (hsk' : sk'.length = 4) (hcm' : cm'.length = 4) (hsc' : scope'.length = 4)
+    (hdummy : 2 ^ 63 ≤ idx.toNat) (hslot : idx'.toNat < 2 ^ 63)
+    (hnf : note5Nullifier sk cm idx scope = note5Nullifier sk' cm' idx' scope') :
+    TraceCollision
+      [(nf5Tag, sk ++ cm ++ [idx] ++ scope), (nf5Tag, sk' ++ cm' ++ [idx'] ++ scope')] := by
+  have hmsg : sk ++ cm ++ [idx] ++ scope ≠ sk' ++ cm' ++ [idx'] ++ scope' := by
+    intro heq
+    obtain ⟨hpre, -⟩ := List.append_inj heq (by simp [hsk, hcm, hsk', hcm'])
+    obtain ⟨-, hi⟩ := List.append_inj hpre (by simp [hsk, hcm, hsk', hcm'])
+    have : idx = idx' := (List.cons.inj hi).1
+    rw [this] at hdummy
+    omega
+  have b1 := pool5Nullifier_msg_bytes sk cm scope idx hsk hcm hsc
+  have b2 := pool5Nullifier_msg_bytes sk' cm' scope' idx' hsk' hcm' hsc'
   exact TraceCollision.pair (by omega) (by omega) hmsg hnf
 
 /-! ## Negative Falsifiability Teeth (1-Note-1-Nullifier: Typed Notes Refused by Standard Spend) -/
@@ -1243,6 +1340,9 @@ end PanZk.Pool.Pool5Spend
   PanZk.Pool.Pool5Spend.pool5SpendCircuit_sound
   PanZk.Pool.Pool5Spend.pool5_distinct_note_openings_collision
   PanZk.Pool.Pool5Spend.pool5_scope_separation_collision
+  PanZk.Pool.Pool5Spend.pool5_dummy_nullifier_collision
+  PanZk.Pool.Pool5Spend.leafIdxRow_sat
+  PanZk.Pool.Pool5Spend.assertLeafIdxW_sound
   PanZk.Pool.Pool5Spend.tooth_spend_typed_note_unsat
   PanZk.Pool.Pool5Spend.tooth_spend_typed_note_pool_collision
   PanZk.Pool.Pool5Spend.tooth_spend_duplicate_nullifier_unsat

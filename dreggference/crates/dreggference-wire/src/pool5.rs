@@ -388,6 +388,28 @@ pub fn pool5_nullifier(
     tshake_one_block_32(POOL5_NULLIFIER_TAG, &body)
 }
 
+/// Bit `63` of an input's leaf-index word marks a dummy input.
+///
+/// Every `DRGPOOL5` spend circuit (`Pool5Spend`, `Pool5JoinSplit`, `Pool5JoinSplitEvm`) holds one
+/// leaf-index word per input and checks it with one row
+/// (`PanZk.Pool.Pool5Spend.leafIdxRow`): a real input's word is its tree position, below
+/// `4^depth`; a dummy's word has bit `63` set and no other bit from `2 * depth` up. The nullifier
+/// and the `DRGLINK/BUS/v1` link of an input hash that word, so a dummy's nullifier is that of an
+/// index no tree slot has and equals a live note's only through a nullifier collision
+/// (`pool5_dummy_nullifier_collision`). The low `2 * depth` bits are the input's path position.
+pub const POOL5_DUMMY_INDEX_BIT: u64 = 1 << 63;
+
+/// The leaf-index word an input carries: its tree position `leaf_idx`, with
+/// [`POOL5_DUMMY_INDEX_BIT`] set for a dummy.
+#[inline]
+pub const fn pool5_input_index(leaf_idx: u64, is_dummy: bool) -> u64 {
+    if is_dummy {
+        leaf_idx | POOL5_DUMMY_INDEX_BIT
+    } else {
+        leaf_idx
+    }
+}
+
 // -------------------------------------------------------------------------------------------------
 // `app_tag` Dispatch: Standard Notes, Shielded `PayWord` Channels, Stateful `ShieldedCoReceipt`s
 // -------------------------------------------------------------------------------------------------
@@ -1167,7 +1189,10 @@ impl SparsePool5Tree {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pool5InputWitness {
     pub note: DrgPool5Note,
+    /// A dummy input carries a zero-value note and no tree membership.
     pub is_dummy: bool,
+    /// Tree position (`< 4^depth`), whose base-4 digits are the path positions. The trace's
+    /// leaf-index word and the nullifier use [`pool5_input_index`] of it.
     pub leaf_idx: u64,
     pub sk_spend: [u8; 32],
     pub guardian_policy_root: [u8; 32],
@@ -1296,6 +1321,10 @@ impl Pool5SpendWitness {
             if !inp.is_dummy && !inp.note.is_standard() {
                 return Err(Pool5Error::NonStandardNoteInSpend);
             }
+            if inp.is_dummy && inp.note.amount != 0 {
+                return Err(Pool5Error::ConservationViolation);
+            }
+            let index_word = pool5_input_index(inp.leaf_idx, inp.is_dummy);
             let b = 47 + stride * i;
             w[b] = if inp.is_dummy { u64::MAX } else { 0 };
             put32(&mut w, b + 1, &inp.sk_spend);
@@ -1304,7 +1333,7 @@ impl Pool5SpendWitness {
             w[b + 13] = inp.note.amount;
             put32(&mut w, b + 14, &inp.note.app_tag);
             put24(&mut w, b + 18, &inp.note.salt);
-            w[b + 21] = inp.leaf_idx;
+            w[b + 21] = index_word;
 
             // 1. pk_prf = TurboSHAKE256("DRGPOOL5/PK/v1" || sk_spend)
             let st_pk = trace_hash(&mut w, b + 22, POOL5_PK_TAG, &inp.sk_spend);
@@ -1325,11 +1354,11 @@ impl Pool5SpendWitness {
             let st_cm = trace_hash(&mut w, b + 672, POOL5_NOTE_TAG, &note_body);
             let cm_in = limbs_to_32(&st_cm, 0);
 
-            // 4. nf = TurboSHAKE256("DRGNF5\x01" || sk_spend || cm_in || leaf_idx || pool_scope)
+            // 4. nf = TurboSHAKE256("DRGNF5\x01" || sk_spend || cm_in || index_word || pool_scope)
             let mut nf_body = [0u8; 104];
             nf_body[0..32].copy_from_slice(&inp.sk_spend);
             nf_body[32..64].copy_from_slice(&cm_in);
-            nf_body[64..72].copy_from_slice(&inp.leaf_idx.to_le_bytes());
+            nf_body[64..72].copy_from_slice(&index_word.to_le_bytes());
             nf_body[72..104].copy_from_slice(&self.pool_scope);
             let st_nf = trace_hash(&mut w, b + 997, POOL5_NULLIFIER_TAG, &nf_body);
             let nf = limbs_to_32(&st_nf, 0);
@@ -2493,6 +2522,87 @@ mod tests {
             std::panic::catch_unwind(|| check_wprg_v1_all_rows_sat(&spend_wprg, &forged_spend_trace)).is_err(),
             "Lean Pool5Spend WPRG must reject nf0 == nf1"
         );
+    }
+
+    /// A dummy input's leaf-index word has bit 63 set (`leafIdxRow`), so a dummy input never
+    /// publishes the nullifier of a live note. The d2 spend program accepts an honest trace
+    /// with a real zero-value input and an honest trace with a dummy; it refuses the first trace
+    /// with only that input's dummy flag raised, whose nullifier would be the live note's.
+    #[cfg(feature = "std")]
+    #[test]
+    fn pool5_spend_d2_dummy_publishes_no_live_nullifier() {
+        use std::io::Read;
+        let mut dec = flate2::read::GzDecoder::new(
+            include_bytes!("../artifacts/pool5_spend_d2.wprg.gz").as_slice(),
+        );
+        let mut wprg = Vec::new();
+        dec.read_to_end(&mut wprg).unwrap();
+
+        let sk = [0x5Au8; 32];
+        let guard = [0x6Bu8; 32];
+        let owner = pool5_owner_root(&pool5_pk_prf(&sk), &guard);
+        let asset = [0xA5u8; 32];
+        let scope = pool5_scope(&[0x17; 32], &[0x28; 32], &[0x39; 32]);
+        let funded = DrgPool5Note::standard(asset, 700, owner, [0x01; 24]);
+        let empty = DrgPool5Note::standard(asset, 0, owner, [0x02; 24]);
+        let mut tree = SparsePool5Tree::new(2).unwrap();
+        let (i0, _) = tree.insert(funded.commitment()).unwrap();
+        let (i1, root) = tree.insert(empty.commitment()).unwrap();
+        let (p0, _) = tree.opening(i0).unwrap();
+        let (p1, _) = tree.opening(i1).unwrap();
+        let input = |note: DrgPool5Note, is_dummy: bool, idx: u32, path: Vec<QuadStep>| {
+            Pool5InputWitness {
+                note,
+                is_dummy,
+                leaf_idx: u64::from(idx),
+                sk_spend: sk,
+                guardian_policy_root: guard,
+                path,
+            }
+        };
+        let wit = Pool5SpendWitness {
+            depth: 2,
+            pool_root: root,
+            pool_scope: scope,
+            tx_asset_id: asset,
+            in_notes: [input(funded, false, i0, p0.clone()), input(empty, false, i1, p1.clone())],
+            out_notes: [
+                DrgPool5Note::standard(asset, 700, owner, [0x03; 24]),
+                DrgPool5Note::standard(asset, 0, owner, [0x04; 24]),
+                DrgPool5Note::standard(asset, 0, owner, [0x05; 24]),
+            ],
+            pub_out: 0,
+            reveal_pub_asset_when_zero: false,
+            binding: [0x0B; 32],
+        };
+        let (stmt, trace) = wit.build_statement_and_trace().unwrap();
+        check_wprg_v1_all_rows_sat(&wprg, &trace);
+        let live_nf = pool5_nullifier(&sk, &empty.commitment(), u64::from(i1), &scope);
+        assert_eq!(stmt.nf1, live_nf);
+
+        // The live zero-value note presented as a dummy: same opening, same leaf index.
+        let b1 = 47 + pool5_in_stride(2);
+        assert_eq!(trace[b1], 0);
+        let mut as_dummy = trace.clone();
+        as_dummy[b1] = u64::MAX;
+        assert!(
+            std::panic::catch_unwind(|| check_wprg_v1_all_rows_sat(&wprg, &as_dummy)).is_err(),
+            "a dummy input at a tree index must violate the leaf-index row"
+        );
+
+        // An honest dummy with the same note: its index word carries bit 63, and its nullifier is
+        // not the live note's.
+        let mut dummy_wit = wit.clone();
+        dummy_wit.in_notes[1] = input(empty, true, i1, p1);
+        let (dummy_stmt, dummy_trace) = dummy_wit.build_statement_and_trace().unwrap();
+        check_wprg_v1_all_rows_sat(&wprg, &dummy_trace);
+        assert_eq!(dummy_trace[b1 + 21], u64::from(i1) | POOL5_DUMMY_INDEX_BIT);
+        assert_ne!(dummy_stmt.nf1, live_nf);
+
+        // A dummy carries no value.
+        let mut valued = dummy_wit.clone();
+        valued.in_notes[1].note.amount = 1;
+        assert_eq!(valued.build_statement_and_trace(), Err(Pool5Error::ConservationViolation));
     }
 
     #[test]

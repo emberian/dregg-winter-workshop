@@ -19,7 +19,8 @@ primitives:
    * Consumes **2** shielded `135 B` `DRGPOOL5` inputs (`in0`, `in1`). Either slot may be a
      zero-value dummy note (`isDummy = allOnes → amt = 0`) that STILL derives a fresh
      `111 B` `note5Nullifier` from a random salt while skipping Merkle-root membership, keeping
-     1-note and 2-note spends indistinguishable on the wire.
+     1-note and 2-note spends indistinguishable on the wire. A dummy's leaf index has bit `63`
+     set, so its nullifier is that of no tree slot (`pool5_dummy_nullifier_collision`).
    * Enforces the 1-Note-1-Nullifier Law (`appTag = [0, 0, 0, 0]` on every real input),
      strictly distinct input nullifiers (`nf0 ≠ nf1`), and overflow-free 64-bit natural-number
      conservation:
@@ -68,7 +69,8 @@ open PanZk.Pool.Pool5Spend
   (pk5Tag own5Tag note5Tag nf5Tag pool5Depth pkPrf5 ownerRoot5 note5Words note5Commit
    note5Nullifier QuadMemberAt pool5Root SlotResolved slotResolved_of_member four_pow_eq_two_pow
    pool5Note_msg_bytes pool5Nullifier_msg_bytes ownerRoot5_msg_bytes
-   pool5_distinct_note_openings_collision)
+   pool5_distinct_note_openings_collision assertLeafIdxW assertLeafIdxW_pubIoRev
+   assertLeafIdxW_sound)
 open PanZk.Pool.CoReceiptFill
   (busPortLinkTag turboShake1Block32_eq_hash32Lo StrictOneHot3 assertStrictOneHot3
    assertStrictOneHot3_pubIoRev assertStrictOneHot3_sound assertGatedEqConstW
@@ -382,7 +384,8 @@ structure ValidJoinSplitInput (d : Nat)
   happ          : appTag.length = 4
   hsalt         : salt.length = 3
   hbusSalt      : busSalt.length = 4
-  hleafBnd      : leafIdx.toNat < 4 ^ d
+  hleafBnd      : isDummy = false → leafIdx.toNat < 4 ^ d
+  hdummyIdx     : isDummy = true → 2 ^ 63 ≤ leafIdx.toNat
   hdummyZero    : isDummy = true → inVal = 0#64
   hrealAsset    : isDummy = false → asset = txAsset
   hrealStandard : isDummy = false → appTag = List.replicate 4 0#64
@@ -480,8 +483,10 @@ theorem allocPool5JoinSplitPub_pubSound (w : Nat → BitVec 64) :
   sound := ⟨fun _ _ => trivial⟩
 
 /-- One `DRGPOOL5` JoinSplit input slot in zero-offset `SlabM`. Dummy inputs (`isDummy = allOnes`)
-enforce `amt = 0`, still emit a pseudorandom `note5Nullifier` (indistinguishable from real spends),
-bind `dummyFlag = 1` in `poiLinkCommit`, and skip the pool Merkle root check. -/
+enforce `amt = 0`, take a leaf index with bit `63` set (`assertLeafIdxW`; a real index is below
+`4 ^ d`), still emit a pseudorandom `note5Nullifier` (indistinguishable from real spends, and no
+tree slot's: `pool5_dummy_nullifier_collision`), bind `dummyFlag = 1` in `poiLinkCommit`, and
+skip the pool Merkle root check. -/
 def joinSplitInputW (H : JsHash) (s0 d : Nat)
     (poolRoot poolScope txAsset : WVec 4) (poiSchemaW : WWord)
     (pubNf pubPoiLink : WVec 4) : SlabM WWord := do
@@ -513,7 +518,7 @@ def joinSplitInputW (H : JsHash) (s0 d : Nat)
     (WVec.ofSingle poiSchemaW ++w cmIn ++w WVec.ofSingle leafIdx ++w poolScope ++w
       WVec.ofSingle dummyFlag ++w busSalt)
   assertEqVec pubPoiLink poiCalc
-  assertShiftRightZeroW leafIdx (2 * d)
+  assertLeafIdxW isDummy leafIdx (2 * d)
   let calcRoot  ← foldRangeM d cmIn
     (fun t cur => quadMerkleStepWithW (fun m => H.hash (s0 + 5 + t) nodeTag m) leafIdx t cur)
   assertGatedEqVec isReal calcRoot poolRoot
@@ -599,7 +604,8 @@ theorem joinSplitInputW_soundAt (w : Nat → BitVec 64) (H : JsHash) (s0 slots d
     (WVec.ofSingle poiSchemaW ++w cmIn ++w WVec.ofSingle leafIdx ++w poolScope ++w
       WVec.ofSingle dummyFlag ++w busSalt) (by decide)).step; intro poiCalc hPoiCalc
   apply (assertEqVec_sound w pubPoiLink poiCalc).step; intro _ hPoiEq
-  apply (assertShiftRightZeroW_sound w leafIdx (2 * d) hd).step; intro _ hLeafLt2d
+  apply (assertLeafIdxW_sound w isDummy leafIdx (2 * d) (by omega)).step
+  intro _ ⟨hIdxReal, hIdxDummy⟩
   apply (quadMerkleClimbWithW_sound w d hd (fun t m => H.hash (s0 + 5 + t) nodeTag m)
     (fun t ht m => hH (s0 + 5 + t) (by omega) nodeTag m (by decide)) leafIdx cmIn).step
   intro calcRoot ⟨ps, hplen, hpwf, hpcur, hpmod⟩
@@ -624,10 +630,11 @@ theorem joinSplitInputW_soundAt (w : Nat → BitVec 64) (H : JsHash) (s0 slots d
   have hRealEq : isReal.val w = ~~~ isDummy.val w := by
     rw [eqLin_sat_iff, eval_not, WWord.eval_lin, WWord.eval_lin] at hRealRow
     exact hRealRow
-  have hLeafLt4d : (leafIdx.val w).toNat < 4 ^ d := by
-    rw [four_pow_eq_two_pow]; exact hLeafLt2d
   rcases hBool with hNotDum | hIsDum
   · have hRealOn : isReal.val w = BitVec.allOnes 64 := by rw [hRealEq, hNotDum, BitVec.not_zero]
+    have hLeafLt2d := hIdxReal hNotDum
+    have hLeafLt4d : (leafIdx.val w).toNat < 4 ^ d := by
+      rw [four_pow_eq_two_pow]; exact hLeafLt2d
     have hFlag0 : dummyFlag.val w = 0#64 := by rw [← hFlagEq, hNotDum, BitVec.zero_and]
     have hPoiFinal : pubPoiLink.vals w = poiBusCommit poiBusSchemaV1
         (note5Commit (asset.vals w) (amt.val w)
@@ -645,7 +652,8 @@ theorem joinSplitInputW_soundAt (w : Nat → BitVec 64) (H : JsHash) (s0 slots d
     refine ⟨⟨false, skSpend.vals w, guardRoot.vals w, asset.vals w, appTag.vals w, salt.vals w,
       leafIdx.val w, busSalt.vals w, skSpend.vals_length w, guardRoot.vals_length w,
       asset.vals_length w, appTag.vals_length w, salt.vals_length w, busSalt.vals_length w,
-      hLeafLt4d, (fun h => nomatch h), (fun _ => hAssetEq hRealOn), (fun _ => hAppZero hRealOn),
+      (fun _ => hLeafLt4d), (fun h => nomatch h), (fun h => nomatch h),
+      (fun _ => hAssetEq hRealOn), (fun _ => hAppZero hRealOn),
       hNfFinal, by simpa using hPoiFinal, (fun _ => hMem)⟩, ?_⟩
     exact ⟨fun _ => qD.symm.trans hNotDum, fun h => Bool.noConfusion h, qSk, qGuard, qAsset, qAmt,
       qApp, qSalt, qLeaf, qBus⟩
@@ -659,7 +667,8 @@ theorem joinSplitInputW_soundAt (w : Nat → BitVec 64) (H : JsHash) (s0 slots d
     refine ⟨⟨true, skSpend.vals w, guardRoot.vals w, asset.vals w, appTag.vals w, salt.vals w,
       leafIdx.val w, busSalt.vals w, skSpend.vals_length w, guardRoot.vals_length w,
       asset.vals_length w, appTag.vals_length w, salt.vals_length w, busSalt.vals_length w,
-      hLeafLt4d, (fun _ => hDumZero hIsDum), (fun h => nomatch h), (fun h => nomatch h),
+      (fun h => nomatch h), (fun _ => hIdxDummy hIsDum), (fun _ => hDumZero hIsDum),
+      (fun h => nomatch h), (fun h => nomatch h),
       hNfFinal, by simpa using hPoiFinal, (fun h => nomatch h)⟩, ?_⟩
     exact ⟨fun h => Bool.noConfusion h, fun _ => qD.symm.trans hIsDum, qSk, qGuard, qAsset, qAmt,
       qApp, qSalt, qLeaf, qBus⟩

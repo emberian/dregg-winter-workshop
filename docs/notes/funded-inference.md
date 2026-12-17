@@ -148,7 +148,7 @@ Both PayWord verification keys changed. Only new pools pinned to these keys have
 
 ```sh
 out=$(mktemp -d)   # both shipped PayWord programs against the Lean emitter
-(cd panzk/lean && lake exe pool5-payword-emit "$out")
+(cd panzk/lean && lake exe pool5-emit "$out")
 for d in 2 12; do
   gzip -dc dreggference/crates/dreggference-wire/artifacts/pool5_payword_d${d}_s16.wprg.gz | cmp - "$out/pool5_payword_d${d}_s16.wprg"
 done
