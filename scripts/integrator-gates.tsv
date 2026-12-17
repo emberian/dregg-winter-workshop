@@ -203,7 +203,7 @@ sidecar	dsig-sidecar	test:measure	-	measure_circle_p256	heavy	-	--ignored --noca
 sidecar	dsig-sidecar	test:measure	op-count	measure_ed25519_batch	heavy	ED25519_N=1,64,1024 SIDECAR_TRACE=1	--ignored --nocapture --test-threads=1
 sidecar	dsig-sidecar	test:measure	op-count	measure_secp256k1_batch	heavy	SECP256K1_N=1,64,256 SIDECAR_TRACE=1	--ignored --nocapture --test-threads=1
 sidecar	dsig-sidecar	test:measure	-	measure_bls12381_aggregate	heavy	BLS_N=512,1000 SIDECAR_TRACE=1	--ignored --nocapture --test-threads=1
-sidecar	dsig-sidecar	test:measure	-	measure_alpenglow_certificate	heavy	ALPENGLOW_N=680 SIDECAR_TRACE=1	--ignored --nocapture --test-threads=1
+sidecar	dsig-sidecar	test:measure	-	measure_alpenglow_certificate	heavy	ALPENGLOW_N=644 SIDECAR_TRACE=1	--ignored --nocapture --test-threads=1
 sidecar	panzk-passkey	test:proof_budget	-	-	heavy	-	--nocapture
 sidecar	panzk-passkey	test:hiding	-	-	heavy	-	-
 hashco	dsig-slab	lib	-	arx::	light	-	--nocapture

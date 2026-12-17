@@ -456,8 +456,9 @@ fn measure_bls_rate() {
 /// voter, its inclusion bit the certificate's bitmap bit) and one pairing proof of the vote's wire
 /// payload (a notarize vote is 43 bytes, a finalize vote 11; `H` is computed by the receiver). A
 /// fast certificate carries one aggregate (notarize, 80% of stake), a slow one two (notarize and
-/// finalize, 60% each). `ALPENGLOW_N` voters (default 680, the mainnet table of epoch 1117 in
-/// `consensus/helius/mainnet/voters-epoch1117.json`), read from the first copies of
+/// finalize, 60% each). `ALPENGLOW_N` voters (default 644, epoch 1117's rank map: the snapshot's
+/// epoch stakes in `consensus/helius/mainnet/block-482658310.footer.solcap`; the real certificate is
+/// `bls12381::tests::bls_receivers_check_a_mainnet_alpenglow_certificate`), read from the first copies of
 /// `circuits/bls_keys_1000.wit` and `bls_cert_1000.wit` (the cost does not depend on which keys or
 /// bits); each proof is proved twice, the first time with the domains still to build.
 #[test]
@@ -503,7 +504,7 @@ fn measure_alpenglow_certificate() {
         );
     }
 
-    let n: usize = std::env::var("ALPENGLOW_N").ok().and_then(|s| s.parse().ok()).unwrap_or(680);
+    let n: usize = std::env::var("ALPENGLOW_N").ok().and_then(|s| s.parse().ok()).unwrap_or(644);
     run::<FpBls381>(CircleP256Profile::Everyday80, n);
     run::<FpBls381Ext2>(CircleP256Profile::Standard128, n);
 }
