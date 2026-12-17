@@ -65,7 +65,9 @@ fn solve(circuit: &LoadedSlabCircuit, index: &[usize], values: &[u64]) -> Vec<u6
     all.extend(&arx);
     let mut vals = values.to_vec();
     vals.resize(all.len(), 0);
-    let solver = CompiledWordWitness::compile(circuit.word_system(), &all).unwrap();
+    // The schedule is over flat rows; the circuits carry uniform row blocks (the term's
+    // coordinate updates, the bank's vector links), expanded here.
+    let solver = CompiledWordWitness::compile(&circuit.word_system().unrolled(), &all).unwrap();
     let mut witness = solver.eval_1_vec(&vals);
     witness.truncate(circuit.num_words());
     circuit.fill_arx(&mut witness);
