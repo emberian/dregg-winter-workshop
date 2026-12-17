@@ -14,22 +14,22 @@ const compact = (v: string) => v.slice(0,8) + "…" + v.slice(-7);
 type RecordRow = { sig: string; label: string; slot?: number; stamp?: number; failed?: boolean };
 type ChainRecord = { signature:string; slot:number; blockTime:number; err:unknown };
 const names:Record<string,string> = {
-  faucet_usdc:"Deposit · USDC", faucet_wsol:"Deposit · wSOL", faucet_dregg:"Deposit · DREGG",
+  faucet_usdc:"Deposit, USDC", faucet_wsol:"Deposit, wSOL", faucet_dregg:"Deposit, DREGG",
   joinsplit_direct_l1:"Private transfer", withdraw_direct_l1:"Withdrawal",
   flash_swap:"Atomic swap", coreceipt_flash_swap:"Atomic swap",
-  flash_swap_usdc_to_wsol:"Swap · USDC → wSOL", flash_swap_wsol_to_usdc:"Swap · wSOL → USDC",
+  flash_swap_usdc_to_wsol:"Swap, USDC to wSOL", flash_swap_wsol_to_usdc:"Swap, wSOL to USDC",
 };
 const operations = new Map<number,string>([[96,"Pool registration"],[97,"Deposit"],[98,"Private spend"],[99,"Swap funding"],[100,"Atomic swap"],[102,"PayWord settlement"],[103,"Private transfer"],[115,"RFQ settlement"],[116,"Service close"]]);
 // Public references for the installation's first commissioned decode.
 // The relationship comes from our release record. Never infer a link simply
 // because the amounts or ordering of other private transfers happen to fit.
 const installation = new Map([
-  ["4PK9JrLAxj9GZBsH2QPDgG7Wh6AFLyEnhEKXfsT9vQ67zNDk4DXq24wCbT2btJqj3i8u81npBJPvSmUtaG4pFgdj","Browser · reservation"],
-  ["6pWotjc1so3jzLtd5b7G9TM7s2eMr5Mz2btEBPCVGG8mPcJWLJYbN5wmEe9j5oicmPXga14mp7rgsbmkN3Lq63h","Browser · collection"],
-  ["9c1hb5P2CB4Z9dKBJoVcFjeWsrQKVWThVLVuPrwYNbcZJC2vaBhseBy92yE63E1XHj9Wju66JQ4XhSarCDJECCY","Bonsai · reservation"],
-  ["3YAK5GhTe5g5rn1T6JqrvUT5ZewM22u7BvyvNKZJ51YZovxorTvsyikt3brj4ymMJ8eC3w7QLzee9bZcx33GvjtK","Bonsai · collection"],
-  ["3eDr2QTif2qmMzXAxeQ9kcmjp7sVosvUvginvxJnMNXgbYKL3Hihcyg7t2SZLtkKGq8xTfgrZaJKRaZhQiPCoUNU","Bonsai · reservation"],
-  ["3yYZwUmLtzaBH766v7CWXPr2P9tVtyL1pfC3W8ekdThrBoSrqoU8pCDnEWJFwHNU4LhH1jJDNSUWATeM3BFuY5qy","Bonsai · collection"],
+  ["4PK9JrLAxj9GZBsH2QPDgG7Wh6AFLyEnhEKXfsT9vQ67zNDk4DXq24wCbT2btJqj3i8u81npBJPvSmUtaG4pFgdj","Browser reservation"],
+  ["6pWotjc1so3jzLtd5b7G9TM7s2eMr5Mz2btEBPCVGG8mPcJWLJYbN5wmEe9j5oicmPXga14mp7rgsbmkN3Lq63h","Browser collection"],
+  ["9c1hb5P2CB4Z9dKBJoVcFjeWsrQKVWThVLVuPrwYNbcZJC2vaBhseBy92yE63E1XHj9Wju66JQ4XhSarCDJECCY","Bonsai reservation"],
+  ["3YAK5GhTe5g5rn1T6JqrvUT5ZewM22u7BvyvNKZJ51YZovxorTvsyikt3brj4ymMJ8eC3w7QLzee9bZcx33GvjtK","Bonsai collection"],
+  ["3eDr2QTif2qmMzXAxeQ9kcmjp7sVosvUvginvxJnMNXgbYKL3Hihcyg7t2SZLtkKGq8xTfgrZaJKRaZhQiPCoUNU","Bonsai reservation"],
+  ["3yYZwUmLtzaBH766v7CWXPr2P9tVtyL1pfC3W8ekdThrBoSrqoU8pCDnEWJFwHNU4LhH1jJDNSUWATeM3BFuY5qy","Bonsai collection"],
   ["4zfkiEtiTcaCkqPrKTavrUrUyFWynpYcv3qv7rW3XMoPYR9tmQJYDycjNjK93PKp241NbmKuduqKwQdGWG25G3dZ","Pool registration"],
 ]);
 function element<K extends keyof HTMLElementTagNameMap>(tag:K, text="", cls="") {
@@ -83,13 +83,13 @@ function usage(tx:Tx) {
     i.data.length>0 && i.data.length<=7).map(i=>base58ToBytes(i.data)).filter(d=>d.length===5 && d[0]===2);
   const [instruction]=limits;
   const limit=instruction && limits.length===1 ? new DataView(instruction.buffer,instruction.byteOffset).getUint32(1,true) : 0;
-  gauge.append(element("div","Compute · "+amount(used)+" CU"));
+  gauge.append(element("div","Compute: "+amount(used)+" CU"));
   if(limit>0 && limit>=used) {
     const meter=element("progress");
     meter.setAttribute("aria-label","Compute units used");
     meter.max=limit;
     meter.value=used;
-    gauge.append(meter,element("div",amount(limit)+" CU requested · "+(used*100/limit).toFixed(1)+"% used"));
+    gauge.append(meter,element("div",amount(limit)+" CU requested, "+(used*100/limit).toFixed(1)+"% used"));
   }
   return gauge;
 }
@@ -118,20 +118,14 @@ export function mountActivity(root:HTMLElement, network:boolean, target?:string)
   root.innerHTML=`
     <div class="ac-title"><div><h1>${network?"Deployment":"Solana pool activity"}</h1>
     <p>${network
-      ? "The networks, programs and contracts this page talks to. The relay reports the Solana accounts below; the wallet checks them against the deployment this page was built for."
-      : solanaName()+" · Pool5. Rows are read from the public RPC at its finalized commitment: this page trusts that RPC and does not check consensus itself."}</p></div>
+      ? "The wallet checks what the relay reports against the deployment this page was built for."
+      : "Pool5 on "+solanaName()+". Rows come from the public RPC at its finalized commitment, which this page trusts."}</p></div>
     <div>${network?"":'<a href="#verify/finality">Check finality yourself</a>'}<button data-refresh>Refresh</button></div></div>
-    <div class="ac-metrics"></div>
     <div class="ac-data"></div>
     <p class="ac-foot" role="status">Reading the relay…</p>`;
   function area(name:string){return root.querySelector<HTMLElement>(".ac-"+name)!;}
   const refresh=root.querySelector<HTMLButtonElement>("[data-refresh]")!;
   const status=area("foot"), details=area("data");
-  const metric=(label:string,value:string)=>{
-    const box=element("div");
-    box.append(element("span",label),element("strong",value));
-    return box;
-  };
   // The deployment fixed at build time, shown even when the relay is unreachable.
   const built=element("section","","ac-sheet");
   built.append(element("h2","Built for "+(SITE.deployment?.id ? "deployment "+SITE.deployment.id : "network "+SITE.network)));
@@ -166,8 +160,8 @@ export function mountActivity(root:HTMLElement, network:boolean, target?:string)
     service.append(offer,link("Bonsai 2B on Devnet","#buy"));
     workerWatch=watchWorker(api,root,reading=>{
       offer.textContent=reading.offer
-        ? reading.title+" · "+tokenPrice+" lamports per token · 1–"+orderLimit+" tokens · "+leaseTokens+" per lease"
-        : reading.title+" · "+reading.detail;
+        ? reading.title+": "+tokenPrice+" lamports per token, 1 to "+orderLimit+" tokens, "+leaseTokens+" per lease"
+        : reading.title+". "+reading.detail;
     });
     details.className="ac-data ac-network";
     details.replaceChildren(built,addresses,service);
@@ -226,7 +220,7 @@ export function mountActivity(root:HTMLElement, network:boolean, target?:string)
       foot.append(link("Solana Explorer ↗",explorerTransactionUrl(row.sig)));
       function receipt(slot?:number,stamp?:number,failed?:boolean) {
         summary.replaceChildren();
-        values(summary,[["Status",slot?(failed?"Finalized per RPC · failed":"Finalized per RPC · success"):"Reported by relay"],
+        values(summary,[["Status",slot?(failed?"Finalized per RPC, failed":"Finalized per RPC, success"):"Reported by relay"],
           ["Slot",slot?amount(slot):"—"],["Time",stamp?new Date(stamp*1000).toISOString().replace("T"," ").slice(0,19)+" UTC":"—"]]);
       }
       receipt(row.slot,row.stamp,row.failed);
@@ -255,7 +249,7 @@ export function mountActivity(root:HTMLElement, network:boolean, target?:string)
         if(tx.meta.err)summary.append(element("p",JSON.stringify(tx.meta.err),"ac-red"));
         summary.append(budget);
         values(summary,[["Signatures",String(tx.transaction.signatures.length)],
-          ["Instructions",String(msg.instructions.length)],["Pool opcodes",codes.join(" · ")||"—"]]);
+          ["Instructions",String(msg.instructions.length)],["Pool opcodes",codes.join(", ")||"none"]]);
         summary.append(element("p","This fee covers one transaction. Proof staging is charged separately."));
         if(!tx.meta.err && (codes.includes(103)||codes.includes(100)||codes.includes(102))){
           const proof=link("Inspect proof","#explorer/"+row.sig);proof.className="ac-primary";foot.prepend(proof);
@@ -285,7 +279,7 @@ export function mountActivity(root:HTMLElement, network:boolean, target?:string)
         requested=undefined;
         history.replaceState(null,"","#activity");
       }
-      total.textContent=rows.length+" of "+records.size;
+      total.textContent=rows.length===records.size?"":rows.length+" of "+records.size;
       list.replaceChildren();
       for(const row of rows){
         const b=element("button","","ac-row");
@@ -337,8 +331,8 @@ export function mountActivity(root:HTMLElement, network:boolean, target?:string)
           slot:row.slot, stamp:Number.isSafeInteger(row.blockTime) && row.blockTime>0 && row.blockTime<253402300800 ? row.blockTime : 0,failed:!!row.err});
       }
       source="Latest Devnet signatures and recent relay records. Open a pool instruction to identify its operation";
-    } catch{source="Devnet history unavailable · Showing recent relay records";}
-    if(current()){render(true);status.textContent=source+" · "+new Date().toLocaleTimeString();}
+    } catch{source="Devnet history unavailable. Showing recent relay records";}
+    if(current()){render(true);status.textContent=source+", "+new Date().toLocaleTimeString();}
   }
   async function read(){
     workerWatch?.dispose();
@@ -347,14 +341,11 @@ export function mountActivity(root:HTMLElement, network:boolean, target?:string)
       const d=await api.status();
       if(!current())return;
       if(deployment(d).address!==pins.pool || d.dsig_verifier_program_id!==VERIFIER)throw Error("Unknown pool");
-      area("metrics").replaceChildren(metric("Pool",compact(pins.pool)),metric("Leaves",amount(Number(d.leaf_count))),
-        metric("Relay slot",d.slot_error?"Unavailable":amount(Number(d.current_slot))));
       if(network){networkDetails(d);status.textContent="Reported by the relay at "+new Date().toLocaleTimeString();}
       else await showHistory(d);
     }catch{
       if(current()){
         ++seq;
-        area("metrics").replaceChildren();
         if(network){details.className="ac-data ac-network";details.replaceChildren(built);}
         else details.replaceChildren();
         status.textContent="The relay did not confirm this deployment. Check the configured relay and refresh.";

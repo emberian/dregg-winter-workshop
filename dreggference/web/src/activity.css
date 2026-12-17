@@ -12,6 +12,7 @@
   button:not(.ac-row):active {box-shadow:var(--ac-well)}
   .ac-title,.ac-title>div+div,.ac-tools,.ac-actions,.ac-filters,.ac-totals {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px}
   .ac-title p {margin-top:5px}
+  .ac-title:not(.ea *) {margin-bottom:17px}
   .ac-title a {font-size:13px}
   .ac-title button {font-weight:570}
   .ac-title button:disabled {color:var(--muted)}

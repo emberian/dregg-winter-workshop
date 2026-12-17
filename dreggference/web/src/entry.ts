@@ -209,13 +209,13 @@ function setup(view: string, fn: () => Promise<unknown>) {
 const chip = el("deployment-chip") as HTMLAnchorElement;
 {
   const chains = [SITE.solana && solanaName().replace(/^Solana /, ""), SITE.ethereum && ethereumName().replace(/^Ethereum /, "")]
-    .filter(Boolean).join(" · ");
+    .filter(Boolean).join(" and ");
   const id = SITE.deployment?.id;
   chip.innerHTML = "<span></span>";
   chip.querySelector("span")!.textContent = LOCAL ? "Local build" : chains || SITE.network;
-  chip.title = (LOCAL ? "Services on this machine" : "Talking to " + (chains || SITE.network)) + (id ? " · deployment " + id : "");
+  chip.title = (LOCAL ? "Services on this machine" : "Talking to " + (chains || SITE.network)) + (id ? ", deployment " + id : "");
   chip.toggleAttribute("data-local", LOCAL);
-  el("df-deployment").textContent = "DreggFi · Test assets only" + (id ? " · Deployment " + id : "");
+  el("df-deployment").textContent = "Test networks, test assets only" + (id ? ". Deployment " + id : "");
 }
 
 async function custody() {
