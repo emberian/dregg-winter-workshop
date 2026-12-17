@@ -2,8 +2,7 @@
 import Dreggference.Evm.BlockAccess
 import Dreggference.Evm.BlockState
 import Dreggference.Evm.Weth9Trie
-import Dreggference.Evm.TrieCall
-import Dreggference.Evm.SlabSolve
+import Dsig.Cost.Circuit
 
 /-!
 # `emit-evm-block-state`: a recorded block's state circuit
@@ -28,13 +27,11 @@ It evaluates `BlockS.ok` (the hypothesis of `BlockState.state_proved` and `block
 the trie after the block is header `N`'s, and prints the shape's census (what the block needs:
 leaves, extra leaves, inserts, removals, extensions) and its Keccak-f[1600] permutations.
 
-With an output directory it builds the circuit (`BlockState.stateCircuit`), computes its witness
-from the input words (`SlabSolve.solve`, checked by `SlabSolve.checkB`) and writes it with its
-Keccak permutations as coprocessor calls (`TrieCall.emitCalls`): `<outDir>/block_state_<n>.slcl`,
-`.run`, `.pub` (the 8 public words: the roots before and after), `.sec` (its inputs). With a count
-`n` it does so for the first `n` touched accounts alone (their writes only, so the root after is
-not header `N`'s): the whole block's circuit is about 63,000 permutations, some 40 million words
-before the Keccak lift, more than one build holds on this machine.
+It assigns every node its template lane (`assignLanes`) and prints the block's node-template
+library: the distinct templates of each kind, their instances and Keccak-f permutations, the rows
+of all instances and the terms of each template once, and the circuit's own rows (`BlockState.
+stateCircuit`). With an output directory it writes the library as
+`<outDir>/block_state_templates.tsv` (template, instances, words, rows, Keccak-f).
 -/
 
 namespace Dreggference.Evm.BlockStateEmit
@@ -43,7 +40,7 @@ open Dreggference.Finality.History (Raw)
 open Dreggference.Evm.StateTrie Dreggference.Evm.TrieOpen Dreggference.Evm.BlockLeaf
 open Dreggference.Evm.BlockStor Dreggference.Evm.BlockState Dreggference.Evm.TrieAcct
 open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabDsl
-open Dreggference.Finality Dreggference.Evm.TrieKey Dreggference.Evm.BlockTrie
+open Dreggference.Finality Dreggference.Evm.TrieKey Dreggference.Evm.BlockTrie Dreggference.Evm.NodeTmpl
 
 /-! ## Opening a trie at keys -/
 
@@ -92,8 +89,8 @@ partial def openAt (forced : List (List Nat)) (base : Nat) (t : Node) (pre : Lis
       pure (.leaf (base + s.extras.size))
   | .ext p c =>
     let inside := keys.filterMap fun (k, i) => if p.isPrefixOf k then some (k.drop p.length, i) else none
-    if inside.isEmpty && !forced.contains (pre ++ p) then return .ext p (← newHole c (pre ++ p))
-    else return .ext p (← openAt forced base c (pre ++ p) inside)
+    if inside.isEmpty && !forced.contains (pre ++ p) then return .ext 0 p (← newHole c (pre ++ p))
+    else return .ext 0 p (← openAt forced base c (pre ++ p) inside)
   | .branch cs =>
     let mut kids : Array (Nat × OT) := #[]
     for j in [0:16] do
@@ -104,7 +101,7 @@ partial def openAt (forced : List (List Nat)) (base : Nat) (t : Node) (pre : Lis
         | [] => none
       if sub.isEmpty && !forced.contains (pre ++ [j]) then kids := kids.push (j, ← newHole c (pre ++ [j]))
       else kids := kids.push (j, ← openAt forced base c (pre ++ [j]) sub)
-    return .br (kidsOf kids.toList)
+    return .br 0 (kidsOf kids.toList)
   | .empty => throw "an empty node inside a trie"
   | .stub _ => throw s!"the path {pre} (a touched key's, or a sibling a removal folds) meets a node the recording does not hold; forced {forced}"
 
@@ -137,11 +134,11 @@ def firstFail (t : Node) : List (List Nat × Option Raw) → Option (Node × Lis
 partial def toOT : Node → Except String OT
   | .stub r => pure (.hole (Osaka.big r))
   | .leaf _ v => pure (.leaf (Osaka.big v / 2))
-  | .ext p c => return .ext p (← toOT c)
+  | .ext p c => return .ext 0 p (← toOT c)
   | .branch cs => do
     let js := (List.range 16).filter fun j => !(cs.getD j .empty).isEmpty
     let kids ← js.mapM fun j => return (j, ← toOT (cs.getD j .empty))
-    pure (.br (kidsOf kids))
+    pure (.br 0 (kidsOf kids))
   | .empty => throw "an empty node inside the trie after"
 
 /-- Open `T` at the keys (`keys`: each key's nibbles and leaf number, numbered below `base`) so
@@ -180,12 +177,140 @@ mutual
 partial def censusOT : OT → Census
   | .leaf _ => { leaves := 1 }
   | .hole _ => { holes := 1 }
-  | .ext p c => censusOT c + { exts := 1, perms := perms (TrieCircuit.segsLen (extSegsO p z4)) }
-  | .br kids => censusKids kids + { branches := 1, perms := perms (TrieCircuit.segsLen (brSegsO (kids.idxs.map (·, z4)))) }
+  | .ext _ p c => censusOT c + { exts := 1, perms := perms (TrieCircuit.segsLen (extSegsO p z4)) }
+  | .br _ kids => censusKids kids + { branches := 1, perms := perms (TrieCircuit.segsLen (brSegsO (kids.idxs.map (·, z4)))) }
 partial def censusKids : OKids → Census
   | .nil => {}
   | .cons _ t rest => censusOT t + censusKids rest
 end
+
+/-! ## Template lanes
+
+Every extension and branch of every opened trie, every account and slot leaf and every key gets a
+lane of its node template (`NodeTmpl.Tmpl`), counted per template; the counts are the block's
+library (`BlockS.lib`). A subtree of a trie after the block that is the subtree before at the same
+path (the same holes, and leaves the block keeps where they were) takes the lanes it had before, so
+its digests are not hashed again. -/
+
+structure LaneSt where
+  lib : Array (Tmpl × Nat) := #[]
+
+def LaneSt.next (s : LaneSt) (t : Tmpl) : LaneSt × Nat :=
+  match s.lib.findIdx? (·.1 == t) with
+  | some k => let n := (s.lib[k]!).2; ({ lib := s.lib.set! k (t, n + 1) }, n)
+  | none => ({ lib := s.lib.push (t, 1) }, 0)
+
+mutual
+partial def eqOT : OT → OT → Bool
+  | .leaf i, .leaf j => i == j
+  | .hole h, .hole g => h == g
+  | .ext _ p c, .ext _ q d => p == q && eqOT c d
+  | .br _ ks, .br _ ls => eqKids ks ls
+  | _, _ => false
+partial def eqKids : OKids → OKids → Bool
+  | .nil, .nil => true
+  | .cons j t r, .cons k u q => j == k && eqOT t u && eqKids r q
+  | _, _ => false
+end
+
+mutual
+partial def indexOT (m : Std.HashMap (List Nat) OT) (pre : List Nat) (t : OT) : Std.HashMap (List Nat) OT :=
+  let m := m.insert pre t
+  match t with
+  | .ext _ p c => indexOT m (pre ++ p) c
+  | .br _ kids => indexKids m pre kids
+  | _ => m
+partial def indexKids (m : Std.HashMap (List Nat) OT) (pre : List Nat) : OKids → Std.HashMap (List Nat) OT
+  | .nil => m
+  | .cons j t rest => indexKids (indexOT m (pre ++ [j]) t) pre rest
+end
+
+mutual
+/-- Lanes for a tree, taking the lanes of `before`'s subtree at the same path where it is the same
+and its leaves are kept (`keep`). -/
+partial def laneOT (before : Std.HashMap (List Nat) OT) (keep : Nat → Bool) (s : LaneSt) (pre : List Nat) (t : OT) :
+    LaneSt × OT :=
+  match before[pre]? with
+  | some tb => if eqOT tb t && t.bots.all keep then (s, tb) else go
+  | none => go
+where
+  go : LaneSt × OT :=
+    match t with
+    | .leaf i => (s, .leaf i)
+    | .hole h => (s, .hole h)
+    | .ext _ p c =>
+      let (s, c) := laneOT before keep s (pre ++ p) c
+      let (s, r) := s.next (.ext (hp p false).length)
+      (s, .ext r p c)
+    | .br _ kids =>
+      let (s, ks) := laneKids before keep s pre kids
+      let (s, r) := s.next (.br kids.idxs)
+      (s, .br r ks)
+partial def laneKids (before : Std.HashMap (List Nat) OT) (keep : Nat → Bool) (s : LaneSt) (pre : List Nat) :
+    OKids → LaneSt × OKids
+  | .nil => (s, .nil)
+  | .cons j t rest =>
+    let (s, t) := laneOT before keep s (pre ++ [j]) t
+    let (s, rest) := laneKids before keep s pre rest
+    (s, .cons j t rest)
+end
+
+/-- Lanes for the trie before, then the trie after. -/
+def lanePair (s : LaneSt) (tB tA : Option OT) (keep : Nat → Bool) : LaneSt × Option OT × Option OT :=
+  let (s, tB) := match tB with
+    | some t => let (s, t) := laneOT {} (fun _ => false) s [] t; (s, some t)
+    | none => (s, none)
+  let idx := match tB with | some t => indexOT {} [] t | none => {}
+  match tA with
+  | some t => let (s, t) := laneOT idx keep s [] t; (s, tB, some t)
+  | none => (s, tB, none)
+
+def leafLen (p : List Nat) : Nat := (hp p true).length
+
+/-- A storage trie's lanes: its tries, then each slot's key and leaves. -/
+def laneStor (s : LaneSt) (T : StorS) : LaneSt × StorS := Id.run do
+  let keep := fun i => (T.slot i).extra && T.pA i == T.pB i
+  let (s, tB, tA) := lanePair s T.tB T.tA keep
+  let mut s := s
+  let mut ss : Array SlotS := #[]
+  for S in T.slots, i in [0:T.slots.length] do
+    let mut S := S
+    if S.extra then
+      let (s1, b) := s.next (.sleaf (leafLen (T.pB i)) S.len); s := s1; S := { S with lB := b }
+      if T.pA i != T.pB i then
+        let (s1, a) := s.next (.sleaf (leafLen (T.pA i)) S.len); s := s1; S := { S with lA := a }
+    else
+      let (s1, k) := s.next .skey; s := s1; S := { S with lk := k }
+      if S.len != 0 then
+        let (s1, b) := s.next (.sleaf (leafLen (T.pB i)) S.len); s := s1; S := { S with lB := b }
+      if S.len' != 0 then
+        let (s1, a) := s.next (.sleaf (leafLen (T.pA i)) S.len'); s := s1; S := { S with lA := a }
+    ss := ss.push S
+  return (s, { T with tB, tA, slots := ss.toList })
+
+/-- Every lane of the block, and its library. -/
+def assignLanes (B : BlockS) : BlockS := Id.run do
+  let keep := fun i => (B.acct i).extra && B.pA i == B.pB i
+  let (s, tB, tA) := lanePair {} (some B.tB) (some B.tA) keep
+  let mut s := s
+  let mut as : Array AcctS := #[]
+  for A in B.accts, i in [0:B.accts.length] do
+    let mut A := A
+    if A.extra then
+      if let some (cn, cb) := A.pre then
+        let (s1, b) := s.next (.aleaf (leafLen (B.pB i)) cn cb); s := s1; A := { A with lB := b }
+        if B.pA i != B.pB i then
+          let (s1, a) := s.next (.aleaf (leafLen (B.pA i)) cn cb); s := s1; A := { A with lA := a }
+    else
+      let (s1, k) := s.next .akey; s := s1; A := { A with lk := k }
+      if let some T := A.sto then
+        let (s1, T) := laneStor s T; s := s1; A := { A with sto := some T }
+      if let some (cn, cb) := A.pre then
+        let (s1, b) := s.next (.aleaf (leafLen (B.pB i)) cn cb); s := s1; A := { A with lB := b }
+      if let some (cn, cb) := A.post then
+        let (s1, a) := s.next (.aleaf (leafLen (B.pA i)) cn cb); s := s1; A := { A with lA := a }
+    as := as.push A
+  return { B with tB := tB.getD B.tB, tA := tA.getD B.tA, accts := as.toList, lib := s.lib.toList }
 
 /-! ## The shape and its inputs -/
 
@@ -337,13 +462,13 @@ def blockShape (T0 : Node) (recs : Array AcctRec) : Except String Built := do
       accts := accts.set! i { accts[i]! with sto := some T }
   let (I', ho) := I.put (st.holes.toList.flatMap leW)
   I := I'
-  let B0 : BlockS := { tB, tA := tB, ho, accts := accts.toList, nIns := I.words.size }
+  let B0 : BlockS := { tB, tA := tB, ho, accts := accts.toList, nIns := I.words.size, lib := [] }
   -- the trie after, on symbols
   let PA ← match setAll (tB.build symHole B0.lfB) B0.ws with
     | some n => pure n
     | none => throw "state trie: the writes meet a hole"
   let tA ← toOT PA
-  let B : BlockS := { B0 with tA }
+  let B : BlockS := assignLanes { B0 with tA }
   -- the real tries, from the input words: their roots
   let holeD (o : Nat) (h : Nat) : Raw := (List.range 4).flatMap fun k =>
     (List.range 8).map fun j => UInt8.ofNat ((I.words.getD (o + 4 * h + k) 0).toNat / 256 ^ j)
@@ -473,23 +598,35 @@ def run (dir : String) (out : Option String) (count : Option Nat) : IO UInt32 :=
   IO.println s!"what the block needs: {b.inserts} accounts inserted, {b.removals} removed, {b.extrasA} extra account leaves (keys landing on another account's leaf), {b.extrasS} extra slot leaves"
   IO.println s!"Keccak-f[1600]: nodes {c.perms + s.perms}, leaves about {leafPerms}, keys {keyPerms}, total about {c.perms + s.perms + leafPerms + keyPerms + 2}"
   IO.println s!"input words {B.nIns}, public words 8"
-  match out with
-  | none => pure ()
-  | some o =>
+  -- the node templates
+  let tmplPerms : Tmpl → Nat
+    | .br js => perms (TrieCircuit.segsLen (brSegsO (js.map (·, z4))))
+    | .ext l => perms (TrieCircuit.segsLen (extSegsW [] l z4))
+    | .aleaf l cn cb => perms (acctLeafLen (pathStrLen l) cn cb)
+    | .sleaf l L => perms (TrieKey.leafLenK (pathStrLen l) L)
+    | .akey => 1
+    | .skey => 1
+  let kind : Tmpl → String
+    | .br _ => "branch" | .ext _ => "extension" | .aleaf .. => "account leaf"
+    | .sleaf .. => "storage leaf" | .akey => "address key" | .skey => "slot key"
+  let L := B.lanes
+  IO.println s!"node templates: {L.length} distinct, {(L.map (·.count)).sum} instances"
+  for k in ["branch", "extension", "account leaf", "storage leaf", "address key", "slot key"] do
+    let es := L.filter fun e => kind e.t == k
+    IO.println s!"  {k}: {es.length} templates, {(es.map (·.count)).sum} instances, {(es.map fun e => e.count * tmplPerms e.t).sum} Keccak-f"
+  let mut proverRows := 0
+  let mut tmplTerms := 0
+  for e in L do
+    proverRows := proverRows + e.count * e.c.andRows.length
+    tmplTerms := tmplTerms + (e.c.andRows.map Dsig.Cost.Circuit.rowTerms).sum
+  IO.println s!"template rows over all instances {proverRows}; template terms, each template once {tmplTerms}; lane words {laneWords L}"
+  if let some o := out then
     IO.FS.createDirAll o
-    let circ := stateCircuit B
-    IO.println s!"circuit: words {circ.numWords}, rows {circ.andRows.length}"
-    let pubV : List (BitVec 64) := kwOf b.rootBefore ++ kwOf b.rootAfter
-    let inputs := ((List.range 8).zip pubV) ++ ((List.range B.nIns).map fun k => (8 + k, (b.ins.words.getD k 0).toBitVec))
-    match SlabSolve.solve circ [] inputs with
-    | .error e => IO.println s!"witness: {e}"
-    | .ok wit =>
-      let okW := SlabSolve.checkB circ pubV (fun i => wit.getD i 0#64)
-      IO.println s!"witness {if okW then "satisfies every row" else s!"FAILS at {SlabSolve.firstFailure circ pubV (fun i => wit.getD i 0#64)}"}"
-      if okW then
-        IO.FS.writeBinFile s!"{o}/block_state_{recs.size}.pub" (bytesOf (pubV.map (·.toNat.toUInt64)))
-        IO.FS.writeBinFile s!"{o}/block_state_{recs.size}.sec" (bytesOf b.ins.words.toList)
-        TrieCall.emitCalls o s!"block_state_{recs.size}" circ (8 + B.nIns)
+    IO.FS.writeFile s!"{o}/block_state_templates.tsv" <| String.join <| L.map fun e =>
+      s!"{repr e.t}\t{e.count}\t{e.n}\t{e.c.andRows.length}\t{tmplPerms e.t}\n"
+  let circ := stateCircuit B
+  let flatTerms := (circ.andRows.map Dsig.Cost.Circuit.rowTerms).sum
+  IO.println s!"the block's own rows (links, constants, small checks) {circ.andRows.length}, {flatTerms} terms; words {circ.numWords}"
   return if ok && (count.isSome || b.rootAfter = word32 r.postRoot) then 0 else 1
 
 end Dreggference.Evm.BlockStateEmit

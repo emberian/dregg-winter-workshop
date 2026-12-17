@@ -96,20 +96,9 @@ theorem lv_lt (w : Nat → BitVec 64) (x : List WWord) (h : x.length = 4) : lv w
 
 /-! ## Constant bytes as words -/
 
-/-- Eight bytes as a little-endian number. -/
-def pack8 (bs : List UInt8) : Nat := bs.foldr (fun b acc => b.toNat + 256 * acc) 0
-
 /-- The four little-endian 64-bit words of 32 bytes, as constants. -/
 def constWords (bs : Raw) : List SlabLin :=
   (List.range 4).map fun i => SlabLin.const (BitVec.ofNat 64 (pack8 ((bs.drop (8 * i)).take 8)))
-
-theorem le8_pack8 (bs : List UInt8) (h : bs.length = 8) : le8 (BitVec.ofNat 64 (pack8 bs)) = bs := by
-  match bs, h with
-  | [b0, b1, b2, b3, b4, b5, b6, b7], _ =>
-    have h0 := b0.toNat_lt; have h1 := b1.toNat_lt; have h2 := b2.toNat_lt; have h3 := b3.toNat_lt
-    have h4 := b4.toNat_lt; have h5 := b5.toNat_lt; have h6 := b6.toNat_lt; have h7 := b7.toNat_lt
-    simp only [le8, byteOf, pack8, List.foldr, BitVec.toNat_ofNat, List.cons.injEq, and_true]
-    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> apply UInt8.toNat_inj.1 <;> simp <;> omega
 
 theorem constWords_bytes (w : Nat → BitVec 64) (bs : Raw) (h : bs.length = 32) :
     ((constWords bs).map (·.eval w)).flatMap le8 = bs := by

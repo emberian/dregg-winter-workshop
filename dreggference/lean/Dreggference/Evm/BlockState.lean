@@ -10,23 +10,29 @@ input words hold each touched account's address, nonce, balance and code hash be
 (and the storage root of an account whose storage is not opened), each touched slot's word and
 its words before and after, and the hole words of every opened trie.
 
+* Every node is an instance of a node template (`NodeTmpl.Tmpl`), the same circuit for every
+  block: the block's templates with their counts (`BlockS.lib`) are uniform row blocks after the
+  input words (`NodeTmpl.layout`), and the circuit's own rows tie the instances to each other and
+  to the input words. Each extension, branch, leaf and key names its instance (its lane).
 * Each touched account's key is Keccak-256 of its address, computed in the circuit
-  (`BlockLeaf.addrKeyCW`), and is the key the shape names; each touched slot's likewise
-  (`BlockLeaf.slotKeyCW`).
-* Each account's leaf before and after is hashed from its words (`BlockLeaf.acctLeafW`: the
+  (`NodeTmpl.akeyUse`), and is the key the shape names; each touched slot's likewise
+  (`NodeTmpl.skeyUse`).
+* Each account's leaf before and after is hashed from its words (`NodeTmpl.aleafUse`: the
   shapes of the nonce's and balance's RLP strings checked on the words); an account absent before
   or after has the words of an empty account (`acctEmptyW`), one present after is shown not empty
   (`acctNotEmptyW`). Its storage root before and after are the roots of its storage tries
   (`BlockStor.storW`) when its slots are touched, its witness word otherwise (and the empty
   trie's root for an account absent before).
 * The state trie before and after are two opened tries (`TrieOpen.OT`) over the account leaves
-  and shared holes; their roots are the public words.
+  and shared holes, hashed by node templates (`NodeTmpl.digT`); their roots are the public words.
 
-`BlockS.ok` (decided by the emitter on the shape) checks every constant fact and, on symbols,
+`BlockS.ok` (decided by the emitter on the shape) checks every constant fact (each template's
+shape: `NodeTmpl.Entry.ok`) and, on symbols,
 that the writes of every touched account's leaf after (in order; removed when empty) take the
 state trie before to the one after and that each key reads as the account's words before say.
 
-`state_proved`: every accepted witness gives an access log `L` whose entries before and after
+`state_proved`: every accepted witness (its template blocks give `NodeTmpl.LanesHold`,
+`lanesHold_of_blocks`) gives an access log `L` whose entries before and after
 are the input words' (`BlockS.log`) and opened tries with `BlockTrie.Opened` under the public
 root before and `BlockTrie.Closed` with the public root after.
 `block_state`: with `BlockTrie.block_root`, for every parent state held by a trie with the
@@ -42,7 +48,7 @@ open Dreggference.Finality.History (Raw)
 open Dreggference.Evm.StateTrie Dreggference.Evm.TrieKeccak Dreggference.Evm.TrieCircuit
 open Dreggference.Evm.TrieKey Dreggference.Evm.TrieAcct Dreggference.Evm.StateHolds
 open Dreggference.Evm.TrieOpen Dreggference.Evm.BlockLeaf Dreggference.Evm.BlockTrie Dreggference.Evm.BlockStor
-open Dreggference.Evm.BlockLog
+open Dreggference.Evm.BlockLog Dreggference.Evm.NodeTmpl
 open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabGadgets Dsig.Compiler.SlabDsl
 open Dsig.Compiler.SlabKeccak
 set_option autoImplicit false
@@ -54,7 +60,8 @@ set_option autoImplicit false
 address, nonce, balance, code hash before, nonce, balance, code hash after, storage root (each
 four words). The shapes of its nonce's and balance's RLP strings before and after (`none`:
 absent), which field shows it is not empty after (`why`), its storage trie when its slots are
-touched. -/
+touched; its lanes of the key template (`lk`) and of the leaf templates before and after (`lB`,
+`lA`). -/
 structure AcctS where
   key : List (BitVec 64)
   o : Nat
@@ -63,6 +70,9 @@ structure AcctS where
   why : Nat
   extra : Bool
   sto : Option StorS
+  lk : Nat := 0
+  lB : Nat := 0
+  lA : Nat := 0
   deriving Inhabited
 
 def AcctS.a (A : AcctS) (ins : List WWord) : List WWord := in4 ins A.o
@@ -75,13 +85,18 @@ def AcctS.c' (A : AcctS) (ins : List WWord) : List WWord := in4 ins (A.o + 24)
 def AcctS.s (A : AcctS) (ins : List WWord) : WVec 4 := vec4 (ins.drop (A.o + 28))
 
 /-- The block: the state trie before and after, its hole words from input `ho`, the leaves
-(bottom node `i` is account `i`), the number of input words. -/
+(bottom node `i` is account `i`), the number of input words, the node templates it uses with the
+number of instances of each. -/
 structure BlockS where
   tB : OT
   tA : OT
   ho : Nat
   accts : List AcctS
   nIns : Nat
+  lib : List (Tmpl × Nat)
+
+/-- The block's template lanes: from the word after the eight public words and the inputs. -/
+def BlockS.lanes (B : BlockS) : List Entry := layout (8 + B.nIns) B.lib
 
 def BlockS.acct (B : BlockS) (i : Nat) : AcctS := B.accts.getD i default
 def BlockS.pB (B : BlockS) (i : Nat) : List Nat := pathIn (some B.tB) (B.acct i).key i
@@ -102,14 +117,10 @@ def BlockS.reads (B : BlockS) : List (List Nat × Option Raw) :=
   B.touched.map fun i => (keyNibsOf (B.acct i).key,
     if (B.acct i).pre.isSome then some (beBytes (2 * i)) else none)
 
-def clsOk (p : List Nat) : Option (Cls × Cls) → Bool
-  | some (cn, cb) => acctLeafOk p cn cb
-  | none => true
-
 /-- One account's checks. -/
-def AcctS.ok (A : AcctS) (pB pA : List Nat) : Bool :=
-  decide (A.key.length = 4) && clsOk pB A.pre && clsOk pA A.post &&
-  (!A.extra || (A.pre.isSome && A.sto.isNone && clsOk pA A.pre)) &&
+def AcctS.ok (A : AcctS) : Bool :=
+  decide (A.key.length = 4) &&
+  (!A.extra || (A.pre.isSome && A.sto.isNone)) &&
   (match A.sto with
    | some T => T.ok && (A.pre.isSome || T.tB.isNone)
    | none => true) &&
@@ -120,11 +131,12 @@ def AcctS.ok (A : AcctS) (pB pA : List Nat) : Bool :=
 
 /-- What the shape promises, checked on the constants and on symbols. -/
 def BlockS.ok (B : BlockS) : Bool :=
-  (List.range B.accts.length).all (fun i => (B.acct i).ok (B.pB i) (B.pA i)) &&
+  (List.range B.accts.length).all (fun i => (B.acct i).ok) &&
   treeOk (some B.tB) (fun i => decide (i < B.accts.length) && ((B.acct i).extra || (B.acct i).pre.isSome)) &&
   treeOk (some B.tA) (fun i => decide (i < B.accts.length) && ((B.acct i).extra || (B.acct i).post.isSome)) &&
   SymOk (B.tB.build symHole B.lfB) (B.tA.build symHole B.lfA) B.ws B.reads &&
-  (B.touched.map fun i => keyNibsOf (B.acct i).key).Nodup
+  (B.touched.map fun i => keyNibsOf (B.acct i).key).Nodup &&
+  B.lanes.all Entry.ok
 
 /-! ## The circuit -/
 
@@ -141,118 +153,125 @@ def AOut.dflt : AOut := ⟨vec4 [], vec4 [], vec4 [], vec4 []⟩
 trie's for an account absent before. -/
 def AcctS.sB0 (A : AcctS) (ins : List WWord) (er : WVec 4) : WVec 4 := if A.pre.isSome then A.s ins else er
 
-def storRootsW (A : AcctS) (ins : List WWord) (er : WVec 4) : SlabM (WVec 4 × WVec 4) :=
+def storRootsW (L : List Entry) (A : AcctS) (ins : List WWord) (er : WVec 4) : SlabM (WVec 4 × WVec 4) :=
   match A.sto with
-  | some T => storW T ins er
+  | some T => storW L T ins er
   | none => pure (A.sB0 ins er, A.sB0 ins er)
 
-def preLeafW (A : AcctS) (p : List Nat) (ins : List WWord) (sB ec : WVec 4) : SlabM (WVec 4) :=
+def preLeafW (L : List Entry) (A : AcctS) (p : List Nat) (ins : List WWord) (sB ec : WVec 4) : SlabM (WVec 4) :=
   match A.pre with
   | none => do
     acctEmptyW (A.n ins) (A.b ins) (A.c ins) ec
     pure ec
-  | some (cn, cb) => acctLeafW p cn cb (A.n ins) (A.b ins) sB.indices ((A.c ins).map (·.idx))
+  | some (cn, cb) => aleafUse L A.lB p cn cb (A.n ins) (A.b ins) sB.indices ((A.c ins).map (·.idx))
 
-def postLeafW (A : AcctS) (p : List Nat) (ins : List WWord) (sA ec : WVec 4) : SlabM (WVec 4) :=
+def postLeafW (L : List Entry) (A : AcctS) (p : List Nat) (ins : List WWord) (sA ec : WVec 4) : SlabM (WVec 4) :=
   match A.post with
   | none => do
     acctEmptyW (A.n' ins) (A.b' ins) (A.c' ins) ec
     pure ec
   | some (cn, cb) => do
     acctNotEmptyW A.why (A.n' ins) (A.b' ins) (A.c' ins) ec
-    acctLeafW p cn cb (A.n' ins) (A.b' ins) sA.indices ((A.c' ins).map (·.idx))
+    aleafUse L A.lA p cn cb (A.n' ins) (A.b' ins) sA.indices ((A.c' ins).map (·.idx))
 
-def touchedW (A : AcctS) (pB pA : List Nat) (ins : List WWord) (ec er : WVec 4) : SlabM AOut := do
-  addrKeyCW (A.a ins) A.key
-  let ss ← storRootsW A ins er
-  let dB ← preLeafW A pB ins ss.1 ec
-  let dA ← postLeafW A pA ins ss.2 ec
+def touchedW (L : List Entry) (A : AcctS) (pB pA : List Nat) (ins : List WWord) (ec er : WVec 4) : SlabM AOut := do
+  akeyUse L A.lk (A.a ins) A.key
+  let ss ← storRootsW L A ins er
+  let dB ← preLeafW L A pB ins ss.1 ec
+  let dA ← postLeafW L A pA ins ss.2 ec
   pure ⟨dB, dA, ss.1, ss.2⟩
 
-def extraW (A : AcctS) (pB pA : List Nat) (ins : List WWord) (ec : WVec 4) : SlabM AOut :=
+def extraW (L : List Entry) (A : AcctS) (pB pA : List Nat) (ins : List WWord) (ec : WVec 4) : SlabM AOut :=
   match A.pre with
   | none => pure ⟨ec, ec, ec, ec⟩
   | some (cn, cb) => do
-    let dB ← acctLeafW pB cn cb (A.n ins) (A.b ins) (A.s ins).indices ((A.c ins).map (·.idx))
-    let dA ← againW (pA == pB) dB (acctLeafW pA cn cb (A.n ins) (A.b ins) (A.s ins).indices ((A.c ins).map (·.idx)))
+    let dB ← aleafUse L A.lB pB cn cb (A.n ins) (A.b ins) (A.s ins).indices ((A.c ins).map (·.idx))
+    let dA ← againW (pA == pB) dB
+      (aleafUse L A.lA pA cn cb (A.n ins) (A.b ins) (A.s ins).indices ((A.c ins).map (·.idx)))
     pure ⟨dB, dA, A.s ins, A.s ins⟩
 
-def acctW (A : AcctS) (pB pA : List Nat) (ins : List WWord) (ec er : WVec 4) : SlabM AOut :=
-  if A.extra then extraW A pB pA ins ec else touchedW A pB pA ins ec er
+def acctW (L : List Entry) (A : AcctS) (pB pA : List Nat) (ins : List WWord) (ec er : WVec 4) : SlabM AOut :=
+  if A.extra then extraW L A pB pA ins ec else touchedW L A pB pA ins ec er
 
-def acctsW (B : BlockS) (ins : List WWord) (ec er : WVec 4) : Nat → List AcctS → SlabM (List AOut)
+def acctsW (B : BlockS) (L : List Entry) (ins : List WWord) (ec er : WVec 4) : Nat → List AcctS → SlabM (List AOut)
   | _, [] => pure []
   | i, A :: As => do
-    let o ← acctW A (B.pB i) (B.pA i) ins ec er
-    let r ← acctsW B ins ec er (i + 1) As
+    let o ← acctW L A (B.pB i) (B.pA i) ins ec er
+    let r ← acctsW B L ins ec er (i + 1) As
     pure (o :: r)
 
 /-- The input words: eight public words come first. -/
 def insOf (n : Nat) : List WWord := allocRangeWords 8 n
 
-def stateBody (B : BlockS) (pub : WVec 8) : SlabM Unit := do
+def stateBody (B : BlockS) (L : List Entry) (pub : WVec 8) : SlabM Unit := do
   let ins := insOf B.nIns
   let ec ← keccakLayW (segsLen []) (segLay 0 [])
   let er ← keccakLayW (segsLen [.c [0x80]]) (segLay 0 [.c [0x80]])
-  let r ← acctsW B ins ec er 0 B.accts
-  let rB ← B.tB.digW (baseOf ins B.ho) (fun i => ((r[i]?).map (·.dB)).getD ec)
-  let rA ← B.tA.digW (baseOf ins B.ho) (fun i => ((r[i]?).map (·.dA)).getD ec)
+  let r ← acctsW B L ins ec er 0 B.accts
+  let rB ← digT L (baseOf ins B.ho) (fun i => ((r[i]?).map (·.dB)).getD ec) B.tB
+  let rA ← digT L (baseOf ins B.ho) (fun i => ((r[i]?).map (·.dA)).getD ec) B.tA
   emitRows (List.zipWith SlabAndRow.eqLin (linsOf rB.words) (linsOf (pub.words.take 4)))
   emitRows (List.zipWith SlabAndRow.eqLin (linsOf rA.words) (linsOf (pub.words.drop 4)))
 
+/-- The circuit's own rows: the public words, the inputs, every template lane, then the rows that
+tie them together. -/
 def stateM (B : BlockS) : SlabM (WVec 8) := do
   let pub ← allocPubVec 8
   let _ ← allocPrivVec B.nIns
-  stateBody B pub
+  let L := B.lanes
+  let _ ← allocPrivVec (laneWords L)
+  stateBody B L pub
   pure pub
 
-/-- The block's state circuit. -/
-def stateCircuit (B : BlockS) : SlabCircuit := SlabM.build (stateM B)
+/-- The block's state circuit: its own rows, and one uniform row block per node template. -/
+def stateCircuit (B : BlockS) : SlabCircuit :=
+  { SlabM.build (stateM B) with blocks := B.lanes.map Entry.block }
 
 /-! ## No public words past the first eight -/
 
-theorem storRootsW_noPub (A : AcctS) (ins : List WWord) (er : WVec 4) : Sym.NoPub (storRootsW A ins er) := by
+theorem storRootsW_noPub (L : List Entry) (A : AcctS) (ins : List WWord) (er : WVec 4) :
+    Sym.NoPub (storRootsW L A ins er) := by
   unfold storRootsW; split
-  · exact storW_noPub _ _ _
+  · exact storW_noPub _ _ _ _
   · exact Sym.NoPub.pure _
 
-theorem preLeafW_noPub (A : AcctS) (p : List Nat) (ins : List WWord) (sB ec : WVec 4) :
-    Sym.NoPub (preLeafW A p ins sB ec) := by
+theorem preLeafW_noPub (L : List Entry) (A : AcctS) (p : List Nat) (ins : List WWord) (sB ec : WVec 4) :
+    Sym.NoPub (preLeafW L A p ins sB ec) := by
   unfold preLeafW; split
   · exact Sym.NoPub.bind (acctEmptyW_noPub _ _ _ _) fun _ => Sym.NoPub.pure _
-  · exact acctLeafW_noPub _ _ _ _ _ _ _
+  · exact aleafUse_noPub _ _ _ _ _ _ _ _ _
 
-theorem postLeafW_noPub (A : AcctS) (p : List Nat) (ins : List WWord) (sA ec : WVec 4) :
-    Sym.NoPub (postLeafW A p ins sA ec) := by
+theorem postLeafW_noPub (L : List Entry) (A : AcctS) (p : List Nat) (ins : List WWord) (sA ec : WVec 4) :
+    Sym.NoPub (postLeafW L A p ins sA ec) := by
   unfold postLeafW; split
   · exact Sym.NoPub.bind (acctEmptyW_noPub _ _ _ _) fun _ => Sym.NoPub.pure _
-  · exact Sym.NoPub.bind (acctNotEmptyW_noPub _ _ _ _ _) fun _ => acctLeafW_noPub _ _ _ _ _ _ _
+  · exact Sym.NoPub.bind (acctNotEmptyW_noPub _ _ _ _ _) fun _ => aleafUse_noPub _ _ _ _ _ _ _ _ _
 
-theorem acctW_noPub (A : AcctS) (pB pA : List Nat) (ins : List WWord) (ec er : WVec 4) :
-    Sym.NoPub (acctW A pB pA ins ec er) := by
+theorem acctW_noPub (L : List Entry) (A : AcctS) (pB pA : List Nat) (ins : List WWord) (ec er : WVec 4) :
+    Sym.NoPub (acctW L A pB pA ins ec er) := by
   unfold acctW; split
   · unfold extraW; split
     · exact Sym.NoPub.pure _
-    · refine Sym.NoPub.bind (acctLeafW_noPub _ _ _ _ _ _ _) fun _ => Sym.NoPub.bind ?_ fun _ => Sym.NoPub.pure _
+    · refine Sym.NoPub.bind (aleafUse_noPub _ _ _ _ _ _ _ _ _) fun _ => Sym.NoPub.bind ?_ fun _ => Sym.NoPub.pure _
       unfold againW; split
       · exact Sym.NoPub.pure _
-      · exact acctLeafW_noPub _ _ _ _ _ _ _
-  · exact Sym.NoPub.bind (addrKeyCW_noPub _ _) fun _ => Sym.NoPub.bind (storRootsW_noPub _ _ _) fun _ =>
-      Sym.NoPub.bind (preLeafW_noPub _ _ _ _ _) fun _ => Sym.NoPub.bind (postLeafW_noPub _ _ _ _ _) fun _ =>
+      · exact aleafUse_noPub _ _ _ _ _ _ _ _ _
+  · exact Sym.NoPub.bind (akeyUse_noPub _ _ _ _) fun _ => Sym.NoPub.bind (storRootsW_noPub _ _ _ _) fun _ =>
+      Sym.NoPub.bind (preLeafW_noPub _ _ _ _ _ _) fun _ => Sym.NoPub.bind (postLeafW_noPub _ _ _ _ _ _) fun _ =>
       Sym.NoPub.pure _
 
-theorem acctsW_noPub (B : BlockS) (ins : List WWord) (ec er : WVec 4) : ∀ (i : Nat) (As : List AcctS),
-    Sym.NoPub (acctsW B ins ec er i As)
+theorem acctsW_noPub (B : BlockS) (L : List Entry) (ins : List WWord) (ec er : WVec 4) :
+    ∀ (i : Nat) (As : List AcctS), Sym.NoPub (acctsW B L ins ec er i As)
   | _, [] => Sym.NoPub.pure _
-  | i, _ :: As => Sym.NoPub.bind (acctW_noPub _ _ _ _ _ _) fun _ =>
-      Sym.NoPub.bind (acctsW_noPub B ins ec er (i + 1) As) fun _ => Sym.NoPub.pure _
+  | i, _ :: As => Sym.NoPub.bind (acctW_noPub _ _ _ _ _ _ _) fun _ =>
+      Sym.NoPub.bind (acctsW_noPub B L ins ec er (i + 1) As) fun _ => Sym.NoPub.pure _
 
-theorem stateBody_noPub (B : BlockS) (pub : WVec 8) : Sym.NoPub (stateBody B pub) :=
+theorem stateBody_noPub (B : BlockS) (L : List Entry) (pub : WVec 8) : Sym.NoPub (stateBody B L pub) :=
   Sym.NoPub.bind (Sym.NoPub.of (keccakLayW_pubIoRev _ _)) fun _ =>
   Sym.NoPub.bind (Sym.NoPub.of (keccakLayW_pubIoRev _ _)) fun _ =>
-  Sym.NoPub.bind (acctsW_noPub _ _ _ _ _ _) fun _ =>
-  Sym.NoPub.bind (OT.digW_noPub _ _ _) fun _ =>
-  Sym.NoPub.bind (OT.digW_noPub _ _ _) fun _ =>
+  Sym.NoPub.bind (acctsW_noPub _ _ _ _ _ _ _) fun _ =>
+  Sym.NoPub.bind (digT_noPub _ _ _ _) fun _ =>
+  Sym.NoPub.bind (digT_noPub _ _ _ _) fun _ =>
   Sym.NoPub.bind (Sym.NoPub.of fun _ => rfl) fun _ => Sym.NoPub.of fun _ => rfl
 
 /-! ## One account -/
@@ -282,32 +301,33 @@ def AcctFacts (w : Nat → BitVec 64) (A : AcctS) (pB pA : List Nat) (ins : List
      | some T => StorFacts w T ins o.sB o.sA
      | none => o.sA = o.sB ∧ (A.pre = none → wordBytes w o.sB.indices = kec [0x80])))
 
-theorem acctW_sound (w : Nat → BitVec 64) (A : AcctS) (pB pA : List Nat) (hA : A.ok pB pA = true)
+theorem acctW_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w L) (A : AcctS) (pB pA : List Nat)
+    (hA : A.ok = true) (hpB : Nibs pB) (hpA : Nibs pA)
     (ins : List WWord) (ec er : WVec 4) (hec : wordBytes w ec.indices = kec []) (her : wordBytes w er.indices = kec [0x80]) :
-    SlabSound w (acctW A pB pA ins ec er) (fun o => AcctFacts w A pB pA ins o) := by
+    SlabSound w (acctW L A pB pA ins ec er) (fun o => AcctFacts w A pB pA ins o) := by
   simp only [AcctS.ok, Bool.and_eq_true, decide_eq_true_eq, Bool.or_eq_true, Bool.not_eq_true'] at hA
-  obtain ⟨⟨⟨⟨⟨hk, hpre⟩, hpost⟩, hext⟩, hsto⟩, hemp⟩ := hA
+  obtain ⟨⟨⟨hk, hext⟩, hsto⟩, hemp⟩ := hA
   have h4 : ∀ ws : List WWord, ws.length = 4 → (ws.map (·.idx)).length = 4 := fun ws h => by simp [h]
   unfold acctW
   cases hx : A.extra
   · simp only [Bool.false_eq_true, ite_false]
     unfold touchedW
-    apply (addrKeyCW_sound w _ _ (in4_length _ _) hk).step; intro _ ⟨_, hto, hkey⟩
+    apply (akeyUse_sound w L hL _ _ _ (in4_length _ _) hk).step; intro _ ⟨_, hto, hkey⟩
     -- the storage roots
-    apply (show SlabSound w (storRootsW A ins er) (fun ss => match A.sto with
+    apply (show SlabSound w (storRootsW L A ins er) (fun ss => match A.sto with
         | some T => StorFacts w T ins ss.1 ss.2
         | none => ss.2 = ss.1 ∧ (A.pre = none → wordBytes w ss.1.indices = kec [0x80])) by
       unfold storRootsW
       cases hs : A.sto with
       | some T =>
         simp only [hs, Bool.and_eq_true] at hsto
-        exact storW_sound w T hsto.1 ins er her
+        exact storW_sound w L hL T hsto.1 ins er her
       | none =>
         refine SlabSound.pure w _ ⟨rfl, fun h => ?_⟩
         simp [AcctS.sB0, h, her]).step
     intro ss hss
     -- before
-    apply (show SlabSound w (preLeafW A pB ins ss.1 ec) (fun dB =>
+    apply (show SlabSound w (preLeafW L A pB ins ss.1 ec) (fun dB =>
         (A.pre = none → A.nB w ins = 0 ∧ A.bB w ins = 0 ∧ A.cB w ins = kec []) ∧
         (A.pre.isSome = true →
           Hashed w dB (.leaf pB (acctVal (A.nB w ins) (A.bB w ins) (wordBytes w ss.1.indices) (A.cB w ins))))) by
@@ -319,12 +339,11 @@ theorem acctW_sound (w : Nat → BitVec 64) (A : AcctS) (pB pA : List Nat) (hA :
         exact SlabSound.pure w _ ⟨fun _ => ⟨h1, h2, h3.trans hec⟩, fun h => by simp at h⟩
       | some cc =>
         obtain ⟨cn, cb⟩ := cc
-        simp only [hp, clsOk] at hpre
-        refine (acctLeafW_sound w pB cn cb _ _ _ _ (in4_length _ _) (in4_length _ _)
-          (WVec.indices_length _) (h4 _ (in4_length _ _)) hpre).weaken fun d hd => ⟨fun h => by simp at h, fun _ => hd⟩).step
+        refine (aleafUse_sound w L hL _ pB cn cb _ _ _ _ (in4_length _ _) (in4_length _ _)
+          (WVec.indices_length _) (h4 _ (in4_length _ _)) hpB).weaken fun d hd => ⟨fun h => by simp at h, fun _ => hd⟩).step
     intro dB hdB
     -- after
-    apply (show SlabSound w (postLeafW A pA ins ss.2 ec) (fun dA =>
+    apply (show SlabSound w (postLeafW L A pA ins ss.2 ec) (fun dA =>
         (A.post = none → A.nA w ins = 0 ∧ A.bA w ins = 0 ∧ A.cA w ins = kec []) ∧
         (A.post.isSome = true → (A.nA w ins ≠ 0 ∨ A.bA w ins ≠ 0 ∨ A.cA w ins ≠ kec []) ∧
           Hashed w dA (.leaf pA (acctVal (A.nA w ins) (A.bA w ins) (wordBytes w ss.2.indices) (A.cA w ins))))) by
@@ -336,12 +355,11 @@ theorem acctW_sound (w : Nat → BitVec 64) (A : AcctS) (pB pA : List Nat) (hA :
         exact SlabSound.pure w _ ⟨fun _ => ⟨h1, h2, h3.trans hec⟩, fun h => by simp at h⟩
       | some cc =>
         obtain ⟨cn, cb⟩ := cc
-        simp only [hp, clsOk] at hpost
         apply (acctNotEmptyW_sound w A.why _ _ _ ec (in4_length _ _) (in4_length _ _) (in4_length _ _)).step
         intro _ hne
         rw [hec] at hne
-        refine (acctLeafW_sound w pA cn cb _ _ _ _ (in4_length _ _) (in4_length _ _)
-          (WVec.indices_length _) (h4 _ (in4_length _ _)) hpost).weaken fun d hd =>
+        refine (aleafUse_sound w L hL _ pA cn cb _ _ _ _ (in4_length _ _) (in4_length _ _)
+          (WVec.indices_length _) (h4 _ (in4_length _ _)) hpA).weaken fun d hd =>
             ⟨fun h => by simp at h, fun _ => ⟨hne, hd⟩⟩).step
     intro dA hdA
     refine SlabSound.pure w _ ⟨(fun h => by rw [hx] at h; cases h), fun _ => ⟨hto, hkey, hdB.1, hdB.2, hdA.1, hdA.2, ?_⟩⟩
@@ -349,7 +367,7 @@ theorem acctW_sound (w : Nat → BitVec 64) (A : AcctS) (pB pA : List Nat) (hA :
     | some T => simpa [hs] using hss
     | none => simpa [hs] using hss
   · simp only [ite_true]
-    obtain ⟨⟨hps, _⟩, hcpA⟩ : (A.pre.isSome = true ∧ A.sto.isNone = true) ∧ clsOk pA A.pre = true := by
+    obtain ⟨hps, _⟩ : A.pre.isSome = true ∧ A.sto.isNone = true := by
       rcases hext with h | h
       · rw [hx] at h; cases h
       · exact h
@@ -358,9 +376,8 @@ theorem acctW_sound (w : Nat → BitVec 64) (A : AcctS) (pB pA : List Nat) (hA :
     | none => simp [hp] at hps
     | some cc =>
       obtain ⟨cn, cb⟩ := cc
-      simp only [hp, clsOk] at hpre hcpA
-      apply (acctLeafW_sound w pB cn cb _ _ _ _ (in4_length _ _) (in4_length _ _)
-        (WVec.indices_length _) (h4 _ (in4_length _ _)) hpre).step; intro dB hdB
+      apply (aleafUse_sound w L hL _ pB cn cb _ _ _ _ (in4_length _ _) (in4_length _ _)
+        (WVec.indices_length _) (h4 _ (in4_length _ _)) hpB).step; intro dB hdB
       unfold againW
       split
       · next he =>
@@ -369,24 +386,24 @@ theorem acctW_sound (w : Nat → BitVec 64) (A : AcctS) (pB pA : List Nat) (hA :
         refine SlabSound.pure w _ ⟨fun _ => ⟨by simp [hp], hdB, ?_⟩, (fun h => by rw [hx] at h; cases h)⟩
         show Hashed w dA _
         rw [he]; exact hdB
-      · apply (acctLeafW_sound w pA cn cb _ _ _ _ (in4_length _ _) (in4_length _ _)
-          (WVec.indices_length _) (h4 _ (in4_length _ _)) hcpA).step; intro dA hdA
+      · apply (aleafUse_sound w L hL _ pA cn cb _ _ _ _ (in4_length _ _) (in4_length _ _)
+          (WVec.indices_length _) (h4 _ (in4_length _ _)) hpA).step; intro dA hdA
         exact SlabSound.pure w _ ⟨fun _ => ⟨by simp [hp], hdB, hdA⟩, (fun h => by rw [hx] at h; cases h)⟩
 
 #assert_std_axioms acctW_sound
 
-theorem acctsW_sound (w : Nat → BitVec 64) (B : BlockS) (ins : List WWord) (ec er : WVec 4)
-    (hec : wordBytes w ec.indices = kec []) (her : wordBytes w er.indices = kec [0x80]) :
-    ∀ (i : Nat) (As : List AcctS), (∀ (k : Nat) (A : AcctS), As[k]? = some A → A.ok (B.pB (i + k)) (B.pA (i + k)) = true) →
-      SlabSound w (acctsW B ins ec er i As) (fun r => r.length = As.length ∧
+theorem acctsW_sound (w : Nat → BitVec 64) (B : BlockS) (L : List Entry) (hL : LanesHold w L) (ins : List WWord)
+    (ec er : WVec 4) (hec : wordBytes w ec.indices = kec []) (her : wordBytes w er.indices = kec [0x80]) :
+    ∀ (i : Nat) (As : List AcctS), (∀ (k : Nat) (A : AcctS), As[k]? = some A → A.ok = true) →
+      SlabSound w (acctsW B L ins ec er i As) (fun r => r.length = As.length ∧
         ∀ (k : Nat) (A : AcctS) (o : AOut), As[k]? = some A → r[k]? = some o →
           AcctFacts w A (B.pB (i + k)) (B.pA (i + k)) ins o)
   | _, [], _ => SlabSound.pure w _ ⟨rfl, fun _ _ _ h => by simp at h⟩
   | i, A :: As, hA => by
     unfold acctsW
-    apply (acctW_sound w A _ _ (by simpa using hA 0 A rfl) ins ec er hec her).step; intro o ho
-    apply (acctsW_sound w B ins ec er hec her (i + 1) As (fun k A' h => by
-      have := hA (k + 1) A' (by simpa using h); rwa [show i + (k + 1) = i + 1 + k by omega] at this)).step
+    apply (acctW_sound w L hL A (B.pB i) (B.pA i) (hA 0 A rfl) (pathIn_nibs _ _ _) (pathIn_nibs _ _ _) ins ec er hec her).step
+    intro o ho
+    apply (acctsW_sound w B L hL ins ec er hec her (i + 1) As (fun k A' h => hA (k + 1) A' (by simpa using h))).step
     intro r ⟨hl, hr⟩
     refine SlabSound.pure w _ ⟨by simp [hl], fun k A' o' h1 h2 => ?_⟩
     cases k with
@@ -441,18 +458,18 @@ theorem flatMap_congr' {α β : Type} : ∀ {l : List α} {f g : α → List β}
   | a :: l, f, g, h => by
     simp only [List.flatMap_cons, h a (by simp), flatMap_congr' (l := l) (fun x hx => h x (by simp [hx]))]
 
-theorem stateBody_sound (w : Nat → BitVec 64) (B : BlockS) (hB : B.ok = true) (pub : WVec 8) :
-    SlabSound w (stateBody B pub) (fun _ => StateOk B w (pub.words.map (·.val w))) := by
+theorem stateBody_sound (w : Nat → BitVec 64) (B : BlockS) (hB : B.ok = true) (L : List Entry) (hL : LanesHold w L)
+    (pub : WVec 8) : SlabSound w (stateBody B L pub) (fun _ => StateOk B w (pub.words.map (·.val w))) := by
   simp only [BlockS.ok, Bool.and_eq_true, List.all_eq_true, List.mem_range, decide_eq_true_eq] at hB
-  obtain ⟨⟨⟨⟨hacc, htB⟩, htA⟩, hsym⟩, hnd⟩ := hB
-  obtain ⟨hOkB, hnB, hhB, hbB⟩ := treeOk_some htB
-  obtain ⟨hOkA, hnA, hhA, hbA⟩ := treeOk_some htA
+  obtain ⟨⟨⟨⟨⟨hacc, htB⟩, htA⟩, hsym⟩, hnd⟩, _⟩ := hB
+  obtain ⟨hnB, hhB, hbB⟩ := treeOk_some htB
+  obtain ⟨hnA, hhA, hbA⟩ := treeOk_some htA
   unfold stateBody
   apply (keccakLayW_bytes w [] trivial).step; intro ec hec
   simp only [List.flatMap_nil] at hec
   apply (keccakLayW_bytes w [.c [0x80]] ⟨trivial, trivial⟩).step; intro er her
   simp only [List.flatMap_cons, List.flatMap_nil, Seg.eval, List.append_nil] at her
-  apply (acctsW_sound w B (insOf B.nIns) ec er hec her 0 B.accts (fun k A h => by
+  apply (acctsW_sound w B L hL (insOf B.nIns) ec er hec her 0 B.accts (fun k A h => by
     have hk : k < B.accts.length := (List.getElem?_eq_some_iff.mp h).1
     have hA : B.acct k = A := by simp [BlockS.acct, List.getD_eq_getElem?_getD, h]
     simpa [hA] using hacc k hk)).step
@@ -467,7 +484,7 @@ theorem stateBody_sound (w : Nat → BitVec 64) (B : BlockS) (hB : B.ok = true) 
     have h1 : B.accts[i]? = some (B.acct i) := by simp [BlockS.acct, List.getD_eq_getElem?_getD, hi]
     simpa using hr i (B.acct i) (oAt i) h1 (hro i hi)
   have hk4 : ∀ i, i < B.accts.length → (B.acct i).key.length = 4 := fun i hi => by
-    have := hacc i hi; simp only [AcctS.ok, Bool.and_eq_true, decide_eq_true_eq] at this; exact this.1.1.1.1.1
+    have := hacc i hi; simp only [AcctS.ok, Bool.and_eq_true, decide_eq_true_eq] at this; exact this.1.1.1
   let valB : Nat → Raw := fun i => acctVal ((B.acct i).nB w ins) ((B.acct i).bB w ins)
     (wordBytes w (oAt i).sB.indices) ((B.acct i).cB w ins)
   let valA : Nat → Raw := fun i => if (B.acct i).extra then valB i else
@@ -475,7 +492,7 @@ theorem stateBody_sound (w : Nat → BitVec 64) (B : BlockS) (hB : B.ok = true) 
   let lfB : Nat → Node := fun i => .leaf (B.pB i) (valB i)
   let lfA : Nat → Node := fun i => .leaf (B.pA i) (valA i)
   let sb := baseOf ins B.ho
-  apply (OT.digW_sound w sb _ lfB B.tB hOkB (fun i hi => by
+  apply (digT_sound w L hL sb _ lfB B.tB hnB (fun i hi => by
     have h := hbB i hi
     simp only [Bool.and_eq_true, decide_eq_true_eq, Bool.or_eq_true] at h
     simp only [hro i h.1, Option.map_some, Option.getD_some]
@@ -485,7 +502,7 @@ theorem stateBody_sound (w : Nat → BitVec 64) (B : BlockS) (hB : B.ok = true) 
       · exact ((hfo i h.1).2 hx).2.2.2.1 h'
     · exact ((hfo i h.1).1 hx).2.1)).step
   intro rB ⟨_, hHB⟩
-  apply (OT.digW_sound w sb _ lfA B.tA hOkA (fun i hi => by
+  apply (digT_sound w L hL sb _ lfA B.tA hnA (fun i hi => by
     have h := hbA i hi
     simp only [Bool.and_eq_true, decide_eq_true_eq, Bool.or_eq_true] at h
     simp only [hro i h.1, Option.map_some, Option.getD_some]
@@ -715,23 +732,37 @@ theorem stateBody_sound (w : Nat → BitVec 64) (B : BlockS) (hB : B.ok = true) 
 
 #assert_std_axioms stateBody_sound
 
-theorem stateM_sound (w : Nat → BitVec 64) (B : BlockS) (hB : B.ok = true) :
+theorem stateM_sound (w : Nat → BitVec 64) (B : BlockS) (hB : B.ok = true) (hL : LanesHold w B.lanes) :
     SlabSoundPub w (stateM B) (fun pub => pub.vals w) (fun pub => StateOk B w (pub.words.map (·.val w))) := by
   unfold stateM
   refine SlabSoundPub.then_priv (allocPubVec_pubSound w 8) ?_ (fun _ _ => ?_) ?_
   · intro pub s
     exact (Sym.NoPub.bind (Sym.NoPub.of (allocPrivVec_pubIoRev _)) fun _ =>
-      Sym.NoPub.bind (stateBody_noPub B pub) fun _ => Sym.NoPub.pure _) s
+      Sym.NoPub.bind (Sym.NoPub.of (allocPrivVec_pubIoRev _)) fun _ =>
+      Sym.NoPub.bind (stateBody_noPub B _ pub) fun _ => Sym.NoPub.pure _) s
   · simp only [SlabM.run_bind, SlabM.run_pure]
   · intro pub _
-    exact (allocPrivVec_sound w _).step fun _ _ => (stateBody_sound w B hB pub).step fun _ h =>
+    exact (allocPrivVec_sound w _).step fun _ _ => (allocPrivVec_sound w _).step fun _ _ =>
+      (stateBody_sound w B hB _ hL pub).step fun _ h =>
       SlabSound.pure w pub (P := fun r : WVec 8 => StateOk B w (r.words.map (·.val w))) h
 
-/-- **What an accepted state circuit says.** Who discharges `hB`: the emitter, which writes the
-circuit of `B` only when `B.ok` evaluates to `true`. -/
+/-- **What an accepted state circuit says.** Its template blocks give every lane's `Fact`
+(`NodeTmpl.lanesHold_of_blocks`), and its own rows tie them to the input words.
+
+Who discharges `hB`: the emitter, which writes the circuit of `B` only when `B.ok` evaluates to
+`true` (which includes `NodeTmpl.Entry.ok` of every template the block uses). -/
 theorem state_proved (B : BlockS) (hB : B.ok = true) {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
     (hsat : (stateCircuit B).Sat pubIo w) : StateOk B w pubIo := by
-  obtain ⟨hpub, h⟩ := SlabM.run_sound (stateM_sound w B hB) hsat
+  obtain ⟨hio, hblk, hand, hmul, hrd⟩ := (sat_iff_blocks _ pubIo w).1 hsat
+  have hok : ∀ e ∈ B.lanes, e.ok = true := by
+    have := hB
+    simp only [BlockS.ok, Bool.and_eq_true, List.all_eq_true] at this
+    exact this.2
+  have hL : LanesHold w B.lanes :=
+    lanesHold_of_blocks w (8 + B.nIns) B.lib hok (fun e he => hblk e.block (List.mem_map_of_mem he))
+  have hflat : (SlabM.build (stateM B)).Sat pubIo w :=
+    (sat_iff_blocks _ pubIo w).2 ⟨hio, fun b hb => by simp [SlabM.build, SlabSt.toCircuit] at hb, hand, hmul, hrd⟩
+  obtain ⟨hpub, h⟩ := SlabM.run_sound (stateM_sound w B hB hL) hflat
   rw [hpub]; exact h
 
 #assert_std_axioms state_proved
