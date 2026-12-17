@@ -843,4 +843,179 @@ theorem runAt_eq (t pre : List F) (tb wb n p len : UInt64) (htb : tb.toNat = t.l
 
 end runs
 
+/-! ## The weight of the six lists -/
+
+section wlists
+
+variable {env : Env F} (hw : WordsOk env.w)
+include hw
+
+omit hw in
+/-- The table entry the word kinds read: `Σ_{b<64} eq(r_<6, b) eq(ρ_<6, b)`. -/
+theorem tab126 (t pre : List F) (tb wb : UInt64) (htb : tb.toNat = t.length)
+    (hlen : t.length + 8192 + pre.length < 2 ^ 64) :
+    (Ops.get (t ++ tableList (vec env.x 0 6) (vec env.x wb 6) 4096 ++ pre) (tb + 2 * 63) : Model env) =
+      sumTo (fun b => mul (eqVec (vec env.x 0 6) b) (eqVec (vec env.x wb 6) b)) 64 := by
+  have h126 : ((2 : UInt64) * 63).toNat = 126 := rfl
+  have hi : (tb + 2 * 63).toNat = t.length + 2 * 63 := by
+    rw [u_add (by rw [htb, h126]; omega), htb, h126]
+  obtain ⟨g1, -⟩ := tableList_get (vec env.x 0 6) (vec env.x wb 6) 4096 63 (by decide)
+  rw [get_def, hi, List.append_assoc, getD_append_right,
+    getD_append_left _ _ _ (by rw [tableList_length]; omega), g1]
+  unfold tabA
+  exact sumTo_congr _ (fun b hb => by rw [ite_eq_left_of (by omega), Nat.zero_add])
+
+theorem listAt_w0 (t : List F) (tb wb n bV kV : UInt64) (rb : List F) :
+    (listAt (H := Model env) false t tb wb n 0 bV kV : F) =
+      (decode env.w).contrib .legacyEqual (vec env.x bV kV) rb (vec env.x wb n) := by
+  unfold listAt
+  simp only [show ((0 : UInt64) == 0) = true from rfl, ite_true, Bool.false_eq_true, ite_false]
+  rw [sum_eq, cnt_toNat 0 (by decide)]
+  simp only [UInt64.reduceToNat, Wiring.contrib]
+  rw [show (decode env.w).equal = (List.range (cntN env.w 0)).map fun k =>
+      (wd env.w (10 + 2 * k), wd env.w (10 + 2 * k + 1)) from rfl, sumIdx_rangeMap]
+  apply sumTo_congr
+  intro k hk
+  have hk' := k_lt hw 0 (by decide) k hk
+  have h1 := rdk (env := env) 10 2 1 10 rfl k (by omega) (by simp only [UInt64.reduceToNat]; omega)
+  have h0 := rdk0 (env := env) 10 2 10 rfl k (by omega) (by simp only [UInt64.reduceToNat]; omega)
+  simp only [UInt64.reduceToNat] at h0 h1
+  rw [mul_def, add_def, eq_def, eq_def, eq_def, h0, h1, u_ofNat (by omega)]
+
+theorem listAt_w1 (t : List F) (tb wb n bV kV : UInt64) (rb : List F) :
+    (listAt (H := Model env) false t tb wb n 1 bV kV : F) =
+      (decode env.w).contrib .legacyFixed (vec env.x bV kV) rb (vec env.x wb n) := by
+  unfold listAt
+  simp only [show ((1 : UInt64) == 0) = false from rfl, show ((1 : UInt64) == 1) = true from rfl,
+    ite_true, Bool.false_eq_true, ite_false]
+  rw [sum_eq, cnt_toNat 1 (by decide)]
+  simp only [UInt64.reduceToNat, Wiring.contrib]
+  rw [show (decode env.w).fixed = (List.range (cntN env.w 1)).map fun k =>
+      (wd env.w (oFxN env.w + 2 * k), decide (wd env.w (oFxN env.w + 2 * k + 1) ≠ 0)) from rfl,
+    sumIdx_rangeMap]
+  apply sumTo_congr
+  intro k hk
+  have hk' := k_lt hw 1 (by decide) k hk
+  have hb := oSt_lt hw
+  have h0 := rdk0 (env := env) (oFx (Model env)) 2 _ (oFx_toNat hw) k (by omega)
+    (by simp only [UInt64.reduceToNat]; unfold oStN oSfN oScN oFwN oWcN at hb; omega)
+  simp only [UInt64.reduceToNat] at h0
+  rw [mul_def, eq_def, eq_def, h0, u_ofNat (by omega)]
+
+theorem listAt_w23 (t pre : List F) (tb wb n kV : UInt64) (htb : tb.toNat = t.length)
+    (hlen : t.length + 8192 + pre.length < 2 ^ 64) (hn : 6 ≤ n.toNat) :
+    (listAt (H := Model env) false (t ++ tableList (vec env.x 0 6) (vec env.x wb 6) 4096 ++ pre) tb wb n 2 6 kV : F) =
+      (decode env.w).contrib .wordCopies (vec env.x 6 kV) (vec env.x 0 6) (vec env.x wb n) ∧
+    (listAt (H := Model env) false (t ++ tableList (vec env.x 0 6) (vec env.x wb 6) 4096 ++ pre) tb wb n 3 6 kV : F) =
+      (decode env.w).contrib .fixedWords (vec env.x 6 kV) (vec env.x 0 6) (vec env.x wb n) := by
+  have hρ : 6 ≤ (vec env.x wb n).length := by rw [vec_length]; exact hn
+  have hS := tab126 (env := env) t pre tb wb htb hlen
+  have hword : ∀ x : Nat, runSum (vec env.x 0 6) (vec env.x wb n) (x * 64) 64 =
+      mul (sumTo (fun b => mul (eqVec (vec env.x 0 6) b) (eqVec (vec env.x wb 6) b)) 64)
+        (eqVec (vec env.x (wb + 6) (n - 6)) x) := by
+    intro x; rw [runSum_word _ _ _ hρ, rho_take wb n hn, rho_drop wb n hn]
+  have hb := oSt_lt hw
+  constructor
+  · unfold listAt
+    simp only [show ((2 : UInt64) == 0) = false from rfl, show ((2 : UInt64) == 1) = false from rfl,
+      show ((2 : UInt64) == 2) = true from rfl, ite_true, Bool.false_eq_true, ite_false]
+    rw [mul_def, hS, sum_eq, cnt_toNat 2 (by decide)]
+    simp only [UInt64.reduceToNat, Wiring.contrib]
+    rw [show (decode env.w).wordCopies = (List.range (cntN env.w 2)).map fun k =>
+        (wd env.w (oWcN env.w + 2 * k), wd env.w (oWcN env.w + 2 * k + 1)) from rfl, sumIdx_rangeMap,
+      ← sumTo_mul_left]
+    apply sumTo_congr
+    intro k hk
+    have hk' := k_lt hw 2 (by decide) k hk
+    have h0 := rdk0 (env := env) (oWc (Model env)) 2 _ (oWc_toNat hw) k (by omega)
+      (by simp only [UInt64.reduceToNat]; unfold oStN oSfN oScN oFwN at hb; omega)
+    have h1 := rdk (env := env) (oWc (Model env)) 2 1 _ (oWc_toNat hw) k (by omega)
+      (by simp only [UInt64.reduceToNat]; unfold oStN oSfN oScN oFwN at hb; omega)
+    simp only [UInt64.reduceToNat] at h0 h1
+    rw [mul_def, add_def, eq_def, eq_def, eq_def, h0, h1, u_ofNat (by omega), hword, hword]
+    field_alg
+  · unfold listAt
+    simp only [show ((3 : UInt64) == 0) = false from rfl, show ((3 : UInt64) == 1) = false from rfl,
+      show ((3 : UInt64) == 2) = false from rfl, show ((3 : UInt64) == 3) = true from rfl,
+      ite_true, Bool.false_eq_true, ite_false]
+    rw [mul_def, hS, sum_eq, cnt_toNat 3 (by decide)]
+    simp only [UInt64.reduceToNat, Wiring.contrib]
+    rw [show (decode env.w).fixedWords = (List.range (cntN env.w 3)).map fun k =>
+        (wd env.w (oFwN env.w + 2 * k), wd env.w (oFwN env.w + 2 * k + 1)) from rfl, sumIdx_rangeMap,
+      ← sumTo_mul_left]
+    apply sumTo_congr
+    intro k hk
+    have hk' := k_lt hw 3 (by decide) k hk
+    have h0 := rdk0 (env := env) (oFw (Model env)) 2 _ (oFw_toNat hw) k (by omega)
+      (by simp only [UInt64.reduceToNat]; unfold oStN oSfN oScN at hb; omega)
+    simp only [UInt64.reduceToNat] at h0
+    rw [mul_def, eq_def, eq_def, h0, u_ofNat (by omega), hword]
+    field_alg
+
+theorem listAt_w45 (hok : (decode env.w).ok) (t pre : List F) (tb wb n kV : UInt64) (htb : tb.toNat = t.length)
+    (hlen : t.length + 8192 + pre.length < 2 ^ 64) (hn : 6 ≤ n.toNat) :
+    (listAt (H := Model env) false (t ++ tableList (vec env.x 0 6) (vec env.x wb 6) 4096 ++ pre) tb wb n 4 6 kV : F) =
+      (decode env.w).contrib .subwordCopies (vec env.x 6 kV) (vec env.x 0 6) (vec env.x wb n) ∧
+    (listAt (H := Model env) false (t ++ tableList (vec env.x 0 6) (vec env.x wb 6) 4096 ++ pre) tb wb n 5 6 kV : F) =
+      (decode env.w).contrib .subwordFixed (vec env.x 6 kV) (vec env.x 0 6) (vec env.x wb n) := by
+  have hb := oSt_lt hw
+  obtain ⟨-, -, -, -, -, hsc, hsf, -⟩ := hok
+  constructor
+  · unfold listAt
+    simp only [show ((4 : UInt64) == 0) = false from rfl, show ((4 : UInt64) == 1) = false from rfl,
+      show ((4 : UInt64) == 2) = false from rfl, show ((4 : UInt64) == 3) = false from rfl,
+      show ((4 : UInt64) == 4) = true from rfl, ite_true, Bool.false_eq_true, ite_false]
+    rw [sum_eq, cnt_toNat 4 (by decide)]
+    simp only [UInt64.reduceToNat, Wiring.contrib]
+    rw [show (decode env.w).subwordCopies = (List.range (cntN env.w 4)).map fun k =>
+        (wd env.w (oScN env.w + 3 * k), wd env.w (oScN env.w + 3 * k + 1), wd env.w (oScN env.w + 3 * k + 2))
+        from rfl, sumIdx_rangeMap]
+    apply sumTo_congr
+    intro k hk
+    have hk' := k_lt hw 4 (by decide) k hk
+    have hmem := hsc _ (List.mem_map.mpr ⟨k, List.mem_range.mpr hk, rfl⟩)
+    simp only at hmem
+    have h0 := rdk0 (env := env) (oSc (Model env)) 3 _ (oSc_toNat hw) k (by omega)
+      (by simp only [UInt64.reduceToNat]; unfold oStN oSfN at hb; omega)
+    have h1 := rdk (env := env) (oSc (Model env)) 3 1 _ (oSc_toNat hw) k (by omega)
+      (by simp only [UInt64.reduceToNat]; unfold oStN oSfN at hb; omega)
+    have h2 := rdk (env := env) (oSc (Model env)) 3 2 _ (oSc_toNat hw) k (by omega)
+      (by simp only [UInt64.reduceToNat]; unfold oStN oSfN at hb; omega)
+    simp only [UInt64.reduceToNat] at h0 h1 h2
+    rw [mul_def, add_def, eq_def, runAt_eq t pre _ wb n _ _ htb hlen hn (by rw [h2]; exact hmem.1)
+        (by rw [h2]; exact hmem.2.1),
+      runAt_eq t pre _ wb n _ _ htb hlen hn (by rw [h2]; exact hmem.1) (by rw [h2]; exact hmem.2.1),
+      h0, h1, h2, u_ofNat (by omega)]
+  · unfold listAt
+    simp only [show ((5 : UInt64) == 0) = false from rfl, show ((5 : UInt64) == 1) = false from rfl,
+      show ((5 : UInt64) == 2) = false from rfl, show ((5 : UInt64) == 3) = false from rfl,
+      show ((5 : UInt64) == 4) = false from rfl, ite_true, Bool.false_eq_true, ite_false]
+    rw [sum_eq, cnt_toNat 5 (by decide)]
+    simp only [UInt64.reduceToNat, Wiring.contrib]
+    rw [show (decode env.w).subwordFixed = (List.range (cntN env.w 5)).map fun k =>
+        (wd env.w (oSfN env.w + 3 * k), wd env.w (oSfN env.w + 3 * k + 1), wd env.w (oSfN env.w + 3 * k + 2))
+        from rfl, sumIdx_rangeMap]
+    apply sumTo_congr
+    intro k hk
+    have hk' := k_lt hw 5 (by decide) k hk
+    have hmem := hsf _ (List.mem_map.mpr ⟨k, List.mem_range.mpr hk, rfl⟩)
+    simp only at hmem
+    have h0 := rdk0 (env := env) (oSf (Model env)) 3 _ (oSf_toNat hw) k (by omega)
+      (by simp only [UInt64.reduceToNat]; unfold oStN at hb; omega)
+    have h2 := rdk (env := env) (oSf (Model env)) 3 2 _ (oSf_toNat hw) k (by omega)
+      (by simp only [UInt64.reduceToNat]; unfold oStN at hb; omega)
+    simp only [UInt64.reduceToNat] at h0 h2
+    rw [mul_def, eq_def, runAt_eq t pre _ wb n _ _ htb hlen hn (by rw [h2]; exact hmem.1)
+        (by rw [h2]; exact hmem.2.1), h0, h2, u_ofNat (by omega)]
+
+end wlists
+
+/-! ## One block's weight -/
+
+theorem stridedSide_count_le_one (rk rb ρ : List F) (start st st' count width : Nat) (h : count ≤ 1) :
+    WiringSums.stridedSide rk rb ρ start st count width = WiringSums.stridedSide rk rb ρ start st' count width := by
+  unfold WiringSums.stridedSide
+  exact sumTo_congr _ (fun k hk => by rw [show k = 0 by omega, Nat.zero_mul, Nat.zero_mul])
+
+
 end Dsig.Verifier.WiringCEval
