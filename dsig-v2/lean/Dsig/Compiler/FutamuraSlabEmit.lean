@@ -296,7 +296,7 @@ private theorem bv_sub_of_add {a b c : BitVec 64} (h : c = a + b) : a = c - b :=
     have h1 : 2 ^ 64 - b.toNat + (a.toNat + b.toNat - 2 ^ 64) = a.toNat := by omega
     rw [h1, Nat.mod_eq_of_lt ha]
 
-private def Add64Eq (x y s : BitVec 64) : Prop :=
+def Add64Eq (x y s : BitVec 64) : Prop :=
   let cin := x ^^^ y ^^^ s
   (((y ^^^ s) <<< 1) &&& ((x ^^^ s) <<< 1)) ^^^ (cin <<< 1) ^^^ cin = 0#64
 
@@ -306,7 +306,7 @@ private def addCarryBit (x y : BitVec 64) : Nat → Bool
     let c := addCarryBit x y i
     ((x.getLsbD i ^^ c) && (y.getLsbD i ^^ c)) ^^ c
 
-private theorem add64_sound {x y s : BitVec 64} (h : Add64Eq x y s) : s = x + y := by
+theorem add64_sound {x y s : BitVec 64} (h : Add64Eq x y s) : s = x + y := by
   let cin := x ^^^ y ^^^ s
   have hbit : ∀ i, i < 64 →
       ((((y ^^^ s) <<< 1).getLsbD i && ((x ^^^ s) <<< 1).getLsbD i) ^^
@@ -378,7 +378,7 @@ private theorem add64_sound {x y s : BitVec 64} (h : Add64Eq x y s) : s = x + y 
   apply BitVec.eq_of_toNat_eq
   rw [BitVec.toNat_add, h64, Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt s.isLt]
 
-private theorem add64_complete (x y : BitVec 64) : Add64Eq x y (x + y) := by
+theorem add64_complete (x y : BitVec 64) : Add64Eq x y (x + y) := by
   let s' : BitVec 64 := bitVec64OfFn fun i =>
     x.getLsbD i ^^ y.getLsbD i ^^ addCarryBit x y i
   have hcin : ∀ i, i < 64 → (x ^^^ y ^^^ s').getLsbD i = addCarryBit x y i := by
