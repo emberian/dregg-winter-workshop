@@ -48,12 +48,12 @@ theorem p256EcdsaCfgA_wf : p256EcdsaCfgA.WF where
 
 set_option maxHeartbeats 4000000 in
 theorem p256EcdsaCfgA_pre : p256EcdsaCfgA.Pre where
-  i := by decide +kernel
-  kd := by decide +kernel
-  ka := by decide +kernel
-  kg := by decide +kernel
-  chl := by decide +kernel
-  wa := by decide +kernel
+  i := ECfg.pre_i _
+  kd := ECfg.pre_kd _
+  ka := ECfg.pre_ka _
+  kg := ECfg.pre_kg _
+  chl := ECfg.pre_chl _
+  wa := ECfg.pre_wa _ (by decide +kernel)
   finLive := by decide +kernel
   keyLive := by decide +kernel
   keyLive1 := by decide +kernel
@@ -109,12 +109,12 @@ theorem p256EcdsaCfgAShared_wf : p256EcdsaCfgAShared.WF where
 
 set_option maxHeartbeats 4000000 in
 theorem p256EcdsaCfgAShared_pre : p256EcdsaCfgAShared.Pre where
-  i := by decide +kernel
-  kd := by decide +kernel
-  ka := by decide +kernel
-  kg := by decide +kernel
-  chl := by decide +kernel
-  wa := by decide +kernel
+  i := ECfg.pre_i _
+  kd := ECfg.pre_kd _
+  ka := ECfg.pre_ka _
+  kg := ECfg.pre_kg _
+  chl := ECfg.pre_chl _
+  wa := ECfg.pre_wa _ (by decide +kernel)
   finLive := by decide +kernel
   keyLive := by decide +kernel
   keyLive1 := by decide +kernel

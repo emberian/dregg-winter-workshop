@@ -318,12 +318,12 @@ theorem p256EcdsaCfg_wf : p256EcdsaCfg.WF where
 
 set_option maxHeartbeats 2000000 in
 theorem p256EcdsaCfg_pre : p256EcdsaCfg.Pre where
-  i := by decide +kernel
-  kd := by decide +kernel
-  ka := by decide +kernel
-  kg := by decide +kernel
-  chl := by decide +kernel
-  wa := by decide +kernel
+  i := ECfg.pre_i _
+  kd := ECfg.pre_kd _
+  ka := ECfg.pre_ka _
+  kg := ECfg.pre_kg _
+  chl := ECfg.pre_chl _
+  wa := ECfg.pre_wa _ (by decide +kernel)
   finLive := by decide +kernel
   keyLive := by decide +kernel
   keyLive1 := by decide +kernel
