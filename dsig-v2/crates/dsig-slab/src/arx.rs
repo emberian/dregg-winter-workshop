@@ -5,9 +5,11 @@
 //!
 //! An [`ArxProgram`] is the bytes Lean emits for a `Dsig.Compiler.Arx.Prog w`
 //! (`/dsig-v2/lean/Dsig/Compiler/Arx.lean`, `encode`): a straight-line program over `w`-bit
-//! registers (`w` 32 or 64) of additions modulo `2^w` (`add`, `addc`), affine maps (`lin`: a
-//! constant XOR rotated and shifted registers), `(r_i AND r_j) XOR r_k` (`andx`), the low and high
-//! words of an integer product (`mul`, `mulhi`, `w = 64`) and a committed copy (`copy`). Lean's
+//! registers (`w` 32 or 64) of additions modulo `2^w` (`add`, `addc`), subtractions (`sub`),
+//! unsigned comparisons as a word `0` or `1` (`ltu`), affine maps (`lin`: a constant XOR rotated
+//! and shifted registers; `andc`: a register AND a constant; `sar`: an arithmetic shift right),
+//! `(r_i AND r_j) XOR r_k` (`andx`), the low and high words of an integer product (`mul`, `mulhi`,
+//! `w = 64`) and a committed copy (`copy`). Lean's
 //! `rel_sound` says what [`ArxCo`] proves: for every instance, the committed words are in
 //! `Rel p`, so the output words are `p.eval` of the input words.
 //!
@@ -44,6 +46,9 @@
 //! `A_k & B_k = C_k` on `w` bits with `A_k`, `B_k`, `C_k` affine in the slot:
 //!
 //! * addition `x + y` with carries `c`, `L = c << 1`: `A = x ^ L`, `B = y ^ L`, `C = c ^ L`;
+//! * `sub i j` and `ltu i j`, the sum `x + !y + 1` with carries `c`, `L = (c << 1) ^ 1`:
+//!   `A = x ^ L`, `B = !y ^ L`, `C = c ^ L` (Lean `carry1Ok`); the register is
+//!   `x ^ !y ^ L = x - y`, or `(c >> (w - 1)) ^ 1`, which is `1` exactly when `x < y`;
 //! * `andx i j k` with value `z`: `A = r_i`, `B = r_j`, `C = z`;
 //! * `copy i` with word `z`: `A = B = 0`, `C = z ^ r_i`;
 //! * `mul i j`, `mulhi i j`: no relation here (`A = B = C = 0`): the register is its advice word,
@@ -158,11 +163,19 @@ pub enum ArxOp {
     MulHi(usize, usize),
     /// The register, committed as its advice word.
     Copy(usize),
+    /// `r_i - r_j`, the sum `r_i + !r_j + 1`; its advice word is that sum's carries.
+    Sub(usize, usize),
+    /// `1` when `r_i < r_j` unsigned, else `0`; its advice word is the carries of `r_i + !r_j + 1`.
+    Ltu(usize, usize),
+    /// `r_i & c`: linear, no advice.
+    AndC(usize, u64),
+    /// `r_i` shifted right arithmetically by `k < w`: linear, no advice.
+    Sar(usize, u32),
 }
 
 impl ArxOp {
     fn advised(&self) -> bool {
-        !matches!(self, ArxOp::Lin(..))
+        !matches!(self, ArxOp::Lin(..) | ArxOp::AndC(..) | ArxOp::Sar(..))
     }
 }
 
@@ -200,6 +213,14 @@ fn mask(w: usize) -> u64 {
 }
 
 impl Sh {
+    /// `x` (of `w` bits) shifted right arithmetically by `k < w` (Lean `BitVec.sshiftRight`).
+    #[inline]
+    pub(crate) fn sar(x: u64, k: u32, w: usize) -> u64 {
+        let m = mask(w);
+        let fill = if (x >> (w - 1)) & 1 == 1 { m & !(m >> k) } else { 0 };
+        (x >> k) | fill
+    }
+
     #[inline]
     fn apply(self, x: u64, w: usize) -> u64 {
         let m = mask(w);
@@ -351,6 +372,27 @@ impl ArxProgram {
                     if tag == 4 { ArxOp::Mul(i, j) } else { ArxOp::MulHi(i, j) }
                 }
                 6 => ArxOp::Copy(reg(cur.u32()?)?),
+                7 | 8 => {
+                    let i = reg(cur.u32()?)?;
+                    let j = reg(cur.u32()?)?;
+                    if tag == 7 { ArxOp::Sub(i, j) } else { ArxOp::Ltu(i, j) }
+                }
+                9 => {
+                    let i = reg(cur.u32()?)?;
+                    let c = cur.u64()?;
+                    if c & !m != 0 {
+                        return Err(ArxError::Malformed("constant wider than the registers"));
+                    }
+                    ArxOp::AndC(i, c)
+                }
+                10 => {
+                    let i = reg(cur.u32()?)?;
+                    let k = cur.u32()?;
+                    if k >= width {
+                        return Err(ArxError::Malformed("shift amount"));
+                    }
+                    ArxOp::Sar(i, k as u32)
+                }
                 _ => return Err(ArxError::Malformed("op tag")),
             };
             ops.push(op);
@@ -518,6 +560,10 @@ impl ArxProgram {
                 ArxOp::Mul(i, j) => regs[*i].wrapping_mul(regs[*j]),
                 ArxOp::MulHi(i, j) => ((regs[*i] as u128 * regs[*j] as u128) >> 64) as u64,
                 ArxOp::Copy(i) => regs[*i],
+                ArxOp::Sub(i, j) => regs[*i].wrapping_sub(regs[*j]) & m,
+                ArxOp::Ltu(i, j) => u64::from(regs[*i] < regs[*j]),
+                ArxOp::AndC(i, c) => regs[*i] & c,
+                ArxOp::Sar(i, k) => Sh::sar(regs[*i], *k, w),
             };
             regs.push(v);
         }
@@ -542,12 +588,21 @@ impl ArxProgram {
             let over = if self.width == 64 { (s < x) as u64 } else { ((x + y) >> 32) & 1 };
             (into >> 1) | (over << (self.width - 1))
         };
+        // The carries of `x + y + 1` (a difference or comparison with `y = !r_j`).
+        let carries1 = |x: u64, y: u64| -> u64 {
+            let full = x as u128 + y as u128 + 1;
+            let s = (full as u64) & m;
+            let into = (s ^ x ^ y) & m;
+            let over = ((full >> self.width) & 1) as u64;
+            (into >> 1) | (over << (self.width - 1))
+        };
         let mut out = inputs.to_vec();
         for (n, op) in self.ops.iter().enumerate() {
             match op {
                 ArxOp::Add(i, j) => out.push(carries(regs[*i], regs[*j])),
                 ArxOp::AddC(i, c) => out.push(carries(regs[*i], *c)),
-                ArxOp::Lin(..) => {}
+                ArxOp::Sub(i, j) | ArxOp::Ltu(i, j) => out.push(carries1(regs[*i], !regs[*j] & m)),
+                ArxOp::Lin(..) | ArxOp::AndC(..) | ArxOp::Sar(..) => {}
                 ArxOp::AndX(i, j, _) => out.push(regs[*i] & regs[*j]),
                 // The register itself.
                 ArxOp::Mul(..) | ArxOp::MulHi(..) | ArxOp::Copy(..) => out.push(regs[self.inputs + n]),
@@ -573,6 +628,10 @@ impl ArxProgram {
                 ArxOp::Lin(c, ts) => ts.iter().fold(*c, |acc, &(r, s)| acc ^ s.apply(regs[r], w)),
                 ArxOp::AndX(_, _, k) => adv[a] ^ regs[*k],
                 ArxOp::Mul(..) | ArxOp::MulHi(..) | ArxOp::Copy(..) => adv[a],
+                ArxOp::Sub(i, j) => regs[*i] ^ (!regs[*j] & m) ^ ((adv[a] << 1) & m) ^ 1,
+                ArxOp::Ltu(..) => ((adv[a] >> (w - 1)) & 1) ^ 1,
+                ArxOp::AndC(i, c) => regs[*i] & c,
+                ArxOp::Sar(i, k) => Sh::sar(regs[*i], *k, w),
             };
             regs.push(v);
         }
@@ -603,7 +662,11 @@ impl ArxProgram {
                 ArxOp::AndX(i, j, _) => [regs[*i], regs[*j], adv[a]],
                 ArxOp::Copy(i) => [0, 0, adv[a] ^ regs[*i]],
                 ArxOp::Mul(..) | ArxOp::MulHi(..) => [0, 0, 0],
-                ArxOp::Lin(..) => unreachable!(),
+                ArxOp::Sub(i, j) | ArxOp::Ltu(i, j) => {
+                    let l = ((adv[a] << 1) & m) ^ 1;
+                    [regs[*i] ^ l, (!regs[*j] & m) ^ l, adv[a] ^ l]
+                }
+                ArxOp::Lin(..) | ArxOp::AndC(..) | ArxOp::Sar(..) => unreachable!(),
             };
         }
         let outs = &slot[self.inputs + self.advice..];
@@ -648,9 +711,11 @@ impl ArxProgram {
             }
             let pa = adv_at(a);
             match op {
-                ArxOp::Add(..) | ArxOp::AddC(..) => {
+                // A difference or comparison is `x + !y + 1`: up to constants, which only the
+                // receiver needs, its sides are an addition's.
+                ArxOp::Add(..) | ArxOp::AddC(..) | ArxOp::Sub(..) | ArxOp::Ltu(..) => {
                     let i = match op {
-                        ArxOp::Add(i, j) => {
+                        ArxOp::Add(i, j) | ArxOp::Sub(i, j) | ArxOp::Ltu(i, j) => {
                             seed(&wb, ek, a, &mut wr[j * w..(j + 1) * w]);
                             *i
                         }
@@ -674,7 +739,7 @@ impl ArxProgram {
                     seed(&wc, ek, a, &mut wr[i * w..(i + 1) * w]);
                 }
                 ArxOp::Mul(..) | ArxOp::MulHi(..) => {}
-                ArxOp::Lin(..) => unreachable!(),
+                ArxOp::Lin(..) | ArxOp::AndC(..) | ArxOp::Sar(..) => unreachable!(),
             }
         }
         let out_at = (self.inputs + self.advice) * w;
@@ -698,7 +763,7 @@ impl ArxProgram {
             }
             let a = self.advice_of[n];
             match &self.ops[n] {
-                ArxOp::Add(i, j) => {
+                ArxOp::Add(i, j) | ArxOp::Sub(i, j) => {
                     lo[i * w..(i + 1) * w].iter_mut().zip(v).for_each(|(x, &y)| *x ^= y);
                     lo[j * w..(j + 1) * w].iter_mut().zip(v).for_each(|(x, &y)| *x ^= y);
                     let pa = adv_at(a);
@@ -722,6 +787,20 @@ impl ArxProgram {
                 ArxOp::Mul(..) | ArxOp::MulHi(..) | ArxOp::Copy(..) => {
                     let pa = adv_at(a);
                     ws[pa..pa + w].iter_mut().zip(v).for_each(|(x, &y)| *x ^= y);
+                }
+                // Bit 0 is the top carry; the other bits are constants.
+                ArxOp::Ltu(..) => ws[adv_at(a) + w - 1] ^= v[0],
+                ArxOp::AndC(i, c) => {
+                    for (b, &y) in v.iter().enumerate() {
+                        if (c >> b) & 1 == 1 {
+                            lo[i * w + b] ^= y;
+                        }
+                    }
+                }
+                ArxOp::Sar(i, k) => {
+                    for (b, &y) in v.iter().enumerate() {
+                        lo[i * w + (b + *k as usize).min(w - 1)] ^= y;
+                    }
                 }
             }
         }

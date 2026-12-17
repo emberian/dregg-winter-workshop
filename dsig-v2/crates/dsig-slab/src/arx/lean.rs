@@ -17,7 +17,7 @@ use dsig_binfield::{BinExt, BinTranscript};
 use dsig_field::field::Field as _;
 
 use super::{
-    ArxCo, ArxError, ArxOp, ArxProof, LABEL_FINALS, LABEL_POSITIONS, LABEL_ROWS, LABEL_SKIP, LABEL_VALUE, Sh,
+    ArxCo, ArxError, ArxOp, ArxProof, LABEL_FINALS, LABEL_POSITIONS, LABEL_ROWS, LABEL_SKIP, LABEL_VALUE, Sh, mask,
 };
 use crate::hidden::Algebra;
 use crate::intmul_lean::{Arena, Labels, ONE_H, ZERO_H};
@@ -72,6 +72,10 @@ impl ArxCo<'_> {
                 ArxOp::Mul(i, j) => ([4, *i as u64, *j as u64, 0], 0),
                 ArxOp::MulHi(i, j) => ([5, *i as u64, *j as u64, 0], 0),
                 ArxOp::Copy(i) => ([6, *i as u64, 0, 0], 0),
+                ArxOp::Sub(i, j) => ([7, *i as u64, *j as u64, 0], c0[*i] ^ (!c0[*j] & mask(p.width)) ^ 1),
+                ArxOp::Ltu(i, j) => ([8, *i as u64, *j as u64, 0], 1),
+                ArxOp::AndC(i, c) => ([9, *i as u64, *c, 0], c0[*i] & c),
+                ArxOp::Sar(i, k) => ([10, *i as u64, u64::from(*k), 0], Sh::sar(c0[*i], *k, p.width)),
             };
             ops.extend(rec);
             c0.push(c);

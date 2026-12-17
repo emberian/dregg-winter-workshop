@@ -2,24 +2,33 @@
 # `Dsig.Compiler.Arx` — straight-line add-rotate-xor programs and the relation their coprocessor enforces
 
 A `Prog w` is a straight-line program over `w`-bit registers (`w = 32` for BLAKE3 and SHA-256,
-`w = 64` for SHA-512): addition modulo `2^w` of two registers or of a register and a constant, a
-constant XOR rotated and shifted registers, `(r_i ∧ r_j) ⊕ r_k`, the low and the high word of an
-integer product `r_i * r_j`, and a copy of a register into a committed word. Registers
+`w = 64` for SHA-512 and lifted RISC-V code): addition modulo `2^w` of two registers or of a
+register and a constant, subtraction, the unsigned comparison `r_i < r_j` as a word `0` or `1`, a
+constant XOR rotated and shifted registers, `(r_i ∧ r_j) ⊕ r_k`, `r_i ∧ c` for a constant `c`, an
+arithmetic shift right, the low and the high word of an integer product `r_i * r_j`, and a copy of
+a register into a committed word. Registers
 `0 .. inputs - 1` are the inputs, and op `n` writes register `inputs + n`. `Prog.eval` is what the
 program computes.
 
 ## What is committed, and the relation
 
 The `dsig-slab` coprocessor `ArxCo` (`dsig_slab::arx`) proves many instances of one program at
-once. Per instance it commits the input words, one **advice** word per addition (its carries: bit
-`b` is the carry out of bit `b`) and per AND (its value `r_i ∧ r_j`), and the output words; it
+once. Per instance it commits the input words, one **advice** word per addition, subtraction and
+comparison (its carries: bit `b` is the carry out of bit `b`) and per AND (its value `r_i ∧ r_j`),
+and the output words; it
 commits no other register. A `mul`, `mulhi` or `copy` op's advice word is its register's value.
 Given the advice, every register is a `GF(2)`-affine function of the inputs and the advice
-(`linOps`): a sum is `x ⊕ y ⊕ (c ≪ 1)`, an AND-XOR is `z ⊕ r_k`, a product word or a copy is its
-advice word. Every advised op has one relation on the committed words (`opOk`):
+(`linOps`): a sum is `x ⊕ y ⊕ (c ≪ 1)`, a difference `x ⊕ ¬y ⊕ (c ≪ 1) ⊕ 1`, a comparison
+`(c ≫ (w - 1)) ⊕ 1`, an AND-XOR is `z ⊕ r_k`, a product word or a copy is its advice word; `r_i ∧ c`
+and the arithmetic shift are linear in `r_i`. Every advised op has one relation on the committed
+words (`opOk`):
 
 * addition `x + y` with carry word `c`, `L = c ≪ 1`: `(x ⊕ L) ∧ (y ⊕ L) = c ⊕ L` on every bit
   (`c_b = maj(x_b, y_b, c_{b-1})`, Binius64's carry constraint);
+* subtraction `x - y` and comparison `x < y`, both the sum `x + ¬y + 1` with carry word `c`,
+  `L = (c ≪ 1) ⊕ 1` (`carry1Ok`): `(x ⊕ L) ∧ (¬y ⊕ L) = c ⊕ L`. The difference is that sum
+  (`carry1Ok_sub`); `x < y` exactly when the top carry is zero (`carry1Ok_ltu`, from
+  `BitVec.ult_eq_not_carry`);
 * AND with value word `z`: `x ∧ y = z`;
 * copy with word `z`: `z = x` (`ArxCo` checks it as it checks an output: `0 ∧ 0 = z ⊕ x`);
 * `mul i j` with word `lo`: `lo = x * y` modulo `2^w`; `mulhi i j` with word `hi`: `hi` is the high
@@ -44,7 +53,8 @@ lemma by `rel_sound` and the program's own evaluation theorem (`Sha512Arx.prog_e
 Little-endian: `"ARXP"`, `u32 1`, `u32 w`, `u32 inputs`, `u32 ops`, `u32 outputs`; then each op as
 a `u8` tag and its fields (`0 add i j`, `1 addc i c` with `c` a `u64`, `2 lin c n (reg, sh, k)^n` with `c` a `u64`
 with `sh` `0 id | 1 rotr | 2 shr | 3 shl` and `k` a `u8`, `3 andx i j k`, `4 mul i j`,
-`5 mulhi i j`, `6 copy i`; registers `u32`), then
+`5 mulhi i j`, `6 copy i`, `7 sub i j`, `8 ltu i j`, `9 andc i c` with `c` a `u64`, `10 sar i k`;
+registers and `k` `u32`), then
 the output registers as `u32`s.
 -/
 
@@ -83,6 +93,15 @@ inductive Op (w : Nat) where
   | mulhi (i j : Nat)
   /-- `r_i`, committed. One advice word: `r_i`. -/
   | copy (i : Nat)
+  /-- `r_i - r_j mod 2^w`, the sum `r_i + ¬r_j + 1`. One advice word: its carries. -/
+  | sub (i j : Nat)
+  /-- `1` when `r_i < r_j` as unsigned numbers, else `0`: one less the carry out of the top bit
+  of `r_i + ¬r_j + 1`. One advice word: the carries of that sum. -/
+  | ltu (i j : Nat)
+  /-- `r_i ∧ c`. No advice. -/
+  | andc (i : Nat) (c : BitVec w)
+  /-- `r_i` shifted right arithmetically by `k` (the sign bit copied in). No advice. -/
+  | sar (i k : Nat)
   deriving DecidableEq, Repr
 
 structure Prog (w : Nat) where
@@ -99,6 +118,9 @@ def linVal (vs : List (BitVec w)) (c : BitVec w) (ts : List (Nat × Sh)) : BitVe
 /-- The high word of the integer product. -/
 def mulHigh (x y : BitVec w) : BitVec w := BitVec.ofNat w (x.toNat * y.toNat / 2 ^ w)
 
+/-- `1` when `x < y` as unsigned numbers, else `0`. -/
+def ltWord (x y : BitVec w) : BitVec w := if x.ult y then 1 else 0
+
 def evalOp (vs : List (BitVec w)) : Op w → BitVec w
   | .add i j => vs.getD i 0 + vs.getD j 0
   | .addc i c => vs.getD i 0 + c
@@ -107,6 +129,10 @@ def evalOp (vs : List (BitVec w)) : Op w → BitVec w
   | .mul i j => vs.getD i 0 * vs.getD j 0
   | .mulhi i j => mulHigh (vs.getD i 0) (vs.getD j 0)
   | .copy i => vs.getD i 0
+  | .sub i j => vs.getD i 0 - vs.getD j 0
+  | .ltu i j => ltWord (vs.getD i 0) (vs.getD j 0)
+  | .andc i c => vs.getD i 0 &&& c
+  | .sar i k => (vs.getD i 0).sshiftRight k
 
 /-- The registers after running `ops` from `vs`. -/
 def evalOps : List (BitVec w) → List (Op w) → List (BitVec w)
@@ -121,7 +147,7 @@ def Prog.eval (p : Prog w) (inp : List (BitVec w)) : List (BitVec w) :=
 
 /-- Whether an op takes an advice word. -/
 def Op.advised : Op w → Bool
-  | .lin .. => false
+  | .lin .. | .andc .. | .sar .. => false
   | _ => true
 
 /-- The op's register as an affine function of the registers before it and its advice `a`. -/
@@ -131,20 +157,30 @@ def linOp (vs : List (BitVec w)) (a : BitVec w) : Op w → BitVec w
   | .lin c ts => linVal vs c ts
   | .andx _ _ k => a ^^^ vs.getD k 0
   | .mul .. | .mulhi .. | .copy _ => a
+  | .sub i j => (vs.getD i 0 ^^^ ~~~vs.getD j 0) ^^^ ((a <<< 1) ^^^ 1)
+  | .ltu .. => (a >>> (w - 1)) ^^^ 1
+  | .andc i c => vs.getD i 0 &&& c
+  | .sar i k => (vs.getD i 0).sshiftRight k
 
 /-- The carry relation of `x + y` with carry word `c`. -/
 def carryOk (x y c : BitVec w) : Prop :=
   ((x ^^^ (c <<< 1)) &&& (y ^^^ (c <<< 1))) ^^^ (c ^^^ (c <<< 1)) = 0
 
+/-- The carry relation of `x + y + 1` with carry word `c`: `L = (c ≪ 1) ⊕ 1`, the carry into
+bit 0 being one. -/
+def carry1Ok (x y c : BitVec w) : Prop :=
+  ((x ^^^ ((c <<< 1) ^^^ 1)) &&& (y ^^^ ((c <<< 1) ^^^ 1))) ^^^ (c ^^^ ((c <<< 1) ^^^ 1)) = 0
+
 /-- The AND relation the coprocessor checks for an advised op. -/
 def opOk (vs : List (BitVec w)) (a : BitVec w) : Op w → Prop
   | .add i j => carryOk (vs.getD i 0) (vs.getD j 0) a
   | .addc i c => carryOk (vs.getD i 0) c a
-  | .lin .. => True
+  | .lin .. | .andc .. | .sar .. => True
   | .andx i j _ => vs.getD i 0 &&& vs.getD j 0 = a
   | .mul i j => a = vs.getD i 0 * vs.getD j 0
   | .mulhi i j => a = mulHigh (vs.getD i 0) (vs.getD j 0)
   | .copy i => a = vs.getD i 0
+  | .sub i j | .ltu i j => carry1Ok (vs.getD i 0) (~~~vs.getD j 0) a
 
 /-- The registers given the inputs and the advice words (taken in op order). -/
 def linOps : List (BitVec w) → List (BitVec w) → List (Op w) → List (BitVec w)
@@ -239,6 +275,111 @@ theorem carries_ok (x y : BitVec w) : carryOk x y (carries x y) := by
       Nat.add_sub_cancel, carries_bit x y n (by omega), BitVec.carry_succ (n + 1)]
     cases x.getLsbD (n + 1) <;> cases y.getLsbD (n + 1) <;> cases BitVec.carry (n + 1) x y false <;> simp
 
+/-! ## The carry relation with carry-in one: subtraction and comparison -/
+
+theorem one_eq_ofBool : (1 : BitVec w) = (BitVec.ofBool true).setWidth w := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  cases i <;> simp [hi]
+
+theorem one_getLsbD (i : Nat) : (1 : BitVec w).getLsbD i = (decide (i = 0) && decide (i < w)) := by
+  rw [one_eq_ofBool, BitVec.getLsbD_setWidth]
+  cases i <;> simp [Bool.and_comm]
+
+/-- Bit `i` of a carry word satisfying `carry1Ok` is the carry out of bit `i` of `x + y + 1`. -/
+theorem carry1Ok_bits {x y c : BitVec w} (h : carry1Ok x y c) :
+    ∀ i, i < w → c.getLsbD i = BitVec.carry (i + 1) x y true := by
+  have key : ∀ i, i < w →
+      (((x.getLsbD i ^^ ((c <<< 1) ^^^ 1).getLsbD i) && (y.getLsbD i ^^ ((c <<< 1) ^^^ 1).getLsbD i)) ^^
+        (c.getLsbD i ^^ ((c <<< 1) ^^^ 1).getLsbD i)) = false := by
+    intro i hi
+    have := congrArg (fun v => BitVec.getLsbD v i) h
+    simpa [BitVec.getLsbD_xor, BitVec.getLsbD_and] using this
+  intro i
+  induction i with
+  | zero =>
+    intro hw
+    have hb := key 0 hw
+    have h0 : ((c <<< 1) ^^^ 1).getLsbD 0 = true := by simp [hw]
+    rw [h0] at hb
+    rw [bool_maj _ _ _ _ hb, BitVec.carry_succ, BitVec.carry_zero]
+  | succ n ih =>
+    intro hn
+    have hb := key (n + 1) hn
+    have hs : ((c <<< 1) ^^^ 1).getLsbD (n + 1) = c.getLsbD n := by
+      rw [BitVec.getLsbD_xor, BitVec.getLsbD_shiftLeft, one_getLsbD]
+      simp [hn, show n < w by omega]
+    rw [hs, ih (by omega)] at hb
+    rw [bool_maj _ _ _ _ hb, BitVec.carry_succ (n + 1)]
+
+
+/-- With its carry relation, `x ⊕ y ⊕ (c ≪ 1) ⊕ 1` is `x + y + 1` modulo `2^w`. -/
+theorem carry1Ok_sum {x y c : BitVec w} (h : carry1Ok x y c) :
+    (x ^^^ y) ^^^ ((c <<< 1) ^^^ 1) = x + y + 1 := by
+  have hb := carry1Ok_bits h
+  conv => rhs; rw [one_eq_ofBool]
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  rw [BitVec.getLsbD_add_add_bool hi, BitVec.getLsbD_xor, BitVec.getLsbD_xor, BitVec.getLsbD_xor,
+    BitVec.getLsbD_shiftLeft]
+  cases i with
+  | zero => simp [hi]
+  | succ n =>
+    have := hb n (by omega)
+    simp only [hi, decide_true, Bool.true_and, show ¬ (n + 1 < 1) by omega, decide_false,
+      Bool.not_false, Nat.add_sub_cancel, one_getLsbD, show n + 1 ≠ 0 by omega, decide_false,
+      Bool.false_and, Bool.xor_false]
+    rw [this, Bool.xor_assoc]
+
+/-- `sub`'s register: `x ⊕ ¬y ⊕ (c ≪ 1) ⊕ 1` is `x - y`. -/
+theorem carry1Ok_sub {x y c : BitVec w} (h : carry1Ok x (~~~y) c) :
+    (x ^^^ ~~~y) ^^^ ((c <<< 1) ^^^ 1) = x - y := by
+  rw [carry1Ok_sum h, BitVec.sub_eq_add_neg, BitVec.neg_eq_not_add, BitVec.add_assoc]
+  rfl
+
+/-- `ltu`'s register: one less the top carry of `x + ¬y + 1` is `x < y`. -/
+theorem carry1Ok_ltu {x y c : BitVec w} (h : carry1Ok x (~~~y) c) :
+    (c >>> (w - 1)) ^^^ 1 = ltWord x y := by
+  have hb := carry1Ok_bits h
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  have htop := hb (w - 1) (by omega)
+  rw [show w - 1 + 1 = w by omega] at htop
+  rw [ltWord, BitVec.ult_eq_not_carry]
+  cases i with
+  | zero =>
+    cases hcar : BitVec.carry w x (~~~y) true <;>
+      simp [htop, hcar, hi]
+  | succ n =>
+    have hge : c.getLsbD (w - 1 + (n + 1)) = false := BitVec.getLsbD_of_ge c _ (by omega)
+    cases BitVec.carry w x (~~~y) true <;>
+      simp [BitVec.getLsbD_xor, BitVec.getLsbD_ushiftRight, hge]
+
+/-- The carry word of `x + y + 1`: bit `i` is the carry out of bit `i`. -/
+def carries1 (x y : BitVec w) : BitVec w :=
+  (BitVec.ofBoolListLE ((List.range w).map fun i => BitVec.carry (i + 1) x y true)).setWidth w
+
+theorem carries1_bit (x y : BitVec w) (i : Nat) (hi : i < w) :
+    (carries1 x y).getLsbD i = BitVec.carry (i + 1) x y true := by
+  rw [carries1, BitVec.getLsbD_setWidth, BitVec.getLsbD_ofBoolListLE]
+  simp [hi, List.getD_eq_getElem?_getD]
+
+theorem carries1_ok (x y : BitVec w) : carry1Ok x y (carries1 x y) := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp only [BitVec.getLsbD_xor, BitVec.getLsbD_and, BitVec.getLsbD_shiftLeft, one_getLsbD,
+    carries1_bit x y i hi, hi, decide_true, Bool.true_and, Bool.and_true]
+  cases i with
+  | zero =>
+    simp only [BitVec.carry_succ, BitVec.carry_zero, Nat.zero_lt_one, decide_true, Bool.not_true,
+      Bool.false_and, Bool.false_xor]
+    cases x.getLsbD 0 <;> cases y.getLsbD 0 <;> simp [hi]
+  | succ n =>
+    simp only [show ¬ (n + 1 < 1) by omega, decide_false, Bool.not_false, Bool.true_and,
+      Nat.add_sub_cancel, carries1_bit x y n (by omega), BitVec.carry_succ (n + 1),
+      show (n + 1 = 0) = False by simp, decide_false, Bool.xor_false]
+    cases x.getLsbD (n + 1) <;> cases y.getLsbD (n + 1) <;> cases BitVec.carry (n + 1) x y true <;> simp
+
 /-! ## The multiplier's row gives both product ops -/
 
 /-- **One multiplier row `x * y = lo + 2^w hi` over the integers** makes `lo` the `mul` op's word
@@ -271,6 +412,10 @@ theorem linOp_eq (vs : List (BitVec w)) (a : BitVec w) (op : Op w) (h : opOk vs 
   | mul i j => exact h
   | mulhi i j => exact h
   | copy i => exact h
+  | sub i j => exact carry1Ok_sub h
+  | ltu i j => exact carry1Ok_ltu h
+  | andc i c => rfl
+  | sar i k => rfl
 
 theorem satOps_linOps : ∀ (ops : List (Op w)) (vs adv : List (BitVec w)),
     SatOps vs adv ops → linOps vs adv ops = evalOps vs ops
@@ -308,6 +453,8 @@ def adviceOp (vs : List (BitVec w)) : Op w → BitVec w
   | .mul i j => vs.getD i 0 * vs.getD j 0
   | .mulhi i j => mulHigh (vs.getD i 0) (vs.getD j 0)
   | .copy i => vs.getD i 0
+  | .sub i j | .ltu i j => carries1 (vs.getD i 0) (~~~vs.getD j 0)
+  | .andc .. | .sar .. => 0
 
 /-- The honest advice: one word per advised op, in op order. -/
 def adviceOps : List (BitVec w) → List (Op w) → List (BitVec w)
@@ -327,6 +474,10 @@ theorem adviceOp_ok (vs : List (BitVec w)) (op : Op w) : opOk vs (adviceOp vs op
   | mul i j => rfl
   | mulhi i j => rfl
   | copy i => rfl
+  | sub i j => exact carries1_ok _ _
+  | ltu i j => exact carries1_ok _ _
+  | andc i c => trivial
+  | sar i k => trivial
 
 theorem adviceOps_sat : ∀ (ops : List (Op w)) (vs : List (BitVec w)), SatOps vs (adviceOps vs ops) ops
   | [], _ => rfl
@@ -364,6 +515,9 @@ def Op.WF (n : Nat) : Op w → Prop
   | .andx i j k => i < n ∧ j < n ∧ k < n
   | .mul i j | .mulhi i j => i < n ∧ j < n
   | .copy i => i < n
+  | .sub i j | .ltu i j => i < n ∧ j < n
+  | .andc i _ => i < n
+  | .sar i k => i < n ∧ k < w
 
 def OpsWF : Nat → List (Op w) → Prop
   | _, [] => True
@@ -411,6 +565,10 @@ def encodeOp : Op w → List UInt8
   | .mul i j => [4] ++ u32le i ++ u32le j
   | .mulhi i j => [5] ++ u32le i ++ u32le j
   | .copy i => [6] ++ u32le i
+  | .sub i j => [7] ++ u32le i ++ u32le j
+  | .ltu i j => [8] ++ u32le i ++ u32le j
+  | .andc i c => [9] ++ u32le i ++ u64le c.toNat
+  | .sar i k => [10] ++ u32le i ++ u32le k
 
 def encode (p : Prog w) : ByteArray :=
   ⟨("ARXP".toUTF8.toList ++ u32le 1 ++ u32le w ++ u32le p.inputs ++ u32le p.ops.length ++

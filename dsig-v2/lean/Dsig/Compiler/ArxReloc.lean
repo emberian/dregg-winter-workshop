@@ -63,6 +63,10 @@ theorem Op.WF.mono {n m : Nat} (h : n ≤ m) : ∀ {op : Op w}, op.WF n → op.W
   | .mul _ _, ⟨h1, h2⟩ => ⟨by omega, by omega⟩
   | .mulhi _ _, ⟨h1, h2⟩ => ⟨by omega, by omega⟩
   | .copy _, h1 => by simp only [Op.WF] at h1 ⊢; omega
+  | .sub _ _, ⟨h1, h2⟩ => ⟨by omega, by omega⟩
+  | .ltu _ _, ⟨h1, h2⟩ => ⟨by omega, by omega⟩
+  | .andc _ _, h1 => by simp only [Op.WF] at h1 ⊢; omega
+  | .sar _ _, ⟨h1, h2⟩ => ⟨by omega, h2⟩
 
 /-- Ops that each read only registers below `n` form a well-formed list after `n` registers. -/
 theorem OpsWF.of_forall {n : Nat} : ∀ (ops : List (Op w)) (m : Nat), n ≤ m →
@@ -85,6 +89,10 @@ def Op.reloc (f : Nat → Nat) : Op w → Op w
   | .mul i j => .mul (f i) (f j)
   | .mulhi i j => .mulhi (f i) (f j)
   | .copy i => .copy (f i)
+  | .sub i j => .sub (f i) (f j)
+  | .ltu i j => .ltu (f i) (f j)
+  | .andc i c => .andc (f i) c
+  | .sar i k => .sar (f i) k
 
 def relocate (ins : List Nat) (n : Nat) (ops : List (Op w)) : List (Op w) :=
   ops.map (Op.reloc (relocReg ins n))
@@ -139,6 +147,10 @@ theorem evalOp_reloc {ins : List Nat} {vs out : List (BitVec w)} (hn : ∀ i ∈
   | mul i j => simp only [Op.reloc, evalOp, relocReg_getD hn hwf.1, relocReg_getD hn hwf.2]
   | mulhi i j => simp only [Op.reloc, evalOp, relocReg_getD hn hwf.1, relocReg_getD hn hwf.2]
   | copy i => simp only [Op.reloc, evalOp, relocReg_getD hn hwf]
+  | sub i j => simp only [Op.reloc, evalOp, relocReg_getD hn hwf.1, relocReg_getD hn hwf.2]
+  | ltu i j => simp only [Op.reloc, evalOp, relocReg_getD hn hwf.1, relocReg_getD hn hwf.2]
+  | andc i c => simp only [Op.reloc, evalOp, relocReg_getD hn hwf]
+  | sar i k => simp only [Op.reloc, evalOp, relocReg_getD hn hwf.1]
 
 /-- **Relocation.** A block placed after `vs` appends exactly what it computes on its inputs. -/
 theorem evalOps_relocate {ins : List Nat} {vs : List (BitVec w)} (hn : ∀ i ∈ ins, i < vs.length) :
@@ -184,6 +196,10 @@ theorem relocate_wf {ins : List Nat} {n : Nat} (hn : ∀ i ∈ ins, i < n) :
     | mul i j => exact ⟨key i h1.1, key j h1.2⟩
     | mulhi i j => exact ⟨key i h1.1, key j h1.2⟩
     | copy i => exact key i h1
+    | sub i j => exact ⟨key i h1.1, key j h1.2⟩
+    | ltu i j => exact ⟨key i h1.1, key j h1.2⟩
+    | andc i c => exact key i h1
+    | sar i k => exact ⟨key i h1.1, h1.2⟩
 
 /-! ## Ops that read only earlier registers -/
 
@@ -214,6 +230,10 @@ theorem evalOp_append {vs t : List (BitVec w)} {op : Op w} (h : op.WF vs.length)
   | mul a b => simp only [evalOp, getD_append_lt h.1, getD_append_lt h.2]
   | mulhi a b => simp only [evalOp, getD_append_lt h.1, getD_append_lt h.2]
   | copy a => simp only [evalOp, getD_append_lt h]
+  | sub a b => simp only [evalOp, getD_append_lt h.1, getD_append_lt h.2]
+  | ltu a b => simp only [evalOp, getD_append_lt h.1, getD_append_lt h.2]
+  | andc a c => simp only [evalOp, getD_append_lt h]
+  | sar a k => simp only [evalOp, getD_append_lt h.1]
 
 /-- Ops that only read registers below `vs.length` evaluate independently. -/
 theorem evalOps_local (vs : List (BitVec w)) : ∀ (ops : List (Op w)) (t : List (BitVec w)),

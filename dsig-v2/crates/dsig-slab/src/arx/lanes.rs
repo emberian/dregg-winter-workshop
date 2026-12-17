@@ -42,6 +42,15 @@ enum Ins {
     Mul(u32, u32),
     MulHi(u32, u32),
     Copy(u32),
+    /// `sub`, `ltu`: the sum `x + !y + 1` with its carries; the register is the difference, or
+    /// one less the top carry.
+    Sub(u32, u32),
+    Ltu(u32, u32),
+    /// `r_i & c`, the constant replicated into every half.
+    AndC(u32, u64),
+    /// Arithmetic shift right by `k` in each half: the kept bits' mask, and the top `k` bits of
+    /// one half (the sign fill).
+    Sar(u32, u32, u64, u64),
 }
 
 /// Where slot word `k` of an instance lies: in sub-slot B or A, and its first bit there.
@@ -66,6 +75,8 @@ pub(super) struct Rows {
     outputs: Vec<u32>,
     /// The top bit of each half.
     top: u64,
+    /// The low bit of each half: the carry into bit 0 of a difference.
+    one: u64,
     sa: usize,
     sb: usize,
 }
@@ -110,6 +121,10 @@ impl Rows {
                 ArxOp::Mul(i, j) => Ins::Mul(*i as u32, *j as u32),
                 ArxOp::MulHi(i, j) => Ins::MulHi(*i as u32, *j as u32),
                 ArxOp::Copy(i) => Ins::Copy(*i as u32),
+                ArxOp::Sub(i, j) => Ins::Sub(*i as u32, *j as u32),
+                ArxOp::Ltu(i, j) => Ins::Ltu(*i as u32, *j as u32),
+                ArxOp::AndC(i, c) => Ins::AndC(*i as u32, rep(*c)),
+                ArxOp::Sar(i, k) => Ins::Sar(*i as u32, *k, rep(m >> k), m & !(m >> k)),
             })
             .collect();
         let (sa, sb) = p.sub;
@@ -134,6 +149,7 @@ impl Rows {
             advice: p.advice,
             outputs: p.outputs.iter().map(|&o| o as u32).collect(),
             top: rep(1u64 << (w - 1)),
+            one: rep(1),
             sa,
             sb: sb.unwrap_or(0),
         }
@@ -173,6 +189,22 @@ impl Rows {
             }
         }
         acc
+    }
+
+    /// `x` shifted right arithmetically in each half (`Ins::Sar`).
+    #[inline(always)]
+    fn sar(&self, x: &Lane, k: u32, keep: u64, fill: u64) -> Lane {
+        let mut out = ZERO;
+        for l in 0..LANES {
+            out[l] = ((x[l] >> k) & keep) | (((x[l] & self.top) >> (self.width - 1)) * fill);
+        }
+        out
+    }
+
+    /// The comparison's register from its carries: one less the top carry of each half.
+    #[inline(always)]
+    fn below(&self, c: u64) -> u64 {
+        ((c >> (self.width - 1)) & self.one) ^ self.one
     }
 
     pub(super) fn scratch(&self) -> Scratch {
@@ -226,23 +258,37 @@ impl Rows {
             let (done, rest) = s.regs.split_at_mut(r);
             let out = &mut rest[0];
             match *ins {
-                Ins::Add(i, _) | Ins::AddC(i, _) => {
-                    // `j` is a register, or for `addc` the constant's half stands in its place.
+                Ins::Add(i, _) | Ins::AddC(i, _) | Ins::Sub(i, _) | Ins::Ltu(i, _) => {
+                    // `j` is a register, or for `addc` the constant's half stands in its place;
+                    // a difference or comparison adds `!y` with a carry of one into bit 0.
                     let adv = &s.adv[at as usize];
                     let (x, l1) = (&done[i as usize], carry(adv));
-                    let y: Lane = match *ins {
-                        Ins::Add(_, j) => done[j as usize],
-                        Ins::AddC(_, k) => [k; LANES],
+                    let (y, cin): (Lane, u64) = match *ins {
+                        Ins::Add(_, j) => (done[j as usize], 0),
+                        Ins::AddC(_, k) => ([k; LANES], 0),
+                        Ins::Sub(_, j) | Ins::Ltu(_, j) => (done[j as usize].map(|v| !v), self.one),
                         _ => unreachable!(),
                     };
                     let (mut xa, mut yb) = (ZERO, ZERO);
                     for l in 0..LANES {
-                        xa[l] = x[l] ^ l1[l];
-                        yb[l] = y[l] ^ l1[l];
+                        xa[l] = x[l] ^ l1[l] ^ cin;
+                        yb[l] = y[l] ^ l1[l] ^ cin;
                         out[l] = xa[l] ^ y[l];
+                    }
+                    if matches!(ins, Ins::Ltu(..)) {
+                        for l in 0..LANES {
+                            out[l] = self.below(adv[l]);
+                        }
                     }
                     put(at, &xa, &yb);
                 }
+                Ins::AndC(i, c) => {
+                    let x = &done[i as usize];
+                    for l in 0..LANES {
+                        out[l] = x[l] & c;
+                    }
+                }
+                Ins::Sar(i, k, keep, fill) => *out = self.sar(&done[i as usize], k, keep, fill),
                 Ins::Lin(k, from, to) => *out = self.lin(k, from, to, done),
                 Ins::AndX(i, j, k) => {
                     let (z, kk) = (&s.adv[at as usize], &done[k as usize]);
@@ -279,12 +325,16 @@ impl Rows {
             s.regs[k] = v;
         }
         // The sum and the carries (bit `b` the carry out of bit `b`) of `x + y` in each half.
-        let add = |x: u64, y: u64| -> (u64, u64) {
-            let sum = ((x & rest) + (y & rest)) ^ ((x ^ y) & top);
+        // With a carry of `cin` (zero, or one into bit 0 of each half): the low bits of a half
+        // add to at most `2^w - 1`, so nothing crosses into the next half.
+        let add_in = |x: u64, y: u64, cin: u64| -> (u64, u64) {
+            let sum = ((x & rest) + (y & rest) + cin) ^ ((x ^ y) & top);
             let into = sum ^ x ^ y;
             let over = ((x & y) | ((x ^ y) & into)) & top;
             (sum, ((into >> 1) & rest) | over)
         };
+        let add = |x: u64, y: u64| add_in(x, y, 0);
+        let one = self.one;
         for (op, ins) in self.ins.iter().enumerate() {
             let at = self.advice_of[op] as usize;
             let r = self.inputs + op;
@@ -324,6 +374,22 @@ impl Rows {
                     *out = done[i as usize];
                     s.adv[at] = *out;
                 }
+                Ins::Sub(i, j) | Ins::Ltu(i, j) => {
+                    let (x, y) = (&done[i as usize], &done[j as usize]);
+                    let below = matches!(ins, Ins::Ltu(..));
+                    for l in 0..LANES {
+                        let (d, c) = add_in(x[l], !y[l], one);
+                        s.adv[at][l] = c;
+                        out[l] = if below { self.below(c) } else { d };
+                    }
+                }
+                Ins::AndC(i, c) => {
+                    let x = &done[i as usize];
+                    for l in 0..LANES {
+                        out[l] = x[l] & c;
+                    }
+                }
+                Ins::Sar(i, k, keep, fill) => *out = self.sar(&done[i as usize], k, keep, fill),
             }
         }
         for (k, pl) in self.places.iter().enumerate() {
