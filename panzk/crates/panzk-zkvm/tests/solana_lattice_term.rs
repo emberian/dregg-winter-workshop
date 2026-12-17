@@ -27,9 +27,13 @@
 //! ```sh
 //! DSIG_THREADS=4 cargo test --locked -p panzk-zkvm --test solana_lattice_term -- --nocapture
 //! ```
-use dsig_binfield::BinZkProfile;
+use dsig_binfield::{BinTarget, BinTranscript, BinZkProfile};
 use dsig_field::rng::XofRng;
-use dsig_slab::slab_circuit::{LoadedSlabCircuit, prove_slab_circuit, verify_slab_circuit};
+use dsig_slab::deferred::{prove_deferred_block, verify_deferred_block};
+use dsig_slab::slab_circuit::{
+    CallCo, LoadedSlabCircuit, SLAB_CIRCUIT_TRANSCRIPT_TAG, prove_slab_circuit, verify_slab_circuit,
+};
+use dsig_slab::{SlabProver, SlabVerifier};
 use panzk_zkvm::simd_jit::CompiledWordWitness;
 use std::time::Instant;
 
@@ -237,4 +241,116 @@ fn bank_step_proves_agaves_frozen_bank() {
         proof.byte_len(),
         std::env::var("DSIG_THREADS").ok(),
     );
+}
+
+/// One circuit proved inline and transparent ([`SlabProver`]: every coprocessor, its arx blocks'
+/// `ArxCo`s included, in the circuit's own proof), verified; prove ms, verify ms, bytes. The
+/// like-for-like baseline of the deferred block below (the hiding `prove_slab_circuit` adds the
+/// mask bank and its products).
+fn inline_transparent(circuit: &LoadedSlabCircuit, io: &[u64], witness: &[u64], target: BinTarget) -> (f64, f64, usize) {
+    let mut rng = XofRng::from_seed([0xD1; 32]);
+    let t0 = Instant::now();
+    let plan = circuit.build_plan(io).unwrap();
+    let statement = circuit.statement_bytes(io, CONTEXT);
+    let data = circuit.fill_table_words(&plan, witness, &statement, &mut rng);
+    let mut t = BinTranscript::new(SLAB_CIRCUIT_TRANSCRIPT_TAG);
+    let mut p = SlabProver::commit(plan.layout.clone(), data, target, &statement, &mut t).unwrap();
+    let word = p.run(&plan.word_co, &mut rng, &mut t).unwrap();
+    let muls: Vec<_> = plan.mul_cos.iter().map(|co| p.run(co, &mut rng, &mut t).unwrap()).collect();
+    let shouts: Vec<_> = plan.shout_cos.iter().map(|co| p.run(co, &mut rng, &mut t).unwrap()).collect();
+    let arx: Vec<_> = plan.arx_cos.iter().map(|co| p.run(co, &mut rng, &mut t).unwrap()).collect();
+    let calls: Vec<_> = plan
+        .call_cos
+        .iter()
+        .map(|co| match co {
+            CallCo::KeccakF(k) => p.run(k, &mut rng, &mut t).unwrap(),
+        })
+        .collect();
+    let wiring = p.run(&plan.wiring, &mut rng, &mut t).unwrap();
+    let opening = p.open(&mut t).unwrap();
+    let prove_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let bytes = word.byte_len()
+        + muls.iter().map(|x| x.byte_len()).sum::<usize>()
+        + shouts.iter().map(|x| x.byte_len()).sum::<usize>()
+        + arx.iter().map(|x| x.to_bytes().len()).sum::<usize>()
+        + calls.iter().map(|x| x.byte_len()).sum::<usize>()
+        + wiring.byte_len()
+        + opening.byte_len();
+
+    let t0 = Instant::now();
+    let plan = circuit.build_plan(io).unwrap();
+    let mut t = BinTranscript::new(SLAB_CIRCUIT_TRANSCRIPT_TAG);
+    let mut v = SlabVerifier::new(plan.layout.clone(), &opening.commitment, target, &statement, &mut t).unwrap();
+    v.run(&plan.word_co, &word, &mut t).unwrap();
+    plan.mul_cos.iter().zip(&muls).for_each(|(co, x)| v.run(co, x, &mut t).unwrap());
+    plan.shout_cos.iter().zip(&shouts).for_each(|(co, x)| v.run(co, x, &mut t).unwrap());
+    plan.arx_cos.iter().zip(&arx).for_each(|(co, x)| v.run(co, x, &mut t).unwrap());
+    plan.call_cos.iter().zip(&calls).for_each(|(co, x)| match co {
+        CallCo::KeccakF(k) => v.run(k, x, &mut t).unwrap(),
+    });
+    v.run(&plan.wiring, &wiring, &mut t).unwrap();
+    v.finish(&opening, &mut t).unwrap();
+    (prove_ms, t0.elapsed().as_secs_f64() * 1e3, bytes)
+}
+
+/// The bank step (6,076 BLAKE3 and 35 SHA-256 compressions) and the 174-byte lattice term (34
+/// BLAKE3 compressions) as one block whose arx blocks are all deferred into one table proved once
+/// (`dsig_slab::deferred`, Lean `Dsig.Compiler.SlabCallDefer.block_sat`), beside each circuit
+/// proved inline, both transparent at `Classical128` (the PCS target of `Everyday80`). Prints the
+/// main proofs' and the table proof's prove and verify ms and bytes.
+#[test]
+#[ignore = "needs SOLANA_STEP_DIR holding the emitted bank step circuit"]
+fn bank_step_and_term_with_deferred_arx_tables() {
+    let dir = std::env::var("SOLANA_STEP_DIR").expect("SOLANA_STEP_DIR");
+    let step_slcl = std::fs::read(format!("{dir}/solana_bank_step.slcl")).unwrap();
+    let step_vec = std::fs::read(format!("{dir}/solana_bank_step.vec")).unwrap();
+    let step = LoadedSlabCircuit::from_slcl_bytes(&step_slcl).unwrap();
+    let (index, values, _) = placed(&step_vec);
+    let step_w = solve(&step, &index, &values);
+    let step_io: Vec<u64> = step.pub_io_words().iter().map(|&i| step_w[i]).collect();
+    step.check_witness(&step_io, &step_w).unwrap();
+
+    let term = LoadedSlabCircuit::from_slcl_bytes(SLCL).unwrap();
+    let (index, values, _) = placed(VEC);
+    let term_w = solve(&term, &index, &values);
+    let term_io: Vec<u64> = term.pub_io_words().iter().map(|&i| term_w[i]).collect();
+    term.check_witness(&term_io, &term_w).unwrap();
+
+    let target = BinTarget::Classical128;
+    for (name, c, io, w) in [("bank step", &step, &step_io, &step_w), ("174-byte term", &term, &term_io, &term_w)] {
+        let (p, v, b) = inline_transparent(c, io, w, target);
+        println!("inline transparent, {name}: prove {p:.1} ms, verify {v:.1} ms, proof {b} B");
+    }
+
+    let steps = [(&step, step_io.as_slice(), step_w.as_slice()), (&term, term_io.as_slice(), term_w.as_slice())];
+    let mut rng = XofRng::from_seed([0xD2; 32]);
+    let t0 = Instant::now();
+    let (proof, times) = prove_deferred_block(&steps, CONTEXT, target, &mut rng).unwrap();
+    let prove_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let receiver = [(&step, step_io.as_slice()), (&term, term_io.as_slice())];
+    let t0 = Instant::now();
+    let vtimes = verify_deferred_block(&receiver, CONTEXT, target, &proof).unwrap();
+    let verify_ms = t0.elapsed().as_secs_f64() * 1e3;
+    println!(
+        "deferred block (bank step, 174-byte term), {} table programs: prove {prove_ms:.1} ms \
+         (table commit {:.1}, mains {:?}, table runs and opening {:.1}), verify {verify_ms:.1} ms \
+         (table bind {:.1}, mains {:?}, table {:.1}); main proofs {:?} B, table proof {} B, total {} B \
+         (DSIG_THREADS {:?})",
+        proof.table.arx.len(),
+        times.table_commit_ms,
+        times.mains_ms,
+        times.table_ms,
+        vtimes.table_commit_ms,
+        vtimes.mains_ms,
+        vtimes.table_ms,
+        proof.mains.iter().map(|m| m.byte_len()).collect::<Vec<_>>(),
+        proof.table.byte_len(),
+        proof.byte_len(),
+        std::env::var("DSIG_THREADS").ok(),
+    );
+    let mut other = step_io.clone();
+    let last = other.len() - 1;
+    other[last] ^= 1;
+    let changed = [(&step, other.as_slice()), (&term, term_io.as_slice())];
+    assert!(verify_deferred_block(&changed, CONTEXT, target, &proof).is_err());
 }
