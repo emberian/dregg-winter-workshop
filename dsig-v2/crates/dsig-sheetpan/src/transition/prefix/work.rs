@@ -1,6 +1,7 @@
 //! The registered step program of the recursive cycle.
 //!
-//! A [`Program`] is a flat [`WordSystem`] (the rows of a Lean-emitted `WPRG`)
+//! A [`Program`] is a [`WordSystem`] (the rows of a Lean-emitted `WPRG`, and
+//! uniform blocks of rows over slots of its trace)
 //! together with [`Ports`]: which witness words hold the predecessor state,
 //! the successor state, the words this step publishes, and words fixed to
 //! registered constants. Optional [`HashPort`]s constrain TurboSHAKE12
@@ -38,14 +39,25 @@
 //! `descriptors/work_base.spg`), evaluated at [`Program`]'s registration
 //! values (`Dsig.Sheetpan.Work.Reg.params`) and installed by
 //! [`crate::lean_piece`]. This module writes the traces and the parameters.
+//!
+//! A uniform block of the program is `count` instances of one row template.
+//! A block is registered when every word it reads is a word of the
+//! instance's slot of `2^k` words, instance `i` reading slot `slot + i` of
+//! its application's lane (`Dsig.Compiler.SlabCall.ofUniform`). The slots of
+//! an application are then the lanes of one word region, so a Step or Join
+//! key registers each template row once per application, active on the
+//! instances' lanes, by `Dsig.Sheetpan.Blocks.template`
+//! (`descriptors/blocks.spg`) at `Dsig.Sheetpan.Blocks.Reg.params`, installed
+//! after the work template. `Dsig.Sheetpan.BlocksSound.rows_hold` states that
+//! a table satisfying it satisfies every block row on every instance.
 use super::standard_unified as uni;
 use super::super::wrap::Rows;
 use crate::circuit::StepError;
-use crate::lean_piece::{Template, WORK, WORK_BASE};
+use crate::lean_piece::{Template, BLOCKS, WORK, WORK_BASE};
 use crate::transition::HashPort;
 use crate::unified::UnifiedStepSpec;
 use dsig_field::keccak::keccak_p12;
-use dsig_slab::word_ops::{WordCircuitBundle, WordSystem};
+use dsig_slab::word_ops::{UniformWordBlock, WordBlockRef, WordCircuitBundle, WordSystem};
 use dsig_slab::{Layout, SegId};
 
 pub type Digest = [u64; 4];
@@ -92,12 +104,25 @@ pub struct Program {
     pad: usize,
     word_vars: usize,
     vars: usize,
+    // Where each block of `system.blocks` reads.
+    slots: Vec<Slots>,
+}
+
+/// The slots of a uniform block: instance `i` reads the `2^k` words of slot
+/// `slot + i` of its application, code `c` of the template its word
+/// `words[c]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Slots {
+    slot: usize,
+    k: usize,
+    words: Vec<u64>,
 }
 
 /// What a registration can hold and what this program uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Capacity {
-    /// Words, registered rows and terms of one application.
+    /// Words, registered rows and terms of one application. A uniform
+    /// block's template rows and terms count once, whatever its count.
     pub words: usize,
     pub rows: usize,
     pub terms: usize,
@@ -209,11 +234,15 @@ impl Program {
         Self::new(bundle.and_system, ports, hashes)
     }
 
+    /// Register `system` under `ports`. Each uniform block must read only
+    /// words of its instance's slot (see the module documentation): one
+    /// power-of-two stride `2^k`, all its words in one slot of `2^k` words,
+    /// and the slots of all instances inside one application.
     pub fn new(system: WordSystem, ports: Ports, hashes: &[HashPort]) -> Result<Self, StepError> {
         let n = system.word_count;
         let bad = StepError::BadStatement("invalid cycle program ports");
-        if !system.blocks.is_empty() || system.validate().is_err() {
-            return Err(StepError::BadStatement("expected a flat word system"));
+        if system.validate().is_err() {
+            return Err(StepError::BadStatement("invalid cycle program rows"));
         }
         let mut seen = vec![false; n];
         // Published positions are distinct statement words.
@@ -238,6 +267,11 @@ impl Program {
         if 6 + word_vars > MAX_VARS {
             return Err(StepError::BadStatement("cycle program exceeds 2^19 words"));
         }
+        let slots = system
+            .blocks
+            .iter()
+            .map(|b| slots(b, word_vars))
+            .collect::<Result<_, _>>()?;
         Ok(Self {
             system,
             ports,
@@ -246,6 +280,7 @@ impl Program {
             pad: 0,
             word_vars,
             vars: 6 + word_vars,
+            slots,
         })
     }
 
@@ -330,10 +365,12 @@ impl Program {
     }
 
     pub fn capacity(&self) -> Capacity {
+        let blocks = &self.system.blocks;
         Capacity {
             words: self.system.word_count,
-            rows: self.system.num_rows(),
-            terms: self.system.num_terms(),
+            rows: self.system.flat_num_rows()
+                + blocks.iter().map(UniformWordBlock::template_rows).sum::<usize>(),
+            terms: self.system.num_terms() + blocks.iter().map(|b| b.terms.len()).sum::<usize>(),
             copies: self.copies,
             state_words: self.state_words(),
             public_words: self.public_words(),
@@ -437,7 +474,7 @@ impl Program {
             sys.word_count,
             self.pad,
             self.hashes.len(),
-            sys.num_rows(),
+            sys.flat_num_rows(),
             self.port_blocks(),
         ];
         let mut lists = vec![
@@ -455,11 +492,41 @@ impl Program {
             lists.push(vec![offset as u64]);
             offset += h.blocks();
         }
-        for row in 0..sys.num_rows() {
+        for row in 0..sys.flat_num_rows() {
             for side in 0..3 {
                 let terms = sys.row_terms(row, side);
                 lists.push(terms.iter().map(|t| u64::from(t.word_idx)).collect());
                 lists.push(terms.iter().map(|t| u64::from(t.op)).collect());
+            }
+        }
+        encode(&header, &lists)
+    }
+
+    /// `Dsig.Sheetpan.Blocks.Reg.params` of this program's uniform blocks.
+    /// The test `program_blocks` checks it against the words a Lean `#guard`
+    /// computes from the same block (`Dsig.Compiler.SlabProgramBlocks`).
+    fn block_params(&self) -> Vec<u64> {
+        let blocks = &self.system.blocks;
+        let header = [
+            self.copies,
+            self.word_vars,
+            self.vars - 6 - self.word_vars,
+            blocks.len(),
+        ];
+        let mut lists = vec![];
+        let mut first = 0;
+        for (b, s) in blocks.iter().zip(&self.slots) {
+            lists.push(indices(&[s.slot, s.k, b.count, b.template_rows(), first]));
+            first += b.template_rows();
+        }
+        for (b, s) in blocks.iter().zip(&self.slots) {
+            for row in 0..b.template_rows() {
+                for side in 0..3 {
+                    let terms = b.row_terms(row, side);
+                    lists.push(terms.iter().map(|t| s.words[t.word_idx as usize]).collect());
+                    lists.push(terms.iter().map(|t| u64::from(t.op)).collect());
+                }
+                lists.push(b.consts[row].to_vec());
             }
         }
         encode(&header, &lists)
@@ -489,6 +556,50 @@ impl Program {
 
 fn indices(words: &[usize]) -> Vec<u64> {
     words.iter().map(|&i| i as u64).collect()
+}
+
+/// The slots a uniform block reads, if it has the form of
+/// `Dsig.Compiler.SlabCall.ofUniform` with every word inside its slot and
+/// its instances' slots inside one application of `2^word_vars` words.
+fn slots(b: &UniformWordBlock, word_vars: usize) -> Result<Slots, StepError> {
+    let refuse = |why| Err(StepError::BadStatement(why));
+    if b.is_empty() {
+        return refuse("empty uniform block");
+    }
+    let mut stride = None;
+    let mut offs = Vec::with_capacity(b.refs.len());
+    for r in &b.refs {
+        let WordBlockRef::Affine { off, stride: s } = *r else {
+            return refuse("uniform block reads an instance index");
+        };
+        if s == 0 {
+            return refuse("uniform block reads a word shared by its instances");
+        }
+        if !s.is_power_of_two() {
+            return refuse("uniform block stride is not a power of two");
+        }
+        if stride.is_some_and(|t| t != s) {
+            return refuse("uniform block words have different strides");
+        }
+        stride = Some(s);
+        offs.push(off);
+    }
+    let Some(stride) = stride else {
+        return refuse("uniform block reads no words");
+    };
+    let k = stride.trailing_zeros() as usize;
+    let slot = offs[0] >> k;
+    if offs.iter().any(|&off| off >> k != slot) {
+        return refuse("uniform block words lie in different slots");
+    }
+    if k > word_vars || slot + b.count > 1 << (word_vars - k) {
+        return refuse("uniform block wider than an application");
+    }
+    Ok(Slots {
+        slot,
+        k,
+        words: offs.iter().map(|&off| (off - (slot << k)) as u64).collect(),
+    })
 }
 
 /// `Dsig.Sheetpan.Work.encode`: the header, each list's start and length,
@@ -624,7 +735,8 @@ pub(super) fn join(
 }
 
 // One child is a Step and two are a Join: write the traces, then install
-// `Dsig.Sheetpan.Work.template`.
+// `Dsig.Sheetpan.Work.template`, and `Dsig.Sheetpan.Blocks.template` for a
+// program with blocks.
 #[allow(clippy::too_many_arguments)]
 fn apply(
     layout: &Layout,
@@ -675,6 +787,11 @@ fn apply(
     Template::decode(WORK)?
         .piece(&params)?
         .install(layout, &segs, words, spec)?;
+    if !program.system.blocks.is_empty() {
+        Template::decode(BLOCKS)?
+            .piece(&program.block_params())?
+            .install(layout, &[seg], words, spec)?;
+    }
     read_back(spec, words, at, s + m + 4, public);
     Ok(())
 }
@@ -1117,6 +1234,171 @@ mod tests {
         bad[80 + 4] ^= 1;
         assert!(program.check(&old, &bad).is_err());
         assert!(check(&assemble(&program, &old, [7, 7, 7, 7], &bad)).is_err());
+    }
+
+    // Four flat rows pass the state on, its first word XOR word 18. One
+    // block of two template rows over slots of four words from slot 4,
+    // three instances: word 2 of an instance is word 0 AND word 1, word 3
+    // is word 0 XOR word 1 rotated right by 8 XOR 0x55.
+    fn blocked_system() -> (WordSystem, Ports) {
+        use dsig_slab::word_ops::{ShiftOp, WordLin};
+        let mut sys = WordSystem::new(28);
+        for i in 0..4 {
+            let mut c = WordLin::word(i).xor_with(&WordLin::word(4 + i));
+            if i == 0 {
+                c = c.xor_with(&WordLin::word(18));
+            }
+            sys.push_lin(&WordLin::zero(), &WordLin::zero(), &c);
+        }
+        let refs = (16..20)
+            .map(|off| WordBlockRef::Affine { off, stride: 4 })
+            .collect();
+        let mut block = UniformWordBlock::new(3, 0, refs);
+        block.push_lin(&WordLin::word(0), &WordLin::word(1), &WordLin::word(2));
+        block.push_lin(
+            &WordLin::zero(),
+            &WordLin::zero(),
+            &WordLin::word(0)
+                .xor_with(&WordLin::shifted(1, ShiftOp::Rotr64(8)))
+                .xor_with(&WordLin::word(3))
+                .xor_with(&WordLin::from_const(0x55)),
+        );
+        sys.push_block(block);
+        let ports = Ports {
+            state_in: (0..4).collect(),
+            state_out: (4..8).collect(),
+            public: vec![8],
+            fixed: vec![],
+        };
+        (sys, ports)
+    }
+
+    fn blocked_trace(old: [u64; 4], m: u64) -> Vec<u64> {
+        let mut w = vec![0; 28];
+        w[..4].copy_from_slice(&old);
+        w[8] = m;
+        for i in 0..3 {
+            let s = 16 + 4 * i;
+            w[s] = m.rotate_left(7 * i as u32) ^ old[i];
+            w[s + 1] = !m ^ old[3];
+            w[s + 2] = w[s] & w[s + 1];
+            w[s + 3] = w[s] ^ w[s + 1].rotate_right(8) ^ 0x55;
+        }
+        w[4] = old[0] ^ w[18];
+        w[5..8].copy_from_slice(&old[1..]);
+        w
+    }
+
+    // Two applications of the program, each from the state the one before
+    // ends in.
+    fn blocked_witness(old: [u64; 4], messages: [u64; 2]) -> Vec<u64> {
+        let first = blocked_trace(old, messages[0]);
+        let next = first[4..8].try_into().unwrap();
+        let mut w = first;
+        w.extend(blocked_trace(next, messages[1]));
+        w
+    }
+
+    // `Dsig.Compiler.SlabProgramBlocks`: the `#guard` on
+    // `Blocks.Reg.params` of `ofUniform 2 4 testBlock`, two applications of
+    // 64 words.
+    const BLOCK_PARAMS: [u64; 57] = [
+        2, 6, 1, 1, 34, 5, 39, 1, 40, 1, 41, 1, 42, 1, 43, 1, 44, 1, 45, 3, 48, 0, 48, 0, 48, 0, 48,
+        0, 48, 3, 51, 3, 54, 3, 4, 2, 3, 2, 0, 0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 1, 3, 0, 2053, 0, 0, 0,
+        85,
+    ];
+
+    // A program with a uniform block registers it once per application:
+    // the key decides every witness as `Program::check` does, and every
+    // word an instance reads is bound in both applications.
+    #[test]
+    fn program_blocks() {
+        let (sys, ports) = blocked_system();
+        let program = Program::new(sys, ports, &[]).unwrap().repeated(2).unwrap();
+        assert_eq!(program.block_params(), BLOCK_PARAMS);
+        let c = program.capacity();
+        assert_eq!((c.words, c.rows, c.terms), (28, 6, 15));
+        let old = [3, 1, 4, 1];
+        let witness = blocked_witness(old, [0x1234_5678_9abc_def0, 77]);
+        program.check(&old, &witness).unwrap();
+        let mut f = assemble(&program, &old, [5, 6, 7, 8], &witness);
+        check(&f).unwrap();
+        assert_eq!(&f.public[3..7], &program.state_of(&witness)[..]);
+        assert_eq!(f.public[7], 77);
+        assert_eq!(
+            &f.public[8..],
+            &program
+                .digest(
+                    program
+                        .digest([5, 6, 7, 8], &program.public_at(&witness, 0), &program.state_at(&witness, 0))
+                        .unwrap(),
+                    &[77],
+                    &program.state_of(&witness),
+                )
+                .unwrap()
+        );
+
+        let key = f.spec.spec_digest();
+        let other = blocked_witness(old, [9, 10]);
+        let g = assemble(&program, &old, [5, 6, 7, 8], &other);
+        assert_eq!(g.spec.spec_digest(), key);
+        check(&g).unwrap();
+        for (copy, word) in [(0, 18), (1, 27), (1, 16)] {
+            let mut w = other.clone();
+            w[copy * 28 + word] ^= 1 << 33;
+            assert!(program.check(&old, &w).is_err());
+            let g = assemble(&program, &old, [5, 6, 7, 8], &w);
+            assert_eq!(g.spec.spec_digest(), key);
+            assert!(check(&g).is_err(), "application {copy} word {word}");
+        }
+
+        let work = f.layout.word_range(f.layout.id("work").unwrap()).start;
+        for copy in 0..2 {
+            for word in 16..28 {
+                let at = work + (copy << 6) + word;
+                f.words[at] ^= 1 << 9;
+                assert!(check(&f).is_err(), "application {copy} word {word}");
+                f.words[at] ^= 1 << 9;
+            }
+        }
+        check(&f).unwrap();
+
+        // Blocks that are not slot blocks of one application are refused.
+        for (r, why) in [
+            (
+                WordBlockRef::Affine { off: 15, stride: 4 },
+                "uniform block words lie in different slots",
+            ),
+            (
+                WordBlockRef::Affine { off: 17, stride: 0 },
+                "uniform block reads a word shared by its instances",
+            ),
+            (
+                WordBlockRef::Affine { off: 17, stride: 2 },
+                "uniform block words have different strides",
+            ),
+            (WordBlockRef::Index, "uniform block reads an instance index"),
+        ] {
+            let (mut sys, ports) = blocked_system();
+            sys.blocks[0].refs[1] = r;
+            assert!(
+                matches!(Program::new(sys, ports, &[]), Err(StepError::BadStatement(m)) if m == why),
+                "{why}"
+            );
+        }
+        // One instance whose slot of 128 words is wider than the 64 words
+        // of an application.
+        let (mut sys, ports) = blocked_system();
+        sys.blocks[0].count = 1;
+        for r in &mut sys.blocks[0].refs {
+            if let WordBlockRef::Affine { stride, .. } = r {
+                *stride = 128;
+            }
+        }
+        assert!(matches!(
+            Program::new(sys, ports, &[]),
+            Err(StepError::BadStatement("uniform block wider than an application"))
+        ));
     }
 
     #[test]
