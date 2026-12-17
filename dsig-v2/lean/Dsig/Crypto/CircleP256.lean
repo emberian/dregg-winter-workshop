@@ -609,6 +609,12 @@ structure CircleBaseFoldSchedule where
   /-- The base field's prime: `p_256` for the circle instance, the prime of an elliptic-curve FFT
   instance otherwise (`Dsig.Crypto.EcfftSchedules`). -/
   fieldP        : Nat := p256P
+  /-- Sumcheck variables folded per committed round after the first phase (Rust
+  `CircleBaseFoldParams::fold_step`); `0` is the one-round mode, which sends `g` in the clear. -/
+  foldStep      : Nat := 0
+  /-- Multi-round mode: `log2` of the coefficient count sent in the clear (`final_log`); `0` in
+  one-round mode. -/
+  finalLog      : Nat := 0
 
 namespace CircleBaseFoldSchedule
 
@@ -673,9 +679,27 @@ def romEnvelope (digestBits logT : Nat) (eps : Frac) : Frac :=
   ((2 ^ logT : Nat) : Frac) * eps
     + ⟨4 * (2 ^ logT) ^ 2, 2 ^ digestBits, Nat.pow_pos (by decide)⟩
 
+/-- Committed rounds after the first phase, `⌈(logDeg - fold0 - finalLog) / foldStep⌉` (Rust
+`round_steps().len()`), each committing one folded codeword in its own Merkle tree; `0` in
+one-round mode. -/
+def laterRounds (s : CircleBaseFoldSchedule) : Nat :=
+  if s.foldStep = 0 then 0 else (s.logDeg - s.fold0 - s.finalLog + s.foldStep - 1) / s.foldStep
+
+/-- Fiat–Shamir challenge rounds of the opening: one per sumcheck round (`fold0`, then in
+multi-round mode down to `2^finalLog` coefficients), `beta`, and the query round. A later round's
+Merkle root travels in the message of that round's first sumcheck polynomial, so the opening's
+`1 + laterRounds` trees add no rounds beyond these. -/
+def basefoldRounds (s : CircleBaseFoldSchedule) : Nat :=
+  (if s.foldStep = 0 then s.fold0 else s.logDeg - s.finalLog) + 2
+
 /-- Decidable certificate checking structural invariants, rational `sqrt(rho)` brackets,
 MDS zero-knowledge pad capacity, the `[CDHZ25]` QROM bound on `rbrBoundQ` (half the grinding
-credited), and the `>= 128`-bit classical ROM bound on `rbrBound` (all of it credited). -/
+credited), the `>= 128`-bit classical ROM bound on `rbrBound` (all of it credited), and the
+multi-round schedule: `foldStep ≤ 4`, `finalLog` below the folded variable count, and the opening's
+challenge rounds within `kRounds`. Every later round's code is a Reed–Solomon code of the same
+rate on a smaller evaluation set over the same challenge field, so its proximity-gap error is at
+most `mcaTerm` and the per-round terms are unchanged; each later tree is shallower than the first,
+so the depth bound covers them. -/
 def check (s : CircleBaseFoldSchedule) : Bool :=
   decide (11 ≤ s.logDeg)
     && decide (s.fold0 < s.logDeg)
@@ -690,12 +714,19 @@ def check (s : CircleBaseFoldSchedule) : Bool :=
     && decide (s.logDeg + s.logInvRate - s.fold0 ≤ 28)
     && decide (qromEnvelope s.digestBits s.qromLogT s.kRounds s.rbrBoundQ ≤ Frac.twoNeg s.targetBits)
     && decide (romEnvelope s.digestBits s.classicalLogT s.rbrBound ≤ Frac.twoNeg 128)
+    && decide (s.foldStep ≤ 4)
+    && decide (s.foldStep = 0 → s.finalLog = 0)
+    && decide (0 < s.foldStep → s.finalLog < s.logDeg - s.fold0)
+    && decide (s.basefoldRounds ≤ s.kRounds)
 
-/-- Canonical single-line descriptor pinned verbatim by Rust tests. -/
+/-- Canonical single-line descriptor pinned verbatim by Rust tests; multi-round schedules add
+`fold_step`, `final_log` and the number of later rounds. -/
 def descriptor (s : CircleBaseFoldSchedule) : String :=
   s!"circle-p256 name={s.name} profile={s.profileTag} log_deg={s.logDeg} log_inv_rate={s.logInvRate} " ++
   s!"fold0={s.fold0} queries={s.queries} grind={s.grindBits} digest_bytes={s.digestBits / 8} " ++
-  s!"salt_bytes={s.saltBits / 8} ext_deg={s.extDeg} list_m={s.listM} qrom_log_t={s.qromLogT} target_bits={s.targetBits}"
+  s!"salt_bytes={s.saltBits / 8} ext_deg={s.extDeg} list_m={s.listM} qrom_log_t={s.qromLogT} target_bits={s.targetBits}" ++
+  (if s.foldStep = 0 then "" else
+    s!" fold_step={s.foldStep} final_log={s.finalLog} later_rounds={s.laterRounds}")
 
 end CircleBaseFoldSchedule
 
@@ -798,7 +829,7 @@ theorem circleBaseFold_qrom_sound
     (h_ok : s.check = true) :
     U.qrom s s.qromLogT ≤ Frac.twoNeg s.targetBits := by
   simp only [CircleBaseFoldSchedule.check, Bool.and_eq_true, decide_eq_true_eq] at h_ok
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, _⟩, hm⟩, _⟩, hlo⟩, hhi⟩, hth⟩, _⟩, hk⟩, hqk⟩, hdep⟩, hqrom⟩, _⟩ := h_ok
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, _⟩, hm⟩, _⟩, hlo⟩, hhi⟩, hth⟩, _⟩, hk⟩, hqk⟩, hdep⟩, hqrom⟩, _⟩, _⟩, _⟩, _⟩, _⟩ := h_ok
   have hmca := hJ s hm hlo hhi hth
   have hrbr := (hR s hmca).2
   exact Frac.le_trans (hQ s s.rbrBoundQ hrbr hk hqk hdep) hqrom
@@ -813,7 +844,7 @@ theorem circleBaseFold_classical_sound
     (h_ok : s.check = true) :
     U.rom s s.classicalLogT ≤ Frac.twoNeg 128 := by
   simp only [CircleBaseFoldSchedule.check, Bool.and_eq_true, decide_eq_true_eq] at h_ok
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, _⟩, hm⟩, _⟩, hlo⟩, hhi⟩, hth⟩, _⟩, _⟩, _⟩, _⟩, _⟩, hrom⟩ := h_ok
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, _⟩, hm⟩, _⟩, hlo⟩, hhi⟩, hth⟩, _⟩, _⟩, _⟩, _⟩, _⟩, hrom⟩, _⟩, _⟩, _⟩, _⟩ := h_ok
   have hmca := hJ s hm hlo hhi hth
   have hrbr := (hR s hmca).1
   exact Frac.le_trans (hC s s.rbrBound hrbr) hrom

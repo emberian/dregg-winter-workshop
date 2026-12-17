@@ -277,12 +277,9 @@ impl<B: PrimeField + Scalar<Base = B>> FoldDomain<B> {
 
         let tile_len = 1usize << tile_layers;
         let num_tiles = n / tile_len;
+        let tws: Vec<&[B]> = (0..tile_layers).map(|s| self.tw0[min_layer + s].as_slice()).collect();
         let run_tile = |tile: &mut [S], tile_idx: usize| match &self.tw1 {
-            None => {
-                let tws: Vec<&[B]> =
-                    (0..tile_layers).map(|s| self.tw0[min_layer + s].as_slice()).collect();
-                S::fft_tile(tile, &tws, tile_idx);
-            }
+            None => S::fft_tile(tile, &tws, tile_idx),
             Some(_) => {
                 for s in (0..tile_layers).rev() {
                     let half = 1usize << s;
@@ -338,6 +335,25 @@ impl<B: PrimeField + Scalar<Base = B>> FoldDomain<B> {
             let pairs = 1usize << (steps - 1 - s);
             for t in 0..pairs {
                 let (lo, hi) = self.split_pair(s, fiber_idx * pairs + t, cur[2 * t], cur[2 * t + 1]);
+                cur[t] = lo + rs * (hi - lo);
+            }
+            cur.truncate(pairs);
+        }
+        cur[0]
+    }
+
+    /// Fold the `2^steps`-point fiber at `fiber_idx` of the `layer`-times folded domain by
+    /// `challenges[0..steps]` (layers `layer .. layer + steps`), returning the value of the folded
+    /// codeword at position `fiber_idx` of the `(layer + steps)`-times folded domain.
+    pub fn fold_fiber_at<S: Scalar<Base = B>>(&self, layer: usize, fiber_idx: usize, fiber: &[S], challenges: &[S]) -> S {
+        let steps = challenges.len();
+        assert!(steps >= 1 && fiber.len() == 1usize << steps);
+        assert!(layer + steps <= self.log_size);
+        let mut cur = fiber.to_vec();
+        for (s, &rs) in challenges.iter().enumerate() {
+            let pairs = 1usize << (steps - 1 - s);
+            for t in 0..pairs {
+                let (lo, hi) = self.split_pair(layer + s, fiber_idx * pairs + t, cur[2 * t], cur[2 * t + 1]);
                 cur[t] = lo + rs * (hi - lo);
             }
             cur.truncate(pairs);
