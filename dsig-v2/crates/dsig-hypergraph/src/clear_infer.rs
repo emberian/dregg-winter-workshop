@@ -738,6 +738,116 @@ impl Model {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Session certificates.
+// ---------------------------------------------------------------------------------------------
+
+const CERT_BLOCK: u8 = 0;
+const CERT_STEPS: u8 = 1;
+
+impl Model {
+    fn state_words(&self) -> usize {
+        self.step.n_out - 1
+    }
+
+    /// Prove a session from a fresh state: `prompt` fed at positions `0..`, then one sampled token
+    /// per draw, each fed back. Returns the sampled tokens and a certificate
+    /// [`Model::verify_session`] checks.
+    ///
+    /// A session of the block circuit's shape is one block proof. Any other shape that fits the
+    /// context is one step proof per position with the state after each step, so that
+    /// certificate grows with the session.
+    pub fn prove_session(&self, inv_t: u32, prompt: &[u32], draws: &[u32]) -> Result<(Vec<u32>, Vec<u8>), ClearError> {
+        if (prompt.len(), draws.len()) == self.block_shape() {
+            let (tokens, proof) = self.prove_block(inv_t, prompt, draws)?;
+            let mut cert = vec![CERT_BLOCK];
+            cert.extend_from_slice(&proof);
+            return Ok((tokens, cert));
+        }
+        let k = prompt.len();
+        if k == 0 || draws.is_empty() || k + draws.len() - 1 > self.context() {
+            return Err(ClearError::Statement);
+        }
+        let mut w = Writer(vec![CERT_STEPS]);
+        let (mut state, mut last, mut tokens) = (State::default(), 0, Vec::new());
+        for t in 0..k + draws.len() - 1 {
+            let sampling = t + 1 >= k;
+            let input = StepInput {
+                tok: if t < k { prompt[t] } else { last },
+                pos: t as u32,
+                draw: if sampling { draws[t + 1 - k] } else { 0 },
+                inv_t,
+            };
+            let (next, token, proof) = self.prove_step(&input, &state)?;
+            for (_, v) in &next.0 {
+                v.iter().for_each(|x| w.0.extend_from_slice(&x.to_le_bytes()));
+            }
+            w.len(token as usize);
+            w.blob(&proof);
+            (state, last) = (next, token);
+            if sampling {
+                tokens.push(token);
+            }
+        }
+        Ok((tokens, w.0))
+    }
+
+    /// Check that `tokens` are the tokens the model samples after `prompt` under `draws` and
+    /// `inv_t`, from a fresh state.
+    pub fn verify_session(
+        &self,
+        inv_t: u32,
+        prompt: &[u32],
+        draws: &[u32],
+        tokens: &[u32],
+        certificate: &[u8],
+    ) -> Result<(), ClearError> {
+        let (tag, body) = certificate.split_first().ok_or(ClearError::Encoding)?;
+        let k = prompt.len();
+        if tokens.len() != draws.len() {
+            return Err(ClearError::Statement);
+        }
+        match *tag {
+            CERT_BLOCK => self.verify_block(inv_t, prompt, draws, tokens, body),
+            CERT_STEPS => {
+                if k == 0 || draws.is_empty() || k + draws.len() - 1 > self.context() {
+                    return Err(ClearError::Statement);
+                }
+                let mut r = Reader(body);
+                let (mut state, mut last) = (State::default(), 0);
+                for t in 0..k + draws.len() - 1 {
+                    let sampling = t + 1 >= k;
+                    let input = StepInput {
+                        tok: if t < k { prompt[t] } else { last },
+                        pos: t as u32,
+                        draw: if sampling { draws[t + 1 - k] } else { 0 },
+                        inv_t,
+                    };
+                    let words = r.take(8 * self.state_words())?;
+                    let mut words = words.chunks_exact(8).map(|c| i64::from_le_bytes(c.try_into().unwrap()));
+                    let next = State(
+                        self.step
+                            .outs
+                            .iter()
+                            .filter(|(name, _)| name != "tok")
+                            .map(|(name, count)| (name.clone(), words.by_ref().take(*count).collect()))
+                            .collect(),
+                    );
+                    let token = r.u32()?;
+                    // The token a sampling step outputs is the one the statement lists.
+                    if sampling && token != tokens[t + 1 - k] {
+                        return Err(ClearError::Statement);
+                    }
+                    self.verify_step(&input, &state, &next, token, r.blob()?)?;
+                    (state, last) = (next, token);
+                }
+                if r.0.is_empty() { Ok(()) } else { Err(ClearError::Encoding) }
+            }
+            _ => Err(ClearError::Encoding),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // The wire form of a proof.
 // ---------------------------------------------------------------------------------------------
 

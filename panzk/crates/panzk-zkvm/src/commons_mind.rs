@@ -28,6 +28,13 @@
 //!   Since nothing in a step is chosen by the worker, a receipt that differs from the
 //!   recomputation is itself the evidence against the worker's bond.
 //!
+//! Signed replay ([`CognitionEvidence::DreggWorkerScanSlash`]) is the fast path and it is not a
+//! proof: a reader either recomputes the model or relies on the worker's bond. The proved path is
+//! [`CognitionEvidence::OpenWeightsProved`]: the same opened prompt, beacon seed and thought, with
+//! one certificate that the pinned integer model (`dsig_hypergraph::clear_infer`) samples exactly
+//! that thought from that prompt under the seed's draws ([`verify_proved_thought`]). It names no
+//! worker and needs no bond; its reader holds the model file and does not run the model.
+//!
 //! This module is an application of [`crate::prefix_umem`]: it pins a floor prefix and an
 //! extension prefix of the agent's tree and checks a keeper's step against them, the keyless
 //! `UserVault` and the cognition evidence. The tree, its PCM and its blind frames know nothing of
@@ -46,7 +53,7 @@ use crate::bushel_host::{
     digest50, words_bytes,
 };
 use crate::prefix_umem::{BitPrefix, BlindFrameSpine, PrefixUmemError, UmemRegionSlot};
-use crate::zkml_oracle::VerifiedBonsaiLayerReceipt;
+use dsig_hypergraph::clear_infer;
 
 // Compiled from panzk/lean/PanZk/Bushel/CommonsMindDecide.lean by build.rs. spend64_iff,
 // mail64_iff, openEnvelope64_iff, openWorker64_iff and openReceipt64_iff there relate each
@@ -504,10 +511,17 @@ pub enum CognitionEvidence {
     },
     /// Frontier API `(t, N)` threshold deferred-decryption notary lease (`panzk-zktls::threshold_notary`).
     ThresholdDeferredNotary(Box<TicketedNotaryLease>),
-    /// Verifiable `zkML` Bonsai (`Optic + Shout`) layer receipt bound to the suspended boundary.
-    ZkMlBonsai {
+    /// Open-weights thought under the same sealed inbox and beacon, proved in the clear: the
+    /// opened prompt, the tokens generated from it, and one certificate that the model pinned by
+    /// [`OpenWeightsPin::model`] samples exactly those tokens after that prompt with the draws of
+    /// the beacon seed ([`open_weights_draw`]) at the pinned temperature. Checked by
+    /// [`verify_proved_thought`]; no worker is named.
+    OpenWeightsProved {
         prompt_digest: Digest50,
-        receipt: Box<VerifiedBonsaiLayerReceipt>,
+        sealed_beacon: SealedBeaconWitness,
+        prompt: OpenPrompt,
+        thought: Vec<u32>,
+        certificate: Vec<u8>,
     },
 }
 
@@ -515,7 +529,7 @@ impl CognitionEvidence {
     pub fn prompt_digest(&self) -> &Digest50 {
         match self {
             Self::DreggWorkerScanSlash { prompt_digest, .. }
-            | Self::ZkMlBonsai { prompt_digest, .. } => prompt_digest,
+            | Self::OpenWeightsProved { prompt_digest, .. } => prompt_digest,
             Self::ThresholdDeferredNotary(lease) => &lease.prompt_digest,
         }
     }
@@ -628,6 +642,64 @@ impl OpenReceiptFacts {
     }
 }
 
+/// The public 32-bit draw of step `step` of an open-weights thought proved in the clear: no
+/// party chooses it once the beacon seed is fixed.
+pub fn open_weights_draw(seed: &Digest50, step: u64) -> u32 {
+    let d = digest50(b"bushel.commons_mind.open_draw.v1", &[seed, &step.to_le_bytes()]);
+    u32::from_le_bytes([d[0], d[1], d[2], d[3]])
+}
+
+/// The inverse temperature the integer model reads, in units of `1 / 256`, for a `Q16`
+/// temperature: `2^24 / temperature`, at most the model's bound of `1024` (a temperature of a
+/// quarter or below, zero included, samples at the bound).
+pub fn open_weights_inv_t(temperature_q16: u32) -> u32 {
+    ((1u32 << 24) / temperature_q16.max(1)).min(1024)
+}
+
+/// Prove an open-weights thought of `tokens` tokens in the clear: the tokens `model` samples
+/// after `prompt` with the draws of `seed` at the pinned temperature, and their certificate.
+pub fn prove_thought(
+    spec: &CommonsMindSpec,
+    model: &clear_infer::Model,
+    seed: &Digest50,
+    prompt: &OpenPrompt,
+    tokens: u32,
+) -> Result<(Vec<u32>, Vec<u8>), CommonsMindError> {
+    let draws: Vec<u32> = (0..u64::from(tokens)).map(|i| open_weights_draw(seed, i)).collect();
+    model
+        .prove_session(open_weights_inv_t(spec.open_weights.temperature_q16), &prompt.tokens(), &draws)
+        .map_err(|e| CommonsMindError::VerifierRejected(format!("thought cannot be proved: {e:?}")))
+}
+
+/// What a [`CommonsMindCognitionVerifier`] holding the model file decides about
+/// [`CognitionEvidence::OpenWeightsProved`]: `model` is the one the constitution pins, and the
+/// certificate shows that it samples exactly `thought` after the opened prompt, from a fresh
+/// state, with the draws of the evidence's seed at the pinned temperature. The envelope has
+/// already tied the prompt, the seed and the thought to the state, the inbox and the beacon.
+pub fn verify_proved_thought(
+    spec: &CommonsMindSpec,
+    model: &clear_infer::Model,
+    evidence: &CognitionEvidence,
+) -> Result<(), CommonsMindError> {
+    let CognitionEvidence::OpenWeightsProved { sealed_beacon, prompt, thought, certificate, .. } = evidence else {
+        return Err(CommonsMindError::InvalidCognition("evidence is not a proved open-weights thought"));
+    };
+    if model.commitment() != spec.open_weights.model {
+        return Err(CommonsMindError::VerifierRejected("model file is not the pinned model".into()));
+    }
+    let draws: Vec<u32> =
+        (0..thought.len() as u64).map(|i| open_weights_draw(&sealed_beacon.derived_seed, i)).collect();
+    model
+        .verify_session(
+            open_weights_inv_t(spec.open_weights.temperature_q16),
+            &prompt.tokens(),
+            &draws,
+            thought,
+            certificate,
+        )
+        .map_err(|e| CommonsMindError::VerifierRejected(format!("thought certificate: {e:?}")))
+}
+
 /// `CommonsMindDecide.openWorker64`: the worker of open-weights evidence is registered with the
 /// host (`bond` is what it has posted) and its bond is at least `spec.min_worker_bond`.
 pub fn decide_open_worker(spec: &CommonsMindSpec, bond: Option<u64>) -> Result<(), CommonsMindError> {
@@ -652,7 +724,8 @@ impl KeeperStepBundle {
     ///      the length of the thought, and the post-state's cortex;
     ///    - `ThresholdDeferredNotary`: matching `(episode_seq, lease_holder)`, `lease_bond >= min_lease_bond`,
     ///      the canonical HTTP/1.1 request, and `ThresholdSessionAttestation::verify(&spec.notary_committee, &wire)`;
-    ///    - every substrate, `ZkMlBonsai` included: `verifier.verify_cognition` accepts the evidence;
+    ///    - `OpenWeightsProved`: the same envelope, the thought counted by its tokens;
+    ///    - every substrate: `verifier.verify_cognition` accepts the evidence;
     /// 4. Anti-mail-pump rule (`CommonsMindDecide.mail64`): `ExternalMail` cannot draw from
     ///    `UserVault` (`proposed_spend == 0`) and deducts `min_mail_gas` from `mail_gas_escrow`;
     /// 5. `SelfScheduledWakeup` (`CommonsMindDecide.spend64`): `CLOSURE` Theorem 2
@@ -700,8 +773,21 @@ impl KeeperStepBundle {
             return Err(CommonsMindError::InvalidCognition("prompt digest mismatch"));
         }
 
-        match &self.cognition {
+        // What an open-weights step opens, and how many tokens of thought its evidence covers.
+        let open_weights = match &self.cognition {
             CognitionEvidence::DreggWorkerScanSlash { sealed_beacon, prompt, thought, receipts, .. } => {
+                // The thought is counted by its receipts: one per token, or the count is refused.
+                Some((sealed_beacon, prompt, thought, if receipts.len() == thought.len() { thought.len() as u64 } else { 0 }))
+            }
+            CognitionEvidence::OpenWeightsProved { sealed_beacon, prompt, thought, .. } => {
+                Some((sealed_beacon, prompt, thought, thought.len() as u64))
+            }
+            CognitionEvidence::ThresholdDeferredNotary(_) => None,
+        };
+        match &self.cognition {
+            CognitionEvidence::DreggWorkerScanSlash { .. } | CognitionEvidence::OpenWeightsProved { .. } => {
+                let (sealed_beacon, prompt, thought, thought_len) =
+                    open_weights.expect("both open-weights variants were opened above");
                 let beacon = anchor.inbox.beacon.ok_or(CommonsMindError::AnchorMismatch(
                     "open-weights step without a host-verified beacon",
                 ))?;
@@ -715,8 +801,6 @@ impl KeeperStepBundle {
                     thought,
                     spec.open_weights.cortex_window,
                 ));
-                // The thought is counted by its receipts: one per token, or the count is refused.
-                let thought_len = if receipts.len() == thought.len() { thought.len() as u64 } else { 0 };
                 let refusal = match dww_cm_open_envelope(
                     anchor.inbox.seal_slot,
                     beacon.slot,
@@ -744,7 +828,7 @@ impl KeeperStepBundle {
                     7 => Some(CommonsMindError::InvalidCognition("constitution tokens do not open the constitution digest")),
                     8 => Some(CommonsMindError::InvalidCognition("cortex tokens do not open the floor page")),
                     9 => Some(CommonsMindError::InvalidCognition("mail tokens do not open the sealed inbox")),
-                    10 => Some(CommonsMindError::InvalidCognition("thought is empty, over the constitution's bound, or not one receipt per token")),
+                    10 => Some(CommonsMindError::InvalidCognition("thought is empty, over the constitution's bound, or not covered token for token by its evidence")),
                     _ => Some(CommonsMindError::InvalidCognition("post-state cortex is not the pre-state cortex with the thought appended")),
                 };
                 if let Some(refusal) = refusal {
@@ -765,8 +849,6 @@ impl KeeperStepBundle {
                     .verify(&spec.notary_committee, &lease.wire)
                     .map_err(|e| CommonsMindError::VerifierRejected(format!("{e:?}")))?;
             }
-            // The receipt is checked against the host's caveat, layer and graph by `verifier`.
-            CognitionEvidence::ZkMlBonsai { .. } => {}
         }
         verifier.verify_cognition(spec, &canonical_prompt, &self.cognition)?;
 
@@ -1497,8 +1579,8 @@ impl SealedInboxBatch {
 ///   token ([`OpenReceiptFacts::decide`]); and, when the host holds the weights, recomputing each
 ///   step gives the same receipt;
 /// - `ThresholdDeferredNotary`: `lease_bond_posted` is actually escrowed for this lease;
-/// - `ZkMlBonsai`: the receipt verifies against the host's caveat, layer and nonlinear graph
-///   (`zkml_oracle::verify_bonsai_layer_receipt`) and is bound to `canonical_prompt`.
+/// - `OpenWeightsProved`: the certificate verifies against the model file the host holds, whose
+///   pin is `spec.open_weights.model` ([`verify_proved_thought`]).
 pub trait CommonsMindCognitionVerifier {
     fn verify_cognition(
         &self,
@@ -2095,6 +2177,195 @@ mod tests {
             body
         )
         .into_bytes()
+    }
+
+    /// A host that holds the model file: it decides a proved thought by its certificate.
+    struct ModelHost(clear_infer::Model);
+
+    impl CommonsMindCognitionVerifier for ModelHost {
+        fn verify_cognition(
+            &self,
+            spec: &CommonsMindSpec,
+            _canonical_prompt: &Digest50,
+            evidence: &CognitionEvidence,
+        ) -> Result<(), CommonsMindError> {
+            verify_proved_thought(spec, &self.0, evidence)
+        }
+
+        fn verify_canary(
+            &self,
+            _spec: &CommonsMindSpec,
+            _claim: &DeprecationClaim,
+            _canary: &CanaryRefutation,
+        ) -> Result<(), CommonsMindError> {
+            Err(CommonsMindError::VerifierRejected("no canary in this test".into()))
+        }
+    }
+
+    /// An open-weights step whose evidence is a proof in the clear: the Lean-emitted nano model
+    /// (`dsig-hypergraph/descriptors/clear_infer_nano.dsig.cbor`) samples the thought from the
+    /// opened prompt under the beacon seed's draws, and the envelope accepts the step from a host
+    /// that holds the model file and never runs the model.
+    #[test]
+    fn an_open_weights_thought_is_accepted_on_its_proof() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../dsig-v2/crates/dsig-hypergraph/descriptors/clear_infer_nano.dsig.cbor"
+        );
+        let model = clear_infer::Model::load_pinned(&std::fs::read(path).unwrap(), clear_infer::CLEAR_INFER_NANO_PIN).unwrap();
+        let treasury = KeylessVaultTreasury {
+            settle_dom: [0xA1; 32],
+            vault_owner_pda: [0xB2; 32],
+            vault_nonce: [0xC3; 32],
+            asset_mint: [0u8; 32],
+            asset_decimals: 9,
+        };
+        // Two prompt tokens and three of thought: the shape of the model file's block circuit.
+        let constitution = vec![7u32];
+        let cortex: Vec<u32> = Vec::new();
+        let mail = vec![vec![9u32]];
+        let spec = CommonsMindSpec {
+            bushel_id: 9,
+            instance_id: 1,
+            constitution_digest: constitution_digest(&constitution),
+            constitution_mode: ConstitutionMode::Immutable,
+            initial_substrate: CognitionSubstrate::OpenWeights,
+            floor_prefix: BitPrefix::from_bits([false]),
+            extension_prefix: BitPrefix::from_bits([true]),
+            max_epoch_spend: 3,
+            floor_reserve: 2,
+            min_mail_gas: 1,
+            dormancy_eras: 1,
+            min_lease_bond: 10,
+            notary_committee: NotaryCommittee::new(2, vec![[1u8; 50], [2u8; 50], [3u8; 50]]).unwrap(),
+            frontier_access: NotaryAccessStructure::TeeAndCommittee { min_tees_of_m: (2, 3), committee_t_of_n: (2, 3) },
+            successor_reaffirmations_k: 3,
+            deprecation_window_eras: 2,
+            min_worker_bond: 100,
+            treasury,
+            open_weights: OpenWeightsPin { model: model.commitment(), ..test_pin() },
+        };
+        let vault = UserVault::opened(
+            treasury.vault_owner_pda,
+            treasury.vault_nonce,
+            treasury.asset_mint,
+            treasury.asset_decimals,
+            treasury.settle_dom,
+            5,
+            [0, 0],
+        )
+        .unwrap();
+        let tree = sample_tree().set_at(&spec.floor_prefix, cortex_page(&cortex)).unwrap();
+        let cortex_pre = cortex_digest(&cortex);
+        let sealed_inbox = sealed_inbox_root(&mail);
+        let beacon = [0x88; 32];
+        let seed = spec.open_weights_seed(&tree.root(), &sealed_inbox, &beacon);
+        let opened = OpenPrompt { constitution, cortex: cortex.clone(), mail };
+
+        let (thought, certificate) = prove_thought(&spec, &model, &seed, &opened, 3).unwrap();
+        assert_eq!(thought.len(), 3);
+        let post_tree = tree
+            .set_at(&spec.floor_prefix, cortex_page(&next_cortex(&cortex, &thought, spec.open_weights.cortex_window)))
+            .unwrap();
+        let frame = BlindFrameSpine::of_step(spec.target(), &spec.floor_prefix, &tree, &post_tree, None).unwrap();
+        let anchor = KeeperStepAnchor {
+            current_tree_root: tree.root(),
+            current_epoch: 0,
+            epoch_spent: 0,
+            inbox: HostInboxAnchor {
+                sealed_inbox_root: sealed_inbox,
+                seal_slot: 10,
+                beacon: Some(VerifiedBeacon { slot: 11, value: beacon }),
+            },
+        };
+        let bundle = KeeperStepBundle {
+            keeper: 777,
+            epoch: 0,
+            episode_seq: 0,
+            wakeup: WakeupKind::SelfScheduledWakeup,
+            pre_tree_root: tree.root(),
+            post_tree_root: post_tree.root(),
+            cortex_pre_root: cortex_pre,
+            sealed_inbox_root: sealed_inbox,
+            cognition: CognitionEvidence::OpenWeightsProved {
+                prompt_digest: spec.canonical_prompt_digest(&cortex_pre, &sealed_inbox, 0),
+                sealed_beacon: SealedBeaconWitness {
+                    sealed_inbox_root: sealed_inbox,
+                    seal_slot: 10,
+                    beacon_slot: 11,
+                    state_root: tree.root(),
+                    beacon,
+                    derived_seed: seed,
+                },
+                prompt: opened,
+                thought: thought.clone(),
+                certificate,
+            },
+            proposed_spend: 1,
+            blind_frame: frame,
+            pay_channel_terms: None,
+            deltas: Vec::new(),
+        };
+        let host = ModelHost(model);
+        bundle.validate_envelope(&spec, &vault, &anchor, &host).unwrap();
+
+        // The certificate is of this thought under this seed and this pinned model only.
+        let with = |edit: &dyn Fn(&mut KeeperStepBundle)| {
+            let mut other = bundle.clone();
+            edit(&mut other);
+            other.validate_envelope(&spec, &vault, &anchor, &host)
+        };
+        let other_thought = with(&|b| {
+            let CognitionEvidence::OpenWeightsProved { thought, .. } = &mut b.cognition else { unreachable!() };
+            thought[2] = (thought[2] + 1) % 16;
+            let next = cortex_page(&next_cortex(&cortex, thought, spec.open_weights.cortex_window));
+            let post = tree.set_at(&spec.floor_prefix, next).unwrap();
+            b.post_tree_root = post.root();
+            b.blind_frame = BlindFrameSpine::of_step(spec.target(), &spec.floor_prefix, &tree, &post, None).unwrap();
+        });
+        assert!(matches!(other_thought, Err(CommonsMindError::VerifierRejected(_))), "{other_thought:?}");
+        let cut = with(&|b| {
+            let CognitionEvidence::OpenWeightsProved { certificate, .. } = &mut b.cognition else { unreachable!() };
+            certificate.pop();
+        });
+        assert!(matches!(cut, Err(CommonsMindError::VerifierRejected(_))), "{cut:?}");
+        let other_spec = CommonsMindSpec { open_weights: OpenWeightsPin { temperature_q16: 32_768, ..spec.open_weights }, ..spec.clone() };
+        assert!(matches!(
+            bundle.validate_envelope(&other_spec, &vault, &anchor, &host),
+            Err(CommonsMindError::VerifierRejected(_))
+        ));
+        let unpinned = CommonsMindSpec { open_weights: OpenWeightsPin { model: [0x52; 32], ..spec.open_weights }, ..spec.clone() };
+        assert!(matches!(
+            bundle.validate_envelope(&unpinned, &vault, &anchor, &host),
+            Err(CommonsMindError::VerifierRejected(_))
+        ));
+        // The envelope still ties the thought to the state: a thought the frame does not append.
+        let unappended = with(&|b| {
+            let CognitionEvidence::OpenWeightsProved { thought, .. } = &mut b.cognition else { unreachable!() };
+            thought[0] ^= 1;
+        });
+        assert_eq!(
+            unappended,
+            Err(CommonsMindError::InvalidCognition("post-state cortex is not the pre-state cortex with the thought appended"))
+        );
+        // Signed replay of the same thought is other evidence: it carries no certificate.
+        let CognitionEvidence::OpenWeightsProved { prompt_digest, sealed_beacon, prompt, thought, .. } =
+            bundle.cognition.clone()
+        else {
+            unreachable!()
+        };
+        let replay = CognitionEvidence::DreggWorkerScanSlash {
+            worker_bond_id: [0x99; 32],
+            prompt_digest,
+            sealed_beacon,
+            prompt,
+            thought,
+            receipts: vec![vec![0xD1]; 3],
+        };
+        assert_eq!(
+            verify_proved_thought(&spec, &host.0, &replay),
+            Err(CommonsMindError::InvalidCognition("evidence is not a proved open-weights thought"))
+        );
     }
 
     #[test]

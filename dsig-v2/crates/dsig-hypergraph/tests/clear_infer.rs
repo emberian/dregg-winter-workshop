@@ -139,6 +139,27 @@ fn a_block_of_tokens_is_one_proof() {
     assert_eq!(model.verify_block(1025, &kat.prompt, &kat.draws, &tokens, &proof), Err(ClearError::Admit { index: 0 }));
 }
 
+#[test]
+fn a_session_certificate_is_a_block_proof_or_linked_step_proofs() {
+    let model = nano();
+    let kat = model.kat().clone();
+    // The block circuit's shape: one proof.
+    let (tokens, block) = model.prove_session(kat.inv_t, &kat.prompt, &kat.draws).unwrap();
+    assert_eq!(tokens, kat.tokens);
+    model.verify_session(kat.inv_t, &kat.prompt, &kat.draws, &tokens, &block).unwrap();
+    // Another shape: one prompt token and two sampled, as two linked step proofs.
+    let (prompt, draws) = (&kat.prompt[..1], &kat.draws[..2]);
+    let (tokens, steps) = model.prove_session(kat.inv_t, prompt, draws).unwrap();
+    assert_eq!(tokens, session(&model, kat.inv_t, prompt, draws).1);
+    model.verify_session(kat.inv_t, prompt, draws, &tokens, &steps).unwrap();
+    eprintln!("clear_infer nano session: block certificate {} B, two-step certificate {} B", block.len(), steps.len());
+    let mut other = tokens.clone();
+    other[1] = (other[1] + 1) % model.vocab() as u32;
+    assert!(model.verify_session(kat.inv_t, prompt, draws, &other, &steps).is_err());
+    assert!(model.verify_session(kat.inv_t, prompt, &[draws[0], draws[1] ^ 1], &tokens, &steps).is_err());
+    assert!(model.verify_session(kat.inv_t, &kat.prompt, &kat.draws, &kat.tokens, &steps).is_err());
+}
+
 /// Costs on a model file given by `DSIG_CLEAR_INFER_BUNDLE` (`lake exe infer-emit --tiny OUT K N`
 /// writes the widths of `BonsaiConfig::tiny_test`).
 #[test]
