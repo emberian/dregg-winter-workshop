@@ -22,6 +22,7 @@ The forms and the hypotheses tested here are those of:
 * `TxPlainTmpl.tmplStmt` / `tmplStmt_legacy` (an instance of the one plain-transfer template):
   `plainStmt`'s, a fork from Prague to BPO2, a legacy or EIP-1559 transaction with no access
   list, a sender without code, a target above the precompile range;
+* `TxTreeStmt.preStmt` (a call to a precompile, which Jaune runs at the frame's entry);
 * `TxTreeStmt.delStmt` (a call to a target whose code is an EIP-7702 designator) and
   `TxTreeStmt.noCodeStmt` (a call to a codeless target whose words are not left empty);
 * `SysStmt.sysStmt`, `SysStmt.requestStmt`, `SysStmt.depositStmt`, `SysStmt.buildStmt`,
@@ -118,8 +119,8 @@ def classifyTx (s : TxShape) : String × List String :=
   if s.auth then
     match s.authWhy with
     | some why => ("none", [why])
-    | none => if s.precompile then ("none", ["hpre: precompile target"]) else ("rootCore", ["set-code tuples"]) else
-  if s.precompile then ("none", ["hpre: precompile target"]) else
+    | none => ("rootCore", if s.precompile then ["set-code tuples", "precompile target"] else ["set-code tuples"]) else
+  if s.precompile then (if s.delegatedTarget then ("delStmt", []) else ("preStmt", [])) else
   if s.delegatedTarget then ("delStmt", []) else
   if s.code then ("rootStmt", []) else
   if s.leftEmpty then ("none", ["noCodeStmt hTe: target left empty"]) else
