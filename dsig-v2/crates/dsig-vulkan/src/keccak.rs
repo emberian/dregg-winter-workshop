@@ -7,9 +7,11 @@ use dsig_keccak_gkr::Variant;
 use crate::cpu::{STATE_BITS, check_count, trace_rounds};
 use crate::{Buffer, Device, Error, Kernel, Step, copy_bytes_to_states, copy_bytes_to_words, states_as_bytes};
 
-/// A bitsliced trace resident in device memory (`[block][layer][1600]` u64 words).
+/// A bitsliced trace resident in device memory (`[block][layer][1600]` u64 words), with its
+/// instances' final states (`[instance][25]` words).
 pub struct GpuTrace {
     pub buffer: Buffer,
+    pub outputs: Buffer,
     pub count: usize,
     pub rounds: usize,
     pub blocks: usize,
@@ -32,7 +34,8 @@ pub struct KeccakTrace {
 }
 
 impl Device {
-    fn trace_job(&self, variant: Variant, inputs: &[State], outs: TraceOutputs, download: bool) -> Result<(GpuTrace, KeccakTrace), Error> {
+    /// The trace job; `finals` (bitsliced only) also writes the final states, kept with the trace.
+    fn trace_job(&self, variant: Variant, inputs: &[State], outs: TraceOutputs, finals: bool, download: bool) -> Result<(GpuTrace, KeccakTrace), Error> {
         let (rounds, rc0) = trace_rounds(variant)?;
         let count = inputs.len();
         check_count(count)?;
@@ -40,11 +43,18 @@ impl Device {
         let layers = rounds + 1;
         let in_bytes = states_as_bytes(inputs);
         let inp = self.buffer(in_bytes.len() as u64)?;
-        let states_len = if outs.states { (count * layers * 25 * 8) as u64 } else { 16 };
+        let states_len = if outs.states {
+            (count * layers * 25 * 8) as u64
+        } else if finals {
+            (count * 25 * 8) as u64
+        } else {
+            16
+        };
         let bits_len = if outs.bitsliced { (blocks * layers * STATE_BITS * 8) as u64 } else { 16 };
         let sbuf = self.buffer(states_len)?;
         let bbuf = self.buffer(bits_len)?;
-        let flags = outs.states as u32 | (outs.bitsliced as u32) << 1;
+        let finals = finals && outs.bitsliced && !outs.states;
+        let flags = outs.states as u32 | (outs.bitsliced as u32) << 1 | (finals as u32) << 2;
         let push = [crate::to_u32(count, "instances")?, rounds as u32, rc0 as u32, flags];
         let mut steps = vec![
             Step::Upload(&inp, in_bytes),
@@ -73,18 +83,18 @@ impl Device {
             KeccakTrace { rounds, states, bitsliced }
         })?;
         drop(steps);
-        Ok((GpuTrace { buffer: bbuf, count, rounds, blocks }, host))
+        Ok((GpuTrace { buffer: bbuf, outputs: sbuf, count, rounds, blocks }, host))
     }
 
     /// Compute the trace and download the requested outputs.
     pub fn keccak_trace(&self, variant: Variant, inputs: &[State], outs: TraceOutputs) -> Result<KeccakTrace, Error> {
-        Ok(self.trace_job(variant, inputs, outs, true)?.1)
+        Ok(self.trace_job(variant, inputs, outs, false, true)?.1)
     }
 
-    /// Compute the bitsliced trace and keep it in device memory (input to the GKR layer kernels,
-    /// [`crate::keccak_gkr`]).
+    /// Compute the bitsliced trace and the final states and keep them in device memory (input to
+    /// the GKR layer kernels, [`crate::keccak_gkr`]).
     pub fn keccak_trace_resident(&self, variant: Variant, inputs: &[State]) -> Result<GpuTrace, Error> {
-        Ok(self.trace_job(variant, inputs, TraceOutputs { states: false, bitsliced: true }, false)?.0)
+        Ok(self.trace_job(variant, inputs, TraceOutputs { states: false, bitsliced: true }, true, false)?.0)
     }
 
     /// Re-fill an existing VRAM-resident [`GpuTrace`] buffer in place without re-allocating.
@@ -98,17 +108,19 @@ impl Device {
         if trace.buffer.size() < need_bytes {
             trace.buffer = self.buffer(need_bytes)?;
         }
+        if trace.outputs.size() < (count * 25 * 8) as u64 {
+            trace.outputs = self.buffer((count * 25 * 8) as u64)?;
+        }
         trace.count = count;
         trace.rounds = rounds;
         trace.blocks = blocks;
         let in_bytes = states_as_bytes(inputs);
         let inp = self.buffer(in_bytes.len() as u64)?;
-        let dummy_s = self.buffer(16)?;
-        let push = [crate::to_u32(count, "instances")?, rounds as u32, rc0 as u32, 2];
+        let push = [crate::to_u32(count, "instances")?, rounds as u32, rc0 as u32, 6];
         let steps = [
             Step::Upload(&inp, in_bytes),
             Step::TimerStart,
-            Step::Dispatch(Kernel::KeccakTrace, vec![&inp, &dummy_s, &trace.buffer], push, crate::to_u32(blocks, "blocks")?),
+            Step::Dispatch(Kernel::KeccakTrace, vec![&inp, &trace.outputs, &trace.buffer], push, crate::to_u32(blocks, "blocks")?),
             Step::TimerStop,
         ];
         self.run_with(&steps, |_| ())

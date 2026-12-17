@@ -5,10 +5,11 @@
 
 // Batched Keccak-p[1600] trace for the binary-field Keccak GKR prover.
 // One workgroup = one 64-instance block:
-//   * When only bitsliced output is requested (`flags == 2`, the GKR prover hot path), inputs are
-//     transposed ONCE at layer 0 so thread `t` owns bit position `z = t` across all 64 instances
-//     in registers (`s[25]`), cutting shared-memory reads by 53x and writing coalesced 64-thread
-//     blocks straight to `bits_out`.
+//   * When only bitsliced output is requested (`flags & 3 == 2`, the GKR prover hot path), inputs
+//     are transposed ONCE at layer 0 so thread `t` owns bit position `z = t` across all 64
+//     instances in registers (`s[25]`), cutting shared-memory reads by 53x and writing coalesced
+//     64-thread blocks straight to `bits_out`; with `flags & 4` the final states go to
+//     `states_out[instance]` as well.
 //   * When natural states are also requested (`flags & 1 != 0`), thread `t` steps instance
 //     `64 * block + t` and emits requested outputs.
 
@@ -120,6 +121,23 @@ void run_bitsliced_only(uint t, uint block, uint inst, bool live) {
         }
         barrier();
     }
+    if ((pc.flags & 4u) != 0u) {
+        // The final states: word w of instance 64 block + t is bit t of s[w] across the
+        // invocations.
+        [[unroll]] for (uint w = 0u; w < 25u; ++w) {
+            sh[w * 64u + t] = s[w];
+        }
+        barrier();
+        if (live) {
+            for (uint w = 0u; w < 25u; ++w) {
+                uint64_t word = 0ul;
+                for (uint z = 0u; z < 64u; ++z) {
+                    word |= ((sh[w * 64u + z] >> t) & 1ul) << z;
+                }
+                states_out[inst * 25u + w] = word;
+            }
+        }
+    }
 }
 
 void main() {
@@ -127,7 +145,7 @@ void main() {
     uint block = gl_WorkGroupID.x;
     uint inst = block * 64u + t;
     bool live = inst < pc.count;
-    if (pc.flags == 2u) {
+    if ((pc.flags & 3u) == 2u) {
         run_bitsliced_only(t, block, inst, live);
         return;
     }

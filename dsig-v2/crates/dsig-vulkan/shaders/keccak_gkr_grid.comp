@@ -7,8 +7,8 @@
 //   R[t][c] = XOR_{g, j} wg[g][j] * bit c of Q_{g,t,j}
 // with wg[g][j] = eq_hi[g] w[j] (keccak_gkr_scale) and Q_{g,t,j} the 47-bit carry-less product
 // e(D1) e(D2) of the embeddings of D1 = XOR_{k in box(t)} u_k[next1 j], D2 = the same at next2 j,
-// plus e(1) e(u_k[j] + u_k[next2 j]) at a binary point (box = {k}). A bit-matrix product over GF(2):
-// every bit of Q selects a 320-bit weight.
+// plus e(1) e(u_k[j] + u_k[next2 j]) at a binary point (box = {k}), u the layer's linear image
+// (keccak_gkr_linear). A bit-matrix product over GF(2): every bit of Q selects a 320-bit weight.
 //
 // Workgroup (range, part): groups range * gpw .. (range + 1) * gpw, grid points
 // PTS part .. PTS part + PTS - 1 (81 / PTS parts). Invocation (tl, q) owns point PTS part + tl and
@@ -23,14 +23,12 @@
 
 layout(local_size_x = 972, local_size_y = 1, local_size_z = 1) in;
 
-layout(std430, set = 0, binding = 0) readonly buffer Trace { uint64_t trace[]; };
+layout(std430, set = 0, binding = 0) readonly buffer U { uint64_t u_words[]; };
 layout(std430, set = 0, binding = 1) readonly buffer Wg { uint wg[]; };
 layout(std430, set = 0, binding = 2) readonly buffer Consts { uint consts[]; };
 layout(std430, set = 0, binding = 3) writeonly buffer Partial { uint partial[]; };
 
 layout(push_constant) uniform Push {
-    uint layers;
-    uint layer;
     uint groups;
     uint gpw;
 } pc;
@@ -92,7 +90,7 @@ uint64_t fetch_u(uint tid, uint blk0, uint j0) {
     uint x = lane % 5u;
     uint y = lane / 5u;
     uint jp = p == 0u ? j : 64u * ((x + p) % 5u + 5u * y) + (j & 63u);
-    return kg_u(blk0, b, pc.layers, pc.layer, jp);
+    return u_words[(blk0 + b) * 1600u + jp];
 }
 
 // Invocation tid < 320's word of the XOR combinations of weights j0 .. j0 + 3 (tid < 160) or
@@ -149,8 +147,6 @@ void main() {
 
     for (uint g = g_lo; g < g_hi; ++g) {
         uint blk0 = 4u * g;
-        barrier();
-        kg_parities(blk0, pc.layers, pc.layer, tid, NT);
         barrier();
         // The next tile's global reads are in flight while this tile accumulates.
         uint64_t next_u = tid < 96u ? fetch_u(tid, blk0, 0u) : 0ul;

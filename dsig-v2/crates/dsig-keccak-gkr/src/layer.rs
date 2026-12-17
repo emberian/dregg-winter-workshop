@@ -830,23 +830,25 @@ pub(crate) fn prove_layer_with<C: GkrChannel>(
 
         (sent_product, mu, kappa, value)
     };
-    // 4b. The remaining pack rounds, on the table.
+    // 4b. The remaining pack rounds, on the table. A device folds at each round's challenge at
+    // the start of the next round (or of the last row's download), one submission a round.
+    let lin = linear_coefficients(&claim.weights, kappa);
     let mut rows = time(Phase::Table, || match device {
         Some(d) => {
             let eq_k = eq_table(&rho_y);
             let coef: Vec<BinExt> = eq_k.iter().flat_map(|&e| mu.iter().map(move |&m| e * m)).collect();
-            d.table(layer - 1, &coef);
+            d.table(layer - 1, &coef, &claim.weights, &lin);
             Vec::new()
         }
         None => table(trace, layer - 1, shape, &rho_y, &mu),
     });
-    let lin = linear_coefficients(&claim.weights, kappa);
+    let mut pending = None;
     for i in skip..shape.y_vars {
         let r = claim.point[i];
         let need_one = r == BinExt::ZERO;
         let (q0, q1, qinf) = time(Phase::Tail, || match device {
             Some(d) => {
-                let sums = d.tail_round(&claim.weights, &lin, need_one);
+                let sums = d.pack_round(pending.take(), need_one);
                 let eq = eq_table(&claim.point[i + 1..]);
                 sums.iter().zip(&eq).fold((BinExt::ZERO, BinExt::ZERO, BinExt::ZERO), |(z, o, n), ([a, b, c], &e)| {
                     (z ^ e * *a, o ^ e * *b, n ^ e * *c)
@@ -858,16 +860,14 @@ pub(crate) fn prove_layer_with<C: GkrChannel>(
         let q1 = if need_one { q1 } else { (value ^ q0 ^ r * q0) * r.inverse() };
         let x = pack_round_with(ch, &mut packs, q0, q1, qinf, &mut value);
         rho_y.push(x);
-        rows = time(Phase::Fold, || match device {
-            Some(d) => {
-                d.fold(x);
-                Vec::new()
-            }
-            None => fold_rows(&rows, x),
-        });
+        if device.is_some() {
+            pending = Some(x);
+        } else {
+            rows = time(Phase::Fold, || fold_rows(&rows, x));
+        }
     }
     if let Some(d) = device {
-        rows = time(Phase::Fold, || d.rows());
+        rows = time(Phase::Fold, || d.rows(pending));
     }
     debug_assert_eq!(rows.len(), STATE_BITS);
 

@@ -1,11 +1,11 @@
 //! The committed Keccak batch proof ([`dsig_keccak_gkr::prove_committed`]: the trace, the
 //! commitment of `Input || Output`, the GKR, the `BinPcs` opening) on the CPU, and again with the
-//! commitment and its opening on the GPU ([`GpuBinPcsAccelerator`]), and with the GKR's trace and
-//! layer passes on the GPU as well ([`GpuKeccakGkrAccelerator`]). Every GPU proof's bytes must
+//! GKR's trace and layer passes on the GPU ([`GpuKeccakGkrAccelerator`]), with the commitment and
+//! its opening on the GPU ([`GpuBinPcsAccelerator`]), and with both. Every GPU proof's bytes must
 //! equal the CPU proof's; the run stops otherwise.
 //!
-//! `cargo run -p dsig-vulkan --example keccak_batch_gpu_bench -- [classical|qrom] [log2 instances...] [reps]`
-//! (default `classical 14 16 17 3`). Prints, per size, the minimum over `reps` of each prover's
+//! `cargo run -p dsig-vulkan --example keccak_batch_gpu_bench -- [classical|qrom] [gkr] [log2 instances...] [reps]`
+//! (default `classical 14 16 17 3`; `gkr`: only the CPU proof and the one with the GKR alone on the GPU). Prints, per size, the minimum over `reps` of each prover's
 //! wall time, the GPU kernel time, and the proof bytes. `DSIG_THREADS` sets the CPU threads;
 //! `DSIG_PCS_TRACE=1` prints the CPU opening's phases, `DSIG_GKR_TRACE=1` every proof's phases.
 
@@ -31,6 +31,7 @@ fn main() {
         Some("qrom") => BinTarget::Qrom128,
         _ => BinTarget::Classical128,
     };
+    let only_gkr = args.iter().any(|a| a == "gkr");
     let nums: Vec<usize> =
         args.iter().filter(|a| a.parse::<usize>().is_ok()).map(|a| a.parse().unwrap()).collect();
     let (logs, reps) = match nums.len() {
@@ -70,6 +71,28 @@ fn main() {
         for _ in 1..reps {
             cpu_ms = cpu_ms.min(prove().1);
         }
+        // The GKR alone on the GPU (commitment and opening on the CPU).
+        let (mut gkr_ms, mut gkr_kern) = (f64::MAX, 0.0);
+        for _ in 0..reps.max(2) {
+            let g0 = gkr.stats();
+            let (gpu_proof, ms) = with_keccak_gkr_accelerator(gkr.clone(), prove);
+            assert!(gpu_proof.to_bytes() == cpu_bytes, "2^{log}: GPU GKR proof bytes differ from the CPU proof's");
+            if ms < gkr_ms {
+                let g = gkr.stats();
+                gkr_ms = ms;
+                gkr_kern = (g.trace_kernel_ms - g0.trace_kernel_ms)
+                    + (g.grid_kernel_ms - g0.grid_kernel_ms)
+                    + (g.table_kernel_ms - g0.table_kernel_ms)
+                    + (g.tail_kernel_ms - g0.tail_kernel_ms);
+            }
+        }
+        println!(
+            "2^{log:<2} perms: CPU {cpu_ms:9.2} ms | GPU GKR (CPU commit+open) {gkr_ms:9.2} ms (kernels {gkr_kern:7.2} ms) | {:.2}x",
+            cpu_ms / gkr_ms
+        );
+        if only_gkr {
+            continue;
+        }
         let (mut gpu_ms, mut kern_ms) = (f64::MAX, 0.0);
         for _ in 0..reps.max(2) {
             let k0 = accel.stats().gpu_kernel_ms;
@@ -90,7 +113,8 @@ fn main() {
                 all_ms = ms;
                 all_kern = accel.stats().gpu_kernel_ms - k0 + (g.trace_kernel_ms - g0.trace_kernel_ms)
                     + (g.grid_kernel_ms - g0.grid_kernel_ms)
-                    + (g.table_kernel_ms - g0.table_kernel_ms);
+                    + (g.table_kernel_ms - g0.table_kernel_ms)
+                    + (g.tail_kernel_ms - g0.tail_kernel_ms);
             }
         }
         println!(

@@ -94,6 +94,35 @@ fn keccak_gkr_on_the_gpu_has_the_cpu_proof_bytes() {
         let want: Vec<u64> = (0..4).flat_map(|b| cpu_trace[(b * 25 + layer) * 1600..(b * 25 + layer + 1) * 1600].to_vec()).collect();
         assert_eq!(got, want, "layer {layer}");
     }
+    // The final states and the boundary layers' contractions against their definitions: the
+    // top claim's (packs of one, the output layer), the bottom reduction's (packs of sixteen,
+    // the input layer, past the eight variables the table takes, so with folds) and a middle
+    // layer's.
+    {
+        use dsig_binfield::BinExt;
+        use dsig_field::poly::eq_table;
+        let inp = states(1 << 13, 41);
+        let trace = accel.trace_checked(Variant::Keccak24, &inp).unwrap();
+        let cpu_trace = cpu::keccak_trace_bitsliced(Variant::Keccak24, &inp).unwrap();
+        let finals: Vec<State> = cpu::keccak_states(Variant::Keccak24, &inp).unwrap().chunks(25).map(|c| c[24]).collect();
+        assert_eq!(trace.outputs_checked().unwrap(), finals);
+        let bit = |layer: usize, inst: usize, j: usize| (cpu_trace[((inst / 64) * 25 + layer) * 1600 + j] >> (inst % 64)) & 1 == 1;
+        let mut rng = SplitMix64::new(5);
+        for (layer, pack) in [(24, 1), (0, 16), (7, 16)] {
+            let point: Vec<BinExt> =
+                (0..(inp.len() / pack).trailing_zeros()).map(|_| BinExt(core::array::from_fn(|_| dsig_binfield::GF2_64(rng.next_u64())))).collect();
+            let eq = eq_table(&point);
+            let got = trace.fold_instances_checked(layer, pack, &point).unwrap();
+            assert_eq!(got.len(), pack * 1600);
+            for i in 0..pack {
+                for j in 0..1600 {
+                    let want = (0..eq.len()).filter(|&y| bit(layer, pack * y + i, j)).fold(BinExt::ZERO, |a, y| a ^ eq[y]);
+                    assert_eq!(got[i * 1600 + j], want, "layer {layer}, pack {pack}, place {i}, position {j}");
+                }
+            }
+        }
+        assert!(matches!(trace.fold_instances_checked(0, 4, &[]), Err(Error::Shape(_))));
+    }
     // The table's pack round against its definition, with the q(1) terms the prover asks for
     // when a pack coordinate is zero, and a fold.
     {
@@ -106,26 +135,35 @@ fn keccak_gkr_on_the_gpu_has_the_cpu_proof_bytes() {
         let coef: Vec<BinExt> = (0..256).map(|_| ext()).collect();
         let w: Vec<BinExt> = (0..1600).map(|_| ext()).collect();
         let lin: Vec<BinExt> = (0..1600).map(|_| ext()).collect();
-        trace.table_checked(9, &coef).unwrap();
-        let rows = trace.rows_checked().unwrap();
+        trace.table_checked(9, &coef, &w, &lin).unwrap();
+        let rows = trace.rows_checked(None).unwrap();
         assert_eq!(rows.len(), 4 * 1600);
         let m = maps();
         let q = |r: &[BinExt]| (0..1600).fold(BinExt::ZERO, |a, j| a ^ w[j] * r[m.next1[j] as usize] * r[m.next2[j] as usize]);
         let dot = |r: &[BinExt]| (0..1600).fold(BinExt::ZERO, |a, j| a ^ lin[j] * r[j]);
-        let got = trace.tail_round_checked(&w, &lin, true).unwrap();
-        for (a, g) in got.iter().enumerate() {
-            let (r0, r1) = (&rows[2 * a * 1600..(2 * a + 1) * 1600], &rows[(2 * a + 1) * 1600..(2 * a + 2) * 1600]);
-            let d: Vec<BinExt> = r0.iter().zip(r1).map(|(x, y)| *x ^ *y).collect();
-            assert_eq!(*g, [q(r0) ^ dot(r0), q(r1) ^ dot(r1), q(&d)], "pair {a}");
-        }
+        let round = |rows: &[BinExt], got: &[[BinExt; 3]]| {
+            assert_eq!(got.len(), rows.len() / 3200);
+            for (a, g) in got.iter().enumerate() {
+                let (r0, r1) = (&rows[2 * a * 1600..(2 * a + 1) * 1600], &rows[(2 * a + 1) * 1600..(2 * a + 2) * 1600]);
+                let d: Vec<BinExt> = r0.iter().zip(r1).map(|(x, y)| *x ^ *y).collect();
+                assert_eq!(*g, [q(r0) ^ dot(r0), q(r1) ^ dot(r1), q(&d)], "pair {a}");
+            }
+        };
+        round(&rows, &trace.pack_round_checked(None, true).unwrap());
+        // A round after a fold folds first; the rows after it are the folded ones.
         let x = ext();
-        trace.fold_checked(x).unwrap();
-        let folded = trace.rows_checked().unwrap();
-        for (k, f) in folded.iter().enumerate() {
-            let (a, j) = (k / 1600, k % 1600);
-            let (r0, r1) = (rows[2 * a * 1600 + j], rows[(2 * a + 1) * 1600 + j]);
-            assert_eq!(*f, r0 ^ x * (r0 ^ r1));
-        }
+        let folded: Vec<BinExt> = (0..2 * 1600)
+            .map(|k| {
+                let (a, j) = (k / 1600, k % 1600);
+                let (r0, r1) = (rows[2 * a * 1600 + j], rows[(2 * a + 1) * 1600 + j]);
+                r0 ^ x * (r0 ^ r1)
+            })
+            .collect();
+        round(&folded, &trace.pack_round_checked(Some(x), true).unwrap());
+        assert_eq!(trace.rows_checked(None).unwrap(), folded);
+        let y = ext();
+        let last: Vec<BinExt> = (0..1600).map(|j| folded[j] ^ y * (folded[j] ^ folded[1600 + j])).collect();
+        assert_eq!(trace.rows_checked(Some(y)).unwrap(), last);
     }
     assert!(matches!(trace.layer_checked(25), Err(Error::Shape(_))));
     assert!(matches!(accel.trace_checked(Variant::Keccak24, &states(128, 1)), Err(Error::Shape(_))));

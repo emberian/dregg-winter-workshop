@@ -100,8 +100,7 @@ pub fn stacked_boundary_words(inputs: &[State], outputs: &[State]) -> Vec<u64> {
 }
 
 /// Bitsliced trace across all layers `0..=rounds` (`blocks[b][l]` = layer `l` of 64-instance block `b`),
-/// or, when an accelerator holds it (`on_device`), only the input and output layers here
-/// (`blocks[b] = [layer 0, layer rounds]`; read them with [`Trace::block`]).
+/// or, when an accelerator holds it (`on_device`), none here: the prover asks the device.
 pub(crate) struct Trace {
     pub rounds: usize,
     pub total_halves: usize,
@@ -110,18 +109,14 @@ pub(crate) struct Trace {
 }
 
 impl Trace {
-    /// Layer `layer` of block `b`: any layer of a host trace, the input or output layer of a
-    /// device trace.
+    /// Layer `layer` of block `b` of a host trace.
     pub(crate) fn block(&self, b: usize, layer: usize) -> &Block {
-        if !self.on_device {
-            return &self.blocks[b][layer];
-        }
-        assert!(layer == 0 || layer == self.rounds, "a device trace keeps only its boundary layers on the host");
-        &self.blocks[b][(layer != 0) as usize]
+        assert!(!self.on_device, "a device trace keeps no layers on the host");
+        &self.blocks[b][layer]
     }
 
     /// [`Trace::build`], on the attached [`crate::accel::KeccakGkrAccelerator`] when it takes the
-    /// batch: the device keeps every layer, the host the input and output layers.
+    /// batch: the device keeps every layer and returns the outputs.
     #[allow(clippy::type_complexity)]
     pub(crate) fn build_proving(
         variant: Variant,
@@ -131,14 +126,10 @@ impl Trace {
             let (trace, outputs, midpoints) = Self::build(variant, inputs);
             return (trace, outputs, midpoints, None);
         };
-        let rounds = variant.gkr_rounds();
         let device = accel.trace(variant, inputs);
-        let last = device.layer(rounds);
-        assert_eq!(last.len(), inputs.len() / 64, "the device's output layer has one block per 64 permutations");
-        let firsts: Vec<Block> = par::map_range(inputs.len() / 64, 4, |b| bitsliced::pack(&inputs[64 * b..64 * b + 64]));
-        let outputs: Vec<State> = par::map_range(last.len(), 8, |b| bitsliced::unpack(&last[b], 64)).into_iter().flatten().collect();
-        let blocks = firsts.into_iter().zip(last).map(|(a, z)| vec![a, z]).collect();
-        (Trace { rounds, total_halves: inputs.len(), blocks, on_device: true }, outputs, Vec::new(), Some(device))
+        let outputs = device.outputs();
+        assert_eq!(outputs.len(), inputs.len(), "the device returns one final state per permutation");
+        (Trace { rounds: variant.gkr_rounds(), total_halves: inputs.len(), blocks: Vec::new(), on_device: true }, outputs, Vec::new(), Some(device))
     }
 
     pub(crate) fn build(variant: Variant, inputs: &[State]) -> (Self, Vec<State>, Vec<State>) {

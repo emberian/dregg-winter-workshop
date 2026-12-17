@@ -6,10 +6,10 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_ballot : require
 
-// Fold the Keccak GKR layer's table rows in pairs at x (dsig_keccak_gkr::layer::fold_rows):
-// dst[a 1600 + j] = r0 + x (r0 + r1), r0 = src[2 a 1600 + j], r1 = src[(2 a + 1) 1600 + j].
-// Bitsliced by a uniform scalar across a 32-invocation subgroup; n = pairs * 1600 is a multiple
-// of 32.
+// Fold the Keccak GKR's table rows (`row` elements each) in pairs at x = xs[xi]
+// (dsig_keccak_gkr::layer::fold_rows): dst[a row + j] = r0 + x (r0 + r1), r0 = src[2 a row + j],
+// r1 = src[(2 a + 1) row + j]. Bitsliced by a uniform scalar across a 32-invocation subgroup;
+// n = pairs * row is a multiple of 32.
 
 #include "include/binext_bitsliced.glsl"
 
@@ -21,22 +21,24 @@ layout(std430, set = 0, binding = 2) writeonly buffer Dst { uint dst[]; };
 
 layout(push_constant) uniform Push {
     uint n;
+    uint row;
+    uint xi;
 } pc;
 
 void main() {
     uint e = gl_GlobalInvocationID.x;
     bool live = e < pc.n;
-    uint a = e / 1600u;
-    uint j = e - 1600u * a;
-    uint i0 = 2u * a * 1600u + j;
+    uint a = e / pc.row;
+    uint j = e - pc.row * a;
+    uint i0 = 2u * a * pc.row + j;
     uint r0l[5], r0h[5], dl[5], dh[5], xl[5], xh[5], pl[5], ph[5];
     [[unroll]] for (uint c = 0u; c < 5u; ++c) {
         r0l[c] = live ? src[10u * i0 + 2u * c] : 0u;
         r0h[c] = live ? src[10u * i0 + 2u * c + 1u] : 0u;
-        dl[c] = r0l[c] ^ (live ? src[10u * (i0 + 1600u) + 2u * c] : 0u);
-        dh[c] = r0h[c] ^ (live ? src[10u * (i0 + 1600u) + 2u * c + 1u] : 0u);
-        xl[c] = xs[2u * c];
-        xh[c] = xs[2u * c + 1u];
+        dl[c] = r0l[c] ^ (live ? src[10u * (i0 + pc.row) + 2u * c] : 0u);
+        dh[c] = r0h[c] ^ (live ? src[10u * (i0 + pc.row) + 2u * c + 1u] : 0u);
+        xl[c] = xs[10u * pc.xi + 2u * c];
+        xh[c] = xs[10u * pc.xi + 2u * c + 1u];
     }
     bs_transpose_binext(dl, dh);
     bs_binext_mul_scalar(dl, dh, xl, xh, pl, ph);
