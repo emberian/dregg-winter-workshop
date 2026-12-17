@@ -1493,6 +1493,10 @@ impl PairSchedule {
             let linked_cfg = Config { num_vars: n_a, fold: DEFAULT_FOLD, regime: Regime::JohnsonLinear,
                 target_bits, zk: true };
             match (n_a, n_b, n_rem, grind) {
+                // DSIG call-tree JSON. Cold readers rebuild this exact plan instead
+                // of repeating the full search on each fresh verifier instance.
+                (21, 21, Some(18), 16) => return Self::staggered(linked_cfg, vec![24], vec![5], n_b, 24, 5,
+                    Some((18, 21, 4, 1)), vec![23, 22, 21], vec![3, 4, 4], grind),
                 (21, 19, Some(14), 16) => return Self::staggered(linked_cfg, vec![25], vec![5], n_b, 25, 3,
                     Some((14, 21, 3, 2)), vec![24, 23, 22, 19], vec![3, 3, 3, 2], grind),
                 (20, 20, Some(18), 16) => return Self::staggered(linked_cfg, vec![24], vec![4], n_b, 24, 4,
@@ -1521,6 +1525,18 @@ impl PairSchedule {
                 }
             }
         }
+        Self::search_staggered(n_a, n_b, n_rem, grind, target_bits)
+    }
+
+    // Separate the canonical fallback from the fast paths so tests can
+    // recompute a pinned geometry through the original search.
+    fn search_staggered(
+        n_a: usize,
+        n_b: usize,
+        n_rem: Option<usize>,
+        grind: usize,
+        target_bits: f64,
+    ) -> Result<Self, ScheduleError> {
         let mut best: Option<PairSchedule> = None;
         let regimes = [Regime::JohnsonLinear, Regime::UniqueDecoding];
         let vars_a = n_a + 1;
@@ -1811,6 +1827,15 @@ fn tail_fold_plans(vars: usize) -> Vec<Vec<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calltree_preset_matches_canonical_search() {
+        let tier = crate::SecurityTier::Standard128;
+        let preset = PairSchedule::staggered_auto_for_tier(21, 21, Some(18), 16, tier).unwrap();
+        let optimum = PairSchedule::search_staggered(21, 21, Some(18), 16, tier.config_target_bits()).unwrap();
+        assert_eq!(preset.descriptor(), optimum.descriptor());
+        assert_eq!(preset, optimum);
+    }
 
     fn close(a: f64, b: f64, tol: f64) -> bool {
         (a - b).abs() <= tol

@@ -367,4 +367,147 @@ theorem reuse_requires_current_authority (cert : Parked old f r) (same : SameVer
   authorized_write observation exact_refund paid_iff webhook_observation_only confined paid_amount
   park_iff reuse_eq_fresh reuse_after_observation reuse_requires_current_authority
 
+/-! ## From the buyer's portable DRGFIAC1 notice to an observation
+
+The browser authenticates the whole file against a separately obtained
+digest before asking the DSIG verifier. We start after canonical decoding
+of that file. The issuer comes from the receipt, so none of the following
+establishes its provenance or attests a ledger transition. -/
+
+namespace Notice
+
+structure Header where
+  context : Digest50
+  charge : Vector UInt8 32
+  recipient : Vector UInt8 32
+  amount : BitVec 64
+
+private def digit (n : Nat) : UInt8 :=
+  if n < 10 then (48 + n).toUInt8 else (87 + n).toUInt8
+
+def hex (xs : Bytes) : Bytes :=
+  xs.flatMap fun b => [digit (b.toNat / 16), digit (b.toNat % 16)]
+
+private theorem digit_inj {a b : Nat} (ha : a < 16) (hb : b < 16)
+    (h : digit a = digit b) : a = b := by
+  unfold digit at h
+  split at h <;> split at h <;>
+    have h := congrArg UInt8.toNat h <;> simp at h <;> omega
+
+private theorem hex_inj {xs ys : Bytes} (h : hex xs = hex ys) : xs = ys := by
+  induction xs generalizing ys with
+  | nil => cases ys <;> simp_all [hex]
+  | cons x xs ih =>
+    cases ys with
+    | nil => simp [hex] at h
+    | cons y ys =>
+      simp only [hex, List.flatMap_cons, List.cons_append, List.nil_append,
+        List.cons.injEq] at h
+      have lx := x.toNat_lt
+      have ly := y.toNat_lt
+      have hi := digit_inj (by omega) (by omega) h.1
+      have lo := digit_inj (by omega) (by omega) h.2.1
+      have b : x = y := UInt8.toNat_inj.mp (by omega)
+      rw [b, ih h.2.2]
+
+def Header.action (h : Header) : PublicAction :=
+  ⟨.webhook, h.amount, hex h.recipient.toList, hex h.charge.toList⟩
+
+/-- Fixed descriptor pins with the manifest pin computed from the
+header's amount and the singleton webhook kind. Both parsers operate
+on the original receipt, independently of the proposed header. -/
+structure Reader where
+  pins : Nat → TrustedPins
+  issuer : Bytes → Option XmssPublicKey
+  clear : Bytes → Option Fields
+
+variable (reader : Reader) (h : Header) (pk : XmssPublicKey)
+
+def spec : Spec := ⟨reader.pins h.amount.toNat, pk, h.action⟩
+
+/-- The raw amount check in notice::verify is separate from general
+call-tree authorization, which permits clipping to a lower policy cap. -/
+structure Checked : Prop where
+  positive : 0 < h.amount.toNat
+  bounded : h.amount.toNat < 2^24
+  key : reader.issuer r = some pk
+  verified : verifyTool c (spec reader h pk) h.context r = true
+  raw : (reader.clear r).map Fields.amount = some h.amount
+
+/-- Link the manifest pin and raw JSON parser to the authenticated DSIG
+decoding. No assumption about the action fields or debit is required. -/
+def Decodes : Prop :=
+  ∀ n signer context bytes d,
+    Authenticated (reader.pins n) signer context bytes d →
+    reader.clear bytes = some d.fields ∧ d.cap = n ∧ d.kinds = .webhookOnly
+
+omit [DecidableEq K] in
+theorem exact_report (sound : VerifierSound c Authenticated)
+    (decode : Decodes Authenticated reader) (ok : Checked c r reader h pk) :
+    ∃ d, Authenticated (reader.pins h.amount.toNat) pk h.context r d ∧
+      Consequence h.action (callId h.context) d ∧
+      reader.clear r = some d.fields ∧ d.kinds = .webhookOnly ∧
+      0 < h.amount.toNat ∧ h.amount.toNat < 2^24 ∧
+      d.fields.amount = h.amount ∧ d.fields.amount.toNat = d.cap ∧
+      hex h.charge.toList = d.fields.charge ∧
+      hex h.recipient.toList = d.fields.customer := by
+  have hv := ok.verified
+  simp only [verifyTool, spec, Bool.and_eq_true, decide_eq_true_eq] at hv
+  obtain ⟨d, auth, allowed⟩ := sound _ _ _ _ _ _ hv.1 hv.2.1 hv.2.2
+  obtain ⟨fields, cap, kind⟩ := decode _ _ _ _ _ auth
+  have raw := ok.raw
+  rw [fields, Option.map_some] at raw
+  have eq := Option.some.inj raw
+  have result := authorized_sound allowed
+  exact ⟨d, auth, result, fields, kind, ok.positive, ok.bounded, eq,
+    by rw [eq, cap], result.charge, result.recipient⟩
+
+omit [DecidableEq K] in
+/-- A receipt has just one accepted decoded header and issuer. No
+collision assumption on the short call ID or the file digest is used. -/
+theorem unique_header (sound : VerifierSound c Authenticated)
+    (decode : Decodes Authenticated reader) (ok : Checked c r reader h pk)
+    {h' : Header} {pk' : XmssPublicKey} (ok' : Checked c r reader h' pk') :
+    h = h' ∧ pk = pk' := by
+  have left := ok.verified
+  have right := ok'.verified
+  simp only [verifyTool, Bool.and_eq_true, decide_eq_true_eq] at left right
+  have context := Option.some.inj (left.1.symm.trans right.1)
+  obtain ⟨d, _, _, a, _, _, _, amt, _, ch, rc⟩ :=
+    exact_report c r Authenticated reader h pk sound decode ok
+  obtain ⟨e, _, _, b, _, _, _, amt', _, ch', rc'⟩ :=
+    exact_report c r Authenticated reader h' pk' sound decode ok'
+  have eq := Option.some.inj (a.symm.trans b)
+  rw [eq] at amt ch rc
+  have charge := Vector.toList_inj.mp (hex_inj (ch.trans ch'.symm))
+  have recipient := Vector.toList_inj.mp (hex_inj (rc.trans rc'.symm))
+  have amount := amt.symm.trans amt'
+  exact ⟨by cases h; cases h'; congr, Option.some.inj (ok.key.symm.trans ok'.key)⟩
+
+/-- A matching live form can always consume the notice under the resume
+rule. Its only possible effect is the single result-cell write. The host
+must still authenticate the caller and select the current pending state. -/
+theorem resume_iff (ok : Checked c r reader h pk)
+    (matchesSpec : f.spec = spec reader h pk) (context : c.formDigest f = h.context) :
+    accept c caps spent f r act now = some o ↔
+      live f now = true ∧ act = none ∧
+      o = ⟨f.cMembrane, c.write f.heap f.cell (output r), 0, none⟩ := by
+  have hv : verifyTool c f.spec (c.formDigest f) r = true := by
+    rw [matchesSpec, context]; exact ok.verified
+  have kind : f.spec.action.kind = .webhook := by rw [matchesSpec]; rfl
+  constructor
+  · intro done
+    obtain ⟨rfl, _, _⟩ := webhook_observation_only c caps spent f r act now kind done
+    have step := resumed c caps spent f r none now done
+    simp only [resume, world, hv, and_true] at step
+    split at step
+    · exact ⟨by assumption, rfl, (Option.some.inj step).symm⟩
+    · cases step
+  · rintro ⟨liveNow, rfl, rfl⟩
+    simp only [accept, finish, resume, world, hv, liveNow, and_self, ite_true]
+
+#assert_std_axioms exact_report unique_header resume_iff
+
+end Notice
+
 end PanZk.Bushel.AgentContinuation.CallTree
