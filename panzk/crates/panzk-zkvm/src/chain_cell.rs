@@ -13,10 +13,11 @@
 //! * the hash ports' outputs ([`StepProgram::fill_hashes`], the cycle's Keccak-p\[1600,12\]
 //!   sponge that the registration checks on every step);
 //! * quotient hints: for each division the program checks `q·D ≤ N < q·D + D`, and the caller
-//!   writes `q = ⌊N / D⌋`. `chain_step.hints` is the recipe Lean emits for them: per hint, the
-//!   slots `q` goes to and the word expressions of `N` (two words, high and low) and `D` over the
-//!   given words (the state, then the call, with the hints before it already written). [`Hint`]
-//!   evaluates one.
+//!   writes `q = ⌊N / D⌋`. `chain_step.hints` is the recipe Lean emits for them ([`HintRecipe`]):
+//!   the block's bound words as expressions over the call and state words, then per hint the
+//!   slots `q` goes to and the words of `N` and `D` (low first) over the call, state and bound
+//!   words, with the hints before it already written. The governed work words are the last
+//!   hint, a quotient by one, so the host writes the work the program computes.
 //!
 //! Every position (state words, operands, port words, hint slots, result words) comes from
 //! `chain_step.layout`, a text file of `name slot` lines ([`ChainLayout`]); none is written down
@@ -134,13 +135,13 @@ impl BExp {
         }
     }
 
-    /// The largest slot the expression reads, if any.
-    fn max_var(&self) -> Option<usize> {
+    /// Whether every slot the expression reads satisfies `ok`.
+    fn reads_only(&self, ok: &impl Fn(usize) -> bool) -> bool {
         match self {
-            BExp::Const(_) => None,
-            BExp::Var(i) => Some(*i),
-            BExp::Op(_, a, b) | BExp::Mul(a, b) | BExp::Cmp(_, a, b) => a.max_var().max(b.max_var()),
-            BExp::Shift(_, a, _) => a.max_var(),
+            BExp::Const(_) => true,
+            BExp::Var(i) => ok(*i),
+            BExp::Op(_, a, b) | BExp::Mul(a, b) | BExp::Cmp(_, a, b) => a.reads_only(ok) && b.reads_only(ok),
+            BExp::Shift(_, a, _) => a.reads_only(ok),
         }
     }
 }
@@ -166,29 +167,68 @@ impl Hint {
         Some(words.iter().take(2).enumerate().fold(0u128, |acc, (k, &w)| acc | (u128::from(w) << (64 * k))))
     }
 
-    /// Write this hint's quotient into `env` (the program's slots: call words, then state words).
-    pub fn fill(&self, env: &mut [u64]) {
+    /// The quotient over `env`, split into this hint's slots, low word first.
+    fn quotient(&self, env: &[u64]) -> Vec<u64> {
         let q = Self::value(&self.num, env)
             .zip(Self::value(&self.den, env))
             .and_then(|(n, d)| n.checked_div(d))
             .filter(|q| self.slots.len() >= 2 || *q >> 64 == 0)
             .unwrap_or(0);
-        for (k, &slot) in self.slots.iter().enumerate() {
-            env[slot] = (q >> (64 * k)) as u64;
-        }
-    }
-
-    fn max_slot(&self) -> Option<usize> {
-        let read = self.num.iter().chain(&self.den).map(BExp::max_var).max().flatten();
-        read.max(self.slots.iter().copied().max())
+        (0..self.slots.len()).map(|k| (q >> (64 * k)) as u64).collect()
     }
 }
 
-/// Decode `chain_step.hints`: magic `CHNH`, version `1`, the number of hints, and per hint the
-/// number of its slots, the slots, then `N` and `D` each as a count and that many word
-/// expressions (low word first) in prefix code (tag `0` constant word, `1` slot, `2` binop, `3` product, `4` comparison, `5` shift by a
-/// constant), every number little-endian, words of eight bytes and the rest of four.
-pub fn decode_hints(bytes: &[u8]) -> Result<Vec<Hint>, ChainCellError> {
+/// `chain_step.hints`: the block's bound words and the quotient hints over them.
+///
+/// The recipes' slots are the program's: the call words, then the state words, then, from
+/// `let_base`, one slot per bound word. Bound word `j` is `lets[j]` over the slots before its
+/// own; a hint's expressions read call, state and bound words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HintRecipe {
+    pub let_base: usize,
+    pub lets: Vec<BExp>,
+    pub hints: Vec<Hint>,
+}
+
+impl HintRecipe {
+    /// Write every hint into `call` (the call words up to the header) on `state`, in recipe
+    /// order: a hint's words, and the bound words they read, are evaluated with the call as it
+    /// stands after the hints before it.
+    pub fn fill(&self, call: &mut [u64], state: &[u64]) {
+        let mut env: Vec<u64> = call.iter().chain(state).copied().collect();
+        env.resize(self.let_base + self.lets.len(), 0);
+        for hint in &self.hints {
+            for (j, e) in self.lets.iter().enumerate() {
+                env[self.let_base + j] = e.eval(&env);
+            }
+            for (&slot, w) in hint.slots.iter().zip(hint.quotient(&env)) {
+                env[slot] = w;
+                call[slot] = w;
+            }
+        }
+    }
+
+    /// Whether every expression reads only call and state words (below `env`) or bound words
+    /// before its own, and every hint writes call words (below `nargs`).
+    fn fits(&self, nargs: usize, env: usize) -> bool {
+        let base = self.let_base;
+        let below = |end: usize| move |v: usize| v < env || (base..end).contains(&v);
+        let end = base + self.lets.len();
+        env <= base
+            && self.lets.iter().enumerate().all(|(j, e)| e.reads_only(&below(base + j)))
+            && self.hints.iter().all(|h| {
+                h.num.iter().chain(&h.den).all(|e| e.reads_only(&below(end))) && h.slots.iter().all(|&s| s < nargs)
+            })
+    }
+}
+
+/// Decode `chain_step.hints` (`PanZk.Bushel.ClassEmit`): magic `CHNH`, version `2`, the slot of
+/// the first bound word, the number of bound words and each one's expression, the number of
+/// hints, and per hint the number of its slots, the slots, then `N` and `D` each as a count and
+/// that many word expressions (low word first). An expression is in prefix code (tag `0`
+/// constant word, `1` slot, `2` binop, `3` product, `4` comparison, `5` shift by a constant),
+/// every number little-endian, words of eight bytes and the rest of four.
+pub fn decode_hints(bytes: &[u8]) -> Result<HintRecipe, ChainCellError> {
     struct Rd<'a>(&'a [u8]);
     impl Rd<'_> {
         fn take<const N: usize>(&mut self) -> Option<[u8; N]> {
@@ -240,9 +280,12 @@ pub fn decode_hints(bytes: &[u8]) -> Result<Vec<Hint>, ChainCellError> {
     }
     let bad = || ChainCellError::Artifact("chain_step.hints does not decode".into());
     let mut r = Rd(bytes);
-    if r.take::<4>() != Some(*b"CHNH") || r.u32() != Some(1) {
+    if r.take::<4>() != Some(*b"CHNH") || r.u32() != Some(2) {
         return Err(bad());
     }
+    let let_base = r.u32().ok_or_else(bad)? as usize;
+    let nlets = r.u32().ok_or_else(bad)?;
+    let lets = (0..nlets).map(|_| r.exp(0).ok_or_else(bad)).collect::<Result<Vec<_>, _>>()?;
     let count = r.u32().ok_or_else(bad)?;
     let mut hints = Vec::new();
     for _ in 0..count {
@@ -265,7 +308,7 @@ pub fn decode_hints(bytes: &[u8]) -> Result<Vec<Hint>, ChainCellError> {
     if !r.0.is_empty() {
         return Err(bad());
     }
-    Ok(hints)
+    Ok(HintRecipe { let_base, lets, hints })
 }
 
 /// `chain_step.layout`: the slot of every named word, one `name slot` line each. Slots index the
@@ -430,7 +473,7 @@ fn bytes50(words: &[u64]) -> [u8; 50] {
 pub struct ChainClass {
     step: StepProgram,
     layout: ChainLayout,
-    hints: Vec<Hint>,
+    recipe: HintRecipe,
     /// Call words: the tag, seven context words and the operands.
     nargs: usize,
     /// State words.
@@ -461,18 +504,19 @@ impl ChainClass {
     }
 
     /// Register the emitted step `wprog` under its `ports`, with its layout and hint recipe.
-    pub fn new(wprog: &[u8], ports: &[u8], hints: Vec<Hint>, layout: ChainLayout) -> Result<Self, ChainCellError> {
+    pub fn new(wprog: &[u8], ports: &[u8], recipe: HintRecipe, layout: ChainLayout) -> Result<Self, ChainCellError> {
         let step = class_step(wprog, ports).map_err(ChainCellError::Program)?;
         let k = step.program().state_words();
         let nargs = layout.slot("nargs")?;
         if layout.slot("k")? != k || step.given_words() < k + nargs {
             return Err(ChainCellError::Artifact("chain_step.layout disagrees with the program's words".into()));
         }
-        let env = nargs + k;
-        if hints.iter().any(|h| h.max_slot().is_some_and(|s| s >= env) || h.slots.iter().any(|&s| s >= nargs)) {
-            return Err(ChainCellError::Artifact("a hint reads past the state or writes past the call".into()));
+        if !recipe.fits(nargs, nargs + k) {
+            return Err(ChainCellError::Artifact(
+                "a hint or bound word reads past the state or a later bound word, or writes past the call".into(),
+            ));
         }
-        Ok(Self { step, layout, hints, nargs, k })
+        Ok(Self { step, layout, recipe, nargs, k })
     }
 
     pub fn layout(&self) -> &ChainLayout {
@@ -525,18 +569,16 @@ impl ChainClass {
         self.get(state, &format!("state.{name}"), n, self.nargs)
     }
 
-    /// The call `args` on `state` with the quotient hints written in recipe order and then the
-    /// hash ports' outputs.
+    /// The call `args` on `state` with, for a block, the quotient hints written in recipe order
+    /// (the work words among them), and then the hash ports' outputs.
     pub fn complete(&self, state: &[u64], args: &[u64]) -> Result<Vec<u64>, ChainCellError> {
         if state.len() != self.k || args.len() != self.args() {
             return Err(ChainCellError::Shape);
         }
-        // The recipe's slots are the program's: the call words, then the state words.
-        let mut env: Vec<u64> = args[..self.nargs].iter().chain(state).copied().collect();
-        for hint in &self.hints {
-            hint.fill(&mut env);
+        let mut given: Vec<u64> = state.iter().chain(args).copied().collect();
+        if args[self.layout.slot("tag")?] == self.layout.slot("tag.block")? as u64 {
+            self.recipe.fill(&mut given[self.k..self.k + self.nargs], state);
         }
-        let mut given: Vec<u64> = state.iter().chain(&env[..self.nargs]).chain(&args[self.nargs..]).copied().collect();
         self.step.fill_hashes(&mut given).map_err(ChainCellError::Program)?;
         Ok(given.split_off(self.k))
     }
@@ -602,8 +644,8 @@ impl ChainClass {
         Ok((applied, words))
     }
 
-    /// The block call of a ticket and its ledger leaf, with the governed work written from the
-    /// class's recipe and every port's domain word.
+    /// The completed block call of a ticket and its ledger leaf: the quotient hints and the
+    /// governed work words from the class's recipe, every port's domain word and output.
     pub fn block_call(
         &self,
         state: &ChainWords,
@@ -629,9 +671,7 @@ impl ChainClass {
         self.put(&mut args, "block.registry", &words32(&ticket.registry))?;
         self.put(&mut args, "block.era", &[ticket.era])?;
         self.put_ledger(&mut args, ledger)?;
-        let work = self.block_work(state, &args)?;
-        self.put(&mut args, "block.work", &[work as u64, (work >> 64) as u64])?;
-        Ok(args)
+        self.complete(&state.0, &args)
     }
 
     fn put_ledger(&self, args: &mut [u64], ledger: &LedgerClaim) -> Result<(), ChainCellError> {
@@ -647,25 +687,6 @@ impl ChainClass {
             self.put(args, &format!("block.dom{port}"), &[dom])?;
         }
         Ok(())
-    }
-
-    /// The governed work of the block call `args` on `state` (`ChainBlock.work`): the idle base
-    /// `max(⌊W·γ⌋, 1)` and, for a useful ticket, the bonus `min(fee · rate, W − base)`, from the
-    /// recipe's quotients `W = ⌊2^96 / required⌋` (`hintW`), `⌊W·γ⌋` (`hintI`) and the governed
-    /// rate (`hintPB`). The program checks the work words against its own (`why.otherWork`).
-    pub fn block_work(&self, state: &ChainWords, args: &[u64]) -> Result<u128, ChainCellError> {
-        let args = self.complete(&state.0, args)?;
-        let two = |name: &str| -> Result<u128, ChainCellError> {
-            let w = self.arg(&args, name, 2)?;
-            Ok(u128::from(w[0]) | (u128::from(w[1]) << 64))
-        };
-        let full = two("block.hintW")?.max(1);
-        let base = two("block.hintI")?.max(1);
-        if self.arg(&args, "block.useful", 1)?[0] == 0 {
-            return Ok(base);
-        }
-        let fee = u128::from(self.arg(&args, "block.fee", 1)?[0]);
-        Ok(base + fee.saturating_mul(two("block.hintPB")?).min(full.saturating_sub(base)))
     }
 
     /// The work words of a block call.
