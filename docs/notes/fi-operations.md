@@ -514,29 +514,30 @@ or change a session.
 ### Sepolia redeploy
 
 Every Ethereum contract is deployed fresh from what the tree builds now; nothing
-on chain is kept. One plan, 24 CREATEs from one deployer: the eleven S03
-programs with the ExitP router (nonces `N … N+10`), the bootstrap that creates
-and initializes the vault (`N+11`), the ten ExitP programs (`N+12 … N+21`), the
-Lean P12 kernel (`N+22`) and the inference escrow (`N+23`). Every router
+on chain is kept. One plan from one deployer: the eleven S03 programs with the
+ExitP router (nonces `N … N+10`), the bootstrap that creates and initializes the
+vault (`N+11`), the ten ExitP programs (`N+12 … N+21`), the Lean P12 kernel
+(`N+22`) and one inference escrow per enrolled operator (`N+23` on). Every router
 reverts on any chain id but the planned one (`NativePayment.atomicWithExit_chain`).
 Run on the build host with elan, cargo, `anvil` and solc 0.8.30 under
 `~/.svm`, from the repository root. `RPC` is a Sepolia RPC,
-`DEPLOYER=0xcffa81f7541bb9c92eea5074bbb858bbc0fc5500`, `WORKER` the
-operator's signer address, `WORKER_OWNER` its Pool5 owner root (32 bytes),
-`PRICE` wei per tick (10¹² before).
+`DEPLOYER=0xcffa81f7541bb9c92eea5074bbb858bbc0fc5500`, and `operators.json`
+lists each operator's escrow terms: `[{"worker": signer address,
+"workerOwner": Pool5 owner root (32 bytes), "weiPerTick": "1000000000000"}]`.
 
 1. **Nonce.** `N=$(cast nonce "$DEPLOYER" --rpc-url "$RPC")` (26 on
    2026-12-17). Check: `cast nonce "$DEPLOYER" --block pending --rpc-url "$RPC"`
    is the same. Nothing is sent.
 2. **Emit and plan.** `work=$(mktemp -d)`;
    `scripts/emit-pool5 exitp 11155111 "$DEPLOYER" "$N" "$work/modules"`;
-   `cargo run --locked --release -p dreggference-p3 --bin eth-deploy -- plan "$work/modules" "$WORKER" "$WORKER_OWNER" "$PRICE" "$work/plan.json"`.
+   `cargo run --locked --release -p dreggference-p3 --bin eth-deploy -- plan "$work/modules" operators.json "$work/plan.json"`.
    The plan is rehearsed on a private Anvil with chain id 11155111; it fails
-   if any CREATE fails there. Check: `chainId` 11155111, `nonce` N, 22
-   transactions under `ethereum.txs` and 2 under `inference.txs`.
+   if any CREATE fails there or an escrow differs from solc's code outside its
+   immutables. Check: `chainId` 11155111, `nonce` N, 22 transactions under
+   `ethereum.txs`, one plus one per operator under `inference.txs`.
 3. **Rehearse the journeys.** `cargo test --locked -p dreggference-p3 --test sepolia_redeploy -- --ignored --nocapture`
    (with `POOL5_EXITP_MODULES="$work/modules"` to use these programs): the same
-   24 CREATEs on a fresh Anvil, both records verified, a deposit, an S03
+   CREATEs (two operators) on a fresh Anvil, both records verified, a deposit, an S03
    transfer, an ExitP withdrawal (and its revert on another chain id), an
    escrow open, collect and refund. Check: it passes.
 4. **Fund.** `anvilGas` in the plan is the rehearsal's total. Sepolia charges
@@ -552,11 +553,11 @@ operator's signer address, `WORKER_OWNER` its Pool5 owner root (32 bytes),
    with the deployer key, which never enters the tools. Check after each:
    status 1, `contractAddress` is the entry's `address`, `cast codehash`
    is its `runtimeHash`. Keep three hashes: the bootstrap (index 11), the last
-   ExitP program (index 21) and the escrow (index 23). Stop at the first
+   ExitP program (index 21) and the last escrow. Stop at the first
    failure. Way back: a failed CREATE spends its nonce and moves every later
    address; start again at step 1.
-6. **Records.** After the escrow receipt is safe:
-   `cargo run --locked --release -p dreggference-p3 --bin eth-deploy -- verify "$work/plan.json" "$RPC" "$BOOTSTRAP_TX" "$EXITP_TX" "$ESCROW_TX" "$work/records" dreggference/web/ops/network/devnet.json https://ethereum-sepolia-rpc.publicnode.com`.
+6. **Records.** After the last escrow receipt is safe:
+   `cargo run --locked --release -p dreggference-p3 --bin eth-deploy -- verify "$work/plan.json" "$RPC" "$BOOTSTRAP_TX" "$EXITP_TX" "$LAST_ESCROW_TX" "$work/records" dreggference/web/ops/network/devnet.json https://ethereum-sepolia-rpc.publicnode.com`.
    It writes `ethereum-deployment.json` and `inference-deployment.json` and
    rewrites the description's `ethereum` section and
    `deployment.ethereum_created`. Check: it exits 0.
@@ -564,13 +565,14 @@ operator's signer address, `WORKER_OWNER` its Pool5 owner root (32 bytes),
    `dreggference/web/public/`, rebuild the site (fidemo's build reads the
    records and the description), install both records under
    `/opt/dreggfi-demo/sepolia` for `eth-activity`, and give the operator the
-   new escrow in its `operator/deployment.json`. Check: the wallet opens on
+   escrow named for it in the record's `operators` in its
+   `operator/deployment.json`. Check: the wallet opens on
    Sepolia with the ExitP option, and `/v1/eth/inference/offer` names the new
    escrow.
 
 After step 5 no key controls the contracts: `initialize` is write-once, the
 bootstrap leaves a reverting stub and the escrow has no owner. The deployer
-key is used only for the 24 CREATEs; the worker key only collects. The site
+key is used only for the CREATEs; the worker key only collects. The site
 operator still decides which records a release pins. ExitP has no disclosure
 screen; the wallet says so at review.
 

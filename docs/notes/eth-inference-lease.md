@@ -127,10 +127,13 @@ network fees.
 
 The P12 kernel and the escrow are the last two CREATEs of the one Ethereum
 plan (`eth-deploy plan`, [deployment.rs](../../dreggference/crates/dreggference-p3/src/deployment.rs)):
-the kernel is emitted from the current Lean with the payment programs, the
-escrow is compiled with solc 0.8.30 for the worker, its owner root and the
-price given to the planner and the model the service pins name. The plan is
-rehearsed on a private Anvil with the target chain id, which fixes the escrow
-runtime hash. `eth-deploy verify` checks the escrow creation transaction, both
-runtimes and the five immutable fields at the receipt block and writes
+the kernel is emitted from the current Lean with the payment programs; one
+escrow per operator is compiled with solc 0.8.30 for its worker, owner root and
+price (`operators.json`) and the model the service pins name. Escrows differ
+only in their immutables: the record's `escrowCode` gives the masked runtime
+hash and immutable ranges a buyer checks an offered escrow against
+(`dreggference_wire::service_offer::escrow_masked_code_hash`). The plan is
+rehearsed on a private Anvil with the target chain id, which fixes each escrow
+runtime hash. `eth-deploy verify` checks the last escrow creation transaction,
+every runtime and each escrow's five immutable fields at the receipt block and writes
 `inference-deployment.json`. See the [runbook](fi-operations.md#sepolia-redeploy).

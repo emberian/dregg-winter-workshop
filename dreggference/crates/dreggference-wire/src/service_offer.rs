@@ -732,3 +732,18 @@ mod tests {
         assert!(SignedServiceOffer::from_bytes(&wire).is_err());
     }
 }
+
+/// The code identity of an Ethereum inference escrow (`InferenceLease`): keccak256 of its
+/// runtime with every immutable byte range zeroed. Escrows for different operators differ only
+/// in their immutables (kernel, worker, owner, model, price), so one masked hash, published in
+/// the deployment's `inference-deployment.json` (`escrowCode`), names the code of all of them.
+/// A buyer reads the escrow named in a verified offer with `eth_getCode` and checks it here,
+/// then reads the five immutables through the escrow's getters.
+pub fn escrow_masked_code_hash(runtime: &[u8], immutables: &[(u32, u32)]) -> Option<[u8; 32]> {
+    let mut code = runtime.to_vec();
+    for &(start, length) in immutables {
+        let end = (start as usize).checked_add(length as usize)?;
+        code.get_mut(start as usize..end)?.fill(0);
+    }
+    Some(dsig_field::keccak::keccak256(&code))
+}
