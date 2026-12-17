@@ -532,7 +532,8 @@ def censusTx (cfg : Cfg) (receipts : Array RecReceipt) (tot : Totals) (t : TxRun
         tot := { tot with sizes := tot.sizes.insert key (have_.push fr.ctx.calldata.length) }
     let gas := fr.instrGas
     let frameGas := gas.foldl (· + ·) 0
-    let parts ← stretches cfg c fr
+    -- `CODECOPY` copies the frame's own code: the lifter reads its bytes from the code's table.
+    let parts ← stretches { cfg with code := some c } c fr
     let mut lifted := 0
     for p in parts do
       match p with
@@ -615,7 +616,7 @@ def entryPoints (feats : List Feature) (n : Named) (sizes : Std.HashMap (Address
     let cases : Array (Option Nat) := if seen.isEmpty then #[none] else seen.map some
     for size in cases do
       tried := tried + 1
-      let cfg : Cfg := { features := feats, selector := some sel, cdsize := size }
+      let cfg : Cfg := { features := feats, selector := some sel, cdsize := size, code := some c }
       let sizeText := match size with
         | some s => s!"{s} bytes (in block)"
         | none => "size open"
