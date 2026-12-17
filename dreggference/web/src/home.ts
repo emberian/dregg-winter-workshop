@@ -12,7 +12,7 @@ import { verifyHere } from "./pages/verify-here";
 function sendText(): string[] {
   const send = captured("transfer");
   if (!send) return ["No private send was recorded on this build's deployment (", solanaName(), "), so no Solana proof is bundled with this page. ",
-    "The finality capture below still runs here."];
+    "A finality capture is: your browser follows signed consensus messages from a fixed anchor to the block holding one payment."];
   const bytes = send.proofs.reduce((n, p) => n + p.bytes, 0);
   return ["A private send on " + solanaName() + " published two nullifiers, two new notes and a " + bytes.toLocaleString("en-US") + "-byte proof. ",
     "That proof is bundled with this page. Your browser runs the same verifier as the chain, compiled to WebAssembly."];
@@ -68,16 +68,12 @@ export function mountDesk(root: HTMLElement): () => void {
   const worker = plate("Inference worker", "#buy");
   const vault = plate("Agent vault", "#agent");
   const checked = plate("Proof checked here");
-  checked.set("—", "press Verify below", "wait");
-
-  // Verify the private send recorded on this deployment, on this device.
-  const verifyLog = turnLog("Nothing checked yet. The proof is bundled with this page; no network is used.", 12);
-  const { verify, flip } = verifyHere("transfer", {
-    log: verifyLog, signal: life.signal,
-    onVerdict: v => checked.set(v.ms + " ms", v.bytes.toLocaleString() + " B · " + (v.ok ? "accepted" : "refused")),
-  });
-  // A second bundled artifact: a finality capture, checked by the Rust and Lean verifier in WebAssembly.
-  const finality = busy(key("Follow 512 committee signatures to a payment"), async () => {
+  // The private send recorded on this deployment, when there is one, is verified on this device.
+  const send = captured("transfer");
+  checked.set("—", send ? "press Verify below" : "press Follow below", "wait");
+  const verifyLog = turnLog("Nothing checked yet. What is checked is bundled with this page; no network is used.", 12);
+  // A finality capture, checked by the Rust and Lean verifier in WebAssembly: the one bundled check without a send.
+  const finality = busy(key("Follow 512 committee signatures to a payment", send ? undefined : "primary"), async () => {
     const started = performance.now();
     try {
       const [{ checkCapture }, { captures, reading }] = await Promise.all([import("./flows/finality"), import("./flows/finality/checks")]);
@@ -91,12 +87,22 @@ export function mountDesk(root: HTMLElement): () => void {
       verifyLog.add({ kind: "refused", title: "Finality capture", detail: [error instanceof Error ? error.message : String(error)] });
     }
   });
+  function proofKeys(): HTMLElement[] {
+    if (!send) return [h("div", { class: "bn-row" }, finality,
+      h("a", { class: "bn-key", "data-kind": "quiet", href: "#verify/finality" }, "Choose your own anchor →"))];
+    const { verify, flip } = verifyHere("transfer", {
+      log: verifyLog, signal: life.signal,
+      onVerdict: v => checked.set(v.ms + " ms", v.bytes.toLocaleString() + " B · " + (v.ok ? "accepted" : "refused")),
+    });
+    return [
+      h("div", { class: "bn-row" }, verify, flip, h("a", { class: "bn-key", "data-kind": "quiet", href: "#explorer" }, "Open it in the inspector →")),
+      h("div", { class: "bn-row dk-also" }, h("span", { class: "bn-label" }, "Also bundled"), finality)];
+  }
   const proofPanel = h("section", { class: "bn-panel dk-verify" },
     h("header", {}, h("h2", {}, icon("verify"), "Proofs: check a real one, here"), badge("browser")),
     h("div", { class: "bn-body" },
       h("p", {}, ...sendText()),
-      h("div", { class: "bn-row" }, verify, flip, h("a", { class: "bn-key", "data-kind": "quiet", href: "#explorer" }, "Open it in the inspector →")),
-      h("div", { class: "bn-row dk-also" }, h("span", { class: "bn-label" }, "Also bundled"), finality)),
+      ...proofKeys()),
     verifyLog.el,
     h("footer", {},
       h("span", {}, ...proofRecords.filter(r => r.status === "recorded").slice(0, 2).flatMap((r, i) => [i ? " · " : "", r.short + ": " + r.headline])),

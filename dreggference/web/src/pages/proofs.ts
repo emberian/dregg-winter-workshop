@@ -6,6 +6,7 @@
 import { badge, busy, claims, deeper, facts, h, key, plate, turnLog } from "../bench";
 import { proofRecords, type ProofRecord } from "./proof-records";
 import { verifyHere } from "./verify-here";
+import { solanaName } from "../site";
 
 type Log = ReturnType<typeof turnLog>;
 
@@ -37,7 +38,7 @@ function card(r: ProofRecord, body: (Node | null)[], foot: Node[]) {
     h("footer", {}, h("code", { class: "pf-source", title: "Where these numbers come from" }, r.source), ...foot));
 }
 
-function finalityCard(log: Log, signal: AbortSignal) {
+function finalityCard(log: Log, signal: AbortSignal, timed: (ms: number, label: string) => void) {
   const verdict = h("p", { class: "pf-verdict", "data-empty": "Pick a capture. The evidence and the verifier are bundled with this page." });
   const keys = h("div", { class: "bn-row" });
   void import("../flows/finality/checks").then(({ captures }) => {
@@ -52,6 +53,7 @@ function finalityCard(log: Log, signal: AbortSignal) {
           const view = reading(result);
           verdict.textContent = "✓ " + c.title + ": " + view.verdict;
           verdict.dataset.kind = "ok";
+          timed(ms, "Finality · " + c.title.split(" · ")[0]!);
           log.add({ kind: "ok", title: "Finality · " + c.title, tag: ms + " ms",
             detail: [view.verdict, " · ", result.bytes.toLocaleString(), " B of evidence · ", String(result.signatures), result.signatures === 1 ? " aggregate signature" : " aggregate signatures"] });
         } catch (error) {
@@ -72,7 +74,7 @@ function finalityCard(log: Log, signal: AbortSignal) {
       h("a", { href: "#verify/finality" }, "Choose your own anchor →")));
 }
 
-function receiptCard(log: Log) {
+function receiptCard(log: Log, timed: (ms: number, label: string) => void) {
   const verdict = h("p", { class: "pf-verdict", "data-empty": "The example receipt and its issuer key are bundled with this page." });
   const check = busy(key("Check the example receipt", "primary"), async () => {
     const [{ verifyReceipt }, { exampleKey }, { default: example }] = await Promise.all([
@@ -84,6 +86,7 @@ function receiptCard(log: Log) {
       const paid = receipt.legs.reduce((sum, leg) => sum + leg.paid, 0);
       verdict.textContent = "✓ Signature and schedule hold · " + paid + " units paid to " + receipt.legs.length + " workers";
       verdict.dataset.kind = "ok";
+      timed(ms, "Native R1 receipt");
       log.add({ kind: "ok", title: "Native R1 receipt · signature and schedule", tag: ms + " ms",
         detail: [receipt.status + " · " + paid + " units paid · " + receipt.remaining + " left to the buyer · issuer key matched"] });
     } catch (error) {
@@ -109,13 +112,18 @@ export function mountProofs(root: HTMLElement, _path: string): () => void {
   const unmeasured = recorded.filter(r => r.status === "unmeasured").length;
 
   const nHere = plate("Verify here"), nRecorded = plate("Recorded"), largest = plate("Largest proof"), fastest = plate("Fastest check here");
-  nHere.set(String(here.length), "proofs, plus finality and receipts");
+  nHere.set(String(here.length + 2), here.length ? "proofs, finality and receipts" : "finality captures and receipts");
   nRecorded.set(String(recorded.length), unmeasured ? unmeasured + " not yet measured" : "measured by a named test");
   const sized = proofRecords.map(r => [r, sizeOf(r)] as const).filter((x): x is readonly [ProofRecord, number] => x[1] !== undefined);
   const big = sized.sort((a, b) => b[1] - a[1])[0];
   if (big) largest.set(big[1].toLocaleString() + " B", big[0].short);
-  fastest.set("—", "press Verify on any card", "wait");
+  fastest.set("—", "run a check on any card", "wait");
   let best = Infinity;
+  const timed = (ms: number, label: string) => {
+    if (ms >= best) return;
+    best = ms;
+    fastest.set(ms + " ms", label);
+  };
 
   const log = turnLog("Nothing checked yet. Every proof above is bundled with this page; no network is used.", 40);
   const cards = here.map(r => {
@@ -126,10 +134,7 @@ export function mountProofs(root: HTMLElement, _path: string): () => void {
       onVerdict: v => {
         verdict.dataset.kind = v.ok ? "ok" : "refused";
         verdict.textContent = v.ok ? `✓ Accepted in ${v.ms} ms` : v.changed ? `Refused: byte ${v.changed.at.toLocaleString()} of the ${v.changed.stage} proof was changed` : "Refused by the verifier";
-        if (v.ok && v.ms < best) {
-          best = v.ms;
-          fastest.set(v.ms + " ms", r.short);
-        }
+        if (v.ok) timed(v.ms, r.short);
       },
     });
     return card(r, [h("div", { class: "bn-row" }, verify, flip), verdict],
@@ -143,9 +148,11 @@ export function mountProofs(root: HTMLElement, _path: string): () => void {
         h("p", {}, "Every proof behind the bench. Check the ones whose verifier runs in this browser; read the recorded runs of the rest, with the statement each proves and the test that measured it."))),
     h("div", { class: "bn-plates pf-plates" }, nHere.el, nRecorded.el, largest.el, fastest.el),
     h("section", { class: "pf-group", "aria-labelledby": "pf-here" },
-      h("h2", { id: "pf-here" }, "Verify here", h("small", {}, "The same verifier as the chain, compiled to WebAssembly. Change a byte and it refuses.")),
+      h("h2", { id: "pf-here" }, "Verify here", h("small", {}, here.length
+        ? "The same verifier as the chain, compiled to WebAssembly. Change a byte and it refuses."
+        : "Verifiers compiled to WebAssembly, run on captures bundled with this page.")),
       h("div", { class: "pf-here" },
-        h("div", { class: "pf-cards" }, ...cards, finalityCard(log, life.signal), receiptCard(log)),
+        h("div", { class: "pf-cards" }, ...cards, finalityCard(log, life.signal, timed), receiptCard(log, timed)),
         h("section", { class: "bn-panel pf-log" },
           h("header", {}, h("h2", {}, "Checks on this device"), badge("browser")),
           log.el,
@@ -158,7 +165,7 @@ export function mountProofs(root: HTMLElement, _path: string): () => void {
     claims(
       ["Where a card names a Lean theorem, the circuit is proved in Lean to compute that statement.",
         "Nothing else on this page is a proof about the code; the verifiers below are checked by running them."],
-      ["The Devnet proofs, by the chain's verifier compiled to WebAssembly, against statement words read from each signed transaction.",
+      [...(here.length ? ["The " + solanaName() + " proofs, by the chain's verifier compiled to WebAssembly, against statement words read from each signed transaction."] : []),
         "The finality captures, from the anchor through signed consensus messages to the opened block.",
         "The Native R1 example's Ed25519 signature and its Lean-generated schedule."],
       ["That the bundled captures are what Devnet and Sepolia finalized (the inspector can fetch them again).",
