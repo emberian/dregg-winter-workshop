@@ -52,7 +52,7 @@ def HolEmptyLeafPreimageAmong (H : Sponge64) (Q : Block64 → Prop) : Prop :=
 
 /-- Extract the 8-word input block of a well-formed 12-word `.hash` log entry. -/
 def querySpongeBlock? : Query × Reply → Option Block64
-  | (.hash ins, rep) =>
+  | (.hash ins _, rep) =>
       match ins ++ rep with
       | [i0, i1, i2, i3, i4, i5, i6, i7, _, _, _, _] =>
           some (i0, i1, i2, i3, i4, i5, i6, i7)
@@ -61,7 +61,7 @@ def querySpongeBlock? : Query × Reply → Option Block64
 
 /-- Predicate witnessing that `b : Block64` was hashed with output `H b` in `log`. -/
 def BlockLoggedIn (H : Sponge64) (b : Block64) (log : List (Query × Reply)) : Prop :=
-  ∃ ins rep, (.hash ins, rep) ∈ log ∧
+  ∃ ins nout rep, (.hash ins nout, rep) ∈ log ∧
     ins ++ rep = [b.1, b.2.1, b.2.2.1, b.2.2.2.1, b.2.2.2.2.1, b.2.2.2.2.2.1,
       b.2.2.2.2.2.2.1, b.2.2.2.2.2.2.2, (H b).1, (H b).2.1, (H b).2.2.1, (H b).2.2.2]
 
@@ -92,7 +92,7 @@ theorem replyOk_mono_sponge {mem : Heap} {sp₁ sp₂ : SpongeRel}
   cases q <;> simp only [ReplyOk] at h ⊢
   · exact h
   · exact h
-  · exact hmono _ h
+  · exact ⟨h.1, hmono _ h.2⟩
   · exact h
   · exact h
 
@@ -159,10 +159,9 @@ theorem bookSem_extract_spongeQueries {book : SemBook} {mem : Heap} {H : Sponge6
       · obtain ⟨qr, hqrMem, hqrEq⟩ := List.mem_filterMap.mp hloc
         rcases qr with ⟨q, rep⟩
         cases q with
-        | hash ins =>
+        | hash ins nout =>
           dsimp only [querySpongeBlock?] at hqrEq
-          have hsp := hrep (.hash ins, rep) hqrMem
-          dsimp only [ReplyOk] at hsp
+          have hsp := (hrep (.hash ins nout, rep) hqrMem).2
           rcases hcat : ins ++ rep with _ | ⟨i0, _ | ⟨i1, _ | ⟨i2, _ | ⟨i3,
             _ | ⟨i4, _ | ⟨i5, _ | ⟨i6, _ | ⟨i7, _ | ⟨o0, _ | ⟨o1, _ | ⟨o2, _ | ⟨o3, rest⟩⟩⟩⟩⟩⟩⟩⟩⟩⟩⟩⟩ <;>
             simp [hcat] at hqrEq
@@ -172,7 +171,7 @@ theorem bookSem_extract_spongeQueries {book : SemBook} {mem : Heap} {H : Sponge6
             simp only [Option.some.injEq] at hqrEq
             simp only [hcat, SemSponge] at hsp
             subst hqrEq
-            refine TraceQueriedSponge.here hsrc hreg hcl hret hfo hst hrep ⟨ins, rep, hqrMem, ?_⟩
+            refine TraceQueriedSponge.here hsrc hreg hcl hret hfo hst hrep ⟨ins, nout, rep, hqrMem, ?_⟩
             rw [hcat]
             dsimp only
             rw [← hsp]
@@ -189,7 +188,9 @@ theorem bookSem_extract_spongeQueries {book : SemBook} {mem : Heap} {H : Sponge6
         case alloc => exact hr0
         case table => exact hr0
         case block => exact hr0
-        case hash ins =>
+        case hash ins nout =>
+          obtain ⟨hl, hr0⟩ := hr0
+          refine ⟨hl, ?_⟩
           rcases hcat : ins ++ rep with _ | ⟨i0, _ | ⟨i1, _ | ⟨i2, _ | ⟨i3,
             _ | ⟨i4, _ | ⟨i5, _ | ⟨i6, _ | ⟨i7, _ | ⟨o0, _ | ⟨o1, _ | ⟨o2, _ | ⟨o3, rest⟩⟩⟩⟩⟩⟩⟩⟩⟩⟩⟩⟩ <;>
             simp [hcat, SemSponge] at hr0
@@ -197,7 +198,7 @@ theorem bookSem_extract_spongeQueries {book : SemBook} {mem : Heap} {H : Sponge6
           | cons _ _ => simp at hr0
           | nil =>
             have hInLoc : (i0, i1, i2, i3, i4, i5, i6, i7) ∈ localBlocks := by
-              refine List.mem_filterMap.mpr ⟨(.hash ins, rep), hqrMem, ?_⟩
+              refine List.mem_filterMap.mpr ⟨(.hash ins nout, rep), hqrMem, ?_⟩
               simp [querySpongeBlock?, hcat]
             simp only [ScopedSemSponge]
             exact ⟨List.mem_append_left bigSub hInLoc, hr0⟩
@@ -217,24 +218,14 @@ theorem bookSem_extract_spongeQueries {book : SemBook} {mem : Heap} {H : Sponge6
 
 theorem scopedSemSponge_hash8 {H : Sponge64} {QRun : Block64 → Prop}
     {i0 i1 i2 i3 i4 i5 i6 i7 o0 o1 o2 o3 : BitVec 64}
-    (h : ∃ rep : Reply,
-      ScopedSemSponge H QRun ([i0, i1, i2, i3, i4, i5, i6, i7] ++ rep) ∧
-      o0 = rep.getD 0 0#64 ∧ o1 = rep.getD 1 0#64 ∧
-      o2 = rep.getD 2 0#64 ∧ o3 = rep.getD 3 0#64) :
+    (h : ScopedSemSponge H QRun ([i0, i1, i2, i3, i4, i5, i6, i7] ++ [o0, o1, o2, o3])) :
     QRun (i0, i1, i2, i3, i4, i5, i6, i7) ∧
-    (o0, o1, o2, o3) = H (i0, i1, i2, i3, i4, i5, i6, i7) := by
-  rcases h with ⟨rep, hsp, h0, h1, h2, h3⟩
-  rcases rep with _ | ⟨r0, _ | ⟨r1, _ | ⟨r2, _ | ⟨r3, _ | ⟨r4, rest⟩⟩⟩⟩⟩ <;>
-    simp [ScopedSemSponge] at hsp
-  subst h0 h1 h2 h3
-  exact hsp
+    (o0, o1, o2, o3) = H (i0, i1, i2, i3, i4, i5, i6, i7) :=
+  h
 
 theorem scopedSemSponge_hash8_words {H : Sponge64} {QRun : Block64 → Prop}
     {i0 i1 i2 i3 i4 i5 i6 i7 o0 o1 o2 o3 : BitVec 64}
-    (h : ∃ rep : Reply,
-      ScopedSemSponge H QRun ([i0, i1, i2, i3, i4, i5, i6, i7] ++ rep) ∧
-      o0 = rep.getD 0 0#64 ∧ o1 = rep.getD 1 0#64 ∧
-      o2 = rep.getD 2 0#64 ∧ o3 = rep.getD 3 0#64) :
+    (h : ScopedSemSponge H QRun ([i0, i1, i2, i3, i4, i5, i6, i7] ++ [o0, o1, o2, o3])) :
     QRun (i0, i1, i2, i3, i4, i5, i6, i7) ∧
     o0 = (H (i0, i1, i2, i3, i4, i5, i6, i7)).1 ∧
     o1 = (H (i0, i1, i2, i3, i4, i5, i6, i7)).2.1 ∧

@@ -991,12 +991,12 @@ theorem bwp_permW {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop}
     apply List.map_congr_left
     intro w hw
     exact agreeAt hext hAg (hlen ▸ hst w hw)
-  have hes' : estep es op = (es.ask (.hash (st.map fun w => V w.id))).pushAll
+  have hes' : estep es op = (es.ask (.hash (st.map fun w => V w.id) 25)).pushAll
       ((List.range 25).map fun i => es.reply.getD i 0#64) := by
     simp only [op, estep, hashAlOp, hins]
-  have hmem : (Query.hash (st.map fun w => V w.id), es.reply) ∈ (estep es op).log := by
+  have hmem : (Query.hash (st.map fun w => V w.id) 25, es.reply) ∈ (estep es op).log := by
     rw [hes']; simp [ESt.pushAll, ESt.ask]
-  have hsp : sponge (st.map (fun w => V w.id) ++ es.reply) := (hLog _ hmem).1
+  have hsp : sponge (st.map (fun w => V w.id) ++ es.reply) := (hLog _ hmem).1.2
   have hval : ∀ k < 25, V (n + k) = es.reply.getD k 0#64 := by
     intro k hk
     rw [hAg (n + k) (by rw [hes']; simp [ESt.pushAll, ESt.ask]; omega), hes']

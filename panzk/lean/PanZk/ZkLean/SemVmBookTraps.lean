@@ -105,16 +105,9 @@ theorem spongeCollisionFree_or_collision (H : Sponge64) :
 
 theorem semSponge_hash8 {H : Sponge64}
     {i0 i1 i2 i3 i4 i5 i6 i7 o0 o1 o2 o3 : BitVec 64}
-    (h : ∃ rep : Reply,
-      SemSponge H ([i0, i1, i2, i3, i4, i5, i6, i7] ++ rep) ∧
-      o0 = rep.getD 0 0#64 ∧ o1 = rep.getD 1 0#64 ∧
-      o2 = rep.getD 2 0#64 ∧ o3 = rep.getD 3 0#64) :
-    (o0, o1, o2, o3) = H (i0, i1, i2, i3, i4, i5, i6, i7) := by
-  rcases h with ⟨rep, hsp, h0, h1, h2, h3⟩
-  rcases rep with _ | ⟨r0, _ | ⟨r1, _ | ⟨r2, _ | ⟨r3, _ | ⟨r4, rest⟩⟩⟩⟩⟩ <;>
-    simp [SemSponge] at hsp
-  subst h0 h1 h2 h3
-  exact hsp
+    (h : SemSponge H ([i0, i1, i2, i3, i4, i5, i6, i7] ++ [o0, o1, o2, o3])) :
+    (o0, o1, o2, o3) = H (i0, i1, i2, i3, i4, i5, i6, i7) :=
+  h
 
 /-- Pure value of `SemVmBook.pow2Shift5 d`. -/
 @[simp] theorem shiftOp_sll (s : UInt8) (x : BitVec 64) :
