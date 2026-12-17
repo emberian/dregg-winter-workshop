@@ -142,15 +142,11 @@ fn identity(path: &Path, role: Role, create: bool) -> Result<(File, zeroize::Zer
     Ok((lock, seed))
 }
 
-fn descriptor(path: &Path) -> Result<(String, SocketAddr)> {
+fn descriptor(path: &Path) -> Result<String> {
     let text = String::from_utf8(close::read(path, 512)?)?;
     let remote = text.trim_end();
-    let addr = peer::parse(remote)?
-        .ip_addrs()
-        .next()
-        .copied()
-        .ok_or("missing auditor address")?;
-    Ok((remote.to_owned(), addr))
+    peer::parse(remote)?;
+    Ok(remote.to_owned())
 }
 
 struct Source {
@@ -242,13 +238,8 @@ fn serve(listen: &str, state: &Path, path: &Path, list: &Path) -> Result<()> {
     let mut addr: SocketAddr = listen.parse()?;
     let provider = state.join("provider");
     let prior = if provider.try_exists()? {
-        let (remote, old) = descriptor(&provider)?;
-        if addr.port() == 0 {
-            addr.set_port(old.port());
-        }
-        if addr != old {
-            return Err("audit endpoint changed".into());
-        }
+        let remote = descriptor(&provider)?;
+        addr = peer::rebind(&remote, addr).map_err(|_| "audit endpoint changed")?;
         Some(remote)
     } else {
         None
@@ -387,9 +378,10 @@ fn fetch(state: &Path, provider: &Path, text: &str, output: &Path) -> Result<()>
         .as_ref()
         .map(|p| (p.start as u32, p.prefix))
         .unwrap_or((0, sha256(&[&[]])));
-    let (remote, dest) = descriptor(provider)?;
+    let remote = descriptor(provider)?;
     let rt = peer::runtime()?;
-    let endpoint = rt.block_on(peer::bind(peer::local_addr(dest)?, Some(*key), ALPN))?;
+    let source = peer::source(&peer::parse(&remote)?);
+    let endpoint = rt.block_on(peer::bind(source, Some(*key), ALPN))?;
     let transfer = async {
         let conn = peer::connect(&endpoint, &remote, ALPN).await?;
         let client = Client::<AuditProtocol>::boxed(conn.clone());

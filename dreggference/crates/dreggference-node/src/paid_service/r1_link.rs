@@ -1,7 +1,9 @@
 //! Single funded R1 session. A pinned iroh peer carries two independent
 //! streams. The first carries funding and cumulative credit. The second
 //! connects one local buyer to one local DPW process. Neither endpoint
-//! accepts a forwarding address from the other side.
+//! accepts a forwarding address from the other side. The provider admits
+//! exactly one caller, by its iroh endpoint ID, wherever the caller dials
+//! from; the route may be direct or through a relay ([`super::peer`]).
 use super::{peer, r1};
 use dreggference_sdk::dreggfi_router::draw_os_bytes;
 use iroh::{
@@ -49,8 +51,7 @@ pub struct Link {
 
 impl Link {
     pub fn connect(remote: &str, identity: &Path) -> Result<Self> {
-        let address = peer::parse(remote)?;
-        let source = peer::local_addr(*address.ip_addrs().next().ok_or("missing R1 address")?)?;
+        let source = peer::source(&peer::parse(remote)?);
         let rt = peer::runtime()?;
         let endpoint = rt.block_on(peer::bind(source, Some(key(identity)?), ALPN))?;
         let conn = rt.block_on(peer::connect_with(
@@ -163,7 +164,7 @@ impl Link {
         self.rt.spawn(async move {
             if let Ok((socket, _)) = listener.accept().await {
                 if let Ok(streams) = conn.open_bi().await {
-                    bridge(socket, streams).await;
+                    peer::splice(socket, streams).await;
                 }
             }
         });
@@ -175,7 +176,7 @@ impl Link {
         self.rt.spawn(async move {
             if let Ok(streams) = conn.accept_bi().await {
                 if let Ok(socket) = TcpStream::connect(("127.0.0.1", port)).await {
-                    bridge(socket, streams).await;
+                    peer::splice(socket, streams).await;
                 }
             }
         });
@@ -195,10 +196,4 @@ impl Link {
             }
         })
     }
-}
-
-async fn bridge(socket: TcpStream, (tx, rx): (SendStream, RecvStream)) {
-    let mut remote = tokio::io::join(rx, tx);
-    let mut socket = socket;
-    let _ = tokio::io::copy_bidirectional(&mut socket, &mut remote).await;
 }
