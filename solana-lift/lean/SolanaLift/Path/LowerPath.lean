@@ -61,36 +61,48 @@ structure PathSpec where
 def PathSpec.atoms (P : PathSpec) : List E :=
   P.outs.foldl (fun l e => atomsOf e l) (P.conds.foldl (fun l c => condAtoms c l) [])
 
-def PathSpec.size (P : PathSpec) : Nat := P.atoms.length + P.outs.length
+/-- The outputs that get a public word: those that are not constants. -/
+def published (outs : List E) : List E := outs.filter fun e => (constOf e).isNone
+
+def PathSpec.size (P : PathSpec) : Nat := P.atoms.length + (published P.outs).length
 
 /-- The lowering accepts every condition and every output. -/
 def PathSpec.Ok (P : PathSpec) : Bool :=
   P.conds.all (CondSupported P.atoms) && P.outs.all (Supported P.atoms)
 
-def checkConds (ver : Version) (ins : Inputs) : List Cond → SlabM Unit
-  | [] => pure ()
-  | c :: rest => do
-    compileCond ver ins c
-    checkConds ver ins rest
+def checkConds (ver : Version) : Inputs → List Cond → SlabM Inputs
+  | ins, [] => pure ins
+  | ins, c :: rest => compileCond ver ins c >>= fun ins' => checkConds ver ins' rest
 
 /-- Bind each word to its expression: one row each. -/
-def checkOuts (ver : Version) (ins : Inputs) : List (E × Nat) → SlabM Unit
-  | [] => pure ()
-  | (e, i) :: rest => do
-    let x ← compileE ver ins e
-    emitRow (SlabAndRow.eqLin x (SlabLin.word i))
-    checkOuts ver ins rest
+def checkOuts (ver : Version) : Inputs → List (E × Nat) → SlabM Inputs
+  | ins, [] => pure ins
+  | ins, (e, i) :: rest => shareE ver ins e >>= fun r =>
+      emitRow (SlabAndRow.eqLin r.1 (SlabLin.word i)) >>= fun _ => checkOuts ver r.2 rest
 
-def lowerPath (P : PathSpec) : SlabM (WVec P.size) := do
-  let pub ← allocPubVec P.size
-  checkConds P.ver (P.atoms.zip (pub.words.map (·.idx))) P.conds
-  checkOuts P.ver (P.atoms.zip (pub.words.map (·.idx)))
-    (P.outs.zip ((pub.words.map (·.idx)).drop P.atoms.length))
-  return pub
+/-- The atoms, each held as its public word. -/
+def atomIns (atoms : List E) (idx : List Nat) : Inputs := atoms.zip (idx.map SlabLin.word)
+
+def lowerPath (P : PathSpec) : SlabM (WVec P.size) :=
+  allocPubVec P.size >>= fun pub =>
+  checkConds P.ver (atomIns P.atoms (pub.words.map (·.idx))) P.conds >>= fun ins =>
+  checkOuts P.ver ins ((published P.outs).zip ((pub.words.map (·.idx)).drop P.atoms.length))
+    >>= fun _ => pure pub
 
 /-- The circuit of a path, when the lowering accepts it. -/
 def pathCircuit? (P : PathSpec) : Option SlabCircuit :=
   if P.Ok then some (SlabM.build (lowerPath P)) else none
+
+/-- The value of every output, from the published words after the atoms: a constant output
+is its constant and has no word. -/
+def outVals : List E → List (BitVec 64) → List (BitVec 64)
+  | [], _ => []
+  | e :: es, vs => match constOf e with
+    | some c => c.toBitVec :: outVals es vs
+    | none => vs.headD 0#64 :: outVals es vs.tail
+
+def PathSpec.outputs (P : PathSpec) (vals : List (BitVec 64)) : List (BitVec 64) :=
+  outVals P.outs (vals.drop P.atoms.length)
 
 /-! ## Soundness -/
 
@@ -98,45 +110,81 @@ def pathCircuit? (P : PathSpec) : Option SlabCircuit :=
 def AtomsHold (vals : List (BitVec 64)) (ρ : Env) (atoms : List E) : Prop :=
   ∀ k, k < atoms.length → vals.getD k 0#64 = ((atoms.getD k (.k 0)).eval ρ).toBitVec
 
-/-- The published outputs, after the atoms, are the outputs' values in `ρ`. -/
-def OutsHold (vals : List (BitVec 64)) (ρ : Env) (n : Nat) (outs : List E) : Prop :=
-  ∀ k, k < outs.length → vals.getD (n + k) 0#64 = ((outs.getD k (.k 0)).eval ρ).toBitVec
+/-- Every output's value, read from the published words, is the output expression's value. -/
+def OutsHold (vals : List (BitVec 64)) (ρ : Env) (P : PathSpec) : Prop :=
+  ∀ k, k < P.outs.length → (P.outputs vals).getD k 0#64 = ((P.outs.getD k (.k 0)).eval ρ).toBitVec
 
-theorem checkConds_noPub (ver : Version) (ins : Inputs) : ∀ cs : List Cond, NoPub (checkConds ver ins cs)
-  | [] => NoPub.pure _
-  | _ :: rest => NoPub.bind (compileCond_noPub _ _ _) fun _ => checkConds_noPub ver ins rest
+theorem outVals_hold (ρ : Env) : ∀ (outs : List E) (vs : List (BitVec 64)),
+    (∀ k, k < (published outs).length →
+      vs.getD k 0#64 = (((published outs).getD k (.k 0)).eval ρ).toBitVec) →
+    ∀ k, k < outs.length → (outVals outs vs).getD k 0#64 = ((outs.getD k (.k 0)).eval ρ).toBitVec
+  | [], _, _, k, hk => absurd hk (Nat.not_lt_zero k)
+  | e :: es, vs, h, k, hk => by
+    cases hc : constOf e with
+    | some c =>
+      have hp : published (e :: es) = published es := by simp [published, hc]
+      rw [hp] at h
+      simp only [outVals, hc]
+      match k with
+      | 0 => simp [constOf_eval hc]
+      | k + 1 => simpa using outVals_hold ρ es vs h k (by simpa using hk)
+    | none =>
+      have hp : published (e :: es) = e :: published es := by simp [published, hc]
+      rw [hp] at h
+      simp only [outVals, hc]
+      match k with
+      | 0 =>
+        have := h 0 (by simp)
+        cases vs <;> simpa using this
+      | k + 1 =>
+        simp only [List.getD_cons_succ, List.getD_cons_succ]
+        refine outVals_hold ρ es vs.tail (fun j hj => ?_) k (by simpa using hk)
+        have := h (j + 1) (by simpa using hj)
+        simpa [List.getD_eq_getElem?_getD] using this
 
-theorem checkOuts_noPub (ver : Version) (ins : Inputs) :
-    ∀ os : List (E × Nat), NoPub (checkOuts ver ins os)
-  | [] => NoPub.pure _
-  | _ :: rest => NoPub.bind (compileE_noPub _ _ _) fun _ =>
-      NoPub.bind (noPub_emitRow _) fun _ => checkOuts_noPub ver ins rest
+theorem checkConds_noPub (ver : Version) : ∀ (ins : Inputs) (cs : List Cond),
+    NoPub (checkConds ver ins cs)
+  | _, [] => NoPub.pure _
+  | ins, c :: rest => NoPub.bind (compileCond_noPub ver ins c) fun i => checkConds_noPub ver i rest
+
+theorem checkOuts_noPub (ver : Version) : ∀ (ins : Inputs) (os : List (E × Nat)),
+    NoPub (checkOuts ver ins os)
+  | _, [] => NoPub.pure _
+  | ins, (e, _) :: rest => NoPub.bind (shareE_noPub ver ins e) fun r =>
+      NoPub.bind (noPub_emitRow _) fun _ => checkOuts_noPub ver r.2 rest
 
 theorem checkConds_sound (w : Nat → BitVec 64) (ver : Version) (ρ : Env) (hver : ρ.ver = ver)
-    (ins : Inputs) (hins : InputsHold w ρ ins) : ∀ cs : List Cond,
-    (∀ c ∈ cs, CondSupported (ins.map Prod.fst) c = true) →
-    SlabSound w (checkConds ver ins cs) (fun _ => ∀ c ∈ cs, c.holds ρ)
-  | [], _ => SlabSound.pure w _ (by simp)
-  | c :: rest, hs => by
+    (K : List E) : ∀ (ins : Inputs) (cs : List Cond), InputsHold w ρ ins →
+    (∀ k ∈ K, k ∈ ins.map Prod.fst) → (∀ c ∈ cs, CondSupported K c = true) →
+    SlabSound w (checkConds ver ins cs) (fun r => (∀ c ∈ cs, c.holds ρ) ∧ Grows w ρ ins r)
+  | ins, [], hins, _, _ => SlabSound.pure w _ ⟨by simp, Grows.refl hins⟩
+  | ins, c :: rest, hins, hK, hs => by
     unfold checkConds
-    apply (compileCond_sound w ver ρ hver ins hins c (hs c List.mem_cons_self)).step; intro _ hc
-    refine (checkConds_sound w ver ρ hver ins hins rest
-      fun c' h => hs c' (List.mem_cons_of_mem _ h)).weaken fun _ hr => ?_
+    have hc := hs c List.mem_cons_self
+    simp only [CondSupported, Bool.and_eq_true] at hc
+    apply (compileCond_sound w ver ρ hver ins hins c (by
+      cases c
+      simp only [CondSupported, Bool.and_eq_true]
+      exact ⟨Supported_mono hK _ hc.1, Supported_mono hK _ hc.2⟩)).step
+    intro i ⟨hh, hg⟩
+    refine (checkConds_sound w ver ρ hver K i rest hg.1 (fun k hk => hg.2 k (hK k hk))
+      fun c' h => hs c' (List.mem_cons_of_mem _ h)).weaken fun r ⟨hr, hg'⟩ => ⟨?_, hg.trans hg'⟩
     intro c' h
     rcases List.mem_cons.mp h with rfl | h
-    · exact hc
+    · exact hh
     · exact hr c' h
 
 theorem checkOuts_sound (w : Nat → BitVec 64) (ver : Version) (ρ : Env) (hver : ρ.ver = ver)
-    (ins : Inputs) (hins : InputsHold w ρ ins) : ∀ os : List (E × Nat),
-    (∀ p ∈ os, Supported (ins.map Prod.fst) p.1 = true) →
+    (K : List E) : ∀ (ins : Inputs) (os : List (E × Nat)), InputsHold w ρ ins →
+    (∀ k ∈ K, k ∈ ins.map Prod.fst) → (∀ p ∈ os, Supported K p.1 = true) →
     SlabSound w (checkOuts ver ins os) (fun _ => ∀ p ∈ os, w p.2 = (p.1.eval ρ).toBitVec)
-  | [], _ => SlabSound.pure w _ (by simp)
-  | (e, i) :: rest, hs => by
+  | _, [], _, _, _ => SlabSound.pure w _ (by simp)
+  | ins, (e, i) :: rest, hins, hK, hs => by
     unfold checkOuts
-    apply (compileE_sound w ver ρ hver ins hins e (hs _ List.mem_cons_self)).step; intro x hx
+    apply (shareE_sound w ver ρ hver ins hins e
+      (Supported_mono hK e (hs _ List.mem_cons_self))).step; intro r ⟨hx, hg⟩
     apply (emitRow_sound w _).step; intro _ hrow
-    refine (checkOuts_sound w ver ρ hver ins hins rest
+    refine (checkOuts_sound w ver ρ hver K r.2 rest hg.1 (fun k hk => hg.2 k (hK k hk))
       fun p h => hs p (List.mem_cons_of_mem _ h)).weaken fun _ hr => ?_
     intro p h
     rcases List.mem_cons.mp h with rfl | h
@@ -155,57 +203,60 @@ theorem vals_getD {n : Nat} (pub : WVec n) (w : Nat → BitVec 64) (k : Nat)
 
 theorem lowerPath_body_sound (w : Nat → BitVec 64) (P : PathSpec) (hok : P.Ok = true)
     (pub : WVec P.size) (ρ : Env) (hver : ρ.ver = P.ver) (hin : AtomsHold (pub.vals w) ρ P.atoms) :
-    SlabSound w (do
-      checkConds P.ver (P.atoms.zip (pub.words.map (·.idx))) P.conds
-      checkOuts P.ver (P.atoms.zip (pub.words.map (·.idx)))
-        (P.outs.zip ((pub.words.map (·.idx)).drop P.atoms.length))
-      return pub)
-      (fun _ => (∀ c ∈ P.conds, c.holds ρ) ∧ OutsHold (pub.vals w) ρ P.atoms.length P.outs) := by
+    SlabSound w (checkConds P.ver (atomIns P.atoms (pub.words.map (·.idx))) P.conds >>= fun ins =>
+      checkOuts P.ver ins ((published P.outs).zip ((pub.words.map (·.idx)).drop P.atoms.length))
+        >>= fun _ => pure pub)
+      (fun _ => (∀ c ∈ P.conds, c.holds ρ) ∧ OutsHold (pub.vals w) ρ P) := by
   simp only [PathSpec.Ok, Bool.and_eq_true, List.all_eq_true] at hok
   obtain ⟨hc, ho⟩ := hok
-  have hlen : (pub.words.map (·.idx)).length = P.atoms.length + P.outs.length := by
+  have hlen : (pub.words.map (·.idx)).length = P.atoms.length + (published P.outs).length := by
     simp [pub.len_eq, PathSpec.size]
-  have hkeys : (P.atoms.zip (pub.words.map (·.idx))).map Prod.fst = P.atoms :=
-    List.map_fst_zip (by omega)
-  have hins : InputsHold w ρ (P.atoms.zip (pub.words.map (·.idx))) := by
-    intro e i hm
+  have hl2 : pub.words.length = P.atoms.length + (published P.outs).length := by
+    simpa using hlen
+  have hkeys : (atomIns P.atoms (pub.words.map (·.idx))).map Prod.fst = P.atoms :=
+    List.map_fst_zip (by simp; omega)
+  have hins : InputsHold w ρ (atomIns P.atoms (pub.words.map (·.idx))) := by
+    intro e l hm
     obtain ⟨k, hk, hke⟩ := List.getElem_of_mem hm
-    simp only [List.getElem_zip, Prod.mk.injEq] at hke
-    obtain ⟨he, hi⟩ := hke
-    simp only [List.length_zip] at hk
+    simp only [atomIns, List.getElem_zip, List.getElem_map, Prod.mk.injEq] at hke
+    obtain ⟨he, hl⟩ := hke
+    simp only [atomIns, List.length_zip, List.length_map] at hk
     have := hin k (by omega)
-    rw [vals_getD pub w k (by simp at hlen; omega)] at this
-    rw [← hi, this, ← he, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by omega)]
+    rw [vals_getD pub w k (by omega)] at this
+    simp only [List.getElem_map] at this
+    rw [← hl, eval_word, this, ← he, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by omega)]
     rfl
-  apply (checkConds_sound w P.ver ρ hver _ hins P.conds (by rw [hkeys]; exact hc)).step
-  intro _ hconds
-  apply (checkOuts_sound w P.ver ρ hver _ hins _ ?_).step
+  apply (checkConds_sound w P.ver ρ hver P.atoms _ P.conds hins (by rw [hkeys]; exact fun k h => h)
+    hc).step
+  intro ins ⟨hconds, hg⟩
+  apply (checkOuts_sound w P.ver ρ hver P.atoms ins _ hg.1
+    (fun k hk => hg.2 k (by rw [hkeys]; exact hk)) ?_).step
   · intro _ houts
     apply SlabSound.pure
-    refine ⟨hconds, fun k hk => ?_⟩
-    have hm : (P.outs[k], (pub.words.map (·.idx))[P.atoms.length + k]'(by omega)) ∈
-        P.outs.zip ((pub.words.map (·.idx)).drop P.atoms.length) := by
+    refine ⟨hconds, outVals_hold ρ P.outs _ (fun k hk => ?_)⟩
+    have hm : ((published P.outs)[k], (pub.words.map (·.idx))[P.atoms.length + k]'(by omega)) ∈
+        (published P.outs).zip ((pub.words.map (·.idx)).drop P.atoms.length) := by
       apply List.mem_iff_getElem.mpr
-      have hl2 : pub.words.length = P.atoms.length + P.outs.length := by simpa using hlen
       refine ⟨k, by simp; omega, ?_⟩
       simp
     have := houts _ hm
     simp only at this
-    rw [vals_getD pub w _ (by simp at hlen; omega), this, List.getD_eq_getElem?_getD,
+    rw [List.getD_eq_getElem?_getD, List.getElem?_drop, ← List.getD_eq_getElem?_getD,
+      vals_getD pub w _ (by omega), this, List.getD_eq_getElem?_getD,
       List.getElem?_eq_getElem hk]
     rfl
   · intro p hp
-    rw [hkeys]
-    exact ho p.1 (List.of_mem_zip hp).1
+    have := (List.of_mem_zip hp).1
+    exact ho p.1 (List.mem_filter.mp this).1
 
 /-- **The path circuit's statement.** Every witness satisfying `lowerPath P` publishes words such
 that, for every environment of the path's version whose atoms are the published atom words, the
-path's conditions hold and the published outputs are the outputs' values. `hok` is the
-lowering's acceptance, a computation. -/
+path's conditions hold and every output read from the published words (`PathSpec.outputs`) is
+the output's value. `hok` is the lowering's acceptance, a computation. -/
 theorem lowerPath_sound (w : Nat → BitVec 64) (P : PathSpec) (hok : P.Ok = true) :
     SlabSoundPub w (lowerPath P) (fun pub => pub.vals w)
       (fun pub => ∀ ρ : Env, ρ.ver = P.ver → AtomsHold (pub.vals w) ρ P.atoms →
-        (∀ c ∈ P.conds, c.holds ρ) ∧ OutsHold (pub.vals w) ρ P.atoms.length P.outs) := by
+        (∀ c ∈ P.conds, c.holds ρ) ∧ OutsHold (pub.vals w) ρ P) := by
   unfold lowerPath
   refine SlabSoundPub.then_priv (allocPubVec_pubSound w P.size) ?_ (fun _ _ => ?_) ?_
   · intro pub s
@@ -216,7 +267,7 @@ theorem lowerPath_sound (w : Nat → BitVec 64) (P : PathSpec) (hok : P.Ok = tru
     refine (SlabSound.and (⟨fun s _ => ?_⟩ : SlabSound w _ (fun r => r = pub))
       (⟨fun s hs ρ hver hin => (lowerPath_body_sound w P hok pub ρ hver hin).hold s hs⟩ :
         SlabSound w _ (fun _ => ∀ ρ : Env, ρ.ver = P.ver → AtomsHold (pub.vals w) ρ P.atoms →
-          (∀ c ∈ P.conds, c.holds ρ) ∧ OutsHold (pub.vals w) ρ P.atoms.length P.outs))).weaken ?_
+          (∀ c ∈ P.conds, c.holds ρ) ∧ OutsHold (pub.vals w) ρ P))).weaken ?_
     · simp only [SlabM.run_bind, SlabM.run_pure]
     · rintro r ⟨rfl, h⟩
       exact h
@@ -225,11 +276,12 @@ theorem lowerPath_sound (w : Nat → BitVec 64) (P : PathSpec) (hok : P.Ok = tru
 built (`hc`, a computation) and any public words `pubIo` and witness `w` satisfying it (`hsat`,
 what the proof system's verifier establishes), and any environment of the path's version
 (`hver`) whose atoms are the first published words (`hin`, which the receiver checks against
-its input): the path's conditions hold and the published outputs are the outputs' values. -/
+its input): the path's conditions hold and every output read from the published words is the
+output's value. -/
 theorem pathCircuit_sound {P : PathSpec} {c : SlabCircuit} (hc : pathCircuit? P = some c)
     {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : c.Sat pubIo w) (ρ : Env)
     (hver : ρ.ver = P.ver) (hin : AtomsHold pubIo ρ P.atoms) :
-    (∀ c ∈ P.conds, c.holds ρ) ∧ OutsHold pubIo ρ P.atoms.length P.outs := by
+    (∀ c ∈ P.conds, c.holds ρ) ∧ OutsHold pubIo ρ P := by
   unfold pathCircuit? at hc
   split at hc
   · rename_i hok
@@ -257,11 +309,11 @@ def transferShape : PathSpec :=
       (List.range 4).map fun i => .jcc false .eq (rd (32 + 8 * i)) (rd (64 + 8 * i)) true
     outs := [.k 0, .alu false false .sub (rd 0) (rd 16), .alu false false .add (rd 8) (rd 16)] }
 
-/-! 11 atom words and 3 output words; the comparison commits one carry word and each
-arithmetic output one; rows: 2 for the comparison, 1 per key equality, 1 per sum, 1 per output
-binding. -/
+/-! 11 atom words and 2 output words (the constant `r0 = 0` has none); the comparison commits
+one carry word and each arithmetic output one; rows: 2 for the comparison, 1 per key equality,
+1 per sum, 1 per output binding. -/
 #guard transferShape.Ok
 #guard transferShape.atoms.length = 11
-#guard transferShape.cost = (17, 11, 0)
+#guard transferShape.cost = (16, 10, 0)
 
 end SolanaLift.Path
