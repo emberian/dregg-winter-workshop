@@ -167,3 +167,9 @@ root = "Dreggference.Evm.TxPlainEmit"
 [[lean_exe]]
 name = "evm-lower-cost"
 root = "Dreggference.Evm.LowerCostMain"
+
+# A recorded block's state access in Keccak-f permutations: every touched key opened once per block
+# (BlockTrie.block_root) against once per transaction, beside key derivation and execution.
+[[lean_exe]]
+name = "evm-block-access"
+root = "Dreggference.Evm.BlockAccessMain"
