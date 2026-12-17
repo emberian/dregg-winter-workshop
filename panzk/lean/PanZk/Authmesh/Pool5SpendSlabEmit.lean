@@ -284,6 +284,15 @@ theorem Adv.bind {α β : Type} {m : SlabM α} {k : α → SlabM β} {a b : Nat}
 theorem Adv.congr {α : Type} {m : SlabM α} {a b : Nat} (h : Adv m a) (e : a = b) : Adv m b :=
   e ▸ h
 
+/-- Computing a long sequence's advance one step at a time: the rest of the sequence runs from a
+state `a` words further on. -/
+theorem Adv.run_bind {α β : Type} {m : SlabM α} {k : α → SlabM β} {a T : Nat} {s : SlabSt}
+    (hm : Adv m a)
+    (hk : ∀ x s', s'.nextWord = s.nextWord + a → ((k x).run s').2.nextWord = T) :
+    ((m >>= k).run s).2.nextWord = T := by
+  simp only [SlabM.run_bind]
+  exact hk _ _ (hm s)
+
 theorem allocPrivWord_adv : Adv allocPrivWord 1 := fun _ => rfl
 
 theorem allocPrivVec_adv (n : Nat) : Adv (allocPrivVec n) n := fun _ => rfl

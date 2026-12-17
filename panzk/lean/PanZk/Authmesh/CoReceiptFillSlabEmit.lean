@@ -552,6 +552,11 @@ def quadMerkleStepW (leafIdx : WWord) (t : Nat) (cur : WVec 4) : SlabM (WVec 4) 
     ((quadMerkleStepW leafIdx t cur).run s).2.pubIoRev = s.pubIoRev := by
   simp [quadMerkleStepW]
 
+/-- A Merkle step allocates its four masks, four children and the node hash's `325` words. -/
+theorem quadMerkleStepW_adv (leafIdx : WWord) (t : Nat) (cur : WVec 4) :
+    PanZk.Authmesh.Pool5Spend.SlabAt.Adv (quadMerkleStepW leafIdx t cur) 345 :=
+  fun _ => rfl
+
 /-- Private body of the unified `coReceiptFillCircuit` at 4-ary tree depth `d`. -/
 def coReceiptFillBody (d : Nat) (pub : CoReceiptFillPubWires) : SlabM CoReceiptFillPubWires := do
   -- 1. Allocate private primary witness handles (37 words, zero magic indices):
