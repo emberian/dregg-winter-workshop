@@ -346,6 +346,9 @@ def treeKey (erase : Bool) (acc : UInt64) : Tree → UInt64
   | .eff op args out k =>
     treeKey erase (args.foldl (fun a e => mixHash a (exprKey erase e))
       (mixHash (mixHash (mixHash acc 57) (hash (opName (.next (.plain op))))) (hash out))) k
+  | .extcopy args msize j k =>
+    treeKey erase (args.foldl (fun a e => mixHash a (exprKey erase e))
+      (mixHash (mixHash acc 63) (hash (if erase then (j, 0) else (j, msize))))) k
   | .call op args msize input i n k =>
     treeKey erase (args.foldl (fun a e => mixHash a (exprKey erase e))
       (mixHash (mixHash (mixHash (mixHash acc 58) (hash (opName (.next (.message op)))))
@@ -353,6 +356,7 @@ def treeKey (erase : Bool) (acc : UInt64) : Tree → UInt64
   | .ret d l => mixHash (mixHash (mixHash acc 59) (dataKey erase d)) (hash l)
   | .revert d l => mixHash (mixHash (mixHash acc 60) (dataKey erase d)) (hash l)
   | .stop => mixHash acc 61
+  | .selfdestruct x msize => mixHash (mixHash (mixHash acc 64) (exprKey erase x)) (if erase then 0 else hash msize)
   | .invalid => mixHash acc 62
 
 /-- A frame that lifts whole, for the templates: its code's hash, its selector, its tree's hash

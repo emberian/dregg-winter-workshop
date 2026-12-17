@@ -31,18 +31,18 @@ set_option autoImplicit false
 
 /-- Every guard of the tree holds in `env`. -/
 def Tree.Described (env : Env) : Tree → Prop
-  | .charge _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .eff _ _ _ k
+  | .charge _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .eff _ _ _ k | .extcopy _ _ _ k
   | .call _ _ _ _ _ _ k => k.Described env
   | .branch _ nz z => nz.Described env ∧ z.Described env
   | .guard c d k => decide (c.eval env ≠ 0) = d ∧ k.Described env
-  | .ret _ _ | .revert _ _ | .stop | .invalid => True
+  | .ret _ _ | .revert _ _ | .stop | .selfdestruct _ _ | .invalid => True
 
 /-- The tree has no observing instruction. -/
 def Tree.effFree : Tree → Bool
   | .charge _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .guard _ _ k => k.effFree
   | .branch _ nz z => nz.effFree && z.effFree
-  | .eff _ _ _ _ | .call _ _ _ _ _ _ _ => false
-  | .ret _ _ | .revert _ _ | .stop | .invalid => true
+  | .eff _ _ _ _ | .extcopy _ _ _ _ | .call _ _ _ _ _ _ _ => false
+  | .ret _ _ | .revert _ _ | .stop | .selfdestruct _ _ | .invalid => true
 
 /-- **A tree whose guards hold and which observes nothing is never `off`.** -/
 theorem Tree.run_ne_off_of_described (env : Env) :
@@ -86,19 +86,21 @@ theorem Tree.run_ne_off_of_described (env : Env) :
     rw [if_pos hd.1]
     exact ih hd.2 hf _
   | eff _ _ _ _ _ => intro _ hf; cases hf
+  | extcopy _ _ _ _ _ => intro _ hf; cases hf
   | call _ _ _ _ _ _ _ _ => intro _ hf; cases hf
   | ret _ _ => intro _ _ _ h; cases h
   | revert _ _ => intro _ _ _ h; cases h
   | stop => intro _ _ _ h; cases h
+  | selfdestruct _ _ => intro _ _ _ h; exact Res.of_ne_off _ h
   | invalid => intro _ _ _ h; cases h
 
 /-- `Tree.Described` as a function. -/
 def Tree.holds (env : Env) : Tree → Bool
-  | .charge _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .eff _ _ _ k
+  | .charge _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .eff _ _ _ k | .extcopy _ _ _ k
   | .call _ _ _ _ _ _ k => k.holds env
   | .branch _ nz z => nz.holds env && z.holds env
   | .guard c d k => (decide (c.eval env ≠ 0) == d) && k.holds env
-  | .ret _ _ | .revert _ _ | .stop | .invalid => true
+  | .ret _ _ | .revert _ _ | .stop | .selfdestruct _ _ | .invalid => true
 
 theorem Tree.holds_iff (env : Env) : ∀ t : Tree, t.holds env = true ↔ t.Described env := by
   intro t
@@ -108,12 +110,14 @@ theorem Tree.holds_iff (env : Env) : ∀ t : Tree, t.holds env = true ↔ t.Desc
   | sstore _ _ k ih => simp only [Tree.holds, Tree.Described]; exact ih
   | log _ _ k ih => simp only [Tree.holds, Tree.Described]; exact ih
   | eff _ _ _ k ih => simp only [Tree.holds, Tree.Described]; exact ih
+  | extcopy _ _ _ k ih => simp only [Tree.holds, Tree.Described]; exact ih
   | call _ _ _ _ _ _ k ih => simp only [Tree.holds, Tree.Described]; exact ih
   | branch _ nz z ihnz ihz => simp only [Tree.holds, Tree.Described, Bool.and_eq_true, ihnz, ihz]
   | guard c d k ih => simp only [Tree.holds, Tree.Described, Bool.and_eq_true, beq_iff_eq, ih]
   | ret _ _ => simp only [Tree.holds, Tree.Described]
   | revert _ _ => simp only [Tree.holds, Tree.Described]
   | stop => simp only [Tree.holds, Tree.Described]
+  | selfdestruct _ _ => simp only [Tree.holds, Tree.Described]
   | invalid => simp only [Tree.holds, Tree.Described]
 
 instance (env : Env) (t : Tree) : Decidable (t.Described env) :=
@@ -247,12 +251,13 @@ def Tree.next : Nat → Tree → Nat
   | m, .charge _ k | m, .sload _ k | m, .sstore _ _ k | m, .log _ _ k => k.next m
   | m, .eff _ _ out k => k.next (bumpPast m out)
   | m, .call _ _ _ _ i _ k => k.next (max m (i + 1))
+  | m, .extcopy _ _ i k => k.next (max m (i + 1))
   | m, .guard c d k =>
     match letOf m c d with
     | some (n, _) => k.next (n + 1)
     | none => k.next m
   | m, .branch _ nz z => z.next (nz.next m)
-  | m, .ret _ _ | m, .revert _ _ | m, .stop | m, .invalid => m
+  | m, .ret _ _ | m, .revert _ _ | m, .stop | m, .selfdestruct _ _ | m, .invalid => m
 
 /-- `env`, with each definition of the tree read from `m` (`letOf`) setting its observation to
 its expression's value there. -/
@@ -261,48 +266,52 @@ def Tree.canon : Env → Nat → Tree → Env
     k.canon env m
   | env, m, .eff _ _ out k => k.canon env (bumpPast m out)
   | env, m, .call _ _ _ _ i _ k => k.canon env (max m (i + 1))
+  | env, m, .extcopy _ _ i k => k.canon env (max m (i + 1))
   | env, m, .guard c d k =>
     match letOf m c d with
     | some (n, e) => k.canon { env with obs := fun j => if j = n then e.eval env else env.obs j } (n + 1)
     | none => k.canon env m
   | env, m, .branch _ nz z => z.canon (nz.canon env m) (nz.next m)
-  | env, _, .ret _ _ | env, _, .revert _ _ | env, _, .stop | env, _, .invalid => env
+  | env, _, .ret _ _ | env, _, .revert _ _ | env, _, .stop | env, _, .selfdestruct _ _ | env, _, .invalid => env
 
 /-- The observation indices the tree read from `m` defines. -/
 def Tree.defs : Nat → Tree → List Nat
   | m, .charge _ k | m, .sload _ k | m, .sstore _ _ k | m, .log _ _ k => k.defs m
   | m, .eff _ _ out k => k.defs (bumpPast m out)
   | m, .call _ _ _ _ i _ k => k.defs (max m (i + 1))
+  | m, .extcopy _ _ i k => k.defs (max m (i + 1))
   | m, .guard c d k =>
     match letOf m c d with
     | some (n, _) => n :: k.defs (n + 1)
     | none => k.defs m
   | m, .branch _ nz z => nz.defs m ++ z.defs (nz.next m)
-  | _, .ret _ _ | _, .revert _ _ | _, .stop | _, .invalid => []
+  | _, .ret _ _ | _, .revert _ _ | _, .stop | _, .selfdestruct _ _ | _, .invalid => []
 
 /-- Every definition of the tree read from `m` reads only observations before its own. -/
 def Tree.fresh : Nat → Tree → Bool
   | m, .charge _ k | m, .sload _ k | m, .sstore _ _ k | m, .log _ _ k => k.fresh m
   | m, .eff _ _ out k => k.fresh (bumpPast m out)
   | m, .call _ _ _ _ i _ k => k.fresh (max m (i + 1))
+  | m, .extcopy _ _ i k => k.fresh (max m (i + 1))
   | m, .guard c d k =>
     match letOf m c d with
     | some (n, e) => e.obsBelow n && k.fresh (n + 1)
     | none => k.fresh m
   | m, .branch _ nz z => nz.fresh m && z.fresh (nz.next m)
-  | _, .ret _ _ | _, .revert _ _ | _, .stop | _, .invalid => true
+  | _, .ret _ _ | _, .revert _ _ | _, .stop | _, .selfdestruct _ _ | _, .invalid => true
 
 /-- Every guard of the tree read from `m` that is not a definition holds in `F`. -/
 def Tree.Conds (F : Env) : Nat → Tree → Prop
   | m, .charge _ k | m, .sload _ k | m, .sstore _ _ k | m, .log _ _ k => k.Conds F m
   | m, .eff _ _ out k => k.Conds F (bumpPast m out)
   | m, .call _ _ _ _ i _ k => k.Conds F (max m (i + 1))
+  | m, .extcopy _ _ i k => k.Conds F (max m (i + 1))
   | m, .guard c d k =>
     match letOf m c d with
     | some (n, _) => k.Conds F (n + 1)
     | none => decide (c.eval F ≠ 0) = d ∧ k.Conds F m
   | m, .branch _ nz z => nz.Conds F m ∧ z.Conds F (nz.next m)
-  | _, .ret _ _ | _, .revert _ _ | _, .stop | _, .invalid => True
+  | _, .ret _ _ | _, .revert _ _ | _, .stop | _, .selfdestruct _ _ | _, .invalid => True
 
 theorem Tree.le_next : ∀ (t : Tree) (m : Nat), m ≤ t.next m := by
   intro t
@@ -313,6 +322,8 @@ theorem Tree.le_next : ∀ (t : Tree) (m : Nat), m ≤ t.next m := by
     intro m; simp only [Tree.next]; exact Nat.le_trans (le_bumpPast out m) (ih _)
   | call _ _ _ _ i _ k ih =>
     intro m; simp only [Tree.next]; exact Nat.le_trans (Nat.le_max_left m (i + 1)) (ih _)
+  | extcopy _ _ i k ih =>
+    intro m; simp only [Tree.next]; exact Nat.le_trans (Nat.le_max_left m (i + 1)) (ih _)
   | guard c d k ih =>
     intro m
     simp only [Tree.next]
@@ -322,7 +333,7 @@ theorem Tree.le_next : ∀ (t : Tree) (m : Nat), m ≤ t.next m := by
     · exact ih m
   | branch _ nz z ihnz ihz =>
     intro m; simp only [Tree.next]; exact Nat.le_trans (ihnz m) (ihz _)
-  | ret _ _ | revert _ _ | stop | invalid => intro m; exact Nat.le_refl m
+  | ret _ _ | revert _ _ | stop | selfdestruct _ _ | invalid => intro m; exact Nat.le_refl m
 
 /-- `canon` changes only observations. -/
 theorem Tree.canon_eq : ∀ (t : Tree) (env : Env) (m : Nat),
@@ -333,6 +344,7 @@ theorem Tree.canon_eq : ∀ (t : Tree) (env : Env) (m : Nat),
     intro env m; simp only [Tree.canon]; exact ih env m
   | eff _ _ out k ih => intro env m; simp only [Tree.canon]; exact ih env _
   | call _ _ _ _ i _ k ih => intro env m; simp only [Tree.canon]; exact ih env _
+  | extcopy _ _ i k ih => intro env m; simp only [Tree.canon]; exact ih env _
   | guard c d k ih =>
     intro env m
     simp only [Tree.canon]
@@ -343,7 +355,7 @@ theorem Tree.canon_eq : ∀ (t : Tree) (env : Env) (m : Nat),
     intro env m
     simp only [Tree.canon]
     rw [ihz, ihnz]
-  | ret _ _ | revert _ _ | stop | invalid => intro env m; rfl
+  | ret _ _ | revert _ _ | stop | selfdestruct _ _ | invalid => intro env m; rfl
 
 theorem Tree.canon_ctx (t : Tree) (env : Env) (m : Nat) :
     (t.canon env m).ctx = env.ctx ∧ (t.canon env m).store = env.store ∧ (t.canon env m).rd = env.rd := by
@@ -363,6 +375,9 @@ theorem Tree.canon_obs_lt : ∀ (t : Tree) (env : Env) (m j : Nat), j < m →
   | call _ _ _ _ i _ k ih =>
     intro env m j hj; simp only [Tree.canon]
     exact ih env _ j (Nat.lt_of_lt_of_le hj (Nat.le_max_left m (i + 1)))
+  | extcopy _ _ i k ih =>
+    intro env m j hj; simp only [Tree.canon]
+    exact ih env _ j (Nat.lt_of_lt_of_le hj (Nat.le_max_left m (i + 1)))
   | guard c d k ih =>
     intro env m j hj
     simp only [Tree.canon]
@@ -377,7 +392,7 @@ theorem Tree.canon_obs_lt : ∀ (t : Tree) (env : Env) (m j : Nat), j < m →
     intro env m j hj
     simp only [Tree.canon]
     rw [ihz _ _ j (Nat.lt_of_lt_of_le hj (Tree.le_next nz m)), ihnz env m j hj]
-  | ret _ _ | revert _ _ | stop | invalid => intro env m j _; rfl
+  | ret _ _ | revert _ _ | stop | selfdestruct _ _ | invalid => intro env m j _; rfl
 
 /-- **`canon` changes only the observations the tree defines**, so the words the tree's observing
 instructions read keep their values. -/
@@ -390,6 +405,8 @@ theorem Tree.canon_obs_undef : ∀ (t : Tree) (env : Env) (m j : Nat), j ∉ t.d
   | eff _ _ out k ih =>
     intro env m j hj; simp only [Tree.canon]; simp only [Tree.defs] at hj; exact ih env _ j hj
   | call _ _ _ _ i _ k ih =>
+    intro env m j hj; simp only [Tree.canon]; simp only [Tree.defs] at hj; exact ih env _ j hj
+  | extcopy _ _ i k ih =>
     intro env m j hj; simp only [Tree.canon]; simp only [Tree.defs] at hj; exact ih env _ j hj
   | guard c d k ih =>
     intro env m j hj
@@ -410,7 +427,7 @@ theorem Tree.canon_obs_undef : ∀ (t : Tree) (env : Env) (m j : Nat), j ∉ t.d
     simp only [Tree.canon]
     simp only [Tree.defs, List.mem_append, not_or] at hj
     rw [ihz _ _ j hj.2, ihnz env m j hj.1]
-  | ret _ _ | revert _ _ | stop | invalid => intro env m j _; rfl
+  | ret _ _ | revert _ _ | stop | selfdestruct _ _ | invalid => intro env m j _; rfl
 
 theorem eqCheck_self (x : U256) : decide (U256.eqCheck x x ≠ 0) = true := by
   unfold U256.eqCheck
@@ -433,6 +450,10 @@ theorem Tree.described_of : ∀ (t : Tree) (env : Env) (m : Nat) (F : Env), t.fr
     simp only [Tree.fresh, Tree.next, Tree.canon, Tree.Conds] at hf hF hc
     exact ih env _ F hf hF he hc
   | call _ _ _ _ i _ k ih =>
+    intro env m F hf hF he hc
+    simp only [Tree.fresh, Tree.next, Tree.canon, Tree.Conds] at hf hF hc
+    exact ih env _ F hf hF he hc
+  | extcopy _ _ i k ih =>
     intro env m F hf hF he hc
     simp only [Tree.fresh, Tree.next, Tree.canon, Tree.Conds] at hf hF hc
     exact ih env _ F hf hF he hc
@@ -474,7 +495,7 @@ theorem Tree.described_of : ∀ (t : Tree) (env : Env) (m : Nat) (F : Env), t.fr
     · rw [hF j (Nat.lt_of_lt_of_le hj hle), Tree.canon_obs_lt z _ _ j hj]
     · refine ihz (nz.canon env m) (nz.next m) F hf.2 hF ?_ hc.2
       rw [he, Tree.canon_eq nz env m]
-  | ret _ _ | revert _ _ | stop | invalid => intro _ _ _ _ _ _ _; trivial
+  | ret _ _ | revert _ _ | stop | selfdestruct _ _ | invalid => intro _ _ _ _ _ _ _; trivial
 
 /-- **The definitions hold where `canon` reads them.** For a tree whose definitions read only
 observations before their own (`Tree.fresh`), every guard holds in the environment `canon`

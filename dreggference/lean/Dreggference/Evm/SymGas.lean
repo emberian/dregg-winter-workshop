@@ -292,7 +292,9 @@ def Tree.meter (rules : ForkRules) (orig : U256 → U256) (env : Env) : Tree →
   | .branch _ _ _, _ => none
   | .guard _ _ _, _ => none
   | .eff _ _ _ _, _ => none
+  | .extcopy _ _ _ _, _ => none
   | .call _ _ _ _ _ _ _, _ => none
+  | .selfdestruct _ _, _ => none
   | .invalid, _ => none
 
 /-- **A branch-free tree halts exactly when its meter runs out.** In a frame that is not static,
@@ -355,6 +357,7 @@ theorem run_linear_gas (env : Env) (hp : Priced env.ctx.block.rules) (hst : env.
   | branch _ _ _ _ _ => intro o d n hl; cases hl
   | guard _ _ _ _ => intro o d n hl; cases hl
   | eff _ _ _ _ _ => intro o d n hl; cases hl
+  | extcopy _ _ _ _ _ => intro o d n hl; cases hl
   | call _ _ _ _ _ _ _ _ => intro o d n hl; cases hl
   | ret d n =>
     intro o d' n' hl e
@@ -380,6 +383,7 @@ theorem run_linear_gas (env : Env) (hp : Priced env.ctx.block.rules) (hst : env.
     · exact absurd h (by simp [Tree.meter])
     · simp only [Tree.meter, Option.some.injEq] at h
       exact ⟨e, rfl, h, rfl⟩
+  | selfdestruct _ _ => intro o d n hl; cases hl
   | invalid => intro o d n hl; cases hl
 
 #assert_std_axioms run_linear_gas
@@ -449,6 +453,7 @@ theorem meter_spine (rules : ForkRules) (orig : U256 → U256) (env : Env) :
   | .branch _ _ _, h, _ => by cases h
   | .guard _ _ _, h, _ => by cases h
   | .eff _ _ _ _, h, _ => by cases h
+  | .extcopy _ _ _ _, h, _ => by cases h
   | .call _ _ _ _ _ _ _, h, _ => by cases h
   | .invalid, h, _ => by cases h
 

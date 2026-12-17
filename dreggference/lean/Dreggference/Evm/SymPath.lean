@@ -29,6 +29,7 @@ def Tree.walk : Tree → List Bool → Option (List (Expr × Bool) × Tree)
   | .sstore key v k, ds => (k.walk ds).map fun (cs, t) => (cs, .sstore key v t)
   | .log ts d k, ds => (k.walk ds).map fun (cs, t) => (cs, .log ts d t)
   | .eff op args out k, ds => (k.walk ds).map fun (cs, t) => (cs, .eff op args out t)
+  | .extcopy args msize j k, ds => (k.walk ds).map fun (cs, t) => (cs, .extcopy args msize j t)
   | .call op args msize input i n k, ds =>
     (k.walk ds).map fun (cs, t) => (cs, .call op args msize input i n t)
   | .guard c d k, ds => (k.walk ds).map fun (cs, t) => ((c, d) :: cs, t)
@@ -98,6 +99,18 @@ theorem walk_run (env : Env) : ∀ (t : Tree) (ds : List Bool) (cs : List (Expr 
     · split
       · rw [ih ds cs' t'' hw hc]
       · rfl
+  | extcopy args msize j k ih =>
+    intro ds cs t' h hc e
+    simp only [Tree.walk] at h
+    obtain ⟨⟨cs', t''⟩, hw, he⟩ := Option.map_eq_some_iff.mp h
+    simp only [Prod.mk.injEq] at he
+    obtain ⟨rfl, rfl⟩ := he
+    simp only [Tree.run]
+    split
+    · rfl
+    · split
+      · rw [ih ds cs' t'' hw hc]
+      · rfl
   | call op args msize input i n k ih =>
     intro ds cs t' h hc e
     simp only [Tree.walk] at h
@@ -153,6 +166,11 @@ theorem walk_run (env : Env) : ∀ (t : Tree) (ds : List Bool) (cs : List (Expr 
     | nil => simp only [Tree.walk, Option.some.injEq, Prod.mk.injEq] at h; obtain ⟨_, rfl⟩ := h; rfl
     | cons _ _ => simp [Tree.walk] at h
   | stop =>
+    intro ds cs t' h _ e
+    cases ds with
+    | nil => simp only [Tree.walk, Option.some.injEq, Prod.mk.injEq] at h; obtain ⟨_, rfl⟩ := h; rfl
+    | cons _ _ => simp [Tree.walk] at h
+  | selfdestruct x msize =>
     intro ds cs t' h _ e
     cases ds with
     | nil => simp only [Tree.walk, Option.some.injEq, Prod.mk.injEq] at h; obtain ⟨_, rfl⟩ := h; rfl
@@ -298,6 +316,7 @@ theorem run_linear (env : Env) : ∀ (t : Tree) {o : Ending} {d : Data} {n : Nat
   | branch _ _ _ _ _ => intro o d n hl; cases hl
   | guard _ _ _ _ => intro o d n hl; cases hl
   | eff _ _ _ _ _ => intro o d n hl; cases hl
+  | extcopy _ _ _ _ _ => intro o d n hl; cases hl
   | call _ _ _ _ _ _ _ _ => intro o d n hl; cases hl
   | ret d n =>
     intro o d' n' hl e
@@ -314,6 +333,7 @@ theorem run_linear (env : Env) : ∀ (t : Tree) {o : Ending} {d : Data} {n : Nat
     simp only [Tree.leaf, Option.some.injEq, Prod.mk.injEq] at hl
     obtain ⟨rfl, rfl, rfl⟩ := hl
     exact Or.inr ⟨e, rfl, rfl⟩
+  | selfdestruct _ _ => intro o d n hl; cases hl
   | invalid => intro o d n hl; cases hl
 
 end Dreggference.Evm.Sym
