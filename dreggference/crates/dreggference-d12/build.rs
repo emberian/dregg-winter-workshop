@@ -17,6 +17,11 @@ fn main() {
                 "uint8_t %(uint8_t,uint8_t,uint8_t,uint8_t,uint8_t,uint8_t,uint8_t,uint8_t,uint8_t,\
                  uint8_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)",
             ),
+            (
+                "dww_d12_auction",
+                "uint8_t %(uint8_t,uint8_t,uint8_t,uint8_t,uint8_t,uint8_t,uint64_t,uint64_t,uint64_t,\
+                 uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)",
+            ),
         ],
         "d12room",
     );
