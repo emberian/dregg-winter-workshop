@@ -2278,6 +2278,78 @@ theorem bit0_and_true (a b : BitVec 64) (ha : a.getLsbD 0 = true) (hb : b.getLsb
     (a &&& b).getLsbD 0 = true := by
   rw [BitVec.getLsbD_and, ha, hb]; rfl
 
+/-! ### The literal code of an operation list (`sop_bvcgen (kernel)`)
+
+`sop_bvcgen (kernel)` needs a region's operations with literal arguments. Reading each argument
+with its own kernel call re-runs the region's `SP` program up to it, which is quadratic in the
+region's size; `SOp.litCode` lists every literal argument of an operation instead, so one kernel
+evaluation of `opsLitCode ops` reads them all. -/
+
+/-- A shift operation as numbers: its constructor's index, then its arguments. -/
+def _root_.PanZk.Zkvm.WordCompile.ShiftOp.litCode : ShiftOp → List Nat
+  | .id => [0]
+  | .sll s => [1, s.toNat]
+  | .srl s => [2, s.toNat]
+  | .sar s => [3, s.toNat]
+  | .rotr32 s => [4, s.toNat]
+  | .rotr64 s => [5, s.toNat]
+  | .sll32 s => [6, s.toNat]
+  | .srl32 s => [7, s.toNat]
+  | .laneRot32 srcHi dstHi rotr sll1 => [8, srcHi.toNat, dstHi.toNat, rotr.toNat, sll1.toNat]
+
+/-- A static position as numbers: `0, s` for `shift s`, `1, r` for `row r`. -/
+def _root_.PanZk.Zkvm.SemVmRegionsEmit.StaticAt.litCode : StaticAt → List Nat
+  | .shift s => [0, s]
+  | .row r => [1, r]
+
+/-- A list of numbers, its length first. -/
+def natsLitCode (l : List Nat) : List Nat := l.length :: l
+
+/-- An operation as numbers: its constructor's index, then each argument of type `Nat`,
+`List Nat` (`natsLitCode`), `Bool`, `BitVec 64` (its value), `ShiftOp` or `StaticAt` in order. A
+hosted circuit, a field constant or term list and a public table are not coded: the reader takes
+them from the operation itself. -/
+def _root_.PanZk.Zkvm.SemVmRegionsEmit.SOp.litCode : SOp → List Nat
+  | .const c => [0, c.toNat]
+  | .xor a b => [1, a, b]
+  | .not a => [2, a]
+  | .and a b => [3, a, b]
+  | .or a b => [4, a, b]
+  | .shift a op => [5, a] ++ op.litCode
+  | .add a b => [6, a, b]
+  | .sub a b => [7, a, b]
+  | .mul a b => [8, a, b]
+  | .ltu a b => [9, a, b]
+  | .isZero a => [10, a]
+  | .neZero a => [11, a]
+  | .bit0 a => [12, a]
+  | .mux m t f => [13, m, t, f]
+  | .trap c => [14, c]
+  | .consRead c p => [15, c, p]
+  | .consAlloc c f s => [16, c, f, s]
+  | .hashRead c p => [17, c, p]
+  | .hashAlloc c v0 v1 v2 v3 => [18, c, v0, v1, v2, v3]
+  | .hash c ins => [19, c] ++ natsLitCode ins
+  | .call c k a0 a1 cs adj => [20, c, k, a0, a1] ++ natsLitCode cs ++ [adj.toNat]
+  | .callRow0 c src a0 a1 cs => [21, c, src, a0, a1] ++ natsLitCode cs
+  | .hashAl ins nout => [22] ++ natsLitCode ins ++ [nout]
+  | .look c src pos a0 a1 cs => [23, c, src] ++ pos.litCode ++ [a0, a1] ++ natsLitCode cs
+  | .peek c src pos n => [24, c, src] ++ pos.litCode ++ [n]
+  | .tread c key _ pos n => [25, c, key] ++ pos.litCode ++ [n]
+  | .extLin _ _ => [26]
+  | .extMul a b => [27, a, b]
+  | .extFromWords ws => [28] ++ natsLitCode ws
+  | .extToWords a => [29, a]
+  | .block _ ins => [30] ++ natsLitCode ins
+
+/-- Numbers below `2 ^ 64` packed into one: the first is the lowest 64-bit limb, and a `1` above
+the last marks the end. `0` when some number does not fit. -/
+def packLitCode (l : List Nat) : Nat :=
+  if l.all (· < 2 ^ 64) then l.foldr (fun x acc => acc * 2 ^ 64 + x) 1 else 0
+
+/-- Every literal argument of an operation list, packed. -/
+def opsLitCode (ops : List SOp) : Nat := packLitCode (ops.flatMap SOp.litCode)
+
 section SopBvcgenElab
 open Lean Meta Elab Tactic
 
@@ -2414,12 +2486,33 @@ private def isMaskLetVar (lctx : LocalContext) (v : Expr) : Bool :=
     | none => false
   else false
 
-private partial def buildOpsBWPProof
+/-- `body` under `let` binders for the declarations `ds` (outermost first), abstracted in one
+pass. -/
+private def wrapLets (ds : Array LocalDecl) (body : Expr) : Expr := Id.run do
+  let fvs := ds.map (·.toExpr)
+  let mut e := body.abstract fvs
+  for j in [:ds.size] do
+    let i := ds.size - 1 - j
+    let d := ds[i]!
+    e := mkLet d.userName (d.type.abstractRange i fvs) (d.value.abstractRange i fvs) e
+  return e
+
+/-- A rule applied to all of its arguments, which are given; the kernel checks the application. -/
+private def mkAppSome (n : Name) (args : Array (Option Expr)) : MetaM Expr :=
+  pure (mkAppN (mkConst n) (args.map fun a => a.getD (mkConst ``Unit.unit)))
+
+/-- The body of `e` under its first `k` binders (`fun` or `let`), with their variables loose. -/
+private def peelBinders : Expr → Nat → Expr
+  | .lam _ _ b _, k + 1 => peelBinders b k
+  | .letE _ _ _ b _, k + 1 => peelBinders b k
+  | e, _ => e
+
+private partial def buildOpsBWPProof (topIdx : Nat)
     (mem sponge callOk post : Expr)
     (opsArr : Array Expr) (tailsArr : Array Expr)
     (idx : Nat) (tCur : Expr) (nCur : Nat) (fuelCur : Expr)
     (vars : Array Expr) (trueProofs : FVarIdMap Expr) :
-    MetaM (Expr × MVarId) := do
+    MetaM (Expr × MVarId × Array LocalDecl) := do
   let bv64 := mkBv64Ty
   if _hDone : idx ≥ opsArr.size then
     -- Base case `ops = []`: create clean final goal with `tCur.get k` replaced by `vars[k]!`!
@@ -2433,9 +2526,16 @@ private partial def buildOpsBWPProof
             return .done vars[k]
       return .continue)
     let mvar ← mkFreshExprSyntheticOpaqueMVar cleanGoalTy (tag := `sop_post)
-    let pf ← mkAppOptM ``opsBWP_nil #[some mem, some sponge, some callOk,
-      some tCur, some (mkNatLit nCur), some fuelCur, some post, some mvar]
-    return (pf, mvar.mvarId!)
+    -- The goal is stated in the context of every value and hypothesis the operations introduced.
+    -- Abstract them from it once here, so that the binders each operation's step closes over
+    -- the proof below it meet a metavariable of the tactic's own context and no step reverts
+    -- the goal's whole context again.
+    let xs := (← getLCtx).foldl (init := #[]) fun acc d =>
+      if d.index ≥ topIdx && !d.isImplementationDetail then acc.push d.toExpr else acc
+    let closed ← mkLambdaFVars xs mvar (usedLetOnly := false)
+    let goalPf := (peelBinders closed xs.size).instantiateRev xs
+    let pf := mkAppN (mkConst ``opsBWP_nil) #[mem, sponge, callOk, tCur, mkNatLit nCur, fuelCur, post, goalPf]
+    return (pf, mvar.mvarId!, #[])
   else
     let op := opsArr[idx]!
     let tailList := tailsArr[idx]!
@@ -2453,18 +2553,19 @@ private partial def buildOpsBWPProof
     let lookupTruePf? (v : Expr) : Option Expr :=
       if v.isFVar then trueProofs.get? v.fvarId! else none
     let pushPure1 (thmName : Name) (extraArgs : Array (Option Expr)) (rhs : Expr)
-        (truePf? : Option Expr := none) : MetaM (Expr × MVarId) := do
+        (truePf? : Option Expr := none) : MetaM (Expr × MVarId × Array LocalDecl) := do
       withLetDecl (Name.mkSimple s!"v{nCur}") bv64 rhs fun vFVar => do
         let tNext := mkSetEnv tCur nCur vFVar
         let tfNext := match truePf? with
           | some pf => trueProofs.insert vFVar.fvarId! pf
           | none => trueProofs
-        let (subPf, gid) ← buildOpsBWPProof mem sponge callOk post opsArr tailsArr
+        let (subPf, gid, pend) ← buildOpsBWPProof topIdx mem sponge callOk post opsArr tailsArr
           (idx + 1) tNext (nCur + 1) fuelCur (vars.push vFVar) tfNext
-        let letPf ← mkLetFVars #[vFVar] subPf
-        let pf ← mkAppOptM thmName (#[some mem, some sponge, some callOk,
+        let letPf := subPf
+        let pendHere ← #[vFVar].mapM fun v => v.fvarId!.getDecl
+        let pf ← mkAppSome thmName (#[some mem, some sponge, some callOk,
           some tCur, some (mkNatLit nCur), some fuelCur, some post] ++ extraArgs ++ #[some tailList, some letPf])
-        return (pf, gid)
+        return (pf, gid, pendHere ++ pend)
 
     if fn.isConstOf ``SOp.const && args.size == 1 then
       let c := args[0]!
@@ -2550,25 +2651,26 @@ private partial def buildOpsBWPProof
       withLetDecl (Name.mkSimple s!"v{nCur}") bv64 loExpr fun vLo => do
         withLetDecl (Name.mkSimple s!"v{nCur + 1}") bv64 hiExpr fun vHi => do
           let tNext := mkSetEnv (mkSetEnv tCur nCur vLo) (nCur + 1) vHi
-          let (subPf, gid) ← buildOpsBWPProof mem sponge callOk post opsArr tailsArr
+          let (subPf, gid, pend) ← buildOpsBWPProof topIdx mem sponge callOk post opsArr tailsArr
             (idx + 1) tNext (nCur + 2) fuelCur ((vars.push vLo).push vHi) trueProofs
-          let letPf ← mkLetFVars #[vLo, vHi] subPf
-          let pf ← mkAppOptM ``opsBWP_mul #[some mem, some sponge, some callOk,
+          let letPf := subPf
+          let pendHere ← #[vLo, vHi].mapM fun v => v.fvarId!.getDecl
+          let pf ← mkAppSome ``opsBWP_mul #[some mem, some sponge, some callOk,
             some tCur, some (mkNatLit nCur), some fuelCur, some post,
             some args[0]!, some args[1]!, some va, some vb, some ra, some rb, some tailList, some letPf]
-          return (pf, gid)
+          return (pf, gid, pendHere ++ pend)
     else if fn.isConstOf ``SOp.trap && args.size == 1 then
       let (_, vc, rc) ← getVar args[0]!
       let bExpr ← mkAppM ``BitVec.getLsbD #[vc, mkNatLit 0]
       let hypTy ← mkEq bExpr (mkConst ``Bool.false)
       withLocalDeclD (Name.mkSimple s!"htrap{idx}") hypTy fun hFVar => do
-        let (subPf, gid) ← buildOpsBWPProof mem sponge callOk post opsArr tailsArr
+        let (subPf, gid, pend) ← buildOpsBWPProof topIdx mem sponge callOk post opsArr tailsArr
           (idx + 1) tCur nCur fuelCur vars trueProofs
-        let lamPf ← mkLambdaFVars #[hFVar] subPf
+        let lamPf ← mkLambdaFVars #[hFVar] (wrapLets pend subPf)
         let pf ← mkAppOptM ``opsBWP_trap #[some mem, some sponge, some callOk,
           some tCur, some (mkNatLit nCur), some fuelCur, some post,
           some args[0]!, some vc, some rc, some tailList, some lamPf]
-        return (pf, gid)
+        return (pf, gid, #[])
     else if fn.isConstOf ``SOp.consRead && args.size == 2 then
       let (_, vc, rc) ← getVar args[0]!
       let (_, vp, rp) ← getVar args[1]!
@@ -2579,13 +2681,14 @@ private partial def buildOpsBWPProof
         withLetDecl (Name.mkSimple s!"v{nCur}") bv64 fst fun v0 => do
           withLetDecl (Name.mkSimple s!"v{nCur + 1}") bv64 snd fun v1 => do
             let tNext := mkSetEnv (mkSetEnv tCur nCur v0) (nCur + 1) v1
-            let (subPf, gid) ← buildOpsBWPProof mem sponge callOk post opsArr tailsArr
+            let (subPf, gid, pend) ← buildOpsBWPProof topIdx mem sponge callOk post opsArr tailsArr
               (idx + 1) tNext (nCur + 2) fuelCur ((vars.push v0).push v1) trueProofs
-            let letPf ← mkLetFVars #[v0, v1] subPf
-            let pf ← mkAppOptM ``opsBWP_consRead_on #[some mem, some sponge, some callOk,
+            let letPf := subPf
+            let pendHere ← #[v0, v1].mapM fun v => v.fvarId!.getDecl
+            let pf ← mkAppSome ``opsBWP_consRead_on #[some mem, some sponge, some callOk,
               some tCur, some (mkNatLit nCur), some fuelCur, some post,
               some args[0]!, some args[1]!, some vc, some vp, some rc, some rp, some rflOn, some tailList, some letPf]
-            return (pf, gid)
+            return (pf, gid, pendHere ++ pend)
       else
         let z := mkApp2 (mkConst ``BitVec.ofNat) (mkNatLit 64) (mkNatLit 0)
         let condEq ← mkEq (← mkAppM ``BitVec.getLsbD #[vc, mkNatLit 0]) (mkConst ``Bool.true)
@@ -2594,13 +2697,14 @@ private partial def buildOpsBWPProof
         withLetDecl (Name.mkSimple s!"v{nCur}") bv64 r0 fun v0 => do
           withLetDecl (Name.mkSimple s!"v{nCur + 1}") bv64 r1 fun v1 => do
             let tNext := mkSetEnv (mkSetEnv tCur nCur v0) (nCur + 1) v1
-            let (subPf, gid) ← buildOpsBWPProof mem sponge callOk post opsArr tailsArr
+            let (subPf, gid, pend) ← buildOpsBWPProof topIdx mem sponge callOk post opsArr tailsArr
               (idx + 1) tNext (nCur + 2) fuelCur ((vars.push v0).push v1) trueProofs
-            let letPf ← mkLetFVars #[v0, v1] subPf
-            let pf ← mkAppOptM ``opsBWP_consRead #[some mem, some sponge, some callOk,
+            let letPf := subPf
+            let pendHere ← #[v0, v1].mapM fun v => v.fvarId!.getDecl
+            let pf ← mkAppSome ``opsBWP_consRead #[some mem, some sponge, some callOk,
               some tCur, some (mkNatLit nCur), some fuelCur, some post,
               some args[0]!, some args[1]!, some vc, some vp, some rc, some rp, some tailList, some letPf]
-            return (pf, gid)
+            return (pf, gid, pendHere ++ pend)
     else if fn.isConstOf ``SOp.hashRead && args.size == 2 then
       let (_, vc, rc) ← getVar args[0]!
       let (_, vp, rp) ← getVar args[1]!
@@ -2618,13 +2722,14 @@ private partial def buildOpsBWPProof
             withLetDecl (Name.mkSimple s!"v{nCur + 2}") bv64 f2 fun v2 => do
               withLetDecl (Name.mkSimple s!"v{nCur + 3}") bv64 f3 fun v3 => do
                 let tNext := mkSetEnv (mkSetEnv (mkSetEnv (mkSetEnv tCur nCur v0) (nCur + 1) v1) (nCur + 2) v2) (nCur + 3) v3
-                let (subPf, gid) ← buildOpsBWPProof mem sponge callOk post opsArr tailsArr
+                let (subPf, gid, pend) ← buildOpsBWPProof topIdx mem sponge callOk post opsArr tailsArr
                   (idx + 1) tNext (nCur + 4) fuelCur ((((vars.push v0).push v1).push v2).push v3) trueProofs
-                let letPf ← mkLetFVars #[v0, v1, v2, v3] subPf
-                let pf ← mkAppOptM ``opsBWP_hashRead_on #[some mem, some sponge, some callOk,
+                let letPf := subPf
+                let pendHere ← #[v0, v1, v2, v3].mapM fun v => v.fvarId!.getDecl
+                let pf ← mkAppSome ``opsBWP_hashRead_on #[some mem, some sponge, some callOk,
                   some tCur, some (mkNatLit nCur), some fuelCur, some post,
                   some args[0]!, some args[1]!, some vc, some vp, some rc, some rp, some rflOn, some tailList, some letPf]
-                return (pf, gid)
+                return (pf, gid, pendHere ++ pend)
       else
         let z := mkApp2 (mkConst ``BitVec.ofNat) (mkNatLit 64) (mkNatLit 0)
         let condEq ← mkEq (← mkAppM ``BitVec.getLsbD #[vc, mkNatLit 0]) (mkConst ``Bool.true)
@@ -2637,13 +2742,14 @@ private partial def buildOpsBWPProof
             withLetDecl (Name.mkSimple s!"v{nCur + 2}") bv64 r2 fun v2 => do
               withLetDecl (Name.mkSimple s!"v{nCur + 3}") bv64 r3 fun v3 => do
                 let tNext := mkSetEnv (mkSetEnv (mkSetEnv (mkSetEnv tCur nCur v0) (nCur + 1) v1) (nCur + 2) v2) (nCur + 3) v3
-                let (subPf, gid) ← buildOpsBWPProof mem sponge callOk post opsArr tailsArr
+                let (subPf, gid, pend) ← buildOpsBWPProof topIdx mem sponge callOk post opsArr tailsArr
                   (idx + 1) tNext (nCur + 4) fuelCur ((((vars.push v0).push v1).push v2).push v3) trueProofs
-                let letPf ← mkLetFVars #[v0, v1, v2, v3] subPf
-                let pf ← mkAppOptM ``opsBWP_hashRead #[some mem, some sponge, some callOk,
+                let letPf := subPf
+                let pendHere ← #[v0, v1, v2, v3].mapM fun v => v.fvarId!.getDecl
+                let pf ← mkAppSome ``opsBWP_hashRead #[some mem, some sponge, some callOk,
                   some tCur, some (mkNatLit nCur), some fuelCur, some post,
                   some args[0]!, some args[1]!, some vc, some vp, some rc, some rp, some tailList, some letPf]
-                return (pf, gid)
+                return (pf, gid, pendHere ++ pend)
     else if fn.isConstOf ``SOp.consAlloc && args.size == 3 then
       let (_, vc, rc) ← getVar args[0]!
       let (_, vf, rf) ← getVar args[1]!
@@ -2654,14 +2760,14 @@ private partial def buildOpsBWPProof
           let hTy ← mkEq (mkApp mem ptr) pair
           withLocalDeclD (Name.mkSimple s!"halloc{idx}") hTy fun hAlloc => do
             let tNext := mkSetEnv tCur nCur ptr
-            let (subPf, gid) ← buildOpsBWPProof mem sponge callOk post opsArr tailsArr
+            let (subPf, gid, pend) ← buildOpsBWPProof topIdx mem sponge callOk post opsArr tailsArr
               (idx + 1) tNext (nCur + 1) fuelCur (vars.push ptr) trueProofs
-            let lamPf ← mkLambdaFVars #[ptr, hAlloc] subPf
+            let lamPf ← mkLambdaFVars #[ptr, hAlloc] (wrapLets pend subPf)
             let pf ← mkAppOptM ``opsBWP_consAlloc_on #[some mem, some sponge, some callOk,
               some tCur, some (mkNatLit nCur), some fuelCur, some post,
               some args[0]!, some args[1]!, some args[2]!, some vc, some vf, some vs,
               some rc, some rf, some rs, some rflOn, some tailList, some lamPf]
-            return (pf, gid)
+            return (pf, gid, #[])
       else
         let z := mkApp2 (mkConst ``BitVec.ofNat) (mkNatLit 64) (mkNatLit 0)
         let condT ← mkEq (← mkAppM ``BitVec.getLsbD #[vc, mkNatLit 0]) (mkConst ``Bool.true)
@@ -2672,14 +2778,14 @@ private partial def buildOpsBWPProof
           withLocalDeclD (Name.mkSimple s!"hallocT{idx}") hTTy fun hT => do
             withLocalDeclD (Name.mkSimple s!"hallocF{idx}") hFTy fun hF => do
               let tNext := mkSetEnv tCur nCur ptr
-              let (subPf, gid) ← buildOpsBWPProof mem sponge callOk post opsArr tailsArr
+              let (subPf, gid, pend) ← buildOpsBWPProof topIdx mem sponge callOk post opsArr tailsArr
                 (idx + 1) tNext (nCur + 1) fuelCur (vars.push ptr) trueProofs
-              let lamPf ← mkLambdaFVars #[ptr, hT, hF] subPf
+              let lamPf ← mkLambdaFVars #[ptr, hT, hF] (wrapLets pend subPf)
               let pf ← mkAppOptM ``opsBWP_consAlloc #[some mem, some sponge, some callOk,
                 some tCur, some (mkNatLit nCur), some fuelCur, some post,
                 some args[0]!, some args[1]!, some args[2]!, some vc, some vf, some vs,
                 some rc, some rf, some rs, some tailList, some lamPf]
-              return (pf, gid)
+              return (pf, gid, #[])
     else if fn.isConstOf ``SOp.hashAlloc && args.size == 5 then
       let (_, vc, rc) ← getVar args[0]!
       let (_, vv0, r0) ← getVar args[1]!
@@ -2697,15 +2803,15 @@ private partial def buildOpsBWPProof
           let hTy := mkApp2 (mkConst ``And) eq0 eq1
           withLocalDeclD (Name.mkSimple s!"halloc{idx}") hTy fun hAlloc => do
             let tNext := mkSetEnv tCur nCur ptr
-            let (subPf, gid) ← buildOpsBWPProof mem sponge callOk post opsArr tailsArr
+            let (subPf, gid, pend) ← buildOpsBWPProof topIdx mem sponge callOk post opsArr tailsArr
               (idx + 1) tNext (nCur + 1) fuelCur (vars.push ptr) trueProofs
-            let lamPf ← mkLambdaFVars #[ptr, hAlloc] subPf
+            let lamPf ← mkLambdaFVars #[ptr, hAlloc] (wrapLets pend subPf)
             let pf ← mkAppOptM ``opsBWP_hashAlloc_on #[some mem, some sponge, some callOk,
               some tCur, some (mkNatLit nCur), some fuelCur, some post,
               some args[0]!, some args[1]!, some args[2]!, some args[3]!, some args[4]!,
               some vc, some vv0, some vv1, some vv2, some vv3,
               some rc, some r0, some r1, some r2, some r3, some rflOn, some tailList, some lamPf]
-            return (pf, gid)
+            return (pf, gid, #[])
       else
         let z := mkApp2 (mkConst ``BitVec.ofNat) (mkNatLit 64) (mkNatLit 0)
         let condT ← mkEq (← mkAppM ``BitVec.getLsbD #[vc, mkNatLit 0]) (mkConst ``Bool.true)
@@ -2719,15 +2825,15 @@ private partial def buildOpsBWPProof
           withLocalDeclD (Name.mkSimple s!"hallocT{idx}") hTTy fun hT => do
             withLocalDeclD (Name.mkSimple s!"hallocF{idx}") hFTy fun hF => do
               let tNext := mkSetEnv tCur nCur ptr
-              let (subPf, gid) ← buildOpsBWPProof mem sponge callOk post opsArr tailsArr
+              let (subPf, gid, pend) ← buildOpsBWPProof topIdx mem sponge callOk post opsArr tailsArr
                 (idx + 1) tNext (nCur + 1) fuelCur (vars.push ptr) trueProofs
-              let lamPf ← mkLambdaFVars #[ptr, hT, hF] subPf
+              let lamPf ← mkLambdaFVars #[ptr, hT, hF] (wrapLets pend subPf)
               let pf ← mkAppOptM ``opsBWP_hashAlloc #[some mem, some sponge, some callOk,
                 some tCur, some (mkNatLit nCur), some fuelCur, some post,
                 some args[0]!, some args[1]!, some args[2]!, some args[3]!, some args[4]!,
                 some vc, some vv0, some vv1, some vv2, some vv3,
                 some rc, some r0, some r1, some r2, some r3, some tailList, some lamPf]
-              return (pf, gid)
+              return (pf, gid, #[])
     else if fn.isConstOf ``SOp.hash && args.size == 2 then
       let (_, vc, rc) ← getVar args[0]!
       let insIdxs ← evalConcreteNatList args[1]!
@@ -2749,14 +2855,14 @@ private partial def buildOpsBWPProof
                 let hTy ← mkSpongeBody o0 o1 o2 o3
                 withLocalDeclD (Name.mkSimple s!"hhash{idx}") hTy fun hH => do
                   let tNext := mkSetEnv (mkSetEnv (mkSetEnv (mkSetEnv tCur nCur o0) (nCur + 1) o1) (nCur + 2) o2) (nCur + 3) o3
-                  let (subPf, gid) ← buildOpsBWPProof mem sponge callOk post opsArr tailsArr
+                  let (subPf, gid, pend) ← buildOpsBWPProof topIdx mem sponge callOk post opsArr tailsArr
                     (idx + 1) tNext (nCur + 4) fuelCur ((((vars.push o0).push o1).push o2).push o3) trueProofs
-                  let lamPf ← mkLambdaFVars #[o0, o1, o2, o3, hH] subPf
+                  let lamPf ← mkLambdaFVars #[o0, o1, o2, o3, hH] (wrapLets pend subPf)
                   let pf ← mkAppOptM ``opsBWP_hash_on #[some mem, some sponge, some callOk,
                     some tCur, some (mkNatLit nCur), some fuelCur, some post,
                     some args[0]!, some args[1]!, some vc, some vinsExpr, some rc, some rflIns, some rflOn,
                     some tailList, some lamPf]
-                  return (pf, gid)
+                  return (pf, gid, #[])
       else
         let condT ← mkEq (← mkAppM ``BitVec.getLsbD #[vc, mkNatLit 0]) (mkConst ``Bool.true)
         let condF ← mkEq (← mkAppM ``BitVec.getLsbD #[vc, mkNatLit 0]) (mkConst ``Bool.false)
@@ -2771,14 +2877,14 @@ private partial def buildOpsBWPProof
                 withLocalDeclD (Name.mkSimple s!"hhashT{idx}") hTTy fun hT => do
                   withLocalDeclD (Name.mkSimple s!"hhashF{idx}") hFTy fun hF => do
                     let tNext := mkSetEnv (mkSetEnv (mkSetEnv (mkSetEnv tCur nCur o0) (nCur + 1) o1) (nCur + 2) o2) (nCur + 3) o3
-                    let (subPf, gid) ← buildOpsBWPProof mem sponge callOk post opsArr tailsArr
+                    let (subPf, gid, pend) ← buildOpsBWPProof topIdx mem sponge callOk post opsArr tailsArr
                       (idx + 1) tNext (nCur + 4) fuelCur ((((vars.push o0).push o1).push o2).push o3) trueProofs
-                    let lamPf ← mkLambdaFVars #[o0, o1, o2, o3, hT, hF] subPf
+                    let lamPf ← mkLambdaFVars #[o0, o1, o2, o3, hT, hF] (wrapLets pend subPf)
                     let pf ← mkAppOptM ``opsBWP_hash #[some mem, some sponge, some callOk,
                       some tCur, some (mkNatLit nCur), some fuelCur, some post,
                       some args[0]!, some args[1]!, some vc, some vinsExpr, some rc, some rflIns,
                       some tailList, some lamPf]
-                    return (pf, gid)
+                    return (pf, gid, #[])
     else if fn.isConstOf ``SOp.call && args.size == 6 then
       let (_, vc, rc) ← getVar args[0]!
       let (_, vk, rk) ← getVar args[1]!
@@ -2799,15 +2905,15 @@ private partial def buildOpsBWPProof
             let hTy := mkApp callOk srec
             withLocalDeclD (Name.mkSimple s!"hcall{idx}") hTy fun hC => do
               let tNext := mkSetEnv tCur nCur ret
-              let (subPf, gid) ← buildOpsBWPProof mem sponge callOk post opsArr tailsArr
+              let (subPf, gid, pend) ← buildOpsBWPProof topIdx mem sponge callOk post opsArr tailsArr
                 (idx + 1) tNext (nCur + 1) fuel' (vars.push ret) trueProofs
-              let lamPf ← mkLambdaFVars #[ret, fuel', hC] subPf
+              let lamPf ← mkLambdaFVars #[ret, fuel', hC] (wrapLets pend subPf)
               let pf ← mkAppOptM ``opsBWP_call_on #[some mem, some sponge, some callOk,
                 some tCur, some (mkNatLit nCur), some fuelCur, some post,
                 some args[0]!, some args[1]!, some args[2]!, some args[3]!, some args[4]!, some args[5]!,
                 some vc, some vk, some va0, some va1, some vcsExpr,
                 some rc, some rk, some r0, some r1, some rflCs, some rflOn, some tailList, some lamPf]
-              return (pf, gid)
+              return (pf, gid, #[])
       else
         let condT ← mkEq (← mkAppM ``BitVec.getLsbD #[vc, mkNatLit 0]) (mkConst ``Bool.true)
         let condF ← mkEq (← mkAppM ``BitVec.getLsbD #[vc, mkNatLit 0]) (mkConst ``Bool.false)
@@ -2819,15 +2925,15 @@ private partial def buildOpsBWPProof
             withLocalDeclD (Name.mkSimple s!"hcallT{idx}") hTTy fun hT => do
               withLocalDeclD (Name.mkSimple s!"hcallF{idx}") hFTy fun hF => do
                 let tNext := mkSetEnv tCur nCur ret
-                let (subPf, gid) ← buildOpsBWPProof mem sponge callOk post opsArr tailsArr
+                let (subPf, gid, pend) ← buildOpsBWPProof topIdx mem sponge callOk post opsArr tailsArr
                   (idx + 1) tNext (nCur + 1) fuel' (vars.push ret) trueProofs
-                let lamPf ← mkLambdaFVars #[ret, fuel', hT, hF] subPf
+                let lamPf ← mkLambdaFVars #[ret, fuel', hT, hF] (wrapLets pend subPf)
                 let pf ← mkAppOptM ``opsBWP_call #[some mem, some sponge, some callOk,
                   some tCur, some (mkNatLit nCur), some fuelCur, some post,
                   some args[0]!, some args[1]!, some args[2]!, some args[3]!, some args[4]!, some args[5]!,
                   some vc, some vk, some va0, some va1, some vcsExpr,
                   some rc, some rk, some r0, some r1, some rflCs, some tailList, some lamPf]
-                return (pf, gid)
+                return (pf, gid, #[])
     else if fn.isConstOf ``SOp.callRow0 && args.size == 5 then
       let (_, vc, rc) ← getVar args[0]!
       let srcExpr := args[1]!
@@ -2849,15 +2955,15 @@ private partial def buildOpsBWPProof
             let hTy := mkApp callOk srec
             withLocalDeclD (Name.mkSimple s!"hcall{idx}") hTy fun hC => do
               let tNext := mkSetEnv tCur nCur ret
-              let (subPf, gid) ← buildOpsBWPProof mem sponge callOk post opsArr tailsArr
+              let (subPf, gid, pend) ← buildOpsBWPProof topIdx mem sponge callOk post opsArr tailsArr
                 (idx + 1) tNext (nCur + 1) fuel' (vars.push ret) trueProofs
-              let lamPf ← mkLambdaFVars #[ret, fuel', hC] subPf
+              let lamPf ← mkLambdaFVars #[ret, fuel', hC] (wrapLets pend subPf)
               let pf ← mkAppOptM ``opsBWP_callRow0_on #[some mem, some sponge, some callOk,
                 some tCur, some (mkNatLit nCur), some fuelCur, some post,
                 some args[0]!, some srcExpr, some args[2]!, some args[3]!, some args[4]!,
                 some vc, some va0, some va1, some vcsExpr,
                 some rc, some r0, some r1, some rflCs, some rflOn, some tailList, some lamPf]
-              return (pf, gid)
+              return (pf, gid, #[])
       else
         let condT ← mkEq (← mkAppM ``BitVec.getLsbD #[vc, mkNatLit 0]) (mkConst ``Bool.true)
         let condF ← mkEq (← mkAppM ``BitVec.getLsbD #[vc, mkNatLit 0]) (mkConst ``Bool.false)
@@ -2869,15 +2975,15 @@ private partial def buildOpsBWPProof
             withLocalDeclD (Name.mkSimple s!"hcallT{idx}") hTTy fun hT => do
               withLocalDeclD (Name.mkSimple s!"hcallF{idx}") hFTy fun hF => do
                 let tNext := mkSetEnv tCur nCur ret
-                let (subPf, gid) ← buildOpsBWPProof mem sponge callOk post opsArr tailsArr
+                let (subPf, gid, pend) ← buildOpsBWPProof topIdx mem sponge callOk post opsArr tailsArr
                   (idx + 1) tNext (nCur + 1) fuel' (vars.push ret) trueProofs
-                let lamPf ← mkLambdaFVars #[ret, fuel', hT, hF] subPf
+                let lamPf ← mkLambdaFVars #[ret, fuel', hT, hF] (wrapLets pend subPf)
                 let pf ← mkAppOptM ``opsBWP_callRow0 #[some mem, some sponge, some callOk,
                   some tCur, some (mkNatLit nCur), some fuelCur, some post,
                   some args[0]!, some srcExpr, some args[2]!, some args[3]!, some args[4]!,
                   some vc, some va0, some va1, some vcsExpr,
                   some rc, some r0, some r1, some rflCs, some tailList, some lamPf]
-                return (pf, gid)
+                return (pf, gid, #[])
     else if fn.isConstOf ``SOp.block && args.size == 2 then
       -- the circuit's assignment `w{idx}`, `hsat{idx} : c.val.Sat w{idx}`,
       -- `hin{idx} : ∀ i < inputWords, w{idx} i = [ins].getD i 0#64`, and the output words as
@@ -2911,17 +3017,18 @@ private partial def buildOpsBWPProof
         withLocalDeclD (Name.mkSimple s!"hsat{idx}") satTy fun hS => do
           withLocalDeclD (Name.mkSimple s!"hin{idx}") inTy fun hI => do
             let goalTy := hkTy.bindingBody!.bindingBody!.bindingBody!.instantiateRev #[w, hS, hI]
-            let body (outs : Array Expr) : MetaM (Expr × MVarId) := do
+            let body (outs : Array Expr) : MetaM (Expr × MVarId × Array LocalDecl) := do
               let mut tNext := tCur
               for j in [:outs.size] do
                 tNext := mkSetEnv tNext (nCur + j) outs[j]!
-              let (subPf, gid) ← buildOpsBWPProof mem sponge callOk post opsArr tailsArr
+              let (subPf, gid, pend) ← buildOpsBWPProof topIdx mem sponge callOk post opsArr tailsArr
                 (idx + 1) tNext (nCur + kOut) fuelCur (vars ++ outs) trueProofs
-              let letPf ← mkLetFVars outs subPf
+              let outDecls ← outs.mapM fun o => o.fvarId!.getDecl
+              let letPf := wrapLets (outDecls ++ pend) subPf
               let lamPf ← mkLambdaFVars #[w, hS, hI] (← mkExpectedTypeHint letPf goalTy)
-              return (mkApp rulePart lamPf, gid)
+              return (mkApp rulePart lamPf, gid, #[])
             let run := (List.range kOut).foldr
-              (fun j (cont : Array Expr → MetaM (Expr × MVarId)) (acc : Array Expr) =>
+              (fun j (cont : Array Expr → MetaM (Expr × MVarId × Array LocalDecl)) (acc : Array Expr) =>
                 withLetDecl (Name.mkSimple s!"v{nCur + j}") bv64 (mkApp w (mkNatLit (off + j)))
                   fun o => cont (acc.push o))
               body
@@ -2942,65 +3049,107 @@ private def kernelNat (e : Expr) : MetaM Nat := do
   else if r.isConstOf ``Nat.zero then return 0
   else throwError s!"sop_bvcgen (kernel): expected a closed Nat, got {r}"
 
-private partial def kernelNatList (e : Expr) : MetaM (Array Nat) := do
-  let mut cur := e
+/-- The numbers `packLitCode` packed, in order. -/
+private def unpackLitCode (n : Nat) : Array Nat := Id.run do
+  let mut n := n
   let mut out : Array Nat := #[]
-  while true do
-    cur ← kernelWhnf cur
-    if cur.isAppOfArity ``List.nil 1 then
-      break
-    else if cur.isAppOfArity ``List.cons 3 then
-      out := out.push (← kernelNat cur.getAppArgs[1]!)
-      cur := cur.getAppArgs[2]!
-    else
-      throwError s!"sop_bvcgen (kernel): non-concrete Nat list {cur}"
+  while n > 1 do
+    out := out.push (n % 2 ^ 64)
+    n := n / 2 ^ 64
   return out
 
-/-- An argument of an `SOp` constructor of type `ty` as a closed literal: numbers, lists of numbers,
-booleans, words (`BitVec.ofNat w n`) and shift operations; other arguments (a hosted circuit, a
-static position, a table) are kept. -/
-private def kernelOpArg (ty a : Expr) : MetaM Expr := do
-  if ty.isConstOf ``Nat then
-    return mkNatLit (← kernelNat a)
-  else if ty.isAppOfArity ``List 1 && ty.appArg!.isConstOf ``Nat then
-    return mkListExpr (mkConst ``Nat) ((← kernelNatList a).map mkNatLit)
-  else if ty.isConstOf ``Bool then
-    kernelWhnf a
-  else if ty.isAppOfArity ``BitVec 1 then
-    let w := ty.appArg!
-    let n ← kernelNat (mkApp2 (mkConst ``BitVec.toNat) w a)
-    return mkApp2 (mkConst ``BitVec.ofNat) w (mkNatLit n)
-  else if ty.isConstOf ``ShiftOp then
-    let r ← kernelWhnf a
-    if r.isAppOfArity ``ShiftOp.id 0 then return r
-    let k ← kernelNat (mkApp (mkConst ``UInt8.toNat) r.appArg!)
-    return mkApp r.appFn! (← mkNumeral (mkConst ``UInt8) k)
-  else
-    return a
+/-- A reader of the numbers of `SOp.litCode`, in order. -/
+private abbrev CodeM := StateT (Array Nat × Nat) MetaM
 
-/-- The operation list of `e` with every operation's arguments as literals (`kernelOpArg`), read
-by the kernel's reducer. -/
+private def codeNext : CodeM Nat := do
+  let (a, i) ← get
+  let some v := a[i]? | throwError "sop_bvcgen (kernel): the operations' code ended early"
+  set (a, i + 1)
+  return v
+
+private def codeBool : CodeM Expr := do
+  return if (← codeNext) == 0 then mkConst ``Bool.false else mkConst ``Bool.true
+
+private def codeU8 : CodeM Expr := do
+  let k ← codeNext
+  liftM (mkNumeral (mkConst ``UInt8) k : MetaM Expr)
+
+private def codeNats : CodeM Expr := do
+  let len ← codeNext
+  let mut xs : Array Expr := #[]
+  for _ in [:len] do
+    xs := xs.push (mkNatLit (← codeNext))
+  return mkListExpr (mkConst ``Nat) xs
+
+private def codeShift : CodeM Expr := do
+  let tag ← codeNext
+  let ctors := #[``ShiftOp.id, ``ShiftOp.sll, ``ShiftOp.srl, ``ShiftOp.sar, ``ShiftOp.rotr32,
+    ``ShiftOp.rotr64, ``ShiftOp.sll32, ``ShiftOp.srl32]
+  if tag == 0 then return mkConst ``ShiftOp.id
+  else if tag < 8 then return mkApp (mkConst ctors[tag]!) (← codeU8)
+  else if tag == 8 then
+    let a ← codeBool
+    let b ← codeBool
+    let r ← codeU8
+    let c ← codeBool
+    return mkApp4 (mkConst ``ShiftOp.laneRot32) a b r c
+  else throwError s!"sop_bvcgen (kernel): shift code {tag}"
+
+private def codeStaticAt : CodeM Expr := do
+  let tag ← codeNext
+  let v ← codeNext
+  return mkApp (mkConst (if tag == 0 then ``StaticAt.shift else ``StaticAt.row)) (mkNatLit v)
+
+/-- An argument of type `ty` from the code: numbers, lists of numbers, booleans, words, shift
+operations and static positions are literals; any other argument is the operation's own. -/
+private def codeArg (ty : Expr) (own : Unit → MetaM Expr) : CodeM Expr := do
+  if ty.isConstOf ``Nat then return mkNatLit (← codeNext)
+  else if ty.isAppOfArity ``List 1 && ty.appArg!.isConstOf ``Nat then codeNats
+  else if ty.isConstOf ``Bool then codeBool
+  else if ty.isAppOfArity ``BitVec 1 then
+    return mkApp2 (mkConst ``BitVec.ofNat) ty.appArg! (mkNatLit (← codeNext))
+  else if ty.isConstOf ``ShiftOp then codeShift
+  else if ty.isConstOf ``StaticAt then codeStaticAt
+  else liftM (own ())
+
+/-- The operation list of `e` with every operation's arguments as literals: one kernel evaluation
+of `opsLitCode e` reads every number, and only an operation with an argument
+outside the code (a hosted circuit, field data, a public table) is read from the list itself. -/
 private partial def kernelOpList (e : Expr) : MetaM (Array Expr) := do
-  let mut cur := e
+  let packed ← kernelNat (mkApp (mkConst ``opsLitCode) e)
+  if packed == 0 then throwError "sop_bvcgen (kernel): an operation's number does not fit 64 bits"
+  let code := unpackLitCode packed
+  let ctors := (← getConstInfoInduct ``SOp).ctors.toArray
   let mut out : Array Expr := #[]
-  while true do
+  let mut st : Array Nat × Nat := (code, 0)
+  let mut cur := e
+  while st.2 < code.size do
+    let tag := code[st.2]!
+    st := (st.1, st.2 + 1)
+    let some ctor := ctors[tag]? | throwError s!"sop_bvcgen (kernel): operation code {tag}"
+    -- The list cell of this operation, for arguments outside the code.
     cur ← kernelWhnf cur
-    if cur.isAppOfArity ``List.nil 1 then
-      break
-    else if cur.isAppOfArity ``List.cons 3 then
-      let hd ← kernelWhnf cur.getAppArgs[1]!
-      let some ctor := hd.getAppFn.constName? | throwError s!"sop_bvcgen (kernel): SOp head {hd}"
-      let mut ty ← inferType (mkConst ctor)
-      let mut args : Array Expr := #[]
-      for a in hd.getAppArgs do
-        let ty' ← whnf ty
-        let .forallE _ dom body _ := ty' | throwError s!"sop_bvcgen (kernel): constructor type {ty'}"
-        args := args.push (← kernelOpArg dom a)
-        ty := body.instantiate1 a
-      out := out.push (mkAppN (mkConst ctor) args)
-      cur := cur.getAppArgs[2]!
-    else
+    unless cur.isAppOfArity ``List.cons 3 do
       throwError s!"sop_bvcgen (kernel): non-concrete SOp list {cur}"
+    let cell := cur.getAppArgs[1]!
+    cur := cur.getAppArgs[2]!
+    -- `tread`, `extLin` and `block` carry arguments outside the code.
+    let hd ← if tag == 25 || tag == 26 || tag == 30 then kernelWhnf cell else pure cell
+    let mut ty ← inferType (mkConst ctor)
+    let mut args : Array Expr := #[]
+    for i in [:(← getConstInfoCtor ctor).numFields] do
+      let ty' ← whnf ty
+      let .forallE _ dom body _ := ty' | throwError s!"sop_bvcgen (kernel): constructor type {ty'}"
+      let (a, st') ← (codeArg dom fun _ => do
+          unless hd.isAppOf ctor do
+            throwError s!"sop_bvcgen (kernel): operation {hd} is not {ctor}"
+          pure hd.getAppArgs[i]!).run st
+      st := st'
+      args := args.push a
+      ty := body.instantiate1 a
+    out := out.push (mkAppN (mkConst ctor) args)
+  if !(← kernelWhnf cur).isAppOfArity ``List.nil 1 then
+    throwError "sop_bvcgen (kernel): the operations' code ended before the list"
   return out
 
 /-- `Post` with each closed index `k` of a `ValEnv.get _ k` as a literal, read by the kernel. -/
@@ -3050,9 +3199,9 @@ private def sopBvcgenCore (useKernel : Bool) : TacticM Unit := withMainContext d
   let normTgt := mkAppN (mkConst ``OpsBWP) #[mem, sponge, callOk, curList, normT, mkNatLit nInit, fuelInit, postInit]
   let goal' ← goal.replaceTargetDefEq normTgt
   goal'.withContext do
-    let (pf, finalGoal) ← buildOpsBWPProof mem sponge callOk postInit opsArr tailsArr
+    let (pf, finalGoal, pend) ← buildOpsBWPProof (← getLCtx).numIndices mem sponge callOk postInit opsArr tailsArr
       0 normT nInit fuelInit initVars {}
-    goal'.assign pf
+    goal'.assign (wrapLets pend pf)
     replaceMainGoal [finalGoal]
 
 /-- **`sop_bvcgen` — $O(N \log N)$ Single-Pass `MetaM` Symbolic Execution Tactic Over `OpsBWP`!**

@@ -1,4 +1,5 @@
 import PanZk.Zkvm.SemBookWP
+import PanZk.Zkvm.SemBookRow0
 import Dsig.Tactics.StdAxioms
 
 /-!
@@ -19,6 +20,11 @@ static scan's row-0 targets, constant callees, field-free flag and pointer-link 
 `checkBookAnchors_eq_facts` says the gate of a book is `checkFacts` of its regions' facts. A book
 whose regions are concatenated lists has facts that are the concatenated lists of facts, so the
 gate of a composed book is decided from its parts' facts without compiling anything.
+
+The executor also refuses a second row-0 call to a region in one run (`SemBookRow0.row0Once`,
+read off `callScan`); the facts carry that scan too, and `anchors_of_facts` gives both
+`checkBookAnchors` and `row0Once` of a book from one decision over its facts (`acceptsFacts`), so
+the books the Lean check accepts are the books the executor runs.
 -/
 
 namespace PanZk.Zkvm.SemBookFacts
@@ -328,6 +334,11 @@ structure RegionFacts where
   noField : Bool
   /-- `linkKeys`. -/
   links : List (Option Nat)
+  /-- `callScan`'s row-0 targets, static callees, adjacent call and dynamic callee. -/
+  r0calls : List Nat
+  callees : List Nat
+  selfCall : Bool
+  dynamic : Bool
   deriving DecidableEq, Repr
 
 /-- A region's facts, read off its operations (no compilation). -/
@@ -340,7 +351,9 @@ def factsOf (src : SemSrc) : RegionFacts :=
     adjCount := effs.countP (· == .call true),
     row0 := sc.row0Targets, constCalls := sc.constCalls,
     noField := src.ops.all SOp.noField,
-    links := linkKeys src }
+    links := linkKeys src,
+    r0calls := (callScan src).row0, callees := (callScan src).callees,
+    selfCall := (callScan src).self, dynamic := (callScan src).dynamic }
 
 /-- `chainedRegions` over facts. -/
 def chainedF (fs : List RegionFacts) : List Nat :=
@@ -418,6 +431,61 @@ theorem checkBookAnchors_eq_facts (b : SemBook) (entryId : Nat) :
   simp only [hch, han, hpc, hls, List.all_map, List.any_map, List.map_map, Function.comp_def]
   rfl
 
+/-! ## 5. One row-0 call a target, over facts -/
+
+/-- `regionCallees` over facts. -/
+def calleesF (fs : List RegionFacts) (f : RegionFacts) : List Nat :=
+  f.callees ++ f.r0calls ++ (if f.selfCall then [f.id] else []) ++
+    (if f.dynamic then fs.map (·.id) else [])
+
+/-- `reachableRegions` over facts. -/
+def reachableF (fs : List RegionFacts) (entry : Nat) : List Nat :=
+  (List.range fs.length).foldl
+    (fun acc _ =>
+      (acc ++ fs.flatMap fun f => if acc.contains f.id then calleesF fs f else []).eraseDups)
+    [entry]
+
+/-- `row0Once` over facts. -/
+def row0OnceF (fs : List RegionFacts) (entry : Nat) : Bool :=
+  let reach := reachableF fs entry
+  let gs := fs.filter fun f => reach.contains f.id
+  let issued := gs.flatMap fun f => f.r0calls.map fun t => (f.id, t)
+  let entryCalled := gs.any fun f => (calleesF fs f).contains entry
+  issued.all fun (s, t) => s == entry && !entryCalled && (issued.filter (·.2 == t)).length == 1
+
+theorem regionCallees_eq (b : SemBook) (s : SemSrc) :
+    regionCallees b s = calleesF (b.srcs.map factsOf) (factsOf s) := by
+  unfold regionCallees calleesF
+  simp only [List.map_map, Function.comp_def]
+  rfl
+
+theorem reachableRegions_eq (b : SemBook) (entry : Nat) :
+    reachableRegions b entry = reachableF (b.srcs.map factsOf) entry := by
+  unfold reachableRegions reachableF
+  simp only [List.length_map, List.flatMap_map, regionCallees_eq]
+  rfl
+
+/-- **The one-row-0-call condition of a book is the condition over its regions' facts.** -/
+theorem row0Once_eq_facts (b : SemBook) (entry : Nat) :
+    row0Once b entry = row0OnceF (b.srcs.map factsOf) entry := by
+  unfold row0Once row0OnceF
+  simp only [reachableRegions_eq, List.filter_map, List.flatMap_map, List.any_map, Function.comp_def,
+    regionCallees_eq]
+  rfl
+
+/-- What the executor and the book soundness theorem need of a book's anchors: the anchor gate
+and one row-0 call a target, over facts. -/
+def acceptsFacts (fs : List RegionFacts) (entry : Nat) : Bool :=
+  checkFacts fs entry && row0OnceF fs entry
+
+/-- **A book whose regions' facts pass `acceptsFacts` passes `checkBookAnchors` and `row0Once`.**
+A book discharges it by `decide +kernel` on its facts, which compiles no region. -/
+theorem anchors_of_facts (b : SemBook) (entry : Nat)
+    (h : acceptsFacts (b.srcs.map factsOf) entry = true) :
+    checkBookAnchors b entry = true ∧ row0Once b entry = true := by
+  simp only [acceptsFacts, Bool.and_eq_true] at h
+  exact ⟨(checkBookAnchors_eq_facts b entry).trans h.1, (row0Once_eq_facts b entry).trans h.2⟩
+
 /-- The facts of a book's regions laid end to end are the parts' facts laid end to end. -/
 theorem facts_append (xs ys : List SemSrc) :
     (xs ++ ys).map factsOf = xs.map factsOf ++ ys.map factsOf := List.map_append
@@ -428,3 +496,5 @@ end PanZk.Zkvm.SemBookFacts
   PanZk.Zkvm.SemBookFacts.compile_anchorEff
   PanZk.Zkvm.SemBookFacts.scanRegionOps_lookupSafe
   PanZk.Zkvm.SemBookFacts.checkBookAnchors_eq_facts
+  PanZk.Zkvm.SemBookFacts.row0Once_eq_facts
+  PanZk.Zkvm.SemBookFacts.anchors_of_facts

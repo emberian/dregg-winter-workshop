@@ -23,8 +23,8 @@ record's state from `RecSoFar` at ciphertext byte `y` (a multiple of 64) to `Rec
 `sop_bvcgen (kernel)` and one `exact` into it.
 
 `recordBook_sound`: with `kdf_satisfies`, `root_satisfies`, `start_satisfies`, `chunk_satisfies`
-and `end_satisfies`, every status-0 root record of `recordBook` satisfies `rootC`, given
-`checkBookAnchors recordBook 0 = true`. -/
+and `end_satisfies`, every status-0 root record of `recordBook` satisfies `rootC`; the anchor gate
+is the theorem `recordBook_anchors`. -/
 
 namespace PanZk.WitnessedCall.RecordBook
 
@@ -705,14 +705,13 @@ attribute [local irreducible] RegionSatisfiesContract in
 in the root advice opens the whole direction from its record pointer (`DirTail`), and the returned
 hash record holds the book sponge's hash of the secret's commitment and the final chain digest.
 Each record region satisfies its contract (`root_satisfies`, `RecordKdf.kdf_satisfies`,
-`start_satisfies`, `chunk_satisfies`, `end_satisfies`); `hanch`, that the book passes
-`checkBookAnchors`, is decided by `decide +kernel` on a machine with the memory for compiling
-`chunkSrc` (more than 12 GB). -/
-theorem recordBook_sound (H : Hash8) (hanch : checkBookAnchors recordBook 0 = true) (mem : Heap)
+`start_satisfies`, `chunk_satisfies`, `end_satisfies`), and the book passes the anchor gate
+(`recordBook_anchors`). -/
+theorem recordBook_sound (H : Hash8) (mem : Heap)
     (rec : PanZk.Zkvm.SemVmRefine.SRec) (hsem : PanZk.Zkvm.SemVmRefine.BookSem recordBook mem (spongeOf H) rec)
     (hentry : rec.region = 0#64) (hok : rec.status = 0#64) :
     rootC H mem rec.arg0 rec.arg1 rec.carry rec.ret :=
-  recordBook_sound_of H hanch (RecordKdf.kdf_satisfies H) (start_satisfies H) (chunk_satisfies H) (end_satisfies H)
+  recordBook_sound_of H (RecordKdf.kdf_satisfies H) (start_satisfies H) (chunk_satisfies H) (end_satisfies H)
     mem rec hsem hentry hok
 
 end PanZk.WitnessedCall.RecordBook
