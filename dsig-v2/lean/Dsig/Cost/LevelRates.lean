@@ -94,7 +94,7 @@ def single (n : Nat) (target : Target) (folds : List Nat) (final pow r : Nat) : 
 
 /-! ## The table for a decision
 
-: per size, the shipped Classical128 row's folds, final
+`IO.println (table [26, 27, 28, 29, 30])`: per size, the shipped Classical128 row's folds, final
 size and grinding at single rates 1/2, 1/4, 1/8 and at four per-level schedules. -/
 
 def fmt (label : String) (p : Option Priced) : String := match p with
