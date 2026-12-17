@@ -3,7 +3,8 @@
 //!
 //! Builds the exact 32-row `SLBC` v2 circuit matching Lean's `kat32Circuit`, emits real hiding
 //! `ZKU1` `SlabCircuitProof` wire bytes (`SLP1` + `ZKU1` `UniformPlan`) under both
-//! `Everyday80` (`bv = 18` `Classical128`) and `Standard128` (`bv = 19` `Qrom128`), verifies honest
+//! `Everyday80` (its own hiding rows at the default destination, 32-byte digests) and
+//! `Standard128` (`Qrom128`, 48-byte digests), verifies honest
 //! acceptance and 1-bit corruption rejections in Rust, and checks (or with
 //! `DSIG_WRITE_UNIFORM_ZK_KAT=1` writes) `lean/Dsig/Spine/UniformZkByteVerifyKatData.lean`.
 
@@ -301,17 +302,17 @@ fn uniform_zk_byte_verify_kat_file_is_current() {
     let (pub_io, witness) = build_kat32_witness();
     circuit.check_witness(&pub_io, &witness).expect("kat32 witness sat");
 
-    let c18 = make_case(&circuit, &pub_io, &witness, "bv18_c128", BinZkProfile::Everyday80, 0x5A);
-    let q19 = make_case(&circuit, &pub_io, &witness, "bv19_q128", BinZkProfile::Standard128, 0x6B);
+    let e80 = make_case(&circuit, &pub_io, &witness, "e80", BinZkProfile::Everyday80, 0x5A);
+    let s128 = make_case(&circuit, &pub_io, &witness, "s128", BinZkProfile::Standard128, 0x6B);
     eprintln!(
-        "[zku1-kat] bv18_c128={} B (zku1@{}), bv19_q128={} B (zku1@{})",
-        c18.wire.len(),
-        c18.off_zku1_magic,
-        q19.wire.len(),
-        q19.off_zku1_magic,
+        "[zku1-kat] e80={} B (zku1@{}), s128={} B (zku1@{})",
+        e80.wire.len(),
+        e80.off_zku1_magic,
+        s128.wire.len(),
+        s128.off_zku1_magic,
     );
 
-    let want = render_lean_data(&slbc, &pub_io, &[c18, q19]);
+    let want = render_lean_data(&slbc, &pub_io, &[e80, s128]);
     if std::env::var("DSIG_WRITE_UNIFORM_ZK_KAT").is_ok() {
         std::fs::write(OUT, &want).expect("write UniformZkByteVerifyKatData.lean");
     }

@@ -33,20 +33,22 @@ pub mod common_rows;
 pub mod everyday_rows;
 
 /// Where a proof goes, which decides what its opening's row minimises (Lean
-/// `Dsig.Cost.Profile.Destination`).
+/// `Dsig.ConcreteSecurity.Destination`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Destination {
-    /// Posted to or verified on a chain: fewest bytes and queries, one-core proving valued at
-    /// 10 ms a kilobyte.
+    /// Posted to or verified on a chain, or inside a recursion node, whose verifier pays for every
+    /// byte, query and Merkle node: fewest bytes within a cap on one-core prover time.
     Chain,
-    /// Only folded or joined off chain: prover time first, at 0.3 ms a kilobyte.
+    /// Checked natively by a receiver only: prover time first, bytes at 0.3 ms a kilobyte.
     Offchain,
 }
 
-/// The destination a hiding table's own plan selection takes (dsig-slab `select_uniform_plan`,
-/// Twist's memory): off chain, where hiding proofs are folded and joined. A proof that goes on a
-/// chain pins its plan.
-pub const HIDING_DESTINATION: Destination = Destination::Offchain;
+/// The destination a hiding table's plan selection takes when its protocol names none (dsig-slab
+/// `PlanChoice::DEFAULT`, Twist's memory; Lean `hidingDestination`): the chain rows, so a hiding
+/// opening is never bigger than the row it replaces. A protocol whose proofs only a receiver checks
+/// natively, and whose prover time matters more than its bytes, names [`Destination::Offchain`] on
+/// both sides.
+pub const HIDING_DESTINATION: Destination = Destination::Chain;
 
 /// The transparent rows of `target` for `dest`, every size.
 fn transparent_table(target: BinTarget, dest: Destination) -> &'static [BinPlan] {

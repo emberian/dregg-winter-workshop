@@ -7,7 +7,8 @@ import Dsig.Spine.UniformZkByteVerifyKatData
 Executes `Dsig.Spine.UniformZkByteVerify.verifyUniformSlabZkBytes` (and `verifyUniformSlabZkWith`)
 compiled via `lake exe dsig-kats` on real hiding `ZKU1` `SlabCircuitProof` wire bytes produced by
 Rust `dsig-slab` (`crates/dsig-slab/tests/uniform_zk_byte_verify_kat.rs`) for the Lean-authored
-32-row `SLBC` v2 circuit `kat32Circuit` (`bv = 18` `Classical128` and `bv = 19` `Qrom128`):
+32-row `SLBC` v2 circuit `kat32Circuit` (`Everyday80` at its own hiding rows of
+`hidingDestination`, 32-byte digests; `Standard128` at `Qrom128`, 48-byte digests):
 
 * `encodeSlabCircuitSlbc kat32Circuit` matches Rust's `kat32SlbcHex` byte-for-byte;
 * `verifyUniformSlabZkBytes` returns **`true`** on both honest Rust hiding `ZKU1` proof byte vectors;
@@ -29,6 +30,7 @@ set_option autoImplicit false
 
 open Dsig.Compiler.SlabCircuit Dsig.Spine.BinPcsVerify Dsig.Spine.UniformZkByteCodec
 open Dsig.Spine.UniformZkByteVerify
+open Dsig.ConcreteSecurity.BinPcsPlan (hidingDestination)
 
 def hexVal (c : Char) : Nat :=
   if c.isDigit then c.toNat - '0'.toNat else c.toNat - 'a'.toNat + 10
@@ -72,31 +74,31 @@ def flipPubIo0 (pubIo : Array UInt64) : Array UInt64 :=
 
 def checkCase (kc : Zku1KatCase) : Bool :=
   let proof := unhexByteArray kc.proofHex
-  let honestOk := verifyUniformSlabZkBytes kat32Circuit kat32PubIoWords proof
-  let badPub := !verifyUniformSlabZkBytes kat32Circuit (flipPubIo0 kat32PubIoWords) proof
-  let badMagic := !verifyUniformSlabZkBytes kat32Circuit kat32PubIoWords (flipBitAt proof kc.offZku1Magic)
-  let badOuter := !verifyUniformSlabZkBytes kat32Circuit kat32PubIoWords (flipBitAt proof kc.offOuterSc)
-  let badInner := !verifyUniformSlabZkBytes kat32Circuit kat32PubIoWords (flipBitAt proof kc.offInnerSc)
-  let badWiring := !verifyUniformSlabZkBytes kat32Circuit kat32PubIoWords (flipBitAt proof kc.offWiringSc)
-  let badBatch := !verifyUniformSlabZkBytes kat32Circuit kat32PubIoWords (flipBitAt proof kc.offBatchSc)
-  let badFiber := !verifyUniformSlabZkBytes kat32Circuit kat32PubIoWords (flipBitAt proof kc.offPcsFiber)
+  let honestOk := verifyUniformSlabZkBytes kat32Circuit kat32PubIoWords hidingDestination proof
+  let badPub := !verifyUniformSlabZkBytes kat32Circuit (flipPubIo0 kat32PubIoWords) hidingDestination proof
+  let badMagic := !verifyUniformSlabZkBytes kat32Circuit kat32PubIoWords hidingDestination (flipBitAt proof kc.offZku1Magic)
+  let badOuter := !verifyUniformSlabZkBytes kat32Circuit kat32PubIoWords hidingDestination (flipBitAt proof kc.offOuterSc)
+  let badInner := !verifyUniformSlabZkBytes kat32Circuit kat32PubIoWords hidingDestination (flipBitAt proof kc.offInnerSc)
+  let badWiring := !verifyUniformSlabZkBytes kat32Circuit kat32PubIoWords hidingDestination (flipBitAt proof kc.offWiringSc)
+  let badBatch := !verifyUniformSlabZkBytes kat32Circuit kat32PubIoWords hidingDestination (flipBitAt proof kc.offBatchSc)
+  let badFiber := !verifyUniformSlabZkBytes kat32Circuit kat32PubIoWords hidingDestination (flipBitAt proof kc.offPcsFiber)
   let otherProf := if kc.profileId == 0 then BinZkProfile.standard128 else BinZkProfile.everyday80
-  let badProf := !(verifyUniformSlabZkWith kat32Circuit kat32PubIoWords ByteArray.empty (some otherProf) proof).isOk
+  let badProf := !(verifyUniformSlabZkWith kat32Circuit kat32PubIoWords ByteArray.empty (some otherProf) hidingDestination proof).isOk
   honestOk && badPub && badMagic && badOuter && badInner && badWiring && badBatch && badFiber && badProf
 
 def kat_UniformZkByteVerifyKat_slbc_match : Unit → Bool := fun _ =>
   encodeSlabCircuitSlbc kat32Circuit == unhexByteArray kat32SlbcHex
 
-def kat_UniformZkByteVerifyKat_bv18_c128 : Unit → Bool := fun _ =>
-  checkCase katCase_bv18_c128
+def kat_UniformZkByteVerifyKat_e80 : Unit → Bool := fun _ =>
+  checkCase katCase_e80
 
-def kat_UniformZkByteVerifyKat_bv19_q128 : Unit → Bool := fun _ =>
-  checkCase katCase_bv19_q128
+def kat_UniformZkByteVerifyKat_s128 : Unit → Bool := fun _ =>
+  checkCase katCase_s128
 
 def kats_UniformZkByteVerifyKat : List (String × (Unit → Bool)) := [
   ("kat_UniformZkByteVerifyKat_slbc_match", kat_UniformZkByteVerifyKat_slbc_match),
-  ("kat_UniformZkByteVerifyKat_bv18_c128", kat_UniformZkByteVerifyKat_bv18_c128),
-  ("kat_UniformZkByteVerifyKat_bv19_q128", kat_UniformZkByteVerifyKat_bv19_q128)
+  ("kat_UniformZkByteVerifyKat_e80", kat_UniformZkByteVerifyKat_e80),
+  ("kat_UniformZkByteVerifyKat_s128", kat_UniformZkByteVerifyKat_s128)
 ]
 
 end Dsig.Spine.UniformZkByteVerifyKat

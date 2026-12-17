@@ -5540,13 +5540,13 @@ impl SemVmProgram {
         const MAX_GP_RETRIES: usize = 16;
         for _ in 0..MAX_GP_RETRIES {
             let mut t = BinTranscript::new(schedule.protocol);
-            let mut sp = ZkSlabProver::commit_uniform_with_params(
+            let mut sp = ZkSlabProver::commit_uniform_with_plan(
                 layout.clone(),
                 &data_words,
                 &shapes,
                 &stmt_bytes,
                 schedule.profile,
-                opening_plan.pinned.clone(),
+                &dsig_slab::zk::PlanChoice::pinned_or_default(opening_plan.pinned.clone()),
                 &mut rng,
                 &mut t,
             )
@@ -5729,13 +5729,13 @@ impl SemVmProgram {
         let cop_slots: usize = shapes.iter().flatten().flatten().map(|d| d + 1).sum();
         let opening_plan = verify_traced("opening plan", || schedule.opening_plan(layout, cop_slots))?;
         let mut sv = verify_traced("bind", || {
-            ZkSlabVerifier::new_uniform_with_params(
+            ZkSlabVerifier::new_uniform_with_plan(
                 layout.clone(),
                 &shapes,
                 opening,
                 &stmt_bytes,
                 schedule.profile,
-                opening_plan.pinned,
+                &dsig_slab::zk::PlanChoice::pinned_or_default(opening_plan.pinned),
                 &mut t,
             )
         })

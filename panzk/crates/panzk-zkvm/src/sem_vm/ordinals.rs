@@ -305,13 +305,13 @@ mod tests {
         let cop_slots: usize = shapes.iter().flatten().flatten().map(|d| d + 1).sum();
         let pinned = schedule.opening_plan(layout, cop_slots).unwrap().pinned;
         let mut t = BinTranscript::new(PROTOCOL_ZK);
-        let _verifier = ZkSlabVerifier::new_uniform_with_params(
+        let _verifier = ZkSlabVerifier::new_uniform_with_plan(
             layout.clone(),
             &shapes,
             opening,
             &prog.statement_bytes(stmt, shape),
             opening.profile,
-            pinned,
+            &dsig_slab::zk::PlanChoice::pinned_or_default(pinned),
             &mut t,
         )
         .unwrap();

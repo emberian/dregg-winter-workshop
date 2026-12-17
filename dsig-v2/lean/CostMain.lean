@@ -314,9 +314,9 @@ by the kernel, lines pinned) and a Rust table. -/
 def destinationRowsWrite (t : Target) (cmd moduleName rustFile lean rust doc rustHeader : String)
     (lo hi : Nat) : IO UInt32 := do
   let sizes := (List.range (hi + 1 - lo)).map (lo + ·)
-  let transparent := fun (d : Dsig.Cost.Profile.Destination) =>
+  let transparent := fun (d : Destination) =>
     sizes.filterMap fun n => (Dsig.Cost.Profile.bestFor d n t).map (·.1)
-  let hidingOf := fun (d : Dsig.Cost.Profile.Destination) =>
+  let hidingOf := fun (d : Destination) =>
     let cs := (List.range (hi + 2 - lo)).map fun i => Dsig.Cost.Profile.hidingFor d (lo + i) t
     (List.range (hi + 1 - lo)).flatMap fun i =>
       (hidingRowsFrom (cs.getD i []) (cs.getD (i + 1) [])).map (·.plan.opening.row)
@@ -437,7 +437,6 @@ def levelsCmd (lo hi : Nat) : IO UInt32 := do
       out.flush
   return 0
 
-open Dsig.Cost.Profile (Destination) in
 def levelsBestCmd (lo hi : Nat) : IO UInt32 := do
   let out ← IO.getStdout
   IO.println s!"dest\tscore_k\t{LevelRates.header}"
