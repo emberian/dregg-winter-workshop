@@ -1111,6 +1111,35 @@ def lowerTmpl (t : Sym.Tree) (nHand : Option Nat) (brk : Bool) : TStat :=
       if brk then breakdown P (2 * t'.allWrites.length) nHand else {}⟩
   | none => {}
 
+/-- The first branch along a tree's spine: its condition's shape and which side is `invalid`. -/
+def firstBranch : Sym.Tree → String
+  | .charge _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .guard _ _ k | .eff _ _ _ k
+  | .extcopy _ _ _ k | .call _ _ _ _ _ _ k => firstBranch k
+  | .branch c nz z =>
+    let cond := match c with
+      | .op2 .lt (.rdsize _) (.lit _) => "RETURNDATACOPY bounds"
+      | .lit _ => "a literal" | .obs _ => "an entry or observed word" | .op2 o _ _ => s!"{repr o}"
+      | .op1 o _ => s!"{repr o}" | _ => "another expression"
+    let side := match nz, z with | .invalid, _ => ", nonzero side invalid" | _, .invalid => ", zero side invalid" | _, _ => ""
+    s!"branch on {cond}{side}"
+  | _ => "none"
+
+/-- The leaf at the end of a branch-free tree's spine. -/
+def leafKind : Sym.Tree → String
+  | .charge _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .guard _ _ k | .eff _ _ _ k
+  | .extcopy _ _ _ k | .call _ _ _ _ _ _ k => leafKind k
+  | .ret .. => "ret" | .revert .. => "revert" | .stop => "stop" | .selfdestruct .. => "selfdestruct"
+  | .invalid => "invalid" | .branch .. => "branch"
+
+/-- Why a template tree has no key (`segPlan`'s `planTree` fails: no walk without directions, or
+no ending), or `none`. -/
+def noPathWhy (t : Sym.Tree) : Option String :=
+  match t.walk [] with
+  | none => some s!"no walk: {firstBranch t}"
+  | some (_, t') => match t'.ends with
+    | none => some s!"no ending: {leafKind t'}"
+    | some _ => none
+
 /-- A segment template: its tree and the number of stack words it hands out at its cut (`none`
 where it ends the frame), or why the block has none. -/
 inductive Tmpl where
@@ -1159,6 +1188,12 @@ structure LiftBook where
   table : Nat := 0
   /-- Linked member pairs (producing (code, start), consuming (code, start)) of every execution. -/
   pairs : Std.HashSet (UInt64 × UInt64) := {}
+  /-- Templates with no key (`noPathWhy`), and the covered executions of each reason. -/
+  noPath : Std.HashMap UInt64 String := {}
+  noPathLanes : Std.HashMap String Nat := {}
+  /-- Covered executions whose template has no word (nothing to check), by block length, last
+  instruction and stack depth change. -/
+  emptyLanes : Std.HashMap String Nat := {}
 deriving Inhabited
 
 /-- Lift and lower every executed basic block of a frame; `segs` are the frame's rule-A segment
@@ -1199,6 +1234,7 @@ def liftFrame (feats : List Sym.Feature) (tables : Std.HashMap Nat Sym.Code) (lb
         | .tree key t nHand =>
           if !lb.tmpls.contains key then
             lb := { lb with tmpls := lb.tmpls.insert key (lowerTmpl t nHand true), fcTmpl := lb.fcTmpl.add fc }
+            if let some why := noPathWhy t then lb := { lb with noPath := lb.noPath.insert key why }
           lb := { lb with lifted := lb.lifted.insert k (some key) }
           pure (some key)
         | .stop why =>
@@ -1212,6 +1248,14 @@ def liftFrame (feats : List Sym.Feature) (tables : Std.HashMap Nat Sym.Code) (lb
                       use := lb.use.insert key { n := u.n + 1, linked := u.linked + (if e.links > 0 then 1 else 0),
                                                  ports := u.ports + e.inPorts },
                       table := lb.table + e.rdWords + e.wrWords }
+      if let some why := lb.noPath[key]? then
+        lb := { lb with noPathLanes := lb.noPathLanes.insert why (lb.noPathLanes.getD why 0 + 1) }
+      if ((lb.tmpls[key]?).map (·.words)).getD 1 == 0 then
+        let last := match opAt (j - 1) with
+          | some (.jump .jump) => "JUMP" | some (.jump .jumpi) => "JUMPI" | some (.jump .jumpdest) => "JUMPDEST"
+          | some (.halt _) => "a halt" | _ => "another instruction"
+        let why := s!"{n} instructions, the last {last}, stack {d} -> {((runs[j]?).map (·.state.machine.stack.length)).getD 0}"
+        lb := { lb with emptyLanes := lb.emptyLanes.insert why (lb.emptyLanes.getD why 0 + 1) }
     i := j
     x := x + 1
   return (lb, tables)
@@ -1318,6 +1362,12 @@ def runLift (contracts : System.FilePath) (dirs : List String) : IO UInt32 := do
     flatBatch lb prev lb.pairs.size
     IO.println "stops before the cut (instruction: reason | lifts of (code, start, msize, depth)):"
     for (k, v) in (lb.stops.toArray.qsort fun a b => a.2 > b.2).extract 0 12 do
+      IO.println s!"   {k}\t{fmt v}"
+    IO.println s!"templates with no key (segPlan has no walk or no ending; noKey): {fmt lb.noPath.size} templates; covered executions by reason:"
+    for (k, v) in (lb.noPathLanes.toArray.qsort fun a b => a.2 > b.2).extract 0 12 do
+      IO.println s!"   {k}\t{fmt v}"
+    IO.println s!"covered executions whose template has no word: {fmt (lb.emptyLanes.fold (fun a _ v => a + v) 0)}; by block:"
+    for (k, v) in (lb.emptyLanes.toArray.qsort fun a b => a.2 > b.2).extract 0 12 do
       IO.println s!"   {k}\t{fmt v}"
     (← IO.getStdout).flush
     prev := prev.push lb.tmpls
