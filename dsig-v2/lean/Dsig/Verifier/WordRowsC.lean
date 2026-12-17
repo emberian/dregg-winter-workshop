@@ -459,6 +459,36 @@ decreasing_by exact sub_succ_lt h
     let hi : H := Ops.eq v (rv - v) (base >>> v) ⊠ Ops.eq (rv + v) (rv - v) (base >>> v)
     mulz hi (innerPrefix 0 rv tv n ⊠ innerPrefix tv (rv + tv) iv count)
 
+/-! ## What the receiver checks of the words -/
+
+/-- `2 ^ 40`, the bound `WordRowsCWords.WordsOk` puts on every count and offset. -/
+@[inline] def big : UInt64 := (1 : UInt64) <<< 40
+
+/-- `p i` for every `i < n`. -/
+@[inline] def allBelow (n : UInt64) (p : UInt64 → Bool) : Bool := loop n (fun acc i => acc && p i) 0 true
+
+/-- Side `s` of row `i` of the table at `a`: its term range ordered and below `2 ^ 40`, each term's
+shift index below `nOps`. -/
+@[inline] def sideOk (H : Type) {T : Type} [Ops H T] (nOps a i s : UInt64) : Bool :=
+  let oO := rd H (a + 2)
+  let lo := rd H (oO + 3 * i + s)
+  let hi := rd H (oO + 3 * i + s + 1)
+  lo ≤ hi && hi < big && allBelow (hi - lo) fun k => rd H (rd H (a + 3) + 2 * (lo + k) + 1) < nOps
+
+/-- The first `n` rows of the table at `a` (`WordRowsCWords.TableOk`). -/
+@[inline] def tableOk (H : Type) {T : Type} [Ops H T] (nOps a n : UInt64) : Bool :=
+  a < big && n < big && rd H (a + 1) < big && rd H (a + 2) < big && rd H (a + 3) < big &&
+    allBelow n fun i => allBelow 3 fun s => sideOk H nOps a i s
+
+/-- `WordRowsCWords.WordsOk`: what makes the index arithmetic over the words exact. -/
+def wordsOk (H : Type) {T : Type} [Ops H T] : Bool :=
+  rd H 1 < big && rd H 3 < big && rd H 4 < big && rd H 6 < big && tableOk H (rd H 1) (rd H 5) (rd H 2) &&
+    allBelow (rd H 3) fun b =>
+      rd H (rd H 6 + 5 * b) < big && rd H (rd H 6 + 5 * b + 2) < big && rd H (rd H 6 + 5 * b + 3) < big &&
+        rd H (rd H 6 + 5 * b + 4) < big &&
+        tableOk H (rd H 1) (rd H (rd H 6 + 5 * b + 4)) (rd H (rd H (rd H 6 + 5 * b + 4))) &&
+        allBelow (rd H (rd H 6 + 5 * b + 2)) fun c => rd H (rd H (rd H 6 + 5 * b + 3) + 3 * c) ≤ 1
+
 /-! ## The walk -/
 
 /-- Walk the items in placement order (variables descending, items in order within a level, as
@@ -511,6 +541,9 @@ weights. -/
 end ops
 
 /-! ## Exports -/
+
+/-- Whether the statement's words pass `wordsOk`: `1` when they do. -/
+@[export wr_words_ok] def wordsOkC (cx : UInt64) : UInt8 := if wordsOk (Hd cx) then 1 else 0
 
 /-- The row variables of the statement (`rowVarsOf`); 255 when it cannot be placed. -/
 @[export wr_row_vars] def rowVarsC (cx : UInt64) : UInt64 := rowVarsOf (Hd cx)

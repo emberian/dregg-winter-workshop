@@ -21,6 +21,7 @@ unsafe extern "C" {
 }
 
 unsafe extern "C" {
+    fn wr_words_ok(cx: u64) -> u8;
     fn wr_row_vars(cx: u64) -> u64;
     fn wr_weight(cx: u64, t: u64, rv: u64, wv: u64) -> u64;
     fn wr_const(cx: u64, t: u64, rv: u64) -> u64;
@@ -100,13 +101,20 @@ pub(crate) struct WordRowsEval {
 }
 
 impl WordRowsEval {
-    /// The evaluator of `sys`; `None` when its rows cannot be placed.
+    /// The evaluator of `sys`; `None` when its words fail the compiled `wordsOk`
+    /// (`WordRowsCWords.WordsOk`: every count and offset below `2^40`) or its rows cannot be
+    /// placed (`rowVarsOf` = 255). These are the hypotheses of `WordRowsCEval`'s theorems that
+    /// concern the words.
     pub(crate) fn new(sys: &WordSystem) -> Option<Self> {
         let mut arena = Arena::for_statement(words(sys));
         arena.reset([]);
         let cx = arena.cx();
         // SAFETY: the compiled code reaches the arena only through the operations above, each
-        // given `cx`; `arena` is not otherwise used until the call returns.
+        // given `cx`; `arena` is not otherwise used until the calls return.
+        if unsafe { wr_words_ok(cx) } != 1 {
+            return None;
+        }
+        // SAFETY: as above.
         let rv = unsafe { wr_row_vars(cx) };
         (rv < 64).then_some(Self { arena, rv: rv as usize, wv: sys.transparent_word_vars() })
     }
