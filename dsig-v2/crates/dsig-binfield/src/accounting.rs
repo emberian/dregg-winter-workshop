@@ -773,13 +773,15 @@ pub const STANDARD128: HidingTarget = HidingTarget { qrom_bits: 128, log_qrom_qu
 /// `DagPcd` causal cones), 220 classical bits, 384-bit digests, 20 grinding bits.
 pub const QROM148: HidingTarget = HidingTarget { qrom_bits: 148, log_qrom_queries: 64, classical_bits: 220, digest_bits: 384, pow_bits: 20 };
 
-/// Security profile selector for hiding binary-slab proofs: maps to [`crate::pcs::BinTarget::Classical128`]
-/// (`Everyday80`), [`crate::pcs::BinTarget::Qrom128`] (`Standard128`), or
+/// Security profile selector for hiding binary-slab proofs: maps to [`crate::pcs::BinTarget::Everyday80`]
+/// (`Everyday80`: its own rows at [`crate::pcs_plan::HIDING_DESTINATION`], 32-byte digests),
+/// [`crate::pcs::BinTarget::Qrom128`] (`Standard128`), or
 /// [`crate::pcs::BinTarget::Qrom148`] (`Qrom148`, `+20`-bit recursive causal-cone headroom) under
 /// uniform coset `BinPcs`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BinZkProfile {
-    /// Everyday classical-128 security target (`BinTarget::Classical128` under uniform coset `BinPcs`).
+    /// The default tier: `2^-80` against `2^40` quantum queries and `2^-104` against `2^64`
+    /// classical ones (`BinTarget::Everyday80` under uniform coset `BinPcs`, 32-byte digests).
     #[default]
     Everyday80,
     /// Full post-quantum QROM-128 security target (`BinTarget::Qrom128` under uniform coset `BinPcs`).
