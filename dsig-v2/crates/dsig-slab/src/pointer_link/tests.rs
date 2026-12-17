@@ -852,7 +852,7 @@ mod lane_passes {
 /// one view.
 mod hiding {
     use super::*;
-    use crate::hidden::harness::{self, Cheat};
+    use crate::hidden::harness::{self, Variant};
     use dsig_binfield::BIN_EXT_BYTES;
 
     fn sent_in_order(proof: &PointerLinkProof) -> Vec<BinExt> {
@@ -900,11 +900,11 @@ mod hiding {
         let f = fixture(2);
         let b = fixture(92);
         let co = f.co.experimental_shared_batches();
-        let proof = harness::run(&f.layout, &f.words, &co, Cheat::default()).unwrap();
+        let proof = harness::run(&f.layout, &f.words, &co, Variant::default()).unwrap();
         assert_eq!(sent_for(&proof.inner, true).len(), co.hidden_shape(&f.layout).sends);
         harness::one_view_two_witnesses(&f.layout, &co, &f.words, &b.words, &|p| sent_for(p, true));
-        let err = harness::run_tampered(
-            &f.layout, &f.words, &co, Cheat::default(),
+        let err = harness::run_changed(
+            &f.layout, &f.words, &co, Variant::default(),
             &|p| p.inner.hosts[0].host_batch.rounds[0][0] ^= BinExt::ONE,
         ).unwrap_err();
         assert!(err.starts_with("finish: "), "{err}");
@@ -921,7 +921,7 @@ mod hiding {
                 ("records", &r.layout, &r.words, &r.co),
                 ("parts", &p.layout, &p.words, &p.co),
             ] {
-                let proof = harness::run(layout, words, co, Cheat::default())
+                let proof = harness::run(layout, words, co, Variant::default())
                     .unwrap_or_else(|e| panic!("{name}: {e}"));
                 let shape = co.hidden_shape(layout);
                 assert_eq!(proof.added_bytes(), 3 * BIN_EXT_BYTES * shape.products, "{name}");
@@ -939,7 +939,7 @@ mod hiding {
         let f = fixture(2);
         let mut wrong_val = f.words.clone();
         wrong_val[host_word(&f, 0, 0, f.co.hosts[0].ports[0].val_words[0])] ^= 1 << 37;
-        harness::refusals(&f.layout, &wrong_val, &f.co, 0);
+        harness::false_table_outcomes(&f.layout, &wrong_val, &f.co, 0);
 
         // 2. Weight-3 low chunk passing the lookup identity -> check 4 (`RowFinal` of host 0:
         //    check 0 IndexFinal, 1 target batch, 2-3 shares, 4 host 0 RowFinal).
@@ -981,12 +981,12 @@ mod hiding {
         for c in cells {
             w3[arena + c] = val;
         }
-        harness::refusals(&f6.layout, &w3, &f6.co, 4);
+        harness::false_table_outcomes(&f6.layout, &w3, &f6.co, 4);
 
         // 3. A row of no port carrying a pointer -> check 4 (`RowFinal` of host 0).
         let mut extra_ptr = f.words.clone();
         extra_ptr[ptr_word(&f, 0, 2, 3)] = PointerLinkCo::encode_pointer(f.co.widths(), 7);
-        harness::refusals(&f.layout, &extra_ptr, &f.co, 4);
+        harness::false_table_outcomes(&f.layout, &extra_ptr, &f.co, 4);
 
         // 4. Tampered hiding proofs refused on both openings.
         let tampers: [(&str, &dyn Fn(&mut crate::hidden::HiddenProof<PointerLinkProof>)); 6] = [
@@ -1002,7 +1002,7 @@ mod hiding {
         ];
         {
             for (what, tamper) in tampers {
-                let err = harness::run_tampered(&f.layout, &f.words, &f.co, Cheat::default(), tamper).unwrap_err();
+                let err = harness::run_changed(&f.layout, &f.words, &f.co, Variant::default(), tamper).unwrap_err();
                 assert!(err.starts_with("finish: "), "{what}: {err}");
             }
         }

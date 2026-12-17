@@ -2683,7 +2683,7 @@ mod compact_wiring_tests {
         sv.finish(&open, &mut tv).unwrap();
 
         // Hiding mode roundtrip via `Wiring` + `run_hidden` + `ZKU1`.
-        harness::run(&layout, &words, &w, harness::Cheat::default()).unwrap();
+        harness::run(&layout, &words, &w, harness::Variant::default()).unwrap();
 
         // Every single descriptor kind catches a 1-bit tamper in both `holds` and hiding mode.
         for (idx, &bit_pos) in tamper_bits.iter().enumerate() {
@@ -2692,7 +2692,7 @@ mod compact_wiring_tests {
             set_bit(&mut bad, bit_pos, flipped);
             assert!(!w.holds(&Bits { layout: &layout, words: &bad }), "tamper {idx} undetected by holds()");
             assert!(
-                harness::run(&layout, &bad, &w, harness::Cheat::default()).is_err(),
+                harness::run(&layout, &bad, &w, harness::Variant::default()).is_err(),
                 "tamper {idx} undetected by hiding Wiring"
             );
         }
@@ -2904,11 +2904,11 @@ mod block_wiring_tests {
         wb[b] = wb[a];
         wb[a + 2] ^= 0xFFFF_0000_FFFF_0000;
 
-        harness::run(&layout, &wa, &w, harness::Cheat::default()).unwrap();
+        harness::run(&layout, &wa, &w, harness::Variant::default()).unwrap();
         // Check 0 is the block-sum total check (`sum_B s_B == target`), which fails when a copy constraint is violated.
         let mut bad = wa.clone();
         bad[b] ^= 1;
-        harness::refusals(&layout, &bad, &w, 0);
+        harness::false_table_outcomes(&layout, &bad, &w, 0);
         // Two distinct witnesses under one view (shifted pads).
         harness::one_view_two_witnesses(&layout, &w, &wa, &wb, &|p| {
             p.parts

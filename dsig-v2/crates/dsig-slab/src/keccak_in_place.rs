@@ -1001,7 +1001,7 @@ mod tests {
 
     #[test]
     fn keccak_in_place_hiding_mode_accepts_simulates_and_refuses_lie() {
-        use crate::hidden::harness::{Cheat, false_checks_are_refused, one_view_two_witnesses, run as run_hid, run_tampered};
+        use crate::hidden::harness::{Variant, false_table_rejected, one_view_two_witnesses, run as run_hid, run_changed};
 
         let (layout, wa, co) = setup(|_, _| {});
         let (_, wb, _) = setup(|w, l| {
@@ -1011,7 +1011,7 @@ mod tests {
             keccak_p(&mut s, 12);
             w[start + 32..start + 57].copy_from_slice(&s);
         });
-        run_hid(&layout, &wa, &co, Cheat::default()).unwrap();
+        run_hid(&layout, &wa, &co, Variant::default()).unwrap();
         one_view_two_witnesses(&layout, &co, &wa, &wb, &|pf| {
             let mut out = Vec::new();
             out.extend_from_slice(pf.gkr.top());
@@ -1036,10 +1036,10 @@ mod tests {
         });
 
         let (_, forged, _) = setup(|w, l| w[l.word_range(SegId(1)).start + 3 * 128 + 96 + 7] ^= 1 << 40);
-        assert_eq!(run_hid(&layout, &forged, &co, Cheat::default()).unwrap_err(), "prove: Masks");
-        false_checks_are_refused(&layout, &forged, &co).unwrap();
+        assert_eq!(run_hid(&layout, &forged, &co, Variant::default()).unwrap_err(), "prove: Masks");
+        false_table_rejected(&layout, &forged, &co).unwrap();
         assert!(
-            run_tampered(&layout, &wa, &co, Cheat::default(), &|pf| {
+            run_changed(&layout, &wa, &co, Variant::default(), &|pf| {
                 pf.tamper_for_test(|inner, _, _, _| inner.vals[0][0] ^= BinExt::ONE);
             })
             .is_err()
@@ -1075,7 +1075,7 @@ mod tests {
 
     #[test]
     fn shared_gather_uses_one_batch_and_binds_both_halves() {
-        use crate::hidden::harness::{Cheat, false_checks_are_refused, run as run_hid, run_tampered};
+        use crate::hidden::harness::{Variant, false_table_rejected, run as run_hid, run_changed};
 
         let (layout, words, host) = mixed_host();
         let normal = KeccakInPlaceCo::checkpointed(&layout, vec![host.clone()]).unwrap();
@@ -1095,11 +1095,11 @@ mod tests {
         let multi = KeccakInPlaceCo::checkpointed(&Layout::new(&[("mixed", 15)]).unwrap(), vec![lanes]).unwrap();
         assert_eq!(multi.with_shared_gather(), Err(KeccakInPlaceError::Segment));
 
-        let proof = run_hid(&layout, &words, &co, Cheat::default()).unwrap();
+        let proof = run_hid(&layout, &words, &co, Variant::default()).unwrap();
         assert!(proof.inner().vals.is_empty());
         assert_eq!(proof.inner().batches.len(), 1);
         assert_eq!(KeccakInPlaceProof::from_bytes(&proof.inner().to_bytes()).as_ref(), Some(proof.inner()));
-        assert!(run_tampered(&layout, &words, &co, Cheat::default(), &|pf| {
+        assert!(run_changed(&layout, &words, &co, Variant::default(), &|pf| {
             pf.tamper_for_test(|inner, _, _, _| inner.batches[0].value ^= BinExt::ONE);
         }).is_err());
         let mut forged = words.clone();
@@ -1107,16 +1107,16 @@ mod tests {
         let mut a: State = forged[25..50].try_into().unwrap();
         keccak_p(&mut a, 12);
         forged[50..75].copy_from_slice(&a);
-        assert_eq!(run_hid(&layout, &forged, &co, Cheat::default()).unwrap_err(), "prove: Masks");
-        false_checks_are_refused(&layout, &forged, &co).unwrap();
+        assert_eq!(run_hid(&layout, &forged, &co, Variant::default()).unwrap_err(), "prove: Masks");
+        false_table_rejected(&layout, &forged, &co).unwrap();
         let mut changed = words.clone();
         changed[75] ^= 1;
-        assert_eq!(run_hid(&layout, &changed, &co, Cheat::default()).unwrap_err(), "prove: Masks");
+        assert_eq!(run_hid(&layout, &changed, &co, Variant::default()).unwrap_err(), "prove: Masks");
     }
 
     #[test]
     fn compact_checkpointed_has_one_hidden_gather_and_its_own_wire_tag() {
-        use crate::hidden::harness::{Cheat, run as run_hid};
+        use crate::hidden::harness::{Variant, run as run_hid};
 
         // The d16 workload has 42 full permutations and six 12-round ones.
         // Reuse the fixture's words to exercise all 64 padded instance slots.
@@ -1135,16 +1135,16 @@ mod tests {
         assert!(regular.verify(&layout, &pf, &mut transcript()).is_err());
         let (other, _) = regular.prove(&table, &mut XofRng::from_seed([6; 32]), &mut transcript()).unwrap();
         assert!(co.verify(&layout, &other, &mut transcript()).is_err());
-        let proof = run_hid(&layout, &words, &co, Cheat::default()).unwrap();
+        let proof = run_hid(&layout, &words, &co, Variant::default()).unwrap();
         assert_eq!(proof.inner().gkr.element_count(), 626);
         assert_eq!(KeccakInPlaceProof::from_bytes(&proof.inner().to_bytes()).as_ref(), Some(proof.inner()));
         words[75] ^= 1;
-        assert_eq!(run_hid(&layout, &words, &co, Cheat::default()).unwrap_err(), "prove: Masks");
+        assert_eq!(run_hid(&layout, &words, &co, Variant::default()).unwrap_err(), "prove: Masks");
     }
 
     #[test]
     fn quarter_binds_eight_boundaries_on_a_tiled_host() {
-        use crate::hidden::harness::{Cheat, false_checks_are_refused, run as run_hid};
+        use crate::hidden::harness::{Variant, false_table_rejected, run as run_hid};
         use crate::layout::Axis;
 
         let layout = Layout::tiled(&[("mixed", &[Axis::zero(13, 6176)])]).unwrap();
@@ -1180,7 +1180,7 @@ mod tests {
         let co = KeccakInPlaceCo::quarter(&layout, vec![host.clone()]).unwrap();
         assert_eq!(co.hidden_shape(&layout), HiddenShape { sends: 342 + 39, products: 6 });
         assert_eq!(co.hidden_shape(&layout).slots(), 399);
-        let proof = run_hid(&layout, &words, &co, Cheat::default()).unwrap();
+        let proof = run_hid(&layout, &words, &co, Variant::default()).unwrap();
         assert_eq!(proof.inner().gkr.element_count(), 342);
         assert_eq!(proof.inner().gkr.boundary_count(), 8);
         assert!(proof.inner().vals.is_empty());
@@ -1209,8 +1209,8 @@ mod tests {
                 index += 25;
                 forged[index..index + 25].copy_from_slice(&state);
             }
-            assert_eq!(run_hid(&layout, &forged, &co, Cheat::default()).unwrap_err(), "prove: Masks");
-            false_checks_are_refused(&layout, &forged, &co).unwrap();
+            assert_eq!(run_hid(&layout, &forged, &co, Variant::default()).unwrap_err(), "prove: Masks");
+            false_table_rejected(&layout, &forged, &co).unwrap();
         }
         host.ports[0].checkpoints.pop();
         assert_eq!(KeccakInPlaceCo::quarter(&layout, vec![host]), Err(KeccakInPlaceError::Segment));
@@ -1218,7 +1218,7 @@ mod tests {
 
     #[test]
     fn checkpointed_shares_midpoints_and_pads_only_unused_halves() {
-        use crate::hidden::harness::{Cheat, false_checks_are_refused, run as run_hid, run_tampered};
+        use crate::hidden::harness::{Variant, false_table_rejected, run as run_hid, run_changed};
 
         let (layout, words, mut host) = mixed_host();
         let co = KeccakInPlaceCo::checkpointed(&layout, vec![host.clone()]).unwrap();
@@ -1234,7 +1234,7 @@ mod tests {
         other.ports[0].midpoint.as_mut().unwrap().swap(0, 1);
         let changed = KeccakInPlaceCo::checkpointed(&layout, vec![other]).unwrap();
         assert!(changed.verify(&layout, &plain, &mut transcript()).is_err());
-        let proof = run_hid(&layout, &words, &co, Cheat::default()).unwrap();
+        let proof = run_hid(&layout, &words, &co, Variant::default()).unwrap();
         assert_eq!(proof.inner().vals.len(), 4);
         assert_eq!(proof.inner().batches.len(), 4);
         assert_eq!(KeccakInPlaceProof::from_bytes(&proof.inner().to_bytes()).as_ref(), Some(proof.inner()));
@@ -1246,14 +1246,14 @@ mod tests {
         let mut a: State = forged[25..50].try_into().unwrap();
         keccak_p(&mut a, 12);
         forged[50..75].copy_from_slice(&a);
-        assert_eq!(run_hid(&layout, &forged, &co, Cheat::default()).unwrap_err(), "prove: Masks");
-        false_checks_are_refused(&layout, &forged, &co).unwrap();
+        assert_eq!(run_hid(&layout, &forged, &co, Variant::default()).unwrap_err(), "prove: Masks");
+        false_table_rejected(&layout, &forged, &co).unwrap();
 
         // TurboSHAKE must read its own input, not the low zero pad.
         let mut changed = words.clone();
         changed[75] ^= 1;
-        assert_eq!(run_hid(&layout, &changed, &co, Cheat::default()).unwrap_err(), "prove: Masks");
-        assert!(run_tampered(&layout, &words, &co, Cheat::default(), &|pf| {
+        assert_eq!(run_hid(&layout, &changed, &co, Variant::default()).unwrap_err(), "prove: Masks");
+        assert!(run_changed(&layout, &words, &co, Variant::default(), &|pf| {
             pf.tamper_for_test(|inner, _, _, _| inner.vals[2].clear());
         }).is_err());
 

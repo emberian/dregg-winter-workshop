@@ -1844,11 +1844,11 @@ mod tests {
 
     #[test]
     fn rows_run_hiding_with_refusals_and_tampering() {
-        use crate::hidden::harness::{self, Cheat};
+        use crate::hidden::harness::{self, Variant};
 
         for (shape, rows) in [(MulShape::WORD, 3), (POLY1305_ROW, 2)] {
             let (layout, co, words) = instance(shape, rows, 0x63);
-            let proof = harness::run(&layout, &words, &co, Cheat::default()).unwrap_or_else(|e| panic!("{shape:?}: {e}"));
+            let proof = harness::run(&layout, &words, &co, Variant::default()).unwrap_or_else(|e| panic!("{shape:?}: {e}"));
             let hs = co.hidden_shape(&layout);
             assert_eq!(proof.inner().padded_fields(), Some(hs.sends));
             assert_eq!(proof.products().len(), hs.products);
@@ -1865,7 +1865,7 @@ mod tests {
                 ("opened product", &|p| p.tamper_for_test(|_, _, _, o| o[0] ^= BinExt::ONE)),
             ];
             for (name, f) in tampers {
-                let err = harness::run_tampered(&layout, &words, &co, Cheat::default(), f).unwrap_err();
+                let err = harness::run_changed(&layout, &words, &co, Variant::default(), f).unwrap_err();
                 assert!(err.starts_with("finish: "), "{shape:?} {name}: {err}");
             }
 
@@ -1874,7 +1874,7 @@ mod tests {
             let mut bad = words.clone();
             let c_word = layout.word_range(co.seg).start + shape.a_words() + shape.b_words();
             bad[c_word] ^= 1 << 7;
-            harness::refusals(&layout, &bad, &co, shape.kb() + 1 + shape.ka());
+            harness::false_table_outcomes(&layout, &bad, &co, shape.kb() + 1 + shape.ka());
         }
     }
 }

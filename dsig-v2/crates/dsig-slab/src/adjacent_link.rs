@@ -1542,7 +1542,7 @@ mod tests {
 
     // --- The hiding mode: this coprocessor has no hiding twin; `crate::hidden` runs it hidden. ---
 
-    use crate::hidden::harness::{self, Cheat};
+    use crate::hidden::harness::{self, Variant};
 
     fn local_link(layout: &Layout, lv: usize, shift: usize) -> AdjacentLinkCo {
         host_link(layout, lv, shift, false)
@@ -1560,8 +1560,8 @@ mod tests {
     /// (prover, verifier): a prover that skips a check is one that ignores it, since the honest
     /// prover refuses a witness that fails a check.
     fn hidden_run_dropping(layout: &Layout, table: &[u64], co: &AdjacentLinkCo, drop: (Option<usize>, Option<usize>)) -> Result<(usize, usize), String> {
-        let cheat = Cheat { prover_drops: drop.0, verifier_drops: drop.1, keeps_false: false };
-        let proof = harness::run(layout, table, co, cheat)?;
+        let variant = Variant { prover_drops: drop.0, verifier_drops: drop.1, keeps_false: false };
+        let proof = harness::run(layout, table, co, variant)?;
         Ok((proof.inner.to_bytes().len(), dsig_binfield::BIN_EXT_BYTES * (proof.products.len() + proof.cross.len() + proof.opened.len())))
     }
 
@@ -1615,8 +1615,8 @@ mod tests {
             let (layout, table) = host_table(4, &chains(4, &[3, 5]));
             let co = host_link(&layout, 4, 1, true);
             assert_eq!(hidden_run(&layout, &table, &co).unwrap_err(), "prove: Masks");
-            let cheat = hidden_run_dropping(&layout, &table, &co, (Some(0), None)).unwrap_err();
-            assert!(cheat.starts_with("finish: "), "{cheat}");
+            let variant = hidden_run_dropping(&layout, &table, &co, (Some(0), None)).unwrap_err();
+            assert!(variant.starts_with("finish: "), "{variant}");
             hidden_run_dropping(&layout, &table, &co, (Some(0), Some(0))).unwrap_or_else(|e| panic!("without the shift check: {e}"));
             hidden_run(&layout, &table, &host_link(&layout, 4, 1, false)).unwrap_or_else(|e| panic!("without the chain term: {e}"));
         }
@@ -1640,13 +1640,13 @@ mod tests {
             for (lv, shift, words) in [(4, 1, &lie), (3, 1, &last), (4, 4, &strided(4, 3))] {
                 let honest = hidden_local(lv, shift, words).unwrap_err();
                 assert_eq!(honest, "prove: Masks");
-                let cheat = hidden_local_dropping(lv, shift, words, (shift_check, None)).unwrap_err();
-                assert!(cheat.starts_with("finish: "), "{cheat}");
+                let variant = hidden_local_dropping(lv, shift, words, (shift_check, None)).unwrap_err();
+                assert!(variant.starts_with("finish: "), "{variant}");
                 hidden_local_dropping(lv, shift, words, (shift_check, shift_check))
                     .unwrap_or_else(|e| panic!("the lie without the shift check: {e}"));
                 // A prover that makes every check on the false table and goes on: the verifier refuses.
                 let (layout, table) = host_table(lv, words);
-                harness::false_checks_are_refused(&layout, &table, &local_link(&layout, lv, shift))
+                harness::false_table_rejected(&layout, &table, &local_link(&layout, lv, shift))
                     .unwrap_or_else(|e| panic!("{e}"));
             }
         }

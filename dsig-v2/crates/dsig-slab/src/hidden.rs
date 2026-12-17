@@ -1038,7 +1038,7 @@ impl FieldPayload {
         Some(Self { elems })
     }
 
-    /// Test-only mutable slice hook for cross-crate verifier refusal tests (never compiled in production).
+    /// Test-only mutable slice hook for cross-crate verifier tests (never compiled in production).
     #[cfg(any(test, feature = "test-tamper"))]
     #[doc(hidden)]
     pub fn as_mut_slice_for_test(&mut self) -> &mut [BinExt] {
@@ -1115,7 +1115,7 @@ impl<P> HiddenProof<P> {
         dsig_binfield::BIN_EXT_BYTES * (self.products.len() + self.cross.len() + self.opened.len())
     }
 
-    /// Test-only tamper hook for cross-crate verifier refusal tests (never compiled in production).
+    /// Test-only tamper hook for cross-crate verifier tests (never compiled in production).
     #[cfg(any(test, feature = "test-tamper"))]
     #[doc(hidden)]
     pub fn tamper_for_test(&mut self, f: impl FnOnce(&mut P, &mut [BinExt], &mut [BinExt], &mut [BinExt])) {
@@ -1172,7 +1172,7 @@ impl<P: ApprovedHidingPayload> HiddenProof<P> {
 /// and external hiding slab backends (e.g. `SLBZ` v2).
 ///
 /// Runs `c.prove_in` over `Tx::padded`, replays `c.verify_in` on `Recorder::prover`, verifies all
-/// collected bank queries hold against `pads` (preserving honest-prover refusal), and returns the
+/// collected bank queries hold against `pads` (an honest prover stops on a false one), and returns the
 /// sealed [`HiddenProof`], hidden table claims `(point, Hid)`, and bank `SparseQuery` obligations.
 #[allow(clippy::type_complexity)]
 pub fn run_coprocessor_prover<C: Coprocessor>(
@@ -1282,7 +1282,7 @@ thread_local! {
     pub(crate) static DROP_CHECK: core::cell::Cell<Option<usize>> = const { core::cell::Cell::new(None) };
     /// The prover of a hiding run goes on when a check fails of its pads
     /// ([`crate::zk::ZkSlabProver::run_hidden`]): the prover of a false statement, which makes
-    /// every check and leaves the refusal to the verifier.
+    /// every check and leaves the verdict to the verifier.
     pub(crate) static KEEP_FALSE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
@@ -1293,9 +1293,9 @@ pub(crate) mod harness {
     use crate::zk::{ZkSlabProver, ZkSlabVerifier};
     use dsig_binfield::BinZkProfile;
 
-    /// What a refusal test changes of an honest run.
+    /// How a test run differs from an honest run.
     #[derive(Clone, Copy, Default)]
-    pub(crate) struct Cheat {
+    pub(crate) struct Variant {
         /// The index of a check the prover's replay of the verifier skips.
         pub prover_drops: Option<usize>,
         /// The index of a check the verifier skips.
@@ -1306,20 +1306,20 @@ pub(crate) mod harness {
 
     /// Commit `table`, run `co` hiding, open, verify. An error names its step: `prove` (the
     /// prover's run or opening), `run` (the verifier's replay) or `finish` (the opening's check).
-    pub(crate) fn run<C: Coprocessor>(layout: &Layout, table: &[u64], co: &C, cheat: Cheat) -> Result<HiddenProof<C::Proof>, String>
+    pub(crate) fn run<C: Coprocessor>(layout: &Layout, table: &[u64], co: &C, variant: Variant) -> Result<HiddenProof<C::Proof>, String>
     where
         C::Error: core::fmt::Debug,
     {
-        run_tampered(layout, table, co, cheat, &|_| ())
+        run_changed(layout, table, co, variant, &|_| ())
     }
 
-    /// [`run`], with the coprocessor's proof changed by `tamper` between the prover and the verifier.
-    pub(crate) fn run_tampered<C: Coprocessor>(
+    /// [`run`], with the coprocessor's proof changed by `change` between the prover and the verifier.
+    pub(crate) fn run_changed<C: Coprocessor>(
         layout: &Layout,
         table: &[u64],
         co: &C,
-        cheat: Cheat,
-        tamper: &dyn Fn(&mut HiddenProof<C::Proof>),
+        variant: Variant,
+        change: &dyn Fn(&mut HiddenProof<C::Proof>),
     ) -> Result<HiddenProof<C::Proof>, String>
     where
         C::Error: core::fmt::Debug,
@@ -1334,8 +1334,8 @@ pub(crate) mod harness {
                 let mut t = BinTranscript::new(b"hidden-run");
                 let mut sp = ZkSlabProver::commit_uniform(layout.clone(), table, &shapes, b"stmt", profile, &mut rng, &mut t)
                     .map_err(|e| format!("prove: {e:?}"))?;
-                DROP_CHECK.set(cheat.prover_drops);
-                KEEP_FALSE.set(cheat.keeps_false);
+                DROP_CHECK.set(variant.prover_drops);
+                KEEP_FALSE.set(variant.keeps_false);
                 let proof = sp.run_hidden(co, &mut rng, &mut t);
                 DROP_CHECK.set(None);
                 KEEP_FALSE.set(false);
@@ -1351,11 +1351,11 @@ pub(crate) mod harness {
             }
             res.ok_or_else(|| "prove: GeneralPosition".to_string())?
         };
-        tamper(&mut proof);
+        change(&mut proof);
         let mut t = BinTranscript::new(b"hidden-run");
         let mut sv = ZkSlabVerifier::new_for_opening(layout.clone(), &shapes, &opening, b"stmt", profile, &mut t)
             .map_err(|e| format!("run: {e:?}"))?;
-        DROP_CHECK.set(cheat.verifier_drops);
+        DROP_CHECK.set(variant.verifier_drops);
         let ran = sv.run_hidden(co, &proof, &mut t);
         DROP_CHECK.set(None);
         ran.map_err(|e| format!("run: {e:?}"))?;
@@ -1364,16 +1364,16 @@ pub(crate) mod harness {
     }
 
     /// The verdict on a prover that makes every check on a false table and goes on
-    /// ([`Cheat::keeps_false`]). The coset BaseFold prover opens whatever it is asked, so the
-    /// verifier's refusal is direct in every build. The Ligero prover checks its own combined
+    /// ([`Variant::keeps_false`]). The coset BaseFold prover opens whatever it is asked, so the
+    /// verifier rejects it directly in every build. The Ligero prover checks its own combined
     /// query under `debug_assertions` and stops there; without them it opens and the verifier
     /// refuses. `Ok(())` when the false table was refused in the way the build allows.
-    pub(crate) fn false_checks_are_refused<C: Coprocessor>(layout: &Layout, table: &[u64], co: &C) -> Result<(), String>
+    pub(crate) fn false_table_rejected<C: Coprocessor>(layout: &Layout, table: &[u64], co: &C) -> Result<(), String>
     where
         C::Error: core::fmt::Debug,
     {
-        let cheat = Cheat { keeps_false: true, ..Cheat::default() };
-        let verdict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(layout, table, co, cheat)));
+        let variant = Variant { keeps_false: true, ..Variant::default() };
+        let verdict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(layout, table, co, variant)));
         DROP_CHECK.set(None);
         KEEP_FALSE.set(false);
         match verdict {
@@ -1384,24 +1384,24 @@ pub(crate) mod harness {
         }
     }
 
-    /// The refusals of a false `table`, `check` being the index of the check of `co` that its
-    /// falsity fails. The honest prover refuses it. A prover that skips the
-    /// check is refused at the opening, since the verifier's query is not one it opened. With
-    /// the check skipped by both parties the false table is accepted: that check carries the
-    /// relation. And a prover that makes every check and goes on is refused by the verifier
-    /// ([`false_checks_are_refused`]).
-    pub(crate) fn refusals<C: Coprocessor>(layout: &Layout, table: &[u64], co: &C, check: usize)
+    /// What becomes of a false `table`, `check` being the index of the check of `co` that its
+    /// falsity fails. The honest prover stops on it. A prover that skips the check is rejected
+    /// at the opening, since the verifier's query is not one it opened. With the check skipped
+    /// by both parties the false table is accepted: that check carries the relation. And a
+    /// prover that makes every check and goes on is rejected by the verifier
+    /// ([`false_table_rejected`]).
+    pub(crate) fn false_table_outcomes<C: Coprocessor>(layout: &Layout, table: &[u64], co: &C, check: usize)
     where
         C::Error: core::fmt::Debug,
     {
-        let honest = run(layout, table, co, Cheat::default()).map(|_| ()).unwrap_err();
+        let honest = run(layout, table, co, Variant::default()).map(|_| ()).unwrap_err();
         assert_eq!(honest, "prove: Masks");
-        let alone = Cheat { prover_drops: Some(check), ..Cheat::default() };
+        let alone = Variant { prover_drops: Some(check), ..Variant::default() };
         let refused = run(layout, table, co, alone).map(|_| ()).unwrap_err();
         assert!(refused.starts_with("finish: "), "{refused}");
-        let both = Cheat { prover_drops: Some(check), verifier_drops: Some(check), keeps_false: false };
+        let both = Variant { prover_drops: Some(check), verifier_drops: Some(check), keeps_false: false };
         run(layout, table, co, both).map(|_| ()).unwrap_or_else(|e| panic!("the false table without check {check}: {e}"));
-        false_checks_are_refused(layout, table, co).unwrap_or_else(|e| panic!("{e}"));
+        false_table_rejected(layout, table, co).unwrap_or_else(|e| panic!("{e}"));
     }
 
     pub(crate) use super::two_views::one_view_two_witnesses;
@@ -1894,7 +1894,7 @@ mod tests {
     /// (the relation's own check fails) or forges it to `z` (the product check fails). With the
     /// product check off the forged product is accepted: that check is what binds a product.
     #[test]
-    fn a_forged_product_is_refused_by_the_product_check_and_passes_without_it() {
+    fn a_false_product_fails_the_product_check_and_passes_without_it() {
         let mut rng = XofRng::from_seed([3; 32]);
         let (x, y) = (ext(&mut rng), ext(&mut rng));
         assert!(product_run(x, y, x * y, None, false, 4));

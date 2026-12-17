@@ -473,7 +473,7 @@ mod tests {
 
     #[test]
     fn aligned_link_hiding_mode_accepts_simulates_and_refuses_lie() {
-        use crate::hidden::harness::{Cheat, one_view_two_witnesses, refusals, run as run_hid};
+        use crate::hidden::harness::{Variant, one_view_two_witnesses, false_table_outcomes, run as run_hid};
 
         let (layout, wa, co, _) = setup(3, |_| {});
         let (_, wb, _, _) = setup(3, |w| {
@@ -487,7 +487,7 @@ mod tests {
             w[hw + 32..hw + 57].copy_from_slice(&s);
             w[kw + half..kw + half + 25].copy_from_slice(&s);
         });
-        run_hid(&layout, &wa, &co, Cheat::default()).unwrap();
+        run_hid(&layout, &wa, &co, Variant::default()).unwrap();
         one_view_two_witnesses(&layout, &co, &wa, &wb, &|pf| {
             let mut out = Vec::new();
             for h in &pf.hosts {
@@ -509,7 +509,7 @@ mod tests {
         let mut forged = wa;
         forged[64 * 2] ^= 1;
         // Companion target batch final check (check 1) catches the forged host word while companion is untouched.
-        refusals(&layout, &forged, &co, 1);
+        false_table_outcomes(&layout, &forged, &co, 1);
     }
 
     #[test]

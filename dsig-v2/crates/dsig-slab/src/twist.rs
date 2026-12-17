@@ -725,7 +725,7 @@ mod cutclaim;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hidden::harness::{self, Cheat};
+    use crate::hidden::harness::{self, Variant};
     use dsig_twist::Op;
 
     fn twist_sent_in_order(p: &TwistProof) -> Vec<BinExt> {
@@ -775,11 +775,11 @@ mod tests {
         co.fill(&layout, &wa_tr, &mut wa).unwrap();
         co.fill(&layout, &wb_tr, &mut wb).unwrap();
 
-        let proof = harness::run(&layout, &wa, &co, Cheat::default())
+        let proof = harness::run(&layout, &wa, &co, Variant::default())
             .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(twist_sent_in_order(proof.inner()).len(), co.hidden_shape(&layout).sends);
         assert_eq!(proof.products().len(), co.hidden_shape(&layout).products);
-        let err = harness::run_tampered(&layout, &wa, &co, Cheat::default(), &|hp| {
+        let err = harness::run_changed(&layout, &wa, &co, Variant::default(), &|hp| {
             hp.tamper_for_test(|inner, _, _, _| inner.inc_eval2 ^= BinExt::ONE);
         })
         .unwrap_err();
@@ -792,6 +792,6 @@ mod tests {
         let mut bad = wa.clone();
         let bit_pos = co.position(&layout, ColumnId::Rv, 7, 13);
         bad[bit_pos / 64] ^= 1 << (bit_pos % 64);
-        harness::refusals(&layout, &bad, &co, 0);
+        harness::false_table_outcomes(&layout, &bad, &co, 0);
     }
 }
