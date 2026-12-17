@@ -1,5 +1,12 @@
 # Fixed-stride reductions in the recursive book
 
+The later [registered Sheetpan cycle](fixed-cycle.md) consumes a whole
+projected child verifier with one reusable Step key and executes a
+four-payment continuation. It is a separate circuit path. The 13-region
+SemVM book measured here still has the child opening, Twist and transcript
+grammar obligations stated below. No result from the cycle silently
+discharges those book-specific checks.
+
 The current 13-region book derives the ClaimBatch starting value in its additional region. See the [sequential counter](portal-recursion.md) for the wire experiment and the later 13-region comparison below.
 
 ## Earlier 12-region measurement

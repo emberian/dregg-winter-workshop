@@ -167,7 +167,18 @@ pub(in crate::transition::join) fn assemble(
     }
     let layout = Layout::new(&segments(d, auth)).map_err(why)?;
     let words = vec![0; layout.words()];
-    assemble_in(p, state, claim, op, scope, layout, words, empty(), None)
+    assemble_in(
+        p,
+        state,
+        claim,
+        op,
+        scope,
+        layout,
+        words,
+        empty(),
+        None,
+        None,
+    )
 }
 
 pub(in crate::transition::join) fn segments(d: usize, auth: bool) -> Vec<(&'static str, usize)> {
@@ -204,6 +215,7 @@ pub(in crate::transition::join) fn assemble_in(
     mut words: Vec<u64>,
     mut spec: crate::unified::UnifiedStepSpec,
     incoming: Option<Incoming>,
+    tail: Option<&mut transcript::Trailer<'_>>,
 ) -> Result<Assembly, String> {
     let auth = scope != Scope::Algebra;
     let d = p.final_vars + p.log_inv_rate;
@@ -221,7 +233,8 @@ pub(in crate::transition::join) fn assemble_in(
         ),
         None => (transcript::Origin::Standalone(state), None),
     };
-    let (t, _) = transcript::compile_pcs(&layout, segs, origin, op, &mut words, &mut spec, p)?;
+    let (t, _) =
+        transcript::compile_with_tail(&layout, segs, origin, op, &mut words, &mut spec, p, tail)?;
     sumcheck::compile_into(
         &layout,
         id("mle"),

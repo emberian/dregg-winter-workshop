@@ -17,13 +17,24 @@ and the registered response vectors. Every layer had a distinct ID.
 [HOL compaction](hol-kernel-sharing.md) and [retention trees](proof-retention/README.md)
 supply additional workloads for the next integration.
 
-[Repeated projected proofs and tree parents](recursive-trees.md)
-now consume SFQ1. A cold receiver accepted all 12 measured layers and
-parents with two and three independent histories. Depth 13 exceeds
-the current statement arena. The tree parent is terminal. Close the
-accumulated query and stable registration obligations before calling
-this a fixed point. The [single projection](projected-successor.md)
-remains the Lair admission route.
+[The registered cycle](fixed-cycle.md) consumes SFQ1 through a base key
+and then reuses one Step key. Fresh receivers accepted 13 successors
+with 3,230 public words at every depth, including depth 13 that exceeded
+the earlier layered arena. A 334,184-byte canonical frame carries each
+complete proof. The 32-bit counter caps this implementation, and the
+current accepted cycle repeats verification of one statement.
+
+[The payment tree wrap](forest-wrap.md) proves the SFT2 arithmetic in one
+new Slab receipt for two or three leaves. Its opening and public query
+interface still grow, so a tree parent is not yet a reusable Step child.
+The [single projection](projected-successor.md) remains the Lair
+admission route. [SCW1](fixed-cycle.md#changing-payment-state-under-the-same-step-key)
+now carries four new payments per successor, binds initial balances
+and original history to the SemVM graph tip, and checks the ordered
+continuation digest. Fresh receivers accepted 13 changing successors.
+This closes the public payment example under the stated assumptions.
+Generalizing the book compiler to arbitrary application transitions,
+removing the 32-bit count cap and proving the Rust lowering remain work.
 
 The [authenticated opening](authenticated-opening.md) and the original
 [segmented journal](folded-successor.md) remain separate controls.

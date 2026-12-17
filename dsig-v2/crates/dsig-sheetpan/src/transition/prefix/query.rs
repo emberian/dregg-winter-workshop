@@ -14,7 +14,7 @@ use dsig_slab::{Layout, SegId};
 /// Slot order is fixed by the registration. Preserve repeated reads.
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Query {
-    slots: Vec<usize>,
+    pub(super) slots: Vec<usize>,
     link_coordinates: Vec<usize>,
 }
 
@@ -119,9 +119,27 @@ impl Query {
         coords: &[E],
         link: Option<E>,
     ) -> Result<[E; 2], String> {
+        self.evaluate_at(layout, spec, digest, pins, coords, link, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn evaluate_at(
+        &self,
+        layout: &Layout,
+        spec: &UnifiedStepSpec,
+        digest: [u8; 50],
+        pins: &[u64],
+        coords: &[E],
+        link: Option<E>,
+        lifted: Option<crate::unified::Powers>,
+    ) -> Result<[E; 2], String> {
         if self.len() != coords.len()
             || !matches!(layout.bit_vars(), 27 | 29)
-            || pins.len() != spec.dynamic_positions.len()
+            || if lifted.is_some() {
+                !pins.is_empty() || layout.bit_vars() != 27
+            } else {
+                pins.len() != spec.dynamic_positions.len()
+            }
             || spec.ring_frob.is_some()
             || spec.transcript.is_none()
             || spec.squeeze.is_none()
@@ -184,6 +202,7 @@ impl Query {
                 None,
                 Some(fft_ob),
                 link,
+                lifted,
                 &mut draw,
             )
             .map_err(|e| format!("{e:?}"))?;

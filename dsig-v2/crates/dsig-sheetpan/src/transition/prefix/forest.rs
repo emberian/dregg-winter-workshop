@@ -193,7 +193,11 @@ impl<'g, 'a> ProofTree<'g, 'a> {
         self.decide(packet, None)
     }
 
-    fn decide(&self, packet: &[u8], mut links: Option<&[BinExt]>) -> Result<(), StepError> {
+    fn read_public<'p>(
+        &self,
+        packet: &'p [u8],
+        mut links: Option<&[BinExt]>,
+    ) -> Result<(Vec<Vec<u64>>, &'p [u8]), StepError> {
         let mut r = Reader::new(packet);
         r.tag(TAG).ok_or(StepError::Codec)?;
         let mut public = Vec::with_capacity(self.branches.len());
@@ -215,13 +219,65 @@ impl<'g, 'a> ProofTree<'g, 'a> {
         if links.is_some_and(|s| !s.is_empty()) {
             return Err(StepError::Codec);
         }
+        Ok((public, r.rest()))
+    }
+
+    fn decide(&self, packet: &[u8], links: Option<&[BinExt]>) -> Result<(), StepError> {
+        let (public, wire) = self.read_public(packet, links)?;
         let views: Vec<_> = self
             .branches
             .iter()
             .zip(&public)
             .map(|(b, p)| (b.cycle.key(), p.as_slice()))
             .collect();
-        forest_co::verify(&views, &self.statement, r.rest()).map_err(StepError::Verifier)
+        forest_co::verify(&views, &self.statement, wire).map_err(StepError::Verifier)
+    }
+
+    /// Replace SFF1 arithmetic with a Slab proof over its compiled
+    /// verifier. The original PCS opening and public query coordinates
+    /// travel with this receipt. No original GKR or sumcheck proof does.
+    pub fn wrap_joint(&self, packet: &[u8], seed: [u8; 32]) -> Result<Vec<u8>, StepError> {
+        let (public, wire) = self.read_public(packet, None)?;
+        let views: Vec<_> = self
+            .branches
+            .iter()
+            .zip(&public)
+            .map(|(b, p)| (b.cycle.key(), p.as_slice()))
+            .collect();
+        let proof = forest_co::forest_wrap::issue(&views, &self.statement, wire, seed)
+            .map_err(StepError::Prover)?;
+        let mut out = packet[..packet.len() - wire.len()].to_vec();
+        out.extend(proof);
+        Ok(out)
+    }
+
+    /// Verify a wrapped forest without access to the source SFF1 proof.
+    /// The receiver evaluates the registered matrix queries and both
+    /// PCS openings. This is a local wrap, not an induction rule.
+    pub fn verify_joint(&self, packet: &[u8]) -> Result<(), StepError> {
+        let (public, wire) = self.read_public(packet, None)?;
+        let views: Vec<_> = self
+            .branches
+            .iter()
+            .zip(&public)
+            .map(|(b, p)| (b.cycle.key(), p.as_slice()))
+            .collect();
+        forest_co::forest_wrap::verify(&views, &self.statement, wire).map_err(StepError::Verifier)
+    }
+
+    /// Diagnostic for a real SFT2 receipt. Compile the complete SFF1
+    /// transcript and arithmetic, check the witness and continue the PCS
+    /// at its single terminal claim. Public matrix queries and the final
+    /// PCS are evaluated directly. This method does not issue a new proof.
+    pub fn check_joint(&self, packet: &[u8]) -> Result<String, StepError> {
+        let (public, wire) = self.read_public(packet, None)?;
+        let views: Vec<_> = self
+            .branches
+            .iter()
+            .zip(&public)
+            .map(|(b, p)| (b.cycle.key(), p.as_slice()))
+            .collect();
+        forest_co::check_joint(&views, &self.statement, wire).map_err(StepError::Verifier)
     }
 }
 

@@ -77,6 +77,32 @@ fn produce(i: usize, req: &Request, key: &EndpointIvc<'_>, dest: &Path, detached
     println!("issued account={i} bytes={} detached={detached}", raw.len());
 }
 
+// See docs/notes/cycle-budget.md. This bound covers the payment graph
+// below (two non-tip outputs) with the registered 87-draw merged opening.
+const CYCLE_FRAME: usize = 334_184;
+
+fn pack_cycle(proof: &[u8]) -> Option<Vec<u8>> {
+    if !(16..=CYCLE_FRAME - 8).contains(&proof.len()) || !proof.starts_with(b"SCY1\0\0\0\0") {
+        return None;
+    }
+    let mut frame = vec![0; CYCLE_FRAME];
+    frame[..8].copy_from_slice(&(proof.len() as u64).to_le_bytes());
+    frame[8..8 + proof.len()].copy_from_slice(proof);
+    Some(frame)
+}
+
+fn unpack_cycle(frame: &[u8]) -> Option<&[u8]> {
+    if frame.len() != CYCLE_FRAME {
+        return None;
+    }
+    let n = usize::try_from(u64::from_le_bytes(frame[..8].try_into().ok()?)).ok()?;
+    if !(16..=CYCLE_FRAME - 8).contains(&n) || frame[8 + n..].iter().any(|&x| x != 0) {
+        return None;
+    }
+    let proof = &frame[8..8 + n];
+    proof.starts_with(b"SCY1\0\0\0\0").then_some(proof)
+}
+
 fn main() {
     let mut args: Vec<_> = env::args().collect();
     let packed = args.get(1).is_some_and(|v| v == "--packed");
@@ -101,7 +127,12 @@ fn main() {
         4
     };
     assert!((2..=4).contains(&width));
+    let raw_cycle = args.get(1).is_some_and(|s| s == "--raw");
+    if raw_cycle {
+        args.remove(1);
+    }
     let action = args[1].as_str();
+    assert!(!raw_cycle || action.starts_with("cycle"));
     let program = SemVmProgram::from_lean_book_bytes(BOOK)
         .unwrap()
         .with_hash_kind(H);
@@ -221,6 +252,106 @@ fn main() {
         .with_fold_profile(profile);
     let dest = Path::new(&args[3]);
     match action {
+        "cycle" | "cycle-check" | "cycle-reject" | "cycle-key" | "cycle-bad-quotient"
+        | "cycle-terminal" => {
+            assert_eq!(width, 2);
+            let start = Instant::now();
+            let key = graph.register_cycle().unwrap();
+            let setup = start.elapsed();
+            if action == "cycle-key" {
+                println!(
+                    "cycle geometry {:?} links {:?} registered in {setup:?}",
+                    key.dimensions(),
+                    key.link_dimensions()
+                );
+                return;
+            }
+            let count: u32 = args[4].parse().unwrap();
+            let wire = fs::read(dest).unwrap();
+            // Only begin() reads an SFQ1 input. All other roles require
+            // the caller's preselected SCY1 transport, with no fallback.
+            let bytes = if raw_cycle || (action == "cycle" && count == 0) {
+                wire.as_slice()
+            } else {
+                unpack_cycle(&wire).expect("noncanonical SCY1 frame")
+            };
+            let now = Instant::now();
+            if matches!(action, "cycle" | "cycle-bad-quotient") {
+                let seed = [count as u8 ^ 89; 32];
+                let proof = if action == "cycle-bad-quotient" {
+                    assert_eq!(count, 1, "only the first step replaces the quotient");
+                    key.advance_with_quotient(expected, count - 1, bytes, seed, |_, _, _| Ok(()))
+                } else if count == 0 {
+                    key.begin(expected, bytes, seed)
+                } else {
+                    key.advance(expected, count - 1, bytes, seed)
+                }
+                .unwrap();
+                let raw = proof.len();
+                let packet = if raw_cycle {
+                    proof
+                } else {
+                    let packet = pack_cycle(&proof).expect("cycle receipt exceeds frame");
+                    assert_eq!(unpack_cycle(&packet), Some(proof.as_slice()));
+                    packet
+                };
+                println!(
+                    "{action} {count} {raw} raw bytes, {} on wire from {} setup={setup:?} issue={:?} dimensions={:?}",
+                    packet.len(),
+                    wire.len(),
+                    now.elapsed(),
+                    key.dimensions()
+                );
+                fs::write(&args[5], packet).unwrap();
+            } else if action == "cycle-terminal" {
+                let err = key.verify(expected, count, bytes).unwrap_err();
+                assert_eq!(
+                    err,
+                    dsig_sheetpan::StepError::Verifier("cycle terminal scalar".into())
+                );
+                println!("refused cycle {count} at terminal scalar only");
+            } else if action == "cycle-reject" {
+                let err = key.verify(expected, count, bytes).unwrap_err();
+                assert!(matches!(err, dsig_sheetpan::StepError::Verifier(_)));
+                println!("refused cycle {count} {err:?}");
+            } else {
+                key.verify(expected, count, bytes).unwrap();
+                println!(
+                    "accepted cycle {count} setup={setup:?} decision={:?}",
+                    now.elapsed()
+                );
+                if !raw_cycle {
+                    assert!(unpack_cycle(&wire[..wire.len() - 1]).is_none());
+                    let mut bad = wire.clone();
+                    bad.push(0);
+                    assert!(unpack_cycle(&bad).is_none());
+                    bad.pop();
+                    bad[..8].copy_from_slice(&u64::MAX.to_le_bytes());
+                    assert!(unpack_cycle(&bad).is_none());
+                    // Also exercise padding refusal if an honest packet
+                    // happens to fill the frame to the last byte.
+                    let mut short = pack_cycle(&bytes[..16]).unwrap();
+                    short[CYCLE_FRAME - 1] = 1;
+                    assert!(unpack_cycle(&short).is_none());
+                }
+                assert!(key.verify(expected, count ^ 1, bytes).is_err());
+                let mut wrong = expected;
+                wrong[3] ^= 1;
+                assert!(key.verify(wrong, count, bytes).is_err());
+                for off in [0, 8, 16, 16 + (nodes.len() - 1) * 32, bytes.len() - 1] {
+                    let mut bad = bytes.to_vec();
+                    bad[off] ^= 1;
+                    assert!(key.verify(expected, count, &bad).is_err());
+                }
+                let mut replay = bytes.to_vec();
+                replay[8] ^= 1;
+                assert!(key.verify(expected, count ^ 1, &replay).is_err());
+                assert!(
+                    key.verify(expected, count, &bytes[..bytes.len() - 1])
+                        .is_err()
+                );
+            }
+        }
         "audit-links" => {
             let depth = args[4].parse::<usize>().unwrap();
             let key = graph.register_layered(depth).unwrap();
