@@ -8,6 +8,11 @@ import Dreggference.Evm.P3OrdinaryNibble
 on, eight bytes each, and writes into register `2 + sb / 24 + i` the XOR over the sixteen
 nibbles `j` of word `i` of entry `nibble j` of nibble table `j` (`projV`). `public_loop` proves
 it, with every byte from `0x4e0` on other than those registers unchanged.
+
+`projV_sel` gives the value: when the sixteen tables hold the XORs `sel` of the 64 bit weights
+(`Tables`, what `buildPart_spec` leaves for both halves) and the first eight call-data bytes of
+the word hold `x` little-endian (`Le8`), `projV` is the XOR of the weights of the bits set in
+`x`.
 -/
 
 namespace Dreggference.Evm.P3OrdinaryPublic
@@ -253,5 +258,130 @@ theorem public_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hq : 2 + sb / 24
 #assert_std_axioms public_spec
 
 end Loop
+
+/-! ## What a statement word projects to -/
+
+theorem sel_split (ws : Nat → Nat) (n : Nat) : ∀ m x,
+    sel ws (n + m) x = sel ws n x ^^^ sel (fun k => ws (n + k)) m (x >>> n)
+  | 0, x => by simp [sel]
+  | m + 1, x => by
+    show sel ws (n + m) x ^^^ _ = sel ws n x ^^^ (sel (fun k => ws (n + k)) m (x >>> n) ^^^ _)
+    rw [sel_split ws n m x, Nat.testBit_shiftRight, Nat.xor_assoc]; rfl
+
+theorem sel_mod (ws : Nat → Nat) (x : Nat) : sel ws 4 (x % 16) = sel ws 4 x :=
+  sel_congr ws 4 fun k hk => by
+    rw [show (16 : Nat) = 2 ^ 4 from rfl, Nat.testBit_mod_two_pow]; simp [hk]
+
+theorem testBit_480 (i : Nat) : Nat.testBit 480 i = decide (5 ≤ i ∧ i < 9) := by
+  by_cases h : i < 9
+  · have key : ∀ k : Fin 9, Nat.testBit 480 k.val = decide (5 ≤ k.val ∧ k.val < 9) := by decide
+    exact key ⟨i, h⟩
+  · rw [Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le (by decide : (480 : Nat) < 2 ^ 9)
+      (Nat.pow_le_pow_right (by decide) (by omega)))]
+    simp; omega
+
+theorem and_480 (W s : Nat) (hs : 5 ≤ s) : (W >>> (s - 5)) &&& 480 = 32 * ((W >>> s) % 16) := by
+  apply Nat.eq_of_testBit_eq
+  intro i
+  rw [Nat.testBit_and, testBit_480, Nat.mul_comm, show (32 : Nat) = 2 ^ 5 from rfl, Nat.testBit_mul_two_pow,
+    show (16 : Nat) = 2 ^ 4 from rfl, Nat.testBit_mod_two_pow, Nat.testBit_shiftRight, Nat.testBit_shiftRight]
+  by_cases h1 : 5 ≤ i
+  · rw [show s - 5 + i = s + (i - 5) by omega]
+    by_cases h2 : i < 9
+    · simp [h1, h2, show i - 5 < 4 by omega]
+    · simp [h1, h2, show ¬ i - 5 < 4 by omega]
+  · simp [h1]
+
+/-- Bit `k` of a big-endian byte string: bit `k % 8` of byte `k / 8` from the end. -/
+theorem testBit_toNat : ∀ (l : Bytes) (k : Nat),
+    (Bytes.toNat l).testBit k = (l.reverse.getD (k / 8) 0).toNat.testBit (k % 8)
+  | [], k => by rw [show Bytes.toNat [] = 0 from rfl]; simp
+  | b :: bs, k => by
+    rw [toNat_cons', Nat.mul_comm, show (256 : Nat) ^ bs.length = 2 ^ (8 * bs.length) by
+      rw [Nat.pow_mul]]
+    have hlt : Bytes.toNat bs < 2 ^ (8 * bs.length) := by
+      have := Bytes.toNat_lt bs; rw [Nat.pow_mul]; exact this
+    rw [Nat.testBit_two_pow_mul_add _ hlt, List.reverse_cons, List.getD_eq_getElem?_getD]
+    by_cases hk : k < 8 * bs.length
+    · rw [ite_eq_left hk, testBit_toNat bs k, List.getD_eq_getElem?_getD,
+        List.getElem?_append_left (by simp; omega)]
+    · rw [ite_eq_right hk, List.getElem?_append_right (by simp; omega)]
+      simp only [List.length_reverse]
+      by_cases h8 : k / 8 = bs.length
+      · rw [h8, Nat.sub_self]; simp; congr 1; omega
+      · rw [List.getElem?_eq_none (by simp; omega)]
+        have : b.toNat < 2 ^ 8 := b.toNat_lt
+        rw [Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le this (Nat.pow_le_pow_right (by decide) (by omega)))]
+        simp
+
+theorem sliceD_get (cd : Bytes) : ∀ (n a i : Nat), i < n → (cd.sliceD a n 0)[i]? = some (cd.getD (a + i) 0)
+  | 0, _, _, h => absurd h (by omega)
+  | n + 1, a, i, h => by
+    rw [List.sliceD_succ]
+    cases i with
+    | zero => rfl
+    | succ i =>
+      rw [List.getElem?_cons_succ, sliceD_get cd n (a + 1) i (by omega), Nat.add_assoc, Nat.add_comm 1 i]
+
+/-- Call-data bytes `a ..< a + 8` hold `x` little-endian. -/
+def Le8 (cd : Bytes) (a x : Nat) : Prop := ∀ m, m < 8 → cd.getD (a + m) 0 = UInt8.ofNat (x >>> (8 * m))
+
+theorem cdw_nibble {cd : Bytes} {a x : Nat} (h : Le8 cd a x) (j : Nat) (hj : j < 16) :
+    (cdw cd a >>> shiftOf j) % 16 = (x >>> (4 * j)) % 16 := by
+  apply Nat.eq_of_testBit_eq
+  intro i
+  rw [show (16 : Nat) = 2 ^ 4 from rfl, Nat.testBit_mod_two_pow, Nat.testBit_mod_two_pow,
+    Nat.testBit_shiftRight, Nat.testBit_shiftRight]
+  by_cases hi : i < 4
+  · simp only [hi, decide_true, Bool.true_and]
+    unfold cdw
+    have hl : (cd.sliceD a 32 0).length = 32 := by simp [List.sliceD]
+    rw [testBit_toNat, List.getD_eq_getElem?_getD, List.getElem?_reverse (by rw [hl]; unfold shiftOf; omega), hl]
+    rw [sliceD_get cd 32 a _ (by unfold shiftOf; omega), Option.getD_some,
+      show 32 - 1 - (shiftOf j + i) / 8 = j / 2 by unfold shiftOf; omega, h _ (by omega),
+      UInt8.toNat_ofNat', Nat.testBit_mod_two_pow,
+      Nat.testBit_shiftRight, decide_eq_true (by unfold shiftOf; omega), Bool.true_and]
+    congr 1; unfold shiftOf; omega
+  · simp [hi]
+
+section Meaning
+variable {G : Nat → UInt8} {wt : Nat → Nat}
+
+/-- The sixteen tables at `0x5000` hold, at entry `e` of table `j`, the XOR of the weights
+`wt (4 j + k)` over the bits `k` of `e`. -/
+def Tables (G : Nat → UInt8) (wt : Nat → Nat) : Prop :=
+  ∀ j e, j < 16 → e < 16 → val G (0x5000 + 512 * j + 32 * e) = sel (fun k => wt (4 * j + k)) 4 e
+
+theorem nib_tab (htab : Tables G wt) (W j : Nat) (hj : j < 16) :
+    nib G W j = sel (fun k => wt (4 * j + k)) 4 ((W >>> shiftOf j) % 16) := by
+  have := Nat.mod_lt (W >>> shiftOf j) (show 16 > 0 by decide)
+  unfold nib
+  rw [and_480 W (shiftOf j) (by unfold shiftOf; omega), Nat.mod_eq_of_lt (by omega), htab j _ hj this]
+
+/-- **The projection of a statement word**: over tables built from the weights `wt`, `projV` of
+the call-data word whose first eight bytes hold `x` little-endian is the XOR of `wt b` over the
+bits `b < 64` of `x`. -/
+theorem projV_sel (htab : Tables G wt) {cd : Bytes} {a x : Nat} (h : Le8 cd a x) :
+    projV G (cdw cd a) = sel wt 64 x := by
+  have nib' : ∀ j, j < 16 → nib G (cdw cd a) j = sel (fun k => wt (4 * j + k)) 4 (x >>> (4 * j)) :=
+    fun j hj => by rw [nib_tab htab _ j hj, cdw_nibble h j hj, sel_mod]
+  have key : ∀ J, J ≤ 15 → (List.range J).foldl (fun acc i => acc ^^^ nib G (cdw cd a) (i + 1))
+      (nib G (cdw cd a) 0) = sel wt (4 * (J + 1)) x := by
+    intro J
+    induction J with
+    | zero =>
+      intro _
+      rw [List.range_zero, List.foldl_nil, nib' 0 (by decide), show 4 * (0 + 1) = 0 + 4 from rfl,
+        sel_split wt 0 4 x]
+      simp [sel]
+    | succ J ih =>
+      intro hJ
+      rw [List.range_succ, List.foldl_append, ih (by omega), List.foldl_cons, List.foldl_nil,
+        nib' (J + 1) (by omega), show 4 * (J + 1 + 1) = 4 * (J + 1) + 4 by omega, sel_split]
+  exact key 15 (by decide)
+
+end Meaning
+
+#assert_std_axioms projV_sel
 
 end Dreggference.Evm.P3OrdinaryPublic
