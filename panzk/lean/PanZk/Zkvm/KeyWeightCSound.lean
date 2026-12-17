@@ -93,6 +93,9 @@ instance instModel (env : Env) : Ops (Model env) where
   eq b n i := KeyWeight.eqIdx (vec env.x b n) i.toNat
   mono b n i := KeyWeight.mono (vec env.x b n) n.toNat i.toNat
   word := env.w
+  found _ _ _ _ _ _ _ _ := false
+  cached _ _ _ _ _ _ _ _ := 0
+  keep _ _ _ _ _ _ _ _ v := v
 
 section model
 
@@ -784,10 +787,10 @@ theorem mul_small (k a : UInt64) (hk : k.toNat ≤ 4) (ha : a.toNat < 2 ^ 30) : 
 
 /-- The compiled lane weight is `KeyWeight.laneWeight` of the lane reference
     at word `o`. -/
-theorem laneWeight_eq (o rb rn hb hn start count : UInt64) (hrn : rn.toNat < 32)
+theorem laneWeightRaw_eq (o rb rn hb hn start count : UInt64) (hrn : rn.toNat < 32)
     (hhn : hn.toNat < 2 ^ 32) (hS : start.toNat < 2 ^ 29) (hC : count.toNat < 2 ^ 31)
     (hM' : laneMag (decLane env.w o) < 2 ^ 29) :
-    (laneWeight (H := Model env) o rb rn hb hn start count : E) =
+    (laneWeightRaw (H := Model env) o rb rn hb hn start count : E) =
       KeyWeight.laneWeight (decLane env.w o) (pv env.x rb rn rn) (pv env.x hb hn hn)
         start.toNat count.toNat := by
   have hMd : env.w o = 0 ∨ 4 ≤ (env.w o).toNat ∨ (env.w (o + 2)).toNat < 2 ^ 29 := by
@@ -799,7 +802,7 @@ theorem laneWeight_eq (o rb rn hb hn start count : UInt64) (hrn : rn.toNat < 32)
     rw [← laneMag_decLane env.w o (by
       simp only [Bool.or_eq_true, beq_iff_eq, ← UInt64.toNat_inj, UInt64.reduceToNat] at h0 ⊢; omega)]
     exact hM'
-  unfold laneWeight decLane
+  unfold laneWeightRaw decLane
   have h2 : ((2 : UInt64) * start).toNat = 2 * start.toNat := mul_small 2 start (by decide) (by omega)
   have h4 : ((4 : UInt64) * start).toNat = 4 * start.toNat := mul_small 4 start (by decide) (by omega)
   have hrd : ∀ i, rd (Model env) i = env.w i := fun _ => rfl
@@ -833,6 +836,19 @@ theorem laneWeight_eq (o rb rn hb hn start count : UInt64) (hrn : rn.toNat < 32)
   split
   · rw [stride4_eq _ _ _ _ _ _ _ hrn hhn (by omega) (by omega) (by rw [o4]; omega), o4]; rfl
   · rw [mul_def, rangeSum_eq _ _ _ _ (by omega) (by omega), eqIdx_def]; rfl
+
+/-- The compiled lane weight is `KeyWeight.laneWeight` of the lane reference
+    at word `o`. At the model nothing is kept (`found` is false), so the kept
+    value is the computed one; that `key_weight.rs`'s table returns, under a
+    key, the value kept under it in the same evaluation is outside the proof,
+    as the field operations are. -/
+theorem laneWeight_eq (o rb rn hb hn start count : UInt64) (hrn : rn.toNat < 32)
+    (hhn : hn.toNat < 2 ^ 32) (hS : start.toNat < 2 ^ 29) (hC : count.toNat < 2 ^ 31)
+    (hM' : laneMag (decLane env.w o) < 2 ^ 29) :
+    (laneWeight (H := Model env) o rb rn hb hn start count : E) =
+      KeyWeight.laneWeight (decLane env.w o) (pv env.x rb rn rn) (pv env.x hb hn hn)
+        start.toNat count.toNat :=
+  laneWeightRaw_eq o rb rn hb hn start count hrn hhn hS hC hM'
 
 end model
 

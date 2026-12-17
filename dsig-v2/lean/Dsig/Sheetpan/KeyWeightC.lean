@@ -70,6 +70,10 @@ set_option autoImplicit false
 @[extern "sp_eq", never_extract] opaque cEq : UInt64 → UInt64 → UInt64 → UInt64 → UInt64
 @[extern "sp_mono", never_extract] opaque cMono : UInt64 → UInt64 → UInt64 → UInt64 → UInt64
 @[extern "sp_word", never_extract] opaque cWord : UInt64 → UInt64 → UInt64
+@[extern "sp_look", never_extract] opaque cLook :
+  UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64
+@[extern "sp_keep", never_extract] opaque cKeep :
+  UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64
 
 /-- The operations the evaluator is written over. -/
 class Ops (H : Type) where
@@ -83,6 +87,12 @@ class Ops (H : Type) where
   eq : UInt64 → UInt64 → UInt64 → H
   mono : UInt64 → UInt64 → UInt64 → H
   word : UInt64 → UInt64
+  /-- Whether a value was kept under the eight key words in this evaluation. -/
+  found : UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → Bool
+  /-- The value kept under the key. -/
+  cached : UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → H
+  /-- Keep a value under the key and return it. -/
+  keep : UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → H → H
 
 /-- A handle of the evaluation whose state the caller passes as `cx` (a
     pointer in `dsig-sheetpan`): every operation receives it, so the compiled
@@ -90,7 +100,8 @@ class Ops (H : Type) where
 def Hd (_ : UInt64) : Type := UInt64
 
 instance instHd (cx : UInt64) : Ops (Hd cx) :=
-  ⟨cMul cx, cAdd cx, cGf cx, cExt cx, cXFrob cx, cYPow cx, cCoord cx, cEq cx, cMono cx, cWord cx⟩
+  ⟨cMul cx, cAdd cx, cGf cx, cExt cx, cXFrob cx, cYPow cx, cCoord cx, cEq cx, cMono cx, cWord cx,
+    fun a b c d e f g h => cLook cx a b c d e f g h != 0xFFFFFFFFFFFFFFFF, cLook cx, cKeep cx⟩
 
 theorem sub_succ_lt {i n : UInt64} (h : i < n) : (n - (i + 1)).toNat < (n - i).toNat := by
   have h' : i.toNat < n.toNat := UInt64.lt_iff_toNat_lt.1 h
@@ -315,8 +326,8 @@ decreasing_by exact sub_succ_lt h
 @[inline] def offset (l sign mag : UInt64) : UInt64 :=
   if sign == 0 then l + mag else sub0 l mag
 
-/-- `KeyWeight.laneWeight` of the lane reference at word `o`. -/
-@[specialize] def laneWeight (o rb rn hb hn start count : UInt64) : H :=
+/-- `KeyWeight.laneWeight` of the lane reference at word `o`, computed. -/
+@[specialize] def laneWeightRaw (o rb rn hb hn start count : UInt64) : H :=
   let tag := rd H o
   let sign := rd H (o + 1)
   let mag := rd H (o + 2)
@@ -325,6 +336,16 @@ decreasing_by exact sub_succ_lt h
   else if tag == 2 then child rb rn hb hn start (offset (2 * start) sign mag) count
   else if tag == 3 then stride4 rb rn hb hn start (offset (4 * start) sign mag) count
   else rangeSum rb rn start count ⊠ eqIdx hb hn mag
+
+/-- `laneWeightRaw`, kept under its lane reference (the tag, whether the sign
+    is set, the magnitude: everything `laneWeightRaw` reads of it), vectors and
+    range: terms that read the same lane over the same range share one
+    computation. -/
+@[inline] def laneWeight (o rb rn hb hn start count : UInt64) : H :=
+  let k0 := 2 * min (rd H o) 4 + (if rd H (o + 1) == 0 then 0 else 1)
+  let k1 := rd H (o + 2)
+  if Ops.found (H := H) k0 k1 rb rn hb hn start count then Ops.cached k0 k1 rb rn hb hn start count
+  else Ops.keep k0 k1 rb rn hb hn start count (laneWeightRaw o rb rn hb hn start count)
 
 /-! ## Constants and layout -/
 
