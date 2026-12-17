@@ -187,7 +187,9 @@ fn capability_binding_distinguishes_complete_intents() {
         );
         assert_eq!(capability_target(&policy, &intent), capability_target(&policy, &changed));
     }
-    let mut other = intent.clone();
-    other.recipient.commitment_256[0] ^= 1;
-    assert_ne!(capability_target(&policy, &intent), capability_target(&policy, &other));
+    for k in 0..32 {
+        let mut other = intent.clone();
+        other.recipient.commitment_256[k] ^= 1;
+        assert_ne!(capability_target(&policy, &intent), capability_target(&policy, &other), "recipient byte {k}");
+    }
 }

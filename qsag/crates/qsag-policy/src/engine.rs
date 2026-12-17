@@ -1,7 +1,7 @@
 use super::*;
 
 use dregg_authmesh::{
-    digest50, AuthGrant, Digest50, GrantRecord, HostId, Meter, PrincipalPin, Target,
+    digest50, AuthGrant, Digest50, GrantRecord, HostId, Meter, ObjectName, PrincipalPin, Target,
 };
 use dregg_mldsa44::MLDSA44_PK_LEN;
 
@@ -143,18 +143,16 @@ pub struct AuthmeshCapability<'a> {
     pub meter: &'a mut Meter,
 }
 
-/// The Authmesh object an intent acts on: the policy, and within it the recipient, each as
-/// the first eight bytes of its 32-byte commitment (little-endian). A grant scoped to
-/// `Object(policy, recipient)` names one recipient under one policy; `Bushel(policy)` names
-/// every recipient the policy allows. Two recipients share an object only on a 64-bit
-/// collision of their commitments.
+/// The Authmesh object an intent acts on: the recipient, named by its whole 32-byte commitment,
+/// among the recipients of the policy, whose bushel word is the first eight bytes of the
+/// policy's canonical digest (little-endian). A grant scoped to `Object(policy, recipient)`
+/// names one recipient under one policy; `Bushel(policy)` names every recipient the policy
+/// allows. Two recipients share an object only when their commitments are equal; the policy
+/// word is chosen by the custody root that pins the policy.
 pub fn capability_target(policy: &TransactionPolicy, intent: &TransactionIntent) -> Target {
-    let word = |d: &[u8; 32]| {
-        let mut w = [0u8; 8];
-        w.copy_from_slice(&d[..8]);
-        u64::from_le_bytes(w)
-    };
-    (word(&policy.canonical_digest()), word(&intent.recipient.commitment_256))
+    let digest = policy.canonical_digest();
+    let bushel = u64::from_le_bytes(digest[..8].try_into().expect("eight bytes"));
+    Target::new(bushel, ObjectName::from_bytes(&intent.recipient.commitment_256).expect("32 of 50 bytes"))
 }
 
 /// The action an intent's presentation names: its whole canonical digest.
