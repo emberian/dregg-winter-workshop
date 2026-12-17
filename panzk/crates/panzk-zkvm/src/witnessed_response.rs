@@ -1,7 +1,8 @@
 //! The witness of a witnessed call's response check: the arena the response regions of the call
 //! book read (`resp_check` and its callees, Lean `PanZk.WitnessedCall.Resp.StreamIds.srcs`, ids
-//! 14 .. 42 of `RecordBook.callBook`; for a body that is one JSON document `resp_check_json` and
-//! `resp_body_json`, ids 46 and 47, [`append_response_json`]).
+//! 14 .. 42 of `RecordBook.callBook`; for a body that is one JSON document `resp_check_json` or,
+//! framed by `Content-Length`, `resp_check_json_cl`, and `resp_body_json`,
+//! [`append_response_json`]).
 //!
 //! The book checks; this module only lays out what it checks, from the response's bytes. Nothing
 //! here decides whether a response is acceptable: a layout the bytes do not support makes the
@@ -17,7 +18,9 @@
 //!   `(reason length, header list cell)`, `(chunk list cell, body advice cell)`. A header cell is
 //!   `(name length, next)` then `(value length, 0)`, two zero cells ending the list; a chunk cell is
 //!   `(size line length, data length)` then `(next, body offset)`, the last chunk's data length
-//!   `0` and its offset the body's length (Lean `ResponseHttp`).
+//!   `0` and its offset the body's length (Lean `ResponseHttp`). A response framed by
+//!   `Content-Length` has no chunk cells: its third advice cell is `(body length, body advice
+//!   cell)` and the book copies the body out of the plaintext (Lean `ResponseJsonLength`).
 //! * The body advice `adv`: `(body stream cell, body length)`; `adv + 1`: `(event list cell,
 //!   canonical stream cell)`; `adv + 2 + i` for the text reveal `i`: `(text stream cell, salt cell)`.
 //! * The public cells `pub + i`: for a shown reveal `(value stream cell, value length)`, the
@@ -91,6 +94,9 @@ pub struct ResponsePart {
     pub adv: u64,
     /// The dechunked body.
     pub body: Vec<u8>,
+    /// Whether the body is framed by `Content-Length` (else by chunks): the call's form word
+    /// picks `shape_json_cl` for it.
+    pub length_framed: bool,
     /// The first public cell (the entry's `arg1`).
     pub pub_cell: u64,
     /// What each reveal shows or commits, in order.
@@ -397,13 +403,15 @@ fn events(body: &[u8]) -> Result<Vec<Event>, SemVmError> {
     Ok(out)
 }
 
-/// The head and chunks of a chunked HTTP/1.1 response: the reason phrase's length, each header
-/// line's name and value lengths, each chunk's size line and data lengths (the last chunk's data
-/// length `0`). A witness helper: the book's own reading is what a proof establishes.
+/// The head and body of an HTTP/1.1 response: the reason phrase's length, each header line's name
+/// and value lengths, and either each chunk's size line and data lengths (the last chunk's data
+/// length `0`) or, when a header line is a `Content-Length`, no chunks and the rest of the
+/// plaintext as the body. A witness helper: the book's own reading is what a proof establishes.
 struct Framing {
     reason: usize,
     headers: Vec<(usize, usize)>,
     chunks: Vec<(usize, usize)>,
+    length_framed: bool,
     body: Vec<u8>,
 }
 
@@ -418,6 +426,7 @@ fn framing(http: &[u8]) -> Result<Framing, SemVmError> {
     let reason = crlf_at(http, 13)? - 13;
     let mut q = 15 + reason;
     let mut headers = vec![];
+    let mut length_framed = false;
     loop {
         let e = crlf_at(http, q)?;
         if e == q {
@@ -425,8 +434,12 @@ fn framing(http: &[u8]) -> Result<Framing, SemVmError> {
             break;
         }
         let nl = http[q..e].windows(2).position(|w| w == b": ").ok_or_else(|| SemVmError::InvalidProgram(format!("no colon in the header at {q}")))?;
+        length_framed |= http[q..q + nl].eq_ignore_ascii_case(b"content-length");
         headers.push((nl, e - q - nl - 2));
         q = e + 2;
+    }
+    if length_framed {
+        return Ok(Framing { reason, headers, chunks: vec![], length_framed, body: http[q..].to_vec() });
     }
     let mut chunks = vec![];
     let mut body = vec![];
@@ -437,7 +450,7 @@ fn framing(http: &[u8]) -> Result<Framing, SemVmError> {
         chunks.push((e - q, n));
         q = e + 2;
         if n == 0 {
-            return Ok(Framing { reason, headers, chunks, body });
+            return Ok(Framing { reason, headers, chunks, length_framed, body });
         }
         body.extend_from_slice(&http[q..q + n]);
         q += n + 2;
@@ -446,7 +459,8 @@ fn framing(http: &[u8]) -> Result<Framing, SemVmError> {
 
 /// The head and chunk cells of `fr` and the body stream, with the response advice `ra` (the
 /// plaintext at cell `pt`, `len` bytes) and the body advice's first cell `adv` set (Lean
-/// `ResponseStream.entryProg`, `ResponseHttp`).
+/// `ResponseStream.entryProg`, `ResponseHttp`; for a body framed by `Content-Length`,
+/// `ResponseJsonLength.entryClProg`: the third advice cell is `(body length, adv)`).
 fn head(cells: &mut Cells<'_>, fr: &Framing, ra: u64, adv: u64, pt: u64, len: usize) {
     let hcells: Vec<u64> = (0..=fr.headers.len()).map(|_| cells.alloc(2)).collect();
     for (i, &(nl, vl)) in fr.headers.iter().enumerate() {
@@ -463,14 +477,19 @@ fn head(cells: &mut Cells<'_>, fr: &Framing, ra: u64, adv: u64, pt: u64, len: us
     let bb = cells.stream(&fr.body);
     cells.set(ra, pt, len as u64);
     cells.set(ra + 1, fr.reason as u64, hcells[0]);
-    cells.set(ra + 2, ccells[0], adv);
+    if fr.length_framed {
+        cells.set(ra + 2, fr.body.len() as u64, adv);
+    } else {
+        cells.set(ra + 2, ccells[0], adv);
+    }
     cells.set(adv, bb, fr.body.len() as u64);
 }
 
 /// Append to the call arena `arena` the cells of `resp_check_json` (Lean
 /// `ResponseJsonBody`) for the response direction's plaintext `http`, laid out as a stream at cell
-/// `pt`: a chunked HTTP/1.1 response whose body is one JSON document. The advice and the head and
-/// chunk cells are [`append_response`]'s; the body advice `adv` is `(body stream, length)` and
+/// `pt`: an HTTP/1.1 response whose body, framed by chunks or by `Content-Length`
+/// ([`ResponsePart::length_framed`]), is one JSON document. The advice and the head and chunk cells
+/// are [`append_response`]'s; the body advice `adv` is `(body stream, length)` and
 /// `adv + 1` `(node, canonical stream)`: the body rewritten by the lexer ([`json_lex`], body mode:
 /// line feeds and carriage returns between tokens are whitespace) and the document's tree over it
 /// from position `0`. Nothing is revealed and the public cell is `0`.
@@ -488,7 +507,7 @@ pub fn append_response_json(arena: &mut Vec<u64>, pt: u64, http: &[u8]) -> Resul
     let cb = cells.stream(&canon);
     let node = cells.tree(&v);
     cells.set(adv + 1, node, cb);
-    Ok(ResponsePart { ra, adv, body: fr.body, pub_cell: 0, revealed: vec![] })
+    Ok(ResponsePart { ra, adv, body: fr.body, length_framed: fr.length_framed, pub_cell: 0, revealed: vec![] })
 }
 
 /// Append to the call arena `arena` (two words a cell) the response check's cells for the
@@ -500,6 +519,9 @@ pub fn append_response_json(arena: &mut Vec<u64>, pt: u64, http: &[u8]) -> Resul
 pub fn append_response(arena: &mut Vec<u64>, pt: u64, http: &[u8], reveals: &[ResponseReveal<'_>]) -> Result<ResponsePart, SemVmError> {
     let mut cells = Cells(arena);
     let fr = framing(http)?;
+    if fr.length_framed {
+        return bad("the event-stream check reads a chunked body; this response is framed by Content-Length");
+    }
     let body = &fr.body[..];
     let ra = cells.alloc(3);
     let adv = cells.alloc(2 + reveals.len());
@@ -558,7 +580,7 @@ pub fn append_response(arena: &mut Vec<u64>, pt: u64, http: &[u8], reveals: &[Re
             }
         }
     }
-    Ok(ResponsePart { ra, adv, body: fr.body.clone(), pub_cell, revealed })
+    Ok(ResponsePart { ra, adv, body: fr.body.clone(), length_framed: false, pub_cell, revealed })
 }
 
 #[cfg(test)]

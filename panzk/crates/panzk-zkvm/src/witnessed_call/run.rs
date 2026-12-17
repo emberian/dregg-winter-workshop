@@ -239,7 +239,9 @@ impl CallBounds {
 ///   `text_at` once an event and once at the end; `json_lex` once a byte of an event's data or of
 ///   a JSON body; `json_cp` once a `\u` escape (six bytes).
 /// * `call_body` once, and one of its shapes once (`shape_model`; or `shape_json` with
-///   `resp_check_json` and `resp_body_json`).
+///   `resp_check_json` and `resp_body_json`; or `shape_json_cl` with `resp_check_json_cl` and
+///   `resp_body_json`, `http_hdr_cl` once a header line and once at the blank line, `dec_run` once
+///   a digit of the body's length and once at the end).
 fn call_lanes(name: &str, p: &RunParams) -> Option<u64> {
     let b = CallBounds::of(p);
     let (n, e, c, rs) = (p.json_nodes, p.events, p.chunks, p.response_bytes);
@@ -250,7 +252,7 @@ fn call_lanes(name: &str, p: &RunParams) -> Option<u64> {
         "chunk" => b.ct_chunks,
         "rec_end" => b.records,
         "req_check" | "resp_check" | "resp_body" | "call_body" | "shape_model" | "shape_json" | "resp_check_json"
-        | "resp_body_json" => 1,
+        | "resp_body_json" | "shape_json_cl" | "resp_check_json_cl" => 1,
         "req_lits" => b.lit_rows,
         "req_runs" => p.request_runs,
         "val_commit" => b.commits,
@@ -265,7 +267,8 @@ fn call_lanes(name: &str, p: &RunParams) -> Option<u64> {
         "first_at" => e,
         "text_at" => e + 1,
         "hex_run" => c * (hex_digits(rs) + 1),
-        "http_hdr" => p.header_lines + 1,
+        "http_hdr" | "http_hdr_cl" => p.header_lines + 1,
+        "dec_run" => rs.max(1).ilog10() as u64 + 2,
         "http_chunk" => c,
         "json_lex" => rs,
         "json_cp" => rs / 6 + 1,

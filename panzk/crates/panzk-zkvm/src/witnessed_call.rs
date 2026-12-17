@@ -278,9 +278,10 @@ pub fn execute_direction(prog: &SemVmProgram, dir: Direction, secret: &[u8; 32],
 
 /// The composed book of one witnessed call (Lean `PanZk.WitnessedCall.RecordBook.callBook`): both
 /// directions' record regions, the request check, the event-stream response check (regions 14 ..
-/// 42), `call_body` (region 43) and the response shapes (`shape_model` 44, `shape_json` 45 with
-/// `resp_check_json` 46 and `resp_body_json` 47), entry `call_root`, which makes the call's row-0
-/// calls (the two automata's tables) and returns what `call_body` returns on its advice.
+/// 42), `call_body` (region 43) and the response shapes (`shape_model` 44, `shape_json` 45 and
+/// `shape_json_cl` 46 with their checks `resp_check_json`, `resp_check_json_cl`, `resp_body_json`,
+/// `http_hdr_cl`, `dec_run`), entry `call_root`, which makes the call's row-0 calls (the two
+/// automata's tables) and returns what `call_body` returns on its advice.
 pub const WITNESSED_CALL_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/witnessed_call.sembook");
 
 /// The id of the `k`-th region (in id order) named `name` in the loaded book: region ids are
@@ -328,24 +329,14 @@ impl CallReveals {
     }
 }
 
-/// How the prover reads a call's response: the shape region `call_body` runs (Lean `shape_model`,
-/// `shape_json`).
+/// How the prover reads a call's response: the shape region `call_body` runs (Lean `shape_model`;
+/// `shape_json` or `shape_json_cl`, as the response frames its body).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResponseKind {
     /// A model API's streamed messages response, its answer's text committed under `text_salt`.
     ModelApi { text_salt: [u8; 32] },
     /// A response whose body is one JSON document (a tool's answer), nothing of it revealed.
     Json,
-}
-
-impl ResponseKind {
-    /// The form word of the call advice's fourth cell: `call_body` runs `shape_model + form`.
-    fn form(&self) -> u64 {
-        match self {
-            ResponseKind::ModelApi { .. } => 0,
-            ResponseKind::Json => 1,
-        }
-    }
 }
 
 /// **What a verifier holds of a call's response** (Lean `CallHolds.RespShape`): its shape and what
@@ -457,13 +448,18 @@ pub(crate) fn append_call(
     let (resp_adv, resp_stream, resp_base) = append_direction(ar, response.secret, response.records)?;
     let (req_adv, req_stream, _) = append_direction(ar, request.secret, request.records)?;
     let lay = crate::witnessed_text::append_layout(&mut ar.0, prog.hash_kind(), blocks, salts)?;
-    let (part, shape) = match kind {
+    // the form word of the call advice's fourth cell: `call_body` runs `shape_model + form`
+    let (part, shape, form) = match kind {
         ResponseKind::ModelApi { text_salt } => {
             let part = crate::witnessed_response::append_response(&mut ar.0, resp_base, &resp_stream, &call_reveals(text_salt))?;
             let reveals = CallReveals::of(&part.revealed)?;
-            (part, RespShape::ModelApi(reveals))
+            (part, RespShape::ModelApi(reveals), 0)
         }
-        ResponseKind::Json => (crate::witnessed_response::append_response_json(&mut ar.0, resp_base, &resp_stream)?, RespShape::Json),
+        ResponseKind::Json => {
+            let part = crate::witnessed_response::append_response_json(&mut ar.0, resp_base, &resp_stream)?;
+            let form = if part.length_framed { 2 } else { 1 };
+            (part, RespShape::Json, form)
+        }
     };
     let zs = ar.cell(0, 0);
     ar.cell(0, 0);
@@ -471,7 +467,7 @@ pub(crate) fn append_call(
     ar.set(call, resp_adv, req_adv);
     ar.set(call + 1, lay, part.ra);
     ar.set(call + 2, part.pub_cell, zs);
-    ar.set(call + 3, kind.form(), 0);
+    ar.set(call + 3, form, 0);
     Ok((call, req_stream, resp_stream, shape))
 }
 

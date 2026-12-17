@@ -290,21 +290,35 @@ fn one_call_opens_both_directions_and_checks_the_request_in_one_hiding_proof() {
     );
 }
 
-/// A tool's answer: a chunked response whose body is one JSON document, pretty-printed with the
-/// line feeds, carriage returns and tabs RFC 8259 allows between tokens and an escape the lexer
-/// rewrites, in uneven records.
-fn json_session() -> ([u8; 32], Vec<Vec<u8>>, Vec<u8>) {
+/// A tool's answer: one JSON document, pretty-printed with the line feeds, carriage returns and
+/// tabs RFC 8259 allows between tokens and an escape the lexer rewrites.
+const TOOL_DOC: &str = "{\r\n\t\"id\": \"note-7\",\n  \"saved\": true,\n  \"tags\": [ \"a\", \"\\u00e9\" ],\n  \"size\": 1024\n}\n";
+
+/// The response direction carrying `http` in uneven records, then `close_notify`.
+fn sealed_response(http: &[u8]) -> ([u8; 32], Vec<Vec<u8>>) {
     let secret: [u8; 32] = core::array::from_fn(|i| (5 * i + 9) as u8);
     let mut s = Sealer::new(secret);
-    let doc = "{\r\n\t\"id\": \"note-7\",\n  \"saved\": true,\n  \"tags\": [ \"a\", \"\\u00e9\" ],\n  \"size\": 1024\n}\n";
-    let (a, b) = doc.split_at(19);
+    let (x, y) = http.split_at(61);
+    (secret, vec![s.seal(x, 23, 0), s.seal(y, 23, 3), s.seal(&[1, 0], 21, 0)])
+}
+
+/// A tool's answer in a chunked response.
+fn json_session() -> ([u8; 32], Vec<Vec<u8>>, Vec<u8>) {
+    let (a, b) = TOOL_DOC.split_at(19);
     let mut http = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
     for part in [a, b] {
         http.extend_from_slice(format!("{:x}\r\n{part}\r\n", part.len()).as_bytes());
     }
     http.extend_from_slice(b"0\r\n\r\n");
-    let (x, y) = http.split_at(61);
-    let records = vec![s.seal(x, 23, 0), s.seal(y, 23, 3), s.seal(&[1, 0], 21, 0)];
+    let (secret, records) = sealed_response(&http);
+    (secret, records, http)
+}
+
+/// A tool's answer framed by a `Content-Length` header line whose value is `length`.
+fn json_length_session(length: &str) -> ([u8; 32], Vec<Vec<u8>>, Vec<u8>) {
+    let mut http = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nContent-Length: {length}\r\nX-Id: 7\r\n\r\n").into_bytes();
+    http.extend_from_slice(TOOL_DOC.as_bytes());
+    let (secret, records) = sealed_response(&http);
     (secret, records, http)
 }
 
@@ -354,5 +368,54 @@ fn a_json_body_call_is_checked_in_one_hiding_proof_under_its_shape() {
         run.execution.activation_counts,
         bytes.len(),
         t.elapsed()
+    );
+}
+
+/// A JSON body framed by `Content-Length` runs `shape_json_cl`, with the JSON shape's root: the
+/// statement checks under `RespShape::Json`, and one hiding proof of it verifies. A length that is
+/// not the body's, or not in canonical decimal form, leaves the run without outcome `Ok`.
+#[test]
+fn a_content_length_body_call_is_checked_under_the_json_shape() {
+    let prog = call_program().unwrap();
+    let (req_secret, req_records) = request_side();
+    let blocks = layout_blocks(REQUEST_EXAMPLE_LAYOUT).unwrap();
+    let salts = run_salts(REQUEST_EXAMPLE_SALTS).unwrap();
+    let run_with = |length: &str| {
+        let (resp_secret, resp_records, http) = json_length_session(length);
+        let run = execute_call(
+            &prog,
+            CallSide { secret: &req_secret, records: &req_records },
+            CallSide { secret: &resp_secret, records: &resp_records },
+            &blocks,
+            &salts,
+            ResponseKind::Json,
+        );
+        (resp_secret, resp_records, http, run)
+    };
+    let n = TOOL_DOC.len();
+    for length in [format!("{}", n + 1), format!("{}", n - 1), format!("0{n}"), String::new()] {
+        let (.., run) = run_with(&length);
+        if let Ok(run) = run {
+            assert_ne!(run.execution.statement.outcome, SemOutcome::Ok, "Content-Length: {length:?}");
+        }
+    }
+    let (resp_secret, resp_records, http, run) = run_with(&format!("{n}"));
+    let run = run.unwrap();
+    assert_eq!(run.execution.statement.outcome, SemOutcome::Ok);
+    assert_eq!(run.response, http);
+    assert_eq!(run.shape, RespShape::Json);
+    let cats = secret_commitment(Direction::Request, &req_secret);
+    let sats = secret_commitment(Direction::Response, &resp_secret);
+    check_call_statement(&prog, &run.execution.statement, (&cats, &req_records), (&sats, &resp_records), &blocks, &RespShape::Json)
+        .unwrap();
+    let proof = prog
+        .prove(&run.execution, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(PROFILE), [0x64; 32]))
+        .unwrap();
+    prog.verify(&run.execution.statement, &proof, &SemHidingPolicy::new(PROFILE)).unwrap();
+    println!(
+        "one Content-Length JSON-body call: response {} B, lanes per region {:?}, hiding proof {} B",
+        run.response.len(),
+        run.execution.activation_counts,
+        proof.to_bytes().len()
     );
 }

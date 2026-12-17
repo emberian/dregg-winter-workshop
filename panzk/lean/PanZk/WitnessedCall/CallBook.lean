@@ -1,6 +1,6 @@
 import PanZk.WitnessedCall.RecordBook
 import PanZk.WitnessedCall.RequestRegions
-import PanZk.WitnessedCall.ResponseJsonBody
+import PanZk.WitnessedCall.ResponseJsonLength
 import PanZk.Zkvm.SemBookRow0
 
 /-! # `PanZk.WitnessedCall.CallBook` — one witnessed call as one `sem_vm` book
@@ -13,8 +13,10 @@ committed holes (`ValueCommit`: `val_commit` 12, `val_commit_block` 13), the eve
 check (`ResponseStream`, `callStreamIds`: `resp_check` 14 and its regions 15 .. 42, sharing the
 string regions and the value commitment), `call_body` (43), and the response shapes: `shape_model`
 (44, a model API's streamed messages response), `shape_json` (45, a response whose body is one
-JSON document, as a tool answers) with its check `resp_check_json` (46) and body `resp_body_json`
-(47), which share the HTTP, JSON and lexer regions of the event-stream check. The entry is
+JSON document, as a tool answers, framed by chunks) and `shape_json_cl` (46, the same framed by
+`Content-Length`), with their checks `resp_check_json` (47) and `resp_check_json_cl` (49), the body
+`resp_body_json` (48) both share, `http_hdr_cl` (50) and `dec_run` (51), which share the HTTP, JSON
+and lexer regions of the event-stream check. The entry is
 `call_root` (5), which anchors the two automata's tables and runs `call_body`; a run of calls
 (`RunBook`) anchors the tables once and runs `call_body` once a call. Region ids equal their
 positions (the loader requires it).
@@ -33,7 +35,7 @@ tables anchored, it
   `lay`), and that the request direction's stream length is the layout's request length
   (`(mem lay).2`), so the opened request is exactly the checked bytes;
 * requires that the response check's plaintext (`mem ra`) is the response direction's stream;
-* runs the shape region `shape_model + form` (`form < 2`) on the call advice, which checks the
+* runs the shape region `shape_model + form` (`form < 3`) on the call advice, which checks the
   response and returns the hash record of the response's part of the root;
 * returns the hash record of `H(H(H(respRoot ‖ reqRoot) ‖ layoutDigest) ‖ shapeRoot)`, where each
   direction's root is the book sponge's hash of the secret's commitment and the records' chain
@@ -48,6 +50,9 @@ tables anchored, it
 * `shape_json` (form `1`): `resp_check_json` on `(ra, pub)`; its root is
   `H(0⁴ ‖ H([1, 0, 0, 0] ‖ 0⁴))`. The four zero words are not a hash output unless the sponge
   has a preimage of zero, so no `shape_model` root is a `shape_json` root.
+* `shape_json_cl` (form `2`): `resp_check_json_cl` on `(ra, pub)` (`ResponseJsonLength`: the
+  response advice's third cell is `(body length, body advice)`), with `shape_json`'s root: the
+  framing is the prover's to choose, and both establish the same `readResponse` of the plaintext.
 
 A verifier holding the notary's statement, the records, the call template and the response's
 shape with its revealed values recomputes all of them (the statement's `sats_commit` /
@@ -69,10 +74,15 @@ def ridBody : Nat := 43
 /-- The shape regions, `shape_model + form` for `form < nShapes`. -/
 def ridModel : Nat := 44
 def ridJsonShape : Nat := 45
-def nShapes : Nat := 2
-/-- The JSON-document response check and its body region. -/
-def ridJsonEntry : Nat := 46
-def ridJsonBody : Nat := 47
+def ridJsonClShape : Nat := 46
+def nShapes : Nat := 3
+/-- The JSON-document response checks (chunked, `Content-Length`) and their body region. -/
+def ridJsonEntry : Nat := 47
+def ridJsonBody : Nat := 48
+def ridJsonClEntry : Nat := 49
+/-- `http_hdr_cl` and `dec_run`, the header lines of a response framed by `Content-Length`. -/
+def ridHdrCl : Nat := 50
+def ridDec : Nat := 51
 
 /-- The text and request regions' ids in the composed book. -/
 def callTextIds : TextIds := { part := 6, full := 7, table := 8 }
@@ -130,9 +140,9 @@ def shapeModelSrc : SemSrc := SP.region ridModel "shape_model" 1 do
   let (r0, r1, r2, r3) ← SP.hash64 tru [g0, g1, g2, g3, t0, t1, t2, t3]
   SP.hashAlloc tru r0 r1 r2 r3
 
-/-- `shape_json` (region 45) on the call advice `arg0`: a response whose body is one JSON document.
-Runs `resp_check_json` on `(ra, pub)` and returns the hash record of `H(0⁴ ‖ H([1, 0, 0, 0] ‖ 0⁴))`. -/
-def shapeJsonSrc : SemSrc := SP.region ridJsonShape "shape_json" 1 do
+/-- A JSON-document shape `name` at region `id` on the call advice `arg0`: runs the response check
+at `entryId` on `(ra, pub)` and returns the hash record of `H(0⁴ ‖ H([1, 0, 0, 0] ‖ 0⁴))`. -/
+def shapeJsonSrcAt (id : Nat) (name : String) (entryId : Nat) : SemSrc := SP.region id name 1 do
   let a ← SP.arg0
   let tru ← onesW
   let z ← kc 0
@@ -140,12 +150,20 @@ def shapeJsonSrc : SemSrc := SP.region ridJsonShape "shape_json" 1 do
   let (_, ra) ← SP.consRead tru a1
   let a2 ← SP.addK a 2#64
   let (pub, _) ← SP.consRead tru a2
-  let eid ← kc ridJsonEntry
+  let eid ← kc entryId
   let _ ← SP.callC tru eid ra pub []
   let one ← kc 1
   let (d0, d1, d2, d3) ← SP.hash64 tru [one, z, z, z, z, z, z, z]
   let (r0, r1, r2, r3) ← SP.hash64 tru [z, z, z, z, d0, d1, d2, d3]
   SP.hashAlloc tru r0 r1 r2 r3
+
+/-- `shape_json` (region 45): a response whose body is one JSON document, framed by chunks
+(`resp_check_json`). -/
+def shapeJsonSrc : SemSrc := shapeJsonSrcAt ridJsonShape "shape_json" ridJsonEntry
+
+/-- `shape_json_cl` (region 46): a response whose body is one JSON document, framed by
+`Content-Length` (`resp_check_json_cl`). -/
+def shapeJsonClSrc : SemSrc := shapeJsonSrcAt ridJsonClShape "shape_json_cl" ridJsonClEntry
 
 /-- `call_body` (region 43) on the call advice `arg0`: everything `call_root` does but anchor the
 tables, so a run calls it once a call (`RunBook`). -/
@@ -222,17 +240,19 @@ def callBookHead : List SemSrc :=
     scanPartSrc callTextIds, scanFullSrc callTextIds, tableSrc callTextIds.table strScanStep,
     checkSrcR callReqIds, litsSrc callReqIds, runsSrc callReqIds, commitSrc 12, commitBlockSrc 13]
 
-/-- The regions after `call_body`: the shapes and the JSON-document check. -/
+/-- The regions after `call_body`: the shapes and the JSON-document checks. -/
 def callBookTail : List SemSrc :=
-  [shapeModelSrc, shapeJsonSrc, Resp.jsonEntrySrc ridJsonEntry callStreamIds ridJsonBody,
-    Resp.jsonBodySrc ridJsonBody callStreamIds.js.val callStreamIds.lexId]
+  [shapeModelSrc, shapeJsonSrc, shapeJsonClSrc, Resp.jsonEntrySrc ridJsonEntry callStreamIds ridJsonBody,
+    Resp.jsonBodySrc ridJsonBody callStreamIds.js.val callStreamIds.lexId,
+    Resp.jsonEntryClSrc ridJsonClEntry callStreamIds ridHdrCl ridJsonBody,
+    Resp.hdrClSrc callTextIds ridDec ridHdrCl, Resp.decSrc ridDec]
 
 /-- **The book of one witnessed call.** -/
 def callBook : SemBook :=
   { name := "witnessed_call", hashKind := .turboShake12, rootMode := .arenaHashPtr,
     srcs := callBookHead ++ callStreamIds.srcs ++ [callBodySrc] ++ callBookTail }
 
-#guard callBook.srcs.map SemSrc.regionId == List.range 48
+#guard callBook.srcs.map SemSrc.regionId == List.range 52
 
 /-- Write `witnessed_call.sembook` into `outDir` once the book passes `checkBookAnchors` and
 `row0Once` at `call_root` (`CallBookFacts.callBook_anchors` proves the first), and print each
