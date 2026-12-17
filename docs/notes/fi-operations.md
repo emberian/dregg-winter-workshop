@@ -440,11 +440,20 @@ which `fi-stack deploy` now writes.
    `head -c 32 /dev/urandom > worker.prf && chmod 600 worker.prf`, and copy
    the enrolled `operator.json` (mode 0600). Start the operator with
    `DREGG_NETWORK=devnet.json DREGG_LISTEN=<bind> DREGG_OPERATOR_OFFER=<offer dir> DREGG_WORKER_PRF=worker.prf market-node operator MODEL STATE - PRICE CAPACITY JOBS`.
-   Check: `STATE/provider` names an `iroh://` endpoint; add it to the
-   roster hints file. Way back: stop the process; nothing on chain changed.
+   Check: `STATE/provider` names an `iroh://` route. Publish it in the
+   operator's endpoint record, where buyers on the registry roster find it:
+   `dreggference-node --rpc-url RPC --program-id PROGRAM enrol --keypair operator.json --route "$(awk '{print $1}' STATE/provider)" --model-id 1`
+   (with the confidential worker's `--offer-url` and `--session-url` too, if
+   the same operator serves both). Check: `enrol OK` and
+   `published_endpoint=true`; a buyer's `prepare-buy` prints
+   `Selected iroh://…` with that route. Way back: stop the process. Restart a stopped
+   operator with `market-node resume-operator MODEL STATE - PRICE CAPACITY JOBS`
+   (same route, terms and holds).
 3. A buyer needs its own wallet secret and a funded Devnet account:
    `head -c 32 /dev/urandom > buyer.prf && chmod 600 buyer.prf`, a keypair
-   `buyer.json` (0600) holding the reservation plus fees, then
+   `buyer.json` (0600) holding the reservation plus fees and the rent of the
+   verifier's proof staging account for a private spend (a few SOL; it is
+   returned after the proof), then
    `DREGG_NETWORK=devnet.json DREGG_BUYER_PRF=buyer.prf DREGG_BUYER_PAYER=buyer.json market-node buy MODEL ORDER PROMPT_CSV STEPS CAPACITY MAX_PRICE BUDGET -`.
    Check: the result reads `"funding": "pool5_deposit"` and
    `ORDER/deposit.signature` is a confirmed Devnet transaction. Way back: the
