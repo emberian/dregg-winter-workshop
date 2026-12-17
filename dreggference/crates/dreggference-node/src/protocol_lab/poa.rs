@@ -138,6 +138,7 @@ fn lab_spec(weights: &OpenModel) -> CommonsMindSpec {
         min_worker_bond: MIN_WORKER_BOND,
         treasury,
         open_weights: weights.pin(65_536, THOUGHT_TOKENS as u32, CORTEX_WINDOW),
+        tool_plan: None,
     }
 }
 

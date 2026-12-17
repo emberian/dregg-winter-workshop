@@ -61,8 +61,8 @@ fn model() -> clear_infer::Model {
 }
 
 /// The agent at genesis: 1000 in its vault, 990 of it floor, the integer model's pin, three
-/// tokens a thought; its constitution is `[7]` and its cortex empty.
-fn genesis(model: &clear_infer::Model) -> OpenAgent {
+/// tokens a thought, its tool plan `plan`; its constitution is `[7]` and its cortex empty.
+fn genesis(model: &clear_infer::Model, plan: &ToolPlan) -> OpenAgent {
     let (settle, owner, nonce) = ([0xA1; 32], [0xB2; 32], [0xC3; 32]);
     let spec = CommonsMindSpec {
         bushel_id: 9,
@@ -84,6 +84,7 @@ fn genesis(model: &clear_infer::Model) -> OpenAgent {
         min_worker_bond: 100,
         treasury: KeylessVaultTreasury { settle_dom: settle, vault_owner_pda: owner, vault_nonce: nonce, asset_mint: [0; 32], asset_decimals: 9 },
         open_weights: proved_pin(model, 65_536, 3, 6),
+        tool_plan: Some(plan.digest()),
     };
     spec.validate().unwrap();
     let vault = UserVault::opened(owner, nonce, [0; 32], 9, settle, 1000, [0, 0]).unwrap();
@@ -145,7 +146,7 @@ fn an_operatorless_agents_episode_of_tool_calls_is_sealed_and_a_fresh_receiver_c
     let plan = plan(&notes);
 
     // The keeper proves the episode's thought; the agent's host accepts the step.
-    let mut agent = genesis(&model);
+    let mut agent = genesis(&model, &plan);
     let mail = vec![vec![9u32]];
     let inbox = HostInboxAnchor {
         sealed_inbox_root: sealed_inbox_root(&mail),
@@ -155,7 +156,7 @@ fn an_operatorless_agents_episode_of_tool_calls_is_sealed_and_a_fresh_receiver_c
     let gas = WakeupKind::ExternalMail { mail_gas_escrow: 3 };
     let step = agent.keeper_step_proved(&model, KEEPER, &inbox, &mail, gas, 0, 3).unwrap();
     agent.apply(&ProvedHost { model: &model }, inbox, &step).unwrap();
-    let episode = tool_episode(&agent.spec, &step, 0).unwrap();
+    let episode = tool_episode(&agent.spec, &plan, &step, 0).unwrap();
     assert_eq!(episode.thought.len(), 3);
     eprintln!("thought {:?}", episode.thought);
 
@@ -214,10 +215,13 @@ fn an_operatorless_agents_episode_of_tool_calls_is_sealed_and_a_fresh_receiver_c
 
     // A fresh receiver: its own copy of the agent at genesis replays and accepts the keeper step,
     // reads the episode from it, and checks the journal against the plan it pins.
-    let mut fresh = genesis(&model);
+    let mut fresh = genesis(&model, &plan);
     fresh.apply(&ProvedHost { model: &model }, inbox, &step).unwrap();
-    let read = tool_episode(&fresh.spec, &step, 0).unwrap();
+    let read = tool_episode(&fresh.spec, &plan, &step, 0).unwrap();
     assert_eq!(read, episode);
+    // A plan the spec does not pin gives no episode.
+    let wider = ToolPlan { cap: 1000, ..plan.clone() };
+    assert!(tool_episode(&fresh.spec, &wider, &step, 0).is_none());
     for r in receipts.iter().flatten() {
         assert_eq!(PqtlsnWitness::pins(r).unwrap(), seats);
     }

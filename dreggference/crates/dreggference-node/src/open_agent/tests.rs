@@ -54,6 +54,7 @@ fn genesis(weights: &OpenModel, constitution: &[u32], cortex: &[u32]) -> OpenAge
         min_worker_bond: 100,
         treasury,
         open_weights: weights.pin(65_536, 3, 6),
+        tool_plan: None,
     };
     spec.validate().unwrap();
     let vault = UserVault::opened(OWNER, NONCE, [0; 32], 9, SETTLE, 1000, [0, 0]).unwrap();
