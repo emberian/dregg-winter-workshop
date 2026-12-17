@@ -5600,6 +5600,7 @@ name = "panzk-zkvm"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "blst",
  "dark-pouw",
  "dregg-authmesh",
  "dregg-id",
@@ -5614,6 +5615,7 @@ dependencies = [
  "dsig-keccak-gkr",
  "dsig-realcrypto",
  "dsig-sheetpan",
+ "dsig-sidecar",
  "dsig-slab",
  "dsig-solana-wire",
  "dsig-twist",
