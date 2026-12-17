@@ -24,6 +24,13 @@ whose sums stay below `2^64`), the compiled range sum is
 `KeyWeight.stride4` (`stride4_eq`), and so the lane weight of every lane
 reference is `KeyWeight.laneWeight` of the reference its words decode to
 (`laneWeight_eq`, `decLane`).
+
+The rest of the chain: `KeyWeightCDecode` (the decoded key `decKey` and
+the small kernels), `KeyWeightCWord`, `KeyWeightCExt`, `KeyWeightCLink`,
+`KeyWeightCTr` (each contribution), `KeyWeightCShape` (the shapes and
+`KeySmall`), `KeyWeightCKey` (`point_eq`) and `KeyWeightCMain`
+(`compiled_eq`: the three exports' bodies are `Key.draws`,
+`Key.correction` and `Key.weight` of the decoded key at `Key.point`).
 -/
 
 namespace PanZk.Zkvm.KeyWeightCSound
