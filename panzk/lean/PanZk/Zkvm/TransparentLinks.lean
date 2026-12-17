@@ -254,8 +254,8 @@ def bitsPoint (value vars : Nat) : VM (List V) :=
   (List.range vars).mapM fun i => const (if value.testBit i then 1 else 0)
 
 /-- `Layout::lift`: the table point of a segment point. -/
-def lift (L : Link) (s : Seg) (pt : List V) : VM (List V) := do
-  return pt ++ (← bitsPoint s.sel (L.bitVars - s.vars))
+def lift (bitVars : Nat) (s : Seg) (pt : List V) : VM (List V) := do
+  return pt ++ (← bitsPoint s.sel (bitVars - s.vars))
 
 /-! ## Claim batches -/
 
@@ -298,12 +298,12 @@ def SegClaims.weightEval (g : SegClaims) (beta : V) (x : List V) : VM V := do
 /-- `PointerLinkCo::verify_batch_in`: the batching challenge, the degree-2
 sum-check over the free variables, the segment's value at its end and the
 check `reduced + value · W~(x) = 0`. Returns the table claim. -/
-def verifyBatch (L : Link) (g : SegClaims) : VM (List V × V) := do
+def verifyBatch (bitVars : Nat) (g : SegClaims) : VM (List V × V) := do
   let beta ← challenge
   let (x, reduced) ← verifyRounds (← g.target beta) g.freeVars 2
   let value ← recv1
   assertZero (← add reduced (← mul value (← g.weightEval beta x)))
-  return (← lift L g.seg (g.point x), value)
+  return (← lift bitVars g.seg (g.point x), value)
 
 /-! ## The verifier's parts -/
 
@@ -468,7 +468,7 @@ def sharedVerify (L : Link) (groups : List (SegClaims × SegClaims)) : VM (List 
       let x := point.drop (n - g.freeVars)
       let weight ← mul ((mixes.lookup j).getD 0) (← g.weightEval (coins.getD j 0) x)
       claim ← add claim (← mul value weight)
-      claims := claims ++ [(← lift L g.seg (g.point x), value)]
+      claims := claims ++ [(← lift L.bitVars g.seg (g.point x), value)]
   assertZero claim
   return claims
 
@@ -487,7 +487,7 @@ def verify (L : Link) : VM Unit := do
   assertZero (← add reduced (← mul access mR))
   let mut claims := []
   for g in targetClaims L c r tVals do
-    claims := claims ++ [← verifyBatch L g]
+    claims := claims ++ [← verifyBatch L.bitVars g]
   let shares ← L.hosts.mapM fun _ => recv 2
   assertZero (← sum (access :: shares.map (·.getD 0 0)))
   assertZero (← sum (rv :: shares.map (·.getD 1 0)))
@@ -507,8 +507,8 @@ def verify (L : Link) : VM Unit := do
     if L.shared then
       pending := pending ++ [(host, ptr)]
     else
-      claims := claims ++ [← verifyBatch L host]
-      claims := claims ++ [← verifyBatch L ptr]
+      claims := claims ++ [← verifyBatch L.bitVars host]
+      claims := claims ++ [← verifyBatch L.bitVars ptr]
   if L.shared then
     claims := claims ++ (← sharedVerify L pending)
   for (pt, value) in claims do
