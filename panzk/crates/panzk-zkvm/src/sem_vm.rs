@@ -358,7 +358,7 @@ pub enum SemVmError {
 // ------------------------------------------------------------------------------------------------
 
 /// Canonical magic for Lean-emitted `SemVm` region books.
-pub const SEM_BOOK_MAGIC: [u8; 4] = *b"SVB6";
+pub const SEM_BOOK_MAGIC: [u8; 4] = *b"SVB7";
 
 /// Magic of a Lean-emitted entry layout (`SemVmRegionsEmit.encodeSemEntry`).
 pub const SEM_ENTRY_MAGIC: [u8; 4] = *b"SVE1";
@@ -386,65 +386,65 @@ pub const ENTRY_ARENAHASH_OBLIVIOUS_SHA256: &str = "2b01a7f375fdd6c254b42667f97b
 
 /// Lean-emitted `SVB3` region books (`PanZk.Zkvm.SemVmRegionsEmit.allSemBookArtifacts`).
 pub const RECURSIVE_TREE_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/recursive_tree.sembook");
-pub const RECURSIVE_TREE_SEMBOOK_SHA256: &str = "08ef94822d2ed4a40b08a657708b6af3e3e84345ed715fca13939ddcd43cf24c";
+pub const RECURSIVE_TREE_SEMBOOK_SHA256: &str = "7832e4ec78e2b8185e1a42fdca914e19a943210ab0dc79350e50579780913908";
 
 pub const LAZY_MERKLE_LOOP_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/lazy_merkle_loop.sembook");
-pub const LAZY_MERKLE_LOOP_SEMBOOK_SHA256: &str = "cf0d37ae5d74b153aa490b06b097fe0c60c648a54f836f825fc7d0c2a87d9587";
+pub const LAZY_MERKLE_LOOP_SEMBOOK_SHA256: &str = "62d0f0bcd999169bd8f5bfa180325a31d9f3dc6c3f24990a5d0e869cf7bcdcf3";
 
 pub const DYNAMIC_DISPATCH_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/dynamic_dispatch.sembook");
-pub const DYNAMIC_DISPATCH_SEMBOOK_SHA256: &str = "7eecf7380abb85ab640076fedafe4d8b567d956de30ef2a35c29ca1b1eac43e7";
+pub const DYNAMIC_DISPATCH_SEMBOOK_SHA256: &str = "cf29464db7db3af1bc338cda3d785337a2b5d5597cedc13ceae7cf68b05d06c5";
 
 pub const GUARDED_TRAP_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/guarded_trap.sembook");
-pub const GUARDED_TRAP_SEMBOOK_SHA256: &str = "8a98376a0ef07c8dc34762b9ccf45911ed1b036e2f45c39540ddb7d4322e6c3e";
+pub const GUARDED_TRAP_SEMBOOK_SHA256: &str = "795bdd9c3dd2d483c121c1e1575cbee203480d680a238ec43101c0b8b5b6b3c0";
 
 pub const SKEWED_MULTI_REGION_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/skewed_multi_region.sembook");
-pub const SKEWED_MULTI_REGION_SEMBOOK_SHA256: &str = "a23929c790e9b77f861d31ad3a1ed2399614960cd5d51c147d29c199977ec7ff";
+pub const SKEWED_MULTI_REGION_SEMBOOK_SHA256: &str = "4d65e31e7cd31f2c8848f3788ba5d506ffb5e38c03dbe088611d61c73eaf347c";
 
 pub const OBLIVIOUS_BRANCH_LOOP_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/oblivious_branch_loop.sembook");
-pub const OBLIVIOUS_BRANCH_LOOP_SEMBOOK_SHA256: &str = "a6bccc7397126f3aa68815327e090c3eccd25907776f493116234f3e486c7441";
+pub const OBLIVIOUS_BRANCH_LOOP_SEMBOOK_SHA256: &str = "3e318af516284b8d5546a5e9509f8493fe129071b85d78634ecdd7a810ef70ee";
 
 pub const SECRET_TRIP_COUNT_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/secret_trip_count.sembook");
-pub const SECRET_TRIP_COUNT_SEMBOOK_SHA256: &str = "2e306e38085ea1661e92de4333fca386d175815bb3eed73783340e9524802739";
+pub const SECRET_TRIP_COUNT_SEMBOOK_SHA256: &str = "f9101895571a2b18c4da442190beca886c384eb500c97cf17d4b6243949c7f63";
 
 pub const SUMCHECK_ROUNDS_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/sumcheck_rounds.sembook");
-pub const SUMCHECK_ROUNDS_SEMBOOK_SHA256: &str = "580c17b45b273ad709c467c0d7f8b0a3962b5c5e11faba04e7b0e6a8208fded2";
+pub const SUMCHECK_ROUNDS_SEMBOOK_SHA256: &str = "a26edcddb93c45e1110e5c1f002efc88a4eddfa5fceac7ec94bf55f324d6db49";
 
 pub const LAZY_MERKLE_ADJACENT_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/lazy_merkle_adjacent.sembook");
-pub const LAZY_MERKLE_ADJACENT_SEMBOOK_SHA256: &str = "54144302e6df02fed0e5057028a4b0bd7b3a93e82e951eff401584abd200fc46";
+pub const LAZY_MERKLE_ADJACENT_SEMBOOK_SHA256: &str = "d3879e0cd048348675528a340623a09ac3a602c046b2070626e7e9d8032110f1";
 
 pub const SUMCHECK_ROUNDS_ADJACENT_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/sumcheck_rounds_adjacent.sembook");
-pub const SUMCHECK_ROUNDS_ADJACENT_SEMBOOK_SHA256: &str = "52f80f5fbae00d1c49194768398dd4dc664bd8367f06c026521fbd1bd9f374c7";
+pub const SUMCHECK_ROUNDS_ADJACENT_SEMBOOK_SHA256: &str = "f6102a21039e2a196e3b1507f0d6e1ab7992776199a7250350ef2927f4ae59f8";
 
 pub const PERM_CHAIN_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/perm_chain.sembook");
-pub const PERM_CHAIN_SEMBOOK_SHA256: &str = "79a50b2eb363029d6b1764afb26d07bb9a38f58c323688c67fa7b00401d0e7ea";
+pub const PERM_CHAIN_SEMBOOK_SHA256: &str = "400e0c7e34320159350bc14f3393156e20b57e342b5aa3e91955b69175d49369";
 
 pub const LAZY_MERKLE_CARRIED_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/lazy_merkle_carried.sembook");
-pub const LAZY_MERKLE_CARRIED_SEMBOOK_SHA256: &str = "ca5941e12586795f3007146040629b649d9a5dba9472b3acae9481c097e2d22d";
+pub const LAZY_MERKLE_CARRIED_SEMBOOK_SHA256: &str = "1ff39e976ace7ab448b0d95c46fc8633f7e8f08971701a3276ac578019f13cd8";
 
 pub const DIGEST50_CLIMB_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/digest50_climb.sembook");
-pub const DIGEST50_CLIMB_SEMBOOK_SHA256: &str = "b143e5421809d0493cf5ad3c98d421728975378e343539774752d51d24bd6f53";
+pub const DIGEST50_CLIMB_SEMBOOK_SHA256: &str = "82b8e0493679c4d20e74479e6b25ec2a7a69ce37dccb2c83267105d11a6f349a";
 
 pub const FC_BUTTERFLY_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/fc_butterfly.sembook");
-pub const FC_BUTTERFLY_SEMBOOK_SHA256: &str = "8016476ebddc03d319bb156ac0ff66b315f9cb1972852bf21378a6257c62807c";
+pub const FC_BUTTERFLY_SEMBOOK_SHA256: &str = "e4614bae27b37e9e1856b4875d815fb2584296030ce90e2234fce7634348591a";
 
 pub const FC_BUTTERFLY_ROWS_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/fc_butterfly_rows.sembook");
-pub const FC_BUTTERFLY_ROWS_SEMBOOK_SHA256: &str = "3f7940346b116fca544637da2b2bc5e4dfdfb407ca83faac3cdeba0fb08613f6";
+pub const FC_BUTTERFLY_ROWS_SEMBOOK_SHA256: &str = "5ada685edd778cca317251dab0f05acd0331f1150ad81cf12dd0ab603841387d";
 
 pub const STATIC_READS_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/static_reads.sembook");
-pub const STATIC_READS_SEMBOOK_SHA256: &str = "8f998658107ad32f74015bbb3d572044dcb28226af3e89f32a725e77b0b82c38";
+pub const STATIC_READS_SEMBOOK_SHA256: &str = "5ac2eeeeaa2599f9ca81982cfceb9bbfa472ca1c0ce11b26c9326c602c320fb7";
 
 pub const CHACHA20_BLOCK_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/chacha20_block.sembook");
-pub const CHACHA20_BLOCK_SEMBOOK_SHA256: &str = "bba627453a093ab6d6985dea6f2d7096d4a8ab38c787ec61d4cec5814f95f7cc";
+pub const CHACHA20_BLOCK_SEMBOOK_SHA256: &str = "fc2d9939eea030236e236fd282ad19204028989f563959ca3aafc03242dea7ee";
 
 /// The Bushel tab escrow step as a state book (Lean `PanZk.Zkvm.SemVmTabTurn.tabTurnStateBook`;
 /// its digest is the line of `artifacts/sem_vm/state_book_digests.txt`).
 pub const TAB_TURN_SEMSTATE: &[u8] = include_bytes!("../artifacts/sem_vm/tab_turn.semstate");
-pub const TAB_TURN_SEMSTATE_SHA256: &str = "6ef9963f4a79f09c913703d754a39fb6b82f6f9ac6a1c7a21159dd933d55a179";
+pub const TAB_TURN_SEMSTATE_SHA256: &str = "0b73ecd578b476b36c201136bc974aafcfbda58e8e9f1f875d4e186b597318e8";
 
 /// `n` Bushel tab escrow calls under one context as a state book (Lean
 /// `PanZk.Zkvm.SemVmTabBatch.tabBatchStateBook`; digest line in `state_book_digests.txt`).
 pub const TAB_BATCH_SEMSTATE: &[u8] = include_bytes!("../artifacts/sem_vm/tab_batch.semstate");
-pub const TAB_BATCH_SEMSTATE_SHA256: &str = "02ed54c3255639ca3e9ac5a6c7c32be456ee65322108a5ed8061890050b2c182";
+pub const TAB_BATCH_SEMSTATE_SHA256: &str = "e44049b34bc73425d520426523dd685978afbfc30a9105be08bb85a8cd5ada8a";
 
 fn sha256_hex(bytes: &[u8]) -> String {
     sha256(bytes).iter().map(|b| format!("{b:02x}")).collect()
@@ -1132,7 +1132,7 @@ fn decode_entry(bytes: &[u8], root_mode: StateRootMode, oblivious: bool) -> Resu
 /// Magic of a Lean-emitted state entry (`SemVmState.encodeStateEntry`).
 pub const SEM_STATE_ENTRY_MAGIC: [u8; 4] = *b"SVE2";
 
-/// Magic of a Lean-emitted state book (`SemVmState.encodeStateBook`): an `SVB6` book and its two
+/// Magic of a Lean-emitted state book (`SemVmState.encodeStateBook`): an `SVB7` book and its two
 /// state entries (plain, oblivious).
 pub const SEM_STATE_BOOK_MAGIC: [u8; 4] = *b"SVS1";
 
@@ -1969,6 +1969,106 @@ impl<'a> ByteReader<'a> {
         }
         (0..n).map(|_| self.port(wc)).collect()
     }
+    /// A bitmap of `n` bits, least significant first; bits past `n` must be clear.
+    fn bitmap(&mut self, n: usize) -> Result<Vec<bool>, SemVmError> {
+        let raw = self.take(n.div_ceil(8))?;
+        let bits: Vec<bool> = (0..raw.len() * 8).map(|i| raw[i / 8] >> (i % 8) & 1 == 1).collect();
+        if bits[n..].contains(&true) {
+            return Err(SemVmError::Codec);
+        }
+        Ok(bits[..n].to_vec())
+    }
+}
+
+/// A region's word circuit as a book holds it (Lean `encodeRegionCircuit`), written out as the
+/// `WPRG` v1 bytes it stands for: the zero constants the bitmap leaves out are put back.
+fn region_circuit_wprg(b: &[u8]) -> Result<Vec<u8>, SemVmError> {
+    let mut rd = ByteReader { b, pos: 0 };
+    let mut hdr = [0usize; 7];
+    for h in &mut hdr {
+        *h = rd.u32()?;
+    }
+    let [_, _, _, _, n_and, n_mul, total] = hdr;
+    let lins = n_and.checked_mul(3).and_then(|a| n_mul.checked_mul(4).and_then(|m| a.checked_add(m))).ok_or(SemVmError::Codec)?;
+    if lins > b.len() {
+        return Err(SemVmError::Codec);
+    }
+    let nonzero = rd.bitmap(lins)?;
+    let mut out = Vec::with_capacity(36 + 12 * lins + 6 * total);
+    out.extend_from_slice(b"WPRG");
+    out.extend_from_slice(&1u32.to_le_bytes());
+    for h in hdr {
+        out.extend_from_slice(&(h as u32).to_le_bytes());
+    }
+    for nz in nonzero {
+        let c = if nz {
+            let c = rd.u64()?;
+            if c == 0 {
+                return Err(SemVmError::Codec);
+            }
+            c
+        } else {
+            0
+        };
+        out.extend_from_slice(&c.to_le_bytes());
+    }
+    let rest_len = (lins + 1).checked_mul(4).and_then(|o| total.checked_mul(6).and_then(|t| o.checked_add(t))).ok_or(SemVmError::Codec)?;
+    out.extend_from_slice(rd.take(rest_len)?);
+    if rd.pos != b.len() {
+        return Err(SemVmError::Codec);
+    }
+    Ok(out)
+}
+
+/// A region's field system as a book holds it (Lean `encodeFieldSystem`), written out as the
+/// `BXPR` v2 bytes of the same `BinExtSystem`: the zero row constants the bitmap leaves out and
+/// the unit coefficients of terms whose flag bit is clear are put back.
+fn field_system_bxpr(b: &[u8]) -> Result<Vec<u8>, SemVmError> {
+    const EXT: usize = 40;
+    let mut rd = ByteReader { b, pos: 0 };
+    let (slot_vars, rows, terms) = (rd.u32()?, rd.u32()?, rd.u32()?);
+    let lins = rows.checked_mul(3).ok_or(SemVmError::Codec)?;
+    if lins > b.len() || terms > b.len() {
+        return Err(SemVmError::Codec);
+    }
+    let mut out = Vec::with_capacity(20 + 4 * (lins + 1) + EXT * lins + (6 + EXT) * terms);
+    out.extend_from_slice(b"BXPR");
+    for v in [2, slot_vars, rows, terms] {
+        out.extend_from_slice(&(v as u32).to_le_bytes());
+    }
+    out.extend_from_slice(rd.take((lins + 1) * 4)?);
+    let zero = [0u8; EXT];
+    let mut one = [0u8; EXT];
+    one[0] = 1;
+    for nz in rd.bitmap(lins)? {
+        if nz {
+            let c = rd.take(EXT)?;
+            if c == zero {
+                return Err(SemVmError::Codec);
+            }
+            out.extend_from_slice(c);
+        } else {
+            out.extend_from_slice(&zero);
+        }
+    }
+    for _ in 0..terms {
+        out.extend_from_slice(rd.take(4)?);
+        let ft = u16::from_le_bytes(rd.take(2)?.try_into().unwrap());
+        out.extend_from_slice(&(ft & 0x7fff).to_le_bytes());
+        if ft & 0x8000 != 0 {
+            let c = rd.take(EXT)?;
+            if c == one {
+                return Err(SemVmError::Codec);
+            }
+            out.extend_from_slice(c);
+        } else {
+            out.extend_from_slice(&one);
+        }
+    }
+    if rd.pos != b.len() {
+        return Err(SemVmError::Codec);
+    }
+    Ok(out)
 }
 
 /// The shape a link reads: an indexed coordinate or none, and `cols` looked-up words.
@@ -1981,7 +2081,7 @@ fn check_ports(ports: &[LinkPort], indexed: bool, cols: usize, name: &str, kind:
     Ok(())
 }
 
-/// Read a region's field block: empty `BXPR` bytes mean none (and slot base `0`, no field effect).
+/// Read a region's field block: an empty field system means none (and slot base `0`, no field effect).
 /// Checks shape only: the block is aligned in the lane, and each field effect names a row whose
 /// `C` side holds its slot; its words are the slot's limbs and every other slot the row names.
 /// `named` marks the lane's words that a word row, the record, an effect other than a field row
@@ -2002,7 +2102,7 @@ fn load_field_block(
         }
         return Ok(None);
     }
-    let system = BinExtSystem::from_bytes(bx).ok_or(SemVmError::Codec)?;
+    let system = BinExtSystem::from_bytes(&field_system_bxpr(bx)?).ok_or(SemVmError::Codec)?;
     let mut fb = FieldBlock { slot_base, body_words: 0, live_slots: 0, system };
     let bw = fb.block_words();
     if !slot_base.is_multiple_of(bw) || slot_base + bw > wc {
@@ -2181,7 +2281,7 @@ impl HiddenCoprocessors<'_> {
 }
 
 impl SemVmProgram {
-    /// Canonical book name decoded from `SVB6`.
+    /// Canonical book name decoded from `SVB7`.
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -2196,7 +2296,7 @@ impl SemVmProgram {
         self.hash_kind
     }
 
-    /// State-root settlement mode decoded from `SVB6`.
+    /// State-root settlement mode decoded from `SVB7`.
     pub fn root_mode(&self) -> StateRootMode {
         self.root_mode
     }
@@ -2233,7 +2333,7 @@ impl SemVmProgram {
         Ok(())
     }
     /// The name a statement gives this program: `TurboSHAKE256` ([`DOMAIN_SEM_BOOK`]) of the
-    /// Lean-emitted `SVB6` bytes it was decoded from, at the width of the commitment's digest
+    /// Lean-emitted `SVB7` bytes it was decoded from, at the width of the commitment's digest
     /// (Lean `SemVmBookDigest.bookDigest`). It is computed once, when the book is loaded; a
     /// proof's transcript absorbs it in place of the description ([`Self::statement_bytes`]), no
     /// verifier hashes a region, and the word, field and link coprocessors absorb no description
@@ -2347,7 +2447,7 @@ impl SemVmProgram {
         self
     }
 
-    /// Decode a canonical Lean-emitted `SVB6` region book (`PanZk.Zkvm.SemVmRegionsEmit.encodeSemBook`),
+    /// Decode a canonical Lean-emitted `SVB7` region book (`PanZk.Zkvm.SemVmRegionsEmit.encodeSemBook`),
     /// loading every region's constraint system strictly through [`WordCircuitBundle::from_lean_wprg_bytes`].
     /// A region is its circuit, its record words, its effects and its exec, arena and hash ports;
     /// the witness schedule is staged at the effects, and the `en = 0` padding lane is run once and
@@ -2357,7 +2457,7 @@ impl SemVmProgram {
         if rd.take(4)? != SEM_BOOK_MAGIC {
             return Err(SemVmError::Codec);
         }
-        if rd.u32()? != 6 {
+        if rd.u32()? != 7 {
             return Err(SemVmError::Codec);
         }
         let book_name = rd.string()?;
@@ -2391,8 +2491,8 @@ impl SemVmProgram {
             if cost == 0 {
                 return Err(SemVmError::InvalidProgram(format!("region '{name}' fuel cost must be >= 1")));
             }
-            let wprg = rd.bytes()?;
-            let bundle = WordCircuitBundle::from_lean_wprg_bytes(wprg)
+            let wprg = region_circuit_wprg(rd.bytes()?)?;
+            let bundle = WordCircuitBundle::from_lean_wprg_bytes(&wprg)
                 .map_err(|e| SemVmError::InvalidProgram(format!("region '{name}' invalid Lean WPRG: {e:?}")))?;
             bundle
                 .validate()
@@ -2681,7 +2781,7 @@ impl SemVmProgram {
     }
 
     /// Decode a Lean-emitted `SVS1` state book (`PanZk.Zkvm.SemVmState.encodeStateBook`): an
-    /// `SVB6` book whose root mode is `ArenaHashPtr`, and its plain and oblivious state entries.
+    /// `SVB7` book whose root mode is `ArenaHashPtr`, and its plain and oblivious state entries.
     /// The program's digest is of the whole `SVS1` bytes, so a statement binds the entry (the
     /// widths of the public arguments and outputs, and that `pre_root` is carried into the book)
     /// with the regions.
@@ -2882,7 +2982,7 @@ impl SemVmProgram {
     fn from_pinned_sembook(bytes: &[u8], expected_sha256: &str, label: &str) -> Result<Self, SemVmError> {
         if sha256_hex(bytes) != expected_sha256 {
             return Err(SemVmError::InvalidProgram(format!(
-                "pinned Lean SVB6 book '{label}' SHA-256 mismatch"
+                "pinned Lean SVB7 book '{label}' SHA-256 mismatch"
             )));
         }
         Self::from_lean_book_bytes(bytes)
@@ -8728,10 +8828,104 @@ mod tests {
         assert!(program.validate_shape(&shape, true).is_err());
     }
 
+    /// A book holds each region's circuit and field system with zero constants and unit
+    /// coefficients written as bits (Lean `encodeRegionCircuit`, `encodeFieldSystem`); the
+    /// expanders put them back as the `WPRG` v1 and `BXPR` v2 bytes of the same system, and refuse
+    /// a second spelling of it: a flagged constant that is zero, a flagged coefficient that is one,
+    /// a bitmap bit past the end, trailing bytes.
+    #[test]
+    fn book_region_encodings_expand_to_the_canonical_systems() {
+        let mut c = vec![];
+        for v in [4u32, 1, 2, 1, 1, 0, 1] {
+            c.extend_from_slice(&v.to_le_bytes());
+        }
+        c.push(0b010);
+        c.extend_from_slice(&7u64.to_le_bytes());
+        for v in [0u32, 0, 1, 1] {
+            c.extend_from_slice(&v.to_le_bytes());
+        }
+        c.extend_from_slice(&3u32.to_le_bytes());
+        c.extend_from_slice(&[0, 0]);
+        let w = region_circuit_wprg(&c).unwrap();
+        assert_eq!(&w[..8], b"WPRG\x01\x00\x00\x00");
+        assert_eq!(w.len(), 36 + 3 * 8 + 4 * 4 + 6);
+        assert_eq!(&w[36..44], &[0u8; 8]);
+        assert_eq!(u64::from_le_bytes(w[44..52].try_into().unwrap()), 7);
+        let mut past = c.clone();
+        past[28] |= 0b1000;
+        assert!(region_circuit_wprg(&past).is_err());
+        let mut zero = c.clone();
+        zero[29..37].copy_from_slice(&0u64.to_le_bytes());
+        assert!(region_circuit_wprg(&zero).is_err());
+        let mut long = c.clone();
+        long.push(0);
+        assert!(region_circuit_wprg(&long).is_err());
+
+        let ext = |b: u8| {
+            let mut e = [0u8; 40];
+            e[0] = b;
+            e
+        };
+        let mut f = vec![];
+        for v in [1u32, 1, 2, 0, 1, 1, 2] {
+            f.extend_from_slice(&v.to_le_bytes());
+        }
+        f.push(0b100);
+        f.extend_from_slice(&ext(2));
+        f.extend_from_slice(&0u32.to_le_bytes());
+        f.extend_from_slice(&3u16.to_le_bytes());
+        f.extend_from_slice(&1u32.to_le_bytes());
+        f.extend_from_slice(&0x8000u16.to_le_bytes());
+        f.extend_from_slice(&ext(5));
+        let x = field_system_bxpr(&f).unwrap();
+        let sys = BinExtSystem::from_bytes(&x).expect("canonical BXPR v2");
+        assert_eq!(sys.to_bytes(), x);
+        assert_eq!((x[36 + 80], x[36 + 120 + 6], x[36 + 120 + 46 + 6]), (2, 1, 5));
+        let mut unit = f.clone();
+        let at = f.len() - 40;
+        unit[at..].copy_from_slice(&ext(1));
+        assert!(field_system_bxpr(&unit).is_err());
+        let mut zc = f.clone();
+        zc[29..69].copy_from_slice(&ext(0));
+        assert!(field_system_bxpr(&zc).is_err());
+    }
+
+    /// Every book `scripts/emit-all` writes loads through the one loader: the `.sembook` files
+    /// under this crate's `artifacts/` and `tests/`, the zkLean benchmark's, the market reserve
+    /// book, and the `.semstate` state books.
+    #[test]
+    fn every_emitted_book_loads() {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if matches!(p.extension().and_then(|x| x.to_str()), Some("sembook" | "semstate")) {
+                    out.push(p);
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut books = Vec::new();
+        for d in ["artifacts", "tests", "../../benchmarks/zklean_reproducible", "../../../dreggference/crates/dreggference-node/src/market/mandate"] {
+            walk(&root.join(d), &mut books);
+        }
+        assert!(books.len() >= 80, "found {} books", books.len());
+        for p in &books {
+            let bytes = std::fs::read(p).unwrap();
+            let loaded = if p.extension().unwrap() == "semstate" {
+                SemVmProgram::from_lean_state_book_bytes(&bytes).map(|_| ())
+            } else {
+                SemVmProgram::from_lean_book_bytes(&bytes).map(|_| ())
+            };
+            assert!(loaded.is_ok(), "{} does not load: {:?}", p.display(), loaded.err());
+        }
+    }
+
     #[test]
     fn runtime_book_truncated_count_headers_return_codec() {
         let mut rd = ByteReader { b: GUARDED_TRAP_SEMBOOK, pos: 0 };
-        rd.take(8).unwrap(); // SVB6 magic and version
+        rd.take(8).unwrap(); // SVB7 magic and version
         rd.bytes().unwrap(); // name
         rd.take(2).unwrap(); // sponge and root mode
         let regions_at = rd.pos;
@@ -8794,7 +8988,7 @@ mod tests {
         short[base_at + 4..base_at + 8].copy_from_slice(&((bx_len - 6) as u32).to_le_bytes());
         short.truncate(short.len() - 6);
         assert!(matches!(SemVmProgram::from_lean_book_bytes(&short), Err(SemVmError::Codec)));
-        // Verify all 8 Lean-emitted SVB6 region books load & validate cleanly.
+        // Verify all 8 Lean-emitted SVB7 region books load & validate cleanly.
         assert_eq!(SemVmProgram::embedded_recursive_tree().unwrap().regions.len(), 3);
         assert_eq!(SemVmProgram::embedded_lazy_merkle_loop(HashSpongeKind::Keccak256).unwrap().regions.len(), 1);
         let disp = SemVmProgram::embedded_dynamic_dispatch_book().unwrap();
@@ -8806,7 +9000,7 @@ mod tests {
         assert_eq!(SemVmProgram::embedded_secret_trip_count_oblivious().unwrap().regions.len(), 2);
         assert_eq!(sc.regions.len(), 1);
 
-        // Negative controls: truncated SVB6, bad magic, and tampered WPRG byte rejected.
+        // Negative controls: truncated SVB7, bad magic, and tampered WPRG byte rejected.
         assert!(SemVmProgram::from_lean_book_bytes(&GUARDED_TRAP_SEMBOOK[..GUARDED_TRAP_SEMBOOK.len() - 1]).is_err());
         let mut bad_magic = GUARDED_TRAP_SEMBOOK.to_vec();
         bad_magic[0] ^= 0xFF;
