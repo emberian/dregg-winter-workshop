@@ -163,7 +163,7 @@ fn tooth_cli_init_serve_set_mint_attenuate_forward_revoke() {
 
     // Invalid UTF-8 in `--token-file` fails cleanly without echoing raw bytes.
     let bad_token_file = dir.path().join("bad-token.bin");
-    std::fs::write(&bad_token_file, b"kgm_secret\xff\xfesuffix").unwrap();
+    std::fs::write(&bad_token_file, b"kga_secret\xff\xfesuffix").unwrap();
     let bad_out = run(
         keygate(&state)
             .args(["forward", "service", "gh", "GET", "/repos"])
@@ -174,7 +174,7 @@ fn tooth_cli_init_serve_set_mint_attenuate_forward_revoke() {
     assert!(!bad_out.status.success());
     let bad_err = String::from_utf8_lossy(&bad_out.stderr);
     assert!(bad_err.contains("not valid UTF-8"), "{bad_err}");
-    assert!(!bad_err.contains("kgm_secret"), "{bad_err}");
+    assert!(!bad_err.contains("kga_secret"), "{bad_err}");
 
     let root = ok(
         keygate(&state).args([
@@ -188,7 +188,7 @@ fn tooth_cli_init_serve_set_mint_attenuate_forward_revoke() {
         ]),
         "",
     );
-    assert!(root.starts_with("kgm_"));
+    assert!(root.starts_with("kga_"));
     // Attenuation is offline: point it at a state dir with no broker at all.
     let nowhere = dir.path().join("nowhere");
     let narrowed = ok(
@@ -285,7 +285,7 @@ fn tooth_cli_init_serve_set_mint_attenuate_forward_revoke() {
             heads[0].contains(&format!("authorization: bearer {SECRET}")),
             "the upstream gets the sealed secret"
         );
-        assert!(!heads[0].contains("kgm_"), "the macaroon stays home");
+        assert!(!heads[0].contains("kga_"), "the token stays home");
     }
 
     // The narrowed token is refused outside its prefix; the root is not.

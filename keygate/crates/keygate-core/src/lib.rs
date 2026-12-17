@@ -1,7 +1,7 @@
 //! `keygate-core`: the synchronous, network-free custody primitives.
 //!
 //! Everything here is deterministic given its inputs and the filesystem:
-//! sealing at rest, macaroon capability tokens, the `EchoGuard` stream
+//! sealing at rest, Authmesh grant tokens, the `EchoGuard` stream
 //! scrubber, `plain_path` canonicalization, the ticket journal and the audit
 //! log. The async broker lives in `keygate-broker`.
 
@@ -9,12 +9,12 @@ pub mod audit;
 pub mod config;
 pub mod echo;
 pub mod journal;
-pub mod macaroon;
 pub mod path;
 pub mod proto;
 pub mod receipt;
 pub mod seal;
 pub mod secret;
+pub mod token;
 
 use serde::{Deserialize, Serialize};
 use std::fmt;

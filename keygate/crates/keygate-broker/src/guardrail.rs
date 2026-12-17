@@ -1,7 +1,7 @@
 //! Post-quantum guardrail receipt verification at broker admission.
 //!
-//! Every `Caveat::GuardrailPolicy` carried by a presented macaroon is evaluated
-//! inside `Broker::prepare` before ticket creation, budget reservation,
+//! Every `Caveat::GuardrailPolicy` carried by a presented token is a caveat
+//! the broker discharges for one call inside `Broker::prepare`, before ticket creation, budget reservation,
 //! `AuditEvent::Begin`, or any upstream network I/O. If a token carries one or
 //! more `GuardrailPolicy` caveats and no verifier is configured, admission
 //! fails closed with `Code::Denied`.
@@ -35,7 +35,7 @@ use dsig_certs::nfa_absence::{
 use dsig_field::rng::XofRng;
 use dsig_field::Fp;
 use dsig_piop::ZkPiopProof;
-use keygate_core::macaroon::GuardrailPolicy;
+use keygate_core::token::GuardrailPolicy;
 use std::sync::OnceLock;
 
 /// Verifies that a request `body` is accompanied by a valid guardrail `receipt`
@@ -47,7 +47,7 @@ pub trait GuardrailVerifier: Send + Sync {
 /// Wire magic prefix for [`PqGuardrailReceipt`].
 pub const RECEIPT_MAGIC: [u8; 4] = *b"KGR1";
 /// Domain separation context for binding an `XmssPublicKey` (40 bytes) to the
-/// 32-byte `GuardrailPolicy::verifier_pk` macaroon field.
+/// 32-byte `GuardrailPolicy::verifier_pk` token field.
 pub const VERIFIER_PK_CONTEXT: &str = "keygate-pq-guardrail/v1 xmss-pk";
 /// Domain separation context for the 32-byte XMSS signing digest.
 pub const RECEIPT_SIGN_CONTEXT: &str = "keygate-pq-guardrail/v1 xmss-msg";

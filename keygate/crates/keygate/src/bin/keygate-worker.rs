@@ -4,7 +4,7 @@
 //! (prlimit, Bubblewrap and Node on Linux; Seatbelt `sandbox-exec` and Node on
 //! macOS, each named by absolute path), and a worker restarted after a timeout
 //! or crash runs only if those files are still the ones it verified. The pool's
-//! macaroon admits only the rows and paths its `--allow` operations need, and
+//! token admits only the rows and paths its `--allow` operations need, and
 //! it never enters the jail.
 use clap::Parser;
 use keygate_broker::{
@@ -15,7 +15,7 @@ use keygate_broker::{
 use keygate_core::{
     git_land::GitLand,
     journal::TicketId,
-    macaroon::{Caveat, MacaroonError, MacaroonV1, WorkerRoutes},
+    token::{Caveat, Token, TokenError, WorkerRoutes},
     proto::{Call, Request, Response, ServiceAuthorize},
     Namespace,
 };
@@ -69,7 +69,7 @@ struct Options {
     git_row: Option<String>,
     #[arg(long, required_unless_present = "check_toolchain_only")]
     max_spend_micro_usd: Option<u64>,
-    /// Operations granted to this pool (comma separated). The pool's macaroon
+    /// Operations granted to this pool (comma separated). The pool's token
     /// admits only the rows and paths they need.
     #[arg(
         long,
@@ -835,7 +835,7 @@ impl Operation {
     }
 }
 
-/// What one pool may do. Its macaroon names these rows and paths and nothing
+/// What one pool may do. Its token names these rows and paths and nothing
 /// else, so the token stays this narrow even outside the supervisor.
 #[derive(Debug)]
 struct Grant {
@@ -929,11 +929,8 @@ fn attenuate(
     seat: &str,
     grant: &Grant,
     max_spend_micro_usd: u64,
-) -> Result<Zeroizing<String>, MacaroonError> {
-    let mut token = MacaroonV1::decode(raw.trim())?;
-    for caveat in grant.caveats(seat, max_spend_micro_usd) {
-        token = token.attenuate(caveat)?;
-    }
+) -> Result<Zeroizing<String>, TokenError> {
+    let token = Token::decode(raw.trim())?.attenuate(grant.caveats(seat, max_spend_micro_usd))?;
     Ok(Zeroizing::new(token.encode()))
 }
 
@@ -1459,7 +1456,7 @@ mod tests {
     use keygate_core::{
         config::Config,
         journal::CallKind,
-        macaroon::RootId,
+        token::{Issuer, SeatBinding},
         proto::{Code, Refusal},
     };
     use std::io::Write;
@@ -1486,16 +1483,18 @@ mod tests {
     }
 
     fn offline_parent() -> String {
-        MacaroonV1::mint(
-            &[7; 32],
-            RootId {
-                seat: "ci".into(),
-                allowed_uid: None,
-                root_epoch: 0,
-                nonce: [1; 16],
-            },
-        )
-        .encode()
+        Issuer::new(&[7; 32], [0; 32])
+            .mint(
+                SeatBinding {
+                    seat: "ci".into(),
+                    allowed_uid: None,
+                    root_epoch: 0,
+                    nonce: [1; 16],
+                },
+                vec![],
+            )
+            .unwrap()
+            .encode()
     }
 
     /// The `Rows` and `PathPrefixes` a grant puts on its token.
@@ -1582,7 +1581,7 @@ mod tests {
 
     fn raw(token: &str) -> Vec<u8> {
         URL_SAFE_NO_PAD
-            .decode(token.strip_prefix("kgm_").unwrap())
+            .decode(token.strip_prefix("kga_").unwrap())
             .unwrap()
     }
 
@@ -1646,26 +1645,26 @@ buffered_paths = ["/git/land"]
         // ...and the claim-only token admits exactly one of them.
         authorize(&claim_only, Claim).unwrap();
         denied(authorize(&claim_only, Done), "path /pod/done not under");
-        denied(authorize(&claim_only, Land), "row \"forge\" not in");
+        denied(authorize(&claim_only, Land), "does not cover service/forge");
 
         // Appending caveats only narrows: the claim-only caveats still bind.
-        let appended = MacaroonV1::decode(&claim_only)
+        let appended = Token::decode(&claim_only)
             .unwrap()
-            .attenuate(Caveat::Rows(strings(&["pods", "forge"])))
+            .attenuate(vec![Caveat::Rows(strings(&["pods", "forge"]))])
             .unwrap()
-            .attenuate(Caveat::PathPrefixes(strings(&["/pod/done", "/git/land"])))
+            .attenuate(vec![Caveat::PathPrefixes(strings(&["/pod/done", "/git/land"]))])
             .unwrap()
             .encode();
         denied(authorize(&appended, Done), "path /pod/done not under");
-        denied(authorize(&appended, Land), "row \"forge\" not in");
+        denied(authorize(&appended, Land), "does not cover service/forge");
 
-        // The wide caveat chain does not verify under the claim-only tag.
+        // The wide chain does not verify under the claim-only key.
         let (wide, narrow) = (raw(&every), raw(&claim_only));
-        let mut forged = wide[..wide.len() - 32].to_vec();
-        forged.extend_from_slice(&narrow[narrow.len() - 32..]);
-        let forged = format!("kgm_{}", URL_SAFE_NO_PAD.encode(forged));
+        let mut spliced = wide[..wide.len() - 32].to_vec();
+        spliced.extend_from_slice(&narrow[narrow.len() - 32..]);
+        let spliced = format!("kga_{}", URL_SAFE_NO_PAD.encode(spliced));
         for op in [Done, Land] {
-            assert_eq!(authorize(&forged, op).unwrap_err().code, Code::BadToken);
+            assert_eq!(authorize(&spliced, op).unwrap_err().code, Code::BadToken);
         }
     }
 

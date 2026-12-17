@@ -5,7 +5,7 @@
 //! for `set`, a raw secret.
 
 use crate::journal::{JournalStats, StreamSummary, TicketId};
-use crate::macaroon::Caveat;
+use crate::token::Caveat;
 use crate::Namespace;
 use serde::{Deserialize, Serialize};
 
@@ -24,8 +24,8 @@ pub const OPERATOR_FRAME_BYTES: usize = 2 << 20;
 #[serde(tag = "op", rename_all = "kebab-case")]
 pub enum Request {
     Hello,
-    /// Operator: mint a root macaroon for a seat.
-    MintMacaroon {
+    /// Operator: mint a token for a seat.
+    Mint {
         seat: String,
         #[serde(default)]
         allowed_uid: Option<u32>,
@@ -70,7 +70,7 @@ pub enum Request {
         #[serde(default)]
         forget: bool,
     },
-    /// Operator: invalidate every macaroon minted for a seat so far.
+    /// Operator: invalidate every token minted for a seat so far.
     RevokeSeat {
         seat: String,
     },
@@ -205,7 +205,7 @@ pub enum Request {
 /// One upstream call, as the caller describes it.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Call {
-    /// `kgm_...`
+    /// `kga_...`
     pub token: String,
     pub row: String,
     pub method: String,
@@ -418,7 +418,7 @@ pub struct Refusal {
 pub enum Code {
     BadRequest,
     BadToken,
-    /// A macaroon caveat, seat epoch or uid binding refused the request.
+    /// The token's grant, a caveat, the seat epoch or the uid binding refused the request.
     Denied,
     NotOperator,
     NamespaceDisabled,
@@ -511,7 +511,7 @@ mod tests {
     #[test]
     fn wire_shapes_are_stable() {
         let call = Call {
-            token: "kgm_x".into(),
+            token: "kga_x".into(),
             row: "llm".into(),
             method: "POST".into(),
             path: "/v1/messages".into(),
@@ -537,12 +537,12 @@ mod tests {
             matches!(back_r, Request::ProviderForward(c) if c.guardrail_receipt.as_deref() == Some(b"receipt-bytes".as_slice()))
         );
         let null_r: Request = serde_json::from_str(
-            r#"{"op":"service-forward","token":"kgm_x","row":"gh","method":"GET","path":"/user","guardrail_receipt":null}"#,
+            r#"{"op":"service-forward","token":"kga_x","row":"gh","method":"GET","path":"/user","guardrail_receipt":null}"#,
         )
         .unwrap();
         assert!(matches!(null_r, Request::ServiceForward(c) if c.guardrail_receipt.is_none()));
         let bad_b64: Result<Request, _> = serde_json::from_str(
-            r#"{"op":"service-forward","token":"kgm_x","row":"gh","method":"GET","path":"/user","guardrail_receipt":"!!!not-b64!!!"}"#,
+            r#"{"op":"service-forward","token":"kga_x","row":"gh","method":"GET","path":"/user","guardrail_receipt":"!!!not-b64!!!"}"#,
         );
         assert!(bad_b64.is_err());
 
@@ -557,7 +557,7 @@ mod tests {
         assert!(matches!(back, Request::ServiceAuthorize(a) if a.stream && a.call.row == "llm"));
 
         let minimal: Request = serde_json::from_str(
-            r#"{"op":"service-forward","token":"kgm_x","row":"gh","method":"GET","path":"/user"}"#,
+            r#"{"op":"service-forward","token":"kga_x","row":"gh","method":"GET","path":"/user"}"#,
         )
         .unwrap();
         assert!(
@@ -565,10 +565,10 @@ mod tests {
         );
 
         let mint: Request = serde_json::from_str(
-            r#"{"op":"mint-macaroon","seat":"s","caveats":[{"max_spend_micro_usd":5},{"namespace":"service"},{"rows":["gh"]}]}"#,
+            r#"{"op":"mint","seat":"s","caveats":[{"max_spend_micro_usd":5},{"namespace":"service"},{"rows":["gh"]}]}"#,
         )
         .unwrap();
-        assert!(matches!(mint, Request::MintMacaroon { caveats, .. } if caveats.len() == 3));
+        assert!(matches!(mint, Request::Mint { caveats, .. } if caveats.len() == 3));
 
         let err = serde_json::to_value(Response::Error(Refusal::new(Code::BudgetExceeded, "no")))
             .unwrap();
@@ -580,7 +580,7 @@ mod tests {
             serde_json::from_str(r#"{"op":"revoke","namespace":"service","row":"gh"}"#).unwrap();
         assert!(matches!(revoke, Request::Revoke { forget: false, .. }));
         let present = serde_json::to_value(Request::Present {
-            token: "kgm_x".into(),
+            token: "kga_x".into(),
             namespace: Namespace::Provider,
             row: "llm".into(),
         })
