@@ -1,14 +1,14 @@
 //! The opt-in loopback HTTP gateway.
 //!
 //! `/v1/provider/<row>/<path>` and `/v1/service/<row>/<path>` with the
-//! macaroon where an SDK puts its API key: `Authorization: Bearer kgm_...`,
-//! `x-api-key: kgm_...` (Anthropic) or `x-goog-api-key: kgm_...`. An
+//! token where an SDK puts its API key: `Authorization: Bearer kga_...`,
+//! `x-api-key: kga_...` (Anthropic) or `x-goog-api-key: kga_...`. An
 //! unmodified SDK works by pointing its base URL at
-//! `http://127.0.0.1:<port>/v1/provider/<row>` and using the macaroon as
+//! `http://127.0.0.1:<port>/v1/provider/<row>` and using the token as
 //! its API key. A token in the URL query is refused: URLs are logged.
 //!
 //! TCP offers no peer credentials, so callers here have no uid and
-//! uid-bound macaroons are refused. Headers the row does not allow are
+//! uid-bound tokens are refused. Headers the row does not allow are
 //! dropped rather than refused, because SDKs send many.
 //!
 //! Nothing is buffered for an unauthenticated peer: the token and route
@@ -28,7 +28,7 @@ use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use keygate_core::journal::{CallKind, TicketId};
-use keygate_core::macaroon::TOKEN_PREFIX;
+use keygate_core::token::TOKEN_PREFIX;
 use keygate_core::proto::{Call, Code, Refusal};
 use keygate_core::Namespace;
 use std::convert::Infallible;
@@ -186,7 +186,7 @@ async fn route(
         .transpose()?;
     for (name, value) in &parts.headers {
         if TOKEN_HEADERS.contains(&name.as_str()) || name.as_str() == "last-event-id" {
-            // The macaroon never travels upstream.
+            // The token never travels upstream.
             continue;
         }
         if name.as_str() == KEYGATE_GUARDRAIL_RECEIPT {
@@ -320,7 +320,7 @@ fn split_route(path: &str) -> Result<(Namespace, &str, &str), Refusal> {
     Ok((ns, row, upstream_path))
 }
 
-/// The macaroon, from wherever an SDK put its API key.
+/// The token, from wherever an SDK put its API key.
 fn bearer(headers: &hyper::HeaderMap) -> Result<String, Refusal> {
     let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
     let from_authorization = text(AUTHORIZATION.as_str()).and_then(|v| {
@@ -336,7 +336,7 @@ fn bearer(headers: &hyper::HeaderMap) -> Result<String, Refusal> {
         .ok_or_else(|| {
             Refusal::new(
                 Code::BadToken,
-                "expected `Authorization: Bearer kgm_<macaroon>` (or the macaroon in x-api-key / x-goog-api-key)",
+                "expected `Authorization: Bearer kga_<token>` (or the token in x-api-key / x-goog-api-key)",
             )
         })
 }
@@ -462,12 +462,12 @@ mod tests {
             bearer(&headers).is_err(),
             "a raw key is not a keygate token"
         );
-        headers.insert("x-goog-api-key", HeaderValue::from_static("kgm_goog"));
-        assert_eq!(bearer(&headers).unwrap(), "kgm_goog");
-        headers.insert("x-api-key", HeaderValue::from_static("kgm_abc"));
-        assert_eq!(bearer(&headers).unwrap(), "kgm_abc");
-        headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer kgm_xyz"));
-        assert_eq!(bearer(&headers).unwrap(), "kgm_xyz");
+        headers.insert("x-goog-api-key", HeaderValue::from_static("kga_goog"));
+        assert_eq!(bearer(&headers).unwrap(), "kga_goog");
+        headers.insert("x-api-key", HeaderValue::from_static("kga_abc"));
+        assert_eq!(bearer(&headers).unwrap(), "kga_abc");
+        headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer kga_xyz"));
+        assert_eq!(bearer(&headers).unwrap(), "kga_xyz");
     }
 
     /// #tooth: the HTTP gateway decodes `x-keygate-guardrail-receipt`, rejects
@@ -479,7 +479,7 @@ mod tests {
         use crate::guardrail::GuardrailVerifier;
         use base64::Engine;
         use keygate_core::config::Config;
-        use keygate_core::macaroon::{Caveat, GuardrailPolicy};
+        use keygate_core::token::{Caveat, GuardrailPolicy};
         use keygate_core::secret::SecretBytes;
         use std::sync::Mutex;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

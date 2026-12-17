@@ -590,6 +590,23 @@ impl Config {
         if providers + services == 0 {
             return Err(ConfigError::NoTables);
         }
+        // A token's object scope names a row by its 64-bit instance id; two
+        // rows of one table with one id would be one object to every token.
+        for (table, names) in [
+            ("providers", self.providers.iter().flatten().map(|(n, _)| n).collect::<Vec<_>>()),
+            ("services", self.services.iter().flatten().map(|(n, _)| n).collect()),
+        ] {
+            let mut ids = BTreeMap::new();
+            for name in names {
+                if let Some(other) = ids.insert(crate::token::row_instance(name), name) {
+                    return Err(ConfigError::Row {
+                        table,
+                        row: name.clone(),
+                        problem: format!("has the same token row id as {other}"),
+                    });
+                }
+            }
+        }
         let broker = &self.broker;
         if let Some(addr) = broker.http_listen {
             if !addr.ip().is_loopback() {

@@ -3,8 +3,9 @@
 //!
 //! Order of operations for every call, none of which may be reordered:
 //!
-//! 0. (transports) verify the macaroon and the route before reading a body;
-//! 1. verify the macaroon and admit the request against row policy and caveats;
+//! 0. (transports) verify the token and the route before reading a body;
+//! 1. admit the request against row policy, and release it on the token's grant
+//!    (`keygate_core::token::Opened::release`, the Authmesh verifier);
 //! 2. find or open the ticket (reserving budget) in the journal;
 //! 3. claim the ticket `Live -> InFlight` (durable);
 //! 4. append `Begin` to the audit log (durable) and stop here if that fails;
@@ -23,8 +24,9 @@ use keygate_core::journal::{
     self, Begin, CallKind, Charge, ClosedBy, ErrorClass, Journal, JournalError, JournalFaults,
     NewTicket, RequestDigest32, Retained, StreamSummary, Ticket, TicketId, TicketState,
 };
-use keygate_core::macaroon::{
-    self, Caveat, Facts, Invocation, MacaroonV1, RootId, Verified, TOKEN_PREFIX,
+use keygate_core::token::{
+    self, Caveat, Facts, GuardrailPolicy, Invocation, Issuer, Opened, Refused, SeatBinding, Token,
+    TOKEN_PREFIX,
 };
 use keygate_core::path::{check_query, PlainPath};
 use keygate_core::proto::{Call, Code, Refusal, RowInfo, StatusInfo};
@@ -58,7 +60,7 @@ const SEATS_FILE: &str = "seats.json";
 #[derive(Clone, Copy, Debug)]
 pub struct Caller {
     /// Peer uid from `SO_PEERCRED` / `getpeereid`. `None` on the HTTP
-    /// gateway, where TCP gives no peer identity; uid-bound macaroons are
+    /// gateway, where TCP gives no peer identity; uid-bound tokens are
     /// therefore refused there.
     pub uid: Option<u32>,
 }
@@ -158,7 +160,8 @@ struct Inner {
     journal: Journal,
     audit: AuditLog,
     http: reqwest::Client,
-    root_key: SecretBytes,
+    /// The broker's root of every token, bound to its receipt identity.
+    issuer: Issuer,
     guardrail_verifier: Option<Arc<dyn crate::guardrail::GuardrailVerifier>>,
     operator_uids: Vec<u32>,
     /// The uid this process runs as: the uid that can read the master key.
@@ -513,7 +516,13 @@ impl Broker {
                 journal,
                 audit,
                 http,
-                root_key: master.derive(macaroon::ROOT_KEY_CONTEXT),
+                issuer: {
+                    let root_key = master.derive(token::ROOT_KEY_CONTEXT);
+                    Issuer::new(
+                        root_key.expose().try_into().expect("derived keys are 32 bytes"),
+                        receipt_descriptor.operator_id.0,
+                    )
+                },
                 guardrail_verifier: options.guardrail_verifier,
                 operator_uids,
                 broker_uid,
@@ -577,12 +586,8 @@ impl Broker {
         out
     }
 
-    fn root_key(&self) -> &[u8; 32] {
-        self.inner
-            .root_key
-            .expose()
-            .try_into()
-            .expect("derived keys are 32 bytes")
+    fn issuer(&self) -> &Issuer {
+        &self.inner.issuer
     }
 
     fn seat_epoch(&self, seat: &str) -> u64 {
@@ -980,8 +985,8 @@ impl Broker {
 
     // ----- operator surface -------------------------------------------------
 
-    /// Mint a root macaroon for `seat`, optionally bound to a peer uid and
-    /// pre-attenuated with `caveats`.
+    /// Mint a token for `seat`, optionally bound to a peer uid, whose first
+    /// hop is narrowed by `caveats`.
     pub fn mint(
         &self,
         seat: &str,
@@ -998,7 +1003,7 @@ impl Broker {
         let mut nonce = [0u8; 16];
         keygate_core::random_bytes(&mut nonce)
             .map_err(|e| Refusal::new(Code::Internal, e.to_string()))?;
-        let root = RootId {
+        let binding = SeatBinding {
             seat: seat.to_owned(),
             allowed_uid,
             root_epoch: self.seat_epoch(seat),
@@ -1014,25 +1019,20 @@ impl Broker {
                 detail: &format!("{} caveats", caveats.len()),
             })
             .map_err(audit_refusal)?;
-        let mut token = MacaroonV1::mint(self.root_key(), root);
-        for caveat in caveats {
-            token = token
-                .attenuate(caveat)
-                .map_err(|e| Refusal::new(Code::BadRequest, e.to_string()))?;
-        }
-        Ok(token.encode())
+        self.issuer()
+            .mint(binding, caveats)
+            .map(|token| token.encode())
+            .map_err(|e| Refusal::new(Code::BadRequest, e.to_string()))
     }
 
-    /// Append caveats to a token. Keyless; identical to doing it offline.
+    /// Add a hop narrowed by `caveats` to a token. Keyless; identical to
+    /// doing it offline.
     pub fn attenuate(token: &str, caveats: Vec<Caveat>) -> Result<String, Refusal> {
-        let mut token =
-            MacaroonV1::decode(token).map_err(|e| Refusal::new(Code::BadToken, e.to_string()))?;
-        for caveat in caveats {
-            token = token
-                .attenuate(caveat)
-                .map_err(|e| Refusal::new(Code::BadRequest, e.to_string()))?;
-        }
-        Ok(token.encode())
+        Token::decode(token)
+            .map_err(|e| Refusal::new(Code::BadToken, e.to_string()))?
+            .attenuate(caveats)
+            .map(|token| token.encode())
+            .map_err(|e| Refusal::new(Code::BadRequest, e.to_string()))
     }
 
     /// Load or rotate a row's secret (audited first; fails closed). The
@@ -1115,7 +1115,7 @@ impl Broker {
         self.inner.vault.forget(ns, row)
     }
 
-    /// Invalidate every macaroon minted for `seat` so far.
+    /// Invalidate every token minted for `seat` so far.
     pub fn revoke_seat(&self, seat: &str, by: Caller) -> Result<u64, Refusal> {
         if !valid_name(seat) {
             return Err(Refusal::new(Code::BadRequest, "invalid seat name"));
@@ -1272,9 +1272,10 @@ impl Broker {
         }
     }
 
-    /// Everything about a token that does not depend on the request:
-    /// signature, seat epoch, uid binding, and whether this peer may call.
-    fn verify_token(&self, token: &str, caller: Caller) -> Result<Verified, Refusal> {
+    /// Everything about a token that does not depend on the request: its
+    /// chain and key (`Opened::verify`), expiry at `now`, seat epoch, uid
+    /// binding, and whether this peer may call.
+    fn verify_token(&self, token: &str, caller: Caller, now: u64) -> Result<Opened<'_>, Refusal> {
         if *self.inner.shutdown.borrow() {
             return Err(Refusal::new(
                 Code::ShuttingDown,
@@ -1290,18 +1291,22 @@ impl Broker {
             ));
         }
         let token =
-            MacaroonV1::decode(token).map_err(|e| Refusal::new(Code::BadToken, e.to_string()))?;
-        let verified = token
-            .verify(self.root_key())
+            Token::decode(token).map_err(|e| Refusal::new(Code::BadToken, e.to_string()))?;
+        let verified = self
+            .issuer()
+            .open(&token)
             .map_err(|e| Refusal::new(Code::BadToken, e.to_string()))?;
-        let seat = &verified.root.seat;
-        if verified.root.root_epoch < self.seat_epoch(seat) {
+        verified
+            .verify(now)
+            .map_err(|failure| token_refusal(Refused::Token(failure)))?;
+        let seat = &verified.seat().seat;
+        if verified.seat().root_epoch < self.seat_epoch(seat) {
             return Err(Refusal::new(
                 Code::Denied,
                 format!("seat {seat:?} was revoked after this token was minted"),
             ));
         }
-        if let Some(bound) = verified.root.allowed_uid {
+        if let Some(bound) = verified.seat().allowed_uid {
             match caller.uid {
                 Some(uid) if uid == bound => {}
                 Some(uid) => {
@@ -1343,11 +1348,11 @@ impl Broker {
         caller: Caller,
     ) -> Result<(usize, bool), Refusal> {
         let now = self.now()?;
-        let verified = self.verify_token(token, caller)?;
+        let verified = self.verify_token(token, caller, now)?;
         let upstream = self.inner.vault.upstream(ns, row)?;
         verified
-            .admit_route(ns, row, now)
-            .map_err(|e| Refusal::new(Code::Denied, e.to_string()))?;
+            .admits_route(ns, row)
+            .map_err(|why| Refusal::new(Code::Denied, why))?;
         let max_body = upstream
             .max_request_bytes
             .min(verified.max_request_bytes().unwrap_or(usize::MAX));
@@ -1379,8 +1384,8 @@ impl Broker {
             .map_err(|e| Refusal::new(Code::ClockFailed, e.to_string()))?;
         let vault = &self.inner.vault;
         let now = admitted_wall.as_secs();
-        let verified = self.verify_token(&call.token, caller)?;
-        let seat = verified.root.seat.clone();
+        let verified = self.verify_token(&call.token, caller, now)?;
+        let seat = verified.seat().seat.clone();
 
         let path = PlainPath::parse(&call.path)
             .map_err(|e| Refusal::new(Code::PathRefused, e.to_string()))?;
@@ -1412,7 +1417,7 @@ impl Broker {
                     ));
                 }
                 let admission = admit_provider(row, &seat, &method, &path, &call.body, kind, now)?;
-                if !verified.spend_scopes.is_empty()
+                if !verified.spend_scopes().is_empty()
                     && admission.model.is_some()
                     && row.prices.is_zero()
                 {
@@ -1497,48 +1502,36 @@ impl Broker {
             admission.reserve_micro_usd = self.config().git_land_micro_usd;
             land = Some(body);
         }
+        // The release decision: the broker discharges each caveat body the
+        // request satisfies, and the Authmesh verifier decides whether the
+        // token then acts for the broker's root on this row and method.
+        let guardrail = |policy: &GuardrailPolicy| -> Result<(), String> {
+            let verifier = self.inner.guardrail_verifier.as_ref().ok_or(
+                "token requires guardrail verification, but no guardrail verifier is configured",
+            )?;
+            let receipt = call
+                .guardrail_receipt
+                .as_deref()
+                .ok_or("token requires a guardrail receipt (x-keygate-guardrail-receipt)")?;
+            verifier.verify(policy, &call.body, receipt)
+        };
         verified
-            .admit_invocation(
+            .release(
                 &Facts {
-                    seat: &seat,
                     namespace: ns,
                     row: &call.row,
                     method: method.as_str(),
                     path: &path,
                     model: admission.model.as_deref(),
-                    request_bytes: call.body.len(),
-                    now_unix_s: now,
+                    body: &call.body,
+                    git_land: land.as_ref(),
+                    guardrail_receipt: call.guardrail_receipt.as_deref(),
+                    invocation,
                 },
-                land.as_ref(),
-                invocation,
+                now,
+                &guardrail,
             )
-            .map_err(|e| Refusal::new(Code::Denied, e.to_string()))?;
-
-        let guardrail_policies = verified.guardrail_policies();
-        if !guardrail_policies.is_empty() {
-            let verifier = self.inner.guardrail_verifier.as_ref().ok_or_else(|| {
-                Refusal::new(
-                    Code::Denied,
-                    "token requires guardrail verification, but no guardrail verifier is configured",
-                )
-            })?;
-            let receipt = call.guardrail_receipt.as_deref().ok_or_else(|| {
-                Refusal::new(
-                    Code::Denied,
-                    "token requires a guardrail receipt (x-keygate-guardrail-receipt)",
-                )
-            })?;
-            for (index, policy) in guardrail_policies.iter().enumerate() {
-                verifier
-                    .verify(policy, &call.body, receipt)
-                    .map_err(|why| {
-                        Refusal::new(
-                            Code::Denied,
-                            format!("guardrail policy {index} refused the request: {why}"),
-                        )
-                    })?;
-            }
-        }
+            .map_err(token_refusal)?;
 
         let headers = forwarded_headers(upstream, &call, mode)?;
         token_stays_home(&call, query, &headers)?;
@@ -1560,7 +1553,7 @@ impl Broker {
 
         let mut charges = admission.charges;
         if admission.reserve_micro_usd > 0 {
-            charges.extend(verified.spend_scopes.iter().map(|scope| Charge {
+            charges.extend(verified.spend_scopes().iter().map(|scope| Charge {
                 key: journal::scope_key(&scope.id),
                 cap_micro_usd: Some(scope.cap_micro_usd),
             }));
@@ -1578,10 +1571,7 @@ impl Broker {
                 })
             })
             .transpose()?;
-        let owner = match invocation {
-            Invocation::Reconcile => verified.reconcile_owner.unwrap_or(verified.owner),
-            Invocation::Forward(_) => verified.owner,
-        };
+        let (owner, scopes) = verified.ticket_identity(invocation);
         let mut digest = request_digest(
             ns,
             kind,
@@ -1589,7 +1579,7 @@ impl Broker {
             method.as_str(),
             query,
             &headers,
-            (&owner, &verified.spend_scopes),
+            (&owner, scopes),
         );
         if let Some(principal) = pod_seat {
             let binding = serde_json::to_vec(&(
@@ -1612,7 +1602,7 @@ impl Broker {
             row: call.row,
             kind,
             seat,
-            root_epoch: verified.root.root_epoch,
+            root_epoch: verified.seat().root_epoch,
             uid: caller.uid,
             digest,
             method,
@@ -2553,13 +2543,13 @@ fn token_stays_home(call: &Call, query: Option<&str>, headers: &HeaderMap) -> Re
     if query.is_some_and(|q| has(q.as_bytes(), marker)) {
         return Err(Refusal::new(
             Code::PathRefused,
-            "the query contains a keygate token (kgm_); tokens are never forwarded upstream",
+            "the query contains a keygate token (kga_); tokens are never forwarded upstream",
         ));
     }
     if let Some((name, _)) = headers.iter().find(|(_, v)| has(v.as_bytes(), marker)) {
         return Err(Refusal::new(
             Code::HeaderRefused,
-            format!("header {name:?} contains a keygate token (kgm_); tokens are never forwarded upstream"),
+            format!("header {name:?} contains a keygate token (kga_); tokens are never forwarded upstream"),
         ));
     }
     if has(&call.body, call.token.as_bytes()) {
@@ -2633,6 +2623,22 @@ fn forwarded_headers(
     Ok(headers)
 }
 
+/// A refused release as the wire states it: a chain, key or seat binding that
+/// does not verify is a bad token; an expired grant or an unmet caveat,
+/// scope or method is a denial.
+fn token_refusal(refused: Refused) -> Refusal {
+    match refused {
+        Refused::Token(token::AuthFailure::GrantExpired) => {
+            Refusal::new(Code::Denied, "the token has expired")
+        }
+        Refused::Token(failure) => Refusal::new(
+            Code::BadToken,
+            format!("the token does not verify ({failure:?})"),
+        ),
+        Refused::Denied(why) => Refusal::new(Code::Denied, why),
+    }
+}
+
 /// Identity of a request: two calls with equal digests are the same
 /// request from the same token, and the second is a retry.
 fn request_digest(
@@ -2642,7 +2648,7 @@ fn request_digest(
     method: &str,
     query: Option<&str>,
     headers: &HeaderMap,
-    (owner, spend_scopes): (&[u8; 32], &[macaroon::SpendScope]),
+    (owner, spend_scopes): (&[u8; 32], &[token::SpendScope]),
 ) -> RequestDigest32 {
     fn field(hasher: &mut blake3::Hasher, bytes: &[u8]) {
         hasher.update(&(bytes.len() as u64).to_le_bytes());
@@ -3115,7 +3121,7 @@ stream_paths = ["/events"]
     struct MacGuardrailVerifier;
 
     impl MacGuardrailVerifier {
-        fn sign(policy: &keygate_core::macaroon::GuardrailPolicy, body: &[u8]) -> Vec<u8> {
+        fn sign(policy: &keygate_core::token::GuardrailPolicy, body: &[u8]) -> Vec<u8> {
             let mut hasher = blake3::Hasher::new_keyed(&policy.verifier_pk);
             hasher.update(b"test-guardrail-v1");
             hasher.update(&policy.policy_id);
@@ -3128,7 +3134,7 @@ stream_paths = ["/events"]
     impl crate::guardrail::GuardrailVerifier for MacGuardrailVerifier {
         fn verify(
             &self,
-            policy: &keygate_core::macaroon::GuardrailPolicy,
+            policy: &keygate_core::token::GuardrailPolicy,
             body: &[u8],
             receipt: &[u8],
         ) -> Result<(), String> {
@@ -3150,7 +3156,7 @@ stream_paths = ["/events"]
     /// upstream connection.
     #[tokio::test]
     async fn tooth_guardrail_policy_fails_closed_before_ticketing_audit_and_network() {
-        use keygate_core::macaroon::GuardrailPolicy;
+        use keygate_core::token::GuardrailPolicy;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::AsyncWriteExt;
 
@@ -3316,7 +3322,7 @@ stream_paths = ["/events"]
             .await
             .unwrap_err();
         assert_eq!(err.code, Code::Denied);
-        assert!(err.message.contains("guardrail policy 0"), "{err}");
+        assert!(err.message.contains("caveat 0 refuses"), "{err}");
 
         // Valid receipt for "hello" replayed on tampered body "evil"
         let valid_a = MacGuardrailVerifier::sign(&policy_a, b"hello");
@@ -3343,7 +3349,7 @@ stream_paths = ["/events"]
             .await
             .unwrap_err();
         assert_eq!(err.code, Code::Denied);
-        assert!(err.message.contains("guardrail policy 1"), "{err}");
+        assert!(err.message.contains("caveat 1 refuses"), "{err}");
 
         // None of the four refused calls opened a ticket, audited Begin, or hit upstream.
         assert_eq!(broker.status().journal.tickets, 0);

@@ -187,7 +187,7 @@ fn tooth_library_directory_may_not_expose_the_token_or_the_socket() {
     let (_dir, tools) = stand_ins();
     let secrets = private_dir();
     let token = secrets.path().join("token");
-    std::fs::write(&token, "kgm_never_read").unwrap();
+    std::fs::write(&token, "kga_never_read").unwrap();
     let elsewhere = private_dir();
     for (token, socket, flag) in [
         (
@@ -221,7 +221,7 @@ fn tooth_library_directory_may_not_expose_the_token_or_the_socket() {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
-    use keygate_core::macaroon::{MacaroonV1, RootId};
+    use keygate_core::token::{Issuer, SeatBinding};
     use serde_json::{json, Value};
     use std::io::{Read, Write};
     use std::process::{Child, ExitStatus};
@@ -459,16 +459,18 @@ mod linux {
     /// A pool granted only `pod.claim` (though told the Git row too), with
     /// a well-formed token and no broker behind its socket.
     fn claim_pool(dir: &Path, node: &Path) -> Command {
-        let token = MacaroonV1::mint(
-            &[3; 32],
-            RootId {
-                seat: "ci".into(),
-                allowed_uid: None,
-                root_epoch: 0,
-                nonce: [5; 16],
-            },
-        )
-        .encode();
+        let token = Issuer::new(&[3; 32], [0; 32])
+            .mint(
+                SeatBinding {
+                    seat: "ci".into(),
+                    allowed_uid: None,
+                    root_epoch: 0,
+                    nonce: [5; 16],
+                },
+                vec![],
+            )
+            .unwrap()
+            .encode();
         std::fs::write(dir.join("token"), token).unwrap();
         let mut command = worker();
         command
@@ -634,7 +636,7 @@ mod linux {
 #[cfg(target_os = "macos")]
 mod macos {
     use super::*;
-    use keygate_core::macaroon::{MacaroonV1, RootId};
+    use keygate_core::token::{Issuer, SeatBinding};
     use serde_json::{json, Value};
     use std::io::{Read, Write};
     use std::net::TcpListener;
@@ -821,16 +823,18 @@ mod macos {
     }
 
     fn claim_pool(dir: &Path, node: &Path, lib_dir: Option<&Path>) -> Command {
-        let token = MacaroonV1::mint(
-            &[3; 32],
-            RootId {
-                seat: "ci".into(),
-                allowed_uid: None,
-                root_epoch: 0,
-                nonce: [5; 16],
-            },
-        )
-        .encode();
+        let token = Issuer::new(&[3; 32], [0; 32])
+            .mint(
+                SeatBinding {
+                    seat: "ci".into(),
+                    allowed_uid: None,
+                    root_epoch: 0,
+                    nonce: [5; 16],
+                },
+                vec![],
+            )
+            .unwrap()
+            .encode();
         std::fs::write(dir.join("token"), token).unwrap();
         let mut command = worker();
         command

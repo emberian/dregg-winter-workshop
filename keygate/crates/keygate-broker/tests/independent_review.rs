@@ -9,7 +9,7 @@ use keygate_broker::{Broker, BrokerOptions, HeaderMode, Listeners};
 use keygate_core::audit::{AuditEvent, AuditFaults, AuditLog};
 use keygate_core::config::Config;
 use keygate_core::journal::{self, CallKind, TicketState};
-use keygate_core::macaroon::{Caveat, MacaroonV1};
+use keygate_core::token::{Caveat, Token};
 use keygate_core::proto::Code;
 use keygate_core::Namespace;
 use std::io::Write;
@@ -472,9 +472,9 @@ async fn tooth_expired_stream_never_contacts_upstream() {
     );
     let rig = Rig::new(&cfg);
     let root = rig.token("seat-a");
-    let expiring = MacaroonV1::decode(&root)
+    let expiring = Token::decode(&root)
         .unwrap()
-        .attenuate(Caveat::ExpiresAtUnixS(now_unix_s() + 1))
+        .attenuate(vec![Caveat::ExpiresAtUnixS(now_unix_s() + 1)])
         .unwrap()
         .encode();
     tokio::time::sleep(Duration::from_millis(1100)).await;

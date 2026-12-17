@@ -1,6 +1,6 @@
 //! The OS-level half of the custody boundary.
 //!
-//! Macaroons and peer credentials decide which *request* is served. They
+//! Tokens and peer credentials decide which *request* is served. They
 //! cannot protect the broker from a process that can read its files or its
 //! memory. That boundary is the operating system's: the broker runs under
 //! its own uid, its state directory is private to that uid, and its memory

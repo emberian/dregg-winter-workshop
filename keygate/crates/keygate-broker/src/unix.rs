@@ -1,6 +1,6 @@
 //! The Unix-socket transport: framed JSON, with the peer's uid taken from
 //! the kernel (`SO_PEERCRED` on Linux, `getpeereid` on macOS) for every
-//! connection. The uid gates operator requests and uid-bound macaroons, and
+//! connection. The uid gates operator requests and uid-bound tokens, and
 //! in a separated deployment a peer with the broker's own uid is not served
 //! as a caller.
 //!
@@ -655,7 +655,7 @@ where
             )
             .await;
         }
-        Request::MintMacaroon {
+        Request::Mint {
             seat,
             allowed_uid,
             caveats,

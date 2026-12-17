@@ -14,7 +14,7 @@ use keygate_broker::{Broker, BrokerOptions, Caller, HeaderMode, Listeners, Strea
 use keygate_core::config::Config;
 use keygate_core::echo::guard_cost;
 use keygate_core::journal::{self, CallKind, ClosedBy, JournalFaults, TicketState};
-use keygate_core::macaroon::{Caveat, MacaroonV1};
+use keygate_core::token::{Caveat, Token};
 use keygate_core::proto::{Call, Code, Refusal, Request, Response, PREAUTH_FRAME_BYTES};
 use keygate_core::secret::SecretBytes;
 use keygate_core::Namespace;
@@ -35,9 +35,9 @@ fn secret(s: &str) -> SecretBytes {
 }
 
 fn attenuate(token: &str, caveat: Caveat) -> String {
-    MacaroonV1::decode(token)
+    Token::decode(token)
         .unwrap()
-        .attenuate(caveat)
+        .attenuate(vec![caveat])
         .unwrap()
         .encode()
 }
@@ -470,7 +470,7 @@ async fn tooth_unix_frames_are_bounded_before_authentication() {
     let mut peer = raw().await.unwrap();
     let wrong_row = attenuate(&token, Caveat::Rows(vec!["llm".into()]));
     for (bad, expected) in [
-        ("kgm_AAAA".to_owned(), Code::BadToken),
+        ("kga_AAAA".to_owned(), Code::BadToken),
         (wrong_row, Code::Denied),
     ] {
         write_frame(
@@ -1234,7 +1234,7 @@ async fn tooth_reservation_covers_choices_cache_prices_and_null_fields() {
 // ----- #13 #14 #15 #16: headers, queries and tokens ------------------------------
 
 /// #tooth (audit 14): a keygate token is never sent upstream, wherever a
-/// caller puts it. Before: `?key=kgm_...` was forwarded verbatim.
+/// caller puts it. Before: `?key=kga_...` was forwarded verbatim.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tooth_tokens_never_travel_upstream() {
     let up = counting_upstream().await;
@@ -1250,7 +1250,7 @@ async fn tooth_tokens_never_travel_upstream() {
     // In the query (how the Gemini SDK passes keys): refused, never sent.
     for query in [
         format!("key={token}"),
-        "key=kgm_anything".to_owned(),
+        "key=kga_anything".to_owned(),
         format!("a=1&api_key={token}"),
     ] {
         let response = http
@@ -1282,15 +1282,15 @@ async fn tooth_tokens_never_travel_upstream() {
     assert!(!seen
         .headers
         .values()
-        .any(|v| contains(v.as_bytes(), b"kgm_")));
-    assert!(!seen.query.as_deref().unwrap_or("").contains("kgm_"));
+        .any(|v| contains(v.as_bytes(), b"kga_")));
+    assert!(!seen.query.as_deref().unwrap_or("").contains("kga_"));
 
     // Over the socket protocol the same holds for headers, query and body.
     let mut in_header = call(&token, "api", "GET", "/repos/o/r", b"");
     in_header.headers = vec![("x-trace".into(), token.clone())];
     assert_eq!(code(rig.forward(S, in_header).await), Code::HeaderRefused);
     let mut in_query = call(&token, "api", "GET", "/repos/o/r", b"");
-    in_query.query = Some("cursor=kgm_x".into());
+    in_query.query = Some("cursor=kga_x".into());
     assert_eq!(code(rig.forward(S, in_query).await), Code::PathRefused);
     let body = format!(r#"{{"note":"my key is {token}"}}"#);
     let in_body = fresh(call(&token, "api", "POST", "/repos/o/r", body.as_bytes()));
@@ -1481,7 +1481,7 @@ async fn tooth_separated_deployment_does_not_serve_the_brokers_own_uid() {
         forget_retired: false,
     };
     assert!(matches!(client.call(&set).await.unwrap(), Response::Ok));
-    let mint = Request::MintMacaroon {
+    let mint = Request::Mint {
         seat: "seat-a".into(),
         allowed_uid: None,
         caveats: vec![],

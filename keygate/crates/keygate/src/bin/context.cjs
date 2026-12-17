@@ -1,4 +1,4 @@
-// The Rust supervisor owns the deadline, macaroon and broker connection.
+// The Rust supervisor owns the deadline, token and broker connection.
 // Only JSON primitives cross the realm boundary. Capability requests suspend
 // the generator while Rust checks and executes the operation.
 'use strict'

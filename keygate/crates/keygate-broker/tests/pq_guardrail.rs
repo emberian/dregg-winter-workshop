@@ -13,7 +13,7 @@ use keygate_broker::guardrail::{
 };
 use keygate_broker::{Broker, BrokerOptions, Caller, GuardrailVerifier, Listeners};
 use keygate_core::config::Config;
-use keygate_core::macaroon::{Caveat, GuardrailPolicy};
+use keygate_core::token::{Caveat, GuardrailPolicy};
 use keygate_core::proto::{Call, Code, Request, Response};
 use keygate_core::secret::SecretBytes;
 use keygate_core::Namespace;
@@ -230,7 +230,7 @@ buffered_paths = ["/"]
         .unwrap();
     assert_eq!(r.status(), 403);
 
-    // 6. Wrong policy_id in macaroon -> 403 Denied.
+    // 6. Wrong policy_id in the token -> 403 Denied.
     let wrong_policy_token = broker
         .mint(
             "agent",

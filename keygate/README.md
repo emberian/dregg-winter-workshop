@@ -4,7 +4,7 @@
 
 A non-possession credential broker and process-isolated signing boundary in Rust for autonomous agents using HTTPS/LLM API keys, service tokens, and Solana Ed25519 keys.
 
-Agents never hold raw API secrets or private signing keys and never assemble arbitrary upstream requests or raw Solana instructions. Sealed secrets stay in `SecretBytes` (`zeroize` on drop, redacted `Debug`, no `Serialize`) inside a hardened broker process that enforces attenuated macaroons, closed deterministic CBOR action schemas, owner-signed spending and allowlist limits, `< 17 ms` post-quantum verbatim-hygiene guardrails, `fdatasync` audit-before-effect journaling, and `< 100 µs` stream revocation.
+Agents never hold raw API secrets or private signing keys and never assemble arbitrary upstream requests or raw Solana instructions. Sealed secrets stay in `SecretBytes` (`zeroize` on drop, redacted `Debug`, no `Serialize`) inside a hardened broker process that releases them only on attenuated Authmesh grants, closed deterministic CBOR action schemas, owner-signed spending and allowlist limits, `< 17 ms` post-quantum verbatim-hygiene guardrails, `fdatasync` audit-before-effect journaling, and `< 100 µs` stream revocation.
 
 - **Protocol & operational contract:** [`SPEC.md`](SPEC.md)
 - **Security audit ledger & benchmarks:** [`HARDENING.md`](HARDENING.md)
@@ -54,7 +54,7 @@ keygate channel release-tick --tab-id "$ID" --tick 1 --delta-ticks 1 \
 ```
 
 ### `< 17 ms` Post-Quantum `AKIA` Guardrails (`keygate-broker::guardrail`)
-`Caveat::GuardrailPolicy` (macaroon binary tag 12, canonical `97 B`) binds `(policy_id, descriptor_pin, verifier_pk)` to any attenuated token (`--guardrail-policy`, `--guardrail-descriptor-pin`, `--guardrail-pk`). `PqGuardrailVerifier` checks `KGR1` receipts (`~198 KiB` decoded, up to `128 B` checked body) pairing a Lean-pinned [`dsig-v2`](https://github.com/emberian/dsig-v2) `NfaAbsenceCircuit::akia()` HVZK WHIR proof with a post-quantum `dsig-agg` XMSS signature in **`16.51 ms` median** (`15.55 ms` end-to-end) inside `Broker::prepare` before ticketing, budget reservation, or upstream network I/O. Missing, oversized (`> 128 B`), or misconfigured receipts fail closed.
+`Caveat::GuardrailPolicy` (token caveat body tag 12, canonical `97 B`, discharged by the broker per call) binds `(policy_id, descriptor_pin, verifier_pk)` to any attenuated token (`--guardrail-policy`, `--guardrail-descriptor-pin`, `--guardrail-pk`). `PqGuardrailVerifier` checks `KGR1` receipts (`~198 KiB` decoded, up to `128 B` checked body) pairing a Lean-pinned [`dsig-v2`](https://github.com/emberian/dsig-v2) `NfaAbsenceCircuit::akia()` HVZK WHIR proof with a post-quantum `dsig-agg` XMSS signature in **`16.51 ms` median** (`15.55 ms` end-to-end) inside `Broker::prepare` before ticketing, budget reservation, or upstream network I/O. Missing, oversized (`> 128 B`), or misconfigured receipts fail closed.
 
 ### Stream Revocation, Response Guard & Worker Sandboxing
 - **Zero-polling stream revocation:** An in-memory `AtomicU64` / `tokio::sync::watch` epoch map severs active SSE and chunked HTTP streams on `revoke`, token expiry, or `SIGTERM` (`< 100 µs` wake, `463 µs` median debug end-to-end, `0` disk reads/s). Key rotation via `set` bumps the version without cutting healthy in-flight streams unless `--cut-existing` is passed.
@@ -93,7 +93,7 @@ On Linux, `scripts/multiuid-acceptance.sh ./target/release/keygate` exercises un
 | --- | --- |
 | `crates/keygate-solana-policy/` | Closed dCBOR `DcborTreeAut`, owner-signed spend/velocity/drawdown/allowlist `PolicyEngine`, and `DRGTAB01` (`dregg-tab`) PayWord tab grammar |
 | `crates/keygate-broker/` | Async broker engine, `SolanaVaultSigner`, durable `DRGTAB01` PayWord tab releaser, `PqGuardrailVerifier` (`KGR1`), HTTP/Unix gateways, OS hardening |
-| `crates/keygate-core/` | Secret sealing, `SecretBytes`, attenuated macaroons (`GuardrailPolicy`), suffix-automaton response guard, ticket journal, `0600` audit log |
+| `crates/keygate-core/` | Secret sealing, `SecretBytes`, Authmesh grant tokens (`token`, released through `dregg-authmesh`), suffix-automaton response guard, ticket journal, `0600` audit log |
 | `crates/keygate/` | `keygate` CLI (`init`, `serve`, `set`, `mint`, `revoke`, `forget`, `channel`) and `keygate-worker` Bubblewrap/Seatbelt supervisor |
 | `SPEC.md`, `HARDENING.md` | Full operational specification, security review records, and benchmark details |
 

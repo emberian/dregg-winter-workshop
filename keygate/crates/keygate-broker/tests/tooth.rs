@@ -14,7 +14,7 @@ use keygate_broker::{
 use keygate_core::audit::AuditLog;
 use keygate_core::config::Config;
 use keygate_core::journal::{self, CallKind, ClosedBy, TicketState};
-use keygate_core::macaroon::{Caveat, MacaroonV1};
+use keygate_core::token::{Caveat, Issuer, Token};
 use keygate_core::proto::{Code, Request, Response, ServiceAuthorize};
 use keygate_core::seal::SealError;
 use keygate_core::Namespace;
@@ -230,20 +230,20 @@ async fn tooth_secret_echoed_in_reply_is_withheld_whole() {
     assert_no_plaintext(rig.state(), SECRET);
 }
 
-// ----- macaroons ----------------------------------------------------------------
+// ----- tokens -------------------------------------------------------------------
 
 fn raw(token: &str) -> Vec<u8> {
     URL_SAFE_NO_PAD
-        .decode(token.strip_prefix("kgm_").unwrap())
+        .decode(token.strip_prefix("kga_").unwrap())
         .unwrap()
 }
 
 fn cooked(raw: &[u8]) -> String {
-    format!("kgm_{}", URL_SAFE_NO_PAD.encode(raw))
+    format!("kga_{}", URL_SAFE_NO_PAD.encode(raw))
 }
 
 #[tokio::test]
-async fn tooth_macaroon_tampering_is_rejected_and_narrowing_is_enforced() {
+async fn tooth_edited_tokens_are_refused_and_narrowing_binds() {
     let up = counting_upstream().await;
     let rig = Rig::new(&config(&up.origin));
     let root = rig.token("seat-a");
@@ -254,11 +254,11 @@ async fn tooth_macaroon_tampering_is_rejected_and_narrowing_is_enforced() {
     };
 
     // Offline attenuation: no broker, no key, only the token string.
-    let narrowed = MacaroonV1::decode(&root)
+    let narrowed = Token::decode(&root)
         .unwrap()
-        .attenuate(Caveat::PathPrefixes(vec!["/repos/mine".into()]))
+        .attenuate(vec![Caveat::PathPrefixes(vec!["/repos/mine".into()])])
         .unwrap()
-        .attenuate(Caveat::ExpiresAtUnixS(now_unix_s() + 3600))
+        .attenuate(vec![Caveat::ExpiresAtUnixS(now_unix_s() + 3600)])
         .unwrap()
         .encode();
     assert!(
@@ -279,9 +279,9 @@ async fn tooth_macaroon_tampering_is_rejected_and_narrowing_is_enforced() {
         "the root token was not narrowed"
     );
 
-    let expired = MacaroonV1::decode(&root)
+    let expired = Token::decode(&root)
         .unwrap()
-        .attenuate(Caveat::ExpiresAtUnixS(now_unix_s() - 1))
+        .attenuate(vec![Caveat::ExpiresAtUnixS(now_unix_s() - 1)])
         .unwrap()
         .encode();
     assert_eq!(
@@ -292,7 +292,8 @@ async fn tooth_macaroon_tampering_is_rejected_and_narrowing_is_enforced() {
         Code::Denied
     );
 
-    // Attack 1: strip the caveats, keeping the attenuated token's tag.
+    // The root token's chain with the narrowed token's key: the key is not
+    // the chain's last hop key, so the call tag does not verify.
     let (root_raw, narrowed_raw) = (raw(&root), raw(&narrowed));
     let mut stripped = root_raw[..root_raw.len() - 32].to_vec();
     stripped.extend_from_slice(&narrowed_raw[narrowed_raw.len() - 32..]);
@@ -304,10 +305,10 @@ async fn tooth_macaroon_tampering_is_rejected_and_narrowing_is_enforced() {
         Code::BadToken
     );
 
-    // Attack 2: strip only the last caveat (the expiry).
-    let one = raw(&MacaroonV1::decode(&root)
+    // The same with only the last hop (the expiry) taken away.
+    let one = raw(&Token::decode(&root)
         .unwrap()
-        .attenuate(Caveat::PathPrefixes(vec!["/repos/mine".into()]))
+        .attenuate(vec![Caveat::PathPrefixes(vec!["/repos/mine".into()])])
         .unwrap()
         .encode());
     let mut no_expiry = one[..one.len() - 32].to_vec();
@@ -320,14 +321,14 @@ async fn tooth_macaroon_tampering_is_rejected_and_narrowing_is_enforced() {
         Code::BadToken
     );
 
-    // Attack 3: widen MaxSpendMicroUsd in place. It is the final caveat, so
-    // its u64 sits immediately before the 32-byte tag.
-    let capped = raw(&MacaroonV1::decode(&root)
+    // A spend cap widened in place. The last hop ends with its cap, its
+    // expiry, its body count (none), its link tag and then the key.
+    let capped = raw(&Token::decode(&root)
         .unwrap()
-        .attenuate(Caveat::MaxSpendMicroUsd(1_000))
+        .attenuate(vec![Caveat::MaxSpendMicroUsd(1_000)])
         .unwrap()
         .encode());
-    let at = capped.len() - 32 - 8;
+    let at = capped.len() - 32 - 32 - 4 - 8 - 8;
     assert_eq!(capped[at..at + 8], 1_000u64.to_le_bytes());
     let mut widened = capped.clone();
     widened[at..at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
@@ -335,7 +336,7 @@ async fn tooth_macaroon_tampering_is_rejected_and_narrowing_is_enforced() {
         rig.forward(S, get(&cooked(&capped), "/repos/a"))
             .await
             .is_ok(),
-        "the untampered capped token is fine"
+        "the capped token as issued is fine"
     );
     assert_eq!(
         rig.forward(S, get(&cooked(&widened), "/repos/b"))
@@ -345,12 +346,11 @@ async fn tooth_macaroon_tampering_is_rejected_and_narrowing_is_enforced() {
         Code::BadToken
     );
 
-    // Attack 4: a token minted under some other root key.
-    let foreign = MacaroonV1::mint(
-        &[7u8; 32],
-        MacaroonV1::decode(&root).unwrap().root().clone(),
-    )
-    .encode();
+    // A token minted under some other root key for the same seat binding.
+    let foreign = Issuer::new(&[7u8; 32], [0u8; 32])
+        .mint(Token::decode(&root).unwrap().seat().clone(), vec![])
+        .unwrap()
+        .encode();
     assert_eq!(
         rig.forward(S, get(&foreign, "/repos/a"))
             .await
@@ -933,9 +933,9 @@ buffered_paths = ["/v1/messages"]
     assert_eq!((provider_up.hits(), service_up.hits()), (1, 1));
 
     // A namespace caveat pins a token to one table.
-    let provider_only = MacaroonV1::decode(&token)
+    let provider_only = Token::decode(&token)
         .unwrap()
-        .attenuate(Caveat::Namespace(P))
+        .attenuate(vec![Caveat::Namespace(P)])
         .unwrap()
         .encode();
     let mut pinned = call(&provider_only, "shared", "POST", "/v1/messages", &body);
@@ -1160,7 +1160,7 @@ async fn tooth_provider_model_token_and_budget_checks() {
 }
 
 #[tokio::test]
-async fn tooth_macaroon_spend_cap_is_cumulative_across_attenuations() {
+async fn tooth_token_spend_cap_is_cumulative_across_attenuations() {
     let up = Upstream::start(|_| Reply::ok(r#"{"content":"hi"}"#)).await;
     let rig = Rig::new(&config(&up.origin).replace("per_day_micro_usd = 2500", ""));
     let capped = rig
@@ -1172,9 +1172,9 @@ async fn tooth_macaroon_spend_cap_is_cumulative_across_attenuations() {
             OPERATOR,
         )
         .unwrap();
-    let child = MacaroonV1::decode(&capped)
+    let child = Token::decode(&capped)
         .unwrap()
-        .attenuate(Caveat::Models(vec!["m-small".into()]))
+        .attenuate(vec![Caveat::Models(vec!["m-small".into()])])
         .unwrap()
         .encode();
     let post = |token: &str, id: &str, max_tokens: u64| {
@@ -1446,7 +1446,7 @@ async fn tooth_unix_socket_protocol_end_to_end() {
         matches!(client.call(&short).await.unwrap(), Response::Error(r) if r.code == Code::BadRequest)
     );
 
-    let mint = Request::MintMacaroon {
+    let mint = Request::Mint {
         seat: "seat-a".into(),
         allowed_uid: Some(uid),
         caveats: vec![Caveat::Namespace(S)],
@@ -1608,7 +1608,7 @@ async fn tooth_unix_socket_protocol_end_to_end() {
             ..
         }
     ));
-    let mint = Request::MintMacaroon {
+    let mint = Request::Mint {
         seat: "seat-a".into(),
         allowed_uid: None,
         caveats: vec![],
@@ -1721,7 +1721,7 @@ async fn tooth_http_gateway_bearer_forward_and_sse() {
     );
     assert!(
         seen.header("authorization").is_none(),
-        "the macaroon never travels upstream"
+        "the token never travels upstream"
     );
     assert!(
         seen.header("x-stainless-lang").is_none() && seen.header("user-agent").is_none(),
@@ -1730,7 +1730,7 @@ async fn tooth_http_gateway_bearer_forward_and_sse() {
     assert!(!seen
         .headers
         .values()
-        .any(|v| contains(v.as_bytes(), b"kgm_")));
+        .any(|v| contains(v.as_bytes(), b"kga_")));
 
     // The Anthropic SDK sends its key as x-api-key; an exact retry replays.
     let retry = http
@@ -2698,7 +2698,7 @@ async fn git_land_reconciles_lost_replies_and_retries_only_with_the_original_cas
     )
     .unwrap();
     let git_token = |land: bool| {
-        let routes = keygate_core::macaroon::WorkerRoutes {
+        let routes = keygate_core::token::WorkerRoutes {
             claim: None,
             done: None,
             land: land.then(|| "api".into()),

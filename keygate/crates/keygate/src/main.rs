@@ -1,7 +1,7 @@
 //! `keygate`: broker daemon and CLI.
 //!
 //! Secrets and tokens never appear in argv: `set` reads the secret from
-//! stdin, and commands that need a macaroon take it from `KEYGATE_TOKEN`
+//! stdin, and commands that need a token take it from `KEYGATE_TOKEN`
 //! or `--token-file` (`-` for stdin).
 
 use clap::{Args, Parser, Subcommand};
@@ -14,7 +14,7 @@ use keygate_broker::solana_policy::{
 };
 use keygate_broker::{Broker, BrokerOptions, Listeners};
 use keygate_core::config::{self, Config, Deployment};
-use keygate_core::macaroon::{Caveat, GuardrailPolicy, MacaroonV1};
+use keygate_core::token::{Caveat, GuardrailPolicy, Token};
 use keygate_core::proto::{Call, Request, Response, ServiceAuthorize};
 use keygate_core::{unix_time, Namespace};
 use ring::signature::{Ed25519KeyPair, KeyPair};
@@ -82,7 +82,7 @@ enum Command {
     /// Operator: drop a row's retired secrets. They stop being withheld
     /// from responses and are removed from disk.
     Forget { namespace: Namespace, row: String },
-    /// Operator: invalidate every macaroon minted for a seat so far.
+    /// Operator: invalidate every token minted for a seat so far.
     RevokeSeat { seat: String },
     /// Operator: list rows and their epochs.
     Ls,
@@ -91,7 +91,7 @@ enum Command {
     /// Inference-channel signing with a broker-held key.
     #[command(subcommand)]
     Channel(ChannelCommand),
-    /// Operator: mint a root macaroon for a seat.
+    /// Operator: mint a token for a seat.
     Mint {
         #[arg(long)]
         seat: String,
@@ -532,7 +532,7 @@ async fn channel(target: &Target, command: ChannelCommand) -> Fallible<()> {
 
 #[derive(Args)]
 struct TokenArgs {
-    /// File holding the kgm_ token, or `-` for stdin. Defaults to $KEYGATE_TOKEN.
+    /// File holding the kga_ token, or `-` for stdin. Defaults to $KEYGATE_TOKEN.
     #[arg(long)]
     token_file: Option<PathBuf>,
 }
@@ -946,21 +946,11 @@ async fn run(cli: Cli) -> Fallible<ExitCode> {
         Command::Serve => serve(state_dir(state)?).await?,
         Command::Channel(command) => channel(&target, command).await?,
         Command::Attenuate { token, caveats } => {
-            let narrowed = caveats
-                .caveats()?
-                .into_iter()
-                .try_fold(MacaroonV1::decode(&token.load()?)?, MacaroonV1::attenuate)?;
+            let narrowed = Token::decode(&token.load()?)?.attenuate(caveats.caveats()?)?;
             println!("{}", narrowed.encode());
         }
         Command::Inspect { token } => {
-            let token = MacaroonV1::decode(&token.load()?)?;
-            let root = token.root();
-            print_json(&serde_json::json!({
-                "seat": root.seat,
-                "allowed_uid": root.allowed_uid,
-                "root_epoch": root.root_epoch,
-                "caveats": token.caveats(),
-            }))?;
+            print_json(&Token::decode(&token.load()?)?.describe())?;
         }
         Command::Hello => {
             let mut client = connect(&target).await?;
@@ -1027,7 +1017,7 @@ async fn run(cli: Cli) -> Fallible<ExitCode> {
         }
         Command::Mint { seat, uid, caveats } => {
             let mut client = connect(&target).await?;
-            let request = Request::MintMacaroon {
+            let request = Request::Mint {
                 seat,
                 allowed_uid: uid,
                 caveats: caveats.caveats()?,

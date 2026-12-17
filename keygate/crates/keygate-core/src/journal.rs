@@ -35,7 +35,7 @@
 //! tells us what is durable.
 //!
 //! The journal also carries the spend ledger (per-row and per-seat daily
-//! totals, and cumulative macaroon spend scopes) because reserving budget
+//! totals, and the cumulative spend scopes of tokens) because reserving budget
 //! and opening a ticket must be one atomic step.
 
 use crate::Namespace;
@@ -756,7 +756,9 @@ impl Journal {
                     continue;
                 };
                 let spent = inner.state.ledger.get(&charge.key).copied().unwrap_or(0);
-                if spent.saturating_add(new.reserve_micro_usd) > cap {
+                // A ceiling is the length of a budget slice, and a reservation
+                // a charge against it (`PanZk.Authmesh.Decision.chargeFits64`).
+                if !dregg_authmesh::Meter::at(spent).charge_within(cap, new.reserve_micro_usd) {
                     return Err(JournalError::Budget {
                         key: charge.key.clone(),
                         cap,
@@ -1440,7 +1442,7 @@ mod tests {
             assert_eq!(
                 j.spent("sc:ab"),
                 5,
-                "macaroon scope spend outlives its ticket"
+                "token scope spend outlives its ticket"
             );
             assert_eq!(j.spent(&stale_day), 0, "old daily counters are dropped");
             assert_eq!(j.spent(&row_day_key("llm", utc_day(NOW))), 5);

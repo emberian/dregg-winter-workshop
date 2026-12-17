@@ -56,7 +56,7 @@ pub enum SealError {
 }
 
 /// The broker's root secret. Sub-keys are derived per purpose so the sealing
-/// key and the macaroon root key are independent.
+/// key and the token root key are independent.
 pub struct MasterKey(SecretBytes);
 
 impl MasterKey {
