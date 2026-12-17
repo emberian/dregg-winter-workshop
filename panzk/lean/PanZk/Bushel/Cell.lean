@@ -50,14 +50,22 @@ set_option autoImplicit false
 
     Input ports, in order: the arguments, the scratch slots, the cells,
     the clock, the `ok` flag, the return flag, the returned word, the break
-    and continue flags. Words `out ..` are the same ports after the call. -/
-def ports (nargs tmp ncells k : Nat) (fuel : BitVec 64) (out : Nat) : Ports where
+    and continue flags. Words `out ..` are the same ports after the call.
+
+    The first `hdr` scratch slots are the *header* of a turn: published
+    like the arguments and fixed to nothing. The compiled operation
+    restores its scratch slots and its run does not read them
+    (`progBody_exec` holds for every content of them), so a header is words
+    every turn publishes and no program can depend on: the object a call is
+    on and the digest of the signed call, which the receipt's digest then
+    binds in order with everything else the turn published. -/
+def ports (nargs hdr tmp ncells k : Nat) (fuel : BitVec 64) (out : Nat) : Ports where
   stateIn := (List.range k).map fun j => nargs + tmp + j
   stateOut := (List.range k).map fun j => out + (nargs + tmp + j)
-  pub := List.range nargs ++
+  pub := List.range nargs ++ ((List.range hdr).map fun j => nargs + j) ++
     (List.range (ncells - k)).map fun j => out + (nargs + tmp + (k + j))
   fixed :=
-    ((List.range tmp).map fun j => (nargs + j, 0#64)) ++
+    ((List.range (tmp - hdr)).map fun j => (nargs + hdr + j, 0#64)) ++
     ((List.range (ncells - k)).map fun j => (nargs + tmp + (k + j), 0#64)) ++
     [(nargs + tmp + ncells, fuel), (nargs + tmp + ncells + 1, 1#64),
      (nargs + tmp + ncells + 2, 0#64), (nargs + tmp + ncells + 3, 0#64),
@@ -68,11 +76,15 @@ def ports (nargs tmp ncells k : Nat) (fuel : BitVec 64) (out : Nat) : Ports wher
     seven arguments, fifteen scratch slots, twelve cells of which eight are
     state, and the fuel of the small bucket. -/
 theorem tab_ports (out : Nat) :
-    PanZk.Zkvm.CycleTab.portsAt out = ports 7 15 12 8 4#64 out := rfl
+    PanZk.Zkvm.CycleTab.portsAt out = ports 7 0 15 12 8 4#64 out := rfl
 
 /-- The argument words a trace carries. -/
 def argsOf (nargs : Nat) (w : Nat → BitVec 64) : List (BitVec 64) :=
   (List.range nargs).map w
+
+/-- The scratch slots a trace starts from: its header words, then zeros. -/
+def tmpOf (nargs hdr tmp : Nat) (w : Nat → BitVec 64) : List (BitVec 64) :=
+  ((List.range hdr).map fun j => nargs + j).map w ++ List.replicate (tmp - hdr) 0#64
 
 /-- The memory a trace starts from: its state words, then zero result
     cells. -/
@@ -126,6 +138,10 @@ private theorem getD_append_zeros (l : List (BitVec 64)) (n i : Nat) (h : l.leng
   rw [List.getD_eq_getElem?_getD, List.getElem?_append_right h, List.getElem?_replicate]
   split <;> rfl
 
+private theorem getD_append_right' (l r : List (BitVec 64)) (i : Nat) (h : l.length ≤ i) :
+    (l ++ r).getD i 0#64 = r.getD (i - l.length) 0#64 := by
+  rw [List.getD_eq_getElem?_getD, List.getElem?_append_right h, ← List.getD_eq_getElem?_getD]
+
 /-- A list read at `a, a + 1, …, a + n - 1` by a function that agrees with
     it there is the list's segment. -/
 private theorem map_range_segment (l : List (BitVec 64)) (g : Nat → BitVec 64) (a n : Nat)
@@ -146,15 +162,15 @@ private theorem map_range_segment (l : List (BitVec 64)) (g : Nat → BitVec 64)
 /-- A trace that meets the fixed words of `ports` carries, on the input
     ports of a layout of that shape, the start state of an operation on the
     trace's argument and state words. -/
-private theorem ports_in (L : Layout) (nargs tmp ncells k : Nat) (fuel : BitVec 64) (out : Nat)
-    (hv : L.nvars = nargs + tmp) (hc : L.ncells = ncells) (hk : k ≤ ncells)
-    (w : Nat → BitVec 64)
-    (fixed : ∀ q ∈ (ports nargs tmp ncells k fuel out).fixed, w q.1 = q.2) :
+private theorem ports_in (L : Layout) (nargs hdr tmp ncells k : Nat) (fuel : BitVec 64)
+    (out : Nat) (hv : L.nvars = nargs + tmp) (hc : L.ncells = ncells) (hk : k ≤ ncells)
+    (hh : hdr ≤ tmp) (w : Nat → BitVec 64)
+    (fixed : ∀ q ∈ (ports nargs hdr tmp ncells k fuel out).fixed, w q.1 = q.2) :
     ∀ i : Fin (nPortsP L), (w i.val).toNat =
       encodeP L (progIn (argsOf nargs w) (memOf nargs tmp ncells k w)
-        (List.replicate tmp 0#64) fuel) i := by
-  have f_tmp : ∀ j, j < tmp → w (nargs + j) = 0#64 := fun j hj =>
-    fixed (nargs + j, 0#64) (by
+        (tmpOf nargs hdr tmp w) fuel) i := by
+  have f_tmp : ∀ j, j < tmp - hdr → w (nargs + hdr + j) = 0#64 := fun j hj =>
+    fixed (nargs + hdr + j, 0#64) (by
       simp only [ports, List.mem_append, List.mem_map, List.mem_range]
       exact Or.inl (Or.inl ⟨j, hj, rfl⟩))
   have f_res : ∀ j, j < ncells - k → w (nargs + tmp + (k + j)) = 0#64 := fun j hj =>
@@ -175,14 +191,22 @@ private theorem ports_in (L : Layout) (nargs tmp ncells k : Nat) (fuel : BitVec 
   show (w i).toNat = _
   by_cases c1 : i < nargs
   · rw [encodeP_var L _ i (by omega) hi]
-    show (w i).toNat = ((argsOf nargs w ++ List.replicate tmp 0#64).getD i 0#64).toNat
+    show (w i).toNat = ((argsOf nargs w ++ tmpOf nargs hdr tmp w).getD i 0#64).toNat
     rw [argsOf, getD_map_range w nargs i _ c1]
+  have alen : (argsOf nargs w).length = nargs := by simp [argsOf]
+  by_cases c2h : i < nargs + hdr
+  · rw [encodeP_var L _ i (by omega) hi]
+    show (w i).toNat = ((argsOf nargs w ++ tmpOf nargs hdr tmp w).getD i 0#64).toNat
+    obtain ⟨j, rfl⟩ : ∃ j, i = nargs + j := ⟨i - nargs, by omega⟩
+    rw [getD_append_right' _ _ _ (by rw [alen]; omega), alen, Nat.add_sub_cancel_left, tmpOf,
+      List.map_map, getD_map_range _ hdr j _ (by omega)]
+    rfl
   by_cases c2 : i < nargs + tmp
   · rw [encodeP_var L _ i (by omega) hi]
-    show (w i).toNat = ((argsOf nargs w ++ List.replicate tmp 0#64).getD i 0#64).toNat
-    rw [getD_append_zeros _ _ _ (by simp [argsOf]; omega)]
-    obtain ⟨j, rfl⟩ : ∃ j, i = nargs + j := ⟨i - nargs, by omega⟩
-    rw [f_tmp j (by omega)]
+    show (w i).toNat = ((argsOf nargs w ++ tmpOf nargs hdr tmp w).getD i 0#64).toNat
+    obtain ⟨j, rfl⟩ : ∃ j, i = nargs + hdr + j := ⟨i - (nargs + hdr), by omega⟩
+    rw [getD_append_right' _ _ _ (by rw [alen]; omega), tmpOf,
+      getD_append_zeros _ _ _ (by simp [alen]; omega), f_tmp j (by omega)]
   by_cases c3 : i < nargs + tmp + k
   · obtain ⟨j, rfl⟩ : ∃ j, i = L.nvars + j := ⟨i - L.nvars, by omega⟩
     rw [encodeP_mem L _ j (by omega) hi]
@@ -236,17 +260,18 @@ private theorem ports_in (L : Layout) (nargs tmp ncells k : Nat) (fuel : BitVec 
     circuit that meets the fixed words: the program, run on the trace's
     argument words and on memory holding the trace's state words and zero
     result cells, accepts, and the trace carries the committed cells on its
-    memory ports after the call. No assumption is made about how the trace
-    was produced.
+    memory ports after the call. The run is the same whatever the `hdr`
+    header words are. No assumption is made about how the trace was
+    produced.
 
     `ticks` is the one fact about the program beyond `ok`: its runs fit the
     fuel the ports fix. Each class discharges it from its own tick count
     (the escrow by `padProg`, which fixes the count of every run). -/
-theorem sound (sg : ProgSig) (p : BushelProg) (ok : p.ok sg = true) (k : Nat)
-    (hk : k ≤ sg.ncells) (fuel : BitVec 64)
+theorem sound (sg : ProgSig) (p : BushelProg) (ok : p.ok sg = true) (hdr k : Nat)
+    (hk : k ≤ sg.ncells) (hh : hdr ≤ progTmp sg p) (fuel : BitVec 64)
     (ticks : ∀ env, 1 + (p.run sg env).2.2 ≤ fuel.toNat)
     (w : Nat → BitVec 64) (sat : (progCircuit sg p).Sat w)
-    (fixed : ∀ q ∈ (ports sg.nargs (progTmp sg p) sg.ncells k fuel
+    (fixed : ∀ q ∈ (ports sg.nargs hdr (progTmp sg p) sg.ncells k fuel
       (progCircuit sg p).outputOffset).fixed, w q.1 = q.2) :
     ∃ cells : List (BitVec 64),
       (p.run sg (opEnv (argsOf sg.nargs w)
@@ -258,14 +283,14 @@ theorem sound (sg : ProgSig) (p : BushelProg) (ok : p.ok sg = true) (k : Nat)
   have hv : (progLayout sg p).nvars = sg.nargs + progTmp sg p := by
     simp only [progLayout, progTmp]; omega
   have hc : (progLayout sg p).ncells = sg.ncells := rfl
-  have hin := ports_in (progLayout sg p) sg.nargs (progTmp sg p) sg.ncells k fuel
-    (progCircuit sg p).outputOffset hv hc hk w fixed
+  have hin := ports_in (progLayout sg p) sg.nargs hdr (progTmp sg p) sg.ncells k fuel
+    (progCircuit sg p).outputOffset hv hc hk hh w fixed
   have hargs : (argsOf sg.nargs w).length = sg.nargs := by simp [argsOf]
   have hcells : (memOf sg.nargs (progTmp sg p) sg.ncells k w).length = sg.ncells := by
     simp [memOf]; omega
   obtain ⟨rv, mem⟩ := compileBushelProg_wprg_ports sg p ok (argsOf sg.nargs w)
-    (memOf sg.nargs (progTmp sg p) sg.ncells k w) (List.replicate (progTmp sg p) 0#64) fuel
-    hargs hcells (by simp) (ticks _) w sat hin
+    (memOf sg.nargs (progTmp sg p) sg.ncells k w) (tmpOf sg.nargs hdr (progTmp sg p) w) fuel
+    hargs hcells (by simp [tmpOf]; omega) (ticks _) w sat hin
   have one : w ((progCircuit sg p).outputOffset + (nPorts (progLayout sg p) + 1)) = 1#64 := by
     have e : nPorts (progLayout sg p) + 1 = sg.nargs + progTmp sg p + sg.ncells + 3 := by
       simp only [nPorts]; omega
@@ -287,31 +312,35 @@ theorem sound (sg : ProgSig) (p : BushelProg) (ok : p.ok sg = true) (k : Nat)
 /-- One turn of a class with `k` state cells: from state `s`, publishing
     `x`, to state `t`. Some argument words make the program accept on
     memory holding `s` and zero result cells; `t` is the first `k`
-    committed cells, and `x` is the argument words followed by the
-    remaining committed cells. -/
-def Turn (sg : ProgSig) (p : BushelProg) (k : Nat) (s x t : List (BitVec 64)) : Prop :=
-  ∃ args cells : List (BitVec 64), args.length = sg.nargs ∧
+    committed cells, and `x` is the argument words, the `hdr` header words
+    and the remaining committed cells. The header is any words: the run
+    does not read them. -/
+def Turn (sg : ProgSig) (p : BushelProg) (hdr k : Nat) (s x t : List (BitVec 64)) : Prop :=
+  ∃ args header cells : List (BitVec 64), args.length = sg.nargs ∧ header.length = hdr ∧
     (p.run sg (opEnv args (s ++ List.replicate (sg.ncells - k) 0#64))).1 = some cells ∧
-    x = args ++ cells.drop k ∧ t = cells.take k
+    x = args ++ header ++ cells.drop k ∧ t = cells.take k
 
-/-- The ports of the class of `p` with `k` state cells and fuel `fuel`. -/
-def classPorts (sg : ProgSig) (p : BushelProg) (k : Nat) (fuel : BitVec 64) : Ports :=
-  ports sg.nargs (progTmp sg p) sg.ncells k fuel (progCircuit sg p).outputOffset
+/-- The ports of the class of `p` with `hdr` header words, `k` state cells
+    and fuel `fuel`. -/
+def classPorts (sg : ProgSig) (p : BushelProg) (hdr k : Nat) (fuel : BitVec 64) : Ports :=
+  ports sg.nargs hdr (progTmp sg p) sg.ncells k fuel (progCircuit sg p).outputOffset
 
 /-- The registered relation of a compiled program relates only its turns,
     for every state, published words and successor. -/
-theorem relation_turn (sg : ProgSig) (p : BushelProg) (ok : p.ok sg = true) (k : Nat)
-    (hk : k ≤ sg.ncells) (fuel : BitVec 64)
+theorem relation_turn (sg : ProgSig) (p : BushelProg) (ok : p.ok sg = true) (hdr k : Nat)
+    (hk : k ≤ sg.ncells) (hh : hdr ≤ progTmp sg p) (fuel : BitVec 64)
     (ticks : ∀ env, 1 + (p.run sg env).2.2 ≤ fuel.toNat)
     {s x t : List (BitVec 64)}
-    (h : Relation (progCircuit sg p) (classPorts sg p k fuel) s x t) : Turn sg p k s x t := by
+    (h : Relation (progCircuit sg p) (classPorts sg p hdr k fuel) s x t) :
+    Turn sg p hdr k s x t := by
   obtain ⟨w, sat, fixed, rfl, rfl, rfl⟩ := h
-  obtain ⟨cells, run, len, mem⟩ := sound sg p ok k hk fuel ticks w sat fixed
-  refine ⟨argsOf sg.nargs w, cells, by simp [argsOf], run, ?_, ?_⟩
-  · show (List.range sg.nargs ++ _).map w = _
-    rw [List.map_append, List.map_map]
+  obtain ⟨cells, run, len, mem⟩ := sound sg p ok hdr k hk hh fuel ticks w sat fixed
+  refine ⟨argsOf sg.nargs w, ((List.range hdr).map fun j => sg.nargs + j).map w, cells,
+    by simp [argsOf], by simp, run, ?_, ?_⟩
+  · show (List.range sg.nargs ++ _ ++ _).map w = _
+    rw [List.map_append, List.map_append]
     congr 1
-    rw [map_range_segment cells _ k (sg.ncells - k) (by omega) (fun j hj => by exact mem (k + j) (by omega)),
+    rw [List.map_map, map_range_segment cells _ k (sg.ncells - k) (by omega) (fun j hj => by exact mem (k + j) (by omega)),
       List.take_of_length_le (by rw [List.length_drop]; omega)]
   · show (List.map _ (List.range k)).map w = _
     rw [List.map_map, map_range_segment cells _ 0 k (by omega)
@@ -334,18 +363,18 @@ variable {A ι : Type} {H : Compress} {G : Combine} {keys : Keys ι} {play : Pla
 
     Undischarged premises: `Residual` (its docstring names who discharges
     each field) and `ticks` (the class's own tick count). -/
-theorem history (sg : ProgSig) (p : BushelProg) (ok : p.ok sg = true) (k : Nat)
-    (hk : k ≤ sg.ncells) (fuel : BitVec 64)
+theorem history (sg : ProgSig) (p : BushelProg) (ok : p.ok sg = true) (hdr k : Nat)
+    (hk : k ≤ sg.ncells) (hh : hdr ≤ progTmp sg p) (fuel : BitVec 64)
     (ticks : ∀ env, 1 + (p.run sg env).2.2 ≤ fuel.toNat)
-    (res : Residual (Relation (progCircuit sg p) (classPorts sg p k fuel)) J H G keys play e)
+    (res : Residual (Relation (progCircuit sg p) (classPorts sg p hdr k fuel)) J H G keys play e)
     (accepted : Decision keys e a f κ count coins)
-    (clean : ¬ Failure A (Relation (progCircuit sg p) (classPorts sg p k fuel)) J H G keys play κ
+    (clean : ¬ Failure A (Relation (progCircuit sg p) (classPorts sg p hdr k fuel)) J H G keys play κ
       count coins) :
     e.sfq a ∧ ∃ log : Log, log.size = PanZk.Zkvm.CycleCounter.value count ∧
-      Run (Turn sg p k) J (e.start a) log f.state ∧ log.digest H G = f.digest := by
+      Run (Turn sg p hdr k) J (e.start a) log f.state ∧ log.digest H G = f.digest := by
   obtain ⟨sfq, log, n, run, d⟩ := reaches res accepted clean
   exact ⟨sfq, log, n,
-    run.mono (fun _ _ _ r => relation_turn sg p ok k hk fuel ticks r) (fun _ _ _ _ j => j), d⟩
+    run.mono (fun _ _ _ r => relation_turn sg p ok hdr k hk hh fuel ticks r) (fun _ _ _ _ j => j), d⟩
 
 #assert_std_axioms sound relation_turn history
 
