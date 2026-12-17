@@ -15,7 +15,8 @@ carriage returns included, every escape form) into canonical form and `parse` re
   (`bodyFormC jsonP`): the body's view as one JSON document is a value with RFC 8259 numbers.
 * `resp_check_json` is the response check's entry (`entryProg`) with `resp_body_json` as its body
   region: one HTTP/1.1 response with status 200 whose body is that document
-  (`entryFormC jsonP`). -/
+  (`entryFormC jsonP`), and the document is the value whose tree the body advice's second cell
+  names (`(node, canonical stream)`), which the reveals walk (`ResponseJsonReveal`). -/
 
 namespace PanZk.WitnessedCall.Resp
 
@@ -31,8 +32,10 @@ open PanZk.WitnessedCall.Text
 set_option autoImplicit false
 
 /-- What `resp_body_json` establishes of a body: its view as one JSON document is a value with
-RFC 8259 numbers. -/
-def jsonP : BodyProp := fun body _ _ _ => ∃ v : JVal, v.NumsOk ∧ responseView .json body = some v
+RFC 8259 numbers, held by the tree at the node the body advice's second cell names over the
+canonical stream it names. -/
+def jsonP : BodyProp := fun body mem adv _ => ∃ v : JVal, v.NumsOk ∧ responseView .json body = some v ∧
+  Tree mem (mem (adv + 1#64)).2 v (mem (adv + 1#64)).1
 
 /-- `resp_body_json` on `(adv, pub)`, carried `[tb, tb2]`, with `json_val` at `valId` and
 `json_lex` at `lexId`. -/
@@ -124,7 +127,7 @@ theorem jsonBody_satisfies (book : SemBook) (id valId lexId : Nat) (hv : valId <
   simp only [show (0#64 : BitVec 64).toNat = 0 from rfl, Nat.sub_zero] at hrun
   have hjl := jsonLex_of_lexRun _ _ _ hrun
   have hnum := tree_numsOk mem _ v _ hvt
-  refine ⟨v, hnum, ?_⟩
+  refine ⟨v, hnum, ?_, hvt⟩
   show readJson _ = some v
   simp only [readJson, hjl, Option.bind_some, parse_ser v hnum]
 

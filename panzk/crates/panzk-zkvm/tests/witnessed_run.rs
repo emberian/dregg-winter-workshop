@@ -14,6 +14,9 @@
 
 use std::time::Instant;
 
+/// The salt the tool call's committed reveal is committed under.
+const SAVED_SALT: [u8; 32] = [0x5a; 32];
+
 use dsig_binfield::BinZkProfile;
 use panzk_zktls::pqtlsn_receipt::{VerifiedReceipt, verify_receipt, witness};
 use panzk_zkvm::sem_vm::{SemHidingPolicy, SemOutcome, SemProveOptions, SemVmZkProof};
@@ -21,6 +24,7 @@ use panzk_zkvm::witnessed_call::run::{
     ChainLink, RunCall, RunEnvelope, RunParams, check_chain, committed_runs, execute_run, run_context, run_program,
 };
 use panzk_zkvm::witnessed_call::{CallSide, RespShape, ResponseKind, call_settled_root};
+use panzk_zkvm::witnessed_response::{JsonReveal, JsonRevealSpec, PathSeg, value_commitment};
 use panzk_zkvm::witnessed_text::{layout_blocks, run_salts};
 
 const PROFILE: BinZkProfile = BinZkProfile::Standard128;
@@ -110,7 +114,11 @@ fn four_chained_calls_with_a_tool_call_fold_into_one_receipt_a_fresh_verifier_ch
         salts: &layouts[k].1,
         kind: match files[k].answer_salt {
             Some(salt) => ResponseKind::ModelApi { text_salt: salt.try_into().expect("a 32-byte salt") },
-            None => ResponseKind::Json,
+            // The tool's answer reveals its note's `id`, shown, and whether it was `saved`, committed.
+            None => ResponseKind::Json(vec![
+                JsonRevealSpec::Shown(vec![PathSeg::Key(b"id".to_vec())]),
+                JsonRevealSpec::Committed(vec![PathSeg::Key(b"saved".to_vec())], SAVED_SALT),
+            ]),
         },
     };
     let calls: Vec<RunCall<'_>> = (0..N as usize).map(call).collect();
@@ -118,7 +126,14 @@ fn four_chained_calls_with_a_tool_call_fold_into_one_receipt_a_fresh_verifier_ch
     let envelope = RunEnvelope::for_params(&prog, &RunParams::SHORT_TOOL_TURN, N).unwrap();
     let t = Instant::now();
     let (execution, reveals) = execute_run(&prog, &envelope, RUN_ID, &calls).unwrap();
-    assert_eq!(reveals[3], RespShape::Json, "the tool's answer is one JSON document, nothing of it revealed");
+    assert_eq!(
+        reveals[3],
+        RespShape::Json(vec![
+            JsonReveal::Shown { path: vec![PathSeg::Key(b"id".to_vec())], value: b"\"note-7\"".to_vec() },
+            JsonReveal::Committed { path: vec![PathSeg::Key(b"saved".to_vec())], commitment: value_commitment(&SAVED_SALT, b"true") },
+        ]),
+        "the tool's answer is one JSON document, its note's id shown and its saved flag committed"
+    );
     let exec_time = t.elapsed();
     assert_eq!(execution.statement.outcome, SemOutcome::Ok);
     let t = Instant::now();

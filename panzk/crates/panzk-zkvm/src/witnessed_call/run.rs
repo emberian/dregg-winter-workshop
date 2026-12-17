@@ -111,6 +111,10 @@ pub struct RunParams {
     /// JSON values in the events' data, all events together, or in a body that is one JSON
     /// document (each member's value and each array element counts, and each top value).
     pub json_nodes: u64,
+    /// Reveals of a JSON-document response at declared paths.
+    pub json_reveals: u64,
+    /// Steps of each reveal's path.
+    pub path_steps: u64,
 }
 
 impl RunParams {
@@ -132,6 +136,8 @@ impl RunParams {
         chunks: 128,
         events: 128,
         json_nodes: 1024,
+        json_reveals: 4,
+        path_steps: 4,
     };
 
     /// A short tool-call turn: a request of up to 4 KiB (a short prompt or a tool's result, as a
@@ -152,9 +158,11 @@ impl RunParams {
         chunks: 32,
         events: 32,
         json_nodes: 256,
+        json_reveals: 4,
+        path_steps: 4,
     };
 
-    fn fields(&self) -> [u64; 11] {
+    fn fields(&self) -> [u64; 13] {
         [
             self.request_records,
             self.request_bytes,
@@ -167,6 +175,8 @@ impl RunParams {
             self.chunks,
             self.events,
             self.json_nodes,
+            self.json_reveals,
+            self.path_steps,
         ]
     }
 }
@@ -195,7 +205,8 @@ struct CallBounds {
     /// chunk size line (`chunkProg`), one per event's line before its data (`preW`), one per
     /// string, number and member key (`strProg`, `numProg`, `keyW`).
     scans: u64,
-    /// Value commitments: the committed runs, the two shown values, the answer.
+    /// Value commitments: the committed runs, the two shown values, the answer, and a JSON
+    /// document's revealed values and their paths' keys.
     commits: u64,
 }
 
@@ -208,7 +219,7 @@ impl CallBounds {
             ct_chunks: dir_chunks(p.request_bytes, p.request_records) + dir_chunks(p.response_bytes, p.response_records),
             lit_rows: p.request_bytes.div_ceil(16),
             scans: p.request_runs + 1 + 2 * p.header_lines + p.chunks + p.events + 2 * p.json_nodes,
-            commits: p.committed_runs + 3,
+            commits: p.committed_runs + 3 + p.json_reveals * (p.path_steps + 1),
         }
     }
 }
@@ -238,6 +249,12 @@ impl CallBounds {
 ///   object's end, at most once an event for each object it searches; `first_at` once an event;
 ///   `text_at` once an event and once at the end; `json_lex` once a byte of an event's data or of
 ///   a JSON body; `json_cp` once a `\u` escape (six bytes).
+/// * reveals of a JSON document (`ResponsePath`, `ResponseJsonReveal`): `json_reveals` once a
+///   reveal and once at the end; `json_path` and `path_digest` once a step and once at a path's
+///   end; `json_key` once a member passed and `json_nth` once an element passed, each at most the
+///   document's values a reveal; `val_commit` once a key and once a value, `val_commit_block` over
+///   keys and values (a path's keys are distinct keys of the document, each at most the response's
+///   bytes together).
 /// * `call_body` once, and one of its shapes once (`shape_model`; or `shape_json` with
 ///   `resp_check_json` and `resp_body_json`; or `shape_json_cl` with `resp_check_json_cl` and
 ///   `resp_body_json`, `http_hdr_cl` once a header line and once at the blank line, `dec_run` once
@@ -256,7 +273,10 @@ fn call_lanes(name: &str, p: &RunParams) -> Option<u64> {
         "req_lits" => b.lit_rows,
         "req_runs" => p.request_runs,
         "val_commit" => b.commits,
-        "val_commit_block" => (32 * b.commits + p.request_bytes + rs) / 136 + b.commits,
+        "val_commit_block" => (32 * b.commits + p.request_bytes + rs + 2 * p.json_reveals * rs) / 136 + b.commits,
+        "json_reveals" => p.json_reveals + 1,
+        "json_path" | "path_digest" => p.json_reveals * (p.path_steps + 1),
+        "json_key" | "json_nth" => p.json_reveals * n,
         "str_scan_part" => 2 * b.scans,
         "str_scan_full" => b.bytes / 16,
         "json_val" | "json_null" | "json_true" | "json_false" | "json_num" | "json_str" | "json_arr" | "json_obj" => n,
@@ -373,8 +393,10 @@ impl RunEnvelope {
         // container), the shown values' and the answer's streams (at most the response's bytes,
         // two zero cells each), the salt (two cells and two zero cells) and the commitment (two);
         // three cells of the shown values' salt. A JSON document's cells (`append_response_json`)
-        // are fewer: the same head, chunk, body and canonical cells and trees, no public cells,
-        // events or reveals.
+        // are the same head, chunk, body and canonical cells and trees, no events, and its reveals'
+        // (`json_reveals`): the path stream (at most the response's bytes, two zero cells), and a
+        // reveal two cells, three a path step and three at its end, an advice cell a member a key
+        // passes (at most the document's values a step), the salt (two cells and two zero cells).
         let dir = |records: u64, bytes: u64| 11 + 8 * records + 4 * (bytes + 63 * records).div_ceil(64) + 1 + bytes.div_ceil(16) + 2;
         let response_cells = 11
             + 2 * (params.header_lines + 1)
@@ -389,7 +411,10 @@ impl RunEnvelope {
             + 3
             + 6
             + 4
-            + 2;
+            + 2
+            + params.response_bytes.div_ceil(16)
+            + 2
+            + params.json_reveals * (2 + 3 * (params.path_steps + 1) + params.path_steps * params.json_nodes + 4);
         let call_cells = 4
             + dir(params.request_records, params.request_bytes)
             + dir(params.response_records, params.response_bytes)
@@ -500,7 +525,7 @@ pub fn execute_run(
     for (i, c) in calls.iter().enumerate() {
         let request = CallSide { secret: c.request.secret, records: c.request.records };
         let response = CallSide { secret: c.response.secret, records: c.response.records };
-        let (call, _, _, r) = append_call(&mut ar, prog, request, response, c.blocks, c.salts, c.kind)?;
+        let (call, _, _, r) = append_call(&mut ar, prog, request, response, c.blocks, c.salts, c.kind.clone())?;
         ar.set(list + i as u64, call, 0);
         reveals.push(r);
     }

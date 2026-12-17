@@ -109,9 +109,19 @@ def revealWords (mem : Heap) (pub zs : BitVec 64) : List (BitVec 64) :=
 /-- The four zero words a shape root starts from when it is not a model API's. -/
 def zeroW4 : List (BitVec 64) := List.replicate 4 0#64
 
+/-- The root of a response whose body is one JSON document, from the record `R` of its reveals:
+`H(0⁴ ‖ H([1, 0, 0, 0] ‖ R))`. -/
+def jsonRootOf (R : List (BitVec 64)) : List (BitVec 64) := Hr (zeroW4 ++ Hr ([1#64, 0#64, 0#64, 0#64] ++ R))
+
 /-- The root of a response whose body is one JSON document and nothing revealed:
 `H(0⁴ ‖ H([1, 0, 0, 0] ‖ 0⁴))`. -/
-def jsonShapeWords : List (BitVec 64) := Hr (zeroW4 ++ Hr ([1#64, 0#64, 0#64, 0#64] ++ zeroW4))
+def jsonShapeWords : List (BitVec 64) := jsonRootOf zeroW4
+
+/-- The body advice of the response check at the call advice `a`, and the document's node and
+canonical stream it names (`ResponseJsonBody`). -/
+def bodyAdv (mem : Heap) (a : BitVec 64) : BitVec 64 := (mem ((mem (a + 1#64)).2 + 2#64)).2
+def docNode (mem : Heap) (a : BitVec 64) : BitVec 64 := (mem (bodyAdv mem a + 1#64)).1
+def docStream (mem : Heap) (a : BitVec 64) : BitVec 64 := (mem (bodyAdv mem a + 1#64)).2
 
 /-- **What `shape_model` establishes** on the call advice `a` (cells `(lay, ra)` at `a + 1`,
 `(pub, zs)` at `a + 2`) and its returned record `ret`: `resp_check`'s contract on `(ra, pub)`, the
@@ -121,12 +131,16 @@ def ModelFacts (mem : Heap) (a ret : BitVec 64) : Prop :=
     (mem (mem (a + 2#64)).1).2.toNat < 2 ^ 40 ∧ (mem ((mem (a + 2#64)).1 + 1#64)).2.toNat < 2 ^ 40 ∧
     digestAt mem ret = revealWords mem (mem (a + 2#64)).1 (mem (a + 2#64)).2
 
-/-- **What `shape_json` establishes** on the call advice `a` and its returned record `ret`:
-`resp_check_json`'s contract on `(ra, pub)` (one HTTP/1.1 response with status 200 whose body reads
-as one JSON document), and the record holds `jsonShapeWords`. -/
+/-- **What `shape_json` or `shape_json_cl` establishes** on the call advice `a` and its returned
+record `ret`: the response check's contract on `(ra, pub)` (one HTTP/1.1 response with status 200
+whose body reads as one JSON document, the value the tree at `docNode` holds), and for that value
+a list of reveals, each a path, the value at it and a 32-byte salt, whose chain under the 32 bytes
+at `zs` the record's root `jsonRootOf` holds. -/
 def JsonFacts (mem : Heap) (a ret : BitVec 64) : Prop :=
   Resp.entryFormC Resp.jsonP mem (mem (a + 1#64)).2 (mem (a + 2#64)).1 [] 0#64 ∧
-    digestAt mem ret = jsonShapeWords
+    ∀ v, Resp.Tree mem (docStream mem a) v (docNode mem a) →
+      ∃ items : List (List PathSeg × JVal × Bytes), (∀ it ∈ items, Resp.ItemOk v it) ∧
+        digestAt mem ret = jsonRootOf (Resp.revChain Hr (streamBytes mem (mem (a + 2#64)).2 0 32) items)
 
 def modelC : RegionContract
   | mem, a, _, [], ret => ModelFacts mem a ret
@@ -187,6 +201,8 @@ def callContracts : BookContracts callBook
   | 44 => modelC | 45 => jsonShapeC | 46 => jsonShapeC
   | 47 => Resp.entryFormC Resp.jsonP | 48 => Resp.bodyFormC Resp.jsonP | 49 => Resp.entryFormC Resp.jsonP
   | 50 => Resp.hdrClC | 51 => Resp.decC
+  | 52 => Resp.nthC | 53 => Resp.keyDynC | 54 => Resp.pathC | 55 => Resp.digestC Hr
+  | 56 => Resp.revealsC Hr
   | _ => fun _ _ _ _ _ => True
 
 theorem callStreamIds_small : callStreamIds.Small := ⟨⟨by decide, by decide, by decide⟩, by decide, by decide⟩
@@ -295,15 +311,18 @@ theorem shape_json_satisfies : RegionSatisfiesContract callBook realSponge callC
   rw [show shapeJsonSrc.regionId = 45 by decide +kernel]
   show JsonFacts mem a0 _
   have hent : Resp.entryFormC Resp.jsonP mem v7 v10 [] v13 := hcall9 rfl
-  have e1 := real_hash _ _ rfl rfl hhash11
-  have e2 := real_hash _ _ rfl rfl hhash12
-  refine ⟨hent, ?_⟩
-  show [(mem v23).1, (mem v23).2, (mem (v23 ^^^ 1#64)).1, (mem (v23 ^^^ 1#64)).2] = jsonShapeWords
-  rw [halloc13.1, halloc13.2]
-  show [v19, v20, v21, v22] = Hr (zeroW4 ++ Hr ([1#64, 0#64, 0#64, 0#64] ++ zeroW4))
-  rw [e2]
-  have k : [v15, v16, v17, v18] = Hr ([1#64, 0#64, 0#64, 0#64] ++ zeroW4) := e1
-  show Hr (zeroW4 ++ [v15, v16, v17, v18]) = _
+  have hrev : Resp.revealsC Hr mem v10 v20 [v21, v11] v23 := hcall17 rfl
+  have e1 := real_hash _ _ rfl rfl hhash24
+  have e2 := real_hash _ _ rfl rfl hhash25
+  refine ⟨hent, fun v hv => ?_⟩
+  obtain ⟨items, hitems, hR⟩ := hrev v hv
+  refine ⟨items, hitems, ?_⟩
+  show [(mem v40).1, (mem v40).2, (mem (v40 ^^^ 1#64)).1, (mem (v40 ^^^ 1#64)).2] = _
+  rw [halloc26.1, halloc26.2]
+  show [v36, v37, v38, v39] = Hr (zeroW4 ++ Hr ([1#64, 0#64, 0#64, 0#64] ++ _))
+  rw [e2, ← hR]
+  have k : [v32, v33, v34, v35] = Hr ([1#64, 0#64, 0#64, 0#64] ++ digestAt mem v23) := e1
+  show Hr (zeroW4 ++ [v32, v33, v34, v35]) = _
   rw [k]
 
 theorem shape_json_cl_satisfies : RegionSatisfiesContract callBook realSponge callContracts shapeJsonClSrc := by
@@ -314,15 +333,18 @@ theorem shape_json_cl_satisfies : RegionSatisfiesContract callBook realSponge ca
   rw [show shapeJsonClSrc.regionId = 46 by decide +kernel]
   show JsonFacts mem a0 _
   have hent : Resp.entryFormC Resp.jsonP mem v7 v10 [] v13 := hcall9 rfl
-  have e1 := real_hash _ _ rfl rfl hhash11
-  have e2 := real_hash _ _ rfl rfl hhash12
-  refine ⟨hent, ?_⟩
-  show [(mem v23).1, (mem v23).2, (mem (v23 ^^^ 1#64)).1, (mem (v23 ^^^ 1#64)).2] = jsonShapeWords
-  rw [halloc13.1, halloc13.2]
-  show [v19, v20, v21, v22] = Hr (zeroW4 ++ Hr ([1#64, 0#64, 0#64, 0#64] ++ zeroW4))
-  rw [e2]
-  have k : [v15, v16, v17, v18] = Hr ([1#64, 0#64, 0#64, 0#64] ++ zeroW4) := e1
-  show Hr (zeroW4 ++ [v15, v16, v17, v18]) = _
+  have hrev : Resp.revealsC Hr mem v10 v20 [v21, v11] v23 := hcall17 rfl
+  have e1 := real_hash _ _ rfl rfl hhash24
+  have e2 := real_hash _ _ rfl rfl hhash25
+  refine ⟨hent, fun v hv => ?_⟩
+  obtain ⟨items, hitems, hR⟩ := hrev v hv
+  refine ⟨items, hitems, ?_⟩
+  show [(mem v40).1, (mem v40).2, (mem (v40 ^^^ 1#64)).1, (mem (v40 ^^^ 1#64)).2] = _
+  rw [halloc26.1, halloc26.2]
+  show [v36, v37, v38, v39] = Hr (zeroW4 ++ Hr ([1#64, 0#64, 0#64, 0#64] ++ _))
+  rw [e2, ← hR]
+  have k : [v32, v33, v34, v35] = Hr ([1#64, 0#64, 0#64, 0#64] ++ digestAt mem v23) := e1
+  show Hr (zeroW4 ++ [v32, v33, v34, v35]) = _
   rw [k]
 
 theorem call_body_satisfies : RegionSatisfiesContract callBook realSponge callContracts callBodySrc := by
@@ -414,7 +436,7 @@ theorem callBook_regions : ∀ src ∈ callBook.srcs, RegionSatisfiesContract ca
   case inr =>
     clear hsrc
     simp only [callBookTail, List.mem_cons, List.not_mem_nil, or_false] at h
-    rcases h with h | h | h | h | h | h | h | h <;> rw [h]
+    rcases h with h | h | h | h | h | h | h | h | h | h | h | h | h <;> rw [h]
     · exact shape_model_satisfies
     · exact shape_json_satisfies
     · exact shape_json_cl_satisfies
@@ -427,6 +449,19 @@ theorem callBook_regions : ∀ src ∈ callBook.srcs, RegionSatisfiesContract ca
     · exact Resp.hdrCl_satisfies callBook callTextIds (by decide) ridDec ridHdrCl (by decide) (by decide)
         callContracts rfl rfl rfl realSponge
     · exact Resp.dec_satisfies callBook ridDec (by decide) callContracts rfl realSponge
+    · exact Resp.nth_satisfies callBook ridNth (by decide) callContracts rfl realSponge
+    · exact Resp.keyDyn_satisfies callBook callStreamIds.body.copy ridKey (by decide) (by decide) callContracts
+        rfl rfl realSponge
+    · exact Resp.path_satisfies callBook ridKey ridNth ridPath (by decide) (by decide) (by decide) callContracts
+        rfl rfl rfl realSponge
+    · exact rsc_transfer callBook callBook _ _ callContracts callContracts _ real_spongeOf (fun _ _ _ _ _ _ h => h)
+        (fun _ _ _ _ _ h => h)
+        (Resp.digest_satisfies callBook Hr callStreamIds.commit ridDigest (by decide) (by decide) callContracts
+          rfl rfl)
+    · exact rsc_transfer callBook callBook _ _ callContracts callContracts _ real_spongeOf (fun _ _ _ _ _ _ h => h)
+        (fun _ _ _ _ _ h => h)
+        (Resp.reveals_satisfies callBook Hr ridPath ridDigest callStreamIds.commit ridReveals (by decide) (by decide)
+          (by decide) (by decide) callContracts rfl rfl rfl rfl)
   rcases List.mem_append.mp h with h | h
   case inr =>
     clear hsrc
