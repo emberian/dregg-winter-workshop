@@ -21,7 +21,8 @@ mod retained;
 mod ordered_funding;
 pub use ordered_funding::FundingAward;
 pub use retained::{
-    reserved_exit_digest, retain_effect, RetainTerms, RESERVED_EXIT_CONTEXT, RETAIN_CONTEXT,
+    circulation_binding, circulation_digest, private_payment_binding, reserved_exit_digest,
+    retain_effect, RetainTerms, CIRCULATION_CONTEXT, RESERVED_EXIT_CONTEXT, RETAIN_CONTEXT,
 };
 
 type Pin = [u8; 32];
