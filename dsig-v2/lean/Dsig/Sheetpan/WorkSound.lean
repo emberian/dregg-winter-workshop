@@ -11,7 +11,7 @@ the tree segment and the statement relate as `Meaning` says: every lane
 satisfies every program row and fixed word, consecutive lanes carry the
 state, lane 0 starts at the children's pinned state, the digest is the
 block chain of each lane's message from the child's digest, each hash port
-of each lane is one permutation of its padded input, and the statement
+of each lane outputs the first words of the sponge of its input words, and the statement
 holds the last lane's state and words, zero padding and the last digest.
 The permutation `perm` and the reading of shift codes `ops` are arbitrary;
 `PanZk.Zkvm.CycleWork` instantiates them with Keccak-p[1600,12] and
@@ -118,7 +118,7 @@ theorem sum_const {α : Type} (c : Nat) : ∀ l : List α, (l.map fun _ => c).su
   | _ :: l => by simp [sum_const c l, Nat.mul_succ]; omega
 
 theorem lists_length (r : Reg) :
-    r.lists.length = 6 + 2 * r.hashes.length + 6 * r.rows.length := by
+    r.lists.length = 6 + 3 * r.hashes.length + 6 * r.rows.length := by
   simp [Reg.lists, Form.lists, List.length_flatMap, sum_const]
   omega
 
@@ -135,7 +135,7 @@ theorem map_range_getD {α β : Type} (f : α → β) (d : α) (l : List α) :
 section reads
 variable (r : Reg) (env : List Nat)
 
-theorem hd_eval (i : Nat) (h : i < 13) : (hd i).eval r.params env = r.header.getD i 0 := by
+theorem hd_eval (i : Nat) (h : i < 14) : (hd i).eval r.params env = r.header.getD i 0 := by
   simp only [hd, Ex.eval]
   exact encode_hd r.header r.lists i (by simp [Reg.header]; omega)
 
@@ -154,6 +154,7 @@ theorem hd_eval (i : Nat) (h : i < 13) : (hd i).eval r.params env = r.header.get
 @[simp] theorem pad_eval : pad.eval r.params env = r.pad := hd_eval r env 10 (by decide)
 @[simp] theorem hashes_eval : hashes.eval r.params env = r.hashes.length := hd_eval r env 11 (by decide)
 @[simp] theorem rows_eval : rows.eval r.params env = r.rows.length := hd_eval r env 12 (by decide)
+@[simp] theorem portTotal_eval : portTotal.eval r.params env = r.portTotal := hd_eval r env 13 (by decide)
 
 theorem len_eval (i : Ex) (hi : i.eval r.params env < r.lists.length) :
     (len H i).eval r.params env = (r.lists.getD (i.eval r.params env) []).length := by
@@ -197,20 +198,23 @@ variable (r : Reg)
 @[simp] theorem lists_5 : r.lists.getD 5 [] = r.rows.flatMap fun x => [x.a.const, x.b.const, x.c.const] := by
   simp [Reg.lists]
 
-theorem lists_hash (q t : Nat) (hq : q < r.hashes.length) (ht : t < 2) :
-    r.lists.getD (6 + (2 * q + t)) [] = [(r.hashes.getD q ([], [])).1, (r.hashes.getD q ([], [])).2].getD t [] := by
+theorem lists_hash (q t : Nat) (hq : q < r.hashes.length) (ht : t < 3) :
+    r.lists.getD (6 + (3 * q + t)) [] =
+      [(r.hashes.getD q ([], [])).1, (r.hashes.getD q ([], [])).2, [r.portOffset q]].getD t [] := by
   simp only [Reg.lists, List.append_assoc]
   rw [getD_right [] (by simp), getD_left [] (by simp [List.length_flatMap, sum_const]; omega)]
   simp only [List.length_cons, List.length_nil]
-  rw [show 6 + (2 * q + t) - 6 = 2 * q + t by omega]
-  exact getD_flatMap (fun h : List Nat × List Nat => [h.1, h.2]) 2 (fun _ => rfl) [] ([], []) _ q t hq ht
+  rw [show 6 + (3 * q + t) - 6 = 3 * q + t by omega]
+  rw [getD_flatMap (fun q => [(r.hashes.getD q ([], [])).1, (r.hashes.getD q ([], [])).2, [r.portOffset q]]) 3
+    (fun _ => rfl) [] 0 _ q t (by simpa using hq) ht]
+  simp [List.getD, hq]
 
 theorem lists_row (i t : Nat) (hi : i < r.rows.length) (ht : t < 6) :
-    r.lists.getD (6 + 2 * r.hashes.length + (6 * i + t)) [] = (r.rows.getD i noRow).lists.getD t [] := by
+    r.lists.getD (6 + 3 * r.hashes.length + (6 * i + t)) [] = (r.rows.getD i noRow).lists.getD t [] := by
   simp only [Reg.lists, List.append_assoc]
   rw [getD_right [] (by simp; omega), getD_right [] (by simp [List.length_flatMap, sum_const]; omega)]
-  simp only [List.length_cons, List.length_nil, List.length_flatMap, sum_const]
-  rw [show 6 + 2 * r.hashes.length + (6 * i + t) - 6 - 2 * r.hashes.length = 6 * i + t by omega]
+  simp only [List.length_cons, List.length_nil, List.length_flatMap, sum_const, List.length_range]
+  rw [show 6 + 3 * r.hashes.length + (6 * i + t) - 6 - 3 * r.hashes.length = 6 * i + t by omega]
   exact getD_flatMap (fun x : Work.Row => x.a.lists ++ x.b.lists ++ x.c.lists) 6
     (fun _ => by simp [Form.lists]) [] noRow _ i t hi ht
 
@@ -326,18 +330,18 @@ def lane (wv : Nat) (w : Seg) (l : Nat) : Nat → UInt64 := fun i => w (l * 2 ^ 
 theorem form_terms (r : Reg) (i side : Nat) (hi : i < r.rows.length) (hs : side < 3) :
     ((form side).inst r.params [i]).terms =
       ((r.rows.getD i noRow).side side).terms.map fun t => ({ word := t.1, op := t.2 } : WTerm) := by
-  have hl : 6 + 2 * r.hashes.length + 6 * i + 2 * side < r.lists.length := by
+  have hl : 6 + 3 * r.hashes.length + 6 * i + 2 * side < r.lists.length := by
     rw [lists_length]; omega
-  have hl1 : 6 + 2 * r.hashes.length + 6 * i + 2 * side + 1 < r.lists.length := by
+  have hl1 : 6 + 3 * r.hashes.length + 6 * i + 2 * side + 1 < r.lists.length := by
     rw [lists_length]; omega
-  have rw0 : r.lists.getD (6 + 2 * r.hashes.length + 6 * i + 2 * side) [] =
+  have rw0 : r.lists.getD (6 + 3 * r.hashes.length + 6 * i + 2 * side) [] =
       ((r.rows.getD i noRow).side side).terms.map (·.1) := by
     rw [Nat.add_assoc, lists_row r i (2 * side) hi (by omega)]; exact (row_lists _ side hs).1
-  have rw1 : r.lists.getD (6 + 2 * r.hashes.length + 6 * i + 2 * side + 1) [] =
+  have rw1 : r.lists.getD (6 + 3 * r.hashes.length + 6 * i + 2 * side + 1) [] =
       ((r.rows.getD i noRow).side side).terms.map (·.2) := by
     rw [Nat.add_assoc, Nat.add_assoc, lists_row r i (2 * side + 1) hi (by omega)]
     exact (row_lists _ side hs).2
-  have e0 : (termList (.var 0) side).eval r.params [i] = 6 + 2 * r.hashes.length + 6 * i + 2 * side := by
+  have e0 : (termList (.var 0) side).eval r.params [i] = 6 + 3 * r.hashes.length + 6 * i + 2 * side := by
     simp [termList, Ex.eval]
   simp only [form, TWLin.inst]
   rw [eval_range_one, len_eval r [i] _ (by rw [e0]; exact hl), e0, rw0, List.length_map]
@@ -346,7 +350,7 @@ theorem form_terms (r : Reg) (i side : Nat) (hi : i < r.rows.length) (hs : side 
   apply List.map_congr_left
   intro t ht
   have ht' : t < F.terms.length := by simpa using ht
-  have e1 : (termList (.var 1) side).eval r.params [t, i] = 6 + 2 * r.hashes.length + 6 * i + 2 * side := by
+  have e1 : (termList (.var 1) side).eval r.params [t, i] = 6 + 3 * r.hashes.length + 6 * i + 2 * side := by
     simp [termList, Ex.eval]
   have ev : (Ex.var 0).eval r.params [t, i] = t := rfl
   simp only [TWTerm.inst, TLane.inst]
@@ -661,9 +665,6 @@ theorem eqE_eval (ps env : List Nat) (a b : Ex) :
 /-- Input word `t ≥ 4 + n` of a digest block with `n` message words. -/
 def padVal (dom n t : Nat) : Nat := (if t = 4 + n then dom else 0) + (if t = 20 then 2 ^ 63 else 0)
 
-/-- Input word `t ≥ 8` of a hash port (`HashPort::padded`). -/
-def portVal (t : Nat) : Nat := if t = 8 then 0x1f else if t = 16 then 2 ^ 63 else 0
-
 section tree
 variable (ops : Nat → UInt64 → UInt64) (perm : List UInt64 → List UInt64) (r : Reg) (seg : Nat → Seg)
 
@@ -722,134 +723,6 @@ theorem pad_hold (hid : ∀ x, ops 0 x = x) (h : (template.piece r.params).Words
       (r.first + r.mlen / 16 * r.copies + c) * 2 ^ 5 + t by rfl, ← this]
     simp only [padVal]
     by_cases e1 : t = 4 + r.mlen % 16 <;> by_cases e2 : t = 20 <;> simp [e1, e2]
-
-/-- Hash port `q`'s input words and output words. -/
-def portIn (r : Reg) (q : Nat) : List Nat := (r.hashes.getD q ([], [])).1
-def portOut (r : Reg) (q : Nat) : List Nat := (r.hashes.getD q ([], [])).2
-
-theorem hash_list (q t : Ex) (env : List Nat) (ht : t.eval r.params env < 2)
-    (hq : q.eval r.params env < r.hashes.length) :
-    r.lists.getD ((6 + 2 * q + t).eval r.params env) [] =
-      [portIn r (q.eval r.params env), portOut r (q.eval r.params env)].getD (t.eval r.params env) [] := by
-  simp only [eval_add, eval_mul, eval_ofNat]
-  rw [Nat.add_assoc]; exact lists_hash r _ _ hq ht
-
-theorem hash_lt (q t : Ex) (env : List Nat) (ht : t.eval r.params env < 2)
-    (hq : q.eval r.params env < r.hashes.length) : (6 + 2 * q + t).eval r.params env < r.lists.length := by
-  simp only [eval_add, eval_mul, eval_ofNat]; rw [lists_length]; omega
-
-theorem portIn_el (env : List Nat) (q j : Ex) (hq : q.eval r.params env < r.hashes.length)
-    (hj : j.eval r.params env < (portIn r (q.eval r.params env)).length) :
-    (hashIn q j).eval r.params env = (portIn r (q.eval r.params env)).getD (j.eval r.params env) 0 := by
-  have := hash_list r q 0 env (by simp) hq
-  have hl := hash_lt r q 0 env (by simp) hq
-  simp only [hashIn]
-  have e : (6 + 2 * q : Ex).eval r.params env = (6 + 2 * q + 0 : Ex).eval r.params env := by
-    simp only [eval_add, eval_mul, eval_ofNat]; omega
-  rw [el_eval r env _ _ (by rw [e]; exact hl) (by rw [e, this]; simpa using hj), e, this]; simp
-
-theorem portIn_len (env : List Nat) (q : Ex) (hq : q.eval r.params env < r.hashes.length) :
-    (hashInLen q).eval r.params env = (portIn r (q.eval r.params env)).length := by
-  have := hash_list r q 0 env (by simp) hq
-  have hl := hash_lt r q 0 env (by simp) hq
-  simp only [hashInLen]
-  rw [len_eval r env _ (by simpa using hl)]
-  simpa using congrArg List.length this
-
-theorem portOut_el (env : List Nat) (q j : Ex) (hq : q.eval r.params env < r.hashes.length)
-    (hj : j.eval r.params env < (portOut r (q.eval r.params env)).length) :
-    (hashOut q j).eval r.params env = (portOut r (q.eval r.params env)).getD (j.eval r.params env) 0 := by
-  have := hash_list r q 1 env (by simp) hq
-  have hl := hash_lt r q 1 env (by simp) hq
-  simp only [hashOut]
-  have e : (7 + 2 * q : Ex).eval r.params env = (6 + 2 * q + 1 : Ex).eval r.params env := by
-    simp only [eval_add, eval_mul, eval_ofNat]; omega
-  rw [el_eval r env _ _ (by rw [e]; exact hl) (by rw [e, this]; simpa using hj), e, this]; simp
-
-theorem portOut_len (env : List Nat) (q : Ex) (hq : q.eval r.params env < r.hashes.length) :
-    (hashOutLen q).eval r.params env = (portOut r (q.eval r.params env)).length := by
-  have := hash_list r q 1 env (by simp) hq
-  have hl := hash_lt r q 1 env (by simp) hq
-  simp only [hashOutLen]
-  have e : (7 + 2 * q : Ex).eval r.params env = (6 + 2 * q + 1 : Ex).eval r.params env := by
-    simp only [eval_add, eval_mul, eval_ofNat]; omega
-  rw [len_eval r env _ (by rw [e]; exact hl), e]
-  simpa using congrArg List.length this
-
-/-- **Hash port inputs.** -/
-theorem port_in (h : (template.piece r.params).Linked seg) :
-    ∀ q < r.hashes.length, ∀ c < r.copies, ∀ i < (portIn r q).length,
-      lane r.wordVars (seg 0) c ((portIn r q).getD i 0) = seg 1 ((r.hash0 + q * r.copies + c) * 32 + i) := by
-  intro q hq c hc i hi
-  have hq' : (Ex.var 0).eval r.params [q] < r.hashes.length := hq
-  have hl := h _ (link_mem (in_hashItems (mem_range _ _ _ _ _ q (by simpa using hq)
-    (by simp only [Many.eval]; exact List.mem_append_left _ (mem_one _ _ _ _)))))
-  have hp := hl c (by simpa [TLink.inst] using hc) (pairInst r.params [i, q] _)
-    (by simp only [TLink.inst]
-        exact mem_range _ _ _ _ _ i (by rw [portIn_len r _ _ hq']; exact hi) (mem_one _ _ _ _))
-  have hv := portIn_el r [i, q] (.var 1) (.var 0) hq (by exact hi)
-  simp only [TLink.inst, pairInst, hv, strideIf_eval, copies_eval, wordVars_eval, input_eval, hash0_eval,
-    eval_add, eval_mul, eval_ofNat, Ex.eval, List.getD_cons_zero, List.getD_cons_succ, mul_stride hc,
-    Nat.zero_add] at hp
-  simp only [lane]; rw [hp]; congr 1; simp only [Nat.add_mul]
-
-/-- **Hash port outputs.** -/
-theorem port_out (h : (template.piece r.params).Linked seg) :
-    ∀ q < r.hashes.length, ∀ c < r.copies, ∀ i < (portOut r q).length,
-      seg 1 ((r.instances + (r.hash0 + q * r.copies + c)) * 32 + i) =
-        lane r.wordVars (seg 0) c ((portOut r q).getD i 0) := by
-  intro q hq c hc i hi
-  have hq' : (Ex.var 0).eval r.params [q] < r.hashes.length := hq
-  have hl := h _ (link_mem (in_hashItems (mem_range _ _ _ _ _ q (by simpa using hq)
-    (by simp only [Many.eval]; exact List.mem_append_right _ (List.mem_append_right _ (mem_one _ _ _ _))))))
-  have hp := hl c (by simpa [TLink.inst] using hc) (pairInst r.params [i, q] _)
-    (by simp only [TLink.inst]
-        exact mem_range _ _ _ _ _ i (by rw [portOut_len r _ _ hq']; exact hi) (mem_one _ _ _ _))
-  have hv := portOut_el r [i, q] (.var 1) (.var 0) hq (by exact hi)
-  simp only [TLink.inst, pairInst, hv, strideIf_eval, copies_eval, wordVars_eval, output_eval, hash0_eval,
-    instances_eval, eval_add, eval_mul, eval_ofNat, Ex.eval, List.getD_cons_zero, List.getD_cons_succ,
-    mul_stride hc, Nat.zero_add] at hp
-  simp only [lane]; rw [← hp]; congr 1; simp only [Nat.add_mul]; omega
-
-/-- **Hash port permutations.** -/
-theorem port_perm (h : (template.piece r.params).Permuted perm seg) :
-    ∀ q < r.hashes.length, ∀ c < r.copies,
-      state25 (seg 1) ((r.instances + (r.hash0 + q * r.copies + c)) * 32) =
-        perm (state25 (seg 1) ((r.hash0 + q * r.copies + c) * 32)) := by
-  intro q hq c hc
-  have hp := h _ (perm_mem (in_hashItems (mem_range _ _ _ _ _ q (by simpa using hq)
-    (by simp only [Many.eval]
-        exact List.mem_append_right _ (List.mem_append_left _ (mem_one _ _ _ _))))))
-  have := hp c (by simpa [TPerm.inst] using hc)
-  simp only [TPerm.inst, input_eval, output_eval, hash0_eval, instances_eval, eval_add, eval_mul,
-    copies_eval, Ex.eval, List.getD_cons_zero] at this
-  rw [show (r.instances + (r.hash0 + q * r.copies + c)) * 32 =
-      (r.instances + (r.hash0 + q * r.copies)) * 32 + c * 2 ^ 5 by simp only [Nat.add_mul] <;> omega,
-    show (r.hash0 + q * r.copies + c) * 32 = (r.hash0 + q * r.copies) * 32 + c * 2 ^ 5 by
-      simp only [Nat.add_mul] <;> omega]
-  exact this
-
-/-- **Hash port padding.** -/
-theorem port_pad (hid : ∀ x, ops 0 x = x) (h : (template.piece r.params).WordsHold ops seg) :
-    ∀ q < r.hashes.length, ∀ c < r.copies, ∀ t, 8 ≤ t → t < 32 →
-      seg 1 ((r.hash0 + q * r.copies + c) * 32 + t) = UInt64.ofNat (portVal t) := by
-  intro q hq c hc t ht1 ht2
-  have rows := constants_rows ops r seg h
-  have hw : hashes.eval r.params [] ≠ 0 := by simp only [hashes_eval]; omega
-  have hr := rows _ (by
-    simp only [Many.eval, portRows, List.mem_append, hw, ite_false]
-    exact .inr (mem_range _ _ _ _ _ (t - 8) (by simp; omega) (mem_one _ _ _ _)))
-  have hlt : q * r.copies + c < r.hashes.length * r.copies := by
-    have := Nat.mul_le_mul_right r.copies (show q + 1 ≤ r.hashes.length by omega)
-    rw [Nat.succ_mul] at this; omega
-  have hlt' : q * r.copies + c < r.copies * r.hashes.length := by rw [Nat.mul_comm r.copies]; exact hlt
-  have := hr (r.hash0 + q * r.copies + c) (by simp [TWRow.inst]; omega) (by simp [TWRow.inst]; omega)
-  simp only [TWRow.inst, one_term ops hid, lin_zero, WRow.crossVal, Option.map, UInt64.xor_zero, UInt64.zero_and, UInt64.and_zero, UInt64.zero_xor,
-    UInt64.xor_eq_zero_iff, portConst, Ex.eval, eqE_eval, eval_add, eval_ofNat, List.getD_cons_zero] at this
-  rw [show 8 + (t - 8) = t by omega] at this
-  rw [show (r.hash0 + q * r.copies + c) * 32 + t = (r.hash0 + q * r.copies + c) * 2 ^ 5 + t by rfl, ← this]
-  simp only [portVal]
-  by_cases e1 : t = 8 <;> by_cases e2 : t = 16 <;> simp [e1, e2]
 
 end tree
 
@@ -1019,7 +892,7 @@ theorem input_word (ops : Nat → UInt64 → UInt64) (hid : ∀ x, ops 0 x = x)
   rw [blockInput_get _ _ _ _ ht, chunkAt_length, laneMessage_length]
   have hb : j < (r.mlen + 15) / 16 := hj
   by_cases hA : t < 4 + min 16 (r.mlen - 16 * j)
-  · rw [if_pos hA]
+  · rw [ite_eq_left hA]
     by_cases h4 : t < 4
     · rw [getD_left 0 (by rw [carriedIn_length]; exact h4)]
       unfold carriedIn
@@ -1056,7 +929,7 @@ theorem input_word (ops : Nat → UInt64 → UInt64) (hid : ∀ x, ops 0 x = x)
       · rw [laneMessage_get r seg c _ (by omega) hu]
         have := message_link r seg hL j hj c hc (t - 4) (by omega) (by omega) hu
         rw [this]; congr 1; omega
-  · rw [if_neg hA]
+  · rw [ite_eq_right hA]
     have pads := pad_hold ops r seg hid hW
     by_cases hf : j < r.mlen / 16
     · rw [show min 16 (r.mlen - 16 * j) = 16 by omega]
@@ -1122,45 +995,431 @@ end digest
 
 /-! ## Hash ports -/
 
-/-- The 25 input words of a hash port's instance: eight message words,
-    then `HashPort::padded`'s constants. -/
-def portInput (xs : List UInt64) : List UInt64 :=
-  (List.range 25).map fun t => if t < 8 then xs.getD t 0 else UInt64.ofNat (portVal t)
+/-- Hash port `q`'s input and output words. -/
+def portIn (r : Reg) (q : Nat) : List Nat := (r.hashes.getD q ([], [])).1
+def portOut (r : Reg) (q : Nat) : List Nat := (r.hashes.getD q ([], [])).2
 
-/-- **Hash ports.** In every lane, each port with eight input words and at
-    most 25 output words outputs the first words of `perm` of its padded
-    input. -/
-theorem hash_hold (ops : Nat → UInt64 → UInt64) (perm : List UInt64 → List UInt64) (r : Reg)
-    (seg : Nat → Seg) (hid : ∀ x, ops 0 x = x)
-    (hW : (template.piece r.params).WordsHold ops seg) (hL : (template.piece r.params).Linked seg)
-    (hP : (template.piece r.params).Permuted perm seg) :
-    ∀ q < r.hashes.length, ∀ c < r.copies, (portIn r q).length = 8 → (portOut r q).length ≤ 25 →
+/-- The tree instance of block `t` of port `q` in application `c`. -/
+def portAt (r : Reg) (q t c : Nat) : Nat := r.hash0 + (r.portOffset q + t) * r.copies + c
+
+/-- Rate word `i` of block `t` past `n` input words: the domain byte right
+    after them, the final bit in word 16 of the last block. -/
+def padNum (n t i : Nat) : Nat := (if 17 * t + i = n then 0x1f else 0) + (if i = 16 ∧ t = n / 17 then 2 ^ 63 else 0)
+
+/-- Rate word `i` of block `t` of the sponge's padded input. -/
+def spongeWord (msg : List UInt64) (t i : Nat) : UInt64 :=
+  if 17 * t + i < msg.length then msg.getD (17 * t + i) 0 else UInt64.ofNat (padNum msg.length t i)
+
+/-- A block's permutation input: the state before it with the block's rate
+    words XORed in. -/
+def blockIn (prev msg : List UInt64) (t : Nat) : List UInt64 :=
+  (List.range 25).map fun i => prev.getD i 0 ^^^ if i < 17 then spongeWord msg t i else 0
+
+/-- The state after block `t`. -/
+def spongeFrom (perm : List UInt64 → List UInt64) (msg : List UInt64) : Nat → List UInt64
+  | 0 => perm (blockIn [] msg 0)
+  | t + 1 => perm (blockIn (spongeFrom perm msg t) msg (t + 1))
+
+/-- `HashPort`'s sponge: the state after the last block, `msg.length / 17`. -/
+def sponge (perm : List UInt64 → List UInt64) (msg : List UInt64) : List UInt64 :=
+  spongeFrom perm msg (msg.length / 17)
+
+section ports
+variable (ops : Nat → UInt64 → UInt64) (perm : List UInt64 → List UInt64) (r : Reg) (seg : Nat → Seg)
+
+theorem port_list (env : List Nat) (q : Ex) (t : Nat) (ht : t < 3) (hq : q.eval r.params env < r.hashes.length) :
+    (6 + 3 * q + .lit t : Ex).eval r.params env < r.lists.length ∧
+    r.lists.getD ((6 + 3 * q + .lit t : Ex).eval r.params env) [] =
+      [portIn r (q.eval r.params env), portOut r (q.eval r.params env),
+        [r.portOffset (q.eval r.params env)]].getD t [] := by
+  simp only [eval_add, eval_mul, eval_ofNat, Ex.eval]
+  refine ⟨by rw [lists_length]; omega, ?_⟩
+  rw [Nat.add_assoc]; exact lists_hash r _ _ hq ht
+
+theorem hashIn_eval (env : List Nat) (q j : Ex) (hq : q.eval r.params env < r.hashes.length)
+    (hj : j.eval r.params env < (portIn r (q.eval r.params env)).length) :
+    (hashIn q j).eval r.params env = (portIn r (q.eval r.params env)).getD (j.eval r.params env) 0 := by
+  obtain ⟨hl, e⟩ := port_list r env q 0 (by decide) hq
+  have e' : (6 + 3 * q : Ex).eval r.params env = (6 + 3 * q + .lit 0 : Ex).eval r.params env := by
+    simp [Ex.eval]
+  simp only [hashIn]
+  rw [el_eval r env _ _ (by rw [e']; exact hl) (by rw [e', e]; simpa using hj), e', e]; simp
+
+theorem hashInLen_eval (env : List Nat) (q : Ex) (hq : q.eval r.params env < r.hashes.length) :
+    (hashInLen q).eval r.params env = (portIn r (q.eval r.params env)).length := by
+  obtain ⟨hl, e⟩ := port_list r env q 0 (by decide) hq
+  have e' : (6 + 3 * q : Ex).eval r.params env = (6 + 3 * q + .lit 0 : Ex).eval r.params env := by
+    simp [Ex.eval]
+  simp only [hashInLen]
+  rw [len_eval r env _ (by rw [e']; exact hl), e', e]; simp
+
+theorem hashOut_eval (env : List Nat) (q j : Ex) (hq : q.eval r.params env < r.hashes.length)
+    (hj : j.eval r.params env < (portOut r (q.eval r.params env)).length) :
+    (hashOut q j).eval r.params env = (portOut r (q.eval r.params env)).getD (j.eval r.params env) 0 := by
+  obtain ⟨hl, e⟩ := port_list r env q 1 (by decide) hq
+  have e' : (7 + 3 * q : Ex).eval r.params env = (6 + 3 * q + .lit 1 : Ex).eval r.params env := by
+    simp [Ex.eval]; omega
+  simp only [hashOut]
+  rw [el_eval r env _ _ (by rw [e']; exact hl) (by rw [e', e]; simpa using hj), e', e]; simp
+
+theorem hashOutLen_eval (env : List Nat) (q : Ex) (hq : q.eval r.params env < r.hashes.length) :
+    (hashOutLen q).eval r.params env = (portOut r (q.eval r.params env)).length := by
+  obtain ⟨hl, e⟩ := port_list r env q 1 (by decide) hq
+  have e' : (7 + 3 * q : Ex).eval r.params env = (6 + 3 * q + .lit 1 : Ex).eval r.params env := by
+    simp [Ex.eval]; omega
+  simp only [hashOutLen]
+  rw [len_eval r env _ (by rw [e']; exact hl), e', e]; simp
+
+theorem portInst_eval (env : List Nat) (q t : Ex) (hq : q.eval r.params env < r.hashes.length) :
+    (portInst q t).eval r.params env = r.hash0 + (r.portOffset (q.eval r.params env) + t.eval r.params env) * r.copies := by
+  obtain ⟨hl, e⟩ := port_list r env q 2 (by decide) hq
+  have e' : (8 + 3 * q : Ex).eval r.params env = (6 + 3 * q + .lit 2 : Ex).eval r.params env := by
+    simp [Ex.eval]; omega
+  simp only [portInst, portOffset, eval_add, eval_mul, hash0_eval, copies_eval]
+  rw [el_eval r env _ _ (by rw [e']; exact hl) (by rw [e', e]; simp), e', e]; simp
+
+theorem portBlocks_eval (env : List Nat) (q : Ex) (hq : q.eval r.params env < r.hashes.length) :
+    (portBlocksE q).eval r.params env = (portIn r (q.eval r.params env)).length / 17 + 1 := by
+  simp only [portBlocksE, eval_add, eval_div, eval_ofNat, hashInLen_eval r env q hq]
+
+theorem ones_and (x : UInt64) : UInt64.ofNat (2 ^ 64 - 1) &&& x = x := by
+  apply UInt64.toBitVec_inj.1
+  simp only [UInt64.toBitVec_and]
+  have : (UInt64.ofNat (2 ^ 64 - 1)).toBitVec = BitVec.allOnes 64 := by decide
+  rw [this, BitVec.allOnes_and]
+
+/-- Block 0's input words: the lane's input words, then padding and zeros. -/
+theorem port_first (hid : ∀ x, ops 0 x = x) (hW : (template.piece r.params).WordsHold ops seg)
+    (hL : (template.piece r.params).Linked seg) :
+    ∀ q < r.hashes.length, ∀ c < r.copies, ∀ i < 25,
+      seg 1 (portAt r q 0 c * 32 + i) =
+        (blockIn [] ((portIn r q).map (lane r.wordVars (seg 0) c)) 0).getD i 0 := by
+  intro q hq c hc i hi
+  have hq' : (Ex.var 0).eval r.params [q] < r.hashes.length := hq
+  simp only [blockIn, List.getD, List.getElem?_map, List.getElem?_range hi, Option.map_some,
+    Option.getD_some, List.getElem?_nil, Option.getD_none, UInt64.zero_xor]
+  by_cases hm : i < min (portIn r q).length 17
+  · -- linked from the lane
+    have hl := hL _ (link_mem (in_hashItems (mem_range _ _ _ _ _ q (by simpa using hq)
+      (by simp only [Many.eval]
+          exact List.mem_append_left _ (List.mem_append_left _ (List.mem_append_left _ (mem_one _ _ _ _)))))))
+    have hp := hl c (by simpa [TLink.inst] using hc) (pairInst r.params [i, q] _)
+      (by simp only [TLink.inst]
+          exact mem_range _ _ _ _ _ i (by simp only [Ex.eval]; rw [hashInLen_eval r _ _ hq']; exact hm)
+            (mem_one _ _ _ _))
+    have hv := hashIn_eval r [i, q] (.var 1) (.var 0) hq (show i < (portIn r q).length by omega)
+    simp only [TLink.inst, pairInst, hv, strideIf_eval, copies_eval, wordVars_eval, input_eval,
+      portInst_eval r [q] (.var 0) 0 hq', eval_ofNat, Ex.eval, List.getD_cons_zero, List.getD_cons_succ,
+      mul_stride hc, Nat.zero_add] at hp
+    have h17 : i < 17 := by omega
+    have hL' : i < (portIn r q).length := by omega
+    have g : (portIn r q).getD i 0 = (portIn r q)[i] := by simp [List.getD, List.getElem?_eq_getElem hL']
+    simp only [h17, ite_true, spongeWord, List.length_map, Nat.mul_zero, Nat.zero_add, hL']
+    simp only [List.getD, List.getElem?_map, List.getElem?_eq_getElem hL', Option.map_some, Option.getD_some]
+    rw [g] at hp
+    simp only [lane]
+    rw [hp, portAt]; congr 1; simp only [Nat.add_mul, Nat.zero_add, Nat.add_zero] <;> omega
+  · -- padding and zeros
+    have rows := constants_rows ops r seg hW
+    have hj : i - min (portIn r q).length 17 < 32 - min (portIn r q).length 17 := by omega
+    have hr := rows ((portFirstRow (.var 1) (.var 0)).inst r.params [i - min (portIn r q).length 17, q])
+      (List.mem_append_right _ (mem_range _ _ _ _ _ q (by simpa using hq)
+        (List.mem_append_left _ (mem_range _ _ _ _ _ _
+          (by simp only [eval_sub, eval_ofNat, Ex.eval]; rw [hashInLen_eval r _ _ hq']; exact hj)
+          (mem_one _ _ _ _)))))
+    have hq1 : (Ex.var 1).eval r.params [i - min (portIn r q).length 17, q] < r.hashes.length := hq
+    have := hr (portAt r q 0 c)
+      (by simp only [portFirstRow, TWRow.inst]; rw [portInst_eval r _ _ _ hq1]; simp [portAt, Ex.eval])
+      (by simp only [portFirstRow, TWRow.inst]; rw [portInst_eval r _ _ _ hq1]; simp [portAt, Ex.eval]; omega)
+    simp only [portFirstRow, TWRow.inst, one_term ops hid, lin_zero, WRow.crossVal, Option.map,
+      UInt64.xor_zero, UInt64.zero_and, UInt64.zero_xor, UInt64.xor_eq_zero_iff] at this
+    simp only [Ex.eval, eval_add, eval_ofNat, List.getD_cons_zero, List.getD_cons_succ] at this
+    rw [hashInLen_eval r _ _ hq1] at this
+    have ev1 : (Ex.var 1).eval r.params [i - min (portIn r q).length 17, q] = q := rfl
+    have hw : (portIn r q).length.min 17 + (i - min (portIn r q).length 17) = i := by
+      show min (portIn r q).length 17 + _ = i; omega
+    simp only [ev1] at this
+    rw [hw] at this
+    rw [show portAt r q 0 c * 32 + i = portAt r q 0 c * 2 ^ 5 + i from rfl, ← this]
+    simp only [portPad, Ex.eval, eqE_eval, eval_add, eval_mul, eval_ofNat, eval_sub,
+      List.getD_cons_zero, List.getD_cons_succ]
+    simp only [hashInLen_eval r _ _ hq1, portBlocks_eval r _ _ hq1, ev1, hw]
+    by_cases h17 : i < 17
+    · have hge : ¬ (17 * 0 + i < ((portIn r q).map (lane r.wordVars (seg 0) c)).length) := by
+        simp at hm ⊢; omega
+      simp only [h17, ite_true, spongeWord, hge, ite_false, List.length_map, padNum]
+      congr 1
+      by_cases e1 : i = (portIn r q).length <;> by_cases e2 : i = 16 <;>
+        by_cases e3 : (portIn r q).length / 17 = 0 <;> simp [e1, e2, e3, eq_comm (a := 0)] <;>
+        (intro h; exfalso; simp at hm; omega)
+    · simp [h17]
+
+theorem xor_solve {x a b : UInt64} (h : x ^^^ (a ^^^ b) = 0) : a = b ^^^ x := by
+  rw [UInt64.xor_eq_zero_iff] at h; subst h
+  rw [← UInt64.xor_assoc, UInt64.xor_comm b a, UInt64.xor_assoc, UInt64.xor_self, UInt64.xor_zero]
+
+theorem xor_solve' {x a b : UInt64} (h : (x ^^^ a) ^^^ b = 0) : a = b ^^^ x := by
+  rw [UInt64.xor_assoc] at h; exact xor_solve h
+
+theorem portAt_succ (q t c : Nat) : portAt r q (t + 1) c = portAt r q t c + r.copies := by
+  simp only [portAt, ← Nat.add_assoc, Nat.add_mul, Nat.one_mul]; omega
+
+theorem getD_map_of_lt (xs : List Nat) (f : Nat → UInt64) (n : Nat) (h : n < xs.length) :
+    (xs.map f).getD n 0 = f (xs.getD n 0) := by
+  simp [List.getD, List.getElem?_eq_getElem h]
+
+theorem getD_take {l : List UInt64} {n j : Nat} (h : j < n) : (l.take n).getD j 0 = l.getD j 0 := by
+  simp [List.getD, h]
+
+theorem blockIn_get (prev msg : List UInt64) (t i : Nat) (hi : i < 25) :
+    (blockIn prev msg t).getD i 0 = prev.getD i 0 ^^^ if i < 17 then spongeWord msg t i else 0 := by
+  simp only [blockIn, List.getD, List.getElem?_map, List.getElem?_range hi, Option.map_some, Option.getD_some]
+
+/-- Block `t ≥ 1` of a port is a step of the template's later-block range. -/
+theorem later_lt (q t : Nat) (hq : q < r.hashes.length) (ht : t + 1 < (portIn r q).length / 17 + 1) :
+    t < (portBlocksE (.var 0) - 1 : Ex).eval r.params [q] := by
+  have hq0 : (Ex.var 0).eval r.params [q] < r.hashes.length := hq
+  rw [eval_sub, portBlocks_eval r [q] (.var 0) hq0, eval_ofNat]
+  show t < (portIn r q).length / 17 + 1 - 1
+  omega
+
+/-- The `c` form of a later block's row: the block's word `i` XOR the
+    previous block's output word `i`, after the constant `k`. -/
+theorem carry_eval (hid : ∀ x, ops 0 x = x) (env : List Nat) (i k : Ex) (w : Seg) (l : Nat) :
+    (TWLin.inst r.params env { terms := portCarry i, const := k }).eval ops 5 w l =
+      (UInt64.ofNat (k.eval r.params env) ^^^ w (l * 2 ^ 5 + i.eval r.params env)) ^^^
+        w (((l : Int) + off r.params env instances copies).toNat * 2 ^ 5 + i.eval r.params env) := by
+  simp only [TWLin.inst, WLin.eval, portCarry, Many.eval, List.singleton_append, List.foldl_cons,
+    List.foldl_nil, TWTerm.inst, TLane.inst, LaneRef.resolve, eval_ofNat, hid]
+
+/-- A satisfied input-word row of a later block on lane `l`: the block's
+    word is the previous block's output word XOR the lane's input word. -/
+theorem msgRow_holds (hid : ∀ x, ops 0 x = x) (q t i : Ex) (env : List Nat) (l : Nat)
+    (h : (((portMsgRow q t i none).inst r.params env).a.eval ops 5 (seg 1) l &&&
+      (((portMsgRow q t i none).inst r.params env).b.eval ops 5 (seg 1) l ^^^
+        ((portMsgRow q t i none).inst r.params env).crossVal ops seg l)) ^^^
+      ((portMsgRow q t i none).inst r.params env).c.eval ops 5 (seg 1) l = 0) :
+    seg 1 (l * 2 ^ 5 + i.eval r.params env) =
+      seg 1 (((l : Int) + off r.params env instances copies).toNat * 2 ^ 5 + i.eval r.params env) ^^^
+        seg 0 ((l - (portInst q t).eval r.params env) * 2 ^ r.wordVars +
+          (hashIn q (17 * t + i)).eval r.params env) := by
+  have ha : ((portMsgRow q t i none).inst r.params env).a.eval ops 5 (seg 1) l =
+      UInt64.ofNat (2 ^ 64 - 1) := rfl
+  have hb : ((portMsgRow q t i none).inst r.params env).b.eval ops 5 (seg 1) l = 0 := rfl
+  have hx : ((portMsgRow q t i none).inst r.params env).crossVal ops seg l =
+      seg 0 ((l - (portInst q t).eval r.params env) * 2 ^ r.wordVars +
+        (hashIn q (17 * t + i)).eval r.params env) := by
+    simp only [WRow.crossVal, portMsgRow, TWRow.inst, Option.map, TCross.inst, hid, eval_ofNat,
+      wordVars_eval, Nat.zero_add]
+  have hc : ((portMsgRow q t i none).inst r.params env).c.eval ops 5 (seg 1) l = _ :=
+    carry_eval ops r hid env i 0 (seg 1) l
+  rw [ha, hb, hx, hc, ones_and, UInt64.zero_xor] at h
+  simp only [eval_ofNat, ofNat_zero, UInt64.zero_xor] at h
+  exact xor_solve h
+
+/-- A satisfied padding row of a later block on lane `l`: the block's word
+    is the previous block's output word XOR the row's constant. -/
+theorem padRow_holds (hid : ∀ x, ops 0 x = x) (q t i : Ex) (env : List Nat) (l : Nat)
+    (h : (((portPadRow q t i none).inst r.params env).a.eval ops 5 (seg 1) l &&&
+      (((portPadRow q t i none).inst r.params env).b.eval ops 5 (seg 1) l ^^^
+        ((portPadRow q t i none).inst r.params env).crossVal ops seg l)) ^^^
+      ((portPadRow q t i none).inst r.params env).c.eval ops 5 (seg 1) l = 0) :
+    seg 1 (l * 2 ^ 5 + i.eval r.params env) =
+      seg 1 (((l : Int) + off r.params env instances copies).toNat * 2 ^ 5 + i.eval r.params env) ^^^
+        UInt64.ofNat ((Ex.ite (.lt i 17) (portPad q t i) 0).eval r.params env) := by
+  have ha : ((portPadRow q t i none).inst r.params env).a.eval ops 5 (seg 1) l = 0 := rfl
+  have hb : ((portPadRow q t i none).inst r.params env).b.eval ops 5 (seg 1) l = 0 := rfl
+  have hx : ((portPadRow q t i none).inst r.params env).crossVal ops seg l = 0 := rfl
+  have hc : ((portPadRow q t i none).inst r.params env).c.eval ops 5 (seg 1) l = _ :=
+    carry_eval ops r hid env i (Ex.ite (.lt i 17) (portPad q t i) 0) (seg 1) l
+  rw [ha, hb, hx, UInt64.zero_and, UInt64.zero_xor, hc] at h
+  exact xor_solve' h
+
+/-- The constraint rows of block `t + 1` of port `q` hold. -/
+theorem next_rows (hW : (template.piece r.params).WordsHold ops seg) (q t i : Nat)
+    (hq : q < r.hashes.length) (ht : t + 1 < (portIn r q).length / 17 + 1) (hi : i < 32) (row : WRow)
+    (h : row ∈ (portNextRows (.var 2) (.var 1 + 1) (.var 0) none).eval TWRow.inst r.params [i, t, q]) :
+    row.Holds ops 5 seg 1 :=
+  constants_rows ops r seg hW row (List.mem_append_right _ (mem_range _ _ _ _ _ q (by simpa using hq)
+    (List.mem_append_right _ (mem_range _ _ _ _ _ t (later_lt r q t hq ht)
+      (mem_range _ _ _ _ _ i (by simpa using hi) h)))))
+
+/-- Block `t + 1`'s input words: block `t`'s output words XOR the block's
+    rate words (input words of the lane, or padding). -/
+theorem port_next (hid : ∀ x, ops 0 x = x) (hW : (template.piece r.params).WordsHold ops seg) :
+    ∀ q < r.hashes.length, ∀ c < r.copies, ∀ t, t + 1 < (portIn r q).length / 17 + 1 → ∀ i < 25,
+      seg 1 (portAt r q (t + 1) c * 32 + i) =
+        seg 1 ((r.instances + portAt r q t c) * 32 + i) ^^^
+          (if i < 17 then spongeWord ((portIn r q).map (lane r.wordVars (seg 0) c)) (t + 1) i else 0) := by
+  intro q hq c hc t ht i hi
+  have hq3 : (Ex.var 2).eval r.params [i, t, q] < r.hashes.length := hq
+  have hst : (portInst (.var 2) (.var 1 + 1)).eval r.params [i, t, q] =
+      r.hash0 + (r.portOffset q + (t + 1)) * r.copies := portInst_eval r _ _ _ hq3
+  have hlo : r.hash0 + (r.portOffset q + (t + 1)) * r.copies ≤ portAt r q (t + 1) c := by
+    simp only [portAt]; omega
+  have hhi : portAt r q (t + 1) c < r.hash0 + (r.portOffset q + (t + 1)) * r.copies + r.copies := by
+    simp only [portAt]; omega
+  have hsh : ((portAt r q (t + 1) c : Int) + off r.params [i, t, q] instances copies).toNat =
+      r.instances + portAt r q t c := by
+    simp only [off, instances_eval, copies_eval, portAt_succ]; omega
+  have ev0 : (Ex.var 0).eval r.params [i, t, q] = i := rfl
+  have hw25 : ¬ (Ex.lt (.var 0) 25).eval r.params [i, t, q] = 0 := by simp [Ex.eval, hi]
+  have hmsg : (inPortMsg (.var 2) (.var 1 + 1) (.var 0)).eval r.params [i, t, q] =
+      if i < 17 ∧ 17 * (t + 1) + i < (portIn r q).length then 1 else 0 := by
+    simp only [inPortMsg, Ex.eval, eval_add, eval_mul, eval_ofNat, List.getD_cons_zero,
+      List.getD_cons_succ, hashInLen_eval r _ _ hq3]
+    by_cases h1 : i < 17 <;> by_cases h2 : 17 * (t + 1) + i < (portIn r q).length <;> simp [h1, h2]
+  have hrow := next_rows ops r seg hW q t i hq ht (by omega)
+  rw [show portAt r q (t + 1) c * 32 + i = portAt r q (t + 1) c * 2 ^ 5 + i from rfl]
+  by_cases hm : i < 17 ∧ 17 * (t + 1) + i < (portIn r q).length
+  · have hmw : ¬ (inPortMsg (.var 2) (.var 1 + 1) (.var 0)).eval r.params [i, t, q] = 0 := by
+      rw [hmsg, ite_eq_left hm]; decide
+    have hmem : (portMsgRow (.var 2) (.var 1 + 1) (.var 0) none).inst r.params [i, t, q] ∈
+        (portNextRows (.var 2) (.var 1 + 1) (.var 0) none).eval TWRow.inst r.params [i, t, q] := by
+      simp only [portNextRows, Many.eval, ite_eq_right hw25, ite_eq_right hmw]
+      exact List.mem_append_left _ (List.mem_append_left _ (List.mem_singleton_self _))
+    have h := msgRow_holds ops r seg hid _ _ _ _ _ (hrow _ hmem (portAt r q (t + 1) c)
+      (by show (portInst (.var 2) (.var 1 + 1)).eval r.params [i, t, q] ≤ _; rw [hst]; exact hlo)
+      (by show _ < (portInst (.var 2) (.var 1 + 1)).eval r.params [i, t, q] + copies.eval r.params [i, t, q]
+          rw [hst, copies_eval]; exact hhi))
+    have hv : (hashIn (.var 2) (17 * (.var 1 + 1) + .var 0)).eval r.params [i, t, q] =
+        (portIn r q).getD (17 * (t + 1) + i) 0 := hashIn_eval r [i, t, q] (.var 2) _ hq3 hm.2
+    have hc' : portAt r q (t + 1) c - (r.hash0 + (r.portOffset q + (t + 1)) * r.copies) = c := by
+      simp only [portAt]; omega
+    rw [hsh, ev0, hst, hv, hc'] at h
+    have hlen : 17 * (t + 1) + i < ((portIn r q).map (lane r.wordVars (seg 0) c)).length := by
+      rw [List.length_map]; exact hm.2
+    rw [h, ite_eq_left hm.1, spongeWord, ite_eq_left hlen, getD_map_of_lt _ _ _ hm.2]
+    rfl
+  · have hmz : (inPortMsg (.var 2) (.var 1 + 1) (.var 0)).eval r.params [i, t, q] = 0 := by
+      rw [hmsg, ite_eq_right hm]
+    have hmw : ¬ (1 - inPortMsg (.var 2) (.var 1 + 1) (.var 0) : Ex).eval r.params [i, t, q] = 0 := by
+      rw [eval_sub, hmz, eval_ofNat]; decide
+    have hmem : (portPadRow (.var 2) (.var 1 + 1) (.var 0) none).inst r.params [i, t, q] ∈
+        (portNextRows (.var 2) (.var 1 + 1) (.var 0) none).eval TWRow.inst r.params [i, t, q] := by
+      simp only [portNextRows, Many.eval, ite_eq_right hw25, ite_eq_right hmw]
+      exact List.mem_append_left _ (List.mem_append_right _ (List.mem_singleton_self _))
+    have h := padRow_holds ops r seg hid _ _ _ _ _ (hrow _ hmem (portAt r q (t + 1) c)
+      (by show (portInst (.var 2) (.var 1 + 1)).eval r.params [i, t, q] ≤ _; rw [hst]; exact hlo)
+      (by show _ < (portInst (.var 2) (.var 1 + 1)).eval r.params [i, t, q] + copies.eval r.params [i, t, q]
+          rw [hst, copies_eval]; exact hhi))
+    rw [hsh, ev0] at h
+    have hK : UInt64.ofNat ((Ex.ite (.lt (.var 0) 17) (portPad (.var 2) (.var 1 + 1) (.var 0)) 0).eval
+          r.params [i, t, q]) =
+        (if i < 17 then spongeWord ((portIn r q).map (lane r.wordVars (seg 0) c)) (t + 1) i else 0) := by
+      by_cases h17 : i < 17
+      · have hge : ¬ 17 * (t + 1) + i < ((portIn r q).map (lane r.wordVars (seg 0) c)).length := by
+          rw [List.length_map]; exact fun h => hm ⟨h17, h⟩
+        rw [ite_eq_left h17, spongeWord, ite_eq_right hge, List.length_map]
+        congr 1
+        simp only [portPad, Ex.eval, eqE_eval, eval_add, eval_mul, eval_ofNat, eval_sub, List.getD_cons_zero,
+          List.getD_cons_succ, hashInLen_eval r _ _ hq3, portBlocks_eval r _ _ hq3, padNum]
+        by_cases e1 : 17 * (t + 1) + i = (portIn r q).length <;> by_cases e2 : i = 16 <;>
+          by_cases e3 : t + 1 = (portIn r q).length / 17 <;> simp [e1, e2, e3, h17] <;> omega
+      · rw [ite_eq_right h17]
+        simp [Ex.eval, h17, ofNat_zero]
+    rw [h, hK]
+
+theorem perm_at (p : TPerm) (env : List Nat) (q t c : Nat)
+    (hm : Item.perm (p.inst r.params env) ∈ (template.piece r.params).items)
+    (hP : (template.piece r.params).Permuted perm seg) (hseg : p.seg.eval r.params env = 1)
+    (hs : p.src.eval r.params env = (r.hash0 + (r.portOffset q + t) * r.copies) * 32)
+    (hd : p.dst.eval r.params env = (r.instances + (r.hash0 + (r.portOffset q + t) * r.copies)) * 32)
+    (hst : p.stride.eval r.params env = 5) (hcnt : c < p.count.eval r.params env) :
+    state25 (seg 1) ((r.instances + portAt r q t c) * 32) = perm (state25 (seg 1) (portAt r q t c * 32)) := by
+  have := hP _ (perm_mem hm) c (by simpa [TPerm.inst] using hcnt)
+  simp only [TPerm.inst, hs, hd, hst, hseg] at this
+  rw [show (r.instances + portAt r q t c) * 32 =
+      (r.instances + (r.hash0 + (r.portOffset q + t) * r.copies)) * 32 + c * 2 ^ 5 by
+        simp only [portAt, Nat.add_mul] <;> omega,
+    show portAt r q t c * 32 = (r.hash0 + (r.portOffset q + t) * r.copies) * 32 + c * 2 ^ 5 by
+        simp only [portAt, Nat.add_mul] <;> omega]
+  exact this
+
+/-- Every block of every port permutes, in every application. -/
+theorem port_perm (hP : (template.piece r.params).Permuted perm seg) :
+    ∀ q < r.hashes.length, ∀ t < (portIn r q).length / 17 + 1, ∀ c < r.copies,
+      state25 (seg 1) ((r.instances + portAt r q t c) * 32) = perm (state25 (seg 1) (portAt r q t c * 32)) := by
+  intro q hq t ht c hc
+  cases t with
+  | zero =>
+    have hq' : (Ex.var 0).eval r.params [q] < r.hashes.length := hq
+    refine perm_at perm r seg _ [q] q 0 c (in_hashItems (mem_range _ _ _ _ _ q (by simpa using hq)
+      (List.mem_append_left _ (List.mem_append_left _ (List.mem_append_right _ (mem_one _ _ _ _))))))
+      hP rfl ?_ ?_ rfl (by simpa using hc)
+    · simp only [input_eval, portInst_eval r _ _ _ hq']; rfl
+    · simp only [output_eval, portInst_eval r _ _ _ hq']; rfl
+  | succ t =>
+    have hq' : (Ex.var 1).eval r.params [t, q] < r.hashes.length := hq
+    refine perm_at perm r seg _ [t, q] q (t + 1) c (in_hashItems (mem_range _ _ _ _ _ q (by simpa using hq)
+      (List.mem_append_left _ (List.mem_append_right _ (mem_range _ _ _ _ _ t (later_lt r q t hq ht)
+        (List.mem_append_right _ (mem_one _ _ _ _)))))))
+      hP rfl ?_ ?_ rfl (by simpa using hc)
+    · simp only [input_eval, portInst_eval r _ _ _ hq']; rfl
+    · simp only [output_eval, portInst_eval r _ _ _ hq']; rfl
+
+/-- The lane's output words of port `q` are the first words of its last
+    block's output. -/
+theorem port_last (hL : (template.piece r.params).Linked seg) :
+    ∀ q < r.hashes.length, ∀ c < r.copies, ∀ j < (portOut r q).length,
+      lane r.wordVars (seg 0) c ((portOut r q).getD j 0) =
+        seg 1 ((r.instances + portAt r q ((portIn r q).length / 17) c) * 32 + j) := by
+  intro q hq c hc j hj
+  have hq0 : (Ex.var 0).eval r.params [q] < r.hashes.length := hq
+  have hq1 : (Ex.var 1).eval r.params [j, q] < r.hashes.length := hq
+  have hl := hL _ (link_mem (in_hashItems (mem_range _ _ _ _ _ q (by simpa using hq)
+    (List.mem_append_right _ (mem_one _ _ _ _)))))
+  have hp := hl c (by simpa [TLink.inst] using hc) (pairInst r.params [j, q] _)
+    (by simp only [TLink.inst]
+        exact mem_range _ _ _ _ _ j (by rw [hashOutLen_eval r _ _ hq0]; exact hj) (mem_one _ _ _ _))
+  have hv : (hashOut (.var 1) (.var 0)).eval r.params [j, q] = (portOut r q).getD j 0 :=
+    hashOut_eval r [j, q] (.var 1) (.var 0) hq1 hj
+  simp only [TLink.inst, pairInst, hv, strideIf_eval, copies_eval, wordVars_eval, output_eval,
+    portInst_eval r [q] (.var 0) _ hq0, eval_sub, portBlocks_eval r [q] (.var 0) hq0, eval_ofNat, Ex.eval,
+    List.getD_cons_zero, List.getD_cons_succ, mul_stride hc, Nat.zero_add, Nat.add_sub_cancel] at hp
+  rw [show lane r.wordVars (seg 0) c ((portOut r q).getD j 0) =
+    seg 0 (c * 2 ^ r.wordVars + (portOut r q).getD j 0) from rfl, ← hp]
+  congr 1
+  simp only [portAt, Nat.add_mul]
+  omega
+
+/-- **Hash ports.** On a table satisfying the template, the output words
+    of every port of every application are the first words of the sponge
+    (rate seventeen words, domain byte `0x1f`) of its input words. -/
+theorem hash_hold (hid : ∀ x, ops 0 x = x) (hW : (template.piece r.params).WordsHold ops seg)
+    (hL : (template.piece r.params).Linked seg) (hP : (template.piece r.params).Permuted perm seg) :
+    ∀ q < r.hashes.length, ∀ c < r.copies, (portOut r q).length ≤ 25 →
       (portOut r q).map (lane r.wordVars (seg 0) c) =
-        (perm (portInput ((portIn r q).map (lane r.wordVars (seg 0) c)))).take (portOut r q).length := by
-  intro q hq c hc h8 h25
-  have hin : state25 (seg 1) ((r.hash0 + q * r.copies + c) * 32) =
-      portInput ((portIn r q).map (lane r.wordVars (seg 0) c)) := by
-    apply eq_of_getD (n := 25) (by simp [state25]) (by simp [portInput])
-    intro t ht
-    rw [state25_get _ _ _ ht]
-    simp only [portInput, List.getD, List.getElem?_map, List.getElem?_range ht, Option.map_some,
-      Option.getD_some]
-    by_cases h : t < 8
-    · simp only [h, ite_true]
-      rw [← port_in r seg hL q hq c hc t (by omega)]
-      simp [List.getElem?_eq_getElem (show t < (portIn r q).length by omega), List.getD]
-    · simp only [h, ite_false]
-      exact port_pad ops r seg hid hW q hq c hc t (by omega) (by omega)
-  rw [← hin, ← port_perm perm r seg hP q hq c hc]
-  apply eq_of_getD (n := (portOut r q).length) (by simp) (by simp [state25]; omega)
-  intro i hi
-  have e1 : (List.map (lane r.wordVars (seg 0) c) (portOut r q)).getD i 0 =
-      lane r.wordVars (seg 0) c ((portOut r q).getD i 0) := by
-    simp [List.getD, List.getElem?_eq_getElem hi]
-  have e2 : (List.take (portOut r q).length (state25 (seg 1) ((r.instances + (r.hash0 + q * r.copies + c)) * 32))).getD i 0
-      = seg 1 ((r.instances + (r.hash0 + q * r.copies + c)) * 32 + i) := by
-    simp [List.getD, List.getElem?_take, hi, state25, show i < 25 by omega]
-  rw [e1, e2, port_out r seg hL q hq c hc i hi]
+        (sponge perm ((portIn r q).map (lane r.wordVars (seg 0) c))).take (portOut r q).length := by
+  intro q hq c hc hout
+  have block : ∀ t ≤ (portIn r q).length / 17,
+      state25 (seg 1) ((r.instances + portAt r q t c) * 32) =
+        spongeFrom perm ((portIn r q).map (lane r.wordVars (seg 0) c)) t := by
+    intro t
+    induction t with
+    | zero =>
+      intro _
+      rw [port_perm perm r seg hP q hq 0 (by omega) c hc]
+      show perm _ = perm (blockIn [] _ 0)
+      congr 1
+      exact eq_of_getD (n := 25) (by simp [state25]) (by simp [blockIn]) fun i hi => by
+        rw [state25_get _ _ _ hi]; exact port_first ops r seg hid hW hL q hq c hc i hi
+    | succ t ih =>
+      intro ht
+      rw [port_perm perm r seg hP q hq (t + 1) (by omega) c hc]
+      show perm _ = perm (blockIn (spongeFrom perm _ t) _ (t + 1))
+      congr 1
+      refine eq_of_getD (n := 25) (by simp [state25]) (by simp [blockIn]) fun i hi => ?_
+      rw [state25_get _ _ _ hi, port_next ops r seg hid hW q hq c hc t (by omega) i hi,
+        ← state25_get (seg 1) ((r.instances + portAt r q t c) * 32) i hi, ih (by omega),
+        blockIn_get _ _ _ _ hi]
+  rw [sponge, List.length_map, ← block _ (Nat.le_refl _)]
+  refine eq_of_getD (n := (portOut r q).length) (by simp)
+    (by simp only [List.length_take, state25, List.length_map, List.length_range]; omega) fun j hj => ?_
+  rw [getD_map_of_lt _ _ _ hj, port_last r seg hL q hq c hc j hj, getD_take hj,
+    state25_get _ _ _ (by omega)]
+
+end ports
 
 /-! ## The theorem -/
 
@@ -1176,8 +1435,9 @@ theorem hash_hold (ops : Nat → UInt64 → UInt64) (perm : List UInt64 → List
     * the digest entering application `c + 1` is the block chain of lane
       `c`'s message from the digest entering `c`, which for `c = 0` is the
       (left) child's pinned digest;
-    * every hash port of every lane outputs the first words of `perm` of
-      its padded input;
+    * every hash port of every lane outputs the first words of the
+      sponge of its input words (`perm` over rate-seventeen blocks, domain
+      byte `0x1f`), when it has at most 25 output words;
     * the statement holds the last lane's state and published words, zero
       padding and the digest after the last lane.
 
@@ -1201,8 +1461,8 @@ theorem apply_holds (ops : Nat → UInt64 → UInt64) (perm : List UInt64 → Li
     (∀ ch < 1 + (if r.join then 1 else 0), ∀ j < r.s,
       w 0 (r.stateIn.getD (ch * r.s + j) 0) = seg (2 + ch) (pinAt r.pinWord (r.pos + j))) ∧
     (∀ c < r.copies, entering r seg (c + 1) = digestChain perm r.dom (entering r seg c) (laneMessage r seg c)) ∧
-    (∀ q < r.hashes.length, ∀ c < r.copies, (portIn r q).length = 8 → (portOut r q).length ≤ 25 →
-      (portOut r q).map (w c) = (perm (portInput ((portIn r q).map (w c)))).take (portOut r q).length) ∧
+    (∀ q < r.hashes.length, ∀ c < r.copies, (portOut r q).length ≤ 25 →
+      (portOut r q).map (w c) = (sponge perm ((portIn r q).map (w c))).take (portOut r q).length) ∧
     (∀ j < r.s, x (r.pos + j) = w (r.copies - 1) (r.stateOut.getD j 0)) ∧
     (∀ j < r.own, x (r.pos + r.s + j) = w (r.copies - 1) (r.pub.getD j 0)) ∧
     (∀ j < r.pad, x (r.pos + r.s + r.own + j) = 0) ∧

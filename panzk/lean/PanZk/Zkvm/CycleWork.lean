@@ -14,8 +14,8 @@ reading is `ShiftOp.eval` of the packed codes and the words are `Word`s.
 
 `step_sound`: a table satisfying the Step template satisfies
 `CycleLanes.Lanes.Step h L H g f`, where `g` is the child's frame read from
-its pins, `f` the statement's frame, `h` one block of the sponge `perm`
-over `HashPort::padded` and `H` the 16-word block chain `digest` with
+its pins, `f` the statement's frame, `h` the sponge of `perm` (rate seventeen
+words, domain byte `0x1f`) and `H` the 16-word block chain `digest` with
 domain byte `0x1f`. Through `CycleLanes.step_iff` this is `copies`
 applications of the registered relation, which with one copy is the
 `R`/`H` part of `CycleSound.Residual.step`.
@@ -114,9 +114,11 @@ def word (x : UInt64) : Word := x.toBitVec
 def toHash (l : List UInt64) : Hash := fun i => word (l.getD i 0)
 def ofHash (d : Hash) : List UInt64 := [d 0, d 1, d 2, d 3].map UInt64.ofBitVec
 
-/-- One hash port: the first four words of `perm` of `HashPort::padded`. -/
+/-- A hash port's squeezed state: the state after the sponge of `perm`
+    absorbs `xs` (`WorkSound.sponge`, `HashPort::digest`). A port's output
+    words are its first words. -/
 def portHash (perm : List UInt64 → List UInt64) (xs : List Word) : List Word :=
-  ((perm (portInput (xs.map UInt64.ofBitVec))).take 4).map word
+  (sponge perm (xs.map UInt64.ofBitVec)).map word
 
 /-- The Step digest: the block chain of the published words and the new state. -/
 def stepDigest (perm : List UInt64 → List UInt64) : Compress := fun d x t =>
@@ -198,17 +200,17 @@ theorem getD_mem {α : Type} {l : List α} {x : α} (d : α) (h : x ∈ l) : ∃
     trace of the registered circuit with its fixed words and hash ports. -/
 theorem hashed_lane (perm : List UInt64 → List UInt64) (c : WordCircuit) (p : Ports)
     (hs : List HashPort) (join : Bool) (y : Layout) (seg : Nat → Seg)
-    (hmul : c.mulRows = []) (hports : ∀ q ∈ hs, q.input.length = 8 ∧ q.output.length = 4)
+    (hmul : c.mulRows = []) (hports : ∀ q ∈ hs, q.output.length ≤ 17)
     (Mrows : ∀ l < (reg c p hs join y).copies, ∀ i < (reg c p hs join y).rows.length,
       RowSat ops (lane (reg c p hs join y).wordVars (seg 0) l) ((reg c p hs join y).rows.getD i noRow))
     (Mfixed : ∀ l < (reg c p hs join y).copies, ∀ j < (reg c p hs join y).fixed.length,
       lane (reg c p hs join y).wordVars (seg 0) l ((reg c p hs join y).fixed.getD j (0, 0)).1 =
         UInt64.ofNat ((reg c p hs join y).fixed.getD j (0, 0)).2)
     (Mhash : ∀ q < (reg c p hs join y).hashes.length, ∀ c' < (reg c p hs join y).copies,
-      (portIn (reg c p hs join y) q).length = 8 → (portOut (reg c p hs join y) q).length ≤ 25 →
+      (portOut (reg c p hs join y) q).length ≤ 25 →
       (portOut (reg c p hs join y) q).map (lane (reg c p hs join y).wordVars (seg 0) c') =
-        (perm (portInput ((portIn (reg c p hs join y) q).map
-          (lane (reg c p hs join y).wordVars (seg 0) c')))).take (portOut (reg c p hs join y) q).length) :
+        (sponge perm ((portIn (reg c p hs join y) q).map
+          (lane (reg c p hs join y).wordVars (seg 0) c'))).take (portOut (reg c p hs join y) q).length) :
     ∀ l < y.copies, Hashed (portHash perm) c p hs fun i => word (lane (reg c p hs join y).wordVars (seg 0) l i) := by
   let w : Nat → Nat → Word := fun l i => word (lane (reg c p hs join y).wordVars (seg 0) l i)
   intro l hl
@@ -236,13 +238,13 @@ theorem hashed_lane (perm : List UInt64 → List UInt64) (c : WordCircuit) (p : 
   · -- hash ports
     intro q hq
     obtain ⟨j, hj, e⟩ := getD_mem (⟨[], []⟩ : HashPort) hq
-    have hpq := hports q hq
+    have hpq : q.output.length ≤ 17 := hports q hq
     have hin : portIn (reg c p hs join y) j = q.input := by
       simp only [portIn, reg]; rw [← e]; simp [List.getD, List.getElem?_eq_getElem hj]
     have hout : portOut (reg c p hs join y) j = q.output := by
       simp only [portOut, reg]; rw [← e]; simp [List.getD, List.getElem?_eq_getElem hj]
-    have := Mhash j (by simpa [reg] using hj) l hl (by rw [hin]; exact hpq.1) (by rw [hout]; omega)
-    rw [hin, hout, hpq.2] at this
+    have := Mhash j (by simpa [reg] using hj) l hl (by rw [hout]; omega)
+    rw [hin, hout] at this
     show q.output.map (fun i => word (lane (reg c p hs join y).wordVars (seg 0) l i)) = _
     have e1 : q.output.map (fun i => word (lane (reg c p hs join y).wordVars (seg 0) l i)) =
         (q.output.map (lane (reg c p hs join y).wordVars (seg 0) l)).map word := by
@@ -251,24 +253,24 @@ theorem hashed_lane (perm : List UInt64 → List UInt64) (c : WordCircuit) (p : 
       rw [show q.input.map (w l) = (q.input.map (lane (reg c p hs join y).wordVars (seg 0) l)).map word by
         simp [List.map_map, Function.comp_def, w]]
       exact ofBitVec_word _
-    rw [e1, this, portHash, e2]
+    rw [e1, this, portHash, e2, List.map_take]
 
 /-! ## The Step key -/
 
 /-- **A Step key relates the child's frame to the statement as the lane
     registration says.** For every circuit `c` without multiply rows, ports
-    `p` with as many state-in as state-out words (at least one), one-block
-    hash ports (eight input words, four output words), at least one copy,
+    `p` with as many state-in as state-out words (at least one), hash
+    ports of at most seventeen output words, at least one copy,
     every permutation `perm`, and every table whose word rows, links,
     Keccak instances and statement words satisfy `Work.template` at
     `reg c p hs false y`: `Lanes.Step` holds between the frame in the
-    child's pins and the frame in the statement, with `h` the four-word
-    hash `portHash perm` and `H` the block chain `stepDigest perm`, and the
+    child's pins and the frame in the statement, with `h` the squeezed
+    sponge state `portHash perm` and `H` the block chain `stepDigest perm`, and the
     statement's padding words are zero.
 
     Hypotheses: `hmul`, `hs0`, `hlen`, `hports` and `hk` are what
-    `Program::from_bundle`, `Program::new` (`HashPort` has eight input and
-    four output words) and `Program::repeated` check. `hW` is discharged by
+    `Program::from_bundle`, `Program::new` (a `HashPort` has at most
+    seventeen output words) and `Program::repeated` check. `hW` is discharged by
     `StructuredWordCo`, `hL` by `StructuredLinkCo`, `hX` by the statement's
     binding of `dynamic_positions`, and `hP` by the Keccak coprocessor over
     the tree segment, with `perm := keccakP12`. -/
@@ -276,7 +278,7 @@ theorem step_sound (perm : List UInt64 → List UInt64) (c : WordCircuit) (p : P
     (hs : List HashPort) (y : Layout) (seg : Nat → Seg) (x : Nat → UInt64)
     (hmul : c.mulRows = []) (hk : 0 < y.copies) (hs0 : 0 < p.stateOut.length)
     (hlen : p.stateIn.length = p.stateOut.length)
-    (hports : ∀ q ∈ hs, q.input.length = 8 ∧ q.output.length = 4)
+    (hports : ∀ q ∈ hs, q.output.length ≤ 17)
     (hW : (template.piece (reg c p hs false y).params).WordsHold ops seg)
     (hL : (template.piece (reg c p hs false y).params).Linked seg)
     (hP : (template.piece (reg c p hs false y).params).Permuted perm seg)
@@ -355,7 +357,7 @@ theorem step_one (perm : List UInt64 → List UInt64) (c : WordCircuit) (p : Por
     (hs : List HashPort) (y : Layout) (seg : Nat → Seg) (x : Nat → UInt64)
     (hmul : c.mulRows = []) (hk1 : y.copies = 1) (hs0 : 0 < p.stateOut.length)
     (hlen : p.stateIn.length = p.stateOut.length)
-    (hports : ∀ q ∈ hs, q.input.length = 8 ∧ q.output.length = 4)
+    (hports : ∀ q ∈ hs, q.output.length ≤ 17)
     (hW : (template.piece (reg c p hs false y).params).WordsHold ops seg)
     (hL : (template.piece (reg c p hs false y).params).Linked seg)
     (hP : (template.piece (reg c p hs false y).params).Permuted perm seg)
@@ -377,8 +379,8 @@ theorem ofHash_pin (w : Seg) (pw pos s own pad : Nat) :
 
 /-- **A Join key applies the registered relation to the two children's
     states.** For every circuit `c` without multiply rows, ports `p` whose
-    state-in words are two states (`2 s`, at least one word each), one-block
-    hash ports, one copy, every permutation `perm` and every table whose word
+    state-in words are two states (`2 s`, at least one word each), hash
+    ports of at most seventeen output words, one copy, every permutation `perm` and every table whose word
     rows, links, Keccak instances and statement words satisfy `Work.template`
     at `reg c p hs true y`: the registered relation (with hash ports `h :=
     portHash perm`) holds from the left child's pinned state followed by the
@@ -396,7 +398,7 @@ theorem join_sound (perm : List UInt64 → List UInt64) (c : WordCircuit) (p : P
     (hs : List HashPort) (y : Layout) (seg : Nat → Seg) (x : Nat → UInt64)
     (hmul : c.mulRows = []) (hk1 : y.copies = 1) (hs0 : 0 < p.stateOut.length)
     (hlen : p.stateIn.length = 2 * p.stateOut.length)
-    (hports : ∀ q ∈ hs, q.input.length = 8 ∧ q.output.length = 4)
+    (hports : ∀ q ∈ hs, q.output.length ≤ 17)
     (hW : (template.piece (reg c p hs true y).params).WordsHold ops seg)
     (hL : (template.piece (reg c p hs true y).params).Linked seg)
     (hP : (template.piece (reg c p hs true y).params).Permuted perm seg)

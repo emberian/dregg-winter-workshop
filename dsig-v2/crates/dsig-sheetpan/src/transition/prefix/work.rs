@@ -3,8 +3,8 @@
 //! A [`Program`] is a flat [`WordSystem`] (the rows of a Lean-emitted `WPRG`)
 //! together with [`Ports`]: which witness words hold the predecessor state,
 //! the successor state, the words this step publishes, and words fixed to
-//! registered constants. Optional [`HashPort`]s constrain one-block
-//! TurboSHAKE12 hashes between witness words. Everything else in the witness
+//! registered constants. Optional [`HashPort`]s constrain TurboSHAKE12
+//! sponges of any number of blocks between witness words. Everything else in the witness
 //! is existential advice. The relation a Step key enforces is
 //! `PanZk.Zkvm.CycleSound.Relation` of exactly these rows and ports.
 //!
@@ -156,8 +156,8 @@ impl Program {
                     u32::from_le_bytes(port[4 * i..4 * i + 4].try_into().unwrap()) as usize
                 };
                 HashPort {
-                    input: core::array::from_fn(word),
-                    output: core::array::from_fn(|i| word(8 + i)),
+                    input: (0..8).map(word).collect(),
+                    output: (8..12).map(word).collect(),
                 }
             })
             .collect();
@@ -228,9 +228,9 @@ impl Program {
                 && ports.state_in.len() != 2 * ports.state_out.len())
             || ports.state_in.iter().any(|&i| i >= n)
             || ports.fixed.iter().any(|&(i, _)| i >= n)
-            || hashes
-                .iter()
-                .any(|h| h.input.iter().chain(&h.output).any(|&i| i >= n))
+            || hashes.iter().any(|h| {
+                h.output.len() > 17 || h.input.iter().chain(&h.output).any(|&i| i >= n)
+            })
         {
             return Err(bad);
         }
@@ -337,7 +337,7 @@ impl Program {
             copies: self.copies,
             state_words: self.state_words(),
             public_words: self.public_words(),
-            hashes: self.copies * self.hashes.len(),
+            hashes: self.copies * self.port_blocks(),
             digest_blocks: self.copies * self.digest_blocks(),
             segment_vars: self.vars,
         }
@@ -407,7 +407,7 @@ impl Program {
                 return Err(StepError::BadStatement("unsatisfied step program"));
             }
             for h in &self.hashes {
-                if h.permutation(w).1[..4] != h.output.map(|i| w[i]) {
+                if h.digest(w).iter().ne(h.output.iter().map(|&i| &w[i])) {
                     return Err(StepError::BadStatement("incorrect program hash"));
                 }
             }
@@ -436,6 +436,7 @@ impl Program {
             self.pad,
             self.hashes.len(),
             sys.num_rows(),
+            self.port_blocks(),
         ];
         let mut lists = vec![
             indices(&p.state_in),
@@ -445,9 +446,12 @@ impl Program {
             p.fixed.iter().map(|&(_, v)| v).collect(),
             sys.consts.iter().flatten().copied().collect(),
         ];
+        let mut offset = 0;
         for h in &self.hashes {
             lists.push(indices(&h.input));
             lists.push(indices(&h.output));
+            lists.push(vec![offset as u64]);
+            offset += h.blocks();
         }
         for row in 0..sys.num_rows() {
             for side in 0..3 {
@@ -459,11 +463,17 @@ impl Program {
         encode(&header, &lists)
     }
 
+    /// Keccak blocks of the hash ports of one application
+    /// (`Dsig.Sheetpan.Work.Reg.portTotal`).
+    fn port_blocks(&self) -> usize {
+        self.hashes.iter().map(HashPort::blocks).sum()
+    }
+
     /// Keccak instances of a step below the rest of the tree segment's:
     /// the digest blocks and hash ports of every application
     /// (`Dsig.Sheetpan.Work.first`).
     fn keccak_rows(&self) -> usize {
-        self.copies * (self.digest_blocks() + self.hashes.len())
+        self.copies * (self.digest_blocks() + self.port_blocks())
     }
 
     fn segment(&self, layout: &Layout, name: &str) -> Result<SegId, String> {
@@ -770,7 +780,10 @@ mod tests {
     #[test]
     fn lean_hash_ports() {
         let p = Program::from_lean_wprg_hashed(JOURNAL, JOURNAL_PORTS).unwrap();
-        assert_eq!(p.hashes, [HashPort { input: [0, 1, 2, 3, 5, 6, 7, 8], output: [10, 11, 12, 13] }]);
+        assert_eq!(
+            p.hashes,
+            [HashPort { input: vec![0, 1, 2, 3, 5, 6, 7, 8], output: vec![10, 11, 12, 13] }]
+        );
         assert_eq!((p.state_words(), p.public_words(), p.witness_words()), (5, 4, 15));
         assert!(Program::from_lean_wprg_hashed(JOURNAL, &JOURNAL_PORTS[..47]).is_err());
         let old = [9, 8, 7, 6, 41];
@@ -860,10 +873,12 @@ mod tests {
         check(&f).unwrap();
     }
 
-    const PORT: HashPort = HashPort {
-        input: [0, 1, 2, 3, 8, 9, 10, 11],
-        output: [36, 37, 38, 39],
-    };
+    fn port() -> HashPort {
+        HashPort {
+            input: vec![0, 1, 2, 3, 8, 9, 10, 11],
+            output: vec![36, 37, 38, 39],
+        }
+    }
 
     // Twenty public words force two digest blocks. One hash port reads
     // the state and four public words and writes four advice words, and
@@ -885,7 +900,7 @@ mod tests {
             public: (8..28).collect(),
             fixed: vec![(30, 99)],
         };
-        Program::new(sys, ports, &[PORT]).unwrap()
+        Program::new(sys, ports, &[port()]).unwrap()
     }
 
     fn hashing_trace(old: [u64; 4], salt: u64) -> Vec<u64> {
@@ -895,7 +910,7 @@ mod tests {
             w[i] = salt + i as u64;
         }
         w[30] = 99;
-        let out = PORT.permutation(&w).1;
+        let out = port().digest(&w);
         w[36..40].copy_from_slice(&out[..4]);
         for i in 0..4 {
             w[4 + i] = w[i] ^ w[36 + i];

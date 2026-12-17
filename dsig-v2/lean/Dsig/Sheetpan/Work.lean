@@ -116,19 +116,31 @@ structure Reg where
   hashes : List (List Nat × List Nat)
   rows : List Row
 
+/-- Keccak blocks of a hash port with `n` input words: a rate of seventeen
+    words, with room for the domain byte after the last input word. -/
+def portBlocks (n : Nat) : Nat := n / 17 + 1
+
+/-- Port `q`'s first block among all ports' blocks. -/
+def Reg.portOffset (r : Reg) (q : Nat) : Nat :=
+  ((r.hashes.take q).map fun h => portBlocks h.1.length).sum
+
+/-- The ports' blocks. -/
+def Reg.portTotal (r : Reg) : Nat := (r.hashes.map fun h => portBlocks h.1.length).sum
+
 def Reg.header (r : Reg) : List Nat :=
   [r.copies, r.wordVars, r.laneVars, if r.join then 1 else 0, r.pos, r.base, r.instances,
-    r.treeLaneVars, r.pinWord, r.words, r.pad, r.hashes.length, r.rows.length]
+    r.treeLaneVars, r.pinWord, r.words, r.pad, r.hashes.length, r.rows.length, r.portTotal]
 
 def Form.lists (f : Form) : List (List Nat) := [f.terms.map (·.1), f.terms.map (·.2)]
 
 /-- Lists 0 to 5: state-in, state-out, published words, fixed words, their
     values, the three constants of each row. Then each hash port's input
-    and output words, then the six term lists of each row. -/
+    words, output words and first block, then the six term lists of each row. -/
 def Reg.lists (r : Reg) : List (List Nat) :=
   [r.stateIn, r.stateOut, r.pub, r.fixed.map (·.1), r.fixed.map (·.2),
     r.rows.flatMap fun x => [x.a.const, x.b.const, x.c.const]] ++
-  r.hashes.flatMap (fun h => [h.1, h.2]) ++
+  (List.range r.hashes.length).flatMap (fun q =>
+    [(r.hashes.getD q ([], [])).1, (r.hashes.getD q ([], [])).2, [r.portOffset q]]) ++
   r.rows.flatMap fun x => x.a.lists ++ x.b.lists ++ x.c.lists
 
 def Reg.params (r : Reg) : List Nat := encode r.header r.lists
@@ -142,7 +154,7 @@ def own : Nat := r.pub.length
 def lead : Nat := if r.join then 4 else 0
 def mlen : Nat := r.lead + r.own + r.s
 def blocks : Nat := (r.mlen + 15) / 16
-def first : Nat := r.base - r.copies * (r.blocks + r.hashes.length)
+def first : Nat := r.base - r.copies * (r.blocks + r.portTotal)
 def hash0 : Nat := r.first + r.blocks * r.copies
 def pinned : Nat := r.pos + r.s + r.own + r.pad
 def dom : Nat := 0x1f - (if r.join then 1 else 0)
@@ -151,7 +163,7 @@ end Reg
 
 /-! ## The Step and Join template -/
 
-def H : Nat := 13
+def H : Nat := 14
 
 def copies : Ex := hd 0
 def wordVars : Ex := hd 1
@@ -166,6 +178,7 @@ def words : Ex := hd 9
 def pad : Ex := hd 10
 def hashes : Ex := hd 11
 def rows : Ex := hd 12
+def portTotal : Ex := hd 13
 
 def stateIn (j : Ex) : Ex := el H 0 j
 def stateOut (j : Ex) : Ex := el H 1 j
@@ -173,12 +186,14 @@ def pub (j : Ex) : Ex := el H 2 j
 def fixedWord (j : Ex) : Ex := el H 3 j
 def fixedValue (j : Ex) : Ex := el H 4 j
 def rowConst (r : Ex) (side : Nat) : Ex := el H 5 (3 * r + .lit side)
-def hashIn (q j : Ex) : Ex := el H (6 + 2 * q) j
-def hashInLen (q : Ex) : Ex := len H (6 + 2 * q)
-def hashOut (q j : Ex) : Ex := el H (7 + 2 * q) j
-def hashOutLen (q : Ex) : Ex := len H (7 + 2 * q)
+def hashIn (q j : Ex) : Ex := el H (6 + 3 * q) j
+def hashInLen (q : Ex) : Ex := len H (6 + 3 * q)
+def hashOut (q j : Ex) : Ex := el H (7 + 3 * q) j
+def hashOutLen (q : Ex) : Ex := len H (7 + 3 * q)
+def portOffset (q : Ex) : Ex := el H (8 + 3 * q) 0
+def portBlocksE (q : Ex) : Ex := hashInLen q / 17 + 1
 /-- The term-word list of form `side` of row `r`; the next list holds the shifts. -/
-def termList (r : Ex) (side : Nat) : Ex := 6 + 2 * hashes + 6 * r + .lit (2 * side)
+def termList (r : Ex) (side : Nat) : Ex := 6 + 3 * hashes + 6 * r + .lit (2 * side)
 
 def state : Ex := len H 1
 def pubWords : Ex := len H 2
@@ -187,7 +202,7 @@ def fixedCount : Ex := len H 3
 def lead : Ex := 4 * join
 def message : Ex := lead + pubWords + state
 def blocks : Ex := (message + 15) / 16
-def first : Ex := base - copies * (blocks + hashes)
+def first : Ex := base - copies * (blocks + portTotal)
 def hash0 : Ex := first + blocks * copies
 def full : Ex := message / 16
 def rem : Ex := message % 16
@@ -202,8 +217,18 @@ def msgWord (t : Ex) : Ex :=
 def inMessage (t : Ex) : Ex := .ite (.lt t lead) 0 (.lt t message)
 /-- Input word `i` of a digest block with `n` message words. -/
 def padConst (n i : Ex) : Ex := .ite (eqE i (4 + n)) domain 0 + .ite (eqE i 20) (.lit (2 ^ 63)) 0
-/-- Input word `i` of a hash port (`HashPort::padded`). -/
-def portConst (i : Ex) : Ex := .ite (eqE i 8) 0x1f (.ite (eqE i 16) (.lit (2 ^ 63)) 0)
+/-- The instance of block `t` of port `q` in application 0; application `c`
+    is `c` instances further. -/
+def portInst (q t : Ex) : Ex := hash0 + (portOffset q + t) * copies
+
+/-- Rate word `i` of block `t` of port `q` past the input words: the domain
+    byte `0x1f` right after them, the final bit in word 16 of the last block. -/
+def portPad (q t i : Ex) : Ex :=
+  .ite (eqE (17 * t + i) (hashInLen q)) 0x1f 0 +
+    .ite (eqE i 16 * eqE t (portBlocksE q - 1)) (.lit (2 ^ 63)) 0
+
+/-- Rate word `i` of block `t` of port `q` is an input word. -/
+def inPortMsg (q t i : Ex) : Ex := .ite (.lt i 17) (.lt (17 * t + i) (hashInLen q)) 0
 
 /-- Form `side` of row `var 0`. -/
 def form (side : Nat) : TWLin :=
@@ -255,10 +280,51 @@ def padRows : Many TWRow :=
       start := first + full * copies, count := copies, dst := some 0,
       c := { terms := .one { word := 4 + rem + .var 0 }, const := padConst rem (4 + rem + .var 0) } })))
 
+/-- Words `min L 17 + j` of block 0 of port `q` (`L` input words): padding,
+    then zero capacity and zero words 25 to 31. -/
+def portFirstRow (q j : Ex) : TWRow :=
+  { start := portInst q 0, count := copies, dst := some 0,
+    c := { terms := .one { word := .min (hashInLen q) 17 + j },
+           const := .ite (.lt (.min (hashInLen q) 17 + j) 17) (portPad q 0 (.min (hashInLen q) 17 + j)) 0 } }
+
+/-- Word `i` of a block and word `i` of the instance `instances - copies`
+    lanes further, the previous block's output. -/
+def portCarry (i : Ex) : Many TWTerm :=
+  .app (.one { word := i }) (.one { word := i, lane := .shift instances copies })
+
+/-- Word `i` of block `t ≥ 1` of port `q` that holds an input word: the
+    previous block's output word XOR the input word, a cross word of the
+    work lane. -/
+def portMsgRow (q t i : Ex) (dst : Option Ex) : TWRow :=
+  { start := portInst q t, count := copies, dst,
+    a := { const := .lit (2 ^ 64 - 1) },
+    cross := some { seg := 0, word := hashIn q (17 * t + i), wordVars, laneVars },
+    c := { terms := portCarry i } }
+
+/-- Word `i < 25` of block `t ≥ 1` of port `q` past the input words: the
+    previous block's output word XOR the padding (zero from word 17). -/
+def portPadRow (q t i : Ex) (dst : Option Ex) : TWRow :=
+  { start := portInst q t, count := copies, dst,
+    c := { terms := portCarry i, const := .ite (.lt i 17) (portPad q t i) 0 } }
+
+/-- Word `i ≥ 25` of block `t` of port `q`: zero. -/
+def portZeroRow (q t i : Ex) (dst : Option Ex) : TWRow :=
+  { start := portInst q t, count := copies, dst, c := { terms := .one { word := i } } }
+
+/-- Word `i` of block `t ≥ 1` of port `q`: below 25, the previous block's
+    output word XOR the input word or the padding; from 25, zero. With
+    `dst`, the row writes the word. -/
+def portNextRows (q t i : Ex) (dst : Option Ex) : Many TWRow :=
+  .app (.when (.lt i 25) (.app
+      (.when (inPortMsg q t i) (.one (portMsgRow q t i dst)))
+      (.when (1 - inPortMsg q t i) (.one (portPadRow q t i dst)))))
+    (.when (1 - .lt i 25) (.one (portZeroRow q t i dst)))
+
+/-- Every port's rows: block 0's padding and the later blocks' inputs. -/
 def portRows : Many TWRow :=
-  .when hashes (.range 24 (.one {
-    start := hash0, count := hashes * copies, dst := some 0,
-    c := { terms := .one { word := 8 + .var 0 }, const := portConst (8 + .var 0) } }))
+  .range hashes (.app
+    (.range (32 - .min (hashInLen (.var 0)) 17) (.one (portFirstRow (.var 1) (.var 0))))
+    (.range (portBlocksE (.var 0) - 1) (.range 32 (portNextRows (.var 2) (.var 1 + 1) (.var 0) none))))
 
 def constants : TItem :=
   .word { seg := 1, laneVars := treeLaneVars, wordVars := 5, rows := .app padRows portRows }
@@ -311,21 +377,31 @@ def chain : Tmpl :=
       dstSeg := 1, dstBase := input chainInstance, pairs := carried })))
     (.one (.perm { seg := 1, src := input chainInstance, dst := output chainInstance }))))
 
+/-- Block `t` of port `q` permutes, in every application. -/
+def portPerm (q t : Ex) : TItem :=
+  .perm { seg := 1, src := input (portInst q t), dst := output (portInst q t), stride := 5, count := copies }
+
+/-- Each port: block 0's input words from the lane, its permutation, each
+    later block's input (assigned after the block before it) and
+    permutation, and the output words of the last block into the lane. -/
 def hashItems : Tmpl :=
-  .range hashes (.app
+  .range hashes (.app (.app (.app
     (.one (.link {
       srcSeg := 0, srcStride := strideIf copies wordVars,
-      dstSeg := 1, dstBase := input (hash0 + .var 0 * copies), dstStride := strideIf copies 5,
+      dstSeg := 1, dstBase := input (portInst (.var 0) 0), dstStride := strideIf copies 5,
       count := copies,
-      pairs := .range (hashInLen (.var 0)) (.one (hashIn (.var 1) (.var 0), .var 0)) }))
-    (.app
-      (.one (.perm {
-        seg := 1, src := input (hash0 + .var 0 * copies),
-        dst := output (hash0 + .var 0 * copies), stride := 5, count := copies }))
-      (.one (.link {
-        srcSeg := 1, srcBase := output (hash0 + .var 0 * copies), srcStride := strideIf copies 5,
-        dstSeg := 0, dstStride := strideIf copies wordVars, count := copies, copy := false,
-        pairs := .range (hashOutLen (.var 0)) (.one (.var 0, hashOut (.var 1) (.var 0))) }))))
+      pairs := .range (.min (hashInLen (.var 0)) 17) (.one (hashIn (.var 1) (.var 0), .var 0)) }))
+    (.one (portPerm (.var 0) 0)))
+    (.range (portBlocksE (.var 0) - 1) (.app
+      (.one (.assign {
+        seg := 1, laneVars := treeLaneVars, wordVars := 5,
+        rows := .range 32 (portNextRows (.var 2) (.var 1 + 1) (.var 0) (some 0)) }))
+      (.one (portPerm (.var 1) (.var 0 + 1))))))
+    (.one (.link {
+      srcSeg := 1, srcBase := output (portInst (.var 0) (portBlocksE (.var 0) - 1)),
+      srcStride := strideIf copies 5,
+      dstSeg := 0, dstStride := strideIf copies wordVars, count := copies, copy := false,
+      pairs := .range (hashOutLen (.var 0)) (.one (.var 0, hashOut (.var 1) (.var 0))) })))
 
 /-- The first word of the last lane. -/
 def last : Ex := .shl (copies - 1) wordVars
