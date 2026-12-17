@@ -87,6 +87,12 @@ root = "RowServiceVectors"
 name = "emit-p3-graphs"
 root = "Dreggference.Evm.P3GraphsMain"
 
+# The S03 hiding checker on one packet's tape (p3_native_hiding::tests::s03_tape_at_a_fixed_seed):
+# proposes a certificate, runs each check of acceptsPlan and prints its result and time.
+[[lean_exe]]
+name = "s03-hiding-check"
+root = "Dreggference.Evm.P3HidingRunMain"
+
 # The ledger's size limits as Rust constants, and the transitions of
 # Dreggference.D12Ledger.step that the test d12_ledger_replays_lean_vectors
 # replays. dreggference-sdk/build.rs builds and runs both, with the C of
