@@ -466,7 +466,327 @@ theorem outer_eq (t0 : Tok env) (h0 : t0.d = 0 ∧ t0.n = 0) (hok : ArxC.wordsOk
 
 end outer
 
+/-! ## The positions phase conjoins one check -/
+
+section okay
+
+variable {F : Type} [LawfulField F] {env : Env F}
+
+omit [LawfulField F] in
+theorem loop_ok {α : Type} (ok : α → Bool) (n : UInt64) (f : α → UInt64 → α) (acc : α)
+    (hf : ∀ a i, ok (f a i) = ok a) : ok (ArxC.loop n f 0 acc) = ok acc := by
+  rw [loop_eq]
+  generalize List.range n.toNat = l
+  induction l generalizing acc with
+  | nil => rfl
+  | cons x l ih => rw [List.foldl_cons, ih, hf]
+
+theorem ok_pushAll (t : Tok env) (n : UInt64) (f : Tok env → UInt64 → Model env) :
+    (ArxC.pushAll t n f).ok = t.ok :=
+  loop_ok St.ok n _ t fun _ _ => rfl
+
+@[simp] theorem ok_recv (t : Tok env) (tag k : UInt64) : (ArxC.Ops.recv (H := Model env) t tag k).ok = t.ok := rfl
+
+@[simp] theorem ok_draw (t : Tok env) : (ArxC.Ops.draw (H := Model env) t).ok = t.ok := rfl
+
+@[simp] theorem ok_push (t : Tok env) (h : Model env) : (ArxC.Ops.push t h).ok = t.ok := rfl
+
+theorem ok_sideTabs (t : Tok env) (bw g eb he : UInt64) : (ArxC.sideTabs (H := Model env) t bw g eb he).ok = t.ok := by
+  unfold ArxC.sideTabs; simp only [ok_pushAll]
+
+theorem ok_pointOf (t : Tok env) (rb w vars : UInt64) : (ArxC.pointOf (H := Model env) t rb w vars).ok = t.ok := by
+  unfold ArxC.pointOf; simp only [ok_pushAll]
+
+theorem ok_quadRounds (t : Tok env) (dn : UInt64) (claim : F) (vars tag : UInt64) :
+    (ArxC.quadRounds (H := Model env) t dn claim vars tag).ok = t.ok := by
+  unfold ArxC.quadRounds
+  rw [loop_ok St.ok vars _ _ (fun a i => by rfl)]
+  rfl
+
+theorem ok_regsFrom_k (rb lo nv RB : UInt64) :
+    ∀ k o a (t : Tok env), (ArxC.nOps (Model env) - o).toNat = k →
+      (ArxC.regsFrom (H := Model env) t rb lo nv RB o a).ok = t.ok := by
+  intro k
+  induction k using Nat.strongRecOn with
+  | _ k ih =>
+    intro o a t hk
+    rw [ArxC.regsFrom]
+    split
+    · rename_i h
+      rw [ih _ (by rw [← hk]; exact ArxC.sub_succ_lt h) (o + 1) _ _ rfl, ok_pushAll]
+    · rfl
+
+theorem ok_regsFrom (t : Tok env) (rb lo nv RB o a : UInt64) :
+    (ArxC.regsFrom (H := Model env) t rb lo nv RB o a).ok = t.ok :=
+  ok_regsFrom_k rb lo nv RB _ o a t rfl
+
+omit [LawfulField F] in
+theorem ok_ite (c : Prop) [Decidable c] (a b : St F) : (if c then a else b).ok = if c then a.ok else b.ok := by
+  split <;> rfl
+
+/-- **The positions phase only conjoins its check**: the receiver's verdict is the outer
+phase's and one more assertion. -/
+theorem receive_ok (t0 : Tok env) :
+    ∃ h : F, (ArxC.receive (H := Model env) t0).ok
+      = ((ArxC.outer (H := Model env) t0).ok && @decide (h = zero) (Classical.propDecidable _)) := by
+  unfold ArxC.receive
+  simp only [ok_pushAll, assertZero_def, ok_sideTabs, ok_pointOf, ok_quadRounds, ok_ite, ite_self, ok_regsFrom,
+    ok_recv, ok_draw]
+  exact ⟨_, rfl⟩
+
+end okay
+
+/-! ## The outer phase is `skipZerocheck`'s run -/
+
+section skip
+
+open Dsig.Compiler.ArxSkipSound (E qAt Rows FinOut Ctx skipZerocheck finCheck finalClaim finW onePlusProd tauOf
+  rv regOk finOut)
+open Dsig.Spine.IntMulSound (Strat Red)
+open Dsig.Compiler.ArxSkip (skipPoint pinPoint pinPoint_length)
+
+/-- **The prover's messages as the strategy `skipZerocheck` takes**, at the steps it tags: `1`
+the skip message (128 values), `2` a row round in coefficient form (`coeffStrategy` of the
+values the prover sends at the nodes, along the claims from `Q(λ)`), `3` the `M` parts' finals
+(three values each). `p` is the list of challenges drawn before the message. -/
+noncomputable def stratOf (env : Env E) (V M : Nat) : Strat E := fun p k =>
+  if k = 1 then (List.range 128).map fun i => (env.P p 0).getD i zero
+  else if k = 2 then (coeffStrategy env.node (roundQ env 3 1 (p.take (V - min V 8 + 2))) (fun _ => 3)
+      (qAt ((List.range 128).map fun i => (env.P (p.take (V - min V 8 + 1)) 0).getD i zero)
+        (p.getD (V - min V 8 + 1) zero)) (p.drop (V - min V 8 + 2))).coeffs
+  else if k = 3 then
+    (List.range M).flatMap fun m => (List.range 3).map fun i => (env.P p (1 + V + m)).getD i zero
+  else []
+
+/-- What `skipZerocheck` is left with on the challenges `rs` (`ρ`, `α`, `λ`, the row point) and
+the finals of `stratOf`. -/
+noncomputable def outOf (env : Env E) (V M : Nat) (tab : Nat → Rows) (rs : List E) : FinOut :=
+  ⟨⟨tab, rs.take (V - min V 8), rs.getD (V - min V 8) zero, rs.getD (V - min V 8 + 1) zero⟩,
+    rs.drop (V - min V 8 + 2), fun m => (stratOf env V M rs 3).getD (3 * m) zero,
+    fun m => (stratOf env V M rs 3).getD (3 * m + 1) zero, fun m => (stratOf env V M rs 3).getD (3 * m + 2) zero⟩
+
+theorem pre_cons (D : Nat → E) : ∀ n, pre D (n + 1) = mul (D 0) (pre (fun k => D (k + 1)) n)
+  | 0 => by show mul one (D 0) = mul (D 0) one; rw [one_mul, mul_one]
+  | n + 1 => by
+    show mul (pre D (n + 1)) (D (n + 1)) = mul (D 0) (mul (pre (fun k => D (k + 1)) n) (D (n + 1)))
+    rw [pre_cons D n, mul_assoc]
+
+theorem foldl_onePlus_pre : ∀ (l : List E) (acc : E),
+    l.foldl (fun acc t => mul acc (add one t)) acc = mul acc (pre (fun q => add one (l.getD q zero)) l.length)
+  | [], acc => by show acc = mul acc one; rw [mul_one]
+  | x :: l, acc => by
+    rw [List.foldl_cons, foldl_onePlus_pre l, List.length_cons, pre_cons, mul_assoc]
+    rfl
+
+theorem onePlusProd_pre (l : List E) : onePlusProd l = pre (fun q => add one (l.getD q zero)) l.length := by
+  unfold onePlusProd; rw [foldl_onePlus_pre, one_mul]
+
+theorem ch_take (env : Env E) (B C : List E) (hch : env.ch = B ++ C) : env.ch.take B.length = B := by
+  rw [hch, List.take_left]
+
+theorem ch_getD (env : Env E) (B C : List E) (hch : env.ch = B ++ C) (i : Nat) (hi : i < B.length) :
+    chAt env i = B.getD i zero := by
+  unfold chAt; rw [hch, getD_left _ _ _ hi]
+
+theorem vsOf_length (w : UInt64 → UInt64) : (vsOf w).length = nM w := by simp [vsOf]
+
+theorem rv_vsOf (w : UInt64 → UInt64) (m : Nat) (hm : m < nM w) : rv (vsOf w) m = vmOf w m := by
+  simp [rv, vsOf, hm]
+
+theorem tauL_eq (env : Env E) (hp : ∀ i, i < 8 → env.pinPt i = pinPoint.getD i zero)
+    (ρ : List E) (α lam : E) (rr R : List E) (hρ : ρ.length = nV env.w - min (nV env.w) 8)
+    (hch : env.ch = ρ ++ α :: lam :: rr ++ R) :
+    tauL env (nV env.w) (min (nV env.w) 8) = tauOf (nV env.w) ρ := by
+  unfold tauL tauOf Dsig.Compiler.ArxSkipSound.pin
+  rw [Nat.min_comm 8 (nV env.w)]
+  congr 1
+  · apply List.ext_getElem
+    · simp [pinPoint_length]
+    · intro i h1 _
+      have hi : i < min (nV env.w) 8 := by simpa using h1
+      simp only [List.getElem_map, List.getElem_range, List.getElem_take]
+      rw [hp i (by omega), List.getD_eq_getElem?_getD,
+        List.getElem?_eq_getElem (show i < pinPoint.length by rw [pinPoint_length]; omega)]
+      rfl
+  · apply List.ext_getElem
+    · simp [hρ]
+    · intro i _ h2
+      simp only [List.getElem_map, List.getElem_range]
+      rw [ch_getD env _ _ hch _ (by simp; omega), getD_left _ _ _ h2,
+        List.getD_eq_getElem?_getD, List.getElem?_eq_getElem h2]
+      rfl
+
+theorem ptsL_eq (env : Env E) (ρ : List E) (α lam : E) (rr R : List E)
+    (hρ : ρ.length = nV env.w - min (nV env.w) 8) (hrr : rr.length = nV env.w)
+    (hch : env.ch = ρ ++ α :: lam :: rr ++ R) : ptsL env (nV env.w) (min (nV env.w) 8) = rr := by
+  apply List.ext_getElem
+  · simp [ptsL, hrr]
+  · intro j _ h2
+    simp only [ptsL, List.getElem_map, List.getElem_range]
+    rw [ch_getD env _ _ hch _ (by simp; omega), getD_cur _ _ _ (j + 2) (by omega)]
+    show rr.getD j zero = _
+    rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem h2]
+    rfl
+
+theorem finAt_eq (env : Env E) (ρ : List E) (α lam : E) (rr R : List E)
+    (hρ : ρ.length = nV env.w - min (nV env.w) 8) (hrr : rr.length = nV env.w)
+    (hch : env.ch = ρ ++ α :: lam :: rr ++ R) (m : Nat) (hm : m < nM env.w) (i : Nat) (hi : i < 3) :
+    finAt env (nV env.w) (min (nV env.w) 8) m i
+      = (stratOf env (nV env.w) (nM env.w) (ρ ++ α :: lam :: rr) 3).getD (3 * m + i) zero := by
+  have ht : env.ch.take (nV env.w - min (nV env.w) 8 + 2 + nV env.w) = ρ ++ α :: lam :: rr := by
+    rw [show nV env.w - min (nV env.w) 8 + 2 + nV env.w = (ρ ++ α :: lam :: rr).length by simp; omega]
+    exact ch_take env _ _ hch
+  have h3 : stratOf env (nV env.w) (nM env.w) (ρ ++ α :: lam :: rr) 3 = (List.range (nM env.w)).flatMap
+      fun m => (List.range 3).map fun i => (env.P (ρ ++ α :: lam :: rr) (1 + nV env.w + m)).getD i zero := rfl
+  rw [h3, getD_flatMap _ 3 (fun _ => by simp) _ m i hm hi]
+  unfold finAt msg3
+  simp [ht, hi]
+
+/-- **`outerVal` is the last check of `skipZerocheck`**: `reduced + finalClaim` with `τ = pin ++ ρ`,
+the row point `rr`, `α`, and the finals as `finCheck` reads them from `stratOf`. Hypotheses: the
+environment's skip points and pinned coordinates are `ArxSkip.skipPoint` and `pinPoint` (the
+kernel contract of `ax_skip_pt`, `ax_pin_pt`); `wordsOk`; the challenges begin with
+`ρ, α, λ, rr`. -/
+theorem outerVal_eq (env : Env E) (hs : env.skipPt = skipPoint)
+    (hp : ∀ i, i < 8 → env.pinPt i = pinPoint.getD i zero) (hok : ArxC.wordsOk (Model env) = true)
+    (ρ : List E) (α lam : E) (rr R : List E) (hρ : ρ.length = nV env.w - min (nV env.w) 8)
+    (hrr : rr.length = nV env.w) (hch : env.ch = ρ ++ α :: lam :: rr ++ R) :
+    outerVal env (nV env.w) (min (nV env.w) 8) (nM env.w) (vmOf env.w)
+      = add (cl env 3 (ρ.length + 2) 1 (qAt (msgK env 128 (ρ.length + 1) 0) lam) rr.length)
+          (finalClaim (vsOf env.w) (tauOf (nV env.w) ρ) rr α
+            (fun m => (stratOf env (nV env.w) (nM env.w) (ρ ++ α :: lam :: rr) 3).getD (3 * m) zero)
+            (fun m => (stratOf env (nV env.w) (nM env.w) (ρ ++ α :: lam :: rr) 3).getD (3 * m + 1) zero)
+            (fun m => (stratOf env (nV env.w) (nM env.w) (ρ ++ α :: lam :: rr) 3).getD (3 * m + 2) zero)) := by
+  rw [wordsOk_model] at hok
+  obtain ⟨hM1, hM64, hV, hvm, hv0⟩ := words_facts env.w hok
+  have hchl : env.ch = (ρ ++ α :: lam :: rr) ++ R := hch
+  have hα : chAt env (nV env.w - min (nV env.w) 8) = α := by
+    rw [ch_getD env _ _ hchl _ (by simp; omega), ← hρ, getD_cur _ _ _ 0 (by simp)]; rfl
+  have hlam : chAt env (nV env.w - min (nV env.w) 8 + 1) = lam := by
+    rw [ch_getD env _ _ hchl _ (by simp; omega), ← hρ, getD_cur _ _ _ 1 (by simp)]; rfl
+  have hq : qlamF env (nV env.w) (min (nV env.w) 8) = qAt (msgK env 128 (ρ.length + 1) 0) lam := by
+    unfold qlamF qAt
+    rw [hlam, hρ]
+    exact sumTo_congr _ fun i hi => by rw [Dsig.Verifier.ArxCLag.pwOf_eq env hs lam i hi]
+  have htau := tauL_eq env hp ρ α lam rr R hρ hch
+  have hpts := ptsL_eq env ρ α lam rr R hρ hrr hch
+  unfold outerVal finalClaim
+  rw [hq, hρ, hrr, vsOf_length]
+  refine congrArg (add _) (sumTo_congr _ fun m hm => ?_)
+  unfold Dsig.Compiler.ArxSkipSound.finW
+  rw [mul_comm, htau, hpts, hα, rv_vsOf _ _ hm, onePlusProd_pre, List.length_drop, hrr]
+  have hvmm := hvm m hm
+  have hfin := fun i (hi : i < 3) => finAt_eq env ρ α lam rr R hρ hrr hch m hm i hi
+  rw [hfin 0 (by omega), hfin 1 (by omega), hfin 2 (by omega), Nat.add_zero]
+  refine congrArg (mul _) (congrArg (mul _) (pre_congr _ fun q _ => ?_))
+  rw [List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD, List.getElem?_drop]
+
+/- The skip points `cst (iota j)` for `j < 256`, folded the way the Rust test
+`arx::lean::tests::the_kernels_return_the_lean_constants` folds `SkipDomain::point(j)`: the two
+sides of the kernel contract `outer_model`'s `hs` names. -/
+#guard (List.range 256).foldl (fun c v => (c * 1099511628211 + Dsig.Compiler.ArxSkip.iota v) % 2 ^ 64) 0
+  = 5993747330935371520
+
+/-- **The compiled outer phase accepts exactly when `skipZerocheck` does.** At the model over
+`E`, from a fresh state with an accepted verdict, on statement words `wordsOk` accepts: when the
+first `(V - d) + 2 + V` challenges are `rs`, `ArxC.outer` accepts if and only if
+`ArxSkipSound.skipZerocheck V vs` (`vs` the parts' row variables, largest first) runs on `rs`
+against `stratOf` (the prover's messages, in coefficient form for the rounds) to `outOf`, for
+any tables `tab` (the run reads them only in its claims).
+
+Hypotheses, and who discharges them: `hs`, `hp` say the kernels `ax_skip_pt` and `ax_pin_pt`
+return `ArxSkip.skipPoint` and `pinPoint`, `hn0`, `hn1`, `hnd` that `ax_node` returns the
+interpolation nodes `0`, `1` and two more distinct ones (`Field::domain_node`): the kernel
+contract of `dsig-slab/src/arx/lean.rs`, outside the proof (its test
+`the_kernels_return_the_lean_constants` compares the three kernels with these values).
+`hok` is the compiled `wordsOk`, which the Rust caller runs first; `h0`, `ht0`, `hL` hold at the
+call in `receive`; `hrs`, `hch` name the challenges. -/
+theorem outer_model (env : Env E) (hs : env.skipPt = skipPoint)
+    (hp : ∀ i, i < 8 → env.pinPt i = pinPoint.getD i zero)
+    (hn0 : env.node 0 = zero) (hn1 : env.node 1 = one) (hnd : NodesDistinct env.node 4)
+    (hok : ArxC.wordsOk (Model env) = true) (t0 : Tok env) (h0 : t0.d = 0 ∧ t0.n = 0) (ht0 : t0.ok = true)
+    (hL : t0.s.length < 2 ^ 32) (rs R : List E)
+    (hrs : rs.length = nV env.w - min (nV env.w) 8 + 2 + nV env.w) (hch : env.ch = rs ++ R) (tab : Nat → Rows) :
+    (ArxC.outer (H := Model env) t0).ok = true ↔
+      (skipZerocheck (nV env.w) (vsOf env.w)).run (stratOf env (nV env.w) (nM env.w)) tab rs
+        = some (outOf env (nV env.w) (nM env.w) tab rs) := by
+  rw [outer_eq t0 h0 hok hL]
+  simp only [ht0, Bool.true_and, decide_eq_true_iff]
+  obtain ⟨ρ, α, lam, rr, rfl, hρ, hrr⟩ : ∃ ρ α lam rr, rs = ρ ++ α :: lam :: rr ∧
+      ρ.length = nV env.w - min (nV env.w) 8 ∧ rr.length = nV env.w := by
+    refine ⟨rs.take (nV env.w - min (nV env.w) 8), rs.getD (nV env.w - min (nV env.w) 8) zero,
+      rs.getD (nV env.w - min (nV env.w) 8 + 1) zero, rs.drop (nV env.w - min (nV env.w) 8 + 2), ?_, ?_, ?_⟩
+    · have h1 : nV env.w - min (nV env.w) 8 < rs.length := by omega
+      have h2 : nV env.w - min (nV env.w) 8 + 1 < rs.length := by omega
+      conv => lhs; rw [← List.take_append_drop (nV env.w - min (nV env.w) 8) rs]
+      rw [List.drop_eq_getElem_cons h1, List.drop_eq_getElem_cons h2,
+        List.getD_eq_getElem?_getD, List.getElem?_eq_getElem h1, List.getD_eq_getElem?_getD,
+        List.getElem?_eq_getElem h2]
+      rfl
+    · simp; omega
+    · simp; omega
+  simp only [skipZerocheck, Red.comp, Dsig.Compiler.ArxSkipSound.pinRed, Dsig.Spine.IntMulSound.vzeroRed,
+    Dsig.Compiler.ArxSkipSound.alphaRed, Dsig.Compiler.ArxSkipSound.vpowRed, Dsig.Compiler.ArxSkipSound.skipRed,
+    Dsig.Compiler.ArxSkipSound.rowsRed, Dsig.Spine.IntMulSound.scRed, Dsig.Compiler.ArxSkipSound.finRed, Red.step]
+  have htr : List.take (nV env.w) rr = rr := List.take_of_length_le (by omega)
+  simp only [Nat.min_comm 8 (nV env.w), ← hρ, List.drop_left, List.take_left, List.drop_one, List.take_one,
+    List.tail_cons, List.head?_cons, Option.toList_some, List.append_nil, htr, List.headD_cons,
+    Compiler.ArxSkipSound.skipRun]
+  have hchl : env.ch = (ρ ++ [α]) ++ (lam :: rr ++ R) := by rw [hch]; simp
+  have hmk : msgK env 128 (ρ.length + 1) 0 = (List.range 128).map fun i => (env.P (ρ ++ [α]) 0).getD i zero := by
+    unfold msgK
+    rw [show ρ.length + 1 = (ρ ++ [α]).length by simp, ch_take env _ _ hchl]
+  have hm1 : stratOf env (nV env.w) (nM env.w) (ρ ++ [α]) 1 = msgK env 128 (ρ.length + 1) 0 := by
+    rw [hmk]; rfl
+  have hq2 : (fun pref => ({ coeffs := stratOf env (nV env.w) (nM env.w) (ρ ++ ([α] ++ ([lam] ++ pref))) 2 }
+      : Dsig.Piop.UniPoly E))
+      = coeffStrategy env.node (roundQ env 3 1 (ρ ++ [α, lam])) (fun _ => 3) (qAt (msgK env 128 (ρ.length + 1) 0) lam) := by
+    funext pref
+    have e1 : (ρ ++ ([α] ++ ([lam] ++ pref))).take (nV env.w - min (nV env.w) 8 + 2) = ρ ++ [α, lam] := by
+      rw [← hρ, List.take_length_add_append]; rfl
+    have e2 : (ρ ++ ([α] ++ ([lam] ++ pref))).take (nV env.w - min (nV env.w) 8 + 1) = ρ ++ [α] := by
+      rw [← hρ, List.take_length_add_append]; rfl
+    have e3 : (ρ ++ ([α] ++ ([lam] ++ pref))).getD (nV env.w - min (nV env.w) 8 + 1) zero = lam := by
+      rw [← hρ, getD_cur _ _ _ 1 rfl]; rfl
+    have e4 : (ρ ++ ([α] ++ ([lam] ++ pref))).drop (nV env.w - min (nV env.w) 8 + 2) = pref := by
+      rw [← hρ, List.drop_length_add_append]; rfl
+    show ({ coeffs := (if (2 : Nat) = 1 then _ else if (2 : Nat) = 2 then _ else _) } : Dsig.Piop.UniPoly E) = _
+    rw [ite_eq_right (by decide), ite_eq_left rfl, e1, e2, e3, e4, ← hmk]
+  have hsc := cl_scRun (env := env) 3 (ρ.length + 2) 1 (by omega) (qAt (msgK env 128 (ρ.length + 1) 0) lam)
+    (ρ ++ [α, lam]) rr R (by simp) (by rw [hch]; simp) hn0 hn1 hnd
+  have hlen : (msgK env 128 (ρ.length + 1) 0).length = 128 := by simp [msgK]
+  rw [hm1, ite_eq_left hlen]
+  simp only []
+  rw [hq2, hsc]
+  simp only [Option.map_some, List.singleton_append]
+  have h3l : (stratOf env (nV env.w) (nM env.w) (ρ ++ α :: lam :: rr) 3).length = 3 * (vsOf env.w).length := by
+    rw [vsOf_length]
+    exact flatMap_length _ 3 (fun _ => by simp) _
+  have hout : outOf env (nV env.w) (nM env.w) tab (ρ ++ α :: lam :: rr)
+      = ⟨⟨tab, ρ, α, lam⟩, rr, fun m => (stratOf env (nV env.w) (nM env.w) (ρ ++ α :: lam :: rr) 3).getD (3 * m) zero,
+        fun m => (stratOf env (nV env.w) (nM env.w) (ρ ++ α :: lam :: rr) 3).getD (3 * m + 1) zero,
+        fun m => (stratOf env (nV env.w) (nM env.w) (ρ ++ α :: lam :: rr) 3).getD (3 * m + 2) zero⟩ := by
+    unfold outOf
+    rw [← hρ]
+    simp
+  rw [hout, outerVal_eq env hs hp hok ρ α lam rr R hρ hrr hch]
+  unfold finCheck
+  simp only [h3l, true_and]
+  constructor
+  · intro h; rw [ite_eq_left h]
+  · intro h
+    by_cases hne : add (cl env 3 (ρ.length + 2) 1 (qAt (msgK env 128 (ρ.length + 1) 0) lam) rr.length)
+        (finalClaim (vsOf env.w) (tauOf (nV env.w) ρ) rr α
+          (fun m => (stratOf env (nV env.w) (nM env.w) (ρ ++ α :: lam :: rr) 3).getD (3 * m) zero)
+          (fun m => (stratOf env (nV env.w) (nM env.w) (ρ ++ α :: lam :: rr) 3).getD (3 * m + 1) zero)
+          (fun m => (stratOf env (nV env.w) (nM env.w) (ρ ++ α :: lam :: rr) 3).getD (3 * m + 2) zero)) = zero
+    · exact hne
+    · rw [ite_eq_right hne] at h; cases h
+
+end skip
+
 #assert_std_axioms foldl_and allW_true clog2_le words_facts range_getD vec_eq check_eq head_tau head_alpha head_msg
-  head_lam qlam_gen top_rounds rounds_chal points_eq outer_eq
+  head_lam qlam_gen top_rounds rounds_chal points_eq outer_eq loop_ok ok_regsFrom_k receive_ok
+  pre_cons foldl_onePlus_pre onePlusProd_pre tauL_eq ptsL_eq finAt_eq outerVal_eq outer_model
 
 end Dsig.Verifier.ArxCModel

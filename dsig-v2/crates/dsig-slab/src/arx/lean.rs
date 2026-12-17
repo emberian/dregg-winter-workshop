@@ -369,4 +369,42 @@ mod tests {
             }
         }
     }
+
+    /// The constants behind `ax_skip_pt`, `ax_pin_pt` and `ax_node` are the ones the Lean
+    /// soundness statement names (the hypotheses `hs`, `hp`, `hn0`, `hn1`, `hnd` of
+    /// `Dsig.Verifier.ArxCModel.outer_model`): the skip points are `cst (iota j)`, through the
+    /// checksum `ArxCModel` guards over `iota`; the pinned coordinates are the words of `pinPoint`;
+    /// the nodes are `0`, `1` and distinct below four.
+    #[test]
+    fn the_kernels_return_the_lean_constants() {
+        let d = skip::domain();
+        let mut sum = 0u64;
+        for j in 0..2 * skip::BITS {
+            let p = d.point(j);
+            assert!(p.0[1..].iter().all(|w| w.raw() == 0), "point {j} is one word");
+            sum = sum.wrapping_mul(1_099_511_628_211).wrapping_add(p.0[0].raw());
+        }
+        assert_eq!(sum, 5_993_747_330_935_371_520);
+        const PIN: [[u64; 5]; skip::PINNED] = [
+            [5_772_811_086_190_238_293, 0, 0, 0, 0],
+            [18_376_177_690_117_868_746, 0, 0, 0, 0],
+            [1_537_792_354_547_671_042, 0, 0, 0, 0],
+            [18_446_744_073_709_551_607, 0, 0, 0, 0],
+            [6_148_914_691_236_517_203, 0, 0, 0, 0],
+            [13_527_612_320_720_337_845, 0, 0, 0, 0],
+            [1, 0, 1, 1, 1],
+            [0, 1, 1, 0, 1],
+        ];
+        for (t, words) in PIN.iter().enumerate() {
+            assert_eq!(&d.pin_point[t].0.map(|w| w.raw()), words, "pinned coordinate {t}");
+        }
+        let nodes: Vec<BinExt> = (0..4).map(BinExt::domain_node).collect();
+        assert_eq!(nodes[0], BinExt::ZERO);
+        assert_eq!(nodes[1], BinExt::ONE);
+        for i in 0..4 {
+            for j in 0..i {
+                assert_ne!(nodes[i], nodes[j], "nodes {j} and {i}");
+            }
+        }
+    }
 }
