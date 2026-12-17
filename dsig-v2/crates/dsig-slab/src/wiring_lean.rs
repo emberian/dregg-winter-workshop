@@ -18,9 +18,10 @@
 //!
 //! The compiled code works on `u64` handles and on tokens of a scratch list; this module supplies
 //! the operations it calls (`sw_mul`, `sw_add`, `sw_zero`, `sw_one`, `sw_is_zero`, `sw_coord`,
-//! `sw_eq`, `sw_word`, `sw_push`, `sw_get`) over a [`crate::lean_arena::Arena`], whose module
-//! documentation states what they must do for `Dsig.Verifier.WiringCSound`'s model of them
-//! (the field's own operations, a scratch list that is a list) to describe a run.
+//! `sw_eq`, `sw_word`, `sw_push`, `sw_get`, and the fused `sw_add_eq_mul`) over a
+//! [`crate::lean_arena::Arena`], whose module documentation states what they must do for
+//! `Dsig.Verifier.WiringCSound`'s model of them (the field's own operations, a scratch list that is
+//! a list) to describe a run.
 use dsig_binfield::BinExt;
 
 use crate::lean_arena::{Arena, arena_ops};
@@ -37,6 +38,12 @@ unsafe extern "C" {
 }
 
 arena_ops!(sw_mul, sw_add, sw_is_zero, sw_zero, sw_one, sw_coord, sw_eq, sw_word, sw_push, sw_get);
+
+/// `a + h * eq(b, n, i)` (`WiringC.Ops.addEqMul`) as one value ([`Arena::op_add_eq_mul`]).
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sw_add_eq_mul(cx: u64, a: u64, h: u64, b: u64, n: u64, i: u64) -> u64 {
+    unsafe { crate::lean_arena::arena(cx) }.op_add_eq_mul(a, h, b, n, i)
+}
 
 /// `sum_{k < count} sum_{b < width} eq(r_k, k) eq(r_b, b) eq(rho, start + k stride + b)`
 /// (`Dsig.Verifier.WiringSums.stridedSide`), by the compiled `WiringC.stridedSide`; `None` when

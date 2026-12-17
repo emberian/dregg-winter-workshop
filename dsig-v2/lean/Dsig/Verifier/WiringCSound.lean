@@ -95,6 +95,7 @@ noncomputable instance instModel (env : Env F) : Ops (Model env) (List F) where
   get t i := t.getD i.toNat (zero : F)
   len t := UInt64.ofNat t.length
   isZero v := @decide ((v : F) = (CommRingOps.zero : F)) (Classical.propDecidable _)
+  addEqMul a h b n i := (add a (mul h (eqVec (vec env.x b n) i.toNat)) : F)
 
 section model
 
@@ -111,6 +112,8 @@ variable {env : Env F}
 @[simp] theorem get_def (t : List F) (i : UInt64) :
     (Ops.get t i : Model env) = t.getD i.toNat (zero : F) := rfl
 @[simp] theorem len_def (t : List F) : Ops.len (H := Model env) t = UInt64.ofNat t.length := rfl
+@[simp] theorem addEqMul_def (a h : Model env) (b n i : UInt64) :
+    (Ops.addEqMul a h b n i : Model env) = (add (a : F) (mul (h : F) (eqVec (vec env.x b n) i.toNat)) : F) := rfl
 theorem isZero_def (a : Model env) :
     Ops.isZero a = @decide ((a : F) = CommRingOps.zero) (Classical.propDecidable _) := rfl
 
