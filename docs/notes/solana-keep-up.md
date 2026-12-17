@@ -1,0 +1,126 @@
+# Keeping up with Solana: a budget for one real slot
+
+2026-12-17, `svmexec` seat. The question: can proofs be issued at the rate
+blocks arrive (400 ms slots), so that the lag behind the chain is finite?
+
+**Short answer.** Yes in structure, not yet in cost. Blocks can be proved in
+parallel, so the lag is finite exactly when (core-seconds per slot) / 0.4 s
+cores are available. At today's measured prices one captured mainnet slot
+costs about 67 core-seconds for the parts that have a price (range 61 to 152),
+which is about 170 cores (150 to 380) for a slot that is below the chain's
+average size, and two of the parts have no price at all yet. Execution is not
+the largest part: the accounts lattice hash and the transaction signatures are.
+
+## The slot
+
+Mainnet slot 482,658,242 (solcap's capture; Svm replays it to the footer's bank
+hash). Counted from the capture files:
+
+| | |
+|---|---|
+| transactions | 533 (225 succeed) |
+| transaction signatures | 554 over 673,275 message bytes |
+| sBPF instructions executed | 7,650,624 in 1,297 program runs, 111 programs |
+| syscalls | 23,305 (651 cross-program calls, 704 address derivations) |
+| accounts changed | 1,337 (2,655 images before and after, 19.1 MB) |
+| PoH entries | 489, one hash each |
+| certificates in the footer | 2 markers |
+
+The 200 captured slots average 685 transactions (353 to 1,376, median 659), so
+the mean slot is about 1.3 times this one and the largest 2.6 times.
+
+## Core-seconds by part
+
+One core, today's provers. M = measured on this workload or scaled from a
+measured unit price by a count taken from the slot; E = estimated.
+
+| part | count | unit price | core-s | |
+|---|---|---|---|---|
+| Signatures, Ed25519 in the native-field prover | 554 | 32 ms each in a batch of 1,024 (sidecar, hbox; thread count not stated, asked) | 17.7 | M unit |
+| SHA-512 of each signed message (the challenge `k`) | about 6,100 compressions | about 0.8 ms (E, from 0.93 µs per committed word) | 4.9 | E |
+| Link from the signature batch to the binary side | | not measured for Ed25519 batches; the secp256k1 link is 34.0 s against 13.5 s standalone at 320 copies | ? | none |
+| Execution, function-path templates | 7.65M instructions | 1.03 µs (model from measured unit prices and the slot's counts) | 7.9 | E |
+| ... as whole-run templates / as segments | | 0.67 / 2.3 µs | 5.1 / 17.6 | E |
+| Cold tier (code no template covers) | unknown share | does not exist | ? | none |
+| Read/write table | 0.108 accesses per instruction | 2 µs assumed (1.8 µs + two channel leaves, leaf not yet measured) | in execution: 1.7 | E |
+| Accounts lattice hash and bank hash, changed chunks opened | about 165,000 BLAKE3 compressions | 183 µs (bank step: 1.10 s for 6,041) | 30 | M unit, E count |
+| ... hashing whole images | 404,790 compressions | 183 µs | 74 | M unit, M count |
+| PoH entries and signature Merkle roots | about 2,300 SHA-256 compressions | about 0.36 ms | 0.8 | E |
+| Alpenglow certificate | 1 (to 3 with reward certificates) | 0.76 to 1.30 s (sidecar, real certificate, bench core) | 1.3 (to 3.9) | M |
+| Epoch key table | once per 432,000 slots | 69 s | 0.0002 | M |
+| Joins, four children each | 1/3 join per block | 5.4 s wall on 4 threads | 1.8 to 7.2 | M |
+| A block's proofs as one leaf of the join tree | 1 | not built | ? | none |
+
+Sum of the priced parts: **about 67 core-seconds** (61 with whole-run
+templates and one fast certificate; 152 with segment templates, whole-image
+hashing, three certificates and a signature link at the secp256k1 ratio).
+
+What the root's figures become on a real slot:
+
+* The bank step's 1.1 s was for a bank of 20 account images. This slot has
+  2,655, most of them 3,762-byte vote accounts (that size is both the median
+  and the 90th percentile image), rewritten in every slot. Each image costs 32 compressions for its 2,048-byte
+  lattice term whatever its size, so 85,000 compressions (15.5 s) are fixed.
+* Ed25519 through the multiplier circuit (2.3 s each) would be 1,274 s. The
+  batch form already exists and is 72 times cheaper; it is still the second
+  largest part.
+* PoH is no longer a hash chain to grind through: after Alpenglow an entry is
+  one hash.
+* Execution at the measured mix is 5 to 18 core-seconds. The best measured
+  lane figure (20.5 µs per 105-instruction TransferChecked, 0.20 µs per
+  instruction) is a floor; the slot's mix has 0.021 multiplies per instruction
+  at 23 µs each, which is half the modelled cost.
+
+## Cores, and what moves them
+
+| assumption | core-s per slot | cores at 400 ms |
+|---|---|---|
+| today, this slot | 67 (61 to 152) | 170 (150 to 380) |
+| today, mean slot (×1.3) | 87 | 220 |
+| hiding mode (measured 1.78× on lanes; the bank step's hiding form is within 10% of its transparent one) | 73 | 185 |
+| binary-field commitment on a GPU, 2.4× to 7.7× (commitment and opening are about 55% of the hash and lane provers) | 53 to 46 | 133 to 115 plus the GPUs |
+| hash prover at Flock's measured rate here (19.3 µs per BLAKE3 against 183) | 35 | 88 |
+| ... and signatures at half today's price | 26 | 65 |
+
+The GPU factor applies to the binary-field commitment only; the native-field
+prover (signatures, certificates) spends 84% of its time in its own
+commitment and has no GPU path.
+
+## Are the chain proofs serial?
+
+No, with one correction to "parallel". Each block's proof needs only its
+pre-state, which native execution supplies at validator speed, so blocks are
+proved independently. Joining them is a tree, also parallel. The one serial
+piece is the spine that extends the running chain proof: one join of four
+takes 5.4 s, so the spine can absorb a new subtree only every 5.4 s, that is
+every 14 slots. It keeps up as long as it joins subtrees of at least 16
+blocks, which a 4-ary tree gives at depth 2.
+
+Three things the parallel picture leaves out:
+
+* **Latency is not core-seconds divided by cores.** The provers gain about
+  1.7× from three threads and nothing more (measured on the lane prover; the
+  native-field prover gains 1.4× from eight). Throughput comes from proving
+  many blocks at once; one block's proof takes its largest part's
+  single-process time, today 18 to 30 s for the lattice hash unless that
+  proof is split by account group.
+* **Memory.** At 20 to 40 s per block, 50 to 100 blocks are in flight; the
+  measured peaks are 0.6 to 1.1 GB per 65,536 lanes, 3.4 to 6.4 GB per
+  native-field proof and 4.7 GB per join.
+* **New templates.** A path not seen before must be lifted and lowered before
+  it can be proved. Within this slot 87% of instructions sit in function paths
+  that occur more than once; recurrence across slots is being measured.
+
+**Steady-state lag**, given the cores: one block's proof latency (20 to 40 s
+today) plus the join tree (5.4 s per level: 4 levels for a 256-slot window)
+plus the spine, about one to one and a half minutes behind the tip for an
+aggregate that covers everything up to a 100 s window. Estimated from the
+rows above, not run.
+
+## Not in the table
+
+The cold tier, the leaf that wraps a block's several proofs for the join
+tree, the link between execution's account words and the hashed images, and
+the signature link have no measured price. No transaction of this slot is
+covered by a lifted path yet (531 of 533 replay exactly on the reference
+machine, which is a check, not a proof), so the execution rows are a model.
