@@ -387,9 +387,10 @@ def emitFoldLight (dir : System.FilePath) (b : Bank) : IO Unit := do
     let (_, r) ← runFold picked
     return expectRun r
 
-/-- The fold of consecutive banks into one chain. -/
+/-- The fold of consecutive banks into one chain, written to `solana_fold_<k>.script` for `k`
+banks. -/
 def emitFold (dir : System.FilePath) (banks : Array Bank) : IO Unit := do
-  writeScript (dir / "solana_fold.script") do
+  writeScript (dir / s!"solana_fold_{banks.size}.script") do
     let mut acc : Option (UInt64 × Chain) := none
     for b in banks do
       let (i, c) ← bankFold b

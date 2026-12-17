@@ -19,15 +19,21 @@
 //!   `fill.json` of a private Agave 4.5.0 chain and its smallest change with an image of more than
 //!   two chunks, each a line of Steps, joined by one Join into a run of two changes whose number,
 //!   addresses and lattice contribution are the bank's.
-//! * `captured_banks_fold_into_one_receipt` (ignored, reads `$SOLANA_FOLD_DIR/solana_fold.script`,
-//!   written by `solana-consensus-emit DIR CHANGES_JSON fold`): the banks `rollback.json` and
-//!   `fill.json`, consecutive in the capture, folded through `Cycle::register_tree` into one
-//!   receipt that a fresh receiver accepts as a chain of two banks from `rollback.json`'s parent
-//!   bank hash to the bank hash Agave froze for `fill.json`.
+//! * `captured_bank_folds_into_one_receipt` (ignored, reads `solana_fold_1.script`, written by
+//!   `solana-consensus-emit DIR CHANGES_JSON fold rollback.json`): the capture's smallest bank,
+//!   `rollback.json` (479 Step and 8 Join applications), folded through `Cycle::register_tree`
+//!   into one receipt that a fresh receiver accepts as a chain of one bank from its parent bank
+//!   hash to the bank hash Agave froze.
+//! * `captured_banks_fold_into_one_receipt` (ignored, reads `solana_fold_2.script`, written by
+//!   `... fold rollback.json fill.json`): the same for `rollback.json` and the bank after it,
+//!   `fill.json`, a chain of two banks (963 Step and 20 Join applications).
+//!
+//! Both read the script from the first directory of `$SOLANA_FOLD_DIR` (`:`-separated) that holds
+//! it.
 //!
 //! ```sh
 //! cargo test --locked -p panzk-zkvm --test solana_fold light -- --nocapture
-//! SOLANA_FOLD_DIR=... cargo test --locked --release -p panzk-zkvm --test solana_fold captured -- --ignored --nocapture
+//! SOLANA_FOLD_DIR=... cargo test --locked -p panzk-zkvm --test solana_fold captured_bank_ -- --ignored --nocapture
 //! ```
 use dsig_sheetpan::transition::join::prefix::{Count, Cycle, Program};
 use dsig_slab::word_ops::WordCircuitBundle;
@@ -216,13 +222,34 @@ fn count(n: u64) -> Count {
     [n, 0, 0, 0, 0]
 }
 
+/// The script `name` from the first directory of `$SOLANA_FOLD_DIR` (`:`-separated, so one
+/// registration names each build box's lane directory) that holds it.
+fn script_file(name: &str) -> Vec<u8> {
+    let dirs = std::env::var("SOLANA_FOLD_DIR")
+        .expect("SOLANA_FOLD_DIR names the directories that may hold the fold scripts");
+    let path = dirs
+        .split(':')
+        .map(|d| std::path::Path::new(d).join(name))
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| panic!("no directory of SOLANA_FOLD_DIR={dirs} holds {name}"));
+    std::fs::read(path).unwrap()
+}
+
 #[test]
-#[ignore = "proves every application of the two-bank fold (about a thousand); reads the script from $SOLANA_FOLD_DIR"]
+#[ignore = "proves the 487 applications of one bank's fold; reads solana_fold_1.script from $SOLANA_FOLD_DIR"]
+fn captured_bank_folds_into_one_receipt() {
+    fold_into_one_receipt(&script_file("solana_fold_1.script"));
+}
+
+#[test]
+#[ignore = "proves the 983 applications of the two-bank fold; reads solana_fold_2.script from $SOLANA_FOLD_DIR"]
 fn captured_banks_fold_into_one_receipt() {
-    let dir = std::env::var("SOLANA_FOLD_DIR")
-        .expect("SOLANA_FOLD_DIR names the directory of solana_fold.script");
-    let bytes = std::fs::read(std::path::Path::new(&dir).join("solana_fold.script")).unwrap();
-    let (records, expected) = script(&bytes);
+    fold_into_one_receipt(&script_file("solana_fold_2.script"));
+}
+
+/// Prove every application of a script, then have a fresh receiver accept the root.
+fn fold_into_one_receipt(bytes: &[u8]) {
+    let (records, expected) = script(bytes);
     let mut step = Solver::new(STEP_WPRG, 1);
     let mut join = Solver::new(JOIN_WPRG, 2);
     let register = || {
