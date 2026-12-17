@@ -2,6 +2,9 @@
 //! only a private loopback socket to the C++ worker and a pinned iroh peer.
 #![cfg(unix)]
 
+#[path = "r1_support/receipt.rs"]
+mod receipt;
+
 use dreggference_node::paid_service::{peer, r1_link};
 use dreggference_sdk::dreggfi_router::local_market::LocalMarket;
 use dreggference_wire::tab_voucher::TabTickFrame;
@@ -83,6 +86,10 @@ fn collect_after_loss() {
 
 fn purchase(lose_ack: bool) {
     let t = tempfile::tempdir().unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(t.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let ids = t.path().join("input.json");
+    fs::write(&ids, "[760,6511,314,9338,369]").unwrap();
     let buyer = t.path().join("buyer");
     let id = r1_link::identity(&buyer).unwrap();
     let provider = t.path().join("provider");
@@ -91,6 +98,8 @@ fn purchase(lose_ack: bool) {
     let result = Command::new(env!("CARGO_BIN_EXE_market-node"))
         .arg("buy-encrypted")
         .arg(&order)
+        .arg("--ids")
+        .arg(&ids)
         .env("DREGG_R1_PROVIDER", addr)
         .env("DREGG_R1_IDENTITY", buyer)
         .env("DREGG_COMPACT_ORDER", "0")
@@ -216,6 +225,22 @@ fn purchase(lose_ack: bool) {
         &pin[..32]
     );
     assert_eq!(ledger.pool().unwrap().vault_balance(&[9; 32]), 242);
+    drop(ledger);
+    let report = receipt::inspect(&order);
+    assert_eq!(report["status"], "settled");
+    assert_eq!(report["transport"], "peer");
+    assert_eq!(report["after"], 242);
+    assert_eq!(report["remaining"], 132);
+    if lose_ack {
+        receipt::browser(t.path(), false);
+        assert_eq!(LocalMarket::open(&root).unwrap().pin(), Some(terminal));
+    }
+    assert_eq!(
+        report["legs"],
+        json!([
+            {"worker":43, "ticks":4, "capacity":5, "paid":8, "refund":2}
+        ])
+    );
     eprintln!(
         "96 projections, fourth ACK lost={lose_ack}, {} claim bytes, 8 withdrawn",
         fs::metadata(remote.join("claim.bin")).unwrap().len()
