@@ -458,4 +458,23 @@ theorem shlLimbs_val (w : Nat → BitVec 64) (k : Nat) (hk : 0 < k) (hk' : k < 6
 theorem shlLimbs_length (k : Nat) (idx : List Nat) : (shlLimbs k idx).length = idx.length + 1 :=
   shlAux_length k _ idx
 
+/-! ## `38 c` for a word `c ∈ {0, 1}` -/
+
+/-- `38 · w i` as a linear form, exact when `w i ≤ 1`. -/
+def k38 (i : Nat) : SlabLin := (shlW 5 i).xor ((shlW 2 i).xor (shlW 1 i))
+
+theorem k38_eval (w : Nat → BitVec 64) (i : Nat) (h : (w i).toNat ≤ 1) :
+    ((k38 i).eval w).toNat = 38 * (w i).toNat := by
+  have hk : ∀ k : Nat, 0 < k → k < 64 → (UInt8.ofNat k).toNat = k := by intro k _ hk; simp; omega
+  simp only [k38, eval_xor, shlW, eval_shift]
+  rw [eval_sll _ _ (by rw [hk 5 (by decide) (by decide)]; decide),
+    eval_sll _ _ (by rw [hk 2 (by decide) (by decide)]; decide),
+    eval_sll _ _ (by rw [hk 1 (by decide) (by decide)]; decide)]
+  have : w i = 0#64 ∨ w i = 1#64 := by
+    rcases Nat.le_one_iff_eq_zero_or_eq_one.1 h with h0 | h1
+    · left; exact BitVec.eq_of_toNat_eq (by simpa using h0)
+    · right; exact BitVec.eq_of_toNat_eq (by simpa using h1)
+  rcases this with h0 | h0 <;> simp [h0] <;> decide
+
+
 end Dsig.Curves

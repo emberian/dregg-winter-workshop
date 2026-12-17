@@ -104,7 +104,7 @@ def cIdx (base : Nat) : Nat := base + 57
 def matC (base : Nat) : Piece := matPiece [(wChain base).2.2] (cIdx base)
 
 /-- `38 c` as one linear form (`c ∈ {0, 1}`). -/
-def c38 (base : Nat) : SlabLin := (shlW 5 (cIdx base)).xor ((shlW 2 (cIdx base)).xor (shlW 1 (cIdx base)))
+def c38 (base : Nat) : SlabLin := k38 (cIdx base)
 
 /-- `out = WL + 38 c` with no carry out. -/
 def outChain (base : Nat) : Piece × List SlabLin := addChain (wChain base).2.1 [c38 base] (base + 58)
@@ -220,20 +220,6 @@ theorem T3_sound {a0 a1 a2 a3 b0 b1 b2 b3 base : Nat}
 theorem thIdx_words (base : Nat) : wordsLin (thIdx base) = matWords 4 (base + 31) := by
   simp [wordsLin, thIdx, matWords, List.range_succ, W]
 
-theorem c38_eval (base : Nat) (h : (w (cIdx base)).toNat ≤ 1) :
-    ((c38 base).eval w).toNat = 38 * (w (cIdx base)).toNat := by
-  have hk : ∀ k : Nat, 0 < k → k < 64 →
-      (UInt8.ofNat k).toNat = k := by intro k _ hk; simp; omega
-  simp only [c38, eval_xor, shlW, Dsig.Compiler.SlabGadgets.eval_shift]
-  rw [eval_sll _ _ (by rw [hk 5 (by decide) (by decide)]; decide),
-    eval_sll _ _ (by rw [hk 2 (by decide) (by decide)]; decide),
-    eval_sll _ _ (by rw [hk 1 (by decide) (by decide)]; decide)]
-  have : w (cIdx base) = 0#64 ∨ w (cIdx base) = 1#64 := by
-    rcases Nat.le_one_iff_eq_zero_or_eq_one.1 h with h0 | h1
-    · left; exact BitVec.eq_of_toNat_eq (by simpa using h0)
-    · right; exact BitVec.eq_of_toNat_eq (by simpa using h1)
-  rcases this with h0 | h0 <;> simp [h0] <;> decide
-
 /-- Stage C: `out ≡ T`, exactly `T = out + 2 p (TH + t + c)`. -/
 theorem reduce_sound (base : Nat)
     (hTH : (matTH base).Sat w) (hv1 : (v1 base).1.Sat w) (hv2 : (v2 base).1.Sat w)
@@ -295,7 +281,7 @@ theorem reduce_sound (base : Nat)
   have hcw : (w (cIdx base)).toNat ≤ 1 := by
     simp only [cIdx, wChain, limbVal_cons, limbVal_nil, Nat.mul_zero, Nat.add_zero] at ec ⊢
     omega
-  have e38 := c38_eval w base hcw
+  have e38 : ((c38 base).eval w).toNat = 38 * (w (cIdx base)).toNat := k38_eval w (cIdx base) hcw
   -- out = W + 38 c
   have hWlen : (wChain base).2.1.length = 4 := by simp [wChain, adcChain_len, hv3len]
   have eO := addChain_sound (by simp [hWlen]) hO
