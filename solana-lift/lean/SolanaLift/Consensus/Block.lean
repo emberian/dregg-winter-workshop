@@ -9,21 +9,22 @@ dumped ledger block) and exports every account the block changed, before and aft
 lattice hash and the bank hash on both sides. `Svm` exports it only when its own bank hash is the
 one the block's source recorded.
 
-    "SBNK"  u32 1  u64 slot  u64 parent slot  u64 hard forks crossed
-    parent bank hash (32)  blockhash (32)  bank hash (32)  u64 signature count
-    parent lattice hash (2048)  lattice hash (2048)
+    "SBNK"  u32 2  u64 slot  u64 parent slot  u64 hard forks crossed
+    parent bank hash (32)  parent inner hash (32)  blockhash (32)  bank hash (32)
+    u64 signature count  parent lattice hash (2048)  lattice hash (2048)
     u64 changes;  per change: address (32), the account before, the account after
     an account: u8 0 when it does not exist, else
                 u8 1  u64 lamports  owner (32)  u8 executable  u64 length  data
 
-Three checks stand between that file and a `Bank`. The changes, sorted by address, must take the
-parent lattice hash to `Svm`'s lattice hash (so no changed account is missing from the export); the
-bank hash of that vector must be the recorded one; and the block must cross no hard fork, because
-`Svm.SlotBank.bankHash` then hashes the count once more and the bank-hash circuit does not.
+The parent inner hash is `sha256(parent's parent bank hash ‖ LE64 parent's signature count ‖
+parent's blockhash)`, the 32 bytes the step circuits open the parent bank hash with.
 
-Such a bank has no opening of its parent's hash (`parentInner` is empty: the parent's signature
-count and blockhash are the previous block's), so it has a bank hash and a step and can be closed
-onto a chain only after the bank before it.
+Four checks stand between that file and a `Bank`. The parent inner hash and the parent lattice
+hash must hash to the parent bank hash (the opening the step circuits make); the changes, sorted by
+address, must take the parent lattice hash to `Svm`'s lattice hash (so no changed account is missing
+from the export); the bank hash of that vector must be the recorded one; and the block must cross
+no hard fork, because `Svm.SlotBank.bankHash` then hashes the count once more and the bank-hash
+circuit does not.
 -/
 
 namespace SolanaLift.Consensus
@@ -65,16 +66,19 @@ def keyLt (a b : ByteArray) : Bool := Id.run do
 /-- The slot and the bank of one replayed block. -/
 def replayP : Parse (UInt64 × Bank) := do
   unless (← bytesP 4) == "SBNK".toUTF8 do throw "not a bank change file"
-  unless leWord (← bytesP 4) 0 == 1 do throw "unknown bank change version"
+  unless leWord (← bytesP 4) 0 == 2 do throw "unknown bank change version"
   let slot ← u64P
   let _parentSlot ← u64P
   let crossed ← u64P
   let parentHash ← bytesP 32
+  let parentInner ← bytesP 32
   let last ← bytesP 32
   let frozen ← bytesP 32
   let signatures ← u64P
   let parent ← bytesP 2048
   let lattice ← bytesP 2048
+  unless sha256 (parentInner ++ parent) == parentHash do
+    throw s!"slot {slot}: the parent inner hash and lattice hash do not open the parent bank hash"
   let count := (← u64P).toNat
   let mut read : Array Change := Array.emptyWithCapacity (min count 65536)
   for _ in [0:count] do
@@ -89,7 +93,7 @@ def replayP : Parse (UInt64 × Bank) := do
   let child := changes.foldl (fun acc c => addLanes acc c.delta) parent
   unless child == lattice do
     throw s!"slot {slot}: the {changes.size} exported changes do not take the parent lattice hash to Svm's"
-  let b : Bank := { parentInner := .empty, parent, parentHash, signatures, last, frozen, changes, child }
+  let b : Bank := { parentInner, parent, parentHash, signatures, last, frozen, changes, child }
   unless crossed == 0 do
     throw s!"slot {slot} crosses {crossed} hard forks, which the bank-hash circuit does not hash"
   unless sha256 b.outer == frozen do
@@ -109,8 +113,9 @@ def Bank.largestNew (b : Bank) : Option ByteArray :=
 
 /-- `OUT_DIR replay FILE ...`: read and check each replayed block and print its slot, changes,
 images and bytes hashed. For a single file, also write its circuits and vectors as the `bank` mode
-does for the capture (`BankStep.stepCircuit` of the change table with its vector, the bank hash
-vector, the lattice term of the largest new image). Returns the number of files refused. -/
+does for the capture (`BankStep.stepCircuit` of the change table with its vector,
+`BankOpen.stepCircuit` of the tree-opened bank with its vector, the bank hash vector, the lattice
+term of the largest new image). Returns the number of files refused. -/
 def emitReplay (dir : System.FilePath) (files : List String) : IO UInt32 := do
   let mut refused : UInt32 := 0
   for f in files do
@@ -125,6 +130,7 @@ def emitReplay (dir : System.FilePath) (files : List String) : IO UInt32 := do
       IO.println s!"slot {slot}: bank hash {hex b.frozen}, {b.changes.size} changes, {images} images, {bytes} bytes"
       if files.length == 1 then
         emitStep dir b
+        emitOpenStep dir b
         emitBankHash dir b
         if let some x := b.largestNew then emitTerm dir b x
   return refused
