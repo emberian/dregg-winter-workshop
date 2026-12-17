@@ -77,8 +77,8 @@ namespace PanZk.Zkvm.CycleJoin
 open PanZk.Zkvm.CycleSound PanZk.Zkvm.CycleCounter PanZk.Zkvm.CycleWork PanZk.Zkvm.LineFold
 open PanZk.Zkvm.CycleBase (ι countOf ext5 carryOf)
 open PanZk.Zkvm.CyclePieces (reading reading_lawful)
-open PanZk.Zkvm.CycleStep (segsOf kindOf C_eq ext5_congr selector word_eq withShell withShell_other fixed carries
-  selected select fixed_base carried)
+open PanZk.Zkvm.CycleStep (segsOf kindOf ext5_congr withShell withShell_other fixed carries selected select
+  fixed_base carried fold lane claimAt quot quot_length lane_eq claim_link carry_link fold_rows merge_rows flag_of)
 open PanZk.Zkvm.CycleLanes (HashPort Hashed)
 open Dsig.Sheetpan Dsig.Sheetpan.Gen
 open Dsig.Sheetpan.WorkSound (pinAt)
@@ -86,90 +86,8 @@ open PanZk.Zkvm.WordCompile (WordCircuit)
 
 set_option autoImplicit false
 
-/-! ## Claims on a line segment -/
-
-/-- Lane `l` of a line segment. -/
-def lane (w : Seg) (l : Nat) : E := Dsig.Sheetpan.LineSound.C reading w l
-
-/-- The claim at lanes `o + i` of a line segment: 222 coordinates, the mix
-    and the value. -/
-def claimAt (w : Seg) (o : Nat) : Carry ι := ⟨fun i => lane w (o + i.val), lane w (o + 222), lane w (o + 223)⟩
-
-/-- The quotient's 80 coefficients. -/
-def quot (w : Seg) : List E := (List.range 80).map fun i => lane w (Line.quot + i)
-
-theorem quot_length (w : Seg) : (quot w).length = 80 := by simp [quot]
-
-/-- The fold rows of `cycle.rs` at claim width 224 and quotient length 80. -/
-def fold : Piece := Line.template.piece [224, 80]
-
 /-- The links of a merge fold at claim width 224. -/
 def merging : Piece := Line.Merge.template.piece [224]
-
-theorem lane_eq (w : Seg) (l : Nat) : lane w l = ext5 w (8 * l) := C_eq w l
-
-/-- Two lanes are equal when their five limbs are. -/
-theorem lane_link {w v : Seg} {a b : Nat} (h : ∀ k < 5, w (8 * a + k) = v (8 * b + k)) : lane w a = lane v b := by
-  rw [lane_eq, lane_eq]; exact ext5_congr h
-
-/-- Two claims are equal when the limbs of their 224 lanes are. -/
-theorem claim_link {w v : Seg} {a b : Nat} (h : ∀ j < 224, ∀ k < 5, w (8 * a + 8 * j + k) = v (8 * b + 8 * j + k)) :
-    claimAt w a = claimAt v b := by
-  have l : ∀ j < 224, lane w (a + j) = lane v (b + j) := fun j hj =>
-    lane_link fun k hk => by rw [Nat.mul_add, Nat.mul_add]; exact h j hj k hk
-  simp only [claimAt]
-  congr 1
-  · funext i; exact l i.val (by omega)
-  · exact l 222 (by decide)
-  · exact l 223 (by decide)
-
-/-- A claim is the carry of statement words `x` from `p` when the limbs of
-    its 224 lanes are those words. -/
-theorem carry_link {w : Seg} {x : Nat → UInt64} {a p : Nat}
-    (h : ∀ j < 224, ∀ k < 5, w (8 * a + 8 * j + k) = x (p + 5 * j + k)) : claimAt w a = carryOf x p := by
-  have l : ∀ j < 224, lane w (a + j) = ext5 x (p + 5 * j) := fun j hj => by
-    rw [lane_eq]; exact ext5_congr fun k hk => by rw [Nat.mul_add]; exact h j hj k hk
-  simp only [claimAt, carryOf]
-  congr 1
-  · funext i; exact l i.val (by omega)
-  · exact l 222 (by decide)
-  · exact l 223 (by decide)
-
-/-- **One fold's rows on its line.** For every table whose rows satisfy the
-    fold piece on line segment `w`, the lanes of `w` satisfy `Rows` between
-    its old, fresh and folded claims at its weight, correction, challenge,
-    quotient, Horner lanes and interpolated answer. `h` is discharged by
-    `RowSimdBinExtCo` on the key `line_gate::build` registers. -/
-theorem fold_rows (w : Seg) (h : fold.Holds reading (segsOf [w])) :
-    Rows (claimAt w Line.old) (claimAt w Line.fresh) (claimAt w Line.out) (lane w Line.weight) (lane w Line.corr)
-      (lane w Line.chal) (quot w) (fun i => lane w (Line.horner + i)) (lane w Line.line) := by
-  have eqs : Dsig.Sheetpan.LineSound.Eqs (lane w) 224 80 :=
-    Dsig.Sheetpan.LineSound.eqs (ps := [224, 80]) reading_lawful (by decide) h
-  refine ⟨eqs.given, fun j => eqs.coords j.val (by omega), eqs.coords 222 (by decide), eqs.answer, ?_, ?_, ?_⟩
-  · rw [quot_length]; exact eqs.stop
-  · intro i hi
-    rw [quot_length] at hi
-    simp only [quot, List.getElem_map, List.getElem_range]
-    exact eqs.chain i hi
-  · have := eqs.final
-    simp only [Nat.reduceSub] at this
-    show (lane w Line.chal + Dsig.BinField.sqIter (lane w Line.chal) 1) * lane w (Line.horner + 0) =
-      lane w (Line.out + 223) + lane w Line.line
-    rw [← this, Nat.add_zero]
-    show (lane w Line.chal + lane w Line.chal * lane w Line.chal) * _ = _
-    grind
-
-/-- **A merge's rows.** For every table whose rows satisfy the fold piece on
-    line segment `w`, `Rows` holds between its old, fresh and folded claims
-    at weight the fresh claim's value and correction zero, the form of
-    `Merges`: a merge projects no fresh query. `h` as in `fold_rows`. -/
-theorem merge_rows (w : Seg) (h : fold.Holds reading (segsOf [w])) :
-    Rows (claimAt w Line.old) (claimAt w Line.fresh) (claimAt w Line.out) (claimAt w Line.fresh).val 0
-      (lane w Line.chal) (quot w) (fun i => lane w (Line.horner + i)) (lane w Line.line) := by
-  have r := fold_rows w h
-  refine ⟨?_, r.coords, r.proj, r.answer, r.stop, r.horner, r.final⟩
-  have := reading_lawful.char2 (claimAt w Line.fresh).val
-  grind
 
 /-! ## Links and merges from their parts -/
 
@@ -421,24 +339,6 @@ def sharedd {A : Type} (e : Experiment A ι) (k : Keys ι) (play : Play ι) (per
   withShell e k.shared (sharedShell e k play perm j)
 
 /-! ## What a Join shell states -/
-
-/-- The selector coordinates of a fresh point whose selector lanes hold the
-    gate's selector words of a kind word `kw`. -/
-theorem flag_of (w : Seg) (kw lw hw : UInt64) (bLo : w ((Line.fresh + 220) * 8) = lw)
-    (bHi : w ((Line.fresh + 221) * 8) = hw)
-    (fLo : ∀ j, 1 ≤ j → j < 5 → w ((Line.fresh + 220 + 0) * 8 + j) = 0)
-    (fHi : ∀ j, 1 ≤ j → j < 5 → w ((Line.fresh + 220 + 1) * 8 + j) = 0)
-    (kinds : word kw = 0#64 ∨ word kw = 1#64 ∨ word kw = 2#64 ∨ word kw = 3#64)
-    (hl : word lw = if word kw = 1#64 ∨ word kw = 3#64 then 1#64 else 0#64)
-    (hh : word hw = if word kw = 2#64 ∨ word kw = 3#64 then 1#64 else 0#64) :
-    lane w (Line.fresh + 220) = (kindOf kw).lo ∧ lane w (Line.fresh + 221) = (kindOf kw).hi := by
-  rw [lane_eq, lane_eq]
-  have vlo := selector w (Line.fresh + 220) lw (by rw [Nat.mul_comm]; exact bLo)
-    (fun j h1 h2 => by rw [Nat.mul_comm]; simpa using fLo j h1 h2) hl
-  have vhi := selector w (Line.fresh + 221) hw (by rw [Nat.mul_comm]; exact bHi)
-    (fun j h1 h2 => by rw [Nat.mul_comm]; simpa [Nat.add_assoc] using fHi j h1 h2) hh
-  rw [vlo, vhi]
-  rcases kinds with h | h | h | h <;> rw [word_eq h] <;> simp [kindOf, Kind.lo, Kind.hi, word] <;> decide
 
 /-- **What a table of a Join key states, for every Join shell.** Every
     shell of `fanShell k play perm j V` exposes `j.fan` children in order on
@@ -728,6 +628,6 @@ example {A : Type} (perm : List UInt64 → List UInt64) (e : Experiment A ι) (k
       exact shared_field perm _ k play t.j4 hlo hhi h4 (by rw [t.same_c]; exact jmul) (by rw [t.same_p]; exact js0)
         (by rw [t.same_p]; exact jlen) (by rw [t.same_hs]; exact jports) hk4 }
 
-#assert_std_axioms fold_rows merge_rows links_of merges_of flag_of fan_field join_field shared_field
+#assert_std_axioms placed_range links_of merges_of fan_field join_field shared_field
 
 end PanZk.Zkvm.CycleJoin
