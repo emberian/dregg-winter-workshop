@@ -33,6 +33,8 @@ set_option autoImplicit false
 
 /-! ## Outputs, lattice coordinates and collisions -/
 
+deriving instance DecidableEq for Output
+
 /-- Coordinate `i` of the lattice hash of the input whose root output is `o`. -/
 def Output.lat (o : Output) (i : Fin 1024) : Fin 65536 :=
   let x := (o.root (i.val / 32))[(i.val % 32) / 2]
