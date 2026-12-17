@@ -209,6 +209,106 @@ def topoOpt : Option OT → Topo
   | some t => topoOT 0 t
   | none => {}
 
+/-! ## Pairing census
+
+A branch of the trie after that is hashed again (its subtree changed) and the branch before at
+its path share the children that are the same in both: a hole, or a subtree after that took the
+lanes before. `PairC` counts those pairs, their shared children, the distinct pair templates
+(masks before and after, shared indices) and the branches that stay single. -/
+
+structure PairC where
+  pairs : Nat := 0
+  shHoles : Nat := 0
+  shNodes : Nat := 0
+  changed : Nat := 0
+  pairT : Std.HashMap (List Nat × List Nat × List Nat) Nat := {}
+  singleT : Std.HashMap (List Nat) Nat := {}
+  singles : Nat := 0
+
+def kidsL : OKids → List (Nat × OT)
+  | .nil => []
+  | .cons j t rest => (j, t) :: kidsL rest
+
+def bump {α : Type} [BEq α] [Hashable α] (m : Std.HashMap α Nat) (k : α) : Std.HashMap α Nat :=
+  m.insert k (m.getD k 0 + 1)
+
+mutual
+partial def sameOT : OT → OT → Bool
+  | .leaf i, .leaf j => i == j
+  | .hole h, .hole g => h == g
+  | .ext r p c, .ext s q d => r == s && p == q && sameOT c d
+  | .br r ks, .br s ls => r == s && sameKids ks ls
+  | _, _ => false
+partial def sameKids : OKids → OKids → Bool
+  | .nil, .nil => true
+  | .cons j t r, .cons k u q => j == k && sameOT t u && sameKids r q
+  | _, _ => false
+end
+
+/-- Every branch of `t` as a single template. -/
+partial def singlesOT (c : PairC) : OT → PairC
+  | .ext _ _ t => singlesOT c t
+  | .br _ ks => (kidsL ks).foldl (fun c (_, t) => singlesOT c t)
+      { c with singles := c.singles + 1, singleT := bump c.singleT ks.idxs }
+  | _ => c
+
+/-- The pairs of the trie before `tB` and after `tA` at one path; the branches of `tA` without one
+before, and of `tB` without one after, single. -/
+partial def pairOT (c : PairC) (tB tA : OT) : PairC :=
+  if sameOT tB tA then singlesOT c tB else
+  match tB, tA with
+  | .br _ kB, .br _ kA =>
+    let lB := kidsL kB
+    let lA := kidsL kA
+    let sh := lA.filter fun (j, a) => match lB.lookup j with | some b => sameOT b a | none => false
+    let nh := (sh.filter fun (_, a) => match a with | .hole _ => true | _ => false).length
+    let c : PairC := { c with
+      pairs := c.pairs + 1
+      shHoles := c.shHoles + nh
+      shNodes := c.shNodes + (sh.length - nh)
+      changed := c.changed + (lA.length - sh.length)
+      pairT := bump c.pairT (kB.idxs, kA.idxs, sh.map (·.1)) }
+    let c := lA.foldl (fun c (j, a) => match lB.lookup j with
+      | some b => if sameOT b a then singlesOT c b else pairOT c b a
+      | none => singlesOT c a) c
+    lB.foldl (fun c (j, b) => if (lA.lookup j).isNone then singlesOT c b else c) c
+  | .ext _ p cB, .ext _ q cA => if p == q then pairOT c cB cA else singlesOT (singlesOT c tB) tA
+  | _, _ => singlesOT (singlesOT c tB) tA
+
+def pairOpt (c : PairC) : Option OT → Option OT → PairC
+  | some b, some a => pairOT c b a
+  | some b, none => singlesOT c b
+  | none, some a => singlesOT c a
+  | none, none => c
+
+/-- The census over the state trie and every storage trie, and the branch templates' verifier
+terms (each template once) single and paired; a pair template hashes both encodings. -/
+def pairReport (B : BlockS) : String := Id.run do
+  let mut c : PairC := pairOT {} B.tB B.tA
+  for A in B.accts do
+    if let some T := A.sto then c := pairOpt c T.tB T.tA
+  let termsOf (js : List Nat) : Nat := match (Tmpl.br js).direct with
+    | some (k, _) => (k.base.andRows.map Dsig.Cost.Circuit.rowTerms).sum
+    | none => 0
+  let rowsOf (js : List Nat) : Nat := match (Tmpl.br js).direct with
+    | some (k, _) => k.base.andRows.length
+    | none => 0
+  let singleTerms := (c.singleT.toList.map fun (js, _) => termsOf js).sum
+  let pairTerms := (c.pairT.toList.map fun ((jb, ja, _), _) => termsOf jb + termsOf ja).sum
+  let pairRows := (c.pairT.toList.map fun ((jb, ja, _), n) => n * (rowsOf jb + rowsOf ja)).sum
+  -- pair a group only where its links' terms (two per row, four rows per shared child) exceed
+  -- the pair template's terms
+  let gain := (c.pairT.toList.map fun ((jb, ja, sh), n) =>
+    let link := n * 8 * sh.length
+    let tm := termsOf jb + termsOf ja
+    if link > tm then link - tm else 0).sum
+  let paired := (c.pairT.toList.filter fun ((jb, ja, sh), n) => n * 8 * sh.length > termsOf jb + termsOf ja)
+  let full := (c.pairT.toList.filter fun ((jb, _, _), _) => jb.length == 16)
+  let fullN := (full.map (·.2)).sum
+  let fullLink := (full.map fun ((_, _, sh), n) => n * 8 * sh.length).sum
+  let fullTm := (full.map fun ((jb, ja, _), _) => termsOf jb + termsOf ja).sum
+  return s!"pairing, only where it pays: {paired.length} pair templates over {(paired.map (·.2)).sum} pairs, verifier terms saved about {gain}; full branches before: {full.length} pair templates, {fullN} pairs, their links {fullLink} terms, their pair templates {fullTm} terms\npairing: {c.pairs} branches after hashed again with a branch before at their path; shared children {c.shHoles} holes + {c.shNodes} subtrees, changed {c.changed}; links saved {4 * (c.shHoles + c.shNodes)} rows; {c.pairT.size} distinct pair templates ({pairTerms} template terms, {pairRows} glue rows over their instances), {c.singleT.size} distinct single branch templates over {c.singles} branches ({singleTerms} template terms)"
+
 /-! ## The shape and its inputs -/
 
 def kwOf (bs : Raw) : List (BitVec 64) := (Weth9Trie.leWords bs).map (·.toBitVec)
@@ -709,6 +809,7 @@ def run (dir : String) (out : Option String) (count : Option Nat) : IO UInt32 :=
   IO.println s!"topology, before and after, state and storage: {all.inner} extensions and branches, {all.leaves} leaves; child edges to holes {all.holeEdges}, to nodes {all.nodeEdges}; leaf depths summed {all.depthSum}"
   IO.println s!"  before: state {tBs.inner} inner, {tBs.leaves} leaves, depth sum {tBs.depthSum}; storage {sBs.inner} inner, {sBs.leaves} leaves, depth sum {sBs.depthSum}"
   IO.println s!"  after:  state {tAs.inner} inner, {tAs.leaves} leaves, depth sum {tAs.depthSum}, edges to nodes {tAs.nodeEdges}; storage {sAs.inner} inner, {sAs.leaves} leaves, depth sum {sAs.depthSum}, edges to nodes {sAs.nodeEdges}"
+  IO.println (pairReport B)
   let sh := Dsig.Cost.Circuit.Shape.ofCircuit circ
   let p := Dsig.Cost.Circuit.circuitIr
   IO.println s!"whole circuit: words {sh.words}, rows {sh.rows}, prover terms {sh.terms}, verifier terms {sh.verifierTerms}; Keccak-f calls {(circ.calls.map (·.instances)).sum}"
