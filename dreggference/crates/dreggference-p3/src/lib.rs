@@ -3,3 +3,137 @@ pub use dreggference_wire::pool5_joinsplit_evm::{
     EvmNote, Pool5JoinSplitEvmInput as Input, Pool5JoinSplitEvmPublic as Statement,
     Pool5JoinSplitEvmWitness as Witness,
 };
+
+mod p3_exit;
+mod p3_native;
+pub use p3_exit::run_exit_tool;
+
+use zeroize::Zeroizing;
+
+fn encode(statement: &Statement) -> [u8; 352] {
+    statement.fields().concat().try_into().unwrap()
+}
+
+/// Key of the precise folded, salted transfer relation.
+pub fn transfer_key() -> [u8; 32] {
+    p3_native::program()
+}
+
+/// Prove with fresh private entropy. This also runs the S03 disclosure screen.
+/// A refusal must not release any of the attempted packet.
+pub fn prove_transfer(input: &Witness, entropy: &[u8; 32]) -> Result<(Statement, Vec<u8>), String> {
+    let (statement, _, words) = input.build_quarter_trace().map_err(|e| format!("{e:?}"))?;
+    if statement.pub_out != 0 || statement.recipient != [0; 20] {
+        return Err("expected a shielded transfer".into());
+    }
+    let raw = p3_native::prove(&words, &encode(&statement), entropy)?;
+    let mut packet = p3_native::ENVELOPE.to_vec();
+    packet.extend(raw);
+    Ok((statement, packet))
+}
+
+/// Only the proof decision. A vault must still check live state and memo availability.
+pub fn verify_transfer(statement: &Statement, packet: &[u8]) -> Result<(), String> {
+    verify_transfer_bytes(&encode(statement), packet)
+}
+
+/// Verify a transfer in the vault's exact 11-word public encoding.
+pub fn verify_transfer_bytes(statement: &[u8; 352], packet: &[u8]) -> Result<(), String> {
+    if statement[256..320].iter().any(|&b| b != 0) {
+        return Err("expected a shielded transfer".into());
+    }
+    let proof = packet
+        .strip_prefix(p3_native::ENVELOPE)
+        .ok_or("wrong S03 envelope")?;
+    p3_native::receiver::verify(statement, proof)
+}
+
+/// A single positive native-ETH input and a fresh zero-value second input
+/// using the same credential. ExitP does not implement the S03 rank screen.
+pub fn prove_exit(input: &Witness, entropy: [u8; 32]) -> Result<(Statement, Vec<u8>), String> {
+    let [real, dummy] = &input.inputs;
+    if real.is_dummy
+        || !dummy.is_dummy
+        || dummy.leaf_idx != 0
+        || real.sk_spend != dummy.sk_spend
+        || real.guardian_policy_root != dummy.guardian_policy_root
+    {
+        return Err("wrong single-note exit shape".into());
+    }
+    let (statement, _, _) = input.build_quarter_trace().map_err(|e| format!("{e:?}"))?;
+    let mut opening = Zeroizing::new([0; 1668]);
+    opening[..32].copy_from_slice(&real.sk_spend);
+    opening[32..64].copy_from_slice(&real.guardian_policy_root);
+    opening[64..88].copy_from_slice(&real.note.salt);
+    opening[88..112].copy_from_slice(&dummy.note.salt);
+    opening[112..116].copy_from_slice(&(real.leaf_idx as u32).to_le_bytes());
+    for (step, bytes) in real.path.iter().zip(opening[116..].chunks_exact_mut(97)) {
+        bytes[0] = step.position;
+        bytes[1..].copy_from_slice(step.siblings.as_flattened());
+    }
+    let proof = p3_exit::issue_exit(&encode(&statement), &opening, entropy)?;
+    Ok((statement, proof))
+}
+
+/// Verify a canonical native packet without the issuer, opening or private trace.
+pub fn verify_exit(statement: &Statement, packet: &[u8]) -> Result<(), String> {
+    verify_exit_bytes(&encode(statement), packet)
+}
+
+/// Verify the native ExitP proof against the vault's exact 11 public words.
+pub fn verify_exit_bytes(statement: &[u8; 352], packet: &[u8]) -> Result<(), String> {
+    p3_exit::check_exit(statement, packet)
+}
+
+/// Derive the compact proof body for exitPrivate(bytes,bytes) from a
+/// verified native packet. Does not authorize or perform a withdrawal.
+pub fn exit_evm_body(statement: &Statement, packet: &[u8]) -> Result<Vec<u8>, String> {
+    p3_exit::evm_body(&encode(statement), packet)
+}
+
+/// Public, fixed-tape linear algebra only. This neither checks a proof nor
+/// establishes the distribution of the Fiat–Shamir tape or private coins.
+pub use p3_native::p3_native_hiding::Report as TapeRanks;
+
+pub fn transfer_tape_ranks(statement: &Statement, packet: &[u8]) -> Result<TapeRanks, String> {
+    let proof = packet
+        .strip_prefix(p3_native::ENVELOPE)
+        .ok_or("wrong S03 envelope")?;
+    p3_native::p3_native_hiding::prepublication(
+        p3_native::PLAN,
+        &transfer_key(),
+        &encode(statement),
+        proof,
+        p3_native::RATE,
+        true,
+    )
+    .map_err(|e| format!("fixed tape: {e:?}"))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn opening_targets_do_not_certify_workshop_profiles() {
+        use dsig_binfield::accounting::{EVERYDAY80, STANDARD128, classical_bits, qrom_bits};
+        for (name, bits) in [
+            ("S03", super::p3_native::p3_native_pcs::opening_bits()),
+            ("ExitP", super::p3_exit::opening_bits()),
+        ] {
+            assert!(bits >= 104.0);
+            eprintln!("{name} binary WHIR opening alone {bits:.4} bits");
+            // A what-if, NOT an RBR reduction. Give the opening number full
+            // RBR credit and minimize the round penalty (k=0). Even this
+            // arithmetic cannot establish either named target. No PoW credit.
+            for target in [EVERYDAY80, STANDARD128] {
+                let rom = classical_bits(bits, 256.0);
+                let quantum = qrom_bits(bits, 0, target.log_qrom_queries as f64, 256.0);
+                eprintln!(
+                    "  if RBR={bits:.4}, ROM@64 {rom:.4}, QROM@{} {quantum:.4}",
+                    target.log_qrom_queries
+                );
+                assert!(rom < target.classical_bits as f64);
+                assert!(quantum < target.qrom_bits as f64);
+            }
+        }
+    }
+}

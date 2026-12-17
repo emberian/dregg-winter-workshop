@@ -1,0 +1,868 @@
+//! Local greenfield cash-out experiment. Synthetic secrets only.
+//! The native receiver derives the entire relation from its own request.
+#[cfg(exit_private)]
+#[path = "p3_private_exit.rs"]
+mod p3_private_exit;
+#[cfg(exit_private)]
+use p3_private_exit::{Opening, PROFILE, Request};
+#[cfg_attr(exit_private, allow(dead_code))]
+#[path = "p3_exit_wire.rs"]
+mod p3_exit_wire;
+#[cfg(not(workshop_p3))]
+#[allow(dead_code)]
+mod p3_native_gate;
+#[cfg(not(workshop_p3))]
+#[allow(dead_code)]
+mod p3_native_ring;
+#[cfg(not(workshop_p3))]
+#[allow(dead_code)]
+mod p3_native_trace;
+#[cfg(not(workshop_p3))]
+#[allow(dead_code)]
+mod p3_native_wire;
+#[allow(dead_code)]
+#[cfg(not(workshop_p3))]
+#[path = "p3_salted.rs"]
+mod salted;
+
+#[cfg(workshop_p3)]
+use crate::p3_native::{p3_native_gate, p3_native_ring, p3_native_trace, p3_native_wire, salted};
+use p3_binary_field::{BinaryChallenger, Poly64 as K, Poly192 as F};
+use p3_binary_pcs::whir::{
+    BitCommitment, CommitmentParams, WeightedClaim, WeightedOpening, preset::keccak64,
+};
+use p3_challenger::HashChallenger;
+use p3_keccak::Keccak256Hash;
+use p3_multilinear_util::point::Point;
+use p3_native_trace::{Side, Term};
+
+struct Permutation {
+    rc: [u64; 24],
+    rho: [u8; 25],
+}
+#[cfg(exit_private)]
+const KECCAK: Permutation = p3_private_exit::PERMUTATION;
+#[cfg(not(exit_private))]
+const KECCAK: Permutation = include!(env!("EXIT_KECCAK"));
+use p3_native_wire as wire;
+use p3_symmetric::CryptographicHasher;
+use rand::{RngExt, SeedableRng, rngs::StdRng};
+#[cfg(not(target_arch = "wasm32"))]
+use std::{fs, path::Path, time::Instant};
+
+const WORDS: usize = 1 << 14;
+#[cfg(not(exit_private))]
+const KECCAK_LANES: usize = 25;
+const STATE_STRIDE: usize = 32;
+// The path has 16 ports, and the owner, note and nullifier occupy three
+// of four ports in a second rectangle. Store final states separately.
+const ORDINARY: usize = 480 * STATE_STRIDE;
+const KEY_AT: usize = 16160;
+
+#[cfg(not(exit_private))]
+fn state_base(port: usize, round: usize) -> usize {
+    let state = match (port, round) {
+        (0..=15, 0..=23) => 16 * round + port,
+        (0..=15, 24) => 480 + port,
+        (16..=18, 0..=23) => 384 + 4 * round + port - 16,
+        (16..=18, 24) => 508 + port - 16,
+        _ => unreachable!(),
+    };
+    state * STATE_STRIDE
+}
+const OUTER_BYTES: usize = 32 + 24 * (5 + 19 * 3 + 3 + 1 + 20 * 2 + 1);
+const MASK_AT: usize = 15872;
+const ROUNDS: usize = 20;
+const ZERO: F = F::new([K::new(0); 3]);
+const ONE: F = F::new([K::new(1), K::new(0), K::new(0)]);
+#[cfg(exit_two_trees)]
+const PROFILE: &[u8] = b"DWW/Exit2/19x24/quad16/Poly64-192/21/54/104/8/salt8";
+#[cfg(not(any(exit_two_trees, exit_private)))]
+const PROFILE: &[u8] = b"DWW/Exit2/19x24/quad16/Poly64-192/21/433/104/8/salt8";
+#[cfg(not(exit_private))]
+type Hash = [u64; 4];
+#[cfg(not(exit_private))]
+type PathNodes = [[Hash; 4]; 16];
+type Challenger<H = salted::Tag<2>> = BinaryChallenger<K, HashChallenger<u8, H, 32>>;
+type Pcs<H = salted::Tag<2>> = BitCommitment<K, F, salted::Tree, Challenger<H>>;
+
+// Statement: scope, root, nullifier, asset, amount, destination (padded to 24 bytes).
+#[cfg(not(exit_private))]
+type Request = [u64; 21];
+#[cfg(not(exit_private))]
+struct Opening {
+    key: Hash,
+    salt: Hash,
+    index: u32,
+    path: PathNodes,
+}
+
+fn bytes(words: &[u64]) -> Vec<u8> {
+    words.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+#[cfg(not(exit_private))]
+fn keccak(words: &[u64]) -> Hash {
+    let hash = Keccak256Hash.hash_slice(&bytes(words));
+    std::array::from_fn(|i| u64::from_le_bytes(hash[i * 8..i * 8 + 8].try_into().unwrap()))
+}
+#[cfg(not(exit_private))]
+fn tag(label: &[u8; 8]) -> u64 {
+    u64::from_le_bytes(*label)
+}
+
+// Independent public request construction using the library sponge.
+#[cfg(not(exit_private))]
+fn fixture() -> (Request, Opening) {
+    let sample = |i| keccak(&[tag(b"EXIT/KAT"), i]);
+    let key = sample(1);
+    let salt = sample(2);
+    let index: u32 = 5;
+    // First CREATE from Anvil's fixture account. No RPC or deployment from this issuer.
+    let vault = [
+        0x5f, 0xbd, 0xb2, 0x31, 0x56, 0x78, 0xaf, 0xec, 0xb3, 0x67, 0xf0, 0x32, 0xd9, 0x3f, 0x64,
+        0x2f, 0x64, 0x18, 0x0a, 0xa3,
+    ];
+    let scope_bytes = Keccak256Hash.hash_iter(
+        b"EXIT/EVM"
+            .iter()
+            .copied()
+            .chain(31337u64.to_le_bytes())
+            .chain(vault),
+    );
+    let scope: Hash = std::array::from_fn(|i| {
+        u64::from_le_bytes(scope_bytes[8 * i..8 * i + 8].try_into().unwrap())
+    });
+    let asset = [0; 4];
+    let amount = [739, 0];
+    let owner = keccak(&[&[tag(b"EXIT/OWN")][..], &key].concat());
+    let commitment = |amount: [u64; 2], salt: Hash| {
+        keccak(&[&[tag(b"EXIT/CMT")][..], &asset, &amount, &owner, &salt].concat())
+    };
+    let note = commitment(amount, salt);
+    let nf = keccak(
+        &[
+            &[tag(b"EXIT/NUL")][..],
+            &scope,
+            &key,
+            &note,
+            &[index as u64],
+        ]
+        .concat(),
+    );
+    let mut root = note;
+    let mut empty = [0; 4];
+    let path = std::array::from_fn(|level| {
+        let children = match level {
+            0 => [commitment([1, 0], sample(9)), root, empty, empty],
+            1 => {
+                let prior: [Hash; 4] =
+                    std::array::from_fn(|i| commitment([1, 0], sample(5 + i as u64)));
+                [keccak(prior.as_flattened()), root, empty, empty]
+            }
+            _ => [root, empty, empty, empty],
+        };
+        root = keccak(children.as_flattened());
+        empty = keccak([empty; 4].as_flattened());
+        children
+    });
+    let request = [scope.as_slice(), &root, &nf, &asset, &amount, &[17, 18, 19]]
+        .concat()
+        .try_into()
+        .unwrap();
+    (
+        request,
+        Opening {
+            key,
+            salt,
+            index,
+            path,
+        },
+    )
+}
+
+fn constant(x: u64) -> Side {
+    Side {
+        constant: x,
+        terms: vec![],
+    }
+}
+fn at(word: usize) -> Side {
+    Side {
+        constant: 0,
+        terms: vec![Term {
+            word,
+            tag: 0,
+            arg: 0,
+        }],
+    }
+}
+fn xor(mut a: Side, b: Side) -> Side {
+    a.constant ^= b.constant;
+    a.terms.extend(b.terms);
+    a
+}
+fn eval(side: &Side, values: &[u64]) -> u64 {
+    side.terms
+        .iter()
+        .fold(side.constant, |x, t| x ^ t.eval(values))
+}
+
+struct Circuit {
+    values: Vec<u64>,
+    gates: Vec<[Side; 3]>,
+    #[cfg(not(exit_private))]
+    proving: bool,
+    #[cfg(not(exit_private))]
+    cursor: usize,
+}
+
+#[cfg(not(exit_private))]
+impl Circuit {
+    fn input(&mut self, x: u64) -> Side {
+        let i = self.cursor;
+        self.values[i] = x;
+        self.cursor += 1;
+        at(i)
+    }
+    fn equal(&mut self, x: Side, y: Side) {
+        self.gates.push([constant(u64::MAX), x, y]);
+    }
+    fn and(&mut self, x: Side, y: Side) -> Side {
+        let z = self.input(eval(&x, &self.values) & eval(&y, &self.values));
+        self.gates.push([x, y, z.clone()]);
+        z
+    }
+    // One Keccak256 block. The four preimage lengths 40/120/112/128
+    // distinguish the three tagged calls and the untagged internal node.
+    fn hash(&mut self, plan: &Permutation, port: usize, mut input: Vec<Side>) -> [Side; 4] {
+        assert!(input.len() < 17);
+        input.push(constant(1));
+        input.resize(25, constant(0));
+        input[16].constant |= 1 << 63;
+        let mut base = state_base(port, 0);
+        for (lane, x) in input.into_iter().enumerate() {
+            // The path children are the first sixteen input lanes themselves.
+            if port < 16 && lane < 16 {
+                assert_eq!(x.terms[0].word, base + lane);
+                continue;
+            }
+            self.values[base + lane] = eval(&x, &self.values);
+            self.equal(at(base + lane), x);
+        }
+        for (round, rc) in plan.rc.into_iter().enumerate() {
+            let next_base = state_base(port, round + 1);
+            let linear: Vec<_> = (0..KECCAK_LANES)
+                .map(|j| Side {
+                    constant: 0,
+                    terms: p3_native_trace::Plan::b_terms(&plan.rho, base, j).to_vec(),
+                })
+                .collect();
+            for j in 0..KECCAK_LANES {
+                let row = 5 * (j / 5);
+                let a = xor(constant(u64::MAX), linear[row + (j + 1) % 5].clone());
+                let b = linear[row + (j + 2) % 5].clone();
+                let c = xor(linear[j].clone(), constant(if j == 0 { rc } else { 0 }));
+                let next = if self.proving {
+                    (eval(&a, &self.values) & eval(&b, &self.values)) ^ eval(&c, &self.values)
+                } else {
+                    0
+                };
+                let next_word = next_base + j;
+                self.values[next_word] = next;
+                self.gates[base + j] = [a, b, xor(c, at(next_word))];
+            }
+            base = next_base;
+        }
+        std::array::from_fn(|i| at(base + i))
+    }
+    fn build(plan: &Permutation, public: &Request, private: Option<&Opening>) -> Self {
+        // Only values depend on private data. All memory positions, gates
+        // and public coefficients are generated in the same order on replay.
+        let mut cs = Self {
+            values: vec![0; WORDS],
+            gates: vec![std::array::from_fn(|_| constant(0)); ORDINARY],
+            proving: private.is_some(),
+            cursor: KEY_AT,
+        };
+        let key = private.map_or([0; 4], |w| w.key).map(|x| cs.input(x));
+        let salt = private.map_or([0; 4], |w| w.salt).map(|x| cs.input(x));
+        let owner = cs.hash(
+            plan,
+            16,
+            [vec![constant(tag(b"EXIT/OWN"))], key.to_vec()].concat(),
+        );
+        let mut preimage = vec![constant(tag(b"EXIT/CMT"))];
+        preimage.extend(public[12..18].iter().copied().map(constant));
+        preimage.extend(owner);
+        preimage.extend(salt);
+        let note = cs.hash(plan, 17, preimage);
+        let header = cs.gates.split_off(ORDINARY);
+        let mut current = note.clone();
+        let mut index = constant(0);
+        for level in 0..16 {
+            // Level-local temporaries occupy the fourth (unused) port.
+            let scratch = (387 + 4 * level) * STATE_STRIDE;
+            cs.cursor = scratch;
+            let masks: [Side; 2] = std::array::from_fn(|bit| {
+                let i = level * 2 + bit;
+                let digit = private.map_or(0, |w| (w.index >> i) & 1);
+                let addr = cs.cursor;
+                let mask = cs.input(0u64.wrapping_sub(digit as u64));
+                cs.equal(
+                    mask.clone(),
+                    Side {
+                        constant: 0,
+                        terms: vec![Term {
+                            word: addr,
+                            tag: 3,
+                            arg: 63,
+                        }],
+                    },
+                );
+                index = xor(index.clone(), cs.and(mask.clone(), constant(1u64 << i)));
+                mask
+            });
+            let children: [[Side; 4]; 4] = std::array::from_fn(|j| {
+                std::array::from_fn(|k| {
+                    let word = state_base(level, 0) + 4 * j + k;
+                    cs.values[word] = private.map_or(0, |w| w.path[level][j][k]);
+                    at(word)
+                })
+            });
+            for lane in 0..4 {
+                let mut pair = |i: usize| {
+                    let left = children[i][lane].clone();
+                    xor(
+                        left.clone(),
+                        cs.and(masks[0].clone(), xor(left, children[i + 1][lane].clone())),
+                    )
+                };
+                let left = pair(0);
+                let right = pair(2);
+                cs.gates.push([
+                    masks[1].clone(),
+                    xor(left.clone(), right),
+                    xor(left, current[lane].clone()),
+                ]);
+            }
+            current = cs.hash(plan, level, children.into_iter().flatten().collect());
+            assert_eq!(cs.cursor, scratch + 12);
+            assert_eq!(cs.gates.len(), ORDINARY + 32 * level + 25);
+            cs.gates.resize_with(ORDINARY + 32 * (level + 1), || {
+                std::array::from_fn(|_| constant(0))
+            });
+        }
+        cs.gates.extend(header);
+        let mut preimage = vec![constant(tag(b"EXIT/NUL"))];
+        preimage.extend(public[..4].iter().copied().map(constant));
+        preimage.extend(key);
+        preimage.extend(note);
+        preimage.push(index);
+        let nf = cs.hash(plan, 18, preimage);
+        for (x, &word) in current.into_iter().chain(nf).zip(&public[4..12]) {
+            cs.equal(x, constant(word));
+        }
+        assert_eq!(cs.gates.len(), ORDINARY + 512 + 83);
+        cs
+    }
+}
+
+impl Circuit {
+    fn terms(&self, u: &[F], gamma: F, eta: F) -> [wire::Terms; 2] {
+        let gates = wire::affine(u, gamma, |emit| {
+            for (word, gate) in self.gates.iter().enumerate() {
+                for (j, side) in gate.iter().enumerate() {
+                    emit(word, j, side.constant, &side.terms);
+                }
+            }
+        });
+        [gates, wire::mask_terms(u, gamma, eta, MASK_AT)]
+    }
+}
+
+fn pcs<H: CryptographicHasher<u8, [u8; 32]> + Send + Sync>(seed: [u8; 32]) -> Pcs<H> {
+    let (first_folding, first_reduction, folding) = if cfg!(exit_two_trees) {
+        (5, 1, 4)
+    } else {
+        (4, 2, 3)
+    };
+    let params = CommitmentParams {
+        security_bits: 104,
+        query_grinding: 0,
+        log_inv_rate: 8,
+        first_folding,
+        first_reduction,
+        folding,
+        commitment_ood: true,
+    };
+    Pcs::new(21, &params, 1, salted::factory(seed)).unwrap()
+}
+fn claim(point: &[F], value: F) -> WeightedClaim<F> {
+    WeightedClaim {
+        opening: WeightedOpening::at_point(&Point::new(point.to_vec()), 6),
+        value,
+    }
+}
+fn field(raw: &[u8]) -> F {
+    F::new(std::array::from_fn(|i| {
+        K::from_le_bytes(raw[8 * i..8 * i + 8].try_into().unwrap())
+    }))
+}
+fn encode(xs: &[F]) -> Vec<u8> {
+    xs.iter()
+        .flat_map(|x| {
+            x.coefficients()
+                .map(|k| k.to_bits())
+                .into_iter()
+                .flat_map(u64::to_le_bytes)
+        })
+        .collect()
+}
+fn context(public: &Request, plan: &Permutation) -> Vec<u8> {
+    [PROFILE, &bytes(&plan.rc), &plan.rho, &bytes(public)].concat()
+}
+struct Tape {
+    state: [u8; 32],
+    rounds: Vec<u8>,
+}
+impl Tape {
+    fn new(ctx: &[u8], root: &[u8; 32]) -> Self {
+        Self {
+            state: salted::digest::<4>(&[ctx, root].concat()),
+            rounds: Vec::new(),
+        }
+    }
+    fn draw(&mut self, msg: &[F]) -> F {
+        let data = encode(msg);
+        self.state = salted::digest::<5>(&[self.state.as_slice(), &data].concat());
+        self.rounds.extend(data);
+        field(&self.state)
+    }
+    fn replay(&mut self, raw: &mut &[u8], n: usize) -> (Vec<F>, F) {
+        let (first, tail) = raw.split_at(n * 24);
+        *raw = tail;
+        let msg: Vec<_> = first.chunks_exact(24).map(field).collect();
+        let t = self.draw(&msg);
+        (msg, t)
+    }
+}
+fn fold(sum: F, msg: &[F], t: F) -> F {
+    let high = msg[1..].iter().rev().fold(ZERO, |s, &v| s * t + v);
+    let linear = msg[1..].iter().fold(sum, |s, &v| s + v);
+    msg[0] + t * (linear + t * high)
+}
+
+fn prove(
+    plan: &Permutation,
+    public: &Request,
+    opening: &Opening,
+    seed: [u8; 32],
+) -> Result<Vec<u8>, String> {
+    let cs = Circuit::build(plan, public, Some(opening));
+    let mut gates: Vec<_> = cs
+        .gates
+        .iter()
+        .map(|row| std::array::from_fn(|j| eval(&row[j], &cs.values)))
+        .collect();
+    gates.resize(WORDS, [0; 3]);
+    // The local private issuer can reject a mismatched witness before
+    // committing. prove_rows also checks every gate after commitment.
+    #[cfg(exit_private)]
+    if gates.iter().any(|&[a, b, c]| a & b != c) {
+        return Err("inconsistent exit witness".into());
+    }
+    let mut rng = StdRng::from_seed(seed);
+    let mut words = cs.values.clone();
+    // Randomize every unused coordinate, including the explicit masks.
+    let mut used = vec![false; WORDS];
+    for side in cs.gates.iter().flatten() {
+        for term in &side.terms {
+            used[term.word] = true;
+        }
+    }
+    assert!(!used[MASK_AT..MASK_AT + 4 * 65].contains(&true));
+    for (x, live) in words.iter_mut().zip(used) {
+        if !live {
+            *x = rng.random();
+        }
+    }
+    words.resize_with(2 * WORDS, || rng.random());
+    let masks: Vec<_> = (0..5 + 3 * ROUNDS)
+        .map(|i| F::new(std::array::from_fn(|j| K::new(words[MASK_AT + 4 * i + j]))))
+        .collect();
+    for i in 0..WORDS {
+        words[i] ^= words[i + WORDS];
+    }
+    let ctx = context(public, plan);
+    let mut ch = Challenger::from_hasher(ctx.clone(), salted::Tag::<2>);
+    let pcs = pcs(rng.random());
+    let (cap, data) = pcs
+        .commit(words.clone(), &mut ch)
+        .map_err(|e| format!("{e:?}"))?;
+    let root = cap.roots()[0];
+    let mut tape = Tape::new(&ctx, &root);
+    let r: Vec<_> = (0..ROUNDS).map(|_| tape.draw(&[])).collect();
+    let mut u = Vec::new();
+    let abc = p3_native_gate::prove_rows(&gates, &r, &masks, |msg| {
+        let t = tape.draw(msg);
+        u.push(t);
+        t
+    })?;
+    let gamma = tape.draw(&abc);
+    let eta = tape.draw(&[]);
+    let mut point = Vec::new();
+    let y = wire::prove_terms(cs.terms(&u, gamma, eta), &words, |msg| {
+        let t = tape.draw(msg);
+        point.push(t);
+        t
+    })?;
+    point.rotate_left(1);
+    point.reverse();
+    let proof = pcs
+        .open(data, &[claim(&point, y)], &[], &mut ch)
+        .map_err(|e| format!("{e:?}"))?;
+    let tail = postcard::to_allocvec(&proof).unwrap();
+    let mut packet = root.to_vec();
+    packet.extend(tape.rounds);
+    packet.extend(encode(&[y]));
+    packet.extend(tail);
+    Ok(packet)
+}
+
+// Verification takes no secret input or externally supplied challenges.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+struct Verified {
+    opening: salted::Proof,
+    point: Vec<F>,
+    value: F,
+}
+
+fn verify<H: CryptographicHasher<u8, [u8; 32]> + Send + Sync>(
+    plan: &Permutation,
+    public: &Request,
+    packet: &[u8],
+    hash: H,
+) -> Result<Verified, String> {
+    if !(OUTER_BYTES + 1..=200000).contains(&packet.len()) {
+        return Err("bad framing".into());
+    }
+    #[cfg(exit_private)]
+    p3_private_exit::validate(public)?;
+    #[cfg(not(exit_private))]
+    if public[8..12] == [0; 4]
+        || public[16..18] == [0; 2]
+        || public[18..] == [0; 3]
+        || public[20] >> 32 != 0
+    {
+        return Err("bad framing or public fields".into());
+    }
+    let root: [u8; 32] = packet[..32].try_into().unwrap();
+    let ctx = context(public, plan);
+    let mut tape = Tape::new(&ctx, &root);
+    let mut raw = &packet[32..OUTER_BYTES];
+    let r: Vec<_> = (0..ROUNDS).map(|_| tape.draw(&[])).collect();
+    let mut sum = ZERO;
+    let mut eq = ONE;
+    let mut u = Vec::new();
+    for (i, coin) in r.iter().copied().enumerate() {
+        let (msg, t) = tape.replay(&mut raw, if i == 0 { 5 } else { 3 });
+        sum = fold(sum, &msg, t);
+        eq *= ONE + t + coin;
+        u.push(t);
+    }
+    let (abc, gamma) = tape.replay(&mut raw, 3);
+    let eta = tape.draw(&[]);
+    let masked = sum + eq * (abc[0] * abc[1] + abc[2]);
+    let mut base = abc[0] + gamma * (abc[1] + gamma * abc[2]) + eta * masked;
+    let mut scale = ONE;
+    let mut point = Vec::new();
+    for i in 0..=ROUNDS {
+        let (msg, t) = tape.replay(&mut raw, if i == 0 { 1 } else { 2 });
+        base = fold(base, &msg, t);
+        scale *= t;
+        point.push(t);
+    }
+    point.rotate_left(1);
+    let cs = Circuit::build(plan, public, None);
+    let (constant, weight) = wire::terminal(&cs.terms(&u, gamma, eta), &point[..ROUNDS]);
+    let y = field(raw);
+    if base + scale * constant != weight * y {
+        return Err("wire terminal".into());
+    }
+    point.reverse();
+    let (opening, remaining): (salted::Proof, _) =
+        postcard::take_from_bytes(&packet[OUTER_BYTES..]).map_err(|_| "opening codec")?;
+    if !remaining.is_empty() || postcard::to_allocvec(&opening).unwrap() != packet[OUTER_BYTES..] {
+        return Err("opening framing".into());
+    }
+    let cap = keccak64::Commitment::new(vec![root]);
+    let mut ch = Challenger::from_hasher(ctx, hash);
+    let verifier = pcs([0; 32]);
+    verifier.observe(&cap, &mut ch);
+    verifier
+        .verify(&cap, &[claim(&point, y)], &opening, &mut ch)
+        .map_err(|e| format!("opening: {e:?}"))?;
+    Ok(Verified {
+        opening,
+        point,
+        value: y,
+    })
+}
+#[cfg(all(target_arch = "wasm32", not(exit_private)))]
+mod browser {
+    use super::*;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static ENTROPY: RefCell<[u8; 32]> = const { RefCell::new([0; 32]) };
+        static PROOF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+        static CALL: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+        static KEY: RefCell<Hash> = const { RefCell::new([0;4]) };
+        // request || salt || index (u32) || 16 levels of four children
+        static INPUT: RefCell<[u8; 2252]> = const { RefCell::new([0;2252]) };
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn entropy_ptr() -> *mut u8 {
+        ENTROPY.with(|seed| seed.borrow_mut().as_mut_ptr())
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn issue() -> usize {
+        let seed = ENTROPY.with(|cell| cell.take());
+        assert_ne!(seed, [0; 32]);
+        let (request, witness) = fixture();
+        encode_call(request, witness, seed)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn input_ptr() -> *mut u8 {
+        INPUT.with(|input| input.borrow_mut().as_mut_ptr())
+    }
+
+    fn words<const N: usize>(raw: &[u8]) -> [u64; N] {
+        std::array::from_fn(|i| u64::from_le_bytes(raw[8 * i..8 * i + 8].try_into().unwrap()))
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn new_owner() {
+        let secret = ENTROPY.with(|cell| cell.take());
+        assert_ne!(secret, [0; 32]);
+        let key: Hash = words(&secret);
+        let owner = keccak(&[&[tag(b"EXIT/OWN")][..], &key].concat());
+        KEY.with(|cell| cell.replace(key));
+        INPUT.with(|cell| cell.borrow_mut()[..32].copy_from_slice(&bytes(&owner)));
+    }
+
+    // Reconstruct the selected note and derive its nullifier inside Wasm.
+    // The receiver supplies scope, root, asset, payout and destination.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn withdraw() -> usize {
+        let key = KEY.with(|cell| cell.take());
+        let seed = ENTROPY.with(|cell| cell.take());
+        assert_ne!(key, [0; 4]);
+        assert_ne!(seed, [0; 32]);
+        let (request, opening) = INPUT.with(|cell| {
+            let mut input = cell.borrow_mut();
+            let mut public: Request = words(&input[..168]);
+            let salt: Hash = words(&input[168..200]);
+            let index = u32::from_le_bytes(input[200..204].try_into().unwrap());
+            let path = std::array::from_fn(|i| {
+                std::array::from_fn(|j| words(&input[204 + 128 * i + 32 * j..]))
+            });
+            let owner = keccak(&[&[tag(b"EXIT/OWN")][..], &key].concat());
+            let note = keccak(&[&[tag(b"EXIT/CMT")][..], &public[12..18], &owner, &salt].concat());
+            let nf = keccak(
+                &[
+                    &[tag(b"EXIT/NUL")][..],
+                    &public[..4],
+                    &key,
+                    &note,
+                    &[index as u64],
+                ]
+                .concat(),
+            );
+            public[8..12].copy_from_slice(&nf);
+            input[64..96].copy_from_slice(&bytes(&nf));
+            (
+                public,
+                Opening {
+                    key,
+                    salt,
+                    index,
+                    path,
+                },
+            )
+        });
+        encode_call(request, opening, seed)
+    }
+
+    fn encode_call(request: Request, opening: Opening, seed: [u8; 32]) -> usize {
+        let packet = prove(&KECCAK, &request, &opening, seed).unwrap();
+        let recorder = p3_exit_wire::Recorder::default();
+        let verified = verify(&KECCAK, &request, &packet, recorder.clone()).unwrap();
+        let frame = p3_exit_wire::frame(&packet, &verified, recorder).unwrap();
+        CALL.with(|cell| cell.replace([bytes(&request), frame.body].concat()));
+        let len = packet.len();
+        PROOF.with(|proof| proof.replace(packet));
+        len
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn call_ptr() -> *const u8 {
+        CALL.with(|data| data.borrow().as_ptr())
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn call_size() -> usize {
+        CALL.with(|data| data.borrow().len())
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn proof_ptr() -> *const u8 {
+        PROOF.with(|proof| proof.borrow().as_ptr())
+    }
+}
+
+#[cfg(all(exit_private, not(workshop_p3)))]
+fn main() -> Result<(), String> {
+    p3_private_exit::run()
+}
+
+#[cfg(all(not(target_arch = "wasm32"), not(exit_private)))]
+fn main() {
+    let args: Vec<_> = std::env::args().collect();
+    let dir = Path::new(&args[2]);
+    let plan = KECCAK;
+    match args[1].as_str() {
+        "plan" => p3_exit_wire::plan(dir, &plan).unwrap(),
+        "issue" => {
+            let (request, witness) = fixture();
+            let cs = Circuit::build(&plan, &request, Some(&witness));
+            let mut wrong = Opening {
+                path: witness.path,
+                index: witness.index,
+                key: witness.key,
+                salt: witness.salt,
+            };
+            wrong.index ^= 1;
+            assert!(prove(&plan, &request, &wrong, [12; 32]).is_err());
+            wrong.index = witness.index;
+            wrong.key[0] ^= 1;
+            assert!(prove(&plan, &request, &wrong, [13; 32]).is_err());
+            wrong.key = witness.key;
+            wrong.path[7][0][2] ^= 1;
+            assert!(prove(&plan, &request, &wrong, [14; 32]).is_err());
+            println!("wrong position, key and path refused");
+            let start = Instant::now();
+            let proof = prove(&plan, &request, &witness, [23; 32]).unwrap();
+            println!(
+                "{} logical words, {} gate words, {} proof bytes, prove {:?}",
+                cs.values.len(),
+                cs.gates.len(),
+                proof.len(),
+                start.elapsed()
+            );
+            fs::write(dir.join("proof"), proof).unwrap();
+            fs::write(dir.join("request"), bytes(&request)).unwrap();
+        }
+        "verify" => {
+            let request = fs::read(dir.join("request")).unwrap();
+            assert_eq!(request.len(), 168);
+            let request: Request = std::array::from_fn(|i| {
+                u64::from_le_bytes(request[i * 8..i * 8 + 8].try_into().unwrap())
+            });
+            let proof = fs::read(dir.join("proof")).unwrap();
+            let start = Instant::now();
+            let recorder = p3_exit_wire::Recorder::default();
+            let verified = verify(&plan, &request, &proof, recorder.clone()).unwrap();
+            println!("cold verification {:?}", start.elapsed());
+            if cfg!(exit_two_trees) {
+                use p3_whir::QueryOpenings;
+                let whir = &verified.opening.opening;
+                let [round] = whir.rounds.as_slice() else {
+                    panic!("expected two trees")
+                };
+                let QueryOpenings::Base(base) = &round.openings else {
+                    panic!("base")
+                };
+                let QueryOpenings::Extension(ext) = &whir.final_openings else {
+                    panic!("extension")
+                };
+                println!(
+                    "two trees: {} base queries, {} extension queries, {} base symbols, {} extension symbols, {} terminal coefficients",
+                    base.rows.len(),
+                    ext.rows.len(),
+                    base.rows.iter().map(Vec::len).sum::<usize>(),
+                    ext.rows.iter().map(Vec::len).sum::<usize>(),
+                    whir.final_poly.as_ref().unwrap().as_slice().len()
+                );
+            }
+            p3_exit_wire::export(dir, &proof, &verified, recorder).unwrap();
+            for i in 0..request.len() {
+                let mut changed = request;
+                changed[i] ^= 1;
+                assert!(verify(&plan, &changed, &proof, salted::Tag::<2>).is_err());
+            }
+            for i in [
+                0,
+                32,
+                32 + 62 * 24,
+                32 + 65 * 24,
+                32 + 106 * 24,
+                proof.len() - 1,
+            ] {
+                let mut changed = proof.clone();
+                changed[i] ^= 1;
+                assert!(verify(&plan, &request, &changed, salted::Tag::<2>).is_err());
+            }
+            let mut longer = proof.clone();
+            longer.push(0);
+            assert!(verify(&plan, &request, &longer, salted::Tag::<2>).is_err());
+            assert!(verify(&plan, &request, &proof[..proof.len() - 1], salted::Tag::<2>).is_err());
+            println!("21 public-word changes, 6 proof changes and 2 length controls refused");
+        }
+        _ => panic!("expected plan, issue or verify"),
+    }
+}
+
+#[cfg(workshop_p3)]
+pub(crate) fn issue_exit(
+    statement: &[u8; 352],
+    opening: &Opening,
+    entropy: [u8; 32],
+) -> Result<Vec<u8>, String> {
+    let public = request_words(statement);
+    p3_private_exit::validate(&public)?;
+    prove(&KECCAK, &public, opening, entropy)
+}
+
+#[cfg(workshop_p3)]
+fn request_words(s: &[u8; 352]) -> Request {
+    std::array::from_fn(|i| u64::from_le_bytes(s[8 * i..8 * i + 8].try_into().unwrap()))
+}
+
+#[cfg(workshop_p3)]
+pub(crate) fn check_exit(statement: &[u8; 352], packet: &[u8]) -> Result<(), String> {
+    verify(&KECCAK, &request_words(statement), packet, salted::Tag::<2>).map(|_| ())
+}
+
+#[cfg(workshop_p3)]
+pub fn run_exit_tool() -> Result<(), String> {
+    p3_private_exit::run()
+}
+
+#[cfg(all(test, workshop_p3))]
+pub(crate) fn opening_bits() -> f64 {
+    pcs::<salted::Tag<2>>([0; 32])
+        .pcs()
+        .readings_security(1, false)
+        .unwrap()
+        .error()
+        .bits()
+}
+
+#[cfg(workshop_p3)]
+pub(crate) fn evm_body(statement: &[u8; 352], packet: &[u8]) -> Result<Vec<u8>, String> {
+    let recorder = p3_exit_wire::Recorder::default();
+    let checked = verify(&KECCAK, &request_words(statement), packet, recorder.clone())?;
+    Ok(p3_exit_wire::frame(packet, &checked, recorder)?.body)
+}
