@@ -292,9 +292,10 @@ Who discharges each hypothesis:
 * `hm`: `Dsig.Crypto.OpeningShipped.gf64_shipped_maskedKer`, for the code's opened fibers on the
   shipped `GF(2^64)` coset and the step-`f0` domain `Subspaces::on_coset` reaches. H1 there is
   proved (`CosetPads.code_step_pads_reach`), and so are the factor theorem and the stage's form
-  behind H2 (`OpeningShipped.stage_rowsReach`). What it takes is the two ranks the prover checks
-  before it returns an opening: the pencil's reach at the least bound (`UniformPlan::family`) and
-  the `ker W` form of H3 (`UniformPlan::general_position`). A failed check redraws the uniform
+  behind H2 (`OpeningShipped.stage_rowsReach`). What it takes is the two checks the prover makes
+  before it returns an opening: the pivot count of `FlatMatrix::eliminate` on the uniform rows'
+  pencil (`UniformPlan::family`), from which `RowRank.reaches_of_rank` proves the pencil's reach,
+  and the `ker W` form of H3 (`UniformPlan::general_position`). A failed check redraws the uniform
   words (`ZkSlabError::GeneralPosition`); the checks read public values and coins only.
 * `wv`, `hbank`: each bank query's value is the verifier's, computed from the run's padded
   messages and public values (`SparseQuery::value`), and the honest bank satisfies every query,
@@ -430,7 +431,16 @@ With the four salt words of the circuit, `N = 2^256`.
 What the holder's program is given besides `c`: the rest of the sealed receipt, which
 `sealed_view_hiding` simulates from the statement (now `c` and the published words) and uniform
 randomness under a bijection of the prover's randomness. So `R` below is any function of `c`, the
-published words, that randomness and oracle answers. -/
+published words, that randomness and oracle answers.
+
+What `x` is. Besides the state words and the digest, a receipt over an anchor names the anchor
+graph's states (`Accepted.outputs` in `dsig-sheetpan/src/transition/prefix/cycle.rs`, the last its
+tip, the state the cycle started from). They are history as much as the state words are: the
+start of it. A sealed statement that published them would separate two histories from different
+tips with no evaluation of `H` at all, so the commitment covers them: `x` is `Committed` (outputs,
+state, digest), the Seal key publishes none of the three, and `committed_hides` is
+`salted_commit_hides` at that `x`. What stays published is the count, the keys' identities, the
+carry and the latest step's public words, which the application publishes by design. -/
 
 section Commit
 
@@ -591,6 +601,24 @@ theorem salted_commit_hides_avg {X O : Type} [DecidableEq X] {N n : Nat} (x₀ x
     (qsum_le_mul (fun i => salted_commit_hides x₀ x₁ q (R (coin i).2) (coin i).1 (coin i).2
       (hR _ _)))
 
+/-- What a sealed receipt's commitment covers: the anchor graph's states, the state words and the
+digest (`Accepted.outputs`, `Accepted.state`, `Accepted.digest`). -/
+structure Committed (St Wd D : Type) where
+  outputs : List St
+  state : List Wd
+  digest : D
+  deriving DecidableEq
+
+/-- **The commitment hides the anchor's states with the rest of the history.** Two histories that
+differ anywhere in their anchor states, state words or digest are decided differently by a holder
+asking at most `q` points for at most `2 q` of the `N` salts, at every oracle and commitment. -/
+theorem committed_hides {St Wd D O : Type} [DecidableEq St] [DecidableEq Wd] [DecidableEq D] {N : Nat}
+    (x₀ x₁ : Committed St Wd D) (q : Nat) (R : Recv (Committed St Wd D × Fin N) O)
+    (H : Committed St Wd D × Fin N → O) (r : O) (hR : (R.asked H).length ≤ q) :
+    natAbsDiff (qsum N fun s => if R.run (update H (x₀, s) r) then 1 else 0)
+      (qsum N fun s => if R.run (update H (x₁, s) r) then 1 else 0) ≤ 2 * q :=
+  salted_commit_hides x₀ x₁ q R H r hR
+
 /-- Without a salt (`N = 1`) one evaluation tells two states apart: the program asks for the
 commitment of `true` and compares. -/
 example :
@@ -603,6 +631,6 @@ example :
 end Commit
 
 #assert_std_axioms Recv.run_congr reprogram_reprogram reprogram_at count_asked_le
-  salted_commit_one salted_commit_hides salted_commit_hides_avg
+  salted_commit_one salted_commit_hides salted_commit_hides_avg committed_hides
 
 end PanZk.Zkvm.CycleSeal
