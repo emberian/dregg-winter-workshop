@@ -252,6 +252,145 @@ theorem keccakRoundConstants_eq : keccakRoundConstants = ([
 
 theorem keccakRoundConstants_length : keccakRoundConstants.length = 24 := by rfl
 
+/-! ### `Keccak-f[1600]` over natural-number lanes
+
+The same permutation with each lane a natural number below `2^64`. The kernel evaluates
+`Nat` operations on literals with GMP, so `keccakF1600N` reduces about three times faster than
+`keccakF1600`; `keccakF1600_toN` proves they agree on every state. -/
+
+/-- A Keccak state with natural-number lanes. -/
+structure KStateN where
+  a0 : Nat
+  a1 : Nat
+  a2 : Nat
+  a3 : Nat
+  a4 : Nat
+  a5 : Nat
+  a6 : Nat
+  a7 : Nat
+  a8 : Nat
+  a9 : Nat
+  a10 : Nat
+  a11 : Nat
+  a12 : Nat
+  a13 : Nat
+  a14 : Nat
+  a15 : Nat
+  a16 : Nat
+  a17 : Nat
+  a18 : Nat
+  a19 : Nat
+  a20 : Nat
+  a21 : Nat
+  a22 : Nat
+  a23 : Nat
+  a24 : Nat
+
+/-- The lanes of a state as natural numbers. -/
+@[expose] def KState.toN (s : KState) : KStateN :=
+  ⟨s.a0.toNat, s.a1.toNat, s.a2.toNat, s.a3.toNat, s.a4.toNat, s.a5.toNat, s.a6.toNat,
+   s.a7.toNat, s.a8.toNat, s.a9.toNat, s.a10.toNat, s.a11.toNat, s.a12.toNat, s.a13.toNat,
+   s.a14.toNat, s.a15.toNat, s.a16.toNat, s.a17.toNat, s.a18.toNat, s.a19.toNat, s.a20.toNat,
+   s.a21.toNat, s.a22.toNat, s.a23.toNat, s.a24.toNat⟩
+
+/-- Rotation of a 64-bit lane left by `k` places (`0 < k < 64`). -/
+@[expose] def rotN (x k : Nat) : Nat := x <<< k % 2 ^ 64 ||| x >>> (64 - k)
+
+/-- `a ⊕ (¬b ∧ c)` on 64-bit lanes, written `a ⊕ (c ⊕ (b ∧ c))`. -/
+@[expose] def chiN (a b c : Nat) : Nat := a ^^^ (c ^^^ (b &&& c))
+
+/-- The lanes of a natural-number state as `UInt64`s. -/
+@[expose] def KStateN.toK (s : KStateN) : KState :=
+  ⟨UInt64.ofNat s.a0, UInt64.ofNat s.a1, UInt64.ofNat s.a2, UInt64.ofNat s.a3, UInt64.ofNat s.a4,
+   UInt64.ofNat s.a5, UInt64.ofNat s.a6, UInt64.ofNat s.a7, UInt64.ofNat s.a8, UInt64.ofNat s.a9,
+   UInt64.ofNat s.a10, UInt64.ofNat s.a11, UInt64.ofNat s.a12, UInt64.ofNat s.a13,
+   UInt64.ofNat s.a14, UInt64.ofNat s.a15, UInt64.ofNat s.a16, UInt64.ofNat s.a17,
+   UInt64.ofNat s.a18, UInt64.ofNat s.a19, UInt64.ofNat s.a20, UInt64.ofNat s.a21,
+   UInt64.ofNat s.a22, UInt64.ofNat s.a23, UInt64.ofNat s.a24⟩
+
+theorem KState.toK_toN (s : KState) : s.toN.toK = s := by
+  simp only [KState.toN, KStateN.toK, UInt64.ofNat_toNat]
+
+@[expose] def thetaN (s : KStateN) : KStateN :=
+  let c0 := s.a0 ^^^ s.a5 ^^^ s.a10 ^^^ s.a15 ^^^ s.a20
+  let c1 := s.a1 ^^^ s.a6 ^^^ s.a11 ^^^ s.a16 ^^^ s.a21
+  let c2 := s.a2 ^^^ s.a7 ^^^ s.a12 ^^^ s.a17 ^^^ s.a22
+  let c3 := s.a3 ^^^ s.a8 ^^^ s.a13 ^^^ s.a18 ^^^ s.a23
+  let c4 := s.a4 ^^^ s.a9 ^^^ s.a14 ^^^ s.a19 ^^^ s.a24
+  let d0 := c4 ^^^ rotN c1 1
+  let d1 := c0 ^^^ rotN c2 1
+  let d2 := c1 ^^^ rotN c3 1
+  let d3 := c2 ^^^ rotN c4 1
+  let d4 := c3 ^^^ rotN c0 1
+  ⟨s.a0 ^^^ d0, s.a1 ^^^ d1, s.a2 ^^^ d2, s.a3 ^^^ d3, s.a4 ^^^ d4,
+   s.a5 ^^^ d0, s.a6 ^^^ d1, s.a7 ^^^ d2, s.a8 ^^^ d3, s.a9 ^^^ d4,
+   s.a10 ^^^ d0, s.a11 ^^^ d1, s.a12 ^^^ d2, s.a13 ^^^ d3, s.a14 ^^^ d4,
+   s.a15 ^^^ d0, s.a16 ^^^ d1, s.a17 ^^^ d2, s.a18 ^^^ d3, s.a19 ^^^ d4,
+   s.a20 ^^^ d0, s.a21 ^^^ d1, s.a22 ^^^ d2, s.a23 ^^^ d3, s.a24 ^^^ d4⟩
+
+@[expose] def rhoPiN (s : KStateN) : KStateN :=
+  ⟨s.a0, rotN s.a6 44, rotN s.a12 43, rotN s.a18 21, rotN s.a24 14,
+   rotN s.a3 28, rotN s.a9 20, rotN s.a10 3, rotN s.a16 45, rotN s.a22 61,
+   rotN s.a1 1, rotN s.a7 6, rotN s.a13 25, rotN s.a19 8, rotN s.a20 18,
+   rotN s.a4 27, rotN s.a5 36, rotN s.a11 10, rotN s.a17 15, rotN s.a23 56,
+   rotN s.a2 62, rotN s.a8 55, rotN s.a14 39, rotN s.a15 41, rotN s.a21 2⟩
+
+@[expose] def chiSN (s : KStateN) : KStateN :=
+  ⟨chiN s.a0 s.a1 s.a2, chiN s.a1 s.a2 s.a3, chiN s.a2 s.a3 s.a4, chiN s.a3 s.a4 s.a0,
+   chiN s.a4 s.a0 s.a1,
+   chiN s.a5 s.a6 s.a7, chiN s.a6 s.a7 s.a8, chiN s.a7 s.a8 s.a9, chiN s.a8 s.a9 s.a5,
+   chiN s.a9 s.a5 s.a6,
+   chiN s.a10 s.a11 s.a12, chiN s.a11 s.a12 s.a13, chiN s.a12 s.a13 s.a14,
+   chiN s.a13 s.a14 s.a10, chiN s.a14 s.a10 s.a11,
+   chiN s.a15 s.a16 s.a17, chiN s.a16 s.a17 s.a18, chiN s.a17 s.a18 s.a19,
+   chiN s.a18 s.a19 s.a15, chiN s.a19 s.a15 s.a16,
+   chiN s.a20 s.a21 s.a22, chiN s.a21 s.a22 s.a23, chiN s.a22 s.a23 s.a24,
+   chiN s.a23 s.a24 s.a20, chiN s.a24 s.a20 s.a21⟩
+
+@[expose] def roundN (s : KStateN) (rc : Nat) : KStateN :=
+  let m := chiSN (rhoPiN (thetaN s))
+  { m with a0 := m.a0 ^^^ rc }
+
+/-- `keccakF1600` over natural-number lanes. -/
+@[expose] def keccakF1600N (s : KStateN) : KStateN :=
+  (keccakRoundConstants.map UInt64.toNat).foldl roundN s
+
+private theorem rotlK_toNat (x k j : UInt64) (hk : k.toNat < 64) (hj : j.toNat = 64 - k.toNat)
+    (hk0 : 0 < k.toNat) : (rotlK x k j).toNat = rotN x.toNat k.toNat := by
+  rw [rotlK, UInt64.toNat_or, UInt64.toNat_shiftLeft, UInt64.toNat_shiftRight, hj,
+    Nat.mod_eq_of_lt hk, Nat.mod_eq_of_lt (by omega : 64 - k.toNat < 64)]
+  rfl
+
+private theorem not_and_eq_xor (b c : UInt64) : (~~~b) &&& c = c ^^^ (b &&& c) := by
+  apply UInt64.eq_of_toBitVec_eq
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp only [UInt64.toBitVec_xor, UInt64.toBitVec_and, UInt64.toBitVec_not, BitVec.getLsbD_xor,
+    BitVec.getLsbD_and, Constructive.getLsbD_not, hi, decide_true, Bool.true_and]
+  cases b.toBitVec.getLsbD i <;> cases c.toBitVec.getLsbD i <;> rfl
+
+private theorem roundS_toN (s : KState) (rc : UInt64) :
+    (roundS s rc).toN = roundN s.toN rc.toNat := by
+  simp (disch := decide) only [roundS, chiS, rhoPiS, thetaS, KState.toN, roundN, chiSN, rhoPiN,
+    thetaN, chiN, not_and_eq_xor, UInt64.toNat_xor, UInt64.toNat_and, rotlK_toNat,
+    UInt64.reduceToNat]
+
+private theorem foldl_roundS_toN :
+    ∀ (l : List UInt64) (s : KState),
+      (l.foldl roundS s).toN = (l.map UInt64.toNat).foldl roundN s.toN
+  | [], _ => rfl
+  | rc :: l, s => by
+    simp only [List.foldl_cons, List.map_cons]
+    rw [foldl_roundS_toN l (roundS s rc), roundS_toN]
+
+/-- `keccakF1600N` computes `keccakF1600` lane by lane. -/
+theorem keccakF1600_toN (s : KState) : (keccakF1600 s).toN = keccakF1600N s.toN :=
+  foldl_roundS_toN keccakRoundConstants s
+
+/-- `keccakF1600` read back from its natural-number evaluation. -/
+theorem keccakF1600_eq_N (s : KState) : keccakF1600 s = (keccakF1600N s.toN).toK := by
+  rw [← keccakF1600_toN, KState.toK_toN]
+
 /-! ## 5. 1088-Bit Rate Sponge, Multi-Block `shake256Xof` & `cshake256Bytes` -/
 
 def shake256RateBytes : Nat := 136
