@@ -437,9 +437,10 @@ def rootCore {block : BlockContext} {tx : Jaune.Transaction} (snd t : Address)
         run_finished_top hsg hadm hto htop htf hrun (by rw [hrf]; exact Int.natCast_nonneg rf)
       refine ⟨r, out', hrun', run_outW hsg hrun' hG ?_ (by rw [hrc]; exact hL) hdep, ?_⟩
       · rw [hblk]
-        simp only [RootEnd.used, hrules, hgl, hrf, Int.toNat_natCast]
+        simp only [RootEnd.used, hrules, hgl, hrf, Int.toNat_natCast, Nat.zero_add]
       · simp only [RootEnd.keep, ite_true, RootEnd.left, RootEnd.used, hrules] at hvSf hvCf hfin hSf hCf
         rw [← hve] at hvSf hvCf hfin
+        simp only [hgl, hrf, Int.toNat_natCast, Nat.zero_add] at hst hsw
         rw [hst, hsd, settleSelfDestructs_nil, hfin]
         simp only [hgl, hrf, Int.toNat_natCast, hap] at hvCf hSf hCf ⊢
         rw [view_sweep hc _ _ _ (sweepOk_settle hc hsw hvSf hvCf hSf hCf), view_settle hc hvSf hvCf hSf hCf]
@@ -458,6 +459,7 @@ def rootCore {block : BlockContext} {tx : Jaune.Transaction} (snd t : Address)
     | halted =>
       obtain ⟨reason, e, hrun⟩ := hho
       obtain ⟨r, out', hrun', _, hst, hrc, _, hblk, _⟩ := run_halted_top hsg hadm hto htop htf hrun
+      simp only [settle_gas_halted hsg (admitted_facts hsg hadm).2.2.2.2.2.2] at hst hrc hblk
       refine ⟨r, out', hrun', run_outW hsg hrun' hG (by rw [hblk]; rfl) (by rw [hrc]; rfl) hdep, ?_⟩
       · simp only [RootEnd.keep, Bool.false_eq_true, ite_false, RootEnd.left, RootEnd.used]
           at hvSf hvCf hfin hSf hCf

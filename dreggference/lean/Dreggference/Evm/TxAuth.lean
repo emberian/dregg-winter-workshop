@@ -155,7 +155,8 @@ def atop (t : Address) (ws : List Address) : Option Address → Frame
 end
 
 theorem atop_facts (block : BlockContext) (st : State) (a : Transaction.Admitted) (tx : Jaune.Transaction)
-    (t : Address) (ws : List Address) (dl : Option Address) : TopFacts block st a tx t (atop block st a tx t ws dl) := by
+    (t : Address) (ws : List Address) (dl : Option Address) :
+    TopFacts block st a tx t (atop block st a tx t ws dl) (charged block st a tx) := by
   cases dl with
   | none => exact ⟨rfl, rfl, rfl, by show (authWarm ws _).world.state = _; rw [authWarm_world]; rfl⟩
   | some d => exact ⟨rfl, rfl, rfl, by show (authWarm ws (checkpoint block st a tx t)).world.state = _; rw [authWarm_world]; rfl⟩
