@@ -285,10 +285,11 @@ fn failed_close_spends_one_ticket_and_retry_needs_exact_new_authority() {
     let Progress::Pending(first) = job.close(&mut rpc, &payer, &path).unwrap() else {
         panic!("expected close packet");
     };
-    assert!(matches!(
-        job.close(&mut rpc, &payer, &path),
-        Err(ChainError::TransactionFailed { .. })
-    ));
+    let retried = job.close(&mut rpc, &payer, &path);
+    assert!(
+        matches!(retried, Err(ChainError::TransactionFailed { .. })),
+        "{retried:?}"
+    );
     server.join().unwrap();
     let book = SponsorBook::read(&path).unwrap();
     assert_eq!(
