@@ -140,17 +140,29 @@ fn pack_gf64_words(xs: &[GF2_64]) -> Vec<u64> {
 /// Pack `Subspaces` bases and coset offsets for `0..steps` into stride-32 `u64` entries:
 /// `out[s * 32 + 0] = offsets[s]`, `out[s * 32 + 1 + i] = twiddle_basis[s][i]`.
 pub(crate) fn pack_subspaces(subs: &Subspaces, steps: usize) -> Vec<u64> {
+    pack_subspaces_from(subs, 0, steps)
+}
+
+/// [`pack_subspaces`] of the steps `first .. first + steps`, step `first` at index 0: the
+/// twiddles of a transform on the step-`first` domain.
+pub(crate) fn pack_subspaces_from(subs: &Subspaces, first: usize, steps: usize) -> Vec<u64> {
     let mut out = vec![0u64; steps.max(1) * 32];
     for s in 0..steps {
         let base = s * 32;
-        out[base] = subs.twiddle(s, 0).0;
-        let basis = subs.step_basis(s);
+        out[base] = subs.twiddle(first + s, 0).0;
+        let basis = subs.step_basis(first + s);
         assert!(basis.len() <= 31, "Subspaces dimension exceeds 31-bit GPU index range");
         for (i, &b) in basis.iter().enumerate() {
             out[base + 1 + i] = b.0;
         }
     }
     out
+}
+
+/// Where a stage's folded polynomial (its low novel-basis coefficients) lives.
+enum StagePoly<'a> {
+    Device(&'a Buffer),
+    Host(&'a [BinExt]),
 }
 
 /// Pack the 51.2 KiB (`80 x 16 x 10` `u32`) 4-bit nibble lookup table for `phi_alpha(x)`.
@@ -873,8 +885,28 @@ pub struct BinPcsGpuStats {
     pub gf64_rank_gpu_kernel_ms: f64,
 }
 
-/// VRAM-resident prover state for monolithic `BinPcs` / `UniformPlan`: holds `coeffs`, `code0`,
-/// `tree0`, and subspace twiddles in device-local VRAM with zero host codeword copies.
+/// `DSIG_PCS_TRACE=1` prints each phase of a GPU opening to stderr: its wall milliseconds and
+/// the GPU kernel milliseconds its jobs recorded (the timestamps of [`Device::last_kernel_ms`]).
+struct GpuOpenTrace(Option<(std::time::Instant, f64)>);
+
+impl GpuOpenTrace {
+    fn start(stats: &Cell<BinPcsGpuStats>) -> Self {
+        let on = std::env::var_os("DSIG_PCS_TRACE").is_some_and(|v| v != "0");
+        Self(on.then(|| (std::time::Instant::now(), stats.get().gpu_kernel_ms)))
+    }
+
+    fn lap(&mut self, stats: &Cell<BinPcsGpuStats>, what: core::fmt::Arguments<'_>) {
+        if let Some((t, kern)) = &mut self.0 {
+            let now = stats.get().gpu_kernel_ms;
+            eprintln!("[gpu-pcs] {:>9.3} ms  (kernels {:>8.3} ms)  {what}", t.elapsed().as_secs_f64() * 1e3, now - *kern);
+            *t = std::time::Instant::now();
+            *kern = now;
+        }
+    }
+}
+
+/// VRAM-resident prover state for monolithic `BinPcs` / `UniformPlan`: holds `coeffs`, `code0` and
+/// `tree0` in device-local VRAM with zero host codeword copies.
 pub struct GpuBinProverState {
     dev: Rc<Device>,
     stats: Rc<Cell<BinPcsGpuStats>>,
@@ -883,7 +915,6 @@ pub struct GpuBinProverState {
     coeffs_buf: Buffer,
     code0_buf: Buffer,
     tree0: GpuBinMerkleTree,
-    tw_buf: Buffer,
 }
 
 impl GpuBinProverState {
@@ -1091,71 +1122,94 @@ impl GpuBinProverState {
         Ok((w_buf, msg, last_coeff))
     }
 
-    /// Fold one stage's VRAM codeword into the next stage's VRAM codeword and build its 48-byte
-    /// addressed `GpuBinMerkleTree` in ONE submission, downloading ONLY the upper cap (`<= 96 KiB`).
+    /// The code of the stage that starts at fold step `step` and its 48-byte addressed
+    /// `GpuBinMerkleTree` in one submission, downloading only the upper cap (`<= 96 KiB`).
+    ///
+    /// The `k` affine folds of the previous stage's code are the code of the polynomial those
+    /// folds left (BaseFold: a fold of `Enc(p)` is `Enc` of the folded `p`), so the code is not
+    /// folded: the folded polynomial, its `2^m` low novel-basis coefficients and the high one at
+    /// index `2^m` (`m = word_vars - step`), is encoded on the step-`step` domain of `2^(m + R)`
+    /// points, as [`dsig_binfield::pcs::final_codeword`] encodes the final polynomial: one additive
+    /// transform per `GF(2^64)` limb on `2^(m + 1)` coefficients, then the limbs interleaved.
     #[allow(clippy::too_many_arguments)]
-    fn gpu_fold_stage_and_commit_tree(
+    fn gpu_encode_stage_and_commit_tree(
         &self,
-        src_code: &Buffer,
-        is_ext_src: bool,
-        n_in: usize,
-        first_step: usize,
-        stage_coins: &[(BinExt, BinExt)],
+        params: &BinPcsParams,
+        subs: &Subspaces,
+        p: StagePoly<'_>,
+        high: BinExt,
+        step: usize,
         tree_id: u64,
         next_fold: usize,
     ) -> Result<(Buffer, GpuBinMerkleTree), Error> {
-        let k = stage_coins.len();
-        let n_out = n_in >> k;
+        let m = params.word_vars - step;
+        let vars = m + 1;
+        let d = m + params.log_inv_rate;
+        let n_low = 1usize << m;
+        let n_coeffs = 1usize << vars;
+        let n_code = 1usize << d;
         let next_width = 1usize << next_fold;
-        let leaves = n_out / next_width;
-        let dst_bytes = (n_out * BIN_EXT_BYTES) as u64;
-        let dst_code = self.dev.buffer(dst_bytes)?;
-        let node_bytes = (2 * leaves * BIN_DIGEST_STRIDE_BYTES) as u64;
-        let nodes = self.dev.buffer(node_bytes)?;
-        let coins = pack_fold_coins(stage_coins);
-        let coins_buf = self.dev.buffer((coins.len() * 4) as u64)?;
+        let leaves = n_code / next_width;
+        let tw = pack_subspaces_from(subs, step, vars);
+        let tw_buf = self.dev.buffer((tw.len() * 8) as u64)?;
+        let limbs_in = self.dev.buffer((5 * n_coeffs * 8) as u64)?;
+        let limbs_a = self.dev.buffer((5 * n_code * 8) as u64)?;
+        let limbs_b = if fft_needs_pingpong(vars, d) { Some(self.dev.buffer((5 * n_code * 8) as u64)?) } else { None };
+        let code = self.dev.buffer((n_code * BIN_EXT_BYTES) as u64)?;
+        let nodes = self.dev.buffer((2 * leaves * BIN_DIGEST_STRIDE_BYTES) as u64)?;
         let cap_count = (2 * leaves).min(CAP_NODES);
         let cap_bytes = (cap_count * BIN_DIGEST_STRIDE_BYTES) as u64;
-        let fibers_per_wg = 128usize >> (k - 1);
-        let fold_groups = groups_capped(&self.dev, n_out.div_ceil(fibers_per_wg))?;
+        let dummy = self.dev.buffer(16)?;
 
-        let mut steps = vec![
-            Step::Upload(&coins_buf, u32s_as_bytes(&coins)),
-            Step::Zero(&nodes, BIN_DIGEST_STRIDE_BYTES as u64),
-            Step::TimerStart,
-            Step::Dispatch8(
-                Kernel::BinPcsCodeFold,
-                vec![src_code, &dst_code, &self.tw_buf, &coins_buf],
-                [
-                    if is_ext_src { 1u32 } else { 0u32 },
-                    to_u32(n_out, "n_out")?,
-                    to_u32(first_step, "first_step")?,
-                    k as u32,
-                    0,
-                    0,
-                    0,
-                    0,
-                ],
-                fold_groups,
-            ),
-        ];
-        append_bin_merkle_dispatches(
-            &self.dev,
-            &mut steps,
-            &dst_code,
-            &nodes,
-            leaves,
-            next_width * 5,
-            tree_id,
-            0,
-        )?;
+        let high_bytes = pack_exts_u32(&[high]);
+        let mut steps = vec![Step::Upload(&tw_buf, words_as_bytes(&tw)), Step::Zero(&nodes, BIN_DIGEST_STRIDE_BYTES as u64)];
+        // The coefficients as one BinExt table of `2^(m + 1)` entries (low part, high, zeros), then
+        // one `GF(2^64)` row per limb.
+        let padded;
+        let host_rows;
+        match p {
+            StagePoly::Device(buf) => {
+                padded = self.dev.buffer((n_coeffs * BIN_EXT_BYTES) as u64)?;
+                steps.push(Step::Zero(&padded, (n_coeffs * BIN_EXT_BYTES) as u64));
+                steps.push(Step::Copy(buf, 0, &padded, 0, (n_low * BIN_EXT_BYTES) as u64));
+                steps.push(Step::UploadAt(&padded, (n_low * BIN_EXT_BYTES) as u64, u32s_as_bytes(&high_bytes)));
+                steps.push(Step::TimerStart);
+                steps.push(Step::Dispatch8(
+                    Kernel::BinPcsMobius,
+                    vec![&padded, &dummy, &limbs_in],
+                    [MODE_DEINTERLEAVE_EXT, to_u32(n_coeffs, "n_coeffs")?, 0, 0, 0, 0, 0, 0],
+                    groups_capped(&self.dev, n_coeffs.div_ceil(256))?,
+                ));
+            }
+            StagePoly::Host(low) => {
+                assert_eq!(low.len(), n_low, "the stage's low coefficients");
+                let mut rows = vec![0u64; 5 * n_coeffs];
+                for (i, x) in low.iter().chain(core::iter::once(&high)).enumerate() {
+                    for (l, limb) in x.0.iter().enumerate() {
+                        rows[l * n_coeffs + i] = limb.0;
+                    }
+                }
+                host_rows = rows;
+                steps.push(Step::Upload(&limbs_in, words_as_bytes(&host_rows)));
+                steps.push(Step::TimerStart);
+            }
+        }
+        let in_b = append_lch_fft_dispatches(&self.dev, &mut steps, &limbs_in, &limbs_a, limbs_b.as_ref(), &tw_buf, 5, vars, d)?;
+        let limbs_out = if in_b { limbs_b.as_ref().expect("ping-pong buffer") } else { &limbs_a };
+        steps.push(Step::Dispatch8(
+            Kernel::BinPcsMobius,
+            vec![limbs_out, &dummy, &code],
+            [MODE_INTERLEAVE_EXT, to_u32(n_code, "n_code")?, 0, 0, 0, 0, 0, 0],
+            groups_capped(&self.dev, n_code.div_ceil(256))?,
+        ));
+        append_bin_merkle_dispatches(&self.dev, &mut steps, &code, &nodes, leaves, next_width * 5, tree_id, 0)?;
         steps.push(Step::TimerStop);
         steps.push(Step::Download(&nodes, 0, cap_bytes));
         let cap = self.dev.run_with(&steps, |slices| unpack_bin_digests(slices[0]))?;
         self.record_kernel_ms();
         drop(steps);
         let root = cap[1];
-        Ok((dst_code, GpuBinMerkleTree { buffer: nodes, tree_id, leaves, root, cap }))
+        Ok((code, GpuBinMerkleTree { buffer: nodes, tree_id, leaves, root, cap }))
     }
 
     fn open_after_bind_impl(
@@ -1171,6 +1225,7 @@ impl GpuBinProverState {
         let d0 = params.word_vars + params.log_inv_rate;
         let subs = params.subspaces(params.word_vars + 1);
         let total_folds = params.total_folds();
+        let mut trace = GpuOpenTrace::start(&self.stats);
 
         // 1. Lane evaluations directly from VRAM `coeffs_buf`.
         let mut lane_evals = Vec::with_capacity(claims.len());
@@ -1217,8 +1272,10 @@ impl GpuBinProverState {
         // 2. Build W^(c) in VRAM + compute Round 0 message.
         let scales_at = |step: usize| subs.times_y_scales(step + 1, params.word_vars - step - 1);
         let mut scales = scales_at(0);
+        trace.lap(&self.stats, format_args!("open: {} claims' lanes", claims.len()));
         let (w0_buf, mut msg, last_coeff0) =
             self.gpu_build_w_and_round0(claims, &eta_pows, &pows, word_dual.as_ref(), &scales)?;
+        trace.lap(&self.stats, format_args!("open: the ring-switching weight and the first message"));
 
         let mut claim = sigma;
         let mut sumcheck = Vec::with_capacity(params.word_vars);
@@ -1246,18 +1303,14 @@ impl GpuBinProverState {
         let out_msg_buf = self.dev.buffer((4 * BIN_EXT_BYTES) as u64)?;
         let mut high = BinExt::ZERO;
         let mut step = 0usize;
-        let mut cur_code_len = 1usize << d0;
 
         for (stage_idx, &k_fold) in params.fold_schedule.iter().enumerate() {
-            let stage_first = step;
-            let mut stage_coins = Vec::with_capacity(k_fold);
             for _ in 0..k_fold {
                 let m = params.word_vars - step - 1;
                 let (c, e) = msg;
                 sumcheck.push(c);
                 fold_terms.push(e);
                 let (a_fold, b_fold) = fold_challenge(t, &mut claim, c, e);
-                stage_coins.push((a_fold, b_fold));
                 coins.folds.push((a_fold, b_fold));
                 let top = if on_cpu { p_cpu[p_cpu.len() - 1] } else { top_elem };
                 high ^= b_fold * top.mul_gf64(scales[m]);
@@ -1367,23 +1420,20 @@ impl GpuBinProverState {
                 step += 1;
             }
 
-            // Stage codeword fold + inner 48-byte addressed Merkle tree in VRAM!
+            trace.lap(&self.stats, format_args!("open: stage {stage_idx}, {k_fold} rounds"));
+            // The next stage's code, encoded from the polynomial this stage folded to, and its tree.
             if stage_idx + 1 < params.fold_schedule.len() {
                 let next_fold = params.fold_schedule[stage_idx + 1];
-                let (src_buf, is_ext_src) = match inner_stages.last() {
-                    None => (&self.code0_buf, false),
-                    Some((buf, _, _)) => (buf, true),
-                };
-                let (code_next, tree_next) = self.gpu_fold_stage_and_commit_tree(
-                    src_buf,
-                    is_ext_src,
-                    cur_code_len,
-                    stage_first,
-                    &stage_coins,
+                let poly = if on_cpu { StagePoly::Host(&p_cpu) } else { StagePoly::Device(p_vram.as_ref().expect("p_vram live")) };
+                let (code_next, tree_next) = self.gpu_encode_stage_and_commit_tree(
+                    params,
+                    &subs,
+                    poly,
+                    high,
+                    step,
                     (stage_idx + 1) as u64,
                     next_fold,
                 )?;
-                cur_code_len >>= k_fold;
                 if let Some(depth) = canopy_depth {
                     canopies.push(tree_next.level(&self.dev, depth)?);
                 }
@@ -1391,6 +1441,7 @@ impl GpuBinProverState {
                 t.absorb_digest(b"binpcs/inner_root", &root);
                 inner_roots.push(root);
                 inner_stages.push((code_next, tree_next, next_fold));
+                trace.lap(&self.stats, format_args!("open: stage {stage_idx}, {k_fold} code folds and tree {}", stage_idx + 1));
             }
         }
 
@@ -1426,6 +1477,7 @@ impl GpuBinProverState {
             apply_pow(t, params.pow_bits)
         })
         .map_err(|e| Error::Shape(format!("pow failed: {e:?}")))?;
+        trace.lap(&self.stats, format_args!("open: final rounds and grinding ({} bits)", params.pow_bits));
 
         // 4. Query phase: gather ONLY queried fibers & Merkle siblings from VRAM!
         let top_fiber_bits = d0 - params.fold_schedule[0];
@@ -1500,6 +1552,7 @@ impl GpuBinProverState {
         let mut s = self.stats.get();
         s.opens += 1;
         self.stats.set(s);
+        trace.lap(&self.stats, format_args!("open: queries"));
 
         Ok((
             BinPcsProof {
@@ -1710,7 +1763,6 @@ impl GpuBinPcsAccelerator {
             coeffs_buf,
             code0_buf,
             tree0,
-            tw_buf,
         };
         Ok((commitment, state))
     }
