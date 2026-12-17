@@ -9,9 +9,10 @@ The linked route proves `n` signatures with two provers:
 * the binary prover (`dsig_slab::slab_circuit`) proves `HashCircuit.hashCircuit`: for each
   signature, `k = SHA-512(R ‖ A ‖ msg) mod L` and the words of `A_enc` and `R_enc`, with the
   padded `R ‖ A ‖ msg` as public words (`HashCircuit.sat_bytes`);
-* the sidecar prover (`dsig-v2/crates/dsig-circle-p256`) proves `replicate n Ed25519.circuit`
-  over `GF(2^255 - 19)`: for each copy, `Core` of its committed bits of `A_enc`, `R_enc`, `k`
-  and `S` (`Ed25519.ed25519Sidecar_batch_sound`);
+* the sidecar prover (`dsig-v2/crates/dsig-circle-p256`) proves
+  `stack n Ed25519.circuit Ed25519.circuit.lgStride` over `GF(2^255 - 19)`, `n` copies in
+  power-of-two blocks with every block's slot `0` pinned to one: for each copy, `Core` of its
+  committed bits of `A_enc`, `R_enc`, `k` and `S` (`Ed25519.ed25519Sidecar_batch_sound`);
 * a MAC over `GF(2^128)` ties the two: both provers commit the 768 bits `A_enc | R_enc | k` of
   every signature, and after both commitments the MAC `m = Σ a_j X_j + b` is revealed with
   challenges drawn after both roots (`dsig-circle-p256/src/mac_link.rs`, binary side
@@ -120,8 +121,8 @@ theorem challenge_append (msg key r s : List UInt8) (hr : r.length = 32) :
 
 /-- **`n` signatures verify from the two proofs and the MAC's equality.** For signatures with
 public parts `sigs` (message, 32-byte key, 32-byte encoding of `R`): if a trace `w` satisfies the
-binary hash circuit with their padded blocks as public words, an input satisfies `n` side-by-side
-copies of the sidecar circuit, and the linked bits of copy `i` are the bits of the binary words
+binary hash circuit with their padded blocks as public words, an input satisfies `n` copies of
+the sidecar circuit in power-of-two blocks with every copy's slot `0` one, and the linked bits of copy `i` are the bits of the binary words
 of `A_enc`, `R_enc` and `k` of signature `i`, then every signature satisfies `verify_strict`
 with some 32-byte `S`.
 
@@ -130,8 +131,10 @@ Who discharges each hypothesis:
 * `hlen`: the receiver, from the public statement's bytes;
 * `hbin`: a proof of `hashCircuit (counts sigs)` for `statement sigs` (`dsig_slab::slab_circuit`),
   up to that proof system's soundness error;
-* `hside`: a proof of `replicate n Ed25519.circuit` (`dsig-circle-p256`), up to that proof
-  system's soundness error;
+* `hside`: a proof of `stack n Ed25519.circuit Ed25519.circuit.lgStride` (`dsig-circle-p256`),
+  up to that proof system's soundness error;
+* `hones`: the sidecar's linear claim pinning slot `0` of every input block to `1`
+  (`dsig-circle-p256/src/sidecar.rs`), up to that proof system's soundness error;
 * `hmac`: the MAC check. Both commitments are fixed before the challenges are drawn, and
   `PanZk.Passkey.mac_passkey_reps_sound` (`panzk/lean/PanZk/Passkey/MacLink.lean`) bounds the
   challenge draws on which different 768-bit strings give equal MACs over three repetitions:
@@ -141,16 +144,18 @@ theorem linked_verifyStrict {sigs : List Signed} {w : Nat → BitVec 64} {input 
     (hlen : ∀ s ∈ sigs, s.2.1.length = 32 ∧ s.2.2.length = 32)
     (hbin : (hashCircuit (counts sigs)).Sat (statement sigs) w)
     (hn : 0 < sigs.length)
-    (hside : (replicate sigs.length circuit).Holds input)
-    (hmac : ∀ i, i < sigs.length → Linked (block circuit i input) w (layoutOf (counts sigs) i)) :
+    (hside : (stack sigs.length circuit circuit.lgStride).Holds input)
+    (hones : ∀ i, i < sigs.length → input (stackIdx (circuit.lgStride 0) i 0) = 1)
+    (hmac : ∀ i, i < sigs.length →
+      Linked (sblock circuit circuit.lgStride i input) w (layoutOf (counts sigs) i)) :
     ∀ i (hi : i < sigs.length), ∃ s : List UInt8, s.length = 32 ∧
       VerifyStrict sigs[i].1 sigs[i].2.1 (sigs[i].2.2 ++ s) := by
   intro i hi
-  have hcore := ed25519Sidecar_batch_sound sigs.length hn hside i hi
+  have hcore := ed25519Sidecar_batch_sound sigs.length hn hside hones i hi
   obtain ⟨eA, eR, ek⟩ := linked_vals (hmac i hi)
   obtain ⟨bA, bR, bk⟩ := sat_bytes hlen hbin i hi
   obtain ⟨hk, hr⟩ := hlen _ (List.getElem_mem hi)
-  generalize hS : bitsVal (block circuit i input) sSlots = sv at hcore
+  generalize hS : bitsVal (sblock circuit circuit.lgStride i input) sSlots = sv at hcore
   rw [eA, eR, ek, bA, bR, bk] at hcore
   have hsl : sv < 256 ^ 32 := by
     obtain ⟨_, _, _, _, _, _, hlt, _⟩ := hcore
