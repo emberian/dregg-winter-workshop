@@ -196,9 +196,11 @@ impl Pair<'_> {
         repeated.nf0 = args[0].nf1;
         duplicate.data[1 + ExecutePool5JoinSplitArgs::BODY_LEN..]
             .copy_from_slice(&repeated.encode_bytes()[1..]);
+        // The second leg is admitted with the first leg's nullifiers counted as spent
+        // (the compiled D12 admission, adcc270b6).
         expect_custom(
             &send_err(svm, &[duplicate], relayer, &[relayer]),
-            DreggError::Pool5Invalid as u32,
+            DreggError::NullifierAlreadySpent as u32,
             "cross-leg duplicate nullifier",
         );
         for bad in [

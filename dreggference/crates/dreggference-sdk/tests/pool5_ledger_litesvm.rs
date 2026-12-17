@@ -77,10 +77,10 @@ use mint22::{create_token22_account, set_token22_mint, token22_balance};
 
 const SOL: u64 = 1_000_000_000;
 
-/// A funded PayWord channel and the payee's latest tick.
+/// A funded PayWord channel and the payee's tick preimages, `preimages[t - 1]` for tick `t`.
 struct Channel {
     terms: Pool5PayWordChannelTerms,
-    preimage: [u8; 32],
+    preimages: Vec<[u8; 32]>,
     secret: [u8; 32],
     salt: [u8; 24],
     idx: u32,
@@ -333,8 +333,10 @@ fn retained_ticket_reserves_room_and_releases_with_its_spend() {
         let mut payer = ShieldedPayWordPayer::new([seed; 32], scope, max_ticks.into(), 1_000, 500, payee_id.owner_root(), payer_id.owner_root()).unwrap();
         let terms = *payer.terms();
         let mut seen = ShieldedPayWordVerifier::new(terms, scope, 16).unwrap();
+        let mut preimages = Vec::new();
         for t in 1..=ticks {
             seen.verify_wire_tick(&payer.issue_tick(t).unwrap().to_wire_bytes()).unwrap();
+            preimages.push(seen.current_voucher().preimage);
         }
         let secret = [seed ^ 0xFF; 32];
         let salt = [seed; 24];
@@ -342,7 +344,7 @@ fn retained_ticket_reserves_room_and_releases_with_its_spend() {
         let note = terms.channel_note(asset, amount, &secret, salt);
         let (idx, _) = deposit(svm, tree, note);
         let nf = pool5_nullifier(&terms.channel_key(&secret), &note.commitment(), idx.into(), &scope);
-        Channel { terms, preimage: seen.current_voucher().preimage, secret, salt, idx, amount, nf }
+        Channel { terms, preimages, secret, salt, idx, amount, nf }
     };
     // The retained collection of `k` ticks of a channel: its arguments and the staged proof.
     let collect = |svm: &mut LiteSVM, tree: &SparsePool5Tree, ch: &Channel, k: u64, stage_salt: u8| {
@@ -371,7 +373,8 @@ fn retained_ticket_reserves_room_and_releases_with_its_spend() {
             terms: ch.terms,
             path,
             k,
-            tick_preimage: ch.preimage,
+            // A collection of `k` ticks opens the chain at tick `k`.
+            tick_preimage: ch.preimages[k as usize - 1],
             payee_salt: [stage_salt; 24],
             auth_sk: payee_sk,
             auth_guardian_policy_root: payee_guard,
