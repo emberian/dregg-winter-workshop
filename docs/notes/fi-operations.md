@@ -99,7 +99,7 @@ Run from the repository root with the browser dependencies installed.
 ```sh
 node scripts/fi-pool-preflight.mjs --self-test
 node scripts/fi-pool-preflight.mjs --devnet --json
-scripts/fi-roles --hosts --devnet
+cargo run --locked -p dreggference-lease --bin fi-roles -- --hosts --devnet
 ```
 
 The first command exercises offline negative controls. The second reads the finalized deployment and compares each circuit against the registration at its expected address. The third checks service processes and public responses. Omit `--hosts` outside the operator network. An active process is possible while the last claim is waiting for confirmation. An offer is a time-limited observation of availability. It gives no exclusive right to the next lease.
@@ -115,7 +115,7 @@ The first command exercises offline negative controls. The second reads the fina
 | PayWord | `2RZFKaLtZShjLWHon9o3vGgkQhk4tp2HV8rSKjq1AdE9` |
 | JoinSplit | `7apwVHUgxtMXg9dzPt5By6RhBnSwNoxWhqEk5LyNXUj2` |
 
-The [provisioner](../../scripts/fi-provision-pool.py) checks program identities and authority and reads the existing prefix before quoting. It simulates by default. A paid invocation requires a fresh explicit ceiling and a matching signer. During this installation the quote was 25.6293669 SOL for rent plus successful fees and the uploader reserved 25.6298669 SOL including retries. The verifier deployment, treasury backing and application operation are separate expenses.
+`dreggfi-devnetd` provisions a pool and its keys: `init-devnet` creates the pool, `upload-vks --dry-run` quotes the four verifier keys from the confirmed prefix, `upload-vks` writes and freezes them, and `import-pool` checks an empty pool's identity and frozen keys before the relay admits users. During this installation the quote was 25.6293669 SOL for rent plus successful fees and the uploader reserved 25.6298669 SOL including retries. The verifier deployment, treasury backing and application operation are separate expenses.
 
 The flat host hash and the segmented SBF hash differ for the PayWord and JoinSplit payloads. Rebuilding against the host pins would strand direct settlement again. A recorded local check of the legacy verifier exhausted compute on both payloads. The [new verifier](https://explorer.solana.com/tx/5uc8PeBa2z55xcoEWSR8WdJsV5Q9EnLAjPNCr6uCuxxowxXZJn7kLadJRpFHM821grt1xvLq7r34JtrHZWiNb9Zp?cluster=devnet) and [new pool](https://explorer.solana.com/tx/4zfkiEtiTcaCkqPrKTavrUrUyFWynpYcv3qv7rW3XMoPYR9tmQJYDycjNjK93PKp241NbmKuduqKwQdGWG25G3dZ?cluster=devnet) passed all four frozen-key checks.
 
@@ -133,7 +133,7 @@ A separate pair of test passkeys completed a [one-unit send](https://explorer.so
 
 The relay replays top-level native deposits and PayWord closes into its mirror. It checks the exact on-chain count and root before accepting the result. A failure to reconstruct intervening writes stops the service. Preserve the existing ledger, the encrypted memos and the pending records. Do not initialize a new ledger to bypass this check.
 
-The original pool is retired from the app. Its data and asset vaults remain on Devnet because this program has no Pool5 close instruction. The existing SPL swap pool is independent of the Pool5 deployment. Test proof stages can be closed separately after confirming abandonment. The [smoke close](../../scripts/fi-retire-smoke-stage.py) and [failed test cleanup](../../scripts/fi-abort-test-stage.py) apply only to identified workshop attempts. A failed response alone does not establish abandonment.
+The original pool is retired from the app. Its data and asset vaults remain on Devnet because this program has no Pool5 close instruction. The existing SPL swap pool is independent of the Pool5 deployment. Test proof stages can be closed separately after confirming abandonment. The identified December 13 smoke stage and the two stopped browser-test stages are closed. A failed response alone does not establish abandonment.
 
 ## First paid Sepolia browser run
 

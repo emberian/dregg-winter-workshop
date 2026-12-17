@@ -90,7 +90,8 @@ parties use the resulting outputs?
     between rows by withdrawing the participant who supplied the earlier one.],
 ) <fig-service-recovery>
 
-In the workshop distribution, `scripts/fi-roles` reads the public
+In the workshop distribution, the `fi-roles` binary of
+`dreggference-lease` reads the public
 wallet, laboratory and model endpoints. The laboratory can exercise a
 projection with disposable inputs. A model report can establish that
 the reported file digest matches the expected digest. Neither performs
@@ -99,7 +100,7 @@ question.
 
 ```sh
 node scripts/fi-pool-preflight.mjs --self-test
-scripts/fi-roles --devnet
+cargo run --locked -p dreggference-lease --bin fi-roles -- --devnet
 ```
 
 The first command runs offline controls. The second needs the web
