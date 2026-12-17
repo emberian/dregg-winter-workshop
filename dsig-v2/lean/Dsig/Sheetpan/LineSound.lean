@@ -31,7 +31,7 @@ folded claim's limbs.
 namespace Dsig.Sheetpan.LineSound
 
 open Lean.Grind Dsig.Sheetpan Dsig.Sheetpan.Gen Dsig.Sheetpan.Line
-open Dsig.Sheetpan.WorkSound (word_mem link_mem publish_mem mem_one mem_range mem_range_one one_term lin_zero)
+open Dsig.Sheetpan.WorkSound (word_mem link_mem publish_mem mem_one mem_range mem_range_one one_term lin_zero pinAt)
 
 set_option autoImplicit false
 
@@ -157,9 +157,6 @@ section bind
 open Line.Bind
 
 variable {ps : List Nat}
-
-/-- The main word of child statement word `i`, for pin word `pw`. -/
-def pinAt (pw i : Nat) : Nat := pw + i / 5 * 8 + i % 5
 
 theorem pin_eval (e : Ex) (env : List Nat) : (pin e).eval ps env = pinAt (ps.getD 0 0) (e.eval ps env) := by
   simp [pin, pinWord, P, Ex.eval, pinAt]
