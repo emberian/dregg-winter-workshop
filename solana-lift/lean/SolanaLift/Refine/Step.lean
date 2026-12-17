@@ -671,4 +671,25 @@ theorem stepRefines : StepRefines := by
   | cont j' => exact id
   | halt code j' => cases code <;> exact id
 
+/-- **`SyscallRefines` holds.** At a syscall instruction with units left, `Svm.step`
+    reports the same syscall, on the state trjitt hands its handler. -/
+theorem syscallRefines : SyscallRefines := by
+  intro prog p j s key hp hs hat hcu
+  obtain ⟨c, hc⟩ : ∃ c, s.cu = c + 1 := ⟨s.cu - 1, by omega⟩
+  obtain ⟨x, hx, hl⟩ := hp.lifts j.pc _ hat
+  obtain ⟨src, rfl, hsys, hstatic⟩ := hl
+  rw [hs.pc] at hx
+  rw [svm_step_instr hc hx]
+  have h1 := hs.charge hc
+  have hex : Svm.exec p s.toMachine (.call src key) = .syscall key s.toMachine.advance := by
+    simp only [Svm.exec]
+    by_cases hst : p.version.staticSyscalls = true
+    · rw [if_pos hst, if_pos (hstatic hst), if_pos hsys]
+    · rw [if_neg hst, if_pos hsys]
+  rw [hex]
+  refine ⟨_, rfl, ?_⟩
+  have := h1.setPc (j.pc + 1)
+  rw [hs.pc] at this ⊢
+  exact this
+
 end SolanaLift.Refine
