@@ -81,6 +81,49 @@ def openingBook (r : Row) (desc : List Nat) (o : Nat) : SemBook :=
   { b with srcs := b.srcs.set 0 (txEntrySrc p.lanes.length p.arena p.nq .merged (some (spCell p.arena sts.length))
       (qpEntryMerged (paramsWordsOf desc) p.arena sts (fcShape r p) (fdShape r p) r.powBits {} o) o) }
 
+/-- The duplex schedule of call lanes: block length and whether it is drawn from. -/
+def laneCalls (ls : List CallLane) : List (Nat × Bool) := ls.map fun l => (l.inLen, l.squeezeIdx.isSome)
+
+/-- Call lanes that absorb the stream's words in order from word `aOff` and
+number their drawn-from blocks in order from `sCnt`. -/
+def Contig : List CallLane → Nat → Nat → Prop
+  | [], _, _ => True
+  | l :: ls, aOff, sCnt => l.inOff = aOff ∧ (∀ s, l.squeezeIdx = some s → s = sCnt) ∧
+      Contig ls (aOff + l.inLen) (sCnt + if l.squeezeIdx.isSome then 1 else 0)
+
+/-- `Contig` as a decision, for the emitter to run on the plan it writes. -/
+def contigB : List CallLane → Nat → Nat → Bool
+  | [], _, _ => true
+  | l :: ls, aOff, sCnt => l.inOff == aOff && (match l.squeezeIdx with | some s => s == sCnt | none => true) &&
+      contigB ls (aOff + l.inLen) (sCnt + if l.squeezeIdx.isSome then 1 else 0)
+
+theorem contig_of_contigB : ∀ (ls : List CallLane) (aOff sCnt : Nat), contigB ls aOff sCnt = true → Contig ls aOff sCnt
+  | [], _, _, _ => trivial
+  | l :: ls, aOff, sCnt, h => by
+    simp only [contigB, Bool.and_eq_true, beq_iff_eq] at h
+    obtain ⟨⟨h1, h2⟩, h3⟩ := h
+    refine ⟨h1, fun s hs => ?_, contig_of_contigB ls _ _ h3⟩
+    rw [hs] at h2
+    simpa using h2
+
+/-- **What the emitter decides of the opening's transcript plan**: its call lanes absorb the
+stream in order from word `0` and number their drawn-from blocks in order from `0` (`contigB`);
+every lane takes at most 16 words; there is a lane and fewer than `2 ^ 64`; and the grinding
+word is word `0` of the block it is drawn from, where the template sets the grinding check
+(`template`'s `isPow`). These are the hypotheses `txPlan_sound` and `txCalls_real` take of
+the plan; `bookChecked` includes them for the plan the book's transcript chain was built from. -/
+def planChecked (p : TxPlan) : Bool :=
+  contigB p.lanes 0 0 && p.lanes.all (·.inLen ≤ 16) && !p.lanes.isEmpty && decide (p.lanes.length < 2 ^ 64) &&
+    p.chals.all fun c => c.name != "pow" || c.word == 0
+
+theorem planChecked_facts (p : TxPlan) (h : planChecked p = true) :
+    Contig p.lanes 0 0 ∧ (∀ l ∈ p.lanes, l.inLen ≤ 16) ∧ p.lanes ≠ [] ∧ p.lanes.length < 2 ^ 64 ∧
+      ∀ c ∈ p.chals, c.name = "pow" → c.word = 0 := by
+  simp only [planChecked, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq, Bool.not_eq_true',
+    List.isEmpty_eq_false_iff, Bool.or_eq_true, bne_iff_ne, ne_eq, beq_iff_eq] at h
+  obtain ⟨⟨⟨⟨hc, h16⟩, hne⟩, hn⟩, hpow⟩ := h
+  exact ⟨contig_of_contigB _ _ _ hc, h16, hne, hn, fun c hc hname => (hpow c hc).resolve_left (by simp [hname])⟩
+
 /-- Word offsets in the opening's arena of its start state, its root and its
 claim. -/
 def stateWord (r : Row) : Nat := 2 * spCell (openingPlan r).arena r.folds.length
@@ -208,6 +251,7 @@ theorem bindProg_wf (pairs : List Pair) (h : pairs.all (fun p => p.1 < 4 && p.2.
     rw [pairsOps, List.all_append, ih h.2 (k + 1)]
     simp [pairOps, VOp.wf, h.1.1, h.1.2]
 
-#assert_std_axioms pairOps_fold eq_of_sum_zero run_pairsOps words_of_extAt bind_accepts bindProg_wf
+#assert_std_axioms contig_of_contigB planChecked_facts pairOps_fold eq_of_sum_zero run_pairsOps words_of_extAt
+  bind_accepts bindProg_wf
 
 end PanZk.Zkvm.TransparentOpening

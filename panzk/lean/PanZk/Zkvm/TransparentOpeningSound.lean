@@ -22,33 +22,9 @@ namespace PanZk.Zkvm.TransparentOpeningSound
 open PanZk.Zkvm.SemVmRegionsEmit PanZk.Zkvm.SemVmTranscript PanZk.Zkvm.TransparentRun
 open PanZk.Zkvm.TransparentReplay (padBlock PermStep drawn drawn_cons absorbed absorbed_cons)
 open PanZk.Zkvm.TransparentDuplex (perm realSponge permStep_real squeezedFrom padBlock_length perm_length)
+open PanZk.Zkvm.TransparentOpening (laneCalls Contig)
 
 set_option autoImplicit false
-
-/-- The duplex schedule of call lanes: block length and whether it is drawn from. -/
-def laneCalls (ls : List CallLane) : List (Nat × Bool) := ls.map fun l => (l.inLen, l.squeezeIdx.isSome)
-
-/-- Call lanes that absorb the stream's words in order from word `aOff` and
-number their drawn-from blocks in order from `sCnt`. -/
-def Contig : List CallLane → Nat → Nat → Prop
-  | [], _, _ => True
-  | l :: ls, aOff, sCnt => l.inOff = aOff ∧ (∀ s, l.squeezeIdx = some s → s = sCnt) ∧
-      Contig ls (aOff + l.inLen) (sCnt + if l.squeezeIdx.isSome then 1 else 0)
-
-/-- `Contig` as a decision, for an emitter to run on the plan it writes. -/
-def contigB : List CallLane → Nat → Nat → Bool
-  | [], _, _ => true
-  | l :: ls, aOff, sCnt => l.inOff == aOff && (match l.squeezeIdx with | some s => s == sCnt | none => true) &&
-      contigB ls (aOff + l.inLen) (sCnt + if l.squeezeIdx.isSome then 1 else 0)
-
-theorem contig_of_contigB : ∀ (ls : List CallLane) (aOff sCnt : Nat), contigB ls aOff sCnt = true → Contig ls aOff sCnt
-  | [], _, _, _ => trivial
-  | l :: ls, aOff, sCnt, h => by
-    simp only [contigB, Bool.and_eq_true, beq_iff_eq] at h
-    obtain ⟨⟨h1, h2⟩, h3⟩ := h
-    refine ⟨h1, fun s hs => ?_, contig_of_contigB ls _ _ h3⟩
-    rw [hs] at h2
-    simpa using h2
 
 /-- **The transcript chain over the real sponge.** With `W` the arena's words
 from cell `0`, call lanes `ls` that meet `TxCall` one after another from the
@@ -134,7 +110,7 @@ theorem txCalls_real (rounds : Nat) (dom : UInt8) (heap : BitVec 64 → BitVec 6
       · rw [hD, ite_eq_right (hnot _ (by omega))]
         exact R4 s h3 h4 q hq hq17
 
-#assert_std_axioms contig_of_contigB txCalls_real
+#assert_std_axioms txCalls_real
 
 /-! ## The whole statement: the bound verifier accepts the proof the arena holds
 
@@ -292,7 +268,8 @@ derivation that `opening_inputs` gives. -/
 theorem opening_accepts_of_obligations (steps : List TransparentEmit.Step) (calls : List (Nat × Bool))
     (op : TransparentEmit.Opening) (r : Row) (desc : List Nat) (rootPos claimOff : Nat)
     (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
-      (stateWord r) (rootWord r) (claimWord r)), TransparentOpening.openingBook r desc (4 + TransparentEmit.nRegions steps)⟩)
+      (stateWord r) (rootWord r) (claimWord r)), TransparentOpening.openingBook r desc (4 + TransparentEmit.nRegions steps),
+      openingPlan r⟩)
     (hchk : TransparentEmit.bookChecked steps calls op = true)
     (heap : BitVec 64 → BitVec 64 × BitVec 64) (r0 : PanZk.Zkvm.SemVmRefine.SRec)
     (hder : PanZk.Zkvm.SemVmRefine.BookSem (TransparentEmit.book steps calls op) heap (realSponge 12 0x1F) r0)
