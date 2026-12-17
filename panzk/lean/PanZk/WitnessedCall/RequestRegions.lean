@@ -359,8 +359,7 @@ def layoutBlocksAt (mem : Heap) (lay : BitVec 64) : List (List (BitVec 64)) :=
 
 /-- One step of the book's one-block sponge: `out` is the four words it returns for `inp`. -/
 def SpongeStep (sponge : SpongeRel) (inp out : List (BitVec 64)) : Prop :=
-  ∃ rep : List (BitVec 64), sponge (inp ++ rep) ∧
-    out = [rep.getD 0 0#64, rep.getD 1 0#64, rep.getD 2 0#64, rep.getD 3 0#64]
+  out.length = 4 ∧ sponge (inp ++ out)
 
 /-- A chain of sponge steps from `h` over the blocks, ending in `d`. -/
 def HashChain (sponge : SpongeRel) : List (BitVec 64) → List (List (BitVec 64)) → List (BitVec 64) → Prop
@@ -819,8 +818,8 @@ theorem lits_satisfies (book : SemBook) (ids : ReqIds) (hids : ids.Small) (spong
     simpa [quad, hceq.1, hemq.2] using this
   have hstep : SpongeStep sponge ([h0, h1, h2, h3] ++ quad mem a0)
       [V gg.1.id, V gg.2.1.id, V gg.2.2.1.id, V gg.2.2.2.id] := by
-    obtain ⟨rep, hsp, e0, e1, e2, e3⟩ := hgT rfl
-    refine ⟨rep, ?_, by rw [e0, e1, e2, e3]⟩
+    have hsp := hgT rfl
+    refine ⟨rfl, ?_⟩
     rw [hwh0v, hwh1v, hwh2v, hwh3v, hceq.1, hceq.2, hemq.1, hemq.2] at hsp
     simp only [show 2 + 1 = 3 from rfl, show 2 + 2 = 4 from rfl,
       show 2 + 3 = 5 from rfl, show 2 + 4 = 6 from rfl, hc1, hc2, hc3, hc4] at hsp
@@ -1090,16 +1089,16 @@ theorem runs_satisfies (book : SemBook) (ids : ReqIds) (hids : ids.Small) (spong
     exact ⟨hpos, hlen, hst, hrun, hcom⟩
   have hstep1 : SpongeStep sponge ([h0, h1, h2, h3] ++ quad mem a0)
       [V gg.1.id, V gg.2.1.id, V gg.2.2.1.id, V gg.2.2.2.id] := by
-    obtain ⟨rep, hsp, e0, e1, e2, e3⟩ := hgT rfl
-    refine ⟨rep, ?_, by rw [e0, e1, e2, e3]⟩
+    have hsp := hgT rfl
+    refine ⟨rfl, ?_⟩
     rw [hwh0v, hwh1v, hwh2v, hwh3v, hplq.1, hplq.2, hskq.1, hskq.2] at hsp
     simp only [show 2 + 2 = 4 from rfl, show 2 + 3 = 5 from rfl, show 2 + 4 = 6 from rfl,
       show 2 + 5 = 7 from rfl, hc2, hc3, hc4, hc5] at hsp
     simpa [quad] using hsp
   have hstep2 : SpongeStep sponge ([V gg.1.id, V gg.2.1.id, V gg.2.2.1.id, V gg.2.2.2.id] ++ quad mem (a0 + 2#64))
       [V kk.1.id, V kk.2.1.id, V kk.2.2.1.id, V kk.2.2.2.id] := by
-    obtain ⟨rep, hsp, e0, e1, e2, e3⟩ := hkT rfl
-    refine ⟨rep, ?_, by rw [e0, e1, e2, e3]⟩
+    have hsp := hkT rfl
+    refine ⟨rfl, ?_⟩
     rw [hcaq.1, hcaq.2, hcbq.1, hcbq.2] at hsp
     simpa [quad] using hsp
   obtain ⟨k, hk⟩ : ∃ k, a1.toNat = k + 1 := ⟨a1.toNat - 1, by omega⟩
@@ -1254,8 +1253,8 @@ theorem check_satisfiesR (book : SemBook) (ids : ReqIds) (hids : ids.Small) (spo
   -- the header step
   have hstep0 : SpongeStep sponge ([0#64, 0#64, 0#64, 0#64] ++ quad mem a1)
       [V hh.1.id, V hh.2.1.id, V hh.2.2.1.id, V hh.2.2.2.id] := by
-    obtain ⟨rep, hsp, e0, e1, e2, e3⟩ := hhT rfl
-    refine ⟨rep, ?_, by rw [e0, e1, e2, e3]⟩
+    have hsp := hhT rfl
+    refine ⟨rfl, ?_⟩
     rw [hzv, htnq.1, htnq.2, hcntq.1, hcntq.2] at hsp
     simpa [quad] using hsp
   have hqrE : V qr.id = a1 + 6#64 + BitVec.ofNat 64 (2 * (V cnt.1.id).toNat) := by
@@ -1615,7 +1614,7 @@ the commitment with the salt in the arena where it commits one), with header-saf
 Who discharges the hypotheses. `hok` and `hviews` are decided on the template. `hlay`: the
 verifier recomputes `chainDigest` of `layoutBlocks` from the template and the lengths and compares
 it with the proof's public digest (`reqBook_request`); that equal digests mean equal layouts is an
-assumption, not a theorem here: collision resistance of the book's one-block sponge (`spongeOut`,
+assumption, not a theorem here: collision resistance of the book's one-block sponge (`spongeOutOf 12 0x1F`,
 `Keccak-p[1600, 12]` with the domain byte `0x1F`). -/
 theorem request_of_checked (method target host : Bytes) (headers : List (Bytes × HeaderValue))
     (skel : List Piece) (views : Nat → HoleView) (bodyLens credLens : Nat → Nat)
@@ -1682,49 +1681,45 @@ theorem request_of_checked (method target host : Bytes) (headers : List (Bytes �
 
 /-! ## 10. The digest with the book's sponge -/
 
-open PanZk.Zkvm.SemVmLinks (SpongeReal)
+open PanZk.Zkvm.SemVmLinks (SpongeReal PermReal spongeOutOf spongeReal_of_length spongeReal_append)
 
-/-- The one-block sponge of a `turboShake12` book on eight words: the first four words of
-`Keccak-p[1600, 12]` of them padded with the domain byte `0x1F`. -/
-def spongeOut (inp : List (BitVec 64)) : List (BitVec 64) :=
-  (List.range 4).map fun j => keccakPRounds 12 12 (sponge64InitState 0x1F fun i => inp.getD i 0#64) j
-
-/-- The chain digest a verifier computes. -/
+/-- The chain digest a verifier computes, with the one-block sponge of a `turboShake12` book
+(`Keccak-p[1600, 12]`, domain byte `0x1F`). -/
 def chainDigest : List (BitVec 64) → List (List (BitVec 64)) → List (BitVec 64)
   | h, [] => h
-  | h, b :: bs => chainDigest (spongeOut (h ++ b)) bs
+  | h, b :: bs => chainDigest (spongeOutOf 12 0x1F (h ++ b)) bs
 
+/-- **A sponge step over the exported relation is the one-block sponge.** Over the relation
+`SemVmLinkChecks.trace_sound_real` gives a trace of a `turboShake12` book, a step on eight words
+returns `spongeOutOf 12 0x1F` of them: its twelve words are not a permutation instance's 50. -/
 theorem spongeStep_real (inp out : List (BitVec 64)) (hinp : inp.length = 8)
-    (h : SpongeStep (SpongeReal 12 0x1F) inp out) : out = spongeOut inp := by
-  obtain ⟨rep, ⟨hl, hv⟩, rfl⟩ := h
-  have hinit : sponge64InitState 0x1F (fun i => (inp ++ rep).getD i 0#64) =
-      sponge64InitState 0x1F (fun i => inp.getD i 0#64) := by
-    funext j
-    unfold sponge64InitState
-    split
-    · simp only [List.getD_eq_getElem?_getD]
-      rw [List.getElem?_append_left (by omega)]
-    · rfl
-  have hr : ∀ j < 4, rep.getD j 0#64 =
-      keccakPRounds 12 12 (sponge64InitState 0x1F fun i => inp.getD i 0#64) j := by
-    intro j hj
-    have := hv j hj
-    rw [hinit] at this
-    rw [← this]
-    simp only [List.getD_eq_getElem?_getD]
-    rw [List.getElem?_append_right (by omega), hinp, show 8 + j - 8 = j by omega]
-  rw [hr 0 (by decide), hr 1 (by decide), hr 2 (by decide), hr 3 (by decide)]
-  simp [spongeOut, List.range_succ]
+    (h : SpongeStep (fun io => SpongeReal 12 0x1F io ∨ PermReal 12 io) inp out) :
+    out = spongeOutOf 12 0x1F inp := by
+  obtain ⟨hl, hsp⟩ := h
+  exact spongeReal_append hinp (spongeReal_of_length hsp (by rw [List.length_append, hinp, hl]; decide))
 
-/-- **With the one-block sponge the chain is a function.** -/
+/-- **The four words a step returns are not free.** Over the exported relation, no eight words
+have every four words as a step's output: `[0, 0, 0, 0]` and `[1, 0, 0, 0]` would both be
+`spongeOutOf 12 0x1F` of them. (Before a hash query named its reply's width, every four words were
+an output: the reply could be the 42 words that make a permutation instance.) -/
+theorem spongeStep_not_free (inp : List (BitVec 64)) (hinp : inp.length = 8) :
+    ¬ ∀ out : List (BitVec 64), out.length = 4 →
+      SpongeStep (fun io => SpongeReal 12 0x1F io ∨ PermReal 12 io) inp out := by
+  intro h
+  have h0 := spongeStep_real inp _ hinp (h [0#64, 0#64, 0#64, 0#64] rfl)
+  have h1 := spongeStep_real inp _ hinp (h [1#64, 0#64, 0#64, 0#64] rfl)
+  have := h0.trans h1.symm
+  simp at this
+
+/-- **Over the exported relation the chain is a function.** -/
 theorem hashChain_real : ∀ (h : List (BitVec 64)) (bs : List (List (BitVec 64))) (d : List (BitVec 64)),
-    h.length = 4 → (∀ b ∈ bs, b.length = 4) → HashChain (SpongeReal 12 0x1F) h bs d →
-      d = chainDigest h bs
+    h.length = 4 → (∀ b ∈ bs, b.length = 4) →
+      HashChain (fun io => SpongeReal 12 0x1F io ∨ PermReal 12 io) h bs d → d = chainDigest h bs
   | h, [], d, _, _, hc => by simp only [HashChain] at hc; rw [hc]; rfl
   | h, b :: bs, d, hh, hb, ⟨g, hs, hc⟩ => by
     have hg := spongeStep_real _ _ (by rw [List.length_append, hh, hb b List.mem_cons_self]) hs
     subst hg
-    exact hashChain_real _ bs d (by simp [spongeOut]) (fun b' hb' => hb b' (List.mem_cons_of_mem _ hb'))
+    exact hashChain_real _ bs d (by simp [spongeOutOf]) (fun b' hb' => hb b' (List.mem_cons_of_mem _ hb'))
       hc
 
 theorem quad_length (mem : Heap) (q : BitVec 64) : (quad mem q).length = 4 := rfl
@@ -1767,17 +1762,18 @@ the template's request with its body rendered from strings that agree with every
 (`HoleAgrees realPrimitives`: UTF-8, the shown values in the shown holes, openings of the
 commitments in the committed holes) and header-safe credentials.
 
-Who discharges the hypotheses. `hok`, `hviews`: decided on the template. `hsem` over
-`SpongeReal 12 0x1F`: a proof's trace (`SemVmLinkChecks.trace_sound_real` gives the relation
-`SpongeReal ∨ PermReal`, which does not yet fix the reply width of an eight-word query; see the
-lane's report). The premise of the last conjunct: the verifier compares the root with `chainDigest`
+Who discharges the hypotheses. `hok`, `hviews`: decided on the template. `hsem`, over the
+relation "a one-block sponge instance or a permutation instance": the first alternative of
+`SemVmLinkChecks.trace_sound_real` for an accepted trace of `reqBook` with `rounds = 12`,
+`dom = 0x1F`. The premise of the last conjunct: the verifier compares the root with `chainDigest`
 of `layoutBlocks` of the template's layout; equal digests give equal layouts under collision
-resistance of `spongeOut`, an assumption. -/
+resistance of `spongeOutOf 12 0x1F`, an assumption. -/
 theorem reqBook_request (method target host : Bytes) (headers : List (Bytes × HeaderValue))
     (skel : List Piece) (views : Nat → HoleView) (bodyLens credLens : Nat → Nat)
     (hok : LayoutOk (requestPieces method target host headers skel views bodyLens credLens))
     (hviews : ∀ i ∈ skelHoles skel, ViewOk views i)
-    (mem : Heap) (rec : SRec) (hsem : BookSem reqBook mem (SpongeReal 12 0x1F) rec)
+    (mem : Heap) (rec : SRec)
+    (hsem : BookSem reqBook mem (fun io => SpongeReal 12 0x1F io ∨ PermReal 12 io) rec)
     (hentry : rec.region = 0#64) (hcarry : rec.carry = []) (hst : rec.status = 0#64) :
     rec.ret = rec.arg1 + 4#64 ∧
       digestAt mem rec.ret = chainDigest [0#64, 0#64, 0#64, 0#64] (layoutBlocksAt mem rec.arg1) ∧
@@ -1789,7 +1785,7 @@ theorem reqBook_request (method target host : Bytes) (headers : List (Bytes × H
             requestBytes method target host headers cred (render σ skel) ∧
           (∀ i ∈ skelHoles skel, HoleAgrees realPrimitives (views i) (σ i) (salt i)) ∧
           (∀ i, HeaderSafe (cred i))) := by
-  obtain ⟨hret, hchk⟩ := reqBook_checked mem _ (fun _ h => Or.inl h) rec hsem hentry hcarry hst
+  obtain ⟨hret, hchk⟩ := reqBook_checked mem _ (fun _ h => h) rec hsem hentry hcarry hst
   refine ⟨hret, ?_, fun hlay =>
     request_of_checked method target host headers skel views bodyLens credLens hok hviews _ mem _ _ hchk hlay⟩
   rw [hret]
@@ -1877,6 +1873,7 @@ end PanZk.WitnessedCall.Text
 
 #assert_std_axioms PanZk.WitnessedCall.Text.reqBook_checked PanZk.WitnessedCall.Text.reqBook_request
   PanZk.WitnessedCall.Text.request_of_checked PanZk.WitnessedCall.Text.hashChain_real
+  PanZk.WitnessedCall.Text.spongeStep_real PanZk.WitnessedCall.Text.spongeStep_not_free
   PanZk.WitnessedCall.Text.lits_satisfies PanZk.WitnessedCall.Text.runs_satisfies
   PanZk.WitnessedCall.Text.runs_of_pairs PanZk.WitnessedCall.Text.leWords4_inj
   PanZk.WitnessedCall.Text.check_satisfiesR PanZk.WitnessedCall.Text.reqBook_anchors

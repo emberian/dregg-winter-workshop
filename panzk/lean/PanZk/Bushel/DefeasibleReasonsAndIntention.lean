@@ -1451,8 +1451,8 @@ def DefeasiblePolicySpec (a0 a1 retPtr : BitVec 64) (log : List (Query × Reply)
     log =
       [ (.read 0#64, r0)
       , (.read 1#64, r1)
-      , (.hash [domDrgLinkA, domDrgLinkB, schemaDefeasiblePolicyV1, s0, s1, s2, s3, 4#64], rh1)
-      , (.hash [sh0, sh1, sh2, sh3, a0, a1, (wfBits (policyProgram a0 a1)).1, (wfBits (policyProgram a0 a1)).2], rh2)
+      , (.hash [domDrgLinkA, domDrgLinkB, schemaDefeasiblePolicyV1, s0, s1, s2, s3, 4#64] 4, rh1)
+      , (.hash [sh0, sh1, sh2, sh3, a0, a1, (wfBits (policyProgram a0 a1)).1, (wfBits (policyProgram a0 a1)).2] 4, rh2)
       , (.alloc [(c0, c1), (c2, c3)], ra) ] ∧
     s0 = r0.getD 0 0#64 ∧ s1 = r0.getD 1 0#64 ∧
     s2 = r1.getD 0 0#64 ∧ s3 = r1.getD 1 0#64 ∧

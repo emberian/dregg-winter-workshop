@@ -69,7 +69,7 @@ theorem counter_return (hash : Hash) (mem : Heap) (fuel : Word) (rs : List Reply
     change returned mem p = d
     rw [returned, first, last]
   · obtain ⟨h0,h1,_,ha,_⟩ := log
-    exact ⟨h0,h1,by rw [h0,h1]; rfl,ha,by simp⟩
+    exact ⟨h0,h1,⟨rfl, by rw [h0,h1]; rfl⟩,ha,by simp⟩
 
 /-- Unlike the allocator, the descriptor array is addressed by addition. -/
 def four (mem : Heap) (p : Word) : Boundary :=

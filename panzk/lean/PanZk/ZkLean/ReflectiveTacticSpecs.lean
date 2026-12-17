@@ -143,7 +143,7 @@ theorem estep_log_extends (es : ESt) (op : SOp) (h : op.noField = true) :
     · exact LogExtends.refl es
   | hash c ins =>
     simp only [estep, hashOp]; split
-    · exact ⟨[(.hash (ins.map es.v), es.reply)], rfl⟩
+    · exact ⟨[(.hash (ins.map es.v) 4, es.reply)], rfl⟩
     · exact LogExtends.refl es
   | call c k a0 a1 cs adj =>
     simp only [estep, callOp]; split
@@ -154,7 +154,7 @@ theorem estep_log_extends (es : ESt) (op : SOp) (h : op.noField = true) :
     · exact ⟨[(.call (BitVec.ofNat 64 src) (es.v a0) (es.v a1) es.fuel (cs.map es.v), es.reply)], rfl⟩
     · exact LogExtends.refl es
   | hashAl ins nout =>
-    exact ⟨[(.hash (ins.map es.v), es.reply)], rfl⟩
+    exact ⟨[(.hash (ins.map es.v) nout, es.reply)], rfl⟩
   | look c src pos a0 a1 cs =>
     simp only [estep, lookOp]; split
     · exact ⟨[(.look (BitVec.ofNat 64 src) (es.v a0) (es.v a1) (cs.map es.v), es.reply)], rfl⟩

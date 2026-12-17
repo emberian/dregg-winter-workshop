@@ -53,7 +53,7 @@ theorem counter_trace (mem : Heap) (sponge : SpongeRel)
       List.nil_append, List.cons_append, Option.getD_some, Bool.true_and, decide_true, ite_true,
       show (1#64).getLsbD 0 = true by decide, maskOf_getLsbD_zero, use, decide_false,
       Bool.false_eq_true, List.forall_mem_cons, ReplyOk] at hlog
-    obtain ⟨h0,h1,hhash,_⟩ := hlog
+    obtain ⟨h0,h1,⟨_,hhash⟩,_⟩ := hlog
     rw [h0] at use hhash
     rw [h1] at hhash
     exact ⟨use,hhash⟩
