@@ -1,5 +1,5 @@
 import Std.Data.HashMap
-import Dsig.Piop.Core
+import Dsig.Compiler.UniformRowBlockSound
 import Dsig.Tactics.StdAxioms
 
 /-! # Straight-line programs read off a compiled verifier definition
@@ -31,10 +31,14 @@ that replaying the program at any point gives the tree's value there.
   or one (`0 · x = 0`, `1 · x = x`, `0 + x = x`); this is what the compiled
   code's `isZero` skipping does at a point, done once for every point.
 * **Leaves are the inputs.** `Leaf.coord i` (coordinate `i` of the point),
-  `Leaf.eq b n i` (`eq` of the `n` coordinates from `b` at index `i`),
   `Leaf.recv k` (the `k`-th value received from the proof), `Leaf.draw k`
   (the `k`-th challenge), and the constants. An `Interp` gives each its
   value; the module that records says which (`WiringCRecord.interp`).
+* **`eq` is a product of coordinates.** The compiled code's `eq b n i` (a table
+  read in the Rust) records as `eqTree b n i`, the product of `x_{b+j}` or
+  `1 + x_{b+j}` over the bits of `i`, low bit first (`eqTree_eval`: it is
+  `eqVec`); two reads whose indices agree above bit `j` share the product of
+  the factors from `j` on.
 
 ## Results
 
@@ -60,7 +64,6 @@ inductive Leaf where
   | zero
   | one
   | coord (i : UInt64)
-  | eq (b n i : UInt64)
   | recv (k : Nat)
   | draw (k : Nat)
   deriving DecidableEq, Hashable, Repr
@@ -130,7 +133,6 @@ def mkAdd (a b : Tree) : Tree :=
 /-- The values of the leaves. -/
 structure Interp (F : Type) where
   coord : UInt64 → F
-  eq : UInt64 → UInt64 → UInt64 → F
   recv : Nat → F
   draw : Nat → F
 
@@ -140,7 +142,6 @@ def Leaf.eval (I : Interp F) : Leaf → F
   | .zero => CommRingOps.zero
   | .one => CommRingOps.one
   | .coord i => I.coord i
-  | .eq b n i => I.eq b n i
   | .recv k => I.recv k
   | .draw k => I.draw k
 
@@ -165,6 +166,40 @@ theorem mkAdd_eval (I : Interp F) (a b : Tree) : (mkAdd a b).eval I = CommRingOp
   · simp [Tree.eval, Leaf.eval, LawfulCommRing.zero_add]
   · simp [Tree.eval, Leaf.eval, LawfulCommRing.add_zero]
   · rfl
+
+/-! ## `eq` as a product -/
+
+/-- `eq(x_b .. x_{b+n-1}, i)`: the factor of bit 0 of `i` times the rest. -/
+def eqTree (b : UInt64) : Nat → Nat → Tree
+  | 0, _ => oneT
+  | n + 1, i => mkMul (if i % 2 = 1 then .leaf (.coord b) else mkAdd oneT (.leaf (.coord b))) (eqTree (b + 1) n (i / 2))
+
+/-- The `n` coordinates from `b` (indices wrap in `UInt64`). -/
+def coords (I : Interp F) (b : UInt64) (n : Nat) : List F :=
+  (List.range n).map fun u => I.coord (b + UInt64.ofNat u)
+
+omit [LawfulCommRing F] in
+theorem coords_succ (I : Interp F) (b : UInt64) (n : Nat) :
+    coords I b (n + 1) = I.coord b :: coords I (b + 1) n := by
+  simp only [coords, List.range_succ_eq_map, List.map_cons, List.map_map]
+  congr 1
+  · simp
+  · apply List.map_congr_left
+    intro u _
+    simp only [Function.comp_apply]
+    congr 1
+    rw [show UInt64.ofNat (u + 1) = UInt64.ofNat u + 1 from UInt64.ofNat_add u 1]
+    rw [UInt64.add_assoc, UInt64.add_comm (UInt64.ofNat u) 1, ← UInt64.add_assoc]
+
+open Dsig.Compiler.UniformRowBlockSound (eqVec) in
+/-- `eqTree` is the multilinear equality indicator of its coordinates. -/
+theorem eqTree_eval (I : Interp F) : ∀ (n : Nat) (b : UInt64) (i : Nat),
+    (eqTree b n i).eval I = eqVec (coords I b n) i
+  | 0, _, _ => rfl
+  | n + 1, b, i => by
+    rw [eqTree, mkMul_eval, eqTree_eval I n (b + 1) (i / 2), coords_succ, eqVec]
+    congr 1
+    split <;> simp [Tree.eval, Leaf.eval, mkAdd_eval, oneT]
 
 /-! ## Programs -/
 
