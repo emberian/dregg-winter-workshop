@@ -37,7 +37,7 @@ structure LexCls where
   d : W .u64
 
 def lexClsW (x : W .u64) : SemM LexCls := do
-  let ws ← inW x [32, 9]
+  let ws ← inW x [32, 9, 10, 13]
   let q ← eqKW x 34
   let bsl ← eqKW x 92
   let st ← inW x [91, 93, 123, 125, 58, 44]
@@ -54,7 +54,7 @@ theorem bwp_lexClsW {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop} {
     SemBWP mem sponge CallOk V g true n es (lexClsW x) (fun c n' _ =>
       n < n' ∧ c.ws.id < n' ∧ c.q.id < n' ∧ c.bsl.id < n' ∧ c.st.id < n' ∧ c.ctl.id < n' ∧ c.u.id < n' ∧
       c.sl.id < n' ∧ c.sh.id < n' ∧ c.lf.id < n' ∧ c.hd.id < n' ∧ c.d.id < n' ∧
-      (V c.ws.id).getLsbD 0 = decide ((V x.id).toNat ∈ [32, 9]) ∧
+      (V c.ws.id).getLsbD 0 = decide ((V x.id).toNat ∈ [32, 9, 10, 13]) ∧
       (V c.q.id).getLsbD 0 = decide ((V x.id).toNat = 34) ∧
       (V c.bsl.id).getLsbD 0 = decide ((V x.id).toNat = 92) ∧
       (V c.st.id).getLsbD 0 = decide ((V x.id).toNat ∈ [91, 93, 123, 125, 58, 44]) ∧
@@ -158,8 +158,9 @@ theorem bwp_lexTagW {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop} {
     by dsimp only; omega, by dsimp only; omega, hhn, htOv, htSv, htBv, htHv, htLv, htHiv, htUv,
     by dsimp only; rw [hwfv, maskOf_getLsbD_zero], by dsimp only; rw [hgfv, maskOf_getLsbD_zero], hklv, hhnv⟩)
 
-/-- The mask of "the lexer refuses the byte" (`LaneW.bad`). -/
-def lexBadW (c : LexCls) (tg : LexTag) (cuLo : W .mask) : SemM (W .mask) := do
+/-- The mask of "the lexer refuses the byte" (`LaneW.bad`); `ln` is line mode (no line feed or
+carriage return). -/
+def lexBadW (c : LexCls) (tg : LexTag) (cuLo ln : W .mask) : SemM (W .mask) := do
   let o1 ← orW c.ws c.q
   let o2 ← orW o1 c.st
   let no2 ← notW o2
@@ -185,7 +186,8 @@ def lexBadW (c : LexCls) (tg : LexTag) (cuLo : W .mask) : SemM (W .mask) := do
   let b5 ← andW tg.tL nbsl
   let nu ← notW c.u
   let b6 ← andW tg.tU nu
-  let z1 ← orW c.lf b1
+  let lf0 ← andW c.lf ln
+  let z1 ← orW lf0 b1
   let z2 ← orW z1 b2
   let z3 ← orW z2 b3
   let z4 ← orW z3 b4
@@ -196,15 +198,15 @@ def lexBadW (c : LexCls) (tg : LexTag) (cuLo : W .mask) : SemM (W .mask) := do
 abbrev bitOf (V : Nat → BitVec 64) (m : W .mask) : Bool := (V m.id).getLsbD 0
 
 theorem bwp_lexBadW {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop} {V : Nat → BitVec 64}
-    {gd : W .mask} {n : Nat} {es : ESt} {c : LexCls} {tg : LexTag} {cuLo : W .mask}
+    {gd : W .mask} {n : Nat} {es : ESt} {c : LexCls} {tg : LexTag} {cuLo ln : W .mask}
     (h1 : c.ws.id < n) (h2 : c.q.id < n) (h3 : c.bsl.id < n) (h4 : c.st.id < n) (h5 : c.ctl.id < n)
     (h6 : c.u.id < n) (h7 : c.sl.id < n) (h8 : c.sh.id < n) (h9 : c.lf.id < n) (h10 : c.hd.id < n)
     (h11 : tg.tO.id < n) (h12 : tg.tS.id < n) (h13 : tg.tB.id < n) (h14 : tg.tH.id < n) (h15 : tg.tL.id < n)
     (h16 : tg.tU.id < n) (h17 : tg.wf.id < n) (h18 : tg.gf.id < n) (h19 : tg.kl.id < n) (h20 : tg.hn.id < n)
-    (h21 : cuLo.id < n) :
-    SemBWP mem sponge CallOk V gd true n es (lexBadW c tg cuLo) (fun o n' _ =>
+    (h21 : cuLo.id < n) (h22 : ln.id < n) :
+    SemBWP mem sponge CallOk V gd true n es (lexBadW c tg cuLo ln) (fun o n' _ =>
       n < n' ∧ o.id < n' ∧ bitOf V o =
-        (bitOf V c.lf || (bitOf V tg.tO && bitOf V tg.wf && bitOf V tg.gf &&
+        ((bitOf V c.lf && bitOf V ln) || (bitOf V tg.tO && bitOf V tg.wf && bitOf V tg.gf &&
             !(bitOf V c.ws || bitOf V c.q || bitOf V c.st)) ||
           (bitOf V tg.tS && bitOf V c.ctl) || (bitOf V tg.tB && !(bitOf V c.u || bitOf V c.sl || bitOf V c.sh)) ||
           (bitOf V tg.tH && (!bitOf V c.hd || (!bitOf V tg.kl && ((bitOf V tg.hn && bitOf V cuLo) ||
@@ -261,6 +263,8 @@ theorem bwp_lexBadW {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop} {
   intro nu n24 _ _ ⟨hn24, hnu, _, hnuv⟩
   refine (SemBWP.of_semWP (wp_andW (by omega) (by omega))).step ?_
   intro b6 n25 _ _ ⟨hn25, hb6, _, hb6v⟩
+  refine (SemBWP.of_semWP (wp_andW (by omega) (by omega))).step ?_
+  intro lf0 n25' _ _ ⟨hn25', hlf0, _, hlf0v⟩
   refine (SemBWP.of_semWP (wp_orW (by omega) (by omega))).step ?_
   intro z1 n26 _ _ ⟨hn26, hz1, _, hz1v⟩
   refine (SemBWP.of_semWP (wp_orW (by omega) (by omega))).step ?_
@@ -276,7 +280,7 @@ theorem bwp_lexBadW {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop} {
   refine ⟨by omega, ho, ?_⟩
   simp only [bitOf]
   rw [hov, BitVec.getLsbD_or, hz5v, BitVec.getLsbD_or, hz4v, BitVec.getLsbD_or, hz3v, BitVec.getLsbD_or, hz2v,
-    BitVec.getLsbD_or, hz1v, BitVec.getLsbD_or, hb1v, BitVec.getLsbD_and, hb1bv, BitVec.getLsbD_and, hb1av,
+    BitVec.getLsbD_or, hz1v, BitVec.getLsbD_or, hlf0v, BitVec.getLsbD_and, hb1v, BitVec.getLsbD_and, hb1bv, BitVec.getLsbD_and, hb1av,
     BitVec.getLsbD_and, hno2v, not_bit, ho2v, BitVec.getLsbD_or, ho1v, BitVec.getLsbD_or, hb2v,
     BitVec.getLsbD_and, hb3v, BitVec.getLsbD_and, hno4v, not_bit, ho4v, BitVec.getLsbD_or, ho3v,
     BitVec.getLsbD_or, hb4v, BitVec.getLsbD_and, hx5v, BitVec.getLsbD_or, hnhdv, not_bit, hx4v,
