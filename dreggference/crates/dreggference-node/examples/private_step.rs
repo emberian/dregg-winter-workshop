@@ -104,9 +104,14 @@ impl Purchase {
         let [seed, scope, leaf, worker, buyer, root] = info;
         let native_key = match env::var_os("DREGG_NATIVE_R1") {
             None => None,
-            Some(v) if v == "1" && matches!(mode.as_str(), "managed" | "suffix") => Some(
-                zeroize::Zeroizing::new(blake3::derive_key("Dregg R1 local approval v1", &seed)),
-            ),
+            Some(v) if v == "2" && matches!(mode.as_str(), "managed" | "suffix") => {
+                let mut key = zeroize::Zeroizing::new([0;32]);
+                std::io::stdin().read_exact(key.as_mut())?;
+                if *key == [0;32] || *key == seed {
+                    return Err(std::io::Error::other("missing independent R1 owner key"));
+                }
+                Some(key)
+            }
             _ => return Err(std::io::Error::other("expected managed native R1 funding")),
         };
         let recovering = match env::var_os("DREGG_R1_RECOVER") {
@@ -636,7 +641,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|_| "1".into())
         .parse::<usize>()?;
     assert!(matches!(packed_rows, 1 | 2 | 4 | 8));
-    let worker_bin = env::var_os("DPW_LIVE_WORKER_BIN").ok_or("missing worker")?;
     report!(
         "scope={scope:?} security={:?} packed_rows={packed_rows}",
         cfg_run.security
@@ -727,7 +731,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     eprintln!("R1 incomplete group {tick}, no new voucher");
                     std::process::exit(79);
                 }
-                if tick == 4 {
+                if dreggference_node::paid_service::r1_group::plan(buyer.payer.terms(), tick)?.terminal {
                     let dir = PathBuf::from(env::var_os("BUYER_OUTBOX").unwrap());
                     let pin = env::var_os("BUYER_RESULT_PIN")
                         .map(PathBuf::from)
@@ -845,7 +849,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let n = env::var("POOL5_PORT")?.parse::<u16>()?;
         (None, format!("127.0.0.1:{n}"))
     } else {
-        let mut command = Command::new(worker_bin);
+        let mut command = Command::new(env::var_os("DPW_LIVE_WORKER_BIN").ok_or("missing worker")?);
         if env::var_os("CPU_WORKER").is_some() {
             command.arg("--no-gpu");
         }

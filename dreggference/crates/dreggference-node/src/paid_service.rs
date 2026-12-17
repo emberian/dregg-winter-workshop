@@ -7,6 +7,8 @@ pub mod compact;
 pub mod r1;
 #[cfg(unix)]
 pub mod r1_group;
+#[cfg(unix)]
+pub mod r1_link;
 mod client;
 mod collection;
 mod job;
