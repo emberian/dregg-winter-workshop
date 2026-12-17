@@ -89,12 +89,10 @@ fn register_four(first: Book) -> Cycle {
 /// descriptors and the first book accepts both, and a Step takes the
 /// four-child receipt as its child.
 ///
-/// Not run by default: the four-child key's transcript is 4,620 permutation
-/// calls, and a key's tape holds 4,096 until the fresh point carries a
-/// seventeenth transcript power (`Cycle::register_tree_with`). Registration
-/// returns that error today.
+/// The fourth key's tape is past the 4,096 permutation calls that sixteen
+/// binary powers of the transcript coordinate index, so the fresh claims
+/// of this registration carry seventeen (`Cycle::transcript_powers`).
 #[test]
-#[ignore = "the four-child key's 4,620 transcript calls exceed the 4,096 a key's tape indexes"]
 fn four_held_payment_nodes_join_under_one_opening() {
     let started = Instant::now();
     let step = StepProgram::from_lean_wprg(PAYMENT_WPRG).unwrap();
@@ -102,6 +100,7 @@ fn four_held_payment_nodes_join_under_one_opening() {
     let tree = register_four(FIRST);
     let registered = t.elapsed();
     assert_eq!(tree.shared_arity(), Some(4));
+    assert_eq!(tree.transcript_powers(), 17);
     eprintln!(
         "four children: registered in {registered:?}: step key dimensions {:?}, links {:?}, free hash rows {}, free table bits {}",
         tree.dimensions(),
@@ -238,6 +237,7 @@ fn held_payment_nodes_join_under_one_opening() {
     let t = Instant::now();
     let tree = register(FIRST);
     let registered = t.elapsed();
+    assert_eq!((tree.shared_arity(), tree.transcript_powers()), (Some(2), 16));
     let join_program = tree.join_program().unwrap();
     let witness = |book: Book, ops: Ops| {
         let given: Vec<u64> = book.into_iter().chain(ops).collect();
