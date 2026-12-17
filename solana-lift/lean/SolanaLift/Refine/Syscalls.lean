@@ -43,14 +43,19 @@ set_option autoImplicit false
 def restrict (keys : List UInt32) (sys : SyscallHandler) : SyscallHandler := fun key t =>
   if key ∈ keys then sys key t else .halt .syscallAbort t
 
-/-- A restriction that keeps the copy and log keys keeps the symbolic
-    executor's assumption on its handler. -/
-theorem sysOk_restrict {cfg : AgaveConfig} {keys : List UInt32} {sys : SyscallHandler}
-    (h : Decompile.Sym.SysOk cfg sys) (hc : SYS_SOL_MEMCPY ∈ keys) (hl : SYS_SOL_LOG ∈ keys) :
-    Decompile.Sym.SysOk cfg (restrict keys sys) := by
-  refine ⟨fun t hc' hcost hpre => ?_, fun t hc' hcost hpre => ?_⟩
-  · simpa [restrict, hc] using h.memcpy t hc' hcost hpre
-  · simpa [restrict, hl] using h.log t hc' hcost hpre
+/-- A restriction to `keys` keeps the symbolic executor's assumption on the executor keys `ks`
+    it keeps. -/
+theorem sysOk_restrict {cfg : AgaveConfig} {keys ks : List UInt32} {sys : SyscallHandler}
+    (h : Decompile.Sym.SysOkOn ks cfg sys) (hk : ∀ k ∈ ks, k ∈ keys) :
+    Decompile.Sym.SysOkOn ks cfg (restrict keys sys) := by
+  refine ⟨fun hm t hc' hcost hpre => ?_, fun hm t hc' hcost hpre => ?_,
+    fun hm t hc' hcost hpre => ?_, fun hm t hc' hcost hz h1 h2 h4 => ?_,
+    fun hm t hc' hcost hpre => ?_⟩
+  · simpa [restrict, hk _ hm] using h.memcpy hm t hc' hcost hpre
+  · simpa [restrict, hk _ hm] using h.memmove hm t hc' hcost hpre
+  · simpa [restrict, hk _ hm] using h.memset hm t hc' hcost hpre
+  · simpa [restrict, hk _ hm] using h.memcmp hm t hc' hcost hz h1 h2 h4
+  · simpa [restrict, hk _ hm] using h.log hm t hc' hcost hpre
 
 /-- trjitt's machine configuration translates syscall slices as the runtime does for `p`: the same
     stack frame gaps and 4 KiB frames. `ProgRel` gives it for the verified program's
