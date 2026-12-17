@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
 import Dreggference.Finality.SolanaChain
 import PanZk.Solana.BankStep
+import PanZk.Solana.Table
 
 /-!
 # The emitted circuit of one bank proves `SolanaChain.Step`
@@ -379,5 +380,140 @@ theorem stepCircuit_step (s : List Change) (hs : ∀ c ∈ s, c.WF) (hn : s.leng
       le64 (UInt64.ofNat (lamportsOf ((innerOf w 0).drop 32))) ++ (innerOf w 0).drop 40) ++
       serialize (rawOf w (stepCircuitRows s).2))
     rw [← inner_split _ (innerOf_length w)]
+
+/-! ## A step in the circuits' vocabulary
+
+`PanZk.Solana.Table.Step` states one bank over its accounts: a well-formed table (`Table.Ok`), the
+child vector by `Table.advance`, the hash by `bankHash`. It is what the runtime side proves of
+Svm's block execution (`SolanaLift.Consensus.Step`, which cannot import this project), and
+`step_of_table` makes it a `SolanaChain.Step`, deriving Agave's table shape from `Table.Ok`. -/
+
+section Table
+open PanZk.Solana.Table (image_live image_key)
+
+/-- The image a side of a well-formed change holds is live and carries the change's address. -/
+theorem side_live {c : PanZk.Solana.Change} (wf : c.WF) {a : Option Account} (side : a = c.old ∨ a = c.new)
+    (x : Bytes) (h : a.map (image c.key) = some x) : Live x ∧ keyOf x = c.key := by
+  obtain ⟨acc, ha, rfl⟩ := Option.map_eq_some_iff.1 h
+  have awf : acc.WF := by
+    rcases side with rfl | rfl
+    · exact wf.old acc ha
+    · exact wf.new acc ha
+  exact ⟨image_live _ _ wf.key awf, image_key _ _ wf.key⟩
+
+theorem eq_of_key' : ∀ {cs : List PanZk.Solana.Change},
+    (cs.map PanZk.Solana.Change.key).Pairwise (· < ·) → ∀ {g g' : PanZk.Solana.Change},
+    g ∈ cs → g' ∈ cs → g.key = g'.key → g = g'
+  | [], _, _, _, hg, _, _ => by cases hg
+  | c :: rest, p, g, g', hg, hg', e => by
+    rw [List.map_cons, List.pairwise_cons] at p
+    have lt : ∀ h ∈ rest, c.key < h.key := fun h hh => p.1 _ (List.mem_map_of_mem hh)
+    rcases List.mem_cons.1 hg with h1 | h1 <;> rcases List.mem_cons.1 hg' with h2 | h2
+    · rw [h1, h2]
+    · subst h1; exact absurd (e ▸ lt g' h2) (List.lt_irrefl _)
+    · subst h2; exact absurd (e.symm ▸ lt g h1) (List.lt_irrefl _)
+    · exact eq_of_key' p.2 h1 h2 e
+
+theorem sum_side' (cs : List PanZk.Solana.Change) (f : PanZk.Solana.Change → Option Bytes)
+    (i : Fin 1024) :
+    SignedDifference.sum (cs.filterMap f) (SignedDifference.value SolanaChain.L i) =
+      (cs.map fun c => latOpt (f c) i).sum := by
+  induction cs with
+  | nil => rfl
+  | cons c cs ih =>
+    simp only [SignedDifference.sum] at ih ⊢
+    rw [List.filterMap_cons]
+    cases e : f c with
+    | none => simp [latOpt, e, ih]
+    | some x => simp [latOpt, e, ih, SignedDifference.value, SolanaChain.L]
+
+/-- **Agave's shape from a well-formed table.** -/
+theorem shape_of_table {cs : List PanZk.Solana.Change} (ok : PanZk.Solana.Table.Ok cs) :
+    Bank.shape (SolanaChain.delta cs) = true := by
+  have pw := pairwise_of_increasing _ ok.increasing
+  have post_side : ∀ c ∈ cs, ∀ x, c.post = some x → Live x ∧ keyOf x = c.key :=
+    fun c hc x h => side_live (ok.wf c hc) (.inr rfl) x h
+  have pre_side : ∀ c ∈ cs, ∀ x, c.pre = some x → Live x ∧ keyOf x = c.key :=
+    fun c hc x h => side_live (ok.wf c hc) (.inl rfl) x h
+  have ord : ∀ f : PanZk.Solana.Change → Option Bytes,
+      (∀ c ∈ cs, ∀ x, f c = some x → keyOf x = c.key) → Bank.ordered (cs.filterMap f) := by
+    intro f side
+    unfold Bank.ordered
+    rw [List.pairwise_filterMap]
+    rw [List.pairwise_map] at pw
+    refine pw.imp_of_mem (fun {a b} ha hb lt => ?_)
+    intro x hx y hy
+    show keyOf x < keyOf y
+    rw [side a ha x hx, side b hb y hy]
+    exact lt
+  have live : ∀ f : PanZk.Solana.Change → Option Bytes, (∀ c ∈ cs, ∀ x, f c = some x → Live x) →
+      ∀ x ∈ cs.filterMap f, Bank.valid x = true := by
+    intro f hf x hx
+    obtain ⟨c, hc, e⟩ := List.mem_filterMap.1 hx
+    exact valid_of x (hf c hc x e)
+  have notin : ∀ x ∈ cs.filterMap PanZk.Solana.Change.post,
+      x ∉ cs.filterMap PanZk.Solana.Change.pre := by
+    intro x hx hy
+    obtain ⟨g, hg, e⟩ := List.mem_filterMap.1 hx
+    obtain ⟨g', hg', e'⟩ := List.mem_filterMap.1 hy
+    have same := eq_of_key' pw hg hg' ((post_side g hg x e).2.symm.trans (pre_side g' hg' x e').2)
+    subst same
+    have wf := ok.wf g hg
+    apply wf.changed
+    obtain ⟨a, ha, ia⟩ := Option.map_eq_some_iff.1 e'
+    obtain ⟨b, hb, ib⟩ := Option.map_eq_some_iff.1 e
+    have := PanZk.Solana.image_injective wf.key wf.key (wf.old a ha).owner (wf.new b hb).owner
+      (ia.trans ib.symm)
+    rw [ha, hb, this.2]
+  have distinct : ((cs.filterMap PanZk.Solana.Change.pre).map Bank.key ++
+      (cs.filterMap PanZk.Solana.Change.post).map Bank.key).eraseDups.length ≤ cs.length := by
+    have sub : ((cs.filterMap PanZk.Solana.Change.pre).map Bank.key ++
+        (cs.filterMap PanZk.Solana.Change.post).map Bank.key).eraseDups ⊆
+          cs.map PanZk.Solana.Change.key := by
+      intro k hk
+      rw [List.mem_eraseDups, List.mem_append] at hk
+      rcases hk with hk | hk
+      · obtain ⟨x, hx, rfl⟩ := List.mem_map.1 hk
+        obtain ⟨c, hc, e⟩ := List.mem_filterMap.1 hx
+        exact List.mem_map.2 ⟨c, hc, (pre_side c hc x e).2.symm⟩
+      · obtain ⟨x, hx, rfl⟩ := List.mem_map.1 hk
+        obtain ⟨c, hc, e⟩ := List.mem_filterMap.1 hx
+        exact List.mem_map.2 ⟨c, hc, (post_side c hc x e).2.symm⟩
+    have := List.Nodup.length_le_of_subset (nodup_eraseDups _) sub
+    simpa using this
+  have n := ok.size
+  unfold Bank.shape SolanaChain.delta PanZk.Solana.pre PanZk.Solana.post
+  simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, Bool.not_eq_true',
+    decide_eq_true_eq]
+  refine ⟨⟨⟨⟨⟨ord _ (fun c hc x e => (pre_side c hc x e).2),
+    ord _ (fun c hc x e => (post_side c hc x e).2)⟩,
+    live _ (fun c hc x e => (pre_side c hc x e).1)⟩,
+    live _ (fun c hc x e => (post_side c hc x e).1)⟩, fun x hx => ?_⟩, by omega⟩
+  cases h : (cs.filterMap PanZk.Solana.Change.pre).contains x
+  · rfl
+  · exact absurd (List.contains_iff_mem.1 h) (notin x hx)
+
+/-- `SolanaChain.advance` is `Table.advance`. -/
+theorem advance_table (r : Raw) (cs : List PanZk.Solana.Change) :
+    SolanaChain.advance r cs = PanZk.Solana.Table.advance r cs := by
+  funext i
+  apply Fin.ext
+  simp only [SolanaChain.advance, PanZk.Solana.Table.advance, SignedDifference.advance,
+    SignedDifference.net, SolanaChain.delta, PanZk.Solana.pre, PanZk.Solana.post, sum_side',
+    SolanaChain.rawInt, PanZk.Solana.Table.net]
+  have : ((cs.map fun c => latOpt c.post i - latOpt c.pre i).sum) =
+      (cs.map fun c => latOpt c.post i).sum - (cs.map fun c => latOpt c.pre i).sum := by
+    induction cs with
+    | nil => rfl
+    | cons c cs ih => simp only [List.map_cons, List.sum_cons, ih]; omega
+  rw [this]
+
+/-- **A step in the circuits' vocabulary is a step of the chain.** -/
+theorem step_of_table {p c : SolanaChain.State} {b : SolanaChain.Block}
+    (h : PanZk.Solana.Table.Step p.hash p.raw b.signatures b.last b.changes c.hash c.raw) :
+    SolanaChain.Step p b c :=
+  ⟨shape_of_table h.table, h.lastLength, by rw [h.child, advance_table], h.bank⟩
+
+end Table
 
 end Dreggference.Finality.SolanaStep
