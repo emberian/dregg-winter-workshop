@@ -146,4 +146,24 @@ def hidingRowsFrom (cs next : List Candidate) : List Candidate :=
 def hidingRows (n : Nat) (target : Target) : List Candidate :=
   hidingRowsFrom (allCandidates n target) (allCandidates (n + 1) target)
 
+/-! ## The SemVM's small-table rows
+
+`panzk-zkvm` opens a small hiding table under rows of its own (`SMALL_TABLE_ROWS`, Lean
+`SemTurnPlan.semTurnRows`). `smallTableRow n target maxCode` states the rule they follow: among
+schedules with first fold `5..7` at rates `1/16..1/64` without grinding, sized and `HidingPlan.valid`
+(single-stage fibers on the reduced wire), the fewest expected bytes at one claim whose code has at
+most `2^maxCode` symbols. At `maxCode = 23` it returns every Qrom128 row of `SMALL_TABLE_ROWS`
+(`cost-model small-rows`); without the cap, `2^24` bits would open at rate `1/64` in an expected
+175.5 KB against 192.4 KB at the pinned rate `1/32`, on twice the code. -/
+
+def smallTableRow (n : Nat) (target : Target) (maxCode : Nat) : Option (Row × Float) :=
+  let cands := [4, 5, 6].flatMap fun rate =>
+    if n - 6 + rate > maxCode then [] else
+    (sizedRows n target rate 0 [5, 6, 7]).filterMap fun r =>
+      let p : HidingPlan := ⟨⟨r, .merged, if r.folds.length = 1 then .reduced else .full⟩, 16⟩
+      if p.valid then some (r, (p.opening.expectedBytes 1).total) else none
+  cands.foldl (fun acc c => match acc with
+    | none => some c
+    | some a => if c.2 < a.2 then some c else acc) none
+
 end Dsig.Cost
