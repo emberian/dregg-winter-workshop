@@ -299,7 +299,189 @@ theorem output_xorList (st : KeccakState) (l : List UInt8) (hl : l.length = 136)
   output_of_bytes _ _ _ hl fun k hk => by
     rw [byteAt_xorList _ _ _ _ (by omega) hk]; simp [padAt]
 
+/-! ## The sponge as its calls -/
+
+/-- The state before block `j` of the sponge of `m` over `p`. -/
+def stAt (p : KeccakState → KeccakState) (m : List UInt8) : Nat → KeccakState
+  | 0 => {}
+  | j + 1 => p (xorList (stAt p m j) 0 ((m.drop (136 * j)).take 136))
+
+/-- Call `j`'s input: a full block before the last call, the last bytes and the padding in it. -/
+def inAt (p : KeccakState → KeccakState) (m : List UInt8) (d : UInt8) (j : Nat) : KeccakState :=
+  if j < m.length / 136 then xorList (stAt p m j) 0 ((m.drop (136 * j)).take 136)
+  else finalIn (stAt p m j) (m.drop (136 * j)) d
+
+/-- Block `j` as call `j` absorbs it. -/
+def blockAt (m : List UInt8) (d : UInt8) (j : Nat) : List UInt8 :=
+  if j < m.length / 136 then (m.drop (136 * j)).take 136
+  else m.drop (136 * j) ++ padBytes d (m.length % 136)
+
+/-- The sponge's permutation calls `(x, p x)`. -/
+def spongeCalls (p : KeccakState → KeccakState) (m : List UInt8) (d : UInt8) :
+    List (KeccakState × KeccakState) :=
+  (List.range (m.length / 136 + 1)).map fun j => (inAt p m d j, p (inAt p m d j))
+
+theorem length_drop_last (m : List UInt8) : (m.drop (136 * (m.length / 136))).length = m.length % 136 := by
+  rw [List.length_drop]; have := Nat.div_add_mod m.length 136; omega
+
+theorem length_take_block (m : List UInt8) (j : Nat) (h : j < m.length / 136) :
+    ((m.drop (136 * j)).take 136).length = 136 := by
+  have := Nat.div_mul_le_self m.length 136
+  simp only [List.length_take, List.length_drop]; omega
+
+theorem absorbWith_from (p : KeccakState → KeccakState) (m : List UInt8) : ∀ (n j : Nat),
+    j + n = m.length / 136 →
+    absorbWith p (m.drop (136 * j)) (stAt p m j) 0 =
+      (xorList (stAt p m (m.length / 136)) 0 (m.drop (136 * (m.length / 136))),
+        (m.drop (136 * (m.length / 136))).length)
+  | 0, j, h => by
+    rw [Nat.add_zero] at h
+    subst h
+    rw [absorbWith_short p (m.drop (136 * (m.length / 136))) (stAt p m (m.length / 136)) 0
+      (by rw [Nat.zero_add, length_drop_last]; exact Nat.mod_lt _ (by decide))]
+    simp
+  | n + 1, j, h => by
+    have hb := length_take_block m j (by omega)
+    rw [← List.take_append_drop 136 (m.drop (136 * j)), absorbWith_append,
+      absorbWith_full p ((m.drop (136 * j)).take 136) (stAt p m j) 0
+        (fun e => by rw [e] at hb; simp at hb) (by rw [hb]; rfl), List.drop_drop]
+    simp only
+    rw [show 136 * j + 136 = 136 * (j + 1) by omega]
+    exact absorbWith_from p m n (j + 1) (by omega)
+
+/-- **The sponge's digest is its last call's output.** -/
+theorem spongeWith_eq (p : KeccakState → KeccakState) (m : List UInt8) (d : UInt8) :
+    spongeWith p m d 48 = (output (p (inAt p m d (m.length / 136)))).take 48 := by
+  have h := absorbWith_from p m (m.length / 136) 0 (by omega)
+  simp only [Nat.mul_zero, List.drop_zero] at h
+  unfold spongeWith
+  rw [show (stAt p m 0) = {} from rfl] at h
+  rw [h]
+  simp only
+  rw [squeezeWith_bytes _ _ _ _ (by decide), output_eq, ← List.map_take, List.take_range]
+  unfold inAt
+  simp only [Nat.lt_irrefl, ↓reduceIte, Nat.zero_add]
+  rfl
+
+theorem blockAt_lt (m : List UInt8) (d : UInt8) (j : Nat) (h : j < m.length / 136) :
+    blockAt m d j = (m.drop (136 * j)).take 136 := by unfold blockAt; simp [h]
+
+theorem length_blockAt (m : List UInt8) (d : UInt8) (j : Nat) (h : j ≤ m.length / 136) :
+    (blockAt m d j).length = 136 := by
+  unfold blockAt
+  split
+  · exact length_take_block m j (by assumption)
+  · have hj : j = m.length / 136 := by omega
+    subst hj
+    rw [List.length_append, length_drop_last, length_padBytes _ _ (Nat.mod_lt _ (by decide))]
+    have := Nat.mod_lt m.length (show 136 > 0 by decide); omega
+
+theorem output_inAt (p : KeccakState → KeccakState) (m : List UInt8) (d : UInt8) (j : Nat)
+    (h : j ≤ m.length / 136) :
+    output (inAt p m d j) = List.zipWith (· ^^^ ·) (output (stAt p m j)) (blockAt m d j) ∧
+      capacity (inAt p m d j) = capacity (stAt p m j) := by
+  unfold inAt blockAt
+  by_cases hj : j < m.length / 136
+  · simp only [hj, ↓reduceIte]
+    exact ⟨output_xorList _ _ (length_take_block m j hj),
+      capacity_xorList _ _ _ (by rw [Nat.zero_add, length_take_block m j hj]; exact Nat.le_refl _)⟩
+  · have hj' : j = m.length / 136 := by omega
+    simp only [hj, ↓reduceIte]
+    subst hj'
+    have hr := length_drop_last m
+    have hlt : (m.drop (136 * (m.length / 136))).length < 136 := by rw [hr]; exact Nat.mod_lt _ (by decide)
+    refine ⟨?_, capacity_finalIn _ _ _ hlt⟩
+    rw [output_finalIn _ _ _ hlt, hr]
+
+theorem find?_of_unique {α : Type} (P : α → Bool) (e : α) : ∀ (log : List α), e ∈ log → P e = true →
+    (∀ e' ∈ log, P e' = true → e' = e) → log.find? P = some e
+  | [], he, _, _ => absurd he (List.not_mem_nil)
+  | a :: l, he, hP, hu => by
+    by_cases ha : P a = true
+    · rw [List.find?_cons_of_pos ha, hu a List.mem_cons_self ha]
+    · rw [List.find?_cons_of_neg ha]
+      have hne : a ≠ e := fun h => ha (h ▸ hP)
+      exact find?_of_unique P e l ((List.mem_cons.mp he).resolve_left (Ne.symm hne)) hP
+        fun e' h' => hu e' (List.mem_cons_of_mem _ h')
+
+theorem findSome?_of_unique {α β : Type} (f : α → Option β) (e : α) (v : β) : ∀ (log : List α),
+    e ∈ log → f e = some v → (∀ e' ∈ log, (f e').isSome = true → e' = e) → log.findSome? f = some v
+  | [], he, _, _ => absurd he (List.not_mem_nil)
+  | a :: l, he, hf, hu => by
+    cases ha : f a with
+    | some w =>
+      have hae : a = e := hu a List.mem_cons_self (by rw [ha]; rfl)
+      simp only [List.findSome?_cons, ha]
+      rw [hae, hf] at ha
+      exact ha.symm
+    | none =>
+      simp only [List.findSome?_cons, ha]
+      have hne : a ≠ e := fun h => by rw [h, hf] at ha; cases ha
+      exact findSome?_of_unique f e v l ((List.mem_cons.mp he).resolve_left (Ne.symm hne)) hf
+        fun e' h' => hu e' (List.mem_cons_of_mem _ h')
+
+theorem xorBytes_zipWith : ∀ (a b : List UInt8), a.length = b.length →
+    xorBytes (List.zipWith (· ^^^ ·) a b) a = b
+  | [], [], _ => rfl
+  | x :: a, y :: b, h => by
+    simp only [List.zipWith_cons_cons, xorBytes] at h ⊢
+    rw [show (x ^^^ y) ^^^ x = y by rw [UInt8.xor_comm x y, UInt8.xor_assoc, UInt8.xor_self, UInt8.xor_zero]]
+    have := xorBytes_zipWith a b (by simpa using h)
+    unfold xorBytes at this
+    rw [this]
+  | [], _ :: _, h => by simp at h
+  | _ :: _, [], h => by simp at h
+
+/-- **The chain of calls walks back to the blocks**, when no two calls in the log have the same
+output capacity. -/
+theorem chainBack_inAt [H : Permutation] (log : Log) (m : List UInt8) (d : UInt8)
+    (hin : ∀ c ∈ spongeCalls H.perm m d, c ∈ log)
+    (hcap : ∀ e ∈ log, ∀ e' ∈ log, capacity e.2 = capacity e'.2 → e = e') :
+    ∀ j, j ≤ m.length / 136 →
+      chainBack log j (inAt H.perm m d j) = some ((List.range (j + 1)).map (blockAt m d))
+  | 0, h => by
+    obtain ⟨ho, hc⟩ := output_inAt H.perm m d 0 h
+    unfold chainBack
+    rw [hc]
+    simp only [stAt, capacity_empty, beq_self_eq_true, ↓reduceIte, ho, output_empty]
+    rw [← length_blockAt m d 0 h, zipWith_zero_xor]
+    rfl
+  | j + 1, h => by
+    obtain ⟨ho, hc⟩ := output_inAt H.perm m d (j + 1) h
+    have hst : stAt H.perm m (j + 1) = H.perm (inAt H.perm m d j) := by
+      show H.perm _ = H.perm _
+      unfold inAt; simp [show j < m.length / 136 by omega]
+    have hmem : (inAt H.perm m d j, H.perm (inAt H.perm m d j)) ∈ log :=
+      hin _ (List.mem_map.mpr ⟨j, List.mem_range.mpr (by omega), rfl⟩)
+    have hfind : log.find? (fun e => capacity e.2 == capacity (inAt H.perm m d (j + 1))) =
+        some (inAt H.perm m d j, H.perm (inAt H.perm m d j)) :=
+      find?_of_unique _ _ log hmem (by rw [hc, hst]; simp)
+        fun e' he' hp => hcap e' he' _ hmem (by rw [beq_iff_eq] at hp; rw [hp, hc, hst])
+    unfold chainBack
+    rw [hfind]
+    simp only
+    rw [chainBack_inAt log m d hin hcap j (by omega), Option.map_some, ho, hst,
+      xorBytes_zipWith _ _ (by rw [length_output, length_blockAt m d _ h]), List.range_succ,
+      List.map_append]
+    simp [List.range_succ]
+
+theorem flatten_take_blocks (m : List UInt8) (d : UInt8) : ∀ n, n ≤ m.length / 136 →
+    ((List.range n).map (blockAt m d)).flatten = m.take (136 * n)
+  | 0, _ => by simp
+  | n + 1, h => by
+    rw [List.range_succ, List.map_append, List.flatten_append, flatten_take_blocks m d n (by omega)]
+    simp only [List.map_cons, List.map_nil, List.flatten_cons, List.flatten_nil, List.append_nil]
+    rw [blockAt_lt m d n (by omega), show 136 * (n + 1) = 136 * n + 136 by omega, List.take_add]
+
+theorem flatten_blocks (m : List UInt8) (d : UInt8) :
+    ((List.range (m.length / 136 + 1)).map (blockAt m d)).flatten = m ++ padBytes d (m.length % 136) := by
+  rw [List.range_succ, List.map_append, List.flatten_append, flatten_take_blocks m d _ (Nat.le_refl _)]
+  simp only [List.map_cons, List.map_nil, List.flatten_cons, List.flatten_nil, List.append_nil]
+  unfold blockAt
+  simp only [Nat.lt_irrefl, ↓reduceIte]
+  rw [← List.append_assoc, List.take_append_drop]
+
 #assert_std_axioms byte_xor getLane_xorLane byteAt_xorByteKs output_eq byteAt_xorList absorbWith_full
-  byteAt_finalIn output_finalIn
+  byteAt_finalIn output_finalIn spongeWith_eq chainBack_inAt flatten_blocks
 
 end Dsig.Spine.OpeningExtractHonest
