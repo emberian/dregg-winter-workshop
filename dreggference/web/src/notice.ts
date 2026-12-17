@@ -16,11 +16,12 @@ export function mountNotice(root: HTMLElement): () => void {
       <header class="ac-title">
         <div>
           <h1>Check a receipt</h1>
-          <p>Checks run on this device. No upload or wallet connection.</p>
+          <p>A receipt is a signed file describing a purchase. The check shows which of its statements the file proves
+            and which rest on its signer's word. It runs on this device; nothing is uploaded and no wallet connects.</p>
         </div>
         <div>
-          <a href="${window.DREGG_FILES ? "#protocol" : "#activity"}">${window.DREGG_FILES ? "Workshop" : "Pool activity"}</a>
-          <a href="#buy/native">Native Compute</a>
+          <a href="#protocol/inference/full">A recorded purchase</a>
+          <a href="#buy/native">Compute on your machine</a>
         </div>
       </header>
       <div class="receipt-kinds" role="group" aria-label="Receipt type">

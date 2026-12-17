@@ -41,12 +41,19 @@ export async function serveDemo({gateway,tmp,wasmDirectory,pin,lease}) {
   const plugins=[];
   if(lease) {
     writeFileSync(join(tmp,"inference-deployment.json"),JSON.stringify(lease.manifest));
+    writeFileSync(join(publicDir,"inference-deployment.json"),JSON.stringify(lease.manifest));
     plugins.push({name:"local-escrow",enforce:"pre",load(id){
       if (id.endsWith("/src/flows/eth-service-pins.json")) return JSON.stringify(lease.pins);
     }});
   }
+  // The site talks to this Anvil deployment; the build pins its record (scripts/site-deployment.ts).
+  const record=JSON.parse(readFileSync(join(publicDir,"ethereum-deployment.json"),"utf8"));
+  const description=join(tmp,"network.json");
+  writeFileSync(description,JSON.stringify({schema:"dreggfi-network/1",network:"local-anvil",
+    solana:JSON.parse(readFileSync("ops/network/devnet.json","utf8")).solana,
+    ethereum:{chain_id:record.chainId,vault:record.vault,verifier:record.verifier,...(lease&&{inference_escrow:lease.manifest.escrow})}}));
+  process.env.VITE_DREGG_NETWORK=description;
   await build({plugins,logLevel:"error",publicDir,cacheDir:join(tmp,"cache"),
-    define:{"import.meta.env.VITE_ETHEREUM_DEPLOYMENT_SHA256":JSON.stringify(pin)},
     build:{outDir,emptyOutDir:true}});
   if (lease) await (await import("./fi-local-lease.mjs")).localBuyer(lease.pins,outDir);
   const node=spawn(gateway,["--local-wallet",outDir],{stdio:["ignore","pipe","inherit"]});

@@ -1,5 +1,30 @@
-import { defineConfig } from "vite";
+import { defineConfig, loadEnv, type Plugin } from "vite";
 import solid from "vite-plugin-solid";
+import { SITE_MODULE, descriptionPath, siteModule } from "./scripts/site-deployment.ts";
+
+// `VITE_DREGG_NETWORK` names the network description the site talks to
+// (default devnet); see scripts/site-deployment.ts.
+function siteDeployment(): Plugin {
+  let root = ".", publicDir = "public", source = "devnet";
+  return {
+    name: "dregg-site",
+    configResolved(config) {
+      root = config.root;
+      if (!config.publicDir) throw new Error("The site build needs a public directory");
+      publicDir = config.publicDir;
+      const env = loadEnv(config.mode, typeof config.envDir === "string" ? config.envDir : root, "VITE_DREGG_");
+      source = env.VITE_DREGG_NETWORK || "devnet";
+    },
+    resolveId: name => name === SITE_MODULE ? "\0" + SITE_MODULE : undefined,
+    load(name) {
+      if (name !== "\0" + SITE_MODULE) return;
+      return siteModule(descriptionPath(root, source), publicDir, path => {
+        this.addWatchFile(path);
+        return this.fs.readFile(path);
+      });
+    },
+  };
+}
 
 // Cross-origin isolation: `SharedArrayBuffer`, and with it the threaded prover, exists only in a
 // page served with both headers. Production sets the same pair at the edge.
@@ -10,7 +35,7 @@ const crossOriginIsolation = {
 
 let vaultPublicDir = "public";
 export default defineConfig({
-  plugins: [solid({ hot: false }), {
+  plugins: [solid({ hot: false }), siteDeployment(), {
     name: "pin-vault-modules",
     apply: "build",
     configResolved(config) {

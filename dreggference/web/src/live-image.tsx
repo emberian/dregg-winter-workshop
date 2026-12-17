@@ -109,12 +109,8 @@ function ImageDesk(props:{initial:string;position:number}){
     const name=view&&pos===undefined ? (route?.[2]??id) : id;
     const hash=linkTo(name,pos)+view;
     if(location.hash===hash)return;
+    // History updates keep playback in place and don't fire hashchange.
     history[replace?"replaceState":"pushState"](null,"",hash);
-    // History updates keep playback in place and don't fire hashchange. Only
-    // chain-specific objects should retarget the shell's settlement links.
-    const network=viewId(id)==="sepolia"?"ethereum":
-      id.startsWith("tx/")||id==="pool"||id.startsWith("live/")?"solana":undefined;
-    if(network)document.dispatchEvent(new CustomEvent("dregg-image-network",{detail:{network}}));
   };
   function showWiring(next:boolean,back=copper()){
     if (next===related() && back===copper()) return;
@@ -318,7 +314,7 @@ function ImageDesk(props:{initial:string;position:number}){
   const current=()=>{version();return labelFor(origin());};
   return <section class="im-view" aria-label="Computation image">
     <div class="im-bar">
-      <h1>Image</h1>
+      <h1>Walkthroughs</h1>
       <div class="im-selection">
         <select aria-label="Computation" value={origin()} onChange={e=>void load(e.currentTarget.value)}>
           <For each={entries}>{entry=><option value={entry[0]} selected={entry[0]===origin()}>{entry[1]}</option>}</For>

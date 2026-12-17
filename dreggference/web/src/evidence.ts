@@ -12,6 +12,7 @@ import { hasCapturedProofs, proofKey, proofAsset as asset, capturedProofs, FUNDE
 import { DreggFiApi } from "./api";
 import type { Archive } from "./stage";
 import { replay } from "./replay-proof";
+import { solanaDeployment } from "./site";
 
 export type Evidence = { active?: Deployment; paths?: Capture["path"][] } &
   Pick<Capture, "transaction" | "pool"> & Partial<Pick<Capture, "path" | "leaf" | "history">>;
@@ -225,7 +226,7 @@ async function capture(sig: string) {
 }
 
 async function rpc<T>(method: string, ...params: unknown[]): Promise<T> {
-  const response = await fetch("https://api.devnet.solana.com", {
+  const response = await fetch(solanaDeployment().rpc, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),

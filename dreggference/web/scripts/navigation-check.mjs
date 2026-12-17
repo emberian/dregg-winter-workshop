@@ -16,11 +16,25 @@ try {
     return route.abort();
   });
   page.setDefaultTimeout(14000);
+  await page.goto(site);
+  await page.locator(".hm-cards").waitFor();
+  const tabs=page.locator(".df-tabs");
+  const main=page.locator(".df-nav");
+  assert.deepEqual(await main.locator("a").allTextContents(),["Wallet","Compute","Verify","Agent","Activity","Workshop"]);
+  assert.equal(await page.locator(".hm-card").count(),4);
+  assert.equal(await tabs.isHidden(),true);
+  for (const [section,expected] of [["#verify",["Receipt","Solana transaction","Ethereum proofs","Chain finality"]],
+      ["#activity",["Solana Devnet","Ethereum Sepolia","Deployment"]],["#buy",["Solana Devnet","Ethereum Sepolia","On your machine"]]]) {
+    await page.goto(site+section);
+    await tabs.waitFor();
+    assert.deepEqual((await tabs.locator("a").allTextContents()).map(t=>t.replace(/\d+$/,"")),expected);
+  }
+  await page.goto(site+"#activity/receipts");
+  await page.locator(".receipt-hub").waitFor();
+  assert.equal(new URL(page.url()).hash,"#verify");
+  assert.equal(await main.locator("[aria-current]").textContent(),"Verify");
   await page.goto(site+"#lab");
   await page.locator(".lab-picker").waitFor({state:"attached"});
-  const tabs=page.locator(".ws-tabs");
-  const main=page.locator(".df-nav");
-  assert.deepEqual(await main.locator("a").allTextContents(),["Wallet","Compute","Activity","Explorer","Image","Workshop"]);
   const link=name=>tabs.getByRole("link",{name,exact:true});
   await link("Recorded runs").click();
   await page.locator(".pr-list").waitFor();
@@ -65,5 +79,5 @@ try {
   }
   await page.locator("#df-jump").waitFor({state:"hidden"});
   assert.deepEqual(errors,[]);
-  console.log("Workshop tabs, 20 runs, 10 cases, filtered jump links, history and 14 header widths passed");
+  console.log("Home, section tabs, old receipt address, Workshop tabs, 20 runs, 10 cases, filtered jump links, history and 14 header widths passed");
 } finally {await browser.close()}

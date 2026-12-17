@@ -40,20 +40,19 @@ code,kbd,pre {font-family:var(--mono)}
 .df-top {background:var(--panel);border-bottom:1px solid var(--rule)}
 .df-top-inner, #desk-page, .df-footer {width:min(1280px,100% - clamp(36px,8vw,132px)); margin-inline:auto}
 .df-top-inner {display:flex;align-items:center;min-height:68px;gap:clamp(26px,4vw,60px)}
-.df-top a, .df-footer a, .df-subnav a {color:inherit;text-decoration:none;white-space:nowrap}
+.df-top a, .df-footer a {color:inherit;text-decoration:none;white-space:nowrap}
 .df-brand {font-size:23px;letter-spacing:-1.15px;font-weight:700;display:flex;align-items:center;gap:9px}
-.df-nav, .df-end,.df-end a,.df-footer,.df-footer nav,.df-subnav {display:flex;align-items:center}
-.df-nav,.df-subnav {gap:clamp(18px,2vw,32px);align-self:stretch}
-.df-nav a,.df-subnav a {font-size:14px;letter-spacing:-.23px;color:var(--muted);align-content:center;height:100%;border-bottom:2px solid transparent;padding-top:2px;font-weight:500}
-.df-top a:hover,.df-footer a:hover,.df-nav a[aria-current],.df-subnav a[aria-current],.df-subnav a:hover {color:var(--blue)}
-.df-nav a[aria-current],.df-subnav a[aria-current] {border-color:var(--blue);font-weight:620}
+.df-nav, .df-end,.df-end a,.df-footer,.df-footer nav {display:flex;align-items:center}
+.df-nav {gap:clamp(18px,2vw,32px);align-self:stretch}
+.df-nav a {font-size:14px;letter-spacing:-.23px;color:var(--muted);align-content:center;height:100%;border-bottom:2px solid transparent;padding-top:2px;font-weight:500}
+.df-top a:hover,.df-footer a:hover,.df-nav a[aria-current] {color:var(--blue)}
+.df-nav a[aria-current] {border-color:var(--blue);font-weight:620}
 .df-end {margin-left:auto;gap:22px;font-size:13px;font-weight:500}
 .df-end a {gap:7px}
-.df-chain select {font:inherit;background:var(--panel);color:var(--ink);border:1px solid var(--control-border);padding:7px;border-radius:5px;max-width:164px}
 @media (max-width:1180px){.df-top-inner{gap:16px}.df-nav{gap:17px}.df-end{gap:12px}}
 @media (max-width:1050px){.df-top-inner{gap:0}}
-@media (max-width:470px){#account-state span{display:none}.df-end{gap:6px}.df-chain select{max-width:135px;padding:6px 2px}#account-state{padding-left:7px}}
-@media (max-width:360px){.df-chain select{max-width:128px;font-size:11px}.df-theme{width:18px}.df-end{gap:4px}.df-brand{gap:4px;font-size:19px}}
+@media (max-width:470px){#account-state span{display:none}.df-end{gap:6px}#account-state{padding-left:7px}}
+@media (max-width:360px){.df-theme{width:18px}.df-end{gap:4px}.df-brand{gap:4px;font-size:19px}}
 #account-state {border-left:1px solid var(--rule);padding:4px 0 4px 18px;color:var(--muted)}
 #account-state[data-open] {color:var(--positive)}
 #account-state[data-open] svg {display:none}
@@ -61,7 +60,6 @@ code,kbd,pre {font-family:var(--mono)}
 #desk-page {flex:1;min-width:0;margin-block:32px 56px;outline:none}
 #desk-message {font:14px/1.6 var(--sans);padding:20px;background:var(--panel);border:1px solid var(--rule);border-radius:6px}
 #desk-message button {margin-left:16px}
-.df-subnav {height:40px;margin:-12px 0 24px;border-bottom:1px solid var(--rule)}
 .df-footer {justify-content:space-between;gap:14px;flex-wrap:wrap;color:var(--muted);font-size:12px;padding-block:18px 23px;border-top:1px solid var(--rule)}
 .df-footer nav {gap:20px}
 @media(max-width:1140px){
@@ -88,11 +86,9 @@ code,kbd,pre {font-family:var(--mono)}
   .df-end {gap:6px}
   #account-state span {display:none}
   #account-state {padding-left:6px}
-  .df-chain select {max-width:151px}
 }
 @media(max-width:360px) {
   .df-theme {width:19px}
-  .df-chain select {max-width:130px}
   .df-brand {font-size:18px;gap:4px}
   .df-brand img {width:21px;height:21px}
 }

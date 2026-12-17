@@ -2,7 +2,7 @@ import "../native-r1.css";
 import { r1Rows } from "./native-r1-plan";
 import { checkDelivery, settlementSummary, verifyReceipt, type Delivery, type Envelope, type Receipt } from "./native-r1-receipt";
 import { exampleKey } from "./native-r1-pin";
-import { viewR1InActivity, type R1Handoff } from "./receipt-handoff";
+import { openR1InVerify, type R1Handoff } from "./receipt-handoff";
 import example from "./native-r1-example.json";
 
 const docs = "https://github.com/emberian/dregg-winter-workshop/blob/main/docs/notes/";
@@ -131,7 +131,7 @@ function view(local: boolean) {
           <div class="cp-line">
             <h2>Receipt checks</h2>
             <div class="cp-row">
-              <button type="button" data-r1-activity>View in Activity</button>
+              <button type="button" data-r1-verify>Check in Verify</button>
               <button type="button" data-r1-copy>Copy JSON</button>
               <button type="button" data-r1-download>Download receipt</button>
             </div>
@@ -155,7 +155,7 @@ function view(local: boolean) {
       <div class="cp-links">
         ${"DREGG_FILES" in window ? "" : '<a href="#lab/roles/projection">Try one projection</a>'}
         <a href="#protocol/inference/full">Follow a purchase</a>
-        <a href="#activity/receipts">Check a signed replay notice</a>
+        <a href="#verify">Check a signed replay notice</a>
       </div>
     </aside>
     ${local ? "" : launcher()}
@@ -419,8 +419,8 @@ export function mountNativeR1(root: HTMLElement) {
     void readReceipt();
   };
   pin.oninput = () => { reset("Check a signed receipt"); };
-  get("[data-r1-activity]").onclick = () => {
-    if (verified && !proof.hidden) viewR1InActivity(verified);
+  get("[data-r1-verify]").onclick = () => {
+    if (verified && !proof.hidden) openR1InVerify(verified);
   };
   get("[data-r1-copy]").onclick = () => void copy(json, get("[data-r1-proof] [role=status]"));
   get("[data-r1-download]").onclick = () => {

@@ -393,7 +393,7 @@ class ProtocolLab {
       const section = h("div", {}, h("h2", { class: "lab-label" }, group));
       const options = h("optgroup", { label: group });
       for (const { path, label, description } of labTools.filter(tool => tool.group === group)) {
-        const link = h("a", { href: `#lab/${path}`, title: description }, toolIcon(path), label);
+        const link = h("a", { href: path === "poa" ? "#agent" : `#lab/${path}`, title: description }, toolIcon(path), label);
         this.tools.set(path, { link, build: () => panels[path](label) });
         section.append(link);
         options.append(h("option", { value: path }, label));

@@ -95,7 +95,10 @@ function archive(root: HTMLElement, recovering: boolean, selected?:string) {
     ? [...new Set(restore.map((r) => r.role))]
     : flows.map((flow) => flow.title);
   root.innerHTML = `
-    ${hosted ? "" : `<div class="pr-head">
+    ${hosted ? `<div class="pr-head"><h1>${recovering ? "Recovery cases" : "Recorded runs"}</h1></div>
+    <p class="pr-muted">${recovering
+      ? "What each participant can still do after an interruption, taken from recorded runs."
+      : "Measured results of earlier experiments, with their events, sources and checks you can rerun here. Nothing on these pages touches a live network."}</p>` : `<div class="pr-head">
       <h1>Workshop</h1>
       <a href="${manual}" target="_blank" rel="noopener">DreggOS Manual ↗</a>
     </div>
@@ -329,7 +332,7 @@ function detail(root: HTMLElement, record: RecordEntry, signal: AbortSignal, rou
       ${hosted ? `<h2>${flow.title}</h2>` : `<h1>${flow.title}</h1>`}
       ${flow.runs.length > 1 ? `<select aria-label="Recorded run">${flow.runs.map((r) =>
         `<option value="${r.id}" ${r === run ? "selected" : ""}>${r.name}</option>`).join("")}</select>` : `<span>${run.name}</span>`}
-      ${document.getElementById("image-view") ? '<button type="button" data-inspect-run>Inspect in Image</button>' : ""}
+      ${document.getElementById("image-view") ? '<button type="button" data-inspect-run>Open walkthrough</button>' : ""}
       <button type="button" data-export>Export JSON ↓</button>
     </div>
     <p class="pr-muted">${flow.environment}</p>

@@ -4,10 +4,9 @@ import { keccak_256 } from "@noble/hashes/sha3.js";
 import { base58ToBytes, bytesToHex, concatBytes, parseBytes32, textBytes } from "./encoding";
 import type { JsonObject } from "./api";
 import type { VaultWasm } from "./vault";
+import { solanaDeployment } from "./site";
 
-export const PROGRAM = "4wrNLFWSEBbQPbPRT6rJYJnd7aULW8V62YgtTBh9UW4a";
-export const VERIFIER = "BjY7RhDXchJM1QKXgnzjV3WWU14EgBDBf9j9ubmTZ1PS";
-export const DEVNET_GENESIS = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
+export const { program: PROGRAM, verifier: VERIFIER, genesis: DEVNET_GENESIS } = solanaDeployment();
 const program = base58ToBytes(PROGRAM);
 
 export function poolScope(id: Uint8Array) {
@@ -27,18 +26,20 @@ export function programAddress(owner: string, ...seeds: Uint8Array[]): Uint8Arra
   throw new Error("Unable to derive the program address.");
 }
 
+// The relay must name the pool this site was built for, not merely some pool.
 export function deployment(status: JsonObject) {
-  if ((status.network !== "devnet" && status.network !== "solana-devnet") ||
+  const { cluster, pool_id } = solanaDeployment();
+  if ((status.network !== cluster && status.network !== "solana-" + cluster) ||
       status.dreggfi_program_id !== PROGRAM || status.dsig_verifier_program_id !== VERIFIER ||
-      typeof status.pool_id !== "string" || typeof status.pool5_pda !== "string" ||
+      status.pool_id !== pool_id || typeof status.pool5_pda !== "string" ||
       !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(status.pool5_pda)) {
-    throw new Error("Relay has not identified a supported Devnet Pool5 deployment.");
+    throw new Error("The relay serves a different deployment from the one this page was built for.");
   }
-  const id = parseBytes32(status.pool_id, "Pool ID");
+  const id = parseBytes32(pool_id, "Pool ID");
   const scope = bytesToHex(poolScope(id));
   const address = programAddress(PROGRAM, textBytes("drgpool5"), id);
   if (scope !== status.pool_scope || bytesToHex(address) !== bytesToHex(base58ToBytes(status.pool5_pda))) {
-    throw new Error("The Pool5 address or scope differs from its Devnet deployment.");
+    throw new Error("The relay's pool address or scope differs from this deployment.");
   }
   return { id, scope, address: status.pool5_pda };
 }

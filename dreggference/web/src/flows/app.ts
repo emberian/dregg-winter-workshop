@@ -13,17 +13,18 @@ const views = {
 };
 let dispose: (() => void) | undefined;
 function route() {
-  const hash = location.hash.slice(1);
-  const page = hash === "activity/receipts" ? "network" : hash === "buy/native" ? "buy"
+  // Same addresses as the hosted application; #activity/receipts is its old name.
+  const hash = location.hash.slice(1) === "activity/receipts" ? "verify" : location.hash.slice(1);
+  const page = hash === "verify" ? "network" : hash === "buy/native" ? "buy"
     : hash === "buy" || hash === "network" ? hash : "protocol";
   dispose?.();
   dispose = undefined;
   for (const [id, root] of Object.entries(views)) root.hidden = id !== page;
   for (const a of document.querySelectorAll<HTMLAnchorElement>(".df-nav a")) {
-    if (a.hash === "#" + (hash === "activity/receipts" ? hash : page)) a.setAttribute("aria-current", "page");
+    if (a.hash === "#" + (hash === "verify" ? hash : page)) a.setAttribute("aria-current", "page");
     else a.removeAttribute("aria-current");
   }
-  if (hash === "activity/receipts") dispose = mountNotice(views.network);
+  if (hash === "verify") dispose = mountNotice(views.network);
   else if (hash === "buy/native") dispose = mountNativeR1(views.buy);
   else if (page === "buy") dispose = mountService(views.buy);
   else if (page === "network") mountNetwork(views.network);

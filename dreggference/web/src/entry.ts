@@ -1,6 +1,8 @@
 import instruments from "./instruments.svg?raw";
 import {warmWorkshop} from "./finder";
 import { DreggFiApi, configuredApiBase } from "./api";
+import { LOCAL, SITE, ethereumName, solanaName } from "./site";
+import homeStyle from "./home.css?url";
 import walletStyle from "./styles.css?url";
 import computeStyle from "./compute.css?url";
 import ethActivityStyle from "./ethereum-activity.css?url";
@@ -16,7 +18,6 @@ document.body.insertAdjacentHTML("afterbegin",instruments);
 const manuals = new URL("../../../docs/manual/dregg-manual.pdf", import.meta.url);
 const el = (id: string) => document.getElementById(id)!;
 (el("book") as HTMLAnchorElement).href = manuals.href;
-(el("ws-manual") as HTMLAnchorElement).href = manuals.href;
 
 const styles = new Map<string, Promise<void>>();
 function sheet(href: string) {
@@ -37,37 +38,103 @@ function sheet(href: string) {
   return styles.get(href)!;
 }
 
+// Each view is one mounted page; each section is one entry of the main
+// navigation and owns the tabs shown above its views.
 const groups = {
-  account: ["Wallet", walletStyle],
-  "ethereum-wallet": ["Sepolia wallet", ethereumWalletStyle],
+  home: ["Home", homeStyle],
+  account: ["Solana wallet", walletStyle],
+  "ethereum-wallet": ["Ethereum wallet", ethereumWalletStyle],
   compute: ["Compute", computeStyle],
+  receipt: ["Check a receipt", poolStyle],
+  finality: ["Check chain finality", researchStyle],
   pool: ["Activity", poolStyle],
-  explorer: ["Solana explorer", receiptStyle],
-  image: ["Image", imageStyle],
-  ethereum: ["Ethereum", ethStyle],
-  lab: ["Workshop · Tools", labStyle],
-  protocol: ["Workshop · Recorded runs", researchStyle],
+  explorer: ["Solana transaction", receiptStyle],
+  image: ["Walkthroughs", imageStyle],
+  ethereum: ["Ethereum proofs", ethStyle],
+  lab: ["Workshop tools", labStyle],
+  protocol: ["Recorded runs", researchStyle],
 } as const;
 type View = keyof typeof groups;
-function page(tab: string): View {
+type Section = "home" | "wallet" | "compute" | "verify" | "agent" | "activity" | "workshop";
+type Tab = { hash: string; label: string; icon?: string; count?: number; hidden?: boolean };
+
+const sol = SITE.solana !== undefined, eth = SITE.ethereum !== undefined;
+const sections: Record<Section, Tab[]> = {
+  home: [], agent: [],
+  wallet: [
+    { hash: "#wallet", label: solanaName(), hidden: !sol },
+    { hash: "#sepolia", label: ethereumName(), hidden: !eth },
+  ],
+  compute: [
+    { hash: "#buy", label: solanaName(), hidden: !sol },
+    { hash: "#buy/ethereum", label: ethereumName(), hidden: !SITE.ethereum?.inference_escrow },
+    { hash: "#buy/native", label: "On your machine" },
+  ],
+  verify: [
+    { hash: "#verify", label: "Receipt" },
+    { hash: "#explorer", label: "Solana transaction", hidden: !sol },
+    { hash: "#ethereum", label: "Ethereum proofs" },
+    { hash: "#verify/finality", label: "Chain finality" },
+  ],
+  activity: [
+    { hash: "#activity", label: solanaName(), hidden: !sol },
+    { hash: "#activity/ethereum", label: ethereumName(), hidden: !eth },
+    { hash: "#network", label: "Deployment" },
+  ],
+  workshop: [
+    { hash: "#lab", label: "Tools", icon: "workshop", count: 0 },
+    { hash: "#image", label: "Walkthroughs", icon: "image" },
+    { hash: "#protocol", label: "Recorded runs", icon: "runs", count: 1 },
+    { hash: "#protocol/recover", label: "Recovery cases", icon: "recover", count: 2 },
+  ],
+};
+// The main navigation returns to the tab last opened in each section.
+const lastTab = new Map<Section, string>();
+
+type Place = { view: View; section: Section; tab?: string; eth: boolean };
+function place(path: string): Place {
+  const [tab, id] = path.split("/") as [string, string?];
+  const at = (view: View, section: Section, hash?: string, ethereum = false): Place =>
+    ({ view, section, ...(hash && { tab: hash }), eth: ethereum });
   switch (tab) {
-    case "sepolia": return "ethereum-wallet";
-    case "buy": case "ai": return "compute";
-    case "network": case "activity": return "pool";
-    case "explorer": case "image": case "ethereum": case "lab": case "protocol": return tab;
-    default: return "account";
+    case "home": return at("home", "home");
+    case "sepolia": return at("ethereum-wallet", "wallet", "#sepolia", true);
+    case "buy": case "ai":
+      return id === "native" ? at("compute", "compute", "#buy/native")
+        : id === "ethereum" ? at("compute", "compute", "#buy/ethereum", true) : at("compute", "compute", "#buy");
+    case "verify": return id === "finality" ? at("finality", "verify", "#verify/finality") : at("receipt", "verify", "#verify");
+    case "explorer": return at("explorer", "verify", "#explorer");
+    case "ethereum": return at("ethereum", "verify", "#ethereum", true);
+    case "agent": return at("lab", "agent");
+    case "network": return at("pool", "activity", "#network");
+    case "activity": return id === "ethereum" ? at("pool", "activity", "#activity/ethereum", true) : at("pool", "activity", "#activity");
+    case "image": return at("image", "workshop", "#image", /^sepolia(?:$|%2f)/i.test(id ?? ""));
+    case "lab": return at("lab", "workshop", "#lab");
+    case "protocol": return at("protocol", "workshop", id === "recover" ? "#protocol/recover" : "#protocol");
+    default: return at("account", "wallet", "#wallet");
   }
+}
+
+// Old addresses keep working: the address bar shows where they now live.
+function canonical(hash: string): string {
+  const id = hash.split("/")[0]!;
+  if (["payments", "market", "inference", "authority", "interchain", "recursion"].includes(id)
+      || (id === "swap" && hash.includes("/"))) return "protocol/" + hash;
+  if (hash === "activity/receipts") return "verify";
+  if (hash === "lab/poa") return "agent";
+  const finality = hash.match(/^protocol\/interchain\/sol-eth-paid\/finality(\/[a-z]+)?$/);
+  if (finality) return "verify/finality" + (finality[1] ?? "");
+  return hash;
 }
 
 function current() {
   const query = new URLSearchParams(location.search);
   const hash = location.hash.slice(1);
-  const id = hash.split("/")[0]!;
-  if (["payments", "market", "inference", "authority", "interchain", "recursion"].includes(id)
-      || (id === "swap" && hash.includes("/"))) return "protocol/" + hash;
-  if (/^(wallet|sepolia|receive|send|exit|swap|recover|faucet|ai|buy|network|activity|explorer|image|ethereum|lab|protocol)(\/|$)/.test(hash))
-    return hash;
-  return query.get("lab") === "1" ? "lab" : (query.get("task") || "wallet");
+  const path = canonical(hash);
+  if (path !== hash) history.replaceState(null, "", "#" + path);
+  if (/^(home|wallet|sepolia|receive|send|exit|swap|recover|faucet|ai|buy|verify|agent|network|activity|explorer|image|ethereum|lab|protocol)(\/|$)/.test(path))
+    return path;
+  return query.get("lab") === "1" ? "lab" : (query.get("task") || "home");
 }
 const once = new Map<string, Promise<unknown>>();
 function setup(view: string, fn: () => Promise<unknown>) {
@@ -77,33 +144,19 @@ function setup(view: string, fn: () => Promise<unknown>) {
   }));
   return once.get(view)!;
 }
-const selector = el("settlement-chain") as HTMLSelectElement;
-const native = new Option("Native R1 · Local", "native");
-const nav = (label: string) => document.querySelector<HTMLAnchorElement>(label)!;
-function chooseNetwork(eth: boolean) {
-  selector.value = eth ? "ethereum" : "solana";
-  const wallet = eth ? "#sepolia" : "#wallet";
-  const activity = eth ? "#activity/ethereum" : "#activity";
-  nav(".df-brand").href = nav("[data-view-link=wallet]").href = nav("#account-state").href = wallet;
-  nav("[data-view-link=buy]").href = eth ? "#buy/ethereum" : "#buy";
-  nav("[data-view-link=activity]").href = activity;
-  nav("[data-view-link=explorer]").href = eth ? "#ethereum" : "#explorer";
-  nav("[data-view-link=image]").href = eth ? "#image/sepolia" : "#image";
-  nav("#network-link").href = eth ? activity : "#network";
+
+const chip = el("deployment-chip") as HTMLAnchorElement;
+{
+  const chains = [SITE.solana && solanaName().replace(/^Solana /, ""), SITE.ethereum && ethereumName().replace(/^Ethereum /, "")]
+    .filter(Boolean).join(" · ");
+  const id = SITE.deployment?.id;
+  chip.innerHTML = "<span></span>";
+  chip.querySelector("span")!.textContent = LOCAL ? "Local build" : chains || SITE.network;
+  chip.title = (LOCAL ? "Services on this machine" : "Talking to " + (chains || SITE.network)) + (id ? " · deployment " + id : "");
+  chip.toggleAttribute("data-local", LOCAL);
+  el("df-deployment").textContent = "DreggFi · Test assets only" + (id ? " · Deployment " + id : "");
 }
-document.addEventListener("dregg-image-network", e => {
-  if (selected !== "image") return;
-  chooseNetwork((e as CustomEvent<{network: string}>).detail.network === "ethereum");
-});
-selector.onchange = () => {
-  const eth = selector.value === "ethereum";
-  if (selected === "lab" || selected === "protocol") chooseNetwork(eth);
-  else if (selected === "compute") location.hash = selector.value === "native" ? "buy/native" : eth ? "buy/ethereum" : "buy";
-  else if (selected === "pool") location.hash = eth ? "activity/ethereum" : "activity";
-  else if (selected === "explorer" || selected === "ethereum") location.hash = eth ? "ethereum" : "explorer";
-  else if (selected === "image") location.hash = eth ? "image/sepolia" : "image/transfer";
-  else location.hash = eth ? "sepolia" : "wallet";
-};
+
 async function custody() {
   await setup("account", async () => {
     el("account-view").innerHTML = (await import("./wallet.html?raw")).default;
@@ -112,16 +165,39 @@ async function custody() {
   return import("./main");
 }
 
+const tabStrip = document.querySelector<HTMLElement>(".df-tabs")!;
+function showTabs(section: Section, active?: string) {
+  const tabs = sections[section].filter(t => !t.hidden);
+  tabStrip.hidden = tabs.length < 2;
+  tabStrip.setAttribute("aria-label", section[0]!.toUpperCase() + section.slice(1));
+  tabStrip.replaceChildren(...tabs.map(t => {
+    const a = document.createElement("a");
+    a.href = t.hash;
+    if (t.icon) a.insertAdjacentHTML("afterbegin", `<svg aria-hidden="true"><use href="#wi-${t.icon}"/></svg>`);
+    a.append(t.label);
+    if (t.count !== undefined) {
+      const count = document.createElement("span");
+      count.setAttribute("aria-hidden", "true");
+      count.dataset.wCount = String(t.count);
+      a.append(count);
+    }
+    if (t.hash === active) a.setAttribute("aria-current", "page");
+    return a;
+  }));
+  if (section === "workshop") warmWorkshop();
+}
+
 let generation = 0;
 let release: (() => void) | undefined;
 let selected = "";
+let computeNetwork = "";
 let last = "";
 const openBuyers = new Set<string>();
 function showBuyerSessions() {
   const sessions = document.querySelector<HTMLElement>(".df-sessions")!;
   for (const a of sessions.querySelectorAll<HTMLAnchorElement>("[data-buyer]")) {
     const network = a.dataset.buyer!;
-    a.hidden = !openBuyers.has(network) || (selected === "compute" && network === selector.value);
+    a.hidden = !openBuyers.has(network) || (selected === "compute" && network === computeNetwork);
   }
   sessions.hidden = !sessions.querySelector("a:not([hidden])");
 }
@@ -135,55 +211,40 @@ async function route() {
   const token = ++generation;
   const path = current();
   const [tab, id, reference] = path.split("/") as [string, string?, string?];
-  const view = page(tab);
-  const eth = view === "ethereum-wallet" || view === "ethereum" ||
-    ((view === "pool" || view === "compute") && id === "ethereum") ||
-    (view === "image" && /^sepolia(?:$|%2f)/i.test(id ?? "")) ||
-    (["lab", "protocol"].includes(view) && selector.value === "ethereum");
-  chooseNetwork(eth);
-  if (view === "compute") {
-    selector.add(native);
-    if (id === "native") selector.value = "native";
-  } else native.remove();
+  const { view, section, tab: active, eth } = place(path);
+  if (active) lastTab.set(section, active);
   const root = el(view + "-view");
   const [title, css] = groups[view];
-  const workshop = view === "lab" || view === "protocol";
-  const recovery = view === "protocol" && id === "recover";
-  el("workshop").hidden = !workshop;
-  if (workshop) {
-    warmWorkshop();
-    const section = view === "lab" ? "#lab" : recovery ? "#protocol/recover" : "#protocol";
-    for (const tab of document.querySelectorAll<HTMLAnchorElement>(".ws-tabs a")) {
-      if(tab.hash===section) tab.setAttribute("aria-current","page");
-      else tab.removeAttribute("aria-current");
-    }
-  }
-  document.title = (recovery?"Workshop · Recovery cases":title) + " · DreggFi";
-  el("desk-page").setAttribute("aria-label",document.title.split(" · DreggFi")[0]!);
+  const pageTitle = section === "agent" ? "Agent" : title;
+  document.title = (view === "protocol" && id === "recover" ? "Recovery cases" : pageTitle) + " · DreggFi";
+  el("desk-page").setAttribute("aria-label", document.title.split(" · DreggFi")[0]!);
   const same = selected === view;
   if (!same) {
     for (const dialog of document.querySelectorAll<HTMLDialogElement>("#desk-page dialog[open]")) dialog.close();
   }
   selected = view;
+  computeNetwork = view === "compute" ? (id === "native" ? "native" : eth ? "ethereum" : "solana") : "";
   showBuyerSessions();
+  showTabs(section, active);
   const msg = el("desk-message");
   msg.hidden = true;
   release?.();
   release = undefined;
   for (const name of Object.keys(groups)) el(name + "-view").hidden = true;
-  document.querySelector<HTMLElement>(".df-subnav")!.hidden = !["explorer", "ethereum"].includes(view);
-  for (const a of document.querySelectorAll<HTMLAnchorElement>(".df-nav a,.df-subnav a")) {
-    const target = page(a.hash.slice(1).split("/")[0]!);
-    if (target === view || (workshop && a.dataset.viewLink === "workshop")) {
+  for (const a of document.querySelectorAll<HTMLAnchorElement>(".df-nav a")) {
+    const s = a.dataset.section as Section;
+    const target = lastTab.get(s);
+    if (target) a.href = target;
+    if (s === section) {
       a.setAttribute("aria-current", "page");
-      if (!same && a.closest(".df-nav")) a.scrollIntoView({ block: "nearest", inline: "nearest" });
+      if (!same) a.scrollIntoView({ block: "nearest", inline: "nearest" });
     } else a.removeAttribute("aria-current");
   }
   if (!same || last !== path) window.scrollTo(0, 0);
   last = path;
   const loading = setTimeout(() => {
     if (token === generation) {
-      msg.textContent = "Opening " + title + "…";
+      msg.textContent = "Opening " + pageTitle + "…";
       msg.hidden = false;
     }
   }, 320);
@@ -194,6 +255,11 @@ async function route() {
     msg.hidden = true;
     root.hidden = false;
     switch (view) {
+      case "home": {
+        const { mountHome } = await import("./home");
+        if (token === generation) release = mountHome(root);
+        break;
+      }
       case "account": {
         const api = await custody();
         if (token === generation) api.showSolana(tab === "wallet" && id ? id : tab);
@@ -207,7 +273,7 @@ async function route() {
       case "compute": {
         // Wallet, browser buyer and outbox are session owners. A route
         // change must never abort a funded lease or discard private setup.
-        const network = id === "native" ? "native" : eth ? "ethereum" : "solana";
+        const network = computeNetwork;
         for (const panel of root.querySelectorAll<HTMLElement>(":scope > [data-chain]")) {
           panel.hidden = panel.dataset.chain !== network;
         }
@@ -225,9 +291,9 @@ async function route() {
           const { mountService } = await import("./flows/service");
           const panel = document.createElement("div");
           panel.dataset.chain = network;
-          panel.hidden = selector.value !== network;
+          panel.hidden = computeNetwork !== network;
           root.append(panel);
-          try { mountService(panel, network); }
+          try { mountService(panel, network as "solana" | "ethereum"); }
           catch (error) { panel.remove(); throw error; }
         });
         if (token === generation) {
@@ -235,12 +301,17 @@ async function route() {
         }
         break;
       }
+      case "receipt": {
+        const { mountNotice } = await import("./notice");
+        if (token === generation) release = mountNotice(root);
+        break;
+      }
+      case "finality": {
+        const { mountFinalityPage } = await import("./finality-page");
+        if (token === generation) release = mountFinalityPage(root, reference);
+        break;
+      }
       case "pool": {
-        if (tab === "activity" && id === "receipts") {
-          const { mountNotice } = await import("./notice");
-          if (token === generation) release = mountNotice(root);
-          break;
-        }
         if (eth) {
           const { mountEthActivity } = await import("./ethereum-activity");
           if (token === generation) release = mountEthActivity(root, reference);
@@ -252,7 +323,9 @@ async function route() {
       }
       case "lab": {
         const { mountLab } = await import("./lab");
-        if (token === generation) mountLab(root, new DreggFiApi(configuredApiBase()), path);
+        if (token !== generation) break;
+        root.toggleAttribute("data-solo", section === "agent");
+        mountLab(root, new DreggFiApi(configuredApiBase()), section === "agent" ? "lab/poa" : path);
         break;
       }
       case "protocol": {
@@ -290,7 +363,8 @@ async function route() {
   } catch (error) {
     if (token !== generation) return;
     console.error("View initialization failed", error instanceof Error ? error.name : "");
-    msg.textContent = title + " could not be opened. Check the connection and reload.";
+    msg.textContent = pageTitle + " could not be opened. " + (error instanceof Error && /deployment/.test(error.message)
+      ? error.message : "Check the connection and reload.");
     const reload = document.createElement("button");
     reload.textContent = "Reload";
     reload.onclick = () => location.reload();

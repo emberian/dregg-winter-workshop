@@ -1,5 +1,5 @@
 // The route carries no data. A reload, departure or failed navigation
-// discards this in-memory transfer, and Activity checks the signature again.
+// discards this in-memory transfer, and Verify checks the signature again.
 import type { Envelope } from "./native-r1-receipt";
 
 export type R1Handoff = {
@@ -8,7 +8,7 @@ export type R1Handoff = {
   source: "local" | "example" | "import";
 };
 
-const destination = "#activity/receipts";
+const destination = "#verify";
 let pending: R1Handoff | undefined;
 let deadline: number | undefined;
 
@@ -23,7 +23,7 @@ function checkRoute() {
   if (location.hash !== destination) clear();
 }
 
-export function viewR1InActivity(receipt: R1Handoff) {
+export function openR1InVerify(receipt: R1Handoff) {
   clear();
   const { payload, public_key, signature } = receipt.envelope;
   pending = {

@@ -15,7 +15,7 @@ export DSIG_THREADS=2 CARGO_BUILD_JOBS=2
 set --
 if [[ "${DREGGFI_EVM_P3:-0}" == 1 ]]; then
   set -- --features evm-p3
-elif [[ -n "${VITE_ETHEREUM_DEPLOYMENT_SHA256:-}${DREGGFI_P3_ST_TARGET:-}${DREGGFI_P3_MT_TARGET:-}" ]]; then
+elif [[ -n "${DREGGFI_P3_ST_TARGET:-}${DREGGFI_P3_MT_TARGET:-}" ]]; then
   echo "Use DREGGFI_EVM_P3=1 for the pinned Cargo wallet." >&2
   exit 1
 fi

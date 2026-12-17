@@ -1,5 +1,6 @@
 import { base64ToBytes, bytesToHex } from "./encoding";
 import { checkSwapMemos, pool5JoinSplitMemoHash } from "./pool5-discovery";
+import { solanaTransactionUrl } from "./site";
 
 export type JsonObject = Record<string, unknown>;
 
@@ -253,5 +254,5 @@ export function responseSignature(response: unknown): string | undefined {
 
 export function explorerTransactionUrl(signature: string): string {
   if (!EXPLORER_SIGNATURE.test(signature)) throw new Error("The daemon returned an invalid Solana transaction signature.");
-  return `https://explorer.solana.com/tx/${encodeURIComponent(signature)}?cluster=devnet`;
+  return solanaTransactionUrl(signature);
 }
