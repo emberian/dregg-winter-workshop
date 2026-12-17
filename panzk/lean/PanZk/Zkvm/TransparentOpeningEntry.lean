@@ -299,30 +299,31 @@ theorem openingBook_src1 (r : Row) (desc : List Nat) (o : Nat) :
   simp only [show (openingPlan r).encoding = .merged from rfl]
   rfl
 
-/-- **The open lemma `coins`, from the derivation.** For the book the emitter writes (`hop`,
-`hchk`), in an accepted run over the real sponge (`hder`, `hreg`, `hsel`, `hstatus`), the coins
-the bound verifier draws on the proof the opening's arena holds, from any sponge state whose lanes
-are the 25 words at the arena's state cell, are the arena's copies (`coinsAt`).
+/-- **The opening's transcript chain, from the derivation.** For the book the emitter writes
+(`hop`, `hchk`), in an accepted run over the real sponge (`hder`, `hreg`, `hsel`, `hstatus`), the
+opening's plan passes the emitter's checks and its transcript chain meets `TxCalls` over the real
+sponge from the 25 words at the arena's state cell.
 
 Who discharges the hypotheses: `hop` and `hchk` are how `TransparentEmit.emit` builds and checks
 the book; `hder`, `hreg`, `hsel`, `hstatus` as in `TransparentDuplex.driver_sound_real`. -/
-theorem obligations_coins (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
+theorem opening_chain (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
     (desc : List Nat) (rootPos claimOff : Nat)
     (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
       (stateWord r) (rootWord r) (claimWord r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
     (hchk : bookChecked steps calls op = true)
     (heap : BitVec 64 → BitVec 64 × BitVec 64) (r0 : SRec)
     (hder : BookSem (book steps calls op) heap (realSponge 12 0x1F) r0)
-    (hreg : r0.region = 0#64) (hsel : r0.arg1 = 0#64) (hstatus : r0.status = 0#64)
-    (ks : Dsig.Emit.KeccakState)
-    (hks : ∀ j < 25, (Dsig.Emit.getLaneKs ks j).toBitVec = heapStream heap 0#64 (stateWord r + j)) :
-    Dsig.Spine.BinPcsVerify.coinsBound r (TransparentOpeningSound.arenaProof r heap) (TransparentOpeningSound.resumed ks) =
-      TransparentOpeningSound.coinsAt r (heapStream heap 0#64) := by
+    (hreg : r0.region = 0#64) (hsel : r0.arg1 = 0#64) (hstatus : r0.status = 0#64) :
+    planChecked (openingPlan r) = true ∧ coinsChecked r (openingPlan r) = true ∧ shapeChecked r (openingPlan r) = true ∧
+      TxCalls (realSponge 12 0x1F) heap (openingPlan r).stream (openingPlan r).arena (openingPlan r).chals
+        (BitVec.ofNat 64 (if (openingPlan r).bits = 0 then 0 else 2 ^ (openingPlan r).bits - 1))
+        (BitVec.ofNat 64 (if (openingPlan r).powBits = 0 then 0 else 2 ^ (openingPlan r).powBits - 1))
+        (openingPlan r).lanes ((List.range 25).map fun j => heapStream heap 0#64 (stateWord r + j)) := by
   obtain ⟨-, -, -, f, ret, fuel, hent⟩ := TransparentDuplex.opening_inputs steps calls op rootPos claimOff r.bitVars
     (stateWord r) (rootWord r) (claimWord r) (by rw [hop]) hchk heap 12 0x1F r0 hder hreg hsel hstatus
   obtain ⟨-, -, -, -, -, -, -, -, hoc, hsize, -⟩ := TransparentDuplex.bookChecked_facts steps calls op hchk
   rw [hop] at hoc hsize
-  obtain ⟨hplan, hco, -, hids⟩ := openingChecked_facts _ _ _ _ hoc
+  obtain ⟨hplan, hco, hsh, hids⟩ := openingChecked_facts _ _ _ _ hoc
   have hb := book_opening_at steps calls op (by rw [hop]; exact hids) (by rw [hop]; exact hsize)
   have hlen : 2 ≤ (openingBook r desc (4 + nRegions steps)).srcs.length := by
     have h1 := openingBook_src1 r desc (4 + nRegions steps)
@@ -359,12 +360,91 @@ theorem obligations_coins (steps : List Step) (calls : List (Nat × Bool)) (op :
   obtain ⟨hC, h16, hne, hn, -⟩ := planChecked_facts _ hplan
   have hcalls := SemVmTranscript.txPlan_sound _ heap _ (openingPlan r) (SemVmTranscript.txPlan_table ..)
     (4 + nRegions steps) htx h16 (SemVmTranscript.txPlan_oBase_even ..) hne hn _ r' hder' hreg' harg' hcar' hst'
+  refine ⟨hplan, hco, hsh, ?_⟩
+  have e : (List.range 25).map (fun m => heapStream heap 0#64 (2 * SemVmQueryPhase.spCell (openingPlan r).arena
+      r.folds.length + m)) = (List.range 25).map fun j => heapStream heap 0#64 (stateWord r + j) := rfl
+  rw [← e]
+  exact hcalls
+
+
+/-- **The open lemma `coins`, from the derivation**: from any sponge state whose lanes are the 25
+words at the arena's state cell, the coins the bound verifier draws on the proof the arena holds
+are the arena's copies (`coinsAt`). Hypotheses as `opening_chain`'s. -/
+theorem obligations_coins (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
+    (desc : List Nat) (rootPos claimOff : Nat)
+    (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
+      (stateWord r) (rootWord r) (claimWord r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
+    (hchk : bookChecked steps calls op = true)
+    (heap : BitVec 64 → BitVec 64 × BitVec 64) (r0 : SRec)
+    (hder : BookSem (book steps calls op) heap (realSponge 12 0x1F) r0)
+    (hreg : r0.region = 0#64) (hsel : r0.arg1 = 0#64) (hstatus : r0.status = 0#64)
+    (ks : Dsig.Emit.KeccakState)
+    (hks : ∀ j < 25, (Dsig.Emit.getLaneKs ks j).toBitVec = heapStream heap 0#64 (stateWord r + j)) :
+    Dsig.Spine.BinPcsVerify.coinsBound r (TransparentOpeningSound.arenaProof r heap) (TransparentOpeningSound.resumed ks) =
+      TransparentOpeningSound.coinsAt r (heapStream heap 0#64) := by
+  obtain ⟨hplan, hco, -, hcalls⟩ := opening_chain steps calls op r desc rootPos claimOff hop hchk heap r0 hder hreg hsel
+    hstatus
   refine TransparentOpeningCoins.coins_eq r heap ks _ (fun j hj => ?_) hplan hco hcalls
   show (Dsig.Emit.getLaneKs ks j).toBitVec = _
   rw [hks j hj, List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range hj]
   rfl
 
+open PanZk.Zkvm.TransparentOpeningSound (Obligations verifyBound_of_obligations digestW claimAt extW_congr
+  flatMap_congr arenaProof resumed coinsAt)
+open Dsig.Spine.BinPcsVerify (verifyBound)
+open PanZk.Zkvm.TransparentDuplex (perm stateOf)
+
+/-- **The child's opening, stated on the parent's words.** For the book the emitter writes
+(`bookChecked`), whose binding step is `bindProg (bindPairs ..)` on the opening's state, root and
+claim words of row `r` and whose opening is `openingBook r desc (4 + nRegions steps)` with its plan
+and row, in an accepted run over the real sponge, with `A` and `E` the absorbed and exports
+streams: when the open lemmas hold of the arena (`Obligations`: the nonce, the field half and the
+query phase), the bound verifier accepts the proof the arena holds, against the six words of `A`
+from `rootPos` as the commitment root and the claim the closing step exported (`r.bitVars`
+coordinates and the value, six words apart from `claimOff`), resuming from any sponge state whose
+lanes are the state of the duplex run of `calls` on `A` under Keccak-p[1600, 12]. The proof's
+shape, its coins and the grinding coin come from the derivation (`obligations_shape`,
+`obligations_coins`, `powWord_clear`). Who discharges the hypotheses: `hop` and `hchk` are how
+`TransparentEmit.emit` builds and checks the book; `hder`, `hreg`, `hsel`, `hstatus` as in
+`TransparentDuplex.driver_sound_real`; `hobl` the open lemmas, from the opening's entry
+derivation that `opening_inputs` gives. -/
+theorem opening_accepts (steps : List TransparentEmit.Step) (calls : List (Nat × Bool))
+    (op : TransparentEmit.Opening) (r : Row) (desc : List Nat) (rootPos claimOff : Nat)
+    (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
+      (stateWord r) (rootWord r) (claimWord r)), TransparentOpening.openingBook r desc (4 + TransparentEmit.nRegions steps),
+      openingPlan r, r⟩)
+    (hchk : TransparentEmit.bookChecked steps calls op = true)
+    (heap : BitVec 64 → BitVec 64 × BitVec 64) (r0 : PanZk.Zkvm.SemVmRefine.SRec)
+    (hder : PanZk.Zkvm.SemVmRefine.BookSem (TransparentEmit.book steps calls op) heap (realSponge 12 0x1F) r0)
+    (hreg : r0.region = 0#64) (hsel : r0.arg1 = 0#64) (hstatus : r0.status = 0#64)
+    (hobl : Obligations r heap) (ks : Dsig.Emit.KeccakState)
+    (hks : ∀ j < 25, (Dsig.Emit.getLaneKs ks j).toBitVec =
+      (TransparentDuplex.stateOf (perm 12) calls (heapStream heap (heap r0.arg0).1)).getD j 0#64) :
+    verifyBound r (digestW (heapStream heap (heap r0.arg0).1) rootPos)
+      [claimAt (heapStream heap (heap (r0.arg0 + 1#64)).1) claimOff 6 r.bitVars] (arenaProof r heap)
+      (resumed ks) = .ok () := by
+  obtain ⟨hS, hR, hC, -⟩ := TransparentDuplex.opening_inputs steps calls op rootPos claimOff r.bitVars
+    (stateWord r) (rootWord r) (claimWord r) (by rw [hop]) hchk heap 12 0x1F r0 hder hreg hsel hstatus
+  have hroot : digestW (heapStream heap (heap r0.arg0).1) rootPos = digestW (heapStream heap 0#64) (rootWord r) := by
+    unfold digestW
+    exact flatMap_congr _ _ _ fun i hi => by rw [hR i (List.mem_range.mp hi)]
+  have hclaim : claimAt (heapStream heap (heap (r0.arg0 + 1#64)).1) claimOff 6 r.bitVars =
+      claimAt (heapStream heap 0#64) (claimWord r) 5 r.bitVars := by
+    unfold claimAt
+    congr 1
+    · apply List.map_congr_left
+      intro j hj
+      exact (extW_congr _ _ _ _ fun k hk => (hC j (by have := List.mem_range.mp hj; omega) k hk)).symm
+    · exact (extW_congr _ _ _ _ fun k hk => (hC r.bitVars (Nat.le_refl _) k hk)).symm
+  rw [hroot, hclaim]
+  obtain ⟨hplan, hco, hsh, hcalls⟩ := opening_chain steps calls op r desc rootPos claimOff hop hchk heap r0 hder hreg hsel
+    hstatus
+  exact verifyBound_of_obligations r heap (resumed ks) (TransparentOpeningCoins.obligations_shape r heap hsh)
+    (obligations_coins steps calls op r desc rootPos claimOff hop hchk heap r0 hder hreg hsel hstatus ks
+      fun j hj => by rw [hks j hj, hS j hj])
+    (TransparentOpeningCoins.powWord_clear r heap _ hplan hco hcalls) hobl
+
 #assert_std_axioms openingChecked_facts book_opening_at qpStages_length openingBook_src0 openingBook_src1
-  obligations_coins
+  opening_chain obligations_coins opening_accepts
 
 end PanZk.Zkvm.TransparentOpeningEntry
