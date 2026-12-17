@@ -136,12 +136,6 @@ impl AuthenticatedOpening {
             return Err("SFA1 wiring drift".into());
         }
         let public = pins(state, &op.commitment.root, claim, self.params.bit_vars)?;
-        if std::env::var_os("DWW_SFO1_DIAG").is_some() {
-            let result = a.key.spec.check_witness(
-                &dsig_slab::Bits { layout: &a.key.layout, words: &a.words }, &public,
-            );
-            eprintln!("SFO1 witness diagnostic {result:?}");
-        }
         self.key.prove_values(&public, a.words, seed)
     }
     pub fn verify(
