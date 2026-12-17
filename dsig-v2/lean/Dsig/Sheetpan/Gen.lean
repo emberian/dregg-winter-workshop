@@ -11,8 +11,9 @@ registration and the variables bound by enclosing loops, and its lists are
 built by `Many`: concatenation, a loop over `0 ≤ j < n`, a condition, a
 binding, and a loop that carries state and hands its final state on.
 A template lists items: extension-field regions, word regions (whose forms
-may have as many terms as a parameter says), links, Keccak instances,
-statement words and assignment-only copies (`Dsig.Sheetpan.Item`).
+may have as many terms as a parameter says), links, calls of declared
+coprocessors (Keccak instances among them), statement words and
+assignment-only copies (`Dsig.Sheetpan.Item`).
 
 `Tmpl.piece t ps` is the piece at parameters `ps`. `SPG1` is the byte form
 of a template: `dsig-sheetpan/src/lean_piece.rs` decodes it and evaluates it
@@ -203,6 +204,18 @@ structure TWRegion where
   rows : Many TWRow
   deriving Repr, Inhabited
 
+/-- A call template (`Call`): the coprocessor's name is fixed, the ranges
+    are a list template of `(base, len)`. -/
+structure TCall where
+  seg : Ex
+  tag : String
+  params : List UInt8 := []
+  ins : Many (Ex × Ex)
+  outs : Many (Ex × Ex)
+  stride : Ex := 0
+  count : Ex := 1
+  deriving Repr, Inhabited
+
 structure TPerm where
   seg : Ex
   src : Ex
@@ -210,6 +223,10 @@ structure TPerm where
   stride : Ex := 0
   count : Ex := 1
   deriving Repr, Inhabited
+
+def TPerm.call (p : TPerm) : TCall :=
+  { seg := p.seg, tag := keccakP12, ins := .one (p.src, 25), outs := .one (p.dst, 25),
+    stride := p.stride, count := p.count }
 
 structure TPublish where
   seg : Ex
@@ -220,11 +237,14 @@ inductive TItem where
   | link (l : TLink)
   | region (r : TRegion)
   | word (r : TWRegion)
-  | perm (p : TPerm)
+  | call (c : TCall)
   | publish (p : TPublish)
   | fill (l : TLink)
   | assign (r : TWRegion)
   deriving Repr, Inhabited
+
+/-- Keccak-p instances, as the call they are. -/
+def TItem.perm (p : TPerm) : TItem := .call p.call
 
 /-- A piece template. -/
 abbrev Tmpl := Many TItem
@@ -287,6 +307,11 @@ def TWRegion.inst (ps env : List Nat) (r : TWRegion) : WRegion :=
   { seg := r.seg.eval ps env, laneVars := r.laneVars.eval ps env,
     wordVars := r.wordVars.eval ps env, rows := r.rows.eval TWRow.inst ps env }
 
+def TCall.inst (ps env : List Nat) (c : TCall) : Call :=
+  { seg := c.seg.eval ps env, tag := c.tag, params := c.params,
+    ins := c.ins.eval pairInst ps env, outs := c.outs.eval pairInst ps env,
+    stride := c.stride.eval ps env, count := c.count.eval ps env }
+
 def TPerm.inst (ps env : List Nat) (p : TPerm) : Perm :=
   { seg := p.seg.eval ps env, src := p.src.eval ps env, dst := p.dst.eval ps env,
     stride := p.stride.eval ps env, count := p.count.eval ps env }
@@ -298,10 +323,14 @@ def TItem.inst (ps env : List Nat) : TItem → Item
   | .link l => .link (l.inst ps env)
   | .region r => .region (r.inst ps env)
   | .word r => .word (r.inst ps env)
-  | .perm p => .perm (p.inst ps env)
+  | .call c => .call (c.inst ps env)
   | .publish p => .publish (p.inst ps env)
   | .fill l => .fill (l.inst ps env)
   | .assign r => .assign (r.inst ps env)
+
+/-- A Keccak-p template instantiates to its instances' call. -/
+@[simp] theorem TItem.inst_perm (ps env : List Nat) (p : TPerm) :
+    TItem.inst ps env (.perm p) = .perm (p.inst ps env) := rfl
 
 /-- The piece a template denotes at parameter words `ps`. -/
 def Tmpl.piece (t : Tmpl) (ps : List Nat) : Piece := ⟨t.eval TItem.inst ps []⟩
@@ -412,8 +441,14 @@ def TWRow.put (o : Out) (r : TWRow) : Out :=
 def TWRegion.put (o : Out) (r : TWRegion) : Out :=
   r.rows.put TWRow.put (r.wordVars.put (r.laneVars.put (r.seg.put o)))
 
-def TPerm.put (o : Out) (p : TPerm) : Out :=
-  p.count.put (p.stride.put (p.dst.put (p.src.put (p.seg.put o))))
+/-- A length, then one word per byte. -/
+def putBytes (o : Out) (bs : List UInt8) : Out :=
+  bs.foldl (fun o b => o.push b.toUInt64) (putNat o bs.length)
+
+def TCall.put (o : Out) (c : TCall) : Out :=
+  let o := putBytes (putBytes (c.seg.put o) c.tag.toUTF8.toList) c.params
+  let pair := fun (o : Out) (q : Ex × Ex) => q.2.put (q.1.put o)
+  c.count.put (c.stride.put (c.outs.put pair (c.ins.put pair o)))
 
 def TPublish.put (o : Out) (p : TPublish) : Out :=
   p.pairs.put (fun o q => q.2.put (q.1.put o)) (p.seg.put o)
@@ -422,7 +457,7 @@ def TItem.put (o : Out) : TItem → Out
   | .link l => l.put (o.push 0)
   | .region r => r.put (o.push 1)
   | .word r => r.put (o.push 2)
-  | .perm p => p.put (o.push 3)
+  | .call c => c.put (o.push 3)
   | .publish p => p.put (o.push 4)
   | .fill l => l.put (o.push 5)
   | .assign r => r.put (o.push 6)

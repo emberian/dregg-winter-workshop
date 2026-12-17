@@ -18,9 +18,11 @@ fills that cell with `A * B + C'`, where `C'` is `C` without the term, so no
 piece needs witness code of its own.
 
 Besides extension-field rows a piece holds 64-bit word rows
-`(A & B) ⊕ C = 0` (`StructWordRegion`), Keccak-p instances whose outputs
-the loader computes and the key's Keccak coprocessor checks, statement
-words read from table words, and assignment-only copies.
+`(A & B) ⊕ C = 0` (`StructWordRegion`), calls of declared coprocessors
+(`Call`: instances whose output words the loader computes from their input
+words and the key's coprocessor of that name checks; a Keccak-p instance is
+the call `Perm.call`), statement words read from table words, and
+assignment-only copies.
 
 The meaning of a `Piece` over a field is in `Dsig.Sheetpan.RegionSem`.
 -/
@@ -198,11 +200,32 @@ structure WRegion where
   rows : List WRow := []
   deriving Repr, Inhabited
 
+/-- `count` instances of a declared coprocessor on the words of segment
+    `seg`. `tag` and `params` name the coprocessor; what a name enforces
+    is given to `Call.Holds`, and a key accepts the names it has a
+    coprocessor for. Instance `i < count` reads, for each `(base, len)` of
+    `ins` in order, the `len` words from `base + i <<< stride`; its output
+    words are those of `outs` likewise. The loader writes the output words
+    from the input words at this point of the piece. -/
+structure Call where
+  seg : Nat
+  tag : String
+  params : List UInt8 := []
+  ins : List (Nat × Nat)
+  outs : List (Nat × Nat)
+  stride : Nat := 0
+  count : Nat := 1
+  deriving Repr, Inhabited
+
+/-- The name of the Keccak-p[1600,12] coprocessor of a key's tree segment. -/
+def keccakP12 : String := "keccak-p12"
+
 /-- `count` Keccak-p[1600,12] instances of segment `seg`: for `i < count`,
     the 25 words from `dst + i <<< stride` are the permutation of the 25
-    words from `src + i <<< stride`. The loader writes the outputs and
-    zeroes the words of each output after the 25th, up to 32; the key's
-    Keccak coprocessor over the segment checks the permutation. -/
+    words from `src + i <<< stride`. It is the call `Perm.call`. The loader
+    writes the outputs and zeroes the words of each output after the 25th,
+    up to 32; the key's Keccak coprocessor over the segment checks the
+    permutation. -/
 structure Perm where
   seg : Nat
   src : Nat
@@ -210,6 +233,22 @@ structure Perm where
   stride : Nat := 0
   count : Nat := 1
   deriving Repr, Inhabited
+
+def Perm.call (p : Perm) : Call :=
+  { seg := p.seg, tag := keccakP12, ins := [(p.src, 25)], outs := [(p.dst, 25)],
+    stride := p.stride, count := p.count }
+
+/-- The Keccak-p instances a call is, if it is the call of some `Perm`. -/
+def Call.asPerm (c : Call) : Option Perm :=
+  match c.ins, c.outs with
+  | [(src, 25)], [(dst, 25)] =>
+    if c.tag = keccakP12 ∧ c.params = [] then
+      some { seg := c.seg, src, dst, stride := c.stride, count := c.count }
+    else none
+  | _, _ => none
+
+theorem Perm.asPerm_call (p : Perm) : p.call.asPerm = some p := by
+  simp [Perm.call, Call.asPerm]
 
 /-- Statement word `i` is word `w` of `seg`, for each `(i, w)` in `pairs`
     (`UnifiedStepSpec::dynamic_positions`). -/
@@ -222,7 +261,7 @@ inductive Item where
   | link (l : Link)
   | region (r : Region)
   | word (r : WRegion)
-  | perm (p : Perm)
+  | call (c : Call)
   | publish (p : Publish)
   /-- An assignment only: the loader copies the link's destination words
       from its source words at this point and registers nothing. It orders
@@ -232,6 +271,9 @@ inductive Item where
       rows at this point and registers nothing. -/
   | assign (r : WRegion)
   deriving Repr, Inhabited
+
+/-- Keccak-p instances, as the call they are. -/
+def Item.perm (p : Perm) : Item := .call p.call
 
 /-- Rows and links in the order the key registers them, which is also the
     order in which the assignment fills the table. -/
@@ -248,8 +290,12 @@ def Piece.links (p : Piece) : List Link :=
 def Piece.words (p : Piece) : List WRegion :=
   p.items.filterMap fun | .word r => some r | _ => none
 
+def Piece.calls (p : Piece) : List Call :=
+  p.items.filterMap fun | .call c => some c | _ => none
+
+/-- The Keccak-p instances among a piece's calls. -/
 def Piece.perms (p : Piece) : List Perm :=
-  p.items.filterMap fun | .perm q => some q | _ => none
+  p.items.filterMap fun | .call c => c.asPerm | _ => none
 
 def Piece.publishes (p : Piece) : List Publish :=
   p.items.filterMap fun | .publish q => some q | _ => none

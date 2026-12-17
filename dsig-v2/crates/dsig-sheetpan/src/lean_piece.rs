@@ -156,8 +156,18 @@ enum TItem {
         word_vars: Ex,
         rows: Many<TWRow>,
     },
-    /// Segment, source, destination, stride, count.
-    Perm([Ex; 5]),
+    /// Instances of the coprocessor named `tag` with parameter bytes
+    /// `params` (`Dsig.Sheetpan.Call`): ranges `(base, len)` of input and
+    /// output words, instance `i` at `i << stride`.
+    Call {
+        seg: Ex,
+        tag: String,
+        params: Vec<u8>,
+        ins: Many<(Ex, Ex)>,
+        outs: Many<(Ex, Ex)>,
+        stride: Ex,
+        count: Ex,
+    },
     Publish {
         seg: Ex,
         pairs: Many<(Ex, Ex)>,
@@ -227,6 +237,12 @@ impl Reader<'_> {
             1 => Ok(Some(self.ex()?)),
             _ => Err("Lean template option".into()),
         }
+    }
+    // A length, then one word per byte.
+    fn bytes(&mut self) -> R<Vec<u8>> {
+        (0..self.size()?)
+            .map(|_| u8::try_from(self.word()?).map_err(|_| "Lean template byte".into()))
+            .collect()
     }
     fn list(&mut self) -> R<Vec<Ex>> {
         let n = self.size()?;
@@ -351,7 +367,15 @@ impl Reader<'_> {
                 word_vars: self.ex()?,
                 rows: self.many(&mut Self::wrow)?,
             },
-            3 => TItem::Perm([self.ex()?, self.ex()?, self.ex()?, self.ex()?, self.ex()?]),
+            3 => TItem::Call {
+                seg: self.ex()?,
+                tag: String::from_utf8(self.bytes()?).map_err(|_| "Lean template coprocessor name")?,
+                params: self.bytes()?,
+                ins: self.many(&mut Self::pair)?,
+                outs: self.many(&mut Self::pair)?,
+                stride: self.ex()?,
+                count: self.ex()?,
+            },
             4 => TItem::Publish {
                 seg: self.ex()?,
                 pairs: self.many(&mut Self::pair)?,
@@ -697,16 +721,23 @@ impl Env<'_> {
                 let (region, dst) = self.wregion(seg, lane_vars, word_vars, rows)?;
                 Item::Assign { region, dst }
             }
-            TItem::Perm(p) => {
-                let [seg, src, dst, stride, count] = p;
-                Item::Perm {
-                    seg: SegId(self.size(seg)?),
-                    src: self.size(src)?,
-                    dst: self.size(dst)?,
-                    stride: self.size(stride)?,
-                    count: self.size(count)?,
-                }
-            }
+            TItem::Call {
+                seg,
+                tag,
+                params,
+                ins,
+                outs,
+                stride,
+                count,
+            } => Item::Call {
+                seg: SegId(self.size(seg)?),
+                tag: tag.clone(),
+                params: params.clone(),
+                ins: self.pairs(ins)?,
+                outs: self.pairs(outs)?,
+                stride: self.size(stride)?,
+                count: self.size(count)?,
+            },
             TItem::Publish { seg, pairs } => Item::Publish {
                 seg: SegId(self.size(seg)?),
                 pairs: self.pairs(pairs)?,
@@ -757,10 +788,12 @@ enum Item {
         region: StructWordRegion,
         dst: Vec<Option<StructWordTerm>>,
     },
-    Perm {
+    Call {
         seg: SegId,
-        src: usize,
-        dst: usize,
+        tag: String,
+        params: Vec<u8>,
+        ins: Vec<(usize, usize)>,
+        outs: Vec<(usize, usize)>,
         stride: usize,
         count: usize,
     },
@@ -914,13 +947,22 @@ impl Piece {
                         .map_err(|e| format!("Lean piece word region: {e:?}"))?;
                     assign(layout, &region, &dst, words);
                 }
-                Item::Perm {
+                Item::Call {
                     seg: local,
-                    src,
-                    dst,
+                    tag,
+                    params,
+                    ins,
+                    outs,
                     stride,
                     count,
                 } => {
+                    // The coprocessors of a key, by name. `keccak-p12`
+                    // (`Dsig.Sheetpan.Perm.call`) is the Keccak coprocessor
+                    // of the tree segment: 25 words in, 25 words out.
+                    let (src, dst) = match (tag.as_str(), &params[..], &ins[..], &outs[..]) {
+                        ("keccak-p12", [], &[(src, 25)], &[(dst, 25)]) => (src, dst),
+                        _ => return Err(format!("Lean piece calls {tag:?}, which this key does not run").into()),
+                    };
                     let range = layout.word_range(seg(local)?);
                     let w = &mut words[range];
                     let end = |base: usize| {
