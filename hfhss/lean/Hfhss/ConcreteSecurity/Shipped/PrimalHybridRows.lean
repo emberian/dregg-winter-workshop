@@ -35,9 +35,10 @@ theorem planes6.classical.ph.ok :
 theorem planes6.classical.ph : PrimalHybridBound planes6.params spikeClassical planes6.weights (753, 5) :=
   primalHybridBound_of_ok (by decide) planes6.classical.ph.ok
 
-/-- One notch above, the block checker rejects the same certificate (block `g₀ = 0` falls short); it evaluates only up to that block. -/
+/-- One notch above, the block checker rejects the same certificate (block `g₀ = 0` falls short). -/
 theorem planes6.classical.ph.check_fails_above :
-    phBlocksCheck planes6.params spikeClassical 1507 10 (1099511627775) planes6.classical.ph.blocks = false := by decide +kernel
+    phBlocksCheck planes6.params spikeClassical 1507 10 (1099511627775) planes6.classical.ph.blocks = false :=
+  phBlocksCheck_false_of_cost (by decide)
 
 /-- The primal test does not exclude BKZ-`516` at dimension `n - 7`: the scan of the first block stops where it must. -/
 theorem planes6.classical.ph.scan0_tight :
@@ -59,9 +60,10 @@ theorem planes6.quantum.ph.ok :
 theorem planes6.quantum.ph : PrimalHybridBound planes6.params spikeQuantum planes6.weights (1367, 10) :=
   primalHybridBound_of_ok (by decide) planes6.quantum.ph.ok
 
-/-- One notch above, the block checker rejects the same certificate (block `g₀ = 0` falls short); it evaluates only up to that block. -/
+/-- One notch above, the block checker rejects the same certificate (block `g₀ = 0` falls short). -/
 theorem planes6.quantum.ph.check_fails_above :
-    phBlocksCheck planes6.params spikeQuantum 684 5 (549755813887) planes6.quantum.ph.blocks = false := by decide +kernel
+    phBlocksCheck planes6.params spikeQuantum 684 5 (549755813887) planes6.quantum.ph.blocks = false :=
+  phBlocksCheck_false_of_cost (by decide)
 
 /-- The primal test does not exclude BKZ-`516` at dimension `n - 7`: the scan of the first block stops where it must. -/
 theorem planes6.quantum.ph.scan0_tight :
@@ -90,9 +92,10 @@ theorem planes5.classical.ph.ok :
 theorem planes5.classical.ph : PrimalHybridBound planes5.params spikeClassical planes5.weights (379, 2) :=
   primalHybridBound_of_ok (by decide) planes5.classical.ph.ok
 
-/-- One notch above, the block checker rejects the same certificate (block `g₀ = 0` falls short); it evaluates only up to that block. -/
+/-- One notch above, the block checker rejects the same certificate (block `g₀ = 0` falls short). -/
 theorem planes5.classical.ph.check_fails_above :
-    phBlocksCheck planes5.params spikeClassical 948 5 (1099511627775) planes5.classical.ph.blocks = false := by decide +kernel
+    phBlocksCheck planes5.params spikeClassical 948 5 (1099511627775) planes5.classical.ph.blocks = false :=
+  phBlocksCheck_false_of_cost (by decide)
 
 /-- The primal test does not exclude BKZ-`649` at dimension `n - 7`: the scan of the first block stops where it must. -/
 theorem planes5.classical.ph.scan0_tight :
@@ -114,9 +117,10 @@ theorem planes5.quantum.ph.ok :
 theorem planes5.quantum.ph : PrimalHybridBound planes5.params spikeQuantum planes5.weights (1719, 10) :=
   primalHybridBound_of_ok (by decide) planes5.quantum.ph.ok
 
-/-- One notch above, the block checker rejects the same certificate (block `g₀ = 0` falls short); it evaluates only up to that block. -/
+/-- One notch above, the block checker rejects the same certificate (block `g₀ = 0` falls short). -/
 theorem planes5.quantum.ph.check_fails_above :
-    phBlocksCheck planes5.params spikeQuantum 172 1 (549755813887) planes5.quantum.ph.blocks = false := by decide +kernel
+    phBlocksCheck planes5.params spikeQuantum 172 1 (549755813887) planes5.quantum.ph.blocks = false :=
+  phBlocksCheck_false_of_cost (by decide)
 
 /-- The primal test does not exclude BKZ-`649` at dimension `n - 7`: the scan of the first block stops where it must. -/
 theorem planes5.quantum.ph.scan0_tight :
@@ -145,9 +149,10 @@ theorem ev80Planes4.classical.ph.ok :
 theorem ev80Planes4.classical.ph : PrimalHybridBound ev80Planes4.params spikeClassical ev80Planes4.weights (461, 5) :=
   primalHybridBound_of_ok (by decide) ev80Planes4.classical.ph.ok
 
-/-- One notch above, the block checker rejects the same certificate (block `g₀ = 0` falls short); it evaluates only up to that block. -/
+/-- One notch above, the block checker rejects the same certificate (block `g₀ = 0` falls short). -/
 theorem ev80Planes4.classical.ph.check_fails_above :
-    phBlocksCheck ev80Planes4.params spikeClassical 923 10 (1099511627775) ev80Planes4.classical.ph.blocks = false := by decide +kernel
+    phBlocksCheck ev80Planes4.params spikeClassical 923 10 (1099511627775) ev80Planes4.classical.ph.blocks = false :=
+  phBlocksCheck_false_of_cost (by decide)
 
 /-- The primal test does not exclude BKZ-`316` at dimension `n - 7`: the scan of the first block stops where it must. -/
 theorem ev80Planes4.classical.ph.scan0_tight :
@@ -169,9 +174,10 @@ theorem ev80Planes4.quantum.ph.ok :
 theorem ev80Planes4.quantum.ph : PrimalHybridBound ev80Planes4.params spikeQuantum ev80Planes4.weights (837, 10) :=
   primalHybridBound_of_ok (by decide) ev80Planes4.quantum.ph.ok
 
-/-- One notch above, the block checker rejects the same certificate (block `g₀ = 0` falls short); it evaluates only up to that block. -/
+/-- One notch above, the block checker rejects the same certificate (block `g₀ = 0` falls short). -/
 theorem ev80Planes4.quantum.ph.check_fails_above :
-    phBlocksCheck ev80Planes4.params spikeQuantum 419 5 (549755813887) ev80Planes4.quantum.ph.blocks = false := by decide +kernel
+    phBlocksCheck ev80Planes4.params spikeQuantum 419 5 (549755813887) ev80Planes4.quantum.ph.blocks = false :=
+  phBlocksCheck_false_of_cost (by decide)
 
 /-- The primal test does not exclude BKZ-`316` at dimension `n - 7`: the scan of the first block stops where it must. -/
 theorem ev80Planes4.quantum.ph.scan0_tight :
@@ -197,9 +203,10 @@ theorem ev80Planes4.quantum257.ph.ok :
 theorem ev80Planes4.quantum257.ph : PrimalHybridBound ev80Planes4.params spikeQuantum257 ev80Planes4.weights (406, 5) :=
   primalHybridBound_of_ok (by decide) ev80Planes4.quantum257.ph.ok
 
-/-- One notch above, the block checker rejects the same certificate (block `g₀ = 0` falls short); it evaluates only up to that block. -/
+/-- One notch above, the block checker rejects the same certificate (block `g₀ = 0` falls short). -/
 theorem ev80Planes4.quantum257.ph.check_fails_above :
-    phBlocksCheck ev80Planes4.params spikeQuantum257 813 10 (549755813887) ev80Planes4.quantum257.ph.blocks = false := by decide +kernel
+    phBlocksCheck ev80Planes4.params spikeQuantum257 813 10 (549755813887) ev80Planes4.quantum257.ph.blocks = false :=
+  phBlocksCheck_false_of_cost (by decide)
 
 /-- The primal test does not exclude BKZ-`316` at dimension `n - 7`: the scan of the first block stops where it must. -/
 theorem ev80Planes4.quantum257.ph.scan0_tight :
@@ -228,9 +235,10 @@ theorem ev80Planes5.classical.ph.ok :
 theorem ev80Planes5.classical.ph : PrimalHybridBound ev80Planes5.params spikeClassical ev80Planes5.weights (473, 5) :=
   primalHybridBound_of_ok (by decide) ev80Planes5.classical.ph.ok
 
-/-- One notch above, the block checker rejects the same certificate (block `g₀ = 0` falls short); it evaluates only up to that block. -/
+/-- One notch above, the block checker rejects the same certificate (block `g₀ = 0` falls short). -/
 theorem ev80Planes5.classical.ph.check_fails_above :
-    phBlocksCheck ev80Planes5.params spikeClassical 947 10 (1099511627775) ev80Planes5.classical.ph.blocks = false := by decide +kernel
+    phBlocksCheck ev80Planes5.params spikeClassical 947 10 (1099511627775) ev80Planes5.classical.ph.blocks = false :=
+  phBlocksCheck_false_of_cost (by decide)
 
 /-- The primal test does not exclude BKZ-`324` at dimension `n - 7`: the scan of the first block stops where it must. -/
 theorem ev80Planes5.classical.ph.scan0_tight :
@@ -252,9 +260,10 @@ theorem ev80Planes5.quantum.ph.ok :
 theorem ev80Planes5.quantum.ph : PrimalHybridBound ev80Planes5.params spikeQuantum ev80Planes5.weights (429, 5) :=
   primalHybridBound_of_ok (by decide) ev80Planes5.quantum.ph.ok
 
-/-- One notch above, the block checker rejects the same certificate (block `g₀ = 0` falls short); it evaluates only up to that block. -/
+/-- One notch above, the block checker rejects the same certificate (block `g₀ = 0` falls short). -/
 theorem ev80Planes5.quantum.ph.check_fails_above :
-    phBlocksCheck ev80Planes5.params spikeQuantum 859 10 (549755813887) ev80Planes5.quantum.ph.blocks = false := by decide +kernel
+    phBlocksCheck ev80Planes5.params spikeQuantum 859 10 (549755813887) ev80Planes5.quantum.ph.blocks = false :=
+  phBlocksCheck_false_of_cost (by decide)
 
 /-- The primal test does not exclude BKZ-`324` at dimension `n - 7`: the scan of the first block stops where it must. -/
 theorem ev80Planes5.quantum.ph.scan0_tight :
@@ -280,9 +289,10 @@ theorem ev80Planes5.quantum257.ph.ok :
 theorem ev80Planes5.quantum257.ph : PrimalHybridBound ev80Planes5.params spikeQuantum257 ev80Planes5.weights (416, 5) :=
   primalHybridBound_of_ok (by decide) ev80Planes5.quantum257.ph.ok
 
-/-- One notch above, the block checker rejects the same certificate (block `g₀ = 0` falls short); it evaluates only up to that block. -/
+/-- One notch above, the block checker rejects the same certificate (block `g₀ = 0` falls short). -/
 theorem ev80Planes5.quantum257.ph.check_fails_above :
-    phBlocksCheck ev80Planes5.params spikeQuantum257 833 10 (549755813887) ev80Planes5.quantum257.ph.blocks = false := by decide +kernel
+    phBlocksCheck ev80Planes5.params spikeQuantum257 833 10 (549755813887) ev80Planes5.quantum257.ph.blocks = false :=
+  phBlocksCheck_false_of_cost (by decide)
 
 /-- The primal test does not exclude BKZ-`324` at dimension `n - 7`: the scan of the first block stops where it must. -/
 theorem ev80Planes5.quantum257.ph.scan0_tight :
@@ -311,9 +321,10 @@ theorem ev80Planes6.classical.ph.ok :
 theorem ev80Planes6.classical.ph : PrimalHybridBound ev80Planes6.params spikeClassical ev80Planes6.weights (458, 5) :=
   primalHybridBound_of_ok (by decide) ev80Planes6.classical.ph.ok
 
-/-- One notch above, the block checker rejects the same certificate (block `g₀ = 0` falls short); it evaluates only up to that block. -/
+/-- One notch above, the block checker rejects the same certificate (block `g₀ = 0` falls short). -/
 theorem ev80Planes6.classical.ph.check_fails_above :
-    phBlocksCheck ev80Planes6.params spikeClassical 917 10 (1099511627775) ev80Planes6.classical.ph.blocks = false := by decide +kernel
+    phBlocksCheck ev80Planes6.params spikeClassical 917 10 (1099511627775) ev80Planes6.classical.ph.blocks = false :=
+  phBlocksCheck_false_of_cost (by decide)
 
 /-- The primal test does not exclude BKZ-`314` at dimension `n - 7`: the scan of the first block stops where it must. -/
 theorem ev80Planes6.classical.ph.scan0_tight :
@@ -335,9 +346,10 @@ theorem ev80Planes6.quantum.ph.ok :
 theorem ev80Planes6.quantum.ph : PrimalHybridBound ev80Planes6.params spikeQuantum ev80Planes6.weights (416, 5) :=
   primalHybridBound_of_ok (by decide) ev80Planes6.quantum.ph.ok
 
-/-- One notch above, the block checker rejects the same certificate (block `g₀ = 0` falls short); it evaluates only up to that block. -/
+/-- One notch above, the block checker rejects the same certificate (block `g₀ = 0` falls short). -/
 theorem ev80Planes6.quantum.ph.check_fails_above :
-    phBlocksCheck ev80Planes6.params spikeQuantum 833 10 (549755813887) ev80Planes6.quantum.ph.blocks = false := by decide +kernel
+    phBlocksCheck ev80Planes6.params spikeQuantum 833 10 (549755813887) ev80Planes6.quantum.ph.blocks = false :=
+  phBlocksCheck_false_of_cost (by decide)
 
 /-- The primal test does not exclude BKZ-`314` at dimension `n - 7`: the scan of the first block stops where it must. -/
 theorem ev80Planes6.quantum.ph.scan0_tight :
@@ -363,9 +375,10 @@ theorem ev80Planes6.quantum257.ph.ok :
 theorem ev80Planes6.quantum257.ph : PrimalHybridBound ev80Planes6.params spikeQuantum257 ev80Planes6.weights (403, 5) :=
   primalHybridBound_of_ok (by decide) ev80Planes6.quantum257.ph.ok
 
-/-- One notch above, the block checker rejects the same certificate (block `g₀ = 0` falls short); it evaluates only up to that block. -/
+/-- One notch above, the block checker rejects the same certificate (block `g₀ = 0` falls short). -/
 theorem ev80Planes6.quantum257.ph.check_fails_above :
-    phBlocksCheck ev80Planes6.params spikeQuantum257 807 10 (549755813887) ev80Planes6.quantum257.ph.blocks = false := by decide +kernel
+    phBlocksCheck ev80Planes6.params spikeQuantum257 807 10 (549755813887) ev80Planes6.quantum257.ph.blocks = false :=
+  phBlocksCheck_false_of_cost (by decide)
 
 /-- The primal test does not exclude BKZ-`314` at dimension `n - 7`: the scan of the first block stops where it must. -/
 theorem ev80Planes6.quantum257.ph.scan0_tight :

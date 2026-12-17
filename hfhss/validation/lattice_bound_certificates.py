@@ -683,9 +683,11 @@ def emit_primal_hybrid_row(name, q, n, view, out, summary, models=MODELS, target
         bad = next((i for i, (g0, X) in enumerate(blocks) if not ph_cost_ok(C, tn, gb, g0, X)), None)
         need(bad is not None, f"{name} {tag}: no block of the certificate falls short one notch above {float(T)}")
         out.append(f"\n/-- One notch above, the block checker rejects the same certificate (block `g₀ = {blocks[bad][0]}` falls "
-                   f"short); it evaluates only up to that block. -/")
+                   f"short). -/")
+        # The first block's cost decides it without the block's scan (`phBlocksCheck_false_of_cost`).
+        proof = "phBlocksCheck_false_of_cost (by decide)" if bad == 0 else "by decide +kernel"
         out.append(f"theorem {pre}.check_fails_above :\n    phBlocksCheck {name}.params {cname} {tn.numerator} {tn.denominator} ({gb}) "
-                   f"{pre}.blocks = false := by decide +kernel")
+                   f"{pre}.blocks = false :=\n  {proof}")
         g0, X = blocks[0]
         g1 = blocks[1][0]
         Pd = Params(P.n - (g1 - 1), P.q, P.ss, P.se)
