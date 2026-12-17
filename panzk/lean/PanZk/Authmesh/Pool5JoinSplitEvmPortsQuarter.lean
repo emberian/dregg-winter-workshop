@@ -156,7 +156,7 @@ theorem quarterCompact_sat_iff (c : SlabCircuit) (pubIo : List (BitVec 64))
 
 /-- JSP2 soundness given `QuarterEquations`, the six-round Keccak checks that
 the Rust coprocessor proves on the port words; no Lean theorem discharges
-them. -/
+them. The input openings are the table's words from `48` and `400`. -/
 theorem quarterCompact_sat_implies_valid
     (poolScope poolRoot nf0 nf1 cmOut0 cmOut1 cmOut2 pubAsset pubOut recipient memoHash :
       List (BitVec 64))
@@ -168,8 +168,9 @@ theorem quarterCompact_sat_implies_valid
     (hsat : (quarterCompact logical).Sat
       (mkEvmJsPubIo poolScope poolRoot nf0 nf1 cmOut0 cmOut1 cmOut2 pubAsset pubOut recipient
         memoHash) table) :
-    Nonempty (ValidPool5JoinSplitEvm depth poolScope poolRoot nf0 nf1 cmOut0 cmOut1 cmOut2 pubAsset
-      pubOut recipient memoHash) := by
+    ∃ V : ValidPool5JoinSplitEvm depth poolScope poolRoot nf0 nf1 cmOut0 cmOut1 cmOut2 pubAsset
+      pubOut recipient memoHash,
+      EvmJsInputAt table 48 V.in0 ∧ EvmJsInputAt table 400 V.in1 := by
   exact compact_sat_implies_valid poolScope poolRoot nf0 nf1 cmOut0 cmOut1 cmOut2 pubAsset
     pubOut recipient memoHash h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 table
     ((portEquations_iff table).mp checkpoints.portEquations)

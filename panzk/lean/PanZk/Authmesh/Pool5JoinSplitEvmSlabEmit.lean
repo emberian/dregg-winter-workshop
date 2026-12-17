@@ -32,6 +32,13 @@ words are the 11 statement fields in the order of `DreggFiVault.eSpendStatements
 The hash back ends are parameters: `K256Hash` for the `KECCAK256` calls (`2 (2 + d) + 6`
 permutations) and `JsHash` for the `TurboSHAKE256` calls (`6`). `pool5JoinSplitEvmCircuit d` uses
 inline slots (`WPRG` v1).
+
+`pool5JoinSplitEvmCircuit_sat_implies_valid` (and `Ports.compact_sat_implies_valid`,
+`Ports.quarterCompact_sat_implies_valid` for the port circuits) state that each input opening is
+the trace's own words (`EvmJsInputAt`): input `0` from word `48`, input `1` from where the builder
+places its gadget (`evmJsIn1Base`; word `400` in the port circuits). Tree membership is stated
+against the public `poolRoot`; a statement against the vault's leaves, with a collision escape
+among the trace's node calls, needs the vault's tree, which `DreggFiVault` holds.
 -/
 
 namespace PanZk.Authmesh.Pool5JoinSplitEvm
@@ -54,6 +61,7 @@ open PanZk.Authmesh.Pool5JoinSplitAndPoi
    assertZeroWhenMaskAllOnesW_sound assertNeqVec4 assertNeqVec4_sound)
 open PanZk.Authmesh.KeccakChunkBank (quadMerkleStepWithW quadMerkleStepWithW_pubIoRev)
 open PanZk.Authmesh.Keccak256Slab
+open PanZk.Authmesh.Pool5Spend.SlabAt
 
 set_option autoImplicit false
 
@@ -279,6 +287,25 @@ structure ValidEvmJsInput (d : Nat) (poolRoot poolScope txAsset nf : List (BitVe
       (evmNoteCommit asset inVal (ownerRoot5 (pkPrf5 skSpend) guardRoot) appTag salt)
       leafIdx.toNat
 
+/-- Input opening `v` (amount `inVal`) is the trace's own words from gadget base `b`, in the order
+`evmJsInputW` allocates them: the dummy flag is word `b` (word `b + 1` is its complement), then
+`skSpend`, `guardRoot`, `asset`, the amount's high and low words, `appTag`, `salt`, `leafIdx` at
+`b + 2 ..< b + 24`. The commitment `evmNoteCommit` the input spends is therefore a function of
+these trace words. -/
+def EvmJsInputAt (w : Nat → BitVec 64) (b : Nat) {d : Nat}
+    {poolRoot poolScope txAsset nf : List (BitVec 64)} {inVal : Nat}
+    (v : ValidEvmJsInput d poolRoot poolScope txAsset nf inVal) : Prop :=
+  (v.isDummy = false → w b = 0#64) ∧ (v.isDummy = true → w b = BitVec.allOnes 64) ∧
+  v.skSpend = wordsAt w (b + 2) 4 ∧ v.guardRoot = wordsAt w (b + 6) 4 ∧
+  v.asset = wordsAt w (b + 10) 4 ∧
+  inVal = (w (b + 14)).toNat * 2 ^ 64 + (w (b + 15)).toNat ∧
+  v.appTag = wordsAt w (b + 16) 4 ∧ v.salt = wordsAt w (b + 20) 3 ∧ v.leafIdx = w (b + 23)
+
+theorem allocPrivW128_run {s s' : SlabSt} {x : W128} (e : (x, s') = allocPrivW128.run s) :
+    x.hi = ⟨s.nextWord⟩ ∧ x.lo = ⟨s.nextWord + 1⟩ ∧ s'.nextWord = s.nextWord + 2 :=
+  ⟨congrArg (fun p => p.1.hi) e, congrArg (fun p => p.1.lo) e,
+    congrArg (fun p => p.2.nextWord) e⟩
+
 /-- A valid vault spend of `poolRoot` under `poolScope` with outputs `cmOut0, cmOut1, cmOut2` and
 public withdrawal `pubOut` of `pubAsset`. -/
 structure ValidPool5JoinSplitEvm (d : Nat)
@@ -385,24 +412,54 @@ def evmJsInputW (K : K256Hash) (T : JsHash) (k0 t0 d : Nat)
   simp [evmJsInputW, K.hash_pubIoRev, T.hash_pubIoRev, hstep, foldRangeM_pubIoRev,
     assertZeroWhenMaskAllOnesVec_pubIoRev]
 
-theorem evmJsInputW_sound (w : Nat → BitVec 64) (K : K256Hash) (T : JsHash)
+/-- Input-slot soundness from the gadget's entry state `s`: the slot decodes to a valid opening
+that is the trace's own words from `s.nextWord` (`EvmJsInputAt`). -/
+theorem evmJsInputW_soundAt (w : Nat → BitVec 64) (K : K256Hash) (T : JsHash)
     (k0 t0 d kSlots tSlots : Nat)
     (hK : K.Sound w kSlots) (hT : T.Sound w tSlots)
     (hk : k0 + 2 + d ≤ kSlots) (ht : t0 + 3 ≤ tSlots) (hd : 2 * d < 64)
-    (poolRoot poolScope txAsset pubNf : WVec 4) :
-    SlabSound w (evmJsInputW K T k0 t0 d poolRoot poolScope txAsset pubNf)
-      (fun amt => Nonempty (ValidEvmJsInput d (poolRoot.vals w) (poolScope.vals w)
-        (txAsset.vals w) (pubNf.vals w) (amt.val w))) := by
+    (poolRoot poolScope txAsset pubNf : WVec 4) (s : SlabSt) :
+    SlabSoundAt w s (evmJsInputW K T k0 t0 d poolRoot poolScope txAsset pubNf)
+      (fun amt => ∃ v : ValidEvmJsInput d (poolRoot.vals w) (poolScope.vals w)
+        (txAsset.vals w) (pubNf.vals w) (amt.val w), EvmJsInputAt w s.nextWord v) := by
   unfold evmJsInputW
-  apply (allocPrivWord_sound w).step; intro isDummy _
-  apply (allocPrivWord_sound w).step; intro isReal _
-  apply (allocPrivVec_sound w 4).step; intro skSpend _
-  apply (allocPrivVec_sound w 4).step; intro guardRoot _
-  apply (allocPrivVec_sound w 4).step; intro asset _
-  apply (allocPrivW128_sound w).step; intro amt _
-  apply (allocPrivVec_sound w 4).step; intro appTag _
-  apply (allocPrivVec_sound w 3).step; intro salt _
-  apply (allocPrivWord_sound w).step; intro leafIdx _
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivWord_sound w) s) fun isDummy s1 e1 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivWord_sound w) s1) fun isReal s2 e2 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 4) s2) fun skSpend s3 e3 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 4) s3) fun guardRoot s4 e4 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 4) s4) fun asset s5 e5 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivW128_sound w) s5) fun amt s6 e6 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 4) s6) fun appTag s7 e7 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 3) s7) fun salt s8 e8 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivWord_sound w) s8) fun leafIdx s9 e9 _ => ?_
+  obtain ⟨pD, n1⟩ := allocPrivWord_run e1
+  obtain ⟨-, n2⟩ := allocPrivWord_run e2
+  obtain ⟨pSk, n3⟩ := allocPrivVec_run w e3
+  obtain ⟨pGuard, n4⟩ := allocPrivVec_run w e4
+  obtain ⟨pAsset, n5⟩ := allocPrivVec_run w e5
+  obtain ⟨pHi, pLo, n6⟩ := allocPrivW128_run e6
+  obtain ⟨pApp, n7⟩ := allocPrivVec_run w e7
+  obtain ⟨pSalt, n8⟩ := allocPrivVec_run w e8
+  obtain ⟨pLeaf, -⟩ := allocPrivWord_run e9
+  have qD : isDummy.val w = w s.nextWord := by rw [pD]; rfl
+  have qSk : skSpend.vals w = wordsAt w (s.nextWord + 2) 4 := by
+    rw [pSk, show s2.nextWord = s.nextWord + 2 by omega]
+  have qGuard : guardRoot.vals w = wordsAt w (s.nextWord + 6) 4 := by
+    rw [pGuard, show s3.nextWord = s.nextWord + 6 by omega]
+  have qAsset : asset.vals w = wordsAt w (s.nextWord + 10) 4 := by
+    rw [pAsset, show s4.nextWord = s.nextWord + 10 by omega]
+  have qAmt : amt.val w = (w (s.nextWord + 14)).toNat * 2 ^ 64 + (w (s.nextWord + 15)).toNat := by
+    unfold W128.val
+    rw [pHi, pLo, show s5.nextWord = s.nextWord + 14 by omega]
+    rfl
+  have qApp : appTag.vals w = wordsAt w (s.nextWord + 16) 4 := by
+    rw [pApp, show s6.nextWord = s.nextWord + 16 by omega]
+  have qSalt : salt.vals w = wordsAt w (s.nextWord + 20) 3 := by
+    rw [pSalt, show s7.nextWord = s.nextWord + 20 by omega]
+  have qLeaf : leafIdx.val w = w (s.nextWord + 23) := by
+    rw [pLeaf, show s8.nextWord = s.nextWord + 23 by omega]
+    rfl
+  apply SlabSound.at
   apply (assertBoolW_sound w isDummy).step; intro _ hBool
   apply (emitRow_sound w _).step; intro _ hRealRow
   apply (assertZeroWhenMaskAllOnesW_sound w isDummy amt.hi).step; intro _ hDumHi
@@ -451,20 +508,24 @@ theorem evmJsInputW_sound (w : Nat → BitVec 64) (K : K256Hash) (T : JsHash)
       refine ⟨ps, hplen, hpwf, ?_, ?_⟩
       · rw [← hCmInEq, ← hpcur, hRootEq hRealOn]
       · rw [← hpmod, Nat.mod_eq_of_lt hLeafLt2d]
-    exact ⟨⟨false, skSpend.vals w, guardRoot.vals w, asset.vals w, appTag.vals w, salt.vals w,
+    refine ⟨⟨false, skSpend.vals w, guardRoot.vals w, asset.vals w, appTag.vals w, salt.vals w,
       leafIdx.val w, skSpend.vals_length w, guardRoot.vals_length w,
       asset.vals_length w, appTag.vals_length w, salt.vals_length w, amt.val_lt w,
       hLeafLt4d, (fun h => nomatch h), (fun _ => hAssetEq hRealOn), (fun _ => hAppZero hRealOn),
-      hNfFinal, (fun _ => hMem)⟩⟩
+      hNfFinal, (fun _ => hMem)⟩, ?_⟩
+    exact ⟨fun _ => qD.symm.trans hNotDum, fun h => Bool.noConfusion h, qSk, qGuard, qAsset, qAmt,
+      qApp, qSalt, qLeaf⟩
   · have hZero : amt.val w = 0 := by
       unfold W128.val
       rw [hDumHi hIsDum, hDumLo hIsDum]
       rfl
-    exact ⟨⟨true, skSpend.vals w, guardRoot.vals w, asset.vals w, appTag.vals w, salt.vals w,
+    refine ⟨⟨true, skSpend.vals w, guardRoot.vals w, asset.vals w, appTag.vals w, salt.vals w,
       leafIdx.val w, skSpend.vals_length w, guardRoot.vals_length w,
       asset.vals_length w, appTag.vals_length w, salt.vals_length w, amt.val_lt w,
       hLeafLt4d, (fun _ => hZero), (fun h => nomatch h), (fun h => nomatch h),
-      hNfFinal, (fun h => nomatch h)⟩⟩
+      hNfFinal, (fun h => nomatch h)⟩, ?_⟩
+    exact ⟨fun h => Bool.noConfusion h, fun _ => qD.symm.trans hIsDum, qSk, qGuard, qAsset, qAmt,
+      qApp, qSalt, qLeaf⟩
 
 /-- `appTag = 0` when `standard`. -/
 def stdAppTagW (standard : Bool) (appTag : WVec 4) : SlabM Unit :=
@@ -561,23 +622,43 @@ theorem pool5JoinSplitEvmBody_fst (K : K256Hash) (T : JsHash) (d : Nat) (pub : E
     (s : SlabSt) : ((pool5JoinSplitEvmBody K T d pub).run s).1 = pub := by
   simp [pool5JoinSplitEvmBody]
 
-theorem pool5JoinSplitEvmBody_sound (w : Nat → BitVec 64) (K : K256Hash) (T : JsHash) (d : Nat)
+/-- First word of input `1`'s gadget when `pool5JoinSplitEvmBody K T d pub` runs from `s`: the
+state the builder reaches after `txAsset` and input `0`. Input `0`'s gadget starts at
+`s.nextWord + 4`. -/
+def evmJsIn1Base (K : K256Hash) (T : JsHash) (d : Nat) (pub : EvmJsPubWires) (s : SlabSt) : Nat :=
+  ((evmJsInputW K T 0 0 d pub.poolRoot pub.poolScope ((allocPrivVec 4).run s).1 pub.nf0).run
+    ((allocPrivVec 4).run s).2).2.nextWord
+
+/-- Body soundness from the entry state `s`: a valid vault spend whose two input openings are the
+trace's own words, input `0` from `s.nextWord + 4` and input `1` from `evmJsIn1Base K T d pub s`. -/
+theorem pool5JoinSplitEvmBody_soundAt (w : Nat → BitVec 64) (K : K256Hash) (T : JsHash) (d : Nat)
     (hd : 2 * d < 64) (hK : K.Sound w (evmJsK256Slots d)) (hT : T.Sound w evmJsTsSlots)
-    (pub : EvmJsPubWires) :
-    SlabSound w (pool5JoinSplitEvmBody K T d pub)
+    (pub : EvmJsPubWires) (s : SlabSt) :
+    SlabSoundAt w s (pool5JoinSplitEvmBody K T d pub)
       (fun out => out = pub ∧
-        Nonempty (ValidPool5JoinSplitEvm d (pub.poolScope.vals w) (pub.poolRoot.vals w)
+        ∃ V : ValidPool5JoinSplitEvm d (pub.poolScope.vals w) (pub.poolRoot.vals w)
           (pub.nf0.vals w) (pub.nf1.vals w) (pub.cmOut0.vals w) (pub.cmOut1.vals w)
           (pub.cmOut2.vals w) (pub.pubAsset.vals w) (pub.pubOut.vals w) (pub.recipient.vals w)
-          (pub.memoHash.vals w))) := by
+          (pub.memoHash.vals w),
+          EvmJsInputAt w (s.nextWord + 4) V.in0 ∧
+            EvmJsInputAt w (evmJsIn1Base K T d pub s) V.in1) := by
   unfold pool5JoinSplitEvmBody
-  apply (allocPrivVec_sound w 4).step; intro txAsset _
-  apply (evmJsInputW_sound w K T 0 0 d _ _ hK hT (by unfold evmJsK256Slots; omega)
-    (by unfold evmJsTsSlots; omega) hd pub.poolRoot pub.poolScope txAsset pub.nf0).step
-  intro inVal0 ⟨v0⟩
-  apply (evmJsInputW_sound w K T (2 + d) 3 d _ _ hK hT (by unfold evmJsK256Slots; omega)
-    (by unfold evmJsTsSlots; omega) hd pub.poolRoot pub.poolScope txAsset pub.nf1).step
-  intro inVal1 ⟨v1⟩
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 4) s) fun txAsset s1 e1 _ => ?_
+  refine SlabSoundAt.bind (evmJsInputW_soundAt w K T 0 0 d _ _ hK hT
+    (by unfold evmJsK256Slots; omega) (by unfold evmJsTsSlots; omega) hd
+    pub.poolRoot pub.poolScope txAsset pub.nf0 s1) fun inVal0 s2 e2 ⟨v0, hv0⟩ => ?_
+  refine SlabSoundAt.bind (evmJsInputW_soundAt w K T (2 + d) 3 d _ _ hK hT
+    (by unfold evmJsK256Slots; omega) (by unfold evmJsTsSlots; omega) hd
+    pub.poolRoot pub.poolScope txAsset pub.nf1 s2) fun inVal1 s3 _ ⟨v1, hv1⟩ => ?_
+  have hb0 : s1.nextWord = s.nextWord + 4 := (allocPrivVec_run w e1).2
+  have hb1 : evmJsIn1Base K T d pub s = s2.nextWord := by
+    unfold evmJsIn1Base
+    rw [← e1]
+    dsimp only
+    rw [← e2]
+  rw [hb0] at hv0
+  rw [← hb1] at hv1
+  apply SlabSound.at
   apply (assertNeqVec4_sound w pub.nf0 pub.nf1).step; intro _ hNfNeq
   apply (evmJsOutputW_sound w K _ _ hK (by unfold evmJsK256Slots; omega) false txAsset
     pub.cmOut0).step; intro out0 ⟨hCm0, _⟩
@@ -621,7 +702,7 @@ theorem pool5JoinSplitEvmBody_sound (w : Nat → BitVec 64) (K : K256Hash) (T : 
   have hCm2' : pub.cmOut2.vals w = evmNoteCommit (txAsset.vals w) (out2.1.val w)
       (out2.2.1.vals w) (List.replicate 4 0#64) (out2.2.2.2.vals w) := by
     rw [hCm2, hApp2 rfl]
-  exact ⟨rfl, ⟨⟨txAsset.vals w, inVal0.val w, inVal1.val w, v0, v1,
+  exact ⟨rfl, ⟨txAsset.vals w, inVal0.val w, inVal1.val w, v0, v1,
     out0.1.val w, out0.2.1.vals w, out0.2.2.1.vals w, out0.2.2.2.vals w,
     out1.1.val w, out1.2.1.vals w, out1.2.2.2.vals w,
     out2.1.val w, out2.2.1.vals w, out2.2.2.2.vals w, pubOut.val w,
@@ -629,7 +710,7 @@ theorem pool5JoinSplitEvmBody_sound (w : Nat → BitVec 64) (K : K256Hash) (T : 
     out0.2.2.2.vals_length w, out1.2.1.vals_length w, out1.2.2.2.vals_length w,
     out2.2.1.vals_length w, out2.2.2.2.vals_length w,
     ⟨out0.1.val_lt w, out1.1.val_lt w, out2.1.val_lt w, pubOut.val_lt w⟩,
-    hNfNeq, hConserve, hNoOv, hCm0, hCm1', hCm2', hPubOutEq, hAssetOn, hAssetOff⟩⟩⟩
+    hNfNeq, hConserve, hNoOv, hCm0, hCm1', hCm2', hPubOutEq, hAssetOn, hAssetOff⟩, hv0, hv1⟩
 
 /-- Complete `SlabM` program: the `44` public words, then the body. -/
 def pool5JoinSplitEvmM (K : K256Hash) (T : JsHash) (d : Nat) : SlabM EvmJsPubWires := do
@@ -640,7 +721,41 @@ def pool5JoinSplitEvmM (K : K256Hash) (T : JsHash) (d : Nat) : SlabM EvmJsPubWir
 def pool5JoinSplitEvmCircuit (d : Nat) : SlabCircuit :=
   SlabM.build (pool5JoinSplitEvmM k256FlatHash jsFlatHash d)
 
-theorem evmJsValid_of_pubIo (d : Nat) (w : Nat → BitVec 64)
+/-- The public words of the program, from the empty state. -/
+def evmJsPub : EvmJsPubWires := (allocEvmJsPub.run SlabSt.empty).1
+
+/-- The state the body starts from: after the `44` public words. -/
+def evmJsBodyEntry : SlabSt := (allocEvmJsPub.run SlabSt.empty).2
+
+theorem evmJsBodyEntry_nextWord : evmJsBodyEntry.nextWord = 44 := rfl
+
+/-- The whole program from the empty state: a valid vault spend whose input openings are the
+trace's words from `48` (input `0`) and from `evmJsIn1Base K T d evmJsPub evmJsBodyEntry`
+(input `1`). -/
+theorem pool5JoinSplitEvmM_soundAt (w : Nat → BitVec 64) (K : K256Hash) (T : JsHash) (d : Nat)
+    (hd : 2 * d < 64) (hK : K.Sound w (evmJsK256Slots d)) (hT : T.Sound w evmJsTsSlots) :
+    SlabSoundAt w SlabSt.empty (pool5JoinSplitEvmM K T d)
+      (fun out => ∃ V : ValidPool5JoinSplitEvm d (out.poolScope.vals w) (out.poolRoot.vals w)
+          (out.nf0.vals w) (out.nf1.vals w) (out.cmOut0.vals w) (out.cmOut1.vals w)
+          (out.cmOut2.vals w) (out.pubAsset.vals w) (out.pubOut.vals w) (out.recipient.vals w)
+          (out.memoHash.vals w),
+        EvmJsInputAt w 48 V.in0 ∧
+          EvmJsInputAt w (evmJsIn1Base K T d evmJsPub evmJsBodyEntry) V.in1) := by
+  unfold pool5JoinSplitEvmM
+  refine SlabSoundAt.bind (SlabSound.at (allocEvmJsPub_pubSound w).sound SlabSt.empty)
+    fun pub s e _ => ?_
+  have hpub : pub = evmJsPub := congrArg Prod.fst e
+  have hs : s = evmJsBodyEntry := congrArg Prod.snd e
+  subst hpub hs
+  intro hrows
+  obtain ⟨hout, V, h0, h1⟩ :=
+    pool5JoinSplitEvmBody_soundAt w K T d hd hK hT evmJsPub evmJsBodyEntry hrows
+  rw [hout]
+  rw [evmJsBodyEntry_nextWord] at h0
+  exact ⟨V, h0, h1⟩
+
+/-- The public handles carry the statement words, field by field. -/
+theorem evmJsPubIo_eq (w : Nat → BitVec 64)
     (poolScope poolRoot nf0 nf1 cmOut0 cmOut1 cmOut2 pubAsset pubOut recipient memoHash :
       List (BitVec 64))
     (h1 : poolScope.length = 4) (h2 : poolRoot.length = 4) (h3 : nf0.length = 4)
@@ -649,13 +764,11 @@ theorem evmJsValid_of_pubIo (d : Nat) (w : Nat → BitVec 64)
     (h10 : recipient.length = 4)
     (out : EvmJsPubWires)
     (hio : mkEvmJsPubIo poolScope poolRoot nf0 nf1 cmOut0 cmOut1 cmOut2 pubAsset pubOut recipient
-      memoHash = out.toPubIo w)
-    (hValid : Nonempty (ValidPool5JoinSplitEvm d (out.poolScope.vals w) (out.poolRoot.vals w)
-      (out.nf0.vals w) (out.nf1.vals w) (out.cmOut0.vals w) (out.cmOut1.vals w)
-      (out.cmOut2.vals w) (out.pubAsset.vals w) (out.pubOut.vals w) (out.recipient.vals w)
-      (out.memoHash.vals w))) :
-    Nonempty (ValidPool5JoinSplitEvm d poolScope poolRoot nf0 nf1 cmOut0 cmOut1 cmOut2 pubAsset
-      pubOut recipient memoHash) := by
+      memoHash = out.toPubIo w) :
+    poolScope = out.poolScope.vals w ∧ poolRoot = out.poolRoot.vals w ∧ nf0 = out.nf0.vals w ∧
+      nf1 = out.nf1.vals w ∧ cmOut0 = out.cmOut0.vals w ∧ cmOut1 = out.cmOut1.vals w ∧
+      cmOut2 = out.cmOut2.vals w ∧ pubAsset = out.pubAsset.vals w ∧ pubOut = out.pubOut.vals w ∧
+      recipient = out.recipient.vals w ∧ memoHash = out.memoHash.vals w := by
   unfold EvmJsPubWires.toPubIo mkEvmJsPubIo at hio
   obtain ⟨g10, eMemo⟩ := List.append_inj hio (by simp [h1, h2, h3, h4, h5, h6, h7, h8, h9, h10])
   obtain ⟨g9, eRec⟩ := List.append_inj g10 (by simp [h1, h2, h3, h4, h5, h6, h7, h8, h9])
@@ -667,11 +780,21 @@ theorem evmJsValid_of_pubIo (d : Nat) (w : Nat → BitVec 64)
   obtain ⟨g3, eNf1⟩ := List.append_inj g4 (by simp [h1, h2, h3])
   obtain ⟨g2, eNf0⟩ := List.append_inj g3 (by simp [h1, h2])
   obtain ⟨eScope, eRoot⟩ := List.append_inj g2 (by simp [h1])
-  rw [eScope, eRoot, eNf0, eNf1, eCm0, eCm1, eCm2, eAsset, ePub, eRec, eMemo]
-  exact hValid
+  exact ⟨eScope, eRoot, eNf0, eNf1, eCm0, eCm1, eCm2, eAsset, ePub, eRec, eMemo⟩
+
+/-- The program's public words are the statement: `SlabSoundPub` with no private claim. -/
+theorem pool5JoinSplitEvmM_pubSound (w : Nat → BitVec 64) (K : K256Hash) (T : JsHash) (d : Nat) :
+    SlabSoundPub w (pool5JoinSplitEvmM K T d) (fun out => out.toPubIo w) (fun _ => True) := by
+  unfold pool5JoinSplitEvmM
+  exact (allocEvmJsPub_pubSound w).then_priv
+    (fun pub s => pool5JoinSplitEvmBody_pubIoRev K T d pub s)
+    (fun pub s => by rw [pool5JoinSplitEvmBody_fst])
+    (fun _ _ => ⟨fun _ _ => trivial⟩)
 
 /-- **Soundness of the flat EVM JoinSplit (no hash assumption).** A satisfying trace for the
-statement `mkEvmJsPubIo ...` is a valid vault spend of that statement. -/
+statement `mkEvmJsPubIo ...` is a valid vault spend of that statement whose two input openings
+(dummy flag, `skSpend`, `guardRoot`, `asset`, amount, `appTag`, `salt`, `leafIdx`) are the trace's
+own words: input `0` from word `48`, input `1` from where the builder places its gadget. -/
 theorem pool5JoinSplitEvmCircuit_sat_implies_valid (d : Nat) (hd : 2 * d < 64)
     (poolScope poolRoot nf0 nf1 cmOut0 cmOut1 cmOut2 pubAsset pubOut recipient memoHash :
       List (BitVec 64))
@@ -683,25 +806,18 @@ theorem pool5JoinSplitEvmCircuit_sat_implies_valid (d : Nat) (hd : 2 * d < 64)
     (hsat : (pool5JoinSplitEvmCircuit d).Sat
       (mkEvmJsPubIo poolScope poolRoot nf0 nf1 cmOut0 cmOut1 cmOut2 pubAsset pubOut recipient
         memoHash) w) :
-    Nonempty (ValidPool5JoinSplitEvm d poolScope poolRoot nf0 nf1 cmOut0 cmOut1 cmOut2 pubAsset
-      pubOut recipient memoHash) := by
-  have hSpec : SlabSoundPub w (pool5JoinSplitEvmM k256FlatHash jsFlatHash d)
-      (fun out => out.toPubIo w)
-      (fun out => Nonempty (ValidPool5JoinSplitEvm d (out.poolScope.vals w) (out.poolRoot.vals w)
-        (out.nf0.vals w) (out.nf1.vals w) (out.cmOut0.vals w) (out.cmOut1.vals w)
-        (out.cmOut2.vals w) (out.pubAsset.vals w) (out.pubOut.vals w) (out.recipient.vals w)
-        (out.memoHash.vals w))) := by
-    unfold pool5JoinSplitEvmM
-    refine (allocEvmJsPub_pubSound w).then_priv
-      (fun pub s => pool5JoinSplitEvmBody_pubIoRev k256FlatHash jsFlatHash d pub s)
-      (fun pub s => by rw [pool5JoinSplitEvmBody_fst])
-      (fun pub _ => ?_)
-    refine (pool5JoinSplitEvmBody_sound w k256FlatHash jsFlatHash d hd
-      (k256FlatHash_sound w _) (jsFlatHash_sound w _) pub).weaken fun out ⟨hEq, hValid⟩ => ?_
-    rwa [hEq]
-  obtain ⟨hio, hValid⟩ := SlabM.run_sound hSpec hsat
-  exact evmJsValid_of_pubIo d w poolScope poolRoot nf0 nf1 cmOut0 cmOut1 cmOut2 pubAsset pubOut
-    recipient memoHash h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 _ hio hValid
+    ∃ V : ValidPool5JoinSplitEvm d poolScope poolRoot nf0 nf1 cmOut0 cmOut1 cmOut2 pubAsset
+      pubOut recipient memoHash,
+      EvmJsInputAt w 48 V.in0 ∧
+        EvmJsInputAt w (evmJsIn1Base k256FlatHash jsFlatHash d evmJsPub evmJsBodyEntry) V.in1 := by
+  obtain ⟨hio, -⟩ := SlabM.run_sound (pool5JoinSplitEvmM_pubSound w k256FlatHash jsFlatHash d) hsat
+  have hpos := SlabM.run_soundAt (pool5JoinSplitEvmM_soundAt w k256FlatHash jsFlatHash d hd
+    (k256FlatHash_sound w _) (jsFlatHash_sound w _)) hsat
+  obtain ⟨e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11⟩ :=
+    evmJsPubIo_eq w poolScope poolRoot nf0 nf1 cmOut0 cmOut1 cmOut2 pubAsset pubOut recipient
+      memoHash h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 _ hio
+  subst e1 e2 e3 e4 e5 e6 e7 e8 e9 e10 e11
+  exact hpos
 
 /-! ### Falsifiability teeth -/
 
@@ -716,7 +832,7 @@ theorem tooth_evm_joinsplit_same_nullifier_unsat (d : Nat) (hd : 2 * d < 64)
     ¬ (pool5JoinSplitEvmCircuit d).Sat
       (mkEvmJsPubIo poolScope poolRoot nf nf cmOut0 cmOut1 cmOut2 pubAsset pubOut recipient
         memoHash) w := fun hsat => by
-  obtain ⟨v⟩ := pool5JoinSplitEvmCircuit_sat_implies_valid d hd poolScope poolRoot nf nf cmOut0
+  obtain ⟨v, -⟩ := pool5JoinSplitEvmCircuit_sat_implies_valid d hd poolScope poolRoot nf nf cmOut0
     cmOut1 cmOut2 pubAsset pubOut recipient memoHash h1 h2 h3 h3 h5 h6 h7 h8 h9 h10 w hsat
   exact v.hnfDistinct rfl
 
@@ -732,7 +848,7 @@ theorem tooth_evm_joinsplit_pub_out_over_u128_unsat (d : Nat) (hd : 2 * d < 64)
     ¬ (pool5JoinSplitEvmCircuit d).Sat
       (mkEvmJsPubIo poolScope poolRoot nf0 nf1 cmOut0 cmOut1 cmOut2 pubAsset [p0, p1, p2, p3]
         recipient memoHash) w := fun hsat => by
-  obtain ⟨v⟩ := pool5JoinSplitEvmCircuit_sat_implies_valid d hd poolScope poolRoot nf0 nf1 cmOut0
+  obtain ⟨v, -⟩ := pool5JoinSplitEvmCircuit_sat_implies_valid d hd poolScope poolRoot nf0 nf1 cmOut0
     cmOut1 cmOut2 pubAsset [p0, p1, p2, p3] recipient memoHash h1 h2 h3 h4 h5 h6 h7 h8 rfl h10 w
     hsat
   have h := v.hpubOut
@@ -759,9 +875,10 @@ end PanZk.Authmesh.Pool5JoinSplitEvm
   PanZk.Authmesh.Pool5JoinSplitEvm.evmNote_msg_bytes
   PanZk.Authmesh.Pool5JoinSplitEvm.quadMerkleStepWithW_soundK
   PanZk.Authmesh.Pool5JoinSplitEvm.quadMerkleClimbWithW_soundK
-  PanZk.Authmesh.Pool5JoinSplitEvm.evmJsInputW_sound
+  PanZk.Authmesh.Pool5JoinSplitEvm.evmJsInputW_soundAt
   PanZk.Authmesh.Pool5JoinSplitEvm.evmJsOutputW_sound
-  PanZk.Authmesh.Pool5JoinSplitEvm.pool5JoinSplitEvmBody_sound
+  PanZk.Authmesh.Pool5JoinSplitEvm.pool5JoinSplitEvmBody_soundAt
+  PanZk.Authmesh.Pool5JoinSplitEvm.pool5JoinSplitEvmM_soundAt
   PanZk.Authmesh.Pool5JoinSplitEvm.pool5JoinSplitEvmCircuit_sat_implies_valid
   PanZk.Authmesh.Pool5JoinSplitEvm.tooth_evm_joinsplit_same_nullifier_unsat
   PanZk.Authmesh.Pool5JoinSplitEvm.tooth_evm_joinsplit_pub_out_over_u128_unsat
