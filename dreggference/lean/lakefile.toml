@@ -19,6 +19,13 @@ name = "jaune"
 git = "https://github.com/emberian/jaune.git"
 rev = "cdd80ef4cb264a75f07387081739cee7dac20b02"
 
+# trjitt: the Lean to Solana bytecode compiler; Dreggference.Evm.Weth9Solana imports its WETH9
+# transfer program (Trjitt.Compile.WethSpec).
+[[require]]
+name = "trjitt"
+git = "https://github.com/emberian/trjitt.git"
+rev = "7dd2b668efc99df9ab3652297986bfe53afd8a38"
+
 [[lean_exe]]
 name = "emit-dreggfi-evm"
 root = "Dreggference.Evm.EmitMain"
