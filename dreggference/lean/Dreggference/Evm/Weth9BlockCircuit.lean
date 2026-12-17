@@ -977,9 +977,11 @@ def costLine (name : String) (n : Nat) (blk one : Nat × Nat × Nat × Nat) : St
     s!"{n} single transfers words {n * one.1}, rows {n * one.2.1}, Keccak calls {n * one.2.2.1}, {n * one.2.2.2} bytes " ++
     s!"(one: words {one.1}, rows {one.2.1}, calls {one.2.2.1})"
 
-/-- The certified tier on one instance: `SlabMerge.mergeCircuit` on the lifted form of `c`, its
-certificate checked against the lifted key (`SlabKey.simCheck`: the merged key refines the
-recomputed one), then the unread words dropped (`SlabCall.Circuit.compact`). Writes
+/-- The certified tier on one instance: `SlabMerge.mergeCircuit` on the lifted form of `c`, with
+Keccak-f outputs merged as a function of their inputs, its two certificates checked against the
+lifted key (`SlabMerge.Merged.checks`: by `SlabMerge.merge_equivalent` the merged key proves
+exactly the recomputed one's statements), then the unread words dropped
+(`SlabCall.Circuit.compact`). Writes
 `<outDir>/<name>.slcl` and `.run`: the run's inputs are the merged words that hold an input word
 of the lifted circuit (that is, below `inputWords` in `c`), each with that word's index in `c` as
 its source. Returns the costs of the lifted, the merged and the compacted circuit. -/
@@ -987,10 +989,12 @@ def emitMerged (outDir name : String) (c : SlabCircuit) (inputWords : Nat) :
     ExceptT String IO (Dsig.Compiler.SlabCall.Cost × Dsig.Compiler.SlabCall.Cost × Dsig.Compiler.SlabCall.Cost) := do
   let some (c1, keep) := PanZk.Keccak.KeccakCall.liftKeccakWith c
     | throw s!"{name}: the Keccak lift refused the circuit"
-  let (cm, sim) := Dsig.Compiler.SlabMerge.mergeCircuit c1
-  unless Dsig.Compiler.SlabKey.simCheck (Dsig.Compiler.SlabKey.Circuit.key cm)
-      (Dsig.Compiler.SlabKey.Circuit.key c1) sim do
-    throw s!"{name}: the merge certificate does not check"
+  let fn : String → List UInt8 → Bool := fun tag _ => tag == PanZk.Keccak.KeccakCall.keccakFCo.tag
+  let merged := Dsig.Compiler.SlabMerge.mergeCircuit fn c1
+  let cm := merged.circuit
+  let sim := merged.sim
+  unless merged.checks fn c1 do
+    throw s!"{name}: the merge certificates do not check"
   let some c2 := cm.compact | throw s!"{name}: compact refuses the merged circuit"
   let keep2 := cm.keep
   let mut src : Array (Option Nat) := Array.replicate cm.base.numWords none
