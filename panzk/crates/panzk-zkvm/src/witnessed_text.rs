@@ -25,6 +25,15 @@ pub const STR_CHECK_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/witness
 /// SHA-256 of [`STR_CHECK_SEMBOOK`].
 pub const STR_CHECK_SEMBOOK_SHA256: &str = "4430b507c63430c050e9715a2ef30b7be65ac54aec6e756c65fc5b62c839e781";
 
+/// The Lean-emitted request check for the example template (Lean `RequestRegions.reqBook
+/// ReqExample.pieces`): `Example.lean`'s messages body behind a request line, `Host`, a credential
+/// header and two public headers.
+pub const REQUEST_EXAMPLE_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/witnessed_call_request_example.sembook");
+/// SHA-256 of [`REQUEST_EXAMPLE_SEMBOOK`].
+pub const REQUEST_EXAMPLE_SEMBOOK_SHA256: &str = "8ee04ec6698bf770e15f46939b66ff7bee0959fa5a04fb263ac753938b6fca3d";
+/// The request bytes the example layout is for (Lean `ReqExample.request`, emitted with the book).
+pub const REQUEST_EXAMPLE_BYTES: &[u8] = include_bytes!("../artifacts/sem_vm/witnessed_call_request_example.bin");
+
 /// The cell where the string-body check reads its transition table (Lean: the entry's `tb`).
 pub const TABLE_CELL: u64 = 0;
 /// The cell where the string-body check's stream starts (Lean `streamBase`).
@@ -42,6 +51,18 @@ pub fn str_check_program() -> Result<SemVmProgram, SemVmError> {
         return Err(SemVmError::InvalidProgram("pinned Lean book 'witnessed_call_str_check' SHA-256 mismatch".into()));
     }
     SemVmProgram::from_lean_book_bytes(STR_CHECK_SEMBOOK)
+}
+
+/// Load the pinned example request check book. Entry region `req_check` on `(base, 0)` checks the
+/// request stream at cell `base` against the layout (literal bytes through the `lit_chain` table,
+/// hidden runs through the scanner); Lean `reqBook_requestBytes`: a run with outcome `Ok` has the
+/// stream equal to `requestBytes` of the template with UTF-8 strings in the body's holes and
+/// header-safe credentials.
+pub fn request_example_program() -> Result<SemVmProgram, SemVmError> {
+    if sha256_hex(REQUEST_EXAMPLE_SEMBOOK) != REQUEST_EXAMPLE_SEMBOOK_SHA256 {
+        return Err(SemVmError::InvalidProgram("pinned Lean book 'witnessed_call_request_example' SHA-256 mismatch".into()));
+    }
+    SemVmProgram::from_lean_book_bytes(REQUEST_EXAMPLE_SEMBOOK)
 }
 
 /// The automaton's transition table as the book carries it: entry `256 s + b` is the state after
@@ -75,9 +96,9 @@ pub fn stream_words(bytes: &[u8]) -> Vec<u64> {
     padded.chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().unwrap())).collect()
 }
 
-/// The initial arena of the string-body check over `stream`: the transition table at
-/// [`TABLE_CELL`], the stream at [`STREAM_CELL`].
-pub fn str_check_arena(prog: &SemVmProgram, stream: &[u8]) -> Result<Vec<u64>, SemVmError> {
+/// The initial arena of a text book (one with the `str_table` region) over `stream`: the
+/// transition table at [`TABLE_CELL`], the stream at [`STREAM_CELL`].
+pub fn text_arena(prog: &SemVmProgram, stream: &[u8]) -> Result<Vec<u64>, SemVmError> {
     let table = transition_table(prog)?;
     let mut arena = vec![0u64; 2 * STREAM_CELL as usize];
     for (v, next) in table.iter().enumerate() {

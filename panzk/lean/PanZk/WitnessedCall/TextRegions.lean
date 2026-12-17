@@ -467,10 +467,11 @@ def strCheckBook : SemBook :=
 
 /-! ## 6. Contracts -/
 
-/-- What each region establishes about its lanes. -/
-def strContracts : BookContracts strCheckBook
-  | 0, mem, pos, len, [], ret =>
-    ret = 0#64 ∧ ∃ v, streamBytes mem streamBase pos.toNat len.toNat = esc v ∧ Utf8 v
+/-- What each region of a text book establishes about its lanes: the scanner and table regions
+`1 .. 3` as here, the entry `0` and a further region `4` as the book says (`entry`, `extra`). The
+region proofs below hold for every book and every `entry`, `extra`. -/
+def textContracts (book : SemBook) (entry extra : RegionContract) : BookContracts book
+  | 0, mem, a0, a1, cs, ret => entry mem a0 a1 cs ret
   | 1, mem, p, r, [tb, s, lo], ret =>
     TableOk mem tb → s.toNat < 16 → lo.toNat < 16 → r.toNat < 2 ^ 62 →
       ret = BitVec.ofNat 64 (strScanRun s.toNat (streamBytes mem p lo.toNat r.toNat))
@@ -480,7 +481,16 @@ def strContracts : BookContracts strCheckBook
   | 3, mem, u, _, [tb], _ =>
     u.toNat < 4096 → ∀ v, u.toNat ≤ v → v < 4096 →
       (mem (tb + BitVec.ofNat 64 v)).1 = BitVec.ofNat 64 (strScanStep (v / 256) (v % 256))
+  | 4, mem, a0, a1, cs, ret => extra mem a0 a1 cs ret
   | _, _, _, _, _, _ => True
+
+/-- `str_check`'s contract. -/
+def strCheckEntry : RegionContract
+  | mem, pos, len, [], ret =>
+    ret = 0#64 ∧ ∃ v, streamBytes mem streamBase pos.toNat len.toNat = esc v ∧ Utf8 v
+  | _, _, _, _, _ => True
+
+def strContracts : BookContracts strCheckBook := textContracts strCheckBook strCheckEntry (fun _ _ _ _ _ => True)
 
 theorem strScanTable_length : strScanTable.length = 4096 := by simp [strScanTable]
 
@@ -488,8 +498,8 @@ theorem strScanTable_getD (j : Nat) (hj : j < 4096) :
     (strScanTable.getD j []).getD 0 0#64 = BitVec.ofNat 64 (strScanStep (j / 256) (j % 256)) := by
   simp [strScanTable, List.getD_eq_getElem?_getD, hj]
 
-theorem table_satisfies (sponge : SpongeRel) :
-    RegionSatisfiesContract strCheckBook sponge strContracts tableSrc := by
+theorem table_satisfies (book : SemBook) (entry extra : RegionContract) (sponge : SpongeRel) :
+    RegionSatisfiesContract book sponge (textContracts book entry extra) tableSrc := by
   apply regionSatisfiesContract_of_bwp
   intro mem a0 a1 cs hcs V es₁ h0 h1 hvc
   obtain ⟨tb, rfl⟩ : ∃ tb, cs = [tb] := by
@@ -544,7 +554,7 @@ theorem table_satisfies (sponge : SpongeRel) :
     have hmoreT : (V more.id).getLsbD 0 = true := by
       rw [hmorev, hcv, maskOf_getLsbD_zero, hu1N]; simp; omega
     have hc := hcT (by rw [hmoreT]; rfl) rfl
-    simp only [hsidv, show (3#64 : BitVec 64).toNat = 3 from rfl, strContracts, List.map_cons,
+    simp only [hsidv, show (3#64 : BitVec 64).toNat = 3 from rfl, textContracts, List.map_cons,
       List.map_nil] at hc
     have := hc (by rw [hu1N]; omega) v (by rw [hu1N]; omega) hv
     rwa [htbwv, Nat.add_zero, htbV] at this
@@ -604,8 +614,8 @@ theorem toNat_strScan (s : Nat) (hs : s < 16) (b : Bytes) :
   have := strScanRun_lt s hs b
   rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
 
-theorem full_satisfies (sponge : SpongeRel) :
-    RegionSatisfiesContract strCheckBook sponge strContracts scanFullSrc := by
+theorem full_satisfies (book : SemBook) (entry extra : RegionContract) (sponge : SpongeRel) :
+    RegionSatisfiesContract book sponge (textContracts book entry extra) scanFullSrc := by
   apply regionSatisfiesContract_of_bwp
   intro mem a0 a1 cs hcs V es₁ h0 h1 hvc
   obtain ⟨tb, s, rfl⟩ : ∃ tb s, cs = [tb, s] := by
@@ -708,7 +718,7 @@ theorem full_satisfies (sponge : SpongeRel) :
   · have hb : (V big.id).getLsbD 0 = true := by rw [hbigb]; simpa using hq16
     simp only [hb, ↓reduceIte]
     have hc := hxT hb
-    simp only [hfullv, show (2#64 : BitVec 64).toNat = 2 from rfl, strContracts, List.map_cons,
+    simp only [hfullv, show (2#64 : BitVec 64).toNat = 2 from rfl, textContracts, List.map_cons,
       List.map_nil] at hc
     rw [hc (by rwa [htbwv]) (by omega) (by omega) (by omega), hs16N, hp1v, hpv, hqN]
   · have hb : (V big.id).getLsbD 0 = false := by rw [hbigb]; simpa using hq16
@@ -722,17 +732,17 @@ theorem full_satisfies (sponge : SpongeRel) :
     · have hs : (V small.id).getLsbD 0 = true := by rw [hsmallb]; simp; omega
       simp only [hs, ↓reduceIte]
       have hc := hyT hs
-      simp only [hpartv, show (1#64 : BitVec 64).toNat = 1 from rfl, strContracts, List.map_cons,
+      simp only [hpartv, show (1#64 : BitVec 64).toNat = 1 from rfl, textContracts, List.map_cons,
         List.map_nil] at hc
       rw [hc (by rwa [htbwv]) (by omega) (by rw [hzv]; decide) (by omega), hs16N, hp1v, hpv, hqN,
         hzv]
       rfl
 
 set_option maxRecDepth 8000 in
-theorem part_satisfies (sponge : SpongeRel) :
-    RegionSatisfiesContract strCheckBook sponge strContracts scanPartSrc := by
+theorem part_satisfies (book : SemBook) (entry extra : RegionContract) (sponge : SpongeRel) :
+    RegionSatisfiesContract book sponge (textContracts book entry extra) scanPartSrc := by
   unfold scanPartSrc
-  refine regionSatisfiesContract_of_bwp strCheckBook sponge strContracts 1 "str_scan_part" 1 3
+  refine regionSatisfiesContract_of_bwp book sponge (textContracts book entry extra) 1 "str_scan_part" 1 3
     scanPartProg ?_
   intro mem a0 a1 cs hcs V es₁ h0 h1 hvc
   obtain ⟨tb, s, lo, rfl⟩ : ∃ tb s lo, cs = [tb, s, lo] := by
@@ -842,7 +852,7 @@ theorem part_satisfies (sponge : SpongeRel) :
         rw [hcfv, BitVec.getLsbD_and, hmoreb, hbigb]; simp [hE, hq16]
       simp only [hb, ↓reduceIte]
       have hc := hxT hb
-      simp only [hfullv, show (2#64 : BitVec 64).toNat = 2 from rfl, strContracts, List.map_cons,
+      simp only [hfullv, show (2#64 : BitVec 64).toNat = 2 from rfl, textContracts, List.map_cons,
         List.map_nil] at hc
       rw [hc (by rwa [htbwv]) (by omega) (by omega) (by omega), hs16N, hp1v, hpv, hqN]
     · have hb : (V callFull.id).getLsbD 0 = false := by
@@ -853,7 +863,7 @@ theorem part_satisfies (sponge : SpongeRel) :
       rw [htv]
       simp only [hp, ↓reduceIte]
       have hc := hyT hp
-      simp only [hpartv, show (1#64 : BitVec 64).toNat = 1 from rfl, strContracts, List.map_cons,
+      simp only [hpartv, show (1#64 : BitVec 64).toNat = 1 from rfl, textContracts, List.map_cons,
         List.map_nil] at hc
       rw [hc (by rwa [htbwv]) (by omega) (by rw [hzv]; decide) (by omega), hs16N, hp1v, hpv, hqN,
         hzv]
@@ -916,15 +926,15 @@ theorem check_satisfies (sponge : SpongeRel) :
   have hpos : a0.toNat < 2 ^ 60 := by have := hposlt rfl; rw [hpv, hlimv] at this; simpa using this
   have hlen : a1.toNat < 2 ^ 60 := by have := hlenlt rfl; rw [hlv, hlimv] at this; simpa using this
   have htabC := htT rfl rfl
-  simp only [show (BitVec.ofNat 64 3).toNat = 3 from rfl, strContracts, List.map_cons, List.map_nil,
+  simp only [show (BitVec.ofNat 64 3).toNat = 3 from rfl, strContracts, textContracts, List.map_cons, List.map_nil,
     hzv] at htabC
   have htab : TableOk mem 0#64 := by
     intro v hv
     have := htabC (by decide) v (Nat.zero_le _) hv
     exact this
   have hsC := hsT rfl rfl
-  simp only [hpartv, show (1#64 : BitVec 64).toNat = 1 from rfl, strContracts, List.map_cons,
-    List.map_nil, hzv] at hsC
+  simp only [hpartv, show (1#64 : BitVec 64).toNat = 1 from rfl, strContracts, textContracts,
+    List.map_cons, List.map_nil, hzv] at hsC
   have hloN : (V lo.id).toNat = a0.toNat % 16 := by
     rw [hlov, hpv, hm15v, BitVec.toNat_and, show (15#64).toNat = 2 ^ 4 - 1 from rfl,
       Nat.and_two_pow_sub_one_eq_mod]
@@ -967,11 +977,11 @@ theorem strCheckBook_sound (mem : Heap) (sponge : SpongeRel) (rec : SRec)
       rcases List.mem_cons.mp hsrc with h | h
       · rw [h]; exact check_satisfies sponge
       rcases List.mem_cons.mp h with h | h
-      · rw [h]; exact part_satisfies sponge
+      · rw [h]; exact part_satisfies _ _ _ sponge
       rcases List.mem_cons.mp h with h | h
-      · rw [h]; exact full_satisfies sponge
+      · rw [h]; exact full_satisfies _ _ _ sponge
       rcases List.mem_cons.mp h with h | h
-      · rw [h]; exact table_satisfies sponge
+      · rw [h]; exact table_satisfies _ _ _ sponge
       · exact absurd h List.not_mem_nil)
     mem rec hsem hentry hok
   rw [hcarry] at h
