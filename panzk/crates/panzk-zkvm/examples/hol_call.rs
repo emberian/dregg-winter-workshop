@@ -147,7 +147,7 @@ fn check_sort(prove: bool) {
     );
 
     if prove {
-        use dsig_sheetpan::transition::join::prefix::Cycle;
+        use dsig_sheetpan::transition::prefix::Cycle;
         let issuer = Cycle::register(program, input.to_vec()).unwrap();
         let leaf = issuer.leaf([28; 32]).unwrap();
         let tip = issuer.advance([0; 5], &leaf, &row, [29; 32]).unwrap();

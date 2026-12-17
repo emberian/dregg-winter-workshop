@@ -889,7 +889,7 @@ fn apply(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transition::join::wrap::opening::empty;
+    use crate::transition::wrap::opening::empty;
     use dsig_slab::Bits;
 
     const MIX: &[u8] = include_bytes!("../../../descriptors/transition_mixer.wprg");
@@ -1035,7 +1035,12 @@ mod tests {
         w[..5].copy_from_slice(&old);
         w[5..9].copy_from_slice(&[1, 2, 3, 4]);
         w[9] = 1;
-        let mut s = HashPort::padded([9, 8, 7, 6, 1, 2, 3, 4]);
+        // One block: eight message words, the domain byte and the last
+        // rate bit.
+        let mut s = [0u64; 25];
+        s[..8].copy_from_slice(&[9, 8, 7, 6, 1, 2, 3, 4]);
+        s[8] = 0x1f;
+        s[16] = 1 << 63;
         dsig_field::keccak::keccak_p(&mut s, 12);
         w[10..14].copy_from_slice(&s[..4]);
         w[14] = 42;

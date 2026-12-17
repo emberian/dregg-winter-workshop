@@ -123,19 +123,6 @@ impl<'a> Cross<'a> {
             entries: vec![BinExt::ZERO; 4096],
         }
     }
-    /// Entry (i,j) sums W[h,i] M[h,j] over word addresses h. The view
-    /// selector is part of h, so mixing the two matrices is linear.
-    /// Future equality additions must see the entire concatenated table.
-    pub fn add_view(&mut self, index: usize, view: Self, scale: BinExt) {
-        let n = view.words.len();
-        assert!(std::ptr::eq(
-            &self.words[index * n..(index + 1) * n],
-            view.words
-        ));
-        for (x, y) in self.entries.iter_mut().zip(view.entries) {
-            *x ^= scale * y;
-        }
-    }
 
     /// The first six inner rounds, sent through `tx`; the messages as sent and the point.
     pub fn rounds(

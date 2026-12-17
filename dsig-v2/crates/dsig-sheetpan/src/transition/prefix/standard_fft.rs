@@ -1,4 +1,4 @@
-//! Radix-four FFT-GKR finals for SFR2 and projected proofs. The recorder
+//! Radix-four FFT-GKR finals of a cycle key's child proof. The recorder
 //! supplies the round chains and their challenges. These rows bind the
 //! chains to one another and to the two outgoing linear obligations.
 //!
@@ -197,7 +197,7 @@ fn compare_fft(order: CodewordOrder, d0: usize, total_folds: usize, final_vars: 
         }
         slots.fft_coeffs_val = put(current);
     }
-    let mut spec = crate::transition::join::wrap::opening::empty();
+    let mut spec = crate::transition::wrap::opening::empty();
     finish(&layout, main, &slots, &fg, &mut words, &mut spec).unwrap();
     spec.validate(&layout).unwrap();
     let check = |words: &[u64]| {
@@ -216,7 +216,7 @@ fn compare_fft(order: CodewordOrder, d0: usize, total_folds: usize, final_vars: 
         total_folds: total_folds + 10,
         ..fg
     };
-    let mut other = crate::transition::join::wrap::opening::empty();
+    let mut other = crate::transition::wrap::opening::empty();
     assert!(finish(&layout, main, &slots, &unlisted, &mut words.clone(), &mut other).is_err());
     let out = &words[layout.word_range(main)];
     let expected = [

@@ -97,7 +97,7 @@ pub(super) fn record(
 
 #[test]
 fn cycle_header_preserves_native_bytes_and_shape() {
-    use crate::transition::join::{prefix::tape, wrap::opening::empty};
+    use crate::transition::{prefix::tape, wrap::opening::empty};
     use dsig_binfield::{BinTranscript, wire::Writer};
     use dsig_slab::Bits;
 

@@ -1,6 +1,6 @@
 //! Static shapes of the checked-in books, including actual endpoint
 //! registrations. Pass paths from git ls-files '*.sembook'. No proof runs.
-use dsig_sheetpan::transition::join::prefix::{Ports, Program};
+use dsig_sheetpan::transition::prefix::{Ports, Program};
 use panzk_zkvm::sem_vm::{HashSpongeKind, SemEffect, SemVmProgram};
 use panzk_zkvm::word_ivc::sem::EndpointIvc;
 use std::{env, fs};

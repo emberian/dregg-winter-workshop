@@ -15,7 +15,7 @@ use super::{
     put_bytes, put_u32, put_u64,
 };
 use crate::word_ivc::{Tip, WordIvc};
-use dsig_sheetpan::transition::join::prefix::Cycle;
+use dsig_sheetpan::transition::prefix::Cycle;
 use std::io::Write;
 
 /// The program a genesis registers: `lanes` applications of `wprg` per

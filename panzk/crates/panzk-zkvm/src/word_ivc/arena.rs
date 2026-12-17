@@ -5,7 +5,7 @@
 
 use crate::sem_vm::{ArenaPort, SemEffect, SemRegion, SemVmProgram, StateRootMode};
 use dsig_sheetpan::StepError;
-use dsig_sheetpan::transition::join::prefix::{Count, Cycle, Ports, Program};
+use dsig_sheetpan::transition::prefix::{Count, Cycle, Ports, Program};
 use dsig_slab::word_ops::{ShiftOp, WordLin as L, WordSystem, WordSystemComposer};
 use std::collections::{BTreeMap, BTreeSet};
 

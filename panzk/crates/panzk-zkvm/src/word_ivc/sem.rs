@@ -17,7 +17,7 @@ use dsig_sheetpan::{
     StepError,
     transition::{
         HashPort, State,
-        join::prefix::{Count, Cycle, Ports, Program, Start},
+        prefix::{Count, Cycle, Ports, Program, Start},
     },
 };
 use dsig_slab::word_ops::{ShiftOp, WordCircuitBundle, WordLin as L, WordSystemComposer};

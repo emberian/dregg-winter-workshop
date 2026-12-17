@@ -224,7 +224,7 @@ impl Shape {
 mod tests {
     use super::*;
     use crate::structured::{RowBinExtLin, StructWordLin};
-    use crate::transition::join::wrap::opening::empty;
+    use crate::transition::wrap::opening::empty;
     use crate::unified::UnifiedStepCo;
     use dsig_binfield::BinTranscript;
     use dsig_field::rng::XofRng;

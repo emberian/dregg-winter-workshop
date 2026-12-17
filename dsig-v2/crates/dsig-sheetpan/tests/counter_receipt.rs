@@ -8,7 +8,7 @@
 //! `cargo test --locked -j4 -p dsig-sheetpan --test counter_receipt -- --nocapture`
 //! with `DSIG_THREADS=4 RAYON_NUM_THREADS=4` (gate pending on hbox).
 use dsig_sheetpan::StepError;
-use dsig_sheetpan::transition::join::prefix::{Accepted, Count, Cycle, Program};
+use dsig_sheetpan::transition::prefix::{Accepted, Count, Cycle, Program};
 use std::time::Instant;
 
 const COUNTER: &[u8] = include_bytes!("../descriptors/cycle_counter.wprg");

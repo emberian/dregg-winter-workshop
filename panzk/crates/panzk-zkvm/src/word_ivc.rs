@@ -15,7 +15,7 @@ pub mod sem;
 use crate::simd_jit::SimdJitError;
 use cycle::StepProgram;
 use dsig_sheetpan::StepError;
-use dsig_sheetpan::transition::join::prefix::{Count, Cycle, Digest, Ports, Program};
+use dsig_sheetpan::transition::prefix::{Count, Cycle, Digest, Ports, Program};
 use dsig_slab::word_ops::WordCircuitBundle;
 
 #[derive(Debug)]

@@ -17,7 +17,7 @@
 //! DSIG_THREADS=4 RAYON_NUM_THREADS=4 cargo test --locked -p panzk-zkvm --test cycle_payment -- --nocapture
 //! ```
 use dsig_sheetpan::StepError;
-use dsig_sheetpan::transition::join::prefix::Cycle;
+use dsig_sheetpan::transition::prefix::Cycle;
 use panzk_zkvm::{
     fixed_point_recursion::checkpoint::{
         Balances, EndpointJournal, Ops, PaymentRequest, payment_program,

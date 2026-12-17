@@ -110,11 +110,6 @@ impl Programs<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum Phase<'a> {
-    Plain,
-    Node(Job<'a>),
-}
 /// A Step (one child), or a Join or the fourth key of a tree (two).
 #[derive(Clone, Copy)]
 pub(super) struct Job<'a> {
@@ -154,14 +149,6 @@ impl<'a> Job<'a> {
             ck::STEP => self.step,
             ck::JOIN => self.join,
             _ => self.shared,
-        }
-    }
-}
-impl<'a> Phase<'a> {
-    pub(super) fn programs(&self) -> Option<Programs<'a>> {
-        match self {
-            Phase::Plain => None,
-            Phase::Node(job) => Some(job.programs),
         }
     }
 }
@@ -1025,7 +1012,7 @@ impl Cycle {
                     input,
                 })
                 .collect();
-            compile_mode(&children, true, Phase::Node(job))
+            compile_mode(&children, true, job)
         };
         let zero = [0; 5];
         let one = [1, 0, 0, 0, 0];
@@ -1681,7 +1668,7 @@ impl Cycle {
         }
         let next = increment(count)?;
         let pins = self.public(frame.kind, count, &frame.carry, &frame.work);
-        let input = Input::read(&mut Reader::new(frame.proof), true)?;
+        let input = Input::read(&mut Reader::new(frame.proof))?;
         let m = &self.maps;
         let (child, id) = m.key(frame.kind).ok_or(StepError::Codec)?;
         let job = Job {
@@ -1704,7 +1691,7 @@ impl Cycle {
                 input: &input,
             }],
             false,
-            Phase::Node(job),
+            job,
         )
         .map_err(StepError::Prover)?;
         Ok(Node {
@@ -1784,7 +1771,7 @@ impl Cycle {
         let mut inputs = vec![];
         for (frame, size) in frames.iter().zip([left.0, right.0]) {
             pins.push(self.public(frame.kind, size, &frame.carry, &frame.work));
-            inputs.push(Input::read(&mut Reader::new(frame.proof), true)?);
+            inputs.push(Input::read(&mut Reader::new(frame.proof))?);
         }
         let fill = |old: &[E], fresh: &[E], out: &mut [E]| self.quotient(old, fresh, out);
         let job = Job {
@@ -1809,7 +1796,7 @@ impl Cycle {
                 input: &inputs[i],
             });
         }
-        let c = compile_mode(&children, false, Phase::Node(job)).map_err(StepError::Prover)?;
+        let c = compile_mode(&children, false, job).map_err(StepError::Prover)?;
         let node = Node {
             kind: ck::JOIN,
             count,

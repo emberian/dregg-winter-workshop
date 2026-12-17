@@ -66,15 +66,6 @@ impl HashPort {
         self.input.len() / 17 + 1
     }
 
-    /// Rate words of one block of eight message words.
-    pub(crate) fn padded(message: [u64; 8]) -> [u64; 25] {
-        let mut state = [0; 25];
-        state[..8].copy_from_slice(&message);
-        state[8] = 0x1f;
-        state[16] = 1 << 63;
-        state
-    }
-
     /// Each block's permutation input and output, absorbing the lane's
     /// input words.
     pub(crate) fn sponge(&self, lane: &[u64]) -> Vec<([u64; 25], [u64; 25])> {
@@ -554,4 +545,5 @@ impl Transition {
     }
 }
 
-pub mod join;
+pub mod prefix;
+pub mod wrap;

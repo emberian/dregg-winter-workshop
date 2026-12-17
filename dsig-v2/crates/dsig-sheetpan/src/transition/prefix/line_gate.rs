@@ -146,7 +146,7 @@ pub fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transition::join::wrap::opening::empty;
+    use crate::transition::wrap::opening::empty;
     use dsig_binfield::BinTranscript;
     use dsig_slab::Bits;
 

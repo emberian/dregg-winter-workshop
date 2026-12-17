@@ -269,7 +269,7 @@ fn check_affine(compact: bool, depths: [usize; 3], domain: usize, rows: usize) {
         }
         expected.push(results);
     }
-    let mut spec = crate::transition::join::wrap::opening::empty();
+    let mut spec = crate::transition::wrap::opening::empty();
     super::twiddle::build_for(&layout, &mut words, &mut spec, PathLayout::new(compact)).unwrap();
     assert!(
         build_for(

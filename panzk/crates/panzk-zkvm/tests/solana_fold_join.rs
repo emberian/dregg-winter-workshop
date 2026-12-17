@@ -14,14 +14,14 @@
 //! contributions, the output the chain of one bank ending at the bank hash Agave froze. Its inputs
 //! are those three states, the close selector, the shared adder, the opened parent vector and the
 //! message words of the opening and the bank hash, as words of `joinCircuit` (placed in the blocked
-layout by `solana_blocked`). This test solves the rest
+//! layout by `solana_blocked`). This test solves the rest
 //! of the trace from the rows, checks every row and the registered relation, and checks the
 //! joined state's bank hash against Agave's.
 //!
 //! ```sh
 //! cargo test --locked -p panzk-zkvm --test solana_fold_join -- --nocapture
 //! ```
-use dsig_sheetpan::transition::join::prefix::Program;
+use dsig_sheetpan::transition::prefix::Program;
 
 const SLBC: &[u8] = include_bytes!("../descriptors/solana_fold_join.slbc");
 const FROM: &[u8] = include_bytes!("../descriptors/solana_fold_join.from");

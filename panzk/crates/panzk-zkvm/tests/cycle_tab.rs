@@ -30,7 +30,7 @@
 //! In the lane form one call has 15,836 words in a 2^14-word lane, so 32
 //! calls fill the 2^25-bit work segment (33 fitted unrolled).
 use dsig_sheetpan::StepError;
-use dsig_sheetpan::transition::join::prefix::Cycle;
+use dsig_sheetpan::transition::prefix::Cycle;
 use panzk_zkvm::bushel_host::{
     AssetDelta, StepOutcome, TAB_STEP_NCELLS, TabRefusal, TabState, tab_decode,
 };

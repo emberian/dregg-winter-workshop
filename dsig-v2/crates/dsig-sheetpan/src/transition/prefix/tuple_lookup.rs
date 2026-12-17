@@ -1,4 +1,4 @@
-//! Constrain the SFQ1 codeword lookup: an address of `address_bits` bits
+//! Constrain a child's codeword lookup: an address of `address_bits` bits
 //! selects five limbs in one operation. The arena packs each tuple into
 //! eight words, whereas the query table uses word five for the binary
 //! address digits. The caller records the Slab run counter and lifts both
@@ -35,7 +35,7 @@ const SHAPES: [(usize, usize); 2] = [(13, 7), (14, 8)];
 /// On a shape other than `(13, 7)` and `(14, 8)`.
 pub fn segment_vars(address_bits: usize, read_bits: usize) -> usize {
     Shape::new(address_bits, read_bits)
-        .expect("SFQ1 tuple lookup shape")
+        .expect("tuple lookup shape")
         .vars()
 }
 
@@ -136,7 +136,7 @@ impl TupleLookup {
     }
 
     fn shape(&self) -> Shape {
-        Shape::new(self.address_bits, self.read_bits).expect("SFQ1 tuple lookup shape")
+        Shape::new(self.address_bits, self.read_bits).expect("tuple lookup shape")
     }
 
     /// Segment-relative extension slots, arena then reads. The arena point
@@ -177,7 +177,7 @@ impl TupleLookup {
         words: &mut [u64],
     ) -> Result<(), &'static str> {
         let Some(s) = Shape::new(self.address_bits, self.read_bits) else {
-            return Err("unsupported SFQ1 tuple lookup shape");
+            return Err("unsupported tuple lookup shape");
         };
         let (k, n) = (s.k, s.n);
         if words.len() != 1 << (s.vars() - 6)
@@ -191,7 +191,7 @@ impl TupleLookup {
             .into_iter()
             .any(|(rows, n, d)| rows.len() != n || rows.iter().any(|row| row.len() != d))
         {
-            return Err("SFQ1 tuple lookup shape");
+            return Err("tuple lookup shape");
         }
         words.fill(0);
         rec.absorb_const_small(&[2, k as u8, n as u8, BITS as u8]);
@@ -361,7 +361,7 @@ fn endpoints(reg: &mut Region, s: Shape) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transition::join::wrap::opening::empty;
+    use crate::transition::wrap::opening::empty;
     use dsig_binfield::{BinTranscript, GF2_64};
     use dsig_field::rng::XofRng;
     use dsig_slab::{Bits, CoProver, CoVerifier, Layout, SelfShoutCo, ShoutDigitBase};

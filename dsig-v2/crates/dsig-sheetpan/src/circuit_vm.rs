@@ -308,8 +308,7 @@ pub fn try_compile_parent_verifier_vm(
     geom: EvalVmGeometry,
 ) -> Result<EvalVmProgram, EvalVmCapacityError> {
     let compile = |irregular, geometry| {
-        compile_with_wiring(layout, segs, batch_sys, slots, spec, geometry, Wiring::Parent { irregular })
-            .map(|(program, _, _)| program)
+        compile_with_wiring(layout, segs, batch_sys, slots, spec, geometry, irregular)
     };
     // Keep the original lowering whenever it fits. Retry exhausted
     // arithmetic banks with a fresh builder and the same geometry.
@@ -320,49 +319,6 @@ pub fn try_compile_parent_verifier_vm(
     }
 }
 
-/// A view has no batch outer sumcheck. Its 17 lanes are available
-/// for public GF(2^64) words embedded as extension elements.
-pub(crate) fn pin_slot(slots: &ParentSlots, i: usize) -> SlotId {
-    assert!(i < 17 * 8);
-    SumcheckMap::slot_of(slots.sc.batch_outer + i / 8, i % 8)
-}
-
-/// Compile Binary::verify's reduction before its joint inner sumcheck.
-/// The caller binds all five limbs at each pin_slot, fixes nz_bit to
-/// one and supplies the low joint challenges at the usual uni_inner
-/// challenge slots, including the linked EqTree inputs.
-pub(crate) fn compile_view_prefix(
-    vk: &crate::StepVk,
-    spec: &UnifiedStepSpec,
-    pins: &[u64],
-) -> Result<(EvalVmProgram, SlotId, SlotId), crate::StepError> {
-    let slots = &vk.slots;
-    if pins.len() != spec.dynamic_positions.len()
-        || pins.len() > 17 * 8
-        || spec.link_dims() != (slots.uni_tau_r.len(), slots.uni_tau_l.len(), slots.uni_tau_p.len())
-        || spec.max_outer_vars() != slots.uni_tau_outer.len()
-        || spec.word_regions.len() != slots.uni_word_finals.len()
-        || spec.binext_regions.len() != slots.uni_be_finals.len()
-        || spec.bshout.is_none()
-        || spec.ring_frob.is_none()
-        || spec.fft_gkr.is_none()
-        || spec.transcript.is_none()
-        || spec.squeeze.is_none()
-        || spec.validate(&vk.layout).is_err()
-    {
-        return Err(crate::StepError::BadStatement("incompatible SDW1 prefix layout"));
-    }
-    compile_with_wiring(
-        &vk.layout, &vk.segs, &vk.batch_sys, slots, spec, vk.vm_program.geom.clone(), Wiring::View,
-    )
-    .map_err(crate::StepError::Capacity)
-}
-
-enum Wiring {
-    Parent { irregular: bool },
-    View,
-}
-
 fn compile_with_wiring(
     layout: &Layout,
     segs: &StepSegs,
@@ -370,9 +326,8 @@ fn compile_with_wiring(
     slots: &ParentSlots,
     spec: &UnifiedStepSpec,
     geom: EvalVmGeometry,
-    wiring: Wiring,
-) -> Result<(EvalVmProgram, SlotId, SlotId), EvalVmCapacityError> {
-    let parent = matches!(wiring, Wiring::Parent { .. });
+    irregular: bool,
+) -> Result<EvalVmProgram, EvalVmCapacityError> {
     let mut vm = EvalVmBuilder::new(geom);
 
     let sc = &slots.sc;
@@ -405,7 +360,7 @@ fn compile_with_wiring(
     let lane_start = 17 - slots.batch_tau_l.len();
     let inner_rounds = 18 - slots.batch_tau_l.len();
     let batch_rho_step = SumcheckMap::deg2_chals(sc.batch_inner, inner_rounds);
-    if let Wiring::Parent { irregular } = wiring {
+    {
         let r_j = &batch_r_outer[0..6];
         let r_i = &batch_r_outer[6..lane_start];
         let rho_lane = &batch_r_outer[lane_start..];
@@ -515,7 +470,7 @@ fn compile_with_wiring(
     // 2. Parent Coprocessor 1: `KeccakCo`. The layers are `KeccakGkrLayout`'s; here, on its mirrors,
     //    the top claim (`eq` weights) and the input reduction's `mu` factor.
     // --------------------------------------------------------------------------------------------
-    if parent {
+    {
         let r0 = &slots.keccak_r0;
         // The top claim: `mu = eq(r0[11..15])`, value `top + sum_{z in RC} eq(r0[..11], z)` (`kappa = 1`).
         let eq_places = vm.eq_table(&r0[11..15]);
@@ -549,7 +504,7 @@ fn compile_with_wiring(
     let ss_r_k = SumcheckMap::deg2_chals(sc.ss_k, STEP_CANOPY_LOG_K);
     let ss_zp = SumcheckMap::deg3_chals(sc.ss_oh, STEP_CANOPY_DV + STEP_CANOPY_LOG_N);
     let ss_rho_q = SumcheckMap::deg2_chals(sc.ss_lin, 7 + STEP_CANOPY_LOG_N);
-    if parent {
+    {
         // `k_rounds`: init == `ss_read`, final == `ss_t_val * ss_e_val`.
         vm.assert_eq_if_nz(SumcheckMap::deg2_init(sc.ss_k), slots.ss_read);
         let k_rhs = vm.mul(slots.ss_t_val, slots.ss_e_val);
@@ -872,9 +827,7 @@ fn compile_with_wiring(
         a_cur = vm.mul(a_cur, slots.uni_alpha_in);
         v
     };
-    // Packed boundary claims enter the joint mix separately, so the
-    // first view-local region starts at scale one.
-    let sc_prior: Option<[SlotId; 5]> = parent.then(|| core::array::from_fn(|_| next_a(&mut vm)));
+    let sc_prior: [SlotId; 5] = core::array::from_fn(|_| next_a(&mut vm));
     let sc_word: Vec<SlotId> = (0..spec.word_regions.len()).map(|_| next_a(&mut vm)).collect();
     let sc_be: Vec<SlotId> = (0..spec.binext_regions.len()).map(|_| next_a(&mut vm)).collect();
     let sc_link = next_a(&mut vm);
@@ -903,7 +856,7 @@ fn compile_with_wiring(
     let z5 = vm.pow_ext(zeta, 5);
     let z16 = vm.pow_ext(zeta, 16);
 
-    let uni_target = {
+    {
         let mut target_a = Vec::with_capacity(32);
         let mut target_b = Vec::with_capacity(32);
 
@@ -915,7 +868,7 @@ fn compile_with_wiring(
             slots.ss_t_val,
             slots.ss_value,
         ];
-        if let Some(sc_prior) = sc_prior {
+        {
             target_a.extend(sc_prior);
             target_b.extend(prior_vals);
         }
@@ -1033,12 +986,7 @@ fn compile_with_wiring(
         }
 
         // Dynamic public statement words (`GF2_64` embedding in `parent_stmt_ext_slots`).
-        let dyn_sum = if parent {
-            vm.dot(&eq_tr[..STEP_STMT_WORDS], &slots.parent_stmt_ext_slots)
-        } else {
-            let pins: Vec<_> = (0..spec.dynamic_positions.len()).map(|i| pin_slot(slots, i)).collect();
-            vm.dot(&eq_tr[..pins.len()], &pins)
-        };
+        let dyn_sum = vm.dot(&eq_tr[..STEP_STMT_WORDS], &slots.parent_stmt_ext_slots);
         let sc_dyn = vm.mul(sc_link, slots.uni_beta_f);
         target_a.push(sc_dyn);
         target_b.push(dyn_sum);
@@ -1107,9 +1055,7 @@ fn compile_with_wiring(
         target_b.push(tr_pub_target);
 
         let uni_target = vm.dot(&target_a, &target_b);
-        if parent {
-            vm.assert_eq_if_nz(SumcheckMap::deg2_init(sc.uni_inner), uni_target);
-        }
+        vm.assert_eq_if_nz(SumcheckMap::deg2_init(sc.uni_inner), uni_target);
         #[cfg(test)]
         eprintln!(
             "[VM-PROF] after 4f (uni_inner_init; pad_runs={} wit_spans={}): {}",
@@ -1117,15 +1063,14 @@ fn compile_with_wiring(
             ts_spec.witness_spans.len(),
             vm.usage_summary()
         );
-        uni_target
-    };
+    }
 
     // 4g. Full analytical whole-table weight `W_total(uni_rho)` (`uni_inner` final == `w_total * uni_table_val`).
-    let w_total = {
+    {
         let mut w_terms: Vec<SlotId> = Vec::with_capacity(32);
 
         // (i) 5 prior claims weights (`sc_prior[i] * seg_sel * eq_eval(z_local, rho_local)`).
-        if let Some(sc_prior) = sc_prior {
+        {
             // Prior 0: `batch` (`batch_rho_step || batch_r_outer[lane_start..]`)
             let mut z0 = Vec::with_capacity(18);
             z0.extend_from_slice(&batch_rho_step);
@@ -1960,15 +1905,11 @@ fn compile_with_wiring(
         }
 
         let w_total = vm.sum_xor(&w_terms);
-        if !parent {
-            return vm.try_finish().map(|program| (program, uni_target, w_total));
-        }
         let exp_inner = vm.mul(w_total, slots.uni_table_val);
         vm.assert_eq_if_nz(SumcheckMap::deg2_final(sc.uni_inner, STEP_BIT_VARS), exp_inner);
         #[cfg(test)]
         eprintln!("[VM-PROF] after 4g(ix) (transcript): {}", vm.usage_summary());
-        w_total
-    };
+    }
 
     // --------------------------------------------------------------------------------------------
     // 5. Parent `BinPcs::verify` (`RingSwitch`, `RingSumcheck`, `RingFrob` alpha->t_tab/f_alpha, `BaseFold`)
@@ -2040,7 +1981,7 @@ fn compile_with_wiring(
         eprintln!("[VM-PROF] after 5 (pcs FINAL): {}", vm.usage_summary());
     }
 
-    vm.try_finish().map(|program| (program, uni_target, w_total))
+    vm.try_finish()
 }
 
 /// Evaluate `StructuredWordCo::eval_region_weight` inside `EvalVm`, factored hierarchically by

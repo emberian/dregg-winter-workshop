@@ -1,4 +1,4 @@
-//! Transcript and chained sumchecks of the one-table SFR2 and SFQ1 unified arguments.
+//! Transcript and chained sumchecks of a child's one-table unified argument.
 //! The caller links the four prior claims, binds the initial and final
 //! evaluations and supplies the outer, lookup and FFT terminal equations.
 use crate::bshout::BinExtShoutProof;
@@ -17,7 +17,7 @@ pub const SEGMENT_VARS: usize = 22;
 pub const PRIOR_WORD: usize = 0;
 pub const PIN_WORD: usize = 128 * 8;
 
-/// Segment-relative raw pin address for the SFQ1 child statement.
+/// Segment-relative raw pin address for the child statement.
 /// Slots 0..128 contain the four prior claims in both shapes.
 pub fn compact_pin_word(i: usize) -> usize {
     PIN_WORD + (i / 5) * 8 + i % 5
@@ -243,26 +243,6 @@ pub fn fill_inner(
     Ok(fill_sumcheck_deg2(w, INNER, target, &proof.inner, &rho))
 }
 
-/// Caller supplies the Slab run counter. The prior claims must already be
-/// constrained against their source reductions in the four PRIOR_WORD lanes.
-#[allow(clippy::too_many_arguments)]
-pub fn record(
-    layout: &Layout,
-    main: SegId,
-    child_spec: &UnifiedStepSpec,
-    pins: &[u64],
-    prior: &[Claim],
-    proof: &UnifiedStepProof,
-    rec: &mut TranscriptRecorder,
-    dst: &mut Vec<SqueezeDstSpan>,
-    words: &mut [u64],
-    spec: &mut UnifiedStepSpec,
-) -> Result<Ports, String> {
-    record_with_key(
-        layout, main, child_spec, pins, prior, proof, rec, dst, words, spec, None,
-    )
-}
-
 /// Use the counter-selected digest for both the spec and verifier key:
 /// the seven words at `chosen` of the counter segment. Actual
 /// verification must bind the counter's public Step digest.
@@ -347,7 +327,7 @@ fn record_core(
     let dim = prior.first().map_or(0, |x| x.0.len());
     let (layers, d_final) = shape(child_spec, dim)?;
     let fft = proof.fft_gkr.as_ref().ok_or("missing unified FFT")?;
-    let f = child_spec.fft_gkr.as_ref().ok_or("SFR2 missing fft spec")?;
+    let f = child_spec.fft_gkr.as_ref().ok_or("missing child FFT spec")?;
     let n = child_spec.max_outer_vars();
     let valid = |r: &[Vec<E>], n, d| r.len() == n && r.iter().all(|v| v.len() == d);
     let lookup = match (&child_spec.bshout, &proof.bshout) {
@@ -608,7 +588,7 @@ fn compact_unified_transcript_matches_native() {
     use crate::fft_gkr::{CodewordOrder, Radix4FftGkrSpec};
     use crate::structured::{StructWordRegion, verify_quad_inner};
     use crate::transcript_tape::{SqueezeCheckSpec, TranscriptCheckSpec};
-    use crate::transition::join::wrap::opening::empty;
+    use crate::transition::wrap::opening::empty;
     use crate::unified::UnifiedStepCo;
     use dsig_binfield::BinTranscript;
 
@@ -668,8 +648,9 @@ fn compact_unified_transcript_matches_native() {
         let mut spec = empty();
         let mut words = vec![0; layout.words()];
         let mut dst = vec![];
-        let result = record(
+        let result = record_with_key(
             &layout, main, &child, &pins, &prior, &proof, &mut rec, &mut dst, &mut words, &mut spec,
+            None,
         );
         if n > 9600 {
             assert!(result.is_err());
