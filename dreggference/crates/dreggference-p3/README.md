@@ -210,8 +210,15 @@ compiles from the S03 graph. The compiler writes the constant and the matrix
 as sums over the graph's own gate sides and keeps a cheaper expression only
 when it expands to the same polynomial. The test
 `ordinary_tape_matches_the_ordinary_terms` runs the tape at sampled points
-against the ordinary part of `p3_native_wire::evaluate`. That the tape
-computes the multilinear extension of the S03 weights is not yet a theorem.
+against the ordinary part of `p3_native_wire::evaluate`.
+[P3OrdinarySound.lean](../../lean/Dreggference/Evm/P3OrdinarySound.lean)
+proves that the two result registers of the tape's operation list hold the
+constant and the multilinear extension of the weights of the ordinary gates
+of the S03 program, for every statement and point (`program_ordinary`), and
+that the two values the verifier's last check uses are those plus the round
+gates' and the masks' parts (`close_values`). Not yet theorems: that the EVM
+interpreter run on the tape's bytes returns those registers, and that the
+round-gate and mask evaluators compute their parts.
 
 The browser wallet creates the transfer and both withdrawal proofs in Wasm.
 The native verifier independently checks the transfer. A new wallet reconstructs

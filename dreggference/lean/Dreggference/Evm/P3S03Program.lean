@@ -582,7 +582,10 @@ Hypotheses and who owes them: `lay` is evaluated by `P3S03Graph.fits`.
 binary commitment. `O` is any opening procedure, and its error is the last
 term. That the verifier's final evaluation is the multilinear extension of
 `(system basis pub).program.weight` is a statement about the Rust and EVM
-evaluators which nothing here proves. -/
+evaluators. `P3OrdinarySound.close_values` proves it for the ordinary gates'
+share as the operation list of the ordinary tape computes it; that the EVM
+interpreter runs that list, and the round gates' and masks' shares, are not
+proved. -/
 theorem sound (two : ∀ x : R, add x x = zero) {S : List R} (hS : S.Nodup) (basis : Nat → R)
     {pub : List (BitVec 64)} (hp : pub.length = 44) (lay : Layout) (w : Nat → BitVec 64)
     (z : Nat → R) (hz : logical z = bits w) (A : Strategy R) (O : Opening R)
