@@ -43,15 +43,14 @@ pub(super) fn artifacts() -> Result<(Vec<u8>, Vec<u8>)> {
         });
     let kernel =
         fs::read(&kernel_path).with_context(|| format!("missing {}", kernel_path.display()))?;
+    // Compiled as src/Experiment.sol with Foundry defaults: the Sepolia escrow
+    // in web/public/inference-deployment.json was built this way, and the
+    // source path is part of the metadata hash in the creation code.
     let source = include_str!("../../../../evm/script/InferenceLease.sol");
     let temp = tempfile::tempdir()?;
     let dir = temp.path();
     directory(&dir.join("src"))?;
-    fs::write(
-        dir.join("foundry.toml"),
-        "[profile.default]\nsrc = \"src\"\n",
-    )?;
-    fs::write(dir.join("src/InferenceLease.sol"), source)?;
+    fs::write(dir.join("src/Experiment.sol"), source)?;
     let ok = Command::new("forge")
         .args([
             "build",
@@ -69,12 +68,11 @@ pub(super) fn artifacts() -> Result<(Vec<u8>, Vec<u8>)> {
             "--root",
         ])
         .arg(dir)
-        .arg("src/InferenceLease.sol")
         .current_dir(dir)
         .status()?;
     ensure!(ok.success(), "cached Foundry build failed");
     let artifact: Value = serde_json::from_slice(&fs::read(
-        dir.join("out/InferenceLease.sol/InferenceLease.json"),
+        dir.join("out/Experiment.sol/InferenceLease.json"),
     )?)?;
     let init = hex::decode(
         artifact["bytecode"]["object"]
@@ -145,7 +143,7 @@ impl Chain {
         rpc(&self.url, name, args)
     }
 
-    fn receipt(&self, tx: &Value) -> Result<Value> {
+    pub(super) fn receipt(&self, tx: &Value) -> Result<Value> {
         let until = Instant::now() + Duration::from_secs(8);
         while Instant::now() < until {
             let r = self.call("eth_getTransactionReceipt", json!([tx]))?;

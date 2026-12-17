@@ -21,9 +21,12 @@ fn main() -> anyhow::Result<()> {
         if op == "exercise" {
             return driver::run(rest);
         }
+        if op == "deployment" {
+            return driver::deployment(rest);
+        }
     }
     let [op, base, folder, rest @ ..] = args.as_slice() else {
-        bail!("resume|decide ROOT CUSTODY CAPTURE GGUF VERIFIER | recover|advance|inspect ROOT CUSTODY | select ROOT CHANNEL | relay PUBLIC_ROOT PACKAGE HASH | statement PUBLIC_ROOT CHANNEL HASH TICK PRICE_WEI | reconcile PUBLIC_ROOT ARCHIVE TRUST BUSHEL HASH | exercise BUYER WORKER GGUF VERIFIER");
+        bail!("resume|decide ROOT CUSTODY CAPTURE GGUF VERIFIER | recover|advance|inspect ROOT CUSTODY | select ROOT CHANNEL | relay PUBLIC_ROOT PACKAGE HASH | statement PUBLIC_ROOT CHANNEL HASH TICK PRICE_WEI | reconcile PUBLIC_ROOT ARCHIVE TRUST BUSHEL HASH | exercise BUYER WORKER GGUF VERIFIER | deployment plan|verify ...");
     };
     let dir = Path::new(folder);
     let action = match (op.as_str(), rest) {
