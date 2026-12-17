@@ -18,7 +18,9 @@
 //! Lean light client (`EthereumCheck.stepCheck`) passes through; the emitter checked every row and
 //! compression before writing. Their trailer is the 92 public words. This test checks the witness
 //! here as well (the compressions recomputed by the Rust add-rotate-xor programs), proves and
-//! verifies each update, and checks that the proof binds the public words.
+//! verifies each update under `BinZkProfile::Everyday80` and `Standard128`, checks that each proof
+//! binds the public words and its profile, and prints its bytes by part (the arx part is the 196
+//! compressions). `DSIG_SLAB_TRACE=1` adds the prover time of each part.
 //!
 //! The circuits and vectors in `descriptors/eth_light/` are written by
 //! `scripts/emit-all panzk/eth-light` (`eth-step-emit` in dreggference/lean over
@@ -26,11 +28,11 @@
 //! program and its witnesses the cycle test (`eth_light_cycle.rs`) reads.
 //!
 //! ```sh
-//! DSIG_THREADS=4 cargo test --locked -p panzk-zkvm --test eth_light_step -- --nocapture
+//! DSIG_THREADS=8 DSIG_SLAB_TRACE=1 cargo test --locked -p panzk-zkvm --test eth_light_step -- --nocapture
 //! ```
 use dsig_binfield::BinZkProfile;
 use dsig_field::rng::XofRng;
-use dsig_slab::slab_circuit::{LoadedSlabCircuit, prove_slab_circuit, verify_slab_circuit};
+use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit};
 use std::time::Instant;
 
 mod solana_vector;
@@ -49,7 +51,26 @@ fn words(bytes: &[u8]) -> Vec<u64> {
     bytes.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect()
 }
 
-/// Check, prove and verify one circuit on one whole-witness vector; return its public words.
+/// The proof's bytes by part: the word-operation rows, the arx programs (the SHA-256
+/// compressions), the multiplier and lookup coprocessors, other calls, the wiring and the opening
+/// of the one committed table. They sum to `proof.byte_len()`.
+fn parts(proof: &SlabCircuitProof) -> String {
+    let and = proof.and_proof.inner().byte_len() + proof.and_proof.added_bytes();
+    let arx: usize = proof.arx_proofs.iter().map(|p| p.inner().to_bytes().len() + p.added_bytes()).sum();
+    let mul: usize = proof.mul_proofs.iter().map(|p| p.inner().byte_len() + p.added_bytes()).sum();
+    let shout: usize = proof.shout_proofs.iter().map(|p| p.inner().byte_len() + p.added_bytes()).sum();
+    let calls: usize = proof.call_proofs.iter().map(|p| p.byte_len()).sum();
+    let wiring = proof.wiring_proof.inner().byte_len() + proof.wiring_proof.added_bytes();
+    let opening = proof.opening.byte_len();
+    assert_eq!(and + arx + mul + shout + calls + wiring + opening, proof.byte_len());
+    format!(
+        "word rows {and}, arx {arx} ({} programs), mul {mul}, lookup {shout}, calls {calls}, wiring {wiring}, opening {opening}",
+        proof.arx_proofs.len()
+    )
+}
+
+/// Check, prove and verify one circuit on one whole-witness vector under each profile; return its
+/// public words.
 fn prove(circuit: &LoadedSlabCircuit, name: &str, vec: &[u8], changed: &[usize], seed: u8) -> Vec<u64> {
     let (index, witness, trailer) = placed(vec);
     assert_eq!(index, (0..circuit.num_words()).collect::<Vec<_>>(), "{name}: a whole witness");
@@ -63,36 +84,43 @@ fn prove(circuit: &LoadedSlabCircuit, name: &str, vec: &[u8], changed: &[usize],
     assert_eq!(recomputed, witness, "{name}: compression outputs");
     circuit.check_witness(&io, &witness).unwrap();
 
-    let profile = BinZkProfile::Everyday80;
-    let mut rng = XofRng::from_seed([seed; 32]);
-    let t = Instant::now();
-    let proof = prove_slab_circuit(circuit, &io, &witness, CONTEXT, profile, &mut rng).unwrap();
-    let prove_ms = t.elapsed().as_secs_f64() * 1e3;
-    let t = Instant::now();
-    verify_slab_circuit(circuit, &io, CONTEXT, profile, &proof).unwrap();
-    let verify_ms = t.elapsed().as_secs_f64() * 1e3;
+    let plan = circuit.build_plan(&io).unwrap();
+    for profile in [BinZkProfile::Everyday80, BinZkProfile::Standard128] {
+        let mut rng = XofRng::from_seed([seed; 32]);
+        let t = Instant::now();
+        let proof = prove_slab_circuit(circuit, &io, &witness, CONTEXT, profile, &mut rng).unwrap();
+        let prove_ms = t.elapsed().as_secs_f64() * 1e3;
+        let t = Instant::now();
+        verify_slab_circuit(circuit, &io, CONTEXT, profile, &proof).unwrap();
+        let verify_ms = t.elapsed().as_secs_f64() * 1e3;
 
-    // The proof binds the public words.
-    for &word in changed {
-        let mut other = io.clone();
-        other[word] ^= 1;
-        assert!(
-            verify_slab_circuit(circuit, &other, CONTEXT, profile, &proof).is_err(),
-            "{name}: public word {word} changed"
+        // The proof binds the public words and its profile.
+        for &word in changed {
+            let mut other = io.clone();
+            other[word] ^= 1;
+            assert!(
+                verify_slab_circuit(circuit, &other, CONTEXT, profile, &proof).is_err(),
+                "{name}: public word {word} changed"
+            );
+        }
+        let other = match profile {
+            BinZkProfile::Everyday80 => BinZkProfile::Standard128,
+            _ => BinZkProfile::Everyday80,
+        };
+        assert!(verify_slab_circuit(circuit, &io, CONTEXT, other, &proof).is_err(), "{name}: {other:?}");
+
+        println!(
+            "{name}: {} words, {} rows, {} compression outputs, table 2^{} bits; {profile:?}: \
+             prove {prove_ms:.1} ms, verify {verify_ms:.1} ms, proof {} B ({}; DSIG_THREADS {:?})",
+            circuit.num_words(),
+            circuit.word_system().num_rows(),
+            circuit.arx_output_words().len(),
+            plan.layout.bit_vars(),
+            proof.byte_len(),
+            parts(&proof),
+            std::env::var("DSIG_THREADS").ok(),
         );
     }
-
-    let plan = circuit.build_plan(&io).unwrap();
-    println!(
-        "{name}: {} words, {} rows, {} compression outputs, table 2^{} bits; \
-         prove {prove_ms:.1} ms, verify {verify_ms:.1} ms, proof {} B (Everyday80, DSIG_THREADS {:?})",
-        circuit.num_words(),
-        circuit.word_system().num_rows(),
-        circuit.arx_output_words().len(),
-        plan.layout.bit_vars(),
-        proof.byte_len(),
-        std::env::var("DSIG_THREADS").ok(),
-    );
     io
 }
 
