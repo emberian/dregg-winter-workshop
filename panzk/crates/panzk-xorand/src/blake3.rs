@@ -607,7 +607,7 @@ fn zk_blake3_layout() -> Result<Layout, String> {
 }
 
 /// Prove one BLAKE3 compression in zero knowledge (`XorAndCo` + `Wiring` via `run_hidden` under
-/// `ZKU1`, `Everyday80 -> Classical128`), keeping the 64-byte block witness hidden.
+/// `ZKU1`, `Everyday80`), keeping the 64-byte block witness hidden.
 pub fn prove_blake3_compress_zk(
     cv: &[u32; 8],
     secret_block: &[u8; 64],
