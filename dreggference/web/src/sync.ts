@@ -29,7 +29,6 @@ export interface NetworkInfo {
   poolDepth: number;
   leafCount: number;
   spineLeafCount: number;
-  spineTip: number;
   currentSlot?: bigint;
   cleanAssociationRoot: Uint8Array | undefined;
   badGapRoot: Uint8Array | undefined;
@@ -62,7 +61,6 @@ export interface TreeSync {
 
 export interface SyncInfo extends TreeSync {
   poolScope: Uint8Array | undefined;
-  spineTip: number | undefined;
   poolDepth: number | undefined;
   poiDepth: number;
   spentNullifiers: Set<string>;
@@ -115,7 +113,6 @@ export function readNetworkStatus(raw: JsonObject): NetworkInfo {
     poolScope: optionalBytes32(raw, "pool_scope", "pool5_scope"),
     leafCount: safeCount(raw, "leaf_count", "leaves") ?? 0,
     spineLeafCount: safeCount(objectValue(raw, "spine_tree"), "leaf_count") ?? 0,
-    spineTip: safeCount(raw, "spine_tip_height", "spine_tip") ?? 0,
     ...(slot && /^\d+$/.test(slot) ? { currentSlot: BigInt(slot) } : {}),
     cleanAssociationRoot: optionalBytes32(raw, "clean_assoc_root"),
     badGapRoot: optionalBytes32(raw, "bad_gap_root"),
@@ -256,7 +253,6 @@ export function readSync(raw: JsonObject): SyncInfo {
   return {
     ...readTree(raw),
     poolScope: optionalBytes32(raw, "pool_scope", "pool5_scope"),
-    spineTip: safeCount(raw, "spine_tip_height", "spine_tip"),
     poolDepth: safeCount(raw, "pool_depth", "pool5_depth"),
     poiDepth,
     spentNullifiers: readSpent(raw),
@@ -296,7 +292,7 @@ async function collectPages(
     if ((safeCount(raw, "page_after") ?? 0) !== cursor) throw changed();
     if (all) {
       if (id(page.poolScope) !== id(all.poolScope) || page.poolDepth !== all.poolDepth ||
-          page.poiDepth !== all.poiDepth || page.spineTip !== all.spineTip ||
+          page.poiDepth !== all.poiDepth ||
           Boolean(page.spine) !== Boolean(all.spine)) throw changed();
       checkTree(all, page);
       if (all.spine && page.spine) checkTree(all.spine, page.spine);

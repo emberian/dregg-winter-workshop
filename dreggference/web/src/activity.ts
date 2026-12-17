@@ -14,8 +14,8 @@ type RecordRow = { sig: string; label: string; slot?: number; stamp?: number; fa
 type ChainRecord = { signature:string; slot:number; blockTime:number; err:unknown };
 const names:Record<string,string> = {
   faucet_usdc:"Deposit · USDC", faucet_wsol:"Deposit · wSOL", faucet_dregg:"Deposit · DREGG",
-  joinsplit_direct_l1:"Private transfer", withdraw_direct_l1:"Withdrawal", init_zk_spine_vault:"Spine vault",
-  flash_swap:"Atomic swap", coreceipt_flash_swap:"Atomic swap", joinsplit_layerless_spine:"Spine transfer",
+  joinsplit_direct_l1:"Private transfer", withdraw_direct_l1:"Withdrawal",
+  flash_swap:"Atomic swap", coreceipt_flash_swap:"Atomic swap",
   flash_swap_usdc_to_wsol:"Swap · USDC → wSOL", flash_swap_wsol_to_usdc:"Swap · wSOL → USDC",
 };
 const operations = new Map<number,string>([[96,"Pool registration"],[97,"Deposit"],[98,"Private spend"],[99,"Swap funding"],[100,"Atomic swap"],[102,"PayWord settlement"],[103,"Private transfer"],[115,"RFQ settlement"],[116,"Service close"]]);
@@ -133,7 +133,7 @@ export function mountActivity(root:HTMLElement, network:boolean, target?:string)
     const addresses=element("section","","ac-sheet");
     addresses.append(element("h2","Accounts & commitments"));
     for (const [name,key] of [["Pool","pool5_pda"],["Root","current_pool_root"],["Scope","pool_scope"],
-      ["Spine vault","spine_vault_pda"],["AMM","amm_pool_pda"],["Program","dreggfi_program_id"],
+      ["AMM","amm_pool_pda"],["Program","dreggfi_program_id"],
       ["Verifier","dsig_verifier_program_id"],["Relayer","relayer_pubkey"]] as const){
       if(typeof d[key]==="string") addressLine(addresses,name,d[key],!["Root","Scope"].includes(name));
     }
@@ -328,7 +328,7 @@ export function mountActivity(root:HTMLElement, network:boolean, target?:string)
       if(!current())return;
       if(deployment(d).address!==pins.pool || d.dsig_verifier_program_id!==VERIFIER)throw Error("Unknown pool");
       area("metrics").replaceChildren(metric("Pool",compact(pins.pool)),metric("Leaves",amount(Number(d.leaf_count))),
-        metric("Spine height",amount(Number(d.spine_tip_height))),metric("Relay slot",d.slot_error?"Unavailable":amount(Number(d.current_slot))));
+        metric("Relay slot",d.slot_error?"Unavailable":amount(Number(d.current_slot))));
       if(network){networkDetails(d);status.textContent="Reported by the relay at "+new Date().toLocaleTimeString();}
       else await showHistory(d);
     }catch{

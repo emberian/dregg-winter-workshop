@@ -50,7 +50,7 @@ try {
       }
       if(req.method()==="GET"&&u.pathname==="/v1/status")return ok({...captured.status,
         ...(pinOK?{}:{pool_id:"00".repeat(32)}),recent_txs:[{tx_signature:signature,kind:"joinsplit_direct_l1"}],
-        leaf_count:"3",current_slot:captured.transaction.slot,spine_tip_height:"0",pool_depth:12,min_security_tier:"Everyday80"});
+        leaf_count:"3",current_slot:captured.transaction.slot,pool_depth:12,min_security_tier:"Everyday80"});
       if(req.method()==="GET"&&u.pathname==="/v1/inference/offer")
         return ok(worker ? {...pins, available:true, status:"ready", observed_unix_s:Math.floor(Date.now()/1000),
           checked_unix_s:Math.floor(Date.now()/1000)}

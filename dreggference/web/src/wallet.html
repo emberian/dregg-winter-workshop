@@ -114,6 +114,8 @@
             <label>Send reference (optional)<input id="send-reference" autocomplete="off" spellcheck="false" placeholder="64 characters"></label>
             <p>References stay in this tab. Scanning checks for returned change without submitting a payment.</p>
             <button type="button" id="check-send">Scan and check sends</button>
+            <button type="button" id="chain-rebuild">Rebuild from Devnet without the relay</button>
+            <p id="chain-rebuild-status" role="status"></p>
             <p id="send-placement" role="status"></p>
             <p id="unsaved-swap">No swap ID saved here. For an interrupted swap, check the original tab or contact the relay before retrying.</p>
             <section id="saved-swap" class="stack" hidden>
@@ -283,7 +285,7 @@
       <dl class="metrics">
         <div><dt>Slot</dt><dd id="network-slot">—</dd></div>
         <div><dt>Pool leaves</dt><dd id="hero-leaf-count">—</dd></div>
-        <div><dt>Spine tip</dt><dd id="hero-spine-tip">—</dd></div>
+        <div><dt>Relay-ledger notes</dt><dd id="hero-spine-tip">—</dd></div>
       </dl>
       <dl class="kv">
         <div><dt>Pool5</dt><dd><a id="pool-link" target="_blank" rel="noopener noreferrer">—</a></dd></div>
