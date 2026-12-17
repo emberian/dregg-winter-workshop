@@ -1,8 +1,14 @@
 import instruments from "./instruments.svg?raw";
-import {warmWorkshop} from "./finder";
+import "./finder";
 import { DreggFiApi, configuredApiBase } from "./api";
 import { LOCAL, SITE, ethereumName, solanaName } from "./site";
-import homeStyle from "./home.css?url";
+import deskStyle from "./home.css?url";
+import namesStyle from "./pages/names.css?url";
+import grantsStyle from "./pages/grants.css?url";
+import agentStyle from "./pages/agent.css?url";
+import interchainStyle from "./pages/interchain.css?url";
+import proofsStyle from "./pages/proofs.css?url";
+import noticeStyle from "./notice.css?url";
 import walletStyle from "./styles.css?url";
 import computeStyle from "./compute.css?url";
 import ethActivityStyle from "./ethereum-activity.css?url";
@@ -38,55 +44,88 @@ function sheet(href: string) {
   return styles.get(href)!;
 }
 
-// Each view is one mounted page; each section is one entry of the main
-// navigation and owns the tabs shown above its views.
+// Each view is one mounted page. Each section is one object on the bench: an
+// entry of the main navigation that owns the tabs shown above its views. The
+// experiments, walkthroughs and recorded runs live behind the object they are
+// about; there is no separate place for them.
 const groups = {
-  home: ["Home", homeStyle],
+  home: ["Desk", deskStyle],
   account: ["Solana wallet", walletStyle],
   "ethereum-wallet": ["Ethereum wallet", ethereumWalletStyle],
-  compute: ["Compute", computeStyle],
-  receipt: ["Check a receipt", poolStyle],
+  names: ["Names", namesStyle],
+  grants: ["Grants", grantsStyle],
+  agent: ["Agent", agentStyle],
+  compute: ["Inference", computeStyle],
+  interchain: ["Interchain", interchainStyle],
+  proofs: ["Proofs", proofsStyle],
+  receipt: ["Check a receipt", noticeStyle],
   finality: ["Check chain finality", researchStyle],
   pool: ["Activity", poolStyle],
   explorer: ["Solana transaction", receiptStyle],
   image: ["Walkthroughs", imageStyle],
   ethereum: ["Ethereum proofs", ethStyle],
-  lab: ["Workshop tools", labStyle],
+  lab: ["Experiments", labStyle],
   protocol: ["Recorded runs", researchStyle],
 } as const;
 type View = keyof typeof groups;
-type Section = "home" | "wallet" | "compute" | "verify" | "agent" | "activity" | "workshop";
-type Tab = { hash: string; label: string; icon?: string; count?: number; hidden?: boolean };
+type Section = "desk" | "wallet" | "names" | "grants" | "agent" | "inference" | "interchain" | "proofs";
+type Tab = { hash: string; label: string; hidden?: boolean };
 
 const sol = SITE.solana !== undefined, eth = SITE.ethereum !== undefined;
 const sections: Record<Section, Tab[]> = {
-  home: [], agent: [],
+  desk: [], agent: [],
   wallet: [
     { hash: "#wallet", label: solanaName(), hidden: !sol },
     { hash: "#sepolia", label: ethereumName(), hidden: !eth },
+    { hash: "#activity", label: "Solana activity", hidden: !sol },
+    { hash: "#activity/ethereum", label: "Ethereum activity", hidden: !eth },
+    { hash: "#lab/exchange", label: "Experiments" },
+    { hash: "#protocol/payments", label: "Recorded payments" },
+    { hash: "#network", label: "Deployment" },
   ],
-  compute: [
+  names: [
+    { hash: "#names", label: "Directory" },
+    { hash: "#lab/ble", label: "Sealed messages" },
+  ],
+  grants: [
+    { hash: "#grants", label: "Grant bench" },
+    { hash: "#protocol/authority", label: "Recorded delegation" },
+    { hash: "#lab/lair", label: "Blind frames" },
+  ],
+  inference: [
     { hash: "#buy", label: solanaName(), hidden: !sol },
     { hash: "#buy/ethereum", label: ethereumName(), hidden: !SITE.ethereum?.inference_escrow },
     { hash: "#buy/native", label: "On your machine" },
+    { hash: "#image/inference", label: "Walkthrough" },
+    { hash: "#lab/roles/market", label: "Under the hood" },
+    { hash: "#protocol/inference", label: "Recorded purchases" },
   ],
-  verify: [
-    { hash: "#verify", label: "Receipt" },
+  interchain: [
+    { hash: "#interchain", label: "Journeys" },
+    { hash: "#verify/finality", label: "Chain finality" },
+    { hash: "#protocol/interchain", label: "Recorded events" },
+  ],
+  proofs: [
+    { hash: "#proofs", label: "Gallery" },
     { hash: "#explorer", label: "Solana transaction", hidden: !sol },
     { hash: "#ethereum", label: "Ethereum proofs" },
-    { hash: "#verify/finality", label: "Chain finality" },
+    { hash: "#verify", label: "Receipt" },
+    { hash: "#image", label: "Walkthroughs" },
+    { hash: "#lab/zolean", label: "Prove something" },
+    { hash: "#protocol", label: "All recorded runs" },
+    { hash: "#protocol/recover", label: "Recovery cases" },
   ],
-  activity: [
-    { hash: "#activity", label: solanaName(), hidden: !sol },
-    { hash: "#activity/ethereum", label: ethereumName(), hidden: !eth },
-    { hash: "#network", label: "Deployment" },
-  ],
-  workshop: [
-    { hash: "#lab", label: "Tools", icon: "workshop", count: 0 },
-    { hash: "#image", label: "Walkthroughs", icon: "image" },
-    { hash: "#protocol", label: "Recorded runs", icon: "runs", count: 1 },
-    { hash: "#protocol/recover", label: "Recovery cases", icon: "recover", count: 2 },
-  ],
+};
+// Which object each experiment and each recorded flow is about.
+const experiments: Record<string, Section> = {
+  exchange: "wallet", vault: "wallet", requests: "wallet", bounty: "wallet",
+  ble: "names", lair: "grants",
+  roles: "inference", zkml: "inference",
+  zolean: "proofs", prover: "proofs",
+};
+const recorded: Record<string, Section> = {
+  swap: "wallet", payments: "wallet", market: "inference", inference: "inference",
+  authority: "grants", interchain: "interchain", recursion: "proofs",
 };
 // The main navigation returns to the tab last opened in each section.
 const lastTab = new Map<Section, string>();
@@ -97,20 +136,37 @@ function place(path: string): Place {
   const at = (view: View, section: Section, hash?: string, ethereum = false): Place =>
     ({ view, section, ...(hash && { tab: hash }), eth: ethereum });
   switch (tab) {
-    case "home": return at("home", "home");
+    case "desk": return at("home", "desk");
     case "sepolia": return at("ethereum-wallet", "wallet", "#sepolia", true);
-    case "buy": case "ai":
-      return id === "native" ? at("compute", "compute", "#buy/native")
-        : id === "ethereum" ? at("compute", "compute", "#buy/ethereum", true) : at("compute", "compute", "#buy");
-    case "verify": return id === "finality" ? at("finality", "verify", "#verify/finality") : at("receipt", "verify", "#verify");
-    case "explorer": return at("explorer", "verify", "#explorer");
-    case "ethereum": return at("ethereum", "verify", "#ethereum", true);
-    case "agent": return at("lab", "agent");
-    case "network": return at("pool", "activity", "#network");
-    case "activity": return id === "ethereum" ? at("pool", "activity", "#activity/ethereum", true) : at("pool", "activity", "#activity");
-    case "image": return at("image", "workshop", "#image", /^sepolia(?:$|%2f)/i.test(id ?? ""));
-    case "lab": return at("lab", "workshop", "#lab");
-    case "protocol": return at("protocol", "workshop", id === "recover" ? "#protocol/recover" : "#protocol");
+    case "names": return at("names", "names", "#names");
+    case "grants": return at("grants", "grants", "#grants");
+    case "agent": return at("agent", "agent");
+    case "buy":
+      return id === "native" ? at("compute", "inference", "#buy/native")
+        : id === "ethereum" ? at("compute", "inference", "#buy/ethereum", true) : at("compute", "inference", "#buy");
+    case "interchain": return at("interchain", "interchain", "#interchain");
+    case "proofs": return at("proofs", "proofs", "#proofs");
+    case "verify": return id === "finality" ? at("finality", "interchain", "#verify/finality") : at("receipt", "proofs", "#verify");
+    case "explorer": return at("explorer", "proofs", "#explorer");
+    case "ethereum": return at("ethereum", "proofs", "#ethereum", true);
+    case "network": return at("pool", "wallet", "#network");
+    case "activity": return id === "ethereum" ? at("pool", "wallet", "#activity/ethereum", true) : at("pool", "wallet", "#activity");
+    case "image": {
+      const inference = /^inference(?:$|%2f)/i.test(id ?? "");
+      return at("image", inference ? "inference" : "proofs", inference ? "#image/inference" : "#image", /^sepolia(?:$|%2f)/i.test(id ?? ""));
+    }
+    case "lab": {
+      const section = experiments[id ?? ""] ?? "proofs";
+      const first = sections[section].find(t => t.hash.startsWith("#lab/"))!.hash;
+      return at("lab", section, first);
+    }
+    case "protocol": {
+      if (id === "recover") return at("protocol", "proofs", "#protocol/recover");
+      const section = id ? recorded[id] : undefined;
+      if (!section) return at("protocol", "proofs", "#protocol");
+      const own = sections[section].find(t => t.hash.startsWith("#protocol/"));
+      return at("protocol", section, own?.hash ?? "#protocol");
+    }
     default: return at("account", "wallet", "#wallet");
   }
 }
@@ -118,10 +174,13 @@ function place(path: string): Place {
 // Old addresses keep working: the address bar shows where they now live.
 function canonical(hash: string): string {
   const id = hash.split("/")[0]!;
-  if (["payments", "market", "inference", "authority", "interchain", "recursion"].includes(id)
+  if (hash === "" || hash === "home") return "desk";
+  if (["payments", "market", "inference", "authority", "recursion"].includes(id)
       || (id === "swap" && hash.includes("/"))) return "protocol/" + hash;
   if (hash === "activity/receipts") return "verify";
+  if (hash === "lab" || hash === "lab/naming") return hash === "lab" ? "proofs" : "names";
   if (hash === "lab/poa") return "agent";
+  if (id === "ai") return hash.replace(/^ai/, "buy");
   const finality = hash.match(/^protocol\/interchain\/sol-eth-paid\/finality(\/[a-z]+)?$/);
   if (finality) return "verify/finality" + (finality[1] ?? "");
   return hash;
@@ -132,9 +191,9 @@ function current() {
   const hash = location.hash.slice(1);
   const path = canonical(hash);
   if (path !== hash) history.replaceState(null, "", "#" + path);
-  if (/^(home|wallet|sepolia|receive|send|exit|swap|recover|faucet|ai|buy|verify|agent|network|activity|explorer|image|ethereum|lab|protocol)(\/|$)/.test(path))
+  if (/^(desk|wallet|sepolia|receive|send|exit|swap|recover|faucet|names|grants|agent|buy|interchain|proofs|verify|network|activity|explorer|image|ethereum|lab|protocol)(\/|$)/.test(path))
     return path;
-  return query.get("lab") === "1" ? "lab" : (query.get("task") || "home");
+  return query.get("task") || "desk";
 }
 const once = new Map<string, Promise<unknown>>();
 function setup(view: string, fn: () => Promise<unknown>) {
@@ -173,18 +232,11 @@ function showTabs(section: Section, active?: string) {
   tabStrip.replaceChildren(...tabs.map(t => {
     const a = document.createElement("a");
     a.href = t.hash;
-    if (t.icon) a.insertAdjacentHTML("afterbegin", `<svg aria-hidden="true"><use href="#wi-${t.icon}"/></svg>`);
     a.append(t.label);
-    if (t.count !== undefined) {
-      const count = document.createElement("span");
-      count.setAttribute("aria-hidden", "true");
-      count.dataset.wCount = String(t.count);
-      a.append(count);
-    }
     if (t.hash === active) a.setAttribute("aria-current", "page");
     return a;
   }));
-  if (section === "workshop") warmWorkshop();
+  tabStrip.querySelector("[aria-current]")?.scrollIntoView({ block: "nearest", inline: "nearest" });
 }
 
 let generation = 0;
@@ -215,7 +267,7 @@ async function route() {
   if (active) lastTab.set(section, active);
   const root = el(view + "-view");
   const [title, css] = groups[view];
-  const pageTitle = section === "agent" ? "Agent" : title;
+  const pageTitle = title;
   document.title = (view === "protocol" && id === "recover" ? "Recovery cases" : pageTitle) + " · DreggFi";
   el("desk-page").setAttribute("aria-label", document.title.split(" · DreggFi")[0]!);
   const same = selected === view;
@@ -256,8 +308,33 @@ async function route() {
     root.hidden = false;
     switch (view) {
       case "home": {
-        const { mountHome } = await import("./home");
-        if (token === generation) release = mountHome(root);
+        const { mountDesk } = await import("./home");
+        if (token === generation) release = mountDesk(root);
+        break;
+      }
+      case "names": {
+        const { mountNames } = await import("./pages/names");
+        if (token === generation) release = mountNames(root, path);
+        break;
+      }
+      case "grants": {
+        const { mountGrants } = await import("./pages/grants");
+        if (token === generation) release = mountGrants(root, path);
+        break;
+      }
+      case "agent": {
+        const { mountAgent } = await import("./pages/agent");
+        if (token === generation) release = mountAgent(root, path);
+        break;
+      }
+      case "interchain": {
+        const { mountInterchain } = await import("./pages/interchain");
+        if (token === generation) release = mountInterchain(root, path);
+        break;
+      }
+      case "proofs": {
+        const { mountProofs } = await import("./pages/proofs");
+        if (token === generation) release = mountProofs(root, path);
         break;
       }
       case "account": {
@@ -324,8 +401,8 @@ async function route() {
       case "lab": {
         const { mountLab } = await import("./lab");
         if (token !== generation) break;
-        root.toggleAttribute("data-solo", section === "agent");
-        mountLab(root, new DreggFiApi(configuredApiBase()), section === "agent" ? "lab/poa" : path);
+        mountLab(root, new DreggFiApi(configuredApiBase()), path,
+          Object.entries(experiments).filter(([, s]) => s === section).map(([tool]) => tool));
         break;
       }
       case "protocol": {
@@ -388,7 +465,7 @@ document.querySelector<HTMLAnchorElement>(".df-skip")!.onclick = e => {
 window.addEventListener("hashchange", () => void route());
 window.addEventListener("keydown", e => {
   if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && e.key.toLowerCase() === "l") {
-    e.preventDefault(); location.hash = "lab";
+    e.preventDefault(); location.hash = "proofs";
   }
 });
 void route();

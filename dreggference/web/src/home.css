@@ -1,28 +1,55 @@
+/* The Desk: plates, the in-browser proof check, the objects, the ledger. */
 #home-view {
-  font-size:14px;line-height:1.5;
-  :is(h1,h2,p,dl,ul) {margin:0}
-  a {color:var(--blue);text-decoration:none;font-weight:560}
-  a:hover {text-decoration:underline}
-  .hm {display:grid;gap:26px}
-  .hm-lede {display:grid;gap:10px;max-width:780px}
-  .hm-lede h1 {font-size:clamp(26px,3.2vw,36px);font-weight:650;letter-spacing:-.045em;line-height:1.12}
-  .hm-lede p {font-size:15px;color:var(--muted)}
-  .hm-local {color:var(--ink);background:var(--selected);border-radius:6px;padding:8px 12px}
-  .hm-cards {display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px}
-  .hm-card,.hm-deploy,.hm-deeper,.hm-terms {
-    display:grid;align-content:start;gap:10px;padding:18px 20px;
+  .dk {display:grid;gap:16px}
+  .bn-head {margin-bottom:0}
+  .bn-head h1 {font-size:clamp(26px,3vw,34px)}
+  .dk-local {color:var(--ink);background:var(--selected);border-radius:6px;padding:6px 10px;font-size:13px;justify-self:start}
+  .dk-plates {grid-template-columns:repeat(6,minmax(0,1fr))}
+  .dk-top {display:grid;grid-template-columns:minmax(0,1.9fr) minmax(300px,1fr);gap:16px;align-items:stretch}
+  .dk-top>.bn-panel {grid-template-rows:auto auto 1fr auto}
+  .dk-ledger {grid-template-rows:auto 1fr auto!important}
+  .dk-verify .bn-body p {max-width:72ch}
+  .dk-verify .bn-log {--bn-log-height:230px;min-height:96px;align-content:start}
+  .dk-tiles {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}
+  .dk-foot {display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px;align-items:start}
+  .dk-tile {
+    display:flex;flex-direction:column;gap:8px;padding:13px 16px 15px;min-width:0;
     background:var(--enamel);border:1px solid var(--control-border);border-radius:10px;box-shadow:var(--rim);
   }
-  .hm-card h2 {display:flex;align-items:center;gap:9px;font-size:19px;font-weight:650;letter-spacing:-.03em}
-  .hm-card h2 svg {width:30px;height:30px;flex:none;filter:drop-shadow(0 1px 1px #06193159)}
-  .hm-card p {color:var(--ink)}
-  .hm-card .hm-trust {font-size:13px;color:var(--muted);border-top:1px solid var(--rule);padding-top:9px}
-  .hm-card nav {display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:auto;font-size:13px}
-  .hm-deploy,.hm-deeper,.hm-terms {padding:16px 20px}
-  .hm-deploy h2,.hm-deeper h2,.hm-terms h2 {font-size:16px;font-weight:650;letter-spacing:-.02em}
-  dl {display:grid;grid-template-columns:minmax(120px,max-content) minmax(0,1fr);gap:6px 18px;font-size:13px}
-  dt {color:var(--muted);font-weight:560}
-  dd {margin:0;overflow-wrap:anywhere}
-  .hm-deeper ul {display:grid;gap:6px;padding-left:18px;color:var(--muted);font-size:13px}
-  @media(max-width:560px){dl {grid-template-columns:minmax(0,1fr)} dd {margin-bottom:6px}}
+  .dk-tile>header {display:flex;align-items:center;justify-content:space-between;gap:8px}
+  .dk-tile>header a {display:flex;align-items:center;gap:9px;font-size:18px;font-weight:650;letter-spacing:-.03em;color:var(--ink)}
+  .dk-tile>header a:hover {color:var(--blue);text-decoration:none}
+  .dk-tile>header svg {width:30px;height:30px;flex:none;filter:drop-shadow(0 1px 1px #06193159)}
+  .dk-tile>p {font-size:13px;color:var(--muted);line-height:1.45}
+  .dk-tile-body {display:flex;flex-direction:column;gap:10px;flex:1;min-width:0}
+  .dk-tile-body>* {min-width:0}
+  .dk-tile-body>.bn-row:last-child {margin-top:auto;padding-top:4px;align-items:center;flex-wrap:nowrap}
+  .dk-tile-body form.bn-row {flex-wrap:nowrap}
+  .dk-tile-body input {flex:1 1 0;min-width:0}
+  .dk-sentence {font-size:13px;line-height:1.9;color:var(--muted)}
+  .dk-sentence b {font:560 12px var(--mono);color:var(--ink);background:var(--selected);border-radius:4px;padding:2px 6px;white-space:nowrap}
+  .dk-feed {display:grid;background:var(--panel)}
+  .dk-feed:empty::before {content:attr(data-empty);padding:18px 16px;color:var(--muted);font-size:13px}
+  .dk-feed li {display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 16px;border-top:1px solid var(--rule);font-size:13px}
+  .dk-feed li:first-child {border-top:0}
+  .dk-feed li:nth-child(even) {background:var(--soft)}
+  .dk-feed li[data-new] {animation:bn-enter .5s ease-out}
+  .dk-feed a {display:grid;gap:1px;color:var(--ink);min-width:0}
+  .dk-feed a strong {font-weight:580}
+  .dk-feed a code {color:var(--muted);font-size:11.5px}
+  .dk-feed a:hover {text-decoration:none}
+  .dk-feed a:hover strong {color:var(--blue)}
+  .dk-feed li>span {font-size:11.5px;color:var(--muted);white-space:nowrap}
+  .dk-words {display:block}
+  .dk-words summary {padding:11px 16px;font-weight:620;font-size:14px}
+  .dk-terms {display:grid;gap:3px;padding:0 16px 14px;font-size:12.5px;margin:0}
+  .dk-terms dt {font-weight:620;margin-top:7px}
+  .dk-terms dd {margin:0;color:var(--muted);line-height:1.45}
+  @media(max-width:1080px) {
+    .dk-top,.dk-foot {grid-template-columns:minmax(0,1fr)}
+    .dk-tiles {grid-template-columns:repeat(2,minmax(0,1fr))}
+    .dk-plates {grid-template-columns:repeat(3,minmax(0,1fr))}
+    .dk-plates .bn-plate {border-radius:0}
+  }
+  @media(max-width:640px) {.dk-plates {grid-template-columns:repeat(2,minmax(0,1fr))} .dk-tiles {grid-template-columns:minmax(0,1fr)}}
 }

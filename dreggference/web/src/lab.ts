@@ -371,7 +371,10 @@ class ProtocolLab {
   private readonly picker = h("select", { class: "lab-picker", "aria-label": "Lab tool" });
   private readonly tools = new Map<string, { link: HTMLAnchorElement; build: () => HTMLElement; panel?: HTMLElement }>();
 
-  constructor(readonly api: DreggFiApi) {
+  private readonly first: string;
+
+  // `only` names the experiments one section shows (the first path segment of each).
+  constructor(readonly api: DreggFiApi, readonly only: string[]) {
     const panels: Record<LabPath, (name: string) => HTMLElement> = {
       naming: () => this.namingPanel(),
       ble: () => this.blePanel(),
@@ -388,12 +391,14 @@ class ProtocolLab {
       requests: () => this.requestsPanel(),
       bounty: () => this.bountyPanel(),
     };
-    const nav = h("nav", { class: "lab-index", "aria-label": "Lab tools" });
-    for (const group of new Set(labTools.map(tool => tool.group))) {
+    const shown = labTools.filter(tool => only.includes(tool.path.split("/")[0]!));
+    this.first = shown[0]!.path;
+    const nav = h("nav", { class: "lab-index", "aria-label": "Experiments" });
+    for (const group of new Set(shown.map(tool => tool.group))) {
       const section = h("div", {}, h("h2", { class: "lab-label" }, group));
       const options = h("optgroup", { label: group });
-      for (const { path, label, description } of labTools.filter(tool => tool.group === group)) {
-        const link = h("a", { href: path === "poa" ? "#agent" : `#lab/${path}`, title: description }, toolIcon(path), label);
+      for (const { path, label, description } of shown.filter(tool => tool.group === group)) {
+        const link = h("a", { href: `#lab/${path}`, title: description }, toolIcon(path), label);
         this.tools.set(path, { link, build: () => panels[path](label) });
         section.append(link);
         options.append(h("option", { value: path }, label));
@@ -402,7 +407,7 @@ class ProtocolLab {
       nav.append(section);
     }
     this.picker.addEventListener("change", () => { location.hash = `lab/${this.picker.value}`; });
-    this.page = h("div", { class: "lab-layout" }, nav, this.picker, this.workspace);
+    this.page = h("div", { class: "lab-layout", "data-solo": shown.length === 1 }, nav, this.picker, this.workspace);
   }
 
   private destination(path: string) {
@@ -418,7 +423,7 @@ class ProtocolLab {
 
   mount(root: HTMLElement, route: string): void {
     const path = route.replace(/^lab\/?/, "").replace(/\/$/, "");
-    const key = path === "roles" ? "roles/market" : this.tools.has(path) ? path : "naming";
+    const key = path === "roles" ? "roles/market" : this.tools.has(path) ? path : this.first;
     const selected = this.tools.get(key)!;
     for (const [id, { link }] of this.tools) {
       if (key === id) link.setAttribute("aria-current", "page");
@@ -999,10 +1004,10 @@ function treasuryView(s: JsonObject): HTMLElement {
 
 const labs = new WeakMap<HTMLElement, ProtocolLab>();
 
-export function mountLab(root: HTMLElement, api: DreggFiApi, route: string): void {
+export function mountLab(root: HTMLElement, api: DreggFiApi, route: string, only: string[]): void {
   let lab = labs.get(root);
-  if (!lab || lab.api.baseUrl !== api.baseUrl) {
-    lab = new ProtocolLab(api);
+  if (!lab || lab.api.baseUrl !== api.baseUrl || lab.only.join() !== only.join()) {
+    lab = new ProtocolLab(api, only);
     labs.set(root, lab);
   }
   lab.mount(root, route);
