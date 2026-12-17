@@ -317,6 +317,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "dregg-authmesh"
+version = "0.1.0"
+dependencies = [
+ "dreggference-wire",
+ "dsig-field",
+]
+
+[[package]]
 name = "dregg-id"
 version = "0.1.0"
 dependencies = [
@@ -371,6 +379,8 @@ dependencies = [
  "dsig-solana-wire",
  "flate2",
  "hfhss-wire",
+ "pqtlsn-sol-wire",
+ "pqtlsn-wire",
  "sha2 0.10.9",
  "zeroize",
 ]
@@ -379,6 +389,7 @@ dependencies = [
 name = "dreggfi-web-vault"
 version = "0.1.0"
 dependencies = [
+ "dregg-authmesh",
  "dreggference-wire",
  "dsig-binfield",
  "dsig-field",
@@ -1182,6 +1193,25 @@ checksum = "85eae3c4ed2f50dcfe72643da4befc30deadb458a9b590d720cde2f2b1e97da9"
 dependencies = [
  "zerocopy",
 ]
+
+[[package]]
+name = "pqtlsn-sbf-crypto"
+version = "0.1.0"
+source = "git+https://github.com/emberian/pqtlsn.git?rev=296709103ac728834a562b2f72ebd53415d8da29#296709103ac728834a562b2f72ebd53415d8da29"
+
+[[package]]
+name = "pqtlsn-sol-wire"
+version = "0.1.0"
+source = "git+https://github.com/emberian/pqtlsn.git?rev=296709103ac728834a562b2f72ebd53415d8da29#296709103ac728834a562b2f72ebd53415d8da29"
+dependencies = [
+ "pqtlsn-sbf-crypto",
+ "pqtlsn-wire",
+]
+
+[[package]]
+name = "pqtlsn-wire"
+version = "0.1.0"
+source = "git+https://github.com/emberian/pqtlsn.git?rev=296709103ac728834a562b2f72ebd53415d8da29#296709103ac728834a562b2f72ebd53415d8da29"
 
 [[package]]
 name = "proc-macro2"
