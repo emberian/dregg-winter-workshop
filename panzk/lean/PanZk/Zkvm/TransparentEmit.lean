@@ -59,17 +59,20 @@ structure RunStart where
   cur : Cursor
   /-- Duplex calls the native verifier had made at this point. -/
   ncalls : Nat
+  /-- The run's first word in the exports stream. -/
+  epos : Nat
   deriving Repr
 
-/-- `<name> <absorbed> <squeeze_blocks> <calls> <pending> <squeeze_pos or -1> ..`. -/
+/-- `<name> <absorbed> <squeeze_blocks> <calls> <pending> <squeeze_pos or -1> <claims> <export start>`. -/
 def parseCursor (r : List String) : Option RunStart := do
-  let name :: a :: b :: c :: p :: q :: _ := r | none
+  let name :: a :: b :: c :: p :: q :: _ :: e :: _ := r | none
   let apos ← parseNat a
   let sblocks ← parseNat b
   let ncalls ← parseNat c
+  let epos ← parseNat e
   let pend ← parseNat p
   let (squeezing, spos) ← if q == "-1" then some (false, 0) else (parseNat q).map fun x => (true, x)
-  return { name, cur := { apos, pend, squeezing, spos, sblocks }, ncalls }
+  return { name, cur := { apos, pend, squeezing, spos, sblocks }, ncalls, epos }
 
 /-- A registered family: its verifier for the given parameters. -/
 abbrev Family := List Nat → Option (VM Unit)
@@ -183,11 +186,13 @@ def emit (dir : String) : IO Unit := do
     let some family := families.lookup fam | throw (IO.userError s!"runs.txt: unknown family {fam}")
     let some ps := params.mapM parseNat | throw (IO.userError s!"runs.txt: bad parameters for run {i}")
     let some body := family ps | throw (IO.userError s!"runs.txt: family {fam} rejects {ps}")
-    let (_, st) := build start.cur (do absorbConst (BitVec.ofNat 64 i); body)
+    let (_, st) := (do absorbConst (BitVec.ofNat 64 i); body : VM Unit).run { cur := start.cur, epos := start.epos }
     unless st.cur == next.cur do
       throw (IO.userError s!"run {i} ({fam}) ends at {repr st.cur}, the next run starts at {repr next.cur}")
     unless st.calls == (calls.drop start.ncalls).take (next.ncalls - start.ncalls) do
       throw (IO.userError s!"run {i} ({fam}): its duplex calls are not the native verifier's calls {start.ncalls}..{next.ncalls}")
+    unless st.epos == next.epos do
+      throw (IO.userError s!"run {i} ({fam}) leaves the exports stream at word {st.epos}, the next run's part starts at {next.epos}")
     unless wellFormed 1 st.prog do
       throw (IO.userError s!"run {i} ({fam}) names a stream the region does not have")
     steps := steps ++ [⟨i + 2, start.name, start.cur.apos, next.cur.apos, st.prog⟩]
