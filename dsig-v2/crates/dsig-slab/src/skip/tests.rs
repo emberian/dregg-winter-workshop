@@ -235,3 +235,39 @@ fn kernel_time() {
         println!("skip kernel: 2^{v} rows in {:.1} ms, {:.2} ns per row, threads {} ({:?})", s * 1e3, s / (1u64 << v) as f64 * 1e9, par::threads(), out[0].0[0]);
     }
 }
+
+/// Inside a GPU scope the regions of at least `SKIP_GPU_MIN_ROWS` rows take their products on the
+/// coset and their row rounds from the device (the rounds one at a time, the tables back on the
+/// host at `ZEROCHECK_CPU_TAIL_ROWS`, a zero drawn coordinate sending them back at once): every
+/// message, the point and the finals are the CPU prover's.
+#[cfg(feature = "vulkan")]
+#[test]
+fn the_gpu_prover_sends_the_cpu_messages() {
+    use crate::gpu::{GpuService, SKIP_GPU_MIN_ROWS, try_with_gpu};
+    let service = GpuService::start().expect("a Vulkan device for the GPU prover");
+    let d = domain();
+    let big = SKIP_GPU_MIN_ROWS.trailing_zeros() as usize;
+    for (seed, vars, zero) in [(41u64, vec![big + 1, big, 9], None), (42, vec![19, big], Some(PINNED)), (43, vec![big], Some(big - 3))] {
+        let mut rng = SplitMix64::new(seed);
+        let mut tau = tau_of(d, vars[0], &mut rng);
+        if let Some(q) = zero {
+            tau[q] = BinExt::ZERO;
+        }
+        let alpha = ext(&mut rng);
+        let words: Vec<(Vec<u64>, Vec<u64>)> = vars.iter().map(|&v| (rows(&mut rng, WORDS << v), rows(&mut rng, WORDS << v))).collect();
+        let regions = || -> Vec<SkipRegion> {
+            words.iter().map(|(a, b)| SkipRegion { a: dsig_field::arena::copied(a), b: dsig_field::arena::copied(b) }).collect()
+        };
+        let prove_once = |regions: Vec<SkipRegion>| {
+            let mut tp = BinTranscript::new(b"skip-gpu-test");
+            let mut tx = Tx::plain(&mut tp);
+            let (proof, out) = prove(&tau, alpha, regions, b"skip", b"rows", &mut tx);
+            (proof, out.lambda, out.point, out.finals, tp.challenge_ext())
+        };
+        let cpu = prove_once(regions());
+        let (gpu, stats) = try_with_gpu(&service.client(), || prove_once(regions())).expect("a GPU scope");
+        let on_gpu = vars.iter().filter(|&&v| v >= big).count();
+        assert_eq!(stats.skip_regions, on_gpu, "seed {seed}: regions on the GPU");
+        assert!(cpu == gpu, "seed {seed} vars {vars:?}: the GPU prover's messages, point and finals are the CPU prover's");
+    }
+}

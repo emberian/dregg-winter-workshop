@@ -412,6 +412,29 @@ impl SkipDomain {
         core::array::from_fn(|i| unit * acc[i])
     }
 
+    /// [`SkipDomain::products`] of a region whose rows are on the GPU (`v >= 8`).
+    #[cfg(feature = "vulkan")]
+    fn products_gpu(&self, tau: &[BinExt], gpu: &mut crate::gpu::ServiceSkip) -> [BinExt; BITS] {
+        assert!(tau.len() >= PINNED, "a GPU region has whole blocks of 2^8 rows");
+        debug_assert_eq!(&tau[..PINNED], &self.pin_point[..], "the pinned prefix");
+        let (acc, ms) = gpu
+            .products(&eq_table(&tau[PINNED..]))
+            .unwrap_or_else(|e| panic!("Vulkan skip products failed inside try_with_gpu scope: {e}"));
+        crate::gpu::record_skip_kernel_ms(ms);
+        let unit = self.unit[PINNED];
+        core::array::from_fn(|i| unit * acc[i])
+    }
+
+    /// The tables the GPU kernels read: `lde` split by nibbles, and `iota`.
+    #[cfg(feature = "vulkan")]
+    fn gpu_tables(&self) -> crate::gpu::SkipTables {
+        crate::gpu::SkipTables {
+            lde_lo: core::array::from_fn(|v| self.lde[v].0),
+            lde_hi: core::array::from_fn(|v| self.lde[v << 4].0),
+            iota: self.iota,
+        }
+    }
+
     /// The same sums by the definition, in `E` throughout, for any `C` side: for tests of the kernel.
     pub fn products_by_definition(&self, tau: &[BinExt], a: &[u64], b: &[u64], c: &[u64]) -> [BinExt; BITS] {
         let eq = eq_table(tau);
@@ -577,8 +600,26 @@ pub fn prove(
     assert!(vars.first() == Some(&tau.len()) && vars.windows(2).all(|w| w[0] >= w[1]), "regions largest first");
     let scalars = region_scalars(tau, alpha, &vars);
     let mut phase = crate::slab::PhaseTimer::start();
+    // Inside a GPU scope a large region's rows go to the device once, for its products here and
+    // its row rounds.
+    #[cfg(feature = "vulkan")]
+    let mut gpus: Vec<Option<crate::gpu::ServiceSkip>> = {
+        let tables = std::cell::OnceCell::new();
+        regions.iter().map(|r| crate::gpu::maybe_start_skip(&r.a, &r.b, tables.get_or_init(|| d.gpu_tables()))).collect()
+    };
     // Each region's Q on Lambda.
-    let on_coset: Vec<[BinExt; BITS]> = regions.iter().zip(&vars).map(|(r, &v)| d.products(&tau[..v], &r.a, &r.b)).collect();
+    let on_coset: Vec<[BinExt; BITS]> = regions
+        .iter()
+        .zip(&vars)
+        .enumerate()
+        .map(|(_m, (r, &v))| {
+            #[cfg(feature = "vulkan")]
+            if let Some(gpu) = &mut gpus[_m] {
+                return d.products_gpu(&tau[..v], gpu);
+            }
+            d.products(&tau[..v], &r.a, &r.b)
+        })
+        .collect();
     phase.lap("skip: products on the coset");
     let mut msg = vec![BinExt::ZERO; BITS];
     for (u, &w) in on_coset.iter().zip(&scalars) {
@@ -590,11 +631,20 @@ pub fn prove(
     let all = d.point_weights(lambda);
     // A region's own claim: its Q at lambda, from zeros on S and its values on Lambda.
     let alpha_powers: Vec<BinExt> = core::iter::successors(Some(BinExt::ONE), |p| Some(*p * alpha)).take(regions.len()).collect();
+    #[cfg(feature = "vulkan")]
+    let mut gpus = gpus.into_iter();
     let product_regions = regions
         .into_iter()
         .zip(&on_coset)
         .zip(&alpha_powers)
-        .map(|((r, u), &weight)| RowsRegion { weight, claim: dot(&all[BITS..], u), a: r.a, b: r.b })
+        .map(|((r, u), &weight)| RowsRegion {
+            weight,
+            claim: dot(&all[BITS..], u),
+            a: r.a,
+            b: r.b,
+            #[cfg(feature = "vulkan")]
+            gpu: gpus.next().flatten(),
+        })
         .collect();
     let (rows, point, finals) = prove_rows(tau, &bitw, product_regions, label_rows, tx);
     phase.lap("skip: row rounds");
