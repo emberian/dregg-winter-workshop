@@ -479,7 +479,6 @@ theorem cell_bpfExecute {C S R Y : Type} (cl : Kit.Class C S R Y) (reg : Addr) (
         rw [drop_take7 new sh.nameAt (by omega)]
         simp only [addrWords, keyAddr, bytesAddr, List.cons_append, List.nil_append,
           List.cons.injEq, and_true]
-        rfl
       show (match Pre.fail m' 0x400000000 (.unlessZero (cellDataOff + 8 * sh.seqAt) _) with
         | some code => some code
         | none => preFail m' 0x400000000 []) = _
@@ -507,7 +506,7 @@ theorem cell_bpfExecute {C S R Y : Type} (cl : Kit.Class C S R Y) (reg : Addr) (
       rw [ite_eq_left hn] at e
       rw [e] at hmatch
       obtain ⟨-, r0, hmo⟩ := hmatch
-      rw [← hmo] at hm' hcellw sz notIn keyw
+      rw [← hmo] at hm' hcellw sz keyw
       have fitsB := cb.r₂.fits
       have win : recordData o'.mem.input.data cellRecOff ac.data.size =
           wordBytes (cl.cells (cl.after r) ++ cl.results r) := by
@@ -524,7 +523,7 @@ theorem cell_bpfExecute {C S R Y : Type} (cl : Kit.Class C S R Y) (reg : Addr) (
         fun i hi => by omega
       have off₁ : recOff acct 1 = prRecOff := by
         show 8 + (Layout.aligned aa.data.size + 10336) = _
-        rw [call.signerSize]; omega
+        rw [call.signerSize]; unfold Layout.aligned; omega
       have off₂ : recOff acct 2 = cellRecOff := by
         show 8 + (Layout.aligned aa.data.size + 10336) + (Layout.aligned pa.data.size + 10336) = _
         rw [call.signerSize, call.principalSize]; unfold Layout.aligned; omega
@@ -610,6 +609,7 @@ theorem cell_bpfExecute {C S R Y : Type} (cl : Kit.Class C S R Y) (reg : Addr) (
             (idxOf instr 3)
             { ck with data := recordData o'.mem.input.data (recOff acct 3) ck.data.size }) = _
         rw [off₁, off₂, off₃, show recOff acct 0 = 8 from rfl, data₀, data₁, win, data₃]
+        rfl
       rw [wb, setAccount_self call.acc₀, setAccount_self call.acc₁,
         setAccount_self (by rw [setAccount_get _ call.acc₂, ite_eq_right ne₂₃]; exact call.acc₃)]
     · -- Accepted, but the cell is named by another address: code 18.
@@ -618,6 +618,7 @@ theorem cell_bpfExecute {C S R Y : Type} (cl : Kit.Class C S R Y) (reg : Addr) (
       obtain ⟨-, r0, hmo⟩ := hmatch
       rw [exec 18 t r0 (by rw [hmo]; exact sz) (fun e => absurd e (by decide)),
         ite_eq_right (by decide)]
+      rfl
   · -- The checks pass and the step is `none`: the program rejects.
     rw [hfail, hpass] at hstep
     simp only [hr] at hstep
