@@ -2,7 +2,8 @@
 
 **Degree 80 suffices for a chain and 81 for a tree**, within the envelope
 below. A chain has a leaf key and a Step key over a 27- or 28-variable
-table; a tree has a leaf, a Step and a Join key over a 28-variable table.
+table; a tree has a leaf, a Step, a Join and a fourth key (kind 3) over a
+28-variable table.
 The largest term, including the choice among the keys, has degree at most
 79 for a 27-variable chain, 80 for a 28-variable chain and 81 for a tree.
 These are the values of `Form::degree` in `transition/prefix/cycle.rs`,
@@ -18,27 +19,28 @@ The implementation paths below are relative to
 ## What the line contains
 
 In `transition/prefix/cycle.rs`, `Maps::at` evaluates the registered
-polynomial of every key: two in a chain, three in a tree. For a key $k$,
+polynomial of every key: two in a chain, four in a tree. For a key $k$,
 write $(a_k,w_k)$ for the static correction and weight returned by
 `Query::evaluate_at`. The scalar tested at the end is
 
 $$
 H_k=w_k+b a_k,\qquad
 H_{\rm chain}=H_{\rm base}+u(H_{\rm base}+H_{\rm step}),\qquad
-H_{\rm tree}=H_{\rm chain}+v(H_{\rm chain}+H_{\rm join}).
+H_{\rm high}=H_{\rm join}+u(H_{\rm join}+H_{\rm shared}),\qquad
+H_{\rm tree}=H_{\rm chain}+v(H_{\rm chain}+H_{\rm high}).
 $$
 
 The selectors $u$ and $v$, the batching challenge $b$, the query
 coordinates and the extra binary powers are each affine in the line
 variable. The claimed answer $s$ travels separately. A fresh selector is
-a bit: $u$ is one at a Step child and $v$ at a Join child, and each is
-bound to a selector word of the Lean gate (`CycleCounter.slotRows`). At a
-folded point every key is evaluated even when a selector lies outside the
-Boolean cube. A branch on that value would change the polynomial. A tree's
-terms carry two selector factors where a chain's carry one, which is the
-one degree a tree adds. `CycleSound.blend` is the bilinear form over four
-maps, for a registration with both Join keys: every term again carries
-exactly two selector factors, so its bound is the same 81.
+a bit: in a tree $u$ and $v$ are the low and high bit of the child's kind
+(0 a leaf, 1 a Step, 2 a Join, 3 the fourth key), and each is bound to a
+selector word of the Lean gate (`CycleCounter.slotRows4`). At a folded
+point every key is evaluated even when a selector lies outside the Boolean
+cube. A branch on that value would change the polynomial. A tree's terms
+carry two selector factors where a chain's carry one, which is the one
+degree a tree adds. $H_{\rm tree}$ is `CycleSound.blend`, the bilinear form
+over the four maps.
 
 The lifted call uses empty pins, empty prior claims, four skipped scales,
 no supplied link value, no finals, and zero FFT answers. The dynamic pin

@@ -35,19 +35,22 @@ impl Size {
 }
 
 /// What the keys of a registration are: a leaf and a Step (a chain), or
-/// a leaf, a Step and a Join (a tree). A tree statement also carries the
-/// Join key digest, and its fresh claims have two selector coordinates.
+/// a leaf, a Step, a Join and a fourth key of kind 3 (a tree). A tree
+/// statement also carries the digests of the Join and of the fourth key,
+/// and its fresh claims have two selector coordinates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Form {
     pub tree: bool,
 }
 
 impl Form {
-    /// The selector coordinate that is one at a Step child.
+    /// The selector coordinate that is bit 0 of a child's kind: one at a
+    /// Step child, and in a tree at a child of kind 3.
     const fn lo(self) -> usize {
         if self.tree { WIDTH - 4 } else { WIDTH - 3 }
     }
-    /// The selector coordinate that is one at a Join child.
+    /// The selector coordinate that is bit 1 of a child's kind: one at a
+    /// child of kind 2 or 3.
     const fn hi(self) -> Option<usize> {
         if self.tree { Some(WIDTH - 3) } else { None }
     }
@@ -55,9 +58,10 @@ impl Form {
     const fn taps(self) -> usize {
         self.lo() - 37
     }
-    // The kind word, the carried key digests and five size words.
+    // The kind word, the carried Step digest, in a tree the carried Join
+    // and Shared digests, and five size words.
     const fn head(self) -> usize {
-        1 + 7 + if self.tree { 7 } else { 0 } + 5
+        1 + 7 + if self.tree { 14 } else { 0 } + 5
     }
     /// Statement words after the program's: the head and the carried
     /// line claim.
@@ -67,18 +71,20 @@ impl Form {
     // See docs/notes/cycle-degree.md. Independent power coordinates
     // bound the widest term of a chain by 1 + 7 + 28 + 43 = 79 over a
     // 27-variable table and by 80 over a 28-variable one, whose weight has
-    // one more table coordinate. A tree blends three keys with two
-    // selectors, one degree more: 81, the degree
+    // one more table coordinate. A tree blends four keys, each term with
+    // the two selectors as factors, one degree more: 81, the degree
     // `PanZk.Zkvm.CycleSound.budget` charges.
     const fn degree(self) -> usize {
         if self.tree { 81 } else { 80 }
     }
-    /// The gate of a key with `children` children.
-    pub(super) fn gate(self, children: usize) -> ck::Gate {
-        match (self.tree, children) {
-            (false, _) => ck::Gate::Chain,
-            (true, 2) => ck::Gate::Join,
-            (true, _) => ck::Gate::Step,
+    /// The gate of the Step key. A leaf runs no gate and keeps its head
+    /// where this gate has it. Every gate of a tree has the same head
+    /// words and the same counter width.
+    pub(super) fn step(self) -> ck::Gate {
+        if self.tree {
+            ck::Gate::Step
+        } else {
+            ck::Gate::Chain
         }
     }
 }
@@ -117,13 +123,16 @@ pub(super) enum Phase<'a> {
     Base([u8; 50], Work<'a>),
     Node(Job<'a>),
 }
-/// A Step (one child) or a Join (two).
+/// A Step (one child), or a Join or the fourth key of a tree (two).
 #[derive(Clone, Copy)]
 pub(super) struct Job<'a> {
     pub base: [u8; 50],
     pub step: [u8; 50],
-    /// Read only in a tree.
+    /// Read only in a tree, as is `shared`.
     pub join: [u8; 50],
+    pub shared: [u8; 50],
+    /// The gate this key runs.
+    gate: ck::Gate,
     /// Each child's kind word and size.
     pub children: &'a [(u64, Count)],
     maps: Option<&'a Maps>,
@@ -137,12 +146,12 @@ impl<'a> Job<'a> {
         self.programs.form()
     }
     pub(super) fn gate(&self) -> ck::Gate {
-        self.form().gate(self.children.len())
+        self.gate
     }
     /// The program this key applies.
     pub(super) fn program(&self) -> &'a Program {
-        match (self.gate(), self.programs.join) {
-            (ck::Gate::Join, Some(join)) => join,
+        match (self.gate, self.programs.join) {
+            (ck::Gate::Join | ck::Gate::Shared, Some(join)) => join,
             _ => self.programs.step,
         }
     }
@@ -151,7 +160,8 @@ impl<'a> Job<'a> {
         match kind {
             ck::LEAF => self.base,
             ck::STEP => self.step,
-            _ => self.join,
+            ck::JOIN => self.join,
+            _ => self.shared,
         }
     }
 }
@@ -168,13 +178,16 @@ struct Maps {
     form: Form,
     base: Key,
     step: Key,
+    /// The Join key and the fourth key of a tree.
     join: Option<Key>,
+    shared: Option<Key>,
     shape: Shape,
     q: Query,
     taps: [usize; 3],
     base_id: [u8; 50],
     step_id: [u8; 50],
     join_id: [u8; 50],
+    shared_id: [u8; 50],
 }
 fn digest_words(id: &[u8; 50]) -> [u64; 7] {
     let mut out = [0; 7];
@@ -240,12 +253,16 @@ impl Maps {
             ck::LEAF => Some((&self.base, self.base_id)),
             ck::STEP => Some((&self.step, self.step_id)),
             ck::JOIN => self.join.as_ref().map(|k| (k, self.join_id)),
+            ck::SHARED => self.shared.as_ref().map(|k| (k, self.shared_id)),
             _ => None,
         }
     }
     /// The registered line polynomial: each key's weight plus `b` times
-    /// its correction, blended by the selector coordinates. It is
-    /// `CycleSound.Keys.maps` of the two or three keys.
+    /// its correction, blended by the selector coordinates. A chain
+    /// interpolates the leaf and the Step by its one selector. A tree
+    /// interpolates the leaf and the Step, and the Join and the fourth
+    /// key, by the low selector, and the two results by the high one:
+    /// `CycleSound.blend`, and `CycleSound.Keys.maps` of the keys.
     fn at(&self, x: &[E]) -> Result<E, String> {
         if x.len() != S {
             return Err("cycle point length".into());
@@ -263,27 +280,31 @@ impl Maps {
             Ok(w ^ x[B] * a)
         };
         let a = value(&self.base, self.base_id)?;
-        let mut v = a ^ x[self.form.lo()] * (a ^ value(&self.step, self.step_id)?);
-        if let (Some(hi), Some(join)) = (self.form.hi(), &self.join) {
-            v = v ^ x[hi] * (v ^ value(join, self.join_id)?);
-        }
-        Ok(v)
+        let lo = x[self.form.lo()];
+        let low = a ^ lo * (a ^ value(&self.step, self.step_id)?);
+        let (Some(hi), Some(join), Some(shared)) = (self.form.hi(), &self.join, &self.shared)
+        else {
+            return Ok(low);
+        };
+        let j = value(join, self.join_id)?;
+        let high = j ^ lo * (j ^ value(shared, self.shared_id)?);
+        Ok(low ^ x[hi] * (low ^ high))
     }
 }
 
 /// The head and neutral carry of a leaf statement: kind zero, the Step
-/// digest `step` (and the Join digest of a tree), size zero.
+/// digest `step`, in a tree the Join and Shared digests `tree`, size zero.
 pub(super) fn base_bind(
     a: &mut successor::Assembly,
     public: &mut Vec<u64>,
     step: &[u8; 50],
-    join: Option<&[u8; 50]>,
+    tree: Option<[&[u8; 50]; 2]>,
 ) -> Result<(), String> {
     let form = Form {
-        tree: join.is_some(),
+        tree: tree.is_some(),
     };
     // A leaf runs no gate. It keeps its head where a Step's gate has it.
-    let gate = form.gate(1);
+    let gate = form.step();
     let layout = &a.key.layout;
     let spec = &mut a.key.spec;
     let counter = layout.id("counter").unwrap();
@@ -293,9 +314,11 @@ pub(super) fn base_bind(
     // A leaf publishes kind zero and size zero.
     spec.dynamic_positions.push(at + gate.kind_word());
     spec.dynamic_positions.extend(at..at + 7);
-    if let (Some(join), Some(word)) = (join, gate.join_word()) {
-        a.words[at + word..at + word + 7].copy_from_slice(&digest_words(join));
-        spec.dynamic_positions.extend(at + word..at + word + 7);
+    if let (Some(ids), Some(join), Some(shared)) = (tree, gate.join_word(), gate.shared_word()) {
+        for (id, word) in ids.into_iter().zip([join, shared]) {
+            a.words[at + word..at + word + 7].copy_from_slice(&digest_words(id));
+            spec.dynamic_positions.extend(at + word..at + word + 7);
+        }
     }
     let new_word = gate.new_word();
     let count_words = 5;
@@ -317,8 +340,8 @@ pub(super) fn base_bind(
     }
     public.push(ck::LEAF);
     public.extend(digest_words(step));
-    if let Some(join) = join {
-        public.extend(digest_words(join));
+    for id in tree.into_iter().flatten() {
+        public.extend(digest_words(id));
     }
     public.resize(public.len() + count_words + 5 * WIDTH, 0);
     spec.validate(layout).map_err(reason)
@@ -626,11 +649,12 @@ pub(super) fn prepare<'a>(
     spec.binext_regions.push(reg);
     // The selector coordinates are the gate's selector words as field
     // elements: one word each, the other four limbs zero.
+    // They are the two bits of the child's kind. A chain has the low one.
     let lo = form.lo();
-    fresh[lo] = E::from_bit(kind == ck::STEP);
+    fresh[lo] = E::from_bit(kind & 1 == 1);
     let mut selectors = vec![(slot.lo, (f + lo) * 8)];
     if let (Some(hi), Some(word)) = (form.hi(), slot.hi) {
-        fresh[hi] = E::from_bit(kind == ck::JOIN);
+        fresh[hi] = E::from_bit((kind >> 1) & 1 == 1);
         selectors.push((word, (f + hi) * 8));
     }
     let mut flag = StructWordRegion::new(line, gate::VARS - 9, 3);
@@ -643,9 +667,12 @@ pub(super) fn prepare<'a>(
     for i in 0..7 {
         pairs.push((uni::compact_pin_word(base + 1 + i), ck::STEP_WORD + i));
     }
-    if let Some(word) = ck_gate.join_word() {
+    if let (Some(join), Some(shared)) = (ck_gate.join_word(), ck_gate.shared_word()) {
         for i in 0..7 {
-            pairs.push((uni::compact_pin_word(base + 8 + i), word + i));
+            pairs.push((uni::compact_pin_word(base + 8 + i), join + i));
+        }
+        for i in 0..7 {
+            pairs.push((uni::compact_pin_word(base + 15 + i), shared + i));
         }
     }
     for i in 0..5 {
@@ -774,7 +801,8 @@ impl Held {
         self.count
     }
 
-    /// The kind of the key that proved it (0 a leaf, 1 a Step, 2 a Join).
+    /// The kind of the key that proved it (0 a leaf, 1 a Step, 2 a Join,
+    /// 3 the fourth key of a tree).
     pub fn kind(&self) -> u64 {
         self.kind
     }
@@ -849,7 +877,8 @@ fn normalized(c: &mut Compiled, shape: &Shape) -> Result<(), String> {
 const LEAF: &[u8] = b"dsig-sheetpan/cycle/leaf/v1";
 
 /// The key of a leaf without an anchor, assigned for the first state
-/// `initial` and the Step digest `step`. It verifies no child. Its
+/// `initial`, the Step digest `step` and, in a tree, the Join and Shared
+/// digests `tree`. It verifies no child. Its
 /// equations fix the state to `initial`, the published words and digest
 /// to zero, the kind and size to zero and the carry to the neutral claim.
 /// It has the layout, coprocessors, transcript and squeeze arguments and
@@ -859,7 +888,7 @@ fn leaf(
     programs: Programs<'_>,
     initial: &[u64],
     step: &[u8; 50],
-    join: Option<&[u8; 50]>,
+    tree: Option<[&[u8; 50]; 2]>,
     vars: usize,
 ) -> Result<(successor::Assembly, Vec<u64>), String> {
     let program = programs.step;
@@ -894,7 +923,7 @@ fn leaf(
         &mut public,
     )?;
     let mut a = successor::childless(layout, words, spec)?;
-    base_bind(&mut a, &mut public, step, join)?;
+    base_bind(&mut a, &mut public, step, tree)?;
     Ok((a, public))
 }
 
@@ -932,6 +961,11 @@ impl Cycle<'static, 'static> {
     /// meet in any tree shape. Every key is 28 variables. The statement
     /// has as many public words as the wider of the two programs: a node
     /// of the other program publishes zeros after its own.
+    ///
+    /// The registration has a fourth key, of kind 3
+    /// ([`Cycle::shared_key_digest`]): the Join's verifier of two closed
+    /// children under its own gate. Every key takes a receipt of that
+    /// kind as a child. No function issues one yet.
     pub fn register_tree(
         step: Program,
         join: Program,
@@ -951,8 +985,14 @@ impl Cycle<'static, 'static> {
             step: &step,
             join: Some(&join),
         };
-        let (a, _) = leaf(programs, &initial, &[0; 50], Some(&[0; 50]), Size::Wide.vars())
-            .map_err(StepError::Verifier)?;
+        let (a, _) = leaf(
+            programs,
+            &initial,
+            &[0; 50],
+            Some([&[0; 50]; 2]),
+            Size::Wide.vars(),
+        )
+        .map_err(StepError::Verifier)?;
         Self::settle(None, a.key, step, Some(join), Start::Constant(initial))
             .map_err(StepError::Verifier)
     }
@@ -995,7 +1035,8 @@ impl<'g, 'a> Cycle<'g, 'a> {
     }
 
     // Find the common message schedule of the leaf key and the keys that
-    // verify any kind of child: the Step key, and in a tree the Join key.
+    // verify any kind of child: the Step key, and in a tree the Join key
+    // and the fourth key.
     fn settle(
         anchor: Option<Anchor<'g, 'a>>,
         mut base: Key,
@@ -1011,10 +1052,12 @@ impl<'g, 'a> Cycle<'g, 'a> {
         let raw = base.spec.clone();
         let blank = vec![0; base.spec.dynamic_positions.len()];
         let mut shape = None;
-        // A registration compile of a node over children of the given
-        // keys, kinds and sizes. The key does not depend on the digests.
-        let node = |children: &[(&Key, u64, Count)],
-                    ids: [[u8; 50]; 3]|
+        // A registration compile of a node under `gate` over children of
+        // the given keys, kinds and sizes. The key does not depend on the
+        // digests.
+        let node = |gate: ck::Gate,
+                    children: &[(&Key, u64, Count)],
+                    ids: [[u8; 50]; 4]|
          -> Result<Compiled, String> {
             let inputs = children
                 .iter()
@@ -1025,6 +1068,8 @@ impl<'g, 'a> Cycle<'g, 'a> {
                 base: ids[0],
                 step: ids[1],
                 join: ids[2],
+                shared: ids[3],
+                gate,
                 children: &sizes,
                 maps: None,
                 quotient: None,
@@ -1045,46 +1090,60 @@ impl<'g, 'a> Cycle<'g, 'a> {
         };
         let zero = [0; 5];
         let one = [1, 0, 0, 0, 0];
+        let step_gate = form.step();
         for _ in 0..10 {
             let base_id = base.spec.spec_digest();
-            let ids = [base_id, [0; 50], [0; 50]];
-            let mut next = node(&[(&base, ck::LEAF, zero)], ids)?;
-            let mut pair = if form.tree {
-                Some(node(&[(&base, ck::LEAF, zero), (&base, ck::LEAF, zero)], ids)?)
-            } else {
-                None
-            };
+            let ids = [base_id, [0; 50], [0; 50], [0; 50]];
+            let mut next = node(step_gate, &[(&base, ck::LEAF, zero)], ids)?;
+            // The keys of two children in a tree: the Join and the fourth
+            // key, the same verifier under their own gates.
+            let mut pairs = vec![];
+            if form.tree {
+                for gate in [ck::Gate::Join, ck::Gate::Shared] {
+                    let leaves = [(&base, ck::LEAF, zero), (&base, ck::LEAF, zero)];
+                    pairs.push(node(gate, &leaves, ids)?);
+                }
+            }
             let mut specs = vec![&raw, &next.assembly.key.spec];
-            specs.extend(pair.as_ref().map(|c| &c.assembly.key.spec));
+            specs.extend(pairs.iter().map(|c| &c.assembly.key.spec));
             let union = Shape::union(&specs)?;
             if shape.as_ref() == Some(&union) {
                 normalized(&mut next, &union)?;
-                if let Some(pair) = &mut pair {
-                    normalized(pair, &union)?;
-                }
                 let step = next.assembly.key;
                 let step_id = step.spec.spec_digest();
-                let (join_key, join_id) = match pair {
-                    Some(c) => {
-                        if c.query != next.query || c.taps != next.taps {
-                            return Err("the Join key reads another fresh query".into());
-                        }
-                        let id = c.assembly.key.spec.spec_digest();
-                        (Some(c.assembly.key), id)
+                let mut two = vec![];
+                for mut c in pairs {
+                    normalized(&mut c, &union)?;
+                    if c.query != next.query || c.taps != next.taps {
+                        return Err("a key of two children reads another fresh query".into());
                     }
-                    None => (None, [0; 50]),
-                };
-                let ids = [base_id, step_id, join_id];
-                // Every key is the same key over every kind of child.
-                let mut cases: Vec<(&Key, Vec<(&Key, u64, Count)>)> =
-                    vec![(&step, vec![(&step, ck::STEP, one)])];
-                if let Some(join) = &join_key {
-                    cases.push((&step, vec![(join, ck::JOIN, one)]));
-                    cases.push((join, vec![(&step, ck::STEP, one), (join, ck::JOIN, one)]));
-                    cases.push((join, vec![(join, ck::JOIN, one), (&base, ck::LEAF, zero)]));
+                    let id = c.assembly.key.spec.spec_digest();
+                    two.push((Some(c.assembly.key), id));
                 }
-                for (key, children) in cases {
-                    let mut check = node(&children, ids)?;
+                let mut two = two.into_iter();
+                let (join_key, join_id) = two.next().unwrap_or((None, [0; 50]));
+                let (shared_key, shared_id) = two.next().unwrap_or((None, [0; 50]));
+                let ids = [base_id, step_id, join_id, shared_id];
+                // Every key is the same key over every kind of child.
+                let mut cases: Vec<(ck::Gate, &Key, Vec<(&Key, u64, Count)>)> =
+                    vec![(step_gate, &step, vec![(&step, ck::STEP, one)])];
+                if let (Some(join), Some(shared)) = (&join_key, &shared_key) {
+                    let l = (&base, ck::LEAF, zero);
+                    let s = (&step, ck::STEP, one);
+                    let j = (join, ck::JOIN, one);
+                    let f = (shared, ck::SHARED, one);
+                    cases.extend([
+                        (step_gate, &step, vec![j]),
+                        (step_gate, &step, vec![f]),
+                        (ck::Gate::Join, join, vec![s, j]),
+                        (ck::Gate::Join, join, vec![j, l]),
+                        (ck::Gate::Join, join, vec![f, s]),
+                        (ck::Gate::Shared, shared, vec![s, j]),
+                        (ck::Gate::Shared, shared, vec![f, l]),
+                    ]);
+                }
+                for (gate, key, children) in cases {
+                    let mut check = node(gate, &children, ids)?;
                     normalized(&mut check, &union)?;
                     if !key.same_registration(&check.assembly.key)
                         || next.query != check.query
@@ -1095,20 +1154,22 @@ impl<'g, 'a> Cycle<'g, 'a> {
                 }
                 Maps::check(&step)?;
                 Maps::check(&base)?;
-                if let Some(join) = &join_key {
-                    Maps::check(join)?;
+                for key in [&join_key, &shared_key].into_iter().flatten() {
+                    Maps::check(key)?;
                 }
                 let maps = Maps {
                     form,
                     base,
                     step,
                     join: join_key,
+                    shared: shared_key,
                     shape: union,
                     q: next.query,
                     taps: next.taps,
                     base_id,
                     step_id,
                     join_id,
+                    shared_id,
                 };
                 if maps.at(&[E::ZERO; S])? != E::ZERO {
                     return Err("cycle base has no neutral carry".into());
@@ -1148,6 +1209,12 @@ impl<'g, 'a> Cycle<'g, 'a> {
         self.maps.join.as_ref().map(|_| self.maps.join_id)
     }
 
+    /// Digest of the registered fourth key (kind 3) of a tree
+    /// registration.
+    pub fn shared_key_digest(&self) -> Option<[u8; 50]> {
+        self.maps.shared.as_ref().map(|_| self.maps.shared_id)
+    }
+
     /// Table variables, public words, local query fields, transcript
     /// calls and structured regions of the Step key.
     pub fn dimensions(&self) -> (usize, usize, usize, usize, usize) {
@@ -1180,15 +1247,16 @@ impl<'g, 'a> Cycle<'g, 'a> {
     }
 
     /// The Keccak rows of the key of kind `kind` (0 a leaf, 1 a Step,
-    /// 2 a Join): the rows of the segment, the rows its openings' Merkle
-    /// paths take, the calls of its transcript, and the rows its
-    /// program's hash ports and digest blocks reserve. The rest are free.
+    /// 2 a Join, 3 the fourth key of a tree): the rows of the segment,
+    /// the rows its openings' Merkle paths take, the calls of its
+    /// transcript, and the rows its program's hash ports and digest
+    /// blocks reserve. The rest are free.
     pub fn hash_rows(&self, kind: u64) -> Option<[usize; 4]> {
         let (k, _) = self.maps.key(kind)?;
         let tree = k.layout.id("tree")?;
         let rows = wrap::rows(&k.layout, tree, &k.pcs).ok()?;
         let program = match (kind, &self.join) {
-            (ck::JOIN, Some(join)) => join,
+            (ck::JOIN | ck::SHARED, Some(join)) => join,
             _ => &self.program,
         };
         let c = program.capacity();
@@ -1241,6 +1309,7 @@ impl<'g, 'a> Cycle<'g, 'a> {
         public.extend(digest_words(&self.maps.step_id));
         if self.maps.form.tree {
             public.extend(digest_words(&self.maps.join_id));
+            public.extend(digest_words(&self.maps.shared_id));
         }
         public.extend(count);
         encode(&mut public, carry);
@@ -1420,7 +1489,7 @@ impl Cycle<'_, '_> {
         // wider than them holds zeros up to the digest.
         let s = self.program.state_words();
         let m = match (frame.kind, &self.join) {
-            (ck::JOIN, Some(join)) => join.public_words(),
+            (ck::JOIN | ck::SHARED, Some(join)) => join.public_words(),
             _ => self.program.public_words(),
         };
         let digest = frame.work.len() - 4;
@@ -1668,9 +1737,10 @@ impl Cycle<'_, '_> {
         if self.anchor.is_some() {
             return Err(StepError::BadStatement("cycle starts at an anchor"));
         }
-        let vars = self.maps.step.layout.bit_vars();
-        let join = self.maps.join.as_ref().map(|_| &self.maps.join_id);
-        let (assembly, public) = leaf(self.programs(), initial, &self.maps.step_id, join, vars)
+        let m = &self.maps;
+        let vars = m.step.layout.bit_vars();
+        let tree = m.form.tree.then_some([&m.join_id, &m.shared_id]);
+        let (assembly, public) = leaf(self.programs(), initial, &m.step_id, tree, vars)
             .map_err(StepError::Prover)?;
         let node = Node {
             outputs: vec![],
@@ -1781,6 +1851,8 @@ impl Cycle<'_, '_> {
             base: m.base_id,
             step: m.step_id,
             join: m.join_id,
+            shared: m.shared_id,
+            gate: m.form.step(),
             children: &[(frame.kind, count)],
             maps: Some(m),
             quotient: Some(&fill),
@@ -1857,6 +1929,8 @@ impl Cycle<'_, '_> {
             base: m.base_id,
             step: m.step_id,
             join: m.join_id,
+            shared: m.shared_id,
+            gate: ck::Gate::Join,
             children: &[(frames[0].kind, left.0), (frames[1].kind, right.0)],
             maps: Some(m),
             quotient: Some(&fill),

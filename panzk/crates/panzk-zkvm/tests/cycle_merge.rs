@@ -92,7 +92,7 @@ fn payment_shards_join_into_one_receipt() {
     );
     // The table every key is proved over and each key's Keccak rows.
     eprintln!("table segments {:?}", tree.segments());
-    for (name, kind) in [("leaf", 0), ("step", 1), ("join", 2)] {
+    for (name, kind) in [("leaf", 0), ("step", 1), ("join", 2), ("fourth", 3)] {
         eprintln!(
             "{name} key Keccak rows [all, paths, transcript, program] {:?}",
             tree.hash_rows(kind).unwrap()
@@ -154,12 +154,34 @@ fn payment_shards_join_into_one_receipt() {
     assert_eq!(root.count, count(6));
     // Three leaves: the three balances total three registered books.
     assert_eq!(root.book.iter().sum::<u64>(), 3 * FIRST.iter().sum::<u64>());
-    let digests = (tree.key_digests(), tree.join_key_digest());
+    // The four keys of the registration: leaf, Step, Join and the fourth
+    // key, under which no receipt is issued.
+    let digests = (
+        tree.key_digests(),
+        tree.join_key_digest().unwrap(),
+        tree.shared_key_digest().unwrap(),
+    );
+    let short = |id: &[u8; 50]| id[..8].iter().map(|b| format!("{b:02x}")).collect::<String>();
+    eprintln!(
+        "key digests: leaf {} step {} join {} fourth {}",
+        short(&digests.0[0]),
+        short(&digests.0[1]),
+        short(&digests.1),
+        short(&digests.2)
+    );
+    assert_ne!(digests.1, digests.2);
     drop(tree);
 
     // A receiver that holds the two descriptors and the first book.
     let receiver = register(FIRST);
-    assert_eq!((receiver.key_digests(), receiver.join_key_digest()), digests);
+    assert_eq!(
+        (
+            receiver.key_digests(),
+            receiver.join_key_digest().unwrap(),
+            receiver.shared_key_digest().unwrap()
+        ),
+        digests
+    );
     let named = [
         ("leaf", &leaf),
         ("step", &a),
@@ -199,11 +221,13 @@ fn payment_shards_join_into_one_receipt() {
         bytes[8 * word] ^= bit;
         bytes
     };
-    // The kind: a Join receipt is not a Step receipt, and no fourth key
-    // exists.
+    // The kind: a Join receipt is not a Step receipt (kind 1) and not a
+    // receipt of the fourth key (kind 3), which decides it under its own
+    // digest. No key has kind 4.
     assert!(receiver.verify(root.count, &changed(6, 3)).is_err());
+    assert!(receiver.verify(root.count, &changed(6, 1)).is_err());
     assert!(matches!(
-        receiver.verify(root.count, &changed(6, 1)),
+        receiver.verify(root.count, &changed(6, 6)),
         Err(StepError::BadStatement("wrong cycle kind"))
     ));
     // Each book word, a padded public word and a digest word.
@@ -225,7 +249,8 @@ fn payment_shards_join_into_one_receipt() {
     // these receipts, and its own Join does not take them as children.
     let other = register([999_999, 1, 0]);
     assert_ne!(other.key_digests(), digests.0);
-    assert_ne!(other.join_key_digest(), digests.1);
+    assert_ne!(other.join_key_digest().unwrap(), digests.1);
+    assert_ne!(other.shared_key_digest().unwrap(), digests.2);
     for node in [&leaf, &ab, &root] {
         assert!(other.verify(node.count, &node.receipt).is_err());
     }
