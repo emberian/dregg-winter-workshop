@@ -1,6 +1,7 @@
 //! Native single-input S03 cash-out experiment. The same key and policy
 //! authorize both slots. No plan bytes are taken from the prover.
 use super::*;
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::Read;
 
 pub(super) const PROFILE: &[u8] = b"DWW/ExitP/528/quad16/Poly64-192/21/433/104/8/salt8";
@@ -170,6 +171,7 @@ impl Circuit {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn run() -> Result<(), String> {
     let args: Vec<_> = std::env::args().collect();
     if args.len() != 3 {

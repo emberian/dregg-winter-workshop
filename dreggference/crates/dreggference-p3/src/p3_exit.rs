@@ -845,7 +845,7 @@ pub(crate) fn check_exit(statement: &[u8; 352], packet: &[u8]) -> Result<(), Str
     verify(&KECCAK, &request_words(statement), packet, salted::Tag::<2>).map(|_| ())
 }
 
-#[cfg(workshop_p3)]
+#[cfg(all(workshop_p3, not(target_arch = "wasm32")))]
 pub fn run_exit_tool() -> Result<(), String> {
     p3_private_exit::run()
 }
