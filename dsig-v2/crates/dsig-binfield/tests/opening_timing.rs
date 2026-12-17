@@ -22,6 +22,7 @@
 use std::time::Instant;
 
 use dsig_binfield::pcs::{commit, open, verify};
+use dsig_binfield::merkle::DigestWidth;
 use dsig_binfield::poly::mle_eval_bits;
 use dsig_binfield::{BinExt, BinPcsParams, BinTarget, BinTranscript, GF2_64};
 use dsig_field::opcount;
@@ -59,13 +60,21 @@ fn opening_time_at_the_calibration_rows() {
     let lines: Vec<&str> =
         source.lines().map(|l| l.trim().trim_start_matches("info: ")).filter(|l| l.starts_with("binpcs ")).collect();
     assert!(!lines.is_empty());
-    println!("calib\tn\ttarget\trate\tfolds\tfinal\tpow\tq\tcommit_ms\topen_ms\tverify_ms\tbytes\tnonce");
+    // `CALIB_DIGEST=32|40|48` measures every row at that digest width instead of its tier's.
+    let digest = std::env::var("CALIB_DIGEST").ok().map(|s| {
+        DigestWidth::of_bytes(s.parse().expect("CALIB_DIGEST bytes")).expect("CALIB_DIGEST is 32, 40 or 48")
+    });
+    println!("calib\tn\ttarget\trate\tfolds\tfinal\tpow\tq\tcommit_ms\topen_ms\tverify_ms\tbytes\tnonce\tdigest");
     let mut rng = SplitMix64::new(0xCA11_B8A7);
     for line in lines {
         let n: usize = field(line, "n").parse().unwrap();
         let target = match field(line, "target") {
             "c" => BinTarget::Classical128,
-            _ => BinTarget::Qrom128,
+            "q" => BinTarget::Qrom128,
+            "q148" => BinTarget::Qrom148,
+            "common128" => BinTarget::Common128,
+            "e80" => BinTarget::Everyday80,
+            t => panic!("unknown target {t}: {line}"),
         };
         let folds: Vec<usize> = field(line, "folds").split(',').map(|x| x.parse().unwrap()).collect();
         let params = BinPcsParams::new_with_schedule(
@@ -77,6 +86,10 @@ fn opening_time_at_the_calibration_rows() {
             field(line, "pow").parse().unwrap(),
         )
         .unwrap();
+        let params = match digest {
+            Some(w) => params.with_digest_width(w),
+            None => params,
+        };
         assert_eq!(params.queries, field(line, "q").parse::<usize>().unwrap(), "{line}");
         let words: Vec<u64> = (0..1usize << params.word_vars).map(|_| rng.next_u64()).collect();
         let claims: Vec<_> = (0..claim_count)
@@ -117,7 +130,7 @@ fn opening_time_at_the_calibration_rows() {
             least(reps, || verify(&params, &comm, &claims, &proof, &mut BinTranscript::new(b"opening-timing")).unwrap());
         ops("verify", before);
         println!(
-            "calib\t{n}\t{}\t{}\t{}\t{}\t{}\t{}\t{commit_ms:.2}\t{open_ms:.2}\t{verify_ms:.3}\t{}\t{}",
+            "calib\t{n}\t{}\t{}\t{}\t{}\t{}\t{}\t{commit_ms:.2}\t{open_ms:.2}\t{verify_ms:.3}\t{}\t{}\t{}",
             field(line, "target"),
             field(line, "rate"),
             field(line, "folds"),
@@ -125,7 +138,8 @@ fn opening_time_at_the_calibration_rows() {
             field(line, "pow"),
             params.queries,
             proof.to_bytes().len(),
-            proof.pow_nonce
+            proof.pow_nonce,
+            params.digest_width().bytes()
         );
     }
 }
