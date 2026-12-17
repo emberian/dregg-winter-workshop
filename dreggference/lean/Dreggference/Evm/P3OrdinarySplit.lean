@@ -42,7 +42,7 @@ private theorem mle_ite_split (f : Nat → R) (u : List R) :
   · rw [ite_eq_right (not_not.2 h), ite_eq_left h, zero_add]
   · rw [ite_eq_left h, ite_eq_right h, add_zero]
 
-private theorem mle_horner (a b c : Nat → R) (g : R) (u : List R) :
+theorem mle_horner (a b c : Nat → R) (g : R) (u : List R) :
     mle (fun i => add (a i) (mul g (add (b i) (mul g (c i))))) u =
       add (mle a u) (mul g (add (mle b u) (mul g (mle c u)))) := by
   rw [mle_add, mle_scale, mle_add, mle_scale]
