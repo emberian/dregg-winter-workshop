@@ -19,8 +19,9 @@ shifted-range recurrence is the entry of `KeyWeight.shiftedStep`
 (`shState_eq`), so the compiled `shifted` is `KeyWeight.shifted` of the
 padded vectors it reads (`shifted_eq`, for lengths below 64 and bases
 whose sums stay below `2^64`), the compiled range sum is
-`KeyWeight.rangeSum` (`rangeSum_eq`), and the child-lane kernel is
-`KeyWeight.child` (`child_eq`).
+`KeyWeight.rangeSum` (`rangeSum_eq`), the child-lane kernel is
+`KeyWeight.child` (`child_eq`), and the stride-four kernel is
+`KeyWeight.stride4` (`stride4_eq`).
 -/
 
 namespace PanZk.Zkvm.KeyWeightCSound
@@ -625,10 +626,118 @@ theorem child_eq (rb rn hb hn baseR baseRho count : UInt64) (hrn : rn.toNat < 32
       rfl
     · exact env.gf0
 
+theorem pv_drop_k (b n k : UInt64) (hn : n.toNat < 2 ^ 63) (hk : k.toNat < 2 ^ 63) :
+    (pv env.x b n n).drop k.toNat = pv env.x (b + k) (sub0 n k) (sub0 n k) := by
+  apply List.ext_getElem
+  · simp [sub0_toNat]
+  · intro u h1 h2
+    simp only [List.getElem_drop, pv, List.getElem_map, List.getElem_range]
+    simp only [pv_length, sub0_toNat, List.length_drop] at h1 h2
+    have hu : u < 2 ^ 64 := by omega
+    have hu1 : k.toNat + u < 2 ^ 64 := by omega
+    simp only [show k.toNat + u < n.toNat by omega, show u < (sub0 n k).toNat by rw [sub0_toNat]; omega, ite_true]
+    congr 2
+    rw [UInt64.add_assoc]; congr 1
+    apply UInt64.toNat_inj.1
+    rw [UInt64.toNat_add, UInt64.toNat_ofNat_of_lt' hu1, UInt64.toNat_ofNat_of_lt' hu]
+    omega
+
+theorem vec_pv (b n : UInt64) : vec env.x b n = pv env.x b n n := by
+  simp only [vec, pv]
+  apply List.map_congr_left
+  intro u hu; simp [List.mem_range.1 hu]
+
+theorem eqIdx_def (b n i : UInt64) :
+    (eqIdx (H := Model env) b n i : E) = KeyWeight.eqIdx (pv env.x b n n) i.toNat := by
+  unfold eqIdx; rw [eq_def, vec_pv]
+
+/-- The compiled stride-four kernel is `KeyWeight.stride4` of the vectors it reads. -/
+theorem stride4_eq (rb rn hb hn baseR baseRho count : UInt64) (hrn : rn.toNat < 32)
+    (hhn : hn.toNat < 2 ^ 32) (hR : baseR.toNat < 2 ^ 32) (hC : count.toNat < 2 ^ 32)
+    (hRho : baseRho.toNat < 2 ^ 32) :
+    (stride4 (H := Model env) rb rn hb hn baseR baseRho count : E) =
+      KeyWeight.stride4 (pv env.x rb rn rn) (pv env.x hb hn hn) baseR.toNat baseRho.toNat count.toNat := by
+  unfold stride4 KeyWeight.stride4
+  simp only [pv_length, beq_toNat, UInt64.toNat_zero]
+  by_cases h0 : count.toNat = 0
+  · simp [h0]
+  simp only [h0, beq_iff_eq, ite_false]
+  have hlo : (sub0 rn 2).toNat = rn.toNat - 2 := by rw [sub0_toNat]; rfl
+  have hq : (pow2 (sub0 rn 2)).toNat = 2 ^ (rn.toNat - 2) := by rw [pow2_toNat _ (by omega), hlo]
+  have hql : 2 ^ (rn.toNat - 2) ≤ 2 ^ 30 := Nat.pow_le_pow_right (by decide) (by omega)
+  have he : (baseR + count).toNat = baseR.toNat + count.toNat := add_toNat (by omega)
+  have hm4 : (baseRho % 4).toNat = baseRho.toNat % 4 := UInt64.toNat_mod _ _
+  have hd4 : (baseRho / 4).toNat = baseRho.toNat / 4 := UInt64.toNat_div _ _
+  have hmin2 : (min 2 hn).toNat = min 2 hn.toNat := by rw [min_toNat]; rfl
+  have hlo2 : (pv env.x hb hn hn).take 2 = pv env.x hb (min 2 hn) (min 2 hn) := by
+    rw [← vec_pv]
+    apply List.ext_getElem
+    · simp [vec, hmin2]
+    · intro u h1 h2
+      simp only [List.getElem_take, vec, pv, List.getElem_map, List.getElem_range]
+      simp only [List.length_take, pv_length, vec, List.length_map, List.length_range, hmin2] at h1 h2
+      simp only [ite_true, show u < (min 2 hn).toNat by rw [hmin2]; omega]
+  have hdr : (pv env.x rb rn rn).drop (rn.toNat - 2) = pv env.x (rb + sub0 rn 2) (sub0 rn (sub0 rn 2)) (sub0 rn (sub0 rn 2)) := by
+    rw [← hlo]; exact pv_drop_k rb rn (sub0 rn 2) (by omega) (by omega)
+  have htk : (pv env.x rb rn rn).take (rn.toNat - 2) = pv env.x rb (sub0 rn 2) (sub0 rn 2) := by
+    rw [← hlo]; exact pv_take rb rn (sub0 rn 2) (by omega)
+  have hd2 : (pv env.x hb hn hn).drop 2 = pv env.x (hb + 2) (sub0 hn 2) (sub0 hn 2) := by
+    rw [show (2 : Nat) = (2 : UInt64).toNat from rfl]; exact pv_drop_k hb hn 2 (by omega) (by decide)
+  rw [hlo2, hdr, htk, hd2, sumIf_eq, show (4 : UInt64).toNat = 4 from rfl]
+  apply sumMap_congr
+  intro q hq4
+  have hq4 := List.mem_range.1 hq4
+  have hqn : (UInt64.ofNat q).toNat = q := UInt64.toNat_ofNat_of_lt' (Nat.lt_of_lt_of_le hq4 (by decide))
+  have hqq : (UInt64.ofNat q * pow2 (sub0 rn 2)).toNat = q * 2 ^ (rn.toNat - 2) := by
+    rw [UInt64.toNat_mul, hqn, hq, Nat.mod_eq_of_lt (by
+      have : q * 2 ^ (rn.toNat - 2) ≤ 3 * 2 ^ 30 := Nat.mul_le_mul (by omega) hql
+      omega)]
+  have hqe : (UInt64.ofNat q * pow2 (sub0 rn 2) + pow2 (sub0 rn 2)).toNat =
+      q * 2 ^ (rn.toNat - 2) + 2 ^ (rn.toNat - 2) := by
+    rw [add_toNat (by rw [hqq, hq]; have : q * 2 ^ (rn.toNat - 2) ≤ 3 * 2 ^ 30 := Nat.mul_le_mul (by omega) hql; omega), hqq, hq]
+  have hcond : (!(baseR + count ≤ UInt64.ofNat q * pow2 (sub0 rn 2) ||
+      baseR ≥ UInt64.ofNat q * pow2 (sub0 rn 2) + pow2 (sub0 rn 2))) =
+      !(decide (baseR.toNat + count.toNat ≤ q * 2 ^ (rn.toNat - 2)) ||
+        decide (baseR.toNat ≥ q * 2 ^ (rn.toNat - 2) + 2 ^ (rn.toNat - 2))) := by
+    simp only [UInt64.le_iff_toNat_le, ge_iff_le, he, hqq, hqe]
+  rw [hcond]
+  by_cases hc : baseR.toNat + count.toNat ≤ q * 2 ^ (rn.toNat - 2) ∨
+      baseR.toNat ≥ q * 2 ^ (rn.toNat - 2) + 2 ^ (rn.toNat - 2)
+  · have : (!(decide (baseR.toNat + count.toNat ≤ q * 2 ^ (rn.toNat - 2)) ||
+        decide (baseR.toNat ≥ q * 2 ^ (rn.toNat - 2) + 2 ^ (rn.toNat - 2)))) = false := by
+      rcases hc with c | c <;> simp [c]
+    rw [this]; simp only [Bool.false_eq_true, ite_false, hc, ite_true]
+  · have : (!(decide (baseR.toNat + count.toNat ≤ q * 2 ^ (rn.toNat - 2)) ||
+        decide (baseR.toNat ≥ q * 2 ^ (rn.toNat - 2) + 2 ^ (rn.toNat - 2)))) = true := by
+      simp only [not_or] at hc; simp [hc.1, hc.2]
+    rw [this]; simp only [ite_true, hc, ite_false]
+    have hQ : q * 2 ^ (rn.toNat - 2) ≤ 3 * 2 ^ 30 := Nat.mul_le_mul (by omega) hql
+    have ha : (max baseR (UInt64.ofNat q * pow2 (sub0 rn 2))).toNat = max baseR.toNat (q * 2 ^ (rn.toNat - 2)) := by
+      rw [max_toNat, hqq]
+    have hee : (min (baseR + count) (UInt64.ofNat q * pow2 (sub0 rn 2) + pow2 (sub0 rn 2))).toNat =
+        min (baseR.toNat + count.toNat) (q * 2 ^ (rn.toNat - 2) + 2 ^ (rn.toNat - 2)) := by
+      rw [min_toNat, he, hqe]
+    have a1 : (max baseR (UInt64.ofNat q * pow2 (sub0 rn 2)) - UInt64.ofNat q * pow2 (sub0 rn 2)).toNat =
+        max baseR.toNat (q * 2 ^ (rn.toNat - 2)) - q * 2 ^ (rn.toNat - 2) := by
+      rw [sub_toNat (by rw [ha, hqq]; omega), ha, hqq]
+    have a2 : (baseRho / 4 + (max baseR (UInt64.ofNat q * pow2 (sub0 rn 2)) - baseR)).toNat =
+        baseRho.toNat / 4 + (max baseR.toNat (q * 2 ^ (rn.toNat - 2)) - baseR.toNat) := by
+      rw [add_toNat (by rw [hd4, sub_toNat (by rw [ha]; omega), ha]; omega), hd4,
+        sub_toNat (by rw [ha]; omega), ha]
+    have a3 : (min (baseR + count) (UInt64.ofNat q * pow2 (sub0 rn 2) + pow2 (sub0 rn 2)) -
+        max baseR (UInt64.ofNat q * pow2 (sub0 rn 2))).toNat =
+        min (baseR.toNat + count.toNat) (q * 2 ^ (rn.toNat - 2) + 2 ^ (rn.toNat - 2)) -
+          max baseR.toNat (q * 2 ^ (rn.toNat - 2)) := by
+      rw [sub_toNat (by rw [hee, ha]; omega), hee, ha]
+    rw [mul_def, mul_def, eqIdx_def, eqIdx_def, hqn, hm4,
+      shifted_eq' _ _ _ _ _ _ _ _ _ (by rw [hlo]; omega) (by rw [a1]; omega) (by rw [a2]; omega)
+        (by rw [a3]; omega), a1, a2, a3]
+
 end model
 
 #assert_std_axioms shifted_eq
 #assert_std_axioms rangeSum_eq
 #assert_std_axioms child_eq
+#assert_std_axioms stride4_eq
 
 end PanZk.Zkvm.KeyWeightCSound
