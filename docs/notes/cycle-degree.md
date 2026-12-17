@@ -1,30 +1,44 @@
 # Line degree of the recursive cycle
 
-**Degree 80 suffices** for the compact envelope below. The largest term has
-degree at most 79, including the choice between base and step. This is an
-algebraic bound on the lifted evaluator on arbitrary lines over
+**Degree 80 suffices for a chain and 81 for a tree**, within the envelope
+below. A chain has a leaf key and a Step key over a 27- or 28-variable
+table; a tree has a leaf, a Step and a Join key over a 28-variable table.
+The largest term, including the choice among the keys, has degree at most
+79 for a 27-variable chain, 80 for a 28-variable chain and 81 for a tree.
+These are the values of `Form::degree` in `transition/prefix/cycle.rs`,
+and 81 is what `PanZk.Zkvm.CycleSound.budget` charges every round. This is
+an algebraic bound on the lifted evaluator on arbitrary lines over
 $E=\mathrm{GF}(2^{320})$. It also applies when neither endpoint could
-have been produced by a transcript.
+have been produced by a transcript. It is argued here by hand: no Lean
+theorem establishes `Bounded 81` for the registered maps.
 
 The implementation paths below are relative to
 [`dsig-sheetpan/src`](../../dsig-v2/crates/dsig-sheetpan/src).
 
 ## What the line contains
 
-In `transition/prefix/cycle.rs`, `Maps::at` evaluates two registered
-polynomials. For a key $k$, write $(a_k,w_k)$ for the static correction
-and weight returned by `Query::evaluate_at`. The scalar tested at the end is
+In `transition/prefix/cycle.rs`, `Maps::at` evaluates the registered
+polynomial of every key: two in a chain, three in a tree. For a key $k$,
+write $(a_k,w_k)$ for the static correction and weight returned by
+`Query::evaluate_at`. The scalar tested at the end is
 
 $$
 H_k=w_k+b a_k,\qquad
-H=H_{\rm base}+u(H_{\rm base}+H_{\rm step}).
+H_{\rm chain}=H_{\rm base}+u(H_{\rm base}+H_{\rm step}),\qquad
+H_{\rm tree}=H_{\rm chain}+v(H_{\rm chain}+H_{\rm join}).
 $$
 
-The selector $u$, batching challenge $b$, query coordinates and extra
-binary powers are each affine in the line variable. The claimed answer
-$s$ travels separately. The fresh selector is a bit. At a folded point
-both keys are evaluated even when the selector lies outside the Boolean
-cube. A branch on that value would change the polynomial.
+The selectors $u$ and $v$, the batching challenge $b$, the query
+coordinates and the extra binary powers are each affine in the line
+variable. The claimed answer $s$ travels separately. A fresh selector is
+a bit: $u$ is one at a Step child and $v$ at a Join child, and each is
+bound to a selector word of the Lean gate (`CycleCounter.slotRows`). At a
+folded point every key is evaluated even when a selector lies outside the
+Boolean cube. A branch on that value would change the polynomial. A tree's
+terms carry two selector factors where a chain's carry one, which is the
+one degree a tree adds. `CycleSound.blend` is the bilinear form over four
+maps, for a registration with both Join keys: every term again carries
+exactly two selector factors, so its bound is the same 81.
 
 The lifted call uses empty pins, empty prior claims, four skipped scales,
 no supplied link value, no finals, and zero FFT answers. The dynamic pin
@@ -37,17 +51,19 @@ child pins to the line would describe a different protocol.
 Use both keys after `uniform::Shape::apply`, including its spec validation.
 The normalized dimensions matter even when a padding row contributes zero.
 
-* The table has 27 bit coordinates. Every local segment width, including
-  each cross-segment address, matches the layout. The largest outer width
-  is at most 31.
+* The table has $n$ bit coordinates, 27 or 28. Every local segment width,
+  including each cross-segment address, matches the layout. The largest
+  outer width is at most 31. `Maps::check` refuses a key outside these
+  conditions at registration.
 * There are $N\le128$ word and extension regions in total. Number them
   from zero, words first. Take $(r,l,p)$ from `spec.link_dims()`,
   including its minima. Require $R=r+l+p\le43$ for the uniform bound.
 * Both transcript and squeeze schedules validate and each `lift_width()`
   is at most 16. The radix-4 FFT has 13 final address coordinates and 10
-  coefficient coordinates. BShout and ring Frobenius are absent.
-* The normalized query schedule and three tap indices agree across both
-  registrations. Require exact consumption of the query, with at most
+  coefficient coordinates, and in a tree one block coordinate over the two
+  children's final codewords. BShout and ring Frobenius are absent.
+* The normalized query schedule and three tap indices agree across every
+  key of the registration. Require exact consumption of the query, with at most
   `TAPS` slots, and bind unused fresh slots to zero. The fresh power
   constraints bind 7 extra alpha coordinates and 15 each for transcript
   and squeeze. The first coordinate of each ladder is its query tap.
@@ -58,21 +74,29 @@ Write $h(j)$ for the popcount of $j$. The scale for index $j$
 is the product of the alpha coordinates selected by its set bits. The last
 scale is $N+8\le136$, so all indices fit eight bits and $h(j)\le7$.
 The table bounds contributions to $H_k$, including the factor $b$
-where needed. Take the maximum over rows and keys, then add **one** for
-the selector.
+where needed, over a table of $n$ bit coordinates. Take the maximum over
+rows and keys, then add **one** for the selector of a chain and **two**
+for the selectors of a tree.
 
-| Contribution | Alpha index $j$ | Degree before selector |
+| Contribution | Alpha index $j$ | Degree before selectors |
 | --- | --- | --- |
-| Word or extension algebra, including cross terms | $4+i$ | $h(j)+29+\mathrm{outer\_vars}_i$ |
-| Extension tail | $4+i$ | $h(j)+24+\mathrm{segment\_vars}_i$ |
-| Static links and dynamic pin weight | $N+4$ | $h(j)+28+R$ |
-| FFT codeword, coefficients | $N+5,N+6$ | $h(j)+27$ |
-| Transcript, including public target | $N+7$ | $h(j)+27+\mathrm{lift\_width}_{tr}$ |
-| Squeeze | $N+8$ | $h(j)+27+\mathrm{lift\_width}_{sq}$ |
+| Word or extension algebra, including cross terms | $4+i$ | $h(j)+n+2+\mathrm{outer\_vars}_i$ |
+| Extension tail | $4+i$ | $h(j)+n-3+\mathrm{segment\_vars}_i$ |
+| Static links and dynamic pin weight | $N+4$ | $h(j)+n+1+R$ |
+| FFT codeword, coefficients | $N+5,N+6$ | $h(j)+n$, and one more with a block coordinate |
+| Transcript, including public target | $N+7$ | $h(j)+n+\mathrm{lift\_width}_{tr}$ |
+| Squeeze | $N+8$ | $h(j)+n+\mathrm{lift\_width}_{sq}$ |
 
-Thus the bounds **including** selection are 68, 59, 79, 35, 51 and 51
-respectively. The wider envelope $R\le53$ gives 89 for links, so keep
-the degree and registration guard in sync. At $N=36$ the link scale has index 40 with
+For a 27-variable chain the bounds **including** selection are 68, 59, 79,
+35, 51 and 51 respectively. A 28-variable chain adds one to each (the
+tail, whose segment may also be one wider, adds two): the link row gives
+80. A tree adds one more for its second selector: 81. The link row is the
+largest in every case and it is the only one near the registered degree.
+The wider envelope $R\le53$ gives 89 for links of a 27-variable chain, so
+keep the degree and registration guard in sync. The tree registered for
+the payment shards (`panzk-zkvm` test `cycle_merge`) has $N=75$ and
+$R=11+13+8=32$: its link scale has index 79 with five set bits, so its
+own link bound is $5+29+32+2=68$. At $N=36$ the link scale has index 40 with
 only two set bits. Its bound drops to $31+R$, at most 74 even when
 $R=43$. With the other conditions unchanged, any budget $D\ge68$
 only needs the link test $29+h(N+4)+R\le D$ on each key. Recompute
@@ -93,7 +117,7 @@ omits a zero summand.
 
 **Regions.** In `structured.rs` the algebraic weights are sums over
 registered terms. Each uses one row selector, a lane pairing, a bit map
-and a word or slot address. The segment selector completes the 27 table
+and a word or slot address. The segment selector completes the $n$ table
 coordinates. The word outer width already includes its six bit
 coordinates. The largest algebraic scalar is gamma squared. A cross
 term uses the destination segment's coordinates and only one gamma.
@@ -108,9 +132,9 @@ this count. For an extension tail of width $m=9+\text{slots}+\text{lanes}$,
 the low six paired bits cost six degrees in total. The other paired axes
 can cost both sets, including the packed-slot exception and partial lane
 ranges. With the segment selector and gamma cubed the cost is
-$(27-m)+6+2(m-6)+3=24+m$.
+$(n-m)+6+2(m-6)+3=n-3+m$.
 
-**Links.** In `unified.rs`, `link_weight` costs at most $R+21$ for
+**Links.** In `unified.rs`, `link_weight` costs at most $R+n-6$ for
 the three link axes and high address, plus one for the triple coefficient.
 The grouped fixed-address path factors disjoint address bits and sums the
 same entries. The low equality contributes six degrees in total. Dynamic
@@ -136,9 +160,12 @@ address. No fresh-power identity is used in these estimates.
 
 For an affine input line $L(T)$ and affine answer $S(T)$, the
 discrepancy $H(L(T))+S(T)+T(T+1)Q(T)$ has degree at most $D$ if
-$Q$ has at most $D-1$ coefficients. At $D=80$,
-`line_poly::prove` needs 81 distinct subfield samples and the gate binds
-79 coefficients. The only interpolation inverses are differences of
+$Q$ has at most $D-1$ coefficients. At the registered degree $D$ (80 for
+a chain, 81 for a tree), `line_poly::prove` needs $D+1$ distinct subfield
+samples, each one evaluation of every key, and the gate binds $D-1$
+coefficients. A Step folds once. A Join folds three times: each child's
+carried claim with the fresh claim of its verification, then the two
+results (`CycleSound.Fork`). The only interpolation inverses are differences of
 distinct fixed nodes. A false endpoint leaves the discrepancy nonzero at
 zero or one, regardless of the quotient. With the claims and quotient
 fixed before an independent uniform challenge in $E$, the probability
