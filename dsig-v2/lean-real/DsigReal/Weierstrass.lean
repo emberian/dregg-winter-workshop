@@ -24,9 +24,10 @@ double-and-add `shamir` that ECDSA verification evaluates. For a curve with `p` 
 `#E ≤ 2 p + 1` (`card_le`: a point is `x` and the parity of `y`), `n ∣ #E`, and `#E = 2 n` would
 give a point of order two, whose `y` is `0`.
 
-`MsmSound C F` states what remains of the complete projective formulas `F`
+`MsmSound C F` is the soundness of the 3-MSM of complete projective formulas `F`
 (`Dsig.Curves.Weierstrass.Formulas`): for `G`, `Q`, `R` on the curve and `e, r, s < 2^256`, if the
-`Z` of `msm3 F G Q R e r s` is zero then `e • G + r • Q = s • R` in the group. `sig_eq` and
+`Z` of `msm3 F G Q R e r s` is zero then `e • G + r • Q = s • R` in the group
+(`DsigReal.WeierstrassMsm.msmSound_of_law` proves it from a complete law). `sig_eq` and
 `recover_eq` turn that relation into the double-and-add results the ECDSA specifications evaluate.
 -/
 
@@ -428,12 +429,12 @@ section Ecdsa
 
 variable {C : Curve} [Fact (Nat.Prime C.p)]
 
-/-- **What remains of the complete formulas.** For points `G`, `Q`, `R` of the curve and scalars
-below `2^256`, if the projective `e G + r Q - s R` the complete formulas `F` compute
-(`Dsig.Curves.Weierstrass.msm3`) has `Z = 0`, then `e • G + r • Q = s • R` in the group. True by
-the completeness of the Renes–Costello–Batina formulas on a curve of odd order (RCB16 Theorem 1):
-`msm3` evaluates `e G + r Q - s R` from `O` over the table of `{0,1}`-combinations, and a
-projective point with `Z = 0` on the curve is `O`. -/
+/-- **Soundness of the complete formulas' 3-MSM.** For points `G`, `Q`, `R` of the curve and
+scalars below `2^256`, if the projective `e G + r Q - s R` the complete formulas `F` compute
+(`Dsig.Curves.Weierstrass.msm3`) has `Z = 0`, then `e • G + r • Q = s • R` in the group.
+`msmSound_of_law` (`DsigReal.WeierstrassMsm`) proves it when `F` is a complete law on a curve
+with no point of order two (RCB16 Theorem 1); `DsigReal.P256Group.msmSound` and
+`DsigReal.Secp256k1Group.msmSound` for the two ECDSA curves. -/
 def MsmSound {q : ℕ} [NeZero q] (F : Dsig.Curves.Weierstrass.Formulas q) : Prop :=
   ∀ (G Q R : (W C).Point) (g q' r' : ℕ × ℕ) (e r s : ℕ), e < 2 ^ 256 → r < 2 ^ 256 → s < 2 ^ 256 →
     toPt C G = some g → toPt C Q = some q' → toPt C R = some r' →
