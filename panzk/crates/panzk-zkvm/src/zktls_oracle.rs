@@ -494,7 +494,7 @@ impl PqTlsnJsonTemplate {
             return refuse("the request body is not the template, private exactly at its slots");
         }
         let hidden: Vec<bool> = self.body.iter().map(|b| *b == 0).collect();
-        extract_json_path(&self.body, &hidden, &[])?;
+        panzk_zktls::json::validate_template(&self.body, &hidden)?;
         let runs = self.runs();
         if runs.len() != self.slots.len() {
             return refuse("the template's slot ids do not name its NUL runs one for one");
@@ -1514,7 +1514,10 @@ pub(crate) mod tests {
             let threshold = usize::from(fixture(PRICE).statement.threshold);
             assert!(provenance(discharge(&caveat, &changed(&honest, |r| r.signatures.truncate(threshold - 1)))));
             if threshold >= 2 {
-                assert!(provenance(discharge(&caveat, &changed(&honest, |r| r.signatures[1] = r.signatures[0].clone()))));
+                assert!(provenance(discharge(&caveat, &changed(&honest, |r| {
+                    let first = r.signatures[0].clone();
+                    r.signatures.iter_mut().for_each(|s| *s = first.clone());
+                }))));
             }
             assert!(provenance(discharge(&caveat, &changed(&honest, |r| r.response_records[0][8] ^= 1))));
             assert!(provenance(discharge(&caveat, &changed(&honest, |r| r.disclosed_sats = None))));

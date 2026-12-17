@@ -955,7 +955,7 @@ mod tests {
         assert_eq!((s, v["result"].as_str()), (200, Some("gap_miss")), "{v}");
         let (s, v) = handle_pir_query(&json!({"mode": "scoped_public", "name": "inbox"}));
         assert_eq!((s, v["result"].as_str()), (200, Some("hit")), "{v}");
-        let (s, v) = handle_pir_query(&json!({"mode": "web_attested", "name": "ember.software"}));
+        let (s, v) = handle_pir_query(&json!({"mode": "web_attested", "name": "alice.test"}));
         assert_eq!((s, v["result"].as_str()), (200, Some("hit")), "{v}");
 
         // Tampered mirror response: rejected before any secret-key read.
