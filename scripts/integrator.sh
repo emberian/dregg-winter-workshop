@@ -946,6 +946,10 @@ case "${1:-}" in
     cat "$ST/fast-progress.txt" "$ST/progress.txt" 2>/dev/null; cat "$ST/verdict.txt" 2>/dev/null ;;
   stop) # the service, then its unfinished jobs on both boxes (each PID file names timeout's group)
     kill -- -"$(cat "$ST/serve.pid")"
+    # a heavy run cut off here goes back in the heavy queue (big took it off when it started)
+    for j in $(hssh hbox "cd $(hroot hbox)/logs/rust 2>/dev/null && for f in gh-*.pid; do i=\${f%.pid}; [ -f \$i.rc ] || echo \$i; done" < /dev/null 2>/dev/null); do
+      g=${j##*-}; c=${j#gh-}; c=${c%-*}; [ -d "$GS/$g" ] && echo "$c" > "$GS/$g/heavy-pending"
+    done
     for h in hbox persvati; do
       hssh "$h" "cd $(hroot "$h")/logs/rust 2>/dev/null || exit 0; for f in *.pid; do i=\${f%.pid}; [ -f \$i.rc ] && continue; p=\$(cat \$f); [ -n \"\$(ps -o pid= -p \$p 2>/dev/null)\" ] || continue; echo \"$h: stopping \$i (\$p): \$(ps -o args= -p \$p | cut -c1-80)\"; kill -- -\$p; done" < /dev/null
     done ;;
