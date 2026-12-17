@@ -46,6 +46,12 @@ root = "TransparentRunsEmit"
 name = "panzk-passkey-emit"
 root = "PasskeyEmit"
 
+# The fold's Step and Join programs with their hash compressions as one block each, and the word
+# maps from the programs written out (SolanaFoldBlocks.lean).
+[[lean_exe]]
+name = "solana-fold-blocks"
+root = "SolanaFoldBlocks"
+
 [[lean_exe]]
 name = "panzk-passkey-dfa-emit"
 root = "PasskeyDfaEmit"
