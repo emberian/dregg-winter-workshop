@@ -106,6 +106,11 @@ def skelHoles : List Piece → List Nat
   | .lit _ :: ps => skelHoles ps
   | .hole i :: ps => i :: skelHoles ps
 
+theorem mem_skelHoles (i : Nat) : ∀ ps : List Piece, i ∈ skelHoles ps ↔ Piece.hole i ∈ ps
+  | [] => by simp [skelHoles]
+  | .lit _ :: ps => by simp [skelHoles, mem_skelHoles i ps]
+  | .hole j :: ps => by simp [skelHoles, mem_skelHoles i ps]
+
 theorem fillAll_append (σ cred : Nat → Bytes) (a b : List RPiece) :
     fillAll σ cred (a ++ b) = fillAll σ cred a ++ fillAll σ cred b := by
   simp [fillAll, List.flatMap_append]
@@ -347,7 +352,7 @@ def runsOf (f : Nat → Nat) (ps : List RPiece) : (Nat → Bytes) × (Nat → By
 bytes, every body run reads as an escaped string and every credential run is header-safe, and each
 hole and credential index occurs once, then over the whole layout `f` is the layout filled with
 the decoded strings and the credential runs, every string is valid UTF-8 and every credential is
-header-safe. -/
+header-safe, and each body run holds its string escaped. -/
 theorem layout_of_checks (f : Nat → Nat) (ps : List RPiece) (hf : ∀ k, f k < 256)
     (hnd : (bodyIdx ps).Nodup ∧ (credIdx ps).Nodup)
     (hlit : ∀ q ∈ litBytes 0 ps, f q.1 = q.2)
@@ -356,7 +361,7 @@ theorem layout_of_checks (f : Nat → Nat) (ps : List RPiece) (hf : ∀ k, f k <
     bytesAt f 0 (piecesLen ps) = fillAll (runsOf f ps).1 (runsOf f ps).2 ps ∧
       (∀ i, Utf8 ((runsOf f ps).1 i)) ∧ (∀ i, ByteRange ((runsOf f ps).1 i)) ∧
       (∀ i, HeaderSafe ((runsOf f ps).2 i)) ∧
-      (∀ o i l, (o, RPiece.body i l) ∈ offsets 0 ps → (esc ((runsOf f ps).1 i)).length = l) := by
+      (∀ o i l, (o, RPiece.body i l) ∈ offsets 0 ps → bytesAt f o l = esc ((runsOf f ps).1 i)) := by
   have hb : ∀ o i l, (o, RPiece.body i l) ∈ offsets 0 ps →
       bytesAt f o l = esc ((runsOf f ps).1 i) ∧ Utf8 ((runsOf f ps).1 i) := by
     intro o i l h
@@ -404,7 +409,7 @@ theorem layout_of_checks (f : Nat → Nat) (ps : List RPiece) (hf : ∀ k, f k <
       exact hcred o i l (findCred_mem i ps 0 o l hf)
     · intro x hx; simp at hx
   · intro o i l h
-    rw [← (hb o i l h).1]; simp [bytesAt]
+    exact (hb o i l h).1
 
 /-! ## The request a checked layout holds -/
 
@@ -423,18 +428,20 @@ def withShown (views : Nat → HoleView) (σ : Nat → Bytes) (i : Nat) : Bytes 
   | .shown v => v
   | _ => σ i
 
-/-- A shown value of the template is UTF-8 text of bytes (decided on the template). -/
-def ShownOk (views : Nat → HoleView) (i : Nat) : Prop :=
+/-- What the template tells the verifier about a hole is well formed (decided on the template): a
+shown value is UTF-8 text of bytes, a commitment is 32 bytes. -/
+def ViewOk (views : Nat → HoleView) (i : Nat) : Prop :=
   match views i with
   | .shown v => Utf8 v ∧ ByteRange v
-  | _ => True
+  | .hidden => True
+  | .committed c => c.length = 32 ∧ ByteRange c
 
-instance (views : Nat → HoleView) (i : Nat) : Decidable (ShownOk views i) := by
-  unfold ShownOk
+instance (views : Nat → HoleView) (i : Nat) : Decidable (ViewOk views i) := by
+  unfold ViewOk
   cases views i with
   | shown v => exact decidable_of_iff (utf8Run 0 v = 0 ∧ ∀ b ∈ v, b < 256) Iff.rfl
   | hidden => exact instDecidableTrue
-  | committed _ => exact instDecidableTrue
+  | committed c => exact decidable_of_iff (c.length = 32 ∧ ∀ b ∈ c, b < 256) Iff.rfl
 
 theorem fillAll_congr (σ σ' cred : Nat → Bytes) :
     ∀ ps : List RPiece, (∀ i l, RPiece.body i l ∈ ps → σ i = σ' i) →
@@ -492,6 +499,31 @@ theorem body_of_requestPieces (method target host : Bytes) (headers : List (Byte
   · simp at h
   · exact body_of_bodyPieces views bodyLens i l skel h
 
+/-- A hole of the skeleton that is not shown is a run of the layout, of its layout length. -/
+theorem hole_run (method target host : Bytes) (headers : List (Bytes × HeaderValue))
+    (skel : List Piece) (views : Nat → HoleView) (bodyLens credLens : Nat → Nat) (i : Nat)
+    (hi : i ∈ skelHoles skel) (hv : ∀ v, views i ≠ .shown v) :
+    ∃ o, (o, RPiece.body i (bodyLens i)) ∈
+      offsets 0 (requestPieces method target host headers skel views bodyLens credLens) := by
+  have hmem : RPiece.body i (bodyLens i) ∈ requestPieces method target host headers skel views bodyLens credLens := by
+    simp only [requestPieces, List.mem_append]
+    refine Or.inr ?_
+    induction skel with
+    | nil => simp [skelHoles] at hi
+    | cons q qs ih =>
+      cases q with
+      | lit s => exact List.mem_cons_of_mem _ (ih (by simpa [skelHoles] using hi))
+      | hole j =>
+        simp only [skelHoles, List.mem_cons] at hi
+        rcases hi with rfl | hi
+        · have hp : holePiece views bodyLens i = .body i (bodyLens i) := by
+            unfold holePiece; split
+            · rename_i v hv'; exact absurd hv' (hv v)
+            · rfl
+          simp only [bodyPieces, hp]; exact List.mem_cons_self
+        · exact List.mem_cons_of_mem _ (ih hi)
+  exact mem_offsets_of_mem _ _ 0 hmem
+
 /-- **A checked layout of a request is the request of the template.** If the bytes `b` are the
 pieces of a request layout filled with strings `σ` (each body run's escaped string of its layout
 length) and credentials `cred`, they are `requestBytes` of the template with its body rendered
@@ -523,30 +555,10 @@ theorem request_of_layout (method target host : Bytes) (headers : List (Bytes ×
   · rename_i v hv; simp [withShown, hv]
   · rename_i hv
     rw [(hsh i).2 hv]
-    have hmem : RPiece.body i (bodyLens i) ∈ requestPieces method target host headers skel views bodyLens credLens := by
-      simp only [requestPieces, List.mem_append]
-      refine Or.inr ?_
-      clear hlen hfill hsh
-      induction skel with
-      | nil => simp [skelHoles] at hi
-      | cons q qs ih =>
-        cases q with
-        | lit s => exact List.mem_cons_of_mem _ (ih (by simpa [skelHoles] using hi))
-        | hole j =>
-          simp only [skelHoles, List.mem_cons] at hi
-          rcases hi with rfl | hi
-          · have hp : holePiece views bodyLens i = .body i (bodyLens i) := by
-              unfold holePiece; split
-              · rename_i v hv'; exact absurd hv' (hv v)
-              · rfl
-            simp only [bodyPieces, hp]; exact List.mem_cons_self
-          · exact List.mem_cons_of_mem _ (ih hi)
-    obtain ⟨o, ho⟩ : ∃ o, (o, RPiece.body i (bodyLens i)) ∈
-        offsets 0 (requestPieces method target host headers skel views bodyLens credLens) := by
-      exact mem_offsets_of_mem _ _ 0 hmem
+    obtain ⟨o, ho⟩ := hole_run method target host headers skel views bodyLens credLens i hi hv
     exact hlen o i _ ho
 
 end PanZk.WitnessedCall
 
 #assert_std_axioms PanZk.WitnessedCall.requestPieces_fill PanZk.WitnessedCall.layout_of_checks
-  PanZk.WitnessedCall.request_of_layout
+  PanZk.WitnessedCall.request_of_layout PanZk.WitnessedCall.hole_run PanZk.WitnessedCall.mem_skelHoles

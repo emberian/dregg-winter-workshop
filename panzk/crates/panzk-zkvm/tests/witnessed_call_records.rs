@@ -20,7 +20,7 @@ use panzk_zkvm::witnessed_call::{
     CallSide, Direction, call_program, check_call_statement, check_statement, execute_call, execute_direction, records_program,
     secret_commitment,
 };
-use panzk_zkvm::witnessed_text::{REQUEST_EXAMPLE_BYTES, REQUEST_EXAMPLE_LAYOUT, layout_blocks};
+use panzk_zkvm::witnessed_text::{REQUEST_EXAMPLE_BYTES, REQUEST_EXAMPLE_LAYOUT, REQUEST_EXAMPLE_SALTS, layout_blocks, run_salts};
 
 /// The witnessed-call fixture: a real `pqtlsn-receipt/6` (`panzk_zktls::pqtlsn_receipt`).
 const RECEIPT: &[u8] = include_bytes!("../../panzk-zktls/tests/fixtures/pqtlsn/witnessed-call.pqtlsn");
@@ -222,6 +222,7 @@ fn one_call_opens_both_directions_and_checks_the_request_in_one_hiding_proof() {
         CallSide { secret: &req_secret, records: &req_records },
         CallSide { secret: &resp_secret, records: &resp_records },
         &blocks,
+        &run_salts(REQUEST_EXAMPLE_SALTS).unwrap(),
     )
     .unwrap();
     let exec_time = t.elapsed();
