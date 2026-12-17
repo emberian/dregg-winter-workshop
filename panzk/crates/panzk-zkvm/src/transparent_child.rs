@@ -81,9 +81,12 @@ pub struct TransparentChildTrace {
     pub end: RunCursor,
     /// The position where `pcs::verify_bound` resumes: absorbing, nothing pending.
     pub opening_start: RunCursor,
-    /// For each run whose coprocessor is a pointer link, its index in `runs` and the link's
-    /// parameter words (`dsig_slab::PointerLinkCo::transparent_shape`), in run order.
-    pub link_shapes: Vec<(usize, Vec<u64>)>,
+    /// For each run whose coprocessor gives its parameters to a Lean verifier family: its index
+    /// in `runs`, the family's name and the parameter words, in run order. `pointer_link` is
+    /// `dsig_slab::PointerLinkCo::transparent_shape` (every link run); `field` is
+    /// `SimdBinExtMulCo::transparent_shape` (a field run whose system is bound by its segment;
+    /// one bound by its digest has no parameters and no entry).
+    pub run_shapes: Vec<(usize, String, Vec<u64>)>,
 }
 
 #[derive(Default)]
@@ -93,7 +96,7 @@ struct RunLog {
     claims_before: usize,
     end: Option<RunCursor>,
     opening_start: Option<RunCursor>,
-    link_shapes: Vec<(usize, Vec<u64>)>,
+    run_shapes: Vec<(usize, String, Vec<u64>)>,
 }
 
 thread_local! {
@@ -135,12 +138,14 @@ pub(crate) fn run_ends(claims: &[Claim]) {
     log(|l| l.claims.push(claims[l.claims_before..].to_vec()));
 }
 
-/// The run that ended last is a pointer link; `shape` gives its parameter words. Evaluated only
-/// while a recording is active.
-pub(crate) fn run_link_shape(shape: impl FnOnce() -> Option<Vec<u64>>) {
+/// The run that ended last belongs to the Lean verifier family `family`; `shape` gives its
+/// parameter words, or `None` when the run has none. Evaluated only while a recording is active.
+pub(crate) fn run_shape(family: &str, shape: impl FnOnce() -> Option<Vec<u64>>) {
     log(|l| {
-        let run = l.runs.len().checked_sub(1).expect("a link shape follows its run");
-        l.link_shapes.push((run, shape().expect("a bound pointer link has a transparent shape")));
+        let run = l.runs.len().checked_sub(1).expect("a run shape follows its run");
+        if let Some(words) = shape() {
+            l.run_shapes.push((run, family.into(), words));
+        }
     });
 }
 
@@ -190,7 +195,7 @@ impl SemVmProgram {
             claims: log.claims,
             end: log.end.expect("an accepted verification passed the end of its runs"),
             opening_start: log.opening_start.expect("an accepted verification reached its opening"),
-            link_shapes: log.link_shapes,
+            run_shapes: log.run_shapes,
         })
     }
 }
@@ -419,9 +424,9 @@ impl TransparentChild<'_> {
             )
             .unwrap();
         }
-        for (run, words) in &trace.link_shapes {
+        for (run, family, words) in &trace.run_shapes {
             let words: Vec<String> = words.iter().map(u64::to_string).collect();
-            writeln!(shape, "pointer_link {run} {}", words.join(" ")).unwrap();
+            writeln!(shape, "{family} {run} {}", words.join(" ")).unwrap();
         }
         writeln!(shape, "trace_shape {:?}", self.proof.trace_shape).unwrap();
 
@@ -478,7 +483,7 @@ mod tests {
             claims: Vec::new(),
             end: cursor("end"),
             opening_start: cursor("opening_start"),
-            link_shapes: Vec::new(),
+            run_shapes: Vec::new(),
         }
     }
 
@@ -627,7 +632,7 @@ mod tests {
         assert_eq!(trace.calls.iter().map(|c| c.0).sum::<usize>(), trace.absorbed.len());
         assert_eq!(trace.calls.iter().filter(|c| c.1).count(), trace.squeezed.len());
 
-        let links: Vec<usize> = trace.link_shapes.iter().map(|l| l.0).collect();
+        let links: Vec<usize> = trace.run_shapes.iter().filter(|s| s.1 == "pointer_link").map(|s| s.0).collect();
         let link_runs: Vec<usize> = (0..trace.runs.len())
             .filter(|&i| ["arena_link", "hash_link", "exec_link", "wide_exec_link"].contains(&trace.runs[i].name.as_str()))
             .collect();
@@ -677,8 +682,8 @@ mod tests {
     }
 
     /// The committed fixture files are what the recorder produces now, and every
-    /// `<run> pointer_link <words>` line of the hand-kept `runs.txt` names a pointer-link run with
-    /// exactly the words the recorder gives it.
+    /// `<run> <family> <words>` line of the hand-kept `runs.txt` whose family the recorder knows
+    /// names a run of that family with exactly the words the recorder gives it.
     #[test]
     fn transparent_fixture_files_match() {
         let (child, trace) = fixture();
@@ -696,10 +701,13 @@ mod tests {
         let Ok(runs) = std::fs::read_to_string(fixture_dir().join("runs.txt")) else { return };
         for line in runs.lines() {
             let tokens: Vec<&str> = line.split_whitespace().collect();
-            let [run, "pointer_link", words @ ..] = &tokens[..] else { continue };
+            let [run, family, words @ ..] = &tokens[..] else { continue };
+            if run.starts_with('#') || !trace.run_shapes.iter().any(|s| s.1 == *family) {
+                continue;
+            }
             let run: usize = run.parse().unwrap_or_else(|e| panic!("runs.txt {line:?}: {e}"));
             let words: Vec<u64> = words.iter().map(|w| number(w)).collect();
-            let recorded = trace.link_shapes.iter().find(|(r, _)| *r == run).map(|(_, w)| w);
+            let recorded = trace.run_shapes.iter().find(|s| s.0 == run && s.1 == *family).map(|s| &s.2);
             assert_eq!(recorded, Some(&words), "runs.txt line {line:?}");
         }
     }
