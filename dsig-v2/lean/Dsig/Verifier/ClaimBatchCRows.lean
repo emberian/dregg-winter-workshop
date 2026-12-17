@@ -42,22 +42,22 @@ def batchRows (w : UInt64 → UInt64) (K : UInt64) (inp : Leaf → Nat) (maxT n0
 /-- **The rows compute the claim batch's weight.** On a table on which every row of
     `batchRows w K inp maxT n0` holds and slot `inp (.coord i)` holds coordinate `i` of the point
     `x` (zero past it), the form of the result register is `ClaimBatch.weightAt γ` of the `K`
-    claims' linear claims on `decode w` at `ρ`, in `F`'s operations (`ρ` the `nc` coordinates from
-    `0`, `γ` coordinate `nc`, the claims' points from `nc + 1`; `vs` any claimed values, one per
+    claims' linear claims on `decode w` at `ρ`, in `F`'s operations (the claims' points from `0`,
+    `γ` coordinate `K n`, `ρ` the `nc` coordinates from `K n + 1`; `vs` any claimed values, one per
     claim). Hypotheses: `Decode.Lawful` and `d.ext 1 0 0 0 0 = 1` (the `BinExt320` reading; the
     first also gives characteristic two), `hx` (the caller lays the point out), `hok` (the
-    receiver's check on the words, `cb_words_ok`), `hvs`. -/
+    receiver's check on the words, `cb_words_ok`), `hK` (the receiver's `countOk`), `hvs`. -/
 theorem batchRows_spec {F : Type} [CommRing F] {d : Decode F} {seg : Seg} (ps : List Nat)
     (hd : d.Lawful) (hone : d.ext 1 0 0 0 0 = 1) (inp : Leaf → Nat) (maxT n0 : Nat) (x : List F)
     (hx : ∀ i : UInt64, X d seg (inp (.coord i)) = x.getD i.toNat 0)
-    (w : UInt64 → UInt64) (hok : wordsOk (TreeOf w) = true) (K : UInt64) (vs : List F)
+    (w : UInt64 → UInt64) (hok : wordsOk (TreeOf w) = true) (K : UInt64) (hK : K.toNat < 2 ^ 24) (vs : List F)
     (hvs : vs.length = K.toNat)
     (h : AllHold (d := d) (w := seg) (ps := ps) (batchRows w K inp maxT n0).rows.toList) :
     fval d seg ((batchRows w K inp maxT n0).forms.getD (recordBatch w K).2 Form.zero) =
-      @Dsig.Spine.ClaimBatch.weightAt F (lawful F).toCommRingOps (x.getD (w 2).toNat 0)
+      @Dsig.Spine.ClaimBatch.weightAt F (lawful F).toCommRingOps (x.getD (K * w 1).toNat 0)
         (((@claimPoints F (lawful F) (@envAt F (lawful F) x w) K.toNat).zip vs).map
           (@ClaimBatchSpec.Shape.linClaim F (lawful F).toCommRingOps (decode w)))
-        (@vecN F (lawful F) x 0 (w 2).toNat) := by
+        (@vecN F (lawful F) x (@rhoAt F (lawful F) (@envAt F (lawful F) x w) K) (w 2).toNat) := by
   let I : Interp F := ⟨fun i => X d seg (inp (.coord i)), fun tag e i => X d seg (inp (.recv tag e i)),
     fun e => X d seg (inp (.draw e)), fun k a b => X d seg (inp (.cst k a b))⟩
   have hI : @AtPoint F (lawful F) I x := hx
@@ -65,7 +65,7 @@ theorem batchRows_spec {F : Type} [CommRing F] {d : Decode F} {seg : Seg} (ps : 
     intro l hl; cases l <;> first | rfl | cases hl
   have h2 : @Dsig.Piop.Twist.Char2 F (lawful F) := hd.char2 1
   rw [batchRows, rows_spec ps hd hone inp maxT I hin n0 _ h]
-  exact @recordBatch_eval F (lawful F) h2 I x hI w hok K vs hvs
+  exact @recordBatch_eval F (lawful F) h2 I x hI w hok K hK vs hvs
 
 #assert_std_axioms batchRows_spec
 

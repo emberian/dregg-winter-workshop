@@ -1,11 +1,11 @@
 //! One evaluation of compiled Lean scalar code over `GF(2^320)` handles and a scratch list: the
-//! state and the operations that `Dsig.Verifier.WiringC` (`sw_*`, [`crate::wiring_lean`]) and
-//! `Dsig.Verifier.ClaimBatchC` (`cb_*`, the claim batch's) call. Each module's
+//! state and the operations that `Dsig.Verifier.WiringC` (`sw_*`, [`crate::wiring_lean`]) calls
+//! (the claim batch's receiver runs over the multiplier's arena, `crate::claim_batch_lean`). Each
 //! `extern "C"` operation is one call of the method of the same name here, given the [`Arena`]
 //! whose address every call carries as its first argument, so the code keeps no global or
 //! thread-local state.
 //!
-//! The Lean proofs (`Dsig.Verifier.WiringCSound`, `Dsig.Verifier.ClaimBatchCSound`) relate the
+//! The Lean proofs (`Dsig.Verifier.WiringCSound`) relate the
 //! compiled code to its specification at the instance whose operations are the field's own and
 //! whose scratch list is a list; what these operations must do for that to describe a run is:
 //!

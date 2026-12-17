@@ -4,6 +4,26 @@ use dsig_binfield::poly::{eq_at_index, eq_eval, fold, mle_eval_bits};
 use super::*;
 use crate::layout::{Axis, Layout, SegId};
 
+/// `gamma` as a standalone batch draws it: the claims bound on entry
+/// ([`BoundClaims::bind_external`]), then their count and values.
+fn bind_claims(t: &mut BinTranscript, _n: usize, claims: &[BinClaim]) -> BinExt {
+    let mut bound = BoundClaims::empty();
+    bound.bind_external(claims, t);
+    bind_claims_bound(&bound, t, claims)
+}
+
+/// One round as the receiver takes it: absorb `[c0, c2]`, draw the challenge.
+fn send(t: &mut BinTranscript, msg: [BinExt; 2]) -> BinExt {
+    t.absorb_ext(LABEL_ROUND, &msg);
+    t.challenge_ext()
+}
+
+/// `g(r)` for the round polynomial with `g(0) = c0`, leading coefficient `c2` and
+/// `g(0) + g(1) = claim` (`ClaimBatchC.roundNext`).
+fn round_eval(claim: BinExt, [c0, c2]: [BinExt; 2], r: BinExt) -> BinExt {
+    c0 ^ (r * ((claim ^ c2) ^ (c2 * r)))
+}
+
 fn table(n: usize, seed: u64) -> Vec<u64> {
     let mut x = seed | 1;
     (0..1usize << (n - 6))
