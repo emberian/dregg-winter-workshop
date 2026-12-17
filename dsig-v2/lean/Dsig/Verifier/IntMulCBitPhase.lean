@@ -381,8 +381,37 @@ theorem bT27_eq : bT27 env t3 = St.mk ((bT26 env t3).s ++ [mvv env t3])
 
 end MaskTokens
 
+/-! ## `Ω_M~(ρ_m)` as a sum over the mask words -/
+
+section MaskSpec
+
+variable {R : Type} [LawfulIntegralDomain R] [DecidableEq R]
+
+/-- **`Ω_M~(ρ_m)` over the mask words**: word `u` of column `c` (mask word `5 c + u`) carries the
+weights of its two runs, `2 c` (its part of `A_g`) and `2 c + 1` (its part of `C`). -/
+theorem maskOmega_mle (P : Plan) (basis : Nat → R) (mbit : Nat → Bool) (y : LeafC R) (η : R) (θ ρm : List R)
+    (hρ : ρm.length = P.mm) :
+    mle ((P.maskRuns basis).omega (P.maskWords mbit) y η θ) ρm
+      = sumTo (fun c => sumTo (fun u => mul (add (mle ((P.maskRuns basis).wTab y η (2 * c) u) θ)
+          (mle ((P.maskRuns basis).wTab y η (2 * c + 1) u) θ)) (eqTab ρm (5 * c + u))) 5) P.LB := by
+  rw [omega_mle _ _ _ _ _ _ hρ fun ρ hρ' y' hy u hu => ((P.maskWords_ok mbit) ρ hρ').2 y' u hy hu]
+  show sumTo _ (2 * P.LB) = _
+  rw [sumTo_double, ← sumTo_add]
+  apply sumTo_congr
+  intro c _
+  have hp : ∀ ρ, (P.maskRuns basis).pts y ρ = [] := fun _ => rfl
+  have h1 : ∀ f : Nat → R, sumTo f 1 = f 0 := fun f => zero_add _
+  simp only [Plan.maskWords, hp, h1]
+  rw [← sumTo_add]
+  apply sumTo_congr
+  intro u _
+  rw [show 2 * c / 2 = c by omega, show (2 * c + 1) / 2 = c by omega, show eqTab ([] : List R) 0 = one from rfl,
+    one_mul, ← right_distrib]
+
+end MaskSpec
+
 end Dsig.Verifier.IntMulCBitPhase
 
-#assert_std_axioms Dsig.Verifier.IntMulCBitPhase.reads22 Dsig.Verifier.IntMulCBitPhase.bT23_eq
+#assert_std_axioms Dsig.Verifier.IntMulCBitPhase.maskOmega_mle Dsig.Verifier.IntMulCBitPhase.reads22 Dsig.Verifier.IntMulCBitPhase.bT23_eq
   Dsig.Verifier.IntMulCBitPhase.bT24_eq Dsig.Verifier.IntMulCBitPhase.bT25_s Dsig.Verifier.IntMulCBitPhase.bT25_claim
   Dsig.Verifier.IntMulCBitPhase.bT26_eq Dsig.Verifier.IntMulCBitPhase.bT27_eq
