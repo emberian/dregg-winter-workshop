@@ -42,7 +42,7 @@ def outputs : List (String × ByteArray) :=
    ("forest_head.spg", Forest.head.bytes), ("forest_fibers.spg", Forest.fibers.bytes),
    ("line.spg", Line.template.bytes), ("line_bind.spg", Line.Bind.template.bytes),
    ("line_answers.spg", Line.Answers.template.bytes), ("line_publish.spg", Line.Publish.template.bytes),
-   ("line_merge.spg", Line.Merge.template.bytes),
+   ("line_merge.spg", Line.Merge.template.bytes), ("line_fixed.spg", Line.Fixed.template.bytes),
    ("sheetpan_pieces.rs", consts.toUTF8)]
 
 def main (args : List String) : IO UInt32 := do

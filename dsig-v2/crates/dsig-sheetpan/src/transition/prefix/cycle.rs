@@ -568,11 +568,23 @@ pub(super) fn publish(
     let counter = key.layout.id("counter").unwrap();
     // The key's own kind is a constant of its gate. A child's kind stays
     // linked to the gate and is no longer published. The statement's kind,
-    // size and carry words are `Dsig.Sheetpan.Line.Publish`
-    // (`LineSound.published`).
+    // carried digests, size and carry words are `Dsig.Sheetpan.Line.Publish`
+    // (`LineSound.published`, `published_digests`): the digests are the
+    // counter words the gate selects each child's key digest among.
     static PUBLISH: std::sync::OnceLock<Result<crate::lean_piece::Template, String>> =
         std::sync::OnceLock::new();
-    let ps = [base, gate.kind_word(), gate.new_word(), form.head(), WIDTH].map(|x| x as u64);
+    let ps = [
+        base,
+        gate.kind_word(),
+        gate.new_word(),
+        form.head(),
+        WIDTH,
+        form.tree as usize,
+        ck::STEP_WORD,
+        gate.join_word().unwrap_or(0),
+        gate.shared_word().unwrap_or(0),
+    ]
+    .map(|x| x as u64);
     crate::lean_piece::install_with(
         &PUBLISH,
         crate::lean_piece::LINE_PUBLISH,

@@ -15,8 +15,10 @@ circuits:
 * the gate `CycleCounter.fanGate n own` over the counter segment
   (`cycle_key::build` lowers its `WPRG` row for row): `fanGate_sound`
   states each child's kind is 0 to 3 with its two bits in the slot's
-  selector words, and the new size is the sum of the children's plus
-  `n - 1`;
+  selector words and the digest it is verified under `pick4` of its kind,
+  and the new size is the sum of the children's plus `n - 1`; with it
+  `Line.Fixed` (`cycle_key::build`): the gate's Base digest words are the
+  registered Base digest (`LineSound.fixed_words`);
 * per child `i`, at its slot's segments: `Line.template` (the link's fold
   rows, `LineSound.eqs`), `Line.Bind` at the gate's slot `i`
   (`cycle::prepare`: kind, size and carry from the child's pins, selector
@@ -27,9 +29,9 @@ circuits:
   at `m = 0`, else merge `m - 1`'s, and its fresh claim child `m + 1`'s;
   `LineSound.merged`), both installed by `cycle::publish`;
 * `Line.Publish` over the counter and the last merge's line
-  (`cycle::publish`): the statement's kind, size and carry are the gate's
-  kind and new size and the last merge's folded claim
-  (`LineSound.published`).
+  (`cycle::publish`): the statement's kind, carried digests, size and
+  carry are the gate's kind, carried digest words and new size and the
+  last merge's folded claim (`LineSound.published`, `published_digests`).
 
 A table on which they all hold is `JoinKey.Holds`. A Join shell
 (`fanShell`) is, by definition, the statement of such a table (read as
@@ -46,24 +48,28 @@ of its two claims; and where the children's equations were recorded:
 `pooled` of all of them for the shared-opening key (`sharedShell`). The
 coins are drawn by the key's transcript after each child's statement,
 fresh point, proposed answers and quotient, and after each merge's
-quotient (`Fold::record`, `close`); that an accepted Join receipt is such
-a shell is knowledge soundness of the Slab proof under the key and
-Fiat–Shamir for its transcript, the assumptions outside `Residual`.
+quotient (`Fold::record`, `close`). Each child's equations are recorded
+under the digest the gate selects for it (`JoinKey.pendingAt`), and the
+statement carries the registration's digests (`CycleStep.carries`). That
+an accepted Join receipt is such a shell is knowledge soundness of the
+Slab proof under the key and Fiat–Shamir for its transcript, the
+assumptions outside `Residual`.
 
 `join_field` is `Residual.join` for the experiment `joined e k p perm j`
 and `shared_field` is `Residual.shared` for `sharedd e k p perm j`: the
 line folds `Links` and `Merges` (hence `Fan`), the size, `Comb`, and that
 each child's frame, size, kind and carry are its pinned statement are
-theorems about the emitted pieces above; the tape, the plays and
-`pending`/`pooled` are what the shells are. `treeExp` is one experiment
+theorems about the emitted pieces above, and so is that the digest each
+child is recorded under is `k.digest` of its kind (`CycleStep.select`);
+the tape, the plays and `pending`/`pooled` are what the shells are.
+`treeExp` is one experiment
 with Base, Step, Join and shared-opening Join shells, and the last
 `example` fills `base`, `step`, `join` and `shared` of `Residual` on it;
 `resolve` and `resolve2` remain assumed.
 
 Not covered here: that the child verifiers' equations hold at the pinned
 statements, queried coordinates and proposed answers (what `pending` and
-`pooled` record and `resolve`, `resolve2` consume); and that the gate's
-selected digest is the registered digest of each child's kind.
+`pooled` record and `resolve`, `resolve2` consume).
 -/
 
 namespace PanZk.Zkvm.CycleJoin
@@ -71,7 +77,8 @@ namespace PanZk.Zkvm.CycleJoin
 open PanZk.Zkvm.CycleSound PanZk.Zkvm.CycleCounter PanZk.Zkvm.CycleWork PanZk.Zkvm.LineFold
 open PanZk.Zkvm.CycleBase (ι countOf ext5 carryOf)
 open PanZk.Zkvm.CyclePieces (reading reading_lawful)
-open PanZk.Zkvm.CycleStep (segsOf kindOf C_eq ext5_congr selector word_eq withShell withShell_other)
+open PanZk.Zkvm.CycleStep (segsOf kindOf C_eq ext5_congr selector word_eq withShell withShell_other fixed carries
+  selected select fixed_base carried)
 open PanZk.Zkvm.CycleLanes (HashPort Hashed)
 open Dsig.Sheetpan Dsig.Sheetpan.Gen
 open Dsig.Sheetpan.WorkSound (pinAt)
@@ -189,6 +196,21 @@ theorem links_of (ch : Nat → Child ι) (o : Nat → Carry ι) :
     simp only [List.range_succ_eq_map, List.map_cons, List.map_map, drawn] at this
     exact this
 
+/-- Each child of `ch 0, …, ch (n - 1)` placed on its tape: its own subtree
+    coins above those of every child before it. -/
+theorem placed_range (ch : Nat → Child ι) :
+    ∀ (n : Nat) (before : List E), placed before ((List.range n).map ch) =
+      (List.range n).map fun i => (stacked before ((List.range (i + 1)).map ch), ch i) := by
+  intro n
+  induction n generalizing ch with
+  | zero => intro before; rfl
+  | succ n ih =>
+    intro before
+    simp only [List.range_succ_eq_map, List.map_cons, List.map_map, placed]
+    rw [ih (ch ∘ Nat.succ) ((ch 0).coins ++ before)]
+    simp only [List.cons.injEq, List.map_inj_left, Function.comp_apply, Prod.mk.injEq, and_true]
+    exact ⟨rfl, fun i _ => rfl⟩
+
 /-- The merges of results `M 0, …, M (n - 1)` into the running result `R`,
     with coins `S`, from `tape`: each merge `m` is `Rows` from `R m` and
     `M m` to `R (m + 1)` played on the tape after the coins of the merges
@@ -290,14 +312,16 @@ def bind (i : Nat) : Piece :=
 
 def answers : Piece := Line.Answers.template.piece [j.static, j.weight]
 
-/-- `cycle::publish`: the gate's own kind word and new size. -/
-def publish : Piece := Line.Publish.template.piece [j.base, fanOwnWord j.fan, fanNewWord j.fan, 27, 224]
+/-- `cycle::publish`: the gate's own kind word and new size, the carried
+    digests at counter words 0, 7 and 14. -/
+def publish : Piece := Line.Publish.template.piece [j.base, fanOwnWord j.fan, fanNewWord j.fan, 27, 224, 1, 0, 7, 14]
 
 /-- A table on which the Join key's pieces and gate hold, with statement
-    words `x`. -/
-def Holds (perm : List UInt64 → List UInt64) (s : JSegs) (x : Nat → UInt64) : Prop :=
+    words `x` and registered Base digest `kb`. -/
+def Holds (perm : List UInt64 → List UInt64) (kb : Digest) (s : JSegs) (x : Nat → UInt64) : Prop :=
   j.work.WordsHold ops s.work ∧ j.work.Linked s.work ∧ j.work.Permuted perm s.work ∧ j.work.Published s.work x ∧
   (fanGate j.fan j.own).Sat (fun i => word (s.counter i)) ∧
+  (fixed (fanGate j.fan j.own).numWords kb).WordsHold ops (segsOf [s.counter]) ∧
   (∀ i < j.fan, fold.Holds reading (segsOf [s.line i]) ∧
     (j.bind i).Holds reading (segsOf [s.main i, s.counter, s.line i]) ∧
     (j.bind i).WordsHold ops (segsOf [s.main i, s.counter, s.line i]) ∧
@@ -329,6 +353,15 @@ def child (s : JSegs) (coins : List E) (i : Nat) : Child ι where
 def children (s : JSegs) (coins : Nat → List E) : List (Child ι) :=
   (List.range j.fan).map fun i => j.child s (coins i) i
 
+/-- What child `i`'s verifier equations take, as the table holds them: its
+    tape (its own subtree coins above those of the children before it), the
+    digest the gate selects for it, its statement and the fresh point with
+    the proposed answers. -/
+def pendingAt (s : JSegs) (coins : Nat → List E) (i : Nat) : Pending ι :=
+  ⟨stacked [] ((List.range (i + 1)).map fun l => j.child s (coins l) l), selected s.counter (fanDigestWord j.fan i),
+    (j.child s (coins i) i).frame, (j.child s (coins i) i).count, (j.child s (coins i) i).carry,
+    (j.child s (coins i) i).x, (j.child s (coins i) i).w, (j.child s (coins i) i).c⟩
+
 /-- The merges' fold challenges, in order. -/
 def coins (s : JSegs) : List E := (List.range (j.fan - 1)).map fun m => lane (s.merge m) Line.chal
 
@@ -342,15 +375,16 @@ end JoinKey
 /-! ## The shells -/
 
 /-- The Join shells of key `j` whose children's equations are recorded by
-    `V`: the statement of a table on which the key's pieces hold, on the tape
-    of its merges' challenges above the links of its children, where `play`
-    played each child's fresh point and fold and each merge's fold on the
-    table's cells. -/
-def fanShell {A : Type} (play : Play ι) (perm : List UInt64 → List UInt64) (j : JoinKey)
-    (V : A → List (Child ι) → Prop) : List E → A → Frame → Counter → Carry ι → Prop :=
-  fun tape a f n y => ∃ (s : JSegs) (x : Nat → UInt64) (coins : Nat → List E), j.Holds perm s x ∧
+    `V`: the statement of a table on which the key's pieces hold, read as
+    `Cycle::read` reads it, on the tape of its merges' challenges above the
+    links of its children, where `play` played each child's fresh point and
+    fold and each merge's fold on the table's cells, and `V` holds of what
+    each child's verifier equations take (`JoinKey.pendingAt`). -/
+def fanShell {A : Type} (k : Keys ι) (play : Play ι) (perm : List UInt64 → List UInt64) (j : JoinKey)
+    (V : A → List (Pending ι) → Prop) : List E → A → Frame → Counter → Carry ι → Prop :=
+  fun tape a f n y => ∃ (s : JSegs) (x : Nat → UInt64) (coins : Nat → List E), j.Holds perm k.base s x ∧
     f = statementFrame x j.y.pos j.p.stateOut.length j.p.pub.length j.y.pad ∧
-    n = countOf x (j.base + 22) ∧ y = carryOf x (j.base + 27) ∧
+    n = countOf x (j.base + 22) ∧ y = carryOf x (j.base + 27) ∧ carries k x j.base ∧
     tape = (j.coins s).reverse ++ drawn (stacked [] (j.children s coins)) (j.children s coins) ∧
     (∀ i < j.fan,
       play (drawn (stacked [] (j.children s coins)) ((List.range i).map fun l => j.child s (coins l) l)).reverse =
@@ -362,20 +396,19 @@ def fanShell {A : Type} (play : Play ι) (perm : List UInt64 → List UInt64) (j
       play ((((List.range m).map fun l => lane (s.merge l) Line.chal).reverse ++
           drawn (stacked [] (j.children s coins)) (j.children s coins))).reverse =
         .fold (claimAt (s.merge m) Line.old) (claimAt (s.merge m) Line.fresh) ⟨quot (s.merge m)⟩ (quot_length _)) ∧
-    V a (j.children s coins)
+    V a ((List.range j.fan).map (j.pendingAt s coins))
 
 /-- The Join shells: each child's equations recorded on its own tape under
-    the key its kind names. -/
+    the digest the gate selects for it. -/
 def joinShell {A : Type} (e : Experiment A ι) (k : Keys ι) (play : Play ι) (perm : List UInt64 → List UInt64)
     (j : JoinKey) : List E → A → Frame → Counter → Carry ι → Prop :=
-  fanShell play perm j fun a cs =>
-    ∀ q ∈ placed [] cs, e.pending q.1 (k.digest q.2.kind) a q.2.frame q.2.count q.2.carry q.2.x q.2.w q.2.c
+  fanShell k play perm j fun a ps => ∀ q ∈ ps, e.pending q.tape q.key a q.frame q.count q.carry q.x q.w q.c
 
 /-- The shared-opening Join shells: the children's equations recorded
     together with the one opening of their tables. -/
 def sharedShell {A : Type} (e : Experiment A ι) (k : Keys ι) (play : Play ι) (perm : List UInt64 → List UInt64)
     (j : JoinKey) : List E → A → Frame → Counter → Carry ι → Prop :=
-  fanShell play perm j fun a cs => e.pooled ((placed [] cs).map (Child.pending k)) a
+  fanShell k play perm j fun a ps => e.pooled ps a
 
 /-- The experiment whose Join shells are `joinShell`. -/
 def joined {A : Type} (e : Experiment A ι) (k : Keys ι) (play : Play ι) (perm : List UInt64 → List UInt64)
@@ -408,7 +441,7 @@ theorem flag_of (w : Seg) (kw lw hw : UInt64) (bLo : w ((Line.fresh + 220) * 8) 
   rcases kinds with h | h | h | h <;> rw [word_eq h] <;> simp [kindOf, Kind.lo, Kind.hi, word] <;> decide
 
 /-- **What a table of a Join key states, for every Join shell.** Every
-    shell of `fanShell play perm j V` exposes `j.fan` children in order on
+    shell of `fanShell k play perm j V` exposes `j.fan` children in order on
     the tape `ss.reverse ++ drawn (stacked [] cs) cs`, the line fold `Fan`
     of their links and merges ending in the statement's carry, size the sum
     of the children's sizes plus one per application, the comb of the
@@ -421,21 +454,43 @@ theorem flag_of (w : Seg) (kw lw hw : UInt64) (bLo : w ((Line.fresh + 220) * 8) 
     `Program::new` check, `hk` what `Program::repeated` and `work::join`
     check (at least one application), as in `CycleWork.comb_sound`. -/
 theorem fan_field (perm : List UInt64 → List UInt64) {A : Type} (k : Keys ι) (play : Play ι) (j : JoinKey)
-    (V : A → List (Child ι) → Prop) (hlo : k.lo = 220) (hhi : k.hi = 221)
+    (V : A → List (Pending ι) → Prop) (hlo : k.lo = 220) (hhi : k.hi = 221)
     (hmul : j.c.mulRows = []) (hs0 : 0 < j.p.stateOut.length)
     (hlen : j.p.stateIn.length = 2 * j.p.stateOut.length)
     (hports : ∀ q ∈ j.hs, q.output.length ≤ 17) (hk : 0 < j.y.copies) :
-    ∀ tape a f new out, fanShell play perm j V tape a f new out →
+    ∀ tape a f new out, fanShell k play perm j V tape a f new out →
       ∃ (cs : List (Child ι)) (ss : List E), cs.length = j.fan ∧
         tape = ss.reverse ++ drawn (stacked [] cs) cs ∧
         Fan k play (stacked [] cs) cs ss out ∧
         value new = (cs.map fun c => value c.count).sum + (cs.length - 1) ∧
-        Comb (j.J perm) (joinDigest perm) (cs.map Child.frame) f ∧ V a cs := by
+        Comb (j.J perm) (joinDigest perm) (cs.map Child.frame) f ∧
+        V a ((placed [] cs).map (Child.pending k)) := by
   intro tape a f new out hsh
-  obtain ⟨s, x, coins, ⟨hW, hL, hP, hX, hG, hC, hM, hPub⟩, rfl, rfl, rfl, htape, hplay, hmerge, hv⟩ := hsh
+  obtain ⟨s, x, coins, ⟨hW, hL, hP, hX, hG, hFx, hC, hM, hPub⟩, rfl, rfl, rfl, hcar, htape, hplay, hmerge, hv⟩ :=
+    hsh
   have two : 2 ≤ j.fan := by simp only [JoinKey.fan]; omega
   have gate := fanGate_sound j.fan two j.own _ hG
-  have pub := Dsig.Sheetpan.LineSound.published [j.base, fanOwnWord j.fan, fanNewWord j.fan, 27, 224] _ x hPub
+  have pub := Dsig.Sheetpan.LineSound.published [j.base, fanOwnWord j.fan, fanNewWord j.fan, 27, 224, 1, 0, 7, 14] _ x
+    hPub
+  have dig := carried k s.counter x j.base hcar
+    (Dsig.Sheetpan.LineSound.published_digests [j.base, fanOwnWord j.fan, fanNewWord j.fan, 27, 224, 1, 0, 7, 14] _ x
+      hPub)
+  -- The digest the gate selects for each child is the registered digest of its kind.
+  have hsel : ∀ i < j.fan, selected s.counter (fanDigestWord j.fan i) = k.digest (j.child s (coins i) i).kind := by
+    intro i hi
+    obtain ⟨kinds, sel, -⟩ := gate.1 i hi
+    have bnd := Dsig.Sheetpan.LineSound.bound _ (hC i hi).2.1.2
+    have bKind : s.counter (fanKindWord i) = s.main i (pinAt j.y.pinWord j.base) := bnd.kind
+    have hkw : word (s.counter (fanKindWord i)) = word (j.pins s i j.base) := by rw [bKind]; rfl
+    rw [hkw] at kinds sel
+    exact select k (fun l => word (s.counter l)) _ _ kinds sel (fixed_base _ k.base s.counter hFx)
+      dig.1 dig.2.1 dig.2.2
+  have hpend : (List.range j.fan).map (j.pendingAt s coins) = (placed [] (j.children s coins)).map (Child.pending k) := by
+    rw [JoinKey.children, placed_range, List.map_map]
+    apply List.map_congr_left
+    intro i hi
+    simp only [Function.comp_apply, Child.pending, JoinKey.pendingAt, hsel i (List.mem_range.1 hi)]
+  rw [hpend] at hv
   refine ⟨j.children s coins, j.coins s, by simp [JoinKey.children], htape, ?_, ?_, ?_, hv⟩
   · -- The line fold: the links of the children, then the merges.
     have link : ∀ i < j.fan, CycleSound.Link k play (drawn (stacked [] (j.children s coins)) ((List.range i).map fun l => j.child s (coins l) l))
@@ -568,7 +623,7 @@ theorem join_field (perm : List UInt64 → List UInt64) {A : Type} (e : Experime
   case inr => exact absurd rfl hne
   obtain ⟨cs, ss, hcs, htape, hf, hsize, comb, hv⟩ :=
     fan_field perm k play j _ hlo hhi hmul hs0 hlen hports hk tape a f new out h
-  exact ⟨cs, ss, hcs.trans hfan.symm, htape, hf, hsize, comb, hv⟩
+  exact ⟨cs, ss, hcs.trans hfan.symm, htape, hf, hsize, comb, fun q hq => hv _ (List.mem_map_of_mem hq)⟩
 
 /-- **`Residual.shared` for a registered shared-opening Join key.** As
     `join_field`, for the shells of `sharedd e k play perm j` under
