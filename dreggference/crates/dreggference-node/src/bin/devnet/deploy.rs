@@ -6,7 +6,7 @@
 //!     --authority KEYPAIR --relayer KEYPAIR --operator KEYPAIR
 //!     --core-so FILE --verifier-so FILE --court-so FILE [--fill-so FILE]
 //!     [--description NETWORK.json] [--public-rpc URL] --offer-url URL --session-url URL [--model-id N]
-//!     [--model-arg ARG]... [--enrol-arg ARG]...
+//!     [--model-arg ARG]... [--enrol-arg ARG]... [--model-sha256 HEX] [--serve-root-key FILE --market-grant BIN]
 //! ```
 //!
 //! The cluster is Solana Devnet or a validator on a loopback address (the same rule as every other
@@ -275,12 +275,60 @@ pub(super) fn deploy(args: &[String]) -> Result<(), String> {
     .collect();
     enrol_args.extend(enrol_extra);
     run_logged(&node, &enrol_args, &enrol_log)?;
-    let (offer, ok) = enrol_result(&fs::read_to_string(&enrol_log).map_err(|e| e.to_string())?)?;
+    let (mut offer, ok) = enrol_result(&fs::read_to_string(&enrol_log).map_err(|e| e.to_string())?)?;
+    eprintln!("[deploy] {ok}");
+    // The operator's offer terms also name the weights file the record's roots come from.
+    if let Some(sha) = flag_val(args, "--model-sha256") {
+        offer["model_sha256"] = json!(sha);
+    }
+
+    // 4b. With a serving root key (a rehearsal; on Devnet the owner keeps it offline and follows
+    // the runbook), grant the enrolled operator SERVE on the model: the operator's directory then
+    // holds worker.key, serve.grant and offer.json, and the description pins the root.
+    let mut serve_root = None;
+    if let Some(root_key) = flag_val(args, "--serve-root-key") {
+        let grant_bin = required(args, "--market-grant")?;
+        let worker_key = run.join("operator").join("worker.key");
+        let derive: Vec<String> = [
+            "--rpc-url", &rpc_url, "--program-id", &core.id.to_string(), "operator-keys",
+            "--keypair", &operator_path.display().to_string(),
+            "--write-ed448-key", &worker_key.display().to_string(),
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        run_logged(&node, &derive, &run.join("logs").join("operator-keys.log"))?;
+        let expires = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_secs()
+            + 30 * 86_400;
+        let grant_log = run.join("logs").join("serve-grant.log");
+        let grant: Vec<String> = [
+            "serve", "--root-key", &root_key, "--worker-key", &worker_key.display().to_string(),
+            "--program", &core.id.to_string(), "--genesis", &genesis, "--model-id", &model_id,
+            "--expires", &expires.to_string(),
+            "--out", &run.join("operator").join("serve.grant").display().to_string(),
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        run_logged(&grant_bin, &grant, &grant_log)?;
+        let pin = fs::read_to_string(&grant_log)
+            .map_err(|e| e.to_string())?
+            .lines()
+            .find_map(|l| l.strip_prefix("serve_root ").map(str::to_owned))
+            .ok_or("market-grant serve printed no serve_root")?;
+        offer["serve_root"] = json!(pin);
+        serve_root = Some(pin);
+    }
     fs::write(run.join("operator").join("offer.json"), serde_json::to_vec_pretty(&offer).unwrap())
         .map_err(|e| e.to_string())?;
-    eprintln!("[deploy] {ok}");
 
     // 5. Description.
+    if let Some(pin) = &serve_root {
+        description["authority"] = json!({ "serve_root": pin });
+    }
     let created = chrono_utc_now();
     let cluster = if genesis == DEVNET_GENESIS_HASH { "devnet" } else { "local" };
     description["deployment"] = json!({
