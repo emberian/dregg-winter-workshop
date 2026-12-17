@@ -37,8 +37,9 @@ What a row fixes and what this file computes from it:
   symbols, below the top of the message, and the queries fit the stage-0 fibers.
 
 `Row.tight`: one query fewer misses the target, so the row's count is the least the accounting
-admits. `Dsig.ConcreteSecurity.BinZkShipped` holds the rows and proves both for each by kernel
-reduction. `ligero_standard128_at_297_misses` is the tooth on the count ZK-Ligero shipped before
+admits. The Rust of both openings (`zk_ligero.rs`, `zk_basefold.rs`) and the plan table of rows were
+deleted; `accounting::hiding_rbr` and `hiding_meets` remain, and the envelopes here are what
+`RowHeadroom`, `CarryExact` and `DagPcdQromUnionBound` use. `ligero_standard128_at_297_misses` is the tooth on the count ZK-Ligero shipped before
 it took its counts from the accounting: 297 queries reach 120 bits under the rule, not 128.
 -/
 
