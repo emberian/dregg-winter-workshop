@@ -189,7 +189,7 @@ theorem zlMerkleClimbSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
       rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
     rw [hIDiv] at hCall
     obtain ⟨path', hLen', hIdx', hBlocks', hRoot'⟩ := hCall
-    obtain ⟨hqBlk, hHash⟩ := scopedSemSponge_hash8 ‹∃ rep : Reply, ScopedSemSponge H QRun _ ∧ _›
+    obtain ⟨hqBlk, hHash⟩ := scopedSemSponge_hash8 ‹ScopedSemSponge H QRun (_ ++ [_, _, _, _])›
     obtain ⟨hP0, hP1⟩ := ‹mem _ = _ ∧ mem (_ ^^^ 1#64) = _›
     have hPPtr : readHash4 mem _ = _ := readHash4_of_alloc hP0 hP1
     rw [hPPtr, hHash] at hRoot' hBlocks'
@@ -876,7 +876,7 @@ theorem zhBuildTreeSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
 section HashElimElab
 open Lean Meta Elab Tactic
 
-/-- Replaces every unconditional `∃ rep : Reply, SemSponge H ...` hypothesis in `LocalContext`
+/-- Replaces every unconditional `ScopedSemSponge H QRun (ins ++ outs)` hypothesis in `LocalContext`
 with its 4 exact output-word equations `o_k = (H (...)).k`. -/
 elab "sop_elim_hashes" : tactic => withMainContext do
   let mut goal ← getMainGoal
@@ -885,7 +885,7 @@ elab "sop_elim_hashes" : tactic => withMainContext do
   let mut toClr : Array FVarId := #[]
   let mut idx : Nat := 0
   for decl in lctx do
-    if decl.value?.isNone && decl.type.isAppOfArity ``Exists 2 then
+    if decl.value?.isNone && decl.type.isAppOf ``ScopedSemSponge then
       try
         let pf ← mkAppM ``scopedSemSponge_hash8_words #[mkFVar decl.fvarId]
         let ty ← inferType pf
