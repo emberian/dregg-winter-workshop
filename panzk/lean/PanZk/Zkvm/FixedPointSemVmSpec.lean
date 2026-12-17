@@ -249,7 +249,7 @@ inductive CoprocessorFamily where
   | entryWordAnd      -- 0: `WordAndCo` ("entry")
   | raggedSimdWordAnd -- 1: `RaggedSimdWordAndCo` ("regions")
   | simdBinExtMul     -- 2: `SimdBinExtMulCo` (`GF(2^320)` field blocks)
-  | pointerLink       -- 3: `PointerLinkCo` (arena, hash, exec, wide_exec)
+  | pointerLink       -- 3: `PointerLinkCo` (arena, hash, one exec link per callee width)
   | adjacentLink      -- 4: `AdjacentLinkCo` (`SP.callNext` / static reads)
   | keccakInPlace     -- 5: `KeccakInPlaceCo` (`SP.perm` GKR)
   | companionWordAnd  -- 6: `SimdWordAndCo` (aligned sponge companion)
