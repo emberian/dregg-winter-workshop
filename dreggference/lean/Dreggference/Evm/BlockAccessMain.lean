@@ -60,6 +60,7 @@ def run (dir : String) : IO UInt32 := do
   let mut plainPerKey := 0
   let mut plainShared := 0
   let mut accesses := 0
+  let mut templates : Std.HashMap (Nat × List UInt8) Nat := {}
   for raw in r.transactions, i in [0:r.transactions.size] do
     let tx ← match decodeRaw raw with
       | .ok tx => pure tx
@@ -102,6 +103,9 @@ def run (dir : String) : IO UInt32 := do
       for (h, n) in reach.codes.toList do blkCodes := blkCodes.insert h n
       for a in A do blkA := blkA.insert a
       for k in Sl do blkS := blkS.insert k
+      let target := match tx.type.to? with | some t => keccakNat (before.get t).code | none => 0
+      let tkey := (target, tx.data.take 4)
+      templates := templates.insert tkey (templates.getD tkey 0 + 1)
       if tx.data.isEmpty && reach.codes.isEmpty && tx.accessList.isEmpty then
         plainN := plainN + 1
         plainPerKey := plainPerKey + pk
@@ -134,6 +138,8 @@ def run (dir : String) : IO UInt32 := do
   IO.println s!"the trie after the block {if rootOk then "has" else "does NOT have"} header N's state root"
   IO.println s!"keys touched by the block: {owners.size} accounts, {blkS.size} slots; changed: {fa.size} accounts, {fs.size} slots"
   IO.println s!"accesses (key, transaction) over the transactions: {accesses}"
+  let tsizes := (templates.toList.map (·.2)).mergeSort (· ≥ ·)
+  IO.println s!"(target code, selector) templates: {templates.size} for {r.transactions.size} transactions; the largest: {tsizes.take 8}"
   IO.println ""
   IO.println "Keccak-f[1600] permutations"
   IO.println s!"  state access, opened once per block:   before {pB} ({nB} nodes), after {pA} ({nA} nodes), total {blkState}"

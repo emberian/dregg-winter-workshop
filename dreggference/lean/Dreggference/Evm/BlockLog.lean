@@ -332,6 +332,121 @@ theorem runBody_view {fork : Fork} {parent : BlockChain} {blk : Block} {txs : Li
 
 #assert_std_axioms fold_view runBody_view
 
+/-! ## Consistency between operations, two ways
+
+`Stmts.Fits` asks every read to be the log's last entry at its key. A block circuit can establish
+that in two ways.
+
+**(i) Wiring** (`Weth9BlockCircuit`'s way): the block's plan names, for each read, the log entry
+it reads (`Source`): an entry with the read's key and no later entry with that key. The plan is
+computed per block, outside the circuit, and fixes the circuit's shape; in the circuit the read
+word *is* the source entry's word. `look_of_source`: a read wired to its source reads the log's
+last entry.
+
+**(ii) A read/write table**: every statement is a fixed template that publishes its accesses;
+one block-level argument checks the trace of accesses as memory (`MemValid`: each read is the
+current word, each write updates it). `fits_iff`: the statements fit the log exactly when their
+access trace is valid memory and each `post` gives the next `pre`. `memValid_iff_keys`: the trace
+is valid memory exactly when, for every key separately, its accesses in position order form a
+chain from its `before` entry (`KeyChain`: each read is the word the previous access of that key
+left). That per-key chain is what a table sorted by key and then position checks between
+consecutive rows, and what a memory-checking argument (Twist, `Dsig.Piop.Twist`) guarantees per
+address; which accesses form a key's rows is that argument's permutation, not the statements'. -/
+
+/-- A read's source in the log: an entry with its key and word, and no later entry with that
+key. -/
+def Source (cur : List (Key × Val)) (e : Key × Val) (i : Nat) : Prop :=
+  cur[i]? = some e ∧ ∀ j, i < j → ∀ f, cur[j]? = some f → f.1 ≠ e.1
+
+theorem look_of_source : ∀ {cur : List (Key × Val)} {e : Key × Val} {i : Nat}, Source cur e i →
+    look cur e.1 = some e.2
+  | [], _, _, ⟨h, _⟩ => by simp at h
+  | c :: cs, e, 0, ⟨h, hlast⟩ => by
+    simp only [List.getElem?_cons_zero, Option.some.injEq] at h
+    subst h
+    rw [look, look_none_of fun f hf e' => by
+      obtain ⟨j, hjf⟩ := List.mem_iff_getElem?.mp hf
+      exact hlast (j + 1) (by omega) f (by simpa using hjf) e']
+    simp
+  | c :: cs, e, i + 1, ⟨h, hlast⟩ => by
+    have := look_of_source (cur := cs) ⟨by simpa using h, fun j hj f hf => hlast (j + 1) (by omega) f (by simpa using hf)⟩
+    rw [look, this]; rfl
+
+/-- **(i) A wired block fits the log**: when every read of every statement has a source in the
+log at its position (the block plan), and the statements' `pre`/`post` chain, the statements fit
+the log. -/
+def Stmts.Wired {block : BlockContext} : {ops : List BodyOperation} → Stmts block ops →
+    List (Key × Val) → (BlockOutput → Prop) → Prop
+  | _, .nil, _, _ => True
+  | _, .cons s ss, cur, P =>
+    (∀ o, P o → s.pre o) ∧ (∀ e ∈ s.reads, ∃ i, Source cur e i) ∧ ss.Wired (cur ++ s.writes) s.post
+
+theorem Stmts.fits_of_wired {block : BlockContext} : ∀ {ops : List BodyOperation} (ss : Stmts block ops)
+    (cur : List (Key × Val)) (P : BlockOutput → Prop), ss.Wired cur P → ss.Fits cur P
+  | _, .nil, _, _, _ => trivial
+  | _, .cons s ss, cur, P, h =>
+    ⟨h.1, fun e he => by obtain ⟨i, hi⟩ := h.2.1 e he; exact look_of_source hi, ss.fits_of_wired _ _ h.2.2⟩
+
+/-- The statements' accesses in order: each statement's reads and writes. -/
+def Stmts.trace {block : BlockContext} : {ops : List BodyOperation} → Stmts block ops →
+    List (List (Key × Val) × List (Key × Val))
+  | _, .nil => []
+  | _, .cons s ss => (s.reads, s.writes) :: ss.trace
+
+/-- Each `post` gives the next `pre`, from `P`. -/
+def Stmts.Chained {block : BlockContext} : {ops : List BodyOperation} → Stmts block ops →
+    (BlockOutput → Prop) → Prop
+  | _, .nil, _ => True
+  | _, .cons s ss, P => (∀ o, P o → s.pre o) ∧ ss.Chained s.post
+
+/-- **(ii) An access trace that is valid memory** over the entries `cur`: each read is the
+current word at its key, each write updates it. -/
+def MemValid (cur : List (Key × Val)) : List (List (Key × Val) × List (Key × Val)) → Prop
+  | [] => True
+  | (rs, ws) :: t => (∀ e ∈ rs, look cur e.1 = some e.2) ∧ MemValid (cur ++ ws) t
+
+theorem Stmts.fits_iff {block : BlockContext} : ∀ {ops : List BodyOperation} (ss : Stmts block ops)
+    (cur : List (Key × Val)) (P : BlockOutput → Prop), ss.Fits cur P ↔ MemValid cur ss.trace ∧ ss.Chained P
+  | _, .nil, _, _ => by simp [Stmts.Fits, Stmts.trace, MemValid, Stmts.Chained]
+  | _, .cons s ss, cur, P => by
+    simp only [Stmts.Fits, Stmts.trace, MemValid, Stmts.Chained, ss.fits_iff]
+    constructor
+    · rintro ⟨hp, hr, hm, hc⟩; exact ⟨⟨hr, hm⟩, hp, hc⟩
+    · rintro ⟨⟨hr, hm⟩, hp, hc⟩; exact ⟨hp, hr, hm, hc⟩
+
+/-- One key's accesses, in position order: the words read, and the last word written. -/
+def keyTrace (k : Key) (t : List (List (Key × Val) × List (Key × Val))) : List (List Val × Option Val) :=
+  t.map fun (rs, ws) => ((rs.filter (·.1 = k)).map (·.2), look ws k)
+
+theorem keyTrace_cons (k : Key) (rs ws : List (Key × Val)) (t : List (List (Key × Val) × List (Key × Val))) :
+    keyTrace k ((rs, ws) :: t) = ((rs.filter (·.1 = k)).map (·.2), look ws k) :: keyTrace k t := rfl
+
+/-- **One key's chain**: from its current word `c`, each access reads `c`, and its write (if any)
+becomes the current word. -/
+def KeyChain (c : Option Val) : List (List Val × Option Val) → Prop
+  | [] => True
+  | (rds, wr) :: t => (∀ v ∈ rds, c = some v) ∧ KeyChain (wr.or c) t
+
+/-- **Valid memory is a chain per key.** -/
+theorem memValid_iff_keys : ∀ (t : List (List (Key × Val) × List (Key × Val))) (cur : List (Key × Val)),
+    MemValid cur t ↔ ∀ k, KeyChain (look cur k) (keyTrace k t)
+  | [], _ => by simp [MemValid, keyTrace, KeyChain]
+  | (rs, ws) :: t, cur => by
+    rw [show MemValid cur ((rs, ws) :: t) ↔ (∀ e ∈ rs, look cur e.1 = some e.2) ∧ MemValid (cur ++ ws) t from
+      Iff.rfl, memValid_iff_keys t (cur ++ ws)]
+    simp only [keyTrace_cons, KeyChain, look_append]
+    constructor
+    · rintro ⟨hr, hm⟩ k
+      refine ⟨fun v hv => ?_, hm k⟩
+      obtain ⟨e, he, rfl⟩ := List.mem_map.mp hv
+      have hk := (List.mem_filter.mp he).2
+      simp only [decide_eq_true_eq] at hk
+      rw [← hk]; exact hr e (List.mem_filter.mp he).1
+    · intro h
+      refine ⟨fun e he => (h e.1).1 e.2 (List.mem_map.mpr ⟨e, List.mem_filter.mpr ⟨he, by simp⟩, rfl⟩), fun k => (h k).2⟩
+
+#assert_std_axioms look_of_source Stmts.fits_of_wired Stmts.fits_iff memValid_iff_keys
+
 /-! ## A plain transfer's statement
 
 `plainStmt`: the statement `TxPlain.plain_transfer` gives an EIP-1559 transfer with no call data
