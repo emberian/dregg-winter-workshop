@@ -37,7 +37,7 @@ open Dsig.Verifier.ClaimBatchCDyn
 open Dsig.Verifier.ClaimBatchCSound (decode claimPoints rhoAt vecN vecN_length wordsOk_facts facts_wf
   claimPoints_length)
 open Dsig.Verifier.ClaimBatchSpec (Shape shape_claim_batch_sound)
-open Dsig.Piop Dsig.Piop.Twist Dsig.Spine Dsig.Spine.ClaimBatch CommRingOps LawfulCommRing
+open Dsig.Piop Dsig.Piop.Twist Dsig.Category Dsig.Spine Dsig.Spine.ClaimBatch CommRingOps LawfulCommRing
 open Dsig.Spine.IntMulSound (roundCoeffs scRunC scStratC scRun_stratC)
 
 set_option autoImplicit false
@@ -62,7 +62,7 @@ def stratOf (env : Env F) (vs : List F) (γ : F) (pref : List F) : UniPoly F :=
   ⟨scStratC (fun p k => env.P (γ :: p) k) 2 2 (rlc γ vs) pref 2⟩
 
 /-- The environment with the challenges `γ :: ρ`. -/
-def Env.at (env : Env F) (γ : F) (ρ : List F) : Env F := { env with ch := γ :: ρ }
+def envAt (env : Env F) (γ : F) (ρ : List F) : Env F := { env with ch := γ :: ρ }
 
 /-! ## Reading the point -/
 
@@ -119,6 +119,51 @@ theorem claimPoints_at (env : Env F) (hok : wordsOk (Model env) = true) (K : UIn
     rw [Nat.add_mul, Nat.one_mul] at hm; omega
   rw [vecN_append_left _ _ _ _ (by rw [hjn]; exact hle) (by rw [hjn]; exact hlt),
     vecN_append_left _ _ _ _ (by rw [hjn]; exact hle) (by rw [hjn]; exact hlt)]
+
+/-! ## The words the code takes do not read the point -/
+
+section words
+
+variable {env₁ env₂ : Env F} (hw : env₁.w = env₂.w)
+include hw
+
+theorem rd_w (i : UInt64) : rd (Model env₁) i = rd (Model env₂) i := by
+  show env₁.w i = env₂.w i; rw [hw]
+
+theorem oA_w : oA (Model env₁) = oA (Model env₂) := by simp only [oA, oP, nSegs, nPieces, rd_w hw]
+
+theorem oP_w : oP (Model env₁) = oP (Model env₂) := by simp only [oP, nSegs, rd_w hw]
+
+theorem axesVarsFrom_w (kEnd k acc : UInt64) :
+    axesVarsFrom (Model env₁) kEnd k acc = axesVarsFrom (Model env₂) kEnd k acc := by
+  conv => lhs; rw [axesVarsFrom]
+  conv => rhs; rw [axesVarsFrom]
+  by_cases h : k < kEnd
+  · simp only [h, ↓reduceDIte, rd_w hw, oA_w hw, axesVarsFrom_w kEnd (k + 1)]
+  · simp only [h, ↓reduceDIte]
+termination_by (kEnd - k).toNat
+decreasing_by exact sub_succ_lt h
+
+theorem axesFreeFrom_w (kEnd k acc : UInt64) :
+    axesFreeFrom (Model env₁) kEnd k acc = axesFreeFrom (Model env₂) kEnd k acc := by
+  conv => lhs; rw [axesFreeFrom]
+  conv => rhs; rw [axesFreeFrom]
+  by_cases h : k < kEnd
+  · simp only [h, ↓reduceDIte, rd_w hw, oA_w hw, axesFreeFrom_w kEnd (k + 1)]
+  · simp only [h, ↓reduceDIte]
+termination_by (kEnd - k).toNat
+decreasing_by exact sub_succ_lt h
+
+/-- **Whether the code takes the words reads only the words**, not the point. -/
+theorem wordsOk_w : wordsOk (Model env₁) = wordsOk (Model env₂) := by
+  have ha : axisOk (Model env₁) = axisOk (Model env₂) := funext fun a => by simp only [axisOk, rd_w hw, oA_w hw]
+  have hp : ∀ v, pieceOk (Model env₁) v = pieceOk (Model env₂) v := fun v => funext fun q => by
+    simp only [pieceOk, rd_w hw, oP_w hw, nAxes, ncVars, axesVarsFrom_w hw, axesFreeFrom_w hw]; rfl
+  have hs : segOk (Model env₁) = segOk (Model env₂) := funext fun s => by
+    simp only [segOk, rd_w hw, nVars, nPieces, hp]; rfl
+  simp only [wordsOk, nVars, ncVars, isTiled, nSegs, nPieces, nAxes, rd_w hw, ha, hs]; rfl
+
+end words
 
 /-! ## The run -/
 
@@ -213,6 +258,100 @@ theorem receive_model (h2 : Char2 F) (env : Env F) (hok : wordsOk (Model env) = 
   · intro h
     rw [h, mul_comm, add_self_char2 h2]
 
-#assert_std_axioms receive_model
+/-! ## The Spine claim batch, and soundness -/
+
+section sound
+
+variable [DecidableEq F]
+
+omit [DecidableEq F] in
+theorem claimsOf_values (env : Env F) (K : UInt64) (vs : List F) (hvs : vs.length = K.toNat) :
+    ((claimsOf env K vs).map (decode env.w).linClaim).map (fun c => c.2) = vs := by
+  have hl : (claimPoints env.wenv K.toNat).length = vs.length := by simp [claimPoints, hvs]
+  simp only [claimsOf, List.map_map, Function.comp_def, ClaimBatchSpec.Shape.linClaim]
+  exact List.map_snd_zip (Nat.le_of_eq hl.symm)
+
+/-- **The compiled receiver is the Spine claim batch.** Its verdict is
+`Dsig.Spine.ClaimBatch.batchAccepts` of the claims' linear claims on the decoded layout at
+`(γ, ρ)`, against the full-form strategy the compressed messages stand for (`stratOf`) and the
+reduced value the prover sends (`eOf`). Hypotheses as `receive_model`'s. -/
+theorem receive_accepts (h2 : Char2 F) (env : Env F) (hok : wordsOk (Model env) = true) (K : UInt64)
+    (hK : countOk K = true) (vs : List F) (hvs : vs.length = K.toNat) (γ : F) (ρ : List F)
+    (hρ : ρ.length = (env.w 2).toNat) (hch : env.ch = γ :: ρ) (hpts : env.pts.length = K.toNat * (env.w 1).toNat) :
+    (receive (H := Model env) (T := St F) ⟨vs, 0, true⟩ K false).ok
+      = batchAccepts ((claimsOf env K vs).map (decode env.w).linClaim) (stratOf env vs) (eOf env) γ ρ := by
+  have h := (receive_model h2 env hok K hK vs hvs γ ρ hρ hch hpts).1
+  unfold batchAccepts
+  rw [claimsOf_values env K vs hvs]
+  have hrun := scRun_stratC (fun p k => env.P (γ :: p) k) 2 2 (by omega) (rlc γ vs) ρ [] (rlc γ vs) rfl
+  have hs : (stratOf env vs γ) = (fun pref => (⟨scStratC (fun p k => env.P (γ :: p) k) 2 2 (rlc γ vs) pref 2⟩ : UniPoly F)) := rfl
+  rw [hs, hrun]
+  simp only
+  rw [Bool.eq_iff_iff, decide_eq_true_iff]
+  exact h
+
+theorem mem_coinPairs_snd {A B : Type} (S₁ : List A) (S₂ : List B) (p : A × B) (h : p ∈ coinPairs S₁ S₂) : p.2 ∈ S₂ := by
+  simp only [coinPairs, List.mem_flatMap, List.mem_map] at h
+  obtain ⟨_, _, b, hb, rfl⟩ := h
+  exact hb
+
+/-- **Soundness of the definition that runs.** `ClaimBatchSpec.shape_claim_batch_sound` with its
+acceptance replaced by "`ClaimBatchC.receive` accepts": on the words `env.w`, for `K` claims at
+the points `env.pts` with the values `vs`, if one of them is false of the logical table
+`(decode env.w).logical W`, then among the challenge pairs `(γ, ρ ∈ S^nc)` the ones on which the
+compiled receiver, run against the prover strategy `env.P` with the challenges `γ :: ρ`,
+accepts and the reduced claim `W~(ρ) = e` is nevertheless true are at most
+`((K - 1) |S| + |S| · 2 nc) · |S|^nc / |S|`. Hypotheses: `Char2 F` (true of `GF(2^320)`);
+`hok`, `hK`, the receiver's own first check; `hvs`, `hpts`, the input layout of
+`claim_batch_lean::receive`; `hS`, the challenges' set; `hfalse`, the claim that is false; and
+`Tsum`, `G`, `hinit`, `hG`, `hdeg`, `hsum`, `hfinal`, the honest round polynomials of the batched
+sum on `W` (`shape_claim_batch_sound`'s, facts about the table). -/
+theorem receive_sound (h2 : Char2 F) (env : Env F) (hok : wordsOk (Model env) = true) (K : UInt64)
+    (hK : countOk K = true) (vs : List F) (hvs : vs.length = K.toNat)
+    (hpts : env.pts.length = K.toNat * (env.w 1).toNat) (S : List F) (hS : S.Nodup) (W : List Bool → F)
+    (hfalse : ∃ c ∈ claimsOf env K vs, ¬ c.Holds ((decode env.w).logical W))
+    (Tsum : F → List F → F) (G : F → List F → UniPoly F)
+    (hinit : ∀ γ, Tsum γ [] = batchSum (env.w 2).toNat W γ ((claimsOf env K vs).map (decode env.w).linClaim))
+    (hG : ∀ γ pref x, pref.length < (env.w 2).toNat → (G γ pref).eval x = Tsum γ (pref ++ [x]))
+    (hdeg : ∀ γ pref, pref.length < (env.w 2).toNat → (G γ pref).coeffs.length ≤ 3)
+    (hsum : ∀ γ pref, pref.length < (env.w 2).toNat →
+      Tsum γ pref = add (Tsum γ (pref ++ [zero])) (Tsum γ (pref ++ [one])))
+    (hfinal : ∀ γ ρ, ρ.length = (env.w 2).toNat →
+      Tsum γ ρ = mul (mle ρ (ClaimBatch.batchWeight γ ((claimsOf env K vs).map (decode env.w).linClaim))) (mle ρ W)) :
+    ((coinPairs S (tuples S (env.w 2).toNat)).filter (fun p =>
+        (receive (H := Model (envAt env p.1 p.2)) (T := St F) ⟨vs, 0, true⟩ K false).ok
+          && decide (mle p.2 W = eOf env p.1 p.2))).length * S.length
+      ≤ ((K.toNat - 1) * S.length + S.length * ((env.w 2).toNat * 2)) * S.length ^ (env.w 2).toNat := by
+  have hokW : wordsOk (WiringCSound.Model env.wenv) = true := by rw [← wordsOk_model]; exact hok
+  have hL := facts_wf (wordsOk_facts hokW)
+  have hfil : (coinPairs S (tuples S (env.w 2).toNat)).filter (fun p =>
+        (receive (H := Model (envAt env p.1 p.2)) (T := St F) ⟨vs, 0, true⟩ K false).ok
+          && decide (mle p.2 W = eOf env p.1 p.2))
+      = (coinPairs S (tuples S (env.w 2).toNat)).filter (fun p =>
+        batchAccepts ((claimsOf env K vs).map (decode env.w).linClaim) (stratOf env vs) (eOf env) p.1 p.2
+          && decide (mle p.2 W = eOf env p.1 p.2)) := by
+    refine List.filter_congr (fun p hp => ?_)
+    have hρ := mem_tuples_length S _ p.2 (mem_coinPairs_snd _ _ p hp)
+    have hok' : wordsOk (Model (envAt env p.1 p.2)) = true := by
+      rw [wordsOk_w (env₁ := envAt env p.1 p.2) (env₂ := env) rfl]; exact hok
+    rw [receive_accepts h2 (envAt env p.1 p.2) hok' K hK vs hvs p.1 p.2 hρ rfl hpts]
+    have hc : claimsOf (envAt env p.1 p.2) K vs = claimsOf env K vs := by
+      unfold claimsOf envAt
+      rw [claimPoints_at env hok K hK hpts]
+    rw [hc]
+    rfl
+  rw [hfil]
+  have hlen : (claimsOf env K vs).length = K.toNat := by simp [claimsOf, claimPoints, hvs]
+  have h := shape_claim_batch_sound (decode env.w) hL S hS W (claimsOf env K vs)
+    (fun c hc => by
+      simp only [claimsOf] at hc
+      exact claimPoints_length (env := env.wenv) K.toNat c.1 (List.of_mem_zip hc).1)
+    hfalse Tsum G hinit hG hdeg hsum hfinal (stratOf env vs) (eOf env)
+  rw [hlen] at h
+  exact h
+
+end sound
+
+#assert_std_axioms receive_model receive_accepts receive_sound
 
 end Dsig.Verifier.ClaimBatchCRun
