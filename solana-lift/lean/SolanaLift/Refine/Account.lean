@@ -16,6 +16,8 @@ the leaf in that shape.
 * `transfer_effect`: the `PanZk.Solana.Effect` a Transfer leaf publishes is
   the list of (address, account before, account after) of exactly the two
   entries `Svm.bpfExecute` changes in the transaction's account table.
+* `accountWord`, `accountWords_of`: the circuit words of any 165-byte
+  account, which are its image.
 -/
 
 namespace SolanaLift.Refine
@@ -149,5 +151,53 @@ theorem transfer_effect {s x tt : List Word} (rel : Relation transferStep ports 
     show recOff (transferAcc a₀ a₁ a₂) 0 = 8 from rfl]
   simp only [transferAcc]
   rw [src.size, dst.size]
+
+/-! ## Accounts as circuit words -/
+
+/-- Word `j` of the image of account `a` at address `k`: lamports, the
+    twenty data words, the five-byte tail, the executable flag, the owner,
+    the address. -/
+def accountWord (k : Svm.Pubkey) (a : Svm.Account) (j : Nat) : Word :=
+  if j = 0 then BitVec.ofNat 64 a.lamports
+  else if j < 21 then (readU64LE a.data (8 * (j - 1))).toBitVec
+  else if j = 21 then (readU64LE a.data 160).toBitVec &&& 0xffffffffff#64
+  else if j = 22 then (if a.executable then 1#64 else 0#64)
+  else if j < 27 then (readU64LE a.owner.bytes (8 * (j - 23))).toBitVec
+  else (readU64LE k.bytes (8 * (j - 27))).toBitVec
+
+/-- Words that are an account's `accountWord`s are its image. -/
+theorem accountWords_of {k : Svm.Pubkey} {a : Svm.Account} {w : Nat → Word} {o : Nat}
+    (hw : ∀ j, j < 31 → w (o + j) = accountWord k a j) (size : a.data.size = 165)
+    (lam : a.lamports < 2 ^ 64) : AccountWords k a w o where
+  lamports := by
+    rw [show o = o + 0 from rfl, hw 0 (by decide)]
+    simp [accountWord, Nat.mod_eq_of_lt lam]
+  size := size
+  data i hi := by
+    rw [show o + 1 + i = o + (1 + i) by omega, hw (1 + i) (by omega)]
+    unfold accountWord
+    rw [ite_eq_right (by omega), ite_eq_left (by omega), show 1 + i - 1 = i by omega]
+    rfl
+  tail := by
+    rw [hw 21 (by decide)]
+    rfl
+  executable := by
+    rw [hw 22 (by decide)]
+    unfold accountWord
+    simp only [show (22 : Nat) ≠ 0 by decide, show ¬ (22 : Nat) < 21 by decide,
+      show (22 : Nat) ≠ 21 by decide, ite_false, ite_true]
+    cases a.executable <;> rfl
+  owner i hi := by
+    rw [show o + 23 + i = o + (23 + i) by omega, hw (23 + i) (by omega)]
+    unfold accountWord
+    rw [ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega),
+      ite_eq_left (by omega), show 23 + i - 23 = i by omega]
+    rfl
+  key i hi := by
+    rw [show o + 27 + i = o + (27 + i) by omega, hw (27 + i) (by omega)]
+    unfold accountWord
+    rw [ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega),
+      ite_eq_right (by omega), show 27 + i - 27 = i by omega]
+    rfl
 
 end SolanaLift.Refine

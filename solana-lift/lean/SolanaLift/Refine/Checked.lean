@@ -11,6 +11,8 @@ the runtime's transaction context, through the general `records_at`.
 
 * `MintWords k a w o`: the 21 circuit words at `o` are the mint account `a`
   at address `k` (lamports, 82 data bytes, executable flag, owner, address).
+* `mintWord`, `mintWords_of`: the circuit words of any 82-byte mint
+  account, which are its image.
 * `CheckedCall`: the instruction as the runtime holds it.
 * `checked_input`: `serializeParameters` succeeds with one writable region
   holding a buffer that satisfies `CheckedSerialized`, records every account
@@ -108,6 +110,52 @@ theorem MintWords.account {k : Svm.Pubkey} {a : Svm.Account} {w : Nat → Word} 
     · have : w (o + 12) = 1#64 := BitVec.eq_of_toNat_eq e
       rw [this]; rfl
   simp only [mintAccount, ofSvm, data, owner, lam, exe]
+
+/-- Word `j` of the image of mint account `a` at address `k`: lamports, the
+    ten data words, the two-byte tail, the executable flag, the owner, the
+    address. -/
+def mintWord (k : Svm.Pubkey) (a : Svm.Account) (j : Nat) : Word :=
+  if j = 0 then BitVec.ofNat 64 a.lamports
+  else if j < 11 then (readU64LE a.data (8 * (j - 1))).toBitVec
+  else if j = 11 then (readU64LE a.data 80).toBitVec &&& 0xffff#64
+  else if j = 12 then (if a.executable then 1#64 else 0#64)
+  else if j < 17 then (readU64LE a.owner.bytes (8 * (j - 13))).toBitVec
+  else (readU64LE k.bytes (8 * (j - 17))).toBitVec
+
+/-- Words that are a mint account's `mintWord`s are its image. -/
+theorem mintWords_of {k : Svm.Pubkey} {a : Svm.Account} {w : Nat → Word} {o : Nat}
+    (hw : ∀ j, j < 21 → w (o + j) = mintWord k a j) (size : a.data.size = 82)
+    (lam : a.lamports < 2 ^ 64) : MintWords k a w o where
+  lamports := by
+    rw [show o = o + 0 from rfl, hw 0 (by decide)]
+    simp [mintWord, Nat.mod_eq_of_lt lam]
+  size := size
+  data i hi := by
+    rw [show o + 1 + i = o + (1 + i) by omega, hw (1 + i) (by omega)]
+    unfold mintWord
+    rw [ite_eq_right (by omega), ite_eq_left (by omega), show 1 + i - 1 = i by omega]
+    rfl
+  tail := by
+    rw [hw 11 (by decide)]
+    rfl
+  executable := by
+    rw [hw 12 (by decide)]
+    unfold mintWord
+    simp only [show (12 : Nat) ≠ 0 by decide, show ¬ (12 : Nat) < 11 by decide,
+      show (12 : Nat) ≠ 11 by decide, ite_false, ite_true]
+    cases a.executable <;> rfl
+  owner i hi := by
+    rw [show o + 13 + i = o + (13 + i) by omega, hw (13 + i) (by omega)]
+    unfold mintWord
+    rw [ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega),
+      ite_eq_left (by omega), show 13 + i - 13 = i by omega]
+    rfl
+  key i hi := by
+    rw [show o + 17 + i = o + (17 + i) by omega, hw (17 + i) (by omega)]
+    unfold mintWord
+    rw [ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega),
+      ite_eq_right (by omega), show 17 + i - 17 = i by omega]
+    rfl
 
 /-- An owner `TransferChecked` in the runtime's instruction and transaction
     context: four account positions, none repeating an earlier one, resolving
