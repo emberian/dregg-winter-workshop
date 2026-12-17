@@ -275,24 +275,7 @@ The auditor opens a `DRGRABE1` role slot. The payee obtains the fallback secret 
   [Payee signs tick 400 at era 51], [Host: `GrantExpired`], [The grant ended at era 50.],
 ))
 
-This test uses ML-DSA-44 keys, a test floor and an explicit link. A gate must require at least one operation: one with an empty mask would admit a context whatever its root (`satisfiedBy_root_irrelevant`), so `GateCondition::validate` refuses it through the compiled `gateRequiresOps64`. The daemon's `auth_grant_b64` test transports example bytes.
-
-A claimant can also show no chain at all. In `a_folded_claim_releases_through_two_seats_without_showing_its_chain` the payer's root capability reaches the payee through an intermediate holder, and every grant is admitted to the capability registry on its grantor's signature. The payee presents a `CapPresentation` instead of links: one proof, from the circuit Lean emits for `capFold_registry_sound`, that the payer's root reaches a leaf the payee holds through registered, unrevoked, attenuating grants, made over the message the payee tags. It reaches the seats in its wire form (`QCAPPRS1`). Each seat checks it with its own `ZkCapFoldAuthenticator`, which holds the payer's key at the index the key names, the payer's root capability and the registry root the seat currently accepts. The gate asks that authenticator which key stands at its root index (`CallAuthenticator::key_commit`), so the pin is the same as for a chain. The seats learn the payer, the payee and the leaf's budget, operations and expiry. They do not learn the intermediate holder or the number of hops.
-
-#block(breakable: false, manual-table(
-  (130pt, 114pt, 1fr),
-  [*Folded claim*], [*Seat verdict*], [*Reason*],
-  [Auditor shows the payee's proof], [`BadAuthorityProof`], [The proven leaf is held by another key.],
-  [Tag for another key root], [`BadCallTag`], [The tag covers the keys the share is sealed to.],
-  [Proof made for another key root], [`BadAuthorityProof`], [The proof is bound to the tagged message.],
-  [Leaf that may only expire], [Policy not satisfied], [The gate requires settlement for the payer.],
-  [Discharge beside the proof], [Policy not satisfied], [A folded grant has no caveat for it to answer.],
-  [Seat in era 51], [`GrantExpired`], [The leaf ended at era 50.],
-  [Seat without the payer's key], [Root key not pinned], [The gate pins the payer's key commitment.],
-  [Leaf revoked, registry root moved], [`BadAuthorityProof`], [The proof names the old registry root.],
-))
-
-Two seats release, a third request at seat 0 is a duplicate query, and the two shares open the payload. Because the folded grant carries no caveats, the folded path has no one-shot discharge to consume. #link(<ch-qsag>)[Chapter 12] follows a host call made the same way. In every case the recipient can keep a copy after the owner rotates keys. A rotated key changes future delivery. The object decides which future actions are valid.
+This test uses ML-DSA-44 keys, a test floor and an explicit link. A seat whose authenticator understands folded presentations takes one through `extract_blinded_partial_presented_with_rng`; this test does not exercise that path. The daemon's `auth_grant_b64` test transports example bytes. #link(<ch-qsag>)[Chapter 12] follows a separate call whose intermediate delegator stays hidden. In all three cases the recipient can keep a copy after the owner rotates keys. A rotated key changes future delivery. The object decides which future actions are valid.
 
 === Offline senders with DRGBLE1
 

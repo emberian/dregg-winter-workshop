@@ -58,6 +58,8 @@ pub(in crate::transition::join) fn rows(
         .ok_or("missing Keccak segment")?;
     let base = match (p.bit_vars, instances) {
         (29, 8192) => PREFIX_TREE_BASE,
+        // The same rows for the one 29-variable opening, at the top.
+        (29, 16384) => instances - (8192 - PREFIX_TREE_BASE),
         (27, 8192) => COMPACT_TREE_BASE,
         (28, 16384) => {
             let slots = 1 + usize::from(layout.id(successor::SECOND).is_some());

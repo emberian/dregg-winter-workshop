@@ -393,7 +393,8 @@ fn compile_sized(
                 &mut assembly.key.spec,
                 &mut public,
             )?;
-            cycle::base_bind(&mut assembly, &mut public, &step, None)?;
+            let tree = work.tree.as_ref().map(|[join, shared]| [join, shared]);
+            cycle::base_bind(&mut assembly, &mut public, &step, tree)?;
         }
         cycle::Phase::Node(job) => {
             let program = job.program();
@@ -407,6 +408,8 @@ fn compile_sized(
             if let [left, right] = children {
                 let id = |slot: usize| layout.id(successor::SLOTS[slot].main);
                 let mains = [id(0), id(1)].map(|m| m.ok_or("missing unified segment"));
+                // Before the work words of each child lies its anchor.
+                cycle::one_anchor(&mut assembly.key.spec, mains[0]?, mains[1]?, at);
                 super::work::join(
                     layout,
                     [(mains[0]?, left.pins), (mains[1]?, right.pins)],
