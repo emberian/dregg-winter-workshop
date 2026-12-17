@@ -1,0 +1,75 @@
+import Dsig.Sheetpan.Gen
+import Dsig.BinField.GF2_64
+
+/-!
+# `Dsig.Sheetpan.Gates`: rows over the slots of `main`, as `standard_bs.rs` `Gates` writes them
+
+The verifier pieces of the unified prefix (`standard_fft.rs`,
+`standard_bs.rs`, `standard_claims.rs`) write their rows through `Gates`:
+every row is active on lane 0 only, and every term is a whole slot `i` of
+`main`, read at lane `i / 512`, slot `i % 512`. A form is a sum of slots and
+a constant (`SL`); `gate a b c dst` is `Gates::assign` (`dst = a * b + c`,
+and the loader writes `dst`), `check a b c` is `a * b + c = 0`, and `prod`
+is `Gates::product`. A slot is an `Ex`: a parameter word (`P i`) for a cell
+the recorder chose, or a literal for a scratch slot the piece fixes.
+
+`Dsig.Sheetpan.GatesSound` states what each of them means.
+-/
+
+namespace Dsig.Sheetpan.Gates
+
+open Dsig.Sheetpan Dsig.Sheetpan.Gen Dsig.BinField
+
+set_option autoImplicit false
+
+/-- Parameter word `i`. -/
+def P (i : Nat) : Ex := .param (.lit i)
+
+/-- Slot `i` of `main`; a literal slot is split here rather than at registration. -/
+def atT : Ex → TTerm
+  | .lit n => { slot := .lit (n % 512), lane := .fixed (.lit (n / 512)) }
+  | i => { slot := i % 512, lane := .fixed (i / 512) }
+
+/-- A form: the sum of the named slots and a constant. -/
+abbrev SL := List Ex × Limbs
+
+def toT (s : SL) : TLin := { terms := s.1.map atT, const := s.2, sort := true }
+
+def sl (ts : List Ex) : SL := (ts, {})
+def cst (c : Limbs) : SL := ([], c)
+
+/-- `BinExt::from_gf64`. -/
+def gfL (x : GF2_64) : Limbs := { c0 := x.val.toUInt64 }
+/-- `BinExt::ONE`. -/
+def one : Limbs := { c0 := 1 }
+
+/-- Limb-wise sum of two constants. -/
+def Limbs.xor (a b : Limbs) : Limbs :=
+  { c0 := a.c0 ^^^ b.c0, c1 := a.c1 ^^^ b.c1, c2 := a.c2 ^^^ b.c2, c3 := a.c3 ^^^ b.c3,
+    c4 := a.c4 ^^^ b.c4 }
+
+/-- `Gates::assign`: slot `dst` is `a * b + c`. -/
+def gate (a b c : SL) (dst : Nat) : TRow :=
+  { start := 0, count := 1, a := toT a, b := toT b, c := toT (c.1 ++ [.lit dst], c.2),
+    dst := some (.lit c.1.length) }
+
+/-- `a * b + c = 0`. -/
+def check (a b c : SL) : TRow := { start := 0, count := 1, a := toT a, b := toT b, c := toT c }
+
+/-- `Gates::product` of `acc :: fs`: the rows from slot `n` on and the product. -/
+def prod (acc : SL) : List SL → Nat → List TRow × SL
+  | [], _ => ([], acc)
+  | f :: fs, n => let t := prod (sl [.lit n]) fs (n + 1); (gate acc f (sl []) n :: t.1, t.2)
+
+/-- `Gates::eq` of the pairs `(x_j, y_j)`: the factors `1 + x_j + y_j`. -/
+def eqFactors (xs ys : List Ex) : List SL := (xs.zip ys).map fun (x, y) => ([x, y], one)
+
+/-- A list as a template list. -/
+def ofList {α : Type} : List α → Many α
+  | [] => .nil
+  | x :: xs => .app (.one x) (ofList xs)
+
+/-- `1` if `a = b`, else `0`. -/
+def eqE (a b : Ex) : Ex := .ite (.lt a b) 0 (.ite (.lt b a) 0 1)
+
+end Dsig.Sheetpan.Gates

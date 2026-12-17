@@ -235,6 +235,8 @@ import Dsig.Sheetpan.PinGateSound
 import Dsig.Sheetpan.Gen
 import Dsig.Sheetpan.Target
 import Dsig.Sheetpan.TargetSound
+import Dsig.Sheetpan.Gates
+import Dsig.Sheetpan.GatesSound
 import Dsig.Sheetpan.Fft
 import Dsig.Sheetpan.FftSound
 import Dsig.Spine.Wiring

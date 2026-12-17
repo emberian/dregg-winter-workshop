@@ -1,4 +1,4 @@
-import Dsig.Sheetpan.Gen
+import Dsig.Sheetpan.Gates
 import Dsig.Spine.BinPcsVerify
 
 /-!
@@ -42,7 +42,7 @@ Segment 0 of the piece is `main`.
 
 namespace Dsig.Sheetpan.Fft
 
-open Dsig.Sheetpan Dsig.Sheetpan.Gen Dsig.BinField
+open Dsig.Sheetpan Dsig.Sheetpan.Gen Dsig.Sheetpan.Gates Dsig.BinField
 
 set_option autoImplicit false
 
@@ -91,13 +91,6 @@ def layerBase (p : Profile) : Nat → Nat
 
 /-! ## Constants -/
 
-def gfL (x : GF2_64) : Limbs := { c0 := x.val.toUInt64 }
-def one : Limbs := { c0 := 1 }
-
-def Limbs.xor (a b : Limbs) : Limbs :=
-  { c0 := a.c0 ^^^ b.c0, c1 := a.c1 ^^^ b.c1, c2 := a.c2 ^^^ b.c2, c3 := a.c3 ^^^ b.c3,
-    c4 := a.c4 ^^^ b.c4 }
-
 def subs (p : Profile) : Spine.BinPcsVerify.Subspaces :=
   Spine.BinPcsVerify.twBases p.d0 (p.totalFolds + p.finalVars)
 
@@ -111,34 +104,6 @@ def basis0 (p : Profile) (l : Nat) : List Limbs := (((subs p)[step p l]?.map (·
 def basis1 (p : Profile) (l : Nat) : List Limbs := (((subs p)[step p l + 1]?.map (·.2)).getD []).map gfL
 
 /-! ## Rows -/
-
-def P (i : Nat) : Ex := .param (.lit i)
-
-/-- Slot `i` of `main`; a literal slot is split here rather than at registration. -/
-def atT : Ex → TTerm
-  | .lit n => { slot := .lit (n % 512), lane := .fixed (.lit (n / 512)) }
-  | i => { slot := i % 512, lane := .fixed (i / 512) }
-
-/-- A form: the sum of the named slots and a constant. -/
-abbrev SL := List Ex × Limbs
-
-def toT (s : SL) : TLin := { terms := s.1.map atT, const := s.2, sort := true }
-
-def sl (ts : List Ex) : SL := (ts, {})
-def cst (c : Limbs) : SL := ([], c)
-
-/-- `Gates::assign`: slot `dst` is `a * b + c`. -/
-def gate (a b c : SL) (dst : Nat) : TRow :=
-  { start := 0, count := 1, a := toT a, b := toT b, c := toT (c.1 ++ [.lit dst], c.2),
-    dst := some (.lit c.1.length) }
-
-/-- `a * b + c = 0`. -/
-def check (a b c : SL) : TRow := { start := 0, count := 1, a := toT a, b := toT b, c := toT c }
-
-/-- `Gates::product` of `acc :: fs`: the rows from slot `n` on and the product. -/
-def prod (acc : SL) : List SL → Nat → List TRow × SL
-  | [], _ => ([], acc)
-  | f :: fs, n => let t := prod (sl [.lit n]) fs (n + 1); (gate acc f (sl []) n :: t.1, t.2)
 
 /-- The interpolation chains of `a` and `b` from slot `n` on: step `j` adds
     `rho_j * basis0[j + 1]` to `a` and `rho_j * basis1[j]` to `b`. -/
@@ -162,12 +127,12 @@ def nextR (p : Profile) (l : Nat) (r : List Ex) : List Ex :=
 def kSlot (p : Profile) (l n : Nat) : Nat := n + (p.q l - 1) + 2 * p.q l
 
 /-- The factors `1 + r_(2+j) + rho_j` of the layer's equality polynomial. -/
-def eqFactors (p : Profile) (l : Nat) (r : List Ex) : List SL :=
-  (((r.drop 2).take (p.q l)).zip (rhoOf p l)).map fun (x, y) => ([x, y], one)
+def layerFactors (p : Profile) (l : Nat) (r : List Ex) : List SL :=
+  eqFactors ((r.drop 2).take (p.q l)) (rhoOf p l)
 
 /-- The product's rows from slot `n` on (`Gates::eq`), and the product. -/
 def eqPart (p : Profile) (l : Nat) (r : List Ex) (n : Nat) : List TRow × SL :=
-  prod ((eqFactors p l r).headD (sl [])) (eqFactors p l r).tail n
+  prod ((layerFactors p l r).headD (sl [])) (layerFactors p l r).tail n
 
 /-- The interpolation chains, after the product. -/
 def abPart (p : Profile) (l : Nat) (r : List Ex) (n : Nat) : List TRow × SL × SL :=
@@ -224,13 +189,6 @@ def rows (p : Profile) : List TRow := walk p 0 p.layers (r0Of p) (P 5) scratch
 /-- The first slot past the rows of profile `p`. -/
 def scratchTop (p : Profile) : Nat :=
   (List.range p.layers).foldl (fun n l => carriedSlot p l n + 1) scratch
-
-def ofList {α : Type} : List α → Many α
-  | [] => .nil
-  | x :: xs => .app (.one x) (ofList xs)
-
-/-- `1` if `a = b`, else `0`. -/
-def eqE (a b : Ex) : Ex := .ite (.lt a b) 0 (.ite (.lt b a) 0 1)
 
 def selects (p : Profile) : Ex :=
   (p.header.zipIdx).foldl (fun acc (h, i) => .mul acc (eqE (P i) (.lit h))) 1
