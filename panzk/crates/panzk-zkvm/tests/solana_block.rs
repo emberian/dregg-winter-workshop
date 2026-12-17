@@ -52,14 +52,17 @@
 //! DSIG_THREADS=1 SOLANA_BLOCK_SLOT=482658308 SOLANA_BLOCK_DIR=... SOLANA_STEP_DIR=... cargo test --locked -p panzk-zkvm --test solana_block \
 //!     -- --ignored --exact one_slot_every_part --nocapture
 //! ```
-use dsig_binfield::BinZkProfile;
+use dsig_binfield::pcs_plan::Destination;
+use dsig_binfield::BinTarget;
 use dsig_field::rng::XofRng;
 use dsig_sidecar::basefold::CircleP256Profile;
 use dsig_sidecar::bls12381::alpenglow::{FastCertificate, rank_map, solcap_rows};
 use dsig_sidecar::bls12381::{BlsCertificate, BlsCertificatePublic, BlsEpoch, G2Coords, g2_from_uncompressed, parse_witnesses};
 use dsig_sidecar::ed25519;
 use dsig_sidecar::fields::{Fp25519, FpBls381};
-use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit};
+use dsig_slab::slab_circuit::{
+    LoadedSlabCircuit, prove_slab_circuit_transparent, verify_slab_circuit_transparent,
+};
 use panzk_zkvm::simd_jit::CompiledWordWitness;
 use std::time::Instant;
 
@@ -393,33 +396,36 @@ fn solve(circuit: &LoadedSlabCircuit, index: &[usize], values: &[u64]) -> Vec<u6
 }
 
 /// Solve, prove and receive one bank-step circuit; its output must be the bank hash the vector's
-/// trailer records. Returns prove ms, verify ms, bytes, peak MB, the instances of each arx block
-/// (the lattice terms' BLAKE3, the bank hash's SHA-256, for the whole-image step the XOF's
-/// BLAKE3) and the circuit's words.
-fn bank_proof(slcl: &[u8], vec: &[u8]) -> (f64, f64, usize, Option<u64>, Vec<usize>, usize) {
+/// trailer records. Chain data is public and the step is only folded, so the proof is the
+/// transparent one (`prove_slab_circuit_transparent`, Everyday80's off-chain rows, the claims
+/// opened directly). Returns prove ms, verify ms, bytes, peak MB, the instances of each arx block
+/// (the lattice terms' BLAKE3, the bank hash's SHA-256, the XOF's BLAKE3), the circuit's words and
+/// the witness ms (row solver compiled over the unrolled rows, then run).
+fn bank_proof(slcl: &[u8], vec: &[u8]) -> (f64, f64, usize, Option<u64>, Vec<usize>, usize, f64) {
     let circuit = LoadedSlabCircuit::from_slcl_bytes(slcl).unwrap();
     let (index, values, frozen) = placed(vec);
+    let t = Instant::now();
     let witness = solve(&circuit, &index, &values);
+    let w_ms = t.elapsed().as_secs_f64() * 1e3;
     let io: Vec<u64> = circuit.pub_io_words().iter().map(|&i| witness[i]).collect();
     let digest: Vec<u8> = io[io.len() - 8..].iter().flat_map(|&x| (x as u32).to_be_bytes()).collect();
     assert_eq!(digest, frozen, "the circuit's output is the recorded bank hash");
     circuit.check_witness(&io, &witness).unwrap();
-    let profile = BinZkProfile::Everyday80;
+    let (target, dest) = (BinTarget::Everyday80, Destination::Offchain);
     let mut rng = XofRng::from_seed([0xB5; 32]);
     reset_peak();
     let t = Instant::now();
-    let proof = prove_slab_circuit(&circuit, &io, &witness, CONTEXT, profile, &mut rng).unwrap().to_bytes();
+    let proof = prove_slab_circuit_transparent(&circuit, &io, &witness, CONTEXT, target, dest, &mut rng).unwrap();
     let (p_ms, mb) = (t.elapsed().as_secs_f64() * 1e3, peak_mb());
-    // The receiver: the circuit loaded afresh, the proof from its bytes, the public words.
+    // The receiver: the circuit loaded afresh, the public words.
     let receiver = LoadedSlabCircuit::from_slcl_bytes(slcl).unwrap();
-    let decoded = SlabCircuitProof::from_bytes(&proof).unwrap();
     let t = Instant::now();
-    verify_slab_circuit(&receiver, &io, CONTEXT, profile, &decoded).unwrap();
+    verify_slab_circuit_transparent(&receiver, &io, CONTEXT, target, dest, &proof).unwrap();
     let v_ms = t.elapsed().as_secs_f64() * 1e3;
     let mut other = io.clone();
     *other.last_mut().unwrap() ^= 1;
-    assert!(verify_slab_circuit(&receiver, &other, CONTEXT, profile, &decoded).is_err());
-    (p_ms, v_ms, proof.len(), mb, circuit.arx_instances(), circuit.num_words())
+    assert!(verify_slab_circuit_transparent(&receiver, &other, CONTEXT, target, dest, &proof).is_err());
+    (p_ms, v_ms, proof.byte_len(), mb, circuit.arx_instances(), circuit.num_words(), w_ms)
 }
 
 /// The accounts lattice hash and the bank hash: the slot's own bank step when it is emitted,
@@ -432,7 +438,7 @@ fn bank(slot: u64, rows: &mut Vec<Row>) {
         .into_iter()
         .find_map(|(stem, st, how)| Some((at(&format!("{stem}.slcl"))?, at(&format!("{stem}.vec"))?, st, how)));
     if let Some((slcl, vec, statement, how)) = own {
-        let (p, v, b, mb, arx, words) = bank_proof(&slcl, &vec);
+        let (p, v, b, mb, arx, words, w) = bank_proof(&slcl, &vec);
         rows.push(Row {
             part: "bank: lattice hash and bank hash",
             statement,
@@ -443,7 +449,11 @@ fn bank(slot: u64, rows: &mut Vec<Row>) {
             bytes: Some(b),
             peak_mb: mb,
             core_s: p / 1e3 * th,
-            note: format!("the slot's whole change table from Svm's replay, {how}, {words} words, one proof, Everyday80"),
+            note: format!(
+                "the slot's whole change table from Svm's replay, {how}, {words} words, one transparent proof (Everyday80, off-chain rows); \
+                 witness {:.1} s more (row solver compile over the unrolled rows), not in core-s",
+                w / 1e3
+            ),
         });
         return;
     }
@@ -457,7 +467,7 @@ fn bank(slot: u64, rows: &mut Vec<Row>) {
         ));
         return;
     };
-    let (p, v, b, mb, arx, _) = bank_proof(&slcl, &vec);
+    let (p, v, b, mb, arx, _, _) = bank_proof(&slcl, &vec);
     let n: usize = arx.iter().sum();
     let per = p / 1e3 * th / n as f64;
     rows.push(Row {
@@ -618,12 +628,13 @@ impl SlotWork<'_> {
         let t = Instant::now();
         let (_, cproof) = self.cert.prove::<FpBls381>(self.table, &self.cert_copies, &self.pairing_copy, &mut rng).unwrap();
         let (pubs, sproof) = self.sigs.prove::<Fp25519>(&self.sig_copies, &mut rng).unwrap();
+        let (target, dest) = (BinTarget::Everyday80, Destination::Offchain);
         let bproof =
-            prove_slab_circuit(&self.bank, &self.bank_io, &self.bank_witness, CONTEXT, BinZkProfile::Everyday80, &mut rng).unwrap();
+            prove_slab_circuit_transparent(&self.bank, &self.bank_io, &self.bank_witness, CONTEXT, target, dest, &mut rng).unwrap();
         let ms = t.elapsed().as_secs_f64() * 1e3;
         assert!(cproof.byte_len(self.cert) > 0);
         self.sigs.verify(&pubs, &sproof).unwrap();
-        verify_slab_circuit(&self.bank, &self.bank_io, CONTEXT, BinZkProfile::Everyday80, &bproof).unwrap();
+        verify_slab_circuit_transparent(&self.bank, &self.bank_io, CONTEXT, target, dest, &bproof).unwrap();
         ms
     }
 }
@@ -691,9 +702,10 @@ fn consecutive_slots_in_parallel_keep_a_finite_lag() {
         }
     };
     let at = |name: &str| from_dirs("SOLANA_BLOCK_DIR", &format!("{slot}/{name}"));
-    let (slcl, vec) = match (at("solana_bank_step.slcl"), at("solana_bank_step.vec")) {
-        (Some(s), Some(v)) => (s, v),
-        _ => (
+    let own = ["solana_bank_step_open", "solana_bank_step"].into_iter().find_map(|stem| Some((at(&format!("{stem}.slcl"))?, at(&format!("{stem}.vec"))?)));
+    let (slcl, vec) = match own {
+        Some(sv) => sv,
+        None => (
             from_dirs("SOLANA_STEP_DIR", "solana_bank_step_open.slcl").expect("a bank step in SOLANA_BLOCK_DIR or SOLANA_STEP_DIR"),
             from_dirs("SOLANA_STEP_DIR", "solana_bank_step_open.vec").unwrap(),
         ),
