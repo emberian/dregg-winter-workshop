@@ -1,6 +1,7 @@
 import PanZk.Zkvm.TransparentVm
 import PanZk.Zkvm.TransparentReplay
 import PanZk.Zkvm.TransparentLinks
+import PanZk.Zkvm.TransparentMults
 
 /-! # Emitting the transparent child verifier's run regions
 
@@ -71,7 +72,7 @@ abbrev Family := List Nat → Option (VM Unit)
 
 /-- The families a book can be emitted with. -/
 def families : List (String × Family) :=
-  [("pointer_link", TransparentLinks.family)]
+  [("pointer_link", TransparentLinks.family), ("field", TransparentMults.family)]
 
 /-- The header's program: every word is the receiver's. -/
 def headerProg (words : List Nat) : VM Unit :=
