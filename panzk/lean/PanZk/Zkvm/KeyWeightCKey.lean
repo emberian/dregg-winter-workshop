@@ -25,7 +25,7 @@ open PanZk.Zkvm.LineFold (E)
 set_option autoImplicit false
 
 /-- The model environment of one evaluation: the query coordinates, then the
-    alpha (8), transcript (16) and squeeze (16) ladders, as `key_weight::evaluate`
+    alpha (8), transcript (`zw`) and squeeze (16) ladders, as `key_weight::Code`
     lays out its arena. -/
 def envOf (coords alpha zeta squeeze : List E) (w : UInt64 → UInt64) (c : KeyWeight.Consts E)
     (h0 : c.gf 0 = 0) (h1 : c.gf 1 = 1) : Env :=

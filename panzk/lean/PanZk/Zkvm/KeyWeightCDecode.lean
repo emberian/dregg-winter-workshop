@@ -424,20 +424,20 @@ theorem constBits_eq (x jb jn : UInt64) :
   have hk' : (UInt64.ofNat k).toNat = k := ofNat_toNat (by omega)
   rw [bit_eq, hk', eqIdx_def, hk']
 
-/-- The compiled ladder monomial is `KeyWeight.mono` of the sixteen ladder coordinates. -/
-theorem mono_eq (b wd i : UInt64) :
-    (mono (H := Model env) b wd i : E) = KeyWeight.mono (pv env.x b 16 16) wd.toNat i.toNat := by
+/-- The compiled ladder monomial is `KeyWeight.mono` of the `n` ladder coordinates. -/
+theorem mono_eq (b n wd i : UInt64) :
+    (mono (H := Model env) b n wd i : E) = KeyWeight.mono (pv env.x b n n) wd.toNat i.toNat := by
   unfold mono KeyWeight.mono
   split
   · rename_i h
-    have h' : wd.toNat ≤ 16 := UInt64.le_iff_toNat_le.1 h
+    have h' : wd.toNat ≤ n.toNat := UInt64.le_iff_toNat_le.1 h
     rw [mono_def]
     unfold KeyWeight.mono
     apply prodMap_congr
     intro k hk
     have hk := List.mem_range.1 hk
     rw [pv_getD_ite, pv_getD_ite]
-    have : k < 16 := by omega
+    have : k < n.toNat := by omega
     simp [hk, this]
   · rw [prod_eq]
     apply prodMap_congr
@@ -447,9 +447,9 @@ theorem mono_eq (b wd i : UInt64) :
     rw [bit_eq, hk', pv_getD_ite]
     split
     · rw [vat_eq, hk']
-      by_cases h16 : k < 16
-      · simp [h16]
-      · simp [h16]
+      by_cases hn : k < n.toNat
+      · simp [hn]
+      · simp [hn]
     · exact env.gf1
 
 end kernels

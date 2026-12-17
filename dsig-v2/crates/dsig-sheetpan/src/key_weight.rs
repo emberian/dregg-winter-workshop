@@ -18,8 +18,8 @@ use std::sync::OnceLock;
 unsafe extern "C" {
     fn sp_small(cx: u64) -> u64;
     fn sp_draws(cx: u64, nq: u64) -> u64;
-    fn sp_weight(cx: u64, nq: u64) -> u64;
-    fn sp_correction(cx: u64, nq: u64) -> u64;
+    fn sp_weight(cx: u64, nq: u64, zw: u64) -> u64;
+    fn sp_correction(cx: u64, nq: u64, zw: u64) -> u64;
 }
 
 /// Tables of `eq` up to this many variables; longer reads multiply two.
@@ -28,12 +28,31 @@ const EQ_BITS: u64 = 12;
 const MONO_BITS: u64 = 8;
 const NONE: u32 = u32::MAX;
 
+/// One step of a recorded evaluation ([`Tape`]): each makes the next register, a table the
+/// next `2^n`.
+#[derive(Clone, Copy)]
+enum Ins {
+    /// A constant of the key (`Ops.gf`, `Ops.ext`, the Frobenius constants).
+    Const(u32),
+    Mul(u32, u32),
+    Add(u32, u32),
+    /// The table of `eq(x[b .. b + n], ·)`.
+    EqTable(u32, u8),
+    /// The table of ladder monomials over `x[b .. b + n]`.
+    MonoTable(u32, u8),
+}
+
 /// The values of one evaluation: the point (handles `0 .. coords`), zero and one, then every
-/// value the compiled code makes. Reused across evaluations; [`Code::evaluate`] resets it.
+/// value the compiled code makes. In recording, the same handles name the steps of a
+/// [`Tape`] instead of values. Reused across evaluations.
 #[derive(Default)]
 pub(crate) struct Arena {
     vals: Vec<E>,
     coords: usize,
+    /// While recording: the steps so far and the constants they read.
+    rec: Option<(Vec<Ins>, Vec<E>)>,
+    /// While recording: how many handles are made.
+    made: usize,
     /// The first handle of the table of `eq(x[b .. b + n], ·)` at `b * (EQ_BITS + 1) + n`.
     eq: Vec<u32>,
     /// How many reads of each `eq` slot were answered without its table.
@@ -67,11 +86,13 @@ struct Mix(u64);
 
 impl std::hash::Hasher for Mix {
     fn write(&mut self, bytes: &[u8]) {
-        for c in bytes.chunks(8) {
-            let mut b = [0; 8];
-            b[..c.len()].copy_from_slice(c);
-            self.write_u64(u64::from_le_bytes(b));
+        let mut c = bytes.chunks_exact(8);
+        for w in &mut c {
+            self.write_u64(u64::from_le_bytes(w.try_into().unwrap_or_default()));
         }
+        let mut b = [0; 8];
+        b[..c.remainder().len()].copy_from_slice(c.remainder());
+        self.write_u64(u64::from_le_bytes(b));
     }
     fn write_u64(&mut self, x: u64) {
         self.0 = (self.0.rotate_left(5) ^ x).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
@@ -86,10 +107,69 @@ fn zero(a: &Arena) -> u64 {
     a.coords as u64
 }
 
+/// `eq(x[b .. b + n], ·)` for the point read by `x` (zero past its coordinates).
+fn eq_block(x: impl Fn(u64) -> E, b: u64, n: u64) -> Vec<E> {
+    let point: Vec<E> = (b..b + n).map(x).collect();
+    dsig_field::poly::eq_table(&point)
+}
+
+/// The products of `x[b + u]` over the set bits `u < n` of each index.
+fn mono_block(x: impl Fn(u64) -> E, b: u64, n: u64) -> Vec<E> {
+    let mut table = vec![E::ONE; 1 << n];
+    for u in 0..n as usize {
+        let x = x(b + u as u64);
+        for j in 0..1usize << u {
+            table[j | 1 << u] = table[j] * x;
+        }
+    }
+    table
+}
+
 impl Arena {
+    /// Reset for one evaluation at `point` (the query coordinates and the ladders), or, with
+    /// `point` empty and `coords` given, for recording one.
+    fn reset(&mut self, point: &[E], coords: usize, record: bool) {
+        self.vals.clear();
+        self.vals.extend_from_slice(point);
+        self.coords = coords;
+        self.vals.extend([E::ZERO, E::ONE]);
+        self.made = coords + 2;
+        self.rec = record.then(|| (vec![], vec![]));
+        self.eq.clear();
+        self.eq.resize(coords * (EQ_BITS as usize + 1), NONE);
+        self.eq_reads.clear();
+        self.eq_reads.resize(coords * (EQ_BITS as usize + 1), 0);
+        self.mono.clear();
+        self.mono.resize(coords * (MONO_BITS as usize + 1), NONE);
+        self.xfrob.clear();
+        self.xfrob.resize(64, NONE);
+        self.ypow.clear();
+        self.ypow.resize(5 * 320, NONE);
+        self.kept.clear();
+        self.last = None;
+    }
+    /// The next handle: a value, or in recording the step `ins` reserving `size` handles.
+    fn emit(&mut self, ins: Ins, size: usize) -> u64 {
+        let h = self.made;
+        self.made += size;
+        if let Some((tape, _)) = &mut self.rec {
+            tape.push(ins);
+        }
+        h as u64
+    }
     fn push(&mut self, e: E) -> u64 {
-        self.vals.push(e);
-        (self.vals.len() - 1) as u64
+        match &mut self.rec {
+            Some((_, consts)) => {
+                consts.push(e);
+                let c = consts.len() as u32 - 1;
+                self.emit(Ins::Const(c), 1)
+            }
+            None => {
+                self.vals.push(e);
+                self.made += 1;
+                (self.vals.len() - 1) as u64
+            }
+        }
     }
     fn coord(&self, i: u64) -> E {
         if (i as usize) < self.coords { self.vals[i as usize] } else { E::ZERO }
@@ -97,22 +177,33 @@ impl Arena {
     fn get(&self, h: u64) -> E {
         self.vals[h as usize]
     }
-    /// The first handle of the table at `slot`, built by `build` on first use; tables of
-    /// points that reach past the coordinates are not cached.
-    fn table(&mut self, cache: fn(&mut Self) -> &mut Vec<u32>, slot: Option<usize>, build: impl FnOnce(&Self) -> Vec<E>) -> u64 {
+    /// The first handle of the table at `slot`, made on first use; tables of points that
+    /// reach past the coordinates are not cached.
+    fn tables(&mut self, eq: bool) -> &mut Vec<u32> {
+        if eq { &mut self.eq } else { &mut self.mono }
+    }
+    fn table(&mut self, eq: bool, slot: Option<usize>, b: u64, n: u64) -> u64 {
         if let Some(s) = slot {
-            let t = cache(self)[s];
+            let t = self.tables(eq)[s];
             if t != NONE {
                 return t as u64;
             }
         }
-        let t = self.vals.len();
-        let table = build(self);
-        self.vals.extend(table);
+        let t = if self.rec.is_some() {
+            let ins = if eq { Ins::EqTable(b as u32, n as u8) } else { Ins::MonoTable(b as u32, n as u8) };
+            self.emit(ins, 1 << n)
+        } else {
+            let x = |u| self.coord(u);
+            let table = if eq { eq_block(x, b, n) } else { mono_block(x, b, n) };
+            let t = self.vals.len() as u64;
+            self.vals.extend(table);
+            self.made += 1 << n;
+            t
+        };
         if let Some(s) = slot {
-            cache(self)[s] = t as u32;
+            self.tables(eq)[s] = t as u32;
         }
-        t as u64
+        t
     }
     /// `eq(x[b .. b + n], i)` on the low `n` bits of `i`. A slot answers from its table once
     /// its reads have paid for the table (about `2^n` products); before that, and past the
@@ -125,25 +216,22 @@ impl Arena {
         }
         let slot = ((b as usize) < self.coords).then(|| b as usize * (EQ_BITS as usize + 1) + n as usize);
         if let Some(s) = slot {
-            if self.eq[s] == NONE {
-                self.eq_reads[s] += 1;
-                if (self.eq_reads[s] as u64) * n.max(1) >= 1 << n {
-                    let t = self.table(|a| &mut a.eq, slot, |a| {
-                        let point: Vec<E> = (b..b + n).map(|u| a.coord(u)).collect();
-                        dsig_field::poly::eq_table(&point)
-                    });
-                    return t + (i & ((1 << n) - 1));
-                }
-            } else {
+            if self.eq[s] != NONE {
                 return self.eq[s] as u64 + (i & ((1 << n) - 1));
             }
+            self.eq_reads[s] += 1;
+            if (self.eq_reads[s] as u64) * n.max(1) >= 1 << n {
+                return self.table(true, slot, b, n) + (i & ((1 << n) - 1));
+            }
         }
-        let factor = |u: u64| {
-            let x = self.coord(b + u);
-            if (i >> u) & 1 == 1 { x } else { E::ONE ^ x }
-        };
-        let v = (1..n).fold(if n == 0 { E::ONE } else { factor(0) }, |v, u| v * factor(u));
-        self.push(v)
+        let z = zero(self);
+        let mut v = z + 1;
+        for u in 0..n {
+            let x = if ((b + u) as usize) < self.coords { b + u } else { z };
+            let f = if (i >> u) & 1 == 1 { x } else { self.add(z + 1, x) };
+            v = self.mul(v, f);
+        }
+        v
     }
     /// The product of `x[b + u]` over the set bits `u < n` of `i`.
     fn mono(&mut self, b: u64, n: u64, i: u64) -> u64 {
@@ -153,17 +241,7 @@ impl Arena {
             return self.mul(lo, hi);
         }
         let slot = ((b as usize) < self.coords).then(|| b as usize * (MONO_BITS as usize + 1) + n as usize);
-        let t = self.table(|a| &mut a.mono, slot, |a| {
-            let mut table = vec![E::ONE; 1 << n];
-            for u in 0..n as usize {
-                let x = a.coord(b + u as u64);
-                for j in 0..1usize << u {
-                    table[j | 1 << u] = table[j] * x;
-                }
-            }
-            table
-        });
-        t + (i & ((1 << n) - 1))
+        self.table(false, slot, b, n) + (i & ((1 << n) - 1))
     }
     /// The product; a factor that is the handle of zero or one gives a handle already made.
     fn mul(&mut self, a: u64, b: u64) -> u64 {
@@ -174,6 +252,8 @@ impl Arena {
             b
         } else if b == z + 1 {
             a
+        } else if self.rec.is_some() {
+            self.emit(Ins::Mul(a as u32, b as u32), 1)
         } else {
             let v = self.get(a) * self.get(b);
             self.push(v)
@@ -186,6 +266,8 @@ impl Arena {
             b
         } else if b == z {
             a
+        } else if self.rec.is_some() {
+            self.emit(Ins::Add(a as u32, b as u32), 1)
         } else {
             let v = self.get(a) ^ self.get(b);
             self.push(v)
@@ -321,71 +403,136 @@ unsafe extern "C" fn sp_word(cx: u64, i: u64) -> u64 {
     unsafe { self::cx(cx) }.words.get(i as usize).copied().unwrap_or(0)
 }
 
-/// The ladders after the query coordinates: alpha (8), transcript (16), squeeze (16).
+/// The ladders after the query coordinates: alpha (8), transcript (the key's width), squeeze
+/// (16).
 pub(crate) struct Ladders<'a> {
     pub alpha: &'a [E; 8],
-    pub zeta: &'a [E; 16],
+    pub zeta: &'a [E],
     pub squeeze: &'a [E; 16],
 }
 
+/// The field operations of one evaluation of a key, in the order the compiled code makes
+/// them. The compiled code is written over an abstract `Ops H` and never inspects a field
+/// element: what it computes, and in which order, depends on the key and never on the point.
+/// So the steps it made while recording ([`Arena`] with `rec` set) are the steps it makes at
+/// every point, and replaying them at a point gives the values the compiled code computes
+/// there. [`Code::new`] checks this at registration against the compiled code run directly.
+struct Tape {
+    ins: Vec<Ins>,
+    consts: Vec<E>,
+    /// The coordinates: the query coordinates and the three ladders.
+    coords: usize,
+    /// The registers of the correction and the weight.
+    out: [usize; 2],
+}
+
+impl Tape {
+    /// `[correction, weight]` at `point`, in the registers `regs`.
+    fn replay(&self, regs: &mut Vec<E>, point: &[E]) -> [E; 2] {
+        regs.clear();
+        regs.extend_from_slice(point);
+        regs.extend([E::ZERO, E::ONE]);
+        let coords = self.coords;
+        for &ins in &self.ins {
+            match ins {
+                Ins::Const(c) => regs.push(self.consts[c as usize]),
+                Ins::Mul(a, b) => {
+                    let v = regs[a as usize] * regs[b as usize];
+                    regs.push(v);
+                }
+                Ins::Add(a, b) => {
+                    let v = regs[a as usize] ^ regs[b as usize];
+                    regs.push(v);
+                }
+                Ins::EqTable(b, n) => {
+                    let t = eq_block(|u| if (u as usize) < coords { regs[u as usize] } else { E::ZERO }, b as u64, n as u64);
+                    regs.extend(t);
+                }
+                Ins::MonoTable(b, n) => {
+                    let t = mono_block(|u| if (u as usize) < coords { regs[u as usize] } else { E::ZERO }, b as u64, n as u64);
+                    regs.extend(t);
+                }
+            }
+        }
+        [regs[self.out[0]], regs[self.out[1]]]
+    }
+}
+
+/// The query coordinates followed by the alpha, transcript and squeeze ladders.
+fn point_of(coords: &[E], ladders: &Ladders<'_>) -> Vec<E> {
+    let mut p = coords.to_vec();
+    p.extend_from_slice(ladders.alpha);
+    p.extend_from_slice(ladders.zeta);
+    p.extend_from_slice(ladders.squeeze);
+    p
+}
+
 /// A registered key encoded for the compiled `KeyWeight` ([`encode`]), admitted by `sp_small`
-/// and drawing `nq` query coordinates.
+/// and drawing `nq` query coordinates, with a transcript ladder of `zw` coordinates, and the
+/// steps of its evaluation.
 pub(crate) struct Code {
-    words: Vec<u64>,
+    tape: Tape,
     nq: usize,
+    zw: usize,
 }
 
 impl Code {
-    /// The encoding of `(layout, spec)`, if `sp_small` admits it and its draws (`Key.draws`)
-    /// are `nq`: `PanZk.Zkvm.KeyWeightCMain.compiled_eq` makes the two exports `KeyWeight`'s
-    /// for such keys (`KeyWeightCSmall.small_sound`).
-    pub(crate) fn new(layout: &Layout, spec: &UnifiedStepSpec, nq: usize, arena: &mut Arena) -> Result<Self, String> {
+    /// The encoding of `(layout, spec)`, if `sp_small` admits it, its draws (`Key.draws`)
+    /// are `nq` and the transcript ladder `zw` is below 256: `PanZk.Zkvm.KeyWeightCMain.compiled_eq`
+    /// makes the two exports `KeyWeight`'s for such keys (`KeyWeightCSmall.small_sound`).
+    /// Records the steps of `sp_correction` and `sp_weight`, and refuses the key unless
+    /// replaying them at a point drawn from the key gives what the compiled code computes there
+    /// directly.
+    pub(crate) fn new(layout: &Layout, spec: &UnifiedStepSpec, nq: usize, zw: usize, arena: &mut Arena) -> Result<Self, String> {
+        if zw >= 256 {
+            return Err("the transcript ladder is wider than the proof covers".into());
+        }
         let words = encode(layout, spec)?;
-        let mut c = Cx { arena, words: &words };
-        let at = &mut c as *mut Cx<'_> as usize as u64;
-        // SAFETY: the compiled code reaches `c` only through the operations above, each
-        // given `at`; `c` is not otherwise used until the calls return.
-        if unsafe { sp_small(at) } != 1 {
-            return Err("the key is outside the bounds the compiled weight is proved under".into());
+        let coords = nq + 8 + zw + 16;
+        // SAFETY (every call below): the compiled code reaches `c` only through the
+        // operations above, each given `at`; `c` is not otherwise used until the calls return.
+        let run = |arena: &mut Arena| {
+            let mut c = Cx { arena, words: &words };
+            let at = &mut c as *mut Cx<'_> as usize as u64;
+            unsafe { [sp_correction(at, nq as u64, zw as u64), sp_weight(at, nq as u64, zw as u64)] }
+        };
+        {
+            let mut c = Cx { arena: &mut *arena, words: &words };
+            let at = &mut c as *mut Cx<'_> as usize as u64;
+            if unsafe { sp_small(at) } != 1 {
+                return Err("the key is outside the bounds the compiled weight is proved under".into());
+            }
+            if unsafe { sp_draws(at, nq as u64) } != 1 {
+                return Err("the query draws a different number of coordinates".into());
+            }
         }
-        if unsafe { sp_draws(at, nq as u64) } != 1 {
-            return Err("the query draws a different number of coordinates".into());
+        arena.reset(&[], coords, true);
+        let out = run(arena);
+        let Some((ins, consts)) = arena.rec.take() else {
+            return Err("recording ended early".into());
+        };
+        if arena.made > u32::MAX as usize {
+            return Err("the key's evaluation is too large to record".into());
         }
-        Ok(Self { words, nq })
+        let tape = Tape { ins, consts, coords, out: out.map(|h| h as usize) };
+        let mut rng = dsig_field::rng::SplitMix64::new(words.iter().fold(0x6b77, |h, &w| (h ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+        let point: Vec<E> = (0..coords).map(|_| E(core::array::from_fn(|_| GF2_64(rng.next_u64())))).collect();
+        arena.reset(&point, coords, false);
+        let direct = run(arena).map(|h| arena.get(h));
+        if tape.replay(&mut vec![], &point) != direct {
+            return Err("the recorded evaluation differs from the compiled code".into());
+        }
+        Ok(Self { tape, nq, zw })
     }
 
     /// `[correction, weight]` of the key at the query coordinates `coords` and the ladders:
-    /// `KeyWeight.Key.correction` and `Key.weight` at `Key.point`. `arena` is scratch space
+    /// `KeyWeight.Key.correction` and `Key.weight` at `Key.point`. `regs` is scratch space
     /// reused across calls.
-    pub(crate) fn evaluate(&self, arena: &mut Arena, coords: &[E], ladders: Ladders<'_>) -> Result<[E; 2], String> {
-        if coords.len() != self.nq {
+    pub(crate) fn evaluate(&self, regs: &mut Vec<E>, coords: &[E], ladders: Ladders<'_>) -> Result<[E; 2], String> {
+        if coords.len() != self.nq || ladders.zeta.len() != self.zw {
             return Err("the query draws a different number of coordinates".into());
         }
-        arena.vals.clear();
-        arena.vals.extend_from_slice(coords);
-        arena.vals.extend_from_slice(ladders.alpha);
-        arena.vals.extend_from_slice(ladders.zeta);
-        arena.vals.extend_from_slice(ladders.squeeze);
-        arena.coords = arena.vals.len();
-        arena.vals.extend([E::ZERO, E::ONE]);
-        arena.eq.clear();
-        arena.eq.resize(arena.coords * (EQ_BITS as usize + 1), NONE);
-        arena.eq_reads.clear();
-        arena.eq_reads.resize(arena.coords * (EQ_BITS as usize + 1), 0);
-        arena.mono.clear();
-        arena.mono.resize(arena.coords * (MONO_BITS as usize + 1), NONE);
-        arena.xfrob.clear();
-        arena.xfrob.resize(64, NONE);
-        arena.ypow.clear();
-        arena.ypow.resize(5 * 320, NONE);
-        arena.kept.clear();
-        arena.last = None;
-        let nq = self.nq as u64;
-        let mut c = Cx { arena, words: &self.words };
-        let at = &mut c as *mut Cx<'_> as usize as u64;
-        // SAFETY: as in `new`.
-        let (cor, w) = unsafe { (sp_correction(at, nq), sp_weight(at, nq)) };
-        Ok([c.arena.get(cor), c.arena.get(w)])
+        Ok(self.tape.replay(regs, &point_of(coords, &ladders)))
     }
 }
 
