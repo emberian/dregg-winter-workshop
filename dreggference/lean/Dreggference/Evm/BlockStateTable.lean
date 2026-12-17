@@ -57,7 +57,8 @@ public root after.
 
 Who discharges the hypotheses: `hB` the emitter (`BlockS.ok`); `hsat` the state circuit's
 prover; `hv` the read/write table (`Dsig.Compiler.SlabMemory.MemLayout.holds_of_sat` on the words
-the circuits publish); `hops` and `hnd` each operation's statement and its records (a transaction
+the circuits publish), which also makes each operation's record keys distinct
+(`BlockTable.nodup_of_valid`); `hops` each operation's statement and its records (a transaction
 template publishes one record per key it touches); `hch`, `hP0` the statements' block-output
 conditions; `hb` that the state circuit's keys are distinct (its accounts' keys are checked
 distinct by `BlockS.ok`; its slots' keys per account by the emitter); `hdec` Jaune's decoding;
@@ -71,13 +72,12 @@ theorem block_state_table (B : BlockS) (hB : B.ok = true) {pubIo : List (BitVec 
     (P0 : BlockOutput → Prop) (hP0 : P0 BlockOutput.init) (hch : ss.Chained P0)
     (ops : List (List Rec))
     (hops : List.Forall₂ (fun x y => (∀ e ∈ x.1, e ∈ y.1) ∧ x.2 = y.2) ss.trace (trace ops))
-    (hnd : ∀ op ∈ ops, (op.map (·.1)).Nodup)
     (hb : (((B.log w).flatMap entBefore).map (·.1)).Nodup)
     (hv : Valid ((B.log w).flatMap entBefore) (accesses 0 ops) ((B.log w).flatMap entAfter))
     (T0 : Node) (hT0 : Holds T0 parent.state) (hr0 : rootOf T0 = pubBytes pubIo 0) :
     Collision ∨ ∃ q, Block.runBody fork parent blk = .ok q ∧ (∃ T', Holds T' q.state) ∧
       ∀ U, Holds U q.state → rootOf U = pubBytes pubIo 1 := by
-  obtain ⟨hmv, hlastT⟩ := memValid_of_valid _ _ ops hb hnd hv
+  obtain ⟨hmv, hlastT⟩ := memValid_of_valid _ _ ops hb hv
   have hfit : ss.Fits ((B.log w).flatMap entBefore) P0 :=
     (ss.fits_iff _ _).2 ⟨memValid_of_sub _ _ _ hops hmv, hch⟩
   have hw : ss.writes = ops.flatMap recWrites := by
