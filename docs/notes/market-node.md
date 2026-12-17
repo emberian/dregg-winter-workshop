@@ -120,9 +120,7 @@ The paid exercise exits the first buyer after controller admission and reopens t
 
 Use this mode when the worker should receive only its funding witness and refund delivery descriptor. It needs no ledger mount or external wallet executable. The pinned host still orders the ledger, authorizes the unspent state, checks reserves and supplies the opaque terminal digest. Use the full mode below when the operator must independently replay the complete private ledger. Neither mode establishes public finality.
 
-```sh
-scripts/check-market-node compact MODEL.gguf NEW_PRIVATE_DIR ROW_CACHE
-```
+`tests/fi_journey.rs` runs it on the local stack: the buyer cut after its first admitted step and resumed, the operator dropping its first response and payment acknowledgement, a full payout refused by the compact host, and the payout made while the buyer's order directory is away.
 
 For separate processes, set the same auction tier at funding and payout. Give the host a new private state directory, distinct from any full payout service. Provision its public `provider` file independently to the operator. Endpoint state remembers its disclosure mode. Starting a compact service under a retained full identity or the reverse fails. Older state without a mode marker requires a new endpoint and fresh pinning.
 

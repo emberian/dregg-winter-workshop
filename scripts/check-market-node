@@ -2,9 +2,9 @@
 # Direct iroh over loopback. No public relay, shared operator journal, or live chain.
 set -euo pipefail
 umask 077
-if [[ $# -lt 3 || $# -gt 4 || ( $1 != admission && $1 != paid && $1 != payout && $1 != compact && $1 != retain &&
+if [[ $# -lt 3 || $# -gt 4 || ( $1 != admission && $1 != paid && $1 != payout && $1 != retain &&
     $1 != reserve-prepared && $1 != reserve-selected && $1 != reserve-committed ) ]]; then
-    echo 'usage: check-market-node admission|paid|payout|compact|retain|reserve-{prepared,selected,committed} MODEL NEW_RUN_DIR [ROW_CACHE]' >&2
+    echo 'usage: check-market-node admission|paid|payout|retain|reserve-{prepared,selected,committed} MODEL NEW_RUN_DIR [ROW_CACHE]' >&2
     exit 2
 fi
 mode=$1
@@ -270,9 +270,8 @@ if [[ ${DREGG_INFERENCE_PROFILE:-stapled} == signed-replay ]]; then
     if [[ $# == 3 ]]; then test ! -e "$root/operator/state/rows"; fi
 fi
 test ! -e order/worker
-if [[ $mode == payout || $mode == compact || $mode == retain ]]; then
+if [[ $mode == payout || $mode == retain ]]; then
     payout=payout
-    if [[ $mode == compact ]]; then payout=compact-payout; fi
     if [[ $mode == retain ]]; then payout=compact-retain; fi
     host_cmd=${payout}-host
     if [[ $mode == retain ]]; then host_cmd=retain-host; fi
@@ -289,7 +288,7 @@ if [[ $mode == payout || $mode == compact || $mode == retain ]]; then
     (
         unset DREGG_MARKET_ROOT DREGG_BUYER_HEAD
         cd "$root/operator"
-        if [[ $mode == compact || $mode == retain ]]; then
+        if [[ $mode == retain ]]; then
             unset EARNED_EXIT
             if "$node" payout state "$leaf" 1 payout-peer >full.out 2>full.log; then exit 1; fi
             test ! -s full.out
@@ -306,14 +305,6 @@ if [[ $mode == payout || $mode == compact || $mode == retain ]]; then
             if cmp -s terminal redemption; then exit 1; fi
             "$node" compact-retain state "$leaf" 1 payout-peer >after
             cmp terminal after
-        fi
-        if [[ $mode == compact ]]; then
-            attempts=(state/jobs/"$leaf"/compact-*/)
-            test -f "${attempts[0]}claim.bin"
-            test -f "${attempts[0]}spend.bin"
-            for f in ledger.bin settled.bin withdrawn.bin; do
-                test ! -e "${attempts[0]}$f"
-            done
         fi
         cmp terminal retry
     )

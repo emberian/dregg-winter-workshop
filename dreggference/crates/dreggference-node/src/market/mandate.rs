@@ -400,7 +400,7 @@ pub(super) fn reopen(
 }
 
 /// Exercise the inner policy as well as the outer pinned checkpoint.
-/// Supply a completed check-market-node admission or compact directory.
+/// Supply a completed check-market-node admission or payout directory.
 #[test]
 #[ignore = "requires DREGG_NETWORK_RUN, DREGG_MARKET_ROOT and DREGG_BUYER_HEAD"]
 fn original_grant_rejects_repriced_or_substituted_order() -> Result<()> {
