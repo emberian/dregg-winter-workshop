@@ -33,6 +33,7 @@ public import Qsag.Protocol.Threshold.ParametricThresholdAndUnlinkableQsa
 public import Qsag.Spec.IdealCustody
 public import Qsag.Math.Primality
 import Qsag.Tactic.AssuranceKit
+import Qsag.Machine.Tactic.KernelRfl
 
 namespace Qsag.DistCustody.Checks
 
@@ -562,16 +563,30 @@ set_option maxHeartbeats 800000
 private def kZeroState : KState :=
   ⟨0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0⟩
 
+/-- Little-endian lane `laneIdx` of a rate block, read after one walk to the lane. -/
 private def kLoadLe64 (block : List UInt8) (laneIdx : Nat) : UInt64 :=
-  let base := 8 * laneIdx
-  (block.getD base 0).toUInt64 |||
-  ((block.getD (base + 1) 0).toUInt64 <<< 8) |||
-  ((block.getD (base + 2) 0).toUInt64 <<< 16) |||
-  ((block.getD (base + 3) 0).toUInt64 <<< 24) |||
-  ((block.getD (base + 4) 0).toUInt64 <<< 32) |||
-  ((block.getD (base + 5) 0).toUInt64 <<< 40) |||
-  ((block.getD (base + 6) 0).toUInt64 <<< 48) |||
-  ((block.getD (base + 7) 0).toUInt64 <<< 56)
+  let lane := block.drop (8 * laneIdx)
+  (lane.getD 0 0).toUInt64 |||
+  ((lane.getD 1 0).toUInt64 <<< 8) |||
+  ((lane.getD 2 0).toUInt64 <<< 16) |||
+  ((lane.getD 3 0).toUInt64 <<< 24) |||
+  ((lane.getD 4 0).toUInt64 <<< 32) |||
+  ((lane.getD 5 0).toUInt64 <<< 40) |||
+  ((lane.getD 6 0).toUInt64 <<< 48) |||
+  ((lane.getD 7 0).toUInt64 <<< 56)
+
+/-- Lane `i` is block bytes `8i, ..., 8i+7`, little-endian (zero past the end). -/
+private theorem kLoadLe64_eq (block : List UInt8) (laneIdx : Nat) :
+    kLoadLe64 block laneIdx =
+      ((block.getD (8 * laneIdx) 0).toUInt64 |||
+      ((block.getD (8 * laneIdx + 1) 0).toUInt64 <<< 8) |||
+      ((block.getD (8 * laneIdx + 2) 0).toUInt64 <<< 16) |||
+      ((block.getD (8 * laneIdx + 3) 0).toUInt64 <<< 24) |||
+      ((block.getD (8 * laneIdx + 4) 0).toUInt64 <<< 32) |||
+      ((block.getD (8 * laneIdx + 5) 0).toUInt64 <<< 40) |||
+      ((block.getD (8 * laneIdx + 6) 0).toUInt64 <<< 48) |||
+      ((block.getD (8 * laneIdx + 7) 0).toUInt64 <<< 56)) := by
+  simp only [kLoadLe64, List.getD_eq_getElem?_getD, List.getElem?_drop, Nat.add_zero]
 
 private def kXorRate136 (s : KState) (block : List UInt8) : KState :=
   { s with
@@ -614,11 +629,38 @@ private def distSpongePrefix136 : Bytes :=
    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
 
+/-- The sponge state after absorbing `distSpongePrefix136` (`distPrefixState_eq`). -/
+private def distPrefixState : KState :=
+  ⟨0x19D5F36C0C5DD563, 0x2C5090BA190610DE, 0xC646AFA6AE99EB30, 0xF563A27F98485774,
+   0x2FDF32BA6C6AA884, 0xA254FAFB332FC503, 0x39705E585734696F, 0x5D7E28C3F4DADD9B,
+   0x8901F0ACF1A30AFF, 0x544D26A18EAE10DB, 0x534AB5C03546466D, 0xD2DDC83191E851DD,
+   0x4E99EB3B02088439, 0x0C2EF36A15C2E1D4, 0x4F86E04A887A8519, 0x8213DA6098F7DF5C,
+   0x1A0726F1E4608180, 0x5F0F29FF74CF3F5D, 0x75B378D06E929AB9, 0xB804E2F321EEE49E,
+   0x72E396F9B369DD00, 0x9155690F3A55487E, 0xAB19E339A0E77420, 0xEE242A3D87756B12,
+   0xEB10C84BDD80256B⟩
+
+private theorem distPrefixState_eq :
+    keccakF1600 (kXorRate136 kZeroState distSpongePrefix136) = distPrefixState := by
+  kernel_rfl
+
 /-- Real compressing 256-bit sponge hash (`Bytes → BitVec 256`) over 24-round `keccakF1600`
-    (`r = 136` bytes, `c = 64` bytes, NIST SP 800-185 `cSHAKE256` domain `0x04`, `"QSAG.DIST.SPONGE/v1"`). -/
+    (`r = 136` bytes, `c = 64` bytes, NIST SP 800-185 `cSHAKE256` domain `0x04`, `"QSAG.DIST.SPONGE/v1"`),
+    continued from the state after the customization block and evaluated through `keccakF1600Fast`
+    (`spongeCommit256_eq_evalSponge`). -/
 def spongeCommit256 (msg : Bytes) : BitVec 256 :=
-  BitVec.ofNat 256 (ofBE (evalSponge 136 0x04 keccakF1600 kZeroState kXorRate136 kRateBlockBytes
-    (distSpongePrefix136 ++ msg) 32))
+  BitVec.ofNat 256 (ofBE (spongeSqueeze 136 keccakF1600Fast kRateBlockBytes 32
+    (spongeAbsorbBlocks keccakF1600Fast kXorRate136 distPrefixState (absorbPayload 136 0x04 msg))))
+
+/-- `spongeCommit256` is the whole `keccakF1600` cSHAKE256 sponge over the customization block
+    and the message. -/
+private theorem spongeCommit256_eq_evalSponge (msg : Bytes) :
+    spongeCommit256 msg =
+      BitVec.ofNat 256 (ofBE (evalSponge 136 0x04 keccakF1600 kZeroState kXorRate136 kRateBlockBytes
+        (distSpongePrefix136 ++ msg) 32)) := by
+  rw [evalSponge_block_prefix (r := 136) (by decide) 0x04 keccakF1600 kZeroState kXorRate136
+    kRateBlockBytes distSpongePrefix136 _ 32 rfl, distPrefixState_eq]
+  unfold spongeCommit256
+  rw [keccakF1600Fast_eq]
 
 /-- Domain tag `"QSAG.DIST.COMMIT/v1"` for NIST SP 800-185 `cSHAKE256` share-opening commitments. -/
 def cshakeShareCommitDomain : Bytes :=
