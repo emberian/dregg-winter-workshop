@@ -10,6 +10,9 @@
 # Selectors (default: all of them):
 #   lean                 every Lean project (a directory with a lakefile), dependencies first
 #   lean:<dir>           one project, e.g. lean:panzk/lean
+#   emit                 scripts/emit-all: the generated artifacts (books, circuits, descriptors,
+#                        vectors, wasm) that Git does not hold, written where cargo reads them;
+#                        selected with every cargo or gate step
 #   cargo                the root workspace, every standalone workspace, the wasm targets
 #   cargo:workspace | cargo:standalone | cargo:wasm
 #   gate                 scripts/fast_gate.sh
@@ -136,12 +139,12 @@ on_hbox() {
   mkdir -p "$LOGDIR" "$MATHLIB_CACHE_DIR"
   : > "$LOGDIR/verdict.tsv"
   local sel=("$@") steps=() p q m t rest
-  [ ${#sel[@]} -eq 0 ] && sel=(lean cargo gate)
+  [ ${#sel[@]} -eq 0 ] && sel=(lean emit cargo gate)
   mapfile -t projs < <(lean_projects)
   for s in "${sel[@]}"; do
     case "$s" in
       lean) for p in "${projs[@]}"; do steps+=("lean:$p"); done ;;
-      lean:*|gate|cargo:workspace|cargo:standalone|cargo:wasm) steps+=("$s") ;;
+      lean:*|emit|gate|cargo:workspace|cargo:standalone|cargo:wasm) steps+=("$s") ;;
       cargo) steps+=(cargo:workspace cargo:standalone cargo:wasm) ;;
       *) # a path: the project that holds it and every project that requires that one
         for p in "${projs[@]}"; do
@@ -154,10 +157,12 @@ on_hbox() {
         ;;
     esac
   done
+  # Cargo and the gate read the emitted artifacts, which the export does not hold.
+  printf '%s\n' "${steps[@]}" | grep -qE '^(cargo:|gate$)' && steps+=(emit)
   # Keep the selected steps in canonical order, once each.
   local order=() x
   for p in "${projs[@]}"; do order+=("lean:$p"); done
-  order+=(cargo:workspace cargo:standalone cargo:wasm gate)
+  order+=(emit cargo:workspace cargo:standalone cargo:wasm gate)
   for x in "${order[@]}"; do
     printf '%s\n' "${steps[@]}" | grep -qx "$x" || continue
     case "$x" in
@@ -169,6 +174,7 @@ on_hbox() {
         else
           run_step "$x" "$LEAN_MEM" "cd $p && lake build && lake build $t"
         fi ;;
+      emit) run_step emit 48G "bash scripts/emit-all -j 6" ;;
       cargo:workspace) run_step "$x" 32G "cargo check --locked --workspace --all-targets" ;;
       cargo:standalone)
         for m in $(standalone_manifests); do
@@ -233,8 +239,13 @@ for p in ${WITH[@]+"${WITH[@]}"}; do
 done
 "${SSH[@]}" "mkdir -p $D/src $D/run $D/logs/$RUN $T"
 # Checksums decide what changed; files that did not change keep their timestamps, so cargo and
-# Lake rebuild only what differs. Build outputs (.lake, target) are never deleted.
-rsync -rlc --no-times --delete --exclude .lake/ --exclude /target/ \
+# Lake rebuild only what differs. Build outputs (.lake, target) are never deleted, nor are the
+# emitted artifacts (scripts/emit-all --outputs), which the emit step brings up to date.
+PROTECT=()
+while read -r o; do
+  case $o in */) PROTECT+=(--filter "P /${o}*") ;; *) PROTECT+=(--filter "P /$o") ;; esac
+done < <(bash "$STAGE/scripts/emit-all" --outputs)
+rsync -rlc --no-times --delete --exclude .lake/ --exclude /target/ ${PROTECT[@]+"${PROTECT[@]}"} \
   -e "ssh -o ServerAliveInterval=15" "$STAGE/" "hbox:$D/src/"
 "${SSH[@]}" "cd $D/src && nohup setsid timeout 8h bash scripts/hbox_verdict.sh --on-hbox $D/logs/$RUN ${SEL[*]+${SEL[*]}} > $D/logs/$RUN/driver.log 2>&1 < /dev/null & echo \$! > $D/run/verdict.pid; echo $REV $SHA ${WITH[*]+with ${WITH[*]}} > $D/logs/$RUN/rev"
 echo "hbox_verdict: run $RUN ($REV = $SHA) started; scripts/hbox_verdict.sh --show $RUN"
