@@ -24,7 +24,11 @@
 //! `chainBlock_weight` for [`chain_term`]'s weights being the lift). Unless `γ` falls in a set of
 //! at most `|S|^(128 R - 1)` (`lin_modP`), every `S_c` equals the committed string's sum modulo
 //! `p`, and both are below `p`, so over the integers (`parity_of_eq`, `link_bits_revealed`;
-//! `link_sound` composes the whole link). The link reveals the sums, so it does not hide the
+//! `link_sound` composes the whole link). `Dsig.Sidecar.ParityLinkSound` proves that the claim
+//! [`claim`] forms, batched with the GKR's in the opening, is `link_sound`'s equation
+//! (`claim_hcheck`, `link_claim_sound`, with [`crate::sidecar::InputLayout`]'s regions in closed
+//! form), and for secp256k1 composes the opening and [`check_sums`] to `Secp256k1.Linked` over
+//! `GF(2^128)` (`secp256k1_link_sound_gf128`). The link reveals the sums, so it does not hide the
 //! linked bits; there is no mask.
 
 use dsig_field::Transcript;
@@ -393,6 +397,31 @@ mod tests {
             }
             assert_eq!(form.fold_eval(&rs), dense, "M = {big_m}");
         }
+    }
+
+    /// `InputLayout::new`'s regions are the closed form `Dsig.Sidecar.ParityLinkSound.regions`
+    /// states: bit `e` of `in_size` holds slots from `in_size >> (e + 1) << (e + 1)` at base
+    /// `2^log_len - (in_size >> e) << (e + log_copies)`, largest first.
+    #[test]
+    fn input_layout_regions_are_the_lean_closed_form() {
+        for (in_size, lb, lc, l) in [(300, 9, 2, 13), (1943, 11, 9, 22), (769, 10, 0, 12), (1, 0, 3, 5), (1024, 10, 1, 12)] {
+            let layout = InputLayout::new(in_size, lb, lc, l).unwrap();
+            let want: Vec<(usize, usize, usize)> = (0..=lb)
+                .rev()
+                .filter(|&e| (in_size >> e) & 1 == 1)
+                .map(|e| (in_size >> (e + 1) << (e + 1), e, (1usize << l) - ((in_size >> e) << (e + lc))))
+                .collect();
+            let got: Vec<(usize, usize, usize)> = layout.regions.iter().map(|r| (r.lo, r.log_size, r.base)).collect();
+            assert_eq!(got, want, "in_size {in_size}");
+        }
+    }
+
+    /// `gf128_mul` is the product of `Dsig.BinField.GF2_128` on the words of its `gmul_kat`, and
+    /// `z^127 · z` reduces to `z^7 + z^2 + z + 1`.
+    #[test]
+    fn gf128_mul_matches_the_lean_product() {
+        assert_eq!(gf128_mul(0x0123456789abcdef0fedcba987654321, 0xdeadbeefcafebabe1122334455667788), 111154965883873792892834604977040492515);
+        assert_eq!(gf128_mul(1 << 127, 2), 0x87);
     }
 
     #[test]

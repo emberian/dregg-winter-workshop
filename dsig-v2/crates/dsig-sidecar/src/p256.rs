@@ -579,7 +579,7 @@ mod tests {
         for profile in [CircleP256Profile::Everyday80, CircleP256Profile::Standard128] {
             let mut rng = XofRng::from_seed([0x27; 32]);
             let (proof, macs, ch) = P256Linked::prove(&qx, &qy, &e, &r, &s, &masks, b"spine root", profile, &mut rng).unwrap();
-            assert_eq!(compute_macs(&mac_challenges(&ch, 0), &shared_bits(&qx, &qy, &e), &masks), macs);
+            assert_eq!(compute_macs(&mac_challenges(&ch), &shared_bits(&qx, &qy, &e), &masks), macs);
             let back = P256LinkedProof::from_bytes(&proof.to_bytes()).unwrap();
             assert_eq!(back, proof);
             assert_eq!(P256Linked::verify(b"spine root", &macs, profile, &back).unwrap(), ch);
