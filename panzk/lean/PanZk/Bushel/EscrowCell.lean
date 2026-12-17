@@ -1,4 +1,4 @@
-import PanZk.Bushel.Cell
+import PanZk.Bushel.ClassCell
 import PanZk.Bushel.EscrowProg
 
 /-!
@@ -43,11 +43,36 @@ set_option autoImplicit false
     words. -/
 def hdr : Nat := 7
 
+/-- The escrow as the cycle registers it. -/
+def cls : Kit.Class Call St Result Why where
+  K := shape
+  k := 51
+  hdr := hdr
+  parms := parms
+  arms := arms
+  words := Call.words
+  ofWords := Call.ofFn
+  cells := St.cells
+  ofCells := St.ofFn
+  results := Result.results
+  after := Result.st
+  words_of := Call.words_ofFn
+  cells_of := St.cells_ofFn
+  cells_len := fun _ => rfl
+  cells_inj := fun _ _ => St.cells_inj
+  env_eq := fun _ _ => rfl
+  cells_eq := fun _ => rfl
+  run := run_words
+  ok := escrow_ok
+  ticks := escrow_ticks
+  k_le := by decide
+  hdr_le := by decide
+
 /-- The compiled circuit of the escrow class. -/
-def circuit : WordCircuit := progCircuit sg padded
+def circuit : WordCircuit := cls.circuit
 
 /-- The ports the cycle registers for it. -/
-def ports : Ports := Cell.classPorts sg padded hdr 51 4#64
+def ports : Ports := cls.ports
 
 /-- One turn of an escrow cell as a step records it: from the cells of a
     state, publishing a call, a header and the call's result words, to the
@@ -56,48 +81,11 @@ def Step (s x t : List W) : Prop :=
   ∃ (c : Call) (st : St) (r : Result) (header : List W), header.length = hdr ∧
     s = st.cells ∧ step c st = some r ∧ x = c.words ++ header ++ r.results ∧ t = r.st.cells
 
-private theorem list_eq_range (l : List W) (n : Nat) (h : l.length = n) :
-    l = (List.range n).map fun i => l.getD i 0 := by
-  subst h
-  apply List.ext_getElem
-  · simp
-  · intro i h1 _
-    simp [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem h1]
-
-/-- A turn of the compiled class from fifty-one state words is a step of the
-    escrow. -/
-theorem turn_step {s x t : List W} (h : Cell.Turn sg padded hdr 51 s x t) (len : s.length = 51) :
-    Step s x t := by
-  obtain ⟨args, header, cells, alen, hlen, run, rfl, rfl⟩ := h
-  have ea : args = (Call.ofFn fun i => args.getD i 0).words := by
-    rw [Call.words_ofFn]
-    exact list_eq_range args 25 alen
-  have es : s = (St.ofFn fun i => s.getD i 0).cells := by
-    rw [St.cells_ofFn]
-    exact list_eq_range s 51 len
-  generalize Call.ofFn (fun i => args.getD i 0) = c at ea
-  generalize St.ofFn (fun i => s.getD i 0) = st at es
-  subst ea es
-  rw [padded_run] at run
-  have run' : (escrowProg.run sg (env c st)).1 = some cells := run
-  rw [run_words] at run'
-  cases hs : step c st with
-  | none => rw [hs] at run'; cases run'
-  | some r =>
-    rw [hs] at run'
-    obtain rfl : r.cells = cells := Option.some.inj run'
-    exact ⟨c, st, r, header, hlen, rfl, hs, rfl, rfl⟩
-
 /-- **The registered relation of the escrow's circuit relates only steps of
     the escrow**, for every state, published words and successor. No
     assumption is made about how the trace was produced. -/
-theorem relation_step {s x t : List W} (h : Relation circuit ports s x t) : Step s x t := by
-  have len : s.length = 51 := by
-    obtain ⟨w, -, -, rfl, -, -⟩ := h
-    simp [ports, Cell.classPorts, Cell.ports]
-  exact turn_step
-    (Cell.relation_turn sg padded padded_ok hdr 51 (by decide) (by rw [padded_tmp]; decide) 4#64
-      padded_ticks h) len
+theorem relation_step {s x t : List W} (h : Relation circuit ports s x t) : Step s x t :=
+  cls.relation_step h
 
 variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {keys : Keys ι} {play : Play ι}
   {e : Experiment A ι} {a : A} {f : Frame} {κ : Kind}
@@ -118,9 +106,8 @@ theorem history
     (accepted : Decision keys e a f κ count coins)
     (clean : ¬ Failure A (Relation circuit ports) J L H G keys play κ count coins) :
     ∃ log : Log, log.size = PanZk.Zkvm.CycleCounter.value count ∧
-      Run Step J (e.start a) log f.state ∧ log.digest L H G = f.digest := by
-  obtain ⟨log, n, run, d⟩ := reaches res accepted clean
-  exact ⟨log, n, run.mono (fun _ _ _ r => relation_step r) (fun _ _ _ _ j => j), d⟩
+      Run Step J (e.start a) log f.state ∧ log.digest L H G = f.digest :=
+  cls.history res accepted clean
 
 /-! ## What a history without Joins conserves -/
 
@@ -209,6 +196,6 @@ theorem receipt_conserves
   obtain ⟨st, st0, eq, o, _, self, inv, sum⟩ := run_conserves vacant run
   exact ⟨log, st, st0, n, d, eq, o, self, inv, sum⟩
 
-#assert_std_axioms turn_step relation_step history run_conserves receipt_conserves
+#assert_std_axioms relation_step history run_conserves receipt_conserves
 
 end PanZk.Bushel.Escrow

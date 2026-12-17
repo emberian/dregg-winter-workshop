@@ -18,7 +18,8 @@ program's run is `step`. Each operation's row is two equations closed by
 evaluation (`arm_link`), so adding an operation adds one row.
 
 `padded` is the program padded to the small bucket, the form that is
-compiled; `padded_run`, `padded_ok`, `padded_ticks`.
+compiled; `escrow_ok` and `escrow_ticks` are the two facts `Kit.Class` needs
+of it.
 -/
 
 namespace PanZk.Bushel.Escrow
@@ -284,30 +285,15 @@ theorem run_words (c : Call) (s : St) :
 /-! ## The compiled form -/
 
 /-- The program padded to the small bucket: every run takes three ticks
-    after the entry call. This is the program whose circuit is emitted. -/
+    after the entry call. This is the program whose circuit is emitted
+    (`Kit.Class.padded` of `Escrow.cls`). -/
 def padded : BushelProg := padProg .small escrowProg
 
 theorem escrow_ok : escrowProg.ok sg = true := by decide +kernel
 
-theorem padded_ok : padded.ok sg = true := padProg_ok _ _ _ escrow_ok
+/-- Every path of the program takes at most three ticks. -/
+theorem escrow_ticks : escrowProg.maxTicks ≤ 3 := by decide +kernel
 
-theorem padded_run (e : List W) :
-    padded.run sg e = ((escrowProg.run sg e).1, (escrowProg.run sg e).2.1, 3) :=
-  BushelProg.padTo_run sg escrowProg 3 e (by decide +kernel)
-
-/-- Every run fits the fuel of the small bucket. -/
-theorem padded_ticks (e : List W) : 1 + (padded.run sg e).2.2 ≤ (4#64 : BitVec 64).toNat := by
-  rw [padded_run]
-  show 1 + 3 ≤ 4
-  decide
-
-/-- The scratch slots of the compiled program: the cells' field slots, the
-    accept flag and two temporaries. -/
-theorem padded_tmp : progTmp sg padded = 58 := by
-  unfold progTmp padded padProg
-  rw [BushelProg.padTo_need]
-  decide +kernel
-
-#assert_std_axioms run_words padded_ok padded_run padded_tmp
+#assert_std_axioms run_words
 
 end PanZk.Bushel.Escrow
