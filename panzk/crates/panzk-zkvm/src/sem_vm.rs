@@ -444,7 +444,7 @@ pub const TAB_TURN_SEMSTATE_SHA256: &str = "6ef9963f4a79f09c913703d754a39fb6b82f
 /// `n` Bushel tab escrow calls under one context as a state book (Lean
 /// `PanZk.Zkvm.SemVmTabBatch.tabBatchStateBook`; digest line in `state_book_digests.txt`).
 pub const TAB_BATCH_SEMSTATE: &[u8] = include_bytes!("../artifacts/sem_vm/tab_batch.semstate");
-pub const TAB_BATCH_SEMSTATE_SHA256: &str = "a705735fce377717e80eb252e29eaca471e724742334f78cf06616ab5fd5aa55";
+pub const TAB_BATCH_SEMSTATE_SHA256: &str = "02ed54c3255639ca3e9ac5a6c7c32be456ee65322108a5ed8061890050b2c182";
 
 fn sha256_hex(bytes: &[u8]) -> String {
     sha256(bytes).iter().map(|b| format!("{b:02x}")).collect()
