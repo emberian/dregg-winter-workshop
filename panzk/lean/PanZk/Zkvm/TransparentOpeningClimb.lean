@@ -1252,6 +1252,91 @@ theorem climb_root (heap : BitVec 64 → BitVec 64 × BitVec 64) (tree h rootPos
   simp only [show (0 : Nat) % 2 ^ 64 = 0 from rfl, show (1 : Nat) % 2 ^ 64 = 1 from rfl] at hf
   exact (qrun_iff_rootFromOpening tree h h0 (by omega) leaves _ _ hne hinc hlt).mp ⟨f, hf⟩
 
+/-! ## The stages' climb chains, from the derivation -/
+
+theorem flatMap_two_odd {α β : Type} (f g : α → β) : ∀ (l : List α) (i : Nat) (hi : i < l.length),
+    (l.flatMap fun a => [f a, g a])[2 * i + 1]? = some (g l[i])
+  | [], _, hi => absurd hi (Nat.not_lt_zero _)
+  | a :: l, 0, _ => rfl
+  | a :: l, i + 1, hi => by
+    rw [List.flatMap_cons, show 2 * (i + 1) + 1 = (2 * i + 1) + 2 by omega,
+      List.getElem?_append_right (by simp)]
+    simp only [List.length_cons, List.length_nil, Nat.add_sub_cancel]
+    exact flatMap_two_odd f g l i (by simpa using hi)
+
+open PanZk.Zkvm.TransparentOpening (openingBook openingPlan) in
+/-- The opening's source after the entry, transcript chain, query list and stage `s`'s leaf chain is
+stage `s`'s climb chain. -/
+theorem openingBook_climb (r : Dsig.ConcreteSecurity.BinPcsPlan.Row) (desc : List Nat) (o s : Nat)
+    (hs : s < r.folds.length) :
+    (openingBook r desc o).srcs[4 + 2 * s]? =
+      some (climbSrc (o + 4 + 2 * s) s ((qpStages r (openingPlan r)).getD s default) {}) := by
+  unfold openingBook
+  show (List.set _ 0 _)[_]? = _
+  rw [List.getElem?_set_ne (by omega)]
+  unfold SemVmQueryPhase.vpBook
+  simp only [show (openingPlan r).encoding = .merged from rfl]
+  have hl : s < (qpStages r (openingPlan r)).zipIdx.length := by
+    rw [List.length_zipIdx, TransparentOpeningEntry.qpStages_length]; exact hs
+  rw [List.append_assoc, List.getElem?_append_right (by simp; omega), List.getElem?_append_left (by
+    rw [TransparentOpeningEntry.flatMap_two_length]; simp only [List.length_cons, List.length_nil]; omega)]
+  simp only [List.length_cons, List.length_nil, show 4 + 2 * s - (0 + 1 + 1 + 1) = 2 * s + 1 by omega]
+  rw [flatMap_two_odd _ _ _ s hl]
+  simp [List.getElem_zipIdx, List.getD_eq_getElem?_getD, show s < (qpStages r (openingPlan r)).length by
+    rw [TransparentOpeningEntry.qpStages_length]; exact hs]
+
+open PanZk.Zkvm.TransparentOpening (openingBook openingPlan bindProg bindPairs stateWord rootWord claimWord) in
+open PanZk.Zkvm.TransparentEmit (Step Opening book bookChecked nRegions) in
+open PanZk.Zkvm.TransparentOpeningQuery (StageCall hv opening_stages) in
+/-- **Every stage's climb chain, from the derivation.** For the book the emitter writes, in an
+accepted run over the real sponge, the opening's entry makes every stage's calls (`StageCall`, with
+`Ks` the counts the leaf chains return, `Ks 0` the count at `kCell`), and the first lane of stage
+`s`'s climb chain, on head `0`, tail `Ks s`, sibling position `0`, the header's queue pointer,
+sibling pointer and sibling count, level `1` and half `2 ^ (h - 1)`, meets `ClimbG`
+(`climb_chain`). Hypotheses as `TransparentOpeningEntry.opening_chain`'s. -/
+theorem opening_climbs (steps : List Step) (calls : List (Nat × Bool)) (op : Opening)
+    (r : Dsig.ConcreteSecurity.BinPcsPlan.Row) (desc : List Nat) (rootPos claimOff : Nat)
+    (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
+      (stateWord r) (rootWord r) (claimWord r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
+    (hchk : bookChecked steps calls op = true)
+    (heap : BitVec 64 → BitVec 64 × BitVec 64) (r0 : SRec)
+    (hder : BookSem (book steps calls op) heap (PanZk.Zkvm.TransparentDuplex.realSponge 12 0x1F) r0)
+    (hreg : r0.region = 0#64) (hsel : r0.arg1 = 0#64) (hstatus : r0.status = 0#64) :
+    ∃ Ks : Nat → BitVec 64, Ks 0 = (heap (BitVec.ofNat 64 (openingPlan r).arena.kCell)).1 ∧
+      ∀ s < r.folds.length, StageCall heap
+        (fun k a0 a1 cs => ∃ f ret fuel, BookSem (book steps calls op) heap
+          (PanZk.Zkvm.TransparentDuplex.realSponge 12 0x1F) ⟨k, a0, a1, f, ret, fuel, 0#64, cs⟩)
+        (fun k a0 a1 cs ret => ∃ f fuel, BookSem (book steps calls op) heap
+          (PanZk.Zkvm.TransparentDuplex.realSponge 12 0x1F) ⟨k, a0, a1, f, ret, fuel, 0#64, cs⟩)
+        (openingPlan r).arena (qpStages r (openingPlan r)) (4 + nRegions steps)
+        (heap (BitVec.ofNat 64 (qpHdr (openingPlan r).arena + 4 * r.folds.length))).2 Ks s ∧
+      ClimbG heap s ((qpStages r (openingPlan r)).getD s default).rootPos 0#64 (Ks s)
+        [0#64, hv heap (openingPlan r).arena s 5, hv heap (openingPlan r).arena s 3, hv heap (openingPlan r).arena s 2,
+          1#64, BitVec.ofNat 64 (2 ^ (((qpStages r (openingPlan r)).getD s default).h - 1))] := by
+  obtain ⟨-, -, -, -, -, -, -, -, hoc, hsize, -⟩ := TransparentDuplex.bookChecked_facts steps calls op hchk
+  rw [hop] at hoc hsize
+  obtain ⟨-, -, -, hids⟩ := TransparentOpeningEntry.openingChecked_facts _ _ _ _ hoc
+  have hb := TransparentOpeningEntry.book_opening_at steps calls op (by rw [hop]; exact hids) (by rw [hop]; exact hsize)
+  obtain ⟨Ks, hK0, hst⟩ := opening_stages steps calls op r desc rootPos claimOff hop hchk heap r0 hder hreg hsel hstatus
+  refine ⟨Ks, hK0, fun s hs => ⟨hst s hs, ?_⟩⟩
+  obtain ⟨-, -, f, ret, fuel, hrec⟩ := hst s hs
+  have e := openingBook_climb r desc (4 + nRegions steps) s hs
+  rw [List.getElem?_eq_some_iff] at e
+  obtain ⟨hlt, e⟩ := e
+  have hsrc : ∀ src ∈ (book steps calls op).srcs, BitVec.ofNat 64 src.regionId =
+      BitVec.ofNat 64 (4 + nRegions steps + 4 + 2 * s) →
+      src = climbSrc (4 + nRegions steps + 4 + 2 * s) s ((qpStages r (openingPlan r)).getD s default) {} :=
+    fun src hs' hid => by
+      have := hb (4 + 2 * s) (by rw [hop]; exact hlt) src hs'
+        (by rw [show 4 + nRegions steps + (4 + 2 * s) = 4 + nRegions steps + 4 + 2 * s by omega]; exact hid)
+      rw [this]
+      simp only [hop]
+      rw [e]
+  have hs64 : s < 2 ^ 64 := by simp only at hsize; omega
+  exact climb_chain _ heap _ s _ hsrc hs64 _ hrec rfl rfl
+
+#assert_std_axioms flatMap_two_odd openingBook_climb opening_climbs
+
 #assert_std_axioms increasing_lt increasing_length climbQ_length phi_leaves climb_root climb_chain climb_close toNat_add_small climbQ_split qstep_merge qstep_single getLsbD0 climb_step climbQ_cons climbQ_snoc sibsOf_cons sibsOf_nil phi_cons phi_append log2_half shl2_ofNat
   idx3_ofNat ofNat4_succ
 
