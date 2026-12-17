@@ -32,8 +32,8 @@ pub(super) fn build(
     shape: PathLayout,
 ) -> Result<(), String> {
     let tree = layout.id("tree").ok_or("missing tree segment")?;
-    let fibers = layout.id("affine").ok_or("missing affine segment")?;
-    let route = layout.id("route").ok_or("missing route segment")?;
+    let fibers = layout.id(shape.names.affine).ok_or("missing affine segment")?;
+    let route = layout.id(shape.names.route).ok_or("missing route segment")?;
     let k = layout.word_range(tree);
     let f = layout.word_range(fibers);
     let r = layout.word_range(route);

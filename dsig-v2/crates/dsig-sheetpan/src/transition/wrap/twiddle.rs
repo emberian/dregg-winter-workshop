@@ -28,8 +28,8 @@ pub(super) fn build_for(
     spec: &mut UnifiedStepSpec,
     shape: PathLayout,
 ) -> Result<(), String> {
-    let route = layout.id("route").ok_or("missing query route")?;
-    let seg = layout.id("twiddles").ok_or("missing fold coordinates")?;
+    let route = layout.id(shape.names.route).ok_or("missing query route")?;
+    let seg = layout.id(shape.names.twiddles).ok_or("missing fold coordinates")?;
     if words.len() != layout.words() || [route, seg].iter().any(|&s| layout.segment(s).vars != 18) {
         return Err("unexpected ThreeStage coordinate layout".into());
     }

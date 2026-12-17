@@ -264,8 +264,9 @@ pub fn record(
     )
 }
 
-/// Use the counter-selected digest for both the spec and verifier key.
-/// Actual verification must bind the counter's public Step digest.
+/// Use the counter-selected digest for both the spec and verifier key:
+/// the seven words at `chosen` of the counter segment. Actual
+/// verification must bind the counter's public Step digest.
 #[allow(clippy::too_many_arguments)]
 pub fn record_dynamic(
     layout: &Layout,
@@ -279,6 +280,7 @@ pub fn record_dynamic(
     words: &mut [u64],
     spec: &mut UnifiedStepSpec,
     digest: &[u8; 50],
+    chosen: usize,
 ) -> Result<Ports, String> {
     record_with_key(
         layout,
@@ -291,7 +293,7 @@ pub fn record_dynamic(
         dst,
         words,
         spec,
-        Some(digest),
+        Some((digest, chosen)),
     )
 }
 
@@ -307,7 +309,7 @@ fn record_with_key(
     dst: &mut Vec<SqueezeDstSpan>,
     words: &mut [u64],
     spec: &mut UnifiedStepSpec,
-    selected: Option<&[u8; 50]>,
+    selected: Option<(&[u8; 50], usize)>,
 ) -> Result<Ports, String> {
     let s = record_core(
         layout, main, child_spec, pins, prior, proof, rec, dst, words, spec, selected, false,
@@ -338,7 +340,7 @@ fn record_core(
     dst: &mut Vec<SqueezeDstSpan>,
     words: &mut [u64],
     spec: &mut UnifiedStepSpec,
-    selected: Option<&[u8; 50]>,
+    selected: Option<(&[u8; 50], usize)>,
     forest: bool,
 ) -> Result<Slots, String> {
     let w = segment(layout, main, words)?;
@@ -401,7 +403,7 @@ fn record_core(
     // Eight slots per lane; all extension values carry their canonical
     // three-word tails, including scratch used by the final checks.
     let mut reg = Region::new(main, SEGMENT_VARS - 12, 3);
-    if let Some(bytes) = selected {
+    if let Some((bytes, chosen)) = selected {
         if lookup.is_some() {
             return Err("dynamic digest requires compact child".into());
         }
@@ -413,7 +415,7 @@ fn record_core(
             *word = u64::from_le_bytes(buf);
         }
         for _ in 0..2 {
-            rec.absorb_witness_words(counter, super::cycle_key::SELECTED_WORD, &digest);
+            rec.absorb_witness_words(counter, chosen, &digest);
         }
     } else {
         let digest = child_spec.spec_digest();
@@ -701,8 +703,7 @@ fn compact_unified_transcript_matches_native() {
             // and draw schedule, even when the recorder has no constant
             // knowledge of which digest is selected.
             let dynamic =
-                Layout::new(&[("main", SEGMENT_VARS), ("counter", super::cycle_key::VARS)])
-                    .unwrap();
+                Layout::new(&[("main", SEGMENT_VARS), ("counter", 12)]).unwrap();
             let mut assignment = vec![0; dynamic.words()];
             let mut equations = empty();
             let mut tape = TranscriptRecorder::new(DOMAIN);
@@ -719,6 +720,7 @@ fn compact_unified_transcript_matches_native() {
                 &mut assignment,
                 &mut equations,
                 &co.vk_digest,
+                20,
             )
             .unwrap();
             assert_eq!(tape.checkpoint().0, *native.state());
@@ -731,7 +733,7 @@ fn compact_unified_transcript_matches_native() {
                 .collect();
             assert_eq!(digest_calls.len(), 2);
             for sp in digest_calls {
-                assert_eq!(sp.base_word, super::cycle_key::SELECTED_WORD);
+                assert_eq!(sp.base_word, 20);
                 assert_eq!(sp.words_per_lane(), 7);
             }
         }

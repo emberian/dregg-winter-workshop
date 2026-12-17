@@ -1,7 +1,10 @@
-//! Record the compact Slab statement without embedding either candidate
-//! child digest in the circuit. The counter chooses a seven-word digest.
+//! Record the compact Slab statement without embedding any candidate
+//! child digest in the circuit. The counter chooses a seven-word digest,
+//! at the word its gate gives for the child's slot.
 //! Its last word shares an absorb cell with the first 48 bits of pin zero.
-use super::{cycle_key, standard_unified as uni};
+#[cfg(test)]
+use super::cycle_key;
+use super::standard_unified as uni;
 use crate::structured::{LinkRangeRule, StructWordLin as W, StructWordRegion, StructWordTerm as T};
 use crate::transcript_tape::TranscriptRecorder;
 use crate::unified::UnifiedStepSpec;
@@ -12,12 +15,7 @@ const TAG: u64 = u64::from_le_bytes(*b"SFP1\0\0\0\0");
 pub(super) fn counter(layout: &Layout) -> Result<SegId, String> {
     layout
         .id("counter")
-        .filter(|&id| {
-            matches!(
-                layout.segment(id).vars,
-                cycle_key::VARS
-            )
-        })
+        .filter(|&id| matches!(layout.segment(id).vars, 12 | 13))
         .ok_or_else(|| "missing cycle key selector".into())
 }
 
@@ -29,6 +27,7 @@ pub(super) fn record(
     layout: &Layout,
     h: SegId,
     main: SegId,
+    chosen: usize,
     packed: &[u64],
     pins: &[u64],
     rec: &mut TranscriptRecorder,
@@ -58,7 +57,7 @@ pub(super) fn record(
     row[raw..raw + pins.len()].copy_from_slice(pins);
     spec.link_ranges.push(LinkRangeRule {
         src_seg: selected,
-        src_word_base: cycle_key::SELECTED_WORD,
+        src_word_base: chosen,
         src_stride_log: 0,
         dst_seg: h,
         dst_word_base: 0,
@@ -104,7 +103,7 @@ fn cycle_header_preserves_native_bytes_and_shape() {
 
     let layout = Layout::new(&[
         ("main", uni::SEGMENT_VARS),
-        ("counter", cycle_key::VARS),
+        ("counter", cycle_key::Gate::Chain.vars()),
         ("header", 20),
         ("tree", 20),
     ])
@@ -138,13 +137,15 @@ fn cycle_header_preserves_native_bytes_and_shape() {
                 .collect();
             let mut words = vec![0; layout.words()];
             let mut spec = empty();
+            let gate = cycle_key::Gate::Chain;
             cycle_key::build(
                 &layout,
                 counter,
+                gate,
                 &base,
                 &step,
-                u64::from(old != 0),
-                [old, 0, 0, 0, 0],
+                &[0; 50],
+                &[(u64::from(old != 0), [old, 0, 0, 0, 0])],
                 &mut words,
                 &mut spec,
             )
@@ -158,7 +159,15 @@ fn cycle_header_preserves_native_bytes_and_shape() {
             let mut rec = TranscriptRecorder::new(b"cycle/header");
             rec.absorb_const_count(bytes.len());
             record(
-                &layout, h, main, &packed, &pins, &mut rec, &mut words, &mut spec,
+                &layout,
+                h,
+                main,
+                gate.slots()[0].selected,
+                &packed,
+                &pins,
+                &mut rec,
+                &mut words,
+                &mut spec,
             )
             .unwrap();
             let state = tape::compile_into(

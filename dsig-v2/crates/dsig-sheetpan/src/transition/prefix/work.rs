@@ -80,6 +80,9 @@ pub struct Program {
     ports: Ports,
     hashes: Vec<HashPort>,
     copies: usize,
+    // Statement words after the public ones that this program fixes to
+    // zero, so that it shares a statement width with another program.
+    pad: usize,
     word_vars: usize,
     vars: usize,
 }
@@ -101,26 +104,40 @@ pub struct Capacity {
     pub segment_vars: usize,
 }
 
-fn block(prev: Digest, chunk: &[u64]) -> [u64; 25] {
+/// Domain byte of a digest block of a Step.
+const STEP_DOMAIN: u64 = 0x1f;
+/// Domain byte of a digest block of a Join, so that no Join block is a
+/// Step block of another message.
+const JOIN_DOMAIN: u64 = 0x1e;
+
+fn block(prev: Digest, chunk: &[u64], domain: u64) -> [u64; 25] {
     let mut state = [0; 25];
     state[..4].copy_from_slice(&prev);
     state[4..4 + chunk.len()].copy_from_slice(chunk);
-    state[4 + chunk.len()] ^= 0x1f;
+    state[4 + chunk.len()] ^= domain;
     state[20] ^= 1 << 63;
     state
 }
 
 // Padding constant of input word `i` in a digest block with `len` message
 // words. Words below 4 + len are linked, not constant.
-fn pad(len: usize, i: usize) -> u64 {
+fn pad(len: usize, i: usize, domain: u64) -> u64 {
     let mut v = 0;
     if i == 4 + len {
-        v ^= 0x1f;
+        v ^= domain;
     }
     if i == 20 {
         v ^= 1 << 63;
     }
     v
+}
+
+fn chain(old: Digest, message: &[u64], domain: u64) -> Digest {
+    message.chunks(CHUNK).fold(old, |prev, chunk| {
+        let mut s = block(prev, chunk, domain);
+        keccak_p12(&mut s);
+        s[..4].try_into().unwrap()
+    })
 }
 
 impl Program {
@@ -163,6 +180,26 @@ impl Program {
             fixed: vec![],
         };
         Self::from_bundle(bundle, ports, &hashes)
+    }
+
+    /// The header convention of a Lean `WPRG` that a Join key runs
+    /// (`PanZk.Zkvm.CycleSound.JoinRelation`): the declared inputs are the
+    /// left child's state, the right child's state, then the words the
+    /// Join publishes, and the declared outputs are the joined state.
+    pub fn join_from_lean_wprg(bytes: &[u8]) -> Result<Self, StepError> {
+        let bundle =
+            WordCircuitBundle::from_lean_wprg_bytes(bytes).map_err(|_| StepError::Codec)?;
+        let state = bundle.output_words;
+        if bundle.input_words < 2 * state {
+            return Err(StepError::BadStatement("fewer inputs than two states"));
+        }
+        let ports = Ports {
+            state_in: (0..2 * state).collect(),
+            state_out: (bundle.output_offset..bundle.output_offset + state).collect(),
+            public: (2 * state..bundle.input_words).collect(),
+            fixed: vec![],
+        };
+        Self::from_bundle(bundle, ports, &[])
     }
 
     /// Register a decoded circuit under explicit ports.
@@ -210,6 +247,7 @@ impl Program {
             ports,
             hashes: hashes.to_vec(),
             copies: 1,
+            pad: 0,
             word_vars,
             vars: 6 + word_vars,
         })
@@ -237,6 +275,26 @@ impl Program {
         self.copies
     }
 
+    /// Give the statement `public` public words: this program's own,
+    /// then words it fixes to zero. A Step program and a Join program of
+    /// one registration share a statement width this way. The digest
+    /// absorbs only the program's own words.
+    pub(super) fn padded(mut self, public: usize) -> Result<Self, StepError> {
+        let pad = public
+            .checked_sub(self.public_words())
+            .ok_or(StepError::BadStatement("statement narrower than the program"))?;
+        let n = self.system.word_count;
+        let word_vars = (n + 4 + pad).next_power_of_two().max(64).ilog2() as usize;
+        let vars = 6 + word_vars + self.copies.next_power_of_two().ilog2() as usize;
+        if vars > MAX_VARS {
+            return Err(StepError::BadStatement("cycle program exceeds 2^19 words"));
+        }
+        self.pad = pad;
+        self.word_vars = word_vars;
+        self.vars = vars;
+        Ok(self)
+    }
+
     pub fn ports(&self) -> &Ports {
         &self.ports
     }
@@ -256,9 +314,10 @@ impl Program {
         let n = self.system.word_count;
         &witness[copy * n..(copy + 1) * n]
     }
-    /// Length of `state ‖ public ‖ digest` in a cycle statement.
+    /// Length of `state ‖ public ‖ digest` in a cycle statement,
+    /// including public words fixed to zero.
     pub fn statement_words(&self) -> usize {
-        self.state_words() + self.public_words() + 4
+        self.ports.state_out.len() + self.public_words() + self.pad + 4
     }
     pub(super) fn vars(&self) -> usize {
         self.vars
@@ -266,10 +325,17 @@ impl Program {
     fn digest_blocks(&self) -> usize {
         (self.state_words() + self.public_words()).div_ceil(CHUNK)
     }
-    // Four work words fixed to zero. The Base key publishes them as the
-    // empty digest.
+    // Work words fixed to zero: four, which the Base key publishes as the
+    // empty digest, then the statement's padding.
     fn zero(&self) -> usize {
         self.system.word_count
+    }
+    fn zeros(&self) -> std::ops::Range<usize> {
+        self.zero()..self.zero() + 4 + self.pad
+    }
+    // Statement order after the state: public words, padding, digest.
+    fn padding(&self) -> std::ops::Range<usize> {
+        self.zero() + 4..self.zero() + 4 + self.pad
     }
 
     pub fn capacity(&self) -> Capacity {
@@ -293,11 +359,25 @@ impl Program {
             return Err(StepError::BadStatement("cycle digest shape"));
         }
         let message: Vec<u64> = public.iter().chain(state).copied().collect();
-        Ok(message.chunks(CHUNK).fold(old, |prev, chunk| {
-            let mut s = block(prev, chunk);
-            keccak_p12(&mut s);
-            s[..4].try_into().unwrap()
-        }))
+        Ok(chain(old, &message, STEP_DOMAIN))
+    }
+
+    /// The digest of a Join, as the registered Keccak rows compute it
+    /// from the two children's digests, the words the Join publishes and
+    /// the joined state. `state` is the output state: half the declared
+    /// input.
+    pub fn join_digest(
+        &self,
+        left: Digest,
+        right: Digest,
+        public: &[u64],
+        state: &[u64],
+    ) -> Result<Digest, StepError> {
+        if public.len() != self.public_words() || 2 * state.len() != self.state_words() {
+            return Err(StepError::BadStatement("cycle digest shape"));
+        }
+        let message: Vec<u64> = right.iter().chain(public).chain(state).copied().collect();
+        Ok(chain(left, &message, JOIN_DOMAIN))
     }
 
     /// The state after the last application of a step witness.
@@ -365,7 +445,7 @@ impl Program {
         for &(i, v) in &self.ports.fixed {
             reg.push_xor(0, k, W::same(i as u32).with_const(v));
         }
-        for i in self.zero()..self.zero() + 4 {
+        for i in self.zeros() {
             reg.push_xor(0, 1, W::same(i as u32));
         }
         if k > 1 {
@@ -380,8 +460,8 @@ impl Program {
         reg
     }
 
-    fn segment(&self, layout: &Layout) -> Result<SegId, String> {
-        let seg = layout.id("work").ok_or("missing work segment")?;
+    fn segment(&self, layout: &Layout, name: &str) -> Result<SegId, String> {
+        let seg = layout.id(name).ok_or("missing work segment")?;
         if layout.segment(seg).vars != self.vars {
             return Err("work segment width".into());
         }
@@ -468,7 +548,7 @@ pub(super) fn base(
     spec: &mut UnifiedStepSpec,
     public: &mut Vec<u64>,
 ) -> Result<(), String> {
-    let seg = program.segment(layout)?;
+    let seg = program.segment(layout, "work")?;
     let range = layout.word_range(seg);
     let p = &program.ports;
     let mut reg = StructWordRegion::new(seg, 0, program.vars - 6);
@@ -501,15 +581,18 @@ pub(super) fn base(
             );
         }
     }
-    for &i in p.public.iter().chain(&[0, 1, 2, 3].map(|j| program.zero() + j)) {
+    let digest = [0, 1, 2, 3].map(|j| program.zero() + j);
+    for i in p.public.iter().copied().chain(digest).chain(program.padding()) {
         reg.push_xor(0, 1, W::same(i as u32));
     }
     spec.word_regions.push(reg);
-    for &i in p
+    for i in p
         .state_out
         .iter()
         .chain(&p.public)
-        .chain(&[0, 1, 2, 3].map(|j| program.zero() + j))
+        .copied()
+        .chain(program.padding())
+        .chain(digest)
     {
         spec.dynamic_positions.push(range.start + i);
         public.push(words[range.start + i]);
@@ -533,11 +616,66 @@ pub(super) fn step(
     spec: &mut UnifiedStepSpec,
     public: &mut [u64],
 ) -> Result<(), String> {
-    let seg = program.segment(layout)?;
+    apply(
+        layout, "work", &[(main, pins)], program, witness, rows, at, words, spec, public,
+    )
+}
+
+/// Join key: run the join program from the two children's states, the
+/// left child's then the right child's, and publish the joined state, the
+/// Join's public words and the digest of the two children's digests with
+/// them. Both children's statements hold their work words at `at`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn join(
+    layout: &Layout,
+    children: [(SegId, &[u64]); 2],
+    program: &Program,
+    witness: Option<&[u64]>,
+    rows: Rows,
+    at: usize,
+    words: &mut [u64],
+    spec: &mut UnifiedStepSpec,
+    public: &mut [u64],
+) -> Result<(), String> {
+    if program.copies != 1 {
+        return Err("a join program runs once".into());
+    }
+    apply(
+        layout, "join", &children, program, witness, rows, at, words, spec, public,
+    )
+}
+
+// One child is a Step and two are a Join. The children's states fill the
+// program's declared input in order. The digest chain starts from the
+// first child's digest. A second child's digest is the first four words
+// of the message, under the Join domain byte.
+#[allow(clippy::too_many_arguments)]
+fn apply(
+    layout: &Layout,
+    name: &str,
+    children: &[(SegId, &[u64])],
+    program: &Program,
+    witness: Option<&[u64]>,
+    rows: Rows,
+    at: usize,
+    words: &mut [u64],
+    spec: &mut UnifiedStepSpec,
+    public: &mut [u64],
+) -> Result<(), String> {
+    let seg = program.segment(layout, name)?;
     let range = layout.word_range(seg);
     let p = &program.ports;
-    let (s, m) = (p.state_in.len(), p.public.len());
-    if at + s + m + 4 > pins.len() || public.len() != pins.len() {
+    let (main, pins) = children[0];
+    // Words of one child's state, of the statement's public part
+    // (padding included) and of this program's own public words.
+    let s = p.state_out.len();
+    let m = p.public.len() + program.pad;
+    let join = children.len() == 2;
+    if p.state_in.len() != children.len() * s
+        || children
+            .iter()
+            .any(|(_, pins)| at + s + m + 4 > pins.len() || pins.len() != public.len())
+    {
         return Err("work pins".into());
     }
     let n = program.system.word_count;
@@ -554,19 +692,26 @@ pub(super) fn step(
         }
     }
     spec.word_regions.push(program.region(seg));
-    link(
-        spec,
-        (main, 0),
-        (seg, 0),
-        (0..s)
-            .map(|i| (uni::compact_pin_word(at + i), p.state_in[i]))
-            .collect(),
-    );
+    for (c, &(child, _)) in children.iter().enumerate() {
+        link(
+            spec,
+            (child, 0),
+            (seg, 0),
+            (0..s)
+                .map(|i| (uni::compact_pin_word(at + i), p.state_in[c * s + i]))
+                .collect(),
+        );
+    }
 
     // Keccak rows, column-major: block j of application c is row
     // first + j * k + c, and port q of application c follows all blocks at
     // row hash0 + q * k + c. Each column is one strided link.
-    let blocks = program.digest_blocks();
+    let (domain, lead) = if join { (JOIN_DOMAIN, 4) } else { (STEP_DOMAIN, 0) };
+    // Message words: a second child's digest, linked from its pins, then
+    // the program's public words and new state, linked from the work.
+    let message: Vec<usize> = p.public.iter().chain(&p.state_out).copied().collect();
+    let length = lead + message.len();
+    let blocks = length.div_ceil(CHUNK);
     let ports = program.hashes.len();
     let first = rows
         .base
@@ -575,9 +720,16 @@ pub(super) fn step(
     let tree = tree(layout, spec, rows, first)?;
     let tree_range = layout.word_range(tree);
     let lane = |copy: usize, i: usize| words[range.start + copy * stride + i];
-    let message: Vec<usize> = p.public.iter().chain(&p.state_out).copied().collect();
+    let pinned = at + s + m;
     let values: Vec<Vec<u64>> = (0..k)
-        .map(|copy| message.iter().map(|&i| lane(copy, i)).collect())
+        .map(|copy| {
+            let other = children.get(1).map_or(&[][..], |(_, pins)| &pins[pinned..pinned + 4]);
+            other
+                .iter()
+                .copied()
+                .chain(message.iter().map(|&i| lane(copy, i)))
+                .collect()
+        })
         .collect();
     let hashed: Vec<Vec<[u64; 25]>> = program
         .hashes
@@ -596,14 +748,14 @@ pub(super) fn step(
 
     // Rolling digest. Block j carries the output of block j-1, and the
     // first block of an application carries the digest of the previous
-    // application, or of the child statement.
-    let mut digest: Digest = pins[at + s + m..at + s + m + 4].try_into().unwrap();
+    // application, or of the first child's statement.
+    let mut digest: Digest = pins[pinned..pinned + 4].try_into().unwrap();
     for (copy, values) in values.iter().enumerate() {
         for (j, chunk) in values.chunks(CHUNK).enumerate() {
-            digest = fill(row, first + j * k + copy, block(digest, chunk));
+            digest = fill(row, first + j * k + copy, block(digest, chunk, domain));
         }
     }
-    for (j, ids) in message.chunks(CHUNK).enumerate() {
+    for j in 0..blocks {
         let column = first + j * k;
         if j == 0 {
             link(
@@ -611,9 +763,19 @@ pub(super) fn step(
                 (main, 0),
                 input(column),
                 (0..4)
-                    .map(|i| (uni::compact_pin_word(at + s + m + i), i))
+                    .map(|i| (uni::compact_pin_word(pinned + i), i))
                     .collect(),
             );
+            if let Some(&(other, _)) = children.get(1) {
+                link(
+                    spec,
+                    (other, 0),
+                    input(column),
+                    (0..4)
+                        .map(|i| (uni::compact_pin_word(pinned + i), 4 + i))
+                        .collect(),
+                );
+            }
             if k > 1 {
                 link_each(
                     spec,
@@ -627,27 +789,42 @@ pub(super) fn step(
         } else {
             link_each(spec, output(column - k), input(column), k, (5, 5), carried.clone());
         }
-        link_each(
-            spec,
-            (seg, 0),
-            input(column),
-            k,
-            (program.word_vars, 5),
-            ids.iter().enumerate().map(|(i, &w)| (w, 4 + i)).collect(),
-        );
+        // Positions lead.. of the whole message are work words.
+        let from = (j * CHUNK).max(lead);
+        let to = ((j + 1) * CHUNK).min(length);
+        if from < to {
+            link_each(
+                spec,
+                (seg, 0),
+                input(column),
+                k,
+                (program.word_vars, 5),
+                (from..to)
+                    .map(|at| (message[at - lead], 4 + at - j * CHUNK))
+                    .collect(),
+            );
+        }
     }
     // Every full block has the same padding, so one row per word covers
     // them all. The last block is padded at its own length.
-    let full = message.len() / CHUNK;
+    let full = length / CHUNK;
     if full > 0 {
         for i in 4 + CHUNK..32 {
-            constants.push_xor(first, full * k, W::same(i as u32).with_const(pad(CHUNK, i)));
+            constants.push_xor(
+                first,
+                full * k,
+                W::same(i as u32).with_const(pad(CHUNK, i, domain)),
+            );
         }
     }
     if full < blocks {
-        let len = message.len() % CHUNK;
+        let len = length % CHUNK;
         for i in 4 + len..32 {
-            constants.push_xor(first + full * k, k, W::same(i as u32).with_const(pad(len, i)));
+            constants.push_xor(
+                first + full * k,
+                k,
+                W::same(i as u32).with_const(pad(len, i, domain)),
+            );
         }
     }
 
@@ -689,11 +866,15 @@ pub(super) fn step(
 
     let last = range.start + (k - 1) * stride;
     let out = tree_range.start + (rows.instances + hash0 - 1) * 32;
+    let own = p.public.len();
     for i in 0..s + m + 4 {
         let position = if i < s {
             last + p.state_out[i]
-        } else if i < s + m {
+        } else if i < s + own {
             last + p.public[i - s]
+        } else if i < s + m {
+            // Padding lives in the first lane.
+            range.start + program.padding().start + i - s - own
         } else {
             out + i - s - m
         };

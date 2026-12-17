@@ -27,7 +27,7 @@ pub(super) fn build(
     folds: &[(BinExt, BinExt)],
     shape: PathLayout,
 ) -> Result<Vec<Vec<Vec<BinDigest>>>, String> {
-    let seg = layout.id("affine").ok_or("missing affine segment")?;
+    let seg = layout.id(shape.names.affine).ok_or("missing affine segment")?;
     if layout.segment(seg).vars != 24
         || words.len() != layout.words()
         || p.stage_leaf_bits() != shape.heights

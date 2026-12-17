@@ -33,8 +33,8 @@ pub(super) fn build(
     let instances = shape.instances;
     let first = tree_base + (shape.last[2] + 1) * shape.draws;
     let tree = layout.id("tree").ok_or("missing tree segment")?;
-    let route = layout.id("route").ok_or("missing route segment")?;
-    let branches = layout.id("branches").ok_or("missing branches segment")?;
+    let route = layout.id(shape.names.route).ok_or("missing route segment")?;
+    let branches = layout.id(shape.names.branches).ok_or("missing branches segment")?;
     let k = layout.word_range(tree);
     let r = layout.word_range(route);
     let b = layout.word_range(branches);

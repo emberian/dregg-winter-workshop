@@ -100,39 +100,45 @@ impl Shape {
         .flatten()
     }
 
-    pub(super) fn union(a: &Spec, b: &Spec) -> Result<Self, String> {
-        let both = a.binext_regions.iter().chain(&b.binext_regions).map(axes);
-        let slots = both
+    /// The common schedule of the keys of one registration: two for a
+    /// chain, three with a Join key.
+    pub(super) fn union(specs: &[&Spec]) -> Result<Self, String> {
+        let first = *specs.first().ok_or("no key to normalize")?;
+        let all = specs.iter().flat_map(|s| &s.binext_regions).map(axes);
+        let slots = all
             .clone()
             .min_by_key(|r| (Reverse(r.slot), r.lane, r.seg.0))
             .ok_or("missing tail slots")?;
-        let lanes = both
+        let lanes = all
             .min_by_key(|r| (Reverse(r.lane), r.slot, r.seg.0))
             .ok_or("missing tail lanes")?;
-        let (la, lb) = (links(a), links(b));
         let mut shape = Self {
             word: vec![],
             ext: vec![],
-            links: std::array::from_fn(|j| la[j].max(lb[j])),
-            pins: a.dynamic_positions.len(),
-            fft: a.fft_gkr,
-            transcript: a.transcript.is_some(),
-            squeeze: a.squeeze.is_some(),
+            links: [0; 3],
+            pins: first.dynamic_positions.len(),
+            fft: first.fft_gkr,
+            transcript: first.transcript.is_some(),
+            squeeze: first.squeeze.is_some(),
             slots,
             lanes,
         };
-        shape.check(a)?;
-        shape.check(b)?;
-        let word = |s: &Spec| s.word_regions.iter().map(Word::outer_vars).collect();
-        shape.word = envelope(word(a), word(b));
-        let ext = |s: &Spec| {
-            s.binext_regions
+        for s in specs {
+            shape.check(s)?;
+            let l = links(s);
+            shape.links = std::array::from_fn(|j| shape.links[j].max(l[j]));
+        }
+        for s in specs {
+            let word = s.word_regions.iter().map(Word::outer_vars).collect();
+            shape.word = envelope(std::mem::take(&mut shape.word), word);
+            let ext = s
+                .binext_regions
                 .iter()
                 .map(Ext::outer_vars)
                 .chain(shape.missing(s).map(|x| x.lane))
-                .collect()
-        };
-        shape.ext = envelope(ext(a), ext(b));
+                .collect();
+            shape.ext = envelope(std::mem::take(&mut shape.ext), ext);
+        }
         if shape.word.len() + shape.ext.len() > 128
             || shape.pins > 9600
             || shape.word.iter().chain(&shape.ext).any(|&w| w >= 32)
@@ -243,7 +249,7 @@ mod tests {
         left.word_regions.push(Word::new(u, 7, 1));
         left.min_link_dims = [4, 0, 0];
         right.min_link_dims = [1, 2, 3];
-        let shape = Shape::union(&left, &right).unwrap();
+        let shape = Shape::union(&[&left, &right]).unwrap();
         let mut words = vec![0; layout.words()];
         // Outside either real tail span. Padding must never constrain it.
         words[8 * 24 + 5] = u64::MAX;
@@ -290,9 +296,9 @@ mod tests {
                 words[i] ^= 1;
             }
         }
-        assert_eq!(Shape::union(&left, &right).unwrap(), shape);
+        assert_eq!(Shape::union(&[&left, &right]).unwrap(), shape);
         assert_ne!(left.spec_digest(), right.spec_digest());
         right.dynamic_positions.push(0);
-        assert!(Shape::union(&left, &right).is_err());
+        assert!(Shape::union(&[&left, &right]).is_err());
     }
 }

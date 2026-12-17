@@ -25,8 +25,8 @@ pub(super) fn build_for(
     spec: &mut UnifiedStepSpec,
     shape: PathLayout,
 ) -> Result<(), String> {
-    let affine = layout.id("affine").ok_or("missing affine segment")?;
-    let route = layout.id("route").ok_or("missing route segment")?;
+    let affine = layout.id(shape.names.affine).ok_or("missing affine segment")?;
+    let route = layout.id(shape.names.route).ok_or("missing route segment")?;
     if layout.segment(affine).vars != 24
         || layout.segment(route).vars != 18
         || words.len() != layout.words()

@@ -68,8 +68,8 @@ pub(super) fn build_for(
             .filter(|&id| layout.segment(id).vars == vars)
             .ok_or_else(|| format!("expected {vars}-bit {name}"))
     };
-    let affine = segment("affine", 24)?;
-    let twiddles = segment("twiddles", 18)?;
+    let affine = segment(shape.names.affine, 24)?;
+    let twiddles = segment(shape.names.twiddles, 18)?;
     let depths = shape.depths;
     let steps: usize = depths.iter().sum();
     let coordinates = steps + depths.len();
