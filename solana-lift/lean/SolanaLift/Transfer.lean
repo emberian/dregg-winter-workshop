@@ -418,29 +418,30 @@ def Ran (elf : ByteArray) (s x t : List Word) : Prop :=
         Input n out.mem.input.data t x ∧
         ∀ j, ¬within64 160 j → ¬within64 10664 j → out.mem.input.data.get! j = b.get! j
 
-variable {A ι : Type} {H : Compress} {G : Combine} {k : Keys ι} {p : Play ι}
+variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {k : Keys ι} {p : Play ι}
   {e : Experiment A ι} {a : A} {f : Frame} {κ : Kind}
   {count : PanZk.Zkvm.CycleCounter.Counter} {coins : List PanZk.Zkvm.LineFold.E}
 
 /-- **A receipt of the Transfer cycle**, as the instance of
     `CycleSound.reaches_chain` at the relation of the emitted circuit: outside
     the failure event, an accepted receipt at count `n` is `n` consecutive
-    steps from the registered start; each is a successful run of the program
+    steps from a start the registration admits, rolled into the digest from
+    that start's leaf digest; each is a successful run of the program
     bytes on any serialized input holding its pre-state, and each is the
     account effect `effect` with well-formed changes.
     Undischarged premise: `Residual` (see `CycleSound`). -/
 theorem transfers (elf : ByteArray)
-    (res : Residual (Relation transferStep ports) (fun _ _ _ _ => False) H G k p e)
+    (res : Residual (Relation transferStep ports) (fun _ _ _ _ => False) L H G k p e)
     (ok : Decision k e a f κ count coins)
-    (clean : ¬ Failure A (Relation transferStep ports) (fun _ _ _ _ => False) H G k p κ
+    (clean : ¬ Failure A (Relation transferStep ports) (fun _ _ _ _ => False) L H G k p κ
       count coins) :
-    e.sfq a ∧ ∃ es : List Entry,
+    ∃ (s : List Word) (es : List Entry), e.start a s ∧
       es.length = PanZk.Zkvm.CycleCounter.value count ∧
-      Executed (Ran elf) (e.start a) es f.state ∧
-      Executed (fun s _ t => ∀ c ∈ (effect s t).changes, c.WF) (e.start a) es f.state ∧
-      rolling H es = f.digest := by
-  obtain ⟨sfq, es, len, exec, digest⟩ := reaches_chain res ok clean
-  exact ⟨sfq, es, len,
+      Executed (Ran elf) s es f.state ∧
+      Executed (fun s _ t => ∀ c ∈ (effect s t).changes, c.WF) s es f.state ∧
+      rolling H (L s) es = f.digest := by
+  obtain ⟨s, es, st, len, exec, digest⟩ := reaches_chain res ok clean
+  exact ⟨s, es, st, len,
     exec.mono (fun _ _ _ rel c _ _ ser sys cu fuel budget =>
       relation_executes rel c ser sys cu fuel budget),
     exec.mono (fun _ _ _ rel => (relation_effect rel).1), digest⟩
