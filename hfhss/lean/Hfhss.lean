@@ -64,6 +64,9 @@ import Hfhss.BonsaiBand
 import Hfhss.TrajectoryProbe
 import Hfhss.ProbeLifetime
 import Hfhss.Phase32
+import Hfhss.PackedWindow
+import Hfhss.FoldedReadout
+import Hfhss.PrefixProduct
 import Hfhss.RepeatedView
 import Hfhss.TrajectoryMargin
 import Hfhss.EquilibriumWinner
