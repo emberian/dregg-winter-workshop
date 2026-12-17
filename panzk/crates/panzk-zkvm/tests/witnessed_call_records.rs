@@ -253,13 +253,13 @@ fn one_call_opens_both_directions_and_checks_the_request_in_one_hiding_proof() {
     assert_eq!(reveals.text_commitment, value_commitment(&text_salt, "été, \\\"later\\\"".as_bytes()));
     let cats = secret_commitment(Direction::Request, &req_secret);
     let sats = secret_commitment(Direction::Response, &resp_secret);
-    check_call_statement(&run.execution.statement, (&cats, &req_records), (&sats, &resp_records), &blocks, &run.shape).unwrap();
+    check_call_statement(&prog, &run.execution.statement, (&cats, &req_records), (&sats, &resp_records), &blocks, &run.shape).unwrap();
     // Another template's layout, the secrets' commitments swapped, another stop reason, the
     // answer's commitment under another salt or another shape is not this statement.
     let mut other = blocks.clone();
     other[0][1] += 1;
     let check = |blocks: &[[u64; 4]], cats: &[u8; 32], sats: &[u8; 32], shape: &RespShape| {
-        check_call_statement(&run.execution.statement, (cats, &req_records), (sats, &resp_records), blocks, shape)
+        check_call_statement(&prog, &run.execution.statement, (cats, &req_records), (sats, &resp_records), blocks, shape)
     };
     assert!(check(&other, &cats, &sats, &run.shape).is_err());
     assert!(check(&blocks, &sats, &cats, &run.shape).is_err());
@@ -331,7 +331,7 @@ fn a_json_body_call_is_checked_in_one_hiding_proof_under_its_shape() {
     let cats = secret_commitment(Direction::Request, &req_secret);
     let sats = secret_commitment(Direction::Response, &resp_secret);
     let check = |shape: &RespShape| {
-        check_call_statement(&run.execution.statement, (&cats, &req_records), (&sats, &resp_records), &blocks, shape)
+        check_call_statement(&prog, &run.execution.statement, (&cats, &req_records), (&sats, &resp_records), &blocks, shape)
     };
     check(&RespShape::Json).unwrap();
     // A model API's shape, whatever it reveals, is not this call's statement.

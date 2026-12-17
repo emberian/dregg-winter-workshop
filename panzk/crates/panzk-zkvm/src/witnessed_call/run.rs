@@ -2,8 +2,8 @@
 //! `PanZk.WitnessedCall.Run.runBook`, `panzk-zkvm-emit witnessed-call-artifacts`).
 //!
 //! The book is the call book's regions ([`super::WITNESSED_CALL_SEMBOOK`]: its entry `call_root`
-//! at [`super::CALL_ROOT`], the response check, the call itself `call_body`), then `run_step` and
-//! the entry `run_root` ([`RUN_ROOT`]). The entry makes the row-0 calls `call_root` makes for one
+//! `call_root`, the response check, the call itself `call_body`), then `run_step` and
+//! the entry `run_root` (their ids read from the book by name, [`super::region_id`]). The entry makes the row-0 calls `call_root` makes for one
 //! call (the two automata's tables), once for the run (a book run makes one row-0 call to a region
 //! at most; Lean `row0Once`), then runs `call_body` once a call, in the order the calls are
 //! listed, and returns the hash record of `foldRoots H g [r0, .., r(n-1)]`: from the run
@@ -52,16 +52,13 @@ use panzk_zktls::pqtlsn_receipt::{PqtlsnKeccak, pqtlsn_wire::Keccak as _, statem
 
 use super::{Arena, CALL_ADVICE, CallSide, FUEL, RespShape, ResponseKind, append_call};
 use crate::sem_vm::{
-    ArenaShape, CondSClkEnvelope, HashSpongeKind, SemExecution, SemHidingPolicy, SemOutcome, SemVmError, SemVmProgram,
+    ArenaShape, CondSClkEnvelope, SemEffect, HashSpongeKind, SemExecution, SemHidingPolicy, SemOutcome, SemVmError, SemVmProgram,
     SemVmStatement,
 };
 use dsig_binfield::BinZkProfile;
 
 /// The book (Lean `PanZk.WitnessedCall.Run.runBook`).
 pub const WITNESSED_RUN_SEMBOOK: &[u8] = include_bytes!("../../artifacts/sem_vm/witnessed_run.sembook");
-
-/// The entry region `run_root` (Lean `runEntry callBook`, `runBook_ids`).
-pub const RUN_ROOT: u64 = 49;
 
 const SPONGE: HashSpongeKind = HashSpongeKind::TurboShake12;
 
@@ -321,6 +318,8 @@ pub fn committed_runs(blocks: &[[u64; 4]]) -> Result<u64, SemVmError> {
 pub struct RunEnvelope {
     pub params: RunParams,
     pub calls: u64,
+    /// The run book's entry `run_root`, read from the book.
+    pub entry: u64,
     /// The cells of every run's arena under this envelope before the book runs: tables, advice,
     /// each call's area, then zero cells. Even, so the hash records the run allocates follow it
     /// two cells apart.
@@ -340,6 +339,10 @@ impl RunEnvelope {
             return Err(SemVmError::InvalidProgram(format!("run parameters out of range: {calls} calls, {params:?}")));
         }
         let mut region_lane_vars = Vec::with_capacity(prog.regions().len());
+        // The one-block hashes and the allocated cells the run makes, at most: each region's lanes
+        // times the hash ports and the allocated cells its emitted program holds (an allocation of
+        // `n` cells is aligned to `n`, so it takes at most `2 n - 1` cells).
+        let (mut hashes, mut alloc_cells) = (0u64, 0u64);
         for r in prog.regions() {
             let lanes = match (call_lanes(&r.name, params), per_run_lanes(&r.name, calls)) {
                 (Some(n), None) => calls * n,
@@ -347,6 +350,13 @@ impl RunEnvelope {
                 _ => return Err(SemVmError::InvalidProgram(format!("the run envelope has no bound for region {}", r.name))),
             };
             region_lane_vars.push(log2_ceil(lanes));
+            for e in &r.effects {
+                match e {
+                    SemEffect::Hash(_) => hashes += lanes,
+                    SemEffect::Alloc { cells, .. } => alloc_cells += lanes * (2 * cells.len() as u64 - 1),
+                    _ => {}
+                }
+            }
         }
         let b = CallBounds::of(params);
         // A call's area (`append_call`): four advice cells; per direction (`append_direction`)
@@ -387,17 +397,11 @@ impl RunEnvelope {
             + response_cells
             + 3;
         let arena_cells = (CALL_ADVICE + 3 + calls + calls * call_cells).next_multiple_of(2);
-        let allocations = 1 + calls * call_allocations(params.committed_runs, RespShape::MOST_ALLOCATIONS);
-        let mut log_k = log2_ceil(2 * (arena_cells + 2 * allocations));
+        let mut log_k = log2_ceil(2 * (arena_cells + alloc_cells));
         log_k += log_k % 2;
-        // One-block hashes: two a chunk (`chunkSrc`), one a record (`recEndSrc`), one a direction
-        // (`rootSrc`), three a call (`callBodySrc`) and two its shape (`shapeModelSrc`,
-        // `shapeJsonSrc`), one for the layout's header, one a literal
-        // row, two a run (`checkProgR`, `litsProg`, `runsProg`), one a call's fold (`stepProg`).
-        let hashes = calls * (2 * b.ct_chunks + b.records + 2 + 5 + 1 + b.lit_rows + 2 * params.request_runs + 1);
         let envelope = CondSClkEnvelope::new(region_lane_vars, Some(ArenaShape { log_k }), Some(log2_ceil(hashes).max(1)));
         envelope.to_trace_shape(prog)?;
-        Ok(RunEnvelope { params: *params, calls, arena_cells, envelope })
+        Ok(RunEnvelope { params: *params, calls, entry: super::region_id(prog, "run_root", 0)?, arena_cells, envelope })
     }
 
     /// The hiding policy a run under this envelope is proved and verified with.
@@ -437,7 +441,7 @@ impl RunEnvelope {
         }
         let committed = layouts.iter().map(|l| committed_runs(l)).collect::<Result<Vec<_>, _>>()?;
         Ok(SemVmStatement {
-            entry_region: RUN_ROOT,
+            entry_region: self.entry,
             arg0: CALL_ADVICE,
             arg1: self.calls,
             fuel_limit: FUEL,
@@ -506,7 +510,7 @@ pub fn execute_run(
         )));
     }
     ar.0.resize(2 * envelope.arena_cells as usize, 0);
-    let exec = prog.execute(RUN_ROOT, CALL_ADVICE, envelope.calls, FUEL, [0; 4], ar.0)?;
+    let exec = prog.execute(envelope.entry, CALL_ADVICE, envelope.calls, FUEL, [0; 4], ar.0)?;
     envelope.check_fits(prog, &exec)?;
     Ok((exec, reveals))
 }
