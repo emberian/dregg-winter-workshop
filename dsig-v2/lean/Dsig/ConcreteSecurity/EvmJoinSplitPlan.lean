@@ -39,8 +39,9 @@ theorem quarterResearchChecks : quarterResearchRows.all (fun r =>
 theorem quarterResearchOpening (r : Row) (hr : r ∈ quarterResearchRows) :
     r.OpeningSound ∧ r.soundness ≤ Frac.twoNeg 128 := by
   have h := List.all_eq_true.mp quarterResearchChecks r hr
-  simp only [Row.levelOk, Bool.and_eq_true, decide_eq_true_eq] at h
-  exact ⟨Row.openingSound_of_bounds h.1.1.2.1 h.2, h.1.1.2.2⟩
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+  exact ⟨Row.openingSound_of_bounds (Row.rbr_le_of_levelOk h.1.1.2) h.2,
+    Row.soundness_le_of_levelOk h.1.1.2⟩
 
 #assert_std_axioms quarterResearchOpening
 

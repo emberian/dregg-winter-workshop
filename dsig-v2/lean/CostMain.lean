@@ -1,10 +1,14 @@
 import Dsig.Cost.Hiding
+import Dsig.Cost.PlanTable
 
 /-!
 `cost-model`: the Lean cost model of the proof system, run compiled.
 
 * `cost-model rows`: sizes every pinned `BinPcs` row again from its shape (`sizeRow`) and prints
   each row that differs; the acceptance test of the sizer.
+* `cost-model plan-table-write`: writes the transparent plan table (`Dsig.Cost.PlanTable`) from
+  the measurement table, both `crates/dsig-binfield/src/pcs_plan_rows.rs` and
+  `Dsig/ConcreteSecurity/BinPcsShipped.lean`; run from `dsig-v2/lean`.
 * `cost-model hiding [from] [to]`: per size and target, the hiding plan of today (the transparent
   row) and the best valid hiding plan for each first fold `5..8`: data bits, expected opening
   bytes at one claim, the row.
@@ -12,9 +16,7 @@ import Dsig.Cost.Hiding
 
 open Dsig.Cost Dsig.ConcreteSecurity.BinPcsPlan
 
-def targetName : Target → String
-  | .classical128 => "c"
-  | .qrom128 => "q"
+def targetName (t : Target) : String := t.code
 
 def candLine (c : Candidate) : String :=
   s!"{c.dataBits}\t{c.bytes.round.toUInt64}\t{c.plan.opening.row.line}"
@@ -57,13 +59,9 @@ def hidingRowsCmd (lo hi : Nat) : IO UInt32 := do
         IO.println s!"{n}\t{targetName t}\t{c.dataBits}\t{cap}\t{c.bytes.round.toUInt64}\t{nowS}\t{c.plan.opening.row.line}"
   return 0
 
-def targetCtor : Target → String
-  | .classical128 => ".classical128"
-  | .qrom128 => ".qrom128"
+def targetCtor : Target → String := PlanTable.leanTarget
 
-def targetRust : Target → String
-  | .classical128 => "Classical128"
-  | .qrom128 => "Qrom128"
+def targetRust : Target → String := PlanTable.rustTarget
 
 def rowLean (r : Row) : String :=
   s!"⟨{r.bitVars}, {targetCtor r.target}, {r.logInvRate}, {r.folds}, {r.finalVars}, {r.powBits}, {r.agreement}, {r.mcaM}, {r.mcaD}, {r.queries}⟩"
@@ -202,7 +200,19 @@ def bestCmd (lo hi : Nat) (t : Target) (rate : Nat) (pows : List Nat) : IO UInt3
 
 def parseTarget : String → Target
   | "q" => .qrom128
+  | "q148" => .qrom148
   | _ => .classical128
+
+def planTableWriteCmd : IO UInt32 := do
+  let src ← IO.FS.readFile "../crates/dsig-binfield/examples/binpcs_plan_table.tsv"
+  match PlanTable.table (PlanTable.parseMeasurements src) with
+  | .error e => IO.eprintln e; return 1
+  | .ok rows =>
+    IO.FS.writeFile "../crates/dsig-binfield/src/pcs_plan_rows.rs" (PlanTable.rustModule rows)
+    IO.FS.writeFile "Dsig/ConcreteSecurity/BinPcsShipped.lean" (PlanTable.leanModule rows)
+    for c in rows do IO.println c.note
+    IO.println s!"wrote {rows.length} rows"
+    return 0
 
 def main (args : List String) : IO UInt32 := do
   match args with
@@ -211,5 +221,6 @@ def main (args : List String) : IO UInt32 := do
   | ["hiding", a, b] => hidingCmd a.toNat! b.toNat!
   | ["hiding-rows", a, b] => hidingRowsCmd a.toNat! b.toNat!
   | ["hiding-rows-write"] => hidingRowsWriteCmd 18 39
+  | ["plan-table-write"] => planTableWriteCmd
   | "best" :: a :: b :: t :: rate :: pows => bestCmd a.toNat! b.toNat! (parseTarget t) rate.toNat! (pows.map String.toNat!)
-  | _ => IO.eprintln "usage: cost-model rows | hiding [from to] | hiding-rows from to | hiding-rows-write | best from to c|q rate pow..."; return 2
+  | _ => IO.eprintln "usage: cost-model rows | plan-table-write | hiding [from to] | hiding-rows from to | hiding-rows-write | best from to c|q rate pow..."; return 2
