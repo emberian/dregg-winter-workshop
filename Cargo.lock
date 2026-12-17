@@ -2321,6 +2321,7 @@ dependencies = [
 name = "dsig-circle-p256"
 version = "0.1.0"
 dependencies = [
+ "blst",
  "dsig-binfield",
  "dsig-field",
 ]

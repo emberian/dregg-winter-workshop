@@ -192,6 +192,102 @@ fn measure_secp256k1_batch() {
     }
 }
 
+/// The process's peak resident set so far (`VmHWM`, Linux), for the BLS measurement's lines.
+fn peak_rss() -> String {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| s.lines().find(|l| l.starts_with("VmHWM:")).map(|l| l["VmHWM:".len()..].trim().to_string()))
+        .unwrap_or_else(|| "n/a".into())
+}
+
+/// BLS12-381 aggregate verification (`dsig_circle_p256::bls12381`): the key batch at each `n` in
+/// `BLS_N` (default `512,1000`; 512 reads `circuits/bls_keys_sepolia.wit`, the Sepolia committee
+/// with its participation bits, 1000 reads `circuits/bls_keys_1000.wit`, both written by
+/// `lake exe sidecar-emit` and not committed), chained to the last copy's sum; the pairing proof
+/// of the Sepolia aggregate; and at 512 both together through `BlsAggregate`, the pairing's `apk`
+/// the key chain's end. Prove and verify times, proof bytes, the peak resident set so far.
+#[test]
+#[ignore = "measurement"]
+fn measure_bls12381_aggregate() {
+    use dsig_circle_p256::bls12381::{BlsAggregate, CHAIN_OUTS, key_batch, pairing, parse_witnesses};
+    use dsig_circle_p256::fields::{FpBls381, FpBls381Ext2};
+    use dsig_circle_p256::sidecar::Sidecar;
+
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("circuits");
+    let pairing_wit = include_bytes!("../circuits/bls_pairing_sepolia.wit");
+
+    fn timed<B: dsig_circle_p256::PrimeField, S: dsig_circle_p256::Scalar<Base = B>>(
+        label: &str,
+        sc: &Sidecar<B>,
+        copies: &[Vec<B>],
+        fin: &[B],
+    ) {
+        let mut rng = XofRng::from_seed([0x42; 32]);
+        let t1 = Instant::now();
+        let (pubs, proof) = sc.prove_chained::<S>(copies, fin, &mut rng).unwrap();
+        let prove = t1.elapsed().as_secs_f64() * 1e3;
+        let t2 = Instant::now();
+        sc.verify_chained(&pubs, fin, &proof).unwrap();
+        let verify = t2.elapsed().as_secs_f64() * 1e3;
+        println!(
+            "bls12381 {label:8} {:12} n={:5}: log_deg {:2} | prove {prove:9.1} ms | verify {verify:8.1} ms | {:9} B | peak RSS {}",
+            sc.params.profile.name(),
+            copies.len(),
+            sc.params.log_deg,
+            proof.byte_len(&sc.params),
+            peak_rss(),
+        );
+    }
+
+    fn run<S: dsig_circle_p256::Scalar<Base = FpBls381>>(
+        profile: CircleP256Profile,
+        dir: &std::path::Path,
+        pairing_wit: &[u8],
+    ) {
+        let psc = pairing::<S>(profile).unwrap();
+        let pcopies = parse_witnesses(pairing_wit, psc.circuit.in_size).unwrap();
+        timed::<FpBls381, S>("pairing", &psc, &pcopies, &[]);
+        for n in batch_sizes("BLS_N") {
+            let file = match n {
+                512 => "bls_keys_sepolia.wit",
+                1000 => "bls_keys_1000.wit",
+                _ => {
+                    println!("bls12381 keys n={n}: no input vector (512 and 1000 are emitted), skipped");
+                    continue;
+                }
+            };
+            let Ok(bytes) = std::fs::read(dir.join(file)) else {
+                println!("bls12381 keys n={n}: circuits/{file} is absent (lake exe sidecar-emit writes it), skipped");
+                continue;
+            };
+            let sc = key_batch::<S>(n, profile).unwrap();
+            let copies = parse_witnesses(&bytes, sc.circuit.in_size).unwrap();
+            assert_eq!(copies.len(), n);
+            let fin: Vec<FpBls381> = CHAIN_OUTS.iter().map(|&s| copies[n - 1][s - 1]).collect();
+            timed::<FpBls381, S>("keys", &sc, &copies, &fin);
+            if n == 512 {
+                let agg = BlsAggregate { keys: sc, pairing: pairing::<S>(profile).unwrap() };
+                let mut rng = XofRng::from_seed([0x42; 32]);
+                let t1 = Instant::now();
+                let (public, proof) = agg.prove::<S>(&copies, &pcopies[0], &mut rng).unwrap();
+                let prove = t1.elapsed().as_secs_f64() * 1e3;
+                let t2 = Instant::now();
+                agg.verify(&public, &proof).unwrap();
+                let verify = t2.elapsed().as_secs_f64() * 1e3;
+                let bytes = proof.keys.byte_len(&agg.keys.params) + proof.pairing.byte_len(&agg.pairing.params);
+                println!(
+                    "bls12381 both     {:12} n={n:5}: prove {prove:9.1} ms | verify {verify:8.1} ms | {bytes:9} B | peak RSS {}",
+                    profile.name(),
+                    peak_rss(),
+                );
+            }
+        }
+    }
+
+    run::<FpBls381>(CircleP256Profile::Everyday80, &dir, pairing_wit);
+    run::<FpBls381Ext2>(CircleP256Profile::Standard128, &dir, pairing_wit);
+}
+
 fn limbs<const N: usize>(name: &str, l: [u64; N]) -> String {
     let parts: Vec<String> = l.iter().map(|x| format!("0x{x:016x}")).collect();
     format!("        {name}: [{}],\n", parts.join(", "))
