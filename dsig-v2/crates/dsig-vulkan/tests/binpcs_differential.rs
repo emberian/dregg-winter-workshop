@@ -514,3 +514,43 @@ fn prefix_binpcs_l36_l45_l64_transparent_hiding_and_split_bit_exact_parity() {
     verify_prefix_split(&split_plan, da_rows, &gpu_com, &claims, &gpu_sp_pf, &mut BinTranscript::new(b"diff-split"))
         .expect("CPU verify_prefix_split accepts GPU split proof");
 }
+
+/// A forest opening ([`pcs::forest`]) of two and four tables with one to three claims each: the
+/// receiver accepts it, and the digest of its bytes is printed (`forest digest`) so a change of
+/// the prover can be held to the bytes before it.
+#[test]
+fn forest_opening_bytes() {
+    use dsig_binfield::pcs::forest;
+    let mut rng = SplitMix64::new(0xF0_4E57_6D);
+    for (params, counts) in [
+        (BinPcsParams::new_with_schedule(19, 2, vec![4, 2], 7, BinTarget::Classical128, 0).unwrap(), vec![1usize, 2]),
+        (BinPcsParams::new_with_schedule(16, 3, vec![2, 2], 6, BinTarget::Classical128, 8).unwrap(), vec![2, 1, 3, 1]),
+        (BinPcsParams::new_with_schedule(22, 3, vec![6, 3], 7, BinTarget::Classical128, 0).unwrap(), vec![2, 1]),
+    ] {
+        let words: Vec<Vec<u64>> =
+            counts.iter().map(|_| (0..1usize << params.word_vars).map(|_| rng.next_u64()).collect()).collect();
+        let claims: Vec<Vec<(Vec<BinExt>, BinExt)>> = words
+            .iter()
+            .zip(&counts)
+            .map(|(w, &c)| {
+                (0..c)
+                    .map(|_| {
+                        let z: Vec<BinExt> = (0..params.bit_vars).map(|_| rand_ext(&mut rng)).collect();
+                        let v = mle_eval_bits(w, &z);
+                        (z, v)
+                    })
+                    .collect()
+            })
+            .collect();
+        let claim_refs: Vec<&forest::Claims> = claims.iter().map(|c| &c[..]).collect();
+        let committed: Vec<_> = words.iter().map(|w| pcs::commit(&params, w)).collect();
+        let roots: Vec<_> = committed.iter().map(|(c, _)| c.clone()).collect();
+        let states: Vec<_> = committed.iter().map(|(_, s)| s).collect();
+        let proof = forest::open(&params, &states, &claim_refs, false, &mut BinTranscript::new(b"forest-diff")).unwrap();
+        forest::verify(&params, &roots, &claim_refs, &proof, false, &mut BinTranscript::new(b"forest-diff"))
+            .expect("the receiver accepts the forest opening");
+        let bytes = proof.to_bytes();
+        let digest = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+        eprintln!("forest digest {} tables 2^{} bits: {} B {digest:016x}", counts.len(), params.bit_vars, bytes.len());
+    }
+}
