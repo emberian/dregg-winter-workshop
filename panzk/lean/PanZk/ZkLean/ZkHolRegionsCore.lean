@@ -53,7 +53,11 @@ private def prodProjToApp (e : Lean.Expr) : MetaM Lean.Expr :=
 /-- `sop_prune_lets_lit` for the region wires only: unfolds the `v<n>` let wires of `sop_bvcgen` in
 every hypothesis and the goal and clears them, keeping the `let` abbreviations a region proof
 introduces (`w0`, `ar`, ...) in scope and folded; pair projections come out as `Prod.fst` /
-`Prod.snd` applications; then literal shifts are reduced as `sop_prune_lets_lit` does. -/
+`Prod.snd` applications; then literal shifts are reduced as `sop_prune_lets_lit` does.
+
+Once no declaration mentions a wire, the wires leave the context together (one new goal over the
+context without them), not one `tryClear` each: each of those scans every later declaration, which
+over a region's thousand wires is quadratic. -/
 elab "sop_prune_wires" : tactic => withMainContext do
   let lctx ← getLCtx
   let wires := lctx.foldl (init := #[]) fun acc decl =>
@@ -66,8 +70,23 @@ elab "sop_prune_wires" : tactic => withMainContext do
       if ty' != ty then goal ← goal.replaceLocalDeclDefEq decl.fvarId ty'
   let tgt ← instantiateMVars (← goal.getType)
   goal ← goal.replaceTargetDefEq (← prodProjToApp (← zetaDeltaFVars tgt wires))
-  for fid in wires.reverse do
-    goal ← goal.tryClear fid
+  let wireSet : FVarIdSet := wires.foldl (·.insert ·) {}
+  goal ← goal.withContext do
+    let lctx' := wires.foldl (fun l f => l.erase f) (← getLCtx)
+    let tgt ← instantiateMVars (← goal.getType)
+    let mut free := !tgt.hasAnyFVar wireSet.contains
+    for d in lctx' do
+      if free then
+        let ty ← instantiateMVars d.type
+        let val ← d.value?.mapM instantiateMVars
+        free := !ty.hasAnyFVar wireSet.contains &&
+          !((val.map (·.hasAnyFVar wireSet.contains)).getD false)
+    if free then
+      let g ← mkFreshExprMVarAt lctx' (← getLocalInstances) tgt .syntheticOpaque (← goal.getTag)
+      goal.assign g
+      pure g.mvarId!
+    else
+      wires.foldrM (fun fid g => g.tryClear fid) goal
   replaceMainGoal [goal]
   evalTactic (← `(tactic| try dsimp only [shiftOp_srl, shiftOp_sll] at *))
   evalTactic (← `(tactic|
@@ -76,7 +95,8 @@ elab "sop_prune_wires" : tactic => withMainContext do
 /-- `sop_fire` for guard facts stated over a proof's `let` abbreviations: each hypothesis that
 mentions a non-wire `let` gets a copy with those abbreviations unfolded (pair projections as
 applications), so `sop_fire` can match it against guards that `sop_prune_wires` unfolded; the
-copies are cleared afterwards. -/
+copies are cleared afterwards. Only hypotheses of the shapes `sop_fire` reads are copied:
+equations, disequalities, negations, orders and implications. -/
 elab "sop_fire_zeta" : tactic => withMainContext do
   let lctx ← getLCtx
   let abbrevs := lctx.foldl (init := #[]) fun acc decl =>
@@ -87,7 +107,10 @@ elab "sop_fire_zeta" : tactic => withMainContext do
   for decl in lctx do
     if !decl.isImplementationDetail && !decl.isLet then
       let ty ← instantiateMVars decl.type
-      if (← isProp ty) && ty.hasAnyFVar (fun f => abbrevs.contains f) then
+      let read := ty.isAppOfArity ``Eq 3 || ty.isAppOfArity ``Ne 3 || ty.isAppOfArity ``Not 1 ||
+        ty.isAppOfArity ``LT.lt 4 || ty.isAppOfArity ``LE.le 4 ||
+        (ty.isForall && !ty.bindingBody!.hasLooseBVars)
+      if read && ty.hasAnyFVar (fun f => abbrevs.contains f) && (← isProp ty) then
         let ty' ← prodProjToApp (← zetaDeltaFVars ty abbrevs)
         if ty' != ty then
           let g ← goal.assert `hzeta ty' (mkFVar decl.fvarId)
