@@ -55,7 +55,7 @@ export function mountEthereum(view: HTMLElement) {
       const link = document.createElement("a");
       link.href = "#image/" + encodeURIComponent(stepId(i));
       link.append(label(journey[i]!, "b"), label(num(step.gasUsed) + " gas", "code"));
-      link.title = "Inspect block " + num(step.block) + " in Image";
+      link.title = "Inspect block " + num(step.block) + " in its walkthrough";
       return link;
     }));
   }).catch(() => {

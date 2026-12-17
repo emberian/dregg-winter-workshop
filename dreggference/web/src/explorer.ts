@@ -118,13 +118,13 @@ export function mountExplorer(root: HTMLElement, signature = TRANSFER) {
       const a = document.createElement("a");
       a.href = "#image/" + encodeURIComponent(item.id) + (offset === undefined ? "" : "/" + offset);
       a.textContent = label;
-      a.title = "Inspect in Image · " + item.title;
+      a.title = "Open walkthrough · " + item.title;
       return a;
     };
     el("open-image").hidden = !projected;
     root.querySelector<HTMLElement>(".proof-links")!.hidden = !projected;
     if (projected) {
-      el("open-image").replaceChildren(objectLink("", "Open in Image"));
+      el("open-image").replaceChildren(objectLink("", "Open walkthrough"));
       const activity = el("activity-link") as HTMLAnchorElement;
       // Activity indexes a limited window on the current pool. The archive
       // includes an older deployment, and file imports stay local.

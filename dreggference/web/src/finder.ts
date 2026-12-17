@@ -5,18 +5,20 @@ const input=modal.querySelector<HTMLInputElement>("input")!;
 const results=modal.querySelector<HTMLElement>("#jump-results")!;
 const status=modal.querySelector<HTMLElement>("[role=status]")!;
 const trigger=document.querySelector<HTMLButtonElement>("#find-page")!;
-const recordCounts=document.querySelectorAll("[data-w-count]");
 let loading:Promise<typeof import("./destinations")>|undefined;
 let index: Destination[] = [], visible:Destination[] = [], pos=0;
 const normal=(s:string)=>s.normalize("NFKD").toLowerCase().replace(/[^a-z0-9]+/g," ").trim();
 function catalog(){
   return loading ??= import("./destinations").then(m=>{
-    recordCounts.forEach((el,i)=>el.textContent=String(m.counts[i]));
     index=m.destinations;
     return m;
   }).catch(e=>{loading=undefined;throw e});
 }
-export function warmWorkshop(){void catalog().catch(()=>{});}
+// Fill the section tabs' counts once the directory has loaded.
+export function warmWorkshop(){
+  void catalog().then(m=>document.querySelectorAll<HTMLElement>("[data-w-count]")
+    .forEach(el=>el.textContent=String(m.counts[Number(el.dataset.wCount)]??""))).catch(()=>{});
+}
 function setPos(i:number){
   if(!visible.length){input.removeAttribute("aria-activedescendant");return;}
   results.children[pos]?.removeAttribute("aria-selected");
@@ -29,8 +31,8 @@ function setPos(i:number){
   if(bottom>0)results.scrollTop+=bottom;
   else if(top<0)results.scrollTop+=top;
 }
-const defaults=["sepolia","buy/ethereum","lab/exchange","image/inference","image/inference/simd","image/inference/gpu",
-  "image/history","lab/prover","lab/roles/projection","protocol","protocol/recover","swap"];
+const defaults=["home","wallet","buy","verify","agent","verify/finality","explorer","image/inference",
+  "lab/roles/projection","lab/prover","protocol","protocol/recover"];
 function render(){
   const q=normal(input.value);
   const words=q.split(" ");

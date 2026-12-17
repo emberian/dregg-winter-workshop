@@ -148,7 +148,7 @@ export function mountInferenceReceipt(root: HTMLElement): void {
   };
   show(publishedInference, "Recorded run");
   const check = document.createElement("a");
-  check.href = "#activity/receipts";
+  check.href = "#verify";
   check.textContent = "Check a receipt from the native market";
   root.append(check);
   const panel = document.createElement("section");

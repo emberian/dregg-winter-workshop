@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="referrer" content="no-referrer" />
-    <title>Ethereum explorer · DreggFi</title>
+    <title>Ethereum proofs · DreggFi</title>
     <script type="module">
       const run = location.hash.slice(1).replace(/^ethereum\/?/, "");
       location.replace("/#ethereum" + (/^[a-z0-9-]+$/.test(run) ? "/" + run : ""));
@@ -14,20 +14,21 @@
     <div class="evm-desk">
       <section class="evm-public" aria-label="Public testnet">
         <div class="evm-row">
-          <h1>Ethereum Sepolia</h1>
+          <h1>Ethereum proofs</h1>
           <nav aria-label="Sepolia">
-            <a href="#image/sepolia">Payment in Image</a>
+            <a href="#image/sepolia">Walkthrough</a>
             <a href="#activity/ethereum">Recent activity</a>
             <a href="#sepolia">Open wallet</a>
           </nav>
         </div>
-        <p>Archived wallet test · Alice deposits 200 wei. The two test wallets withdraw 150 and 50 wei to the same public address.</p>
-        <nav id="evm-public-calls" aria-label="Inspect a Sepolia call in Image"></nav>
+        <p>The verifier contracts check each payment proof on chain. Below: an archived wallet test on Ethereum Sepolia,
+          in which Alice deposits 200 wei and two test wallets withdraw 150 and 50 wei to the same public address.</p>
+        <nav id="evm-public-calls" aria-label="Open a Sepolia call in its walkthrough"></nav>
       </section>
       <div class="evm-title">
         <div>
-          <h2>Local verifier benchmarks</h2>
-          <p>Recorded on Osaka Anvil · Chain 31337 · Synthetic funds</p>
+          <h2>Verifier costs on a local chain</h2>
+          <p>Measured on a local Anvil node (Osaka rules, chain 31337) with synthetic funds, not on Sepolia.</p>
         </div>
         <a id="evm-download" class="evm-button" download>
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1v9m-4-4 4 4 4-4M2 10v4h12v-4"/></svg>

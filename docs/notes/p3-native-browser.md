@@ -35,8 +35,8 @@ It runs without an RPC. To package these modules with the site, keep
 `DREGGFI_EVM_P3=1` exported and run the normal web build with
 `DREGGFI_WASM_OUT` unset. Without it the build makes the standard modules
 without S03, which cannot fund or spend through this Ethereum wallet.
-Setting `VITE_ETHEREUM_DEPLOYMENT_SHA256` in the build environment
-requires `DREGGFI_EVM_P3=1`.
+The site build pins `public/ethereum-deployment.json` by its SHA-256 and
+checks it against the network description (`dreggference/web/scripts/site-deployment.ts`).
 
 The combined build selects the Rust libraries reported by that Cargo
 invocation. It checks both program keys, the selected threading modes and

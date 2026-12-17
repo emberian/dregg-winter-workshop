@@ -55,7 +55,7 @@ try {
   const text = async selector => (await page.locator(selector).textContent()).trim();
   async function checkReceipt(source, trust) {
     await page.locator('[data-r1-receipt][data-state="verified"] #receipt-r1-result').waitFor();
-    await privateRoute("#activity/receipts");
+    await privateRoute("#verify");
     assert((await text("#receipt-r1-source")).includes(source), "unexpected source");
     assert((await text("#receipt-r1-trust")).includes(trust), "unexpected trust statement");
     assert.equal(await text("#receipt-r1-key"), envelope.public_key);
@@ -97,7 +97,7 @@ try {
   const bytes = Buffer.concat(parts);
   assert.deepEqual(JSON.parse(bytes.toString("utf8")), envelope);
   await file.delete();
-  const handoff = page.getByRole("button", { name: "View in Activity" });
+  const handoff = page.getByRole("button", { name: "Check in Verify" });
   await handoff.focus();
   await handoff.press("Enter");
   await checkReceipt("Recorded example", "Example key matched");
@@ -152,7 +152,7 @@ try {
   await page.reload();
   await page.locator("#receipt-r1").click();
   await emptyPanel();
-  await privateRoute("#activity/receipts");
+  await privateRoute("#verify");
   console.log((offline ? "Offline" : "Served") +
     " R1 Compute → Activity, export and reimport, issuer pin and cleanup passed on mobile and desktop.");
 } finally {

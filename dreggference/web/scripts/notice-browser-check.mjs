@@ -58,7 +58,7 @@ try {
   const verify = page.getByRole("button", { name: "Verify receipt" });
   async function clean() {
     await page.getByRole("heading", { name: "Check a receipt", level: 1 }).waitFor();
-    assert(new URL(page.url()).hash === "#activity/receipts");
+    assert(new URL(page.url()).hash === "#verify");
     assert(await panel.getAttribute("data-notice-state") === "idle");
     assert(await status.getAttribute("role") === "status");
     assert(await digest.inputValue() === "");
@@ -73,13 +73,13 @@ try {
   const audit = async () => {
     await page.goto(new URL("#protocol/inference/full", base).href);
     await page.getByRole("button", { name: "Audit report" }).click();
-    await page.locator("#protocol-view a[href='#activity/receipts']").click();
+    await page.locator("#protocol-view a[href='#verify']").click();
   };
   if (offline && process.env.FI_DIRECT) await page.goto(base.href);
   else if (offline) await audit();
   else {
     await page.goto(new URL("#activity", base).href);
-    await page.locator("#pool-view a[href='#activity/receipts']").click();
+    await page.locator("#pool-view a[href='#verify']").click();
   }
   await clean();
   await fits();
@@ -144,7 +144,7 @@ try {
     await page.locator("#find-page").click();
     const search = page.locator("#df-jump input");
     await search.fill("receipt");
-    await page.locator("#jump-results a[href='#activity/receipts']").click();
+    await page.locator("#jump-results a[href='#verify']").click();
   }
   await clean();
   await fits();

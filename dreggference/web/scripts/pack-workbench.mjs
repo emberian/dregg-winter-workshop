@@ -5,6 +5,7 @@ import { readFileSync, statSync, writeFileSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
+import { SITE_MODULE, descriptionPath, siteModule } from "./site-deployment.ts";
 
 const path = process.argv[2];
 if (!path || (process.argv[3] && !["--finality", "--receipts", "--native"].includes(process.argv[3])))
@@ -29,7 +30,7 @@ if (attach) {
 }
 const entry = process.argv[3] === "--finality"
   ? 'if (!location.hash) location.replace("#protocol/interchain/sol-eth-paid/finality/mainnet");'
-  : process.argv[3] === "--receipts" ? 'if (!location.hash) location.replace("#activity/receipts");'
+  : process.argv[3] === "--receipts" ? 'if (!location.hash) location.replace("#verify");'
   : process.argv[3] === "--native" ? 'if (!location.hash) location.replace("#buy/native");' : "";
 const file = resolve(path);
 process.chdir(fileURLToPath(new URL("../", import.meta.url)));
@@ -45,6 +46,7 @@ const archive = Object.fromEntries(
     "dregg_notice.wasm",
     "dregg_history.wasm",
     "dregg_finality.wasm",
+    "finality/sepolia-2026-12-17.json",
     "finality/mainnet.json",
     "finality/paid.bin",
     "finality/run10.bin",
@@ -73,6 +75,18 @@ const { outputFiles } = await build({
   format: "iife",
   target: "es2022",
   plugins: [
+    {
+      // The deployment the hosted site is built for (VITE_DREGG_NETWORK, default devnet).
+      name: "dregg-site",
+      setup(builder) {
+        builder.onResolve({ filter: /^virtual:dregg-site$/ }, () => ({ path: SITE_MODULE, namespace: "dregg-site" }));
+        builder.onLoad({ filter: /.*/, namespace: "dregg-site" }, async () => ({
+          contents: await siteModule(descriptionPath(".", process.env.VITE_DREGG_NETWORK || "devnet"), "public",
+            async file => readFileSync(file)),
+          loader: "js",
+        }));
+      },
+    },
     {
       name: "tab-program",
       setup(builder) {
@@ -109,10 +123,10 @@ const content = `<!doctype html>
   <header class="df-top"><div class="df-top-inner">
     <a class="df-brand" href="#protocol"><img src="${icon}" width="30" height="30" alt="">DreggFi</a>
     <nav class="df-nav" aria-label="Main">
-      <a href="#protocol">Workshop</a>
+      <a href="#protocol">Recorded runs</a>
       <a href="#buy">Compute</a>
-      <a href="#network">Network</a>
-      <a href="#activity/receipts">Receipts</a>
+      <a href="#verify">Verify</a>
+      <a href="#network">Deployment</a>
     </nav>
     <div class="df-end">${appearance}Offline edition</div>
   </div></header>
@@ -124,9 +138,9 @@ const content = `<!doctype html>
   </main>
   <footer class="df-footer">
     <span>DreggFi · Recorded runs and local tools</span>
-    <nav><a href="https://fi-demo.dregg.pro/#wallet" target="_blank" rel="noopener">Devnet wallet ↗</a>
-    <a href="https://fi-demo.dregg.pro/#explorer" target="_blank" rel="noopener">Explorer ↗</a>
-    <a href="https://fi-demo.dregg.pro/#lab" target="_blank" rel="noopener">Lab ↗</a></nav>
+    <nav><a href="https://fi-demo.dregg.pro/#home" target="_blank" rel="noopener">Live demo ↗</a>
+    <a href="https://fi-demo.dregg.pro/#wallet" target="_blank" rel="noopener">Wallet ↗</a>
+    <a href="https://fi-demo.dregg.pro/#lab" target="_blank" rel="noopener">Workshop ↗</a></nav>
   </footer>
   <script>${entry}window.DREGG_FILES=${JSON.stringify(archive)};${outputFiles[0].text}</script>
 </body>

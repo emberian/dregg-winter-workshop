@@ -61,7 +61,7 @@ try {
   }
   await page.goto(url + "/" + steps[1].tx);
   await detail.getByText(steps[1].tx).waitFor();
-  assert.equal(await page.locator("#settlement-chain").inputValue(), "ethereum");
+  assert.equal(await page.locator('.df-tabs a[aria-current="page"]').textContent(), "Ethereum Sepolia");
   assert.equal(await rows.count(), 5);
   assert.match(await rows.first().innerText(), /Included/);
   assert.match(await rows.nth(1).innerText(), /Safe/);
@@ -86,25 +86,17 @@ try {
   assert.equal(await rows.count(), 0);
   assert.equal(requests.length, reads);
 
-  // The image picker uses pushState to preserve the player. The next page
-  // should follow its network, while local computations keep the current one.
+  // The image picker uses pushState to preserve the player; it stays in Workshop › Walkthroughs.
   await page.goto(origin + "/#image/sepolia");
   const picker = page.getByRole("combobox", { name: "Computation", exact: true });
-  const checkNetwork = async (network, wallet, activity) => {
-    assert.equal(await page.locator("#settlement-chain").inputValue(), network);
-    assert.equal(await page.locator("[data-view-link=wallet]").getAttribute("href"), wallet);
-    assert.equal(await page.locator("[data-view-link=activity]").getAttribute("href"), activity);
-  };
   await page.locator("#image-view .eth-image").waitFor();
   await picker.selectOption({label: "Recursive history"});
   await page.waitForURL(/#image\/history%2F32$/);
-  await checkNetwork("ethereum", "#sepolia", "#activity/ethereum");
   await picker.selectOption({label: "Private payment"});
   await page.waitForURL(/#image\/tx%2F/);
-  await checkNetwork("solana", "#wallet", "#activity");
   await picker.selectOption({label: "Ethereum Sepolia"});
   await page.waitForURL(/#image\/sepolia$/);
-  await checkNetwork("ethereum", "#sepolia", "#activity/ethereum");
+  assert.equal(await page.locator('.df-nav a[aria-current="page"]').textContent(), "Workshop");
 
   // Exercise a partial lease and a later refund with the opening filtered out.
   const channel = "0x" + "a".repeat(64);

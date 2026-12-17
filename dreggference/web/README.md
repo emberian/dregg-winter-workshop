@@ -25,7 +25,7 @@ physical lead to its linked object.
 ### Local rebuilding preview
 
 From this directory run `npm run preview:watch` with built WASM files
-already in `public`. Open [local Image](http://127.0.0.1:4186/#image).
+already in `public`. Open [local Walkthroughs](http://127.0.0.1:4186/#image).
 The loopback server publishes complete Vite builds, keeps the last
 working version on build errors and reloads open tabs at the same URL.
 It reads public activity and status from fi-demo. It never forwards POSTs
@@ -97,9 +97,34 @@ The public deployment description below is separate.
 
 ## Application routes
 
-Use the network selector to switch between Solana Devnet and Ethereum Sepolia.
-It preserves the current task across wallet, compute, activity, explorer and
-image. It does not move balances across chains.
+The page opens on `#home`: what the demo is, the four things a visitor can
+do, the deployment it talks to and a short glossary. The main navigation
+has six sections; each shows its tabs above the page.
+
+| Section | Tabs and routes |
+|---|---|
+| Wallet | Solana (`#wallet`, with `#receive`, `#send`, `#exit`, `#swap`, `#faucet`, `#recover`) · Ethereum (`#sepolia`) |
+| Compute | Solana (`#buy`) · Ethereum (`#buy/ethereum`) · On your machine (`#buy/native`, Native R1) |
+| Verify | Receipt (`#verify`) · Solana transaction (`#explorer`, `#explorer/<signature>`) · Ethereum proofs (`#ethereum`) · Chain finality (`#verify/finality/<capture>`) |
+| Agent | The operatorless agent (`#agent`) |
+| Activity | Solana (`#activity`, `#activity/<signature>`) · Ethereum (`#activity/ethereum/<hash>`) · Deployment (`#network`) |
+| Workshop | Tools (`#lab/<tool>`) · Walkthroughs (`#image/<computation>`) · Recorded runs (`#protocol`) · Recovery cases (`#protocol/recover`) |
+
+The main navigation returns to the tab last opened in each section. Older
+addresses redirect: `#activity/receipts` to `#verify`, `#lab/poa` to
+`#agent`, the interchain finality record to `#verify/finality`, and
+`#payments/...` and the other record ids to `#protocol/...`. Opening a
+link never authorizes an action.
+
+The deployment a build talks to comes from one network description,
+`ops/network/<name>.json` (`VITE_DREGG_NETWORK=<name or path>`, default
+`devnet`), the same file the gateway, relay and market read. The build
+takes its public `solana` and `ethereum` sections, checks that
+`public/ethereum-deployment.json` and `public/inference-deployment.json`
+name the same chain and addresses, and pins the first by its SHA-256
+(`scripts/site-deployment.ts`). The header chip and `#network` name the
+deployment; a build without a chain's section shows no wallet or buyer for
+it, and `network: "local"` marks a build whose services run on loopback.
 
 * [Sepolia wallet](https://fi-demo.dregg.pro/#sepolia) deposits ETH using a
   direct account, recovers notes from public history, sends a private transfer,
@@ -107,25 +132,18 @@ image. It does not move balances across chains.
   experimental. General privacy and Fiat–Shamir soundness remain open.
 * [Sepolia Activity](https://fi-demo.dregg.pro/#activity/ethereum) reads
   successful calls to the installed vault, router and inference escrow.
-  Add `/<transaction-hash>` to select one. The server follows public
-  receipts independently of a visitor's connected account.
+  The server follows public receipts independently of a visitor's
+  connected account.
 * [Ethereum Compute](https://fi-demo.dregg.pro/#buy/ethereum) pays the
   confidential worker through a public escrow. See the [operator
   guide](../../docs/notes/eth-operator.md) and [refund instructions](../../docs/notes/eth-inference-lease.md).
 
-The app opens the Solana Devnet wallet by default. Use `#receive`, `#send`, `#swap`, `#faucet`
-or `#recover` for a wallet action. Opening a link does not authorize it.
-`#activity` and `#network` show public data. `#activity/<signature>`
-selects a transaction from the latest 1,000 finalized signatures for the
-active pool. The Solana and Ethereum
-[explorers](#protocol-explorer) use `#explorer` and `#ethereum`.
-The [Workshop](https://fi-demo.dregg.pro/#lab) has three sections.
-**Tools** offers 14 experiments, role traces, inspections and live
+**Workshop › Tools** offers experiments, role traces, inspections and live
 request forms. Each tool labels where it runs. The browser prover is
 at `#lab/prover`. The [paired exchange](https://fi-demo.dregg.pro/#lab/exchange)
 compares atomic and standalone execution on local Solana program images.
 Use **Find**, the slash key or Command/Control + K to jump to a tool,
-diagram, record, or recovery case. Search uses a static index in the tab.
+walkthrough, record, or recovery case. Search uses a static index in the tab.
 It never scans personal notes, addresses or saved prompts.
 
 [Recorded runs](src/protocol.ts) at `#protocol` opens independently of the
@@ -225,13 +243,13 @@ For service coverage see the [operations runbook](../../docs/notes/fi-operations
 The [interface inventory](../../docs/notes/fi-surface-inventory.md) describes
 the starting point before the redesign.
 
-## Receipts in Activity
+## Checking receipts
 
-Open `#activity/receipts` or use **Find → Check a receipt**. Checks run on
+Open **Verify › Receipt** (`#verify`) or use **Find → Check a receipt**. Checks run on
 your device and require no wallet. Two kinds of evidence are supported.
 
 * **Native R1.** On a checked order in **Compute → Native R1**, choose
-  **View in Activity**. Activity verifies the signed envelope again, using
+  **Check in Verify**. Verify checks the signed envelope again, using
   the original source of the issuer key. The handoff stays in memory for
   one navigation. Prompt, answer and private opening stay with the buyer.
   To return later, keep the downloaded JSON and the issuer key separately.
@@ -661,7 +679,7 @@ Run `cargo test -p dreggference-lease --bin gateway --bin model-status --bin rel
 
 The [relay unit](ops/dreggfi-relay.service) expects `relay-guard` next to `dreggfi-devnetd`. Its `relay.sha256` must contain one GNU `sha256sum` entry for that daemon. To inspect the installation without starting a writer, run `./relay-guard --check` from the unit’s working directory with the same `--relayer-keypair` and `--bind` arguments as the unit. This checks the operator pin and file presence, then lists matching processes. The daemon validates the contents of the state and key files when it starts.
 
-On persvati install the [model-status binary](../crates/dreggference-lease/src/bin/model-status.rs) under `~/.local/lib/dreggfi-demo/` and [the user unit](ops/dreggfi-model.service) under `~/.config/systemd/user/`. Configure `~/.config/dreggfi-demo/model.env` with the private bind IP in `DEMO_BIND`, the gateway IP in `DEMO_GATEWAY`, the absolute pinned GGUF path in `DREGG_BONSAI_2B_GGUF` and a dedicated absolute demo heartbeat path in `DEMO_PUBLIC_STATUS`. Enable with `systemctl --user enable --now dreggfi-model`. Only a native client running a deliberately public demo should set `DREGG_INFERENCE_STATUS` to that same path. Never share a wallet journal or use a personal session. A stopped client should report offline or disappear from the display after 60 seconds.
+On persvati install the [model-status binary](../crates/dreggference-lease/src/bin/model-status.rs) under `~/.local/lib/dreggfi-demo/` and [the user unit](ops/dreggfi-model.service) under `~/.config/systemd/user/`. It listens on 127.0.0.1:47922; `dreggfi-worker-reach@status` publishes it to the gateway. Configure `~/.config/dreggfi-demo/model.env` with the absolute pinned GGUF path in `DREGG_BONSAI_2B_GGUF` and a dedicated absolute demo heartbeat path in `DEMO_PUBLIC_STATUS`. Enable with `systemctl --user enable --now dreggfi-model`. Only a native client running a deliberately public demo should set `DREGG_INFERENCE_STATUS` to that same path. Never share a wallet journal or use a personal session. A stopped client should report offline or disappear from the display after 60 seconds.
 
 Check `/v1/status` for the Solana pool and current slot and `/v1/inference/status` for the independent model check. A file match makes no claim about an active worker, a funded lease or successful verification. The browser uses the native heartbeat for display only. The gateway carries no inference payloads.
 

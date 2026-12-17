@@ -7,7 +7,7 @@
   <meta name="referrer" content="no-referrer">
   <meta name="theme-color" content="#f6f6f2">
   <script src="/appearance.js"></script>
-  <meta name="description" content="Make payments and buy confidential inference on Ethereum Sepolia or Solana Devnet. Inspect the proofs and follow settlement.">
+  <meta name="description" content="A research demo on Solana Devnet and Ethereum Sepolia with test assets: pay with encrypted notes, buy inference that a worker computes on encrypted data, and check what each proof and receipt establishes.">
   <title>DreggFi</title>
   <link rel="icon" href="/dreggfi.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/src/desk.css">
@@ -19,14 +19,14 @@
   <a class="df-skip" href="#desk-page">Skip to content</a>
   <header class="df-top">
     <div class="df-top-inner">
-      <a class="df-brand" aria-label="DreggFi" href="#wallet"><img src="/dreggfi.svg" width="30" height="30" alt="">DreggFi</a>
+      <a class="df-brand" aria-label="DreggFi home" href="#home"><img src="/dreggfi.svg" width="30" height="30" alt="">DreggFi</a>
       <nav class="df-nav" aria-label="Main">
-        <a data-view-link="wallet" href="#wallet"><svg aria-hidden="true"><use href="#wi-wallet"/></svg>Wallet</a>
-        <a data-view-link="buy" href="#buy"><svg aria-hidden="true"><use href="#wi-compute"/></svg>Compute</a>
-        <a data-view-link="activity" href="#activity"><svg aria-hidden="true"><use href="#wi-activity"/></svg>Activity</a>
-        <a data-view-link="explorer" href="#explorer"><svg aria-hidden="true"><use href="#wi-explorer"/></svg>Explorer</a>
-        <a data-view-link="image" href="#image"><svg aria-hidden="true"><use href="#wi-image"/></svg>Image</a>
-        <a data-view-link="workshop" href="#lab" title="Tools, recorded runs and recovery cases"><svg aria-hidden="true"><use href="#wi-workshop"/></svg>Workshop</a>
+        <a data-section="wallet" href="#wallet"><svg aria-hidden="true"><use href="#wi-wallet"/></svg>Wallet</a>
+        <a data-section="compute" href="#buy"><svg aria-hidden="true"><use href="#wi-compute"/></svg>Compute</a>
+        <a data-section="verify" href="#verify"><svg aria-hidden="true"><use href="#wi-verify"/></svg>Verify</a>
+        <a data-section="agent" href="#agent"><svg aria-hidden="true"><use href="#wi-agent"/></svg>Agent</a>
+        <a data-section="activity" href="#activity"><svg aria-hidden="true"><use href="#wi-activity"/></svg>Activity</a>
+        <a data-section="workshop" href="#lab" title="Tools, walkthroughs, recorded runs and recovery cases"><svg aria-hidden="true"><use href="#wi-workshop"/></svg>Workshop</a>
       </nav>
       <div class="df-end">
         <button type="button" id="find-page" aria-label="Find a page, tool or run" aria-keyshortcuts="/ Control+k Meta+k" title="Find a page, tool or run (/)">
@@ -36,12 +36,7 @@
           <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path fill="currentColor" d="M12 3a9 9 0 0 1 0 18Z"/></svg>
           <select id="appearance" aria-label="Appearance"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select>
         </label>
-        <label class="df-chain">
-          <select id="settlement-chain" aria-label="Settlement network">
-            <option value="solana">Solana Devnet</option>
-            <option value="ethereum">Ethereum Sepolia</option>
-          </select>
-        </label>
+        <a href="#network" id="deployment-chip" title="The networks and deployment this page talks to"></a>
         <a href="#wallet" id="account-state" aria-label="Wallet locked">
           <svg width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.65" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M7 10V7a5 5 0 0 1 10 0v3M12 14v3"/></svg>
           <span>Wallet locked</span>
@@ -55,25 +50,15 @@
     <a href="#buy/ethereum" data-buyer="ethereum" hidden>Ethereum Sepolia</a>
   </aside>
   <main id="desk-page" tabindex="-1">
-    <nav aria-label="Explorer" class="df-subnav" hidden>
-      <a href="#explorer">Solana</a><a href="#ethereum">Ethereum</a>
-    </nav>
-    <section id="workshop" aria-label="Workshop" hidden>
-      <div class="ws-banner">
-        <h1><svg aria-hidden="true"><use href="#wi-workshop"/></svg>Workshop</h1>
-        <a id="ws-manual" target="_blank" rel="noopener"><svg aria-hidden="true"><use href="#wi-manual"/></svg>Manual ↗</a>
-      </div>
-      <nav class="ws-tabs" aria-label="Workshop sections">
-        <a href="#lab"><svg aria-hidden="true"><use href="#wi-workshop"/></svg>Tools<span aria-hidden="true" data-w-count></span></a>
-        <a href="#protocol"><svg aria-hidden="true"><use href="#wi-runs"/></svg>Recorded runs<span aria-hidden="true" data-w-count></span></a>
-        <a href="#protocol/recover"><svg aria-hidden="true"><use href="#wi-recover"/></svg>Recovery cases<span aria-hidden="true" data-w-count></span></a>
-      </nav>
-    </section>
+    <nav class="df-tabs" aria-label="Section" hidden></nav>
     <noscript>Enable JavaScript to use DreggFi.</noscript>
     <div id="desk-message" role="status" hidden></div>
+    <div id="home-view" hidden></div>
     <div id="account-view" hidden></div>
     <div id="ethereum-wallet-view" hidden></div>
     <div id="compute-view" hidden></div>
+    <div id="receipt-view" hidden></div>
+    <div id="finality-view" hidden></div>
     <div id="pool-view" hidden></div>
     <div id="explorer-view" hidden></div>
     <div id="image-view" hidden></div>
@@ -92,8 +77,8 @@
       <footer><span role="status"></span><span>↑ ↓ Select &nbsp; ↵ Open &nbsp; Esc Close</span></footer>
     </section>
   </dialog>
-  <footer class="df-footer"><span>DreggFi · Test assets only</span><nav>
-    <a href="#network" id="network-link" class="df-badge"><svg aria-hidden="true"><use href="#wi-activity"/></svg>Network</a><a id="book" class="df-badge" target="_blank" rel="noopener"><svg aria-hidden="true"><use href="#wi-manual"/></svg>Manual</a>
+  <footer class="df-footer"><span id="df-deployment">DreggFi · Test assets only</span><nav>
+    <a href="#network" class="df-badge"><svg aria-hidden="true"><use href="#wi-activity"/></svg>Deployment</a><a id="book" class="df-badge" target="_blank" rel="noopener"><svg aria-hidden="true"><use href="#wi-manual"/></svg>Manual</a>
     <a href="https://github.com/emberian/dregg-winter-workshop" class="df-badge df-source" target="_blank" rel="noopener"><span aria-hidden="true">&gt;_</span> Source</a>
   </nav></footer>
   <script type="module" src="/src/entry.ts"></script>
