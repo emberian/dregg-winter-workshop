@@ -1,0 +1,565 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+import Dreggference.Finality.Trie
+import Dsig.Tactics.StdAxioms
+
+/-!
+# Ethereum's Merkle-Patricia trie as a Lean object, with update
+
+The state trie and every account's storage trie map 32-byte keys (64 nibbles of the Keccak-256
+of the address or the slot) to RLP byte strings. `Node` is a trie node; `Node.stub` is a subtree
+that a proof leaves unopened, standing for its reference bytes (the RLP string of its 32-byte
+hash, or its own encoding when that is shorter than 32 bytes). `Node.enc` is the node's RLP
+encoding, `rootOf` the Keccak-256 of the root's encoding: for a trie without stubs this is the
+root a block header commits to (checked on a recorded storage trie below).
+
+`get` reads a key: `some (some v)` present, `some none` absent, `none` when the walk reaches a
+stub. `put` writes a nonempty value and `del` removes a key, keeping the trie in the canonical
+shape Ethereum hashes: a leaf split into a branch on the first differing nibble, under an
+extension for the shared prefix; a branch left with one child folded into its parent's path.
+Both return `none` when the path needs a node that is a stub; a branch left with a single child
+needs that child opened, because folding changes the child's own encoding.
+
+Storage and state keys all have 64 nibbles, so branches never carry a value (`enc` writes the
+seventeenth item empty).
+-/
+
+namespace Dreggference.Evm.StateTrie
+open Dreggference.Finality
+open Dreggference.Finality.History (Raw)
+set_option autoImplicit false
+
+/-! ## RLP and hex-prefix encoding -/
+
+/-- Minimal big-endian bytes of a natural: `[]` for zero. -/
+def beBytes (n : Nat) : Raw :=
+  if h : n = 0 then [] else beBytes (n / 256) ++ [UInt8.ofNat (n % 256)]
+termination_by n
+decreasing_by omega
+
+def rlpHeader (base len : Nat) : Raw :=
+  if len < 56 then [UInt8.ofNat (base + len)]
+  else
+    let l := beBytes len
+    UInt8.ofNat (base + 55 + l.length) :: l
+
+/-- The RLP string of a byte string. -/
+def rlpBytes (b : Raw) : Raw :=
+  if b.length = 1 ∧ (b.headD 0).toNat < 128 then b else rlpHeader 128 b.length ++ b
+
+/-- The RLP list of already encoded items. -/
+def rlpList (items : List Raw) : Raw :=
+  let body := items.flatten
+  rlpHeader 192 body.length ++ body
+
+def packNibs : List Nat → Raw
+  | a :: b :: r => UInt8.ofNat (16 * a + b) :: packNibs r
+  | _ => []
+
+/-- Hex-prefix encoding of a nibble path: flag 2 for a leaf, plus 1 when the length is odd. -/
+def hp (p : List Nat) (leaf : Bool) : Raw :=
+  let f := if leaf then 2 else 0
+  if p.length % 2 = 1 then UInt8.ofNat (16 * (f + 1) + p.headD 0) :: packNibs p.tail
+  else UInt8.ofNat (16 * f) :: packNibs p
+
+/-- The reference to a child with encoding `e`: the encoding itself when shorter than 32 bytes,
+else the RLP string of its Keccak-256. -/
+def refOf (e : Raw) : Raw :=
+  if e.length < 32 then e else rlpBytes (Trie.word (Osaka.keccak e))
+
+/-! ## Nodes -/
+
+inductive Node where
+  | empty
+  /-- An unopened subtree, standing for its reference bytes. -/
+  | stub (ref : Raw)
+  | leaf (path : List Nat) (value : Raw)
+  | ext (path : List Nat) (child : Node)
+  | branch (children : List Node)
+  deriving Inhabited, Repr
+
+/-- The reference of a child given its encoding: stubs are their reference, the empty node is
+the empty string. -/
+def childRef (c : Node) (e : Raw) : Raw :=
+  match c with
+  | .stub r => r
+  | .empty => [0x80]
+  | _ => refOf e
+
+mutual
+def Node.enc : Node → Raw
+  | .empty => [0x80]
+  | .stub r => r
+  | .leaf p v => rlpList [rlpBytes (hp p true), rlpBytes v]
+  | .ext p c => rlpList [rlpBytes (hp p false), childRef c c.enc]
+  | .branch cs => rlpList (Node.encKids cs ++ [[0x80]])
+def Node.encKids : List Node → List Raw
+  | [] => []
+  | c :: cs => childRef c c.enc :: Node.encKids cs
+end
+
+/-- The root hash: Keccak-256 of the root node's encoding, however short. -/
+def rootOf (t : Node) : Nat := Osaka.keccak t.enc
+
+/-! ## Reading -/
+
+mutual
+def Node.get : Node → List Nat → Option (Option Raw)
+  | .empty, _ => some none
+  | .stub _, _ => none
+  | .leaf p v, k => some (if p = k then some v else none)
+  | .ext p c, k => if p.isPrefixOf k then c.get (k.drop p.length) else some none
+  | .branch _, [] => some none
+  | .branch cs, n :: k => Node.getKids cs n k
+def Node.getKids : List Node → Nat → List Nat → Option (Option Raw)
+  | [], _, _ => some none
+  | c :: _, 0, k => c.get k
+  | _ :: cs, n + 1, k => Node.getKids cs n k
+end
+
+/-! ## Writing -/
+
+/-- Common prefix of two paths and the two remainders. -/
+def split : List Nat → List Nat → List Nat × List Nat × List Nat
+  | a :: p, b :: k =>
+    if a = b then
+      let (c, p', k') := split p k
+      (a :: c, p', k')
+    else ([], a :: p, b :: k)
+  | p, k => ([], p, k)
+
+def emptyKids : List Node := List.replicate 16 .empty
+
+/-- A branch with two children. -/
+def branch2 (a : Nat) (x : Node) (b : Nat) (y : Node) : Node :=
+  .branch ((emptyKids.set a x).set b y)
+
+/-- A node under a shared path, if any. -/
+def wrap (c : List Nat) (n : Node) : Node := if c = [] then n else .ext c n
+
+mutual
+/-- Write a value at a key. -/
+def Node.put : Node → List Nat → Raw → Option Node
+  | .empty, k, v => some (.leaf k v)
+  | .stub _, _, _ => none
+  | .leaf p w, k, v =>
+    if p = k then some (.leaf k v)
+    else match split p k with
+      | (c, a :: p', b :: k') => some (wrap c (branch2 a (.leaf p' w) b (.leaf k' v)))
+      | _ => none
+  | .ext p ch, k, v =>
+    match split p k with
+    | (_, [], k') => (ch.put k' v).map (.ext p ·)
+    | (c, a :: p', b :: k') => some (wrap c (branch2 a (wrap p' ch) b (.leaf k' v)))
+    | _ => none
+  | .branch _, [], _ => none
+  | .branch cs, n :: k, v => (Node.putKids cs n k v).map .branch
+def Node.putKids : List Node → Nat → List Nat → Raw → Option (List Node)
+  | [], _, _, _ => none
+  | c :: cs, 0, k, v => (c.put k v).map (· :: cs)
+  | c :: cs, n + 1, k, v => (Node.putKids cs n k v).map (c :: ·)
+end
+
+def Node.isEmpty : Node → Bool
+  | .empty => true
+  | _ => false
+
+/-- Put nibble `n` in front of the path of a branch's only remaining child. -/
+def lift (n : Nat) : Node → Option Node
+  | .leaf p v => some (.leaf (n :: p) v)
+  | .ext p c => some (.ext (n :: p) c)
+  | .branch cs => some (.ext [n] (.branch cs))
+  | _ => none
+
+/-- An extension over a child that a removal may have changed. -/
+def join (p : List Nat) : Node → Option Node
+  | .empty => some .empty
+  | .leaf q v => some (.leaf (p ++ q) v)
+  | .ext q c => some (.ext (p ++ q) c)
+  | .branch cs => some (.ext p (.branch cs))
+  | .stub _ => none
+
+/-- The index of the only nonempty child, when exactly one is. -/
+def sole (cs : List Node) : Option Nat :=
+  match (List.range cs.length).filter (fun i => !(cs.getD i .empty).isEmpty) with
+  | [i] => some i
+  | _ => none
+
+/-- A branch after one child changed: kept while two children remain, folded otherwise. -/
+def settle (cs : List Node) : Option Node :=
+  match sole cs with
+  | some i => lift i (cs.getD i .empty)
+  | none => some (.branch cs)
+
+mutual
+/-- Remove a key; absent keys leave the trie as it is. -/
+def Node.del : Node → List Nat → Option Node
+  | .empty, _ => some .empty
+  | .stub _, _ => none
+  | .leaf p w, k => some (if p = k then .empty else .leaf p w)
+  | .ext p ch, k =>
+    if p.isPrefixOf k then (ch.del (k.drop p.length)).bind (join p) else some (.ext p ch)
+  | .branch cs, [] => some (.branch cs)
+  | .branch cs, n :: k => (Node.delKids cs n k).bind settle
+def Node.delKids : List Node → Nat → List Nat → Option (List Node)
+  | [], _, _ => none
+  | c :: cs, 0, k => (c.del k).map (· :: cs)
+  | c :: cs, n + 1, k => (Node.delKids cs n k).map (c :: ·)
+end
+
+/-- A storage write: slot values are stored as the RLP string of their minimal big-endian
+bytes, and writing zero removes the slot. -/
+def Node.store (t : Node) (k : List Nat) (v : Nat) : Option Node :=
+  if v = 0 then t.del k else t.put k (rlpBytes (beBytes v))
+
+/-- The trie key of a storage slot: the nibbles of Keccak-256 of its 32 big-endian bytes. -/
+def slotKey (slot : Nat) : List Nat :=
+  (Trie.nibbles (Trie.word (Osaka.keccak (Trie.word slot)))).map (·.toNat)
+
+/-! ## Reading after a write
+
+`Shaped n t`: `t` has no stubs, every key below it has `n` nibbles, every nibble is below 16,
+every extension path is nonempty and every branch has 16 children. `put_get`: on such a trie a
+write at a key of `n` nibbles succeeds, keeps the trie shaped, and afterwards every key reads
+as before except the written one, which reads the written value. -/
+
+def Nibs (p : List Nat) : Prop := ∀ x ∈ p, x < 16
+
+inductive Shaped : Nat → Node → Prop
+  | empty (n : Nat) : Shaped n .empty
+  | leaf {n : Nat} {p : List Nat} {v : Raw} : p.length = n → Nibs p → Shaped n (.leaf p v)
+  | ext {n : Nat} {p : List Nat} {c : Node} : p ≠ [] → p.length ≤ n → Nibs p →
+      Shaped (n - p.length) c → Shaped n (.ext p c)
+  | branch {n : Nat} {cs : List Node} : cs.length = 16 → (∀ c ∈ cs, Shaped n c) →
+      Shaped (n + 1) (.branch cs)
+
+@[simp] theorem get_empty (k : List Nat) : Node.empty.get k = some none := by simp [Node.get]
+@[simp] theorem get_leaf (p k : List Nat) (v : Raw) :
+    (Node.leaf p v).get k = some (if p = k then some v else none) := by simp [Node.get]
+theorem get_ext (p k : List Nat) (c : Node) :
+    (Node.ext p c).get k = if p.isPrefixOf k then c.get (k.drop p.length) else some none := by
+  simp [Node.get]
+@[simp] theorem get_branch_nil (cs : List Node) : (Node.branch cs).get [] = some none := by
+  simp [Node.get]
+
+theorem getKids_eq : ∀ (cs : List Node) (i : Nat) (k : List Nat),
+    Node.getKids cs i k = (cs.getD i .empty).get k
+  | [], i, k => by simp [Node.getKids]
+  | c :: cs, 0, k => by simp [Node.getKids]
+  | c :: cs, i + 1, k => by simp [Node.getKids, getKids_eq cs i k]
+
+@[simp] theorem get_branch_cons (cs : List Node) (j : Nat) (r : List Nat) :
+    (Node.branch cs).get (j :: r) = (cs.getD j .empty).get r := by
+  simp [Node.get, getKids_eq]
+
+theorem putKids_eq : ∀ (cs : List Node) (i : Nat) (k : List Nat) (v : Raw), i < cs.length →
+    Node.putKids cs i k v = ((cs.getD i .empty).put k v).map (cs.set i ·)
+  | [], i, k, v, h => by simp at h
+  | c :: cs, 0, k, v, _ => by
+    simp only [Node.putKids, List.getD_cons_zero]
+    cases c.put k v <;> rfl
+  | c :: cs, i + 1, k, v, h => by
+    simp only [Node.putKids, List.getD_cons_succ, List.set_cons_succ]
+    rw [putKids_eq cs i k v (by simpa using h)]
+    cases (cs.getD i .empty).put k v <;> rfl
+
+theorem split_spec : ∀ (p k : List Nat),
+    p = (split p k).1 ++ (split p k).2.1 ∧ k = (split p k).1 ++ (split p k).2.2 ∧
+      ∀ a b x y, (split p k).2.1 = a :: x → (split p k).2.2 = b :: y → a ≠ b
+  | a :: p, b :: k => by
+    by_cases h : a = b
+    · subst h
+      obtain ⟨h1, h2, h3⟩ := split_spec p k
+      simp only [split, List.cons_append]
+      exact ⟨congrArg _ h1, congrArg _ h2, h3⟩
+    · simp only [split, if_neg h]
+      refine ⟨by simp, by simp, ?_⟩
+      intro a' b' x y h1 h2
+      cases h1; cases h2; exact h
+  | [], k => by simp [split]
+  | a :: p, [] => by simp [split]
+
+theorem isPrefixOf_append (c r : List Nat) : c.isPrefixOf (c ++ r) = true := by
+  rw [List.isPrefixOf_iff_prefix]; exact List.prefix_append c r
+
+theorem emptyKids_length : emptyKids.length = 16 := rfl
+
+theorem emptyKids_getD (j : Nat) : (emptyKids[j]?).getD .empty = .empty := by
+  unfold emptyKids; rw [List.getElem?_replicate]; split <;> rfl
+
+/-- How a branch of two children under a shared path reads. -/
+theorem get_wrap_branch2 (c : List Nat) {a b : Nat} (x y : Node) (hab : a ≠ b) (ha : a < 16)
+    (hb : b < 16) (k : List Nat) :
+    (wrap c (branch2 a x b y)).get k =
+      if c.isPrefixOf k then
+        match k.drop c.length with
+        | [] => some none
+        | j :: r => if j = a then x.get r else if j = b then y.get r else some none
+      else some none := by
+  have hbr : ∀ k', (branch2 a x b y).get k' = match k' with
+      | [] => some none
+      | j :: r => if j = a then x.get r else if j = b then y.get r else some none := by
+    intro k'
+    cases k' with
+    | nil => simp [branch2]
+    | cons j r =>
+      simp only [branch2, get_branch_cons, List.getD_eq_getElem?_getD, List.getElem?_set,
+        List.length_set, emptyKids_length]
+      by_cases hj : j = b
+      · subst hj; simp [hb, Ne.symm hab]
+      · by_cases hja : j = a
+        · subst hja; simp [ha, hab, Ne.symm hj]
+        · simp only [Ne.symm hj, Ne.symm hja, hj, hja, ite_false, emptyKids_getD, get_empty]
+  unfold wrap
+  split
+  · next hc => subst hc; simp [hbr]
+  · rw [get_ext]; split <;> simp [hbr, *]
+
+theorem get_wrap (c k : List Nat) (X : Node) :
+    (wrap c X).get k = if c.isPrefixOf k then X.get (k.drop c.length) else some none := by
+  unfold wrap
+  split
+  · next hc => subst hc; simp
+  · exact get_ext c k X
+
+theorem isPrefixOf_append_append (c x y : List Nat) :
+    (c ++ x).isPrefixOf (c ++ y) = x.isPrefixOf y := by
+  induction c with
+  | nil => rfl
+  | cons a c ih => simp [List.isPrefixOf, ih]
+
+theorem prefix_of_isPrefixOf {c k : List Nat} (h : c.isPrefixOf k = true) : ∃ r, k = c ++ r := by
+  obtain ⟨r, hr⟩ := List.isPrefixOf_iff_prefix.mp h
+  exact ⟨r, hr.symm⟩
+
+theorem not_isPrefixOf_of {c q k : List Nat} (hc : c.isPrefixOf k = false) :
+    (c ++ q).isPrefixOf k = false := by
+  cases h : (c ++ q).isPrefixOf k
+  · rfl
+  · obtain ⟨r, rfl⟩ := prefix_of_isPrefixOf h
+    rw [List.append_assoc, isPrefixOf_append] at hc
+    cases hc
+
+theorem nibs_append {a b : List Nat} : Nibs (a ++ b) ↔ Nibs a ∧ Nibs b := by
+  simp only [Nibs, List.mem_append]
+  exact ⟨fun h => ⟨fun x hx => h x (.inl hx), fun x hx => h x (.inr hx)⟩,
+    fun h x hx => hx.elim (h.1 x) (h.2 x)⟩
+
+theorem nibs_cons {a : Nat} {b : List Nat} : Nibs (a :: b) ↔ a < 16 ∧ Nibs b := by
+  simp [Nibs]
+
+theorem shaped_branch2 {m a b : Nat} {x y : Node} (ha : a < 16) (hb : b < 16)
+    (hx : Shaped m x) (hy : Shaped m y) : Shaped (m + 1) (branch2 a x b y) := by
+  refine .branch (by simp [emptyKids_length]) ?_
+  intro z hz
+  rcases List.mem_or_eq_of_mem_set hz with hz | rfl
+  · rcases List.mem_or_eq_of_mem_set hz with hz | rfl
+    · unfold emptyKids at hz
+      rw [List.eq_of_mem_replicate hz]
+      exact .empty m
+    · exact hx
+  · exact hy
+
+theorem shaped_wrap {n : Nat} {c : List Nat} {X : Node} (hc : c.length ≤ n) (hn : Nibs c)
+    (hX : Shaped (n - c.length) X) : Shaped n (wrap c X) := by
+  unfold wrap
+  split
+  · next h => subst h; simpa using hX
+  · next h => exact .ext h hc hn hX
+
+theorem drop_skip (c r : List Nat) (j m : Nat) :
+    List.drop (c.length + (m + 1)) (c ++ j :: r) = List.drop m r := by
+  induction c with
+  | nil => rw [List.nil_append, List.length_nil, Nat.zero_add, List.drop_succ_cons]
+  | cons a c ih =>
+    rw [List.cons_append, List.length_cons,
+      show c.length + 1 + (m + 1) = (c.length + (m + 1)) + 1 by omega, List.drop_succ_cons, ih]
+
+theorem put_get {n : Nat} {t : Node} (ht : Shaped n t) :
+    ∀ (k : List Nat) (v : Raw), k.length = n → Nibs k →
+      ∃ t', t.put k v = some t' ∧ Shaped n t' ∧
+        ∀ k', k'.length = n → t'.get k' = if k' = k then some (some v) else t.get k' := by
+  induction ht with
+  | empty n =>
+    intro k v hk hkn
+    refine ⟨.leaf k v, by simp [Node.put], .leaf hk hkn, ?_⟩
+    intro k' _
+    by_cases h : k' = k
+    · subst h; simp
+    · simp [h, Ne.symm h]
+  | @leaf n p w hp hpn =>
+    intro k v hk hkn
+    by_cases hpk : p = k
+    · subst hpk
+      refine ⟨.leaf p v, by simp [Node.put], .leaf hp hpn, ?_⟩
+      intro k' _
+      by_cases h : k' = p
+      · subst h; simp
+      · simp [h, Ne.symm h]
+    · obtain ⟨e1, e2, e3⟩ := split_spec p k
+      generalize hs : split p k = s at e1 e2 e3
+      obtain ⟨c, P, K⟩ := s
+      simp only at e1 e2 e3
+      have hlen : P.length = K.length := by
+        have := congrArg List.length e1; have := congrArg List.length e2
+        simp at *; omega
+      cases P with
+      | nil =>
+        cases K with
+        | nil => exact absurd (e1.trans e2.symm) hpk
+        | cons => simp at hlen
+      | cons a p' =>
+        cases K with
+        | nil => simp at hlen
+        | cons b k' =>
+          have hab := e3 a b p' k' rfl rfl
+          subst e1 e2
+          rw [nibs_append, nibs_cons] at hpn hkn
+          refine ⟨wrap c (branch2 a (.leaf p' w) b (.leaf k' v)), ?_, ?_, ?_⟩
+          · simp [Node.put, hpk, hs]
+          · simp only [List.length_append, List.length_cons] at hp hk hlen
+            refine shaped_wrap (by omega) hpn.1 ?_
+            rw [show n - c.length = p'.length + 1 by omega]
+            exact shaped_branch2 hpn.2.1 hkn.2.1 (.leaf rfl hpn.2.2) (.leaf (by omega) hkn.2.2)
+          · intro q hq
+            rw [get_wrap_branch2 c _ _ hab hpn.2.1 hkn.2.1, get_leaf]
+            cases hc : c.isPrefixOf q with
+            | false =>
+              have h1 : q ≠ c ++ b :: k' := fun h => by subst h; rw [isPrefixOf_append] at hc; cases hc
+              have h2 : c ++ a :: p' ≠ q := fun h => by subst h; rw [isPrefixOf_append] at hc; cases hc
+              simp [h1, h2]
+            | true =>
+              obtain ⟨r, rfl⟩ := prefix_of_isPrefixOf hc
+              simp only [ite_true, List.drop_left, List.append_cancel_left_eq]
+              cases r with
+              | nil => simp at hq hp; omega
+              | cons j r =>
+                simp only [List.cons.injEq]
+                by_cases hja : j = a
+                · subst hja
+                  simp [hab, get_leaf]
+                · by_cases hjb : j = b
+                  · subst hjb
+                    by_cases h : k' = r
+                    · simp [h, hab, Ne.symm hab]
+                    · simp [h, hab, Ne.symm hab, Ne.symm h]
+                  · simp [hja, hjb, Ne.symm hja]
+  | @ext n p ch hne hle hpn hch ih =>
+    intro k v hk hkn
+    obtain ⟨e1, e2, e3⟩ := split_spec p k
+    generalize hs : split p k = s at e1 e2 e3
+    obtain ⟨c, P, K⟩ := s
+    simp only at e1 e2 e3
+    cases P with
+    | nil =>
+      simp only [List.append_nil] at e1
+      subst e1 e2
+      rw [nibs_append] at hkn
+      obtain ⟨ch', hput, hsh, hget⟩ := ih K v (by simp at hk; omega) hkn.2
+      refine ⟨.ext p ch', by simp [Node.put, hs, hput], .ext hne hle hpn hsh, ?_⟩
+      intro q hq
+      rw [get_ext, get_ext]
+      cases hc : p.isPrefixOf q with
+      | false =>
+        have : q ≠ p ++ K := fun h => by subst h; rw [isPrefixOf_append] at hc; cases hc
+        simp [this]
+      | true =>
+        obtain ⟨r, rfl⟩ := prefix_of_isPrefixOf hc
+        simp only [ite_true, List.drop_left, List.append_cancel_left_eq]
+        exact hget r (by simp at hq; omega)
+    | cons a p' =>
+      cases K with
+      | nil =>
+        subst e1 e2
+        simp at hle hk; omega
+      | cons b k' =>
+        have hab := e3 a b p' k' rfl rfl
+        subst e1 e2
+        rw [nibs_append, nibs_cons] at hpn hkn
+        simp only [List.length_append, List.length_cons] at hle hk hch
+        refine ⟨wrap c (branch2 a (wrap p' ch) b (.leaf k' v)), ?_, ?_, ?_⟩
+        · simp [Node.put, hs]
+        · refine shaped_wrap (by omega) hpn.1 ?_
+          rw [show n - c.length = (n - c.length - 1) + 1 by omega]
+          refine shaped_branch2 hpn.2.1 hkn.2.1 (shaped_wrap (by omega) hpn.2.2 ?_)
+            (.leaf (by omega) hkn.2.2)
+          rw [show n - c.length - 1 - p'.length = n - (c.length + (p'.length + 1)) by omega]
+          exact hch
+        · intro q hq
+          rw [get_wrap_branch2 c _ _ hab hpn.2.1 hkn.2.1, get_ext]
+          cases hc : c.isPrefixOf q with
+          | false =>
+            have h1 : q ≠ c ++ b :: k' := fun h => by subst h; rw [isPrefixOf_append] at hc; cases hc
+            simp [h1, not_isPrefixOf_of hc]
+          | true =>
+            obtain ⟨r, rfl⟩ := prefix_of_isPrefixOf hc
+            simp only [ite_true, List.drop_left, List.append_cancel_left_eq, isPrefixOf_append_append]
+            cases r with
+            | nil => simp at hq; omega
+            | cons j r =>
+              by_cases hja : j = a
+              · subst hja
+                simp only [ite_true, List.cons.injEq, hab, false_and, ite_false, get_wrap,
+                  List.isPrefixOf, decide_true, Bool.true_and, List.length_append,
+                  List.length_cons]
+                rw [drop_skip]
+                simp
+              · by_cases hjb : j = b
+                · subst hjb
+                  by_cases h : r = k'
+                  · subst h; simp [hja, Ne.symm hja, List.isPrefixOf, hab, Ne.symm hab]
+                  · simp [hja, Ne.symm hja, h, Ne.symm h, List.isPrefixOf, hab, Ne.symm hab]
+                · simp [hja, hjb, List.isPrefixOf]
+                  intro h; exact absurd h.symm hja
+  | @branch n cs hlen hcs ih =>
+    intro k v hk hkn
+    cases k with
+    | nil => simp at hk
+    | cons j r =>
+      rw [nibs_cons] at hkn
+      have hj : j < cs.length := by omega
+      have hmem : cs.getD j .empty ∈ cs := by
+        rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hj]
+        exact List.getElem_mem hj
+      obtain ⟨c', hput, hsh, hget⟩ := ih _ hmem r v (by simpa using hk) hkn.2
+      refine ⟨.branch (cs.set j c'), ?_, ?_, ?_⟩
+      · rw [Node.put, putKids_eq cs j r v hj, hput]; rfl
+      · refine .branch (by simp [hlen]) ?_
+        intro z hz
+        rcases List.mem_or_eq_of_mem_set hz with hz | rfl
+        · exact hcs z hz
+        · exact hsh
+      · intro q hq
+        cases q with
+        | nil => simp at hq
+        | cons j' r' =>
+          simp only [get_branch_cons, List.getD_eq_getElem?_getD, List.getElem?_set, List.cons.injEq]
+          by_cases hjj : j = j'
+          · subst hjj
+            simp only [ite_true, hj, Option.getD_some, true_and]
+            exact hget r' (by simpa using hq)
+          · simp [hjj, Ne.symm hjj]
+
+#assert_std_axioms put_get
+
+/-! ## A recorded storage trie
+
+The WETH9 token's storage on the anvil node of `dreggference/fixtures/evm/weth9-transfer-anvil.json`
+holds two balances. The trie built by `store` from the empty trie has the storage root the node
+reported before the transfer, and the two writes of the transfer give the root it reported
+after it. -/
+
+def slotA : Nat := 0xc651ee22c6951bb8b5bd29e8210fb394645a94315fe10eff2cc73de1aa75c137
+def slotB : Nat := 0x9c35da83f88043b3115f30d93beacec49ca14b6238430bdff196a249c29baa80
+
+def fixturePre : Option Node :=
+  (Node.empty.store (slotKey slotA) 0x4563918244f40000).bind
+    (·.store (slotKey slotB) 0xde0b6b3a7640000)
+
+#guard (fixturePre.map rootOf) =
+  some 0x0caea5866d12f6ce7a22d76853223e9da4823da772f54a2c11c43eb10a07f0cb
+
+#guard ((fixturePre.bind (·.store (slotKey slotA) 0x30927f74c9de0000)).bind
+    (·.store (slotKey slotB) 0x22b1c8c1227a0000)).map rootOf =
+  some 0xee7e0b34d45b072db565f867a3244cdfcbdeba98a4a44ab7d74d5452e78a5d2a
+
+end Dreggference.Evm.StateTrie
