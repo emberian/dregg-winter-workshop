@@ -10,12 +10,16 @@
 #       plus the wrapper) is made once per toolchain under <cache-dir>. With LEAN_MODULE_THREADS
 #       set, each module's lean runs with that many threads while Lake itself keeps
 #       LEAN_NUM_THREADS, the size of its own pool and so the number of modules built at once.
-#   scripts/lean_budget.sh report <log> <tree-root> [--mb 2048] [--s 60]
-#       Prints each module over either limit, worst first: peak MiB, wall s, repo-relative path,
-#       owner (scripts/integrator-owners.tsv, longest prefix) and, in a git checkout, the last
-#       commit that touched it. Exit 0 when none is over, 3 otherwise.
+#   scripts/lean_budget.sh report <log> <tree-root> [--mb 2048] [--mb-mathlib 4608] [--s 60]
+#       Prints each module over its limits, worst first: peak MiB, the module's memory limit, wall
+#       s, repo-relative path, owner (scripts/integrator-owners.tsv, longest prefix) and, in a git
+#       checkout, the last commit that touched it. Exit 0 when none is over, 3 otherwise.
 #
-# The budget is ember's (2026-12-17): every module checks in under 2 GB and under a minute.
+# The budget is ember's (2026-12-17): every module checks in under a minute, and under 2 GB of
+# peak memory, or under 4.5 GB (2 GB + 2.5 GB) when its imports reach Mathlib: importing Mathlib
+# alone peaks near 2.4 GB. A module's imports reach Mathlib when its Lake project depends on it:
+# the project's lake-manifest.json lists a package named mathlib (dsig-v2/lean-real,
+# hfhss/lean-real and dsig-v2/lean-proximity tonight).
 # Wall time under a parallel `lake build` includes waiting for cores; peak memory does not.
 set -euo pipefail
 cmd=${1:-}; shift || true
@@ -51,21 +55,27 @@ EOF
   ;;
 report)
   log=$1 root=${2%/}; shift 2
-  mb=2048 s=60
-  while [ $# -gt 0 ]; do case $1 in --mb) mb=$2; shift 2 ;; --s) s=$2; shift 2 ;; *) shift ;; esac; done
+  mb=2048 mbm=4608 s=60
+  while [ $# -gt 0 ]; do case $1 in --mb) mb=$2; shift 2 ;; --mb-mathlib) mbm=$2; shift 2 ;; --s) s=$2; shift 2 ;; *) shift ;; esac; done
   repo=$(cd "$(dirname "$0")/.." && pwd)
   owners=$repo/scripts/integrator-owners.tsv
-  over=$(awk -F'\t' -v mb="$mb" -v s="$s" -v root="$root/" '
+  # Lake projects whose manifest lists mathlib (repo-relative directories, space separated).
+  mathlib=$(cd "$repo" && for m in $(git ls-files '*lake-manifest.json' 2>/dev/null); do
+      grep -q '"name": *"mathlib"' "$m" && printf '%s ' "$(dirname "$m")"; done || true)
+  over=$(awk -F'\t' -v mb="$mb" -v mbm="$mbm" -v s="$s" -v root="$root/" -v ml="$mathlib" '
+    BEGIN { n = split(ml, a, " "); for (i = 1; i <= n; i++) isml[a[i]] = 1 }
     { src=$2; if (substr(src,1,1) != "/") src=$1 "/" src; if (index(src, root) == 1) src = substr(src, length(root) + 1)
-      m=int($4/1024); if (m > mb || $3+0 > s) printf "%d\t%.0f\t%s\t%s\n", m, $3, src, $5 }' "$log" |
+      proj=$1; if (index(proj, root) == 1) proj = substr(proj, length(root) + 1)
+      lim = (proj in isml) ? mbm : mb
+      m=int($4/1024); if (m > lim || $3+0 > s) printf "%d\t%.0f\t%s\t%s\t%d\n", m, $3, src, $5, lim }' "$log" |
     sort -t'	' -k1,1nr -k2,2nr | awk -F'\t' '!seen[$3]++')
   [ -n "$over" ] || exit 0
-  printf '%s\n' "$over" | while IFS=$'\t' read -r m w f rc; do
+  printf '%s\n' "$over" | while IFS=$'\t' read -r m w f rc lim; do
     lane=$(grep -v '^#' "$owners" 2>/dev/null | awk -F'\t' -v f="$f" 'index(f,$1)==1 && length($1)>n {n=length($1); l=$2} END{print l}' || true)
     last=$(git -C "$repo" log -1 --format='%h %ad %s' --date=format:%m-%d -- "$f" 2>/dev/null | cut -c1-70 || true)
-    printf '%6d MiB %5ss  %s  owner %s  rc %s  last %s\n' "$m" "$w" "$f" "${lane:--}" "$rc" "${last:--}"
+    printf '%6d MiB (limit %d) %5ss  %s  owner %s  rc %s  last %s\n' "$m" "$lim" "$w" "$f" "${lane:--}" "$rc" "${last:--}"
   done
   exit 3
   ;;
-*) sed -n '2,16p' "$0" >&2; exit 2 ;;
+*) sed -n '2,23p' "$0" >&2; exit 2 ;;
 esac
