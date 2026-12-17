@@ -582,13 +582,6 @@ open Dsig.Verifier.IntMulCSound (Env Model Tok St weight)
 open Dsig.Piop Dsig.Piop.Twist CommRingOps
 open Dsig.BinField (npow sqIter)
 
-/-- The recording instance's token: the scratch list (operation trees), the number of challenges
-    drawn, and the trees `assertZero` was given, in order. -/
-structure RTok where
-  s : Array Tree
-  d : Nat
-  asserts : Array Tree
-
 /-- `eqTab` of trees: `x` for a set bit, `1 - x` for a clear one, low bit first. -/
 def eqTabT : List Tree → Nat → Tree
   | [], _ => oneT
