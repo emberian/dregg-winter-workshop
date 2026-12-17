@@ -16,6 +16,9 @@ fn main() {
                 "sw_strided_side",
                 "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)",
             ),
+            ("sw_wiring_mu", "uint64_t %(uint64_t)"),
+            ("sw_wiring_weight", "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t)"),
+            ("sw_wiring_target", "uint64_t %(uint64_t,uint64_t,uint64_t)"),
         ],
         "slab_wiring",
     );

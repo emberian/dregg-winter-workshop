@@ -2779,6 +2779,48 @@ mod compact_wiring_tests {
         }
     }
 
+    /// The compiled Lean evaluator (`wiring_lean`: `Dsig.Verifier.WiringC`) against this module's:
+    /// the number of challenges, the target, and `W~` at independent points of the table's
+    /// variables and of one more, on the rich fixture, the column fixture and a flat one.
+    #[cfg(feature = "lean-wiring")]
+    #[test]
+    fn compiled_lean_weight_and_target_match() {
+        let (layout, w, _words, _) = rich_fixture();
+        let mut cases = vec![(layout, w)];
+        let layout = Layout::new(&[("lanes", 16)]).unwrap();
+        let mut w = Wiring::default();
+        for bits in 1..=10 {
+            let stride = 1 << bits;
+            for lane in 0..stride.min(9) {
+                for count in [0, 1, 3, 4, 15, 16] {
+                    for width in [1, 2] {
+                        w.equal_strided(lane + stride, stride, lane + 20 * stride, stride, count, width);
+                    }
+                }
+                w.fix_zero_strided(lane + 2 * stride, stride, 15, 1);
+            }
+        }
+        cases.push((layout.clone(), w));
+        let mut w = Wiring::default();
+        for k in 0..37 {
+            w.equal(3 * k + 1, 40_000 - 7 * k);
+            w.fix(11 * k + 5, k % 3 == 0);
+        }
+        cases.push((layout, w));
+        for (layout, w) in cases {
+            let mut t = BinTranscript::new(b"lean-wiring");
+            let ch = w.weights(&layout, &mut t).unwrap();
+            let mut arena = crate::wiring_lean::Arena::for_statement(crate::wiring_lean::words(&w, layout.bit_vars()));
+            let mu = arena.mu().expect("the blocks are placed");
+            assert_eq!(mu, ch.r.len());
+            assert_eq!(arena.target(mu, &ch.r), Some(w.target(&ch)));
+            for extra in [0, 1, 0] {
+                let rho = t.challenge_exts(layout.bit_vars() + extra);
+                assert_eq!(arena.weight(mu, &ch.r, &rho), Some(w.eval_weight_at_rho(&ch, &rho)));
+            }
+        }
+    }
+
     #[test]
     fn compact_sublinear_weight_eval_matches_scattered_mle_exact() {
         let (layout, w, _words, _) = rich_fixture();
