@@ -50,17 +50,24 @@ Slab proof under the child's key and Fiat–Shamir for its transcript, the
 assumption the `base`, `step`, `join` and `shared` fields leave outside
 `Residual` for the parent; it stays a hypothesis.
 
-What is not yet a theorem: that a shell's recorded `pending` follows from
-the in-circuit child verifier's rows on the parent's cells. Today the shells
-record it; the in-circuit pieces replace that conjunct component by
-component, and the field theorems then derive `pending` from them.
+The shells record `R` of each child: its statement, the child verifier's
+queried coordinates as the parent's main segment holds them, and the
+proposed answers (`CycleStep.Records`). The fresh point is not recorded:
+the field theorems take `pending` at it from `R` through
+`CycleStep.Reads`, since the Step and Join keys' rows make it a fresh
+point of the registration's geometry over those coordinates
+(`CycleStep.fresh_of_bind`). For the cycle child verifier, `R` is
+`CycleUnified.Parts.records` and `Reads` is `CycleUnified.Parts.reads`;
+which of its conjuncts are still recorded rather than read from the
+parent's rows is listed there.
 -/
 
 namespace PanZk.Zkvm.CycleResolve
 
 open PanZk.Zkvm.CycleSound PanZk.Zkvm.CycleCounter PanZk.Zkvm.CycleWork PanZk.Zkvm.LineFold
 open PanZk.Zkvm.CycleBase (ι)
-open PanZk.Zkvm.CycleStep (StepKey chained treeSel chainSel chain_step_field chain_base_field chain_no_join)
+open PanZk.Zkvm.CycleStep (StepKey chained treeSel chainSel chain_step_field chain_base_field chain_no_join Records
+  Reads)
 open PanZk.Zkvm.CycleJoin (Tree Distinct treeExp lift join_field shared_field)
 open PanZk.Zkvm.CycleLanes (Hashed)
 
@@ -148,19 +155,22 @@ theorem resolve_field (k : KeyList ι) (V : ChildVerifier A ι) (e : Experiment 
     chain records no pooled equations.
 
     Hypotheses: `split` and `ext` as in `resolve_field`; `hne`, `hs`, `hwidth`
-    as in `chain_base_field`; `hsel`, `hmul`, `hk1`, `hs0`, `hlen`, `hports`
-    as in `chain_step_field`. -/
+    as in `chain_base_field`; `hsel`, `hmul`, `hk1`, `hs0`, `hlen`, `hports`,
+    `hg` as in `chain_step_field`; `hR`, that what the Step shells record
+    (`R`) gives `V`'s child equations at the fresh point the rows make
+    (`CycleUnified.Parts.reads` for the cycle child verifier). -/
 theorem chain_residual {G : Combine} (perm : List UInt64 → List UInt64) (V : ChildVerifier A ι)
-    (k : KeyList ι) (p : Play ι) (St : List Word → Prop) (b : CycleBase.BaseKey) (sk : StepKey)
+    (k : KeyList ι) (p : Play ι) (St : List Word → Prop) (b : CycleBase.BaseKey) (sk : StepKey) (R : Records A)
     (hst : ∀ s, b.Allows perm s → St s) (hs : 0 < b.p.stateOut.length) (hwidth : 224 ≤ b.leaf.getD 4 0)
     (hne : k.digest .base ≠ k.digest .step) (hsel : k.sel = chainSel)
     (hmul : sk.c.mulRows = []) (hk1 : sk.y.copies = 1) (hs0 : 0 < sk.p.stateOut.length)
     (hlen : sk.p.stateIn.length = sk.p.stateOut.length) (hports : ∀ q ∈ sk.hs, q.output.length ≤ 17)
-    (split : Split k V) (ext : Extraction k V (chained perm V.alone k p St b sk)) :
+    (hg : sk.geo.Fits) (hR : Reads sk.geo R V.pending)
+    (split : Split k V) (ext : Extraction k V (chained perm V.alone k p St b sk R)) :
     Residual (Hashed.Relation (portHash perm) sk.c sk.p sk.hs) (fun _ _ _ _ => False)
-      (leafDigest perm) (stepDigest perm) G k p (chained perm V.alone k p St b sk) where
-  base := chain_base_field perm V.alone k p b sk St hst hs hwidth hne
-  step := fun _ => chain_step_field perm V.alone k p St b sk hsel hmul hk1 hs0 hlen hports
+      (leafDigest perm) (stepDigest perm) G k p (chained perm V.alone k p St b sk R) where
+  base := chain_base_field perm V.alone k p b sk R St hst hs hwidth hne
+  step := fun _ => chain_step_field perm V.alone k p St b sk R hsel hmul hk1 hs0 hlen hports hg hR
   join := fun has => absurd has (chain_no_join k hsel .closed)
   shared := fun has => absurd has (chain_no_join k hsel .shared)
   resolve := resolve_field k V _ rfl split ext
@@ -174,20 +184,21 @@ theorem chain_residual {G : Combine} (perm : List UInt64 → List UInt64) (V : C
     have rolling digest `f.digest` from the leaf digest of the start.
     Hypotheses: those of `chain_residual`. -/
 theorem chain_reaches {G : Combine} (perm : List UInt64 → List UInt64) (V : ChildVerifier A ι)
-    (k : KeyList ι) (p : Play ι) (St : List Word → Prop) (b : CycleBase.BaseKey) (sk : StepKey)
+    (k : KeyList ι) (p : Play ι) (St : List Word → Prop) (b : CycleBase.BaseKey) (sk : StepKey) (R : Records A)
     (hst : ∀ s, b.Allows perm s → St s) (hs : 0 < b.p.stateOut.length) (hwidth : 224 ≤ b.leaf.getD 4 0)
     (hne : k.digest .base ≠ k.digest .step) (hsel : k.sel = chainSel)
     (hmul : sk.c.mulRows = []) (hk1 : sk.y.copies = 1) (hs0 : 0 < sk.p.stateOut.length)
     (hlen : sk.p.stateIn.length = sk.p.stateOut.length) (hports : ∀ q ∈ sk.hs, q.output.length ≤ 17)
-    (split : Split k V) (ext : Extraction k V (chained perm V.alone k p St b sk))
+    (hg : sk.geo.Fits) (hR : Reads sk.geo R V.pending)
+    (split : Split k V) (ext : Extraction k V (chained perm V.alone k p St b sk R))
     {a : A} {f : Frame} {κ : Kind} {count : Counter} {coins : List E}
-    (ok : Decision k (chained perm V.alone k p St b sk) a f κ count coins)
+    (ok : Decision k (chained perm V.alone k p St b sk R) a f κ count coins)
     (clean : ¬ Failure A (Hashed.Relation (portHash perm) sk.c sk.p sk.hs) (fun _ _ _ _ => False)
       (leafDigest perm) (stepDigest perm) G k p κ count coins) :
     ∃ s es, St s ∧ es.length = value count ∧
       Executed (Hashed.Relation (portHash perm) sk.c sk.p sk.hs) s es f.state ∧
       rolling (stepDigest perm) (leafDigest perm s) es = f.digest :=
-  reaches_chain (chain_residual perm V k p St b sk hst hs hwidth hne hsel hmul hk1 hs0 hlen hports split ext)
+  reaches_chain (chain_residual perm V k p St b sk R hst hs hwidth hne hsel hmul hk1 hs0 hlen hports hg hR split ext)
     ok clean
 
 /-! ## The tree registration -/
@@ -204,9 +215,11 @@ theorem chain_reaches {G : Combine} (perm : List UInt64 → List UInt64) (V : Ch
     digests distinct, `hst`, `hs`, `hwidth` of the Base key, `hsel` the tree
     selectors, the Step key's `hmul`, `hk1`, `hs0`, `hlen`, `hports`, the
     join program's `jmul`, `js0`, `jlen`, `jports`, the Join keys' copies
-    `hk2`, `hk4` and arities `h2`, `h4`). -/
+    `hk2`, `hk4` and arities `h2`, `h4`); `hgs`, `hgj`, `hRs`, `hRj` as `hg`,
+    `hR` in `chain_residual`, for the Step key and the Join key. -/
 theorem tree_residual (perm : List UInt64 → List UInt64) (e : Experiment A ι) (V : ChildVerifier A ι)
     (k : KeyList ι) (play : Play ι) (St : List Word → Prop) (b : CycleBase.BaseKey) (sk : StepKey) (t : Tree)
+    (R : Records A)
     (hd : Distinct k) (hst : ∀ s, b.Allows perm s → St s)
     (hs : 0 < b.p.stateOut.length) (hwidth : 224 ≤ b.leaf.getD 4 0) (hsel : k.sel = treeSel)
     (hmul : sk.c.mulRows = []) (hk1 : sk.y.copies = 1) (hs0 : 0 < sk.p.stateOut.length)
@@ -214,21 +227,22 @@ theorem tree_residual (perm : List UInt64 → List UInt64) (e : Experiment A ι)
     (jmul : t.j2.c.mulRows = []) (js0 : 0 < t.j2.p.stateOut.length)
     (jlen : t.j2.p.stateIn.length = 2 * t.j2.p.stateOut.length) (jports : ∀ q ∈ t.j2.hs, q.output.length ≤ 17)
     (hk2 : 0 < t.j2.y.copies) (hk4 : 0 < t.j4.y.copies) (h2 : k.fan .closed = t.j2.fan)
-    (h4 : k.fan .shared = t.j4.fan)
-    (split : Split k V) (ext : Extraction k V (treeExp perm (e.verifying V) k play St b sk t))
+    (h4 : k.fan .shared = t.j4.fan) (hgs : sk.geo.Fits) (hgj : t.j2.geo.Fits) (hRs : Reads sk.geo R V.pending)
+    (hRj : Reads t.j2.geo R V.pending)
+    (split : Split k V) (ext : Extraction k V (treeExp perm (e.verifying V) k play St b sk t R))
     (r2 : ∀ a (cs : List (Child ι)),
       (∀ c ∈ cs, k.Has c.kind ∧ c.w = (k.of c.kind).weight c.x ∧ c.c = (k.of c.kind).correction c.x) →
-      (treeExp perm (e.verifying V) k play St b sk t).pooled ((placed [] cs).map (Child.pending k)) a →
+      (treeExp perm (e.verifying V) k play St b sk t R).pooled ((placed [] cs).map (Child.pending k)) a →
       ∀ q ∈ placed [] cs,
-        (treeExp perm (e.verifying V) k play St b sk t).shell q.1 (k.digest q.2.kind) a q.2.frame q.2.count
+        (treeExp perm (e.verifying V) k play St b sk t R).shell q.1 (k.digest q.2.kind) a q.2.frame q.2.count
           q.2.carry) :
     Residual (Hashed.Relation (portHash perm) sk.c sk.p sk.hs) (t.j2.J perm) (leafDigest perm)
-      (stepDigest perm) (joinDigest perm) k play (treeExp perm (e.verifying V) k play St b sk t) where
+      (stepDigest perm) (joinDigest perm) k play (treeExp perm (e.verifying V) k play St b sk t R) where
   base := lift hd.base_shared (lift hd.base_join
-    (CycleStep.base_field perm _ k play b sk St hst hs hwidth hd.base_step))
+    (CycleStep.base_field perm _ k play b sk R St hst hs hwidth hd.base_step))
   step := fun _ => lift hd.step_shared (lift hd.step_join
-    (CycleStep.step_field perm _ k play sk hsel hmul hk1 hs0 hlen hports))
-  join := fun _ => lift hd.join_shared (join_field perm _ k play t.j2 hsel h2 jmul js0 jlen jports hk2)
+    (CycleStep.step_field perm _ k play sk R hsel hmul hk1 hs0 hlen hports hgs hRs))
+  join := fun _ => lift hd.join_shared (join_field perm _ k play t.j2 R hsel h2 jmul js0 jlen jports hk2 hgj hRj)
   shared := fun _ => by
     rw [← t.same_J perm]
     exact shared_field perm _ k play t.j4 hsel h4 (by rw [t.same_c]; exact jmul) (by rw [t.same_p]; exact js0)
