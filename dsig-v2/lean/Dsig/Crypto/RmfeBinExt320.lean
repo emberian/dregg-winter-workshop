@@ -114,6 +114,39 @@ theorem destruct5 (x : F2_5) :
   match l, hl with
   | [b0, b1, b2, b3, b4], _ => exact ⟨b0, b1, b2, b3, b4, rfl⟩
 
+/-- The coefficients of a product: schoolbook, then `Y^5 = Y^2 + 1`, `Y^6 = Y^3 + Y`,
+`Y^7 = Y^4 + Y^2`, `Y^8 = Y^3 + Y^2 + 1`. The kernel evaluates `mul` through `modg` and `pmul`
+on lists; this is the same product in `25` coefficient products (`mul_val_eq_mulL`). -/
+def mulL : List GF2 → List GF2 → List GF2
+  | [a0, a1, a2, a3, a4], [b0, b1, b2, b3, b4] =>
+    let p0 := mul a0 b0
+    let p1 := add (mul a0 b1) (mul a1 b0)
+    let p2 := add (add (mul a0 b2) (mul a1 b1)) (mul a2 b0)
+    let p3 := add (add (add (mul a0 b3) (mul a1 b2)) (mul a2 b1)) (mul a3 b0)
+    let p4 := add (add (add (add (mul a0 b4) (mul a1 b3)) (mul a2 b2)) (mul a3 b1)) (mul a4 b0)
+    let p5 := add (add (add (mul a1 b4) (mul a2 b3)) (mul a3 b2)) (mul a4 b1)
+    let p6 := add (add (mul a2 b4) (mul a3 b3)) (mul a4 b2)
+    let p7 := add (mul a3 b4) (mul a4 b3)
+    let p8 := mul a4 b4
+    [add (add p0 p5) p8, add p1 p6, add (add (add p2 p5) p7) p8, add (add p3 p6) p8, add p4 p7]
+  | l, _ => l
+
+private instance : Std.Associative (α := GF2) add := ⟨add_assoc⟩
+private instance : Std.Commutative (α := GF2) add := ⟨add_comm⟩
+
+theorem mul_val_eq_mulL (a b : F2_5) : (mul a b).1 = mulL a.1 b.1 := by
+  rw [K.mul_val]
+  obtain ⟨l, hl⟩ := a
+  obtain ⟨l', hl'⟩ := b
+  match l, hl, l', hl' with
+  | [a0, a1, a2, a3, a4], _, [b0, b1, b2, b3, b4], _ =>
+    have n1 : ∀ x : GF2, neg x = x := fun _ => rfl
+    have t1 : @Eq GF2 true one := rfl
+    have f0 : @Eq GF2 false zero := rfl
+    simp [modg, mulXmod, addHead, mulL, m5, m5Low, padd, psmul, pmul, List.dropLast,
+      List.getLastD, t1, f0, n1, zero_add, add_zero, mul_zero, mul_one]
+    refine ⟨?_, ?_, ?_, ?_, ?_⟩ <;> ac_rfl
+
 end F2_5
 
 /-! ## 2. Pullagurla's Optimal `(3, 5)_2`-RMFE Over `F2_5 = GF(2)[Y] / (Y^5 + Y^2 + 1)` -/
@@ -1497,11 +1530,22 @@ private def ofNat5 (x : Nat) : F2_5 :=
     (decide ((x / 8) % 2 = 1))
     (decide ((x / 16) % 2 = 1))
 
+/-- The coefficients of `peval p t` with every product taken by `F2_5.mulL`. -/
+private def pevalL : List F2_5 → F2_5 → List GF2
+  | [], _ => (zero : F2_5).1
+  | c :: cs, t => padd c.1 (F2_5.mulL t.1 (pevalL cs t))
+
+private theorem peval_val (t : F2_5) : ∀ p : List F2_5, (peval p t).1 = pevalL p t
+  | [] => rfl
+  | c :: cs => by
+    show (add c (mul t (peval cs t))).1 = padd c.1 (F2_5.mulL t.1 (pevalL cs t))
+    rw [K.add_val, F2_5.mul_val_eq_mulL, peval_val t cs]
+
+/-- The interpolation check of a known answer, evaluated on coefficient lists (`pevalL`). -/
 private theorem phi_96_320_kat_check (a : Fin 96 → Bool) (p : List F2_5) (expected : BinExt320)
     (hlen : p.length ≤ 32)
     (hval : (List.finRange 32).all (fun k =>
-      decide (peval p (pts32 k) =
-        phi_3_5 (fun r : Fin 3 => a ⟨k.val * 3 + r.val, by omega⟩))) = true)
+      pevalL p (pts32 k) == (phi_3_5 (fun r : Fin 3 => a ⟨k.val * 3 + r.val, by omega⟩)).1) = true)
     (heval : evalBinExtXFast p = expected) :
     phi_96_320 a = expected := by
   have hall : ∀ k : Fin 32,
@@ -1509,7 +1553,9 @@ private theorem phi_96_320_kat_check (a : Fin 96 → Bool) (p : List F2_5) (expe
         phi_3_5 (fun r : Fin 3 => a ⟨k.val * 3 + r.val, by omega⟩) := by
     intro k
     have hmem : k ∈ List.finRange 32 := List.mem_finRange k
-    exact of_decide_eq_true (List.all_eq_true.mp hval k hmem)
+    apply K.ext
+    rw [peval_val]
+    exact beq_iff_eq.mp (List.all_eq_true.mp hval k hmem)
   exact (phi_96_320_eq_of_witness a p hlen hall).trans heval
 
 private def katPoly_e0 : List F2_5 :=
