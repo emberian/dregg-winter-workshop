@@ -2021,7 +2021,12 @@ impl Coprocessor for IntMulCo {
         // 4. Base forest and linear tree.
         let span = crate::slab::Span::now();
         let mu = tx.draw_challenges(kappa);
-        let base_claim = eq_table(&mu).iter().zip(&abar_r2).fold(BinExt::ZERO, |acc, (&e, &v)| acc ^ (e * v));
+        // The forest's trees past the last product have only ones as leaves: root one.
+        let eq_mu = eq_table(&mu);
+        let base_claim = eq_mu
+            .iter()
+            .enumerate()
+            .fold(BinExt::ZERO, |acc, (k, &e)| acc ^ (e * abar_r2.get(k).copied().unwrap_or(BinExt::ONE)));
         let forest_point: Vec<BinExt> = r2.iter().chain(&mu).copied().collect();
         let (base_gkr, pa, _) = prove_tree(&a_levels, forest_point, base_claim, LABEL_BASE_ROUND, LABEL_BASE_CHILDREN, tx);
         drop((a_levels, a_root));
@@ -2181,8 +2186,11 @@ impl Coprocessor for IntMulCo {
         // 4. Base forest and linear tree and their leaf claims:
         // `leaf + 1 = sum over the leaves of eq(leaf point, leaf) (const + 1) bit~`.
         let mu = t.challenge_exts(kappa);
+        // The forest's trees past the last product have only ones as leaves: root one.
+        let eq_mu = eq_table(&mu);
+        let padding = eq_mu[base_evals.len()..].iter().fold(BinExt::ZERO, |acc, &e| acc ^ e);
         let base_claim =
-            eq_table(&mu).iter().zip(base_evals).fold(A::V::from(BinExt::ZERO), |acc, (&e, v)| acc + v.clone() * e);
+            eq_mu.iter().zip(base_evals).fold(A::V::from(padding), |acc, (&e, v)| acc + v.clone() * e);
         let forest_point: Vec<BinExt> = r2.iter().chain(&mu).copied().collect();
         let (pa, sa) = verify_tree(a, ka, forest_point, base_claim, &proof.base_gkr, LABEL_BASE_ROUND, LABEL_BASE_CHILDREN, t)
             .ok_or(IntMulError::BaseGkr)?;
@@ -2621,6 +2629,20 @@ mod tests {
         vec![a, b, c, d, sum[0], sum[1], sum[2], sum[3], e]
     }
 
+    /// `a b + 2^64 c d + 2^128 e f = g`: three products, so a forest of four base trees, one of
+    /// them all ones.
+    fn three_products_shape() -> SumShape {
+        let prod = |k| ProdShape { weight: weight_pow2(k), a_bits: 64, b_bits: 64 };
+        SumShape { prods: vec![prod(0), prod(64), prod(128)], lins: vec![LinShape { weight: WEIGHT_ONE, bits: 257 }] }
+    }
+
+    fn three_products_row(_: usize, rng: &mut XofRng) -> Vec<u64> {
+        let v: Vec<u64> = (0..6).map(|_| rng.next_u64()).collect();
+        let (ab, cd, ef) = (mul_words(&[v[0]], &[v[1]]), mul_words(&[v[2]], &[v[3]]), mul_words(&[v[4]], &[v[5]]));
+        let sum = add_words(&add_words(&[ab[0], ab[1], 0, 0], &[0, cd[0], cd[1], 0]), &[0, 0, ef[0], ef[1]]);
+        [v, sum].concat()
+    }
+
     /// `a b = c` for 72-bit runs of two words each and a 144-bit run of three: the bits above a
     /// run's width are not read.
     fn partial_runs_shape() -> SumShape {
@@ -2641,9 +2663,10 @@ mod tests {
         type Fill = fn(usize, &mut XofRng) -> Vec<u64>;
         // Per shape: a word and bit of row 2 inside a run (the row becomes false) and one above a
         // run's width, if the shape has one (the row stays true).
-        let cases: [(SumShape, usize, Fill, (usize, u32), Option<(usize, u32)>); 3] = [
+        let cases: [(SumShape, usize, Fill, (usize, u32), Option<(usize, u32)>); 4] = [
             (folded_wide_shape(), 3, folded_wide_row, (9, 17), None),
             (two_products_shape(), 5, two_products_row, (8, 3), None),
+            (three_products_shape(), 3, three_products_row, (7, 40), None),
             (partial_runs_shape(), 4, partial_runs_row, (3, 7), Some((1, 8))),
         ];
         for (shape, rows, fill, inside, above) in cases {
@@ -2676,6 +2699,9 @@ mod tests {
     fn sum_rows_run_hiding() {
         use crate::hidden::harness::{self, Variant};
 
+        let (shape3, rows3) = (three_products_shape(), 3);
+        let (layout3, co3, words3) = sum_instance(&shape3, rows3, 0x73, three_products_row);
+        harness::run(&layout3, &words3, &co3, Variant::default()).unwrap();
         let shape = two_products_shape();
         let (layout, co, words) = sum_instance(&shape, 3, 0x72, two_products_row);
         let proof = harness::run(&layout, &words, &co, Variant::default()).unwrap();
