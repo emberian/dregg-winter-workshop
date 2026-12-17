@@ -338,7 +338,7 @@ fn run_packets(
             ) as usize;
             trees = 1;
         }
-        let ix = ix_zk_verify_crank_auto(verifier, vk_pda, &stage_pda, &acc.data);
+        let ix = ix_zk_verify_crank_auto(verifier, vk_pda, &stage_pda);
         let cu = cost.send(svm, writer, &[ix]);
         if acc.data[STAGE_CRANK_STEP] == STEP_INNER_TREES && tree == trees {
             let next = svm.get_account(&stage_pda).unwrap();

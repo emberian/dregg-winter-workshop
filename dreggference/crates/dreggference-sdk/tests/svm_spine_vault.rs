@@ -208,7 +208,7 @@ impl Env {
         if !zk_stage_verified(&data) {
             use dsig_solana_wire::wire::{STAGE_VK_DIGEST, STAGE_VK_KEY};
             let vk = Address::new_from_array(data[STAGE_VK_KEY..STAGE_VK_DIGEST].try_into().unwrap());
-            let crank = ix_zk_verify_crank_auto(&self.verifier, &vk, stage, &data);
+            let crank = ix_zk_verify_crank_auto(&self.verifier, &vk, stage);
             let keeper = funded(&mut self.svm, 1);
             send(&mut self.svm, &[crank], &keeper, &[&keeper]);
         }
@@ -875,7 +875,7 @@ impl Env {
                 return stage;
             }
             assert!(cost.packets - first < 400);
-            let crank = ix_zk_verify_crank_auto(&v, vk, &stage, &account.data);
+            let crank = ix_zk_verify_crank_auto(&v, vk, &stage);
             cost.send(&mut self.svm, &[crank], &keeper, &[&keeper]);
         }
     }

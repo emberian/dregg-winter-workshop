@@ -191,7 +191,7 @@ impl<'a> CompactPlan<'a> {
         }
         let limit = compact_write_limit(h)?.min(self.proof.len());
         let room = limit.checked_sub(n)?;
-        let crank = ix_zk_verify_crank_auto(&self.verifier, &self.vk, &self.stage, h);
+        let crank = ix_zk_verify_crank_auto(&self.verifier, &self.vk, &self.stage);
         if room == 0 {
             return Some(vec![crank]);
         }

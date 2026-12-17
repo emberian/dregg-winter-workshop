@@ -43,7 +43,7 @@ use crate::lattice::{
 };
 use crate::mmr::{hash_stmt_leaf, mmr_append, mmr_init, mmr_verify_inclusion};
 use crate::pcs::SolanaSecurityTier;
-use crate::slab::{validate_proof_prefix, verify_crank_step};
+use crate::slab::{Crank, validate_proof_prefix, verify_crank};
 use crate::wire::*;
 use crate::slbc::{FREEZE_SLBC_TERM_CHUNK, SLBC_MAGIC, SlbcFreeze, slbc_freeze_step};
 use crate::wprg::{ShoutSpec, VkView, WprgView};
@@ -599,9 +599,14 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
         }
 
         // OP_VERIFY_CRANK: data = [max_substeps: u8, row_chunk_opt: optional u16]
-        // An omitted (or zero) row chunk selects the verifier's default for the circuit.
+        //                     or [max_substeps: u8, 0u16, keep_kcu: u16] (metered)
+        // An omitted (or zero) row chunk selects the verifier's default for the circuit. The
+        // metered form works until `keep_kcu` thousand compute units would remain for the rest
+        // of the transaction (`slab::Crank::Metered`).
         // accounts = [vk_pda (ro), stage_pda (mut)]
-        (OP_VERIFY_CRANK, [vk, stage]) if data.len() == 1 || data.len() == 3 => {
+        (OP_VERIFY_CRANK, [vk, stage])
+            if data.len() == 1 || data.len() == 3 || (data.len() == 5 && rd_u16(data, 1) == 0) =>
+        {
             if !vk.owned_by(id)
                 || !stage.owned_by(id)
                 || vk.data_len() < VK_HEADER_BYTES
@@ -610,7 +615,11 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
                 return Err(STATE);
             }
             let max_steps = data[0].max(1) as usize;
-            let row_chunk = if data.len() == 3 { rd_u16(data, 1) as usize } else { 0 };
+            let crank = match data.len() {
+                5 => Crank::Metered { keep: 1_000 * rd_u16(data, 3) as u64 },
+                3 => Crank::Chunks { row_chunk: rd_u16(data, 1) as usize },
+                _ => Crank::Chunks { row_chunk: 0 },
+            };
 
             let v = vk.try_borrow()?;
             if &v[0..8] != VK_MAGIC || v[VK_PHASE] != PHASE_FROZEN {
@@ -632,13 +641,8 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             {
                 return Err(ProgramError::Custom(ERR_VK_MISMATCH));
             }
-            for _ in 0..max_steps {
-                let done = verify_crank_step(&SolKeccak256, &vk_view, &mut s, row_chunk)
-                    .map_err(ProgramError::Custom)?;
-                if done {
-                    break;
-                }
-            }
+            verify_crank(&SolKeccak256, &vk_view, &mut s, max_steps, crank)
+                .map_err(ProgramError::Custom)?;
             Ok(())
         }
 

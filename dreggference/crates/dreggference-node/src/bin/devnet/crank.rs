@@ -4,8 +4,7 @@ use super::*;
 use dsig_solana_wire::{
     slab::{STEP_INNER_EQ, STEP_OUTER_EQ, STEP_WPRG_WEIGHTS},
     wire::{
-        STAGE_CRANK_STEP, STAGE_ROW_CURSOR, STAGE_STATEMENTS_ROOT, STAGE_STATE_OFF, STAGE_TIER,
-        STAGE_VK_DIGEST,
+        STAGE_CRANK_STEP, STAGE_ROW_CURSOR, STAGE_STATE_OFF,
     },
 };
 
@@ -43,36 +42,26 @@ pub(super) fn retryable(method: &str, err: &Value) -> bool {
         || (method == "sendTransaction" && preflight(err, "BlockhashNotFound"))
 }
 
-fn plan(data: &[u8], rows: usize, words: usize) -> (Option<u16>, usize) {
-    if data.len() < STAGE_STATE_OFF || data[STAGE_TIER] != 1 {
-        return (None, 1);
-    }
-    // Only the three measured D12 keys. Never infer a schedule from a label.
-    let digest = &data[STAGE_VK_DIGEST..STAGE_STATEMENTS_ROOT];
-    if ![
-        Registration::Spend,
-        Registration::JoinSplit,
-        Registration::Fill,
-    ]
-    .into_iter()
-    .any(|k| digest == k.key().1)
-    {
-        return (None, 1);
+/// How many identical metered cranks to send in one window: the cranks the current row phase
+/// still needs at about 1.3M compute units each (equality parents about 860 units, weight rows
+/// about 4,300 on the largest key), at least one and at most six. A crank that finds its phase
+/// finished works on the next one, and one that finds the stage verified returns at once.
+fn window_width(data: &[u8], rows: usize, words: usize) -> usize {
+    if data.len() < STAGE_STATE_OFF {
+        return 1;
     }
     let at = u32::from_le_bytes(
         data[STAGE_ROW_CURSOR..STAGE_ROW_CURSOR + 4]
             .try_into()
             .unwrap(),
     ) as usize;
-    // The first tiled EQ step advances 1128, later steps at most 1248.
-    // Using the upper bound here can only shorten the window.
-    let (end, stride, size) = match data[STAGE_CRANK_STEP] {
-        STEP_WPRG_WEIGHTS => (rows, 260, Some(260)),
-        STEP_OUTER_EQ => (rows, 1248, None),
-        STEP_INNER_EQ => (words, 1248, None),
-        _ => return (None, 1),
+    let (end, cost) = match data[STAGE_CRANK_STEP] {
+        STEP_WPRG_WEIGHTS => (rows, 4_300),
+        STEP_OUTER_EQ => (rows, 860),
+        STEP_INNER_EQ => (words, 860),
+        _ => return 1,
     };
-    (size, end.saturating_sub(at).div_ceil(stride).clamp(1, 6))
+    (end.saturating_sub(at) * cost).div_ceil(1_300_000).clamp(1, 6)
 }
 
 fn send_window(url: &str, mut pending: Vec<(String, String)>) -> Result<u64, String> {
@@ -166,17 +155,12 @@ pub(super) fn advance(
             eprintln!("[{label}] Stage {stage} VERIFIED after one fused and {sequence} standalone cranks in {windows} windows");
             return Ok(());
         }
-        let (chunk, width) = if serial {
-            (None, 1)
+        let width = if serial {
+            1
         } else {
-            plan(&data, view.wprg.num_and_rows, view.wprg.num_words)
+            window_width(&data, view.wprg.num_and_rows, view.wprg.num_words)
         };
-        let ix = match chunk {
-            Some(rows) => {
-                dreggference_sdk::pool_tab::ix_zk_verify_crank(verifier, vk, stage, 1, Some(rows))
-            }
-            None => ix_zk_verify_crank_auto(verifier, vk, stage, &data),
-        };
+        let ix = ix_zk_verify_crank_auto(verifier, vk, stage);
         let hash = get_latest_blockhash(url)?;
         let mut pending = Vec::with_capacity(width);
         for _ in 0..width.min(800 - sequence as usize) {
@@ -222,23 +206,16 @@ mod tests {
     }
 
     #[test]
-    fn bounded_schedule_only_for_registered_everyday_keys() {
+    fn window_width_follows_the_rows_left_in_a_row_phase() {
         let mut header = [0; STAGE_STATE_OFF];
-        header[STAGE_TIER] = 1;
         header[STAGE_CRANK_STEP] = STEP_WPRG_WEIGHTS;
-        for key in [
-            Registration::Spend,
-            Registration::Fill,
-            Registration::JoinSplit,
-        ] {
-            header[STAGE_VK_DIGEST..STAGE_STATEMENTS_ROOT].copy_from_slice(&key.key().1);
-            assert_eq!(plan(&header, 13074, 13074), (Some(260), 6));
-            assert_eq!(plan(&header, 270, 270), (Some(260), 2));
-            header[STAGE_TIER] = 2;
-            assert_eq!(plan(&header, 13074, 13074), (None, 1));
-            header[STAGE_TIER] = 1;
-            header[STAGE_VK_DIGEST] ^= 1;
-            assert_eq!(plan(&header, 13074, 13074), (None, 1));
-        }
+        assert_eq!(window_width(&header, 13_081, 12_992), 6);
+        assert_eq!(window_width(&header, 270, 270), 1);
+        header[STAGE_ROW_CURSOR..STAGE_ROW_CURSOR + 4].copy_from_slice(&12_500u32.to_le_bytes());
+        assert_eq!(window_width(&header, 13_081, 12_992), 2);
+        header[STAGE_CRANK_STEP] = STEP_INNER_EQ;
+        assert_eq!(window_width(&header, 13_081, 12_992), 1);
+        header[STAGE_CRANK_STEP] = 9;
+        assert_eq!(window_width(&header, 13_081, 12_992), 1);
     }
 }

@@ -190,8 +190,9 @@ Across repeated Keccak rounds, the slab verifier now retains high equality
 prefixes and contracts contiguous outputs in 32-row tiles. The low five
 bits have only 63 signed displacements. Boundary rows fall back to
 individual products. The same scratch is reused by later phases.
-260 rows per weight crank applies only to the profiled Everyday80
-keys, including the new recoverable PayWord key.
+The table below used fixed 260-row weight cranks. Cranks are now
+metered by the verifier itself (`slab::Crank::Metered`) and run each
+phase until the transaction's compute is nearly spent, for every key.
 
 | Depth-two proof | Upload through first + remaining | Weights CU | Equality CU | Total stage CU |
 | --- | ---: | ---: | ---: | ---: |
