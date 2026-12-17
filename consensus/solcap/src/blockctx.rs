@@ -497,3 +497,30 @@ pub fn footer_json(block: &Block) -> Result<serde_json::Value, String> {
         "markers": markers,
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::ranks;
+    use bitvec::prelude::*;
+
+    /// Bitmaps made by `solana-signer-store`'s own encoders decode to the ranks set in them,
+    /// for one vector (base 2) and for two disjoint ones (base 3, either kind a signer).
+    #[test]
+    fn signer_store_bitmaps_decode_to_their_ranks() {
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for n in [1usize, 5, 7, 8, 9, 644, 645, 2000] {
+            let a: BitVec<u8, Lsb0> = (0..n).map(|_| next() % 3 == 0).collect();
+            let want: Vec<u16> = a.iter_ones().map(|i| i as u16).collect();
+            assert_eq!(ranks(&solana_signer_store::encode_base2(&a).unwrap()).unwrap(), want);
+            let b: BitVec<u8, Lsb0> = (0..n).map(|i| !a[i] && next() % 2 == 0).collect();
+            let want: Vec<u16> = (0..n).filter(|&i| a[i] || b[i]).map(|i| i as u16).collect();
+            assert_eq!(ranks(&solana_signer_store::encode_base3(&a, &b).unwrap()).unwrap(), want);
+        }
+    }
+}
