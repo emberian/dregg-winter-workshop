@@ -7,7 +7,10 @@ import Dsig.Curves.Secp256k1
 `circuit` is one signature for the prime-field sidecar prover, over secp256k1's own base field
 `p = 2^256 - 2^32 - 977`: the short-Weierstrass circuit `Dsig.Sidecar.Weierstrass.circuit` at
 `inst` (Renes–Costello–Batina complete formulas, `a = 0`, `Dsig.Curves.Secp256k1.formulas`). It
-checks `e G + r Q - s R = O` with `R = (r, y_R)` on the curve and `y_R`'s parity a committed bit.
+checks `e G + r Q - s R = O` with `R = (r, y_R)` on the curve and `y_R`'s parity a committed bit:
+`y_R` is committed as 256 bits (`Inst.ybits`), packed into its field element and compared with
+`p` in the circuit's layers like `Q_x, Q_y < p` and `r, s < n` (`Dsig.Sidecar.LtTree`), with no
+committed less-than witness, so the 1,943 slots fit a 2,048-slot block.
 
 `secp256k1Sidecar_sound`: on every input on which `circuit` holds, `Rel` (`Dsig.Curves.Secp256k1`)
 holds of the committed `Q = (Q_x, Q_y)`, `e`, `r`, `s` and parity `v`; with the group-law step
@@ -25,6 +28,7 @@ The layout of `Dsig.Sidecar.Weierstrass` with:
 | `770 .. 1025` | bits of `r` |
 | `1026 .. 1281` | bits of `s` |
 | `1282 .. 1536` | bits `1 .. 255` of `y_R` |
+| `1537 .. 1942` | field elements, table and accumulators |
 
 `linkRange = (1, 768)`: `Q_x | Q_y | e` (the binary side hashes `Q` to the sender address and
 computes `e` from the transaction). `pubBits` are slots `1 .. 1281`: proved on its own, the
@@ -83,7 +87,7 @@ def inst : Inst p where
   rBase := 770
   sBase := 1026
   fb := 1537
-  compact := false
+  ybits := true
   yLow := [vSlot]
   yHigh := yExtra
   y_len := fun _ => by simp [yExtra, Weierstrass.slots_length]
@@ -116,7 +120,7 @@ theorem secp256k1Sidecar_sound (h : circuit.Holds input) :
   refine ⟨y, ?_, he, hQ, hR, hr1, hrn, hs1, hsn, hz⟩
   rw [hy rfl]
   have hb1 : (input vSlot).val ≤ 1 := hb vSlot (by
-    simp [Weierstrass.bitSlots, Weierstrass.coreBits, inst])
+    simp [Weierstrass.bitSlots, inst])
   show bitsVal input (vSlot :: yExtra) % 2 = _
   simp only [bitsVal]
   omega
@@ -164,11 +168,12 @@ end Main
 def artifact : ByteArray := encode circuit
 
 #guard circuit.layers.length == 9
-#guard circuit.layers.map (fun l => l.wires.length) == [4766, 2954, 2689, 1921, 1537, 1921, 1921, 1153, 1]
+#guard circuit.layers.map (fun l => l.wires.length) == [6051, 3599, 3014, 2086, 1622, 1966, 1946, 1153, 1]
 #guard circuit.stride 0 == inSize
-#guard circuit.lgStride 0 == 12
+#guard inSize == 1943
+#guard circuit.lgStride 0 == 11
 #guard decide circuit.WF
-#guard artifact.size == 2368600
-#guard fnv1a64 artifact == 5318099407062752957
+#guard artifact.size == 2388996
+#guard fnv1a64 artifact == 7342271130838737647
 
 end Dsig.Sidecar.Secp256k1

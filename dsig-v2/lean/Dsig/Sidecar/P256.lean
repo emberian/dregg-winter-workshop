@@ -8,7 +8,7 @@ import Dsig.Curves.P256
 `p = 2^256 - 2^224 + 2^192 + 2^96 - 1`: the short-Weierstrass circuit
 `Dsig.Sidecar.Weierstrass.circuit` at `inst` (Renes–Costello–Batina complete formulas,
 `a = -3`, `Dsig.Curves.P256.formulas`). It checks `e G + r Q - s R = O` with `R = (r, y_R)` on the
-curve for a committed `y_R`, in the compact mode of the generic circuit: `y_R` is one field-element
+curve for a committed `y_R`, with `y_R` only a field element (`Inst.ybits` false): `y_R` is one field-element
 slot (canonical as an element of `F_p`, with no bits), and `Q_x, Q_y < p`, `r, s < n` are
 computed in the circuit's layers from the bits (`Dsig.Sidecar.LtTree`) with nothing committed, so
 the 1,687 slots fit a 2,048-slot block. It serves the passkey proof (`panzk/crates/panzk-passkey`): the
@@ -89,7 +89,7 @@ def inst : Inst p where
   rBase := 769
   sBase := 1025
   fb := 1281
-  compact := true
+  ybits := false
   yLow := []
   yHigh := []
   y_len := fun h => absurd h (by decide)

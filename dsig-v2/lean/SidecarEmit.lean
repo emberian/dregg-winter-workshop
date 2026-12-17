@@ -12,7 +12,7 @@ vector (3343 field elements, 32 little-endian bytes each), on which the circuit 
 `ed25519_vectors.wit` the input vectors of that test, a Solana mainnet transaction signature and
 RFC 8032 `TEST SHA(abc)`, one after another. `secp256k1_ecdsa.qcir` is the secp256k1 ECDSA and
 key-recovery circuit (`Dsig.Sidecar.Secp256k1`), `secp256k1_eip155.wit` its input vector for
-EIP-155's example transaction (3228 elements of 32 little-endian bytes). `p256_ecdsa.qcir` is the P-256
+EIP-155's example transaction (1943 elements of 32 little-endian bytes). `p256_ecdsa.qcir` is the P-256
 ECDSA circuit (`Dsig.Sidecar.P256`), `p256_rfc6979.wit` and `p256_passkey.wit` its input vectors
 for RFC 6979 A.2.5's signature and the `valid` passkey assertion of `panzk-passkey`'s vectors
 (1687 elements of 32 little-endian bytes each). `bls_pairing.qcir` is the

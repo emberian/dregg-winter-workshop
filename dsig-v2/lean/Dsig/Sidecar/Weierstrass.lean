@@ -8,11 +8,13 @@ import Dsig.Sidecar.LtTree
 
 `circuit I` is one signature for the prime-field sidecar prover, over the curve's own base field
 `p`, compiled (`Sidecar.compile`) from the programs of `Dsig.Sidecar.WeierstrassProg` (the
-curve's complete formulas `I.F`), booleanity, packing and less-than checks on committed bits. It
-checks `e G + r Q - s R = O` with `R = (r, y_R)` on the curve. The instances are secp256k1
-(`Dsig.Sidecar.Secp256k1`) and P-256 (`Dsig.Sidecar.P256`); an instance `I : Inst p` brings the
-affine curve, its formulas, the program of its curve equation, the primality of `p`, and where
-the bits of `r`, `s` and `y_R` and the public bits sit.
+curve's complete formulas `I.F`), booleanity and packing of committed bits, and comparisons with
+constants computed in the circuit's layers from the bits (`Dsig.Sidecar.LtTree`), with no
+committed witness. It checks `e G + r Q - s R = O` with `R = (r, y_R)` on the curve. The
+instances are secp256k1 (`Dsig.Sidecar.Secp256k1`) and P-256 (`Dsig.Sidecar.P256`); an instance
+`I : Inst p` brings the affine curve, its formulas, the program of its curve equation, the
+primality of `p`, where the bits of `r` and `s` and the public bits sit, and whether `y_R` is also
+committed as bits (`I.ybits`, for a statement about its parity).
 
 `sound`: on every input on which `circuit I` holds, every committed bit slot holds `0` or `1`,
 and `RelY` (`Dsig.Curves.Weierstrass`) holds of the committed `Q = (Q_x, Q_y)`, `e`, `r`, `s` and
@@ -27,18 +29,18 @@ power-of-two blocks (`stack n (circuit I) (circuit I).lgStride`), each copy with
 | `1 .. 256` | bits of `Q_x`, `t`-th at `1 + t` (least significant first) |
 | `257 .. 512` | bits of `Q_y` |
 | `513 .. 768` | bits of `e` |
-| `769 .. 1536` | bits of `r` (from `I.rBase`), `s` (from `I.sBase`) and `y_R` (`I.yLow ++ I.yHigh`) |
-| `1537 .. 1543` | `Q_x, Q_y, r, s, y_R, r⁻¹, s⁻¹` as field elements |
-| `1544 .. 1555` | `G + Q`, `G - R`, `Q - R`, `G + Q - R` (projective, three slots each) |
-| `1556 .. 1942` | the accumulator `A_c` after `2 c` bit positions, `c = 0 .. 128`, three slots each |
-| `1943 .. 3227` | less-than witnesses for `Q_x, Q_y, y_R < p` and `r, s < n`: the bits of `c - 1 - x`, a carry |
+| `769 .. fb - 1` | bits of `r` (from `I.rBase`), `s` (from `I.sBase`) and, if `I.ybits`, `y_R` (`I.yLow ++ I.yHigh`) |
+| `fb .. fb + 6` | `Q_x, Q_y, r, s, y_R, r⁻¹, s⁻¹` as field elements |
+| `fb + 7 .. fb + 18` | `G + Q`, `G - R`, `Q - R`, `G + Q - R` (projective, three slots each) |
+| `fb + 19 .. fb + 405` | the accumulator `A_c` after `2 c` bit positions, `c = 0 .. 128`, three slots each |
 
-`linkRange = (1, 768)`: `Q_x | Q_y | e`. `pubBits` are slots `1 .. I.pubLen`.
+`inSize = fb + 406`. `linkRange = (1, 768)`: `Q_x | Q_y | e`. `pubBits` are slots `1 .. I.pubLen`.
 
 ## Checks
 
 * every committed bit `b` satisfies `b * b = b`;
-* `Q_x, Q_y, r, s, y_R` are the integers of their bits, below `p` (and `r, s` below `n`);
+* `Q_x, Q_y, r, s` (and `y_R` if `I.ybits`) are the integers of their bits, `Q_x, Q_y` (and `y_R`)
+  below `p` and `r, s` below `n`, compared in the layers (`LtTree.cmpGadget`);
 * `Q` and `R = (r, y_R)` on the curve (`I.curveProg`); `r r⁻¹` and `s s⁻¹` equal slot `0`, the one;
 * the four table sums by complete addition; `A_0 = O`;
 * `A_{c + 1}` is two ladder steps from `A_c` (selections read the bits of `e`, `r`, `s` at
@@ -82,16 +84,15 @@ structure Inst (p : Nat) [NeZero p] where
   /-- The first of the field-element slots `x_Q, y_Q, r, s, y_R, r⁻¹, s⁻¹`, then the table and
   the accumulators. -/
   fb : Nat
-  /-- Compact: `y_R` is one field-element slot with no bits, and the four comparisons are
-  computed in the circuit's layers (`LtTree.cmpGadget`) with no committed witness. Otherwise
-  `y_R` has 256 committed bits, compared with `p` like `Q_x, Q_y, r, s`, each by committed
-  less-than witnesses (`Bits.ltGadgets`) after the accumulators. -/
-  compact : Bool
+  /-- `y_R` is also committed as 256 bits (`yLow ++ yHigh`), packed into its field-element slot
+  and compared with `p` in the layers, so a statement can read its parity. Otherwise `y_R` is
+  only its field-element slot. -/
+  ybits : Bool
   /-- The bits of `y_R`, least significant first, are `yLow ++ yHigh`; `yLow` sits between the
   bits of `e` and `r` in the order of the booleanity checks. -/
   yLow : List Nat
   yHigh : List Nat
-  y_len : compact = false → yLow.length + yHigh.length = 256
+  y_len : ybits = true → yLow.length + yHigh.length = 256
   /-- The public bits are slots `1 .. pubLen`, all committed bits. -/
   pubLen : Nat
   pub_mem : ∀ t, t < pubLen →
@@ -117,16 +118,8 @@ def tSlots : List Nat := t3s I ++ t5s I ++ t6s I ++ t7s I
 /-- The accumulator after `2 c` bit positions. -/
 def acc (c : Nat) : List Nat := [I.fb + 19 + 3 * c, I.fb + 20 + 3 * c, I.fb + 21 + 3 * c]
 
-def ltQx : LtWit := ⟨I.fb + 406, 256⟩
-def ltQy : LtWit := ⟨I.fb + 663, 256⟩
-def ltY : LtWit := ⟨I.fb + 920, 256⟩
-def ltR : LtWit := ⟨I.fb + 1177, 256⟩
-def ltS : LtWit := ⟨I.fb + 1434, 256⟩
-
-def lws : List LtWit := [ltQx I, ltQy I, ltY I, ltR I, ltS I]
-
-/-- The slots: the accumulators end at `fb + 405`; the less-than witnesses take `1285` more. -/
-def inSize : Nat := if I.compact then I.fb + 406 else I.fb + 1691
+/-- The slots: the accumulators end at `fb + 405`. -/
+def inSize : Nat := I.fb + 406
 
 def rSlots : List Nat := slots I.rBase 256
 def sSlots : List Nat := slots I.sBase 256
@@ -138,11 +131,8 @@ def bit (w k : Nat) : Nat :=
   if w < 4 then 513 + 64 * w + k else if w < 8 then I.rBase + 64 * (w - 4) + k
   else I.sBase + 64 * ((w - 8) % 4) + k
 
-/-- The bits of `Q`, `e`, `r`, `s` and `y_R`. -/
-def coreBits : List Nat := qxSlots ++ qySlots ++ eSlots ++ I.yLow ++ rSlots I ++ sSlots I ++ I.yHigh
-
-/-- Every committed bit. -/
-def bitSlots : List Nat := coreBits I ++ if I.compact then [] else (lws I).flatMap fun z => z.zs ++ z.carries
+/-- Every committed bit: those of `Q`, `e`, `r`, `s` and `y_R`. -/
+def bitSlots : List Nat := qxSlots ++ qySlots ++ eSlots ++ I.yLow ++ rSlots I ++ sSlots I ++ I.yHigh
 
 def onCurveG (x y : Nat) : Gadget p := .prog [x, y] I.curveProg [] [I.curveOut]
 
@@ -184,25 +174,19 @@ def final : Gadget p := .lin [(I.fb + 21 + 3 * 128, 1)]
 
 def packs : List (Gadget p) :=
   [pack qxSlots (xQ I), pack qySlots (yQ I), pack (rSlots I) (rF I), pack (sSlots I) (sF I)] ++
-    if I.compact then [] else [pack (yBits I) (yR I)]
+    if I.ybits then [pack (yBits I) (yR I)] else []
 
-/-- The four comparisons computed in the layers (compact). -/
+/-- The comparisons, computed in the layers: `Q_x, Q_y < p`, `r, s < n` and, if `I.ybits`,
+`y_R < p`. -/
 def cmps : List (Gadget p) :=
   [LtTree.cmpGadget qxSlots 8 p, LtTree.cmpGadget qySlots 8 p, LtTree.cmpGadget (rSlots I) 8 I.C.n,
-    LtTree.cmpGadget (sSlots I) 8 I.C.n]
-
-/-- The five comparisons by committed witnesses. -/
-def ltWits : List (Gadget p) :=
-  ltGadgets qxSlots (ltQx I) p ++ ltGadgets qySlots (ltQy I) p ++ ltGadgets (yBits I) (ltY I) p ++
-    ltGadgets (rSlots I) (ltR I) I.C.n ++ ltGadgets (sSlots I) (ltS I) I.C.n
-
-def lts : List (Gadget p) := if I.compact then cmps I else ltWits I
+    LtTree.cmpGadget (sSlots I) 8 I.C.n] ++ if I.ybits then [LtTree.cmpGadget (yBits I) 8 p] else []
 
 def points : List (Gadget p) :=
   [onCurveG I (xQ I) (yQ I), onCurveG I (rF I) (yR I), inv (rF I) (rInv I), inv (sF I) (sInv I), tableG I]
 
 def gadgets : List (Gadget p) :=
-  (bitSlots I).map Gadget.bool ++ packs I ++ lts I ++ points I ++ acc0 I ++ (List.range 128).map (seg I) ++
+  (bitSlots I).map Gadget.bool ++ packs I ++ cmps I ++ points I ++ acc0 I ++ (List.range 128).map (seg I) ++
     [final I]
 
 /-- **The per-signature circuit.** -/
@@ -371,7 +355,7 @@ theorem mem_bool {s : Nat} (h : s ∈ bitSlots I) : Gadget.bool s ∈ gadgets I 
   exact Or.inl (Or.inl (Or.inl (Or.inl (Or.inl (Or.inl ⟨s, h, rfl⟩)))))
 theorem mem_packs {g : Gadget p} (h : g ∈ packs I) : g ∈ gadgets I := by
   simp only [gadgets, List.mem_append]; exact Or.inl (Or.inl (Or.inl (Or.inl (Or.inl (Or.inr h)))))
-theorem mem_lts {g : Gadget p} (h : g ∈ lts I) : g ∈ gadgets I := by
+theorem mem_cmps {g : Gadget p} (h : g ∈ cmps I) : g ∈ gadgets I := by
   simp only [gadgets, List.mem_append]; exact Or.inl (Or.inl (Or.inl (Or.inl (Or.inr h))))
 theorem mem_points {g : Gadget p} (h : g ∈ points I) : g ∈ gadgets I := by
   simp only [gadgets, List.mem_append]; exact Or.inl (Or.inl (Or.inl (Or.inr h)))
@@ -382,17 +366,14 @@ theorem mem_seg {c : Nat} (h : c < 128) : seg I c ∈ gadgets I := by
 theorem mem_final : final I ∈ gadgets I := by
   simp only [gadgets, List.mem_append]; exact Or.inr (List.mem_singleton_self _)
 
-theorem mem_core {s : Nat} (h : s ∈ coreBits I) : s ∈ bitSlots I := by
-  simp only [bitSlots, List.mem_append]; exact Or.inl h
-
 /-- **Soundness of the per-signature circuit.** On every input on which `circuit I` holds, every
 committed bit slot holds `0` or `1`, and the committed key `Q` (slots `1 .. 512`), digest `e`
 (`513 .. 768`), `r` and `s`, read as little-endian integers, and some `y_R` satisfy `RelY`: `Q`
 and `R = (r, y_R)` are on the curve with canonical coordinates, `r, s ∈ [1, n)`, `e < 2^256`,
 and `e G + r Q - s R`, by the complete formulas, is the identity. `y_R` is the value of slot
-`yR I`, and outside the compact mode also the integer of the bits `yBits I`. -/
+`yR I`, and if `I.ybits` also the integer of the bits `yBits I`. -/
 theorem sound (h : (circuit I).Holds input) :
-    Bits input (bitSlots I) ∧ ∃ y, (input (yR I)).val = y ∧ (I.compact = false → y = bitsVal input (yBits I)) ∧
+    Bits input (bitSlots I) ∧ ∃ y, (input (yR I)).val = y ∧ (I.ybits = true → y = bitsVal input (yBits I)) ∧
       RelY I.C I.F (bitsVal input qxSlots, bitsVal input qySlots) (bitsVal input eSlots)
         (bitsVal input (rSlots I)) (bitsVal input (sSlots I)) y := by
   have h2 : 2 ≤ p := I.prime.two_le
@@ -403,76 +384,42 @@ theorem sound (h : (circuit I).Holds input) :
     Dsig.Sidecar.Prime.fin_idem I.prime (mem (.bool s) (mem_bool I hm))
   have hbits : Bits input (bitSlots I) := fun s hm => val_le_one h2 (hbF s hm)
   have hsel : ∀ s k, k < 64 → input (bit I s k) = 0 ∨ input (bit I s k) = 1 := fun s k hk =>
-    hbF _ (mem_core I (by rcases bit_mem I s k hk with m | m | m <;> simp [coreBits, m]))
+    hbF _ (by rcases bit_mem I s k hk with m | m | m <;> simp [bitSlots, m])
   have hselb : ∀ ops, SelBool (bit I) input ops := selBool_of hsel
-  have hcore : ∀ l : List Nat, (∀ x ∈ l, x ∈ coreBits I) → Bits input l := fun l hl =>
-    hbits.mono fun x hx => mem_core I (hl x hx)
-  have hq : 2 ^ 130 < p := I.big
-  have hp256 : p ≤ 2 ^ (128 * 2) := Nat.le_of_lt I.small
-  have hn256 : I.C.n ≤ 2 ^ (128 * 2) := Nat.le_of_lt (Nat.lt_trans I.n_lt I.small)
-  have hltm : ∀ g, g ∈ lts I → g.Sem (bit I) input := fun g hg => mem g (mem_lts I hg)
-  have bQx : Bits input qxSlots := hcore _ fun x hx => by simp [coreBits, hx]
-  have bQy : Bits input qySlots := hcore _ fun x hx => by simp [coreBits, hx]
-  have bE : Bits input eSlots := hcore _ fun x hx => by simp [coreBits, hx]
-  have bR : Bits input (rSlots I) := hcore _ fun x hx => by simp [coreBits, hx]
-  have bS : Bits input (sSlots I) := hcore _ fun x hx => by simp [coreBits, hx]
+  have hcore : ∀ l : List Nat, (∀ x ∈ l, x ∈ bitSlots I) → Bits input l := fun l hl =>
+    hbits.mono fun x hx => hl x hx
+  have bQx : Bits input qxSlots := hcore _ fun x hx => by simp [bitSlots, hx]
+  have bQy : Bits input qySlots := hcore _ fun x hx => by simp [bitSlots, hx]
+  have bE : Bits input eSlots := hcore _ fun x hx => by simp [bitSlots, hx]
+  have bR : Bits input (rSlots I) := hcore _ fun x hx => by simp [bitSlots, hx]
+  have bS : Bits input (sSlots I) := hcore _ fun x hx => by simp [bitSlots, hx]
   have hpk : ∀ g, g ∈ packs I → g.Sem (bit I) input := fun g hg => mem g (mem_packs I hg)
-  -- the integers below `p` and `n`, and `y_R`
-  obtain ⟨lQx, lQy, lR, lS, y, vY, lY, hyB⟩ : bitsVal input qxSlots < p ∧ bitsVal input qySlots < p ∧
-      bitsVal input (rSlots I) < I.C.n ∧ bitsVal input (sSlots I) < I.C.n ∧
-      ∃ y, (input (yR I)).val = y ∧ y < p ∧ (I.compact = false → y = bitsVal input (yBits I)) := by
-    cases hc : I.compact
-    · -- committed less-than witnesses
-      have hl : lts I = ltWits I := by simp [lts, hc]
-      have hz : ∀ z ∈ lws I, Bits input z.zs ∧ Bits input z.carries := by
-        intro z hz
-        refine ⟨hbits.mono fun x hx => ?_, hbits.mono fun x hx => ?_⟩
-        · simp only [bitSlots, hc, List.mem_append, List.mem_flatMap, Bool.false_eq_true, ite_false]
-          exact Or.inr ⟨z, hz, Or.inl hx⟩
-        · simp only [bitSlots, hc, List.mem_append, List.mem_flatMap, Bool.false_eq_true, ite_false]
-          exact Or.inr ⟨z, hz, Or.inr hx⟩
-      have bY : Bits input (yBits I) := hcore _ fun x hx => by
-        rcases List.mem_append.1 hx with m | m <;> simp [coreBits, m]
-      have hw : ∀ g, g ∈ ltWits I → g.Sem (bit I) input := fun g hg => hltm g (hl ▸ hg)
-      have zQx := hz (ltQx I) (by simp [lws])
-      have zQy := hz (ltQy I) (by simp [lws])
-      have zY := hz (ltY I) (by simp [lws])
-      have zR := hz (ltR I) (by simp [lws])
-      have zS := hz (ltS I) (by simp [lws])
-      have lQx := lt_sound (bits := qxSlots) (z := ltQx I) (c := p) hq h0 bQx zQx.1 zQx.2
-        (by simp [qxSlots, slots, LtWit.nch, ltQx]) (by omega) (by simpa [LtWit.nch, ltQx] using hp256)
-        (fun g hg => hw g (by unfold ltWits; simp only [List.mem_append, hg, true_or]))
-      have lQy := lt_sound (bits := qySlots) (z := ltQy I) (c := p) hq h0 bQy zQy.1 zQy.2
-        (by simp [qySlots, slots, LtWit.nch, ltQy]) (by omega) (by simpa [LtWit.nch, ltQy] using hp256)
-        (fun g hg => hw g (by unfold ltWits; simp only [List.mem_append, hg, true_or, or_true]))
-      have lY := lt_sound (bits := yBits I) (z := ltY I) (c := p) hq h0 bY zY.1 zY.2
-        (by simp only [yBits, List.length_append, I.y_len hc]; simp [LtWit.nch, ltY]) (by omega)
-        (by simpa [LtWit.nch, ltY] using hp256)
-        (fun g hg => hw g (by unfold ltWits; simp only [List.mem_append, hg, true_or, or_true]))
-      have lR := lt_sound (bits := rSlots I) (z := ltR I) (c := I.C.n) hq h0 bR zR.1 zR.2
-        (by simp [rSlots, slots, LtWit.nch, ltR]) I.n_pos (by simpa [LtWit.nch, ltR] using hn256)
-        (fun g hg => hw g (by unfold ltWits; simp only [List.mem_append, hg, true_or, or_true]))
-      have lS := lt_sound (bits := sSlots I) (z := ltS I) (c := I.C.n) hq h0 bS zS.1 zS.2
-        (by simp [sSlots, slots, LtWit.nch, ltS]) I.n_pos (by simpa [LtWit.nch, ltS] using hn256)
-        (fun g hg => hw g (by unfold ltWits; simp only [List.mem_append, hg, or_true]))
+  -- the integers below `p` and `n`, compared in the layers
+  have hw : ∀ g, g ∈ cmps I → g.Sem (bit I) input := fun g hg => mem g (mem_cmps I hg)
+  have hpb : p < 2 ^ qxSlots.length := by simpa [qxSlots, slots] using I.small
+  have hnb : I.C.n < 2 ^ (rSlots I).length := by simpa [rSlots, slots] using Nat.lt_trans I.n_lt I.small
+  have lQx := LtTree.cmp_sound (k := 8) h2 (by simp [qxSlots, slots]) hpb h0 bQx (hselb _)
+    (hw _ (by simp [cmps]))
+  have lQy := LtTree.cmp_sound (k := 8) h2 (by simp [qySlots, slots])
+    (by simpa [qySlots, slots] using I.small) h0 bQy (hselb _) (hw _ (by simp [cmps]))
+  have lR := LtTree.cmp_sound (k := 8) h2 (by simp [rSlots, slots]) hnb h0 bR (hselb _)
+    (hw _ (by simp [cmps]))
+  have lS := LtTree.cmp_sound (k := 8) h2 (by simp [sSlots, slots])
+    (by simpa [sSlots, slots] using Nat.lt_trans I.n_lt I.small) h0 bS (hselb _) (hw _ (by simp [cmps]))
+  -- `y_R`, and its bits if committed
+  obtain ⟨y, vY, lY, hyB⟩ : ∃ y, (input (yR I)).val = y ∧ y < p ∧
+      (I.ybits = true → y = bitsVal input (yBits I)) := by
+    cases hc : I.ybits
+    · exact ⟨_, rfl, (input (yR I)).isLt, fun h => absurd h (by simp)⟩
+    · have bY : Bits input (yBits I) := hcore _ fun x hx => by
+        rcases List.mem_append.1 hx with m | m <;> simp [bitSlots, m]
+      have hlen : (yBits I).length = 2 ^ 8 := by
+        simp only [yBits, List.length_append, I.y_len hc]
+      have lY := LtTree.cmp_sound (k := 8) h2 hlen (by rw [hlen]; exact I.small) h0 bY (hselb _)
+        (hw _ (by simp [cmps, hc]))
       have pY := pack_sound (hpk _ (by simp [packs, hc]) : (pack (q := p) (yBits I) (yR I)).Sem (bit I) input)
-      refine ⟨lQx, lQy, lR, lS, _, rfl, ?_, fun _ => ?_⟩
-      · exact (input (yR I)).isLt
-      · rw [pY, Fin.val_ofNat, Nat.mod_eq_of_lt lY]
-    · -- comparisons in the layers
-      have hl : lts I = cmps I := by simp [lts, hc]
-      have hw : ∀ g, g ∈ cmps I → g.Sem (bit I) input := fun g hg => hltm g (hl ▸ hg)
-      have hpb : p < 2 ^ qxSlots.length := by simpa [qxSlots, slots] using I.small
-      have hnb : I.C.n < 2 ^ (rSlots I).length := by simpa [rSlots, slots] using Nat.lt_trans I.n_lt I.small
-      have lQx := LtTree.cmp_sound (k := 8) h2 (by simp [qxSlots, slots]) hpb h0 bQx (hselb _)
-        (hw _ (by simp [cmps]))
-      have lQy := LtTree.cmp_sound (k := 8) h2 (by simp [qySlots, slots])
-        (by simpa [qySlots, slots] using I.small) h0 bQy (hselb _) (hw _ (by simp [cmps]))
-      have lR := LtTree.cmp_sound (k := 8) h2 (by simp [rSlots, slots]) hnb h0 bR (hselb _)
-        (hw _ (by simp [cmps]))
-      have lS := LtTree.cmp_sound (k := 8) h2 (by simp [sSlots, slots])
-        (by simpa [sSlots, slots] using Nat.lt_trans I.n_lt I.small) h0 bS (hselb _) (hw _ (by simp [cmps]))
-      exact ⟨lQx, lQy, lR, lS, _, rfl, (input (yR I)).isLt, fun h => absurd h (by simp)⟩
+      refine ⟨_, rfl, (input (yR I)).isLt, fun _ => ?_⟩
+      rw [pY, Fin.val_ofNat, Nat.mod_eq_of_lt lY]
   -- the packed field elements
   have pQx := pack_sound (hpk _ (by simp [packs]) : (pack (q := p) qxSlots (xQ I)).Sem (bit I) input)
   have pQy := pack_sound (hpk _ (by simp [packs]) : (pack (q := p) qySlots (yQ I)).Sem (bit I) input)
@@ -583,8 +530,8 @@ theorem sound (h : (circuit I).Holds input) :
   have hpos : positions.take (2 * 128) = positions := List.take_of_length_le (by simp [positions])
   rw [hA0, hpos, bitsAt_eq I h2 (hcore _ fun x hx => by
       rcases List.mem_append.1 hx with m | m
-      · rcases List.mem_append.1 m with m | m <;> simp [coreBits, m]
-      · simp [coreBits, m]), htab] at hlad
+      · rcases List.mem_append.1 m with m | m <;> simp [bitSlots, m]
+      · simp [bitSlots, m]), htab] at hlad
   have hfin := mem (final I) (mem_final I)
   simp only [final, Gadget.Sem, linSum] at hfin
   have hZ : (slotPt input (acc I 128)).Z = 0 := by
@@ -605,7 +552,7 @@ theorem pubBits_bits (h : (circuit I).Holds input) : Bits input (circuit I).pubB
   rw [hp, List.mem_map] at hs
   obtain ⟨t, ht, rfl⟩ := hs
   have hm := I.pub_mem t (List.mem_range.1 ht)
-  exact (sound I h).1 _ (mem_core I (by simpa [coreBits, rSlots, sSlots, List.append_assoc] using hm))
+  exact (sound I h).1 _ (by simpa [bitSlots, rSlots, sSlots, List.append_assoc] using hm)
 
 /-- **Batches.** `n ≥ 1` signatures in power-of-two blocks (`stack n (circuit I) (circuit I).lgStride`):
 on every input on which the batch holds and every copy's slot `0` is one, each copy's block
