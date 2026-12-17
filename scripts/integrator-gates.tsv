@@ -310,3 +310,4 @@ ethlc	panzk-zkvm	test:eth_light_bls	-	recorded_mainnet_updates_verify_with_their
 ethlc	panzk-zkvm	test:eth_light_bls	-	recorded_mainnet_aggregates_verify_natively_with_blst	light	-	--nocapture
 intmul-leanc	dsig-slab	lib	-	intmul_lean::tests::	light	-	-
 memtable	dsig-slab	lib	-	mem_table::tests::	light	-	-
+solcons	panzk-zkvm	lib	-	simd_jit::tests::packed_lane_adder_solves_lane_by_lane simd_jit::tests::feedback_matches_serial_rows simd_jit::tests::simd_jit_all_shift_ops	light	-	-

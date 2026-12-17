@@ -56,26 +56,30 @@ use solana_vector::placed;
 
 /// The witness of `circuit` from the words `index` holding `values`. No AND row defines a
 /// compression's output words, so the row solver takes them as inputs: a first pass with them at
-/// zero fixes every word the compressions read (constants, image and message words; the
+/// zero fixes every word the tree's compressions read (constants, image and message words; the
 /// instances are in dependency order, so a chained input is written before it is read), `fill_arx`
-/// runs the compressions, and a second pass solves the rows that read their outputs.
+/// runs the compressions, and the next pass solves the rows that read their outputs. The packed
+/// root compressions read words that rows compute from the tree's outputs (`LatticeSlab.packRows`),
+/// so a second `fill_arx` runs them on those, and a last pass solves the accumulation rows.
 fn solve(circuit: &LoadedSlabCircuit, index: &[usize], values: &[u64]) -> Vec<u64> {
     let arx = circuit.arx_output_words();
     let mut all = index.to_vec();
     all.extend(&arx);
     let mut vals = values.to_vec();
     vals.resize(all.len(), 0);
-    // The schedule is over flat rows; the circuits carry uniform row blocks (the term's
-    // coordinate updates, the bank's vector links), expanded here.
+    // The schedule is over flat rows; the circuits carry uniform row blocks (the terms'
+    // accumulation, the bank's vector links), expanded here.
     let solver = CompiledWordWitness::compile(&circuit.word_system().unrolled(), &all).unwrap();
     let mut witness = solver.eval_1_vec(&vals);
     witness.truncate(circuit.num_words());
-    circuit.fill_arx(&mut witness);
-    for (k, &i) in arx.iter().enumerate() {
-        vals[index.len() + k] = witness[i];
+    for _ in 0..2 {
+        circuit.fill_arx(&mut witness);
+        for (k, &i) in arx.iter().enumerate() {
+            vals[index.len() + k] = witness[i];
+        }
+        witness = solver.eval_1_vec(&vals);
+        witness.truncate(circuit.num_words());
     }
-    let mut witness = solver.eval_1_vec(&vals);
-    witness.truncate(circuit.num_words());
     witness
 }
 
@@ -92,11 +96,14 @@ fn prove_term(name: &str, slcl: &[u8], vec: &[u8], seed: u8) {
     let witness = solve(&circuit, &index, &values);
     let solve_ms = t.elapsed().as_secs_f64() * 1e3;
 
+    // Public words: the 256 input words of the accumulator, then its 256 output words, coordinate
+    // `4 r + k` in bits `16 k ..` of word `r` (`LatticePack.coordOf`).
     let io: Vec<u64> = circuit.pub_io_words().iter().map(|&i| witness[i]).collect();
-    assert_eq!(io.len(), 2048);
+    assert_eq!(io.len(), 512);
     for i in 0..1024 {
-        assert_eq!(io[i] & 0xffff, before[i], "input coordinate {i}");
-        assert_eq!(io[1024 + i] & 0xffff, after[i], "output coordinate {i}");
+        let lane = |w: u64| (w >> (16 * (i % 4))) & 0xffff;
+        assert_eq!(lane(io[i / 4]), before[i], "input coordinate {i}");
+        assert_eq!(lane(io[256 + i / 4]), after[i], "output coordinate {i}");
     }
     circuit.check_witness(&io, &witness).unwrap();
 
@@ -112,7 +119,7 @@ fn prove_term(name: &str, slcl: &[u8], vec: &[u8], seed: u8) {
     // The proof binds the public coordinates: the same proof under a different claimed output
     // coordinate does not verify.
     let mut other = io.clone();
-    other[1024 + 7] ^= 1;
+    other[256 + 7] ^= 1;
     assert!(verify_slab_circuit(&circuit, &other, CONTEXT, profile, &proof).is_err());
 
     let plan = circuit.build_plan(&io).unwrap();

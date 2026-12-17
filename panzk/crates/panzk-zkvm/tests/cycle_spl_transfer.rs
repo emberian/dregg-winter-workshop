@@ -215,6 +215,15 @@ fn image(words: &[u64]) -> Vec<u8> {
     out
 }
 
+/// The lattice step's accumulator words.
+const ACC_WORDS: usize = 256;
+
+/// The 1024 coordinates the accumulator words hold, four to a word.
+fn coordinates(words: &[u64]) -> Vec<u16> {
+    assert_eq!(words.len(), ACC_WORDS);
+    words.iter().flat_map(|&w| (0..4).map(move |k| (w >> (16 * k)) as u16)).collect()
+}
+
 fn lattice(image: &[u8]) -> Vec<u16> {
     let mut xof = [0u8; 2048];
     blake3::Hasher::new().update(image).finalize_xof().fill(&mut xof);
@@ -223,7 +232,8 @@ fn lattice(image: &[u8]) -> Vec<u16> {
 
 /// The Transfer step with the lattice hash of its account changes inside
 /// it (`SolanaLift.Transfer.latticeStep`, `lattice_relation`): state is the
-/// two images and a 1024-coordinate accumulator. The solved accumulator is
+/// two images and a 1024-coordinate accumulator in 256 words, coordinate
+/// `4 r + k` in bits `16 k ..` of word `r` (Lean `LatticePack.coordOf`). The solved accumulator is
 /// checked against the blake3 crate; then two transfers are proved and a
 /// fresh receiver decides them.
 #[test]
@@ -232,9 +242,9 @@ fn spl_transfer_lattice_cycle() {
     let p = step.program();
     let c = p.capacity();
     eprintln!("lattice transfer program {c:?}");
-    assert_eq!((c.state_words, c.public_words), (STATE + 1024, PUBLIC));
+    assert_eq!((c.state_words, c.public_words), (STATE + ACC_WORDS, PUBLIC));
     let (start, steps) = chain();
-    let mut state: Vec<u64> = start.iter().copied().chain(std::iter::repeat_n(0, 1024)).collect();
+    let mut state: Vec<u64> = start.iter().copied().chain(std::iter::repeat_n(0, ACC_WORDS)).collect();
     let mut sum = vec![0u16; 1024];
     let mut witnesses = vec![];
     for (public, after) in &steps[..2] {
@@ -256,14 +266,13 @@ fn spl_transfer_lattice_cycle() {
                 *s = if add { s.wrapping_add(v) } else { s.wrapping_sub(v) };
             }
         }
-        let got: Vec<u16> = next[STATE..].iter().map(|&x| x as u16).collect();
-        assert_eq!(got, sum, "accumulator differs from blake3");
+        assert_eq!(coordinates(&next[STATE..]), sum, "accumulator differs from blake3");
         eprintln!("witness solved in {solved:?}");
         witnesses.push(w);
         state = next;
     }
 
-    let start_state: Vec<u64> = start.iter().copied().chain(std::iter::repeat_n(0, 1024)).collect();
+    let start_state: Vec<u64> = start.iter().copied().chain(std::iter::repeat_n(0, ACC_WORDS)).collect();
     let t = Instant::now();
     let cycle = Cycle::register(p.clone(), start_state.clone())
         .unwrap();
@@ -284,8 +293,7 @@ fn spl_transfer_lattice_cycle() {
     let accepted = receiver.verify(count(2), &receipts[2]).unwrap();
     eprintln!("verified in {:?}", t.elapsed());
     assert_eq!(accepted.state, state);
-    let got: Vec<u16> = accepted.state[STATE..].iter().map(|&x| x as u16).collect();
-    assert_eq!(got, sum);
+    assert_eq!(coordinates(&accepted.state[STATE..]), sum);
 }
 
 /// Capacity: `SPL_COPIES` transfers of one token each (default 2048, the

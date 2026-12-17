@@ -119,8 +119,11 @@ enum StepKind {
     /// Single-row parallel 32-bit carry-chain addition (`Sll32(1)` on `dst` in `A, B, C`).
     Add32Recur,
     /// General bit-serial strictly-upward recurrence (`Sll(s >= 1)` or `Sll32(s >= 1)` on `dst`).
+    /// The self terms read `dst & self_mask`: all ones, or the constant of a row `m = dst & K` when
+    /// the self terms are those of `m` (a lane-local carry chain, [`mask_rows`]).
     GeneralBitRecur {
         is_32bit: bool,
+        self_mask: u64,
         self_a_off: u32,
         self_a_len: u16,
         self_b_off: u32,
@@ -176,6 +179,7 @@ fn classify_row(
     sys: &WordSystem,
     row: usize,
     defined: &[bool],
+    masks: &[Option<(usize, u64)>],
 ) -> Option<(
     usize,
     StepKind,
@@ -191,17 +195,32 @@ fn classify_row(
     let tc = sys.row_terms(row, 2);
 
     let mut undef: Option<usize> = None;
+    let mut second: Option<usize> = None;
     for &t in ta.iter().chain(tb).chain(tc) {
         let w = t.word_index();
         if !defined[w] {
-            match undef {
-                None => undef = Some(w),
-                Some(prev) if prev == w => {}
-                Some(_) => return None,
+            match (undef, second) {
+                (None, _) => undef = Some(w),
+                (Some(prev), _) if prev == w => {}
+                (Some(_), None) => second = Some(w),
+                (Some(_), Some(s)) if s == w => {}
+                _ => return None,
             }
         }
     }
-    let dst = undef?;
+    let first = undef?;
+    // Two undefined words solve together only when one is the other masked by a constant
+    // (`m = dst & K`, [`mask_rows`]): `dst` is then solved bit-serially with `m`'s terms as its
+    // self terms over `dst & K`.
+    let (dst, alias) = match second {
+        None => (first, None),
+        Some(other) => match (masks.get(other).copied().flatten(), masks.get(first).copied().flatten()) {
+            (Some((c, k)), _) if c == first => (first, Some((other, k))),
+            (_, Some((c, k))) if c == other => (other, Some((first, k))),
+            _ => return None,
+        },
+    };
+    let alias_word = alias.map(|(m, _)| m);
 
     // Collect terms touching `dst` vs already-defined words on each side.
     let mut a_ext = Vec::with_capacity(ta.len());
@@ -213,30 +232,47 @@ fn classify_row(
     let mut c_id_parity = 0usize;
 
     let id_packed = ShiftOp::Id.pack();
+    let mut dst_self = false;
     for &t in ta {
-        if t.word_index() == dst {
+        if Some(t.word_index()) == alias_word {
+            self_a.push(FlatTerm::from_packed(t));
+        } else if t.word_index() == dst {
+            dst_self = true;
             self_a.push(FlatTerm::from_packed(t));
         } else {
             a_ext.push(FlatTerm::from_packed(t));
         }
     }
     for &t in tb {
-        if t.word_index() == dst {
+        if Some(t.word_index()) == alias_word {
+            self_b.push(FlatTerm::from_packed(t));
+        } else if t.word_index() == dst {
+            dst_self = true;
             self_b.push(FlatTerm::from_packed(t));
         } else {
             b_ext.push(FlatTerm::from_packed(t));
         }
     }
     for &t in tc {
-        if t.word_index() == dst {
+        if Some(t.word_index()) == alias_word {
+            if t.op == id_packed {
+                return None;
+            }
+            self_c.push(FlatTerm::from_packed(t));
+        } else if t.word_index() == dst {
             if t.op == id_packed {
                 c_id_parity ^= 1;
             } else {
+                dst_self = true;
                 self_c.push(FlatTerm::from_packed(t));
             }
         } else {
             c_ext.push(FlatTerm::from_packed(t));
         }
+    }
+    // A masked alias may not be mixed with unmasked self terms of `dst`.
+    if alias.is_some() && dst_self {
+        return None;
     }
 
     // `dst` MUST appear with odd multiplicity as `ShiftOp::Id` in `C` to solve `dst = ...`.
@@ -245,7 +281,7 @@ fn classify_row(
     }
 
     let [ca, cb, _cc] = sys.consts[row];
-    if self_a.is_empty() && self_b.is_empty() && self_c.is_empty() {
+    if alias.is_none() && self_a.is_empty() && self_b.is_empty() && self_c.is_empty() {
         let a_zero = a_ext.is_empty() && ca == 0;
         let b_zero = b_ext.is_empty() && cb == 0;
         let kind = if a_zero || b_zero {
@@ -262,10 +298,10 @@ fn classify_row(
     let single_sll1 = |v: &[FlatTerm]| v.len() == 1 && v[0].op_tag == TAG_SLL && v[0].arg == 1;
     let single_sll32_1 = |v: &[FlatTerm]| v.len() == 1 && v[0].op_tag == TAG_SLL32 && v[0].arg == 1;
 
-    if single_sll1(&self_a) && single_sll1(&self_b) && single_sll1(&self_c) {
+    if alias.is_none() && single_sll1(&self_a) && single_sll1(&self_b) && single_sll1(&self_c) {
         return Some((dst, StepKind::Add64Recur, a_ext, b_ext, c_ext, Vec::new(), Vec::new(), Vec::new()));
     }
-    if single_sll32_1(&self_a) && single_sll32_1(&self_b) && single_sll32_1(&self_c) {
+    if alias.is_none() && single_sll32_1(&self_a) && single_sll32_1(&self_b) && single_sll32_1(&self_c) {
         return Some((dst, StepKind::Add32Recur, a_ext, b_ext, c_ext, Vec::new(), Vec::new(), Vec::new()));
     }
 
@@ -289,6 +325,7 @@ fn classify_row(
     if all_up64 || all_up32 {
         let kind = StepKind::GeneralBitRecur {
             is_32bit: all_up32 && !all_up64,
+            self_mask: alias.map_or(u64::MAX, |(_, k)| k),
             self_a_off: 0,
             self_a_len: 0,
             self_b_off: 0,
@@ -300,6 +337,25 @@ fn classify_row(
     }
 
     None
+}
+
+/// For each word `m`, the word `c` and constant `K` of a row `m = c & K` (`A` the word `c`, `B`
+/// the constant `K`, `C` the word `m`), if there is one: the lane-local carries of a packed adder
+/// (Lean `PanZk.Solana.LatticePack.laneRows`), solved with the carry row that reads them.
+fn mask_rows(sys: &WordSystem) -> Vec<Option<(usize, u64)>> {
+    let mut out = vec![None; sys.word_count];
+    let id_packed = ShiftOp::Id.pack();
+    for row in 0..sys.num_rows() {
+        let (ta, tb, tc) = (sys.row_terms(row, 0), sys.row_terms(row, 1), sys.row_terms(row, 2));
+        let [ca, cb, cc] = sys.consts[row];
+        if let ([a], [], [m]) = (ta, tb, tc) {
+            let (c, m) = (a.word_index(), m.word_index());
+            if a.op == id_packed && tc[0].op == id_packed && ca == 0 && cc == 0 && c != m && out[m].is_none() {
+                out[m] = Some((c, cb));
+            }
+        }
+    }
+    out
 }
 
 impl CompiledWordWitness {
@@ -338,6 +394,7 @@ impl CompiledWordWitness {
         let mut inputs_u32 = Vec::with_capacity(input_count);
 
         let m = sys.num_rows();
+        let masks = mask_rows(sys);
         let mut row_used = vec![false; m];
         let mut steps = Vec::with_capacity(wc.saturating_sub(input_count));
         let mut stage_ends = Vec::with_capacity(stages.len());
@@ -363,7 +420,7 @@ impl CompiledWordWitness {
                         continue;
                     }
                     if let Some((dst, mut kind, a_ext, b_ext, c_ext, sa, sb, sc)) =
-                        classify_row(sys, row, &defined)
+                        classify_row(sys, row, &defined, &masks)
                     {
                         let a_off = terms.len() as u32;
                         let a_len = u16::try_from(a_ext.len()).map_err(|_| SimdJitError::InvalidSystem)?;
@@ -569,6 +626,7 @@ impl CompiledWordWitness {
         b_ext: u64,
         c_ext: u64,
         is_32bit: bool,
+        self_mask: u64,
         sa: &[FlatTerm],
         sb: &[FlatTerm],
         sc: &[FlatTerm],
@@ -576,7 +634,7 @@ impl CompiledWordWitness {
         // The common comparison row has a single shifted self-term in
         // one operand and in C. Never propagate across packed 32-bit lanes.
         let shift_one = |xs: &[FlatTerm]| matches!(xs, [t] if t.op_tag == TAG_SLL && t.arg == 1);
-        if !is_32bit && shift_one(sc) {
+        if !is_32bit && self_mask == u64::MAX && shift_one(sc) {
             if sa.is_empty() && shift_one(sb) {
                 return Self::feedback64((a_ext & b_ext) ^ c_ext, !a_ext);
             }
@@ -589,15 +647,15 @@ impl CompiledWordWitness {
             for bit in 0..32u32 {
                 let mut va = a_ext;
                 for &t in sa {
-                    va ^= t.apply_scalar(d);
+                    va ^= t.apply_scalar(d & self_mask);
                 }
                 let mut vb = b_ext;
                 for &t in sb {
-                    vb ^= t.apply_scalar(d);
+                    vb ^= t.apply_scalar(d & self_mask);
                 }
                 let mut vc = c_ext;
                 for &t in sc {
-                    vc ^= t.apply_scalar(d);
+                    vc ^= t.apply_scalar(d & self_mask);
                 }
                 let v = (va & vb) ^ vc;
                 let mask = (1u64 << bit) | (1u64 << (bit + 32));
@@ -607,15 +665,15 @@ impl CompiledWordWitness {
             for bit in 0..64u32 {
                 let mut va = a_ext;
                 for &t in sa {
-                    va ^= t.apply_scalar(d);
+                    va ^= t.apply_scalar(d & self_mask);
                 }
                 let mut vb = b_ext;
                 for &t in sb {
-                    vb ^= t.apply_scalar(d);
+                    vb ^= t.apply_scalar(d & self_mask);
                 }
                 let mut vc = c_ext;
                 for &t in sc {
-                    vc ^= t.apply_scalar(d);
+                    vc ^= t.apply_scalar(d & self_mask);
                 }
                 let v = (va & vb) ^ vc;
                 d |= v & (1u64 << bit);
@@ -742,6 +800,7 @@ impl CompiledWordWitness {
                 }
                 StepKind::GeneralBitRecur {
                     is_32bit,
+                    self_mask,
                     self_a_off,
                     self_a_len,
                     self_b_off,
@@ -760,7 +819,7 @@ impl CompiledWordWitness {
                     let sa = &self.self_terms[self_a_off as usize..self_a_off as usize + self_a_len as usize];
                     let sb = &self.self_terms[self_b_off as usize..self_b_off as usize + self_b_len as usize];
                     let sc = &self.self_terms[self_c_off as usize..self_c_off as usize + self_c_len as usize];
-                    self.solve_general_bit_recur_scalar(va, vb, vc, is_32bit, sa, sb, sc)
+                    self.solve_general_bit_recur_scalar(va, vb, vc, is_32bit, self_mask, sa, sb, sc)
                 }
             };
             out_words[step.dst as usize] = val;
@@ -923,6 +982,7 @@ impl CompiledWordWitness {
                     }
                     StepKind::GeneralBitRecur {
                         is_32bit,
+                        self_mask,
                         self_a_off,
                         self_a_len,
                         self_b_off,
@@ -948,10 +1008,10 @@ impl CompiledWordWitness {
                         let sb = &self.self_terms[self_b_off as usize..self_b_off as usize + self_b_len as usize];
                         let sc = &self.self_terms[self_c_off as usize..self_c_off as usize + self_c_len as usize];
                         [
-                            self.solve_general_bit_recur_scalar(va[0], vb[0], vc[0], is_32bit, sa, sb, sc),
-                            self.solve_general_bit_recur_scalar(va[1], vb[1], vc[1], is_32bit, sa, sb, sc),
-                            self.solve_general_bit_recur_scalar(va[2], vb[2], vc[2], is_32bit, sa, sb, sc),
-                            self.solve_general_bit_recur_scalar(va[3], vb[3], vc[3], is_32bit, sa, sb, sc),
+                            self.solve_general_bit_recur_scalar(va[0], vb[0], vc[0], is_32bit, self_mask, sa, sb, sc),
+                            self.solve_general_bit_recur_scalar(va[1], vb[1], vc[1], is_32bit, self_mask, sa, sb, sc),
+                            self.solve_general_bit_recur_scalar(va[2], vb[2], vc[2], is_32bit, self_mask, sa, sb, sc),
+                            self.solve_general_bit_recur_scalar(va[3], vb[3], vc[3], is_32bit, self_mask, sa, sb, sc),
                         ]
                     }
                 };
@@ -1200,6 +1260,7 @@ impl CompiledWordWitness {
                     }
                     StepKind::GeneralBitRecur {
                         is_32bit,
+                        self_mask,
                         self_a_off,
                         self_a_len,
                         self_b_off,
@@ -1225,10 +1286,10 @@ impl CompiledWordWitness {
                         let sb = &self.self_terms[self_b_off as usize..self_b_off as usize + self_b_len as usize];
                         let sc = &self.self_terms[self_c_off as usize..self_c_off as usize + self_c_len as usize];
                         let out = [
-                            self.solve_general_bit_recur_scalar(a_arr[0], b_arr[0], c_arr[0], is_32bit, sa, sb, sc),
-                            self.solve_general_bit_recur_scalar(a_arr[1], b_arr[1], c_arr[1], is_32bit, sa, sb, sc),
-                            self.solve_general_bit_recur_scalar(a_arr[2], b_arr[2], c_arr[2], is_32bit, sa, sb, sc),
-                            self.solve_general_bit_recur_scalar(a_arr[3], b_arr[3], c_arr[3], is_32bit, sa, sb, sc),
+                            self.solve_general_bit_recur_scalar(a_arr[0], b_arr[0], c_arr[0], is_32bit, self_mask, sa, sb, sc),
+                            self.solve_general_bit_recur_scalar(a_arr[1], b_arr[1], c_arr[1], is_32bit, self_mask, sa, sb, sc),
+                            self.solve_general_bit_recur_scalar(a_arr[2], b_arr[2], c_arr[2], is_32bit, self_mask, sa, sb, sc),
+                            self.solve_general_bit_recur_scalar(a_arr[3], b_arr[3], c_arr[3], is_32bit, self_mask, sa, sb, sc),
                         ];
                         _mm256_loadu_si256(out.as_ptr() as *const __m256i)
                     }
@@ -1478,6 +1539,7 @@ impl CompiledWordWitness {
                         }
                         StepKind::GeneralBitRecur {
                             is_32bit,
+                            self_mask,
                             self_a_off,
                             self_a_len,
                             self_b_off,
@@ -1503,8 +1565,8 @@ impl CompiledWordWitness {
                             let sb = &self.self_terms[self_b_off as usize..self_b_off as usize + self_b_len as usize];
                             let sc = &self.self_terms[self_c_off as usize..self_c_off as usize + self_c_len as usize];
                             let out = [
-                                self.solve_general_bit_recur_scalar(a_arr[0], b_arr[0], c_arr[0], is_32bit, sa, sb, sc),
-                                self.solve_general_bit_recur_scalar(a_arr[1], b_arr[1], c_arr[1], is_32bit, sa, sb, sc),
+                                self.solve_general_bit_recur_scalar(a_arr[0], b_arr[0], c_arr[0], is_32bit, self_mask, sa, sb, sc),
+                                self.solve_general_bit_recur_scalar(a_arr[1], b_arr[1], c_arr[1], is_32bit, self_mask, sa, sb, sc),
                             ];
                             vld1q_u64(out.as_ptr())
                         }
@@ -1562,6 +1624,45 @@ mod tests {
                 if left && right {
                     assert_eq!(CompiledWordWitness::solve_add64_scalar(a,b,c), d);
                 }
+            }
+        }
+    }
+
+    /// The packed adder of Lean `PanZk.Solana.LatticePack.laneRows`: `c` the carries of `a + X +
+    /// cin` within 16-bit lanes (`X = x` or `!x`, `cin` one at every lane's first bit to subtract),
+    /// `m = c & 0x7FFF..` its lane-local part, `s = X ^ a ^ ((m << 1) ^ cin)`. The solver takes
+    /// `c` and `m` together (`mask_rows`); each lane of `s` is `a + x` or `a - x` modulo `2^16`.
+    #[test]
+    fn packed_lane_adder_solves_lane_by_lane() {
+        const MASK: u64 = 0x7FFF_7FFF_7FFF_7FFF;
+        const ONES: u64 = 0x0001_0001_0001_0001;
+        let mut sys = WordSystem::new(8);
+        for (add, c, m, s) in [(true, 2usize, 3usize, 4usize), (false, 5, 6, 7)] {
+            let cin = WordLin::from_const(if add { 0 } else { ONES });
+            let x = if add { WordLin::word(1) } else { WordLin::word(1).xor_with(&WordLin::from_const(!0u64)) };
+            let l = WordLin::shifted(m, ShiftOp::Sll(1)).xor_with(&cin);
+            sys.push_lin(&WordLin::word(c), &WordLin::from_const(MASK), &WordLin::word(m));
+            sys.push_lin(&x.xor_with(&l), &WordLin::word(0).xor_with(&l), &WordLin::word(c).xor_with(&l));
+            sys.push_lin(&WordLin::zero(), &WordLin::zero(), &WordLin::word(s).xor_with(&x.xor_with(&WordLin::word(0)).xor_with(&l)));
+        }
+        let jit = CompiledWordWitness::compile(&sys, &[0, 1]).unwrap();
+        let mut rng = XofRng::from_seed([23; 32]);
+        let lanes = |v: u64| -> [u64; 4] { core::array::from_fn(|k| (v >> (16 * k)) & 0xFFFF) };
+        let cases: Vec<[u64; 2]> = [[0, 0], [u64::MAX, 1], [0x8000_8000_8000_8000, 0x8000_8000_8000_8000], [0, u64::MAX]]
+            .into_iter()
+            .chain((0..512).map(|_| [rng.next_u64(), rng.next_u64()]))
+            .collect();
+        let refs: Vec<&[u64]> = cases.iter().map(|x| x.as_slice()).collect();
+        let mut seg = vec![0u64; cases.len() * jit.lane_stride()];
+        jit.eval_batch(&refs, &mut seg);
+        for (i, [a, x]) in cases.iter().enumerate() {
+            let w = jit.eval_1_vec(&[*a, *x]);
+            assert_eq!(&seg[i * jit.lane_stride()..i * jit.lane_stride() + 8], w.as_slice());
+            assert!(sys.eval_check(&w), "case {i} satisfies every row");
+            let (la, lx, ls, ld) = (lanes(*a), lanes(*x), lanes(w[4]), lanes(w[7]));
+            for k in 0..4 {
+                assert_eq!(ls[k], (la[k] + lx[k]) & 0xFFFF, "sum lane {k} of case {i}");
+                assert_eq!(ld[k], la[k].wrapping_sub(lx[k]) & 0xFFFF, "difference lane {k} of case {i}");
             }
         }
     }

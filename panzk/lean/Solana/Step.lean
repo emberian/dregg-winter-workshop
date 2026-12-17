@@ -24,6 +24,7 @@ namespace Solana.Step
 open PanZk.Solana (Account image leBytes)
 open PanZk.Solana.BankStep
 open PanZk.Solana.LatticeSlab (imageOf imageOf_length)
+open PanZk.Solana.LatticePack (coordOf)
 open PanZk.Solana.BankSlab (Raw serialize le64 bankHash rawOf innerOf)
 open SignedDifference (Delta)
 
@@ -304,12 +305,12 @@ theorem shape_of (w : Nat → BitVec 64) (ps : List Placed) (ok : ∀ p ∈ ps, 
 /-- The parent bank as the trace's public words hold it: the first 32 bytes of the inner message
 and the parent coordinates. -/
 def parentState (w : Nat → BitVec 64) : Chain.State :=
-  ⟨(innerOf w 0).take 32, rawOf w parentAcc⟩
+  ⟨(innerOf w 0).take 32, laneRaw w parentAccA⟩
 
 /-- The child bank: the hash the circuit outputs and the child coordinates. -/
 def childState (w : Nat → BitVec 64) (s : List Change) : Chain.State :=
   ⟨PanZk.Passkey.digestBytes (PanZk.Solana.BankSlab.digestOf 0 w),
-   rawOf w (stepCircuitRows s).2⟩
+   laneRaw w (stepAcc s)⟩
 
 /-- The block: the signature count and last blockhash of the inner message, and the table. -/
 def blockOf (w : Nat → BitVec 64) (s : List Change) : Chain.Block :=
@@ -368,9 +369,9 @@ theorem stepCircuit_step (s : List Change) (hs : ∀ c ∈ s, c.WF) (hn : s.leng
     rw [List.length_drop, innerOf_length]
   · funext i
     apply Fin.ext
-    show (w ((stepCircuitRows s).2 i)).toNat % 65536 = _
+    show coordOf w (stepAcc s) i.val = _
     simp only [Chain.advance, blockOf, dlt, SignedDifference.advance, SignedDifference.net,
-      sum_filterMap, Chain.rawInt, parentState, rawOf]
+      sum_filterMap, Chain.rawInt, parentState, laneRaw]
     have a := acc i
     rw [sum_sub] at a
     omega
@@ -378,7 +379,7 @@ theorem stepCircuit_step (s : List Change) (hs : ∀ c ∈ s, c.WF) (hn : s.leng
     rw [digest, bankHash]
     show _ = PanZk.Passkey.sha256 (PanZk.Passkey.sha256 ((innerOf w 0).take 32 ++
       le64 (UInt64.ofNat (lamportsOf ((innerOf w 0).drop 32))) ++ (innerOf w 0).drop 40) ++
-      serialize (rawOf w (stepCircuitRows s).2))
+      serialize (laneRaw w (stepAcc s)))
     rw [← inner_split _ (innerOf_length w)]
 
 /-! ## A step in the circuits' vocabulary

@@ -1,4 +1,5 @@
 import PanZk.Solana.Blake3Arx
+import PanZk.Solana.LatticePack
 import PanZk.Passkey.Sha256Slab
 
 /-!
@@ -8,27 +9,28 @@ import PanZk.Passkey.Sha256Slab
 (`0 < len ≤ 2^32`). The image is read from its own words and hashed as `Blake3.node` does
 (`nodeEmit`, `chunkEmit`): every block of a chunk but the last is compressed and chained, and every
 parent is compressed once more for its chaining value. The root output is then compressed 32 times
-with `ROOT` and output counters `0 .. 31` (the 2048-byte extended output, `rootInsts`). Finally the
-1024 `u16` coordinates are added to (or subtracted from) an accumulator of 1024 words whose low
-16 bits are the lattice vector (`accRows`).
+with `ROOT` and output counters `0 .. 31` (the 2048-byte extended output) as packed calls
+(`termRootInsts`, `LatticePack.pinst`), whose 256 output words hold the 1024 `u16` coordinates four
+to a word. Those are added to (or subtracted from) an accumulator of 256 words holding the lattice
+vector the same way (`LatticePack.laneBlock`: three rows per word, one uniform row block per term).
 
-Every BLAKE3 compression is one instance of `Blake3Arx.prog` (`Blake3Arx.inst`: 28 input words,
-16 output words), which a slab circuit runs in its add-rotate-xor block (`termCircuit`, a
-`SlabArxCircuit`). The AND rows hold only the constants, the mask of the last image word and the
-accumulation.
+Every BLAKE3 compression below the root is one instance of `Blake3Arx.prog` (`Blake3Arx.inst`: 28
+input words, 16 output words, an `arx` call block of `termCircuit`); the root's are instances of the
+same program on packed words (an `arx2` call block). The AND rows hold the shared constants, the
+mask of the last image word, the chunk counters, the packed root inputs and the accumulation.
 
 `termRows_sound`: on every trace satisfying the rows and the compression instances, the
 accumulator's output coordinates are its input coordinates plus (or minus)
 `Blake3.lattice (imageOf ...)`, modulo `2^16`, where the image is the byte string the trace's image
 words hold. That is the step `DeltaReplay.project_sound` took as its native hypothesis.
 
-Words, from base `b`: the constant words (`cb = b`: `v` for `v < 80`, then the IV), the image
-words (`b + 88 + j`; the last partial word is masked by one AND row from a free word), the 32 root
-compressions, the tree's parents level by level, the chunks' blocks (`256` words a chunk), then one
-carry word and one sum word per coordinate, then the chunk counters. The compressions run as a few
-strided families per image (`treeInsts`, `termInsts`): block `j` of every chunk (`j < 15`), every
-chunk's last block, the complete subtrees of each level, the right edge, the root; every stride is
-`0`, `1` or a power of two.
+Words: the constant words at `cb` (`v` for `v < 80`, then the IV), shared by every term of a circuit;
+from the term's base `b` the image words (`b + j`; the last partial word is masked by one AND row
+from a free word), 13 packed root inputs, the 256 packed root outputs, the tree's parents level by
+level, the chunks' blocks (`256` words a chunk), the carry, lane-local carry and sum words (256
+each), then the chunk counters. The compressions below the root run as a few strided families per
+image (`treeInsts`, `termInsts`): block `j` of every chunk (`j < 15`), every chunk's last block, the
+complete subtrees of each level, the right edge; every stride is `0`, `1` or a power of two.
 -/
 
 namespace PanZk.Solana.LatticeSlab
@@ -38,6 +40,9 @@ open Dsig.Compiler.SlabArx (SlabArxCircuit ArxBlock)
 open PanZk.Passkey.Sha256Slab (u u_ofNat wd addRow sumLin addRow_sum andRow_eq)
 open PanZk.Solana.Blake3
 open PanZk.Solana.Blake3Arx (inst InstSat inst_sound)
+open PanZk.Solana.LatticePack (laneOf coordOf accWord PInstSat packRow packRow_sound rootPInsts
+  rootPInsts_lanes hv)
+open Dsig.Compiler.SlabCall (unpackList)
 
 set_option autoImplicit false
 
@@ -254,29 +259,6 @@ theorem chainInst_sound (w : Nat → BitVec 64) (cb : Nat) (k : Consts w cb) (ol
   intro i
   rw [out ⟨i.val, by omega⟩, Output.chain, hi.len, hi.flags]
   simp [first8]
-
-/-! ## The extended output -/
-
-/-- The 32 root compressions of `ol`, compression `t` writing `n + compWords * t`. -/
-def rootInsts (cb : Nat) (ol : OutLoc) (n : Nat) : List (List Nat × List Nat) :=
-  (List.range 32).map fun t =>
-    inst ol.cv ol.msg (params cb t ol.len (ol.flags ||| rootFlag)) (n + compWords * t)
-
-/-- Output word `i` of root block `t`. -/
-def xofLoc (n t i : Nat) : Nat := n + compWords * t + i
-
-theorem rootInsts_sound (w : Nat → BitVec 64) (cb : Nat) (k : Consts w cb) (ol : OutLoc) (o : Output)
-    (n : Nat) (h : ∀ x ∈ rootInsts cb ol n, InstSat w x) (hcv : CvInv w ol.cv o.cv)
-    (hm : MsgInv w ol.msg o.block) (hl : ol.len = o.len) (hf : ol.flags = o.flags)
-    (hlen : ol.len.toNat ≤ 64) (hfl : (ol.flags ||| rootFlag).toNat < constCount) :
-    ∀ t, t < 32 → ∀ i : Fin 16, u (w (xofLoc n t i.val)) = (o.root t)[i] := by
-  intro t ht i
-  have one : InstSat w (inst ol.cv ol.msg (params cb t ol.len (ol.flags ||| rootFlag))
-      (n + compWords * t)) := h _ (List.mem_map.2 ⟨t, List.mem_range.2 ht, rfl⟩)
-  obtain ⟨p0, p1, p2, p3⟩ := params_sound (t := t) (len := ol.len) (flags := ol.flags ||| rootFlag) k
-    (by unfold constCount; omega) (by unfold constCount; omega) hfl
-  have := instU w _ _ _ _ one o.cv o.block t ol.len (ol.flags ||| rootFlag) hcv hm p0 p1 p2 p3 i
-  rw [xofLoc, this, Output.root, hl, hf]
 
 /-! ## The image words -/
 
@@ -852,107 +834,167 @@ theorem tree_mem (cb ib xb len : Nat) (P : Place) :
     · rw [hx, nodeEmit_fst]; exact chain_mem cb ib xb len P hl (by omega)
     · rw [hx, nodeEmit_fst]; exact chain_mem cb ib xb len P hr (by omega)
 
-/-! ## Accumulation -/
+/-! ## The extended output, four coordinates a word
 
-/-- Coordinate `i` of the extended output from root compressions at `n`: the low or high half
-of 32-bit output word `(i mod 32) / 2` of block `i / 32`. -/
-def coordLin (n i : Nat) : SlabLin :=
-  let x := xofLoc n (i / 32) ((i % 32) / 2)
-  if i % 2 = 0 then wd x else SlabLin.shift x (.srl 16)
+The 32 root compressions run as packed calls (`LatticePack.pinst`): their inputs are the root
+output's chaining value and message block two values a word (`packRows`: one AND row per word from
+the two words holding the values in their low halves), the counter `t` (constant word `cb + t`)
+and the block length and flags with the root flag (one constant word). Their 256 output words hold
+the 1024 lattice coordinates four to a word (`rootP_sound`). -/
 
-/-- `s = a + x` or `s = a - x` (as `a + ~x + 1`), with carry word `c`. -/
-def accRows (add : Bool) (a : Nat) (x : SlabLin) (c s : Nat) : List SlabAndRow :=
-  if add then [addRow (wd a) x c, SlabAndRow.eqLin (wd s) (sumLin (wd a) x c)]
-  else [carryRow (wd a) x.not (SlabLin.const 1) c,
-    SlabAndRow.eqLin (wd s) (((wd a).xor x.not).xor ((sl1 c).xor (SlabLin.const 1)))]
+/-- The block length in the low half, the flags with the root flag in the high half. -/
+def lfVal (ol : OutLoc) : BitVec 64 := BitVec.ofNat 64 (ol.len.toNat + 2 ^ 32 * (ol.flags ||| rootFlag).toNat)
 
-theorem accRows_sound (add : Bool) (a : Nat) (x : SlabLin) (c s : Nat) (w : Nat → BitVec 64)
-    (h : ∀ r ∈ accRows add a x c s, r.Sat w) :
-    ((w s).toNat % 65536 : Int) =
-      (((w a).toNat % 65536 : Int) + (if add then 1 else -1) * ((x.eval w).toNat % 65536 : Int)) % 65536 := by
-  cases add with
-  | true =>
-    simp only [accRows, ↓reduceIte, List.mem_cons, List.mem_nil_iff, or_false, forall_eq_or_imp,
-      forall_eq] at h
-    have sum := addRow_sum h.1
-    have e := (eqLin_sat_iff w _ _).1 h.2
-    rw [eval_word] at e
-    rw [e, sum, eval_word, BitVec.toNat_add]
-    simp only [↓reduceIte, Int.one_mul]
+/-- The packed root inputs of the output `ol` from word `pb`: chaining value pairs `pb .. pb + 3`,
+message pairs `pb + 4 .. pb + 11`, block length and flags `pb + 12`. -/
+def packRows (ol : OutLoc) (pb : Nat) : List SlabAndRow :=
+  (List.finRange 4).map (fun k => packRow (ol.cv ⟨2 * k.val, by omega⟩) (ol.cv ⟨2 * k.val + 1, by omega⟩) (pb + k.val)) ++
+  (List.finRange 8).map (fun k => packRow (ol.msg ⟨2 * k.val, by omega⟩) (ol.msg ⟨2 * k.val + 1, by omega⟩) (pb + 4 + k.val)) ++
+  [SlabAndRow.eqLin (wd (pb + 12)) (SlabLin.const (lfVal ol))]
+
+/-- The 32 packed root compressions: inputs from `pb`, counters from the constants at `cb`,
+outputs from `n`. -/
+def rootP (cb pb n : Nat) : List (List Nat × List Nat) :=
+  rootPInsts (fun k => pb + k.val) (fun k => pb + 4 + k.val) (fun t => cb + t) (pb + 12) n
+
+/-- The constant rows pin whole words. -/
+theorem const_word (cb : Nat) (w : Nat → BitVec 64) (h : ∀ r ∈ constRows cb, r.Sat w) :
+    ∀ v, v < constCount → w (cb + v) = BitVec.ofNat 64 v := by
+  intro v hv
+  have e := (eqLin_sat_iff w _ _).1 (h _ (List.mem_append_left _ (List.mem_map.2 ⟨v, List.mem_range.2 hv, rfl⟩)))
+  rwa [eval_word, eval_const] at e
+
+theorem hv_mod (x : BitVec 64) (i : Nat) : hv x i = hv x (i % 2) := by
+  unfold hv; rw [Nat.mod_mod]
+
+theorem setWidth_u (x : BitVec 64) : x.setWidth 32 = (u x).toBitVec := rfl
+
+/-- **The packed root words are the lattice coordinates of the output.** -/
+theorem rootP_sound (w : Nat → BitVec 64) (cb : Nat) (hc : ∀ v, v < constCount → w (cb + v) = BitVec.ofNat 64 v)
+    (ol : OutLoc) (pb n : Nat) (hrows : ∀ r ∈ packRows ol pb, r.Sat w)
+    (h : ∀ x ∈ rootP cb pb n, PInstSat w x) (o : Output) (inv : OutInv w ol o) :
+    ∀ i : Fin 1024, laneOf (w (n + i.val / 4)) (i.val % 4) = (o.lat i).val := by
+  simp only [packRows, List.mem_append, List.mem_map, List.mem_finRange, true_and, List.mem_singleton] at hrows
+  have pc := fun k : Fin 4 => packRow_sound (hrows _ (.inl (.inl ⟨k, rfl⟩)))
+  have pm := fun k : Fin 8 => packRow_sound (hrows _ (.inl (.inr ⟨k, rfl⟩)))
+  have lf := (eqLin_sat_iff w _ _).1 (hrows _ (.inr rfl))
+  rw [eval_word, eval_const] at lf
+  have hlen : ol.len.toNat < 2 ^ 32 := ol.len.toNat_lt
+  have hfl : (ol.flags ||| rootFlag).toNat < 2 ^ 32 := (ol.flags ||| rootFlag).toNat_lt
+  apply rootPInsts_lanes w _ _ _ _ n h o
+  · intro i
+    rw [hv_mod]
+    have := pc ⟨i.val / 2, by omega⟩
+    rcases Nat.mod_two_eq_zero_or_one i.val with e | e
+    · rw [e, this.1, setWidth_u, show (⟨2 * (i.val / 2), by omega⟩ : Fin 8) = i from Fin.ext (by simp only; omega),
+        inv.cv i]
+    · rw [e, this.2, setWidth_u, show (⟨2 * (i.val / 2) + 1, by omega⟩ : Fin 8) = i from Fin.ext (by simp only; omega),
+        inv.cv i]
+  · intro i
+    rw [hv_mod]
+    have := pm ⟨i.val / 2, by omega⟩
+    rcases Nat.mod_two_eq_zero_or_one i.val with e | e
+    · rw [e, this.1, setWidth_u, show (⟨2 * (i.val / 2), by omega⟩ : Fin 16) = i from Fin.ext (by simp only; omega),
+        inv.msg i]
+    · rw [e, this.2, setWidth_u, show (⟨2 * (i.val / 2) + 1, by omega⟩ : Fin 16) = i from Fin.ext (by simp only; omega),
+        inv.msg i]
+  · intro t ht; exact hc t (by unfold constCount; omega)
+  · rw [lf, ← inv.len]
+    apply BitVec.eq_of_toNat_eq
+    simp [hv, lfVal, BitVec.toNat_setWidth]
+  · rw [lf, ← inv.flags]
+    unfold lfVal
+    generalize (ol.flags ||| rootFlag) = f at hfl ⊢
+    apply BitVec.eq_of_toNat_eq
+    simp [hv, lfVal, BitVec.toNat_setWidth, BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
     omega
-  | false =>
-    simp only [accRows, Bool.false_eq_true, ↓reduceIte, List.mem_cons, List.mem_nil_iff, or_false,
-      forall_eq_or_imp, forall_eq] at h
-    have one : (SlabLin.const 1).eval w = 1#64 := eval_const w _
-    have sum := (carryRow_spec (fun i hi => by rw [one]; exact one_bits i hi) h.1).2
-    have e := (eqLin_sat_iff w _ _).1 h.2
-    rw [eval_word] at e
-    rw [e]
-    simp only [eval_xor, eval_word, eval_sl1, one, eval_not] at sum ⊢
-    have hn : ((1#64).getLsbD 0).toNat = 1 := by decide
-    rw [sum, hn]
-    simp only [BitVec.toNat_not, Bool.false_eq_true, ↓reduceIte]
-    have := (x.eval w).isLt
-    omega
 
-/-! ## The accumulation as one uniform row block
-
-The 1024 coordinate updates are one template over two coordinates (`accTemplate`: coordinate
-`2 r` reads the low half of root output word `r`, coordinate `2 r + 1` its high half) at 512
-strided positions (`accBlock`): the accumulator words advance by `2 A.2` per instance, the root
-output word by `1`, the carry and sum words by `4`. -/
-
-/-- Accumulator word `i` when the accumulator's words advance by `A.2` from `A.1`. -/
-def accAt (A : Nat × Nat) (i : Fin 1024) : Nat := A.1 + A.2 * i.val
-
-/-- Two coordinates over word codes: accumulator words `0`, `1`, root output word `2`, carry and
-sum words `3`, `4` and `5`, `6`. -/
-def accTemplate (add : Bool) : List SlabAndRow :=
-  accRows add 0 (wd 2) 3 4 ++ accRows add 1 (SlabLin.shift 2 (.srl 16)) 5 6
-
-/-- The 1024 coordinates added (`add`) to or subtracted from the accumulator `A`, from the root
-output words at `n`, carry and sum words from `c`. -/
-def accBlock (add : Bool) (A : Nat × Nat) (n c : Nat) : UniformRowBlock :=
-  ⟨512, 0, [.affine A.1 (2 * A.2), .affine (A.1 + A.2) (2 * A.2), .affine n 1, .affine c 4,
-    .affine (c + 1) 4, .affine (c + 2) 4, .affine (c + 3) 4], accTemplate add, []⟩
-
-/-- **The block computes every coordinate.** On a trace satisfying the block's rows, the sum
-word of coordinate `i` is its accumulator word plus (or minus) coordinate `i` of the root output,
-modulo `2^16`. -/
-theorem accBlock_sound (add : Bool) (A : Nat × Nat) (n c : Nat) (w : Nat → BitVec 64)
-    (h : ∀ r ∈ (accBlock add A n c).unrollAnd, r.Sat w) (i : Fin 1024) :
-    ((w (c + 2 * i.val + 1)).toNat % 65536 : Int) =
-      (((w (accAt A i)).toNat % 65536 : Int) +
-        (if add then 1 else -1) * (((coordLin n i.val).eval w).toNat % 65536 : Int)) % 65536 := by
-  obtain ⟨i, hi⟩ := i
-  let r := i / 2
-  have hr : r < 512 := by omega
-  have tm : ∀ row ∈ accTemplate add, row.Sat ((accBlock add A n c).view r w) := fun row hrow =>
-    (Dsig.Compiler.SlabGadgets.UniformRowBlock.instAnd_sat _ r w row).1
-      (h _ (List.mem_flatMap.2 ⟨r, List.mem_range.2 hr, List.mem_map.2 ⟨row, hrow, rfl⟩⟩))
-  have v : ∀ k off st, (accBlock add A n c).refs[k]? = some (.affine off st) →
-      (accBlock add A n c).view r w k = w (off + r * st) := by
-    intro k off st e
-    simp [UniformRowBlock.view, e, BlockRef.value]
-  have xw : xofLoc n (i / 32) ((i % 32) / 2) = n + r * 1 := by unfold xofLoc compWords; omega
-  by_cases ev : i % 2 = 0
-  · have s := accRows_sound add 0 (wd 2) 3 4 _ (fun row hr => tm row (List.mem_append_left _ hr))
-    rw [v 4 (c + 1) 4 rfl, v 0 A.1 (2 * A.2) rfl, eval_word, v 2 n 1 rfl] at s
-    have cl : (coordLin n i).eval w = w (n + r * 1) := by
-      simp only [coordLin, ev, ↓reduceIte, eval_word, xw]
-    rw [cl, show c + 2 * i + 1 = c + 1 + r * 4 by omega,
-      show accAt A ⟨i, hi⟩ = A.1 + r * (2 * A.2) by
-        simp only [accAt]; rw [show i = 2 * r by omega]; ac_rfl]
-    exact s
-  · have s := accRows_sound add 1 (SlabLin.shift 2 (.srl 16)) 5 6 _
-      (fun row hr => tm row (List.mem_append_right _ hr))
-    rw [v 6 (c + 3) 4 rfl, v 1 (A.1 + A.2) (2 * A.2) rfl, eval_shift, v 2 n 1 rfl] at s
-    have cl : (coordLin n i).eval w = SlabShiftOp.eval (.srl 16) (w (n + r * 1)) := by
-      simp only [coordLin, ev, ↓reduceIte, eval_shift, xw]
-    rw [cl, show c + 2 * i + 1 = c + 3 + r * 4 by omega,
-      show accAt A ⟨i, hi⟩ = A.1 + A.2 + r * (2 * A.2) by
-        simp only [accAt]; rw [show i = 2 * r + 1 by omega, Nat.mul_add, Nat.mul_one]; ac_rfl]
-    exact s
+/-- **The packed root compressions from unpacked ones.** A word circuit without call blocks
+(`SolanaLift.Transfer.latticeStep`) computes each root compression unpacked, reading the output's
+words and `params`, writing `uo t .. uo t + 15`, and packs its outputs two a word into
+`n + 8 t .. n + 8 t + 7`; with the packed inputs' rows, every packed root instance then holds. -/
+theorem rootP_of_unpacked (w : Nat → BitVec 64) (cb : Nat)
+    (hc : ∀ v, v < constCount → w (cb + v) = BitVec.ofNat 64 v) (ol : OutLoc) (pb n : Nat) (uo : Nat → Nat)
+    (hrows : ∀ r ∈ packRows ol pb, r.Sat w)
+    (hlen : ol.len.toNat < constCount) (hfl : (ol.flags ||| rootFlag).toNat < constCount)
+    (hout : ∀ t, t < 32 → ∀ j, j < 8 → (packRow (uo t + 2 * j) (uo t + 2 * j + 1) (n + 8 * t + j)).Sat w)
+    (hu : ∀ t, t < 32 → InstSat w (inst ol.cv ol.msg (params cb t ol.len (ol.flags ||| rootFlag)) (uo t))) :
+    ∀ x ∈ rootP cb pb n, PInstSat w x := by
+  intro x hx
+  obtain ⟨t, ht, rfl⟩ := List.mem_map.1 hx
+  have ht := List.mem_range.1 ht
+  simp only [packRows, List.mem_append, List.mem_map, List.mem_finRange, true_and, List.mem_singleton] at hrows
+  have pc := fun k : Fin 4 => packRow_sound (hrows _ (.inl (.inl ⟨k, rfl⟩)))
+  have pm := fun k : Fin 8 => packRow_sound (hrows _ (.inl (.inr ⟨k, rfl⟩)))
+  have lf := (eqLin_sat_iff w _ _).1 (hrows _ (.inr rfl))
+  rw [eval_word, eval_const] at lf
+  let y := inst ol.cv ol.msg (params cb t ol.len (ol.flags ||| rootFlag)) (uo t)
+  have hin : unpackList ((LatticePack.pinst (fun k => pb + k.val) (fun k => pb + 4 + k.val) (cb + t) (pb + 12)
+      (n + 8 * t)).1.map w) = y.1.map (Dsig.Compiler.SlabArx.low 32 w) := by
+    apply List.ext_getElem?
+    intro k
+    rw [LatticePack.unpack_getElem?]
+    simp only [LatticePack.pinst, y, inst, List.map_append, List.map_ofFn, List.map_cons, List.map_nil,
+      List.getElem?_map]
+    by_cases k8 : k < 8
+    · rw [List.getElem?_append_left (by simp; omega), List.getElem?_append_left (by simp; omega),
+        List.getElem?_ofFn, List.getElem?_append_left (by simp; omega), List.getElem?_append_left (by simp; omega),
+        List.getElem?_ofFn]
+      simp only [show k / 2 < 4 by omega, k8, ↓reduceDIte, Option.map_some, Function.comp_apply, Option.some.injEq]
+      rw [hv_mod]
+      rcases Nat.mod_two_eq_zero_or_one k with e | e
+      · rw [e, (pc ⟨k / 2, by omega⟩).1]; unfold Dsig.Compiler.SlabArx.low; congr; simp only; omega
+      · rw [e, (pc ⟨k / 2, by omega⟩).2]; unfold Dsig.Compiler.SlabArx.low; congr; simp only; omega
+    by_cases k24 : k < 24
+    · rw [List.getElem?_append_left (by simp; omega), List.getElem?_append_right (by simp; omega),
+        List.getElem?_ofFn, List.getElem?_append_left (by simp; omega), List.getElem?_append_right (by simp; omega),
+        List.getElem?_ofFn]
+      simp only [List.length_ofFn, show k / 2 - 4 < 8 by omega, show k - 8 < 16 by omega, ↓reduceDIte,
+        Option.map_some, Function.comp_apply, Option.some.injEq]
+      rw [hv_mod]
+      rcases Nat.mod_two_eq_zero_or_one k with e | e
+      · rw [e, (pm ⟨k / 2 - 4, by omega⟩).1]; unfold Dsig.Compiler.SlabArx.low; congr; simp only; omega
+      · rw [e, (pm ⟨k / 2 - 4, by omega⟩).2]; unfold Dsig.Compiler.SlabArx.low; congr; simp only; omega
+    rw [List.getElem?_append_right (by simp; omega), List.getElem?_append_right (by simp; omega)]
+    simp only [List.length_append, List.length_ofFn, List.getElem?_ofFn]
+    by_cases k28 : k < 28
+    · have h0 := hc 0 (by decide)
+      have ht' := hc t (by unfold constCount; omega)
+      rw [Nat.add_zero] at h0
+      have hl := ol.len.toNat_lt
+      have hf := (ol.flags ||| rootFlag).toNat_lt
+      rcases (by omega : k = 24 ∨ k = 25 ∨ k = 26 ∨ k = 27) with rfl | rfl | rfl | rfl <;>
+      · simp only [Nat.reduceDiv, Nat.reduceAdd, Nat.reduceSub, Nat.reduceMod, List.getElem?_cons_zero,
+          List.getElem?_cons_succ, Option.map_some, ↓reduceIte, ↓reduceDIte, Function.comp_apply,
+          Option.some.injEq, params, paramsAt, hv, Dsig.Compiler.SlabArx.low, k28, show (0 : Nat) < 4 by decide,
+          show (1 : Nat) < 4 by decide, show (2 : Nat) < 4 by decide, show (3 : Nat) < 4 by decide,
+          Nat.one_ne_zero, Fin.isValue, lf, lfVal, ht', h0, hc _ hlen, hc _ hfl, UInt32.toNat_ofNat']
+        all_goals
+          apply BitVec.eq_of_toNat_eq
+          simp only [BitVec.toNat_setWidth, BitVec.toNat_ofNat, BitVec.toNat_ushiftRight,
+            Nat.shiftRight_eq_div_pow]
+          omega
+    · rw [List.getElem?_eq_none (by simp; omega), dif_neg (by omega)]
+      rfl
+  have hout' : unpackList ((LatticePack.pinst (fun k => pb + k.val) (fun k => pb + 4 + k.val) (cb + t) (pb + 12)
+      (n + 8 * t)).2.map w) = y.2.map (Dsig.Compiler.SlabArx.low 32 w) := by
+    apply List.ext_getElem?
+    intro j
+    rw [LatticePack.unpack_getElem?]
+    simp only [LatticePack.pinst, y, inst, List.map_map, List.getElem?_map]
+    by_cases j16 : j < 16
+    · rw [List.getElem?_range (by omega), List.getElem?_range j16]
+      simp only [Option.map_some, Function.comp_apply, Option.some.injEq]
+      have po := packRow_sound (hout t ht (j / 2) (by omega))
+      rw [hv_mod]
+      rcases Nat.mod_two_eq_zero_or_one j with e | e
+      · rw [e, po.1, show uo t + 2 * (j / 2) = uo t + j by omega]; rfl
+      · rw [e, po.2, show uo t + 2 * (j / 2) + 1 = uo t + j by omega]; rfl
+    · rw [List.getElem?_eq_none (by simp; omega), List.getElem?_eq_none (by simp; omega)]
+      rfl
+  unfold PInstSat
+  rw [hin, hout']
+  exact hu t ht
 
 /-! ## One image -/
 
@@ -984,27 +1026,26 @@ def blockWords (len : Nat) : Nat :=
   if chunkCount len ≤ 1 then compWords * (blockCount len - 1)
   else 256 * (chunkCount len - 1) + compWords * blocksIn len (chunkCount len - 1)
 
-/-- Where each part of `termRows len _ _ b` lives: constants, image words, the 32 root
-compressions, the level slots, the chunk blocks, the accumulator, the counter table. The
-compressions are placed in the reverse of their order in `termInsts`, so consecutive families
-never continue one another's strides. -/
-def imageBase (b : Nat) : Nat := b + constWords
-def rootBase (len b : Nat) : Nat := imageBase b + imageWords len
-def levelBase (len b : Nat) : Nat := rootBase len b + compWords * 32
+/-- Where each part of `termRows len _ _ cb b` lives from `b`: image words, the packed root
+inputs, the 256 packed root output words, the level slots, the chunk blocks, the accumulation (carry,
+lane-local carry and sum words, 256 each), the counter table. The constant words are at `cb`, shared
+by every term of a circuit (`constRows cb`, once). -/
+def imageBase (b : Nat) : Nat := b
+def packBase (len b : Nat) : Nat := imageBase b + imageWords len
+def rootBase (len b : Nat) : Nat := packBase len b + 13
+def levelBase (len b : Nat) : Nat := rootBase len b + 256
 def chunkBase (len b : Nat) : Nat :=
   levelBase len b + compWords * levelOff (chunkCount len) (levels (chunkCount len) + 1)
 def accBase (len b : Nat) : Nat := chunkBase len b + blockWords len
-/-- Where coordinate `i` of the new accumulator lives. -/
-def sumLoc (len b i : Nat) : Nat := accBase len b + 2 * i + 1
 /-- The chunk counters (`xconstRows`). -/
-def xconstBase (len b : Nat) : Nat := accBase len b + 2048
+def xconstBase (len b : Nat) : Nat := accBase len b + 768
 /-- Words `b .. b + termWords len - 1`. -/
 def termWords (len : Nat) : Nat := xconstBase len 0 + chunkCount len
 
 /-- The placement of a whole image: block `j` of chunk `c` at `chunkBase + 256 c + 16 j`, a
 chunk's chaining compression after its blocks (`+ 240` for a chunk of 1024 bytes), and the node of
 `n ≥ 2` chunks from chunk `a` at slot `a / 2^m` of level `m = levels n`: a complete subtree at its
-index, a node of the right edge one past them. Every word from `rootBase` to `accBase` is written
+index, a node of the right edge one past them. Every word from `levelBase` to `accBase` is written
 by exactly one compression (checked below). -/
 def flatPlace (len b : Nat) : Place where
   blk c := chunkBase len b + 256 * c
@@ -1012,34 +1053,37 @@ def flatPlace (len b : Nat) : Place where
     levelBase len b + compWords * (levelOff (chunkCount len) (levels n) + a / 2 ^ levels n)
 
 /-- The whole chunk tree of the image of `len` bytes, in the tree's order. -/
-def treeOf (len b : Nat) : OutLoc × List (List Nat × List Nat) :=
-  nodeEmit b (imageBase b) (xconstBase len b) len (flatPlace len b) 0 (chunkCount len)
+def treeOf (len cb b : Nat) : OutLoc × List (List Nat × List Nat) :=
+  nodeEmit cb (imageBase b) (xconstBase len b) len (flatPlace len b) 0 (chunkCount len)
 
-/-- The new accumulator of a term: coordinate `i` at `sumLoc len b i`. -/
-def sumAcc (len b : Nat) : Nat × Nat := (accBase len b + 1, 2)
+/-- Where the image's root output lives. -/
+def termOut (len cb b : Nat) : OutLoc :=
+  nodeOut cb (imageBase b) (xconstBase len b) len (flatPlace len b) 0 (chunkCount len)
 
-theorem accAt_sumAcc (len b : Nat) (i : Fin 1024) : accAt (sumAcc len b) i = sumLoc len b i.val := by
-  simp only [accAt, sumAcc, sumLoc]; omega
+/-- The new accumulator of a term: its sum words. -/
+def sumAcc (len b : Nat) : Nat × Nat := LatticePack.laneSumAcc (accBase len b)
 
-/-- The AND rows of one image of `len` bytes that are not the accumulation: constants, the last
-image word's mask, the chunk counters. -/
-def termFixed (len b : Nat) : List SlabAndRow :=
-  constRows b ++ maskRows (imageBase b) len ++ xconstRows (xconstBase len b) (chunkCount len)
+/-- The AND rows of one image of `len` bytes that are not the accumulation or the shared
+constants: the last image word's mask, the chunk counters, the packed root inputs. -/
+def termFixed (len cb b : Nat) : List SlabAndRow :=
+  maskRows (imageBase b) len ++ xconstRows (xconstBase len b) (chunkCount len) ++
+    packRows (termOut len cb b) (packBase len b)
 
 /-- Its accumulation into the accumulator `A` as one block. -/
 def termBlock (len : Nat) (add : Bool) (A : Nat × Nat) (b : Nat) : UniformRowBlock :=
-  accBlock add A (rootBase len b) (accBase len b)
+  LatticePack.laneBlock add A (rootBase len b) (accBase len b)
 
 /-- The AND rows for one image of `len` bytes added (`add`) to or subtracted from the accumulator
-whose coordinate `i` is word `accAt A i`: the fixed rows and the block's rows. -/
-def termRows (len : Nat) (add : Bool) (A : Nat × Nat) (b : Nat) : List SlabAndRow :=
-  termFixed len b ++ (termBlock len add A b).unrollAnd
+`A`: the fixed rows and the block's rows. -/
+def termRows (len : Nat) (add : Bool) (A : Nat × Nat) (cb b : Nat) : List SlabAndRow :=
+  termFixed len cb b ++ (termBlock len add A b).unrollAnd
 
-/-- Its BLAKE3 compressions by families (`treeInsts`), then the 32 root compressions. -/
-def termInsts (len b : Nat) : List (List Nat × List Nat) :=
-  treeInsts b (imageBase b) (xconstBase len b) len (flatPlace len b) ++
-    rootInsts b (nodeOut b (imageBase b) (xconstBase len b) len (flatPlace len b) 0 (chunkCount len))
-      (rootBase len b)
+/-- Its BLAKE3 compressions below the root, by families (`treeInsts`). -/
+def termInsts (len cb b : Nat) : List (List Nat × List Nat) :=
+  treeInsts cb (imageBase b) (xconstBase len b) len (flatPlace len b)
+
+/-- Its 32 root compressions, packed. -/
+def termRootInsts (len cb b : Nat) : List (List Nat × List Nat) := rootP cb (packBase len b) (rootBase len b)
 
 /-- Every input word of each compression in `lo .. hi - 1` is written by an earlier one: the order
 in which `fill_arx` computes them. -/
@@ -1048,13 +1092,16 @@ def readsWritten (insts : List (List Nat × List Nat)) (lo hi : Nat) : Bool :=
     (acc.1 && x.1.all (fun i => i < lo || hi ≤ i || acc.2.getD (i - lo) false),
       x.2.foldl (fun a o => a.set! (o - lo) true) acc.2)) (true, Array.replicate (hi - lo) false)).1
 
--- The circuit runs exactly the tree's compressions and the root's, regrouped; each reads only
--- words an earlier one wrote; and they write every word from `rootBase` to `accBase` once.
+-- The circuit runs exactly the tree's compressions, regrouped; each reads only words an earlier
+-- one wrote (or the constants and image words before `levelBase`); they write every word from
+-- `levelBase` to `accBase` once; the root's write the 256 words from `rootBase`.
 #guard [73, 174, 1024, 1025, 1100, 2048, 3000, 4097, 6081, 9000, 13000, 20561, 23553].all fun len =>
-  (termInsts len 0).isPerm ((treeOf len 0).2 ++ rootInsts 0 (treeOf len 0).1 (rootBase len 0)) &&
-    (termInsts len 0).length == treeComps len + 32 &&
-    readsWritten (termInsts len 0) (rootBase len 0) (accBase len 0) &&
-    ((termInsts len 0).flatMap (·.2)).mergeSort (· ≤ ·) == List.range' (rootBase len 0) (accBase len 0 - rootBase len 0)
+  (termInsts len 0 constWords).isPerm (treeOf len 0 constWords).2 &&
+    (termInsts len 0 constWords).length == treeComps len &&
+    readsWritten (termInsts len 0 constWords) (levelBase len constWords) (accBase len constWords) &&
+    ((termInsts len 0 constWords).flatMap (·.2)).mergeSort (· ≤ ·) ==
+      List.range' (levelBase len constWords) (accBase len constWords - levelBase len constWords) &&
+    (termRootInsts len 0 constWords).flatMap (·.2) == List.range' (rootBase len constWords) 256
 
 /-- A row is among the fixed rows `F` or the rows of a block of `B`: how a circuit with uniform
 row blocks holds the rows a soundness proof reads. -/
@@ -1082,8 +1129,8 @@ theorem SlabCircuit.sat_cov {c : SlabCircuit} {w : Nat → BitVec 64} (h : ∀ r
   · exact h r (List.mem_append_right _ (hF r hr))
   · exact h r (List.mem_append_left _ (List.mem_flatMap.2 ⟨blk, hB blk hb, hr⟩))
 
-theorem termRows_cov (len : Nat) (add : Bool) (A : Nat × Nat) (b : Nat) :
-    ∀ r ∈ termRows len add A b, Cov (termFixed len b) [termBlock len add A b] r := by
+theorem termRows_cov (len : Nat) (add : Bool) (A : Nat × Nat) (cb b : Nat) :
+    ∀ r ∈ termRows len add A cb b, Cov (termFixed len cb b) [termBlock len add A b] r := by
   intro r hr
   rcases List.mem_append.1 hr with hr | hr
   · exact .inl hr
@@ -1092,72 +1139,58 @@ theorem termRows_cov (len : Nat) (add : Bool) (A : Nat × Nat) (b : Nat) :
 theorem u_toNat (x : BitVec 64) : (u x).toNat = x.toNat % 2 ^ 32 := by
   simp [u, BitVec.toNat_setWidth]
 
-theorem coord_eval (n i : Nat) (w : Nat → BitVec 64) :
-    ((coordLin n i).eval w).toNat % 65536 =
-      (((w (xofLoc n (i / 32) ((i % 32) / 2))).toNat % 2 ^ 32) >>> (16 * (i % 2))) % 65536 := by
-  by_cases ev : i % 2 = 0
-  · simp only [coordLin, ev, ↓reduceIte, eval_word, Nat.mul_zero, Nat.shiftRight_zero]
-    omega
-  · simp only [coordLin, ev, ↓reduceIte, eval_shift]
-    rw [eval_srl _ _ (by decide), BitVec.toNat_ushiftRight, show i % 2 = 1 by omega,
-      Nat.shiftRight_eq_div_pow, Nat.shiftRight_eq_div_pow, show UInt8.toNat 16 = 16 from rfl]
-    omega
-
 /-- The root output is the whole chunk tree. -/
 theorem rootOutput_chunks (img : List UInt8) (h : 0 < img.length) :
     rootOutput img = node (chunkList img 0 (chunkCount img.length)) 0 := by
   rw [rootOutput, pieces_eq 1023 img h]
   simp [chunkList, chunkCount]
 
-/-- **The lattice term of one image.** For every trace satisfying `termRows len add accIn b`,
-coordinate `i` of the new accumulator is the old coordinate plus (`add`) or minus the lattice hash
-coordinate `i` of the image the trace holds, modulo `2^16`. Any length up to `2^32` bytes:
-Solana's largest account image is `73 + 10 MiB`. The compression instances are discharged by the
-circuit's add-rotate-xor block (`termCircuit_sound`) or by any other gadget computing them. -/
-theorem termRows_sound (len : Nat) (hl : 0 < len) (hl' : len ≤ 2 ^ 32) (add : Bool)
-    (A : Nat × Nat) (b : Nat) (w : Nat → BitVec 64) (h : ∀ r ∈ termRows len add A b, r.Sat w)
-    (hb : ∀ x ∈ termInsts len b, InstSat w x) :
-    ∀ i : Fin 1024, ((w (sumLoc len b i.val)).toNat % 65536 : Int) =
-      (((w (accAt A i)).toNat % 65536 : Int) +
-        (if add then 1 else -1) * ((lattice (imageOf w (imageBase b) len) i).val : Int)) % 65536 := by
-  simp only [termRows, termFixed, List.mem_append] at h
-  have k := consts_of b w (fun r hr => h r (.inl (.inl (.inl hr))))
-  have hmask : ∀ r ∈ maskRows (imageBase b) len, r.Sat w := fun r hr => h r (.inl (.inl (.inr hr)))
+/-- The image's root output as the trace holds it, from the rows and the tree's compressions. -/
+theorem termOut_inv (len : Nat) (hl : 0 < len) (hl' : len ≤ 2 ^ 32) (cb b : Nat) (w : Nat → BitVec 64)
+    (hc : ∀ r ∈ constRows cb, r.Sat w)
+    (h : ∀ r ∈ termFixed len cb b, r.Sat w) (hb : ∀ x ∈ termInsts len cb b, InstSat w x) :
+    OutInv w (termOut len cb b) (rootOutput (imageOf w (imageBase b) len)) := by
+  simp only [termFixed, List.mem_append] at h
+  have k := consts_of cb w hc
+  have hmask : ∀ r ∈ maskRows (imageBase b) len, r.Sat w := fun r hr => h r (.inl (.inl hr))
   have hx : ∀ r ∈ xconstRows (xconstBase len b) (chunkCount len), r.Sat w :=
     fun r hr => h r (.inl (.inr hr))
   have hC : 1 ≤ chunkCount len := by unfold chunkCount; omega
-  have ht : ∀ x ∈ (treeOf len b).2, InstSat w x := fun x hx => hb x (List.mem_append_left _
+  have ht : ∀ x ∈ (treeOf len cb b).2, InstSat w x := fun x hx => hb x
     (tree_mem _ _ _ _ _ _ _ ⟨hC, by omega, by
       by_cases one : chunkCount len = 1
       · exact .inl one
-      · refine .inr (.inr ?_); rw [rightSpine]; simp [show ¬ chunkCount len ≤ 1 by omega]⟩ x hx))
-  let img := imageOf w (imageBase b) len
-  have himg : img.length = len := imageOf_length w _ len
-  have tree := nodeEmit_sound w b (imageBase b) (xconstBase len b) len (flatPlace len b) k hmask hx hl'
+      · refine .inr (.inr ?_); rw [rightSpine]; simp [show ¬ chunkCount len ≤ 1 by omega]⟩ x hx)
+  have tree := nodeEmit_sound w cb (imageBase b) (xconstBase len b) len (flatPlace len b) k hmask hx hl'
     (chunkCount len) 0 hC (by omega) ht
-  have rr : rootOutput (imageOf w (imageBase b) len) =
-      node (chunkList (imageOf w (imageBase b) len) 0 (chunkCount len)) 0 := by
-    have := rootOutput_chunks img (by omega)
-    rwa [himg] at this
-  rw [← rr] at tree
-  rw [nodeEmit_fst] at tree
-  have hroot := rootInsts_sound w b k _ (rootOutput img) (rootBase len b)
-    (fun x hx => hb x (List.mem_append_right _ hx)) tree.cv tree.msg tree.len tree.flags tree.lenLe tree.rootLt
-  intro ⟨i, hi⟩
-  have acc := accBlock_sound add A (rootBase len b) (accBase len b) w (fun r hr => h r (.inr hr)) ⟨i, hi⟩
-  rw [show sumLoc len b i = accBase len b + 2 * i + 1 from rfl, acc]
-  have word := hroot (i / 32) (by omega) ⟨(i % 32) / 2, by omega⟩
-  have x := congrArg UInt32.toNat word
-  rw [u_toNat] at x
-  have c := coord_eval (rootBase len b) i w
-  dsimp only at x
-  rw [x] at c
-  have lat : ((lattice img ⟨i, hi⟩).val : Int) =
-      ((((coordLin (rootBase len b) i).eval w).toNat % 65536 : Nat) : Int) := by
-    rw [c]; rfl
-  rw [show ((lattice (imageOf w (imageBase b) len) ⟨i, hi⟩).val : Int) = _ from lat]
-  rw [Int.natCast_emod]
-  rfl
+  have rr := rootOutput_chunks (imageOf w (imageBase b) len) (by rw [imageOf_length]; omega)
+  rw [imageOf_length] at rr
+  rw [← rr, nodeEmit_fst] at tree
+  exact tree
+
+/-- **The lattice term of one image.** For every trace satisfying `termRows len add A cb b` and
+the constant rows at `cb`,
+coordinate `i` of the new accumulator is coordinate `i` of `A` plus (`add`) or minus the lattice
+hash coordinate `i` of the image the trace holds, modulo `2^16`. Any length up to `2^32` bytes:
+Solana's largest account image is `73 + 10 MiB`. The compression instances are discharged by the
+circuit's add-rotate-xor blocks (`termCircuit_sound`) or by any other gadget computing them. -/
+theorem termRows_sound (len : Nat) (hl : 0 < len) (hl' : len ≤ 2 ^ 32) (add : Bool)
+    (A : Nat × Nat) (cb b : Nat) (w : Nat → BitVec 64) (hc : ∀ r ∈ constRows cb, r.Sat w)
+    (h : ∀ r ∈ termRows len add A cb b, r.Sat w)
+    (hb : ∀ x ∈ termInsts len cb b, InstSat w x) (hp : ∀ x ∈ termRootInsts len cb b, PInstSat w x) :
+    ∀ i : Fin 1024, (coordOf w (sumAcc len b) i.val : Int) =
+      ((coordOf w A i.val : Int) +
+        (if add then 1 else -1) * ((lattice (imageOf w (imageBase b) len) i).val : Int)) % 65536 := by
+  have hF : ∀ r ∈ termFixed len cb b, r.Sat w := fun r hr => h r (List.mem_append_left _ hr)
+  have inv := termOut_inv len hl hl' cb b w hc hF hb
+  simp only [termFixed, List.mem_append] at hF
+  have root := rootP_sound w cb (const_word cb w hc)
+    (termOut len cb b) (packBase len b) (rootBase len b) (fun r hr => hF r (.inr hr)) hp _ inv
+  intro i
+  have acc := LatticePack.laneBlock_sound add A (rootBase len b) (accBase len b) w
+    (fun r hr => h r (List.mem_append_right _ hr)) i.val i.isLt
+  rw [root i] at acc
+  exact acc
 
 /-! ## Every compression is an instance of `Blake3Arx.inst` -/
 
@@ -1201,52 +1234,55 @@ theorem treeInsts_isInst (cb ib xb len : Nat) (P : Place) :
   · obtain ⟨p, _, rfl⟩ := List.mem_map.1 hx
     exact ⟨_, _, _, _, rfl⟩
 
-theorem termInsts_isInst (len b : Nat) : ∀ x ∈ termInsts len b, IsInst x := by
-  intro x hx
-  rcases List.mem_append.1 hx with hx | hx
-  · exact treeInsts_isInst _ _ _ _ _ x hx
-  · obtain ⟨t, _, rfl⟩ := List.mem_map.1 hx
-    exact ⟨_, _, _, _, rfl⟩
+theorem termInsts_isInst (len cb b : Nat) : ∀ x ∈ termInsts len cb b, IsInst x :=
+  treeInsts_isInst _ _ _ _ _
 
 /-! ## The emitted circuit -/
 
-/-- The accumulator's input coordinate `i` in `termCircuit`: after the term's own words. -/
-def accInLoc (len : Nat) (i : Fin 1024) : Nat := termWords len + i.val
+/-- The term of `termCircuit` starts after its constants. -/
+def termB : Nat := constWords
 
-/-- One image of `len` bytes added to an accumulator: the AND rows, and one add-rotate-xor block
-of `Blake3Arx.prog` running every compression. Public words: the 1024 input coordinates, then the
-1024 output coordinates. -/
-def termCircuit (len : Nat) : SlabArxCircuit where
+/-- The input accumulator of `termCircuit`: the 256 words after the term's own. -/
+def termIn (len : Nat) : Nat × Nat := (termB + termWords len, 1)
+
+
+open Dsig.Compiler.SlabCall (ofArxBlock ofPackedBlock ofArxBlock_sat ofPackedBlock_sat) in
+/-- One image of `len` bytes added to an accumulator: the AND rows (with the accumulation as one
+block), an add-rotate-xor call block of `Blake3Arx.prog` running the tree's compressions and a
+packed one running the 32 root compressions. Public words: the 256 input words of the
+accumulator (`termIn len`, after the term's own words), then its 256 output words. Its constants are
+words `0 .. 87`, the term's words from `termB`. -/
+def termCircuit (len : Nat) : Dsig.Compiler.SlabCall.Circuit where
   base :=
-    { numWords := termWords len + 1024
-      pubIoWords := (List.finRange 1024).map (accInLoc len) ++ (List.range 1024).map (sumLoc len 0)
-      andRows := termFixed len 0
-      blocks := [termBlock len true (termWords len, 1) 0] }
-  arx := [⟨32, Blake3Arx.prog, termInsts len 0⟩]
+    { numWords := termB + termWords len + 256
+      pubIoWords := (List.range 256).map (accWord (termIn len)) ++ (List.range 256).map (accWord (sumAcc len termB))
+      andRows := constRows 0 ++ termFixed len 0 termB
+      blocks := [termBlock len true (termIn len) termB] }
+  calls := [ofArxBlock ⟨32, Blake3Arx.prog, termInsts len 0 termB⟩,
+    ofPackedBlock Blake3Arx.prog (termRootInsts len 0 termB)]
 
-/-- **What the emitted circuit says.** A satisfying trace of `termCircuit len` with public words
-`pubIo` has, at each output coordinate, the input coordinate plus the lattice hash coordinate of
-the image the trace holds, modulo `2^16`. -/
+open Dsig.Compiler.SlabCall (ofArxBlock ofPackedBlock ofArxBlock_sat ofPackedBlock_sat) in
+/-- **What the emitted circuit says.** A satisfying trace of `termCircuit len` has, at each output
+coordinate, the input coordinate plus the lattice hash coordinate of the image the trace holds,
+modulo `2^16`. -/
 theorem termCircuit_sound (len : Nat) (hl : 0 < len) (hl' : len ≤ 2 ^ 32)
     (pubIo : List (BitVec 64)) (w : Nat → BitVec 64) (h : (termCircuit len).Sat pubIo w) :
-    ∀ i : Fin 1024, ((w (sumLoc len 0 i.val)).toNat % 65536 : Int) =
-      (((w (accInLoc len i)).toNat % 65536 : Int) +
-        ((lattice (imageOf w (imageBase 0) len) i).val : Int)) % 65536 := by
+    ∀ i : Fin 1024, (coordOf w (sumAcc len termB) i.val : Int) =
+      ((coordOf w (termIn len) i.val : Int) + ((lattice (imageOf w (imageBase termB) len) i).val : Int)) % 65536 := by
   intro i
-  have rows : ∀ r ∈ termRows len true (termWords len, 1) 0, r.Sat w := by
+  have consts : ∀ r ∈ constRows 0, r.Sat w := fun r hr =>
+    h.1.2.2.1 r (List.mem_append_right _ (List.mem_append_left _ hr))
+  have rows : ∀ r ∈ termRows len true (termIn len) 0 termB, r.Sat w := by
     intro r hr
     rcases List.mem_append.1 hr with hr | hr
-    · exact h.1.2.2.1 r (List.mem_append_right _ hr)
+    · exact h.1.2.2.1 r (List.mem_append_right _ (List.mem_append_right _ hr))
     · exact h.1.2.2.1 r (List.mem_append_left _ (List.mem_flatMap.2 ⟨_, List.mem_singleton_self _, hr⟩))
-  have insts : ∀ x ∈ termInsts len 0, InstSat w x := h.2 _ (List.mem_singleton_self _)
-  have := termRows_sound len hl hl' true (termWords len, 1) 0 w rows insts i
-  rw [show accAt (termWords len, 1) i = accInLoc len i by simp [accAt, accInLoc]] at this
+  have insts : ∀ x ∈ termInsts len 0 termB, InstSat w x :=
+    (ofArxBlock_sat _ w).1 (h.2 _ (List.mem_cons_self ..))
+  have roots : ∀ x ∈ termRootInsts len 0 termB, PInstSat w x :=
+    (ofPackedBlock_sat _ (by decide) _ w).1 (h.2 _ (List.mem_cons_of_mem _ (List.mem_singleton_self _)))
+  have := termRows_sound len hl hl' true (termIn len) 0 termB w consts rows insts roots i
   simp only [↓reduceIte, Int.one_mul] at this
   exact this
-
-/-- The emitted 174-byte term loads: one width-32 block of a well-formed program, every instance
-with 28 input and 16 output words inside the circuit. -/
-example : (termCircuit 174).WF := by
-  unfold SlabArxCircuit.WF ArxBlock.WF; decide +kernel
 
 end PanZk.Solana.LatticeSlab

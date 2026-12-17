@@ -33,7 +33,7 @@ exists. This module says what a node may conclude from a proof under either, in 
 ## The two keys as functions of the block
 
 `bankCanon` is a `SlabKey.Canon` whose code is the `Shape`: `bankKey s` is the key of the circuit
-`solana-consensus-emit` writes (`SlabCall.ofSlabArx (stepCircuit s)`), for a shape that checks
+`solana-consensus-emit` writes (`stepCircuit s`, a `SlabCall.Circuit`), for a shape that checks
 (`shapeOk`: every change has a side, lengths within Agave's bounds, at most 65,536 changes), and
 `Bank s.length` is its statement: a predicate on the 26 public words alone. `parentHash`,
 `childHash`, `signatures` and `lastHash` read the two bank hashes and the block's header out of
@@ -201,11 +201,11 @@ makes `Bank` of its public words, with the trace's vectors and change table. -/
 theorem step_pub (hs : ∀ c ∈ s, c.WF) (hn : s.length ≤ 65536) : Bank s.length p := by
   have st := Step.stepCircuit_step s hs hn p w h
   obtain ⟨x, xl, hx⟩ := stepCircuit_opens s p w h
-  refine ⟨rawOf w parentAcc, rawOf w (stepCircuitRows s).2, Step.changesOf w s,
+  refine ⟨laneRaw w parentAccA, laneRaw w (stepAcc s), Step.changesOf w s,
     by simp [Step.changesOf, Step.place_length], ?_, x, xl, ?_⟩
-  · have e1 : Step.parentState w = ⟨parentHash p, rawOf w parentAcc⟩ := by
+  · have e1 : Step.parentState w = ⟨parentHash p, laneRaw w parentAccA⟩ := by
       simp only [Step.parentState, parentHash, inner_eq rfl h.1]
-    have e2 : Step.childState w s = ⟨childHash p, rawOf w (stepCircuitRows s).2⟩ := by
+    have e2 : Step.childState w s = ⟨childHash p, laneRaw w (stepAcc s)⟩ := by
       simp only [Step.childState, childHash_eq rfl h.1]
     have e3 : Step.blockOf w s = ⟨signatures p, lastHash p, Step.changesOf w s⟩ := by
       simp only [Step.blockOf, signatures, lastHash, inner_eq rfl h.1]
@@ -254,18 +254,22 @@ theorem changeOk_wf {c : Change} (h : changeOk c = true) : c.WF := by
 def shapeOk (s : Shape) : Bool := s.all changeOk && decide (s.length ≤ 65536)
 
 /-- **The key of a bank's shape**: the circuit the emitter writes, its BLAKE3 and SHA-256
-compressions as calls of the coprocessor `arx`; none for a shape that does not check. -/
+compressions as calls of the coprocessors `arx` and `arx2` (the root compressions, packed); none for a
+shape that does not check. -/
 def bankKey (s : Shape) : Option SlabKey.Key :=
-  if shapeOk s then some (SlabKey.Circuit.key (ofSlabArx (stepCircuit s))) else none
+  if shapeOk s then some (SlabKey.Circuit.key (stepCircuit s)) else none
 
-/-- The node's prover for the name `arx` enforces, under the parameter bytes of the two
-compression programs the bank circuit calls, those programs. Who discharges it: the node, as
-the soundness of `dsig_slab::arx` for a program decoded from its parameter bytes. -/
+/-- The node's provers for the names `arx` and `arx2` enforce, under the parameter bytes of the
+compression programs the bank circuits call, those programs: `arx` on the low halves of the port
+words, `arx2` on the two values each port word packs. Who discharges it: the node, as the
+soundness of `dsig_slab::arx` for a program decoded from its parameter bytes. -/
 structure ArxRels (R : SlabKey.Rels) : Prop where
   blake3 : ∀ i o, R (arxCo 32 PanZk.Solana.Blake3Arx.prog).tag
     (arxCo 32 PanZk.Solana.Blake3Arx.prog).params i o ↔ (arxCo 32 PanZk.Solana.Blake3Arx.prog).Rel i o
   sha256 : ∀ i o, R (arxCo 32 Dsig.Curves.Sha256Arx.prog).tag
     (arxCo 32 Dsig.Curves.Sha256Arx.prog).params i o ↔ (arxCo 32 Dsig.Curves.Sha256Arx.prog).Rel i o
+  blake3Packed : ∀ i o, R (arxCoPacked PanZk.Solana.Blake3Arx.prog).tag
+    (arxCoPacked PanZk.Solana.Blake3Arx.prog).params i o ↔ (arxCoPacked PanZk.Solana.Blake3Arx.prog).Rel i o
 
 /-- **The bank's key as a function of its shape** (`SlabKey.Canon`): a proof under `bankKey s`
 establishes `Bank s.length` of its public words. -/
@@ -281,13 +285,13 @@ def bankCanon (R : SlabKey.Rels) (hR : ArxRels R) : SlabKey.Canon R Shape where
       subst hk
       simp only [shapeOk, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at ok
       refine SlabKey.refines_of_circuit R _ ?_ _ fun p w hsat =>
-        step_pub ((ofSlabArx_sat _ p w).1 hsat) (fun c hc => changeOk_wf (ok.1 c hc)) ok.2
+        step_pub hsat (fun c hc => changeOk_wf (ok.1 c hc)) ok.2
       intro b hb i o
-      simp only [ofSlabArx, stepCircuit, List.map_cons, List.map_nil, List.mem_cons,
-        List.not_mem_nil, or_false] at hb
-      rcases hb with rfl | rfl
+      simp only [stepCircuit, List.mem_cons, List.not_mem_nil, or_false] at hb
+      rcases hb with rfl | rfl | rfl
       · exact hR.blake3 i o
       · exact hR.sha256 i o
+      · exact hR.blake3Packed i o
     · cases hk
 
 /-! ## Beside the fold: one bank -/
@@ -544,12 +548,12 @@ theorem open_pub {s : List PanZk.Solana.BankOpen.Change} (hs : ∀ c ∈ s, c.WF
   obtain ⟨x, xl, hx⟩ := PanZk.Solana.BankOpen.stepCircuit_opens s p w h
   have hi := inner_eq (c := (PanZk.Solana.BankOpen.stepCircuit s).base) rfl h.1
   have hch := childHash_eq (c := (PanZk.Solana.BankOpen.stepCircuit s).base) rfl h.1
-  refine ⟨rawOf w parentAcc, rawOf w (PanZk.Solana.BankOpen.stepCircuitRows s).2,
+  refine ⟨laneRaw w parentAccA, laneRaw w (PanZk.Solana.BankOpen.stepAcc s),
     OpenStep.deltaOf w s, ?_, x, xl, ?_⟩
-  · have e1 : Step.parentState w = ⟨parentHash p, rawOf w parentAcc⟩ := by
+  · have e1 : Step.parentState w = ⟨parentHash p, laneRaw w parentAccA⟩ := by
       simp only [Step.parentState, parentHash, hi]
     have e2 : OpenStep.childState w s =
-        ⟨childHash p, rawOf w (PanZk.Solana.BankOpen.stepCircuitRows s).2⟩ := by
+        ⟨childHash p, laneRaw w (PanZk.Solana.BankOpen.stepAcc s)⟩ := by
       simp only [OpenStep.childState, hch]
     have e3 : OpenStep.blockOf w s = ⟨signatures p, lastHash p, OpenStep.deltaOf w s⟩ := by
       simp only [OpenStep.blockOf, signatures, lastHash, hi]
@@ -588,9 +592,10 @@ theorem openChangeOk_wf {c : PanZk.Solana.BankOpen.Change} (h : openChangeOk c =
 def openShapeOk (s : OpenShape) : Bool := s.all openChangeOk
 
 /-- **The tree-opened key of a shape**: the tree-opened circuit, its BLAKE3 and SHA-256
-compressions as calls of the coprocessor `arx`; none for a shape that does not check. -/
+compressions as calls of the coprocessors `arx` and `arx2` (the root compressions, packed); none for a
+shape that does not check. -/
 def openKey (s : OpenShape) : Option SlabKey.Key :=
-  if openShapeOk s then some (SlabKey.Circuit.key (ofSlabArx (PanZk.Solana.BankOpen.stepCircuit s)))
+  if openShapeOk s then some (SlabKey.Circuit.key (PanZk.Solana.BankOpen.stepCircuit s))
   else none
 
 /-- **The tree-opened key as a function of its shape** (`SlabKey.Canon`): a proof under
@@ -608,13 +613,14 @@ def openCanon (R : SlabKey.Rels) (hR : ArxRels R) : SlabKey.Canon R OpenShape wh
       subst hk
       simp only [openShapeOk, List.all_eq_true] at ok
       refine SlabKey.refines_of_circuit R _ ?_ _ fun p w hsat =>
-        open_pub (fun c hc => openChangeOk_wf (ok c hc)) ((ofSlabArx_sat _ p w).1 hsat)
+        open_pub (fun c hc => openChangeOk_wf (ok c hc)) hsat
       intro b hb i o
-      simp only [ofSlabArx, PanZk.Solana.BankOpen.stepCircuit, List.map_cons, List.map_nil,
+      simp only [PanZk.Solana.BankOpen.stepCircuit,
         List.mem_cons, List.not_mem_nil, or_false] at hb
-      rcases hb with rfl | rfl
+      rcases hb with rfl | rfl | rfl
       · exact hR.blake3 i o
       · exact hR.sha256 i o
+      · exact hR.blake3Packed i o
     · cases hk
 
 /-! ## The tree-opened statement beside the whole-image one -/
