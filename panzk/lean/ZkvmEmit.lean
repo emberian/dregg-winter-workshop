@@ -14,7 +14,7 @@ import PanZk.Bushel.CompiledExamples
 import PanZk.Bushel.TabStepEmit
 import PanZk.Bushel.SaltedLeafSlab
 import PanZk.ZkTls.ChaChaPolyEmit
-import PanZk.Zkvm.SemVmChaCha
+import PanZk.Zkvm.SemVmChaChaBook
 import PanZk.Zkvm.SemVmBookDigest
 import PanZk.Zkvm.SemVmTabTurnSound
 import PanZk.Zkvm.SemVmTranscript
