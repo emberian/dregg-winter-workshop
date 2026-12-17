@@ -14,8 +14,8 @@
 //! 3. **Two security tiers (default: [`PasskeyProfile::Standard128`]):**
 //!    * [`PasskeyProfile::Standard128`]: `128`-bit `[CDHZ25]` QROM at `t = 2^64` (`Qrom128`,
 //!      48-byte Merkle). Every unsuffixed `prove_*` / `verify_*` entry point runs at this tier.
-//!    * [`PasskeyProfile::Everyday80`]: `>= 80`-bit QROM (`t = 2^40`) on Circle-P256 and `128`-bit
-//!      classical ROM (`Classical128`) on the binary `Uniform` opening, reachable only through the
+//!    * [`PasskeyProfile::Everyday80`]: `>= 80`-bit QROM (`t = 2^40`) on Circle-P256 and the binary `Uniform`
+//!      opening at `BinTarget::Everyday80` (32-byte Merkle), reachable only through the
 //!      `*_everyday80` entry points or an explicit `*_with_profile`.
 
 use std::collections::BTreeMap;
@@ -949,7 +949,7 @@ impl ZkPasskeySystem {
         self.prove_spine_with_profile(stmt, assertion, PasskeyProfile::Standard128, seed)
     }
 
-    /// [`Self::prove_spine`] at the opt-in `Everyday80` tier (`Everyday80 -> Classical128` on binary spine).
+    /// [`Self::prove_spine`] at the opt-in `Everyday80` tier (`BinTarget::Everyday80` on the binary spine).
     pub fn prove_spine_everyday80(
         &self,
         stmt: &Statement,
