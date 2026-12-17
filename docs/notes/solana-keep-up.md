@@ -76,7 +76,7 @@ What the root's figures become on a real slot:
 | assumption | core-s per slot | cores at 400 ms |
 |---|---|---|
 | today, this slot | 67 (61 to 152) | 170 (150 to 380) |
-| today, mean slot (×1.3) | 87 | 220 |
+| today, mean slot (1.3× the transactions, 1.7× the instructions) | 91 | 230 |
 | hiding mode (measured 1.78× on lanes; the bank step's hiding form is within 10% of its transparent one) | 73 | 185 |
 | binary-field commitment on a GPU, 2.4× to 7.7× (commitment and opening are about 55% of the hash and lane provers) | 53 to 46 | 133 to 115 plus the GPUs |
 | hash prover at Flock's measured rate here (19.3 µs per BLAKE3 against 183) | 35 | 88 |
@@ -108,8 +108,13 @@ Three things the parallel picture leaves out:
   measured peaks are 0.6 to 1.1 GB per 65,536 lanes, 3.4 to 6.4 GB per
   native-field proof and 4.7 GB per join.
 * **New templates.** A path not seen before must be lifted and lowered before
-  it can be proved. Within this slot 87% of instructions sit in function paths
-  that occur more than once; recurrence across slots is being measured.
+  it can be proved. Measured over the first 24 captured slots replayed as a
+  chain (13.1M instructions per slot on average, so this slot is 0.58 of the
+  mean by instructions): after twelve slots, 93.6% of a slot's instructions
+  run in function paths already seen in an earlier slot and 98.3% in
+  straight-line segments already seen, against 20 to 55% for whole-run
+  paths. The 24 slots hold 45,701 distinct function paths and 434,891
+  segments.
 
 **Steady-state lag**, given the cores: one block's proof latency (20 to 40 s
 today) plus the join tree (5.4 s per level: 4 levels for a 256-slot window)
