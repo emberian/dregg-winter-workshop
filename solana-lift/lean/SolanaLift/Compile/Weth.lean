@@ -103,9 +103,10 @@ theorem cu_sub_of_toInt {c N : Nat} {x : Int64} (hc : c < 2 ^ 63) (hN : N ≤ c)
 
 /-! ## The run on trjitt's machine -/
 
-/-- The certificate's image and program are the ones `compileToElf` loaded. -/
+/-- The certificate's image and program are the ones `compileToElf` loaded, for every compiled
+    function `g`. -/
 theorem certified {f : Svm.FeatureSet} {out : CompiledElf} (rc : RuntimeCertificate f out.elf)
-    (h : compileToElf wethTransferLcnf = .ok out) : out.image = rc.image ∧ out.prog = rc.prog :=
+    {g : LcnfFun} (h : compileToElf g = .ok out) : out.image = rc.image ∧ out.prog = rc.prog :=
   let s := compileToElf_sound _ _ h
   rc.same s.1 s.2.1
 
@@ -428,7 +429,8 @@ theorem u256At_seg {b x : ByteArray} {off : Nat} (h : Seg b off x) (k : Nat) (hx
   rw [h.read64 k (by omega), h.read64 (k + 8) (by omega), h.read64 (k + 16) (by omega),
     h.read64 (k + 24) (by omega)]
 
-theorem holderOf_iff {d : ByteArray} (hd : d.size = 64) (k : Svm.Pubkey) :
+/-- The first 32 bytes of `d` are the key `k` exactly when their four words are `k`'s. -/
+theorem holderOf_iff {d : ByteArray} (hd : 32 ≤ d.size) (k : Svm.Pubkey) :
     holderOf d = k.bytes ↔ ∀ i, i < 4 → readU64LE k.bytes (8 * i) = readU64LE d (8 * i) := by
   have seg := seg_extract d 0 32 (by omega)
   rw [Nat.zero_add] at seg
@@ -473,7 +475,7 @@ theorem accepts_iff {b : ByteArray} {t : Svm.TxnCtx} {instr : Svm.InstrInfo}
     have := u256At_seg ix 0 (by have := call.ixSize; omega); exact this
   have balance : u256At b 10464 = balanceOf src.data := by
     have := u256At_seg R₁.dataSeg 32 (by have := call.srcSize; omega); exact this
-  have holder := holderOf_iff call.srcSize kh
+  have holder := holderOf_iff (by rw [call.srcSize]; decide) kh
   constructor
   · intro a
     refine ⟨signed.mp a.signed, holder.mpr fun i hi => ?_, ?_⟩

@@ -373,4 +373,184 @@ theorem cell_input (sg : ProgSig) (hfit : (cellLayout sg).argOff + 8 * sg.nargs 
     rw [Nat.add_zero, read64_u64le, call.ixSize] at this
     exact this
 
+/-! ## The runtime's start memory -/
+
+/-- A 1-byte load inside the input region, above the stack, reads the input byte. -/
+theorem load1_input {mem : GuestMem} (k : Nat) (hk : k + 1 ≤ mem.input.data.size)
+    (hr : mem.input.vaddr.toNat + k < 2 ^ 64)
+    (below : mem.stack.vaddr.toNat + mem.stack.data.size ≤ mem.input.vaddr.toNat) :
+    mem.load .b1 (mem.input.vaddr + UInt64.ofNat k) = some (mem.input.data.get! k).toUInt64 := by
+  have ha : (mem.input.vaddr + UInt64.ofNat k).toNat = mem.input.vaddr.toNat + k := by
+    rw [UInt64.toNat_add, UInt64.toNat_ofNat']; omega
+  have hs := Trjitt.Compile.Weth.offsetOf_below mem.stack (mem.input.vaddr + UInt64.ofNat k)
+    (UInt64.ofNat 1) (by rw [ha]; omega) (by decide)
+  unfold GuestMem.load
+  simp only [show MemWidth.b1.bytes = UInt64.ofNat 1 from rfl,
+    hs,
+    offsetOf_of mem.input k 1 hk hr (by decide)]
+
+/-- The stack of the runtime's start state: 4 KiB for a program without internal calls, at most
+    128 KiB. -/
+theorem scenario_stack (img : LoadedElf) (prog : VerifiedProgram) (b : ByteArray) (cu : Int64)
+    (r2 : UInt64) :
+    4096 ≤ (MainnetBench.scenarioVm img prog b cu r2).mem.stack.data.size ∧
+      (MainnetBench.scenarioVm img prog b cu r2).mem.stack.data.size ≤ 131072 := by
+  show 4096 ≤ (Sbpf.zeroByteArray _).size ∧ (Sbpf.zeroByteArray _).size ≤ 131072
+  rw [Sbpf.zeroByteArray_size]
+  split
+  · omega
+  · split <;> omega
+
+/-- The runtime's start memory on the serialized input `b` is a memory of a cell operation's
+    run, with the start state's stack. -/
+theorem scenario_cellMem (sg : ProgSig) (img : LoadedElf) (prog : VerifiedProgram) (b : ByteArray)
+    (cu : Int64) (r2 : UInt64) :
+    CellMem sg b (MainnetBench.scenarioVm img prog b cu r2).mem.stack.data.size
+      (MainnetBench.scenarioVm img prog b cu r2).mem :=
+  ⟨rfl, rfl, rfl, fun _ _ => rfl, rfl, rfl, rfl⟩
+
+/-- The frame's needs on the start memory: the input `cell_input` describes, and scratch slots
+    within the 4 KiB every start state's stack has. -/
+theorem scenario_cellFits (sg : ProgSig) (img : LoadedElf) (prog : VerifiedProgram)
+    (b : ByteArray) (cu : Int64) (r2 : UInt64) (n : Nat)
+    (big : (cellLayout sg).argOff + 8 * sg.nargs ≤ b.size) (small : b.size < 2 ^ 32)
+    (hn : 8 * (n - (sg.nargs + sg.ncells + 1)) ≤ 4096) :
+    CellFits sg b (MainnetBench.scenarioVm img prog b cu r2).mem.stack.data.size n :=
+  have hs := scenario_stack img prog b cu r2
+  ⟨big, small, by omega, by omega⟩
+
+/-! ## The checks, in account terms -/
+
+theorem below_cell {sg : ProgSig} {b : ByteArray} {S : Nat} {mem : GuestMem}
+    (hm : CellMem sg b S mem) (hS : S ≤ 2 ^ 32) :
+    mem.stack.vaddr.toNat + mem.stack.data.size ≤ mem.input.vaddr.toNat := by
+  rw [hm.stVaddr, hm.stSize, hm.inVaddr, toNat_stk, toNat_inp]; omega
+
+theorem holds_is8 {sg : ProgSig} {b : ByteArray} {S : Nat} {mem : GuestMem}
+    (hm : CellMem sg b S mem) (hS : S ≤ 2 ^ 32) (small : b.size < 2 ^ 32) {off : Nat}
+    (hoff : off + 8 ≤ b.size) (v code : UInt64) :
+    Pre.holds? mem 0x400000000 (.is .b8 off v code) = some (readU64LE mem.input.data off == v) := by
+  have e := load_input (mem := mem) off (by rw [hm.inSize]; omega)
+    (by rw [hm.inVaddr, toNat_inp]; omega) (below_cell hm hS)
+  rw [hm.inVaddr] at e
+  rw [Pre.holds?, e]
+  rfl
+
+theorem holds_is1 {sg : ProgSig} {b : ByteArray} {S : Nat} {mem : GuestMem}
+    (hm : CellMem sg b S mem) (hS : S ≤ 2 ^ 32) (small : b.size < 2 ^ 32) {off : Nat}
+    (hoff : off + 1 ≤ b.size) (v code : UInt64) :
+    Pre.holds? mem 0x400000000 (.is .b1 off v code) =
+      some ((mem.input.data.get! off).toUInt64 == v) := by
+  have e := load1_input (mem := mem) off (by rw [hm.inSize]; omega)
+    (by rw [hm.inVaddr, toNat_inp]; omega) (below_cell hm hS)
+  rw [hm.inVaddr] at e
+  rw [Pre.holds?, e]
+  rfl
+
+theorem holds_same {sg : ProgSig} {b : ByteArray} {S : Nat} {mem : GuestMem}
+    (hm : CellMem sg b S mem) (hS : S ≤ 2 ^ 32) (small : b.size < 2 ^ 32) {o₁ o₂ : Nat}
+    (h₁ : o₁ + 8 ≤ b.size) (h₂ : o₂ + 8 ≤ b.size) (code : UInt64) :
+    Pre.holds? mem 0x400000000 (.same o₁ o₂ code) =
+      some (readU64LE mem.input.data o₁ == readU64LE mem.input.data o₂) := by
+  have e₁ := load_input (mem := mem) o₁ (by rw [hm.inSize]; omega)
+    (by rw [hm.inVaddr, toNat_inp]; omega) (below_cell hm hS)
+  have e₂ := load_input (mem := mem) o₂ (by rw [hm.inSize]; omega)
+    (by rw [hm.inVaddr, toNat_inp]; omega) (below_cell hm hS)
+  rw [hm.inVaddr] at e₁ e₂
+  simp only [Pre.holds?, e₁, e₂]
+
+/-- Every offset a check of a cell's program reads at is an instruction's 16-bit offset, for a
+    class whose argument words end within one. -/
+theorem cellPre_fits (sg : ProgSig) (hfit : (cellLayout sg).argOff + 8 * sg.nargs ≤ 32768) :
+    ∀ q ∈ cellPre sg, q.fits := by
+  simp only [cellLayout, ixLenOff, cellDataOff, cellDataLen] at hfit
+  intro q hq
+  simp only [cellPre, List.mem_cons, List.not_mem_nil, or_false] at hq
+  rcases hq with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  all_goals (simp only [Pre.fits, ixLenOff, cellDataOff, cellDataLen] <;> omega)
+
+open SolanaLift.Refine in
+/-- **The ten checks of a cell's program, in account terms.** On a memory holding the input the
+    runtime serializes for a `CellCall` (the facts `cell_input` returns), every check reads mapped
+    memory, and the code of the first that fails is: none when account 0 signed and the cell's
+    header is its key; `3` when account 0 did not sign; `8` when it signed and the header is
+    another key. The other checks (two accounts, account 0's empty data, the cell not a
+    duplicate, the cell's data length, the instruction's length) hold of every `CellCall`. -/
+theorem cell_checks {sg : ProgSig} {b : ByteArray} {S : Nat} {mem : GuestMem}
+    (hm : CellMem sg b S mem) (hd : mem.input.data = b) (hS : S ≤ 2 ^ 32)
+    {t : Svm.TxnCtx} {instr : Svm.InstrInfo} {ka kc : Svm.Pubkey} {aa ac : Svm.Account}
+    (call : CellCall sg t instr ka kc aa ac)
+    (big : (cellLayout sg).argOff + 8 * sg.nargs ≤ b.size) (small : b.size < 2 ^ 32)
+    {s₁ : Bool} (R₀ : RecordAt b 8 (instr.accounts.getD 0 default).isSigner ka aa)
+    (R₁ : RecordAt b 10344 s₁ kc ac) (cnt : readU64LE b 0 = 2)
+    (ixLen : readU64LE b (ixLenOff sg) = UInt64.ofNat (8 * sg.nargs)) :
+    (∀ q ∈ cellPre sg, (q.holds? mem 0x400000000).isSome) ∧
+      preFail mem 0x400000000 (cellPre sg) =
+        if (instr.accounts.getD 0 default).isSigner then
+          (if Weth.holderOf ac.data = ka.bytes then none else some 8)
+        else some 3 := by
+  have big' := big
+  simp only [cellLayout, ixLenOff, cellDataOff, cellDataLen] at big'
+  have cs := call.cellSize
+  unfold cellDataLen at cs
+  generalize hs : (instr.accounts.getD 0 default).isSigner = s at R₀
+  have h1 : (Pre.is .b8 0 2 2).holds? mem 0x400000000 = some true := by
+    rw [holds_is8 hm hS small (by omega), hd, cnt]; rfl
+  have h2 : (Pre.is .b1 9 1 3).holds? mem 0x400000000 = some s := by
+    have e : b.get! 9 = if s then 1 else 0 := R₀.signer
+    rw [holds_is1 hm hS small (by omega), hd, e]
+    cases s <;> rfl
+  have h3 : (Pre.is .b8 88 0 4).holds? mem 0x400000000 = some true := by
+    have e : readU64LE b 88 = UInt64.ofNat aa.data.size := R₀.len
+    rw [holds_is8 hm hS small (by omega), hd, e, call.authSize]; rfl
+  have h4 : (Pre.is .b1 10344 0xff 5).holds? mem 0x400000000 = some true := by
+    rw [holds_is1 hm hS small (by omega), hd, R₁.mark]; rfl
+  have h5 : (Pre.is .b8 10424 (UInt64.ofNat (cellDataLen sg)) 6).holds? mem 0x400000000 =
+      some true := by
+    have e : readU64LE b 10424 = UInt64.ofNat ac.data.size := R₁.len
+    rw [holds_is8 hm hS small (by omega), hd, e, call.cellSize]
+    simp only [beq_self_eq_true]
+  have h6 : (Pre.is .b8 (ixLenOff sg) (UInt64.ofNat (8 * sg.nargs)) 7).holds? mem 0x400000000 =
+      some true := by
+    rw [holds_is8 hm hS small (by simp only [ixLenOff, cellDataOff, cellDataLen]; omega), hd, ixLen]
+    simp only [beq_self_eq_true]
+  have key : ∀ i, i < 4 → ∀ o, o = 16 + 8 * i → ∀ o', o' = cellDataOff + 8 * i →
+      (Pre.same o o' 8).holds? mem 0x400000000 =
+        some (readU64LE ka.bytes (8 * i) == readU64LE ac.data (8 * i)) := by
+    intro i hi o ho o' ho'
+    have a : readU64LE b o = readU64LE ka.bytes (8 * i) := by
+      rw [ho, show 16 + 8 * i = 8 + 8 + 8 * i by omega]; exact R₀.key (8 * i) (by omega)
+    have c : readU64LE b o' = readU64LE ac.data (8 * i) := by
+      rw [ho', show cellDataOff + 8 * i = 10344 + 88 + 8 * i by unfold cellDataOff; omega]
+      exact R₁.dataSeg.read64 (8 * i) (by omega)
+    rw [holds_same hm hS small (by omega) (by unfold cellDataOff at ho'; omega), hd, a, c]
+  have h7 := key 0 (by decide) 16 rfl cellDataOff rfl
+  have h8 := key 1 (by decide) 24 rfl (cellDataOff + 8) rfl
+  have h9 := key 2 (by decide) 32 rfl (cellDataOff + 16) rfl
+  have h10 := key 3 (by decide) 40 rfl (cellDataOff + 24) rfl
+  simp only [Nat.mul_zero, Nat.mul_one, Nat.reduceMul] at h7 h8 h9 h10
+  refine ⟨fun q hq => ?_, ?_⟩
+  · simp only [cellPre, List.mem_cons, List.not_mem_nil, or_false] at hq
+    rcases hq with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+    all_goals simp only [h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, Option.isSome_some]
+  · have holder := Weth.holderOf_iff (d := ac.data) (by omega) ka
+    have four : (∀ i, i < 4 → readU64LE ka.bytes (8 * i) = readU64LE ac.data (8 * i)) ↔
+        (readU64LE ka.bytes 0 = readU64LE ac.data 0 ∧ readU64LE ka.bytes 8 = readU64LE ac.data 8 ∧
+          readU64LE ka.bytes 16 = readU64LE ac.data 16 ∧
+          readU64LE ka.bytes 24 = readU64LE ac.data 24) :=
+      ⟨fun h => ⟨h 0 (by decide), h 1 (by decide), h 2 (by decide), h 3 (by decide)⟩,
+        fun ⟨a₀, a₁, a₂, a₃⟩ i hi => by
+          rcases (by omega : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3) with rfl | rfl | rfl | rfl
+          · exact a₀
+          · exact a₁
+          · exact a₂
+          · exact a₃⟩
+    simp only [cellPre, preFail, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, Pre.code,
+      Option.some.injEq, beq_iff_eq, holder, four, ite_true]
+    by_cases a₀ : readU64LE ka.bytes 0 = readU64LE ac.data 0 <;>
+    by_cases a₁ : readU64LE ka.bytes 8 = readU64LE ac.data 8 <;>
+    by_cases a₂ : readU64LE ka.bytes 16 = readU64LE ac.data 16 <;>
+    by_cases a₃ : readU64LE ka.bytes 24 = readU64LE ac.data 24 <;>
+    simp [a₀, a₁, a₂, a₃]
+
 end SolanaLift.Compile.Bushel
