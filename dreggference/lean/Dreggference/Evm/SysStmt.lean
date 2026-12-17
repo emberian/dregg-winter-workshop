@@ -29,8 +29,10 @@ circuit or a call tree of path circuits supplies it, as for a transaction's top-
 * `requestStmt`: a `.requestCall` (`SystemCall.runChecked`, with no call data) whose frame
   finishes is an `OpStmt` that appends the request `[type] ++ output` to the block's requests when
   the output is not empty.
-* `depositStmt`: `.depositRequests` reads and writes nothing; its `pre` is that Jaune's parse of
-  the receipts' deposit logs gives `D`, its `post` the requests with `0x00 ++ D` appended.
+* `depositStmt`: `.depositRequests` reads and writes nothing and has no hypothesis: its `pre` is
+  the block output's words between operations (`BlockLog.OutW.Holds`), whose deposits the
+  transactions' statements carried from their receipts (`BlockLog.run_outW`); its `post` the
+  requests with `0x00 ++ deposits` appended.
 * `buildStmt`, `limitStmt`: the access-list steps read and write nothing; `limitStmt`'s `pre` is
   the item limit, which holds on every fork without a block access list (`limit_none`).
 -/
@@ -256,27 +258,24 @@ def reqAfter (R : List Bytes) (type : UInt8) (out : Bytes) : List Bytes :=
 /-- **A request call inhabits `OpStmt`.** For a request contract's frame that finishes with
 output `out` on every state its accesses replay on (`SysRuns` with `.finished`), with the call's
 accesses consistent in themselves: unless Keccak-256 has a collision, on every prefix whose state
-has the read words and whose requests are `R`, `Body.step` of the request call succeeds (the
-contract has code and its frame did not fail, so `SystemCall.runChecked` succeeds), the requests
-are `R` with `[type] ++ out` appended when `out` is not empty, and the view after is the view
-before updated by `writes`.
+has the read words and whose block output holds the words `m` (`BlockLog.OutW.Holds`),
+`Body.step` of the request call succeeds (the contract has code and its frame did not fail, so
+`SystemCall.runChecked` succeeds), the output holds `m` with `[type] ++ out` appended to the
+requests when `out` is not empty, and the view after is the view before updated by `writes`.
 
 Who discharges the hypotheses: as in `sysStmt` (the withdrawal-request and consolidation
-contracts' code and addresses); `hne`, that the contract has code; `hQ`, that the block-output
-predicate reads neither the requests nor the access-list builder. -/
+contracts' code and addresses); `hne`, that the contract has code. -/
 def requestStmt {block : BlockContext} (type : UInt8) (target : Address) (index : Nat) (code : ByteArray)
-    (T : AcctW) (evs : List Acc) (rf : Nat) (out : Bytes) (reads writes : List (Key × Val))
-    (R : List Bytes) (Q : BlockOutput → Prop)
+    (T : AcctW) (evs : List Acc) (rf : Nat) (out : Bytes) (reads writes : List (Key × Val)) (m : OutW)
     (hsg : block.rules.stateGas = none) (hpre : ¬ block.rules.isPrecompile target) (hne : code.size ≠ 0)
     (hdel : ¬ isValidDelegation code) (hTc : T.code = kec code.data.toList)
     (hR : SysRuns block target code [] evs (.finished rf out))
-    (hnet : Acc.net (sysAcc target T evs (.finished rf out)) = some (reads, writes))
-    (hQ : ∀ o rq b, Q o → Q { o with requests := rq, blockAccessListBuilder := b }) :
+    (hnet : Acc.net (sysAcc target T evs (.finished rf out)) = some (reads, writes)) :
     OpStmt block (.requestCall type target index) where
   reads := reads
   writes := writes
-  pre := fun o => Q o ∧ o.requests = R
-  post := fun o => Q o ∧ o.requests = reqAfter R type out
+  pre := m.Holds
+  post := { m with reqs := reqAfter m.reqs type out }.Holds
   run := fun hc p hr hp => by
     obtain ⟨hcode, g1, ⟨e, hrun, hve, hrf⟩, hv⟩ := sys_view hc hTc hR hnet hr
     obtain ⟨res, hres, hst, herr, hout⟩ := sys_finished (data := []) hsg hdel hpre hrun hrf
@@ -295,11 +294,11 @@ def requestStmt {block : BlockContext} (type : UInt8) (target : Address) (index 
         | some _ => p.blockAccessListBuilder.incorporate index p.state res.settlement.state
             (target :: res.settlement.accountReads.toList) res.settlement.storageReads.toList
             res.settlement.storageWrites.toList }
-    refine ⟨p', ?_, ⟨hQ p.toBlockOutput _ _ hp.1, ?_⟩, ?_⟩
+    refine ⟨p', ?_, ⟨hp.gas, hp.blob, hp.keys, (parseDepositRequests_congr rfl).trans hp.deps, ?_⟩, ?_⟩
     · simp only [Body.step, Body.stepWith, hchk, bind, Except.bind, pure, Except.pure]; rfl
     · show (if res.settlement.returnData.length > 0 then p.requests ++ [[type] ++ res.settlement.returnData]
         else p.requests) = _
-      rw [hout, show p.requests = R from hp.2]; rfl
+      rw [hout, show p.requests = m.reqs from hp.reqs]; rfl
     · show view res.settlement.state = _
       rw [hst, hve, hv]; rfl
 
@@ -309,27 +308,24 @@ def requestStmt {block : BlockContext} (type : UInt8) (target : Address) (index 
 def depAfter (R : List Bytes) (D : Bytes) : List Bytes :=
   if D.length > 0 then R ++ [depositRequestType ++ D] else R
 
-/-- **The deposit requests inhabit `OpStmt`**, with no reads and no writes: on every prefix whose
-receipts' deposit logs Jaune parses to `D` and whose requests are `R`, `Body.step` succeeds,
-keeps the state and appends `0x00 ++ D` to the requests when `D` is not empty.
-
-Who discharges the hypotheses: `hQ`, that the block-output predicate does not read the requests;
-`pre`, the block's receipts (the transactions' logs from the deposit contract, which the
-statements before it must carry in their `post`). -/
-def depositStmt (block : BlockContext) (D : Bytes) (R : List Bytes) (Q : BlockOutput → Prop)
-    (hQ : ∀ o rq, Q o → Q { o with requests := rq }) : OpStmt block .depositRequests where
+/-- **The deposit requests inhabit `OpStmt`**, with no reads and no writes and no hypothesis: on
+every prefix whose block output holds the words `m` (`BlockLog.OutW.Holds`: among them, that
+Jaune's parse of the receipts so far gives the deposits `m.deps`, which each transaction's
+statement carried from its receipt's logs), `Body.step` succeeds, keeps the state and appends
+`0x00 ++ m.deps` to the requests when there are deposits. -/
+def depositStmt (block : BlockContext) (m : OutW) : OpStmt block .depositRequests where
   reads := []
   writes := []
-  pre := fun o => Q o ∧ o.requests = R ∧ parseDepositRequests o = .ok D
-  post := fun o => Q o ∧ o.requests = depAfter R D
+  pre := m.Holds
+  post := { m with reqs := depAfter m.reqs m.deps }.Holds
   run := fun _ p _ hp => by
     let p' : Body.Prefix := { p with
-      requests := if D.length > 0 then p.requests ++ [depositRequestType ++ D] else p.requests }
-    refine ⟨p', ?_, ⟨hQ p.toBlockOutput _ hp.1, ?_⟩, rfl⟩
-    · have h2 : parseDepositRequests p.toBlockOutput = .ok D := hp.2.2
+      requests := if m.deps.length > 0 then p.requests ++ [depositRequestType ++ m.deps] else p.requests }
+    refine ⟨p', ?_, ⟨hp.gas, hp.blob, hp.keys, (parseDepositRequests_congr rfl).trans hp.deps, ?_⟩, rfl⟩
+    · have h2 : parseDepositRequests p.toBlockOutput = .ok m.deps := hp.deps
       simp only [Body.step, Body.stepWith, h2, bind, Except.bind, pure, Except.pure]; rfl
-    · show (if D.length > 0 then p.requests ++ [depositRequestType ++ D] else p.requests) = _
-      rw [show p.requests = R from hp.2.1]; rfl
+    · show (if m.deps.length > 0 then p.requests ++ [depositRequestType ++ m.deps] else p.requests) = _
+      rw [show p.requests = m.reqs from hp.reqs]; rfl
 
 /-- **The access-list build inhabits `OpStmt`**, with no reads and no writes, for every predicate
 on the block output that does not read the built list. Who discharges `hQ`: the choice of `Q`. -/

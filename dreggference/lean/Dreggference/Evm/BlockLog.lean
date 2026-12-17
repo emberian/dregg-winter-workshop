@@ -556,4 +556,241 @@ def withdrawalsStmt (block : BlockContext) (ws : List Withdrawal) (index : Nat) 
 
 #assert_std_axioms code_size_of_kec view_processWithdrawals withdrawalsStmt
 
+/-! ## The block output between operations
+
+Every statement's `pre` and `post` is `OutW.Holds` of the block output's words between
+operations (`OutW`): the block's gas used, its blob gas used, the number of transactions run so
+far with their receipts at the keys of the indices `0 … n−1` (`Jaune.rlpKey`), the deposit requests
+Jaune's `parseDepositRequests` reads from those receipts, and the requests so far. A
+transaction's statement needs the words before it and gives the words after it; the steps that
+are not transactions keep them, or change the requests as Jaune does.
+
+* `parse_eq`: the deposit parse is a fold over the receipt keys (`depKey`, `depOf`, `depLog`).
+* `parse_snoc`: a receipt added at the next index adds its logs' deposits.
+* `run_outW`: a transaction run at index `m.txs` from an output holding `m` leaves an output
+  holding `m.tx gu (getTotalBlobGas tx) D'`, for its gas used `gu` and `D'` the deposits of its
+  receipt's logs appended (`depOf`). This is Jaune's `Transaction.run_output` (one receipt, at the
+  transaction's key, with the frame's logs) read through the parse.
+* `OutStmts`: statements each starting from the words the one before it ends at; `chained`, that
+  their `pre` and `post` chain (`Stmts.Chained`), is a theorem about the list. -/
+
+/-- One log as Jaune's deposit parse reads it: a deposit event of the deposit contract appends its
+parsed data (EIP-6110); any other log leaves the deposits. -/
+def depLog (acc : Bytes) (log : Log) : Except TransitionError Bytes :=
+  if log.address = depositContractAddress ∧ log.topics[0]? = some depositEventSignatureHash then
+    (acc ++ ·) <$> Except.mapError TransitionError.block (extractDepositData log.data)
+  else .ok acc
+
+/-- The deposits of a receipt's logs, appended to `acc`. -/
+def depOf (logs : List Log) (acc : Bytes) : Except TransitionError Bytes := logs.foldlM depLog acc
+
+/-- The deposits of the receipt at `key`, appended to `acc`. -/
+def depKey (trie : Std.TreeMap Bytes (Fin 5 × Receipt) compare) (acc : Bytes) (key : Bytes) :
+    Except TransitionError Bytes := do
+  let x ← trie[key]?.toExcept (TransitionError.internal (.invariant (.text "receipt not found")))
+  depOf x.2.logs acc
+
+theorem forIn_foldlM {α β ε : Type} {f : α → β → Except ε (ForInStep β)} {g : β → α → Except ε β}
+    (hf : ∀ a s, f a s = ForInStep.yield <$> g s a) : ∀ (l : List α) (b : β), forIn l b f = l.foldlM g b
+  | [], _ => rfl
+  | a :: l, b => by
+    rw [List.forIn_cons, hf, List.foldlM_cons]
+    cases g b a with
+    | error e => rfl
+    | ok r => exact forIn_foldlM hf l r
+
+/-- **Jaune's deposit parse is a fold over the receipt keys.** -/
+theorem parse_eq (o : BlockOutput) :
+    parseDepositRequests o = o.receiptKeys.foldlM (depKey o.receiptsTrie) [] := by
+  unfold parseDepositRequests
+  simp only []
+  rw [forIn_foldlM (g := depKey o.receiptsTrie)]
+  · cases o.receiptKeys.foldlM (depKey o.receiptsTrie) [] <;> rfl
+  · intro key s
+    unfold depKey
+    cases o.receiptsTrie[key]? with
+    | none => rfl
+    | some x =>
+      simp only [Option.toExcept, bind, Except.bind]
+      rw [forIn_foldlM (g := depLog)]
+      · unfold depOf; cases List.foldlM depLog s x.2.logs <;> rfl
+      · intro l s
+        unfold depLog
+        split
+        · cases extractDepositData l.data <;> rfl
+        · rfl
+
+/-- **A receipt at the next index adds its logs' deposits.** For an output whose receipt keys are
+those of the indices below `n`, adding the receipt `rc` at `n`'s key makes the parse the parse
+before followed by `rc`'s logs. -/
+theorem parse_snoc {o o' : BlockOutput} {n : Nat} {rc : Fin 5 × Receipt}
+    (hk : o.receiptKeys = (List.range n).map rlpKey) (hk' : o'.receiptKeys = o.receiptKeys ++ [rlpKey n])
+    (ht : o'.receiptsTrie = o.receiptsTrie.insert (rlpKey n) rc) :
+    parseDepositRequests o' = parseDepositRequests o >>= depOf rc.2.logs := by
+  rw [parse_eq, parse_eq, hk', ht, List.foldlM_append]
+  have hsame : ∀ (l : List Bytes), (∀ k ∈ l, k ≠ rlpKey n) → ∀ acc,
+      l.foldlM (depKey (o.receiptsTrie.insert (rlpKey n) rc)) acc = l.foldlM (depKey o.receiptsTrie) acc := by
+    intro l
+    induction l with
+    | nil => intros; rfl
+    | cons k l ih =>
+      intro hl acc
+      have hne : rlpKey n ≠ k := fun h => hl k (List.mem_cons_self ..) h.symm
+      simp only [List.foldlM_cons]
+      have : depKey (o.receiptsTrie.insert (rlpKey n) rc) acc k = depKey o.receiptsTrie acc k := by
+        simp only [depKey, Std.TreeMap.getElem?_insert, Std.compare_eq_iff_eq, hne, ↓reduceIte]
+      rw [this]
+      cases depKey o.receiptsTrie acc k with
+      | error => rfl
+      | ok r => exact ih (fun k' hk' => hl k' (List.mem_cons_of_mem _ hk')) r
+  rw [hsame _ (fun k hk' => by
+    rw [hk] at hk'
+    obtain ⟨i, hi, rfl⟩ := List.mem_map.mp hk'
+    intro h
+    have := rlpKey_injective h
+    rw [List.mem_range] at hi; omega)]
+  cases o.receiptKeys.foldlM (depKey o.receiptsTrie) [] with
+  | error => rfl
+  | ok D =>
+    simp only [bind, Except.bind, List.foldlM_cons, List.foldlM_nil, depKey, Std.TreeMap.getElem?_insert_self,
+      Option.toExcept]
+    cases depOf rc.2.logs D <;> rfl
+
+/-- Logs of which none is a deposit event of the deposit contract add no deposits. -/
+theorem depOf_none : ∀ {logs : List Log} (acc : Bytes),
+    (∀ l ∈ logs, ¬ (l.address = depositContractAddress ∧ l.topics[0]? = some depositEventSignatureHash)) →
+    depOf logs acc = .ok acc
+  | [], _, _ => rfl
+  | l :: ls, acc, h => by
+    have hl : depLog acc l = .ok acc := by
+      unfold depLog; rw [if_neg (h l (List.mem_cons_self ..))]
+    simp only [depOf, List.foldlM_cons, hl, bind, Except.bind]
+    exact depOf_none acc fun l' hl' => h l' (List.mem_cons_of_mem _ hl')
+
+/-- **The block output's words between operations.** -/
+structure OutW where
+  /-- The block's gas used so far. -/
+  gas : Nat
+  /-- The block's blob gas used so far. -/
+  blob : Nat
+  /-- The transactions run so far (each has its receipt). -/
+  txs : Nat
+  /-- The deposit requests their receipts' logs give. -/
+  deps : Bytes
+  /-- The requests so far. -/
+  reqs : List Bytes
+
+/-- The words of the empty block output. -/
+def OutW.init : OutW := ⟨0, 0, 0, [], []⟩
+
+/-- The words after a transaction that used `gu` gas and `bg` blob gas, with the deposits `D`. -/
+def OutW.tx (m : OutW) (gu bg : Nat) (D : Bytes) : OutW := ⟨m.gas + gu, m.blob + bg, m.txs + 1, D, m.reqs⟩
+
+/-- **A block output holds the words `m`.** -/
+structure OutW.Holds (m : OutW) (o : BlockOutput) : Prop where
+  gas : o.blockGasUsed = m.gas
+  blob : o.blobGasUsed = m.blob
+  keys : o.receiptKeys = (List.range m.txs).map rlpKey
+  deps : parseDepositRequests o = .ok m.deps
+  reqs : o.requests = m.reqs
+
+theorem OutW.init_holds : OutW.init.Holds BlockOutput.init := ⟨rfl, rfl, rfl, rfl, rfl⟩
+
+/-- The words do not read the access-list builder, the built list or the withdrawals trie. -/
+theorem OutW.Holds.withBuilder {m : OutW} {o : BlockOutput} (h : m.Holds o) (b : BlockAccessListBuilder) :
+    m.Holds { o with blockAccessListBuilder := b } := ⟨h.gas, h.blob, h.keys, h.deps, h.reqs⟩
+
+theorem OutW.Holds.withList {m : OutW} {o : BlockOutput} (h : m.Holds o) (l : BlockAccessList) :
+    m.Holds { o with blockAccessList := l } := ⟨h.gas, h.blob, h.keys, h.deps, h.reqs⟩
+
+theorem OutW.Holds.withWd {m : OutW} {o : BlockOutput} (h : m.Holds o) (tr : Std.TreeMap Bytes Withdrawal compare)
+    (b : BlockAccessListBuilder) : m.Holds { o with withdrawalsTrie := tr, blockAccessListBuilder := b } :=
+  ⟨h.gas, h.blob, h.keys, h.deps, h.reqs⟩
+
+
+/-- A transaction's blob gas is `getTotalBlobGas`, on a fork without state gas. -/
+theorem run_blobGas {block : BlockContext} {st : State} {bout out : BlockOutput} {tx : Jaune.Transaction}
+    {index : Nat} {r : Transaction.Result} (hsg : block.rules.stateGas = none)
+    (h : Transaction.run block st bout tx index = .ok (r, out)) : r.blobGasUsed = getTotalBlobGas tx := by
+  unfold Transaction.run at h
+  obtain ⟨a, ha, h⟩ := Except.bind_eq_ok h
+  obtain ⟨prepared, hp, h⟩ := Except.bind_eq_ok h
+  obtain ⟨message, _, hs⟩ := Except.bind_eq_ok h
+  have hpb : prepared.txBlobGasUsed = a.txBlobGasUsed := by
+    unfold Transaction.prepare at hp
+    obtain ⟨_, _, hp⟩ := Except.bind_eq_ok hp
+    cases target : tx.type.to? <;> simp only [target, pure, Except.pure] at hp <;> cases hp <;> rfl
+  unfold Transaction.settle at hs
+  obtain ⟨_, _, hs⟩ := Except.bind_eq_ok hs
+  cases hs
+  show prepared.txBlobGasUsed = _
+  rw [hpb]
+  obtain ⟨_, _, hl, _⟩ := TxEnvelope.checkTransaction_inv (TxEnvelope.admit_inv hsg ha).2.2
+  simp only [checkTransactionGasLimits, hsg] at hl
+  split at hl
+  · cases hl
+  · split at hl
+    · cases hl
+    · exact (Except.ok.inj hl).symm
+
+/-- **A transaction keeps the words between operations.** On a fork without state gas, a
+transaction run at index `m.txs` from a block output holding `m`, that adds `gu` to the block's gas
+used and whose receipt has the logs `L`, leaves an output holding `m.tx gu (getTotalBlobGas tx) D'`,
+where `D'` is `m.deps` with `L`'s deposits appended. Who discharges `hgas`, `hL`: the transaction's
+statement (its gas used and its frame's logs); `hdep`: a computation on the published logs. -/
+theorem run_outW {block : BlockContext} {st : State} {bout out' : BlockOutput} {tx : Jaune.Transaction}
+    {m : OutW} {r : Transaction.Result} {gu : Nat} {L : List Log} {D' : Bytes}
+    (hsg : block.rules.stateGas = none) (hrun : Transaction.run block st bout tx m.txs = .ok (r, out'))
+    (hm : m.Holds bout) (hgas : out'.blockGasUsed = bout.blockGasUsed + gu) (hL : r.receipt.2.logs = L)
+    (hdep : depOf L m.deps = .ok D') : (m.tx gu (getTotalBlobGas tx) D').Holds out' := by
+  have ho := Transaction.run_output hrun
+  have hk : out'.receiptKeys = bout.receiptKeys ++ [rlpKey m.txs] := by rw [ho]
+  refine ⟨by rw [hgas, hm.gas]; rfl, ?_, ?_, ?_, ?_⟩
+  · rw [ho]
+    show bout.blobGasUsed + r.blobGasUsed = _
+    rw [hm.blob, run_blobGas hsg hrun]; rfl
+  · rw [hk, hm.keys]
+    show _ = (List.range (m.txs + 1)).map rlpKey
+    rw [List.range_succ, List.map_append]; rfl
+  · rw [parse_snoc hm.keys hk (by rw [ho]), hm.deps, hL]
+    exact hdep
+  · rw [ho]; exact hm.reqs
+
+#assert_std_axioms parse_eq parse_snoc depOf_none run_blobGas run_outW
+
+/-- A chain from `P` is a chain from anything that implies `P`. -/
+theorem Stmts.chained_mono {block : BlockContext} : ∀ {ops : List BodyOperation} (ss : Stmts block ops)
+    {P Q : BlockOutput → Prop}, (∀ o, Q o → P o) → ss.Chained P → ss.Chained Q
+  | _, .nil, _, _, _, _ => trivial
+  | _, .cons _ _, _, _, hQ, h => ⟨fun o ho => h.1 o (hQ o ho), h.2⟩
+
+/-- **Statements that start where the one before ends**, from the words `m` to the words `e`. Each
+operation's statement needs no more of the block output before it than the words it starts from
+(`OutW.Holds`) and gives the words the next one starts from. -/
+inductive OutStmts (block : BlockContext) : OutW → List BodyOperation → OutW → Type
+  | nil (m : OutW) : OutStmts block m [] m
+  | cons {m m' e : OutW} {op : BodyOperation} {ops : List BodyOperation} (s : OpStmt block op)
+      (hpre : ∀ o, m.Holds o → s.pre o) (hpost : ∀ o, s.post o → m'.Holds o) :
+      OutStmts block m' ops e → OutStmts block m (op :: ops) e
+
+/-- The statements. -/
+def OutStmts.stmts {block : BlockContext} : {m e : OutW} → {ops : List BodyOperation} →
+    OutStmts block m ops e → Stmts block ops
+  | _, _, _, .nil _ => .nil
+  | _, _, _, .cons s _ _ c => .cons s c.stmts
+
+/-- **They chain**, from the words they start from. -/
+theorem OutStmts.chained {block : BlockContext} : ∀ {m e : OutW} {ops : List BodyOperation}
+    (c : OutStmts block m ops e), c.stmts.Chained m.Holds
+  | _, _, _, .nil _ => trivial
+  | _, _, _, .cons _ hpre hpost c => ⟨hpre, c.stmts.chained_mono hpost c.chained⟩
+
+/-- Statement lists concatenate where one ends and the next starts. -/
+def OutStmts.append {block : BlockContext} : {m m' e : OutW} → {ops ops' : List BodyOperation} →
+    OutStmts block m ops m' → OutStmts block m' ops' e → OutStmts block m (ops ++ ops') e
+  | _, _, _, _, _, .nil _, c' => c'
+  | _, _, _, _, _, .cons s hpre hpost c, c' => .cons s hpre hpost (c.append c')
+
+#assert_std_axioms Stmts.chained_mono OutStmts.chained
+
 end Dreggference.Evm.BlockLog

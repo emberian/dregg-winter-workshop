@@ -61,34 +61,36 @@ set_option autoImplicit false
 /-- **A plain transfer inhabits `TxStmt`.** It reads the sender's, recipient's and coinbase's
 words `S`, `T`, `C` and writes them after: the sender's nonce plus one and balance less
 `gu × p` and the value, the recipient's balance plus the value, the coinbase's balance plus
-`gu × (p − baseFee)`. It needs the block's gas used to be `G` and leaves `G + gu`.
+`gu × (p − baseFee)`. It needs the block output's words `m` (`BlockLog.OutW.Holds`) and leaves
+them with `gu` added to the gas used, one more receipt (with no logs, so no deposits) and the
+transaction's blob gas.
 
 Who discharges the hypotheses: `hadmit` is admission on every state with the sender's words
 (`TxEnvelope.admit_eip1559` or `TxPlainCircuit.admit_legacy` from the template's checks, the
 signature from the `sidecar` circuit through `TxSig`), which fixes the effective price `p` and the
 gas used `gu`; `hsg`, `hto`, `hauth`, `hblob`, `hpre` are the fork and the transaction's decoding;
 the rest are the template's checks on its words. -/
-def plainStmt {block : BlockContext} {tx : Jaune.Transaction} {index : Nat} (snd t : Address)
-    (G gu p : Nat) (S T C : AcctW)
+def plainStmt {block : BlockContext} {tx : Jaune.Transaction} (snd t : Address)
+    (m : OutW) (gu p : Nat) (S T C : AcctW)
     (hsg : block.rules.stateGas = none) (hto : tx.type.to? = some t)
     (hauth : tx.authorizationList = []) (hblob : TxEnvelope.blobFee block tx = 0)
     (hpre : ¬ block.rules.isPrecompile t)
     (hts : t ≠ snd) (hsc : snd ≠ block.coinbase) (htc : t ≠ block.coinbase)
-    (hadmit : ∀ (st : State) (bout : BlockOutput), ¬ Collision → bout.blockGasUsed = G →
-      acctW (st.get snd) = S → ∃ a, Transaction.admit block st bout tx index = .ok a ∧
+    (hadmit : ∀ (st : State) (bout : BlockOutput), ¬ Collision → m.Holds bout →
+      acctW (st.get snd) = S → ∃ a, Transaction.admit block st bout tx m.txs = .ok a ∧
         a.sender = snd ∧ a.effectiveGasPrice = p ∧ max a.intrinsicGas a.calldataFloorGasCost = gu)
     (hnmax : tx.nonce ≠ UInt64.max) (hSn : S.nonce = tx.nonce.toNat) (hTc : T.code = kec [])
     (htfit : T.balance + tx.value < 2 ^ 256)
     (hcfit : C.balance + gu * (p - block.baseFeePerGas) < 2 ^ 256)
     (htne : ¬ (T.nonce = 0 ∧ T.balance + tx.value = 0))
     (hcne : ¬ (C.nonce = 0 ∧ C.balance + gu * (p - block.baseFeePerGas) = 0 ∧ C.code = kec [])) :
-    TxStmt block tx index where
+    TxStmt block tx m.txs where
   reads := [(.acct snd, .acct S), (.acct t, .acct T), (.acct block.coinbase, .acct C)]
   writes := [(.acct snd, .acct ⟨S.nonce + 1, S.balance - gu * p - tx.value, S.code⟩),
     (.acct t, .acct ⟨T.nonce, T.balance + tx.value, T.code⟩),
     (.acct block.coinbase, .acct ⟨C.nonce, C.balance + gu * (p - block.baseFeePerGas), C.code⟩)]
-  pre := fun o => o.blockGasUsed = G
-  post := fun o => o.blockGasUsed = G + gu
+  pre := m.Holds
+  post := (m.tx gu (getTotalBlobGas tx) m.deps).Holds
   run := fun hc st bout hr hG => by
     have rS : acctW (st.get snd) = S := by
       have := hr _ (List.mem_cons_self ..); simpa [view] using this
@@ -100,10 +102,10 @@ def plainStmt {block : BlockContext} {tx : Jaune.Transaction} {index : Nat} (snd
     have hTcode : (st.get t).code.size = 0 :=
       code_size_of_kec (by rw [show kec (st.get t).code.data.toList = T.code from congrArg AcctW.code rT, hTc]) hc
     obtain ⟨r, out', hrun, hgs, hn', hb', hcode', _, htb', htn', htc', hcb', hcn', hcc', hoth, hstorage,
-      _, _, hblk, _⟩ :=
+      hrec, _, hblk, _⟩ :=
       TxPlain.plain_transfer hsg hto hauth hpre hadm hTcode (haS ▸ hts) (haS ▸ hsc) htc
     simp only [haS, haG, haP, hblob] at hgs hn' hb' hcode' hcb' hblk hoth hstorage
-    refine ⟨r, out', hrun, by rw [hblk, hG], ?_⟩
+    refine ⟨r, out', hrun, run_outW hsg hrun hG hblk (by rw [hrec]) rfl, ?_⟩
     have sN : (st.get snd).nonce.toNat = S.nonce := congrArg AcctW.nonce rS
     have sB : (st.get snd).balance.toNat = S.balance := congrArg AcctW.balance rS
     have sC : kec (st.get snd).code.data.toList = S.code := congrArg AcctW.code rS
@@ -637,23 +639,24 @@ def writesOf (vs : List (BitVec 64)) (snd t cb : Address) : List (Key × Val) :=
 admission (`hadmit`, given the sender's nonce, balance and empty code and the block's gas left)
 gives the published sender and the template's effective price. -/
 def tmplCore {pubIo : List (BitVec 64)} (ok : TmplOk pubIo)
-    {block : BlockContext} {tx : Jaune.Transaction} {index : Nat} {snd t : Address}
+    {block : BlockContext} {tx : Jaune.Transaction} {snd t : Address} (m : OutW)
     (hfork : CallFork block.fork) (hto : tx.type.to? = some t) (hal : tx.accessList = [])
     (hauth : tx.authorizationList = []) (hblob : TxEnvelope.blobFee block tx = 0)
     (hadmit : ∀ (st : State) (bout : BlockOutput), (st.get snd).nonce = tx.nonce →
       tx.gasLimit * Sym.pubNat pubIo 1 + tx.value ≤ (st.get snd).balance.toNat → (st.get snd).code.size = 0 →
       tx.gasLimit ≤ block.gasLimit - bout.blockGasUsed →
-      ∃ a, Transaction.admit block st bout tx index = .ok a ∧ a.sender = snd ∧ a.effectiveGasPrice = price pubIo ∧
+      ∃ a, Transaction.admit block st bout tx m.txs = .ok a ∧ a.sender = snd ∧ a.effectiveGasPrice = price pubIo ∧
         a.intrinsicGas = (Transaction.intrinsicGas block.rules tx 0).1 ∧
         a.calldataFloorGasCost = (Transaction.intrinsicGas block.rules tx 0).2)
     (hval : Sym.pubNat pubIo 0 = tx.value) (hB : Sym.pubNat pubIo 3 = block.baseFeePerGas)
     (hN : Sym.pubNat pubIo 4 = tx.nonce.toNat) (hG : Sym.pubNat pubIo 5 = tx.gasLimit)
     (hs : Sym.pubNat pubIo 7 = snd.toNat) (ht : Sym.pubNat pubIo 8 = t.toNat)
     (hcb : Sym.pubNat pubIo 9 = block.coinbase.toNat) (hBL : natAt pubIo 41 1 = block.gasLimit)
-    (hZ : natAt pubIo 42 1 = tx.data.count 0) (hNz : natAt pubIo 43 1 = tx.data.length - tx.data.count 0) :
-    TxStmt block tx index :=
+    (hZ : natAt pubIo 42 1 = tx.data.count 0) (hNz : natAt pubIo 43 1 = tx.data.length - tx.data.count 0)
+    (hG0 : m.gas = natAt pubIo 40 1) :
+    TxStmt block tx m.txs :=
   let hF := forkFacts hfork
-  let P := plainStmt (block := block) (tx := tx) (index := index) snd t (natAt pubIo 40 1) (Sym.pubNat pubIo 6)
+  let P := plainStmt (block := block) (tx := tx) snd t m (Sym.pubNat pubIo 6)
     (price pubIo) (acctAt pubIo oS) (acctAt pubIo oT) (acctAt pubIo oC) hF.stateGas hto hauth hblob
     (fun h => by have := pre_small block.fork t h; have := ok.rcpBig; omega)
     (fun h => ok.dst (by rw [hs, ht, h])) (fun h => ok.dsc (by rw [hs, hcb, h]))
@@ -666,7 +669,7 @@ def tmplCore {pubIo : List (BitVec 64)} (ok : TmplOk pubIo)
         (UInt64.toNat_inj.mp (by rw [sN, ok.sNonce, hN]))
         (by rw [sB, ← hG, ← hval]; exact ok.cover)
         (code_size_of_kec (by rw [sC, ok.sCode]) hc)
-        (by rw [hGb, ← hG, ← hBL]; exact ok.room)
+        (by rw [hGb.gas, hG0, ← hG, ← hBL]; exact ok.room)
       refine ⟨a, hadm, haS, haP, ?_⟩
       rw [haI, haF, intrinsic_plain (rules := block.rules) hF hto hal hauth, ok.gasUsed]
       dsimp only
@@ -692,16 +695,17 @@ a witness satisfy `plainTmpl` with public words `pubIo`. For every block on Prag
 sender, call data counts, block base fee, coinbase and gas limit are the published words and whose
 signature recovers to the published sender: a `BlockLog.TxStmt` on Jaune's `Transaction.run`
 whose reads are the published accounts before (`readsOf`), whose writes are the published
-accounts after (`writesOf`), which needs the block's gas used to be word 40 and leaves it plus
-the published gas used.
+accounts after (`writesOf`), which needs the block output's words `m` (whose gas used is word 40,
+`hG0`) and leaves them with the published gas used added and one more receipt.
 
 Who discharges the hypotheses: `hsat` is the proof's verification; `hrec` the signature (the
 `sidecar` lane's secp256k1 circuit, `TxSig.recoverSender_sidecar`); `htype`, the call data counts
 and the transaction's word equations the block statement's decoding of the transaction it commits
 to; the block's word equations its header; `hfork` the block's fork. The reads are made true by the
-block's read/write table (`BlockLog.memValid_iff_keys`) and `pre` by the block's gas chain. -/
+block's read/write table (`BlockLog.memValid_iff_keys`); `pre` and `hG0` by the statements before it
+(`BlockLog.OutStmts`). -/
 def tmplStmt {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : plainTmpl.Sat pubIo w)
-    {block : BlockContext} {tx : Jaune.Transaction} {index : Nat} {snd t : Address} {prio maxFee : Nat}
+    {block : BlockContext} {tx : Jaune.Transaction} {snd t : Address} {prio maxFee : Nat} (m : OutW)
     (hfork : CallFork block.fork)
     (htype : tx.type = .eip1559 block.chainId prio maxFee (some t) [])
     (hrec : recoverSender block.chainId tx = .ok snd)
@@ -710,33 +714,34 @@ def tmplStmt {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : plainTmp
     (hN : Sym.pubNat pubIo 4 = tx.nonce.toNat) (hG : Sym.pubNat pubIo 5 = tx.gasLimit)
     (hs : Sym.pubNat pubIo 7 = snd.toNat) (ht : Sym.pubNat pubIo 8 = t.toNat)
     (hcb : Sym.pubNat pubIo 9 = block.coinbase.toNat) (hBL : natAt pubIo 41 1 = block.gasLimit)
-    (hZ : natAt pubIo 42 1 = tx.data.count 0) (hNz : natAt pubIo 43 1 = tx.data.length - tx.data.count 0) :
-    TxStmt block tx index :=
+    (hZ : natAt pubIo 42 1 = tx.data.count 0) (hNz : natAt pubIo 43 1 = tx.data.length - tx.data.count 0)
+    (hG0 : m.gas = natAt pubIo 40 1) :
+    TxStmt block tx m.txs :=
   let ok := tmpl_proved hsat
   let hFF := forkFacts hfork
   have hto : tx.type.to? = some t := by rw [htype]; rfl
   have hal : tx.accessList = [] := by unfold Transaction.accessList; rw [htype]; rfl
   have hauth : tx.authorizationList = [] := by unfold Transaction.authorizationList; rw [htype]
-  tmplCore ok hfork hto hal hauth (by unfold TxEnvelope.blobFee; simp [Transaction.isEip4844, htype])
+  tmplCore ok m hfork hto hal hauth (by unfold TxEnvelope.blobFee; simp [Transaction.isEip4844, htype])
     (fun st bout hn hb hc hblock => by
       have hig := intrinsic_plain (rules := block.rules) hFF hto hal hauth
       have hgu := ok.gasUsed; have hgl := ok.guLe
       rw [hZ, hNz] at hgu; rw [hG] at hgl
-      refine ⟨_, TxEnvelope.admit_eip1559 (index := index) hFF.stateGas htype rfl hrec hblock
+      refine ⟨_, TxEnvelope.admit_eip1559 (index := m.txs) hFF.stateGas htype rfl hrec hblock
         (by rw [hig]; dsimp only; omega) (by rw [hig]; dsimp only; omega)
         (fun m hm => by have := maxGas_ge block.fork (callFork_ne hfork) m hm; have := ok.gasCap; omega)
         (fun h => ok.nonceMax (by rw [hN, h]; rfl)) (by rw [← hP, ← hF]; exact ok.prio)
         (by rw [← hB, ← hF]; exact ok.base)
         (by rw [show U256.max.toNat = 2 ^ 256 - 1 by decide, ← hG, ← hF]; have := ok.over; omega)
         hn (by rw [← hF]; exact hb) hc, rfl, by rw [price, hP, hF, hB], rfl, rfl⟩)
-    hval hB hN hG hs ht hcb hBL hZ hNz
+    hval hB hN hG hs ht hcb hBL hZ hNz hG0
 
 /-- **An accepted plain-transfer instance is the block's statement of a legacy transfer.** As
 `tmplStmt`, for a legacy transaction at `gasPrice`, published as both the fee cap and the
 priority fee. Who discharges `hcid`: the signature circuit, which reads the chain id from `v`;
 the rest as for `tmplStmt`. -/
 def tmplStmt_legacy {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : plainTmpl.Sat pubIo w)
-    {block : BlockContext} {tx : Jaune.Transaction} {index : Nat} {snd t : Address} {gasPrice : Nat}
+    {block : BlockContext} {tx : Jaune.Transaction} {snd t : Address} {gasPrice : Nat} (m : OutW)
     (hfork : CallFork block.fork)
     (htype : tx.type = .legacy gasPrice (some t))
     (hcid : checkTransactionChainId block tx = .ok ())
@@ -746,20 +751,21 @@ def tmplStmt_legacy {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : p
     (hN : Sym.pubNat pubIo 4 = tx.nonce.toNat) (hG : Sym.pubNat pubIo 5 = tx.gasLimit)
     (hs : Sym.pubNat pubIo 7 = snd.toNat) (ht : Sym.pubNat pubIo 8 = t.toNat)
     (hcb : Sym.pubNat pubIo 9 = block.coinbase.toNat) (hBL : natAt pubIo 41 1 = block.gasLimit)
-    (hZ : natAt pubIo 42 1 = tx.data.count 0) (hNz : natAt pubIo 43 1 = tx.data.length - tx.data.count 0) :
-    TxStmt block tx index :=
+    (hZ : natAt pubIo 42 1 = tx.data.count 0) (hNz : natAt pubIo 43 1 = tx.data.length - tx.data.count 0)
+    (hG0 : m.gas = natAt pubIo 40 1) :
+    TxStmt block tx m.txs :=
   let ok := tmpl_proved hsat
   let hFF := forkFacts hfork
   have hto : tx.type.to? = some t := by rw [htype]; rfl
   have hal : tx.accessList = [] := by unfold Transaction.accessList; rw [htype]; rfl
   have hauth : tx.authorizationList = [] := by unfold Transaction.authorizationList; rw [htype]
-  tmplCore ok hfork hto hal hauth (by unfold TxEnvelope.blobFee; simp [Transaction.isEip4844, htype])
+  tmplCore ok m hfork hto hal hauth (by unfold TxEnvelope.blobFee; simp [Transaction.isEip4844, htype])
     (fun st bout hn hb hc hblock => by
       have hig := intrinsic_plain (rules := block.rules) hFF hto hal hauth
       have hgu := ok.gasUsed; have hgl := ok.guLe
       rw [hZ, hNz] at hgu; rw [hG] at hgl
       have hbg : block.baseFeePerGas ≤ gasPrice := by rw [← hB, ← hF]; exact ok.base
-      refine ⟨_, admit_legacy (index := index) hFF.stateGas htype hcid hrec hblock
+      refine ⟨_, admit_legacy (index := m.txs) hFF.stateGas htype hcid hrec hblock
         (by rw [hig]; dsimp only; omega) (by rw [hig]; dsimp only; omega)
         (fun m hm => by have := maxGas_ge block.fork (callFork_ne hfork) m hm; have := ok.gasCap; omega)
         (fun h => ok.nonceMax (by rw [hN, h]; rfl)) hbg
@@ -767,16 +773,16 @@ def tmplStmt_legacy {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : p
         hn (by rw [← hF]; exact hb) hc, rfl, ?_, rfl, rfl⟩
       show gasPrice = price pubIo
       rw [price, hP, hF, hB]; omega)
-    hval hB hN hG hs ht hcb hBL hZ hNz
+    hval hB hN hG hs ht hcb hBL hZ hNz hG0
 
 theorem tmplStmt_reads {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : plainTmpl.Sat pubIo w)
-    {block : BlockContext} {tx : Jaune.Transaction} {index : Nat} {snd t : Address} {prio maxFee : Nat}
+    {block : BlockContext} {tx : Jaune.Transaction} {snd t : Address} {prio maxFee : Nat} (m : OutW)
     (hfork : CallFork block.fork) (htype : tx.type = .eip1559 block.chainId prio maxFee (some t) [])
     (hrec : recoverSender block.chainId tx = .ok snd)
-    (hval hF hP hB hN hG hs ht hcb hBL hZ hNz) :
-    (tmplStmt hsat hfork htype hrec hval hF hP hB hN hG hs ht hcb hBL hZ hNz (index := index)).reads =
+    (hval hF hP hB hN hG hs ht hcb hBL hZ hNz hG0) :
+    (tmplStmt hsat m hfork htype hrec hval hF hP hB hN hG hs ht hcb hBL hZ hNz hG0).reads =
         readsOf pubIo snd t block.coinbase ∧
-      (tmplStmt hsat hfork htype hrec hval hF hP hB hN hG hs ht hcb hBL hZ hNz (index := index)).writes =
+      (tmplStmt hsat m hfork htype hrec hval hF hP hB hN hG hs ht hcb hBL hZ hNz hG0).writes =
         writesOf pubIo snd t block.coinbase := ⟨rfl, rfl⟩
 
 #assert_std_axioms tmplStmt tmplStmt_legacy tmplStmt_reads

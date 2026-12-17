@@ -176,10 +176,10 @@ theorem frameRuns_rootRuns {block : BlockContext} {tx : Jaune.Transaction} {snd 
 /-- **A contract call whose frame a frame circuit gives inhabits `TxStmt`**: `rootStmt` of the
 frame's `RootRuns` (`frameRuns_rootRuns`), with reads and writes the net reads and surviving writes
 of the transaction's accesses. Who discharges the hypotheses: as in `frameRuns_rootRuns` and
-`TxTreeStmt.rootStmt`; `hts` a comparison of addresses. -/
-def callStmt {block : BlockContext} {tx : Jaune.Transaction} {index : Nat} (snd t : Address)
-    (code : ByteArray) (G p : Nat) (S T Sf Cf : AcctW) (reads : List (U256 × U256)) (R : FrameOut)
-    (rs ws : List (Key × Val))
+`TxTreeStmt.rootStmt` (`hdep` on the frame's logs); `hts` a comparison of addresses. -/
+def callStmt {block : BlockContext} {tx : Jaune.Transaction} (snd t : Address)
+    (code : ByteArray) (m : OutW) (p : Nat) (S T Sf Cf : AcctW) (reads : List (U256 × U256)) (R : FrameOut)
+    (rs ws : List (Key × Val)) (D' : Bytes)
     (hsg : block.rules.stateGas = none) (hto : tx.type.to? = some t)
     (hauth : tx.authorizationList = []) (hpre : ¬ block.rules.isPrecompile t) (hpr : Priced block.rules)
     (hnet : block.rules.sstore.netMetering = true) (hsen : block.rules.sstore.stipendSentry = true)
@@ -188,8 +188,8 @@ def callStmt {block : BlockContext} {tx : Jaune.Transaction} {index : Nat} (snd 
     (hts : t ≠ snd)
     (hF : FrameRuns t code tx.data snd tx.value.toU256 reads R)
     (hgas : R.gas ≤ tx.gasLimit - (Transaction.intrinsicGas block.rules tx 0).1)
-    (hadmit : ∀ (st : State) (bout : BlockOutput), ¬ Collision → bout.blockGasUsed = G →
-      acctW (st.get snd) = S → ∃ a, Transaction.admit block st bout tx index = .ok a ∧
+    (hadmit : ∀ (st : State) (bout : BlockOutput), ¬ Collision → m.Holds bout →
+      acctW (st.get snd) = S → ∃ a, Transaction.admit block st bout tx m.txs = .ok a ∧
         a.sender = snd ∧ a.effectiveGasPrice = p)
     (hacc : Acc.net (txAcc block tx snd t p S T Sf Cf (frameAcc t reads R.writes)
       (.finished (tx.gasLimit - (Transaction.intrinsicGas block.rules tx 0).1 - R.gas) R.refund R.logs)) =
@@ -198,14 +198,15 @@ def callStmt {block : BlockContext} {tx : Jaune.Transaction} {index : Nat} (snd 
       R.refund R.logs).left block.rules tx.gasLimit (Transaction.intrinsicGas block.rules tx 0).2 * p).toU256 ≠ emptyW)
     (hCf : credit Cf ((RootEnd.finished (tx.gasLimit - (Transaction.intrinsicGas block.rules tx 0).1 - R.gas)
       R.refund R.logs).used block.rules tx.gasLimit (Transaction.intrinsicGas block.rules tx 0).2 *
-        (p - block.baseFeePerGas)).toU256 ≠ emptyW) :
-    TxStmt block tx index :=
-  rootStmt snd t code G p S T Sf Cf _ _ (fun a => a.sender = snd ∧ t ≠ a.sender) rs ws hsg hto hauth hpre
+        (p - block.baseFeePerGas)).toU256 ≠ emptyW)
+    (hdep : depOf R.logs m.deps = .ok D') :
+    TxStmt block tx m.txs :=
+  rootStmt snd t code m p S T Sf Cf _ _ (fun a => a.sender = snd ∧ t ≠ a.sender) rs ws D' hsg hto hauth hpre
     (.inl hne) hdel hTc
     (fun st bout hc hG hS => by
       obtain ⟨a, h1, h2, h3⟩ := hadmit st bout hc hG hS
       exact ⟨a, h1, h2, h3, h2, by rw [h2]; exact hts⟩)
-    (frameRuns_rootRuns hsg hpr hnet hsen hwk hne hF hgas) hacc hSf hCf
+    (frameRuns_rootRuns hsg hpr hnet hsen hwk hne hF hgas) hacc hSf hCf hdep
 
 #assert_std_axioms steps_rds steps_wrs frameRuns_rootRuns callStmt
 
