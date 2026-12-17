@@ -78,7 +78,6 @@ function recoveryRow({ flow, role, event, action, run, path }: typeof restore[nu
   return `<details>
     <summary>${chevron}<span>${role}</span><b>${event}</b><span>${flow.title}</span></summary>
     <div><p>${action}</p><p>${run.retained}</p>
-    <p class="pr-muted">${run.limit}</p>
     <div class="pr-related"><a href="${path}">Open record →</a>${objectLink(flow, run, "recovery", "Inspect case")}</div></div>
   </details>`;
 }
@@ -95,10 +94,7 @@ function archive(root: HTMLElement, recovering: boolean, selected?:string) {
     ? [...new Set(restore.map((r) => r.role))]
     : flows.map((flow) => flow.title);
   root.innerHTML = `
-    ${hosted ? `<div class="pr-head"><h1>${recovering ? "Recovery cases" : "Recorded runs"}</h1></div>
-    <p class="pr-muted">${recovering
-      ? "What each participant can still do after an interruption, taken from recorded runs."
-      : "Measured results of earlier experiments, with their events, sources and checks you can rerun here. Nothing on these pages touches a live network."}</p>` : `<div class="pr-head">
+    ${hosted ? `<div class="pr-head"><h1>${recovering ? "Recovery cases" : "Recorded runs"}</h1></div>` : `<div class="pr-head">
       <h1>Recorded runs</h1>
       <a href="${manual}" target="_blank" rel="noopener">DreggOS Manual ↗</a>
     </div>
@@ -217,7 +213,7 @@ function evidence({ flow, run }: RecordEntry) {
       ${recovery ? `<p>${recovery.action}</p>${objectLink(flow, run, "recovery", recovery.event)}` : ""}</div></details>
     <details><summary>${chevron}<b>Sources</b><span>Manual §${chapter}</span></summary>
       <div class="pr-sources">
-        <a href="${manual}${packed ? "" : "#nameddest=" + anchor}" target="_blank" rel="noopener">DreggOS Manual · §${chapter} ↗</a>
+        <a href="${manual}${packed ? "" : "#nameddest=" + anchor}" target="_blank" rel="noopener">DreggOS Manual §${chapter} ↗</a>
         ${flow.sources.map(([label, path]) => `<a href="${path.startsWith("https://") ? path : repo + path}" target="_blank" rel="noopener">${label} ↗</a>`).join("")}
       </div>
     </details>
@@ -261,7 +257,7 @@ function recordControls(root: HTMLElement, record: RecordEntry) {
       }
       note.textContent = coverage(flow, run);
     } catch (error) {
-      note.textContent = "Evidence unavailable · " + (error instanceof Error ? error.message : "Try again.");
+      note.textContent = "Evidence unavailable: " + (error instanceof Error ? error.message : "Try again.");
     } finally {
       buttons.forEach(b => b.disabled = false);
     }
@@ -324,10 +320,12 @@ function detail(root: HTMLElement, record: RecordEntry, signal: AbortSignal, rou
   if (flow.id === "swap") links.push(["Browser prover", "lab/prover"]);
   if (flow.id === "payments" || flow.id === "interchain") links.push(["Ethereum vault", "lab/vault"]);
   root.dataset.protocolRun = run.id;
-  const navigation = `<nav class="pr-return" aria-label="Record navigation">
-    <a href="#protocol">← Back to runs</a>
-    <a href="#protocol/recover">Browse recovery cases →</a>
-  </nav>`;
+  // In the site, a list the section's own tabs already offer is not linked again.
+  const tabbed = (hash: string) => hosted && !!document.querySelector(`.df-tabs a[href="${hash}"]`);
+  const returns = [["#protocol", "← Back to runs"], ["#protocol/recover", "Browse recovery cases →"]].filter(([hash]) => !tabbed(hash!));
+  const navigation = returns.length ? `<nav class="pr-return" aria-label="Record navigation">
+    ${returns.map(([hash, label]) => `<a href="${hash}">${label}</a>`).join("")}
+  </nav>` : "";
   root.innerHTML = `
     ${hosted ? "" : navigation}
     <div class="pr-head">
@@ -338,7 +336,7 @@ function detail(root: HTMLElement, record: RecordEntry, signal: AbortSignal, rou
       <button type="button" data-export>Export JSON ↓</button>
     </div>
     <p class="pr-muted">${flow.environment}</p>
-    <p class="pr-muted" data-coverage aria-live="polite">${coverage(flow, run)}</p>
+    <p class="pr-muted" data-coverage aria-live="polite"></p>
     <div class="pr-summary">
       <dl class="pr-metrics">${metrics(run)}</dl>
       <p>${run.outcome}</p>

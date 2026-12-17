@@ -54,8 +54,8 @@ try {
   const output = page.locator("output[data-status]");
   assert.match(await output.innerText(), /match.*525,240.*999,003.*954.*43/);
   await page.click(".pr-check summary");
-  await page.locator("input").press("Home");
-  assert.match(await page.locator(".pr-check details").innerText(), /999,886.*109.*5\s+Original run · 527,256/);
+  await page.locator(".pr-check input").press("Home");
+  assert.match(await page.locator(".pr-check details").innerText(), /999,886.*109.*5\.\s+The original run used 527,256/);
   await page.getByText("Swap calls 1 and 2").click();
   assert.match(await output.innerText(), /different history.*999,003.*954.*43/);
   assert.equal(await output.getAttribute("data-status"), "comparison");

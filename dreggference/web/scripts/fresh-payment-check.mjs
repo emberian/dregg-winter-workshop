@@ -82,7 +82,7 @@ try {
   async function generate(n, expected = "ok", redeem = false) {
     await input.fill(String(n));
     assert.equal(await form.locator("a").count(), 0, "stale downloads");
-    assert.match(await output.innerText(), new RegExp(n + (redeem ? " withdrawn · " : " to the recipient · ") + (100 - n) + " in change"));
+    assert.match(await output.innerText(), new RegExp(n + (redeem ? " withdrawn, " : " to the recipient, ") + (100 - n) + " in change"));
     await submit.click();
     await form.locator('output[data-status="ok"],output[data-status="error"]').waitFor({ timeout: 60000 });
     assert.equal(await output.getAttribute("data-status"), expected, await output.innerText());

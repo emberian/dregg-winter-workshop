@@ -100,7 +100,7 @@ export function mountHandoff(root: HTMLElement, run: string): void {
     </fieldset>
     <output aria-live="polite">Checking the Osaka archive…</output>
     <p data-calls></p>
-    <small>Simulated bank reads. You have the order, target evidence and relay journal. This separate archive uses a supplied checkpoint. The browser signs and sends nothing.</small>
+    <small>You hold the order, the target evidence and the relay journal. Bank reads are simulated over a separate archive from a supplied checkpoint; nothing is signed or sent.</small>
     <details><summary>Inspect the relay journal and packet limits</summary>
       <p>The relay keeps the 596-byte order, chain and deployment pins, target, budget, last confirmed state and predicted next state. Before signing, check the reservation, account address, adapter owner and full cursor against the journal.</p>
       <pre></pre><p data-fact></p><code></code>
@@ -128,8 +128,8 @@ export function mountHandoff(root: HTMLElement, run: string): void {
         : null;
       const records = pages.map((p) => p.cursor);
       if (stage) records.push(stage);
-      pages.forEach((p, i) => step.add(new Option(`History page ${i + 1} · ${p.first}–${p.last}`)));
-      if (stage) step.add(new Option("Payment witness · 3,200 B"));
+      pages.forEach((p, i) => step.add(new Option(`History page ${i + 1}, blocks ${p.first}–${p.last}`)));
+      if (stage) step.add(new Option("Payment witness, 3,200 B"));
       step.selectedIndex = 1;
       root.querySelector("pre")!.textContent = [
         "Delta bytes used / available",
@@ -140,22 +140,22 @@ export function mountHandoff(root: HTMLElement, run: string): void {
       const witness = paid
         ? `Upload ${fmt(upload)} B, then send ${fmt(proof.length - upload)} B with the claim.`
         : `Send all ${fmt(proof.length)} B of absence evidence inline with the refund.`;
-      root.querySelector("[data-fact]")!.textContent = `Block ${tip - headers.length} · ${witness}`;
+      root.querySelector("[data-fact]")!.textContent = `Block ${tip - headers.length}. ${witness}`;
       function update() {
         const i = step.selectedIndex;
         const predicted = records[i]!;
         calls.textContent = "";
         journal.textContent =
           i < pages.length
-            ? "Sent page · predicted 149-byte cursor · " + bytesToHex(predicted)
-            : "Sent upload · expected tag and byte count · " + bytesToHex(predicted.slice(0, 12));
+            ? "Sent page, predicted 149-byte cursor: " + bytesToHex(predicted)
+            : "Sent upload, expected tag and byte count: " + bytesToHex(predicted.slice(0, 12));
         const show = (message: string, ok = true) => {
           out.dataset.status = ok ? "ok" : "refused";
           out.textContent = message;
         };
         if (bank.value === "settled")
           return show(
-            `Stop · The reservation already records the ${paid ? "payout" : "refund"}. No more payment calls. Check any remaining rent separately.`,
+            `Stop: the reservation already records the ${paid ? "payout" : "refund"}. No more payment calls. Check any remaining rent separately.`,
           );
         // Simulate losing the acknowledgement on either side of a commit.
         // Before the first witness upload, history is complete but there is
@@ -167,7 +167,7 @@ export function mountHandoff(root: HTMLElement, run: string): void {
           : matchesJournal(observed, prior) ? i : -1;
         if (committed < 0)
           return show(
-            "Stop · The account differs from the journal. Recheck the bank and order before sending anything.",
+            "Stop: the account differs from the journal. Recheck the bank and order before sending anything.",
             false,
           );
         const count = Math.min(committed, pages.length);
@@ -175,10 +175,10 @@ export function mountHandoff(root: HTMLElement, run: string): void {
         const left = headers.length - used;
         const cursorSigner = ["suffix", "gap", "cursor"].includes(access.value);
         const resultSigner = ["suffix", "gap", "result"].includes(access.value);
-        const state = `${count} of ${pages.length} history pages committed · ${used} of 64 links used. `;
+        const state = `${count} of ${pages.length} history pages committed, ${used} of 64 links used. `;
         if (left && access.value === "gap")
           return show(
-            state + `Blocked · Fetch block ${tip - used} before continuing. A missing header cannot be skipped.`,
+            state + `Blocked: fetch block ${tip - used} before continuing. A missing header cannot be skipped.`,
             false,
           );
         const restart = left > 0 && used > 0 && !cursorSigner;
@@ -188,10 +188,10 @@ export function mountHandoff(root: HTMLElement, run: string): void {
         if (restart && access.value === "pruned")
           return show(
             state +
-              "Blocked · Recover the cursor signer or obtain the missing prefix for a fresh walk. The current cursor cannot start another walk.",
+              "Blocked: recover the cursor signer or obtain the missing prefix for a fresh walk. The current cursor cannot start another walk.",
             false,
           );
-        calls.textContent = `${packets} ${packets === 1 ? "packet" : "packets"} through settlement · ${history} history + ${uploads} upload + 1 ${paid ? "claim" : "refund"}. Separate rent cleanup excluded.`;
+        calls.textContent = `${packets} ${packets === 1 ? "packet" : "packets"} through settlement: ${history} history, ${uploads} upload and 1 ${paid ? "claim" : "refund"}, excluding separate rent cleanup.`;
         if (restart) {
           return show(
             state +
@@ -230,6 +230,6 @@ export function mountHandoff(root: HTMLElement, run: string): void {
     .catch((error: unknown) => {
       out.dataset.status = "error";
       out.textContent =
-        "Cannot plan a handoff · " + (error instanceof Error ? error.message : "Archive unavailable");
+        "Cannot plan a handoff: " + (error instanceof Error ? error.message : "Archive unavailable");
     });
 }

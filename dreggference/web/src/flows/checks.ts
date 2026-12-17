@@ -75,9 +75,9 @@ function swapCheck(root: HTMLElement) {
         const result = await verifyProof(proof);
         if (result !== 0) throw Error("The " + proof.kind + " proof was not accepted (code " + result + ")");
       }
-      status(out, "Verified · The proofs match their receipts and the " + delivered + " delivery.", "ok");
+      status(out, "Verified: the proofs match their receipts and the " + delivered + " delivery.", "ok");
     } catch (e) {
-      status(out, "Check unavailable · " + problem(e), "error");
+      status(out, "Check unavailable: " + problem(e), "error");
     } finally {
       btn.disabled = false;
     }
@@ -87,10 +87,10 @@ function swapCheck(root: HTMLElement) {
 function historyCheck(root: HTMLElement, run: string) {
   const mask = run.endsWith("refund") ? 2 : 1;
   root.innerHTML = `<h3>Historical ${mask === 2 ? "absence" : "payment"}</h3>
-    <p>Separate Osaka capture · Block 74 through ${mask === 2 ? "48 links to the empty order slot at block 26" : "64 links to the note published at block 10"}.</p>
+    <p>A separate Osaka capture, read from the recorded checkpoint at block 74 back ${mask === 2 ? "48 links to the empty order slot at block 26" : "64 links to the note published at block 10"}.</p>
     <div class="buttons"><button>Verify history</button></div>
-    <output>Pending verification against the supplied block hash.</output>
-    <small>Assumes the recorded checkpoint. This checks execution evidence only. It cannot choose the canonical chain, pay a solver or issue a refund.</small>`;
+    <output aria-live="polite"></output>
+    <small>Execution evidence only: it cannot choose the canonical chain, pay a solver or issue a refund.</small>`;
   const out = root.querySelector("output")!;
   const button = root.querySelector("button")!;
   button.onclick = async () => {
@@ -98,10 +98,10 @@ function historyCheck(root: HTMLElement, run: string) {
     status(out, "Checking headers and evidence…");
     try {
       const { ok, result, bytes } = await queryOsaka(osakaCapture(mask === 1));
-      status(out, (ok ? "Verified · " : "Rejected · ") + result + " · " + number(bytes) + " B read",
+      status(out, (ok ? "Verified: " : "Rejected: ") + result + " " + number(bytes) + " bytes read.",
         ok ? "ok" : "refused");
     } catch (e) {
-      status(out, "Check unavailable · " + problem(e), "error");
+      status(out, "Check unavailable: " + problem(e), "error");
     } finally {
       button.disabled = false;
     }
@@ -109,10 +109,9 @@ function historyCheck(root: HTMLElement, run: string) {
 }
 
 function quoteCheck(root: HTMLElement) {
-  root.innerHTML = `<h3>SOL delivery quote</h3><p>The recorded rate includes an exit fee of 2,000,000 lamports and a flat service charge.</p>
+  root.innerHTML = `<h3>SOL delivery quote</h3><p>At the recorded test rate: 20,000,000 wei per lamport, a 2,000,000-lamport exit fee and a 250,000,000,000,000 wei service charge. Funding gas is extra.</p>
     <label>Net lamports<input type="text" inputmode="numeric" value="48000000" maxlength="20"></label>
-    <button class="plain">Reset</button><output></output>
-    <small>Recalculates the local quote of 20,000,000 wei per lamport with a 250,000,000,000,000 wei service charge. Funding gas is extra. No current exchange rate or live order.</small>`;
+    <button class="plain">Reset</button><output></output>`;
   const field = root.querySelector("input")!,
     out = root.querySelector("output")!;
   const apply = () => {
@@ -125,7 +124,7 @@ function quoteCheck(root: HTMLElement) {
     const { gross, cost } = deliveryQuote(BigInt(field.value));
     status(
       out,
-      gross.toLocaleString("en-US") + " lamports to fund · " + cost.toLocaleString("en-US") + " wei in escrow.",
+      gross.toLocaleString("en-US") + " lamports to fund, " + cost.toLocaleString("en-US") + " wei in escrow.",
     );
   };
   field.oninput = apply;
@@ -153,7 +152,7 @@ function batchCheck(root: HTMLElement, run: string) {
     : undefined;
   root.innerHTML = `<h3>Verification costs</h3>
   <p>Gas for the same proofs on two local histories, including root publication and independent withdrawals.</p>
-  <label>Gas price · gwei<input type="number" value="1" min="0" step="any"></label>
+  <label>Gas price (gwei)<input type="number" value="1" min="0" step="any"></label>
   <label>Allocation<select><option value="1">Entire group</option><option value="${r.width}">Mean per wallet</option></select></label>
   <output></output>
   <small>Excludes funding and verifier setup. Average costs do not establish individual fees.</small>
@@ -190,7 +189,7 @@ function batchCheck(root: HTMLElement, run: string) {
     <p>The sender used both inputs in full. The three notes paid 80, 70 and 50 test wei. Sending change back would take one of those slots.</p>
     <p data-split-bill></p>
     <label>Inspect an independent withdrawal<select data-slot>${split.exits.map((leg, slot) =>
-      `<option value="${slot}">Recipient ${slot + 1} · ${leg.amount} test wei</option>`).join("")}</select></label>
+      `<option value="${slot}">Recipient ${slot + 1}, ${leg.amount} test wei</option>`).join("")}</select></label>
     <p data-exit-cost aria-live="polite"></p>
     <small>All three wallets closed after preparing their exits. Anyone holding an exit can trigger its fixed payout. Local receipt times exclude network finality. The sender’s cost is divided equally here.</small>
   </details>` : ""}
@@ -207,9 +206,9 @@ function batchCheck(root: HTMLElement, run: string) {
     status(
       out,
       eth(r.throughExit) +
-        " ETH shared · " +
+        " ETH shared, " +
         eth(r.controlThroughExit) +
-        " ETH solo · " +
+        " ETH solo, " +
         eth(r.controlThroughExit - r.throughExit) +
         " ETH saved",
     );
@@ -224,16 +223,16 @@ function batchCheck(root: HTMLElement, run: string) {
       const direct = phase.control[i]! + phase.ordinaryPublication / r.width;
       const measured = "rankCheck" in batch ? batch.phases[index] : undefined;
       const metrics = measured
-        ? ` · ${measured.attempts[i]} proof attempt${measured.attempts[i] === 1 ? "" : "s"} · ${(measured.walletMemoryBytes[i]! / 2 ** 20).toFixed(1)} MiB Wasm`
+        ? `, ${measured.attempts[i]} proof attempt${measured.attempts[i] === 1 ? "" : "s"}, ${(measured.walletMemoryBytes[i]! / 2 ** 20).toFixed(1)} MiB Wasm`
         : "";
       return { shared: shared + overhead, direct,
-        text: `<p><strong>${phase.exit ? "Withdraw" : "Send"}</strong> · ${number(shared)} gas + ${number(overhead)} shared gas<br>${number(phase.proofBytes[i]!)} proof bytes · ${(phase.walletMs[i]! / 1000).toFixed(2)} s${metrics}</p>` };
+        text: `<p><strong>${phase.exit ? "Withdraw" : "Send"}:</strong> ${number(shared)} gas + ${number(overhead)} shared gas<br>${number(phase.proofBytes[i]!)} proof bytes, ${(phase.walletMs[i]! / 1000).toFixed(2)} s${metrics}</p>` };
     });
     const [send, exit] = legs;
     if (!send || !exit) throw Error("Missing payment phase");
     journey.innerHTML = send.text +
-      `<p><strong>Reopen</strong> · Recipient ${i + 1} found 200 test wei using the wallet credential and public history.</p>` +
-      exit.text + `<p>Through withdrawal · ${number(send.shared + exit.shared)} gas shared · ${number(send.direct + exit.direct)} gas solo</p>
+      `<p><strong>Reopen:</strong> Recipient ${i + 1} found 200 test wei using the wallet credential and public history.</p>` +
+      exit.text + `<p>Through withdrawal: ${number(send.shared + exit.shared)} gas shared, ${number(send.direct + exit.direct)} gas solo</p>
       <small>Certificate and publication costs are split equally. The last scan found no spendable balance.</small>`;
   }
   if (cash) {
@@ -244,7 +243,7 @@ function batchCheck(root: HTMLElement, run: string) {
       const gas = (shared ? exit.total : exit.controlTotal) / r.width;
       const overhead = shared ? ` Includes ${number(exit.batch.gas / r.width)} gas for a share of the certificate.` : "";
       root.querySelector("[data-cash-bill]")!.textContent =
-        `One payout transaction · ${number(gas)} gas per withdrawal.${overhead}`;
+        `One payout transaction: ${number(gas)} gas per withdrawal.${overhead}`;
     };
     route.onchange = showCash;
     showCash();
@@ -259,9 +258,9 @@ function batchCheck(root: HTMLElement, run: string) {
       const shared = exit.total / exit.spends.length;
       const alone = exit.controlTotal / exit.control.length;
       root.querySelector("[data-pair-gas]")!.textContent =
-        `One withdrawal · ${number(shared)} gas shared, or ${number(alone)} gas with direct verification. The shared cost works out to ${number(shared / 2)} gas per note.`;
+        `One withdrawal: ${number(shared)} gas shared, or ${number(alone)} gas with direct verification. The shared cost works out to ${number(shared / 2)} gas per note.`;
       root.querySelector("[data-pair-comparison]")!.textContent =
-        `Including the sender’s share of both three-recipient payments · ${number(sendGas + shared)} gas per wallet.`;
+        `Including the sender’s share of both three-recipient payments: ${number(sendGas + shared)} gas per wallet.`;
     }
     pick.onchange = quotePair;
     quotePair();
@@ -276,7 +275,7 @@ function batchCheck(root: HTMLElement, run: string) {
       const phases = change.phases.slice(0, 1 + Number(exits.value));
       const gas = phases.reduce((sum, phase) => sum + phase.total, 0);
       root.querySelector("[data-change-total]")!.textContent =
-        `${number(gas)} gas for the group · ${number(gas / external)} per external payment`;
+        `${number(gas)} gas for the group, ${number(gas / external)} per external payment`;
     };
     exits.onchange = showTotal;
     showTotal();
@@ -289,7 +288,7 @@ function batchCheck(root: HTMLElement, run: string) {
     const showExit = () => {
       const leg = split.exits[Number(slot.value)]!;
       root.querySelector("[data-exit-cost]")!.textContent =
-        `Withdrawal and publication · ${number(leg.wire.gas + leg.publication)} gas. Preparation took ${(leg.recoveryAndProofMs / 1000).toFixed(2)} s. After ${leg.rapid.rootAdvances} root updates, a fee payer submitted the prepared exit. Local payout receipt in ${Math.round(leg.rapid.payoutMs)} ms, before the next root publication.`;
+        `Withdrawal and publication: ${number(leg.wire.gas + leg.publication)} gas. Preparation took ${(leg.recoveryAndProofMs / 1000).toFixed(2)} s. After ${leg.rapid.rootAdvances} root updates, a fee payer submitted the prepared exit. Local payout receipt in ${Math.round(leg.rapid.payoutMs)} ms, before the next root publication.`;
     };
     slot.onchange = showExit;
     showExit();
@@ -301,7 +300,7 @@ function batchCheck(root: HTMLElement, run: string) {
   root.querySelector(".rows")!.innerHTML = batch.phases
     .map(
       (p) =>
-        `<p>${p.exit ? "Exit" : "Transfer"} · ${number(p.total)} gas</p><ol>${p.spends.map((s) => "<li>" + number(s.gas) + " gas</li>").join("")}</ol>`,
+        `<p>${p.exit ? "Exit" : "Transfer"}: ${number(p.total)} gas</p><ol>${p.spends.map((s) => "<li>" + number(s.gas) + " gas</li>").join("")}</ol>`,
     )
     .join("");
 }
@@ -309,19 +308,19 @@ function batchCheck(root: HTMLElement, run: string) {
 // The reverse rehearsal retained distinct approval and collection stages.
 function refundCheck(root: HTMLElement) {
   root.innerHTML = `<h3>Refund balance</h3>
-    <p>The payer funded the escrow with 0.00125 ETH. Collection follows finalization.</p>
+    <p>The payer funded the escrow with 0.00125 ETH.</p>
     <label>Last completed action<select><option value="request">Request refund</option><option value="finalize" selected>Finalize refund</option><option value="collect">Collect ETH</option></select></label>
-    <output></output><small>This replays stages of the local test. Checking an actual order or collecting it requires the funded wallet and contract.</small>`;
+    <output></output>`;
   const select = root.querySelector("select")!,
     out = root.querySelector("output")!;
   function update() {
     status(
       out,
       select.value === "collect"
-        ? "0.00125 ETH returned to the wallet · No further collection due."
+        ? "0.00125 ETH returned to the wallet. No further collection is due."
         : select.value === "finalize"
-          ? "0 ETH received · The contract owes the payer 0.00125 ETH. Collection is still required."
-          : "0 ETH received · The waiting period must finish before finalization.",
+          ? "0 ETH received. The contract owes the payer 0.00125 ETH; collection is still required."
+          : "0 ETH received. The waiting period must finish before finalization.",
     );
   }
   select.onchange = update;

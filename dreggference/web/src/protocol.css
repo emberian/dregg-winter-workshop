@@ -32,6 +32,7 @@
 .df-protocol summary svg { flex: none; color: var(--muted) }
 .df-protocol details[open] > summary svg { transform: rotate(90deg) }
 .pr-muted, .pr-count, .pr-limit, .pr-env, .pr-metrics dt { color: var(--muted); font-size: 13px }
+.df-protocol [data-coverage]:empty { display: none }
 .pr-head, .pr-return, .pr-filters, .pr-related {
   display: flex;
   flex-wrap: wrap;
@@ -232,6 +233,8 @@
 .pr-check button:is(.primary, [data-next], [data-record]):not(:disabled):hover,
 .pr-check > div > button:first-child:not(:disabled):hover,
 .pr-check > button:first-of-type:not(:disabled):hover { background: var(--action-hover); color: white; border-color: var(--action-hover) }
+.pr-check output:empty { display: none }
+.pr-check code:empty, .pr-check p:has(+ code:empty) { display: none }
 .pr-check output, .pr-check [data-result] {
   display: block;
   border-left: 2px solid var(--blue);
@@ -327,10 +330,12 @@
 /* Cross-chain evidence keeps its own trust inputs beside the derived result. */
 .fn-check label { width: 100%; gap: 6px }
 .fn-check select { width: 100%; font-weight: 520 }
-.fn-check h3 { margin-top: 10px }
+.pr-check .fn-check fieldset label { display: flex; width: 100%; margin-right: 0 }
+.pr-check .fn-check fieldset input { width: 100% }
 .fn-actions { display: flex; flex-wrap: wrap; gap: 0 4px }
 .fn-actions[hidden] { display: none }
 .fn-check output[data-status="checking"] { color: var(--blue) }
+.fn-path[hidden] { display: none }
 .fn-path {
   counter-reset: check;
   padding: 0;
@@ -366,7 +371,7 @@
   inset-block: 24px 0;
   border-left: 1px solid var(--control-border);
 }
-.fn-path[data-done=true] li::before {
+.fn-path li::before {
   content: "✓";
   background: var(--positive);
   border-color: var(--positive);
@@ -375,9 +380,7 @@
 }
 .fn-path strong { color: var(--ink); font-weight: 560 }
 .fn-path span { display: block; font-size: 13px; font-variant-numeric: tabular-nums }
-.fn-trust { margin-block: 16px 8px; padding-block: 12px; border-block: 1px solid var(--rule); font-size: 13px }
-.fn-trust b { font-weight: 580 }
-.fn-trust p { margin-block: 4px 0 }
+.pr-check p.fn-trust { font-size: 13px }
 .fn-check code { overflow-wrap: anywhere; user-select: all }
 
 .fn-roster { padding-block: 6px 14px; border-bottom: 1px solid var(--rule) }

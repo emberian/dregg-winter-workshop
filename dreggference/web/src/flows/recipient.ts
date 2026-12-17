@@ -69,14 +69,14 @@ export function publicDeposit(raw: Uint8Array, witness: Uint8Array) {
 
 export function mountRecipient(root: HTMLElement): void {
   root.innerHTML = `<h3>ETH deposit recovery</h3>
-    <p>Separate Osaka order · Minimum <b></b> wei. The recovered commitment must match the published vault root.</p>
-    <label>Delivered · wei<input type="text" inputmode="numeric" autocomplete="off" maxlength="39" value="100"></label>
+    <p>A separate Osaka order with a minimum of <b></b> wei. The check rebuilds the deposit from the original order and 64 bytes of neighboring hashes; the recovered commitment must match the published vault root.</p>
+    <label>Delivered wei<input type="text" inputmode="numeric" autocomplete="off" maxlength="39" value="100"></label>
     <button type="button">Check deposit</button>
     <button type="button" class="plain">Reset</button>
     <output aria-live="polite"></output>
-    <small>This separate Osaka test assumes the recorded recipient and published vault root. Membership alone cannot show ownership, finality or whether the deposit is still unspent.</small>
+    <small>It assumes the recorded recipient and vault root. Membership alone cannot show ownership, finality or whether the deposit is still unspent.</small>
     <details><summary>Inspect the order and opening</summary>
-      <p>Order hash · Keccak-256</p><code>${orderHash}</code>
+      <p>Order hash, Keccak-256</p><code>${orderHash}</code>
       <p>Recipient</p><code>${recipient}</code>
       <p>Vault root after six deposits</p><code>${rootPin}</code>
       <p>Recovered commitment</p><code></code>
@@ -98,7 +98,7 @@ export function mountRecipient(root: HTMLElement): void {
     deposit = publicDeposit(raw, base64ToBytes(osaka[3]!));
   } catch {
     controls.forEach((c) => (c.disabled = true));
-    report("Check unavailable · The archive differs from the test order.", "error");
+    report("Check unavailable: the archive differs from the test order.", "error");
     return;
   }
   const { minimum, packet, verify } = deposit;
@@ -107,13 +107,13 @@ export function mountRecipient(root: HTMLElement): void {
     a.href = "data:application/octet-stream;base64," + bytesToBase64(i ? packet : raw);
   });
   function edit() {
-    commitment.textContent = "Check the deposit first.";
+    commitment.textContent = "";
     if (!/^[0-9]{1,39}$/.test(input.value) || BigInt(input.value) >= 1n << 128n)
       return report("Enter a whole number of wei that fits in 128 bits.", "error");
     const amount = BigInt(input.value);
     if (amount < minimum)
-      return report("Rejected · Below the order minimum of " + minimum + " wei.", "refused");
-    report("Ready to rebuild the deposit from the original order and 64 bytes of neighboring hashes.");
+      return report("Rejected: below the order minimum of " + minimum + " wei.", "refused");
+    report("");
     return amount;
   }
   async function run() {
@@ -125,7 +125,7 @@ export function mountRecipient(root: HTMLElement): void {
       const recovered = await verify(amount);
       commitment.textContent = recovered.commitment;
       report(
-        `Verified · ${recovered.amountWei} wei at leaf #${recovered.index}. The recipient and all 16 levels match the pinned vault root.`,
+        `Verified: ${recovered.amountWei} wei at leaf #${recovered.index}. The recipient and all 16 levels match the pinned vault root.`,
         "ok",
       );
     } catch (error) {
@@ -133,7 +133,7 @@ export function mountRecipient(root: HTMLElement): void {
       if (reason === "Note does not open under the recovered root.") {
         commitment.textContent = "No matching opening.";
         report("The deposit for " + amount + " wei leads to a different vault root.", "refused");
-      } else report("Check unavailable · " + reason, "error");
+      } else report("Check unavailable: " + reason, "error");
     } finally {
       controls.forEach((c) => (c.disabled = false));
     }

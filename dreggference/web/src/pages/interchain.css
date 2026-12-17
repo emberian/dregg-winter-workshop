@@ -3,7 +3,6 @@
   .ic {display:grid;gap:16px}
   .bn-head {margin-bottom:0;align-items:end}
   .bn-head h1 {font-size:clamp(26px,3vw,34px)}
-  .bn-head p {max-width:64ch}
 
   /* Journey picker: segmented keys grouped by direction. */
   .ic-pick {display:flex;gap:10px 14px;flex-wrap:wrap}
@@ -20,15 +19,17 @@
   .ic-seg:hover {color:var(--ink)}
   .ic-seg[aria-pressed=true] {background:var(--key-face);color:var(--ink);box-shadow:var(--rim)}
 
-  .ic-plates {grid-template-columns:repeat(5,minmax(0,1fr))}
+  .ic-plates {grid-template-columns:repeat(3,minmax(0,1fr))}
 
   .ic-main {display:grid;grid-template-columns:minmax(0,1.55fr) minmax(320px,1fr);gap:16px;align-items:start}
 
   /* The diagram: two dark lanes, Solana above, Ethereum below. */
-  .ic-journey>header .bn-row {align-items:center;gap:6px}
+  .ic-journey>header {flex-wrap:nowrap}
+  .ic-journey>header .bn-row {align-items:center;gap:6px;flex-wrap:nowrap}
+  .ic-outcome {font-size:13.5px;color:var(--ink);line-height:1.4}
   .ic-journey>header .bn-key {min-height:30px;padding:4px 11px}
   .ic-journey>header .bn-key[data-kind=primary] {min-width:68px}
-  .ic-figure {margin:0;padding:12px 12px 4px;outline:none;min-width:0}
+  .ic-figure {margin:0;padding:12px;outline:none;min-width:0}
   .ic-figure:focus-visible {box-shadow:inset 0 0 0 2px var(--blue);border-radius:6px}
   .ic-svg {display:block;width:100%;overflow:visible;font-family:var(--sans)}
   .ic-lane {fill:#122d40;stroke:#0a1b29}
@@ -75,109 +76,78 @@
     to {stroke-dasharray:.035 .965;stroke-dashoffset:-.965;opacity:0}
   }
 
-  /* The hop list doubles as the timeline. */
-  .ic-hops {display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:6px;padding:8px 12px 12px}
-  .ic-hops button {
-    display:grid;grid-template-columns:22px minmax(0,1fr);gap:0 8px;align-items:baseline;text-align:left;width:100%;height:100%;
-    padding:7px 9px;border-radius:7px;border:1px solid var(--rule);background:var(--panel);color:var(--ink);cursor:pointer;font:inherit;
-  }
-  .ic-hops button:hover {border-color:var(--blue)}
-  .ic-hops button>span {grid-row:span 2;font:650 11px/20px var(--mono);text-align:center;border-radius:50%;width:20px;height:20px;background:var(--soft);color:var(--muted);box-shadow:inset 0 0 0 1px var(--rule)}
-  .ic-hops button>strong {font-size:12.5px;font-weight:600;line-height:1.3}
-  .ic-hops button>small {font-size:11px;color:var(--muted)}
-  .ic-hops button[aria-pressed=true] {border-color:#d28a2c;background:light-dark(#fff6e7,#33291a);box-shadow:inset 3px 0 #e59a3a}
-  .ic-hops button[aria-pressed=true]>span {background:#ffd08a;color:#1c1305;box-shadow:none}
-  .ic-journey>footer {display:grid;gap:4px;justify-content:stretch}
-  .ic-outcome {font-size:13px;color:var(--ink)}
-  .ic-outcome b {font:600 10.5px var(--sans);letter-spacing:.07em;text-transform:uppercase;color:var(--positive);margin-right:6px}
-
   /* Hop detail. */
-  .ic-hop-head {display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:10px;align-items:center;width:100%}
+  .ic-hop-head {display:grid;grid-template-columns:auto minmax(0,1fr);gap:10px;align-items:center;width:100%}
   .ic-hop-head h2 {font-size:18px}
   .ic-hop-head small {display:block;color:var(--muted);font-size:12px;margin-top:2px}
   .ic-num {
     width:30px;height:30px;border-radius:50%;display:grid;place-items:center;
     background:#ffd08a;color:#1c1305;font:700 14px var(--mono);box-shadow:inset 0 -2px #0000001f;
   }
-  .ic-of {font:12px var(--mono);color:var(--muted);align-self:start;padding-top:4px}
   .ic-detail .bn-body>p {font-size:13.5px;line-height:1.5}
-  .ic-detail h3.bn-label {margin-top:4px}
-  .ic-rests {display:grid;gap:6px}
+  /* What the hop rested on: plain sentences, each marked in the colour of its kind in the claims below. */
+  .ic-rests {display:grid;gap:8px;border-top:1px solid var(--rule);padding-top:12px}
+  .ic-rests[hidden] {display:none}
   .ic-rests li {
-    display:grid;grid-template-columns:minmax(0,1fr);gap:2px;padding:7px 10px;border-radius:6px;
-    background:var(--soft);box-shadow:inset 3px 0 var(--engrave);font-size:12.5px;line-height:1.45;
+    position:relative;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 10px;align-items:baseline;
+    padding-left:16px;font-size:12.5px;line-height:1.45;
   }
-  .ic-rests li>b {font:650 10px/1.4 var(--sans);letter-spacing:.07em;text-transform:uppercase;color:var(--engrave)}
-  .ic-rests li[data-kind=here] {box-shadow:inset 3px 0 var(--blue)}
-  .ic-rests li[data-kind=here]>b {color:var(--blue)}
-  .ic-rests li[data-kind=trusted] {box-shadow:inset 3px 0 var(--tangerine)}
-  .ic-rests li[data-kind=trusted]>b {color:var(--tangerine)}
-  .ic-rests li[data-kind=model] {box-shadow:inset 3px 0 var(--positive)}
-  .ic-rests li[data-kind=model]>b {color:var(--positive)}
-  .ic-rest-run {display:flex;align-items:center;gap:8px;justify-content:flex-end;margin-top:2px}
+  .ic-rests li::before {content:"";position:absolute;left:0;top:.45em;width:8px;height:8px;border-radius:2px;background:var(--engrave)}
+  .ic-rests li[data-kind=here]::before {background:var(--blue)}
+  .ic-rests li[data-kind=trusted]::before {background:var(--tangerine)}
+  .ic-rests li[data-kind=model]::before {background:var(--positive)}
+  .ic-rest-run {display:flex;align-items:center;gap:8px;justify-content:flex-end}
   .ic-rest-run em {font:11px var(--mono);font-style:normal;color:var(--positive)}
   .ic-rest-run em[data-ok=false] {color:var(--negative)}
   .ic-rest-run .bn-key {min-height:26px;padding:2px 6px;font-size:12.5px}
 
-  /* Evidence racks: one verifier on one capture per row. */
-  .ic-ev-grid {display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.05fr);align-items:stretch}
-  .ic-ev-grid>.bn-body {padding:14px 16px;display:grid;gap:12px;align-content:start;min-width:0}
-  .ic-ev-grid>.bn-log {border-top:0;border-left:1px solid var(--rule);--bn-log-height:520px}
-  .ic-racks {display:grid;gap:8px}
+  /* Evidence racks: one verifier on one capture each, two to a row; the log grows below them. */
+  .ic-racks {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+  .ic-rack:last-child:nth-child(odd) {grid-column:1/-1}
   .ic-rack {
     display:grid;grid-template-rows:1fr auto;gap:10px;padding:11px 13px;border-radius:8px;
     border:1px solid var(--rule);background:var(--panel);
   }
   .ic-rack>div:first-child {display:grid;gap:3px;align-content:start}
-  .ic-rack strong {font-size:13.5px;font-weight:620}
+  .ic-rack strong {display:flex;align-items:center;gap:8px;font-size:13.5px;font-weight:620}
   .ic-rack p {font-size:12.5px;color:var(--muted);line-height:1.45}
-  .ic-rack-hop {font:600 10px var(--sans);letter-spacing:.07em;text-transform:uppercase;color:#b06d16}
+  /* The hop a rack checks, as the diagram's own numbered badge. */
+  .ic-rack-hops {display:inline-flex;gap:4px;margin-left:auto}
+  .ic-rack-hops button {
+    width:22px;height:22px;border-radius:50%;padding:0;cursor:pointer;
+    border:1.4px solid #7fa6bb;background:#0b1d2b;color:#e4fff3;font:650 11px/1 var(--mono);
+  }
+  .ic-rack-hops button:hover {background:#ffd08a;border-color:#ffd08a;color:#1c1305}
   .ic-rack-status {font:11.5px var(--mono);color:var(--blue);min-height:1em}
   .ic-rack-status:empty {display:none}
   .ic-rack[data-missing] .ic-rack-status {color:var(--muted)}
   .ic-rack .bn-row {gap:6px}
   .ic-rack .bn-key {min-height:30px;padding:4px 11px}
-  .ic-evidence .bn-log {min-height:64px;align-content:start}
+  .ic-evidence .bn-log {--bn-log-height:420px;border-radius:0 0 10px 10px}
 
   /* Recovery. */
-  .ic-recovery {grid-template-columns:minmax(220px,.8fr) minmax(0,2.2fr)}
-  .ic-recovery>header {grid-column:1/-1}
-  .ic-keep {align-content:start}
-  .ic-keep p {font-size:13px;line-height:1.5}
-  .ic-cases {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;padding:14px 16px 14px 0}
-  .ic-cases a {
-    display:grid;gap:3px;height:100%;padding:10px 12px;border-radius:8px;border:1px solid var(--rule);
-    background:var(--panel);color:var(--ink);align-content:start;
-  }
-  .ic-cases a:hover {border-color:var(--blue);text-decoration:none}
-  .ic-cases strong {font-size:13px;font-weight:620}
-  .ic-cases a>span:not(.bn-label) {font-size:12.5px;color:var(--muted);line-height:1.45}
-  .ic-cases small {font-size:11.5px;color:var(--blue);margin-top:4px}
-  .ic-cases li[data-current] a {border-color:#d28a2c;box-shadow:inset 3px 0 #e59a3a}
+  .ic-recovery p {font-size:13px;line-height:1.5}
+  .ic-recovery strong {font-weight:620}
 
   @media(max-width:1180px) {
     .ic-main {grid-template-columns:minmax(0,1fr)}
+    /* One column: the hop follows its diagram, and recovery comes after both. */
+    .ic-main>.bn-stack {display:contents}
+    .ic-recovery {order:1}
   }
   @media(max-width:900px) {
-    .ic-plates {grid-template-columns:repeat(3,minmax(0,1fr))}
-    .ic-plates .bn-plate {border-radius:0}
-    .ic-recovery {grid-template-columns:minmax(0,1fr)}
-    .ic-ev-grid {grid-template-columns:minmax(0,1fr)}
-    .ic-ev-grid>.bn-body {padding:14px 16px;display:grid;gap:12px;align-content:start;min-width:0}
-  .ic-ev-grid>.bn-log {border-left:0;border-top:1px solid var(--rule);--bn-log-height:380px}
-    .ic-cases {grid-template-columns:minmax(0,1fr);padding:0 16px 14px}
+    .ic-racks {grid-template-columns:minmax(0,1fr)}
   }
   @media(max-width:560px) {
     .ic-plates {grid-template-columns:repeat(2,minmax(0,1fr))}
     .ic-plates .bn-plate:last-child {grid-column:1/-1}
+    .ic-journey>header {flex-wrap:wrap}
     .ic-ghost text {font-size:9.5px}
     .ic-pick {width:100%}
     .ic-pick>div {flex:1 1 150px}
     .ic-pick>div>div {display:grid;grid-template-columns:1fr 1fr}
     .ic-seg {padding-inline:8px}
     .ic-figure {padding:10px 8px 2px}
-    .ic-hops {grid-template-columns:repeat(2,minmax(0,1fr));padding-inline:8px}
-    .ic-journey>header {flex-wrap:wrap}
   }
   @media(prefers-reduced-motion:reduce) {
     .ic-hop .ic-line,.ic-hop .ic-pulse {animation:none!important}

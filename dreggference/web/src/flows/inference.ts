@@ -33,11 +33,11 @@ const firstGroup: Step = {
 export const inference: Flow = {
   id: "inference",
   title: "Paid inference",
-  platform: "Bonsai 2B · Local fixture",
+  platform: "Bonsai 2B, local fixture",
   method: "PayWord",
   chapter: [21, "ch-purchase"],
   links: [["Buy inference", "buy"], ["Projection", "lab/roles/projection"], ["Auction proceeds", "protocol/market/fill"]],
-  environment: "15 Dec 2026 · Local ledger fixture · Bonsai 2B · Vulkan worker · Everyday80",
+  environment: "Recorded 15 Dec 2026 on a local ledger fixture: Bonsai 2B on a Vulkan worker, with Everyday80 parameters.",
   actors: ["Buyer", "Worker", "Supervisor", "Ledger"],
   runs: [
     {

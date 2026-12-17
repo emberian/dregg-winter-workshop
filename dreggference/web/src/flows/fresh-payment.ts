@@ -149,7 +149,7 @@ function inspect(root: HTMLElement, redeem: boolean, result: Awaited<ReturnType<
     const link = document.createElement("a");
     link.href = "data:application/octet-stream;base64," + bytesToBase64(bytes);
     link.download = "local-jspe-" + name + ".bin";
-    link.textContent = "Download " + name + " · " + bytes.length.toLocaleString("en-US") + " bytes ↓";
+    link.textContent = "Download " + name + " (" + bytes.length.toLocaleString("en-US") + " bytes) ↓";
     return link;
   };
   // A newly generated local payment is independent of the archived batch.
@@ -196,11 +196,11 @@ export function mountFreshPayment(root: HTMLElement): void {
     <label>Action<select><option value="send">Send from one note</option>
       <option value="redeem">Withdraw from two notes</option></select></label>
     <p data-example></p>
-    <label>Amount · 1 to 100 units<input type="text" inputmode="numeric" autocomplete="off" value="35"></label>
+    <label>Amount, 1 to 100 units<input type="text" inputmode="numeric" autocomplete="off" value="35"></label>
     <button class="primary" type="submit">Generate proof</button>
     <output aria-live="polite"></output>
     <div data-files></div>
-    <small>EVM JoinSplit · JSPE · Everyday80. The vault checks its own proof. This example has no chain state, delivery or settlement.</small>
+    <small>An EVM JoinSplit proof (JSPE, Everyday80), checked here as the vault checks it. No wallet, chain state or network is involved.</small>
   </form>`;
   const form = root.querySelector("form")!;
   const input = form.querySelector("input")!;
@@ -214,12 +214,12 @@ export function mountFreshPayment(root: HTMLElement): void {
   };
   const parse = () => (/^(?:[1-9]\d?|100)$/.test(input.value) ? BigInt(input.value) : null);
   const split = (n: bigint) => action.value === "redeem"
-    ? `${n} withdrawn · ${balance - n} in change`
-    : `${n} to the recipient · ${balance - n} in change`;
+    ? `${n} withdrawn, ${balance - n} in change`
+    : `${n} to the recipient, ${balance - n} in change`;
   function edit() {
     form.querySelector("[data-example]")!.textContent = action.value === "redeem"
-      ? "Combine two test notes worth 60 and 40 units. Withdraw to a fresh synthetic address and keep any change. This creates a local proof only."
-      : "Split a synthetic 100-unit note between a recipient and your change. Each run uses fresh keys in this tab. No wallet, real funds or network transaction.";
+      ? "Combine two test notes worth 60 and 40 units, withdraw to a fresh synthetic address and keep any change."
+      : "Split a synthetic 100-unit note between a recipient and your change, with fresh keys in this tab.";
     const amount = parse();
     files.replaceChildren();
     button.disabled = amount === null;

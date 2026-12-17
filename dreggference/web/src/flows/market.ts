@@ -34,11 +34,11 @@ const orders: Step[] = [
 export const market: Flow = {
   id: "market",
   title: "Sealed auction",
-  platform: "Pool5 · Local fixture",
+  platform: "Pool5, local fixture",
   method: "Settlement rules",
   chapter: [8.5, "sec-batch-auction"],
   links: [["Operator offers", "lab/roles/market"], ["Funded inference", "protocol/inference/full"]],
-  environment: "Pool5 · Local fixture · In-memory ledger · simulated passkeys",
+  environment: "A local fixture: Pool5 on an in-memory ledger, with simulated passkeys.",
   actors: ["Seller", "Pool5", "Buyer", "Workers"],
   runs: [
     {
