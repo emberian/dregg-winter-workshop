@@ -350,15 +350,62 @@ def zeroSalt : Bytes := List.replicate 32 0
 statement) and the chain digest of its records. -/
 def dirRootWords (commit : Bytes) (recs : List Bytes) : List W := Hr (leWords4 commit ++ chainDigest Hr zero4 recs)
 
+/-- **What a call's response is**, as a verifier holds it: the form its body is read in and what
+of it is revealed, in the call book's terms (the shape region `call_body` runs). -/
+inductive RespShape where
+  /-- A model API's streamed messages response (an event stream): the `model` of the first event
+  that has `message.model` and the `stop_reason` of the first that has `delta.stop_reason` shown as
+  `vm` and `vs`, the concatenated `delta.text` committed to `c` (`shape_model`). -/
+  | modelApi (vm vs : JVal) (c : Bytes)
+  /-- A response whose body is one JSON document, as a tool answers, nothing of it revealed
+  (`shape_json`). -/
+  | json
+
+/-- The form the shape reads the body in. -/
+def RespShape.form : RespShape → ResponseForm
+  | .modelApi .. => .eventStream
+  | .json => .json
+
+/-- The reveals the shape checks, in the relation's terms. -/
+def RespShape.reveals : RespShape → List Reveal
+  | .modelApi vm vs c => [.shownFirst [] pathModel vm, .shownFirst [] pathStop vs, .committedText [] pathText c]
+  | .json => []
+
+/-- What the verifier checks of the shape's revealed values: RFC 8259 numbers, byte
+serializations, a 32-byte commitment. -/
+def RespShape.Ok : RespShape → Prop
+  | .modelApi vm vs c => vm.NumsOk ∧ vs.NumsOk ∧ ByteRange (ser vm) ∧ ByteRange (ser vs) ∧ c.length = 32 ∧
+      ByteRange c
+  | .json => True
+
+/-- **The shape's part of the settled root**: for a model API the hash of the shown values'
+commitments under the zero salt and the answer's commitment, `H(H(vModel ‖ vStop) ‖ c)`; for a
+JSON document `H(0⁴ ‖ H([1, 0, 0, 0] ‖ 0⁴))` (`jsonShapeWords`). -/
+def RespShape.root : RespShape → List W
+  | .modelApi vm vs c =>
+    Hr (Hr (leWords4 (valueCommitBytes zeroSalt (ser vm)) ++ leWords4 (valueCommitBytes zeroSalt (ser vs))) ++
+      leWords4 c)
+  | .json => jsonShapeWords
+
 /-- **The settled root of a witnessed call**, as a verifier recomputes it from the statement's
 `sats_commit` and `cats_commit`, the response and request records, the layout blocks of the call
-template (`layoutBlocks`), the shown model and stop reason and the answer's commitment
+template (`layoutBlocks`) and the response's shape with its revealed values
 (`witnessed_call::call_settled_root`). -/
 def callRootWords (sats cats : Bytes) (respRecs reqRecs : List Bytes) (blocks : List (List W))
-    (vm vs : JVal) (c : Bytes) : List W :=
+    (shape : RespShape) : List W :=
   Hr (Hr (Hr (dirRootWords sats respRecs ++ dirRootWords cats reqRecs) ++ Text.chainDigest zero4 blocks) ++
-    Hr (Hr (leWords4 (valueCommitBytes zeroSalt (ser vm)) ++ leWords4 (valueCommitBytes zeroSalt (ser vs))) ++
-      leWords4 c))
+    shape.root)
+
+/-- **A model API's root is the one it was before shapes**: for every statement commitments,
+records, layout and revealed values, the root of a `modelApi` shape is
+`H(H(H(respRoot ‖ reqRoot) ‖ layoutDigest) ‖ H(H(vModel ‖ vStop) ‖ c))`, the formula
+`witnessed_call::call_settled_root` computed for every model-API call. -/
+theorem callRootWords_modelApi (sats cats : Bytes) (respRecs reqRecs : List Bytes) (blocks : List (List W))
+    (vm vs : JVal) (c : Bytes) :
+    callRootWords sats cats respRecs reqRecs blocks (.modelApi vm vs c) =
+      Hr (Hr (Hr (dirRootWords sats respRecs ++ dirRootWords cats reqRecs) ++ Text.chainDigest zero4 blocks) ++
+        Hr (Hr (leWords4 (valueCommitBytes zeroSalt (ser vm)) ++ leWords4 (valueCommitBytes zeroSalt (ser vs))) ++
+          leWords4 c)) := rfl
 
 theorem leWords4_length (b : Bytes) : (leWords4 b).length = 4 := by simp [leWords4]
 
@@ -417,15 +464,19 @@ theorem shown_pins (hvc : ¬ VcCollision) (salt v x : Bytes) (hsl : salt.length 
   have e4 := Run.toU8_inj (Run.byteRange_append hsb hv) (Run.byteRange_append hz hx) e3
   exact List.append_inj e4 (by rw [hsl]; rfl)
 
+theorem digestAt_length (mem : Heap) (p : BitVec 64) : (digestAt mem p).length = 4 := rfl
+
+theorem shape_root_length : ∀ shape : RespShape, shape.root.length = 4
+  | .modelApi .. => Hr_length _
+  | .json => Hr_length _
+
 /-! ## 7. The theorem -/
 
-/-- **What a verifier holds of one witnessed call** beside the proof: the shown values and the
-answer's commitment, the public lengths of the template's hidden holes and credentials, the parsed
+/-- **What a verifier holds of one witnessed call** beside the proof: the response's shape with its
+revealed values, the public lengths of the template's hidden holes and credentials, the parsed
 statement and the response commitment it signs, the server certificate's key hash, the records. -/
 structure CallCheck where
-  vm : JVal
-  vs : JVal
-  c : Bytes
+  shape : RespShape
   bodyLens : Nat → Nat
   credLens : Nat → Nat
   sh : PqTlsn.Spec.Wire.Shared
@@ -442,14 +493,14 @@ def CallCheck.pieces (inst : CallInstance) (d : CallCheck) : List RPiece :=
 /-- The settled root the verifier recomputes (`callRootWords`). -/
 def CallCheck.root (inst : CallInstance) (d : CallCheck) : List W :=
   callRootWords (ofU8 d.sh.core.satsCommit) (ofU8 d.sh.core.catsCommit) d.respRecs d.reqRecs
-    (layoutBlocks inst.template.holes (d.pieces inst)) d.vm d.vs d.c
+    (layoutBlocks inst.template.holes (d.pieces inst)) d.shape
 
 /-- **What the verifier checks on public data**, beside the settled root.
-* The template and the reveals: the response is an event stream with the three reveals the call
-  book makes (`model` shown as `vm`, `stop_reason` shown as `vs`, the answer committed to `c`);
-  the shown values have RFC 8259 numbers and byte serializations; the commitment is 32 bytes; the
-  template's layout with the public lengths passes `RequestRegions.LayoutOk` and `ViewOk`; the
-  body template's numbers and keys are canonical.
+* The template and the reveals: the response's form and reveals are the shape's (`RespShape.form`,
+  `RespShape.reveals`: for a model API an event stream with `model` shown as `vm`, `stop_reason`
+  shown as `vs` and the answer committed to `c`; for a JSON document none); the shape's values
+  pass `RespShape.Ok`; the template's layout with the public lengths passes
+  `RequestRegions.LayoutOk` and `ViewOk`; the body template's numbers and keys are canonical.
 * The statement, with pqtlsn's functions: `PqTlsn.Spec.Wire.parse` of the signed bytes (whose
   signatures `verify_signed_statement` checks natively) is a shared statement with a relayed
   release over `TLS_CHACHA20_POLY1305_SHA256`, 32-byte secret commitments, and the server's
@@ -457,9 +508,7 @@ def CallCheck.root (inst : CallInstance) (d : CallCheck) : List W :=
 * The records: pqtlsn's record commitments equal the statement's, and each record is in the
   bounds `witnessed_call::split_record` checks. -/
 def CallCheck.Ok (inst : CallInstance) (d : CallCheck) : Prop :=
-  inst.form = .eventStream ∧
-  inst.reveals = [.shownFirst [] pathModel d.vm, .shownFirst [] pathStop d.vs, .committedText [] pathText d.c] ∧
-  d.vm.NumsOk ∧ d.vs.NumsOk ∧ ByteRange (ser d.vm) ∧ ByteRange (ser d.vs) ∧ d.c.length = 32 ∧ ByteRange d.c ∧
+  inst.form = d.shape.form ∧ inst.reveals = d.shape.reveals ∧ d.shape.Ok ∧
   LayoutOk (d.pieces inst) ∧ (∀ i ∈ skelHoles inst.template.body.skel, ViewOk inst.template.holes i) ∧
   inst.template.body.NumsOk ∧ inst.template.body.KeysDistinct ∧
   PqTlsn.Spec.Wire.parse (toU8 inst.statement) = some (.shared d.sh) ∧
@@ -473,7 +522,9 @@ def CallCheck.Ok (inst : CallInstance) (d : CallCheck) : Prop :=
     some d.respCommit ∧
   (∀ r ∈ d.reqRecs, RecOk r) ∧ ∀ r ∈ d.respRecs, RecOk r
 
-/-- **What `call_body` establishes, with the root the verifier recomputes, is a witnessed call.**
+/-- **What `call_body` establishes, with the root the verifier recomputes, is a witnessed call**,
+for every shape: the shape region whose facts the run gives (`ModelFacts` or `JsonFacts`) is the
+verifier's, since the two roots differ unless the sponge has a preimage of zero.
 For every instance and every verifier-side data `d` that passes the verifier's checks
 (`CallCheck.Ok`), a heap on which the tables hold and `call_body`'s facts hold of the advice `a`
 and the returned record `ret` (`CallFacts`, from `callBook_sound` or, in a run, from each call of
@@ -482,8 +533,8 @@ and the returned record `ret` (`CallFacts`, from `callBook_sound` or, in a run, 
 theorem holds_of_facts (inst : CallInstance) (d : CallCheck) (hd : d.Ok inst) (mem : Heap) (a ret : BitVec 64)
     (hcall : Tables mem ∧ CallFacts mem a ret) (hroot : digestAt mem ret = d.root inst) :
     (∃ w, Holds realPrimitives inst w) ∨ SpongeBreak ∨ VcCollision := by
-  obtain ⟨vm, vs, c, bodyLens, credLens, sh, respCommit, spki, reqRecs, respRecs⟩ := d
-  obtain ⟨hform, hrev, hvm, hvs, hvmb, hvsb, hc, hcr, hok, hviews, hnums, hkeys, hparse, hrel, hsuite, hlen1,
+  obtain ⟨shape, bodyLens, credLens, sh, respCommit, spki, reqRecs, respRecs⟩ := d
+  obtain ⟨hform, hrev, hshOk, hok, hviews, hnums, hkeys, hparse, hrel, hsuite, hlen1,
     hlen2, hspki, hsrv, hst, hsn, hreqC, hrespC, hrecs1, hrecs2⟩ := hd
   have hlen : sh.core.satsCommit.length = 32 ∧ sh.core.catsCommit.length = 32 := ⟨hlen1, hlen2⟩
   have hrecs : (∀ r ∈ reqRecs, RecOk r) ∧ ∀ r ∈ respRecs, RecOk r := ⟨hrecs1, hrecs2⟩
@@ -494,11 +545,11 @@ theorem holds_of_facts (inst : CallInstance) (d : CallCheck) (hd : d.Ok inst) (m
   by_cases hvc : VcCollision
   · exact Or.inr (Or.inr hvc)
   refine Or.inl ?_
-  obtain ⟨⟨htab, htab2⟩, rr, rq, hrr, hrq, hchk, hslen, hra, hent, _, _, hret⟩ := hcall
-  -- the root pins the directions' roots, the layout's digest and the revealed words
+  obtain ⟨⟨htab, htab2⟩, rr, rq, sp, hrr, hrq, hchk, hslen, hra, hshape, hret⟩ := hcall
+  -- the root pins the directions' roots, the layout's digest and the shape's root
   rw [hret] at hroot
   unfold callRootWords at hroot
-  obtain ⟨h1, hRW⟩ := hr_pair hno (Hr_length _) (Hr_length _) (Hr_length _) (Hr_length _) hroot
+  obtain ⟨h1, hRW⟩ := hr_pair hno (Hr_length _) (digestAt_length _ _) (Hr_length _) (shape_root_length _) hroot
   obtain ⟨hD, hLay⟩ := hr_pair hno (Hr_length _) rfl (Hr_length _) (textChain_length _) h1
   obtain ⟨hDr, hDq⟩ := hr_pair hno rfl rfl (Hr_length _) (Hr_length _) hD
   -- the response direction
@@ -531,39 +582,73 @@ theorem holds_of_facts (inst : CallInstance) (d : CallCheck) (hd : d.Ok inst) (m
     have hq := congrArg List.head? hlay
     simp only [layoutBlocksAt, layoutBlocks, List.head?_cons, Option.some.injEq, quad, List.cons.injEq] at hq
     rw [hq.2.1, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by have := hok.2.1; omega)]
-  -- the response and its reveals
-
-  obtain ⟨hR1, hR2⟩ := hr_pair hno (Hr_length _) rfl (Hr_length _) (leWords4_length _) hRW
-  unfold shownWords at hR1
-  obtain ⟨hS1, hS2⟩ := hr_pair hno (leWords4_length _) (leWords4_length _) (leWords4_length _)
-    (leWords4_length _) hR1
-  obtain ⟨_, hsm⟩ := shown_pins hvc _ _ _ (streamBytes_length _ _ _ _) (streamBytes_byteRange _ _ _ _)
-    (streamBytes_byteRange _ _ _ _) hvmb hS1
-  obtain ⟨_, hss⟩ := shown_pins hvc _ _ _ (streamBytes_length _ _ _ _) (streamBytes_byteRange _ _ _ _)
-    (streamBytes_byteRange _ _ _ _) hvsb hS2
-  obtain ⟨resp, doc, hread, hst200, hview, hreveals⟩ := Resp.reveals_of_entry callStreamIds mem _ _ 0#64 hent
-    htab htab2 vm vs hvm hvs c hc hcr hsm.symm hss.symm hR2
+  -- the response and its reveals, by the shape
+  have hresp : ∃ (salts : Nat → Bytes) (resp : HttpResponse) (doc : JVal),
+      readResponse (streamBytes mem (mem (mem (a + 1#64)).2).1 0 (mem (mem (a + 1#64)).2).2.toNat) = some resp ∧
+      resp.status = 200 ∧ responseView inst.form resp.body = some doc ∧
+      ∀ k (h : k < inst.reveals.length), RevealHolds realPrimitives doc (salts k) (inst.reveals.get ⟨k, h⟩) := by
+    rcases hshape with hm | hj
+    · obtain ⟨hent, _, _, hsw⟩ := hm
+      rw [hsw] at hRW
+      cases shape with
+      | json =>
+        exfalso
+        simp only [RespShape.root] at hRW
+        unfold jsonShapeWords revealWords at hRW
+        obtain ⟨h0, _⟩ := hr_pair hno (Hr_length _) rfl rfl (Hr_length _) hRW
+        exact hr_nz hno (by simp [shownWords, leWords4_length]) h0
+      | modelApi vm vs c =>
+        obtain ⟨hvm, hvs, hvmb, hvsb, hc, hcr⟩ := hshOk
+        simp only [RespShape.root] at hRW
+        unfold revealWords at hRW
+        obtain ⟨hR1, hR2⟩ := hr_pair hno (Hr_length _) rfl (Hr_length _) (leWords4_length _) hRW
+        unfold shownWords at hR1
+        obtain ⟨hS1, hS2⟩ := hr_pair hno (leWords4_length _) (leWords4_length _) (leWords4_length _)
+          (leWords4_length _) hR1
+        obtain ⟨_, hsm⟩ := shown_pins hvc _ _ _ (streamBytes_length _ _ _ _) (streamBytes_byteRange _ _ _ _)
+          (streamBytes_byteRange _ _ _ _) hvmb hS1
+        obtain ⟨_, hss⟩ := shown_pins hvc _ _ _ (streamBytes_length _ _ _ _) (streamBytes_byteRange _ _ _ _)
+          (streamBytes_byteRange _ _ _ _) hvsb hS2
+        obtain ⟨resp, doc, hread, hst200, hview, hreveals⟩ := Resp.reveals_of_entry callStreamIds mem _ _ 0#64 hent
+          htab htab2 vm vs hvm hvs c hc hcr hsm.symm hss.symm hR2
+        refine ⟨fun _ => streamBytes mem (mem ((mem ((mem (a + 1#64)).2 + 2#64)).2 + BitVec.ofNat 64 (2 + 2))).2 0 32,
+          resp, doc, hread, hst200, by rw [hform]; exact hview, ?_⟩
+        intro k hk
+        have hk3 : k < 3 := by rw [hrev] at hk; exact hk
+        obtain ⟨hM, hS, hT⟩ := hreveals (streamBytes mem (mem ((mem ((mem (a + 1#64)).2 + 2#64)).2 +
+            BitVec.ofNat 64 (2 + 2))).2 0 32)
+        rw [List.get_eq_getElem]
+        simp only [hrev, RespShape.reveals]
+        match k, hk3 with
+        | 0, _ => exact hM
+        | 1, _ => exact hS
+        | 2, _ => exact hT
+    · obtain ⟨hent, hsw⟩ := hj
+      rw [hsw] at hRW
+      cases shape with
+      | modelApi vm vs c =>
+        exfalso
+        simp only [RespShape.root] at hRW
+        unfold jsonShapeWords at hRW
+        obtain ⟨h0, _⟩ := hr_pair hno rfl (Hr_length _) (Hr_length _) (leWords4_length _) hRW
+        exact hr_nz hno (by simp [leWords4_length]) h0.symm
+      | json =>
+        obtain ⟨resp, hread, hst200, doc, _, hview⟩ := hent htab htab2
+        refine ⟨fun _ => [], resp, doc, hread, hst200, by rw [hform]; exact hview, ?_⟩
+        intro k hk
+        rw [hrev] at hk
+        exact absurd hk (Nat.not_lt_zero _)
+  obtain ⟨salts, resp, doc, hread, hst200, hview, hreveals⟩ := hresp
   rw [hra] at hread
   -- the witness
-  refine ⟨CallWitness.mk spki reqRecs respRecs sq sr σ salt cred (fun _ => streamBytes mem
-      (mem ((mem ((mem (a + 1#64)).2 + 2#64)).2 + BitVec.ofNat 64 (2 + 2))).2 0 32),
+  refine ⟨CallWitness.mk spki reqRecs respRecs sq sr σ salt cred salts,
     sh, respCommit, hst, hsn, ⟨hspki, hsq.2, hsr.2, fun r hr => (hrecs.1 r hr).2.2, fun r hr => (hrecs.2 r hr).2.2⟩,
     hparse, hrel, hsuite, hsrv, hreqC, hcatsEq, fun i hi => hholes i ((mem_skelHoles i _).mpr hi), hcred, hnums,
-    hkeys, ⟨_, hRecsQ ▸ happQ, ?_⟩, hrespC, hsatsEq, _, resp, doc, hRecsR ▸ happR, hread, hst200,
-    by rw [hform]; exact hview, ?_⟩
-  · show streamBytes mem _ 0 _ = _
-    rw [hslen, hN]
-    exact hreq
-  · intro k hk
-    have hk3 : k < 3 := by rw [hrev] at hk; exact hk
-    obtain ⟨hM, hS, hT⟩ := hreveals (streamBytes mem (mem ((mem ((mem (a + 1#64)).2 + 2#64)).2 +
-        BitVec.ofNat 64 (2 + 2))).2 0 32)
-    rw [List.get_eq_getElem]
-    simp only [hrev]
-    match k, hk3 with
-    | 0, _ => exact hM
-    | 1, _ => exact hS
-    | 2, _ => exact hT
+    hkeys, ⟨_, hRecsQ ▸ happQ, ?_⟩, hrespC, hsatsEq, _, resp, doc, hRecsR ▸ happR, hread, hst200, hview,
+    hreveals⟩
+  show streamBytes mem _ 0 _ = _
+  rw [hslen, hN]
+  exact hreq
 
 /-- **A verified proof of the call book is a witnessed call.** For every instance and verifier-side
 data that pass the verifier's checks (`CallCheck.Ok`), and every accepted proof of `callBook` whose
@@ -589,4 +674,5 @@ end PanZk.WitnessedCall.Call
 
 
 #assert_std_axioms PanZk.WitnessedCall.Call.call_holds PanZk.WitnessedCall.Call.holds_of_facts PanZk.WitnessedCall.Call.chainDigest_pins
+  PanZk.WitnessedCall.Call.callRootWords_modelApi
   PanZk.WitnessedCall.Call.layout_pins PanZk.WitnessedCall.Call.fold_pins

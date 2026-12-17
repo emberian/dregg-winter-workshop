@@ -124,7 +124,7 @@ theorem reveals_of_entry (s : StreamIds) (mem : Heap) (ra pub ret : BitVec 64) (
         RevealHolds realPrimitives doc
           (streamBytes mem (mem ((mem (ra + 2#64)).2 + BitVec.ofNat 64 (2 + 2))).2 0 32)
           (.committedText [] pathText c) := by
-  obtain ⟨resp, xs, hread, hst, hnums, hview, hrevs⟩ := h htab htab2
+  obtain ⟨resp, hread, hst, xs, hnums, hview, hrevs⟩ := h htab htab2
   simp only [StreamIds.revs, RevsOk, RevOk] at hrevs
   obtain ⟨⟨w1, hw1, hs1⟩, ⟨w2, hw2, hs2⟩, ⟨hu, hb, hw3⟩, _⟩ := hrevs
   simp only [BitVec.add_zero] at hs1

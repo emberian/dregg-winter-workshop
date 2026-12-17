@@ -90,14 +90,16 @@ theorem keyPath_text : keyPath s.fkText = pathText := rfl
 
 end StreamIds
 
-/-- `resp_check` on `(ra, pub)`. The advice `ra`: `(plaintext cell, plaintext length)`,
-`(reason length, header list cell)`, `(chunk list cell, body advice cell)`. With the string
-automaton's table at cell `0` and the second automaton's at `table2Base` (anchored by the book's
-entry: a row-0 call is a region's first activation, so a region called once per call of a run
-cannot make it), reads the status line `HTTP/1.1 200 ` with a printable reason, the header lines (`http_hdr`), the
-chunks into the body stream the body advice names, from its offset `0` (`http_chunk`), requires
-that they end where the plaintext ends, and checks the body and its reveals (`resp_body`). -/
-def entryProg (s : StreamIds) : SemM (W .u64) := do
+/-- A response check's entry on `(ra, pub)`, calling the body region `bodyId`. The advice `ra`:
+`(plaintext cell, plaintext length)`, `(reason length, header list cell)`, `(chunk list cell, body
+advice cell)`. With the string automaton's table at cell `0` and the second automaton's at
+`table2Base` (anchored by the book's entry: a row-0 call is a region's first activation, so a
+region called once per call of a run cannot make it), reads the status line `HTTP/1.1 200 ` with a
+printable reason, the header lines (`http_hdr`), the chunks into the body stream the body advice
+names, from its offset `0` (`http_chunk`), requires that they end where the plaintext ends, and
+checks the body and its reveals in the body region on `(body advice, pub)`: `resp_body` for the
+event stream (`resp_check`), `resp_body_json` for one JSON document (`resp_check_json`). -/
+def entryProg (s : StreamIds) (bodyId : Nat) : SemM (W .u64) := do
   let ra ← arg0W
   let pub ← arg1W
   let z ← constW 0#64
@@ -127,11 +129,15 @@ def entryProg (s : StreamIds) : SemM (W .u64) := do
   let cid ← constW (BitVec.ofNat 64 s.chunkId)
   let cend ← callW cid a2.1 hend [a0.1, b0.1, tb2, b0.2]
   requireEqW cend a0.2
-  let bid ← constW (BitVec.ofNat 64 s.bodyId)
+  let bid ← constW (BitVec.ofNat 64 bodyId)
   let _ ← callW bid a2.2 pub [z, tb2]
   pure z
 
-def entrySrc (s : StreamIds) : SemSrc := SemM.region s.entry "resp_check" 1 (entryProg s)
+/-- The entry `name` at region `id`, calling the body region `bodyId`. -/
+def entrySrcAt (id : Nat) (name : String) (s : StreamIds) (bodyId : Nat) : SemSrc :=
+  SemM.region id name 1 (entryProg s bodyId)
+
+def entrySrc (s : StreamIds) : SemSrc := entrySrcAt s.entry "resp_check" s s.bodyId
 
 /-- The response's own regions, in id order from `s.base`. -/
 def StreamIds.srcs (s : StreamIds) : List SemSrc :=
@@ -145,15 +151,42 @@ def StreamIds.srcs (s : StreamIds) : List SemSrc :=
     bodySrc s.bodyId s.body s.revs, hexSrc s.hexId, hdrSrc s.tx s.hdrId,
     chunkSrc s.tx s.hexId s.body.copy s.chunkId, lexSrc s.cpId s.lexId, cpSrc s.cpId]
 
+/-- What a body region establishes of the body bytes, the body advice cell and the public cell. -/
+abbrev BodyProp := Bytes → Heap → BitVec 64 → BitVec 64 → Prop
+
+/-- A body region's contract on `(adv, pub)`, carried `[tb, tb2]`: given the two tables, `P` holds
+of the body the advice cell `adv` names (`(stream cell, length)`). -/
+def bodyFormC (P : BodyProp) : RegionContract
+  | mem, adv, pub, [tb, tb2], _ => TableOk mem tb → TableFor respStep mem tb2 →
+      P (streamBytes mem (mem adv).1 0 (mem adv).2.toNat) mem adv pub
+  | _, _, _, _, _ => True
+
+/-- What `resp_body` establishes of an event-stream body: its view is an array of values with
+RFC 8259 numbers, and every reveal holds of it with the cells at `pub`. -/
+def streamP (revs : List Rev) : BodyProp := fun body mem adv pub =>
+  ∃ xs : JList, xs.NumsOk ∧ responseView .eventStream body = some (.arr xs) ∧ RevsOk mem xs adv pub 0 revs
+
+theorem bodyC_eq (revs : List Rev) : bodyC revs = bodyFormC (streamP revs) := by
+  funext mem adv pub cs ret
+  match cs with
+  | [] => rfl
+  | [_] => rfl
+  | [_, _] => rfl
+  | _ :: _ :: _ :: _ => rfl
+
+/-- What a response check's entry establishes, given the two tables: the plaintext at the advice is
+one whole HTTP/1.1 response with status 200 that `readResponse` reads, and the body region's `P`
+holds of its body, the body advice cell and `pub`. -/
+def entryFormC (P : BodyProp) : RegionContract
+  | mem, ra, pub, [], _ => TableOk mem 0#64 → TableFor respStep mem table2Base → ∃ resp : HttpResponse,
+      readResponse (streamBytes mem (mem ra).1 0 (mem ra).2.toNat) = some resp ∧ resp.status = 200 ∧
+      P resp.body mem (mem (ra + 2#64)).2 pub
+  | _, _, _, _, _ => True
+
 /-- What a run of `resp_check` establishes, given the two tables: the plaintext at the advice is
 one whole HTTP/1.1 response with status 200 that `readResponse` reads, its body's view is an array
 of values, and every reveal holds of it with the cells at `pub`. -/
-def entryC (s : StreamIds) : RegionContract
-  | mem, ra, pub, [], _ => TableOk mem 0#64 → TableFor respStep mem table2Base → ∃ (resp : HttpResponse) (xs : JList),
-      readResponse (streamBytes mem (mem ra).1 0 (mem ra).2.toNat) = some resp ∧ resp.status = 200 ∧
-      xs.NumsOk ∧ responseView .eventStream resp.body = some (.arr xs) ∧
-      RevsOk mem xs (mem (ra + 2#64)).2 pub 0 s.revs
-  | _, _, _, _, _ => True
+def entryC (s : StreamIds) : RegionContract := entryFormC (streamP s.revs)
 
 /-- A book's contract table gives the response regions, the string regions and the value
 commitment their contracts at the ids `s` names. -/
@@ -183,18 +216,22 @@ structure StreamIds.Agrees (s : StreamIds) (C : Nat → RegionContract) : Prop w
   cp : C s.cpId = cpC
 
 set_option maxRecDepth 8000 in
-/-- **`resp_check` satisfies `entryC`**, in any book whose contract table agrees with the
-response regions at the ids `s` names. -/
-theorem entry_satisfies (book : SemBook) (s : StreamIds) (hs : s.Small) (C : BookContracts book)
-    (hC : s.Agrees C) (sponge : SpongeRel) : RegionSatisfiesContract book sponge C (entrySrc s) := by
+/-- **A response check's entry satisfies `entryFormC P`**, at any id `id` of any book whose
+contract table gives it that contract, the body region `bodyId` the contract `bodyFormC P`, and
+the string, header and chunk regions their contracts at the ids `s` names. -/
+theorem entryAt_satisfies (book : SemBook) (s : StreamIds) (hs : s.Small) (C : BookContracts book)
+    (htxa : s.tx.Agrees C) (hChdr : C s.hdrId = hdrC) (hCchunk : C s.chunkId = chunkC)
+    (id : Nat) (name : String) (bodyId : Nat) (hbid : bodyId < 2 ^ 64) (P : BodyProp)
+    (hCe : C id = entryFormC P) (hCb : C bodyId = bodyFormC P) (sponge : SpongeRel) :
+    RegionSatisfiesContract book sponge C (entrySrcAt id name s bodyId) := by
   obtain ⟨⟨htxp, _, _⟩, _, hsb⟩ := hs
   have hHd : (BitVec.ofNat 64 s.hdrId).toNat = s.hdrId := toNat_id _ (by unfold StreamIds.hdrId; omega)
   have hCh : (BitVec.ofNat 64 s.chunkId).toNat = s.chunkId := toNat_id _ (by unfold StreamIds.chunkId; omega)
-  have hBd : (BitVec.ofNat 64 s.bodyId).toNat = s.bodyId := toNat_id _ (by unfold StreamIds.bodyId; omega)
-  unfold entrySrc
-  refine regionSatisfiesContract_of_bwp0 book sponge C s.entry "resp_check" 1 (entryProg s) ?_
+  have hBd : (BitVec.ofNat 64 bodyId).toNat = bodyId := toNat_id _ hbid
+  unfold entrySrcAt
+  refine regionSatisfiesContract_of_bwp0 book sponge C id name 1 (entryProg s bodyId) ?_
   intro mem a0 a1 V es₁ h0 h1
-  rw [hC.entry]
+  rw [hCe]
   by_cases ht : TableOk mem 0#64 ∧ TableFor respStep mem table2Base
   case neg => exact ⟨fun _ _ _ _ _ _ h1' h2' => absurd ⟨h1', h2'⟩ ht⟩
   obtain ⟨htab, htab2⟩ := ht
@@ -233,7 +270,7 @@ theorem entry_satisfies (book : SemBook) (s : StreamIds) (hs : s.Small) (C : Boo
   intro _ n13 _ _ ⟨hn13, _, hreqSt⟩
   refine (SemBWP.of_semWP (wp_constW _)).step ?_
   intro k13 n14 _ _ ⟨hn14, hk13, _, hk13v⟩
-  refine (bwp_scanOkW s.tx htxp hC.tx.1 strScanStep strScanStep_lt 14 (by decide) (by omega)
+  refine (bwp_scanOkW s.tx htxp htxa.1 strScanStep strScanStep_lt 14 (by decide) (by omega)
     (by omega) (by omega) (by omega) (by rw [hzv]; exact htab)).step ?_
   intro okR n15 _ _ ⟨hn15, hokR, hokRv⟩
   refine (SemBWP.of_semWP (wp_requireW (by omega))).step ?_
@@ -281,7 +318,7 @@ theorem entry_satisfies (book : SemBook) (s : StreamIds) (hs : s.Small) (C : Boo
   intro _ n31 _ _ ⟨hn31, _, hbT, _⟩
   refine SemBWP.pure (fun _ _ _ => ?_)
   -- the contract
-  simp only [entryC]
+  simp only [entryFormC]
   intro _ _
   simp only [h0] at hc00v hc01v hr1v hr2v
   rw [hr1v] at hc10v hc11v
@@ -313,7 +350,7 @@ theorem entry_satisfies (book : SemBook) (s : StreamIds) (hs : s.Small) (C : Boo
     omega
   -- the header lines
   have hh := hhT rfl rfl
-  simp only [hhidv, hHd, hC.hdr, hdrC, List.map_cons, List.map_nil, hc00v, hzv, htb2v, hc11v] at hh
+  simp only [hhidv, hHd, hChdr, hdrC, List.map_cons, List.map_nil, hc00v, hzv, htb2v, hc11v] at hh
   obtain ⟨hs, hhs, hle1, hlt1, hb1, hfcl, hfte⟩ := hh htab htab2
   obtain ⟨te, hte, hch⟩ := hfte trivial
   rw [hp2N] at hle1
@@ -321,7 +358,7 @@ theorem entry_satisfies (book : SemBook) (s : StreamIds) (hs : s.Small) (C : Boo
   -- the chunks
   have hcb0 : (mem ((mem (a0 + 2#64)).1 + 1#64)).2 = 0#64 := by rw [← hcb1v, hcb0eq rfl, hzv]
   have hc := hcT rfl rfl
-  simp only [hcidv, hCh, hC.chunk, chunkC, List.map_cons, List.map_nil, hc00v, hb00v, hb01v, htb2v,
+  simp only [hcidv, hCh, hCchunk, chunkC, List.map_cons, List.map_nil, hc00v, hb00v, hb01v, htb2v,
     hc20v] at hc
   obtain ⟨cs, zl, hcs, hz13, hz0, hle2, hlt2, hb2, _, hbb⟩ := hc htab2
   rw [hcb0, show (0#64 : BitVec 64).toNat = 0 from rfl, Nat.sub_zero] at hbb
@@ -342,16 +379,21 @@ theorem entry_satisfies (book : SemBook) (s : StreamIds) (hs : s.Small) (C : Boo
   rw [← hplain, hPB] at hread
   -- the body
   have hb := hbT rfl rfl
-  simp only [hbidv, hBd, hC.body, bodyC, List.map_cons, List.map_nil, hzv, htb2v, hc21v, h1] at hb
-  obtain ⟨xs, hnums, hview, hrevs⟩ := hb htab htab2
-  refine ⟨_, xs, hread, rfl, hnums, ?_, by rw [← hr2v] at hrevs ⊢; simpa [hr2v] using hrevs⟩
-  show responseView .eventStream (cs.flatMap (·.2)) = some (.arr xs)
+  simp only [hbidv, hBd, hCb, bodyFormC, List.map_cons, List.map_nil, hzv, htb2v, hc21v, h1] at hb
+  have hP := hb htab htab2
+  refine ⟨_, hread, rfl, ?_⟩
+  show P (cs.flatMap (·.2)) mem (mem (a0 + 2#64)).2 a1
   rw [← hbb]
-  first
-    | exact hview
-    | (have hmem : mem (mem (a0 + 2#64)).2 = (V b0.1.id, V b0.2.id) := by rw [hb00v, hb01v]
-       rw [hmem] at hview; exact hview)
+  exact hP
+
+/-- **`resp_check` satisfies `entryC`**, in any book whose contract table agrees with the
+response regions at the ids `s` names. -/
+theorem entry_satisfies (book : SemBook) (s : StreamIds) (hs : s.Small) (C : BookContracts book)
+    (hC : s.Agrees C) (sponge : SpongeRel) : RegionSatisfiesContract book sponge C (entrySrc s) :=
+  entryAt_satisfies book s hs C hC.tx hC.hdr hC.chunk s.entry "resp_check" s.bodyId
+    (by have := hs.2.2; unfold StreamIds.bodyId; omega) (streamP s.revs) hC.entry
+    (by rw [hC.body, bodyC_eq]) sponge
 
 end PanZk.WitnessedCall.Resp
 
-#assert_std_axioms PanZk.WitnessedCall.Resp.entry_satisfies
+#assert_std_axioms PanZk.WitnessedCall.Resp.entry_satisfies PanZk.WitnessedCall.Resp.entryAt_satisfies
