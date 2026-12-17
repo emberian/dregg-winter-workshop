@@ -39,7 +39,11 @@ pub(crate) struct Arena {
     eq: Vec<u32>,
     /// The first handle of the monomial table over `x[b .. b + n]` at `b * (MONO_BITS + 1) + n`.
     mono: Vec<u32>,
+    /// Values the compiled code kept (`Ops.keep`: lane weights) under their eight key words.
+    kept: Memo,
 }
+
+type Memo = std::collections::HashMap<[u64; 8], u64, std::hash::BuildHasherDefault<std::hash::DefaultHasher>>;
 
 impl Arena {
     fn push(&mut self, e: E) -> u64 {
@@ -194,6 +198,17 @@ unsafe extern "C" fn sp_mono(cx: u64, b: u64, n: u64, i: u64) -> u64 {
     unsafe { arena(cx) }.mono(b, n, i)
 }
 #[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn sp_look(cx: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64) -> u64 {
+    unsafe { arena(cx) }.kept.get(&[a, b, c, d, e, f, g, h]).copied().unwrap_or(u64::MAX)
+}
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn sp_keep(cx: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, v: u64) -> u64 {
+    unsafe { arena(cx) }.kept.insert([a, b, c, d, e, f, g, h], v);
+    v
+}
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sp_word(cx: u64, i: u64) -> u64 {
     unsafe { arena(cx) }.words.get(i as usize).copied().unwrap_or(0)
 }
@@ -221,6 +236,7 @@ pub(crate) fn evaluate(arena: &mut Arena, key: &[u64], coords: &[E], ladders: La
     arena.eq.resize(arena.coords * (EQ_BITS as usize + 1), NONE);
     arena.mono.clear();
     arena.mono.resize(arena.coords * (MONO_BITS as usize + 1), NONE);
+    arena.kept.clear();
     let nq = coords.len() as u64;
     let cx = arena as *mut Arena as usize as u64;
     // SAFETY: the compiled code reaches the arena only through the operations above, each
