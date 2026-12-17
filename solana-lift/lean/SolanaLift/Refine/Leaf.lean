@@ -31,7 +31,7 @@ theorem relation_runs_on_svm {s x t : List Word} (rel : Relation transferStep po
       (MainnetBench.scenarioVm rc.trj.image rc.trj.prog b cu r2) sv) :
     ∃ sv', Svm.run (rc.loaded.toProgram f) h sv env = .exit sv' env ∧
       sv'.getReg 0 = 0 ∧ ∃ r, sv'.mem.input = #[r] ∧ Input n r.data t x := by
-  obtain ⟨out, run, r0, -, post, -⟩ :=
+  obtain ⟨out, run, r0, -, -, post, -⟩ :=
     relation_executes rel rc.trj ser defaultSyscallHandler cu 0 budget r2
   obtain ⟨sv', hrun, hs'⟩ :=
     runRefinesWithoutSyscalls rc.trj.prog _ h _ _ out sv env rc.progRel start run
