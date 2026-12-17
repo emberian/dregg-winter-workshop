@@ -114,6 +114,43 @@ def deepWitness (U : Update) (v v' : Nat) : List UInt64 × List UInt64 :=
   let post := build w 16 0 U.levels (leafNode U.leaf v')
   (leWords (rootOf pre) ++ leWords (rootOf post) ++ limbs v ++ limbs v', sec)
 
+/-! ## The token's account at mainnet depth
+
+A transfer leaves WETH9's nonce, balance and code as they are and replaces its storage root.
+`acctDeep` is that account update under seven full branches of the state trie (mainnet holds
+some 300 million accounts), at the trie key of WETH9's mainnet address, with its code hash. -/
+
+/-- WETH9's mainnet address. -/
+def weth9Address : Raw :=
+  [0xC0, 0x2a, 0xaA, 0x39, 0xb2, 0x23, 0xFE, 0x8D, 0x0A, 0x0e, 0x5C, 0x4F, 0x27, 0xeA, 0xD9, 0x08,
+    0x3C, 0x75, 0x6C, 0xc2]
+
+/-- The state-trie key of an address: the nibbles of its Keccak-256. -/
+def addrKey (a : Raw) : List Nat := (Trie.nibbles (kec a)).map (·.toNat)
+
+def acctDeep : AcctUpdate :=
+  { levels := ((addrKey weth9Address).take 7).map fun i => .branch i (List.replicate 16 true),
+    leaf := (addrKey weth9Address).drop 7,
+    acct := ⟨1, 2900000 * 10 ^ 18, Trie.word 0xd0a06b12ac47863b5c7be4185c2deaad1c61557033f56c7d4ea74429cbb25e23⟩ }
+
+set_option maxRecDepth 100000 in
+theorem acctDeep_ok : acctDeep.ok = true := by decide +kernel
+
+set_option maxRecDepth 100000 in
+theorem acctDeep_key : acctDeep.key = addrKey weth9Address := by decide +kernel
+
+/-- Stub digests `kec [d, j, 1]`, and the public words of replacing storage root `s` by `s'`. -/
+def acctWitness (U : AcctUpdate) (s s' : Raw) : List UInt64 × List UInt64 :=
+  let sec := (List.range U.levels.length).flatMap fun d =>
+    (List.range 16).flatMap fun j => leWords (kec [UInt8.ofNat d, UInt8.ofNat j, 1])
+  let w := wOf sec
+  let pre := build w 16 0 U.levels (acctNode U.leaf U.acct s)
+  let post := build w 16 0 U.levels (acctNode U.leaf U.acct s')
+  (leWords (rootOf pre) ++ leWords (rootOf post) ++ leWords s ++ leWords s', sec)
+
+#guard ((acctWitness acctDeep (kec [1]) (kec [2])).1.length, (acctWitness acctDeep (kec [1]) (kec [2])).2.length) =
+  (16, 448)
+
 #guard ((deepWitness updDeep 0x4563918244f40000 0x30927f74c9de0000).1.length,
   (deepWitness updDeep 0x4563918244f40000 0x30927f74c9de0000).2.length) = (16, 384)
 #guard (fixtureMid.map fun t => (stubWords t updB.levels).length) = some 64

@@ -1166,4 +1166,252 @@ theorem update_root (U : Update) (hU : U.ok = true) (hk : U.key.length = 64) (hk
 
 #assert_std_axioms update_root
 
+
+/-! ## Account leaves: a contract account whose storage root changes
+
+An account is the RLP list of its nonce, balance, storage root and code hash, stored as the
+leaf's value. For a contract account that a call leaves with the same nonce, balance and code
+(WETH9 during a `transfer`), only the storage root changes: the leaf is constant bytes around
+the 32 storage-root bytes, which the circuit takes from public words. -/
+
+/-- The fields an account update keeps: nonce, balance, code hash. -/
+structure AcctConst where
+  nonce : Nat
+  balance : Nat
+  code : Raw
+  deriving Repr, DecidableEq
+
+/-- The account's RLP list with storage root `s`. -/
+def acctRLP (A : AcctConst) (s : Raw) : Raw :=
+  rlpList [rlpBytes (beBytes A.nonce), rlpBytes (beBytes A.balance), rlpBytes s, rlpBytes A.code]
+
+def acctPre (A : AcctConst) : Raw := rlpBytes (beBytes A.nonce) ++ rlpBytes (beBytes A.balance)
+
+def acctBody (A : AcctConst) : Nat := (acctPre A).length + 33 + (rlpBytes A.code).length
+
+/-- The account leaf: hex-prefix path, the account's string header and list header, nonce and
+balance, `0xa0` and the storage root from `sw`, the code hash. -/
+def acctSegs (p : List Nat) (A : AcctConst) (sw : List Nat) : List Seg :=
+  listSegs ([.c (rlpBytes (hp p true)),
+    .c (rlpHeader 128 ((rlpHeader 192 (acctBody A)).length + acctBody A)),
+    .c (rlpHeader 192 (acctBody A)), .c (acctPre A)] ++ hashRef sw ++ [.c (rlpBytes A.code)])
+
+def acctNode (p : List Nat) (A : AcctConst) (s : Raw) : Node := .leaf p (acctRLP A s)
+
+theorem rlpBytes_ge2 {b : Raw} (h : 2 ≤ b.length) : rlpBytes b = rlpHeader 128 b.length ++ b := by
+  unfold rlpBytes; rw [ite_eq_right (fun h' => by omega)]
+
+theorem acctSegs_ok (w : Nat → BitVec 64) (p : List Nat) (A : AcctConst) (sw : List Nat) (hsw : sw.length = 4) :
+    segsOk w 0 (acctSegs p A sw) := by
+  refine listSegs_ok w _ _ ?_
+  rw [segsOk_append, segsOk_append]
+  exact ⟨⟨⟨trivial, trivial, trivial, trivial, trivial⟩, hashRef_ok w _ hsw _⟩, ⟨trivial, trivial⟩⟩
+
+theorem acctSegs_eval (w : Nat → BitVec 64) (p : List Nat) (A : AcctConst) (sw : List Nat) (hsw : sw.length = 4) :
+    (acctSegs p A sw).flatMap (Seg.eval w) = (acctNode p A (wordBytes w sw)).enc := by
+  have h32 : (wordBytes w sw).length = 32 := by rw [wordBytes_length, hsw]
+  have hs : rlpBytes (wordBytes w sw) = [0xa0] ++ wordBytes w sw := by
+    simp [rlpBytes, h32, rlpHeader]
+  have hbody : [rlpBytes (beBytes A.nonce), rlpBytes (beBytes A.balance), rlpBytes (wordBytes w sw),
+      rlpBytes A.code].flatten.length = acctBody A := by
+    simp [acctBody, acctPre, hs, h32]; omega
+  have hacct : (acctRLP A (wordBytes w sw)).length = (rlpHeader 192 (acctBody A)).length + acctBody A := by
+    simp only [acctRLP, rlpList, List.length_append, hbody]
+  simp only [acctNode, Node.enc]
+  refine listSegs_eval w _ _ (acctSegs_ok w p A sw hsw).2 _ ?_
+  rw [rlpBytes_ge2 (b := acctRLP A (wordBytes w sw)) (by rw [hacct]; unfold acctBody; omega), hacct]
+  simp only [List.flatMap_append, List.flatMap_cons, List.flatMap_nil, Seg.eval, List.append_nil,
+    hashRef_eval w _ hsw, List.flatten_cons, List.flatten_nil, acctRLP, rlpList, ← hbody, acctPre, hs]
+  simp
+
+theorem acctRLP_small (A : AcctConst) (s : Raw) (hn : A.nonce < 2 ^ 256) (hb : A.balance < 2 ^ 256)
+    (hc : A.code.length = 32) (hs : s.length = 32) : (acctRLP A s).length < 2 ^ 32 := by
+  have hn' := beBytes_length_le 32 A.nonce (by simpa using hn)
+  have hb' := beBytes_length_le 32 A.balance (by simpa using hb)
+  have h1 := rlpBytes_length_le (beBytes A.nonce) (by omega)
+  have h2 := rlpBytes_length_le (beBytes A.balance) (by omega)
+  have h3 := rlpBytes_length_le A.code (by omega)
+  have h5 := rlpBytes_length_le s (by omega)
+  have h6 := rlpHeader_length_le 192 [rlpBytes (beBytes A.nonce), rlpBytes (beBytes A.balance),
+    rlpBytes s, rlpBytes A.code].flatten.length (by simp; omega)
+  simp only [acctRLP, rlpList, List.length_append, List.flatten_cons, List.flatten_nil,
+    List.append_nil] at h6 ⊢
+  omega
+
+/-- An update of a contract account's storage root: the opened levels of the state trie, the
+leaf's path, the fields kept. -/
+structure AcctUpdate where
+  levels : List Level
+  leaf : List Nat
+  acct : AcctConst
+  deriving Repr
+
+def AcctUpdate.key (U : AcctUpdate) : List Nat := keyOf U.levels ++ U.leaf
+
+def acctLen (p : List Nat) (A : AcctConst) : Nat := segsLen (acctSegs p A [])
+
+def AcctUpdate.ok (U : AcctUpdate) : Bool :=
+  U.levels.all Level.ok && U.leaf.all (· < 16) && decide (U.leaf.length < 2 ^ 32) &&
+    decide (U.acct.nonce < 2 ^ 256) && decide (U.acct.balance < 2 ^ 256) && U.acct.code.length == 32 &&
+    chainOk (acctLen U.leaf U.acct) U.levels
+
+/-- Public words: the state root before (0-3) and after (4-7), the account's storage root
+before (8-11) and after (12-15), each 32 bytes as four little-endian words. -/
+def acctBodyW (U : AcctUpdate) (pub : WVec 16) : SlabM Unit := do
+  let st ← allocPrivVec (64 * U.levels.length)
+  let sb := (st.words.headD default).idx
+  let sp := ((pub.words.drop 8).take 4).map (·.idx)
+  let sq := ((pub.words.drop 12).take 4).map (·.idx)
+  let lp ← keccakLayW (segsLen (acctSegs U.leaf U.acct sp)) (segLay 0 (acctSegs U.leaf U.acct sp))
+  let lq ← keccakLayW (segsLen (acctSegs U.leaf U.acct sq)) (segLay 0 (acctSegs U.leaf U.acct sq))
+  let rp ← chainW sb 0 U.levels lp
+  let rq ← chainW sb 0 U.levels lq
+  emitRows (List.zipWith SlabAndRow.eqLin (rp.words.map (·.lin)) ((pub.words.take 4).map (·.lin)))
+  emitRows (List.zipWith SlabAndRow.eqLin (rq.words.map (·.lin)) (((pub.words.drop 4).take 4).map (·.lin)))
+
+def acctM (U : AcctUpdate) : SlabM (WVec 16) := do
+  let pub ← allocPubVec 16
+  acctBodyW U pub
+  return pub
+
+def acctCircuit (U : AcctUpdate) : SlabCircuit := SlabM.build (acctM U)
+
+def AcctConcl (U : AcctUpdate) (w : Nat → BitVec 64) (pub : List WWord) : Prop :=
+  ∃ P P' : Node, Wf true P ∧ P.isStub = false ∧ P'.isStub = false ∧
+    rootOf P = wordBytes w ((pub.take 4).map (·.idx)) ∧
+    P.get U.key = some (some (acctRLP U.acct (wordBytes w (((pub.drop 8).take 4).map (·.idx))))) ∧
+    P.put U.key (acctRLP U.acct (wordBytes w (((pub.drop 12).take 4).map (·.idx)))) = some P' ∧
+    rootOf P' = wordBytes w (((pub.drop 4).take 4).map (·.idx))
+
+theorem acctNode_inner (p : List Nat) (A : AcctConst) (s : Raw) : (acctNode p A s).inner = true := rfl
+
+theorem acct_put (p : List Nat) (A : AcctConst) (s s' : Raw) :
+    (acctNode p A s).put p (acctRLP A s') = some (acctNode p A s') := by
+  simp only [acctNode, Node.put, ite_true]
+
+theorem acct_get (p : List Nat) (A : AcctConst) (s : Raw) :
+    (acctNode p A s).get p = some (some (acctRLP A s)) := by
+  simp only [acctNode, get_leaf, ite_true]
+
+theorem acctLen_eq (p : List Nat) (A : AcctConst) (sw : List Nat) : segsLen (acctSegs p A sw) = acctLen p A := by
+  simp [acctLen, acctSegs, listSegs, segsLen, segsLen_append, hashRef, Seg.len]
+
+theorem acct_digest (w : Nat → BitVec 64) (U : AcctUpdate) (sw : List Nat) (hsw : sw.length = 4) :
+    SlabSound w (keccakLayW (segsLen (acctSegs U.leaf U.acct sw)) (segLay 0 (acctSegs U.leaf U.acct sw)))
+      (fun out => Digest w out (acctNode U.leaf U.acct (wordBytes w sw)) ∧
+        (acctNode U.leaf U.acct (wordBytes w sw)).enc.length = acctLen U.leaf U.acct) := by
+  have hok := acctSegs_ok w U.leaf U.acct sw hsw
+  have he := acctSegs_eval w U.leaf U.acct sw hsw
+  refine (keccakLayW_digest w _ hok _ he).weaken fun out hout => ⟨hout, ?_⟩
+  rw [← he, eval_length w _ 0 hok, acctLen_eq]
+
+theorem acctBodyW_noPub (U : AcctUpdate) (pub : WVec 16) : Sym.NoPub (acctBodyW U pub) := by
+  unfold acctBodyW
+  refine Sym.NoPub.bind (Sym.NoPub.of (allocPrivVec_pubIoRev _)) fun _ => ?_
+  refine Sym.NoPub.bind (Sym.NoPub.of (keccakLayW_pubIoRev _ _)) fun _ => ?_
+  refine Sym.NoPub.bind (Sym.NoPub.of (keccakLayW_pubIoRev _ _)) fun _ => ?_
+  refine Sym.NoPub.bind (chainW_noPub _ _ _ _) fun _ => ?_
+  refine Sym.NoPub.bind (chainW_noPub _ _ _ _) fun _ => ?_
+  refine Sym.NoPub.bind (Sym.NoPub.of fun _ => rfl) fun _ => ?_
+  exact Sym.NoPub.of fun _ => rfl
+
+theorem acctBodyW_sound (w : Nat → BitVec 64) (U : AcctUpdate) (hU : U.ok = true) (pub : WVec 16) :
+    SlabSound w (acctBodyW U pub) (fun _ => AcctConcl U w pub.words) := by
+  simp only [AcctUpdate.ok, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq, beq_iff_eq] at hU
+  obtain ⟨⟨⟨⟨⟨⟨hlv, hleaf⟩, hll⟩, hn⟩, hb⟩, hcode⟩, hc⟩ := hU
+  have hpl : pub.words.length = 16 := pub.len_eq
+  have h4 : ∀ i, i ≤ 12 → (((pub.words.drop i).take 4).map (·.idx)).length = 4 := by
+    intro i hi; simp; omega
+  unfold acctBodyW
+  apply (allocPrivVec_sound w _).step; intro st _
+  apply (acct_digest w U _ (h4 8 (by decide))).step; intro lp ⟨hlp, hlpl⟩
+  apply (acct_digest w U _ (h4 12 (by decide))).step; intro lq ⟨hlq, hlql⟩
+  apply (chainW_sound w _ U.levels 0 lp _ rfl hlp (hlpl ▸ hc)).step; intro rp ⟨hrp, _⟩
+  apply (chainW_sound w _ U.levels 0 lq _ rfl hlq (hlql ▸ hc)).step; intro rq ⟨hrq, _⟩
+  apply (emitRows_sound w _).step; intro _ hr1
+  refine (emitRows_sound w _).weaken fun _ hr2 => ?_
+  have e1 := eqRows_vals w _ _ (by simp [rp.len_eq, hpl]) hr1
+  have e2 := eqRows_vals w _ _ (by simp [rq.len_eq, hpl]) hr2
+  have hlv' : ∀ l ∈ U.levels, l.ok = true := hlv
+  generalize (st.words.headD default).idx = sb at hrp hrq
+  have hwf : Wf true (acctNode U.leaf U.acct (wordBytes w (((pub.words.drop 8).take 4).map (·.idx)))) := by
+    exact .leaf (fun a ha => hleaf a ha) hll
+      (acctRLP_small _ _ hn hb hcode (by rw [wordBytes_length, h4 8 (by decide)]))
+  have hW : Wf true (build w sb 0 U.levels
+      (acctNode U.leaf U.acct (wordBytes w (((pub.words.drop 8).take 4).map (·.idx))))) :=
+    wf_build w sb _ hwf U.levels 0 hlv'
+  refine ⟨_, build w sb 0 U.levels (acctNode U.leaf U.acct (wordBytes w (((pub.words.drop 12).take 4).map (·.idx)))),
+    hW, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · exact build_not_stub w sb 0 U.levels _ (acctNode_inner _ _ _)
+  · exact build_not_stub w sb 0 U.levels _ (acctNode_inner _ _ _)
+  · unfold Digest at hrp; unfold rootOf
+    rw [← hrp, wordBytes_vals, wordBytes_idx, WVec.vals, e1]
+  · rw [AcctUpdate.key, get_build w sb _ _ U.levels 0 hlv']
+    exact acct_get U.leaf U.acct _
+  · rw [AcctUpdate.key]
+    exact put_build w sb U.leaf _ _ _ (acct_put U.leaf U.acct _ _) U.levels 0 hlv'
+  · unfold Digest at hrq; unfold rootOf
+    rw [← hrq, wordBytes_vals, wordBytes_idx, WVec.vals, e2]
+
+theorem acctM_sound (w : Nat → BitVec 64) (U : AcctUpdate) (hU : U.ok = true) :
+    SlabSoundPub w (acctM U) (fun pub => pub.vals w) (fun pub => AcctConcl U w pub.words) := by
+  unfold acctM
+  refine SlabSoundPub.then_priv (allocPubVec_pubSound w 16) ?_ (fun _ _ => ?_) ?_
+  · intro pub s
+    exact (Sym.NoPub.bind (acctBodyW_noPub U pub) fun _ => Sym.NoPub.pure _) s
+  · simp only [SlabM.run_bind, SlabM.run_pure]
+  · intro pub _
+    exact (acctBodyW_sound w U hU pub).step fun _ h =>
+      SlabSound.pure w pub (P := fun r : WVec 16 => AcctConcl U w r.words) h
+
+/-- A write on an opened path is the write on the whole trie, in Ethereum's shape: the root after
+it is the root of every canonical trie holding the updated contents. -/
+theorem put_root_after {n : Nat} {P T : Node} (hT : CanonRoot n T) (h : Refines P T) {k : List Nat} {v : Raw}
+    (hk : k.length = n) (hkn : Nibs k) {P' : Node} (hs : P.put k v = some P') (hP' : P'.isStub = false) :
+    ∀ V, CanonRoot n V → (∀ k', k'.length = n → V.get k' = if k' = k then some (some v) else T.get k') →
+      rootOf P' = rootOf V := by
+  intro V hV hVg
+  obtain ⟨T', hT', hr⟩ := refines_put h k v P' hs
+  obtain ⟨T'', hT'', _, hget⟩ := put_get (canonRoot_shaped hT) k v hk hkn
+  rw [hT'] at hT''; cases hT''
+  have hc : CanonRoot n T' := by
+    rcases hT with rfl | hc
+    · simp [Node.put] at hT'; subst hT'; exact .inr (.leaf hk hkn)
+    · exact .inr (put_canon hc k v T' hk hkn hT')
+  have := canonRoot_unique hc hV (fun k' hk' => (hget k' hk').trans (hVg k' hk').symm)
+  subst this
+  unfold rootOf; rw [(refines_enc hr).2 hP']
+
+/-- **An accepted account update moves the state root.** For every state trie `T` in Ethereum's
+shape (keys of 64 nibbles, values shorter than `2 ^ 32` bytes) whose root is the published
+state root before: either two distinct byte strings have one Keccak-256 digest, or `T` holds at
+`U.key` the account with the kept nonce, balance and code hash and the published storage root
+before, and the published state root after is the root of every trie in that shape holding
+`T`'s contents with that account's storage root replaced by the published one after.
+Who discharges the hypotheses: `CanonRoot 64 T`, `Vals T` and `rootOf T` are facts about the
+chain's state; `U.ok` and the key's shape are `decide` on the concrete update. -/
+theorem acct_root (U : AcctUpdate) (hU : U.ok = true) (hk : U.key.length = 64) (hkn : Nibs U.key)
+    {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : (acctCircuit U).Sat pubIo w)
+    (T : Node) (hT : CanonRoot 64 T) (hv : Vals T) (hroot : rootOf T = pubBytes pubIo 0) :
+    Collision ∨ (T.get U.key = some (some (acctRLP U.acct (pubBytes pubIo 2))) ∧
+      ∀ V, CanonRoot 64 V → (∀ k, k.length = 64 → V.get k =
+          if k = U.key then some (some (acctRLP U.acct (pubBytes pubIo 3))) else T.get k) →
+        rootOf V = pubBytes pubIo 1) := by
+  obtain ⟨hpub, P, P', hwf, hst, hst', hr, hg, hs, hr'⟩ := SlabM.run_sound (acctM_sound w U hU) hsat
+  generalize ((acctM U).run SlabSt.empty).1 = pub at hpub hwf hst hst' hr hg hs hr'
+  have hb : ∀ i, wordBytes w (((pub.words.drop (4 * i)).take 4).map (·.idx)) = pubBytes pubIo i := by
+    intro i; rw [wordBytes_idx, pubBytes, hpub, WVec.vals, List.map_take, List.map_drop]
+  have hb2 := hb 2; have hb3 := hb 3
+  simp only [show 4 * 2 = 8 by rfl, show 4 * 3 = 12 by rfl] at hb2 hb3
+  rw [hb2] at hg; rw [hb3] at hs
+  have hr0 : rootOf P = pubBytes pubIo 0 := by rw [hr, ← hb 0]; simp
+  have hr1 : rootOf P' = pubBytes pubIo 1 := by rw [hr', ← hb 1]
+  rcases refines_of_root hwf (canonRoot_wf hT (by decide) hv) hst (hr0.trans hroot.symm) with href | hc
+  · refine .inr ⟨refines_get href _ _ hg, fun V hV hVg => ?_⟩
+    rw [← hr1]
+    exact (put_root_after hT href hk hkn hs hst' V hV hVg).symm
+  · exact .inl hc
+
+#assert_std_axioms acct_root
+
 end Dreggference.Evm.TrieCircuit
