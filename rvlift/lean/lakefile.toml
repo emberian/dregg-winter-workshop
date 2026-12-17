@@ -1,0 +1,17 @@
+name = "rvLift"
+version = "0.1.0"
+defaultTargets = ["RvLift", "rv-run"]
+
+# The RV64IM unprivileged machine (RvLift.Isa), the ELF loader (RvLift.Elf) and a
+# compiled runner of the machine proved equal to it (RvLift.Run). Later modules
+# lift a program's basic blocks into circuit templates proved against RvLift.Isa;
+# they will require ../../panzk/lean and ../../dsig-v2/lean by path.
+[[lean_lib]]
+name = "RvLift"
+globs = ["RvLift", "RvLift.+"]
+
+# Runs the machine on an ELF: `rv-run PROGRAM.elf [INPUT_FILE] [--fuel N]`; prints
+# the ELF's SHA-256, the executed instruction count, the exit code and the output.
+[[lean_exe]]
+name = "rv-run"
+root = "RvRunMain"
