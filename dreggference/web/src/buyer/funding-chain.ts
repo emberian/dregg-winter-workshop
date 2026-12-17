@@ -1,15 +1,21 @@
-// The same Devnet installation as inference-tab and scripts/fi-pool-preflight.mjs.
-// The service never supplies an RPC endpoint, a program or a key registration.
+// The deployment the site was built for (src/site.ts), the one inference-tab
+// and scripts/fi-pool-preflight.mjs read. The service never supplies an RPC
+// endpoint, a program or a key registration.
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { base58ToBytes, base64ToBytes, bytesToHex, concatBytes, hexToBytes, readU64le, textBytes } from "../encoding";
 import { DEVNET_GENESIS, PROGRAM, VERIFIER } from "../pool5-deployment";
 import pins from "../flows/service-pins.json";
+import { solanaDeployment } from "../site";
 
-const RPC = "https://api.devnet.solana.com";
-export const POOL_ID = hexToBytes("5b44915c71bb70797d952473313475f8e4a501cfdc8ca508d14c5358d21b047a");
+const { rpc: RPC, pool_id, payword_vk } = solanaDeployment();
+export const POOL_ID = hexToBytes(pool_id);
 export const POOL = pins.pool;
-const VK = "2RZFKaLtZShjLWHon9o3vGgkQhk4tp2HV8rSKjq1AdE9";
+// The account holding the registered PayWord key, written by the deployment.
+function vkAccount() {
+  if (!payword_vk) throw Error("This deployment names no PayWord key account.");
+  return payword_vk;
+}
 const VK_BYTES = 2_810_064;
 // Segmented SBF digest of the D12, 16-step circuit, unlike its flat host hash.
 export const PAYWORD_VK = hexToBytes("aec13b76f22bd2def69b255296540486b7cba8486d6e2242dd02ed4e7a04a3c6");
@@ -39,6 +45,8 @@ export function pda(...seeds: Uint8Array[]): { address: string; bump: number } {
 const pool = pda(textBytes("drgpool5"), POOL_ID);
 const vault = pda(textBytes("drgpool5_vault"), POOL_ID, new Uint8Array(32));
 export const VAULT = vault.address;
+// The pool's ledger account, which every instruction appending to the pool names last.
+export const LEDGER = pda(textBytes("drgpool5_ledger"), POOL_ID).address;
 
 export function pause(ms: number, signal: AbortSignal) {
   signal.throwIfAborted();
@@ -154,7 +162,7 @@ export async function poolState(signal: AbortSignal, minSlot = 0, nullifier?: st
   await checkGenesis(signal);
   // One bank for the pool, native vault, executable flags and frozen VK header.
   // Refuse to pay the initial rent if the native vault is absent.
-  const addresses = [POOL, VAULT, PROGRAM, VERIFIER, VK];
+  const addresses = [POOL, VAULT, PROGRAM, VERIFIER, vkAccount()];
   if (nullifier !== undefined) addresses.push(nullifier);
   const [accounts, rent] = await Promise.all([
     rpc<Context<Account[]>>("getMultipleAccounts", [
