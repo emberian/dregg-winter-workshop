@@ -11,7 +11,7 @@ fn rejects<T>(result: Check<T>, case: &str) -> Check<()> {
     Ok(())
 }
 
-fn compare(pins: &Value, results: &Value, records: &Value) -> Check<()> {
+pub(super) fn compare(pins: &Value, results: &Value, records: &Value) -> Check<()> {
     for name in NAMES {
         let filled = name == "credit";
         let r = &results[if filled { "fill" } else { name }];

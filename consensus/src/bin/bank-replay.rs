@@ -4,11 +4,13 @@ use checkpoint_relay::{bank, deployment};
 use serde_json::{json, Value};
 use std::{
     env, fs,
-    io::Read,
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
 #[path = "bank_replay/controls.rs"]
 mod controls;
+#[path = "bank_replay/trace.rs"]
+mod trace;
 
 type Check<T> = Result<T, String>;
 const ROOT: &str = env!("CARGO_MANIFEST_DIR");
@@ -103,10 +105,34 @@ fn main() -> Check<()> {
         .map(PathBuf::from)
         .unwrap_or_else(|| Path::new(ROOT).join("agave/target/debug/frozen-cert"));
     const USAGE: &str = concat!(
-        "bank-replay test [ELF] | pack ARCHIVE OUTPUT [--history] [--full] | ",
+        "bank-replay test [ELF] | xof | trace DIR | pack ARCHIVE OUTPUT [--history] [--full] | ",
         "receive PACKET PINS ELF|--full [--history] | verify RUN7_DIRECTORY PINS [--recovery]"
     );
     match args.first().map(String::as_str) {
+        Some("xof") if args.len() == 1 => {
+            // Leaf primitive for the Lean replay. Only the caller selects
+            // the encoded account image. No state or verification flags.
+            let max = 73 + (10 << 20);
+            let mut bytes = Vec::new();
+            std::io::stdin()
+                .lock()
+                .take(max + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| e.to_string())?;
+            if !(73..=max).contains(&(bytes.len() as u64)) {
+                return Err("account image size".into());
+            }
+            let mut result = [0u8; 2048];
+            blake3::Hasher::new()
+                .update(&bytes)
+                .finalize_xof()
+                .fill(&mut result);
+            std::io::stdout()
+                .lock()
+                .write_all(&result)
+                .map_err(|e| e.to_string())
+        }
+        Some("trace") if args.len() == 2 => trace::run(&cert, Path::new(&args[1])),
         Some("test") if args.len() <= 2 => controls::run(&cert, args.get(1).map(Path::new)),
         Some("pack")
             if (3..=5).contains(&args.len())
