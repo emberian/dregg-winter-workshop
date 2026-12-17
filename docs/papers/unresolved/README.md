@@ -2,8 +2,8 @@
 
 Private policies, deferred allocation, and the cost of observation
 
-Ember Arlynx · Dregg Winter Workshop · Preprint 0.2.0 · December 2026
-[Version DOI](https://doi.org/10.5281/zenodo.25311238)
+Ember Arlynx · Dregg Winter Workshop · Preprint 0.3.0 · December 2026
+[DOI for all versions](https://doi.org/10.5281/zenodo.25310948)
 
 ## Reading and building
 
@@ -66,12 +66,12 @@ inputs and count conventions are recorded in artifacts/measurements.csv.
 | 10 | IndependentCover and the recovery case studies |
 
 The ZIP includes selected files from workshop revision
-`b909e5bd01978c26f4c300bc5656a4e1543deb4e` under evidence/. Some numbers
+`90279fb812c0cacf2c6d1b05012a8450927cf662` under evidence/. Some numbers
 are historical measurements. The portable checks do not replay the
 million-ticket workload or private communications. The archive also includes the fixed-readout aggregate JSON, without the model checkpoint or hidden-state captures. The full Rust proof
 experiment requires a separate source checkout at its specified revision.
 The supplementary source links refer to that research repository, which
-may require access. The 25 Lean modules and 126 named axiom checks do not
+may require access. The 25 Lean modules and 131 named axiom checks do not
 prove the security of a composed clearinghouse.
 
 For two additional negative controls from Section 9 run
@@ -100,10 +100,13 @@ and [provider choice](https://github.com/emberian/dregg-winter-workshop/blob/b90
 
 ## Release history and rights
 
-This version rewrites [v0.1.0](https://doi.org/10.5281/zenodo.25310949)
-as a continuous article, ties its shared-policy counterexample to the wallet
-experiment, and adds failed reductions and evidence. The earlier layout
-can be recovered from workshop commit 69ad230d7.
+This version corrects the Lean support for settlement conservation and
+adds four Lean results; the paper's "Changes since v0.2.0" paragraph lists
+them. [v0.2.0](https://doi.org/10.5281/zenodo.25311238) rewrote
+[v0.1.0](https://doi.org/10.5281/zenodo.25310949) as a continuous article,
+tied its shared-policy counterexample to the wallet experiment, and added
+failed reductions and evidence. The earlier layout can be recovered from
+workshop commit 69ad230d7.
 
 The text is licensed under CC BY 4.0. Existing code retains its original
 notices. The Cargo workspace declares AGPL-3.0-or-later for the Rust
