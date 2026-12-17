@@ -352,7 +352,7 @@ variable (ops : Array (Bool × Nat × Nat)) (inp : Nat → F)
 
 theorem den_at {n : Nat} {k : Bool} {a b : Nat} (hn : inputCount ≤ n)
     (h : ops[n - inputCount]? = some (k, a, b)) (ha : a < n) (hb : b < n) :
-    den ops inp n = opVal k (den ops inp a) (den ops inp b) := by
+    den inputCount ops inp n = opVal k (den inputCount ops inp a) (den inputCount ops inp b) := by
   rw [den, ite_eq_right (by omega), h]
   simp only
   rw [ite_eq_left ⟨ha, hb⟩]
@@ -380,7 +380,7 @@ theorem Seg.above {kind : Bool} {F G : Nat → UInt8} {P0 m0 len : Nat} (h : Seg
 `pos` is at instruction `j`, `dst` at register `m0 + j`, `endRun` at the end of the run. -/
 structure At (kind : Bool) (F : Nat → UInt8) (P0 m0 len j : Nat) : Prop where
   seg : Seg ops kind F P0 m0 len
-  regs : ∀ r, r < m0 + j → val F (regAt r) = rep (den ops inp r)
+  regs : ∀ r, r < m0 + j → val F (regAt r) = rep (den inputCount ops inp r)
   pos : val F 0x400 = P0 + 4 * j
   dst : val F 0x420 = regAt (m0 + j)
   endr : val F 0x440 = P0 + 4 * len
@@ -593,7 +593,7 @@ theorem rest_loop (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = so
 /-- Inside the sixteen-wide body: `j` instructions done before it, `i` of its slots done. -/
 structure Mid (kind : Bool) (F : Nat → UInt8) (P0 m0 len j i : Nat) : Prop where
   seg : Seg ops kind F P0 m0 len
-  regs : ∀ r, r < m0 + j + i → val F (regAt r) = rep (den ops inp r)
+  regs : ∀ r, r < m0 + j + i → val F (regAt r) = rep (den inputCount ops inp r)
   pos : val F 0x400 = P0 + 4 * j
   dst : val F 0x420 = regAt (m0 + j)
   endr : val F 0x440 = P0 + 4 * len
@@ -805,7 +805,7 @@ structure Ready (kind : Bool) (F : Nat → UInt8) (P m0 len : Nat) : Prop where
   hdr : rd F P 2 = u16 (4 * len)
   hlen : 4 * len < 2 ^ 16
   seg : Seg ops kind F (P + 2) m0 len
-  regs : ∀ r, r < m0 → val F (regAt r) = rep (den ops inp r)
+  regs : ∀ r, r < m0 → val F (regAt r) = rep (den inputCount ops inp r)
   top : P + 2 + 4 * len + 64 < 2 ^ 256
   room : regAt (m0 + len) ≤ 0x30000
 
