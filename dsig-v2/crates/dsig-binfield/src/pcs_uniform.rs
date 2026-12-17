@@ -1119,9 +1119,11 @@ impl UniformPlan {
             .collect();
 
         // Step 2 of the header: the pencil reaches every polynomial at the least degree it can.
+        // A pivot in every row of `eliminate` gives that reach: `Dsig.Crypto.RowRank.reaches_of_rank`
+        // (`eliminate` and `pencil_flat` as `RowRank.eliminate`, `RowRank.pencilMat`).
         let n0 = 5usize.div_ceil(j - 5);
         let mut reach = Self::pencil_flat(&weights, n0);
-        if reach.forward_rank(j * n0) != 5 * (n0 + 1) {
+        if reach.eliminate(j * n0).len() != 5 * (n0 + 1) {
             return None;
         }
         let generators = Self::syzygy_generators(&weights, deg);
