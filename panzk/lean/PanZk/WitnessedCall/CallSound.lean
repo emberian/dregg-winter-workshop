@@ -1,4 +1,5 @@
 import PanZk.WitnessedCall.CallBook
+import PanZk.WitnessedCall.CallBookFacts
 import PanZk.WitnessedCall.RecordChunk
 import PanZk.WitnessedCall.ResponseStreamSound
 import PanZk.Zkvm.SemBookFacts
@@ -323,12 +324,6 @@ theorem callBook_regions : ∀ src ∈ callBook.srcs, RegionSatisfiesContract ca
       realSponge src h
 
 
-/-- **The call book passes the anchor gate at `call_root`**, decided over its regions' facts
-(`SemBookFacts.checkBookAnchors_eq_facts`), which read the operations and compile no region. -/
-theorem callBook_anchors : checkBookAnchors callBook ridCall = true := by
-  rw [PanZk.Zkvm.SemBookFacts.checkBookAnchors_eq_facts]
-  decide +kernel
-
 /-- **Soundness of the call book.** On any heap, every run of the entry `call_root` with nothing
 carried that ends with status `0`, over the relation `trace_sound_real` exports, satisfies `callC`:
 the two automata's tables are in the arena (`Tables`) and `CallFacts` holds of the call advice and
@@ -342,7 +337,7 @@ committed text's words.
 Who discharges the hypotheses: `hsem` (with `realSponge`) is what `SemVmLinkChecks.trace_sound_real`
 gives an accepted trace of `callBook` (`prove_sembook_sound`'s premise); `hentry`, `hcarry` are the
 statement's entry region and the root call's empty carry, read off the public statement. The anchor
-gate is the theorem `callBook_anchors`. -/
+gate is the theorem `callBook_anchors` (`CallBookFacts`). -/
 theorem callBook_sound (mem : Heap) (rec : SRec)
     (hsem : BookSem callBook mem realSponge rec) (hentry : rec.region = BitVec.ofNat 64 ridCall)
     (hcarry : rec.carry = []) (hok : rec.status = 0#64) :
