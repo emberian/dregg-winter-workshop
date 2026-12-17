@@ -73,7 +73,7 @@ opening error. The test asks the actual instances for `readings_security(1, fals
 | Relation | Variables | First fold / reduction / later fold | Queries | Opening bits |
 |---|---:|---|---|---:|
 | S03 | 23 | 4 / 2 / 4 | 27 + 22 + 17 | 105.7161 |
-| ExitP | 21 | 4 / 2 / 3 | 27 + 22 + 18 | 105.2194 |
+| ExitP | 21 | 6 / 2 / 3 | 27 + 18 | not yet measured |
 
 [Workshop accounting](../../../dsig-v2/crates/dsig-binfield/src/accounting.rs)
 requires Everyday80 to achieve 104 classical ROM bits at 2^64 queries and 80 QROM
@@ -185,9 +185,14 @@ What is established, and how:
   bytes from the real gate prover, the real wiring prover and the stock opening.
   `closing_polynomial_reads_the_logical_table` checks the closing sums.
   These are measurements at seeded tapes, not a proof for every tape.
-* **A screen on each S03 packet.** `prove_s03` refuses to release a packet whose
-  tape fails the rank conditions. The screen reads public data only. It is not
-  linked to the Lean certificate. Natively it takes 0.43 s of a 4.6 s proof.
+* **A screen on each S03 and ExitP packet.** `prove_s03` and `prove_exit` refuse
+  to release a packet whose tape fails the rank conditions. The screen reads
+  public data only. It is not linked to the Lean certificate. Natively it takes
+  0.43 s of a 4.6 s S03 proof. ExitP runs the same screen at its own shape: WHIR
+  folds 6 then 3, so the low side is one fold group over 64-word blocks, and
+  three kernel vectors cover its 7,488 wiring bits
+  ([P3ExitGraph.lean](../../lean/Dreggference/Evm/P3ExitGraph.lean), "Layout and
+  the screen before release", has the counts).
 * **Fresh coins.** The wallet passes 32 bytes from WebCrypto on every attempt.
   Both provers now derive their masks and salts from that value together with the
   statement and the whole witness assignment, so a repeated entropy value cannot
@@ -195,8 +200,9 @@ What is established, and how:
 
 Still open for S03: Lean definitions of the opening and wiring measurements, a
 proof that the screen implies the certificate, the pointwise implementation link,
-and the hash layer (salted leaves, seed expansion, Fiat–Shamir). **ExitP has no
-screen and none of these tests.** Its hiding is neither proved nor measured.
+and the hash layer (salted leaves, seed expansion, Fiat–Shamir). ExitP is checked
+before release, not proved, and has none of the sampled-view tests yet; the EVM
+verifier still reads its previous (4, 3, 3) opening layout.
 
 ## Reproduce the funded run
 
