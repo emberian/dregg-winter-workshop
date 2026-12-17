@@ -4,7 +4,7 @@
 //! `cargo run --release -p dsig-keccak-gkr --example gkr_bench -- [variant] [log2 instances...] [reps]`
 //! with `variant` one of `keccak24`, `checkpointed`, `turboshake12` (default `keccak24 12 14 17 3`).
 //! Thread count from `DSIG_THREADS`. `gkr_bench field` times the field instead, and
-//! `gkr_bench committed [classical|qrom] [log2 instances...] [reps]` the whole committed proof of
+//! `gkr_bench committed [e80|classical|qrom] [log2 instances...] [reps]` the whole committed proof of
 //! `Keccak24` ([`prove_committed`]: trace, commitment of `Input || Output`, GKR, `BinPcs` opening).
 //!
 //! Prints, per size, the minimum over `reps` runs of the prover and verifier times, permutations
@@ -112,7 +112,8 @@ fn main() {
     if args.first().map(String::as_str) == Some("committed") {
         let target = match args.get(1).map(String::as_str) {
             Some("qrom") => BinTarget::Qrom128,
-            _ => BinTarget::Classical128,
+            Some("classical") => BinTarget::Classical128,
+            _ => BinTarget::Everyday80,
         };
         let nums: Vec<usize> = args.iter().skip(2).map(|s| s.parse().expect("integer")).collect();
         let (logs, reps) = match nums.len() {
