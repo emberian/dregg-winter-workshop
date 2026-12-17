@@ -5,6 +5,14 @@ import Dsig.Tactics.StdAxioms
 /-!
 # `BinPcs` with a rate per level: the shape, its per-round errors and its accounting
 
+**Status: archived on purpose (ember, 2026-12-17). Keep; do not purge.** Nothing in the prover or
+verifier calls this construction, and that is intended: it is an opening with a rate per level, an
+interesting construction we want to analyse over time, not now. It was worked out, stated and priced
+on 2026-12-17: sound with the boundary link described here; a gain of 0 to 7% on the bytes-and-time
+score against the single-rate rows (`docs/notes/hyperparameters.md`, per-level rates), which did not
+justify a second opening path in Rust. A zero-caller research module is not dead code in this
+repository: leave it building, and extend it when the question is reopened.
+
 `BinPcs` (`crates/dsig-binfield/src/pcs.rs`) folds one codeword at one rate: every stage's tree
 commits the fold of the stage before on the fold image of its domain, and one query set walks every
 stage. A per-level opening commits the first codeword at a high rate, cheap to encode, and the

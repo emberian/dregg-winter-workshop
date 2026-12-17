@@ -34,7 +34,7 @@ say "lean: $(cd dsig-v2/lean && lean --version 2>&1 | head -1)"
 
 # Generated artifacts, one family at a time so one family's missing tool (wasm, the Solana SBF
 # toolchain) does not stop the others. Each family's log is kept.
-for fam in dsig panzk solift dregg consensus; do
+for fam in dsig qsag panzk solift dregg consensus; do
   say "emit-all $fam ..."
   if scripts/emit-all -j 8 "$fam" >"$ROOT/logs/emit-$fam.log" 2>&1; then say "emit-all $fam: ok"
   else say "emit-all $fam: FAILED jobs (logs/emit-$fam.log): $(grep -c -i 'fail' "$ROOT/logs/emit-$fam.log") lines mention failure"; fi
@@ -44,7 +44,7 @@ done
 for spec in "dsig-binfield" "dsig-slab" "dsig-curves" "dsig-sidecar" "dsig-sheetpan" "panzk-zkvm"; do
   say "cargo test --no-run -p $spec ..."
   if cargo test --locked --no-run -p "$spec" >"$ROOT/logs/build-$spec.log" 2>&1; then say "build $spec: ok"
-  else say "build $spec: FAILED (logs/build-$spec.log): $(grep -m1 -E '^error' "$ROOT/logs/build-$spec.log")"; fi
+  else say "build $spec: FAILED (logs/build-$spec.log): $(grep -E '^error|undefined (symbol|reference)|No such file' "$ROOT/logs/build-$spec.log" | sort -u | head -4 | tr '\n' ' ' | cut -c1-400)"; fi
 done
 say "disk: $(du -sh "$ROOT" 2>/dev/null | cut -f1) under $ROOT"
 say "setup done"

@@ -5,6 +5,14 @@ import Dsig.Tactics.StdAxioms
 /-!
 # `Dsig.Spine.OpeningLevels` — the opening with a rate per level, round by round
 
+**Status: archived on purpose (ember, 2026-12-17). Keep; do not purge.** Nothing in the prover or
+verifier calls this construction, and that is intended: it is an opening with a rate per level, an
+interesting construction we want to analyse over time, not now. It was worked out, stated and priced
+on 2026-12-17: sound with the boundary link described here; a gain of 0 to 7% on the bytes-and-time
+score against the single-rate rows (`docs/notes/hyperparameters.md`, per-level rates), which did not
+justify a second opening path in Rust. A zero-caller research module is not dead code in this
+repository: leave it building, and extend it when the question is reopened.
+
 The shape, the per-round errors and the accounting are in `Dsig.ConcreteSecurity.BinPcsLevels`
 (its module docs give the protocol: segments of one rate each, and between two segments a new
 oracle, an out-of-domain point, the earlier segment's query round, whose folded values become

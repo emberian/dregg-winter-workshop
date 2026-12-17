@@ -6,6 +6,14 @@ import Dsig.ConcreteSecurity.BinPcsLevels
 /-!
 # Pricing a rate that decreases per level
 
+**Status: archived on purpose (ember, 2026-12-17). Keep; do not purge.** Nothing in the prover or
+verifier calls this construction, and that is intended: it is an opening with a rate per level, an
+interesting construction we want to analyse over time, not now. It was worked out, stated and priced
+on 2026-12-17: sound with the boundary link described here; a gain of 0 to 7% on the bytes-and-time
+score against the single-rate rows (`docs/notes/hyperparameters.md`, per-level rates), which did not
+justify a second opening path in Rust. A zero-caller research module is not dead code in this
+repository: leave it building, and extend it when the question is reopened.
+
 A per-level opening (`Dsig.ConcreteSecurity.BinPcsLevels`, the round-by-round statements in
 `Dsig.Spine.OpeningLevels`) is a list of segments, each a single-rate run of stages with its own
 query set, and between two segments a new oracle at the next rate, an out-of-domain point and a
