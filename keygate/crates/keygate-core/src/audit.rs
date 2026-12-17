@@ -67,6 +67,31 @@ pub enum AuditEvent<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         error_class: Option<ErrorClass>,
     },
+    /// About to release a row's credential into one witnessed tool call
+    /// (`dregg_toolcall`): the agent principal, the capability's digest, the
+    /// digest of the call's authorization (`CallAuth::digest`, which the
+    /// notary's statement context commits to), and the context itself.
+    ToolCall {
+        agent: &'a str,
+        row: &'a str,
+        capability: &'a str,
+        auth: &'a str,
+        context: &'a str,
+        generation: u64,
+        request_bytes: usize,
+    },
+    /// A tool call ended: its record's digest (`CallRecord::digest`), with the
+    /// witnessed statement's digest, or the refusal's clause code.
+    ToolCallEnd {
+        agent: &'a str,
+        record: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        statement: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        clause: Option<u8>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        failed: Option<&'a str>,
+    },
     /// Operator action (`set`, `revoke`, `mint`, `revoke-seat`).
     Admin {
         action: &'a str,
@@ -90,7 +115,7 @@ impl AuditEvent<'_> {
     /// an agent's effect; every other record is an audit record.
     pub fn receipt_kind(&self) -> ReceiptKind {
         match self {
-            AuditEvent::Begin { .. } => ReceiptKind::Admission,
+            AuditEvent::Begin { .. } | AuditEvent::ToolCall { .. } => ReceiptKind::Admission,
             AuditEvent::Admin { action, .. }
                 if *action == ACTION_SOLANA_VAULT_SIGN || *action == ACTION_TAB_TICK_RELEASE =>
             {
@@ -114,6 +139,9 @@ impl AuditEvent<'_> {
                 agent_subject(&[b"ticket", ticket.to_string().as_bytes()])
             }
             AuditEvent::Admin { uid, .. } => agent_subject(&[b"uid", &uid_bytes(*uid)]),
+            AuditEvent::ToolCall { agent, .. } | AuditEvent::ToolCallEnd { agent, .. } => {
+                agent_subject(&[b"principal", agent.as_bytes()])
+            }
         }
     }
 }

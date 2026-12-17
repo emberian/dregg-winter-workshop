@@ -43,11 +43,10 @@ use crate::path::PlainPath;
 use crate::Namespace;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use dregg_authmesh::{
-    compact_index, digest50, discharge_message, host_bound_message, link_message, AuthCtx,
-    AuthGrant, BushelId, CallAuthenticator, CallAuthority, CallEvidence,
-    ConsumedDischarges, DelegationLink, Digest50, DischargeToken, GrantScope, HostId, InstanceId,
-    PolicyGate, Presentation, PrincipalGenesis, PrincipalId, SignedDischarge, Target,
-    ThirdPartyCaveat, Verifier,
+    digest50, discharge_message, host_bound_message, link_message, AuthCtx, AuthGrant, BushelId,
+    CallAuthenticator, CallAuthority, CallEvidence, ConsumedDischarges, DelegationLink, Digest50,
+    DischargeToken, GrantScope, HostId, ObjectName, PolicyGate, Presentation, PrincipalGenesis,
+    PrincipalId, SignedDischarge, Target, ThirdPartyCaveat, Verifier, SCOPE_BYTES,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -93,13 +92,13 @@ pub const fn bushel(ns: Namespace) -> BushelId {
 
 /// The instance id of a row: the index of the digest of its name. The configuration refuses two
 /// rows of one table with the same id, so an object scope names exactly one row.
-pub fn row_instance(row: &str) -> InstanceId {
-    compact_index(&digest50(b"keygate.row.v1", &[row.as_bytes()]))
+pub fn row_instance(row: &str) -> ObjectName {
+    ObjectName::from_bytes(&digest50(b"keygate.row.v1", &[row.as_bytes()])).expect("a 50-byte digest is a name")
 }
 
 /// The object a call on `ns/row` is on.
 pub fn target(ns: Namespace, row: &str) -> Target {
-    (bushel(ns), row_instance(row))
+    Target::new(bushel(ns), row_instance(row))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -581,7 +580,7 @@ impl Token {
         let mut hops = Vec::with_capacity(count);
         let mut grant = AuthGrant::own(root);
         for _ in 0..count {
-            let scope = decode_scope(r.take(17)?)?;
+            let scope = decode_scope(r.take(SCOPE_BYTES)?)?;
             let (ops_mask, offset, cap, expiry_era) = (r.u64()?, r.u64()?, r.u64()?, r.u64()?);
             let n = r.u32()? as usize;
             if n > MAX_CAVEATS {
@@ -646,7 +645,7 @@ impl Token {
                     }
                     GrantScope::Object(b, i) => {
                         v.insert("namespace".into(), ns(b));
-                        v.insert("row_id".into(), json!(format!("{i:016x}")));
+                        v.insert("row_id".into(), json!(hex::encode(i.as_bytes())));
                     }
                 }
                 let methods: Vec<&str> = METHODS
@@ -981,7 +980,7 @@ impl Opened<'_> {
     /// and narrowing it, the presented key the derived last hop key, the grant unexpired.
     pub fn verify(&self, era: u64) -> Result<(), AuthFailure> {
         let action = digest50(b"keygate.token.check.v1", &[]);
-        self.authorize((0, 0), action, &CallEvidence::default(), era)
+        self.authorize(Target::index(0, 0), action, &CallEvidence::default(), era)
             .map(drop)
     }
 
@@ -1026,7 +1025,7 @@ impl Opened<'_> {
                     verifier: self.issuer.root,
                     caveat_id: *id,
                     subject: self.holder,
-                    target_scope: GrantScope::Object(target.0, target.1),
+                    target_scope: GrantScope::Object(target.bushel, target.instance),
                     discharge_nonce: nonce as u64,
                     call_bind: Some(action),
                     expiry_era: era,
@@ -1048,7 +1047,7 @@ impl Opened<'_> {
         };
         let gate = PolicyGate {
             root: self.issuer.root,
-            scope: GrantScope::Object(target.0, target.1),
+            scope: GrantScope::Object(target.bushel, target.instance),
             required_ops_mask: 1 << bit,
             max_era: era,
         };
@@ -1190,17 +1189,8 @@ impl<'a> Reader<'a> {
 }
 
 fn decode_scope(bytes: &[u8]) -> Result<GrantScope, TokenError> {
-    let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().expect("eight bytes"));
-    let scope = match bytes[0] {
-        0 => GrantScope::Any,
-        1 => GrantScope::Bushel(word(1)),
-        2 => GrantScope::Object(word(1), word(9)),
-        _ => return Err(TokenError::Malformed("bad scope")),
-    };
-    if scope.bytes()[..] != *bytes {
-        return Err(TokenError::Malformed("non-canonical scope"));
-    }
-    Ok(scope)
+    let bytes: &[u8; SCOPE_BYTES] = bytes.try_into().map_err(|_| TokenError::Malformed("bad scope"))?;
+    GrantScope::from_bytes(bytes).ok_or(TokenError::Malformed("bad scope"))
 }
 
 fn encode_seat(seat: &SeatBinding) -> Vec<u8> {
