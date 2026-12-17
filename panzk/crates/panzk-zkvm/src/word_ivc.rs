@@ -215,7 +215,8 @@ pub(crate) mod tests {
         assert!(WordIvc::register(MIX, 3, &[2]).is_err());
 
         let perm = WordIvc::register(PERM, 16, &[]).unwrap();
-        assert_eq!(perm.program().capacity().words, 256);
+        // Words of one application: the emitted permutation's word count.
+        assert_eq!(perm.program().capacity().words, 132);
         let out = perm.check_block(&genesis, &[[0; 0]; 16]).unwrap();
         assert_eq!(
             out.state,
