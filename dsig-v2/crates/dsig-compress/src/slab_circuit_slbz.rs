@@ -178,12 +178,12 @@ impl SlabCircuitSlbzProof {
 }
 
 /// `SLBZ` v2 runs the word, multiplication, lookup and wiring coprocessors only: a `SLAX` circuit's
-/// arx blocks would go unchecked, so such a circuit is refused.
+/// arx blocks and an `SLCL` circuit's call blocks would go unchecked, so such a circuit is refused.
 fn refuse_arx(plan: &dsig_slab::slab_circuit::SlabCircuitPlan<'_>) -> Result<(), SlabCircuitSlbzError> {
-    if plan.arx_cos.is_empty() {
+    if plan.arx_cos.is_empty() && plan.call_cos.is_empty() {
         Ok(())
     } else {
-        Err(SlabCircuitSlbzError::Circuit(SlabCircuitError::Unsupported("SLBZ v2 runs no arx blocks")))
+        Err(SlabCircuitSlbzError::Circuit(SlabCircuitError::Unsupported("SLBZ v2 runs no arx or call blocks")))
     }
 }
 

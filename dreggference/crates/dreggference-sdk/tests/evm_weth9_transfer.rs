@@ -293,3 +293,94 @@ fn weth9_transfer_state_access_at_mainnet_depth() {
         2.0 * sv + av,
     );
 }
+
+/// One deep circuit proved from its `SLCL` form (`Dreggference.Evm.TrieCall`: the same circuit
+/// with every Keccak-f slot a call of the Keccak coprocessor on its 25 input and 25 output words,
+/// the 575 words between them no longer in the witness). The witness is the row circuit's,
+/// restricted by the emitted `.keep` map; the public words are the row circuit's.
+fn prove_update_calls(name: &str, wprg: &[u8], slcl: &[u8], keep: &[u8], words: &[u64], sec: &[u64]) -> (usize, f64, f64) {
+    use dsig_field::rng::XofRng;
+    use dsig_slab::slab_circuit::{prove_slab_circuit, verify_slab_circuit, LoadedSlabCircuit};
+
+    let spec = WordBundleSpec {
+        name: format!("weth9_{name}"),
+        pub_input_words: (0..16).collect(),
+        sec_input_words: (16..16 + sec.len()).collect(),
+        pub_output_words: vec![],
+        muls: vec![],
+    };
+    let rows = WordBundle::from_wprg_bytes(spec, wprg).expect("Lean-emitted WPRG loads");
+    let (full, _) = rows.evaluate(words, sec).expect("the write satisfies the row circuit");
+
+    let circuit = LoadedSlabCircuit::from_slcl_bytes(slcl).expect("Lean-emitted SLCL loads");
+    let keep: Vec<usize> =
+        keep.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().expect("4 bytes")) as usize).collect();
+    assert_eq!(keep.len(), circuit.num_words());
+    let witness: Vec<u64> = keep.iter().map(|&i| full.words[i]).collect();
+    let pub_io = &words[..16];
+    assert_eq!(circuit.pub_io_len(), 16);
+    circuit.check_witness(pub_io, &witness).expect("the restricted witness satisfies the circuit with calls");
+
+    let t = Instant::now();
+    let proof = prove_slab_circuit(&circuit, pub_io, &witness, b"weth9", BinZkProfile::Everyday80, &mut XofRng::from_seed([0x59; 32]))
+        .expect("prove");
+    let prove_time = t.elapsed();
+    let t = Instant::now();
+    verify_slab_circuit(&circuit, pub_io, b"weth9", BinZkProfile::Everyday80, &proof).expect("verify");
+    let verify_time = t.elapsed();
+
+    // Another post-state root is refused by the verifier for this proof and by the circuit.
+    let mut other = pub_io.to_vec();
+    other[4] ^= 1;
+    assert!(verify_slab_circuit(&circuit, &other, b"weth9", BinZkProfile::Everyday80, &proof).is_err());
+    assert!(circuit.check_witness(&other, &witness).is_err());
+    // A changed Keccak output word is refused by the circuit: the calls constrain it.
+    let mut wrong = witness.clone();
+    wrong[circuit.call_output_words()[0]] ^= 1;
+    assert!(circuit.check_witness(pub_io, &wrong).is_err());
+
+    let bytes = proof.byte_len();
+    let rss = dreggference_node::dsketch::peak_rss_bytes();
+    eprintln!(
+        "EVM_WETH9_STATE_ACCESS_CALLS {name} | rows form {} words {} rows {} B | calls form {} words {} rows {} Keccak calls {} B | proof {} B | prove {:.1} ms | verify {:.1} ms | peak RSS {:.0} MiB",
+        rows.system.word_count,
+        rows.system.num_rows(),
+        wprg.len(),
+        circuit.num_words(),
+        circuit.word_system().num_rows(),
+        circuit.call_instances(),
+        slcl.len(),
+        bytes,
+        prove_time.as_secs_f64() * 1e3,
+        verify_time.as_secs_f64() * 1e3,
+        rss as f64 / 1048576.0,
+    );
+    (bytes, prove_time.as_secs_f64() * 1e3, verify_time.as_secs_f64() * 1e3)
+}
+
+/// The mainnet-depth storage write and account update proved from their `SLCL` forms; compare
+/// with the `EVM_WETH9_STATE_ACCESS storage_deep` and `account_deep` lines of
+/// `weth9_transfer_state_access_at_mainnet_depth`, the same circuits as rows.
+#[test]
+fn weth9_transfer_state_access_with_keccak_calls() {
+    let words = le_words(include_bytes!("../artifacts/evm/weth9_storage_deep.pub"));
+    let sec = le_words(include_bytes!("../artifacts/evm/weth9_storage_deep.sec"));
+    prove_update_calls(
+        "storage_deep",
+        include_bytes!("../artifacts/evm/weth9_storage_deep.wprg"),
+        include_bytes!("../artifacts/evm/weth9_storage_deep.slcl"),
+        include_bytes!("../artifacts/evm/weth9_storage_deep.keep"),
+        &words,
+        &sec,
+    );
+    let acct = le_words(include_bytes!("../artifacts/evm/weth9_account_deep.pub"));
+    let acct_sec = le_words(include_bytes!("../artifacts/evm/weth9_account_deep.sec"));
+    prove_update_calls(
+        "account_deep",
+        include_bytes!("../artifacts/evm/weth9_account_deep.wprg"),
+        include_bytes!("../artifacts/evm/weth9_account_deep.slcl"),
+        include_bytes!("../artifacts/evm/weth9_account_deep.keep"),
+        &acct,
+        &acct_sec,
+    );
+}
