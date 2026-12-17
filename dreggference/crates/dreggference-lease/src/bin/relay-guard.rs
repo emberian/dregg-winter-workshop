@@ -91,7 +91,17 @@ mod linux {
         Ok(bin)
     }
 
-    fn owners(bin: &File) -> io::Result<Vec<i32>> {
+    // The inherited lock is authoritative. A named predecessor must also
+    // be inspectable. Unrelated same-UID jobs can hide their executable.
+    fn inspected<T>(entry: io::Result<Option<T>>, known: bool) -> io::Result<Option<T>> {
+        match entry {
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => Ok(None),
+            Err(e) if !known && e.kind() == ErrorKind::PermissionDenied => Ok(None),
+            other => other,
+        }
+    }
+
+    fn owners(bin: &File, predecessor: Option<i32>) -> io::Result<Vec<i32>> {
         let expected = bin.metadata()?;
         let uid = fs::metadata("/proc/self")?.uid();
         let mut pids = Vec::new();
@@ -106,19 +116,10 @@ mod linux {
                 }
                 fs::metadata(item.path().join("exe")).map(Some)
             });
-            match file {
-                Ok(Some(actual))
-                    if (expected.dev(), expected.ino()) == (actual.dev(), actual.ino()) =>
-                {
+            if let Some(actual) = inspected(file, predecessor == Some(pid))? {
+                if (expected.dev(), expected.ino()) == (actual.dev(), actual.ino()) {
                     pids.push(pid)
                 }
-                Ok(_) => {}
-                Err(err)
-                    if matches!(
-                        err.raw_os_error(),
-                        Some(libc::ENOENT | libc::ESRCH | libc::EACCES | libc::EPERM)
-                    ) => {}
-                Err(err) => return Err(err),
             }
         }
         Ok(pids)
@@ -137,7 +138,7 @@ mod linux {
         // SAFETY: a successful pidfd_open returns a fresh owned descriptor.
         let fd = unsafe { OwnedFd::from_raw_fd(raw as i32) };
         // Exclude PID reuse between enumeration and acquisition of the pidfd.
-        if !owners(bin)?.contains(&pid) {
+        if !owners(bin, Some(pid))?.contains(&pid) {
             return Ok(());
         }
         eprintln!("Watching existing relay PID {pid}");
@@ -222,8 +223,19 @@ mod linux {
         };
         let pin = approved_pin(root)?;
         let bin = installed(root, &pin, key)?;
+        let pid_file = root.join(format!("{NAME}.pid"));
+        let previous = if pid_file.try_exists()? {
+            Some(
+                fs::read_to_string(pid_file)?
+                    .trim()
+                    .parse::<i32>()
+                    .map_err(|_| refuse("invalid relay pid"))?,
+            )
+        } else {
+            None
+        };
         if check {
-            println!("Matching relay PIDs {:?}", owners(&bin)?);
+            println!("Matching relay PIDs {:?}", owners(&bin, previous)?);
             return Ok(());
         }
         if fs::metadata("/proc/self")?.uid() == 0 {
@@ -231,7 +243,7 @@ mod linux {
         }
         let lock = claim(root)?;
         loop {
-            match owners(&bin)?.as_slice() {
+            match owners(&bin, previous)?.as_slice() {
                 [] => break,
                 [pid] => wait_for_exit(*pid, &bin)?,
                 _ => return Err(refuse("multiple relay owners")),
@@ -264,6 +276,20 @@ mod linux {
         }
 
         #[test]
+        fn incomplete_owner_list_blocks_handoff() {
+            let inspect = |code| inspected::<()>(Err(Error::from_raw_os_error(code)), true);
+            assert!(
+                inspected::<()>(Err(Error::from_raw_os_error(libc::EACCES)), false)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(inspect(libc::ENOENT).unwrap(), None);
+            assert_eq!(inspect(libc::ESRCH).unwrap(), None);
+            assert!(inspect(libc::EACCES).is_err());
+            assert!(inspect(libc::EPERM).is_err());
+        }
+
+        #[test]
         fn waits_for_exit_of_live_owner() {
             let (dir, pin) = fixture();
             let bin = installed(dir.path(), &pin, &dir.path().join("relayer.json")).unwrap();
@@ -272,7 +298,7 @@ mod linux {
             fs::hard_link(dir.path().join(NAME), &sleep).unwrap();
             let mut old = Command::new(sleep).arg("1").spawn().unwrap();
             let pid = old.id() as i32;
-            assert_eq!(owners(&bin).unwrap(), [pid]);
+            assert_eq!(owners(&bin, Some(pid)).unwrap(), [pid]);
             wait_for_exit(pid, &bin).unwrap();
             assert!(old.try_wait().unwrap().unwrap().success());
         }
