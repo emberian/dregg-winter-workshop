@@ -39,14 +39,17 @@ module proves that for the constants the Rust loads.
 * `pinned_independent` / `pinned_zero_iff`: a `GF(2)`-combination of the weights
   `eq(pinPoint[..d], b)`, `b < 2^d`, is zero only when it is empty, for every `d ≤ 8`.
 * `iota v`, the `GF(2)`-linear image of a byte of the AES field in `GF(2^64)` (`iota = pack` on
-  bytes), is multiplicative (`iota_mul`), and the 128 skip points `skipDomain ++ skipCoset` are
-  distinct (`skipPoints_nodup`).
+  bytes), is multiplicative (`iota_mul`), and the 256 skip points `skipDomain ++ skipCoset` are
+  distinct (`skipPoints_nodup`). The skip covers seven bit variables: a row is 128 bits, bit `j`
+  the value at `iota j` (the `GF(2)`-span of `iota` of bits `0..6`, a subspace), and the coset
+  holds bytes `128..255`.
 
 ## The artifact
 
 `paramsBytes` is `arx_skip.params`, written by `arx-emit` and read by `dsig_slab::arx`:
-`"ARXS"`, `u32 1`, `θ` as a `u64`, then each element of `pinPoint` as its five coefficient
-words (coefficient 0 first), all little-endian: 336 bytes.
+`"ARXS"`, `u32 2` (the version), `u32 128` (the row width in bits, `rowBits`), `θ` as a `u64`,
+then each element of `pinPoint` as its five coefficient words (coefficient 0 first), all
+little-endian: 340 bytes.
 
 Kernel evaluation is used only on finite residues: the root of `θ`, the eight pinned elements,
 64 words of `wmono`, 64 rows of `unpack`, four powers of `Y`, and the 64 basis products of
@@ -694,18 +697,22 @@ theorem iota_inj {a b : Nat} (ha : a < 256) (hb : b < 256) (h : iota a = iota b)
 /-- The skip point of byte `v`: `iota v` as a constant of `E`. -/
 def skipPoint (v : Nat) : BinExt320 := cst (iota v)
 
-/-- The univariate skip domain, bytes `0 .. 63`. -/
-def skipDomain : List BinExt320 := (List.range 64).map skipPoint
+/-- The bits of a row: the skip covers seven bit variables. -/
+def rowBits : Nat := 128
 
-/-- Its coset, bytes `64 .. 127`. -/
-def skipCoset : List BinExt320 := (List.range' 64 64).map skipPoint
+/-- The univariate skip domain, bytes `0 .. 127`. -/
+def skipDomain : List BinExt320 := (List.range rowBits).map skipPoint
 
+/-- Its coset, bytes `128 .. 255`. -/
+def skipCoset : List BinExt320 := (List.range' rowBits rowBits).map skipPoint
+
+/-- The 256 skip points are distinct, from `iota_inj` (no list of field elements is decided). -/
 theorem skipPoints_nodup : (skipDomain ++ skipCoset).Nodup := by
-  have e : skipDomain ++ skipCoset = (List.range 128).map skipPoint := by
-    rw [skipDomain, skipCoset, show (128 : Nat) = 64 + 64 from rfl, List.range_add,
+  have e : skipDomain ++ skipCoset = (List.range 256).map skipPoint := by
+    rw [skipDomain, skipCoset, rowBits, show (256 : Nat) = 128 + 128 from rfl, List.range_add,
       List.range'_eq_map_range, List.map_append, List.map_map]
   rw [e]
-  refine GF2_64.nodup_map_range skipPoint 128 fun a b ha hb h => iota_inj (by omega) (by omega) ?_
+  refine GF2_64.nodup_map_range skipPoint 256 fun a b ha hb h => iota_inj (by omega) (by omega) ?_
   have h0 := congrArg (coefW 0) h
   have c : ∀ v, coefW 0 (skipPoint v) = iota v := fun v => Nat.mod_eq_of_lt (iota_lt v)
   rwa [c, c] at h0
@@ -713,13 +720,13 @@ theorem skipPoints_nodup : (skipDomain ++ skipCoset).Nodup := by
 /-! ## 8. `arx_skip.params` -/
 
 open Dsig.Compiler.Arx in
-/-- `"ARXS"`, `u32 1`, `θ` as a `u64`, then the five coefficient words of each pinned element,
-little-endian. -/
+/-- `"ARXS"`, `u32 2`, `u32 rowBits`, `θ` as a `u64`, then the five coefficient words of each
+pinned element, little-endian. -/
 def paramsBytes : ByteArray :=
-  ⟨("ARXS".toUTF8.toList ++ u32le 1 ++ u64le theta ++
+  ⟨("ARXS".toUTF8.toList ++ u32le 2 ++ u32le rowBits ++ u64le theta ++
     pinPoint.flatMap fun e => e.1.flatMap fun c => u64le c.val).toArray⟩
 
-#guard paramsBytes.size = 336
+#guard paramsBytes.size = 340
 
 #assert_std_axioms theta_root thetaPow_eq unpack_packCol unpack_pack eqTab_eq_mono prodL_ne_zero
   pinPoint_spec mono8_eq mono8_independent pinned_independent pinned_zero_iff iota_mul

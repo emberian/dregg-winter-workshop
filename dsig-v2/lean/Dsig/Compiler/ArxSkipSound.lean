@@ -12,11 +12,15 @@ several regions of rows, as a `Red` of `Dsig.Spine.IntMulSound` over `E = BinExt
 what `dsig_slab::arx::ArxCo` runs: one region of `2^V` rows when its instance count is a power of
 two (`vs = [V]`), else one region per part of `2^(l_p)` instances, largest first.
 
-Region `m < M = vs.length` has `2^(v_m)` rows (`rv vs m`) of three tables `A_m, B_m, C_m` of 64
+The skip covers seven bit variables: a row is 128 bits (in `ArxCo`, constraints `2k'` and
+`2k' + 1` of one group side by side), bit `j` the value at `s_j = skipPoint j`, and the skip
+points `S = {s_0, .., s_127}` are the image of the bytes below `128`, a `GF(2)`-subspace.
+
+Region `m < M = vs.length` has `2^(v_m)` rows (`rv vs m`) of three tables `A_m, B_m, C_m` of 128
 bits each (`Rows`), and the regions satisfy the relation when `A_m[x]_j B_m[x]_j = C_m[x]_j` for
 every region, row and bit (`regOk`). A row of bits `p` is the polynomial `Σ_j p_j L_j(Z)` of
-degree below 64, `L_j` the Lagrange basis of the skip domain `S = skipPoint 0 .. 63` (`rowAt`, the
-Rust `bit_weights`); `Λ = skipPoint 64 .. 127` holds the 64 further points (`dotW 128`, the Rust
+degree below 128, `L_j` the Lagrange basis of the skip domain `S = skipPoint 0 .. 127` (`rowAt`, the
+Rust `bit_weights`); `Λ = skipPoint 128 .. 255` holds the 128 further points (`dotW 256`, the Rust
 `point_weights`). The zerocheck point is `τ = pinPoint[..d] ++ drawn`, `d = min 8 V` (`tauOf`,
 the Rust `SkipDomain::tau`); `α` is drawn after it (`ArxCo::bind`). With the region scalars
 `w_m = α^m Π_{q ≥ v_m} (1 + τ_q)` (`scal`, the Rust `region_scalars`),
@@ -35,7 +39,7 @@ of `v ≤ d` row variables reads only pinned coordinates and its scalar's pinned
 
 ## The steps
 
-1. `pinRed` (`V - d` challenges, one flip each): the vector zero-check of the `64 M` tables
+1. `pinRed` (`V - d` challenges, one flip each): the vector zero-check of the `128 M` tables
    `F_(m,j)(hi) = Σ_{lo < 2^d} eq(pinPoint[..d], lo) [row lo + 2^d hi of padded region m
    violates bit j]`. They vanish identically exactly when every region satisfies the relation
    (`relOk_of_pinTabs` from `ArxSkip.pinned_zero_iff`, with `GF(2)` selectors only, then
@@ -43,10 +47,10 @@ of `v ≤ d` row variables reads only pinned coordinates and its scalar's pinned
 2. `alphaRed` (one challenge `α`, `M - 1` flips): for each `j`, the `M` values `F_(m,j)~(ρ)`
    become `Σ_m α^m F_(m,j)~(ρ)`, a polynomial in `α` of degree below `M` (`vpowRed`). That sum is
    `P_ab(s_j) + P_c(s_j)` (`alpha_sum`), so the step ends in `skipIn`: `P_ab = P_c` on `S`.
-3. `skipRed` (one challenge `λ`, `127` flips): the prover's 128 values, `P_c` on `S` then `P_ab`
+3. `skipRed` (one challenge `λ`, `255` flips): the prover's 256 values, `P_c` on `S` then `P_ab`
    on `Λ`; the receiver reads `pc = Σ_j L_j(λ) cS_j` and `pab` from the Lagrange weights of
-   the 128 points. Its two polynomials agree on `S` by construction, so when the true ones do
-   not, one of the differences is a nonzero polynomial with at most 128 coefficients
+   the 256 points. Its two polynomials agree on `S` by construction, so when the true ones do
+   not, one of the differences is a nonzero polynomial with at most 256 coefficients
    (`skip_flip`).
 4. `rowsRed`: the degree-3 sum-check `scRed` over the `V` row variables of
    `Σ_m α^m eq(τ, x) χ_(v_m)(x) A_m~(λ, x[..v_m]) B_m~(λ, x[..v_m])` from `pab`
@@ -57,7 +61,7 @@ of `v ≤ d` row variables reads only pinned coordinates and its scalar's pinned
 
 `skipZerocheck` composes them; `skipZerocheck_sound` is its `Red.Sound` from `regOk` to `finOut`
 (`fa_m`, `fb_m` are the extensions of region `m`'s rows at `(λ, r[..v_m])` and `pc = P_c(λ)`),
-and `skipZerocheck_count` the count, with `degSum = (V - d) + (M - 1) + 127 + 3 V`;
+and `skipZerocheck_count` the count, with `degSum = (V - d) + (M - 1) + 255 + 3 V`;
 `skipZerocheck_count_one` is one region.
 
 `dsig_slab::arx::ArxCo::verify_in` runs these computations through `skip::verify`,
@@ -67,7 +71,8 @@ and `pc` to the committed table; Fiat–Shamir; the hiding mode.
 The receiver's Lagrange weights are the formula `Π_{k ≠ j} (z - s_k) / Π_{k ≠ j} (s_j - s_k)`
 (`lagW`); `lagW_eq_rust` proves it equal to `c Π_{k ≠ j} (z + s_k)` with
 `c = (Π_{0 < u < n} s_u)⁻¹` for `n = 2^a`, the form `SkipDomain::lagrange_into` evaluates with
-`inv_deriv`. The agreement of the Rust loops with these definitions is by reading only.
+`inv_deriv`; `lagW_bits` and `lagW_points` are its instances `n = 128` (`bit_weights`) and
+`n = 256` (`point_weights`). The agreement of the Rust loops with these definitions is by reading only.
 -/
 
 namespace Dsig.Compiler.ArxSkipSound
@@ -141,13 +146,13 @@ theorem skipPoint_inj {a b : Nat} (ha : a < 256) (hb : b < 256) (h : skipPoint a
   have c : ∀ v, coefW 0 (skipPoint v) = iota v := fun v => Nat.mod_eq_of_lt (iota_lt v)
   rwa [c, c] at h0
 
-/-- The 128 points `S ++ Λ` (the entries of `skipDomain ++ skipCoset`) are distinct. -/
-theorem nodes_distinct {n : Nat} (hn : n ≤ 128) : NodesDistinct skipPoint n :=
+/-- The 256 points `S ++ Λ` (the entries of `skipDomain ++ skipCoset`) are distinct. -/
+theorem nodes_distinct {n : Nat} (hn : n ≤ 256) : NodesDistinct skipPoint n :=
   fun i j hi hj h => skipPoint_inj (by omega) (by omega) h
 
 /-- The Lagrange weight at `z` of point `j` among the first `n` skip points: the Rust
-`SkipDomain::lagrange_into(n, z)[j]` (`bit_weights` for `n = 64`, `point_weights` for
-`n = 128`). -/
+`SkipDomain::lagrange_into(n, z)[j]` (`bit_weights` for `n = 128`, `point_weights` for
+`n = 256`). -/
 def lagW (n j : Nat) (z : E) : E :=
   mul (prodSkip (fun k => sub z (skipPoint k)) j n)
     (LawfulField.inv (prodSkip (fun k => sub (skipPoint j) (skipPoint k)) j n))
@@ -160,7 +165,7 @@ theorem dotW_eq_interpAt (n : Nat) (ys : Nat → E) (z : E) :
     dotW n ys z = interpAt skipPoint ys n z := rfl
 
 /-- The interpolant takes the given values at the points. -/
-theorem dotW_node {n : Nat} (hn : n ≤ 128) (ys : Nat → E) {j : Nat} (hj : j < n) :
+theorem dotW_node {n : Nat} (hn : n ≤ 256) (ys : Nat → E) {j : Nat} (hj : j < n) :
     dotW n ys (skipPoint j) = ys j :=
   interpAt_node skipPoint ys n (nodes_distinct hn) j hj
 
@@ -302,9 +307,21 @@ theorem lagW_eq_rust (a : Nat) {j : Nat} (hj : j < 2 ^ a) (z : E) :
   rw [hden, mul_comm]
   simp only [sub_eq_add]
 
+/-- `bit_weights(z)[j]`: `n = 128`, `inv_deriv[0] = (Π_{0 < u < 128} s_u)⁻¹`. -/
+theorem lagW_bits {j : Nat} (hj : j < 128) (z : E) :
+    lagW 128 j z = mul (LawfulField.inv (prodSkip skipPoint 0 128))
+      (prodSkip (fun k => add z (skipPoint k)) j 128) :=
+  lagW_eq_rust 7 hj z
+
+/-- `point_weights(z)[j]`: `n = 256`, `inv_deriv[1] = (Π_{0 < u < 256} s_u)⁻¹`. -/
+theorem lagW_points {j : Nat} (hj : j < 256) (z : E) :
+    lagW 256 j z = mul (LawfulField.inv (prodSkip skipPoint 0 256))
+      (prodSkip (fun k => add z (skipPoint k)) j 256) :=
+  lagW_eq_rust 8 hj z
+
 /-! ## 3. Rows, the relation, and the two polynomials -/
 
-/-- Three tables of rows of 64 bits: bit `j` of row `x`. -/
+/-- Three tables of rows of 128 bits: bit `j` of row `x`. -/
 structure Rows where
   A : Nat → Nat → Bool
   B : Nat → Nat → Bool
@@ -315,7 +332,7 @@ def err (t : Rows) (x j : Nat) : Bool := (t.A x j && t.B x j) ^^ t.C x j
 
 /-- Every bit of every row `x < 2^V` has `A ∧ B = C`. -/
 def relOk (V : Nat) (t : Rows) : Bool :=
-  (List.range (2 ^ V)).all fun x => (List.range 64).all fun j => !err t x j
+  (List.range (2 ^ V)).all fun x => (List.range 128).all fun j => !err t x j
 
 /-- The pinned prefix of the zerocheck point, `pinPoint[..min 8 V]`. -/
 def pin (V : Nat) : List E := pinPoint.take (min 8 V)
@@ -332,7 +349,7 @@ theorem tau_length {V : Nat} {ρ : List E} (h : ρ.length = V - min 8 V) : (tauO
   omega
 
 /-- A row's polynomial at `z`: `Σ_j p_j L_j(z)` (`bit_weights(z)` against the bits). -/
-def rowAt (bits : Nat → Bool) (z : E) : E := dotW 64 (fun j => bitVal (bits j)) z
+def rowAt (bits : Nat → Bool) (z : E) : E := dotW 128 (fun j => bitVal (bits j)) z
 
 /-- `P_ab(z) = Σ_x eq(τ, x) A_x(z) B_x(z)`. -/
 def Pab (V : Nat) (τ : List E) (t : Rows) (z : E) : E :=
@@ -342,12 +359,12 @@ def Pab (V : Nat) (τ : List E) (t : Rows) (z : E) : E :=
 def Pc (V : Nat) (τ : List E) (t : Rows) (z : E) : E :=
   sumTo (fun x => mul (eqTab τ x) (rowAt (t.C x) z)) (2 ^ V)
 
-theorem rowAt_node (bits : Nat → Bool) {j : Nat} (hj : j < 64) :
+theorem rowAt_node (bits : Nat → Bool) {j : Nat} (hj : j < 128) :
     rowAt bits (skipPoint j) = bitVal (bits j) :=
   dotW_node (by decide) _ hj
 
 /-- The polynomial of a row. -/
-def rowPoly (bits : Nat → Bool) : UniPoly E := lagrangePoly skipPoint (fun j => bitVal (bits j)) 64
+def rowPoly (bits : Nat → Bool) : UniPoly E := lagrangePoly skipPoint (fun j => bitVal (bits j)) 128
 
 def PabPoly (V : Nat) (τ : List E) (t : Rows) : UniPoly E :=
   sumPoly (fun x => ((rowPoly (t.A x)).mul (rowPoly (t.B x))).scale (eqTab τ x)) (2 ^ V)
@@ -355,30 +372,30 @@ def PabPoly (V : Nat) (τ : List E) (t : Rows) : UniPoly E :=
 def PcPoly (V : Nat) (τ : List E) (t : Rows) : UniPoly E :=
   sumPoly (fun x => (rowPoly (t.C x)).scale (eqTab τ x)) (2 ^ V)
 
-theorem rowPoly_length (bits : Nat → Bool) : (rowPoly bits).coeffs.length ≤ 64 :=
-  lagrangePoly_length _ _ 64 (by decide)
+theorem rowPoly_length (bits : Nat → Bool) : (rowPoly bits).coeffs.length ≤ 128 :=
+  lagrangePoly_length _ _ 128 (by decide)
 
 theorem rowPoly_eval (bits : Nat → Bool) (z : E) : (rowPoly bits).eval z = rowAt bits z :=
-  lagrangePoly_eval _ _ 64 z
+  lagrangePoly_eval _ _ 128 z
 
 theorem scale_length (s : E) (p : UniPoly E) : (p.scale s).coeffs.length = p.coeffs.length :=
   List.length_map _
 
-theorem mul_length_le (p q : UniPoly E) (hp : p.coeffs.length ≤ 64) (hq : q.coeffs.length ≤ 63 + 1) :
-    (p.mul q).coeffs.length ≤ 126 + 1 :=
-  UniPoly.mulCoeffs_length_le (A := 64) (B := 63) hp hq
+theorem mul_length_le (p q : UniPoly E) (hp : p.coeffs.length ≤ 128) (hq : q.coeffs.length ≤ 127 + 1) :
+    (p.mul q).coeffs.length ≤ 254 + 1 :=
+  UniPoly.mulCoeffs_length_le (A := 128) (B := 127) hp hq
 
-/-- `P_ab` has degree at most 126. -/
-theorem PabPoly_length (V : Nat) (τ : List E) (t : Rows) : (PabPoly V τ t).coeffs.length ≤ 127 := by
+/-- `P_ab` has degree at most 254. -/
+theorem PabPoly_length (V : Nat) (τ : List E) (t : Rows) : (PabPoly V τ t).coeffs.length ≤ 255 := by
   unfold PabPoly
-  refine sumPoly_length_lt _ 126 _ fun x _ => ?_
+  refine sumPoly_length_lt _ 254 _ fun x _ => ?_
   rw [scale_length]
   exact mul_length_le _ _ (rowPoly_length _) (rowPoly_length _)
 
-/-- `P_c` has degree at most 63. -/
-theorem PcPoly_length (V : Nat) (τ : List E) (t : Rows) : (PcPoly V τ t).coeffs.length ≤ 64 := by
+/-- `P_c` has degree at most 127. -/
+theorem PcPoly_length (V : Nat) (τ : List E) (t : Rows) : (PcPoly V τ t).coeffs.length ≤ 128 := by
   unfold PcPoly
-  refine sumPoly_length_lt _ 63 _ fun x _ => ?_
+  refine sumPoly_length_lt _ 127 _ fun x _ => ?_
   rw [scale_length]
   exact rowPoly_length _
 
@@ -402,7 +419,7 @@ def pinTabs (V : Nat) (t : Rows) (j hi : Nat) : E :=
 /-- If every `F_j` vanishes on `[0, 2^(V - d))`, the rows satisfy the relation: the pinned
 weights are `GF(2)`-independent (`pinned_zero_iff`). -/
 theorem relOk_of_pinTabs (V : Nat) (t : Rows)
-    (h : (List.range 64).all (fun j => allZero (pinTabs V t j) (V - min 8 V)) = true) :
+    (h : (List.range 128).all (fun j => allZero (pinTabs V t j) (V - min 8 V)) = true) :
     relOk V t = true := by
   unfold relOk
   rw [List.all_eq_true]
@@ -436,7 +453,7 @@ theorem sum_split (V : Nat) (ρ : List E) (hρ : ρ.length = V - min 8 V) (g : N
 
 /-- The extension of `F_j` at the drawn coordinates is `P_ab(s_j) + P_c(s_j)`. -/
 theorem mle_pinTabs (V : Nat) (t : Rows) (ρ : List E) (hρ : ρ.length = V - min 8 V) {j : Nat}
-    (hj : j < 64) :
+    (hj : j < 128) :
     mle (pinTabs V t j) ρ =
       add (Pab V (tauOf V ρ) t (skipPoint j)) (Pc V (tauOf V ρ) t (skipPoint j)) := by
   have e1 : ∀ x, add (mul (eqTab (tauOf V ρ) x)
@@ -577,12 +594,12 @@ def PcRPoly (vs : List Nat) (τ : List E) (α : E) (t : Nat → Rows) : UniPoly 
   sumPoly (fun m => (PcPoly (rv vs m) (τ.take (rv vs m)) (t m)).scale (scal vs τ α m)) vs.length
 
 theorem PabRPoly_length (vs : List Nat) (τ : List E) (α : E) (t : Nat → Rows) :
-    (PabRPoly vs τ α t).coeffs.length ≤ 127 :=
-  sumPoly_length_lt _ 126 _ fun _ _ => by rw [scale_length]; exact PabPoly_length _ _ _
+    (PabRPoly vs τ α t).coeffs.length ≤ 255 :=
+  sumPoly_length_lt _ 254 _ fun _ _ => by rw [scale_length]; exact PabPoly_length _ _ _
 
 theorem PcRPoly_length (vs : List Nat) (τ : List E) (α : E) (t : Nat → Rows) :
-    (PcRPoly vs τ α t).coeffs.length ≤ 64 :=
-  sumPoly_length_lt _ 63 _ fun _ _ => by rw [scale_length]; exact PcPoly_length _ _ _
+    (PcRPoly vs τ α t).coeffs.length ≤ 128 :=
+  sumPoly_length_lt _ 127 _ fun _ _ => by rw [scale_length]; exact PcPoly_length _ _ _
 
 theorem PabRPoly_eval (vs : List Nat) (τ : List E) (α : E) (t : Nat → Rows) (z : E) :
     (PabRPoly vs τ α t).eval z = PabR vs τ α t z := by
@@ -615,13 +632,13 @@ theorem small_region (V v : Nat) (ρ : List E) (hv : v ≤ min 8 V) :
 
 /-! ## 6. The pinned zero-check and the region challenge -/
 
-/-- Table `k`: `F_(k % 64)` of region `k / 64`, padded to `2^V` rows. -/
+/-- Table `k`: `F_(k % 128)` of region `k / 128`, padded to `2^V` rows. -/
 def regTabs (V : Nat) (vs : List Nat) (t : Nat → Rows) (k : Nat) : Nat → E :=
-  pinTabs V (padRows (rv vs (k / 64)) (t (k / 64))) (k % 64)
+  pinTabs V (padRows (rv vs (k / 128)) (t (k / 128))) (k % 128)
 
-/-- The vector zero-check of the `64 M` tables over the `V - d` drawn coordinates. -/
+/-- The vector zero-check of the `128 M` tables over the `V - d` drawn coordinates. -/
 def pinRed (V : Nat) (vs : List Nat) : Red E (Nat → Rows) ((Nat → Rows) × List E) :=
-  vzeroRed (V - min 8 V) (64 * vs.length) (regTabs V vs) (fun _ => true)
+  vzeroRed (V - min 8 V) (128 * vs.length) (regTabs V vs) (fun _ => true)
 
 /-- Values `cs x j m` (`j < K`, `m < M`) all zero. -/
 def vpowIn {X : Type} (K M : Nat) (cs : X → Nat → Nat → E) (ok : X → Bool) (x : X) : Bool :=
@@ -686,17 +703,17 @@ def lenOk (V : Nat) (o : (Nat → Rows) × List E) : Bool := decide (o.2.length 
 /-- The claim between the drawn coordinates and `α`: every `F_j` of every region vanishes at
 `ρ`. -/
 def alphaIn (V : Nat) (vs : List Nat) : (Nat → Rows) × List E → Bool :=
-  vpowIn 64 vs.length (alphaCs V vs) (lenOk V)
+  vpowIn 128 vs.length (alphaCs V vs) (lenOk V)
 
 /-- The region challenge `α` (drawn with the coordinates of `τ`, after them: `ArxCo::bind`). -/
 def alphaRed (V : Nat) (vs : List Nat) : Red E ((Nat → Rows) × List E) (((Nat → Rows) × List E) × E) :=
-  vpowRed 64 vs.length (alphaCs V vs) (lenOk V)
+  vpowRed 128 vs.length (alphaCs V vs) (lenOk V)
 
 /-- From the regions' relation, through the pinned weights' `GF(2)`-independence for each
 region padded to `2^V` rows. -/
 theorem pinRed_sound (V : Nat) (vs : List Nat) (hvs : ∀ m, m < vs.length → rv vs m ≤ V) :
     (pinRed V vs).Sound (regOk vs) (alphaIn V vs) :=
-  sound_mono (vzeroRed_sound (V - min 8 V) (64 * vs.length) (regTabs V vs) (fun _ => true))
+  sound_mono (vzeroRed_sound (V - min 8 V) (128 * vs.length) (regTabs V vs) (fun _ => true))
     (fun t h => by
       simp only [Bool.true_and, List.all_eq_true, List.mem_range] at h
       unfold regOk
@@ -707,19 +724,19 @@ theorem pinRed_sound (V : Nat) (vs : List Nat) (hvs : ∀ m, m < vs.length → r
       rw [List.all_eq_true]
       intro j hj
       have hj' := List.mem_range.mp hj
-      have hk := h (j + 64 * m) (by omega)
+      have hk := h (j + 128 * m) (by omega)
       unfold regTabs at hk
-      rwa [show (j + 64 * m) / 64 = m by omega, show (j + 64 * m) % 64 = j by omega] at hk)
+      rwa [show (j + 128 * m) / 128 = m by omega, show (j + 128 * m) % 128 = j by omega] at hk)
     (fun o h => by
       simp only [alphaIn, vpowIn, lenOk, alphaCs, Bool.and_eq_true, List.all_eq_true,
         List.mem_range, decide_eq_true_eq] at h
       simp only [Bool.true_and, Bool.and_eq_true, List.all_eq_true, List.mem_range,
         decide_eq_true_eq]
-      exact ⟨h.1, fun k hk => by unfold regTabs; exact of_decide_eq_true (h.2 (k % 64) (Nat.mod_lt _ (by decide)) (k / 64) (by omega))⟩)
+      exact ⟨h.1, fun k hk => by unfold regTabs; exact of_decide_eq_true (h.2 (k % 128) (Nat.mod_lt _ (by decide)) (k / 128) (by omega))⟩)
 
 /-- The batched sum of the region challenge is `P_ab(s_j) + P_c(s_j)` with the region scalars. -/
 theorem alpha_sum (V : Nat) (vs : List Nat) (hvs : ∀ m, m < vs.length → rv vs m ≤ V)
-    (o : (Nat → Rows) × List E) (hρ : o.2.length = V - min 8 V) (α : E) {j : Nat} (hj : j < 64) :
+    (o : (Nat → Rows) × List E) (hρ : o.2.length = V - min 8 V) (α : E) {j : Nat} (hj : j < 128) :
     sumTo (fun m => mul (npow α m) (alphaCs V vs o j m)) vs.length =
       add (PabR vs (tauOf V o.2) α o.1 (skipPoint j)) (PcR vs (tauOf V o.2) α o.1 (skipPoint j)) := by
   unfold PabR PcR
@@ -733,13 +750,13 @@ theorem alpha_sum (V : Nat) (vs : List Nat) (hvs : ∀ m, m < vs.length → rv v
 `τ = pin ++ ρ` and `α`. -/
 def skipIn (V : Nat) (vs : List Nat) (a : ((Nat → Rows) × List E) × E) : Bool :=
   decide (a.1.2.length = V - min 8 V) &&
-    (List.range 64).all fun j =>
+    (List.range 128).all fun j =>
       decide (PabR vs (tauOf V a.1.2) a.2 a.1.1 (skipPoint j) =
         PcR vs (tauOf V a.1.2) a.2 a.1.1 (skipPoint j))
 
 theorem alphaRed_sound (V : Nat) (vs : List Nat) (hvs : ∀ m, m < vs.length → rv vs m ≤ V) :
     (alphaRed V vs).Sound (alphaIn V vs) (skipIn V vs) :=
-  sound_mono (vpowRed_sound 64 vs.length (alphaCs V vs) (lenOk V)) (fun _ h => h)
+  sound_mono (vpowRed_sound 128 vs.length (alphaCs V vs) (lenOk V)) (fun _ h => h)
     (fun a h => by
       simp only [skipIn, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true,
         List.mem_range] at h
@@ -817,13 +834,13 @@ theorem cubeSum_rowTerms (V : Nat) (vs : List Nat) (hvs : ∀ m, m < vs.length �
   rw [chi, ite_eq_left hx, one_mul, Nat.mod_eq_of_lt hx]
   rfl
 
-/-- `verify`: the 128 sent values, `P_c` on `S` then `P_ab` on `Λ`; at the challenge `λ`,
-`c_at_lambda = Σ_{j<64} sent_j bit_weights(λ)_j` and
-`ab_at_lambda = Σ_{k<128} sent_k point_weights(λ)_k`. A message of another length is refused. -/
+/-- `verify`: the 256 sent values, `P_c` on `S` then `P_ab` on `Λ`; at the challenge `λ`,
+`c_at_lambda = Σ_{j<128} sent_j bit_weights(λ)_j` and
+`ab_at_lambda = Σ_{k<256} sent_k point_weights(λ)_k`. A message of another length is refused. -/
 def skipRun (a : ((Nat → Rows) × List E) × E) (msg : List E) (lam : E) : Option (Ctx × E) :=
-  if msg.length = 128 then
-    some (⟨a.1.1, a.1.2, a.2, lam, dotW 64 (fun j => msg.getD j zero) lam⟩,
-      dotW 128 (fun j => msg.getD j zero) lam)
+  if msg.length = 256 then
+    some (⟨a.1.1, a.1.2, a.2, lam, dotW 128 (fun j => msg.getD j zero) lam⟩,
+      dotW 256 (fun j => msg.getD j zero) lam)
   else none
 
 /-- After `λ`: the receiver's two values are the true ones. -/
@@ -833,10 +850,10 @@ def skipLive (V : Nat) (vs : List Nat) (a : ((Nat → Rows) × List E) × E) (ms
   | some b => scIn V (rowTerms V vs) (rowOk V vs) b
   | none => false
 
-/-- The skip round: message of step `1`, one challenge, `127` flips. -/
+/-- The skip round: message of step `1`, one challenge, `255` flips. -/
 def skipRed (V : Nat) (vs : List Nat) : Red E (((Nat → Rows) × List E) × E) (Ctx × E) where
   N := 1
-  deg := fun _ => 127
+  deg := fun _ => 255
   run P a rs := match rs with
     | [lam] => skipRun a (P [] 1) lam
     | _ => none
@@ -848,18 +865,18 @@ theorem sub_length_le (p q : UniPoly E) {n : Nat} (hp : p.coeffs.length ≤ n)
     (hq : q.coeffs.length ≤ n) : (p.sub q).coeffs.length ≤ n :=
   Nat.le_trans (UniPoly.subCoeffs_length_le p.coeffs q.coeffs) (Nat.max_le.mpr ⟨hp, hq⟩)
 
-/-- Two differences with at most 128 coefficients, not both vanishing identically: the values
-where both vanish are at most 127 of any duplicate-free list. -/
+/-- Two differences with at most 256 coefficients, not both vanishing identically: the values
+where both vanish are at most 255 of any duplicate-free list. -/
 theorem two_poly_count (S : List E) (hS : S.Nodup) (live : E → Bool) (Dab Dc : UniPoly E)
-    (hab : Dab.coeffs.length ≤ 127 + 1) (hc : Dc.coeffs.length ≤ 127 + 1)
+    (hab : Dab.coeffs.length ≤ 255 + 1) (hc : Dc.coeffs.length ≤ 255 + 1)
     (hlive : ∀ lam, live lam = true → Dab.eval lam = zero ∧ Dc.eval lam = zero)
     (hnz : (∀ z, Dab.eval z = zero) → (∀ z, Dc.eval z = zero) → False) :
-    (S.filter live).length ≤ 127 := by
-  have roots : ∀ D : UniPoly E, D.coeffs.length ≤ 127 + 1 → (∃ c ∈ D.coeffs, c ≠ zero) →
-      (∀ lam, live lam = true → D.eval lam = zero) → (S.filter live).length ≤ 127 :=
+    (S.filter live).length ≤ 255 := by
+  have roots : ∀ D : UniPoly E, D.coeffs.length ≤ 255 + 1 → (∃ c ∈ D.coeffs, c ≠ zero) →
+      (∀ lam, live lam = true → D.eval lam = zero) → (S.filter live).length ≤ 255 :=
     fun D hD hne hroot =>
       Nat.le_trans (length_filter_mono S _ _ fun r _ hr => decide_eq_true (hroot r hr))
-        (schwartzZippel_roots_le_deg 127 D S hS hD hne)
+        (schwartzZippel_roots_le_deg 255 D S hS hD hne)
   have allz : ∀ D : UniPoly E, ¬ (∃ c ∈ D.coeffs, c ≠ zero) → ∀ z, D.eval z = zero :=
     fun D h z => UniPoly.evalCoeffs_eq_zero_of_all_zero z D.coeffs fun c hc =>
       Classical.byContradiction fun hne => h ⟨c, hc, hne⟩
@@ -869,23 +886,23 @@ theorem two_poly_count (S : List E) (hS : S.Nodup) (live : E → Bool) (Dab Dc :
   · exact roots Dc hc h2 fun lam h => (hlive lam h).2
   exact (hnz (allz Dab h1) (allz Dc h2)).elim
 
-/-- From a false `skipIn`, at most 127 values of `λ` leave both of the receiver's values true. -/
+/-- From a false `skipIn`, at most 255 values of `λ` leave both of the receiver's values true. -/
 theorem skip_flip (V : Nat) (vs : List Nat) (hvs : ∀ m, m < vs.length → rv vs m ≤ V)
     (S : List E) (hS : S.Nodup) (a : ((Nat → Rows) × List E) × E) (msg : List E)
     (hdead : skipIn V vs a = false) :
-    (S.filter fun lam => skipLive V vs a msg lam).length ≤ 127 := by
+    (S.filter fun lam => skipLive V vs a msg lam).length ≤ 255 := by
   have none_case : (∀ lam, skipLive V vs a msg lam = false) →
-      (S.filter fun lam => skipLive V vs a msg lam).length ≤ 127 := fun h =>
+      (S.filter fun lam => skipLive V vs a msg lam).length ≤ 255 := fun h =>
     Nat.le_trans (length_filter_mono S _ (fun _ => false) fun r _ hr => by rw [h r] at hr; exact hr)
-      (filter_false_length S 127)
-  by_cases hm : msg.length = 128
+      (filter_false_length S 255)
+  by_cases hm : msg.length = 256
   case neg => exact none_case fun lam => by simp only [skipLive, skipRun, hm, ite_false]
   by_cases hlen : a.1.2.length = V - min 8 V
   case neg =>
     exact none_case fun lam => by
       simp only [skipLive, skipRun, hm, ite_true, scIn, rowOk, hlen, decide_false,
         Bool.false_and]
-  obtain ⟨j, hj, hne⟩ : ∃ j, j < 64 ∧ PabR vs (tauOf V a.1.2) a.2 a.1.1 (skipPoint j) ≠
+  obtain ⟨j, hj, hne⟩ : ∃ j, j < 128 ∧ PabR vs (tauOf V a.1.2) a.2 a.1.1 (skipPoint j) ≠
       PcR vs (tauOf V a.1.2) a.2 a.1.1 (skipPoint j) :=
     Classical.byContradiction fun hno => by
       have : skipIn V vs a = true := by
@@ -894,27 +911,27 @@ theorem skip_flip (V : Nat) (vs : List Nat) (hvs : ∀ m, m < vs.length → rv v
         exact fun j hj => Classical.byContradiction fun h => hno ⟨j, hj, h⟩
       rw [this] at hdead
       cases hdead
-  have hDab : ∀ z, ((lagrangePoly skipPoint (fun j => msg.getD j zero) 128).sub
+  have hDab : ∀ z, ((lagrangePoly skipPoint (fun j => msg.getD j zero) 256).sub
       (PabRPoly vs (tauOf V a.1.2) a.2 a.1.1)).eval z =
-      sub (dotW 128 (fun j => msg.getD j zero) z) (PabR vs (tauOf V a.1.2) a.2 a.1.1 z) :=
+      sub (dotW 256 (fun j => msg.getD j zero) z) (PabR vs (tauOf V a.1.2) a.2 a.1.1 z) :=
     fun z => by rw [UniPoly.eval_sub, lagrangePoly_eval, PabRPoly_eval, dotW_eq_interpAt]
-  have hDc : ∀ z, ((lagrangePoly skipPoint (fun j => msg.getD j zero) 64).sub
+  have hDc : ∀ z, ((lagrangePoly skipPoint (fun j => msg.getD j zero) 128).sub
       (PcRPoly vs (tauOf V a.1.2) a.2 a.1.1)).eval z =
-      sub (dotW 64 (fun j => msg.getD j zero) z) (PcR vs (tauOf V a.1.2) a.2 a.1.1 z) :=
+      sub (dotW 128 (fun j => msg.getD j zero) z) (PcR vs (tauOf V a.1.2) a.2 a.1.1 z) :=
     fun z => by rw [UniPoly.eval_sub, lagrangePoly_eval, PcRPoly_eval, dotW_eq_interpAt]
   refine two_poly_count S hS (fun lam => skipLive V vs a msg lam)
-    ((lagrangePoly skipPoint (fun j => msg.getD j zero) 128).sub
+    ((lagrangePoly skipPoint (fun j => msg.getD j zero) 256).sub
       (PabRPoly vs (tauOf V a.1.2) a.2 a.1.1))
-    ((lagrangePoly skipPoint (fun j => msg.getD j zero) 64).sub
+    ((lagrangePoly skipPoint (fun j => msg.getD j zero) 128).sub
       (PcRPoly vs (tauOf V a.1.2) a.2 a.1.1))
-    (sub_length_le _ _ (lagrangePoly_length skipPoint _ 128 (by decide))
+    (sub_length_le _ _ (lagrangePoly_length skipPoint _ 256 (by decide))
       (Nat.le_succ_of_le (PabRPoly_length _ _ _ _)))
-    (sub_length_le _ _ (Nat.le_trans (lagrangePoly_length skipPoint _ 64 (by decide)) (by decide))
+    (sub_length_le _ _ (Nat.le_trans (lagrangePoly_length skipPoint _ 128 (by decide)) (by decide))
       (Nat.le_trans (PcRPoly_length _ _ _ _) (by decide)))
     (fun lam hl => ?_) (fun e1 e2 => ?_)
   · have e : skipLive V vs a msg lam = scIn V (rowTerms V vs) (rowOk V vs)
-        (⟨a.1.1, a.1.2, a.2, lam, dotW 64 (fun j => msg.getD j zero) lam⟩,
-          dotW 128 (fun j => msg.getD j zero) lam) := by
+        (⟨a.1.1, a.1.2, a.2, lam, dotW 128 (fun j => msg.getD j zero) lam⟩,
+          dotW 256 (fun j => msg.getD j zero) lam) := by
       unfold skipLive skipRun
       rw [ite_eq_left hm]
     rw [e] at hl
@@ -1133,23 +1150,23 @@ theorem skipZerocheck_N (V : Nat) (vs : List Nat) :
 
 theorem skipZerocheck_degSum (V : Nat) (vs : List Nat) :
     degSum (skipZerocheck V vs).deg 0 (skipZerocheck V vs).N =
-      (V - min 8 V) + (vs.length - 1) + 127 + 3 * V := by
+      (V - min 8 V) + (vs.length - 1) + 255 + 3 * V := by
   unfold skipZerocheck
   rw [Red.comp_degSum, Red.comp_degSum, Red.comp_degSum, Red.comp_degSum]
   show degSum (fun _ => 1) 0 (V - min 8 V) + (degSum (fun _ => vs.length - 1) 0 1 +
-    (degSum (fun _ => 127) 0 1 + (degSum (fun _ => 3) 0 V + degSum (fun _ => 0) 0 0))) = _
+    (degSum (fun _ => 255) 0 1 + (degSum (fun _ => 3) 0 V + degSum (fun _ => 0) 0 0))) = _
   rw [degSum_const, degSum_const, degSum_const, degSum_const, degSum_const]
   omega
 
 /-- **The skip zerocheck of several regions, counted.** Regions `m < M = vs.length` of
-`2^(v_m)` rows (`t m`, three tables of 64 bits each), not all satisfying `A ∧ B = C` on every
+`2^(v_m)` rows (`t m`, three tables of 128 bits each), not all satisfying `A ∧ B = C` on every
 bit of every row (`regOk vs t = false`), against any prover strategy `P`: among the `|S|^N`
 challenge tuples drawn from a duplicate-free list `S` of field elements
 (`N = (V - d) + 1 + 1 + V`, `d = min 8 V`: the drawn coordinates of `τ`, `α`, `λ`, the row
 rounds), the fraction on which the receiver accepts and is left with true claims (`finOut`:
 `fa_m`, `fb_m` the extensions of region `m`'s polynomials at `(λ, r[..v_m])`, and
 `pc = Σ_m α^m Π_{q ≥ v_m} (1 + τ_q) P_c,m(λ)`) is at most
-`((V - d) + (M - 1) + 127 + 3 V) / |S|`.
+`((V - d) + (M - 1) + 255 + 3 V) / |S|`.
 
 The receiver is `ArxCo::verify_in` through `skip::verify` and `final_weights`/`final_claim`;
 one region (`vs = [V]`, as when the instance count is a power of two) is
@@ -1167,17 +1184,17 @@ theorem skipZerocheck_count (V : Nat) (vs : List Nat) (hvs : ∀ m, m < vs.lengt
     (S : List E) (hS : S.Nodup) (P : Strat E) (t : Nat → Rows) (ht : regOk vs t = false) :
     ((tuples S ((V - min 8 V) + 1 + 1 + V)).filter
         ((skipZerocheck V vs).accepts (finOut V vs) P t)).length * S.length ≤
-      ((V - min 8 V) + (vs.length - 1) + 127 + 3 * V) *
+      ((V - min 8 V) + (vs.length - 1) + 255 + 3 * V) *
         S.length ^ ((V - min 8 V) + 1 + 1 + V) := by
   have h := Red.count (skipZerocheck_sound V vs hvs) S hS P t ht
   rwa [skipZerocheck_degSum, skipZerocheck_N] at h
 
-/-- One region of `2^V` rows: the count is `((V - d) + 127 + 3 V) / |S|`. -/
+/-- One region of `2^V` rows: the count is `((V - d) + 255 + 3 V) / |S|`. -/
 theorem skipZerocheck_count_one (V : Nat) (S : List E) (hS : S.Nodup) (P : Strat E) (t : Rows)
     (ht : relOk V t = false) :
     ((tuples S ((V - min 8 V) + 1 + 1 + V)).filter
         ((skipZerocheck V [V]).accepts (finOut V [V]) P fun _ => t)).length * S.length ≤
-      ((V - min 8 V) + 127 + 3 * V) * S.length ^ ((V - min 8 V) + 1 + 1 + V) := by
+      ((V - min 8 V) + 255 + 3 * V) * S.length ^ ((V - min 8 V) + 1 + 1 + V) := by
   have h := skipZerocheck_count V [V] (fun m hm => by
       simp only [List.length_singleton] at hm
       simp [rv, show m = 0 by omega]) S hS P (fun _ => t)
@@ -1185,7 +1202,7 @@ theorem skipZerocheck_count_one (V : Nat) (S : List E) (hS : S.Nodup) (P : Strat
   simpa using h
 
 #assert_std_axioms sound_mono nodes_distinct dotW_node dotW_poly prodTo_xor cst_add skipPoint_sub
-  lagW_eq_rust PabPoly_length PabPoly_eval relOk_of_pinTabs sum_split mle_pinTabs onePlusProd_eq eqTab_low sum_eqTab_low relOk_of_pad
+  lagW_eq_rust lagW_bits lagW_points PabPoly_length PabPoly_eval relOk_of_pinTabs sum_split mle_pinTabs onePlusProd_eq eqTab_low sum_eqTab_low relOk_of_pad
   Pab_pad Pc_pad PabRPoly_length PabRPoly_eval small_region vpowRed_sound pinRed_sound
   alpha_sum alphaRed_sound cubeSum_rowTerms skip_flip skipRed_sound chi_valid per_valid
   rowsRed_sound mle_chi mle_per finRed_sound skipZerocheck_sound skipZerocheck_degSum
