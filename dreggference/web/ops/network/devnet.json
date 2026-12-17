@@ -6,7 +6,8 @@
     "genesis": "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG",
     "program": "4wrNLFWSEBbQPbPRT6rJYJnd7aULW8V62YgtTBh9UW4a",
     "verifier": "BjY7RhDXchJM1QKXgnzjV3WWU14EgBDBf9j9ubmTZ1PS",
-    "pool_id": "5b44915c71bb70797d952473313475f8e4a501cfdc8ca508d14c5358d21b047a"
+    "pool_id": "5b44915c71bb70797d952473313475f8e4a501cfdc8ca508d14c5358d21b047a",
+    "payword_vk": "2RZFKaLtZShjLWHon9o3vGgkQhk4tp2HV8rSKjq1AdE9"
   },
   "ethereum": {
     "chain_id": 11155111,
@@ -25,16 +26,156 @@
     "eth_feed": "/var/lib/dreggfi-eth-activity/feed.json"
   },
   "market": {
-    "ledger": { "ordered_local": { "root": "${RUN}/ledger" } },
+    "ledger": {
+      "ordered_local": {
+        "root": "${RUN}/ledger"
+      }
+    },
     "scope": {
       "program": "0101010101010101010101010101010101010101010101010101010101010101",
       "genesis": "0202020202020202020202020202020202020202020202020202020202020202",
       "pool_id": "0303030303030303030303030303030303030303030303030303030303030303"
     },
     "asset": "0909090909090909090909090909090909090909090909090909090909090909",
-    "clock": { "solana": { "refresh_ms": 2000 } },
-    "schedule": { "activation_slots": 150, "slots_per_tick": 75, "horizon_slots": 9000, "skew_slots": 32 },
-    "roster": { "registry": { "min_bond": 1, "hints": "${RUN}/providers" } },
-    "model": { "registered": "ternary-bonsai-2-2b" }
+    "clock": {
+      "solana": {
+        "refresh_ms": 2000
+      }
+    },
+    "schedule": {
+      "activation_slots": 150,
+      "slots_per_tick": 75,
+      "horizon_slots": 9000,
+      "skew_slots": 32
+    },
+    "roster": {
+      "registry": {
+        "min_bond": 1,
+        "hints": "${RUN}/providers"
+      }
+    },
+    "model": {
+      "registered": "ternary-bonsai-2-2b"
+    }
+  },
+  "deploy": {
+    "steps": [
+      {
+        "name": "build-core",
+        "exe": "${SOLANA_BIN}/cargo-build-sbf",
+        "args": [
+          "--arch",
+          "v3",
+          "--manifest-path",
+          "${TREE}/dreggference/crates/dreggference-program/Cargo.toml",
+          "--sbf-out-dir",
+          "${RUN}/so",
+          "--tools-version",
+          "v1.53",
+          "--",
+          "--locked"
+        ],
+        "env": {
+          "CARGO_TARGET_DIR": "${SBF_TARGET}/core"
+        },
+        "creates": "${RUN}/so/dreggference_program.so"
+      },
+      {
+        "name": "build-verifier",
+        "exe": "${SOLANA_BIN}/cargo-build-sbf",
+        "args": [
+          "--arch",
+          "v3",
+          "--manifest-path",
+          "${TREE}/dsig-v2/crates/dsig-solana-sbf/Cargo.toml",
+          "--sbf-out-dir",
+          "${RUN}/so",
+          "--tools-version",
+          "v1.53",
+          "--",
+          "--locked"
+        ],
+        "env": {
+          "CARGO_TARGET_DIR": "${SBF_TARGET}/verifier"
+        },
+        "creates": "${RUN}/so/dsig_solana_sbf.so"
+      },
+      {
+        "name": "build-court",
+        "exe": "${SOLANA_BIN}/cargo-build-sbf",
+        "args": [
+          "--arch",
+          "v3",
+          "--manifest-path",
+          "${TREE}/dreggference/crates/dreggference-col-dispute/Cargo.toml",
+          "--sbf-out-dir",
+          "${RUN}/so",
+          "--tools-version",
+          "v1.53",
+          "--",
+          "--locked"
+        ],
+        "env": {
+          "CARGO_TARGET_DIR": "${SBF_TARGET}/court"
+        },
+        "creates": "${RUN}/so/dreggference_col_dispute.so"
+      },
+      {
+        "name": "build-fill",
+        "exe": "${SOLANA_BIN}/cargo-build-sbf",
+        "args": [
+          "--arch",
+          "v3",
+          "--manifest-path",
+          "${TREE}/dreggference/crates/dreggference-fill-adapter/Cargo.toml",
+          "--sbf-out-dir",
+          "${RUN}/so",
+          "--tools-version",
+          "v1.53",
+          "--",
+          "--locked"
+        ],
+        "env": {
+          "CARGO_TARGET_DIR": "${SBF_TARGET}/fill"
+        },
+        "creates": "${RUN}/so/dreggference_fill_adapter.so"
+      },
+      {
+        "name": "solana",
+        "exe": "${BIN}/dreggfi-devnetd",
+        "args": [
+          "deploy",
+          "--rpc-url",
+          "${SOLANA_RPC}",
+          "--run",
+          "${RUN}/solana",
+          "--solana",
+          "${SOLANA_BIN}/solana",
+          "--node",
+          "${BIN}/dreggference-node",
+          "--authority",
+          "${FI_KEYS}/authority.json",
+          "--relayer",
+          "${FI_KEYS}/relayer.json",
+          "--operator",
+          "${FI_KEYS}/operator.json",
+          "--core-so",
+          "${RUN}/so/dreggference_program.so",
+          "--verifier-so",
+          "${RUN}/so/dsig_solana_sbf.so",
+          "--court-so",
+          "${RUN}/so/dreggference_col_dispute.so",
+          "--fill-so",
+          "${RUN}/so/dreggference_fill_adapter.so",
+          "--offer-url",
+          "https://fi-demo.dregg.pro/v1/inference/offer",
+          "--session-url",
+          "wss://fi-demo.dregg.pro/bonsai",
+          "--public-rpc",
+          "https://api.devnet.solana.com"
+        ],
+        "creates": "${RUN}/solana/network.json"
+      }
+    ]
   }
 }

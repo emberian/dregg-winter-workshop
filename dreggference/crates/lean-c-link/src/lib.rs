@@ -92,8 +92,17 @@ pub fn link(project: &Path, module: &str, exports: &[(&str, &str)], lib_name: &s
         .unwrap();
         let root = lean_prefix();
         let mut clang = Command::new(llvm.join("clang"));
+        clang.arg("--target=sbf");
+        // `sbpfv3-solana-solana` (cargo-build-sbf --arch v3) needs objects of the same SBPF
+        // version as the program it links into.
+        let target = env::var("TARGET").unwrap();
+        if let Some(cpu) = target.strip_prefix("sbpf").and_then(|t| t.split('-').next()) {
+            if !cpu.is_empty() {
+                clang.arg(format!("-mcpu={cpu}"));
+            }
+        }
         clang
-            .args(["--target=sbf", "-nostdinc", "-ffreestanding", "-fno-builtin", "-isystem"])
+            .args(["-nostdinc", "-ffreestanding", "-fno-builtin", "-isystem"])
             .arg(&stub)
             .arg("-isystem")
             .arg(root.join("include/clang"))
