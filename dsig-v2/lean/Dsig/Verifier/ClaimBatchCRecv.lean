@@ -136,11 +136,13 @@ instance instTree (w : UInt64 → UInt64) : RecvOps (TreeOf w) RTok where
   get t i := t.s.getD i.toNat zeroT
   len t := UInt64.ofNat t.s.size
   isZero _ := false
-  recv t tag k := { t with s := t.s ++ ((List.range k.toNat).map fun i => Tree.leaf (.recv tag.toNat t.d i)).toArray }
-  draw t := { t with s := t.s.push (.leaf (.draw t.d)), d := t.d + 1 }
+  recv t tag k := { t with
+    s := t.s ++ ((List.range k.toNat).map fun i => Tree.leaf (.recv tag.toNat t.d i)).toArray
+    ev := t.ev ++ ((List.range k.toNat).map fun i => TEv.recv tag.toNat t.d i).toArray }
+  draw t := { t with s := t.s.push (.leaf (.draw t.d)), d := t.d + 1, ev := t.ev.push (.draw t.d) }
   assertZero t h := { t with asserts := t.asserts.push h }
-  absorb t _ _ := t
-  absorbWord t _ _ := t
+  absorb t tag h := { t with ev := t.ev.push (.absorb tag.toNat h) }
+  absorbWord t tag w := { t with ev := t.ev.push (.absorbWord tag.toNat w) }
 
 variable {F : Type} [LawfulCommRing F]
 
@@ -221,8 +223,13 @@ theorem evalHom {I : Interp F} {env : Env F} (hI : AtEnv I env) :
 /-- The recorded receiver from the scratch list `init`: the asserted trees, and the two entries
     it ends with. -/
 def recordedRoots (w : UInt64 → UInt64) (K : UInt64) (defer : Bool) (init : Array Tree) : List Tree × List Tree :=
-  let t := receive (H := TreeOf w) (⟨init, 0, #[]⟩ : RTok) K defer
+  let t := receive (H := TreeOf w) (RTok.start init) K defer
   (t.asserts.toList, t.s.toList.drop (t.s.size - 2))
+
+/-- The transcript events the recorded receiver makes, in order: the count `K` absorbed, the
+    claims' values absorbed, then the rounds' messages and challenges. -/
+def recordedEvents (w : UInt64 → UInt64) (K : UInt64) (defer : Bool) (init : Array Tree) : List TEv :=
+  (receive (H := TreeOf w) (RTok.start init) K defer).ev.toList
 
 /-- **The program of the claim batch's receiver**: `linearizeAll` of the asserted trees and the
     two outputs; the asserted trees' registers come first. -/
@@ -235,7 +242,7 @@ theorem recordReceive_def (w : UInt64 → UInt64) (K : UInt64) (defer : Bool) (i
 
 theorem recordedRoots_fst (w : UInt64 → UInt64) (K : UInt64) (defer : Bool) (init : Array Tree) :
     (recordedRoots w K defer init).1 =
-      (receive (H := TreeOf w) (⟨init, 0, #[]⟩ : RTok) K defer).asserts.toList := rfl
+      (receive (H := TreeOf w) (RTok.start init) K defer).asserts.toList := rfl
 
 /-- The model's run of the receiver from the values `vs`. -/
 noncomputable def modelRun (env : Env F) (K : UInt64) (defer : Bool) (vs : List F) : ClaimBatchCDyn.St F :=
@@ -244,10 +251,10 @@ noncomputable def modelRun (env : Env F) (K : UInt64) (defer : Bool) (vs : List 
 theorem modelRun_eq {I : Interp F} {env : Env F} (hI : AtEnv I env) (K : UInt64) (defer : Bool)
     (init : Array Tree) :
     modelRun env K defer (init.toList.map (Tree.eval I)) =
-      evalTok I (receive (H := TreeOf env.w) (⟨init, 0, #[]⟩ : RTok) K defer) := by
-  have e := receive_hom (evalHom hI) (⟨init, 0, #[]⟩ : RTok) K defer
-  have e0 : evalTok I (⟨init, 0, #[]⟩ : RTok) = (⟨init.toList.map (Tree.eval I), 0, true⟩ : ClaimBatchCDyn.St F) := by
-    simp [evalTok]
+      evalTok I (receive (H := TreeOf env.w) (RTok.start init) K defer) := by
+  have e := receive_hom (evalHom hI) (RTok.start init) K defer
+  have e0 : evalTok I (RTok.start init) = (⟨init.toList.map (Tree.eval I), 0, true⟩ : ClaimBatchCDyn.St F) := by
+    simp [evalTok, RTok.start]
   rw [e0] at e
   exact e.symm
 
@@ -287,7 +294,7 @@ theorem recordReceive_out {I : Interp F} {env : Env F} (hI : AtEnv I env) (K : U
     List.getElem_append_right (by omega)]
   simp only [Nat.add_sub_cancel_left]
   rw [modelRun_eq hI]
-  generalize hR : receive (H := TreeOf env.w) (⟨init, 0, #[]⟩ : RTok) K defer = R at hk ⊢
+  generalize hR : receive (H := TreeOf env.w) (RTok.start init) K defer = R at hk ⊢
   have e : (recordedRoots env.w K defer init).2 = R.s.toList.drop (R.s.size - 2) := by
     rw [← hR]; rfl
   simp only [e] at hk ⊢

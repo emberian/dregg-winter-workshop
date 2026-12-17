@@ -607,8 +607,10 @@ instance instTree (w : UInt64 → UInt64) : Ops (WiringCRecord.TreeOf w) RTok wh
   push t h := { t with s := t.s.push h }
   get t i := t.s.getD i.toNat zeroT
   len t := UInt64.ofNat t.s.size
-  recv t tag k := { t with s := t.s ++ ((List.range k.toNat).map fun i => Tree.leaf (.recv tag.toNat t.d i)).toArray }
-  draw t := { t with s := t.s.push (.leaf (.draw t.d)), d := t.d + 1 }
+  recv t tag k := { t with
+    s := t.s ++ ((List.range k.toNat).map fun i => Tree.leaf (.recv tag.toNat t.d i)).toArray
+    ev := t.ev ++ ((List.range k.toNat).map fun i => TEv.recv tag.toNat t.d i).toArray }
+  draw t := { t with s := t.s.push (.leaf (.draw t.d)), d := t.d + 1, ev := t.ev.push (.draw t.d) }
   assertZero t h := { t with asserts := t.asserts.push h }
 
 variable {F : Type} [LawfulCommRing F]
@@ -707,8 +709,13 @@ def outCount (w : UInt64 → UInt64) : Nat :=
 
 /-- The recorded receiver for the words `w`: the asserted trees, then the outputs. -/
 def recordedRoots (w : UInt64 → UInt64) : List Tree × List Tree :=
-  let t := receive (H := WiringCRecord.TreeOf w) (⟨#[], 0, #[]⟩ : RTok)
+  let t := receive (H := WiringCRecord.TreeOf w) (RTok.start #[])
   (t.asserts.toList, t.s.toList.drop (t.s.size - outCount w))
+
+/-- The transcript events the recorded receiver makes, in order (`Trace.TEv`): the list the
+    transcript's port relation is stated over. -/
+def recordedEvents (w : UInt64 → UInt64) : List TEv :=
+  (receive (H := WiringCRecord.TreeOf w) (RTok.start #[])).ev.toList
 
 /-- **The program of the receiver**: `linearizeAll` of the asserted trees and the outputs; the
     asserted trees' registers come first. -/
@@ -719,16 +726,16 @@ theorem recordReceive_def (w : UInt64 → UInt64) :
     recordReceive w = linearizeAll ((recordedRoots w).1 ++ (recordedRoots w).2) := rfl
 
 theorem recordedRoots_fst (w : UInt64 → UInt64) :
-    (recordedRoots w).1 = (receive (H := WiringCRecord.TreeOf w) (⟨#[], 0, #[]⟩ : RTok)).asserts.toList := rfl
+    (recordedRoots w).1 = (receive (H := WiringCRecord.TreeOf w) (RTok.start #[])).asserts.toList := rfl
 
 /-- The model's run of the receiver from the empty state. -/
 noncomputable def modelRun (env : Env F) : St F := receive (H := Model env) (⟨[], 0, true⟩ : Tok env)
 
 theorem modelRun_eq {I : Interp F} {env : Env F} (hI : AtEnv I env) :
-    modelRun env = evalTok I (receive (H := WiringCRecord.TreeOf env.w) (⟨#[], 0, #[]⟩ : RTok)) := by
-  have e := receive_hom (evalHom hI) (⟨#[], 0, #[]⟩ : RTok)
-  have e0 : evalTok I (⟨#[], 0, #[]⟩ : RTok) = (⟨[], 0, true⟩ : St F) := by
-    simp [evalTok]
+    modelRun env = evalTok I (receive (H := WiringCRecord.TreeOf env.w) (RTok.start #[])) := by
+  have e := receive_hom (evalHom hI) (RTok.start #[])
+  have e0 : evalTok I (RTok.start #[]) = (⟨[], 0, true⟩ : St F) := by
+    simp [evalTok, RTok.start]
   rw [e0] at e
   exact e.symm
 
@@ -766,7 +773,7 @@ theorem recordReceive_out {I : Interp F} {env : Env F} (hI : AtEnv I env) (k : N
     List.getElem_append_right (by omega)]
   simp only [Nat.add_sub_cancel_left]
   rw [modelRun_eq hI]
-  generalize hR : receive (H := WiringCRecord.TreeOf env.w) (⟨#[], 0, #[]⟩ : RTok) = R at hk ⊢
+  generalize hR : receive (H := WiringCRecord.TreeOf env.w) (RTok.start #[]) = R at hk ⊢
   have e : (recordedRoots env.w).2 = R.s.toList.drop (R.s.size - outCount env.w) := by
     rw [← hR]; rfl
   simp only [e] at hk ⊢

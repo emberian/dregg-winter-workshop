@@ -155,13 +155,27 @@ def mkFrob (a : Tree) (j : Nat) : Tree :=
     | .leaf .one => a
     | _ => .frob (mixHash (mixHash 0x6672 a.hsh) (hash j)) j a
 
+/-- A transcript event of a recorded run, in the order the compiled definition makes them: a
+    statement word absorbed (message `tag`), a value absorbed (the tree it is), value `i` of
+    message `tag` received after `d` challenges (the leaf `recv tag d i`), challenge `d` drawn
+    (the leaf `draw d`). The transcript's port relation is stated over this list. -/
+inductive TEv where
+  | absorbWord (tag : Nat) (w : UInt64)
+  | absorb (tag : Nat) (h : Tree)
+  | recv (tag d i : Nat)
+  | draw (d : Nat)
+
 /-- The token of a recording instance whose module reads a transcript: the scratch list of
     trees, the number of challenges drawn (the `d` of the leaves `recv tag d i` and `draw d` it
-    pushes), and the trees `assertZero` was given, in order. -/
+    pushes), the trees `assertZero` was given, and the transcript events, in order. -/
 structure RTok where
   s : Array Tree
   d : Nat
   asserts : Array Tree
+  ev : Array TEv
+
+/-- The token a recording starts from, on the scratch list `s`. -/
+def RTok.start (s : Array Tree) : RTok := ⟨s, 0, #[], #[]⟩
 
 /-! ## Values -/
 
