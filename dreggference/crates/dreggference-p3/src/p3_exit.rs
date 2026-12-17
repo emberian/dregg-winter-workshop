@@ -529,7 +529,44 @@ fn prove(
     packet.extend(tape.rounds);
     packet.extend(encode(&[y]));
     packet.extend(tail);
+    // The screen before release, as for S03: it reads only the public
+    // transcript of this packet, replayed by the verifier. A refusal returns
+    // an error and no packet; it never retries with the same seed.
+    #[cfg(all(workshop_p3, p3_rank_check))]
+    screen(plan, public, &cs, &packet)
+        .map_err(|why| format!("mask rank check refused this packet: {why}"))?;
     Ok(packet)
+}
+
+/// The S03 rank screen at ExitP's shape (`p3_native_hiding::EXIT`): one fold
+/// group of 6 below the high positions and three kernel vectors.
+#[cfg(workshop_p3)]
+fn screen(
+    plan: &Permutation,
+    public: &Request,
+    cs: &Circuit,
+    packet: &[u8],
+) -> Result<crate::p3_native::p3_native_hiding::Report, String> {
+    use crate::p3_native::p3_native_hiding as hiding;
+    let recorder = p3_exit_wire::Recorder::default();
+    let verified = verify(plan, public, packet, recorder.clone())?;
+    let (draws, words) = p3_native_ring::extract(&recorder.recorded(), [27, 18], [6, 3], 6)
+        .ok_or("unexpected opening transcript")?;
+    let tape = hiding::exit_tape(verified.meta, &draws, &words).map_err(|e| format!("{e:?}"))?;
+    let mut used = vec![false; WORDS];
+    for side in cs.gates.iter().flatten() {
+        for term in &side.terms {
+            used[term.word] = true;
+        }
+    }
+    let forms = |emit: &mut dyn FnMut(usize, usize, &[Term])| {
+        for (i, gate) in cs.gates.iter().enumerate() {
+            for (side, s) in gate.iter().enumerate() {
+                emit(i, side, &s.terms);
+            }
+        }
+    };
+    hiding::rank(&hiding::EXIT, &forms, used, &tape).map_err(|e| format!("{e:?}"))
 }
 
 // Verification takes no secret input or externally supplied challenges.
@@ -538,6 +575,10 @@ struct Verified {
     opening: salted::Proof,
     point: Vec<F>,
     value: F,
+    /// Gate coins, gamma, eta and the wiring point with the share selector
+    /// last: the coins the screen before release reads.
+    #[cfg_attr(not(workshop_p3), allow(dead_code))]
+    meta: Vec<F>,
 }
 
 fn verify<H: CryptographicHasher<u8, [u8; 32]> + Send + Sync>(
@@ -586,6 +627,7 @@ fn verify<H: CryptographicHasher<u8, [u8; 32]> + Send + Sync>(
         point.push(t);
     }
     point.rotate_left(1);
+    let meta = [&u[..], &[gamma, eta], &point].concat();
     let cs = Circuit::build(plan, public, None);
     let (constant, weight) = wire::terminal(&cs.terms(&u, gamma, eta), &point[..ROUNDS]);
     let y = field(raw);
@@ -609,6 +651,7 @@ fn verify<H: CryptographicHasher<u8, [u8; 32]> + Send + Sync>(
         opening,
         point,
         value: y,
+        meta,
     })
 }
 #[cfg(all(target_arch = "wasm32", not(exit_private)))]

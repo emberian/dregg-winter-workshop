@@ -12,6 +12,13 @@ use std::{fs, path::Path};
 #[derive(Clone, Default)]
 pub(super) struct Recorder(Arc<Mutex<Vec<u8>>>);
 
+impl Recorder {
+    /// Every hash call so far: u32-LE length, message, digest.
+    pub(super) fn recorded(&self) -> Vec<u8> {
+        self.0.lock().map(|r| r.clone()).unwrap_or_default()
+    }
+}
+
 impl CryptographicHasher<u8, [u8; 32]> for Recorder {
     fn hash_iter<I: IntoIterator<Item = u8>>(&self, input: I) -> [u8; 32] {
         let preimage: Vec<_> = input.into_iter().collect();
