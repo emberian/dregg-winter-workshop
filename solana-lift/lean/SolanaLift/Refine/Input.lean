@@ -314,8 +314,10 @@ theorem transfer_input (cfg : Svm.SerializeCfg) (hc : cfg.vasAdjust = false) {t 
     · exact ⟨by rw [call.acc₀]; rfl, by rw [call.key₀]; rfl⟩
     · exact ⟨by rw [call.acc₁]; rfl, by rw [call.key₁]; rfl⟩
     · exact ⟨by rw [call.acc₂]; rfl, by rw [call.key₂]; rfl⟩
-  obtain ⟨sr, ok, input, regions, ⟨tail, buf, tailSize⟩, addr, preSize, pre⟩ :=
+  obtain ⟨sr, ok, input, regions, buf, addr, preSize, pre⟩ :=
     serialize_legacy cfg hc t instr pk (by rw [call.count]; decide) prog res
+  have tailSize := legacyTail_size_le cfg.directAccountPointers t instr
+  generalize legacyTail cfg.directAccountPointers t instr = tail at buf tailSize
   have r₀ : legacyRecord t instr 0 =
       fullRecord (instr.accounts.getD 0 default).isSigner (instr.accounts.getD 0 default).isWritable
         k₀ a₀ := by

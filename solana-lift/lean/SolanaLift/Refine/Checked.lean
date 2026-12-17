@@ -212,8 +212,10 @@ theorem checked_input (cfg : Svm.SerializeCfg) (hc : cfg.vasAdjust = false) {t :
     rw [show (instr.accounts.getD i default).indexInTxn = idxOf instr i from rfl, call.hacc i hi,
       call.hkey i hi]
     exact ⟨rfl, rfl⟩
-  obtain ⟨sr, ok, input, regions, ⟨tail, buf, tailSize⟩, addr, preSize, pre⟩ :=
+  obtain ⟨sr, ok, input, regions, buf, addr, preSize, pre⟩ :=
     serialize_legacy cfg hc t instr pk (by rw [count]; decide) prog res
+  have tailSize := legacyTail_size_le cfg.directAccountPointers t instr
+  generalize legacyTail cfg.directAccountPointers t instr = tail at buf tailSize
   have whole := Seg.refl sr.buffer
   rw [buf] at whole
   have recs := whole.inl.inl.inl.inl
