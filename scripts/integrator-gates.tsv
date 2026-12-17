@@ -327,3 +327,6 @@ solblock	panzk-zkvm	test:solana_block	-	consecutive_slots_in_parallel_keep_a_fin
 chain	panzk-zkvm	lib	-	three_nodes_agree_on_the_heaviest_chain_by_cumulative_work layerless_spine_dual_host_asert_fork_choice_rejects_longer_timestamp_jump_fork layerless_spine_end_to_end_conservation_permuted_bushel_tab_nft_tct_dpwt_and_fork_choice	light	-	-
 chain	dark-pouw	lib	-	chain::	light	-	-
 lv-wordrows	dsig-slab	lib	-	word_ops::tests::sublinear_uniform_block_evaluators_match_brute_force_and_prove_zk	light	-	-
+solcost-meter	dsig-solana-wire	lib	std	counted_cranks_verify_at_every_budget meter::tests slbc_freeze_refuses_a_row_over_the_crank_step_budget	light	-	-
+solcost-meter	dsig-solana-wire	test:lean_sol_meter	-	the_meter_prices_are_leans	light	-	-
+solcost-meter	dreggference-node	bin:dreggfi-devnetd	-	window_width_follows_the_work_left_in_a_row_phase	light	-	-

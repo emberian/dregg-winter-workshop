@@ -111,7 +111,7 @@ mod host {
         SlbcProveError, encode_slbc_vk_payload, extend_slbc_witness, host_rows, host_rows_hold,
         prove_slbc_for_sbf, prove_solana_slab_batch,
     };
-    use crate::slab::{DEFAULT_ROW_CHUNK, verify_crank_step};
+    use crate::slab::{Crank, DEFAULT_ROW_CHUNK, verify_crank, verify_crank_step};
     use crate::wire::*;
     use crate::wprg::VkView;
 
@@ -267,10 +267,8 @@ mod host {
         host_verify_with_chunk(vk_payload, proof, DEFAULT_ROW_CHUNK)
     }
 
-    fn host_verify_with_chunk(
-        vk_payload: &[u8], proof: &crate::prover::ProvedSlab, chunk: usize,
-    ) -> Result<Vec<u8>, u32> {
-        let vk = VkView::parse(vk_payload).expect("payload parses");
+    /// A frozen host stage holding `proof`, its scratch and tail filled with junk.
+    fn host_stage(vk: &VkView<'_>, proof: &crate::prover::ProvedSlab) -> Vec<u8> {
         let tail = vk.wprg.scratch_tail_bytes();
         let p = &proof.proof_bytes;
         let mut stage = vec![0u8; STAGE_PAYLOAD_OFF + p.len() + tail];
@@ -285,6 +283,14 @@ mod host {
         stage[STAGE_PAYLOAD_OFF + p.len()..].fill(0xA5);
         // Scratch is not trusted to arrive zeroed either.
         stage[STAGE_SCRATCH_OFF..STAGE_PAYLOAD_OFF].fill(0x5A);
+        stage
+    }
+
+    fn host_verify_with_chunk(
+        vk_payload: &[u8], proof: &crate::prover::ProvedSlab, chunk: usize,
+    ) -> Result<Vec<u8>, u32> {
+        let vk = VkView::parse(vk_payload).expect("payload parses");
+        let mut stage = host_stage(&vk, proof);
         let mut steps = Vec::new();
         loop {
             steps.push(stage[STAGE_CRANK_STEP]);
@@ -297,6 +303,44 @@ mod host {
             assert!(steps.len() < 20_000, "crank does not terminate");
         }
         Ok(steps)
+    }
+
+    /// Counted cranks at `budget` until verified; returns how many cranks it took.
+    fn host_verify_counted(
+        vk_payload: &[u8], proof: &crate::prover::ProvedSlab, budget: u64,
+    ) -> Result<usize, u32> {
+        let vk = VkView::parse(vk_payload).expect("payload parses");
+        let mut stage = host_stage(&vk, proof);
+        for cranks in 1..20_000 {
+            if verify_crank(&HostKeccak256, &vk, &mut stage, u8::MAX as usize, Crank::Counted { budget })? {
+                return Ok(cranks);
+            }
+        }
+        panic!("counted cranks do not terminate");
+    }
+
+    /// The counted crank verifies both mixed circuits (scratch tail with `IntMul` index rows,
+    /// and fixed scratch) at every budget: with none each crank still does one unit, and a
+    /// larger budget packs more work into fewer cranks.
+    #[test]
+    fn counted_cranks_verify_at_every_budget() {
+        let (tailed, wv) = mixed_circuit(0x77);
+        let (mut fixed, wv_fixed) = mixed_circuit(0x77);
+        fixed.mul_rows.clear();
+        for (c, w) in [(tailed, wv), (fixed, wv_fixed)] {
+            let out = prove_slbc_for_sbf(&c.encode(), &[&w], &[7; 32]).expect("proves");
+            let cranks: Vec<usize> = [0, 300_000, crate::meter::METER.budget, u64::MAX]
+                .into_iter()
+                .map(|budget| host_verify_counted(&out.vk_payload, &out.proved, budget).expect("verifies"))
+                .collect();
+            assert!(cranks[3] < cranks[2] && cranks[2] < cranks[0], "{cranks:?}");
+            for at in [out.proved.proof_bytes.len() / 3, out.proved.proof_bytes.len() / 2] {
+                let mut bad = clone_proved(&out.proved);
+                bad.proof_bytes[at] ^= 0x10;
+                let counted = host_verify_counted(&out.vk_payload, &bad, crate::meter::METER.budget);
+                assert!(counted.is_err(), "flip at {at} must be rejected");
+            }
+        }
     }
 
     #[test]
@@ -642,8 +686,10 @@ mod host {
             for phase in 0..2 {
                 let mut t = 0;
                 while t < blk.n_rows {
-                    let end = blk.row_run_end(t, crate::slab::SLIR_TPL_ROWS_PER_STEP, phase);
+                    let (end, work) =
+                        blk.row_run_end(t, crate::slab::SLIR_TPL_ROWS_PER_STEP, phase, SLIR_STEP_WORK);
                     assert!(end > t, "every sub-step makes progress");
+                    assert!(end == t + 1 || work <= SLIR_STEP_WORK);
                     t = end;
                 }
             }

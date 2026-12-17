@@ -598,15 +598,13 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             Ok(())
         }
 
-        // OP_VERIFY_CRANK: data = [max_substeps: u8, row_chunk_opt: optional u16]
-        //                     or [max_substeps: u8, 0u16, keep_kcu: u16] (metered)
+        // OP_VERIFY_CRANK: data = [max_substeps: u8, row_chunk_opt: optional u16]   (fixed)
+        //                     or [max_substeps: u8, budget: u32]                     (counted)
         // An omitted (or zero) row chunk selects the verifier's default for the circuit. The
-        // metered form works until `keep_kcu` thousand compute units would remain for the rest
-        // of the transaction (`slab::Crank::Metered`).
+        // counted form works while the compute the verifier counts for its work stays within
+        // `budget` (`slab::Crank::Counted`, prices in `meter::METER`).
         // accounts = [vk_pda (ro), stage_pda (mut)]
-        (OP_VERIFY_CRANK, [vk, stage])
-            if data.len() == 1 || data.len() == 3 || (data.len() == 5 && rd_u16(data, 1) == 0) =>
-        {
+        (OP_VERIFY_CRANK, [vk, stage]) if matches!(data.len(), 1 | 3 | 5) => {
             if !vk.owned_by(id)
                 || !stage.owned_by(id)
                 || vk.data_len() < VK_HEADER_BYTES
@@ -616,7 +614,7 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             }
             let max_steps = data[0].max(1) as usize;
             let crank = match data.len() {
-                5 => Crank::Metered { keep: 1_000 * rd_u16(data, 3) as u64 },
+                5 => Crank::Counted { budget: rd_u32(data, 1) as u64 },
                 3 => Crank::Chunks { row_chunk: rd_u16(data, 1) as usize },
                 _ => Crank::Chunks { row_chunk: 0 },
             };

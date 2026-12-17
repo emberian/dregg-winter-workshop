@@ -191,7 +191,9 @@ prefixes and contracts contiguous outputs in 32-row tiles. The low five
 bits have only 63 signed displacements. Boundary rows fall back to
 individual products. The same scratch is reused by later phases.
 The table below used fixed 260-row weight cranks for profiled keys;
-cranks now run one sub-step at the verifier's default chunks.
+cranks are now counted (`slab::Crank::Counted`): each carries a compute
+budget and the verifier works while the compute it counts for its own
+work, at the prices in `meter::METER`, stays within it.
 
 | Depth-two proof | Upload through first + remaining | Weights CU | Equality CU | Total stage CU |
 | --- | ---: | ---: | ---: | ---: |

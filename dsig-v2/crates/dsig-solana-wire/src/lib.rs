@@ -12,6 +12,7 @@ extern crate alloc;
 pub mod field;
 pub mod keccak;
 pub mod lattice;
+pub mod meter;
 pub mod mmr;
 pub mod pcs;
 #[cfg(feature = "std")]

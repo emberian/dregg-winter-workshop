@@ -12,6 +12,8 @@ default = []
 std = ["dsig-field/alloc", "dsig-lattice-pcs/alloc"]
 # Count `GF(2^64)` products / squarings and `Ext3` products in global atomics (measurement builds).
 opcount = []
+# Log each crank sub-step's counted compute beside the validator's meter (calibrating `meter.rs`).
+meter-log = []
 # Shared-memory wasm (`wasm32-wasip1-threads`): run the prover's threaded stages there too, with
 # `DSIG_THREADS` threads (the host sets it). Off, every wasm32 build is single-threaded.
 wasm-threads = ["std"]

@@ -670,15 +670,25 @@ pub fn ix_zk_verify_crank(
     )
 }
 
-/// Advance verification by one sub-step at the verifier's default chunks; anyone may send it.
-/// Sign it with the full 1.4M compute limit.
-///
-/// The metered form (`slab::Crank::Metered`) reads `sol_remaining_compute_units`, whose feature
-/// gate (`5TuppMutoyzhUSfuYdhgzD47F92GL1g89KpCZQKqedxP`) is not active on Devnet or mainnet
-/// (read 2026-12-17; a default solana-test-validator has it), so no deployed crank may use it.
-/// Packing waits on a meter that runs on the work the verifier counts.
+/// Advance verification by as much work as `budget` compute units buy at the verifier's own
+/// prices (`slab::Crank::Counted`, `meter::METER`): it works unit by unit and sub-step by sub-step
+/// while the compute it counts stays within `budget`, and always does at least one unit. Anyone
+/// may send it; a transaction that carries more after the crank passes what is left for itself.
+pub fn ix_zk_verify_crank_counted(verifier: &Address, vk: &Address, stage: &Address, budget: u32) -> Instruction {
+    let mut data = vec![ZK_OP_VERIFY_CRANK, u8::MAX];
+    data.extend_from_slice(&budget.to_le_bytes());
+    zk_ix(
+        verifier,
+        vec![AccountMeta::new_readonly(*vk, false), AccountMeta::new(*stage, false)],
+        data,
+    )
+}
+
+/// The counted crank at the meter's budget for a crank alone in its transaction
+/// (`meter::METER.budget`, a tenth or more under the limit). Sign it with the full 1.4M
+/// compute limit; repeat until [`zk_stage_verified`].
 pub fn ix_zk_verify_crank_auto(verifier: &Address, vk: &Address, stage: &Address) -> Instruction {
-    ix_zk_verify_crank(verifier, vk, stage, 1, None)
+    ix_zk_verify_crank_counted(verifier, vk, stage, dsig_solana_wire::meter::METER.budget as u32)
 }
 
 /// True when the slab's last polynomial check can run immediately before
