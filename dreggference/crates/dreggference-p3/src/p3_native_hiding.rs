@@ -110,17 +110,13 @@ fn select(index: u32, vars: usize) -> Vec<K> {
 }
 
 /// The sizes of one relation that the screen depends on. The committed
-/// table is two shares of `table` words, of which the first `words` are the
-/// logical words the wiring reads; the opening sees it as high positions
-/// (the table word variables above the low block, then the share) times
+/// table is two shares of `words` words; the opening sees it as high
+/// positions (the word variables above the low block, then the share) times
 /// blocks of `2^low` words, and the screen's low side is the WHIR folds over
 /// a block.
 pub(crate) struct Shape {
-    /// Logical words of one share: the words the wiring reads.
+    /// Words of one share.
     words: usize,
-    /// Committed words of one share. Words from `words` on are read by no
-    /// gate and opened at a claim point whose extra word coordinates are 0.
-    table: usize,
     /// Word variables inside one low block.
     low: usize,
     /// Folds of the first WHIR group: one opened base row has `2^group` lanes.
@@ -132,35 +128,47 @@ pub(crate) struct Shape {
     masks: usize,
     /// Kernel vectors D whose shifts D ⊗ E restore the wiring messages.
     vectors: usize,
+    /// How the screen takes its kernel vectors.
+    kernel: Construction,
+}
+
+/// The constructions of the screen's kernel vectors (`kernel`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Construction {
+    /// The last non-pivot columns of free blocks with an odd index, each
+    /// vector generic on the share pairs (`kernel_columns`).
+    Columns,
+    /// K-combinations of binary kernel vectors of the switching rows with
+    /// parts shared by all vectors (`shared_kernel`).
+    Shared,
 }
 
 /// S03: 2^16 words, two fold groups of 4 below the high positions.
 pub(crate) const S03: Shape = Shape {
     words: 1 << 16,
-    table: 1 << 16,
     low: 8,
     group: 4,
     gates: 22,
     mask_at: 65024,
     masks: 71,
     vectors: 1,
+    kernel: Construction::Columns,
 };
 
-/// ExitP: 2^14 logical words in a committed table of 2^15 words per share,
-/// one fold group of 6 below 1,024 high positions. The upper half of the
-/// first share gives 256 free blocks. One kernel vector gives 57 × 64 =
-/// 3,648 correction bits against 39 × 192 = 7,488 wiring bits; the screen
-/// takes three, each one on the logical pairs (`upper_kernel`;
-/// P3ExitGraph.lean, "Layout and the screen before release").
+/// ExitP: 2^14 words per share, one fold group of 5 below 1,024 high
+/// positions (32-word cells). One kernel vector gives 25 × 64 = 1,600
+/// correction bits against 39 × 192 = 7,488 wiring bits, so the screen takes
+/// five, over `shared_kernel`: cell 505 is the one free block (P3ExitGraph.lean,
+/// "Layout and the screen before release").
 pub(crate) const EXIT: Shape = Shape {
     words: 1 << 14,
-    table: 1 << 15,
-    low: 6,
-    group: 6,
+    low: 5,
+    group: 5,
     gates: 20,
     mask_at: 15872,
     masks: 65,
-    vectors: 3,
+    vectors: 5,
+    kernel: Construction::Shared,
 };
 
 impl Shape {
@@ -178,21 +186,14 @@ impl Shape {
         self.word_vars() - 1 - self.low
     }
     /// The opening's claim point, least significant coordinate first, from
-    /// the wiring point `v`: the bit and word coordinates, a zero for each
-    /// committed word variable the wiring does not read, then the share
+    /// the wiring point `v`: the bit and word coordinates, then the share
     /// selector.
-    fn claim(&self, v: &[F]) -> Vec<F> {
-        let w = 6 + self.word_vars();
-        let extra = (self.table / self.words).trailing_zeros() as usize;
-        let mut p = v[..w].to_vec();
-        p.extend(core::iter::repeat_n(Z, extra));
-        p.push(v[w]);
-        p
+    fn claim<'a>(&self, v: &'a [F]) -> &'a [F] {
+        &v[..7 + self.word_vars()]
     }
-    /// High variables: the table word variables above the low block and
-    /// the share.
+    /// High variables: the word variables above the low block and the share.
     fn high_vars(&self) -> usize {
-        self.table.trailing_zeros() as usize + 1 - self.low
+        self.word_vars() + 1 - self.low
     }
     /// High positions of the first share; position `g + half` is block `g`
     /// of the second.
@@ -489,144 +490,6 @@ fn constants(n: usize) -> Vec<K> {
         .collect()
 }
 
-// Binary kernel vectors of `rows` (bit c of a row is its entry in column c
-// of n): reduced echelon form with pivots taken from the last column down,
-// then the vector of each of the `count` lowest non-pivot columns, with that
-// column.
-fn binary_kernel(mut rows: Vec<Vec<u64>>, n: usize, count: usize) -> Vec<(usize, Vec<bool>)> {
-    let bit = |r: &[u64], c: usize| r[c / 64] >> (c % 64) & 1 == 1;
-    let mut piv = Vec::new();
-    for c in (0..n).rev() {
-        let k = piv.len();
-        let Some(s) = (k..rows.len()).find(|&i| bit(&rows[i], c)) else {
-            continue;
-        };
-        rows.swap(k, s);
-        let p = rows[k].clone();
-        for (i, r) in rows.iter_mut().enumerate() {
-            if i != k && bit(r, c) {
-                for (x, y) in r.iter_mut().zip(&p) {
-                    *x ^= y
-                }
-            }
-        }
-        piv.push(c);
-    }
-    (0..n)
-        .filter(|c| !piv.contains(c))
-        .take(count)
-        .map(|f| {
-            let mut w = vec![false; n];
-            w[f] = true;
-            for (&p, r) in piv.iter().zip(&rows) {
-                w[p] = bit(r, f);
-            }
-            (f, w)
-        })
-        .collect()
-}
-
-/// The kernel vectors of a layout whose committed table has a word-free upper
-/// half, as vectors over the columns of `restricted`, with their parts. The
-/// switching rows vanish on that half, so its columns (the upper pairs and
-/// the free blocks) absorb every high row they can; the rows left vanish
-/// there and are binary or have their entries in small subfields, so their
-/// binary coordinates on the logical pairs are a binary system. Kernel vector
-/// `v` is `Σ_m c_vm w_m` on the logical pairs over `PER` binary kernel
-/// vectors `w_m` of its own, with the upper columns solved from it: `PER`
-/// parts, each the value `c_vm` on both shares of the blocks of `w_m`.
-/// The wiring's word rounds above the low block see each part along one
-/// field line. At the payment test's withdrawal (seed 198) three vectors of
-/// 3 parts reach 6,336 of the 7,488 wiring bits, of 4 parts 6,912, and of 6
-/// parts all of them.
-/// The entropy vector combines all the binary vectors with fixed generic
-/// coefficients and gives every upper column without a pivot a generic
-/// value. Over the Cantor basis its evaluations at the first `2^k` domain
-/// positions, `k ≤ 8`, read only the logical pairs below `2^k`. The binary
-/// elimination takes its pivots from the last column down, so when they all
-/// lie above `2^k` and the lowest free columns are `0, 1, 2, ...`, those
-/// evaluations are `c₀ + c₁ x + c₂ W₁(x) + ...`: never zero and never
-/// repeated. The root check tests the entropy vector at every position.
-#[allow(clippy::type_complexity)]
-fn upper_kernel(
-    shape: &Shape,
-    restricted: &[Vec<K>],
-) -> Result<(Vec<Vec<K>>, Vec<Vec<Part>>, Vec<K>, usize), Error> {
-    const PER: usize = 6;
-    let logical = shape.words >> shape.low;
-    let width = restricted[0].len();
-    let upper = width - logical;
-    let order: Vec<usize> = (logical..width).chain(0..logical).collect();
-    let mut m: Vec<Vec<K>> = restricted
-        .iter()
-        .map(|r| order.iter().map(|&c| r[c]).collect())
-        .collect();
-    let piv = reduce_upto(&mut m, upper);
-    let mut binary = Vec::new();
-    for r in &m[piv.len()..] {
-        for b in 0..64 {
-            let mut row = vec![0u64; logical.div_ceil(64)];
-            for (c, x) in r[upper..].iter().enumerate() {
-                row[c / 64] |= (x.to_bits() >> b & 1) << (c % 64);
-            }
-            if row.iter().any(|&x| x != 0) {
-                binary.push(row);
-            }
-        }
-    }
-    let ws = binary_kernel(binary, logical, PER * shape.vectors);
-    if ws.len() != PER * shape.vectors {
-        return Err(Error::HighRank);
-    }
-    // Solve the upper pivots from the logical values and the other upper
-    // columns, then return to the column order of `restricted`.
-    let solve = |low: &[K], rest: &[K]| {
-        let mut x = rest.to_vec();
-        x.extend_from_slice(low);
-        for &p in &piv {
-            x[p] = O;
-        }
-        for (row, &p) in m.iter().zip(&piv) {
-            x[p] = row.iter().zip(&x).fold(O, |s, (&a, &b)| s + a * b);
-        }
-        let mut y = vec![O; width];
-        for (&c, &v) in order.iter().zip(&x) {
-            y[c] = v;
-        }
-        y
-    };
-    let c = constants(2 * ws.len() + upper);
-    let combine = |coefficients: &[K], vectors: &[(usize, Vec<bool>)]| {
-        let mut low = vec![O; logical];
-        for ((_, w), &k) in vectors.iter().zip(coefficients) {
-            for (x, &b) in low.iter_mut().zip(w) {
-                if b {
-                    *x += k
-                }
-            }
-        }
-        low
-    };
-    let zero = vec![O; upper];
-    let mut vectors = Vec::new();
-    let mut parts = Vec::new();
-    for (w, k) in ws.chunks_exact(PER).zip(c.chunks_exact(PER)) {
-        vectors.push(solve(&combine(k, w), &zero));
-        parts.push(
-            w.iter()
-                .zip(k)
-                .map(|((_, w), &a)| Part {
-                    a,
-                    b: a,
-                    blocks: (0..logical).filter(|&g| w[g]).collect(),
-                })
-                .collect(),
-        );
-    }
-    let entropy = solve(&combine(&c[ws.len()..], &ws), &c[2 * ws.len()..]);
-    Ok((vectors, parts, entropy, ws[0].0))
-}
-
 // GF(2) reduced echelon form of `rows` (bit c of a row is column c), with
 // pivots taken in the order `order` lists the columns. Returns the pivot
 // column of each leading row.
@@ -665,11 +528,8 @@ fn binary_reduce(rows: &mut [Vec<u64>], order: &[usize]) -> Vec<usize> {
 /// rows annihilate, solved on the free generators first. Every vector then
 /// takes one part per costly generator, shared by all vectors: `k` is at least
 /// `LINES`, the field lines the word rounds above the low block need, and at
-/// least the rows the free generators leave plus the vectors. With a
-/// word-free upper half the free generators are the upper columns and this is
-/// `upper_kernel` with parts shared across the vectors; with free blocks
-/// inside the logical table, as S03 has, the free generators may be none and
-/// the costly ones answer every K-row.
+/// least the rows the free generators leave plus the vectors. The free
+/// generators may be none, and the costly ones then answer every K-row.
 #[allow(clippy::type_complexity)]
 fn shared_kernel(
     shape: &Shape,
@@ -802,16 +662,10 @@ fn shared_kernel(
     Ok((columns, parts, entropy, column))
 }
 
-/// The kernel vectors the screen takes at one tape. `free` lists the free
-/// blocks in the order of the columns after the `half` share pairs.
-/// With `shared`, the construction `shared_kernel`, which a measurement runs
-/// beside the deployed one at both relations' tapes.
-pub(crate) fn kernel_with(
-    shape: &Shape,
-    high: &[Vec<K>],
-    free: &[usize],
-    shared: bool,
-) -> Result<Kernel, Error> {
+/// The kernel vectors the screen takes at one tape, by the shape's
+/// construction. `free` lists the free blocks in the order of the columns
+/// after the `half` share pairs.
+pub(crate) fn kernel(shape: &Shape, high: &[Vec<K>], free: &[usize]) -> Result<Kernel, Error> {
     let half = shape.half();
     // For the high recovery, arbitrary S blocks give columns
     // i XOR (i+half). X yields a further column i only for entirely
@@ -830,10 +684,8 @@ pub(crate) fn kernel_with(
     if piv.len() != matrix.len() {
         return Err(Error::HighRank);
     }
-    let (columns, parts, entropy, column) = if shared {
+    let (columns, parts, entropy, column) = if shape.kernel == Construction::Shared {
         shared_kernel(shape, &restricted, free)?
-    } else if shape.table > shape.words {
-        upper_kernel(shape, &restricted)?
     } else {
         let chosen = kernel_columns(&piv, free, half, matrix[0].len(), shape.vectors);
         if chosen.len() != shape.vectors {
@@ -1313,22 +1165,10 @@ pub struct Report {
 pub(crate) fn rank(
     shape: &Shape,
     forms: Forms,
-    used: Vec<bool>,
-    tape: &Tape,
-) -> Result<Report, Error> {
-    rank_with(shape, forms, used, tape, false)
-}
-
-/// `rank`, or with `shared` the same screen over `shared_kernel`'s vectors.
-pub(crate) fn rank_with(
-    shape: &Shape,
-    forms: Forms,
     mut used: Vec<bool>,
     tape: &Tape,
-    shared: bool,
 ) -> Result<Report, Error> {
     let block = shape.block();
-    used.resize(shape.table, false);
     for i in 0..shape.masks {
         for j in 0..3 {
             let h = shape.mask_at + 4 * i + j;
@@ -1371,7 +1211,7 @@ pub(crate) fn rank_with(
         return Err(Error::LowRank);
     }
     crate::clock::mark("screen: low side");
-    let kernel = kernel_with(shape, &high, &free, shared)?;
+    let kernel = kernel(shape, &high, &free)?;
     crate::clock::mark("screen: kernel vectors");
     let sparse = wire_coefficients(shape, forms, m);
     let words = shape.word_vars();
@@ -1428,7 +1268,6 @@ pub(crate) fn low_ranks(used: &[bool], low: usize, coins: &[F]) -> Vec<usize> {
 /// free-block columns; and the number of free blocks.
 #[cfg(test)]
 pub(crate) fn high_ranks(shape: &Shape, mut used: Vec<bool>, tape: &Tape) -> String {
-    used.resize(shape.table, false);
     for i in 0..shape.masks {
         for j in 0..3 {
             used[shape.mask_at + 4 * i + j] = true;
@@ -1732,16 +1571,16 @@ fn s03_rank(plan: &Plan, tape: &Tape) -> Result<Report, Error> {
 }
 
 /// ExitP's coins, read from the verifier's recorded challenger: `draws` are
-/// its 29 field draws and `index_words` the raw words of the first tree's 27
-/// queries (`p3_native_ring::extract`). The tree's index width is 18 bits
-/// (16 packed variables, rate 8, 64-lane rows). One out-of-domain point,
-/// squared past the 6 low variables; the 6 first-group fold coins.
+/// its 28 field draws and `index_words` the raw words of the first tree's 23
+/// queries (`p3_native_ring::exit_draws`). The tree's index width is 18 bits
+/// (15 packed variables, rate 8, 32-lane rows). One out-of-domain point,
+/// squared past the 5 low variables; the 5 first-group fold coins.
 pub(crate) fn exit_tape(meta: Vec<F>, draws: &[u8], index_words: &[u64]) -> Result<Tape, Error> {
-    if draws.len() != 29 * 24 || index_words.len() < 27 || meta.len() != EXIT.gates + 23 {
+    if draws.len() != 28 * 24 || index_words.len() < 23 || meta.len() != EXIT.gates + 23 {
         return Err(Error::Length);
     }
     let draws: Vec<F> = draws.chunks_exact(24).map(field).collect();
-    let mut selected = stratify(27, 18, &index_words[..27]);
+    let mut selected = stratify(23, 18, &index_words[..23]);
     selected.sort_unstable();
     selected.dedup();
     Ok(Tape {
@@ -1830,7 +1669,7 @@ pub(crate) mod measured {
         /// The gate sumcheck's point.
         pub(crate) r: Vec<F>,
         pub(crate) tape: Tape,
-        /// The committed shares of the released packet, `shape.table` words
+        /// The committed shares of the released packet, `shape.words` words
         /// each.
         pub(crate) table: Vec<u64>,
         /// The witness's logical words, every other committed word and the
@@ -1865,8 +1704,8 @@ pub(crate) mod measured {
             &self.tape.low
         }
         fn logical(&self, shares: &[u64]) -> Vec<u64> {
-            let (n, t) = (self.shape.words, self.shape.table);
-            (0..n).map(|i| shares[i] ^ shares[i + t]).collect()
+            let n = self.shape.words;
+            (0..n).map(|i| shares[i] ^ shares[i + n]).collect()
         }
         /// The real wiring prover at this packet's coins.
         fn wire(&self, table: &[u64]) -> (Vec<F>, F) {
@@ -1943,13 +1782,13 @@ pub(crate) mod measured {
             };
             let gates: Vec<F> = (0..self.shape.masks).map(|_| field(&random())).collect();
             let mut wire: Vec<F> = (0..self.shape.fields()).map(|_| field(&random())).collect();
-            let table: Vec<u64> = (0..self.shape.table / 2)
+            let table: Vec<u64> = (0..self.shape.words / 2)
                 .flat_map(|_| {
                     let h = random();
                     [0, 8, 16, 24].map(|i| u64::from_le_bytes(h[i..i + 8].try_into().unwrap()))
                 })
                 .collect();
-            let value = read(&table, &self.shape.claim(self.v()));
+            let value = read(&table, self.shape.claim(self.v()));
             wire.extend(self.last(&gates, &wire, value));
             View {
                 gates,
@@ -1966,12 +1805,10 @@ pub(crate) mod measured {
         fn couple(&self, view: &View) -> (Vec<u64>, Vec<F>) {
             let s = self.shape;
             let (n, l, lanes) = (s.words, s.block(), 1usize << s.group);
-            // Committed words of one share.
-            let tw = s.table;
+            let tw = s.words;
             let rounds = s.masks - 3;
             let v = self.v();
             let mut used = self.used.clone();
-            used.resize(tw, false);
             for i in 0..s.masks {
                 for j in 0..3 {
                     used[s.mask_at + 4 * i + j] = true;
@@ -2069,7 +1906,7 @@ pub(crate) mod measured {
             for j in 0..s.fields() {
                 target[3 * j..3 * j + 3].copy_from_slice(&to_bits(current[j] + view.wire[j]));
             }
-            let super::Kernel { vectors, parts, .. } = super::kernel_with(s, &h, &free, false).unwrap();
+            let super::Kernel { vectors, parts, .. } = super::kernel(s, &h, &free).unwrap();
             assert_eq!(vectors.len(), s.vectors);
             let forms = |emit: &mut dyn FnMut(usize, usize, &[Term])| self.paths.forms(emit);
             let sparse = wire_coefficients(s, &forms, &self.meta);
@@ -2187,7 +2024,7 @@ pub(crate) mod measured {
     /// packet's own coins. A change in any opened field element or row would
     /// show the screen is not looking at the whole opening.
     pub(crate) fn opening_ignores_the_modeled_kernel<P: Paths>(fixed: &Fixed<P>, name: &str) {
-        let (n, l) = (fixed.shape.table, fixed.shape.block());
+        let (n, l) = (fixed.shape.words, fixed.shape.block());
         let across = kernel(fixed.high());
         let within = kernel(expand(&eq(fixed.folds())));
         assert_eq!((across[0].len(), within[0].len()), (2 * fixed.shape.half(), l));
@@ -2208,7 +2045,7 @@ pub(crate) mod measured {
             let bits: Vec<u64> = shift.iter().map(|d| d.to_bits()).collect();
             fixed
                 .paths
-                .open(&moved, fixed.value + read(&bits, &fixed.shape.claim(fixed.v())), salts)
+                .open(&moved, fixed.value + read(&bits, fixed.shape.claim(fixed.v())), salts)
         };
         for trial in 0..2 {
             // A uniform element of kernel(across) ⊗ kernel(within).
@@ -2399,6 +2236,10 @@ mod tests {
         };
         let (statement, _, words) = super::super::sample_transfer().build_quarter_trace().unwrap();
         let public: [u8; 352] = statement.fields().concat().try_into().unwrap();
+        const SHARED: Shape = Shape {
+            kernel: Construction::Shared,
+            ..S03
+        };
         let mut passed = [0; 2];
         for seed in 0..8u8 {
             // The deployed prover runs the deployed screen and keeps no
@@ -2416,7 +2257,8 @@ mod tests {
             for shared in [false, true] {
                 crate::clock::phases();
                 crate::clock::mark("start");
-                let report = rank_with(&S03, &forms, plan.used_words(), &tape, shared);
+                let shape = if shared { &SHARED } else { &S03 };
+                let report = rank(shape, &forms, plan.used_words(), &tape);
                 crate::clock::mark("screen: done");
                 let phases = crate::clock::phases();
                 let total: f64 = phases.iter().map(|p| p.1).sum();
@@ -2436,12 +2278,12 @@ mod tests {
 
     /// Where a share-pair part vanishes, `2^(h-1)` to `2^h` of the domain
     /// with `h` high variables, only free blocks reach. A free block `g`
-    /// alone evaluates there to `X_g`: for ExitP over 2^14 words at first
-    /// folds of 6 (9 high variables, 17-bit indices) and of 5 (10 and 18),
-    /// count the blocks whose `X_g` is nonzero and never repeated there.
+    /// alone evaluates there to `X_g`: for ExitP's 10 high variables and
+    /// 18-bit first-tree indices, count the blocks whose `X_g` is nonzero and
+    /// never repeated there, and check ExitP's free cell 505 is one of them.
     #[test]
     fn free_blocks_on_the_coset_where_pairs_vanish() {
-        for (h, depth, names) in [(9usize, 17usize, &[249usize, 251][..]), (10, 18, &[][..])] {
+        for (h, depth, names) in [(10usize, 18usize, &[505usize][..])] {
             let n = 1 << h;
             let fine = |g: usize| {
                 let mut d = vec![O; n];
@@ -2455,8 +2297,10 @@ mod tests {
             };
             let good: Vec<usize> = (0..n / 2).filter(|&g| fine(g)).collect();
             let odd = (0..n / 2).filter(|g| g % 2 == 1).count();
+            let short: Vec<usize> =
+                (0..n / 2).filter(|&g| g % 2 == 1 && !good.contains(&g)).collect();
             eprintln!(
-                "{h} high variables: {} of {} blocks below {} injective and nonzero there ({} of {odd} odd, none even: {}); {:?}",
+                "{h} high variables: {} of {} blocks below {} injective and nonzero there ({} of {odd} odd, none even: {}; odd ones not: {short:?}); {:?}",
                 good.len(),
                 n / 2,
                 n / 2,

@@ -36,7 +36,7 @@ private def step := 0x4c0
 private def stop := 0x4e0
 private def wt := 0x500
 private def prep := 0x700
--- ExitP's 64-column base rows need 64 weight words from `wt`, so its
+-- ExitP's 32-column base rows need 32 weight words from `wt`, so its
 -- caches and accumulators sit higher (`big`).
 private def prepAt (big : Bool) := if big then 0xd00 else prep
 private def accum := 0xa00
@@ -47,9 +47,9 @@ private def table := 0xa000
 
 #guard accum + 96*43 ≤ out
 #guard out + 32*(14*43 + 10*31 + 6*22) ≤ table
-#guard wt + 32*64 ≤ prepAt true ∧ prepAt true + 3*192 ≤ accumAt true
-#guard accumAt true + 96*27 ≤ outAt true
-#guard outAt true + 32*((27 + 18) + (10*27 + 6*18)) ≤ table
+#guard wt + 32*32 ≤ prepAt true ∧ prepAt true + 3*192 ≤ accumAt true
+#guard accumAt true + 96*23 ≤ outAt true
+#guard outAt true + 32*((23 + 17) + (10*23 + 6*17)) ≤ table
 
 -- The first weight variable controls adjacent symbols. The remaining
 -- variables double the tensor in place, matching adjacent-pair interpolation.
@@ -244,12 +244,12 @@ def prog (rate : Nat) : EvmProg :=
   else if rate == 8 then scheduled 27 22 17 21 19 18 13 9 768 16 23
   else { fns := #[], main := check (c 0) }
 
--- ExitP binds 16 packed variables as 6, 4 and a final 6: 27 base rows of
--- 64 symbols (fold draws 11 to 16, 10 selector bits of an 18-bit index),
--- then 18 rows of 16 extension symbols (draws 19 to 22, 6 bits of 18). 29
+-- ExitP binds 15 packed variables as 5, 4 and a final 6: 23 base rows of
+-- 32 symbols (fold draws 11 to 15, 10 selector bits of an 18-bit index),
+-- then 17 rows of 16 extension symbols (draws 18 to 21, 6 bits of 17). 28
 -- draws.
 def exit1 : EvmProg :=
-  framed true (29*24) [(27, 11, 64, 18, 10), (18, 19, 16, 18, 6)]
+  framed true (28*24) [(23, 11, 32, 18, 10), (17, 18, 16, 17, 6)]
 
 theorem prog_refines (rate : Nat) (code : ByteArray)
     (hc : (prog rate).compile = .ok code)

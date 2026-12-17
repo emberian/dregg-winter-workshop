@@ -4,7 +4,7 @@ use super::*;
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::Read;
 
-pub(super) const PROFILE: &[u8] = b"DWW/ExitP/528/quad16/Poly64-192/22/64/104/8/salt8";
+pub(super) const PROFILE: &[u8] = b"DWW/ExitP/528/quad16/Poly64-192/21/54/104/8/salt8";
 pub(super) type Request = [u64; 44];
 pub(super) type Opening = [u8; 1668]; // key, policy, salt, dummy salt, index, 16 paths
 type State = [usize; 25];

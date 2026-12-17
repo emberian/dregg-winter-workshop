@@ -101,9 +101,13 @@ pub(super) struct Frame {
     pub trace: Vec<u8>,
 }
 
-/// The opening of one packet in EVM order: the 4,480-byte wire (root, the
-/// 22-coordinate claim point, tensor rows, out-of-domain answers, the second root, sumchecks and
-/// final polynomial), then the opened rows, their salts and the siblings.
+/// The opening of one packet in EVM order: the 4,424-byte wire (root, the
+/// 21-coordinate claim point, tensor rows, the first out-of-domain answer and
+/// sumcheck, the second root, its out-of-domain answer, the grinding witness
+/// of the first query phase and the second sumcheck, the final polynomial,
+/// the grinding witness of the final query phase and the final sumcheck),
+/// then the opened rows, their salts and the siblings. A grinding witness is
+/// its 8 little-endian bytes, where the transcript absorbs it.
 pub(super) struct Layout {
     pub wire: Vec<u8>,
     pub rows: Vec<u8>,
@@ -115,7 +119,7 @@ pub(super) fn layout(root: &[u8], point: &[F], proof: &salted::Proof) -> Result<
     let mut all_rows = Vec::new();
     let mut all_salts = Vec::new();
     let mut all_siblings = Vec::new();
-    let mut wire = Vec::with_capacity(4480);
+    let mut wire = Vec::with_capacity(4424);
     wire.extend_from_slice(root);
     wire.extend(encode(point));
 
@@ -129,7 +133,7 @@ pub(super) fn layout(root: &[u8], point: &[F], proof: &salted::Proof) -> Result<
     let opening = &proof.opening;
     // (queries, row width, folds) per tree, then the six terminal variables.
     let (schedule, tail, wire_size): (&[(usize, usize, usize)], usize, usize) =
-        (&[(27, 64, 6), (18, 16, 4)], 6, 4480);
+        (&[(23, 32, 5), (17, 16, 4)], 6, 4424);
     if opening.rounds.len() + 1 != schedule.len() {
         return Err("wrong number of commitment trees".into());
     }
@@ -151,6 +155,9 @@ pub(super) fn layout(root: &[u8], point: &[F], proof: &salted::Proof) -> Result<
             return Err("unexpected opening round layout".into());
         }
         wire.extend(encode(ood));
+        if let Some(j) = i.checked_sub(1) {
+            wire.extend(opening.rounds[j].pow_witness.to_bits().to_le_bytes());
+        }
         wire.extend(encode(sumcheck.polynomial_evaluations.as_flattened()));
 
         let query = if i == opening.rounds.len() {
@@ -201,6 +208,7 @@ pub(super) fn layout(root: &[u8], point: &[F], proof: &salted::Proof) -> Result<
         return Err("unexpected final round layout".into());
     }
     wire.extend(encode(poly.as_slice()));
+    wire.extend(opening.final_pow_witness.to_bits().to_le_bytes());
     wire.extend(encode(last.polynomial_evaluations.as_flattened()));
     if wire.len() != wire_size {
         return Err(format!("unexpected opening length {}", wire.len()));
@@ -218,7 +226,7 @@ pub(super) fn layout(root: &[u8], point: &[F], proof: &salted::Proof) -> Result<
 #[cfg(test)]
 pub(super) fn algebra(point: &[F], proof: &salted::Proof) -> Result<Vec<u8>, String> {
     let l = layout(&[0; 32], point, proof)?;
-    Ok([&l.wire[560..2408], &l.wire[2440..4480], &l.rows].concat())
+    Ok([&l.wire[536..2336], &l.wire[2368..4424], &l.rows].concat())
 }
 
 pub(super) fn frame(
@@ -234,14 +242,14 @@ pub(super) fn frame(
     } = layout(&packet[..32], &verified.point, &verified.opening)?;
     let trace = recorder.0.lock().map_err(|_| "poisoned record")?.clone();
     let mut ring = encode(&[verified.value]);
-    ring.extend_from_slice(&wire[32..2096]);
+    ring.extend_from_slice(&wire[32..2072]);
     let advice = super::p3_native_ring::exit_advice(&ring, &trace, |msg| {
         p3_keccak::Keccak256Hash.hash_slice(msg)
     })
     .ok_or("invalid exit ring advice")?;
     let body = [
         &packet[..OUTER_BYTES],
-        &wire[560..],
+        &wire[536..],
         &advice,
         &rows,
         &salts,

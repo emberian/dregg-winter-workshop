@@ -20,23 +20,26 @@ pub fn first_draws(trace: &[u8], rate: usize) -> Vec<u8> {
         8 => [27, 22, 17],
         _ => return Vec::new(),
     };
-    extract(trace, q, [4, 4, 4], 5)
+    extract(trace, q, [4, 4, 4], 5, false)
         .map(|(draws, _)| draws)
         .unwrap_or_default()
 }
 
 /// The field draws of a recorded opening, and the raw index word of each
-/// query in transcript order (the screen before release reads both).
+/// query in transcript order (the screen before release reads both). With
+/// `grind`, each query phase first samples the 8 bytes of its grinding check.
 pub(crate) fn extract<const N: usize>(
     mut trace: &[u8],
     q: [usize; N],
     folds: [usize; N],
     tail: usize,
+    grind: bool,
 ) -> Option<(Vec<u8>, Vec<u64>)> {
     let mut out = Vec::with_capacity(768);
     let mut words = Vec::with_capacity(q.iter().sum());
     let mut read = |n: usize, queries: usize| -> Option<()> {
-        let skip = queries * 8;
+        let pow = if grind && queries > 0 { 8 } else { 0 };
+        let skip = pow + queries * 8;
         let mut buffer = Vec::with_capacity(skip + 24 * n + 31);
         while buffer.len() < skip + 24 * n {
             let size = u32::from_le_bytes(trace.get(..4)?.try_into().ok()?) as usize;
@@ -45,7 +48,7 @@ pub(crate) fn extract<const N: usize>(
             trace = trace.get(32..)?;
         }
         words.extend(
-            buffer[..skip]
+            buffer[pow..skip]
                 .chunks_exact(8)
                 .map(|b| u64::from_le_bytes(b.try_into().unwrap())),
         );
@@ -178,17 +181,26 @@ pub fn advice(input: &[u8], hash: impl Fn(&[u8]) -> [u8; 32]) -> Option<Vec<u8>>
     fold_advice::<17>(input, DOMAIN, (11..15).chain(17..21).chain(23..32), hash)
 }
 
+/// ExitP's opening: WHIR folds 5 (draws 11 to 15) over 23 first-tree
+/// queries, then 4 (draws 18 to 21) over 17, then sends the last 6 (draws
+/// 22 to 27); 28 field draws. Returns the draws and the raw index words.
+pub(crate) fn exit_draws(trace: &[u8]) -> Option<(Vec<u8>, Vec<u64>)> {
+    extract(trace, [23, 17], [5, 4], 6, true)
+}
+
+/// Input = value(24) || high point(360) || low point(144) || tensor(1536).
+/// The opening's 15 packed variables fold as 5, 4 and the last 6.
 pub fn exit_advice(
     opening: &[u8],
     trace: &[u8],
     hash: impl Fn(&[u8]) -> [u8; 32],
 ) -> Option<Vec<u8>> {
-    if opening.len() != 2088 {
+    if opening.len() != 2064 {
         return None;
     }
-    let (draws, _) = extract(trace, [27, 18], [6, 4], 6)?;
+    let (draws, _) = exit_draws(trace)?;
     let input = [opening, &draws].concat();
-    fold_advice::<16>(&input, b"P3Ring/exit6/v04", (11..17).chain(19..29), hash)
+    fold_advice::<15>(&input, b"P3Ring/exit5/v04", (11..16).chain(18..28), hash)
 }
 
 fn fold_advice<const HIGH: usize>(

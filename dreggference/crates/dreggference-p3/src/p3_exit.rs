@@ -51,16 +51,13 @@ use rand::{RngExt, SeedableRng, rngs::StdRng};
 use std::{fs, path::Path, time::Instant};
 
 const WORDS: usize = 1 << 14;
-/// Committed words of one share: the logical words, then a half no gate
-/// reads, which gives the screen before release its free blocks.
-const TABLE: usize = 1 << 15;
 #[cfg(not(exit_private))]
 const KECCAK_LANES: usize = 25;
 const STATE_STRIDE: usize = 32;
 // The path has 16 ports, and the owner, note and nullifier occupy three
 // of four ports in a second rectangle. Store final states separately.
 const ORDINARY: usize = 480 * STATE_STRIDE;
-const KEY_AT: usize = 16160;
+const KEY_AT: usize = 16132;
 
 #[cfg(not(exit_private))]
 fn state_base(port: usize, round: usize) -> usize {
@@ -79,7 +76,7 @@ const ROUNDS: usize = 20;
 const ZERO: F = F::new([K::new(0); 3]);
 const ONE: F = F::new([K::new(1), K::new(0), K::new(0)]);
 #[cfg(not(exit_private))]
-const PROFILE: &[u8] = b"DWW/Exit2/19x24/quad16/Poly64-192/22/64/104/8/salt8";
+const PROFILE: &[u8] = b"DWW/Exit2/19x24/quad16/Poly64-192/21/54/104/8/salt8";
 #[cfg(not(exit_private))]
 type Hash = [u64; 4];
 #[cfg(not(exit_private))]
@@ -381,33 +378,28 @@ impl Circuit {
     }
 }
 
-// Two shares of `TABLE` words: 22 bit variables, 16 packed. WHIR folds 6,
-// then 4, and sends the last 6 variables: two trees, 27 queries on 18-bit
-// and 18 on 18-bit indices. The first fold group covers a 64-word block,
-// which is the split the screen before release needs (P3ExitGraph.lean,
+// Two shares of `WORDS` words: 21 bit variables, 15 packed. WHIR folds 5,
+// then 4, and sends the last 6 variables: two trees, 23 queries on 18-bit
+// indices (rows of 32 words) and 17 on 17-bit ones, each query phase behind
+// 16 bits of grinding: 104.3 bits. The first fold group covers a 32-word
+// cell, which is the split the screen before release needs (P3ExitGraph.lean,
 // "Layout and the screen before release").
 fn pcs<H: CryptographicHasher<u8, [u8; 32]> + Send + Sync>(seed: [u8; 32]) -> Pcs<H> {
     let params = CommitmentParams {
         security_bits: 104,
-        query_grinding: 0,
+        query_grinding: 16,
         log_inv_rate: 8,
-        first_folding: 6,
+        first_folding: 5,
         first_reduction: 2,
         folding: 4,
         commitment_ood: true,
     };
-    Pcs::new(22, &params, 1, salted::factory(seed)).unwrap()
-}
-/// The logical shares the wiring reads: the first `WORDS` of each share.
-fn logical_shares(table: &[u64]) -> Vec<u64> {
-    [&table[..WORDS], &table[TABLE..TABLE + WORDS]].concat()
+    Pcs::new(21, &params, 1, salted::factory(seed)).unwrap()
 }
 /// The opening's claim point from the wiring point (least significant
-/// coordinate first, share selector last): most significant first, with the
-/// committed word variable the wiring does not read at 0.
+/// coordinate first, share selector last): most significant first.
 fn claim_point(mut point: Vec<F>) -> Vec<F> {
     point.reverse();
-    point.insert(1, ZERO);
     point
 }
 fn claim(point: &[F], value: F) -> WeightedClaim<F> {
@@ -498,8 +490,8 @@ fn gate_rows(cs: &Circuit, logical: &[u64]) -> Vec<[u64; 3]> {
 }
 
 /// What the prover commits for one withdrawal: the gate rows, the gate
-/// masks, the two XOR shares of the committed table (`TABLE` words each, the
-/// logical words first), and the seed of the commitment's leaf salts.
+/// masks, the two XOR shares of the committed table (`WORDS` words each), and
+/// the seed of the commitment's leaf salts.
 struct Committed {
     cs: Circuit,
     gates: Vec<[u64; 3]>,
@@ -539,12 +531,12 @@ fn committed(
             *x = rng.random();
         }
     }
-    words.resize_with(2 * TABLE, || rng.random());
+    words.resize_with(2 * WORDS, || rng.random());
     let masks: Vec<_> = (0..5 + 3 * ROUNDS)
         .map(|i| F::new(std::array::from_fn(|j| K::new(words[MASK_AT + 4 * i + j]))))
         .collect();
-    for i in 0..TABLE {
-        words[i] ^= words[i + TABLE];
+    for i in 0..WORDS {
+        words[i] ^= words[i + WORDS];
     }
     let salts = rng.random();
     Ok(Committed {
@@ -591,7 +583,7 @@ fn attempt(
     let gamma = tape.draw(&abc);
     let eta = tape.draw(&[]);
     let mut point = Vec::new();
-    let y = wire::prove_terms(cs.terms(&u, gamma, eta), &logical_shares(&words), |msg| {
+    let y = wire::prove_terms(cs.terms(&u, gamma, eta), &words, |msg| {
         let t = tape.draw(msg);
         point.push(t);
         t
@@ -641,7 +633,7 @@ fn screen(
     let recorder = p3_exit_wire::Recorder::default();
     crate::clock::mark("packet");
     let verified = verify(plan, public, packet, recorder.clone())?;
-    let (draws, words) = p3_native_ring::extract(&recorder.recorded(), [27, 18], [6, 4], 6)
+    let (draws, words) = p3_native_ring::exit_draws(&recorder.recorded())
         .ok_or("unexpected opening transcript")?;
     let tape = hiding::exit_tape(verified.meta, &draws, &words).map_err(|e| format!("{e:?}"))?;
     crate::clock::mark("screen: verifier replay");
@@ -1028,7 +1020,7 @@ mod measured {
             p3_native_gate::prove_rows(&gate_rows(&self.cs, logical), r, masks, round).unwrap()
         }
         fn wire(&self, shares: &[u64], u: &[F], gamma: F, eta: F, round: Round) -> F {
-            wire::prove_terms(self.cs.terms(u, gamma, eta), &logical_shares(shares), round)
+            wire::prove_terms(self.cs.terms(u, gamma, eta), shares, round)
                 .unwrap()
         }
         fn terminal(&self, u: &[F], gamma: F, eta: F, point: &[F]) -> (F, F) {
@@ -1065,14 +1057,14 @@ mod measured {
         let recorder = Recorder::default();
         let verified = verify(plan, &public, &packet, recorder.clone()).unwrap();
         let (draws, index) =
-            p3_native_ring::extract(&recorder.recorded(), [27, 18], [6, 4], 6).unwrap();
+            p3_native_ring::exit_draws(&recorder.recorded()).unwrap();
         let tape = hiding::exit_tape(verified.meta.clone(), &draws, &index).unwrap();
         let root: [u8; 32] = packet[..32].try_into().unwrap();
         let ctx = context(&public, plan);
         let mut outer = Tape::new(&ctx, &root);
         let r = (0..ROUNDS).map(|_| outer.draw(&[])).collect();
         let mut witness = cs.values.clone();
-        witness.resize(2 * TABLE, 0);
+        witness.resize(2 * WORDS, 0);
         let fixed = Fixed {
             shape: &hiding::EXIT,
             meta: verified.meta,
@@ -1109,25 +1101,28 @@ mod measured {
         let (cs, packet) = attempt(&KECCAK, &public, &opening, [198; 32]).unwrap();
         let recorder = Recorder::default();
         let verified = verify(&KECCAK, &public, &packet, recorder.clone()).unwrap();
-        let (draws, index) =
-            p3_native_ring::extract(&recorder.recorded(), [27, 18], [6, 4], 6).unwrap();
-        let tape = hiding::exit_tape(verified.meta, &draws, &index).unwrap();
-        let ranks = hiding::high_ranks(&hiding::EXIT, used(&cs), &tape);
-        let sides = |emit: &mut dyn FnMut(usize, usize, &[Term])| forms(&cs, emit);
-        let screen = hiding::rank(&hiding::EXIT, &sides, used(&cs), &tape);
-        eprintln!("ExitP high side: {ranks}; screen {screen:?}");
-        // Every challenger message, for the labels and offsets of the EVM
-        // transcript kernel (P3ExitTranscript.lean).
+        // Every challenger message and digest, for the labels and offsets of
+        // the EVM transcript kernel (P3ExitTranscript.lean).
         let trace = recorder.recorded();
         let mut rest = &trace[..];
         let mut call = 0;
         while !rest.is_empty() {
             let n = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
-            let hex: String = rest[4..4 + n].iter().map(|b| format!("{b:02x}")).collect();
-            eprintln!("ExitP challenger call {call} ({n} bytes): {hex}");
+            let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<String>();
+            eprintln!(
+                "ExitP challenger call {call} ({n} bytes): {} -> {}",
+                hex(&rest[4..4 + n]),
+                hex(&rest[4 + n..36 + n])
+            );
             rest = &rest[36 + n..];
             call += 1;
         }
+        let (draws, index) = p3_native_ring::exit_draws(&trace).unwrap();
+        let tape = hiding::exit_tape(verified.meta, &draws, &index).unwrap();
+        let ranks = hiding::high_ranks(&hiding::EXIT, used(&cs), &tape);
+        let sides = |emit: &mut dyn FnMut(usize, usize, &[Term])| forms(&cs, emit);
+        let screen = hiding::rank(&hiding::EXIT, &sides, used(&cs), &tape);
+        eprintln!("ExitP high side: {ranks}; screen {screen:?}");
         assert!(screen.is_ok(), "the screen refuses the fixed-seed packet");
     }
 
@@ -1153,41 +1148,12 @@ mod measured {
         }
     }
 
-    /// The screen over `shared_kernel` beside the deployed one at the
-    /// payment test's withdrawal, 8 seeds: each one's report and time.
+    /// The graph leaves the screen's low side three free words of rank 3
+    /// under the 5-fold rows in every 32-word cell (no gate side reads them
+    /// and no mask holds them), at one packet's coins, and cell 505 whole:
+    /// the odd free block of its root check.
     #[test]
-    #[ignore = "a measurement over 8 proofs"]
-    fn exitp_shared_kernel_beside_the_deployed_one() {
-        let (statement, opening) = crate::exit_opening(&crate::p3_native::sample_exit()).unwrap();
-        let public = request_words(&crate::encode(&statement));
-        let mut passed = [0; 2];
-        for seed in 0..8u8 {
-            let (cs, packet) = attempt(&KECCAK, &public, &opening, [seed; 32]).unwrap();
-            let recorder = Recorder::default();
-            let verified = verify(&KECCAK, &public, &packet, recorder.clone()).unwrap();
-            let (draws, index) =
-                p3_native_ring::extract(&recorder.recorded(), [27, 18], [6, 4], 6).unwrap();
-            let tape = hiding::exit_tape(verified.meta, &draws, &index).unwrap();
-            let sides = |emit: &mut dyn FnMut(usize, usize, &[Term])| forms(&cs, emit);
-            for shared in [false, true] {
-                crate::clock::phases();
-                crate::clock::mark("start");
-                let report = hiding::rank_with(&hiding::EXIT, &sides, used(&cs), &tape, shared);
-                crate::clock::mark("screen: done");
-                let total: f64 = crate::clock::phases().iter().map(|p| p.1).sum();
-                eprintln!("ExitP seed {seed} shared {shared}: {report:?}, screen {total:.1} ms");
-                passed[shared as usize] += report.is_ok() as usize;
-            }
-        }
-        eprintln!("ExitP screens passed over 8 seeds: deployed {}, shared {}", passed[0], passed[1]);
-    }
-
-    /// The graph's free words for a first fold of 5 over 32-word cells: per
-    /// cell, the words no gate side reads and no gate mask holds, and the
-    /// rank of a 5-fold restricted to them at one packet's coins (the low
-    /// side needs 3). Lists the cells short of either.
-    #[test]
-    fn exitp_cells_for_a_first_fold_of_5() {
+    fn exitp_cells_keep_three_free_words_and_cell_505_is_free() {
         let (statement, _) = crate::exit_opening(&crate::p3_native::sample_exit()).unwrap();
         let public = request_words(&crate::encode(&statement));
         let cs = Circuit::build(&KECCAK, &public, None);
@@ -1201,56 +1167,51 @@ mod measured {
             .map(|i| F::new([K::new(0x9e37_79b9_7f4a_7c15u64.wrapping_mul(i)), K::new(i), K::new(!i)]))
             .collect();
         let ranks = hiding::low_ranks(&reserved, 5, &coins);
-        let spare: Vec<usize> =
-            reserved.chunks_exact(32).map(|c| c.iter().filter(|u| !**u).count()).collect();
-        let mut histogram = std::collections::BTreeMap::new();
-        for &n in &spare {
-            *histogram.entry(n).or_insert(0) += 1;
-        }
-        let short: Vec<(usize, usize, usize)> = (0..spare.len())
-            .filter(|&c| ranks[c] < 3)
-            .map(|c| (c, spare[c], ranks[c]))
+        let short: Vec<usize> = (0..ranks.len()).filter(|&c| ranks[c] < 3).collect();
+        let whole: Vec<usize> = (0..ranks.len())
+            .filter(|&c| reserved[32 * c..32 * c + 32].iter().all(|u| !*u))
             .collect();
-        let whole: Vec<usize> = (0..spare.len()).filter(|&c| spare[c] == 32).collect();
-        eprintln!(
-            "ExitP 32-word cells: free words per cell {histogram:?}; {} free words in all, {} beyond 3 per cell; whole free cells {whole:?}; cells with rank under 3 (cell, free, rank): {short:?}",
-            spare.iter().sum::<usize>(),
-            spare.iter().map(|&n| n.saturating_sub(3)).sum::<usize>()
-        );
+        assert_eq!((short, whole), (vec![], vec![505]));
     }
 
-    /// The opening's bits and proof shape at each schedule the table
-    /// compares, `BitCommitment` at log inverse rate 8, target 104.
+    /// The query grinding the EVM transcript checks (P3ExitTranscript): the
+    /// bits WHIR's derived schedule asks before each query phase. `pcs`'s
+    /// schedule is the first error target from 104 up whose opening reaches
+    /// 104 bits (`BitCommitment::new`); it is rebuilt here to read them.
     #[test]
-    fn exitp_opening_schedules() {
-        for (vars, first, reduction, folding, grinding) in [
-            (22, 6, 2, 4, 0),
-            (21, 6, 2, 3, 0),
-            (21, 5, 2, 4, 0),
-            (21, 5, 2, 4, 12),
-            (21, 5, 2, 4, 16),
-            (21, 4, 2, 3, 0),
-        ] {
-            let params = CommitmentParams {
-                security_bits: 104,
-                query_grinding: grinding,
-                log_inv_rate: 8,
-                first_folding: first,
-                first_reduction: reduction,
-                folding,
-                commitment_ood: true,
+    fn exitp_query_grinding_bits() {
+        use p3_binary_pcs::whir::{
+            BinaryWhirDomain, BinaryWhirProfile, BooleanWhirPcs, BooleanWhirProver,
+            recommended_cap_height,
+        };
+        let deployed = pcs::<salted::Tag<2>>([0; 32]).pcs().readings_security(1, false).unwrap().error().bits();
+        let mut found = None;
+        for term in 104..=110 {
+            let profile = BinaryWhirProfile::proven_list_decoding(term, 8, 4)
+                .with_first_round(5, 2)
+                .with_query_grinding(16);
+            let Ok(config) = profile.config::<F, K, Challenger, _>(15, &BinaryWhirDomain::<K>::default())
+            else {
+                continue;
             };
-            match Pcs::<salted::Tag<2>>::new(vars, &params, 1, salted::factory([0; 32])) {
-                Ok(pcs) => {
-                    let bits = pcs.pcs().readings_security(1, false).map(|s| s.error().bits());
-                    let shape = pcs.pcs().proof_shape(1, false);
-                    eprintln!(
-                        "{vars} variables, folds ({first}, {folding}), reduction {reduction}, grinding {grinding}: {bits:?} bits; {shape:?}"
-                    );
-                }
-                Err(e) => eprintln!("{vars} variables, folds ({first}, {folding}), grinding {grinding}: {e:?}"),
+            let rounds: Vec<(usize, usize)> =
+                config.round_parameters().iter().map(|r| (r.num_queries, r.pow_bits)).collect();
+            let t = (config.terminal().num_queries, config.terminal().pow_bits);
+            let mmcs = salted::factory([0; 32])(recommended_cap_height(&config));
+            let opening: BooleanWhirPcs<K, F, BinaryWhirDomain<K>, salted::Tree, Challenger> =
+                BooleanWhirPcs::new(BooleanWhirProver::new(config, BinaryWhirDomain::default(), mmcs), 21)
+                    .unwrap();
+            let bits = opening.readings_security(1, false).unwrap().error().bits();
+            eprintln!("term {term}: rounds (queries, pow bits) {rounds:?}, terminal {t:?}, {bits:.3} bits");
+            if found.is_none() && bits >= 104.0 {
+                found = Some((rounds, t, bits));
             }
         }
+        let (rounds, terminal, bits) = found.unwrap();
+        assert_eq!(bits, deployed);
+        // P3ExitTranscript checks 15 low zero bits before the first tree's
+        // 23 queries and 13 before the final 17.
+        assert_eq!((rounds, terminal), (vec![(23, 15)], (17, 13)));
     }
 
     /// How often the screen before release refuses the payment test's
