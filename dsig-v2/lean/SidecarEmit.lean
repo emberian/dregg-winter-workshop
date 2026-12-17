@@ -1,5 +1,6 @@
 import Dsig.Sidecar.Ed25519Witness
 import Dsig.Sidecar.Secp256k1Witness
+import Dsig.Sidecar.Bls.PairingWitness
 
 /-! `lake exe sidecar-emit [dir]`: writes the prime-field sidecar circuits (`.qcir`, format in
 `Dsig.Sidecar.QuadCircuit`) that `dsig-v2/crates/dsig-circle-p256` loads, by default into
@@ -9,7 +10,10 @@ vector (3343 field elements, 32 little-endian bytes each), on which the circuit 
 `ed25519_vectors.wit` the input vectors of that test, a Solana mainnet transaction signature and
 RFC 8032 `TEST SHA(abc)`, one after another. `secp256k1_ecdsa.qcir` is the secp256k1 ECDSA and
 key-recovery circuit (`Dsig.Sidecar.Secp256k1`), `secp256k1_eip155.wit` its input vector for
-EIP-155's example transaction (3228 elements of 32 little-endian bytes). -/
+EIP-155's example transaction (3228 elements of 32 little-endian bytes). `bls_pairing.qcir` is the
+pairing check of BLS12-381 aggregate verification (`Dsig.Sidecar.Bls.PairingCircuit`, over
+BLS12-381's base field), `bls_pairing_sepolia.wit` its input vector for the Sepolia
+sync-committee aggregate of `Dsig.Bls12381.Vectors` (elements of 48 little-endian bytes). -/
 
 open Dsig.Sidecar
 
@@ -19,7 +23,9 @@ def artifacts : List (String × ByteArray) :=
     (Ed25519.Witness.vectors.map fun vs =>
       [("ed25519_vectors.wit", vs.foldl (fun b a => b ++ encodeWitness a) ByteArray.empty)]).getD [] ++
     [("secp256k1_ecdsa.qcir", Secp256k1.artifact)] ++
-    (Secp256k1.Witness.eip155.map fun a => [("secp256k1_eip155.wit", encodeWitness a)]).getD []
+    (Secp256k1.Witness.eip155.map fun a => [("secp256k1_eip155.wit", encodeWitness a)]).getD [] ++
+    [("bls_pairing.qcir", Bls.PairingCircuit.artifact)] ++
+    (Bls.PairingWitness.sepolia.map fun a => [("bls_pairing_sepolia.wit", encodeWitness a)]).getD []
 
 def main (args : List String) : IO UInt32 := do
   let dir := args.headD "../crates/dsig-circle-p256/circuits"
