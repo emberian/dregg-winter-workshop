@@ -64,6 +64,7 @@ members = [
 
     # dreggference (edition 2021)
     "dreggference/crates/dreggference-wire",
+    "dreggference/crates/dreggference-eth-checkpoint",
     "dreggference/crates/dreggference-p3",
     "dreggference/crates/dreggference-sdk",
     "dreggference/crates/dreggference-node",
@@ -93,6 +94,7 @@ members = [
 # Standalone #![no_std] Solana SBF programs, Charon/Aeneas extraction roots,
 # and external differential validation / benchmark / fuzz harnesses.
 exclude = [
+    "consensus",
     "qsag/crates/qsag-solana-sbf",
     "dsig-v2/crates/dsig-solana-sbf",
     "qsag/aeneas/qsag-verified",
