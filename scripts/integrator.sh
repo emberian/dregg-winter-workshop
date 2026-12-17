@@ -60,16 +60,57 @@ sync_to() { # box dir
     | awk '/^[<>ch*]/{ $1=""; sub(/^ /,""); print }'
 }
 
+# Under the floor: remove our own build output on that box until it is 25 GB above the floor,
+# least used first, skipping any directory an unfinished job of ours is using (ember, 2026-12-17:
+# "just do a cargo clean or whatever"; it should cost one cold build, not an hour). Prints
+# "<dir> <GB>G" per directory removed. Nothing outside the integrator's own directory.
+disk_clean() { # box
+  local h=$1
+  hssh "$h" "bash -s -- $(hroot "$h") $(( $(hfloor "$h") + 25 ))" <<'EOS'
+cd "$1" || exit 1
+busy() { # job-id prefix: an unfinished job with it is running
+  local f i
+  for f in logs/rust/$1*.pid; do
+    [ -e "$f" ] || continue; i=${f%.pid}; [ -f "$i.rc" ] && continue
+    kill -0 "$(cat "$f")" 2>/dev/null && return 0
+  done
+  return 1
+}
+for spec in target-head:VERDICT target-release:NONE wt-heavy:NONE target-standalone:sa- target-sbf:sbf- target-test:gb-,gr-,gh-,fg- target:loop-; do
+  d=${spec%%:*}; pre=${spec#*:}; [ -d "$d" ] || continue
+  [ "$(df -B1G --output=avail . | tail -1 | tr -d ' ')" -ge "$2" ] && break
+  inuse=0
+  case $pre in
+    VERDICT) [ -s /tank/lanes/dww-integ/run/verdict.pid ] && kill -0 -- -"$(cat /tank/lanes/dww-integ/run/verdict.pid)" 2>/dev/null && inuse=1 ;;
+    NONE) ;;
+    *) for p in ${pre//,/ }; do busy "$p" && inuse=1; done ;;
+  esac
+  [ "$inuse" = 1 ] && continue
+  sz=$(du -s --block-size=1G "$d" | cut -f1); rm -rf "$d"; echo "$d ${sz}G"
+done
+EOS
+}
+
 disk_wait() { # box
-  local h=$1 free
+  local h=$1 free removed
   while :; do
     free=$(hssh "$h" "df -B1G --output=avail \$HOME | tail -1" < /dev/null 2>/dev/null | tr -d ' ')
     [ -n "$free" ] && [ "$free" -ge "$(hfloor "$h")" ] && { rm -rf "$ST/disk-low.$h"; return 0; }
     [ -z "$free" ] && { sleep 30; continue; }
+    if mkdir "$ST/disk-clean.$h" 2>/dev/null; then
+      removed=$(disk_clean "$h" | tr '\n' ' '); rmdir "$ST/disk-clean.$h"
+      if [ -n "$removed" ]; then
+        log "disk: $h had $free GB free; removed $removed"
+        "$REPO/scripts/board" post integrator all "integrator: $h was under its disk floor ($free GB free); removed my own build output there: ${removed}. Now $(hssh "$h" "df -B1G --output=avail \$HOME | tail -1" < /dev/null | tr -d ' ') GB free; the next builds in those directories are cold." > /dev/null 2>&1
+        continue
+      fi
+    else
+      sleep 20; continue      # another worker is cleaning
+    fi
     if mkdir "$ST/disk-low.$h" 2>/dev/null; then
       local sizes; sizes=$(hssh "$h" "cd $(hroot "$h") && timeout 120 du -s --block-size=1G * 2>/dev/null | sort -rn | head -6 | tr '\n' ' '" < /dev/null)
       log "disk: $h has $free GB free (< $(hfloor "$h")); jobs there wait"
-      "${XBUS[@]}" send "$ME" fable "integrator: $h has $free GB free (floor $(hfloor "$h") GB); its jobs wait. Mine there (GB): $sizes. I delete nothing." > /dev/null
+      "${XBUS[@]}" send "$ME" fable "integrator: $h has $free GB free (floor $(hfloor "$h") GB); all my build output there is in use by running jobs, so its jobs wait. Mine there (GB): $sizes." > /dev/null
     fi
     sleep 60
   done
@@ -398,7 +439,9 @@ gate_runs() { # cycle
     h=$(cat "$ST/buildhost.$kid")
     (
       rjob "$h" "gr-$cyc-$gid" 6G 20m bash -c "$(gate_cmd "$gid")"
-      if cap_stop "$RC" "$ST/logs/gr-$cyc-$gid.log.oom"; then
+      if [ "$RC" = 126 ] || [ "$RC" = 127 ]; then
+        gset "$gid" note "its executable was gone at $cyc (target cleaned); rebuilt next batch"
+      elif cap_stop "$RC" "$ST/logs/gr-$cyc-$gid.log.oom"; then
         gset "$gid" heavy-pending "$cyc"; gset "$gid" cmd "$(gate_cmd "$gid")"; gset "$gid" host "$h"; gset "$gid" note "passed 6 GB; runs as heavy"
       else
         gate_result "$gid" "$cyc" "gr-$cyc-$gid" "$RC" "$PEAK"
@@ -419,6 +462,7 @@ big() { # heavy gates, one at a time per box, on the box that built them (hbox 3
     [ -z "$gid" ] && { sleep 10; continue; }
     cyc=$(gget "$gid" heavy-pending); h=$(gget "$gid" host); rm -f "$GS/$gid/heavy-pending"
     rjob "${h:-hbox}" "gh-$cyc-$gid" "$( [ "$h" = persvati ] && echo 30G || echo 32G )" 3h bash -c "$(gget "$gid" cmd)"
+    if [ "$RC" = 126 ] || [ "$RC" = 127 ]; then gset "$gid" note "its executable was gone at $cyc (target cleaned); rebuilt next batch"; continue; fi
     gate_result "$gid" "$cyc" "gh-$cyc-$gid" "$RC" "$PEAK"
   done
 }
@@ -488,8 +532,24 @@ stall_watch() { # no batch completed (or idled) for 15 minutes: the root hears, 
   "${XBUS[@]}" send "$ME" fable "integrator: no batch completed in $(( (now - last) / 60 )) min. $p" > /dev/null
 }
 
+# A library (or its unit tests) that does not compile blocks every gate behind it for the whole
+# batch. True when the workspace check has such a break and a file it names was edited on the Mac
+# in the last ten minutes: a lane is mid-step, and a fresh snapshot is worth more than this one.
+live_lib_break() { # loop log
+  local f now; now=$(date +%s)
+  grep -qE "could not compile \`[^\`]+\` \(lib( test)?\)" "$1" || return 1
+  for f in $(grep -E '^[^ ]+:[0-9]+:[0-9]+: error' "$1" | cut -d: -f1 | sort -u); do
+    [ -e "$REPO/$f" ] && [ $(( now - $(stat -f %m "$REPO/$f") )) -lt 600 ] && return 0
+  done
+  # a file an include could not read on the box that exists on the Mac now: the snapshot was early
+  for f in $(grep -oE "couldn't read \`[^\`]+\`" "$1" | cut -d'`' -f2 | sed "s#^$(hroot hbox)/wt/##" | sort -u); do
+    [ -e "$REPO/$f" ] && return 0
+  done
+  return 1
+}
+
 converge() {
-  local cyc t0 lid sap fgp
+  local cyc t0 lid sap fgp tries=0
   while :; do
     cyc=$(date +%Y%m%d-%H%M%S); t0=$(date +%s)
     progress "$cyc" sync
@@ -505,6 +565,13 @@ converge() {
     progress "$cyc" "workspace check"
     workspace_loop; lid=$(cat "$ST/last-loop-id")
     if grep -q 'cannot update the lock file' "$ST/logs/$lid.log"; then progress "$cyc" "Cargo.lock resolution"; lock_resolve; continue; fi
+    if [ "$tries" -lt 3 ] && live_lib_break "$ST/logs/$lid.log"; then
+      tries=$((tries + 1))
+      log "batch $cyc: a library is red on a file edited minutes ago; fresh snapshot (try $tries of 3)"
+      progress "$cyc" "a library is mid-edit ($(grep -oE "could not compile \`[^\`]+\` \(lib( test)?\)" "$ST/logs/$lid.log" | cut -d'`' -f2 | sort -u | tr '\n' ' ')); fresh snapshot in 40 s, try $tries of 3"
+      sleep 40; continue
+    fi
+    tries=0
     progress "$cyc" "selecting gates"
     if [ ! -s "$ST/metadata.json" ] || grep -qE '(^|/)Cargo\.(toml|lock)$' "$ST/changed.pending"; then
       hssh hbox "cd $(hroot hbox)/wt && \$HOME/.cargo/bin/cargo metadata --format-version 1 --locked 2>/dev/null" < /dev/null > "$ST/metadata.json.new" \
