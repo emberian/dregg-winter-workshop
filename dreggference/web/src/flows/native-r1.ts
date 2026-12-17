@@ -132,7 +132,7 @@ function view(local: boolean) {
           <div class="cp-line">
             <h2>Receipt checks</h2>
             <div class="cp-row">
-              <button type="button" data-r1-verify>Check in Verify</button>
+              <button type="button" data-r1-verify>Check this receipt</button>
               <button type="button" data-r1-copy>Copy JSON</button>
               <button type="button" data-r1-download>Download receipt</button>
             </div>

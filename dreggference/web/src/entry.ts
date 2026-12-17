@@ -165,7 +165,7 @@ function place(path: string): Place {
       if (id === "recover") return at("protocol", "proofs", "#protocol/recover");
       const section = id ? recorded[id] : undefined;
       if (!section) return at("protocol", "proofs", "#protocol");
-      const own = sections[section].find(t => t.hash.startsWith("#protocol/"));
+      const own = sections[section].find(t => t.hash === "#protocol" || (t.hash.startsWith("#protocol/") && t.hash !== "#protocol/recover"));
       return at("protocol", section, own?.hash ?? "#protocol");
     }
     default: return at("account", "wallet", "#wallet");
@@ -175,7 +175,7 @@ function place(path: string): Place {
 // Old addresses keep working: the address bar shows where they now live.
 function canonical(hash: string): string {
   const id = hash.split("/")[0]!;
-  if (hash === "" || hash === "home") return "desk";
+  if (hash === "home") return "desk";
   if (["payments", "market", "inference", "authority", "recursion"].includes(id)
       || (id === "swap" && hash.includes("/"))) return "protocol/" + hash;
   if (hash === "activity/receipts") return "verify";
@@ -190,11 +190,12 @@ function canonical(hash: string): string {
 function current() {
   const query = new URLSearchParams(location.search);
   const hash = location.hash.slice(1);
-  const path = canonical(hash);
-  if (path !== hash) history.replaceState(null, "", "#" + path);
+  // An address with no hash opens the task its query names, or the Desk.
+  const path = hash ? canonical(hash) : canonical(query.get("task") || "desk");
+  if (hash && path !== hash) history.replaceState(null, "", "#" + path);
   if (/^(desk|wallet|sepolia|receive|send|exit|swap|recover|faucet|names|grants|agent|buy|interchain|proofs|verify|network|activity|explorer|image|ethereum|lab|protocol)(\/|$)/.test(path))
     return path;
-  return query.get("task") || "desk";
+  return "desk";
 }
 const once = new Map<string, Promise<unknown>>();
 function setup(view: string, fn: () => Promise<unknown>) {

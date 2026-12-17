@@ -3,7 +3,7 @@
 // computed in this browser. Each object links to its own page, which holds
 // what is proved, checked and trusted about it.
 import { DreggFiApi, configuredApiBase, type JsonObject } from "./api";
-import { badge, every, facts, h, icon, isObject, labCall, meter, num, plate, setBadge, short, str, turnLog, type Source } from "./bench";
+import { badge, busy, every, facts, h, icon, isObject, key, labCall, meter, num, plate, setBadge, short, str, turnLog, type Source } from "./bench";
 import { LOCAL, SITE, ethereumName, solanaName } from "./site";
 import { flows } from "./flows/records";
 import { proofRecords } from "./pages/proof-records";
@@ -67,12 +67,28 @@ export function mountDesk(root: HTMLElement): () => void {
     log: verifyLog, signal: life.signal,
     onVerdict: v => checked.set(v.ms + " ms", v.bytes.toLocaleString() + " B · " + (v.ok ? "accepted" : "refused")),
   });
+  // A second bundled artifact: a finality capture, checked by the Rust and Lean verifier in WebAssembly.
+  const finality = busy(key("Follow 512 committee signatures to a payment"), async () => {
+    const started = performance.now();
+    try {
+      const [{ checkCapture }, { captures, reading }] = await Promise.all([import("./flows/finality"), import("./flows/finality/checks")]);
+      const { result } = await checkCapture("paid", { signal: life.signal });
+      const ms = Math.round(performance.now() - started);
+      verifyLog.add({ kind: "ok", title: "Finality · " + captures.paid.title, tag: ms + " ms",
+        detail: [reading(result).verdict, " · ", result.bytes.toLocaleString(), " B of evidence, a recorded capture on a private test committee"] });
+      checked.set(ms + " ms", result.bytes.toLocaleString() + " B · accepted");
+    } catch (error) {
+      if (life.signal.aborted) return;
+      verifyLog.add({ kind: "refused", title: "Finality capture", detail: [error instanceof Error ? error.message : String(error)] });
+    }
+  });
   const proofPanel = h("section", { class: "bn-panel dk-verify" },
     h("header", {}, h("h2", {}, icon("verify"), "Proofs: check a real one, here"), badge("browser")),
     h("div", { class: "bn-body" },
       h("p", {}, "A private send on Solana Devnet published two nullifiers, two new notes and a 258,874-byte proof. ",
         "That proof is bundled with this page. Your browser runs the same verifier as the chain, compiled to WebAssembly."),
-      h("div", { class: "bn-row" }, verify, flip, h("a", { class: "bn-key", "data-kind": "quiet", href: "#explorer" }, "Open it in the inspector →"))),
+      h("div", { class: "bn-row" }, verify, flip, h("a", { class: "bn-key", "data-kind": "quiet", href: "#explorer" }, "Open it in the inspector →")),
+      h("div", { class: "bn-row dk-also" }, h("span", { class: "bn-label" }, "Also bundled"), finality)),
     verifyLog.el,
     h("footer", {},
       h("span", {}, ...proofRecords.filter(r => r.status !== "browser").slice(0, 2).flatMap((r, i) => [i ? " · " : "", r.short + ": " + r.headline])),
