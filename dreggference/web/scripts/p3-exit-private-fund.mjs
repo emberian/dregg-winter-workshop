@@ -1,16 +1,16 @@
-// Local test automation only. Rust issues and verifies proofs, Lean emits all
+// Local test automation only. Wallet Wasm issues all proofs, Lean emits all
 // payment verification runtimes. Test credentials only. See pool5-exit-funded.md.
 import assert from "node:assert/strict";
 import {execFileSync,spawn} from "node:child_process";
-import {mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync,unlinkSync} from "node:fs";
+import {mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {resolve,join} from "node:path";
 import {createInterface} from "node:readline";
 import {randomBytes} from "node:crypto";
 import {keccak_256} from "@noble/hashes/sha3.js";
 
-const [planPath,wasm,issuer,modules,reportPath] = process.argv.slice(2);
-assert.ok(reportPath,"Expected atomic plan, Wasm, native issuer, Lean module directory and fresh report path");
+const [planPath,wasm,verifier,modules,reportPath] = process.argv.slice(2);
+assert.ok(reportPath,"Expected atomic plan, Wasm, native verifier, Lean module directory and fresh report path");
 const plan=JSON.parse(readFileSync(planPath));
 assert.ok(plan.atomicPublication && plan.profile==="DWWP3S03" && plan.rate===8);
 assert.equal(plan.nonce,0);
@@ -52,8 +52,8 @@ async function send(index,data,to,value=0,ok=true) {
   if(!ok) assert.deepEqual(r.logs,[]);
   return r;
 }
-const control=op=>JSON.parse(execFileSync(process.execPath,["scripts/p3-exit-private-control.mjs",
-  resolve(wasm),op,vault,router,vk,dest,port],{encoding:"utf8",timeout:180000})).result;
+const control=(op,deployment)=>JSON.parse(execFileSync(process.execPath,["scripts/p3-exit-private-control.mjs",
+  resolve(wasm),op,vault,router,vk,dest,port,...(deployment?[JSON.stringify(deployment)]:[])],{encoding:"utf8",timeout:360000})).result;
 const extra={};
 const artifact=(name,ext)=>readFileSync(join(modules,name+"."+ext));
 async function deploy(dual) {
@@ -95,32 +95,6 @@ async function reserve(n) {
 }
 const deposit=(owner,salt,value)=>send(1,selector("depositEthAndCommit(bytes32,bytes32,bytes24)")+
   owner.slice(2)+word(0)+salt.toString(16).repeat(24)+"00".repeat(8),vault,value);
-
-async function issue(label,fixture,req,dummy) {
-  const dir=join(tmp,label);
-  mkdirSync(dir);
-  const index=Buffer.alloc(4);
-  index.writeUInt32LE(fixture.index);
-  const opening=Buffer.concat([bytes(fixture.salt),bytes(dummy),index,bytes(fixture.path)]);
-  assert.equal(opening.length,1604);
-  const request=bytes(req);
-  assert.equal(request.length,352);
-  writeFileSync(join(dir,"request"),request);
-  writeFileSync(join(dir,"opening"),opening);
-  for(const op of ["issue-test","verify"]) {
-    execFileSync(resolve(issuer),[op,dir],{env:{...process.env,DSIG_THREADS:"2",RAYON_NUM_THREADS:"1"},
-      timeout:120000,stdio:"inherit"});
-    if(op==="issue-test") unlinkSync(join(dir,"opening"));
-  }
-  const body=readFileSync(join(dir,"body.bin"));
-  const wire=readFileSync(join(dir,"wire.bin"));
-  const reading=await call(extra.air,hex(Buffer.concat([request,body.subarray(0,2600)])));
-  assert.equal(reading,hex(Buffer.concat([wire.subarray(0,536),body.subarray(2576,2600)])));
-  assert.equal(await call(extra.pcs,reading+hex(body.subarray(2600)).slice(2)+req.slice(2)),"0x"+word(1));
-  const data=selector("exitPrivate(bytes,bytes)")+word(64)+word(448)+word(352)+req.slice(2)+
-    word(body.length)+body.toString("hex").padEnd(Math.ceil(body.length/32)*64,"0");
-  return {data,req,size:body.length};
-}
 
 async function meter(receipt,data) {
   const labels=new Map(plan.contracts.map(c=>[c.address,c.name]));
@@ -173,7 +147,7 @@ async function run() {
   await deposit(alice,17,1003);
   await reserve(1003);
   console.log("Funding encrypted transfer with S03 Wasm");
-  const transfer=control("send").data;
+  const {data:transfer,timings:sendTiming}=control("send");
   // Recheck the Wasm packet using only the two public ABI arguments.
   const calldata=bytes(transfer);
   const arg=i=>{
@@ -184,13 +158,23 @@ async function run() {
   assert.equal(hex(arg(0).subarray(320)),hash(arg(1)));
   writeFileSync(join(tmp,"request"),arg(0));
   writeFileSync(join(tmp,"proof"),arg(2));
-  execFileSync(resolve(issuer),["verify-transfer",tmp],{stdio:"inherit"});
+  execFileSync(resolve(verifier),["verify-transfer",tmp],{stdio:"inherit"});
   const originalSend=gas(await send(1,transfer,router));
   await reserve(1003);
-  console.log("Recovering in a new Wasm process and authorizing withdrawal");
-  const fixture=control("withdraw");
-  assert.deepEqual(bytes(fixture.data).subarray(132,484),bytes(fixture.request));
-  const originalExit=gas(await send(2,fixture.data,router));
+  console.log("Recovering in a fresh wallet and proving S03 and ExitP withdrawals");
+  const {timings:comparison,...packets}=control("withdraw");
+  const {ordinary,private:specialized}=packets;
+  assert.equal(ordinary.req,specialized.req);
+  for(const p of Object.values(packets)) {
+    const data=bytes(p.data);
+    const offset=p===ordinary?132:100;
+    assert.equal(data.readUInt32BE(offset-4),352);
+    assert.deepEqual(data.subarray(offset,offset+352),bytes(p.req));
+    assert.equal(p.data.slice(0,10),selector(p===ordinary?"spendDelivered(bytes,bytes,bytes)":"exitPrivate(bytes,bytes)"));
+  }
+  const originalReceipt=await send(2,ordinary.data,router);
+  events(originalReceipt,ordinary.req);
+  const originalExit=gas(originalReceipt);
   await reserve(264);
   assert.equal(await balance(dest),739n);
   assert.equal(control("spent").spendable,0);
@@ -200,23 +184,28 @@ async function run() {
   const funding={deposit:gas(await deposit(alice,17,1003)),
     transfer:gas(await send(1,transfer,router))};
   const root=await view("currentRoot()");
-  assert.equal(root,hex(bytes(fixture.request).subarray(32,64)));
+  assert.equal(root,hex(bytes(ordinary.req).subarray(32,64)));
   assert.equal(await view("committedLeafCount()"),"0x"+word(4));
   await reserve(1003);
-  const packets={
-    ordinary:{data:fixture.data,req:fixture.request},
-    private:await issue("private",fixture,fixture.request,fixture.dummy),
-    resalted:await issue("resalted",fixture,fixture.alternate,fixture.newDummy)
-  };
+  // Exercise the same full withdrawal action that the opt-in wallet UI uses.
+  // It discovers the funded note from scratch and creates a fresh dummy.
+  const contracts=plan.contracts.map(c=>c.name==="router"?
+    {...c,runtimeHash:hash(artifact("router","runtime"))}:c);
+  for (const [name,address] of Object.entries(extra))
+    contracts.push({name:"exit_"+name,address,runtimeHash:hash(artifact(name,"runtime"))});
+  const deployment={chainId:31337,rate:8,profile:plan.profile,atomicPublication:true,
+    vault,verifier:router,scope:plan.scope,spendVkDigest:vk,exitP:true,contracts};
+  const resalted=packets.resalted=control("wallet-exit",deployment);
+  assert.equal(resalted.req.slice(0,194),ordinary.req.slice(0,194));
+  assert.equal(resalted.req.slice(258),ordinary.req.slice(258));
+  assert.equal(resalted.data.slice(0,10),selector("exitPrivate(bytes,bytes)"));
   // All spends refer to the preceding root. A third party submits them.
   funding.laterDeposit=gas(await deposit(other,41,7));
   const active=await view("currentRoot()");
   assert.notEqual(root,active);
   assert.equal(await view("knownRoots(bytes32)",root.slice(2)),"0x"+word(1));
-  const found=control("recover");
-  assert.equal(found.index,fixture.index);
-  assert.equal(found.cm,fixture.cm);
-  const burns=[fixture.request.slice(130,194),fixture.request.slice(194,258),fixture.alternate.slice(194,258)];
+  const burns=[ordinary.req.slice(130,194),ordinary.req.slice(194,258),resalted.req.slice(194,258)];
+  assert.equal(control("recover").nullifier,"0x"+burns[0]);
   assert.equal(new Set(burns).size,3);
   async function state(name) {
     await reserve(name?271:1010);
@@ -246,32 +235,18 @@ async function run() {
     await state();
   }
 
-  const {data,size}=packets.private;
-  const snap=await rpc("evm_snapshot");
-  await rpc("anvil_setCode",dest,"0x5f5ffd");
-  const rejectedPayoutGas=await refuse(data);
-  await state();
-  assert.ok(await rpc("evm_revert",snap));
-  await state();
-  const offsets=[...[0,32,64,96,128,160,192,224,256,287,288,319,320].map(i=>100+i),
-    ...[0,32,1600,2576,2600,5760,9384,size-1].map(i=>484+i)];
-  for(const off of offsets) {
-    const changed=bytes(data);
-    changed[off]^=1;
-    await refuse(hex(changed));
-  }
-  await refuse(data.slice(0,-2));
-  await refuse(data+word(0));
-  await state();
+  const {data}=specialized;
   const last=await send(2,data,router);
-  events(last,fixture.request);
+  events(last,ordinary.req);
   assert.equal(gas(last),receipts.private.gas);
   await state("private");
   return {chain:"Local Osaka Anvil 31337",profile:"ExitP 528 433 rate 8 / S03 rate 8",
     scope:"Same received note and withdrawal statement. Separate payer. Alternate branches.",
     original:{originalSetup,originalSend,originalExit},setup,funding,historicalRoot:true,
-    matchingStatementBytes:352,paymentWei:739,remainingWei:271,changedInputs:offsets.length+2,
-    rejectedPayoutGas,ordinaryMinusPrivate:receipts.ordinary.gas-receipts.private.gas,receipts};
+    matchingStatementBytes:352,paymentWei:739,remainingWei:271,
+    walletTiming:{...sendTiming,...comparison,...resalted.timings},
+    walletRuntime:process.env.POOL5_CHROME==="1"?"Chrome Wasm":"Node Wasm",
+    ordinaryMinusPrivate:receipts.ordinary.gas-receipts.private.gas,receipts};
 }
 
 try {

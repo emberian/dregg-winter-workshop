@@ -4,11 +4,11 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { SessionContacts } from "./contacts";
 import { bytesToBase64Url, bytesToHex, formatUnits, hexToBytes, randomBytes, textBytes } from "./encoding";
 import { createEvmWalletScanner, type discoverWalletEvmPayments, evmMemoHash } from "./evm-discovery";
-import { inserted, readEvmHeader, type Provider, type SepoliaPins } from "./evm-snapshot";
+import { inserted, readEvmHeader, type Provider } from "./evm-snapshot";
 import { evmLogPages } from "./evm-spent";
 import { SCAN_ADDRESS } from "./evm-scan-memo";
 import { selectEvmPayment } from "./evm-select";
-import { buildEvmSpend, type EvmRecipient } from "./evm-wallet-spend";
+import { buildEvmSpend, checkExitPDeployment, type EvmRecipient, type EvmSpendDeployment } from "./evm-wallet-spend";
 import { readSepoliaActivity, type SepoliaActivity } from "./ethereum-activity";
 import type { VaultWasm, WalletDescriptor } from "./vault";
 
@@ -22,16 +22,14 @@ type BrowserWallet = Provider & {
   on?(name: string, fn: () => void): void;
   removeListener?(name: string, fn: () => void): void;
 };
-type Deployment = SepoliaPins & {
-  chainId: number; vault: string; deploymentBlock: number; poolId: string;
-  deploymentHash: string; profile: string; rate: number; atomicPublication?: true;
-  contracts: { name: string; address: string; runtimeHash: string }[];
+type Deployment = EvmSpendDeployment & {
+  deploymentBlock: number; poolId: string; deploymentHash: string;
 };
 type Payment = Awaited<ReturnType<typeof discoverWalletEvmPayments>>[number];
 type Action = "deposit" | "send" | "withdraw" | "publish";
 type Review = {
   action: Action; amount: bigint; sender: string; session: Session;
-  payment?: Payment; additional?: Payment; recipients?: EvmRecipient[]; scan?: boolean;
+  payment?: Payment; additional?: Payment; recipients?: EvmRecipient[]; scan?: boolean; exitP?: true;
 };
 const SEPOLIA = 11155111;
 const ANVIL = 31337;
@@ -79,6 +77,7 @@ async function loadDeployment(): Promise<Deployment> {
   if (d.profile !== "DWWP3S03" || d.rate !== 8) throw new Error("This wallet requires the rate-8 S03 deployment.");
   if (!Number.isSafeInteger(d.deploymentBlock) || d.deploymentBlock < 0 || !Array.isArray(d.contracts))
     throw new Error("Incomplete Ethereum deployment record.");
+  if (d.exitP !== undefined) checkExitPDeployment(d);
   for (const id of [d.scope, d.spendVkDigest, d.poolId]) checkedHex(id, 32);
   const contracts = new Map(d.contracts.map(c => [c.name, c]));
   for (const name of ["ring", "transcript", "merkle", "fold", "constraints", "pcs", "regular",
@@ -169,7 +168,8 @@ async function prepare(review: Review, d: Deployment, fresh: Scan) {
     if (!payment) throw new Error("A selected note is no longer available. Refresh your notes.");
     return payment;
   };
-  const destination = review.recipients ? { recipients: review.recipients, scan: !!review.scan } : { address: sender, withdrawal: amount, scan: !!review.scan };
+  const destination = review.recipients ? { recipients: review.recipients, scan: !!review.scan }
+    : { address: sender, withdrawal: amount, scan: !!review.scan, ...(review.exitP ? { exitP: d } : {}) };
   const { data, digest } = await buildEvmSpend(session.vault, session.descriptor,
     refind(review.payment!), destination, d.spendVkDigest, review.additional && refind(review.additional));
   return { to: d.verifier, data, value: "0x0", match: [topic("Delivery(bytes32,bytes32,bytes)"), digest] };
@@ -318,11 +318,17 @@ export function EthereumWallet(props: Props) {
   const [amount, setAmount] = createSignal("");
   const [recipients, setRecipients] = createSignal([{code:"", amount:""}]);
   const [scanChange, setScanChange] = createSignal(true);
+  const [exitP, setExitP] = createSignal(false);
   const [copied, setCopied] = createSignal(false);
   const notes = () => ethNotes(scan());
   const selected = () => notes().find(item => leaf(item) === index());
   const second = () => notes().find(item => leaf(item) === secondIndex());
   const selectedTotal = () => (selected()?.note.amount ?? 0n) + (second()?.note.amount ?? 0n);
+  const canExitP = () => {
+    if (!deployment()?.exitP || !selected() || secondIndex() >= 0) return false;
+    try { return !amount().trim() || parseEth(amount()) === selectedTotal(); }
+    catch { return false; }
+  };
   const change = (r: Review) => r.payment ? r.payment.note.amount + (r.additional?.note.amount ?? 0n) - r.amount : 0n;
   const chainId = () => deployment()?.chainId ?? SEPOLIA;
   const sepolia = () => chainId() === SEPOLIA;
@@ -337,6 +343,7 @@ export function EthereumWallet(props: Props) {
   function reset() {
     setReview(undefined);
     setAction(undefined);
+    setExitP(false);
     setAmount("");
     setRecipients([{code:"", amount:""}]);
     setError("");
@@ -497,6 +504,10 @@ export function EthereumWallet(props: Props) {
         item.amount = requested ?? total;
         if (item.amount > total) throw new Error("The amount exceeds the selected balance.");
         if (kind === "withdraw" && item.amount < total) item.scan = scanChange();
+        if (kind === "withdraw" && exitP()) {
+          if (!canExitP()) throw new Error("ExitP requires a full withdrawal from one ETH note.");
+          item.exitP = true;
+        }
         if (kind === "send") {
           if (targets.length === 3 && item.amount !== total)
             throw new Error("Three recipients need an exact total. Leave a slot for change or adjust the amounts.");
@@ -692,7 +703,7 @@ export function EthereumWallet(props: Props) {
                 <form onSubmit={e => { e.preventDefault(); void preview(); }}>
                   <Show when={kind() !== "deposit"}>
                     <label>Spend from
-                      <select id="eth-note" onChange={e => { setIndex(Number(e.currentTarget.value)); setSecondIndex(-1); }}>
+                      <select id="eth-note" onChange={e => { setIndex(Number(e.currentTarget.value)); setSecondIndex(-1); setExitP(false); }}>
                         <Show when={kind() === "send"}>
                           <option value="-1">Automatic · up to two notes</option>
                           <Show when={notes().length > 1}>
@@ -712,7 +723,7 @@ export function EthereumWallet(props: Props) {
                     <Show when={index() >= 0 && notes().length > 1}>
                       <label>Second note (optional)
                         <select id="eth-note-extra" value={String(secondIndex())}
-                          onChange={e => setSecondIndex(Number(e.currentTarget.value))}>
+                          onChange={e => { setSecondIndex(Number(e.currentTarget.value)); setExitP(false); }}>
                           <option value="-1">Use one note</option>
                           <For each={notes().filter(p => leaf(p) !== index())}>{p =>
                             <option value={leaf(p)}>{ether(p.note.amount)} · Leaf {leaf(p)}</option>
@@ -726,7 +737,7 @@ export function EthereumWallet(props: Props) {
                     <label>Amount in ETH
                       <input id="eth-amount" inputmode="decimal" required={kind() !== "withdraw"} autocomplete="off"
                         placeholder={kind() === "withdraw" ? "All selected ETH" : "0.00"}
-                        maxlength="42" value={amount()} onInput={e => setAmount(e.currentTarget.value)}/>
+                        maxlength="42" value={amount()} onInput={e => { setAmount(e.currentTarget.value); setExitP(false); }}/>
                     </label>
                   }>
                     <Index each={recipients()}>{(row,i) => {
@@ -756,6 +767,12 @@ export function EthereumWallet(props: Props) {
                   </Show>
                   <Show when={kind() === "withdraw"}>
                     <p>Leave blank to withdraw the selected balance. A smaller withdrawal returns encrypted change {deployment()?.atomicPublication ? "in this transaction" : "after root publication"}.</p>
+                    <Show when={canExitP()}>
+                      <label class="eth-row">
+                        <input id="eth-exitp" type="checkbox" checked={exitP()} onChange={e => setExitP(e.currentTarget.checked)}/>
+                        Use the experimental ExitP proof for this full withdrawal
+                      </label>
+                    </Show>
                     <Show when={amount().trim()}>
                       <label>Delivery for any change
                         <select id="eth-change-mode" value={scanChange() ? "scan" : "standard"}
@@ -776,6 +793,9 @@ export function EthereumWallet(props: Props) {
                   </Show>
                   <dt>Gas payer</dt><dd><code>{item().sender}</code></dd>
                   <dt>Contract</dt><dd><code>{item().payment ? deployment()!.verifier : deployment()!.vault}</code></dd>
+                  <Show when={deployment()?.exitP && kind() === "withdraw"}>
+                    <dt>Withdrawal proof</dt><dd id="eth-reviewed-proof">{item().exitP ? "ExitP" : "S03"}</dd>
+                  </Show>
                   <For each={item().recipients}>{(receiver,i) => <>
                     <dt>Recipient {i()+1}</dt><dd class="eth-review-recipient">{ether(receiver.amount)}<br/><code>{hex(receiver.descriptor.ownerRoot)}</code></dd>
                   </>}</For>
@@ -809,7 +829,8 @@ export function EthereumWallet(props: Props) {
                 <Show when={item().payment}>
                   <p>Sharing the proof authorizes this spend. Anyone with the proof can submit it, even if you later decline the gas charge.</p>
                 </Show>
-                <p>S03 is experimental. Delivery is encrypted, but the payment proof has no established privacy guarantee. Use test funds only.</p>
+                <p>{item().exitP ? "ExitP is experimental. The withdrawal proof has no established privacy guarantee."
+                  : "S03 is experimental. Delivery is encrypted, but the payment proof has no established privacy guarantee."} Use test funds only.</p>
                 <button class="eth-primary" id="eth-confirm" disabled={disabled()} onClick={submit}>
                   {item().payment ? "Authorize spend and open wallet" : "Open wallet to confirm"}
                 </button>

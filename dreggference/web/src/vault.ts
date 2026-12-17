@@ -1,4 +1,5 @@
 import { keccak_256 } from "@noble/hashes/sha3.js";
+import { checkExitPBody } from "./evm-delivered-exit";
 import { isScanMemo, scanCandidate } from "./evm-scan-memo";
 import { inlineVault, threadedVault } from "./vault-urls";
 import {
@@ -907,7 +908,16 @@ export class VaultWasm {
   }
 
   /** The S03 prover runs inside the open vault. Never retry with a different proof profile. */
-  async proveEvmDirect(input: EvmJoinSplit) {
+  proveEvmDirect(input: EvmJoinSplit) {
+    return this.proveEvmPayment(input, "dw_evm_prove_direct");
+  }
+
+  /** Prove a single-note ETH withdrawal in the open vault for the local ExitP router. */
+  proveEvmExitP(input: EvmJoinSplit) {
+    return this.proveEvmPayment(input, "dw_evm_prove_exitp");
+  }
+
+  private async proveEvmPayment(input: EvmJoinSplit, method: "dw_evm_prove_direct" | "dw_evm_prove_exitp") {
     // Freeze the note openings and public fields across asynchronous calls.
     const spend = evmJoinSplitFields(input).map(field => new Uint8Array(field));
     try {
@@ -917,11 +927,11 @@ export class VaultWasm {
       for (let attempt = 1; ; attempt++) {
         const entropy = randomBytes(32);
         try {
-          const fields = fieldsExactly(await this.call("dw_evm_prove_direct", [
-            ...spend, entropy,
-          ]), 3, "Direct P3 proof");
+          const fields = fieldsExactly(await this.call(method, [...spend, entropy]), 3, "Direct P3 proof");
           const proofBytes = fields[2]!;
-          if (proofBytes.length <= 8 || !equalBytes(proofBytes.subarray(0, 8), textBytes("DWWP3S03"))) {
+          if (method === "dw_evm_prove_exitp") {
+            checkExitPBody(proofBytes);
+          } else if (proofBytes.length <= 8 || !equalBytes(proofBytes.subarray(0, 8), textBytes("DWWP3S03"))) {
             throw new Error("Unexpected direct payment proof format.");
           }
           return { statement: expectLength(fields[0]!, 352, "Statement"),
