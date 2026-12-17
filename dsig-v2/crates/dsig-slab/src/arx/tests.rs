@@ -89,9 +89,17 @@ fn inputs(width: usize, n: usize, seed: u64) -> Vec<Vec<u64>> {
     (0..n).map(|_| (0..5).map(|_| rng.next_u64() & mask(width)).collect()).collect()
 }
 
+/// A layout of the segments of `n` runs of `p` named under `"arx"`, then `extra`.
+fn layout_for(p: &ArxProgram, n: usize, extra: &[(&str, usize)]) -> Layout {
+    let segments = ArxCo::segments(p, "arx", n);
+    let mut named: Vec<(&str, usize)> = segments.iter().map(|(s, v)| (s.as_str(), *v)).collect();
+    named.extend_from_slice(extra);
+    Layout::new(&named).unwrap()
+}
+
 fn setup(p: &ArxProgram, n: usize) -> (Layout, ArxCo<'_>, Vec<u64>) {
-    let layout = Layout::new(&[("arx", ArxCo::vars(p, n))]).unwrap();
-    let co = ArxCo::new(p, layout.id("arx").unwrap(), n).unwrap();
+    let layout = layout_for(p, n, &[]);
+    let co = ArxCo::in_layout(p, &layout, "arx", n).unwrap();
     let mut words = vec![0u64; layout.words()];
     co.fill(&layout, &inputs(p.width, n, 7 + n as u64), &mut words);
     (layout, co, words)
@@ -164,7 +172,6 @@ fn a_changed_committed_bit_is_not_accepted() {
     for (width, n) in [(32, 8), (64, 4)] {
         let p = mini(width);
         let (layout, co, words) = setup(&p, n);
-        let range = layout.word_range(co.seg);
         let base: Vec<Vec<u64>> = inputs(p.width, n, 7 + n as u64).iter().map(|i| p.slot(i)).collect();
         // (instance, slot word, bit): an output, the first carry word, the AND's value, an input.
         let and_word = p.inputs + 3;
@@ -172,7 +179,7 @@ fn a_changed_committed_bit_is_not_accepted() {
             let mut slots = base.clone();
             slots[inst][word] ^= 1 << bit;
             let mut changed = words.clone();
-            co.write_slots(&mut changed[range.clone()], &slots);
+            co.write_slots(&layout, &mut changed, &slots);
             assert!(run(&co, &layout, &changed).is_err(), "w {width}: instance {inst} word {word} bit {bit}");
         }
     }
@@ -207,9 +214,8 @@ fn hidden_mode_proves_the_relation() {
         let p = mini(width);
         let (layout, co, mut words) = setup(&p, n);
         hidden(&p, n, &words, &layout, &co).unwrap();
-        let at = co.slot_bit(1, co.output_word(0), 3);
-        let range = layout.word_range(co.seg);
-        words[range.start + at / 64] ^= 1 << (at % 64);
+        let at = co.word_position(&layout, 1, co.output_word(0), 3);
+        words[at / 64] ^= 1 << (at % 64);
         assert!(hidden(&p, n, &words, &layout, &co).is_err());
     }
 }
@@ -270,8 +276,8 @@ fn emitted_sha2_programs_hash_abc() {
 
 fn sha_batch(bytes: &[u8], n: usize, seed: u64) -> (ArxProgram, Layout, Vec<u64>) {
     let p = ArxProgram::from_bytes(bytes).unwrap();
-    let layout = Layout::new(&[("arx", ArxCo::vars(&p, n))]).unwrap();
-    let co = ArxCo::new(&p, layout.id("arx").unwrap(), n).unwrap();
+    let layout = layout_for(&p, n, &[]);
+    let co = ArxCo::in_layout(&p, &layout, "arx", n).unwrap();
     let mut rng = dsig_field::rng::SplitMix64::new(seed);
     let ins: Vec<Vec<u64>> = (0..n).map(|_| (0..p.inputs).map(|_| rng.next_u64() & mask(p.width)).collect()).collect();
     let mut words = vec![0u64; layout.words()];
@@ -280,20 +286,23 @@ fn sha_batch(bytes: &[u8], n: usize, seed: u64) -> (ArxProgram, Layout, Vec<u64>
 }
 
 /// Batches of SHA-256 and SHA-512 compressions on random chaining values and blocks prove and
-/// verify, in both modes, and a changed digest bit in one of them is not accepted.
+/// verify, in both modes, and a changed digest bit (in sub-slot B for SHA-256) or input bit (in
+/// sub-slot A) in one of them is not accepted.
 #[test]
 fn sha2_compression_batches_prove() {
     for (bytes, n) in [(SHA256, 2), (SHA256, 64), (SHA512, 1), (SHA512, 16)] {
-        let (p, layout, mut words) = sha_batch(bytes, n, 11);
-        let co = ArxCo::new(&p, layout.id("arx").unwrap(), n).unwrap();
+        let (p, layout, words) = sha_batch(bytes, n, 11);
+        let co = ArxCo::in_layout(&p, &layout, "arx", n).unwrap();
         let t = std::time::Instant::now();
         let size = run(&co, &layout, &words).unwrap();
         eprintln!("arx sha{} x{n}: proof {size} B, prove+verify {:.1} ms", p.width * 8, t.elapsed().as_secs_f64() * 1e3);
         hidden(&p, n, &words, &layout, &co).unwrap();
-        let at = co.slot_bit(n - 1, co.output_word(7), 1);
-        let range = layout.word_range(co.seg);
-        words[range.start + at / 64] ^= 1 << (at % 64);
-        assert!(run(&co, &layout, &words).is_err());
+        for (i, word, b) in [(n - 1, co.output_word(7), 1), (0, 3, 9)] {
+            let at = co.word_position(&layout, i, word, b);
+            let mut changed = words.clone();
+            changed[at / 64] ^= 1 << (at % 64);
+            assert!(run(&co, &layout, &changed).is_err(), "instance {i} word {word} bit {b}");
+        }
     }
 }
 
@@ -314,7 +323,7 @@ fn emitted_blake3_program_hashes_and_proves() {
     );
     for n in [2, 64] {
         let (p, layout, words) = sha_batch(BLAKE3, n, 21);
-        let co = ArxCo::new(&p, layout.id("arx").unwrap(), n).unwrap();
+        let co = ArxCo::in_layout(&p, &layout, "arx", n).unwrap();
         let t = std::time::Instant::now();
         let size = run(&co, &layout, &words).unwrap();
         eprintln!("arx blake3 x{n}: proof {size} B, prove+verify {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
@@ -364,15 +373,18 @@ fn product_ops_parse_only_in_pairs_of_committed_words() {
 /// `ArxCo` and the multiplier over one segment, transparently; `Err` when either refuses.
 fn run_products(p: &ArxProgram, n: usize, change: Option<(usize, usize)>) -> Result<(), String> {
     use crate::intmul::{IntMulCo, MulShape};
-    let layout = Layout::new(&[("arx", ArxCo::vars(p, n)), ("mask", MulShape::WORD.mask_segment_vars())]).unwrap();
-    let co = ArxCo::new(p, layout.id("arx").unwrap(), n).unwrap();
+    // A program with products keeps its slot in one segment, so the multiplier's rows name words
+    // of segment "arx".
+    assert_eq!(p.sub_slots().1, None);
+    let layout = layout_for(p, n, &[("mask", MulShape::WORD.mask_segment_vars())]);
+    let co = ArxCo::in_layout(p, &layout, "arx", n).unwrap();
     let mul = IntMulCo::new(&layout, "arx", "mask", MulShape::WORD, co.mul_rows()).map_err(|e| format!("{e:?}"))?;
     let mut rng = dsig_field::rng::SplitMix64::new(91);
     let ins: Vec<Vec<u64>> = (0..n).map(|_| vec![rng.next_u64(), rng.next_u64()]).collect();
     let mut words = vec![0u64; layout.words()];
     co.fill(&layout, &ins, &mut words);
     if let Some((i, word)) = change {
-        let base = layout.word_range(co.seg).start + i * (1 << (p.slot_vars() - 6));
+        let base = layout.word_range(co.seg).start + i * (1 << (p.sub_slots().0 - 6));
         words[base + word] ^= 1 << 17;
     }
     let mut xr = XofRng::from_seed([6; 32]);
@@ -397,4 +409,41 @@ fn products_prove_with_the_multiplier_on_the_same_segment() {
     // changed copy word (instance 5's slot word 5) by ArxCo's copy relation and the multiplier.
     assert!(run_products(&p, 8, Some((3, 2))).is_err());
     assert!(run_products(&p, 8, Some((5, 5))).is_err());
+}
+
+/// The emitted hash programs' slots split into the two sub-slots the layout commits, and every
+/// committed bit of every instance has its own table position inside the coprocessor's segments.
+#[test]
+fn sub_slots_place_every_slot_bit_once() {
+    for (bytes, split, n) in [(BLAKE3, (13, Some(12)), 4), (SHA256, (14, Some(13)), 2), (SHA512, (16, None), 2)] {
+        let p = ArxProgram::from_bytes(bytes).unwrap();
+        assert_eq!(p.sub_slots(), split);
+        let layout = layout_for(&p, n, &[]);
+        let co = ArxCo::in_layout(&p, &layout, "arx", n).unwrap();
+        let segs: Vec<std::ops::Range<usize>> = [Some(co.seg), co.seg_b]
+            .into_iter()
+            .flatten()
+            .map(|s| layout.position(s, 0)..layout.position(s, 0) + (1 << layout.segment(s).vars))
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        for i in 0..n {
+            for k in 0..p.slot_words() {
+                for b in [0, p.width - 1] {
+                    let at = co.word_position(&layout, i, k, b);
+                    assert!(segs.iter().any(|r| r.contains(&at)));
+                    assert!(seen.insert(at), "instance {i} word {k} bit {b}");
+                }
+            }
+        }
+        // The word point at a Boolean point is the word's position.
+        let lw = p.width.trailing_zeros() as usize;
+        let (i, k, b) = (n - 1, co.output_word(0), 5);
+        let bit_point: Vec<BinExt> = (0..lw).map(|j| BinExt::from_bit((b >> j) & 1 == 1)).collect();
+        let inst_point: Vec<BinExt> = (0..n.trailing_zeros() as usize).map(|j| BinExt::from_bit((i >> j) & 1 == 1)).collect();
+        let z = co.word_point(&layout, k, &bit_point, &inst_point);
+        let at = co.word_position(&layout, i, k, b);
+        let expect: Vec<BinExt> = (0..layout.bit_vars()).map(|j| BinExt::from_bit((at >> j) & 1 == 1)).collect();
+        assert_eq!(z, expect);
+    }
+    assert_eq!(products().sub_slots(), (products().slot_vars(), None));
 }

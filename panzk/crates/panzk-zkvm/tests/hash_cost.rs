@@ -24,8 +24,9 @@
 //!   add-rotate-xor program of the compression (`dsig-slab/descriptors/{blake3,sha256,sha512}_compress.arxp`,
 //!   Lean `Blake3Arx.prog_eval`, `Sha256Arx.prog_eval`, `Sha512Arx.prog_eval`), under the same
 //!   hiding run as `KeccakCo`, on random inputs; run 0 hashes the same known message as the
-//!   circuits' compression 0, checked against the same references. Committed bits are the segment:
-//!   per run, the inputs, carries, AND values and outputs padded to a power of two.
+//!   circuits' compression 0, checked against the same references. Committed bits are the segments:
+//!   per run, the inputs, carries, AND values and outputs in two power-of-two sub-slots
+//!   (`ArxCo::segments`; BLAKE3 8,192 + 4,096, SHA-256 16,384 + 8,192, SHA-512 one 65,536).
 //!
 //! Each hash has one function per mode (`blake3_before` and `blake3_after`, ...), called from the
 //! same test over the same sizes and printed by [`report`].
@@ -258,7 +259,7 @@ where
 }
 
 /// Prove and verify `co`, the only coprocessor of `layout`, on `words` in the hiding mode; best
-/// of [`REPS`]. Committed bits are the whole table.
+/// of [`REPS`]. Committed bits are the layout's segments (the slab table is `2^table_bits`).
 fn hidden_cost<C: Coprocessor>(
     layout: &Layout,
     words: &[u64],
@@ -292,7 +293,7 @@ where
         prove_ms,
         verify_ms,
         proof_bytes,
-        committed_bits: layout.words() * 64,
+        committed_bits: layout.committed_data_bits(),
         rows: None,
         table_bits: layout.bit_vars(),
         witness_ms,
@@ -325,12 +326,14 @@ fn keccak_before(variant: Variant, n: usize) -> Cost {
     hidden_cost(&layout, &words, &co, n, witness_ms, |p| p.to_bytes().len())
 }
 
-/// `ArxCo` on a segment of `n` runs of `program`: run 0 on `first`, the others on random inputs.
+/// `ArxCo` on the segments of `n` runs of `program`: run 0 on `first`, the others on random inputs.
 /// Returns the cost and run 0's outputs.
 fn arx_after(program: &[u8], n: usize, first: &[u64]) -> (Cost, Vec<u64>) {
     let p = ArxProgram::from_bytes(program).unwrap();
-    let layout = Layout::new(&[("arx", ArxCo::vars(&p, n))]).unwrap();
-    let co = ArxCo::new(&p, layout.id("arx").unwrap(), n).unwrap();
+    let segments = ArxCo::segments(&p, "arx", n);
+    let named: Vec<(&str, usize)> = segments.iter().map(|(s, v)| (s.as_str(), *v)).collect();
+    let layout = Layout::new(&named).unwrap();
+    let co = ArxCo::in_layout(&p, &layout, "arx", n).unwrap();
     let mask = if p.width == 64 { u64::MAX } else { (1u64 << p.width) - 1 };
     let mut rng = XofRng::from_seed([0x41; 32]);
     let mut inputs: Vec<Vec<u64>> = (0..n).map(|_| (0..p.inputs).map(|_| rng.next_u64() & mask).collect()).collect();

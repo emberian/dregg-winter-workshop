@@ -6,15 +6,18 @@
 //! public words and witness. Every arx call block of every step is **deferred**: its instances
 //! are entries of a **table**, a slab of [`ArxCo`] runs proved once for the whole block of steps,
 //! and the step's own proof (its **main proof**) commits only the instances' port words and links
-//! them to the table's entries. This module discharges Lean's `Linked` / `LinkedAll` / `MainAll`;
-//! the table's [`ArxCo`] runs discharge `TableSat` through `arx_tableSat`; `arx_relProj` is why the
-//! link compares only the low `w` bits of each word; `block_sat` then gives every step's
-//! `Circuit.Sat`, so every theorem about a step's circuit holds of the deferred proof.
+//! them to the table's entries. Each step's main proof discharges its base circuit; this module's
+//! link discharges `Linked` for every arx call block; the table's [`ArxCo`] runs discharge
+//! `TableSat` through `arx_tableSat`; `arx_relProj` is why the link compares only the low `w` bits
+//! of each word. So every call block is `BlockOk`, and `sat_of_calls` gives every step's
+//! `Circuit.Sat` (any number of programs, blocks in any order), so every theorem about a step's
+//! circuit holds of the deferred proof.
 //!
 //! # The table
 //!
-//! One segment `arx_{p}` of one table slab per distinct `ARXP` program `p` among the steps' arx
-//! blocks, holding one [`ArxCo`] of `N_p` instances. Arx block `k` of a step, of `n_k` instances,
+//! One [`ArxCo`] of `N_p` instances in one table slab per distinct `ARXP` program `p` among the
+//! steps' arx blocks, on its segments named under `arx_{p}` ([`ArxCo::segments`]: sub-slot A,
+//! and sub-slot B when the program's slot is split). Arx block `k` of a step, of `n_k` instances,
 //! gets an **aligned range** of its program's segment: `2^g_k` entries (`2^g_k` the instance count
 //! its inline [`ArxCo`] would have: `n_k` rounded up to a power of two, at least two when
 //! `w = 32`) from an offset that is a multiple of `2^g_k`. Ranges are placed largest first, step
@@ -48,8 +51,9 @@
 //! Each `v_{k,q}` is two claims:
 //!
 //! * on the main proof's table, `(lift(arxport_k, tau_k || bits(q) || r_k), v_{k,q})`;
-//! * on the arx table, `(lift(arx_p, tau_k || bits(s_q) || r_k || bits(offset_k >> g_k)), v_{k,q})`,
-//!   `s_q` the slot word of port `q` (input `q` is slot word `q`, output `q'` is
+//! * on the arx table, slot word `s_q` of the entries at bit point `tau_k` and instance point
+//!   `r_k || bits(offset_k >> g_k)` ([`ArxCo::word_point`], which places the word in its
+//!   sub-slot), `s_q` the slot word of port `q` (input `q` is slot word `q`, output `q'` is
 //!   [`ArxCo::output_word`]`(q')`).
 //!
 //! The main proof's claims join its own claim batch and opening. The arx table's claims from
@@ -63,16 +67,10 @@
 //! is bound by its commitment). If any bit differs, their difference is a nonzero multilinear, and
 //! both claims hold with probability at most `(log2 w + g_k) / |E|` over `(tau_k, r_k)`
 //! (`|E| = 2^320`). When every claim holds, lane `i` of block `k` equals entry `offset_k + i` in
-//! every port: Lean `Linked lowWord T first b w` for the table `T` that is, per program, the
-//! concatenation of the ranges' first `n_k` entries in the order the blocks are visited (`first`
-//! the position of block `k`'s range in it). Each entry of that `T` is a slot of the table's
-//! [`ArxCo`], so `arx_tableSat` gives `TableSat`. `Linked` for the blocks of a step in order is
-//! `LinkedAll`; for every step in order, `MainAll`.
-//!
-//! **What the Lean statement does not yet cover.** `deferred_sat` and `block_sat` take one
-//! coprocessor and one table, with a circuit's calls split as `kept ++ deferred`. A step with two
-//! programs (the Solana bank step calls BLAKE3 and SHA-256) needs the statement per coprocessor,
-//! and a circuit whose calls interleave programs needs the split as a permutation, not an append.
+//! every port: Lean `Linked lowWord T 0 b w` for the table `T` of the range's first `n_k` entries.
+//! Each entry of that `T` is a slot of the table's [`ArxCo`], so `arx_tableSat` gives `TableSat`,
+//! and the block is `BlockOk` (Lean `sat_of_calls`; with one program and the blocks in order the
+//! same proof is `MainAll` / `block_sat` for the concatenated ranges).
 //!
 //! # Hiding (open)
 //!
@@ -297,11 +295,27 @@ fn place<'c>(circuits: &[&'c LoadedSlabCircuit]) -> Placement<'c> {
     Placement { programs, sizes, ranges }
 }
 
+/// The table's layout: the segments of program `p`'s [`ArxCo`] named under `arx_{p}`.
 fn table_layout(pl: &Placement<'_>) -> Result<Layout, DeferredError> {
-    let names: Vec<String> = (0..pl.programs.len()).map(|p| format!("arx_{p}")).collect();
-    let segments: Vec<(&str, usize)> =
-        names.iter().zip(pl.programs.iter().zip(&pl.sizes)).map(|(n, (prog, &size))| (n.as_str(), ArxCo::vars(prog, size))).collect();
-    Layout::new(&segments).map_err(DeferredError::TableLayout)
+    let segments: Vec<(String, usize)> = pl
+        .programs
+        .iter()
+        .zip(&pl.sizes)
+        .enumerate()
+        .flat_map(|(p, (prog, &size))| ArxCo::segments(prog, &format!("arx_{p}"), size))
+        .collect();
+    let named: Vec<(&str, usize)> = segments.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+    Layout::new(&named).map_err(DeferredError::TableLayout)
+}
+
+/// The table's [`ArxCo`] of every program.
+fn table_cos<'c>(pl: &Placement<'c>, layout: &Layout) -> Result<Vec<ArxCo<'c>>, DeferredError> {
+    pl.programs
+        .iter()
+        .zip(&pl.sizes)
+        .enumerate()
+        .map(|(p, (prog, &size))| ArxCo::in_layout(prog, layout, &format!("arx_{p}"), size).map_err(|e| DeferredError::Table(p, e)))
+        .collect()
 }
 
 fn table_statement(circuits: &[&LoadedSlabCircuit], pl: &Placement<'_>, context: &[u8]) -> Vec<u8> {
@@ -454,7 +468,7 @@ fn link_values(b: &PortBlock<'_>, lanes: &[u64], tau: &[BinExt], r: &[BinExt]) -
 fn link_claims(
     main: &Layout,
     table: &Layout,
-    pl: &Placement<'_>,
+    cos: &[ArxCo<'_>],
     blocks: &[PortBlock<'_>],
     points: &[(Vec<BinExt>, Vec<BinExt>)],
     values: &[BinExt],
@@ -463,22 +477,14 @@ fn link_claims(
     let mut vals = values.iter();
     for (b, (tau, r)) in blocks.iter().zip(points) {
         let lw = b.program.width.trailing_zeros() as usize;
-        let p = b.range.program;
-        let seg = SegId(p);
-        let sv = b.program.slot_vars();
-        let log_n = pl.sizes[p].trailing_zeros() as usize;
+        let co = &cos[b.range.program];
+        let log_n = co.instances.trailing_zeros() as usize;
+        let instance: Vec<BinExt> = r.iter().copied().chain(bits(b.range.offset >> b.range.log, log_n - b.range.log)).collect();
         for q in 0..b.ports() {
             let v = *vals.next().expect("one value per port");
             let z: Vec<BinExt> = tau.iter().copied().chain(bits(q, b.lane_vars - lw)).chain(r.iter().copied()).collect();
             on_main.push((main.lift(b.seg, &z), v));
-            let z: Vec<BinExt> = tau
-                .iter()
-                .copied()
-                .chain(bits(b.slot_word(q), sv - lw))
-                .chain(r.iter().copied())
-                .chain(bits(b.range.offset >> b.range.log, log_n - b.range.log))
-                .collect();
-            on_table.push((table.lift(seg, &z), v));
+            on_table.push((co.word_point(table, b.slot_word(q), tau, &instance), v));
         }
     }
     (on_main, on_table)
@@ -516,6 +522,7 @@ pub fn prove_deferred_block_unchecked(
         return Err(DeferredError::NothingDeferred);
     }
     let tlayout = table_layout(&pl)?;
+    let cos = table_cos(&pl, &tlayout)?;
     let mut twords = vec![0u64; tlayout.words()];
     for (p, (prog, &size)) in pl.programs.iter().zip(&pl.sizes).enumerate() {
         let mut inputs = vec![vec![0u64; prog.inputs]; size];
@@ -531,8 +538,7 @@ pub fn prove_deferred_block_unchecked(
             }
         }
         table_inputs(p, &mut inputs);
-        let co = ArxCo::new(prog, SegId(p), size).map_err(|e| DeferredError::Table(p, e))?;
-        co.fill(&tlayout, &inputs, &mut twords);
+        cos[p].fill(&tlayout, &inputs, &mut twords);
     }
     let mut t0 = BinTranscript::new(TABLE_TRANSCRIPT_TAG);
     let tstatement = table_statement(&circuits, &pl, context);
@@ -586,7 +592,7 @@ pub fn prove_deferred_block_unchecked(
             .flat_map(|((b, lanes), (tau, r))| link_values(b, lanes, tau, r))
             .collect();
         t.absorb_ext(LABEL_LINK_VALUES, &link);
-        let (on_main, on_table) = link_claims(&plan.layout, &tlayout, &pl, &mp.blocks, &points, &link);
+        let (on_main, on_table) = link_claims(&plan.layout, &tlayout, &cos, &mp.blocks, &points, &link);
         prover.push_claims(on_main, &mut t).map_err(|e| DeferredError::MainSlab(s, e))?;
         let opening = prover.open(&mut t).map_err(|e| DeferredError::MainSlab(s, SlabError::Pcs(e)))?;
         table_claims.extend(on_table);
@@ -596,9 +602,8 @@ pub fn prove_deferred_block_unchecked(
 
     let clock = Stopwatch::start();
     let mut arx = Vec::with_capacity(pl.programs.len());
-    for (p, (prog, &size)) in pl.programs.iter().zip(&pl.sizes).enumerate() {
-        let co = ArxCo::new(prog, SegId(p), size).map_err(|e| DeferredError::Table(p, e))?;
-        arx.push(table.run(&co, rng, &mut t0).map_err(table_err(p))?);
+    for (p, co) in cos.iter().enumerate() {
+        arx.push(table.run(co, rng, &mut t0).map_err(table_err(p))?);
     }
     table.push_claims(table_claims, &mut t0).map_err(DeferredError::TableSlab)?;
     let opening = table.open(&mut t0).map_err(|e| DeferredError::TableSlab(SlabError::Pcs(e)))?;
@@ -629,6 +634,7 @@ pub fn verify_deferred_block(
         return Err(DeferredError::ProofShape);
     }
     let tlayout = table_layout(&pl)?;
+    let cos = table_cos(&pl, &tlayout)?;
     let mut t0 = BinTranscript::new(TABLE_TRANSCRIPT_TAG);
     let tstatement = table_statement(&circuits, &pl, context);
     let root = proof.table.opening.commitment.root;
@@ -668,7 +674,7 @@ pub fn verify_deferred_block(
         v.run(&plan.wiring, &mp_proof.wiring, &mut t).map_err(step_err(s, SlabCircuitError::Wiring))?;
         let points = link_points(&mut t, &mp.blocks);
         t.absorb_ext(LABEL_LINK_VALUES, &mp_proof.link);
-        let (on_main, on_table) = link_claims(&plan.layout, &tlayout, &pl, &mp.blocks, &points, &mp_proof.link);
+        let (on_main, on_table) = link_claims(&plan.layout, &tlayout, &cos, &mp.blocks, &points, &mp_proof.link);
         v.push_claims(on_main, &mut t).map_err(|e| DeferredError::MainSlab(s, e))?;
         v.finish(&mp_proof.opening, &mut t).map_err(|e| DeferredError::MainSlab(s, e.into()))?;
         table_claims.extend(on_table);
@@ -676,9 +682,8 @@ pub fn verify_deferred_block(
     }
 
     let clock = Stopwatch::start();
-    for (p, ((prog, &size), arx)) in pl.programs.iter().zip(&pl.sizes).zip(&proof.table.arx).enumerate() {
-        let co = ArxCo::new(prog, SegId(p), size).map_err(|e| DeferredError::Table(p, e))?;
-        table.run(&co, arx, &mut t0).map_err(table_err(p))?;
+    for (p, (co, arx)) in cos.iter().zip(&proof.table.arx).enumerate() {
+        table.run(co, arx, &mut t0).map_err(table_err(p))?;
     }
     table.push_claims(table_claims, &mut t0).map_err(DeferredError::TableSlab)?;
     table.finish(&proof.table.opening, &mut t0).map_err(|e| DeferredError::TableSlab(e.into()))?;
