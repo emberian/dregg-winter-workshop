@@ -12,12 +12,20 @@ lift reaches its cut, the template's tree before the cut followed by any tree th
 run from the cut state describes the run from the start (`Cont`); where the block ends the frame,
 the template describes the run outright.
 
+**Deeper stacks** (`seg_cut_deep`, `seg_ends_deep`): a template lifted at depth `depth` describes
+the run from every entry with `depth + k` words, the extra words untouched below the stack at the
+cut (`Sym.lift_extend`), while the deeper stack has room for the block (`depth + k + blockLen ≤ 1024`).
+
 **The hand-off** (`link_match`): a frame state at a cut matches the next segment's entry when the
 next entry's stack words evaluate to the cut's (the stack links), its memory bytes are the cut's
 (the read/write table), its memory size is the cut's and its stack has the cut's length. For an
 instance entry `segEntryAt b` the conditions are one equation per handed-in word, `env.obs (b + j)`
 is the cut's word at depth `j`, and two for the memory: the snapshot `env.mem b` is the cut's
 memory bytes and `env.msize b` its size (`entry_link`).
+
+**Through the route map** (`route_eval`, `entry_link_route`): every word of the stack at a cut,
+the deeper words included, is its route's word: a literal, a handed-in word, or a published word;
+so the next entry's links read the cut's words through `routeAt`.
 
 **Every frame state is a segment entry** (`entry_match`): a state whose stack has `depth` words
 matches `segEntryAt b pc depth` in the environment whose handed-in words are its stack words and
@@ -174,5 +182,120 @@ theorem entry_match {env : Env} {b pc depth : Nat} {s : Frame.State}
   aligned := by show 32 ∣ (Size.entry b).eval env; simp [Size.eval, hsize, hal]
   store := by intro h; cases h
   rd := by intro j h; cases h
+
+/-- **One segment at a deeper entry that reaches its cut.** The template lifted at `depth` stops at
+`st` by fuel; then from the entry with `k` more words, the template's tree before the cut followed
+by any tree that describes the run from the cut state with the `k` words below its stack describes
+the run. Hypotheses as for `seg_cut`; `hroom` is the frame's: its stack at the block's entry
+leaves room for the block's words. -/
+theorem seg_cut_deep {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx)
+    {getOp : Nat → Option Op} {jumpOk : Nat → Bool} (hc : Reads env.ctx.code getOp jumpOk)
+    {b start depth k : Nat} {st : Stuck}
+    (h : segLiftAt cfg getOp jumpOk b start depth = .error st) (hf : st.why = .fuel)
+    (hroom : depth + k + blockLen getOp start ≤ 1024) (kt : Tree)
+    (hk : Cont env (st.state.extend (extAtoms b depth k)) kt) :
+    Cont env (segEntryAt b start (depth + k)) (st.pre kt) := by
+  have hx := lift_extend cfg getOp jumpOk (extAtoms b depth k) (blockLen getOp start)
+    (segEntryAt b start depth) (by simpa [segEntryAt, stackAtoms, extAtoms] using hroom)
+  unfold segLiftAt at h
+  rw [h] at hx
+  have h' : segLiftAt cfg getOp jumpOk b start (depth + k) = .error (st.extend (extAtoms b depth k)) := by
+    unfold segLiftAt
+    rw [segEntryAt_add]
+    exact hx hf
+  exact seg_cut hcfg hc h' kt hk
+
+/-- **One segment at a deeper entry that ends the frame.** Hypotheses as for `seg_cut_deep`. -/
+theorem seg_ends_deep {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx)
+    {getOp : Nat → Option Op} {jumpOk : Nat → Bool} (hc : Reads env.ctx.code getOp jumpOk)
+    {b start depth k : Nat} {t : Tree}
+    (h : segLiftAt cfg getOp jumpOk b start depth = .ok t)
+    (hroom : depth + k + blockLen getOp start ≤ 1024) :
+    Cont env (segEntryAt b start (depth + k)) t := by
+  have hx := lift_extend cfg getOp jumpOk (extAtoms b depth k) (blockLen getOp start)
+    (segEntryAt b start depth) (by simpa [segEntryAt, stackAtoms, extAtoms] using hroom)
+  unfold segLiftAt at h
+  rw [h] at hx
+  have h' : segLiftAt cfg getOp jumpOk b start (depth + k) = .ok t := by
+    unfold segLiftAt
+    rw [segEntryAt_add]
+    exact hx
+  exact seg_ends hcfg hc h'
+
+theorem mem_pubWords {b depth : Nat} {stack : List Expr} {e : Expr} (he : e ∈ stack)
+    (hc : computed b depth e = true) : e ∈ pubWords b depth stack := by
+  unfold pubWords
+  rw [List.mem_eraseDups]
+  exact List.mem_filter.2 ⟨he, hc⟩
+
+theorem routeOf_eval (env : Env) {b depth : Nat} {stack : List Expr} {pub : Nat → U256}
+    (hpub : ∀ i e, (pubWords b depth stack)[i]? = some e → pub i = e.eval env)
+    {e : Expr} (he : e ∈ stack) :
+    (routeOf b depth (pubWords b depth stack) e).eval env b pub = e.eval env := by
+  unfold routeOf
+  split
+  · rfl
+  · rename_i hnl
+    cases hs : entrySlot b depth e with
+    | some i =>
+      simp only [Route.eval]
+      cases e with
+      | obs i' =>
+        by_cases hi : b ≤ i' ∧ i' < b + depth
+        · rw [entrySlot, if_pos hi, Option.some.injEq] at hs
+          subst hs; simp only [Expr.eval]; congr 1; omega
+        · rw [entrySlot, if_neg hi] at hs; cases hs
+      | _ => simp [entrySlot] at hs
+    | none =>
+      simp only [Route.eval]
+      have hc : computed b depth e = true := by
+        unfold computed
+        split
+        · rename_i n; exact absurd rfl (hnl n)
+        · simp [hs]
+      have hmem := mem_pubWords he hc
+      have hlt := List.idxOf_lt_length_of_mem hmem
+      exact hpub _ e (by rw [List.getElem?_eq_getElem hlt, List.getElem_idxOf hlt])
+
+/-- **Every word at a cut is its route's word.** For the stack `σ.stack` at a cut of a template
+lifted at `depth` with atoms numbered from `b`, with `k` deeper entry words below it, the word at
+every position `j` is the word of its route (`routeAt`) in every environment, when `pub` gives the
+published words (`pubWords`; `segKey_sound` says the template's circuit publishes them). -/
+theorem route_eval (env : Env) {b depth k : Nat} {σ : SymState} {pub : Nat → U256}
+    (hpub : ∀ i e, (pubWords b depth σ.stack)[i]? = some e → pub i = e.eval env)
+    (j : Nat) (hj : j < (σ.stack ++ extAtoms b depth k).length) :
+    ((σ.stack ++ extAtoms b depth k)[j]'hj).eval env = (routeAt b depth σ j).eval env b pub := by
+  by_cases hl : j < σ.stack.length
+  · rw [List.getElem_append_left hl]
+    unfold routeAt
+    rw [List.getElem?_eq_getElem hl]
+    exact (routeOf_eval env hpub (List.getElem_mem hl)).symm
+  · have hge : σ.stack.length ≤ j := Nat.le_of_not_lt hl
+    rw [List.getElem_append_right hge]
+    unfold routeAt
+    rw [List.getElem?_eq_none hge]
+    simp only [extAtoms, List.getElem_map, List.getElem_range, Route.eval, Expr.eval]
+    congr 1
+    omega
+
+/-- **The links of an instance entry, through the route map.** The cut `σ` of a template lifted
+at `depth` with atoms from `b`, with `k` deeper entry words, links to the instance entry at `b'`
+with `d'` words when each handed-in word `obs (b' + j)` is the word of the cut's route at `j`, the
+published words are `pub`, and the memory and its size are the cut's. Who discharges: `hwords` by
+the receiver's links (a literal, the link to the producer of the handed-in word, or the producing
+segment's published word); `hpub` by `segKey_sound` (the published words are the plan's outputs);
+`hmem` and `hsize` by the read/write table and the segment's shape, as in `entry_link`. -/
+theorem entry_link_route {env : Env} {σ : SymState} {b depth k b' pc' d' : Nat} {s : Frame.State}
+    {pub : Nat → U256} (hlen : σ.stack.length + k = d')
+    (hpub : ∀ i e, (pubWords b depth σ.stack)[i]? = some e → pub i = e.eval env)
+    (hwords : ∀ j, j < d' → env.obs (b' + j) = (routeAt b depth σ j).eval env b pub)
+    (hmem : env.mem b' = σ.mem.byte env) (hsize : env.msize b' = σ.msize.eval env)
+    (hm : Match env (σ.extend (extAtoms b depth k)) s) :
+    Match env (segEntryAt b' pc' d') s := by
+  have hl : (σ.extend (extAtoms b depth k)).stack.length = d' := by
+    simp [extAtoms, hlen]
+  refine entry_link hl (fun j hj => ?_) hmem hsize hm
+  rw [hwords j hj]
+  exact (route_eval env hpub j (by simp [extAtoms]; omega)).symm
 
 end Dreggference.Evm.Seg
