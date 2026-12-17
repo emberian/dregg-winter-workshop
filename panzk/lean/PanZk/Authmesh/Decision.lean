@@ -122,6 +122,35 @@ verifier with no allocator (an on-chain program) asks it in one call. -/
 def spendAdmits64 (era expiry tag b i tb ti mask bit cap spent amount : UInt64) : Bool :=
   live64 era expiry && covers64 tag b i tb ti && permits64 mask bit && chargeFits64 cap spent amount
 
+/-- A delegation turn of a capability table (`CapSys.delegateSlot`), on the words its guard
+reads: `attenuates` is whether the child attenuates the capability in the actor's `capSlot`,
+`capHolder` that capability's holder, `childHolder` the child's holder, `viaRoot` the root of the
+capability in the actor's `viaSlot` (the recipient), `dstSlot` the recipient's slot and
+`dstEmpty` whether it is empty; `slots` is how many slots a node has. `0` admits the turn;
+otherwise the first clause that fails: `1` not an attenuation, `2` the actor does not hold the
+capability, `3` the child is for another holder than the recipient, `4` the slot is out of
+range, `5` the slot is taken. -/
+@[export dww_authmesh_delegate_slot]
+def delegateSlot64 (attenuates : Bool) (capHolder actor childHolder viaRoot dstSlot slots : UInt64)
+    (dstEmpty : Bool) : UInt8 :=
+  if !attenuates then 1
+  else if capHolder != actor then 2
+  else if childHolder != viaRoot then 3
+  else if !decide (dstSlot < slots) then 4
+  else if !dstEmpty then 5
+  else 0
+
+/-- An invocation through a slot of a capability table (`CapSys.invokeViaSlot`): the grant in the
+slot has holder `holder`, mask `mask` and scope `(tag, b, i)`; `actor` invokes operation `bit` on
+the object `(tb, ti)`. `0` admits; otherwise `1` the grant is not the actor's, `2` the mask lacks
+the bit, `3` the scope does not contain the object. -/
+@[export dww_authmesh_invoke_slot]
+def invokeSlot64 (holder actor mask bit tag b i tb ti : UInt64) : UInt8 :=
+  if holder != actor then 1
+  else if !permits64 mask bit then 2
+  else if !covers64 tag b i tb ti then 3
+  else 0
+
 /-! ## The meter -/
 
 /-- A charge fits exactly when the used prefix with it added stays inside the slice. -/
