@@ -58,7 +58,12 @@ def main (args : List String) : IO Unit := do
   let rc ← match SolanaLift.Refine.certifyRuntime features elf with
     | .ok c => pure c
     | .error e => throw (IO.userError e)
-  let c := rc.trj
+  -- The Transfer path's certificate carries the runtime certificate's image and program
+  -- (`RuntimeCertificate.transfer`); the run below uses the runtime certificate's.
+  match Trjitt.Decompile.SplToken.certify elf with
+  | .ok _ => pure ()
+  | .error e => throw (IO.userError s!"Transfer path: {e}")
+  let c := rc
   let some sc := splTokenScenarios.find? (·.label == "Transfer")
     | throw (IO.userError "missing Transfer scenario")
   let mut b := sc.input

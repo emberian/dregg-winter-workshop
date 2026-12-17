@@ -276,7 +276,8 @@ set_option maxHeartbeats 1000000 in
     compute budget's limits. -/
 theorem transfer_executeAdmitted {s x tt : List Word} (rel : Relation transferStep ports s x tt)
     (bank : Svm.Bank) (tx : Svm.Txn) (a : Svm.Admitted) {elf : ByteArray}
-    (rc : RuntimeCertificate bank.features elf) {ix : Svm.CompiledInstr} (hin : tx.instrs = #[ix])
+    (rc : RuntimeCertificate bank.features elf) (tc : Decompile.SplToken.Certificate elf)
+    {ix : Svm.CompiledInstr} (hin : tx.instrs = #[ix])
     {L : Nat}
     (hfee : (if tx.isWritableInMessage 0 then
         Svm.validateFeePayer bank a.rent (a.before[0]?.getD Svm.emptyAccount)
@@ -305,7 +306,7 @@ theorem transfer_executeAdmitted {s x tt : List Word} (rel : Relation transferSt
       effect s tt = ⟨[⟨keyOf k₀, some (ofSvm a₀), some (ofSvm { a₀ with data := d₀ })⟩,
         ⟨keyOf k₁, some (ofSvm a₁), some (ofSvm { a₁ with data := d₁ })⟩]⟩ := by
   obtain ⟨d₀, d₁, run, eff, sz₀, sz₁⟩ := transfer_executeTopLevel rel
-    (a.executionEnv bank (a.instructionContext tx L).accounts) rc prog call src dst rules pa
+    (a.executionEnv bank (a.instructionContext tx L).accounts) rc tc prog call src dst rules pa
     ⟨rfl, (by show (0 : Nat) < Svm.maxInstructionTraceLength; decide), hsys⟩ a.budget.unitLimit hcu
     heap heapMax budget 0
   have ctx := instructionContext_accounts a tx L hsize hsys

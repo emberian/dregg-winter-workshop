@@ -1,4 +1,5 @@
 import SolanaLift.Refine.Execute
+import SolanaLift.Refine.AccountMap
 import SolanaLift.Accounts
 
 /-!
@@ -6,12 +7,10 @@ import SolanaLift.Accounts
 
 The consensus side states a bank step over `PanZk.Solana.Change`: an address
 and the account before and after, as `PanZk.Solana.Account`. The runtime
-model holds `Svm.Account` at `Svm.Pubkey`. This file is the map between them
-and the leaf's statement in that shape.
+model holds `Svm.Account` at `Svm.Pubkey`. The map between them (`ofSvm`,
+`keyOf`, `image_ofSvm`) is in `SolanaLift.Refine.AccountMap`; this file states
+the leaf in that shape.
 
-* `ofSvm`, `keyOf`: an `Svm` account and address as the consensus side's.
-* `image_ofSvm`: `PanZk.Solana.image` of the mapped account is the byte
-  string `Svm.LtHash.ofAccount` hashes.
 * `AccountWords.account`: circuit words that are the image of an `Svm`
   account decode (`imageAccount`, `imageKey`) to the mapped account.
 * `transfer_effect`: the `PanZk.Solana.Effect` a Transfer leaf publishes is
@@ -25,14 +24,6 @@ open PanZk.Zkvm.WordCompile PanZk.Zkvm.CycleSound
 
 set_option autoImplicit false
 
-/-- An `Svm` account as the consensus statement's account. -/
-def ofSvm (a : Svm.Account) : Account :=
-  { lamports := UInt64.ofNat a.lamports, data := a.data.data.toList, executable := a.executable,
-    owner := a.owner.bytes.data.toList }
-
-/-- An `Svm` address as bytes. -/
-def keyOf (k : Svm.Pubkey) : Bytes := k.bytes.data.toList
-
 theorem bytesAt_all (b : ByteArray) : bytesAt b 0 b.size = b.data.toList := by
   apply List.ext_getElem
   · simp [bytesAt]
@@ -41,23 +32,6 @@ theorem bytesAt_all (b : ByteArray) : bytesAt b 0 b.size = b.data.toList := by
     simp only [bytesAt, List.getElem_map, List.getElem_range, Nat.zero_add, Array.getElem_toList]
     rw [get!_eq_getElem?, Array.getElem?_eq_getElem lt]
     rfl
-
-theorem u64le_toList (v : Nat) : (Svm.Bytes.u64le v).data.toList = leBytes 8 v := by
-  rw [leBytes_eq_map, ← bytesAt_all, u64le_size]
-  apply List.map_congr_left
-  intro i hi
-  rw [Nat.zero_add, u64le_get v i (List.mem_range.1 hi)]
-
-/-- **The mapped account's image is what the runtime's lattice hash absorbs**
-    (the argument of `Svm.LtHash.ofAccount`), for lamports that fit a word. -/
-theorem image_ofSvm (k : Svm.Pubkey) (a : Svm.Account) (h : a.lamports < 2 ^ 64) :
-    image (keyOf k) (ofSvm a) =
-      (Svm.Bytes.le 8 a.lamports ++ a.data ++ ByteArray.mk #[if a.executable then 1 else 0] ++
-        a.owner.bytes ++ k.bytes).data.toList := by
-  simp only [image, ofSvm, keyOf, ByteArray.data_append, Array.toList_append, UInt64.toNat_ofNat',
-    Nat.mod_eq_of_lt h]
-  rw [show (Svm.Bytes.le 8 a.lamports).data.toList = leBytes 8 a.lamports from u64le_toList _]
-  cases a.executable <;> rfl
 
 /-- **Circuit words that are an `Svm` account decode to the mapped account.** -/
 theorem AccountWords.account {k : Svm.Pubkey} {a : Svm.Account} {w : Nat → Word} {o : Nat}
@@ -137,7 +111,8 @@ theorem change_ofSvm {s x t : List Word} {o : Nat} (ho : o + 31 ≤ 62) {k : Svm
     after), read off that table. -/
 theorem transfer_effect {s x tt : List Word} (rel : Relation transferStep ports s x tt)
     (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : ByteArray}
-    (rc : RuntimeCertificate env.features elf) {t : Svm.TxnCtx} {instr : Svm.InstrInfo}
+    (rc : RuntimeCertificate env.features elf) (tc : Decompile.SplToken.Certificate elf)
+    {t : Svm.TxnCtx} {instr : Svm.InstrInfo}
     {pk k₀ k₁ k₂ : Svm.Pubkey} {a₀ a₁ a₂ : Svm.Account} {n : UInt64}
     (prog : t.programKey? instr = some pk)
     (call : TransferCall t instr k₀ k₁ k₂ a₀ a₁ a₂ (view s x) n)
@@ -152,7 +127,7 @@ theorem transfer_effect {s x tt : List Word} (rel : Relation transferStep ports 
         ⟨keyOf k₁, some (ofSvm a₁), some (ofSvm { a₁ with data := d₁ })⟩]⟩ ∧
       d₀.size = 165 ∧ d₁.size = 165 := by
   obtain ⟨d₀, d₁, run, post₀, post₁⟩ :=
-    transfer_bpfExecute rel invoke env rc prog call src dst rules cu hcu heap heapMax budget
+    transfer_bpfExecute rel invoke env rc tc prog call src dst rules cu hcu heap heapMax budget
   refine ⟨d₀, d₁, run, ?_, post₀.size, post₁.size⟩
   unfold effect
   rw [change_ofSvm (by decide) src post₀, change_ofSvm (by decide) dst post₁]

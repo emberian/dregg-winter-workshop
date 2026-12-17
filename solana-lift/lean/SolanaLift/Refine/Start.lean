@@ -73,14 +73,14 @@ theorem start_rel {f : Svm.FeatureSet} {elf : ByteArray} (rc : RuntimeCertificat
     (hdata : r.data = b) (hwr : r.writable = true) (hres : b.size ≤ r.addressSpaceReserved)
     (hb : b.size < 2 ^ 32) (r2 : UInt64) (resize : Int) :
     StateRel (rc.loaded.toProgram f)
-      (MainnetBench.scenarioVm rc.trj.image rc.trj.prog b (Int64.ofInt cu) r2)
+      (MainnetBench.scenarioVm rc.image rc.prog b (Int64.ofInt cu) r2)
       ((rc.loaded.toProgram f).initState cu
         { rodata := rc.loaded.image.extract 0 rc.loaded.rodataSz, stack := Svm.Bytes.zeros Svm.stackMax,
           heap := Svm.Bytes.zeros heapSize, input := #[r], resizeDelta := resize } r2) := by
   have hp := rc.progRel
-  have hv := rc.trj.version
-  have hpv : rc.trj.prog.version = .v0 :=
-    (Decompile.decoded_config _ rc.trj.verified).1.version.trans hv
+  have hv := rc.version
+  have hpv : rc.prog.version = .v0 :=
+    (Decompile.decoded_config _ rc.verified).1.version.trans hv
   have hsv : (rc.loaded.toProgram f).version = .v0 := by rw [hp.version, hpv]; rfl
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · simp [MainnetBench.scenarioVm]

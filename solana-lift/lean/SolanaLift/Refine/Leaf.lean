@@ -24,17 +24,19 @@ namespace SolanaLift.Refine
 open Trjitt Trjitt.Sbpf SolanaLift SolanaLift.Transfer PanZk.Zkvm.WordCompile PanZk.Zkvm.CycleSound
 
 theorem relation_runs_on_svm {s x t : List Word} (rel : Relation transferStep ports s x t)
-    {f : Svm.FeatureSet} {elf : ByteArray} (rc : RuntimeCertificate f elf) {n : UInt64}
+    {f : Svm.FeatureSet} {elf : ByteArray} (rc : RuntimeCertificate f elf) (tc : Decompile.SplToken.Certificate elf) {n : UInt64}
     {b : ByteArray} (ser : Input n b s x) {σ : Type} (h : Svm.SyscallHandler σ) (env : σ)
     (cu : Int64) (budget : 76 ≤ cu.toInt) (r2 : UInt64) (sv : Svm.VmState)
     (start : StateRel (rc.loaded.toProgram f)
-      (MainnetBench.scenarioVm rc.trj.image rc.trj.prog b cu r2) sv) :
+      (MainnetBench.scenarioVm rc.image rc.prog b cu r2) sv) :
     ∃ sv', Svm.run (rc.loaded.toProgram f) h sv env = .exit sv' env ∧
       sv'.getReg 0 = 0 ∧ ∃ r, sv'.mem.input = #[r] ∧ Input n r.data t x := by
+  obtain ⟨hi, hp⟩ := rc.transfer tc
   obtain ⟨out, run, r0, -, -, post, -⟩ :=
-    relation_executes rel rc.trj ser defaultSyscallHandler cu 0 budget r2
+    relation_executes rel tc ser defaultSyscallHandler cu 0 budget r2
+  rw [hi, hp] at run
   obtain ⟨sv', hrun, hs'⟩ :=
-    runRefinesWithoutSyscalls rc.trj.prog _ h _ _ out sv env rc.progRel start run
+    runRefinesWithoutSyscalls rc.prog _ h _ _ out sv env rc.progRel start run
   refine ⟨sv', hrun, ?_, ?_⟩
   · rw [← hs'.reg 0 (by decide)]
     exact r0
@@ -48,7 +50,7 @@ theorem relation_runs_on_svm {s x t : List Word} (rel : Relation transferStep po
     at offset 0, writable, holding `b`, within its reserved address space) are
     discharged by `transfer_input` for the runtime's own serialization. -/
 theorem relation_runs_from_initState {s x t : List Word} (rel : Relation transferStep ports s x t)
-    {f : Svm.FeatureSet} {elf : ByteArray} (rc : RuntimeCertificate f elf) {n : UInt64}
+    {f : Svm.FeatureSet} {elf : ByteArray} (rc : RuntimeCertificate f elf) (tc : Decompile.SplToken.Certificate elf) {n : UInt64}
     {b : ByteArray} (ser : Input n b s x) {σ : Type} (h : Svm.SyscallHandler σ) (env : σ)
     (cu : Nat) (hcu : cu < 2 ^ 63) (budget : 76 ≤ cu) (heapSize : Nat) (hheap : 32768 ≤ heapSize)
     (hheap' : heapSize ≤ 2 ^ 32) (r : Svm.InputRegion) (hv0 : r.vaddrOffset = 0)
@@ -64,7 +66,7 @@ theorem relation_runs_from_initState {s x t : List Word} (rel : Relation transfe
     rw [Int64.toInt_ofInt, Int.bmod_eq_of_le (by simp [Int64.size])
       (by simp [Int64.size]; omega)]
     simp; omega
-  exact relation_runs_on_svm rel rc ser h env (Int64.ofInt cu) hb76 r2 _
+  exact relation_runs_on_svm rel rc tc ser h env (Int64.ofInt cu) hb76 r2 _
     (start_rel rc cu hcu heapSize hheap hheap' r b hv0 hdata hwr hres hb r2 resize)
 
 end SolanaLift.Refine

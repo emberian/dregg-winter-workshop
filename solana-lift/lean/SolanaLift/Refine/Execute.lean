@@ -272,16 +272,85 @@ theorem AccountWords.after {b : ByteArray} {h : Nat} {signer : Bool} {k : Svm.Pu
     (fun i lo hi => by
       rw [get_after _ _ _ _ (by omega) (by omega)]; exact r.pad i (by omega) (by omega))
 
-/-- The meter after 76 instructions, read through trjitt's signed counter. -/
-theorem cu_after {c c' : Nat} {j : Int64} (hc : c < 2 ^ 63) (h76 : 76 ≤ c) (hc' : c' < 2 ^ 63)
-    (e₁ : j = Int64.ofInt (c : Int) - 76) (e₂ : j = Int64.ofInt (c' : Int)) : c' = c - 76 := by
+/-- The meter after `N` instructions, read through trjitt's signed counter. -/
+theorem cu_after {c c' N : Nat} {j : Int64} (hc : c < 2 ^ 63) (hN : N ≤ c) (hc' : c' < 2 ^ 63)
+    (e₁ : j = Int64.ofInt (c : Int) - OfNat.ofNat N) (e₂ : j = Int64.ofInt (c' : Int)) :
+    c' = c - N := by
   have e := congrArg Int64.toInt (e₂.symm.trans e₁)
-  rw [Int64.toInt_sub, Int64.toInt_ofInt, Int64.toInt_ofInt,
+  rw [Int64.toInt_sub, Int64.toInt_ofInt, Int64.toInt_ofInt, Int64.toInt_ofNat,
     Int.bmod_eq_of_le (n := (c' : Int)) (by simp) (by simp [Int64.size]; omega),
     Int.bmod_eq_of_le (n := (c : Int)) (by simp) (by simp [Int64.size]; omega),
-    show (76 : Int64).toInt = 76 from rfl,
+    Int.bmod_eq_of_le (n := (N : Int)) (by simp) (by simp [Int64.size]; omega),
     Int.bmod_eq_of_le (by simp; omega) (by simp; omega)] at e
   omega
+
+/-! ## A run that returns zero, read back -/
+
+set_option maxHeartbeats 1000000 in
+/-- **`Svm.bpfExecute` of a certified program, from one run.** The runtime
+    serializes the instruction into one writable region holding buffer `b`
+    (`ok`, `input`, `regions`; for the aligned layout with copied data,
+    `serialize_legacy`). If, from the state the runtime starts the program in
+    and for whatever instruction-data address it passes, trjitt's machine
+    runs the certified program without syscalls to a successful exit after
+    `N` instructions, returning 0 and leaving the input region holding `B'`
+    of the same size, and the runtime's read-back of `B'` gives `t'`, then
+    `Svm.bpfExecute` succeeds with `t'` and charges the heap cost and `N`.
+
+    Program-independent: each leaf supplies its layout, its run (from its
+    path certificate, transported by `RuntimeCertificate.same`) and its
+    read-back (`deserialize_frame`). -/
+theorem bpfExecute_of_run (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : ByteArray}
+    (rc : RuntimeCertificate env.features elf) {t : Svm.TxnCtx} {instr : Svm.InstrInfo}
+    {sr : Svm.Serialized}
+    (ok : Svm.serializeParameters (Svm.SerializeCfg.ofFeatures env.features) t instr false = .ok sr)
+    (input : sr.inputRegions t instr = #[wholeInput sr.buffer])
+    (regions : sr.regions = #[wholeRegion sr.buffer.size]) (small : sr.buffer.size < 2 ^ 32)
+    (cu N : Nat) (hcu : cu < 2 ^ 63) (heap : 32768 ≤ env.heapSize)
+    (heapMax : env.heapSize ≤ Svm.heapMax) (budget : Svm.heapCost env.heapSize + N ≤ cu)
+    {B' : ByteArray} {t' : Svm.TxnCtx} (size : B'.size = sr.buffer.size)
+    (run : ∀ r2 : UInt64, ∃ out : VmState, ∃ F : Nat, runFuel rc.prog defaultSyscallHandler F
+        (MainnetBench.scenarioVm rc.image rc.prog sr.buffer
+          (Int64.ofInt ((cu - Svm.heapCost env.heapSize : Nat) : Int)) r2) = .halt .ok out ∧
+      out.getReg 0 = 0 ∧
+      out.cu = Int64.ofInt ((cu - Svm.heapCost env.heapSize : Nat) : Int) - OfNat.ofNat N ∧
+      out.mem.input.data = B')
+    (back : Svm.deserializeParameters (Svm.SerializeCfg.ofFeatures env.features) t instr false
+      sr.preLens B' = (.ok (), t')) :
+    Svm.bpfExecute invoke env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false =
+      ⟨t', cu - Svm.heapCost env.heapSize - N, .ok ()⟩ := by
+  generalize hr2 : UInt64.ofNat
+    (if env.features.active .provide_instruction_data_offset_in_vm_r2 then sr.instrDataAddr else 0) =
+    r2
+  obtain ⟨out, F, hrun₀, r0, left, hB⟩ := run r2
+  generalize hcost : Svm.heapCost env.heapSize = cost at budget hrun₀ left ⊢
+  have start := start_rel rc (cu - cost) (by omega) env.heapSize heap
+    (by unfold Svm.heapMax at heapMax; omega) (wholeInput sr.buffer) sr.buffer rfl rfl rfl
+    (Nat.le_refl _) small r2 t.resizeDelta
+  obtain ⟨sv', hrun, hs'⟩ :=
+    runRefinesWithoutSyscalls rc.prog _ Svm.noSyscalls _ _ out _ () rc.progRel start hrun₀
+  have resize := run_resize hrun rc.progRel.vas
+  obtain ⟨r', hin, -, hdata, -⟩ := hs'.mem.input
+  have any := run_any_handler hrun
+    (Svm.syscallHandler env.features (rc.loaded.toProgram env.features).memCfg invoke)
+  have status : (sv'.getReg 0).toNat = 0 := by
+    rw [← hs'.reg 0 (by decide)]
+    exact congrArg UInt64.toNat r0
+  have left' : sv'.cu = cu - cost - N :=
+    cu_after (by omega) (by omega) hs'.cuSmall left hs'.cu
+  have hbuf : r'.data = B' := hdata.trans hB
+  have pull : Svm.pullAccounts sr.regions instr t sv'.mem = t := by
+    have : sv'.mem.resizeDelta = t.resizeDelta := resize
+    simp [Svm.pullAccounts, regions, hin, wholeRegion, this]
+  have after : sr.bufferAfter sv'.mem.input = B' := by
+    have sz : sr.buffer.size = r'.data.size := by rw [hbuf, size]
+    simp only [Svm.Serialized.bufferAfter, regions, hin, wholeRegion]
+    simp
+    rw [copySlice_full _ _ sz, hbuf]
+  simp only [Svm.bpfExecute, ok, hcost, pure_bind, Id.run, show ¬ cost > cu by omega,
+    show ¬ env.heapSize > Svm.heapMax by omega, ite_false, input, hr2, any, Svm.bpfReturn, pull,
+    status, ne_eq, not_true_eq_false, after, back, left']
+  rfl
 
 /-! ## The instruction -/
 
@@ -289,7 +358,8 @@ set_option maxHeartbeats 1000000 in
 /-- **A step of the Transfer circuit is `Svm.bpfExecute` of the instruction.** -/
 theorem transfer_bpfExecute {s x tt : List Word} (rel : Relation transferStep ports s x tt)
     (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : ByteArray}
-    (rc : RuntimeCertificate env.features elf) {t : Svm.TxnCtx} {instr : Svm.InstrInfo}
+    (rc : RuntimeCertificate env.features elf) (tc : Decompile.SplToken.Certificate elf)
+    {t : Svm.TxnCtx} {instr : Svm.InstrInfo}
     {pk k₀ k₁ k₂ : Svm.Pubkey} {a₀ a₁ a₂ : Svm.Account} {n : UInt64}
     (prog : t.programKey? instr = some pk)
     (call : TransferCall t instr k₀ k₁ k₂ a₀ a₁ a₂ (view s x) n)
@@ -305,58 +375,42 @@ theorem transfer_bpfExecute {s x tt : List Word} (rel : Relation transferStep po
   have hvas : (Svm.SerializeCfg.ofFeatures env.features).vasAdjust = false := rc.progRel.vas
   obtain ⟨sr, ok, input, regions, layout, small, addr, pre, R₀, R₁, R₂⟩ :=
     transfer_input (Svm.SerializeCfg.ofFeatures env.features) hvas prog call src dst
-  generalize hr2 : UInt64.ofNat
-    (if env.features.active .provide_instruction_data_offset_in_vm_r2 then sr.instrDataAddr else 0) =
-    r2
-  generalize hcost : Svm.heapCost env.heapSize = cost at budget ⊢
-  have hb76 : (76 : Int64).toInt ≤ (Int64.ofInt ((cu - cost : Nat) : Int)).toInt := by
+  have cost₀ : (76 : Int64).toInt ≤ (Int64.ofInt ((cu - Svm.heapCost env.heapSize : Nat) : Int)).toInt := by
     rw [Int64.toInt_ofInt, Int.bmod_eq_of_le (by simp [Int64.size])
       (by simp [Int64.size]; omega)]
     simp; omega
-  obtain ⟨out, run, r0, left, stores, post, -⟩ :=
-    relation_executes rel rc.trj layout defaultSyscallHandler (Int64.ofInt ((cu - cost : Nat) : Int))
-      0 hb76 r2
-  have start := start_rel rc (cu - cost) (by omega) env.heapSize heap
-    (by unfold Svm.heapMax at heapMax; omega) (wholeInput sr.buffer) sr.buffer rfl rfl rfl
-    (Nat.le_refl _) small r2 t.resizeDelta
-  obtain ⟨sv', hrun, hs'⟩ :=
-    runRefinesWithoutSyscalls rc.trj.prog _ Svm.noSyscalls _ _ out _ () rc.progRel start run
-  have resize := run_resize hrun rc.progRel.vas
-  obtain ⟨r', hin, -, hdata, -⟩ := hs'.mem.input
-  have any := run_any_handler hrun
-    (Svm.syscallHandler env.features (rc.loaded.toProgram env.features).memCfg invoke)
-  -- The state the run ends in.
-  have status : (sv'.getReg 0).toNat = 0 := by
-    rw [← hs'.reg 0 (by decide)]
-    exact congrArg UInt64.toNat r0
-  have left' : sv'.cu = cu - cost - 76 :=
-    cu_after (by omega) (by omega) hs'.cuSmall left hs'.cu
-  have hbuf : r'.data = write64 (write64 sr.buffer 160 (U (view tt x 9))) 10664 (U (view tt x 40)) :=
-    hdata.trans stores
-  have pull : Svm.pullAccounts sr.regions instr t sv'.mem = t := by
-    have : sv'.mem.resizeDelta = t.resizeDelta := resize
-    simp [Svm.pullAccounts, regions, hin, wholeRegion, this]
-  have after : sr.bufferAfter sv'.mem.input =
-      write64 (write64 sr.buffer 160 (U (view tt x 9))) 10664 (U (view tt x 40)) := by
-    have size : sr.buffer.size = r'.data.size := by rw [hbuf, write64_size, write64_size]
-    simp only [Svm.Serialized.bufferAfter, regions, hin, wholeRegion]
-    simp
-    rw [copySlice_full _ _ size, hbuf]
+  obtain ⟨hi, hp⟩ := rc.transfer tc
+  -- The run, the same for every instruction-data address.
+  have run : ∀ r2 : UInt64, ∃ out : VmState, ∃ F : Nat, runFuel rc.prog defaultSyscallHandler F
+        (MainnetBench.scenarioVm rc.image rc.prog sr.buffer
+          (Int64.ofInt ((cu - Svm.heapCost env.heapSize : Nat) : Int)) r2) = .halt .ok out ∧
+      out.getReg 0 = 0 ∧
+      out.cu = Int64.ofInt ((cu - Svm.heapCost env.heapSize : Nat) : Int) - OfNat.ofNat 76 ∧
+      out.mem.input.data = write64 (write64 sr.buffer 160 (U (view tt x 9))) 10664
+        (U (view tt x 40)) := by
+    intro r2
+    obtain ⟨out, run, r0, left, stores, -, -⟩ :=
+      relation_executes rel tc layout defaultSyscallHandler
+        (Int64.ofInt ((cu - Svm.heapCost env.heapSize : Nat) : Int)) 0 cost₀ r2
+    rw [hi, hp] at run
+    exact ⟨out, _, run, r0, left, stores⟩
+  -- The read-back, from what the run leaves.
   obtain ⟨owner₀, owner₁⟩ := owner_of_relation rel src dst
   have des := transfer_deserialize (Svm.SerializeCfg.ofFeatures env.features) hvas prog call src dst
     rules (owner₀.trans rules.program.symm) (owner₁.trans rules.program.symm) R₀ R₁ R₂
     (U (view tt x 9)) (U (view tt x 40))
+  rw [← pre] at des
+  obtain ⟨out₀, -, -, -, stores, post, -⟩ :=
+    relation_executes rel tc layout defaultSyscallHandler
+      (Int64.ofInt ((cu - Svm.heapCost env.heapSize : Nat) : Int)) 0 cost₀ 0
   have post' : SolanaLift.Transfer.Serialized n
       (write64 (write64 sr.buffer 160 (U (view tt x 9))) 10664 (U (view tt x 40))) (view tt x) srcW
       dstW := stores ▸ post
-  refine ⟨_, _, ?_,
+  refine ⟨_, _, bpfExecute_of_run invoke env rc ok input regions small cu 76 hcu heap heapMax budget
+      (by rw [write64_size, write64_size]) run des,
     AccountWords.after R₀ _ _ post'.src (by rw [src.lamports]; exact (view s x srcW).isLt) src.size
       (by omega) (by omega) (by omega) (by omega),
     AccountWords.after R₁ _ _ post'.dst (by rw [dst.lamports]; exact (view s x dstW).isLt) dst.size
       (by omega) (by omega) (by omega) (by omega)⟩
-  simp only [Svm.bpfExecute, ok, hcost, pure_bind, Id.run, show ¬ cost > cu by omega,
-    show ¬ env.heapSize > Svm.heapMax by omega, ite_false, input, hr2, any, Svm.bpfReturn, pull,
-    status, ne_eq, not_true_eq_false, after, pre, des, left']
-  rfl
 
 end SolanaLift.Refine

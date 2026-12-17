@@ -90,17 +90,7 @@ theorem run_noop (s : State) (c : Change) (cs : List Change) (same : c.old = c.n
     · rfl
   simp only [run, holds, ite_true, w]
 
-/-! ## The bank's accounts are live -/
-
-theorem account_live (b : Svm.SlotBank) (k : Svm.Pubkey) (a : Svm.Account)
-    (h : b.account k = some a) : a.lamports ≠ 0 := by
-  unfold Svm.SlotBank.account Svm.AccountDelta.lookup at h
-  split at h
-  · unfold Svm.AccountStore.lookup at h
-    obtain ⟨la, _, rfl⟩ := Option.map_eq_some_iff.1 h
-    exact la.property
-  · obtain ⟨la, _, rfl⟩ := Option.map_eq_some_iff.1 h
-    exact la.property
+/-! ## The bank's accounts are live (`account_live`, in `SolanaLift.Refine.AccountMap`) -/
 
 /-- What a bank holds at an address, read as an account and stored again, is
     what it holds. -/
