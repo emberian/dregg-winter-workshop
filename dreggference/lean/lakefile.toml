@@ -181,6 +181,12 @@ root = "Dreggference.Evm.LowerCostMain"
 name = "evm-block-access"
 root = "Dreggference.Evm.BlockAccessMain"
 
+# A recorded block's state circuit (BlockState.stateCircuit): its shape from the recorded tries and
+# Jaune's replay, BlockS.ok evaluated, the roots it computes checked against headers N-1 and N.
+[[lean_exe]]
+name = "emit-evm-block-state"
+root = "Dreggference.Evm.BlockStateEmit"
+
 # One lifted path of a recorded block as a word circuit (`lowerPath (specOf cs t)`): its cost, and
 # its emitted circuit, public words and witness, checked against the circuit's rows.
 [[lean_exe]]
