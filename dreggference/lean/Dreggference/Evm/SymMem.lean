@@ -86,7 +86,7 @@ theorem memory_cont {env : Env} {σ σ' : SymState} {k : Tree} {op : PlainOp} {r
     (hlen : σ'.stack.length ≤ 1024)
     (hsize : σ'.msize = memorySizeAfterAccesses σ.msize (row.effect.ranges args))
     (hstore : σ'.store = σ.store) (hrd : σ'.rd = σ.rd)
-    (hk : Cont env σ' k) :
+    (hk : Cont env σ' k) (hcalled : σ'.called = σ.called := by rfl) :
     Cont env σ (.charge (row.base args + expCosts σ.msize (row.effect.ranges args)) k) := by
   intro s hm
   obtain ⟨mem', happ', hmb⟩ := happ s hm
@@ -105,9 +105,9 @@ theorem memory_cont {env : Env} {σ σ' : SymState} {k : Tree} {op : PlainOp} {r
         rw [hmo, (MemoryEffect.apply_size row.effect (by rw [hm.size]; exact hm.aligned) happ').1,
           hm.size, hsize]
       · rw [hsize]; exact MemoryEffect.memorySizeAfterAccesses_dvd _ hm.aligned
-      · intro key
+      · intro hc key
         rw [hstore]
-        exact hm.store key
+        exact hm.store (hcalled ▸ hc) key
       · intro j hj
         rw [hrd] at hj
         show out.returnData = _ ∧ _

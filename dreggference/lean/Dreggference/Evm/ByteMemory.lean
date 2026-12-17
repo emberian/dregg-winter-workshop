@@ -138,15 +138,12 @@ def proxyCall : CallContext :=
 /-- Before any call a frame's return data is empty: the observations of `RETURNDATASIZE` are 0. -/
 def proxyEnv : Env := { ctx := proxyCall, store := fun _ => 0, obs := fun _ => 0 }
 
-/-- Stopped at the program counter `pc` at a message call `m`. -/
-def stuckAtMessage (pc : Nat) (m : MessageOp) : Except Stuck Tree → Bool
-  | .error ⟨p, some (.next (.message m')), .outside⟩ => p == pc && m' == m
-  | _ => false
-
 set_option maxRecDepth 100000 in
-/-- The proxy's `CALLDATACOPY` of all its call data lifts; `trace` stops at its `DELEGATECALL`. -/
-example : stuckAtMessage 0x1f .delegatecall (trace {} proxyTable.getOp proxyTable.jumpOk
-    (fun e => (e.eval proxyEnv).toNat) 100 .entry) = true := by
+/-- The whole proxy lifts with `trace`: `CALLDATACOPY` of all its call data, the `DELEGATECALL`
+(a `call` node), `RETURNDATACOPY` of the call's return data and the `RETURN` or `REVERT` on its
+status. -/
+example : (trace {} proxyTable.getOp proxyTable.jumpOk
+    (fun e => (e.eval proxyEnv).toNat) 100 .entry).toOption.isSome = true := by
   decide +kernel
 
 end Dreggference.Evm.ByteMemory

@@ -400,7 +400,9 @@ structure Match (env : Env) (σ : SymState) (s : Frame.State) : Prop where
   mem : mb s.machine.memory = memByte env σ.mem
   size : s.machine.memory.size = σ.msize
   aligned : 32 ∣ σ.msize
-  store : ∀ k, (Jaune.State.get s.world.state env.ctx.recipient).storage.get k = σ.store.eval env k
+  /-- Until a message call has run, the recipient's storage is the symbolic store. -/
+  store : σ.called = false →
+    ∀ k, (Jaune.State.get s.world.state env.ctx.recipient).storage.get k = σ.store.eval env k
   /-- Where the lifter knows the return data, it is the environment's, shorter than `W`. -/
   rd : ∀ j, σ.rd = some j → s.machine.returnData = env.rd j ∧ (env.rd j).length < W
 

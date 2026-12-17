@@ -252,6 +252,7 @@ def Tree.simp : Tree → Tree
     | c' => .branch c' nz.simp z.simp
   | .guard c d k => .guard c.simp d k.simp
   | .eff op args out k => .eff op (args.map Expr.simp) out k.simp
+  | .call op args msize input i n k => .call op (args.map Expr.simp) msize input.simp i n k.simp
   | .ret d n => .ret d.simp n
   | .revert d n => .revert d.simp n
   | .stop => .stop
@@ -330,6 +331,14 @@ theorem run_charged (env : Env) : ∀ (n : Nat) (t : Tree) (e : Frame.State),
     cases n with
     | zero =>
       show (Tree.eff op args out t).run env e = _
+      rw [run_charge, if_pos (Nat.zero_le _), Nat.sub_zero]
+      rfl
+    | succ n => rfl
+  | call op args msize input i m t _ =>
+    intro e
+    cases n with
+    | zero =>
+      show (Tree.call op args msize input i m t).run env e = _
       rw [run_charge, if_pos (Nat.zero_le _), Nat.sub_zero]
       rfl
     | succ n => rfl
@@ -436,6 +445,14 @@ theorem Tree.run_simp (env : Env) : ∀ (t : Tree) (e : Frame.State), t.simp.run
     split
     · rfl
     · rw [ih]
+  | call op args msize input i n k ih =>
+    intro e
+    have ha : (args.map Expr.simp).map (·.eval env) = args.map (·.eval env) := by
+      rw [List.map_map]
+      apply List.map_congr_left
+      intro x _
+      exact Expr.eval_simp env x
+    simp only [Tree.simp, Tree.run, ha, Data.bytes_simp, ih]
   | ret d n => intro e; show Res.finished ((d.simp.bytes env).take n) e = _; rw [Data.bytes_simp]; rfl
   | revert d n => intro e; show Res.reverted ((d.simp.bytes env).take n) e = _; rw [Data.bytes_simp]; rfl
   | stop => intro e; rfl

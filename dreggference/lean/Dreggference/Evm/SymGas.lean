@@ -285,6 +285,7 @@ def Tree.meter (rules : ForkRules) (orig : U256 → U256) (env : Env) : Tree →
   | .branch _ _ _, _ => none
   | .guard _ _ _, _ => none
   | .eff _ _ _ _, _ => none
+  | .call _ _ _ _ _ _ _, _ => none
   | .invalid, _ => none
 
 /-- **A branch-free tree halts exactly when its meter runs out.** In a frame that is not static,
@@ -347,6 +348,7 @@ theorem run_linear_gas (env : Env) (hp : Priced env.ctx.block.rules) (hst : env.
   | branch _ _ _ _ _ => intro o d n hl; cases hl
   | guard _ _ _ _ => intro o d n hl; cases hl
   | eff _ _ _ _ _ => intro o d n hl; cases hl
+  | call _ _ _ _ _ _ _ _ => intro o d n hl; cases hl
   | ret d n =>
     intro o d' n' hl e
     simp only [Tree.leaf, Option.some.injEq, Prod.mk.injEq] at hl
@@ -440,6 +442,7 @@ theorem meter_spine (rules : ForkRules) (orig : U256 → U256) (env : Env) :
   | .branch _ _ _, h, _ => by cases h
   | .guard _ _ _, h, _ => by cases h
   | .eff _ _ _ _, h, _ => by cases h
+  | .call _ _ _ _ _ _ _, h, _ => by cases h
   | .invalid, h, _ => by cases h
 
 theorem ms_charge (rules : ForkRules) (orig : U256 → U256) (env : Env) (n : Nat) (r : List Step) (g : Gauge)

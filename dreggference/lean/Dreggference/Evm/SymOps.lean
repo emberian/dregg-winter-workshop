@@ -101,7 +101,7 @@ theorem word_cont {env : Env} {σ σ' : SymState} {k : Tree} {row : WordRow} {pc
         | none => rest.map (Expr.eval env)
         | some f => f args ⟨⟨σ.pc, env.ctx⟩, σ.msize, rd, g⟩ :: rest.map (Expr.eval env)) =
         σ'.stack.map (Expr.eval env))
-    (hk : Cont env σ' k) :
+    (hk : Cont env σ' k) (hcalled : σ'.called = σ.called := by rfl) :
     Cont env σ (.charge (row.cost args) k) := by
   intro s hm
   refine word_charge (r := ⟨σ.pc, env.ctx, s⟩) (hstep s) hav args (rest.map (Expr.eval env))
@@ -121,9 +121,9 @@ theorem word_cont {env : Env} {σ σ' : SymState} {k : Tree} {row : WordRow} {pc
   · show out.memory.size = _
     rw [hmo, hm.size, hsize]
   · rw [hsize]; exact hm.aligned
-  · intro key
+  · intro hc key
     rw [hstore]
-    exact hm.store key
+    exact hm.store (hcalled ▸ hc) key
   · intro j hj
     rw [hrd] at hj
     show out.returnData = _ ∧ _
@@ -309,7 +309,7 @@ theorem shuffle_cont {env : Env} {σ σ' : SymState} {k : Tree} {op : PlainOp} {
     (hroom : σ.stack.length < 1024 ∨ sh.grows = false)
     (hpc : σ'.pc = σ.pc + 1) (hmem : σ'.mem = σ.mem) (hsize : σ'.msize = σ.msize)
     (hstore : σ'.store = σ.store) (hrd : σ'.rd = σ.rd) (hlen : σ'.stack.length ≤ 1024)
-    (hk : Cont env σ' k) :
+    (hk : Cont env σ' k) (hcalled : σ'.called = σ.called := by rfl) :
     Cont env σ (.charge Gas.veryLow k) := by
   intro s hm
   have h1 := step_plain_shuffle (r := ⟨σ.pc, env.ctx, s⟩) hat hf
@@ -326,9 +326,9 @@ theorem shuffle_cont {env : Env} {σ σ' : SymState} {k : Tree} {op : PlainOp} {
     · show out.memory.size = _
       rw [hmo, hm.size, hsize]
     · rw [hsize]; exact hm.aligned
-    · intro key
+    · intro hc key
       rw [hstore]
-      exact hm.store key
+      exact hm.store (hcalled ▸ hc) key
     · intro j hj
       rw [hrd] at hj
       show out.returnData = _ ∧ _

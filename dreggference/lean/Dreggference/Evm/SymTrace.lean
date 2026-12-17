@@ -19,7 +19,8 @@ set_option autoImplicit false
 
 /-- Every guard of the tree holds in `env`. -/
 def Tree.Described (env : Env) : Tree → Prop
-  | .charge _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .eff _ _ _ k => k.Described env
+  | .charge _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .eff _ _ _ k
+  | .call _ _ _ _ _ _ k => k.Described env
   | .branch _ nz z => nz.Described env ∧ z.Described env
   | .guard c d k => decide (c.eval env ≠ 0) = d ∧ k.Described env
   | .ret _ _ | .revert _ _ | .stop | .invalid => True
@@ -28,7 +29,7 @@ def Tree.Described (env : Env) : Tree → Prop
 def Tree.effFree : Tree → Bool
   | .charge _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .guard _ _ k => k.effFree
   | .branch _ nz z => nz.effFree && z.effFree
-  | .eff _ _ _ _ => false
+  | .eff _ _ _ _ | .call _ _ _ _ _ _ _ => false
   | .ret _ _ | .revert _ _ | .stop | .invalid => true
 
 /-- **A tree whose guards hold and which observes nothing is never `off`.** -/
@@ -73,6 +74,7 @@ theorem Tree.run_ne_off_of_described (env : Env) :
     rw [if_pos hd.1]
     exact ih hd.2 hf _
   | eff _ _ _ _ _ => intro _ hf; cases hf
+  | call _ _ _ _ _ _ _ _ => intro _ hf; cases hf
   | ret _ _ => intro _ _ _ h; cases h
   | revert _ _ => intro _ _ _ h; cases h
   | stop => intro _ _ _ h; cases h
@@ -241,6 +243,16 @@ theorem plainStep_keeps {env : Env} {ev : Expr → Nat} (hev : EvOf env ev) {cfg
     subst hf
     exact expGuards_keeps rfl (by rw [hev, toNat_mod_W]) _ hk
 
+theorem callStep_keeps {env : Env} {ev : Option (Expr → Nat)} {σ σ' : SymState} {op : MessageOp}
+    {m : Nat} {node : Tree → Tree} (h : callStep ev σ op m = .ok (node, σ')) : Keeps env node := by
+  unfold callStep at h
+  dsimp only at h
+  split at h
+  · cases h
+  · split at h
+    · cases h; exact fun _ hk => hk
+    · cases h
+
 theorem haltStep_described {env : Env} {σ : SymState} {l : HaltOp} {t : Tree}
     (h : haltStep σ l = .ok t) : t.Described env := by
   unfold haltStep at h
@@ -291,7 +303,22 @@ theorem lift_described {env : Env} {ev : Expr → Nat} (hev : EvOf env ev) (cfg 
             · obtain ⟨t', ht', rfl⟩ := Except.map_eq_ok h
               exact ih _ t' ht'
             · cases h
-        | message _ => cases h
+        | message x =>
+          simp only at h
+          cases hx : callArity x with
+          | none => rw [hx] at h; cases h
+          | some m =>
+            rw [hx] at h
+            simp only at h
+            cases hcc : conc (some ev) [m - 4, m - 3, m - 2, m - 1] σ with
+            | mk g σ₁ =>
+              rw [hcc] at h
+              simp only at h
+              split at h
+              · rename_i node σ' hp
+                obtain ⟨t', ht', rfl⟩ := Except.map_eq_ok h
+                exact conc_keeps hev _ σ hcc _ (callStep_keeps hp _ (ih σ' t' ht'))
+              · cases h
         | dupn _ => cases h
         | swapn _ => cases h
         | exchange _ => cases h

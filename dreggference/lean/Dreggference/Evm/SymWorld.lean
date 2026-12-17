@@ -131,62 +131,92 @@ theorem effRun_writes {ctx : CallContext} {op : PlainOp} {args : List U256} {e e
     exact writesOnlyStorage_of_eq rfl rfl rfl
   · cases h
 
-/-- **A lifted tree that finishes wrote only its recipient's storage.** -/
+/-- A tree without message calls: no node but its own instructions writes the world. -/
+def Tree.callFree : Tree → Bool
+  | .charge _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .guard _ _ k | .eff _ _ _ k => k.callFree
+  | .branch _ nz z => nz.callFree && z.callFree
+  | .call _ _ _ _ _ _ _ => false
+  | .ret _ _ | .revert _ _ | .stop | .invalid => true
+
+/-- A closed tree makes no message call: a call observes its status word. -/
+theorem Tree.callFree_of_closed : ∀ {t : Tree}, t.closed = true → t.callFree = true
+  | .charge _ k, h | .sload _ k, h | .sstore _ _ k, h | .log _ _ k, h =>
+    Tree.callFree_of_closed (t := k) h
+  | .branch _ nz z, h => by
+    simp only [Tree.closed, Bool.and_eq_true] at h
+    simp only [Tree.callFree, Bool.and_eq_true]
+    exact ⟨Tree.callFree_of_closed h.1, Tree.callFree_of_closed h.2⟩
+  | .guard _ _ _, h | .eff _ _ _ _, h | .call _ _ _ _ _ _ _, h => by cases h
+  | .ret _ _, _ | .revert _ _, _ | .stop, _ | .invalid, _ => rfl
+
+/-- **A lifted tree without message calls that finishes wrote only its recipient's storage.**
+Who discharges `callFree`: `Tree.callFree_of_closed` for a closed tree, or `rfl`/`decide` on a
+concrete one; a tree with a `call` node may write any account through the callee. -/
 theorem Tree.run_finished_writesOnlyStorage (env : Env) :
     ∀ (t : Tree) (e e' : Frame.State) (out : Bytes), t.run env e = .finished out e' →
-      WritesOnlyStorage env.ctx.recipient e e'
+      t.callFree = true → WritesOnlyStorage env.ctx.recipient e e'
   | .charge n k, e, e', out, h => by
+    intro hc
     simp only [Tree.run] at h
     split at h
-    · refine writesOnlyStorage_trans ?_ (Tree.run_finished_writesOnlyStorage env k _ _ _ h)
+    · refine writesOnlyStorage_trans ?_ (Tree.run_finished_writesOnlyStorage env k _ _ _ h hc)
       exact writesOnlyStorage_of_eq rfl rfl rfl
     · cases h
   | .sload key k, e, e', out, h => by
+    intro hc
     simp only [Tree.run] at h
     split at h
     · rename_i e1 he1
-      exact writesOnlyStorage_trans (effStep_writes he1) (Tree.run_finished_writesOnlyStorage env k _ _ _ h)
+      exact writesOnlyStorage_trans (effStep_writes he1) (Tree.run_finished_writesOnlyStorage env k _ _ _ h hc)
     · cases h
   | .sstore key val k, e, e', out, h => by
+    intro hc
     simp only [Tree.run] at h
     split at h
     · rename_i e1 he1
-      exact writesOnlyStorage_trans (effStep_writes he1) (Tree.run_finished_writesOnlyStorage env k _ _ _ h)
+      exact writesOnlyStorage_trans (effStep_writes he1) (Tree.run_finished_writesOnlyStorage env k _ _ _ h hc)
     · cases h
   | .log topics data k, e, e', out, h => by
+    intro hc
     simp only [Tree.run] at h
     split at h
     · cases h
-    · refine writesOnlyStorage_trans ?_ (Tree.run_finished_writesOnlyStorage env k _ _ _ h)
+    · refine writesOnlyStorage_trans ?_ (Tree.run_finished_writesOnlyStorage env k _ _ _ h hc)
       exact writesOnlyStorage_of_eq rfl rfl rfl
   | .branch c nz z, e, e', out, h => by
+    intro hc
     simp only [Tree.run] at h
     split at h
-    · exact Tree.run_finished_writesOnlyStorage env z _ _ _ h
-    · exact Tree.run_finished_writesOnlyStorage env nz _ _ _ h
+    · exact Tree.run_finished_writesOnlyStorage env z _ _ _ h (by simp only [Tree.callFree, Bool.and_eq_true] at hc; exact hc.2)
+    · exact Tree.run_finished_writesOnlyStorage env nz _ _ _ h (by simp only [Tree.callFree, Bool.and_eq_true] at hc; exact hc.1)
   | .guard c d k, e, e', out, h => by
+    intro hc
     simp only [Tree.run] at h
     split at h
-    · exact Tree.run_finished_writesOnlyStorage env k _ _ _ h
+    · exact Tree.run_finished_writesOnlyStorage env k _ _ _ h hc
     · cases h
   | .eff op args outs k, e, e', out, h => by
+    intro hc
     simp only [Tree.run] at h
     split at h
     · cases h
     · rename_i e1 os he1
       split at h
-      · exact writesOnlyStorage_trans (effRun_writes he1) (Tree.run_finished_writesOnlyStorage env k _ _ _ h)
+      · exact writesOnlyStorage_trans (effRun_writes he1) (Tree.run_finished_writesOnlyStorage env k _ _ _ h hc)
       · cases h
+  | .call _ _ _ _ _ _ _, _, _, _, _ => by intro hc; cases hc
   | .ret data len, e, e', out, h => by
+    intro _
     simp only [Tree.run, Res.finished.injEq] at h
     obtain ⟨-, rfl⟩ := h
     exact writesOnlyStorage_refl _ _
-  | .revert data len, e, e', out, h => by simp [Tree.run] at h
+  | .revert data len, e, e', out, h => by intro _; simp [Tree.run] at h
   | .stop, e, e', out, h => by
+    intro _
     simp only [Tree.run, Res.finished.injEq] at h
     obtain ⟨-, rfl⟩ := h
     exact writesOnlyStorage_refl _ _
-  | .invalid, e, e', out, h => by simp [Tree.run] at h
+  | .invalid, e, e', out, h => by intro _; simp [Tree.run] at h
 
 /-- A frame whose `Res.of` finished, finished, in a state that `strip` takes to the one `Res.of`
 gives. -/
