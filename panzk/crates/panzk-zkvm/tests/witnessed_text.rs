@@ -13,8 +13,9 @@
 use dsig_binfield::BinTarget;
 use panzk_zkvm::sem_vm::{SemBinPcsPolicy, SemExecution, SemOutcome, SemProveOptions, SemVmProgram};
 use panzk_zkvm::witnessed_text::{
-    REQUEST_EXAMPLE_BYTES, REQUEST_EXAMPLE_LAYOUT, REQUEST_EXAMPLE_SALTS, STREAM_CELL, layout_blocks, layout_digest,
-    request_arena, request_program, run_salts, str_check_program, text_arena,
+    COMMIT_STREAM_CELL, REQUEST_EXAMPLE_BYTES, REQUEST_EXAMPLE_LAYOUT, REQUEST_EXAMPLE_SALTS, STREAM_CELL, layout_blocks,
+    layout_digest, request_arena, request_program, run_salts, str_check_program, stream_words, text_arena,
+    value_commit_program,
 };
 
 /// A body with the run between `"system":"` and the closing quote; returns the stream and the
@@ -204,4 +205,37 @@ fn req_check_opens_the_committed_system_prompt() {
     let i = find(&req, b"Summarise");
     req[i] = b's';
     assert_eq!(exec_request(&prog, &req, &blocks).0.statement.outcome, SemOutcome::Ok);
+}
+
+/// The value commitment regions (`witnessed_call_value_commit.sembook`, Lean `commitBook_sound`)
+/// return `TurboSHAKE256(salt ‖ run, 0x2A)[0..32]` as computed by `dsig_field`'s RFC 9861
+/// TurboSHAKE256, at run lengths and offsets around the 136-byte blocks; the longest run proves.
+#[test]
+fn value_commit_matches_turboshake256() {
+    let prog = value_commit_program().unwrap();
+    assert_eq!(prog.regions().iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+        ["commit_example", "val_commit", "val_commit_block"]);
+    let salt: [u8; 32] = core::array::from_fn(|i| (7 * i + 3) as u8);
+    let stream: Vec<u8> = (0..400u32).map(|i| (i * 37 + 11) as u8).collect();
+    let cases = [(0u64, 0u64), (0, 1), (5, 103), (16, 104), (3, 135), (9, 136), (15, 137), (21, 300)];
+    let mut last = None;
+    for (pos, len) in cases {
+        let mut arena = stream_words(&salt);
+        arena.resize(2 * COMMIT_STREAM_CELL as usize, 0);
+        arena.extend(stream_words(&stream));
+        arena.resize(arena.len() + 64, 0);
+        let e = prog.execute(0, pos, len, 1 << 40, [0; 4], arena).unwrap();
+        assert_eq!(e.statement.outcome, SemOutcome::Ok, "run of {len} B at {pos}");
+        let mut msg = salt.to_vec();
+        msg.extend_from_slice(&stream[pos as usize..(pos + len) as usize]);
+        let mut out = [0u8; 32];
+        dsig_field::keccak::turboshake256(&msg, 0x2A, &mut out);
+        let words: [u64; 4] = core::array::from_fn(|k| u64::from_le_bytes(out[8 * k..8 * k + 8].try_into().unwrap()));
+        assert_eq!(e.statement.settled_root, words, "run of {len} B at {pos}");
+        last = Some(e);
+    }
+    let e = last.unwrap();
+    let proof = prog.prove(&e, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0x77; 32])).unwrap();
+    prog.verify(&e.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Classical128)).unwrap();
+    println!("value_commit: run of 300 B, lanes per region {:?}, proof {} B", e.activation_counts, proof.to_bytes().len());
 }
