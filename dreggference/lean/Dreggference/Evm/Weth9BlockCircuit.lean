@@ -805,4 +805,107 @@ def blockCanon (R : SlabKey.Rels)
 
 #assert_std_axioms blockCanon
 
+/-! ## Emission
+
+`twoHolderBlock` computes a plan and the input words of a block of transfers from one holder to
+another (the call's caller to the recipient its call data names), each of the given amount, on a
+storage trie holding their balances, in the order the module doc gives. `emitBlock` writes the
+block circuit with its Keccak permutations as calls (`TrieCall.emitCalls`) and the words, and
+prints the circuit's cost beside the per-transaction circuit's. These run compiled, from
+`emit-evm-weth9`. -/
+
+/-- The plan, the public words, the private input words and the storage trie after a block of
+`amounts.length` transfers from the caller of `ctx` to the recipient `input` names, on the storage
+trie `t0` holding the two balances `balA` and `balB`, with the account update `AU` and both
+storage paths of shape `shape`. -/
+def twoHolderBlock (ctx : CallContext) (input : List UInt8) (AU : AcctUpdate)
+    (shape : List (List Bool)) (amounts : List Nat) (t0 : StateTrie.Node) (balA balB : Nat) :
+    Except String (BlockPlan × List UInt64 × List UInt64 × StateTrie.Node) := do
+  let S := transferSpec
+  let envOf (amount a b sA sB : Nat) : Env :=
+    ⟨{ ctx with calldata := input.take 36 ++ (Nat.toU256 amount).toBytes },
+      fun k => Nat.toU256 (if k.toNat = sA then a else if k.toNat = sB then b else 0)⟩
+  let ev (env : Env) (e : Sym.Expr) : Nat := (e.eval env).toNat
+  let some sA := (S.plan.loads.map (ev (envOf 0 0 0 0 0)))[0]? | throw "the path reads no slot"
+  let some sB := (S.plan.loads.map (ev (envOf 0 0 0 0 0)))[1]? | throw "the path reads one slot"
+  if sA = sB then throw "the sender's slot is the recipient's"
+  let base0 := S.plan.base.map (ev (envOf 0 0 0 0 0))
+  let fromW := base0.getD 1 0
+  let toW := base0.getD 3 0
+  let mut a := balA
+  let mut b := balB
+  let mut vo : Array UInt64 := #[]
+  let mut outs : Array UInt64 := #[]
+  for amt in amounts do
+    let env := envOf amt a b sA sB
+    unless S.plan.loads.map (ev env) = [sA, sB] do throw "a transfer reads other slots"
+    let base := S.plan.base.map (ev env)
+    unless base.getD 1 0 = fromW ∧ base.getD 3 0 = toW do throw "a transfer has other holders"
+    match transferPath.2.writes.map (fun (k, v) => (ev env k, ev env v)) with
+    | [(k1, v1), (k2, v2)] =>
+      unless k1 = sA ∧ k2 = sB do throw "the path writes other slots"
+      vo := vo ++ (Weth9Trie.limbs (base.getD 0 0) ++ Weth9Trie.limbs (base.getD 2 0)).toArray
+      outs := outs ++ (Weth9Trie.limbs v1 ++ Weth9Trie.limbs v2 ++ Weth9Trie.limbs 1).toArray
+      a := v1
+      b := v2
+    | _ => throw "the path does not write two slots"
+  let some t1 := t0.store (StateTrie.slotKey sA) a | throw "the sender's write does not apply"
+  let some t2 := t1.store (StateTrie.slotKey sB) b | throw "the recipient's write does not apply"
+  let P : BlockPlan :=
+    { slots := [⟨shape, (StateTrie.beBytes balA).length, (StateTrie.beBytes a).length⟩,
+        ⟨shape, (StateTrie.beBytes balB).length, (StateTrie.beBytes b).length⟩]
+      steps := amounts.map fun _ => (0, 1)
+      acct := AU }
+  unless P.ok do throw "the block's plan does not check"
+  let (tp, ts) := Weth9Trie.acctWitness AU (StateTrie.rootOf t0) (StateTrie.rootOf t2)
+  let pub := tp.take 8 ++ Weth9Trie.limbs fromW ++ Weth9Trie.limbs toW ++ vo.toList
+  let sec := Weth9Trie.limbs sA ++ Weth9Trie.limbs balA ++ Weth9Trie.limbs sB ++ Weth9Trie.limbs balB ++
+    outs.toList ++ Weth9Trie.leWords (StateTrie.rootOf t0) ++ Weth9Trie.leWords (StateTrie.rootOf t1) ++
+    Weth9Trie.leWords (StateTrie.rootOf t2) ++ Weth9Trie.kidWords t0 (StateTrie.slotKey sA) shape ++
+    Weth9Trie.kidWords t1 (StateTrie.slotKey sB) shape ++ ts
+  unless pub.length = pubLen P do throw "public word count does not match the block circuit"
+  return (P, pub, sec, t2)
+
+/-- `c` with its Keccak permutations as calls: words, rows, call instances, encoded bytes. -/
+def liftedCost (c : SlabCircuit) : Except String (Nat × Nat × Nat × Nat) :=
+  match PanZk.Keccak.KeccakCall.liftKeccak c with
+  | none => .error "the Keccak lift refused a circuit"
+  | some c' =>
+    let a := c'.cost
+    .ok (a.words, a.andRows, (a.calls.map (·.2)).sum, (Dsig.Compiler.SlabCall.encode c').size)
+
+/-- The cost line of a block of `n` transfers beside `n` single transfers. -/
+def costLine (name : String) (n : Nat) (blk one : Nat × Nat × Nat × Nat) : String :=
+  s!"{name}: block of {n} transfers words {blk.1}, rows {blk.2.1}, Keccak calls {blk.2.2.1}, {blk.2.2.2} bytes; " ++
+    s!"{n} single transfers words {n * one.1}, rows {n * one.2.1}, Keccak calls {n * one.2.2.1}, {n * one.2.2.2} bytes " ++
+    s!"(one: words {one.1}, rows {one.2.1}, calls {one.2.2.1})"
+
+/-- Write `<outDir>/weth9_block.{slcl,run,pub,sec}` for the block of transfers of `amounts` from the
+fixture's caller to its recipient, on the fixture's storage trie `t0` with balances `balA`,
+`balB`, the account under two full branches (`Weth9Tx.acctShallow`), as `Weth9Tx.fixTx` has it;
+print the cost of the block circuit beside that many `fixTx`, and the same at mainnet depth
+(`Weth9Tx.deepShape`, `Weth9Trie.acctDeep`, beside `Weth9Tx.deepTx`). Returns the public words. -/
+def emitBlock (outDir : String) (ctx : CallContext) (input : List UInt8) (amounts : List Nat)
+    (t0 : StateTrie.Node) (balA balB : Nat) : ExceptT String IO (List UInt64) := do
+  let (P, pub, sec, _) ← liftExcept
+    (twoHolderBlock ctx input Weth9Tx.acctShallow Weth9Tx.fixShape.shape amounts t0 balA balB)
+  let c := blockCircuit P
+  let bytesOf (ws : List UInt64) : ByteArray := ws.foldl (fun b (x : UInt64) =>
+    (List.range 8).foldl (fun b i => b.push (UInt8.ofNat (x.toNat / 256 ^ i))) b) ByteArray.empty
+  IO.FS.writeBinFile s!"{outDir}/weth9_block.pub" (bytesOf pub)
+  IO.FS.writeBinFile s!"{outDir}/weth9_block.sec" (bytesOf sec)
+  IO.println s!"block of {amounts.length} transfers as one circuit: public words {pub.length}, private inputs {sec.length}, circuit words {c.numWords}, rows {c.andRows.length}"
+  TrieCall.emitCalls outDir "weth9_block" c (pub.length + sec.length)
+  let n := amounts.length
+  let blk ← liftExcept (liftedCost c)
+  let one ← liftExcept (liftedCost Weth9Tx.fixTx)
+  IO.println (costLine "fixture depth" n blk one)
+  let deepSlots := P.slots.map fun U => ({ U with shape := Weth9Tx.deepShape.shape } : TrieKey.UpdateK)
+  let deepP : BlockPlan := ⟨deepSlots, P.steps, Weth9Trie.acctDeep⟩
+  unless deepP.ok do throw "the mainnet-depth plan does not check"
+  let blkD ← liftExcept (liftedCost (blockCircuit deepP))
+  let oneD ← liftExcept (liftedCost Weth9Tx.deepTx)
+  IO.println (costLine "mainnet depth" n blkD oneD)
+  return pub
+
 end Dreggference.Evm.Weth9BlockCircuit
