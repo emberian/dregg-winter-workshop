@@ -230,4 +230,141 @@ theorem entry_chain (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) 
 
 #assert_std_axioms cells13_sat headOps_simple outsSum_cells13 entry_chain
 
+/-! ## The open lemma `coins` from the derivation -/
+
+open PanZk.Zkvm.TransparentOpening (openingChecked planChecked coinsChecked shapeChecked openingPlan openingBook
+  stateWord rootWord claimWord bindProg bindPairs planChecked_facts)
+open PanZk.Zkvm.TransparentEmit (Step Opening book bookChecked nRegions)
+open PanZk.Zkvm.TransparentDuplex (realSponge)
+open Dsig.ConcreteSecurity.BinPcsPlan (Row)
+
+theorem openingChecked_facts (r : Row) (p : TxPlan) (srcs : List SemSrc) (base : Nat)
+    (h : openingChecked r p srcs base = true) :
+    planChecked p = true ∧ coinsChecked r p = true ∧ shapeChecked r p = true ∧
+      ∀ i (hi : i < srcs.length), srcs[i].regionId = base + i := by
+  simp only [openingChecked, Bool.and_eq_true, List.all_eq_true, beq_iff_eq] at h
+  obtain ⟨⟨⟨h1, h2⟩, h3⟩, h4⟩ := h
+  refine ⟨h1, h2, h3, fun i hi => ?_⟩
+  have := h4 (srcs[i], i) (List.mem_zipIdx_iff_getElem?.mpr (by simp [hi]))
+  simpa using this
+
+attribute [local irreducible] TransparentEmit.driverSrc TransparentReplay.replaySrc TransparentRun.runSrc
+  TransparentReplay.finishSrc
+
+/-- The book's source whose id is that of the opening's `i`-th region is that region. -/
+theorem book_opening_at (steps : List Step) (calls : List (Nat × Bool)) (op : Opening)
+    (hids : ∀ i (hi : i < op.book.srcs.length), op.book.srcs[i].regionId = 4 + nRegions steps + i)
+    (hsize : nRegions steps + 4 + op.book.srcs.length < 2 ^ 64) (i : Nat) (hi : i < op.book.srcs.length) :
+    ∀ src ∈ (book steps calls op).srcs, BitVec.ofNat 64 src.regionId = BitVec.ofNat 64 (4 + nRegions steps + i) →
+      src = op.book.srcs[i] := by
+  have hdense : ∀ s ∈ op.book.srcs, 4 + nRegions steps ≤ s.regionId ∧
+      s.regionId < 4 + nRegions steps + op.book.srcs.length := fun s hs => by
+    obtain ⟨j, hj, rfl⟩ := List.getElem_of_mem hs
+    rw [hids j hj]; omega
+  intro src hsrc hid
+  have hlt := TransparentDriver.book_regionId steps calls op hdense src hsrc
+  have heq : src.regionId = 4 + nRegions steps + i := by
+    have := congrArg BitVec.toNat hid
+    rwa [TransparentReplay.toNat_small _ (by omega), TransparentReplay.toNat_small _ (by omega)] at this
+  rcases TransparentDriver.mem_book steps calls op src hsrc with rfl | ⟨j, hj, rfl⟩ | rfl | rfl | rfl | hs
+  · rw [TransparentDriver.driverSrc_regionId] at heq; omega
+  · rw [TransparentRun.runSrc_regionId] at heq; omega
+  · rw [TransparentReplay.replaySrc_regionId] at heq; omega
+  · rw [TransparentReplay.finishSrc_regionId] at heq; omega
+  · rw [TransparentRun.runSrc_regionId] at heq; omega
+  · obtain ⟨j, hj, rfl⟩ := List.getElem_of_mem hs
+    rw [hids j hj] at heq
+    have : j = i := by omega
+    subst this
+    rfl
+
+theorem qpStages_length (r : Row) (p : TxPlan) : (SemVmQueryPhase.qpStages r p).length = r.folds.length := by
+  simp [SemVmQueryPhase.qpStages]
+
+theorem openingBook_src0 (r : Row) (desc : List Nat) (o : Nat) :
+    (openingBook r desc o).srcs[0]? = some (txEntrySrc (openingPlan r).lanes.length (openingPlan r).arena
+      (openingPlan r).nq .merged (some (SemVmQueryPhase.spCell (openingPlan r).arena r.folds.length))
+      (SemVmQueryPhase.qpEntryMerged (TransparentOpening.paramsWordsOf desc) (openingPlan r).arena
+        (SemVmQueryPhase.qpStages r (openingPlan r)) (SemVmQueryPhase.fcShape r (openingPlan r))
+        (SemVmQueryPhase.fdShape r (openingPlan r)) r.powBits {} o) o) := by
+  rw [← qpStages_length r (openingPlan r)]
+  unfold openingBook SemVmQueryPhase.vpBook
+  simp only [show (openingPlan r).encoding = .merged from rfl]
+  rfl
+
+theorem openingBook_src1 (r : Row) (desc : List Nat) (o : Nat) :
+    (openingBook r desc o).srcs[1]? = some (txSrc (openingPlan r).lanes.length (openingPlan r).bits
+      (openingPlan r).powBits (openingPlan r).table {} o) := by
+  unfold openingBook SemVmQueryPhase.vpBook
+  simp only [show (openingPlan r).encoding = .merged from rfl]
+  rfl
+
+/-- **The open lemma `coins`, from the derivation.** For the book the emitter writes (`hop`,
+`hchk`), in an accepted run over the real sponge (`hder`, `hreg`, `hsel`, `hstatus`), the coins
+the bound verifier draws on the proof the opening's arena holds, from any sponge state whose lanes
+are the 25 words at the arena's state cell, are the arena's copies (`coinsAt`).
+
+Who discharges the hypotheses: `hop` and `hchk` are how `TransparentEmit.emit` builds and checks
+the book; `hder`, `hreg`, `hsel`, `hstatus` as in `TransparentDuplex.driver_sound_real`. -/
+theorem obligations_coins (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
+    (desc : List Nat) (rootPos claimOff : Nat)
+    (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
+      (stateWord r) (rootWord r) (claimWord r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
+    (hchk : bookChecked steps calls op = true)
+    (heap : BitVec 64 → BitVec 64 × BitVec 64) (r0 : SRec)
+    (hder : BookSem (book steps calls op) heap (realSponge 12 0x1F) r0)
+    (hreg : r0.region = 0#64) (hsel : r0.arg1 = 0#64) (hstatus : r0.status = 0#64)
+    (ks : Dsig.Emit.KeccakState)
+    (hks : ∀ j < 25, (Dsig.Emit.getLaneKs ks j).toBitVec = heapStream heap 0#64 (stateWord r + j)) :
+    Dsig.Spine.BinPcsVerify.coinsBound r (TransparentOpeningSound.arenaProof r heap) (TransparentOpeningSound.resumed ks) =
+      TransparentOpeningSound.coinsAt r (heapStream heap 0#64) := by
+  obtain ⟨-, -, -, f, ret, fuel, hent⟩ := TransparentDuplex.opening_inputs steps calls op rootPos claimOff r.bitVars
+    (stateWord r) (rootWord r) (claimWord r) (by rw [hop]) hchk heap 12 0x1F r0 hder hreg hsel hstatus
+  obtain ⟨-, -, -, -, -, -, -, -, hoc, hsize, -⟩ := TransparentDuplex.bookChecked_facts steps calls op hchk
+  rw [hop] at hoc hsize
+  obtain ⟨hplan, hco, -, hids⟩ := openingChecked_facts _ _ _ _ hoc
+  have hb := book_opening_at steps calls op (by rw [hop]; exact hids) (by rw [hop]; exact hsize)
+  have hlen : 2 ≤ (openingBook r desc (4 + nRegions steps)).srcs.length := by
+    have h1 := openingBook_src1 r desc (4 + nRegions steps)
+    rw [List.getElem?_eq_some_iff] at h1
+    obtain ⟨h, -⟩ := h1
+    omega
+  have e0 := openingBook_src0 r desc (4 + nRegions steps)
+  have e1 := openingBook_src1 r desc (4 + nRegions steps)
+  rw [List.getElem?_eq_some_iff] at e0 e1
+  obtain ⟨_, e0⟩ := e0
+  obtain ⟨_, e1⟩ := e1
+  -- the entry's record calls the chain on the arena's state
+  have hentry : ∀ src ∈ (book steps calls op).srcs, BitVec.ofNat 64 src.regionId = BitVec.ofNat 64 (4 + nRegions steps) →
+      src = txEntrySrc (openingPlan r).lanes.length (openingPlan r).arena (openingPlan r).nq .merged
+        (some (SemVmQueryPhase.spCell (openingPlan r).arena r.folds.length))
+        (SemVmQueryPhase.qpEntryMerged (TransparentOpening.paramsWordsOf desc) (openingPlan r).arena
+          (SemVmQueryPhase.qpStages r (openingPlan r)) (SemVmQueryPhase.fcShape r (openingPlan r))
+          (SemVmQueryPhase.fdShape r (openingPlan r)) r.powBits {} (4 + nRegions steps)) (4 + nRegions steps) := by
+    intro src hs hid
+    have := hb 0 (by rw [hop]; omega) src hs (by rw [Nat.add_zero]; exact hid)
+    rw [this]
+    simp only [hop]
+    exact e0
+  obtain ⟨r', hder', hreg', harg', hcar', hst'⟩ := entry_chain _ heap _ _ _ _ _ _
+    (fun a b c => SpGrows.qpEntryMerged_grows _ _ _ _ _ _ _ _ a b c) _ hentry _ hent rfl rfl
+  have htx : ∀ src ∈ (book steps calls op).srcs, BitVec.ofNat 64 src.regionId = BitVec.ofNat 64 (4 + nRegions steps + 1) →
+      src = txSrc (openingPlan r).lanes.length (openingPlan r).bits (openingPlan r).powBits (openingPlan r).table {}
+        (4 + nRegions steps) := by
+    intro src hs hid
+    have := hb 1 (by rw [hop]; omega) src hs hid
+    rw [this]
+    simp only [hop]
+    exact e1
+  obtain ⟨hC, h16, hne, hn, -⟩ := planChecked_facts _ hplan
+  have hcalls := SemVmTranscript.txPlan_sound _ heap _ (openingPlan r) (SemVmTranscript.txPlan_table ..)
+    (4 + nRegions steps) htx h16 (SemVmTranscript.txPlan_oBase_even ..) hne hn _ r' hder' hreg' harg' hcar' hst'
+  refine TransparentOpeningCoins.coins_eq r heap ks _ (fun j hj => ?_) hplan hco hcalls
+  show (Dsig.Emit.getLaneKs ks j).toBitVec = _
+  rw [hks j hj, List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range hj]
+  rfl
+
+#assert_std_axioms openingChecked_facts book_opening_at qpStages_length openingBook_src0 openingBook_src1
+  obligations_coins
+
 end PanZk.Zkvm.TransparentOpeningEntry
