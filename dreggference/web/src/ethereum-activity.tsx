@@ -129,7 +129,6 @@ function Activity(props: { id: string }) {
       t.channel ?? "", String(t.block), count(t.block), t.selector].some(s => s.toLowerCase().includes(q))) ?? [];
   });
   const rows = createMemo(() => matches().filter(t => scope() === "All" || status(t) === scope()));
-  const totalFees = createMemo(() => rows().reduce((sum, t) => sum + BigInt(t.fee), 0n));
   const selected = createMemo(() => target() ? rows().find(t => t.hash === target()) : rows()[0]);
   const controller = new AbortController();
   let detail!: HTMLElement, records!: HTMLElement;
@@ -183,13 +182,12 @@ function Activity(props: { id: string }) {
   return <div class="ea">
     <div class="ac-title">
       <div><h1>Contract activity</h1>
-        <p>Ethereum Sepolia
-          <For each={Object.entries(feed()?.contracts ?? {})}>{([name, address]) => <> · <a
+        <p>Successful calls to the Dregg contracts on Ethereum Sepolia<For each={Object.entries(feed()?.contracts ?? {})}>{([name, address], i) => <>{i() ? ", " : ": "}<a
             href={scan + "address/" + address} title={address} target="_blank" rel="noreferrer">
             {name[0]!.toUpperCase() + name.slice(1)}</a></>}</For>
         </p>
       </div>
-      <div><a href="#sepolia">Wallet</a><a href="#buy/ethereum">Compute</a>
+      <div><a href="#buy/ethereum">Compute</a>
         <button onClick={refresh} disabled={busy()}>{busy() ? "Reading…" : "Refresh"}</button></div>
     </div>
     <p role="status" class="ea-status">
@@ -198,12 +196,6 @@ function Activity(props: { id: string }) {
       <Show when={!error() && feed()?.partial}>Some receipts are still being checked. Refresh shortly for more calls.</Show>
     </p>
     <Show when={feed()}>{d => <>
-      <div class="ac-metrics">
-        <div><span>First block</span><strong><Block n={d().first}/></strong></div>
-        <div><span>Latest block</span><strong><Block n={d().head}/></strong></div>
-        <div><span>Safe through</span><strong><Block n={d().safe}/></strong></div>
-        <div><span>Transactions</span><strong>{count(d().transactions.length)}</strong></div>
-      </div>
       <div class="ac-data ac-history">
         <section class="ac-sheet ac-records" ref={records} aria-label="Recent transactions">
           <div class="ac-tools">
@@ -221,7 +213,7 @@ function Activity(props: { id: string }) {
                   {name} <b>{name === "All" ? matches().length : matches().filter(t => status(t) === name).length}</b>
                 </button>}</For>
             </div>
-            <span role="status">{rows().length} of {d().transactions.length}</span>
+            <Show when={rows().length < d().transactions.length}><span role="status">{rows().length} of {d().transactions.length}</span></Show>
           </div>
           <div class="ac-row ac-caption"><span>Operation</span><span>Transaction</span><span>Block</span><span>Status</span></div>
           <div class="ac-rows ea-rows">
@@ -237,10 +229,6 @@ function Activity(props: { id: string }) {
               </a>}
             </For>
           </div>
-          <div class="ac-totals">
-            <span>Gas used <strong>{rows().reduce((sum,t) => sum + BigInt(t.gas), 0n).toLocaleString("en-US")}</strong></span>
-            <span>Fees for {rows().length} {rows().length === 1 ? "call" : "calls"} <strong>{amount(String(totalFees()))}</strong></span>
-          </div>
         </section>
         <section class="ac-sheet ac-detail" ref={detail} aria-label="Selected transaction">
           <Show when={selected()} keyed fallback={<p>{target() ?
@@ -255,7 +243,7 @@ function Activity(props: { id: string }) {
               </Show>
             </div>
             <dl>
-              <div><dt>Block</dt><dd><Block n={t.block}/> · {status(t)}</dd></div>
+              <div><dt>Block</dt><dd><Block n={t.block}/>, {status(t).toLowerCase()}</dd></div>
               <div><dt>Confirmations</dt><dd>{count(d().head - t.block + 1)} at snapshot</dd></div>
               <Show when={!safe(t)}><div><dt>Safety</dt><dd>{d().safe === null ? "Safe block unavailable" :
                 count(t.block - d().safe!) + " blocks beyond safe"}</dd></div></Show>
@@ -268,15 +256,11 @@ function Activity(props: { id: string }) {
                 <dt>{t.name === "Refund" ? "Refunded" : t.name === "Withdraw" ? "Withdrawn" : "Worker payout"}</dt>
                 <dd>{amount(paid())}</dd>
               </div>}</Show>
-              <div><dt>Calldata</dt><dd>{count(t.data_bytes)} bytes · <code>{t.selector}</code></dd></div>
+              <div><dt>Calldata</dt><dd>{count(t.data_bytes)} bytes, selector <code>{t.selector}</code></dd></div>
             </dl>
             <div class="ac-gauge">
               <strong>Network fee <span>{amount(t.fee)}</span></strong>
               <div>{count(t.gas)} gas × {(BigInt(t.fee) / BigInt(t.gas)).toLocaleString("en-US")} wei per gas</div>
-              <Show when={totalFees() > 0n}>
-                <progress aria-label="Share of filtered network fees" max={Number(totalFees())} value={Number(t.fee)}/>
-                <div>{(100 * Number(t.fee) / Number(totalFees())).toFixed(1)}% of fees for the filtered calls</div>
-              </Show>
             </div>
             <Show when={t.channel}>{channel => <>
               <Identifier label="Lease channel" value={channel()}/>
@@ -291,7 +275,7 @@ function Activity(props: { id: string }) {
             </>}</Show>
             <Identifier label="Transaction" path="tx/" value={t.hash}/>
             <Identifier label="From" path="address/" value={t.from}/>
-            <Identifier label={"To · " + contract(d().contracts, t)} path="address/" value={t.to}/>
+            <Identifier label={"To (" + contract(d().contracts, t) + ")"} path="address/" value={t.to}/>
             <button class="ac-back" onClick={() => {
               records.scrollIntoView({block: "start"});
               records.querySelector<HTMLAnchorElement>(".ea-rows [aria-current]")?.focus({preventScroll: true});
@@ -299,7 +283,7 @@ function Activity(props: { id: string }) {
           </>}</Show>
         </section>
       </div>
-      <p class="ac-foot">Up to 100 recent successful calls · <a href={endpoint} target="_blank"
+      <p class="ac-foot">Up to 100 recent calls. <a href={endpoint} target="_blank"
         rel="noreferrer">Snapshot</a> at {utc(d().observed)}</p>
     </>}</Show>
   </div>;

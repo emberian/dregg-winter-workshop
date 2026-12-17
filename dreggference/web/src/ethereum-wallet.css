@@ -18,10 +18,7 @@
   header {justify-content: space-between}
   > header {margin-bottom: 18px}
   > header p {margin-top: 5px}
-  .eth-chain {display: flex; align-items: center; gap: 7px; font-weight: 620; font-size: 13px; margin-top: 6px}
-  .eth-chain a {border-left: 1px solid var(--control-border); margin-left: 4px; padding-left: 11px}
   .eth-coin {width: 34px; height: 34px; flex: none}
-  .eth-chain .eth-coin {width: 20px; height: 20px; filter: drop-shadow(0 1px 1px #081f3540)}
   .eth-grid {display: grid; grid-template-columns: minmax(0, 1fr) minmax(340px, 34%); gap: 20px; align-items: start}
   .eth-stack {display: grid; grid-template-columns: minmax(0,1fr); gap: 20px}
   :is(section,.eth-edit,form,label) {display: grid; grid-template-columns: minmax(0,1fr); gap: 14px}
@@ -63,46 +60,16 @@
   #eth-result {color: var(--blue)}
   .eth-tools {display: grid; gap: 9px; border-top: 1px solid var(--rule); padding-top: 12px}
   .eth-tools a {justify-self: start}
-  .eth-history {
-    --pad: 20px;
-    padding: 0; gap: 0; container-type: inline-size;
-    header {padding: 14px var(--pad); background: linear-gradient(#ffffff22,transparent 50%,#06193308); border-radius: 10px 10px 0 0}
-    > p {text-align: center; padding: 24px var(--pad); border-top: 1px solid var(--rule)}
-    table {border-collapse: collapse; font-size: 13px; text-align: left}
-    :is(th,td) {padding: 11px 7px; border-top: 1px solid var(--rule)}
-    :is(th,td):first-child {padding-left: var(--pad)}
-    :is(th,td):last-child {padding-right: var(--pad); text-align: right}
-    th {font-size: 12px; font-weight: 570; padding-block: 8px; color: var(--muted); background: linear-gradient(#ffffff12,#19202b08),var(--soft)}
-    td:is(:nth-child(2),:nth-child(3)) {color: var(--muted)}
-    tbody tr:nth-child(even) {background: light-dark(#587d980a,#9bd0f309)}
-    tbody tr:hover {background: var(--soft)}
-    footer {display: flex; justify-content: space-between; gap: 6px; flex-wrap: wrap; border-top: 1px solid var(--rule); padding: 12px var(--pad)}
-    footer :is(p,a) {font-size: 12px}
-    @container (max-width: 540px) {
-      :is(th,td):nth-child(3) {display: none}
-    }
-    @container (max-width: 440px) {
-      :is(th,td):nth-child(2) {display: none}
-      code {font-size: 11px}
-    }
-  }
   @media(max-width: 820px) {
     .eth-grid {grid-template-columns: minmax(0,1fr)}
     section {padding: 16px}
     > header {margin-bottom: 18px; gap: 14px}
-    .eth-history {--pad: 16px}
     .eth-stack {display: contents}
-    .eth-history {order: 1}
   }
   @media(max-width: 600px) {
     h1 {font-size: 26px}
     h2 {font-size: 16px}
     > header .eth-row {width: 100%}
     > header button {min-height: 42px; padding: 10px; font-size: 13px; flex: auto}
-  }
-  @media(max-width: 370px) {
-    .eth-chain,.eth-chain a {font-size: 12px}
-    .eth-chain {gap: 5px}
-    .eth-history {--pad: 12px}
   }
 }
