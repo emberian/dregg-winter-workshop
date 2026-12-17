@@ -647,7 +647,7 @@ fn family_cost() {
             let mut words = vec![0u64; layout.words()];
             co.fill(&layout, &witness, &mut words);
             let (_, cost) = best(reps, || {
-                let cost = run(&layout, words.clone(), &co, |p| p.byte_len(), None, None).unwrap();
+                let cost = run(&layout, words.clone(), &co, |p| p.byte_len(), None, None, None).unwrap();
                 (cost.prove(), cost)
             });
             eprintln!(
@@ -667,7 +667,7 @@ fn family_cost() {
         let words = table(&tpl, &layout, &l);
         let co = SimdWordAndCo::new(&layout, SEG, &tpl.system, lane_vars).unwrap();
         let (_, cost) = best(reps, || {
-            let cost = run(&layout, words.clone(), &co, |p| p.byte_len(), None, None).unwrap();
+            let cost = run(&layout, words.clone(), &co, |p| p.byte_len(), None, None, None).unwrap();
             (cost.prove(), cost)
         });
         eprintln!(
