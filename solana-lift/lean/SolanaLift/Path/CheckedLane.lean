@@ -262,6 +262,44 @@ theorem laneElim_isLane {c L : SlabCircuit} {kept : Array Nat}
     exact IsLane.elim he
   · cases h
 
+/-- The lane form of a path circuit, `circuit-ir`'s recipe on its eliminated lane (`laneElim`):
+port positions pinned to a constant and words no row reads stop being words
+(`SlabLinElim.lanes`), and word `k` of the lane form is word `kept[k]` of `withOne c`. -/
+def laneForm (c : SlabCircuit) :
+    Option (Dsig.Compiler.SlabCall.Circuit × List Dsig.Compiler.SlabLinElim.PortForm × Array Nat) :=
+  match laneElim c with
+  | some (L, kept) =>
+    (Dsig.Compiler.SlabLinElim.lanes (Dsig.Compiler.SlabLinElim.findRoles ⟨L, []⟩) ⟨L, []⟩).map
+      fun (c3, forms, k3) => (c3, forms, k3.map fun k => kept.getD k 0)
+  | none => none
+
+/-- **A satisfied lane form is a satisfied path circuit.** A witness `w` of the lane form
+(`hs`) and free values `f` whose port forms evaluate to the public words `pub` followed by `1`
+(`hp`) give a witness of `c` on `pub`. Who discharges `h`: the emitter, which writes the lane
+form only when `laneForm` returns it. -/
+theorem laneForm_sound {c : SlabCircuit} {c3 : Dsig.Compiler.SlabCall.Circuit}
+    {forms : List Dsig.Compiler.SlabLinElim.PortForm} {kept : Array Nat}
+    (h : laneForm c = some (c3, forms, kept)) {w f : Nat → BitVec 64} (hs : c3.Sat [] w)
+    {pub : List (BitVec 64)} (hp : forms.map (·.eval w f) = pub ++ [1#64]) :
+    ∃ w', c.Sat pub w' := by
+  unfold laneForm at h
+  split at h
+  · rename_i L kept0 he
+    cases hl : Dsig.Compiler.SlabLinElim.lanes (Dsig.Compiler.SlabLinElim.findRoles ⟨L, []⟩)
+        ⟨L, []⟩ with
+    | none => rw [hl] at h; cases h
+    | some q =>
+      obtain ⟨c3', forms', k3⟩ := q
+      rw [hl] at h
+      simp only [Option.map_some, Option.some.injEq, Prod.mk.injEq] at h
+      obtain ⟨rfl, rfl, -⟩ := h
+      have h1 := Dsig.Compiler.SlabLinElim.lanes_sound hl w f hs (pub ++ [1#64]) hp.symm
+      have h2 := (Dsig.Compiler.SlabCall.Circuit.sat_base L _ _).1 h1
+      obtain ⟨pub', w', hp', hc⟩ := (laneElim_isLane he).sound h2
+      obtain ⟨rfl, -⟩ := List.append_inj' hp' rfl
+      exact ⟨w', hc⟩
+  · cases h
+
 /-- The bytes of a lane: the circuit (`SLBC`) and its definitions from its atom words (`SLRN`,
 input `k` the word of atom `k`, taking the `k`-th value the prover is given). -/
 def laneBytes (L : SlabCircuit) (atoms : Nat) : ByteArray × ByteArray :=

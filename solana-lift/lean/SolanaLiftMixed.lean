@@ -1,4 +1,7 @@
 import SolanaLift.Path.RunDump
+import SolanaLift.Path.RunLift
+import SolanaLift.Path.Shape
+import PanZk.Zkvm.LaneBytes
 
 /-!
 `solana-lift-mixed <dir>...` reads the run records `svm-test dump-tx` wrote
@@ -11,6 +14,17 @@ replay stopped or differed, and the cuts over the whole block (templates shared 
 transactions): templates, activations, instructions per template, the fraction of
 instructions in templates activated more than once, hand-off words, table reads and
 writes and input reads per instruction, and multiplies per instruction.
+
+`solana-lift-mixed lift <run.bin>... [--out DIR]` lifts recorded runs as paths
+(`SolanaLift.Path.RunLift`): for each, the program verified as the runtime runs it, the run's
+shape and input space, the layout's known bytes (`Path.Shape.known`, checked against the
+record), the executor's run from `runSt` with the branch directions and address values an
+oracle run took, checked against the record (steps, register 0, units left); then, for runs
+that all take one path of one shape, the conditions, the atoms, `exitSpec`'s circuit
+(`pathCircuit?`), its eliminated lane and its lane form (`laneForm`), with their sizes. These
+are the computations `run_lane` takes as hypotheses (`slots`, `hok`, `ran`, `hc`, `hL`).
+`solana-lift-mixed lift-diff <run.bin>` steps the executor and trjitt's machine side by side
+and prints where they first differ.
 -/
 
 open SolanaLift.Path.RunDump
@@ -62,9 +76,231 @@ def replayTx (dir : System.FilePath) (acc : Replay) (verbose : Bool) :
         r := r'
   return (r, runs, bad, r.whole.tableWrites, r.fn.tableWrites, r.seg.tableWrites)
 
+/-! ## `lift`: a recorded run as a path lane -/
+
+open Trjitt Trjitt.Sbpf Trjitt.Decompile.Sym SolanaLift.Path
+
+def u64At (b : ByteArray) (o : Nat) : Nat :=
+  (List.range 8).foldl (fun x i => x + (b.get! (o + i)).toNat <<< (8 * i)) 0
+
+/-- The layout shape of a run's input space: the aligned serialization, read across the
+address space (each account's data in its own region at the offset the layout gives it). -/
+def layoutOf (space : ByteArray) : Except String SolanaLift.Path.Shape := do
+  let n := u64At space 0
+  let mut pos := 8
+  let mut accts : Array Pos := #[]
+  for _ in [0:n] do
+    let m := space.get! pos
+    let p : Pos := if m == 255 then
+        .acct (space.get! (pos + 1) != 0) (space.get! (pos + 2) != 0) (space.get! (pos + 3) != 0)
+          (u64At space (pos + 80))
+      else .dup m.toNat
+    accts := accts.push p
+    pos := pos + p.size
+  let base : SolanaLift.Path.Shape := { accounts := accts.toList, ixLen := u64At space pos, pointers := false }
+  let ptrs := { base with pointers := true }
+  if space.size == ptrs.size then return ptrs
+  if space.size == base.size then return base
+  throw s!"the space has {space.size} bytes; the layout gives {base.size}, or {ptrs.size} with account pointers"
+
+def taken : Cond → Bool
+  | .jcc _ _ _ _ t => t
+
+def eStr : E → String
+  | .k v => s!"{v}"
+  | .rd w o => s!"rd{w.bytes * 8} {o}"
+  | .byte j => s!"byte {j}"
+  | .var i => s!"var {i}"
+  | .bsel i v => s!"bsel {i} ({eStr v})"
+  | .alu w32 imm op a b =>
+    s!"{reprStr op}{if w32 then "32" else ""}{if imm then "i" else ""} ({eStr a}) ({eStr b})"
+  | .endian k a => s!"{reprStr k} ({eStr a})"
+  | .cat w .. => s!"cat{w.bytes * 8} …"
+
+def condStr : Cond → String
+  | .jcc w32 c a b t =>
+    s!"{if w32 then "jmp32" else "jmp64"} {reprStr c} ({eStr a}) ({eStr b}) taken={t}"
+
+def condHolds (ρ : Env) : Cond → Bool
+  | .jcc w32 jc a b t => evalJcc w32 jc (a.eval ρ) (b.eval ρ) == t
+
+/-- The multiplications and divisions of an expression tree, each node once per occurrence. -/
+partial def mulsOf : E → Nat
+  | .alu _ _ op a b =>
+    (if op == .mul || op == .div || op == .mod || op == .sdiv || op == .smod || op == .uhmul ||
+      op == .shmul then 1 else 0) + mulsOf a + mulsOf b
+  | .bsel _ v | .endian _ v => mulsOf v
+  | .cat _ b0 b1 b2 b3 b4 b5 b6 b7 => [b0, b1, b2, b3, b4, b5, b6, b7].foldl (· + mulsOf ·) 0
+  | _ => 0
+
+/-- What the lift of one run computes: its shape, space, known bytes, path and circuit. -/
+structure Lifted where
+  d : RunDump.Run
+  sh : RunShape
+  space : ByteArray
+  known : List (Nat × UInt8)
+  hints : List Bool
+  gs : List UInt64
+  final : St
+  conds : List Cond
+  P : PathSpec
+  env : Env
+
+def u64Bytes (ws : List UInt64) : ByteArray :=
+  ws.foldl (fun b v => Dsig.Compiler.SlabCircuit.pushU64LE b v.toBitVec) ByteArray.empty
+
+/-- Lift run `d`: evaluate what `run_lane` takes as computations (`slots`, `hok`, `ran`) on it,
+and that its record is the run the path describes (steps, register 0, units left). -/
+def liftOne (d : RunDump.Run) : ExceptT String IO Lifted := do
+  let (image, prog) ← liftExcept (RunDump.program d)
+  unless prog.insns.size == prog.numSlots do throw "slot table size differs from the slot count"
+  unless d.entryPc == prog.entryPc do throw s!"recorded entry {d.entryPc}, program entry {prog.entryPc}"
+  let sh := d.shape image prog
+  let space := d.space
+  unless sh.ok space.size do throw "the shape is not ok (registers, first region, sizes)"
+  for r in d.input, i in [0:d.input.size] do
+    unless (regionOf space (sh.regions[i]!)).data == r.data do throw s!"region {i} overlaps another"
+  let lay ← liftExcept (layoutOf space)
+  let known := lay.known
+  for (j, v) in known do
+    unless space.get! j == v do throw s!"known byte {j} is {space.get! j}, the layout gives {v}"
+  let cx := runCtx image prog sh known
+  let σ0 := runSt prog sh []
+  let budget := d.cu
+  let fuel := d.steps + 16
+  -- The oracle run, one step at a time: the directions of its branches (the conditions a
+  -- branch records) and the address values it took.
+  let isJcc : Option Insn → Bool
+    | some (.jcc64Imm ..) | some (.jcc64Reg ..) | some (.jcc32Imm ..) | some (.jcc32Reg ..) => true
+    | _ => false
+  let oracle : Except String (List Bool × List UInt64) := Id.run do
+    let mut σ := σ0
+    let mut hs : Array Bool := #[]
+    for _ in [0:fuel] do
+      match step cx (some (spaceEnv prog space)) σ [] with
+      | .error e => return .error e
+      | .ok (.exit f, _, _) => return .ok (hs.toList, f.guessed.reverse)
+      | .ok (.next σ', _, cs) =>
+        if isJcc (cx.code.fetch σ.pc) then hs := hs ++ cs.map taken
+        σ := σ'
+    return .error "symbolic fuel exhausted"
+  let (hints, gs) ← match oracle with
+    | .ok r => pure r
+    | .error e =>
+      -- the state where it refused: the run to the last instruction it reached
+      let pcOf (s : String) : Option Nat := ((s.splitOn " at ").getLast?).bind String.toNat?
+      let detail := match pcOf e with
+        | some pc =>
+          match run cx (some (spaceEnv prog space)) (fun p => p == pc) budget fuel σ0 [] [] with
+          | .ok (.next σ, _, _) =>
+            let regs := (List.range 11).map fun r => s!"r{r} = {eStr (σ.regs[r]!)}"
+            s!" after {σ.steps} steps; instruction {reprStr (cx.code.fetch pc)}; " ++ ", ".intercalate regs
+          | _ => ""
+        | none => ""
+      throw s!"the executor refuses the run: {e}{detail}"
+  match run cx none (fun _ => false) budget fuel (runSt prog sh gs) hints [] with
+  | .ok (.exit final, _, conds) =>
+    unless final.steps == d.steps do throw s!"path of {final.steps} steps, the record {d.steps}"
+    unless (final.regs[0]!).eval (spaceEnv prog space) == d.r0 do throw "register 0 differs from the record"
+    unless (d.cu : Int) - final.used == d.cuLeft do throw "units left differ from the record"
+    unless conds.all (condHolds (spaceEnv prog space)) do throw "the run does not take its own path"
+    return { d, sh, space, known, hints, gs, final, conds, P := exitSpec prog.version final conds,
+             env := spaceEnv prog space }
+  | .ok (.next σ, _, _) => throw s!"the run from the hints stopped at pc {σ.pc}"
+  | .error e => throw s!"the run from the hints: {e}"
+
+def liftMain (files : List String) (outDir : Option String) : IO UInt32 := do
+  let mut lifted : Array Lifted := #[]
+  for f in files do
+    let d ← IO.ofExcept (RunDump.Run.parse (← IO.FS.readBinFile f))
+    match ← (liftOne d).run with
+    | .error e => IO.println s!"{f}: {e}"; return 1
+    | .ok L =>
+      let P := L.P
+      IO.println s!"{f}: sBPF v{d.version}, {d.input.size} input regions, {L.known.length} known bytes, {L.final.steps} instructions, {L.conds.length} conditions, units {L.final.used}, register 0 = {eStr (L.final.regs[0]!)} ({d.r0})"
+      lifted := lifted.push L
+  let some L := lifted[0]? | IO.println "no runs"; return 1
+  let P := L.P
+  for M in lifted do
+    unless M.sh == L.sh && M.known == L.known && M.conds == L.conds && M.gs == L.gs &&
+        M.final.regs[0]! == L.final.regs[0]! do
+      IO.println s!"run {M.d.index} of tx {M.d.tx} takes another path or shape than the first"; return 1
+  IO.println s!"{lifted.size} runs take one path of one shape"
+  IO.println s!"address values the path takes: {L.gs}"
+  for x in L.conds.reverse do IO.println s!"  condition {condStr x}"
+  let muls := L.conds.foldl (fun n c => match c with | .jcc _ _ a b _ => n + mulsOf a + mulsOf b) 0
+  IO.println s!"atoms ({P.atoms.length}): {P.atoms.map eStr}"
+  IO.println s!"multiplications or divisions in the conditions: {muls}"
+  for x in P.conds do
+    unless CondSupported P.atoms x do IO.println s!"  condition not lowered: {condStr x}"
+  for e in P.outs do
+    unless Supported P.atoms e do IO.println s!"  output not lowered: {eStr e}"
+  IO.println s!"Ok {P.Ok}, Simple {P.Simple}"
+  let some c := pathCircuit? P | IO.println "the lowering built no circuit"; return 1
+  IO.println s!"circuit: {c.numWords} words, {c.pubIoWords.length} public, {c.andRows.length} AND rows, {c.mulRows.length} multiplication rows"
+  let A := P.atoms.length
+  let plain := withOne c
+  let some (elim, _) := laneElim c | IO.println "linear witness elimination refused the lane"; return 1
+  IO.println s!"eliminated lane: {elim.numWords} words, {elim.pubIoWords.length} public, {elim.andRows.length} AND rows"
+  let some (c3, forms, kept) := laneForm c | IO.println "the lane form was refused"; return 1
+  let nw := forms.countP fun | .word _ => true | _ => false
+  let nc := forms.countP fun | .const _ => true | _ => false
+  IO.println s!"lane form: {c3.base.numWords} words, {c3.base.andRows.length} AND rows, {c3.base.mulRows.length} multiplication rows; {forms.length} port positions: {nw} words, {nc} constants, {forms.length - nw - nc} free values"
+  unless laneOk plain A do IO.println "laneOk fails on the plain lane"; return 1
+  let vals := lifted.toList.map fun M => P.atoms.map fun e => e.eval M.env
+  IO.println s!"register 0 output: {(P.outputs []).getD 0 0#64} (constant outputs have no public word)"
+  if let some dir := outDir then
+    let (slbc, keep, fbytes) := PanZk.Zkvm.LaneBytes.lanesBytes c3 forms kept
+    let stem := s!"{dir}/tx{L.d.tx}_run{L.d.index}"
+    IO.FS.writeBinFile s!"{stem}.slbc" slbc
+    IO.FS.writeBinFile s!"{stem}.keep" keep
+    IO.FS.writeBinFile s!"{stem}.forms" fbytes
+    IO.FS.writeBinFile s!"{stem}.slrn" (laneBytes plain A).2
+    IO.FS.writeBinFile s!"{stem}.lanes"
+      (u64Bytes ([A, lifted.size].map Nat.toUInt64 ++ vals.flatten))
+    IO.println s!"wrote {stem}.slbc, .keep, .forms, .slrn and .lanes"
+  return 0
+
+/-- Step the executor (with the oracle) and trjitt's machine side by side from a run's entry and
+print where their program counters first differ. -/
+def liftDiff (f : String) : IO UInt32 := do
+  let d ← IO.ofExcept (RunDump.Run.parse (← IO.FS.readBinFile f))
+  let (image, prog) ← IO.ofExcept (RunDump.program d)
+  let sh := d.shape image prog
+  let space := d.space
+  let known := (← IO.ofExcept (layoutOf space)).known
+  let cx := runCtx image prog sh known
+  let ρ := spaceEnv prog space
+  let mut σ := runSt prog sh []
+  let mut st := RunDump.entryVm image prog d
+  for i in [0:d.steps + 2] do
+    if σ.pc != st.pc then
+      IO.println s!"step {i}: executor at pc {σ.pc}, machine at pc {st.pc}"; return 1
+    let insn := cx.code.fetch σ.pc
+    match step cx (some ρ) σ [] with
+    | .error e => IO.println s!"step {i} pc {σ.pc}: executor: {e}"; return 1
+    | .ok (.exit _, _, _) => IO.println s!"step {i} pc {σ.pc}: executor exits ({reprStr insn}), frames {σ.frames.size}, machine frames {st.frames.size}"; return 0
+    | .ok (.next σ', _, _) =>
+      match stepInsn prog (fun _ s => .halt .syscallAbort s) st with
+      | .halt c _ => IO.println s!"step {i} pc {st.pc}: machine halts {reprStr c} ({reprStr insn})"; return 0
+      | .cont st' =>
+        for r in [0:11] do
+          if (σ'.regs[r]!).eval ρ != st'.getReg r.toUInt8 then
+            IO.println s!"step {i} pc {σ.pc} ({reprStr insn}): r{r} executor {(σ'.regs[r]!).eval ρ}, machine {st'.getReg r.toUInt8}"; return 1
+        σ := σ'; st := st'
+  return 0
+
 def main (args : List String) : IO UInt32 := do
+  if args.head? == some "lift-diff" then
+    return (← liftDiff (args.getD 1 ""))
+  if args.head? == some "lift" then
+    let rest := args.drop 1
+    let (files, out) := match rest.reverse with
+      | d :: "--out" :: fs => (fs.reverse, some d)
+      | _ => (rest, none)
+    return (← liftMain files out)
   if args.isEmpty then
-    IO.println "usage: solana-lift-mixed <dir>..."; return 2
+    IO.println "usage: solana-lift-mixed <dir>... | solana-lift-mixed lift <run.bin>... [--out DIR]"; return 2
   let mut ok := true
   for a in args do
     let dir : System.FilePath := a
