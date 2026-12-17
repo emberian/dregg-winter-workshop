@@ -11,8 +11,9 @@ next change's address (`orderRows`). This module gives each region its values as
 change's images and address (`termVal`, `liveVal`, `diffVal`, `bor`, `changeVal`, `stepVal`) and
 proves that a trace holding them satisfies the region's rows and compressions.
 
-The values of the compressions' output words are `TreeFill`'s; every other word is a function
-of the images, the address bytes and the accumulator values entering the change.
+The values of the tree's compression outputs are `TreeFill`'s; the packed root words, the
+accumulation's carries and sums (`LatticePack.laneCarry`, `laneSum`) and every other word are
+functions of those, the images, the address bytes and the accumulator words entering the change.
 -/
 
 namespace PanZk.Solana.StepComplete
@@ -32,130 +33,197 @@ abbrev Bytes := List UInt8
 
 /-! ## One term -/
 
+open PanZk.Solana.LatticePack (laneCarry laneSum laneMask accWord laneBlock_complete PInstSat)
+
 theorem term_layout (len b : Nat) :
-    imageBase b = b + constCount + 8 ∧ rootBase len b = imageBase b + len / 4 + 2 ∧
-      rootBase len b + 512 ≤ accBase len b ∧ xconstBase len b = accBase len b + 2048 ∧
-      b + termWords len = xconstBase len b + chunkCount len := by
-  simp only [imageBase, rootBase, levelBase, chunkBase, accBase, xconstBase, termWords, constWords,
+    imageBase b = b ∧ packBase len b = b + len / 4 + 2 ∧ rootBase len b = packBase len b + 13 ∧
+      levelBase len b = rootBase len b + 256 ∧ levelBase len b ≤ accBase len b ∧
+      xconstBase len b = accBase len b + 768 ∧ b + termWords len = xconstBase len b + chunkCount len := by
+  simp only [imageBase, packBase, rootBase, levelBase, chunkBase, accBase, xconstBase, termWords,
     imageWords, compWords]
-  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   all_goals first | omega | trivial
 
-/-- Coordinate `i` of the root output, read from `f`. -/
-def xv (f : Nat → BitVec 64) (n i : Nat) : BitVec 64 := (coordLin n i).eval f
+/-- The constant words at `cb` hold the constants. -/
+structure ConstVals (w : Nat → BitVec 64) (cb : Nat) : Prop where
+  small : ∀ v, v < constCount → w (cb + v) = BitVec.ofNat 64 v
+  ivw : ∀ k, k < 8 → w (cb + constCount + k) = BitVec.ofNat 64 (iv[k]!).toNat
 
-theorem coordLin_congr {v w : Nat → BitVec 64} {n i : Nat} (hi : i < 1024)
-    (h : ∀ k, n ≤ k → k < n + 512 → v k = w k) : (coordLin n i).eval v = (coordLin n i).eval w := by
-  have hx : xofLoc n (i / 32) ((i % 32) / 2) < n + 512 := by unfold xofLoc compWords; omega
-  have hx' : n ≤ xofLoc n (i / 32) ((i % 32) / 2) := by unfold xofLoc; omega
-  unfold coordLin
-  split <;> simp only [eval_word, eval_shift, h _ hx' hx]
+theorem ConstVals.consts {w : Nat → BitVec 64} {cb : Nat} (h : ConstVals w cb) : Consts w cb :=
+  ⟨fun v hv => by rw [h.small v hv, u_ofNat],
+    fun k => by
+      rw [h.ivw k.val k.isLt, u_ofNat, UInt32.ofNat_toNat, getElem!_pos iv k.val k.isLt]
+      rfl⟩
 
-/-- The carry and sum words of the accumulation, from offset `o` of its region. -/
-def accVal (add : Bool) (av : Fin 1024 → BitVec 64) (x : Nat → BitVec 64) (o : Nat) : BitVec 64 :=
-  if h : o / 2 < 1024 then
-    if o % 2 = 0 then accCarry add (av ⟨o / 2, h⟩) (x (o / 2)) else accSum add (av ⟨o / 2, h⟩) (x (o / 2))
-  else 0
+/-- The values of the words a term's root output names. -/
+def termV (fill : Nat → Nat → Nat → Bytes → Nat → BitVec 64) (cb b : Nat) (img : Bytes) : Nat → BitVec 64 :=
+  locVal (fill img.length cb b img) img.length cb b img
 
-theorem accVal_carry (add : Bool) (av : Fin 1024 → BitVec 64) (x : Nat → BitVec 64) (i : Nat)
-    (hi : i < 1024) : accVal add av x (2 * i) = accCarry add (av ⟨i, hi⟩) (x i) := by
-  simp only [accVal, show 2 * i / 2 = i by omega, hi, ↓reduceDIte, show 2 * i % 2 = 0 by omega,
-    ↓reduceIte]
+/-- Root output word `r` of the term. -/
+def rootW (fill : Nat → Nat → Nat → Bytes → Nat → BitVec 64) (cb b : Nat) (img : Bytes) (r : Nat) : BitVec 64 :=
+  rootVals (termV fill cb b img) (termOut img.length cb b) r
 
-theorem accVal_sum (add : Bool) (av : Fin 1024 → BitVec 64) (x : Nat → BitVec 64) (i : Nat)
-    (hi : i < 1024) : accVal add av x (2 * i + 1) = accSum add (av ⟨i, hi⟩) (x i) := by
-  simp only [accVal, show (2 * i + 1) / 2 = i by omega, hi, ↓reduceDIte,
-    show (2 * i + 1) % 2 = 1 by omega, show ¬ (1 = 0) by omega, ↓reduceIte]
-
-/-- The words of the term of the image `img` from `b`, added (`add`) to or subtracted from the
-accumulator values `av`; the compressions' words from `fill`. -/
-def termVal (fill : Nat → Nat → Bytes → Nat → BitVec 64) (b : Nat) (img : Bytes) (add : Bool)
-    (av : Fin 1024 → BitVec 64) (k : Nat) : BitVec 64 :=
-  if k < b + constCount then BitVec.ofNat 64 (k - b)
-  else if k < imageBase b then BitVec.ofNat 64 (iv[k - (b + constCount)]!).toNat
-  else if k ≤ imageBase b + img.length / 4 then ofU (leWord img (k - imageBase b))
-  else if k < rootBase img.length b then ofU (leWord img (img.length / 4))
-  else if k < accBase img.length b then fill img.length b img k
+/-- The words of the term of the image `img` from `b` (constants at `cb`), added (`add`) to or
+subtracted from the accumulator words `av`; the tree's words from `fill`. -/
+def termVal (fill : Nat → Nat → Nat → Bytes → Nat → BitVec 64) (cb b : Nat) (img : Bytes) (add : Bool)
+    (av : Nat → BitVec 64) (k : Nat) : BitVec 64 :=
+  if k ≤ imageBase b + img.length / 4 then ofU (leWord img (k - imageBase b))
+  else if k < packBase img.length b then ofU (leWord img (img.length / 4))
+  else if k < rootBase img.length b then
+    packVals (termV fill cb b img) (termOut img.length cb b) (k - packBase img.length b)
+  else if k < levelBase img.length b then rootW fill cb b img (k - rootBase img.length b)
+  else if k < accBase img.length b then fill img.length cb b img k
+  else if k < accBase img.length b + 256 then
+    laneCarry add (av (k - accBase img.length b)) (rootW fill cb b img (k - accBase img.length b))
+  else if k < accBase img.length b + 512 then
+    laneCarry add (av (k - accBase img.length b - 256)) (rootW fill cb b img (k - accBase img.length b - 256))
+      &&& laneMask
   else if k < xconstBase img.length b then
-    accVal add av (xv (fill img.length b img) (rootBase img.length b)) (k - accBase img.length b)
+    laneSum add (av (k - accBase img.length b - 512)) (rootW fill cb b img (k - accBase img.length b - 512))
   else BitVec.ofNat 64 (k - xconstBase img.length b)
 
-/-- The accumulator values after the term. -/
-def termOut (fill : Nat → Nat → Bytes → Nat → BitVec 64) (b : Nat) (img : Bytes) (add : Bool)
-    (av : Fin 1024 → BitVec 64) : Fin 1024 → BitVec 64 := fun i =>
-  accSum add (av i) (xv (fill img.length b img) (rootBase img.length b) i.val)
+/-- The accumulator words after the term. -/
+def termAfter (fill : Nat → Nat → Nat → Bytes → Nat → BitVec 64) (cb b : Nat) (img : Bytes) (add : Bool)
+    (av : Nat → BitVec 64) : Nat → BitVec 64 := fun r => laneSum add (av r) (rootW fill cb b img r)
 
-/-- **A trace holding a term's values satisfies it**, for compression values `fill` under which
-the term's compressions hold (`hI`). -/
-theorem term_of_val_at (fill : Nat → Nat → Bytes → Nat → BitVec 64) (b : Nat) (img : Bytes) (add : Bool)
-    (A : Nat × Nat) (av : Fin 1024 → BitVec 64) (w : Nat → BitVec 64)
-    (hI : ∀ w : Nat → BitVec 64, TermBase img.length w b img →
-      (∀ k, rootBase img.length b ≤ k → k < accBase img.length b → w k = fill img.length b img k) →
-      ∀ x ∈ termInsts img.length b, InstSat w x)
-    (hv : ∀ k, b ≤ k → k < b + termWords img.length → w k = termVal fill b img add av k)
-    (hA : ∀ i, w (accAt A i) = av i) :
-      (∀ r ∈ termFixed img.length b, r.Sat w) ∧
+/-- **A trace holding a term's values satisfies it**, for tree values `fill` under which the
+term's tree compressions hold (`hI`) and a root output naming only base or tree words (`hloc`). -/
+theorem term_of_val_at (fill : Nat → Nat → Nat → Bytes → Nat → BitVec 64) (cb b : Nat) (img : Bytes)
+    (add : Bool) (A : Nat × Nat) (av : Nat → BitVec 64) (w : Nat → BitVec 64) (hcb : cb + constWords ≤ b)
+    (hI : ∀ w : Nat → BitVec 64, TermBase img.length w cb b img →
+      (∀ k, levelBase img.length b ≤ k → k < accBase img.length b → w k = fill img.length cb b img k) →
+      ∀ x ∈ termInsts img.length cb b, InstSat w x)
+    (hloc : ∀ k ∈ outLocs (termOut img.length cb b),
+      InBase img.length cb b k ∨ (levelBase img.length b ≤ k ∧ k < accBase img.length b))
+    (hc : ConstVals w cb)
+    (hv : ∀ k, b ≤ k → k < b + termWords img.length → w k = termVal fill cb b img add av k)
+    (hA : ∀ r, r < 256 → w (accWord A r) = av r) :
+      (∀ r ∈ termFixed img.length cb b, r.Sat w) ∧
       (∀ r ∈ (termBlock img.length add A b).unrollAnd, r.Sat w) ∧
-      (∀ x ∈ termInsts img.length b, InstSat w x) ∧
-      (∀ i : Fin 1024, w (accAt (sumAcc img.length b) i) = termOut fill b img add av i) ∧
+      (∀ x ∈ termInsts img.length cb b, InstSat w x) ∧
+      (∀ x ∈ termRootInsts img.length cb b, PInstSat w x) ∧
+      (∀ r, r < 256 → w (accWord (sumAcc img.length b) r) = termAfter fill cb b img add av r) ∧
       imageOf w (imageBase b) img.length = img ∧
       ∀ j, j ≤ img.length / 4 → w (imageBase b + j) = ofU (leWord img j) := by
-  obtain ⟨l0, l1, l2, l3, l4⟩ := term_layout img.length b
+  obtain ⟨l0, l1, l2, l3, l4, l5, l6⟩ := term_layout img.length b
   have cc : constCount = 80 := rfl
-  have hw : TermWords img.length w b img := by
-    refine ⟨fun v hv' => ?_, fun k hk => ?_, fun j hj => ?_, ?_, fun t ht => ?_⟩
-    · rw [hv _ (by omega) (by omega), termVal, if_pos (by omega)]; congr 1; omega
-    · rw [hv _ (by omega) (by omega), termVal, if_neg (by omega), if_pos (by omega)]
-      congr 4; omega
-    · rw [hv _ (by omega) (by omega), termVal, if_neg (by omega), if_neg (by omega), if_pos (by omega)]
-      congr 2; omega
-    · rw [hv _ (by omega) (by omega), termVal, if_neg (by omega), if_neg (by omega), if_neg (by omega),
-        if_pos (by omega)]
-    · rw [hv _ (by omega) (by omega), termVal, if_neg (by omega), if_neg (by omega), if_neg (by omega),
-        if_neg (by omega), if_neg (by omega), if_neg (by omega), Nat.add_sub_cancel_left]
-  have tree : ∀ k, rootBase img.length b ≤ k → k < accBase img.length b → w k = fill img.length b img k :=
+  have cw : constWords = 88 := rfl
+  have image : ∀ j, j ≤ img.length / 4 → w (imageBase b + j) = ofU (leWord img j) := fun j hj => by
+    rw [hv _ (by omega) (by omega), termVal, if_pos (by omega), Nat.add_sub_cancel_left]
+  have last : w (imageBase b + img.length / 4 + 1) = ofU (leWord img (img.length / 4)) := by
+    rw [hv _ (by omega) (by omega), termVal, if_neg (by omega), if_pos (by omega)]
+  have ctr : ∀ t, t < chunkCount img.length → w (xconstBase img.length b + t) = BitVec.ofNat 64 t := fun t ht => by
+    rw [hv _ (by omega) (by omega), termVal]
+    simp only [show ¬ (xconstBase img.length b + t ≤ imageBase b + img.length / 4) by omega,
+      show ¬ (xconstBase img.length b + t < packBase img.length b) by omega,
+      show ¬ (xconstBase img.length b + t < rootBase img.length b) by omega,
+      show ¬ (xconstBase img.length b + t < levelBase img.length b) by omega,
+      show ¬ (xconstBase img.length b + t < accBase img.length b) by omega,
+      show ¬ (xconstBase img.length b + t < accBase img.length b + 256) by omega,
+      show ¬ (xconstBase img.length b + t < accBase img.length b + 512) by omega,
+      show ¬ (xconstBase img.length b + t < xconstBase img.length b) by omega, ↓reduceIte,
+      Nat.add_sub_cancel_left]
+  have tree : ∀ k, levelBase img.length b ≤ k → k < accBase img.length b → w k = fill img.length cb b img k :=
     fun k h1 h2 => by
-      rw [hv _ (by omega) (by omega), termVal, if_neg (by omega), if_neg (by omega), if_neg (by omega),
-        if_neg (by omega), if_pos (by omega)]
-  have x : ∀ i, i < 1024 → (coordLin (rootBase img.length b) i).eval w =
-      xv (fill img.length b img) (rootBase img.length b) i := fun i hi =>
-    coordLin_congr hi fun k h1 h2 => tree k h1 (by omega)
-  have acc : ∀ o, o < 2048 → w (accBase img.length b + o) =
-      accVal add av (xv (fill img.length b img) (rootBase img.length b)) o := fun o ho => by
+      rw [hv _ (by omega) (by omega), termVal]
+      simp only [show ¬ (k ≤ imageBase b + img.length / 4) by omega, show ¬ (k < packBase img.length b) by omega,
+        show ¬ (k < rootBase img.length b) by omega, show ¬ (k < levelBase img.length b) by omega, h2, ↓reduceIte]
+  have base : TermBase img.length w cb b img :=
+    ⟨hc.consts, fun j hj => by rw [image j (by omega), u_ofU], fun t ht => by rw [ctr t ht, u_ofNat]⟩
+  have insts := hI w base tree
+  -- the words the root output names
+  have locs : ∀ k ∈ outLocs (termOut img.length cb b), w k = termV fill cb b img k := by
+    intro k hk
+    simp only [termV, locVal]
+    rcases hloc k hk with (c | c | c) | c
+    · rw [if_neg (by omega), baseVal]
+      by_cases s : k < cb + constCount
+      · rw [if_pos ⟨c.1, s⟩]
+        have := hc.small (k - cb) (by omega)
+        rwa [show cb + (k - cb) = k by omega] at this
+      · rw [if_neg (by omega), if_pos ⟨by omega, by omega⟩]
+        have := hc.ivw (k - (cb + constCount)) (by omega)
+        rwa [show cb + constCount + (k - (cb + constCount)) = k by omega] at this
+    · rw [if_neg (by omega), baseVal, if_neg (by omega), if_neg (by omega), if_pos c]
+      have := image (k - imageBase b) (by omega)
+      rwa [Nat.add_sub_cancel' c.1] at this
+    · rw [if_neg (by omega), baseVal, if_neg (by omega), if_neg (by omega), if_neg (by omega)]
+      have := ctr (k - xconstBase img.length b) (by omega)
+      rwa [Nat.add_sub_cancel' c.1] at this
+    · rw [if_pos c]; exact tree k c.1 c.2
+  have pack : ∀ q, q < 13 → w (packBase img.length b + q) =
+      packVals (termV fill cb b img) (termOut img.length cb b) q := fun q hq => by
+    rw [hv _ (by omega) (by omega), termVal, if_neg (by omega), if_neg (by omega), if_pos (by omega),
+      Nat.add_sub_cancel_left]
+  have root : ∀ r, r < 256 → w (rootBase img.length b + r) = rootW fill cb b img r := fun r hr => by
     rw [hv _ (by omega) (by omega), termVal, if_neg (by omega), if_neg (by omega), if_neg (by omega),
-      if_neg (by omega), if_neg (by omega), if_pos (by omega), Nat.add_sub_cancel_left]
-  have hF : ∀ r ∈ termFixed img.length b, r.Sat w := by
+      if_pos (by omega), Nat.add_sub_cancel_left]
+  have rc := root_complete w (termV fill cb b img) cb (packBase img.length b) (rootBase img.length b)
+    (termOut img.length cb b) locs pack root (fun t ht => hc.small t (by omega))
+  have acc : ∀ r, r < 256 →
+      w (accBase img.length b + r) = laneCarry add (av r) (rootW fill cb b img r) ∧
+      w (accBase img.length b + 256 + r) = w (accBase img.length b + r) &&& laneMask ∧
+      w (accBase img.length b + 512 + r) = laneSum add (av r) (rootW fill cb b img r) := fun r hr => by
+    have e0 : w (accBase img.length b + r) = laneCarry add (av r) (rootW fill cb b img r) := by
+      rw [hv _ (by omega) (by omega), termVal]
+      simp only [show ¬ (accBase img.length b + r ≤ imageBase b + img.length / 4) by omega,
+        show ¬ (accBase img.length b + r < packBase img.length b) by omega,
+        show ¬ (accBase img.length b + r < rootBase img.length b) by omega,
+        show ¬ (accBase img.length b + r < levelBase img.length b) by omega,
+        show ¬ (accBase img.length b + r < accBase img.length b) by omega,
+        show accBase img.length b + r < accBase img.length b + 256 by omega, ↓reduceIte,
+        Nat.add_sub_cancel_left]
+    refine ⟨e0, ?_, ?_⟩
+    · rw [e0, hv _ (by omega) (by omega), termVal]
+      simp only [show ¬ (accBase img.length b + 256 + r ≤ imageBase b + img.length / 4) by omega,
+        show ¬ (accBase img.length b + 256 + r < packBase img.length b) by omega,
+        show ¬ (accBase img.length b + 256 + r < rootBase img.length b) by omega,
+        show ¬ (accBase img.length b + 256 + r < levelBase img.length b) by omega,
+        show ¬ (accBase img.length b + 256 + r < accBase img.length b) by omega,
+        show ¬ (accBase img.length b + 256 + r < accBase img.length b + 256) by omega,
+        show accBase img.length b + 256 + r < accBase img.length b + 512 by omega, ↓reduceIte,
+        show accBase img.length b + 256 + r - accBase img.length b - 256 = r by omega]
+    · rw [hv _ (by omega) (by omega), termVal]
+      simp only [show ¬ (accBase img.length b + 512 + r ≤ imageBase b + img.length / 4) by omega,
+        show ¬ (accBase img.length b + 512 + r < packBase img.length b) by omega,
+        show ¬ (accBase img.length b + 512 + r < rootBase img.length b) by omega,
+        show ¬ (accBase img.length b + 512 + r < levelBase img.length b) by omega,
+        show ¬ (accBase img.length b + 512 + r < accBase img.length b) by omega,
+        show ¬ (accBase img.length b + 512 + r < accBase img.length b + 256) by omega,
+        show ¬ (accBase img.length b + 512 + r < accBase img.length b + 512) by omega,
+        show accBase img.length b + 512 + r < xconstBase img.length b by omega, ↓reduceIte,
+        show accBase img.length b + 512 + r - accBase img.length b - 512 = r by omega]
+  have hB := laneBlock_complete add A (rootBase img.length b) (accBase img.length b) w fun r hr => by
+    rw [hA r hr, root r hr]; exact acc r hr
+  have hF : ∀ r ∈ termFixed img.length cb b, r.Sat w := by
     intro r hr
     simp only [termFixed, List.mem_append] at hr
     rcases hr with (hr | hr) | hr
-    · exact constRows_complete b w hw.small hw.ivw r hr
-    · exact maskRows_complete (imageBase b) img w (hw.image _ (Nat.le_refl _)) hw.last r hr
-    · exact xconstRows_complete _ _ w hw.ctr r hr
-  have hB := accBlock_complete add A (rootBase img.length b) (accBase img.length b) w fun i hi => by
-    rw [acc (2 * i) (by omega), show accBase img.length b + 2 * i + 1 = accBase img.length b + (2 * i + 1)
-      by omega, acc (2 * i + 1) (by omega), accVal_carry _ _ _ _ hi, accVal_sum _ _ _ _ hi, hA, x i hi]
-    exact ⟨rfl, rfl⟩
-  refine ⟨hF, hB, hI w hw.base tree, fun i => ?_, imageOf_of w _ img fun j hj => by rw [hw.image j (by omega), u_ofU],
-    hw.image⟩
-  rw [accAt_sumAcc, sumLoc, show accBase img.length b + 2 * i.val + 1 = accBase img.length b + (2 * i.val + 1)
-    by omega, acc _ (by omega), accVal_sum _ _ _ _ i.isLt]
-  rfl
+    · exact maskRows_complete (imageBase b) img w (image _ (Nat.le_refl _)) last r hr
+    · exact xconstRows_complete _ _ w ctr r hr
+    · exact rc.1 r hr
+  refine ⟨hF, hB, insts, rc.2, fun r hr => ?_, imageOf_of w _ img fun j hj => by rw [image j (by omega), u_ofU],
+    image⟩
+  simp only [sumAcc, PanZk.Solana.LatticePack.laneSumAcc, accWord, Nat.one_mul]
+  exact (acc r hr).2.2
 
-/-- **A trace holding a term's values satisfies it**, with `TreeFill`'s compression values. -/
-theorem term_of_val (htree : TreeFill) : ∃ fill : Nat → Nat → Bytes → Nat → BitVec 64,
-    ∀ (b : Nat) (img : Bytes) (add : Bool) (A : Nat × Nat) (av : Fin 1024 → BitVec 64)
-      (w : Nat → BitVec 64), 0 < img.length → img.length ≤ 2 ^ 32 →
-      (∀ k, b ≤ k → k < b + termWords img.length → w k = termVal fill b img add av k) →
-      (∀ i, w (accAt A i) = av i) →
-      (∀ r ∈ termFixed img.length b, r.Sat w) ∧
+/-- **A trace holding a term's values satisfies it**, with `TreeFill`'s tree values. -/
+theorem term_of_val (htree : TreeFill) : ∃ fill : Nat → Nat → Nat → Bytes → Nat → BitVec 64,
+    ∀ (cb b : Nat) (img : Bytes) (add : Bool) (A : Nat × Nat) (av : Nat → BitVec 64)
+      (w : Nat → BitVec 64), 0 < img.length → img.length ≤ 2 ^ 32 → cb + constWords ≤ b → ConstVals w cb →
+      (∀ k, b ≤ k → k < b + termWords img.length → w k = termVal fill cb b img add av k) →
+      (∀ r, r < 256 → w (accWord A r) = av r) →
+      (∀ r ∈ termFixed img.length cb b, r.Sat w) ∧
       (∀ r ∈ (termBlock img.length add A b).unrollAnd, r.Sat w) ∧
-      (∀ x ∈ termInsts img.length b, InstSat w x) ∧
-      (∀ i : Fin 1024, w (accAt (sumAcc img.length b) i) = termOut fill b img add av i) ∧
+      (∀ x ∈ termInsts img.length cb b, InstSat w x) ∧
+      (∀ x ∈ termRootInsts img.length cb b, PInstSat w x) ∧
+      (∀ r, r < 256 → w (accWord (sumAcc img.length b) r) = termAfter fill cb b img add av r) ∧
       imageOf w (imageBase b) img.length = img ∧
       ∀ j, j ≤ img.length / 4 → w (imageBase b + j) = ofU (leWord img j) := by
   obtain ⟨fill, hfill⟩ := htree
-  exact ⟨fill, fun b img add A av w hl hl' hv hA =>
-    term_of_val_at fill b img add A av w (hfill img.length b img hl hl' rfl) hv hA⟩
+  exact ⟨fill, fun cb b img add A av w hl hl' hcb hc hv hA =>
+    term_of_val_at fill cb b img add A av w hcb (hfill img.length cb b img hl hl' rfl hcb).1
+      (hfill img.length cb b img hl hl' rfl hcb).2 hc hv hA⟩
 
 /-! ## The checks of one change -/
 
