@@ -223,21 +223,25 @@ theorem replaySrc_regionId (regionId : Nat) (calls : List (Nat × Bool)) :
 
 /-! ## What a run of word operations establishes -/
 
-/-- The operations of `preOps`. -/
+/-- The operations whose equations `OpSat` states: the word operations, reads,
+traps and calls the replay chain and the driver region use. -/
 def simple : SOp → Bool
-  | .const _ | .xor .. | .and .. | .or .. | .shift .. | .add .. | .ltu .. | .isZero _ | .neZero _ | .bit0 _
-  | .mux .. | .trap _ | .consRead .. | .hashAl .. | .tread .. => true
+  | .const _ | .xor .. | .and .. | .or .. | .not _ | .shift .. | .add .. | .ltu .. | .isZero _ | .neZero _
+  | .bit0 _ | .mux .. | .trap _ | .consRead .. | .hashAl .. | .tread .. | .call .. | .callRow0 .. => true
   | _ => false
 
-/-- The equation an operation at value id `nw` puts on a valuation `w`: its
-output from its operands; for a trap, a clear condition bit; for an enabled
-read, the heap's cell or the table's row; for a permutation, a sponge reply. -/
+/-- The equation an operation at value id `nw` puts on a valuation `w`, with
+`L` a log that extends the run's: its output from its operands; for a trap, a
+clear condition bit; for an enabled read, the heap's cell or the table's row;
+for a permutation, a sponge reply; for an enabled call, a logged call of the
+callee on its arguments whose reply has status `0` and gives the output. -/
 def OpSat (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop)
-    (w : Nat → BitVec 64) (nw : Nat) : SOp → Prop
+    (L : List (Query × Reply)) (w : Nat → BitVec 64) (nw : Nat) : SOp → Prop
   | .const c => w nw = c
   | .xor a b => a < nw → b < nw → w nw = w a ^^^ w b
   | .and a b => a < nw → b < nw → w nw = w a &&& w b
   | .or a b => a < nw → b < nw → w nw = w a ||| w b
+  | .not a => a < nw → w nw = ~~~w a
   | .add a b => a < nw → b < nw → w nw = w a + w b
   | .shift a op => a < nw → w nw = op.eval (w a)
   | .ltu a b => a < nw → b < nw → w nw = maskOf (decide ((w a).toNat < (w b).toNat))
@@ -253,6 +257,12 @@ def OpSat (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 6
   | .tread c key tbl _ n => c < nw → key < nw → (w c).getLsbD 0 = true →
       ∃ j < (normTbl n tbl).length, w key = BitVec.ofNat 64 j ∧
         ∀ i < n, w (nw + i) = ((normTbl n tbl).getD j []).getD i 0#64
+  | .call c k a0 a1 cs _ => c < nw → k < nw → a0 < nw → a1 < nw → (∀ i ∈ cs, i < nw) →
+      (w c).getLsbD 0 = true → ∃ f rep, (Query.call (w k) (w a0) (w a1) f (cs.map w), rep) ∈ L ∧
+        rep.getD 2 0#64 = 0#64 ∧ w nw = rep.getD 0 0#64
+  | .callRow0 c src a0 a1 cs => c < nw → a0 < nw → a1 < nw → (∀ i ∈ cs, i < nw) →
+      (w c).getLsbD 0 = true → ∃ f rep, (Query.call (BitVec.ofNat 64 src) (w a0) (w a1) f (cs.map w), rep) ∈ L ∧
+        rep.getD 2 0#64 = 0#64 ∧ w nw = rep.getD 0 0#64
   | _ => True
 
 def outsSum : List SOp → Nat
@@ -261,9 +271,9 @@ def outsSum : List SOp → Nat
 
 /-- Every operation's equation, the first at value id `nw`. -/
 def OpsSat (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop)
-    (w : Nat → BitVec 64) : Nat → List SOp → Prop
+    (L : List (Query × Reply)) (w : Nat → BitVec 64) : Nat → List SOp → Prop
   | _, [] => True
-  | nw, op :: rest => OpSat heap sponge w nw op ∧ OpsSat heap sponge w (nw + op.outs) rest
+  | nw, op :: rest => OpSat heap sponge L w nw op ∧ OpsSat heap sponge L w (nw + op.outs) rest
 
 theorem pushAll_nil (es : ESt) : es.pushAll [] = es := by
   cases es
@@ -274,210 +284,249 @@ theorem getD_map_range {α : Type} (f : Nat → α) (d : α) (n i : Nat) (h : i 
   rw [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range h]
   rfl
 
-/-- The facts of one step that extends a state `e'` (the state after the
-step's effect) by the values `L`. -/
+/-- The facts of one step whose effect gives the state `e'`, which is then
+extended by the values `V`. -/
 theorem push_facts (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop)
-    (es e' : ESt) (xs : List BinExt320) (p : ESt × List BinExt320) (L : List (BitVec 64)) (n : Nat)
-    (P : (Nat → BitVec 64) → Prop)
-    (hp : p = (e'.pushAll L, xs)) (hn : L.length = n) (hv : e'.vals = es.vals) (hf : e'.fuel = es.fuel)
-    (hc : e'.log.filterMap callRec = es.log.filterMap callRec)
+    (es e' : ESt) (xs : List BinExt320) (p : ESt × List BinExt320) (V : List (BitVec 64)) (n : Nat)
+    (P : List (Query × Reply) → (Nat → BitVec 64) → Prop)
+    (hp : p = (e'.pushAll V, xs)) (hn : V.length = n) (hv : e'.vals = es.vals) (hl : es.log <+: e'.log)
     (hP : e'.status = 0#64 → (∀ q ∈ e'.log, ReplyOk heap sponge q) →
-      es.status = 0#64 ∧ (∀ q ∈ es.log, ReplyOk heap sponge q) ∧
-      ∀ w : Nat → BitVec 64, (∀ a < es.vals.length, w a = es.v a) →
-        (∀ k < L.length, w (es.vals.length + k) = L.getD k 0#64) → P w) :
+      es.status = 0#64 ∧ ∀ L, e'.log <+: L → ∀ w : Nat → BitVec 64, (∀ a < es.vals.length, w a = es.v a) →
+        (∀ k < V.length, w (es.vals.length + k) = V.getD k 0#64) → P L w) :
     p.2 = xs ∧ p.1.vals.length = es.vals.length + n ∧ (∀ i < es.vals.length, p.1.v i = es.v i) ∧
-    p.1.fuel = es.fuel ∧ p.1.log.filterMap callRec = es.log.filterMap callRec ∧
+    es.log <+: p.1.log ∧
     (p.1.status = 0#64 → (∀ q ∈ p.1.log, ReplyOk heap sponge q) →
       es.status = 0#64 ∧ (∀ q ∈ es.log, ReplyOk heap sponge q) ∧
-      ∀ w : Nat → BitVec 64, (∀ i < p.1.vals.length, w i = p.1.v i) → P w) := by
+      ∀ L, p.1.log <+: L → ∀ w : Nat → BitVec 64, (∀ i < p.1.vals.length, w i = p.1.v i) → P L w) := by
   subst hp hn
-  have hlen : (e'.pushAll L).vals.length = es.vals.length + L.length := by
+  have hlen : (e'.pushAll V).vals.length = es.vals.length + V.length := by
     rw [pushAll_vals, List.length_append, hv]
-  have hold : ∀ i < es.vals.length, (e'.pushAll L).v i = es.v i := fun i hi => by
+  have hold : ∀ i < es.vals.length, (e'.pushAll V).v i = es.v i := fun i hi => by
     rw [v_pushAll_old _ _ _ (hv ▸ hi)]
     simp only [ESt.v, hv]
-  refine ⟨rfl, hlen, hold, hf, hc, fun hst hlog => ?_⟩
-  obtain ⟨h1, h2, h3⟩ := hP hst hlog
-  refine ⟨h1, h2, fun w hw => h3 w (fun a ha => ?_) (fun k hk => ?_)⟩
+  refine ⟨rfl, hlen, hold, hl, fun hst hlog => ?_⟩
+  obtain ⟨h1, h3⟩ := hP hst hlog
+  refine ⟨h1, fun q hq => hlog q (hl.subset hq), fun L hL w hw => h3 L hL w (fun a ha => ?_) (fun k hk => ?_)⟩
   · rw [hw a (by rw [hlen]; omega), hold a ha]
   · rw [hw _ (by rw [hlen]; omega), ← hv]
-    exact v_pushAll_new e' L k
+    exact v_pushAll_new e' V k
 
-theorem trapOp_fuel (en : Bool) (es : ESt) : (trapOp en es).fuel = es.fuel := by
-  cases en <;> rfl
+theorem runs_status (es : ESt) (c : BitVec 64) (h : es.runs c = true) : es.status = 0#64 := by
+  simp only [ESt.runs, Bool.and_eq_true, decide_eq_true_eq] at h
+  exact h.1
 
-/-- **One word operation.** It appends `op.outs` values and keeps the earlier
-ones, the field values, the fuel and the logged calls; if the status after it
-is `0` and the log is allowed, the same held before it and every valuation that
-agrees with the values after it satisfies the operation's equation. -/
+theorem runs_of_bit (es : ESt) (c : BitVec 64) (hs : es.status = 0#64) (hb : c.getLsbD 0 = true) :
+    es.runs c = true := by
+  simp only [ESt.runs, hs, decide_true, Bool.true_and, hb]
+
+/-- **One operation.** It appends `op.outs` values, keeps the earlier ones and
+the field values, and extends the log; if the status after it is `0` and the
+log is allowed, the same held before it, and every valuation that agrees with
+the values after it satisfies the operation's equation against every log that
+extends the one after it. -/
 theorem step_sat (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop)
     (op : SOp) (hs : simple op = true) (es : ESt) (xs : List BinExt320) :
     (estepX (es, xs) op).2 = xs ∧
     (estepX (es, xs) op).1.vals.length = es.vals.length + op.outs ∧
     (∀ i < es.vals.length, (estepX (es, xs) op).1.v i = es.v i) ∧
-    (estepX (es, xs) op).1.fuel = es.fuel ∧
-    (estepX (es, xs) op).1.log.filterMap callRec = es.log.filterMap callRec ∧
+    es.log <+: (estepX (es, xs) op).1.log ∧
     ((estepX (es, xs) op).1.status = 0#64 → (∀ q ∈ (estepX (es, xs) op).1.log, ReplyOk heap sponge q) →
       es.status = 0#64 ∧ (∀ q ∈ es.log, ReplyOk heap sponge q) ∧
-      ∀ w : Nat → BitVec 64, (∀ i < (estepX (es, xs) op).1.vals.length, w i = (estepX (es, xs) op).1.v i) →
-        OpSat heap sponge w es.vals.length op) := by
+      ∀ L, (estepX (es, xs) op).1.log <+: L → ∀ w : Nat → BitVec 64,
+        (∀ i < (estepX (es, xs) op).1.vals.length, w i = (estepX (es, xs) op).1.v i) →
+        OpSat heap sponge L w es.vals.length op) := by
   cases op with
   | const c =>
-    exact push_facts heap sponge es es xs _ [c] 1 (fun w => OpSat heap sponge w es.vals.length (.const c))
-      rfl rfl rfl rfl rfl (fun hst hlog => ⟨hst, hlog, fun w _ hnew => hnew 0 Nat.zero_lt_one⟩)
+    exact push_facts heap sponge es es xs _ [c] 1 (fun L w => OpSat heap sponge L w es.vals.length (.const c))
+      rfl rfl rfl (List.prefix_refl _) (fun hst _ => ⟨hst, fun _ _ w _ hnew => hnew 0 Nat.zero_lt_one⟩)
   | xor a b =>
     exact push_facts heap sponge es es xs _ [es.v a ^^^ es.v b] 1
-      (fun w => OpSat heap sponge w es.vals.length (.xor a b)) rfl rfl rfl rfl rfl
-      (fun hst hlog => ⟨hst, hlog, fun w hold hnew ha hb => by
+      (fun L w => OpSat heap sponge L w es.vals.length (.xor a b)) rfl rfl rfl (List.prefix_refl _)
+      (fun hst _ => ⟨hst, fun _ _ w hold hnew ha hb => by
         rw [hold a ha, hold b hb]; exact hnew 0 Nat.zero_lt_one⟩)
   | and a b =>
     exact push_facts heap sponge es es xs _ [es.v a &&& es.v b] 1
-      (fun w => OpSat heap sponge w es.vals.length (.and a b)) rfl rfl rfl rfl rfl
-      (fun hst hlog => ⟨hst, hlog, fun w hold hnew ha hb => by
+      (fun L w => OpSat heap sponge L w es.vals.length (.and a b)) rfl rfl rfl (List.prefix_refl _)
+      (fun hst _ => ⟨hst, fun _ _ w hold hnew ha hb => by
         rw [hold a ha, hold b hb]; exact hnew 0 Nat.zero_lt_one⟩)
   | or a b =>
     exact push_facts heap sponge es es xs _ [es.v a ||| es.v b] 1
-      (fun w => OpSat heap sponge w es.vals.length (.or a b)) rfl rfl rfl rfl rfl
-      (fun hst hlog => ⟨hst, hlog, fun w hold hnew ha hb => by
+      (fun L w => OpSat heap sponge L w es.vals.length (.or a b)) rfl rfl rfl (List.prefix_refl _)
+      (fun hst _ => ⟨hst, fun _ _ w hold hnew ha hb => by
         rw [hold a ha, hold b hb]; exact hnew 0 Nat.zero_lt_one⟩)
+  | not a =>
+    exact push_facts heap sponge es es xs _ [~~~es.v a] 1
+      (fun L w => OpSat heap sponge L w es.vals.length (.not a)) rfl rfl rfl (List.prefix_refl _)
+      (fun hst _ => ⟨hst, fun _ _ w hold hnew ha => by
+        rw [hold a ha]; exact hnew 0 Nat.zero_lt_one⟩)
   | add a b =>
     exact push_facts heap sponge es es xs _ [es.v a + es.v b] 1
-      (fun w => OpSat heap sponge w es.vals.length (.add a b)) rfl rfl rfl rfl rfl
-      (fun hst hlog => ⟨hst, hlog, fun w hold hnew ha hb => by
+      (fun L w => OpSat heap sponge L w es.vals.length (.add a b)) rfl rfl rfl (List.prefix_refl _)
+      (fun hst _ => ⟨hst, fun _ _ w hold hnew ha hb => by
         rw [hold a ha, hold b hb]; exact hnew 0 Nat.zero_lt_one⟩)
   | shift a sop =>
     exact push_facts heap sponge es es xs _ [sop.eval (es.v a)] 1
-      (fun w => OpSat heap sponge w es.vals.length (.shift a sop)) rfl rfl rfl rfl rfl
-      (fun hst hlog => ⟨hst, hlog, fun w hold hnew ha => by
+      (fun L w => OpSat heap sponge L w es.vals.length (.shift a sop)) rfl rfl rfl (List.prefix_refl _)
+      (fun hst _ => ⟨hst, fun _ _ w hold hnew ha => by
         rw [hold a ha]; exact hnew 0 Nat.zero_lt_one⟩)
   | ltu a b =>
     exact push_facts heap sponge es es xs _ [maskOf (decide ((es.v a).toNat < (es.v b).toNat))] 1
-      (fun w => OpSat heap sponge w es.vals.length (.ltu a b)) rfl rfl rfl rfl rfl
-      (fun hst hlog => ⟨hst, hlog, fun w hold hnew ha hb => by
+      (fun L w => OpSat heap sponge L w es.vals.length (.ltu a b)) rfl rfl rfl (List.prefix_refl _)
+      (fun hst _ => ⟨hst, fun _ _ w hold hnew ha hb => by
         rw [hold a ha, hold b hb]; exact hnew 0 Nat.zero_lt_one⟩)
   | isZero a =>
     exact push_facts heap sponge es es xs _ [maskOf (decide (es.v a = 0#64))] 1
-      (fun w => OpSat heap sponge w es.vals.length (.isZero a)) rfl rfl rfl rfl rfl
-      (fun hst hlog => ⟨hst, hlog, fun w hold hnew ha => by
+      (fun L w => OpSat heap sponge L w es.vals.length (.isZero a)) rfl rfl rfl (List.prefix_refl _)
+      (fun hst _ => ⟨hst, fun _ _ w hold hnew ha => by
         rw [hold a ha]; exact hnew 0 Nat.zero_lt_one⟩)
   | neZero a =>
     exact push_facts heap sponge es es xs _ [maskOf (decide (es.v a ≠ 0#64))] 1
-      (fun w => OpSat heap sponge w es.vals.length (.neZero a)) rfl rfl rfl rfl rfl
-      (fun hst hlog => ⟨hst, hlog, fun w hold hnew ha => by
+      (fun L w => OpSat heap sponge L w es.vals.length (.neZero a)) rfl rfl rfl (List.prefix_refl _)
+      (fun hst _ => ⟨hst, fun _ _ w hold hnew ha => by
         rw [hold a ha]; exact hnew 0 Nat.zero_lt_one⟩)
   | bit0 a =>
     exact push_facts heap sponge es es xs _ [maskOf ((es.v a).getLsbD 0)] 1
-      (fun w => OpSat heap sponge w es.vals.length (.bit0 a)) rfl rfl rfl rfl rfl
-      (fun hst hlog => ⟨hst, hlog, fun w hold hnew ha => by
+      (fun L w => OpSat heap sponge L w es.vals.length (.bit0 a)) rfl rfl rfl (List.prefix_refl _)
+      (fun hst _ => ⟨hst, fun _ _ w hold hnew ha => by
         rw [hold a ha]; exact hnew 0 Nat.zero_lt_one⟩)
   | mux m t f =>
     exact push_facts heap sponge es es xs _ [if (es.v m).getLsbD 0 then es.v t else es.v f] 1
-      (fun w => OpSat heap sponge w es.vals.length (.mux m t f)) rfl rfl rfl rfl rfl
-      (fun hst hlog => ⟨hst, hlog, fun w hold hnew hm ht hf => by
+      (fun L w => OpSat heap sponge L w es.vals.length (.mux m t f)) rfl rfl rfl (List.prefix_refl _)
+      (fun hst _ => ⟨hst, fun _ _ w hold hnew hm ht hf => by
         rw [hold m hm, hold t ht, hold f hf]; exact hnew 0 Nat.zero_lt_one⟩)
   | trap c =>
     refine push_facts heap sponge es (trapOp (es.runs (es.v c)) es) xs _ [] 0
-      (fun w => OpSat heap sponge w es.vals.length (.trap c)) ?_ rfl (trapOp_vals _ _) (trapOp_fuel _ _)
-      (by rw [trapOp_log]) (fun hst hlog => ?_)
+      (fun L w => OpSat heap sponge L w es.vals.length (.trap c)) ?_ rfl (trapOp_vals _ _)
+      (by rw [trapOp_log]; exact List.prefix_refl _) (fun hst _ => ?_)
     · rw [pushAll_nil]; rfl
     · obtain ⟨hen, hst0⟩ := trapOp_status_zero _ _ hst
-      rw [trapOp_log] at hlog
-      refine ⟨hst0, hlog, fun w hold _ hc => ?_⟩
+      refine ⟨hst0, fun _ _ w hold _ hc => ?_⟩
       rw [hold c hc]
       simpa only [ESt.runs, hst0, decide_true, Bool.true_and] using hen
   | consRead c p =>
     by_cases hen : es.runs (es.v c) = true
     · refine push_facts heap sponge es (es.ask (.read (es.v p))) xs _
         [es.reply.getD 0 0#64, es.reply.getD 1 0#64] 2
-        (fun w => OpSat heap sponge w es.vals.length (.consRead c p)) ?_ rfl rfl rfl ?_ (fun hst hlog => ?_)
+        (fun L w => OpSat heap sponge L w es.vals.length (.consRead c p)) ?_ rfl rfl (List.prefix_append _ _)
+        (fun hst hlog => ?_)
       · show (readOp (es.runs (es.v c)) (es.v p) es, xs) = _
         rw [hen]; rfl
-      · show (es.log ++ [(Query.read (es.v p), es.reply)]).filterMap callRec = _
-        rw [List.filterMap_append]
-        exact List.append_nil _
       · have hr : es.reply = [(heap (es.v p)).1, (heap (es.v p)).2] :=
           hlog (.read (es.v p), es.reply) (List.mem_append_right _ (List.mem_singleton.mpr rfl))
-        refine ⟨hst, fun q hq => hlog q (List.mem_append_left _ hq), fun w hold hnew _ hp _ => ?_⟩
+        refine ⟨hst, fun _ _ w hold hnew _ hp _ => ?_⟩
         have h0 := hnew 0 Nat.zero_lt_two
         have h1 := hnew 1 Nat.one_lt_two
         rw [hr] at h0 h1
         rw [hold p hp]
         exact ⟨h0, h1⟩
     · refine push_facts heap sponge es es xs _ [0#64, 0#64] 2
-        (fun w => OpSat heap sponge w es.vals.length (.consRead c p)) ?_ rfl rfl rfl rfl (fun hst hlog => ?_)
+        (fun L w => OpSat heap sponge L w es.vals.length (.consRead c p)) ?_ rfl rfl (List.prefix_refl _)
+        (fun hst _ => ⟨hst, fun _ _ w hold _ hc _ hbit => ?_⟩)
       · show (readOp (es.runs (es.v c)) (es.v p) es, xs) = _
         rw [Bool.not_eq_true] at hen
         rw [hen]; rfl
-      · refine ⟨hst, hlog, fun w hold _ hc _ hbit => ?_⟩
-        rw [hold c hc] at hbit
-        exact absurd (by simp only [ESt.runs, hst, decide_true, Bool.true_and, hbit]) hen
+      · rw [hold c hc] at hbit
+        exact absurd (runs_of_bit es _ hst hbit) hen
   | hashAl ins nout =>
     refine push_facts heap sponge es (es.ask (.hash (ins.map es.v))) xs _
       ((List.range nout).map fun i => es.reply.getD i 0#64) nout
-      (fun w => OpSat heap sponge w es.vals.length (.hashAl ins nout)) rfl
-      (by rw [List.length_map, List.length_range]) rfl rfl ?_ (fun hst hlog => ?_)
-    · show (es.log ++ [(Query.hash (ins.map es.v), es.reply)]).filterMap callRec = _
-      rw [List.filterMap_append]
-      exact List.append_nil _
-    · have hr : sponge (ins.map es.v ++ es.reply) :=
-        hlog (.hash (ins.map es.v), es.reply) (List.mem_append_right _ (List.mem_singleton.mpr rfl))
-      refine ⟨hst, fun q hq => hlog q (List.mem_append_left _ hq), fun w hold hnew hins => ⟨es.reply, ?_, ?_⟩⟩
-      · rw [List.map_congr_left (fun i hi => hold i (hins i hi))]
-        exact hr
-      · intro i hi
-        rw [hnew i (by rw [List.length_map, List.length_range]; exact hi), getD_map_range _ _ _ _ hi]
+      (fun L w => OpSat heap sponge L w es.vals.length (.hashAl ins nout)) rfl
+      (by rw [List.length_map, List.length_range]) rfl (List.prefix_append _ _) (fun hst hlog => ?_)
+    have hr : sponge (ins.map es.v ++ es.reply) :=
+      hlog (.hash (ins.map es.v), es.reply) (List.mem_append_right _ (List.mem_singleton.mpr rfl))
+    refine ⟨hst, fun _ _ w hold hnew hins => ⟨es.reply, ?_, ?_⟩⟩
+    · rw [List.map_congr_left (fun i hi => hold i (hins i hi))]
+      exact hr
+    · intro i hi
+      rw [hnew i (by rw [List.length_map, List.length_range]; exact hi), getD_map_range _ _ _ _ hi]
   | tread c key tbl pos n =>
     by_cases hen : es.runs (es.v c) = true
     · refine push_facts heap sponge es (es.ask (.table (normTbl n tbl) (es.v key))) xs _
         ((List.range n).map fun i => es.reply.getD i 0#64) n
-        (fun w => OpSat heap sponge w es.vals.length (.tread c key tbl pos n)) ?_
-        (by rw [List.length_map, List.length_range]) rfl rfl ?_ (fun hst hlog => ?_)
+        (fun L w => OpSat heap sponge L w es.vals.length (.tread c key tbl pos n)) ?_
+        (by rw [List.length_map, List.length_range]) rfl (List.prefix_append _ _) (fun hst hlog => ?_)
       · show (treadOp (es.runs (es.v c)) (normTbl n tbl) (es.v key) n es, xs) = _
         rw [hen]; rfl
-      · show (es.log ++ [(Query.table (normTbl n tbl) (es.v key), es.reply)]).filterMap callRec = _
-        rw [List.filterMap_append]
-        exact List.append_nil _
       · obtain ⟨j, hj, hkey, hr⟩ : ∃ j < (normTbl n tbl).length, es.v key = BitVec.ofNat 64 j ∧
             es.reply = (normTbl n tbl).getD j [] :=
           hlog (.table (normTbl n tbl) (es.v key), es.reply)
             (List.mem_append_right _ (List.mem_singleton.mpr rfl))
-        refine ⟨hst, fun q hq => hlog q (List.mem_append_left _ hq), fun w hold hnew _ hk _ =>
-          ⟨j, hj, by rw [hold key hk]; exact hkey, fun i hi => ?_⟩⟩
+        refine ⟨hst, fun _ _ w hold hnew _ hk _ => ⟨j, hj, by rw [hold key hk]; exact hkey, fun i hi => ?_⟩⟩
         rw [hnew i (by rw [List.length_map, List.length_range]; exact hi), getD_map_range _ _ _ _ hi, hr]
     · refine push_facts heap sponge es es xs _ ((List.range n).map fun _ => 0#64) n
-        (fun w => OpSat heap sponge w es.vals.length (.tread c key tbl pos n)) ?_
-        (by rw [List.length_map, List.length_range]) rfl rfl rfl (fun hst hlog => ?_)
+        (fun L w => OpSat heap sponge L w es.vals.length (.tread c key tbl pos n)) ?_
+        (by rw [List.length_map, List.length_range]) rfl (List.prefix_refl _)
+        (fun hst _ => ⟨hst, fun _ _ w hold _ hc _ hbit => ?_⟩)
       · show (treadOp (es.runs (es.v c)) (normTbl n tbl) (es.v key) n es, xs) = _
         rw [Bool.not_eq_true] at hen
         rw [hen]; rfl
-      · refine ⟨hst, hlog, fun w hold _ hc _ hbit => ?_⟩
-        rw [hold c hc] at hbit
-        exact absurd (by simp only [ESt.runs, hst, decide_true, Bool.true_and, hbit]) hen
+      · rw [hold c hc] at hbit
+        exact absurd (runs_of_bit es _ hst hbit) hen
+  | call c k a0 a1 cs adj =>
+    by_cases hen : es.runs (es.v c) = true
+    · refine push_facts heap sponge es
+        ({ es.ask (.call (es.v k) (es.v a0) (es.v a1) es.fuel (cs.map es.v)) with
+          fuel := es.reply.getD 1 0#64, status := es.reply.getD 2 0#64 } : ESt) xs _ [es.reply.getD 0 0#64] 1
+        (fun L w => OpSat heap sponge L w es.vals.length (.call c k a0 a1 cs adj)) ?_ rfl rfl
+        (List.prefix_append _ _) (fun hst _ => ⟨runs_status es _ hen, fun L hL w hold hnew _ hk ha0 ha1 hcs _ =>
+          ⟨es.fuel, es.reply, ?_, hst, hnew 0 Nat.zero_lt_one⟩⟩)
+      · show (callOp (es.runs (es.v c)) (es.v k) (es.v a0) (es.v a1) (cs.map es.v) es, xs) = _
+        rw [hen]; rfl
+      · rw [hold k hk, hold a0 ha0, hold a1 ha1, List.map_congr_left (fun i hi => hold i (hcs i hi))]
+        exact hL.subset (List.mem_append_right _ (List.mem_singleton.mpr rfl))
+    · refine push_facts heap sponge es es xs _ [0#64] 1
+        (fun L w => OpSat heap sponge L w es.vals.length (.call c k a0 a1 cs adj)) ?_ rfl rfl (List.prefix_refl _)
+        (fun hst _ => ⟨hst, fun _ _ w hold _ hc _ _ _ _ hbit => ?_⟩)
+      · show (callOp (es.runs (es.v c)) (es.v k) (es.v a0) (es.v a1) (cs.map es.v) es, xs) = _
+        rw [Bool.not_eq_true] at hen
+        rw [hen]; rfl
+      · rw [hold c hc] at hbit
+        exact absurd (runs_of_bit es _ hst hbit) hen
+  | callRow0 c src a0 a1 cs =>
+    by_cases hen : es.runs (es.v c) = true
+    · refine push_facts heap sponge es
+        ({ es.ask (.call (BitVec.ofNat 64 src) (es.v a0) (es.v a1) es.fuel (cs.map es.v)) with
+          fuel := es.reply.getD 1 0#64, status := es.reply.getD 2 0#64 } : ESt) xs _ [es.reply.getD 0 0#64] 1
+        (fun L w => OpSat heap sponge L w es.vals.length (.callRow0 c src a0 a1 cs)) ?_ rfl rfl
+        (List.prefix_append _ _) (fun hst _ => ⟨runs_status es _ hen, fun L hL w hold hnew _ ha0 ha1 hcs _ =>
+          ⟨es.fuel, es.reply, ?_, hst, hnew 0 Nat.zero_lt_one⟩⟩)
+      · show (callOp (es.runs (es.v c)) (BitVec.ofNat 64 src) (es.v a0) (es.v a1) (cs.map es.v) es, xs) = _
+        rw [hen]; rfl
+      · rw [hold a0 ha0, hold a1 ha1, List.map_congr_left (fun i hi => hold i (hcs i hi))]
+        exact hL.subset (List.mem_append_right _ (List.mem_singleton.mpr rfl))
+    · refine push_facts heap sponge es es xs _ [0#64] 1
+        (fun L w => OpSat heap sponge L w es.vals.length (.callRow0 c src a0 a1 cs)) ?_ rfl rfl
+        (List.prefix_refl _) (fun hst _ => ⟨hst, fun _ _ w hold _ hc _ _ _ hbit => ?_⟩)
+      · show (callOp (es.runs (es.v c)) (BitVec.ofNat 64 src) (es.v a0) (es.v a1) (cs.map es.v) es, xs) = _
+        rw [Bool.not_eq_true] at hen
+        rw [hen]; rfl
+      · rw [hold c hc] at hbit
+        exact absurd (runs_of_bit es _ hst hbit) hen
   | _ => exact absurd hs Bool.false_ne_true
 
-/-- **A run of word operations.** The structural facts of `step_sat` for the
-whole list; and if the status after the run is `0` and the log is allowed, the
-same held before it and the final values satisfy every operation's equation. -/
+/-- **A run of operations.** The structural facts of `step_sat` for the whole
+list; and if the status after the run is `0` and the log is allowed, the same
+held before it and the final values satisfy every operation's equation against
+the final log. -/
 theorem run_sat (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop) :
     ∀ (ops : List SOp), ops.all simple = true → ∀ (es : ESt) (xs : List BinExt320),
       (ops.foldl estepX (es, xs)).2 = xs ∧
       (ops.foldl estepX (es, xs)).1.vals.length = es.vals.length + outsSum ops ∧
       (∀ i < es.vals.length, (ops.foldl estepX (es, xs)).1.v i = es.v i) ∧
-      (ops.foldl estepX (es, xs)).1.fuel = es.fuel ∧
-      (ops.foldl estepX (es, xs)).1.log.filterMap callRec = es.log.filterMap callRec ∧
+      es.log <+: (ops.foldl estepX (es, xs)).1.log ∧
       ((ops.foldl estepX (es, xs)).1.status = 0#64 →
         (∀ q ∈ (ops.foldl estepX (es, xs)).1.log, ReplyOk heap sponge q) →
         es.status = 0#64 ∧ (∀ q ∈ es.log, ReplyOk heap sponge q) ∧
-        OpsSat heap sponge (ops.foldl estepX (es, xs)).1.v es.vals.length ops)
-  | [], _, es, xs => ⟨rfl, rfl, fun _ _ => rfl, rfl, rfl, fun hst hlog => ⟨hst, hlog, trivial⟩⟩
+        OpsSat heap sponge (ops.foldl estepX (es, xs)).1.log (ops.foldl estepX (es, xs)).1.v es.vals.length ops)
+  | [], _, es, xs => ⟨rfl, rfl, fun _ _ => rfl, List.prefix_refl _, fun hst hlog => ⟨hst, hlog, trivial⟩⟩
   | op :: rest, hall, es, xs => by
     rw [List.all_cons, Bool.and_eq_true] at hall
-    obtain ⟨h2, hlen, hold, hfuel, hcalls, hcond⟩ := step_sat heap sponge op hall.1 es xs
+    obtain ⟨h2, hlen, hold, hpre, hcond⟩ := step_sat heap sponge op hall.1 es xs
     obtain ⟨e1, he1⟩ : ∃ e1, estepX (es, xs) op = (e1, xs) := ⟨_, Prod.ext rfl h2⟩
-    simp only [he1] at hlen hold hfuel hcalls hcond
-    obtain ⟨i2, ilen, iold, ifuel, icalls, icond⟩ := run_sat heap sponge rest hall.2 e1 xs
+    simp only [he1] at hlen hold hpre hcond
+    obtain ⟨i2, ilen, iold, ipre, icond⟩ := run_sat heap sponge rest hall.2 e1 xs
     rw [List.foldl_cons, he1]
-    refine ⟨i2, ?_, fun i hi => ?_, ifuel.trans hfuel, icalls.trans hcalls, fun hst hlog => ?_⟩
+    refine ⟨i2, ?_, fun i hi => ?_, hpre.trans ipre, fun hst hlog => ?_⟩
     · rw [ilen, hlen]
       show _ = es.vals.length + (op.outs + outsSum rest)
       omega
@@ -486,8 +535,7 @@ theorem run_sat (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (Bi
     · obtain ⟨s1, l1, sat1⟩ := icond hst hlog
       obtain ⟨s0, l0, sat0⟩ := hcond s1 l1
       rw [hlen] at sat1
-      exact ⟨s0, l0, sat0 _ iold, sat1⟩
-
+      exact ⟨s0, l0, sat0 _ ipre _ iold, sat1⟩
 
 /-! ## Reading the equations of a row -/
 
@@ -522,10 +570,11 @@ theorem outsSum_flatMap (f : Nat → List SOp) (m : Nat) (hm : ∀ i, outsSum (f
 
 section Sat
 
-variable (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop) (w : Nat → BitVec 64)
+variable (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop) (L : List (Query × Reply))
+  (w : Nat → BitVec 64)
 
-theorem opsSat_append (a b : List SOp) : ∀ nw, OpsSat heap sponge w nw (a ++ b) ↔
-    OpsSat heap sponge w nw a ∧ OpsSat heap sponge w (nw + outsSum a) b := by
+theorem opsSat_append (a b : List SOp) : ∀ nw, OpsSat heap sponge L w nw (a ++ b) ↔
+    OpsSat heap sponge L w nw a ∧ OpsSat heap sponge L w (nw + outsSum a) b := by
   induction a with
   | nil => intro nw; simp only [List.nil_append, OpsSat, outsSum, Nat.add_zero, true_and]
   | cons op a ih =>
@@ -533,8 +582,8 @@ theorem opsSat_append (a b : List SOp) : ∀ nw, OpsSat heap sponge w nw (a ++ b
     simp only [List.cons_append, OpsSat, outsSum, ih, Nat.add_assoc, and_assoc]
 
 theorem opsSat_flatMap (f : Nat → List SOp) (m : Nat) (hm : ∀ i, outsSum (f i) = m) :
-    ∀ n nw, OpsSat heap sponge w nw ((List.range n).flatMap f) ↔
-      ∀ i < n, OpsSat heap sponge w (nw + m * i) (f i)
+    ∀ n nw, OpsSat heap sponge L w nw ((List.range n).flatMap f) ↔
+      ∀ i < n, OpsSat heap sponge L w (nw + m * i) (f i)
   | 0, nw => by
     simp only [List.range_zero, List.flatMap_nil, OpsSat, true_iff]
     intro i hi; exact absurd hi (Nat.not_lt_zero i)
@@ -562,15 +611,15 @@ def cellWord (ca : BitVec 64) (m : Nat) : BitVec 64 :=
 words are the words from the parity of the address on, in the cells from the
 address shifted right by one. -/
 theorem dyn_sat (en wa nw n : Nat) (hn : n ≤ 17) (hen : en < nw) (hwa : wa < nw)
-    (hbit : (w en).getLsbD 0 = true) (h : OpsSat heap sponge w nw (dynOps en wa nw n)) :
+    (hbit : (w en).getLsbD 0 = true) (h : OpsSat heap sponge L w nw (dynOps en wa nw n)) :
     ∀ j < n, w (nw + 36 + j) = cellWord heap (w wa >>> 1) ((if (w wa).getLsbD 0 then 1 else 0) + j) := by
   have wc : ∀ {x y : Nat}, x = y → w x = w y := fun h => h ▸ rfl
   have hcell : ∀ i, outsSum (cellOps en nw i) = 4 := fun i => rfl
   have hmux : ∀ j, outsSum [SOp.mux wa (wordId nw (j + 1)) (wordId nw j)] = 1 := fun j => rfl
   have h4 : outsSum [SOp.const 0#64, SOp.shift wa (.srl 1), SOp.consRead en (nw + 1)] = 4 := rfl
   unfold dynOps at h
-  rw [opsSat_append, opsSat_append, opsSat_flatMap heap sponge w _ 4 hcell,
-    opsSat_flatMap heap sponge w _ 1 hmux, outsSum_append, outsSum_flatMap _ 4 hcell, h4] at h
+  rw [opsSat_append, opsSat_append, opsSat_flatMap heap sponge L w _ 4 hcell,
+    opsSat_flatMap heap sponge L w _ 1 hmux, outsSum_append, outsSum_flatMap _ 4 hcell, h4] at h
   obtain ⟨⟨h0, hcells⟩, hmuxes⟩ := h
   simp only [OpsSat, OpSat, outs_const, outs_shift] at h0
   obtain ⟨_, hca, hc0, -⟩ := h0
@@ -666,7 +715,7 @@ theorem ofNat_xor_eq_zero (i j : Nat) (hi : i < 2 ^ 64) (hj : j < 2 ^ 64) :
 
 /-- **A padded word below 16.** -/
 theorem pad_sat (i len : Nat) (hi : i < 16) (hlen : len ≤ 16) (h38 : w 38 = BitVec.ofNat 64 len)
-    (h33 : w 33 = 0x30#64) (h : OpsSat heap sponge w (95 + 8 * i) (padOps i)) :
+    (h33 : w 33 = 0x30#64) (h : OpsSat heap sponge L w (95 + 8 * i) (padOps i)) :
     w (102 + 8 * i) = w (2 + i) ^^^ ((if i < len then w (79 + i) else 0#64) ^^^
       (if i = len then 0x30#64 else 0#64)) := by
   have wc : ∀ {x y : Nat}, x = y → w x = w y := fun h => h ▸ rfl
@@ -693,7 +742,7 @@ theorem pad_sat (i len : Nat) (hi : i < 16) (hlen : len ≤ 16) (h38 : w 38 = Bi
 
 /-- **Word 16 of the padded block.** -/
 theorem pad16_sat (len : Nat) (hlen : len ≤ 16) (h38 : w 38 = BitVec.ofNat 64 len)
-    (h33 : w 33 = 0x30#64) (h : OpsSat heap sponge w 223 pad16Ops) :
+    (h33 : w 33 = 0x30#64) (h : OpsSat heap sponge L w 223 pad16Ops) :
     w 228 = w 18 ^^^ ((if 16 = len then 0x30#64 else 0#64) ^^^ w 34) := by
   simp only [pad16Ops, OpsSat, OpSat, outs_const, outs_and, outs_xor, outs_isZero, Nat.reduceAdd,
     Nat.reduceLT, true_implies] at h
@@ -702,14 +751,14 @@ theorem pad16_sat (len : Nat) (hlen : len ≤ 16) (h38 : w 38 = BitVec.ofNat 64 
   simp only [ofNat_xor_eq_zero 16 len (by decide) (by omega), decide_eq_true_eq]
 
 /-- **The comparison of the drawn words.** -/
-theorem neq_sat (hen : (w 40).getLsbD 0 = true) (h : OpsSat heap sponge w 311 neqOps) :
+theorem neq_sat (hen : (w 40).getLsbD 0 = true) (h : OpsSat heap sponge L w 311 neqOps) :
     ∀ i < 17, w (294 + i) = w (229 + i) := by
   have wc : ∀ {x y : Nat}, x = y → w x = w y := fun h => h ▸ rfl
   have hx : ∀ i, outsSum [SOp.xor (294 + i) (229 + i)] = 1 := fun _ => rfl
   have ho : ∀ i, outsSum [SOp.or (329 + i) (313 + i)] = 1 := fun _ => rfl
   unfold neqOps at h
-  simp only [opsSat_append, outsSum_append, opsSat_flatMap heap sponge w _ 1 hx,
-    opsSat_flatMap heap sponge w _ 1 ho, outsSum_flatMap _ 1 hx, outsSum_flatMap _ 1 ho] at h
+  simp only [opsSat_append, outsSum_append, opsSat_flatMap heap sponge L w _ 1 hx,
+    opsSat_flatMap heap sponge L w _ 1 ho, outsSum_flatMap _ 1 hx, outsSum_flatMap _ 1 ho] at h
   obtain ⟨⟨⟨⟨-, hxs⟩, h329⟩, hors⟩, htail⟩ := h
   simp only [outsSum, outs_const, outs_or, Nat.reduceAdd, OpsSat, OpSat,
     outs_neZero, outs_and, Nat.reduceLT, true_implies, Nat.one_mul] at hxs h329 hors htail
@@ -761,7 +810,7 @@ drawn-from bit read from the table at the row's call index, and the absorbed
 stream's word address. -/
 theorem head_sat (regionId : Nat) (calls : List (Nat × Bool)) (k : Nat) (hk : k < calls.length)
     (hn : calls.length < 2 ^ 64) (h16 : calls[k].1 ≤ 16) (h0 : w 0 = BitVec.ofNat 64 k)
-    (h : OpsSat heap sponge w 31 (headOps regionId (calls.map callRow))) :
+    (h : OpsSat heap sponge L w 31 (headOps regionId (calls.map callRow))) :
     w 31 = 1#64 ∧ w 33 = 0x30#64 ∧ w 34 = 0x8000000000000000#64 ∧ w 35 = BitVec.ofNat 64 regionId ∧
       w 38 = BitVec.ofNat 64 calls[k].1 ∧ w 39 = (if calls[k].2 then 1#64 else 0#64) ∧
       w 40 = maskOf calls[k].2 ∧ w 42 = w 29 <<< 1 + w 27 := by
@@ -790,7 +839,7 @@ theorem head_sat (regionId : Nat) (calls : List (Nat × Bool)) (k : Nat) (hk : k
 
 /-- **The tail of a row**: the next absorbed offset, call index, whether a
 call follows and the next drawn-from count. -/
-theorem tail_sat (h : OpsSat heap sponge w 348 tailOps) :
+theorem tail_sat (h : OpsSat heap sponge L w 348 tailOps) :
     w 348 = w 27 + w 38 ∧ w 350 = w 0 + 1#64 ∧
       w 351 = maskOf (decide ((w 350).toNat < (w 1).toNat)) ∧ w 353 = w 28 + (w 39 &&& w 31) := by
   simp only [tailOps, OpsSat, OpSat, outs_const, outs_and, outs_add, outs_ltu, Nat.reduceAdd, Nat.reduceLT,
@@ -798,7 +847,7 @@ theorem tail_sat (h : OpsSat heap sponge w 348 tailOps) :
   obtain ⟨h348, h349, h350, h351, h352, h353, -⟩ := h
   exact ⟨h348, by rw [h350, h349], h351, by rw [h353, h352]⟩
 
-theorem squeeze_sat (h : OpsSat heap sponge w 254 squeezeOffOps) :
+theorem squeeze_sat (h : OpsSat heap sponge L w 254 squeezeOffOps) :
     w 257 = w 30 <<< 1 + (w 28 <<< 4 + w 28) := by
   simp only [squeezeOffOps, OpsSat, OpSat, outs_add, outs_shift, Nat.reduceAdd, Nat.reduceLT, true_implies] at h
   obtain ⟨h254, h255, h256, h257, -⟩ := h
@@ -809,7 +858,7 @@ def permId (i : Nat) : Nat := if i < 16 then 102 + 8 * i else if i = 16 then 228
 
 theorem permIds_eq : permIds = (List.range 25).map permId := by decide
 
-theorem hash_sat (h : OpsSat heap sponge w 229 [.hashAl permIds 25]) :
+theorem hash_sat (h : OpsSat heap sponge L w 229 [.hashAl permIds 25]) :
     ∃ r, sponge (permIds.map w ++ r) ∧ ∀ i < 25, w (229 + i) = r.getD i 0#64 := by
   simp only [OpsSat, OpSat] at h
   exact h.1 (by decide)
@@ -823,17 +872,17 @@ theorem outsSum_preOps (regionId : Nat) (tbl : List (List (BitVec 64))) :
 
 /-- The equations of `preOps`, by segment. -/
 theorem pre_split (regionId : Nat) (tbl : List (List (BitVec 64)))
-    (h : OpsSat heap sponge w 31 (preOps regionId tbl)) :
-    OpsSat heap sponge w 31 (headOps regionId tbl) ∧ OpsSat heap sponge w 43 (dynOps 31 42 43 16) ∧
-      (∀ i < 16, OpsSat heap sponge w (95 + 8 * i) (padOps i)) ∧ OpsSat heap sponge w 223 pad16Ops ∧
-      OpsSat heap sponge w 229 [.hashAl permIds 25] ∧ OpsSat heap sponge w 254 squeezeOffOps ∧
-      OpsSat heap sponge w 258 (dynOps 40 257 258 17) ∧ OpsSat heap sponge w 311 neqOps ∧
-      OpsSat heap sponge w 348 tailOps := by
+    (h : OpsSat heap sponge L w 31 (preOps regionId tbl)) :
+    OpsSat heap sponge L w 31 (headOps regionId tbl) ∧ OpsSat heap sponge L w 43 (dynOps 31 42 43 16) ∧
+      (∀ i < 16, OpsSat heap sponge L w (95 + 8 * i) (padOps i)) ∧ OpsSat heap sponge L w 223 pad16Ops ∧
+      OpsSat heap sponge L w 229 [.hashAl permIds 25] ∧ OpsSat heap sponge L w 254 squeezeOffOps ∧
+      OpsSat heap sponge L w 258 (dynOps 40 257 258 17) ∧ OpsSat heap sponge L w 311 neqOps ∧
+      OpsSat heap sponge L w 348 tailOps := by
   obtain ⟨o1, o2, o3, o4, o5, o6, o7, o8⟩ := outsSum_preOps regionId tbl
   have hpad : ∀ i, outsSum (padOps i) = 8 := fun _ => rfl
   unfold preOps at h
   simp only [opsSat_append, outsSum_append, o1, o2, o3, o4, o5, o6, o7, o8,
-    opsSat_flatMap heap sponge w _ 8 hpad, Nat.reduceAdd] at h
+    opsSat_flatMap heap sponge L w _ 8 hpad, Nat.reduceAdd] at h
   obtain ⟨⟨⟨⟨⟨⟨⟨⟨a1, a2⟩, a3⟩, a4⟩, a5⟩, a6⟩, a7⟩, a8⟩, a9⟩ := h
   exact ⟨a1, a2, fun i hi => by rw [show 95 + 8 * i = 43 + 52 + 8 * i by omega]; exact a3 i hi,
     a4, a5, a6, a7, a8, a9⟩
@@ -852,7 +901,7 @@ theorem row_values (regionId : Nat) (calls : List (Nat × Bool)) (k aOff sCnt : 
     (h0 : w 0 = BitVec.ofNat 64 k) (h1 : w 1 = BitVec.ofNat 64 calls.length)
     (hst : ∀ i < 25, w (2 + i) = st.getD i 0#64) (h27 : w 27 = BitVec.ofNat 64 aOff)
     (h28 : w 28 = BitVec.ofNat 64 sCnt) (h29 : w 29 = pAbs) (h30 : w 30 = pSq)
-    (h : OpsSat heap sponge w 31 (preOps regionId (calls.map callRow))) :
+    (h : OpsSat heap sponge L w 31 (preOps regionId (calls.map callRow))) :
     PermStep sponge (padBlock st (fun i => heapStream heap pAbs (aOff + i)) calls[k].1)
         ((List.range 25).map fun i => w (229 + i)) ∧
       (calls[k].2 = true → ∀ i < 17, heapStream heap pSq (17 * sCnt + i) = w (229 + i)) ∧
@@ -861,22 +910,22 @@ theorem row_values (regionId : Nat) (calls : List (Nat × Bool)) (k aOff sCnt : 
       w 348 = BitVec.ofNat 64 (aOff + calls[k].1) ∧
       nextIds.map w = (List.range 25).map (fun i => w (229 + i)) ++
         [BitVec.ofNat 64 (aOff + calls[k].1), BitVec.ofNat 64 (sCnt + if calls[k].2 then 1 else 0), pAbs, pSq] := by
-  obtain ⟨S1, S2, S3, S4, S5, S6, S7, S8, S9⟩ := pre_split heap sponge w regionId _ h
-  obtain ⟨h31, h33, h34, h35, h38, h39, h40, h42⟩ := head_sat heap sponge w regionId calls k hk hn h16 h0 S1
+  obtain ⟨S1, S2, S3, S4, S5, S6, S7, S8, S9⟩ := pre_split heap sponge L w regionId _ h
+  obtain ⟨h31, h33, h34, h35, h38, h39, h40, h42⟩ := head_sat heap sponge L w regionId calls k hk hn h16 h0 S1
   have wc : ∀ {x y : Nat}, x = y → w x = w y := fun h => h ▸ rfl
   have hmsg : ∀ j < 16, w (79 + j) = heapStream heap pAbs (aOff + j) := by
     intro j hj
-    have := dyn_sat heap sponge w 31 42 43 16 (by decide) (by decide) (by decide) (by rw [h31]; decide) S2 j hj
+    have := dyn_sat heap sponge L w 31 42 43 16 (by decide) (by decide) (by decide) (by rw [h31]; decide) S2 j hj
     rw [h42, h29, h27, stream_addr heap pAbs aOff j habs] at this
     rw [wc (show 79 + j = 43 + 36 + j by omega)]
     exact this
   have hpad : ∀ i < 16, w (102 + 8 * i) = w (2 + i) ^^^ ((if i < calls[k].1 then w (79 + i) else 0#64) ^^^
       (if i = calls[k].1 then 0x30#64 else 0#64)) := fun i hi =>
-    pad_sat heap sponge w i calls[k].1 hi h16 h38 h33 (S3 i hi)
-  have h228 := pad16_sat heap sponge w calls[k].1 h16 h38 h33 S4
-  obtain ⟨rr, hsp, hout⟩ := hash_sat heap sponge w S5
-  have h257 := squeeze_sat heap sponge w S6
-  obtain ⟨t348, t350, t351, t353⟩ := tail_sat heap sponge w S9
+    pad_sat heap sponge L w i calls[k].1 hi h16 h38 h33 (S3 i hi)
+  have h228 := pad16_sat heap sponge L w calls[k].1 h16 h38 h33 S4
+  obtain ⟨rr, hsp, hout⟩ := hash_sat heap sponge L w S5
+  have h257 := squeeze_sat heap sponge L w S6
+  obtain ⟨t348, t350, t351, t353⟩ := tail_sat heap sponge L w S9
   have hperm : permIds.map w = padBlock st (fun i => heapStream heap pAbs (aOff + i)) calls[k].1 := by
     rw [permIds_eq, List.map_map]
     unfold padBlock
@@ -896,10 +945,10 @@ theorem row_values (regionId : Nat) (calls : List (Nat × Bool)) (k aOff sCnt : 
   refine ⟨⟨rr, hperm ▸ hsp, List.map_congr_left fun i hi => hout i (List.mem_range.mp hi)⟩, ?_, h35, ?_, ?_, ?_, ?_⟩
   · intro hsq1 i hi
     have hen : (w 40).getLsbD 0 = true := by rw [h40, hsq1, maskOf_bit]
-    have hd := dyn_sat heap sponge w 40 257 258 17 (by decide) (by decide) (by decide) hen S7 i hi
+    have hd := dyn_sat heap sponge L w 40 257 258 17 (by decide) (by decide) (by decide) hen S7 i hi
     rw [h257, h30, h28, sOff_eq, stream_addr heap pSq (17 * sCnt) i (hsq hsq1)] at hd
     rw [← hd, wc (show 258 + 36 + i = 294 + i by omega)]
-    exact neq_sat heap sponge w hen S8 i hi
+    exact neq_sat heap sponge L w hen S8 i hi
   · rw [t350, h0, ← BitVec.ofNat_add]
   · rw [t351, t350, h0, h1, ← BitVec.ofNat_add, toNat_small (k + 1) (by omega), toNat_small _ hn]
   · rw [t348, h27, h38, ← BitVec.ofNat_add]
@@ -1014,19 +1063,17 @@ theorem row_sound (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) (s
   rw [eS] at hst0
   rw [eL] at hcalls hlog
   rw [eR] at hret
-  obtain ⟨R2, Rlen, Rold, -, Rcalls, Rcond⟩ :=
+  obtain ⟨R2, Rlen, Rold, -, Rcond⟩ :=
     run_sat heap sponge (preOps regionId (calls.map callRow)) (preOps_simple _ _) (einit src r.arg0 r.arg1 r.fuelIn r.carry rs) []
   have hl0 : (einit src r.arg0 r.arg1 r.fuelIn r.carry rs).vals.length = 31 := by
     show ([r.arg0, r.arg1] ++ r.carry).length = 31
     rw [List.length_append, hcl]; rfl
-  have hc0 : (einit src r.arg0 r.arg1 r.fuelIn r.carry rs).log = [] := rfl
   have hv0 : ∀ i, (einit src r.arg0 r.arg1 r.fuelIn r.carry rs).v i = ([r.arg0, r.arg1] ++ r.carry).getD i 0#64 :=
     fun _ => rfl
   generalize (preOps regionId (calls.map callRow)).foldl estepX (einit src r.arg0 r.arg1 r.fuelIn r.carry rs, []) = p1
-    at R2 Rlen Rold Rcalls Rcond hret hst0 hcalls hlog
+    at R2 Rlen Rold Rcond hret hst0 hcalls hlog
   obtain ⟨e1, xs1⟩ := p1
-  dsimp only at R2 Rlen Rold Rcalls Rcond hret hst0 hcalls hlog
-  rw [hc0, List.filterMap_nil] at Rcalls
+  dsimp only at R2 Rlen Rold Rcond hret hst0 hcalls hlog
   have hlen1 : e1.vals.length = 354 := by rw [Rlen, hl0, outsSum_preOps_total]
   have hv : ∀ i < 31, e1.v i = ([r.arg0, r.arg1] ++ r.carry).getD i 0#64 := fun i hi => by
     rw [Rold i (by rw [hl0]; exact hi), hv0]
@@ -1046,7 +1093,7 @@ theorem row_sound (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) (s
   have w29 : e1.v 29 = pAbs := htl 2 (by decide)
   have w30 : e1.v 30 = pSq := htl 3 (by decide)
   have vals_of := fun (hs : e1.status = 0#64) (hl : ∀ q ∈ e1.log, ReplyOk heap sponge q) =>
-    row_values heap sponge e1.v regionId calls k aOff sCnt st pAbs pSq hk hn h16 habs hsq hw0 hw1 hwst w27 w28 w29
+    row_values heap sponge e1.log e1.v regionId calls k aOff sCnt st pAbs pSq hk hn h16 habs hsq hw0 hw1 hwst w27 w28 w29
       w30 (hl0 ▸ (Rcond hs hl).2.2)
   have hst'len : ((List.range 25).map fun i => e1.v (229 + i)).length = 25 := by
     rw [List.length_map, List.length_range]
@@ -1086,14 +1133,12 @@ theorem row_sound (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) (s
       exact hbit
     refine ⟨_, hst'len, hP, fun hq i hi => by rw [hst'get i (by omega)]; exact hD hq i hi,
       fun _ => ?_, fun h => absurd hlt h⟩
-    have hrc : rcalls = [⟨e1.v 35, e1.v 350, e1.v 1, e1.fuel, e1.reply.getD 0 0#64, e1.reply.getD 1 0#64,
-        e1.reply.getD 2 0#64, nextIds.map e1.v⟩] := by
+    have hrc : (⟨e1.v 35, e1.v 350, e1.v 1, e1.fuel, e1.reply.getD 0 0#64, e1.reply.getD 1 0#64,
+        e1.reply.getD 2 0#64, nextIds.map e1.v⟩ : SRec) ∈ rcalls := by
       rw [← hcalls]
-      show (e1.log ++ [_]).filterMap callRec = _
-      rw [List.filterMap_append, Rcalls]
-      rfl
+      exact List.mem_filterMap.mpr ⟨_, List.mem_append_right _ (List.mem_singleton.mpr rfl), rfl⟩
     have hst2 : e1.reply.getD 2 0#64 = 0#64 := hst0.trans hstatus
-    refine ⟨_, by rw [hrc]; exact List.mem_singleton.mpr rfl, h35, h350, hw1, hnext, hst2, ?_⟩
+    refine ⟨_, hrc, h35, h350, hw1, hnext, hst2, ?_⟩
     rw [← hret]
     show e1.reply.getD 0 0#64 = if e1.reply.getD 2 0#64 = 0#64 then _ else _
     rw [ite_eq_left hst2]
