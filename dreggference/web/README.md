@@ -278,6 +278,22 @@ private sketches. A DreggFi WebAuthn PRF passkey protects order
 records in IndexedDB. A separate payer on the selected chain authorizes each lease.
 Use **Terminal** for the native commands, also available in the offline edition.
 
+In a workshop build, an interrupted single-token order can be reopened at
+its final encrypted projection. Unlock **Local orders** with the original
+passkey, load the pinned model, enter the original prompt and choose
+**Recover answer**. If only the outgoing query survived, attach the signed
+reply supplied by the worker. The local reader sends no payment or query.
+Use **Check deposit** separately for the chain state.
+
+Before leaving the original device, **Export encrypted recovery** saves
+the pending query and any retained reply. In another browser, use
+**Recover from another device** with a passkey that produces the same PRF
+output. Keep the prompt separately. **Forget private query** only clears
+the local pending records. Prior exports still work. After recovery,
+**Save signed reply** exports the encrypted answer without the owner key.
+The [recovery protocol and local checks](buyer-wasm/README.md#reopen-the-last-encrypted-projection)
+describe the browser and worker requirements.
+
 Serve the exact [Prism ML Bonsai model](https://huggingface.co/prism-ml/Ternary-Bonsai-2-2B-gguf)
 separately at `/models/ternary-bonsai-2-2b.gguf`, with its
 `/models/LICENSE` and `/models/NOTICE.txt`. The model is 429,183,456 bytes.
