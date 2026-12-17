@@ -169,6 +169,12 @@ root = "Dreggference.Finality.EthStepEmit"
 name = "emit-evm-plain"
 root = "Dreggference.Evm.TxPlainEmit"
 
+# Every plain transfer of a recorded mainnet block as an instance of one trie-free template
+# (TxPlainTmpl.plainTmpl), together one uniform row block, with its public words and witness.
+[[lean_exe]]
+name = "emit-evm-plain-tmpl"
+root = "Dreggference.Evm.TxPlainTmplMain"
+
 # What the lowering of a recorded block's lifted paths costs: rows as compileE lowers them and with
 # shared subterms lowered once, Keccak permutations and entry reads, against the recorded gas.
 [[lean_exe]]
