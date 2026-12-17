@@ -546,4 +546,76 @@ theorem complete {init : List (K × V)} {acc : List (Access K V)} {fin : List (K
     obtain ⟨L, hL, hch, hs⟩ := key a0.key
     exact src_lt hch hs a0 (hL.mem_iff.2 (List.mem_filter.2 ⟨ha0, by simp⟩))
 
+/-! ## Changing the representation of keys and values -/
+
+section map
+
+variable {K' V' : Type} [DecidableEq K'] [DecidableEq V']
+
+/-- An access with its key and values sent through `fk` and `fv`. -/
+def Access.map (fk : K → K') (fv : V → V') (a : Access K V) : Access K' V' :=
+  ⟨fk a.key, a.time, a.src, fv a.rd, fv a.wr⟩
+
+def mapEntries (fk : K → K') (fv : V → V') (m : List (K × V)) : List (K' × V') :=
+  m.map fun e => (fk e.1, fv e.2)
+
+theorem lookup_map {fk : K → K'} (hk : Function.Injective fk) (fv : V → V') (m : List (K × V)) (k : K) :
+    lookup (mapEntries fk fv m) (fk k) = (lookup m k).map fv := by
+  induction m with
+  | nil => rfl
+  | cons e m ih =>
+    by_cases h : e.1 = k
+    · simp [lookup, mapEntries, h]
+    · have h' : fk e.1 ≠ fk k := fun he => h (hk he)
+      simp only [lookup, mapEntries, List.map_cons, List.find?_cons, h', h, decide_false] at ih ⊢
+      exact ih
+
+theorem accOf_map {fk : K → K'} (hk : Function.Injective fk) (fv : V → V') (acc : List (Access K V))
+    (k : K) : accOf (acc.map (Access.map fk fv)) (fk k) = (accOf acc k).map (Access.map fk fv) := by
+  simp only [accOf, List.filter_map]
+  congr 1
+  refine List.filter_congr fun a _ => ?_
+  have : fk a.key = fk k ↔ a.key = k := ⟨fun h => hk h, fun h => h ▸ rfl⟩
+  simp [Access.map, this]
+
+theorem vchain_unmap {fv : V → V'} (hv : Function.Injective fv) (fk : K → K') :
+    ∀ (c : Option V) (t0 : Nat) (L : List (Access K V)) (f : Option V),
+      VChain (c.map fv) t0 (L.map (Access.map fk fv)) (f.map fv) → VChain c t0 L f
+  | c, _, [], f, h => by
+    simp only [List.map_nil, VChain] at h ⊢
+    exact Option.map_injective hv h
+  | c, t0, a :: L, f, h => by
+    obtain ⟨h1, h2, h3⟩ := h
+    refine ⟨?_, h2, vchain_unmap hv fk _ _ L f h3⟩
+    cases c with
+    | none => simp at h1
+    | some c => simp only [Option.map_some, Access.map, Option.some.injEq] at h1; rw [hv h1]
+
+/-- A permutation of a mapped list is the map of a permutation. -/
+theorem perm_map_exists {α β : Type} [DecidableEq α] (f : α → β) :
+    ∀ (l' : List β) (A : List α), List.Perm l' (A.map f) → ∃ l, List.Perm l A ∧ l' = l.map f
+  | [], A, h => ⟨[], by simpa using (List.perm_nil.1 h.symm), rfl⟩
+  | b :: l', A, h => by
+    obtain ⟨a, ha, rfl⟩ := List.mem_map.1 (h.mem_iff.1 (List.mem_cons_self ..))
+    have hA : List.Perm A (a :: A.erase a) := List.perm_cons_erase ha
+    have h' : List.Perm l' ((A.erase a).map f) := List.Perm.cons_inv (h.trans (hA.map f))
+    obtain ⟨l, hl, rfl⟩ := perm_map_exists f l' (A.erase a) h'
+    exact ⟨a :: l, (List.Perm.cons a hl).trans hA.symm, rfl⟩
+
+/-- **Consistency does not depend on how keys and values are written**, for injective
+encodings: a trace whose keys and values are encoded (as words, say) and is consistent memory
+there is consistent memory before encoding. -/
+theorem valid_of_map {fk : K → K'} {fv : V → V'} (hk : Function.Injective fk) (hv : Function.Injective fv)
+    {init fin : List (K × V)} {acc : List (Access K V)}
+    (h : Valid (mapEntries fk fv init) (acc.map (Access.map fk fv)) (mapEntries fk fv fin)) :
+    Valid init acc fin := by
+  intro k
+  obtain ⟨L', hL', hch⟩ := h (fk k)
+  rw [accOf_map hk fv] at hL'
+  rw [lookup_map hk, lookup_map hk] at hch
+  obtain ⟨L, hL, rfl⟩ := perm_map_exists _ L' (accOf acc k) hL'
+  exact ⟨L, hL, vchain_unmap hv fk _ 0 L _ hch⟩
+
+end map
+
 end Dsig.Piop.MemCheck
