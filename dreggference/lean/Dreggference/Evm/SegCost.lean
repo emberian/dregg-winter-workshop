@@ -3,6 +3,7 @@ import Dreggference.Evm.Census
 import Dreggference.Evm.LowerCost
 import Dreggference.Evm.SegLift
 import Dsig.Cost.Circuit
+import PanZk.Keccak.KeccakCall
 
 /-!
 # Segment templates: what a cut costs, measured on recorded blocks
@@ -1039,8 +1040,10 @@ def lowerNodes (L : Sym.Loads) (roots : List Sym.Expr) (memo : Sym.Memo) (s : Sl
       | .keccak d =>
         -- a Keccak term equal to one lowered before is found in the memo and costs nothing
         let p := if c.ands = 0 then 0 else PanZk.Keccak.Keccak256Slab.k256Blocks d.size
+        -- the key lifts each permutation to a call (`KeccakCall.liftKeccak`): its 600 rows and 575
+        -- interior words leave the circuit, its 25 input and 25 output words stay as the call's ports
         let kf : Sym.Cost := ⟨625 * p, 600 * p, 0, 0⟩
-        (b.bump "Keccak-f in the circuit (600 AND rows, 625 words each)" kf).bump (nodeClass e)
+        (b.bump "Keccak-f call ports (25 input and 25 output words each)" ⟨50 * p, 0, 0, 0⟩).bump (nodeClass e)
           ⟨c.words - kf.words, c.ands - kf.ands, c.muls, c.pubs⟩
       | _ => b.bump (nodeClass e) c
     (memo', s', b)) (memo, s, b)
@@ -1104,22 +1107,31 @@ structure TStat where
   brk : Brk := {}
   /-- Rows no witness satisfies (`Sym.failRow`: an operation the lowering does not take). -/
   fails : Nat := 0
+  /-- Keccak-f calls of the lifted circuit (`KeccakCall.liftKeccak`). -/
+  calls : Nat := 0
+  /-- Circuits the lift refused (kept with their permutations as rows). -/
+  refused : Nat := 0
 deriving Inhabited
 
 def TStat.add (a b : TStat) : TStat :=
   ⟨a.ands + b.ands, a.muls + b.muls, a.terms + b.terms, a.words + b.words, Brk.merge a.brk b.brk,
-    a.fails + b.fails⟩
+    a.fails + b.fails, a.calls + b.calls, a.refused + b.refused⟩
 
-/-- The path circuit of a branch-free template tree; with `brk`, its `breakdown`. -/
+/-- The path circuit of a branch-free template tree with its Keccak-f permutations as calls
+(`KeccakCall.liftKeccak`, as the key is); with `brk`, its `breakdown`. -/
 def lowerTmpl (t : Sym.Tree) (nHand : Option Nat) (brk : Bool) : TStat :=
   match t.walk [] with
   | some (cs, t') =>
     let P := Sym.specOf cs t'
     let cc := ((Sym.lowerPath P).run SlabSt.empty).2.toCircuit
-    ⟨cc.andRows.length, cc.mulRows.length,
-      cc.andRows.foldl (fun a r => a + r.a.terms.length + r.b.terms.length + r.c.terms.length) 0, cc.numWords,
-      if brk then breakdown P (2 * t'.allWrites.length) nHand else {},
-      (cc.andRows.filter (· == Sym.failRow)).length⟩
+    let fails := (cc.andRows.filter (· == Sym.failRow)).length
+    let bk := if brk then breakdown P (2 * t'.allWrites.length) nHand else {}
+    let terms (c : SlabCircuit) := c.andRows.foldl (fun a r => a + r.a.terms.length + r.b.terms.length + r.c.terms.length) 0
+    match PanZk.Keccak.KeccakCall.liftKeccak cc with
+    | some c1 =>
+      ⟨c1.base.andRows.length, c1.base.mulRows.length, terms c1.base, c1.base.numWords, bk, fails,
+        (c1.calls.map (·.instances)).sum, 0⟩
+    | none => ⟨cc.andRows.length, cc.mulRows.length, terms cc, cc.numWords, bk, fails, 0, 1⟩
   | none => {}
 
 /-- The first branch along a tree's spine: its condition's shape and which side is `invalid`. -/
@@ -1350,6 +1362,7 @@ def runLift (contracts : System.FilePath) (dirs : List String) : IO UInt32 := do
     IO.println s!"distinct (code, start) {fmt lb.starts.size}; (code, start, entry msize) {fmt lb.shapes.size}; (code, start, msize, depth) lifted {fmt lb.lifted.size}; (code, start) lifted at more than one (msize, depth) {fmt multi}"
     IO.println s!"distinct templates {fmt lb.tmpls.size}: {fmt tot.ands} AND rows, {fmt tot.muls} mul rows, {fmt tot.terms} terms, {fmt tot.words} words (the receiver's key work); seen in an earlier block {fmt seen.1} templates, {fmt seen.2.terms} terms"
     IO.println s!"instances (each covered execution its template's circuit, sharing lost at cuts): {fmt lb.inst.ands} AND rows, {fmt lb.inst.muls} mul rows, {fmt lb.inst.words} words"
+    IO.println s!"Keccak-f calls (the keys' permutations, KeccakCall.liftKeccak): {fmt tot.calls} in the distinct templates, {fmt lb.inst.calls} in the instances; circuits the lift refused: {fmt tot.refused}"
     IO.println s!"rows no witness satisfies (Sym.failRow): {fmt tot.fails} in the distinct templates ({fmt (lb.tmpls.fold (fun a _ v => if v.fails > 0 then a + 1 else a) 0)} templates), {fmt lb.inst.fails} in the instances"
     let bt := lb.inst.brk.total
     IO.println s!"   breakdown sums to {fmt bt.ands} AND, {fmt bt.muls} mul, {fmt bt.words} words (the circuits: {fmt lb.inst.ands}, {fmt lb.inst.muls}, {fmt lb.inst.words})"
