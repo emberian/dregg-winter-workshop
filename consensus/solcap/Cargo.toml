@@ -27,3 +27,8 @@ ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] 
 debug = 0
 incremental = false
 opt-level = 2
+
+[dev-dependencies]
+# The encoder Agave's certificates use, to check the bitmap decoder against.
+bitvec = "1"
+solana-signer-store = "0.1"
