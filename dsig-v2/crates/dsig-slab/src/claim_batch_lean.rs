@@ -186,4 +186,81 @@ mod tests {
         assert!(TilingWeight::new(axis).is_none(), "axis of 64 variables");
         assert!(TilingWeight::new(vec![0, 14, 15, 0, 0, 0]).is_none(), "untiled with other committed variables");
     }
+
+    /// The bank step's layout (`SOLANA_STEP_DIR/solana_bank_step.slcl`) with claims as its
+    /// coprocessors make them (per segment four lifted points and two sub-cubes at Boolean
+    /// selectors): the compiled batch weight against the Rust terms' `weight_at` sum, fastest of
+    /// five passes each (run with `DSIG_THREADS=1`), and the operations the compiled code called.
+    #[test]
+    #[ignore = "needs SOLANA_STEP_DIR holding the emitted bank step circuit"]
+    fn bank_step_tiling_weight_timed() {
+        use crate::slab_circuit::LoadedSlabCircuit;
+        use std::time::Instant;
+        let dirs = std::env::var("SOLANA_STEP_DIR").expect("SOLANA_STEP_DIR");
+        let path = dirs
+            .split(':')
+            .map(|d| std::path::Path::new(d).join("solana_bank_step.slcl"))
+            .find(|p| p.is_file())
+            .expect("a directory of SOLANA_STEP_DIR holds solana_bank_step.slcl");
+        let circuit = LoadedSlabCircuit::from_slcl_bytes(&std::fs::read(path).unwrap()).unwrap();
+        let io: Vec<u64> =
+            (0..circuit.pub_io_words().len() as u64).map(|i| (i + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32).collect();
+        let plan = circuit.build_plan(&io).unwrap();
+        let layout = &plan.layout;
+        let mut rng = XofRng::from_seed([0xba; 32]);
+        let mut points = Vec::new();
+        for s in 0..layout.segments().len() {
+            let id = SegId(s);
+            let vars = layout.segment(id).vars;
+            for _ in 0..4 {
+                points.push(layout.lift(id, &(0..vars).map(|_| rand_ext(&mut rng)).collect::<Vec<_>>()));
+            }
+            if vars > 8 {
+                for sub in 0..2 {
+                    points.push(layout.lift_sub(id, &(0..vars - 2).map(|_| rand_ext(&mut rng)).collect::<Vec<_>>(), sub));
+                }
+            }
+        }
+        let rho: Vec<BinExt> = (0..layout.committed_vars()).map(|_| rand_ext(&mut rng)).collect();
+        let gamma = rand_ext(&mut rng);
+        let refs: Vec<&[BinExt]> = points.iter().map(Vec::as_slice).collect();
+        let pieces: usize = (0..layout.segments().len()).map(|s| layout.segment_pieces(SegId(s))).sum();
+        println!(
+            "bank step layout: logical 2^{}, committed 2^{}, tiled {}, {} segments, {} pieces, {} claims; threads {}",
+            layout.bit_vars(),
+            layout.committed_vars(),
+            layout.is_tiled(),
+            layout.segments().len(),
+            pieces,
+            points.len(),
+            dsig_field::par::threads(),
+        );
+        let fastest = |f: &mut dyn FnMut()| {
+            (0..5)
+                .map(|_| {
+                    let t0 = Instant::now();
+                    f();
+                    t0.elapsed().as_secs_f64() * 1e3
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        let want = terms_weight(layout, &rho, gamma, &points);
+        let mut got = BinExt::ZERO;
+        let compiled = fastest(&mut || {
+            let mut tw = TilingWeight::new(layout.shape_words()).expect("accepted");
+            got = tw.batch(&rho, gamma, &refs).expect("evaluated");
+        });
+        assert_eq!(got, want);
+        let rust = fastest(&mut || {
+            std::hint::black_box(terms_weight(layout, &rho, gamma, &points));
+        });
+        let terms: usize = points.iter().map(|z| layout.terms(z).len()).sum();
+        let mut tw = TilingWeight::new(layout.shape_words()).expect("accepted");
+        tw.arena.counts = Default::default();
+        tw.batch(&rho, gamma, &refs).expect("evaluated");
+        println!(
+            "tiling weight: compiled (words, check, evaluation) {compiled:.3} ms, Rust terms + weight_at {rust:.3} ms ({terms} terms); compiled operations {:?}",
+            tw.arena.counts
+        );
+    }
 }
