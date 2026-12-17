@@ -239,6 +239,153 @@ theorem eqEval_spec {s : St} (h : TransparentVmSpec.Inv S s) {xs ys : List V} {x
     have e : Sumcheck.eqEval xv yv = 1 * Sumcheck.eqEval xv yv := by grind
     rw [e]; exact hv
 
-#assert_std_axioms verifyQuadRounds_spec quadRounds_model eqEval_spec
+/-! ## A round of any degree
+
+`TransparentVm.reduceRound` evaluates the round polynomial by Lagrange
+interpolation with one weight per node, `1 / Π_{j ≠ i} (node i + node j)`;
+`Sumcheck.interpolateAt` (Rust `poly::interpolate_at`) inverts the product of
+all denominators once. `reduceRound_model` proves the two agree: the nodes
+`0 .. d` are distinct elements, so no denominator is zero. -/
+
+theorem node_inj {i j : Nat} (hi : i < 2 ^ 64) (hj : j < 2 ^ 64) (h : node i = node j) : i = j := by
+  have h1 := congrArg (fun x : BinExt320 => (x.1.headD (GF2_64.ofNat 0)).val) h
+  simp [node, BinExt320.ofWords, GF2_64.ofNat] at h1
+  omega
+
+theorem mul_ne_zero' {a b : BinExt320} (ha : a ≠ 0) (hb : b ≠ 0) : a * b ≠ 0 := by
+  intro h
+  have h1 : a * a⁻¹ = 1 := Lean.Grind.Field.mul_inv_cancel ha
+  apply hb
+  have : b = a⁻¹ * (a * b) := by grind
+  rw [this, h]; grind
+
+theorem foldl_mul_start (f : Nat → BinExt320) :
+    ∀ (L : List Nat) (y : BinExt320), L.foldl (fun a j => a * f j) y = y * L.foldl (fun a j => a * f j) 1
+  | [], y => by simp only [List.foldl_nil]; grind
+  | x :: L, y => by
+    simp only [List.foldl_cons]
+    rw [foldl_mul_start f L (y * f x), foldl_mul_start f L (1 * f x)]; grind
+
+theorem foldl_mul_ne_zero (f : Nat → BinExt320) :
+    ∀ (L : List Nat), (∀ j ∈ L, f j ≠ 0) → L.foldl (fun a j => a * f j) 1 ≠ 0
+  | [], _ => by simp only [List.foldl_nil]; exact fun h => Lean.Grind.Field.zero_ne_one h.symm
+  | x :: L, h => by
+    simp only [List.foldl_cons]
+    rw [foldl_mul_start f L (1 * f x)]
+    refine mul_ne_zero' ?_ (foldl_mul_ne_zero f L fun j hj => h j (List.mem_cons_of_mem _ hj))
+    rw [Lean.Grind.Semiring.one_mul]; exact h x (List.mem_cons_self ..)
+
+/-- A product over a list without repetition splits off the factor of any member. -/
+theorem prod_split (g : Nat → BinExt320) (i : Nat) :
+    ∀ (L : List Nat), L.Nodup → i ∈ L →
+      L.foldl (fun a k => a * g k) 1 = g i * (L.filter fun k => decide (k ≠ i)).foldl (fun a k => a * g k) 1
+  | [], _, hm => nomatch hm
+  | x :: L, hn, hm => by
+    have hn' := List.nodup_cons.mp hn
+    simp only [List.foldl_cons]
+    rw [foldl_mul_start g L (1 * g x)]
+    by_cases hx : x = i
+    · subst hx
+      have hf : (x :: L).filter (fun k => decide (k ≠ x)) = L := by
+        rw [List.filter_cons_of_neg (by simp)]
+        exact List.filter_eq_self.mpr fun k hk => by
+          simp only [decide_eq_true_eq]; exact fun e => hn'.1 (e ▸ hk)
+      rw [hf]; grind
+    · have hi : i ∈ L := by
+        rcases List.mem_cons.mp hm with e | e
+        · exact absurd e.symm hx
+        · exact e
+      rw [List.filter_cons_of_pos (by simpa using hx), List.foldl_cons,
+        foldl_mul_start g _ (1 * g x), prod_split g i L hn'.2 hi]
+      grind
+
+/-- The VM's product over `j ≠ i` (filter by `!=`, any start) is `Sumcheck.prodExcept`. -/
+theorem prodExcept_eq (n i : Nat) (f g : Nat → BinExt320) (h : ∀ j, f j = g j) (y : BinExt320) :
+    ((List.range n).filter (· != i)).foldl (fun acc j => acc * f j) y = y * Sumcheck.prodExcept n i g := by
+  rw [foldl_mul_start f _ y, show f = g from funext h]
+  unfold Sumcheck.prodExcept
+  congr 2
+
+/-- No interpolation denominator is zero: the nodes below `2 ^ 64` are distinct. -/
+theorem den_ne_zero (n : Nat) (hn : n ≤ 2 ^ 64) (k : Nat) (hk : k < n) :
+    Sumcheck.prodExcept n k (fun j => node k - node j) ≠ 0 := by
+  unfold Sumcheck.prodExcept
+  refine foldl_mul_ne_zero _ _ fun j hj => ?_
+  obtain ⟨hj1, hj2⟩ := List.mem_filter.mp hj
+  have hjn : j < n := List.mem_range.mp hj1
+  intro h0
+  have : node k = node j := by grind
+  exact (of_decide_eq_true hj2) (node_inj (by omega) (by omega) this).symm
+
+/-- The values the round polynomial takes at the nodes `0 .. d`: `p(0)` sent,
+`p(1) = claim + p(0)`, then the rest of the message. -/
+def rrYs (c : BinExt320) (ms : List BinExt320) : List BinExt320 := [ms.getD 0 0, c + ms.getD 0 0] ++ ms.drop 1
+
+/-- `y_i · Π_{j ≠ i} (node j + r)`, as the VM multiplies it. -/
+def rrNum (d : Nat) (ys : List BinExt320) (r : BinExt320) (i : Nat) : BinExt320 :=
+  ((List.range (d + 1)).filter (· != i)).foldl (fun acc j => acc * (node j + 1 * r)) (ys.getD i 0)
+
+/-- The value `TransparentVm.reduceRound` computes: `Σ_i w_i · y_i · Π_{j ≠ i} (node j + r)`. -/
+def rrVal (d : Nat) (c : BinExt320) (ms : List BinExt320) (r : BinExt320) : BinExt320 :=
+  ((List.range (d + 1)).map fun i => ((cachedWeights d).getD i 0, rrNum d (rrYs c ms) r i)).foldl
+    (fun acc p => acc + p.1 * p.2) 0
+
+theorem foldl_congr_mem {α : Type} (f g : BinExt320 → α → BinExt320) :
+    ∀ (L : List α) (a : BinExt320), (∀ acc, ∀ i ∈ L, f acc i = g acc i) → L.foldl f a = L.foldl g a
+  | [], _, _ => rfl
+  | x :: L, a, h => by
+    simp only [List.foldl_cons]
+    rw [h a x (List.mem_cons_self ..)]
+    exact foldl_congr_mem f g L _ fun acc i hi => h acc i (List.mem_cons_of_mem _ hi)
+
+/-- **`rrVal` is `Sumcheck.reduceRound`** (Rust `sumcheck::reduce_round`) for a
+message of `d ≥ 1` values. -/
+theorem reduceRound_model (d : Nat) (hd : 0 < d) (hd64 : d < 2 ^ 64) (c : BinExt320) (ms : List BinExt320)
+    (hm : ms.length = d) (r : BinExt320) :
+    Sumcheck.reduceRound node BinExt320.inv c ms d r = some (rrVal d c ms r) := by
+  have hys : rrYs c ms = ms.headD 0 :: (c - ms.headD 0) :: ms.tail := by
+    unfold rrYs; cases ms <;> simp <;> grind
+  have hlen : (ms.headD 0 :: (c - ms.headD 0) :: ms.tail).length = d + 1 := by
+    simp only [List.length_cons, List.length_tail, hm]; omega
+  unfold Sumcheck.reduceRound Sumcheck.decodeRoundEvals
+  rw [ite_eq_right_of_eq_false _ _ (eq_false (by rw [hm]; omega))]
+  simp only [Option.map_some]
+  congr 1
+  unfold Sumcheck.interpolateAt
+  dsimp only
+  rw [hlen, ← hys]
+  unfold rrVal
+  rw [List.foldl_map]
+  refine foldl_congr_mem _ _ _ _ fun acc i hi => ?_
+  have hi' : i < d + 1 := List.mem_range.mp hi
+  -- the weight, the numerator, and the denominators' product
+  have hW : (cachedWeights d).getD i 0 = (Sumcheck.prodExcept (d + 1) i fun j => node i - node j)⁻¹ := by
+    rw [cachedWeights_eq, lagrangeWeights, List.getD_eq_getElem?_getD, List.getElem?_map,
+      List.getElem?_range hi']
+    simp only [Option.map_some, Option.getD_some]
+    rw [prodExcept_eq (d + 1) i _ (fun j => node i - node j) (fun j => by grind) 1, Lean.Grind.Semiring.one_mul]
+    rfl
+  have hN : rrNum d (rrYs c ms) r i =
+      (rrYs c ms).getD i 0 * Sumcheck.prodExcept (d + 1) i fun j => r - node j :=
+    prodExcept_eq (d + 1) i _ _ (fun j => by grind) _
+  have hsplit := prod_split (fun k => Sumcheck.prodExcept (d + 1) k fun j => node k - node j) i
+    (List.range (d + 1)) List.nodup_range hi
+  have hden := den_ne_zero (d + 1) (by omega) i hi'
+  have hE : Sumcheck.prodExcept (d + 1) i (fun k => Sumcheck.prodExcept (d + 1) k fun j => node k - node j) ≠ 0 := by
+    unfold Sumcheck.prodExcept
+    refine foldl_mul_ne_zero _ _ fun k hk => ?_
+    exact den_ne_zero (d + 1) (by omega) k (List.mem_range.mp (List.mem_filter.mp hk).1)
+  have h1 := Lean.Grind.Field.mul_inv_cancel (mul_ne_zero' hden hE)
+  have h2 := Lean.Grind.Field.mul_inv_cancel hden
+  show acc + (rrYs c ms).getD i 0 * (((List.range (d + 1)).foldl (fun a k =>
+      a * Sumcheck.prodExcept (d + 1) k fun j => node k - node j) 1)⁻¹ *
+      Sumcheck.prodExcept (d + 1) i fun k => Sumcheck.prodExcept (d + 1) k fun j => node k - node j) *
+      Sumcheck.prodExcept (d + 1) i (fun j => r - node j) = _
+  rw [hW, hN, hsplit, show Sumcheck.prodExcept (d + 1) i (fun k => Sumcheck.prodExcept (d + 1) k fun j => node k - node j) =
+    ((List.range (d + 1)).filter fun k => decide (k ≠ i)).foldl (fun a k =>
+      a * Sumcheck.prodExcept (d + 1) k fun j => node k - node j) 1 from rfl] at *
+  grind
+
+#assert_std_axioms verifyQuadRounds_spec quadRounds_model eqEval_spec reduceRound_model
 
 end PanZk.Zkvm.TransparentVmSumcheck
