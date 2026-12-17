@@ -1575,32 +1575,118 @@ unsafe fn additive_fft_group_avx512<const G: usize>(
         _mm512_xor_si512(lg13, _mm512_slli_epi64::<4>(g))
     }
 
+    /// One butterfly on eight lanes: `(u + w v, u + w v + v)`.
     #[inline]
-    #[target_feature(enable = "avx512f")]
-    unsafe fn load(p: *const u64) -> __m512i {
-        // SAFETY: the caller passes `8` readable words.
-        unsafe { _mm512_loadu_si512(p.cast()) }
-    }
-    #[inline]
-    #[target_feature(enable = "avx512f")]
-    unsafe fn store(p: *mut u64, v: __m512i) {
-        // SAFETY: the caller passes `8` writable words.
-        unsafe { _mm512_storeu_si512(p.cast(), v) }
-    }
-    #[inline]
-    #[target_feature(enable = "avx512f")]
-    fn xor(a: __m512i, b: __m512i) -> __m512i {
-        _mm512_xor_si512(a, b)
-    }
-    #[inline]
-    #[target_feature(enable = "avx512f")]
-    fn set(w: &[u64; 8]) -> __m512i {
-        // SAFETY: `w` is `8` words.
-        unsafe { _mm512_loadu_si512(w.as_ptr().cast()) }
+    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    fn butterfly(u: __m512i, v: __m512i, w: __m512i) -> (__m512i, __m512i) {
+        let lo = _mm512_xor_si512(u, mul8(w, v));
+        (lo, _mm512_xor_si512(lo, v))
     }
 
-    // SAFETY: the body reads and writes `lanes` words where it passes a pointer.
-    unsafe { additive_fft_group_body!(G, src, dst, dst_off, half, luts, 8, _mm512_setzero_si512(), load, store, xor, mul8, set) }
+    // The layers are written out for each `G`, so the values stay in registers, and the
+    // outputs leave through word shuffles: output word `2^G i + q` of a run is lane `i` of
+    // result `q`. `_mm512_unpack{lo,hi}_epi64(a, b)` gives `[a_(2l), b_(2l)]` and
+    // `[a_(2l+1), b_(2l+1)]` in each 128-bit lane `l`; `_mm512_shuffle_i64x2(a, b, imm)` gives
+    // the 128-bit lanes `[a[imm & 3], a[imm >> 2 & 3], b[imm >> 4 & 3], b[imm >> 6]]`, so `0x88`
+    // takes lanes `0, 2` of each, `0xdd` lanes `1, 3`, `0x44` lanes `0, 1`, `0xee` lanes `2, 3`.
+    let n_out: usize = 1 << G;
+    let block = half << G;
+    // `small[t][q]`: lane `i` holds `tw_t(2^t i + q)`, as in `additive_fft_group_body`.
+    let mut small = [[_mm512_setzero_si512(); 4]; 3];
+    let mut at_zero = [0u64; 3];
+    for t in 0..G {
+        at_zero[t] = byte_lut_twiddle(luts[t], 0);
+        for q in 0..1usize << t {
+            let mut w = [0u64; 8];
+            for (i, slot) in w.iter_mut().enumerate() {
+                *slot = byte_lut_twiddle(luts[t], (i << t) + q);
+            }
+            // SAFETY: `w` is eight words.
+            small[t][q] = unsafe { _mm512_loadu_si512(w.as_ptr().cast()) };
+        }
+    }
+    let src_ptr = src.as_ptr().cast::<u64>();
+    let dst_ptr = dst.as_mut_ptr().cast::<u64>();
+    let (mut b, mut j0) = (dst_off / block, (dst_off % block) >> G);
+    let mut o = 0usize;
+    while o < dst.len() {
+        let base = b * block + j0;
+        // `j0 + 8 <= half`, so eight words from `base + k half` lie in block `b` of `src`; the
+        // run of `8 << G` output words at `o` lies in `dst`, whose length is whole runs.
+        debug_assert!(base + (n_out - 1) * half + 8 <= src.len() && o + (8 << G) <= dst.len());
+        // SAFETY: by the bounds above (`additive_fft_group` asserts whole blocks and runs).
+        let x = |k: usize| unsafe { _mm512_loadu_si512(src_ptr.add(base + k * half).cast()) };
+        let w = |t: usize, q: usize| {
+            let at = byte_lut_twiddle(luts[t], j0 << t) ^ at_zero[t];
+            _mm512_xor_si512(_mm512_set1_epi64(at as i64), small[t][q])
+        };
+        // SAFETY: as above.
+        let put = |i: usize, v: __m512i| unsafe { _mm512_storeu_si512(dst_ptr.add(o + 8 * i).cast(), v) };
+        match G {
+            1 => {
+                let (y0, y1) = butterfly(x(0), x(1), w(0, 0));
+                let (t0, t1) = (_mm512_unpacklo_epi64(y0, y1), _mm512_unpackhi_epi64(y0, y1));
+                let lo = _mm512_shuffle_i64x2::<0x44>(t0, t1);
+                let hi = _mm512_shuffle_i64x2::<0xee>(t0, t1);
+                put(0, _mm512_shuffle_i64x2::<0xd8>(lo, lo));
+                put(1, _mm512_shuffle_i64x2::<0xd8>(hi, hi));
+            }
+            2 => {
+                let w0 = w(0, 0);
+                let (a0, a1) = butterfly(x(0), x(1), w0);
+                let (a2, a3) = butterfly(x(2), x(3), w0);
+                let (y0, y1) = butterfly(a0, a2, w(1, 0));
+                let (y2, y3) = butterfly(a1, a3, w(1, 1));
+                let (t0, t1) = (_mm512_unpacklo_epi64(y0, y1), _mm512_unpackhi_epi64(y0, y1));
+                let (t2, t3) = (_mm512_unpacklo_epi64(y2, y3), _mm512_unpackhi_epi64(y2, y3));
+                let (e01, e23) = (_mm512_shuffle_i64x2::<0x44>(t0, t2), _mm512_shuffle_i64x2::<0xee>(t0, t2));
+                let (o01, o23) = (_mm512_shuffle_i64x2::<0x44>(t1, t3), _mm512_shuffle_i64x2::<0xee>(t1, t3));
+                put(0, _mm512_shuffle_i64x2::<0x88>(e01, o01));
+                put(1, _mm512_shuffle_i64x2::<0xdd>(e01, o01));
+                put(2, _mm512_shuffle_i64x2::<0x88>(e23, o23));
+                put(3, _mm512_shuffle_i64x2::<0xdd>(e23, o23));
+            }
+            _ => {
+                let w0 = w(0, 0);
+                let (a0, a1) = butterfly(x(0), x(1), w0);
+                let (a2, a3) = butterfly(x(2), x(3), w0);
+                let (a4, a5) = butterfly(x(4), x(5), w0);
+                let (a6, a7) = butterfly(x(6), x(7), w0);
+                let (w10, w11) = (w(1, 0), w(1, 1));
+                let (b0, b1) = butterfly(a0, a2, w10);
+                let (b2, b3) = butterfly(a1, a3, w11);
+                let (b4, b5) = butterfly(a4, a6, w10);
+                let (b6, b7) = butterfly(a5, a7, w11);
+                let (y0, y1) = butterfly(b0, b4, w(2, 0));
+                let (y2, y3) = butterfly(b1, b5, w(2, 1));
+                let (y4, y5) = butterfly(b2, b6, w(2, 2));
+                let (y6, y7) = butterfly(b3, b7, w(2, 3));
+                let (t0, t1) = (_mm512_unpacklo_epi64(y0, y1), _mm512_unpackhi_epi64(y0, y1));
+                let (t2, t3) = (_mm512_unpacklo_epi64(y2, y3), _mm512_unpackhi_epi64(y2, y3));
+                let (t4, t5) = (_mm512_unpacklo_epi64(y4, y5), _mm512_unpackhi_epi64(y4, y5));
+                let (t6, t7) = (_mm512_unpacklo_epi64(y6, y7), _mm512_unpackhi_epi64(y6, y7));
+                // Lanes `0, 2` and `1, 3` of the even words (`u`) and of the odd words (`v`).
+                let (u0, u1) = (_mm512_shuffle_i64x2::<0x88>(t0, t2), _mm512_shuffle_i64x2::<0xdd>(t0, t2));
+                let (u2, u3) = (_mm512_shuffle_i64x2::<0x88>(t4, t6), _mm512_shuffle_i64x2::<0xdd>(t4, t6));
+                let (v0, v1) = (_mm512_shuffle_i64x2::<0x88>(t1, t3), _mm512_shuffle_i64x2::<0xdd>(t1, t3));
+                let (v2, v3) = (_mm512_shuffle_i64x2::<0x88>(t5, t7), _mm512_shuffle_i64x2::<0xdd>(t5, t7));
+                put(0, _mm512_shuffle_i64x2::<0x88>(u0, u2));
+                put(1, _mm512_shuffle_i64x2::<0x88>(v0, v2));
+                put(2, _mm512_shuffle_i64x2::<0x88>(u1, u3));
+                put(3, _mm512_shuffle_i64x2::<0x88>(v1, v3));
+                put(4, _mm512_shuffle_i64x2::<0xdd>(u0, u2));
+                put(5, _mm512_shuffle_i64x2::<0xdd>(v0, v2));
+                put(6, _mm512_shuffle_i64x2::<0xdd>(u1, u3));
+                put(7, _mm512_shuffle_i64x2::<0xdd>(v1, v3));
+            }
+        }
+        o += 8 << G;
+        j0 += 8;
+        if j0 == half {
+            j0 = 0;
+            b += 1;
+        }
+    }
 }
 
 /// Fused carryless `GF(2^64)` row-XOR-FMA: `dst[i] ^= scalar * src[i]` for every `i < dst.len()`.
