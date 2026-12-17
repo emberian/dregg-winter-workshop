@@ -36,14 +36,20 @@ machines, so that a run trjitt proves is a run of the runtime's interpreter.
   (`SyscallRefines`). What the handlers do is a hypothesis of the run
   statement (`HandlerRel`).
 
-## What is claimed
+## What is claimed, and where it is proved
 
 Forward simulation of every trjitt step that continues or exits
-(`StepRefines`), and of every run that halts with `.ok` (`RunRefines`). A
-program that returns an error code exits normally with `r0 ≠ 0`, so failed
-instructions are covered. The faults that do not depend on memory are
-matched too: compute exhaustion, division, call depth, running past the
-text.
+(`StepRefines`, proved as `stepRefines` in `SolanaLift.Refine.Step`, with
+the memory half in `SolanaLift.Refine.Mem` and the arithmetic in
+`SolanaLift.Refine.Ops`), of a syscall instruction (`syscallRefines`), and
+of every run that halts with `.ok` (`RunRefines`, proved as `runRefines` in
+`SolanaLift.Refine.Run`). A program that returns an error code exits
+normally with `r0 ≠ 0`, so failed instructions are covered. The faults that
+do not depend on memory are matched too: compute exhaustion, division, call
+depth, running past the text.
+
+What remains a hypothesis: `ProgRel` (the two loaders produced the same
+program) and `HandlerRel` (the syscall handlers agree).
 
 ## What is not claimed
 
@@ -279,8 +285,12 @@ def SyscallRefines : Prop :=
     completes, keeps `I`, and leaves a state related to trjitt's once `Svm`
     has clamped the meter to what the caller had.
 
-    Discharged per syscall. A handler that never continues
-    (`Trjitt.Sbpf.defaultSyscallHandler`) meets it against every `Svm`
+    A syscall never ends the program successfully (Agave and `Svm` have no
+    such syscall: an exit is the `exit` instruction), so trjitt's handler
+    halting with `.ok` is excluded.
+
+    Discharged per syscall. A handler that never continues and halts with an
+    error (`Trjitt.Sbpf.defaultSyscallHandler`) meets it against every `Svm`
     handler, which is the case of a run without syscalls. -/
 def HandlerRel {σ : Type} (p : Svm.Program) (I : σ → Prop) (sysJ : Sbpf.SyscallHandler)
     (h : Svm.SyscallHandler σ) : Prop :=
@@ -288,6 +298,7 @@ def HandlerRel {σ : Type} (p : Svm.Program) (I : σ → Prop) (sysJ : Sbpf.Sysc
     match sysJ key j with
     | .cont j' => ∃ s' env', h key s env = .exit s' env' ∧ I env' ∧
         StateRel p j' { s' with cu := min s'.cu s.cu }
+    | .halt .ok _ => False
     | .halt _ _ => True
 
 /-- **Runs.** Every trjitt run that halts with `.ok` is a completed `Svm.run`
