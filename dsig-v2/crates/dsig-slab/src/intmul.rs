@@ -86,9 +86,11 @@
 //! the column batching `kb / 2^320`, the Frobenius sum-check `3 n / 2^320`, the batching of the
 //! `2K + 2G + 1` bit claims `(2K + 2G) / 2^320`, the bit sum-check `12 / 2^320`, the gathers
 //! `2 (m + mm) / 2^320` for `2^m` segment words and `2^mm` mask words. Lean proves the sum of
-//! these for the receiver composed step by step (`Dsig.Spine.IntMulSound.Compose`): for every
-//! prover strategy, if some row of the committed segment does not hold, the challenge tuples on
-//! which the receiver accepts with true evaluation claims on the segment and the mask are at most
+//! these, `Dsig.Spine.IntMulExponent.errorNumerator`, for the receiver composed step by step
+//! (`Dsig.Spine.IntMulSound.Compose`, `Plan.chain`): `Dsig.Spine.IntMulSound.chain_count_generator`
+//! (in `Dsig.Spine.IntMulSound.Sound`) says that for every prover strategy, if some row of some
+//! group of the committed segment does not hold, the challenge tuples on which the receiver
+//! accepts with true evaluation claims on the segment and the mask are at most
 //! `errorNumerator / |S|` of them; its link to `verify_in` is by reading. The generator's order is
 //! `Dsig.Spine.IntMulOrder.generator_hasOrder`. The rows' maps to words are bound into the
 //! transcript by their digest before the first challenge, and the shapes by their widths and
@@ -1433,26 +1435,10 @@ impl IntMulCo {
             .collect()
     }
 
-    /// The coefficients of the mask bits, `320` per column ([`Self::mask_scalars`]).
-    fn mask_coefs(&self, scalars: &[(BinExt, BinExt)]) -> Vec<BinExt> {
-        let frob = basis_frobenius();
-        let mut w = vec![BinExt::ZERO; ORDER_BITS * self.cols.len()];
-        par::for_each_aligned_chunk_mut(&mut w, ORDER_BITS, 1, |off, chunk| {
-            for (q, row) in chunk.chunks_exact_mut(ORDER_BITS).enumerate() {
-                let c = off / ORDER_BITS + q;
-                let (a, g) = scalars[c];
-                let conj = &frob[ORDER_BITS * (self.cols[c].twist % ORDER_BITS)..][..ORDER_BITS];
-                for (t, slot) in row.iter_mut().enumerate() {
-                    *slot = (a * frob[t]) ^ (g * conj[t]);
-                }
-            }
-        });
-        w
-    }
-
     /// Each mask word's weight at `theta` (`eq_theta` its table), word `u` of column `c` at
-    /// `5 c + u`: `sum_j eq(theta, j) coef(c, 64 u + j)` for [`Self::mask_coefs`], from the sums
-    /// `at[j][u] = sum_j' eq(theta, j') basis(64 u + j')^(2^j)` over the columns' twists.
+    /// `5 c + u`: `sum_j eq(theta, j) coef(c, 64 u + j)` for the coefficients of
+    /// [`Self::mask_scalars`], from the sums `at[j][u] = sum_j' eq(theta, j') basis(64 u + j')^(2^j)`
+    /// over the columns' twists.
     fn mask_word_weights(&self, eq_theta: &[BinExt], scalars: &[(BinExt, BinExt)]) -> Vec<BinExt> {
         let frob = basis_frobenius();
         let mut used = vec![false; ORDER_BITS];
@@ -2335,15 +2321,67 @@ impl Coprocessor for IntMulCo {
         let scalars = self.mask_scalars(&eq_rho_v, &eq_gamma, &eta_pows);
         let mut wv: Vec<BinExt> = self.run_coefs(&eq_rho_a, &eq_rho_c, &w_cols, &eta_pows).concat();
         let run_words = wv.len() / 64;
-        wv.extend(self.mask_coefs(&scalars));
         let mut ev: Vec<BinExt> = evals.concat();
         drop(evals);
-        let mask_used = &mask_words[..MASK_COL_WORDS * lb];
-        ev.extend(mask_used.iter().flat_map(|&word| (0..64).map(move |j| if (word >> j) & 1 == 1 { BinExt::ONE } else { BinExt::ZERO })));
-        debug_assert_eq!(wv.len(), ev.len());
         let mut bit_rounds = Vec::with_capacity(BIT_VARS);
         let mut theta = Vec::with_capacity(BIT_VARS);
-        for _ in 0..BIT_VARS {
+        // The first round. Bit `t` of column `c`'s mask has coefficient
+        // `A_c basis(t) + C_c basis(t)^(2^twist_c)` and its value is a bit, so the mask's part of
+        // `sum w0 e0` is `A_c E + C_c E^(2^twist)` for `E` the mask's even bits, and of
+        // `sum (w0 + w1)(e0 + e1)` the same of `D`, both bits of every pair whose bits differ.
+        let [mut c0, mut c2] = c02_par(&wv, &ev);
+        let even = 0x5555_5555_5555_5555u64;
+        let mask_terms = par::map_range(lb, 16, |c| {
+            let q = &mask_words[MASK_COL_WORDS * c..][..MASK_COL_WORDS];
+            let e = BinExt(core::array::from_fn(|l| GF2_64(q[l] & even)));
+            let d = BinExt(core::array::from_fn(|l| {
+                let x = (q[l] ^ (q[l] >> 1)) & even;
+                GF2_64(x | (x << 1))
+            }));
+            let ((a, g), tw) = (scalars[c], self.cols[c].twist);
+            [(a * e) ^ (g * frobenius(e, tw)), (a * d) ^ (g * frobenius(d, tw))]
+        });
+        for [m0, m2] in mask_terms {
+            c0 ^= m0;
+            c2 ^= m2;
+        }
+        bit_rounds.push(tx.send_pair(LABEL_BITS, [c0, c2]));
+        let r = tx.draw_challenge();
+        theta.push(r);
+        wv = fold_par(&wv, r);
+        ev = fold_par(&ev, r);
+        // The mask's coefficients after the round, `A_c B(i) + C_c B_twist(i)` from the basis and
+        // its conjugates folded once each, and its bits folded to `b0 + r (b0 + b1)`.
+        let frob = basis_frobenius();
+        let half = ORDER_BITS / 2;
+        let mut folded = vec![Vec::new(); ORDER_BITS];
+        for col in &self.cols {
+            let j = col.twist % ORDER_BITS;
+            if folded[j].is_empty() {
+                let row = &frob[ORDER_BITS * j..][..ORDER_BITS];
+                folded[j] = (0..half).map(|i| row[2 * i] ^ (r * (row[2 * i] ^ row[2 * i + 1]))).collect();
+            }
+        }
+        if folded[0].is_empty() {
+            folded[0] = (0..half).map(|i| frob[2 * i] ^ (r * (frob[2 * i] ^ frob[2 * i + 1]))).collect();
+        }
+        let mut mask_w = vec![BinExt::ZERO; half * lb];
+        par::for_each_aligned_chunk_mut(&mut mask_w, half, 1, |off, chunk| {
+            for (q, row) in chunk.chunks_exact_mut(half).enumerate() {
+                let c = off / half + q;
+                let (a, g) = scalars[c];
+                let (base, conj) = (&folded[0], &folded[self.cols[c].twist % ORDER_BITS]);
+                for (i, slot) in row.iter_mut().enumerate() {
+                    *slot = (a * base[i]) ^ (g * conj[i]);
+                }
+            }
+        });
+        let fold_bit = [BinExt::ZERO, BinExt::ONE ^ r, r, BinExt::ONE];
+        let mask_e = &mask_words[..MASK_COL_WORDS * lb];
+        wv.extend(mask_w);
+        ev.extend(mask_e.iter().flat_map(|&word| (0..32).map(move |p| fold_bit[((word >> (2 * p)) & 3) as usize])));
+        debug_assert_eq!(wv.len(), ev.len());
+        for _ in 1..BIT_VARS {
             bit_rounds.push(tx.send_pair(LABEL_BITS, c02_par(&wv, &ev)));
             let r = tx.draw_challenge();
             theta.push(r);
