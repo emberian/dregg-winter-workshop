@@ -25,6 +25,10 @@ pub(super) fn opening(dir: &Path) -> Result<(escrow::Opening, Terms)> {
 }
 
 pub fn prove(dir: &Path) -> Result<()> {
+    prove_to(dir, &mut std::io::stdout().lock())
+}
+
+pub(super) fn prove_to(dir: &Path, out: &mut impl std::io::Write) -> Result<()> {
     let (o, terms) = opening(dir)?;
     if o.worker.owner_root != escrow::worker_root()? {
         return Err("wrong worker".into());
@@ -32,14 +36,9 @@ pub fn prove(dir: &Path) -> Result<()> {
     let scope = o.scope;
     let frame = fs::read(dir.join("earned"))?;
     let tick = verify(terms, scope, &frame)?;
-    if !(1..=4).contains(&tick) || u64::from(tick) > terms.max_ticks {
-        return Err("invalid earned tick".into());
-    }
+    dreggference_node::paid_service::r1_group::plan(&terms, tick)?;
     let preimage = dreggference_wire::tab_voucher::TabTickFrame::from_wire_bytes(&frame)
         .map_err(|_| "bad frame")?
         .preimage;
-    write_claim(
-        o.prove(terms, tick.into(), preimage)?,
-        &mut std::io::stdout().lock(),
-    )
+    write_claim(o.prove(terms, tick.into(), preimage)?, out)
 }

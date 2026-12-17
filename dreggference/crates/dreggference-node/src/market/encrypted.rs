@@ -89,6 +89,7 @@ impl Bounded for Command {
 
 struct Order {
     root: PathBuf,
+    remote: bool,
     controller: PathBuf,
     buyer: PathBuf,
     wallet: Option<PathBuf>,
@@ -128,6 +129,10 @@ struct Lease {
 impl Order {
     fn command(&self, bin: &Path) -> Command {
         let mut cmd = Command::new(bin);
+        if bin != self.controller {
+            cmd.env_remove("DREGG_R1_PROVIDER")
+                .env_remove("DREGG_R1_IDENTITY");
+        }
         for key in [
             "DREGG_LOCAL_BUYER",
             "DREGG_LOCAL_WORKER",
@@ -191,20 +196,23 @@ impl Order {
             "initial"
         });
         if !dir.try_exists()? {
+            if self.remote && (prior.is_some() || env::var_os("DREGG_R1_PROVIDER").is_none()) {
+                return Err("remote order requires the pinned primary, no local fallback".into());
+            }
             // A directory is a durable start intent. Never launch a second
             // funding attempt when the first outcome is still ambiguous.
             if self.root.join("complete.json").try_exists()? {
                 return Err("missing lease in completed order".into());
             }
-            let worker = program("DPW_LIVE_WORKER_BIN")?;
             create(&dir)?;
             if let Some(roster) = self.roster()? {
                 retain(&dir, "roster.pin", &roster)?;
             }
             let mut cmd = self.command(&self.controller);
-            cmd.current_dir(&dir)
-                .env("DPW_LIVE_WORKER_BIN", worker)
-                .env("DREGG_EXIT_PIN", dir.join("pin"));
+            cmd.current_dir(&dir).env("DREGG_EXIT_PIN", dir.join("pin"));
+            if self.worker.is_none() && !self.remote {
+                cmd.env("DPW_LIVE_WORKER_BIN", program("DPW_LIVE_WORKER_BIN")?);
+            }
             if let Some(p) = prior {
                 cmd.arg("suffix")
                     .env("DREGG_PREFIX_JOB", p.dir.join("buyer"))
@@ -228,6 +236,33 @@ impl Order {
         };
         if saved != self.roster()? {
             return Err("operator roster changed".into());
+        }
+        if self.remote {
+            let worker = dir.join("worker");
+            if exact::<89>(&worker.join("remote.pin"))?
+                != exact::<89>(&worker.join("operator.pin"))?
+            {
+                return Err("remote operator changed".into());
+            }
+            // A synchronized buyer voucher is not an operator ACK. Let the
+            // cold operator claim independently. A later buyer can discover
+            // that first spend without the provider's private wallet files.
+            if !dir.join("settled.pin").try_exists()?
+                && (!dir.join("state").try_exists()? || !worker.join("claim.bin").try_exists()?)
+            {
+                let reply = self
+                    .command(&self.controller)
+                    .current_dir(&dir)
+                    .arg("reconcile-final")
+                    .bounded(32)?;
+                if !reply.status.success() {
+                    return Err("remote final delivery is unconfirmed".into());
+                }
+                if reply.stdout.len() != 32 {
+                    return Err("awaiting independent R1 operator collection".into());
+                }
+                retain(&dir, "settled.pin", &settled_pin(&dir, &reply.stdout)?)?;
+            }
         }
         if self.wallet.is_none()
             && !dir.join("state").try_exists()?
@@ -380,6 +415,9 @@ impl Order {
         let worker = lease.dir.join("worker");
         let claim = worker.join("claim.bin");
         if !claim.try_exists()? {
+            if self.remote {
+                return Err("missing R1 provider proof".into());
+            }
             let proof = self
                 .command(&self.controller)
                 .arg("prove")
@@ -539,7 +577,7 @@ fn refund_if_idle(root: &Path) -> Result<bool> {
     if !buyer.join("r1-mandate-1").try_exists()?
         || root.join("replacement").try_exists()?
         || root.join("complete.json").try_exists()?
-        || exact::<1>(&root.join("settlement.mode"))? != [0]
+        || !matches!(exact::<1>(&root.join("settlement.mode"))?, [0] | [2])
     {
         return Ok(false);
     }
@@ -601,7 +639,15 @@ pub(super) fn run(args: &[String]) -> Result<Outcome> {
             return Ok(Outcome::Refunded);
         }
     }
+    let remote = env::var_os("DREGG_R1_PROVIDER").is_some()
+        || (root.join("settlement.mode").try_exists()?
+            && exact::<1>(&root.join("settlement.mode"))? == [2]);
+    if remote && (compact || env::var_os("DREGG_TENDER_DIR").is_some()) {
+        return Err("R1 peer requires the noncompact primary".into());
+    }
+    let transport = if remote { 2 } else { u8::from(compact) };
     let mut order = Order {
+        remote,
         tag: None,
         controller: program("PRIVATE_PURCHASE")?,
         buyer: program("PRIVATE_BUYER")?,
@@ -610,7 +656,7 @@ pub(super) fn run(args: &[String]) -> Result<Outcome> {
         } else {
             Some(program("EARNED_EXIT")?)
         },
-        worker: if compact {
+        worker: if compact || remote {
             None
         } else {
             Some(program("DPW_LIVE_WORKER_BIN")?)
@@ -642,7 +688,7 @@ pub(super) fn run(args: &[String]) -> Result<Outcome> {
     let fresh = !order.root.join("initial").try_exists()?;
     let mode = order.root.join("settlement.mode");
     if mode.try_exists()? {
-        if exact::<1>(&mode)? != [u8::from(compact)] {
+        if exact::<1>(&mode)? != [transport] {
             return Err("settlement mode differs from retained order".into());
         }
     } else if !fresh {
@@ -685,7 +731,7 @@ pub(super) fn run(args: &[String]) -> Result<Outcome> {
         }
     }
     if fresh && !mode.try_exists()? {
-        retain(&order.root, "settlement.mode", &[u8::from(compact)])?;
+        retain(&order.root, "settlement.mode", &[transport])?;
     }
     match order.complete() {
         Err(error) if !compact && refund_if_idle(&order.root)? => {

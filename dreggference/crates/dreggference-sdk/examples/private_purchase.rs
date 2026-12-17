@@ -10,6 +10,10 @@ mod escrow;
 mod finalize;
 #[path = "private_purchase/handoff.rs"]
 mod handoff;
+#[path = "private_purchase/peer_exit.rs"]
+mod peer_exit;
+#[path = "private_purchase/remote.rs"]
+mod remote;
 #[path = "private_purchase/renew.rs"]
 mod renew;
 #[path = "private_purchase/tender.rs"]
@@ -153,6 +157,12 @@ fn publish(dir: &Path, leaf: [u8; 32], tick: u8) -> std::io::Result<()> {
     fs::File::open(dir)?.sync_all()
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if matches!(
+        env::args().nth(1).as_deref(),
+        Some("r1-identity" | "r1-provider" | "r1-collect")
+    ) {
+        return remote::dispatch(&env::args().skip(1).collect::<Vec<_>>());
+    }
     let arg = env::args()
         .nth(1)
         .ok_or("expected renew DIR, resident, full, cut, kill, suffix, audit DIR, balance, fault, lost, predelivery, stranded, withhold, endwithhold, resume or timeout")?;
@@ -268,6 +278,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "DPW_LIVE_WORKER_BIN",
             "DREGG_BONSAI_2B_GGUF",
         ] {
+            if name == "DPW_LIVE_WORKER_BIN" && env::var_os("DREGG_R1_PROVIDER").is_some() {
+                continue;
+            }
             if !env::var_os(name).is_some_and(|p| Path::new(&p).is_file()) {
                 return Err(format!("missing encrypted purchase input {name}").into());
             }
@@ -351,6 +364,8 @@ fn purchase(
     }
     let managed =
         arg == "managed" || (arg == "suffix" && env::var_os("DREGG_MANAGED_ORDER").is_some());
+    // Authenticate the provider before creating either the channel or the auction.
+    let peer = remote::connect(arg)?;
     let compact = match env::var("DREGG_COMPACT_ORDER").as_deref() {
         Ok("1") => true,
         Ok("0") | Err(std::env::VarError::NotPresent) => false,
@@ -383,7 +398,8 @@ fn purchase(
     let mut market = env::var_os("DREGG_MARKET_ROOT")
         .map(|root| LocalMarket::open(Path::new(&root)))
         .transpose()?;
-    let mut seed: [u8; 32] = draw_os_bytes().unwrap();
+    let mut seed =
+        zeroize::Zeroizing::new(draw_os_bytes::<32>().map_err(|_| "missing payer entropy")?);
     let t;
     let (mut bank, terms, award) = if arg == "suffix" {
         t = Instant::now();
@@ -516,7 +532,7 @@ fn purchase(
         publish(operator, leaf, 0)?;
     } else {
         publish(&dir, leaf, 0)?;
-        if operator.is_none() {
+        if operator.is_none() && peer.is_none() {
             fs::write(dir.join("key"), [if winner == 45 { 47u8 } else { 46 }; 57])?;
         }
     }
@@ -552,7 +568,7 @@ fn purchase(
         // Kill the connection at tick two before ACK. The controller retains
         // the seed, while the new operator checks only its stored voucher.
         assert_eq!(
-            serve("lost", &dir, &outbox, &bank, terms, &seed, 0, None)?,
+            serve("lost", &dir, &outbox, &bank, terms, &seed, 0, None, None)?,
             2
         );
         let earned = fs::read(dir.join("earned"))?;
@@ -564,11 +580,13 @@ fn purchase(
             "both sessions closed, replaying paid prefix of {} projections",
             prior * 24
         );
-        serve("resume", &dir, &outbox, &bank, terms, &seed, prior, None)?
+        serve(
+            "resume", &dir, &outbox, &bank, terms, &seed, prior, None, None,
+        )?
     } else {
-        serve(arg, &dir, &outbox, &bank, terms, &seed, 0, resident)?
+        serve(arg, &dir, &outbox, &bank, terms, &seed, 0, resident, peer)?
     };
-    zeroize::Zeroize::zeroize(&mut seed);
+    zeroize::Zeroize::zeroize(&mut *seed);
     if expected == 0 {
         assert_eq!(bank.refund(terms)?, 140);
         eprintln!("no voucher, expiry restored 140");
@@ -806,11 +824,14 @@ fn serve(
     seed: &[u8; 32],
     prior: u32,
     resident: Option<(&Path, u16)>,
+    mut peer: Option<remote::Link>,
 ) -> Result<u32, Box<dyn std::error::Error>> {
     let leaf = bank.live_leaf(terms)?;
     check_live(dir, bank, terms)?;
     let t = Instant::now();
-    let (mut worker, port) = if let Some((_, port)) = resident {
+    let (mut worker, port) = if let Some(link) = &mut peer {
+        (None, remote::start(link, dir, leaf)?)
+    } else if let Some((_, port)) = resident {
         (None, port)
     } else {
         let (worker, port) = spawn_worker(arg, dir, prior, Some(terms))?;
@@ -823,11 +844,21 @@ fn serve(
         || (env::var("DREGG_MANAGED_ORDER").as_deref() == Ok("1")
             && matches!(arg, "managed" | "suffix")
             && env::var("DREGG_COMPACT_ORDER").as_deref() != Ok("1"));
-    if native {
-        buyer.env("DREGG_NATIVE_R1", "1");
-    }
+    // A full-capacity suffix discloses the last PayWord preimage. Never
+    // derive the buyer's Bushel signing or checkpoint key from that word.
+    // Keep this independent key for exactly the life of this controller.
+    let approval = if native {
+        buyer.env("DREGG_NATIVE_R1", "2");
+        Some(zeroize::Zeroizing::new(
+            draw_os_bytes::<32>().map_err(|_| "missing R1 approval entropy")?,
+        ))
+    } else {
+        None
+    };
     buyer
         .env_remove("DPW_ORDER_PIN")
+        .env_remove("DREGG_R1_PROVIDER")
+        .env_remove("DREGG_R1_IDENTITY")
         .env_remove("DREGG_TENDER_DIR");
     if dir.join("operator.pin").try_exists()? {
         buyer.env("DPW_ORDER_PIN", dir.join("operator.pin"));
@@ -868,6 +899,9 @@ fn serve(
             &terms.pay_root,
         ] {
             input.write_all(b)?;
+        }
+        if let Some(key) = &approval {
+            input.write_all(key.as_ref())?;
         }
         if arg == "suffix" {
             input.write_all(&[
@@ -1019,6 +1053,9 @@ fn serve(
                 dreggference_node::paid_service::r1_group::require_publication(outbox, leaf, i)?;
             }
             check_live(dir, bank, terms)?;
+            if let Some(link) = &mut peer {
+                remote::credit(link, dir, &wire, i)?;
+            }
             tender::credit(dir, terms, leaf, &wire, i)?;
             if env::var("DREGG_COMPACT_ORDER").as_deref() == Ok("1") {
                 // Once the external signer has acknowledged the exact frame,

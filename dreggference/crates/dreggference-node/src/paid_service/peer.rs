@@ -151,6 +151,19 @@ pub async fn connect(endpoint: &Endpoint, remote: &str, alpn: &[u8]) -> Result<C
     connect_with(endpoint, remote, alpn, Default::default()).await
 }
 
+/// Detect loss independently of the application deadline. Proof generation
+/// and initial sketch generation can legitimately silence a live connection.
+pub fn session_options(heartbeat: Duration) -> iroh::endpoint::ConnectOptions {
+    let transport = iroh::endpoint::QuicTransportConfig::builder()
+        .keep_alive_interval(heartbeat)
+        .default_path_keep_alive_interval(heartbeat)
+        .max_idle_timeout(Some(
+            (heartbeat * 5).try_into().expect("short QUIC timeout"),
+        ))
+        .build();
+    iroh::endpoint::ConnectOptions::new().with_transport_config(transport)
+}
+
 /// Apply connection-specific transport settings under the same route, timeout
 /// and identity checks as ordinary market discovery.
 pub async fn connect_with(
