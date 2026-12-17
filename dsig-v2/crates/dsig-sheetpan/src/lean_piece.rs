@@ -49,6 +49,8 @@ pub const BS: &[u8] = include_bytes!("../descriptors/bs.spg");
 pub const WORK: &[u8] = include_bytes!("../descriptors/work.spg");
 /// `Dsig.Sheetpan.Work.Base.template`.
 pub const WORK_BASE: &[u8] = include_bytes!("../descriptors/work_base.spg");
+/// `Dsig.Sheetpan.Blocks.template`: the uniform blocks of a cycle program.
+pub const BLOCKS: &[u8] = include_bytes!("../descriptors/blocks.spg");
 /// `Dsig.Sheetpan.Chain.deg4`: degree-four monomial round chains.
 pub const CHAIN4: &[u8] = include_bytes!("../descriptors/chain4.spg");
 /// `Dsig.Sheetpan.Chain.deg2`: degree-two `[c0, c2]` round chains.
