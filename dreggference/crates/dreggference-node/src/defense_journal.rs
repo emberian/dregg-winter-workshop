@@ -1743,6 +1743,9 @@ thread_local! {
     static Y_TREE_REBUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod cut;
+
 #[cfg(test)]
 mod tests {
     use super::*;

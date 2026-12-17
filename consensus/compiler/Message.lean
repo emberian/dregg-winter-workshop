@@ -196,8 +196,3 @@ def run (args : List String) : Except String (UInt32 × String) := do
       ",\"fields\":" ++ toString (fs.map Field.key) ++ ",\"cells\":[" ++ body ++ "]}")
 
 end Message
-
-def main (args : List String) : IO UInt32 := do
-  match Message.run args with
-  | .error why => IO.eprintln why; return 2
-  | .ok (code, result) => IO.println result; return code

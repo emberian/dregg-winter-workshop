@@ -8,8 +8,8 @@ use std::{
     thread,
 };
 
-type Reply = (&'static str, Value);
-fn mock(script: Vec<Reply>) -> (RpcChainClient, thread::JoinHandle<Vec<Value>>) {
+pub(super) type Reply = (&'static str, Value);
+pub(super) fn mock(script: Vec<Reply>) -> (RpcChainClient, thread::JoinHandle<Vec<Value>>) {
     mock_delivery(script, |_| {})
 }
 fn mock_delivery(

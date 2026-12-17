@@ -2,6 +2,7 @@
 //! envelopes before calling step. Initialize one private SponsorBook per payer across all Jobs.
 //! Confirmed means RPC confirmation, subject to rollback.
 use super::*;
+pub mod rescue;
 use dreggference_sdk::{coreceipt_flash::ix_settle_or_refund_pool5_payword, pool_tab::*};
 use dreggference_wire::{
     coreceipt_flash::SettleOrRefundPool5PayWordArgs as Args,
@@ -684,20 +685,24 @@ pub fn marker_history(
 }
 
 fn broadcast(rpc: &RpcChainClient, p: &Packet) -> Result<Progress, ChainError> {
+    broadcast_wire(rpc, &p.bytes, &p.signature)
+}
+
+fn broadcast_wire(rpc: &RpcChainClient, bytes: &str, signature: &str) -> Result<Progress, ChainError> {
     let received = match rpc.rpc_call(
         "sendTransaction",
-        json!([p.bytes,{"encoding":"base64","preflightCommitment":"confirmed","maxRetries":0}]),
+        json!([bytes,{"encoding":"base64","preflightCommitment":"confirmed","maxRetries":0}]),
     ) {
         // An earlier broadcast of these exact journal bytes may have landed
         // while the status RPC was still behind. Keep the existing ticket.
         // Only reconcile() can advance it after checking this signature.
-        Err(ChainError::AlreadyProcessed) => return Ok(Progress::Pending(p.signature.clone())),
+        Err(ChainError::AlreadyProcessed) => return Ok(Progress::Pending(signature.to_owned())),
         result => result?,
     };
-    if received.as_str() != Some(p.signature.as_str()) {
+    if received.as_str() != Some(signature) {
         return Err(bad("unexpected submission signature"));
     }
-    Ok(Progress::Pending(p.signature.clone()))
+    Ok(Progress::Pending(signature.to_owned()))
 }
 
 fn reconcile(
