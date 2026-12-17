@@ -36,12 +36,18 @@ pub const MODEL_ID: u64 = 1;
 /// The operator's Ed448 seed; its ML-DSA-44 receipt key derives from it.
 pub const OPERATOR_ED448_SEED: [u8; 57] = [0x61; 57];
 
+/// The image of the program `name`: from its variable when set (as the SDK
+/// reads `DREGG_PROGRAM_SO`), so a fresh SBF build of every program the
+/// deployment loads can be tested in place, otherwise from `target/deploy`.
 pub fn deploy_so(name: &str) -> PathBuf {
-    // Match the SDK's override so a fresh SBF build can be tested in place.
-    if name == "dreggference_program.so" {
-        if let Some(path) = std::env::var_os("DREGG_PROGRAM_SO") {
-            return PathBuf::from(path);
-        }
+    let var = match name {
+        "dreggference_program.so" => Some("DREGG_PROGRAM_SO"),
+        "dreggference_col_dispute.so" => Some("DREGG_COL_DISPUTE_SO"),
+        "qsag_solana_sbf.so" => Some("QSAG_SOLANA_SBF_SO"),
+        _ => None,
+    };
+    if let Some(path) = var.and_then(std::env::var_os) {
+        return PathBuf::from(path);
     }
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/deploy")

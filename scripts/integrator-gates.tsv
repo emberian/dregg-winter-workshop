@@ -29,7 +29,7 @@ mesh	dreggference-node	bin:payword-settlement	-	sponsor	light	-	-
 mesh	dreggference-node	lib	-	every_committed_description_with_a_solana_section_names_a_deployment	light	-	-
 int-stack	dreggference-node	lib	-	network::tests cold_callback_and_lost_ack listener_tests	light	-	-
 int-stack	dreggference-node	test:fi_journey	-	-	light	-	--nocapture --test-threads=1
-integration	dreggference-node	test:full_system_litesvm_acceptance	-	registry_roster	light	-	-
+integration	dreggference-node	test:full_system_litesvm_acceptance	-	registry_roster	light	DREGG_PROGRAM_SO=/home/ember/mdpool/dww-integ/sbf/current/dreggference_program.so DREGG_COL_DISPUTE_SO=/home/ember/mdpool/dww-integ/sbf/current/dreggference_col_dispute.so QSAG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/qsag_solana_sbf.so	-
 keygate-authmesh	keygate	all	-	keygate-worker grant_ tooth_pod_claim_token every_grant_matches	light	-	-
 keygate-authmesh	keygate	test:cli	-	tooth_cli_init_serve_set_mint_attenuate_forward_revoke	light	-	-
 keygate-authmesh	keygate-broker	lib	-	guardrail_policy_fails_closed gateway_extracts_and_strips_guardrail bearer_sources tooth_begin_and_cut_watch tooth_flight_snapshot	light	-	-
@@ -129,7 +129,7 @@ pyret	panzk-zkvm	test:pool5_joinsplit_poi	-	association_pair_batch_receiver_chec
 mesh-market	dreggference-node	bin:dreggfi-devnetd	-	-	light	-	-
 sp-lanes	panzk-zkvm	test:cycle_tab	-	tab_escrow_batch_capacity	heavy	PANZK_TAB_COPIES=1,8,32 DSIG_THREADS=4 RAYON_NUM_THREADS=4	--ignored --nocapture
 pyret-g3	path:panzk/research/bank	bin:bank-xof	-	plan::tests::equal_suffix_with_different_predecessors_stays_distinct	light	-	-
-mesh-market	dreggference-node	test:full_system_litesvm_acceptance	-	enrolment registry_roster	light	DREGG_PROGRAM_SO=/home/ember/mdpool/dww-integ/sbf/current/dreggference_program.so	--nocapture
+mesh-market	dreggference-node	test:full_system_litesvm_acceptance	-	enrolment registry_roster	light	DREGG_PROGRAM_SO=/home/ember/mdpool/dww-integ/sbf/current/dreggference_program.so DREGG_COL_DISPUTE_SO=/home/ember/mdpool/dww-integ/sbf/current/dreggference_col_dispute.so QSAG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/qsag_solana_sbf.so	--nocapture
 pyret-g5	dreggference-node	bin:buy-confidential	-	-	light	-	-
 pyret-g5	dreggference-node	example:private_step	-	delivery::tests	light	-	-
 pyret-g5	dreggference-sdk	example:private_purchase	-	tender::tests	light	-	-
