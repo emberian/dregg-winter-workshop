@@ -1,13 +1,32 @@
 // Pack the checked-in records, the tab program and local WASM verifiers.
 // No wallet state, session data, server credentials or remote connections.
-import { readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { readFileSync, statSync, writeFileSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 
 const path = process.argv[2];
 if (!path || (process.argv[3] && !["--finality", "--receipts", "--native"].includes(process.argv[3])))
-  throw Error("Usage: node scripts/pack-workbench.mjs OUTPUT.html [--finality|--receipts|--native]");
+  throw Error("Usage: node scripts/pack-workbench.mjs OUTPUT.html [--finality|--receipts|--native] [--attach-notice FILE.notice EXPECTED_SHA256]");
+// Only explicit private copies carry a receipt. An embedded fingerprint
+// checks file consistency; it cannot independently authenticate the sender.
+const attach = process.argv[3] === "--receipts" && process.argv[4] === "--attach-notice";
+if (attach ? process.argv.length !== 7 : process.argv.length > 4)
+  throw Error("Usage: node scripts/pack-workbench.mjs OUTPUT.html --receipts --attach-notice FILE.notice EXPECTED_SHA256");
+let included;
+if (attach) {
+  const input = process.argv[5];
+  const pin = process.argv[6].toLowerCase();
+  const size = statSync(input).size;
+  if (size <= 130 || size > 130 + (8 << 20) || !/^[0-9a-f]{64}$/.test(pin))
+    throw Error("Supply a bounded .notice and the independently retained SHA-256.");
+  const bytes = readFileSync(input);
+  if (bytes.length !== size || bytes.subarray(0, 8).toString("ascii") !== "DRGFIAC1" ||
+      createHash("sha256").update(bytes).digest("hex") !== pin)
+    throw Error("The original receipt and buyer fingerprint must match.");
+  included = { "included.notice": bytes.toString("base64"), "included.sha256": pin };
+}
 const entry = process.argv[3] === "--finality"
   ? 'if (!location.hash) location.replace("#protocol/interchain/sol-eth-paid/finality/mainnet");'
   : process.argv[3] === "--receipts" ? 'if (!location.hash) location.replace("#activity/receipts");'
@@ -32,6 +51,7 @@ const archive = Object.fromEntries(
     "dreggfi_vault.wasm",
   ].map((key) => [key, encode("public/" + key)]),
 );
+if (included) Object.assign(archive, included);
 // Use the same worker and pinned circuit when opened from a file.
 // The existing explorer Wasm in the archive is shared by both verifiers.
 for (const worker of ["local-claim", "finality/check", "notice"]) {
@@ -68,7 +88,8 @@ const { outputFiles } = await build({
   ],
 });
 const icon = "data:image/svg+xml;base64," + encode("public/dreggfi.svg");
-const styles = ["desk", "protocol", "compute", "native-r1", "flows/network", "activity", "notice"].map(name => read("src/" + name + ".css")).join("\n");
+const styles = ["desk", "enamel", "protocol", "compute", "native-r1", "flows/network", "activity", "notice", "flows/receipt-r1"].map(name => read("src/" + name + ".css")).join("\n")
+  .replace('url("./signal-traces.svg")', 'url("data:image/svg+xml;base64,' + encode("src/signal-traces.svg") + '")');
 const appearance = read("index.html").match(/<label class="df-theme"[^>]*>[\s\S]*?<\/label>/)?.[0];
 if (!appearance?.includes('id="appearance"')) throw Error("Missing appearance selector");
 const content = `<!doctype html>
@@ -110,5 +131,5 @@ const content = `<!doctype html>
   <script>${entry}window.DREGG_FILES=${JSON.stringify(archive)};${outputFiles[0].text}</script>
 </body>
 </html>`;
-writeFileSync(file, content, { flag: "wx" });
+writeFileSync(file, content, { flag: "wx", mode: included ? 0o600 : 0o644 });
 console.log("Wrote", file, content.length, "characters");

@@ -83,7 +83,11 @@ try {
   }
   await clean();
   await fits();
-  if (offline) {
+  const bundled = await page.locator("#notice-included").isVisible();
+  if (bundled) {
+    assert(offline, "No notice should be embedded in the hosted app");
+    assert(await filePicker.isHidden() && await digest.isHidden());
+  } else if (offline) {
     const transfer = await page.evaluateHandle(raw => {
       const dt = new DataTransfer();
       dt.items.add(new File([Uint8Array.from(atob(raw), c => c.charCodeAt(0))], "payment.notice"));
@@ -94,7 +98,10 @@ try {
   } else {
     await filePicker.setInputFiles({ name: "payment.notice", mimeType: "application/octet-stream", buffer: bytes });
   }
-  await digest.fill(pin);
+  if (!bundled) {
+    await digest.fill(JSON.stringify({ sha256: pin, bytes: size, paid: Number(paid) }));
+    assert.equal(await digest.inputValue(), pin);
+  }
   await verify.focus();
   const start = performance.now();
   await verify.press("Enter");
@@ -107,10 +114,16 @@ try {
   assert.match(await status.textContent(), /Payment and delivery are not confirmed/);
   assert((await page.locator("#notice-amount").textContent()).replace(/[^0-9]/g, "") === String(paid));
   assert((await page.locator("#notice-bytes").textContent()).replace(/[^0-9]/g, "") === String(size));
+  await page.getByText("Proof and identifiers", { exact: true }).click();
+  assert.match(await page.locator("#notice-call").textContent(), /^[0-9a-f]{32}$/);
+  assert.equal((await page.locator("#notice-ceiling").textContent()).replace(/[^0-9]/g, ""), String(paid));
+  const proofBytes = Number((await page.locator("#notice-proof-bytes").textContent()).replace(/[^0-9]/g, ""));
+  assert(proofBytes > 0 && proofBytes < size);
   for (const [id, value] of Object.entries(expected)) {
     const text = await page.locator("#notice-" + id).textContent();
     assert(text.replace(/\s/g, "").toLowerCase() === value, "wrong displayed " + id);
   }
+  if (bundled) assert.match(await status.textContent(), /Sender identity is unconfirmed/);
   assert.equal(checks, offline ? 0 : 1);
   await fits();
   await page.setViewportSize(desktop);

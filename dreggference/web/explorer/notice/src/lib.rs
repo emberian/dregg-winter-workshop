@@ -19,6 +19,17 @@ pub extern "C" fn reserve(size: usize) -> *mut u8 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn verify_notice() -> i32 {
-    INPUT.with_borrow(|bytes| i32::from(notice::verify(bytes).is_err()))
+pub extern "C" fn verify_notice_details() -> i32 {
+    INPUT.with_borrow_mut(|bytes| {
+        let Ok(verified) = notice::verify(bytes) else {
+            return -1;
+        };
+        // Return only authenticated values. The worker owns the original
+        // immutable File, so the first 32 bytes of scratch can be reused.
+        bytes[0..4].copy_from_slice(&(verified.proof_bytes as u32).to_le_bytes());
+        bytes[4..8].copy_from_slice(&(verified.redacted_spans as u32).to_le_bytes());
+        bytes[8..16].copy_from_slice(&verified.manifest.cap.to_le_bytes());
+        bytes[16..32].copy_from_slice(&verified.call_id);
+        0
+    })
 }
