@@ -66,6 +66,8 @@ fn main() {
                 "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)",
             ),
             ("im_mask_gather", "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)"),
+            ("im_receive", "uint64_t %(uint64_t,uint64_t)"),
+            ("im_plan_ok", "uint8_t %(uint64_t)"),
         ],
         "slab_intmul",
     );
