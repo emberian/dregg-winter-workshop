@@ -345,8 +345,11 @@ structure Key where
 
 /-! ## Shapes -/
 
-/-- `n.max(1).next_power_of_two().trailing_zeros()`. -/
-def ceilLog2 (n : Nat) : Nat := Nat.log2 (Nat.nextPowerOfTwo (max n 1))
+/-- One past the last stream word, in bits (`bits(end - 1)`). -/
+def bitsOf (n : Nat) : Nat := if n = 0 then 0 else Nat.log2 n + 1
+
+/-- `n.max(1).next_power_of_two().trailing_zeros()`: the bits of `max n 1 - 1`. -/
+def ceilLog2 (n : Nat) : Nat := bitsOf (max n 1 - 1)
 
 def WordRegion.rowVars (r : WordRegion) : Nat := max (ceilLog2 r.region.rows.length) r.minRowVars
 def WordRegion.segVars (r : WordRegion) : Nat := 6 + r.region.wordVars + r.region.laneVars
@@ -374,9 +377,6 @@ def Key.linkDims (k : Key) : Nat × Nat × Nat :=
   let p := max ((k.ranges.map (·.pairs.length) ++ k.triples.map (·.triples.length)).foldr max 1) 1
   (max (ceilLog2 r) k.minLinkDims.1, max (ceilLog2 l) k.minLinkDims.2.1,
     max (ceilLog2 p) k.minLinkDims.2.2)
-
-/-- One past the last stream word, in bits (`bits(end - 1)`). -/
-def bitsOf (n : Nat) : Nat := if n = 0 then 0 else Nat.log2 n + 1
 
 /-- `TranscriptCheckSpec::lift_width`. -/
 def Transcript.liftWidth (t : Transcript) : Nat :=
