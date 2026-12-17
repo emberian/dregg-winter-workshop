@@ -20,11 +20,9 @@ export function relayFailure(error: unknown, fallbackTitle: string) {
 
 export function swapOutcome(response: unknown) {
   const route = objectString(response, "settlement_route");
-  const id = objectString(response, "order_id");
-  if (route === "dark_cow_queued" && id) return { kind: "queued", id } as const;
   const sold = objectString(response, "sold_amount");
   const delivered = objectString(response, "buy_delivered");
-  if ((route === "atomic_flash_swap" || route === "dark_cow_netted") &&
+  if (route === "atomic_flash_swap" &&
       sold && /^[1-9]\d*$/.test(sold) && delivered && /^[1-9]\d*$/.test(delivered)) {
     return { kind: "filled", route, sold, delivered } as const;
   }

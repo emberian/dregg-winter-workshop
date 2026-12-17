@@ -38,8 +38,8 @@ export async function readPool():Promise<Inspectable>{
       funding:String(r.coreceipt_funding_vk_digest)},refs:{pool:"pool"}});
   offerObject({id:"live/spine",title:"Spine",kind:"Ledger",source,
     fields:{height:String(r.spine_tip_height),address:String(r.spine_vault_pda)},refs:{pool:"pool"}});
-  offerObject({id:"live/queue",title:"Order book",kind:"Market",source,
-    fields:{resting:String(r.dark_cow_resting_orders),AMM:String(r.amm_pool_pda)},refs:{pool:"pool"}});
+  offerObject({id:"live/queue",title:"Swap pool",kind:"Market",source,
+    fields:{AMM:String(r.amm_pool_pda)},refs:{pool:"pool"}});
   const item:Inspectable={...poolObject(),fields,source,state:"live",refs:{
     verifier:"live/verifier",spine:"live/spine",market:"live/queue",...refs}};
   return item;

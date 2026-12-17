@@ -7,8 +7,8 @@ export type AssetKey = "wsol" | "usdc" | "dregg";
 
 /**
  * Which note tree a leaf lives in. `pool5_l1` is the on-chain `DRGPOOL5` tree; `layerless_spine` holds
- * everything the daemon settles outside it (Layerless Spine JoinSplits, Dark CoW netting, fiat
- * settlements). Leaf indices restart at 0 in each tree.
+ * what the relay settles in its own ledger (fiat escrows and proceeds, and spine JoinSplits of
+ * those notes). Leaf indices restart at 0 in each tree.
  */
 export type LeafTree = "pool5_l1" | "layerless_spine";
 
