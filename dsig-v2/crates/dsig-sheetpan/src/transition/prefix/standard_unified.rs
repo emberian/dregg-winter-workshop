@@ -482,7 +482,7 @@ fn record_core(
             s.bs_r_i.push(wr.draw(8 * lane + 1));
         }
         equal(&mut reg, PRODUCT.base_lane, s.bs_e_val);
-        PRODUCT.emit_rows(&mut reg);
+        crate::lean_piece::high_deg_chain(&mut reg, PRODUCT.deg, PRODUCT.base_lane, PRODUCT.count)?;
         let r = wr.values(&s.bs_r_i);
         PRODUCT.fill(wr.words, bs.e_val, &bs.prod_rounds, &r);
         s.bs_prod_final = (PRODUCT.base_lane + PRODUCT.count) * 8;

@@ -5,7 +5,6 @@
 use super::{KECCAK_GKR_LAYERS as N, KECCAK_RC_BITS, KeccakGkrLayout as K, KeccakLayerWitness, V};
 use crate::circuit_layout::STEP_KECCAK_LOG_INSTANCES;
 use crate::gadgets::{
-    emit_sumcheck_deg3_monomial_rows, emit_sumcheck_gruen_rows,
     fill_sumcheck_deg2, fill_sumcheck_deg3_monomial, fill_sumcheck_deg3_monomial_boundary,
     fill_sumcheck_gruen, fill_sumcheck_gruen_boundary,
 };
@@ -277,16 +276,18 @@ impl Schedule {
 
         let mut chains = Region::new(self.seg, 11, 3);
         chains.tail_lane_end = 0;
-        emit_sumcheck_gruen_rows(&mut chains, PACK_BASE, self.packs(N) - PACK_BASE - 1);
+        crate::lean_piece::gruen_chain(&mut chains, PACK_BASE, self.packs(N) - PACK_BASE - 1)
+            .expect("Dsig.Sheetpan.Chain.gruen at the fixed Keccak pack chain");
         // Each contiguous group has one boundary lane between rounds.
         let mut start = 0;
         for end in 1..=N {
             if end == N || self.pos(end) != self.pos(end - 1) + POS + 1 {
-                emit_sumcheck_deg3_monomial_rows(
+                crate::lean_piece::deg3m_chain(
                     &mut chains,
                     self.pos(start),
                     (end - start) * (POS + 1) - 1,
-                );
+                )
+                .expect("Dsig.Sheetpan.Chain.deg3m at the fixed Keccak position chains");
                 start = end;
             }
         }
