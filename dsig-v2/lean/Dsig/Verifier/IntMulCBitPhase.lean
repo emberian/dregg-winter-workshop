@@ -223,7 +223,7 @@ theorem bT24_eq (seg : Nat → BitVec 64) : ∃ L : List F, bT24 env t3 = St.mk 
       (thv env t3)) (rwv env t3)]) ((b2Fn env t3).d + 7 + (decode env.w).m)
     ((b2Fn env t3).ok && decide (scRunC (segQ env t3) 2 [] (fsv env t3) (rwv env t3)
       = mul (mle (((decode env.w).segRuns env.g).omega ((decode env.w).words seg) (bt1, colOutAt env t3 bt)
-        (etv env t3) (thv env t3)) (rwv env t3)) (svv env t3))) := by
+        (etv env t3) (thv env t3)) (rwv env t3)) (svv env t3))) ∧ L.length ≤ 2 ^ 38 := by
   have hK := K_lt20 hW; have hG := G_lt hW; have hm := m_le hW
   have hL40 : (b2Fn env t3).s.length < 2 ^ 40 := by omega
   have l22 := len22 hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNb
@@ -247,16 +247,142 @@ theorem bT24_eq (seg : Nat → BitVec 64) : ∃ L : List F, bT24 env t3 = St.mk 
   have g3 : (IntMulC.top (H := Model env) (bT23 env t3) : F) = mle (((decode env.w).segRuns env.g).omega
       ((decode env.w).words seg) (bt1, colOutAt env t3 bt) (etv env t3) (thv env t3)) (rwv env t3) := by
     rw [hL']; exact top_eq (St.mk ((bT22 env t3).s ++ L) _ _) _ (by simp; omega)
-  refine ⟨L, ?_⟩
+  refine ⟨L, ?_, hl⟩
   have hp1 : (UInt64.ofNat (bT20 env t3).s.length - 1).toNat = (bT20 env t3).s.length - 1 := by
     rw [u_sub (by rw [u_ofNat (by omega)]; simp; omega), u_ofNat (by omega)]; rfl
   have hp2 : (UInt64.ofNat (bT21 env t3).s.length).toNat = (bT21 env t3).s.length := u_ofNat (by omega)
   unfold bT24
   rw [assertZero_def]
-  simp only [sub_def, mul_def, get_def, len_def, hp1, hp2, g1, g2, g3, decide_sub_eq]
+  simp only [sub_def, mul_def, get_def, len_def, hp1, hp2, g1, g2, g3]
   rw [hL']
   simp only [hd22, LawfulIntegralDomain.sub_eq_zero_iff]
 
 end Reads
 
+/-! ## The mask's gather: its rounds, `ρ_m` and the mask value -/
+
+section MaskDefs
+
+variable (env)
+
+noncomputable def bT25 (t3 : Tok env) : Tok env :=
+  IntMulC.quadRounds (H := Model env) (bT24 env t3)
+    (IntMulC.Ops.get (bT24 env t3) (IntMulC.Ops.len (H := Model env) (bT18 env t3)) : Model env)
+    (IntMulC.depth (5 * IntMulC.lbTot (Model env))) 20
+
+noncomputable def bT26 (t3 : Tok env) : Tok env :=
+  IntMulC.pointOf (H := Model env) (bT25 env t3) (IntMulC.Ops.len (H := Model env) (bT24 env t3)) 4
+    (IntMulC.depth (5 * IntMulC.lbTot (Model env)))
+
+noncomputable def bT27 (t3 : Tok env) : Tok env := IntMulC.Ops.recv (H := Model env) (bT26 env t3) 21 1
+
+/-- `ρ_m`: the mask gather's challenges. -/
+noncomputable def rmv (t3 : Tok env) : List F :=
+  (env.ch.drop ((b2Fn env t3).d + 7 + (decode env.w).m)).take (decode env.w).mm
+
+/-- The mask gather's rounds as `roundsSt` pushes them. -/
+noncomputable def maskQ (t3 : Tok env) : List F → List F :=
+  fun p => stratAt env ((b2Fn env t3).d + 7 + (decode env.w).m) p 20
+
+/-- The mask value, message `21`. -/
+noncomputable def mvv (t3 : Tok env) : F :=
+  (env.P (env.ch.take ((b2Fn env t3).d + 7 + (decode env.w).m + (decode env.w).mm)) 21).getD 0 zero
+
+end MaskDefs
+
+section MaskTokens
+
+variable (hW : WordsOk env.w) (t3 : Tok env) (h : SS env ≤ t3.s.length) (hL : t3.s.length < 2 ^ 40)
+  (hN : t3.d + ((decode env.w).kb + (decode env.w).n) ≤ env.ch.length)
+  (cap : Nat) (hcap : cap ≤ 2 ^ 40) (bt bt1 : BT F)
+  (hbt : encBT cap (decode env.w).d0 (decode env.w).n (2 * (decode env.w).G) (decode env.w).D0 (decode env.w).D0 t3 bt)
+  (hbt1 : encBT cap (decode env.w).d1 (decode env.w).n (decode env.w).K (decode env.w).D1 (decode env.w).D1 (b2Fn env t3) bt1)
+  (hLb : (b2Fn env t3).s.length < 2 ^ 39)
+  (hNm : (b2Fn env t3).d + 7 + (decode env.w).m + (decode env.w).mm ≤ env.ch.length)
+include hW h hL hN hcap hbt hbt1 hLb hNm
+
+/-- `t24`'s list is `t22`'s and some bounded entries; its challenges and `ok` as `bT24_eq`. -/
+theorem bT24_shape : ∃ L : List F, (bT24 env t3).s = (bT22 env t3).s ++ L ∧ L.length ≤ 2 ^ 38 + 1 ∧
+    (bT24 env t3).d = (b2Fn env t3).d + 7 + (decode env.w).m := by
+  obtain ⟨L, hL', hl⟩ := bT24_eq hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb (by omega) (fun _ => 0)
+  exact ⟨L ++ [_], by rw [hL', List.append_assoc], by simp; omega, by rw [hL']⟩
+
+/-- The mask part `f_mask`, read back after the segment check. -/
+theorem fm24 : (IntMulC.Ops.get (H := Model env) (bT24 env t3) (IntMulC.Ops.len (H := Model env) (bT18 env t3)) : F) = fmv env t3 := by
+  have hL40 : (b2Fn env t3).s.length < 2 ^ 40 := by omega
+  have hNb : (b2Fn env t3).d + 7 + (decode env.w).m ≤ env.ch.length := by omega
+  obtain ⟨L, hs, _, _⟩ := bT24_shape hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
+  have l22 := len22 hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNb
+  have e19 := bT19_eq hW t3 hL40 (by omega)
+  have p19 : (bT19 env t3).s <+: (bT22 env t3).s := by
+    rw [bT22_eq hW t3 hL40 hNb, bT21_eq hW t3 hL40 hNb, bT20_s hW t3 hL40 hNb]
+    simp only [List.append_assoc]; exact List.prefix_append _ _
+  have l19 : (bT19 env t3).s.length = (bT18 env t3).s.length + 1 := by rw [e19]; simp
+  rw [get_def, len_def, u_ofNat (by have := p19.length_le; omega), hs, getD_left _ _ _ (by have := p19.length_le; omega),
+    getD_pre p19 (by omega), e19, getD_concat _ _ _ rfl]
+  rfl
+
+theorem len24 : (bT24 env t3).s.length < 2 ^ 40 := by
+  obtain ⟨L, hs, hl, _⟩ := bT24_shape hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
+  have l22 := len22 hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb (by omega)
+  rw [hs, List.length_append]; omega
+
+/-- **The mask's gather**: `mm` compiled quadratic rounds of message `20` from `f_mask`. -/
+theorem bT25_s : (bT25 env t3).s = (bT24 env t3).s ++ fmv env t3 :: rBlock (maskQ env t3) 2 [] (fmv env t3) (rmv env t3) := by
+  have hmm := mm_le hW
+  have l24 := len24 hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
+  obtain ⟨_, _, _, hd⟩ := bT24_shape hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
+  unfold bT25
+  rw [mm_eq hW, quadRounds_eq _ _ _ _ (by rw [hd]; exact hNm) (by omega)]
+  simp only [roundsSt, List.take_take, Nat.min_self]
+  rw [fm24 hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm, hd]
+  rfl
+
+theorem rmv_length : (rmv env t3).length = (decode env.w).mm := by unfold rmv; simp; omega
+
+theorem bT25_len : (bT25 env t3).s.length = (bT24 env t3).s.length + 1 + 4 * (decode env.w).mm := by
+  rw [bT25_s hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm]
+  simp [rBlock_length, rmv_length hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm]; omega
+
+/-- The mask gather's last claim. -/
+theorem bT25_claim : (bT25 env t3).s.getD ((bT24 env t3).s.length + 4 * (decode env.w).mm) zero
+    = scRunC (maskQ env t3) 2 [] (fmv env t3) (rmv env t3) := by
+  rw [bT25_s hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm, getD_mid, ← rBlock_claim,
+    rmv_length hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm]
+
+theorem bT25_d : (bT25 env t3).d = (b2Fn env t3).d + 7 + (decode env.w).m + (decode env.w).mm := by
+  have hmm := mm_le hW
+  have l24 := len24 hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
+  obtain ⟨_, _, _, hd⟩ := bT24_shape hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
+  unfold bT25
+  rw [mm_eq hW, quadRounds_eq _ _ _ _ (by rw [hd]; exact hNm) (by omega)]
+  simp only [roundsSt, hd]
+
+theorem bT25_ok : (bT25 env t3).ok = (bT24 env t3).ok := by unfold bT25; rw [quadRounds_ok]
+
+/-- **`ρ_m`**: `pointOf` reads the mask gather's challenges. -/
+theorem bT26_eq : bT26 env t3 = St.mk ((bT25 env t3).s ++ rmv env t3) (bT25 env t3).d (bT25 env t3).ok := by
+  have hmm := mm_le hW
+  have hr := rmv_length hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
+  have l24 := len24 hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
+  unfold bT26
+  rw [len_def, mm_eq hW, show (4 : UInt64) = UInt64.ofNat (2 + 2) from rfl, ← hr]
+  exact pointOf_rounds _ (bT24 env t3).s [] (maskQ env t3) 2 [] _ _
+    (by rw [bT25_s hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm, List.append_nil])
+    (by rw [bT25_len hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm, hr]; omega)
+
+/-- **The mask value**: the one value of message `21`. -/
+theorem bT27_eq : bT27 env t3 = St.mk ((bT26 env t3).s ++ [mvv env t3])
+    ((b2Fn env t3).d + 7 + (decode env.w).m + (decode env.w).mm) (bT24 env t3).ok := by
+  unfold bT27
+  rw [recv_def, bT26_eq hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm, bT25_d hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm,
+    bT25_ok hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm]
+  rfl
+
+end MaskTokens
+
 end Dsig.Verifier.IntMulCBitPhase
+
+#assert_std_axioms Dsig.Verifier.IntMulCBitPhase.reads22 Dsig.Verifier.IntMulCBitPhase.bT23_eq
+  Dsig.Verifier.IntMulCBitPhase.bT24_eq Dsig.Verifier.IntMulCBitPhase.bT25_s Dsig.Verifier.IntMulCBitPhase.bT25_claim
+  Dsig.Verifier.IntMulCBitPhase.bT26_eq Dsig.Verifier.IntMulCBitPhase.bT27_eq
