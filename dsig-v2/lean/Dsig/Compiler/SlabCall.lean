@@ -188,21 +188,37 @@ def rowSlot (s : Slot) (bases : List Nat) (r : SlabAndRow) : Option Nat :=
 def slotsDisjoint (size : Nat) (bases : List Nat) : Bool :=
   bases.all fun a => bases.all fun b => a == b || decide (a + size ≤ b ∨ b + size ≤ a)
 
-/-- Every row that belongs to a slot is one of that slot's rows. Each slot's rows are built
-once. -/
+/-- The rows that belong to a slot are exactly that slot's rows: each is one of them, and each
+of them is present. Each slot's rows are built once. -/
 def rowsOk (s : Slot) (bases : List Nat) (rows : List SlabAndRow) : Bool :=
   let tagged := rows.map fun r => (rowSlot s bases r, r)
   bases.all fun b =>
     let rb := s.rows b
-    tagged.all fun t => !(t.1 == some b) || rb.contains t.2
+    let mine := (tagged.filter fun t => t.1 == some b).map (·.2)
+    mine.all rb.contains && rb.all mine.contains
 
 theorem rowsOk_spec {s : Slot} {bases : List Nat} {rows : List SlabAndRow}
     (h : rowsOk s bases rows = true) {r : SlabAndRow} (hr : r ∈ rows) {b : Nat}
     (hb : rowSlot s bases r = some b) (hbm : b ∈ bases) : r ∈ s.rows b := by
   unfold rowsOk at h
   have h1 := List.all_eq_true.1 h b hbm
-  have h2 := List.all_eq_true.1 h1 (rowSlot s bases r, r) (List.mem_map.2 ⟨r, hr, rfl⟩)
-  simpa [hb] using h2
+  simp only [Bool.and_eq_true] at h1
+  have hm : r ∈ ((rows.map fun r => (rowSlot s bases r, r)).filter fun t => t.1 == some b).map (·.2) :=
+    List.mem_map.2 ⟨(rowSlot s bases r, r),
+      List.mem_filter.2 ⟨List.mem_map.2 ⟨r, hr, rfl⟩, by simp [hb]⟩, rfl⟩
+  exact List.contains_iff_mem.1 (List.all_eq_true.1 h1.1 r hm)
+
+/-- Every row of a slot is a row of the circuit. -/
+theorem rowsOk_present {s : Slot} {bases : List Nat} {rows : List SlabAndRow}
+    (h : rowsOk s bases rows = true) {b : Nat} (hbm : b ∈ bases) {r : SlabAndRow}
+    (hr : r ∈ s.rows b) : r ∈ rows := by
+  unfold rowsOk at h
+  have h1 := List.all_eq_true.1 h b hbm
+  simp only [Bool.and_eq_true] at h1
+  have h3 := List.contains_iff_mem.1 (List.all_eq_true.1 h1.2 r hr)
+  obtain ⟨t, ht, rfl⟩ := List.mem_map.1 h3
+  obtain ⟨r', hr', rfl⟩ := List.mem_map.1 (List.mem_filter.1 ht).1
+  exact hr'
 
 /-- What `lift` checks. -/
 def liftOk (s : Slot) (bases : List Nat) (c : SlabCircuit) : Bool :=
@@ -361,6 +377,38 @@ theorem lift_carries {co : Coprocessor} (g : Gadget co) (bases : List Nat) (c : 
     (hspec : ∀ w, c.Sat pubIo w → Spec) (w : Nat → BitVec 64) (hs : c'.Sat pubIo w) : Spec :=
   hspec _ (lift_sound g bases c c' h pubIo w hs).1
 
+/-- **The lift is complete.** Every satisfying witness of the original circuit satisfies the
+lifted circuit as it is: the calls ask of the ports what the slots' rows already enforce. -/
+theorem lift_complete {co : Coprocessor} (g : Gadget co) (bases : List Nat) (c : SlabCircuit)
+    (c' : Circuit) (h : lift g bases c = some c') (pubIo : List (BitVec 64))
+    (w : Nat → BitVec 64) (hs : c.Sat pubIo w) : c'.Sat pubIo w := by
+  unfold lift at h
+  by_cases hok : liftOk g.toSlot bases c = true
+  · simp only [hok, ↓reduceIte, Option.some.injEq] at h
+    subst h
+    unfold liftOk at hok
+    simp only [Bool.and_eq_true, List.isEmpty_iff] at hok
+    obtain ⟨⟨⟨⟨⟨⟨hmul, htab⟩, hrd⟩, hblk⟩, hd⟩, hpub⟩, hrows⟩ := hok
+    obtain ⟨hlen, hpubw, hand, hmulr, hreads⟩ := hs
+    have handr : ∀ r ∈ c.andRows, r.Sat w := fun r hr =>
+      hand r (by simpa [SlabCircuit.allAndRows, hblk] using hr)
+    refine ⟨⟨hlen, hpubw, ?_, hmulr, hreads⟩, ?_⟩
+    · intro r hr
+      have hr' : r ∈ c.andRows.filter fun r => (rowSlot g.toSlot bases r).isNone := by
+        simpa [SlabCircuit.allAndRows, hblk] using hr
+      exact handr r (List.mem_filter.1 hr').1
+    · intro b hb
+      obtain rfl := List.mem_singleton.1 hb
+      intro f hf r hr
+      obtain ⟨base, hbase, rfl⟩ := List.mem_map.1 hf
+      have hr0 : r = 0 := by
+        have : r < 1 := hr
+        omega
+      subst hr0
+      rw [Family.one_inWords, Family.one_outWords, List.map_map, List.map_map]
+      exact g.sound base w fun row hrow => handr row (rowsOk_present hrows hbase hrow)
+  · simp [hok] at h
+
 /-! ## Renaming and compaction -/
 
 def renLin (ρ : Nat → Nat) (l : SlabLin) : SlabLin := ⟨l.constWord, l.terms.map fun t => (ρ t.1, t.2)⟩
@@ -464,6 +512,66 @@ def Circuit.readWords (c : Circuit) : List Nat :=
     c.calls.flatMap fun b => b.families.flatMap fun f =>
       (List.range f.count).flatMap fun r => f.inWords r ++ f.outWords r
 
+theorem mul_sat_congr {r : SlabMul64Row} {w w' : Nat → BitVec 64}
+    (h : ∀ i ∈ linWords r.lhs ++ linWords r.rhs ++ linWords r.lo ++ linWords r.hi, w i = w' i) :
+    r.Sat w ↔ r.Sat w' := by
+  have e1 : r.lhs.eval w = r.lhs.eval w' := eval_congr fun i hi => h i (by simp [hi])
+  have e2 : r.rhs.eval w = r.rhs.eval w' := eval_congr fun i hi => h i (by simp [hi])
+  have e3 : r.lo.eval w = r.lo.eval w' := eval_congr fun i hi => h i (by simp [hi])
+  have e4 : r.hi.eval w = r.hi.eval w' := eval_congr fun i hi => h i (by simp [hi])
+  unfold SlabMul64Row.Sat
+  rw [e1, e2, e3, e4]
+
+/-- **Renaming is complete** for a witness that follows the words: if `w'` holds at `ρ i` what
+`w` holds at `i`, for every word `i` the circuit reads, then `w'` satisfies the renamed circuit
+whenever `w` satisfies the original. -/
+theorem rename_complete (ρ : Nat → Nat) (n : Nat) (c : Circuit) (hok : renameOk c = true)
+    (pubIo : List (BitVec 64)) (w w' : Nat → BitVec 64)
+    (hw : ∀ i ∈ c.readWords, w' (ρ i) = w i) (hs : c.Sat pubIo w) :
+    (c.rename ρ n).Sat pubIo w' := by
+  unfold renameOk at hok
+  simp only [Bool.and_eq_true, List.isEmpty_iff] at hok
+  obtain ⟨⟨htab, hrd⟩, hblk⟩ := hok
+  obtain ⟨⟨hlen, hpub, hand, hmul, _⟩, hcalls⟩ := hs
+  refine ⟨⟨?_, ?_, ?_, ?_, ?_⟩, ?_⟩
+  · simpa [Circuit.rename] using hlen
+  · intro k hk hkw
+    have hkw' : k < c.base.pubIoWords.length := by simpa [Circuit.rename] using hkw
+    have hm : c.base.pubIoWords[k] ∈ c.readWords :=
+      List.mem_append.2 (.inl (List.mem_append.2 (.inl (List.mem_append.2 (.inl (List.getElem_mem hkw'))))))
+    simp only [Circuit.rename, List.getElem_map]
+    rw [hw _ hm]
+    exact hpub k hk hkw'
+  · intro r hr
+    have hr' : r ∈ c.base.andRows.map (renRow ρ) := by
+      simpa [Circuit.rename, SlabCircuit.allAndRows] using hr
+    obtain ⟨r0, hr0, rfl⟩ := List.mem_map.1 hr'
+    rw [renRow_sat]
+    have hs0 : r0.Sat w := hand r0 (by simpa [SlabCircuit.allAndRows, hblk] using hr0)
+    refine (row_sat_congr fun i hi => ?_).2 hs0
+    exact hw i (List.mem_append.2 (.inl (List.mem_append.2 (.inl (List.mem_append.2
+      (.inr (List.mem_flatMap.2 ⟨r0, hr0, hi⟩)))))))
+  · intro r hr
+    obtain ⟨r0, hr0, rfl⟩ := List.mem_map.1 (show r ∈ c.base.mulRows.map (renMul ρ) from hr)
+    rw [renMul_sat]
+    refine (mul_sat_congr fun i hi => ?_).2 (hmul r0 hr0)
+    exact hw i (List.mem_append.2 (.inl (List.mem_append.2 (.inr (List.mem_flatMap.2 ⟨r0, hr0, hi⟩)))))
+  · intro rd hrd'
+    simp [Circuit.rename, SlabCircuit.allShoutReads] at hrd'
+  · intro b hb
+    obtain ⟨b0, hb0, rfl⟩ := List.mem_map.1 (show b ∈ c.calls.map (renBlock ρ) from hb)
+    rw [renBlock_sat]
+    intro f hf r hr
+    have hmem : ∀ i ∈ f.inWords r ++ f.outWords r, i ∈ c.readWords := fun i hi =>
+      List.mem_append.2 (.inr (List.mem_flatMap.2 ⟨b0, hb0, List.mem_flatMap.2 ⟨f, hf,
+        List.mem_flatMap.2 ⟨r, List.mem_range.2 hr, hi⟩⟩⟩))
+    have e1 : (f.inWords r).map (fun i => w' (ρ i)) = (f.inWords r).map w :=
+      List.map_congr_left fun i hi => hw i (hmem i (List.mem_append.2 (.inl hi)))
+    have e2 : (f.outWords r).map (fun i => w' (ρ i)) = (f.outWords r).map w :=
+      List.map_congr_left fun i hi => hw i (hmem i (List.mem_append.2 (.inr hi)))
+    rw [e1, e2]
+    exact hcalls b0 hb0 f hf r hr
+
 /-- `keep[k]` is the old index of new word `k`: the read words in increasing order. -/
 def Circuit.keep (c : Circuit) : Array Nat :=
   let marks := c.readWords.foldl (fun (m : Array Bool) i => if i < m.size then m.set! i true else m)
@@ -475,24 +583,45 @@ def rankTable (numWords : Nat) (keep : Array Nat) : Array Nat :=
   (List.range keep.size).foldl (fun (t : Array Nat) k => t.set! (keep.getD k 0) k)
     (Array.replicate numWords 0)
 
+def Circuit.rank (c : Circuit) : Array Nat := rankTable c.base.numWords c.keep
+
+/-- What `compact` checks: the circuit can be renamed, and every word it reads is the kept word
+at its own rank. -/
+def Circuit.compactOk (c : Circuit) : Bool :=
+  let keep := c.keep
+  let rank := c.rank
+  renameOk c && c.readWords.all fun i => keep.getD (rank.getD i 0) 0 == i
+
 /-- Drop the words nothing reads: new word `k` is old word `c.keep[k]`. `compact_carries` is the
-direction a front end's theorem needs. The converse, that a satisfying witness of `c` restricted
-to `c.keep` satisfies the result, is not proved here. -/
+direction a front end's theorem needs; `compact_complete` says a satisfying witness of `c`
+restricted to `c.keep` satisfies the result. -/
 def Circuit.compact (c : Circuit) : Option Circuit :=
-  if renameOk c then
-    let keep := c.keep
-    let t := rankTable c.base.numWords keep
-    some (c.rename (fun i => t.getD i 0) keep.size)
-  else none
+  let rank := c.rank
+  if c.compactOk then some (c.rename (fun i => rank.getD i 0) c.keep.size) else none
 
 theorem compact_carries (c c' : Circuit) (h : c.compact = some c') (pubIo : List (BitVec 64))
     (Spec : Prop) (hspec : ∀ w, c.Sat pubIo w → Spec) (w : Nat → BitVec 64)
     (hs : c'.Sat pubIo w) : Spec := by
   unfold Circuit.compact at h
-  by_cases hok : renameOk c = true
+  by_cases hok : c.compactOk = true
   · simp only [hok, ↓reduceIte, Option.some.injEq] at h
     subst h
-    exact rename_carries _ _ c hok pubIo Spec hspec w hs
+    unfold Circuit.compactOk at hok
+    simp only [Bool.and_eq_true] at hok
+    exact rename_carries _ _ c hok.1 pubIo Spec hspec w hs
+  · simp [hok] at h
+
+/-- **Compaction is complete**: a satisfying witness of `c`, restricted to the kept words,
+satisfies the compacted circuit. -/
+theorem compact_complete (c c' : Circuit) (h : c.compact = some c') (pubIo : List (BitVec 64))
+    (w : Nat → BitVec 64) (hs : c.Sat pubIo w) : c'.Sat pubIo fun k => w (c.keep.getD k 0) := by
+  unfold Circuit.compact at h
+  by_cases hok : c.compactOk = true
+  · simp only [hok, ↓reduceIte, Option.some.injEq] at h
+    subst h
+    unfold Circuit.compactOk at hok
+    simp only [Bool.and_eq_true, List.all_eq_true, beq_iff_eq] at hok
+    exact rename_complete _ _ c hok.1 pubIo w _ (fun i hi => congrArg w (hok.2 i hi)) hs
   · simp [hok] at h
 
 /-! ## Cost -/
