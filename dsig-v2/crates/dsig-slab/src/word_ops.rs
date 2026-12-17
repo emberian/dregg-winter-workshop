@@ -49,10 +49,10 @@ use crate::slab::{Bits, Claim, CoProver, CoVerifier};
 use crate::word_rows_lean::WordRowsEval;
 
 const LABEL_PLAIN: &[u8] = b"dsig-spine/word-and";
-const LABEL_PLAIN_OUTER: &[u8] = b"dsig-spine/word-and/outer";
-const LABEL_PLAIN_FINALS: &[u8] = b"dsig-spine/word-and/finals";
-const LABEL_PLAIN_INNER: &[u8] = b"dsig-spine/word-and/inner";
-const LABEL_PLAIN_VAL: &[u8] = b"dsig-spine/word-and/val";
+pub(crate) const LABEL_PLAIN_OUTER: &[u8] = b"dsig-spine/word-and/outer";
+pub(crate) const LABEL_PLAIN_FINALS: &[u8] = b"dsig-spine/word-and/finals";
+pub(crate) const LABEL_PLAIN_INNER: &[u8] = b"dsig-spine/word-and/inner";
+pub(crate) const LABEL_PLAIN_VAL: &[u8] = b"dsig-spine/word-and/val";
 
 const LABEL_SIMD: &[u8] = b"dsig-spine/simd-word-and";
 const LABEL_SIMD_OUTER: &[u8] = b"dsig-spine/simd-word-and/outer";
@@ -2097,6 +2097,10 @@ pub enum WordOpsError {
     /// The compiled public weights ([`crate::word_rows_lean::WordRowsEval`]) do not accept the
     /// system, or an evaluation failed.
     Weights,
+    /// The compiled receiver (`WordRowsC.receive`, [`crate::word_rows_lean::receive`]) refused
+    /// the proof: a check that did not hold, a system it does not evaluate, or a proof of the
+    /// wrong length.
+    Refused,
 }
 
 /// Compute `sum_{dst=0..64, Some(src) = op.src_bit(dst)} eq_r_j[dst] * eq_rho_j[src]` (the
@@ -4427,7 +4431,9 @@ impl<'a> WordAndCo<'a> {
         layout.position(self.seg, (word_idx << BIT_VARS) | bit_idx)
     }
 
-    fn bind(&self, layout: &Layout, t: &mut PublicHeader<'_>) -> Result<(Vec<BinExt>, Vec<BinExt>), WordOpsError> {
+    /// The header: the system's digest (or nothing, for a system the statement binds) and the
+    /// segment's index. The verifier's compiled receiver draws `tau` itself.
+    fn bind_header(&self, layout: &Layout, t: &mut PublicHeader<'_>) -> Result<(), WordOpsError> {
         if layout.segments().get(self.seg.0).is_none_or(|s| s.vars != self.system.transparent_segment_vars()) {
             return Err(WordOpsError::Segment);
         }
@@ -4436,6 +4442,11 @@ impl<'a> WordAndCo<'a> {
             None => t.absorb_words(LABEL_PLAIN, &[]),
         }
         t.absorb_word(LABEL_PLAIN, self.seg.0 as u64);
+        Ok(())
+    }
+
+    fn bind(&self, layout: &Layout, t: &mut PublicHeader<'_>) -> Result<(Vec<BinExt>, Vec<BinExt>), WordOpsError> {
+        self.bind_header(layout, t)?;
         let tau_j = t.draw_challenges(BIT_VARS);
         let tau_i = t.draw_challenges(self.system.transparent_row_vars());
         Ok((tau_j, tau_i))
@@ -4491,7 +4502,9 @@ impl CoVerifier for WordAndCo<'_> {
 
 /// One implementation for the transparent and the hiding mode ([`crate::hidden`]). In the hiding
 /// mode the round messages, the finals and the segment's value are padded, and the gate
-/// `A B + C` at the outer point is the one product of hidden values.
+/// `A B + C` at the outer point is the one product of hidden values. The verifier is the Lean
+/// definition `Dsig.Verifier.WordRowsC.receive` compiled ([`crate::word_rows_lean::receive`]),
+/// after the header this module absorbs.
 impl Coprocessor for WordAndCo<'_> {
     type Proof = WordAndProof;
     type Error = WordOpsError;
@@ -4585,25 +4598,24 @@ impl Coprocessor for WordAndCo<'_> {
         a: &mut A,
         t: &mut BinTranscript,
     ) -> Result<Vec<(Vec<BinExt>, A::V)>, WordOpsError> {
-        let (tau_j, tau_i) = self.bind(layout, &mut PublicHeader::new(t))?;
-        let rv = self.system.transparent_row_vars();
-        let (r_outer, f_outer) =
-            hidden::verify_rounds(a, t, LABEL_PLAIN_OUTER, A::V::from(BinExt::ZERO), &proof.outer, BIT_VARS + rv, 3)
-                .ok_or(WordOpsError::ProofShape)?;
-        let (fin, gate) = recv_finals(a, t, LABEL_PLAIN_FINALS, &proof.finals);
-        let gamma = t.challenge_ext();
-
-        let r_j = &r_outer[..BIT_VARS];
-        let r_i = &r_outer[BIT_VARS..];
-        let mut ev = WordRowsEval::new(self.system).ok_or(WordOpsError::Weights)?;
-        let e_eval = eq_eval(&tau_j, r_j) * ev.row_dot(&tau_i, r_i).ok_or(WordOpsError::Weights)?;
-        if !a.zero(f_outer + gate * e_eval) {
-            return Err(WordOpsError::OuterFinal);
+        self.bind_header(layout, &mut PublicHeader::new(t))?;
+        let outer = BIT_VARS + self.system.transparent_row_vars();
+        if proof.outer.len() != outer
+            || proof.outer.iter().any(|m| m.len() != 3)
+            || proof.inner.len() != BIT_VARS + self.system.transparent_word_vars()
+        {
+            return Err(WordOpsError::ProofShape);
         }
-
-        let (rho, val) = verify_inner_in(
-            a, t, &mut ev, &fin, r_j, r_i, (gamma, gamma * gamma), &proof.inner, proof.seg_val, LABEL_PLAIN_INNER, LABEL_PLAIN_VAL,
-        )?;
+        let sent: Vec<BinExt> = proof
+            .outer
+            .iter()
+            .flatten()
+            .chain(&proof.finals)
+            .chain(proof.inner.iter().flatten())
+            .chain([&proof.seg_val])
+            .copied()
+            .collect();
+        let (rho, val) = crate::word_rows_lean::receive(a, t, self.system, &sent).ok_or(WordOpsError::Refused)?;
         Ok(vec![(layout.lift(self.seg, &rho), val)])
     }
 }

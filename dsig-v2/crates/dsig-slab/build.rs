@@ -85,9 +85,9 @@ fn main() {
         ],
         "slab_arx",
     );
-    // The word coprocessors' step weight, constant offset and row weight
-    // (dsig-v2/lean/Dsig/Verifier/WordRowsC.lean); `src/word_rows_lean.rs` supplies its operations,
-    // its `wr_stride_sum` being the wiring module's compiled `strideSum`.
+    // The word coprocessors' step weight, constant offset and row weight, and the flat
+    // coprocessor's receiver (dsig-v2/lean/Dsig/Verifier/WordRowsC.lean); `src/word_rows_lean.rs`
+    // supplies its operations, its `wr_stride_sum` being the wiring module's compiled `strideSum`.
     lean_c_link::link(
         &std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../../lean"),
         "Dsig/Verifier/WordRowsC.lean",
@@ -98,6 +98,7 @@ fn main() {
             ("wr_weight", "uint64_t %(uint64_t,uint64_t,uint64_t)"),
             ("wr_const", "uint64_t %(uint64_t,uint64_t,uint64_t)"),
             ("wr_row_dot", "uint64_t %(uint64_t,uint64_t,uint64_t)"),
+            ("wr_receive", "uint64_t %(uint64_t,uint64_t)"),
         ],
         "slab_word_rows",
     );
