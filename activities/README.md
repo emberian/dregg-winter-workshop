@@ -17,10 +17,10 @@ From the project root on a private build host run
 ```sh
 swarm-build taskset -c 4,5 cargo test -j2 -p dreggference-lease --lib program::tests
 swarm-build taskset -c 4,5 cargo test -j2 -p dreggference-lease --test absence -- --nocapture
-swarm-build taskset -c 4,5 scripts/check-activities
-activities/build/activity report
-activities/build/activity inspect worker -finished -early +earned
-activities/build/activity paths
+swarm-build activities/build.sh --check
+activities/.lake/build/bin/activity report
+activities/.lake/build/bin/activity inspect worker -finished -early +earned
+activities/.lake/build/bin/activity paths
 ```
 
 The inspection above stops at `pin`. Signs indicate returned Booleans.

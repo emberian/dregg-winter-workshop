@@ -8,7 +8,7 @@ The workshop now has two running experiments and a set of related theorems. A th
 
 ## 1. Native conditional settlement
 
-Run `scripts/check-market-sessions` from the workshop root on a Unix host with the workshop's Lean and Rust toolchains and cached Cargo dependencies. It builds the Lake target, runs the native unit and circuit checks, and launches the [three-process settlement](../../dsig-v2/crates/dsig-dark-coord/tests/prefix_mandates.rs).
+From the workshop root, `lake build MarketSessions` in `docs/` builds the proofs, `cargo test --locked -p dsig-dark-coord --lib prefix_market::` runs the native unit and circuit checks, and `cargo test --locked -p dsig-dark-coord --test prefix_mandates -- --nocapture` launches the [three-process settlement](../../dsig-v2/crates/dsig-dark-coord/tests/prefix_mandates.rs).
 
 In the market there are three people, two assets, and 64 parallel slots. For each slot Alice either gives Carol one X outright or requires a simultaneous trade. In the second case Alice pays Carol one X and Bob one X only if Bob pays Alice one Y. Bob chooses independently whether to allow the trade. A mutually conditional trade may execute without an unconditional first leg. All legs are prefunded and permit simultaneous execution. A requirement for prior delivery is a different program.
 
