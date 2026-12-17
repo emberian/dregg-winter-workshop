@@ -183,13 +183,70 @@ theorem byteOf_maskWord (b j : Nat) (hj : j < 8) :
     byteOf (maskWord b) j = if b.testBit j then 255 else 0 :=
   byteOf_packW _ (fun k _ => by split <;> omega) j hj
 
-/-- The public table of byte masks: row `b` is `[maskWord b]`. -/
-def maskTable : List (List (BitVec 64)) := (List.range 256).map fun b => [maskWord b]
+/-- The byte mask of a byte by word operations: its bits spread to the low bits of the bytes
+(three shift-or-and steps), then times `255`. -/
+def spreadBV (x : BitVec 64) : BitVec 64 :=
+  let a := (x ||| (x <<< 28)) &&& 0x0000000F0000000F#64
+  let b := (a ||| (a <<< 14)) &&& 0x0003000300030003#64
+  let c := (b ||| (b <<< 7)) &&& 0x0101010101010101#64
+  (c <<< 8) - c
 
-theorem maskTable_length : maskTable.length = 256 := by simp [maskTable]
+/-- Checked on every byte. -/
+theorem spreadBV_eq : ∀ b < 256, spreadBV (BitVec.ofNat 64 b) = maskWord b := by decide +kernel
 
-theorem maskTable_getD (b : Nat) (hb : b < 256) : (maskTable.getD b []).getD 0 0#64 = maskWord b := by
-  simp [maskTable, List.getD_eq_getElem?_getD, hb]
+/-- `spreadBV` in a region. -/
+def spreadW (x : W .u64) : SemM (W .u64) := do
+  let s1 ← shlW x 28
+  let o1 ← orW x s1
+  let k1 ← constW 0x0000000F0000000F#64
+  let a ← andW o1 k1
+  let s2 ← shlW a 14
+  let o2 ← orW a s2
+  let k2 ← constW 0x0003000300030003#64
+  let b ← andW o2 k2
+  let s3 ← shlW b 7
+  let o3 ← orW b s3
+  let k3 ← constW 0x0101010101010101#64
+  let c ← andW o3 k3
+  let c8 ← shlW c 8
+  c8 -w c
+
+theorem bwp_spreadW {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop}
+    {V : Nat → BitVec 64} {g : W .mask} {n : Nat} {es : ESt} {x : W .u64} (hx : x.id < n) :
+    SemBWP mem sponge CallOk V g true n es (spreadW x) (fun out n' _ =>
+      n < n' ∧ out.id < n' ∧ V out.id = spreadBV (V x.id)) := by
+  unfold spreadW
+  refine (SemBWP.of_semWP (wp_shlW hx)).step ?_
+  intro s1 n1 _ _ ⟨hn1, hs1, _, hs1v⟩
+  refine (SemBWP.of_semWP (wp_orW (by omega) hs1)).step ?_
+  intro o1 n2 _ _ ⟨hn2, ho1, _, ho1v⟩
+  refine (SemBWP.of_semWP (wp_constW _)).step ?_
+  intro k1 n3 _ _ ⟨hn3, hk1, _, hk1v⟩
+  refine (SemBWP.of_semWP (wp_andW (by omega) hk1)).step ?_
+  intro a n4 _ _ ⟨hn4, ha, _, hav⟩
+  refine (SemBWP.of_semWP (wp_shlW ha)).step ?_
+  intro s2 n5 _ _ ⟨hn5, hs2, _, hs2v⟩
+  refine (SemBWP.of_semWP (wp_orW (by omega) hs2)).step ?_
+  intro o2 n6 _ _ ⟨hn6, ho2, _, ho2v⟩
+  refine (SemBWP.of_semWP (wp_constW _)).step ?_
+  intro k2 n7 _ _ ⟨hn7, hk2, _, hk2v⟩
+  refine (SemBWP.of_semWP (wp_andW (by omega) hk2)).step ?_
+  intro b n8 _ _ ⟨hn8, hb, _, hbv⟩
+  refine (SemBWP.of_semWP (wp_shlW hb)).step ?_
+  intro s3 n9 _ _ ⟨hn9, hs3, _, hs3v⟩
+  refine (SemBWP.of_semWP (wp_orW (by omega) hs3)).step ?_
+  intro o3 n10 _ _ ⟨hn10, ho3, _, ho3v⟩
+  refine (SemBWP.of_semWP (wp_constW _)).step ?_
+  intro k3 n11 _ _ ⟨hn11, hk3, _, hk3v⟩
+  refine (SemBWP.of_semWP (wp_andW (by omega) hk3)).step ?_
+  intro c n12 _ _ ⟨hn12, hc, _, hcv⟩
+  refine (SemBWP.of_semWP (wp_shlW hc)).step ?_
+  intro c8 n13 _ _ ⟨hn13, hc8, _, hc8v⟩
+  refine (SemBWP.of_semWP (wp_subW hc8 (by omega))).weaken ?_
+  intro out n14 _ _ ⟨hn14, hout, _, houtv⟩
+  refine ⟨by omega, hout, ?_⟩
+  rw [houtv, hc8v, hcv, ho3v, hs3v, hbv, ho2v, hs2v, hav, ho1v, hs1v, hk1v, hk2v, hk3v]
+  rfl
 
 /-- The four words of cells `q` and `q + 1`. -/
 def quad (mem : Heap) (q : BitVec 64) : List (BitVec 64) :=
@@ -357,12 +414,12 @@ def litsProg (ids : ReqIds) : SemM (W .u64) := do
   let lo8 ← andW mm ff
   let hi ← shrW mm 8
   let hi8 ← andW hi ff
-  let m0 ← treadW lo8 maskTable (.shift 0) 1
-  let m1 ← treadW hi8 maskTable (.shift 0) 1
+  let m0 ← spreadW lo8
+  let m1 ← spreadW hi8
   let x0 ← xorW s0 e0
-  let y0 ← andW x0 (m0.getD 0 ⟨0⟩)
+  let y0 ← andW x0 m0
   let x1 ← xorW s1 e1
-  let y1 ← andW x1 (m1.getD 0 ⟨0⟩)
+  let y1 ← andW x1 m1
   let o ← orW y0 y1
   let z ← constW 0#64
   requireEqW o z
@@ -658,12 +715,10 @@ theorem lits_satisfies (book : SemBook) (ids : ReqIds) (hids : ids.Small) (spong
   intro hi n10 es10 _ ⟨hn10, hhi, _, hhiv⟩
   refine (SemBWP.of_semWP (wp_andW (by omega) (by omega))).step ?_
   intro hi8 n11 es11 _ ⟨hn11, hhi8, _, hhi8v⟩
-  refine (bwp_treadW (m := 1) (by omega)).step ?_
-  intro m0 n12 es12 _ ⟨hn12, hm0, j0, hj0, hk0, hm0v⟩
-  refine (bwp_treadW (m := 1) (by omega)).step ?_
-  intro m1 n13 es13 _ ⟨hn13, hm1, j1, hj1, hk1, hm1v⟩
-  have hm0' := hm0 0 (by decide)
-  have hm1' := hm1 0 (by decide)
+  refine (bwp_spreadW (by omega)).step ?_
+  intro m0 n12 es12 _ ⟨hn12, hm0, hm0v⟩
+  refine (bwp_spreadW (by omega)).step ?_
+  intro m1 n13 es13 _ ⟨hn13, hm1, hm1v⟩
   refine (SemBWP.of_semWP (wp_xorW (by omega) (by omega))).step ?_
   intro x0 n14 es14 _ ⟨hn14, hx0, _, hx0v⟩
   refine (SemBWP.of_semWP (wp_andW (by omega) (by omega))).step ?_
@@ -700,22 +755,19 @@ theorem lits_satisfies (book : SemBook) (ids : ReqIds) (hids : ids.Small) (spong
   rw [hq1v, hqv] at hemq
   rw [hqv] at hceq
   -- the masks
-  have hj0N : j0 = (V em.2.id).toNat % 256 := by
-    rw [maskTable_length] at hj0
-    have := congrArg BitVec.toNat hk0
-    rw [hlo8v, hffv, byteOf_and_ff, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (show j0 < 2 ^ 64 by omega)] at this
-    exact this.symm
-  have hj1N : j1 = (V em.2.id).toNat / 256 % 256 := by
-    rw [maskTable_length] at hj1
-    have := congrArg BitVec.toNat hk1
+  have hlo8N : V lo8.id = BitVec.ofNat 64 ((V em.2.id).toNat % 256) := by
+    apply BitVec.eq_of_toNat_eq
+    rw [hlo8v, hffv, byteOf_and_ff, BitVec.toNat_ofNat,
+      Nat.mod_eq_of_lt (show (V em.2.id).toNat % 256 < 2 ^ 64 by omega)]
+  have hhi8N : V hi8.id = BitVec.ofNat 64 ((V em.2.id).toNat / 256 % 256) := by
+    apply BitVec.eq_of_toNat_eq
     rw [hhi8v, hffv, byteOf_and_ff, hhiv, BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow,
-      BitVec.toNat_ofNat, Nat.mod_eq_of_lt (show j1 < 2 ^ 64 by omega),
-      show (2 : Nat) ^ (UInt8.toNat 8) = 256 from rfl] at this
-    exact this.symm
-  have hM0 : V (m0.getD 0 ⟨0⟩).id = maskWord ((V em.2.id).toNat % 256) := by
-    rw [hm0v 0 (by decide), hj0N]; exact maskTable_getD _ (Nat.mod_lt _ (by decide))
-  have hM1 : V (m1.getD 0 ⟨0⟩).id = maskWord ((V em.2.id).toNat / 256 % 256) := by
-    rw [hm1v 0 (by decide), hj1N]; exact maskTable_getD _ (Nat.mod_lt _ (by decide))
+      BitVec.toNat_ofNat, show (2 : Nat) ^ UInt8.toNat 8 = 256 from rfl,
+      Nat.mod_eq_of_lt (show (V em.2.id).toNat / 256 % 256 < 2 ^ 64 by omega)]
+  have hM0 : V m0.id = maskWord ((V em.2.id).toNat % 256) := by
+    rw [hm0v, hlo8N]; exact spreadBV_eq _ (Nat.mod_lt _ (by decide))
+  have hM1 : V m1.id = maskWord ((V em.2.id).toNat / 256 % 256) := by
+    rw [hm1v, hhi8N]; exact spreadBV_eq _ (Nat.mod_lt _ (by decide))
   have hrow : LitOk mem base (quad mem a0) := by
     have hz' := hreq rfl
     rw [hov, hy0v, hy1v, hx0v, hx1v, hM0, hM1, hzv, hsq.1, hsq.2, hav, hwbv, hc0] at hz'
