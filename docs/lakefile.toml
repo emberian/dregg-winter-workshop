@@ -67,13 +67,13 @@ path = "../panzk/lean"
 name = "WorkshopNotes"
 srcDir = "notes"
 roots = [
-  "ActionCut", "AtomicPayouts", "BinaryInner", "BoundaryReuse", "BranchBudget",
+  "ActionCut", "AtomicPayouts", "BoundaryReuse", "BranchBudget",
   "CarryFusion", "ClusterPacking", "CounterContinuity", "CursorReplay",
   "DelegatedChoice", "DurableEffect", "EndpointInduction", "EscrowVectors", "EscrowWindow",
   "FinalityCut", "HistoryQuery", "LeasePartition", "MergedFrame", "MergedSiblingTape",
   "MeterRecovery", "MinimalRecovery", "ObservationBatch", "OrderRecovery", "ParticipantRecovery",
   "PreparedExit", "PrivateRender", "Provenance", "QuantizerRelation", "ReadProjection",
-  "RecursiveContinuity", "ResumedSettlement", "SheetpanDag", "ShortReceipt",
+  "RecursiveContinuity", "ResumedSettlement", "ShortReceipt",
   "TransitionPacking", "TransitionSheetpan"
 ]
 

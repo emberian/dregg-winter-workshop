@@ -306,7 +306,7 @@ by the harness.
 Use [the evidence planner](../evidence-plans.md) to compare admissible
 plans only after policy has excluded unavailable witnesses, unaccepted
 trust roots, disclosure violations and unpayable routes. Test one shared
-bank ancestor feeding a payment and a lease through a [Sheetpan DAG](../sheetpan-dag.md).
+bank ancestor feeding a payment and a lease through a Join of a tree registration of the recursive cycle (`Cycle::register_tree`).
 Substitute a different bank or deployment, present a child twice and
 consume one right independently before the join. A fact may answer
 multiple queries. An escrow, nullifier or payout may be consumed once.

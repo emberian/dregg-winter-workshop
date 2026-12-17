@@ -1,6 +1,6 @@
 # Recursive verifier and guest integration · 15 December 2026
 
-[Proof log](proof-log.md) · [Application recursion](endpoint-recursion.md) · [Graph reduction](wrap-shapes.md)
+[Proof log](proof-log.md) · [Application recursion](endpoint-recursion.md)
 
 ## What a receiver can do
 
@@ -31,12 +31,12 @@ and the altered child. The receiver refused both at the algebraic checks.
 It also refused changed canopy bytes, swapped inputs and a different
 registered format. Native lengths vary with merged query paths.
 
-The [streaming inner reduction](inner-stream.md) is enabled for binary
+The streaming inner reduction is enabled for binary
 joins. It regenerates the left prefix, trading that computation for a
 drop from 20 to 10.625 GiB of peak dense weight buffers. A separate
 616,920-byte run peaked at 15,448,309,760 B for the whole process
 including leaf issuance. This is a memory observation, not a speedup
-estimate. [BinaryInner](binary-inner.md) bounds the interactive reduction
+estimate. BinaryInner bounds the interactive reduction
 of six fixed claims to one for independent uniform challenges. It leaves
 Fiat–Shamir, PCS and implementation correspondence open.
 

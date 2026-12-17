@@ -161,8 +161,8 @@ here bound mobile performance. Cold work is still linear in history.
    disclosure class through Anchorcalls and Powercalls. A shared
    proof should bind each authorized effect to the authenticated
    prefix, preserve public recovery material and leave an independent
-   exit. [Folded SFR2](folded-successor.md) shows pinned history
-   advancement. It has no automatic proof of private payment validity
+   exit. The [recursive cycle](../../dsig-v2/crates/dsig-sheetpan/src/transition/prefix/cycle.rs)
+   shows pinned history advancement. It has no automatic proof of private payment validity
    or hiding. Prioritize [common path updates](pool5-path-refresh.md)
    plus authenticated delivery and burn histories. Proof aggregation
    alone does not solve recovery or scan cost.

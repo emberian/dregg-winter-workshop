@@ -53,16 +53,12 @@ fixtures. No public deployment or live payment is authorized in this wave.
   algebraic result to a conditional release distribution and ordered
   fresh attempts. Connecting the real seeded prover to that model and
   constructing an efficient simulator remain P0.
-* [The recursive receiver](receipt-terminal.md) verifies SDG1 and SDG2
-  against one approved graph and atomically records the result once.
-  The application is a local history checkpoint. A payout still needs
-  an effect relation and an EVM cryptographic decision.
 
 ## Earlier parallel cycle
 
 Five deputies completed a versioned [salted opening](p3-salted-wire.md),
 a [spendable-note reader](p3-spendable.md), a complete [opening bill](p3-opening-bill.md),
-a receiver [policy binding study](receipt-policy.md) and a [sponsorship model](p3-sponsor.md).
+a receiver policy binding study and a [sponsorship model](p3-sponsor.md).
 The parent integrated encrypted delivery with shared verification and
 tested sixteen cold recipient exits. See [complete cycle results](p3-joint-delivery.md).
 

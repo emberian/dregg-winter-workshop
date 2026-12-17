@@ -9,7 +9,7 @@ first place. Decide which case applies before comparing numbers.
 
 ## Results of the first wave
 
-* [Binary memory](inner-stream.md) now uses the six-round implementation.
+* Binary memory now uses the six-round implementation.
   The same valid join and both invalid joins reproduced byte for byte.
 * [Merged frames](merged-frame.md) applied to SSP1 endpoint receipts.
   Endpoint receipts are now cycle receipts of one fixed length, with no
