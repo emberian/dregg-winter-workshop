@@ -705,4 +705,18 @@ private def mainnetId : Bytes := hex "3edf18b21d8b10d336483fd39b8150434fb8b4e1a3
 #guard (opens 473100911 50094 mainnetId mainnet).isNone
 #guard (opens 473100911 50093 (mainnetId.set 31 0) mainnet).isNone
 
+/-- **Alpenglow with the opening is safe.** `SolanaConsensus.alpenglow` with this module's opening
+is a safe regime when succession is functional, every table reached has less than a fifth of its
+stake faulty with honest voters notarizing one block per slot, and no 20-byte-truncated SHA-256
+collision exists (the opening's binding, `binding`). -/
+theorem alpenglow_safe {transition : Votor.Schedule → Votor.Schedule → Prop}
+    {held : Votor.Schedule × List Votor.Schedule}
+    (canonical : Votor.Canonical (SolanaConsensus.checks opensTarget transition))
+    (safe : ¬ Collision20)
+    (discipline : ∀ b, Votor.Chain (SolanaConsensus.checks opensTarget transition) held.1 held.2 b →
+      ∃ bad : Votor.Voter → Bool, 5 * Votor.weight ((Votor.ranks b).filter bad) < Votor.weight (Votor.ranks b) ∧
+        Votor.HonestVotes (SolanaConsensus.checks opensTarget transition) b bad) :
+    (SolanaConsensus.alpenglow opensTarget transition).Safe held :=
+  SolanaConsensus.alpenglow_safe canonical (binding transition safe) discipline
+
 end Dreggference.Finality.AlpenglowBlock
