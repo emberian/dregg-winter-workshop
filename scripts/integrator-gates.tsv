@@ -332,3 +332,4 @@ solcost-meter	dsig-solana-wire	test:lean_sol_meter	-	the_meter_prices_are_leans	
 solcost-meter	dreggference-node	bin:dreggfi-devnetd	-	window_width_follows_the_work_left_in_a_row_phase	light	-	-
 solcost	dsig-solana-wire	lib	std	affine_folds_of_a_codeword_are_the_code_of_the_folded_polynomial slbc_mixed_v2_proves_and_cranks_single_and_batched slbc_tampered_witness_and_proof_are_rejected window_twiddles_match_disjoint_domains	light	-	-
 solcost	dsig-solana-wire	test:lean_sol_open	-	everyday80_shapes_are_the_lean_rows	light	-	-
+chain	panzk-zkvm	test:chain_cell	-	one_block_of_the_chain_is_a_cell_turn_a_fresh_receiver_checks the_emitted_asert_doubles_on_a_halflife_and_converges the_emitted_time_window_takes_the_median_and_bounds_the_drift	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
