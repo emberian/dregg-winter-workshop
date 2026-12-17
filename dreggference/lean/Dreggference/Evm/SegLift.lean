@@ -116,17 +116,23 @@ def handedOut (stack : List Expr) (depth : Nat) : List Expr :=
   let untouched := go stack.reverse 0
   stack.take (n - untouched)
 
-/-- The memory writes a template publishes: the symbolic memory's entries above the entry
-memory, as one byte string, with their total length. -/
-def written (mem : List (Nat × Data)) (msize : Nat) : Data × Nat :=
+/-- The 32-byte aligned word addresses a template's memory writes touch: the symbolic memory's
+entries above the entry memory, each write's words in order (a word written twice appears
+twice). -/
+def writtenWords (mem : List (Nat × Data)) (msize : Nat) : List Nat :=
   let ws := if msize = 0 then mem else mem.dropLast
-  (ws.foldr (fun (_, d) acc => d.cat acc) .nil, ws.foldl (fun a (_, d) => a + d.size) 0)
+  ws.reverse.flatMap fun (o, d) =>
+    if d.size = 0 then [] else (List.range ((o + d.size + 31) / 32 - o / 32)).map fun i => 32 * (o / 32 + i)
 
-/-- The leaf a template ends with at its cut: it publishes the handed-out stack words and the
-memory writes (as return data, so that the path lowering outputs them). -/
+/-- **The words a template publishes at its cut**: the handed-out stack words (top first), then
+the memory word at each written address as the symbolic memory holds it there. -/
+def segOuts (σ : SymState) (depth msize : Nat) : List Expr :=
+  handedOut σ.stack depth ++ (writtenWords σ.mem msize).map fun a => wordOf (readData σ.mem a 32)
+
+/-- The leaf a template ends with at its cut: it returns the published words (so that the path
+lowering outputs them). -/
 def cutLeaf (σ : SymState) (depth msize : Nat) : Tree :=
-  let out := handedOut σ.stack depth
-  let (wd, wl) := written σ.mem msize
-  .ret ((out.foldr (fun e d => Data.cons e d) Data.nil).cat wd) (32 * out.length + wl)
+  let out := segOuts σ depth msize
+  .ret (out.foldr (fun e d => Data.cons e d) Data.nil) (32 * out.length)
 
 end Dreggference.Evm.Seg
