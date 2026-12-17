@@ -783,10 +783,55 @@ theorem outer_model (env : Env E) (hs : env.skipPt = skipPoint)
     · exact hne
     · rw [ite_eq_right hne] at h; cases h
 
+/-- **Soundness of the compiled receiver's outer phase, counted.** For statement words `w` that
+the compiled `ArxC.wordsOk` accepts, row tables `tab` of the parts (`2^(v_m)` rows each, `vs` the
+parts' row variables the words give, largest first) not all satisfying `A ∧ B = C`
+(`regOk vs tab = false`), and any prover strategy `P` (message `n` after the challenges drawn so
+far): among the challenge tuples `rs` of length `N = (V - d) + 2 + V` drawn from a duplicate-free
+list `S`, those on which **`ArxC.receive` accepts** at the model (any field operations and
+transcript as the model reads them, the challenges `rs` then any `R`) and the parts' finals are
+the true extensions of the tables at `(λ, r[..v_m])` (`finOut` of what the run leaves) are at most
+a `((V - d) + (M - 1) + 255 + 3 V) / |S|` fraction.
+
+The theorem is about `ArxC.receive`, the definition the native receiver runs, at the model
+instance. Hypotheses: `hp`, `hn0`, `hn1`, `hnd` are the kernel contract of `ax_pin_pt` and
+`ax_node` (the test `arx::lean::tests::the_kernels_return_the_lean_constants`; the skip points are
+fixed to `skipPoint` in the environment, the same contract for `ax_skip_pt`); `hok` is the
+compiled `wordsOk` the Rust caller runs before `receive`; `hS` is the challenge set (all of `E`);
+`ht` is the case the count is about. Not covered: the positions phase's reduction of the finals
+to the committed slot (its check is conjoined, `receive_ok`), Fiat–Shamir, the hiding mode. -/
+theorem receive_sound (node pin : Nat → E) (w : UInt64 → UInt64) (P : List E → Nat → List E) (R : List E)
+    (hp : ∀ i, i < 8 → pin i = pinPoint.getD i zero) (hn0 : node 0 = zero) (hn1 : node 1 = one)
+    (hnd : NodesDistinct node 4) (hok : ArxC.wordsOk (Wd w) = true)
+    (S : List E) (hS : S.Nodup) (tab : Nat → Rows) (ht : regOk (vsOf w) tab = false) :
+    ((tuples S ((nV w - min 8 (nV w)) + 1 + 1 + nV w)).filter (fun rs =>
+        (ArxC.receive (H := Model (⟨node, skipPoint, pin, w, P, rs ++ R⟩ : Env E)) ⟨[], 0, 0, true⟩).ok &&
+          finOut (nV w) (vsOf w) (outOf ⟨node, skipPoint, pin, w, P, rs ++ R⟩ (nV w) (nM w) tab rs))).length
+        * S.length
+      ≤ ((nV w - min 8 (nV w)) + (nM w - 1) + 255 + 3 * nV w) * S.length ^ ((nV w - min 8 (nV w)) + 1 + 1 + nV w) := by
+  obtain ⟨_, _, _, hvm, _⟩ := words_facts w hok
+  have hvs : ∀ m, m < (vsOf w).length → rv (vsOf w) m ≤ nV w := fun m hm => by
+    rw [vsOf_length] at hm; rw [rv_vsOf w m hm]; exact hvm m hm
+  have hc := Dsig.Compiler.ArxSkipSound.skipZerocheck_count (nV w) (vsOf w) hvs S hS
+    (stratOf ⟨node, skipPoint, pin, w, P, []⟩ (nV w) (nM w)) tab ht
+  rw [vsOf_length] at hc
+  refine Nat.le_trans (Nat.mul_le_mul_right _ (length_filter_mono _ _ _ fun rs hrs hacc => ?_)) hc
+  have hlen := tuples_length S _ rs hrs
+  simp only [Bool.and_eq_true] at hacc
+  obtain ⟨hrec, hfin⟩ := hacc
+  obtain ⟨h, hh⟩ := receive_ok (env := (⟨node, skipPoint, pin, w, P, rs ++ R⟩ : Env E)) ⟨[], 0, 0, true⟩
+  rw [hh, Bool.and_eq_true] at hrec
+  have hrun := (outer_model ⟨node, skipPoint, pin, w, P, rs ++ R⟩ rfl hp hn0 hn1 hnd hok ⟨[], 0, 0, true⟩
+    ⟨rfl, rfl⟩ rfl (by simp) rs R (by rw [hlen, Nat.min_comm 8 (nV w)]) rfl tab).1 hrec.1
+  unfold Red.accepts
+  rw [show stratOf ⟨node, skipPoint, pin, w, P, []⟩ (nV w) (nM w)
+      = stratOf ⟨node, skipPoint, pin, w, P, rs ++ R⟩ (nV w) (nM w) from rfl, hrun]
+  exact hfin
+
 end skip
 
 #assert_std_axioms foldl_and allW_true clog2_le words_facts range_getD vec_eq check_eq head_tau head_alpha head_msg
   head_lam qlam_gen top_rounds rounds_chal points_eq outer_eq loop_ok ok_regsFrom_k receive_ok
-  pre_cons foldl_onePlus_pre onePlusProd_pre tauL_eq ptsL_eq finAt_eq outerVal_eq outer_model
+  pre_cons foldl_onePlus_pre onePlusProd_pre tauL_eq ptsL_eq finAt_eq outerVal_eq outer_model receive_sound
 
 end Dsig.Verifier.ArxCModel
