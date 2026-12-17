@@ -41,7 +41,7 @@ set_option autoImplicit false
 /-! ## What the emitter decides of the query phase -/
 
 theorem queryChecked_facts (r : Row) (p : TxPlan) (h : queryChecked r p = true) :
-    r.folds ≠ [] ∧ r.folds.sum = Dsig.Spine.BinPcsVerify.totalFolds r ∧ (∀ k ∈ r.folds, 1 ≤ k) ∧
+    r.folds ≠ [] ∧ r.folds.sum = Dsig.Spine.BinPcsVerify.totalFolds r ∧ (∀ k ∈ r.folds, 1 ≤ k ∧ k ≤ 56) ∧
       (∀ st ∈ SemVmQueryPhase.qpStages r p, 1 ≤ st.h ∧ st.h ≤ 56) ∧ 0 < p.nq ∧ p.nq = r.queries ∧
       p.arena.qW + p.nq < 2 ^ 64 ∧ p.arena.pCell + p.nq < 2 ^ 64 ∧ p.arena.sCell + p.nq + 1 < 2 ^ 64 := by
   simp only [queryChecked, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, List.all_eq_true,
