@@ -36,6 +36,18 @@
 //! The statement absorbed before the first challenge is the 50-byte digest of the `SLBC` bytes,
 //! `pub_io` and the caller's `context`.
 //!
+//! `SLAX` v1 (Lean `Dsig.Compiler.SlabArx.encode`, read by [`LoadedSlabCircuit::from_slax_bytes`])
+//! is an `SLBC` circuit followed by *arx blocks*: an `ARXP` program ([`crate::arx`]) and, per
+//! instance, the witness words of its inputs and outputs, a `w`-bit register being the low `w`
+//! bits of its word. Little-endian `u32`s: `"SLAX" 1 n <n SLBC bytes> blocks`, then per block
+//! `m <m ARXP bytes> instances` and per instance the input words (`inputs` of them), then the
+//! output words. Each block is one [`ArxCo`] segment of a power of two of instances (at least two
+//! for `w = 32`; padding instances are honest runs on zero inputs and are not wired), and the
+//! circuit's [`Wiring`] equates every instance's input and output slot words with the low `w` bits
+//! of their witness words. That is Lean `SlabArxCircuit.Sat`: `ArxBlock.sat_of_rel` turns the
+//! per-instance `Arx.Rel` these enforce into `ArxBlock.Sat`. The digest is of the whole `SLAX`
+//! bytes, so the statement covers the blocks.
+//!
 //! Limits beyond `SlabCircuit.WF`: a table has `1 <= addrBits <= 32`; every template code is
 //! below `refs.length` and every `.affine` reference names a word below `numWords` in every
 //! instance (Lean reads an unknown code as `0`); the unrolled circuit has fewer than `2^32`
@@ -46,6 +58,7 @@ use dsig_binfield::{BinTranscript, BinZkProfile};
 use dsig_field::keccak::{DIGEST_BYTES, DOMAIN_GATE_TABLE, turboshake256};
 use dsig_field::rng::XofRng;
 
+use crate::arx::{ArxCo, ArxError, ArxProgram, ArxProof};
 use crate::hidden::{Coprocessor, HiddenProof};
 use crate::intmul::{IntMulCo, IntMulError, IntMulProof, MulShape};
 use crate::layout::{Axis, Layout, LayoutError, SegId};
@@ -60,6 +73,8 @@ const SLBC_MAGIC: &[u8; 4] = b"SLBC";
 const SLBC_V1: usize = 1;
 const SLBC_V2: usize = 2;
 const SLBC_V3: usize = 3;
+const SLAX_MAGIC: &[u8; 4] = b"SLAX";
+const SLAX_V1: usize = 1;
 const WORD_OUT_OF_RANGE: &str = "term word index out of range";
 const CODE_OUT_OF_RANGE: &str = "template code out of range";
 const STATEMENT_TAG: &[u8] = b"dsig-slab/slab-circuit/statement/v1";
@@ -85,12 +100,15 @@ pub enum SlabCircuitError {
     AndRowUnsatisfied(usize),
     MulRowUnsatisfied(usize),
     ShoutReadUnsatisfied(usize),
+    /// Instance `.1` of arx block `.0`: its output words are not the program's outputs.
+    ArxUnsatisfied(usize, usize),
     /// The proof does not have this circuit's coprocessors.
     ProofShape,
     Layout(LayoutError),
     WordOps(WordOpsError),
     IntMul(IntMulError),
     Shout(SelfShoutError),
+    Arx(ArxError),
     Wiring(WiringError),
     Slab(ZkSlabError<core::convert::Infallible>),
 }
@@ -235,7 +253,31 @@ struct ShoutTableBatch {
     log_n: usize,
 }
 
-/// A decoded, validated and lowered `SLBC` v1/v2 circuit. The only constructor is
+/// One `SLAX` block (Lean `Dsig.Compiler.SlabArx.ArxBlock`): a program and, per instance, the
+/// witness words of its inputs and of its outputs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SlabArxBlock {
+    program: ArxProgram,
+    instances: Vec<(Vec<usize>, Vec<usize>)>,
+}
+
+impl SlabArxBlock {
+    /// Instances of the block's [`ArxCo`]: a power of two, at least two when `w = 32`.
+    fn padded(&self) -> usize {
+        self.instances.len().next_power_of_two().max(64 / self.program.width)
+    }
+
+    fn mask(&self) -> u64 {
+        if self.program.width == 64 { u64::MAX } else { (1u64 << self.program.width) - 1 }
+    }
+
+    fn inputs_of(&self, words: &[u64], instance: usize) -> Vec<u64> {
+        self.instances[instance].0.iter().map(|&i| words[i] & self.mask()).collect()
+    }
+}
+
+/// A decoded, validated and lowered `SLBC` circuit, with `SLAX` arx blocks when read by
+/// [`LoadedSlabCircuit::from_slax_bytes`]. The constructors are that and
 /// [`LoadedSlabCircuit::from_slbc_bytes`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoadedSlabCircuit {
@@ -259,6 +301,8 @@ pub struct LoadedSlabCircuit {
     shout_batches: Vec<ShoutTableBatch>,
     /// The v2 blocks as written (templates, not instances).
     blocks: Vec<RowBlock>,
+    /// The `SLAX` arx blocks (none for an `SLBC` circuit).
+    arx: Vec<SlabArxBlock>,
     digest50: [u8; DIGEST_BYTES],
 }
 
@@ -476,6 +520,7 @@ impl LoadedSlabCircuit {
             reads: Vec::new(),
             shout_batches: Vec::new(),
             blocks: Vec::new(),
+            arx: Vec::new(),
             digest50: [0; DIGEST_BYTES],
         };
         // Keep v2 block AND templates compact inside `WordSystem` (zero unrolling of block AND rows).
@@ -509,6 +554,76 @@ impl LoadedSlabCircuit {
         c.system.validate().map_err(SlabCircuitError::WordOps)?;
         turboshake256(bytes, DOMAIN_GATE_TABLE, &mut c.digest50);
         Ok(c)
+    }
+
+    /// Decode Lean `Dsig.Compiler.SlabArx.encode` output (`SLAX` v1, module docs): an `SLBC`
+    /// circuit and its arx blocks. Every program is a well-formed `ARXP` program, and every
+    /// instance names one word below `numWords` per input and per output.
+    pub fn from_slax_bytes(bytes: &[u8]) -> Result<Self, SlabCircuitError> {
+        let mut r = Reader { bytes, pos: 0 };
+        if &r.take::<4>()? != SLAX_MAGIC || r.u32()? != SLAX_V1 {
+            return Err(SlabCircuitError::Malformed("magic or version"));
+        }
+        let part = |r: &mut Reader<'_>| -> Result<std::ops::Range<usize>, SlabCircuitError> {
+            let n = r.u32()?;
+            let end = r.pos.checked_add(n).filter(|&e| e <= bytes.len()).ok_or(SlabCircuitError::Malformed("truncated"))?;
+            let range = r.pos..end;
+            r.pos = end;
+            Ok(range)
+        };
+        let slbc = part(&mut r)?;
+        let mut c = Self::from_slbc_bytes(&bytes[slbc])?;
+        let n_blocks = r.u32()?;
+        check_wire_count(n_blocks, "too many arx blocks for wire format")?;
+        for _ in 0..n_blocks {
+            let prog = part(&mut r)?;
+            let program = ArxProgram::from_bytes(&bytes[prog]).map_err(SlabCircuitError::Arx)?;
+            let n_inst = r.u32()?;
+            let per = program.inputs + program.outputs.len();
+            if n_inst.checked_mul(per * 4).is_none_or(|need| need > bytes.len() - r.pos) {
+                return Err(SlabCircuitError::Malformed("truncated"));
+            }
+            let mut instances = Vec::with_capacity(n_inst);
+            for _ in 0..n_inst {
+                let mut words = (0..per).map(|_| r.u32()).collect::<Result<Vec<_>, _>>()?;
+                if words.iter().any(|&w| w >= c.num_words) {
+                    return Err(SlabCircuitError::Malformed("arx word index out of range"));
+                }
+                let outputs = words.split_off(program.inputs);
+                instances.push((words, outputs));
+            }
+            c.arx.push(SlabArxBlock { program, instances });
+        }
+        if r.pos != bytes.len() {
+            return Err(SlabCircuitError::Malformed("trailing bytes"));
+        }
+        turboshake256(bytes, DOMAIN_GATE_TABLE, &mut c.digest50);
+        Ok(c)
+    }
+
+    /// The number of `SLAX` arx blocks (`0` for an `SLBC` circuit).
+    pub fn arx_block_count(&self) -> usize {
+        self.arx.len()
+    }
+
+    /// Every arx output word, block by block and instance by instance. No row defines these
+    /// words: a witness solver takes them as inputs and [`Self::fill_arx`] computes them.
+    pub fn arx_output_words(&self) -> Vec<usize> {
+        self.arx.iter().flat_map(|b| b.instances.iter().flat_map(|x| x.1.iter().copied())).collect()
+    }
+
+    /// Run every arx block's instances in order (blocks in order, instances in order, so an
+    /// instance may read an earlier one's outputs) on the low `w` bits of their input words, and
+    /// write each output to its word, whole: the output in the low `w` bits, zero above.
+    pub fn fill_arx(&self, witness: &mut [u64]) {
+        for b in &self.arx {
+            for (i, (_, outs)) in b.instances.iter().enumerate() {
+                let values = b.program.outputs_of(&b.inputs_of(witness, i));
+                for (&o, v) in outs.iter().zip(values) {
+                    witness[o] = v;
+                }
+            }
+        }
     }
 
     /// Lower read `i` of `allShoutReads` and register it with its table's shared-address batch.
@@ -580,6 +695,7 @@ impl LoadedSlabCircuit {
             && self.tables.is_empty()
             && self.reads.is_empty()
             && self.projections.is_empty()
+            && self.arx.is_empty()
             && self.system.word_count == self.num_words
     }
 
@@ -595,6 +711,7 @@ impl LoadedSlabCircuit {
             && self.wide_slots.is_empty()
             && self.tables.is_empty()
             && self.reads.is_empty()
+            && self.arx.is_empty()
             && self.system.word_count == self.num_words;
         pure.then(|| self.system.unrolled())
     }
@@ -657,6 +774,14 @@ impl LoadedSlabCircuit {
                 return Err(SlabCircuitError::ShoutReadUnsatisfied(i));
             }
         }
+        for (k, b) in self.arx.iter().enumerate() {
+            for (i, (_, outs)) in b.instances.iter().enumerate() {
+                let values = b.program.outputs_of(&b.inputs_of(witness, i));
+                if outs.iter().zip(values).any(|(&o, v)| witness[o] & b.mask() != v) {
+                    return Err(SlabCircuitError::ArxUnsatisfied(k, i));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -696,6 +821,9 @@ impl LoadedSlabCircuit {
                 SelfShoutCo::tuple_query_vars(log_k, batch.log_n, 6, table.tuple_words, self.shout_base(batch)),
             ));
         }
+        for (k, b) in self.arx.iter().enumerate() {
+            segments.push((format!("{prefix}arx_{k}"), ArxCo::vars(&b.program, b.padded())));
+        }
         segments
     }
 
@@ -726,8 +854,8 @@ impl LoadedSlabCircuit {
             layout = Layout::tiled(&segments).map_err(SlabCircuitError::Layout)?;
         }
         let mut wiring = Wiring::default();
-        let (word_co, mul_cos, shout_cos) = self.lower_instance(&layout, "", pub_io, &mut wiring)?;
-        Ok(SlabCircuitPlan { layout, word_co, mul_cos, shout_cos, wiring })
+        let (word_co, mul_cos, shout_cos, arx_cos) = self.lower_instance(&layout, "", pub_io, &mut wiring)?;
+        Ok(SlabCircuitPlan { layout, word_co, mul_cos, shout_cos, arx_cos, wiring })
     }
 
     /// The coprocessors of the instance whose segments `layout` names under `prefix`, with the
@@ -774,7 +902,23 @@ impl LoadedSlabCircuit {
             &shout_cos,
             wiring,
         );
-        Ok((word_co, mul_cos, shout_cos))
+        let mut arx_cos = Vec::with_capacity(self.arx.len());
+        for (k, b) in self.arx.iter().enumerate() {
+            let seg = layout.id(&format!("{prefix}arx_{k}")).ok_or(SlabCircuitError::ProofShape)?;
+            let co = ArxCo::new(&b.program, seg, b.padded()).map_err(SlabCircuitError::Arx)?;
+            let width = b.program.width;
+            for (i, (ins, outs)) in b.instances.iter().enumerate() {
+                for (j, &word) in ins.iter().enumerate() {
+                    wiring.equal_run(word_co.bit_position(layout, word, 0), co.word_position(layout, i, j, 0), width);
+                }
+                for (q, &word) in outs.iter().enumerate() {
+                    let slot = co.word_position(layout, i, co.output_word(q), 0);
+                    wiring.equal_run(word_co.bit_position(layout, word, 0), slot, width);
+                }
+            }
+            arx_cos.push(co);
+        }
+        Ok((word_co, mul_cos, shout_cos, arx_cos))
     }
 
     /// Append one instance's public-IO fixings and lookup equalities to `wiring`. Shared by both [`Self::lower_instance`] and
@@ -986,7 +1130,7 @@ impl LoadedSlabCircuit {
     pub fn fill_table_words(&self, plan: &SlabCircuitPlan<'_>, witness: &[u64], statement: &[u8], rng: &mut XofRng) -> Vec<u64> {
         rng.rebind(PROVER_RNG_TAG, &[&self.digest50, statement], &[witness]);
         let mut data = vec![0u64; plan.layout.words()];
-        self.fill_instance(&plan.layout, &plan.word_co, &plan.mul_cos, &plan.shout_cos, witness, rng, &mut data);
+        self.fill_instance(&plan.layout, &plan.word_co, &plan.mul_cos, &plan.shout_cos, &plan.arx_cos, witness, rng, &mut data);
         data
     }
 
@@ -1027,6 +1171,7 @@ impl LoadedSlabCircuit {
         word_co: &WordAndCo<'_>,
         mul_cos: &[IntMulCo],
         shout_cos: &[SelfShoutCo],
+        arx_cos: &[ArxCo<'_>],
         witness: &[u64],
         rng: &mut XofRng,
         data: &mut [u64],
@@ -1040,6 +1185,11 @@ impl LoadedSlabCircuit {
             let (entries, queries) = self.build_shout_fill(batch, witness, &ext);
             co.fill_tuple_arena(layout, &entries, data);
             co.fill_tuple_queries(layout, &queries, data);
+        }
+        for (b, co) in self.arx.iter().zip(arx_cos) {
+            let mut inputs: Vec<Vec<u64>> = (0..b.instances.len()).map(|i| b.inputs_of(witness, i)).collect();
+            inputs.resize(b.padded(), vec![0; b.program.inputs]);
+            co.fill(layout, &inputs, data);
         }
     }
 }
@@ -1065,8 +1215,8 @@ impl ShoutPos for SelfShoutCo {
 }
 
 /// The coprocessors of one circuit instance: its word system, one multiplier per shape of
-/// multiplication row it has, and one shout per read table.
-type InstanceCos<'a> = (WordAndCo<'a>, Vec<IntMulCo>, Vec<SelfShoutCo>);
+/// multiplication row it has, one shout per read table and one [`ArxCo`] per arx block.
+type InstanceCos<'a> = (WordAndCo<'a>, Vec<IntMulCo>, Vec<SelfShoutCo>, Vec<ArxCo<'a>>);
 
 fn layout_of(segments: &[(String, usize)]) -> Result<Layout, SlabCircuitError> {
     let named: Vec<(&str, usize)> = segments.iter().map(|(name, vars)| (name.as_str(), *vars)).collect();
@@ -1080,6 +1230,7 @@ pub struct SlabCircuitPlan<'a> {
     pub word_co: WordAndCo<'a>,
     pub mul_cos: Vec<IntMulCo>,
     pub shout_cos: Vec<SelfShoutCo>,
+    pub arx_cos: Vec<ArxCo<'a>>,
     pub wiring: Wiring,
 }
 
@@ -1088,6 +1239,7 @@ impl SlabCircuitPlan<'_> {
         let mut shapes = vec![self.word_co.hidden_shape(&self.layout).mask_shape()];
         shapes.extend(self.mul_cos.iter().map(|co| co.hidden_shape(&self.layout).mask_shape()));
         shapes.extend(self.shout_cos.iter().map(|co| co.hidden_shape(&self.layout).mask_shape()));
+        shapes.extend(self.arx_cos.iter().map(|co| co.hidden_shape(&self.layout).mask_shape()));
         shapes.push(self.wiring.hidden_shape(&self.layout).mask_shape());
         shapes
     }
@@ -1096,6 +1248,7 @@ impl SlabCircuitPlan<'_> {
         let mut shapes = vec![self.word_co.hidden_shape(&self.layout)];
         shapes.extend(self.mul_cos.iter().map(|co| co.hidden_shape(&self.layout)));
         shapes.extend(self.shout_cos.iter().map(|co| co.hidden_shape(&self.layout)));
+        shapes.extend(self.arx_cos.iter().map(|co| co.hidden_shape(&self.layout)));
         shapes.push(self.wiring.hidden_shape(&self.layout));
         shapes
     }
@@ -1113,6 +1266,10 @@ fn hidden_shout_bytes(p: &HiddenProof<SelfShoutProof>) -> usize {
     p.inner().byte_len() + p.added_bytes()
 }
 
+fn hidden_arx_bytes(p: &HiddenProof<ArxProof>) -> usize {
+    p.inner().to_bytes().len() + p.added_bytes()
+}
+
 fn hidden_wiring_bytes(p: &HiddenProof<WiringProof>) -> usize {
     p.inner().byte_len() + p.added_bytes()
 }
@@ -1123,6 +1280,8 @@ pub struct SlabCircuitProof {
     pub and_proof: HiddenProof<WordAndProof>,
     pub mul_proofs: Vec<HiddenProof<IntMulProof>>,
     pub shout_proofs: Vec<HiddenProof<SelfShoutProof>>,
+    /// One per `SLAX` arx block.
+    pub arx_proofs: Vec<HiddenProof<ArxProof>>,
     pub wiring_proof: HiddenProof<WiringProof>,
     pub opening: ZkSlabOpening,
 }
@@ -1132,6 +1291,7 @@ impl SlabCircuitProof {
         hidden_word_bytes(&self.and_proof)
             + self.mul_proofs.iter().map(hidden_mul_bytes).sum::<usize>()
             + self.shout_proofs.iter().map(hidden_shout_bytes).sum::<usize>()
+            + self.arx_proofs.iter().map(hidden_arx_bytes).sum::<usize>()
             + hidden_wiring_bytes(&self.wiring_proof)
             + self.opening.byte_len()
     }
@@ -1197,6 +1357,10 @@ fn prove_slab_circuit_layout(
         for co in &plan.shout_cos {
             shout_proofs.push(prover.run_hidden(co, rng, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Shout))?);
         }
+        let mut arx_proofs = Vec::with_capacity(plan.arx_cos.len());
+        for co in &plan.arx_cos {
+            arx_proofs.push(prover.run_hidden(co, rng, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Arx))?);
+        }
         let wiring_proof =
             prover.run_hidden(&plan.wiring, rng, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Wiring))?;
         let opening = match prover.open_slab(&mut t) {
@@ -1204,7 +1368,7 @@ fn prove_slab_circuit_layout(
             Err(ZkSlabError::GeneralPosition) => continue,
             Err(e) => return Err(SlabCircuitError::Slab(e)),
         };
-        return Ok(SlabCircuitProof { and_proof, mul_proofs, shout_proofs, wiring_proof, opening });
+        return Ok(SlabCircuitProof { and_proof, mul_proofs, shout_proofs, arx_proofs, wiring_proof, opening });
     }
     Err(SlabCircuitError::Slab(ZkSlabError::GeneralPosition))
 }
@@ -1242,7 +1406,10 @@ fn verify_slab_circuit_layout(
     proof: &SlabCircuitProof,
 ) -> Result<(), SlabCircuitError> {
     let plan = circuit.build_instance_plan(pub_io, tiled)?;
-    if proof.mul_proofs.len() != plan.mul_cos.len() || proof.shout_proofs.len() != plan.shout_cos.len() {
+    if proof.mul_proofs.len() != plan.mul_cos.len()
+        || proof.shout_proofs.len() != plan.shout_cos.len()
+        || proof.arx_proofs.len() != plan.arx_cos.len()
+    {
         return Err(SlabCircuitError::ProofShape);
     }
     let mut t = BinTranscript::new(TRANSCRIPT_TAG);
@@ -1258,6 +1425,9 @@ fn verify_slab_circuit_layout(
     }
     for (co, shout_proof) in plan.shout_cos.iter().zip(&proof.shout_proofs) {
         verifier.run_hidden(co, shout_proof, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Shout))?;
+    }
+    for (co, arx_proof) in plan.arx_cos.iter().zip(&proof.arx_proofs) {
+        verifier.run_hidden(co, arx_proof, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Arx))?;
     }
     verifier
         .run_hidden(&plan.wiring, &proof.wiring_proof, &mut t)
@@ -1295,6 +1465,7 @@ pub struct SlabBatchMemberProof {
     pub and_proof: HiddenProof<WordAndProof>,
     pub mul_proofs: Vec<HiddenProof<IntMulProof>>,
     pub shout_proofs: Vec<HiddenProof<SelfShoutProof>>,
+    pub arx_proofs: Vec<HiddenProof<ArxProof>>,
 }
 
 impl SlabBatchMemberProof {
@@ -1302,6 +1473,7 @@ impl SlabBatchMemberProof {
         hidden_word_bytes(&self.and_proof)
             + self.mul_proofs.iter().map(hidden_mul_bytes).sum::<usize>()
             + self.shout_proofs.iter().map(hidden_shout_bytes).sum::<usize>()
+            + self.arx_proofs.iter().map(hidden_arx_bytes).sum::<usize>()
     }
 }
 
@@ -1335,10 +1507,11 @@ struct SlabBatchPlan<'a> {
 impl SlabBatchPlan<'_> {
     fn shapes(&self) -> Vec<Vec<Vec<usize>>> {
         let mut shapes = Vec::new();
-        for (word_co, mul_cos, shout_cos) in &self.members {
+        for (word_co, mul_cos, shout_cos, arx_cos) in &self.members {
             shapes.push(word_co.hidden_shape(&self.layout).mask_shape());
             shapes.extend(mul_cos.iter().map(|co| co.hidden_shape(&self.layout).mask_shape()));
             shapes.extend(shout_cos.iter().map(|co| co.hidden_shape(&self.layout).mask_shape()));
+            shapes.extend(arx_cos.iter().map(|co| co.hidden_shape(&self.layout).mask_shape()));
         }
         shapes.push(self.wiring.hidden_shape(&self.layout).mask_shape());
         shapes
@@ -1404,8 +1577,8 @@ pub fn prove_slab_circuit_batch(
     let statement = batch_statement(items);
     rng.rebind(PROVER_RNG_TAG, &[&statement], witnesses);
     let mut data = vec![0u64; plan.layout.words()];
-    for ((item, witness), (word_co, mul_cos, shout_cos)) in items.iter().zip(witnesses).zip(&plan.members) {
-        item.circuit.fill_instance(&plan.layout, word_co, mul_cos, shout_cos, witness, rng, &mut data);
+    for ((item, witness), (word_co, mul_cos, shout_cos, arx_cos)) in items.iter().zip(witnesses).zip(&plan.members) {
+        item.circuit.fill_instance(&plan.layout, word_co, mul_cos, shout_cos, arx_cos, witness, rng, &mut data);
     }
 
     for _ in 0..MAX_GP_RETRIES {
@@ -1414,7 +1587,7 @@ pub fn prove_slab_circuit_batch(
             ZkSlabProver::commit_uniform(plan.layout.clone(), &data, &shapes, &statement, profile, rng, &mut t)
                 .map_err(SlabCircuitError::Slab)?;
         let mut members = Vec::with_capacity(plan.members.len());
-        for (word_co, mul_cos, shout_cos) in &plan.members {
+        for (word_co, mul_cos, shout_cos, arx_cos) in &plan.members {
             let and_proof =
                 prover.run_hidden(word_co, rng, &mut t).map_err(|e| slab_err(e, SlabCircuitError::WordOps))?;
             let mut mul_proofs = Vec::with_capacity(mul_cos.len());
@@ -1425,7 +1598,11 @@ pub fn prove_slab_circuit_batch(
             for co in shout_cos {
                 shout_proofs.push(prover.run_hidden(co, rng, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Shout))?);
             }
-            members.push(SlabBatchMemberProof { and_proof, mul_proofs, shout_proofs });
+            let mut arx_proofs = Vec::with_capacity(arx_cos.len());
+            for co in arx_cos {
+                arx_proofs.push(prover.run_hidden(co, rng, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Arx))?);
+            }
+            members.push(SlabBatchMemberProof { and_proof, mul_proofs, shout_proofs, arx_proofs });
         }
         let wiring_proof =
             prover.run_hidden(&plan.wiring, rng, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Wiring))?;
@@ -1450,8 +1627,11 @@ pub fn verify_slab_circuit_batch(
     if proof.members.len() != plan.members.len() {
         return Err(SlabCircuitError::ProofShape);
     }
-    for ((_, mul_cos, shout_cos), member) in plan.members.iter().zip(&proof.members) {
-        if member.mul_proofs.len() != mul_cos.len() || member.shout_proofs.len() != shout_cos.len() {
+    for ((_, mul_cos, shout_cos, arx_cos), member) in plan.members.iter().zip(&proof.members) {
+        if member.mul_proofs.len() != mul_cos.len()
+            || member.shout_proofs.len() != shout_cos.len()
+            || member.arx_proofs.len() != arx_cos.len()
+        {
             return Err(SlabCircuitError::ProofShape);
         }
     }
@@ -1460,7 +1640,7 @@ pub fn verify_slab_circuit_batch(
     let mut verifier =
         ZkSlabVerifier::new_for_opening(plan.layout.clone(), &plan.shapes(), &proof.opening, &statement, profile, &mut t)
             .map_err(SlabCircuitError::Slab)?;
-    for ((word_co, mul_cos, shout_cos), member) in plan.members.iter().zip(&proof.members) {
+    for ((word_co, mul_cos, shout_cos, arx_cos), member) in plan.members.iter().zip(&proof.members) {
         verifier
             .run_hidden(word_co, &member.and_proof, &mut t)
             .map_err(|e| slab_err(e, SlabCircuitError::WordOps))?;
@@ -1469,6 +1649,9 @@ pub fn verify_slab_circuit_batch(
         }
         for (co, shout_proof) in shout_cos.iter().zip(&member.shout_proofs) {
             verifier.run_hidden(co, shout_proof, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Shout))?;
+        }
+        for (co, arx_proof) in arx_cos.iter().zip(&member.arx_proofs) {
+            verifier.run_hidden(co, arx_proof, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Arx))?;
         }
     }
     verifier
@@ -1519,6 +1702,19 @@ fn decode_hidden_member_proofs(r: &mut WireReader<'_>) -> Option<DecodedHiddenMe
     Some((and_proof, mul_proofs, shout_proofs))
 }
 
+/// Canonical wire encoding of the arx proofs: a count, then each proof.
+fn encode_arx_proofs(w: &mut Writer, arx_proofs: &[HiddenProof<ArxProof>]) {
+    w.count(arx_proofs.len());
+    for p in arx_proofs {
+        p.write_with(w, &p.inner().to_bytes());
+    }
+}
+
+fn decode_arx_proofs(r: &mut WireReader<'_>) -> Option<Vec<HiddenProof<ArxProof>>> {
+    let n = r.count_within(SlabBatchProof::MAX_WIRE_MEMBERS, COUNT_BYTES * 2)?;
+    (0..n).map(|_| HiddenProof::read_with(r, ArxProof::from_bytes)).collect()
+}
+
 /// Canonical wire encoding of the four [`LoadedSlabCircuit`] `run_hidden` coprocessor proofs
 /// (`and_proof`, `mul_proofs`, `shout_proofs`, `wiring_proof`), shared across Uniform and `SLBZ` v2
 /// backends, appended to `out`.
@@ -1558,11 +1754,12 @@ impl SlabCircuitProof {
     /// Largest proof accepted by [`Self::from_wire_bytes`].
     pub const MAX_WIRE_BYTES: usize = 16 << 20;
 
-    /// `SLP1`: the `run_hidden` AND, multiplication, lookup and wiring proofs, then the opening.
+    /// `SLP1`: the `run_hidden` AND, multiplication, lookup, arx and wiring proofs, then the opening.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut w = Writer::new();
         w.tag(Self::WIRE_TAG);
         encode_hidden_member_proofs(&mut w, &self.and_proof, &self.mul_proofs, &self.shout_proofs);
+        encode_arx_proofs(&mut w, &self.arx_proofs);
         self.wiring_proof.write_with(&mut w, &self.wiring_proof.inner().to_bytes());
         let opening = self.opening.to_bytes();
         w.count(opening.len());
@@ -1575,13 +1772,14 @@ impl SlabCircuitProof {
         let mut r = WireReader::new(bytes);
         r.tag(Self::WIRE_TAG)?;
         let (and_proof, mul_proofs, shout_proofs) = decode_hidden_member_proofs(&mut r)?;
+        let arx_proofs = decode_arx_proofs(&mut r)?;
         let wiring_proof = HiddenProof::read_with(&mut r, WiringProof::from_bytes)?;
         let n = r.count_within(usize::MAX, 1)?;
         let opening = ZkSlabOpening::from_bytes(r.part(n)?)?;
         if r.finish().is_none() || opening.to_bytes().len() != n {
             return None;
         }
-        Some(SlabCircuitProof { and_proof, mul_proofs, shout_proofs, wiring_proof, opening })
+        Some(SlabCircuitProof { and_proof, mul_proofs, shout_proofs, arx_proofs, wiring_proof, opening })
     }
 
     /// Canonical bounded network encoding of this proof.
@@ -1615,6 +1813,7 @@ impl SlabBatchProof {
         for member in &self.members {
             let mut m = Writer::new();
             encode_hidden_member_proofs(&mut m, &member.and_proof, &member.mul_proofs, &member.shout_proofs);
+            encode_arx_proofs(&mut m, &member.arx_proofs);
             let encoded = m.finish();
             w.count(encoded.len());
             w.part(&encoded);
@@ -1644,8 +1843,9 @@ impl SlabBatchProof {
             let mut m = WireReader::new(encoded);
             let (and_proof, mul_proofs, shout_proofs) =
                 decode_hidden_member_proofs(&mut m).ok_or(SlabCircuitError::Malformed("batch member proof"))?;
+            let arx_proofs = decode_arx_proofs(&mut m).ok_or(SlabCircuitError::Malformed("batch member arx proofs"))?;
             m.finish().ok_or(SlabCircuitError::Malformed("batch member trailing bytes"))?;
-            members.push(SlabBatchMemberProof { and_proof, mul_proofs, shout_proofs });
+            members.push(SlabBatchMemberProof { and_proof, mul_proofs, shout_proofs, arx_proofs });
         }
         let wiring_proof = HiddenProof::read_with(&mut r, WiringProof::from_bytes)
             .ok_or(SlabCircuitError::Malformed("batch wiring proof"))?;

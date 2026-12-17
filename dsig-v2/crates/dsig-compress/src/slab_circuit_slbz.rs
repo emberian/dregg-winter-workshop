@@ -177,6 +177,16 @@ impl SlabCircuitSlbzProof {
     }
 }
 
+/// `SLBZ` v2 runs the word, multiplication, lookup and wiring coprocessors only: a `SLAX` circuit's
+/// arx blocks would go unchecked, so such a circuit is refused.
+fn refuse_arx(plan: &dsig_slab::slab_circuit::SlabCircuitPlan<'_>) -> Result<(), SlabCircuitSlbzError> {
+    if plan.arx_cos.is_empty() {
+        Ok(())
+    } else {
+        Err(SlabCircuitSlbzError::Circuit(SlabCircuitError::Unsupported("SLBZ v2 runs no arx blocks")))
+    }
+}
+
 /// Derive (and cache in `OnceLock`) the `SLBZ` v2 parameters for `circuit` at `tier`.
 pub fn slab_circuit_slbz_params(
     circuit: &LoadedSlabCircuit,
@@ -201,6 +211,7 @@ pub fn prove_slab_circuit_slbz_v2(
 ) -> Result<SlabCircuitSlbzProof, SlabCircuitSlbzError> {
     circuit.check_witness(pub_io, witness)?;
     let plan = circuit.build_plan(pub_io)?;
+    refuse_arx(&plan)?;
     let shapes = plan.hidden_shapes();
     let statement = circuit.statement_bytes(pub_io, context);
 
@@ -277,6 +288,7 @@ pub fn verify_slab_circuit_slbz_v2(
         return Err(SlabCircuitSlbzError::TierMismatch);
     }
     let plan = circuit.build_plan(pub_io)?;
+    refuse_arx(&plan)?;
     if proof.mul_proofs.len() != plan.mul_cos.len() || proof.shout_proofs.len() != plan.shout_cos.len() {
         return Err(SlabCircuitSlbzError::ProofShape);
     }
