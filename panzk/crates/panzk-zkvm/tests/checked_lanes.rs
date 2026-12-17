@@ -100,6 +100,24 @@
 //! The harness (templates, the solved chain, the links, the proof and the cost lines) is
 //! `tests/lane_kit/mod.rs`, which `class_lanes` shares.
 //!
+//! *The lane form's pins as wiring* (`masked_lanes_cost`, `sixteen_masked_lanes`): the seven rows
+//! `op(w) & K = c` of Lean `Dsig.Compiler.SlabMasks.maskSplit` (read off the rows here, compared
+//! with the pins `maskSplit` gives; a measurement of the form, not of an emitted artifact) as one
+//! `Wiring`: a strided zero run per zero pin and, per pin with ones, the pattern once at a spare
+//! word of lane 0 and a strided copy of every lane's run onto it. 15 rows remain. Persvati, the
+//! working tree of 14:19, bench CPU 1, best of three, 65,536 lanes, rows / wiring: 1,493.6 /
+//! 1,468.2 ms (rows 600.2 / 372.8, wiring 0 / 183.5, opening 508.8 / 525.4, links 120.7 / 124.4),
+//! 290,168 / 296,240 B, verification 5.57 / 5.68 ms; slope 4,096 to 65,536 21.6 / 22.1 us per
+//! lane. The rows saved (3.7 us per lane) go to the wiring (2.8 us per lane, its sumcheck over
+//! every committed bit) and a larger opening: it does not pay.
+//!
+//! *The link's price* (`CHECKED_LANES_CHAIN=k`, `CHECKED_LANES_LINKS=0`): the reduced circuit
+//! (2^7-word stride) at 4,096 lanes with 0, 4, 28 and 83 chained ports: prover 285.8 / 325.4 /
+//! 335.3 / 345.4 ms, links 0 / 14.4 / 19.8 / 36.6, opening 102.1 / 130.9 / 137.4 / 131.3,
+//! verification of the link 0 / 0.69 / 0.78 / 1.03 ms, link proof 11,640 B at every count. Per
+//! lane: the link's prover 3.2 us plus 0.07 us per port, and 7.5 us more opening once there is a
+//! link; the verifier 0.6 ms plus 4.3 us per port.
+//!
 //! *A family of N instances, three ways* (`family_cost`; same words, instance `u` at word
 //! `u * 256`, no links; same session): N flat copies as `SLBC` v1 AND rows, one `SLBC` v2
 //! `UniformRowBlock` of N instances, and one [`SimdWordAndCo`] of N lanes. Transparent (one

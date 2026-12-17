@@ -17,6 +17,22 @@
 //! `SimdWordAndCo` over the lanes and, when the form has a constant-one lane word, one
 //! `AdjacentLinkCo` for the chain, the published words and the ends.
 //!
+//! The escrow: the step 6,074 words and 5,924 rows; `slab` 5,987 rows (the 63 fixed ports as
+//! rows) and 24,648 terms, a 2^13-word stride; `elim` and `lanes` 3,752 words, 3,665 rows and
+//! 18,413 terms, a 2^12-word stride, its 143 port positions all lane words. The elimination
+//! removes the class's fixed one word, so `elim` and `lanes` have no link enable and prove the
+//! lanes' rows only; `slab` with `CLASS_LANES_LINKS=0` is the like-for-like before.
+//!
+//! Measured 2026-12-17 on persvati (working tree of 14:19, before the class's hash port), bench
+//! mode on CPU 1 at 4.0 GHz, one thread, best of three, rows only, `slab` / `elim`: 1,024 lanes
+//! 5.11 / 2.44 s; 4,096 lanes 17.76 / 9.88 s (commitment 4.60 / 2.32, rows 8.25 / 4.70, opening
+//! 4.91 / 2.86), 2^31 / 2^30 committed bits, 427,176 / 382,736 B, verification 3.9 / 3.3 ms,
+//! 7.8 / 4.1 GB peak, 456.9e9 / 264.4e9 user instructions (whole process). Slope 1,024 to 4,096:
+//! 4,119 / 2,422 us per lane (1.70x). `slab` with its links at 4,096 lanes: 22.73 s (links
+//! 0.58 s, the opening 4.2 s more). `Dsig.Cost.Circuit.proverPs circuitIr` predicts 5,644 /
+//! 3,122 us per lane: commitment as measured, rows and terms 0.87 / 0.79 of it, the opening
+//! 0.45 / 0.62 of it (its price per stride word falls as the stride grows).
+//!
 //! ```sh
 //! cargo test --locked -p panzk-zkvm --test class_lanes -- --nocapture
 //! CLASS_LANES_CLASS=escrow CLASS_LANES_FORM=lanes CLASS_LANES=256,4096 \
