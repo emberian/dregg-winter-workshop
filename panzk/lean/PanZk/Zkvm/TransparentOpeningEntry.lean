@@ -435,7 +435,7 @@ theorem openingChecked_facts (r : Row) (p : TxPlan) (srcs : List SemSrc) (base :
     planChecked p = true ∧ coinsChecked r p = true ∧ shapeChecked r p = true ∧
       ∀ i (hi : i < srcs.length), srcs[i].regionId = base + i := by
   simp only [openingChecked, Bool.and_eq_true, List.all_eq_true, beq_iff_eq] at h
-  obtain ⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, -⟩ := h
+  obtain ⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, -⟩, -⟩ := h
   refine ⟨h1, h2, h3, fun i hi => ?_⟩
   have := h4 (srcs[i], i) (List.mem_zipIdx_iff_getElem?.mpr (by simp [hi]))
   simpa using this
