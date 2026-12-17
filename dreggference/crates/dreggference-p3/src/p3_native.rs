@@ -35,7 +35,7 @@ use p3_symmetric::CryptographicHasher;
 #[cfg(not(workshop_p3))]
 pub(crate) const PLAN: &[u8] = include_bytes!(env!("P3_NATIVE_PLAN"));
 #[cfg(workshop_p3)]
-pub(crate) const PLAN: &[u8] = include_bytes!("../graphs/s03.bin");
+pub(crate) const PLAN: &[u8] = include_bytes!("../../../lean/Dreggference/Evm/P3S03Graph.bin");
 #[cfg(workshop_p3)]
 #[path = "verify_transfer.rs"]
 pub(crate) mod receiver;

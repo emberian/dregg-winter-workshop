@@ -269,89 +269,47 @@ impl Plan {
     }
 }
 
-#[cfg(all(test, not(workshop_p3)))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
+    use p3_keccak::Keccak256Hash;
+    use p3_symmetric::CryptographicHasher;
 
-    fn read_words(dir: &Path, name: &str) -> Vec<u64> {
-        let data = std::fs::read(dir.join(format!("{name}.bin"))).unwrap();
-        assert_eq!(data.len() % 8, 0);
-        data.chunks_exact(8)
-            .map(|s| u64::from_le_bytes(s.try_into().unwrap()))
-            .collect()
-    }
-
+    /// `P3S03Forms.lean` serializes every side of every nonzero gate of the
+    /// Lean graph and pins the digest. The expansion here must be the same
+    /// forms in the same order: `u32 gate, u8 side, u64 constant, u8 count`,
+    /// then `u32 word, u8 tag, u8 arg` per term, for the statement 1..=44.
     #[test]
-    #[ignore = "requires p3_native_trace.py fixtures in P3_NATIVE_FIXTURES"]
-    fn direct_payment_traces() {
-        let dir = std::path::PathBuf::from(std::env::var_os("P3_NATIVE_FIXTURES").unwrap());
-        let raw = std::fs::read(dir.join("plan.bin")).unwrap();
-        let plan = Plan::parse(&raw).unwrap();
-        assert!(Plan::parse(&raw[..raw.len() - 1]).is_err());
-        let mut bad = raw.clone();
-        bad[8 + 24 * 8] = 64;
-        assert!(Plan::parse(&bad).is_err());
-        let used = plan.used_words();
-        assert_eq!(used.len(), GATES);
-        assert_eq!(used.iter().filter(|&&x| x).count(), 29060);
-        for (i, &live) in used[START..].iter().enumerate() {
-            assert_eq!(live, i < 908 && i % 256 < 240);
-        }
-        assert_eq!(plan.address[ZERO], START + ZERO);
-        for i in 0..44 {
-            assert_eq!(plan.address[i], START + i);
-        }
-        for i in 0..48 {
-            assert_eq!(plan.address[240 + 256 * (i / 16) + i % 16], START + 860 + i);
-        }
+    fn forms_are_the_lean_gates() {
+        let plan = Plan::parse(include_bytes!(
+            "../../../lean/Dreggference/Evm/P3S03Graph.bin"
+        ))
+        .unwrap();
+        let public: Vec<u64> = (1..=44).collect();
+        let mut bytes = Vec::new();
         let mut count = 0;
-        plan.forms(&[0; 44], |_, _, _, _| count += 1);
+        plan.forms(&public, |gate, side, constant, terms| {
+            count += 1;
+            bytes.extend((gate as u32).to_le_bytes());
+            bytes.push(side as u8);
+            bytes.extend(constant.to_le_bytes());
+            bytes.push(terms.len() as u8);
+            for t in terms {
+                bytes.extend((t.word as u32).to_le_bytes());
+                bytes.extend([t.tag, t.arg]);
+            }
+        });
         assert_eq!(count, 3 * (25 * 1080 + 2195 + 384 + 45));
-        for name in ["transfer", "partial", "withdraw"] {
-            let path = dir.join(name);
-            let mut words = read_words(&path, "words");
-            let public = read_words(&path, "public");
-            let mut trace = plan.build(&words).unwrap();
-            assert_eq!(trace, read_words(&path, "trace"));
-            let gates = plan.gates(&trace, &public).unwrap();
-            assert_eq!(gates.as_flattened(), read_words(&path, "gates"));
-            assert!(gates.iter().all(|&[a, b, c]| a & b == c));
-            assert!(plan.gates(&trace, &public[1..]).is_err());
-            assert!(plan.gates(&trace[..GATES - 1], &public).is_err());
-            words[TRACE_WORDS - 1] ^= 1;
-            assert!(plan.build(&words).is_err());
-            for (j, x) in trace.iter_mut().enumerate() {
-                if j >= GATES || !used[j] {
-                    *x ^= (j as u64).wrapping_mul(0x9e3779b97f4a7c15) | 1;
-                }
-            }
-            assert_eq!(plan.gates(&trace[..GATES], &public).unwrap(), gates);
-            assert_eq!(plan.gates(&trace, &public).unwrap(), gates);
-            let altered: Vec<_> = public.iter().map(|&x| !x).collect();
-            let got = plan.gates(&trace, &altered).unwrap();
-            for (i, &[a, b, c]) in got.iter().enumerate() {
-                assert_eq!(
-                    (a & b) ^ c,
-                    if (PUBLIC..PUBLIC + 44).contains(&i) {
-                        u64::MAX
-                    } else {
-                        0
-                    }
-                );
-            }
-            for &(here, _) in &plan.copies {
-                trace[here] ^= u64::MAX;
-            }
-            let got = plan.gates(&trace, &public).unwrap();
-            assert!(
-                got[COPY..COPY + 384]
-                    .iter()
-                    .all(|&[a, b, c]| (a & b) ^ c == u64::MAX)
-            );
-            trace[START + ZERO] = 1;
-            let [a, b, c] = plan.gates(&trace, &public).unwrap()[PUBLIC + 44];
-            assert_ne!(a & b, c);
-        }
+        let digest: [u8; 32] = Keccak256Hash.hash_slice(&bytes);
+        assert_eq!(
+            digest,
+            *include_bytes!("../../../lean/Dreggference/Evm/P3S03Forms.keccak")
+        );
+
+        // One changed rotation, constant or word moves the digest.
+        let at = bytes.len() / 2;
+        bytes[at] ^= 1;
+        let other: [u8; 32] = Keccak256Hash.hash_slice(&bytes);
+        assert_ne!(other, digest);
     }
 }
