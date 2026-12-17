@@ -6,10 +6,12 @@ license = "Apache-2.0 OR MIT"
 publish = false
 default-run = "dreggference-lease"
 
-# Keep the cold collector independent of the model and proof toolchains.
+# Keep the cold collector independent of the model and proof toolchains: only the
+# wire layouts (signed offers, registry records) come from dreggference-wire.
 # The pinned projection verifier is built in the node workspace.
 [dependencies]
 anyhow = "1"
+dreggference-wire = { workspace = true, features = ["pq-sign"] }
 ed25519-dalek = { version = "2.2", features = ["rand_core"] }
 hex = "0.4"
 k256 = { version = "0.13", features = ["ecdsa"] }

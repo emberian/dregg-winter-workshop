@@ -1993,6 +1993,7 @@ name = "dreggference-lease"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "dreggference-wire",
  "ed25519-dalek 2.2.0",
  "futures-util",
  "hex",

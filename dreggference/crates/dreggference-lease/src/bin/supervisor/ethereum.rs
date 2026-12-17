@@ -1,8 +1,12 @@
 //! Browser offer and grant binding for the single-slot ETH supervisor.
 //! Durable admission, settlement and the delivery decision live in eth.
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use dreggference_lease::eth::{self, encode, Address, Bank, Lease, Word};
+use dreggference_lease::eth::{self, Address, Bank, Lease, Word};
+use dreggference_wire::service_offer::Settlement;
 use serde::{Deserialize, Deserializer};
+#[cfg(test)]
+use dreggference_lease::eth::encode;
+#[cfg(test)]
 use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
@@ -94,25 +98,21 @@ impl Backend {
         "ready"
     }
 
-    pub fn fields(&self) -> Value {
+    pub fn terms(&self) -> Result<super::offer::BankTerms> {
         let bank = &self.bank;
-        let mut fields = json!({
-            "network": self.network,
-            "chain_id": bank.chain,
-            "pool": encode(&bank.contract),
-            "worker": encode(&bank.worker),
-            "p12": encode(&bank.p12),
-            "worker_owner": hex::encode(bank.owner),
-            "unit_price": bank.price.to_string(),
-            "max_ticks": super::TICK_CAPS.last().expect("nonempty tick schedule"),
-            "ticks_per_token": super::TICKS_PER_TOKEN,
-            "asset": hex::encode([0; 32]),
-            "endpoint": "wss://fi-demo.dregg.pro/eth/bonsai",
-        });
-        if bank.early_ticks != 0 {
-            fields["early_ticks"] = json!(bank.early_ticks);
-        }
-        fields
+        Ok(super::offer::BankTerms {
+            settlement: Settlement::Ethereum {
+                chain_id: bank.chain,
+                escrow: bank.contract,
+                worker: bank.worker,
+                p12: bank.p12,
+                early_ticks: u8::try_from(bank.early_ticks).context("early_ticks")?,
+                asset: [0; 32],
+            },
+            payee_owner: bank.owner,
+            unit_price: bank.price.into(),
+            max_ticks: (*super::TICK_CAPS.last().expect("nonempty tick schedule")).into(),
+        })
     }
 
     pub async fn check(&self) -> Result<()> {

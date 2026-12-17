@@ -220,6 +220,12 @@ fn bounded_json(reader: impl Read, limit: u64) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// Largest worker report relayed: a ready offer carries its `DRGOFFR1` bytes in hex (about 8 KiB).
+const MAX_REPORT: u64 = 16 << 10;
+
+/// Relay a worker report. The gateway is not trusted with offers: a buyer checks the signed offer
+/// against the registry, so the gateway passes the bytes on and, when the worker cannot be
+/// reached, says only that it is unavailable.
 fn model(agent: &ureq::Agent, endpoint: &str, offer: bool) -> Response {
     let data = agent
         .get(endpoint)
@@ -227,10 +233,10 @@ fn model(agent: &ureq::Agent, endpoint: &str, offer: bool) -> Response {
         .call()
         .ok()
         .filter(|r| r.status() == 200)
-        .and_then(|r| bounded_json(r.into_reader(), 4096))
+        .and_then(|r| bounded_json(r.into_reader(), MAX_REPORT))
         .unwrap_or_else(|| {
             if offer {
-                br#"{"version":1,"available":false}"#.to_vec()
+                br#"{"version":2,"available":false}"#.to_vec()
             } else {
                 br#"{"phase":"unavailable","ready":false}"#.to_vec()
             }
@@ -719,9 +725,9 @@ mod tests {
             (200, "{}".into(), true, "{}"),
             (
                 200,
-                "x".repeat(4097),
+                "x".repeat(MAX_REPORT as usize + 1),
                 true,
-                r#"{"version":1,"available":false}"#,
+                r#"{"version":2,"available":false}"#,
             ),
             (
                 503,

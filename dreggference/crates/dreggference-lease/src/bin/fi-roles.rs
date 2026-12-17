@@ -9,6 +9,7 @@
 //! through `scripts/fi-pool-preflight.mjs`. Exit status 0 means every
 //! observation is consistent. WAIT means an operator is responding but cannot
 //! accept another order now.
+use dreggference_wire::service_offer::{Settlement, SignedServiceOffer};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -21,6 +22,7 @@ const ORIGIN: &str = "https://fi-demo.dregg.pro";
 const MODEL: &str = "36061ad406df8a4903a6db005be350c50fabfaf717f9ef0acf4b76adcd9929fa";
 const SEPOLIA: u64 = 11_155_111;
 const PINS: &str = include_str!("../../../../web/src/flows/service-pins.json");
+const NETWORK: &str = include_str!("../../../../web/ops/network/devnet.json");
 const ETH_PINS: &str = include_str!("../../../../web/src/flows/eth-service-pins.json");
 const MANIFEST: &[u8] = include_bytes!("../../../../web/public/ethereum-deployment.json");
 const PREFLIGHT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../scripts/fi-pool-preflight.mjs");
@@ -131,6 +133,10 @@ fn sepolia(s: &Value, manifest: &Value, served: &[u8], escrow: &Value, now: i64)
     )
 }
 
+/// A worker report. A ready report must carry a `DRGOFFR1` offer whose signature verifies under
+/// the key it names and whose terms are the client's. Whether that key is the operator's
+/// registered one is the buyer's check against the registry (`service_offer::Registry`); this
+/// observation names the operator so it can be looked up.
 fn offer(s: &Value, pins: &Value, now: i64) -> Observation {
     let eth = pins.get("chain_id").is_some();
     let reason = s["status"].as_str();
@@ -153,32 +159,64 @@ fn offer(s: &Value, pins: &Value, now: i64) -> Observation {
             _ => gap("unknown service state"),
         };
     }
-    let stamp = int(&s["checked_unix_s"]);
-    if !stamp.is_some_and(|t| t <= observed.unwrap() && (0..60).contains(&(now - t))) {
+    let Some(signed) = s["offer"]
+        .as_str()
+        .and_then(|h| hex::decode(h).ok())
+        .and_then(|w| SignedServiceOffer::from_bytes(&w).ok())
+    else {
+        return gap("ready report without a readable signed offer");
+    };
+    if signed.verify_signature().is_err() {
+        return gap("offer signature does not verify");
+    }
+    let o = &signed.offer;
+    let (issued, expires) = (o.issued_unix_s as i64, o.expires_unix_s as i64);
+    if issued > observed.unwrap() || !(0..60).contains(&(now - issued)) || now >= expires {
         return gap("stale or missing quote time");
     }
-    let pinned = pins.as_object().expect("pin file is an object");
-    if !pinned.iter().all(|(k, v)| &s[k] == v) {
-        return gap("offer differs from pinned deployment or price");
-    }
-    let (Some(max), Some(per)) = (s["max_ticks"].as_u64(), s["ticks_per_token"].as_u64().filter(|&n| n > 0))
-    else {
-        return gap("offer differs from pinned deployment or price");
-    };
-    let price: u128 = match s["unit_price"].as_str().map(str::parse) {
+    let price: u128 = match pins["unit_price"].as_str().map(str::parse) {
         Some(Ok(p)) => p,
-        _ => return gap("offer differs from pinned deployment or price"),
+        _ => return gap("client pins carry no price"),
     };
+    let settled = match o.settlement {
+        Settlement::SolanaPool5 { pool, .. } => !eth && Some(hex::encode(pool).as_str()) == pool_id(),
+        Settlement::Ethereum { chain_id, escrow, worker, p12, .. } => {
+            let addr = |a: [u8; 20]| format!("0x{}", hex::encode(a));
+            eth && pins["chain_id"] == chain_id
+                && pins["pool"] == addr(escrow)
+                && pins["worker"] == addr(worker)
+                && pins["p12"] == addr(p12)
+        }
+    };
+    if !settled
+        || hex::encode(o.model_sha256) != MODEL
+        || o.unit_price != price
+        || pins["max_ticks"] != o.max_ticks
+        || pins["ticks_per_token"] != o.ticks_per_token
+    {
+        return gap("signed offer differs from the client's network, model or price");
+    }
+    let per = u128::from(o.ticks_per_token);
     (
         format!(
-            "{} · {} tokens per lease · {} {} each",
-            s["model"].as_str().unwrap_or("?"),
-            max / per,
-            u128::from(per) * price,
-            if eth { "wei" } else { "lamports" }
+            "{} · {} tokens per lease · {} {} each · operator {}",
+            pins["model"].as_str().unwrap_or("?"),
+            o.max_ticks / o.ticks_per_token,
+            per * price,
+            if eth { "wei" } else { "lamports" },
+            &hex::encode(o.operator)[..16],
         ),
         Verdict::Ok,
     )
+}
+
+/// The Devnet Pool5 pool id of the network description the gateway is installed with.
+fn pool_id() -> Option<&'static str> {
+    static ID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        serde_json::from_str::<Value>(NETWORK).ok()?["solana"]["pool_id"].as_str().map(str::to_owned)
+    })
+    .as_deref()
 }
 
 fn catalog(s: &Value) -> Observation {
@@ -375,6 +413,8 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dreggference_wire::operator_endpoint::{kind, push_entry};
+    use dreggference_wire::service_offer::{OfferSigner, ServiceOffer};
     use serde_json::json;
 
     const NOW: i64 = 1_797_490_740;
@@ -383,44 +423,82 @@ mod tests {
         serde_json::from_str(PINS).unwrap()
     }
 
+    fn signed(eth: bool, edit: impl FnOnce(&mut ServiceOffer)) -> String {
+        let mut endpoints = Vec::new();
+        push_entry(&mut endpoints, kind::SESSION, b"wss://worker.example/bonsai").unwrap();
+        let addr = |v: &Value| <[u8; 20]>::try_from(hex::decode(&v.as_str().unwrap()[2..]).unwrap()).unwrap();
+        let e = serde_json::from_str::<Value>(ETH_PINS).unwrap()["service"].clone();
+        let mut o = ServiceOffer {
+            program_id: [1; 32],
+            cluster_genesis: [2; 32],
+            operator: [3; 32],
+            model_id: 1,
+            model_root: [4; 32],
+            model_sha256: hex::decode(MODEL).unwrap().try_into().unwrap(),
+            endpoints,
+            settlement: if eth {
+                Settlement::Ethereum {
+                    chain_id: SEPOLIA, escrow: addr(&e["pool"]), worker: addr(&e["worker"]),
+                    p12: addr(&e["p12"]), early_ticks: 4, asset: [0; 32],
+                }
+            } else {
+                Settlement::SolanaPool5 { pool: hex::decode(pool_id().unwrap()).unwrap().try_into().unwrap(), asset: [0; 32] }
+            },
+            payee_owner: [5; 32],
+            unit_price: if eth { 1_000_000_000_000 } else { 1 },
+            max_ticks: 16,
+            ticks_per_token: 4,
+            worker_ed448_pk: [6; 57],
+            issued_unix_s: (NOW - 4) as u64,
+            expires_unix_s: (NOW + 56) as u64,
+        };
+        edit(&mut o);
+        hex::encode(OfferSigner::from_ed448_seed(&[7; 57]).sign(o).unwrap().to_bytes())
+    }
+
     fn ready() -> Value {
-        let mut s = pins();
-        let o = s.as_object_mut().unwrap();
-        o.insert("status".into(), json!("ready"));
-        o.insert("available".into(), json!(true));
-        o.insert("observed_unix_s".into(), json!(NOW - 1));
-        o.insert("checked_unix_s".into(), json!(NOW - 4));
-        s
+        json!({"version": 2, "status": "ready", "available": true, "observed_unix_s": NOW - 1,
+            "offer": signed(false, |_| {})})
     }
 
     #[test]
-    fn ready_offer_matching_every_pin_is_ok() {
+    fn ready_offer_signed_on_the_client_terms_is_ok() {
         let (text, v) = offer(&ready(), &pins(), NOW);
         assert_eq!(v, Verdict::Ok, "{text}");
-        assert_eq!(text, "Ternary-Bonsai-2-2B · 4 tokens per lease · 4 lamports each");
+        assert_eq!(text, "Ternary-Bonsai-2-2B · 4 tokens per lease · 4 lamports each · operator 0303030303030303");
     }
 
     #[test]
-    fn offer_with_any_changed_pin_or_stale_time_is_a_gap() {
+    fn offer_with_other_signed_terms_a_bad_signature_or_stale_time_is_a_gap() {
+        let edits: [fn(&mut ServiceOffer); 5] = [
+            |o| o.unit_price = 2,
+            |o| o.max_ticks = 20,
+            |o| o.model_sha256 = [0; 32],
+            |o| o.settlement = Settlement::SolanaPool5 { pool: [9; 32], asset: [0; 32] },
+            |o| { o.issued_unix_s -= 60; o.expires_unix_s -= 60 },
+        ];
+        for edit in edits {
+            let mut s = ready();
+            s["offer"] = json!(signed(false, edit));
+            assert_eq!(offer(&s, &pins(), NOW).1, Verdict::Gap);
+        }
+        let mut s = ready();
+        let mut wire = hex::decode(s["offer"].as_str().unwrap()).unwrap();
+        let n = wire.len();
+        wire[n - 1] ^= 1;
+        s["offer"] = json!(hex::encode(wire));
+        assert_eq!(offer(&s, &pins(), NOW).1, Verdict::Gap, "signature");
         for (key, value) in [
-            ("unit_price", json!("2")),
-            ("unit_price", json!(1)),
-            ("worker_owner", json!("00")),
-            ("max_ticks", json!(17)),
-            ("version", json!(2)),
+            ("version", json!(1)),
             ("observed_unix_s", json!(NOW - 60)),
             ("observed_unix_s", json!(NOW + 1)),
-            ("checked_unix_s", json!(NOW)),
-            ("checked_unix_s", json!("1797490736")),
             ("available", json!(false)),
+            ("offer", json!("00")),
         ] {
             let mut s = ready();
             s[key] = value.clone();
             assert_eq!(offer(&s, &pins(), NOW).1, Verdict::Gap, "{key} = {value}");
         }
-        let mut s = ready();
-        s.as_object_mut().unwrap().remove("checked_unix_s");
-        assert_eq!(offer(&s, &pins(), NOW).1, Verdict::Gap);
     }
 
     #[test]
@@ -442,15 +520,11 @@ mod tests {
     #[test]
     fn sepolia_offer_prices_in_wei() {
         let eth = serde_json::from_str::<Value>(ETH_PINS).unwrap()["service"].clone();
-        let mut s = eth.clone();
-        for (k, v) in ready().as_object().unwrap() {
-            if ["status", "available", "observed_unix_s", "checked_unix_s"].contains(&k.as_str()) {
-                s[k] = v.clone();
-            }
-        }
+        let mut s = ready();
+        s["offer"] = json!(signed(true, |_| {}));
         let (text, v) = offer(&s, &eth, NOW);
         assert_eq!(v, Verdict::Ok, "{text}");
-        assert!(text.ends_with("4000000000000 wei each"), "{text}");
+        assert!(text.contains("4000000000000 wei each"), "{text}");
         assert_eq!(offer(&s, &pins(), NOW).1, Verdict::Gap);
     }
 
