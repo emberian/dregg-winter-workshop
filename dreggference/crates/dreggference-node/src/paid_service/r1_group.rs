@@ -71,7 +71,29 @@ fn sign(key: &Word, binding: &Word) -> blake3::Hash {
 /// This checks publication only. The private buyer authenticates the
 /// image and authorizes the tick, and the SDK verifies the PayWord.
 pub fn require_publication(outbox: &std::path::Path, leaf: Word, tick: u32) -> Result<(), String> {
-    publication::recover(outbox, leaf, tick)?.ok_or("missing selected R1 buyer image")?;
+    let image =
+        publication::recover(outbox, leaf, tick)?.ok_or("missing selected R1 buyer image")?;
+    if image.len() <= 164 + 16 {
+        return Err("no payable R1 checkpoint".into());
+    }
+    Ok(())
+}
+
+/// Exclude issuance before declaring a stopped order idle. The owner
+/// must hold the local order lock and check the original lease and expiry.
+/// A selected first group wins even when its voucher hasn't been sent.
+pub fn retire_unissued(outbox: &std::path::Path, leaf: Word, funding: Word) -> Result<(), String> {
+    let mandate = r1::read(&outbox.join("r1-mandate-1"), 32)?;
+    if mandate.len() != 32
+        || outbox
+            .join("authorized")
+            .try_exists()
+            .map_err(|e| e.to_string())?
+    {
+        return Err("missing R1 mandate or existing authorization".into());
+    }
+    let idle = sha256(&[b"R1/idle/v1", &leaf, &funding, &mandate]);
+    publication::commit(outbox, leaf, 1, &idle)?;
     Ok(())
 }
 

@@ -73,6 +73,8 @@ Encrypted local buyer (private workshop, one Bonsai continuation)
   buy-encrypted ORDER [--prompt FILE | --ids FILE]
   DREGG_COMPACT_ORDER=1 requires independent signers and compact payout.
   Exit 75 while waiting for operators. Repeat to verify delivery.
+  Exit 76 with a refund bill when an idle local R1 order expires.
+  Reopen without input to recover from owner state after controller loss.
   Supply local UTF-8 text or exact JSON token IDs. Omit on replay.
   Without input a new order uses the workshop sample.
   A private order directory identifies one purchase. Repeat the same command
@@ -134,6 +136,7 @@ fn main() {
     if args[0] == "buy-encrypted" {
         match encrypted::run(&args[1..]) {
             Ok(encrypted::Outcome::Delivered) => return,
+            Ok(encrypted::Outcome::Refunded) => std::process::exit(76),
             Ok(encrypted::Outcome::AwaitingPayout) => {
                 eprintln!(
                     "market-node: awaiting operator payout. Reopen this order after collection."

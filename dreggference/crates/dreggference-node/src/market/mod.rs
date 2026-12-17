@@ -19,6 +19,7 @@ use dreggference_node::paid_service::unix::funding_peer;
 mod archive;
 mod capacity;
 mod close;
+pub(crate) use close::refund_idle_r1;
 use dreggference_sdk::dreggfi_router::local_market::LocalMarket;
 fn require_market() -> Result<()> {
     if std::env::var_os("DREGG_MARKET_ROOT").is_none() {
