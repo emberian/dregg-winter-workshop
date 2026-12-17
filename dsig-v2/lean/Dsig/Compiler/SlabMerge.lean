@@ -141,7 +141,8 @@ def rounds : Nat := 256
 
 /-- The circuit with repeated computations held once, and the simulation from it to `c`. -/
 def mergeCircuit (c : Circuit) : Circuit × Sim := Id.run do
-  if !renameOk c then return (c, ⟨#[], #[], #[], #[]⟩)
+  if !(c.base.shoutTables.isEmpty && c.base.shoutReads.isEmpty && c.base.blocks.isEmpty) then
+    return (c, ⟨#[], #[], #[], #[]⟩)
   let n := c.base.numWords
   let rows := c.base.andRows.toArray
   let mut rep := Array.range n
