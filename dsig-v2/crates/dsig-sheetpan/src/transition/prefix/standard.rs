@@ -833,4 +833,4 @@ impl ProjectedVerifier<'_, '_> {
 
 #[path = "cycle.rs"]
 pub(super) mod cycle;
-pub use cycle::{Accepted, Count, Cycle, Size};
+pub use cycle::{Accepted, Count, Cycle, Held, Size};
