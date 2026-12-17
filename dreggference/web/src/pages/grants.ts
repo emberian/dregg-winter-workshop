@@ -3,7 +3,7 @@
 // holds (the keyring of a test cast, the era, a meter per grant) and answers
 // each request with the `dregg-authmesh` verifier's decision.
 import type { JsonObject } from "../api";
-import { badge, busy, claims, deeper, h, isObject, key, labCall, meter, num, plate, segmented, setBadge, short, str, turnLog, type Meter } from "../bench";
+import { badge, busy, claims, h, isObject, key, labCall, meter, num, plate, segmented, short, str, turnLog, type Meter } from "../bench";
 
 const STEP = "/v1/lab/grants/step";
 const STORE = "dregg-grant-chain";
@@ -15,18 +15,17 @@ type Named = { id: number; name: string };
 
 // What each clause of a refusal means, and the decision that gave it.
 const decided: Record<string, string> = {
-  scope: "covers64 · GrantScope.covers (covers64_eq)",
-  operations: "actsFor64 · AuthCtx.actsForOn (actsFor64_eq_of_none)",
-  budget: "debit64 · Decision.meter (meter_sum)",
+  scope: "covers64 for GrantScope.covers (covers64_eq)",
+  operations: "actsFor64 for AuthCtx.actsForOn (actsFor64_eq_of_none)",
+  budget: "debit64 for Decision.meter (meter_sum)",
   expiry: "live64 (live64_iff)",
   attenuation: "attenuates64 (attenuatesWords_iff)",
   holder: "Verifier::context: the last grant's holder is the caller",
   caller: "Verifier::authorize: the caller's tag on the presentation",
 };
 
-export function mountGrants(root: HTMLElement, path: string): () => void {
-  const mark = badge("local");
-  const eraPlate = plate("Era"), callsPlate = plate("Calls decided"), chainPlate = plate("Links in your chain"), leftPlate = plate("Budget left");
+export function mountGrants(root: HTMLElement, _path: string): () => void {
+  const eraPlate = plate("Era"), leftPlate = plate("Budget left");
   const log = turnLog();
   let cast: Named[] = [], tools: { instance: number; name: string }[] = [], ops: { bit: number; name: string }[] = [];
   let bushel = 7, era = 0, me = 1;
@@ -36,7 +35,7 @@ export function mountGrants(root: HTMLElement, path: string): () => void {
   const who = (id: number) => cast.find(c => c.id === id)?.name ?? "principal " + id;
   const tool = (instance: number) => tools.find(t => t.instance === instance)?.name ?? "object " + instance;
   const scopeText = (s: Scope) => s.kind === "any" ? "everything" : s.kind === "bushel" ? "every tool" : tool(s.instance);
-  const opsText = (mask: number) => ops.filter(o => mask & (1 << o.bit)).map(o => o.name).join(" · ") || "nothing";
+  const opsText = (mask: number) => ops.filter(o => mask & (1 << o.bit)).map(o => o.name).join(", ") || "nothing";
   const last = () => chain.at(-1)?.grant;
 
   const chainEl = h("ol", { class: "gr-chain" });
@@ -57,7 +56,7 @@ export function mountGrants(root: HTMLElement, path: string): () => void {
     meters.clear();
     chainEl.replaceChildren(
       h("li", { class: "gr-link", "data-root": true },
-        h("header", {}, h("strong", {}, who(me)), h("span", { class: "bn-label" }, "root authority")),
+        h("header", {}, h("strong", {}, who(me)), h("span", { class: "gr-by" }, "root authority")),
         h("p", { class: "gr-sentence" }, h("b", {}, who(me)), " may do ", h("b", {}, "everything"), " that is theirs, with no budget and no end")),
       ...chain.map((link, i) => {
         const m = meter("Spent");
@@ -66,13 +65,12 @@ export function mountGrants(root: HTMLElement, path: string): () => void {
         const expired = era > link.grant.expiry_era;
         return h("li", { class: "gr-link", "data-widened": Boolean(link.widened?.length), "data-expired": expired },
           h("header", {}, h("strong", {}, who(link.grant.holder)),
-            h("span", { class: "bn-label" }, `tagged by ${who(i ? chain[i - 1]!.grant.holder : me)} · `, h("code", {}, short(link.tag_hex, 8, 4)))),
+            h("span", { class: "gr-by" }, `tagged by ${who(i ? chain[i - 1]!.grant.holder : me)}, `, h("code", {}, short(link.tag_hex, 8, 4)))),
           sentence(link.grant),
-          link.widened?.length ? h("p", { class: "gr-flag" }, "This link widens the grant above it: ", link.widened.join(", "), ". A verifier refuses any chain that contains it.") : null,
+          link.widened?.length ? h("p", { class: "gr-flag" }, "It widens the grant above it in ", link.widened.join(", "), ", so a verifier refuses any chain that contains it.") : null,
           expired ? h("p", { class: "gr-flag" }, `Ended at era ${link.grant.expiry_era}.`) : null,
           m.el);
       }));
-    chainPlate.set(String(chain.length), chain.length ? "last holder: " + who(last()!.holder) : "only your own authority");
     const g = last();
     const spent = chain.at(-1)?.spent ?? 0;
     leftPlate.set(g ? Math.max(0, g.cap - spent).toLocaleString() : "∞", g ? `of ${g.cap.toLocaleString()} on the last grant` : "your own authority");
@@ -107,24 +105,24 @@ export function mountGrants(root: HTMLElement, path: string): () => void {
         chain.push({ grant: g, tag_hex: str(r.link.tag_hex) ?? "", ...(widened.length ? { widened } : {}) });
         linkVerdict.replaceChildren(widened.length
           ? h("div", { class: "bn-refusal" }, h("strong", {}, "Tagged, though it widens: " + widened.join(", ")), h("small", {}, "Present it and see what the verifier says."))
-          : h("div", { class: "bn-accept" }, h("strong", {}, `${who(num(r.issuer) ?? me)} tagged a narrower grant for ${who(g.holder)}`), h("small", {}, "link digest ", h("code", {}, short(str(r.link_digest_hex) ?? "", 10, 6)))));
+          : h("div", { class: "bn-accept" }, h("strong", {}, `${who(num(r.issuer) ?? me)} tagged a narrower grant for ${who(g.holder)}`), h("small", {}, "Link digest ", h("code", {}, short(str(r.link_digest_hex) ?? "", 10, 6)))));
         drawChain();
         return;
       }
       const anywayKey = busy(key("Tag it anyway", "quiet"), () => tagLink(true));
       linkVerdict.replaceChildren(h("div", { class: "bn-refusal" },
-        h("strong", {}, r.stage === "chain" ? "Refused · the chain above does not verify: " + String(r.refusal) : "Refused · this would widen the grant above it: " + widened.join(", ")),
+        h("strong", {}, r.stage === "chain" ? "Refused: the chain above does not verify (" + String(r.refusal) + ")" : "Refused: this would widen the grant above it in " + widened.join(", ")),
         h("small", {}, "A link may only narrow. Decided by ", h("code", {}, decided.attenuation!), ", compiled from Lean."),
         r.stage === "chain" ? null : anywayKey));
     }
     composer.replaceChildren(
       h("h3", {}, parent ? `${who(parent.holder)} narrows it and hands it on` : "Mint a grant from your own authority"),
       h("div", { class: "gr-form" },
-        h("span", { class: "bn-label" }, "to"), to.el,
-        h("span", { class: "bn-label" }, "on"), on.el,
-        h("span", { class: "bn-label" }, "may"), may.el,
-        h("span", { class: "bn-label" }, "budget"), h("div", { class: "bn-row" }, cap, h("span", { class: "bn-note" }, parent ? `the grant above has ${parent.cap.toLocaleString()}` : "units")),
-        h("span", { class: "bn-label" }, "until era"), h("div", { class: "bn-row" }, until, h("span", { class: "bn-note" }, parent ? `the grant above ends at ${parent.expiry_era}` : `the era is ${era}`))),
+        h("span", {}, "to"), to.el,
+        h("span", {}, "on"), on.el,
+        h("span", {}, "may"), may.el,
+        h("span", {}, "budget"), h("div", { class: "bn-row" }, cap, h("span", { class: "bn-note" }, parent ? `the grant above has ${parent.cap.toLocaleString()}` : "units")),
+        h("span", {}, "until era"), h("div", { class: "bn-row" }, until, h("span", { class: "bn-note" }, parent ? `the grant above ends at ${parent.expiry_era}` : `the era is ${era}`))),
       h("div", { class: "bn-row" },
         busy(key(parent ? "Tag this link" : "Mint the grant", "primary"), () => tagLink(false)),
         chain.length ? key("Remove the last link", "quiet") : null),
@@ -164,11 +162,11 @@ export function mountGrants(root: HTMLElement, path: string): () => void {
     }
     present.replaceChildren(
       h("div", { class: "gr-form" },
-        h("span", { class: "bn-label" }, "who"), by.el,
-        h("span", { class: "bn-label" }, "tool"), on.el,
-        h("span", { class: "bn-label" }, "does"), does.el,
-        h("span", { class: "bn-label" }, "spends"), h("div", { class: "bn-row" }, amount, h("span", { class: "bn-note" }, "units of the last grant's budget"))),
-      h("div", { class: "gr-tries" }, tries.length ? h("span", { class: "bn-label" }, "Try") : null, ...tries.map(([label, set]) => {
+        h("span", {}, "who"), by.el,
+        h("span", {}, "tool"), on.el,
+        h("span", {}, "does"), does.el,
+        h("span", {}, "spends"), h("div", { class: "bn-row" }, amount, h("span", { class: "bn-note" }, "units of the last grant's budget"))),
+      h("div", { class: "gr-tries" }, tries.length ? h("span", {}, "Try") : null, ...tries.map(([label, set]) => {
         const k = key(label);
         k.addEventListener("click", () => { set(); void presentCall(); });
         return k;
@@ -180,15 +178,13 @@ export function mountGrants(root: HTMLElement, path: string): () => void {
     const units = Math.max(0, amount.valueAsNumber || 0);
     const r = await call({ action: "call", root: me, chain: wire(), caller, target: { bushel, instance: target }, op, amount: units });
     if (!r) return;
-    const what = `${who(caller)} · ${ops.find(o => o.bit === op)?.name ?? op} on ${tool(target)} · ${units} units`;
+    const what = `${ops.find(o => o.bit === op)?.name ?? op} on ${tool(target)} by ${who(caller)}, ${units} units`;
     if (r.accepted === true) {
       const spent = num(r.spent) ?? 0, cap = num(r.cap) ?? 0;
       if (chain.length) chain.at(-1)!.spent = spent;
-      verdict.replaceChildren(h("div", { class: "bn-accept" },
-        h("strong", {}, `Accepted: ${who(caller)} acts for ${who(num(r.acts_for) ?? me)}`),
-        h("small", {}, chain.length ? `${spent.toLocaleString()} of ${cap.toLocaleString()} units spent · ` : "", "receipt ", h("code", {}, short(str(r.receipt_hex) ?? "", 12, 8)))));
+      verdict.replaceChildren();
       log.add({ kind: "ok", title: what, tag: "era " + String(r.era),
-        detail: [`acts for ${who(num(r.acts_for) ?? me)}`, chain.length ? ` · ${spent} of ${cap} spent` : "", " · receipt ", h("code", {}, short(str(r.receipt_hex) ?? "", 10, 6))] });
+        detail: [`Acts for ${who(num(r.acts_for) ?? me)}`, chain.length ? `, ${spent} of ${cap} spent` : "", ", receipt ", h("code", {}, short(str(r.receipt_hex) ?? "", 10, 6))] });
       drawChain();
       return;
     }
@@ -203,80 +199,76 @@ export function mountGrants(root: HTMLElement, path: string): () => void {
       holder: g ? `The chain ends in a grant held by ${who(g.holder)}; ${who(caller)} presented it.` : "",
       caller: "The caller's tag on the presentation does not verify.",
     };
-    verdict.replaceChildren(h("div", { class: "bn-refusal" },
-      h("strong", {}, `Refused · ${clause}`), h("span", {}, reasons[clause] || String(r.refusal)),
-      h("small", {}, String(r.refusal), decided[clause] ? " · decided by " : "", decided[clause] ? h("code", {}, decided[clause]!) : "")));
-    log.add({ kind: "refused", title: `${clause}: ${what}`, tag: String(r.refusal),
-      detail: [reasons[clause] || "", decided[clause] ? " " : "", decided[clause] ? h("code", {}, decided[clause]!) : ""] });
+    verdict.replaceChildren();
+    log.add({ kind: "refused", title: `${clause}, ${what}`, tag: String(r.refusal),
+      detail: [reasons[clause] || String(r.refusal), decided[clause] ? " Decided by " : "", decided[clause] ? h("code", {}, decided[clause]!) : "", decided[clause] ? "." : ""] });
   }
 
   const wire = () => chain.map(({ grant, tag_hex }) => ({ grant, tag_hex }));
   async function call(body: JsonObject): Promise<JsonObject | undefined> {
     const r = await labCall(STEP, body, 20_000);
     if (!r.ok) {
-      setBadge(mark, r.status === 404 || r.status === 0 ? "down" : "local", r.status === 404 ? "Not in this lab build" : undefined);
-      const text = r.status === 404 ? "This lab service build has no grants route yet." : str(r.data.error) ?? "The lab service did not answer.";
-      verdict.replaceChildren(h("div", { class: "bn-refusal" }, h("strong", {}, "Not run"), h("span", {}, text)));
+      if (!cast.length) { absent(r.status); return undefined; }
+      verdict.replaceChildren(h("div", { class: "bn-refusal" }, h("strong", {}, "Not run"), h("span", {}, str(r.data.error) ?? "The lab service did not answer.")));
       return undefined;
     }
-    setBadge(mark, "local");
     const b = isObject(r.data.bench) ? r.data.bench : {};
     era = num(b.era) ?? era;
-    eraPlate.set(String(era), "the lab's clock");
-    callsPlate.set(String(b.calls ?? 0), "since the last reset");
+    eraPlate.set(String(era));
     if (!cast.length) {
       cast = (Array.isArray(b.cast) ? b.cast : []).filter(isObject).map(c => ({ id: num(c.id) ?? 0, name: str(c.name) ?? "" }));
       tools = (Array.isArray(b.tools) ? b.tools : []).filter(isObject).map(t => ({ instance: num(t.instance) ?? 0, name: str(t.name) ?? "" }));
       ops = (Array.isArray(b.ops) ? b.ops : []).filter(isObject).map(o => ({ bit: num(o.bit) ?? 0, name: str(o.name) ?? "" }));
       bushel = num(b.bushel) ?? bushel;
       me = cast[0]?.id ?? me;
+      bench();
     }
     return r.data;
   }
 
-  const advance = busy(key("Advance the clock"), async () => { if (await call({ action: "advance_era" })) drawChain(); });
-  const reset = busy(key("Start over", "quiet"), async () => {
-    if (!await call({ action: "reset" })) return;
-    chain = []; verdict.replaceChildren(); linkVerdict.replaceChildren(); log.clear(); drawChain();
-  });
-  const named = path.match(/^grants\/to\/(.+)$/)?.[1];
+  const title = h("h1", {}, "Grants");
+  const head = h("header", { class: "bn-head" }, h("div", {}, title));
+  const page = h("div", { class: "bn gr" }, head);
+  root.replaceChildren(page);
 
-  root.replaceChildren(h("div", { class: "bn gr" },
-    h("header", { class: "bn-head" },
-      h("div", {},
-        h("h1", {}, "Grants", mark),
-        h("p", {}, "A grant says who may do what, on whose authority, with what budget and until when. Delegation can only narrow it. Mint one, narrow it, hand it to the agent, and present it for a call."),
-        named ? h("p", { class: "bn-note" }, `The directory does not yet serve the principal “${decodeURIComponent(named)}” resolves to, so this bench hands grants to its own cast.`) : null),
-      h("div", { class: "bn-row" }, advance, reset)),
-    h("div", { class: "bn-plates gr-plates" }, eraPlate.el, chainPlate.el, leftPlate.el, callsPlate.el),
-    h("div", { class: "bn-split gr-split" },
-      h("section", { class: "bn-panel" },
-        h("header", {}, h("h2", {}, h("span", { class: "gr-step" }, "1"), "The chain")),
-        h("div", { class: "bn-body" }, chainEl, composer),
-        h("footer", {}, "The chain is kept in this tab. The lab tags each link for the cast member who issues it.")),
-      h("div", { class: "bn-stack" },
+  // Without the lab's grants route nothing here can run; the recorded delegation still can.
+  function absent(status: number) {
+    page.append(h("p", { class: "gr-absent" },
+      status === 404 ? "The lab service this page talks to has no grant bench. "
+        : status ? `The lab service's grant bench is unavailable (HTTP ${status}). ` : "The lab service did not answer. ",
+      h("a", { href: "#protocol/authority" }, "The recorded delegation"), " runs a grant in this browser."));
+  }
+
+  // The bench, built once the lab has answered with its cast.
+  function bench() {
+    const advance = busy(key("Advance the clock"), async () => { if (await call({ action: "advance_era" })) drawChain(); });
+    const reset = busy(key("Start over", "quiet"), async () => {
+      if (!await call({ action: "reset" })) return;
+      chain = []; verdict.replaceChildren(); linkVerdict.replaceChildren(); log.clear(); drawChain();
+    });
+    title.append(badge("local"));
+    head.append(h("div", { class: "bn-row" }, advance, reset));
+    page.append(
+      h("div", { class: "bn-plates gr-plates" }, eraPlate.el, leftPlate.el),
+      h("div", { class: "bn-split gr-split" },
         h("section", { class: "bn-panel" },
-          h("header", {}, h("h2", {}, h("span", { class: "gr-step" }, "2"), "Present it")),
-          h("div", { class: "bn-body" }, present, verdict),
-          h("footer", {}, "Nothing is executed. The verifier answers whether the call is authorized, and meters it.")),
-        h("section", { class: "bn-panel" },
-          h("header", {}, h("h2", {}, "Calls")),
-          log.el))),
-    claims(
-      [h("span", {}, "Each decision the verifier calls is a function on machine words compiled from ", h("code", {}, "PanZk/Authmesh/Decision.lean"), " and proved equal to the kernel's definition on every input (", h("code", {}, "DecisionSound"), ": ", h("code", {}, "attenuatesWords_iff"), ", ", h("code", {}, "covers64_eq"), ", ", h("code", {}, "live64_iff"), ")."),
-       h("span", {}, "However many debits a meter admits, they sum to at most the grant's budget (", h("code", {}, "meter_sum"), ")."),
-       h("span", {}, "A chain whose links are each tagged by the holder before and each narrow it yields a grant that attenuates the root's own (", h("code", {}, "links_checked_sound"), ", ", h("code", {}, "chainValid64_attenuates"), ").")],
-      ["The lab service runs the crate's one verifier, Verifier::authorize, on the chain exactly as this tab sent it.",
-       "The clause a refused link widens is found by asking the same attenuation decision about one clause at a time."],
-      ["Tags here are keyed hashes under keys the lab derives for its cast, so the lab can tag for anyone. A deployment enrolls ML-DSA-44 verifying keys and holds no signing key.",
-       "That a tag which verifies was made by its principal (TagsBind): unforgeability of the signature and collision resistance of the 50-byte digest.",
-       "The tools are names. No call is executed here; the Bushel host that runs calls under these grants is shown in the recorded delegation."]),
-    deeper([
-      ["#protocol/authority", "A recorded delegation"],
-      ["#agent", "The agent"],
-      ["#names", "Names"],
-      ["#lab/lair", "Blind frames"],
-    ])));
+          h("header", {}, h("h2", {}, "The chain")),
+          h("div", { class: "bn-body" }, chainEl, composer)),
+        h("div", { class: "bn-stack" },
+          h("section", { class: "bn-panel" },
+            h("header", {}, h("h2", {}, "Present it")),
+            h("div", { class: "bn-body" }, present, verdict)),
+          h("section", { class: "bn-panel", "data-until-turn": true },
+            h("header", {}, h("h2", {}, "Calls")),
+            log.el))),
+      claims(
+        [h("span", {}, "Each decision the verifier calls is a function on machine words compiled from ", h("code", {}, "PanZk/Authmesh/Decision.lean"), " and proved equal to the kernel's definition on every input (", h("code", {}, "attenuatesWords_iff"), ", ", h("code", {}, "covers64_eq"), ", ", h("code", {}, "live64_iff"), ")."),
+         h("span", {}, "However many debits a meter admits, they sum to at most the grant's budget (", h("code", {}, "meter_sum"), ")."),
+         h("span", {}, "A chain whose links are each tagged by the holder before and each narrow it yields a grant that attenuates the root's own (", h("code", {}, "links_checked_sound"), ", ", h("code", {}, "chainValid64_attenuates"), ").")],
+        [],
+        ["The lab service runs the crate's verifier, Verifier::authorize, on the chain exactly as this tab sent it. Nothing is executed: it answers whether a call is authorized, and meters it.",
+         "Tags here are keyed hashes under keys the lab derives for its cast, so the lab can tag for anyone. A deployment enrolls ML-DSA-44 verifying keys and holds no signing key; a tag that verifies is then its principal's if the signature is unforgeable and the 50-byte digest collision resistant (TagsBind)."]));
+  }
 
   void call({ action: "status" }).then(r => { if (r) drawChain(); });
   return () => root.replaceChildren();

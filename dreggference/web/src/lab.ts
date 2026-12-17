@@ -277,12 +277,12 @@ function selectOf(options: [string, string][], value?: string): HTMLSelectElemen
 
 function toggle(label: string, hint: string): { el: HTMLLabelElement; input: HTMLInputElement } {
   const input = h("input", { type: "checkbox" });
-  return { el: h("label", { class: "lab-toggle" }, input, h("span", {}, h("strong", {}, label), h("small", {}, hint))), input };
+  return { el: h("label", { class: "lab-toggle" }, input, h("span", {}, h("strong", {}, label), hint ? h("small", {}, hint) : null)), input };
 }
 
 function tool(context: string, title: string, summary: string, ...content: Child[]): HTMLElement {
   return h("section", { class: "lab-tool" },
-    h("div", { class: "lab-tool-heading" }, h("h2", {}, title), h("code", {}, context)),
+    h("div", { class: "lab-tool-heading" }, h("h2", {}, title), context ? h("code", {}, context) : null),
     summary && h("p", { class: "lab-blurb" }, summary), ...content);
 }
 
@@ -487,7 +487,7 @@ class ProtocolLab {
 
   private blePanel(): HTMLElement {
     const bleMsg = h("input", { value: "meet at the lighthouse", maxlength: "256" });
-    const roommate = toggle("Try Bob’s key on the shared slot", "Compare what each recipient can decrypt with their own key.");
+    const roommate = toggle("Try Bob’s key on the shared slot", "");
     const tier = selectOf([["everyday80", "Everyday80"], ["standard128", "Standard128"]]);
     const bleView = new ResultView();
     const recipients = (data: JsonObject) => {
@@ -502,9 +502,9 @@ class ProtocolLab {
         kvGrid(outcome, ["is_cuckoo_roommate", "alice_isolated", "alice_decrypts_after"]),
         kvGrid(data, ["proof_verified", "directory_root_digest_hex", "anchor_hex"]));
     };
-    return tool("DRGBLE1 · depth 12", "Cuckoo encryption",
-      "The daemon receives the test message in plain text. It registers Alice and Bob, encrypts for Alice, verifies a decryptability proof and checks that Bob cannot read the ciphertext.",
-      h("div", { class: "lab-form" }, field("Message", bleMsg, "≤ 256 B, sealed under the note key"), field("Tier", tier)),
+    return tool("DRGBLE1", "Cuckoo encryption",
+      "Seal a message for Alice in a depth-12 cuckoo directory. The run checks her decryptability proof and whether Bob can read it.",
+      h("div", { class: "lab-form" }, field("Message", bleMsg, "Up to 256 bytes. The daemon sees it in plain text."), field("Tier", tier)),
       h("div", { class: "lab-actions" }, roommate.el,
         this.runner("Run DRGBLE1 round", "primary", bleView, "/v1/lab/ble/demo", () => ({ include_artifacts: true, message: bleMsg.value, corrupt_roommate: roommate.input.checked, tier: tier.value }),
           recipients)),
@@ -527,9 +527,9 @@ class ProtocolLab {
     const umemView = new ResultView();
     const depth = integer(4, 1, 12);
     const prefix = h("input", { placeholder: "Next leaf", spellcheck: "false", autocomplete: "off" });
-    const umem = tool("PrefixRadixUmem", "Blind frame",
-      "A frame commits to the changed prefix and one 50-byte sibling per level. Compare the roots across writes. Changing the depth rebuilds the tree.",
-      h("div", { class: "lab-form" }, field("Depth", depth, "1–12"), field("Active prefix", prefix, "0/1 string of length depth")),
+    const umem = tool("", "Blind frame",
+      "A frame commits to the changed prefix and one 50-byte sibling per level.",
+      h("div", { class: "lab-form" }, field("Depth", depth, "1 to 12; a change rebuilds the tree"), field("Active prefix", prefix, "0s and 1s, as many as the depth")),
       h("div", { class: "lab-actions" },
         this.runner("Write prefix", "primary", umemView, path, () => {
           if (!depth.reportValidity()) return null;
@@ -543,7 +543,7 @@ class ProtocolLab {
       umemView.el);
 
     const soonView = new ResultView();
-    const soon = tool("Soonvar<T>", "Pipelined calls",
+    const soon = tool("", "Pipelined calls",
       "The call_on_soon chain waits for both the target and the argument to resolve.",
       h("div", { class: "lab-actions" },
         this.runner("Pipeline calls", "primary", soonView, path, () => ({ action: "soonvar_pipeline" }),
@@ -553,7 +553,7 @@ class ProtocolLab {
     const intervals = h("input", { value: "[[0,1000],[100,900],[250,600],[400,500]]", spellcheck: "false" });
     const disjoint = toggle("End on a disjoint write", "Append an interval outside the current bounds.");
     const lvarView = new ResultView();
-    const lvar = tool("LVar", "Interval narrowing",
+    const lvar = tool("", "Interval narrowing",
       "Each write narrows the interval. A disjoint write yields Unsatisfiable.",
       h("div", { class: "lab-form" }, field("Interval writes (JSON)", intervals)),
       h("div", { class: "lab-actions" }, disjoint.el,
@@ -566,9 +566,9 @@ class ProtocolLab {
 
     const fires = integer(6, 1, 64);
     const streamView = new ResultView();
-    const stream = tool("ReactiveTrigger", "Event replay",
+    const stream = tool("", "Event replay",
       "The standing trigger fires once per fresh event. SlidingReactionBitmap512 checks for repeated sequence numbers.",
-      h("div", { class: "lab-form" }, field("Fires", fires, "1–64")),
+      h("div", { class: "lab-form" }, field("Fires", fires, "1 to 64")),
       h("div", { class: "lab-actions" },
         this.runner("Fire events and replay", "primary", streamView, path, () => fires.reportValidity() ? { action: "reactive_stream", fires: fires.valueAsNumber } : null,
           (d) => stack(kvGrid(d, ["bitmap_window", "replay_refused", "fire_count", "cursor_seq", "bitmap_base_seq", "stream_head_hex"]), firesStrip(d.fires), table(d.fires, [["seq", "seq"], ["fired", "fired"], ["replay", "replay"], ["refusal", "refusal"]])))),
@@ -589,7 +589,7 @@ class ProtocolLab {
     };
     const trialBtn = (trial: string, label: string, kind: string) =>
       this.runner(label, kind, ratchetView, path, () => ({ action: "ratchet", trial }), ratchetVisual);
-    const ratchet = tool("MetaOp::RatchetOptimize", "MeasureRatchet",
+    const ratchet = tool("", "Measure ratchet",
       "A change must lower the measure and preserve every feature. The other trials delete a feature or repeat the current measure.",
       h("div", { class: "lab-actions" },
         trialBtn("valid_optimization", "Optimize", "primary"),

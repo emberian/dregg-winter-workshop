@@ -8,12 +8,12 @@ const payer = 0,
 export const authority: Flow = {
   id: "authority",
   title: "Delegated access",
-  platform: "Bushel · Local fixture",
+  platform: "Bushel, local fixture",
   method: "Tab program",
   chapter: [3, "ch-bushels"],
   links: [["Worker tab", "lab/roles/tab"]],
   environment:
-    "15 Dec 2026 · Bushel · Local fixture · Standard128 grant delivery · Everyday80 quote and restart",
+    "A local Bushel fixture, 15 Dec 2026: grant delivery at Standard128, the quote and restart at Everyday80.",
   actors: ["Payer", "Payee", "Bushel", "Auditor"],
   runs: [
     {
