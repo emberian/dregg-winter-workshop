@@ -30,7 +30,11 @@ enum Cut {
 }
 
 fn buy(order: &Path, ids: Option<&Path>, cut: Cut) -> Output {
-    let mut cmd = Command::new(path("MARKET_NODE"));
+    command(order, ids, cut).output().unwrap()
+}
+
+fn command(order: &Path, ids: Option<&Path>, cut: Cut) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_market-node"));
     cmd.arg("buy-encrypted")
         .arg(order)
         .env_remove("DREGG_NATIVE_R1")
@@ -63,7 +67,7 @@ fn buy(order: &Path, ids: Option<&Path>, cut: Cut) -> Output {
     if let Some(file) = ids {
         cmd.arg("--ids").arg(file);
     }
-    cmd.output().unwrap()
+    cmd
 }
 
 fn success(result: &Output) {
@@ -144,26 +148,100 @@ fn native_r1_partial_second_group() {
 #[test]
 #[ignore = "requires private pinned 2B, Vulkan worker and four native executables"]
 fn native_r1_partial_first_group() {
+    use std::io::{BufRead, BufReader};
     let tmp = tempfile::tempdir().unwrap();
     let order = tmp.path().join("order");
-    let out = buy(&order, None, Cut::AfterProjection(23));
-    assert!(!out.status.success());
-    let trace = String::from_utf8_lossy(&out.stderr);
+    let mut node = command(&order, None, Cut::AfterProjection(23))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut cut = false;
+    let mut waiting = false;
+    for line in BufReader::new(node.stderr.take().unwrap()).lines() {
+        let line = line.unwrap();
+        cut |= line.contains("R1 fault injection DREGG_R1_CUT_AFTER_PROJECTION=23");
+        if line.contains("R1 owner waiting for local expiry") {
+            waiting = true;
+            break;
+        }
+    }
+    // The funding controller has already exited. Kill even the supervising
+    // market process as soon as it starts the automatic wait.
+    if waiting {
+        node.kill().unwrap();
+    }
+    let status = node.wait().unwrap();
     assert!(
-        trace.contains("R1 incomplete group 1, no new voucher"),
-        "{trace}"
+        cut && waiting && !status.success(),
+        "expected stopped order, got {status}"
     );
-    assert!(!order.join("initial/buyer/authorized").exists());
-    assert!(!order.join("initial/worker/earned").exists());
+    let initial = order.join("initial");
+    let buyer = initial.join("buyer");
+    let root = order.join("market");
+    assert!(!buyer.join("authorized").exists());
+    assert!(!initial.join("worker/earned").exists());
     assert!(!order.join("replacement").exists());
-    let ledger = LocalMarket::open(&order.join("market")).unwrap();
-    let pin = fs::read(order.join("initial/pin")).unwrap();
-    assert_eq!(pin.len(), 64);
-    assert_eq!(ledger.pin().unwrap().as_slice(), &pin[..32]);
-    assert!(!ledger
-        .pool()
-        .unwrap()
-        .is_nullifier_spent(&pin[32..64].try_into().unwrap()));
+    fs::rename(initial.join("worker"), tmp.path().join("offline")).unwrap();
+    let pin: [u8; 64] = fs::read(initial.join("pin")).unwrap().try_into().unwrap();
+    let funded: Pin = pin[..32].try_into().unwrap();
+    let nf: Pin = pin[32..].try_into().unwrap();
+    let reopen = |owner: &str| {
+        Command::new(env!("CARGO_BIN_EXE_market-node"))
+            .env_clear()
+            .env("DREGG_LOCAL_BUYER", owner)
+            .env("DSIG_THREADS", "2")
+            .env("RAYON_NUM_THREADS", "2")
+            .args(["buy-encrypted"])
+            .arg(&order)
+            .output()
+            .unwrap()
+    };
+    let wrong = reopen("44");
+    assert_eq!(wrong.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("wrong R1 owner"));
+    let ledger = LocalMarket::open(&root).unwrap();
+    assert_eq!(ledger.pin(), Some(funded));
+    assert_eq!(ledger.first_spend(nf).unwrap(), None);
+    assert!(!buyer.join("timeout-claim.bin").exists());
+    let before = ledger.snapshot(funded).unwrap();
+    drop(ledger);
+    let out = reopen("42");
+    assert_eq!(
+        out.status.code(),
+        Some(76),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["settlement"], "local_timeout_refunded");
+    let bill = &report["accounting"]["buyer"];
+    assert_eq!(bill["paid"], 0);
+    assert_eq!(bill["refunded"], 10);
+    assert_eq!(bill["change"], 130);
+    assert_eq!(bill["remaining"], 140);
+    let ledger = LocalMarket::open(&root).unwrap();
+    let terminal = ledger.first_spend(nf).unwrap().unwrap();
+    assert_eq!(ledger.predecessor(terminal).unwrap(), Some(funded));
+    assert_eq!(ledger.pin(), Some(terminal));
+    let after = ledger.pool().unwrap();
+    assert_eq!(after.tree().len(), before.tree().len() + 1);
+    assert_eq!(after.vault_balance(&QUOTE), before.vault_balance(&QUOTE));
+    assert_eq!(
+        after.spent_nullifier_count(),
+        before.spent_nullifier_count() + 1
+    );
+    drop(ledger);
+    // Lose even the local settlement reply. Read the unique ordered
+    // spend and decrypt the same output again, without a second proof.
+    fs::rename(buyer.join("refunded.bin"), tmp.path().join("lost")).unwrap();
+    let again = reopen("42");
+    assert_eq!(again.status.code(), Some(76));
+    assert_eq!(again.stdout, out.stdout);
+    assert_eq!(LocalMarket::open(&root).unwrap().pin(), Some(terminal));
+    assert!(!buyer.join("authorized").exists());
+    assert!(!order.join("replacement").exists());
+    eprintln!("R1 cut at 23: wrong owner refused, 10 refunded + 130 change, one ordered close");
 }
 
 #[test]
