@@ -290,7 +290,7 @@ theorem sseGo_pre (ls rest : List Bytes) (h : ∀ l ∈ ls, PreLine l) : sseGo f
   | nil => rfl
   | cons l ls ih =>
     have hl := h l (by simp)
-    rw [List.cons_append, sseGo, if_neg hl.1, isDataField_preLine l hl]
+    simp only [List.cons_append, sseGo, hl.1, ↓reduceIte, isDataField_preLine l hl, Bool.false_eq_true]
     exact ih (fun l' hm => h l' (by simp [hm]))
 
 theorem sseGo_data (raw : Bytes) (rest : List Bytes) :

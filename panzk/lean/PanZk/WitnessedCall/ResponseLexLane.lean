@@ -25,35 +25,38 @@ set_option autoImplicit false
 
 /-! ## 1. One lane's step -/
 
-def lexStepW (t w g k a h x : W .u64) : SemM (LexNext × W .mask) := do
+def lexStepW (t w g k a h nm x : W .u64) : SemM (LexNext × W .mask) := do
+  let ln ← isZeroW nm
   let c ← lexClsW x
   let tg ← lexTagW t w g k h
   let a16 ← shlW a 4
   let cu ← addW a16 c.d
   let cuHi ← rangeW cu 0xD800 0xDC00
   let cuLo ← rangeW cu 0xDC00 0xE000
-  let bad ← lexBadW c tg cuLo
+  let bad ← lexBadW c tg cuLo ln
   let nx ← lexNextW c tg cu cuHi w k h
   pure (nx, bad)
 
 theorem bwp_lexStepW {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop} {V : Nat → BitVec 64}
-    {gd : W .mask} {n : Nat} {es : ESt} {t w g k a h x : W .u64} (ht : t.id < n) (hw : w.id < n) (hg : g.id < n)
-    (hk : k.id < n) (ha : a.id < n) (hh : h.id < n) (hx : x.id < n) :
-    SemBWP mem sponge CallOk V gd true n es (lexStepW t w g k a h x) (fun o n' _ =>
+    {gd : W .mask} {n : Nat} {es : ESt} {t w g k a h nm x : W .u64} (ht : t.id < n) (hw : w.id < n)
+    (hg : g.id < n) (hk : k.id < n) (ha : a.id < n) (hh : h.id < n) (hnm : nm.id < n) (hx : x.id < n) :
+    SemBWP mem sponge CallOk V gd true n es (lexStepW t w g k a h nm x) (fun o n' _ =>
       n < n' ∧ o.1.t.id < n' ∧ o.1.w.id < n' ∧ o.1.g.id < n' ∧ o.1.k.id < n' ∧ o.1.a.id < n' ∧ o.1.h.id < n' ∧
       o.1.len.id < n' ∧ o.1.p.id < n' ∧ o.1.cp.id < n' ∧ o.2.id < n' ∧
-      V o.1.t.id = (laneW (V t.id) (V w.id) (V g.id) (V k.id) (V a.id) (V h.id) (V x.id).toNat).t ∧
-      V o.1.w.id = (laneW (V t.id) (V w.id) (V g.id) (V k.id) (V a.id) (V h.id) (V x.id).toNat).w ∧
-      V o.1.g.id = (laneW (V t.id) (V w.id) (V g.id) (V k.id) (V a.id) (V h.id) (V x.id).toNat).g ∧
-      V o.1.k.id = (laneW (V t.id) (V w.id) (V g.id) (V k.id) (V a.id) (V h.id) (V x.id).toNat).k ∧
-      V o.1.a.id = (laneW (V t.id) (V w.id) (V g.id) (V k.id) (V a.id) (V h.id) (V x.id).toNat).a ∧
-      V o.1.h.id = (laneW (V t.id) (V w.id) (V g.id) (V k.id) (V a.id) (V h.id) (V x.id).toNat).h ∧
-      V o.1.len.id = (laneW (V t.id) (V w.id) (V g.id) (V k.id) (V a.id) (V h.id) (V x.id).toNat).len ∧
-      V o.1.p.id = (laneW (V t.id) (V w.id) (V g.id) (V k.id) (V a.id) (V h.id) (V x.id).toNat).p ∧
-      bitOf V o.1.cp = (laneW (V t.id) (V w.id) (V g.id) (V k.id) (V a.id) (V h.id) (V x.id).toNat).cp ∧
-      bitOf V o.2 = (laneW (V t.id) (V w.id) (V g.id) (V k.id) (V a.id) (V h.id) (V x.id).toNat).bad) := by
+      V o.1.t.id = (laneW (V t.id) (V w.id) (V g.id) (V k.id) (V a.id) (V h.id) (V nm.id) (V x.id).toNat).t ∧
+      V o.1.w.id = (laneW (V t.id) (V w.id) (V g.id) (V k.id) (V a.id) (V h.id) (V nm.id) (V x.id).toNat).w ∧
+      V o.1.g.id = (laneW (V t.id) (V w.id) (V g.id) (V k.id) (V a.id) (V h.id) (V nm.id) (V x.id).toNat).g ∧
+      V o.1.k.id = (laneW (V t.id) (V w.id) (V g.id) (V k.id) (V a.id) (V h.id) (V nm.id) (V x.id).toNat).k ∧
+      V o.1.a.id = (laneW (V t.id) (V w.id) (V g.id) (V k.id) (V a.id) (V h.id) (V nm.id) (V x.id).toNat).a ∧
+      V o.1.h.id = (laneW (V t.id) (V w.id) (V g.id) (V k.id) (V a.id) (V h.id) (V nm.id) (V x.id).toNat).h ∧
+      V o.1.len.id = (laneW (V t.id) (V w.id) (V g.id) (V k.id) (V a.id) (V h.id) (V nm.id) (V x.id).toNat).len ∧
+      V o.1.p.id = (laneW (V t.id) (V w.id) (V g.id) (V k.id) (V a.id) (V h.id) (V nm.id) (V x.id).toNat).p ∧
+      bitOf V o.1.cp = (laneW (V t.id) (V w.id) (V g.id) (V k.id) (V a.id) (V h.id) (V nm.id) (V x.id).toNat).cp ∧
+      bitOf V o.2 = (laneW (V t.id) (V w.id) (V g.id) (V k.id) (V a.id) (V h.id) (V nm.id) (V x.id).toNat).bad) := by
   unfold lexStepW
-  refine (bwp_lexClsW hx).step ?_
+  refine (SemBWP.of_semWP (wp_isZeroW hnm)).step ?_
+  intro ln n0 _ _ ⟨hn0, hln, _, hlnv⟩
+  refine (bwp_lexClsW (by omega)).step ?_
   intro c n1 _ _ ⟨hn1, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, hws, hq, hbsl, hst, hctl, hu, hsl, hsh, hlf,
     hhd, hd⟩
   refine (bwp_lexTagW (by omega) (by omega) (by omega) (by omega) (by omega)).step ?_
@@ -69,7 +72,7 @@ theorem bwp_lexStepW {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop} 
   intro cuLo n6 _ _ ⟨hn6, hcuLo, hcuLov⟩
   refine (bwp_lexBadW (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
     (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
-    (by omega) (by omega) (by omega) (by omega)).step ?_
+    (by omega) (by omega) (by omega) (by omega) (by omega)).step ?_
   intro bad n7 _ _ ⟨hn7, hbad, hbadv⟩
   refine (bwp_lexNextW (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
     (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
@@ -89,7 +92,7 @@ theorem bwp_lexStepW {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop} 
   · rw [hP]; simp only [bitOf, hhn, hcuE]; rfl
   · rw [hCp]; simp only [bitOf, htH, hkl, hhn, hcuHiv, hcuE]; rfl
   · rw [hbadv]
-    simp only [bitOf, hlf, htO, hwf, hgf, hws, hq, hst, htS, hctl, htB, hu, hsl, hsh, htH, hhd, hkl, hhn, hcuLov,
+    simp only [bitOf, hlf, hlnv, maskOf_getLsbD_zero, htO, hwf, hgf, hws, hq, hst, htS, hctl, htB, hu, hsl, hsh, htH, hhd, hkl, hhn, hcuLov,
       htL, hbsl, htU, hcuE]
     rfl
 
@@ -179,24 +182,24 @@ theorem bwp_layW {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop} {V :
       have := inj _ _ hb1 hx256 h2b
       rw [streamBytes_succ, streamBytes_succ, h2a, this]; rfl
 
-/-- A region with nine carried inputs, read through its words. -/
-theorem region9 (book : SemBook) (sponge : SpongeRel) (C : BookContracts book) (id : Nat) (name : String)
+/-- A region with ten carried inputs, read through its words. -/
+theorem region10 (book : SemBook) (sponge : SpongeRel) (C : BookContracts book) (id : Nat) (name : String)
     (prog : SemM (W .u64))
-    (h : ∀ (mem : Heap) (a0 a1 c0 c1 c2 c3 c4 c5 c6 c7 c8 : BitVec 64) (V : Nat → BitVec 64) (es : ESt),
+    (h : ∀ (mem : Heap) (a0 a1 c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 : BitVec 64) (V : Nat → BitVec 64) (es : ESt),
       V 0 = a0 → V 1 = a1 → V 2 = c0 → V 3 = c1 → V 4 = c2 → V 5 = c3 → V 6 = c4 → V 7 = c5 → V 8 = c6 →
-      V 9 = c7 → V 10 = c8 →
-      SemBWP mem sponge (ContractCallOk C mem) V ⟨11⟩ true 12 es prog
-        (fun retW _ _ => C id mem a0 a1 [c0, c1, c2, c3, c4, c5, c6, c7, c8] (V retW.id))) :
-    RegionSatisfiesContract book sponge C (SemM.regionC id name 1 9 prog) := by
-  refine regionSatisfiesContract_of_bwp book sponge C id name 1 9 prog ?_
+      V 9 = c7 → V 10 = c8 → V 11 = c9 →
+      SemBWP mem sponge (ContractCallOk C mem) V ⟨12⟩ true 13 es prog
+        (fun retW _ _ => C id mem a0 a1 [c0, c1, c2, c3, c4, c5, c6, c7, c8, c9] (V retW.id))) :
+    RegionSatisfiesContract book sponge C (SemM.regionC id name 1 10 prog) := by
+  refine regionSatisfiesContract_of_bwp book sponge C id name 1 10 prog ?_
   intro mem a0 a1 cs hcs V es₁ h0 h1 hvc
-  obtain ⟨c0, c1, c2, c3, c4, c5, c6, c7, c8, rfl⟩ : ∃ c0 c1 c2 c3 c4 c5 c6 c7 c8,
-      cs = [c0, c1, c2, c3, c4, c5, c6, c7, c8] := by
+  obtain ⟨c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, rfl⟩ : ∃ c0 c1 c2 c3 c4 c5 c6 c7 c8 c9,
+      cs = [c0, c1, c2, c3, c4, c5, c6, c7, c8, c9] := by
     match cs, hcs with
-    | [a, b, c, d, e, f, g, h, i], _ => exact ⟨a, b, c, d, e, f, g, h, i, rfl⟩
-  exact h mem a0 a1 c0 c1 c2 c3 c4 c5 c6 c7 c8 V es₁ h0 h1 (hvc 0 (by decide)) (hvc 1 (by decide))
+    | [a, b, c, d, e, f, g, h, i, j], _ => exact ⟨a, b, c, d, e, f, g, h, i, j, rfl⟩
+  exact h mem a0 a1 c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 V es₁ h0 h1 (hvc 0 (by decide)) (hvc 1 (by decide))
     (hvc 2 (by decide)) (hvc 3 (by decide)) (hvc 4 (by decide)) (hvc 5 (by decide)) (hvc 6 (by decide))
-    (hvc 7 (by decide)) (hvc 8 (by decide))
+    (hvc 7 (by decide)) (hvc 8 (by decide)) (hvc 9 (by decide))
 
 /-! ## 3. `json_lex` -/
 
@@ -212,6 +215,7 @@ def lexProg (cpId id : Nat) : SemM (W .u64) := do
   let k ← carryInW 6
   let a ← carryInW 7
   let h ← carryInW 8
+  let nm ← carryInW 9
   let l ← constW limit
   requireLtW re l
   requireLeW rp re
@@ -230,7 +234,7 @@ def lexProg (cpId id : Nat) : SemM (W .u64) := do
   let endOk ← orW nEnd tO
   requireW endOk
   let x ← byteAtW rb rp
-  let s ← lexStepW t w g k a h x
+  let s ← lexStepW t w g k a h nm x
   let nbad ← notW s.2
   let stepOk ← orW atEnd nbad
   requireW stepOk
@@ -244,23 +248,25 @@ def lexProg (cpId id : Nat) : SemM (W .u64) := do
   let cpN ← muxW s.1.cp qe cpL
   let rp1 ← addKW rp 1#64
   let sid ← constW (BitVec.ofNat 64 id)
-  let r ← withGuard nEnd (callW sid rp1 cpN [rb, cb, re, s.1.t, s.1.w, s.1.g, s.1.k, s.1.a, s.1.h])
+  let r ← withGuard nEnd (callW sid rp1 cpN [rb, cb, re, s.1.t, s.1.w, s.1.g, s.1.k, s.1.a, s.1.h, nm])
   muxW atEnd cp r
 
-def lexSrc (cpId id : Nat) : SemSrc := SemM.regionC id "json_lex" 1 9 (lexProg cpId id)
+def lexSrc (cpId id : Nat) : SemSrc := SemM.regionC id "json_lex" 1 10 (lexProg cpId id)
 
-/-- `json_lex` on `(rp, cp)`, carried `[rb, cb, re, t, w, g, k, a, h]`: the raw run `[rp, re)` of
-the stream at `rb` is one the lexer reads from the state the words hold (`lexDec`) to the bytes of
-the stream at `cb` from `cp` to the returned position. -/
+/-- `json_lex` on `(rp, cp)`, carried `[rb, cb, re, t, w, g, k, a, h, n]`: the raw run `[rp, re)`
+of the stream at `rb` is one the lexer reads from the state the words hold (`lexDec`) to the bytes
+of the stream at `cb` from `cp` to the returned position, in body mode when `n ≠ 0` (line feeds and
+carriage returns are whitespace) and in line mode otherwise (there are none). -/
 def lexC : RegionContract
-  | mem, rp, cp, [rb, cb, re, t, w, g, k, a, h], ret =>
+  | mem, rp, cp, [rb, cb, re, t, w, g, k, a, h, n], ret =>
     rp.toNat ≤ re.toNat ∧ cp.toNat ≤ ret.toNat ∧
-      LexRun (lexDec t w g k a h) (streamBytes mem rb rp.toNat (re.toNat - rp.toNat))
+      LexRun (decide (n ≠ 0#64)) (lexDec t w g k a h) (streamBytes mem rb rp.toNat (re.toNat - rp.toNat))
         (streamBytes mem cb cp.toNat (ret.toNat - cp.toNat))
   | _, _, _, _, _ => True
 
-theorem laneW_len (t w g k a h : BitVec 64) (x : Nat) :
-    (laneW t w g k a h x).len = 0#64 ∨ (laneW t w g k a h x).len = 1#64 ∨ (laneW t w g k a h x).len = 2#64 := by
+theorem laneW_len (t w g k a h n : BitVec 64) (x : Nat) :
+    (laneW t w g k a h n x).len = 0#64 ∨ (laneW t w g k a h n x).len = 1#64 ∨
+      (laneW t w g k a h n x).len = 2#64 := by
   simp only [laneW]
   repeat' split
   all_goals simp
@@ -268,11 +274,11 @@ theorem laneW_len (t w g k a h : BitVec 64) (x : Nat) :
 theorem lex_satisfies (book : SemBook) (cpId id : Nat) (hcp : cpId < 2 ^ 64) (hid : id < 2 ^ 64)
     (C : BookContracts book) (hCc : C cpId = cpC) (hC : C id = lexC) (sponge : SpongeRel) :
     RegionSatisfiesContract book sponge C (lexSrc cpId id) := by
-  refine region9 book sponge C id "json_lex" (lexProg cpId id) ?_
-  intro mem a0 a1 rb cb re t w g k a h V es h0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10
+  refine region10 book sponge C id "json_lex" (lexProg cpId id) ?_
+  intro mem a0 a1 rb cb re t w g k a h nm V es h0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11
   simp only [lexProg, arg0W, arg1W, carryInW]
   rw [sem_pure_bind, sem_pure_bind, sem_pure_bind, sem_pure_bind, sem_pure_bind, sem_pure_bind, sem_pure_bind,
-    sem_pure_bind, sem_pure_bind, sem_pure_bind, sem_pure_bind]
+    sem_pure_bind, sem_pure_bind, sem_pure_bind, sem_pure_bind, sem_pure_bind]
   simp only [Nat.reduceAdd, hC]
   refine (SemBWP.of_semWP (wp_constW _)).step ?_
   intro l n1 _ _ ⟨hn1, hl, _, hlv⟩
@@ -311,7 +317,7 @@ theorem lex_satisfies (book : SemBook) (cpId id : Nat) (hcp : cpId < 2 ^ 64) (hi
   refine (bwp_byteAtW (by dsimp only; omega) (by dsimp only; omega)).step ?_
   intro x n18 _ _ ⟨hn18, hx, hxv⟩
   refine (bwp_lexStepW (by dsimp only; omega) (by dsimp only; omega) (by dsimp only; omega)
-    (by dsimp only; omega) (by dsimp only; omega) (by dsimp only; omega) (by omega)).step ?_
+    (by dsimp only; omega) (by dsimp only; omega) (by dsimp only; omega) (by dsimp only; omega) (by omega)).step ?_
   intro st n19 _ _ ⟨hn19, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, hT, hW, hG, hK, hA, hH, hLen, hP, hCp, hBad⟩
   refine (SemBWP.of_semWP (wp_notW (by omega))).step ?_
   intro nbad n20 _ _ ⟨hn20, hnbad, _, hnbadv⟩
@@ -348,12 +354,12 @@ theorem lex_satisfies (book : SemBook) (cpId id : Nat) (hcp : cpId < 2 ^ 64) (hi
   intro sid n32 _ _ ⟨hn32, hsid, _, hsidv⟩
   refine bwp_guardCall (by omega) (by omega) (by omega) (by omega) (by
     intro w' hw'; simp only [List.mem_cons, List.not_mem_nil, or_false] at hw'
-    rcases hw' with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> first | omega | (dsimp only; omega)) ?_
+    rcases hw' with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> first | omega | (dsimp only; omega)) ?_
   intro r n33 _ hn33 hr hrT _
   refine (SemBWP.of_semWP (wp_muxW (by omega) (by dsimp only; omega) (by omega))).weaken ?_
   intro ret n34 _ _ ⟨_, _, _, hretv⟩
   -- the contract
-  simp only [h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10] at hrelt hrple halt hhrv hhzv ht4v hatEndv htOv hT hW hG hK hA hH hLen hP hCp hBad hlayv hcpLv hrp1v hretv hxN
+  simp only [h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11] at hrelt hrple halt hhrv hhzv ht4v hatEndv htOv hT hW hG hK hA hH hLen hP hCp hBad hlayv hcpLv hrp1v hretv hxN
   have hre60 : re.toNat < 2 ^ 60 := by have := hrelt trivial; simp only [hlv, limit_toNat] at this; exact this
   have hrp : a0.toNat ≤ re.toNat := hrple trivial
   have ha4096 : a.toNat < 4096 := by
@@ -374,7 +380,7 @@ theorem lex_satisfies (book : SemBook) (cpId id : Nat) (hcp : cpId < 2 ^ 64) (hi
     rw [hret, hE, Nat.sub_self, Nat.sub_self]
     refine ⟨Nat.le_refl _, ?_⟩
     simp only [lexDec, hT0, ↓reduceIte]
-    exact lexRun_nil _ _
+    exact lexRun_nil _ _ _
   · -- one byte
     have hnE : (V atEnd.id).getLsbD 0 = false := by rw [hendb]; simpa using hE
     have hnEb : (V nEnd.id).getLsbD 0 = true := by rw [hnEndv, not_bit, hnE]; rfl
@@ -384,25 +390,25 @@ theorem lex_satisfies (book : SemBook) (cpId id : Nat) (hcp : cpId < 2 ^ 64) (hi
     obtain ⟨xN, hxNd⟩ : ∃ xN, xN = streamByte mem rb a0.toNat := ⟨_, rfl⟩
     rw [← hxNd] at hxN
     rw [hxN] at hT hW hG hK hA hH hLen hP hCp hBad hlayv
-    have hbad : (laneW t w g k a h xN).bad = false := by
+    have hbad : (laneW t w g k a h nm xN).bad = false := by
       have := hreqS rfl
       rw [hstepOkv, BitVec.getLsbD_or, hnE, Bool.false_or, hnbadv, not_bit] at this
       simp only [bitOf] at hBad
       rw [hBad] at this
       simpa using this
-    obtain ⟨hstep, hx10, hx13⟩ := lane_step t w g k a h xN ha4096 hhok hbad
+    obtain ⟨hstep, hx⟩ := lane_step t w g k a h nm xN ha4096 hhok hbad
     -- the next lane
     have hrec := hrT hnEb
     simp only [hsidv, toNat_ofNat_lt _ hid, hC, lexC, List.map_cons, List.map_nil, h2, h3, h4, hT, hW, hG, hK, hA,
-      hH, hrp1v] at hrec
+      hH, hrp1v, h11] at hrec
     obtain ⟨_, hcpNr, hrun⟩ := hrec
     have hrp1N : (a0 + 1#64).toNat = a0.toNat + 1 := toNat_addK a0 1 (by omega)
     rw [hrp1N] at hrun
     have hret : V ret.id = V r.id := by rw [hretv, iteF (by rw [hendb]; simpa using hE)]
     -- what the lane laid
     have hlaid : a1.toNat ≤ (V cpN.id).toNat ∧
-        streamBytes mem cb a1.toNat ((V cpN.id).toNat - a1.toNat) = laneOut (laneW t w g k a h xN) xN := by
-      by_cases hc : (laneW t w g k a h xN).cp = true
+        streamBytes mem cb a1.toNat ((V cpN.id).toNat - a1.toNat) = laneOut (laneW t w g k a h nm xN) xN := by
+      by_cases hc : (laneW t w g k a h nm xN).cp = true
       · have hcpb : (V st.1.cp.id).getLsbD 0 = true := by simp only [bitOf] at hCp; rw [hCp, hc]
         have hq := hqeT (by rw [hdoCpv, BitVec.getLsbD_and, hnEb, hcpb]; rfl)
         simp only [hcpidv, toNat_ofNat_lt _ hcp, hCc, cpC, List.map_cons, List.map_nil, h1, h3, hP] at hq
@@ -413,13 +419,13 @@ theorem lex_satisfies (book : SemBook) (cpId id : Nat) (hcp : cpId < 2 ^ 64) (hi
         simp [laneOut, hc]
       · have hcpb : (V st.1.cp.id).getLsbD 0 = false := by
           simp only [bitOf] at hCp; rw [hCp]; simpa using hc
-        have hN : V cpN.id = a1 + (laneW t w g k a h xN).len := by rw [hcpNv, iteF (by rw [hcpb]; decide),
+        have hN : V cpN.id = a1 + (laneW t w g k a h nm xN).len := by rw [hcpNv, iteF (by rw [hcpb]; decide),
           hcpLv, hLen]
         have hlay := hlayv (by
           have := hreqL rfl
           rw [hlayOkv, BitVec.getLsbD_or, hnE, Bool.false_or] at this
           exact this)
-        rcases laneW_len t w g k a h xN with hl0 | hl1 | hl2
+        rcases laneW_len t w g k a h nm xN with hl0 | hl1 | hl2
         · rw [hN, hl0, BitVec.add_zero, Nat.sub_self]
           simp [laneOut, hc, hl0, streamBytes]
         · rw [hN, hl1, toNat_addK a1 1 (by omega), Nat.add_sub_cancel_left]
@@ -437,11 +443,11 @@ theorem lex_satisfies (book : SemBook) (cpId id : Nat) (hcp : cpId < 2 ^ 64) (hi
         xN :: streamBytes mem rb (a0.toNat + 1) (re.toNat - (a0.toNat + 1)) := by
       rw [show re.toNat - a0.toNat = (re.toNat - (a0.toNat + 1)) + 1 by omega, streamBytes_succ, ← hxNd]
     have hC' : streamBytes mem cb a1.toNat ((V r.id).toNat - a1.toNat) =
-        laneOut (laneW t w g k a h xN) xN ++ streamBytes mem cb (V cpN.id).toNat ((V r.id).toNat - (V cpN.id).toNat) := by
+        laneOut (laneW t w g k a h nm xN) xN ++ streamBytes mem cb (V cpN.id).toNat ((V r.id).toNat - (V cpN.id).toNat) := by
       rw [show (V r.id).toNat - a1.toNat = ((V cpN.id).toNat - a1.toNat) + ((V r.id).toNat - (V cpN.id).toNat) by
         omega, streamBytes_add, hlaidE, show a1.toNat + ((V cpN.id).toNat - a1.toNat) = (V cpN.id).toNat by omega]
     rw [hraw, hC']
-    exact lexRun_cons _ _ xN _ _ _ hstep hx10 hx13 hrun
+    exact lexRun_cons _ _ _ xN _ _ _ hstep hx hrun
 
 end PanZk.WitnessedCall.Resp
 

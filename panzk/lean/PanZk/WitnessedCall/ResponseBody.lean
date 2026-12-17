@@ -10,7 +10,7 @@ parse tree over `cb` of the event's value.
 
 * `sse_ev` on `(cell, pos)`, carried `[bb, cb, tb, tb2, blen]`: one lane an event: its lines before
   the data (`respStep` from state `6` back to `6`: printable lines, none a `data` field), `data: `,
-  the data value as the provider wrote it, lexed by `json_lex` into `cb` exactly where `json_val`
+  the data value as the provider wrote it, lexed by `json_lex` in line mode into `cb` exactly where `json_val`
   reads the node's value, and an empty line; at the end of the list the position is `blen`. Its
   contract (`sseC`) gives the body from `pos` as events (`eventEnc`, `EventOk`), so
   (`responseView_events`) the view of the whole body is the array of the events' values, held by
@@ -102,7 +102,7 @@ def sseProg (tx : TextIds) (js : JsonIds) (lexId id : Nat) : SemM (W .u64) := do
   let ve ← withGuard cons (callW vid cell.1 node.1 [cb, tb, tb2])
   let lid ← constW (BitVec.ofNat 64 lexId)
   let z ← constW 0#64
-  let le ← withGuard cons (callW lid rp node.1 [bb, cb, re, z, z, z, z, z, z])
+  let le ← withGuard cons (callW lid rp node.1 [bb, cb, re, z, z, z, z, z, z, z])
   let same ← eqW le ve
   let fin ← orW isNil same
   requireW fin
@@ -210,7 +210,7 @@ theorem sse_satisfies (book : SemBook) (tx : TextIds) (htx : tx.part < 2 ^ 64) (
   intro z n27 _ _ ⟨hn27, hz, _, hzv⟩
   refine bwp_guardCall (by omega) (by omega) (by omega) (by omega) (by
     intro w hw; simp only [List.mem_cons, List.not_mem_nil, or_false] at hw
-    rcases hw with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> first | omega | (dsimp only; omega)) ?_
+    rcases hw with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> first | omega | (dsimp only; omega)) ?_
   intro le n28 _ hn28 hle hleT _
   refine (SemBWP.of_semWP (wp_eqW (by omega) (by omega))).step ?_
   intro same n29 _ _ ⟨hn29, hsame, _, hsamev⟩
@@ -290,7 +290,8 @@ theorem sse_satisfies (book : SemBook) (tx : TextIds) (htx : tx.part < 2 ^ 64) (
     rw [show a1.toNat + PL + 6 + DL - (a1.toNat + PL + 6) = DL by omega] at hrun
     obtain ⟨raw, hraw⟩ : ∃ raw, raw = streamBytes mem bb (a1.toNat + PL + 6) DL := ⟨_, rfl⟩
     rw [← hraw] at hrun
-    have hjl := jsonLex_of_lexRun raw (ser v) hrun
+    have hjl := jsonLex_of_lexRun _ raw (ser v) hrun
+    have hnl := hrun.1 (by decide)
     -- the next events
     have he3N : (V e3.id).toNat = a1.toNat + PL + 6 + DL + 2 := by
       rw [he3v, toNat_addK _ 2 (by rw [hreN]; omega), hreN]
@@ -305,7 +306,7 @@ theorem sse_satisfies (book : SemBook) (tx : TextIds) (htx : tx.part < 2 ^ 64) (
     · intro e' he'
       simp only [List.mem_cons] at he'
       rcases he' with rfl | he'
-      · exact ⟨hls, hrun.1, hrun.2.1, hjl⟩
+      · exact ⟨hls, hnl.1, hnl.2, hjl⟩
       · exact hoks e' he'
     · rw [show blen.toNat - a1.toNat = PL + (6 + (DL + (2 + (blen.toNat - (a1.toNat + PL + 6 + DL + 2))))) by
           omega, streamBytes_add, streamBytes_add, streamBytes_add, streamBytes_add,

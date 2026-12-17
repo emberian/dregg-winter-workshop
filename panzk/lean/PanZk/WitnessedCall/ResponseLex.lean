@@ -6,14 +6,16 @@ The relation reads an event's JSON with `readJson` (`JsonRead`): `jsonLex` rewri
 provider's text into canonical form and `parse` reads that. The tree regions (`ResponseJson`)
 check canonical text. Two regions connect them, so a run reads every text the relation reads:
 
-* `json_lex` on `(rp, cp)`, carried `[rb, cb, re, t, w, g, k, a, h]`: one lane a raw byte of the
-  run `[rp, re)` of the stream at `rb`. The words `t .. h` hold where the lexer is (`lexDec`); the
-  lane reads the byte, steps the lexer (`lexStep`) and lays what it writes in the stream at `cb`
+* `json_lex` on `(rp, cp)`, carried `[rb, cb, re, t, w, g, k, a, h, n]`: one lane a raw byte of
+  the run `[rp, re)` of the stream at `rb`. The words `t .. h` hold where the lexer is (`lexDec`);
+  the lane reads the byte, steps the lexer (`lexStep`) and lays what it writes in the stream at `cb`
   from `cp`: nothing, the byte, a backslash and the byte, or (at the end of a `\u` escape) a code
-  point's canonical bytes through `json_cp`. A line feed or carriage return in the run is refused.
-  At `re` the lexer must be outside a string. Its contract (`lexC`): the run and the canonical
+  point's canonical bytes through `json_cp`. In line mode (`n = 0`, an event's data line) a line
+  feed or carriage return in the run is refused; in body mode (`n ≠ 0`, a JSON body) they are
+  whitespace between tokens, as RFC 8259 has them. A raw control byte in a string is refused in
+  both. At `re` the lexer must be outside a string. Its contract (`lexC`): the run and the canonical
   bytes from `cp` to the returned position are a run of the lexer (`LexRun`), so from the start
-  state (all words zero) `jsonLex raw = some C` (`jsonLex_of_lexRun`).
+  state (all state words zero) `jsonLex raw = some C` in either mode (`jsonLex_of_lexRun`).
 * `json_cp` on `(q, p)`, carried `[cb]`: the bytes from `q` to the returned position are
   `cpCanon p`, the code point's escape or UTF-8 bytes (`cpC`).
 
@@ -35,25 +37,30 @@ set_option autoImplicit false
 
 /-! ## 1. A run of the lexer -/
 
-/-- The lexer from `st` reads the raw run `raw` (no line feed or carriage return in it) to the
-canonical bytes `C`, ending outside a string. -/
-def LexRun (st : LexSt) (raw C : Bytes) : Prop :=
-  10 ∉ raw ∧ 13 ∉ raw ∧ ∃ w g, lexGo st raw = some (C, .out w g)
+/-- The lexer from `st` reads the raw run `raw` to the canonical bytes `C`, ending outside a
+string. In body mode (`nl`) line feeds and carriage returns are whitespace between tokens, as RFC
+8259 has them; in line mode (an event's data line) there is none in the run. -/
+def LexRun (nl : Bool) (st : LexSt) (raw C : Bytes) : Prop :=
+  (nl = false → 10 ∉ raw ∧ 13 ∉ raw) ∧ ∃ w g, lexGo st raw = some (C, .out w g)
 
-theorem lexRun_nil (w g : Bool) : LexRun (.out w g) [] [] := by
-  refine ⟨by simp, by simp, w, g, rfl⟩
+theorem lexRun_nil (nl w g : Bool) : LexRun nl (.out w g) [] [] := by
+  refine ⟨fun _ => ⟨by simp, by simp⟩, w, g, rfl⟩
 
-theorem lexRun_cons (st st' : LexSt) (x : Nat) (o raw C : Bytes) (hstep : lexStep st x = some (st', o))
-    (h10 : x ≠ 10) (h13 : x ≠ 13) (h : LexRun st' raw C) : LexRun st (x :: raw) (o ++ C) := by
-  obtain ⟨n10, n13, w, g, hgo⟩ := h
-  refine ⟨?_, ?_, w, g, ?_⟩
-  · simp only [List.mem_cons, not_or]; exact ⟨fun e => h10 e.symm, n10⟩
-  · simp only [List.mem_cons, not_or]; exact ⟨fun e => h13 e.symm, n13⟩
+theorem lexRun_cons (nl : Bool) (st st' : LexSt) (x : Nat) (o raw C : Bytes)
+    (hstep : lexStep st x = some (st', o)) (hx : nl = false → x ≠ 10 ∧ x ≠ 13) (h : LexRun nl st' raw C) :
+    LexRun nl st (x :: raw) (o ++ C) := by
+  obtain ⟨hn, w, g, hgo⟩ := h
+  refine ⟨fun hl => ?_, w, g, ?_⟩
+  · obtain ⟨n10, n13⟩ := hn hl
+    obtain ⟨h10, h13⟩ := hx hl
+    simp only [List.mem_cons, not_or]
+    exact ⟨⟨fun e => h10 e.symm, n10⟩, fun e => h13 e.symm, n13⟩
   · simp [lexGo, hstep, hgo]
 
-/-- **A run from the start state is the relation's reading.** -/
-theorem jsonLex_of_lexRun (raw C : Bytes) (h : LexRun (.out false false) raw C) : jsonLex raw = some C := by
-  obtain ⟨_, _, w, g, hgo⟩ := h
+/-- **A run from the start state is the relation's reading**, in either mode. -/
+theorem jsonLex_of_lexRun (nl : Bool) (raw C : Bytes) (h : LexRun nl (.out false false) raw C) :
+    jsonLex raw = some C := by
+  obtain ⟨_, w, g, hgo⟩ := h
   simp [jsonLex, hgo]
 
 /-! ## 2. One lane on words -/
@@ -89,7 +96,7 @@ structure LaneW where
 def cuW (a : BitVec 64) (x : Nat) : BitVec 64 := (a <<< 4) + BitVec.ofNat 64 ((hexAny x).getD 0)
 
 /-- A lane on the state words `t .. h` and the raw byte `x`, as its word program computes it. -/
-def laneW (t w g k a h : BitVec 64) (x : Nat) : LaneW :=
+def laneW (t w g k a h n : BitVec 64) (x : Nat) : LaneW :=
   let tO := decide (t.toNat = 0)
   let tS := decide (t.toNat = 1)
   let tB := decide (t.toNat = 2)
@@ -97,7 +104,7 @@ def laneW (t w g k a h : BitVec 64) (x : Nat) : LaneW :=
   let tL := decide (t.toNat = 4)
   let tHi := decide (4 ≤ t.toNat)
   let tU := decide (5 ≤ t.toNat)
-  let ws := decide (x ∈ [32, 9])
+  let ws := decide (x ∈ [32, 9, 10, 13])
   let q := decide (x = 34)
   let bsl := decide (x = 92)
   let st := decide (x ∈ [91, 93, 123, 125, 58, 44])
@@ -106,6 +113,7 @@ def laneW (t w g k a h : BitVec 64) (x : Nat) : LaneW :=
   let sl := decide (x = 47)
   let sh := decide (x ∈ [34, 92, 98, 102, 110, 114, 116])
   let lf := decide (x ∈ [10, 13])
+  let ln := decide (n = 0#64)
   let hd := (hexAny x).isSome
   let cu := cuW a x
   let wf := decide (w ≠ 0#64)
@@ -129,7 +137,7 @@ def laneW (t w g k a h : BitVec 64) (x : Nat) : LaneW :=
       else if tB then (if sh then 2#64 else if sl then 1#64 else 0#64) else 0#64
     cp := tH && !kl && !(hn && cuHi)
     p := if hn then cu else (h <<< 10) + cu - 0x35FDC00#64
-    bad := lf || (tO && wf && gf && !(ws || q || st)) || (tS && ctl) || (tB && !(u || sl || sh)) ||
+    bad := (lf && ln) || (tO && wf && gf && !(ws || q || st)) || (tS && ctl) || (tB && !(u || sl || sh)) ||
       (tH && (!hd || (!kl && ((hn && cuLo) || (!hn && !cuLo))))) || (tL && !bsl) || (tU && !u) }
 
 /-- The canonical bytes a lane lays. -/
@@ -188,19 +196,24 @@ theorem cpCanon_length_le (cp : Nat) : (cpCanon cp).length ≤ 6 := by
 /-- **A lane steps the lexer.** On words that hold a lexer state (the escape's value below
 `4096`; the high surrogate word zero or a high surrogate, and a high surrogate after one), a byte
 the lane does not refuse is one `lexStep` reads to the state the next words hold, writing what the
-lane lays; and it is no line feed or carriage return. -/
-theorem lane_step (t w g k a h : BitVec 64) (x : Nat) (ha : a.toNat < 4096)
+lane lays; and in line mode (`n = 0`) it is no line feed or carriage return. -/
+theorem lane_step (t w g k a h n : BitVec 64) (x : Nat) (ha : a.toNat < 4096)
     (hh : (0xD800 ≤ h.toNat ∧ h.toNat < 0xDC00) ∨ (h.toNat = 0 ∧ t.toNat < 4))
-    (hbad : (laneW t w g k a h x).bad = false) :
+    (hbad : (laneW t w g k a h n x).bad = false) :
     lexStep (lexDec t w g k a h) x =
-      some (lexDec (laneW t w g k a h x).t (laneW t w g k a h x).w (laneW t w g k a h x).g
-        (laneW t w g k a h x).k (laneW t w g k a h x).a (laneW t w g k a h x).h,
-        laneOut (laneW t w g k a h x) x) ∧ x ≠ 10 ∧ x ≠ 13 := by
+      some (lexDec (laneW t w g k a h n x).t (laneW t w g k a h n x).w (laneW t w g k a h n x).g
+        (laneW t w g k a h n x).k (laneW t w g k a h n x).a (laneW t w g k a h n x).h,
+        laneOut (laneW t w g k a h n x) x) ∧ (decide (n ≠ 0#64) = false → x ≠ 10 ∧ x ≠ 13) := by
   simp only [laneW, Bool.or_eq_false_iff, Bool.and_eq_false_imp, decide_eq_true_eq] at hbad
   obtain ⟨⟨⟨⟨⟨⟨hlf, hO⟩, hS⟩, hB⟩, hH⟩, hL⟩, hU⟩ := hbad
-  have hlf' : ¬ (x = 10 ∨ x = 13) := by simpa using hlf
-  refine ⟨?_, by omega, by omega⟩
-  have hws : isWs x = decide (x ∈ [32, 9]) := by
+  have hside : decide (n ≠ 0#64) = false → x ≠ 10 ∧ x ≠ 13 := by
+    intro hn
+    have hn' : n = 0#64 := by simpa using hn
+    simp only [hn'] at hlf
+    simp at hlf
+    omega
+  refine ⟨?_, hside⟩
+  have hws : isWs x = decide (x ∈ [32, 9, 10, 13]) := by
     rw [Bool.eq_iff_iff]; simp [isWs]; omega
   have hst : isStruct x = decide (x ∈ [91, 93, 123, 125, 58, 44]) := by
     rw [Bool.eq_iff_iff]; simp [isStruct]; omega
@@ -211,7 +224,7 @@ theorem lane_step (t w g k a h : BitVec 64) (x : Nat) (ha : a.toNat < 4096)
       simp only [lexDec, laneW, laneOut, ht, decide_true, decide_false, Bool.false_eq_true, ↓reduceIte,
         Bool.true_and, Bool.false_and, Bool.false_or, Bool.not_true, Nat.reduceEqDiff] at hO ⊢
       simp only [lexStep, hws, hst]
-      by_cases h1 : x ∈ [32, 9]
+      by_cases h1 : x ∈ [32, 9, 10, 13]
       · have hq : x ≠ 34 := by simp at h1; omega
         simp [h1, hq]
       · by_cases h2 : x = 34
