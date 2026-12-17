@@ -1,6 +1,7 @@
 import Dsig.Cost.Hiding
 import Dsig.Cost.PlanTable
 import Dsig.Cost.Profile
+import Dsig.Cost.LevelRates
 
 /-!
 `cost-model`: the Lean cost model of the proof system, run compiled.
@@ -20,6 +21,11 @@ import Dsig.Cost.Profile
   calldata gas; and the hiding lead of each destination with its data bits.
 * `cost-model profile-rows-write from to`: writes those `common128` rows, transparent and hiding,
   as `Dsig/ConcreteSecurity/CommonRows.lean` with their `meets` and `tight` checks.
+* `cost-model levels [from to]`: per size (default `2^26` to `2^30`) and target (`classical128`,
+  `qrom128`), the shipped row's stages at single rates and split into segments of decreasing rate
+  (`Dsig.Cost.LevelRates`, the accounting of `Dsig.ConcreteSecurity.BinPcsLevels`): expected bytes,
+  one-core encode, opening and grinding times, the hiding data capacity, and each segment's rate,
+  folds, agreement, list bound, queries and grinding.
 * `cost-model hiding [from] [to]`: per size and target, the hiding plan of today (the transparent
   row) and the best valid hiding plan for each first fold `5..8`: data bits, expected opening
   bytes at one claim, the row.
@@ -337,6 +343,16 @@ def planTableWriteCmd : IO UInt32 := do
     IO.println s!"wrote {rows.length} rows"
     return 0
 
+def levelsCmd (lo hi : Nat) : IO UInt32 := do
+  let out ← IO.getStdout
+  IO.println LevelRates.header
+  for n in [lo:hi+1] do
+    for t in [Target.classical128, .qrom128] do
+      for p in LevelRates.candidates n t do
+        IO.println (LevelRates.line n t p)
+      out.flush
+  return 0
+
 def main (args : List String) : IO UInt32 := do
   match args with
   | ["rows"] => rowsCmd
@@ -344,6 +360,8 @@ def main (args : List String) : IO UInt32 := do
   | ["hiding", a, b] => hidingCmd a.toNat! b.toNat!
   | ["hiding-rows", a, b] => hidingRowsCmd a.toNat! b.toNat!
   | ["hiding-rows-write"] => hidingRowsWriteCmd 18 39
+  | ["levels"] => levelsCmd 26 30
+  | ["levels", a, b] => levelsCmd a.toNat! b.toNat!
   | ["profile", a, b] => profileCmd a.toNat! b.toNat!
   | ["profile-rows-write", a, b] => profileRowsWriteCmd a.toNat! b.toNat!
   | ["plan-table-write"] => planTableWriteCmd
@@ -357,4 +375,4 @@ def main (args : List String) : IO UInt32 := do
     for l in PlanTable.shapeLines a.toNat! b.toNat! do IO.println l
     return 0
   | "best" :: a :: b :: t :: rate :: pows => bestCmd a.toNat! b.toNat! (parseTarget t) rate.toNat! (pows.map String.toNat!)
-  | _ => IO.eprintln "usage: cost-model rows | plan-table-write | plan-table-shapes from to | plan-table-exact | hiding [from to] | hiding-rows from to | hiding-rows-write | best from to c|q rate pow..."; return 2
+  | _ => IO.eprintln "usage: cost-model rows | plan-table-write | plan-table-shapes from to | plan-table-exact | hiding [from to] | hiding-rows from to | levels [from to] | profile from to | hiding-rows-write | best from to c|q rate pow..."; return 2
