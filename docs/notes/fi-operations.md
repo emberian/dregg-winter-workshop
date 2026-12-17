@@ -866,6 +866,12 @@ Run on the build host with elan, cargo, `anvil` and solc 0.8.30 under
 lists each operator's escrow terms: `[{"worker": signer address,
 "workerOwner": Pool5 owner root (32 bytes), "weiPerTick": "1000000000000"}]`.
 
+This redeploy waits on one fix: since 589628ab2 the ExitP prover refuses its
+own packets at the hiding screen's high-rank step, so no ExitP withdrawal can
+be proved and step 3 fails at its ExitP leg. The deposit and S03 transfer legs
+run; the hiding lane is fixing the prover without weakening the screen. Do not
+send the plan until step 3 passes whole.
+
 1. **Nonce.** `N=$(cast nonce "$DEPLOYER" --rpc-url "$RPC")` (26 on
    2026-12-17). Check: `cast nonce "$DEPLOYER" --block pending --rpc-url "$RPC"`
    is the same. Nothing is sent.
