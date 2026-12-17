@@ -172,7 +172,7 @@ export function mountNames(root: HTMLElement, path: string): () => void {
   const learnedPanel = h("section", { class: "bn-panel nm-learned", "aria-label": "What the directory learned" },
     h("header", {}, h("h2", {}, "What the directory learned")), learned);
 
-  const log = turnLog("No turns yet. Each claim and lookup is receipted here, refusals included.", 60);
+  const log = turnLog(60);
   const logPanel = h("section", { class: "bn-panel nm-log", "aria-label": "Turns" },
     h("header", {}, h("h2", {}, "Turns"), h("span", { class: "bn-label" }, "newest first")), log.el);
 

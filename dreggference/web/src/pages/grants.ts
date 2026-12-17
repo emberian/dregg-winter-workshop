@@ -27,7 +27,7 @@ const decided: Record<string, string> = {
 export function mountGrants(root: HTMLElement, path: string): () => void {
   const mark = badge("local");
   const eraPlate = plate("Era"), callsPlate = plate("Calls decided"), chainPlate = plate("Links in your chain"), leftPlate = plate("Budget left");
-  const log = turnLog("Nothing presented yet.");
+  const log = turnLog();
   let cast: Named[] = [], tools: { instance: number; name: string }[] = [], ops: { bit: number; name: string }[] = [];
   let bushel = 7, era = 0, me = 1;
   let chain: Link[] = [];
@@ -272,10 +272,10 @@ export function mountGrants(root: HTMLElement, path: string): () => void {
        "That a tag which verifies was made by its principal (TagsBind): unforgeability of the signature and collision resistance of the 50-byte digest.",
        "The tools are names. No call is executed here; the Bushel host that runs calls under these grants is shown in the recorded delegation."]),
     deeper([
-      ["#protocol/authority", "A recorded delegation", "The Bushel tab program under a grant, run in this browser"],
-      ["#agent", "The agent", "Its spending authority is an epoch grant"],
-      ["#names", "Names", "A name resolves to a principal a grant can name"],
-      ["#lab/lair", "Blind frames", "The memory the Bushel host steps under a grant"],
+      ["#protocol/authority", "A recorded delegation"],
+      ["#agent", "The agent"],
+      ["#names", "Names"],
+      ["#lab/lair", "Blind frames"],
     ])));
 
   void call({ action: "status" }).then(r => { if (r) drawChain(); });

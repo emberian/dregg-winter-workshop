@@ -20,9 +20,9 @@ export function mountFinalityPage(root: HTMLElement, capture?: string): () => vo
       ["The anchor: a beacon root, slot and time you supply for Ethereum; a private test committee for the SOL escrow; one local voter for the Solana banks.",
         "Ethereum consensus and the sync committee's honesty. Every capture is recorded: none reads live Devnet or Sepolia, and the wallet and Activity pages report finality as their RPC provider states it."]),
     deeper([
-      ["#interchain", "Interchain journeys", "The payments these captures come from"],
-      ["#protocol/interchain", "Recorded events", "Each step of the interchain runs"],
-      ["#proofs", "Proofs gallery", "Every proof artifact, checked here or recorded"],
+      ["#interchain", "Interchain journeys"],
+      ["#protocol/interchain", "Recorded events"],
+      ["#proofs", "Proofs gallery"],
     ])));
   mountFinality(tool, "sol-eth-paid", life.signal, capture ?? "mainnet");
   return () => { life.abort(); root.replaceChildren(); };
