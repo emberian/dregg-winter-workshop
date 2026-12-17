@@ -358,15 +358,16 @@ structure TxChecks where
   chal : Bool := true
   deriving DecidableEq, Repr
 
-/-- The duplex chain's lane (region `1`): `L` lanes carrying the 25-word Keccak state.
+/-- The duplex chain's lane (region `o + 1`, `o` the base of the opening's region ids): `L`
+lanes carrying the 25-word Keccak state.
 Lane `u` reads its 91-word template from public table `tbl` (keyed by `u`), reads up to 16
 absorbed words from `A`, checks constants, xors message + `0x30` + `0x80 << 56` into `st`,
 permutes via `SP.perm`, checks `O[k]` on squeezing calls, checks grinding (`out[0] & powMask = 0`)
 and sampled query words (`out[w] & bitsMask = q_i`), and hands `o` to lane `u + 1`. -/
-def txSrc (L bits powBits : Nat) (tbl : List (List (BitVec 64))) (ck : TxChecks := {}) : SemSrc :=
-    SP.regionC 1 "binpcs_transcript" 1 25 do
+def txSrc (L bits powBits : Nat) (tbl : List (List (BitVec 64))) (ck : TxChecks := {}) (o : Nat := 0) :
+    SemSrc := SP.regionC (o + 1) "binpcs_transcript" 1 25 do
   let one ← SP.const 1#64
-  let selfId ← SP.const 1#64
+  let selfId ← SP.const (BitVec.ofNat 64 (o + 1))
   let u ← SP.arg0
   let n ← SP.arg1
   let st ← (List.range 25).mapM SP.carryIn
@@ -456,13 +457,13 @@ def readWord (en base i : Nat) : SP Nat := do
   -- `mux` selects on bit 0 of the address: the cell's second word at an odd address
   SP.mux a y x
 
-/-- The query list's lane (region `2`, `OpeningEncoding.merged` only), lane `i` of `Q`, `K = arg1`:
+/-- The query list's lane (region `o + 2`, `OpeningEncoding.merged` only), lane `i` of `Q`, `K = arg1`:
 `q_i` is `s_(p_i)` with `p_i < K`; for `i < K`, `s_i < s_(i+1)` (when `i + 1 < K`) and `s_i = q_(r_i)`
 with `r_i < Q`. With `K ≤ Q` (the entry's check), every `s_j` is checked, so `s_0 < .. < s_(K-1)`
 is exactly the sorted, deduplicated set of sampled queries. -/
-def qSrc (ar : TxArena) (nq : Nat) : SemSrc := SP.region 2 "binpcs_queries" 1 do
+def qSrc (ar : TxArena) (nq : Nat) (o : Nat := 0) : SemSrc := SP.region (o + 2) "binpcs_queries" 1 do
   let one ← SP.const 1#64
-  let selfId ← SP.const 2#64
+  let selfId ← SP.const (BitVec.ofNat 64 (o + 2))
   let i ← SP.arg0
   let k ← SP.arg1
   let qc ← SP.const (BitVec.ofNat 64 nq)
@@ -500,14 +501,16 @@ def qSrc (ar : TxArena) (nq : Nat) : SemSrc := SP.region 2 "binpcs_queries" 1 do
   let r ← SP.callNext more selfId i1 k
   SP.mux more r i
 
-/-- The entry (region `0`): runs the duplex chain from either the zero sponge (`.fresh`) or the
-25-word aligned `DuplexState` at cells `sp ..` (`.bound`), then for `.merged` runs `qSrc` on the
-deduplicated query count `K ≤ Q`, then calls `more st k r` (`SemVmQueryPhase` or `pure r`). -/
+/-- The entry (region `o`): runs the duplex chain (region `o + 1`) from either the zero sponge
+(`.fresh`) or the 25-word aligned `DuplexState` at cells `sp ..` (`.bound`), then for `.merged`
+runs `qSrc` (region `o + 2`) on the deduplicated query count `K ≤ Q`, then calls `more st k r`
+(`SemVmQueryPhase` or `pure r`). A book that holds the opening's regions after regions of its own
+builds them at the base `o` where they start; a standalone book has `o = 0`. -/
 def txEntrySrc (L : Nat) (ar : TxArena) (nq : Nat) (enc : OpeningEncoding) (sp : Option Nat := none)
-    (more : List Nat → Nat → Nat → SP Nat := fun _ _ r => pure r) : SemSrc :=
-    SP.region 0 "binpcs_transcript_entry" 1 do
+    (more : List Nat → Nat → Nat → SP Nat := fun _ _ r => pure r) (o : Nat := 0) : SemSrc :=
+    SP.region o "binpcs_transcript_entry" 1 do
   let one ← SP.const 1#64
-  let txId ← SP.const 1#64
+  let txId ← SP.const (BitVec.ofNat 64 (o + 1))
   let z ← SP.const 0#64
   let lc ← SP.const (BitVec.ofNat 64 L)
   let st ← match sp with
@@ -526,7 +529,7 @@ def txEntrySrc (L : Nat) (ar : TxArena) (nq : Nat) (enc : OpeningEncoding) (sp :
     if nq = 0 then
       more st z r
     else
-      let qId ← SP.const 2#64
+      let qId ← SP.const (BitVec.ofNat 64 (o + 2))
       let kc ← SP.const (BitVec.ofNat 64 ar.kCell)
       let (k, _) ← SP.consRead one kc
       let qc ← SP.const (BitVec.ofNat 64 nq)
