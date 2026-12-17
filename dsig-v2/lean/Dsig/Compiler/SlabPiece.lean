@@ -1,4 +1,6 @@
 import Dsig.Compiler.SlabCall
+import Dsig.Compiler.SlabGadgets
+import Dsig.Tactics.StdAxioms
 import Dsig.Sheetpan.RegionSem
 
 /-!
@@ -21,6 +23,10 @@ that piece, and the loader of pieces is a loader of slab circuits.
 A `UniformRowBlock` whose words are slots of one power-of-two stride is a word region over the
 lanes of those slots: `blockRegion` with `blockRegion_holds`. That is the form in which a
 registered program carries repeated rows without writing them out.
+
+`Circuit.toPieceB c v Rs` is `toPiece` with the circuit's blocks as those word regions
+(`Circuit.blockRegions`, one slot layout per block); `toPieceB_holds`: a table satisfies it
+exactly when its segment satisfies the circuit, blocks included.
 -/
 
 namespace Dsig.Compiler.SlabCall
@@ -465,4 +471,157 @@ theorem blockRegion_holds (b : UniformRowBlock) (k s0 laneVars : Nat) {R : WRegi
     simp [hrd']
   · cases h
 
+/-! ## A circuit with blocks is a piece -/
+
+/-- The circuit's blocks as word regions over the slots `lay` gives each: `(k, s0)`, slots of
+`2 ^ k` words from slot `s0`. -/
+def Circuit.blockRegions (c : Circuit) (v : Nat) (lay : List (Nat × Nat)) : Option (List WRegion) :=
+  if lay.length = c.base.blocks.length then
+    (c.base.blocks.zip lay).mapM fun p => blockRegion p.2.1 p.2.2 (v - p.2.1) p.1
+  else none
+
+/-- `toPiece` with the word regions `Rs` after the flat rows. -/
+def Circuit.toPieceB (c : Circuit) (v : Nat) (Rs : List WRegion) : Piece :=
+  ⟨.word (c.wordRegion v) :: (Rs.map Item.word ++ ((c.calls.flatMap blockCalls).map Item.call ++
+    [.publish c.publish]))⟩
+
+/-- What `toPieceB` covers: AND rows, blocks without lookup reads, calls and public words. -/
+def embedBOk (c : Circuit) : Bool :=
+  c.base.mulRows.isEmpty && c.base.shoutReads.isEmpty && c.base.blocks.all (·.templateShoutReads.isEmpty)
+
+theorem words_words : ∀ l : List WRegion, (Piece.mk (l.map Item.word)).words = l
+  | [] => rfl
+  | r :: l => congrArg (r :: ·) (words_words l)
+
+theorem calls_words : ∀ l : List WRegion, (Piece.mk (l.map Item.word)).calls = []
+  | [] => rfl
+  | _ :: l => calls_words l
+
+theorem publishes_words : ∀ l : List WRegion, (Piece.mk (l.map Item.word)).publishes = []
+  | [] => rfl
+  | _ :: l => publishes_words l
+
+theorem toPieceB_parts (c : Circuit) (v : Nat) (Rs : List WRegion) :
+    (c.toPieceB v Rs).words = (c.toPiece v).words ++ Rs ∧ (c.toPieceB v Rs).calls = (c.toPiece v).calls ∧
+      (c.toPieceB v Rs).publishes = (c.toPiece v).publishes := by
+  have e : c.toPieceB v Rs = Piece.mk ([.word (c.wordRegion v)] ++ (Rs.map Item.word ++
+      ((c.calls.flatMap blockCalls).map Item.call ++ [.publish c.publish]))) := rfl
+  refine ⟨?_, ?_, ?_⟩
+  · rw [e, words_append, words_append, words_append, words_words, words_calls, toPiece_words]
+    simp [Piece.words]
+  · rw [e, calls_append, calls_append, calls_append, calls_words, calls_calls, toPiece_calls]
+    simp [Piece.calls]
+  · rw [e, publishes_append, publishes_append, publishes_append, publishes_words, publishes_calls,
+      toPiece_publishes]
+    simp [Piece.publishes]
+
+theorem unrollReads_nil' (b : UniformRowBlock) (h : b.templateShoutReads = []) :
+    b.unrollReads = [] := by
+  unfold UniformRowBlock.unrollReads
+  rw [h]
+  simp
+
+theorem mapM_regions (v : Nat) (seg : Nat → Seg) (tables : List ShoutTableDecl) :
+    ∀ (l : List (UniformRowBlock × Nat × Nat)) (Rs : List WRegion),
+      l.mapM (fun p => blockRegion p.2.1 p.2.2 (v - p.2.1) p.1) = some Rs →
+      ((∀ R ∈ Rs, R.Holds slabOps seg) ↔ ∀ p ∈ l, p.1.Sat tables (bits (seg 0)))
+  | [], Rs, h => by simp at h; subst h; simp
+  | p :: l, Rs, h => by
+    rw [List.mapM_cons] at h
+    cases hR : blockRegion p.2.1 p.2.2 (v - p.2.1) p.1 with
+    | none => simp [hR] at h
+    | some R =>
+    cases hRs' : l.mapM (fun p => blockRegion p.2.1 p.2.2 (v - p.2.1) p.1) with
+    | none => simp [hR, hRs'] at h
+    | some Rs' =>
+    have h' : R :: Rs' = Rs := by simpa [hR, hRs'] using h
+    subst h'
+    have ih := mapM_regions v seg tables l Rs' hRs'
+    simp only [List.mem_cons, forall_eq_or_imp]
+    rw [blockRegion_holds p.1 _ _ _ hR tables seg, ih]
+
+theorem blockRegions_holds (c : Circuit) (v : Nat) (lay : List (Nat × Nat)) (Rs : List WRegion)
+    (h : c.blockRegions v lay = some Rs) (tables : List ShoutTableDecl) (seg : Nat → Seg) :
+    (∀ R ∈ Rs, R.Holds slabOps seg) ↔ ∀ b ∈ c.base.blocks, b.Sat tables (bits (seg 0)) := by
+  unfold Circuit.blockRegions at h
+  split at h
+  · rename_i hl
+    rw [mapM_regions v seg tables _ Rs h]
+    constructor
+    · intro hz b hb
+      obtain ⟨i, hi, rfl⟩ := List.getElem_of_mem hb
+      have := hz (c.base.blocks[i], lay[i]) (by
+        rw [List.mem_iff_getElem]
+        exact ⟨i, by simp; omega, by simp [List.getElem_zip]⟩)
+      exact this
+    · intro hb p hp
+      exact hb p.1 (List.of_mem_zip hp).1
+  · cases h
+
+/-- The circuit without its blocks. -/
+def Circuit.flat (c : Circuit) : Circuit := { c with base := { c.base with blocks := [] } }
+
+theorem sat_flat (c : Circuit) (hok : embedBOk c = true) (pubIo : List (BitVec 64)) (w : Nat → BitVec 64) :
+    c.Sat pubIo w ↔ c.flat.Sat pubIo w ∧ ∀ b ∈ c.base.blocks, b.Sat [] w := by
+  unfold embedBOk at hok
+  simp only [Bool.and_eq_true, List.isEmpty_iff, List.all_eq_true] at hok
+  obtain ⟨⟨hmul, hrd⟩, hblk⟩ := hok
+  have hb : ∀ b ∈ c.base.blocks, b.Sat [] w ↔ ∀ r ∈ b.unrollAnd, r.Sat w := by
+    intro b hb'
+    rw [Dsig.Compiler.SlabGadgets.UniformRowBlock.sat_iff_unrolled b w [],
+      unrollReads_nil' b (hblk b hb')]
+    simp
+  unfold Circuit.Sat SlabCircuit.Sat Circuit.flat
+  simp only [SlabCircuit.allAndRows, SlabCircuit.allShoutReads, List.mem_append, List.mem_flatMap,
+    List.flatMap_nil, List.nil_append, hmul, hrd, List.not_mem_nil, false_imp_iff, implies_true]
+  constructor
+  · rintro ⟨⟨hl, hp, hr, _, _⟩, hc⟩
+    exact ⟨⟨⟨hl, hp, fun r h => hr r (.inr h), trivial, by simp⟩, hc⟩,
+      fun b hb' => (hb b hb').2 fun r h => hr r (.inl ⟨b, hb', h⟩)⟩
+  · rintro ⟨⟨⟨hl, hp, hr, _, _⟩, hc⟩, hbs⟩
+    refine ⟨⟨hl, hp, fun r h => ?_, trivial, fun rd h => ?_⟩, hc⟩
+    · rcases h with ⟨b, hb', h⟩ | h
+      · exact (hb b hb').1 (hbs b hb') r h
+      · exact hr r h
+    · rcases h with ⟨b, _, h⟩ | h
+      · rw [unrollReads_nil' b (hblk b ‹_›)] at h; cases h
+      · cases h
+
+/-- **A slab circuit with blocks and its piece have the same satisfying tables.** Who discharges
+`hok` and `hB`: the emitter, which writes a piece only when both checks pass; `hR` is `Agrees`. -/
+theorem toPieceB_holds (c : Circuit) (v : Nat) (lay : List (Nat × Nat)) (Rs : List WRegion)
+    (hok : embedBOk c = true) (hB : c.blockRegions v lay = some Rs) (R : Registry)
+    (hR : Agrees R c) (seg : Nat → Seg) (x : Nat → UInt64) :
+    ((c.toPieceB v Rs).WordsHold slabOps seg ∧ (c.toPieceB v Rs).Called R seg ∧
+        (c.toPieceB v Rs).Published seg x) ↔
+      c.Sat ((List.range c.base.pubIoWords.length).map fun k => (x k).toBitVec) (bits (seg 0)) := by
+  have hokf : embedOk c.flat = true := by
+    unfold embedBOk at hok
+    simp only [Bool.and_eq_true] at hok
+    simp [embedOk, Circuit.flat, hok.1.1, hok.1.2]
+  have hflat := toPiece_holds c.flat v hokf R hR seg x
+  have ep : c.flat.toPiece v = c.toPiece v := rfl
+  rw [ep, show c.flat.base.pubIoWords = c.base.pubIoWords from rfl] at hflat
+  obtain ⟨hw, hc, hp⟩ := toPieceB_parts c v Rs
+  have hwords : (c.toPieceB v Rs).WordsHold slabOps seg ↔
+      (c.toPiece v).WordsHold slabOps seg ∧ ∀ R ∈ Rs, R.Holds slabOps seg := by
+    unfold Piece.WordsHold
+    rw [hw]
+    simp only [List.mem_append]
+    constructor
+    · intro h; exact ⟨fun r hr => h r (.inl hr), fun r hr => h r (.inr hr)⟩
+    · rintro ⟨h1, h2⟩ r (hr | hr)
+      · exact h1 r hr
+      · exact h2 r hr
+  have hcall : (c.toPieceB v Rs).Called R seg ↔ (c.toPiece v).Called R seg := by
+    unfold Piece.Called; rw [hc]
+  have hpub : (c.toPieceB v Rs).Published seg x ↔ (c.toPiece v).Published seg x := by
+    unfold Piece.Published; rw [hp]
+  rw [hwords, hcall, hpub, sat_flat c hok, ← hflat, blockRegions_holds c v lay Rs hB [] seg]
+  constructor
+  · rintro ⟨⟨a, b⟩, d, e⟩; exact ⟨⟨a, d, e⟩, b⟩
+  · rintro ⟨⟨a, d, e⟩, b⟩; exact ⟨⟨a, b⟩, d, e⟩
+
 end Dsig.Compiler.SlabCall
+
+#assert_std_axioms Dsig.Compiler.SlabCall.toPieceB_holds Dsig.Compiler.SlabCall.toPiece_holds
