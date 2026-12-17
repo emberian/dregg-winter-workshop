@@ -1,6 +1,6 @@
 // The explorer Wasm is shared by both checks. Only claims need the D12
 // circuit. Files stay local and each selection gets fresh Wasm memory.
-import circuitUrl from "../../../crates/dreggference-wire/artifacts/pool5_payword_d12_s16.wprg.gz?url";
+import circuitUrl from "../../../crates/dreggference-wire/artifacts/pool5_payword_banked_d12_s16.slbc.gz?url";
 import { bytesToHex } from "@noble/hashes/utils.js";
 
 async function asset(url: string) {
@@ -14,17 +14,12 @@ async function key() {
   // gzip. Pin either representation before passing it to the verifier.
   const bytes = await asset(circuitUrl);
   const digest = bytesToHex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
-  let circuit: Uint8Array;
-  if (digest === "364053a3417e04d170b208945eafbe7c31a7e2bc07938660aa6eaf06502adf69") {
+  if (digest === "74eb013b44738afc879a9a26a8ae3ca78a6145924d57f443ebc310d2532960df") {
     const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
-    circuit = new Uint8Array(await new Response(stream).arrayBuffer());
-  } else if (digest === "101bcac940f48ed6443e27242a3e63a6d28fac379823408b674f0c20037f8537") {
-    circuit = new Uint8Array(bytes);
+    return new Uint8Array(await new Response(stream).arrayBuffer());
+  } else if (digest === "7f32985c23f54fa8ccae5d9ab4320fac29d88bfc41cfb825732996fe7f6872ee") {
+    return new Uint8Array(bytes);
   } else throw Error();
-  const payload = new Uint8Array(circuit.length + 8);
-  new DataView(payload.buffer).setUint32(0, circuit.length, true);
-  payload.set(circuit, 4);
-  return payload;
 }
 
 let modulePromise: Promise<WebAssembly.Module> | undefined;

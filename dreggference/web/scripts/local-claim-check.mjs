@@ -9,10 +9,8 @@ const files = process.argv.slice(2);
 assert(files.length, "Pass one or more claim.bin or timeout-claim.bin files");
 const read = path => readFileSync(new URL(path, import.meta.url));
 const wasm = read("../public/dregg_explorer.wasm");
-const circuit = gunzipSync(read("../../crates/dreggference-wire/artifacts/pool5_payword_d12_s16.wprg.gz"));
-const vk = Buffer.alloc(circuit.length + 8);
-vk.writeUInt32LE(circuit.length);
-circuit.copy(vk, 4);
+// The raw SLBC of the banked D12 PayWord key; the verifier lowers it and pins its hash.
+const vk = gunzipSync(read("../../crates/dreggference-wire/artifacts/pool5_payword_banked_d12_s16.slbc.gz"));
 const { instance: { exports: api } } = await WebAssembly.instantiate(wasm);
 function put(...parts) {
   const bytes = Buffer.concat(parts);
@@ -54,7 +52,7 @@ for (const path of files) {
   }
   other.set(keccak_256(Buffer.concat([Buffer.from([1, 0]), keccak_256(io)])), 240);
   assert(verify(other) > 0, "Proof did not bind the supplied statement");
-  // Native whole-payload key digest must still fail the SBF entry point.
+  // The receipt entry point takes a lowered key payload, never the raw SLBC.
   put(Buffer.from("PQVERF02"), b.subarray(208, 275), Buffer.alloc(1), b.subarray(275, 279), vk, b.subarray(279, end));
   assert.equal(api.verify(), -3);
   console.log("Verified local D12", b[168] ? "timeout" : "payment", b.length - end === 2130 ? "single" : "paired");
