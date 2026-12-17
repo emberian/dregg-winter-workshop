@@ -6,8 +6,9 @@ import Dsig.Verifier.WiringCSound
 
 `Dsig.Verifier.ClaimBatchC` is the scalar code `dsig-slab` links; its operations act on handles.
 Here they act on a field `F` itself (`Model`, as in `Dsig.Verifier.WiringCSound`): the field
-operations, the zero test as equality with zero, the coordinates of a point, `eq` as `eqVec` of
-the coordinates it names, the words of the layout. That the Rust operations compute these
+operations, a zero test that answers true only for zero (`Env.isZ`, so every theorem holds for
+the Rust's `cb_is_zero` and for the recording instance's constant `false`), the coordinates of
+a point, `eq` as `eqVec` of the coordinates it names, the words of the layout. That the Rust operations compute these
 (products and sums of `GF(2^320)`, tables of `eq`) is outside the proof, as in `WiringCSound`.
 
 * `decode`: the layout's words as a `ClaimBatchSpec.Shape`, read where the code reads them.
@@ -54,7 +55,7 @@ noncomputable instance instModel (env : Env F) : ClaimBatchC.Ops (Model env) (Li
   push t h := t ++ [(h : F)]
   get t i := t.getD i.toNat (zero : F)
   len t := UInt64.ofNat t.length
-  isZero v := @decide ((v : F) = (CommRingOps.zero : F)) (Classical.propDecidable _)
+  isZero v := env.isZ v
 
 /-- Coordinate `i` of the model's point. -/
 def cx (env : Env F) (i : UInt64) : F := env.x.getD i.toNat zero
@@ -73,9 +74,8 @@ variable {env : Env F}
 @[simp] theorem word_def (i : UInt64) : ClaimBatchC.Ops.word (Model env) i = env.w i := rfl
 @[simp] theorem push_def (t : List F) (h : Model env) : ClaimBatchC.Ops.push t h = t ++ [(h : F)] := rfl
 
-theorem isZero_iff (a : Model env) : ClaimBatchC.Ops.isZero a = true ↔ (a : F) = zero := by
-  show @decide _ (Classical.propDecidable _) = true ↔ _
-  exact @decide_eq_true_iff _ (Classical.propDecidable _)
+/-- The zero test's contract: true only for zero (`Env.isZ_ok`). -/
+theorem isZero_ok (a : Model env) (h : ClaimBatchC.Ops.isZero a = true) : (a : F) = zero := env.isZ_ok a h
 
 @[simp] theorem eqBit_def (a : Model env) (b : Bool) :
     (ClaimBatchC.eqBit a b : Model env) = (if b then (a : F) else add one a) := by
@@ -253,7 +253,7 @@ theorem eqGo_eq (b n k j : UInt64) (acc : Model env) (hj : j ≤ n) (hn : n.toNa
   | case1 j acc h hz =>
     rw [eqGo, dite_eq_left_of_eq_true (eq_true h)]
     simp only [hz, ↓reduceIte]
-    rw [(isZero_iff acc).1 hz, zero_mul]
+    rw [isZero_ok acc hz, zero_mul]
   | case2 j acc h hz ih =>
     have hjn := UInt64.lt_iff_toNat_lt.1 h
     rw [eqGo, dite_eq_left_of_eq_true (eq_true h)]
@@ -394,7 +394,7 @@ theorem axesFrom_succ (w : UInt64 → UInt64) (k m : Nat) :
 theorem ite_isZero (a : Model env) (x y : F) (h : (a : F) = zero → x = y) :
     (if ClaimBatchC.Ops.isZero a = true then x else y) = y := by
   by_cases hz : ClaimBatchC.Ops.isZero a = true
-  · simp only [hz, ↓reduceIte]; exact h ((isZero_iff a).1 hz)
+  · simp only [hz, ↓reduceIte]; exact h (isZero_ok a hz)
   · simp only [hz, Bool.false_eq_true, ↓reduceIte]
 
 theorem axes_head (k kEnd : UInt64) (h : k < kEnd) :
