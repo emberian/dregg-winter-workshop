@@ -1,7 +1,7 @@
 //! Cold local collection. The worker never opens the buyer journal, model or
 //! result. Supply the independently retained funded pin and acknowledged tick.
 //! The host orders one directory. A copied ledger has no independent finality.
-use super::{codec, escrow, LiveLease, PaidWorker, Result, QUOTE};
+use super::{codec, escrow, LiveLease, PaidWorker, Result, quote};
 use dreggference_sdk::{
     dreggfi_router::{
         ledger::MAX_LEDGER_BYTES, local_market::LocalMarket, ChainShieldedPool as Pool,
@@ -25,6 +25,16 @@ pub(super) fn retain(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// The channel expiry the buyer chose when it wrote this order's tender. The
+/// opening binds it: `codec::read_opening` rebuilds the funded leaf from it.
+pub(super) const EXPIRY: &str = "expiry.slot";
+pub(super) fn expiry(dir: &Path) -> Result<u64> {
+    let bytes: [u8; 8] = read(&dir.join(EXPIRY), 8)?
+        .try_into()
+        .map_err(|_| "invalid order expiry record")?;
+    Ok(u64::from_le_bytes(bytes))
+}
+use dreggference_node::paid_service::r1::PILOT_EXPIRY;
 pub(super) fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
     if !path.symlink_metadata()?.is_file() {
         return Err("expected a regular file".into());
@@ -68,11 +78,13 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     let [mode, dir, cap, rate, tick, trusted] = args else {
         return Err("expected (--collect | --balance | --recover-balance) DIR CAPACITY PRICE EXPECTED_TICK FUNDED_PIN or --timeout DIR CAPACITY PRICE SLOT FUNDED_PIN".into());
     };
-    let timeout = mode == "--timeout";
-    let (tick, slot) = if timeout {
-        (0u32, tick.parse::<u64>()?)
+    // A timeout names the slot the caller observed. That tells a manual clock
+    // the network has reached it. A chain clock takes it only once the
+    // cluster has, and the refund is then proved at the cluster's slot.
+    let (tick, slot) = if mode == "--timeout" {
+        (0u32, super::net().clock()?.tell(tick.parse::<u64>()?)?)
     } else {
-        (tick.parse::<u32>()?, 450)
+        (tick.parse::<u32>()?, 0)
     };
     let dir = Path::new(dir);
     let pin: [u8; 32] = bs58::decode(trusted)
@@ -92,7 +104,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     let _service_lock = lock(dir)?;
     let ledger = read(&dir.join("funded.bin"), MAX_LEDGER_BYTES)?;
     let pool = Pool::reopen_ledger(&ledger, pin)?;
-    let (opening, terms) = codec::read_opening(dir, cap.parse()?, rate.parse()?, 500)?;
+    let (opening, terms) = codec::read_opening(dir, cap.parse()?, rate.parse()?, expiry(dir)?)?;
     let index = u64::from(opening.index);
     if (mode == "--collect" && tick == 0)
         || u64::from(tick) > terms.max_ticks
@@ -107,7 +119,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     let due = u64::from(tick)
         .checked_mul(terms.unit_price)
         .ok_or("earnings overflow")?;
-    let channel = terms.channel_note(QUOTE, amount, &opening.secret, opening.salt);
+    let channel = terms.channel_note(quote(), amount, &opening.secret, opening.salt);
     if pool.live_payword_leaf(&terms, &channel, index, &opening.secret)
         != Some(channel.commitment())
         || pool.pool_scope() != opening.scope
@@ -205,11 +217,11 @@ pub(super) fn encrypted_balance(dir: &Path, authority: &Path, retained: bool) ->
         .try_into()
         .map_err(|_| "wrong encrypted funding pin length")?;
     let pool = market.snapshot(original)?;
-    let (opening, terms) = codec::read_opening(dir, 5, 2, 500)?;
+    let (opening, terms) = codec::read_opening(dir, 5, 2, PILOT_EXPIRY)?;
     let amount = terms
         .registered_amount()
         .map_err(|_| "invalid private reservation")?;
-    let channel = terms.channel_note(QUOTE, amount, &opening.secret, opening.salt);
+    let channel = terms.channel_note(quote(), amount, &opening.secret, opening.salt);
     let idx = opening.index.into();
     let leaf = pool
         .live_payword_leaf(&terms, &channel, idx, &opening.secret)
@@ -292,17 +304,17 @@ pub(crate) fn refund_idle_r1(initial: &Path, root: &Path) -> Result<()> {
     let nf: Word = pin[32..].try_into()?;
     let market = LocalMarket::open(root)?;
     let pool = market.snapshot(funded)?;
-    let (opening, terms) = codec::read_opening(&buyer, 5, 2, 500)?;
+    let (opening, terms) = codec::read_opening(&buyer, 5, 2, PILOT_EXPIRY)?;
     let amount = terms
         .registered_amount()
         .map_err(|_| "wrong R1 reservation")?;
-    let channel = terms.channel_note(QUOTE, amount, &opening.secret, opening.salt);
+    let channel = terms.channel_note(quote(), amount, &opening.secret, opening.salt);
     let index = u64::from(opening.index);
     let leaf = channel.commitment();
     if terms.payer_refund_owner_root != escrow::buyer_root()?
         || pool.current_root() != opening.root
         || pool.tree().len() != opening.first
-        || opening.scope != dreggference_wire::pool5::pool5_scope(&[1; 32], &[2; 32], &[3; 32])
+        || opening.scope != super::net().scope()
         || pool5_nullifier(
             &terms.channel_key(&opening.secret),
             &leaf,
@@ -329,7 +341,7 @@ pub(crate) fn refund_idle_r1(initial: &Path, root: &Path) -> Result<()> {
     let live = market.pool().ok_or("empty R1 market")?;
     let (terminal, market, opening) = if watch.plan(live, ADMISSION)? == WatchAction::Closed {
         let refund = terms
-            .payer_refund_note(QUOTE, amount, opening.salt)
+            .payer_refund_note(quote(), amount, opening.salt)
             .commitment();
         (refund_receipt(&market, nf, refund)?.1, market, opening)
     } else {
@@ -360,7 +372,7 @@ pub(crate) fn refund_idle_r1(initial: &Path, root: &Path) -> Result<()> {
         };
         let terminal = order.timeout(slot, Some(market), || Ok(Some(LocalMarket::open(root)?)))?;
         let market = LocalMarket::open(root)?;
-        let (opening, restored) = codec::read_opening(&buyer, 5, 2, 500)?;
+        let (opening, restored) = codec::read_opening(&buyer, 5, 2, PILOT_EXPIRY)?;
         if restored != terms || opening.root != pool.current_root() {
             return Err("R1 opening changed during settlement".into());
         }
@@ -390,7 +402,7 @@ type Word = [u8; 32];
 // head so single-output discovery hints match the anticipated append index.
 fn refresh(opening: &mut escrow::Opening, terms: Terms, pool: &Pool) -> Result<()> {
     let amount = terms.registered_amount().map_err(|_| "invalid capacity")?;
-    let note = terms.channel_note(QUOTE, amount, &opening.secret, opening.salt);
+    let note = terms.channel_note(quote(), amount, &opening.secret, opening.salt);
     if pool.pool_scope() != opening.scope
         || pool.live_payword_leaf(&terms, &note, opening.index.into(), &opening.secret)
             != Some(note.commitment())
@@ -454,7 +466,7 @@ fn refund_receipt(market: &LocalMarket, nf: Word, expected: Word) -> Result<(Vec
     let before = market.snapshot(prior)?;
     let pool = market.snapshot(pin)?;
     if pool.leaf_commitment(before.tree().len().into()) != Some(expected)
-        || before.vault_balance(&QUOTE) != pool.vault_balance(&QUOTE)
+        || before.vault_balance(&quote()) != pool.vault_balance(&quote())
     {
         return Err("a different close already consumed this channel".into());
     }
@@ -484,7 +496,7 @@ fn timeout_claim(
             || claim.stmt.expiry_slot != terms.expiry_slot
             || claim.stmt.payer_refund_cm
                 != terms
-                    .payer_refund_note(QUOTE, amount, opening.salt)
+                    .payer_refund_note(quote(), amount, opening.salt)
                     .commitment()
             || claim.stmt.settle_mode
                 != dreggference_wire::pool5_payword::PAYWORD_SETTLE_MODE_REFUND
@@ -547,7 +559,7 @@ impl Order<'_> {
             .registered_amount()
             .map_err(|_| "invalid reservation")?;
         let refund = terms
-            .payer_refund_note(QUOTE, amount, opening.salt)
+            .payer_refund_note(quote(), amount, opening.salt)
             .commitment();
         let mut original = Some(opening);
         let mut local = Some(pool);
@@ -705,12 +717,12 @@ impl Order<'_> {
         let lease = LiveLease::admit_local(
             &pool,
             opening.scope,
-            QUOTE,
+            quote(),
             index,
             terms,
             opening.secret,
             opening.salt,
-            450,
+            super::net().fresh()?,
         )?;
         let leaf = pool
             .leaf_commitment(index)
@@ -823,7 +835,7 @@ impl Order<'_> {
             nf,
         } = self;
         let index = u64::from(opening.index);
-        let channel = terms.channel_note(QUOTE, amount, &opening.secret, opening.salt);
+        let channel = terms.channel_note(quote(), amount, &opening.secret, opening.salt);
         let status = if retained {
             if tick == 0 || market.is_none() {
                 return Err("retained collection requires a positive tick and ordered host".into());
@@ -849,8 +861,8 @@ impl Order<'_> {
             if after.chain() != pool.chain()
                 || before.is_nullifier_spent(&nf)
                 || !after.is_nullifier_spent(&nf)
-                || after.vault_balance(&QUOTE).checked_add(due)
-                    != Some(before.vault_balance(&QUOTE))
+                || after.vault_balance(&quote()).checked_add(due)
+                    != Some(before.vault_balance(&quote()))
             {
                 return Err("wrong withdrawal ledger".into());
             }
@@ -904,7 +916,7 @@ impl Order<'_> {
             .iter()
             .find(|n| n.leaf_idx == index + 1)
             .ok_or("missing buyer change")?;
-        if note.note.asset_id != QUOTE
+        if note.note.asset_id != quote()
             || note.leaf_idx != index + 1
             || closed.is_nullifier_spent(&note.nullifier)
         {
@@ -974,7 +986,7 @@ mod tests {
         codec::provision(order.path(), bank.opening()?, terms)?;
         let restore = || codec::read_opening(order.path(), 3, 4, 500).map(|pair| pair.0);
         let opening = restore()?;
-        let channel = terms.channel_note(QUOTE, 12, &opening.secret, opening.salt);
+        let channel = terms.channel_note(quote(), 12, &opening.secret, opening.salt);
         let nf = pool5_nullifier(
             &terms.channel_key(&opening.secret),
             &channel.commitment(),
@@ -990,7 +1002,7 @@ mod tests {
         // This deposit belongs to a different participant and changes
         // both the append location and vault total before timeout.
         let insert = |pool: &mut Pool, id: u8| {
-            pool.deposit_note(DrgPool5Note::standard(QUOTE, 7, [id; 32], [id; 24]))
+            pool.deposit_note(DrgPool5Note::standard(quote(), 7, [id; 32], [id; 24]))
                 .map_err(|e| format!("{e:?}"))
         };
         let saved = timeout_claim(order.path(), &host, opening, terms, nf)?;
@@ -1015,7 +1027,7 @@ mod tests {
         for id in 1..dreggference_wire::pool5::POOL5_RECENT_ROOTS_CAP {
             let mut salt = [0u8; 24];
             salt[..8].copy_from_slice(&(id as u64).to_le_bytes());
-            host.deposit_note(DrgPool5Note::standard(QUOTE, 1, [91; 32], salt))
+            host.deposit_note(DrgPool5Note::standard(quote(), 1, [91; 32], salt))
                 .map_err(|e| format!("{e:?}"))?;
         }
         let prior = market.commit(host.clone())?;
@@ -1049,8 +1061,8 @@ mod tests {
         assert_eq!(market.predecessor(terminal)?, Some(prior));
         assert_eq!(market.pin(), Some(current));
         assert_eq!(
-            Pool::reopen_ledger(&bytes, pin)?.vault_balance(&QUOTE),
-            market.snapshot(prior)?.vault_balance(&QUOTE)
+            Pool::reopen_ledger(&bytes, pin)?.vault_balance(&quote()),
+            market.snapshot(prior)?.vault_balance(&quote())
         );
         assert!(refund_receipt(&market, claim.stmt.nf, [0; 32]).is_err());
         retain(order.path(), "renewed.pin", &prior)?;
@@ -1147,14 +1159,14 @@ mod tests {
                 &read(&dir.path().join("withdrawn.bin"), MAX_LEDGER_BYTES)?,
                 output.stdout.try_into().map_err(|_| "wrong pin length")?,
             )?;
-            assert_eq!(terminal.vault_balance(&QUOTE), 236);
+            assert_eq!(terminal.vault_balance(&quote()), 236);
         }
         assert_eq!(bank.apply_claim(terms, 2, claim)?, (14, 126));
         assert!(bank.apply_claim(terms, 2, codec::parse(&bytes)?).is_err());
         assert!(LiveLease::admit_local(
             bank.funded_pool(),
             scope,
-            QUOTE,
+            quote(),
             index.into(),
             terms,
             secret,

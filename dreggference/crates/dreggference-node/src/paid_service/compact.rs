@@ -11,7 +11,7 @@ const QUOTE: [u8; 32] = [9; 32];
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// Public settlement fields plus the worker's independently held authority.
-/// Uses the workshop's D12 domain, expiry and fixed payout destination.
+/// Uses the workshop's D12 domain and fixed payout destination.
 pub struct Delivery<'a> {
     pub stmt: &'a Pool5PayWordSettlePublic,
     pub proof: &'a ProvedSlab,
@@ -20,6 +20,8 @@ pub struct Delivery<'a> {
     pub tier: SolanaSecurityTier,
     /// Independently checked funded amount, in quote base units.
     pub reserved: u64,
+    /// Channel expiry from the worker's own retained reservation.
+    pub expiry: u64,
 }
 
 use dreggference_sdk::dreggfi_router::{draw_os_bytes, ChainDomain};
@@ -69,7 +71,7 @@ fn check_claim(
         || (due < claim.reserved) != (count == 2)
         || due == 0
         || s.pool_scope != scope
-        || s.expiry_slot != 500
+        || s.expiry_slot != claim.expiry
         || s.settle_mode != PAYWORD_SETTLE_MODE_TICKS
         || s.payee_proceeds_cm == [0; 32]
         || paths.len() != count
@@ -77,7 +79,9 @@ fn check_claim(
     {
         return Err("unexpected compact payout terms".into());
     }
-    s.check_onchain_invariants(450)
+    // A positive claim is admissible at any slot before the channel expiry.
+    // The ledger that ordered this one applied that gate at its own slot.
+    s.check_onchain_invariants(claim.expiry.saturating_sub(1))
         .map_err(|e| format!("claim invariants: {e:?}"))?;
     let cms = [s.payee_proceeds_cm, s.payer_refund_cm];
     for (i, path) in paths.iter().enumerate() {
@@ -98,7 +102,7 @@ fn check_claim(
         &[1; 32],
         &[3; 32],
         &scope,
-        500,
+        claim.expiry,
         PAYWORD_SETTLE_MODE_TICKS,
         &[79; 32],
         &[80; 32],

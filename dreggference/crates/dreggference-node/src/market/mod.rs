@@ -1,5 +1,12 @@
 //! Registered-model purchase funded by a local D12 auction.
 //! No live transactions. Independent replay, signatures and meter are real.
+//!
+//! The network this process runs on (Pool5 scope, quote asset, clock, schedule
+//! and operator roster) is one `dreggference_node::market_network::Deployment`,
+//! selected once in `main`. Every slot a record carries is read from its clock
+//! and derived by its schedule. A tender's deadline is chosen once, when the
+//! buyer writes the tender, and every later check reads it from the signed
+//! tender or channel terms.
 mod access;
 mod audit;
 mod audit_rpc;
@@ -24,6 +31,29 @@ mod capacity;
 mod close;
 pub(crate) use close::refund_idle_r1;
 use dreggference_sdk::dreggfi_router::local_market::LocalMarket;
+/// The network selected at startup. `main` reports an invalid description
+/// before any command runs, so the selection cannot fail here.
+fn net() -> &'static Deployment {
+    market_network::current().expect("market-node selects its network before dispatch")
+}
+/// The quote asset of every channel on this network.
+fn quote() -> [u8; 32] {
+    net().asset
+}
+/// Advance the buyer's order authority to the network slot before it issues
+/// or checks a statement dated at that slot. No request of a live lease may
+/// lapse on the way: its only expiry is the channel's own.
+fn advance(portal: &mut AnchorPortalHost, now: u64) -> Result<()> {
+    if now > portal.current_era()
+        && !portal
+            .advance_era(now)
+            .map_err(|e| format!("advance buyer authority: {e:?}"))?
+            .is_empty()
+    {
+        return Err("a buyer request expired before the network slot".into());
+    }
+    Ok(())
+}
 fn require_market() -> Result<()> {
     if std::env::var_os("DREGG_MARKET_ROOT").is_none() {
         return Err("set DREGG_MARKET_ROOT to the shared private ledger directory".into());
@@ -51,12 +81,12 @@ fn check_head(
         LiveLease::admit_local(
             pool,
             original.pool_scope(),
-            QUOTE,
+            quote(),
             index,
             terms,
             secret,
             salt,
-            20,
+            net().fresh()?,
         )?;
     }
     Ok(())
@@ -83,6 +113,11 @@ mod codec;
 pub(crate) mod escrow;
 use dreggference_sdk::dreggfi_router::draw_os_bytes;
 use dsig_solana_wire::pcs::SolanaSecurityTier;
+/// The quote asset of the workshop auction fixture. The included `escrow` and
+/// `codec` files read it by this name: they mint the buyer's units in the
+/// ordered local ledger and open its notes. The market reads the asset of its
+/// network through [`quote`], so a network with another asset cannot be funded
+/// by the fixture and fails at the first leaf comparison.
 const QUOTE: [u8; 32] = [9; 32];
 fn tier() -> SolanaSecurityTier {
     if std::env::var("DREGG_AUCTION_TIER").as_deref() == Ok("Standard128") {
@@ -100,6 +135,7 @@ mod observer {
 }
 use dreggference_node::{
     bonsai_engine::meter::{InferencePolicy, WorkerJournal},
+    market_network::{self, Deployment},
     paid_service::{
         purchase::{Purchase, PurchaseRequest, ServingWorker},
         session::SessionChallenge,
@@ -120,6 +156,27 @@ use panzk_zkvm::{anchor_powercall::AnchorPortalHost, captp_vat::MembraneRegistry
 use std::os::unix::fs::DirBuilderExt;
 use std::{error::Error, path::PathBuf};
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+static REGISTRATION: std::sync::OnceLock<dreggference_node::paid_service::Registration> =
+    std::sync::OnceLock::new();
+/// The model this process serves or replays: `market.model` of the network
+/// description named by DREGG_NETWORK, or the registered 2B without one.
+/// MODEL is the pinned file for a registered model and `-` for the
+/// synthetic model of a local stack.
+fn open_model(path: &str) -> Result<PaidModel> {
+    let choice = dreggference_node::network::Model::from_env()?;
+    let model = PaidModel::open(&choice, std::path::Path::new(path))?;
+    let _ = REGISTRATION.set(model.registration());
+    Ok(model)
+}
+/// The same selection for commands that check records without the weights.
+fn registration() -> Result<dreggference_node::paid_service::Registration> {
+    if let Some(known) = REGISTRATION.get() {
+        return Ok(*known);
+    }
+    let choice = dreggference_node::network::Model::from_env()?;
+    let known = dreggference_node::paid_service::Registration::of(&choice)?;
+    Ok(*REGISTRATION.get_or_init(|| known))
+}
 fn signed_replay() -> bool {
     std::env::var("DREGG_INFERENCE_PROFILE").as_deref() == Ok("signed-replay")
 }
@@ -136,8 +193,10 @@ fn policy_digest() -> [u8; 32] {
     }
     workshop::policy_digest(tier().tag())
 }
+/// The buyer reads its clock once here. The resulting expiry is the tender
+/// deadline and the channel expiry of every record this order signs.
 fn parse_order(args: &[String], network: bool) -> Result<PurchaseRequest> {
-    let scope = dreggference_wire::pool5::pool5_scope(&[1; 32], &[2; 32], &[3; 32]);
+    let scope = net().scope();
     let mut request = PurchaseRequest {
         prompt: args[3]
             .split(",")
@@ -148,9 +207,9 @@ fn parse_order(args: &[String], network: bool) -> Result<PurchaseRequest> {
         max_ticks: args[5].parse()?,
         unit_price: args[6].parse()?,
         budget: args[7].parse()?,
-        expiry_slot: 500,
+        expiry_slot: net().schedule.deadline(net().now()?)?,
         scope,
-        asset: QUOTE,
+        asset: quote(),
         worker: escrow::worker_root()?,
         buyer: escrow::buyer_root()?,
     };
@@ -359,7 +418,7 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
     } else {
         Some(parse_order(&args, network)?)
     };
-    let model = PaidModel::load(std::path::Path::new(&args[1]))?;
+    let model = open_model(&args[1])?;
     let verifier = model.verifier()?;
     let dir = PathBuf::from(&args[2]);
     if network || restart {
@@ -375,10 +434,10 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
         let key = access::PendingKey::new()?;
         let mandate = mandate::Pending::issue(&key, request, Some(std::path::Path::new(&args[8])))?;
         let plan = verifier.plan_digest();
-        if plan != workshop::BONSAI_PLAN {
+        if plan != model.registration().plan {
             return Err("buyer model differs from registered quote plan".into());
         }
-        let tender = quotes::request(key.id(), plan, request.buyer);
+        let tender = quotes::request(key.id(), plan, request.buyer, request.expiry_slot);
         let policy = quotes::policy(request.max_ticks, request.unit_price, request.budget)?;
         let bids = quotes::discover(std::path::Path::new(&args[8]), tender, policy)?;
         Some((key, mandate, bids))
@@ -456,7 +515,8 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
             mandate = mandate::Pending::issue(&key, &request, None)?;
             let id = key.id();
             drop(key);
-            let tender = quotes::request(id, verifier.plan_digest(), request.buyer);
+            let tender =
+                quotes::request(id, verifier.plan_digest(), request.buyer, request.expiry_slot);
             let policy = BuyerPolicy {
                 ticks: request.max_ticks,
                 cap: request.budget,
@@ -465,13 +525,14 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
                 switch_cost: 0,
             };
             let operator = ReceiptPqKey::from_xi(&[61; 32]);
+            let ready_at = net().now()?;
             let bid = Offer {
                 request: tender,
                 payee: request.worker,
                 unit_price: request.unit_price,
                 capacity: request.max_ticks,
-                ready_at: 20,
-                slots_per_tick: 1,
+                ready_at,
+                slots_per_tick: net().schedule.slots_per_tick,
             }
             .sign(*operator.pk(), |m, c| operator.sign_message(m, c))?;
             let plan = Market::default().award(
@@ -482,7 +543,7 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
                     payee: request.worker,
                 }],
                 std::slice::from_ref(&bid),
-                20,
+                net().schedule.service_start(ready_at)?,
             )?;
             local_key = Some(operator);
             vec![(None, plan, bid)]
@@ -508,7 +569,7 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
             let secret = draw_os_bytes().map_err(|e| format!("{e:?}"))?;
             let salt = draw_os_bytes().map_err(|e| format!("{e:?}"))?;
             let leaf = terms
-                .channel_note(QUOTE, reserved, &secret, salt)
+                .channel_note(quote(), reserved, &secret, salt)
                 .commitment();
             let reservation = ReservationRequest::new(
                 &plan,
@@ -518,7 +579,7 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
                     offer: &bid,
                     terms,
                     leaf,
-                    activate_before: 21,
+                    activate_before: net().schedule.activate_before(bid.offer.ready_at)?,
                 },
             )?;
             mandate.check(&request, &reservation, socket.as_deref())?;
@@ -528,7 +589,7 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
                 None
             };
             let acceptance = if let Some(path) = &socket {
-                match directory::reserve(path, &reservation) {
+                match directory::reserve(net(), path, &reservation) {
                     Ok(sig) => sig,
                     Err(e) => {
                         eprintln!(
@@ -539,14 +600,15 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
                     }
                 }
             } else {
-                let digest = plan.reservation_digest(0, &reservation.reservation(), 20)?;
+                let digest =
+                    plan.reservation_digest(0, &reservation.reservation(), net().now()?)?;
                 local_key
                     .as_ref()
                     .unwrap()
                     .sign_message(&digest, RESERVATION_DOMAIN)
                     .ok_or("reservation signature failed")?
             };
-            plan.verify_reservations(&[reservation.reservation()], &[acceptance], 20)?;
+            plan.verify_reservations(&[reservation.reservation()], &[acceptance], net().now()?)?;
             selected = Some((
                 candidate,
                 socket,
@@ -620,18 +682,20 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
         let lease = LiveLease::admit_local(
             bank.funded_pool(),
             request.scope,
-            QUOTE,
+            quote(),
             opening.index.into(),
             terms,
             secret,
             salt,
-            20,
+            // Funding proves for a while. Observe the lease at a fresh slot.
+            net().fresh()?,
         )?;
         if bank.live_leaf(terms)? != leaf {
             return Err("funding changed accepted leaf".into());
         }
         let refund_descriptor = opening.buyer.clone();
         codec::provision(&dir, opening, terms)?;
+        close::retain(&dir, close::EXPIRY, &terms.expiry_slot.to_le_bytes())?;
         let (ledger, pin) = bank.funded_pool().export_ledger()?;
         close::retain(&dir, "funded.bin", &ledger)?;
         let records = if let Some(path) = &socket {
@@ -702,13 +766,14 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
     };
     let terms = reservation.terms;
     let session_nonce = draw_os_bytes::<32>().map_err(|e| format!("{e:?}"))?;
-    let fresh_challenge = |counter: u64| {
-        SessionChallenge::for_lease(
+    // Every challenge is dated at the buyer's network slot as it reads then.
+    let fresh_challenge = |counter: u64, now: u64| {
+        SessionChallenge::issue(
             &reservation,
             &acceptance,
             &lease,
-            20,
-            20,
+            &net().schedule,
+            now,
             sha256(&[b"local session", &session_nonce, &counter.to_le_bytes()]),
         )
     };
@@ -764,12 +829,12 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         let mut delay = std::time::Duration::from_millis(200);
         loop {
-            let challenge = SessionChallenge::for_lease(
+            let challenge = SessionChallenge::issue(
                 &reservation,
                 &acceptance,
                 &lease,
-                20,
-                20,
+                &net().schedule,
+                net().now()?,
                 sha256(&[
                     &session_nonce,
                     &u64::to_le_bytes(counter),
@@ -838,7 +903,7 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
             );
         } else {
             purchase = draft.ok_or("missing purchase")?;
-            purchase.bind(&lease, &session, 20)?;
+            purchase.bind(&lease, &session, net().now()?)?;
             let mut tracked =
                 ControllerHistory::new(&policy, request.scope, terms).map_err(|e| e.to_string())?;
             let (record, inner) = purchase.checkpoint(&policy, &mut tracked, &[51; 32])?;
@@ -850,10 +915,11 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
         purchase = draft.ok_or("missing local purchase")?;
         let operator = local_key.take().unwrap();
         let wrong_operator = ReceiptPqKey::from_xi(&[62; 32]);
-        let challenge = fresh_challenge(1)?;
+        let now = net().now()?;
+        let challenge = fresh_challenge(1, now)?;
         let response = challenge.answer(&operator)?;
-        let session = challenge.verify(&response, 20)?;
-        purchase.bind(&lease, &session, 20)?;
+        let session = challenge.verify(&response, now)?;
+        purchase.bind(&lease, &session, now)?;
         let journal = dir.join("worker");
         let cache = args
             .get(8)
@@ -870,8 +936,9 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
             &cache,
         )?
         .with_session_key(wrong_operator);
+        advance(policy.portal, now)?;
         if purchase
-            .execute_next(&mut policy, &mut worker, fresh_challenge(2)?)
+            .execute_next(&mut policy, &mut worker, fresh_challenge(2, now)?)
             .is_ok()
             || !purchase.tokens().is_empty()
         {
@@ -892,11 +959,15 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
             Some(peer) => peer.as_mut(),
             None => local.as_mut().unwrap(),
         };
+        // The purchase checks this step at the buyer's authority era, so
+        // bring it to the network slot the challenge is dated at.
+        let now = net().now()?;
+        advance(policy.portal, now)?;
         let reply = if let (Some(history), Some(records)) = (&mut history, &mut records) {
             purchase.execute_next_recorded(
                 &mut policy,
                 worker,
-                fresh_challenge(counter)?,
+                fresh_challenge(counter, now)?,
                 history,
                 &[51; 32],
                 |body, inner| {
@@ -908,7 +979,7 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
                 },
             )
         } else {
-            purchase.execute_next(&mut policy, worker, fresh_challenge(counter)?)
+            purchase.execute_next(&mut policy, worker, fresh_challenge(counter, now)?)
         };
         counter += 1;
         let step = match reply {
@@ -938,7 +1009,9 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
         }
         if !resumed && socket.is_none() {
             let prefix = purchase.tokens().to_vec();
-            let challenge = fresh_challenge(counter)?;
+            let now = net().now()?;
+            advance(policy.portal, now)?;
+            let challenge = fresh_challenge(counter, now)?;
             counter += 1;
             let response = worker.authenticate_session(&challenge)?;
             let session = challenge.verify(&response, policy.portal.current_era())?;

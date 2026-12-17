@@ -11,7 +11,7 @@ use dreggference_sdk::dreggfi_router::draw_os_bytes;
 use std::{
     fs,
     io::Read,
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     os::unix::{
         fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
         net::{UnixListener, UnixStream},
@@ -70,8 +70,9 @@ pub fn start(
     if tag != START {
         return Err("expected pre-prompt authentication".into());
     }
-    let verified = challenge.verify(&SessionResponse::from_bytes(&signature)?, 20)?;
-    verified.check_lease(lease, reservation.plan.request.model_plan, 20)?;
+    let now = super::net().now()?;
+    let verified = challenge.verify(&SessionResponse::from_bytes(&signature)?, now)?;
+    verified.check_lease(lease, reservation.plan.request.model_plan, now)?;
     super::access::authenticate(&mut stream, dir, reservation, verified.digest())?;
     let mut job = temp.to_le_bytes().to_vec();
     for token in prompt {
@@ -97,6 +98,8 @@ pub fn start(
 }
 
 pub(super) struct Provider {
+    /// The network this operator serves, with its clock already opened.
+    pub(super) net: &'static dreggference_node::market_network::Deployment,
     pub(super) model: PaidModel,
     pub(super) plan: Word,
     pub(super) state: PathBuf,
@@ -115,12 +118,17 @@ impl Provider {
         stream.set_read_timeout(Some(Duration::from_secs(60)))?;
         stream.set_write_timeout(Some(Duration::from_secs(1800)))?;
         let (tag, bytes) = recv(stream, ReservationRequest::MAX_LEN + 141)?;
+        let net = self.net;
+        let clock = net.clock()?;
+        // Holds and replay pairs whose window has closed free their place first.
+        self.holds.expire(clock.now())?;
         if tag == 1 && !self.holds.available() {
             self.holds.reconcile(&self.ledger)?;
             self.holds.check_jobs(remaining)?;
         }
         if tag == 1 || tag == 2 {
             directory::answer(
+                net,
                 stream,
                 tag,
                 &bytes,
@@ -141,14 +149,22 @@ impl Provider {
         if r.plan.request.model_plan != self.plan {
             return Err("different registered plan".into());
         }
-        let acceptance = directory::accepted(&r, &self.key, self.price, self.capacity)?;
+        let acceptance = directory::accepted(net, &r, &self.key, self.price, self.capacity)?;
         let (lease, observation, secret, salt) = super::funding::local(&self.ledger, id, &r)?;
         let pin = observation.pin;
         let terms = r.terms;
-        let challenge = SessionChallenge::from_wire(&bytes[..40], &r, &acceptance, &lease, 20, 20)?;
+        let now = clock.now();
+        let challenge = SessionChallenge::receive(
+            &bytes[..40],
+            &r,
+            &acceptance,
+            &lease,
+            &net.schedule,
+            now,
+        )?;
         send(stream, START, challenge.answer(&self.key)?.to_bytes())?;
         super::access::authorize_then(stream, &r, challenge.digest(), || {
-            self.holds.activate_funded(&r, observation)
+            self.holds.activate_funded(&r, observation, now)
         })?;
         let (tag, job) = recv(stream, 4 + MAX_PROMPT * 4)?;
         if tag != PROMPT || job.len() < 8 || job.len() % 4 != 0 {
@@ -202,8 +218,8 @@ impl Provider {
             &acceptance,
             &lease,
             &file,
-            20,
-            || 20,
+            &net.schedule,
+            clock,
             |m| {
                 eprintln!(
                     "Operator phase={} elapsed_ms={} proof_bytes={} success={}",
@@ -330,9 +346,9 @@ pub fn run(args: &[String]) -> Result<()> {
     if listen.is_some() != std::env::var_os("DREGG_FUNDING_PEER").is_some() {
         return Err("iroh service requires the independent funding peer".into());
     }
-    let model = PaidModel::load(Path::new(model))?;
+    let model = super::open_model(model)?;
     let plan = model.verifier()?.plan_digest();
-    if plan != super::workshop::BONSAI_PLAN {
+    if plan != model.registration().plan {
         return Err("operator model differs from registered quote plan".into());
     }
     if !restart {
@@ -352,7 +368,10 @@ pub fn run(args: &[String]) -> Result<()> {
         plan,
         super::policy_digest(),
     )?;
-    let holds = super::capacity::Capacity::open(&state, key.pk_hash(), restart)?;
+    let net = super::net();
+    // A chain clock checks its cluster here, before the operator is published.
+    net.clock()?;
+    let holds = super::capacity::Capacity::open(&state, key.pk_hash(), restart, net.schedule)?;
     holds.check_jobs(jobs)?;
     eprintln!(
         "operator replay capacity={} requested_jobs={} available_now={}",
@@ -361,6 +380,7 @@ pub fn run(args: &[String]) -> Result<()> {
         holds.available()
     );
     let mut provider = Provider {
+        net,
         holds,
         model,
         plan,
@@ -481,16 +501,11 @@ pub(super) fn secret(state: &Path, name: &str, restart: bool) -> Result<zeroize:
     Ok(bytes)
 }
 
+/// Any numeric socket: a public address, a wildcard or a private one. Who
+/// may use the service is decided by the signed offer and the funded
+/// reservation over the authenticated session, not by where it listens.
 fn address(raw: &str) -> Result<SocketAddr> {
-    let addr: SocketAddr = raw.parse()?;
-    let local = match addr.ip() {
-        IpAddr::V4(ip) => ip.is_loopback() || ip.is_private(),
-        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local(),
-    };
-    if !local {
-        return Err("expected a private or loopback IP address".into());
-    }
-    Ok(addr)
+    Ok(raw.parse()?)
 }
 
 fn bind_address(requested: Option<&str>, previous: Option<&str>) -> Result<Option<SocketAddr>> {
@@ -500,24 +515,12 @@ fn bind_address(requested: Option<&str>, previous: Option<&str>) -> Result<Optio
     match (previous.starts_with("iroh://"), requested) {
         (false, None) => Ok(None),
         (true, Some(value)) => {
-            let endpoint = peer::parse(
-                previous
-                    .split_whitespace()
-                    .next()
-                    .ok_or("missing retained iroh endpoint")?,
-            )?;
-            let prior = *endpoint
-                .ip_addrs()
+            let route = previous
+                .split_whitespace()
                 .next()
-                .ok_or("missing retained iroh address")?;
-            let mut requested = address(value)?;
-            if requested.port() == 0 {
-                requested.set_port(prior.port());
-            }
-            if prior.port() == 0 || requested != prior {
-                return Err("operator address changed".into());
-            }
-            Ok(Some(prior))
+                .ok_or("missing retained iroh endpoint")?;
+            let at = peer::rebind(route, address(value)?).map_err(|_| "operator address changed")?;
+            Ok(Some(at))
         }
         _ => Err("operator transport changed".into()),
     }
@@ -578,17 +581,17 @@ mod listener_tests {
     }
 
     #[test]
-    fn operator_requires_private_explicit_addresses() {
-        for bad in [
-            "0.0.0.0:0",
+    fn operator_listens_on_any_numeric_address() {
+        assert!(address("example.com:80").is_err());
+        for good in [
+            "127.0.0.1:0",
+            "[::1]:0",
+            "10.0.0.2:8000",
+            "0.0.0.0:47930",
             "[::]:0",
             "192.0.2.1:1",
             "[2001:db8::1]:1",
-            "example.com:80",
         ] {
-            assert!(address(bad).is_err());
-        }
-        for good in ["127.0.0.1:0", "[::1]:0", "10.0.0.2:8000", "[fd00::1]:1234"] {
             assert!(address(good).is_ok());
         }
     }

@@ -33,7 +33,7 @@
     },
     "asset": "0909090909090909090909090909090909090909090909090909090909090909",
     "clock": { "solana": { "refresh_ms": 2000 } },
-    "schedule": { "activation_slots": 150, "slots_per_tick": 75, "horizon_slots": 9000 },
+    "schedule": { "activation_slots": 150, "slots_per_tick": 75, "horizon_slots": 9000, "skew_slots": 32 },
     "roster": { "registry": { "min_bond": 1, "hints": "${RUN}/providers" } },
     "model": { "registered": "ternary-bonsai-2-2b" }
   }

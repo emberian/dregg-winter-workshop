@@ -50,6 +50,9 @@ pub(super) enum Mode {
 /// SemVM debit for this winner. Neither the proof nor an operator supplies
 /// an Anchorcall frame. Recovery reconstructs the private signed latch and
 /// portal but may never create a missing decision or authorize new funding.
+/// `start` is the network slot at which the buyer wrote the tender. The
+/// portal's era is the buyer's slot from then on: the purchase advances it
+/// with the network clock, and recovery rebuilds it at the same `start`.
 pub(super) fn dispatch(
     home: &mut Home,
     agent: &ReceiptPqKey,
@@ -57,6 +60,7 @@ pub(super) fn dispatch(
     winner: [u8; 32],
     dir: &Path,
     mode: Mode,
+    start: u64,
 ) -> Result<(AnchorPortalHost, [u8; 50], FundingAward)> {
     if home.vat.principal != 7
         || home.vat.mldsa44_pk != *agent.pk()
@@ -72,7 +76,7 @@ pub(super) fn dispatch(
     // The publication path is a function of (kernel, predecessor). Neither
     // the offer, agent nor selected proof may create a second namespace.
     let kernel = sha256(&[b"dreggference/market/buyer-reservation/v1"]);
-    let mut portal = AnchorPortalHost::new(kernel, 20, 6, true)
+    let mut portal = AnchorPortalHost::new(kernel, start, 6, true)
         .map_err(|e| format!("buyer anchor setup: {e:?}"))?;
     let prior = portal.published_successor(dir, predecessor)?;
     let recovering = matches!(mode, Mode::Recover(_));
@@ -180,7 +184,7 @@ fn retained_award_reconstructs_the_same_signed_portal_only() -> Result<()> {
     drop(owner);
     let open = || grant::open(predecessor, &owner_pk, &agent, 11, &turns);
     let mut first = open()?;
-    assert!(dispatch(&mut first, &agent, predecessor, award, root, Mode::Isolated).is_err());
+    assert!(dispatch(&mut first, &agent, predecessor, award, root, Mode::Isolated, 20).is_err());
     let approval = grant::consume(&mut first, &agent, 9, award, None)?;
     assert!(dispatch(
         &mut first,
@@ -188,24 +192,26 @@ fn retained_award_reconstructs_the_same_signed_portal_only() -> Result<()> {
         predecessor,
         award,
         root,
-        Mode::Recover([0; 32])
+        Mode::Recover([0; 32]),
+        20,
     )
     .is_err());
     assert_eq!(root.read_dir()?.count(), 0);
-    let (issued, book, _) = dispatch(&mut first, &agent, predecessor, award, root, Mode::Isolated)?;
+    let (issued, book, _) = dispatch(&mut first, &agent, predecessor, award, root, Mode::Isolated, 20)?;
     assert_eq!(first.latch.next_seq(), 1);
     let original = issued.published_successor(root, predecessor)?.unwrap();
 
     let mut cold = open()?;
     grant::consume(&mut cold, &agent, 9, award, Some(&approval))?;
-    assert!(dispatch(&mut cold, &agent, predecessor, award, root, Mode::Isolated).is_err());
+    assert!(dispatch(&mut cold, &agent, predecessor, award, root, Mode::Isolated, 20).is_err());
     assert!(dispatch(
         &mut cold,
         &agent,
         predecessor,
         [35; 32],
         root,
-        Mode::Recover([0; 32])
+        Mode::Recover([0; 32]),
+        20,
     )
     .is_err());
     assert_eq!(cold.latch.next_seq(), 0);
@@ -216,6 +222,7 @@ fn retained_award_reconstructs_the_same_signed_portal_only() -> Result<()> {
         award,
         root,
         Mode::Recover([0; 32]),
+        20,
     )?;
     assert_eq!(restored.current_read_roots(), issued.current_read_roots());
     assert_eq!(first.latch.head(), cold.latch.head());
@@ -249,7 +256,7 @@ fn one_signed_award_selects_one_exact_funded_snapshot() -> Result<()> {
     let mut first = open()?;
     let approval = grant::consume(&mut first, &agent, 9, award, None)?;
     let (portal, book, proposed) =
-        dispatch(&mut first, &agent, predecessor, award, root, Mode::Prepare)?;
+        dispatch(&mut first, &agent, predecessor, award, root, Mode::Prepare, 20)?;
     assert_eq!(portal.published_successor(root, predecessor)?, None);
 
     // Two claims about the same authorized debit with different placements.
@@ -291,7 +298,8 @@ fn one_signed_award_selects_one_exact_funded_snapshot() -> Result<()> {
         predecessor,
         award,
         root,
-        Mode::Recover(later)
+        Mode::Recover(later),
+        20,
     )
     .is_err());
     assert_eq!(cold.latch.next_seq(), 0);
@@ -302,6 +310,7 @@ fn one_signed_award_selects_one_exact_funded_snapshot() -> Result<()> {
         award,
         root,
         Mode::Recover(funded),
+        20,
     )?;
     assert_eq!(book, restored);
     assert_eq!(first.latch.head(), cold.latch.head());

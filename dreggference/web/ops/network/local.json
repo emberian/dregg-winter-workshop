@@ -20,7 +20,7 @@
     },
     "asset": "0909090909090909090909090909090909090909090909090909090909090909",
     "clock": { "manual": 20 },
-    "schedule": { "activation_slots": 1, "slots_per_tick": 1, "horizon_slots": 480 },
+    "schedule": { "activation_slots": 1, "slots_per_tick": 1, "horizon_slots": 480, "skew_slots": 0 },
     "roster": { "file": "${RUN}/directory" },
     "model": { "synthetic": { "seed": 1470701265 } }
   },
@@ -35,7 +35,7 @@
       {
         "name": "operator",
         "exe": "${BIN}/market-node",
-        "args": ["operator", "-", "${RUN}/operator", "-", "3", "4", "1"],
+        "args": ["operator", "-", "${RUN}/operator", "-", "3", "4", "8"],
         "env": {
           "DREGG_FUNDING_PEER": "${RUN}/observer/provider",
           "DREGG_LISTEN": "127.0.0.1:0"

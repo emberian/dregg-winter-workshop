@@ -24,7 +24,11 @@ use std::{
 };
 
 type Word = [u8; 32];
+/// The encrypted R1 pilot runs on its own fixed schedule, not on the market's
+/// network clock: every pilot order is offered at slot 450 and its channel
+/// expires at slot 500.
 const NOW: u64 = 450;
+pub const PILOT_EXPIRY: u64 = 500;
 const MAGIC: &[u8; 8] = b"DRGR1G01";
 const FINAL: &[u8] = b"dreggference/encrypted-final/v1";
 const MAX_GRANT: usize = ReservationRequest::MAX_LEN + std::mem::size_of::<Acceptance>() + 2048;
@@ -71,7 +75,7 @@ pub fn check(r: &ReservationRequest, public: &[u8; 89], sig: &Acceptance) -> Res
         || q.asset != [9; 32]
         || q.model_plan != REGISTERED
         || q.policy != policy(cap)
-        || q.deadline != 500
+        || q.deadline != PILOT_EXPIRY
         || r.activate_before != NOW + 1
         || ask.capacity != cap
         || ask.unit_price != 2

@@ -2,7 +2,7 @@
 //! checks the final buyer-authorized voucher before disclosing a witness.
 use super::{
     escrow, read, Payment, ReservationRequest, Result, ShieldedPayWordVerifier, Source,
-    TabTickFrame, Terms, Word, LEAF_LIMIT, MLDSA44_SIG_LEN, QUOTE, TAB_TICK_WIRE_BYTES,
+    TabTickFrame, Terms, Word, LEAF_LIMIT, MLDSA44_SIG_LEN, quote, TAB_TICK_WIRE_BYTES,
 };
 use dreggference_node::{derive_operator_keys, paid_service::r1};
 use dreggference_wire::receipt::sha256;
@@ -119,7 +119,7 @@ pub(in crate::market) fn recover_encrypted(
     if funding == [0; 32]
         || index >= LEAF_LIMIT
         || terms
-            .channel_note(QUOTE, amount, &secret, *salt)
+            .channel_note(quote(), amount, &secret, *salt)
             .commitment()
             != leaf
     {
@@ -198,7 +198,7 @@ mod tests {
                     .map_err(|e| format!("{e:?}"))?;
             let terms = *payer.terms();
             let leaf = terms
-                .channel_note(QUOTE, capacity * 2, &[5; 32], [6; 24])
+                .channel_note(quote(), capacity * 2, &[5; 32], [6; 24])
                 .commitment();
             let frame = payer.issue_tick(earned).map_err(|e| format!("{e:?}"))?;
             let credit = |tick| [leaf.as_slice(), &[tick]].concat();

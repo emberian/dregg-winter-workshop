@@ -143,8 +143,8 @@ if [[ $mode == admission ]]; then
     other=$!
     ready "$root/other/state/provider" "$other"
     cat "$root/other/state/provider" directory >both
-    cp "$root/other/state/capacity.v1" other.before
-    cp "$root/operator/state/capacity.v1" selected.before
+    cp "$root/other/state/capacity.v2" other.before
+    cp "$root/operator/state/capacity.v2" selected.before
     # A bidder cannot reserve 144 out of 140, even if the buyer permits 144.
     if "$node" prepare-buy "$model" order 760 1 16 9 144 "$root/other/state/provider" >bad.out 2>bad.log; then exit 1; fi
     grep -Fq 'no pinned provider offered the complete lease' bad.log
@@ -166,12 +166,12 @@ if [[ $mode == admission ]]; then
     test ! -e order
     test ! -e "$DREGG_BUYER_HEAD"
     test ! -e "$DREGG_BUYER_HEAD.buyer-key"
-    cmp "$root/other/state/capacity.v1" other.before
-    cmp "$root/operator/state/capacity.v1" selected.before
+    cmp "$root/other/state/capacity.v2" other.before
+    cmp "$root/operator/state/capacity.v2" selected.before
     # The same order and head can be reused immediately.
     "$node" prepare-buy "$model" order 760,314 1 3 9 30 both >prepared 2>buyer.log
     unset DREGG_OPERATOR_PIN
-    cmp "$root/other/state/capacity.v1" other.before
+    cmp "$root/other/state/capacity.v2" other.before
     pin=$(awk '/Retain ledger pin/{print $NF}' buyer.log)
     test -n "$pin"
     # A refusal must reach market selection, leave both authorities intact,
@@ -179,7 +179,7 @@ if [[ $mode == admission ]]; then
     refused() {
         local name=$1
         cp ledger/market-head "$name.head-before"
-        cp "$root/operator/state/capacity.v1" "$name.capacity-before"
+        cp "$root/operator/state/capacity.v2" "$name.capacity-before"
         if DREGG_LOCAL_BUYER=44 DREGG_BUYER_HEAD="$root/keys/$name" \
             "$node" prepare-buy "$model" "$name" 760 1 1 5 5 directory >"$name.out" 2>"$name.log"; then
             echo "unexpected reservation: $name" >&2
@@ -191,7 +191,7 @@ if [[ $mode == admission ]]; then
         test ! -e "$root/keys/$name.buyer-key"
         test ! -e "$root/keys/$name"
         cmp "$name.head-before" ledger/market-head
-        cmp "$name.capacity-before" "$root/operator/state/capacity.v1"
+        cmp "$name.capacity-before" "$root/operator/state/capacity.v2"
     }
     refused early
     if "$node" timeout order 3 3 499 "$pin" >premature 2>premature.log; then exit 1; fi

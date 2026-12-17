@@ -2,11 +2,11 @@
 //! voucher and a fixture receipt key. Reuse the compact collection effect
 //! and ticket without fabricating an external signer or an RPC grant.
 use super::{
-    authorized, codec, escrow, pool5_nullifier, pool5_scope, private, r1_group, read, sha256,
-    LocalMarket, Pin, Result, ShieldedPayWordVerifier, Terms, QUOTE,
+    authorized, codec, escrow, pool5_nullifier, private, r1_group, read, sha256,
+    LocalMarket, Pin, Result, ShieldedPayWordVerifier, Terms, quote,
 };
 use crate::market::{close, payout::retain::opening, payout_apply, ReceiptPqKey};
-use dreggference_node::paid_service::compact::RetainedNote;
+use dreggference_node::paid_service::{compact::RetainedNote, r1::PILOT_EXPIRY};
 use dreggference_sdk::dreggfi_router::local_market::{RetainTerms, RETAIN_CONTEXT};
 use dreggference_wire::mldsa44::MLDSA44_SIG_LEN;
 use panzk_passkey_wasm::pool5::WasmPool5Vault;
@@ -29,11 +29,11 @@ fn authority(worker: &Path, capacity: u64, market: &LocalMarket) -> Result<Autho
     if !worker.join("opening").symlink_metadata()?.is_file() {
         return Err("missing R1 operator opening".into());
     }
-    let (o, terms) = codec::read_opening(worker, capacity, 2, 500)?;
+    let (o, terms) = codec::read_opening(worker, capacity, 2, PILOT_EXPIRY)?;
     let reserved = terms
         .registered_amount()
         .map_err(|_| "invalid R1 reserve")?;
-    let note = terms.channel_note(QUOTE, reserved, &o.secret, o.salt);
+    let note = terms.channel_note(quote(), reserved, &o.secret, o.salt);
     let funding = note.commitment();
     let channel = pool5_nullifier(
         &terms.channel_key(&o.secret),
@@ -61,7 +61,7 @@ fn authority(worker: &Path, capacity: u64, market: &LocalMarket) -> Result<Autho
     let row = r1_group::plan(&terms, ticks)?;
     if prior.current_root() != o.root
         || prior.pool_scope() != o.scope
-        || o.scope != pool5_scope(&[1; 32], &[2; 32], &[3; 32])
+        || o.scope != crate::market::net().scope()
         || prior.tree().len() != o.first
         || o.index.checked_add(3) != Some(o.first)
         || prior.live_payword_leaf(&terms, &note, o.index.into(), &o.secret) != Some(funding)
@@ -81,7 +81,7 @@ fn authority(worker: &Path, capacity: u64, market: &LocalMarket) -> Result<Autho
             index: o.index,
             reservation,
             channel,
-            asset: QUOTE,
+            asset: quote(),
             reserved,
             due: row.earned,
             ticks,
@@ -166,6 +166,7 @@ fn claim(
         prior.clone(),
         terms.channel,
         terms.due,
+        PILOT_EXPIRY,
         &read(&worker.join("claim.bin"), 16 << 20)?,
     )?;
     let (note, effect) = opening(prior, &candidate, terms)?;

@@ -4,6 +4,7 @@ pub mod funding_peer;
 pub mod transport;
 use crate::{
     bonsai_engine::meter::VrfServerCommitment,
+    market_network::{MarketClock, Schedule},
     paid_service::{
         purchase::{ServingWorker, WorkerPaymentHistory},
         session::{SessionChallenge, SessionResponse},
@@ -184,7 +185,11 @@ fn decode_history(data: &[u8]) -> Result<WorkerPaymentHistory, String> {
 }
 
 /// Serve one independently admitted lease. The caller supplies the
-/// operator's clock, the accepted reservation and exclusive journal path.
+/// operator's network clock and schedule, the accepted reservation and the
+/// exclusive journal path. The buyer names the slot of each request. The
+/// operator rereads its own clock for every request and serves only a slot
+/// within the stated skew of it, so a lease that expires during a long
+/// response is not served again.
 /// The observer runs after the effect is durable and before transmission.
 /// Returning an error closes this connection without discarding the journal.
 #[allow(clippy::too_many_arguments)]
@@ -195,8 +200,8 @@ pub fn serve(
     acceptance: &Acceptance,
     lease: &LiveLease,
     journal_file: &Path,
-    accepted_at: u64,
-    now: impl Fn() -> u64,
+    schedule: &Schedule,
+    clock: &MarketClock,
     mut observe: impl FnMut(Measurement) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut authenticated = false;
@@ -204,16 +209,16 @@ pub fn serve(
     loop {
         let (tag, request) = recv(stream, REQUEST_LIMIT)?;
         let started = Instant::now();
-        let slot = now();
+        let now = clock.now();
         let result = (|| -> Result<Vec<u8>, String> {
             if tag == SESSION {
-                let challenge = SessionChallenge::from_wire(
+                let challenge = SessionChallenge::receive(
                     &request,
                     reservation,
                     acceptance,
                     lease,
-                    accepted_at,
-                    slot,
+                    schedule,
+                    now,
                 )?;
                 let response = worker.authenticate_session(&challenge)?;
                 authenticated = true;
@@ -230,16 +235,19 @@ pub fn serve(
                     Ok(Vec::new())
                 }
                 OFFER => {
-                    if request.as_slice() != slot.to_le_bytes() {
-                        return Err("invalid offer clock".into());
-                    }
+                    let slot: [u8; 8] = request
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| "invalid offer clock")?;
+                    let slot = schedule.peer_slot(now, u64::from_le_bytes(slot))?;
                     Ok(worker.offer(slot)?.0.to_vec())
                 }
                 RESPONSE => {
-                    if request.len() != 40 || request[32..] != slot.to_le_bytes() {
+                    if request.len() != 40 {
                         return Err("invalid response request".into());
                     }
-
+                    let slot = u64::from_le_bytes(request[32..].try_into().unwrap());
+                    let slot = schedule.peer_slot(now, slot)?;
                     let nonce = request[..32].try_into().unwrap();
                     let proof = worker.respond(nonce, slot)?;
                     if proof.len() > PROOF_LIMIT {

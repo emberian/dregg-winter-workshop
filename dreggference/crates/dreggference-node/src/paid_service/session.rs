@@ -4,6 +4,7 @@
 //! fresh unpredictable nonce for each connection, send the challenge to the
 //! actual serving actor, and verify before releasing a prompt or payment.
 use super::LiveLease;
+use crate::market_network::Schedule;
 use crate::receipt_pq::ReceiptPqKey;
 use dreggference_sdk::provider_market::{
     workshop::signed_replay_policy, Acceptance, ReservationRequest, RESERVATION_DOMAIN,
@@ -94,6 +95,41 @@ impl SessionChallenge {
         nonce: Word,
     ) -> Result<Self, String> {
         Self::reconstruct(reservation, acceptance, lease, accepted_at, now, now, nonce)
+    }
+
+    /// A buyer's challenge issued at its network slot `now`. The retained
+    /// acceptance slot is the one the network schedule derives from the
+    /// signed offer, so both parties reconstruct the same statement.
+    pub fn issue(
+        reservation: &ReservationRequest,
+        acceptance: &Acceptance,
+        lease: &LiveLease,
+        schedule: &Schedule,
+        now: u64,
+        nonce: Word,
+    ) -> Result<Self, String> {
+        let accepted_at = schedule.accepted_at(reservation.offer.offer.ready_at);
+        Self::for_lease(reservation, acceptance, lease, accepted_at, now, nonce)
+    }
+
+    /// An operator's reconstruction of a challenge that arrived at its
+    /// network slot `now`. A challenge dated ahead of the operator's clock is
+    /// taken only within the network's stated skew.
+    pub fn receive(
+        bytes: &[u8],
+        reservation: &ReservationRequest,
+        acceptance: &Acceptance,
+        lease: &LiveLease,
+        schedule: &Schedule,
+        now: u64,
+    ) -> Result<Self, String> {
+        let issued = bytes
+            .get(32..40)
+            .map(|slot| u64::from_le_bytes(slot.try_into().unwrap()))
+            .ok_or("invalid serving challenge length")?;
+        let accepted_at = schedule.accepted_at(reservation.offer.offer.ready_at);
+        let at = schedule.receive(now, issued)?;
+        Self::from_wire(bytes, reservation, acceptance, lease, accepted_at, at)
     }
 
     /// Only the fresh nonce and its issue slot cross the wire. All authority

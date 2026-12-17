@@ -2,7 +2,7 @@
 //! signature over claim, response and expected terminal pin before publication.
 //! Spend markers are public replay identifiers; associating one with this
 //! receipt remains the operator wallet's signed assertion, not host decryption.
-use super::{codec, tier, Result, QUOTE};
+use super::{codec, tier, Result, quote};
 use dreggference_sdk::dreggfi_router::{ChainDomain, ChainShieldedPool};
 use dreggference_wire::{
     pool5::{pool5_spend_binding, Pool5SpendPublic},
@@ -19,10 +19,12 @@ fn word(input: &mut &[u8]) -> Result<[u8; 32]> {
 
 /// Verify both proofs against the exact candidate head. No custody or wallet
 /// material is loaded. Only a successfully checked candidate can be published.
+/// `expiry` is the channel expiry of the host's own retained reservation.
 pub(super) fn apply(
     mut pool: ChainShieldedPool,
     nf: [u8; 32],
     due: u64,
+    expiry: u64,
     claim_bytes: &[u8],
     response: &[u8],
 ) -> Result<(ChainShieldedPool, [u8; 32])> {
@@ -35,9 +37,9 @@ pub(super) fn apply(
     {
         return Err("missing, oversized or zero payout".into());
     }
-    pool = claim_only(pool, nf, due, claim_bytes)?;
+    pool = claim_only(pool, nf, due, expiry, claim_bytes)?;
     let balance = pool
-        .vault_balance(&QUOTE)
+        .vault_balance(&quote())
         .checked_sub(due)
         .ok_or("vault overdraft")?;
     let candidate = &mut pool;
@@ -50,7 +52,7 @@ pub(super) fn apply(
     if !reopened.is_nullifier_spent(&nf)
         || !reopened.is_nullifier_spent(&statement.nf0)
         || !reopened.is_nullifier_spent(&statement.nf1)
-        || reopened.vault_balance(&QUOTE) != balance
+        || reopened.vault_balance(&quote()) != balance
         || reopened.apply_spend_transition(&statement).is_ok()
         || reopened.export_ledger()?.1 != terminal
     {
@@ -64,29 +66,31 @@ pub(super) fn claim_only(
     mut pool: ChainShieldedPool,
     nf: [u8; 32],
     due: u64,
+    expiry: u64,
     claim_bytes: &[u8],
 ) -> Result<ChainShieldedPool> {
     if due == 0 || claim_bytes.is_empty() || claim_bytes.len() > 16 << 20 {
         return Err("missing or oversized claim".into());
     }
+    let net = super::net();
     let domain = ChainDomain::Solana {
-        cluster_genesis: [2; 32],
-        program_id: [1; 32],
-        pool_id: [3; 32],
+        cluster_genesis: net.domain.genesis,
+        program_id: net.domain.program,
+        pool_id: net.domain.pool_id,
     };
     if pool.chain() != domain {
         return Err("unexpected payout domain".into());
     }
     let claim = codec::parse(claim_bytes)?;
     let s = &claim.stmt;
-    let before = pool.vault_balance(&QUOTE);
+    let before = pool.vault_balance(&quote());
     before.checked_sub(due).ok_or("vault overdraft")?;
     if s.nf != nf
         || pool.is_nullifier_spent(&nf)
         || s.pool_scope != pool.pool_scope()
         || s.pool_root != pool.current_root()
         || s.settle_mode != PAYWORD_SETTLE_MODE_TICKS
-        || s.expiry_slot != 500
+        || s.expiry_slot != expiry
         || s.payee_proceeds_cm == [0; 32]
     {
         return Err("claim differs from current payout authority".into());
@@ -102,7 +106,9 @@ pub(super) fn claim_only(
             s,
             &claim.proof,
             tier(),
-            450,
+            // The ordered ledger settles the claim at the network slot,
+            // which must still precede the channel expiry.
+            net.fresh()?,
             [79; 32],
             [80; 32],
             claim.envelopes,
@@ -112,7 +118,7 @@ pub(super) fn claim_only(
         || !candidate.is_nullifier_spent(&nf)
         || candidate.leaf_commitment(first.into()) != Some(s.payee_proceeds_cm)
         || (count == 2 && candidate.leaf_commitment((first + 1).into()) != Some(s.payer_refund_cm))
-        || candidate.vault_balance(&QUOTE) != before
+        || candidate.vault_balance(&quote()) != before
     {
         return Err("unexpected payout claim effects".into());
     }
@@ -134,7 +140,7 @@ pub(super) fn verified_exit(
         nf0: word(&mut proof)?,
         nf1: word(&mut proof)?,
         cm_out: [word(&mut proof)?, word(&mut proof)?, word(&mut proof)?],
-        pub_asset: QUOTE,
+        pub_asset: quote(),
         pub_out: due,
         binding: pool5_spend_binding(&[1; 32], &[3; 32], &[81; 32], &[82; 32], 0, &[0; 32]),
     };

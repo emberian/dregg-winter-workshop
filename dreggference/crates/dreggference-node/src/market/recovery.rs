@@ -2,7 +2,7 @@
 //! two alternating checkpoint files and the worker's private journal.
 use super::{
     close, codec, escrow, policy_digest, LiveLease, PurchaseRequest, ReservationRequest, Result,
-    QUOTE,
+    quote,
 };
 use dreggference_node::paid_service::checkpoint::CheckpointStore;
 use dreggference_sdk::{
@@ -182,9 +182,15 @@ fn open(dir: &Path, read_only: bool, reserve_only: bool) -> Result<Reopened> {
         .acceptance
         .try_into()
         .map_err(|_| "invalid retained acceptance")?;
-    reservation
-        .plan
-        .verify_reservations(&[reservation.reservation()], &[acceptance], 20)?;
+    // A reopened order rechecks its acceptance from the reservation's own
+    // bytes. Its activation window may have closed long ago.
+    reservation.plan.verify_reservations(
+        &[reservation.reservation()],
+        &[acceptance],
+        super::net()
+            .schedule
+            .accepted_at(reservation.offer.offer.ready_at),
+    )?;
     let (inner, body) = c
         .controller
         .split_at_checked(32)
@@ -198,7 +204,7 @@ fn open(dir: &Path, read_only: bool, reserve_only: bool) -> Result<Reopened> {
         budget: order.budget,
         expiry_slot: terms.expiry_slot,
         scope,
-        asset: QUOTE,
+        asset: quote(),
         worker: terms.payee_owner_root,
         buyer: terms.payer_refund_owner_root,
     };
@@ -221,10 +227,10 @@ fn open(dir: &Path, read_only: bool, reserve_only: bool) -> Result<Reopened> {
     let progress = if body == b"APPROVED" {
         Progress::Approved(dreggference_node::paid_service::FundingSummary {
             scope,
-            asset: QUOTE,
+            asset: quote(),
             terms,
             amount,
-            model: dreggference_node::paid_service::REGISTERED,
+            model: super::registration()?.commitment,
             nonce: inner.try_into()?,
         })
     } else {
@@ -259,15 +265,24 @@ fn open(dir: &Path, read_only: bool, reserve_only: bool) -> Result<Reopened> {
             o.salt,
         )?;
     }
+    // A live order is observed at the network slot and refused once its
+    // channel has expired. Reading the retained history of a closed order
+    // observes the funded snapshot at the last slot of the channel's life.
+    let now = super::net().fresh()?;
+    let observed = if read_only {
+        now.min(terms.expiry_slot.saturating_sub(1))
+    } else {
+        now
+    };
     let lease = LiveLease::admit_local(
         &pool,
         scope,
-        QUOTE,
+        quote(),
         o.index.into(),
         terms,
         o.secret,
         o.salt,
-        20,
+        observed,
     )?;
     let funding = dir.join("funded.pin");
     if !read_only && !funding.try_exists()? && matches!(progress, Progress::Approved(_)) {

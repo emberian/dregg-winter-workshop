@@ -131,6 +131,8 @@ Buyer on the funding host
 Settlement on the funding host
   collect ORDER CAPACITY PRICE TICK FUNDED_PIN > authority.bin
   timeout ORDER CAPACITY PRICE SLOT FUNDED_PIN > terminal.bin
+  SLOT is the slot you observed at or after the order's expiry. It moves a
+  manual network clock. A chain clock takes it once the cluster reached it.
   recover-balance ORDER CAPACITY PRICE TICK FUNDED_PIN
   recover-retained-balance ORDER CAPACITY PRICE TICK FUNDED_PIN
   retained-balance ORDER CAPACITY PRICE TICK FUNDED_PIN < terminal.bin
@@ -148,6 +150,11 @@ pin the transport ID, private address and application signing key. No public
 relays or external address discovery. Copy only the public provider entry.
 The registered operator sees the prompt after both parties authenticate.
 
+DREGG_NETWORK names the network description (scope, asset, clock, schedule,
+roster, ledger). Unset, every role runs the built-in local workshop network
+and takes the ledger from DREGG_MARKET_ROOT. The selection is printed on
+stderr at startup.
+
 DREGG_AUCTION_TIER selects Everyday80 (default) or Standard128.
 See docs/notes/market-network.md for the local ledger trust assumptions."#;
 
@@ -160,6 +167,12 @@ fn main() {
     {
         println!("{HELP}");
         return;
+    }
+    // One network for every command of this process. An invalid description
+    // stops here, before any role reads a clock, a roster or the ledger.
+    if let Err(e) = dreggference_node::market_network::select() {
+        eprintln!("market-node: {e}");
+        std::process::exit(1);
     }
     if matches!(args[0].as_str(), "fi-r1" | "r1-receipt") {
         if let Err(e) = r1_web::run(&args) {
