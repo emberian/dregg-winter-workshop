@@ -142,10 +142,11 @@ def laneVectors (low : List F) : List KRow :=
         E := E.set! (16 * b + 4 + pv.getD k 0) (kget (a.getD k #[]) i)
       return E
 
-/-- The plan before its solve bits. -/
-def basePlan (hs : HighSide) (lows : Array (Array KRow)) (es : List KRow) : Plan where
-  ds := #[kget hs.d]
-  es := es.map fun E => (0, kget E)
+/-- The plan before its solve bits: every lane vector paired with every kernel
+vector `ds`. -/
+def basePlan (hs : HighSide) (ds : Array KRow) (lows : Array (Array KRow)) (es : List KRow) : Plan where
+  ds := ds.map kget
+  es := (List.range ds.size).flatMap fun k => es.map fun E => (k, kget E)
   high := fun p p' => kget (hs.high.getD p #[]) p'
   low := fun g c l => kget ((lows.getD g #[]).getD c #[]) l
   solve := fun _ _ => false
