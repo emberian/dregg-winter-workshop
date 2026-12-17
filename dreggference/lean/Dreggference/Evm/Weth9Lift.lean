@@ -14,7 +14,8 @@ kernel; nothing in them was written by hand.
 
 The other entry points are refused by `exec`, each at an instruction the lifter does not
 model: `withdraw` sends ether with `CALL`, `totalSupply` reads `BALANCE`, `decimals` unpacks a
-packed slot with `EXP`, `name` and `symbol` copy a dynamic string in a loop. `deposit` (four
+packed slot with `EXP`, and `name` and `symbol` write memory at an offset computed from the
+stored string's length (`MSTORE` at a non-literal offset). `deposit` (four
 bytes of call data) lifts but its selector lemma needs the short call data case.
 -/
 
