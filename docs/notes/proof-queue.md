@@ -161,7 +161,7 @@ or projected execution obligations in those entries.
 * Retention cursor and interval composition checked against two signed histories.
 
 * Checked-in compact Lean upgrade witnesses are consumed by Rust.
-  `ZkLeanUpgradeEmit.lean --check` independently regenerates and
+  `lake exe zklean-upgrade-emit --check` independently regenerates and
   compares the three witnesses and their public interfaces.
 * Public read requests support arbitrary order, repeats, automatic
   registration and multiple receipts. The producer searches for a

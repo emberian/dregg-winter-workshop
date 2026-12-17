@@ -267,7 +267,7 @@ The direct Slab emitter flattens a `TyCert`. It checks the source first, reuses 
   [`bad_weak_refined`], [6,248], [4,964], [8,192], [2,662,540],
 )
 
-All three started at 8,192 slots. Only the first crossed the padding threshold, reducing the declared layout by 43.7%. The Rust consumer of the regenerated witnesses rejects the weak statement under the strong floor. That statement checks under its own weaker policy. On the SemVM path the reference execution fell from 7,105,524 to 6,223,409 live region words while its lane exponents stayed fixed. Receipt length also depends on the padded layout. `ZkLeanUpgradeEmit.lean --check` compares the three regenerated witnesses and their public interfaces with the files the Rust consumer reads.
+All three started at 8,192 slots. Only the first crossed the padding threshold, reducing the declared layout by 43.7%. The Rust consumer of the regenerated witnesses rejects the weak statement under the strong floor. That statement checks under its own weaker policy. On the SemVM path the reference execution fell from 7,105,524 to 6,223,409 live region words while its lane exponents stayed fixed. Receipt length also depends on the padded layout. `lake exe zklean-upgrade-emit --check` compares the three regenerated witnesses and their public interfaces with the files the Rust consumer reads.
 
 == Incremental certification <sec-zolean-incremental>
 

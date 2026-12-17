@@ -147,12 +147,11 @@ The [SDK wallet](../../dreggference/crates/dreggference-sdk/src/dreggfi_router.r
 Both PayWord verification keys changed. Only new pools pinned to these keys have this guarantee. Reproduce with warm Lean dependencies and the scoped Rust tests.
 
 ```sh
-cd panzk/lean   # after lake build PanZk; checks both shipped PayWord programs against the Lean emitter
+out=$(mktemp -d)   # both shipped PayWord programs against the Lean emitter
+(cd panzk/lean && lake exe pool5-payword-emit "$out")
 for d in 2 12; do
-  printf 'import PanZk.Pool.Pool5PayWordSlabEmit\n#eval PanZk.Pool.Pool5PayWord.emitPool5PayWordWprg %s 16 "/tmp/payword_d%s.wprg"\n' $d $d | lake env lean -M 8000 --stdin
-  gzip -dc ../../dreggference/crates/dreggference-wire/artifacts/pool5_payword_d${d}_s16.wprg.gz | cmp - /tmp/payword_d$d.wprg
+  gzip -dc dreggference/crates/dreggference-wire/artifacts/pool5_payword_d${d}_s16.wprg.gz | cmp - "$out/pool5_payword_d${d}_s16.wprg"
 done
-cd ../..
 DSIG_THREADS=2 cargo test --offline --locked -j2 -p dreggference-wire --features std --lib -- pool5_payword::tests --test-threads=1
 ```
 

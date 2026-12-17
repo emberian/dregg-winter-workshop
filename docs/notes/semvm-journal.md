@@ -143,7 +143,7 @@ for i in 1 2; do
   DWW_OUT="$W/step$i" DWW_ITEM="$W/cold/${item##*/}" DWW_FP_PCS_INLINE="$W/cold" \
     DWW_HEAD="$W/s$i/head" DWW_PREVIOUS="$W/step$i/receipt" t reopen
 done
-(cd panzk/lean && lake env lean -M 8000 PanZk/Zkvm/JournalInduction.lean)
+(cd panzk/lean && lake build PanZk.Zkvm.JournalInduction)
 ```
 
 Each step's append log prints `host_openings=0 guest_openings=N`, and the

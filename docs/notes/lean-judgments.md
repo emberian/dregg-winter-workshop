@@ -43,10 +43,9 @@ certificate format.
 
 ## Replay
 
-From `panzk/lean` with `PanZk` built, compile the emitter with
-`lake env lean -M 8000 -o .lake/build/lib/lean/ZkLeanUpgradeEmit.olean ZkLeanUpgradeEmit.lean`,
-then run `lake env lean -M 8000 tests/SpineReuse.lean` and
-`lake env lean -M 8000 --run ZkLeanUpgradeEmit.lean --check ../crates/panzk-zkvm/artifacts`.
+From `panzk/lean`, `lake build PanZkTests` checks SpineReuse with the other
+certificate tests, and `lake exe zklean-upgrade-emit --check ../crates/panzk-zkvm/artifacts`
+regenerates the exports.
 [SpineReuse](../../panzk/lean/tests/SpineReuse.lean)
 checks the three exports and replays the selected Slab fact and goal
 programs on their actual private rows, including padding. It rejects a
