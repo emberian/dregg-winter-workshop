@@ -31,14 +31,21 @@
 //! `k` single steps leave, and its statement publishes the words of the last
 //! application only. `PanZk.Zkvm.CycleLanes.step_iff` states this relation.
 //! A receiver's work is independent of `copies`.
+//!
+//! The rows, links, Keccak instances and statement positions of the Base,
+//! Step and Join keys are the Lean templates `Dsig.Sheetpan.Work.template`
+//! and `Dsig.Sheetpan.Work.Base.template` (`descriptors/work.spg`,
+//! `descriptors/work_base.spg`), evaluated at [`Program`]'s registration
+//! values (`Dsig.Sheetpan.Work.Reg.params`) and installed by
+//! [`crate::lean_piece`]. This module writes the traces and the parameters.
 use super::standard_unified as uni;
 use super::super::wrap::Rows;
 use crate::circuit::StepError;
-use crate::structured::{LinkRangeRule, StructWordLin as W, StructWordRegion, StructWordTerm as T};
+use crate::lean_piece::{Template, WORK, WORK_BASE};
 use crate::transition::HashPort;
 use crate::unified::UnifiedStepSpec;
 use dsig_field::keccak::keccak_p12;
-use dsig_slab::word_ops::{ShiftOp, WordCircuitBundle, WordSystem};
+use dsig_slab::word_ops::{WordCircuitBundle, WordSystem};
 use dsig_slab::{Layout, SegId};
 
 pub type Digest = [u64; 4];
@@ -117,19 +124,6 @@ fn block(prev: Digest, chunk: &[u64], domain: u64) -> [u64; 25] {
     state[4 + chunk.len()] ^= domain;
     state[20] ^= 1 << 63;
     state
-}
-
-// Padding constant of input word `i` in a digest block with `len` message
-// words. Words below 4 + len are linked, not constant.
-fn pad(len: usize, i: usize, domain: u64) -> u64 {
-    let mut v = 0;
-    if i == 4 + len {
-        v ^= domain;
-    }
-    if i == 20 {
-        v ^= 1 << 63;
-    }
-    v
 }
 
 fn chain(old: Digest, message: &[u64], domain: u64) -> Digest {
@@ -228,8 +222,10 @@ impl Program {
                 return Err(bad);
             }
         }
+        // A Step program reads one state, a Join program two.
         if ports.state_in.is_empty()
-            || ports.state_in.len() != ports.state_out.len()
+            || (ports.state_in.len() != ports.state_out.len()
+                && ports.state_in.len() != 2 * ports.state_out.len())
             || ports.state_in.iter().any(|&i| i >= n)
             || ports.fixed.iter().any(|&(i, _)| i >= n)
             || hashes
@@ -322,20 +318,15 @@ impl Program {
     pub(super) fn vars(&self) -> usize {
         self.vars
     }
+    // A Join program reads two states (`Program::new` accepts that form).
+    fn joins(&self) -> bool {
+        self.ports.state_in.len() == 2 * self.ports.state_out.len()
+    }
+    // Digest blocks of one application: a Join's right digest, the
+    // published words, the new state (`Dsig.Sheetpan.Work.Reg.blocks`).
     fn digest_blocks(&self) -> usize {
-        (self.state_words() + self.public_words()).div_ceil(CHUNK)
-    }
-    // Work words fixed to zero: four, which the Base key publishes as the
-    // empty digest, then the statement's padding.
-    fn zero(&self) -> usize {
-        self.system.word_count
-    }
-    fn zeros(&self) -> std::ops::Range<usize> {
-        self.zero()..self.zero() + 4 + self.pad
-    }
-    // Statement order after the state: public words, padding, digest.
-    fn padding(&self) -> std::ops::Range<usize> {
-        self.zero() + 4..self.zero() + 4 + self.pad
+        let lead = if self.joins() { 4 } else { 0 };
+        (lead + self.public_words() + self.ports.state_out.len()).div_ceil(CHUNK)
     }
 
     pub fn capacity(&self) -> Capacity {
@@ -425,39 +416,54 @@ impl Program {
         Ok(())
     }
 
-    // The loaded rows and the registered constants in every lane, the zero
-    // words, and the state carried from each lane to the next.
-    fn region(&self, seg: SegId) -> StructWordRegion {
-        let k = self.copies;
-        let mut reg = StructWordRegion::new(seg, self.vars - 6 - self.word_vars, self.word_vars);
+    /// `Dsig.Sheetpan.Work.Reg.params` of this program in a Step key, or
+    /// with `join` a Join key, whose children's work words start at
+    /// statement word `at`.
+    fn params(&self, join: bool, at: usize, rows: Rows, tree_vars: usize) -> Vec<u64> {
         let sys = &self.system;
+        let p = &self.ports;
+        let header = [
+            self.copies,
+            self.word_vars,
+            self.vars - 6 - self.word_vars,
+            usize::from(join),
+            at,
+            rows.base,
+            rows.instances,
+            tree_vars - 11,
+            uni::PIN_WORD,
+            sys.word_count,
+            self.pad,
+            self.hashes.len(),
+            sys.num_rows(),
+        ];
+        let mut lists = vec![
+            indices(&p.state_in),
+            indices(&p.state_out),
+            indices(&p.public),
+            p.fixed.iter().map(|&(i, _)| i as u64).collect(),
+            p.fixed.iter().map(|&(_, v)| v).collect(),
+            sys.consts.iter().flatten().copied().collect(),
+        ];
+        for h in &self.hashes {
+            lists.push(indices(&h.input));
+            lists.push(indices(&h.output));
+        }
         for row in 0..sys.num_rows() {
-            let [a, b, c] = core::array::from_fn(|side| W {
-                terms: sys
-                    .row_terms(row, side)
-                    .iter()
-                    .map(|t| T::same(t.word_idx, t.shift_op()))
-                    .collect(),
-                constant: sys.consts[row][side],
-            });
-            reg.push_and(0, k, a, b, c);
-        }
-        for &(i, v) in &self.ports.fixed {
-            reg.push_xor(0, k, W::same(i as u32).with_const(v));
-        }
-        for i in self.zeros() {
-            reg.push_xor(0, 1, W::same(i as u32));
-        }
-        if k > 1 {
-            for (&i, &o) in self.ports.state_in.iter().zip(&self.ports.state_out) {
-                reg.push_xor(
-                    1,
-                    k - 1,
-                    W::same(i as u32).with_term(T::shifted(o as u32, ShiftOp::Id, -1)),
-                );
+            for side in 0..3 {
+                let terms = sys.row_terms(row, side);
+                lists.push(terms.iter().map(|t| u64::from(t.word_idx)).collect());
+                lists.push(terms.iter().map(|t| u64::from(t.op)).collect());
             }
         }
-        reg
+        encode(&header, &lists)
+    }
+
+    /// Keccak instances of a step below the rest of the tree segment's:
+    /// the digest blocks and hash ports of every application
+    /// (`Dsig.Sheetpan.Work.first`).
+    fn keccak_rows(&self) -> usize {
+        self.copies * (self.digest_blocks() + self.hashes.len())
     }
 
     fn segment(&self, layout: &Layout, name: &str) -> Result<SegId, String> {
@@ -469,38 +475,21 @@ impl Program {
     }
 }
 
-fn link(
-    spec: &mut UnifiedStepSpec,
-    src: (SegId, usize),
-    dst: (SegId, usize),
-    pairs: Vec<(usize, usize)>,
-) {
-    link_each(spec, src, dst, 1, (0, 0), pairs)
+fn indices(words: &[usize]) -> Vec<u64> {
+    words.iter().map(|&i| i as u64).collect()
 }
 
-// The same word pairs at `count` positions, `1 << strides.0` source words
-// and `1 << strides.1` destination words apart. One position has no stride.
-fn link_each(
-    spec: &mut UnifiedStepSpec,
-    src: (SegId, usize),
-    dst: (SegId, usize),
-    count: usize,
-    strides: (usize, usize),
-    pairs: Vec<(usize, usize)>,
-) {
-    let strides = if count == 1 { (0, 0) } else { strides };
-    for group in pairs.chunks(240) {
-        spec.link_ranges.push(LinkRangeRule {
-            src_seg: src.0,
-            src_word_base: src.1,
-            src_stride_log: strides.0,
-            dst_seg: dst.0,
-            dst_word_base: dst.1,
-            dst_stride_log: strides.1,
-            count,
-            word_pairs: group.to_vec(),
-        });
+/// `Dsig.Sheetpan.Work.encode`: the header, each list's start and length,
+/// then the lists.
+fn encode(header: &[usize], lists: &[Vec<u64>]) -> Vec<u64> {
+    let mut out: Vec<u64> = header.iter().map(|&w| w as u64).collect();
+    let mut start = header.len() + 2 * lists.len();
+    for l in lists {
+        out.extend([start as u64, l.len() as u64]);
+        start += l.len();
     }
+    out.extend(lists.iter().flatten());
+    out
 }
 
 // The common KeccakCo covers every row of the tree segment. Program
@@ -523,16 +512,11 @@ fn tree(
     Ok(tree)
 }
 
-// `row` is the whole tree segment: inputs, then as many outputs.
-fn fill(row: &mut [u64], instance: usize, mut state: [u64; 25]) -> Digest {
-    let input = instance * 32;
-    let output = row.len() / 2 + input;
-    row[input..input + 25].copy_from_slice(&state);
-    row[input + 25..input + 32].fill(0);
-    keccak_p12(&mut state);
-    row[output..output + 25].copy_from_slice(&state);
-    row[output + 25..output + 32].fill(0);
-    state[..4].try_into().unwrap()
+// The `len` statement words the installed template published from `at`.
+fn read_back(spec: &UnifiedStepSpec, words: &[u64], at: usize, len: usize, public: &mut [u64]) {
+    for i in at..at + len {
+        public[i] = words[spec.dynamic_positions[i]];
+    }
 }
 
 /// Base key: publish the first state, zero public words and the empty
@@ -549,54 +533,36 @@ pub(super) fn base(
     public: &mut Vec<u64>,
 ) -> Result<(), String> {
     let seg = program.segment(layout, "work")?;
-    let range = layout.word_range(seg);
     let p = &program.ports;
-    let mut reg = StructWordRegion::new(seg, 0, program.vars - 6);
-    let w = &mut words[range.clone()];
-    w.fill(0);
-    match start {
-        Start::Constant(values) => {
-            if values.len() != p.state_out.len() {
-                return Err("initial state length".into());
-            }
-            for (&i, &v) in p.state_out.iter().zip(values) {
-                w[i] = v;
-                reg.push_xor(0, 1, W::same(i as u32).with_const(v));
-            }
-        }
-        Start::Tip => {
-            if p.state_out.len() != 4 || tip_pin + 4 > pins.len() {
-                return Err("a tip start needs a four-word state".into());
-            }
-            for (j, &i) in p.state_out.iter().enumerate() {
-                w[i] = pins[tip_pin + j];
-            }
-            link(
-                spec,
-                (main, 0),
-                (seg, 0),
-                (0..4)
-                    .map(|j| (uni::compact_pin_word(tip_pin + j), p.state_out[j]))
-                    .collect(),
-            );
-        }
+    let (tip, values) = match start {
+        Start::Constant(values) if values.len() == p.state_out.len() => (false, values.clone()),
+        Start::Constant(_) => return Err("initial state length".into()),
+        Start::Tip if p.state_out.len() == 4 && tip_pin + 4 <= pins.len() => (true, vec![]),
+        Start::Tip => return Err("a tip start needs a four-word state".into()),
+    };
+    let at = public.len();
+    if spec.dynamic_positions.len() != at {
+        return Err("work statement position".into());
     }
-    let digest = [0, 1, 2, 3].map(|j| program.zero() + j);
-    for i in p.public.iter().copied().chain(digest).chain(program.padding()) {
-        reg.push_xor(0, 1, W::same(i as u32));
-    }
-    spec.word_regions.push(reg);
-    for i in p
-        .state_out
-        .iter()
-        .chain(&p.public)
-        .copied()
-        .chain(program.padding())
-        .chain(digest)
-    {
-        spec.dynamic_positions.push(range.start + i);
-        public.push(words[range.start + i]);
-    }
+    let params = encode(
+        &[
+            usize::from(tip),
+            tip_pin,
+            uni::PIN_WORD,
+            program.system.word_count,
+            program.pad,
+            at,
+            program.vars - 6,
+        ],
+        &[indices(&p.state_out), indices(&p.public), values],
+    );
+    words[layout.word_range(seg)].fill(0);
+    Template::decode(WORK_BASE)?
+        .piece(&params)?
+        .install(layout, &[seg, main], words, spec)?;
+    let len = spec.dynamic_positions.len() - at;
+    public.resize(at + len, 0);
+    read_back(spec, words, at, len, public);
     Ok(())
 }
 
@@ -645,10 +611,8 @@ pub(super) fn join(
     )
 }
 
-// One child is a Step and two are a Join. The children's states fill the
-// program's declared input in order. The digest chain starts from the
-// first child's digest. A second child's digest is the first four words
-// of the message, under the Join domain byte.
+// One child is a Step and two are a Join: write the traces, then install
+// `Dsig.Sheetpan.Work.template`.
 #[allow(clippy::too_many_arguments)]
 fn apply(
     layout: &Layout,
@@ -665,9 +629,6 @@ fn apply(
     let seg = program.segment(layout, name)?;
     let range = layout.word_range(seg);
     let p = &program.ports;
-    let (main, pins) = children[0];
-    // Words of one child's state, of the statement's public part
-    // (padding included) and of this program's own public words.
     let s = p.state_out.len();
     let m = p.public.len() + program.pad;
     let join = children.len() == 2;
@@ -675,213 +636,34 @@ fn apply(
         || children
             .iter()
             .any(|(_, pins)| at + s + m + 4 > pins.len() || pins.len() != public.len())
+        || spec.dynamic_positions.len() != public.len()
     {
         return Err("work pins".into());
     }
     let n = program.system.word_count;
     let k = program.copies;
-    let stride = 1usize << program.word_vars;
     words[range.clone()].fill(0);
     if let Some(witness) = witness {
         if witness.len() != k * n {
             return Err("cycle witness length".into());
         }
         for copy in 0..k {
-            let to = range.start + copy * stride;
+            let to = range.start + (copy << program.word_vars);
             words[to..to + n].copy_from_slice(program.trace(witness, copy));
         }
     }
-    spec.word_regions.push(program.region(seg));
-    for (c, &(child, _)) in children.iter().enumerate() {
-        link(
-            spec,
-            (child, 0),
-            (seg, 0),
-            (0..s)
-                .map(|i| (uni::compact_pin_word(at + i), p.state_in[c * s + i]))
-                .collect(),
-        );
-    }
-
-    // Keccak rows, column-major: block j of application c is row
-    // first + j * k + c, and port q of application c follows all blocks at
-    // row hash0 + q * k + c. Each column is one strided link.
-    let (domain, lead) = if join { (JOIN_DOMAIN, 4) } else { (STEP_DOMAIN, 0) };
-    // Message words: a second child's digest, linked from its pins, then
-    // the program's public words and new state, linked from the work.
-    let message: Vec<usize> = p.public.iter().chain(&p.state_out).copied().collect();
-    let length = lead + message.len();
-    let blocks = length.div_ceil(CHUNK);
-    let ports = program.hashes.len();
     let first = rows
         .base
-        .checked_sub(k * (blocks + ports))
+        .checked_sub(program.keccak_rows())
         .ok_or("too many program hashes")?;
     let tree = tree(layout, spec, rows, first)?;
-    let tree_range = layout.word_range(tree);
-    let lane = |copy: usize, i: usize| words[range.start + copy * stride + i];
-    let pinned = at + s + m;
-    let values: Vec<Vec<u64>> = (0..k)
-        .map(|copy| {
-            let other = children.get(1).map_or(&[][..], |(_, pins)| &pins[pinned..pinned + 4]);
-            other
-                .iter()
-                .copied()
-                .chain(message.iter().map(|&i| lane(copy, i)))
-                .collect()
-        })
-        .collect();
-    let hashed: Vec<Vec<[u64; 25]>> = program
-        .hashes
-        .iter()
-        .map(|h| {
-            (0..k)
-                .map(|copy| HashPort::padded(h.input.map(|i| lane(copy, i))))
-                .collect()
-        })
-        .collect();
-    let mut constants = StructWordRegion::new(tree, layout.segment(tree).vars - 11, 5);
-    let row = &mut words[tree_range.clone()];
-    let input = |instance: usize| (tree, instance * 32);
-    let output = |instance: usize| (tree, (rows.instances + instance) * 32);
-    let carried: Vec<(usize, usize)> = (0..4).map(|i| (i, i)).collect();
-
-    // Rolling digest. Block j carries the output of block j-1, and the
-    // first block of an application carries the digest of the previous
-    // application, or of the first child's statement.
-    let mut digest: Digest = pins[pinned..pinned + 4].try_into().unwrap();
-    for (copy, values) in values.iter().enumerate() {
-        for (j, chunk) in values.chunks(CHUNK).enumerate() {
-            digest = fill(row, first + j * k + copy, block(digest, chunk, domain));
-        }
-    }
-    for j in 0..blocks {
-        let column = first + j * k;
-        if j == 0 {
-            link(
-                spec,
-                (main, 0),
-                input(column),
-                (0..4)
-                    .map(|i| (uni::compact_pin_word(pinned + i), i))
-                    .collect(),
-            );
-            if let Some(&(other, _)) = children.get(1) {
-                link(
-                    spec,
-                    (other, 0),
-                    input(column),
-                    (0..4)
-                        .map(|i| (uni::compact_pin_word(pinned + i), 4 + i))
-                        .collect(),
-                );
-            }
-            if k > 1 {
-                link_each(
-                    spec,
-                    output(first + (blocks - 1) * k),
-                    input(column + 1),
-                    k - 1,
-                    (5, 5),
-                    carried.clone(),
-                );
-            }
-        } else {
-            link_each(spec, output(column - k), input(column), k, (5, 5), carried.clone());
-        }
-        // Positions lead.. of the whole message are work words.
-        let from = (j * CHUNK).max(lead);
-        let to = ((j + 1) * CHUNK).min(length);
-        if from < to {
-            link_each(
-                spec,
-                (seg, 0),
-                input(column),
-                k,
-                (program.word_vars, 5),
-                (from..to)
-                    .map(|at| (message[at - lead], 4 + at - j * CHUNK))
-                    .collect(),
-            );
-        }
-    }
-    // Every full block has the same padding, so one row per word covers
-    // them all. The last block is padded at its own length.
-    let full = length / CHUNK;
-    if full > 0 {
-        for i in 4 + CHUNK..32 {
-            constants.push_xor(
-                first,
-                full * k,
-                W::same(i as u32).with_const(pad(CHUNK, i, domain)),
-            );
-        }
-    }
-    if full < blocks {
-        let len = length % CHUNK;
-        for i in 4 + len..32 {
-            constants.push_xor(
-                first + full * k,
-                k,
-                W::same(i as u32).with_const(pad(len, i, domain)),
-            );
-        }
-    }
-
-    // One Keccak row per registered hash port and application.
-    let hash0 = first + blocks * k;
-    for (q, (h, states)) in program.hashes.iter().zip(hashed).enumerate() {
-        let column = hash0 + q * k;
-        for (copy, state) in states.into_iter().enumerate() {
-            fill(row, column + copy, state);
-        }
-        link_each(
-            spec,
-            (seg, 0),
-            input(column),
-            k,
-            (program.word_vars, 5),
-            h.input.into_iter().zip(0..8).collect(),
-        );
-        link_each(
-            spec,
-            output(column),
-            (seg, 0),
-            k,
-            (5, program.word_vars),
-            (0..4).zip(h.output).collect(),
-        );
-    }
-    if ports > 0 {
-        let padded = HashPort::padded([0; 8]);
-        for i in 8..32 {
-            constants.push_xor(
-                hash0,
-                ports * k,
-                W::same(i as u32).with_const(padded.get(i).copied().unwrap_or(0)),
-            );
-        }
-    }
-    spec.word_regions.push(constants);
-
-    let last = range.start + (k - 1) * stride;
-    let out = tree_range.start + (rows.instances + hash0 - 1) * 32;
-    let own = p.public.len();
-    for i in 0..s + m + 4 {
-        let position = if i < s {
-            last + p.state_out[i]
-        } else if i < s + own {
-            last + p.public[i - s]
-        } else if i < s + m {
-            // Padding lives in the first lane.
-            range.start + program.padding().start + i - s - own
-        } else {
-            out + i - s - m
-        };
-        spec.dynamic_positions[at + i] = position;
-        public[at + i] = words[position];
-    }
-    debug_assert_eq!(public[at + s + m..at + s + m + 4], digest);
+    let mut segs = vec![seg, tree];
+    segs.extend(children.iter().map(|&(child, _)| child));
+    let params = program.params(join, at, rows, layout.segment(tree).vars);
+    Template::decode(WORK)?
+        .piece(&params)?
+        .install(layout, &segs, words, spec)?;
+    read_back(spec, words, at, s + m + 4, public);
     Ok(())
 }
 

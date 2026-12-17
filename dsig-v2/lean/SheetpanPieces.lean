@@ -2,6 +2,8 @@ import Dsig.Sheetpan.PinGate
 import Dsig.Sheetpan.Target
 import Dsig.Sheetpan.Fft
 import Dsig.Sheetpan.Bs
+import Dsig.Sheetpan.Chain
+import Dsig.Sheetpan.Work
 
 /-!
 Emit the templates of `Dsig.Sheetpan` that `dsig-sheetpan` loads, and the
@@ -25,7 +27,9 @@ def consts : String :=
 
 def outputs : List (String × ByteArray) :=
   [("pin_gate.spg", PinGate.template.bytes), ("target.spg", Target.template.bytes),
-   ("fft.spg", Fft.template.bytes), ("bs.spg", Bs.template.bytes),
+   ("fft.spg", Fft.template.bytes), ("bs.spg", Bs.template.bytes), ("chain4.spg", Chain.deg4.bytes),
+   ("chain2.spg", Chain.deg2.bytes),
+   ("work.spg", Work.template.bytes), ("work_base.spg", Work.Base.template.bytes),
    ("sheetpan_pieces.rs", consts.toUTF8)]
 
 def main (args : List String) : IO UInt32 := do
