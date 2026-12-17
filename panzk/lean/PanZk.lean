@@ -155,6 +155,7 @@ import PanZk.Layerless.ChainClass
 import PanZk.Layerless.ChainMath
 import PanZk.Layerless.ChainSpec
 import PanZk.Layerless.ChainWorkSpec
+import PanZk.Layerless.ChainCell
 import PanZk.Bushel.Authmesh
 import PanZk.Bushel.DelegatedOracle
 import PanZk.Bushel.CapGraph
