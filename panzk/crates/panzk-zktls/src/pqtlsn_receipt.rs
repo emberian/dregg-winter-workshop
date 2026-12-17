@@ -33,6 +33,35 @@
 //! ([`VerifiedReceipt::response`]); the witnessed-call proof (`PanZk.WitnessedCall.Statement`,
 //! whose witness [`witness`] produces) replaces that disclosure with a proof about the hidden
 //! plaintext.
+//!
+//! # Fixtures
+//!
+//! `tests/fixtures/pqtlsn/<name>.pqtlsn` are real receipts, `Receipt::to_bytes` as pqtlsn's
+//! notary wrote them, made with pqtlsn's own code at rev 29670910 (branch `witnessed-call`). Each
+//! session runs pqtlsn's authenticated engine (peek resistant, relayed release, statement kind 1)
+//! with group `X25519MLKEM768` (0x11EC) and suite `TLS_CHACHA20_POLY1305_SHA256` (0x1303). It runs
+//! against pqtlsn-test-support's offline TLS 1.3 server (`serve_shaped`), which holds an Ed25519
+//! certificate for the fixture's name from a fresh test root (`<name>.root.der`). Every receipt
+//! discloses `SATS_0`, and all but `zktls-oracle-price` also disclose `CATS_0`. Both secrets are
+//! the ones the signed statement commits to, so no secret comes from outside the receipt.
+//! `<name>.pins.hex` is the SHA3-256 of each seat key, seat by seat. `time_unix` is the
+//! generating session's clock.
+//!
+//! The fixtures:
+//! * `witnessed-call`: two parties, a messages-API `POST /v1/messages` to `api.anthropic.com`.
+//!   - The headers are `Host`, `x-api-key` (a printable placeholder, private),
+//!     `content-type`, `anthropic-version`, `Connection: close` and `Content-Length`.
+//!   - The body is byte for byte `render σ chatTemplate.skel` of
+//!     `PanZk.WitnessedCall.Example`, with the system prompt and the user message private
+//!     (class Any).
+//!   - The answer is a chunked `text/event-stream`: message_start, content_block_start, nine
+//!     text deltas with newlines and non-ASCII, content_block_stop, message_delta and
+//!     message_stop.
+//!   - On the wire it is a `NewSessionTicket`, seven data records whose six boundaries all fall
+//!     inside events, and the `close_notify`.
+//! * `zktls-oracle-price` and `zktls-oracle-quote` (`api.oracle.example`), `fiat-payment`
+//!   (`bank.test`) and `otc-quote` (`otc.test`): three seats, threshold two.
+//! * `web-owner` (`alice.test`): two parties.
 
 pub use pqtlsn_wire;
 use pqtlsn_wire::Keccak;
