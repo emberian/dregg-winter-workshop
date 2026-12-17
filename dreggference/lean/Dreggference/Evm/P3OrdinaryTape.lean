@@ -751,11 +751,17 @@ def encode (p : Program) : ByteArray :=
 
 section Emit
 
-/-- The interpreter's memory: the prefix stays below the nibble tables at
-register 379, every register below the tape at 5,883, and each run length in
-16 bits. -/
-def fitsOf (n0 : Nat) (p : Program) : Bool :=
-  n0 + p.cut ≤ 379 && n0 + p.ops.size ≤ 5883 && p.cut ≤ p.ops.size && p.ops.size ≤ 16383
+/-- The interpreter's memory and order: the prefix stays below the nibble
+tables at register 379, every register below the tape at 5,883, and each run
+length in 16 bits; the two blocks of bit weights lie in the prefix; and no
+prefix operation reads the statement projections, registers `q ..< n0`,
+which the interpreter writes only after the prefix. -/
+def fitsOf (n0 q : Nat) (p : Program) : Bool :=
+  n0 + p.cut ≤ 379 && n0 + p.ops.size ≤ 5883 && p.cut ≤ p.ops.size && p.ops.size ≤ 16383 &&
+  n0 ≤ p.bits0 && p.bits0 + 32 ≤ n0 + p.cut && p.bits1 + 32 ≤ n0 + p.cut &&
+  (List.range p.cut).all fun k => match p.ops[k]? with
+    | some (_, a, b) => (decide (a < q) || decide (n0 ≤ a)) && (decide (b < q) || decide (n0 ≤ b))
+    | none => true
 
 def planOf (n0 : Nat) (p : Program) : P3NativeOrdinary.Plan :=
   let tape := encode p
@@ -776,7 +782,10 @@ def hex (b : ByteArray) : String :=
 variable (S : Shape)
 
 def tape : ByteArray := encode (program S)
-def fits : Bool := fitsOf S.inputCount (program S)
+/-- The first statement projection: the inputs after `gamma`. -/
+def pubStart : Nat := S.gammaNode + 1
+
+def fits : Bool := fitsOf S.inputCount (pubStart S) (program S)
 def plan : P3NativeOrdinary.Plan := planOf S.inputCount (program S)
 
 /-- The `ordinaryTape` and `ordinaryFields` entries a reader needs to run the
@@ -799,7 +808,7 @@ def tight : Bool :=
   let r := (compile S).run {}
   let ((bits, c, m), dag) := r
   let props := proposal S
-  fitsOf S.inputCount (programOf S.inputCount r) &&
+  fitsOf S.inputCount (pubStart S) (programOf S.inputCount r) &&
   agrees S.inputCount dag bits c m (schedule S.inputCount dag bits c m) &&
   (keys S).all fun key => (props.find? (·.1 == (key.1, shiftKey key.2))).any fun p =>
     p.2.norm = (keyNaive S key).norm
