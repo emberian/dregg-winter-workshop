@@ -257,14 +257,8 @@ pub(super) fn refund(args: &[String]) -> Result<()> {
 
 /// The operator's receipt key, which its registered identity pins.
 fn operator_key() -> Result<ReceiptPqKey> {
-    let dir = std::env::var_os("DREGG_OPERATOR_OFFER")
-        .ok_or("set DREGG_OPERATOR_OFFER to the operator's offer directory")?;
-    let seed = zeroize::Zeroizing::new(std::fs::read(Path::new(&dir).join("worker.key"))?);
-    let seed: [u8; 57] = seed
-        .as_slice()
-        .try_into()
-        .map_err(|_| "worker.key is not a 57-byte Ed448 seed")?;
-    Ok(ReceiptPqKey::from_ed448(&Ed448SigningKey::from_seed(seed)))
+    let seed = super::operator_claim::operator_seed()?;
+    Ok(ReceiptPqKey::from_ed448(&Ed448SigningKey::from_seed(*seed)))
 }
 
 fn route(pool: &Deployment, vk: Address, recipient: Word) -> Route {

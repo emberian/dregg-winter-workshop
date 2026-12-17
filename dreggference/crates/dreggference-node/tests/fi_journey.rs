@@ -688,10 +688,14 @@ pub fn funded_signed_replay_purchase_settles_on_the_local_stack() {
     );
     let payout_peer = run.join("payout/provider");
     wait_file(&payout_peer, &mut payout_host.0, Duration::from_secs(120));
+    // The operator's payout signs with the key of its offer directory.
     let operator = Role {
         run: &run,
         dir: run.join("operator"),
-        env: vec![],
+        env: vec![(
+            "DREGG_OPERATOR_OFFER",
+            std::env::var("OPERATOR_OFFER").expect("provision names the offer directory"),
+        )],
     };
     let operator_state = run.join("operator");
     // The payout needs nothing of the buyer's: its order directory is away.

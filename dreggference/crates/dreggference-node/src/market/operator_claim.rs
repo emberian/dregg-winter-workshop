@@ -6,6 +6,7 @@ use dreggference_node::{
     bonsai_engine::meter::{WorkerJournal, WorkerMeter},
     receipt_pq::ReceiptPqKey,
 };
+use dreggference_wire::dregg_id::ed448::Ed448SigningKey;
 use dreggference_sdk::dreggfi_router::{ChainShieldedPool, WalletPublicDescriptor};
 use dreggference_wire::{
     mldsa44::{mldsa44_verify, MLDSA44_PK_LEN, MLDSA44_SIG_LEN},
@@ -142,6 +143,19 @@ pub(super) struct Payment {
     source: Source,
 }
 
+/// The operator's `Ed448` seed: `worker.key` of its offer directory
+/// (`DREGG_OPERATOR_OFFER`), which also signs its bids and receipts.
+pub(super) fn operator_seed() -> Result<Zeroizing<[u8; 57]>> {
+    let dir = std::env::var_os("DREGG_OPERATOR_OFFER")
+        .ok_or("set DREGG_OPERATOR_OFFER to the operator's offer directory")?;
+    let seed = read(&Path::new(&dir).join("worker.key"), 57, true)?;
+    Ok(Zeroizing::new(
+        seed.as_slice()
+            .try_into()
+            .map_err(|_| "worker.key is not a 57-byte Ed448 seed")?,
+    ))
+}
+
 pub(super) fn recover(root: &Path, leaf: Word, expected: u32) -> Result<Payment> {
     let job = root.join("jobs").join(bs58::encode(leaf).into_string());
     let saved = read(&job.join(OPEN), 56 + ReservationRequest::MAX_LEN, true)?;
@@ -151,8 +165,8 @@ pub(super) fn recover(root: &Path, leaf: Word, expected: u32) -> Result<Payment>
     let r = ReservationRequest::from_bytes(body)?;
     let t = r.terms;
     t.registered_amount().map_err(|_| "invalid channel terms")?;
-    let seed = read(&root.join("operator.key"), 32, true)?;
-    let key = ReceiptPqKey::from_xi(seed.as_slice().try_into()?);
+    let seed = operator_seed()?;
+    let key = ReceiptPqKey::from_ed448(&Ed448SigningKey::from_seed(*seed));
     if expected == 0
         || leaf != r.leaf
         || r.operator != key.pk_hash()
@@ -200,7 +214,7 @@ pub(super) fn recover(root: &Path, leaf: Word, expected: u32) -> Result<Payment>
         // storage with an operator-only key, independent of the channel.
         cache_key: Zeroizing::new(blake3::derive_key(
             "dreggference/operator/claim-cache-key/v1",
-            seed.as_slice(),
+            &seed[..],
         )),
         secret: Zeroizing::new(*secret),
         salt: Zeroizing::new(salt),
