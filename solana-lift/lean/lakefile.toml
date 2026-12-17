@@ -26,6 +26,12 @@ root = "SolanaLiftReplay"
 name = "solana-consensus-emit"
 root = "SolanaConsensusEmit"
 
+# The merge pass (Dsig.Compiler.SlabMerge) on a captured bank's key, with both
+# certificate checks and sizes before and after: `solana-bank-merge CHANGES_JSON [BANK ...]`.
+[[lean_exe]]
+name = "solana-bank-merge"
+root = "SolanaBankMerge"
+
 # Which transactions of Firedancer txn/block fixtures or block dumps have the
 # shape of the Transfer leaf (or TransferChecked), and what each other SPL
 # Token instruction lacks: `solana-lift-census txn DIR ../programs/spl_token.so OUT.tsv`.
