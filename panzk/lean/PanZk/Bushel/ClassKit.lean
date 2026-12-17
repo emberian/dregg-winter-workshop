@@ -125,13 +125,32 @@ theorem mul32W_eq (m f : W) (hm : m.toNat < 2 ^ 32) : mul32W m f = m * f := by
   apply BitVec.eq_of_toNat_eq
   simp [BitVec.toNat_mul]
 
+/-- `m` times the high half of `f`. -/
+def mulHiW (m f : W) : W := mul32W m (f >>> 32)
+
+/-- `m` times the low half of `f`. -/
+def mulLoW (m f : W) : W := mul32W m ((f <<< 32) >>> 32)
+
+/-- The low word of `m * f` from its two half-products. A class's program
+    computes each half-product once (`PArm.lets`) and reads both the product
+    and whether it fits a word (`mulFitsW`) from them. -/
+def mulW (m f : W) : W := (mulHiW m f <<< 32) + mulLoW m f
+
+/-- **The word from the half-products is the product**, for `m` below
+    `2 ^ 32`. -/
+theorem mulW_eq (m f : W) (hm : m.toNat < 2 ^ 32) : mulW m f = m * f := by
+  have split : f = ((f >>> 32) <<< 32) + ((f <<< 32) >>> 32) := by bv_omega
+  have assoc : (m * (f >>> 32)) <<< 32 = m * ((f >>> 32) <<< 32) := by
+    rw [BitVec.shiftLeft_eq_mul_twoPow, BitVec.shiftLeft_eq_mul_twoPow, BitVec.mul_assoc]
+  unfold mulW mulHiW mulLoW
+  rw [mul32W_eq m (f >>> 32) hm, mul32W_eq m ((f <<< 32) >>> 32) hm, assoc, ← BitVec.mul_add,
+    ← split]
+
 /-- The product `m * f` fits a word, for `m` below `2 ^ 32`: the high half of
     `f` times `m` fits thirty-two bits, and adding the low half's product
     does not carry (`mulFitsW_iff`). -/
 def mulFitsW (m f : W) : Bool :=
-  (mul32W m (f >>> 32)) >>> 32 == 0 &&
-    leW ((mul32W m (f >>> 32)) <<< 32)
-      ((mul32W m (f >>> 32)) <<< 32 + mul32W m ((f <<< 32) >>> 32))
+  mulHiW m f >>> 32 == 0 && leW (mulHiW m f <<< 32) (mulHiW m f <<< 32 + mulLoW m f)
 
 theorem mulFitsW_iff (m f : W) (hm : m.toNat < 2 ^ 32) :
     mulFitsW m f = true ↔ m.toNat * f.toNat < 2 ^ 64 := by
@@ -154,7 +173,7 @@ theorem mulFitsW_iff (m f : W) (hm : m.toNat < 2 ^ 32) :
   have hi : (f >>> 32).toNat = f.toNat / 4294967296 := by
     simp only [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
   have z : (0 : W).toNat = 0 := rfl
-  unfold mulFitsW
+  unfold mulFitsW mulHiW mulLoW
   rw [mul32W_eq m (f >>> 32) hm, mul32W_eq m ((f <<< 32) >>> 32) hm]
   generalize f >>> 32 = fh at hi ⊢
   generalize (f <<< 32) >>> 32 = fl at lo ⊢
@@ -276,6 +295,16 @@ def mul32 (m f : BExp) : BExp :=
   (List.range 32).foldl
     (fun acc i => .add acc (.and (.sub (.lit 0) (.and (.shr m i) (.lit 1))) (.shl f i))) (.lit 0)
 
+/-- The word expression of `mulHiW`. -/
+def mulHi (m f : BExp) : BExp := mul32 m (.shr f 32)
+
+/-- The word expression of `mulLoW`. -/
+def mulLo (m f : BExp) : BExp := mul32 m (.shr (.shl f 32) 32)
+
+/-- The word expression of `mulW`, from the words `hi` and `lo` of its
+    half-products. -/
+def mulOf (hi lo : BExp) : BExp := .add (.shl hi 32) lo
+
 /-! ## Guards -/
 
 /-- A guard: comparisons of words joined by `and` and `or`. -/
@@ -329,11 +358,10 @@ def any : List G → G
   | [] => .cmp .NotEqual (.lit 0) (.lit 0)
   | g :: r => r.foldl .or g
 
-/-- `m * f` fits a word (`mulFitsW`). -/
-def mulFits (m f : BExp) : G :=
-  all [eq (.shr (mul32 m (.shr f 32)) 32) (.lit 0),
-    le (.shl (mul32 m (.shr f 32)) 32)
-      (.add (.shl (mul32 m (.shr f 32)) 32) (mul32 m (.shr (.shl f 32) 32)))]
+/-- The product whose half-products are the words `hi` and `lo` fits a word
+    (`mulFitsW`). -/
+def mulFits (hi lo : BExp) : G :=
+  all [eq (.shr hi 32) (.lit 0), le (.shl hi 32) (.add (.shl hi 32) lo)]
 
 end G
 
@@ -372,12 +400,33 @@ def copy (n src slot : Nat) : List (Nat × BExp) :=
 def clear (n slot : Nat) : List (Nat × BExp) :=
   (List.range n).map fun i => (slot + i, .lit 0)
 
-/-- One operation of a class's program: its tag, its guards and the body of
-    an accepted call. -/
+/-- One operation of a class's program: its tag, the words it binds first,
+    its guards and the body of an accepted call. Bound word `i` is slot
+    `nargs + ncells + 1 + i` in the guards and the body: a word several of
+    them use is computed once. -/
 structure PArm (Y : Type) where
   tag : Nat
+  lets : List BExp := []
   gs : List (G × Y)
   body : BBody
+
+/-- Bind words in order, each to the next slot after the environment. -/
+def binds : List BExp → BushelProg → BushelProg
+  | [], k => k
+  | x :: r, k => .letE x (binds r k)
+
+/-- The environment with the bound words appended. -/
+def bound : List BExp → List W → List W
+  | [], e => e
+  | x :: r, e => bound r (e ++ [x.eval e])
+
+/-- A program under bound words commits what it commits in the environment
+    with them appended. -/
+theorem binds_run (sg : ProgSig) (ls : List BExp) (k : BushelProg) (e : List W) :
+    ((binds ls k).run sg e).1 = (k.run sg (bound ls e)).1 := by
+  induction ls generalizing e with
+  | nil => rfl
+  | cons x r ih => exact ih (e ++ [x.eval e])
 
 open Lean Elab Tactic Meta in
 /-- Close an equation by reflexivity, checked by the kernel alone. The
@@ -448,29 +497,32 @@ theorem guards_run (gs : List (G × Y)) (k : BushelProg) (e : List W) :
       rw [ite_eq_right o, ih]
       simp only [gate, ↓reduceIte]
 
-def PArm.prog (a : PArm Y) : BushelProg := guards K a.gs (.block a.body .accept)
+def PArm.prog (a : PArm Y) : BushelProg := binds a.lets (guards K a.gs (.block a.body .accept))
 
 /-- The arm whose tag the call names, or `reject`. -/
 def dispatch : List (PArm Y) → BushelProg
   | [] => .reject
   | a :: r => .ite (.eq (.var 0) (.lit a.tag)) (a.prog K) (dispatch r)
 
-/-- **One arm computes one operation**: its guards make the operation's
-    checks at the call's environment, and its body writes the cells of the
-    accepted result. -/
+/-- **One arm computes one operation**: in the call's environment with the
+    arm's bound words appended, its guards make the operation's checks, its
+    body writes the cells of the accepted result, and writing a reason's
+    code gives the cells of that refusal. -/
 theorem arm_run (pa : PArm Y) (sa : Arm C S R Y) (c : C) (s : S)
-    (gl : checksOf pa.gs (K.env c s) = sa.checks c s)
-    (bl : cellsOf K.sg (pa.body.run (K.env c s)).1 = K.cells (sa.ok c s)) :
+    (gl : checksOf pa.gs (bound pa.lets (K.env c s)) = sa.checks c s)
+    (bl : cellsOf K.sg (pa.body.run (bound pa.lets (K.env c s))).1 = K.cells (sa.ok c s))
+    (rl : ∀ y, cellsOf K.sg ((bound pa.lets (K.env c s)).set K.why (K.code y)) =
+      K.cells (K.refuse s y)) :
     ((pa.prog K).run K.sg (K.env c s)).1 = some (K.cells (sa.run K.refuse c s)) := by
   unfold PArm.prog Arm.run
-  rw [guards_run, gl]
+  rw [binds_run, guards_run, gl]
   refine Eq.trans ?_
     (gate_map (fun r : R => some (K.cells r)) (K.refuse s) (sa.checks c s) (sa.ok c s)).symm
-  have refused : (fun y : Y => some (cellsOf K.sg ((K.env c s).set K.why (K.code y)))) =
-      fun y => some (K.cells (K.refuse s y)) :=
-    funext fun y => congrArg some (K.refuse_cells c s y)
-  show gate (fun y => some (cellsOf K.sg ((K.env c s).set K.why (K.code y)))) _
-      (some (cellsOf K.sg (pa.body.run (K.env c s)).1)) =
+  have refused : (fun y : Y => some (cellsOf K.sg ((bound pa.lets (K.env c s)).set K.why
+      (K.code y)))) = fun y => some (K.cells (K.refuse s y)) :=
+    funext fun y => congrArg some (rl y)
+  show gate (fun y => some (cellsOf K.sg ((bound pa.lets (K.env c s)).set K.why (K.code y)))) _
+      (some (cellsOf K.sg (pa.body.run (bound pa.lets (K.env c s))).1)) =
     gate (fun y => some (K.cells (K.refuse s y))) _ (some (K.cells (sa.ok c s)))
   rw [refused, bl]
 
@@ -589,11 +641,11 @@ theorem joinProg_run {S : Type} (sg : ProgSig) (cells : S → List W) (pas : Lis
     evaluation. -/
 macro "join_link" : tactic => `(tactic| exact ⟨rfl, by kernel_rfl, by kernel_rfl⟩)
 
-/-- Prove one row of a class's table: the guards and the body, each by
-    evaluation. -/
+/-- Prove one row of a class's table: the guards, the body and the refusal,
+    each by evaluation. -/
 macro "arm_link" K:term : tactic =>
-  `(tactic| exact arm_run $K _ _ _ _ (by kernel_rfl) (by kernel_rfl))
+  `(tactic| exact arm_run $K _ _ _ _ (by kernel_rfl) (by kernel_rfl) (fun _ => by kernel_rfl))
 
-#assert_std_axioms mul32W_eq mulFitsW_iff guards_run arm_run dispatch_run joinStep_some joinProg_run
+#assert_std_axioms mul32W_eq mulW_eq mulFitsW_iff binds_run guards_run arm_run dispatch_run joinStep_some joinProg_run
 
 end PanZk.Bushel.Kit

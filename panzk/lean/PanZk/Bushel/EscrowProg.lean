@@ -176,8 +176,13 @@ def migrateP : PArm Why where
     [(G.any [G.eq actor controller, G.eq actor payer], .unauthorizedCaller)]
   body := sets (load 7 0 43 ++ [bump])
 
+/-- The two half-products an arm binds, as slots `86` and `87`. -/
+abbrev hi : BExp := .var 86
+abbrev lo : BExp := .var 87
+
 def pinP : PArm Why where
   tag := 9
+  lets := [mulHi (p 12) (p 13), mulLo (p 12) (p 13)]
   gs := liveG ++
     [(G.eq held (.lit 0), .held),
      (G.eq actor payer, .unauthorizedCaller),
@@ -188,12 +193,13 @@ def pinP : PArm Why where
         G.ne (p 14) (.lit 0),
         G.ne (.or (.or (.or (p 0) (p 1)) (p 2)) (p 3)) (.lit 0),
         G.ne (.or (.or (.or (p 8) (p 9)) (p 10)) (p 11)) (.lit 0),
-        G.mulFits (p 12) (p 13), G.le settled budget,
-        G.le (mul32 (p 12) (p 13)) (.sub budget settled)], .badParams)]
+        G.mulFits hi lo, G.le settled budget,
+        G.le (mulOf hi lo) (.sub budget settled)], .badParams)]
   body := sets ([(57, .lit 0), (58, p 12), (59, p 13), (60, p 14)] ++ load 12 0 61 ++ [bump])
 
 def voucherP : PArm Why where
   tag := 10
+  lets := [mulHi (p 0) pwFee, mulLo (p 0) pwFee]
   gs := liveG ++
     [(G.eq held (.lit 0), .held),
      (G.eq closed (.lit 0), .alreadyClosed),
@@ -203,11 +209,11 @@ def voucherP : PArm Why where
      (G.all [G.ne (p 0) (.lit 0), G.ltu (p 0) (.lit 4294967296), G.le pwTicks pwMax,
         G.le (p 0) (.sub pwMax pwTicks)], .staleOrOutOfRange),
      (G.le (p 0) pwStep, .stepTooLarge),
-     (G.all [G.mulFits (p 0) pwFee, G.le settled budget,
-        G.le (mul32 (p 0) pwFee) (.sub budget settled)], .budgetExceeded),
-     (G.ne (mul32 (p 0) pwFee) (.lit 0), .staleTick)]
-  body := sets ([(81, asset), (82, .sub (.lit 0) (mul32 (p 0) pwFee)),
-      (34, .add settled (mul32 (p 0) pwFee)), (57, .add pwTicks (p 0))] ++ load 4 1 69 ++
+     (G.all [G.mulFits hi lo, G.le settled budget,
+        G.le (mulOf hi lo) (.sub budget settled)], .budgetExceeded),
+     (G.ne (mulOf hi lo) (.lit 0), .staleTick)]
+  body := sets ([(81, asset), (82, .sub (.lit 0) (mulOf hi lo)),
+      (34, .add settled (mulOf hi lo)), (57, .add pwTicks (p 0))] ++ load 4 1 69 ++
     [bump, (84, .lit 1)])
 
 /-- The arms, in the order of `Escrow.arms`. -/
