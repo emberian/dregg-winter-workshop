@@ -149,8 +149,6 @@ def witness (s t : State) (u : Update) (r : Word) : Check Wit := do
   for (m, t) in [(mHK, has && known), (mHKnA, has && known && !attN), (mKA, known && attN),
       (mKnA, known && !attN), (mKR, known && rot), (mKnR, known && !rot)] do
     a := put a m (maskOfB t)
-  a := put a hasL (if has then 0xFFFFFFFF else 0)
-  a := put a hknaL (if has && known && !attN then 0xFFFFFFFF else 0)
   -- arithmetic
   a := put (put (put (put a pS ps) pA pa) pF pf) pG pg
   a := put a pS1 (ps + 1)
@@ -179,7 +177,6 @@ def witness (s t : State) (u : Update) (r : Word) : Check Wit := do
   a := runInsts a stepInsts
   for i in [0:8] do
     a := a.set! (msgG i) (a.getD (obS + 8 + i) 0)
-    a := a.set! (finCleanG i) (a.getD (finRootG i) 0)
   return a
 
 /-- The witness of `bootCircuit` for the bootstrap `b` opening the store `s0` from its header's
@@ -293,8 +290,8 @@ def region (ins : List UInt64) : Wit := Id.run do
 
 /-- The blocked program's witness: `a` at `place j = j` below `shaBase`, then the compressions in
 order, each region at `slotBase + 1024 k` computed from the words it reads and its output words
-set to the region's output words, carries above bit 31 included (`instRows` names them by
-equality; every row reading them compares low halves). -/
+set to the low 32 bits of the region's output words (`instRows` names them by an AND row with
+`0xFFFFFFFF`, `Sha256ArxChain.instRows_out`), so they equal the add-rotate-xor witness's. -/
 def blockedWitness (a : Wit) : Except String Wit := do
   let mut b : Wit := Array.replicate blockedWords 0
   for j in [0:shaBase] do b := b.set! j (a.getD j 0)
@@ -303,7 +300,7 @@ def blockedWitness (a : Wit) : Except String Wit := do
     if let some (q, _) := firstBadRow (view r) (compressRows 0) then
       throw s!"compression region {k}: row {q} of compressRows fails"
     for j in [0:936] do b := b.set! (slotBase + 1024 * k + j) (r.getD j 0)
-    for i in [0:8] do b := b.set! (x.2.getD i 0) (r.getD (oIdx 0 i) 0)
+    for i in [0:8] do b := b.set! (x.2.getD i 0) ((r.getD (oIdx 0 i) 0) &&& 0xFFFFFFFF)
   return b
 
 /-- Every AND row of the blocked program (its block's instances, then its flat rows). -/
