@@ -1,7 +1,9 @@
 import SolanaLift.Consensus.Fold
+import SolanaLift.Consensus.Block
 
 /-!
-`solana-consensus-emit OUT_DIR CHANGES_JSON [bank | fold [BANK ...]]`, from solana-lift/lean:
+`solana-consensus-emit OUT_DIR CHANGES_JSON [bank | fold [BANK ...]]` or
+`solana-consensus-emit OUT_DIR replay FILE ...`, from solana-lift/lean:
 
     gzip -dc ../../consensus/agave/changes.json.gz > "$TMP/changes.json"
     .lake/build/bin/solana-consensus-emit ../../panzk/crates/panzk-zkvm/descriptors "$TMP/changes.json"
@@ -14,18 +16,19 @@ changes of the bank, `SolanaLift.Consensus.Fold`). With `bank` it writes instead
 tests read from a directory: `BankStep.stepCircuit` of the bank's whole change table, and the
 lattice term of its largest new image. With `fold` it writes `solana_fold_<k>.script`, the fold
 of the `k` named consecutive banks (default `rollback.json fill.json`) into one chain. `Emit`
-documents the
-vector format, `Fold` the script.
+documents the vector format, `Fold` the script. With `replay` the banks come from Svm's replay of
+real blocks (`SolanaLift.Consensus.Block`, files written by `svm-test bankchange`).
 -/
 
 open SolanaLift.Consensus
 
 def main (args : List String) : IO UInt32 := do
+  if let dir :: "replay" :: files := args then return ← emitReplay dir files
   let (dir, path, mode, names) ← match args with
     | [dir, path] => pure ((dir : System.FilePath), path, "", [])
     | [dir, path, "bank"] => pure ((dir : System.FilePath), path, "bank", [])
     | dir :: path :: "fold" :: names => pure ((dir : System.FilePath), path, "fold", names)
-    | _ => IO.eprintln "usage: solana-consensus-emit OUT_DIR CHANGES_JSON [bank | fold [BANK ...]]"; return 2
+    | _ => IO.eprintln "usage: solana-consensus-emit OUT_DIR (CHANGES_JSON [bank | fold [BANK ...]] | replay FILE ...)"; return 2
   let text ← IO.FS.readFile path
   let json ← IO.ofExcept (Lean.Json.parse text)
   if mode == "fold" then
