@@ -25,7 +25,7 @@ use dsig_slab::{
     hidden::{Coprocessor, HiddenProof},
     keccak_in_place::{KeccakInPlaceCo, KeccakInPlaceProof, PermHost, PermPort, QuarterPort},
     word_ops::{ShiftOp, WordAndCo, WordAndProof, WordLin, WordSystem},
-    zk::{uniform_target, ZkSlabError, ZkSlabProver, ZkSlabVerifier, ZkUniformOpening},
+    zk::{uniform_target, PlanChoice, ZkSlabError, ZkSlabProver, ZkSlabVerifier, ZkUniformOpening},
     Layout, SegId,
 };
 use zeroize::Zeroizing;
@@ -314,13 +314,13 @@ fn prove_inner(
     ];
     for _ in 0..16 {
         let mut t = BinTranscript::new(DOMAIN);
-        let mut p = ZkSlabProver::commit_uniform_with_params(
+        let mut p = ZkSlabProver::commit_uniform_with_plan(
             layout.clone(),
             &data,
             &shapes,
             &statement,
             PROFILE,
-            Some(params()),
+            &PlanChoice::Pinned(params()),
             rng,
             &mut t,
         )
@@ -364,13 +364,13 @@ fn verify_inner(cohort: Cohort<'_>, payment: &Payment, proof: &[u8]) -> Option<(
         hash.hidden_shape(&layout).mask_shape(),
     ];
     let mut t = BinTranscript::new(DOMAIN);
-    let mut v = ZkSlabVerifier::new_uniform_with_params(
+    let mut v = ZkSlabVerifier::new_uniform_with_plan(
         layout,
         &shapes,
         &opening,
         &payment.statement(cohort),
         PROFILE,
-        Some(params()),
+        &PlanChoice::Pinned(params()),
         &mut t,
     )
     .ok()?;

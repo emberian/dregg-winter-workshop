@@ -1,6 +1,7 @@
 import Dsig.Spine.UniformZkByteCodec
 import Dsig.Spine.UniformZkVerifySound
 import Dsig.ConcreteSecurity.EverydayRows
+import Dsig.ConcreteSecurity.Destination
 import Dsig.Tactics.StdAxioms
 
 /-!
@@ -12,7 +13,9 @@ byte-for-byte on real `SLP1` + `ZKU1` hiding `UniformPlan` `SlabCircuitProof` wi
 
 1. **Header, `planShapeValid` & `planDeployableValid` validation:**
    enforces `"SLP1"` and `"ZKU1"` magic tags, `BinZkProfile` (`Everyday80` -> `Everyday80`, tag 5,
-   32-byte digests, its plans the off-chain hiding rows `everydayHidingOffchainRows` tried in order;
+   32-byte digests, its plans the hiding rows of the destination (`everydayHidingRows dest`:
+   `everydayHidingChainRows` at `chain`, the default, `everydayHidingOffchainRows` at `offchain`)
+   tried in order;
    `Standard128` -> `Qrom128`, `Qrom148` -> wire `targetTag = 3` with elevated QROM-148 query
    schedules modeled at `Target.qrom128` for `bv ∈ {19, 20}`, both at 48 bytes), the stage-0 Merkle
    root at the profile's width, `J = 16` uniform masking rows, `padNull = 2^padBits - queries ≥ 5`
@@ -44,7 +47,8 @@ open Dsig.BinField Dsig.Piop CommRingOps Dsig.Emit
 open Dsig.Spine (laneDot)
 open Dsig.Spine.BinPcsVerify Dsig.Spine.UniformZkByteCodec
 open Dsig.Spine.UniformZkVerifySound (UniformPlanSpec)
-open Dsig.ConcreteSecurity.BinPcsPlan (Row Target shippedRows everydayHidingOffchainRows)
+open Dsig.ConcreteSecurity.BinPcsPlan (Row Target shippedRows everydayHidingChainRows
+  everydayHidingOffchainRows Destination)
 open Dsig.Compiler.SlabCircuit
 
 /-! ## 1. Security Profiles & `UniformPlan` (`J = 16`) Configuration -/
@@ -98,13 +102,13 @@ def planShapeValid (u : UniformPlanConfig) : Bool :=
 abbrev planValid (u : UniformPlanConfig) : Bool := u.planShapeValid
 
 /-- Deployable canonical `BinPcsPlan` soundness & hiding predicate: enforces hiding geometry
-(`u.planShapeValid`), membership in a canonical table (`shippedRows`, or the Everyday80 hiding rows
-`everydayHidingOffchainRows`), `u.row.meets = true` (`[CWYZ26]` proximity + the target's
+(`u.planShapeValid`), membership in a canonical table (`shippedRows`, or the Everyday80 hiding rows of
+either destination), `u.row.meets = true` (`[CWYZ26]` proximity + the target's
 round-by-round level + its envelopes), `uniformRows = 16`, and canonical
 `padBits = ceilLog2 (u.row.queries + 2)`. Rejects weak `queries = 3` toy rows. -/
 def planDeployableValid (u : UniformPlanConfig) : Bool :=
   u.planShapeValid &&
-  decide (u.row ∈ shippedRows ∨ u.row ∈ everydayHidingOffchainRows) &&
+  decide (u.row ∈ shippedRows ∨ u.row ∈ everydayHidingChainRows ∨ u.row ∈ everydayHidingOffchainRows) &&
   u.row.meets &&
   decide (u.uniformRows = 16) &&
   decide (u.padBits = ceilLog2 (u.row.queries + 2))
@@ -157,13 +161,18 @@ def uniformPlanForSlab128 (bv : Nat) (p : BinZkProfile) : Option UniformPlanConf
     | 19, .qrom148 => mkPlanFromRow microRow19Q148 3
     | _, _ => none
 
-/-- The plans `select_uniform_plan` tries at a size, in order: at `everyday80` each row of the
-size in `everydayHidingOffchainRows` (`hiding_plans(bv, Everyday80, HIDING_DESTINATION)`, the
-off-chain hiding rows), at the other profiles the plan of `uniformPlanForSlab128`. -/
-def uniformPlanCandidates (bv : Nat) (p : BinZkProfile) : List UniformPlanConfig :=
+/-- The Everyday80 hiding rows at a destination (`hiding_plans(bv, Everyday80, dest)`). -/
+def everydayHidingRows : Destination → List Row
+  | .chain => everydayHidingChainRows
+  | .offchain => everydayHidingOffchainRows
+
+/-- The plans `select_uniform_plan` tries at a size for a destination, in order: at `everyday80`
+each row of the size in `everydayHidingRows dest`, at the other profiles (one row a size) the plan
+of `uniformPlanForSlab128`. -/
+def uniformPlanCandidates (dest : Destination) (bv : Nat) (p : BinZkProfile) : List UniformPlanConfig :=
   match p with
   | .everyday80 =>
-    (everydayHidingOffchainRows.filter fun r => r.bitVars == bv).filterMap fun r => mkPlanFromRow r p.targetTag
+    ((everydayHidingRows dest).filter fun r => r.bitVars == bv).filterMap fun r => mkPlanFromRow r p.targetTag
   | _ => (uniformPlanForSlab128 bv p).toList
 
 /-- A plan's place in the table (`place_with_reserved`) when its bank index needs at most `22` bits. -/
@@ -173,20 +182,21 @@ def placePlan (segVars layoutBitVars copSlots bv : Nat) (u : UniformPlanConfig) 
 
 /-- Exact `select_uniform_plan` search step: the first plan of the size that places, else the next
 size. -/
-def resolveUniformPlanGo (segVars layoutBitVars copSlots : Nat) (p : BinZkProfile) :
+def resolveUniformPlanGo (dest : Destination) (segVars layoutBitVars copSlots : Nat) (p : BinZkProfile) :
     Nat → Nat → Option (UniformPlanConfig × ReservedPlacement)
   | _, 0 => none
   | bv, fuel + 1 =>
-    match (uniformPlanCandidates bv p).findSome? fun u =>
+    match (uniformPlanCandidates dest bv p).findSome? fun u =>
         (placePlan segVars layoutBitVars copSlots bv u).map (u, ·) with
     | some x => some x
-    | none => resolveUniformPlanGo segVars layoutBitVars copSlots p (bv + 1) fuel
+    | none => resolveUniformPlanGo dest segVars layoutBitVars copSlots p (bv + 1) fuel
 
-/-- Exact `resolve_uniform_plan` search over `bv ∈ [max layoutBitVars 16 .. 40]`. -/
-def resolveUniformPlan (segVars layoutBitVars copSlots : Nat) (p : BinZkProfile) :
+/-- Exact `select_uniform_plan` search at `PlanChoice::Table(dest)` over
+`bv ∈ [max layoutBitVars 16 .. 40]`. -/
+def resolveUniformPlan (dest : Destination) (segVars layoutBitVars copSlots : Nat) (p : BinZkProfile) :
     Option (UniformPlanConfig × ReservedPlacement) :=
   let minBits := max layoutBitVars 16
-  resolveUniformPlanGo segVars layoutBitVars copSlots p minBits (41 - minBits)
+  resolveUniformPlanGo dest segVars layoutBitVars copSlots p minBits (41 - minBits)
 
 /-! ## 2. `WordClaim` & Bound `BinPcs` Opening Delegating to `BinPcsVerify` -/
 
@@ -511,9 +521,12 @@ def profileMismatchBool (req : Option BinZkProfile) (prof : BinZkProfile) : Bool
   | none => false
   | some rp => rp != prof
 
-/-- Full executable verifier returning either a structured refusal reason or the verified transcript/PCS witness. -/
+/-- Full executable verifier returning either a structured refusal reason or the verified
+transcript/PCS witness; `dest` is the destination the protocol fixes on both sides (Rust
+`prove_slab_circuit*` / `verify_slab_circuit*` at `PlanChoice::Table(dest)`). -/
 def verifyUniformSlabZkWith (c : SlabCircuit) (pubIo : Array UInt64) (context : ByteArray)
-    (reqProfile : Option BinZkProfile) (proofBytes : ByteArray) : Except Zku1Err Zku1Verified :=
+    (reqProfile : Option BinZkProfile) (dest : Destination) (proofBytes : ByteArray) :
+    Except Zku1Err Zku1Verified :=
   if !circuitSupportedBool c then .error .unsupportedCircuit else
   if !circuitWfBool c then .error .circuitWf else
   if pubIo.size != c.pubIoWords.length then .error .pubIoLen else
@@ -535,7 +548,7 @@ def verifyUniformSlabZkWith (c : SlabCircuit) (pubIo : Array UInt64) (context : 
       let wiringSends := if wiring.isEmpty then 0 else 2 * segVars + 2
       let wiringSlots := max wiringSends 1
       let copSlots := wordSlots + wiringSlots
-      match resolveUniformPlan segVars layoutBitVars copSlots prof with
+      match resolveUniformPlan dest segVars layoutBitVars copSlots prof with
       | none => .error .planSize
       | some (plan, reserved) =>
         match runCoprocessorsAndBatch c pubIo context wire prof plan reserved
@@ -547,8 +560,9 @@ def verifyUniformSlabZkWith (c : SlabCircuit) (pubIo : Array UInt64) (context : 
           | .ok () => .ok ⟨wire, prof, plan, reserved, rBatch, codeClaim, codeWc, tPcs⟩
 
 /-- **Executable byte-level hiding `ZKU1` `SlabCircuit` verifier (`verifyUniformSlabZkBytes`).** -/
-def verifyUniformSlabZkBytes (c : SlabCircuit) (pubIo : Array UInt64) (proofBytes : ByteArray) : Bool :=
-  (verifyUniformSlabZkWith c pubIo ByteArray.empty none proofBytes).isOk
+def verifyUniformSlabZkBytes (c : SlabCircuit) (pubIo : Array UInt64) (dest : Destination)
+    (proofBytes : ByteArray) : Bool :=
+  (verifyUniformSlabZkWith c pubIo ByteArray.empty none dest proofBytes).isOk
 
 /-! ## 4. Soundness Theorems & Negative Teeth (`#assert_std_axioms`) -/
 
@@ -583,7 +597,7 @@ theorem UniformPlanConfig.planValid_iff (u : UniformPlanConfig) :
 theorem UniformPlanConfig.planDeployableValid_iff (u : UniformPlanConfig) :
     u.planDeployableValid = true ↔
       u.planShapeValid = true ∧
-      (u.row ∈ shippedRows ∨ u.row ∈ everydayHidingOffchainRows) ∧
+      (u.row ∈ shippedRows ∨ u.row ∈ everydayHidingChainRows ∨ u.row ∈ everydayHidingOffchainRows) ∧
       u.row.meets = true ∧
       u.uniformRows = 16 ∧
       u.padBits = ceilLog2 (u.row.queries + 2) := by
@@ -643,8 +657,8 @@ theorem uniformPlanForSlab128_valid (bv : Nat) (p : BinZkProfile) (u : UniformPl
       · cases hOpt
   · split at h <;> first | exact wrap _ _ h | cases h
 
-theorem uniformPlanCandidates_valid (bv : Nat) (p : BinZkProfile) (u : UniformPlanConfig)
-    (h : u ∈ uniformPlanCandidates bv p) :
+theorem uniformPlanCandidates_valid (dest : Destination) (bv : Nat) (p : BinZkProfile)
+    (u : UniformPlanConfig) (h : u ∈ uniformPlanCandidates dest bv p) :
     u.planShapeValid = true ∧ u.uniformRows = 16 ∧
       u.row.shape.proximity.isSome = true ∧ u.row.levelOk = true := by
   cases p with
@@ -670,9 +684,10 @@ theorem placePlan_popcount {segVars layoutBitVars copSlots bv : Nat} {u : Unifor
   · rw [ite_cond_eq_false _ _ (eq_false hc)] at hif
     cases hif
 
-theorem resolveUniformPlanGo_valid (segVars layoutBitVars copSlots : Nat) (p : BinZkProfile) :
+theorem resolveUniformPlanGo_valid (dest : Destination) (segVars layoutBitVars copSlots : Nat)
+    (p : BinZkProfile) :
     ∀ (fuel bv : Nat) (u : UniformPlanConfig) (rp : ReservedPlacement),
-      resolveUniformPlanGo segVars layoutBitVars copSlots p bv fuel = some (u, rp) →
+      resolveUniformPlanGo dest segVars layoutBitVars copSlots p bv fuel = some (u, rp) →
       u.planShapeValid = true ∧ u.uniformRows = 16 ∧
         u.row.shape.proximity.isSome = true ∧ u.row.levelOk = true ∧
         popcountNat (bankIndexMask rp) ≤ 22
@@ -686,18 +701,18 @@ theorem resolveUniformPlanGo_valid (segVars layoutBitVars copSlots : Nat) (p : B
       obtain ⟨u', hu', hmap⟩ := List.exists_of_findSome?_eq_some hx
       obtain ⟨rp', hrp', hpair⟩ := Option.map_eq_some_iff.mp hmap
       obtain ⟨rfl, rfl⟩ := Prod.mk.inj hpair
-      obtain ⟨hv, hj, hprox, hlvl⟩ := uniformPlanCandidates_valid bv p _ hu'
+      obtain ⟨hv, hj, hprox, hlvl⟩ := uniformPlanCandidates_valid dest bv p _ hu'
       exact ⟨hv, hj, hprox, hlvl, placePlan_popcount hrp'⟩
-    · exact resolveUniformPlanGo_valid segVars layoutBitVars copSlots p fuel (bv + 1) u rp h
+    · exact resolveUniformPlanGo_valid dest segVars layoutBitVars copSlots p fuel (bv + 1) u rp h
 
-theorem resolveUniformPlan_valid (segVars layoutBitVars copSlots : Nat) (p : BinZkProfile)
-    (u : UniformPlanConfig) (rp : ReservedPlacement)
-    (h : resolveUniformPlan segVars layoutBitVars copSlots p = some (u, rp)) :
+theorem resolveUniformPlan_valid (dest : Destination) (segVars layoutBitVars copSlots : Nat)
+    (p : BinZkProfile) (u : UniformPlanConfig) (rp : ReservedPlacement)
+    (h : resolveUniformPlan dest segVars layoutBitVars copSlots p = some (u, rp)) :
     u.planShapeValid = true ∧ u.uniformRows = 16 ∧ 5 ≤ u.padNull ∧
       (u.checkShape 1 u.row.queries).isSome = true ∧
       u.row.shape.proximity.isSome = true ∧ u.row.levelOk = true ∧
       popcountNat (bankIndexMask rp) ≤ 22 := by
-  obtain ⟨hv, hj, hprox, hlvl, hpc⟩ := resolveUniformPlanGo_valid segVars layoutBitVars copSlots p _ _ u rp h
+  obtain ⟨hv, hj, hprox, hlvl, hpc⟩ := resolveUniformPlanGo_valid dest segVars layoutBitVars copSlots p _ _ u rp h
   have hiff := (UniformPlanConfig.planShapeValid_iff u).mp hv
   exact ⟨hv, hj, hiff.2.2.2.2.2.2.2.1, hiff.2.2.2.2.2.2.2.2, hprox, hlvl, hpc⟩
 
@@ -818,10 +833,11 @@ accepting `proofBytes` implies well-formed `SLP1` + `ZKU1` wire header (its root
 challenges, passing `WordAndCo` / `Wiring` / `ClaimBatch` / bank-fold checks, and
 `verifyBoundWithWords = .ok ()` (giving `colsOk`, `sumcheckOkWithWords`, grinding, `queryPhase = .ok ()`,
 and `BinPcsVerify.verify = .ok ()` directly whenever `codeWordClaim = none`). -/
-theorem verifyUniformSlabZkBytes_accept_iff (c : SlabCircuit) (pubIo : Array UInt64) (proofBytes : ByteArray) :
-    verifyUniformSlabZkBytes c pubIo proofBytes = true ↔
+theorem verifyUniformSlabZkBytes_accept_iff (c : SlabCircuit) (pubIo : Array UInt64) (dest : Destination)
+    (proofBytes : ByteArray) :
+    verifyUniformSlabZkBytes c pubIo dest proofBytes = true ↔
       ∃ v : Zku1Verified,
-        verifyUniformSlabZkWith c pubIo ByteArray.empty none proofBytes = .ok v ∧
+        verifyUniformSlabZkWith c pubIo ByteArray.empty none dest proofBytes = .ok v ∧
         decodeSlabProofWire proofBytes.data.toList = some v.wire ∧
         (∃ p, BinZkProfile.ofId? v.wire.opening.profileId = some p ∧
           v.wire.opening.root.length = p.digestBytes) ∧
@@ -843,7 +859,7 @@ theorem verifyUniformSlabZkBytes_accept_iff (c : SlabCircuit) (pubIo : Array UIn
   constructor
   · intro hAcc
     unfold verifyUniformSlabZkBytes at hAcc
-    cases hRes : verifyUniformSlabZkWith c pubIo ByteArray.empty none proofBytes with
+    cases hRes : verifyUniformSlabZkWith c pubIo ByteArray.empty none dest proofBytes with
     | error e => rw [hRes] at hAcc; cases hAcc
     | ok v =>
       refine ⟨v, rfl, ?_⟩
@@ -867,7 +883,7 @@ theorem verifyUniformSlabZkBytes_accept_iff (c : SlabCircuit) (pubIo : Array UIn
       injection hW with hvEq
       subst hvEq
       have hRoot := decodeSlabProofWire_root_len _ wire hDec
-      obtain ⟨hPv, hJ, hPad, hSh, _, _, _⟩ := resolveUniformPlan_valid _ _ _ prof plan reserved hPlan
+      obtain ⟨hPv, hJ, hPad, hSh, _, _, _⟩ := resolveUniformPlan_valid _ _ _ _ prof plan reserved hPlan
       obtain ⟨_, _, _, hCols, hSc, _, hPow, _, hQ⟩ :=
         (verifyBoundWithWords_accept_iff _ _ _ _ _ _).mp hPcs
       refine ⟨hDec, hRoot, hPv, hJ, hPad, hSh, hPcs, hCols, hSc, hPow, hQ, ?_⟩
@@ -885,8 +901,8 @@ def pubIoToBitVecs (pubIo : Array UInt64) : List (BitVec 64) :=
   pubIo.toList.map fun w => BitVec.ofNat 64 w.toNat
 
 theorem verifyUniformSlabZkWith_pubIoLen (c : SlabCircuit) (pubIo : Array UInt64)
-    (ctx : ByteArray) (req : Option BinZkProfile) (proofBytes : ByteArray) (v : Zku1Verified)
-    (h : verifyUniformSlabZkWith c pubIo ctx req proofBytes = .ok v) :
+    (ctx : ByteArray) (req : Option BinZkProfile) (dest : Destination) (proofBytes : ByteArray)
+    (v : Zku1Verified) (h : verifyUniformSlabZkWith c pubIo ctx req dest proofBytes = .ok v) :
     (pubIoToBitVecs pubIo).length = c.pubIoWords.length := by
   unfold verifyUniformSlabZkWith at h
   split at h; · cases h
@@ -898,14 +914,14 @@ theorem verifyUniformSlabZkWith_pubIoLen (c : SlabCircuit) (pubIo : Array UInt64
 
 /-- **End-to-End Composed Byte-Verifier → `SlabCircuit.Sat` Soundness Bridge
 (`verifyUniformSlabZkBytes_sound_exists_sat`):**
-connects executable byte acceptance `verifyUniformSlabZkBytes c pubIo proofBytes = true` (at a
+connects executable byte acceptance `verifyUniformSlabZkBytes c pubIo dest proofBytes = true` (at a
 deployable `UniformPlanConfig`, `codeWordClaim = none`, `Zku1ClaimBinding`, and `DataRegionPlan`)
 directly to `Dsig.Spine.UniformZkVerifySound.verify_ok_implies_binPcsPowAccepts`,
 `extractUniformWitness_mask_invariant`, `uniformZkVerify_sound_extracts_sat`, and
 `uniformZkVerify_sound_exists_sat` (`∃ w, SlabCircuit.Sat c (pubIoToBitVecs pubIo) w`). -/
 theorem verifyUniformSlabZkBytes_sound_exists_sat
-    (c : SlabCircuit) (pubIo : Array UInt64) (proofBytes : ByteArray)
-    (hAcc : verifyUniformSlabZkBytes c pubIo proofBytes = true)
+    (c : SlabCircuit) (pubIo : Array UInt64) (dest : Destination) (proofBytes : ByteArray)
+    (hAcc : verifyUniformSlabZkBytes c pubIo dest proofBytes = true)
     (P : Dsig.Compiler.SlabPiopSound.SlabPlan)
     (rowVars N : Nat) (hN : 0 < N)
     (hRows : c.allAndRows.length ≤ 2 ^ rowVars)
@@ -919,7 +935,7 @@ theorem verifyUniformSlabZkBytes_sound_exists_sat
     (traceCollision : Prop) (hnocoll : ¬ traceCollision)
     (members : List Dsig.Spine.BinPcsMember)
     (hSoundCtx : ∀ v : Zku1Verified,
-      verifyUniformSlabZkWith c pubIo ByteArray.empty none proofBytes = .ok v →
+      verifyUniformSlabZkWith c pubIo ByteArray.empty none dest proofBytes = .ok v →
         v.plan.planDeployableValid = true ∧
         v.codeWordClaim = none ∧
         bindBound v.tPcs = bindStatement v.plan.row.target.digestBytes v.plan.row v.wire.opening.root [v.codeClaim] tBare ∧
@@ -946,7 +962,7 @@ theorem verifyUniformSlabZkBytes_sound_exists_sat
            (pubIoToBitVecs pubIo).length rowVars <
            Dsig.ConcreteSecurity.Frac.ofDiv acc.length AllZku1.length)) :
     ∃ v : Zku1Verified,
-      verifyUniformSlabZkWith c pubIo ByteArray.empty none proofBytes = .ok v ∧
+      verifyUniformSlabZkWith c pubIo ByteArray.empty none dest proofBytes = .ok v ∧
       (let cn := BinPcsVerify.coins v.plan.row.target.digestBytes v.plan.row v.wire.opening.root [v.codeClaim] v.wire.opening.pcs tBare
        Dsig.Spine.UniformZkVerifySound.zku1VerifyAt v.plan.toUniformPlanSpec v.wire.opening.root
          claimsOf pfOf andP pubIoEval andTermEval
@@ -962,9 +978,9 @@ theorem verifyUniformSlabZkBytes_sound_exists_sat
               Dsig.Spine.UniformZkVerifySound.extractUniformWitness v.plan.toUniformPlanSpec P m.wTable i) ∧
       (∃ w : Nat → BitVec 64, SlabCircuit.Sat c (pubIoToBitVecs pubIo) w) := by
   obtain ⟨v, hOk, _, _, _, _, _, _, _, _, _, _, _, hBinFn⟩ :=
-    (verifyUniformSlabZkBytes_accept_iff c pubIo proofBytes).mp hAcc
+    (verifyUniformSlabZkBytes_accept_iff c pubIo dest proofBytes).mp hAcc
   have hPubLen : (pubIoToBitVecs pubIo).length = c.pubIoWords.length :=
-    verifyUniformSlabZkWith_pubIoLen c pubIo ByteArray.empty none proofBytes v hOk
+    verifyUniformSlabZkWith_pubIoLen c pubIo ByteArray.empty none dest proofBytes v hOk
   obtain ⟨hDeploy, hNoWc, hAlign, hData, hCl₀, hPf₀, hPub₀, hSc₀, hK, hclLen, hBind, hhonest, hbf, hAbove⟩ :=
     hSoundCtx v hOk
   have hValid : v.plan.toUniformPlanSpec.Valid :=
@@ -1001,11 +1017,11 @@ theorem verifyUniformSlabZkBytes_sound_exists_sat
 
 /-- **Tooth 1 (`tooth_bad_zku1_magic_rejected`):** bad `"ZKU1"` magic is unconditionally refused by
 `decodeZku1Opening`, and bad `"SLP1"` magic is unconditionally refused by `verifyUniformSlabZkBytes`. -/
-theorem tooth_bad_zku1_magic_rejected (c : SlabCircuit) (pubIo : Array UInt64)
+theorem tooth_bad_zku1_magic_rejected (c : SlabCircuit) (pubIo : Array UInt64) (dest : Destination)
     (badOpenBytes : Bytes) (hBadZku1 : badOpenBytes.take 8 ≠ tagWord "ZKU1")
     (badProofBytes : ByteArray) (hBadSlp : badProofBytes.data.toList.take 8 ≠ tagWord "SLP1") :
     decodeZku1Opening badOpenBytes = none ∧
-    verifyUniformSlabZkBytes c pubIo badProofBytes = false := by
+    verifyUniformSlabZkBytes c pubIo dest badProofBytes = false := by
   refine ⟨decodeZku1Opening_bad_tag badOpenBytes hBadZku1, ?_⟩
   unfold verifyUniformSlabZkBytes verifyUniformSlabZkWith
   split; · rfl

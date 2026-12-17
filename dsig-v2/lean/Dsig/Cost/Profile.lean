@@ -2,6 +2,7 @@ import Dsig.Cost.Hiding
 import Dsig.Cost.PlanTable
 import Dsig.Cost.Timing
 import Dsig.Cost.Solana
+import Dsig.ConcreteSecurity.Destination
 
 /-!
 # Rows by destination, at the common profile
@@ -44,19 +45,10 @@ namespace Dsig.Cost.Profile
 
 open Dsig.Cost Dsig.ConcreteSecurity.BinPcsPlan
 
-/-- Where a proof goes. -/
-inductive Destination
-  | chain
-  | offchain
-  deriving DecidableEq, Repr
-
-def Destination.code : Destination → String
-  | .chain => "chain"
-  | .offchain => "offchain"
-
 /-- Picoseconds of one-core proving that one proof byte is worth off chain, 0.3 ms a kilobyte (the
-chain objective does not exchange them; its entry is unused). -/
-def Destination.psPerByte : Destination → Nat
+chain objective does not exchange them; its entry is unused). `Destination` is
+`Dsig.ConcreteSecurity.Destination`'s, which the verifiers that choose a plan by destination read. -/
+def _root_.Dsig.ConcreteSecurity.BinPcsPlan.Destination.psPerByte : Destination → Nat
   | .chain => 10000000
   | .offchain => 300000
 

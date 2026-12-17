@@ -15,7 +15,7 @@ use dsig_slab::{
     slab_circuit::{LoadedSlabCircuit, SlabCircuitPlan},
     wiring::WiringProof,
     word_ops::WordAndProof,
-    zk::{ZkSlabError, ZkSlabProver, ZkSlabVerifier, ZkUniformOpening},
+    zk::{PlanChoice, ZkSlabError, ZkSlabProver, ZkSlabVerifier, ZkUniformOpening},
     SegId,
 };
 use zeroize::Zeroizing;
@@ -237,7 +237,7 @@ fn prove_table_with_params(
 ) -> Result<Vec<u8>, String> {
     let (schedule, tag, domain) = protocol.envelope();
     let commit = match protocol {
-        Protocol::Uniform(_) => ZkSlabProver::commit_uniform_with_params,
+        Protocol::Uniform(_) => ZkSlabProver::commit_uniform_with_plan,
         #[cfg(feature = "row-lab")]
         Protocol::RowLab(..) => ZkSlabProver::commit_row_lab,
     };
@@ -258,7 +258,7 @@ fn prove_table_with_params(
             &shapes,
             &statement,
             protocol.profile(),
-            params(),
+            &PlanChoice::pinned_or_default(params()),
             rng,
             &mut t,
         )
@@ -317,7 +317,7 @@ fn verify_with_params(
 ) -> Option<()> {
     let (schedule, tag, domain) = protocol.envelope();
     let verifier = match protocol {
-        Protocol::Uniform(_) => ZkSlabVerifier::new_uniform_with_params,
+        Protocol::Uniform(_) => ZkSlabVerifier::new_uniform_with_plan,
         #[cfg(feature = "row-lab")]
         Protocol::RowLab(..) => ZkSlabVerifier::new_row_lab,
     };
@@ -342,7 +342,7 @@ fn verify_with_params(
         &opening,
         &statement,
         protocol.profile(),
-        params(),
+        &PlanChoice::pinned_or_default(params()),
         &mut t,
     )
     .ok()?;

@@ -214,7 +214,6 @@ def header : String :=
 
 /-! ## By destination -/
 
-open Dsig.Cost.Profile (Destination) in
 /-- Expected bytes plus one-core prover time at the destination's exchange. -/
 def score (d : Destination) (p : Priced) : Float :=
   p.bytes + p.secs.total * 1.0e12 / d.psPerByte.toFloat
@@ -232,7 +231,7 @@ def leastBy {α} (f : α → Float) : List α → Option α
   | [] => none
   | x :: xs => some (xs.foldl (fun b y => if f y < f b then y else b) x)
 
-open Dsig.Cost.Profile (Destination bestFor) in
+open Dsig.Cost.Profile (bestFor) in
 /-- The destination's single-rate row, priced here, and the per-level split of its stages with the
 least score. -/
 def bestLevel (d : Destination) (n : Nat) (target : Target) : Option (Priced × Option Priced) := do

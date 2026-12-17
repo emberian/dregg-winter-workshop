@@ -7,10 +7,13 @@
 //!   logical table's pieces (tiled by public counts around the plan's reserved pad blocks) and
 //!   all coprocessor + claim-batch one-time-pad `BinExt` mask slots are laid out into one
 //!   committed table alongside `J = 16` uniform rows and per-row pad blocks, then committed under
-//!   a single 48-byte coset `BinPcs` Merkle root.
-//! * **Security profiles.** [`BinZkProfile::Everyday80`] upgrades to `BinTarget::Classical128`
-//!   (48-byte digests) and [`BinZkProfile::Standard128`] enforces `BinTarget::Qrom128` (48-byte
-//!   digests). Verifiers always enforce their configured profile and reject any downgrade.
+//!   a single coset `BinPcs` Merkle root at the tier's digest width.
+//! * **Security profiles.** [`BinZkProfile::Everyday80`] takes `BinTarget::Everyday80`'s own
+//!   hiding rows (32-byte digests) and [`BinZkProfile::Standard128`] enforces `BinTarget::Qrom128`
+//!   (48-byte digests). Verifiers always enforce their configured profile and reject any downgrade.
+//! * **Plan by destination.** Both sides choose the opening's plan from the layout and one
+//!   [`PlanChoice`]: the first row of the destination's hiding table that holds the layout
+//!   ([`PlanChoice::DEFAULT`] is the chain rows), or a schedule the application pins.
 //! * **Padded claim batch + folded bank `WordClaim`.** All hidden claims (`m~(z_i) = c_i + pad_i`)
 //!   are reduced by [`prove_claim_batch_hidden`] / [`verify_claim_batch_hidden`] to a single
 //!   random evaluation point `rho` (where `m~(rho)` is uniform from the `J = 16` uniform rows),
@@ -47,7 +50,7 @@ const LABEL_PROVER_RNG: &[u8] = b"dsig-spine/zk/prover-rng/v1";
 
 
 /// The [`BinTarget`] enforced by the uniform opening (`ZKU1`) for a [`BinZkProfile`]:
-/// `Everyday80` upgrades to 128-bit classical ROM (`Classical128`, 48-byte digests),
+/// `Everyday80` takes its own tier (`Everyday80`, 32-byte digests),
 /// `Standard128` maps to 128-bit QROM (`Qrom128`, 48-byte digests), and `Qrom148` maps to
 /// 148-bit QROM (`Qrom148`, `+20`-bit headroom for `<= 2^20`-node recursive `DagPcd` cones).
 #[inline]
@@ -221,26 +224,46 @@ pub(crate) fn cop_mask_slots(shapes: &[Vec<Vec<usize>>]) -> usize {
     shapes.iter().flatten().flatten().map(|d| d + 1).sum()
 }
 
+/// How both sides of a hiding opening choose its plan. Local policy of the protocol on each side,
+/// never read from the proof (the plan's descriptor is bound in the transcript, so two sides that
+/// choose differently do not agree).
+#[derive(Clone, Debug, PartialEq)]
+pub enum PlanChoice {
+    /// The first row of the destination's hiding table (`pcs_plan::hiding_plans`, Lean
+    /// `uniformPlanCandidates dest`) that holds the layout, the smallest size first.
+    Table(Destination),
+    /// A schedule the application fixes on both sides: its canonical query count and profile are
+    /// checked and its pad block rebuilt before anything is placed.
+    Pinned(pcs::BinPcsParams),
+}
+
+impl PlanChoice {
+    /// The table at [`HIDING_DESTINATION`] (the chain rows).
+    pub const DEFAULT: Self = Self::Table(HIDING_DESTINATION);
+
+    /// `Pinned(p)` for an application schedule, otherwise [`PlanChoice::DEFAULT`].
+    pub fn pinned_or_default(params: Option<pcs::BinPcsParams>) -> Self {
+        params.map_or(Self::DEFAULT, Self::Pinned)
+    }
+}
+
 /// Resolve the smallest 128-bit hiding [`UniformPlan`] (`J = 16`) and [`ReservedLayout`] that fit
 /// `layout`'s pieces plus `5 * (cop_slots + 2 * bit_vars)` mask-bank words outside the plan's
-/// reserved blocks, with the bank's index bits within [`WORD_CLAIM_INDEX_BITS`].
+/// reserved blocks, with the bank's index bits within [`WORD_CLAIM_INDEX_BITS`]: the plan
+/// [`ZkSlabProver::commit_uniform`] takes ([`PlanChoice::DEFAULT`]).
 pub fn resolve_uniform_plan(
     layout: &Layout,
     cop_slots: usize,
     target: BinTarget,
 ) -> Result<(UniformPlan, ReservedLayout), ZkSlabError<core::convert::Infallible>> {
-    select_uniform_plan(layout, cop_slots, target, HIDING_DESTINATION, None)
+    select_uniform_plan(layout, cop_slots, target, &PlanChoice::DEFAULT)
 }
 
-// A custom schedule is local policy on both sides, never read from the proof.
-// Rebuild the pad block and check the canonical query count and profile before
-// placing anything in the table.
 fn select_uniform_plan(
     layout: &Layout,
     cop_slots: usize,
     target: BinTarget,
-    dest: Destination,
-    pinned: Option<pcs::BinPcsParams>,
+    choice: &PlanChoice,
 ) -> Result<(UniformPlan, ReservedLayout), ZkSlabError<core::convert::Infallible>> {
     let min_bits = layout.committed_vars().max(16);
     let place = |plan: UniformPlan| {
@@ -253,16 +276,21 @@ fn select_uniform_plan(
         let reserved = layout.place_with_reserved(bv, &plan.reserved_blocks(), bank_words, 1usize << plan.row_bits()).ok()?;
         (reserved.bank_index_mask().count_ones() <= WORD_CLAIM_INDEX_BITS).then_some((plan, reserved))
     };
-    if let Some(params) = pinned {
-        if params.target != target {
-            return Err(ZkSlabError::ProfileMismatch);
+    let dest = match choice {
+        PlanChoice::Table(dest) => *dest,
+        PlanChoice::Pinned(params) => {
+            let params = params.clone();
+            if params.target != target {
+                return Err(ZkSlabError::ProfileMismatch);
+            }
+            if !(min_bits..=40).contains(&params.bit_vars) {
+                return Err(ZkSlabError::TableSize);
+            }
+            let plan = UniformPlan::from_params(params, dsig_binfield::pcs::uniform::MIN_UNIFORM_ROWS_128)
+                .map_err(|_| ZkSlabError::TableSize)?;
+            return place(plan).ok_or(ZkSlabError::TableSize);
         }
-        if !(min_bits..=40).contains(&params.bit_vars) {
-            return Err(ZkSlabError::TableSize);
-        }
-        let plan = UniformPlan::from_params(params, dsig_binfield::pcs::uniform::MIN_UNIFORM_ROWS_128).map_err(|_| ZkSlabError::TableSize)?;
-        return place(plan).ok_or(ZkSlabError::TableSize);
-    }
+    };
     // Each size's hiding rows (Lean `Dsig.ConcreteSecurity.HidingRows`, checked there by
     // `hidingRows_check`, `hidingRows_opening`, `hidingRows_layout`), in the table's order: each a
     // first fold of its own, so the reserved rows and pads leave the table's data room. A target
@@ -415,18 +443,18 @@ impl UniformBackend {
         layout: &Layout,
         cop_slots: usize,
         profile: BinZkProfile,
-        params: Option<pcs::BinPcsParams>,
+        choice: &PlanChoice,
         _t: &mut BinTranscript,
     ) -> Result<(UniformPlan, ReservedLayout), ZkSlabError<core::convert::Infallible>> {
         #[cfg(feature = "row-lab")]
         if let Self::RowLab = self {
             // Require an explicit Quarter schedule. select_uniform_plan also
             // checks the whole canonical descriptor and coset via UniformPlan.
-            if !params.as_ref().is_some_and(pcs::row_lab::is_quarter) {
+            if !matches!(choice, PlanChoice::Pinned(p) if pcs::row_lab::is_quarter(p)) {
                 return Err(ZkSlabError::TableSize);
             }
         }
-        let (plan, reserved) = select_uniform_plan(layout, cop_slots, uniform_target(profile), HIDING_DESTINATION, params)?;
+        let (plan, reserved) = select_uniform_plan(layout, cop_slots, uniform_target(profile), choice)?;
         #[cfg(feature = "row-lab")]
         if let Self::RowLab = self {
             if plan.uniform_rows != 16 || plan.pad_bits != 6 {
@@ -562,22 +590,23 @@ impl ZkSlabProver {
         rng: &mut XofRng,
         t: &mut BinTranscript,
     ) -> Result<Self, ZkSlabError<core::convert::Infallible>> {
-        Self::commit_uniform_with_params(layout, data, shapes, statement, profile, None, rng, t)
+        Self::commit_uniform_with_plan(layout, data, shapes, statement, profile, &PlanChoice::DEFAULT, rng, t)
     }
 
-    /// As `commit_uniform`, with an optional application-pinned PCS schedule.
+    /// As `commit_uniform`, with the plan chosen by `choice` (a destination's table or an
+    /// application-pinned schedule); the verifier takes the same `choice`.
     #[allow(clippy::too_many_arguments)]
-    pub fn commit_uniform_with_params(
+    pub fn commit_uniform_with_plan(
         layout: Layout,
         data: &[u64],
         shapes: &[Vec<Vec<usize>>],
         statement: &[u8],
         profile: BinZkProfile,
-        params: Option<pcs::BinPcsParams>,
+        choice: &PlanChoice,
         rng: &mut XofRng,
         t: &mut BinTranscript,
     ) -> Result<Self, ZkSlabError<core::convert::Infallible>> {
-        Self::commit_with_backend(layout, data, shapes, statement, profile, params, rng, t, UniformBackend::Coset)
+        Self::commit_with_backend(layout, data, shapes, statement, profile, choice, rng, t, UniformBackend::Coset)
     }
 
     /// Experimental Quarter row commitment. Requires the pinned schedule and
@@ -589,11 +618,11 @@ impl ZkSlabProver {
         shapes: &[Vec<Vec<usize>>],
         statement: &[u8],
         profile: BinZkProfile,
-        params: Option<pcs::BinPcsParams>,
+        choice: &PlanChoice,
         rng: &mut XofRng,
         t: &mut BinTranscript,
     ) -> Result<Self, ZkSlabError<core::convert::Infallible>> {
-        Self::commit_with_backend(layout, data, shapes, statement, profile, params, rng, t, UniformBackend::RowLab)
+        Self::commit_with_backend(layout, data, shapes, statement, profile, choice, rng, t, UniformBackend::RowLab)
     }
 
     fn commit_with_backend(
@@ -602,7 +631,7 @@ impl ZkSlabProver {
         shapes: &[Vec<Vec<usize>>],
         statement: &[u8],
         profile: BinZkProfile,
-        params: Option<pcs::BinPcsParams>,
+        choice: &PlanChoice,
         rng: &mut XofRng,
         t: &mut BinTranscript,
         backend: UniformBackend,
@@ -627,7 +656,7 @@ impl ZkSlabProver {
         );
         let bit_vars = layout.bit_vars();
         let cop_slots = cop_mask_slots(shapes);
-        let (plan, reserved) = backend.prepare(&layout, cop_slots, profile, params, t)?;
+        let (plan, reserved) = backend.prepare(&layout, cop_slots, profile, choice, t)?;
         let batch_slots = 2 * plan.params.bit_vars;
 
         let mut bank = MaskBank::new();
@@ -879,20 +908,20 @@ impl ZkSlabVerifier {
         profile: BinZkProfile,
         t: &mut BinTranscript,
     ) -> Result<Self, ZkSlabError<core::convert::Infallible>> {
-        Self::new_uniform_with_params(layout, shapes, opening, statement, profile, None, t)
+        Self::new_uniform_with_plan(layout, shapes, opening, statement, profile, &PlanChoice::DEFAULT, t)
     }
 
-    /// The verifier chooses this schedule independently of the opening.
-    pub fn new_uniform_with_params(
+    /// As `new_uniform`, with the plan chosen by `choice`, independently of the opening.
+    pub fn new_uniform_with_plan(
         layout: Layout,
         shapes: &[Vec<Vec<usize>>],
         opening: &ZkUniformOpening,
         statement: &[u8],
         profile: BinZkProfile,
-        params: Option<pcs::BinPcsParams>,
+        choice: &PlanChoice,
         t: &mut BinTranscript,
     ) -> Result<Self, ZkSlabError<core::convert::Infallible>> {
-        Self::new_with_backend(layout, shapes, opening, statement, profile, params, t, UniformBackend::Coset)
+        Self::new_with_backend(layout, shapes, opening, statement, profile, choice, t, UniformBackend::Coset)
     }
 
     /// Research verifier for the experimental Quarter row commitment.
@@ -904,10 +933,10 @@ impl ZkSlabVerifier {
         opening: &ZkUniformOpening,
         statement: &[u8],
         profile: BinZkProfile,
-        params: Option<pcs::BinPcsParams>,
+        choice: &PlanChoice,
         t: &mut BinTranscript,
     ) -> Result<Self, ZkSlabError<core::convert::Infallible>> {
-        Self::new_with_backend(layout, shapes, opening, statement, profile, params, t, UniformBackend::RowLab)
+        Self::new_with_backend(layout, shapes, opening, statement, profile, choice, t, UniformBackend::RowLab)
     }
 
     fn new_with_backend(
@@ -916,7 +945,7 @@ impl ZkSlabVerifier {
         opening: &ZkUniformOpening,
         statement: &[u8],
         profile: BinZkProfile,
-        params: Option<pcs::BinPcsParams>,
+        choice: &PlanChoice,
         t: &mut BinTranscript,
         backend: UniformBackend,
     ) -> Result<Self, ZkSlabError<core::convert::Infallible>> {
@@ -936,7 +965,7 @@ impl ZkSlabVerifier {
                     .collect()
             })
             .collect();
-        let (plan, reserved) = backend.prepare(&layout, slot, profile, params, t)?;
+        let (plan, reserved) = backend.prepare(&layout, slot, profile, choice, t)?;
         let batch_slots = 2 * plan.params.bit_vars;
         let (batch_layout, num_masks) = MaskLayout::at(slot, &[batch_slots - 1]);
         let bound = bind_uniform_statement(t, &plan, shapes, num_masks, statement, &layout, profile, &opening.commitment);
@@ -1358,7 +1387,7 @@ mod tests {
     /// view under shifted bank slots and shifted `UniformPlan` uniform words.
     #[test]
     fn two_witnesses_one_whole_uniform_proof_view() {
-        two_witnesses(UniformBackend::Coset, BinZkProfile::Everyday80, None);
+        two_witnesses(UniformBackend::Coset, BinZkProfile::Everyday80, PlanChoice::DEFAULT);
     }
 
     #[cfg(feature = "row-lab")]
@@ -1369,21 +1398,21 @@ mod tests {
         let params = pcs::BinPcsParams::new_with_schedule(20, 9, vec![6], 8, BinTarget::Qrom128, 18).unwrap();
         let first = |backend: UniformBackend, params, profile, byte| {
             let mut t = BinTranscript::new(b"same outer protocol");
-            let (plan, _) = backend.prepare(&layout, 0, profile, params, &mut t)?;
+            let (plan, _) = backend.prepare(&layout, 0, profile, &params, &mut t)?;
             let commitment = BinCommitment { root: [byte; dsig_binfield::BIN_DIGEST_BYTES] };
             bind_uniform_statement(&mut t, &plan, &[], 40, b"stmt", &layout, profile, &commitment);
             Ok::<_, ZkSlabError<core::convert::Infallible>>(t.challenge_ext())
         };
         let row = UniformBackend::RowLab;
-        let challenge = first(row, Some(params.clone()), profile, 1).unwrap();
-        assert_ne!(challenge, first(UniformBackend::Coset, Some(params.clone()), profile, 1).unwrap());
-        assert_ne!(challenge, first(row, Some(params.clone()), profile, 2).unwrap());
-        assert!(first(row, None, profile, 1).is_err());
-        assert!(first(row, Some(params.clone()), BinZkProfile::Everyday80, 1).is_err());
+        let challenge = first(row, PlanChoice::Pinned(params.clone()), profile, 1).unwrap();
+        assert_ne!(challenge, first(UniformBackend::Coset, PlanChoice::Pinned(params.clone()), profile, 1).unwrap());
+        assert_ne!(challenge, first(row, PlanChoice::Pinned(params.clone()), profile, 2).unwrap());
+        assert!(first(row, PlanChoice::DEFAULT, profile, 1).is_err());
+        assert!(first(row, PlanChoice::Pinned(params.clone()), BinZkProfile::Everyday80, 1).is_err());
         let daily = pcs::BinPcsParams::new_with_schedule(20, 9, vec![6], 8, BinTarget::Classical128, 18).unwrap();
-        assert_ne!(first(row, Some(daily.clone()), BinZkProfile::Everyday80, 1).unwrap(), challenge);
-        assert!(first(row, Some(daily), profile, 1).is_err());
-        assert!(first(row, Some(params.with_encoding(pcs::OpeningEncoding::CanopyPaths)), profile, 1).is_err());
+        assert_ne!(first(row, PlanChoice::Pinned(daily.clone()), BinZkProfile::Everyday80, 1).unwrap(), challenge);
+        assert!(first(row, PlanChoice::Pinned(daily), profile, 1).is_err());
+        assert!(first(row, PlanChoice::Pinned(params.with_encoding(pcs::OpeningEncoding::CanopyPaths)), profile, 1).is_err());
     }
 
     // Fixed coins only. This checks the joint algebraic view including
@@ -1392,7 +1421,7 @@ mod tests {
     #[test]
     fn two_witnesses_one_whole_row_lab_proof_view() {
         let params = pcs::BinPcsParams::new_with_schedule(20, 9, vec![6], 8, BinTarget::Qrom128, 18).unwrap();
-        two_witnesses(UniformBackend::RowLab, BinZkProfile::Standard128, Some(params));
+        two_witnesses(UniformBackend::RowLab, BinZkProfile::Standard128, PlanChoice::Pinned(params));
     }
 
     /// Two distinct Keccak-f[1600] inputs sharing a public 16-bit prefix.
@@ -1434,10 +1463,10 @@ mod tests {
         });
         assert_ne!(&witnesses[0][100..125], &witnesses[1][100..125]);
         let params = pcs::BinPcsParams::new_with_schedule(20, 9, vec![6], 8, BinTarget::Qrom128, 18).unwrap();
-        compare_whole_views(UniformBackend::RowLab, BinZkProfile::Standard128, Some(params), layout, co, wiring, witnesses);
+        compare_whole_views(UniformBackend::RowLab, BinZkProfile::Standard128, PlanChoice::Pinned(params), layout, co, wiring, witnesses);
     }
 
-    fn two_witnesses(backend: UniformBackend, profile: BinZkProfile, params: Option<pcs::BinPcsParams>) {
+    fn two_witnesses(backend: UniformBackend, profile: BinZkProfile, choice: PlanChoice) {
         use crate::layout::Axis;
         use crate::wiring::Wiring;
         use crate::word_ops::WordAndCo;
@@ -1453,13 +1482,13 @@ mod tests {
         let mut data_b = vec![0u64; layout.words()];
         data_a[layout.word_range(wseg)][..5].copy_from_slice(&wa);
         data_b[layout.word_range(wseg)][..5].copy_from_slice(&wb);
-        compare_whole_views(backend, profile, params, layout, co, wiring, [data_a, data_b]);
+        compare_whole_views(backend, profile, choice, layout, co, wiring, [data_a, data_b]);
     }
 
     fn compare_whole_views<C: Coprocessor>(
         backend: UniformBackend,
         profile: BinZkProfile,
-        params: Option<pcs::BinPcsParams>,
+        choice: PlanChoice,
         layout: Layout,
         co: C,
         wiring: crate::wiring::Wiring,
@@ -1478,7 +1507,7 @@ mod tests {
         let shapes = vec![shape_co.mask_shape(), shape_wr.mask_shape()];
         let cop_slots = cop_mask_slots(&shapes);
         let mut t_a = BinTranscript::new(b"two-witness-whole");
-        let (plan, reserved) = backend.prepare(&layout, cop_slots, profile, params, &mut t_a).unwrap();
+        let (plan, reserved) = backend.prepare(&layout, cop_slots, profile, &choice, &mut t_a).unwrap();
         let nc = plan.params.bit_vars;
         let batch_slots = 2 * nc;
         let total_slots = cop_slots + batch_slots;
