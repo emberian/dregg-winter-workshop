@@ -127,6 +127,19 @@ buyer possesses the decoded token. This new offer pays for correct,
 retrievable encrypted work. A payment for a usable plaintext result
 needs an additional output-binding and decryption path.
 
+For this public deterministic model, a returning buyer has a separate
+[native local replay](../../dreggference/crates/dreggference-node/examples/recover_local_buyer.rs).
+Given the original prompt, an independently retained digest of its
+token IDs and the pinned GGUF, a fresh process recomputed
+`[11751, 13]` and “ Paris.” with 192 local projections in 1.50 s.
+A different valid prompt and a newline change both failed the
+independent digest before computation. The result is labeled
+`local_recomputed`, `remote_verified=false` and `paid=false`.
+This restores a usable token while preserving the distinction from
+the worker's paid ciphertext service. The 32-byte prompt digest in
+this test was supplied from the original fixture, not recovered from
+the killed buyer's outbox.
+
 The production worker now enforces the signed pending fence at
 claim selection. Payer mandate creation, deputy custody, cold
 verification and reattachment are still in private Python scripts.
