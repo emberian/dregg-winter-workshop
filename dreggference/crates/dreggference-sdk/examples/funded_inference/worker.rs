@@ -333,7 +333,7 @@ fn run(path: &Path, operator_prf: u8) -> io::Result<()> {
                             model::prompt(),
                             TEMP,
                             model::REGISTERED,
-                            &path.with_extension("akita"),
+                            &path.with_extension("outerlab"),
                         )
                     } else {
                         meter.generation(weights, &config(), model::prompt(), TEMP)
