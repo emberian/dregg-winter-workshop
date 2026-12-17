@@ -9,16 +9,16 @@ public inputs. The EVM authenticated the bank, derived the winning
 record, released 10¹⁵ test wei to a solver and returned 10¹⁵ to each
 of two separate makers. A refund is counted only after collection.
 
-The [runner](../../dreggference/scripts/bank_gate/replay.py) funds fresh
+The runner funded fresh
 escrows with exactly the terms of [local Agave 4.5.0 captures](frozen-bank.md).
-It uses historical test nonces and the matching local EVM scope. This is
+It used historical test nonces and the matching local EVM scope. This is
 replay of known orders on a new private chain. The [WebAuthn order](solana-agave-wallet.md)
 still uses a separate trusted RPC publisher. No live bridge is running.
 
 **Later Run10 update.** The [joint bank experiment](solana-bank-joint.md)
 also tested deterministic zero-subtree constants on this direct gate.
 The matched [paid replay](../../dreggference/scripts/bank_gate/measured/zero.json)
-took 62,358,379 gas across 67 transactions. Use `--path --zero-book`.
+took 62,358,379 gas across 67 transactions.
 Tables below preserve the earlier controls.
 
 ## The actual authorization path
@@ -143,21 +143,11 @@ Clock, different deployment, wrong input or payee, and repeated spend.
 
 ## Reproduce
 
-Use the workshop Rust toolchain, Lean from dsig-v2/lean/lean-toolchain,
-Foundry with local solc 0.8.30, Python 3 and the existing Lean vault
-artifacts. Set BLAKE3_RLIB to a matching blake3 1.8.9 rlib built with
-the workspace toolchain, with its dependencies alongside it. Use a new
-output directory for BANK_GATE_REPORTS. The script launches only private
-loopback Anvil instances.
-
-```sh
-export BLAKE3_RLIB=/absolute/path/to/libblake3-HASH.rlib
-export BANK_GATE_REPORTS=/new/path/to/reports
-bash dreggference/scripts/bank_gate/check.sh
-```
-
-For the path replay alone run
-`python3 -B dreggference/scripts/bank_gate/replay.py --path`.
+The Lean checks above and their standard-axiom audit build from
+`dreggference/lean` with `lake build BankDifference BankGate`. The four
+funded replays are recorded in [measured](../../dreggference/scripts/bank_gate/measured);
+the Python courier and replay runner that produced them are in git history
+(`git log -- dreggference/scripts/bank_gate/replay.py`).
 
 ## How much room is there for a PanZK verifier?
 
@@ -169,7 +159,7 @@ BLAKE3 compression, wiring and accumulation in a native reader.
 They leave certificate, footer, interpretation and publication obligations
 to their consumer. The existing EVM WPRG verifier accepts another protocol.
 
-The [meter](../../dreggference/scripts/bank_gate/price_packets.py) loaded
+The meter loaded
 the actual Run10 packets and sent each raw proof concatenated with its
 verbatim JSON metadata to a no-code account on private Osaka. Five
 transactions individually matched the data floor. These are neither
@@ -193,10 +183,7 @@ include hashes, individual frame lengths and headroom under the Osaka cap.
 The two ordinary receipts cost 28,545,460 gas to carry. Importing a
 previously checked certificate lowers that to 23,124,660. Charging the
 certificate to these two banks brings the total to 36,884,170. Use the
-ordinary pair as the first cold control. Rerun from the workshop root
-with `python3 -B dreggference/scripts/bank_gate/price_packets.py DIR`
-where DIR is the output of `reuse_demo.py produce` and contains the
-ordinary packets as well as the shared certificate and two importers.
+ordinary pair as the first cold control.
 
 A useful first target is a single bank statement covering two independently
 requested endpoints. Test sharing the opening while retaining each order's

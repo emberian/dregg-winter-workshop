@@ -123,10 +123,9 @@ The wallet in #link(<ch-browser>)[Chapter 19] needs a consistent history. Once a
 
 == Repeating the check
 
-The two banks in `consensus/agave/code-opening.json.gz` use receiver policy from `consensus/research/deployment/pins.json`. With the prerequisites in `docs/notes/solana-bank-gate.md` and Python dependencies cached, run from the workshop root.
+The two banks in `consensus/agave/code-opening.json.gz` use receiver policy from `consensus/research/deployment/pins.json`. With the prerequisites in `docs/notes/solana-bank-gate.md`, run from the workshop root.
 
 ```sh
-python3 -B dreggference/scripts/bank_gate/replay.py --path
 scripts/check-consensus-wave eth
 ```
 
