@@ -2,26 +2,35 @@
 import Solana.FoldChain
 import Dsig.Compiler.SlabKey
 import Dsig.Compiler.SlabCallArx
+import Solana.OpenStep
 
 /-!
-# A Solana bank under the key of its own block, and what that proof says beside the fold's
+# A Solana bank under the key of its own block: two keys, and what each proves beside the fold
 
-A bank transition is proved two ways in this repository.
+A bank transition is proved three ways in this repository.
 
 * **The fold** (`PanZk.Solana.Fold`, `FoldChain.fold_sound`). One Step program and one Join
   program, both independent of any bank's shape, applied in a tree by the recursive cycle. Every
   node is checked under a key registered in advance. A reached chain state of `k` banks from `h0`
   to `h` means `FoldChain.BankInv h0 h k`, or a SHA-256 collision is exhibited.
-* **The flat circuit** (`PanZk.Solana.BankStep.stepCircuit s`). One circuit for the whole bank,
-  whose rows depend on the bank's change table: the number of changes and the byte length of each
-  image (`Shape`). `Step.stepCircuit_step`: every satisfying trace is a `Chain.Step`;
-  `BankStep.stepCircuit_opens`: its parent vector opens from its parent bank hash.
+* **The whole-image circuit** (`PanZk.Solana.BankStep.stepCircuit s`). One circuit for the whole
+  bank, whose rows depend on the bank's change table: the number of changes and the byte length of
+  each image (`Shape`). It hashes every changed image whole. `Step.stepCircuit_step`: every
+  satisfying trace is a `Chain.Step`; `BankStep.stepCircuit_opens`: its parent vector opens from
+  its parent bank hash.
+* **The tree-opened circuit** (`PanZk.Solana.BankOpen.stepCircuit s`). The same public words and
+  the same parent opening, but each changed image is hashed by a BLAKE3 tree opening: the changed
+  chunks, the parents above them and the root, the rest given by chaining values (975
+  compressions on the captured bank against 6,109). Its shape (`OpenShape`) also names the chunks
+  each change opens. `OpenStep.stepCircuit_step`: every satisfying trace is a `Root.Step`, a step
+  over root records (an account's address, its image's length and BLAKE3 root output, each bound
+  by an opening), not over images.
 
-The flat circuit's key is a function of the block, so it cannot be registered before the block
-exists. This module says what a node may conclude from a proof under it, in the terms of
+Each circuit's key is a function of the block, so it cannot be registered before the block
+exists. This module says what a node may conclude from a proof under either, in the terms of
 `Dsig.Compiler.SlabKey`.
 
-## The key as a function of the block
+## The two keys as functions of the block
 
 `bankCanon` is a `SlabKey.Canon` whose code is the `Shape`: `bankKey s` is the key of the circuit
 `solana-consensus-emit` writes (`SlabCall.ofSlabArx (stepCircuit s)`), for a shape that checks
@@ -32,16 +41,24 @@ the public words, and `Bank n p` says there are a parent vector that opens from 
 a child vector, and a change table of `n` changes that make a `Chain.Step` between the two
 bank states under that header. Nothing in the statement names a witness word or a row.
 
-## Beside the fold
+`openCanon` is the same for the tree-opened circuit: `openKey s` for an `OpenShape` that checks
+(`openShapeOk`: every change has a side, lengths within Agave's bounds, the differing word of a
+pair within the circuit's 24), and its statement `RootBank`: a parent vector that opens from the
+parent hash, a child vector and a table of root records that make a `Root.Step` under the same
+header. `RootBank` carries no change count: its table removes and adds records, a change with two
+sides is a record on each, and the count is not a function of the table. The two circuits have
+one list of public words (`bankPub`), read by the same lemmas (`inner_eq`, `childHash_eq`).
+
+## The whole-image key beside the fold
 
 * `bank_iff_fold`: for one bank the two statements are the same statement. `Bank n p` gives
   `BankInv (parentHash p) (childHash p) 1` (`bank_fold`), and `BankInv h0 h 1` gives public words
   `p` with `Bank n p`, `parentHash p = h0` and `childHash p = h` (`fold_bank`, by `words_reads`:
   the reading of public words is onto).
-* `banks_fold`: a sequence of flat claims whose bank hashes meet (`Seams`: each child hash is the
-  next parent hash, 32 bytes compared per seam) is `BankInv h0 h k` for the whole sequence, or a
-  SHA-256 collision. The next parent's vector is the previous child's because both open from one
-  hash (`Chain.open_binds`).
+* `banks_fold`: a sequence of whole-image claims whose bank hashes meet (`Seams`: each child hash
+  is the next parent hash, 32 bytes compared per seam) is `BankInv h0 h k` for the whole sequence,
+  or a SHA-256 collision. The next parent's vector is the previous child's because both open from
+  one hash (`Chain.open_binds`).
 * `accepted_bank`: the same from a registry over shapes, an accepted claim and the proof
   system's statement for the claim's proof.
 * `planned_bank`, `planned_banks`: the same with no registry and no key digest. A claim names its
@@ -51,10 +68,33 @@ bank states under that header. Nothing in the statement names a witness word or 
   structure with the block, so a commitment to it is not something a verifier can evaluate
   against; what varies is the shape, and the shape is the claim.
 
-What is proved is refinement of the *statement* in both directions, and of the *key* in one: a
-proof under `bankKey s` establishes the fold's statement. That every bank the fold accepts has a
-satisfying trace of `stepCircuit` at its shape is the circuit's completeness, which no theorem in
-`PanZk.Solana` states yet.
+What is proved for the whole-image key is refinement of the *statement* in both directions, and
+of the *key* in one: a proof under `bankKey s` establishes the fold's statement. That every bank
+the fold accepts has a satisfying trace of `stepCircuit` at its shape is the circuit's
+completeness, which no theorem in `PanZk.Solana` states yet.
+
+## The tree-opened key beside the whole-image statement
+
+The relation is one-directional.
+
+* `bank_root`: `Bank n p` gives `RootBank p`, or a BLAKE3 compression collision
+  (`Root.step_of_step`: the root records of a step's images make a root-record step). With
+  `fold_bank`, the fold's statement of one bank gives `RootBank` of public words holding its two
+  hashes (`fold_root`).
+* The converse needs the images. `RootBank` speaks of root records whose openings hold the opened
+  chunks and chaining values for the rest, and nothing in it supplies bytes whose BLAKE3 subtrees
+  are those chaining values. `bank_of_root` is the converse given them: a root-record step whose
+  table is the root records of a table of images of `Chain`'s shape is a `Chain.Step`, so whoever
+  holds the images behind a proved `RootBank` has `Bank`.
+* `root_chain`: claims with `RootBank` whose hashes meet (`Seams`) are a `Root.Chain` of as many
+  banks from a state that opens from the first parent hash, or a SHA-256 collision.
+  `open_banks_bind` is what a receiver of such a chain learns beside a chain over images from the
+  same checkpoint, of as many banks, ending at the same bank hash: every bank of the proved chain
+  removes and adds exactly the root records of that chain's images, with the same signature count
+  and last blockhash, or a SHA-256 collision, a lattice relation between root records or a BLAKE3
+  compression collision is exhibited. It does not learn that images exist; it learns that if a
+  history over images reaches that bank hash, the proved records are that history's.
+* `planned_open`: as `planned_bank`, from the claimed `OpenShape`.
 -/
 
 namespace Solana.BankKey
@@ -121,13 +161,18 @@ theorem sat_pub {c : SlabCircuit.SlabCircuit} {p : List Word} {w : Nat → Word}
   rw [h.2.1 k hp hk]
   simp [pw, List.getD, List.getElem?_eq_getElem hp]
 
-section Sat
-variable {s : List Change} {p : List Word} {w : Nat → Word} (h : (stepCircuit s).Sat p w)
-include h
+/-- The public words of both bank circuits: the 18 inner message words, then the 8 words of the
+bank hash. -/
+def bankPub : List Nat := (List.range 18).map (innerMsg 0) ++ (List.range 8).map (digestBase 0 + ·)
+
+section Pub
+variable {c : SlabCircuit.SlabCircuit} {p : List Word} {w : Nat → Word}
+  (hc : c.pubIoWords = bankPub) (h : c.Sat p w)
+include hc h
 
 theorem inner_eq : innerOf w 0 = inner p := by
   have hw : ∀ j, j < 18 → w (innerMsg 0 j) = pw p j := fun j hj =>
-    sat_pub h.1 ((pub_words (innerMsg 0) (digestBase 0 + ·)).2.1 j hj)
+    sat_pub h (by rw [hc]; exact (pub_words (innerMsg 0) (digestBase 0 + ·)).2.1 j hj)
   unfold innerOf PanZk.Passkey.Sha256ArxChain.msgBytes inner
   rw [show 16 * 2 = 18 + 14 from rfl, stream_add,
     List.take_append_of_le_length (by rw [length_stream]; omega),
@@ -140,8 +185,14 @@ theorem childHash_eq : digestBytes (digestOf 0 w) = childHash p := by
   apply Vector.ext
   intro i hi
   simp only [Vector.getElem_ofFn]
-  have := sat_pub h.1 ((pub_words (innerMsg 0) (digestBase 0 + ·)).2.2 i hi)
+  have := sat_pub h (by rw [hc]; exact (pub_words (innerMsg 0) (digestBase 0 + ·)).2.2 i hi)
   rw [show outerOut 0 + 8 * 32 + i = digestBase 0 + i from rfl, this]
+
+end Pub
+
+section Sat
+variable {s : List Change} {p : List Word} {w : Nat → Word} (h : (stepCircuit s).Sat p w)
+include h
 
 /-- **One bank, on its public words.** A satisfying trace of the circuit of a well-formed shape
 makes `Bank` of its public words, with the trace's vectors and change table. -/
@@ -151,14 +202,14 @@ theorem step_pub (hs : ∀ c ∈ s, c.WF) (hn : s.length ≤ 65536) : Bank s.len
   refine ⟨rawOf w parentAcc, rawOf w (stepCircuitRows s).2, Step.changesOf w s,
     by simp [Step.changesOf, Step.place_length], ?_, x, xl, ?_⟩
   · have e1 : Step.parentState w = ⟨parentHash p, rawOf w parentAcc⟩ := by
-      simp only [Step.parentState, parentHash, inner_eq h]
+      simp only [Step.parentState, parentHash, inner_eq rfl h.1]
     have e2 : Step.childState w s = ⟨childHash p, rawOf w (stepCircuitRows s).2⟩ := by
-      simp only [Step.childState, childHash_eq h]
+      simp only [Step.childState, childHash_eq rfl h.1]
     have e3 : Step.blockOf w s = ⟨signatures p, lastHash p, Step.changesOf w s⟩ := by
-      simp only [Step.blockOf, signatures, lastHash, inner_eq h]
+      simp only [Step.blockOf, signatures, lastHash, inner_eq rfl h.1]
     rw [e1, e2, e3] at st
     exact st
-  · rw [inner_eq h] at hx
+  · rw [inner_eq rfl h.1] at hx
     exact hx
 
 end Sat
@@ -315,9 +366,9 @@ theorem accepted_bank {R : SlabKey.Rels} (hR : ArxRels R) {Hk : SlabKey.Key → 
 
 /-- What a bank claim carries when its key is named by its code: the shape and the public words.
 There is no key digest and no registry: the shape is 24 bytes per account change, and the key is
-`bankKey` of it. -/
-structure Planned where
-  shape : Shape
+`bankKey` (or `openKey`) of it. -/
+structure Planned (Code : Type) where
+  shape : Code
   pubIo : List Word
 
 /-- **The same when the claim names the block's shape and the node computes the key's wiring
@@ -330,7 +381,7 @@ theorem planned_bank {R : SlabKey.Rels} (hR : ArxRels R) {Proof Pt Val : Type} {
     (sound : ∀ k pub π, check pub π (wiring k (point pub π)) → Bad ∨ k.proves R pub)
     {weight : Shape → Pt → Option Val}
     (hw : ∀ c x v, weight c x = some v → ∃ k, (bankCanon R hR).key c = some k ∧ wiring k x = v)
-    {cl : Planned} {π : Proof} {v : Val}
+    {cl : Planned Shape} {π : Proof} {v : Val}
     (hval : weight cl.shape (point cl.pubIo π) = some v) (hcheck : check cl.pubIo π v) :
     Bad ∨ BankInv (parentHash cl.pubIo) (childHash cl.pubIo) 1 :=
   (SlabKey.planned_child sound hw hval hcheck).imp id bank_fold
@@ -346,7 +397,7 @@ theorem planned_banks {R : SlabKey.Rels} (hR : ArxRels R) {Proof Pt Val : Type} 
     (sound : ∀ k pub π, check pub π (wiring k (point pub π)) → Bad ∨ k.proves R pub)
     {weight : Shape → Pt → Option Val}
     (hw : ∀ c x v, weight c x = some v → ∃ k, (bankCanon R hR).key c = some k ∧ wiring k x = v)
-    (first : Planned) (rest : List Planned)
+    (first : Planned Shape) (rest : List (Planned Shape))
     (hver : ∀ cl ∈ first :: rest, ∃ (π : Proof) (v : Val),
       weight cl.shape (point cl.pubIo π) = some v ∧ check cl.pubIo π v)
     (hs : Seams (first.pubIo :: rest.map (·.pubIo))) :
@@ -471,7 +522,224 @@ theorem bank_iff_fold (h0 h : Bytes) :
     BankInv h0 h 1 ↔ ∃ (n : Nat) (p : List Word), Bank n p ∧ parentHash p = h0 ∧ childHash p = h :=
   ⟨fold_bank, fun ⟨_, _, hb, e0, e1⟩ => e0 ▸ e1 ▸ bank_fold hb⟩
 
+/-! ## The tree-opened key -/
+
+/-- **The statement of one bank over root records**, on public words: a parent vector that opens
+from the parent bank hash, a child vector and a table of root records (each an account's
+address, its image's length and BLAKE3 root output, bound by an opening) that make a `Root.Step`
+between the two bank states under the block's signature count and last blockhash. -/
+def RootBank : SlabKey.Statement := fun p =>
+  ∃ (pr cr : Raw) (d : SignedDifference.DeltaOn Root.Root),
+    Root.Step ⟨parentHash p, pr⟩ ⟨signatures p, lastHash p, d⟩ ⟨childHash p, cr⟩ ∧
+      Opened (parentHash p) pr
+
+/-- **One tree-opened bank, on its public words.** A satisfying trace of the tree-opened circuit
+of a well-formed shape makes `RootBank` of its public words, with the trace's vectors and the
+root records of its openings. -/
+theorem open_pub {s : List PanZk.Solana.BankOpen.Change} (hs : ∀ c ∈ s, c.WF) {p : List Word}
+    {w : Nat → Word} (h : (PanZk.Solana.BankOpen.stepCircuit s).Sat p w) : RootBank p := by
+  have st := OpenStep.stepCircuit_step s hs p w h
+  obtain ⟨x, xl, hx⟩ := PanZk.Solana.BankOpen.stepCircuit_opens s p w h
+  have hi := inner_eq (c := (PanZk.Solana.BankOpen.stepCircuit s).base) rfl h.1
+  have hch := childHash_eq (c := (PanZk.Solana.BankOpen.stepCircuit s).base) rfl h.1
+  refine ⟨rawOf w parentAcc, rawOf w (PanZk.Solana.BankOpen.stepCircuitRows s).2,
+    OpenStep.deltaOf w s, ?_, x, xl, ?_⟩
+  · have e1 : Step.parentState w = ⟨parentHash p, rawOf w parentAcc⟩ := by
+      simp only [Step.parentState, parentHash, hi]
+    have e2 : OpenStep.childState w s =
+        ⟨childHash p, rawOf w (PanZk.Solana.BankOpen.stepCircuitRows s).2⟩ := by
+      simp only [OpenStep.childState, hch]
+    have e3 : OpenStep.blockOf w s = ⟨signatures p, lastHash p, OpenStep.deltaOf w s⟩ := by
+      simp only [OpenStep.blockOf, signatures, lastHash, hi]
+    rw [e1, e2, e3] at st
+    exact st
+  · rw [hi] at hx
+    exact hx
+
+/-- What the tree-opened key depends on: per change of the table, each side's image length, the
+chunks the change opens and, for a pair of one length, a word where the two differ. -/
+abbrev OpenShape := List PanZk.Solana.BankOpen.Change
+
+/-- The check of one change of an `OpenShape`: it has a side, each image is 73 bytes to Agave's
+largest, and the differing word is within the circuit's 24. -/
+def openChangeOk (c : PanZk.Solana.BankOpen.Change) : Bool :=
+  (c.old.isSome || c.new.isSome) &&
+    (match c.old with | none => true | some l => decide (73 ≤ l ∧ l ≤ maxImage)) &&
+    (match c.new with | none => true | some l => decide (73 ≤ l ∧ l ≤ maxImage)) &&
+    decide (c.diff < 24)
+
+theorem openChangeOk_wf {c : PanZk.Solana.BankOpen.Change} (h : openChangeOk c = true) : c.WF := by
+  obtain ⟨o, n, op, d⟩ := c
+  simp only [openChangeOk, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at h
+  obtain ⟨⟨⟨hp, ho⟩, hn⟩, hd⟩ := h
+  refine ⟨?_, ?_, ?_, hd⟩
+  · rcases hp with hp | hp
+    · left; intro e; simp [show o = none from e] at hp
+    · right; intro e; simp [show n = none from e] at hp
+  · intro l e
+    simp only [show o = some l from e] at ho
+    exact of_decide_eq_true ho
+  · intro l e
+    simp only [show n = some l from e] at hn
+    exact of_decide_eq_true hn
+
+def openShapeOk (s : OpenShape) : Bool := s.all openChangeOk
+
+/-- **The tree-opened key of a shape**: the tree-opened circuit, its BLAKE3 and SHA-256
+compressions as calls of the coprocessor `arx`; none for a shape that does not check. -/
+def openKey (s : OpenShape) : Option SlabKey.Key :=
+  if openShapeOk s then some (SlabKey.Circuit.key (ofSlabArx (PanZk.Solana.BankOpen.stepCircuit s)))
+  else none
+
+/-- **The tree-opened key as a function of its shape** (`SlabKey.Canon`): a proof under
+`openKey s` establishes `RootBank` of its public words. Who discharges `hR`: as for `bankCanon`;
+the tree-opened circuit calls the same two programs. -/
+def openCanon (R : SlabKey.Rels) (hR : ArxRels R) : SlabKey.Canon R OpenShape where
+  spec := fun _ => RootBank
+  key := openKey
+  sound := by
+    intro s k hk
+    unfold openKey at hk
+    split at hk
+    · next ok =>
+      simp only [Option.some.injEq] at hk
+      subst hk
+      simp only [openShapeOk, List.all_eq_true] at ok
+      refine SlabKey.refines_of_circuit R _ ?_ _ fun p w hsat =>
+        open_pub (fun c hc => openChangeOk_wf (ok c hc)) ((ofSlabArx_sat _ p w).1 hsat)
+      intro b hb i o
+      simp only [ofSlabArx, PanZk.Solana.BankOpen.stepCircuit, List.map_cons, List.map_nil,
+        List.mem_cons, List.not_mem_nil, or_false] at hb
+      rcases hb with rfl | rfl
+      · exact hR.blake3 i o
+      · exact hR.sha256 i o
+    · cases hk
+
+/-! ## The tree-opened statement beside the whole-image one -/
+
+/-- **The whole-image statement gives the root-record statement**, or a BLAKE3 compression
+collision is exhibited (`Root.step_of_step`). -/
+theorem bank_root {n : Nat} {p : List Word} (h : Bank n p) :
+    RootBank p ∨ PanZk.Solana.Blake3.Collision := by
+  obtain ⟨pr, cr, cs, _, st, op⟩ := h
+  rcases Root.step_of_step st with st' | col
+  · exact .inl ⟨pr, cr, _, st', op⟩
+  · exact .inr col
+
+/-- **The fold's statement of one bank gives the root-record statement** of public words holding
+its two hashes, or a BLAKE3 compression collision is exhibited. -/
+theorem fold_root {h0 h : Bytes} (inv : BankInv h0 h 1) :
+    (∃ p, RootBank p ∧ parentHash p = h0 ∧ childHash p = h) ∨ PanZk.Solana.Blake3.Collision := by
+  obtain ⟨_, p, hb, e0, e1⟩ := fold_bank inv
+  exact (bank_root hb).imp (fun r => ⟨p, r, e0, e1⟩) id
+
+/-- **The converse, given the images.** A root-record step whose table is the root records of a
+table of images `cs` of `Chain`'s shape makes `Bank cs.length`. Who discharges the hypotheses: the
+holder of the images (`st` is the step its proof established, with its own records; `sh` its
+table's shape, a Boolean of the images). `RootBank` alone supplies no images: its openings give
+chaining values for the chunks they do not open, and nothing gives bytes under them. -/
+theorem bank_of_root {p : List Word} {pr cr : Raw} {cs : List PanZk.Solana.Change}
+    (st : Root.Step ⟨parentHash p, pr⟩ (Root.block ⟨signatures p, lastHash p, cs⟩)
+      ⟨childHash p, cr⟩)
+    (sh : Solana.Bank.shape (Chain.delta cs) = true) (op : Opened (parentHash p) pr) :
+    Bank cs.length p := by
+  refine ⟨pr, cr, cs, rfl, ⟨sh, st.last, ?_, st.hash⟩, op⟩
+  have r := st.raw
+  simp only at r ⊢
+  rw [r]
+  funext i
+  apply Fin.ext
+  simp only [Chain.advance, Root.advance, Root.block, Root.advance_rdelta]
+
+/-! ## A chain of tree-opened banks -/
+
+theorem root_chain_append {s m : State} {bs : List Root.Block} (h1 : Root.Chain s bs m) :
+    ∀ {bs' : List Root.Block} {t : State}, Root.Chain m bs' t → Root.Chain s (bs ++ bs') t := by
+  intro bs' t h2
+  induction h2 with
+  | nil => simpa using h1
+  | snoc _ st ih => rw [← List.append_assoc]; exact Root.Chain.snoc ih st
+
+/-- **A sequence of tree-opened claims is a chain over root records** of as many banks from a
+state that opens from the first parent hash, or a SHA-256 collision is exhibited. -/
+theorem root_chain : ∀ (p : List Word) (rest : List (List Word)),
+    (∀ q ∈ p :: rest, RootBank q) → Seams (p :: rest) →
+    (∃ (s0 t : State) (bs : List Root.Block), bs.length = rest.length + 1 ∧
+      s0.hash = parentHash p ∧ Opened (parentHash p) s0.raw ∧ Root.Chain s0 bs t ∧
+      t.hash = lastHashOf p rest) ∨ Collision
+  | p, [], hb, _ => by
+    obtain ⟨pr, cr, d, st, op⟩ := hb p List.mem_cons_self
+    exact .inl ⟨⟨parentHash p, pr⟩, ⟨childHash p, cr⟩, [⟨signatures p, lastHash p, d⟩], rfl, rfl,
+      op, Root.Chain.snoc (Root.Chain.nil _) st, rfl⟩
+  | p, q :: rest, hb, hs => by
+    obtain ⟨pr, cr, d, st, op⟩ := hb p List.mem_cons_self
+    rcases root_chain q rest (fun q' hq' => hb q' (List.mem_cons_of_mem _ hq')) hs.2 with
+      ⟨s1, t, bs, len, h1, ⟨x, xl, hx⟩, ch, ht⟩ | col
+    · have seam : childHash p = parentHash q := hs.1
+      have hc : childHash p = sha256 (sha256 (parentHash p ++
+          PanZk.Solana.BankSlab.le64 (signatures p) ++ lastHash p) ++ serialize cr) := st.hash
+      have eq : sha256 (sha256 (parentHash p ++ PanZk.Solana.BankSlab.le64 (signatures p) ++
+          lastHash p) ++ serialize cr) = sha256 (x ++ serialize s1.raw) := by
+        rw [← hc, ← hx]; exact seam
+      rcases Chain.open_binds (by rw [Chain.sha256_length, xl]) eq with ⟨_, raw⟩ | col
+      · have meet : (⟨childHash p, cr⟩ : State) = s1 := by
+          cases s1
+          simp only at h1 raw
+          rw [seam, raw, h1]
+        refine .inl ⟨⟨parentHash p, pr⟩, t, [⟨signatures p, lastHash p, d⟩] ++ bs, by simp [len],
+          rfl, op, ?_, ht⟩
+        exact root_chain_append (Root.Chain.snoc (Root.Chain.nil _) st) (meet ▸ ch)
+      · exact .inr col
+    · exact .inr col
+
+/-- **What a chain of tree-opened bank proofs binds.** Claims with `RootBank` whose hashes meet
+are a chain over root records from a state that opens from the first parent hash to the last
+child hash; and beside any chain over images from a checkpoint at that first parent hash, of as
+many banks, ending at that last child hash, every bank of the proved chain removes and adds
+exactly the root records of the images that chain removes and adds, with the same signature
+count and last blockhash; or a SHA-256 collision, a lattice relation between the root records at
+some bank or a BLAKE3 compression collision is exhibited.
+
+In plain words: a receiver of a chain of tree-opened proofs does not learn that any images exist.
+It learns that, if a history over images reaches the same bank hash from the same checkpoint in
+as many banks, the records it was shown are that history's records, bank by bank. Who discharges
+the hypotheses: `hb` each claim's acceptance (`planned_open`); `hs` the node's 32-byte comparison
+per seam; `hcp` the receiver's choice of checkpoint; `o'`, `hc'`, `len`, `eq` describe the history
+over images the receiver compares against (Agave's, for instance), which no proof here provides. -/
+theorem open_banks_bind (cp : Chain.Checkpoint) (p : List Word) (rest : List (List Word))
+    (hb : ∀ q ∈ p :: rest, RootBank q) (hs : Seams (p :: rest)) (hcp : cp.bank = parentHash p)
+    {s0' s' : State} {bs' : List Block} (o' : Chain.Opens cp s0') (hc' : Chain s0' bs' s')
+    (len : bs'.length = rest.length + 1) (eq : s'.hash = lastHashOf p rest) :
+    Collision ∨ ∃ (s0 t : State) (bs : List Root.Block), Root.Chain s0 bs t ∧
+      s0.hash = parentHash p ∧ t.hash = lastHashOf p rest ∧ bs.length = bs'.length ∧
+      ((∀ (k : Nat) (b : Root.Block) (b' : Block), bs[k]? = some b → bs'[k]? = some b' →
+          Root.Same b (Root.block b')) ∨
+        Collision ∨
+        (∃ k : Nat, ∃ b : Root.Block, ∃ b' : Block, bs[k]? = some b ∧ bs'[k]? = some b' ∧
+          Root.Relation b.delta (Root.block b').delta) ∨
+        PanZk.Solana.Blake3.Collision) := by
+  rcases root_chain p rest hb hs with ⟨s0, t, bs, l, h0, ⟨x, xl, hx⟩, ch, ht⟩ | col
+  · have o : Chain.Opens cp s0 := ⟨h0.trans hcp.symm, x, xl, hcp.trans hx⟩
+    have l' : bs.length = bs'.length := l.trans len.symm
+    exact .inr ⟨s0, t, bs, ch, h0, ht, l',
+      Root.chain_binds_images o o' ch hc' l' (ht.trans eq.symm)⟩
+  · exact .inl col
+
+/-- **A tree-opened claim that names its shape.** As `planned_bank`, for `openCanon`: the receiver
+computes the wiring value of `openKey` of the claimed shape and verifies the proof with it. Who
+discharges the hypotheses: as in `SlabKey.planned_child`. -/
+theorem planned_open {R : SlabKey.Rels} (hR : ArxRels R) {Proof Pt Val : Type} {Bad : Prop}
+    {wiring : SlabKey.Key → Pt → Val} {point : List Word → Proof → Pt}
+    {check : List Word → Proof → Val → Prop}
+    (sound : ∀ k pub π, check pub π (wiring k (point pub π)) → Bad ∨ k.proves R pub)
+    {weight : OpenShape → Pt → Option Val}
+    (hw : ∀ c x v, weight c x = some v → ∃ k, (openCanon R hR).key c = some k ∧ wiring k x = v)
+    {cl : Planned OpenShape} {π : Proof} {v : Val}
+    (hval : weight cl.shape (point cl.pubIo π) = some v) (hcheck : check cl.pubIo π v) :
+    Bad ∨ RootBank cl.pubIo :=
+  SlabKey.planned_child sound hw hval hcheck
+
 #assert_std_axioms bankCanon bank_fold banks_fold accepted_bank planned_bank planned_banks fold_bank
-  bank_iff_fold
+  bank_iff_fold openCanon bank_root fold_root bank_of_root root_chain open_banks_bind planned_open
 
 end Solana.BankKey
