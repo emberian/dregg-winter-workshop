@@ -35,15 +35,17 @@ fn main() {
         proof.to_bytes()
     };
     let reference = prove();
+    let opened = Instant::now();
     let service = GpuService::start().expect("a Vulkan device with subgroup-32 compute");
+    let open_ms = opened.elapsed().as_secs_f64() * 1e3;
     let gpu = service.client();
     let before = gpu.transfer_stats();
     let (warm, _) = with_service(&gpu, prove).expect("a GPU scope");
     assert!(warm == reference, "GPU proof bytes differ from the CPU proof's");
     let moved = gpu.transfer_stats().since(&before);
     println!(
-        "committed Keccak24 batch of 2^{log}, {target:?}, on {} ({}), CPU threads {}; one GPU proof moves {} jobs, \
-         {} uploads {} B, {} downloads {} B; proof {} B",
+        "committed Keccak24 batch of 2^{log}, {target:?}, on {} ({}), device and pipelines opened in {open_ms:.0} ms, \
+         CPU threads {}; one GPU proof moves {} jobs, {} uploads {} B, {} downloads {} B; proof {} B",
         gpu.info().name,
         gpu.info().device_type,
         dsig_field::par::threads(),
