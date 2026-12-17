@@ -1,4 +1,4 @@
-import Dsig.Cost.Opening
+import Dsig.Cost.Plan
 
 /-!
 # The opening model against measured proofs
@@ -53,32 +53,62 @@ structure Point where
 def point (label : String) (row : Row) (measured : Nat) : Point :=
   ⟨label, ⟨row, .merged, if row.folds.length = 1 then .reduced else .full⟩, measured⟩
 
-def sweep20 : List Point :=
-  [ point "2^20 rate 1/8 plan row" (shape 20 3 [5] 9 16 176) 93064,
-    point "2^20 rate 1/32" (shape 20 5 [5] 9 0 108) 81424,
-    point "2^20 rate 1/64" (shape 20 6 [5] 9 0 90) 75592,
-    point "2^20 rate 1/128" (shape 20 7 [5] 9 0 77) 74632,
-    point "2^20 rate 1/512 pow 16" (shape 20 9 [5] 9 16 58) 69136,
-    point "2^20 rate 1/64 two stages" (shape 20 6 [5, 2] 7 0 92) 102504 ]
+/-- The row of a shape at `Qrom128`, its witness and query count found by `sizeRow`. -/
+def sized (n rate : Nat) (folds : List Nat) (final pow : Nat) : Row :=
+  (sizeRow n .qrom128 rate folds final pow).getD (shape n rate folds final pow 0)
 
+def sweep20 : List Point :=
+  [ point "2^20 rate 1/8 plan row" (sized 20 3 [5] 9 16) 93064,
+    point "2^20 rate 1/32" (sized 20 5 [5] 9 0) 81424,
+    point "2^20 rate 1/64" (sized 20 6 [5] 9 0) 75592,
+    point "2^20 rate 1/128" (sized 20 7 [5] 9 0) 74632,
+    point "2^20 rate 1/512 pow 16" (sized 20 9 [5] 9 16) 69136,
+    point "2^20 rate 1/64 two stages" (sized 20 6 [5, 2] 7 0) 102504 ]
+
+/-- The small-table rows, and the plan table's rates and folds at those sizes without grinding,
+which is what the sweep opened (the plan rows grind 16 to 18 bits and send 6 queries fewer). -/
 def largeRows : List Point :=
-  [ point "2^22 small row" (shape 22 6 [6] 10 0 90) 125856,
-    point "2^23 small row" (shape 23 6 [5, 3] 9 0 90) 151144,
-    point "2^24 small row" (shape 24 5 [6, 3] 9 0 108) 193784,
-    point "2^22 plan row" (shape 22 3 [5, 2] 9 16 176) 174408,
-    point "2^23 plan row" (shape 23 3 [5, 2] 10 18 174) 207528,
-    point "2^24 plan row" (shape 24 3 [5, 3] 10 18 174) 246376 ]
+  [ point "2^22 small row" (sized 22 6 [6] 10 0) 125856,
+    point "2^23 small row" (sized 23 6 [5, 3] 9 0) 151144,
+    point "2^24 small row" (sized 24 5 [6, 3] 9 0) 193784,
+    point "2^22 plan folds, no grinding" (sized 22 3 [5, 2] 9 0) 174408,
+    point "2^23 plan folds, no grinding" (sized 23 3 [5, 2] 10 0) 207528,
+    point "2^24 plan folds, no grinding" (sized 24 3 [5, 3] 10 0) 246376 ]
+
+-- The query counts the sweep printed.
+#guard (sweep20 ++ largeRows).map (·.opening.row.queries) = [176, 108, 90, 77, 58, 92, 90, 90, 108, 182, 180, 180]
 
 def Point.predicted (p : Point) : Float := (p.opening.expectedBytes 1).total
 
 def Point.relError (p : Point) : Float := (p.predicted - p.measured.toFloat) / p.measured.toFloat
 
 def Point.line (p : Point) : String :=
-  let pr := p.predicted.round
-  let err := (p.relError * 10000).round / 100
-  s!"{p.label}: measured {p.measured} predicted {pr} error {err}%"
+  let pr := p.predicted.round.toUInt64.toNat
+  let e := (p.relError * 10000).round
+  let mag := e.abs.toUInt64.toNat
+  let sign := if e < 0 then "-" else ""
+  let frac := if mag % 100 = 0 then "" else if mag % 10 = 0 then s!".{mag % 100 / 10}" else s!".{mag % 100 / 10}{mag % 10}"
+  s!"{p.label}: measured {p.measured} predicted {pr} error {sign}{mag / 100}{frac}%"
 
+/--
+info: 2^20 rate 1/8 plan row: measured 93064 predicted 93313 error 0.27%
+2^20 rate 1/32: measured 81424 predicted 80970 error -0.56%
+2^20 rate 1/64: measured 75592 predicted 77064 error 1.95%
+2^20 rate 1/128: measured 74632 predicted 74036 error -0.8%
+2^20 rate 1/512 pow 16: measured 69136 predicted 68576 error -0.81%
+2^20 rate 1/64 two stages: measured 102504 predicted 102375 error -0.13%
+2^22 small row: measured 125856 predicted 125133 error -0.57%
+2^23 small row: measured 151144 predicted 152307 error 0.77%
+2^24 small row: measured 193784 predicted 192370 error -0.73%
+2^22 plan folds, no grinding: measured 174408 predicted 173857 error -0.32%
+2^23 plan folds, no grinding: measured 207528 predicted 210404 error 1.39%
+2^24 plan folds, no grinding: measured 246376 predicted 247709 error 0.54%
+-/
+#guard_msgs in
 #eval IO.println ("\n".intercalate ((sweep20 ++ largeRows).map Point.line))
+
+-- Every expected-value prediction is within 2% of its measured opening (one seed each).
+#guard (sweep20 ++ largeRows).all fun p => p.relError.abs < 0.02
 
 /-! ## The hiding plan's data words at `2^26` bits, by first fold
 
