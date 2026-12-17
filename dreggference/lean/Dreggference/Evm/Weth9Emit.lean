@@ -45,7 +45,8 @@ both writes is its post-state storage root.
 Last, the whole transfer as one circuit (`Weth9Tx.fixTx`, statement `Weth9Tx.fixTx_root`):
 `weth9_tx.slcl` and `.run`, with `.pub` (state root before and after, then the four call words)
 and `.sec` (the execution's other 36 words, the storage roots before, between and after the two
-writes, and the stub digests of write A, write B and the account), the account under two full
+writes, the sixteen child digests of each level of write A's path and of write B's, and the
+account's stub digests), the account under two full
 branches over deterministic stub digests (the fixture has no account proof). The same circuit at
 mainnet depth (`Weth9Tx.deepTx`) is only measured.
 -/
@@ -233,7 +234,8 @@ def run (fixture outDir : String) : ExceptT String IO Unit := do
   let txPub := tp.take 8 ++ execLimbs.take 16
   let txSec := execLimbs.drop 16 ++ Weth9Trie.leWords (StateTrie.rootOf t0) ++
     Weth9Trie.leWords (StateTrie.rootOf t1) ++ Weth9Trie.leWords (StateTrie.rootOf t2) ++
-    Weth9Trie.stubWords t0 Weth9Trie.updA.levels ++ Weth9Trie.stubWords t1 Weth9Trie.updB.levels ++ ts
+    Weth9Trie.kidWords t0 (StateTrie.slotKey StateTrie.slotA) Weth9Tx.fixShape.shape ++
+    Weth9Trie.kidWords t1 (StateTrie.slotKey StateTrie.slotB) Weth9Tx.fixShape.shape ++ ts
   let ct := Weth9Tx.fixTx
   IO.FS.writeBinFile s!"{outDir}/weth9_tx.pub" (bytesOf txPub)
   IO.FS.writeBinFile s!"{outDir}/weth9_tx.sec" (bytesOf txSec)
