@@ -1,12 +1,14 @@
-// From web/ after a Vite build, or pass the standalone workbench HTML.
-// No buyer, wallet, relay or network service is needed.
+// From web/ after a Vite build (`- DIR` serves a build in DIR), or pass the
+// standalone workbench HTML. No buyer, wallet, relay or network service is needed.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { preview } from "vite";
 
-const [offline] = process.argv.slice(2);
+const [file, dir] = process.argv.slice(2);
+const offline = file && file !== "-" ? file : undefined;
 const fixture = new URL("../src/flows/native-r1-example.json", import.meta.url);
 const envelope = JSON.parse(readFileSync(fixture, "utf8"));
 // Use the separately maintained issuer pin, including when re-opening the export.
@@ -17,7 +19,8 @@ const payload = JSON.parse(envelope.payload);
 const paid = payload.legs.reduce((sum, leg) => sum + leg.paid, 0);
 const refunded = payload.legs.reduce((sum, leg) => sum + leg.refund, 0);
 const { chromium } = createRequire(import.meta.url)("playwright");
-const server = offline ? undefined : await preview({ preview: { host: "127.0.0.1", port: 0, strictPort: false } });
+const server = offline ? undefined : await preview({ preview: { host: "127.0.0.1", port: 0, strictPort: false },
+  ...(dir && { build: { outDir: resolve(dir) } }) });
 let browser;
 try {
   const base = offline ? pathToFileURL(offline) : new URL(server.resolvedUrls.local[0]);
@@ -87,8 +90,8 @@ try {
   assert.equal(await text("[data-r1-total]"), paid + " units");
   await fits();
 
-  // Save the actual export before leaving Compute. The first handoff below
-  // needs neither this file nor an issuer pasted into the Activity view.
+  // Save the actual export before leaving Inference. The first handoff below
+  // needs neither this file nor an issuer pasted into the receipt reader.
   const download = page.waitForEvent("download");
   await page.locator("[data-r1-download]").click();
   const file = await download;
@@ -97,10 +100,14 @@ try {
   const bytes = Buffer.concat(parts);
   assert.deepEqual(JSON.parse(bytes.toString("utf8")), envelope);
   await file.delete();
-  const handoff = page.getByRole("button", { name: "Check in Verify" });
+  const handoff = page.getByRole("button", { name: "Check this receipt", exact: true });
   await handoff.focus();
   await handoff.press("Enter");
   await checkReceipt("Recorded example", "Example key matched");
+  if (!offline) {
+    assert.equal(await text(".df-nav a[aria-current=page]"), "Proofs");
+    assert.equal(await text(".df-tabs a[aria-current=page]"), "Receipt");
+  }
   await page.setViewportSize({ width: 1400, height: 940 });
   // Exercise a second handoff independently of the pinned example. The
   // importer's optional key is trusted only if the reader supplied it.
@@ -154,7 +161,7 @@ try {
   await emptyPanel();
   await privateRoute("#verify");
   console.log((offline ? "Offline" : "Served") +
-    " R1 Compute → Activity, export and reimport, issuer pin and cleanup passed on mobile and desktop.");
+    " R1 Inference → Proofs › Receipt, export and reimport, issuer pin and cleanup passed on mobile and desktop.");
 } finally {
   await browser?.close();
   await server?.close();
