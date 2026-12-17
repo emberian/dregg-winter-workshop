@@ -12,6 +12,9 @@
 #                    difference or failed job.
 #     --list         print the selected jobs (name, kind, dir, target, outputs) and exit
 #     --outputs      print every declared output path of the selected jobs and exit
+#     --stage DIR    copy the selected jobs' outputs as they are on disk here into DIR (an export of
+#                    HEAD, which holds none of them), without emitting; names any that are absent.
+#                    Exact instead: run scripts/emit-all inside the export.
 #     --no-build     run the already-built emitters; do not run `lake build` / cargo builds
 #     -j N           jobs run in parallel (default 4); Lean builds run one project at a time
 #     --keep         keep the scratch root (and its logs) and print its path; it is always kept
@@ -39,13 +42,14 @@
 set -euo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 MANIFEST=${EMIT_MANIFEST:-$REPO/scripts/artifacts.tsv}
-CHECK=0 LIST=0 OUTPUTS=0 BUILD=1 JOBS=4 KEEP=0
+CHECK=0 LIST=0 OUTPUTS=0 BUILD=1 JOBS=4 KEEP=0 STAGE=
 SEL=()
 while [ $# -gt 0 ]; do
   case $1 in
     --check) CHECK=1 ;;
     --list) LIST=1 ;;
     --outputs) OUTPUTS=1 ;;
+    --stage) STAGE=$2; shift ;;
     --no-build) BUILD=0 ;;
     --keep) KEEP=1 ;;
     -j) JOBS=$2; shift ;;
@@ -80,6 +84,18 @@ fi
 
 if [ $OUTPUTS = 1 ]; then
   for o in "${O[@]}"; do tr ' ' '\n' <<<"$o"; done | sed '/^$/d' | sort -u; exit 0
+fi
+if [ -n "$STAGE" ]; then
+  absent=0 copied=0
+  for o in $(for o in "${O[@]}"; do tr ' ' '\n' <<<"$o"; done | sed '/^$/d' | sort -u); do
+    if [[ $o == */ ]]; then
+      if [ -d "$REPO/$o" ]; then mkdir -p "$STAGE/$o"; cp -pR "$REPO/$o". "$STAGE/$o"; copied=$((copied + 1))
+      else echo "absent: $o" >&2; absent=$((absent + 1)); fi
+    elif [ -f "$REPO/$o" ]; then mkdir -p "$(dirname "$STAGE/$o")"; cp -p "$REPO/$o" "$STAGE/$o"; copied=$((copied + 1))
+    else echo "absent: $o" >&2; absent=$((absent + 1)); fi
+  done
+  echo "emit-all --stage: $copied outputs copied into $STAGE, $absent absent here"
+  exit 0
 fi
 if [ $LIST = 1 ]; then
   for i in "${!N[@]}"; do printf '%s\t%s\t%s\t%s\t%s\n' "${N[$i]}" "${K[$i]}" "${D[$i]}" "${T[$i]}" "${O[$i]}"; done
