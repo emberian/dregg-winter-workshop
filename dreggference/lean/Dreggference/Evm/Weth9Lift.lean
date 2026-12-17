@@ -5,11 +5,17 @@ import Dreggference.Evm.Weth9Code
 /-!
 # WETH9's `transfer` and `balanceOf`, lifted from the deployed bytes
 
-`transfer_run` and `balanceOf_run` state, for every call context running the deployed WETH9
-runtime (`Weth9Code`) on call data `selector ‖ 64` resp. `‖ 32` bytes, at any fork and with any
-world, gas, value and caller, that `Jaune.Frame.run` from the first instruction is the lifted
-tree read against the token's storage at entry. The trees are computed by `exec` and checked
-by the kernel; nothing in them was written by hand.
+`transfer_run`, `transferFrom_run`, `approve_run`, `balanceOf_run` and `allowance_run` state,
+for every call context running the deployed WETH9 runtime (`Weth9Code`) on call data
+`selector ‖ args` with the entry point's argument length, at any fork and with any world, gas,
+value and caller, that `Jaune.Frame.run` from the first instruction is the lifted tree read
+against the token's storage at entry. The trees are computed by `exec` and checked by the
+kernel; nothing in them was written by hand.
+
+The other entry points are refused by `exec`, each at an instruction the lifter does not
+model: `withdraw` sends ether with `CALL`, `totalSupply` reads `BALANCE`, `decimals` unpacks a
+packed slot with `EXP`, `name` and `symbol` copy a dynamic string in a loop. `deposit` (four
+bytes of call data) lifts but its selector lemma needs the short call data case.
 -/
 
 namespace Dreggference.Evm.Weth9
@@ -28,7 +34,14 @@ theorem reads : Reads code table.getOp table.jumpOk :=
 def transferCfg : Cfg := { selector := some 0xa9059cbb, cdsize := some 68 }
 def balanceOfCfg : Cfg := { selector := some 0x70a08231, cdsize := some 36 }
 
+def transferFromCfg : Cfg := { selector := some 0x23b872dd, cdsize := some 100 }
+def approveCfg : Cfg := { selector := some 0x095ea7b3, cdsize := some 68 }
+def allowanceCfg : Cfg := { selector := some 0xdd62ed3e, cdsize := some 68 }
 def transferTree : Tree := (exec transferCfg table.getOp table.jumpOk 600 .entry).getD .invalid
+def transferFromTree : Tree :=
+  (exec transferFromCfg table.getOp table.jumpOk 600 .entry).getD .invalid
+def approveTree : Tree := (exec approveCfg table.getOp table.jumpOk 200 .entry).getD .invalid
+def allowanceTree : Tree := (exec allowanceCfg table.getOp table.jumpOk 200 .entry).getD .invalid
 def balanceOfTree : Tree := (exec balanceOfCfg table.getOp table.jumpOk 200 .entry).getD .invalid
 
 set_option maxRecDepth 100000 in
@@ -37,6 +50,19 @@ theorem transfer_some : (exec transferCfg table.getOp table.jumpOk 600 .entry).i
 
 set_option maxRecDepth 100000 in
 theorem balanceOf_some : (exec balanceOfCfg table.getOp table.jumpOk 200 .entry).isSome = true := by
+  decide +kernel
+
+set_option maxRecDepth 100000 in
+theorem transferFrom_some :
+    (exec transferFromCfg table.getOp table.jumpOk 600 .entry).isSome = true := by
+  decide +kernel
+
+set_option maxRecDepth 100000 in
+theorem approve_some : (exec approveCfg table.getOp table.jumpOk 200 .entry).isSome = true := by
+  decide +kernel
+
+set_option maxRecDepth 100000 in
+theorem allowance_some : (exec allowanceCfg table.getOp table.jumpOk 200 .entry).isSome = true := by
   decide +kernel
 
 theorem transfer_lift : exec transferCfg table.getOp table.jumpOk 600 .entry = some transferTree := by
@@ -48,6 +74,23 @@ theorem balanceOf_lift :
     exec balanceOfCfg table.getOp table.jumpOk 200 .entry = some balanceOfTree := by
   unfold balanceOfTree
   obtain ⟨t, ht⟩ := Option.isSome_iff_exists.mp balanceOf_some
+  rw [ht]; rfl
+
+theorem transferFrom_lift :
+    exec transferFromCfg table.getOp table.jumpOk 600 .entry = some transferFromTree := by
+  unfold transferFromTree
+  obtain ⟨t, ht⟩ := Option.isSome_iff_exists.mp transferFrom_some
+  rw [ht]; rfl
+
+theorem approve_lift : exec approveCfg table.getOp table.jumpOk 200 .entry = some approveTree := by
+  unfold approveTree
+  obtain ⟨t, ht⟩ := Option.isSome_iff_exists.mp approve_some
+  rw [ht]; rfl
+
+theorem allowance_lift :
+    exec allowanceCfg table.getOp table.jumpOk 200 .entry = some allowanceTree := by
+  unfold allowanceTree
+  obtain ⟨t, ht⟩ := Option.isSome_iff_exists.mp allowance_some
   rw [ht]; rfl
 
 /-! ## Call data -/
@@ -122,5 +165,29 @@ theorem balanceOf_run (ctx : CallContext) (hcode : ctx.code = code) (args : Byte
   run_entry balanceOf_lift ctx (hcode ▸ reads)
     (holds [0x70, 0xa0, 0x82, 0x31] 32 rfl ctx args hargs (by decide) hcd) s hs hm
 
+
+/-- `transferFrom(address,address,uint256)` on call data `23b872dd ‖ 96 bytes`. -/
+theorem transferFrom_run (ctx : CallContext) (hcode : ctx.code = code) (args : Bytes)
+    (hargs : args.length = 96) (hcd : ctx.calldata = [0x23, 0xb8, 0x72, 0xdd] ++ args)
+    (s : Frame.State) (hs : s.machine.stack = []) (hm : s.machine.memory = .empty) :
+    Res.of (Frame.run ⟨0, ctx, s⟩) = transferFromTree.run ⟨ctx, storeOf ctx s⟩ (strip s) :=
+  run_entry transferFrom_lift ctx (hcode ▸ reads)
+    (holds [0x23, 0xb8, 0x72, 0xdd] 96 rfl ctx args hargs (by decide) hcd) s hs hm
+
+/-- `approve(address,uint256)` on call data `095ea7b3 ‖ 64 bytes`. -/
+theorem approve_run (ctx : CallContext) (hcode : ctx.code = code) (args : Bytes)
+    (hargs : args.length = 64) (hcd : ctx.calldata = [0x09, 0x5e, 0xa7, 0xb3] ++ args)
+    (s : Frame.State) (hs : s.machine.stack = []) (hm : s.machine.memory = .empty) :
+    Res.of (Frame.run ⟨0, ctx, s⟩) = approveTree.run ⟨ctx, storeOf ctx s⟩ (strip s) :=
+  run_entry approve_lift ctx (hcode ▸ reads)
+    (holds [0x09, 0x5e, 0xa7, 0xb3] 64 rfl ctx args hargs (by decide) hcd) s hs hm
+
+/-- `allowance(address,address)` on call data `dd62ed3e ‖ 64 bytes`. -/
+theorem allowance_run (ctx : CallContext) (hcode : ctx.code = code) (args : Bytes)
+    (hargs : args.length = 64) (hcd : ctx.calldata = [0xdd, 0x62, 0xed, 0x3e] ++ args)
+    (s : Frame.State) (hs : s.machine.stack = []) (hm : s.machine.memory = .empty) :
+    Res.of (Frame.run ⟨0, ctx, s⟩) = allowanceTree.run ⟨ctx, storeOf ctx s⟩ (strip s) :=
+  run_entry allowance_lift ctx (hcode ▸ reads)
+    (holds [0xdd, 0x62, 0xed, 0x3e] 64 rfl ctx args hargs (by decide) hcd) s hs hm
 
 end Dreggference.Evm.Weth9
