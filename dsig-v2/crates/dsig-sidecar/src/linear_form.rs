@@ -326,7 +326,9 @@ impl ChainBlock {
 /// holding `i`: the weights of the parity link ([`crate::parity_link`]), whose entries are a
 /// product of `GF(2^128)` multiplication matrices taken as integer matrices. Folding by `M`
 /// challenges applies each digit's ops weighted by `eq(r_t, bit)` to one vector, so the verifier
-/// pays a 128-entry vector per digit and subcube, never a table of `2^log_len` entries.
+/// pays a 128-entry vector per digit and subcube, never a table of `2^log_len` entries
+/// (`Dsig.Sidecar.SuccinctChain`: `foldAll_block_ge` and `foldAll_block_lt` are the two branches
+/// of `fold_into`, over any commutative ring, using only that the ops are linear).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChainTerm<S: Scalar> {
     /// 128 entries.
