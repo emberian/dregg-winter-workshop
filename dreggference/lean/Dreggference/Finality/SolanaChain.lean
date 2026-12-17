@@ -3,6 +3,7 @@ import PanZk.Solana.Blake3
 import PanZk.Solana.BankSlab
 import PanZk.Passkey.Sha256
 import Dreggference.Finality.Bank
+import Dsig.Curves.Ed25519
 
 /-!
 # The consensus half of a proof of Solana
@@ -260,6 +261,14 @@ theorem chain_binds {cp : Checkpoint} {s0 s0' s s' : State} {bs bs' : List Block
 structure SignatureFacts where
   aggregate : Bytes → List Bytes → Bytes → Prop
   ed25519 : Bytes → Bytes → Bytes → Prop
+
+/-- The signature facts with Ed25519 discharged by a circuit: `ed25519 msg key sig` is that some
+trace satisfies the emitted Ed25519 circuit for those bytes (`Dsig.Curves.Ed25519.Accepts`;
+`accepts_sound`: `k = SHA-512(R ‖ A ‖ msg) mod L`, `key` and `R` decode, `S < L` and
+`[S]B + [k](-A) = R`, RFC 8032 verification without `verify_strict`'s small-order rejections).
+The BLS aggregate stays a parameter until the `curves` lane has its circuit. -/
+def withEd25519Circuit (aggregate : Bytes → List Bytes → Bytes → Prop) : SignatureFacts :=
+  ⟨aggregate, Dsig.Curves.Ed25519.Accepts⟩
 
 /-- The checks Votor's theorems take, from the signature facts, the footer opening (a target's
 BlockId commits to a block whose footer records its bank hash, last blockhash and time; the
