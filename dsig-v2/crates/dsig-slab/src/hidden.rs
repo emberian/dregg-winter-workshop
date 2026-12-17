@@ -525,8 +525,9 @@ impl ApprovedHidingPayload for crate::arx::ArxProof {
         self.field_count()
     }
 
+    /// One product of hidden values per part: each part's `A~ B~`.
     fn matches_hidden_shape(&self, shape: HiddenShape) -> bool {
-        shape.products == 1 && self.payload_field_count() == Some(shape.sends)
+        shape.products == self.finals.len() && self.payload_field_count() == Some(shape.sends)
     }
 }
 
