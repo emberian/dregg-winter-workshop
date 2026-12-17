@@ -287,4 +287,36 @@ theorem receipt_words {N : Names} {gas : List Word → Nat} {R : List Word → L
 
 #assert_std_axioms receipt receipt_words
 
+/-! ## Steps under their own registrations, joined at their roots
+
+Until one registration holds a Step key per circuit, each step can be its own one-step receipt
+under the registration of its own program, started at the root the step before ended in. A
+receiver that decides each and compares each receipt's first root with the previous receipt's
+state root holds a chain of `Meant` steps: `run_chain` applies to it as to one receipt's
+history, with no rolling digest over the whole run (each receipt binds its own words). -/
+
+/-- A step of some relation that is an operation of Jaune. -/
+def Meant (N : Names) (gas : List Word → Nat) (s x t : List Word) : Prop :=
+  ∃ R : List Word → List Word → List Word → Prop, Meaning N gas R ∧ R s x t
+
+theorem meant_meaning (N : Names) (gas : List Word → Nat) : Meaning N gas (Meant N gas) :=
+  fun s x t ⟨_, hR, r⟩ => hR s x t r
+
+/-- **A decided one-step receipt is one step from a first root its registration admits.** The
+receipt's published words are the step's, and its digest is the step's from the leaf digest.
+Who discharges the hypotheses: as for `receipt`; `one` is the receiver's count. -/
+theorem receipt_one {N : Names} {gas : List Word → Nat} {R : List Word → List Word → List Word → Prop}
+    (hR : Meaning N gas R)
+    (res : Residual R (fun _ _ _ _ => False) L H G k play e)
+    (ok : Decision k e a f κ count coins)
+    (clean : ¬ Failure A R (fun _ _ _ _ => False) L H G k play κ count coins)
+    (one : value count = 1) :
+    ∃ s x, e.start a s ∧ Meant N gas s x f.state ∧ H (L s) x f.state = f.digest := by
+  obtain ⟨s, es, st, len, exec, roll⟩ := reaches_chain res ok clean
+  rw [one] at len
+  match es, exec, len, roll with
+  | [⟨x, t⟩], .push .nil r, _, roll => exact ⟨s, x, st, ⟨R, hR, r⟩, roll⟩
+
+#assert_std_axioms meant_meaning receipt_one
+
 end Dreggference.Evm.TxCycle
