@@ -13,6 +13,7 @@ required-features = ["full"]
 [dependencies]
 dsig-field = { workspace = true, features = ["std"] }
 dsig-binfield = { workspace = true }
+dsig-calltree = { workspace = true, optional = true }
 dsig-keccak-gkr = { workspace = true }
 dsig-realcrypto = { workspace = true }
 dsig-slab = { workspace = true }
@@ -49,6 +50,7 @@ default = ["full", "cap-fold"]
 # Full native feature set (PoUW/spine/BushelHost/zkTLS/dark-batch); disable via
 # `default-features = false` for freestanding `wasm32-unknown-unknown` `sem_vm`/`.zolean` builds.
 full = [
+    "dep:dsig-calltree",
     "dep:dark-pouw",
     "dep:dsig-dark-coord",
     "dep:dregg-tab",

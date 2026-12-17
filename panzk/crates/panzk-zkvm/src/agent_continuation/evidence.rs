@@ -299,6 +299,13 @@ impl ToolEvidence {
         let mut out = WireWriter::new();
         out.raw(MAGIC);
         match self {
+            Self::CallTree(bytes) => {
+                if bytes.len() > super::CallTreeSpec::MAX_RECEIPT_BYTES {
+                    return Err(WireError::Limit("calltree receipt"));
+                }
+                out.u8(5);
+                blob(&mut out, bytes)?;
+            }
             Self::Kernel(receipt) => {
                 out.u8(0);
                 receipt.put(&mut out)?;
@@ -346,6 +353,7 @@ impl ToolEvidence {
             return Err(WireError::Invalid("tool evidence magic"));
         }
         let result = match r.u8()? {
+            5 => Self::CallTree(r.blob(super::CallTreeSpec::MAX_RECEIPT_BYTES)?.to_vec()),
             0 => Self::Kernel(Box::new(HypergraphComputeReceipt::get(&mut r)?)),
             1 => Self::ChainedLearning(Box::new(ChainedLearningReceipt::get(&mut r)?)),
             2 => Self::NotarizedHttps {

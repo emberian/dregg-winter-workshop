@@ -65,7 +65,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                 self.class(bushel)
                     .is_some_and(|c| covers(&c.method_table, &m))
             }),
-            parked_output: slot.parked.get(id).map(ToolEvidence::output_digest),
+            parked_output: slot.parked.get(id).map(ParkedAnswer::output),
             expired,
             frozen: self.frozen_cell(bushel, instance),
             spent,
@@ -146,16 +146,18 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         {
             return no("pending form expired");
         }
-        let output = verify_tool_evidence(&form.spec, evidence, id, &self.agents.kernels)
-            .map_err(|e| refused(&e))?;
-        let slot = self.agents.slots.get_mut(&target).expect("checked above");
-        if let Some(existing) = slot.parked.get(id) {
-            if existing != evidence {
+        if let Some(existing) = self.agents.slots[&target].parked.get(id) {
+            if existing.evidence() != evidence {
                 return no("different reply already parked");
             }
-        } else {
-            slot.parked.insert(*id, evidence.clone());
+            if matches!(form.spec, ToolCallSpec::CallTree(_)) {
+                return Ok(existing.output());
+            }
         }
+        let checked = ParkedAnswer::verify(form, evidence.clone(), &self.agents.kernels)
+            .map_err(|e| refused(&e))?;
+        let output = checked.output();
+        self.agents.slots.get_mut(&target).expect("checked above").parked.insert(*id, checked);
         Ok(output)
     }
 
@@ -165,7 +167,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         instance: InstanceId,
         id: &Digest50,
     ) -> Option<&ToolEvidence> {
-        self.agents.slots.get(&(bushel, instance))?.parked.get(id)
+        self.agents.slots.get(&(bushel, instance))?.parked.get(id).map(ParkedAnswer::evidence)
     }
 
     /// Deliver the retained reply through the ordinary authorization path.

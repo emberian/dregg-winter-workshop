@@ -27,6 +27,11 @@
 //! | `19`   | `SUBMIT_TRANSITION`: next count, state, public advice, SSP1 | empty |
 //! | `20`   | `EXPORT_TRANSITION`                       | optional [`TransitionTip`] |
 //! | `21`   | `SUBMIT_FOLDED` (delegated deployment only) | [`TurnOutcome`] |
+//! | `22`   | `OPEN_AGENT`: owner, target, tag, boundary | empty |
+//! | `23`   | `SUSPEND_AGENT`: tag, pending read-only CallTree form | hole digest |
+//! | `24`   | `PARK_AGENT`: target, hole, signed CallTree evidence | output digest |
+//! | `25`   | `RESUME_AGENT`: target, hole, owner tag | [`TurnOutcome`] |
+//! | `26`   | `QUERY_AGENT`: target, hole | optional [`AgentView`] |
 //!
 //! With `cap-fold`, `delegation::Deployment` opens a fixed-policy private
 //! node. It admits mutations 3 and 21, with the embedded Bushel signature
@@ -118,6 +123,8 @@ pub mod delegation;
 type NodeProof = crate::uniform_blind_vc::UniformBlindVcPresentation;
 #[cfg(not(feature = "cap-fold"))]
 type NodeProof = core::convert::Infallible;
+mod agent;
+pub use agent::AgentView;
 mod journal;
 mod snapshot;
 mod transition;
@@ -165,6 +172,11 @@ pub const OP_EXPORT_SHEETPAN_TIP: u8 = 18;
 pub const OP_SUBMIT_TRANSITION: u8 = 19;
 pub const OP_EXPORT_TRANSITION: u8 = 20;
 pub const OP_SUBMIT_FOLDED: u8 = 21;
+pub const OP_OPEN_AGENT: u8 = 22;
+pub const OP_SUSPEND_AGENT: u8 = 23;
+pub const OP_PARK_AGENT: u8 = 24;
+pub const OP_RESUME_AGENT: u8 = 25;
+pub const OP_QUERY_AGENT: u8 = 26;
 
 const STATUS_OK: u8 = 0;
 const STATUS_ERR: u8 = 1;
@@ -1973,6 +1985,10 @@ impl Spined {
             Some(
                 &OP_SUBMIT_TURN
                     | &OP_SUBMIT_FOLDED
+                    | &OP_OPEN_AGENT
+                    | &OP_SUSPEND_AGENT
+                    | &OP_PARK_AGENT
+                    | &OP_RESUME_AGENT
                     | &OP_SETTLE_PAYWORD_VOUCHER
                     | &OP_ACCEPT_CO_RECEIPT
                     | &OP_ACCEPT_BATCH_CO_RECEIPT
@@ -2176,6 +2192,7 @@ impl Spined {
 
 /// A state-changing request, parsed.
 enum Mutation {
+    Agent(Box<agent::Request>),
     Call(Box<SignedCall<NodeProof>>),
     Voucher {
         bushel_id: BushelId,
@@ -2191,6 +2208,7 @@ enum Mutation {
 }
 
 enum MutationOutcome {
+    Agent(Option<Digest50>),
     Turn(TurnOutcome),
     Checkpoint(AppliedCheckpoint),
     Vault(VaultOutcome),
@@ -2199,6 +2217,8 @@ enum MutationOutcome {
 
 fn mutation_response(applied: &Result<MutationOutcome, SpinedError>) -> Vec<u8> {
     match applied {
+        Ok(MutationOutcome::Agent(None)) => ok_response(Vec::new()),
+        Ok(MutationOutcome::Agent(Some(digest))) => ok_response(digest.to_vec()),
         Ok(MutationOutcome::Turn(outcome)) => {
             let mut payload = Vec::new();
             outcome.put(&mut payload);
@@ -2231,6 +2251,9 @@ fn node_call(mut call: SignedCall) -> SignedCall<NodeProof> {
 fn parse_mutation(request: &[u8]) -> Result<Mutation, SpinedError> {
     let mut d = Dec(request);
     let mutation = match d.u8()? {
+        op @ (OP_OPEN_AGENT | OP_SUSPEND_AGENT | OP_PARK_AGENT | OP_RESUME_AGENT) => {
+            Mutation::Agent(Box::new(agent::Request::parse(op, &mut d)?))
+        }
         OP_SUBMIT_TURN => Mutation::Call(Box::new(node_call(get_signed_call(&mut d)?))),
         #[cfg(feature = "cap-fold")]
         OP_SUBMIT_FOLDED => {
@@ -2290,6 +2313,7 @@ fn parse_mutation(request: &[u8]) -> Result<Mutation, SpinedError> {
 
 fn apply(host: &mut DaemonHost, request: &[u8]) -> Result<MutationOutcome, SpinedError> {
     match parse_mutation(request)? {
+        Mutation::Agent(command) => command.apply(host),
         Mutation::Checkpoint { block, batch } => {
             #[cfg(feature = "cap-fold")]
             let block = delegation::lift_block(*block);
@@ -2328,7 +2352,7 @@ fn apply(host: &mut DaemonHost, request: &[u8]) -> Result<MutationOutcome, Spine
                 }
                 Mutation::CoReceipt(receipt) => bushels.accept_co_receipt(&receipt),
                 Mutation::BatchCoReceipt(batch) => bushels.accept_batch_co_receipt(&batch),
-                Mutation::Checkpoint { .. } | Mutation::Vault(_) | Mutation::Bond(_) => {
+                Mutation::Checkpoint { .. } | Mutation::Vault(_) | Mutation::Bond(_) | Mutation::Agent(_) => {
                     unreachable!("handled above")
                 }
             }
@@ -2360,6 +2384,7 @@ fn query(host: &DaemonHost, request: &[u8]) -> Result<Vec<u8>, SpinedError> {
     let mut d = Dec(request);
     let mut out = Vec::new();
     match d.u8()? {
+        OP_QUERY_AGENT => agent::query(host, &mut d, &mut out)?,
         OP_QUERY_STATE => {
             d.end()?;
             state_view(host).put(&mut out);

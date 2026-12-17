@@ -218,6 +218,10 @@ impl UmemBoundary {
 
 fn put_spec(w: &mut WireWriter, spec: &ToolCallSpec) -> Result<(), String> {
     match spec {
+        ToolCallSpec::CallTree(spec) => {
+            w.u8(6);
+            spec.encode(w);
+        }
         ToolCallSpec::Kernel { kernel, args } => {
             if args.len() > MAX_WIRE_BYTES / 8 {
                 return Err("kernel arguments exceed wire limit".into());
@@ -282,6 +286,7 @@ fn bytes64(r: &mut WireReader<'_>) -> Result<Vec<u8>, WireError> {
 
 fn get_spec(r: &mut WireReader<'_>) -> Result<ToolCallSpec, WireError> {
     Ok(match r.u8()? {
+        6 => ToolCallSpec::CallTree(Box::new(CallTreeSpec::decode(r)?)),
         0 => {
             let kernel = r.arr()?;
             let n = r.usize()?;

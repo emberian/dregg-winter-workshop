@@ -8,7 +8,7 @@ use super::{
     AgentPendingForm, AgentSlot, AgentTable, BTreeMap, BTreeSet, BushelHost, CallAuthenticator,
     Digest50, FloorChecker, ToolCallSpec, ToolKernels, UmemBoundary,
 };
-use crate::agent_continuation::{ToolEvidence, verify_tool_evidence};
+use crate::agent_continuation::{ParkedAnswer, ToolEvidence};
 use crate::spined::{Dec, SpinedError, get_table, put_table, put_u64};
 
 impl AgentTable {
@@ -100,7 +100,7 @@ impl AgentTable {
                 let parked = slot.parked.get(id);
                 out.push(u8::from(parked.is_some()));
                 if let Some(evidence) = parked {
-                    let bytes = evidence
+                    let bytes = evidence.evidence()
                         .to_wire_bytes()
                         .map_err(|_| SpinedError::Unencodable("parked evidence"))?;
                     put_blob(out, &bytes);
@@ -185,10 +185,10 @@ impl AgentTable {
                 if d.flag()? {
                     let evidence = ToolEvidence::from_wire_bytes(get_blob(d)?)
                         .map_err(|_| SpinedError::Malformed("parked evidence"))?;
-                    verify_tool_evidence(&form.spec, &evidence, &id, &agents.kernels).map_err(
+                    let checked = ParkedAnswer::verify(&form, evidence, &agents.kernels).map_err(
                         |_| SpinedError::Malformed("parked evidence disagrees with pending call"),
                     )?;
-                    slot.parked.insert(id, evidence);
+                    slot.parked.insert(id, checked);
                 }
                 slot.restore_hole(id, form);
             }

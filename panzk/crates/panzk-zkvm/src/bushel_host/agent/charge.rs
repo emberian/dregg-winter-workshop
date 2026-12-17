@@ -134,7 +134,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             return no("agent instance is not open");
         };
         let pre = slot.boundary.root();
-        let Some(evidence) = slot.parked.get(hole).cloned() else {
+        let Some(evidence) = slot.parked.get(hole).map(|p| p.evidence().clone()) else {
             return no("no parked reply");
         };
         let fill = ToolFill {

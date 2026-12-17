@@ -22,7 +22,7 @@ use super::{
 use crate::agent_continuation::{
     AgentPendingForm, ContinuationError, ResumeOutcome, ToolCallSpec, ToolCallTree, ToolFill,
     ToolKernels, TwistPageTurn, TwistPageVk, UmemBoundary, resume_message, tool_call_tree_root,
-    ResumeAction, ToolEvidence, verify_resume, verify_tool_evidence,
+    ParkedAnswer, ResumeAction, ToolEvidence, resume_with_parked,
 };
 
 /// Clock-wheel bucket stride (`PanZk.Bushel.IdealVat.defaultExpiryBucketStride = 64`).
@@ -42,7 +42,7 @@ struct AgentSlot {
     /// The owner and controller both admit an explicit handler requirement.
     handlers: BTreeMap<Digest50, MethodEntry>,
     /// A verified reply may still be waiting for authorization.
-    parked: BTreeMap<Digest50, ToolEvidence>,
+    parked: BTreeMap<Digest50, ParkedAnswer>,
     /// A slot number can refer to another grant after suspension.
     grants: BTreeMap<Digest50, Digest50>,
     /// Clock-wheel bucket index (`expiry_era / 64 -> set of hole digests`).
@@ -394,7 +394,8 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         let known = match &form.spec {
             ToolCallSpec::Kernel { kernel, .. } => self.agents.kernels.region(kernel).is_some(),
             ToolCallSpec::ChainedLearning { kernel, .. } => self.agents.kernels.chain(kernel).is_some(),
-            ToolCallSpec::NotarizedHttps(_)
+            ToolCallSpec::CallTree(_)
+            | ToolCallSpec::NotarizedHttps(_)
             | ToolCallSpec::PqTlsnHttps(_)
             | ToolCallSpec::ModelReceipt { .. } => true,
         };
@@ -454,12 +455,12 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         }) {
             return no("pending handler unavailable");
         }
-        if slot.parked.get(&digest).is_some_and(|e| e != &fill.evidence) {
+        if slot.parked.get(&digest).is_some_and(|e| e.evidence() != &fill.evidence) {
             return no("different reply already parked");
         }
         self.check_resume_consent(&form, fill, consent)?;
         let mut outcome =
-            verify_resume(&form, fill, &self.agents.kernels, &self.caps, self.anchor.root_era)
+            resume_with_parked(&form, fill, &self.agents.kernels, &self.caps, self.anchor.root_era, slot.parked.get(&digest))
                 .map_err(|e| refused(&e))?;
         // Verify against the captured form. Apply just this write and debit
         // to the live state, retaining disjoint siblings' results.

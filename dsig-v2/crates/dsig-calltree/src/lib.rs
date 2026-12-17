@@ -63,6 +63,7 @@ pub use commit::{CommitSpan, WordCommitment, WordSalt};
 pub use descriptors::{CallTreeDescriptors, TrustedPins};
 pub use policy::ActionKind;
 pub use receipt::Receipt;
+pub use dsig_agg::xmss::XmssPublicKey;
 
 use dsig_piop::PiopDescriptor;
 

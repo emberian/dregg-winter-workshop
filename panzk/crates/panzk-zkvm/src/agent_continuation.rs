@@ -34,12 +34,13 @@
 //! injected into a result is confined to the value of one cell and to an action the agent
 //! could already take.
 //!
-//! One spec type covers three kinds of tool:
+//! The following tools share the same continuation rule:
 //!
 //! * a compiled Catena / open-hypergraph kernel proved with `Optic + Shout`
 //!   ([`ToolCallSpec::Kernel`]), or a chain of SGD steps on committed weights
 //!   ([`ToolCallSpec::ChainedLearning`]), both from `dsig_hypergraph::kernel_receipt`;
 //! * a notarized HTTPS exchange ([`ToolCallSpec::NotarizedHttps`], `panzk-zktls`);
+//! * a signed DSIG call tree with a redacted JSON proof and public policy, bound to the full form;
 //! * a worker's post-quantum stream receipt for a model call ([`ToolCallSpec::ModelReceipt`]).
 //!
 //! A sequence of calls on one agent is a [`ToolCallTree`]: every hop's form and fill, each hop
@@ -52,6 +53,8 @@
 //! `BushelHost::{open_agent_instance, suspend_agent_turn, resume_agent_turn,
 //! accept_tool_call_tree}`.
 
+mod calltree;
+pub use calltree::{CallTreeSpec, call_tree_id, call_tree_policy_suffix};
 mod codec;
 mod evidence;
 mod registry;
@@ -557,6 +560,8 @@ impl PqTlsnHttpsToolSpec {
 /// What a tool call must prove to fill its form.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToolCallSpec {
+    /// Exact signed three-hop action and independently trusted verifier inputs.
+    CallTree(Box<CallTreeSpec>),
     /// `outputs = kernel(args)` for a registered region kernel on public word arguments.
     Kernel {
         kernel: KernelDigest,
@@ -590,6 +595,7 @@ pub enum ToolCallSpec {
 impl ToolCallSpec {
     pub fn digest(&self) -> Digest50 {
         match self {
+            Self::CallTree(spec) => spec.digest(),
             Self::Kernel { kernel, args } => digest50(
                 b"bushel.agent.tool.spec.kernel.v1",
                 &[kernel, &words_bytes(args)],
@@ -634,6 +640,8 @@ impl ToolCallSpec {
 /// A tool's answer with its proof.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToolEvidence {
+    /// Canonical DSIG receipt, including its redacted JSON proof.
+    CallTree(Vec<u8>),
     Kernel(Box<HypergraphComputeReceipt>),
     ChainedLearning(Box<ChainedLearningReceipt>),
     NotarizedHttps {
@@ -664,6 +672,7 @@ impl ToolEvidence {
     /// cell. It is the tool's result only once [`verify_tool_evidence`] accepted the evidence.
     pub fn output_digest(&self) -> Digest50 {
         match self {
+            Self::CallTree(bytes) => digest50(b"bushel.agent.tool.out.calltree.v1", &[bytes]),
             Self::Kernel(r) => {
                 let words: Vec<u64> = r
                     .outputs
@@ -746,6 +755,7 @@ pub fn verify_tool_evidence(
     kernels: &ToolKernels,
 ) -> Result<Digest50, ContinuationError> {
     match (spec, evidence) {
+        (ToolCallSpec::CallTree(spec), ToolEvidence::CallTree(bytes)) => spec.verify(bytes, context)?,
         (ToolCallSpec::Kernel { kernel, args }, ToolEvidence::Kernel(receipt)) => {
             let k = kernels
                 .region(kernel)
@@ -1013,6 +1023,36 @@ pub struct ResumeOutcome {
     pub deltas: Vec<AssetDelta>,
 }
 
+/// Evidence authenticated when it was parked, or reverified on restore.
+/// A staged host clone shares immutable proof bytes. No cached authority,
+/// caller signature, membrane decision or debit crosses a state transition.
+#[derive(Clone, Debug)]
+pub(crate) struct ParkedAnswer {
+    evidence: std::sync::Arc<ToolEvidence>,
+    context: Digest50,
+    output: Digest50,
+}
+
+impl ParkedAnswer {
+    pub(crate) fn verify(
+        form: &AgentPendingForm,
+        evidence: ToolEvidence,
+        kernels: &ToolKernels,
+    ) -> Result<Self, ContinuationError> {
+        let context = form.digest();
+        let output = verify_tool_evidence(&form.spec, &evidence, &context, kernels)?;
+        Ok(Self { evidence: std::sync::Arc::new(evidence), context, output })
+    }
+
+    pub(crate) fn evidence(&self) -> &ToolEvidence {
+        &self.evidence
+    }
+
+    pub(crate) fn output(&self) -> Digest50 {
+        self.output
+    }
+}
+
 /// Accept iff `fill` resumes `form`: the evidence proves the form's spec for this form, and any
 /// action is within the form's membrane, its bounds and the agent's capability in `caps` at era
 /// `now_era`. The owner's tags and any capability delegation are the host's to check and apply.
@@ -1023,11 +1063,30 @@ pub fn verify_resume(
     caps: &CapTable,
     now_era: u64,
 ) -> Result<ResumeOutcome, ContinuationError> {
+    resume_with_parked(form, fill, kernels, caps, now_era, None)
+}
+
+pub(crate) fn resume_with_parked(
+    form: &AgentPendingForm,
+    fill: &ToolFill,
+    kernels: &ToolKernels,
+    caps: &CapTable,
+    now_era: u64,
+    parked: Option<&ParkedAnswer>,
+) -> Result<ResumeOutcome, ContinuationError> {
     if form.expiry_era.is_some_and(|exp| now_era > exp) {
         return Err(ContinuationError::Expired);
     }
     let context = form.digest();
-    let output = verify_tool_evidence(&form.spec, &fill.evidence, &context, kernels)?;
+    let output = match parked {
+        Some(p) if p.context != context || p.evidence() != &fill.evidence => {
+            return Err(ContinuationError::SpecMismatch("parked tool answer"));
+        }
+        // Call trees carry their verifier pins in the form. Tools that
+        // consult mutable registries still go through their live verifier.
+        Some(p) if matches!(form.spec, ToolCallSpec::CallTree(_)) => p.output(),
+        _ => verify_tool_evidence(&form.spec, &fill.evidence, &context, kernels)?,
+    };
     let post_boundary = form.pre_boundary.write(&form.result_cell, &form.spec, &output)?;
     let Some(action) = &fill.action else {
         return Ok(ResumeOutcome {
@@ -1061,6 +1120,12 @@ pub fn verify_resume(
             "the membrane computes no debit",
         ));
     };
+    if let ToolCallSpec::CallTree(spec) = &form.spec {
+        if form.hole_predicate.require_accept_word != 1 {
+            return Err(ContinuationError::SpecMismatch("calltree membrane acceptance"));
+        }
+        spec.check_charge(debit)?;
+    }
     if debit > bounds.max_spend {
         return Err(ContinuationError::HoleRejected(format!(
             "debit {debit} exceeds the form's limit {}",

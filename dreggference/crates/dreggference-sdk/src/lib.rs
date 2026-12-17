@@ -8,6 +8,7 @@
 //! ([`ed448_slash`]).
 
 pub mod bond_dispute;
+pub mod calltree_delivery;
 pub mod capability_directory;
 pub mod coreceipt_flash;
 pub mod delegated_watch;
