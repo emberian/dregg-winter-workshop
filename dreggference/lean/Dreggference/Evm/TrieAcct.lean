@@ -567,6 +567,230 @@ theorem addrKeyW_sound (w : Nat → BitVec 64) (a : List SlabLin) (ha : a.length
 
 #assert_std_axioms addrKeyW_sound
 
+/-! ## A new leaf under a branch, and the key's absence
+
+A key a trie does not hold, whose path ends at a branch with no child at the key's next nibble:
+the opened path before has that child empty (`build` over the bottom node `.empty`), so it reads
+the key as absent (`get_build`), and writing there puts a leaf in the empty child
+(`put_build`: `Node.put .empty k v = .leaf k v`), which is Ethereum's trie after the insert
+(`StateTrie.put_canon`). `insLevelW` hashes that bottom branch before (the child empty) and
+after (the child the new leaf's digest), and checks the key's nibble there is the shape's. -/
+
+theorem kidSeg_empty_eval (w : Nat → BitVec 64) (sb d i : Nat) (ks : List Bool) (hks : ks.getD i false = false)
+    (j : Nat) :
+    (if ks.getD j false then hashRef (stubWs sb d j) else [Seg.c [0x80]]).flatMap (Seg.eval w) =
+      childRef (kidNode w sb d i ks .empty j) (kidNode w sb d i ks .empty j).enc := by
+  unfold kidNode
+  by_cases hj : j = i
+  · subst hj; rw [hks, if_pos rfl]; simp [Seg.eval, childRef]
+  · rw [if_neg hj]
+    split
+    · rw [hashRef_eval w _ (stubWs_length _ _ _)]; rfl
+    · simp [Seg.eval, childRef]
+
+theorem levelSegsK_ok (w : Nat → BitVec 64) (sb d : Nat) (ks : List Bool) : segsOk w 0 (levelSegsK sb d ks) := by
+  refine listSegs_ok w _ _ ?_
+  rw [segsOk_append]
+  refine ⟨flatMap_range_ok w _ (fun j pos => ?_) 16 _, ⟨trivial, trivial⟩⟩
+  split
+  · exact hashRef_ok w _ (stubWs_length _ _ _) pos
+  · exact ⟨trivial, trivial⟩
+
+/-- The bottom branch before an insert: every child from the stub words, the one at the key's
+nibble empty. -/
+theorem levelSegsK_empty_eval (w : Nat → BitVec 64) (sb d i : Nat) (ks : List Bool)
+    (hks : ks.getD i false = false) :
+    (levelSegsK sb d ks).flatMap (Seg.eval w) = (build w sb d [.branch i ks] .empty).enc := by
+  simp only [levelSegsK, build, Node.enc]
+  refine listSegs_eval w _ 0 ?_ _ ?_
+  · rw [segsOk_append]
+    refine ⟨flatMap_range_ok w _ (fun j pos => ?_) 16 _, ⟨trivial, trivial⟩⟩
+    split
+    · exact hashRef_ok w _ (stubWs_length _ _ _) pos
+    · exact ⟨trivial, trivial⟩
+  · rw [List.flatMap_append, encKids_map, List.flatten_append, flatMap_range_assoc, List.map_map,
+      flatten_map]
+    simp only [List.flatMap_cons, List.flatMap_nil, Seg.eval, List.append_nil, List.flatten_cons,
+      List.flatten_nil]
+    congr 1
+    exact flatMap_range_congr _ _ 16 fun j _ => kidSeg_empty_eval w sb d i ks hks j
+
+/-- The insert's bottom branch at level `d`: the key's nibble there is `i`; the branch with child
+`i` empty, and with child `i` the new leaf whose digest is `lq`. -/
+def insLevelW (kw : WVec 4) (sb d i : Nat) (ks : List Bool) (lq : WVec 4) : SlabM (WVec 4 × WVec 4) := do
+  let x ← nibW kw d
+  emitRow (SlabAndRow.eqLin x.lin (SlabLin.const (BitVec.ofNat 64 i)))
+  let hp ← keccakLayW (segsLen (levelSegsK sb d ks)) (segLay 0 (levelSegsK sb d ks))
+  let hq ← keccakLayW (segsLen (levelSegs sb d lq.indices (.branch i ks)))
+    (segLay 0 (levelSegs sb d lq.indices (.branch i ks)))
+  return (hp, hq)
+
+theorem insLevelW_noPub (kw : WVec 4) (sb d i : Nat) (ks : List Bool) (lq : WVec 4) :
+    Sym.NoPub (insLevelW kw sb d i ks lq) :=
+  Sym.NoPub.bind (nibW_noPub _ _) fun _ =>
+  Sym.NoPub.bind (Sym.NoPub.of fun _ => rfl) fun _ =>
+  Sym.NoPub.bind (Sym.NoPub.of (keccakLayW_pubIoRev _ _)) fun _ =>
+  Sym.NoPub.bind (Sym.NoPub.of (keccakLayW_pubIoRev _ _)) fun _ => Sym.NoPub.pure _
+
+theorem insLevelW_sound (w : Nat → BitVec 64) (kw : WVec 4) (sb d i : Nat) (ks : List Bool) (lq : WVec 4)
+    (hd : d < 64) (hi : i < 16) (hks : ks.getD i false = false) (n' : Node) (hn' : n'.inner = true)
+    (h32 : 32 ≤ n'.enc.length) (hlq : Digest w lq n') :
+    SlabSound w (insLevelW kw sb d i ks lq) (fun r => nibOf (wordBytes w kw.indices) d = i ∧
+      Digest w r.1 (build w sb d [.branch i ks] .empty) ∧ Digest w r.2 (build w sb d [.branch i ks] n') ∧
+      (build w sb d [.branch i ks] .empty).enc.length = levelLenK ks ∧
+      (build w sb d [.branch i ks] n').enc.length = levelLen (.branch i ks)) := by
+  unfold insLevelW
+  apply (nibW_sound w kw d hd).step; intro x hx
+  apply (emitRow_sound w _).step; intro _ hr
+  have hnib : nibOf (wordBytes w kw.indices) d = i := by
+    rw [eqLin_sat_iff, WWord.eval_lin, eval_const, hx] at hr
+    exact (ofNat_eq_iff16 (nibOf_lt _ _) hi).mp hr
+  have he := levelSegsK_empty_eval w sb d i ks hks
+  have hok := levelSegsK_ok w sb d ks
+  have he' := levelSegs_eval w sb d lq.indices (WVec.indices_length lq) n' hn' h32 hlq (.branch i ks)
+  have hok' := levelSegs_ok w sb d lq.indices (WVec.indices_length lq) (.branch i ks)
+  apply (keccakLayW_digest w _ hok _ he).step; intro hp hhp
+  apply (keccakLayW_digest w _ hok' _ he').step; intro hq hhq
+  apply SlabSound.pure
+  refine ⟨hnib, hhp, hhq, ?_, ?_⟩
+  · rw [← he, eval_length w _ 0 hok, levelSegsK_len]
+  · rw [← he', eval_length w _ 0 hok', levelSegs_len]
+
+#assert_std_axioms insLevelW_sound
+
+/-- A new account inserted under a branch: the branches above it (`upper`), the insert branch's
+children before (`ks`, the child at the key's nibble `i` absent), the shapes of the new nonce and
+balance. -/
+structure AcctInsK where
+  upper : List (List Bool)
+  ks : List Bool
+  i : Nat
+  n' : Cls
+  b' : Cls
+  deriving Repr, DecidableEq
+
+def AcctInsK.ok (A : AcctInsK) : Bool :=
+  A.upper.all (·.length == 16) && A.ks.length == 16 && decide (A.i < 16) && !A.ks.getD A.i false &&
+    decide (A.upper.length + 1 ≤ 61) && A.n'.ok && A.b'.ok &&
+    decide (31 ≤ acctPos (pathLen (A.upper.length + 1)) A.n' A.b') &&
+    decide (32 ≤ acctLeafLen (pathLen (A.upper.length + 1)) A.n' A.b') &&
+    chainOkK (levelLenK A.ks) A.upper && chainOkK (levelLen (.branch A.i A.ks)) A.upper
+
+/-- The insert piece: the root before and after, the new leaf's nonce and balance limbs and its
+storage root and code hash words. `st` holds the sixteen child digests of every level, the insert
+branch's included. -/
+def acctInsK (A : AcctInsK) (root root' : List WWord) (n' b' : List SlabLin) (s' c' : List Nat) (kw : WVec 4)
+    (st : WVec (64 * (A.upper.length + 1))) : SlabM Unit := do
+  let st' ← allocPrivVec (64 * A.upper.length)
+  let sb := (st.words.headD default).idx
+  let sb' := (st'.words.headD default).idx
+  let nm' ← Sym.wordMsgW n'
+  let bm' ← Sym.wordMsgW b'
+  fieldCheckW nm' A.n'
+  fieldCheckW bm' A.b'
+  let ps ← leafPathW kw (A.upper.length + 1)
+  let lq ← keccakLayW (segsLen (acctLeafSegs ps A.n' A.b' (nm'.map (·.idx)) (bm'.map (·.idx)) s' c'))
+    (segLay 0 (acctLeafSegs ps A.n' A.b' (nm'.map (·.idx)) (bm'.map (·.idx)) s' c'))
+  let b ← insLevelW kw sb A.upper.length A.i A.ks lq
+  let r ← chain2K kw sb sb' 0 A.upper b.1 b.2
+  emitRows (List.zipWith SlabAndRow.eqLin (r.1.words.map (·.lin)) (root.map (·.lin)))
+  emitRows (List.zipWith SlabAndRow.eqLin (r.2.words.map (·.lin)) (root'.map (·.lin)))
+
+theorem acctInsK_noPub (A : AcctInsK) (root root' : List WWord) (n' b' : List SlabLin) (s' c' : List Nat)
+    (kw : WVec 4) (st : WVec (64 * (A.upper.length + 1))) : Sym.NoPub (acctInsK A root root' n' b' s' c' kw st) := by
+  unfold acctInsK
+  refine Sym.NoPub.bind (Sym.NoPub.of (allocPrivVec_pubIoRev _)) fun _ => ?_
+  refine Sym.NoPub.bind (Sym.wordMsgW_noPub _) fun _ => ?_
+  refine Sym.NoPub.bind (Sym.wordMsgW_noPub _) fun _ => ?_
+  refine Sym.NoPub.bind (fieldCheckW_noPub _ _) fun _ => ?_
+  refine Sym.NoPub.bind (fieldCheckW_noPub _ _) fun _ => ?_
+  refine Sym.NoPub.bind (leafPathW_noPub _ _) fun _ => ?_
+  refine Sym.NoPub.bind (Sym.NoPub.of (keccakLayW_pubIoRev _ _)) fun _ => ?_
+  refine Sym.NoPub.bind (insLevelW_noPub _ _ _ _ _ _) fun _ => ?_
+  refine Sym.NoPub.bind (chain2K_noPub _ _ _ _ _ _ _) fun _ => ?_
+  refine Sym.NoPub.bind (Sym.NoPub.of fun _ => rfl) fun _ => ?_
+  exact Sym.NoPub.of fun _ => rfl
+
+/-- What an accepted insert piece says: the key is absent from an opened path with the root
+before, and putting the new leaf there gives a path with the root after. -/
+def InsConcl (w : Nat → BitVec 64) (root root' : List WWord) (n' b' : List SlabLin) (s' c' : List Nat)
+    (kw : WVec 4) : Prop :=
+  ∃ P P' : Node, Wf true P ∧ P.isStub = false ∧ P'.isStub = false ∧
+    rootOf P = wordBytes w (root.map (·.idx)) ∧ rootOf P' = wordBytes w (root'.map (·.idx)) ∧
+    P.get (keyNibs (wordBytes w kw.indices)) = some none ∧
+    P.put (keyNibs (wordBytes w kw.indices))
+      (acctVal (PanZk.Zkvm.Word256.linsVal w n') (PanZk.Zkvm.Word256.linsVal w b') (wordBytes w s')
+        (wordBytes w c')) = some P'
+
+theorem acctInsK_sound (w : Nat → BitVec 64) (A : AcctInsK) (hA : A.ok = true) (root root' : List WWord)
+    (n' b' : List SlabLin) (s' c' : List Nat) (hr : root.length = 4) (hr' : root'.length = 4)
+    (hn' : n'.length = 4) (hb' : b'.length = 4) (hs' : s'.length = 4) (hc' : c'.length = 4) (kw : WVec 4)
+    (st : WVec (64 * (A.upper.length + 1))) :
+    SlabSound w (acctInsK A root root' n' b' s' c' kw st) (fun _ => InsConcl w root root' n' b' s' c' kw) := by
+  simp only [AcctInsK.ok, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq, beq_iff_eq,
+    Bool.not_eq_true'] at hA
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hsh, hks16⟩, hi⟩, hksi⟩, hD⟩, hcn⟩, hcb⟩, hpos⟩, h32⟩, hcA⟩, hcB⟩ := hA
+  unfold acctInsK
+  apply (allocPrivVec_sound w _).step; intro st' _
+  apply (wordMsg_bytes w _ hn').step; intro nm' ⟨hnm', hnmx'⟩
+  apply (wordMsg_bytes w _ hb').step; intro bm' ⟨hbm', hbmx'⟩
+  apply (fieldCheckW_sound w nm' hnm' _ hcn).step; intro _ hN'
+  apply (fieldCheckW_sound w bm' hbm' _ hcb).step; intro _ hB'
+  rw [hnmx'] at hN'; rw [hbmx'] at hB'
+  apply (leafPathW_sound w kw (A.upper.length + 1) hD).step; intro ps ⟨hpe, hpok, hpsl⟩
+  have hl4 : ∀ m : List WWord, m.length = 4 → (m.map (·.idx)).length = 4 := fun m h => by simp [h]
+  obtain ⟨hokB, heB⟩ := acctLeafSegs_eval w ps hpok _ hpe A.n' A.b' hcn hcb _ _ s' c' (hl4 _ hnm')
+    (hl4 _ hbm') hs' hc' _ _ hnmx' hbmx' hN' hB' (hpsl ▸ hpos)
+  have hlenB := (eval_length w _ 0 hokB).trans (acctLeafSegs_len _ _ _ _ _ _ _)
+  rw [heB, hpsl] at hlenB
+  apply (keccakLayW_digest w _ hokB _ heB).step; intro lq hlq
+  apply (insLevelW_sound w kw _ A.upper.length A.i A.ks lq (by omega) hi hksi _ rfl (by rw [hlenB]; exact h32)
+    hlq).step
+  intro b ⟨hnib, hbp, hbq, hlp, hlq'⟩
+  apply (chain2K_sound w kw _ _ A.upper 0 b.1 b.2 _ _ (fun ks hks => hsh ks hks) (by omega) rfl rfl hbp hbq
+    (hlp ▸ hcA) (hlq' ▸ hcB)).step
+  intro r ⟨hrp, hrq, _, _⟩
+  apply (emitRows_sound w _).step; intro _ hr1
+  refine (emitRows_sound w _).weaken fun _ hr2 => ?_
+  have e1 := eqRows_lin w _ _ (by simp [r.1.len_eq, hr]) hr1
+  have e2 := eqRows_lin w _ _ (by simp [r.2.len_eq, hr']) hr2
+  have hKB : (wordBytes w kw.indices).length = 32 := by simp [wordBytes_length, WVec.indices, kw.len_eq]
+  have hxn' := (holds_u256Of w n' hn').2
+  have hxb' := (holds_u256Of w b' hb').2
+  have hlv := levelsK_ok (wordBytes w kw.indices) 0 A.upper (fun ks hks => hsh ks hks)
+  have hkey := key_split (wordBytes w kw.indices) hKB A.upper (by omega)
+  have hdrop : (keyNibs (wordBytes w kw.indices)).drop A.upper.length =
+      A.i :: (keyNibs (wordBytes w kw.indices)).drop (A.upper.length + 1) := by
+    have hlt : A.upper.length < (keyNibs (wordBytes w kw.indices)).length := by
+      rw [keyNibs_length, hKB]; omega
+    have hg : (keyNibs (wordBytes w kw.indices))[A.upper.length]'hlt = A.i := by
+      simp only [keyNibs, List.getElem_map, List.getElem_range]; exact hnib
+    rw [List.drop_eq_getElem_cons hlt, hg]
+  have hlev : ∀ l ∈ [Level.branch A.i A.ks], l.ok = true := by
+    intro l hl; simp at hl; subst hl; simp [Level.ok, hi, hks16]
+  generalize (st.words.headD default).idx = sb at hrp hrq
+  generalize (keyNibs (wordBytes w kw.indices)).drop (A.upper.length + 1) = p at hdrop hrq
+  rw [hdrop] at hkey
+  unfold InsConcl
+  refine ⟨build w sb 0 (levelsK (wordBytes w kw.indices) 0 A.upper) (build w sb A.upper.length [.branch A.i A.ks] .empty),
+    build w sb 0 (levelsK (wordBytes w kw.indices) 0 A.upper) (build w sb A.upper.length [.branch A.i A.ks]
+      (.leaf p (acctVal (u256Of (n'.map (·.eval w))).toNat (u256Of (b'.map (·.eval w))).toNat (wordBytes w s') (wordBytes w c')))),
+    ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · exact wf_build w sb _ (wf_build w sb _ (.empty true) _ _ hlev) _ 0 hlv
+  · exact build_not_stub w sb 0 _ _ rfl
+  · exact build_not_stub w sb 0 _ _ rfl
+  · unfold Digest at hrp; unfold rootOf
+    rw [← hrp, ← e1]; rfl
+  · unfold Digest at hrq; unfold rootOf
+    rw [← hrq, ← e2]; rfl
+  · rw [← hkey, get_build w _ _ _ _ 0 hlv]
+    exact get_build w sb p .empty [.branch A.i A.ks] _ hlev
+  · rw [hxn', hxb', ← hkey]
+    refine put_build w _ _ _ _ _ ?_ _ 0 hlv
+    exact put_build w sb p _ .empty _ (by simp [Node.put]) [.branch A.i A.ks] _ hlev
+
+#assert_std_axioms acctInsK_sound
+
 /-! ## Shapes at mainnet depth
 
 An externally owned account under eight full branches of the state trie (mainnet holds some
@@ -576,6 +800,9 @@ before and after; and one with nonce zero becoming one, balance zero becoming ei
 #guard (⟨List.replicate 8 (List.replicate 16 true), .small, .long 9, .small, .long 9⟩ : AcctK).ok
 #guard (⟨List.replicate 8 (List.replicate 16 true), .zero, .zero, .small, .long 8⟩ : AcctK).ok
 #guard (⟨List.replicate 9 (List.replicate 16 true), .long 3, .long 32, .long 3, .long 32⟩ : AcctK).ok
+-- A new account under eight branches, the eighth with eleven children and none at nibble 5.
+#guard (⟨List.replicate 7 (List.replicate 16 true), (List.range 16).map (fun j => j != 5 && j < 12), 5,
+  .zero, .long 8⟩ : AcctInsK).ok
 #guard Cls.of 0 = .zero ∧ Cls.of 127 = .small ∧ Cls.of 128 = .long 1 ∧ Cls.of (2 ^ 256 - 1) = .long 32
 
 end Dreggference.Evm.TrieAcct
