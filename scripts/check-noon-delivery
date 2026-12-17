@@ -3,8 +3,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export NOON_TOGETHER=0
+export NOON_DENOMINATIONS=0
 if [[ ${1:-} == --together ]]; then
   export NOON_TOGETHER=1
+  shift
+elif [[ ${1:-} == --denominations ]]; then
+  export NOON_DENOMINATIONS=1
   shift
 fi
 wasm=${1:-dreggference/web/public/dreggfi_vault_mt.wasm}
@@ -14,6 +18,17 @@ if ! command -v "$SOLC" >/dev/null; then
 fi
 "$SOLC" --version | grep 'Version: 0.8.30'
 (cd docs && LEAN_NUM_THREADS=2 lake build Noon)
+if [[ $NOON_DENOMINATIONS == 1 ]]; then
+  (cd docs && LEAN_NUM_THREADS=2 lake build Coordination.Denominations)
+  NOON_ROUTES=$(cd docs && LEAN_NUM_THREADS=2 lake env lean --stdin <<'LEAN'
+import Coordination.Denominations
+open Coordination.Denominations
+#eval let ds := descending (coins 1 2 3)
+      ds.reverse :: (List.range 4).map fun q => ((route ds [3-q,q]).getD []).reverse
+LEAN
+  )
+  export NOON_ROUTES
+fi
 (cd dreggference/web && node -e 'require.resolve("playwright")')
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -23,4 +38,6 @@ P3_NOON=1 python3 -B dreggference/scripts/p3_native.py --wasm "$wasm" \
 grep -q '^{"noon":true,' "$work/results"
 if [[ $NOON_TOGETHER == 1 ]]; then
   grep -q '^{"noon":true,"comparison":' "$work/results"
+elif [[ $NOON_DENOMINATIONS == 1 ]]; then
+  grep -q '^{"noon":true,"denominations":' "$work/results"
 fi

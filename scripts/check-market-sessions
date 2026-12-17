@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# One local reproducible run. The optional browser exercise uses only Anvil.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if [[ $# -gt 2 || ( $# -gt 0 && $1 != --wallet ) ]]; then
+  echo "usage: scripts/check-market-sessions [--wallet [combined.wasm]]" >&2
+  exit 2
+fi
+export LEAN_NUM_THREADS=2 RAYON_NUM_THREADS=1 DSIG_THREADS=1
+(cd docs && lake build MarketSessions)
+cargo test --locked --offline -j2 -p dsig-dark-coord --lib prefix_market::
+cargo test --locked --offline -j2 -p dsig-dark-coord --test prefix_mandates -- --nocapture
+if [[ $# -gt 0 ]]; then
+  shift
+  scripts/check-noon-delivery --denominations "$@"
+fi

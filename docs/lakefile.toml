@@ -1,6 +1,11 @@
 name = "workshopProofs"
 version = "0.1.0"
-defaultTargets = ["Noon", "Coordination", "Permissions", "WorkshopNotes", "Retention"]
+defaultTargets = ["Noon", "Coordination", "Permissions", "WorkshopNotes", "Retention", "MarketSessions"]
+
+[[lean_lib]]
+name = "MarketSessions"
+roots = ["Coordination"]
+globs = ["Coordination.+"]
 
 # Preserve the original module names for the paper's source bundle and
 # the standalone Lean clients in activities and consensus/compiler.

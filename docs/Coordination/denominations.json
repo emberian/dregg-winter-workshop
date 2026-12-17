@@ -1,0 +1,212 @@
+{
+  "worlds": [
+    {
+      "q": 0,
+      "holderPreparationMs": 831,
+      "encryptedRecordBytes": [
+        120,
+        0
+      ],
+      "claimants": [
+        {
+          "role": "alice",
+          "amount": 7,
+          "credentials": 1,
+          "proofMs": 17768,
+          "calldataBytes": 64132,
+          "withdrawGas": 11091100,
+          "redeemGas": 36782
+        },
+        {
+          "role": "worker",
+          "amount": 3,
+          "credentials": 2,
+          "proofMs": 29201,
+          "calldataBytes": 128136,
+          "withdrawGas": 22199712,
+          "redeemGas": 82354
+        },
+        {
+          "role": "payee",
+          "amount": 0,
+          "credentials": 0,
+          "proofMs": 0,
+          "calldataBytes": 0,
+          "withdrawGas": 0,
+          "redeemGas": 0
+        }
+      ],
+      "publicBalances": [
+        3,
+        0
+      ],
+      "firstLimits": [
+        48178,
+        48178,
+        48178
+      ],
+      "orders": 6,
+      "lateClaims": 3
+    },
+    {
+      "q": 1,
+      "holderPreparationMs": 1517,
+      "encryptedRecordBytes": [
+        60,
+        60
+      ],
+      "claimants": [
+        {
+          "role": "alice",
+          "amount": 7,
+          "credentials": 1,
+          "proofMs": 11552,
+          "calldataBytes": 64068,
+          "withdrawGas": 11089095,
+          "redeemGas": 36782
+        },
+        {
+          "role": "worker",
+          "amount": 2,
+          "credentials": 1,
+          "proofMs": 11666,
+          "calldataBytes": 64164,
+          "withdrawGas": 11101848,
+          "redeemGas": 41177
+        },
+        {
+          "role": "payee",
+          "amount": 1,
+          "credentials": 1,
+          "proofMs": 11630,
+          "calldataBytes": 64164,
+          "withdrawGas": 11102803,
+          "redeemGas": 41177
+        }
+      ],
+      "publicBalances": [
+        2,
+        1
+      ],
+      "firstLimits": [
+        48178,
+        48178,
+        48178
+      ],
+      "orders": 6,
+      "lateClaims": 3
+    },
+    {
+      "q": 2,
+      "holderPreparationMs": 1452,
+      "encryptedRecordBytes": [
+        60,
+        60
+      ],
+      "claimants": [
+        {
+          "role": "alice",
+          "amount": 7,
+          "credentials": 1,
+          "proofMs": 18283,
+          "calldataBytes": 64260,
+          "withdrawGas": 11095422,
+          "redeemGas": 36782
+        },
+        {
+          "role": "worker",
+          "amount": 1,
+          "credentials": 1,
+          "proofMs": 12048,
+          "calldataBytes": 64132,
+          "withdrawGas": 11100374,
+          "redeemGas": 41177
+        },
+        {
+          "role": "payee",
+          "amount": 2,
+          "credentials": 1,
+          "proofMs": 12220,
+          "calldataBytes": 64260,
+          "withdrawGas": 11106154,
+          "redeemGas": 41177
+        }
+      ],
+      "publicBalances": [
+        1,
+        2
+      ],
+      "firstLimits": [
+        48178,
+        48178,
+        48178
+      ],
+      "orders": 6,
+      "lateClaims": 3
+    },
+    {
+      "q": 3,
+      "holderPreparationMs": 738,
+      "encryptedRecordBytes": [
+        0,
+        120
+      ],
+      "claimants": [
+        {
+          "role": "alice",
+          "amount": 7,
+          "credentials": 1,
+          "proofMs": 12321,
+          "calldataBytes": 64196,
+          "withdrawGas": 11091775,
+          "redeemGas": 36782
+        },
+        {
+          "role": "worker",
+          "amount": 0,
+          "credentials": 0,
+          "proofMs": 0,
+          "calldataBytes": 0,
+          "withdrawGas": 0,
+          "redeemGas": 0
+        },
+        {
+          "role": "payee",
+          "amount": 3,
+          "credentials": 2,
+          "proofMs": 24203,
+          "calldataBytes": 128072,
+          "withdrawGas": 22193876,
+          "redeemGas": 82354
+        }
+      ],
+      "publicBalances": [
+        0,
+        3
+      ],
+      "firstLimits": [
+        48178,
+        48178,
+        48178
+      ],
+      "orders": 6,
+      "lateClaims": 3
+    }
+  ],
+  "preparationMs": 8023,
+  "workerInstructionBytes": 9494,
+  "sharedPayerTransactions": 1,
+  "publicAddressProfiles": 4,
+  "activeSlots": 2,
+  "receiptCountToAlice": 1,
+  "transfer": {
+    "name": "denom",
+    "proofMs": 11560,
+    "bytes": 70500,
+    "asset": "zero",
+    "withdrawn": 0
+  },
+  "transferGas": 11293613,
+  "publicationGas": 69547,
+  "privacy": "Experimental S03 blinding. Trusted test driver, private holder links and one-use addresses assumed."
+}
