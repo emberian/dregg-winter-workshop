@@ -1,0 +1,142 @@
+{
+  "chain": "Local Osaka Anvil 31337",
+  "profile": "ExitP 528 433 rate 8 / S03 rate 8",
+  "scope": "Same received note and withdrawal statement. Separate payer. Alternate branches.",
+  "original": {
+    "originalSetup": {
+      "ring": 3882593,
+      "transcript": 1280531,
+      "merkle": 643162,
+      "fold": 3168903,
+      "constraints": 4339651,
+      "pcs": 309014,
+      "regular": 4083208,
+      "book": 5239921,
+      "ordinary": 2399929,
+      "air": 3570286,
+      "router": 1341167,
+      "bootstrap": 1842862
+    },
+    "originalSend": 11337582,
+    "originalExit": 11101677
+  },
+  "setup": {
+    "ring": 3882593,
+    "transcript": 1280531,
+    "merkle": 643162,
+    "fold": 3168903,
+    "constraints": 4339651,
+    "pcs": 309014,
+    "regular": 4083208,
+    "book": 5239921,
+    "ordinary": 2399929,
+    "air": 3570286,
+    "router": 1931154,
+    "bootstrap": 1842862,
+    "exit_ring": 3882569,
+    "exit_transcript": 1314498,
+    "exit_merkle": 642310,
+    "exit_fold": 3116862,
+    "exit_constraints": 4497990,
+    "exit_pcs": 308882,
+    "exit_regular": 4790491,
+    "exit_book": 1791830,
+    "exit_ordinary": 2399281,
+    "exit_air": 3630724
+  },
+  "funding": {
+    "deposit": 154486,
+    "transfer": 11337582,
+    "laterDeposit": 88262
+  },
+  "historicalRoot": true,
+  "matchingStatementBytes": 352,
+  "paymentWei": 739,
+  "remainingWei": 271,
+  "changedInputs": 23,
+  "rejectedPayoutGas": 8441111,
+  "ordinaryMinusPrivate": 2626449,
+  "receipts": {
+    "ordinary": {
+      "gas": 11101677,
+      "calldataBytes": 64164,
+      "zeroBytes": 547,
+      "intrinsic": 1041060,
+      "floor": 2571150,
+      "inclusiveCalls": {
+        "vault": 105302,
+        "air": 4910963,
+        "regular": 733083,
+        "ordinary": 3516225,
+        "book": 8637,
+        "pcs": 5007771,
+        "transcript": 235948,
+        "ring": 1852925,
+        "merkle": 423492,
+        "fold": 1556843,
+        "constraints": 1123978,
+        "callback": 816,
+        "payout": 0
+      },
+      "replayGas": {
+        "ordinary": 2571150,
+        "private": 2158390,
+        "resalted": 2148650
+      }
+    },
+    "private": {
+      "gas": 8475228,
+      "calldataBytes": 53956,
+      "zeroBytes": 695,
+      "intrinsic": 875956,
+      "floor": 2158390,
+      "inclusiveCalls": {
+        "vault": 105302,
+        "exit_air": 3173388,
+        "exit_regular": 1217003,
+        "exit_ordinary": 1340334,
+        "exit_book": 2740,
+        "exit_pcs": 4288304,
+        "exit_transcript": 235135,
+        "exit_ring": 1805010,
+        "exit_merkle": 392278,
+        "exit_fold": 1015161,
+        "exit_constraints": 1030704,
+        "callback": 816,
+        "payout": 0
+      },
+      "replayGas": {
+        "ordinary": 2571150,
+        "private": 2158390,
+        "resalted": 2148650
+      }
+    },
+    "resalted": {
+      "gas": 8469353,
+      "calldataBytes": 53732,
+      "zeroBytes": 721,
+      "intrinsic": 872060,
+      "floor": 2148650,
+      "inclusiveCalls": {
+        "vault": 105302,
+        "exit_air": 3173388,
+        "exit_regular": 1217003,
+        "exit_ordinary": 1340334,
+        "exit_book": 2740,
+        "exit_pcs": 4286415,
+        "exit_transcript": 235135,
+        "exit_ring": 1805010,
+        "exit_merkle": 390472,
+        "exit_fold": 1015161,
+        "exit_constraints": 1030704,
+        "callback": 816,
+        "payout": 0
+      },
+      "replayGas": {
+        "ordinary": 2571150,
+        "private": 2158390,
+        "resalted": 2148650
+      }
+    }
+  }
+}
