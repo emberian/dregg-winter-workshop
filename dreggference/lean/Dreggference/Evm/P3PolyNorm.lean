@@ -9,7 +9,9 @@ sorted list of variables, the list sorted and every monomial that occurs twice d
 step is structural recursion, so the kernel computes `nf` and `decide` compares two normal forms.
 `px_eq`: expressions with the same normal form have the same value in every commutative ring of
 characteristic two. (`P3OrdinaryTape.Form.norm` sorts with `mergeSort`, which the kernel does not
-unfold; this normal form is for proofs.)
+unfold; this normal form is for proofs.) When an expression's expansion in its variables is too
+large for the kernel, `Px.subst` and `eval_subst` let it be decided in atoms that stand for
+sub-expressions.
 
 For the round evaluators' straight-line code: `toPx` reads a field expression as a `Px` over the
 addresses it loads, and `lsub` substitutes a block's stores into expressions, so
@@ -28,6 +30,7 @@ inductive Px where
   | v (i : Nat)
   | a (p q : Px)
   | m (p q : Px)
+  deriving DecidableEq
 
 /-- A product of variables, sorted. -/
 abbrev Mono := List Nat
@@ -72,6 +75,27 @@ def Px.eval (ρ : Nat → R) : Px → R
   | .v i => ρ i
   | .a p q => add (p.eval ρ) (q.eval ρ)
   | .m p q => mul (p.eval ρ) (q.eval ρ)
+
+/-- Substitute the expressions `σ i` for the variables. -/
+def Px.subst (σ : Nat → Px) : Px → Px
+  | .z => .z
+  | .o => .o
+  | .v i => σ i
+  | .a p q => .a (p.subst σ) (q.subst σ)
+  | .m p q => .m (p.subst σ) (q.subst σ)
+
+theorem eval_subst (ρ : Nat → R) (σ : Nat → Px) : ∀ e : Px, (e.subst σ).eval ρ = e.eval fun i => (σ i).eval ρ
+  | .z => rfl
+  | .o => rfl
+  | .v _ => rfl
+  | .a p q => by show add _ _ = add _ _; rw [eval_subst ρ σ p, eval_subst ρ σ q]
+  | .m p q => by show mul _ _ = mul _ _; rw [eval_subst ρ σ p, eval_subst ρ σ q]
+
+/-- A substitution whose expressions take the values of their variables leaves the value. -/
+theorem eval_subst_fix (ρ : Nat → R) (σ : Nat → Px) (h : ∀ i, (σ i).eval ρ = ρ i) (e : Px) :
+    (e.subst σ).eval ρ = e.eval ρ := by
+  rw [eval_subst]
+  exact congrArg (fun ρ' => e.eval ρ') (funext h)
 
 def valM (ρ : Nat → R) (m : Mono) : R := m.foldr (fun i acc => mul (ρ i) acc) one
 
