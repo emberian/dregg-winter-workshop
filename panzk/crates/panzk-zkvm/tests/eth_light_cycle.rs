@@ -1,4 +1,5 @@
-//! Six recorded mainnet light-client updates folded into one receipt by the recursive cycle.
+//! Recorded mainnet light-client updates folded into one receipt by the recursive cycle: every
+//! update of a recording, from its bootstrap's store to the last update's.
 //!
 //! The program is `Dreggference.Finality.EthStep.stepBlocked dom 411392` (mainnet's
 //! sync-committee domain from the Fulu fork), emitted by `eth-step-emit` (dreggference/lean,
@@ -11,34 +12,43 @@
 //! once the claim holds.
 //!
 //! The registered initial state is the store the bootstrap circuit `EthStep.bootCircuit` opens
-//! from checkpoint 0x4e6d8cc8...7b17ce (slot 15843328), the bootstrap of
-//! `consensus/research/eth/mainnet-periods-1934-1939.json`: the public store words of the committed
-//! bootstrap vector `descriptors/eth_light/mainnet-periods-1934-1939.boot.vec` (proved in
-//! `eth_light_step.rs`; `EthStep.receipt_of_traces` joins that trace and the Step traces into a
-//! `Receipt`). Each Step's witness is the emitter's
+//! from the recording's checkpoint: the public store words of the emitted `NAME.boot.vec` (proved
+//! in `eth_light_step.rs` for the six-period recording; `EthStep.receipt_of_traces` joins that
+//! trace and the Step traces into a `Receipt`). Each Step's witness is the emitter's
 //! `NAME.k.blocked.vec`: every word of the program (the update's words at `place j = j`, each
-//! compression's 936 words at `slotBase + 1024 k`), checked against every row by the emitter. A
-//! fresh receiver registered from the descriptor and the initial store decides the receipt and
-//! reads the last store and the last update's claim from it.
+//! compression's 936 words at `slotBase + 1024 k`), checked against every row by the emitter. The
+//! updates are the emitted ones, `k = 1, 2, ...` while `NAME.k.blocked.vec` exists; a recording
+//! named `mainnet-periods-A-B` (as `eth-record` names them) must have one per period. A fresh
+//! receiver registered from the descriptor and the initial store decides the receipt for exactly
+//! that many applications and reads the last store and the last update's claim from it.
 //!
-//! Every file it reads is written by `scripts/emit-all panzk/eth-light` into
-//! `descriptors/eth_light/` (`scripts/artifacts.tsv`).
+//! The recordings:
+//! * `consensus/research/eth/mainnet-periods-1934-1939.json`, six periods, emitted with its BLS
+//!   witnesses by `scripts/emit-all panzk/eth-light` into `descriptors/eth_light/`;
+//! * `consensus/research/eth/mainnet-periods-1619-1939.json`, 321 periods (from the earliest whose
+//!   bootstrap the public node still served, 2025-12 to 2026-12), emitted by `eth-step-emit --fold` with
+//!   `scripts/emit-all panzk/eth-light-long` into `descriptors/eth_light_long/`.
 //!
 //! ```sh
-//! DSIG_THREADS=4 RAYON_NUM_THREADS=4 cargo test --locked -p panzk-zkvm --test eth_light_cycle -- --ignored --nocapture
+//! DSIG_THREADS=8 RAYON_NUM_THREADS=8 cargo test --locked -p panzk-zkvm --test eth_light_cycle -- --ignored --nocapture
 //! ```
 use dsig_sheetpan::transition::prefix::{Count, Cycle, Program};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 mod solana_vector;
 use solana_vector::placed;
 
 const STATE: usize = 34;
-const STEM: &str = "mainnet-periods-1934-1939";
-const UPDATES: usize = 6;
 
 fn count(n: u64) -> Count {
     [n, 0, 0, 0, 0]
+}
+
+/// The prover seed of node `k` (0 the leaf).
+fn seed(k: u64) -> [u8; 32] {
+    let mut s = [0xE7; 32];
+    s[..8].copy_from_slice(&k.to_le_bytes());
+    s
 }
 
 fn words(bytes: &[u8]) -> Vec<u64> {
@@ -60,67 +70,108 @@ fn witness(program: &Program, vec: &[u8]) -> (Vec<u64>, Vec<u64>) {
     (w, public)
 }
 
-#[test]
-#[ignore = "six proofs and their fold: minutes and gigabytes"]
-fn six_mainnet_periods_fold_into_one_receipt() {
-    let dir = format!("{}/descriptors/eth_light", env!("CARGO_MANIFEST_DIR"));
-    let slbc = std::fs::read(format!("{dir}/eth_step.slbc")).unwrap();
+/// Fold every emitted update of the recording `stem` in `descriptors/<dir>/` into one receipt and
+/// decide it with a fresh receiver.
+fn fold(dir: &str, stem: &str) {
+    let dir = format!("{}/descriptors/{dir}", env!("CARGO_MANIFEST_DIR"));
+    let read = |name: &str| {
+        std::fs::read(format!("{dir}/{name}"))
+            .unwrap_or_else(|e| panic!("{dir}/{name}: {e} (run scripts/emit-all; scripts/artifacts.tsv)"))
+    };
+    let path = |k: usize| format!("{dir}/{stem}.{k}.blocked.vec");
+    let updates = (1..).take_while(|&k| std::path::Path::new(&path(k)).exists()).count();
+    assert!(updates > 0, "{}: not emitted", path(1));
+    if let Some((a, b)) = stem.strip_prefix("mainnet-periods-").and_then(|r| r.split_once('-')) {
+        let (a, b): (usize, usize) = (a.parse().unwrap(), b.parse().unwrap());
+        assert_eq!(updates, b - a + 1, "{stem}: one emitted update per period");
+    }
+
+    let slbc = read("eth_step.slbc");
     let program = Program::from_lean_slbc(&slbc, STATE).unwrap();
-    let steps: Vec<(Vec<u64>, Vec<u64>)> = (1..=UPDATES)
-        .map(|k| witness(&program, &std::fs::read(format!("{dir}/{STEM}.{k}.blocked.vec")).unwrap()))
-        .collect();
-    let boot = std::fs::read(format!(
-        "{}/descriptors/eth_light/{STEM}.boot.vec",
-        env!("CARGO_MANIFEST_DIR")
-    ))
-    .unwrap();
+    let boot = read(&format!("{stem}.boot.vec"));
     let (_, _, opened) = placed(&boot);
     let opened = words(opened);
     assert_eq!(opened.len(), 8 + STATE, "the trusted root, then the opened store");
     let initial: Vec<u64> = opened[8..].to_vec();
-    assert_eq!(steps[0].1[..STATE], initial[..], "update 1 starts from the opened store");
-    for k in 1..UPDATES {
-        assert_eq!(steps[k - 1].1[58..], steps[k].1[..STATE], "update {k}'s store is update {}'s input", k + 1);
-    }
 
     let t = Instant::now();
     let cycle = Cycle::register(program, initial.clone()).unwrap();
-    println!("registered in {:?}: {} witness words", t.elapsed(), cycle.program().witness_words());
+    println!("{stem}: {updates} updates; registered in {:?}: {} witness words", t.elapsed(), cycle.program().witness_words());
     let t = Instant::now();
-    let mut receipt = cycle.leaf([1; 32]).unwrap();
+    let mut receipt = cycle.leaf(seed(0)).unwrap();
     println!("leaf in {:?}: {} bytes", t.elapsed(), receipt.len());
     let started = Instant::now();
-    for (k, (w, public)) in steps.iter().enumerate() {
+    let (mut fastest, mut slowest) = (Duration::MAX, Duration::ZERO);
+    let (mut smallest, mut largest) = (usize::MAX, 0);
+    let mut store = initial.clone();
+    let mut last = vec![];
+    // What the receiver retains of each update, in run order: its claim and the store after it.
+    let mut retained: Vec<(Vec<u64>, Vec<u64>)> = Vec::with_capacity(updates);
+    for k in 1..=updates {
+        let (w, public) = witness(cycle.program(), &read(&format!("{stem}.{k}.blocked.vec")));
+        assert_eq!(public[..STATE], store[..], "update {k} starts from the store before it");
         let t = Instant::now();
-        receipt = cycle.advance(count(k as u64), &receipt, w, [k as u8 + 2; 32]).unwrap();
+        receipt = cycle.advance(count(k as u64 - 1), &receipt, &w, seed(k as u64)).unwrap();
+        let took = t.elapsed();
+        (fastest, slowest) = (fastest.min(took), slowest.max(took));
+        (smallest, largest) = (smallest.min(receipt.len()), largest.max(receipt.len()));
         println!(
-            "update {} (slot {} -> {}): proved in {:?}, receipt {} bytes",
-            k + 1,
+            "update {k} (slot {} -> {}): proved in {took:?}, receipt {} bytes",
             public[8],
             public[58 + 8],
-            t.elapsed(),
             receipt.len()
         );
+        store = public[58..].to_vec();
+        retained.push((public[STATE..58].to_vec(), store.clone()));
+        last = public;
     }
-    println!("six updates in {:?}", started.elapsed());
-    let n = count(UPDATES as u64);
+    let total = started.elapsed();
+    println!(
+        "{updates} updates in {total:?} (per update {:?} mean, {fastest:?} to {slowest:?}); receipts {smallest} to {largest} bytes",
+        total / updates as u32
+    );
+    let n = count(updates as u64);
     let digests = cycle.key_digests();
     drop(cycle);
 
     // A receiver holding the descriptor and the initial store.
-    let receiver =
-        Cycle::register(Program::from_lean_slbc(&slbc, STATE).unwrap(), initial).unwrap();
+    let receiver = Cycle::register(Program::from_lean_slbc(&slbc, STATE).unwrap(), initial.clone()).unwrap();
     assert_eq!(receiver.key_digests(), digests);
     let t = Instant::now();
     let accepted = receiver.verify(n, &receipt).unwrap();
     println!("verified in {:?}: receipt {} bytes", t.elapsed(), receipt.len());
-    let last = &steps[UPDATES - 1].1;
     assert_eq!(accepted.state, last[58..], "the last store");
     assert_eq!(accepted.public, last[STATE..58], "the last update's claim");
-    // The receipt states six applications, no other count.
-    assert!(receiver.verify(count(5), &receipt).is_err());
-    assert!(receiver.verify(count(7), &receipt).is_err());
+
+    // Every update's claim, not only the last: the receipt's digest is the chain of each
+    // update's claim and the store after it from the leaf digest of the initial store, which is
+    // what `Finality.EthCycle.decided` takes as `len` and `pinned`.
+    let history = |retained: &[(Vec<u64>, Vec<u64>)]| {
+        let program = receiver.program();
+        retained.iter().fold(program.leaf_digest(&initial).unwrap(), |old, (claim, after)| {
+            program.digest(old, claim, after).unwrap()
+        })
+    };
+    assert_eq!(history(&retained), accepted.digest, "the retained claims and stores are the receipt's history");
+    let mut other = retained.clone();
+    other[0].0[8] ^= 1;
+    assert_ne!(history(&other), accepted.digest, "a participation bit of update 1's claim changed");
+    // The receipt states this many applications, no other count.
+    assert!(receiver.verify(count(updates as u64 - 1), &receipt).is_err());
+    assert!(receiver.verify(count(updates as u64 + 1), &receipt).is_err());
     let mut bytes = receipt.clone();
     *bytes.last_mut().unwrap() ^= 1;
     assert!(receiver.verify(n, &bytes).is_err());
+}
+
+#[test]
+#[ignore = "six proofs and their fold: minutes and gigabytes"]
+fn six_mainnet_periods_fold_into_one_receipt() {
+    fold("eth_light", "mainnet-periods-1934-1939");
+}
+
+#[test]
+#[ignore = "321 proofs and their fold: about 20 minutes"]
+fn mainnet_periods_1619_to_1939_fold_into_one_receipt() {
+    fold("eth_light_long", "mainnet-periods-1619-1939");
 }
