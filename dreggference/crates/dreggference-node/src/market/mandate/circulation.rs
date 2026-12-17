@@ -7,7 +7,7 @@
 //! compares change. The ordered host still checks the spend proof,
 //! unspent nullifier and ticket before committing the transfer.
 use super::{debit, grant, sha256, ReceiptPqKey, Result, Word, LIMIT};
-use dreggference_sdk::dreggfi_router::draw_os_bytes;
+use dreggference_sdk::dreggfi_router::{draw_os_bytes, ledger::onward_change};
 use dreggference_wire::mldsa44::{MLDSA44_PK_LEN, MLDSA44_SIG_LEN};
 use zeroize::Zeroizing;
 
@@ -32,10 +32,7 @@ pub(crate) struct Order {
 impl Order {
     fn domain(&self, owner: &[u8; MLDSA44_PK_LEN]) -> Result<Word> {
         if [self.effect, self.channel, self.recipient, self.asset].contains(&[0; 32])
-            || self.amount == 0
-            || self.amount > self.balance
-            || self.amount > self.cap
-            || self.cap >= 1 << 24
+            || onward_change(self.balance, self.amount, self.cap).is_none()
         {
             return Err("invalid supplier order or debit outside allowance".into());
         }
@@ -69,6 +66,8 @@ struct Request {
     cap: u64,
 }
 impl Request {
+    // The agent's own reading of its invoice. It never learns the balance,
+    // so the split is the owner's to decide in Order::domain.
     fn domain(&self, owner: &[u8; MLDSA44_PK_LEN]) -> Result<Word> {
         if [self.source, self.recipient, self.asset].contains(&[0; 32])
             || self.amount == 0

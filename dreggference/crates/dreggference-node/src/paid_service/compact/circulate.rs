@@ -2,16 +2,16 @@
 //! two outputs use paired discovery frames. The third is zero-value padding.
 //! The caller authenticates the host snapshot and the supplier descriptor.
 use super::{
-    ChainDomain, DrgPool5Note, Pool5DepthMode, Pool5SpendPublic, Pool5SpendRequest,
-    Pool5VaultInput, QUOTE, Result, SolanaSecurityTier, TREE_POOL5_L1, WasmPool5Vault, entropy,
-    tree,
+    entropy, tree, ChainDomain, DrgPool5Note, Pool5DepthMode, Pool5SpendPublic, Pool5SpendRequest,
+    Pool5VaultInput, Result, SolanaSecurityTier, WasmPool5Vault, QUOTE, TREE_POOL5_L1,
 };
 use dreggference_sdk::dreggfi_router::{
-    ChainShieldedPool,
+    ledger::split_change,
     local_market::{circulation_binding, private_payment_binding},
+    ChainShieldedPool,
 };
 use dreggference_wire::pool5::POOL5_QUAD_DEPTH;
-use panzk_passkey_wasm::pool5::{Pool5WalletDescriptor, seal_pool5_joinsplit_memo};
+use panzk_passkey_wasm::pool5::{seal_pool5_joinsplit_memo, Pool5WalletDescriptor};
 
 fn domain() -> ChainDomain {
     ChainDomain::Solana {
@@ -134,17 +134,12 @@ fn prove_with(
     if supplier.owner_root == owner.owner_root || supplier.dir_id == owner.dir_id {
         return Err("expected an independent supplier wallet".into());
     }
-    if amount == 0 || amount >= input.note.amount {
-        return Err("payment and worker change must both be positive".into());
-    }
+    // Dreggference.D12Room.split64 decides the split and gives the change.
+    let change = split_change(input.note.amount, amount)
+        .ok_or("payment and worker change must both be positive")?;
     let pair = [
         DrgPool5Note::standard(QUOTE, amount, supplier.owner_root, entropy()?),
-        DrgPool5Note::standard(
-            QUOTE,
-            input.note.amount - amount,
-            owner.owner_root,
-            entropy()?,
-        ),
+        DrgPool5Note::standard(QUOTE, change, owner.owner_root, entropy()?),
     ];
     let frames = seal(supplier, &owner, &pair)?;
     let scope = domain().pool_scope();

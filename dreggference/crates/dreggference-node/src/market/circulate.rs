@@ -9,6 +9,7 @@ use dreggference_node::paid_service::compact::circulate::{
     discover, prove, prove_payment, refresh,
 };
 use dreggference_sdk::dreggfi_router::{
+    ledger::onward_change,
     local_market::{
         circulation_binding, circulation_digest, private_payment_binding, CIRCULATION_CONTEXT,
     },
@@ -181,9 +182,9 @@ fn pay(
         Some((paid, slot)) => Source::from_payment(dir, &m, paid, slot)?,
     };
     let balance = source.input.note.amount;
-    if amount == 0 || amount >= balance || amount > cap || cap >= 1 << 24 {
-        return Err("expected positive payment below balance and within u24 cap".into());
-    }
+    // Dreggference.D12Room.onward64 decides the purchase and gives the change.
+    let change = onward_change(balance, amount, cap)
+        .ok_or("expected positive payment below balance and within u24 cap")?;
     let nf = source.nf(m.pool().ok_or("empty ledger")?);
     let accepted = m.first_spend(nf)?;
     let base = match accepted {
@@ -233,7 +234,7 @@ fn pay(
         }
         let intent = order(&stmt);
         let mandate = authorize(&intent, &owner)?;
-        if agent::verify(&intent, owner.pk(), &mandate)? != balance - amount {
+        if agent::verify(&intent, owner.pk(), &mandate)? != change {
             return Err("wrong authorization remainder".into());
         }
         let signature = if ticket.is_some() {
@@ -275,8 +276,7 @@ fn pay(
         },
     };
     let expected = order(&stmt);
-    let change = agent::verify(&expected, owner.pk(), &packet.mandate)?;
-    if change != balance - amount {
+    if agent::verify(&expected, owner.pk(), &packet.mandate)? != change {
         return Err("authorized change differs".into());
     }
     let mut market = LocalMarket::open(ledger)?;
@@ -364,7 +364,9 @@ pub(super) fn run(args: &[String]) -> Result<()> {
 mod tests {
     use super::*;
     use crate::market::{codec, escrow};
-    use dreggference_sdk::dreggfi_router::{DreggFiClientWallet, PayWordStatus};
+    use dreggference_sdk::dreggfi_router::{
+        ledger::SPEND_SHAPE, DreggFiClientWallet, PayWordStatus,
+    };
     use dreggference_wire::pool5_payword::ShieldedPayWordPayer;
     use std::path::PathBuf;
 
@@ -442,11 +444,16 @@ mod tests {
         })
     }
 
-    /// Dreggference.R1Circulation.circulate and R1Onward.route_balance on
-    /// the Rust ledger: a worker holding 8 retained units pays a supplier 5
-    /// under a cap of 6 and keeps 3, and the supplier pays 4 onward from the
-    /// note it discovered and keeps 1. Each purchase appends three leaves,
-    /// two spent markers and two deliveries, and the vault never moves.
+    /// One run of ChainShieldedPool and LocalMarket through the route that
+    /// Dreggference.R1Onward.route_balance describes for the Lean list
+    /// ledger: a worker holding 8 retained units pays a supplier 5 under a
+    /// cap of 6, and the supplier pays 4 onward from the note it discovered.
+    /// The theorem is about that Lean model and does not cover this pool.
+    /// What the two share is linked code: each purchase is admitted, and
+    /// its change computed, by the compiled D12Room.onward64, and every
+    /// checkpoint passes the compiled D12Room.room. The expected change and
+    /// the per-purchase growth below come from those exports and from
+    /// SPEND_SHAPE, which is printed from the same Lean file.
     ///
     /// Set DREGG_CIRCULATE_KEEP to keep the directory. Its `market`,
     /// `worker`, `supplier` and `downstream` then work with the market-node
@@ -475,6 +482,9 @@ mod tests {
             Source::from_receipt(&worker, &market)?.input.note.amount
         };
         assert_eq!((held, refund, start.vault_balance(&QUOTE)), (8, 2, 250));
+        let kept = onward_change(held, 5, 6).ok_or("first purchase refused")?;
+        let left = onward_change(5, 4, 4).ok_or("onward purchase refused")?;
+        let [leaves, markers, frames] = SPEND_SHAPE;
         assert!(start.has_retained(channel));
 
         let supplier = root.join("supplier");
@@ -488,9 +498,9 @@ mod tests {
             ]
         };
         let actor = agent::issue_in_process;
-        // Route.next needs the amount within the cap and positive change.
-        // Both are decided before any proof or record is written.
+        // What onward64 refuses is refused before any proof or record.
         for (amount, cap) in [("6", "5"), ("8", "8"), ("0", "6")] {
+            assert_eq!(onward_change(held, amount.parse()?, cap.parse()?), None);
             assert!(pay(
                 &ledger,
                 &worker,
@@ -511,7 +521,7 @@ mod tests {
                 &a["public_out"],
                 &a["recovered"]
             ),
-            (&json!(5), &json!(3), &json!(0), &json!(false))
+            (&json!(5), &json!(kept), &json!(0), &json!(false))
         );
         let paid = pin(a["pin"].as_str().ok_or("missing pin")?)?;
         let mid = at(paid)?;
@@ -527,27 +537,32 @@ mod tests {
                 &b["public_out"],
                 &b["recovered"]
             ),
-            (&json!(4), &json!(1), &json!(0), &json!(false))
+            (&json!(4), &json!(left), &json!(0), &json!(false))
         );
         let complete = pin(b["pin"].as_str().ok_or("missing pin")?)?;
         let end = at(complete)?;
         for (hops, pool) in [(1, &mid), (2, &end)] {
-            assert_eq!(pool.tree().len(), start.tree().len() + 3 * hops);
+            assert_eq!(
+                pool.tree().len() as usize,
+                start.tree().len() as usize + leaves * hops
+            );
             assert_eq!(
                 pool.spent_nullifier_count(),
-                start.spent_nullifier_count() + 2 * hops as usize
+                start.spent_nullifier_count() + markers * hops
             );
             assert_eq!(
                 pool.published_memos().len(),
-                start.published_memos().len() + 2 * hops as usize
+                start.published_memos().len() + frames * hops
             );
             assert_eq!(pool.vault_balances(), start.vault_balances());
         }
 
-        // Every holder reopens its own balance: 3 + 1 + 4 is the worker's 8.
-        assert_eq!(open(&ledger, &worker, paid, 1)?["amount"], 3);
-        assert_eq!(open(&ledger, &supplier, complete, 1)?["amount"], 1);
+        // Every holder reopens its own balance, and the change kept along
+        // the route plus the last payment is what the worker held.
+        assert_eq!(open(&ledger, &worker, paid, 1)?["amount"], kept);
+        assert_eq!(open(&ledger, &supplier, complete, 1)?["amount"], left);
         assert_eq!(open(&ledger, &downstream, complete, 0)?["amount"], 4);
+        assert_eq!(kept + left + 4, held);
         // The supplier's 5 is spent, and nobody opens another holder's note.
         assert!(open(&ledger, &supplier, paid, 0).is_err());
         assert!(open(&ledger, &downstream, paid, 0).is_err());
