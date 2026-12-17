@@ -1933,4 +1933,22 @@ mod tests {
             (247, 8256, 319, 1 << 19)
         );
     }
+
+    /// Every word a gate side of the S03 plan reads is placed as
+    /// `P3HidingSpare.read_placed` proves of the Lean graph: lane 0 to 24 of
+    /// a 32-word row below 49,152, or one of the 908 words from 49,152. So
+    /// the words that theorem's corollaries name spare (lanes 25 to 31 of
+    /// each row, and 50,060 up to the masks) are free words of the screen.
+    #[test]
+    fn used_words_are_placed_as_the_lean_graph_proves() {
+        let used = Plan::parse(PLAN).unwrap().used_words();
+        assert_eq!(used.len(), 1 << 16);
+        for (w, &read) in used.iter().enumerate() {
+            let placed = (w < 49152 && w % 32 < 25) || (49152..50060).contains(&w);
+            assert!(!read || placed, "word {w} is read and not placed");
+        }
+        for g in 196..254 {
+            assert!(used[256 * g..256 * (g + 1)].iter().all(|&u| !u), "block {g}");
+        }
+    }
 }
