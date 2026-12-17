@@ -51,83 +51,6 @@ theorem callShape_of_noCode {block : BlockContext} {state : State} {tx : Jaune.T
   simp [State.getCode, ForkRules.delegatedCodeAddress, getDelegatedCodeAddress, isValidDelegation,
     hcode, eoaDelegatedCodeLength]
 
-/-! ## The sweep, account by account -/
-
-theorem sweep_get_of_not_mem (rules : ForkRules) (l : List Address) (w : State) {b : Address}
-    (hb : b ∉ l) : (sweepTouchedAccounts rules l w).get b = w.get b := by
-  unfold sweepTouchedAccounts
-  split
-  · induction l generalizing w with
-    | nil => rfl
-    | cons x l ih =>
-      simp only [List.mem_cons, not_or] at hb
-      simp only [List.foldl_cons]
-      rw [ih _ hb.2]
-      split
-      · rw [destroyAccount, get_erase, ite_eq_right_of_eq_false _ _ (eq_false (Ne.symm hb.1))]
-      · rfl
-  · rfl
-
-theorem sweep_get_of_not_empty (rules : ForkRules) (l : List Address) (w : State) {b : Address}
-    (hb : ¬ (w.get b).isEmpty) : (sweepTouchedAccounts rules l w).get b = w.get b := by
-  unfold sweepTouchedAccounts
-  split
-  · induction l generalizing w with
-    | nil => rfl
-    | cons x l ih =>
-      simp only [List.foldl_cons]
-      have hstep : (if accountExistsAndIsEmpty w x then destroyAccount w x else w).get b = w.get b := by
-        split
-        · rename_i hx
-          have hxb : x ≠ b := fun h => hb (h ▸ hx.2)
-          rw [destroyAccount, get_erase, ite_eq_right_of_eq_false _ _ (eq_false hxb)]
-        · rfl
-      rw [ih _ (hstep ▸ hb), hstep]
-  · rfl
-
-theorem isEmpty_iff_fields {x y : Account} (hb : x.balance = y.balance) (hn : x.nonce = y.nonce)
-    (hc : x.code = y.code) : x.isEmpty ↔ y.isEmpty := by
-  simp only [Account.isEmpty, hb, hn, hc]
-
-theorem clearIfEmpty_of_not_isEmpty {x : Account} (h : ¬ x.isEmpty) : x.clearIfEmpty = x := by
-  simp [Account.clearIfEmpty, h]
-
-/-! ## The sender's account at entry -/
-
-theorem nonce_succ_ne_zero {n : UInt64} (h : n ≠ UInt64.max) : n + 1 ≠ 0 := by
-  intro h0
-  apply h
-  have h1 := congrArg UInt64.toNat h0
-  rw [UInt64.toNat_add] at h1
-  have h2 : (1 : UInt64).toNat = 1 := rfl
-  have h3 : (0 : UInt64).toNat = 0 := rfl
-  have h4 : UInt64.max.toNat = 2 ^ 64 - 1 := rfl
-  have h5 := n.toNat_lt_size
-  have h6 : UInt64.size = 2 ^ 64 := rfl
-  apply UInt64.toNat_inj.mp
-  rw [h4]
-  rw [h2, h3] at h1
-  omega
-
-/-- At the frame's entry the sender keeps its code and storage. -/
-theorem entry_sender_code_storage {block : BlockContext} {state : State} {bout : BlockOutput}
-    {tx : Jaune.Transaction} {index : Nat} {a : Transaction.Admitted} {t : Address}
-    (hsg : block.rules.stateGas = none) (hadm : Transaction.admit block state bout tx index = .ok a)
-    (hts : t ≠ a.sender) :
-    ((entryState block state a tx t).world.state.get a.sender).code = (state.get a.sender).code ∧
-    ((entryState block state a tx t).world.state.get a.sender).storage = (state.get a.sender).storage := by
-  have hcs := charged_get_sender hsg hadm
-  have hne := nonce_succ_ne_zero (admitted_facts hsg hadm).2.1
-  show ((entryWorld block state a tx t).state.get a.sender).code = _ ∧
-    ((entryWorld block state a tx t).state.get a.sender).storage = _
-  rw [entryWorld_state hsg hadm]
-  split
-  · simp only [get_addBalance, Ne.symm hts, ite_false, get_setBalance, ite_true]
-    rw [clearIfEmpty_of_not_isEmpty]
-    · simp [Account.withBalance, hcs]
-    · intro he; exact hne (by simpa [Account.withBalance, hcs] using he.2.1)
-  · rw [hcs]; exact ⟨rfl, rfl⟩
-
 /-! ## The plain transfer -/
 
 /-- **A plain value transfer.** On a fork without state gas, for an admitted call transaction to
@@ -176,8 +99,6 @@ theorem plain_transfer {block : BlockContext} {state : State} {bout : BlockOutpu
   obtain ⟨_, _, _, _, _, hig, _⟩ := admitted_facts hsg hadm
   have hrun : Frame.run ⟨0, context block state a tx t, entryState block state a tx t⟩ =
       .ok (.finished [] (entryState block state a tx t)) := run_empty _ _ hcode
-  have hr : (0 : Int) ≤ (entryState block state a tx t).substate.refund := Int.le_refl 0
-  have hsd : (entryState block state a tx t).substate.selfDestructs.toList = [] := emptyAddressSet_toList
   have hgas : (settleTransactionGas block.rules tx.gasLimit a.calldataFloorGasCost
       (entryState block state a tx t).machine.gasLeft 0
       (entryState block state a tx t).substate.refund.toNat 0).gasUsed = gasUsed := by
@@ -186,96 +107,24 @@ theorem plain_transfer {block : BlockContext} {state : State} {bout : BlockOutpu
       min ((tx.gasLimit - (tx.gasLimit - a.intrinsicGas)) / _) (0 : Int).toNat) _ = _
     simp only [Int.toNat_zero, Nat.min_zero, Nat.sub_zero]
     rw [Nat.sub_sub_self hig]
-  obtain ⟨r, out', hrun', hgs, hnonce, hbal, hcb, _⟩ :=
-    run_finished_accounts hc hadm hrun hr hts hsc rfl rfl (by simp [hsd]) (by simp [hsd])
-  obtain ⟨r2, out2, hrun2, _, hstate, hrec, hcum, hblk, hlogs⟩ := run_finished hc hadm hrun hr
-  rw [hrun'] at hrun2
-  obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Except.ok.inj hrun2)
-  rw [hgas] at hbal hcb hrec hcum hblk
-  generalize hR : (settleTransactionGas block.rules tx.gasLimit a.calldataFloorGasCost
-      (entryState block state a tx t).machine.gasLeft 0
-      (entryState block state a tx t).substate.refund.toNat 0).gasLeft * a.effectiveGasPrice = R at hstate
-  rw [hgas] at hstate
-  generalize hW : ((entryState block state a tx t).world.state.addBalance a.sender R.toU256).addBalance
-      block.coinbase (gasUsed * (a.effectiveGasPrice - block.baseFeePerGas)).toU256 = W at hstate
-  rw [hsd, settleSelfDestructs_nil] at hstate
-  have htouched : ∀ b, b ∈ ((entryState block state a tx t).recordTouch block.rules true t).substate.touchedAccounts.toList →
-      b = t := by
-    intro b hb
-    simp only [Frame.State.recordTouch, Frame.State.withSubstate, Std.HashSet.mem_toList] at hb
-    split at hb
-    · simp only [Std.HashSet.mem_insert] at hb
-      rcases hb with hb | hb
-      · exact (beq_iff_eq.mp hb).symm
-      · simp [entryState] at hb
-    · simp [entryState] at hb
-  have hWo : ∀ b, b ≠ a.sender → b ≠ block.coinbase →
-      W.get b = (entryState block state a tx t).world.state.get b := by
-    intro b hbs hbc
-    rw [← hW, get_addBalance, ite_eq_right_of_eq_false _ _ (eq_false hbc), get_addBalance,
-      ite_eq_right_of_eq_false _ _ (eq_false hbs)]
-  have hWc : W.get block.coinbase =
-      ((state.get block.coinbase).withBalance ((state.get block.coinbase).balance +
-        (gasUsed * (a.effectiveGasPrice - block.baseFeePerGas)).toU256)).clearIfEmpty := by
-    rw [← hW, get_addBalance, ite_eq_left_of_eq_true _ _ (eq_self _), get_addBalance,
-      ite_eq_right_of_eq_false _ _ (eq_false (Ne.symm hsc)),
-      entry_other hsg hadm (Ne.symm hsc) (Ne.symm htc)]
-  have hWs : W.get a.sender =
-      (((entryState block state a tx t).world.state.get a.sender).withBalance
-        (((entryState block state a tx t).world.state.get a.sender).balance + R.toU256)).clearIfEmpty := by
-    rw [← hW, get_addBalance, ite_eq_right_of_eq_false _ _ (eq_false hsc), get_addBalance,
-      ite_eq_left_of_eq_true _ _ (eq_self _)]
-  have hfin : ∀ b, (r.state.get b).balance = (W.get b).balance ∧ (r.state.get b).nonce = (W.get b).nonce ∧
-      (r.state.get b).code = (W.get b).code := fun b => by rw [hstate]; exact sweep_fields _ _ _ _
-  obtain ⟨hsc0, hss0⟩ := entry_sender_code_storage hsg hadm hts
-  have hne := nonce_succ_ne_zero (admitted_facts hsg hadm).2.1
-  have hsn := (entry_sender hsg hadm hts).1
-  have hXs : ¬ (((entryState block state a tx t).world.state.get a.sender).withBalance
-      (((entryState block state a tx t).world.state.get a.sender).balance + R.toU256)).isEmpty := by
-    intro he
-    exact hne (hsn ▸ he.2.1)
-  have hsnon : ¬ (W.get a.sender).isEmpty := by
-    rw [hWs, clearIfEmpty_of_not_isEmpty hXs]; exact hXs
-  have hsget : r.state.get a.sender = W.get a.sender := by
-    rw [hstate]; exact sweep_get_of_not_empty _ _ _ hsnon
-  obtain ⟨htb, htn, htc'⟩ := entry_target_fields (t := t) hsg hadm hts
-  refine ⟨r, out', hrun', by rw [hgs]; exact hgas, hnonce, hbal, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, hrec,
-    hcum, hblk, by rw [hlogs]; simp [entryState]⟩
-  · rw [hsget, hWs, clearIfEmpty_of_not_isEmpty hXs]; exact hsc0
-  · rw [hsget, hWs, clearIfEmpty_of_not_isEmpty hXs]; exact hss0
-  · rw [(hfin t).1, hWo t hts htc]; exact htb
-  · rw [(hfin t).2.1, hWo t hts htc]; exact htn
-  · rw [(hfin t).2.2, hWo t hts htc]; exact htc'
-  · rw [(hfin _).1, hWc, Account.clearIfEmpty_balance]; rfl
-  · rw [(hfin _).2.1, hWc, Account.clearIfEmpty_nonce]; rfl
-  · rw [(hfin _).2.2, hWc, Account.clearIfEmpty_code]; rfl
-  · intro b hbs hbt hbc
-    rw [hstate, sweep_get_of_not_mem _ _ _ (fun hm => hbt (htouched b hm)), hWo b hbs hbc,
-      entry_other hsg hadm hbs hbt]
-  · intro b hb
-    have hWb : ¬ (W.get b).isEmpty := fun h =>
-      hb ((isEmpty_iff_fields (hfin b).1 (hfin b).2.1 (hfin b).2.2).mpr h)
-    rw [hstate, sweep_get_of_not_empty _ _ _ hWb]
-    by_cases hbs : b = a.sender
-    · rw [hbs, hWs, clearIfEmpty_of_not_isEmpty hXs]; exact hss0
-    by_cases hbc : b = block.coinbase
-    · rw [hbc] at hWb ⊢
-      rw [hWc] at hWb ⊢
-      rw [Account.clearIfEmpty_storage, ite_eq_right_of_eq_false _ _ (eq_false ?_)]
-      · rfl
+  obtain ⟨r, out', hrun', hgs, hn, hb, hsc', hss, htb, htn, htc', hcb, hcn, hcc, hoth, hst, hstt, hrec,
+      hcum, hblk, hlogs⟩ :=
+    run_writesOnlyStorage hc hadm hrun (Int.le_refl 0)
+      ⟨fun _ _ => rfl, rfl, rfl, rfl, rfl, rfl⟩ hts hsc htc
+  rw [hgas] at hb hcb hrec hcum hblk
+  refine ⟨r, out', hrun', by rw [hgs]; exact hgas, hn, hb, hsc', hss, htb, htn, htc', hcb, hcn, hcc, hoth,
+    ?_, hrec, hcum, hblk, by rw [hlogs]; simp [entryState]⟩
+  intro b hbe
+  by_cases hbt : b = t
+  · rw [hbt] at hbe ⊢
+    rw [hstt hbe]
+    rcases entry_target (t := t) hsg hadm hts with h | ⟨_, h⟩
+    · rw [h, Account.clearIfEmpty_storage, ite_eq_right_of_eq_false _ _ (eq_false ?_)]
       intro hX
-      exact hWb (by rw [Account.clearIfEmpty, ite_eq_left_of_eq_true _ _ (eq_true hX)]; exact ⟨rfl, rfl, rfl⟩)
-    rw [hWo b hbs hbc] at hWb ⊢
-    by_cases hbt : b = t
-    · rw [hbt] at hWb ⊢
-      rcases entry_target (t := t) hsg hadm hts with h | ⟨_, h⟩
-      · rw [h] at hWb ⊢
-        rw [Account.clearIfEmpty_storage, ite_eq_right_of_eq_false _ _ (eq_false ?_)]
-        intro hX
-        exact hWb (by rw [Account.clearIfEmpty, ite_eq_left_of_eq_true _ _ (eq_true hX)]; exact ⟨rfl, rfl, rfl⟩)
-      · rw [h]
-    · rw [entry_other hsg hadm hbs hbt]
-
+      exact hbe ((isEmpty_iff_fields
+        (y := { state.get t with balance := (state.get t).balance + tx.value.toU256 }) htb htn htc').mpr hX)
+    · rw [h]
+  · exact hst b hbt hbe
 
 /-! ## The gas of a transfer with no call data -/
 
@@ -316,8 +165,7 @@ theorem plain_gasUsed {block : BlockContext} {state : State} {bout : BlockOutput
   split <;> rfl
 
 
-#assert_std_axioms run_empty callShape_of_noCode sweep_get_of_not_mem sweep_get_of_not_empty
-  entry_sender_code_storage plain_transfer intrinsicGas_bare plain_gasUsed
+#assert_std_axioms run_empty callShape_of_noCode plain_transfer intrinsicGas_bare plain_gasUsed
 
 /-! ## The hypotheses are satisfiable
 
