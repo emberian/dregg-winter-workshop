@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.P3S03Program
 import Dreggference.Evm.P3ExitGraph
+import Dreggference.Evm.P3RoundClosed
 
 /-!
 # The ExitP gates as a `Program`, with both laws
@@ -35,6 +36,7 @@ open Dsig.Piop Dsig.Piop.Twist CommRingOps LawfulCommRing
 open Dreggference.Evm.NativePaymentSound Dreggference.Evm.P3Linear
 open Dreggference.Evm.P3S03Program (opBit opBit_lt bits termBit linBit constBit lin_bits)
 open Dreggference.Evm.P3ExitGraph
+open Dreggference.Evm.P3OrdinaryTape (bLin_lt)
 
 /-! ## What a gate reads, apart from the statement -/
 
@@ -119,13 +121,6 @@ theorem lane_fits {p r j : Nat} (hp : p < 24) (hr : r ≤ roundsOf p) (hj : j < 
       split <;> split <;> omega
   · simp only [b, ite_false]
     split <;> omega
-
-theorem bLin_lt (i : Nat) : ∀ t ∈ (Dsig.Compiler.SlabKeccak.bLin 0 i).terms, t.1 < 25 := by
-  intro t ht
-  have hl := Dsig.Compiler.SlabKeccak.piSrc_lt i
-  simp only [Dsig.Compiler.SlabKeccak.bLin, Dsig.Compiler.SlabKeccak.thetaLin, SlabLin.xor, SlabLin.shift,
-    Dsig.Compiler.SlabKeccak.colLin, List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at ht
-  rcases ht with h | (h | h | h | h | h) | (h | h | h | h | h) <;> subst h <;> omega
 
 theorem bAt_fits {src : Nat → Nat} (h : ∀ x, x < 25 → src x < 16384) (i : Nat) : SideFits (bAt src i) := by
   intro t ht
@@ -685,7 +680,7 @@ private theorem bool_gate (a b c : Bool)
   cases a <;> cases b <;> cases c <;>
     first
       | rfl
-      | (exfalso; apply ne; simpa [bitVal, mul_zero, zero_mul, mul_one, add_zero, zero_add] using h)
+      | (exfalso; apply ne; simpa [bitVal, mul_zero, zero_mul, LawfulCommRing.mul_one, add_zero, zero_add] using h)
 
 /-- **If every gate bit vanishes on a table of bits, the table of words
 satisfies the ExitP graph.** `hz` says the committed shares add up to the
