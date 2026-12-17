@@ -10,9 +10,9 @@ stores the eight generators of each row at entries `128 ..< 136` (`seeds_run`), 
 by doubling: generator `bit` turns the first `2 ^ bit` entries into the first `2 ^ (bit + 1)`
 (`extend_nl_run`, straight-line for `bit ≤ 5`; `extend_lp`, a loop of 32-entry tiles for
 `bit = 6, 7`). `init_spec` proves it for `table = 0x5000`, the base `P3NativeOrdinary` uses, with
-every byte outside `0x5000 ..< 0x15000` unchanged.
+every byte outside `0x5000 ..< T + 65536` unchanged.
 
-`P3Wide.readF 0x5000` reads the call-data word at `pos` and XORs, for each of its three limbs and
+`P3Wide.readF T` reads the call-data word at `pos` and XORs, for each of its three limbs and
 each of the limb's eight bytes, the table entry the byte selects, the limbs shifted by `2 k`
 (`readF_run`, as a function of memory). Over the tables, with the limbs of `x` little-endian at
 the call-data bytes (`Limbs`), that word is `rep x` (`readV_eq`, through `rep_pack64`).
@@ -25,6 +25,8 @@ open Dreggference.Evm.P3WideTimes (word word_length)
 open Dreggference.Evm.ViewCall (HaltOk rd upd)
 open Dreggference.Evm.Tactics (EvmHoare hoare_seq)
 set_option autoImplicit false
+
+variable {T : Nat}
 
 def opS (n : Nat) : EvmStmt := .prim (.coreOp (UInt8.ofNat n))
 def dupS (n : Nat) : EvmStmt := opS (0x7f + n)
@@ -110,8 +112,8 @@ theorem puts_val (cd : Bytes) (addr vals : Nat → Nat) : ∀ (l : List Nat) (F 
 /-- Generator `b` of row `a`: the column of bit `8 (7 - a) + b`. -/
 def colw (a b : Nat) : Nat := P3Wide.columns[8 * (7 - a) + b]!
 
-/-- Entry `e` of row `a`. -/
-def rowA (a e : Nat) : Nat := 0x5000 + 8192 * a + 32 * e
+/-- Entry `e` of row `a` of the tables at `T`. -/
+def rowA (T a e : Nat) : Nat := T + 8192 * a + 32 * e
 
 theorem columns_lt : ∀ i : Fin 64, P3Wide.columns[i.val]! < 2 ^ 256 := by decide +kernel
 
@@ -120,16 +122,16 @@ theorem colw_lt {a b : Nat} (ha : a < 8) (hb : b < 8) : colw a b < 2 ^ 256 :=
 
 theorem xor56 : ∀ j : Fin 64, j.val ^^^ 56 = 8 * (7 - j.val / 8) + j.val % 8 := by decide
 
-theorem seeds_run (cd : Bytes) (F : Nat → UInt8) (st : List Nat) :
-    ∃ G, prun cd (seedsS 0x5000) (F, st) = some (G, st) ∧
-      (∀ a b, a < 8 → b < 8 → val G (rowA a (128 + b)) = colw a b) ∧
-      ∀ k, (k < 0x5000 ∨ 0x15000 ≤ k) → G k = F k := by
-  obtain ⟨G, hG, hv, hf⟩ := puts_val cd (fun j => 0x5000 + 8192 * (j / 8) + 4096 + 32 * (j % 8))
+theorem seeds_run (hT : T < 2 ^ 64) (cd : Bytes) (F : Nat → UInt8) (st : List Nat) :
+    ∃ G, prun cd (seedsS T) (F, st) = some (G, st) ∧
+      (∀ a b, a < 8 → b < 8 → val G (rowA T a (128 + b)) = colw a b) ∧
+      ∀ k, (k < T ∨ T + 65536 ≤ k) → G k = F k := by
+  obtain ⟨G, hG, hv, hf⟩ := puts_val cd (fun j => T + 8192 * (j / 8) + 4096 + 32 * (j % 8))
     (fun j => P3Wide.columns[j ^^^ 56]!) (List.range 64) F st List.nodup_range
     (fun i hi j hj hij => by simp at hi hj; omega) (fun i hi => by simp at hi; omega)
   refine ⟨G, by rw [seedsS, prun_seqList]; exact hG, fun a b ha hb => ?_, fun k hk => hf k fun j hj => ?_⟩
   · have := hv (8 * a + b) (by simp; omega)
-    rw [show 0x5000 + 8192 * ((8 * a + b) / 8) + 4096 + 32 * ((8 * a + b) % 8) = rowA a (128 + b) by
+    rw [show T + 8192 * ((8 * a + b) / 8) + 4096 + 32 * ((8 * a + b) % 8) = rowA T a (128 + b) by
       unfold rowA; omega, xor56 ⟨8 * a + b, by omega⟩] at this
     simp only at this
     rw [this, show (8 * a + b) / 8 = a by omega, show (8 * a + b) % 8 = b by omega,
@@ -212,38 +214,40 @@ theorem pow_le128 {bit : Nat} (h : bit < 8) : 2 ^ bit ≤ 128 := by
 /-! ## One row -/
 
 section Row
-variable (G0 : Nat → UInt8) (a : Nat)
+variable (T : Nat) (G0 : Nat → UInt8) (a : Nat)
 
 /-- Doubling row `a` for generator `bit`: `m` new entries written. -/
 structure DblAt (G : Nat → UInt8) (bit m : Nat) : Prop where
-  low : ∀ e, e < 2 ^ bit → val G (rowA a e) = sel (colw a) bit e
-  high : ∀ e, e < m → val G (rowA a (2 ^ bit + e)) = sel (colw a) (bit + 1) (2 ^ bit + e)
-  seeds : ∀ b, bit < b → b < 8 → val G (rowA a (128 + b)) = colw a b
-  frame : ∀ k, (k < rowA a 0 ∨ rowA a 256 ≤ k) → G k = G0 k
+  low : ∀ e, e < 2 ^ bit → val G (rowA T a e) = sel (colw a) bit e
+  high : ∀ e, e < m → val G (rowA T a (2 ^ bit + e)) = sel (colw a) (bit + 1) (2 ^ bit + e)
+  seeds : ∀ b, bit < b → b < 8 → val G (rowA T a (128 + b)) = colw a b
+  frame : ∀ k, (k < rowA T a 0 ∨ rowA T a 256 ≤ k) → G k = G0 k
   hm : m ≤ 2 ^ bit
   hbit : bit < 8
   ha : a < 8
+  fit : T < 2 ^ 64
 
 /-- Row `a` holds its first `2 ^ bit` entries and the generators from `bit` on. -/
 structure ExtAt (G : Nat → UInt8) (bit : Nat) : Prop where
-  low : ∀ e, e < 2 ^ bit → val G (rowA a e) = sel (colw a) bit e
-  seeds : ∀ b, bit ≤ b → b < 8 → val G (rowA a (128 + b)) = colw a b
-  frame : ∀ k, (k < rowA a 0 ∨ rowA a 256 ≤ k) → G k = G0 k
+  low : ∀ e, e < 2 ^ bit → val G (rowA T a e) = sel (colw a) bit e
+  seeds : ∀ b, bit ≤ b → b < 8 → val G (rowA T a (128 + b)) = colw a b
+  frame : ∀ k, (k < rowA T a 0 ∨ rowA T a 256 ≤ k) → G k = G0 k
   hbit : bit ≤ 8
   ha : a < 8
+  fit : T < 2 ^ 64
 
-theorem DblAt.next {G : Nat → UInt8} {bit m : Nat} (h : DblAt G0 a G bit m) (hm : m < 2 ^ bit) :
-    DblAt G0 a (upd G (rowA a (2 ^ bit + m)) (word (colw a bit ^^^ val G (rowA a m)))) bit (m + 1) := by
+theorem DblAt.next {G : Nat → UInt8} {bit m : Nat} (h : DblAt T G0 a G bit m) (hm : m < 2 ^ bit) :
+    DblAt T G0 a (upd G (rowA T a (2 ^ bit + m)) (word (colw a bit ^^^ val G (rowA T a m)))) bit (m + 1) := by
   have hp := pow_le128 h.hbit
   have hb := h.hbit
   have ha := h.ha
-  have hv : colw a bit ^^^ val G (rowA a m) = sel (colw a) (bit + 1) (2 ^ bit + m) := by
+  have hv : colw a bit ^^^ val G (rowA T a m) = sel (colw a) (bit + 1) (2 ^ bit + m) := by
     rw [h.low m hm, P3OrdinaryNibble.sel_high _ _ hm]
-  have hlt : colw a bit ^^^ val G (rowA a m) < 2 ^ 256 := Nat.xor_lt_two_pow (colw_lt ha hb) (val_lt _ _)
+  have hlt : colw a bit ^^^ val G (rowA T a m) < 2 ^ 256 := Nat.xor_lt_two_pow (colw_lt ha hb) (val_lt _ _)
   have ap (e : Nat) (he : e ≠ 2 ^ bit + m) :
-      val (upd G (rowA a (2 ^ bit + m)) (word (colw a bit ^^^ val G (rowA a m)))) (rowA a e) = val G (rowA a e) :=
+      val (upd G (rowA T a (2 ^ bit + m)) (word (colw a bit ^^^ val G (rowA T a m)))) (rowA T a e) = val G (rowA T a e) :=
     val_upd_apart _ _ (word_length _) (by unfold rowA; omega)
-  refine ⟨fun e he => ?_, fun e he => ?_, fun b h1 h2 => ?_, fun k hk => ?_, by omega, hb, ha⟩
+  refine ⟨fun e he => ?_, fun e he => ?_, fun b h1 h2 => ?_, fun k hk => ?_, by omega, hb, ha, h.fit⟩
   · rw [ap e (by omega)]; exact h.low e he
   · by_cases em : e = m
     · subst em; rw [val_upd_same _ _ hlt, hv]
@@ -256,50 +260,52 @@ theorem DblAt.next {G : Nat → UInt8} {bit m : Nat} (h : DblAt G0 a G bit m) (h
     rw [ap _ (by omega)]; exact h.seeds b h1 h2
   · rw [P3OrdinaryNibble.up_apart _ _ _ _ (by unfold rowA at *; omega)]; exact h.frame k hk
 
-theorem DblAt.close {G : Nat → UInt8} {bit : Nat} (h : DblAt G0 a G bit (2 ^ bit)) : ExtAt G0 a G (bit + 1) := by
+theorem DblAt.close {G : Nat → UInt8} {bit : Nat} (h : DblAt T G0 a G bit (2 ^ bit)) : ExtAt T G0 a G (bit + 1) := by
   have := h.hbit
-  refine ⟨fun e he => ?_, fun b h1 h2 => h.seeds b (by omega) h2, h.frame, by omega, h.ha⟩
+  refine ⟨fun e he => ?_, fun b h1 h2 => h.seeds b (by omega) h2, h.frame, by omega, h.ha, h.fit⟩
   by_cases hl : e < 2 ^ bit
   · rw [h.low e hl, P3OrdinaryNibble.sel_low _ _ hl]
   · have he' : e < 2 ^ bit * 2 := by rw [← Nat.pow_succ]; exact he
     have := h.high (e - 2 ^ bit) (by omega)
     rwa [show 2 ^ bit + (e - 2 ^ bit) = e by omega] at this
 
-theorem ExtAt.start {G : Nat → UInt8} {bit : Nat} (h : ExtAt G0 a G bit) (hb : bit < 8) : DblAt G0 a G bit 0 :=
+theorem ExtAt.start {G : Nat → UInt8} {bit : Nat} (h : ExtAt T G0 a G bit) (hb : bit < 8) : DblAt T G0 a G bit 0 :=
   ⟨h.low, fun e he => absurd he (Nat.not_lt_zero e), fun b h1 h2 => h.seeds b (by omega) h2, h.frame,
-    Nat.zero_le _, hb, h.ha⟩
+    Nat.zero_le _, hb, h.ha, h.fit⟩
 
-theorem tile_nl (cd : Bytes) {bit : Nat} (hb : bit ≤ 5) : ∀ m, m ≤ 2 ^ bit → ∀ G, DblAt G0 a G bit 0 →
-    ∃ G', ((List.range m).flatMap (stepNL (2 ^ bit))).foldlM (fun σ s => prun cd s σ) (G, [colw a bit, rowA a 0]) =
-      some (G', [colw a bit, rowA a 0]) ∧ DblAt G0 a G' bit m
+theorem tile_nl (cd : Bytes) {bit : Nat} (hb : bit ≤ 5) : ∀ m, m ≤ 2 ^ bit → ∀ G, DblAt T G0 a G bit 0 →
+    ∃ G', ((List.range m).flatMap (stepNL (2 ^ bit))).foldlM (fun σ s => prun cd s σ) (G, [colw a bit, rowA T a 0]) =
+      some (G', [colw a bit, rowA T a 0]) ∧ DblAt T G0 a G' bit m
   | 0, _, G, h => ⟨G, rfl, h⟩
   | m + 1, hm, G, h => by
     obtain ⟨G1, e1, h1⟩ := tile_nl cd hb m (by omega) G h
     have hp := pow_le128 h1.hbit
+    have hf := h1.fit
     have ha := h1.ha
-    refine ⟨_, ?_, h1.next G0 a (by omega)⟩
+    refine ⟨_, ?_, h1.next T G0 a (by omega)⟩
     rw [List.range_succ, List.flatMap_append, foldlM_append_opt, e1, Option.bind_some,
       List.flatMap_cons, List.flatMap_nil, List.append_nil, stepNL, step_nl_run _ _ _ _ _ _ (by omega)]
-    rw [show (32 * (2 ^ bit + m) + rowA a 0) % 2 ^ 256 = rowA a (2 ^ bit + m) by
+    rw [show (32 * (2 ^ bit + m) + rowA T a 0) % 2 ^ 256 = rowA T a (2 ^ bit + m) by
         unfold rowA; rw [Nat.mod_eq_of_lt (by omega)]; omega,
-      show (32 * m + rowA a 0) % 2 ^ 256 = rowA a m by unfold rowA; rw [Nat.mod_eq_of_lt (by omega)]; omega]
+      show (32 * m + rowA T a 0) % 2 ^ 256 = rowA T a m by unfold rowA; rw [Nat.mod_eq_of_lt (by omega)]; omega]
 
 theorem tile_lp (cd : Bytes) {bit t : Nat} (hb : 5 < bit) (en base : Nat) : ∀ m, m ≤ 32 → 32 * t + m ≤ 2 ^ bit →
-    ∀ G, DblAt G0 a G bit (32 * t) →
+    ∀ G, DblAt T G0 a G bit (32 * t) →
     ∃ G', ((List.range m).flatMap (stepLP (2 ^ bit))).foldlM (fun σ s => prun cd s σ)
-        (G, [rowA a (32 * t), en, colw a bit, base]) =
-      some (G', [rowA a (32 * t), en, colw a bit, base]) ∧ DblAt G0 a G' bit (32 * t + m)
+        (G, [rowA T a (32 * t), en, colw a bit, base]) =
+      some (G', [rowA T a (32 * t), en, colw a bit, base]) ∧ DblAt T G0 a G' bit (32 * t + m)
   | 0, _, _, G, h => ⟨G, rfl, h⟩
   | m + 1, hm, ht, G, h => by
     obtain ⟨G1, e1, h1⟩ := tile_lp cd hb en base m (by omega) (by omega) G h
     have hp := pow_le128 h1.hbit
+    have hf := h1.fit
     have ha := h1.ha
-    refine ⟨_, ?_, h1.next G0 a (by omega)⟩
+    refine ⟨_, ?_, h1.next T G0 a (by omega)⟩
     rw [List.range_succ, List.flatMap_append, foldlM_append_opt, e1, Option.bind_some,
       List.flatMap_cons, List.flatMap_nil, List.append_nil, stepLP, step_lp_run _ _ _ _ _ _ _ _ (by omega)]
-    rw [show (32 * (2 ^ bit + m) + rowA a (32 * t)) % 2 ^ 256 = rowA a (2 ^ bit + (32 * t + m)) by
+    rw [show (32 * (2 ^ bit + m) + rowA T a (32 * t)) % 2 ^ 256 = rowA T a (2 ^ bit + (32 * t + m)) by
         unfold rowA; rw [Nat.mod_eq_of_lt (by omega)]; omega,
-      show (32 * m + rowA a (32 * t)) % 2 ^ 256 = rowA a (32 * t + m) by
+      show (32 * m + rowA T a (32 * t)) % 2 ^ 256 = rowA T a (32 * t + m) by
         unfold rowA; rw [Nat.mod_eq_of_lt (by omega)]; omega]
 
 end Row
@@ -342,21 +348,21 @@ end Steps
 /-! ## Extending a row by one generator -/
 
 section Extend
-variable (G0 : Nat → UInt8) (a : Nat)
+variable (T : Nat) (G0 : Nat → UInt8) (a : Nat)
 
-theorem seed_addr (bit : Nat) (ha : a < 8) (hb : bit < 8) :
-    ((4096 + 32 * bit) % 2 ^ 256 + rowA a 0) % 2 ^ 256 = rowA a (128 + bit) := by
+theorem seed_addr (hT : T < 2 ^ 64) (bit : Nat) (ha : a < 8) (hb : bit < 8) :
+    ((4096 + 32 * bit) % 2 ^ 256 + rowA T a 0) % 2 ^ 256 = rowA T a (128 + bit) := by
   unfold rowA; rw [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]; omega
 
-theorem extend_nl_run (cd : Bytes) {bit : Nat} (hb : bit ≤ 5) {G : Nat → UInt8} (h : ExtAt G0 a G bit) :
-    ∃ G', prun cd (extendS bit) (G, [rowA a 0]) = some (G', [rowA a 0]) ∧ ExtAt G0 a G' (bit + 1) := by
+theorem extend_nl_run (cd : Bytes) {bit : Nat} (hb : bit ≤ 5) {G : Nat → UInt8} (h : ExtAt T G0 a G bit) :
+    ∃ G', prun cd (extendS bit) (G, [rowA T a 0]) = some (G', [rowA T a 0]) ∧ ExtAt T G0 a G' (bit + 1) := by
   have hp5 : 2 ^ bit ≤ 32 := by
     have : 2 ^ bit ≤ 2 ^ 5 := Nat.pow_le_pow_right (by decide) hb
     simpa using this
-  obtain ⟨G', e', h'⟩ := tile_nl G0 a cd hb (2 ^ bit) (Nat.le_refl _) G (h.start G0 a (by omega))
-  refine ⟨G', ?_, h'.close G0 a⟩
-  have hg : val G (((4096 + 32 * bit) % 2 ^ 256 + rowA a 0) % 2 ^ 256) = colw a bit := by
-    rw [seed_addr a bit h.ha (by omega)]; exact h.seeds bit (Nat.le_refl _) (by omega)
+  obtain ⟨G', e', h'⟩ := tile_nl T G0 a cd hb (2 ^ bit) (Nat.le_refl _) G (h.start T G0 a (by omega))
+  refine ⟨G', ?_, h'.close T G0 a⟩
+  have hg : val G (((4096 + 32 * bit) % 2 ^ 256 + rowA T a 0) % 2 ^ 256) = colw a bit := by
+    rw [seed_addr T a h.fit bit h.ha (by omega)]; exact h.seeds bit (Nat.le_refl _) (by omega)
   unfold extendS
   simp only [show ¬ (2 ^ bit > 32) by omega, ↓reduceIte, prun_seqList, List.foldlM_cons, List.foldlM_nil,
     dup1_run, push_run, add_run, mload_run, bind_some', hg]
@@ -372,32 +378,33 @@ variable {fns : Array EvmFn} {ctx : CallContext} {rank hidden : Nat}
   {R : Except Fault Frame.Exit → Prop} {w : World}
 
 theorem extend_lp (hR : HaltOk R) (hE : ∀ e, R (.error e)) {bit : Nat} (hb5 : 5 < bit) {G : Nat → UInt8}
-    (h : ExtAt G0 a G bit) (hb8 : bit < 8) :
-    EvmHoare fns ctx rank hidden (Line w G [rowA a 0])
-      (fun s => ∃ G', Line w G' [rowA a 0] s ∧ ExtAt G0 a G' (bit + 1)) R (extendS bit) := by
+    (h : ExtAt T G0 a G bit) (hb8 : bit < 8) :
+    EvmHoare fns ctx rank hidden (Line w G [rowA T a 0])
+      (fun s => ∃ G', Line w G' [rowA T a 0] s ∧ ExtAt T G0 a G' (bit + 1)) R (extendS bit) := by
   have ha := h.ha
   have hpw := pow_le128 hb8
+  have hf := h.fit
   have h64 : 2 ^ 6 ≤ 2 ^ bit := Nat.pow_le_pow_right (by decide) (by omega)
   simp only [Nat.reducePow] at h64
   have h32 : 2 ^ bit = 2 ^ (bit - 5) * 32 := by
     rw [show (32 : Nat) = 2 ^ 5 from rfl, ← Nat.pow_add, Nat.sub_add_cancel (by omega : 5 ≤ bit)]
-  have hg : val G (((4096 + 32 * bit) % 2 ^ 256 + rowA a 0) % 2 ^ 256) = colw a bit := by
-    rw [seed_addr a bit ha hb8]; exact h.seeds bit (Nat.le_refl _) hb8
+  have hg : val G (((4096 + 32 * bit) % 2 ^ 256 + rowA T a 0) % 2 ^ 256) = colw a bit := by
+    rw [seed_addr T a h.fit bit ha hb8]; exact h.seeds bit (Nat.le_refl _) hb8
   unfold extendS
   simp only [show 2 ^ bit > 32 by omega, ↓reduceIte, EvmDsl.seqList, EvmDsl.whileDo]
   refine hp hR (dup1_run _ _ _ _) (hp hR (push_run _ _ _ _) (hp hR (add_run _ _ _ _ _) (hp hR (mload_run _ _ _ _) ?_)))
   rw [hg]
-  refine hoare_seq (M := fun s => ∃ G', Line w G' [colw a bit, rowA a 0] s ∧ ExtAt G0 a G' (bit + 1))
+  refine hoare_seq (M := fun s => ∃ G', Line w G' [colw a bit, rowA T a 0] s ∧ ExtAt T G0 a G' (bit + 1))
     (hp hR (dup2_run _ _ _ _ _) (hp hR (push_run _ _ _ _) (hp hR (add_run _ _ _ _ _)
     (hp hR (dup3_run _ _ _ _ _ _) ?_)))) (fun s ⟨G', hs, h'⟩ => hq hR (pop_run _ _ _ _) (fun t ht => ⟨G', ht, h'⟩) s hs)
-  have een : (32 * 2 ^ bit % 2 ^ 256 + rowA a 0) % 2 ^ 256 = rowA a (2 ^ bit) := by
+  have een : (32 * 2 ^ bit % 2 ^ 256 + rowA T a 0) % 2 ^ 256 = rowA T a (2 ^ bit) := by
     unfold rowA; rw [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]; omega
   rw [een]
-  let st (t : Nat) : List Nat := [rowA a (32 * t), rowA a (2 ^ bit), colw a bit, rowA a 0]
-  have loop : EvmHoare fns ctx rank hidden (fun s => ∃ G t, Line w G (st t) s ∧ DblAt G0 a G bit (32 * t))
-      (fun s => ∃ G, Line w G (st (2 ^ (bit - 5))) s ∧ DblAt G0 a G bit (2 ^ bit)) R
+  let st (t : Nat) : List Nat := [rowA T a (32 * t), rowA T a (2 ^ bit), colw a bit, rowA T a 0]
+  have loop : EvmHoare fns ctx rank hidden (fun s => ∃ G t, Line w G (st t) s ∧ DblAt T G0 a G bit (32 * t))
+      (fun s => ∃ G, Line w G (st (2 ^ (bit - 5))) s ∧ DblAt T G0 a G bit (2 ^ bit)) R
       (.whileNz (.seq (dupS 2) (.seq (dupS 2) (opS 0x10))) (.seq (tileS (2 ^ bit)) (.seq (cS 1024) (opS 1)))) := by
-    refine hoare_while hR hE (Ib := fun s => ∃ G t, Line w G (st t) s ∧ DblAt G0 a G bit (32 * t) ∧ 32 * t < 2 ^ bit)
+    refine hoare_while hR hE (Ib := fun s => ∃ G t, Line w G (st t) s ∧ DblAt T G0 a G bit (32 * t) ∧ 32 * t < 2 ^ bit)
       (fun s t' ⟨G, t, hs, ha⟩ k e => ⟨G, t, line_stable w G _ s t' hs k e, ha⟩) ?_ ?_
     · refine hoare_ex fun G => hoare_ex fun t => ?_
       intro s ⟨hs, hd⟩
@@ -414,18 +421,18 @@ theorem extend_lp (hR : HaltOk R) (hE : ∀ e, R (.error e)) {bit : Nat} (hb5 : 
         rwa [this] at hd
     · refine hoare_ex fun G => hoare_ex fun t => ?_
       intro s ⟨hs, hd, ht⟩
-      obtain ⟨G', e', h'⟩ := tile_lp G0 a ctx.calldata (t := t) hb5 (rowA a (2 ^ bit)) (rowA a 0) 32 (Nat.le_refl _)
+      obtain ⟨G', e', h'⟩ := tile_lp T G0 a ctx.calldata (t := t) hb5 (rowA T a (2 ^ bit)) (rowA T a 0) 32 (Nat.le_refl _)
         (by omega) G hd
       refine hp hR (a := tileS (2 ^ bit)) (F' := G') (st' := st t) ?_ (hp hR (push_run _ _ _ _)
         (hq hR (add_run _ _ _ _ _) fun u hu => ⟨G', t + 1, ?_, by rw [show 32 * (t + 1) = 32 * t + 32 by omega]; exact h'⟩)) s hs
       · rw [tile_lp_eq (by omega), prun_seqList]; exact e'
-      · have : (1024 % 2 ^ 256 + rowA a (32 * t)) % 2 ^ 256 = rowA a (32 * (t + 1)) := by
+      · have : (1024 % 2 ^ 256 + rowA T a (32 * t)) % 2 ^ 256 = rowA T a (32 * (t + 1)) := by
           unfold rowA; rw [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]; omega
         rw [this] at hu; exact hu
-  refine hoare_seq (Tactics.hoare_weaken (fun s hs => ⟨G, 0, hs, h.start G0 a hb8⟩) (fun _ h => h) (fun _ h => h) loop) ?_
+  refine hoare_seq (Tactics.hoare_weaken (fun s hs => ⟨G, 0, hs, h.start T G0 a hb8⟩) (fun _ h => h) (fun _ h => h) loop) ?_
   refine hoare_ex fun G' => ?_
   intro s ⟨hs, hd⟩
-  exact hp hR (pop_run _ _ _ _) (hq hR (pop_run _ _ _ _) fun t ht => ⟨G', ht, hd.close G0 a⟩) s hs
+  exact hp hR (pop_run _ _ _ _) (hq hR (pop_run _ _ _ _) fun t ht => ⟨G', ht, hd.close T G0 a⟩) s hs
 
 end Extend
 
@@ -436,57 +443,59 @@ variable {fns : Array EvmFn} {ctx : CallContext} {rank hidden : Nat}
   {R : Except Fault Frame.Exit → Prop} {w : World}
 
 theorem ext_step (hR : HaltOk R) (hE : ∀ e, R (.error e)) (G0 : Nat → UInt8) (a bit : Nat) (hb : bit < 8) :
-    EvmHoare fns ctx rank hidden (fun s => ∃ G, Line w G [rowA a 0] s ∧ ExtAt G0 a G bit)
-      (fun s => ∃ G, Line w G [rowA a 0] s ∧ ExtAt G0 a G (bit + 1)) R (extendS bit) := by
+    EvmHoare fns ctx rank hidden (fun s => ∃ G, Line w G [rowA T a 0] s ∧ ExtAt T G0 a G bit)
+      (fun s => ∃ G, Line w G [rowA T a 0] s ∧ ExtAt T G0 a G (bit + 1)) R (extendS bit) := by
   refine hoare_ex fun G => ?_
   intro s ⟨hs, h⟩
   by_cases h5 : bit ≤ 5
-  · obtain ⟨G', e, h'⟩ := extend_nl_run G0 a ctx.calldata h5 h
+  · obtain ⟨G', e, h'⟩ := extend_nl_run T G0 a ctx.calldata h5 h
     exact hq hR e (fun t ht => ⟨G', ht, h'⟩) s hs
-  · exact extend_lp G0 a hR hE (by omega) h hb s hs
+  · exact extend_lp T G0 a hR hE (by omega) h hb s hs
 
 theorem extends_eq : EvmDsl.seqList ((List.range 8).map extendS) =
     .seq (extendS 0) (.seq (extendS 1) (.seq (extendS 2) (.seq (extendS 3)
       (.seq (extendS 4) (.seq (extendS 5) (.seq (extendS 6) (extendS 7))))))) := rfl
 
 /-- Rows below `a` built, the generators of the rows from `a` on in place. -/
-structure RowsAt (F1 G : Nat → UInt8) (a : Nat) : Prop where
-  done : ∀ a' e, a' < a → e < 256 → val G (rowA a' e) = sel (colw a') 8 e
-  seeds : ∀ a' b, a ≤ a' → a' < 8 → b < 8 → val G (rowA a' (128 + b)) = colw a' b
-  frame : ∀ k, (k < 0x5000 ∨ 0x15000 ≤ k) → G k = F1 k
+structure RowsAt (T : Nat) (F1 G : Nat → UInt8) (a : Nat) : Prop where
+  done : ∀ a' e, a' < a → e < 256 → val G (rowA T a' e) = sel (colw a') 8 e
+  seeds : ∀ a' b, a ≤ a' → a' < 8 → b < 8 → val G (rowA T a' (128 + b)) = colw a' b
+  frame : ∀ k, (k < T ∨ T + 65536 ≤ k) → G k = F1 k
   ha : a ≤ 8
+  fit : T < 2 ^ 64
 
 theorem row_body (hR : HaltOk R) (hE : ∀ e, R (.error e)) (F1 : Nat → UInt8) (a : Nat) (ha : a < 8)
-    {G : Nat → UInt8} (h : RowsAt F1 G a) :
-    EvmHoare fns ctx rank hidden (Line w G [rowA a 0])
-      (fun s => ∃ G', Line w G' [rowA (a + 1) 0] s ∧ RowsAt F1 G' (a + 1)) R
+    {G : Nat → UInt8} (h : RowsAt T F1 G a) :
+    EvmHoare fns ctx rank hidden (Line w G [rowA T a 0])
+      (fun s => ∃ G', Line w G' [rowA T (a + 1) 0] s ∧ RowsAt T F1 G' (a + 1)) R
       (EvmDsl.seqList [cS 0, dupS 2, opS 0x52, EvmDsl.seqList ((List.range 8).map extendS), cS 8192, opS 1]) := by
-  have e0 : prun ctx.calldata (EvmDsl.seqList [cS 0, dupS 2, opS 0x52]) (G, [rowA a 0]) =
-      some (upd G (rowA a 0) (word 0), [rowA a 0]) := by
+  have e0 : prun ctx.calldata (EvmDsl.seqList [cS 0, dupS 2, opS 0x52]) (G, [rowA T a 0]) =
+      some (upd G (rowA T a 0) (word 0), [rowA T a 0]) := by
     simp only [prun_seqList, List.foldlM_cons, List.foldlM_nil, push_run, dup2_run, mstore_run, bind_some']; rfl
-  have x0 : ExtAt G a (upd G (rowA a 0) (word 0)) 0 := by
-    refine ⟨fun e he => ?_, fun b _ hb => ?_, fun k hk => ?_, by omega, ha⟩
+  have x0 : ExtAt T G a (upd G (rowA T a 0) (word 0)) 0 := by
+    refine ⟨fun e he => ?_, fun b _ hb => ?_, fun k hk => ?_, by omega, ha, h.fit⟩
     · obtain rfl : e = 0 := by simpa using he
       rw [val_upd_same _ _ (by decide)]; rfl
     · rw [val_upd_apart _ _ (word_length _) (by unfold rowA; omega)]; exact h.seeds a b (Nat.le_refl _) ha hb
     · exact P3OrdinaryNibble.up_apart _ _ _ _ (by unfold rowA at *; omega)
-  have exts := hoare_seq (ext_step (fns := fns) (ctx := ctx) (rank := rank) (hidden := hidden) (w := w) hR hE G a 0 (by decide))
-    (hoare_seq (ext_step hR hE G a 1 (by decide)) (hoare_seq (ext_step hR hE G a 2 (by decide))
-    (hoare_seq (ext_step hR hE G a 3 (by decide)) (hoare_seq (ext_step hR hE G a 4 (by decide))
-    (hoare_seq (ext_step hR hE G a 5 (by decide)) (hoare_seq (ext_step hR hE G a 6 (by decide))
-    (ext_step hR hE G a 7 (by decide))))))))
+  have exts := hoare_seq (ext_step (T := T) (fns := fns) (ctx := ctx) (rank := rank) (hidden := hidden) (w := w) hR hE G a 0 (by decide))
+    (hoare_seq (ext_step (T := T) hR hE G a 1 (by decide)) (hoare_seq (ext_step (T := T) hR hE G a 2 (by decide))
+    (hoare_seq (ext_step (T := T) hR hE G a 3 (by decide)) (hoare_seq (ext_step (T := T) hR hE G a 4 (by decide))
+    (hoare_seq (ext_step (T := T) hR hE G a 5 (by decide)) (hoare_seq (ext_step (T := T) hR hE G a 6 (by decide))
+    (ext_step (T := T) hR hE G a 7 (by decide))))))))
   rw [← extends_eq] at exts
   show EvmHoare _ _ _ _ _ _ _ (.seq (cS 0) (.seq (dupS 2) (.seq (opS 0x52) (.seq _ (.seq (cS 8192) (opS 1))))))
   refine hp hR (push_run _ _ _ _) (hp hR (dup2_run _ _ _ _ _) (hp hR (mstore_run _ _ _ _ _) ?_))
   refine hoare_seq (Tactics.hoare_weaken (fun s hs => ⟨_, hs, x0⟩) (fun _ h => h) (fun _ h => h) exts) ?_
   refine hoare_ex fun G8 => ?_
   intro s ⟨hs, h8⟩
+  have hf := h.fit
   refine hp hR (push_run _ _ _ _) (hq hR (add_run _ _ _ _ _) fun t ht => ⟨G8, ?_, ?_⟩) s hs
-  · have : (8192 % 2 ^ 256 + rowA a 0) % 2 ^ 256 = rowA (a + 1) 0 := by
+  · have : (8192 % 2 ^ 256 + rowA T a 0) % 2 ^ 256 = rowA T (a + 1) 0 := by
       unfold rowA; rw [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]; omega
     rwa [this] at ht
-  · have fr : ∀ k, (k < rowA a 0 ∨ rowA a 256 ≤ k) → G8 k = G k := h8.frame
-    refine ⟨fun a' e ha' he => ?_, fun a' b h1 h2 hb => ?_, fun k hk => ?_, by omega⟩
+  · have fr : ∀ k, (k < rowA T a 0 ∨ rowA T a 256 ≤ k) → G8 k = G k := h8.frame
+    refine ⟨fun a' e ha' he => ?_, fun a' b h1 h2 hb => ?_, fun k hk => ?_, by omega, hf⟩
     · by_cases ea : a' = a
       · subst ea; exact h8.low e (by simpa using he)
       · rw [val_congr (G := G8) (F := G) fun k k1 k2 => fr k (by unfold rowA at *; omega)]
@@ -497,30 +506,31 @@ theorem row_body (hR : HaltOk R) (hE : ∀ e, R (.error e)) (F1 : Nat → UInt8)
 
 /-- The 64 KiB of byte tables at `0x5000`: entry `e` of row `a` is the XOR of the generators of
 the bits set in `e`. -/
-def Rows (G : Nat → UInt8) : Prop := ∀ a e, a < 8 → e < 256 → val G (rowA a e) = sel (colw a) 8 e
+def Rows (T : Nat) (G : Nat → UInt8) : Prop := ∀ a e, a < 8 → e < 256 → val G (rowA T a e) = sel (colw a) 8 e
 
-/-- **`P3Wide.init 0x5000`** writes the eight byte tables and no byte outside `0x5000 ..< 0x15000`. -/
-theorem init_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (F : Nat → UInt8) :
+/-- **`P3Wide.init 0x5000`** writes the eight byte tables and no byte outside `0x5000 ..< T + 65536`. -/
+theorem init_spec (hT : T < 2 ^ 64) (hR : HaltOk R) (hE : ∀ e, R (.error e)) (F : Nat → UInt8) :
     EvmHoare fns ctx rank hidden (Line w F [])
-      (fun s => ∃ G, Line w G [] s ∧ Rows G ∧ ∀ k, (k < 0x5000 ∨ 0x15000 ≤ k) → G k = F k) R
-      (P3Wide.init 0x5000) := by
-  obtain ⟨F1, e1, hs1, hf1⟩ := seeds_run ctx.calldata F []
+      (fun s => ∃ G, Line w G [] s ∧ Rows T G ∧ ∀ k, (k < T ∨ T + 65536 ≤ k) → G k = F k) R
+      (P3Wide.init T) := by
+  obtain ⟨F1, e1, hs1, hf1⟩ := seeds_run hT ctx.calldata F []
   rw [init_eq]
   refine hp hR e1 (hp hR (push_run _ _ _ _) ?_)
-  have rows0 : RowsAt F1 F1 0 := ⟨fun a' e h => absurd h (by omega), fun a' b _ h1 h2 => hs1 a' b h1 h2,
-    fun _ _ => rfl, by omega⟩
-  have loop : EvmHoare fns ctx rank hidden (fun s => ∃ G a, Line w G [rowA a 0] s ∧ RowsAt F1 G a)
-      (fun s => ∃ G, Line w G [rowA 8 0] s ∧ RowsAt F1 G 8) R
-      (.whileNz (EvmDsl.seqList [cS (0x5000 + 65536), dupS 2, opS 0x10])
+  have rows0 : RowsAt T F1 F1 0 := ⟨fun a' e h => absurd h (by omega), fun a' b _ h1 h2 => hs1 a' b h1 h2,
+    fun _ _ => rfl, by omega, hT⟩
+  have loop : EvmHoare fns ctx rank hidden (fun s => ∃ G a, Line w G [rowA T a 0] s ∧ RowsAt T F1 G a)
+      (fun s => ∃ G, Line w G [rowA T 8 0] s ∧ RowsAt T F1 G 8) R
+      (.whileNz (EvmDsl.seqList [cS (T + 65536), dupS 2, opS 0x10])
         (EvmDsl.seqList [cS 0, dupS 2, opS 0x52, EvmDsl.seqList ((List.range 8).map extendS), cS 8192, opS 1])) := by
-    refine hoare_while hR hE (Ib := fun s => ∃ G a, Line w G [rowA a 0] s ∧ RowsAt F1 G a ∧ a < 8)
+    refine hoare_while hR hE (Ib := fun s => ∃ G a, Line w G [rowA T a 0] s ∧ RowsAt T F1 G a ∧ a < 8)
       (fun s t' ⟨G, a, hs, ha⟩ k e => ⟨G, a, line_stable w G _ s t' hs k e, ha⟩) ?_ ?_
     · refine hoare_ex fun G => hoare_ex fun a => ?_
       intro s ⟨hs, hr⟩
       have := hr.ha
-      have ec : prun ctx.calldata (EvmDsl.seqList [cS (0x5000 + 65536), dupS 2, opS 0x10]) (G, [rowA a 0]) =
-          some (G, [if rowA a 0 < 0x15000 then 1 else 0, rowA a 0]) := by
-        simp only [prun_seqList, List.foldlM_cons, List.foldlM_nil, push_run, dup2_run, lt_run', bind_some']; rfl
+      have ec : prun ctx.calldata (EvmDsl.seqList [cS (T + 65536), dupS 2, opS 0x10]) (G, [rowA T a 0]) =
+          some (G, [if rowA T a 0 < T + 65536 then 1 else 0, rowA T a 0]) := by
+        simp only [prun_seqList, List.foldlM_cons, List.foldlM_nil, push_run, dup2_run, lt_run', bind_some',
+          Nat.mod_eq_of_lt (show T + 65536 < 2 ^ 256 by omega)]; rfl
       refine cond_st hR ec (fun hc t ht => ⟨G, a, ht, hr, ?_⟩) (fun hc t ht => ⟨G, ?_⟩) s hs
       · exact Classical.byContradiction fun hn => hc (by rw [if_neg (by unfold rowA; omega)])
       · have : a = 8 := Classical.byContradiction fun hn => by
@@ -530,7 +540,7 @@ theorem init_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (F : Nat → UInt8)
       intro s ⟨hs, hr, ha⟩
       exact Tactics.hoare_weaken (fun _ h => h) (fun t ⟨G', ht, h'⟩ => ⟨G', a + 1, ht, h'⟩) (fun _ h => h)
         (row_body hR hE F1 a ha hr) s hs
-  have e5 : (0x5000 : Nat) % 2 ^ 256 = rowA 0 0 := rfl
+  have e5 : T % 2 ^ 256 = rowA T 0 0 := by unfold rowA; rw [Nat.mod_eq_of_lt (by omega)]; rfl
   refine hoare_seq (Tactics.hoare_weaken (fun s hs => ⟨F1, 0, by rwa [e5] at hs, rows0⟩) (fun _ h => h)
     (fun _ h => h) loop) ?_
   refine hoare_ex fun G => ?_
@@ -542,16 +552,16 @@ end Init
 
 section Read
 
-def byteL (k j depth : Nat) : List EvmStmt :=
-  [dupS depth, cS (187 + 8 * j - 64 * k), opS 0x1c, cS 8160, opS 0x16, cS (0x5000 + 8192 * j), opS 1, opS 0x51]
+def byteL (T k j depth : Nat) : List EvmStmt :=
+  [dupS depth, cS (187 + 8 * j - 64 * k), opS 0x1c, cS 8160, opS 0x16, cS (T + 8192 * j), opS 1, opS 0x51]
 
-def chunkL (k : Nat) : List EvmStmt :=
+def chunkL (T k : Nat) : List EvmStmt :=
   let depth := if k == 0 then 1 else 2
-  byteL k 0 depth ++ ((List.range 7).flatMap fun j => byteL k (j + 1) (depth + 1) ++ [opS 0x18]) ++
+  byteL T k 0 depth ++ ((List.range 7).flatMap fun j => byteL T k (j + 1) (depth + 1) ++ [opS 0x18]) ++
     (if k == 0 then [] else [cS (2 * k), opS 0x1b, opS 0x18])
 
-theorem readF_eq (src : EvmStmt) : P3Wide.readF 0x5000 src =
-    EvmDsl.seqList ([EvmDsl.eCalldataLoad src] ++ (List.range 3).flatMap chunkL ++ [opS 0x90, opS 0x50]) := rfl
+theorem readF_eq (src : EvmStmt) : P3Wide.readF T src =
+    EvmDsl.seqList ([EvmDsl.eCalldataLoad src] ++ (List.range 3).flatMap (chunkL T) ++ [opS 0x90, opS 0x50]) := rfl
 
 theorem dup_run (cd : Bytes) (G : Nat → UInt8) {d : Nat} (h1 : 1 ≤ d) (h16 : d ≤ 16) {st : List Nat} {v : Nat}
     (h : st[d - 1]? = some v) : prun cd (dupS d) (G, st) = some (G, v :: st) := by
@@ -569,68 +579,85 @@ theorem swap1_run (cd : Bytes) (G : Nat → UInt8) (a b : Nat) (r : List Nat) :
     prun cd (opS 0x90) (G, a :: b :: r) = some (G, b :: a :: r) := rfl
 
 /-- The table word byte `j` of limb `k` of the call-data word `x` selects. -/
-def byteV (G : Nat → UInt8) (x k j : Nat) : Nat :=
-  val G ((0x5000 + 8192 * j + (8160 &&& (x >>> (187 + 8 * j - 64 * k)))) % 2 ^ 256)
+def byteV (T : Nat) (G : Nat → UInt8) (x k j : Nat) : Nat :=
+  val G ((T + 8192 * j + (8160 &&& (x >>> (187 + 8 * j - 64 * k)))) % 2 ^ 256)
 
-def limbV (G : Nat → UInt8) (x k : Nat) : Nat :=
-  (List.range 7).foldl (fun acc j => byteV G x k (j + 1) ^^^ acc) (byteV G x k 0)
+def limbV (T : Nat) (G : Nat → UInt8) (x k : Nat) : Nat :=
+  (List.range 7).foldl (fun acc j => byteV T G x k (j + 1) ^^^ acc) (byteV T G x k 0)
 
-def readV (G : Nat → UInt8) (x : Nat) : Nat :=
-  (limbV G x 2 <<< 4) % 2 ^ 256 ^^^ ((limbV G x 1 <<< 2) % 2 ^ 256 ^^^ limbV G x 0)
+def readV (T : Nat) (G : Nat → UInt8) (x : Nat) : Nat :=
+  (limbV T G x 2 <<< 4) % 2 ^ 256 ^^^ ((limbV T G x 1 <<< 2) % 2 ^ 256 ^^^ limbV T G x 0)
 
-theorem byte_run (cd : Bytes) (G : Nat → UInt8) (x k j d : Nat) (hk : k < 3) (hj : j < 8) (h1 : 1 ≤ d) (h16 : d ≤ 16)
+theorem byte_run (hT : T < 2 ^ 64) (cd : Bytes) (G : Nat → UInt8) (x k j d : Nat) (hk : k < 3) (hj : j < 8) (h1 : 1 ≤ d) (h16 : d ≤ 16)
     (st : List Nat) (h : st[d - 1]? = some x) :
-    (byteL k j d).foldlM (fun σ s => prun cd s σ) (G, st) = some (G, byteV G x k j :: st) := by
+    (byteL T k j d).foldlM (fun σ s => prun cd s σ) (G, st) = some (G, byteV T G x k j :: st) := by
   simp only [byteL, List.foldlM_cons, List.foldlM_nil, dup_run cd G h1 h16 h, bind_some', push_run, shr_run,
     and_run, add_run, mload_run, Nat.mod_eq_of_lt (show 187 + 8 * j - 64 * k < 2 ^ 256 by omega),
-    Nat.mod_eq_of_lt (show 0x5000 + 8192 * j < 2 ^ 256 by omega)]
+    Nat.mod_eq_of_lt (show T + 8192 * j < 2 ^ 256 by omega)]
   rfl
 
-theorem bytes_run (cd : Bytes) (G : Nat → UInt8) (x k d : Nat) (hk : k < 3) (h1 : 1 ≤ d) (h16 : d < 16)
+theorem bytes_run (hT : T < 2 ^ 64) (cd : Bytes) (G : Nat → UInt8) (x k d : Nat) (hk : k < 3) (h1 : 1 ≤ d) (h16 : d < 16)
     (r : List Nat) (h : r[d - 1]? = some x) : ∀ m acc, m ≤ 7 →
-    ((List.range m).flatMap fun j => byteL k (j + 1) (d + 1) ++ [opS 0x18]).foldlM (fun σ s => prun cd s σ)
-      (G, acc :: r) = some (G, (List.range m).foldl (fun acc j => byteV G x k (j + 1) ^^^ acc) acc :: r)
+    ((List.range m).flatMap fun j => byteL T k (j + 1) (d + 1) ++ [opS 0x18]).foldlM (fun σ s => prun cd s σ)
+      (G, acc :: r) = some (G, (List.range m).foldl (fun acc j => byteV T G x k (j + 1) ^^^ acc) acc :: r)
   | 0, acc, _ => rfl
   | m + 1, acc, hm => by
-    rw [List.range_succ, List.flatMap_append, foldlM_append_opt, bytes_run cd G x k d hk h1 h16 r h m acc (by omega),
+    rw [List.range_succ, List.flatMap_append, foldlM_append_opt, bytes_run hT cd G x k d hk h1 h16 r h m acc (by omega),
       Option.bind_some, List.flatMap_cons, List.flatMap_nil, List.append_nil, foldlM_append_opt,
-      byte_run cd G x k (m + 1) (d + 1) hk (by omega) (by omega) (by omega) _
+      byte_run hT cd G x k (m + 1) (d + 1) hk (by omega) (by omega) (by omega) _
         (by rw [Nat.add_sub_cancel, show d = (d - 1) + 1 by omega, List.getElem?_cons_succ]; exact h), Option.bind_some,
       List.foldl_append]
     simp only [List.foldlM_cons, List.foldlM_nil, xor_run, bind_some', List.foldl_cons, List.foldl_nil]
     rfl
 
-theorem chunk0_run (cd : Bytes) (G : Nat → UInt8) (x : Nat) :
-    (chunkL 0).foldlM (fun σ s => prun cd s σ) (G, [x]) = some (G, [limbV G x 0, x]) := by
+theorem chunk0_run (hT : T < 2 ^ 64) (cd : Bytes) (G : Nat → UInt8) (x : Nat) :
+    (chunkL T 0).foldlM (fun σ s => prun cd s σ) (G, [x]) = some (G, [limbV T G x 0, x]) := by
   simp only [chunkL, show ((0 : Nat) == 0) = true from rfl, ↓reduceIte, List.append_nil]
-  rw [foldlM_append_opt, byte_run cd G x 0 0 1 (by decide) (by decide) le_rfl (by decide) [x] rfl, Option.bind_some,
-    bytes_run cd G x 0 1 (by decide) le_rfl (by decide) [x] rfl 7 _ le_rfl]
+  rw [foldlM_append_opt, byte_run hT cd G x 0 0 1 (by decide) (by decide) le_rfl (by decide) [x] rfl, Option.bind_some,
+    bytes_run hT cd G x 0 1 (by decide) le_rfl (by decide) [x] rfl 7 _ le_rfl]
   rfl
 
-theorem chunk_run (cd : Bytes) (G : Nat → UInt8) (x k t : Nat) (hk : 0 < k) (hk3 : k < 3) :
-    (chunkL k).foldlM (fun σ s => prun cd s σ) (G, [t, x]) =
-      some (G, [(limbV G x k <<< (2 * k)) % 2 ^ 256 ^^^ t, x]) := by
+theorem chunk_run (hT : T < 2 ^ 64) (cd : Bytes) (G : Nat → UInt8) (x k t : Nat) (hk : 0 < k) (hk3 : k < 3) :
+    (chunkL T k).foldlM (fun σ s => prun cd s σ) (G, [t, x]) =
+      some (G, [(limbV T G x k <<< (2 * k)) % 2 ^ 256 ^^^ t, x]) := by
   simp only [chunkL, show (k == 0) = false from by simp; omega, Bool.false_eq_true, ↓reduceIte]
-  rw [foldlM_append_opt, foldlM_append_opt, byte_run cd G x k 0 2 hk3 (by decide) (by decide) (by decide) [t, x] rfl,
-    Option.bind_some, bytes_run cd G x k 2 hk3 (by decide) (by decide) [t, x] rfl 7 _ le_rfl, Option.bind_some]
+  rw [foldlM_append_opt, foldlM_append_opt, byte_run hT cd G x k 0 2 hk3 (by decide) (by decide) (by decide) [t, x] rfl,
+    Option.bind_some, bytes_run hT cd G x k 2 hk3 (by decide) (by decide) [t, x] rfl 7 _ le_rfl, Option.bind_some]
   simp only [List.foldlM_cons, List.foldlM_nil, push_run, shl_run, xor_run, bind_some',
     Nat.mod_eq_of_lt (show 2 * k < 2 ^ 256 by omega)]
   rfl
 
-theorem cdl_run (cd : Bytes) (G : Nat → UInt8) :
-    prun cd (EvmDsl.eCalldataLoad (EvmDsl.eMload (EvmDsl.pushNat 0x400))) (G, []) =
-      some (G, [P3OrdinaryPublic.cdw cd (val G 0x400)]) := rfl
+theorem cdl_run (cd : Bytes) (G : Nat → UInt8) {p : Nat} (hp : p < 2 ^ 256) :
+    prun cd (EvmDsl.eCalldataLoad (EvmDsl.eMload (EvmDsl.pushNat p))) (G, []) =
+      some (G, [P3OrdinaryPublic.cdw cd (val G p)]) := by
+  have e : ∀ a : Nat, pstep cd (.coreOp 0x35) (G, [a]) = some (G, [P3OrdinaryPublic.cdw cd a]) := fun _ => rfl
+  simp only [EvmDsl.eCalldataLoad, EvmDsl.eMload, EvmDsl.unOp, prun, prun_pushNat, Option.bind_some,
+    Nat.mod_eq_of_lt hp, P3OrdinaryProg.pstep_mload, e]
 
-theorem readF_run (cd : Bytes) (G : Nat → UInt8) :
-    prun cd (P3Wide.readF 0x5000 (EvmDsl.eMload (EvmDsl.pushNat 0x400))) (G, []) =
-      some (G, [readV G (P3OrdinaryPublic.cdw cd (val G 0x400))]) := by
-  have c1 := fun x t => chunk_run cd G x 1 t (by decide) (by decide)
-  have c2 := fun x t => chunk_run cd G x 2 t (by decide) (by decide)
-  rw [readF_eq, prun_seqList, show (List.range 3).flatMap chunkL = chunkL 0 ++ (chunkL 1 ++ chunkL 2) by
+theorem fold_app {f : PS → EvmStmt → Option PS} {l1 l2 : List EvmStmt} {b b1 : PS} {r : Option PS}
+    (h1 : l1.foldlM f b = some b1) (h2 : l2.foldlM f b1 = r) : (l1 ++ l2).foldlM f b = r := by
+  rw [foldlM_append_opt, h1]; exact h2
+
+/-- **`readF`** at the tables `T`, reading the call-data position held at `p`. -/
+theorem readF_run (hT : T < 2 ^ 64) (cd : Bytes) (G : Nat → UInt8) {p : Nat} (hp : p < 2 ^ 256) :
+    prun cd (P3Wide.readF T (EvmDsl.eMload (EvmDsl.pushNat p))) (G, []) =
+      some (G, [readV T G (P3OrdinaryPublic.cdw cd (val G p))]) := by
+  have c0 := fun x => chunk0_run hT cd G x
+  have c1 := fun x t => chunk_run hT cd G x 1 t (by decide) (by decide)
+  have c2 := fun x t => chunk_run hT cd G x 2 t (by decide) (by decide)
+  rw [readF_eq, prun_seqList, show (List.range 3).flatMap (chunkL T) = chunkL T 0 ++ (chunkL T 1 ++ chunkL T 2) by
     simp [List.range_succ]]
-  simp only [foldlM_append_opt, List.foldlM_cons, List.foldlM_nil, cdl_run, bind_some', Option.bind_some,
-    chunk0_run, c1, c2, swap1_run, pop_run]
-  rfl
+  -- The chunks stay opaque: their words hold `T + 8192 j`, which the kernel must not evaluate.
+  generalize chunkL T 0 = C0 at c0 ⊢
+  generalize chunkL T 1 = C1 at c1 ⊢
+  generalize chunkL T 2 = C2 at c2 ⊢
+  have hc : [EvmDsl.eCalldataLoad (EvmDsl.eMload (EvmDsl.pushNat p))].foldlM (fun σ s => prun cd s σ) (G, []) =
+      some (G, [P3OrdinaryPublic.cdw cd (val G p)]) := by
+    show (prun cd _ (G, [])).bind (fun b => some b) = _
+    rw [cdl_run cd G hp]; rfl
+  refine fold_app (fold_app hc (fold_app (c0 _) (fold_app (c1 _ _) (c2 _ _)))) ?_
+  simp only [List.foldlM_cons, List.foldlM_nil, swap1_run, pop_run, bind_some', Option.pure_def, readV,
+    Nat.reduceMul]
 
 /-! ## The value `readF` reads -/
 
@@ -683,28 +710,28 @@ theorem sel_mod8 (ws : Nat → Nat) (x : Nat) : sel ws 8 (x % 256) = sel ws 8 x 
   P3OrdinaryNibble.sel_congr ws 8 fun k hk => by
     rw [show (256 : Nat) = 2 ^ 8 from rfl, Nat.testBit_mod_two_pow]; simp [hk]
 
-theorem byteV_eq {G : Nat → UInt8} (hG : Rows G) {cd : Bytes} {a L k j : Nat} (h : Le8 cd (a + 8 * k) L)
-    (hk : k < 3) (hj : j < 8) : byteV G (cdw cd a) k j = sel (colw j) 8 (L >>> (8 * (7 - j))) := by
+theorem byteV_eq (hT : T < 2 ^ 64) {G : Nat → UInt8} (hG : Rows T G) {cd : Bytes} {a L k j : Nat} (h : Le8 cd (a + 8 * k) L)
+    (hk : k < 3) (hj : j < 8) : byteV T G (cdw cd a) k j = sel (colw j) 8 (L >>> (8 * (7 - j))) := by
   have hb := Nat.mod_lt (cdw cd a >>> (192 + 8 * j - 64 * k)) (show 256 > 0 by decide)
-  have haddr : (0x5000 + 8192 * j + 32 * ((cdw cd a >>> (192 + 8 * j - 64 * k)) % 256)) % 2 ^ 256 =
-      rowA j ((cdw cd a >>> (192 + 8 * j - 64 * k)) % 256) := by
+  have haddr : (T + 8192 * j + 32 * ((cdw cd a >>> (192 + 8 * j - 64 * k)) % 256)) % 2 ^ 256 =
+      rowA T j ((cdw cd a >>> (192 + 8 * j - 64 * k)) % 256) := by
     unfold rowA; rw [Nat.mod_eq_of_lt (by omega)]
   unfold byteV
   rw [and_8160, show 187 + 8 * j - 64 * k + 5 = 192 + 8 * j - 64 * k by omega, haddr, hG j _ hj hb,
     cdw_byte h hk hj, sel_mod8]
 
-theorem limbV_eq {G : Nat → UInt8} (hG : Rows G) {cd : Bytes} {a L k : Nat} (h : Le8 cd (a + 8 * k) L)
-    (hk : k < 3) : limbV G (cdw cd a) k = sel (fun b => P3Wide.columns[b]!) 64 L := by
-  have key : ∀ J, J ≤ 7 → (List.range J).foldl (fun acc j => byteV G (cdw cd a) k (j + 1) ^^^ acc)
-      (byteV G (cdw cd a) k 0) =
+theorem limbV_eq (hT : T < 2 ^ 64) {G : Nat → UInt8} (hG : Rows T G) {cd : Bytes} {a L k : Nat} (h : Le8 cd (a + 8 * k) L)
+    (hk : k < 3) : limbV T G (cdw cd a) k = sel (fun b => P3Wide.columns[b]!) 64 L := by
+  have key : ∀ J, J ≤ 7 → (List.range J).foldl (fun acc j => byteV T G (cdw cd a) k (j + 1) ^^^ acc)
+      (byteV T G (cdw cd a) k 0) =
         sel (fun b => P3Wide.columns[8 * (7 - J) + b]!) (8 * (J + 1)) (L >>> (8 * (7 - J))) := by
     intro J
     induction J with
-    | zero => intro _; rw [List.range_zero, List.foldl_nil, byteV_eq hG h hk (by decide), colw_eq]
+    | zero => intro _; rw [List.range_zero, List.foldl_nil, byteV_eq hT hG h hk (by decide), colw_eq]
     | succ J ih =>
       intro hJ
       rw [List.range_succ, List.foldl_append, ih (by omega), List.foldl_cons, List.foldl_nil,
-        byteV_eq hG h hk (by omega), show 8 * (J + 1 + 1) = 8 + 8 * (J + 1) by omega, sel_split, colw_eq,
+        byteV_eq hT hG h hk (by omega), show 8 * (J + 1 + 1) = 8 + 8 * (J + 1) by omega, sel_split, colw_eq,
         ← Nat.shiftRight_add, show 8 * (7 - (J + 1)) + 8 = 8 * (7 - J) by omega]
       refine congrArg (fun t : Nat => sel (fun b => P3Wide.columns[8 * (7 - (J + 1)) + b]!) 8 (L >>> (8 * (7 - (J + 1)))) ^^^ t) ?_
       congr 1
@@ -745,12 +772,12 @@ def Limbs (cd : Bytes) (a : Nat) (x : F) : Prop := ∀ k, k < 3 → Le8 cd (a + 
 
 /-- **`readF` reads a field element**: over the byte tables, the word `readPacked` assembles from the
 call-data word at `a` is the packed word of the element whose limbs the call data holds there. -/
-theorem readV_eq {G : Nat → UInt8} (hG : Rows G) {cd : Bytes} {a : Nat} {x : F} (h : Limbs cd a x) :
-    readV G (cdw cd a) = rep x := by
+theorem readV_eq (hT : T < 2 ^ 64) {G : Nat → UInt8} (hG : Rows T G) {cd : Bytes} {a : Nat} {x : F} (h : Limbs cd a x) :
+    readV T G (cdw cd a) = rep x := by
   have e : rep x = rep (limbs (coeff x 0) (coeff x 1) (coeff x 2)) := rfl
   unfold readV
-  rw [limbV_eq hG (h 0 (by decide)) (by decide), limbV_eq hG (h 1 (by decide)) (by decide),
-    limbV_eq hG (h 2 (by decide)) (by decide), ← pack64_sel, ← pack64_sel, ← pack64_sel, shl2, shl4, e,
+  rw [limbV_eq hT hG (h 0 (by decide)) (by decide), limbV_eq hT hG (h 1 (by decide)) (by decide),
+    limbV_eq hT hG (h 2 (by decide)) (by decide), ← pack64_sel, ← pack64_sel, ← pack64_sel, shl2, shl4, e,
     rep_pack64, Nat.xor_comm _ (P3Wide.pack64 (coeff x 0).val), Nat.xor_comm, Nat.xor_assoc]
 
 end Read
