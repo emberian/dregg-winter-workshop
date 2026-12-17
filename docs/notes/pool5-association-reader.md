@@ -67,3 +67,52 @@ work=$(mktemp -d)
 DSIG_THREADS=2 scripts/check-pool5-association-wire --fixture "$work"
 DSIG_THREADS=2 scripts/check-pool5-association-reader "$work"
 ```
+
+## Optional paired association experiment
+
+The [experimental receiver](../../dreggference/scripts/pool5_association_reader.rs)
+starts in a second fresh process. Its temporary input directory contains
+the original Flat JoinSplit, metadata, two discovery frames, the
+experimental Slab pair and three public fixture pins. Neither old
+association proof nor any previous verdict enters that directory.
+The pins are the pool, clean and gap roots extracted from the baseline
+fixture for a matched comparison. These are synthetic anchors. A real
+receiver must obtain its own authorized roots and deployment context.
+
+The receiver checks the same ordered envelope hashes and D12 JoinSplit.
+It derives the pair query from the JoinSplit's two public link commitments,
+the fixed deployment scope and the fixture policy. It checks five redundant
+echoes in the sidecar but never uses them to choose the query. The circuit
+is the registered depth-six descriptor with schema V1, mode Both, Uniform
+hiding, the Qrom148 profile and the fixed domain
+`DWW/Pool5/PoI/SLB1/D6/both/qrom148/v1`. The proof must have two members.
+Changes to scope, either root, either link, input order or verification
+profile were refused independently of the echo checks.
+
+For the paired supplier run, the spend used 264,538 bytes, delivery
+used 4,272 and the SLB1 association proof used 195,192. Total **464,002
+raw bytes**. The fixture adds 1,517 bytes of stripped JSON metadata
+and 184 bytes of echoes and lengths. These are local files, not an
+accepted HTTP protocol. The same two-input request had 2,672,928 bytes
+of MVH1 association proofs. One native run took 137.5 ms for the D12
+verification and 11.1 ms for the SLB1 pair. A repeat took 168.1 and
+12.6 ms. This is a different proof construction with its own assumptions.
+The profile name alone cannot establish end-to-end equivalence.
+
+Use a local lab Wasm module with the experimental pair export for this
+additional check. The ordinary daemon still requires both Qrom128 proofs.
+
+```sh
+work=$(mktemp -d)
+DSIG_THREADS=2 scripts/check-pool5-association-wire --fixture "$work" --pair-lab
+DSIG_THREADS=2 scripts/check-pool5-association-reader "$work" --pair-lab
+```
+
+For a captured local Chrome wallet send use `--chrome-wallet --pair-lab`
+to select the fixture's deployment scope. This route checks the declared
+fee against the proved fee. The one-real-input plus dummy case passed
+the ordinary daemon verification functions in both encodings. The
+independent experimental path verified the 263,706-byte JoinSplit and
+195,056-byte pair with 4,272 memo bytes, totaling 463,034 raw bytes.
+Native timings were 135.5 ms and 10.9 ms respectively. The browser
+interacted with the fixture relay, not a live daemon.

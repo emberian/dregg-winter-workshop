@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline D12 relay parser and verifier. Link warm native libraries only."""
 import argparse
+import base64
 import json
 import os
 from pathlib import Path
@@ -21,7 +22,7 @@ def latest(path, pattern):
     return max(candidates, key=lambda p: p.stat().st_mtime)
 
 
-def compile_reader(work):
+def compile_reader(work, pair_lab):
     # Keep the heavy PanZK and slab libraries warm. Their workspace wire
     # dependency is alloc-only. The two small receiver crates need std.
     release = Path(os.environ["POOL5_RELEASE_DEPS"]) if "POOL5_RELEASE_DEPS" in os.environ else latest(
@@ -56,6 +57,8 @@ def compile_reader(work):
             cmd += ['-L', f'dependency={d}']
         for dep in deps.split():
             cmd += ['--extern', f'{dep}={crates[dep]}']
+        if not library and pair_lab:
+            cmd += ['--cfg','pair_lab']
         if library:
             cmd += ['--crate-type','rlib','--cfg','feature="alloc"','--cfg','feature="std"']
         subprocess.run(cmd + [source,'-o',target],check=True,env={**os.environ,'OUT_DIR':str(out)})
@@ -75,14 +78,21 @@ def compile_reader(work):
         return daemon[a:b]+'\n'
 
     src = work/'reader.rs'
-    src.write_text(HEADER.replace('@WIRE@',str(DAEMON.parent/'devnet/joinsplit_wire.rs'))
+    header = HEADER
+    if pair_lab:
+        header += f'#[path="{ROOT}/dreggference/scripts/pool5_association_reader.rs"] mod lab;\n'
+    src.write_text(header.replace('@WIRE@',str(DAEMON.parent/'devnet/joinsplit_wire.rs'))
                    + ''.join(('#[derive(Clone,Copy,Debug,PartialEq,Eq)]\n' if k.startswith('enum ') else '')+item(k)
                     for k in ['enum LeafTree ', 'impl LeafTree ', 'enum JoinSplitSettlement ',
                               'impl JoinSplitSettlement ', 'fn hex_decode_fixed<', 'fn parse_security_tier(',
                               'fn parse_poi_mode(', 'struct JoinSplitRequest ', 'fn getu64_field(',
                               'fn parse_joinsplit_request(', 'struct JoinSplitContext ', 'fn verify_joinsplit_request('])
                    + DRIVER)
-    return build('reader','2021',src,'base64 serde_json dsig_slab dsig_solana_wire panzk_zkvm dreggference_wire',False)
+    imports = 'base64 serde_json dsig_slab dsig_solana_wire panzk_zkvm dreggference_wire'
+    if pair_lab:
+        crates['dsig_binfield'] = latest(WARM,'libdsig_binfield-*.rlib')
+        imports += ' dsig_binfield'
+    return build('reader','2021',src,imports,False)
 
 
 HEADER = """
@@ -96,6 +106,18 @@ use dreggference_wire::pool5_discovery::{v3_envelope,TREE_POOL5_L1};
 use panzk_zkvm::pool5_joinsplit_poi::{PoiMode,Pool5PoiPublic,verify_poi_micro_voleith};
 #[path="@WIRE@"] mod joinsplit_wire;
 const POOL_DEPTH: usize = 12;
+fn fixture_scope() -> [u8;32] {
+    if std::env::args().any(|a|a=="--chrome-wallet") {
+        hex_decode_fixed("704a8d9fd26d31b68595ca13470485450f9576e586709dfe8016873750bd6034").unwrap()
+    } else {
+        dreggference_wire::pool5::pool5_scope(&[1;32],&[2;32],&[3;32])
+    }
+}
+fn fixture_fee(body:&Value) -> u64 {
+    let fee=getu64_field(body,"relayer_fee").unwrap();
+    if !std::env::args().any(|a|a=="--chrome-wallet") { assert_eq!(fee,0); }
+    fee
+}
 // This fixture uses canonical hex exclusively. No base58 account parser.
 fn decode_bytes32(raw:&str) -> Result<[u8;32],String> { hex_decode_fixed(raw) }
 """
@@ -103,6 +125,10 @@ fn decode_bytes32(raw:&str) -> Result<[u8;32],String> { hex_decode_fixed(raw) }
 DRIVER = """
 fn main(){
     let dir=std::path::PathBuf::from(std::env::args().nth(1).unwrap());
+    #[cfg(pair_lab)]
+    if std::env::args().nth(2).as_deref()==Some("pair-only") {
+        return lab::run(&dir);
+    }
     let json_bytes=std::fs::read(dir.join("request.json")).unwrap();
     let frame=std::fs::read(dir.join("request.bin")).unwrap();
     let body: Value=serde_json::from_slice(&json_bytes).unwrap();
@@ -120,7 +146,7 @@ fn main(){
     let policy=&body["association_proofs"][0]["statement"];
     let ctx=JoinSplitContext {
         settlement:JoinSplitSettlement::DirectL1,input_tree:LeafTree::Pool5L1,
-        pool_scope:dreggference_wire::pool5::pool5_scope(&[1;32],&[2;32],&[3;32]),relayer:[7;32],min_tier:SolanaSecurityTier::Everyday80,
+        pool_scope:fixture_scope(),relayer:[7;32],min_tier:SolanaSecurityTier::Everyday80,
         roots:(hex_decode_fixed(policy["clean_assoc_root"].as_str().unwrap()).unwrap(),
                hex_decode_fixed(policy["bad_gap_root"].as_str().unwrap()).unwrap()),
         poi_depth:6,
@@ -128,7 +154,7 @@ fn main(){
     for (name,r,b,parts) in [("json",&req,&body,None),("binary",&other,&meta,Some([p0,p1]))] {
         assert_eq!(r.depth,12);
         assert_eq!(r.stmt.public_withdraw_amount,0);
-        assert_eq!(r.stmt.relayer_fee,0);
+        assert_eq!(r.stmt.relayer_fee,fixture_fee(b));
         assert_ne!(r.stmt.poi_link_commit0,r.stmt.poi_link_commit1);
         assert_eq!(r.tier.tag(),ctx.min_tier.tag());
         assert_eq!(r.declared_input_tree,Some(ctx.input_tree));
@@ -169,10 +195,37 @@ fn main(){
 }
 """
 
+def pair_only(executable, source, work, flags):
+    # Run a fresh process supplied with only public payment data, two
+    # envelopes, independent fixture pins and the new pair. Its inputs
+    # contain neither of the two MVH1 proofs nor a prior verdict.
+    dest = work/'independent'
+    dest.mkdir()
+    metadata = json.loads((source/'request.json').read_bytes())
+    associations = metadata.pop('association_proofs')
+    policy = associations[0]['statement']
+    join = metadata['joinsplit']
+    pins = [join['statement']['pool_root'],policy['clean_assoc_root'],policy['bad_gap_root']]
+    (dest/'fixture-pins').write_bytes(b''.join(bytes.fromhex(p) for p in pins))
+    (dest/'spend').write_bytes(base64.b64decode(join.pop('proof_bytes'),validate=True))
+    join['proof_encoding'] = 'binary'
+    for i,memo in enumerate(metadata.pop('drgdisc3_memos')):
+        (dest/f'memo{i}').write_bytes(base64.b64decode(memo,validate=True))
+    (dest/'metadata').write_text(json.dumps(metadata,separators=(',',':')))
+    (dest/'pair').write_bytes((source/'pair.bin').read_bytes())
+    subprocess.run([executable,dest,'pair-only',*flags],check=True,cwd=dest)
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('fixture_dir',type=Path,help='paired output of check-pool5-association-wire --fixture')
+    parser.add_argument('--pair-lab',action='store_true',help='also test a separate experimental D6 Uniform pair')
+    parser.add_argument('--chrome-wallet',action='store_true',help='pin the distinct local Chrome fixture scope and check the declared fee')
     args = parser.parse_args()
+    flags = ['--chrome-wallet'] if args.chrome_wallet else []
     os.environ.update(DSIG_THREADS='2',RAYON_NUM_THREADS='1')
     with tempfile.TemporaryDirectory(prefix='pool5-reader-') as w:
-        subprocess.run([compile_reader(Path(w)),args.fixture_dir],check=True)
+        executable = compile_reader(Path(w),args.pair_lab)
+        subprocess.run([executable,args.fixture_dir,*flags],check=True)
+        if args.pair_lab:
+            pair_only(executable,args.fixture_dir,Path(w),flags)
