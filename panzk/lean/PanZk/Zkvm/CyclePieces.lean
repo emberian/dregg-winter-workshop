@@ -60,18 +60,18 @@ theorem target_total (ps : List Nat) (seg : Nat → Seg)
   TargetSound.total_eq reading_lawful seg rfl h
 
 /-- The constant one of the FFT rows reads as `1`. -/
-theorem fft_one : FftSound.T reading Fft.one = 1 := by
-  simp only [FftSound.T, Limbs.eval, Fft.one, reading]; decide +kernel
+theorem fft_one : GatesSound.T reading Gates.one = 1 := by
+  simp only [GatesSound.T, Limbs.eval, Gates.one, reading]; decide +kernel
 
 /-- The FFT rows' equality product is `eq_eval` of `dsig_binfield::poly`
     (`BinExtRecursion.eqEvalChar2`). -/
 theorem fft_eq_prod : ∀ xs ys : List E,
-    FftSound.eqProd (FftSound.T reading Fft.one) xs ys = BinExtRecursion.eqEvalChar2 xs ys
+    GatesSound.eqProd (GatesSound.T reading Gates.one) xs ys = BinExtRecursion.eqEvalChar2 xs ys
   | [], [] => rfl
   | [], _ :: _ => rfl
   | _ :: _, [] => rfl
   | x :: xs, y :: ys => by
-    rw [FftSound.eqProd, BinExtRecursion.eqEvalChar2, fft_eq_prod xs ys, fft_one]
+    rw [GatesSound.eqProd, BinExtRecursion.eqEvalChar2, fft_eq_prod xs ys, fft_one]
 
 /-- **The FFT-GKR finals of a registered key, over `BinExt320`.** Any table
     that satisfies `Fft.template` at parameter words naming a profile of
@@ -82,8 +82,8 @@ theorem fft_eq_prod : ∀ xs ys : List E,
 theorem fft_accepts (p : Fft.Profile) (hp : p ∈ Fft.profiles) (ps : List Nat) (seg : Nat → Seg)
     (hps : ps.take 5 = p.header) (h : (Fft.template.piece ps).Holds reading seg) :
     FftSound.Walk reading (seg 0) ps p 0 p.layers
-      ((List.range p.d).map fun i => FftSound.pv reading (seg 0) ps (7 + i))
-      (FftSound.pv reading (seg 0) ps 5) :=
+      ((List.range p.d).map fun i => GatesSound.pv reading (seg 0) ps (7 + i))
+      (GatesSound.pv reading (seg 0) ps 5) :=
   FftSound.accepts reading_lawful p hp seg rfl hps h
 
 end PanZk.Zkvm.CyclePieces
