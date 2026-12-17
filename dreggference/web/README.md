@@ -770,13 +770,15 @@ network description and fails on any difference, including a capture of
 another deployment. A deployment without captures builds, and each card,
 example and walkthrough says nothing was recorded.
 
-* `node scripts/rebuild-proof-history.mjs CACHE --fetch --network RUN/solana/network.json --journeys RUN/journeys.json`
+* `node scripts/rebuild-proof-history.mjs CACHE --fetch --network RUN/solana/network.json --journeys RUN/journeys.json --leaves RUN/rebuild.json`
   records a fresh deployment: `--network` names it (a description path or a
   name under `ops/network`, default devnet), `--journeys` gives the
   signatures (`joinsplit`, `payword`, `swap`, `inference`; the deposit and
-  memo journeys carry no proof). `--rpc URL` reads elsewhere than the
-  description's RPC, `--relay URL` adds Merkle openings from that relay's
-  `/v1/sync`, `--dry-run` prints the plan. It recovers each stage from its
+  memo journeys carry no proof), `--leaves` the pool's ordered leaf
+  commitments, from which the outputs' Merkle openings are computed and
+  checked against the pool's root (`--relay URL` takes them from a relay's
+  `/v1/sync` instead). `--rpc URL` reads elsewhere than the description's
+  RPC, `--dry-run` prints the plan. It recovers each stage from its
   signed uploads, replays every proof, checks every key against the digest
   the pool registered, and only then replaces the capture directory, printing
   each file it wrote. Without `--fetch` it reads only the cache, so a

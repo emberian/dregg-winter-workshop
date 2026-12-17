@@ -1,7 +1,7 @@
 // Record the captures of one Solana deployment for the site, from dreggference/web:
 //
 //   node scripts/rebuild-proof-history.mjs CACHE_DIR --fetch --network RUN/solana/network.json \
-//     --journeys RUN/journeys.json [--rpc URL] [--relay URL] [--pace MS] [--dry-run]
+//     --journeys RUN/journeys.json --leaves RUN/rebuild.json [--rpc URL] [--pace MS] [--dry-run]
 //
 // --network   the deployment: a description under ops/network by name or a path to one (default
 //             devnet). Its solana section names the program, verifier, pool id and genesis, its
@@ -11,8 +11,11 @@
 //             (the PayWord close of a recorded inference purchase) are recorded; the others
 //             carry no proof and are left out.
 // --rpc       where finalized records are read (default: the description's solana.rpc).
-// --relay     a relay origin whose /v1/sync gives the Merkle openings of the recorded outputs.
-//             Without it the captures carry no openings.
+// --leaves    a JSON file whose `commitments` are the pool's leaves in order (dreggfi-devnetd
+//             rebuild's rebuild.json); the openings of the recorded outputs are computed from them,
+//             and their root must be the pool account's.
+// --relay     instead of --leaves, a relay origin whose /v1/sync gives the openings.
+//             With neither, the captures carry no openings.
 // --pace      milliseconds between getTransaction calls (default 1050 on Devnet, else 0).
 // --fetch     read from the network; without it, only from CACHE_DIR (to resume after throttling).
 // --dry-run   print what would be read and written, then stop.
@@ -33,16 +36,17 @@ import { gunzipSync } from "node:zlib";
 import { createServer } from "vite";
 import { CAPTURE_KEYS, SITE_MODULE, capturePins, capturesDir, descriptionPath, programAddress, solanaSection } from "./site-deployment.ts";
 
-const usage = "usage: node scripts/rebuild-proof-history.mjs CACHE_DIR --journeys FILE [--network NAME|FILE] [--rpc URL] [--relay URL] [--pace MS] [--fetch] [--dry-run]";
+const usage = "usage: node scripts/rebuild-proof-history.mjs CACHE_DIR --journeys FILE [--network NAME|FILE] [--leaves FILE | --relay URL] [--rpc URL] [--pace MS] [--fetch] [--dry-run]";
 const { values: flags, positionals } = parseArgs({ allowPositionals: true, options: {
   network: { type: "string", default: "devnet" }, journeys: { type: "string" }, rpc: { type: "string" },
-  relay: { type: "string" }, pace: { type: "string" }, fetch: { type: "boolean", default: false },
+  relay: { type: "string" }, leaves: { type: "string" }, pace: { type: "string" }, fetch: { type: "boolean", default: false },
   "dry-run": { type: "boolean", default: false }, help: { type: "boolean", default: false },
 } });
 if (flags.help) { console.log(usage); process.exit(0); }
 const [cache] = positionals;
 if (positionals.length !== 1 || !flags.journeys) throw Error(usage);
 if (resolve(cache).startsWith(process.cwd())) throw Error("Expected a cache directory outside the web root");
+if (flags.leaves && flags.relay) throw Error("Give the openings' source once: --leaves or --relay");
 
 // The journeys this records, the role each takes on the site and the proof kinds it carries.
 const JOURNEYS = { joinsplit: "transfer", payword: "payword", swap: "swap", inference: "inference" };
@@ -61,7 +65,8 @@ for (const [role, sig] of roles) assert.match(sig, /^[1-9A-HJ-NP-Za-km-z]{86,88}
 const dir = capturesDir("public", network);
 const artifacts = "../crates/dreggference-wire/artifacts/";
 console.log("deployment", network, "· program", solana.program, "· verifier", solana.verifier, "· pool", solana.pool_id);
-console.log("reading", flags.fetch ? rpcUrl : "the cache only", "·", flags.relay ? "openings from " + flags.relay + "/v1/sync" : "no openings");
+console.log("reading", flags.fetch ? rpcUrl : "the cache only", "·", flags.leaves ? "openings from the leaves in " + flags.leaves
+  : flags.relay ? "openings from " + flags.relay + "/v1/sync" : "no openings");
 for (const [role, sig] of roles) console.log("  " + role.padEnd(9), sig);
 const skipped = Object.keys(journeys).filter(journey => !(journey in JOURNEYS));
 if (skipped.length) console.log("  no proof:", skipped.join(", "));
@@ -125,6 +130,7 @@ try {
   const { inspectPayword } = await server.ssrLoadModule("/src/payword-statement.ts");
   const { replay } = await server.ssrLoadModule("/src/replay-proof.ts");
   const { bytesToHex, hexToBytes } = await server.ssrLoadModule("/src/encoding.ts");
+  const { turboshake256 } = await import("@noble/hashes/sha3-addons.js");
   const wasm = readFileSync("public/dregg_explorer.wasm");
 
   // The deployment as the relay states it, derived from the description; the pool
@@ -155,8 +161,35 @@ try {
     out.set(kind + ".wprg.gz", gz);
   }
 
-  // Merkle openings against the snapshot's root, when a relay serves them.
+  // Merkle openings against the snapshot's root: from the ordered leaves, or from a relay.
   const openings = {};
+  if (flags.leaves) {
+    const { commitments } = JSON.parse(readFileSync(flags.leaves, "utf8"));
+    assert.ok(Array.isArray(commitments) && commitments.every(c => /^[0-9a-f]{64}$/.test(c)), flags.leaves + ": commitments");
+    assert.equal(commitments.length, info.count, "the leaves and the pool snapshot differ in count; rerun with a fresh cache");
+    // The pool's 4-ary tree of depth 12: TurboSHAKE256("DRGPQN1" || four children), empty
+    // subtrees hashed up from a zero leaf (POOL5_QUAD_ZERO_HASHES in dreggference-wire pool5.rs).
+    const node = children => bytesToHex(turboshake256(new Uint8Array([...new TextEncoder().encode("DRGPQN1"),
+      ...children.flatMap(c => [...hexToBytes(c, 32)])]), { D: 31, dkLen: 32 }));
+    const levels = [commitments];
+    let zero = "00".repeat(32);
+    const zeros = [zero];
+    for (let depth = 0; depth < 12; depth++) {
+      const below = levels[depth], above = [];
+      for (let j = 0; j < Math.ceil(below.length / 4); j++)
+        above.push(node([0, 1, 2, 3].map(k => below[4 * j + k] ?? zeros[depth])));
+      levels.push(above.length ? above : [node([zero, zero, zero, zero])]);
+      zero = node([zero, zero, zero, zero]);
+      zeros.push(zero);
+    }
+    assert.equal(levels[12][0], info.root, flags.leaves + ": the leaves do not hash to the pool's root");
+    commitments.forEach((_, index) => {
+      openings[index] = levels.slice(0, 12).map((level, depth) => {
+        const at = index >> (2 * depth), position = at % 4, first = at - position;
+        return { position, siblings: [0, 1, 2, 3].filter(k => k !== position).map(k => level[first + k] ?? zeros[depth]) };
+      });
+    });
+  }
   if (flags.relay) {
     for (let after = 0; after < info.count; after += 64) {
       // Never cache or include the sync feed's memos or association records.
@@ -174,13 +207,14 @@ try {
       ?? inspect(transaction, pool, sig, active);
     assert.ok(kinds[role] in f, role + " " + sig + " is not that kind of settlement");
     const data = { status, transaction, pool };
-    if (flags.relay && f.outputs) {
+    const opened = flags.leaves || flags.relay;
+    if (opened && f.outputs) {
       data.paths = f.outputs.map((cm, i) => {
         const opening = openings[f.first + i];
         assert.ok(opening && pathRoot(cm, f.first + i, opening) === info.root, role + " output opening");
         return opening;
       });
-    } else if (flags.relay) {
+    } else if (opened) {
       const leaves = Object.keys(openings).map(Number).filter(i => pathRoot(f.proceeds, i, openings[i]) === info.root);
       assert.equal(leaves.length, 1, role + " proceeds opening");
       data.leaf = leaves[0];
