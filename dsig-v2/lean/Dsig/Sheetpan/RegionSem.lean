@@ -86,13 +86,22 @@ def WLin.eval (ops : Nat → UInt64 → UInt64) (wordVars : Nat) (w : Seg) (lane
   l.terms.foldl (fun acc t => acc ^^^ ops t.op (w (t.lane.resolve lane * 2 ^ wordVars + t.word)))
     (UInt64.ofNat l.const)
 
-/-- `(a & b) ⊕ c = 0` on every active lane. -/
-def WRow.Holds (ops : Nat → UInt64 → UInt64) (wordVars : Nat) (w : Seg) (r : WRow) : Prop :=
-  ∀ l, r.start ≤ l → l < r.start + r.count →
-    (r.a.eval ops wordVars w l &&& r.b.eval ops wordVars w l) ^^^ r.c.eval ops wordVars w l = 0
+/-- The cross word of a row on its active lane `l` (zero without one). -/
+def WRow.crossVal (ops : Nat → UInt64 → UInt64) (seg : Nat → Seg) (r : WRow) (l : Nat) : UInt64 :=
+  match r.cross with
+  | none => 0
+  | some x => ops x.op (seg x.seg ((x.laneBase + (l - r.start)) * 2 ^ x.wordVars + x.word))
 
-def WRegion.Holds (ops : Nat → UInt64 → UInt64) (w : Seg) (r : WRegion) : Prop :=
-  ∀ row ∈ r.rows, row.Holds ops r.wordVars w
+/-- `(a & (b ⊕ cross)) ⊕ c = 0` on every active lane, the forms read in
+    segment `seg s`. -/
+def WRow.Holds (ops : Nat → UInt64 → UInt64) (wordVars : Nat) (seg : Nat → Seg) (s : Nat) (r : WRow) :
+    Prop :=
+  ∀ l, r.start ≤ l → l < r.start + r.count →
+    (r.a.eval ops wordVars (seg s) l &&& (r.b.eval ops wordVars (seg s) l ^^^ r.crossVal ops seg l)) ^^^
+      r.c.eval ops wordVars (seg s) l = 0
+
+def WRegion.Holds (ops : Nat → UInt64 → UInt64) (seg : Nat → Seg) (r : WRegion) : Prop :=
+  ∀ row ∈ r.rows, row.Holds ops r.wordVars seg r.seg
 
 /-- The 25 words of segment `w` from `pos`. -/
 def state25 (w : Seg) (pos : Nat) : List UInt64 := (List.range 25).map fun t => w (pos + t)
@@ -107,7 +116,7 @@ def Publish.Holds (w : Seg) (x : Nat → UInt64) (p : Publish) : Prop :=
 
 /-- The word rows of a piece, with piece-local segment `i` read as `seg i`. -/
 def Piece.WordsHold (ops : Nat → UInt64 → UInt64) (seg : Nat → Seg) (p : Piece) : Prop :=
-  ∀ r ∈ p.words, r.Holds ops (seg r.seg)
+  ∀ r ∈ p.words, r.Holds ops seg
 
 /-- The links of a piece. -/
 def Piece.Linked (seg : Nat → Seg) (p : Piece) : Prop :=

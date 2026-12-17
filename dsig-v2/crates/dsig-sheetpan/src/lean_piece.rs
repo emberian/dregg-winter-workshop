@@ -23,7 +23,7 @@
 //! So the registered rows are term for term `Gen.Tmpl.piece` of the
 //! template.
 use crate::structured::{
-    LaneRef, LinkRangeRule, RowBinExtLin, RowBinExtRegion, RowBinExtRow, RowBinExtTerm,
+    CrossSegMask, LaneRef, LinkRangeRule, RowBinExtLin, RowBinExtRegion, RowBinExtRow, RowBinExtTerm,
     StructWordLin, StructWordRegion, StructWordRow, StructWordTerm,
 };
 use crate::unified::UnifiedStepSpec;
@@ -132,6 +132,8 @@ struct TWRow {
     b: TWLin,
     c: TWLin,
     dst: Option<Ex>,
+    /// Segment, word, word variables, lane variables, first lane, shift.
+    cross: Option<[Ex; 6]>,
 }
 
 #[derive(Clone, Debug)]
@@ -159,6 +161,13 @@ enum TItem {
         pairs: Many<(Ex, Ex)>,
     },
     Fill(TLink),
+    /// Rows whose assignments run here, registered nowhere.
+    Assign {
+        seg: Ex,
+        lane_vars: Ex,
+        word_vars: Ex,
+        rows: Many<TWRow>,
+    },
     Region {
         seg: Ex,
         lane_vars: Ex,
@@ -324,6 +333,11 @@ impl Reader<'_> {
             b: self.wlin()?,
             c: self.wlin()?,
             dst: self.opt()?,
+            cross: match self.word()? {
+                0 => None,
+                1 => Some([self.ex()?, self.ex()?, self.ex()?, self.ex()?, self.ex()?, self.ex()?]),
+                _ => return Err("Lean template cross word".into()),
+            },
         })
     }
     fn item(&mut self) -> R<TItem> {
@@ -341,6 +355,12 @@ impl Reader<'_> {
                 pairs: self.many(&mut Self::pair)?,
             },
             5 => TItem::Fill(self.link()?),
+            6 => TItem::Assign {
+                seg: self.ex()?,
+                lane_vars: self.ex()?,
+                word_vars: self.ex()?,
+                rows: self.many(&mut Self::wrow)?,
+            },
             1 => TItem::Region {
                 seg: self.ex()?,
                 lane_vars: self.ex()?,
@@ -587,26 +607,67 @@ impl Env<'_> {
             active_count: self.size(&r.count)?,
             a: self.wlin(&r.a)?,
             b: self.wlin(&r.b)?,
-            b_cross: None,
+            b_cross: match &r.cross {
+                None => None,
+                Some([seg, word, word_vars, lane_vars, lane_base, op]) => Some(CrossSegMask {
+                    seg: SegId(self.size(seg)?),
+                    lane_vars: self.size(lane_vars)?,
+                    word_vars: self.size(word_vars)?,
+                    word_idx: self.small(word)?,
+                    lane_base: self.size(lane_base)?,
+                    op: ShiftOp::unpack(self.small(op)?).ok_or("Lean template shift")?,
+                }),
+            },
             c: self.wlin(&r.c)?,
         };
         let dst = match r.dst.as_ref().map(|d| self.size(d)).transpose()? {
             None => None,
             Some(i) => {
                 // An unshifted word of the row's own lane that no other
-                // term of the row reads, so the assignment satisfies the row.
+                // term of the row reads (a term of another lane at a
+                // nonzero shift reads another word), so the assignment
+                // satisfies the row.
                 let t = *row.c.terms.get(i).ok_or("Lean template destination")?;
                 let terms = row.a.terms.iter().chain(&row.b.terms).chain(&row.c.terms);
-                if t.op != ShiftOp::Id
-                    || t.lane_ref != LaneRef::Same
-                    || terms.filter(|u| u.word_idx == t.word_idx).count() != 1
-                {
+                let reads = |u: &&StructWordTerm| {
+                    u.word_idx == t.word_idx && !matches!(u.lane_ref, LaneRef::Shift(d) if d != 0)
+                };
+                if t.op != ShiftOp::Id || t.lane_ref != LaneRef::Same || terms.filter(reads).count() != 1 {
                     return Err("Lean template destination term".into());
                 }
                 Some(t)
             }
         };
         Ok((row, dst))
+    }
+
+    fn wregion(
+        &mut self,
+        seg: &Ex,
+        lane_vars: &Ex,
+        word_vars: &Ex,
+        rows: &Many<TWRow>,
+    ) -> R<(StructWordRegion, Vec<Option<StructWordTerm>>)> {
+        let mut region = StructWordRegion::new(
+            SegId(self.size(seg)?),
+            self.size(lane_vars)?,
+            self.size(word_vars)?,
+        );
+        let mut out = vec![];
+        self.many(
+            rows,
+            &mut |e: &Self, r: &TWRow| {
+                Env {
+                    ps: e.ps,
+                    vars: e.vars.clone(),
+                }
+                .wrow(r)
+            },
+            &mut out,
+        )?;
+        let dst = out.iter().map(|(_, d)| *d).collect();
+        region.rows = out.into_iter().map(|(r, _)| r).collect();
+        Ok((region, dst))
     }
 
     fn item(&mut self, t: &TItem) -> R<Item> {
@@ -622,26 +683,17 @@ impl Env<'_> {
                 word_vars,
                 rows,
             } => {
-                let mut region = StructWordRegion::new(
-                    SegId(self.size(seg)?),
-                    self.size(lane_vars)?,
-                    self.size(word_vars)?,
-                );
-                let mut out = vec![];
-                self.many(
-                    rows,
-                    &mut |e: &Self, r: &TWRow| {
-                        Env {
-                            ps: e.ps,
-                            vars: e.vars.clone(),
-                        }
-                        .wrow(r)
-                    },
-                    &mut out,
-                )?;
-                let dst = out.iter().map(|(_, d)| *d).collect();
-                region.rows = out.into_iter().map(|(r, _)| r).collect();
+                let (region, dst) = self.wregion(seg, lane_vars, word_vars, rows)?;
                 Item::Word { region, dst }
+            }
+            TItem::Assign {
+                seg,
+                lane_vars,
+                word_vars,
+                rows,
+            } => {
+                let (region, dst) = self.wregion(seg, lane_vars, word_vars, rows)?;
+                Item::Assign { region, dst }
             }
             TItem::Perm(p) => {
                 let [seg, src, dst, stride, count] = p;
@@ -699,6 +751,10 @@ enum Item {
         region: StructWordRegion,
         dst: Vec<Option<StructWordTerm>>,
     },
+    Assign {
+        region: StructWordRegion,
+        dst: Vec<Option<StructWordTerm>>,
+    },
     Perm {
         seg: SegId,
         src: usize,
@@ -714,6 +770,27 @@ enum Item {
         region: RowBinExtRegion,
         dst: Vec<Option<RowBinExtTerm>>,
     },
+}
+
+// Write each destination word of a validated region: `(A & (B ^ cross)) ^ C'`
+// on every active lane, `C'` being `C` without the destination.
+fn assign(layout: &Layout, region: &StructWordRegion, dst: &[Option<StructWordTerm>], words: &mut [u64]) {
+    let base = layout.word_range(region.seg).start;
+    for (row, dst) in region.rows.iter().zip(dst) {
+        let Some(t) = dst else { continue };
+        for lane in row.active_start..row.active_start + row.active_count {
+            let at = base + ((lane << region.word_vars) | t.word_idx as usize);
+            words[at] = 0;
+            let cross = row.b_cross.map_or(0, |x| {
+                let l = x.lane_base + (lane - row.active_start);
+                x.op.apply(words[layout.word_range(x.seg).start + ((l << x.word_vars) | x.word_idx as usize)])
+            });
+            let w = &words[layout.word_range(region.seg)];
+            let v = |l: &StructWordLin| StructWordRegion::eval_lin(l, w, region.word_vars, lane);
+            let value = (v(&row.a) & (v(&row.b) ^ cross)) ^ v(&row.c);
+            words[at] = value;
+        }
+    }
 }
 
 /// A piece at registration values. Its segment numbers are piece-local
@@ -812,23 +889,28 @@ impl Piece {
                 }
                 Item::Word { mut region, dst } => {
                     region.seg = seg(region.seg)?;
+                    for row in &mut region.rows {
+                        if let Some(x) = &mut row.b_cross {
+                            x.seg = seg(x.seg)?;
+                        }
+                    }
                     region
                         .validate(layout)
                         .map_err(|e| format!("Lean piece word region: {e:?}"))?;
-                    let w = &mut words[layout.word_range(region.seg)];
-                    for (row, dst) in region.rows.iter().zip(dst) {
-                        let Some(t) = dst else { continue };
-                        for lane in row.active_start..row.active_start + row.active_count {
-                            let at = (lane << region.word_vars) | t.word_idx as usize;
-                            w[at] = 0;
-                            let v = |l: &StructWordLin, w: &[u64]| {
-                                StructWordRegion::eval_lin(l, w, region.word_vars, lane)
-                            };
-                            let value = (v(&row.a, w) & v(&row.b, w)) ^ v(&row.c, w);
-                            w[at] = value;
+                    assign(layout, &region, &dst, words);
+                    spec.word_regions.push(region);
+                }
+                Item::Assign { mut region, dst } => {
+                    region.seg = seg(region.seg)?;
+                    for row in &mut region.rows {
+                        if let Some(x) = &mut row.b_cross {
+                            x.seg = seg(x.seg)?;
                         }
                     }
-                    spec.word_regions.push(region);
+                    region
+                        .validate(layout)
+                        .map_err(|e| format!("Lean piece word region: {e:?}"))?;
+                    assign(layout, &region, &dst, words);
                 }
                 Item::Perm {
                     seg: local,

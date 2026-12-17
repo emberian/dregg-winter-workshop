@@ -162,7 +162,20 @@ structure WLin where
   const : Nat := 0
   deriving Repr, DecidableEq, Inhabited
 
-/-- `(a & b) ⊕ c = 0` on lanes `start ≤ l < start + count`
+/-- A word of another segment added to `b` (`CrossSegMask`): on active lane
+    `l` of its row, word `word` of lane `laneBase + (l - start)` of segment
+    `seg` (`2 ^ laneVars` lanes of `2 ^ wordVars` words), under the shift
+    packed as `op`. -/
+structure Cross where
+  seg : Nat
+  word : Nat
+  wordVars : Nat
+  laneVars : Nat
+  laneBase : Nat := 0
+  op : Nat := 0
+  deriving Repr, DecidableEq, Inhabited
+
+/-- `(a & (b ⊕ cross)) ⊕ c = 0` on lanes `start ≤ l < start + count`
     (`StructWordRow`). With `dst = some i`, term `i` of `c`, an unshifted
     word of the row's own lane read nowhere else in the row, is the word
     the loader's assignment writes. -/
@@ -173,6 +186,7 @@ structure WRow where
   b : WLin := {}
   c : WLin := {}
   dst : Option Nat := none
+  cross : Option Cross := none
   deriving Repr, DecidableEq, Inhabited
 
 /-- `2 ^ laneVars` lanes of `2 ^ wordVars` words over one segment
@@ -214,6 +228,9 @@ inductive Item where
       from its source words at this point and registers nothing. It orders
       the witness where a registered link's copy would come too early. -/
   | fill (l : Link)
+  /-- An assignment only: the loader writes the destination words of these
+      rows at this point and registers nothing. -/
+  | assign (r : WRegion)
   deriving Repr, Inhabited
 
 /-- Rows and links in the order the key registers them, which is also the
