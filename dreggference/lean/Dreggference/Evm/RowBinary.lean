@@ -185,8 +185,8 @@ private def sampleTape : ByteArray := ⟨#[0,3,0,2, 0,1,1,0,0,0,1,0,2, 0,1,0,0,1
 #guard [17, 19, 21].all fun i => !(layout (sampleTape.set! i 3)).isOk
 #guard !(layout (sampleTape.set! 15 2)).isOk
 
--- Differential vectors generated with row_binary.py's schoolbook field oracles
--- using Random(20261215). Run emitted bytes through Jaune, with aliased inputs,
+-- Differential vectors from independent schoolbook field products, drawn
+-- with Random(20261215). Run emitted bytes through Jaune, with aliased inputs,
 -- repeated squaring and live registers across calls. Check the entire output.
 private def checkPage (bits : Nat) (input expected : List Nat) : Bool :=
   let tape : ByteArray := ⟨#[
@@ -271,10 +271,10 @@ def emit (bits : Nat) (path : String) : IO Unit := do
     IO.FS.removeDirAll staging
     throw e
 
-end Dreggference.Evm.RowBinary
+/-- Emit every page tape in `files` at 128 bits, or 192 / 256 after `--wide` / `--256`. -/
+def emitTapes : List String → IO Unit
+  | "--wide" :: files => files.forM (emit 192)
+  | "--256" :: files => files.forM (emit 256)
+  | files => files.forM (emit 128)
 
-def main (args : List String) : IO Unit :=
-  match args with
-  | "--wide" :: files => files.forM (Dreggference.Evm.RowBinary.emit 192)
-  | "--256" :: files => files.forM (Dreggference.Evm.RowBinary.emit 256)
-  | files => files.forM (Dreggference.Evm.RowBinary.emit 128)
+end Dreggference.Evm.RowBinary

@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
 import Dreggference.Evm.RowPage
+import Dreggference.Evm.RowRadix
 
 /-!
 GF320 arithmetic on a public verifier page. Only the internal representation
@@ -123,4 +124,21 @@ theorem prog_refines (forward back : List Nat) (code : ByteArray)
   evmCompile_sound_jaune_exit _ code hc ctx hCode s hEmpty
 
 #assert_std_axioms prog_refines
+
+/-- Forward basis table: wire power `i ^^^ 56` in the page's two-plane byte layout,
+    low GF32 limb in bit 0 and high limb in bit 1 of each byte. -/
+def forward : List Nat := (List.range 64).map fun i =>
+  let u := RowRadix.wirePow (i ^^^ 56)
+  u.1 ||| (u.2 <<< 1)
+
+private def swap64 (x : Nat) : Nat :=
+  (List.range 8).foldl (fun a j => a ||| (((x >>> (8*j)) &&& 255) <<< (8*(7-j)))) 0
+
+/-- Back table: the columns of `RowRadix.inverse`, interleaving the low and high
+    halves, each as a big-endian 64-bit word. -/
+def back : List Nat := (List.range 64).map fun i =>
+  swap64 (RowRadix.inverse.getD (i/2 + 32*(i%2)) 0)
+
+/-- The tower page with its tables fixed. -/
+def program : EvmProg := prog forward back
 end Dreggference.Evm.RowTower

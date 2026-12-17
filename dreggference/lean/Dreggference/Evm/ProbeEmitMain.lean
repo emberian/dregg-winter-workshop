@@ -2,6 +2,7 @@
 import Dreggference.Evm.ExitFieldBench
 import Dreggference.Evm.ExitSignPair
 import Dreggference.Evm.ExitVault
+import Dreggference.Evm.P3Products
 import Dreggference.Evm.QuoteTestToken
 import Dreggference.Evm.ReceiptParts
 
@@ -23,6 +24,12 @@ deployed DreggFi contract and none is pinned under `../evm/artifacts`; each carr
   and air in that order puts them there.
 * `QuoteTestToken.prog`: the local ERC-20 used by two-sided quote rehearsals.
 * `ReceiptParts.prog`: one chunk of a delivered receipt part, logged by index and digest.
+* `RowTower.program`: one GF320 arithmetic page in the byte-spaced GF32 tower representation.
+* `P3Products.prog RowTower.forward RowTower.back false`: the GF320 product reducer over the
+  same tower tables.
+
+`emit-evm-probes --row-binary [--wide|--256] <tape>...` instead emits every page of each
+`RowBinary` tape into `<tape>.pages/`.
 -/
 
 open Dreggference.Evm
@@ -43,7 +50,9 @@ def probes : List (String × EvmProg) :=
    ("ExitSignPair20", ExitSignPair.prog 20 anvilFirstCreate),
    ("ExitVault", ExitVault.prog exitAir exitPcs),
    ("QuoteTestToken", QuoteTestToken.prog),
-   ("ReceiptParts", ReceiptParts.prog)]
+   ("ReceiptParts", ReceiptParts.prog),
+   ("RowTower", RowTower.program),
+   ("P3Products", P3Products.prog RowTower.forward RowTower.back false)]
 
 def emitProbe (outDir : System.FilePath) (name : String) (prog : EvmProg) : IO Unit := do
   let code ← match prog.compile with
@@ -58,6 +67,8 @@ end Dreggference.Evm.ProbeEmit
 
 open Dreggference.Evm.ProbeEmit in
 def main (args : List String) : IO Unit := do
+  if let "--row-binary" :: tapes := args then
+    return ← RowBinary.emitTapes tapes
   let some dir := args.head? | throw (IO.userError "usage: emit-evm-probes <outDir>")
   IO.FS.createDirAll dir
   for (name, prog) in probes do
