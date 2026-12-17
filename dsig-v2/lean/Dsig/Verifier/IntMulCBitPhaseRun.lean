@@ -13,6 +13,10 @@ and the mask value as the receiver holds them.
   the second batch's token does, on any challenges.
 * `batch_d_le`, `b2_d_ge`: a batch only draws, so the second batch ends at least `kb + n`
   challenges after `t3`.
+* `lensH_true`, `final_runs`: the lengths `Plan.finalCheck` checks hold of every run, so the
+  last step accepts and hands over `finalAt t3` (segment value, mask value, `θ ++ ρ_w`,
+  `θ ++ ρ_m`).
+* `resFn_eq`: `receive`'s last four steps append exactly those four values.
 -/
 
 namespace Dsig.Verifier.IntMulCBitPhaseRun
@@ -356,6 +360,232 @@ theorem maskCheck_runs (o6 : (((LeafC F × F) × List F) × F) × List F × F)
 
 end Steps
 
+/-! ## The last step: the lengths and the evaluation claims -/
+
+section Final
+
+variable (env)
+
+/-- The two evaluation claims the receiver hands over: segment value, mask value, `θ ++ ρ_w`,
+`θ ++ ρ_m`. -/
+noncomputable def finalAt (t3 : Tok env) : Final F :=
+  (svv env t3, mvv env t3, thv env t3 ++ rwv env t3, thv env t3 ++ rmv env t3)
+
+end Final
+
+section FinalLens
+
+variable (hW : WordsOk env.w) (seg : Nat → BitVec 64) (mbit : Nat → Bool) (t3 : Tok env)
+  (h : SS env ≤ t3.s.length) (hL : t3.s.length < 2 ^ 40)
+  (hN : t3.d + ((decode env.w).kb + (decode env.w).n) ≤ env.ch.length)
+  (cap : Nat) (hcap : cap ≤ 2 ^ 40) (bt bt1 : BT F)
+  (hbt : encBT cap (decode env.w).d0 (decode env.w).n (2 * (decode env.w).G) (decode env.w).D0 (decode env.w).D0 t3 bt)
+  (hbt1 : encBT cap (decode env.w).d1 (decode env.w).n (decode env.w).K (decode env.w).D1 (decode env.w).D1 (b2Fn env t3) bt1)
+  (hLb : (b2Fn env t3).s.length < 2 ^ 39)
+  (hNm : (b2Fn env t3).d + 7 + (decode env.w).m + (decode env.w).mm ≤ env.ch.length)
+include hW h hL hN hcap hbt hbt1 hLb hNm
+
+/-- **The lengths the last step checks hold** of every run: the batches' points, `γ`, `r2`, the
+run points, `θ`, `ρ_w` and `ρ_m` have the lengths `Plan.lensH` asks for. -/
+theorem lensH_true : (decode env.w).lensH seg env.g env.basis mbit (bitOutAt env t3 bt bt1) = true := by
+  have hN8 := hN8 hW t3 h hL hN
+  obtain ⟨_, _, hx1, _, hl1⟩ := id hbt1
+  obtain ⟨_, _, hx0, _, hl0⟩ := id hbt
+  have hp1 : bt1.1.length = (decode env.w).n + (decode env.w).D1 := by rw [hx1, vec_length]
+  have hp0 : bt.1.length = (decode env.w).n + (decode env.w).D0 := by rw [hx0, vec_length]
+  have hk1 : ∀ k, k < (decode env.w).K → (bt1.2.2 k).1.length = (decode env.w).n + (decode env.w).d1 k := fun k hk => by
+    rw [(hl1 k hk (le_maxDepth _ _ _ hk)).2, vec_length]
+  have hk0 : ∀ t, t < 2 * (decode env.w).G → (bt.2.2 t).1.length = (decode env.w).n + (decode env.w).d0 t := fun t ht => by
+    rw [(hl0 t ht (le_maxDepth _ _ _ ht)).2, vec_length]
+  have hgam : (gam env t3).length = (decode env.w).kb := vec_length _ _ _
+  have hr2 := r2v_length hW t3 h hL hN8
+  have hth := thv_length hW t3 (by omega) (by omega)
+  have hrw := rwv_length hW t3 (by omega) (by omega)
+  have hrm := rmv_length hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
+  have hY : (decode env.w).okY (bt1, colOutAt env t3 bt) = true := by
+    simp only [Plan.okY, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, List.mem_range]
+    refine ⟨⟨⟨hp1, fun k hk => hk1 k hk⟩, ⟨hp0, fun g hg => ⟨?_, ?_⟩⟩⟩, ⟨hgam, hr2⟩⟩
+    · show (bt.2.2 (2 * g)).1.length = _
+      rw [hk0 _ (by omega)]
+      unfold Plan.d0; simp only [show 2 * g % 2 = 0 by omega, ite_true, show 2 * g / 2 = g by omega]
+    · show (bt.2.2 (2 * g + 1)).1.length = _
+      rw [hk0 _ (by omega)]
+      unfold Plan.d0; simp only [show (2 * g + 1) % 2 = 1 by omega, show (2 * g + 1) / 2 = g by omega]; rfl
+  have hA : ((decode env.w).segRuns env.g).ptsOK ((decode env.w).words seg) (bt1, colOutAt env t3 bt) = true := by
+    simp only [Runs.ptsOK, List.all_eq_true, List.mem_range, decide_eq_true_eq]
+    intro ρ hρ
+    obtain ⟨hg, hr⟩ : ((decode env.w).runOf ρ).1 < (decode env.w).G ∧
+        ((decode env.w).runOf ρ).2 < (decode env.w).Mg ((decode env.w).runOf ρ).1 :=
+      blockOf_lt (decode env.w).Mg (decode env.w).G ρ (by exact hρ)
+    show ((decode env.w).segPts (bt1, colOutAt env t3 bt) ((decode env.w).runOf ρ).1 ((decode env.w).runOf ρ).2).length
+      = (decode env.w).n
+    generalize ((decode env.w).runOf ρ).1 = g at hg hr
+    generalize ((decode env.w).runOf ρ).2 = r at hr
+    unfold Plan.segPts
+    split
+    next hlt =>
+      split
+      · have hk : (decode env.w).kOff g + r / 2 < (decode env.w).K := blockOff_lt (decode env.w).Kg hg (by
+          unfold Plan.Kg; omega)
+        show (List.take _ (bt1.2.2 _).1).length = _
+        rw [List.length_take, hk1 _ hk]; omega
+      · exact hr2
+    next =>
+      show (List.take _ (bt.2.2 (2 * g + 1)).1).length = _
+      rw [List.length_take, hk0 _ (by omega)]; omega
+  have hB : ((decode env.w).maskRuns env.basis).ptsOK ((decode env.w).maskWords mbit) (bt1, colOutAt env t3 bt) = true := by
+    simp only [Runs.ptsOK, List.all_eq_true, List.mem_range, decide_eq_true_eq]
+    intro ρ _; rfl
+  unfold Plan.lensH bitOutAt
+  simp only [okP, hY, hA, hB, hth, hrw, hrm, Bool.and_true, decide_true]
+
+end FinalLens
+
+local infixl:65 " ⊟ " => IntMulC.Ops.sub
+
+section ResDefs
+
+variable (env)
+
+/-- The receiver's result after the mask check: the segment value, the mask value, `θ ++ ρ_w`,
+`θ ++ ρ_m`, read back from where `receive` left them. -/
+noncomputable def resFn (t3 : Tok env) : Tok env :=
+  let t30 := IntMulC.Ops.push (bT29 env t3)
+    (IntMulC.Ops.get (bT29 env t3) (IntMulC.Ops.len (H := Model env) (bT21 env t3)) : Model env)
+  let t31 := IntMulC.Ops.push t30 (IntMulC.Ops.get t30 (IntMulC.Ops.len (H := Model env) (bT26 env t3)) : Model env)
+  let t32 := IntMulC.pushAll (H := Model env) t31 (6 + IntMulC.mOf (Model env)) fun t' q =>
+    if q < 6 then IntMulC.Ops.get t' (IntMulC.Ops.len (H := Model env) (bT17 env t3) + q)
+    else IntMulC.Ops.get t' (IntMulC.Ops.len (H := Model env) (bT20 env t3) + (q - 6))
+  IntMulC.pushAll (H := Model env) t32 (6 + IntMulC.depth (5 * IntMulC.lbTot (Model env))) fun t' q =>
+    if q < 6 then IntMulC.Ops.get t' (IntMulC.Ops.len (H := Model env) (bT17 env t3) + q)
+    else IntMulC.Ops.get t' (IntMulC.Ops.len (H := Model env) (bT25 env t3) + (q - 6))
+
+end ResDefs
+
+theorem getD_split (A B : List F) (l : List F) (hl : A ++ B <+: l) (k : Nat) (hk : k < B.length) :
+    l.getD (A.length + k) zero = B.getD k zero := by
+  rw [getD_pre hl (by simp; omega), getD_mid]
+
+theorem res_read (P l : List F) (hp : P <+: l) (a b : Nat) (θ ρ : List F) (hθl : θ.length = 6)
+    (hθ : ∀ q, q < 6 → P.getD (a + q) zero = θ.getD q zero)
+    (hρ : ∀ q, q < ρ.length → P.getD (b + q) zero = ρ.getD q zero)
+    (ha : a + 6 ≤ P.length) (hb : b + ρ.length ≤ P.length) (hP : P.length < 2 ^ 41) (q : Nat) (hq : q < 6 + ρ.length) :
+    (if UInt64.ofNat q < 6 then l.getD (UInt64.ofNat a + UInt64.ofNat q).toNat zero
+      else l.getD (UInt64.ofNat b + (UInt64.ofNat q - 6)).toNat zero) = (θ ++ ρ).getD q zero := by
+  by_cases hq6 : q < 6
+  · have hc : UInt64.ofNat q < 6 := by
+      rw [UInt64.lt_iff_toNat_lt, u_ofNat (by omega)]; exact hq6
+    rw [ite_eq_left hc, ← UInt64.ofNat_add, u_ofNat (by omega), getD_pre hp (by omega), hθ q hq6,
+      getD_left _ _ _ (by omega)]
+  · have hc : ¬ UInt64.ofNat q < 6 := by
+      rw [UInt64.lt_iff_toNat_lt, u_ofNat (by omega)]; exact hq6
+    rw [ite_eq_right hc, show (6 : UInt64) = UInt64.ofNat 6 from rfl, ← UInt64.ofNat_sub (by omega), ← UInt64.ofNat_add, u_ofNat (by omega), getD_pre hp (by omega),
+      hρ _ (by omega), show q = θ.length + (q - 6) by omega, getD_mid]
+    congr 1; omega
+
+section Res
+
+variable (hW : WordsOk env.w) (seg : Nat → BitVec 64) (mbit : Nat → Bool) (t3 : Tok env)
+  (h : SS env ≤ t3.s.length) (hL : t3.s.length < 2 ^ 40)
+  (hN : t3.d + ((decode env.w).kb + (decode env.w).n) ≤ env.ch.length)
+  (cap : Nat) (hcap : cap ≤ 2 ^ 40) (bt bt1 : BT F)
+  (hbt : encBT cap (decode env.w).d0 (decode env.w).n (2 * (decode env.w).G) (decode env.w).D0 (decode env.w).D0 t3 bt)
+  (hbt1 : encBT cap (decode env.w).d1 (decode env.w).n (decode env.w).K (decode env.w).D1 (decode env.w).D1 (b2Fn env t3) bt1)
+  (hLb : (b2Fn env t3).s.length < 2 ^ 39)
+  (hNm : (b2Fn env t3).d + 7 + (decode env.w).m + (decode env.w).mm ≤ env.ch.length)
+include hW h hL hN hcap hbt hbt1 hLb hNm
+
+/-- The last step hands over the evaluation claims: `Plan.finalCheck` accepts the bit phase's
+output (`lensH_true`) and leaves `finalAt t3`. -/
+theorem final_runs (inA : BitC F → Bool) :
+    RunsAt (Red.step 0 ((decode env.w).finalCheck seg env.g env.basis mbit) inA) (bT29 env t3) (bitOutAt env t3 bt bt1)
+      (bT29 env t3) (fun _ f => f = finalAt env t3) where
+  mono hok := hok
+  run _ := by
+    have hl := lensH_true hW seg mbit t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
+    refine ⟨by simp [Red.step, Plan.finalCheck, hl], fun b hb => ⟨rfl, ?_⟩⟩
+    simp only [Red.step, Plan.finalCheck, hl, ite_true, Option.some.injEq] at hb
+    rw [← hb]
+    rfl
+
+/-- **The result**: the receiver's last four steps append the segment value, the mask value,
+`θ ++ ρ_w` and `θ ++ ρ_m`, keeping the verdict and the challenges. -/
+theorem resFn_eq : resFn env t3 = St.mk ((bT29 env t3).s ++ [svv env t3, mvv env t3] ++ (thv env t3 ++ rwv env t3)
+    ++ (thv env t3 ++ rmv env t3)) (bT29 env t3).d (bT29 env t3).ok := by
+  have hm := m_le hW; have hmm := mm_le hW
+  have hL40 : (b2Fn env t3).s.length < 2 ^ 40 := by omega
+  have hNb : (b2Fn env t3).d + 7 + (decode env.w).m ≤ env.ch.length := by omega
+  have hth := thv_length hW t3 hL40 (by omega)
+  have hrw := rwv_length hW t3 hL40 hNb
+  have hrm := rmv_length hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
+  obtain ⟨L, hL29, _⟩ := bT29_eq hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm (fun _ => false)
+  obtain ⟨L', hs27, hl27, _, _⟩ := shape27 hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
+  have l22 := len22 hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNb
+  have p27 : (bT27 env t3).s <+: (bT29 env t3).s := by rw [hL29, List.append_assoc]; exact List.prefix_append _ _
+  have p22 : (bT22 env t3).s <+: (bT29 env t3).s := by rw [hs27] at p27; exact (List.prefix_append _ _).trans p27
+  have e22 := bT22_eq hW t3 hL40 hNb
+  have e21 := bT21_eq hW t3 hL40 hNb
+  have e18 := bT18_eq hW t3 hL40 (by omega)
+  have e20 := bT20_s hW t3 hL40 hNb
+  have e19 := bT19_eq hW t3 hL40 (by omega)
+  have e27 := bT27_eq hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
+  have e26 := bT26_eq hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
+  have l29 : (bT29 env t3).s.length ≤ (b2Fn env t3).s.length + 2 ^ 22 + 2 ^ 38 + 2 ^ 8 + 2 ^ 38 + 1 := by
+    rw [hL29, hs27]; simp only [List.length_append, List.length_singleton]; omega
+  -- where each read sits
+  have p18 : (bT17 env t3).s ++ thv env t3 <+: (bT29 env t3).s := by
+    refine List.IsPrefix.trans ?_ p22
+    rw [e22, e21, e20, e19, e18]; simp only [List.append_assoc]
+    exact (List.prefix_append_right_inj _).2 (List.prefix_append _ _)
+  have p21 : (bT20 env t3).s ++ rwv env t3 <+: (bT29 env t3).s := by
+    refine List.IsPrefix.trans ?_ p22
+    rw [e22, e21]; exact List.prefix_append _ _
+  have p22' : (bT21 env t3).s ++ [svv env t3] <+: (bT29 env t3).s := by have := p22; rw [e22] at this; exact this
+  have p26 : (bT25 env t3).s ++ rmv env t3 <+: (bT29 env t3).s := by
+    refine List.IsPrefix.trans ?_ p27
+    rw [e27, e26]; exact List.prefix_append _ _
+  have p27' : (bT26 env t3).s ++ [mvv env t3] <+: (bT29 env t3).s := by have := p27; rw [e27] at this; exact this
+  have g1 : (bT29 env t3).s.getD (bT21 env t3).s.length zero = svv env t3 := by
+    rw [← Nat.add_zero (bT21 env t3).s.length, getD_split _ _ _ p22' 0 (by simp)]; rfl
+  have g2 : (bT29 env t3).s.getD (bT26 env t3).s.length zero = mvv env t3 := by
+    rw [← Nat.add_zero (bT26 env t3).s.length, getD_split _ _ _ p27' 0 (by simp)]; rfl
+  have b21 := p22'.length_le; have b26 := p27'.length_le; have b18 := p18.length_le; have b20 := p21.length_le
+  have b25 := p26.length_le
+  simp only [List.length_append, List.length_singleton] at b21 b26 b18 b20 b25
+  unfold resFn
+  dsimp only
+  rw [push_def, get_def, len_def, u_ofNat (by omega), g1, push_def, get_def, len_def, u_ofNat (by omega),
+    getD_left _ _ _ (by omega), g2, mOf_eq (env := env), mm_eq hW]
+  dsimp only
+  rw [pushAll_eq (St.mk ((bT29 env t3).s ++ [svv env t3] ++ [mvv env t3]) (bT29 env t3).d (bT29 env t3).ok) _ _
+    (fun q => (thv env t3 ++ rwv env t3).getD q zero) ?h1]
+  case h1 =>
+    intro q hq
+    rw [show (6 : UInt64) = UInt64.ofNat 6 from rfl, ← UInt64.ofNat_add, u_ofNat (by omega)] at hq
+    simp only [get_def, len_def]
+    exact res_read (bT29 env t3).s _ (by simp only [List.append_assoc]; exact List.prefix_append _ _) _ _ _ _ hth
+      (fun q hq => by rw [← hth] at hq; exact getD_split _ _ _ p18 q hq)
+      (fun q hq => getD_split _ _ _ p21 q hq) (by omega) (by omega) (by omega) q (by omega)
+  have h6m : (6 + UInt64.ofNat (decode env.w).m).toNat = 6 + (decode env.w).m := by
+    rw [show (6 : UInt64) = UInt64.ofNat 6 from rfl, ← UInt64.ofNat_add, u_ofNat (by omega)]
+  have h6mm : (6 + UInt64.ofNat (decode env.w).mm).toNat = 6 + (decode env.w).mm := by
+    rw [show (6 : UInt64) = UInt64.ofNat 6 from rfl, ← UInt64.ofNat_add, u_ofNat (by omega)]
+  dsimp only
+  rw [h6m, show 6 + (decode env.w).m = (thv env t3 ++ rwv env t3).length by simp [hth, hrw], map_getD_range]
+  rw [pushAll_eq _ _ _ (fun q => (thv env t3 ++ rmv env t3).getD q zero) ?h2]
+  case h2 =>
+    intro q hq
+    rw [h6mm] at hq
+    simp only [get_def, len_def]
+    exact res_read (bT29 env t3).s _ (by simp only [List.append_assoc]; exact List.prefix_append _ _) _ _ _ _ hth
+      (fun q hq => by rw [← hth] at hq; exact getD_split _ _ _ p18 q hq)
+      (fun q hq => getD_split _ _ _ p26 q hq) (by omega) (by omega) (by omega) q (by omega)
+  dsimp only
+  rw [h6mm, show 6 + (decode env.w).mm = (thv env t3 ++ rmv env t3).length by simp [hth, hrm], map_getD_range]
+  simp only [List.append_assoc, List.cons_append, List.nil_append]
+
+end Res
+
 theorem bitPhase_N (seg : Nat → BitVec 64) (gen : F) (basis : Nat → F) (mbit : Nat → Bool) :
     ((decode env.w).bitPhase seg gen basis mbit).N = 7 + (decode env.w).m + (decode env.w).mm := by
   have e1 : ((decode env.w).words seg).m = (decode env.w).m := rfl
@@ -417,4 +647,5 @@ theorem bit_runs (hW : WordsOk env.w) (seg : Nat → BitVec 64) (mbit : Nat → 
 end Dsig.Verifier.IntMulCBitPhaseRun
 
 #assert_std_axioms Dsig.Verifier.IntMulCBitPhaseRun.bit_runs Dsig.Verifier.IntMulCBitPhaseRun.bT29_mono
-  Dsig.Verifier.IntMulCBitPhaseRun.b2_d_ge
+  Dsig.Verifier.IntMulCBitPhaseRun.b2_d_ge Dsig.Verifier.IntMulCBitPhaseRun.lensH_true
+  Dsig.Verifier.IntMulCBitPhaseRun.final_runs Dsig.Verifier.IntMulCBitPhaseRun.resFn_eq
