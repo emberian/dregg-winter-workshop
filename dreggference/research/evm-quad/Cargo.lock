@@ -60,6 +60,7 @@ dependencies = [
  "dsig-piop",
  "dsig-ring-switch",
  "dsig-twist",
+ "lean-c-link",
 ]
 
 [[package]]
@@ -85,6 +86,10 @@ dependencies = [
  "dsig-field",
  "dsig-slab",
 ]
+
+[[package]]
+name = "lean-c-link"
+version = "0.1.0"
 
 [[package]]
 name = "libc"

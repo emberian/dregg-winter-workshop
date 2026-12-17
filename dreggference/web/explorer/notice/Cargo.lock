@@ -90,6 +90,7 @@ dependencies = [
  "dsig-piop",
  "dsig-ring-switch",
  "dsig-twist",
+ "lean-c-link",
 ]
 
 [[package]]

@@ -291,7 +291,7 @@ runtime-mem	panzk-zkvm	lib	-	pinned_tab_step_circuit_loads default_pinned_tab_ci
 lv-opening	dsig-binfield	lib	-	pcs::verify_kat::binpcs_verify_kat_file_is_current	light	-	--exact
 lv-opening	dsig-slab	test:uniform_zk_byte_verify_kat	-	uniform_zk_byte_verify_kat_file_is_current	light	-	--exact
 lv-opening	dsig-field	lib	-	duplex::tests::duplex_kat_file_is_current	light	-	--exact
-leanverifier	dsig-slab	lib	lean-wiring	wiring_lean::tests:: compiled_lean_weight_and_target_match	light	-	-
+leanverifier	dsig-slab	lib	-	wiring:: wiring_lean::	light	-	-
 svmexec-lanes	panzk-zkvm	test:checked_lanes	-	sixteen_checked_lanes	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 evmlift-trie	dreggference-sdk	test:evm_plain_transfer	-	mainnet_plain_transfers	light	-	--nocapture
 semvm-shrink	panzk-zkvm	lib	-	sem_vm::tests::book_region_encodings_expand_to_the_canonical_systems sem_vm::tests::every_emitted_book_loads	light	-	-

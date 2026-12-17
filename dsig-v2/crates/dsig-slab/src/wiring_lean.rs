@@ -1,5 +1,20 @@
-//! The wiring sums computed by the Lean definition compiled to C
-//! (`dsig-v2/lean/Dsig/Verifier/WiringC.lean`, linked by `build.rs`).
+//! The wiring verifier's evaluator: the Lean definition compiled to C
+//! (`dsig-v2/lean/Dsig/Verifier/WiringC.lean`, linked by `build.rs`). [`Wiring`]'s receiver draws
+//! its `mu` challenges from [`Arena::mu`] and checks the target ([`Arena::target`]) and every
+//! touched block's `W~` ([`Arena::weight`]) through it; a failed evaluation is a refusal.
+//! `Dsig.Verifier.WiringCEval` proves the compiled `muOf`, target and weight equal to
+//! `Dsig.Verifier.WiringSpec`'s for words that satisfy `WordsOk` and decode to a wiring with `ok`
+//! (`Wiring::check_evaluable` and `validate_bounds` check those in Rust).
+//!
+//! What binds the words to the transcript today: the receiver absorbs
+//! `Wiring::bind_explicit`'s byte string of the nine lists (the flat lists' bytes for a flat
+//! wiring; for a generated one, the 32-byte statement key from which it derives the lists), and
+//! the evaluator reads [`words`], built by Rust from the same `Wiring` value. Both are functions of
+//! that one value, but nothing proved relates the absorbed bytes to the evaluated words. The
+//! intended end is that the transcript absorbs exactly the words the evaluator reads, so that "it
+//! evaluates what it absorbed" holds by construction; that changes proof bytes and the semantic
+//! VM's child-verifier book (`panzk/lean/PanZk/Zkvm/TransparentWiring.lean`, `compactBytes`, and
+//! its fixture), and is that lane's change.
 //!
 //! The compiled code works on `u64` handles and on tokens of a scratch list. This module supplies
 //! the operations it calls (`sw_mul`, `sw_add`, `sw_zero`, `sw_one`, `sw_is_zero`, `sw_coord`,
@@ -11,8 +26,8 @@
 //!
 //! * `sw_mul`, `sw_add`: the product and the sum in `GF(2^320)` (a handle of an equal value
 //!   when an operand is zero: values never change, so any handle of the value will do);
-//!   `sw_zero`, `sw_one`: its constants; `sw_is_zero(h)`: true only when `h`'s value is zero (the
-//!   compiled code skips a product or a term then, which the model's `isZero_sound` covers);
+//!   `sw_zero`, `sw_one`: its constants; `sw_is_zero(h)`: whether `h`'s value is zero (the compiled
+//!   code skips a product then; the model's test is equality with zero, `mulz_def`);
 //!   `sw_coord(i)`: coordinate `i` of the point, zero past it; `sw_word(i)`: word `i`
 //!   of the statement ([`words`]), zero past it;
 //! * `sw_eq(b, n, i)`: `prod_{u < n} (bit u of i ? x_{b+u} : 1 + x_{b+u})`, coordinates past the
@@ -29,6 +44,7 @@ use dsig_binfield::poly::eq_table;
 use crate::wiring::Wiring;
 
 unsafe extern "C" {
+    #[cfg(test)]
     fn sw_strided_side(
         cx: u64, t: u64, rkb: u64, k: u64, rbb: u64, b: u64, wb: u64, n: u64, start: u64, stride: u64, count: u64, width: u64,
     ) -> u64;
@@ -302,6 +318,7 @@ unsafe extern "C" fn sw_get(cx: u64, t: u64, i: u64) -> u64 {
 /// `sum_{k < count} sum_{b < width} eq(r_k, k) eq(r_b, b) eq(rho, start + k stride + b)`
 /// (`Dsig.Verifier.WiringSums.stridedSide`), by the compiled `WiringC.stridedSide`; `None` when
 /// the point has more than 64 coordinates in `rho` or the evaluation failed.
+#[cfg(test)]
 pub(crate) fn strided_side(
     arena: &mut Arena,
     r_k: &[BinExt],

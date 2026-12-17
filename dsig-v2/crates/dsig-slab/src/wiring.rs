@@ -32,7 +32,7 @@
 //! Round messages are `[c0, c2]` of `g(X) = c0 + c1 X + c2 X^2`; in characteristic 2,
 //! `g(0) + g(1) = c1 + c2`, so `c1 = claim + c2`.
 
-use dsig_binfield::ext::{dot, mul_slice, pair_products_c02, scale_slice};
+use dsig_binfield::ext::{dot, pair_products_c02};
 use dsig_binfield::poly::{eq_at_index, eq_eval, eq_table, fold};
 use dsig_binfield::wire::{COUNT_BYTES, Reader, Writer};
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript};
@@ -41,7 +41,7 @@ use dsig_field::rng::XofRng;
 
 use crate::hidden::{Algebra, Coprocessor, HiddenShape, Plain, PublicHeader, Tx, verify_quad_rounds};
 use crate::layout::Layout;
-use crate::word_ops::{eq_inner_prefix, eq_prefix_sum};
+use crate::wiring_lean::{Arena, words};
 use crate::slab::{Claim, CoProver, CoVerifier, Bits};
 
 const LABEL: &[u8] = b"dsig-spine/wiring";
@@ -292,21 +292,6 @@ impl EqWeights {
     fn at(&self, i: usize) -> BinExt {
         self.lo[i & ((1 << self.lo_vars) - 1)] * self.hi[i >> self.lo_vars]
     }
-
-    /// Fill `dst` with `self.at(start + k)` for `k in 0..dst.len()` using vectorized `scale_slice`.
-    fn fill_range(&self, start: usize, dst: &mut [BinExt]) {
-        let lo_len = 1usize << self.lo_vars;
-        let lo_mask = lo_len - 1;
-        let mut off = 0usize;
-        while off < dst.len() {
-            let idx = start + off;
-            let lo_i = idx & lo_mask;
-            let hi_i = idx >> self.lo_vars;
-            let take = (lo_len - lo_i).min(dst.len() - off);
-            scale_slice(self.hi[hi_i], &self.lo[lo_i..lo_i + take], &mut dst[off..off + take]);
-            off += take;
-        }
-    }
 }
 
 #[inline]
@@ -322,286 +307,6 @@ fn eq_at_index_safe(r: &[BinExt], idx: usize) -> BinExt {
         return BinExt::ZERO;
     }
     eq_at_index(r, idx)
-}
-
-/// Exact carry automaton over `b in 0..width` (`1 <= width <= 2^B`, `B = r_b.len() = rho_lo.len()`,
-/// `0 <= lo < 2^B`), returning `[dp0, dp1]` where:
-/// `dp[c] = sum_{0 <= b < width : ((lo + b) >> B) == c} eq(r_b, b) * eq(rho_lo, (lo + b) & (2^B - 1))`.
-fn eval_bit_run_dp(r_b: &[BinExt], width: usize, rho_lo: &[BinExt], lo: usize) -> [BinExt; 2] {
-    let b_vars = r_b.len();
-    debug_assert_eq!(b_vars, rho_lo.len());
-    if width == 0 {
-        return [BinExt::ZERO; 2];
-    }
-    if b_vars == 0 {
-        debug_assert_eq!(width, 1);
-        debug_assert_eq!(lo, 0);
-        return [BinExt::ONE, BinExt::ZERO];
-    }
-    if lo == 0 {
-        return [eq_inner_prefix(r_b, rho_lo, width), BinExt::ZERO];
-    }
-    if b_vars < usize::BITS as usize && width == (1usize << b_vars) {
-        let mut dp = [BinExt::ONE, BinExt::ZERO];
-        for j in 0..b_vars {
-            let lj = (lo >> j) & 1;
-            let (r0, r1) = (BinExt::ONE ^ r_b[j], r_b[j]);
-            let (w0, w1) = (BinExt::ONE ^ rho_lo[j], rho_lo[j]);
-            let wt = [[r0 * w0, r0 * w1], [r1 * w0, r1 * w1]];
-            let mut next = [BinExt::ZERO; 2];
-            for (c, &v) in dp.iter().enumerate() {
-                if v == BinExt::ZERO {
-                    continue;
-                }
-                let s0 = lj + c;
-                next[s0 >> 1] ^= v * wt[0][s0 & 1];
-                let s1 = s0 + 1;
-                next[s1 >> 1] ^= v * wt[1][s1 & 1];
-            }
-            dp = next;
-        }
-        return dp;
-    }
-    let mut dp_lt = [BinExt::ZERO; 2];
-    let mut dp_ge = [BinExt::ONE, BinExt::ZERO];
-    for j in 0..b_vars {
-        let lj = (lo >> j) & 1;
-        let wj = (width >> j) & 1;
-        let (r0, r1) = (BinExt::ONE ^ r_b[j], r_b[j]);
-        let (w0, w1) = (BinExt::ONE ^ rho_lo[j], rho_lo[j]);
-        let wt = [[r0 * w0, r0 * w1], [r1 * w0, r1 * w1]];
-        let mut next_lt = [BinExt::ZERO; 2];
-        let mut next_ge = [BinExt::ZERO; 2];
-        for c in 0..2 {
-            let v_lt = dp_lt[c];
-            let v_ge = dp_ge[c];
-            if v_lt == BinExt::ZERO && v_ge == BinExt::ZERO {
-                continue;
-            }
-            let s0 = lj + c;
-            let s1 = s0 + 1;
-            if wj == 1 {
-                let v_both = v_lt ^ v_ge;
-                if v_both != BinExt::ZERO {
-                    next_lt[s0 >> 1] ^= v_both * wt[0][s0 & 1];
-                }
-                if v_lt != BinExt::ZERO {
-                    next_lt[s1 >> 1] ^= v_lt * wt[1][s1 & 1];
-                }
-                if v_ge != BinExt::ZERO {
-                    next_ge[s1 >> 1] ^= v_ge * wt[1][s1 & 1];
-                }
-            } else {
-                if v_lt != BinExt::ZERO {
-                    next_lt[s0 >> 1] ^= v_lt * wt[0][s0 & 1];
-                }
-                if v_ge != BinExt::ZERO {
-                    next_ge[s0 >> 1] ^= v_ge * wt[0][s0 & 1];
-                }
-                let v_both = v_lt ^ v_ge;
-                if v_both != BinExt::ZERO {
-                    next_ge[s1 >> 1] ^= v_both * wt[1][s1 & 1];
-                }
-            }
-        }
-        dp_lt = next_lt;
-        dp_ge = next_ge;
-    }
-    dp_lt
-}
-
-/// Exact carry-automaton evaluation of
-/// `sum_{d = 0..init_dp.len()} init_dp[d] * sum_{k = 0..count} eq(r_k, k) * eq(rho_hi, base_hi + d + k * stride_hi)`.
-/// Runs in `O(s_odd * log(count))` when `stride_hi = s_odd * 2^tz` has manageable `s_odd`, and falls
-/// back cleanly to a direct `O(count)` sum for pathological huge odd strides.
-fn eval_affine_sum(
-    r_k: &[BinExt],
-    count: usize,
-    rho_hi: &[BinExt],
-    base_hi: usize,
-    stride_hi: usize,
-    init_dp: &[BinExt],
-) -> BinExt {
-    if count == 0 || init_dp.iter().all(|&v| v == BinExt::ZERO) {
-        return BinExt::ZERO;
-    }
-    let k_vars = r_k.len();
-    if count == 1 || stride_hi == 0 {
-        let mut s = BinExt::ZERO;
-        for (d, &v) in init_dp.iter().enumerate() {
-            if v != BinExt::ZERO {
-                s ^= v * eq_at_index_safe(rho_hi, base_hi + d);
-            }
-        }
-        return if count == 1 { s } else { eq_prefix_sum(r_k, count) * s };
-    }
-
-    let tz = stride_hi.trailing_zeros() as usize;
-    let s_odd = stride_hi >> tz;
-    // Direct fallback if `s_odd` is too wide for the carry automaton to beat a linear scan.
-    if tz >= rho_hi.len() || k_vars > rho_hi.len() - tz || (s_odd > 256 && s_odd > count / 4) {
-        let ek = EqWeights::new(r_k);
-        let h = rho_hi.len() / 2;
-        let lo_mask = (1usize << h) - 1;
-        let (lo, hi) = (eq_table(&rho_hi[..h]), eq_table(&rho_hi[h..]));
-        let mut acc = BinExt::ZERO;
-        for k in 0..count {
-            let mut inner = BinExt::ZERO;
-            let pos0 = base_hi + k * stride_hi;
-            for (d, &v) in init_dp.iter().enumerate() {
-                if v != BinExt::ZERO {
-                    let pos = pos0 + d;
-                    inner ^= v * lo[pos & lo_mask] * hi[pos >> h];
-                }
-            }
-            acc ^= ek.at(k) * inner;
-        }
-        return acc;
-    }
-
-    // Factor out the `tz` low bits untouched by `k * (s_odd << tz)`.
-    let (base_sub, rho_sub, sub_dp) = if tz == 0 {
-        (base_hi, rho_hi, init_dp.to_vec())
-    } else {
-        let low_mask = (1usize << tz) - 1;
-        let base_shifted = base_hi >> tz;
-        let max_carry = ((base_hi + init_dp.len() - 1) >> tz) - base_shifted;
-        let mut folded = vec![BinExt::ZERO; max_carry + 1];
-        for (d, &v) in init_dp.iter().enumerate() {
-            if v != BinExt::ZERO {
-                let bd = base_hi + d;
-                let carry = (bd >> tz) - base_shifted;
-                folded[carry] ^= v * eq_at_index_safe(&rho_hi[..tz], bd & low_mask);
-            }
-        }
-        (base_shifted, &rho_hi[tz..], folded)
-    };
-
-    let hi_base = base_sub >> k_vars;
-    let rho_tail = &rho_sub[k_vars..];
-
-    if k_vars < usize::BITS as usize && count == (1usize << k_vars) {
-        let mut dp = sub_dp;
-        for k in 0..k_vars {
-            let bk = (base_sub >> k) & 1;
-            let (r0, r1) = (BinExt::ONE ^ r_k[k], r_k[k]);
-            let (w0, w1) = (BinExt::ONE ^ rho_sub[k], rho_sub[k]);
-            let wt = [[r0 * w0, r0 * w1], [r1 * w0, r1 * w1]];
-            let next_len = ((1 + (dp.len() - 1) + s_odd) >> 1) + 1;
-            let mut next_dp = vec![BinExt::ZERO; next_len];
-            for (c, &v) in dp.iter().enumerate() {
-                if v == BinExt::ZERO {
-                    continue;
-                }
-                let s0 = bk + c;
-                next_dp[s0 >> 1] ^= v * wt[0][s0 & 1];
-                let s1 = s0 + s_odd;
-                next_dp[s1 >> 1] ^= v * wt[1][s1 & 1];
-            }
-            dp = next_dp;
-        }
-        let mut acc = BinExt::ZERO;
-        for (c, &v) in dp.iter().enumerate() {
-            if v != BinExt::ZERO {
-                acc ^= v * eq_at_index_safe(rho_tail, hi_base + c);
-            }
-        }
-        return acc;
-    }
-
-    let mut dp_lt = vec![BinExt::ZERO; sub_dp.len()];
-    let mut dp_ge = sub_dp;
-    for k in 0..k_vars {
-        let bk = (base_sub >> k) & 1;
-        let ck = (count >> k) & 1;
-        let (r0, r1) = (BinExt::ONE ^ r_k[k], r_k[k]);
-        let (w0, w1) = (BinExt::ONE ^ rho_sub[k], rho_sub[k]);
-        let wt = [[r0 * w0, r0 * w1], [r1 * w0, r1 * w1]];
-        let next_len = ((1 + (dp_lt.len() - 1) + s_odd) >> 1) + 1;
-        let mut next_lt = vec![BinExt::ZERO; next_len];
-        let mut next_ge = vec![BinExt::ZERO; next_len];
-        for c in 0..dp_lt.len() {
-            let v_lt = dp_lt[c];
-            let v_ge = dp_ge[c];
-            if v_lt == BinExt::ZERO && v_ge == BinExt::ZERO {
-                continue;
-            }
-            let s0 = bk + c;
-            let s1 = s0 + s_odd;
-            if ck == 1 {
-                let v_both = v_lt ^ v_ge;
-                if v_both != BinExt::ZERO {
-                    next_lt[s0 >> 1] ^= v_both * wt[0][s0 & 1];
-                }
-                if v_lt != BinExt::ZERO {
-                    next_lt[s1 >> 1] ^= v_lt * wt[1][s1 & 1];
-                }
-                if v_ge != BinExt::ZERO {
-                    next_ge[s1 >> 1] ^= v_ge * wt[1][s1 & 1];
-                }
-            } else {
-                if v_lt != BinExt::ZERO {
-                    next_lt[s0 >> 1] ^= v_lt * wt[0][s0 & 1];
-                }
-                if v_ge != BinExt::ZERO {
-                    next_ge[s0 >> 1] ^= v_ge * wt[0][s0 & 1];
-                }
-                let v_both = v_lt ^ v_ge;
-                if v_both != BinExt::ZERO {
-                    next_ge[s1 >> 1] ^= v_both * wt[1][s1 & 1];
-                }
-            }
-        }
-        dp_lt = next_lt;
-        dp_ge = next_ge;
-    }
-    let mut acc = BinExt::ZERO;
-    for (c, &v) in dp_lt.iter().enumerate() {
-        if v != BinExt::ZERO {
-            acc ^= v * eq_at_index_safe(rho_tail, hi_base + c);
-        }
-    }
-    acc
-}
-
-/// Evaluate `sum_{k=0..count} sum_{b=0..width} eq(r_k, k) * eq(r_b, b) * eq(rho, start + k * stride + b)`
-/// in closed-form sublinear time whenever `2^{r_b.len()} | stride` (all word/shout/intmul descriptors),
-/// falling back to a direct `O(count)` sum over `eval_bit_run_dp` otherwise.
-fn eval_strided_side(
-    r_k: &[BinExt],
-    count: usize,
-    r_b: &[BinExt],
-    width: usize,
-    rho: &[BinExt],
-    start: usize,
-    stride: usize,
-) -> BinExt {
-    if count == 0 || width == 0 {
-        return BinExt::ZERO;
-    }
-    let b_vars = r_b.len();
-    if b_vars <= rho.len() && (b_vars == 0 || (stride & ((1usize << b_vars) - 1)) == 0) {
-        let lo_mask = if b_vars == 0 { 0 } else { (1usize << b_vars) - 1 };
-        let init_dp = eval_bit_run_dp(r_b, width, &rho[..b_vars], start & lo_mask);
-        return eval_affine_sum(r_k, count, &rho[b_vars..], start >> b_vars, stride >> b_vars, &init_dp);
-    }
-    // General fallback when `stride` is not a multiple of `2^{b_vars}`.
-    let ek = EqWeights::new(r_k);
-    let eb = EqWeights::new(r_b);
-    let h = rho.len() / 2;
-    let lo_mask = (1usize << h) - 1;
-    let (lo, hi) = (eq_table(&rho[..h]), eq_table(&rho[h..]));
-    let mut acc = BinExt::ZERO;
-    for k in 0..count {
-        let base = start + k * stride;
-        let mut inner = BinExt::ZERO;
-        for b in 0..width {
-            let pos = base + b;
-            inner ^= eb.at(b) * lo[pos & lo_mask] * hi[pos >> h];
-        }
-        acc ^= ek.at(k) * inner;
-    }
-    acc
 }
 
 /// Sub-cube kind inside compact [`Wiring`] constraint indexing.
@@ -626,34 +331,12 @@ struct PlacedBlock {
     hi_scale: BinExt,
 }
 
-/// Challenge state returned by [`Wiring::weights`]: preserves exact legacy bit-level layout when
-/// only `equal`/`fixed` are populated, and uses aligned power-of-2 sub-cubes when compact word or
-/// strided descriptors are present.
+/// The prover's weights ([`Wiring::weights_for`]): the flat bit-level numbering when only
+/// `equal`/`fixed` are populated, else aligned power-of-2 sub-cubes for the compact descriptors.
 struct WiringChallenges {
     r: Vec<BinExt>,
     legacy_e: Option<EqWeights>,
     blocks: Vec<PlacedBlock>,
-}
-
-/// `bit_acc` XOR-only target accumulator for 64-bit word constants (0 field muls per word, 64 muls total).
-fn target_words_xor<I: Iterator<Item = (usize, u64)>>(
-    ek: &EqWeights,
-    eq_rb: &[BinExt],
-    iter: I,
-) -> BinExt {
-    let mut bit_acc = [BinExt::ZERO; 64];
-    for (k, mut c) in iter {
-        if c == 0 {
-            continue;
-        }
-        let e = ek.at(k);
-        while c != 0 {
-            let b = c.trailing_zeros() as usize;
-            bit_acc[b] ^= e;
-            c &= c - 1;
-        }
-    }
-    (0..64).fold(BinExt::ZERO, |acc, b| acc ^ (eq_rb[b] * bit_acc[b]))
 }
 
 #[inline]
@@ -673,7 +356,9 @@ impl Wiring {
             && self.fixed_word_slices.is_empty()
     }
 
-    /// Build aligned power-of-2 sub-cube placements (largest-first) for compact mode.
+    /// Build aligned power-of-2 sub-cube placements (largest-first) for compact mode. Prover code:
+    /// [`Self::for_each_weight_split`] numbers the constraints by it. The receiver's placement is
+    /// the compiled `WiringC.muOf` / `walk`; [`Self::weights_for`] refuses a disagreeing count.
     fn place_compact_blocks(&self) -> Result<(Vec<(BlockKind, usize, usize, usize, usize)>, usize), WiringError> {
         let mut items: Vec<(BlockKind, usize, usize, usize)> = Vec::new();
         if !self.equal.is_empty() {
@@ -739,374 +424,6 @@ impl Wiring {
         }
         let mu = cursor.max(1).checked_next_power_of_two().ok_or(WiringError::Position)?.trailing_zeros() as usize;
         Ok((placed, mu))
-    }
-
-    /// Evaluate `W~(rho)` in parallel (legacy SIMD bit-level path, or sublinear word/strided path).
-    fn eval_weight_at_rho(&self, ch: &WiringChallenges, rho: &[BinExt]) -> BinExt {
-        if let Some(e) = &ch.legacy_e {
-            return self.eval_weight_at_rho_legacy(e, rho);
-        }
-        const BATCH: usize = 64;
-        let r = &ch.r;
-        let need_word_tables = !self.word_copies.is_empty()
-            || !self.fixed_words.is_empty()
-            || !self.subword_copies.is_empty()
-            || !self.subword_fixed.is_empty();
-        let word_rho = &rho[6..];
-        let wh = word_rho.len() / 2;
-        let w_lo_mask = (1usize << wh) - 1;
-        let (w_lo, w_hi) = if need_word_tables {
-            (eq_table(&word_rho[..wh]), eq_table(&word_rho[wh..]))
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        let need_bit_tables = !self.equal.is_empty() || !self.fixed.is_empty();
-        let bh = rho.len() / 2;
-        let b_lo_mask = (1usize << bh) - 1;
-        let (b_lo, b_hi) = if need_bit_tables {
-            (eq_table(&rho[..bh]), eq_table(&rho[bh..]))
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        let eq_r6_rho6 = if r.len() >= 6 { eq_inner_prefix(&r[..6], &rho[..6], 64) } else { BinExt::ZERO };
-        // `eq(rho[6..], w)`, skipping the product when the high factor is zero: at a block's
-        // point the selector coordinates are 0 or 1, and every word outside the block has a zero
-        // high factor, so its terms are zero exactly.
-        let at_word = |w: usize| {
-            let hi = w_hi[w >> wh];
-            if hi == BinExt::ZERO { BinExt::ZERO } else { w_lo[w & w_lo_mask] * hi }
-        };
-        // `dp[0] eq(rho[6..], w) + dp[1] eq(rho[6..], w + 1)`: a run's weight from its bit DP.
-        let run_at = |dp: [BinExt; 2], w: usize| {
-            let a = at_word(w);
-            let mut v = if a == BinExt::ZERO { BinExt::ZERO } else { dp[0] * a };
-            if dp[1] != BinExt::ZERO {
-                let b = at_word(w + 1);
-                if b != BinExt::ZERO {
-                    v ^= dp[1] * b;
-                }
-            }
-            v
-        };
-
-        let mut total = BinExt::ZERO;
-        // A bit copied down a SIMD column has address lane + stride * wire.
-        // Lane contributes a constant factor; all lanes traversing the same
-        // wire run share the high-variable sum. Cache only within this rho.
-        // For width one, r_b is empty and r_k is determined solely by count.
-        let mut lane_eq = std::collections::HashMap::new();
-        let mut wire_sums = std::collections::HashMap::new();
-        let mut side = |count: usize, width: usize, start: usize, stride: usize| {
-            let bv = ceil_log2(width);
-            let r_k = &r[bv..bv + ceil_log2(count)];
-            let bits = stride.trailing_zeros() as usize;
-            if count < 2 || width != 1 || !stride.is_power_of_two() || bits < 3 || bits > rho.len().min(20) {
-                return eval_strided_side(r_k, count, &r[..bv], width, rho, start, stride);
-            }
-            let lane = lane_eq.entry(bits).or_insert_with(|| EqWeights::new(&rho[..bits]));
-            let base = start >> bits;
-            // Bound scratch on descriptors with mostly distinct bases.
-            if wire_sums.len() >= 4096 {
-                wire_sums.clear();
-            }
-            let sum = wire_sums.entry((bits, count, base)).or_insert_with(|| {
-                eval_affine_sum(r_k, count, &rho[bits..], base, 1, &[BinExt::ONE])
-            });
-            lane.at(start & (stride - 1)) * *sum
-        };
-        for blk in &ch.blocks {
-            if blk.hi_scale == BinExt::ZERO {
-                continue;
-            }
-            let r_b = &r[..blk.b_vars];
-            let r_k = &r[blk.b_vars..blk.vars];
-            let contrib = match blk.kind {
-                BlockKind::LegacyEqual => {
-                    let ek = EqWeights::new(r_k);
-                    let n_blk = self.equal.len().div_ceil(BATCH);
-                    par::fold_range(
-                        n_blk,
-                        8,
-                        || BinExt::ZERO,
-                        |acc, bi| {
-                            let start = bi * BATCH;
-                            let end = (start + BATCH).min(self.equal.len());
-                            let n = end - start;
-                            let mut e_buf = [BinExt::ZERO; BATCH];
-                            let mut p_lo = [BinExt::ZERO; BATCH];
-                            let mut p_hi = [BinExt::ZERO; BATCH];
-                            let mut q_lo = [BinExt::ZERO; BATCH];
-                            let mut q_hi = [BinExt::ZERO; BATCH];
-                            let mut at_p = [BinExt::ZERO; BATCH];
-                            let mut at_q = [BinExt::ZERO; BATCH];
-                            ek.fill_range(start, &mut e_buf[..n]);
-                            for (k, &(p, q)) in self.equal[start..end].iter().enumerate() {
-                                p_lo[k] = b_lo[p & b_lo_mask];
-                                p_hi[k] = b_hi[p >> bh];
-                                q_lo[k] = b_lo[q & b_lo_mask];
-                                q_hi[k] = b_hi[q >> bh];
-                            }
-                            mul_slice(&p_lo[..n], &p_hi[..n], &mut at_p[..n]);
-                            mul_slice(&q_lo[..n], &q_hi[..n], &mut at_q[..n]);
-                            for k in 0..n {
-                                at_p[k] ^= at_q[k];
-                            }
-                            acc ^ dot(&e_buf[..n], &at_p[..n])
-                        },
-                        |a, b| a ^ b,
-                    )
-                }
-                BlockKind::LegacyFixed => {
-                    let ek = EqWeights::new(r_k);
-                    let n_blk = self.fixed.len().div_ceil(BATCH);
-                    par::fold_range(
-                        n_blk,
-                        8,
-                        || BinExt::ZERO,
-                        |acc, bi| {
-                            let start = bi * BATCH;
-                            let end = (start + BATCH).min(self.fixed.len());
-                            let n = end - start;
-                            let mut e_buf = [BinExt::ZERO; BATCH];
-                            let mut p_lo = [BinExt::ZERO; BATCH];
-                            let mut p_hi = [BinExt::ZERO; BATCH];
-                            let mut at_p = [BinExt::ZERO; BATCH];
-                            ek.fill_range(start, &mut e_buf[..n]);
-                            for (k, &(p, _)) in self.fixed[start..end].iter().enumerate() {
-                                p_lo[k] = b_lo[p & b_lo_mask];
-                                p_hi[k] = b_hi[p >> bh];
-                            }
-                            mul_slice(&p_lo[..n], &p_hi[..n], &mut at_p[..n]);
-                            acc ^ dot(&e_buf[..n], &at_p[..n])
-                        },
-                        |a, b| a ^ b,
-                    )
-                }
-                BlockKind::WordCopies => {
-                    let ek = EqWeights::new(r_k);
-                    let n_blk = self.word_copies.len().div_ceil(BATCH);
-                    let sum = par::fold_range(
-                        n_blk,
-                        8,
-                        || BinExt::ZERO,
-                        |acc, bi| {
-                            let start = bi * BATCH;
-                            let end = (start + BATCH).min(self.word_copies.len());
-                            let n = end - start;
-                            let mut e_buf = [BinExt::ZERO; BATCH];
-                            let mut p_lo = [BinExt::ZERO; BATCH];
-                            let mut p_hi = [BinExt::ZERO; BATCH];
-                            let mut q_lo = [BinExt::ZERO; BATCH];
-                            let mut q_hi = [BinExt::ZERO; BATCH];
-                            let mut at_p = [BinExt::ZERO; BATCH];
-                            let mut at_q = [BinExt::ZERO; BATCH];
-                            ek.fill_range(start, &mut e_buf[..n]);
-                            for (k, &(wp, wq)) in self.word_copies[start..end].iter().enumerate() {
-                                p_lo[k] = w_lo[wp & w_lo_mask];
-                                p_hi[k] = w_hi[wp >> wh];
-                                q_lo[k] = w_lo[wq & w_lo_mask];
-                                q_hi[k] = w_hi[wq >> wh];
-                            }
-                            mul_slice(&p_lo[..n], &p_hi[..n], &mut at_p[..n]);
-                            mul_slice(&q_lo[..n], &q_hi[..n], &mut at_q[..n]);
-                            for k in 0..n {
-                                at_p[k] ^= at_q[k];
-                            }
-                            acc ^ dot(&e_buf[..n], &at_p[..n])
-                        },
-                        |a, b| a ^ b,
-                    );
-                    eq_r6_rho6 * sum
-                }
-                BlockKind::FixedWords => {
-                    let ek = EqWeights::new(r_k);
-                    let n_blk = self.fixed_words.len().div_ceil(BATCH);
-                    let sum = par::fold_range(
-                        n_blk,
-                        8,
-                        || BinExt::ZERO,
-                        |acc, bi| {
-                            let start = bi * BATCH;
-                            let end = (start + BATCH).min(self.fixed_words.len());
-                            let n = end - start;
-                            let mut e_buf = [BinExt::ZERO; BATCH];
-                            let mut p_lo = [BinExt::ZERO; BATCH];
-                            let mut p_hi = [BinExt::ZERO; BATCH];
-                            let mut at_p = [BinExt::ZERO; BATCH];
-                            ek.fill_range(start, &mut e_buf[..n]);
-                            for (k, &(wp, _)) in self.fixed_words[start..end].iter().enumerate() {
-                                p_lo[k] = w_lo[wp & w_lo_mask];
-                                p_hi[k] = w_hi[wp >> wh];
-                            }
-                            mul_slice(&p_lo[..n], &p_hi[..n], &mut at_p[..n]);
-                            acc ^ dot(&e_buf[..n], &at_p[..n])
-                        },
-                        |a, b| a ^ b,
-                    );
-                    eq_r6_rho6 * sum
-                }
-                BlockKind::SubwordCopies => {
-                    let ek = EqWeights::new(r_k);
-                    let mut dp_cache = vec![None::<[BinExt; 2]>; 64 * 65];
-                    for &(p, q, len) in &self.subword_copies {
-                        for pos in [p, q] {
-                            let off = pos & 63;
-                            let key = off * 65 + len as usize;
-                            if dp_cache[key].is_none() {
-                                dp_cache[key] = Some(eval_bit_run_dp(r_b, len as usize, &rho[..6], off));
-                            }
-                        }
-                    }
-                    let n_blk = self.subword_copies.len().div_ceil(BATCH);
-                    par::fold_range(
-                        n_blk,
-                        8,
-                        || BinExt::ZERO,
-                        |acc, bi| {
-                            let start = bi * BATCH;
-                            let end = (start + BATCH).min(self.subword_copies.len());
-                            let n = end - start;
-                            let mut e_buf = [BinExt::ZERO; BATCH];
-                            let mut v_buf = [BinExt::ZERO; BATCH];
-                            for (k, &(p, q, len)) in self.subword_copies[start..end].iter().enumerate() {
-                                let vp = run_at(dp_cache[(p & 63) * 65 + len as usize].unwrap(), p >> 6);
-                                let vq = run_at(dp_cache[(q & 63) * 65 + len as usize].unwrap(), q >> 6);
-                                v_buf[k] = vp ^ vq;
-                            }
-                            if v_buf[..n].iter().all(|&v| v == BinExt::ZERO) {
-                                return acc;
-                            }
-                            ek.fill_range(start, &mut e_buf[..n]);
-                            acc ^ dot(&e_buf[..n], &v_buf[..n])
-                        },
-                        |a, b| a ^ b,
-                    )
-                }
-                BlockKind::SubwordFixed => {
-                    let ek = EqWeights::new(r_k);
-                    let mut dp_cache = vec![None::<[BinExt; 2]>; 64 * 65];
-                    for &(p, _, len) in &self.subword_fixed {
-                        let off = p & 63;
-                        let key = off * 65 + len as usize;
-                        if dp_cache[key].is_none() {
-                            dp_cache[key] = Some(eval_bit_run_dp(r_b, len as usize, &rho[..6], off));
-                        }
-                    }
-                    let n_blk = self.subword_fixed.len().div_ceil(BATCH);
-                    par::fold_range(
-                        n_blk,
-                        8,
-                        || BinExt::ZERO,
-                        |acc, bi| {
-                            let start = bi * BATCH;
-                            let end = (start + BATCH).min(self.subword_fixed.len());
-                            let n = end - start;
-                            let mut e_buf = [BinExt::ZERO; BATCH];
-                            let mut v_buf = [BinExt::ZERO; BATCH];
-                            for (k, &(p, _, len)) in self.subword_fixed[start..end].iter().enumerate() {
-                                v_buf[k] = run_at(dp_cache[(p & 63) * 65 + len as usize].unwrap(), p >> 6);
-                            }
-                            if v_buf[..n].iter().all(|&v| v == BinExt::ZERO) {
-                                return acc;
-                            }
-                            ek.fill_range(start, &mut e_buf[..n]);
-                            acc ^ dot(&e_buf[..n], &v_buf[..n])
-                        },
-                        |a, b| a ^ b,
-                    )
-                }
-                BlockKind::StridedCopy(idx) => {
-                    let sc = &self.strided_copies[idx];
-                    side(sc.count, sc.bit_width, sc.src_bit, sc.src_stride)
-                        ^ side(sc.count, sc.bit_width, sc.dst_bit, sc.dst_stride)
-                }
-                BlockKind::StridedZero(idx) => {
-                    let sz = &self.strided_zeros[idx];
-                    side(sz.count, sz.bit_width, sz.start_bit, sz.stride)
-                }
-                BlockKind::FixedWordSlice(idx) => {
-                    let fs = &self.fixed_word_slices[idx];
-                    eq_r6_rho6
-                        * eval_affine_sum(
-                            r_k,
-                            fs.values.len(),
-                            word_rho,
-                            fs.start_bit >> 6,
-                            fs.stride_words,
-                            &[BinExt::ONE],
-                        )
-                }
-            };
-            total ^= blk.hi_scale * contrib;
-        }
-        total
-    }
-
-    /// Legacy flat bit-level weight evaluation (used when only `equal`/`fixed` are populated).
-    fn eval_weight_at_rho_legacy(&self, e: &EqWeights, rho: &[BinExt]) -> BinExt {
-        const BATCH: usize = 64;
-        let h = rho.len() / 2;
-        let lo_mask = (1usize << h) - 1;
-        let (lo, hi) = (eq_table(&rho[..h]), eq_table(&rho[h..]));
-
-        let eq_blocks = self.equal.len().div_ceil(BATCH);
-        let w_eq = par::fold_range(
-            eq_blocks,
-            8,
-            || BinExt::ZERO,
-            |acc, blk| {
-                let start = blk * BATCH;
-                let end = (start + BATCH).min(self.equal.len());
-                let n = end - start;
-                let mut e_buf = [BinExt::ZERO; BATCH];
-                let mut p_lo = [BinExt::ZERO; BATCH];
-                let mut p_hi = [BinExt::ZERO; BATCH];
-                let mut q_lo = [BinExt::ZERO; BATCH];
-                let mut q_hi = [BinExt::ZERO; BATCH];
-                let mut at_p = [BinExt::ZERO; BATCH];
-                let mut at_q = [BinExt::ZERO; BATCH];
-                e.fill_range(start, &mut e_buf[..n]);
-                for (k, &(p, q)) in self.equal[start..end].iter().enumerate() {
-                    p_lo[k] = lo[p & lo_mask];
-                    p_hi[k] = hi[p >> h];
-                    q_lo[k] = lo[q & lo_mask];
-                    q_hi[k] = hi[q >> h];
-                }
-                mul_slice(&p_lo[..n], &p_hi[..n], &mut at_p[..n]);
-                mul_slice(&q_lo[..n], &q_hi[..n], &mut at_q[..n]);
-                for k in 0..n {
-                    at_p[k] ^= at_q[k];
-                }
-                acc ^ dot(&e_buf[..n], &at_p[..n])
-            },
-            |a, b| a ^ b,
-        );
-
-        let eq_len = self.equal.len();
-        let fx_blocks = self.fixed.len().div_ceil(BATCH);
-        let w_fx = par::fold_range(
-            fx_blocks,
-            8,
-            || BinExt::ZERO,
-            |acc, blk| {
-                let start = blk * BATCH;
-                let end = (start + BATCH).min(self.fixed.len());
-                let n = end - start;
-                let mut e_buf = [BinExt::ZERO; BATCH];
-                let mut p_lo = [BinExt::ZERO; BATCH];
-                let mut p_hi = [BinExt::ZERO; BATCH];
-                let mut at_p = [BinExt::ZERO; BATCH];
-                e.fill_range(eq_len + start, &mut e_buf[..n]);
-                for (k, &(p, _)) in self.fixed[start..end].iter().enumerate() {
-                    p_lo[k] = lo[p & lo_mask];
-                    p_hi[k] = hi[p >> h];
-                }
-                mul_slice(&p_lo[..n], &p_hi[..n], &mut at_p[..n]);
-                acc ^ dot(&e_buf[..n], &at_p[..n])
-            },
-            |a, b| a ^ b,
-        );
-        w_eq ^ w_fx
     }
 
     pub fn equal(&mut self, p: usize, q: usize) {
@@ -1321,10 +638,6 @@ impl Wiring {
         true
     }
 
-    fn legacy_count(&self) -> usize {
-        self.equal.len() + self.fixed.len()
-    }
-
     /// Which blocks of `cover` hold a constrained position, read off the public lists without
     /// expanding the compact descriptors. Call after [`Self::validate_bounds`].
     pub fn touched_blocks(&self, cover: &[(usize, usize)]) -> Vec<bool> {
@@ -1429,16 +742,47 @@ impl Wiring {
         Ok(())
     }
 
-    /// Absorb the constraints and draw the challenge weights.
+    /// Absorb the constraints, draw the challenges and expand the prover's weights (tests).
     #[cfg(test)]
     fn weights(&self, layout: &Layout, t: &mut BinTranscript) -> Result<WiringChallenges, WiringError> {
-        self.weights_in(layout, &mut PublicHeader::new(t), None)
+        let (r, _) = self.challenges_in(layout, &mut PublicHeader::new(t), None)?;
+        self.weights_for(r)
     }
 
-    /// Absorb the constraints into `h` and draw the challenge weights (shared by transparent and
-    /// hiding runs).
-    fn weights_in(&self, layout: &Layout, h: &mut PublicHeader<'_>, recipe: Option<&[u8; 32]>) -> Result<WiringChallenges, WiringError> {
+    /// What the compiled evaluator's theorems assume of the statement and `validate_bounds` does
+    /// not check (`WiringCWords.WordsOk`, the first conjunct of `WiringSpec.Wiring.ok`): at least
+    /// 6 and at most 64 table variables, each of the six lists below `2^32` entries, the strided
+    /// copies, strided zeros and slices together below `2^16`. `WordsOk`'s last conjunct, every
+    /// slice's values inside the first `2^63` words, holds for any word vector in memory; the
+    /// placement conjunct of `ok` is the evaluator's own refusal (`muOf` = 255).
+    fn check_evaluable(&self, bit_vars: usize) -> Result<(), WiringError> {
+        let lists = [
+            self.equal.len(),
+            self.fixed.len(),
+            self.word_copies.len(),
+            self.fixed_words.len(),
+            self.subword_copies.len(),
+            self.subword_fixed.len(),
+        ];
+        let descriptors = self.strided_copies.len() + self.strided_zeros.len() + self.fixed_word_slices.len();
+        if !(6..=64).contains(&bit_vars) || lists.iter().any(|&n| n as u64 >= 1 << 32) || descriptors >= 1 << 16 {
+            return Err(WiringError::Shape);
+        }
+        Ok(())
+    }
+
+    /// Absorb the constraints into `h` and draw the `mu` challenges `r` (shared by prover and
+    /// verifier, transparent and hiding runs). `mu` is the compiled evaluator's
+    /// (`Dsig.Verifier.WiringC.muOf`); the returned arena evaluates this statement's target and
+    /// `W~` at `r`.
+    fn challenges_in(
+        &self, layout: &Layout, h: &mut PublicHeader<'_>, recipe: Option<&[u8; 32]>,
+    ) -> Result<(Vec<BinExt>, Arena), WiringError> {
         self.validate_bounds(layout)?;
+        self.check_evaluable(layout.bit_vars())?;
+        let mut arena = Arena::for_statement(words(self, layout.bit_vars()));
+        // `None`: a block of more than 62 variables, or more than `2^63` constraint indices.
+        let mu = arena.mu().ok_or(WiringError::Position)?;
         if self.is_legacy_flat() {
             if recipe.is_some() {
                 return Err(WiringError::Shape);
@@ -1455,15 +799,7 @@ impl Wiring {
                 bytes.push(c as u8);
             }
             h.absorb_header(LABEL, &bytes);
-            drop(bytes);
-            let mu = self.legacy_count().max(1).next_power_of_two().trailing_zeros() as usize;
-            let r = h.draw_challenges(mu);
-            let e = EqWeights::new(&r);
-            return Ok(WiringChallenges { r, legacy_e: Some(e), blocks: Vec::new() });
-        }
-
-        let (placed_raw, mu) = self.place_compact_blocks()?;
-        if let Some(key) = recipe {
+        } else if let Some(key) = recipe {
             // A full compact header is at least 72 bytes. Labels are documentary,
             // so the domain tag must be absorbed as data.
             let mut header = [0u8; 40];
@@ -1473,8 +809,21 @@ impl Wiring {
         } else {
             self.bind_explicit(h);
         }
+        Ok((h.draw_challenges(mu), arena))
+    }
 
-        let r = h.draw_challenges(mu);
+    /// The prover's weights at the challenges `r`: the constraint numbering of
+    /// [`Self::place_compact_blocks`] (or the flat one), which must take the `r.len()` variables
+    /// the evaluator's placement takes.
+    fn weights_for(&self, r: Vec<BinExt>) -> Result<WiringChallenges, WiringError> {
+        if self.is_legacy_flat() {
+            let e = EqWeights::new(&r);
+            return Ok(WiringChallenges { r, legacy_e: Some(e), blocks: Vec::new() });
+        }
+        let (placed_raw, mu) = self.place_compact_blocks()?;
+        if mu != r.len() {
+            return Err(WiringError::Shape);
+        }
         let blocks = placed_raw
             .into_iter()
             .map(|(kind, base, b_vars, _k_vars, vars)| PlacedBlock {
@@ -1555,65 +904,6 @@ impl Wiring {
             }
         }
         h.absorb_header(LABEL_COMPACT, &bytes);
-    }
-
-    /// `sum_{constants with c_i = 1} e_i`.
-    fn target(&self, ch: &WiringChallenges) -> BinExt {
-        if let Some(e) = &ch.legacy_e {
-            let base = self.equal.len();
-            return self
-                .fixed
-                .iter()
-                .enumerate()
-                .filter(|(_, (_, c))| *c)
-                .fold(BinExt::ZERO, |acc, (k, _)| acc ^ e.at(base + k));
-        }
-        let r = &ch.r;
-        let eq_r6 = if r.len() >= 6 { Some(eq_table(&r[..6])) } else { None };
-        let mut acc = BinExt::ZERO;
-        for blk in &ch.blocks {
-            if blk.hi_scale == BinExt::ZERO {
-                continue;
-            }
-            let r_k = &r[blk.b_vars..blk.vars];
-            let contrib = match blk.kind {
-                BlockKind::LegacyFixed => {
-                    let ek = EqWeights::new(r_k);
-                    self.fixed
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, (_, c))| *c)
-                        .fold(BinExt::ZERO, |s, (k, _)| s ^ ek.at(k))
-                }
-                BlockKind::FixedWords => {
-                    let ek = EqWeights::new(r_k);
-                    target_words_xor(&ek, eq_r6.as_ref().unwrap(), self.fixed_words.iter().enumerate().map(|(k, &(_, v))| (k, v)))
-                }
-                BlockKind::SubwordFixed => {
-                    let ek = EqWeights::new(r_k);
-                    target_words_xor(
-                        &ek,
-                        eq_r6.as_ref().unwrap(),
-                        self.subword_fixed.iter().enumerate().map(|(k, &(_, v, len))| (k, v & mask_u64_bits(len))),
-                    )
-                }
-                BlockKind::FixedWordSlice(idx) => {
-                    let ek = EqWeights::new(r_k);
-                    target_words_xor(
-                        &ek,
-                        eq_r6.as_ref().unwrap(),
-                        self.fixed_word_slices[idx].values.iter().copied().enumerate(),
-                    )
-                }
-                BlockKind::LegacyEqual
-                | BlockKind::WordCopies
-                | BlockKind::SubwordCopies
-                | BlockKind::StridedCopy(_)
-                | BlockKind::StridedZero(_) => BinExt::ZERO,
-            };
-            acc ^= blk.hi_scale * contrib;
-        }
-        acc
     }
 
     /// Hand every nonzero contribution `(x, e)` to `W(x)` to `emit` (a position may be handed
@@ -1982,7 +1272,8 @@ impl Wiring {
 
     fn prove_bound(&self, recipe: Option<&[u8; 32]>, table: &Bits<'_>, _rng: &mut XofRng, tx: &mut Tx<'_>) -> Result<(WiringProof, Vec<Claim>), WiringError> {
         let n = table.layout.bit_vars();
-        let ch = tx.bind_public_header(|h| self.weights_in(table.layout, h, recipe))?;
+        let (r, _) = tx.bind_public_header(|h| self.challenges_in(table.layout, h, recipe))?;
+        let ch = self.weights_for(r)?;
         let cover = cover(table.layout);
         let touched = self.touched_blocks(&cover);
         let blocks: Vec<usize> = (0..cover.len()).filter(|&i| touched[i]).collect();
@@ -2151,7 +1442,8 @@ impl Wiring {
         t: &mut BinTranscript,
     ) -> Result<Vec<(Vec<BinExt>, A::V)>, WiringError> {
         let n = layout.bit_vars();
-        let ch = self.weights_in(layout, &mut PublicHeader::new(t), recipe)?;
+        let (r, mut arena) = self.challenges_in(layout, &mut PublicHeader::new(t), recipe)?;
+        let mu = r.len();
         let cover = cover(layout);
         let touched = self.touched_blocks(&cover);
         let blocks: Vec<usize> = (0..cover.len()).filter(|&i| touched[i]).collect();
@@ -2162,7 +1454,10 @@ impl Wiring {
         }
         let raw_sums: Vec<BinExt> = proof.parts.iter().map(|p| p.sum).collect();
         let sums = a.recv(t, LABEL_PARTS, &raw_sums);
-        let total = sums.iter().cloned().fold(A::V::from(self.target(&ch)), |acc, x| acc + x);
+        // The compiled evaluator (`Dsig.Verifier.WiringC.evalAt`); an evaluation it marks failed
+        // is a refusal.
+        let target = arena.target(mu, &r).ok_or(WiringError::Shape)?;
+        let total = sums.iter().cloned().fold(A::V::from(target), |acc, x| acc + x);
         if !a.zero(total) {
             return Err(WiringError::Final);
         }
@@ -2173,7 +1468,7 @@ impl Wiring {
             let (point, claim) = verify_quad_rounds(a, t, LABEL_ROUND, sum, &part.rounds, vars).ok_or(WiringError::Shape)?;
             let value = a.recv(t, LABEL_VALUE, &[part.value])[0].clone();
             let full = block_table_point(&point, off, vars, n);
-            let w_at = self.eval_weight_at_rho(&ch, &full);
+            let w_at = arena.weight(mu, &r, &full).ok_or(WiringError::Shape)?;
             if !a.zero(claim + value.clone() * w_at) {
                 return Err(WiringError::Final);
             }
@@ -2768,71 +2063,47 @@ mod compact_wiring_tests {
                 w.fix_zero_strided(lane + 2 * stride, stride, 15, 1);
             }
         }
-        let mut t = BinTranscript::new(b"column-cache");
-        let ch = w.weights(&layout, &mut t).unwrap();
+        literal_weights_at_independent_points(&layout, &w, b"column-cache");
+    }
+
+    /// The compiled evaluator's `W~` against the literal weights' multilinear extension at
+    /// independent points of the table's variables and of one more, and its count of challenges
+    /// against the prover's placement.
+    fn literal_weights_at_independent_points(layout: &Layout, w: &Wiring, label: &[u8]) {
+        let mut t = BinTranscript::new(label);
+        let ch = w.weights(layout, &mut t).unwrap();
+        let mut arena = Arena::for_statement(words(w, layout.bit_vars()));
+        assert_eq!(arena.mu(), Some(ch.r.len()));
         for extra in [0, 1, 0] {
             let rho = t.challenge_exts(layout.bit_vars() + extra);
             let eq = eq_table(&rho);
             let mut expected = BinExt::ZERO;
             w.for_each_weight(&ch, |p, e| expected ^= e * eq[p]);
-            assert_eq!(w.eval_weight_at_rho(&ch, &rho), expected);
+            assert_eq!(arena.weight(ch.r.len(), &ch.r, &rho), Some(expected));
         }
     }
 
-    /// The compiled Lean evaluator (`wiring_lean`: `Dsig.Verifier.WiringC`) against this module's:
-    /// the number of challenges, the target, and `W~` at independent points of the table's
-    /// variables and of one more, on the rich fixture, the column fixture and a flat one.
-    #[cfg(feature = "lean-wiring")]
+    /// The flat (bit-level only) numbering, which the evaluator places as one block.
     #[test]
-    fn compiled_lean_weight_and_target_match() {
-        let (layout, w, _words, _) = rich_fixture();
-        let mut cases = vec![(layout, w)];
+    fn flat_wiring_weight_is_the_literal_weights_mle() {
         let layout = Layout::new(&[("lanes", 16)]).unwrap();
-        let mut w = Wiring::default();
-        for bits in 1..=10 {
-            let stride = 1 << bits;
-            for lane in 0..stride.min(9) {
-                for count in [0, 1, 3, 4, 15, 16] {
-                    for width in [1, 2] {
-                        w.equal_strided(lane + stride, stride, lane + 20 * stride, stride, count, width);
-                    }
-                }
-                w.fix_zero_strided(lane + 2 * stride, stride, 15, 1);
-            }
-        }
-        cases.push((layout.clone(), w));
         let mut w = Wiring::default();
         for k in 0..37 {
             w.equal(3 * k + 1, 40_000 - 7 * k);
             w.fix(11 * k + 5, k % 3 == 0);
         }
-        cases.push((layout, w));
-        for (layout, w) in cases {
-            let mut t = BinTranscript::new(b"lean-wiring");
-            let ch = w.weights(&layout, &mut t).unwrap();
-            let mut arena = crate::wiring_lean::Arena::for_statement(crate::wiring_lean::words(&w, layout.bit_vars()));
-            let mu = arena.mu().expect("the blocks are placed");
-            assert_eq!(mu, ch.r.len());
-            assert_eq!(arena.target(mu, &ch.r), Some(w.target(&ch)));
-            for extra in [0, 1, 0] {
-                let rho = t.challenge_exts(layout.bit_vars() + extra);
-                assert_eq!(arena.weight(mu, &ch.r, &rho), Some(w.eval_weight_at_rho(&ch, &rho)));
-            }
-        }
+        literal_weights_at_independent_points(&layout, &w, b"flat-wiring");
     }
 
     /// The Solana bank step's wiring (`SOLANA_STEP_DIR/solana_bank_step.slcl`; its public words a
     /// fixed pattern, which moves only the values of the constants) evaluated as the receiver does:
     /// `W~` at a point of every touched block (its own variables random, its selector bits above)
-    /// and the target, by this module and by the compiled Lean evaluator, which must agree. Prints
-    /// the fastest of five passes of each (run with `DSIG_THREADS=1`) and the compiled code's
-    /// operation counts.
-    #[cfg(feature = "lean-wiring")]
+    /// and the target, by the compiled evaluator. Prints the fastest of five passes (run with
+    /// `DSIG_THREADS=1`), each block's time and the operations the compiled code called.
     #[test]
     #[ignore = "needs SOLANA_STEP_DIR holding the emitted bank step circuit"]
-    fn bank_step_weight_evaluators_timed() {
+    fn bank_step_weight_evaluator_timed() {
         use crate::slab_circuit::LoadedSlabCircuit;
-        use crate::wiring_lean::{Arena, words};
         use std::time::Instant;
         let dirs = std::env::var("SOLANA_STEP_DIR").expect("SOLANA_STEP_DIR");
         let path = dirs
@@ -2847,23 +2118,9 @@ mod compact_wiring_tests {
         let plan = circuit.build_plan(&io).unwrap();
         let (layout, w) = (&plan.layout, &plan.wiring);
         let n = layout.bit_vars();
-        let columns = |count: usize, width: usize, stride: usize| {
-            count >= 2 && width == 1 && stride.is_power_of_two() && (3..=n.min(20)).contains(&(stride.trailing_zeros() as usize))
-        };
-        let sides: Vec<(usize, usize, usize, usize)> = w
-            .strided_copies
-            .iter()
-            .flat_map(|s| [(s.count, s.bit_width, s.src_bit, s.src_stride), (s.count, s.bit_width, s.dst_bit, s.dst_stride)])
-            .chain(w.strided_zeros.iter().map(|s| (s.count, s.bit_width, s.start_bit, s.stride)))
-            .collect();
-        let column_sides: Vec<_> = sides.iter().filter(|s| columns(s.0, s.1, s.3)).collect();
-        let mut keys: Vec<_> = column_sides.iter().map(|s| (s.3.trailing_zeros(), s.0, s.2 >> s.3.trailing_zeros())).collect();
-        keys.sort_unstable();
-        keys.dedup();
         println!(
             "bank step wiring: table 2^{n}; lists equal {} fixed {} word_copies {} fixed_words {} subword_copies {} \
-             subword_fixed {} strided_copies {} strided_zeros {} slices {}; strided sides {}, of them column sides {} \
-             with {} distinct (bits, count, base); threads {}",
+             subword_fixed {} strided_copies {} strided_zeros {} slices {}; threads {}",
             w.equal.len(),
             w.fixed.len(),
             w.word_copies.len(),
@@ -2873,23 +2130,16 @@ mod compact_wiring_tests {
             w.strided_copies.len(),
             w.strided_zeros.len(),
             w.fixed_word_slices.len(),
-            sides.len(),
-            column_sides.len(),
-            keys.len(),
             par::threads(),
         );
         let mut t = BinTranscript::new(b"bank-step-wiring");
-        let ch = w.weights(layout, &mut t).unwrap();
+        let (r, mut arena) = w.challenges_in(layout, &mut PublicHeader::new(&mut t), None).unwrap();
+        let mu = r.len();
         let blocks = cover(layout);
         let touched = w.touched_blocks(&blocks);
-        let points: Vec<Vec<BinExt>> = (0..blocks.len())
-            .filter(|&i| touched[i])
-            .map(|i| {
-                let (off, vars) = blocks[i];
-                block_table_point(&t.challenge_exts(vars), off, vars, n)
-            })
-            .collect();
-        println!("touched blocks {}, mu {}", points.len(), ch.r.len());
+        let hit: Vec<(usize, usize)> = (0..blocks.len()).filter(|&i| touched[i]).map(|i| blocks[i]).collect();
+        let points: Vec<Vec<BinExt>> =
+            hit.iter().map(|&(off, vars)| block_table_point(&t.challenge_exts(vars), off, vars, n)).collect();
         let fastest = |f: &mut dyn FnMut()| {
             (0..5)
                 .map(|_| {
@@ -2899,103 +2149,24 @@ mod compact_wiring_tests {
                 })
                 .fold(f64::INFINITY, f64::min)
         };
-        let want: Vec<BinExt> = points.iter().map(|p| w.eval_weight_at_rho(&ch, p)).collect();
-        let mut arena = Arena::for_statement(words(w, n));
-        let mut mu = 0;
-        let mu_ms = fastest(&mut || mu = arena.mu().expect("the blocks are placed"));
-        assert_eq!(mu, ch.r.len());
-        let got: Vec<BinExt> = points.iter().map(|p| arena.weight(mu, &ch.r, p).expect("evaluated")).collect();
-        assert_eq!(got, want);
-        assert_eq!(arena.target(mu, &ch.r), Some(w.target(&ch)));
-        let rust_w = fastest(&mut || {
+        let weights = fastest(&mut || {
             for p in &points {
-                std::hint::black_box(w.eval_weight_at_rho(&ch, p));
+                std::hint::black_box(arena.weight(mu, &r, p).expect("evaluated"));
             }
         });
-        let lean_w = fastest(&mut || {
-            for p in &points {
-                std::hint::black_box(arena.weight(mu, &ch.r, p));
-            }
+        let target = fastest(&mut || {
+            std::hint::black_box(arena.target(mu, &r).expect("evaluated"));
         });
-        let rust_t = fastest(&mut || {
-            std::hint::black_box(w.target(&ch));
-        });
-        let lean_t = fastest(&mut || {
-            std::hint::black_box(arena.target(mu, &ch.r));
-        });
-        println!(
-            "W~ at {} block points: Rust {rust_w:.2} ms, compiled {lean_w:.2} ms; target: Rust {rust_t:.3} ms, \
-             compiled {lean_t:.3} ms; mu: compiled {mu_ms:.3} ms",
-            points.len()
-        );
-        for (k, p) in points.iter().enumerate() {
+        println!("touched blocks {}, mu {mu}: W~ at the block points {weights:.2} ms, target {target:.3} ms", points.len());
+        for (block, p) in hit.iter().zip(&points) {
             arena.counts = Default::default();
             let t0 = Instant::now();
-            arena.weight(mu, &ch.r, p);
-            let lean = t0.elapsed().as_secs_f64() * 1e3;
-            let t0 = Instant::now();
-            std::hint::black_box(w.eval_weight_at_rho(&ch, p));
-            let rust = t0.elapsed().as_secs_f64() * 1e3;
-            println!("block {k}: Rust {rust:.3} ms, compiled {lean:.3} ms, {:?}", arena.counts);
+            arena.weight(mu, &r, p);
+            println!("block {block:?}: {:.3} ms, {:?}", t0.elapsed().as_secs_f64() * 1e3, arena.counts);
         }
         arena.counts = Default::default();
-        arena.target(mu, &ch.r);
+        arena.target(mu, &r);
         println!("target: {:?}", arena.counts);
-
-        // The strided sides alone at the first block's point, and how many sides meet each block.
-        let p0 = &points[0];
-        let parts = |&(count, width, _, _): &(usize, usize, usize, usize)| {
-            let bv = ceil_log2(width);
-            (bv, ceil_log2(count))
-        };
-        let rust_s = fastest(&mut || {
-            for s in &sides {
-                let (bv, kv) = parts(s);
-                std::hint::black_box(eval_strided_side(&ch.r[bv..bv + kv], s.0, &ch.r[..bv], s.1, p0, s.2, s.3));
-            }
-        });
-        let mut side_arena = Arena::default();
-        let lean_s = fastest(&mut || {
-            for s in &sides {
-                let (bv, kv) = parts(s);
-                std::hint::black_box(crate::wiring_lean::strided_side(
-                    &mut side_arena,
-                    &ch.r[bv..bv + kv],
-                    s.0,
-                    &ch.r[..bv],
-                    s.1,
-                    p0,
-                    s.2,
-                    s.3,
-                ));
-            }
-        });
-        let mut odd = std::collections::BTreeMap::new();
-        for s in &sides {
-            let (bv, _) = parts(s);
-            let st = s.3 >> bv;
-            *odd.entry((s.1, bv, if st == 0 { 0 } else { st >> st.trailing_zeros() }, s.0)).or_insert(0usize) += 1;
-        }
-        println!("strided sides at block 0: Rust {rust_s:.2} ms, compiled {lean_s:.2} ms; (width, B, odd stride, count) -> sides: {odd:?}");
-        for i in (0..blocks.len()).filter(|&i| touched[i]) {
-            let meet = sides
-                .iter()
-                .filter(|s| {
-                    let mut hit = vec![false; blocks.len()];
-                    mark_progression(&blocks, &mut hit, s.2, s.3, s.0, s.1);
-                    hit[i]
-                })
-                .count();
-            let (off, vars) = blocks[i];
-            let inside = |p: usize| p >= off && p < off + (1 << vars);
-            let copies = w.subword_copies.iter().filter(|&&(p, q, _)| inside(p) || inside(q)).count();
-            println!(
-                "block {:?}: {meet} of {} strided sides and {copies} of {} subword copies meet it",
-                blocks[i],
-                sides.len(),
-                w.subword_copies.len()
-            );
-        }
     }
 
     #[test]
@@ -3012,7 +2183,7 @@ mod compact_wiring_tests {
         // Test both transparent (`rho.len() = n`) and ZK (`rho.len() = n + 1`) evaluation points.
         for extra in [0usize, 1] {
             let rho: Vec<BinExt> = (0..n + extra).map(|_| rand_ext(&mut rng)).collect();
-            let got = w.eval_weight_at_rho(&ch, &rho);
+            let got = Arena::for_statement(words(&w, n)).weight(ch.r.len(), &ch.r, &rho).unwrap();
             let mut want = BinExt::ZERO;
             let eq_rho = eq_table(&rho[..n]);
             let top = if extra == 1 { BinExt::ONE ^ rho[n] } else { BinExt::ONE };

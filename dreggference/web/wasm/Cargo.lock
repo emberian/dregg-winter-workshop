@@ -489,6 +489,7 @@ dependencies = [
  "dsig-piop",
  "dsig-ring-switch",
  "dsig-twist",
+ "lean-c-link",
 ]
 
 [[package]]
@@ -693,6 +694,10 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.3.2",
 ]
+
+[[package]]
+name = "lean-c-link"
+version = "0.1.0"
 
 [[package]]
 name = "libc"

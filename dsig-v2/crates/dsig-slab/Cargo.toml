@@ -18,10 +18,6 @@ test-tamper = []
 hiding-check = []
 # Check bilinear identities on the actual pre-PCS claims without changing the wire.
 bilinear-probe = []
-# Link the wiring sums compiled from dsig-v2/lean/Dsig/Verifier/WiringC.lean (`wiring_lean`) and
-# compare them with the plain sums. A step on the way to `wiring.rs` calling them: the feature
-# goes when the Rust kernels do.
-lean-wiring = ["dep:lean-c-link"]
 
 [dependencies]
 dsig-field = { path = "../dsig-field" }
@@ -33,7 +29,9 @@ dsig-twist = { path = "../dsig-twist" }
 dsig-vulkan = { path = "../dsig-vulkan", optional = true }
 
 [build-dependencies]
-lean-c-link = { path = "../lean-c-link", optional = true }
+# Compiles dsig-v2/lean/Dsig/Verifier/WiringC.lean, the wiring evaluator the verifier runs: a host
+# without the Lean toolchain of dsig-v2/lean/lean-toolchain cannot build this crate.
+lean-c-link = { path = "../lean-c-link" }
 
 [dev-dependencies]
 dsig-realcrypto = { path = "../dsig-realcrypto" }
