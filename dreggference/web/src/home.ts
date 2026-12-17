@@ -3,10 +3,11 @@
 // computed in this browser. Each object links to its own page, which holds
 // what is proved, checked and trusted about it.
 import { DreggFiApi, configuredApiBase, type JsonObject } from "./api";
-import { badge, busy, every, facts, h, icon, isObject, key, labCall, meter, num, plate, setBadge, short, str, turnLog, type Source } from "./bench";
+import { badge, every, facts, h, icon, isObject, labCall, meter, num, plate, setBadge, short, str, turnLog, type Source } from "./bench";
 import { LOCAL, SITE, ethereumName, solanaName } from "./site";
 import { flows } from "./flows/records";
 import { proofRecords } from "./pages/proof-records";
+import { verifyHere } from "./pages/verify-here";
 
 const terms: [string, string][] = [
   ["Note", "An encrypted record of an amount you own. A commitment to it is public; the amount and owner are not."],
@@ -62,40 +63,10 @@ export function mountDesk(root: HTMLElement): () => void {
 
   // Verify a captured Devnet proof on this device.
   const verifyLog = turnLog("Nothing checked yet. The proof is bundled with this page; no network is used.", 12);
-  const verify = key("Verify in this browser", "primary");
-  const flip = key("Change one byte and verify");
-  let bundle: Promise<typeof import("./evidence")> | undefined;
-  async function run(changed: boolean) {
-    try {
-      const evidence = await (bundle ??= import("./evidence"));
-      const { TRANSFER } = await import("./coreceipt");
-      const loaded = await evidence.loadEvidence(TRANSFER);
-      const original = loaded.proofs[0]!;
-      const proof = original.proof!.slice();
-      let at = -1;
-      if (changed) {
-        at = 4096 + Math.floor(Math.random() * (proof.length - 8192));
-        proof[at] = proof[at]! ^ 1;
-      }
-      const started = performance.now();
-      const code = await evidence.verifyProof({ ...original, proof }, life.signal);
-      const ms = Math.round(performance.now() - started);
-      const size = proof.length.toLocaleString() + " B";
-      if (code === 0) {
-        verifyLog.add({ kind: "ok", title: "Accepted", tag: ms + " ms",
-          detail: ["JoinSplit · Everyday80 · ", size, " · statement root ", h("code", {}, short(original.receipt.slice(80, 144), 10, 8))] });
-        checked.set(ms + " ms", size + " · accepted");
-      } else {
-        verifyLog.add({ kind: "refused", title: changed ? `byte ${at.toLocaleString()} differs` : "verifier code " + code, tag: ms + " ms",
-          detail: ["The same verifier, statement and key; the proof no longer satisfies them (code ", String(code), ")."] });
-        checked.set(ms + " ms", size + " · refused");
-      }
-    } catch (error) {
-      verifyLog.add({ kind: "refused", title: "could not run", detail: [error instanceof Error ? error.message : String(error)] });
-    }
-  }
-  busy(verify, () => run(false));
-  busy(flip, () => run(true));
+  const { verify, flip } = verifyHere("transfer", {
+    log: verifyLog, signal: life.signal,
+    onVerdict: v => checked.set(v.ms + " ms", v.bytes.toLocaleString() + " B · " + (v.ok ? "accepted" : "refused")),
+  });
   const proofPanel = h("section", { class: "bn-panel dk-verify" },
     h("header", {}, h("h2", {}, icon("verify"), "Proofs: check a real one, here"), badge("browser")),
     h("div", { class: "bn-body" },
