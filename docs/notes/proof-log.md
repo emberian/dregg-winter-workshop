@@ -97,6 +97,17 @@ We can fold siblings with identical wiring. The twelve-level audit found
 no identical full link matrices across levels. Enlarging the pin arena
 would buy more layers while preserving the growing verifier bill.
 
+The table below records the original priorities. SCY1 and SCW1 have
+since closed the fixed registration and changing-payment case under a
+32-bit count. SFJ1 proves real tree arithmetic but its parent cannot
+yet consume another SFJ1. Public Arena routes now let a four-activation
+HOL substitution call read its predecessor's allocation with a
+constrained alias, while whole-theorem verification remains open.
+[Certificate search](hol-certificate-search.md) now chooses checked
+derivations in Rust across all 221 exports. The [real opening probe](guest-opening.md)
+extends joint coverage through ClaimBatch at fixed tapes, while honest
+recorder transport, roots and later PCS remain to be proved.
+
 | Priority | Work | Decisive experiment |
 |---|---|---|
 | 1 | Stabilize recursive registration and fold outstanding queries | Isolate the header, embedded key digest and growing pins. Compile twice under different authorized instances and show the same fixed matrix is reused, with substituted digests refused. Compare a [public-polynomial fold](incremental-fold-research.md) to the [link accumulator](matrix-accumulator.md). Measure through depth 13 with unchanged public width and bounded decision work. |

@@ -17,6 +17,12 @@ randomized opening was 4,448 bytes larger. The host still verified the
 child PCS openings and Twist transition and recorded full native duplex
 blocks. Thus the fixed communication saving is real, while this book
 alone did not remove the host verifier dependency.
+On the later root run, host preflight took 0.79 ms, child verification
+and recording took 83.49 ms including PCS, and matrix construction took
+16.93 ms. The two child opening payloads read there totalled 904,192
+bytes. These are one-run local timings with two workers, before parent
+proving. They are an inventory of remaining host work, not an accepted
+host premise for a recursive proof.
 
 The current 13-region book derives the ClaimBatch starting value in its additional region. See the [sequential counter](portal-recursion.md) for the wire experiment and the later 13-region comparison below.
 

@@ -36,3 +36,8 @@ multiple recursive openings, remains open. The criteria in
 [GuestPrivacy.lean](../../panzk/lean/PanZk/Zkvm/GuestPrivacy.lean) and
 [RecorderCoupling.lean](../../panzk/lean/PanZk/Zkvm/RecorderCoupling.lean)
 state the conditional requirement that a complete construction must meet.
+
+The [native full-receipt probe](opening-coupling.md) locates the first
+actual divergence at the committed root, before verifier challenges.
+That result identifies the commitment and Fiat–Shamir hybrid still
+needed beyond this fixed-tape algebra.
