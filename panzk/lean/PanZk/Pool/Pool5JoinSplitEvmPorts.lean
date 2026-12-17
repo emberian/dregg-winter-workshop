@@ -74,10 +74,14 @@ def relocateLin (l : SlabLin) : SlabLin :=
 def relocateRow (r : SlabAndRow) : SlabAndRow :=
   ⟨relocateLin r.a, relocateLin r.b, relocateLin r.c⟩
 
+def relocateMul (r : SlabMul64Row) : SlabMul64Row :=
+  ⟨relocateLin r.lhs, relocateLin r.rhs, relocateLin r.lo, relocateLin r.hi⟩
+
 def compact (c : SlabCircuit) : SlabCircuit where
   numWords := wordCount
   pubIoWords := c.pubIoWords.map physical
   andRows := c.andRows.map relocateRow
+  mulRows := c.mulRows.map relocateMul
 
 theorem relocateLin_eval (l : SlabLin) (w : Nat → BitVec 64) :
     (relocateLin l).eval w = l.eval (w ∘ physical) := by
@@ -86,8 +90,8 @@ theorem relocateLin_eval (l : SlabLin) (w : Nat → BitVec 64) :
 theorem lift_rows (s : SlabSt) (pubIo : List (BitVec 64)) (w : Nat → BitVec 64)
     (h : (compact s.toCircuit).Sat pubIo w) :
     s.toCircuit.Sat pubIo (w ∘ physical) := by
-  rcases h with ⟨hlen, hpub, hrows, _, _⟩
-  refine ⟨by simpa [compact] using hlen, ?_, ?_, by simp [SlabSt.toCircuit],
+  rcases h with ⟨hlen, hpub, hrows, hmuls, _⟩
+  refine ⟨by simpa [compact] using hlen, ?_, ?_, ?_,
     by simp [SlabCircuit.allShoutReads, SlabSt.toCircuit]⟩
   · intro k hk hkw
     simpa [compact] using hpub k hk (by simpa [compact] using hkw)
@@ -97,6 +101,9 @@ theorem lift_rows (s : SlabSt) (pubIo : List (BitVec 64)) (w : Nat → BitVec 64
         List.nil_append] at hr ⊢
       exact List.mem_map.mpr ⟨r, hr, rfl⟩)
     simpa only [SlabAndRow.Sat, relocateRow, relocateLin_eval] using hh
+  · intro r hr
+    have hh := hmuls (relocateMul r) (List.mem_map.mpr ⟨r, hr, rfl⟩)
+    simpa only [SlabMul64Row.Sat, relocateMul, relocateLin_eval] using hh
 
 /-- Mathematical relation discharged by the checkpointed coprocessor. -/
 def Boundaries (v : Nat → BitVec 64) : Prop :=
@@ -144,7 +151,7 @@ theorem tPorts_sound (w : Nat → BitVec 64) (h : Boundaries w) :
       (padBlockByte (pfx ++ (msg.vals w).flatMap le8) poolDomain) j := by
     intro j hj
     have ha := (absorbRow_sat_iff w base pfx msg.indices poolDomain j).1
-      (hsat _ (List.mem_append_left _ (List.mem_reverse.mpr
+      (hsat.1 _ (List.mem_append_left _ (List.mem_reverse.mpr
         (List.mem_map.2 ⟨j, List.mem_range.2 hj, rfl⟩))))
     rwa [WVec.map_indices] at ha
   have hout : ∀ j, j < 4 → w (base + 300 + j) =

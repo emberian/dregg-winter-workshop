@@ -1646,23 +1646,24 @@ private theorem slabSoundPub_pubLen {α : Type} {m : SlabM α} {w : Nat → BitV
     {pubFn : α → List (BitVec 64)} {P : α → Prop}
     (hspec : SlabSoundPub w m pubFn P) (k : Nat) (hk : ∀ a, (pubFn a).length = k) :
     (SlabM.build m).pubIoWords.length = k ∧
-    (SlabM.build m).mulRows = [] ∧
     (SlabM.build m).shoutTables = [] ∧
     (SlabM.build m).shoutReads = [] := by
   have hmap := hspec.pub_map SlabSt.empty
   simp only [SlabSt.empty, List.reverse_nil, List.map_nil, List.nil_append] at hmap
   have hlen := congrArg List.length hmap
   simp only [List.length_map] at hlen
-  exact ⟨hlen.trans (hk _), rfl, rfl, rfl⟩
+  exact ⟨hlen.trans (hk _), rfl, rfl⟩
 
-/-- Exact structural shape of `obliviousNameCircuit` (33 public words, pure AND rows, zero mul/shout). -/
+/-- Exact structural shape of `obliviousNameCircuit` (33 public words, no lookups). -/
 theorem obliviousNameCircuit_shape :
     obliviousNameCircuit.pubIoWords.length = 33 ∧
-    obliviousNameCircuit.mulRows = [] ∧
     obliviousNameCircuit.shoutTables = [] ∧
     obliviousNameCircuit.shoutReads = [] :=
   slabSoundPub_pubLen (obliviousNameBody_pubSound (fun _ => 0#64)) 33 (fun h => by
     simp [mkNamingPubIo, WVec.vals, WVec.len_eq])
+
+-- The naming circuit has AND rows only.
+#guard obliviousNameCircuit.mulRows.isEmpty
 
 /-! ## 3. Coordinator-Free `SortedGapTree` Directory + L1 Forced-Inclusion Anti-Censorship
 (Reuses single-source `GapLeaf`, `PartitionsDomain`, `InSomeGap`, `applyGapSplit`, and

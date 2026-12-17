@@ -1040,7 +1040,7 @@ theorem pool5JoinSplitBankedCircuit_sat_implies_valid (d stride : Nat) (counts :
         JsInputAt w (jsIn1Base (jsBankHash (jsBankedBase stride counts) stride) d jsPub
           (jsBankedBodyEntry stride counts)) V.in1 := by
   rw [sat_iff_blocks] at hsat
-  obtain ⟨hio_raw, hblks, hand_raw, _, _⟩ := hsat
+  obtain ⟨hio_raw, hblks, hand_raw, hmul_raw, _⟩ := hsat
   let rM := (pool5JoinSplitBankedM d stride counts).run SlabSt.empty
   have hbank : ∀ idx, idx < counts.sum → BankSlotOk w bankCapWords (rM.1.2 + idx * stride) := by
     intro idx hidx
@@ -1048,7 +1048,7 @@ theorem pool5JoinSplitBankedCircuit_sat_implies_valid (d stride : Nat) (counts :
     rwa [stdChunks_capWords] at h
   have hH : (jsBankHash rM.1.2 stride).Sound w (jsKeccakSlots d) :=
     jsBankHash_sound w rM.1.2 stride _ fun idx hidx => hbank idx (by omega)
-  have hrows : rM.2.RowsSat w := (toCircuit_rows_iff w rM.2).1 hand_raw
+  have hrows : rM.2.RowsSat w := (toCircuit_rows_iff w rM.2).1 ⟨hand_raw, hmul_raw⟩
   have hpubStep : (allocPool5JoinSplitPub.run SlabSt.empty).2.pubIoRev.reverse.map w =
       (allocPool5JoinSplitPub.run SlabSt.empty).1.toPubIo w := by
     have hp := (allocPool5JoinSplitPub_pubSound w).pub_map SlabSt.empty
@@ -1590,14 +1590,14 @@ theorem pool5AssociationProofCircuit_sat_implies_valid (d : Nat) (hd : 2 * d < 6
       cleanAssocRoot badGapRoot modeMask,
       PoiOpeningAt w (18 + 325 * poiKeccakSlotCount d) v := by
   rw [sat_iff_blocks] at hsat
-  obtain ⟨hio_raw, hblks, hand_raw, _, _⟩ := hsat
+  obtain ⟨hio_raw, hblks, hand_raw, hmul_raw, _⟩ := hsat
   let rM := (pool5AssociationProofM d).run SlabSt.empty
   have hblk : (keccakBankBlock rM.1.2 (poiKeccakSlotCount d)).Sat [] w :=
     hblks _ (List.mem_singleton.2 rfl)
   have hbank : ∀ idx, idx < poiKeccakSlotCount d →
       ∀ r ∈ emitTurboShake12OneBlock (rM.1.2 + idx * 325), r.Sat w :=
     fun idx hidx => keccakBankBlock_sat_slot rM.1.2 (poiKeccakSlotCount d) idx hidx w hblk
-  have hrows : rM.2.RowsSat w := (toCircuit_rows_iff w rM.2).1 hand_raw
+  have hrows : rM.2.RowsSat w := (toCircuit_rows_iff w rM.2).1 ⟨hand_raw, hmul_raw⟩
   have hpubStep : (allocPool5PoiPub.run SlabSt.empty).2.pubIoRev.reverse.map w =
       (allocPool5PoiPub.run SlabSt.empty).1.toPubIo w := by
     have hp := (allocPool5PoiPub_pubSound w).pub_map SlabSt.empty

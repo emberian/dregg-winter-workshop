@@ -237,8 +237,9 @@ theorem SlabSoundAt.bind {w : Nat → BitVec 64} {α β : Type} {s : SlabSt} {m 
     SlabSoundAt w s (m >>= k) Goal := by
   intro hsat
   simp only [SlabM.run_bind] at hsat ⊢
-  have hrows : (m.run s).2.RowsSat w := fun r hr =>
-    hsat r (((k (m.run s).1).lawful (m.run s).2).rows_sub r hr)
+  have hrows : (m.run s).2.RowsSat w :=
+    ⟨fun r hr => hsat.1 r (((k (m.run s).1).lawful (m.run s).2).rows_sub r hr),
+     fun r hr => hsat.2 r (((k (m.run s).1).lawful (m.run s).2).muls_sub r hr)⟩
   exact hk _ _ rfl (hm hrows) hsat
 
 /-- A satisfying trace of `SlabM.build m` satisfies every postcondition `m` has from the empty
@@ -246,8 +247,8 @@ state. -/
 theorem SlabM.run_soundAt {w : Nat → BitVec 64} {α : Type} {m : SlabM α} {P : α → Prop}
     (hspec : SlabSoundAt w SlabSt.empty m P) {pubIo : List (BitVec 64)}
     (hsat : (SlabM.build m).Sat pubIo w) : P (m.run SlabSt.empty).1 := by
-  obtain ⟨_, hand, _, _⟩ := (sat_iff_pubIo (SlabM.build m) pubIo w).1 hsat
-  exact hspec ((toCircuit_rows_iff w _).1 hand)
+  obtain ⟨_, hand, hmul, _⟩ := (sat_iff_pubIo (SlabM.build m) pubIo w).1 hsat
+  exact hspec ((toCircuit_rows_iff w _).1 ⟨hand, hmul⟩)
 
 theorem allocPrivWord_run {s s' : SlabSt} {x : WWord} (e : (x, s') = allocPrivWord.run s) :
     x = ⟨s.nextWord⟩ ∧ s'.nextWord = s.nextWord + 1 :=

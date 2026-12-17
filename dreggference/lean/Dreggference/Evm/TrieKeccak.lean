@@ -165,7 +165,7 @@ def laySlotsW (bases : List Nat) (lin : Nat → SlabLin) : SlabM (WVec 4) :=
     let rows := layRows lin 0 none bases
     let out : WVec 4 := ⟨allocRangeWords (outBase bases) 4, allocRangeWords_length _ 4⟩
     (out, { s with rowsRev := rows.reverse ++ s.rowsRev }),
-   fun _ => ⟨Nat.le_refl _, fun _ h => List.mem_append_right _ h, ⟨[], by simp⟩⟩⟩
+   fun _ => ⟨Nat.le_refl _, fun _ h => List.mem_append_right _ h, ⟨[], by simp⟩, fun _ h => h⟩⟩
 
 @[simp] theorem laySlotsW_pubIoRev (bases : List Nat) (lin : Nat → SlabLin) (s : SlabSt) :
     ((laySlotsW bases lin).run s).2.pubIoRev = s.pubIoRev := rfl
@@ -176,7 +176,7 @@ theorem laySlotsW_sound (w : Nat → BitVec 64) (bases : List Nat) (lin : Nat �
     SlabSound w (laySlotsW bases lin) (fun out => out.vals w = keccak256Words msg) := ⟨by
   intro s hsat
   have hrows : ∀ r ∈ layRows lin 0 none bases, r.Sat w :=
-    fun r hr => hsat r (List.mem_append_left _ (List.mem_reverse.mpr hr))
+    fun r hr => hsat.1 r (List.mem_append_left _ (List.mem_reverse.mpr hr))
   have hsp := layRows_sound w lin (k256Pad msg) hlin bases 0 none (fun j _ => rfl) hperm hrows
   obtain ⟨b, bs, rfl⟩ : ∃ b bs, bases = b :: bs := by
     cases bases with

@@ -303,7 +303,7 @@ theorem keccakBankBlock_sat_slot (keccakBase count idx : Nat) (hidx : idx < coun
 /-- Allocate a contiguous bank of `count` 325-word Keccak slots in `SlabM`, returning its base word. -/
 def allocKeccakBank (count : Nat) : SlabM Nat :=
   ⟨fun s => (s.nextWord, { s with nextWord := s.nextWord + count * 325 }),
-   fun _ => ⟨by dsimp only; omega, fun _ h => h, ⟨[], by simp⟩⟩⟩
+   fun _ => ⟨by dsimp only; omega, fun _ h => h, ⟨[], by simp⟩, fun _ h => h⟩⟩
 
 @[simp] theorem allocKeccakBank_pubIoRev (count : Nat) (s : SlabSt) :
     ((allocKeccakBank count).run s).2.pubIoRev = s.pubIoRev := rfl
@@ -321,7 +321,7 @@ def absorbIntoSlotW {n : Nat} (slotBase : Nat) (pfx : List UInt8) (msg : WVec n)
     let rows := (List.range 25).map (absorbRow slotBase pfx msg.indices domain)
     let out : WVec 4 := ⟨allocRangeWords (slotBase + 300) 4, allocRangeWords_length (slotBase + 300) 4⟩
     (out, { s with rowsRev := rows.reverse ++ s.rowsRev }),
-   fun _ => ⟨Nat.le_refl _, fun _ h => List.mem_append_right _ h, ⟨[], by simp⟩⟩⟩
+   fun _ => ⟨Nat.le_refl _, fun _ h => List.mem_append_right _ h, ⟨[], by simp⟩, fun _ h => h⟩⟩
 
 @[simp] theorem absorbIntoSlotW_pubIoRev {n : Nat} (slotBase : Nat) (pfx : List UInt8) (msg : WVec n)
     (domain : UInt8) (s : SlabSt) :
@@ -341,7 +341,7 @@ theorem absorbIntoSlotW_sound (w : Nat → BitVec 64) {n : Nat}
   intro s hsat
   have habs : ∀ j, j < 25 → (absorbRow slotBase pfx msg.indices domain j).Sat w := by
     intro j hj
-    exact hsat _ (List.mem_append_left _ (List.mem_reverse.mpr
+    exact hsat.1 _ (List.mem_append_left _ (List.mem_reverse.mpr
       (List.mem_map.2 ⟨j, List.mem_range.2 hj, rfl⟩)))
   have h0' : ∀ j, j < 25 →
       w (slotBase + j) = limbOfBytes
@@ -1629,14 +1629,14 @@ theorem uniformBlindVcCircuit_sat_implies_valid
       VcOpeningAt w (47 + 325 * keccakSlotCount dCred dReg hops) v := by
   -- Extract `UniformRowBlock` satisfaction (all `K` Keccak permutations) and flat `SlabM` rows!
   rw [sat_iff_blocks] at hsat
-  obtain ⟨hio_raw, hblks, hand_raw, _, _⟩ := hsat
+  obtain ⟨hio_raw, hblks, hand_raw, hmul_raw, _⟩ := hsat
   let rM := (uniformBlindVcM dCred dReg hops).run SlabSt.empty
   have hblk : (keccakBankBlock rM.1.2 (keccakSlotCount dCred dReg hops)).Sat [] w :=
     hblks _ (List.mem_singleton.2 rfl)
   have hbank : ∀ idx, idx < keccakSlotCount dCred dReg hops →
       ∀ r ∈ emitTurboShake12OneBlock (rM.1.2 + idx * 325), r.Sat w :=
     fun idx hidx => keccakBankBlock_sat_slot rM.1.2 (keccakSlotCount dCred dReg hops) idx hidx w hblk
-  have hrows : rM.2.RowsSat w := (toCircuit_rows_iff w rM.2).1 hand_raw
+  have hrows : rM.2.RowsSat w := (toCircuit_rows_iff w rM.2).1 ⟨hand_raw, hmul_raw⟩
   -- Extract public wires + `keccakBase` from `uniformBlindVcM`:
   have hpubStep : (allocUniformBlindVcPub.run SlabSt.empty).2.pubIoRev.reverse.map w =
       (allocUniformBlindVcPub.run SlabSt.empty).1.toPubIo w := by

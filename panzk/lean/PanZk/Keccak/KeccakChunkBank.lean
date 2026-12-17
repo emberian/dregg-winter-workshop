@@ -243,7 +243,7 @@ theorem stdChunks_capWords : stdChunks.flatMap Chunk.cap = bankCapWords := by
 /-- Allocate `total` slots of `stride` words, returning the bank base word. -/
 def allocKeccakBankS (stride total : Nat) : SlabM Nat :=
   ⟨fun s => (s.nextWord, { s with nextWord := s.nextWord + total * stride }),
-   fun _ => ⟨by dsimp only; omega, fun _ h => h, ⟨[], by simp⟩⟩⟩
+   fun _ => ⟨by dsimp only; omega, fun _ h => h, ⟨[], by simp⟩, fun _ h => h⟩⟩
 
 @[simp] theorem allocKeccakBankS_pubIoRev (stride total : Nat) (s : SlabSt) :
     ((allocKeccakBankS stride total).run s).2.pubIoRev = s.pubIoRev := rfl
@@ -279,7 +279,7 @@ def absorbIntoBankSlotW {n : Nat} (slotBase : Nat) (pfx : List UInt8) (msg : WVe
     let rows := (List.range 21).map (absorbRow slotBase pfx msg.indices domain)
     let out : WVec 4 := ⟨allocRangeWords (slotBase + 300) 4, allocRangeWords_length (slotBase + 300) 4⟩
     (out, { s with rowsRev := rows.reverse ++ s.rowsRev }),
-   fun _ => ⟨Nat.le_refl _, fun _ h => List.mem_append_right _ h, ⟨[], by simp⟩⟩⟩
+   fun _ => ⟨Nat.le_refl _, fun _ h => List.mem_append_right _ h, ⟨[], by simp⟩, fun _ h => h⟩⟩
 
 @[simp] theorem absorbIntoBankSlotW_pubIoRev {n : Nat} (slotBase : Nat) (pfx : List UInt8)
     (msg : WVec n) (domain : UInt8) (s : SlabSt) :
@@ -294,7 +294,7 @@ theorem absorbIntoBankSlotW_sound (w : Nat → BitVec 64) {n : Nat}
   intro s hsat
   have habs : ∀ j, j < 21 → (absorbRow slotBase pfx msg.indices domain j).Sat w := by
     intro j hj
-    exact hsat _ (List.mem_append_left _ (List.mem_reverse.mpr
+    exact hsat.1 _ (List.mem_append_left _ (List.mem_reverse.mpr
       (List.mem_map.2 ⟨j, List.mem_range.2 hj, rfl⟩)))
   have hmsgLen : (pfx ++ (msg.vals w).flatMap le8).length ≤ 135 := by
     rw [List.length_append, flatMap_le8_length, msg.vals_length]; exact hlen

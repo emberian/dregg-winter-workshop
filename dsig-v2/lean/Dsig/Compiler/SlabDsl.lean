@@ -651,28 +651,33 @@ theorem compileRowProg_sound {P : RowProg} {pubIo : List (BitVec 64)} {w : Nat �
 /-! ## `SlabM` — Auto-Offset Certified Monadic `SlabCircuit` Builder
 
 Compositional, zero-magic-offset monadic circuit builder over `SlabCircuit`. Tracks sequential
-`nextWord`, `pubIoRev`, and `rowsRev`, exposing typed wire handles (`WWord`, `WVec n`), monotonic
-row-satisfaction transport (`sat_mono`, `LawfulSlabM`, `NoPubM`), and step-by-step soundness
-combinators (`SlabSound`, `SlabSoundPub`, `SlabM.run_sound`, `foldRangeM_sound`). -/
+`nextWord`, `pubIoRev`, the AND rows `rowsRev` and the 64×64-bit multiplication rows
+`mulRowsRev` (`emitMulRow`, the circuit's `mulRows`), exposing typed wire handles (`WWord`,
+`WVec n`), monotonic row-satisfaction transport (`sat_mono`), and step-by-step soundness
+combinators (`SlabSound`, `SlabSoundPub`, `SlabM.run_sound`, `foldRangeM_sound`). A state's
+rows hold (`SlabSt.RowsSat`) when its AND rows and its multiplication rows all hold. -/
 
 /-- Incremental builder state of a `SlabM` circuit. -/
 structure SlabSt where
   nextWord : Nat := 0
   pubIoRev : List Nat := []
   rowsRev  : List SlabAndRow := []
+  mulRowsRev : List SlabMul64Row := []
   deriving DecidableEq, Repr, Inhabited
 
 def SlabSt.empty : SlabSt := {}
 
-/-- Finalize a `SlabSt` into a `SlabCircuit` with chronological `pubIoWords` and `andRows`. -/
+/-- Finalize a `SlabSt` into a `SlabCircuit` with chronological `pubIoWords`, `andRows` and
+`mulRows`. -/
 def SlabSt.toCircuit (s : SlabSt) : SlabCircuit where
   numWords   := s.nextWord
   pubIoWords := s.pubIoRev.reverse
   andRows    := s.rowsRev.reverse
+  mulRows    := s.mulRowsRev.reverse
 
-/-- All accumulated AND rows in `s` hold under witness trace `w`. -/
+/-- All accumulated AND rows and multiplication rows in `s` hold under witness trace `w`. -/
 def SlabSt.RowsSat (w : Nat → BitVec 64) (s : SlabSt) : Prop :=
-  ∀ r ∈ s.rowsRev, r.Sat w
+  (∀ r ∈ s.rowsRev, r.Sat w) ∧ ∀ r ∈ s.mulRowsRev, r.Sat w
 
 /-- Monotonic state extension: `s₂` preserves all allocated word indices, public I/O prefix,
 and constraint rows of `s₁`. -/
@@ -680,9 +685,10 @@ structure SlabSt.Extends (s₁ s₂ : SlabSt) : Prop where
   next_le : s₁.nextWord ≤ s₂.nextWord
   rows_sub : ∀ r ∈ s₁.rowsRev, r ∈ s₂.rowsRev
   pub_ext : ∃ extra, s₂.pubIoRev.reverse = s₁.pubIoRev.reverse ++ extra
+  muls_sub : ∀ r ∈ s₁.mulRowsRev, r ∈ s₂.mulRowsRev
 
 theorem SlabSt.Extends.refl (s : SlabSt) : s.Extends s :=
-  ⟨Nat.le_refl _, fun _ h => h, ⟨[], by simp⟩⟩
+  ⟨Nat.le_refl _, fun _ h => h, ⟨[], by simp⟩, fun _ h => h⟩
 
 theorem SlabSt.Extends.trans {s₁ s₂ s₃ : SlabSt}
     (h₁₂ : s₁.Extends s₂) (h₂₃ : s₂.Extends s₃) : s₁.Extends s₃ := by
@@ -690,16 +696,18 @@ theorem SlabSt.Extends.trans {s₁ s₂ s₃ : SlabSt}
   obtain ⟨e₂, hp₂⟩ := h₂₃.pub_ext
   exact ⟨Nat.le_trans h₁₂.next_le h₂₃.next_le,
     fun r hr => h₂₃.rows_sub r (h₁₂.rows_sub r hr),
-    ⟨e₁ ++ e₂, by rw [hp₂, hp₁, List.append_assoc]⟩⟩
+    ⟨e₁ ++ e₂, by rw [hp₂, hp₁, List.append_assoc]⟩,
+    fun r hr => h₂₃.muls_sub r (h₁₂.muls_sub r hr)⟩
 
 /-- **Monotonic satisfaction transport (`sat_mono`):** any constraint row satisfied in `s₂`
 was already satisfied on every earlier state `s₁` that `s₂` extends. -/
 theorem sat_mono {w : Nat → BitVec 64} {s₁ s₂ : SlabSt}
     (hext : s₁.Extends s₂) (hsat : s₂.RowsSat w) : s₁.RowsSat w :=
-  fun r hr => hsat r (hext.rows_sub r hr)
+  ⟨fun r hr => hsat.1 r (hext.rows_sub r hr), fun r hr => hsat.2 r (hext.muls_sub r hr)⟩
 
 theorem toCircuit_rows_iff (w : Nat → BitVec 64) (s : SlabSt) :
-    (∀ r ∈ s.toCircuit.allAndRows, r.Sat w) ↔ s.RowsSat w := by
+    ((∀ r ∈ s.toCircuit.allAndRows, r.Sat w) ∧ ∀ r ∈ s.toCircuit.mulRows, r.Sat w) ↔
+      s.RowsSat w := by
   simp only [SlabSt.toCircuit, SlabCircuit.allAndRows, List.flatMap_nil, List.nil_append,
     SlabSt.RowsSat, List.mem_reverse]
 
@@ -940,8 +948,8 @@ theorem SlabM.run_sound {w : Nat → BitVec 64} {α : Type} {m : SlabM α}
     (hsat : (SlabM.build m).Sat pubIo w) :
     let a := (m.run SlabSt.empty).1
     pubIo = pubFn a ∧ P a := by
-  obtain ⟨hio, hand, _, _⟩ := (sat_iff_pubIo (SlabM.build m) pubIo w).1 hsat
-  have hrows : (m.run SlabSt.empty).2.RowsSat w := (toCircuit_rows_iff w _).1 hand
+  obtain ⟨hio, hand, hmul, _⟩ := (sat_iff_pubIo (SlabM.build m) pubIo w).1 hsat
+  have hrows : (m.run SlabSt.empty).2.RowsSat w := (toCircuit_rows_iff w _).1 ⟨hand, hmul⟩
   have hpub := hspec.pub_map SlabSt.empty
   simp only [SlabSt.empty, List.reverse_nil, List.map_nil, List.nil_append] at hpub
   refine ⟨?_, hspec.sound.hold SlabSt.empty hrows⟩
@@ -955,7 +963,7 @@ def allocPubWord : SlabM WWord :=
   ⟨fun s =>
     let x : WWord := ⟨s.nextWord⟩
     (x, { s with nextWord := s.nextWord + 1, pubIoRev := x.idx :: s.pubIoRev }),
-   fun s => ⟨by simp, fun _ h => h, ⟨[s.nextWord], by simp⟩⟩⟩
+   fun s => ⟨by simp, fun _ h => h, ⟨[s.nextWord], by simp⟩, fun _ h => h⟩⟩
 
 theorem allocPubWord_sound (w : Nat → BitVec 64) :
     SlabSound w allocPubWord (fun _ => True) := ⟨fun _ _ => trivial⟩
@@ -971,7 +979,7 @@ def allocPubVec (n : Nat) : SlabM (WVec n) :=
     let v : WVec n := ⟨allocRangeWords s.nextWord n, allocRangeWords_length s.nextWord n⟩
     (v, { s with nextWord := s.nextWord + n, pubIoRev := v.indices.reverse ++ s.pubIoRev }),
    fun s => ⟨by simp, fun _ h => h,
-     ⟨(allocRangeWords s.nextWord n).map WWord.idx, by simp [WVec.indices]⟩⟩⟩
+     ⟨(allocRangeWords s.nextWord n).map WWord.idx, by simp [WVec.indices]⟩, fun _ h => h⟩⟩
 
 theorem allocPubVec_sound (w : Nat → BitVec 64) (n : Nat) :
     SlabSound w (allocPubVec n) (fun _ => True) := ⟨fun _ _ => trivial⟩
@@ -984,7 +992,7 @@ theorem allocPubVec_pubSound (w : Nat → BitVec 64) (n : Nat) :
 /-- Allocate one private witness 64-bit wire. -/
 def allocPrivWord : SlabM WWord :=
   ⟨fun s => (⟨s.nextWord⟩, { s with nextWord := s.nextWord + 1 }),
-   fun _ => ⟨by simp, fun _ h => h, ⟨[], by simp⟩⟩⟩
+   fun _ => ⟨by simp, fun _ h => h, ⟨[], by simp⟩, fun _ h => h⟩⟩
 
 @[simp] theorem allocPrivWord_pubIoRev (s : SlabSt) :
     (allocPrivWord.run s).2.pubIoRev = s.pubIoRev := rfl
@@ -997,7 +1005,7 @@ def allocPrivVec (n : Nat) : SlabM (WVec n) :=
   ⟨fun s =>
     (⟨allocRangeWords s.nextWord n, allocRangeWords_length s.nextWord n⟩,
      { s with nextWord := s.nextWord + n }),
-   fun _ => ⟨by simp, fun _ h => h, ⟨[], by simp⟩⟩⟩
+   fun _ => ⟨by simp, fun _ h => h, ⟨[], by simp⟩, fun _ h => h⟩⟩
 
 @[simp] theorem allocPrivVec_pubIoRev (n : Nat) (s : SlabSt) :
     ((allocPrivVec n).run s).2.pubIoRev = s.pubIoRev := rfl
@@ -1008,26 +1016,38 @@ theorem allocPrivVec_sound (w : Nat → BitVec 64) (n : Nat) :
 /-- Emit a single `SlabAndRow` constraint. -/
 def emitRow (r : SlabAndRow) : SlabM Unit :=
   ⟨fun s => ((), { s with rowsRev := r :: s.rowsRev }),
-   fun _ => ⟨Nat.le_refl _, fun _ h => List.mem_cons_of_mem _ h, ⟨[], by simp⟩⟩⟩
+   fun _ => ⟨Nat.le_refl _, fun _ h => List.mem_cons_of_mem _ h, ⟨[], by simp⟩, fun _ h => h⟩⟩
 
 @[simp] theorem emitRow_pubIoRev (r : SlabAndRow) (s : SlabSt) :
     ((emitRow r).run s).2.pubIoRev = s.pubIoRev := rfl
 
 theorem emitRow_sound (w : Nat → BitVec 64) (r : SlabAndRow) :
     SlabSound w (emitRow r) (fun _ => r.Sat w) :=
-  ⟨fun _ hsat => hsat r List.mem_cons_self⟩
+  ⟨fun _ hsat => hsat.1 r List.mem_cons_self⟩
 
 /-- Emit a list of `SlabAndRow` constraints in chronological order. -/
 def emitRows (rs : List SlabAndRow) : SlabM Unit :=
   ⟨fun s => ((), { s with rowsRev := rs.reverse ++ s.rowsRev }),
-   fun _ => ⟨Nat.le_refl _, fun _ h => List.mem_append_right _ h, ⟨[], by simp⟩⟩⟩
+   fun _ => ⟨Nat.le_refl _, fun _ h => List.mem_append_right _ h, ⟨[], by simp⟩, fun _ h => h⟩⟩
 
 @[simp] theorem emitRows_pubIoRev (rs : List SlabAndRow) (s : SlabSt) :
     ((emitRows rs).run s).2.pubIoRev = s.pubIoRev := rfl
 
 theorem emitRows_sound (w : Nat → BitVec 64) (rs : List SlabAndRow) :
     SlabSound w (emitRows rs) (fun _ => ∀ r ∈ rs, r.Sat w) :=
-  ⟨fun _ hsat r hr => hsat r (List.mem_append_left _ (List.mem_reverse.mpr hr))⟩
+  ⟨fun _ hsat r hr => hsat.1 r (List.mem_append_left _ (List.mem_reverse.mpr hr))⟩
+
+/-- Emit one 64×64-bit multiplication row (`SlabCircuit.mulRows`). -/
+def emitMulRow (r : SlabMul64Row) : SlabM Unit :=
+  ⟨fun s => ((), { s with mulRowsRev := r :: s.mulRowsRev }),
+   fun _ => ⟨Nat.le_refl _, fun _ h => h, ⟨[], by simp⟩, fun _ h => List.mem_cons_of_mem _ h⟩⟩
+
+@[simp] theorem emitMulRow_pubIoRev (r : SlabMul64Row) (s : SlabSt) :
+    ((emitMulRow r).run s).2.pubIoRev = s.pubIoRev := rfl
+
+theorem emitMulRow_sound (w : Nat → BitVec 64) (r : SlabMul64Row) :
+    SlabSound w (emitMulRow r) (fun _ => r.Sat w) :=
+  ⟨fun _ hsat => hsat.2 r List.mem_cons_self⟩
 
 /-- Constrain two wires to be equal: `a.val w = b.val w`. -/
 def assertEqW (a b : WWord) : SlabM Unit :=
@@ -1532,7 +1552,7 @@ def turboShake1BlockFullW {n : Nat} (pfx : List UInt8) (msg : WVec n)
       SlabKeccak.emitTurboShake12OneBlock base
     let out : WVec 25 := ⟨allocRangeWords (base + 300) 25, allocRangeWords_length (base + 300) 25⟩
     (out, { s with nextWord := base + 325, rowsRev := rows.reverse ++ s.rowsRev }),
-   fun _ => ⟨by simp, fun _ h => List.mem_append_right _ h, ⟨[], by simp⟩⟩⟩
+   fun _ => ⟨by simp, fun _ h => List.mem_append_right _ h, ⟨[], by simp⟩, fun _ h => h⟩⟩
 
 @[simp] theorem turboShake1BlockFullW_pubIoRev {n : Nat} (pfx : List UInt8) (msg : WVec n)
     (domain : UInt8) (s : SlabSt) :
@@ -1548,7 +1568,7 @@ theorem turboShake1BlockFullW_sound (w : Nat → BitVec 64) {n : Nat}
   let base := s.nextWord
   have hrows : ∀ r ∈ (List.range 25).map (SlabKeccak.absorbRow base pfx msg.indices domain) ++
       SlabKeccak.emitTurboShake12OneBlock base, r.Sat w :=
-    fun r hr => hsat r (List.mem_append_left _ (List.mem_reverse.mpr hr))
+    fun r hr => hsat.1 r (List.mem_append_left _ (List.mem_reverse.mpr hr))
   rw [forall_mem_append', forall_mem_map_range, SlabKeccak.turboShake12OneBlock_sat_iff] at hrows
   obtain ⟨h0, hr⟩ := hrows
   have h0' : ∀ j, j < 25 →
