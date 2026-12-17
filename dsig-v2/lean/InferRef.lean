@@ -1,11 +1,12 @@
 import Dsig.Infer.Reference
 
-/-! `infer-ref MODEL TOKENS OUT [N]`
+/-! `infer-ref MODEL TOKENS OUT [N] [--in-bits B]`
 
 Runs the reference computation (`Dsig.Infer.Reference.step`) teacher-forced over the tokens of
 `TOKENS` (little-endian `u32`s; the first `N` when given) and writes the logits after each token
 to `OUT`: `vocab` little-endian `binary32` values per position, each the `2^-16` integer of the
-reference exactly. Progress goes to stderr.
+reference exactly. Progress goes to stderr. `--in-bits B` runs the variant whose projection inputs are
+rounded to `B`-bit block scales first (`Config.inBits`).
 
 `MODEL` is the reference model file written by `dreggference-node`'s
 `bonsai_engine::probe::write_reference_model` from a Bonsai GGUF (all little-endian):
@@ -147,12 +148,13 @@ def q16Bits (v : Int) : UInt32 :=
   let s : UInt32 := if v < 0 then 0x80000000 else 0
   s ||| ((e + 127 - 16).toUInt32 <<< 23) ||| (m - 2 ^ 23).toUInt32
 
-def run (mp tp op : String) (lim : Option Nat) : IO UInt32 := do
+def run (mp tp op : String) (lim : Option Nat) (inBits : Nat) : IO UInt32 := do
   let t0 ← IO.monoMsNow
   let bytes ← IO.FS.readBinFile mp
   let m ← match (rdModel.run bytes).run 0 with
     | .ok m _ => pure m
     | .error e _ => throw (IO.userError s!"infer-ref: {e}")
+  let m := { m with cfg := { m.cfg with inBits := inBits } }
   let c := m.cfg
   IO.eprintln s!"infer-ref: model {c.layers} layers, d {c.d}, vocab {c.vocab}, ε = {c.epsM}/2^{c.epsE}, θ = {c.theta}, loaded in {(← IO.monoMsNow) - t0} ms"
   IO.eprintln s!"infer-ref: census at position 0: {repr (m.census 0)}"
@@ -183,9 +185,12 @@ def run (mp tp op : String) (lim : Option Nat) : IO UInt32 := do
   return 0
 
 def main (args : List String) : IO UInt32 :=
+  let (bits, args) := match args.idxOf? "--in-bits" with
+    | some i => ((args[i + 1]?.bind String.toNat?).getD 0, args.eraseIdx i |>.eraseIdx i)
+    | none => (0, args)
   match args with
-  | [m, t, o] => run m t o none
-  | [m, t, o, n] => run m t o n.toNat?
+  | [m, t, o] => run m t o none bits
+  | [m, t, o, n] => run m t o n.toNat? bits
   | _ => do
-    IO.eprintln "usage: infer-ref MODEL TOKENS OUT [N]"
+    IO.eprintln "usage: infer-ref MODEL TOKENS OUT [N] [--in-bits B]"
     return 2

@@ -2,6 +2,7 @@
 //!
 //! `cargo run --release -p dreggference-node --example numerics_probe -- <gguf> [tokens] [flags]`
 //!
+//! * `--seed <n>`: the draw seed of the reference text and every free run (default 0).
 //! * `--export <file>`: write the model file of the reference computation
 //!   (`probe::write_reference_model`, read by the Lean `infer-ref`) and exit.
 //! * `--tokens-out <file>`: write the reference text's tokens (the input of each position) as
@@ -33,6 +34,7 @@ use std::path::Path;
 use std::time::Instant;
 
 const PROMPT: [u32; 5] = [760, 6511, 314, 9338, 369];
+static SEED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 const Q: (ScaleQuantMode, u8) = (ScaleQuantMode::ColMaxNorm7, 10);
 
 struct Served;
@@ -88,9 +90,11 @@ fn argmax(l: &[f32]) -> u32 {
     best as u32
 }
 
-/// The draw of position `i`: a uniform in `[0, 1)` from splitmix64.
+/// The draw of position `i` under draw seed `SEED` (`--seed`, default 0): a uniform in `[0, 1)`
+/// from splitmix64.
 fn draw(i: usize) -> f64 {
-    let mut z = (i as u64).wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let seed = SEED.load(std::sync::atomic::Ordering::Relaxed);
+    let mut z = (i as u64).wrapping_add(1).wrapping_add(seed << 32).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
@@ -174,6 +178,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     let path = args.get(1).ok_or("usage: numerics_probe <gguf> [tokens] [--export F] [--tokens-out F] [--lean F]")?;
     let n: usize = args.get(2).filter(|a| !a.starts_with("--")).map(|s| s.parse()).transpose()?.unwrap_or(200);
+    if let Some(s) = flag(&args, "--seed") {
+        SEED.store(s.parse()?, std::sync::atomic::Ordering::Relaxed);
+    }
     let t = Instant::now();
     let m = BonsaiGgufModel::load(Path::new(path), true)?;
     eprintln!("loaded {} in {:?}: {} layers, hidden {}", path, t.elapsed(), m.config.num_layers, m.config.hidden_size);

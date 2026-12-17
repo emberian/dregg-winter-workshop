@@ -72,6 +72,9 @@ structure Config where
   epsE : Nat
   /-- Rotary base. -/
   theta : Nat
+  /-- `0`: projection inputs are read exactly. `b > 0`: each projection input vector is first
+  rounded to a block scale, `b`-bit signed integers times one power of two (`blockRound`). -/
+  inBits : Nat := 0
   deriving Repr
 
 def Config.kdim (c : Config) : Nat := c.nk * c.hd
@@ -166,6 +169,16 @@ def parMap {α : Type} (n : Nat) (f : Nat → α) : Array α :=
 
 /-! ## Projections -/
 
+/-- A vector's values at `2^-24`; with `bits > 0`, rounded to a block scale: with `L` the bit
+length of the largest magnitude and `s = max 0 (L + 1 - bits)`, each value becomes
+`rne(x / 2^s) 2^s`, so the vector is `bits`-bit signed integers times `2^(s - 24)`. -/
+def blockRound (bits : Nat) (x : Array UInt16) : Array Int :=
+  let xi := x.map toQ24
+  if bits = 0 then xi else
+  let L := (xi.foldl (fun (m : Nat) (v : Int) => max m v.natAbs) 0).log2 + 1
+  let s := L + 1 - bits
+  if s = 0 then xi else xi.map fun v => rneShrInt v s * 2 ^ s
+
 /-- The blockwise Walsh-Hadamard transform, unnormalised, in place. -/
 def fwht (block : Nat) (v : FloatArray) : FloatArray := Id.run do
   let mut v := v
@@ -184,10 +197,11 @@ def fwht (block : Nat) (v : FloatArray) : FloatArray := Id.run do
 
 /-- The input of `p` at `2^-24`, flipped and Hadamard-transformed (unnormalised) when
 `p.rotated`. Every value stays below `2^49`, exact in a `Float`. -/
-def Proj.input (p : Proj) (block : Nat) (x : Array UInt16) : FloatArray := Id.run do
+def Proj.input (p : Proj) (block : Nat) (x : Array UInt16) (inBits : Nat := 0) : FloatArray := Id.run do
+  let xs := blockRound inBits x
   let mut v := FloatArray.emptyWithCapacity p.k
   for i in [0:p.k] do
-    let f := q24F x[i]!
+    let f := Float.ofInt xs[i]!
     v := v.push (if p.rotated && p.negate[i]! then -f else f)
   return if p.rotated then fwht block v else v
 
@@ -221,14 +235,14 @@ def Proj.rowZ (p : Proj) (x : FloatArray × FloatArray) (j : Nat) : Int := Id.ru
   return z
 
 /-- A projection with `binary16` outputs. -/
-def Proj.apply (p : Proj) (block : Nat) (x : Array UInt16) : Array UInt16 :=
-  let xs := split26 (p.input block x)
+def Proj.apply (p : Proj) (block : Nat) (x : Array UInt16) (inBits : Nat := 0) : Array UInt16 :=
+  let xs := split26 (p.input block x inBits)
   let (c, s) := if p.rotated then invSqrt block else (1, 0)
   parMap p.n fun j => ofScaled (p.rowZ xs j * c) (48 + s)
 
 /-- A projection with outputs rounded to integers at `2^-16` (the logits). -/
-def Proj.applyQ16 (p : Proj) (block : Nat) (x : Array UInt16) : Array Int :=
-  let xs := split26 (p.input block x)
+def Proj.applyQ16 (p : Proj) (block : Nat) (x : Array UInt16) (inBits : Nat := 0) : Array Int :=
+  let xs := split26 (p.input block x inBits)
   let (c, s) := if p.rotated then invSqrt block else (1, 0)
   parMap p.n fun j => rneShrInt (p.rowZ xs j * c) (48 + s - 16)
 
@@ -365,7 +379,7 @@ def denseRow (w : F32) (xi : Array Int) (row : Nat) : Int := Id.run do
 /-- The delta-net mixer of one layer on the normed input `xn`. -/
 def gdnMix (c : Config) (T : Tables) (inProj : Proj) (conv ssmA dtBias alpha beta ssmNorm : F32)
     (ssmOut : Proj) (st : GdnState) (xn : Array UInt16) : GdnState × Array UInt16 := Id.run do
-  let y := inProj.apply c.block xn
+  let y := inProj.apply c.block xn c.inBits
   let qkv := y.extract 0 c.qkvDim
   let z := y.extract c.qkvDim (c.qkvDim + c.vdim)
   let xi := xn.map toQ24
@@ -404,7 +418,7 @@ def gdnMix (c : Config) (T : Tables) (inProj : Proj) (conv ssmA dtBias alpha bet
   -- Gated RMSNorm per head, `silu z` folded into the rounding.
   let sz := z.map fun x => toQ24 T.silu[x.toNat]!
   let gated := rms c core c.hd ssmNorm (some sz)
-  return ({ tail, heads := res.map (·.1) }, ssmOut.apply c.block gated)
+  return ({ tail, heads := res.map (·.1) }, ssmOut.apply c.block gated c.inBits)
 
 /-! ## Attention -/
 
@@ -480,7 +494,7 @@ def attnHead (c : Config) (T : Tables) (q : FloatArray) (qb : Nat) (keys vals : 
 
 def attnMix (c : Config) (T : Tables) (cs : Array (Int × Int)) (inProj : Proj) (qNorm kNorm : F32)
     (out : Proj) (st : AttnState) (xn : Array UInt16) : AttnState × Array UInt16 :=
-  let y := inProj.apply c.block xn
+  let y := inProj.apply c.block xn c.inBits
   let qd := c.nh * c.ahd
   let kd := c.nkv * c.ahd
   let qRaw := (Array.range qd).map fun i => y[(i / c.ahd) * 2 * c.ahd + i % c.ahd]!
@@ -497,7 +511,7 @@ def attnMix (c : Config) (T : Tables) (cs : Array (Int × Int)) (inProj : Proj) 
   let tasks := (List.range c.nh).map fun h =>
     Task.spawn fun _ => attnHead c T qf (h * c.ahd) st.keys st.vals (h / gqa) len gate (h * c.ahd)
   let o := tasks.foldl (fun acc t => acc ++ t.get) (Array.mkEmpty qd)
-  (st, out.apply c.block o)
+  (st, out.apply c.block o c.inBits)
 
 /-! ## One token -/
 
@@ -508,10 +522,10 @@ def addH (a b : Array UInt16) : Array UInt16 :=
 /-- The SwiGLU block on the residual `h`, and the residual after it. -/
 def ffn (c : Config) (T : Tables) (l : Layer) (h : Array UInt16) : Array UInt16 :=
   let xn := rms c h c.d l.postNorm
-  let gu := l.gateUp.apply c.block xn
+  let gu := l.gateUp.apply c.block xn c.inBits
   let act := (Array.range c.inter).map fun i =>
     ofScaled (toQ24 T.silu[gu[i]!.toNat]! * toQ24 gu[c.inter + i]!) 48
-  addH h (l.down.apply c.block act)
+  addH h (l.down.apply c.block act c.inBits)
 
 /-- One token: the state after it and the logits at `2^-16`. -/
 def step (m : Model) (T : Tables) (freqs : Array Nat) (st : State) (tok : Nat) :
@@ -535,7 +549,7 @@ def step (m : Model) (T : Tables) (freqs : Array Nat) (st : State) (tok : Nat) :
       layers := layers.set! li (.attn s')
       x := ffn c T l (addH x o)
     | _, _ => pure ()
-  let logits := m.lmHead.applyQ16 c.block (rms c x c.d m.outNorm)
+  let logits := m.lmHead.applyQ16 c.block (rms c x c.d m.outNorm) c.inBits
   return ({ pos := st.pos + 1, layers }, logits)
 
 /-! ## Census
