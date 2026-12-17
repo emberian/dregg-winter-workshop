@@ -323,7 +323,7 @@ fn check_lifted_priors(tuple: bool) {
     .unwrap();
     let dim = child.bit_vars();
     let lookup_vars = if tuple {
-        super::tuple_lookup::SEGMENT_VARS
+        super::tuple_lookup::segment_vars(13, 7)
     } else {
         super::standard_lookup::SEGMENT_VARS
     };
@@ -343,11 +343,7 @@ fn check_lifted_priors(tuple: bool) {
         arena: child.id(if tuple { "tuples" } else { "cw" }).unwrap(),
         queries: child.id("reads").unwrap(),
     };
-    let ts = TupleLookup {
-        seg: ss.seg,
-        arena: ss.arena,
-        queries: ss.queries,
-    };
+    let ts = TupleLookup::new(ss.seg, ss.arena, ss.queries, 13, 7);
     let lookup = if tuple {
         ts.boundary_slots()
     } else {
