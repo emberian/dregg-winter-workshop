@@ -94,18 +94,28 @@ abbrev Inputs := List (Expr × List SlabLin)
 
 def Inputs.find (ins : Inputs) (e : Expr) : Option (List SlabLin) := (ins.find? (·.1 = e)).map (·.2)
 
+theorem Inputs.not_mem_of_find {ins : Inputs} {e : Expr} (h : ins.find e = none) :
+    e ∉ ins.map Prod.fst := by
+  unfold Inputs.find at h
+  rw [Option.map_eq_none_iff, List.find?_eq_none] at h
+  intro hm
+  obtain ⟨⟨e', ls⟩, hm2, he⟩ := List.mem_map.mp hm
+  simp only at he
+  subst he
+  exact absurd (decide_eq_true rfl) (h _ hm2)
+
 /-- The operations `compileE` lowers, given the atoms in `ins`. -/
-def Supported (ins : Inputs) : Expr → Bool
-  | e@(.lit _) => true || (ins.find e).isSome
-  | .op1 _ a => Supported ins a
+def Supported (keys : List Expr) : Expr → Bool
+  | .lit _ => true
+  | .op1 _ a => Supported keys a
   | .op2 o a b =>
     (match o with
       | .add | .sub | .lt | .gt | .eq | .and | .or | .xor => true
-      | _ => false) && Supported ins a && Supported ins b
+      | _ => false) && Supported keys a && Supported keys b
   | e@(.load (.write h k v) x) =>
-    (ins.find e).isSome || (Supported ins (.load h x) && Supported ins k && Supported ins v &&
-      Supported ins x)
-  | e => (ins.find e).isSome
+    decide (e ∈ keys) || (Supported keys (.load h x) && Supported keys k && Supported keys v &&
+      Supported keys x)
+  | e => decide (e ∈ keys)
 
 /-- Select `a` when the flag `f` is `1` and `b` when it is `0`, limb by limb. -/
 def selectW (f : SlabLin) (as bs : List SlabLin) : SlabM (List SlabLin) := do
@@ -348,7 +358,7 @@ theorem compileE_cases (w : Nat → BitVec 64) (env : Env) (ins : Inputs)
   | none => exact hnode hf
 
 theorem compileE_sound (w : Nat → BitVec 64) (env : Env) (ins : Inputs)
-    (hins : InputsHold w env ins) (e : Expr) (hs : Supported ins e = true) :
+    (hins : InputsHold w env ins) (e : Expr) (hs : Supported (ins.map Prod.fst) e = true) :
     SlabSound w (compileE ins e) (fun ls => Holds w ls (e.eval env)) := by
   match e, hs with
   | .lit n, _ =>
@@ -487,7 +497,7 @@ theorem compileE_sound (w : Nat → BitVec 64) (env : Env) (ins : Inputs)
   | .load (.write h k v) x, hs =>
     refine compileE_cases w env ins hins _ (fun hf => ?_)
     rw [compileE, hf]
-    simp only [Supported, hf, Option.isSome_none, Bool.false_or, Bool.and_eq_true] at hs
+    simp only [Supported, Inputs.not_mem_of_find hf, decide_false, Bool.false_or, Bool.and_eq_true] at hs
     obtain ⟨⟨⟨hh, hk⟩, hv⟩, hx⟩ := hs
     apply (compileE_sound w env ins hins x hx).step; intro key hkey
     apply (compileE_sound w env ins hins k hk).step; intro k' hk'
@@ -517,16 +527,16 @@ theorem compileE_sound (w : Nat → BitVec 64) (env : Env) (ins : Inputs)
     · rw [if_neg (fun h' => hxk (hb.mp h'))] at hr; rw [if_neg hxk]; exact hr
   | .arg _, hs =>
     refine compileE_cases w env ins hins _ (fun hf => ?_)
-    simp [Supported, hf] at hs
+    simp [Supported, Inputs.not_mem_of_find hf] at hs
   | .env _, hs =>
     refine compileE_cases w env ins hins _ (fun hf => ?_)
-    simp [Supported, hf] at hs
+    simp [Supported, Inputs.not_mem_of_find hf] at hs
   | .keccak _, hs =>
     refine compileE_cases w env ins hins _ (fun hf => ?_)
-    simp [Supported, hf] at hs
+    simp [Supported, Inputs.not_mem_of_find hf] at hs
   | .load .init _, hs =>
     refine compileE_cases w env ins hins _ (fun hf => ?_)
-    simp [Supported, hf] at hs
+    simp [Supported, Inputs.not_mem_of_find hf] at hs
   | .op2 .mul _ _, hs =>
     refine compileE_cases w env ins hins _ (fun hf => ?_)
     simp [Supported] at hs
