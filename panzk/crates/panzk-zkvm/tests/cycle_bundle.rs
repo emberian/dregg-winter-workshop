@@ -62,7 +62,7 @@ fn merge_trace(l: Book, r: Book) -> Vec<u64> {
     l.into_iter().chain(r).chain(merge(l, r)).collect()
 }
 
-fn register(first: Book) -> Cycle<'static, 'static> {
+fn register(first: Book) -> Cycle {
     let step = StepProgram::from_lean_wprg(PAYMENT_WPRG).unwrap();
     let join = Program::join_from_lean_wprg(MERGE_WPRG).unwrap();
     Cycle::register_tree(step.program().clone(), join, Start::Constant(first.to_vec())).unwrap()

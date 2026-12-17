@@ -28,8 +28,7 @@ published words and the new state, with domain byte `0x1e`. This is the
 `J`/`G` part of `CycleSound.Residual.join`.
 
 `base_sound`: a table satisfying the Base template publishes the start its
-leaf states (the registered constant, the anchor tip from the child's pins,
-or any state), zero words, and the leaf digest `leafDigest perm` of the
+leaf states (the registered constant or any state), zero words, and the leaf digest `leafDigest perm` of the
 start, which a registered checkpoint fixes: the `f.state`/`f.digest` part
 of `CycleSound.Residual.base`.
 
@@ -545,13 +544,9 @@ theorem join_sound (perm : List UInt64 → List UInt64) (c : WordCircuit) (p : P
     words, its trace length, the statement padding and position, the work
     segment's word variables, the tree segment's Keccak instances (the
     first leaf digest block `first`), the constant start (`[]` for a start
-    the leaf states freely), the checkpoint (`[]` for none), and with `tip`
-    the anchor tip's pins from `tipPin`. -/
-def baseReg (c : WordCircuit) (p : Ports) (tip : Bool) (start checkpoint : List Word)
-    (tipPin pinWord pad pos wordVars instances first treeLaneVars : Nat) : Base.Reg where
-  tip := tip
-  tipPin := tipPin
-  pinWord := pinWord
+    the leaf states freely) and the checkpoint (`[]` for none). -/
+def baseReg (c : WordCircuit) (p : Ports) (start checkpoint : List Word)
+    (pad pos wordVars instances first treeLaneVars : Nat) : Base.Reg where
   words := c.numWords
   pad := pad
   pos := pos
@@ -577,41 +572,38 @@ theorem word_ofNat_toNat (w : Word) : word (UInt64.ofNat w.toNat) = w := by
     of it.** For every table whose word rows, links, Keccak instances and
     statement words satisfy `Work.Base.template` at `baseReg …`: the
     statement's digest is `leafDigest perm` of its state; the state is
-    `start` when the registration fixes one, and with `tip` the four
-    anchor-tip words from the child's pins; the digest is the checkpoint
+    `start` when the registration fixes one; the digest is the checkpoint
     when the registration has one; the published words and padding are
     zero. This is the `f.state`/`f.digest` part of
     `CycleSound.Residual.base` at `L := leafDigest perm`. `hs` is checked by
     `work::base`; `hW`, `hL`, `hP`, `hX` by `StructuredWordCo`,
     `StructuredLinkCo`, the key's Keccak coprocessor and the statement
     binding. -/
-theorem base_sound (perm : List UInt64 → List UInt64) (c : WordCircuit) (p : Ports) (tip : Bool)
-    (start checkpoint : List Word) (tipPin pinWord pad pos wordVars instances first treeLaneVars : Nat)
+theorem base_sound (perm : List UInt64 → List UInt64) (c : WordCircuit) (p : Ports)
+    (start checkpoint : List Word) (pad pos wordVars instances first treeLaneVars : Nat)
     (seg : Nat → Seg) (x : Nat → UInt64) (hs : 0 < p.stateOut.length)
-    (hW : (Base.template.piece (baseReg c p tip start checkpoint tipPin pinWord pad pos wordVars
+    (hW : (Base.template.piece (baseReg c p start checkpoint pad pos wordVars
       instances first treeLaneVars).params).WordsHold ops seg)
-    (hL : (Base.template.piece (baseReg c p tip start checkpoint tipPin pinWord pad pos wordVars
+    (hL : (Base.template.piece (baseReg c p start checkpoint pad pos wordVars
       instances first treeLaneVars).params).Linked seg)
-    (hP : (Base.template.piece (baseReg c p tip start checkpoint tipPin pinWord pad pos wordVars
+    (hP : (Base.template.piece (baseReg c p start checkpoint pad pos wordVars
       instances first treeLaneVars).params).Permuted perm seg)
-    (hX : (Base.template.piece (baseReg c p tip start checkpoint tipPin pinWord pad pos wordVars
+    (hX : (Base.template.piece (baseReg c p start checkpoint pad pos wordVars
       instances first treeLaneVars).params).Published seg x) :
     let f := statementFrame x pos p.stateOut.length p.pub.length pad
     f.digest = leafDigest perm f.state ∧
     (start.length = p.stateOut.length → f.state = start) ∧
-    (tip = true →
-      f.state = (List.range p.stateOut.length).map fun j => word (seg 1 (pinAt pinWord (tipPin + j)))) ∧
     (checkpoint.length = 4 → f.digest = fun i : Fin 4 => checkpoint.getD i.val 0) ∧
     f.pub = List.replicate p.pub.length 0 ∧
     ∀ j < pad, x (pos + p.stateOut.length + p.pub.length + j) = 0 := by
   intro f
-  let r := baseReg c p tip start checkpoint tipPin pinWord pad pos wordVars instances first treeLaneVars
-  obtain ⟨Bstate, Bstart, Btip, Bpub, Bpad, Bdig, Bchk⟩ :=
+  let r := baseReg c p start checkpoint pad pos wordVars instances first treeLaneVars
+  obtain ⟨Bstate, Bstart, Bpub, Bpad, Bdig, Bchk⟩ :=
     BaseSound.base_holds r ops perm seg x ops_zero (by simpa [r, baseReg] using hs) hW hL hP hX
-  simp only [r, baseReg, List.length_map] at Bstate Bstart Btip Bpub Bpad Bdig Bchk
+  simp only [r, baseReg, List.length_map] at Bstate Bstart Bpub Bpad Bdig Bchk
   have hstated : f.state.map UInt64.ofBitVec =
-      BaseSound.stated (baseReg c p tip start checkpoint tipPin pinWord pad pos wordVars instances first
-        treeLaneVars) seg := by
+      BaseSound.stated (baseReg c p start checkpoint pad pos wordVars instances first treeLaneVars)
+        seg := by
     apply List.ext_getElem (by simp [f, statementFrame, BaseSound.stated, baseReg])
     intro j h1 h2
     have hj : j < p.stateOut.length := by simpa [f, statementFrame] using h1
@@ -625,7 +617,7 @@ theorem base_sound (perm : List UInt64 → List UInt64) (c : WordCircuit) (p : P
     show word (x (pos + p.stateOut.length + p.pub.length + pad + i)) = _
     rw [Bdig i i.isLt, leafDigest, hstated]
     rfl
-  refine ⟨hdig, ?_, ?_, ?_, ?_, fun j hj => Bpad j hj⟩
+  refine ⟨hdig, ?_, ?_, ?_, fun j hj => Bpad j hj⟩
   · intro hlen
     apply List.ext_getElem (by simp [f, statementFrame, hlen])
     intro j h1 h2
@@ -633,11 +625,6 @@ theorem base_sound (perm : List UInt64 → List UInt64) (c : WordCircuit) (p : P
     simp only [f, statementFrame, List.getElem_map, List.getElem_range]
     rw [Bstate j hj, Bstart j (by simpa [hlen] using hj) hj]
     simp [List.getD, List.getElem?_map, List.getElem?_eq_getElem h2, word]
-  · intro ht
-    apply List.map_congr_left
-    intro j hj
-    have hj' : j < p.stateOut.length := List.mem_range.1 hj
-    rw [Bstate j hj', Btip ht j hj']
   · intro h4
     funext i
     show word (x (pos + p.stateOut.length + p.pub.length + pad + i)) = _

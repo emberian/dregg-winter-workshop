@@ -1,5 +1,5 @@
-//! Fixed-width repetition over an SFQ1 anchor. A base adapter and one
-//! recursive step share a message schedule but have distinct equations.
+//! Fixed-width repetition from a leaf. The leaf key and the recursive keys
+//! share a message schedule but have distinct equations.
 use super::super::{
     cycle_key as ck, line_gate as gate, line_poly, pin_gate,
     uniform::Shape,
@@ -110,17 +110,9 @@ impl Programs<'_> {
     }
 }
 
-/// The registered programs and where the first state comes from.
-#[derive(Clone, Copy)]
-pub(super) struct Work<'a> {
-    pub programs: Programs<'a>,
-    pub start: &'a Start,
-    pub tip_pin: usize,
-}
 #[derive(Clone, Copy)]
 pub(super) enum Phase<'a> {
     Plain,
-    Base([u8; 50], Work<'a>),
     Node(Job<'a>),
 }
 /// A Step (one child), or a Join or the fourth key of a tree (two).
@@ -169,7 +161,6 @@ impl<'a> Phase<'a> {
     pub(super) fn programs(&self) -> Option<Programs<'a>> {
         match self {
             Phase::Plain => None,
-            Phase::Base(_, work) => Some(work.programs),
             Phase::Node(job) => Some(job.programs),
         }
     }
@@ -783,18 +774,15 @@ pub(super) fn prepare<'a>(
 /// registration ([`Cycle::register_tree`]) a second program that joins
 /// two histories.
 ///
-/// A leaf is either the registered constant state with no child
-/// ([`Cycle::register`]) or the continuation of an SFQ1 anchor
-/// ([`Graph::register_cycle`]). A receipt of size `n` states: the anchor
-/// graph, if any, has the given outputs, and `n` applications of the
-/// program lead from the registered start to `state`, publishing words
-/// whose rolling digest is `digest`. Receipts have the same length at every
+/// A leaf states a first state the registration admits ([`Start`]) and
+/// verifies no child. A receipt of size `n` states: `n` applications of
+/// the program lead from a start the registration admits to `state`,
+/// publishing words whose rolling digest is `digest`. Receipts have the same length at every
 /// size. The receiver runs one Slab verification of the latest proof and
 /// one evaluation of the registered line polynomial. The five-word size
 /// cannot wrap, so every accepted receipt has a leaf below it. Receipts
 /// are transparent.
-pub struct Cycle<'g, 'a> {
-    anchor: Option<Anchor<'g, 'a>>,
+pub struct Cycle {
     maps: Maps,
     program: Program,
     /// The join program of a tree registration.
@@ -802,20 +790,11 @@ pub struct Cycle<'g, 'a> {
     start: Start,
 }
 
-struct Anchor<'g, 'a> {
-    first: ProjectedVerifier<'g, 'a>,
-    bridge: Query,
-    id: [u8; 50],
-    tip_pin: usize,
-}
-
 /// The statement of an accepted receipt, as the receiver's own verification
-/// read it. `outputs` are the anchor graph's states, the last being its
-/// tip, and are empty without an anchor. `public` holds the words of the
-/// latest step only. Earlier ones are bound through `digest`.
+/// read it. `public` holds the words of the latest step only. Earlier ones
+/// are bound through `digest`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Accepted {
-    pub outputs: Vec<State>,
     pub state: Vec<u64>,
     pub public: Vec<u64>,
     pub digest: Digest,
@@ -853,65 +832,14 @@ impl Held {
 
 /// A node compiled for its statement and not yet proved.
 struct Node {
-    outputs: Vec<State>,
     kind: u64,
     count: Count,
-    anchor: Vec<E>,
     assembly: successor::Assembly,
     public: Vec<u64>,
 }
 
 const BUNDLE: &[u8; 4] = b"SCYB";
 
-impl<'a> Graph<'a> {
-    /// Register the Base and Step keys of `program` over this graph.
-    pub fn register_cycle(
-        &self,
-        program: Program,
-        start: Start,
-    ) -> Result<Cycle<'_, 'a>, StepError> {
-        let first = self.register_projected()?;
-        let tip_pin = if start == Start::Tip {
-            self.tip_pin(&first)?
-        } else {
-            0
-        };
-        Cycle::anchored(first, program, start, tip_pin).map_err(StepError::Verifier)
-    }
-
-    // first_values packs the folded statement, then copies its raw pins.
-    // Locate a direct copy of the tip using the receiver's own serializer,
-    // before reading any receipt. Seal and Pair have different pin
-    // layouts. Ignore all packed statement bytes.
-    fn tip_pin(&self, first: &ProjectedVerifier<'_, 'a>) -> Result<usize, StepError> {
-        let mut blank = vec![[0; 4]; self.nodes.len()];
-        let (statement, _, _) = self.prepare(&blank)?;
-        let pins = first.child.values(&blank)?;
-        let header = packed_header(&first.child.key, &first.digest, &pins)
-            .1
-            .len();
-        let mut probe = |tip: State| -> Result<Vec<u64>, StepError> {
-            *blank.last_mut().ok_or(StepError::Codec)? = tip;
-            first.child.values(&blank)
-        };
-        let left: State = [1, 2, 4, 8];
-        let right = left.map(|word| !word);
-        let lo = probe(left)?;
-        let hi = probe(right)?;
-        if lo.len() != pins.len() || hi.len() != pins.len() {
-            return Err(StepError::Codec);
-        }
-        pins.windows(left.len())
-            .enumerate()
-            .skip(statement.len().div_ceil(8))
-            .find_map(|(i, zero)| {
-                let range = i..i + left.len();
-                (zero == [0; 4] && lo[range.clone()] == left && hi[range] == right)
-                    .then_some(header + i)
-            })
-            .ok_or(StepError::BadStatement("missing graph tip pins"))
-    }
-}
 fn normalized(c: &mut Compiled, shape: &Shape) -> Result<(), String> {
     let k = &mut c.assembly.key;
     shape.apply(&k.layout, &mut k.spec)
@@ -919,7 +847,7 @@ fn normalized(c: &mut Compiled, shape: &Shape) -> Result<(), String> {
 
 const LEAF: &[u8] = b"dsig-sheetpan/cycle/leaf/v1";
 
-/// The key of a leaf without an anchor for the starts `start` admits,
+/// The key of a leaf for the starts `start` admits,
 /// assigned for the stated first state `stated` (`None` in a registration
 /// compile), the Step digest `step` and, in a tree, the Join and Shared
 /// digests `tree`. It verifies no child. Its equations publish the stated
@@ -964,12 +892,9 @@ fn leaf(
     )?;
     super::super::work::base(
         &layout,
-        layout.id("main").unwrap(),
         program,
         start,
         stated,
-        0,
-        &[],
         rows,
         &mut words,
         &mut spec,
@@ -980,9 +905,9 @@ fn leaf(
     Ok((a, public))
 }
 
-impl Cycle<'static, 'static> {
-    /// Register a cycle whose first state is `initial`, with no anchor,
-    /// over the compact table.
+impl Cycle {
+    /// Register a cycle whose first state is `initial`, over the compact
+    /// table.
     pub fn register(program: Program, initial: Vec<u64>) -> Result<Self, StepError> {
         Self::register_sized(program, Start::Constant(initial), Size::Compact)
     }
@@ -995,16 +920,13 @@ impl Cycle<'static, 'static> {
         start: Start,
         size: Size,
     ) -> Result<Self, StepError> {
-        if start == Start::Tip {
-            return Err(StepError::BadStatement("a tip start needs an anchor"));
-        }
         let programs = Programs {
             step: &program,
             join: None,
         };
         let (a, _) = leaf(programs, &start, None, &[0; 50], None, size.vars())
             .map_err(StepError::Verifier)?;
-        Self::settle(None, a.key, program, None, start).map_err(StepError::Verifier)
+        Self::settle(a.key, program, None, start).map_err(StepError::Verifier)
     }
 
     /// Register a tree: leaves at the starts `start` admits, Steps that apply `step` to
@@ -1026,9 +948,6 @@ impl Cycle<'static, 'static> {
         join: Program,
         start: Start,
     ) -> Result<Self, StepError> {
-        if start == Start::Tip {
-            return Err(StepError::BadStatement("a tip start needs an anchor"));
-        }
         if join.state_words() != 2 * step.state_words()
             || join.ports().state_out.len() != step.state_words()
             || join.copies() != 1
@@ -1052,51 +971,13 @@ impl Cycle<'static, 'static> {
             Size::Wide.vars(),
         )
         .map_err(StepError::Verifier)?;
-        Self::settle(None, a.key, step, Some(join), start).map_err(StepError::Verifier)
-    }
-}
-
-impl<'g, 'a> Cycle<'g, 'a> {
-    fn anchored(
-        first: ProjectedVerifier<'g, 'a>,
-        program: Program,
-        start: Start,
-        tip_pin: usize,
-    ) -> Result<Self, String> {
-        let id = first.key.spec.spec_digest();
-        let blank = vec![0; first.key.spec.dynamic_positions.len()];
-        let work = Work {
-            programs: Programs {
-                step: &program,
-                join: None,
-            },
-            start: &start,
-            tip_pin,
-        };
-        let seed = compile_mode(
-            &[Child {
-                key: &first.key,
-                digest: id,
-                pins: &blank,
-                input: &Input::dummy(&first.key)?,
-            }],
-            true,
-            Phase::Base([0; 50], work),
-        )?;
-        let anchor = Anchor {
-            first,
-            bridge: seed.query,
-            id,
-            tip_pin,
-        };
-        Self::settle(Some(anchor), seed.assembly.key, program, None, start)
+        Self::settle(a.key, step, Some(join), start).map_err(StepError::Verifier)
     }
 
     // Find the common message schedule of the leaf key and the keys that
     // verify any kind of child: the Step key, and in a tree the Join key
     // and the fourth key.
     fn settle(
-        anchor: Option<Anchor<'g, 'a>>,
         mut base: Key,
         program: Program,
         join: Option<Program>,
@@ -1233,7 +1114,6 @@ impl<'g, 'a> Cycle<'g, 'a> {
                     return Err("cycle base has no neutral carry".into());
                 }
                 return Ok(Self {
-                    anchor,
                     maps,
                     program,
                     join,
@@ -1364,21 +1244,8 @@ impl<'g, 'a> Cycle<'g, 'a> {
                 .sum::<usize>()
     }
 
-    fn public(
-        &self,
-        outputs: &[State],
-        coords: &[E],
-        kind: u64,
-        count: Count,
-        carry: &[E],
-        work: &[u64],
-    ) -> Result<Vec<u64>, StepError> {
-        let mut public = match &self.anchor {
-            Some(anchor) => anchor.values(outputs, coords)?,
-            None if outputs.is_empty() && coords.is_empty() => vec![],
-            None => return Err(StepError::Codec),
-        };
-        public.extend(work);
+    fn public(&self, kind: u64, count: Count, carry: &[E], work: &[u64]) -> Vec<u64> {
+        let mut public = work.to_vec();
         public.push(kind);
         public.extend(digest_words(&self.maps.step_id));
         if self.maps.form.tree {
@@ -1387,44 +1254,7 @@ impl<'g, 'a> Cycle<'g, 'a> {
         }
         public.extend(count);
         encode(&mut public, carry);
-        Ok(public)
-    }
-}
-impl Anchor<'_, '_> {
-    /// Anchor coordinates a receipt carries: the SFQ1 query and the Base's
-    /// own residual query.
-    fn coords(&self) -> usize {
-        self.first.query.len() + self.bridge.len()
-    }
-
-    fn first_values(&self, outputs: &[State], coords: &[E]) -> Result<Vec<u64>, StepError> {
-        let pins = self.first.child.values(outputs)?;
-        let k = &self.first.child.key;
-        let answer = self
-            .first
-            .query
-            .evaluate(&k.layout, &k.spec, self.first.digest, &pins, coords)
-            .map_err(StepError::Verifier)?;
-        let (_, mut public) = packed_header(k, &self.first.digest, &pins);
-        public.extend(pins);
-        append_query(&mut public, coords, answer);
-        Ok(public)
-    }
-
-    /// The statement prefix of every receipt over this anchor.
-    fn values(&self, outputs: &[State], coords: &[E]) -> Result<Vec<u64>, StepError> {
-        if coords.len() != self.coords() {
-            return Err(StepError::Codec);
-        }
-        let (a, b) = coords.split_at(self.first.query.len());
-        let mut public = self.first_values(outputs, a)?;
-        let k = &self.first.key;
-        let answer = self
-            .bridge
-            .evaluate(&k.layout, &k.spec, self.id, &public, b)
-            .map_err(StepError::Verifier)?;
-        append_query(&mut public, b, answer);
-        Ok(public)
+        public
     }
 }
 /// How the last node of a receipt is opened.
@@ -1440,8 +1270,6 @@ enum Ending {
 struct Frame<'a> {
     /// The kind word of the receipt's statement.
     kind: u64,
-    outputs: Vec<State>,
-    anchor: Vec<E>,
     carry: Vec<E>,
     work: Vec<u64>,
     proof: &'a [u8],
@@ -1468,7 +1296,7 @@ fn sum(left: Count, right: Count) -> Result<Count, StepError> {
 fn increment(old: Count) -> Result<Count, StepError> {
     sum(old, [0; 5])
 }
-impl Cycle<'_, '_> {
+impl Cycle {
     fn read<'a>(&self, count: Count, bytes: &'a [u8]) -> Result<Frame<'a>, StepError> {
         let mut r = Reader::new(bytes);
         r.tag(WIRE).ok_or(StepError::Codec)?;
@@ -1487,26 +1315,13 @@ impl Cycle<'_, '_> {
         if (kind == ck::LEAF) != (count == [0; 5]) || self.maps.key(kind).is_none() {
             return Err(StepError::BadStatement("wrong cycle kind"));
         }
-        let nodes = self
-            .anchor
-            .as_ref()
-            .map_or(0, |a| a.first.child.graph.nodes.len());
-        let mut outputs = vec![[0; 4]; nodes];
-        for word in outputs.iter_mut().flatten() {
-            *word = r.word().ok_or(StepError::Codec)?;
-        }
         let mut work = vec![0; self.program.statement_words()];
         for word in &mut work {
             *word = r.word().ok_or(StepError::Codec)?;
         }
-        let anchor = r
-            .exts(self.anchor.as_ref().map_or(0, Anchor::coords))
-            .ok_or(StepError::Codec)?;
         let carry = r.exts(WIDTH).ok_or(StepError::Codec)?;
         Ok(Frame {
             kind,
-            outputs,
-            anchor,
             carry,
             work,
             proof: r.rest(),
@@ -1514,8 +1329,8 @@ impl Cycle<'_, '_> {
     }
 
     /// Decide a receipt for the receiver's own size `count`, and return
-    /// the statement it proves. Compare `outputs` (over an anchor),
-    /// `state` and `digest` with the expected values. [`Program::digest`]
+    /// the statement it proves. Compare `state` and `digest` with the
+    /// expected values. [`Program::digest`]
     /// recomputes a requested history.
     pub fn verify(&self, count: Count, bytes: &[u8]) -> Result<Accepted, StepError> {
         self.decide(count, bytes, Ending::Open)
@@ -1536,14 +1351,7 @@ impl Cycle<'_, '_> {
     // The key of a frame's kind and the statement the receiver rebuilds
     // from the frame and its own size `count`.
     fn pins(&self, frame: &Frame<'_>, count: Count) -> Result<(&Key, Vec<u64>), StepError> {
-        let pins = self.public(
-            &frame.outputs,
-            &frame.anchor,
-            frame.kind,
-            count,
-            &frame.carry,
-            &frame.work,
-        )?;
+        let pins = self.public(frame.kind, count, &frame.carry, &frame.work);
         let (key, _) = self.maps.key(frame.kind).ok_or(StepError::Codec)?;
         Ok((key, pins))
     }
@@ -1568,7 +1376,6 @@ impl Cycle<'_, '_> {
         };
         let digest = frame.work.len() - 4;
         Ok(Accepted {
-            outputs: frame.outputs,
             state: frame.work[..s].to_vec(),
             public: frame.work[s..s + m].to_vec(),
             digest: frame.work[digest..].try_into().unwrap(),
@@ -1585,10 +1392,8 @@ impl Cycle<'_, '_> {
         seed: [u8; 32],
     ) -> Result<(&Key, [u8; 50], Vec<u8>, Vec<u64>, Vec<u64>), StepError> {
         let Node {
-            outputs,
             kind,
             count,
-            anchor,
             assembly: mut a,
             public,
         } = node;
@@ -1604,7 +1409,7 @@ impl Cycle<'_, '_> {
         let carry = decode(&public[public.len() - WIDTH * 5..]);
         let end = public.len() - self.maps.form.extra();
         let work = public[end - self.program.statement_words()..end].to_vec();
-        if self.public(&outputs, &anchor, kind, count, &carry, &work)? != public {
+        if self.public(kind, count, &carry, &work) != public {
             return Err(StepError::BadStatement("cycle statement drift"));
         }
         // Four words of the line segment that no row reads. With them the
@@ -1626,13 +1431,9 @@ impl Cycle<'_, '_> {
         if self.maps.form.tree {
             w.word(kind);
         }
-        for &x in outputs.iter().flatten() {
-            w.word(x);
-        }
         for x in work {
             w.word(x);
         }
-        w.exts(&anchor);
         w.exts(&carry);
         Ok((key, id, w.finish(), public, a.words))
     }
@@ -1749,47 +1550,6 @@ impl Cycle<'_, '_> {
         Ok(accepted)
     }
 
-    /// Consume an unverified SFQ1 with tip `tip` as the witness of the
-    /// leaf of an anchored cycle.
-    pub fn begin(&self, tip: State, bytes: &[u8], seed: [u8; 32]) -> Result<Vec<u8>, StepError> {
-        let first = self
-            .anchor
-            .as_ref()
-            .ok_or(StepError::BadStatement("cycle has no anchor"))?;
-        let mut r = Reader::new(bytes);
-        r.tag(TAG).ok_or(StepError::Codec)?;
-        let outputs = read_outputs(&mut r, first.first.child.graph.nodes.len(), tip)?;
-        let mut anchor = r.exts(first.first.query.len()).ok_or(StepError::Codec)?;
-        let pins = first.first_values(&outputs, &anchor)?;
-        let input = Input::read(&mut r, true)?;
-        let work = Work {
-            programs: self.programs(),
-            start: &self.start,
-            tip_pin: first.tip_pin,
-        };
-        let c = compile_mode(
-            &[Child {
-                key: &first.first.key,
-                digest: first.id,
-                pins: &pins,
-                input: &input,
-            }],
-            false,
-            Phase::Base(self.maps.step_id, work),
-        )
-        .map_err(StepError::Prover)?;
-        anchor.extend_from_slice(&c.coords);
-        let node = Node {
-            outputs,
-            kind: ck::LEAF,
-            count: [0; 5],
-            anchor,
-            assembly: c.assembly,
-            public: c.public,
-        };
-        self.issue(node, seed, Ending::Open)
-    }
-
     fn programs(&self) -> Programs<'_> {
         Programs {
             step: &self.program,
@@ -1822,9 +1582,6 @@ impl Cycle<'_, '_> {
 
     /// [`Self::leaf_at`] without its opening.
     pub fn leaf_at_held(&self, start: &[u64], seed: [u8; 32]) -> Result<Held, StepError> {
-        if self.anchor.is_some() || self.start == Start::Tip {
-            return Err(StepError::BadStatement("cycle starts at an anchor"));
-        }
         let m = &self.maps;
         let vars = m.step.layout.bit_vars();
         let tree = m.form.tree.then_some([&m.join_id, &m.shared_id]);
@@ -1832,10 +1589,8 @@ impl Cycle<'_, '_> {
             leaf(self.programs(), &self.start, Some(start), &m.step_id, tree, vars)
                 .map_err(StepError::Prover)?;
         let node = Node {
-            outputs: vec![],
             kind: ck::LEAF,
             count: [0; 5],
-            anchor: vec![],
             assembly,
             public,
         };
@@ -1925,14 +1680,7 @@ impl Cycle<'_, '_> {
             return Err(StepError::BadStatement("cycle witness length"));
         }
         let next = increment(count)?;
-        let pins = self.public(
-            &frame.outputs,
-            &frame.anchor,
-            frame.kind,
-            count,
-            &frame.carry,
-            &frame.work,
-        )?;
+        let pins = self.public(frame.kind, count, &frame.carry, &frame.work);
         let input = Input::read(&mut Reader::new(frame.proof), true)?;
         let m = &self.maps;
         let (child, id) = m.key(frame.kind).ok_or(StepError::Codec)?;
@@ -1960,10 +1708,8 @@ impl Cycle<'_, '_> {
         )
         .map_err(StepError::Prover)?;
         Ok(Node {
-            outputs: frame.outputs,
             kind: ck::STEP,
             count: next,
-            anchor: frame.anchor,
             assembly: c.assembly,
             public: c.public,
         })
@@ -2037,7 +1783,7 @@ impl Cycle<'_, '_> {
         let mut pins = vec![];
         let mut inputs = vec![];
         for (frame, size) in frames.iter().zip([left.0, right.0]) {
-            pins.push(self.public(&[], &[], frame.kind, size, &frame.carry, &frame.work)?);
+            pins.push(self.public(frame.kind, size, &frame.carry, &frame.work));
             inputs.push(Input::read(&mut Reader::new(frame.proof), true)?);
         }
         let fill = |old: &[E], fresh: &[E], out: &mut [E]| self.quotient(old, fresh, out);
@@ -2065,10 +1811,8 @@ impl Cycle<'_, '_> {
         }
         let c = compile_mode(&children, false, Phase::Node(job)).map_err(StepError::Prover)?;
         let node = Node {
-            outputs: vec![],
             kind: ck::JOIN,
             count,
-            anchor: vec![],
             assembly: c.assembly,
             public: c.public,
         };

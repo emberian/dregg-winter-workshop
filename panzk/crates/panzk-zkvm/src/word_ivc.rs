@@ -58,7 +58,7 @@ impl Tip {
 
     /// Decide `receipt` under `cycle` at this tip's count and accept it
     /// only if it proves this state and digest.
-    pub fn verify(&self, cycle: &Cycle<'_, '_>, receipt: &[u8]) -> Result<(), StepError> {
+    pub fn verify(&self, cycle: &Cycle, receipt: &[u8]) -> Result<(), StepError> {
         let accepted = cycle.verify(self.count(), receipt)?;
         if accepted.state != self.state || accepted.digest != self.digest {
             return Err(StepError::BadStatement("receipt proves another history"));
@@ -118,7 +118,7 @@ impl WordIvc {
 
     /// Register this program's cycle from the constant start `initial`.
     /// Building its keys is the expensive part of a receiver's setup.
-    pub fn cycle(&self, initial: Vec<u64>) -> Result<Cycle<'static, 'static>, StepError> {
+    pub fn cycle(&self, initial: Vec<u64>) -> Result<Cycle, StepError> {
         Cycle::register(self.program().clone(), initial)
     }
 
@@ -169,7 +169,7 @@ impl WordIvc {
     /// [`Tip::verify`] against the returned tip.
     pub fn append<A: AsRef<[u64]>>(
         &self,
-        cycle: &Cycle<'_, '_>,
+        cycle: &Cycle,
         tip: &Tip,
         receipt: &[u8],
         advice: &[A],

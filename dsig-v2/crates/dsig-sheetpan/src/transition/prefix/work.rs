@@ -96,9 +96,6 @@ pub enum Start {
     Stated,
     /// Any state whose leaf digest is this registered checkpoint.
     Checkpoint(Digest),
-    /// The Base key links a four-word state to the anchor graph's tip,
-    /// so the cycle continues the anchored history.
-    Tip,
 }
 
 #[derive(Clone, Debug)]
@@ -707,19 +704,15 @@ fn read_back(spec: &UnifiedStepSpec, words: &[u64], at: usize, len: usize, publi
 /// Base key: the leaf states its first state, publishes it, zero public
 /// words and padding, and the leaf digest of the state, one chain of
 /// digest blocks in the tree segment directly below `rows.base`. The state
-/// is the constant of `Start::Constant`, the anchor tip at `tip_pin` among
-/// the child's pins for `Start::Tip`, and otherwise `stated`; a
+/// is the constant of `Start::Constant` and otherwise `stated`; a
 /// registration compile without a leaf to prove passes `None`, which
 /// states zeros and gives the same key.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn base(
     layout: &Layout,
-    main: SegId,
     program: &Program,
     start: &Start,
     stated: Option<&[u64]>,
-    tip_pin: usize,
-    pins: &[u64],
     rows: Rows,
     words: &mut [u64],
     spec: &mut UnifiedStepSpec,
@@ -731,16 +724,13 @@ pub(super) fn base(
     if s == 0 {
         return Err("a leaf states a nonempty first state".into());
     }
-    let (tip, fixed, checkpoint) = match start {
-        Start::Constant(values) if values.len() == s => (false, values.clone(), vec![]),
+    let (fixed, checkpoint) = match start {
+        Start::Constant(values) if values.len() == s => (values.clone(), vec![]),
         Start::Constant(_) => return Err("initial state length".into()),
-        Start::Stated => (false, vec![], vec![]),
-        Start::Checkpoint(c) => (false, vec![], c.to_vec()),
-        Start::Tip if s == 4 && tip_pin + 4 <= pins.len() => (true, vec![], vec![]),
-        Start::Tip => return Err("a tip start needs a four-word state".into()),
+        Start::Stated => (vec![], vec![]),
+        Start::Checkpoint(c) => (vec![], c.to_vec()),
     };
     let values = match (start, stated) {
-        (Start::Tip, _) => vec![0; s],
         (Start::Constant(values), Some(v)) if v != values => {
             return Err("the stated start is not the registered constant".into())
         }
@@ -765,9 +755,6 @@ pub(super) fn base(
     let tree = tree(layout, spec, rows, first)?;
     let params = encode(
         &[
-            usize::from(tip),
-            tip_pin,
-            uni::PIN_WORD,
             program.system.word_count,
             program.pad,
             at,
@@ -785,7 +772,7 @@ pub(super) fn base(
     }
     Template::decode(WORK_BASE)?
         .piece(&params)?
-        .install(layout, &[seg, main, tree], words, spec)?;
+        .install(layout, &[seg, tree], words, spec)?;
     let len = spec.dynamic_positions.len() - at;
     public.resize(at + len, 0);
     read_back(spec, words, at, len, public);
@@ -1524,7 +1511,6 @@ mod tests {
         let checkpoint = program.leaf_digest(&stated).unwrap();
         let cases = [
             (Start::Constant(vec![5, 6, 7, 8]), None, [5, 6, 7, 8]),
-            (Start::Tip, None, [11, 12, 13, 14]),
             (Start::Stated, Some(&stated[..]), stated),
             (Start::Checkpoint(checkpoint), Some(&stated[..]), stated),
         ];
@@ -1536,11 +1522,8 @@ mod tests {
                 spec.dynamic_positions.push(at + uni::compact_pin_word(i));
             }
             let mut public = pins.clone();
-            base(
-                &layout, main, &program, &start, values, 2, &pins, rows, &mut words, &mut spec,
-                &mut public,
-            )
-            .unwrap();
+            base(&layout, &program, &start, values, rows, &mut words, &mut spec, &mut public)
+                .unwrap();
             spec.validate(&layout).unwrap();
             assert_eq!(&public[6..10], &want);
             assert_eq!(public[10], 0);
@@ -1567,10 +1550,6 @@ mod tests {
                 words[work + i] ^= 1;
                 assert!(!accepted, "{start:?} stated start word {i}");
             }
-            if start == Start::Tip {
-                words[at + uni::compact_pin_word(3)] ^= 1;
-                assert!(decide(&words, &public).is_err());
-            }
         }
         let other = program.leaf_digest(&[1, 2, 3, 4]).unwrap();
         assert_ne!(other, program.leaf_digest(&stated).unwrap());
@@ -1583,12 +1562,9 @@ mod tests {
             assert!(
                 base(
                     &layout,
-                    main,
                     &program,
                     &start,
                     values,
-                    0,
-                    &pins,
                     rows,
                     &mut vec![0; layout.words()],
                     &mut empty(),

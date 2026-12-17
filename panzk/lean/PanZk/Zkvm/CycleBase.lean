@@ -74,15 +74,13 @@ def carryAt (lp : List Nat) : Nat := sizeAt lp + 5
     program `c` under ports `p`, the constant start (`[]` when the leaf
     states its start freely), the checkpoint (`[]` for none), its statement
     padding and position, the work segment's word variables, the tree
-    segment's Keccak instances and the first leaf digest block, the pin
-    word of the child statement layout, and the leaf piece's parameter
-    words. -/
+    segment's Keccak instances and the first leaf digest block, and the
+    leaf piece's parameter words. -/
 structure BaseKey where
   c : WordCircuit
   p : Ports
   start : List Word
   checkpoint : List Word
-  pinWord : Nat
   pad : Nat
   pos : Nat
   wordVars : Nat
@@ -91,16 +89,16 @@ structure BaseKey where
   treeLaneVars : Nat
   leaf : List Nat
 
-/-- The Base work piece of a registration (`work::base`, no anchor). -/
+/-- The Base work piece of a registration (`work::base`). -/
 def BaseKey.work (b : BaseKey) : Piece :=
-  Work.Base.template.piece (baseReg b.c b.p false b.start b.checkpoint 0 b.pinWord b.pad b.pos b.wordVars
+  Work.Base.template.piece (baseReg b.c b.p b.start b.checkpoint b.pad b.pos b.wordVars
     b.instances b.first b.treeLaneVars).params
 
 /-- The leaf piece of a registration (`cycle::base_bind`). -/
 def BaseKey.leafPiece (b : BaseKey) : Piece := Leaf.template.piece b.leaf
 
 /-- A table on which the Base key's two pieces hold, with statement words
-    `x`: the work piece over `seg` (local `0` work, `1` main, `2` tree) and
+    `x`: the work piece over `seg` (local `0` work, `1` tree) and
     the leaf piece over `segL` (local `0` counter, `1` line). -/
 def BaseKey.Holds (perm : List UInt64 → List UInt64) (b : BaseKey) (seg segL : Nat → Seg)
     (x : Nat → UInt64) : Prop :=
@@ -152,8 +150,8 @@ theorem base_field (perm : List UInt64 → List UInt64) {A : Type} (e : Experime
         f.digest = leafDigest perm s ∧ value n = 0 ∧ y = neutral := by
   intro tape a f n y hsh
   obtain ⟨-, seg, segL, x, ⟨hW, hL, hP, hX, hW', hX'⟩, rfl, rfl, rfl⟩ | ⟨hne, -⟩ := hsh
-  · obtain ⟨hdig, hstart, -, hchk, -, -⟩ :=
-      base_sound perm b.c b.p false b.start b.checkpoint 0 b.pinWord b.pad b.pos b.wordVars b.instances
+  · obtain ⟨hdig, hstart, hchk, -, -⟩ :=
+      base_sound perm b.c b.p b.start b.checkpoint b.pad b.pos b.wordVars b.instances
         b.first b.treeLaneVars seg x hs hW hL hP hX
     obtain ⟨-, hsize, hcarry⟩ := LeafSound.leaf_holds ops b.leaf segL x ops_zero hW' hX'
     refine ⟨_, hst _ ⟨by simp [statementFrame], hstart, fun h4 => hdig.symm.trans (hchk h4)⟩, rfl, hdig, ?_, ?_⟩

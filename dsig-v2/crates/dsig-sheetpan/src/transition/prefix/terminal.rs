@@ -239,7 +239,7 @@ pub(super) fn verify(key: &Key, values: &[u64], packet: &[u8]) -> Result<(), Str
     sv.finish(&opening, &mut t).map_err(reason)
 }
 
-impl Cycle<'_, '_> {
+impl Cycle {
     /// As [`Cycle::advance`], ending the history: the new receipt carries a
     /// lattice opening and cannot be advanced again.
     pub fn advance_terminal(
