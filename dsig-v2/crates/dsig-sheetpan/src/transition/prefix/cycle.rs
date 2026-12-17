@@ -537,14 +537,22 @@ pub(super) fn publish(
             &mut a.words,
             &mut key.spec,
         )?;
-        // Its two claims are the children's folded claims.
-        for (from, to) in lines.iter().zip([gate::OLD_WORD, gate::FRESH_WORD]) {
-            let pairs: Vec<_> = (0..WIDTH)
-                .flat_map(|j| (0..5).map(move |limb| 8 * j + limb))
-                .map(|w| (gate::OUT_WORD + w, to + w))
-                .collect();
-            copy(&mut key.spec, *from, m.line, &pairs);
-        }
+        // Its old and fresh claims are the two children's folded claims:
+        // `Dsig.Sheetpan.Line.Merge` (`LineSound.merged`).
+        let [left, right] = lines[..] else {
+            return Err("a merge folds two children".into());
+        };
+        static MERGE_LINKS: std::sync::OnceLock<Result<crate::lean_piece::Template, String>> =
+            std::sync::OnceLock::new();
+        crate::lean_piece::install_with(
+            &MERGE_LINKS,
+            crate::lean_piece::LINE_MERGE,
+            &[WIDTH as u64],
+            &key.layout,
+            &[left, right, m.line],
+            &mut a.words,
+            &mut key.spec,
+        )?;
         line = m.line;
     }
     let key = &mut a.key;
@@ -581,20 +589,6 @@ pub(super) fn publish(
     spec.validate(&key.layout).map_err(reason)
 }
 
-fn copy(spec: &mut UnifiedStepSpec, a: SegId, b: SegId, pairs: &[(usize, usize)]) {
-    for group in pairs.chunks(240) {
-        spec.link_ranges.push(LinkRangeRule {
-            src_seg: a,
-            src_word_base: 0,
-            src_stride_log: 0,
-            dst_seg: b,
-            dst_word_base: 0,
-            dst_stride_log: 0,
-            count: 1,
-            word_pairs: group.to_vec(),
-        });
-    }
-}
 pub(super) fn indices(q: &Query, s: &uni::Slots) -> [usize; 3] {
     [s.alpha_in, s.tr_zeta, s.sq_zeta].map(|slot| q.slots.iter().position(|&i| i == slot).unwrap())
 }

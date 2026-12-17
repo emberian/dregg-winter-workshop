@@ -71,6 +71,8 @@ pub const LINE_BIND: &[u8] = include_bytes!("../descriptors/line_bind.spg");
 pub const LINE_ANSWERS: &[u8] = include_bytes!("../descriptors/line_answers.spg");
 /// `Dsig.Sheetpan.Line.Publish.template`: the kind, size and carry of a Step or Join statement.
 pub const LINE_PUBLISH: &[u8] = include_bytes!("../descriptors/line_publish.spg");
+/// `Dsig.Sheetpan.Line.Merge.template`: a Join's merge fold reads the folded claims it merges.
+pub const LINE_MERGE: &[u8] = include_bytes!("../descriptors/line_merge.spg");
 
 /// Install template `bytes` at parameter words `ps` with piece-local
 /// segment `i` at `segs[i]`, decoding it once per `cache`.

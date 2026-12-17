@@ -35,7 +35,11 @@ Frobenius ladders follow the tapped coordinates and the coordinates up to
 the selectors are zero; each selector coordinate is the gate's selector
 word with four zero limbs. `answers` ties the two proposed answers to the
 child verifier's static correction and weight (piece-local `0` the pin
-segment, `1` the claims segment, `2` the line segment). `publish` is the
+segment, `1` the claims segment, `2` the line segment). `Merge` ties a
+merge fold of a Join to the two claims it folds: the folded claims of
+piece-local segments `0` (child 0's line or the previous merge's) and `1`
+(the next child's line) are the old and fresh claims of segment `2`, the
+merge's line (`cycle::publish`). `publish` is the
 head and carry of a Step or Join statement (`cycle::publish`, piece-local
 `0` the counter segment, `1` the line segment).
 
@@ -212,6 +216,33 @@ def weighted : TLink :=
 def template : Tmpl := .app (.one (.link correction)) (.one (.link weighted))
 
 end Answers
+
+namespace Merge
+
+/-- The fields of the claims a Join merges. -/
+def width : Ex := P 0
+
+/-- Words of `width` lanes, five limbs each. -/
+def count : Ex := 5 * width
+
+/-- Word of limb `m % 5` of lane `base + m / 5`. -/
+def limb (base : Nat) (m : Ex) : Ex := .lit (8 * base) + 8 * (m / 5) + m % 5
+
+/-- Pair `chunk k + i` of link `k` from the folded claim of piece-local
+    segment `src` into lanes `dst` of segment `2`. -/
+def piece (src dst : Nat) : TLink :=
+  { srcSeg := .lit src, dstSeg := 2, copy := false,
+    pairs := .range (.min (.lit Bind.chunk) (count - .lit Bind.chunk * .var 0))
+      (.one (limb out (.lit Bind.chunk * .var 1 + .var 0), limb dst (.lit Bind.chunk * .var 1 + .var 0))) }
+
+def links (src dst : Nat) : Many TItem :=
+  .range ((count + .lit (Bind.chunk - 1)) / .lit Bind.chunk) (.one (.link (piece src dst)))
+
+/-- The folded claim of segment `0` is the merge's old claim, that of
+    segment `1` its fresh claim. -/
+def template : Tmpl := .app (links 0 old) (links 1 fresh)
+
+end Merge
 
 namespace Publish
 
