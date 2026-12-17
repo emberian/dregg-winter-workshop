@@ -97,7 +97,7 @@ sp-ssp1	panzk-zkvm	lib	-	word_ivc::arena::projection::tests::false_route_receipt
 sp-ssp1	panzk-zkvm	lib	-	word_ivc::arena::projection::tests::same_observation_two_receipts	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 sp-ssp1	panzk-zkvm	lib	-	word_ivc::arena::projection::requests::tests::mixed_arity_and_policy	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 sp-ssp1	panzk-zkvm	lib	-	word_ivc::sem::tests lair::tests::journal::induction::registration	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
-wibe	dreggference-sdk	test:mesh_release	-	role_and_two_seats_deliver_one_bounded_delegation vm_and_role_keys_agree_on_canonical_scopes	light	-	-
+wibe	dreggference-sdk	test:mesh_release	-	role_and_two_seats_deliver_one_bounded_delegation policy_ids_differ_by_scope_and_a_policy_requires_an_operation	light	-	-
 wibe	dsig-dark-coord	lib	-	authmesh_gate	light	-	-
 pyret-g2	dreggference-sdk	test:personal_continuation	-	fill_evidence_on_local_osaka	heavy	-	--ignored --exact --nocapture
 hiding	dreggference-p3	lib	-	ordinary_tape_matches_the_ordinary_terms exit_tape_matches_the_ordinary_terms exit_kernel_matches_the_dummy_rounds forms_are_the_lean_gates exit_forms_are_the_lean_gates	light	-	-
