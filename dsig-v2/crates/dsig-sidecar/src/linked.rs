@@ -2,8 +2,8 @@
 //! being public: the linked mode of [`Sidecar`] for any Lean-emitted circuit whose `linkRange`
 //! lies in its `pubBits`, for `n` copies. Two links, by opening:
 //! * one-round openings (the passkey's one P-256 signature, whose bits stay hidden): the product
-//!   link ([`crate::mac_link`]), three masked MACs of the copy's `768` bits proved by grand
-//!   products, its masks inside `V_D`;
+//!   link ([`crate::mac_link`]), three masked MACs of one copy's [`SHARED_BITS`] linked bits
+//!   proved by grand products, its masks inside `V_D`;
 //! * batch openings (`n` copies of public data, an EVM block's signatures): the parity link
 //!   ([`crate::parity_link`]), [`parity_link::reps`] MACs with tensor challenges over the string
 //!   with copy `c`'s slot `s` at position `c · 2^lb + s`, whose bits are the parities of revealed
@@ -36,14 +36,18 @@
 //!   MACs of the committed bits (the grand products) is not stated in Lean. Parity link:
 //!   `Dsig.Sidecar.ParityLink` (`mac_reps_count`: `(k + 1) 2^-128` per repetition; the revealed
 //!   sums' parities are the MACs of the committed bits, `parity_mac`, `parity_of_eq`, `lin_count`);
-//!   `Dsig.Sidecar.Secp256k1.linked_of_bits_eq` reads equal strings as `Linked`.
+//!   `Dsig.Sidecar.Secp256k1.linked_of_bits_eq` reads equal strings as `Linked`, and
+//!   `Dsig.Sidecar.ParityLinkSound.secp256k1_link_sound_gf128` composes the opening of the
+//!   batched claim in [`Sidecar::verify_linked`] and the sums' checks to `Linked`.
 
 use dsig_field::Transcript;
 use dsig_field::rng::XofRng;
 
 use crate::basefold::{self, CircleBaseFoldProof, CircleCommitment, CircleP256Profile, CircleProverState};
 use crate::field::{PrimeField, Scalar};
-use crate::mac_link::{self, MAC_BITS, MacLinkError, MacLinkMaskLayout, MacLinkMasks, MacLinkProof, MacLinkWitnessSlots, REPS, SHARED_BITS};
+use crate::mac_link::{
+    self, BLOCKS, MAC_BITS, MacLinkError, MacLinkMaskLayout, MacLinkMasks, MacLinkProof, MacLinkWitnessSlots, REPS, SHARED_BITS,
+};
 use crate::parity_link::{self, ParityLinkProof, ParityShape};
 use crate::quad_gkr::{self, QuadGkrMasks, QuadGkrProof};
 use crate::sidecar::{Opening, Sidecar, SidecarError};
@@ -58,9 +62,9 @@ impl From<MacLinkError> for SidecarError {
 /// Which link a linked layout uses, and its room.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LinkedSlots {
-    /// The product link: the 384 mask bits `b`, then its masks, below the copies' regions and
-    /// above the GKR masks, for `2^g` groups of [`SHARED_BITS`] linked bits.
-    Product { b_bits: usize, mac_mask_base: usize, g: usize, end: usize },
+    /// The product link of one copy's [`SHARED_BITS`] linked bits: the 384 mask bits `b`, then
+    /// its masks, below the copy's regions and above the GKR masks.
+    Product { b_bits: usize, mac_mask_base: usize, end: usize },
     /// The parity link: nothing in `V_D`.
     Parity { shape: ParityShape },
 }
@@ -79,10 +83,12 @@ impl LinkedSlots {
     ) -> Result<Self, SidecarError> {
         match opening {
             Opening::OneRound => {
-                let g = mac_link::shape_g(n * link.1);
+                if n != 1 || link.1 != SHARED_BITS {
+                    return Err(SidecarError::Layout);
+                }
                 let mac_mask_base = base + MAC_BITS;
-                let masks = MacLinkMaskLayout::compute::<S>(mac_mask_base, g);
-                Ok(Self::Product { b_bits: base, mac_mask_base, g, end: mac_mask_base + masks.total_base_slots })
+                let masks = MacLinkMaskLayout::compute::<S>(mac_mask_base);
+                Ok(Self::Product { b_bits: base, mac_mask_base, end: mac_mask_base + masks.total_base_slots })
             }
             Opening::Batch(_) => {
                 let shape = ParityShape::new(profile, log_block, log_copies, n, link.0, link.1).ok_or(SidecarError::Layout)?;
@@ -140,7 +146,7 @@ pub struct SidecarLinkedCommitted<'a, B: PrimeField, S: Scalar<Base = B>> {
 }
 
 enum Phase2Link {
-    Product { challenges_a: [Vec<u128>; REPS] },
+    Product { challenges_a: [[u128; BLOCKS]; REPS] },
     Parity { betas: Vec<Vec<u128>>, sums: ParityLinkProof },
 }
 
@@ -179,11 +185,10 @@ impl<B: PrimeField> Sidecar<B> {
     /// The product link's slots in `V_D`: the linked bits where the copy's slots sit, the mask
     /// bits and masks below the regions.
     fn mac_slots(&self) -> Result<MacLinkWitnessSlots, SidecarError> {
-        let Some(LinkedSlots::Product { b_bits, mac_mask_base, g, .. }) = self.linked else { return Err(SidecarError::Layout) };
+        let Some(LinkedSlots::Product { b_bits, mac_mask_base, .. }) = self.linked else { return Err(SidecarError::Layout) };
         let l = &self.layout;
-        let (count, start) = (self.circuit.link_count, self.circuit.link_start);
         Ok(MacLinkWitnessSlots {
-            x_slots: (0..SHARED_BITS << g).map(|j| (j < self.n * count).then(|| l.slot(j / count, start + j % count))).collect(),
+            x_slots: (0..SHARED_BITS).map(|t| l.slot(0, self.circuit.link_start + t)).collect(),
             b_bits_start: b_bits,
             one_wire: l.slot(0, 0),
             mask_base_slot: mac_mask_base,
@@ -226,14 +231,14 @@ impl<B: PrimeField> Sidecar<B> {
             }
         }
         let ml_masks = match ls {
-            LinkedSlots::Product { b_bits, mac_mask_base, g, .. } => {
+            LinkedSlots::Product { b_bits, mac_mask_base, .. } => {
                 if mac_masks.len() != REPS {
                     return Err(SidecarError::Witness("one MAC mask per repetition"));
                 }
                 for m in 0..MAC_BITS {
                     v_d[b_bits + m] = if (mac_masks[m / 128] >> (m % 128)) & 1 == 1 { B::ONE } else { B::ZERO };
                 }
-                Some((*mac_mask_base, *g))
+                Some(*mac_mask_base)
             }
             LinkedSlots::Parity { .. } => {
                 if !mac_masks.is_empty() {
@@ -244,7 +249,7 @@ impl<B: PrimeField> Sidecar<B> {
         };
         let gkr_masks = QuadGkrMasks::<S>::sample_and_write_log_ins(self.template.log_ins(), self.gkr_mask_base, &mut v_d, rng)?;
         let ml_masks = match ml_masks {
-            Some((base, g)) => Some(MacLinkMasks::<S>::sample_and_write(base, g, &mut v_d, rng)?),
+            Some(base) => Some(MacLinkMasks::<S>::sample_and_write(base, &mut v_d, rng)?),
             None => None,
         };
         let pub_bits = self.public_bits(copies);
@@ -299,9 +304,9 @@ impl<B: PrimeField> Sidecar<B> {
         let layers = make_layer_views(&self.template, &z1p, &z2p);
         let lin = quad_gkr::verify_layers(&self.input_map(pub_bits, &[]), &layers, self.gkr_mask_base, &proof.gkr, &mut t)?;
         let (form_l, claim_l) = match (ls, &proof.link) {
-            (LinkedSlots::Product { g, .. }, LinkProof::Product(p)) => {
+            (LinkedSlots::Product { .. }, LinkProof::Product(p)) => {
                 let macs: [u128; REPS] = macs.try_into().map_err(|_| SidecarError::PublicInput("MAC count"))?;
-                let l = mac_link::verify_mac_link(&self.mac_slots()?, &mac_link::mac_challenges(&link_challenge, *g), &macs, p, &mut t)?;
+                let l = mac_link::verify_mac_link(&self.mac_slots()?, &mac_link::mac_challenges(&link_challenge), &macs, p, &mut t)?;
                 (l.form, l.claim)
             }
             (LinkedSlots::Parity { shape }, LinkProof::Parity(p)) => {
@@ -349,9 +354,9 @@ impl<B: PrimeField> Sidecar<B> {
             return None;
         }
         let link = match self.linked.as_ref()? {
-            LinkedSlots::Product { g, .. } => {
+            LinkedSlots::Product { .. } => {
                 let mut sl = link_sl;
-                let p = MacLinkProof::<S>::read_bytes(&mut sl, *g)?;
+                let p = MacLinkProof::<S>::read_bytes(&mut sl)?;
                 if !sl.is_empty() {
                     return None;
                 }
@@ -381,10 +386,11 @@ impl<'a, B: PrimeField, S: Scalar<Base = B>> SidecarLinkedCommitted<'a, B, S> {
         let mut t = sc.linked_transcript(&self.pub_bits, &self.commitment.root, external);
         let link_challenge = mac_link::link_challenge(&mut t);
         let (link, macs) = match sc.linked.as_ref().ok_or(SidecarError::Layout)? {
-            LinkedSlots::Product { g, .. } => {
-                let challenges_a = mac_link::mac_challenges(&link_challenge, *g);
+            LinkedSlots::Product { .. } => {
+                let challenges_a = mac_link::mac_challenges(&link_challenge);
                 let masks: [u128; REPS] = self.mac_masks.as_slice().try_into().map_err(|_| SidecarError::Layout)?;
-                let macs = mac_link::compute_macs(&challenges_a, &self.shared, &masks).to_vec();
+                let shared: &[bool; SHARED_BITS] = self.shared.as_slice().try_into().map_err(|_| SidecarError::Layout)?;
+                let macs = mac_link::compute_macs(&challenges_a, shared, &masks).to_vec();
                 for m in &macs {
                     t.absorb(b"mac", &m.to_le_bytes());
                 }
