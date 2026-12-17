@@ -31,7 +31,8 @@ use dsig_binfield::{BinTarget, BinTranscript, BinZkProfile};
 use dsig_field::rng::XofRng;
 use dsig_slab::deferred::{prove_deferred_block, verify_deferred_block};
 use dsig_slab::slab_circuit::{
-    CallCo, LoadedSlabCircuit, SLAB_CIRCUIT_TRANSCRIPT_TAG, prove_slab_circuit, verify_slab_circuit,
+    CallCo, LoadedSlabCircuit, SLAB_CIRCUIT_TRANSCRIPT_TAG, SlabCircuitProof, prove_slab_circuit,
+    verify_slab_circuit,
 };
 use dsig_slab::{SlabProver, SlabVerifier};
 use panzk_zkvm::simd_jit::CompiledWordWitness;
@@ -193,10 +194,13 @@ fn bank_hash_proves_a_block_replayed_by_svm() {
 /// The whole bank: `PanZk.Solana.BankStep.stepCircuit` of the `fill.json` bank's change table (11
 /// changes, 20 images including both 131,170-byte SlotHistory images), whose theorem
 /// `Dreggference.Finality.SolanaStep.stepCircuit_step` says every satisfying trace is a
-/// `SolanaChain.Step`. The vector holds the image words, the parent coordinates and the bank-hash
-/// message words; the circuit's output must be the bank hash Agave froze. The circuit is not
-/// committed: `solana-consensus-emit DIR CHANGES_JSON bank` (solana-lift/lean) writes
-/// `DIR/solana_bank_step.{slcl,vec}`.
+/// `SolanaChain.Step`. The circuit opens the parent's lattice vector from the parent bank hash
+/// (`BankStep.openRows`), so its 26 public words are the bank hash's inner message words 0-17
+/// (the parent bank hash, the signature count, the last blockhash) and the 8 words of the child
+/// bank hash. The vector holds the image words, the parent coordinates, the opening's message words
+/// and the bank-hash message words; the circuit's output must be the bank hash Agave froze. The
+/// circuit is not committed: `solana-consensus-emit DIR CHANGES_JSON bank` (solana-lift/lean)
+/// writes `DIR/solana_bank_step.{slcl,vec}`.
 #[test]
 #[ignore = "needs SOLANA_STEP_DIR holding the emitted bank step circuit"]
 fn bank_step_proves_agaves_frozen_bank() {
@@ -213,7 +217,7 @@ fn bank_step_proves_agaves_frozen_bank() {
     let witness = solve(&circuit, &index, &values);
     let solve_ms = t.elapsed().as_secs_f64() * 1e3;
     let io: Vec<u64> = circuit.pub_io_words().iter().map(|&i| witness[i]).collect();
-    assert_eq!(io.len(), 18 + 2048 + 8);
+    assert_eq!(io.len(), 18 + 8);
     let digest: Vec<u8> = io[io.len() - 8..].iter().flat_map(|&x| (x as u32).to_be_bytes()).collect();
     assert_eq!(digest, frozen, "circuit output is Agave's frozen bank hash");
     circuit.check_witness(&io, &witness).unwrap();
@@ -356,4 +360,221 @@ fn bank_step_and_term_with_deferred_arx_tables() {
     other[last] ^= 1;
     let changed = [(&step, other.as_slice()), (&term, term_io.as_slice())];
     assert!(verify_deferred_block(&changed, CONTEXT, target, &proof).is_err());
+}
+
+/// What a receiver is given for one bank: the shape of its change table (as
+/// `solana-consensus-emit` writes `.shape`: a little-endian `u64` count, then per change the old
+/// image length, the new image length, 0 when absent, and the differing word, each a `u64`), the
+/// claim's 26 public words and the proof's bytes.
+struct BankClaim {
+    shape: Vec<u8>,
+    io: Vec<u64>,
+    proof: Vec<u8>,
+}
+
+/// The changes of a shape and its images (old and new images present).
+fn shape_counts(shape: &[u8]) -> (usize, usize) {
+    let word = |at: usize| u64::from_le_bytes(shape[at..at + 8].try_into().unwrap());
+    let n = word(0) as usize;
+    assert_eq!(shape.len(), 8 + 24 * n);
+    let images = (0..n).map(|k| (word(8 + 24 * k) != 0) as usize + (word(16 + 24 * k) != 0) as usize).sum();
+    (n, images)
+}
+
+/// Eight public words of 32-bit values as the 32 bytes of a bank hash.
+fn hash_bytes(words: &[u64]) -> Vec<u8> {
+    words.iter().flat_map(|&x| (x as u32).to_be_bytes()).collect()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The proving side for bank `name`: the circuit, vector and shape that
+/// `solana-consensus-emit DIR CHANGES_JSON bank <name>.json` wrote, the witness solved, its output
+/// checked against the bank hash Agave froze, proved. Prints the circuit's size and the prover's
+/// costs; returns the claim with the prove ms.
+fn prove_named_bank(dir: &str, name: &str, seed: u8) -> (BankClaim, f64) {
+    let read = |ext: &str| std::fs::read(format!("{dir}/solana_bank_step_{name}.{ext}")).unwrap();
+    let (shape, slcl, vec) = (read("shape"), read("slcl"), read("vec"));
+    let circuit = LoadedSlabCircuit::from_slcl_bytes(&slcl).unwrap();
+    let (index, values, frozen) = placed(&vec);
+
+    let t = Instant::now();
+    let witness = solve(&circuit, &index, &values);
+    let solve_ms = t.elapsed().as_secs_f64() * 1e3;
+    let io: Vec<u64> = circuit.pub_io_words().iter().map(|&i| witness[i]).collect();
+    assert_eq!(io.len(), 18 + 8);
+    assert_eq!(hash_bytes(&io[18..26]), frozen, "{name}: circuit output is Agave's frozen bank hash");
+    circuit.check_witness(&io, &witness).unwrap();
+
+    let mut rng = XofRng::from_seed([seed; 32]);
+    let t = Instant::now();
+    let proof = prove_slab_circuit(&circuit, &io, &witness, CONTEXT, BinZkProfile::Everyday80, &mut rng).unwrap();
+    let prove_ms = t.elapsed().as_secs_f64() * 1e3;
+
+    // `BankStep.stepCircuit` has two arx blocks: every lattice term's BLAKE3 compressions, then the
+    // bank hash's and the parent opening's SHA-256 compressions.
+    let plan = circuit.build_plan(&io).unwrap();
+    assert_eq!(plan.arx_cos.len(), 2);
+    let (changes, images) = shape_counts(&shape);
+    let proof = proof.to_bytes();
+    println!(
+        "bank {name}, proving: {changes} changes, {images} images; {} words, {} rows, {} BLAKE3 and {} SHA-256 \
+         compressions, table 2^{} bits, key {} B; witness {solve_ms:.0} ms, prove {prove_ms:.1} ms, proof {} B",
+        circuit.num_words(),
+        circuit.word_system().num_rows(),
+        plan.arx_cos[0].instances,
+        plan.arx_cos[1].instances,
+        plan.layout.bit_vars(),
+        slcl.len(),
+        proof.len(),
+    );
+    (BankClaim { shape, io, proof }, prove_ms)
+}
+
+/// What a receiver holds after checking a chain of bank claims, and its cost per bank: key bytes,
+/// ms to load the key and build its plan, verify ms.
+struct ReceivedChain {
+    first_parent: Vec<u8>,
+    last_child: Vec<u8>,
+    banks: usize,
+    costs: Vec<(usize, f64, f64)>,
+}
+
+/// The receiving side, given only each bank's shape, public words and proof bytes, and `key`: the
+/// circuit a receiver computes from a shape (`Dreggference.Finality.SolanaBankKey.bankKey`; here
+/// the file `solana-consensus-emit FILE key SHAPE` wrote from that shape). It verifies each proof
+/// under the key of its own shape, so by `bankCanon` each accepted claim is `Bank s.length` of its
+/// 26 words, and checks every seam: a bank's child hash (public words 18-25) is the next bank's
+/// parent hash (words 0-7), word by word as 32-bit values, which by `banks_fold` makes the claims
+/// one chain from the first parent hash to the last child hash.
+fn receive(claims: &[BankClaim], key: &dyn Fn(&[u8]) -> Vec<u8>) -> Result<ReceivedChain, String> {
+    let (Some(first), Some(last)) = (claims.first(), claims.last()) else {
+        return Err("no bank".into());
+    };
+    let mut costs = Vec::new();
+    for (k, c) in claims.iter().enumerate() {
+        if c.io.len() != 26 || c.io.iter().any(|&x| x >> 32 != 0) {
+            return Err(format!("bank {k}: the public words are not 26 values of 32 bits"));
+        }
+        let t = Instant::now();
+        let slcl = key(&c.shape);
+        let circuit = LoadedSlabCircuit::from_slcl_bytes(&slcl).map_err(|e| format!("bank {k}: key: {e:?}"))?;
+        circuit.build_plan(&c.io).map_err(|e| format!("bank {k}: plan: {e:?}"))?;
+        let key_ms = t.elapsed().as_secs_f64() * 1e3;
+        let proof = SlabCircuitProof::from_bytes(&c.proof).ok_or(format!("bank {k}: the proof bytes do not decode"))?;
+        let t = Instant::now();
+        verify_slab_circuit(&circuit, &c.io, CONTEXT, BinZkProfile::Everyday80, &proof)
+            .map_err(|e| format!("bank {k}: {e:?}"))?;
+        costs.push((slcl.len(), key_ms, t.elapsed().as_secs_f64() * 1e3));
+        if let Some(next) = claims.get(k + 1) {
+            if c.io[18..26] != next.io[0..8] {
+                return Err(format!("seam {k}: the child hash is not the next bank's parent hash"));
+            }
+        }
+    }
+    Ok(ReceivedChain {
+        first_parent: hash_bytes(&first.io[0..8]),
+        last_child: hash_bytes(&last.io[18..26]),
+        banks: claims.len(),
+        costs,
+    })
+}
+
+/// The Step and Join applications of a fold script (`SolanaLift.Consensus.Fold`; `solana_fold.rs`
+/// proves them).
+fn fold_applications(script: &[u8]) -> (usize, usize) {
+    let word = |at: usize| u64::from_le_bytes(script[at..at + 8].try_into().unwrap());
+    assert_eq!(word(0), u64::from_le_bytes(*b"SOLFOLD1"));
+    let (mut steps, mut joins, mut at) = (0, 0, 16);
+    loop {
+        let (kind, len) = (word(at), word(at + 24) as usize);
+        at += 32 + len;
+        match kind {
+            0 => return (steps, joins),
+            1 => steps += 1,
+            2 => joins += 1,
+            _ => panic!("record kind {kind}"),
+        }
+    }
+}
+
+/// Two consecutive banks of the capture whose change tables have different shapes (`rollback`: 8
+/// changes, `fill`: 11), each proved under the key of its own shape, linked into one receipt by
+/// the seam of their bank hashes, beside the fold of the same two banks. `SOLANA_STEP_DIR` holds
+/// what `solana-consensus-emit` (solana-lift/lean) writes there:
+///
+/// ```sh
+/// gzip -dc consensus/agave/changes.json.gz > "$TMP/changes.json"
+/// E=solana-lift/lean/.lake/build/bin/solana-consensus-emit
+/// $E "$DIR" "$TMP/changes.json" bank rollback.json fill.json   # solana_bank_step_<name>.{shape,slcl,vec}
+/// $E "$DIR" "$TMP/changes.json" fold                           # solana_fold_2.script
+/// for n in rollback fill; do $E "$DIR/solana_bank_key_$n.slcl" key "$DIR/solana_bank_step_$n.shape"; done
+/// ```
+///
+/// The receiver gets keys only through the shapes: each `solana_bank_key_<name>.slcl` is the
+/// circuit `key` mode computed from `solana_bank_step_<name>.shape` alone.
+#[test]
+#[ignore = "needs SOLANA_STEP_DIR holding the emitted banks rollback and fill, their keys and the two-bank fold script"]
+fn two_banks_of_different_shapes_link_into_one_receipt() {
+    let dir = std::env::var("SOLANA_STEP_DIR").expect("SOLANA_STEP_DIR");
+    let names = ["rollback", "fill"];
+    let keys: Vec<(Vec<u8>, Vec<u8>)> = names
+        .iter()
+        .map(|n| {
+            (
+                std::fs::read(format!("{dir}/solana_bank_step_{n}.shape")).unwrap(),
+                std::fs::read(format!("{dir}/solana_bank_key_{n}.slcl")).unwrap(),
+            )
+        })
+        .collect();
+    let key = |shape: &[u8]| -> Vec<u8> {
+        keys.iter().find(|(s, _)| s == shape).map(|(_, k)| k.clone()).expect("a key computed from this shape")
+    };
+
+    let (rollback, rollback_ms) = prove_named_bank(&dir, "rollback", 0xB7);
+    let (fill, fill_ms) = prove_named_bank(&dir, "fill", 0xB8);
+    let frozen = placed(&std::fs::read(format!("{dir}/solana_bank_step_fill.vec")).unwrap()).2.to_vec();
+    let claims = [rollback, fill];
+
+    let chain = receive(&claims, &key).unwrap();
+    assert_eq!(chain.banks, 2);
+    assert_eq!(chain.last_child, frozen, "the receipt ends at fill's frozen bank hash");
+
+    // The second bank's proof under the first bank's key.
+    let mut under_first = BankClaim { shape: claims[0].shape.clone(), io: claims[1].io.clone(), proof: claims[1].proof.clone() };
+    assert!(receive(std::slice::from_ref(&under_first), &key).is_err());
+    under_first.shape = claims[1].shape.clone();
+    assert!(receive(std::slice::from_ref(&under_first), &key).is_ok());
+    // A changed public word of either claim (the signature count of the first, the last blockhash
+    // of the second).
+    for (k, w) in [(0, 8), (1, 17)] {
+        let mut changed: Vec<BankClaim> =
+            claims.iter().map(|c| BankClaim { shape: c.shape.clone(), io: c.io.clone(), proof: c.proof.clone() }).collect();
+        changed[k].io[w] ^= 1;
+        assert!(receive(&changed, &key).is_err(), "bank {k}, public word {w} changed");
+    }
+    // The same two claims in the other order do not link.
+    let swapped: Vec<BankClaim> =
+        claims.iter().rev().map(|c| BankClaim { shape: c.shape.clone(), io: c.io.clone(), proof: c.proof.clone() }).collect();
+    assert!(receive(&swapped, &key).is_err());
+
+    for (name, (key_bytes, key_ms, verify_ms)) in names.iter().zip(&chain.costs) {
+        println!("bank {name}, receiving: key {key_bytes} B, load key and build plan {key_ms:.0} ms, verify {verify_ms:.1} ms");
+    }
+    let (steps, joins) = fold_applications(&std::fs::read(format!("{dir}/solana_fold_2.script")).unwrap());
+    println!(
+        "receipt of {} banks, {} -> {}: prove {:.1} ms, verify {:.1} ms, proofs {} B, keys {} B \
+         (Everyday80, DSIG_THREADS {:?}); the fold of the same two banks (solana_fold_2.script): \
+         {steps} Step and {joins} Join applications",
+        chain.banks,
+        hex(&chain.first_parent),
+        hex(&chain.last_child),
+        rollback_ms + fill_ms,
+        chain.costs.iter().map(|c| c.2).sum::<f64>(),
+        claims.iter().map(|c| c.proof.len()).sum::<usize>(),
+        chain.costs.iter().map(|c| c.0).sum::<usize>(),
+        std::env::var("DSIG_THREADS").ok(),
+    );
 }
