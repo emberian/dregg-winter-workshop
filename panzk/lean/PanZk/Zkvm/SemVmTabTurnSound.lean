@@ -20,7 +20,8 @@ against `pre_root`. Here:
   `settled_root` with exactly the public outputs, unless two different eight-word blocks have
   one sponge digest. By `SemVmState.turns_sound` a chain of such proofs whose roots meet is the
   fold of `tabStep` over the calls.
-* **`tabTurnStateBook`, `emitTabTurn`**: the `SVS1` bytes Rust loads, and their digest. -/
+* **`tabTurnStateBook`, `tabTurnDigest`**: the `SVS1` bytes Rust loads, and their digest
+  (written by `panzk-semstate-emit`, `SemStateEmit.lean`). -/
 
 namespace PanZk.Zkvm.SemVmTabTurn
 
@@ -160,14 +161,6 @@ def tabTurnStateBook : ByteArray := encodeStateBook tabTurnBook tabTurnAbi
 (Rust `SemVmProgram::book_digest` of the loaded state book). -/
 def tabTurnDigest : List UInt8 :=
   Dsig.Emit.turboShake256List tabTurnStateBook.data.toList SemVmBookDigest.bookDomain SemVmBookDigest.digestBytes
-
-/-- Write `tab_turn.semstate` and its digest line into `outDir`. -/
-def emitTabTurn (outDir : String) : IO Unit := do
-  IO.FS.createDirAll outDir
-  IO.FS.writeBinFile s!"{outDir}/tab_turn.semstate" tabTurnStateBook
-  IO.FS.writeFile s!"{outDir}/state_book_digests.txt"
-    s!"tab_turn.semstate {String.join (tabTurnDigest.map SemVmBookDigest.hexByte)}\n"
-  IO.println s!"SEMSTATE {outDir}/tab_turn.semstate (bytes={tabTurnStateBook.size})"
 
 end PanZk.Zkvm.SemVmTabTurn
 

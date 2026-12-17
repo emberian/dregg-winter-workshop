@@ -840,8 +840,8 @@ elab "sem_bcarry_bounds" : tactic => do
   evalTactic (← `(tactic| intro __w __hmem))
   evalTactic (← `(tactic| simp only [List.mem_cons, List.not_mem_nil, or_false] at __hmem))
   evalTactic (← `(tactic| (try contradiction)))
-  evalTactic (← `(tactic| repeat (rcases __hmem with rfl | __hmem)))
-  evalTactic (← `(tactic| all_goals (try subst __w)))
+  evalTactic (← `(tactic| repeat' (rcases __hmem with __hmem | __hmem)))
+  evalTactic (← `(tactic| all_goals (try subst __hmem)))
   evalTactic (← `(tactic| all_goals sem_omega))
 
 elab "sem_bvcgen_step" : tactic => withMainContext do

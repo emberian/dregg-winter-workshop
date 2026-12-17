@@ -16,7 +16,6 @@ import PanZk.Bushel.SaltedLeafSlab
 import PanZk.ZkTls.ChaChaPolyEmit
 import PanZk.Zkvm.SemVmChaChaBook
 import PanZk.Zkvm.SemVmBookDigest
-import PanZk.Zkvm.SemVmTabTurnSound
 import PanZk.Zkvm.SemVmTranscript
 import PanZk.Zkvm.SemVmQueryPhase
 import PanZk.ZkLean.SemVmBook
@@ -89,9 +88,6 @@ open Dsig.Compiler.RegionDescriptor
   three-call example run (`PanZk.WitnessedCall.Run.Example.emitRunExample`: each call's request,
   private ranges, layout, salts and server response, the run's identifier and a known answer of
   its context) into `OUT_DIR/witnessed_run_example/`.
-* `panzk-zkvm-emit sem-vm-state-artifacts OUT_DIR`:
-  write `tab_turn.semstate` (`PanZk.Zkvm.SemVmTabTurn.tabTurnStateBook`: the tab escrow turn as an
-  `SVS1` state book with its two state entries) and `state_book_digests.txt` into `OUT_DIR`.
 * `panzk-zkvm-emit zktls-chacha-poly-artifacts OUT_DIR`:
   write all 5 `ChaCha20-Poly1305` word-spine CSR `WPRG` v1 sub-circuits (`chacha20_otk.wprog`,
   `chacha20_enc_block.wprog`, `poly1305_step0.wprog`, `poly1305_step.wprog`, `poly1305_finalize.wprog`)
@@ -269,9 +265,6 @@ def main (args : List String) : IO UInt32 := do
     PanZk.WitnessedCall.RecordBook.emitCallBook outDir
     PanZk.WitnessedCall.Run.emitRunBook outDir
     PanZk.WitnessedCall.Run.Example.emitRunExample outDir
-    return 0
-  | ["sem-vm-state-artifacts", outDir] =>
-    PanZk.Zkvm.SemVmTabTurn.emitTabTurn outDir
     return 0
   | ["sem-vm-tx-artifacts", outDir] =>
     PanZk.Zkvm.SemVmTranscript.emitTxArtifacts outDir
