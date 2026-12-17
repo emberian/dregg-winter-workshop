@@ -125,3 +125,15 @@ dreggference/evm/artifacts
 dreggference/posters/*.png
 dreggference/posters/*.pdf
 dreggference/web/public/*.wasm
+
+# emit-all (small): written by scripts/emit-all, listed in scripts/artifacts.tsv
+/onion/crates/dregg-onion/descriptors/onion_stamp_d16.slbc
+/solana-lift/artifacts/spl_token_transfer_checked.wprg
+/solana-lift/artifacts/spl_token_transfer_lattice.wprg
+/solana-lift/artifacts/spl_token_transfer.wprg
+/solana-lift/artifacts/spl_token_transfer.chain
+/solana-lift/artifacts/spl_token_transfer_checked.chain
+/aikwua/crates/aikwua-telemetry/artifacts/state_chain.dsig.cbor
+/aikwua/crates/aikwua-telemetry/artifacts/envelope.dsig.cbor
+/consensus/compiler/receipt_activity.table
+/consensus/research/epoch/quorum/fixture.json
