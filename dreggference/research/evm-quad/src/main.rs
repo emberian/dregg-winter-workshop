@@ -14,7 +14,7 @@ use std::{fs, path::Path, sync::LazyLock, time::Instant};
 const D: usize = 16;
 const TAG: &[u8] = b"DRGQN5K";
 const DOMAIN: &[u8] = b"dregg/evm-quad/v1";
-const TARGET: BinTarget = BinTarget::Classical128;
+const TARGET: BinTarget = BinTarget::Everyday80;
 type Node = [u8; 32];
 
 static EMPTY: LazyLock<[Node; D]> = LazyLock::new(|| {
