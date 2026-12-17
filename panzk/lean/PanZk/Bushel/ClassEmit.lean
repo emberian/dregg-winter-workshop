@@ -1,6 +1,7 @@
 import PanZk.Bushel.EscrowCell
 import PanZk.Bushel.VoiceCell
 import PanZk.Bushel.CapCell
+import PanZk.Bushel.Home
 
 /-! Write the classes of the kit as the cycle registers them. For each class
 `<name>_step.wprog` is its circuit (`Kit.Class.circuit`, as `WPRG` v1) and
@@ -10,7 +11,11 @@ import PanZk.Bushel.CapCell
 class with Joins also has `<name>_join.wprog` and `<name>_join.ports`, its
 Join program (`Kit.Join.circuit`, `Kit.Join.ports`), which the cycle
 registers as the join program of the class's tree (`Cycle::register_tree`):
-the capability (`Cap.join`). The
+the capability (`Cap.join`). The home of the voice, the capability and the
+escrow (`Kit.homeCls`, `PanZk.Bushel.Home`) is one class of the kit like the
+others: `home_step.*` is its circuit and its ports and hash ports (every
+class's, moved into the home), `home_join.*` the capability's Join at home
+(`Kit.homeJoin`). The
 bytes are written only when they decode to a circuit of the same counters.
 Run from panzk/lean: `lake exe panzk-class-emit ../crates/panzk-zkvm/artifacts`
 (`scripts/emit-all`, job `panzk/class-steps`). `panzk-zkvm` registers each
@@ -72,9 +77,13 @@ def main (args : List String) : IO Unit := do
     sizes "voice" PanZk.Bushel.Voice.cls
     sizes "cap" PanZk.Bushel.Cap.cls
     IO.println s!"cap: join: {PanZk.Bushel.Cap.join.circuit.andRows.length}"
+    sizes "home" PanZk.Bushel.Kit.homeCls
+    IO.println s!"home: join: {PanZk.Bushel.Kit.homeJoin.circuit.andRows.length}"
     return
   let [dir] := args | throw (IO.userError "expected the artifacts directory")
   emit dir "escrow" PanZk.Bushel.Escrow.cls
   emit dir "voice" PanZk.Bushel.Voice.cls
   emit dir "cap" PanZk.Bushel.Cap.cls
   emitJoin dir "cap" PanZk.Bushel.Cap.join
+  emit dir "home" PanZk.Bushel.Kit.homeCls
+  emitJoin dir "home" PanZk.Bushel.Kit.homeJoin

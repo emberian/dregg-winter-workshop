@@ -669,6 +669,10 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/cap_step.wprog
 /panzk/crates/panzk-zkvm/artifacts/cap_join.ports
 /panzk/crates/panzk-zkvm/artifacts/cap_join.wprog
+/panzk/crates/panzk-zkvm/artifacts/home_step.ports
+/panzk/crates/panzk-zkvm/artifacts/home_step.wprog
+/panzk/crates/panzk-zkvm/artifacts/home_join.ports
+/panzk/crates/panzk-zkvm/artifacts/home_join.wprog
 /panzk/crates/panzk-zkvm/artifacts/escrow_step_slab.slbc
 /panzk/crates/panzk-zkvm/artifacts/escrow_step_elim.slbc
 /panzk/crates/panzk-zkvm/artifacts/escrow_step_elim.keep
