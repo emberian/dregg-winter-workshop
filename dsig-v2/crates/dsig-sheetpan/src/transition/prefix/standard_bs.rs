@@ -14,78 +14,8 @@ use crate::lean_piece::{BS, Template, consts};
 use crate::unified::UnifiedStepSpec;
 use dsig_slab::{Layout, SegId};
 use std::sync::OnceLock;
-#[cfg(test)]
-use crate::structured::{RowBinExtLin as L, RowBinExtRegion as Region, RowBinExtTerm as T};
-#[cfg(test)]
-use dsig_binfield::BinExt as E;
 
-#[cfg(test)]
-const BASE: usize = 6000;
 pub const IND_TARGET_WORD: usize = 8 * consts::BS_IND_TARGET_SLOT;
-#[cfg(test)]
-const SLOT_VARS: usize = 9;
-
-/// Slot `slot` of `main` as a form, the way the hand-written rows address it.
-#[cfg(test)]
-pub(super) fn at(slot: usize) -> L {
-    L::zero().with_term(T::fixed(
-        (slot % (1 << SLOT_VARS)) as u32,
-        0,
-        (slot >> SLOT_VARS) as u32,
-    ))
-}
-
-/// The hand-written row builder the Lean templates replaced, kept only for
-/// the comparison tests of the pieces that used it.
-#[cfg(test)]
-pub(super) struct Gates<'a> {
-    pub(super) row: Region,
-    words: &'a mut [u64],
-    pub(super) next: usize,
-}
-
-#[cfg(test)]
-impl<'a> Gates<'a> {
-    pub(super) fn new(main: SegId, words: &'a mut [u64], next: usize) -> Self {
-        // The recorder checks canonical tails throughout this segment.
-        let mut row = Region::new(main, SEGMENT_VARS - 9 - SLOT_VARS, SLOT_VARS);
-        row.tail_lane_end = 0;
-        Self { row, words, next }
-    }
-
-    // The same operands fill the witness and define the constraints.
-    pub(super) fn assign(&mut self, dst: usize, a: L, b: L, c: L) -> L {
-        let eval = |x: &L| Region::eval_lin_words(x, self.words, SLOT_VARS, 0);
-        let value = eval(&a) * eval(&b) ^ eval(&c);
-        Region::write_slot(self.words, 0, dst, 0, value);
-        let out = at(dst);
-        self.row.push_mul(0, 1, a, b, c.xor_with(&out));
-        out
-    }
-
-    pub(super) fn fma(&mut self, a: L, b: L, c: L) -> L {
-        let slot = self.next;
-        self.next += 1;
-        self.assign(slot, a, b, c)
-    }
-    pub(super) fn mul(&mut self, a: L, b: L) -> L {
-        self.fma(a, b, L::zero())
-    }
-
-    fn product(&mut self, factors: impl Iterator<Item = L>) -> L {
-        factors
-            .reduce(|a, b| self.mul(a, b))
-            .unwrap_or_else(|| L::constant(E::ONE))
-    }
-
-    pub(super) fn eq(&mut self, x: &[usize], y: &[usize]) -> L {
-        self.product(
-            x.iter()
-                .zip(y)
-                .map(|(&a, &b)| at(a).xor_with(&at(b)).with_const(E::ONE)),
-        )
-    }
-}
 
 /// The parameter words of `Dsig.Sheetpan.Bs.template`.
 fn params(s: &Slots) -> Vec<u64> {
@@ -137,113 +67,15 @@ pub fn finish(
         .install(layout, &[main], words, spec)
 }
 
-/// The rows as this file wrote them by hand before they came from Lean,
-/// kept only to compare the two registrations. Removed once compared.
-#[cfg(test)]
-mod hand {
-    use super::*;
-
-    pub(super) fn finish(
-        layout: &Layout,
-        main: SegId,
-        s: &Slots,
-        words: &mut [u64],
-        spec: &mut UnifiedStepSpec,
-    ) -> Result<(), String> {
-    let mut g = Gates::new(main, &mut words[layout.word_range(main)], BASE);
-    g.row
-        .push_mul(0, 1, at(s.bs_t_val), at(s.bs_e_val), at(s.bs_k_final));
-
-    let val_eq = g.eq(&s.bs_tau_i, &s.bs_r_i);
-    let products = g.product(s.bs_prod_finals.iter().copied().map(at));
-    g.row.push_mul(0, 1, val_eq, products, at(s.bs_prod_final));
-
-    // Seven base-four digits. Sum equality over all three bits then
-    // remove the absent digit 111. This also works at Boolean challenges.
-    let (z_m, z_i) = s.bs_zp.split_at(3);
-    let all = g.eq(&s.bs_tau_m, z_m);
-    let absent = g.product(s.bs_tau_m.iter().chain(z_m).copied().map(at));
-    let rows = g.eq(&s.bs_tau_i2, z_i);
-    let mask = g.mul(all.xor_with(&absent), rows);
-    let hot =
-        super::super::lookup::one_hot_poly(s.bs_oh_finals.map(at), at(s.bs_beta), |a, b| g.mul(a, b));
-    g.row.push_mul(0, 1, mask, hot, at(s.bs_oh_final));
-
-    // Gamma starts at power zero on the first product and continues
-    // through all six one-hot finals. Fuse the additions with Horner rows.
-    let mut acc = at(s.bs_oh_finals[5]);
-    for &slot in s.bs_prod_finals[1..]
-        .iter()
-        .chain(&s.bs_oh_finals[..5])
-        .rev()
-    {
-        acc = g.fma(at(s.bs_gamma_ind), acc, at(slot));
-    }
-    g.assign(
-        IND_TARGET_WORD / 8,
-        at(s.bs_gamma_ind),
-        acc,
-        at(s.bs_prod_finals[0]),
-    );
-    spec.binext_regions.push(g.row);
-    Ok(())
-    }
-}
-
-/// The Lean template registers the hand rows: same spec digest, same
-/// filled table, for two slot assignments.
-#[test]
-fn lean_bs_rows_equal_the_hand_rows() {
-    use crate::transition::join::wrap::opening::empty;
-    use dsig_binfield::BinTranscript;
-    let layout = Layout::new(&[("main", SEGMENT_VARS)]).unwrap();
-    let main = layout.id("main").unwrap();
-    let mut tx = BinTranscript::new(b"bs-lean-hand");
-    for spread in [1, 41] {
-        let mut next = 0;
-        let mut fresh = || {
-            next += spread;
-            next % 5900
-        };
-        let mut many = |n: usize| (0..n).map(|_| fresh()).collect::<Vec<_>>();
-        let s = Slots {
-            bs_tau_i: many(10),
-            bs_r_i: many(10),
-            bs_r_k: many(14),
-            bs_tau_m: many(3),
-            bs_tau_i2: many(10),
-            bs_zp: many(13),
-            bs_e_val: many(1)[0],
-            bs_t_val: many(1)[0],
-            bs_beta: many(1)[0],
-            bs_gamma_ind: many(1)[0],
-            bs_prod_finals: many(7).try_into().unwrap(),
-            bs_oh_finals: many(6).try_into().unwrap(),
-            bs_k_final: many(1)[0],
-            bs_prod_final: many(1)[0],
-            bs_oh_final: many(1)[0],
-            ..Slots::default()
-        };
-        let mut words = vec![0; layout.words()];
-        let w = &mut words[layout.word_range(main)];
-        for i in 0..5900 {
-            Region::write_slot(w, 0, i, 0, tx.challenge_ext());
-        }
-        let mut other = words.clone();
-        let (mut a, mut b) = (empty(), empty());
-        finish(&layout, main, &s, &mut words, &mut a).unwrap();
-        hand::finish(&layout, main, &s, &mut other, &mut b).unwrap();
-        assert_eq!(a.spec_digest(), b.spec_digest(), "spread={spread}");
-        assert!(words == other, "spread={spread}");
-    }
-}
-
 #[test]
 fn masked_digit_and_horner_match_native() {
+    use crate::structured::RowBinExtRegion as Region;
     use dsig_binfield::{
-        BinTranscript,
+        BinExt as E, BinTranscript,
         poly::{eq_eval, eq_table},
     };
+    /// First scratch slot of the template, `Dsig.Sheetpan.Bs.base`.
+    const BASE: usize = 6000;
     let layout = Layout::new(&[("main", SEGMENT_VARS)]).unwrap();
     let main = layout.id("main").unwrap();
     let s = Slots {
