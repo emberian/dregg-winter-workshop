@@ -18,6 +18,8 @@ insecure-synthetic-pki = ["dep:rcgen"]
 [dependencies]
 base64 = { workspace = true }
 ciborium = "0.2"
+# Ed25519 certificate links (RFC 8410), as pqtlsn's offline test PKI issues them.
+ed25519-dalek = "2.2"
 dcap-qvl = { version = "0.5", default-features = false, features = ["std", "rustcrypto", "default-x509"] }
 hex = { workspace = true }
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }

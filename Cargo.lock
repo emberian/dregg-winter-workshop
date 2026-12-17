@@ -9234,6 +9234,7 @@ dependencies = [
  "base64 0.22.1",
  "ciborium",
  "dcap-qvl",
+ "ed25519-dalek 2.2.0",
  "hex",
  "p256 0.13.2",
  "p384",

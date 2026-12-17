@@ -18,6 +18,8 @@ pub const OID_RSASSA_PSS: &str = "1.2.840.113549.1.1.10";
 pub const OID_ECDSA_SHA256: &str = "1.2.840.10045.4.3.2";
 /// `ecdsa-with-SHA384` (`1.2.840.10045.4.3.3`) — AWS Nitro Enclaves root/int/leaf chain.
 pub const OID_ECDSA_SHA384: &str = "1.2.840.10045.4.3.3";
+/// `id-Ed25519` (`1.3.101.112`, RFC 8410) — pqtlsn's offline test PKI and Ed25519 CAs.
+pub const OID_ED25519: &str = "1.3.101.112";
 /// `sha256WithRSAEncryption` (`1.2.840.113549.1.1.11`).
 pub const OID_RSA_PKCS1_SHA256: &str = "1.2.840.113549.1.1.11";
 /// `sha384WithRSAEncryption` (`1.2.840.113549.1.1.12`).
@@ -285,6 +287,30 @@ pub fn verify_tbs_signature(
                 .map_err(|e| format!("ECDSA-SHA384 DER signature decode: {e}"))?;
             vk.verify(tbs, &sig)
                 .map_err(|e| format!("ECDSA-SHA384 signature verify FAILED: {e}"))
+        }
+        OID_ED25519 => {
+            // RFC 8410 §6: the algorithm identifier has no parameters; the issuer key is a
+            // 32-byte Ed25519 point under the same OID. Strict verification (RFC 8032 §5.1.7,
+            // canonical `S`, no small-order `R` or key).
+            if sig_alg.parameters.is_some() {
+                return Err("Ed25519 signature algorithm carries parameters".into());
+            }
+            let spki = issuer.public_key();
+            if spki.algorithm.algorithm.to_id_string() != OID_ED25519 {
+                return Err("Ed25519 signature under a non-Ed25519 issuer key".into());
+            }
+            let key: [u8; 32] = spki
+                .subject_public_key
+                .data
+                .as_ref()
+                .try_into()
+                .map_err(|_| "issuer Ed25519 key is not 32 bytes".to_string())?;
+            let vk = ed25519_dalek::VerifyingKey::from_bytes(&key)
+                .map_err(|e| format!("issuer Ed25519 key decode: {e}"))?;
+            let sig = ed25519_dalek::Signature::from_slice(signature)
+                .map_err(|e| format!("Ed25519 signature decode: {e}"))?;
+            vk.verify_strict(tbs, &sig)
+                .map_err(|e| format!("Ed25519 signature verify FAILED: {e}"))
         }
         OID_RSA_PKCS1_SHA256 => {
             use rsa::pkcs1::DecodeRsaPublicKey;
