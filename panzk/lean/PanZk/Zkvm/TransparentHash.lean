@@ -29,12 +29,15 @@ in every lane of every host, each port's words are the columns of the lane's ent
 companion.
 
 **What they export.** Their table claims and nothing else, in the order the native verifier
-returns them, each the table point followed by the value: `sponge` the GKR's `Output` and
+returns them, each the table point followed by the value (`sponge` passes its claims' selector
+coordinates unread: the closing step checks them, `exportLifted`): `sponge` the GKR's `Output` and
 `Input` claims and the pad claim; `perm` per boundary (`Output`, then `Input`) one claim per
 host; `aligned_link` per host the host's claim, then one per port on its companion. Whoever
 opens the child's table is responsible for those values.
 
-**What they take as given.** Nothing. Every scalar the native verifier uses is computed here
+**What they take as given.** Nothing. The segment index word a `sponge` run absorbs is
+pinned (`absorbPinned`): the book checks it in the emitter's step of pinned words, not in the
+run's program. Every scalar the native verifier uses is computed here
 from the drawn values: the round's `theta`, `rho` and `pi` applied to the position weights
 (`dsig_keccak_gkr::wiring::linear_sides`, factored over the six bit and five lane variables),
 the round constant's image (`iota_sides`), the RMFE place weights and projection, the
@@ -344,13 +347,17 @@ def wordEqs (hi : List V) (words : List Nat) : VM (List V) := do
 def wordWeights (low : V) (hi : List V) (words : List Nat) : VM (List V) := do
   (← wordEqs hi words).mapM (mul low)
 
-/-- `KeccakCo::lift_claims` of the GKR's two claims on a segment `s`: the `Output` half at
-`r0`, the `Input` half at the reduction's point. -/
-def boundaryClaims (bitVars : Nat) (s : Seg) (r0 : List V) (outV : V) (inPt : List V) (inV : V) :
-    VM (List (List V × V)) := do
-  let one ← const 1
-  let zero_ ← const 0
-  return [(← lift bitVars s (r0 ++ [one]), outV), (← lift bitVars s (inPt ++ [zero_]), inV)]
+/-- The claim on segment `s` at the segment point `pt` with value `value`, as the exports
+stream holds it: `Layout::lift`'s table point (`pt`, then the bits of `s.sel` as the
+coordinates of the other `bitVars - s.vars` variables), then the value. The selector
+coordinates are constants the closing step checks (`TransparentClosing.claimPoint`); this
+program passes them unread (`skipExport`), so runs that differ only in their segment's
+selector build equal programs. -/
+def exportLifted (bitVars : Nat) (s : Seg) (pt : List V) (value : V) : VM Unit := do
+  «export» pt
+  for i in List.range (bitVars - s.vars) do
+    skipExport (s.sel.testBit i)
+  export1 value
 
 /-! ## `sponge`: `KeccakSponge1BlockCo` -/
 
@@ -400,10 +407,11 @@ pad claims. -/
 def verifySponge (S : Sponge) : VM Unit := do
   let r0 ← bindAndDraw S.variant S.log "dsig-spine/keccak"
   let (outV, inPt, inV) ← gkr S.variant S.log r0
-  let claims ← boundaryClaims S.bitVars S.seg r0 outV inPt inV
-  -- `bind_pad`.
+  let one ← const 1
+  let zero_ ← const 0
+  -- `bind_pad`. The segment's index is pinned: equal runs on other segments share the program.
   absorbSmall [S.variant.tag, S.msgBytes, S.domainByte]
-  absorbConst (BitVec.ofNat 64 S.segIndex)
+  absorbPinned (BitVec.ofNat 64 S.segIndex)
   let tauB ← challenges rowVars
   let tauI ← challenges S.log
   -- `pad_target`: `Σ_{b ≥ 8 msg_bytes, pad(b)} eq(τ_b, b)`.
@@ -415,10 +423,10 @@ def verifySponge (S : Sponge) : VM Unit := do
   let (rhoI, rhoB) := (bound.take S.log, bound.drop S.log)
   let weight ← mul (← eqEval tauI rhoI) (← eqDotFrom tauB rhoB (8 * S.msgBytes))
   assertEq reduced (← mul weight padV)
-  -- `pad_claim`: `Layout::lift_sub(seg, ρ, 0)`, the `Input` half.
-  let padPt ← lift S.bitVars S.seg (rhoB ++ rhoI ++ [← const 0])
-  for (pt, value) in claims ++ [(padPt, padV)] do
-    «export» (pt ++ [value])
+  -- `KeccakCo::lift_claims` of the GKR's claims (the `Output` half at `r0`, the `Input` half at
+  -- the reduction's point), then `pad_claim`: `Layout::lift_sub(seg, ρ, 0)`, the `Input` half.
+  for (pt, value) in [(r0 ++ [one], outV), (inPt ++ [zero_], inV), (rhoB ++ rhoI ++ [zero_], padV)] do
+    exportLifted S.bitVars S.seg pt value
 
 /-- The parameters of a `sponge` run, as `KeccakSponge1BlockCo::transparent_shape` writes them:
 `bit_vars seg_index seg_vars seg_sel variant_tag msg_bytes domain_byte`. -/
