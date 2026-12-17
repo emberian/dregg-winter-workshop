@@ -336,4 +336,60 @@ theorem ed25519Circuit_sound (n : Nat) {pubIo : List (BitVec 64)} {w : Nat → B
   have hk := ltPiece_sound (x := kWords) (c := ModL.ellNat) (base := D0 n + 105) rfl (by decide) (by decide) hlt
   rw [← hhv, hmod, Nat.mul_comm, Nat.mul_add_mod_self_left, Nat.mod_eq_of_lt hk]
 
+/-! ## The statement on bytes -/
+
+/-- Little-endian word of up to eight bytes. -/
+def leWord (bs : List UInt8) : BitVec 64 := BitVec.ofNat 64 (bs.foldr (fun b acc => b.toNat + 256 * acc) 0)
+/-- Big-endian word of up to eight bytes. -/
+def beWord (bs : List UInt8) : BitVec 64 := BitVec.ofNat 64 (bs.foldl (fun acc b => 256 * acc + b.toNat) 0)
+
+def chunks8 : Nat → List UInt8 → List (List UInt8)
+  | 0, _ => []
+  | n + 1, bs => bs.take 8 :: chunks8 n (bs.drop 8)
+
+def leWords (bs : List UInt8) : List (BitVec 64) := (chunks8 (bs.length / 8) bs).map leWord
+def beWords (bs : List UInt8) : List (BitVec 64) := (chunks8 (bs.length / 8) bs).map beWord
+
+/-- SHA-512 padding (FIPS 180-4 section 5.1.2): `0x80`, zeros to 112 mod 128, the bit length as
+sixteen big-endian bytes. -/
+def sha512Pad (m : List UInt8) : List UInt8 :=
+  let zeros := (128 - (m.length + 17) % 128) % 128
+  m ++ [0x80] ++ List.replicate zeros 0 ++
+    (List.range 16).map fun i => UInt8.ofNat ((8 * m.length) / 256 ^ (15 - i))
+
+#guard leWord [1, 2, 3, 4, 5, 6, 7, 8] == 0x0807060504030201#64
+#guard beWord [1, 2, 3, 4, 5, 6, 7, 8] == 0x0102030405060708#64
+#guard bswap (leWord [1, 2, 3, 4, 5, 6, 7, 8]) == beWord [1, 2, 3, 4, 5, 6, 7, 8]
+#guard (sha512Pad [0x61, 0x62, 0x63]).length == 128
+#guard beWords (sha512Pad [0x61, 0x62, 0x63]) ==
+  [0x6162638000000000#64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x18#64]
+
+/-- The hashed bytes `R || A || M`, padded. -/
+def hashedBytes (msg key sig : List UInt8) : List UInt8 := sha512Pad (sig.take 32 ++ key ++ msg)
+
+/-- The public statement of the circuit for `(msg, key, sig)`: `S`, the encodings of `A` and `R`
+as little-endian words, the padded blocks as big-endian words. -/
+def statement (msg key sig : List UInt8) : List (BitVec 64) :=
+  leWords (sig.drop 32) ++ leWords key ++ leWords (sig.take 32) ++ beWords (hashedBytes msg key sig)
+
+/-- **The circuit accepts `sig` on `msg` under `key`**: some trace satisfies the Ed25519 circuit
+for the message's block count with these bytes as its public statement. A proof of the circuit
+(`dsig_slab::slab_circuit`) for that statement is a proof of this proposition up to the proof
+system's soundness error. -/
+def Accepts (msg key sig : List UInt8) : Prop :=
+  key.length = 32 ∧ sig.length = 64 ∧
+    ∃ w, (ed25519Circuit ((hashedBytes msg key sig).length / 128)).Sat (statement msg key sig) w
+
+/-- What acceptance means: the trace's public words are the bytes, and `ed25519Circuit_sound`
+holds of it. -/
+theorem accepts_sound {msg key sig : List UInt8} (h : Accepts msg key sig) :
+    ∃ w, (pubWords ((hashedBytes msg key sig).length / 128)).map w = statement msg key sig ∧
+      (∀ t, t < 4 → w (B0 + t) = bswap (w (12 + t)) ∧ w (B0 + 4 + t) = bswap (w (8 + t))) ∧
+      limbVal w (wordsLin kWords) =
+        digestLE (hashBlocks ((List.range ((hashedBytes msg key sig).length / 128)).map
+          fun j => (blockRegs B0 j).map w)) % ModL.ellNat ∧
+      VerifyStatement w := by
+  obtain ⟨_, _, w, hw⟩ := h
+  exact ⟨w, Circuits.ofPiece_pub hw, ed25519Circuit_sound _ hw⟩
+
 end Dsig.Curves.Ed25519
