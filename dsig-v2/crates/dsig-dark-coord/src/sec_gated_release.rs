@@ -822,8 +822,7 @@ impl GatePredicateWitness {
                     return false;
                 }
                 let Some(call) =
-                    read_gate_receipt(receipt, seat_pins, trust_anchors, "api.github.com", b"GET /user HTTP/1.1
-", eph_root)
+                    read_gate_receipt(receipt, seat_pins, trust_anchors, "api.github.com", b"GET /user HTTP/1.1\r\n", eph_root)
                 else {
                     return false;
                 };
@@ -836,8 +835,7 @@ impl GatePredicateWitness {
                 if !is_canonical_dns_domain(domain_lc) || !is_canonical_origin_path(well_known_path) || *eph_root == [0u8; 32] {
                     return false;
                 }
-                let request_line = format!("GET {well_known_path} HTTP/1.1
-");
+                let request_line = format!("GET {well_known_path} HTTP/1.1\r\n");
                 let Some(call) =
                     read_gate_receipt(receipt, seat_pins, trust_anchors, domain_lc, request_line.as_bytes(), eph_root)
                 else {
@@ -6335,5 +6333,108 @@ mod tests {
             wibe_dkg_finalize_seat(&params, 0, &bcasts, &incoming_0).unwrap_err(),
             GateReleaseError::UnauthenticatedDkgMessage { claimed_seat: 2 }
         );
+    }
+
+    /// The GitHub and web-origin gates on real `pqtlsn-receipt/6` fixtures from pqtlsn's offline
+    /// TLS 1.3 server (`panzk-zktls/tests/fixtures/pqtlsn/gate-*`): each statement's `context` is
+    /// the claimant's `eph_root`.
+    #[test]
+    fn pqtlsn_gates_release_for_a_receipt_bound_to_the_claimants_eph_root() {
+        const GITHUB: &[u8] = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../panzk/crates/panzk-zktls/tests/fixtures/pqtlsn/gate-github-user.pqtlsn"
+        ));
+        const GITHUB_PINS: &str = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../panzk/crates/panzk-zktls/tests/fixtures/pqtlsn/gate-github-user.pins.hex"
+        ));
+        const GITHUB_ROOT: &[u8] = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../panzk/crates/panzk-zktls/tests/fixtures/pqtlsn/gate-github-user.root.der"
+        ));
+        const DNS: &[u8] = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../panzk/crates/panzk-zktls/tests/fixtures/pqtlsn/gate-dns-origin.pqtlsn"
+        ));
+        const DNS_PINS: &str = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../panzk/crates/panzk-zktls/tests/fixtures/pqtlsn/gate-dns-origin.pins.hex"
+        ));
+        const DNS_ROOT: &[u8] = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../panzk/crates/panzk-zktls/tests/fixtures/pqtlsn/gate-dns-origin.root.der"
+        ));
+        let pins = |hex: &str| -> Vec<[u8; 32]> {
+            hex.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(|l| core::array::from_fn(|i| u8::from_str_radix(&l[2 * i..2 * i + 2], 16).unwrap()))
+                .collect()
+        };
+        let context = |receipt: &[u8], hex: &str| {
+            panzk_zktls::pqtlsn_receipt::verify_receipt(receipt, &pins(hex)).unwrap().statement.core.context
+        };
+        let params = SecGatedParams::setup(
+            SecGatedProfile::CompactEveryday,
+            SecAccessPolicy::ExactThreshold { threshold: 2, num_seats: 3 },
+            [0x6E; 32],
+        )
+        .unwrap();
+
+        // GitHub: the receipt's `login` under the pinned seats and root, bound to its eph_root.
+        let gh_eph = context(GITHUB, GITHUB_PINS);
+        let gh = GateCondition::PqtlsnGithubHandle {
+            handle_lc: "emberian".into(),
+            seat_pins: pins(GITHUB_PINS),
+            trust_anchors: vec![GITHUB_ROOT.to_vec()],
+        };
+        let gh_wit = GatePredicateWitness::PqtlsnGithubReceipt { receipt: GITHUB.to_vec(), eph_root: gh_eph };
+        assert!(gh_wit.verify_for(&params, &gh));
+        assert_eq!(gh_wit.bound_eph_root(), Some(gh_eph));
+        let with = |f: &dyn Fn(&mut GateCondition)| {
+            let mut c = gh.clone();
+            f(&mut c);
+            assert_ne!(c.gate_id(), gh.gate_id());
+            gh_wit.verify_for(&params, &c)
+        };
+        // Another handle, other seats, no root the chain reaches.
+        assert!(!with(&|c| if let GateCondition::PqtlsnGithubHandle { handle_lc, .. } = c { *handle_lc = "alice".into() }));
+        assert!(!with(&|c| if let GateCondition::PqtlsnGithubHandle { seat_pins, .. } = c { seat_pins[0][0] ^= 1 }));
+        assert!(!with(&|c| if let GateCondition::PqtlsnGithubHandle { trust_anchors, .. } = c { *trust_anchors = vec![DNS_ROOT.to_vec()] }));
+        // Another eph_root than the statement's context, a changed record, one signature.
+        let mut other_eph = gh_eph;
+        other_eph[0] ^= 1;
+        let refused = |w: GatePredicateWitness| !w.verify_for(&params, &gh);
+        assert!(refused(GatePredicateWitness::PqtlsnGithubReceipt { receipt: GITHUB.to_vec(), eph_root: other_eph }));
+        let changed = |f: &dyn Fn(&mut panzk_zktls::pqtlsn_receipt::pqtlsn_wire::receipt::Receipt)| {
+            let mut r = panzk_zktls::pqtlsn_receipt::pqtlsn_wire::receipt::Receipt::from_bytes(GITHUB).unwrap();
+            f(&mut r);
+            GatePredicateWitness::PqtlsnGithubReceipt { receipt: r.to_bytes(), eph_root: gh_eph }
+        };
+        assert!(refused(changed(&|r| r.response_records[0][8] ^= 1)));
+        assert!(refused(changed(&|r| r.signatures.truncate(1))));
+        // The claim nullifier names the session, not the bytes: one signature dropped is the
+        // same claim.
+        let dropped = changed(&|r| r.signatures.truncate(r.signatures.len() - 1));
+        assert_eq!(dropped.claim_nullifier(&gh, &gh_eph), gh_wit.claim_nullifier(&gh, &gh_eph));
+
+        // Web origin: the page at the pinned path states the claimant's eph_root.
+        let dns_eph = context(DNS, DNS_PINS);
+        let origin = |domain: &str, path: &str| GateCondition::PqtlsnDnsOrigin {
+            domain_lc: domain.into(),
+            well_known_path: path.into(),
+            seat_pins: pins(DNS_PINS),
+            trust_anchors: vec![DNS_ROOT.to_vec()],
+        };
+        let dns = origin("alice.test", "/.well-known/dregg-gate.json");
+        let dns_wit = GatePredicateWitness::PqtlsnDnsReceipt { receipt: DNS.to_vec(), eph_root: dns_eph };
+        assert!(dns_wit.verify_for(&params, &dns));
+        assert!(!dns_wit.verify_for(&params, &origin("alice.test", "/.well-known/dregg.json")));
+        assert!(!dns_wit.verify_for(&params, &origin("bob.test", "/.well-known/dregg-gate.json")));
+        let mut other_dns_eph = dns_eph;
+        other_dns_eph[31] ^= 1;
+        assert!(!GatePredicateWitness::PqtlsnDnsReceipt { receipt: DNS.to_vec(), eph_root: other_dns_eph }.verify_for(&params, &dns));
+        // A receipt for the other gate's server is not this gate's.
+        assert!(!GatePredicateWitness::PqtlsnDnsReceipt { receipt: GITHUB.to_vec(), eph_root: gh_eph }.verify_for(&params, &dns));
     }
 }
