@@ -38,6 +38,7 @@ theorems of `Dsig.Piop.PointerLink` and `PortChecks` to them.
   `LinksWF b`, a decidable property of the book.
 * `trace_sound`: the composed statement. `trace_sound_joint`: the same with one bound on the coin
   tuples on which every check passes. `trace_sound_real`: over the Keccak-p sponge.
+  `trace_sound_binExt`: over `GF(2^320)`, the fraction is `coins / 2^320`.
 * `Link.pointer_complete`, `Link.static_complete`, `aligned_complete`: a link that holds passes
   its check at every coin, so the bound is not met for want of passing.
 * `allSemBooks_linksWF`: the fourteen pinned books meet `LinksWF`.
@@ -1004,6 +1005,27 @@ theorem trace_sound_joint (S : List R) (hS : S.Nodup) (b : SemBook)
 
 end Composed
 
+/-- **`trace_sound` over `GF(2^320)`**, the field of `dsig-slab`, with every coin drawn from all
+`2^320` elements: either the trace is in the book's semantics (as in `trace_sound`), or some check
+of the trace passes on at most `c.coins · (2^320)^(c.coins - 1)` of the `(2^320)^c.coins` coin
+tuples, a fraction `c.coins / 2^320`. The hypotheses are `trace_sound`'s without `hS`. -/
+theorem trace_sound_binExt (b : SemBook) (hcost : ∀ src ∈ b.srcs, 1 ≤ src.cost ∧ src.cost < 2 ^ 64)
+    (hwf : LinksWF b) (T : Trace)
+    (hSat : ∀ l ∈ tableLanes T.tabs, l.1 ∈ b.srcs ∧ (compile l.1).circuit.Sat l.2 ∧ (compile l.1).FieldSat l.2) :
+    ((∀ l ∈ tableLanes T.tabs, l.2 wEn = BitVec.allOnes 64 →
+        BookSem b (heapOf T.arena) T.spongeRel (recOfVals ((compile l.1).record.map l.2))) ∧
+      (T.entry entryWEn = BitVec.allOnes 64 →
+        BookSem b (heapOf T.arena) T.spongeRel (recOfVals (entryRecord.map T.entry)))) ∨
+    ∃ c ∈ T.checks (R := Dsig.BinField.BinExt320) b,
+      ((tuples Dsig.BinField.BinExt320.elems c.coins).filter c.pass).length * 2 ^ 320
+        ≤ c.coins * (2 ^ 320) ^ c.coins := by
+  rcases trace_sound Dsig.BinField.BinExt320.elems Dsig.BinField.BinExt320.nodup_elems b hcost hwf T hSat
+    with h | ⟨c, hc, hs⟩
+  · exact Or.inl h
+  · refine Or.inr ⟨c, hc, ?_⟩
+    unfold CoinCheck.Small at hs
+    rwa [Dsig.BinField.BinExt320.length_elems] at hs
+
 /-! ## 9. The pinned books, and a trace that meets every hypothesis -/
 
 /-- **The pinned books' link widths agree**: `trace_sound`'s `hwf` for every book of
@@ -1107,6 +1129,6 @@ example : (execLink tinyTrace 8).hosts.length = 2 ∧ execWs tinyTrace.tabs 8 = 
 
 #assert_std_axioms Link.pointer_rejects static_rows_rejects Link.static_rejects adj_rejects aligned_rejects
   exec_rejects links_ok_or_small trace_sound trace_sound_real joint_small trace_sound_joint allSemBooks_linksWF
-  Link.pointer_complete Link.static_complete aligned_complete
+  Link.pointer_complete Link.static_complete aligned_complete trace_sound_binExt
 
 end PanZk.Zkvm.SemVmLinks
