@@ -364,7 +364,7 @@ import Dsig.Crypto.SecGatedRelease
 import Dsig.Compiler.DarkFbaMembraneEmit
 import Dsig.ConcreteSecurity.DagPcdQromUnionBound
 import Dsig.Spine.UniformZkVerifySound
-import Dsig.Crypto.CoAkita71
+import Dsig.Crypto.CoOuterLab71
 import Dsig.Crypto.UniformZkWholeProofHvzk
 import Dsig.Crypto.MicroVoleithAndFoldSound
 import Dsig.Spine.UniformZkByteCodec

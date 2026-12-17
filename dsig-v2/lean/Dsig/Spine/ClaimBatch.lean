@@ -2,7 +2,7 @@
 # `Dsig.Spine.ClaimBatch` — the slab's claims reduced to one before the opening
 
 `crates/dsig-slab/src/claim_batch.rs` (used by `SlabProver::open` / `SlabVerifier::finish`
-whenever there are two claims or more or the layout is tiled, and by `dsig-compress`'s Akita
+whenever there are two claims or more or the layout is tiled, and by `dsig-compress`'s OuterLab71
 wrap) proves *linear claims* `Σ_k c_k ⟨m, w_k⟩ = v` on the committed table `m`, each weight
 `w` in product form, one pair `(a_t, b_t)` per variable:
 
