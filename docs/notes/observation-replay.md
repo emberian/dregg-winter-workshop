@@ -105,8 +105,10 @@ choice of statement are required.
 Both replays rejected truncation, trailing bytes, a missing request,
 a damaged last proof, a substituted same-arity request, and omitted,
 reordered or repeated groups. The first 529,872-byte group also verified
-separately. These are standalone SSP1 receipts. A packet of 17 receipts
-still requires 17 decisions.
+separately. These were standalone SSP1 receipts. Each group is now a cycle registered
+at its head's input (a leaf and one Step) and decided at count one; the
+larger cycle program bound puts more observations in a group, but a packet
+of 17 groups still requires 17 decisions.
 
 ## Independent review
 

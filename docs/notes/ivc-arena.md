@@ -47,8 +47,9 @@ The relation does not certify the rest of the environment or a HOL theorem.
 | Region with 15 existential cells | 382 | 993 | 2,048 |
 | Same region with all 15 cells pinned | 382 | 1,023 | 2,048 |
 
-Both keys registered and passed `Transition::check_block` on the emitted
-execution. With `bind_prefix(&cells)` the verifier fixes a prefix in the
+Both relations passed `Program::check` (as cycle programs) on the emitted
+execution; the table's last column is the padded SSP1 lane width they had
+before the move to the cycle. With `bind_prefix(&cells)` the verifier fixes a prefix in the
 key, one equation per word. The test checks that changing the item to
 a valid low sentinel works under the existential relation and fails
 under the pinned prefix. Pinning the entire fixture changes the key.
@@ -91,9 +92,9 @@ across reads or prove a table lookup for larger inputs.
 
 The general read decoder costs one selector per candidate source per
 dynamic read. Several conditional allocations can also grow the set of
-possible lengths. Compilation fails beyond the transition dimensions,
-and `transition()` can still refuse a system that exceeds an instruction
-bank. This is a bounded construction. The standalone entry rejects
+possible lengths. A fully decoded heap is capped at 4,096 words and 2,048 rows; any other
+relation is capped by the cycle program bound (2^19 words), and
+`program()` refuses what `Program::new` refuses. This is a bounded construction. The standalone entry rejects
 other effects, carries and implicit channels. The endpoint compiler
 handles its own hashes separately. The bounded call compiler rejects
 allocations.

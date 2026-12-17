@@ -5,11 +5,11 @@
 use crate::sem_vm::{SemEffect, SemRegion, SemVmProgram, StateRootMode, SubcallPort};
 use dsig_sheetpan::{
     StepError,
-    transition::{Transition, TransitionPorts},
+    transition::join::prefix::Program,
 };
 use dsig_slab::word_ops::{ShiftOp, WordLin as L, WordSystem, WordSystemComposer};
 
-use super::arena::ArenaPlan;
+use super::arena::{ArenaPlan, MAX_WORDS, RootPorts};
 
 #[path = "calls/projected.rs"]
 mod projected;
@@ -21,7 +21,7 @@ enum Memory {
 }
 
 const BAD_TREE: StepError = StepError::BadStatement("invalid SemVM call tree");
-const TOO_LARGE: StepError = StepError::BadStatement("call tree exceeds transition capacity");
+const TOO_LARGE: StepError = StepError::BadStatement("call tree exceeds cycle program capacity");
 
 /// One slot per Call effect in program order. A missing child forces
 /// that site off. A supplied child may still be disabled by the program.
@@ -45,7 +45,8 @@ fn inputs<'a>(p: &'a SubcallPort, dst: &'a SemRegion) -> impl Iterator<Item = (u
         .zip(dst.record[2..5].iter().chain(dst.carry_words()).copied())
 }
 
-/// The root activation's input and reply form a four-word transition.
+/// The root activation's input and reply form a four-word step of a
+/// cycle [`Program`]: the reply of one call is the input of the next.
 /// A projected activation binds only the accessed part of the input.
 pub struct CallRelation<'a> {
     frames: Vec<Frame<'a>>,
@@ -113,7 +114,7 @@ impl<'a> CallRelation<'a> {
                 return Err(BAD_TREE);
             }
             let base = composer.word_count();
-            if base.saturating_add(r.system.word_count) > 4096 {
+            if base.saturating_add(r.system.word_count) > MAX_WORDS {
                 return Err(TOO_LARGE);
             }
             let map = composer.alloc_vec(r.system.word_count);
@@ -234,7 +235,7 @@ impl<'a> CallRelation<'a> {
         if let Some((image, route)) = projection {
             projected::wire(&frames, &mut system, image, route)?;
         }
-        if system.num_rows() > 2048 {
+        if system.num_rows() > MAX_WORDS {
             return Err(TOO_LARGE);
         }
         system.validate().map_err(|_| StepError::Codec)?;
@@ -258,7 +259,7 @@ impl<'a> CallRelation<'a> {
     /// Every transition under this key must return Ok, even when a
     /// subsequent invocation ignores its predecessor's status.
     pub fn require_success(mut self) -> Result<Self, StepError> {
-        if self.system.num_rows() >= 2048 {
+        if self.system.num_rows() >= MAX_WORDS {
             return Err(TOO_LARGE);
         }
         let status = self.ports().output[2];
@@ -285,9 +286,9 @@ impl<'a> CallRelation<'a> {
 
     /// Input [entry, arg0, arg1, fuel], output [entry, ret0, status,
     /// fuel_out]. The entry is fixed by the compiled relation.
-    pub fn ports(&self) -> TransitionPorts {
+    pub fn ports(&self) -> RootPorts {
         let r = self.frames[0].region;
-        TransitionPorts {
+        RootPorts {
             input: [r.region_id_word, r.arg0_word, r.arg1_word, r.fuel_in_word],
             output: [
                 r.region_id_word,
@@ -295,12 +296,14 @@ impl<'a> CallRelation<'a> {
                 r.status_word,
                 r.fuel_out_word,
             ],
-            lanes: 1,
         }
     }
 
-    pub fn transition(&self) -> Result<Transition, StepError> {
-        Transition::new(self.system.clone(), self.ports())
+    /// The cycle step: one root activation, the four input words as the
+    /// state it starts from and the four reply words as the next state.
+    /// Nothing is published.
+    pub fn program(&self) -> Result<Program, StepError> {
+        Program::new(self.system.clone(), self.ports().cycle(), &[])
     }
 
     pub fn witness(&self, arg0: u64, arg1: u64, fuel: u64) -> Result<Vec<u64>, StepError> {
@@ -322,7 +325,7 @@ impl<'a> CallRelation<'a> {
 
     /// Solve the original staged programs in call order. Even hostile
     /// inputs cannot recurse beyond the registered tree. The returned
-    /// row is unpadded. Resize to Transition::lane_words for Sheetpan.
+    /// row assigns every word of [`Self::program`].
     pub fn witness_on(
         &self,
         arg0: u64,
@@ -478,13 +481,11 @@ mod tests {
             calls.system().word_count,
             calls.system().num_rows()
         );
-        let key = calls.transition().unwrap();
+        let program = calls.program().unwrap();
         let input = calls.ports().input.map(|i| row[i]);
-        let output = calls.ports().output.map(|i| row[i]);
-        row.resize(key.lane_words(), 0);
-        assert_eq!(key.check_block(input, &[&row]).unwrap(), output);
+        program.check(&input, &row).unwrap();
         row[calls.ports().output[1]] ^= 1;
-        assert!(key.check_block(input, &[row]).is_err());
+        assert!(program.check(&input, &row).is_err());
     }
 
     #[test]
@@ -687,38 +688,44 @@ mod tests {
         check_transition(&bound, row);
     }
 
+    /// Two chained calls as a cycle from a constant start: a leaf, then one
+    /// Step per call. Gate pending on hbox: `cargo test --locked -j4 -p
+    /// panzk-zkvm --lib -- word_ivc::calls::tests::recursive_call_receipt
+    /// --nocapture` with `DSIG_THREADS=4 RAYON_NUM_THREADS=4`.
     #[test]
-    #[ignore = "two full Sheetpan proofs"]
     fn recursive_call_receipt() {
+        use dsig_sheetpan::transition::join::prefix::Cycle;
         let program = SemVmProgram::embedded_oblivious_branch_and_loop().unwrap();
         let calls = CallRelation::fixed(&program, &dispatch(3), &[]).unwrap();
-        let key = calls.transition().unwrap();
         let initial = [0, 101, 2, 50];
+        let register = || Cycle::register(calls.program().unwrap(), initial.to_vec()).unwrap();
         let run = |[_, a, b, fuel]: [u64; 4]| {
-            let mut row = compare(&program, &calls, a, b, fuel, &[]);
+            let row = compare(&program, &calls, a, b, fuel, &[]);
             let output = calls.ports().output.map(|i| row[i]);
             assert_eq!(output[2], SemOutcome::Ok as u64);
-            row.resize(key.lane_words(), 0);
             (row, output)
         };
-        let (row, middle) = run(initial);
-        let first = key.append_receipt(initial, None, &[row], [31; 32]).unwrap();
-        let (row, expected) = run(middle);
-        let tip = key
-            .append_receipt(initial, Some((&first, 1, middle)), &[row], [32; 32])
-            .unwrap();
-        eprintln!(
-            "calls {initial:?} -> {middle:?} -> {expected:?}, receipts {} and {} bytes",
-            first.len(),
-            tip.len()
-        );
-        drop(first);
-        let verifier = calls.transition().unwrap();
-        verifier.verify(&tip, initial, 2, expected).unwrap();
-        for i in 0..4 {
-            let mut wrong = expected;
-            wrong[i] ^= 1;
-            assert!(verifier.verify(&tip, initial, 2, wrong).is_err());
+        let issuer = register();
+        let mut tip = issuer.leaf([30; 32]).unwrap();
+        let mut state = initial;
+        for n in 0..2u64 {
+            let (row, next) = run(state);
+            tip = issuer.advance([n, 0, 0, 0, 0], &tip, &row, [31 + n as u8; 32]).unwrap();
+            state = next;
         }
+        eprintln!("calls {initial:?} -> {state:?}, receipt {} bytes", tip.len());
+        drop(issuer);
+        let accepted = register().verify([2, 0, 0, 0, 0], &tip).unwrap();
+        assert_eq!(accepted.state, state.to_vec());
+        assert!(accepted.public.is_empty());
+        assert!(register().verify([1, 0, 0, 0, 0], &tip).is_err());
+        let mut other = initial;
+        other[3] += 1;
+        assert!(
+            Cycle::register(calls.program().unwrap(), other.to_vec())
+                .unwrap()
+                .verify([2, 0, 0, 0, 0], &tip)
+                .is_err()
+        );
     }
 }

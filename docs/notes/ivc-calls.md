@@ -40,9 +40,10 @@ runs past the bound has no satisfying row.
   of pairs in the key. A later invocation has fresh advice for any
   unbound cells.
 
-`witness_read_only` runs the staged JIT in call order and returns an
-unpadded assignment. Resize it to `transition.lane_words()` before
-`check_block` or `append_receipt`. The witness traversal is bounded by
+`witness_read_only` runs the staged JIT in call order and returns every
+word of `CallRelation::program()`, the cycle step whose state is the root
+input `[entry, arg0, arg1, fuel]` and whose next state is the reply
+`[entry, ret0, status, fuel_out]`; `Program::check` decides it natively. The witness traversal is bounded by
 the tree even when the requested trip count is enormous. The key contains
 the call equations independently of that traversal. Unsupported effects
 including overwrites, hashes, field and integer products and table or static
@@ -70,8 +71,10 @@ both its local equations and the public reply unchanged. The projected
 relation rejects that row. A duplicate sentinel fails even with a fresh
 registration for the modified image.
 
-With `--prove` the one-step receipt measured 524,200 bytes over a
-209-cell image. The reply is the four-word activation record even for
+With `--prove` the example registers a cycle at the call's input, proves
+its leaf and one Step, and has a separately compiled registration decide
+it at count one. (As an SSP1 one-step receipt it measured 524,200 bytes
+over a 209-cell image.) The reply is the four-word activation record even for
 an ArenaHashPtr book. It does not attest a settled root, authenticate
 the originating library or prove the whole theorem. The access pattern
 is public and there is no joint hiding claim.
@@ -100,13 +103,15 @@ variable name preserves success and the public numeric term indices.
 The key with a fixed term prefix rejects even a newly computed assignment
 for that renamed variable. Only the proof cell remains advice.
 
-The focused tests live under `word_ivc::calls::tests`. The ignored
-`recursive_call_receipt` test produces two receipts for the dispatch
-book, drops the predecessor bytes, rebuilds the key, checks the second
-receipt alone and rejects changes to each expected output word.
+The focused tests live under `word_ivc::calls::tests`.
+`recursive_call_receipt` registers a cycle at `[0, 101, 2, 50]`, proves
+a leaf and one Step per call for two calls, and a fresh registration
+accepts only the latest receipt at count two with the second reply as its
+state; another count or another start is refused.
 
-The success-constrained run spent fuel 50 → 45 → 42. The two separate
-SSP1 receipts measured 524,704 and 525,624 bytes. The dispatch book has
+The success-constrained run spent fuel 50 → 45 → 42. As SSP1 receipts
+(before the move to the cycle) the two calls measured 524,704 and 525,624
+bytes. The dispatch book has
 no heap. The fixed-heap control uses the outlined branch book with four
 cells. These tests exercise distinct properties. Neither establishes
 persistent writable memory across calls.
