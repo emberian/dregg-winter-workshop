@@ -403,3 +403,29 @@ fn sparse_blocks_preserve_both_terminal_evaluations() {
         }
     }
 }
+
+/// The claim batch inside a GPU scope (the device builds `K'` from the terms' streams and `M`
+/// from the words, and runs every word round) sends the CPU's proof: dense claims, lifted claims
+/// on sub-cubes of several sizes, and both together.
+#[cfg(feature = "vulkan")]
+#[test]
+#[ignore = "needs a Vulkan GPU"]
+fn claim_batch_on_the_gpu_has_the_cpu_proof() {
+    let Ok(service) = crate::gpu::GpuService::start() else {
+        assert!(std::env::var_os("DSIG_VULKAN_REQUIRE_GPU").is_none(), "GPU required but unavailable");
+        return;
+    };
+    let client = service.client();
+    let n = 21;
+    let words = table(n, 0x5eed_c1a1);
+    let mut claims = claims_on(&words, n, 3);
+    claims.extend(lifted_claims_on(&words, n, &[(12, 5), (17, 3), (9, 1000), (20, 1), (6, 77)]));
+    for claims in [&claims[..3], &claims[3..], &claims[..]] {
+        let mut t = BinTranscript::new(b"claim-batch-test/gpu");
+        let cpu = prove_claim_batch(&words, claims, &mut t).unwrap();
+        let mut t = BinTranscript::new(b"claim-batch-test/gpu");
+        let (gpu, stats) = crate::gpu::try_with_gpu(&client, || prove_claim_batch(&words, claims, &mut t).unwrap()).unwrap();
+        assert!(stats.dense_sessions_started > 0, "the word rounds ran on the device");
+        assert_eq!(gpu, cpu);
+    }
+}
