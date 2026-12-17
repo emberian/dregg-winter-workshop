@@ -93,7 +93,8 @@ fn main() {
         &[
             ("wr_words_ok", "uint8_t %(uint64_t)"),
             ("wr_row_vars", "uint64_t %(uint64_t)"),
-            ("wr_weight", "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t)"),
+            ("wr_word_vars", "uint64_t %(uint64_t)"),
+            ("wr_weight", "uint64_t %(uint64_t,uint64_t,uint64_t)"),
             ("wr_const", "uint64_t %(uint64_t,uint64_t,uint64_t)"),
             ("wr_row_dot", "uint64_t %(uint64_t,uint64_t,uint64_t)"),
         ],

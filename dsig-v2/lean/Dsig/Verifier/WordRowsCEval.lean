@@ -242,12 +242,14 @@ theorem rowDotAt_eq (τI rI : List F) (hp : PointDot (env := env) τI rI) (t : L
       (top (H := Model env) (t ++ tl) : F) = (decode env.w).rowDot τI rI := by
   unfold rowDotAt
   have h3 := hw.2.1
-  obtain ⟨tl, e1, e2⟩ := walkAll_eq hw hrv t (fun t' j c => Ops.push t' (itemDot (H := Model env) (rowVarsOf (Model env)) j c))
-    ((decode env.w).itemDotAt τI rI) 1 (fun pre j c it hl hj hit => by
-      refine ⟨[(itemDot (H := Model env) (rowVarsOf (Model env)) j c : F)], by simp, by simp, ?_⟩
-      rw [top_append _ _ (by omega), itemDot_eq hw hrv τI rI hp j c it hj hit]) (by omega)
+  obtain ⟨tl, e1, hl, e2⟩ := walkAll_eq hw hrv t
+    (fun t' j c => Ops.push t' (itemDot (H := Model env) (rowVarsOf (Model env)) j c))
+    ((decode env.w).itemDotAt τI rI) 1 (2 ^ 63) (by decide) (fun pre j c it hj hit => by
+      refine ⟨[(itemDot (H := Model env) (rowVarsOf (Model env)) j c : F)], by simp, by simp, fun hlt => ?_⟩
+      rw [top_append _ _ (by simp only [List.length_append, List.length_singleton] at hlt ⊢; omega),
+        itemDot_eq hw hrv τI rI hp j c it hj hit])
   refine ⟨tl, e1, ?_⟩
-  rw [e2, WordSys.rowDot_eq_items _ _ _ hp.2.1 hp.2.2]
+  rw [e2 (by simp only [List.length_append]; omega), WordSys.rowDot_eq_items _ _ _ hp.2.1 hp.2.2]
 
 end rowdot
 

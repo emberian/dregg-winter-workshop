@@ -23,7 +23,8 @@ unsafe extern "C" {
 unsafe extern "C" {
     fn wr_words_ok(cx: u64) -> u8;
     fn wr_row_vars(cx: u64) -> u64;
-    fn wr_weight(cx: u64, t: u64, rv: u64, wv: u64) -> u64;
+    fn wr_word_vars(cx: u64) -> u64;
+    fn wr_weight(cx: u64, t: u64, rv: u64) -> u64;
     fn wr_const(cx: u64, t: u64, rv: u64) -> u64;
     fn wr_row_dot(cx: u64, t: u64, rv: u64) -> u64;
 }
@@ -102,9 +103,10 @@ pub(crate) struct WordRowsEval {
 
 impl WordRowsEval {
     /// The evaluator of `sys`; `None` when its words fail the compiled `wordsOk`
-    /// (`WordRowsCWords.WordsOk`: every count and offset below `2^40`) or its rows cannot be
-    /// placed (`rowVarsOf` = 255). These are the hypotheses of `WordRowsCEval`'s theorems that
-    /// concern the words.
+    /// (`WordRowsCWords.WordsOk`: every count and offset below `2^40`, and the word and code
+    /// bounds of `WordSystem::validate`) or its rows cannot be placed (`rowVarsOf` = 255). These
+    /// are the hypotheses of `WordRowsCEval`'s theorems that concern the words. The word
+    /// variables are the compiled `wordVarsOf` (`WordSys.wordVars`).
     pub(crate) fn new(sys: &WordSystem) -> Option<Self> {
         let mut arena = Arena::for_statement(words(sys));
         arena.reset([]);
@@ -116,7 +118,9 @@ impl WordRowsEval {
         }
         // SAFETY: as above.
         let rv = unsafe { wr_row_vars(cx) };
-        (rv < 64).then_some(Self { arena, rv: rv as usize, wv: sys.transparent_word_vars() })
+        // SAFETY: as above.
+        let wv = unsafe { wr_word_vars(cx) } as usize;
+        (rv < 64).then_some(Self { arena, rv: rv as usize, wv })
     }
 
     /// The row variables (`transparent_row_vars`).
@@ -124,7 +128,7 @@ impl WordRowsEval {
         self.rv
     }
 
-    /// The word variables (`transparent_word_vars`).
+    /// The word variables (`transparent_word_vars`, the compiled `wordVarsOf`).
     pub(crate) fn word_vars(&self) -> usize {
         self.wv
     }
@@ -138,7 +142,7 @@ impl WordRowsEval {
         self.arena.reset(r_j.iter().chain(r_i).chain(rho_j).chain(rho_w).chain(&sides).copied());
         let cx = self.arena.cx();
         // SAFETY: as in `new`.
-        let t = unsafe { wr_weight(cx, 0, self.rv as u64, self.wv as u64) };
+        let t = unsafe { wr_weight(cx, 0, self.rv as u64) };
         self.arena.result(t)
     }
 
