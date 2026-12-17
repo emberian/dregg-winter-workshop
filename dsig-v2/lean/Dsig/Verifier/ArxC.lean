@@ -590,21 +590,22 @@ decreasing_by exact sub_succ_lt _h
 @[inline] def finW (t : T) (eqts : H) (al sb V m vm : UInt64) : H :=
   eqts ⊠ pow (Ops.get t al) m ⊠ onePlus t sb vm V
 
-/-- **The receiver of `ArxCo::verify_in`**, after the public header. The last
-`V + (sa + h) + per M` entries of the result are the row point `s`, the positions point `ρ` and
-the values (`per` of them per part: sub-slot A's, then B's when the slot is split). -/
-@[specialize] def receive (t0 : T) : T :=
-  let w := wOf H
+/-- The row variables `V` of the zerocheck: the constraint pairs' and the largest part's
+groups'. -/
+@[inline] def rowVars : UInt64 := kvOf H - 1 + lpOf H 0 - hvOf H
+
+/-- **The outer zerocheck** (`Dsig.Compiler.ArxSkipSound.skipZerocheck`): `τ` (pinned prefix,
+drawn rest) and `α`; the skip message, `λ`, the inverse denominators and the Lagrange tables
+(`denTab`, `lagTab`); `Q(λ)` and the row rounds of degree three; each part's finals and the check
+`reduced + Σ_m finW_m (fa fb + fc) = 0`. From `τ`'s first entry at `tau = len t0`, it pushes
+`τ` and `α` (`V + 1`), the skip message and `λ` (`129`), `denTab` (`7`) and `lagTab`
+(`1027`), the rounds (`1 + 5 V`), the row point (`V`) and the finals (`3 M`). -/
+@[inline] def outer (t0 : T) : T :=
   let M := parts H
   let hv := hvOf H
   let kv1 := kvOf H - 1
-  let V := kv1 + lpOf H 0 - hv
+  let V := rowVars (H := H)
   let d := if V < 8 then V else 8
-  let sa := saOf H
-  let sbv := sbOf H
-  let sp := split H
-  let per : UInt64 := if sp then 2 else 1
-  let P := sa + hv
   -- `τ` (pinned prefix, drawn rest) and `α`
   let tau := Ops.len (H := H) t0
   let t1 := pushAll (H := H) t0 d fun _ i => Ops.pinPt i
@@ -629,9 +630,32 @@ the values (`per` of them per part: sub-slot A's, then B's when the slot is spli
   let fB := Ops.len (H := H) t8
   let t9 := loop M (fun (t' : T) _ => Ops.recv (H := H) t' 2 3) 0 t8
   let eqts := eqVec t9 tau sB V
-  let t10 := Ops.assertZero t9 (red1 ⊞ sum M fun m =>
+  Ops.assertZero t9 (red1 ⊞ sum M fun m =>
     finW t9 eqts al sB V m (kv1 + lpOf H m - hv)
       ⊠ (Ops.get t9 (fB + 3 * m) ⊠ Ops.get t9 (fB + 3 * m + 1) ⊞ Ops.get t9 (fB + 3 * m + 2)))
+
+/-- **The receiver of `ArxCo::verify_in`**, after the public header: `outer`, then the
+positions sum-check and its check. The last `V + (sa + h) + per M` entries of the result are the
+row point `s`, the positions point `ρ` and the values (`per` of them per part: sub-slot A's, then
+B's when the slot is split). -/
+@[specialize] def receive (t0 : T) : T :=
+  let w := wOf H
+  let M := parts H
+  let hv := hvOf H
+  let kv1 := kvOf H - 1
+  let V := rowVars (H := H)
+  let sa := saOf H
+  let sbv := sbOf H
+  let sp := split H
+  let per : UInt64 := if sp then 2 else 1
+  let P := sa + hv
+  -- where `outer` put `λ`'s tables, the row point and the finals
+  let tau := Ops.len (H := H) t0
+  let dn := tau + V + 130
+  let lg := dn + 7
+  let sB := lg + 1027 + 1 + 5 * V
+  let fB := sB + V
+  let t10 := outer (H := H) t0
   -- `γ`, the constants, the positions sum-check's claim
   let g := Ops.len (H := H) t10
   let t11 := Ops.draw (H := H) t10
