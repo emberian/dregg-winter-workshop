@@ -902,6 +902,32 @@ replies are allowed, whose logged calls' records derive, whose first values are 
 whose value at the source's return id is the record's return, and when the source's operations are
 `simpleX`, whose first values are the record's arguments and carried words and of which their
 equations hold from the counters `2 + ncarry` and `0`. -/
+theorem runs_sat (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop)
+    (r : SRec) (rc : List SRec) (hruns : Runs b heap sponge r rc) (hstatus : r.status = 0#64) :
+    ∃ src ∈ b.srcs, BitVec.ofNat 64 src.regionId = r.region ∧ r.carry.length = src.ncarry ∧
+      ∃ E : Env, E.heap = heap ∧ E.sponge = sponge ∧ (∀ q ∈ E.log, ReplyOk heap sponge q) ∧
+        (∀ (k a0 a1 f : BitVec 64) (cs : List (BitVec 64)) (rep : Reply), (Query.call k a0 a1 f cs, rep) ∈ E.log →
+          (⟨k, a0, a1, f, rep.getD 0 0#64, rep.getD 1 0#64, rep.getD 2 0#64, cs⟩ : SRec) ∈ rc) ∧
+        E.w src.ret = r.ret ∧ (src.ops.all simpleX = true →
+          (∀ i < 2 + src.ncarry, E.w i = ([r.arg0, r.arg1] ++ r.carry).getD i 0#64) ∧
+          OpsSatX E (2 + src.ncarry) 0 src.ops) := by
+  obtain ⟨src, hmem, hid, hcl, rs, hret, -, hst0, hcalls, hlog⟩ := hruns
+  unfold evalSrc at hret hst0 hcalls hlog
+  dsimp only at hret hst0 hcalls hlog
+  rw [hst0, hstatus, ite_eq_left rfl] at hret
+  refine ⟨src, hmem, hid, hcl, ⟨heap, sponge, _, (src.ops.foldl estepX (einit src r.arg0 r.arg1 r.fuelIn r.carry rs, [])).1.v,
+    xv (src.ops.foldl estepX (einit src r.arg0 r.arg1 r.fuelIn r.carry rs, [])).2⟩, rfl, rfl, hlog,
+    fun k a0 a1 f cs rep hq => ?_, hret, fun hsx => ?_⟩
+  · rw [← hcalls]
+    exact List.mem_filterMap.mpr ⟨_, hq, rfl⟩
+  · obtain ⟨-, -, -, hold, -, hcond⟩ := run_satX heap sponge src.ops hsx (einit src r.arg0 r.arg1 r.fuelIn r.carry rs) []
+    obtain ⟨-, -, hsat⟩ := hcond (hst0.trans hstatus) hlog
+    have hl : (einit src r.arg0 r.arg1 r.fuelIn r.carry rs).vals.length = 2 + src.ncarry := by
+      show ([r.arg0, r.arg1] ++ r.carry).length = _
+      rw [List.length_append, hcl]; simp
+    rw [hl] at hsat hold
+    exact ⟨fun i hi => hold i hi, hsat⟩
+
 theorem src_sat (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop)
     (r : SRec) (hder : BookSem b heap sponge r) (hstatus : r.status = 0#64) :
     ∃ src ∈ b.srcs, BitVec.ofNat 64 src.regionId = r.region ∧ r.carry.length = src.ncarry ∧
@@ -913,22 +939,9 @@ theorem src_sat (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) (spo
           OpsSatX E (2 + src.ncarry) 0 src.ops) := by
   cases hder with
   | mk _ rc hruns hall =>
-    obtain ⟨src, hmem, hid, hcl, rs, hret, -, hst0, hcalls, hlog⟩ := hruns
-    unfold evalSrc at hret hst0 hcalls hlog
-    dsimp only at hret hst0 hcalls hlog
-    rw [hst0, hstatus, ite_eq_left rfl] at hret
-    refine ⟨src, hmem, hid, hcl, ⟨heap, sponge, _, (src.ops.foldl estepX (einit src r.arg0 r.arg1 r.fuelIn r.carry rs, [])).1.v,
-      xv (src.ops.foldl estepX (einit src r.arg0 r.arg1 r.fuelIn r.carry rs, [])).2⟩, rfl, rfl, hlog,
-      fun k a0 a1 f cs rep hq => hall _ ?_, hret, fun hsx => ?_⟩
-    · rw [← hcalls]
-      exact List.mem_filterMap.mpr ⟨_, hq, rfl⟩
-    · obtain ⟨-, -, -, hold, -, hcond⟩ := run_satX heap sponge src.ops hsx (einit src r.arg0 r.arg1 r.fuelIn r.carry rs) []
-      obtain ⟨-, -, hsat⟩ := hcond (hst0.trans hstatus) hlog
-      have hl : (einit src r.arg0 r.arg1 r.fuelIn r.carry rs).vals.length = 2 + src.ncarry := by
-        show ([r.arg0, r.arg1] ++ r.carry).length = _
-        rw [List.length_append, hcl]; simp
-      rw [hl] at hsat hold
-      exact ⟨fun i hi => hold i hi, hsat⟩
+    obtain ⟨src, hmem, hid, hcl, E, h1, h2, hlog, hcalls, hret, hsat⟩ := runs_sat b heap sponge r rc hruns hstatus
+    exact ⟨src, hmem, hid, hcl, E, h1, h2, hlog, fun k a0 a1 f cs rep hq => hall _ (hcalls k a0 a1 f cs rep hq), hret,
+      hsat⟩
 
 /-- **A status-`0` run of a region built by `SP.regionC`.** In a book whose sources with the id
 `rid` are the region, a record of it that derives with status `0` carries `ncarry` words and has a
@@ -959,7 +972,58 @@ theorem region_tri (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) (
   rw [PanZk.Zkvm.TransparentReplay.regionC_ret] at hret
   exact ⟨_, _, _, qX hs (hP hin), hret⟩
 
-#assert_std_axioms run_satX tri_pure tri_ret tri_bind tri_conseq tri_frame tri_grows tri_assume tri_seq tri_ite
+/-- **Induction along a region's calls of itself.** A property `G` of the status-`0` records of
+a region built by `SP.regionC` holds of every such record that derives, when it holds of a record
+given what `region_tri` gives of its run and `G` of each status-`0` call of the region its run
+logs: the calls a chain of lanes makes with `SP.callNext` to the next lane. The derivation is
+finite (`Derives`), so the induction is on it. -/
+theorem region_ind (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop)
+    (rid : Nat) (name : String) (cost ncarry : Nat) (prog : SP Nat)
+    (hsrc : ∀ src ∈ b.srcs, BitVec.ofNat 64 src.regionId = BitVec.ofNat 64 rid →
+      src = SP.regionC rid name cost ncarry prog)
+    (G : SRec → Prop)
+    (hstep : ∀ r : SRec, r.region = BitVec.ofNat 64 rid → r.status = 0#64 → r.carry.length = ncarry →
+      ∀ E : Env, E.heap = heap → E.sponge = sponge → (∀ q ∈ E.log, ReplyOk heap sponge q) →
+      (∀ (k a0 a1 f : BitVec 64) (cs : List (BitVec 64)) (rep : Reply), (Query.call k a0 a1 f cs, rep) ∈ E.log →
+        BookSem b heap sponge ⟨k, a0, a1, f, rep.getD 0 0#64, rep.getD 1 0#64, rep.getD 2 0#64, cs⟩) →
+      (∀ (k a0 a1 f : BitVec 64) (cs : List (BitVec 64)) (rep : Reply), (Query.call k a0 a1 f cs, rep) ∈ E.log →
+        k = BitVec.ofNat 64 rid → rep.getD 2 0#64 = 0#64 →
+        G ⟨k, a0, a1, f, rep.getD 0 0#64, rep.getD 1 0#64, rep.getD 2 0#64, cs⟩) →
+      (∀ (P : Nat → Nat → Prop) (Q : Nat → Nat → Nat → Prop), Tri E P prog Q →
+        ((∀ i < 2 + ncarry, E.w i = ([r.arg0, r.arg1] ++ r.carry).getD i 0#64) → P (2 + ncarry) 0) →
+        ∃ a n e, Q a n e ∧ E.w a = r.ret) → G r) :
+    ∀ r : SRec, BookSem b heap sponge r → r.region = BitVec.ofNat 64 rid → r.status = 0#64 → G r := by
+  intro r hder
+  unfold BookSem at hder
+  induction hder with
+  | mk r rc hruns hall ih =>
+    intro hreg hstatus
+    obtain ⟨src, hmem, hid, hcl, E, hE1, hE2, hlog, hcalls, hret, hsat⟩ := runs_sat b heap sponge r rc hruns hstatus
+    have hs := hsrc src hmem (hid.trans hreg)
+    subst hs
+    rw [PanZk.Zkvm.TransparentRun.regionC_ncarry] at hcl hsat
+    refine hstep r hreg hstatus hcl E hE1 hE2 hlog (fun k a0 a1 f cs rep hq => hall _ (hcalls k a0 a1 f cs rep hq))
+      (fun k a0 a1 f cs rep hq hk h2 => ih _ (hcalls k a0 a1 f cs rep hq) hk h2) fun P Q hT hP => ?_
+    obtain ⟨X, hX, -, -, hsX, qX⟩ := hT ⟨2 + ncarry, 0, []⟩
+    have hops : (SP.regionC rid name cost ncarry prog).ops = X.reverse := by
+      rw [PanZk.Zkvm.TransparentRun.regionC_ops, hX, List.append_nil]
+    rw [hops, List.all_reverse] at hsat
+    obtain ⟨hin, hs⟩ := hsat hsX
+    rw [PanZk.Zkvm.TransparentReplay.regionC_ret] at hret
+    exact ⟨_, _, _, qX hs (hP hin), hret⟩
+
+/-- **A call to the next lane** (`SP.callNext`), enabled, of operands below the counter, is a logged
+call with status `0`. -/
+theorem tri_calledNext (E : Env) (R : Nat → Nat → Prop) (hR : Mono R) (c k a0 a1 : Nat) (cs : List Nat) :
+    Tri E (fun n e => R n e ∧ c < n ∧ k < n ∧ a0 < n ∧ a1 < n ∧ (∀ i ∈ cs, i < n))
+      (SP.callNext c k a0 a1 cs) (fun _ n e => R n e ∧ ((E.w c).getLsbD 0 = true →
+        Called E (E.w k) (E.w a0) (E.w a1) (cs.map E.w))) :=
+  tri_conseq E (tri_emit E (.call c k a0 a1 cs true) rfl rfl _) (fun _ _ h => h)
+    fun a n e ⟨⟨hR', hc, hk, h0, h1, hcs⟩, hn, hsat⟩ => ⟨hR _ _ _ _ (by omega) (Nat.le_refl _) hR', fun hb => by
+      obtain ⟨f, rep, hmem, hst, -⟩ := hsat hc hk h0 h1 hcs hb
+      exact ⟨f, rep, hmem, hst⟩⟩
+
+#assert_std_axioms runs_sat region_ind tri_calledNext run_satX tri_pure tri_ret tri_bind tri_conseq tri_frame tri_grows tri_assume tri_seq tri_ite
   tri_emit tri_emitE tri_forIn tri_consRead tri_trapIf tri_addK tri_extLinC tri_extMul tri_extFromWords
   tri_extToWords tri_readCells tri_arenaWordsAt tri_xorMap tri_orFold_lt tri_orFold tri_neqWords_lt tri_neqWords
   tri_orAll tri_constMap tri_called tri_calledK known_ids tri_runFieldHalf FieldCallsP.mono src_sat region_tri
