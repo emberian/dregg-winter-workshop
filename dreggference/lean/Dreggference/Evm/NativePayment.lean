@@ -134,10 +134,12 @@ private def fresh (l : Links) (s : Nat) (offsets : List Nat := [64,96,448,480]) 
     need (eStaticCall eGas (c l.pool) (c data) (c 36) (c result) (c 32)),
     need (eEq eReturndataSize (c 32)),
     need (eIsZero (m result))])
-private def applyBoth (l : Links) (s : Nat) := seqList [
-  clear, pay l s leftId, pay l (s+384) rightId, command "commitRoot()",
+private def publishRoot (l : Links) := seqList [
+  command "commitRoot()",
   need (eCall eGas (c l.pool) (c 0) (c data) (c 4) (c result) (c 32)),
-  need (eEq eReturndataSize (c 32)),
+  need (eEq eReturndataSize (c 32))]
+private def applyBoth (l : Links) (s : Nat) := seqList [
+  clear, pay l s leftId, pay l (s+384) rightId, publishRoot l,
   emitEvent "Matched(bytes32,bytes32,bytes32,bytes32)" [m leftId,m rightId,m memo] [m result], stopOk]
 private def stage (l : Links) (salted : Bool := false) := seqList [
   need (eLe (cd 36) (c 1)), check 68 160, check 100 544, check 132 928,
@@ -169,7 +171,7 @@ private def viaBook (l : Links) := seqList [
   pay l 100 leftId,stopOk]
 
 -- Delivery bytes and vault effects share one atomic transaction.
-private def delivered (l : Links) (batch salted : Bool) :=
+private def delivered (l : Links) (batch salted : Bool) (publish : Bool := false) :=
  let extra := if batch then 192 else 0
  seqList [
   check 4 96,check 36 480,check 68 6912,check 484 6386,
@@ -181,6 +183,9 @@ private def delivered (l : Links) (batch salted : Bool) :=
   reduce l (c 132) (c 6948) batch salted,
   opening l (c (6948+2848+extra)) (eSub (m len) (c (2848+extra))) salted,
   pay l 132 leftId,
+  -- pay clears the transient authorization before publication. Failure
+  -- of either vault call reverts the whole send, including all logs.
+  if publish then publishRoot l else .skip,
   put data (c 32),put (data+32) (c (352+6386)),
   calldataCopy (c (data+64)) (c 132) (c 352),
   calldataCopy (c (data+64+352)) (c 516) (c 6386),
@@ -213,8 +218,8 @@ private def cashOut (l : Links) (batch : Bool) :=
   cd 452,m leftId,pushWord (abiEventTopic "Delivery(bytes32,bytes32,bytes)"),
   c 416,c data,.prim (.coreOp 0xa3),stopOk]
 
-private def deliveryRoute (l : Links) (batch salted : Bool) :=
-  if salted then ifThenElse (eIsZero (cd 484)) (cashOut l batch) (delivered l batch true)
+private def deliveryRoute (l : Links) (batch salted : Bool) (publish : Bool := false) :=
+  if salted then ifThenElse (eIsZero (cd 484)) (cashOut l batch) (delivered l batch true publish)
   else delivered l batch false
 
 -- RFQ1 packets use the selected leg for both AIR and salted PCS. On this
@@ -242,7 +247,7 @@ theorem saltedQuote_refines (l : Links) (code : ByteArray)
 
 #assert_std_axioms saltedQuote_refines
 
-private def configuredFor (l : Links) (batch delivery salted : Bool) (chainId : Nat := 31337) : EvmProg := {
+private def configuredFor (l : Links) (batch delivery salted : Bool) (chainId : Nat := 31337) (publish : Bool := false) : EvmProg := {
   fns := #[]
   main := seqList [
     need (eEq eChainId (c chainId)), need (eIsZero eCallvalue),
@@ -250,7 +255,7 @@ private def configuredFor (l : Links) (batch delivery salted : Bool) (chainId : 
       ("verifyReceipt(bytes32,bytes32,bytes)", callback l)] ++
       if delivery then
         [("spendDelivered(bytes,bytes,bytes)",
-          deliveryRoute l false salted)] ++
+          deliveryRoute l false salted publish)] ++
         (if batch then [("spendDeliveredViaBook(bytes,bytes,bytes)",deliveryRoute l true salted)] else [])
       else [
       ("spend(bytes,bytes)", spend l),
@@ -268,6 +273,10 @@ def configured (l : Links) (batch delivery : Bool) := configuredFor l batch deli
 
 -- Both direct and shared S03 spends bind the same delivery statement to the PCS.
 def saltedDelivery (l : Links) (batch : Bool := false) := configuredFor l batch true true
+
+-- Local standalone payments publish every delivery. Keep the original
+-- compact cash-out path and give no submitter a deferred selector here.
+def atomicDelivery (l : Links) := configuredFor l false true true 31337 true
 
 -- Only the single-proof, salted, delivered profile is compiled for Sepolia.
 -- The local programs and the shared wiring book keep their Anvil guard.
@@ -340,6 +349,14 @@ theorem saltedDelivery_refines (l : Links) (batch : Bool) (code : ByteArray)
     ExitObsEq (Jaune.Frame.run ⟨0,ctx,frame⟩) ((saltedDelivery l batch).eval ctx frame) :=
   evmCompile_sound_jaune_exit _ code hc ctx hCode frame hEmpty
 #assert_std_axioms saltedDelivery_refines
+
+theorem atomicDelivery_refines (l : Links) (code : ByteArray)
+    (hc : (atomicDelivery l).compile = .ok code)
+    (ctx : Jaune.CallContext) (hCode : ctx.code = code) (frame : Jaune.Frame.State)
+    (hEmpty : frame.machine.stack = []) :
+    ExitObsEq (Jaune.Frame.run ⟨0,ctx,frame⟩) ((atomicDelivery l).eval ctx frame) :=
+  evmCompile_sound_jaune_exit _ code hc ctx hCode frame hEmpty
+#assert_std_axioms atomicDelivery_refines
 
 theorem sepoliaDelivery_refines (l : Links) (code : ByteArray)
     (hc : (sepoliaDelivery l).compile = .ok code)

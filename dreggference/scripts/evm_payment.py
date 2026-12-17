@@ -51,7 +51,8 @@ def words(values):
     return b"".join(word(v if isinstance(v, int) else int(v, 16)) for v in values)
 
 
-def create_plan(chain, deployer, nonce, rate):
+def create_plan(chain, deployer, nonce, rate, *, atomic=False):
+    require(type(atomic) is bool and (not atomic or chain == 31337), "atomic publication is local only")
     require(chain in NETWORKS and rate == RATE, "unsupported chain or wallet profile")
     require(re.fullmatch("0x[0-9a-fA-F]{40}", deployer) and int(deployer, 16), "bad deployer")
     require(0 <= nonce < 2**53 - 12, "bad first nonce")
@@ -61,7 +62,7 @@ def create_plan(chain, deployer, nonce, rate):
     vault = computed(bootstrap, 1)
     profile = PROFILES[rate]
     programs = bundle(profile, folded=True, pool=vault, addresses=addrs, joint=False,
-                      salted=True, delivery=True, chain_id=chain, include_vault=True)
+                      salted=True, delivery=True, chain_id=chain, include_vault=True, atomic=atomic)
     require(len(NAMES) == 11 and NAMES[-1] == "router"
             and [p["name"] for p in programs] == [*NAMES, "vault"],
             "unexpected compiler output order")
@@ -95,7 +96,7 @@ def create_plan(chain, deployer, nonce, rate):
     pin(child, vault)
     return dict(chainId=chain, deployer=deployer, nonce=nonce, rate=rate, profile="DWWP3S03",
                 vault=vault, verifier=addrs[-1], spendVkDigest=vk, scope=scope,
-                poolId=pool, contracts=pins, txs=txs)
+                poolId=pool, contracts=pins, txs=txs, **({"atomicPublication": True} if atomic else {}))
 
 
 def check_fields(rpc, plan, block):
@@ -247,6 +248,7 @@ def main():
     plan_cli.add_argument("--deployer", required=True)
     plan_cli.add_argument("--nonce", type=int, required=True)
     plan_cli.add_argument("--rate", type=int, default=RATE, choices=[RATE])
+    plan_cli.add_argument("--atomic", action="store_true", help="publish delivered notes in the same transaction on local Osaka")
     plan_cli.add_argument("--output", type=Path, required=True)
     estimate = sub.add_parser("estimate", help="estimate the next pending CREATE on the target RPC")
     estimate.add_argument("directory", type=Path)
@@ -264,7 +266,7 @@ def main():
         path = args.output / "plan.json"
         args.output.mkdir(parents=True, exist_ok=True)
         require(not path.exists(), "choose a new output directory")
-        obj = rehearse(create_plan(args.chain_id, args.deployer, args.nonce, args.rate))
+        obj = rehearse(create_plan(args.chain_id, args.deployer, args.nonce, args.rate, atomic=args.atomic))
         print(f"Osaka rehearsal completed in {obj['totalGas']:,} gas "
               f"({obj['totalGasLimit']:,} with margins)")
         if obj["chainId"] != 31337:
@@ -273,7 +275,8 @@ def main():
         path = args.directory / "ethereum-deployment.json"
         require(re.fullmatch("0x[0-9a-fA-F]{64}", args.tx_hash), "bad bootstrap transaction hash")
         plan = json.loads((args.directory / "plan.json").read_text())
-        expected = rehearse(create_plan(plan["chainId"], plan["deployer"], plan["nonce"], plan["rate"]))
+        expected = rehearse(create_plan(plan["chainId"], plan["deployer"], plan["nonce"], plan["rate"],
+                                        atomic=plan.get("atomicPublication", False)))
         require(plan == expected, "plan differs from a clean build and local rehearsal")
         obj = check_receipt(reader(args.rpc), plan, args.tx_hash.lower())
         print(f"Verified all {len(obj['contracts'])} contracts at {obj['deploymentBlock']}")

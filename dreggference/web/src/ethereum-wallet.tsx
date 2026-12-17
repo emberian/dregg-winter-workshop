@@ -4,7 +4,7 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { SessionContacts } from "./contacts";
 import { bytesToBase64Url, bytesToHex, formatUnits, hexToBytes, randomBytes, textBytes } from "./encoding";
 import { createEvmWalletScanner, type discoverWalletEvmPayments, evmMemoHash } from "./evm-discovery";
-import { readEvmHeader, type Provider, type SepoliaPins } from "./evm-snapshot";
+import { inserted, readEvmHeader, type Provider, type SepoliaPins } from "./evm-snapshot";
 import { evmLogPages } from "./evm-spent";
 import { SCAN_ADDRESS } from "./evm-scan-memo";
 import { selectEvmPayment } from "./evm-select";
@@ -24,7 +24,7 @@ type BrowserWallet = Provider & {
 };
 type Deployment = SepoliaPins & {
   chainId: number; vault: string; deploymentBlock: number; poolId: string;
-  deploymentHash: string; profile: string; rate: number;
+  deploymentHash: string; profile: string; rate: number; atomicPublication?: true;
   contracts: { name: string; address: string; runtimeHash: string }[];
 };
 type Payment = Awaited<ReturnType<typeof discoverWalletEvmPayments>>[number];
@@ -74,6 +74,8 @@ async function loadDeployment(): Promise<Deployment> {
   if (!local && d.chainId !== SEPOLIA) throw new Error("This release requires Sepolia.");
   if (bytesToHex(sha256(raw)) !== expected)
     throw new Error("The deployment record does not match this wallet release.");
+  if (d.atomicPublication !== undefined && (!local || d.atomicPublication !== true))
+    throw new Error("Unsupported root publication mode.");
   if (d.profile !== "DWWP3S03" || d.rate !== 8) throw new Error("This wallet requires the rate-8 S03 deployment.");
   if (!Number.isSafeInteger(d.deploymentBlock) || d.deploymentBlock < 0 || !Array.isArray(d.contracts))
     throw new Error("Incomplete Ethereum deployment record.");
@@ -102,7 +104,7 @@ async function account(p: Provider) {
 const directAccount = async (p: Provider, address: string) =>
   await rpc(p, "eth_getCode", address, "latest") === "0x";
 
-async function inspect(p: Provider, d: Deployment, discover: ReturnType<typeof createEvmWalletScanner>, session?: Session) {
+async function inspect(p: Provider, d: Deployment, discover: ReturnType<typeof createEvmWalletScanner>, session?: Session, previous: Payment[] = []) {
   const first = BigInt(d.deploymentBlock);
   const { status, stable } = await readEvmHeader(p, d.vault, first, d.chainId === SEPOLIA ? d : undefined);
   if (BigInt(status.chainId) !== BigInt(d.chainId) || status.scope !== d.scope)
@@ -130,7 +132,7 @@ async function inspect(p: Provider, d: Deployment, discover: ReturnType<typeof c
     // another block arrives. Keep the reader's chain and hash checks live.
     const pinned: Provider = { request: q => q.method === "eth_blockNumber"
       ? Promise.resolve(status.block) : p.request(q) };
-    payments = await discover(pinned, session.vault, d.vault, d.verifier, first, liability);
+    payments = await discover(pinned, session.vault, d.vault, d.verifier, first, liability, previous);
     if (payments.some(({ snapshot: s }) => s.hash !== status.hash || s.current !== status.current || s.scope !== d.scope
       || s.chainId !== status.chainId || s.to !== d.vault))
       throw new Error("The Ethereum snapshot changed. Scan again.");
@@ -213,7 +215,7 @@ async function findHash(p: Provider, tx: Pending) {
   }
 }
 
-async function receipt(p: Provider, tx: Pending) {
+async function receipt(p: Provider, tx: Pending, d: Deployment) {
   const hash = await findHash(p, tx);
   if (!hash) return;
   const r = await rpc(p, "eth_getTransactionReceipt", hash) as {
@@ -224,8 +226,22 @@ async function receipt(p: Provider, tx: Pending) {
   if (checkedHex(r.transactionHash, 32) !== hash || checkedHex(r.from, 20) !== tx.from
       || checkedHex(r.to, 20) !== tx.to || !["0x0", "0x1"].includes(r.status))
     throw new Error("The receipt does not match the submitted transaction.");
-  if (r.status === "0x1" && !r.logs.some(l => matches(tx, l)))
+  const event = r.logs.find(l => matches(tx, l));
+  if (r.status === "0x1" && !event)
     throw new Error("The receipt is missing the expected Dregg event. Check it before retrying.");
+  if (d.atomicPublication && tx.to === d.verifier && r.status === "0x1" && event) {
+    // The compact cash-out has no leaves. Ordinary sends and payouts with
+    // change publish all three insertions before emitting Delivery.
+    const cash = tx.action === "withdraw" && event.data.length === 2 + 416*2;
+    checkedHex(event.data, cash ? 416 : 6816);
+    const events = (kind: string) => r.logs.filter(l => !l.removed &&
+      checkedHex(l.address,20) === d.vault && l.topics[0] === kind);
+    const leaves = events(inserted), roots = events(topic("RootCommitted(uint64,bytes32,uint64)"));
+    if (cash ? leaves.length || roots.length :
+        leaves.length !== 3 || roots.length !== 1 ||
+        BigInt(checkedHex(roots[0]!.topics[1],32)) !== BigInt(checkedHex(leaves[2]!.topics[1],32))+1n)
+      throw new Error("The receipt lacks the expected root publication. Refresh before retrying.");
+  }
   const block = BigInt(checkedHex(r.blockNumber));
   const header = await rpc(p, "eth_getBlockByNumber", quantity(block), false) as { hash: unknown } | null;
   const included = checkedHex(r.blockHash, 32);
@@ -354,6 +370,7 @@ export function EthereumWallet(props: Props) {
     }
   }
   async function read(live: () => boolean) {
+    const previous = scan()?.payments;
     setScan(undefined);
     setFunds(undefined);
     setSender("");
@@ -386,7 +403,7 @@ export function EthereumWallet(props: Props) {
       try { await check(d, tx, live); }
       catch (e) { if (live()) setError(message(e)); }
     }
-    const snapshot = await inspect(p, d, discover, s);
+    const snapshot = await inspect(p, d, discover, s, previous);
     if (live() && s?.descriptor === props.session()?.descriptor) setScan(snapshot);
   }
   function refresh() {
@@ -467,8 +484,8 @@ export function EthereumWallet(props: Props) {
         })) : [];
         const requested = kind === "send" ? targets.reduce((n,t) => n+t.amount,0n)
           : amount().trim() ? parseEth(amount()) : undefined;
-        const [payment,other] = kind === "send" && index() === -1
-          ? selectEvmPayment(notes(),requested!,targets.length === 3) : [selected(),second()];
+        const [payment,other] = kind === "send" && index() < 0
+          ? selectEvmPayment(notes(),requested!,targets.length === 3,index() === -2) : [selected(),second()];
         if (!payment) throw new Error("Select a note to spend.");
         item.payment = payment;
         if (other || secondIndex() >= 0) {
@@ -504,7 +521,7 @@ export function EthereumWallet(props: Props) {
     });
   }
   async function check(d: Deployment, tx: Pending, live: () => boolean) {
-    const status = await receipt(p!, tx);
+    const status = await receipt(p!, tx, d);
     if (!status || !live() || await chain(p!) !== BigInt(d.chainId) || !live()) return false;
     // Keep the public reference until the next operation. A later scan can
     // then detect a transaction which disappeared in a chain reorganization.
@@ -540,13 +557,13 @@ export function EthereumWallet(props: Props) {
           throw new Error("Account or chain changed. Refresh and review again.");
       };
       await verify();
-      const fresh = await inspect(p, d, discover, item.session);
+      const fresh = await inspect(p, d, discover, item.session, scan()?.payments);
       if (!current()) return;
       if (item.payment) setBusy("Building the proof in this browser…");
       const { to, data, value, match } = await prepare(item, d, fresh);
       const key = pendingKey(d, item.session);
       const prior = recover(d, key);
-      if (prior && (!prior.included || (await receipt(p, prior))?.included !== prior.included))
+      if (prior && (!prior.included || (await receipt(p, prior, d))?.included !== prior.included))
         throw new Error("Refresh to check the previous transaction before continuing.");
       await verify();
       const from = item.sender;
@@ -640,6 +657,7 @@ export function EthereumWallet(props: Props) {
             <p>{note.amount.toString()} base units · Asset <code>{hex(note.asset)}</code></p>
           }</For>
           <Show when={ready()} fallback={<p>{session() ? "Connect to the vault to find your deposits and payments." : "Unlock your passkey to find your deposits and payments."}</p>}>
+            <p>Balances include published deliveries and direct ETH deposits. Deposits forwarded by other contracts may be missing.</p>
             <Show when={notes().length}>
               <details>
                 <summary>Unspent notes</summary>
@@ -677,6 +695,9 @@ export function EthereumWallet(props: Props) {
                       <select id="eth-note" onChange={e => { setIndex(Number(e.currentTarget.value)); setSecondIndex(-1); }}>
                         <Show when={kind() === "send"}>
                           <option value="-1">Automatic · up to two notes</option>
+                          <Show when={notes().length > 1}>
+                            <option value="-2">Combine two notes if possible</option>
+                          </Show>
                         </Show>
                         <For each={notes()}>{item =>
                           <option value={leaf(item)}>{ether(item.note.amount)} · Leaf {leaf(item)}</option>
@@ -684,7 +705,9 @@ export function EthereumWallet(props: Props) {
                       </select>
                     </label>
                     <Show when={kind() === "send" && index() === -1}>
-                      <p>Use one note if possible, then minimize change. You’ll review the selection before paying.</p>
+                      <p>{index() === -2
+                        ? "Combining receipts may reduce future withdrawals. Review both notes and your change before paying."
+                        : "Use one note if possible, then minimize change. You’ll review the selection before paying."}</p>
                     </Show>
                     <Show when={index() >= 0 && notes().length > 1}>
                       <label>Second note (optional)
@@ -732,7 +755,7 @@ export function EthereumWallet(props: Props) {
                     </Show>
                   </Show>
                   <Show when={kind() === "withdraw"}>
-                    <p>Leave blank to withdraw the selected balance. A smaller withdrawal returns encrypted change after root publication.</p>
+                    <p>Leave blank to withdraw the selected balance. A smaller withdrawal returns encrypted change {deployment()?.atomicPublication ? "in this transaction" : "after root publication"}.</p>
                     <Show when={amount().trim()}>
                       <label>Delivery for any change
                         <select id="eth-change-mode" value={scanChange() ? "scan" : "standard"}
@@ -768,10 +791,15 @@ export function EthereumWallet(props: Props) {
                 </dl>
                 <p>{{
                   deposit: "The deposit publishes your amount, Ethereum address and Dregg owner fingerprint together. Submit directly from your account. This wallet cannot recover deposits routed through smart wallets or batchers.",
-                  send: "Confirm each owner fingerprint and amount. Your gas payer is public. A second transaction publishes the new notes and any change.",
+                  send: "Confirm each owner fingerprint and amount. Your gas payer is public.",
                   withdraw: "The withdrawal amount and gas payer receiving it are public. Combining notes can make the total recognizable.",
                   publish: "Update the root for all pending notes. You pay only the network fee.",
                 }[kind()]}</p>
+                <Show when={item().recipients || change(item()) > 0n}>
+                  <p id="eth-publication">{deployment()?.atomicPublication
+                    ? "This transaction publishes the new notes and any change."
+                    : "A second transaction publishes the new notes and any change."}</p>
+                </Show>
                 <Show when={(item().recipients || change(item()) > 0n) && !item().scan}>
                   <p>Someone who knows a descriptor can check for likely deliveries to it. Local scan codes omit those hints.</p>
                 </Show>

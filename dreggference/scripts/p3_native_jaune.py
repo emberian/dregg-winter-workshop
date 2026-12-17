@@ -146,6 +146,7 @@ def bundle(
     chain_id=31337,
     include_vault=False,
     quote=False,
+    atomic=False,
 ):
     if chain_id != 31337 and not (
         chain_id == 11155111 and salted and delivery and folded and not joint
@@ -234,6 +235,10 @@ def bundle(
         programs["router"] = f"NativePayment.saltedQuote ⟨{pool}, {air}, {pcs}, {vk}⟩"
     if chain_id == 11155111:
         programs["router"] = f"NativePayment.sepoliaDelivery ⟨{pool}, {air}, {pcs}, {vk}⟩"
+    if atomic:
+        if chain_id != 31337 or joint or quote or not (include_vault and delivery and salted and folded):
+            raise ValueError("atomic publication requires standalone local S03 delivery")
+        programs["router"] = f"NativePayment.atomicDelivery ⟨{pool}, {air}, {pcs}, {vk}⟩"
     if include_vault:
         if joint or not salted:
             raise ValueError("payment vault requires standalone S03 delivery")

@@ -1,9 +1,9 @@
 // Local policy for a private transfer from a single verified pool snapshot.
-// Prefer one input. Among choices of the same size, minimize change.
+// Prefer one input unless combining is requested. Among choices of the same size, minimize change.
 // Leaf numbers break amount ties. Never identify a note by amount or hash.
 type Candidate = {note: {amount: bigint}; snapshot: {indices: readonly number[]}};
 
-export function selectEvmPayment<T extends Candidate>(available: readonly T[], amount: bigint, exact = false): [T] | [T,T] {
+export function selectEvmPayment<T extends Candidate>(available: readonly T[], amount: bigint, exact = false, preferPair = false): [T] | [T,T] {
   const limit = 1n << 128n;
   if (amount <= 0n || amount >= limit) throw new Error("Invalid payment amount.");
   const seen = new Set<number>();
@@ -19,7 +19,7 @@ export function selectEvmPayment<T extends Candidate>(available: readonly T[], a
   const sorted = available.slice().sort((a,b) => a.note.amount === b.note.amount
     ? a.snapshot.indices[0]! - b.snapshot.indices[0]! : a.note.amount < b.note.amount ? -1 : 1);
   const single = sorted.find(p => exact ? p.note.amount === amount : p.note.amount >= amount);
-  if (single) return [single];
+  if (single && !preferPair) return [single];
 
   // When too small, no partner can rescue the smaller note. When large
   // enough, no other partner can improve the larger note's total.
@@ -36,6 +36,7 @@ export function selectEvmPayment<T extends Candidate>(available: readonly T[], a
     }
     hi--;
   }
+  if (single && (!best || (exact && ceiling !== amount))) return [single];
   if (exact && ceiling !== amount) throw new Error("Three recipients need an exact total from one or two notes. Leave a slot for change or adjust the amounts.");
   if (!best) throw new Error("No pair fits this amount within the vault limit. One payment can spend at most two notes.");
   return best;

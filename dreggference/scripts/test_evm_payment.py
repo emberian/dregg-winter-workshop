@@ -29,6 +29,11 @@ class PaymentPlanTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     bundle(None, True, "", [], chain_id=11155111, **flags)
 
+    def test_atomic_only_local(self):
+        for chain, flag in [(11155111, True), (31337, 1), (31337, "false")]:
+            with self.assertRaisesRegex(ValueError, "atomic publication"):
+                create_plan(chain, "0x" + "12" * 20, 0, 8, atomic=flag)
+
     def test_estimate_without_osaka_cap(self):
         sender = "0x" + "12" * 20
         tx = dict(name="book", data="0x1234", nonce=11, address=computed(sender, 11),
