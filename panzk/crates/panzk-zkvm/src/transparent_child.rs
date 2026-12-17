@@ -81,6 +81,9 @@ pub struct TransparentChildTrace {
     pub end: RunCursor,
     /// The position where `pcs::verify_bound` resumes: absorbing, nothing pending.
     pub opening_start: RunCursor,
+    /// For each run whose coprocessor is a pointer link, its index in `runs` and the link's
+    /// parameter words (`dsig_slab::PointerLinkCo::transparent_shape`), in run order.
+    pub link_shapes: Vec<(usize, Vec<u64>)>,
 }
 
 #[derive(Default)]
@@ -90,6 +93,7 @@ struct RunLog {
     claims_before: usize,
     end: Option<RunCursor>,
     opening_start: Option<RunCursor>,
+    link_shapes: Vec<(usize, Vec<u64>)>,
 }
 
 thread_local! {
@@ -129,6 +133,15 @@ pub(crate) fn run_starts(name: &str, t: &BinTranscript, claims_before: usize) {
 /// The run that started last was accepted; `claims` is every claim the verifier holds.
 pub(crate) fn run_ends(claims: &[Claim]) {
     log(|l| l.claims.push(claims[l.claims_before..].to_vec()));
+}
+
+/// The run that ended last is a pointer link; `shape` gives its parameter words. Evaluated only
+/// while a recording is active.
+pub(crate) fn run_link_shape(shape: impl FnOnce() -> Option<Vec<u64>>) {
+    log(|l| {
+        let run = l.runs.len().checked_sub(1).expect("a link shape follows its run");
+        l.link_shapes.push((run, shape().expect("a bound pointer link has a transparent shape")));
+    });
 }
 
 /// Every coprocessor run was accepted; the claim batch follows on `t`.
@@ -177,6 +190,7 @@ impl SemVmProgram {
             claims: log.claims,
             end: log.end.expect("an accepted verification passed the end of its runs"),
             opening_start: log.opening_start.expect("an accepted verification reached its opening"),
+            link_shapes: log.link_shapes,
         })
     }
 }
@@ -405,6 +419,10 @@ impl TransparentChild<'_> {
             )
             .unwrap();
         }
+        for (run, words) in &trace.link_shapes {
+            let words: Vec<String> = words.iter().map(u64::to_string).collect();
+            writeln!(shape, "pointer_link {run} {}", words.join(" ")).unwrap();
+        }
         writeln!(shape, "trace_shape {:?}", self.proof.trace_shape).unwrap();
 
         Ok(vec![("header.txt", header), ("cursors.txt", cursors), ("calls.txt", calls), ("shape.txt", shape)])
@@ -460,6 +478,7 @@ mod tests {
             claims: Vec::new(),
             end: cursor("end"),
             opening_start: cursor("opening_start"),
+            link_shapes: Vec::new(),
         }
     }
 
@@ -608,6 +627,12 @@ mod tests {
         assert_eq!(trace.calls.iter().map(|c| c.0).sum::<usize>(), trace.absorbed.len());
         assert_eq!(trace.calls.iter().filter(|c| c.1).count(), trace.squeezed.len());
 
+        let links: Vec<usize> = trace.link_shapes.iter().map(|l| l.0).collect();
+        let link_runs: Vec<usize> = (0..trace.runs.len())
+            .filter(|&i| ["arena_link", "hash_link", "exec_link", "wide_exec_link"].contains(&trace.runs[i].name.as_str()))
+            .collect();
+        assert_eq!(links, link_runs, "every pointer-link run has its shape, and no other run");
+
         let bit_vars = child.layout().unwrap().bit_vars();
         assert_eq!(trace.claims.len(), trace.runs.len());
         assert!(trace.claims.iter().flatten().all(|(point, _)| point.len() == bit_vars));
@@ -616,7 +641,14 @@ mod tests {
         assert_eq!(starts.len(), trace.runs.len());
     }
 
-    const RUN_NAMES: &[&str] = &[];
+    /// The q22 leaf's runs: its entry and regions, two field regions, the arena, call and two
+    /// carried-call links, the adjacent link, the in-place permutation, nine companion sponge
+    /// tables, the aligned link and the wiring. It has no sponge table of its own.
+    const RUN_NAMES: &[&str] = &[
+        "entry", "regions", "field", "field", "arena_link", "exec_link", "wide_exec_link", "wide_exec_link",
+        "adjacent_link", "perm", "companion", "companion", "companion", "companion", "companion", "companion",
+        "companion", "companion", "companion", "aligned_link", "wiring",
+    ];
 
     /// `replay` follows the proof: a change of one absorbed word, in the header, in each run or
     /// in the opening, leaves a trace that is no duplex run. And the recorder returns the native
@@ -644,7 +676,9 @@ mod tests {
         assert_eq!(recorded.err(), native.err());
     }
 
-    /// The committed fixture files are what the recorder produces now.
+    /// The committed fixture files are what the recorder produces now, and every
+    /// `<run> pointer_link <words>` line of the hand-kept `runs.txt` names a pointer-link run with
+    /// exactly the words the recorder gives it.
     #[test]
     fn transparent_fixture_files_match() {
         let (child, trace) = fixture();
@@ -655,9 +689,18 @@ mod tests {
             assert!(
                 committed == text,
                 "{name} differs from the recorder at line {:?}; rewrite with \
-                 `cargo run --release --example transparent_child_fixture -- dump <dir>`",
+                 `transparent_child_fixture dump <dir>`",
                 line.map(|l| l + 1)
             );
+        }
+        let Ok(runs) = std::fs::read_to_string(fixture_dir().join("runs.txt")) else { return };
+        for line in runs.lines() {
+            let tokens: Vec<&str> = line.split_whitespace().collect();
+            let [run, "pointer_link", words @ ..] = &tokens[..] else { continue };
+            let run: usize = run.parse().unwrap_or_else(|e| panic!("runs.txt {line:?}: {e}"));
+            let words: Vec<u64> = words.iter().map(|w| number(w)).collect();
+            let recorded = trace.link_shapes.iter().find(|(r, _)| *r == run).map(|(_, w)| w);
+            assert_eq!(recorded, Some(&words), "runs.txt line {line:?}");
         }
     }
 
