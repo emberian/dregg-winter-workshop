@@ -362,11 +362,12 @@ lib_blocked() { # loop log
 
 select_gates() { # cycle loop-id: mark stale gates, write run.<cyc> (blocked ones are not run)
   local cyc=$1 lid=$2 lane crate target features filters class env args line gid cname tn pat dep
-  : > "$ST/run.$cyc"
+  : > "$ST/run.$cyc"; : > "$ST/run.$cyc.keyed"
   lib_blocked "$ST/logs/$lid.log"
   while IFS=$'\t' read -r lane crate target features filters class env args; do
     line="$lane	$crate	$target	$features	$filters	$class	$env	$args"; gid=$(gate_id "$line")
     gset "$gid" line "$line"
+    grep -qxF "$line" "$ST/oneoff.tsv" 2>/dev/null && gset "$gid" oneoff 1
     cname=${crate#path:}; cname=${cname##*/}
     if [ -z "$(gget "$gid" status)" ] || grep -qx "$cname" "$ST/affected.$cyc" \
       || { [[ "$crate" == path:* ]] && path_gate_touched "${crate#path:}" "$ST/changed.used.$cyc"; }; then gset "$gid" stale 1; fi
@@ -376,14 +377,20 @@ select_gates() { # cycle loop-id: mark stale gates, write run.<cyc> (blocked one
     case "$target" in test:*) pat="lib|test \"$tn\"" ;; bin:*) pat="lib|bin \"$tn\"( test)?" ;; example:*) pat="lib|example \"$tn\"( test)?" ;; lib) pat="lib( test)?" ;; esac
     if grep -qE "could not compile \`$cname\` \(($pat)\)" "$ST/logs/$lid.log"; then
       gset "$gid" status blocked; gset "$gid" cycle "$cyc"
-      gset "$gid" note "$(grep -E "could not compile \`$cname\` \(($pat)\)" "$ST/logs/$lid.log" | head -1)"; continue
+      gset "$gid" note "$(grep -E "could not compile \`$cname\` \(($pat)\)" "$ST/logs/$lid.log" | head -1) $(grep -m1 -E "^$(crate_dir_rel "$cname")/[^ ]*:[0-9]+:[0-9]+: error" "$ST/logs/$lid.log" | cut -c1-140)"
+      oneoff_done "$gid"; continue
     fi
     dep=$(awk -F'\t' -v c="$cname" '$1==c{print $2; exit}' "$ST/libs-blocked")
     if [ -n "$dep" ]; then
-      gset "$gid" status blocked; gset "$gid" cycle "$cyc"; gset "$gid" note "dependency $dep (lib) does not compile"; continue
+      local dd; dd=$(crate_dir_rel "$dep")
+      gset "$gid" status blocked; gset "$gid" cycle "$cyc"
+      gset "$gid" note "dependency $dep (lib) does not compile: $(grep -m1 -E "^${dd:-NONE}/[^ ]*:[0-9]+:[0-9]+: error" "$ST/logs/$lid.log" | cut -c1-160)"
+      oneoff_done "$gid"; continue
     fi
-    echo "$gid" >> "$ST/run.$cyc"
-  done < <(gate_lines)
+    # one-off requests first, never-run gates next, then the oldest result first
+    printf '%s\t%s\n' "$( [ -n "$(gget "$gid" oneoff)" ] && echo 0 || { [ -z "$(gget "$gid" cycle)" ] && echo 1 || echo "2$(gget "$gid" cycle)"; } )" "$gid" >> "$ST/run.$cyc.keyed"
+  done < <(gate_lines; oneoff_lines)
+  sort -t$'\t' -k1,1 "$ST/run.$cyc.keyed" | cut -f2 > "$ST/run.$cyc"; rm -f "$ST/run.$cyc.keyed"
 }
 
 gate_builds() { # cycle: one `cargo test --no-run` per crate with all its gated targets; two families in parallel on hbox
@@ -449,12 +456,25 @@ gate_cmd() { # gid -> the bash snippet that runs its executables on the box that
   echo "$script; exit \$rc"
 }
 
+# One-off requests (`test <crate> ...` sent to integrator on the bus) are gates for one run: the
+# requester hears the result line and log path once, and the line leaves oneoff.tsv.
+oneoff_lines() { cat "$ST/oneoff.tsv" 2>/dev/null; }
+oneoff_done() { # gid
+  local gid=$1 line lane
+  [ -n "$(gget "$gid" oneoff)" ] || return 0
+  line=$(gget "$gid" line); lane=${line%%	*}
+  "${XBUS[@]}" send "$ME" "$lane" "integrator: your test $(cut -f2-5 <<< "$line" | tr '\t' ' ' | sed 's/ - / /g') -> $(gget "$gid" status) at $(gget "$gid" cycle). $(gget "$gid" note | cut -c1-500) log: $(gget "$gid" log)" > /dev/null
+  grep -vxF "$line" "$ST/oneoff.tsv" > "$ST/oneoff.tsv.new"; mv "$ST/oneoff.tsv.new" "$ST/oneoff.tsv"
+  rm -f "$GS/$gid/oneoff"
+}
+
 gate_result() { # gid cycle logid rc peak
   local gid=$1 cyc=$2 lid=$3 rc=$4 peak=$5 st
   if [ "$rc" = 0 ]; then st=green; elif [ "$rc" = 124 ]; then st=timeout; else st=red; fi
   [ "$st" = green ] && ! grep -qE '^running [1-9]' "$ST/logs/$lid.log" && st=no-tests-matched
   gset "$gid" status "$st"; gset "$gid" cycle "$cyc"; gset "$gid" log "$ST/logs/$lid.log"; gset "$gid" peak "$peak"; gset "$gid" stale 0
   gset "$gid" note "$(grep -E '^test result:|panicked at' "$ST/logs/$lid.log" | head -3 | tr '\n' ' ')"
+  oneoff_done "$gid"
 }
 
 # A run stopped at its memory cap: SIGKILL (137), swarm-build's SIGTERM (143), or an oom_kill.
@@ -475,7 +495,7 @@ gate_runs() { # cycle
       # a compile error waits for a change to the crate; a timeout, kill or lost connection retries
       case "$(cat "$ST/buildrc.$kid")" in 124|137|143|255) ;; *) gset "$gid" stale 0 ;; esac
       gset "$gid" note "$(grep -vE '^\{' "$blog" | grep -E '^error' | head -3 | tr '\n' ' ')"
-      echo "$gid" >> "$ST/pr.$cyc"; continue
+      oneoff_done "$gid"; echo "$gid" >> "$ST/pr.$cyc"; continue
     fi
     if [ "$(cut -f6 <<< "$(gget "$gid" line)")" = heavy ]; then
       gset "$gid" heavy-pending "$cyc"; gset "$gid" cmd "$(gate_cmd "$gid")"; gset "$gid" host "$(cat "$ST/buildhost.$kid")"
@@ -524,7 +544,7 @@ sbf_build() { # cycle
   # does not build keeps its last good image and does not hold back the others. qsag's treasury
   # builds as qsag/docs/SOLANA_PQ_CUSTODY.md says (SBPFv3, --ignore-rust-version: its crates
   # declare the workspace's rust 1.99.1, above the platform tools' 1.89).
-  JOB_TARGET=$P/target-sbf JOB_ENV=CARGO_BUILD_JOBS=4 rjob hbox "sbf-$1" 16G 1h bash -c "S=\$HOME/.local/share/solana/install/active_release/bin/cargo-build-sbf; mkdir -p $P/sbf/current; bad=''; for m in dreggference/crates/dreggference-program dsig-v2/crates/dsig-solana-sbf dreggference/crates/dreggference-col-dispute qsag/crates/qsag-solana-sbf; do rm -rf $P/sbf/next && mkdir -p $P/sbf/next && echo \"==== \$m\" && x='' && case \$m in qsag/*) x='--arch v3 -- --locked --ignore-rust-version' ;; esac && \$S --manifest-path \$m/Cargo.toml --sbf-out-dir $P/sbf/next \$x && cp $P/sbf/next/*.so $P/sbf/current/ || bad=\"\$bad \$m\"; done; echo \"failed:\$bad\"; [ -z \"\$bad\" ]"
+  JOB_TARGET=$P/target-sbf JOB_ENV=CARGO_BUILD_JOBS=4 rjob hbox "sbf-$1" 16G 1h bash -c "S=\$HOME/.local/share/solana/install/active_release/bin/cargo-build-sbf; mkdir -p $P/sbf/current; bad=; for m in dreggference/crates/dreggference-program dsig-v2/crates/dsig-solana-sbf dreggference/crates/dreggference-col-dispute qsag/crates/qsag-solana-sbf; do rm -rf $P/sbf/next && mkdir -p $P/sbf/next && echo \"==== \$m\" && x= && case \$m in qsag/*) x=\"--arch v3 -- --locked --ignore-rust-version\" ;; esac && \$S --manifest-path \$m/Cargo.toml --sbf-out-dir $P/sbf/next \$x && cp $P/sbf/next/*.so $P/sbf/current/ || bad=\"\$bad \$m\"; done; echo \"failed:\$bad\"; [ -z \"\$bad\" ]"
   echo "$( [ "$RC" = 0 ] && echo green || echo "red ($(grep -m1 '^failed:' "$ST/logs/sbf-$1.log"))" ) $1 $ST/logs/sbf-$1.log" > "$ST/sbf.txt"
 }
 
@@ -629,8 +649,10 @@ fast_loop() {
     # A snapshot in which every library compiles is the tree the slow loop tests next: the check
     # succeeded, or it compiled and only targets other than libraries failed (a failure before
     # compiling, such as dependency resolution, never qualifies).
-    if grep -q ': green,' "$ST/latest-errors.txt" \
-      || { grep -q 'could not compile' "$ST/logs/$lid.log" && ! grep -qE "could not compile \`[^\`]+\` \(lib\)" "$ST/logs/$lid.log"; }; then
+    # (Every snapshot whose check compiled anything: the test loop runs the gates of each crate whose
+    # own dependency closure compiles and blocks the rest; a failure before compiling, such as
+    # dependency resolution, never qualifies.)
+    if grep -q ': green,' "$ST/latest-errors.txt" || grep -q 'could not compile' "$ST/logs/$lid.log"; then
       until mkdir "$ST/snap.lock" 2>/dev/null; do sleep 1; done
       rsync -a --delete "$ST/snap/" "$ST/snap-good/"; echo "$id $lid" > "$ST/snap-good.info"
       rmdir "$ST/snap.lock"
@@ -763,7 +785,7 @@ write_verdict() { # from the loops' state files; called by each loop when it fin
     if grep -q ': green,' "$ST/latest-errors.txt"; then
       echo "Compile: GREEN (fast pass ${fid:-?} of the working tree, ${fsecs:-?} s)"
     else
-      echo "Compile: RED, $n error(s) (fast pass ${fid:-?} of the working tree, ${fsecs:-?} s):"
+      echo "Compile: RED, $n error(s) at file positions (fast pass ${fid:-?} of the working tree, ${fsecs:-?} s)$( [ "$n" = 0 ] && echo '; the error has no file position (build script, linker or resolution), first line below'):"
       grep -E '^[^ ]+:[0-9]+:[0-9]+: error' "$ST/latest-errors.txt" | cut -d: -f1 | sort | uniq -c | awk '{printf "    %s (%d)\n", $2, $1}'
       [ "$n" = 0 ] && grep -m1 -E '^error' "$ST/logs/$flid.log" 2>/dev/null | sed 's/^/    /' | cut -c1-200
     fi
@@ -800,6 +822,53 @@ uncommitted_by_lane() {
   awk -F'\t' -v now="$now" '{c[$1]++; if (!($1 in o) || $3 < o[$1]) o[$1]=$3} END {for (l in c) printf "  %-18s %4d files, oldest %d min\n", l, c[l], (now-o[l])/60}' "$ST/uncommitted.tsv" | sort
 }
 
+# Bus intake: `test <crate> [lib|--lib|--test X|test:X|--bin X|--example X|<tests/ file name>]
+# <filters...> [-- <test args>] [VAR=value ...]` from any lane becomes a one-off gate.
+next_requests() { # "from<TAB>text" for bus messages to integrator after our offset
+  [ -f "$ST/bus-offset" ] || stat -f %z "$HOME/.dww-xbus/xbus.jsonl" > "$ST/bus-offset"
+  node -e '
+    const fs = require("fs"); const [bus, offFile] = process.argv.slice(1);
+    let off = Number(fs.readFileSync(offFile, "utf8")) || 0;
+    const size = fs.statSync(bus).size; if (size < off) off = 0;
+    const buf = Buffer.alloc(size - off); const fd = fs.openSync(bus, "r");
+    fs.readSync(fd, buf, 0, buf.length, off); fs.closeSync(fd);
+    const end = buf.lastIndexOf(10); if (end < 0) process.exit(0);
+    for (const line of buf.subarray(0, end).toString("utf8").split("\n")) {
+      if (!line.trim()) continue; let e; try { e = JSON.parse(line); } catch { continue; }
+      if ((e.type === "msg" || e.type === "ask") && e.to === "integrator" && e.from !== "integrator")
+        console.log(e.from + "\t" + String(e.text).replace(/\s+/g, " ").trim());
+    }
+    fs.writeFileSync(offFile, String(off + end + 1));' "$HOME/.dww-xbus/xbus.jsonl" "$ST/bus-offset"
+}
+take_requests() {
+  local from text crate target filters env args after t prev dir
+  while IFS=$'\t' read -r from text; do
+    text=$(sed -E 's/^[a-z0-9-]+: +//' <<< "$text")
+    [[ "$text" =~ ^test\  ]] || continue
+    crate=""; target=all; filters=""; env=""; args=""; after=0; prev=""
+    for t in ${text#test }; do
+      if [ "$after" = 1 ]; then args="$args $t"; continue; fi
+      case "$prev" in --test) target=test:$t; prev=""; continue ;; --bin) target=bin:$t; prev=""; continue ;; --example) target=example:$t; prev=""; continue ;; esac
+      case "$t" in
+        --) after=1 ;; --test|--bin|--example) prev=$t ;; lib|--lib) target=lib ;; test:*|bin:*|example:*) target=$t ;;
+        [A-Z]*=*) env="$env $t" ;; -*) args="$args $t" ;;
+        *) if [ -z "$crate" ]; then crate=$t
+           else dir=$(awk -F'\t' -v c="$crate" '$1==c{print $2; exit}' "$ST/crates.tsv")
+             if [ "$target" = all ] && [ -n "$dir" ] && [ -f "$dir/tests/$t.rs" ]; then target=test:$t; else filters="$filters $t"; fi
+           fi ;;
+      esac
+    done
+    filters=${filters# }; env=${env# }; args=${args# }
+    if [ -z "$crate" ] || ! grep -q "^$crate	" "$ST/crates.tsv" || { [ "$target" = all ] && [ -z "$filters" ]; }; then
+      "${XBUS[@]}" send "$ME" "$from" "integrator: not taken: $text. Form: test <crate> [lib|--test <file>|--bin X|--example X] <filters...> [-- args] [VAR=value]; a whole crate's tests need a target or a filter." > /dev/null
+      continue
+    fi
+    printf '%s\t%s\t%s\t-\t%s\t%s\t%s\t%s\n' "$from" "$crate" "$target" "${filters:--}" "$( [[ "$args" == *ignored* ]] && echo heavy || echo light )" "${env:--}" "${args:--}" >> "$ST/oneoff.tsv"
+    "${XBUS[@]}" send "$ME" "$from" "integrator: queued for the next test batch (runs first): $crate $target ${filters} ${args}. One reply with the result and log path. Progress: $ST/progress.txt" > /dev/null
+    log "one-off from $from: $crate $target $filters"
+  done < <(next_requests)
+}
+
 serve() {
   log "serve started"
   [ -f "$ST/owners.tsv" ] || cp "$REPO/scripts/integrator-owners.tsv" "$ST/owners.tsv"
@@ -810,8 +879,10 @@ serve() {
   converge >> "$ST/serve.out" 2>&1 &
   big >> "$ST/serve.out" 2>&1 &
   lean_loop >> "$ST/serve.out" 2>&1 &
+  stat -f %z "$HOME/.dww-xbus/xbus.jsonl" > "$ST/bus-offset"   # only requests from now on
   while :; do
     stall_watch
+    take_requests
     [ "$(find "$ST/crates.tsv" -mmin +30 2>/dev/null)" ] && crate_map
     sleep 10
   done
