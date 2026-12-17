@@ -1,6 +1,6 @@
 # Closing a shielded quote on one Osaka vault
 
-The [staged verifier](../../dreggference/scripts/RowStages.sol.in) uses the [complete JSP2 proof](joined-row.md). Ordinary transfers and withdrawals finish in the vault immediately. Each quote leg instead finishes with approval of one exact public statement. A separate atomic call consumes both approvals and publishes one vault root. The [GF128 price experiment](settlement-direct.md) has no role here.
+The staged verifier uses the [complete JSP2 proof](joined-row.md). Ordinary transfers and withdrawals finish in the vault immediately. Each quote leg instead finishes with approval of one exact public statement. A separate atomic call consumes both approvals and publishes one vault root. The [GF128 price experiment](settlement-direct.md) has no role here.
 
 ## What each party approves
 

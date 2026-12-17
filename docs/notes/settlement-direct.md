@@ -38,11 +38,11 @@ The calldata floor was 2,105,500 gas and did not bind. The first combined call c
 
 ## What the new opening actually checks
 
-The [Rust prover helper](../../dreggference/scripts/row_direct.rs) takes a fresh matrix of 32 × 456 base-field words. Each row is a degree-at-most-455 polynomial in an additive basis. It evaluates all 262,144 positions using a nine-level additive FFT per coset, then hashes addressed columns and addressed internal nodes with the Solana wire module's ordinary Keccak-256. The encoding uses GF32 points in the affine coset starting at 2¹⁸, two GF32 limbs per base word, four per extension element and single 32-byte hashes. This changes the field, column coordinates, layout, Fiat–Shamir framing and tree from the deployed test wire.
+The Rust prover helper takes a fresh matrix of 32 × 456 base-field words. Each row is a degree-at-most-455 polynomial in an additive basis. It evaluates all 262,144 positions using a nine-level additive FFT per coset, then hashes addressed columns and addressed internal nodes with the Solana wire module's ordinary Keccak-256. The encoding uses GF32 points in the affine coset starting at 2¹⁸, two GF32 limbs per base word, four per extension element and single 32-byte hashes. This changes the field, column coordinates, layout, Fiat–Shamir framing and tree from the deployed test wire.
 
-The [reference prover](../../dreggference/scripts/row_direct.py) computes two claims. P evaluates the binary table at a 20-coordinate point, with the nine column bits allowing implicit zero padding through column 511. V is a weighted sum over 578 pairs of base words. Each pair encodes one extension element. The first 72 columns are reserved in each row. There are 192 pairs per row. This is an experimental placement with random table data. Hiding and pad rank for a real witness remain open.
+The reference prover computes two claims. P evaluates the binary table at a 20-coordinate point, with the nine column bits allowing implicit zero padding through column 511. V is a weighted sum over 578 pairs of base words. Each pair encodes one extension element. The first 72 columns are reserved in each row. There are 192 pairs per row. This is an experimental placement with random table data. Hiding and pad rank for a real witness remain open.
 
-The [verifier](../../dreggference/scripts/RowDirect.sol.in) recomputes the challenges, checks the 64 lanes against P, and mixes their packed form with V. Five quadratic sumcheck rounds reduce the 32 rows to a projection Y. After binding Y, an 18-bit proof of work and 42 distinct query indices select raw columns. The verifier derives all positions, sorts them, folds each column with the row weights and checks a single ordered multiproof against the root. The prover skips nonces yielding duplicate positions. It cannot reduce the number of draws.
+The verifier recomputes the challenges, checks the 64 lanes against P, and mixes their packed form with V. Five quadratic sumcheck rounds reduce the 32 rows to a projection Y. After binding Y, an 18-bit proof of work and 42 distinct query indices select raw columns. The verifier derives all positions, sorts them, folds each column with the row weights and checks a single ordered multiproof against the root. The prover skips nonces yielding duplicate positions. It cannot reduce the number of draws.
 
 For every sampled position the Python reference independently evaluates Y in the additive basis and compares the result with the fold of the Rust FFT column. The EVM checks the monic quotient identity at a fresh point derived from the entire packet including the hint. It also checks the barycentric weight identity at that point. The remaining polynomial and weights are 414 extension coefficients plus 42 four-byte values. No quoted figure relies on taking a supplied fold, point, row weight or terminal scalar on faith.
 
@@ -54,11 +54,11 @@ The verifier needs the dot product of Y with the folded binary-linear image of a
     D[h,k] = Σᵣ λᵣ φ(aᵣ eₕ Xᵏ)
     answer = Σₕ,ₖ C[h,k] D[h,k].
 
-This follows from binary linearity. The [terminal generator](../../dreggference/scripts/row_direct_terminal.py) processes groups of four source values with 16-entry XOR tables. To advance D, multiplication by X shifts the image by α except for the bit leaving each 32-bit limb. Its correction factor is α³² + α⁷ + α³ + α² + 1. The recurrence feeds overflow back at the positions determined by X³² = X⁷ + X³ + X² + 1. The Python prover independently constructs the complete 32 × 456 matrix and checks the final scalar by literal folding. The bank contribution uses the same Y and λ with a separate challenge η.
+This follows from binary linearity. The terminal generator processes groups of four source values with 16-entry XOR tables. To advance D, multiplication by X shifts the image by α except for the bit leaving each 32-bit limb. Its correction factor is α³² + α⁷ + α³ + α² + 1. The recurrence feeds overflow back at the positions determined by X³² = X⁷ + X³ + X² + 1. The Python prover independently constructs the complete 32 × 456 matrix and checks the final scalar by literal folding. The bank contribution uses the same Y and λ with a separate challenge η.
 
 ## Where payment acceptance stops
 
-The [combined driver](../../dreggference/scripts/row_direct_bank.py) absorbs 578 synthetic field elements in a fixed sequence of 264 challenge rounds. It projects all 44 public words, runs the [Lean static pages](../../dreggference/lean/Dreggference/Evm/RowBinary.lean), gathers the actual computed coefficients and forms the residual R including the final send dot. The point comes from those challenges. The opening uses the resulting bank coefficients, and the transcript also binds R.
+The combined driver absorbs 578 synthetic field elements in a fixed sequence of 264 challenge rounds. It projects all 44 public words, runs the [Lean static pages](../../dreggference/lean/Dreggference/Evm/RowBinary.lean), gathers the actual computed coefficients and forms the residual R including the final send dot. The point comes from those challenges. The opening uses the resulting bank coefficients, and the transcript also binds R.
 
 A valid payment would need **R = V**. The random table has an honestly opened V, while the synthetic messages do not prove the spend relation. The measured differences R + V were nonzero on both runs. The EVM and host agreed on each difference and on the terminal scalar.
 
@@ -67,13 +67,13 @@ A valid payment would need **R = V**. The random table has an honestly opened V,
 | 1215 | d8febdee1f8490543f3646805a36384c |
 | 1216 | f0d4da735143e1b2d0531bdc63f2ceac |
 
-The [local meter](../../dreggference/scripts/RowDirectMeter.sol.in) requires this nonzero diagnostic. It calls an isolated empty Lean vault with a simulated callback inside a reverting subcall, checks both burns and three appended commitments, calls commitRoot and forces a typed revert. The outer test checks the exact revert data. After each receipt the host checks both nullifiers, leaf count and root against the pre-call state. Only the measurement event survives. The successful outer transaction confers no payment authority.
+The local meter requires this nonzero diagnostic. It calls an isolated empty Lean vault with a simulated callback inside a reverting subcall, checks both burns and three appended commitments, calls commitRoot and forces a typed revert. The outer test checks the exact revert data. After each receipt the host checks both nullifiers, leaf count and root against the pre-call state. Only the measurement event survives. The successful outer transaction confers no payment authority.
 
 For seed 1215 the combined control rejected 16 altered packets covering the root, P, V, lanes, sumcheck, Y, nonce, leaf, quotient, interpolation weight, sibling, public statement, message, delivery, truncation and extension. The standalone opening rejected the 13 relevant alterations. These checks validate the experimental framing and arithmetic on the tested packets. They are separate from settlement and a proof of security.
 
 ## What happens at 192 bits
 
-The wider [arithmetic control](../../dreggference/scripts/row_binary.py) uses K[z]/(z³+z+1) over K = GF(2⁶⁴). Three cubic products over GF32 and a quadratic recombination fit in six packed bit planes. Both input tapes matched all 579 Python outputs under an independent schoolbook product. The largest Lean page was 24,152 bytes. The two arithmetic-only receipts cost 8,416,447 and 8,416,363 gas.
+The wider arithmetic control uses K[z]/(z³+z+1) over K = GF(2⁶⁴). Three cubic products over GF32 and a quadratic recombination fit in six packed bit planes. Both input tapes matched all 579 Python outputs under an independent schoolbook product. The largest Lean page was 24,152 bytes. The two arithmetic-only receipts cost 8,416,447 and 8,416,363 gas.
 
 | Component inside static page calls | GF128 | GF192 |
 |---|---:|---:|
@@ -103,14 +103,5 @@ A cheaper word map matters more than a smaller delivery packet. For the next des
 
 ## Reproduction
 
-From the workshop root with warm Lean artifacts and Foundry installed locally, run
-
-```sh
-export DSIG_THREADS=2 LEAN_NUM_THREADS=2
-python3 -B dreggference/scripts/row_direct.py
-python3 -B dreggference/scripts/row_direct.py --joined
-python3 -B dreggference/scripts/row_binary.py --uniform --wide
-python3 -B dreggference/scripts/row_direct.py --screen
-```
-
-The direct runs use seeds 1215 and 1216. The helper compiles a single Rust file including the existing Keccak host module. Transaction tests use a fresh loopback Osaka Anvil and temporary Forge directory. No shared Rust rebuild or public transaction is involved.
+The drivers are in git history (`git log -- dreggference/scripts/row_direct.py`).
+The direct runs used seeds 1215 and 1216. The helper compiled a single Rust file including the existing Keccak host module. Transaction tests use a fresh loopback Osaka Anvil and temporary Forge directory. No shared Rust rebuild or public transaction is involved.

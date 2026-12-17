@@ -9,17 +9,11 @@ and needs **10,744 extra bytes** before framing against a proof omitting
 those values. This includes 2,320 bytes for the 58 claimed values, 7,960
 for 199 quotient coefficients and 464 for 58 untrusted GF64 weights.
 
-Run these commands from the workshop root.
-
-```sh
-python3 -B dreggference/scripts/native_basis.py
-python3 -B dreggference/scripts/quotient_full.py
-```
-
-The first cross-checks all 58 folded leaves and the low MLE against the
-Quarter fixture. The [second](../../dreggference/scripts/quotient_full.py)
-checks all nine coordinates per query and the Python quotient identity,
-then runs a temporary offline Forge project with solc 0.8.30, via IR,
+Two scripts, now in git history (`git log -- dreggference/scripts/quotient_full.py`),
+produced these numbers. The first cross-checked all 58 folded leaves and the low MLE against the
+Quarter fixture. The second
+checked all nine coordinates per query and the quotient identity on the host,
+then ran a temporary offline Forge project with solc 0.8.30, via IR,
 10,000 optimizer runs and Cancun. All six tests passed. The correct
 fixture succeeds, and single changes to a claim, the degree-256
 coefficient, the highest quotient coefficient or a weight fail. With

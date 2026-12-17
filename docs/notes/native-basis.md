@@ -7,8 +7,8 @@ different opened leaves each need a value of the very same polynomial.
 
 ## First keep the existing proof
 
-Run `python3 -B dreggference/scripts/native_basis.py`. The
-[comparison](../../dreggference/scripts/native_basis.py) maps the Rust
+The
+comparison maps the Rust
 fixture's 257 coefficients into the tower once. It checks the low MLE
 against Rust, then folds all 58 expanded leaves with Rust's challenge
 pairs and checks each against its own point evaluation including the high

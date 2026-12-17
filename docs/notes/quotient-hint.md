@@ -7,8 +7,8 @@ expanded inputs. Checking the entire identity and the interpolation
 weights cost 1,155,519 gas with a batched weight check. Directly verifying
 each supplied inverse cost more.
 
-Run `python3 -B dreggference/scripts/quotient_hint.py`. The
-[benchmark](../../dreggference/scripts/quotient_hint.py) runs offline in
+The
+benchmark ran offline in
 temporary Forge projects using solc 0.8.30 via IR, 10,000 optimizer runs
 and Cancun. The two versions accept the fixture and reject separate
 changes to a claim, high coefficient, quotient or weight. A sixth test
@@ -34,7 +34,7 @@ have to load the new hints.
 
 ## What the check establishes
 
-Use the proposed GF32 subdomain. The [fixture](../../dreggference/scripts/test_tower_wire.py)
+Use the proposed GF32 subdomain. The fixture
 reuses Quarter indices and transported coefficients, then computes new
 values at those new points. The original GF64 domain does not generally
 allow this limbwise projection to commute with scalar multiplication.
@@ -104,11 +104,10 @@ The gas table covers only the ten-limb GF32 projection.
 
 ## Keeping the whole discrepancy
 
-Run `python3 -B dreggference/scripts/native_basis.py` to check the 58 real
-folded leaves, then `python3 -B dreggference/scripts/quotient_split.py`.
-The latter checks the quotient identity, including the weight equation,
+A native-basis check covered the 58 real folded leaves. A quotient-split
+check covered the quotient identity, including the weight equation,
 on the original points and a second fixture with proposed GF32 points.
-It rejects changes to a claim, the highest quotient coefficient and a weight.
+It rejected changes to a claim, the highest quotient coefficient and a weight.
 These are arithmetic tests with fixed coins. The [original-domain gas measurement](quotient-full.md) is now available.
 Neither variant has a Fiat–Shamir security argument.
 

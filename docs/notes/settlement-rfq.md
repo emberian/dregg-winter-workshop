@@ -10,7 +10,7 @@ Alice deposited 125 wei. Bob deposited 300 Q and published the two-leaf prefix. 
 
 The [wallet](../../dreggference/web/src/evm-rfq.ts) obtains its public statement from the same witness used for proving. After negotiating terms and destination invoices, the parties exchange 64-byte previews carrying the first ten words' digest and the payment commitment. Both wallets independently derive the opposite payment from their own invoice, compare their local spend preview and recompute the ordered memo with the agreed deadline. They check the proof's public fields again before releasing it.
 
-The [host protocol](settlement-rfq-host.md) gives the precise capsule format, memo domain, expiry rules and issuance constraints. The [staged verifier](../../dreggference/scripts/RowStages.sol.in) reserves RFQ1 for paired spends. There is no reserve lock during staging. Either party may still spend its original input until execution. A quote alone supplies no proof that the other party funded its leg.
+The [host protocol](settlement-rfq-host.md) gives the precise capsule format, memo domain, expiry rules and issuance constraints. The staged verifier reserves RFQ1 for paired spends. There is no reserve lock during staging. Either party may still spend its original input until execution. A quote alone supplies no proof that the other party funded its leg.
 
 ## What failed without a partial payment
 

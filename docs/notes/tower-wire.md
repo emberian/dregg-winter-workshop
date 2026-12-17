@@ -6,9 +6,8 @@ about 1.22 million gas in the 255 butterflies. A 650,000 gas target needs a
 different inner kernel. The larger opportunity is in the repeated point
 evaluations, where a smaller domain saved 8,352,986 gas in this experiment.
 
-Run `python3 -B dreggference/scripts/test_tower_wire.py` with Forge and solc
-0.8.30 installed. The [test](../../dreggference/scripts/test_tower_wire.py)
-creates temporary Forge projects with the repository's Cancun settings,
+The test
+created temporary Forge projects with the repository's Cancun settings,
 via IR and 10,000 optimizer runs. Both domain variants passed the low MLE
 and all 58 point comparisons. This seeded Quarter fixture has 58 distinct
 indices. A 56-query configuration would be a separate measurement.
@@ -39,7 +38,7 @@ Keeping bit 8j in the product selects original bit j. Gather with five
 shift-and-mask stages. No change of field basis occurs inside the timer.
 
 Each butterfly adds the even coefficient to the odd coefficient times the
-challenge. The [unchanged product](../../dreggference/scripts/tower_fold.py)
+challenge. The unchanged product
 uses three degree-four polynomial products of 15 MULMODs each and five more
 for the x²⁵ terms. The loop includes 12,750 MULMODs plus loads, stores,
 XORs, masks and stack and loop operations.

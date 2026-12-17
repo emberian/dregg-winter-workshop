@@ -26,7 +26,7 @@ The base field K has 64 bits. The [Lean compiler](../../dreggference/lean/Dreggf
 
 ## What each transaction checks
 
-The [driver](../../dreggference/scripts/row_wide.py) generates the table, commitment, Fiat–Shamir tape, two claimed values, five sumchecks and opening. The [stage contract](../../dreggference/scripts/RowWide.sol.in) hashes every emitted continuation. A subsequent sender must reproduce the precise public state of the right stage. A failed attempt leaves it available for another sender. A completed stage cannot be reused. The continuation alone is insufficient for recovery. The relay also needs the remaining proof packet.
+The driver generates the table, commitment, Fiat–Shamir tape, two claimed values, five sumchecks and opening. The stage contract hashes every emitted continuation. A subsequent sender must reproduce the precise public state of the right stage. A failed attempt leaves it available for another sender. A completed stage cannot be reused. The continuation alone is insufficient for recovery. The relay also needs the remaining proof packet.
 
 **GF192.** The first call carries 15,560 bytes. It recomputes the public projections, runs 15 deployed pages, gathers all 578 weights, and computes the residual including the 571-send dot. It emits 19,616 bytes containing the statement, root, first claim, bound transcript, residual, evaluation point and bank weights. The second call carries 68,448 bytes including that continuation. It performs the complete lane, sumcheck, terminal, tree and quotient work, then exercises the local effect meter.
 
@@ -39,7 +39,7 @@ The [driver](../../dreggference/scripts/row_wide.py) generates the table, commit
 | Siblings | 15,360 B | 15,168 B | 15,776 B |
 | Quotient and interpolation weights | 6,792 B | 10,104 B | 13,416 B |
 
-The host independently evaluates the row projection at every sampled point. Stage outputs are checked against the host, including the terminal scalar and the difference between the public residual R and the actual bank evaluation V. The verifier derives the weights and checks the opening. **R must equal V for a real spend.** The [meter](../../dreggference/scripts/RowDirectMeter.sol.in) deliberately requires a nonzero difference. Its callback is available only in a reverting subcall. The host checks that both nullifiers, leaf count and vault root are unchanged. No payment receipt is issued.
+The host independently evaluates the row projection at every sampled point. Stage outputs are checked against the host, including the terminal scalar and the difference between the public residual R and the actual bank evaluation V. The verifier derives the weights and checks the opening. **R must equal V for a real spend.** The meter deliberately requires a nonzero difference. Its callback is available only in a reverting subcall. The host checks that both nullifiers, leaf count and vault root are unchanged. No payment receipt is issued.
 
 ## Recovery and negative controls
 
@@ -55,13 +55,7 @@ Prioritize the repeated word constraints and Keccak wiring. A matching word comp
 
 ## Reproduce
 
-Run from the workshop root with warm Lean artifacts, Rust and local Foundry.
-
-```sh
-export DSIG_THREADS=2 LEAN_NUM_THREADS=2
-python3 -B dreggference/scripts/row_direct.py --seeds 1215
-python3 -B dreggference/scripts/row_direct.py --joined --seeds 1215
-python3 -B dreggference/scripts/row_wide.py --bits 192 --seeds 1215
-python3 -B dreggference/scripts/row_wide.py --bits 256 --seeds 1215
-python3 -B dreggference/scripts/row_direct.py --screen
-```
+The GF192 and GF256 pages come from `RowBinary.emitTapes`
+(`lake exe emit-evm-probes --row-binary --wide|--256 TAPE` in
+`dreggference/lean`). The table generators and Osaka drivers for seed 1215
+are in git history (`git log -- dreggference/scripts/row_wide.py`).
