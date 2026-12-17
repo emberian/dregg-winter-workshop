@@ -12,6 +12,7 @@ use dsig_field::par;
 
 use crate::layer::{Claim, GkrChannel, Shape, iota_shift, prove_layer_with};
 use crate::layout::{ROW_VARS, ROWS, STATE_BITS, Trace, Variant, stacked_boundary_words};
+use crate::profile::{Phase, report, time};
 use crate::proof::{GkrProof, Mode};
 use crate::sumcheck::fold_instances_bitsliced;
 use crate::verifier::{BoundaryClaim, boundary_claims};
@@ -91,9 +92,10 @@ pub fn prove(
     inputs: &[State],
     transcript: &mut BinTranscript,
 ) -> (BoundaryStates, GkrProof) {
-    let (trace, outputs, midpoints) = Trace::build(variant, inputs);
+    let (trace, outputs, midpoints) = time(Phase::Trace, || Trace::build(variant, inputs));
     let (proof, top_point, bottom_point) = prove_trace_inner(variant, boundary_statement, &trace, transcript);
     let claims = boundary_claims(&top_point, &proof.top, &bottom_point, &proof.below);
+    report("prove", inputs.len());
     (BoundaryStates { outputs, midpoints, top_point, bottom_point, claims }, proof)
 }
 
@@ -106,8 +108,9 @@ pub fn prove_with_r0<C: GkrChannel>(
     r0: &[BinExt],
     ch: &mut C,
 ) -> (BoundaryStates, GkrProof) {
-    let (trace, outputs, midpoints) = Trace::build(variant, inputs);
+    let (trace, outputs, midpoints) = time(Phase::Trace, || Trace::build(variant, inputs));
     let (top_point, bottom_point, claims, proof) = prove_boundaries(variant, &trace, r0, ch, Mode::Packed);
+    report("prove_with_r0", inputs.len());
     (BoundaryStates { outputs, midpoints, top_point, bottom_point, claims }, proof)
 }
 
@@ -124,8 +127,9 @@ pub fn prove_paired_with_r0<C: GkrChannel>(
     r0: &[BinExt],
     ch: &mut C,
 ) -> (Vec<BoundaryClaim>, GkrProof) {
-    let trace = Trace::paired(stacked);
+    let trace = time(Phase::Trace, || Trace::paired(stacked));
     let (_, _, claims, proof) = prove_boundaries(Variant::Keccak24Checkpointed, &trace, r0, ch, Mode::Packed);
+    report("prove_paired", stacked.len());
     (claims, proof)
 }
 
@@ -137,8 +141,9 @@ pub fn prove_paired_compact_with_r0<C: GkrChannel>(
     r0: &[BinExt],
     ch: &mut C,
 ) -> (Vec<BoundaryClaim>, GkrProof) {
-    let trace = Trace::paired(stacked);
+    let trace = time(Phase::Trace, || Trace::paired(stacked));
     let (_, _, claims, proof) = prove_boundaries(Variant::Keccak24Checkpointed, &trace, r0, ch, Mode::Compact);
+    report("prove_paired", stacked.len());
     (claims, proof)
 }
 
@@ -154,8 +159,9 @@ pub fn prove_quarter_with_r0<C: GkrChannel>(
     r0: &[BinExt],
     ch: &mut C,
 ) -> (Vec<BoundaryClaim>, GkrProof) {
-    let trace = Trace::segmented(stacked, 4);
+    let trace = time(Phase::Trace, || Trace::segmented(stacked, 4));
     let (_, _, claims, proof) = prove_boundaries(Variant::Keccak24Checkpointed, &trace, r0, ch, Mode::Quarter);
+    report("prove_quarter", stacked.len());
     (claims, proof)
 }
 
@@ -207,9 +213,9 @@ pub fn prove_committed_with<X, E: From<BinPcsError>>(
     let bit_vars = ROW_VARS + log_b + 1;
     let pcs_params = BinPcsParams::for_target(bit_vars, target)?;
 
-    let (trace, outputs, _) = Trace::build(variant, inputs);
-    let stacked = stacked_boundary_words(inputs, &outputs);
-    let (commitment, pcs_state) = pcs::commit(&pcs_params, &stacked);
+    let (trace, outputs, _) = time(Phase::Trace, || Trace::build(variant, inputs));
+    let stacked = time(Phase::Commit, || stacked_boundary_words(inputs, &outputs));
+    let (commitment, pcs_state) = time(Phase::Commit, || pcs::commit(&pcs_params, &stacked));
     transcript.absorb_small(b"keccak-bin-gkr/target", &[target.transcript_tag()]);
 
     let (gkr, top_point, bottom_point) = prove_trace_inner(variant, &commitment.root, &trace, transcript);
@@ -224,7 +230,8 @@ pub fn prove_committed_with<X, E: From<BinPcsError>>(
         return Err(BinPcsError::Claims.into());
     }
     pcs_claims.extend(more);
-    let pcs = pcs::open(&pcs_params, &pcs_state, &pcs_claims, transcript)?;
+    let pcs = time(Phase::Open, || pcs::open(&pcs_params, &pcs_state, &pcs_claims, transcript))?;
+    report("prove_committed", count);
     Ok((outputs, BatchCommitProof { commitment, gkr, pcs }, x))
 }
 
@@ -294,10 +301,14 @@ fn prove_trace_with_r0<C: GkrChannel>(
     debug_assert_eq!(rounds, mode.rounds(variant));
 
     let (top, selector) = r0.split_at(n - segment_vars);
-    let true_top: Vec<_> = (0..1 << segment_vars).map(|seg| {
-        let v = fold_instances_bitsliced(trace, rounds, seg * count, count, &top[ROW_VARS..]);
-        mle_eval(&v, &top[..ROW_VARS])
-    }).collect();
+    let true_top: Vec<_> = time(Phase::Top, || {
+        (0..1 << segment_vars)
+            .map(|seg| {
+                let v = fold_instances_bitsliced(trace, rounds, seg * count, count, &top[ROW_VARS..]);
+                mle_eval(&v, &top[..ROW_VARS])
+            })
+            .collect()
+    });
     let sent_top = ch.send(b"keccak-gkr/top", &true_top);
     let top_point = top.to_vec();
     let mut claim = first_claim(r0, shape, mle_eval(&true_top, selector));
@@ -309,7 +320,8 @@ fn prove_trace_with_r0<C: GkrChannel>(
         layers.push(lp);
         claim = next;
     }
-    let (bottom, sent_below, true_below, bottom_point) = prove_inputs_with(trace, shape, segment_vars, &claim, ch);
+    let (bottom, sent_below, true_below, bottom_point) =
+        time(Phase::Bottom, || prove_inputs_with(trace, shape, segment_vars, &claim, ch));
     (
         GkrProof { variant, mode, log_instances: log_instances as u8, top: sent_top, layers, bottom, below: sent_below },
         top_point,
