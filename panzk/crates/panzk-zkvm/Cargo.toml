@@ -61,6 +61,7 @@ full = [
     "dep:dregg-authmesh",
     "dep:dregg-tab",
     "dep:dreggference-wire",
+    "dreggference-wire/std",
     "dep:dsig-solana-wire",
     "dep:panzk-zktls",
 ]
