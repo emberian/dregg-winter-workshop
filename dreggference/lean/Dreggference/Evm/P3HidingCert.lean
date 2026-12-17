@@ -902,8 +902,32 @@ theorem s03_hiding_accepted (c : Cert) (free : Nat → Bool) (basis : Nat → F)
     (check_of_accepts c free basis pub u g e v ood selected low ok) plain messages offset observe
     coins distinct full
 
+/-- **Hiding at one S03 tape, with the spare words of the graph.**
+`s03_hiding_accepted` for `free := s03Free pub`: the even coins land on the
+words no gate of `P3S03Graph.gates pub` reads and no mask field holds, so a
+table that satisfies the gates still does after the coins land
+(`sat_spare`). The one hypothesis is the checker's acceptance at the tape. -/
+theorem s03_hiding_spare (c : Cert) (basis : Nat → F) (pub : List (BitVec 64)) (u : List F)
+    (g e : F) (v : List F) (ood : List (F × Nat)) (selected : List Nat) (low : List F)
+    (ok : c.accepts (s03Free pub) basis pub u g e v ood selected low = true)
+    {t : F} (h₀ : t ≠ zero) (h₁ : t ≠ one) (plain : Vec 3) (messages : Vec 3 → Vec 68)
+    (offset : Fields (192*3) (192*68) → BitVec tableBits)
+    {O : Type} (observe : View (192*3) (192*68)
+      (192 * (512 + (highRows ((v.drop 15) ++ [v.headD zero]) ood selected).length * 256))
+      (192 * 43) → O)
+    (coins : List (Coins (192*3) (192*68) tableBits tableBits (192 * 43)))
+    (distinct : coins.Nodup) (full : ∀ c, c ∈ coins) :
+    List.Perm
+      (coins.map fun c =>
+        let z := offset c.1 ^^^ embed (s03Free pub) c.2.1
+        observe ((P3GatePrivacy.gate h₀ h₁ plain messages).send c.1,
+          s03H v ood selected low z, s03W basis pub u g e v z))
+      (coins.map fun c => observe (c.1, s03H v ood selected low c.2.2.1, c.2.2.2)) :=
+  s03_hiding_accepted c (s03Free pub) basis pub u g e v ood selected low ok h₀ h₁ plain messages
+    offset observe coins distinct full
+
 end Dreggference.Evm.P3HidingCert
 
 open Dreggference.Evm.P3HidingCert in
 #assert_std_axioms sum_bits reading_cells opening_tensor highRows_eq embed_pre unit_cells
-  Cert.gen_quiet Cert.repair_covers check_of_accepts s03_hiding_accepted
+  Cert.gen_quiet Cert.repair_covers check_of_accepts s03_hiding_accepted s03_hiding_spare
