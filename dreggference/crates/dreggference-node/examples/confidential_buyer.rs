@@ -8,6 +8,9 @@
 mod delivery;
 #[path = "../src/paid_service/conditional_request.rs"]
 mod conditional_request;
+#[path = "conditional/private_resume.rs"]
+mod private_resume;
+use dreggference_node::dpw_packed_gpu::private_replay;
 
 use dark_pouw::xof::SeedSource;
 use dregg_id::ed448::{Ed448SigningKey, Ed448VerifyingKey};
@@ -41,7 +44,7 @@ const LEASE_TOKENS: usize = 4;
 const MAX_TOKENS: usize = 64;
 const PROJECTIONS: u64 = GROUP * TICKS;
 const MODE: ScaleQuantMode = ScaleQuantMode::ColMaxNorm7;
-const USAGE: &str = "confidential_buyer prepare PROMPT [--ids] | buy PROMPT NEW_OUTBOX [--tokens N] [--ids] | verify PROMPT OUTBOX [--ids] | verify-result PROMPT RESULT PIN_HEX [--ids]";
+const USAGE: &str = "confidential_buyer prepare PROMPT [--ids] | buy PROMPT NEW_OUTBOX [--tokens N] [--ids] | resume PROMPT PRIVATE_DIR [--ids] | verify PROMPT OUTBOX [--ids] | verify-result PROMPT RESULT PIN_HEX [--ids]";
 
 fn read_fixed<const N: usize>(r: &mut impl Read) -> io::Result<[u8; N]> {
     let mut bytes = [0; N];
@@ -244,6 +247,7 @@ impl Sketch {
 
 struct Service<'a> {
     client: DpwPackedGpuClient,
+    trace: Option<private_resume::Trace>,
     lease: Lease,
     conditional_accepted: Option<conditional_request::Accepted>,
     outbox: &'a Path,
@@ -258,6 +262,7 @@ impl<'a> Service<'a> {
         mut lease: Lease,
         session_keys: &'a mut std::collections::HashSet<[u8; 32]>,
         outbox: &'a Path,
+        prompt: &[u32],
     ) -> Result<Self> {
         let ed = pin("DPW_WORKER_ED448_PK")?;
         Ed448VerifyingKey::from_bytes(ed).map_err(|_| "invalid worker Ed448 key")?;
@@ -285,6 +290,9 @@ impl<'a> Service<'a> {
         stream.set_write_timeout(Some(timeout))?;
         stream.write_all(&lease.nonce[..])?;
         let mut client = DpwPackedGpuClient::from_stream_pinned(stream, ed, cfg)?;
+        let trace = if env::var_os("DWW_SAVE_PRIVATE").is_some() {
+            Some(private_resume::install(&mut client, &lease, prompt, ed, pq)?)
+        } else { None };
         let conditional_accepted = if let Some(payer) = lease.conditional_payer.take() {
             let socket = PathBuf::from(
                 env::var_os("DWW_CONDITIONAL_AUTH_SOCK").ok_or("missing conditional socket")?);
@@ -308,6 +316,7 @@ impl<'a> Service<'a> {
         }
         Ok(Self {
             client,
+            trace,
             lease,
             conditional_accepted,
             outbox,
@@ -369,8 +378,9 @@ impl BonsaiProjectionBackend for Generation<'_> {
         let Some(s) = self.service.as_mut() else {
             return w.apply_col_quant_rows(x, rows, MODE, 10);
         };
-        let y = s.client.project_rotated(w, x, rows)?;
         let n = s.verified + 1;
+        if let Some(trace) = &s.trace { trace.input(n, x)?; }
+        let y = s.client.project_rotated(w, x, rows)?;
         let stats = s.client.stats();
         if rows != 1
             || n > s.lease.payer.terms().max_ticks * GROUP
@@ -385,6 +395,7 @@ impl BonsaiProjectionBackend for Generation<'_> {
                 "missing verified encrypted projection".into(),
             ));
         }
+        if let Some(trace) = &s.trace { trace.output(n, &y)?; }
         if let Some(ref accepted) = s.conditional_accepted {
             let receipt = s.client.last_stream_receipt.as_ref()
                 .ok_or_else(|| InferenceError::Gguf("missing conditional worker receipt".into()))?;
@@ -578,6 +589,11 @@ fn verify(
 }
 
 fn buy(model: &BonsaiGgufModel, prompt: &[u32], outbox: &Path, target: usize) -> Result<()> {
+    if env::var_os("DWW_SAVE_PRIVATE").is_some()
+        && (target != 1 || env::var("DWW_SAVE_PRIVATE").as_deref() != Ok("1"))
+    {
+        return Err("private continuation requires one paid token".into());
+    }
     let sketch = Sketch::open(model, false)?;
     fs::DirBuilder::new().mode(0o700).create(outbox)?;
     let mut decoder = Decoder::prefill(model, &mut Generation::default(), prompt)?;
@@ -602,6 +618,7 @@ fn buy(model: &BonsaiGgufModel, prompt: &[u32], outbox: &Path, target: usize) ->
                 lease,
                 &mut sessions,
                 &receipts,
+                prompt,
             )?),
         };
         for i in 1..=n {
@@ -650,7 +667,7 @@ fn main() -> Result<()> {
     let file = PathBuf::from(args.next().ok_or(USAGE)?);
     let outbox = match mode.to_str() {
         Some("prepare") => None,
-        Some("buy" | "verify" | "verify-result") => Some(PathBuf::from(args.next().ok_or(USAGE)?)),
+        Some("buy" | "verify" | "verify-result" | "resume") => Some(PathBuf::from(args.next().ok_or(USAGE)?)),
         _ => return Err(USAGE.into()),
     };
     let pin = if mode == "verify-result" {
@@ -690,6 +707,7 @@ fn main() -> Result<()> {
             eprintln!("Private projection checks ready");
             Ok(())
         }
+        Some(dir) if mode == "resume" => private_resume::resume(&model, &prompt, &dir),
         Some(dir) if mode == "verify" || pin.is_some() => verify(&model, &prompt, &dir, pin),
         Some(dir) => buy(&model, &prompt, &dir, target.unwrap_or(1)),
     }

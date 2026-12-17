@@ -1,6 +1,8 @@
 //! The real native buyer writes QAUTH before its private computation frame.
 //! The bridge cannot substitute a request authorized for another projection.
-use super::{local_chain::Order, now, put_json, Case, ChildGuard, Paths};
+use super::{
+    directory, local_chain::Order, now, private_return, put_json, Case, ChildGuard, Paths,
+};
 use crate::{
     authority::{self, Context as Offer, Mandate},
     capture::{hello_request, Authorization, Capture, Frame},
@@ -152,6 +154,7 @@ pub(super) fn session(p: &Paths, o: &Order, bank: &Bank, case: Case, obs: &Word)
     )?;
     let prompt = p.dir.join("prompt");
     let outbox = p.dir.join("outbox");
+    let owner = p.dir.join("owner");
     eth::atomic_write(&prompt, PROMPT)?;
     let payments = outbox.join("lease-1/authorized");
     let uds = p.dir.join("payer.sock");
@@ -171,12 +174,19 @@ pub(super) fn session(p: &Paths, o: &Order, bank: &Bank, case: Case, obs: &Word)
         .env("DPW_WORKER_MLDSA44_HASH", hex::encode(ml))
         .env_remove("DWW_CONDITIONAL_AUTH_SOCK")
         .env_remove("DWW_CONDITIONAL_AUTH_TICK")
+        .env_remove("DWW_SAVE_PRIVATE")
+        .env_remove("DWW_PRIVATE_DIR")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
     if case.conditional() {
         buyer
             .env("DWW_CONDITIONAL_AUTH_SOCK", &uds)
             .env("DWW_CONDITIONAL_AUTH_TICK", p.tick.to_string());
+    } else {
+        directory(&owner)?;
+        buyer
+            .env("DWW_SAVE_PRIVATE", "1")
+            .env("DWW_PRIVATE_DIR", &owner);
     }
     let mut buyer = ChildGuard(buyer.spawn()?);
     let mut tx = buyer.0.stdin.take().context("buyer stdin")?;
@@ -192,6 +202,9 @@ pub(super) fn session(p: &Paths, o: &Order, bank: &Bank, case: Case, obs: &Word)
     let mut capture = Capture::new();
     let mut armed: Option<Mandate> = None;
     let mut answered = 0u64;
+    // Count framed DPW traffic only, excluding the session binding and
+    // control stream, like the browser transport.
+    let (mut bytes_in, mut bytes_out) = (0usize, 0usize);
 
     loop {
         // Queries are adaptive. The next outbound op19 cannot be assembled
@@ -260,9 +273,24 @@ pub(super) fn session(p: &Paths, o: &Order, bank: &Bank, case: Case, obs: &Word)
                 put_json(&p.capture.join("request.json"), q)?;
             } else if case.conditional() && q.seq + 1 == seq {
                 put_json(&p.capture.join("prior-request.json"), q)?;
+            } else if !case.conditional() && q.seq == 96 {
+                private_return::dispatch(
+                    &owner,
+                    &q.digest()?,
+                    &o.channel,
+                    &ed,
+                    &ml,
+                    (bytes_in, bytes_out),
+                )?;
+                if case == Case::Before {
+                    // The original buyer exits before even the worker has
+                    // the last query. Only the bridge can receive its answer.
+                    stop(&mut buyer)?;
+                }
             }
         }
         frame.write(&mut worker)?;
+        bytes_out += 16 + frame.payload.len();
         if case.conditional() && request.as_ref().is_some_and(|q| q.seq == seq) {
             // Kill the buyer even before the bridge reads the final reply.
             stop(&mut buyer)?;
@@ -288,13 +316,14 @@ pub(super) fn session(p: &Paths, o: &Order, bank: &Bank, case: Case, obs: &Word)
                     )?;
                     return Ok(());
                 }
+                private_return::arrival(&owner, answer, case == Case::Before)?;
                 if case == Case::Before {
-                    stop(&mut buyer)?;
                     break;
                 }
             }
         }
         reply_frame.write(&mut user)?;
+        bytes_in += 16 + reply_frame.payload.len();
         if reply.is_none() || !answered.is_multiple_of(24) {
             continue;
         }
@@ -330,6 +359,13 @@ pub(super) fn session(p: &Paths, o: &Order, bank: &Bank, case: Case, obs: &Word)
     if after {
         let output: serde_json::Value = serde_json::from_slice(&result.stdout)?;
         ensure!(output["complete"] == true && output["tokens"] == serde_json::json!([11751, 13]));
+        let record: serde_json::Value =
+            serde_json::from_slice(&fs::read(outbox.join("step-1/result.json"))?)?;
+        let tip: [u8; 32] = serde_json::from_value(record["tip"].clone())?;
+        let pins = owner.join("pins.json");
+        let mut saved: serde_json::Value = serde_json::from_slice(&fs::read(&pins)?)?;
+        saved["live"] = serde_json::json!({"tokens":record["tokens"],"text":record["text"],"tip":hex::encode(tip)});
+        put_json(&pins, &saved)?;
     } else {
         ensure!(result.stdout.is_empty());
     }

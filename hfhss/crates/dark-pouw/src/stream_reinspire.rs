@@ -3025,6 +3025,50 @@ impl Drop for StreamSession {
     }
 }
 
+/// Inputs from a previously authenticated R1 order. The caller supplies
+/// the exact quantized activation by replaying its private prefix. The
+/// response and the two roots have to be bound to the same signed receipt.
+pub struct PackedR1Opening<'a> {
+    pub activation: &'a [i16],
+    pub query_root: Digest,
+    pub ksk_root: Digest,
+    pub response: &'a PackedStreamResponse,
+    pub layer: &'a PackedStreamLayerParams,
+    pub mask: &'a StreamMaskPublic,
+    pub sketch: &'a PackedDirectStreamSketch,
+}
+
+impl PackedR1Opening<'_> {
+    /// Reconstruct the single pending request locally. The callback sees
+    /// only a pair matching both roots. Check the owner's complete request
+    /// commitment before decryption. No writable session is returned.
+    pub fn reopen(
+        self,
+        seed: &Digest,
+        accepts: impl FnOnce(&PackedStreamBatchQuery, &KskUpload) -> bool,
+    ) -> Result<Vec<i64>, StreamReject> {
+        let lp = self.layer;
+        if lp.packed_rows != 1 || self.activation.len() != lp.base.k {
+            return Err(StreamReject::Shape);
+        }
+        let params = &lp.base.params;
+        params.validate().map_err(|_| StreamReject::Shape)?;
+        let session = StreamSession::derive(params, &lp.base.seed, 1, *seed)
+            .map_err(|_| StreamReject::Shape)?;
+        if session.packed_ksk_root() != Some(self.ksk_root) {
+            return Err(StreamReject::Direct);
+        }
+        let (query, pending) = session.query_packed_slice_i16(lp, self.activation, 0, 1)
+            .map_err(|_| StreamReject::Shape)?;
+        if query.dispute58_query_root() != Some(self.query_root)
+            || !accepts(&query, &session.upload()[0])
+        {
+            return Err(StreamReject::Direct);
+        }
+        session.verify_and_decrypt_packed(pending, lp, self.response, self.mask, self.sketch)
+    }
+}
+
 /// Client state of one query: the centered query the direct check reads, and its context.
 pub struct StreamPending {
     rows: usize,
@@ -3119,6 +3163,12 @@ impl StreamSession {
     pub fn new(params: &StreamParams, crs: &Digest, rows: usize, entropy: &SeedSource) -> Result<Self, StreamError> {
         params.validate()?;
         let noise_seed = entropy.draw(b"dark-pouw/stream-reinspire/session");
+        Self::derive(params, crs, rows, noise_seed)
+    }
+
+    // Never expose a constructor that turns a saved seed into a writable
+    // session. In particular it would reset the used-layer ledger.
+    fn derive(params: &StreamParams, crs: &Digest, rows: usize, noise_seed: Digest) -> Result<Self, StreamError> {
         let secrets: Vec<Vec<i8>> = (0..rows)
             .map(|t| {
                 let mut st = stream_for(&noise_seed, STREAM_TAG_CLIENT_SECRET, t, 0);
@@ -3198,6 +3248,18 @@ impl StreamSession {
     /// Single-secret session (`1` RLWE secret and `1` Galois key) for multi-row ring-slot packed batches.
     pub fn new_single(params: &StreamParams, crs: &Digest, entropy: &SeedSource) -> Result<Self, StreamError> {
         Self::new(params, crs, 1, entropy)
+    }
+
+    /// Create a fresh single-secret session with a private recovery copy.
+    /// The copy covers *all* matrices in this session. Keep it under the
+    /// owner's encryption, separate from the worker and its receipts.
+    pub fn new_recoverable_single(
+        params: &StreamParams,
+        crs: &Digest,
+    ) -> Result<(Self, Zeroizing<Digest>), StreamError> {
+        let session = Self::new_single(params, crs, &SeedSource::OsEntropy)?;
+        let private = Zeroizing::new(session.noise_seed);
+        Ok((session, private))
     }
 
     pub fn params(&self) -> &StreamParams {
@@ -11276,6 +11338,44 @@ mod tests {
                 assert_eq!(at, a1, "a mismatch for ch={ch} team={team}");
                 assert_eq!(dt, d1, "d mismatch for ch={ch} team={team}");
             }
+        }
+    }
+
+    #[test]
+    fn recovered_r1_reopens_original_query_after_session_drop() {
+        let params = StreamReinsPireProfile::Everyday80.params();
+        let mut rng = SplitMix64::new(0x5245_5355_4D45);
+        let w = small_weight(64, 80, 7, &mut rng);
+        let layer = 95;
+        let cols = default_packed_block_cols(params.n, w.k, 1).unwrap();
+        let x: Vec<i16> = (0..w.k).map(|_| ((rng.next_u64() % 1023) as i16) - 511).collect();
+        let (key, q_root, k_root, answer, query_pin, upload_pin) = {
+            let (server, _) = PackedStreamServerLayer::setup(&params, &CRS, layer, &w, 1, cols).unwrap();
+            let (session, key) = StreamSession::new_recoverable_single(&params, &CRS).unwrap();
+            let (q, _pending) = session.query_packed_slice_i16(&server.public, &x, 0, 1).unwrap();
+            let pre = server.prestage_mask(&w, &session.upload()[0]).unwrap();
+            let (response, _) = server.apply_prestaged_scan(&w, &q, &pre).unwrap();
+            assert_eq!(session.sk_reads(), 0);
+            (key, q.dispute58_query_root().unwrap(), session.packed_ksk_root().unwrap(),
+             response.to_bytes(), q.to_bytes(), session.upload()[0].to_bytes(&params))
+        };
+        let expected = exact_int_gemm(
+            &x.iter().copied().map(i64::from).collect::<Vec<_>>(), &w.w, 1, w.k, w.n,
+        ).into_iter().map(|v| v as i64).collect::<Vec<_>>();
+        // Two fresh readers with independently regenerated private sketches.
+        for _ in 0..2 {
+            let (server, mask, sketch) = PackedStreamServerLayer::setup_and_build_sketch_streaming(
+                &params, &CRS, layer, &w, 1, cols, &SeedSource::OsEntropy,
+            ).unwrap();
+            let response = PackedStreamResponse::from_bytes(&answer).unwrap();
+            let open = PackedR1Opening {
+                activation: &x, query_root: q_root, ksk_root: k_root, response: &response,
+                layer: &server.public, mask: &mask, sketch: &sketch,
+            };
+            let out = open.reopen(&key, |query, upload| {
+                query.to_bytes() == query_pin && upload.to_bytes(&params) == upload_pin
+            }).unwrap();
+            assert_eq!(out, expected);
         }
     }
 
