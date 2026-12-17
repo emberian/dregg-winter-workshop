@@ -1,6 +1,7 @@
 import PanZk.Zkvm.CycleSound
 import Dsig.Crypto.HiddenAlgebra
 import Dsig.Crypto.OpeningMask
+import Dsig.Prelude.CountingGame
 
 /-! # `PanZk.Zkvm.CycleSeal`: what a sealed cycle receipt shows
 
@@ -334,5 +335,202 @@ theorem sealed_view_hiding {σ ω : Type} {n : Nat} (h2 : (2 : F) = 0) (m : Maps
 end Hiding
 
 #assert_std_axioms assemble_rekey nodeView_rekey rekey_rekey sealed_view_hiding
+
+/-! ## The salted commitment of the history
+
+A sealed receipt that published its state words and digest in the clear would show them to every
+holder. The digest, `chain(digest, public ‖ state)` at every step, is a function of the whole
+history, so a holder who knows all of a history but one value can test guesses of that value
+against it, and the state words are that value outright. The sealed statement replaces those
+words by one commitment `c = H(x, s)`: `x` the words the history determines (state and digest),
+`s` a salt of uniform words the prover draws, `H` the circuit's hash. A holder who is given `x`
+and `s` checks `c`; a holder who is not learns about `x` at most what `q` evaluations of `H` find.
+
+The treatment is the random oracle: `H` is a uniform function, and a holder is a program that
+makes adaptive evaluations of it (`Recv`). Reprogramming `H` at the one point `(x, s)` is a
+bijection of the coins (`reprogram_reprogram`) that turns "oracle `H'`, commitment `H' (x, s)`"
+into "oracle `update H (x, s) r`, commitment `r`" (`reprogram_at`). Unless the program asks for
+`(x, s)` it runs the same with oracle `H` (`Recv.run_congr`), and there neither `x` nor `s`
+enters. For each `H` and `r` it asks for at most `q` salts (`count_asked_le`), so over `N` salts
+the counts of two histories differ by at most `2 q` (`salted_commit_hides`): a gap of `2 q / N`.
+With the four salt words of the circuit, `N = 2^256`.
+
+What the holder's program is given besides `c`: the rest of the sealed receipt, which
+`sealed_view_hiding` simulates from the statement (now `c` and the published words) and uniform
+randomness under a bijection of the prover's randomness. So `R` below is any function of `c`, the
+published words, that randomness and oracle answers. -/
+
+section Commit
+
+open Dsig.Prelude.CountingGame (qsum qsum_congr qsum_const qsum_add qsum_le_qsum qsum_le_mul
+  natAbsDiff natAbsDiff_self natAbsDiff_comm natAbsDiff_triangle natAbsDiff_qsum_le
+  natAbsDiff_indicator_le)
+
+/-- A holder's program: ask the oracle at a point and continue on the answer, or decide. -/
+inductive Recv (M O : Type) where
+  | ret : Bool → Recv M O
+  | ask : M → (O → Recv M O) → Recv M O
+
+/-- The decision of a program with oracle `H`. -/
+def Recv.run {M O : Type} : Recv M O → (M → O) → Bool
+  | .ret b, _ => b
+  | .ask m k, H => (k (H m)).run H
+
+/-- The points a program asks for with oracle `H`, in order. -/
+def Recv.asked {M O : Type} : Recv M O → (M → O) → List M
+  | .ret _, _ => []
+  | .ask m k, H => m :: (k (H m)).asked H
+
+/-- A program's decision depends on the oracle at the points it asks for only. -/
+theorem Recv.run_congr {M O : Type} : ∀ (R : Recv M O) (H H' : M → O),
+    (∀ m ∈ R.asked H, H' m = H m) → R.run H' = R.run H
+  | .ret _, _, _, _ => rfl
+  | .ask m k, H, H', h => by
+    have hm : H' m = H m := h m (List.mem_cons_self ..)
+    simp only [Recv.run, hm]
+    exact Recv.run_congr (k (H m)) H H' (fun m' hm' => h m' (List.mem_cons_of_mem _ hm'))
+
+/-- `H` with the value `v` at `m`. -/
+def update {M O : Type} [DecidableEq M] (H : M → O) (m : M) (v : O) : M → O :=
+  fun m' => if m' = m then v else H m'
+
+/-- Reprogramming at `m`: the oracle takes the second coin there, and the second coin the old
+value. -/
+def reprogram {M O : Type} [DecidableEq M] (m : M) (p : (M → O) × O) : (M → O) × O :=
+  (update p.1 m p.2, p.1 m)
+
+/-- Reprogramming is its own inverse, so a bijection of the coins: uniform `(H, r)` gives uniform
+`reprogram m (H, r)`. -/
+theorem reprogram_reprogram {M O : Type} [DecidableEq M] (m : M) (p : (M → O) × O) :
+    reprogram m (reprogram m p) = p := by
+  obtain ⟨H, v⟩ := p
+  refine Prod.ext ?_ ?_
+  · funext m'
+    show (if m' = m then H m else (if m' = m then v else H m')) = H m'
+    by_cases h : m' = m
+    · subst h; simp
+    · simp [h]
+  · show (if m = m then v else H m) = v
+    simp
+
+/-- The reprogrammed oracle's value at `m` is the second coin: "oracle `H'`, commitment `H' m`"
+over the reprogrammed coins is "oracle `update H m r`, commitment `r`" over the coins. -/
+theorem reprogram_at {M O : Type} [DecidableEq M] (m : M) (p : (M → O) × O) :
+    (reprogram m p).1 m = p.2 := by
+  simp only [reprogram, update, ↓reduceIte]
+
+/-- At most one index below `n` has the value `k`. -/
+theorem qsum_val_eq_le_one (k : Nat) : ∀ n : Nat, qsum n (fun i => if i.val = k then 1 else 0) ≤ 1
+  | 0 => Nat.zero_le 1
+  | n + 1 => by
+    have ih := qsum_val_eq_le_one k n
+    show qsum n (fun i => if i.castSucc.val = k then 1 else 0) + (if (Fin.last n).val = k then 1 else 0) ≤ 1
+    by_cases hk : n = k
+    · have h0 : qsum n (fun i : Fin n => if i.castSucc.val = k then 1 else 0) = 0 := by
+        rw [qsum_congr (g := fun _ => 0) (fun i => by
+          have hi : i.castSucc.val ≠ k := by simp only [Fin.val_castSucc]; have := i.isLt; omega
+          simp only [hi, ↓reduceIte])]
+        simp only [qsum_const, Nat.mul_zero]
+      rw [h0]; split <;> omega
+    · have hl : ¬ (Fin.last n).val = k := by simp only [Fin.val_last]; exact hk
+      simp only [hl, ↓reduceIte, Nat.add_zero]
+      exact ih
+
+/-- At most `L.length` salts `s` put `(x, s)` in `L`. -/
+theorem count_asked_le {X : Type} [DecidableEq X] {N : Nat} (x : X) :
+    ∀ L : List (X × Fin N), qsum N (fun s => if (x, s) ∈ L then 1 else 0) ≤ L.length
+  | [] => by
+    rw [qsum_congr (g := fun _ => 0) (fun s => by simp)]
+    simp only [qsum_const, Nat.mul_zero]
+    exact Nat.zero_le _
+  | a :: L => by
+    have ih := count_asked_le x L
+    have h1 : qsum N (fun s => if (x, s) = a then 1 else 0) ≤ 1 := by
+      refine Nat.le_trans (qsum_le_qsum (g := fun s => if s.val = a.2.val then 1 else 0) ?_)
+        (qsum_val_eq_le_one a.2.val N)
+      intro s
+      by_cases h : (x, s) = a
+      · subst h; simp
+      · simp only [h, ↓reduceIte]; exact Nat.zero_le _
+    have hle : qsum N (fun s => if (x, s) ∈ a :: L then 1 else 0) ≤
+        qsum N (fun s => (if (x, s) = a then 1 else 0) + (if (x, s) ∈ L then 1 else 0)) := by
+      apply qsum_le_qsum
+      intro s
+      by_cases h : (x, s) = a
+      · simp [h]
+      · by_cases h' : (x, s) ∈ L
+        · simp [h, h']
+        · simp [h, h']
+    rw [qsum_add] at hle
+    simp only [List.length_cons]
+    omega
+
+/-- **One history against none.** For one oracle `H` and one commitment `r`, a program `R` that
+asks for at most `q` points decides the same on the real experiment at salt `s` (oracle
+`update H (x, s) r`) and on the experiment that does not involve `x` (oracle `H`) for all but at
+most `q` of the `N` salts. -/
+theorem salted_commit_one {X O : Type} [DecidableEq X] {N : Nat} (x : X) (q : Nat)
+    (R : Recv (X × Fin N) O) (H : X × Fin N → O) (r : O) (hR : (R.asked H).length ≤ q) :
+    natAbsDiff (qsum N fun s => if R.run (update H (x, s) r) then 1 else 0)
+      (qsum N fun _ => if R.run H then 1 else 0) ≤ q := by
+  refine Nat.le_trans (natAbsDiff_qsum_le _ _)
+    (Nat.le_trans ?_ (Nat.le_trans (count_asked_le x (R.asked H)) hR))
+  apply qsum_le_qsum
+  intro s
+  by_cases hs : (x, s) ∈ R.asked H
+  · simp only [hs, ↓reduceIte]
+    exact natAbsDiff_indicator_le _ _
+  · have hrun : R.run (update H (x, s) r) = R.run H := R.run_congr H _ (fun m hm => by
+      have hne : m ≠ (x, s) := fun h => hs (h ▸ hm)
+      simp only [update, hne, ↓reduceIte])
+    simp only [hrun, natAbsDiff_self, hs, ↓reduceIte, Nat.le_refl]
+
+/-- **The commitment hides the history.** For one oracle `H` and one commitment `r`, a program
+that asks for at most `q` points decides differently on the sealed receipts of two histories
+`x₀`, `x₁` for at most `2 q` of the `N` salts.
+
+`R` is the holder's program given the commitment `r` and the rest of the receipt; nothing else is
+assumed of it. That the real experiment over uniform `(H', s)` is this one over uniform `(H, r)`
+is `reprogram_reprogram` and `reprogram_at`. -/
+theorem salted_commit_hides {X O : Type} [DecidableEq X] {N : Nat} (x₀ x₁ : X) (q : Nat)
+    (R : Recv (X × Fin N) O) (H : X × Fin N → O) (r : O) (hR : (R.asked H).length ≤ q) :
+    natAbsDiff (qsum N fun s => if R.run (update H (x₀, s) r) then 1 else 0)
+      (qsum N fun s => if R.run (update H (x₁, s) r) then 1 else 0) ≤ 2 * q := by
+  have h0 := salted_commit_one x₀ q R H r hR
+  have h1 := salted_commit_one x₁ q R H r hR
+  rw [natAbsDiff_comm] at h1
+  have ht := natAbsDiff_triangle (qsum N fun s => if R.run (update H (x₀, s) r) then 1 else 0)
+    (qsum N fun _ => if R.run H then 1 else 0)
+    (qsum N fun s => if R.run (update H (x₁, s) r) then 1 else 0)
+  omega
+
+/-- **Averaged over the coins.** For any `n` draws of the oracle and the commitment, and a holder
+whose program may depend on the commitment, the total counts of two histories differ by at most
+`n * 2 q`: with every `(H, r)` drawn once, a distinguishing gap of at most `2 q / N`. -/
+theorem salted_commit_hides_avg {X O : Type} [DecidableEq X] {N n : Nat} (x₀ x₁ : X) (q : Nat)
+    (R : O → Recv (X × Fin N) O) (hR : ∀ r H, ((R r).asked H).length ≤ q)
+    (coin : Fin n → (X × Fin N → O) × O) :
+    natAbsDiff
+      (qsum n fun i => qsum N fun s =>
+        if (R (coin i).2).run (update (coin i).1 (x₀, s) (coin i).2) then 1 else 0)
+      (qsum n fun i => qsum N fun s =>
+        if (R (coin i).2).run (update (coin i).1 (x₁, s) (coin i).2) then 1 else 0) ≤ n * (2 * q) :=
+  Nat.le_trans (natAbsDiff_qsum_le _ _)
+    (qsum_le_mul (fun i => salted_commit_hides x₀ x₁ q (R (coin i).2) (coin i).1 (coin i).2
+      (hR _ _)))
+
+/-- Without a salt (`N = 1`) one evaluation tells two states apart: the program asks for the
+commitment of `true` and compares. -/
+example :
+    (qsum 1 fun s => if (Recv.ask (true, s) (fun v => .ret v) : Recv (Bool × Fin 1) Bool).run
+      (update (fun _ => false) (true, s) true) then 1 else 0) = 1 ∧
+    (qsum 1 fun s => if (Recv.ask (true, s) (fun v => .ret v) : Recv (Bool × Fin 1) Bool).run
+      (update (fun _ => false) (false, s) true) then 1 else 0) = 0 := by
+  decide
+
+end Commit
+
+#assert_std_axioms Recv.run_congr reprogram_reprogram reprogram_at count_asked_le
+  salted_commit_one salted_commit_hides salted_commit_hides_avg
 
 end PanZk.Zkvm.CycleSeal
