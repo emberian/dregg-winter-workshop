@@ -251,7 +251,7 @@ def ed25519Words : Nat := D0 n + 109
 def pubWords : List Nat := [0, 1, 2, 3] ++ (List.range 8).map (· + 8) ++ (List.range (16 * n)).map (B0 + ·)
 
 /-- **The Ed25519 verification circuit** for a message hashed as `n` SHA-512 blocks. -/
-def ed25519Circuit : SlabCircuit :=
+def ed25519Circuit : Circuits.CurveCircuit :=
   Circuits.ofPiece (ed25519Words n) (pubWords n) (hashPiece n ++ verifyPiece)
 
 def ed25519Recipe : ByteArray :=

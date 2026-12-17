@@ -54,6 +54,9 @@ pub const FIELDMUL_CHAIN_128: &str = "fieldmul_chain_128";
 /// `n` bare `64 x 64 -> 128` multiplication rows.
 pub const BENCH_MUL_1024: &str = "bench_mul_1024";
 pub const BENCH_MUL_4096: &str = "bench_mul_4096";
+/// `n` bare `128 x 128 -> 256` (wide) multiplication rows.
+pub const BENCH_WIDE_1024: &str = "bench_wide_1024";
+pub const BENCH_WIDE_4096: &str = "bench_wide_4096";
 /// `n` bare carry rows (one 64-bit addition with carry each).
 pub const BENCH_ADC_4096: &str = "bench_adc_4096";
 pub const BENCH_ADC_16384: &str = "bench_adc_16384";
@@ -90,6 +93,8 @@ pub enum Step {
     Hint { kind: u32, k: u32, args: Vec<Lin> },
     /// `(a & b) ^ c`.
     AndXor(Lin, Lin, Lin),
+    /// Word `k` of `(a0 + 2^64 a1) * (b0 + 2^64 b1)`.
+    MulWide { a: [Lin; 2], b: [Lin; 2], k: u32 },
 }
 
 /// A decoded `WREC` v1 witness recipe.
@@ -177,6 +182,15 @@ impl Recipe {
                     Step::Hint { kind, k, args }
                 }
                 5 => Step::AndXor(r.lin(num_words)?, r.lin(num_words)?, r.lin(num_words)?),
+                6 => {
+                    let k = r.u32()? as u32;
+                    if k > 3 {
+                        return Err(RecipeError::Codec("product word"));
+                    }
+                    let a = [r.lin(num_words)?, r.lin(num_words)?];
+                    let b = [r.lin(num_words)?, r.lin(num_words)?];
+                    Step::MulWide { a, b, k }
+                }
                 _ => return Err(RecipeError::Codec("step tag")),
             };
             steps.push((dst, step));
@@ -234,6 +248,23 @@ impl Recipe {
                         check(&defined, l)?;
                     }
                     (a.eval(&w) & b.eval(&w)) ^ c.eval(&w)
+                }
+                Step::MulWide { a, b, k } => {
+                    for l in a.iter().chain(b) {
+                        check(&defined, l)?;
+                    }
+                    let (a, b) = ([a[0].eval(&w), a[1].eval(&w)], [b[0].eval(&w), b[1].eval(&w)]);
+                    let mut out = [0u64; 4];
+                    for i in 0..2 {
+                        let mut carry = 0u128;
+                        for j in 0..2 {
+                            let t = u128::from(a[i]) * u128::from(b[j]) + u128::from(out[i + j]) + carry;
+                            out[i + j] = t as u64;
+                            carry = t >> 64;
+                        }
+                        out[i + 2] = carry as u64;
+                    }
+                    out[*k as usize]
                 }
                 Step::Hint { kind, k, args } => {
                     for l in args {

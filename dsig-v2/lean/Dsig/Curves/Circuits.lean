@@ -3,23 +3,25 @@ import Dsig.Curves.Fp25519
 /-!
 # `Dsig.Curves.Circuits` — the emitted curve circuits and their witness recipes
 
-Each circuit here is a `SlabCircuit` (`SLBC` bytes for `dsig_slab::slab_circuit`) paired with a
+Each circuit here is a `CurveCircuit`: a `SlabCircuit` plus wide multiplication rows, encoded as
+`SLBC` v3 bytes for `dsig_slab::slab_circuit` (plain `SLBC` when it has no wide row), paired with a
 *witness recipe* (`WREC` bytes): the `WitOp` steps that compute every non-input word. The recipe
 is only how a prover fills the trace; what a verifier checks is the circuit, and the theorems are
 about the circuit.
 
-* `fieldMulCircuit`: public `a` (words 0..3), `b` (4..7) and the product (words 109..112).
+* `fieldMulCircuit`: public `a` (words 0..3), `b` (4..7) and the product (words 70..73).
   `fieldMulCircuit_sound`: the product is `a * b` modulo `2^255 - 19`.
 * `fieldMulChain n`: public `a`, `b` and `x_n` with `x_0 = a`, `x_{k+1} = x_k * b`.
   `fieldMulChain_sound`: `x_n ≡ a * b^n (mod 2^255 - 19)`. A chain of `n` multiplications is the
   unit the cost measurements scale.
-* `benchMul n`, `benchAdc n`, `benchRead n`: `n` bare multiplication rows, carry rows or byte
-  lookups, for per-row prover costs; no statement.
+* `benchMul n`, `benchWide n`, `benchAdc n`, `benchRead n`: `n` bare `64×64` or `128×128`
+  multiplication rows, carry rows or byte lookups, for per-row prover costs; no statement.
 
 `WREC` v1: `"WREC"`, version `1 : u32`, `numWords : u32`, `inputWords : u32`, step count `: u32`,
 then per step `dst : u32`, `tag : u8` and its operands as `SLBC` linear forms (`encodeSlabLin`):
 `0 carry a b cin`, `1 mulLo a b`, `2 mulHi a b`, `3 lin a`, `4 hint` (`kind : u32`, `k : u32`,
-`args.length : u32`, the args), `5 andXor a b c` (`(a ∧ b) ⊕ c`).
+`args.length : u32`, the args), `5 andXor a b c` (`(a ∧ b) ⊕ c`), `6 mulWide a0 a1 b0 b1`
+(`k : u32`: word `k` of the 256-bit product).
 -/
 
 namespace Dsig.Curves.Circuits
@@ -38,6 +40,8 @@ def encodeStep (buf : ByteArray) : Nat × WitOp → ByteArray
   | (dst, .hint kind args k) =>
     args.foldl encodeSlabLin (pushU32LE (pushU32LE (pushU32LE ((pushU32LE buf dst).push 4) kind) k) args.length)
   | (dst, .andXor a b c) => encodeSlabLin (encodeSlabLin (encodeSlabLin ((pushU32LE buf dst).push 5) a) b) c
+  | (dst, .mulWide a0 a1 b0 b1 k) =>
+    encodeSlabLin (encodeSlabLin (encodeSlabLin (encodeSlabLin (pushU32LE ((pushU32LE buf dst).push 6) k) a0) a1) b0) b1
 
 def encodeRecipe (numWords inputWords : Nat) (steps : List (Nat × WitOp)) : ByteArray :=
   let buf := ByteArray.mk #[0x57, 0x52, 0x45, 0x43]
@@ -47,26 +51,65 @@ def encodeRecipe (numWords inputWords : Nat) (steps : List (Nat × WitOp)) : Byt
   let buf := pushU32LE buf steps.length
   steps.foldl encodeStep buf
 
+/-- A slab circuit with wide multiplication rows. -/
+structure CurveCircuit where
+  slab : SlabCircuit
+  wide : List WideRow := []
+  deriving Repr, Inhabited
+
+/-- Satisfaction: the slab circuit's, and every wide row. -/
+def CurveCircuit.Sat (c : CurveCircuit) (pubIo : List (BitVec 64)) (w : Nat → BitVec 64) : Prop :=
+  c.slab.Sat pubIo w ∧ ∀ r ∈ c.wide, r.Sat w
+
+def encodeWideRow (acc : ByteArray) (r : WideRow) : ByteArray :=
+  [r.l0, r.l1, r.r0, r.r1, r.p0, r.p1, r.p2, r.p3].foldl encodeSlabLin acc
+
+/-- `SLBC` v3: the v2 header (block count included, possibly `0`) followed by the number of wide
+rows; the v2 body; then the wide rows, eight linear forms each. A circuit without wide rows is
+written as plain `SLBC`. -/
+def encodeCurveCircuit (c : CurveCircuit) : ByteArray :=
+  if c.wide.isEmpty then encodeSlabCircuitSlbc c.slab else
+  let s := c.slab
+  let buf := ByteArray.mk #[0x53, 0x4C, 0x42, 0x43]
+  let buf := [3, s.numWords, s.pubIoWords.length, s.andRows.length, s.mulRows.length,
+    s.shoutTables.length, s.shoutReads.length, s.blocks.length, c.wide.length].foldl pushU32LE buf
+  let buf := s.pubIoWords.foldl pushU32LE buf
+  let buf := s.andRows.foldl encodeAndRow buf
+  let buf := s.mulRows.foldl encodeMulRow buf
+  let buf := s.shoutTables.foldl encodeTable buf
+  let buf := s.shoutReads.foldl encodeRead buf
+  let buf := s.blocks.foldl encodeBlock buf
+  c.wide.foldl encodeWideRow buf
+
+def m64Rows (ms : List MulRow) : List SlabMul64Row :=
+  ms.filterMap fun | .m64 r => some r | .wide _ => none
+def wideRows (ms : List MulRow) : List WideRow :=
+  ms.filterMap fun | .wide r => some r | .m64 _ => none
+
 /-- A circuit from a piece: `numWords` words, the given public words. -/
-def ofPiece (numWords : Nat) (pub : List Nat) (P : Piece) : SlabCircuit :=
-  { numWords := numWords, pubIoWords := pub, andRows := P.ands, mulRows := P.muls }
+def ofPiece (numWords : Nat) (pub : List Nat) (P : Piece) : CurveCircuit :=
+  { slab := { numWords := numWords, pubIoWords := pub, andRows := P.ands, mulRows := m64Rows P.muls },
+    wide := wideRows P.muls }
 
 theorem ofPiece_sat {numWords : Nat} {pub : List Nat} {P : Piece} {pubIo : List (BitVec 64)}
     {w : Nat → BitVec 64} (h : (ofPiece numWords pub P).Sat pubIo w) : P.Sat w := by
-  obtain ⟨_, _, ha, hm, _⟩ := h
-  exact ⟨fun r hr => ha r (by simpa [ofPiece, SlabCircuit.allAndRows] using hr), hm⟩
+  obtain ⟨⟨_, _, ha, hm, _⟩, hw⟩ := h
+  refine ⟨fun r hr => ha r (by simpa [ofPiece, SlabCircuit.allAndRows] using hr), fun r hr => ?_⟩
+  cases r with
+  | m64 r => exact hm r (by simp only [ofPiece, m64Rows, List.mem_filterMap]; exact ⟨_, hr, rfl⟩)
+  | wide r => exact hw r (by simp only [ofPiece, wideRows, List.mem_filterMap]; exact ⟨_, hr, rfl⟩)
 
 /-- The public statement of a circuit fixes its public words. -/
 theorem ofPiece_pub {numWords : Nat} {pub : List Nat} {P : Piece} {pubIo : List (BitVec 64)}
     {w : Nat → BitVec 64} (h : (ofPiece numWords pub P).Sat pubIo w) : pub.map w = pubIo := by
-  have := (sat_iff_pubIo (ofPiece numWords pub P) pubIo w).1 h
+  have := (sat_iff_pubIo (ofPiece numWords pub P).slab pubIo w).1 h.1
   exact this.1.symm
 
 /-! ## One field multiplication -/
 
 def fieldMulPiece : Piece := fieldMul [0, 1, 2, 3] [4, 5, 6, 7] 8
 
-def fieldMulCircuit : SlabCircuit :=
+def fieldMulCircuit : CurveCircuit :=
   ofPiece (8 + fieldMulWords) ([0, 1, 2, 3, 4, 5, 6, 7] ++ fieldMulOut 8) fieldMulPiece
 
 def fieldMulRecipe : ByteArray := encodeRecipe (8 + fieldMulWords) 8 fieldMulPiece.steps
@@ -76,7 +119,7 @@ statement and every trace satisfying `fieldMulCircuit`, the product words (publi
 are congruent to the product of the first two public four-word values. -/
 theorem fieldMulCircuit_sound {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
     (h : fieldMulCircuit.Sat pubIo w) :
-    val4 w 109 110 111 112 % p = val4 w 0 1 2 3 * val4 w 4 5 6 7 % p :=
+    val4 w 70 71 72 73 % p = val4 w 0 1 2 3 * val4 w 4 5 6 7 % p :=
   fieldMul_mod w (ofPiece_sat h)
 
 /-! ## A chain of field multiplications -/
@@ -91,7 +134,7 @@ def chainPiece : Nat → Piece
   | 0 => Piece.empty
   | k + 1 => chainPiece k ++ fieldMul (chainIn k) [4, 5, 6, 7] (8 + k * fieldMulWords)
 
-def fieldMulChain (n : Nat) : SlabCircuit :=
+def fieldMulChain (n : Nat) : CurveCircuit :=
   ofPiece (8 + n * fieldMulWords) ([0, 1, 2, 3, 4, 5, 6, 7] ++ chainIn n) (chainPiece n)
 
 def fieldMulChainRecipe (n : Nat) : ByteArray :=
@@ -136,10 +179,17 @@ def benchAdcPiece (n : Nat) : Piece :=
 where carryRowB (i n : Nat) : SlabAndRow :=
   Dsig.Compiler.SlabDsl.carryRow (SlabLin.word (2 * i)) (SlabLin.word (2 * i + 1)) SlabLin.zero (2 * n + i)
 
-def benchMul (n : Nat) : SlabCircuit := ofPiece (4 * n) [] (benchMulPiece n)
+def benchMul (n : Nat) : CurveCircuit := ofPiece (4 * n) [] (benchMulPiece n)
 def benchMulRecipe (n : Nat) : ByteArray := encodeRecipe (4 * n) (2 * n) (benchMulPiece n).steps
-def benchAdc (n : Nat) : SlabCircuit := ofPiece (3 * n) [] (benchAdcPiece n)
+def benchAdc (n : Nat) : CurveCircuit := ofPiece (3 * n) [] (benchAdcPiece n)
 def benchAdcRecipe (n : Nat) : ByteArray := encodeRecipe (3 * n) (2 * n) (benchAdcPiece n).steps
+
+/-- `n` wide rows: words `4i .. 4i+3` are the operands, `4n + 4i ..` the product. -/
+def benchWidePiece (n : Nat) : Piece :=
+  (List.range n).foldr (fun i acc => widePiece (4 * i) (4 * i + 1) (4 * i + 2) (4 * i + 3) (4 * n + 4 * i) ++ acc)
+    Piece.empty
+def benchWide (n : Nat) : CurveCircuit := ofPiece (8 * n) [] (benchWidePiece n)
+def benchWideRecipe (n : Nat) : ByteArray := encodeRecipe (8 * n) (4 * n) (benchWidePiece n).steps
 
 /-- `n` reads of a public 256-entry identity table (a byte range check): address word `i`,
 value word `n + i`. -/

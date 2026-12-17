@@ -42,12 +42,42 @@ inductive WitOp where
   | hint (kind : Nat) (args : List SlabLin) (k : Nat)
   /-- `(a ∧ b) ⊕ c`. -/
   | andXor (a b c : SlabLin)
+  /-- Word `k` (of four) of `(a0 + 2^64 a1) * (b0 + 2^64 b1)`. -/
+  | mulWide (a0 a1 b0 b1 : SlabLin) (k : Nat)
   deriving DecidableEq, Repr, Inhabited
+
+/-- A `128×128 → 256` multiplication row (`SLBC` v3, one `IntMulCo` slot):
+`(l0 + 2^64 l1) * (r0 + 2^64 r1) = p0 + 2^64 p1 + 2^128 p2 + 2^192 p3`. -/
+structure WideRow where
+  l0 : SlabLin
+  l1 : SlabLin
+  r0 : SlabLin
+  r1 : SlabLin
+  p0 : SlabLin
+  p1 : SlabLin
+  p2 : SlabLin
+  p3 : SlabLin
+  deriving DecidableEq, Repr, Inhabited
+
+def WideRow.Sat (r : WideRow) (w : Nat → BitVec 64) : Prop :=
+  ((r.l0.eval w).toNat + 2 ^ 64 * (r.l1.eval w).toNat) * ((r.r0.eval w).toNat + 2 ^ 64 * (r.r1.eval w).toNat) =
+    (r.p0.eval w).toNat + 2 ^ 64 * (r.p1.eval w).toNat + 2 ^ 128 * (r.p2.eval w).toNat +
+      2 ^ 192 * (r.p3.eval w).toNat
+
+/-- A multiplication row of a piece: `64×64` (`SLBC` `mulRows`) or wide. -/
+inductive MulRow where
+  | m64 (r : SlabMul64Row)
+  | wide (r : WideRow)
+  deriving Repr, Inhabited
+
+def MulRow.Sat : MulRow → (Nat → BitVec 64) → Prop
+  | .m64 r, w => r.Sat w
+  | .wide r, w => r.Sat w
 
 /-- A circuit fragment: AND rows, multiplication rows and the witness steps of its fresh words. -/
 structure Piece where
   ands : List SlabAndRow := []
-  muls : List SlabMul64Row := []
+  muls : List MulRow := []
   steps : List (Nat × WitOp) := []
   deriving Repr, Inhabited
 
@@ -280,13 +310,26 @@ theorem addChain_sound {w : Nat → BitVec 64} {xs ys : List SlabLin} {base : Na
 
 /-- One `64×64 → 128` row: `x * y = w lo + 2^64 * w hi`. -/
 def mulPiece (x y : SlabLin) (lo hi : Nat) : Piece :=
-  ⟨[], [⟨x, y, SlabLin.word lo, SlabLin.word hi⟩], [(lo, .mulLo x y), (hi, .mulHi x y)]⟩
+  ⟨[], [.m64 ⟨x, y, SlabLin.word lo, SlabLin.word hi⟩], [(lo, .mulLo x y), (hi, .mulHi x y)]⟩
 
 theorem mulPiece_sound {w : Nat → BitVec 64} {x y : SlabLin} {lo hi : Nat}
     (h : (mulPiece x y lo hi).Sat w) :
     (x.eval w).toNat * (y.eval w).toNat = (w lo).toNat + 2 ^ 64 * (w hi).toNat := by
   have := h.2 _ (List.mem_singleton_self _)
-  simpa [SlabMul64Row.Sat, eval_word] using this
+  simpa [MulRow.Sat, SlabMul64Row.Sat, eval_word] using this
+
+/-- One wide row: the words `x0, x1` times `y0, y1` in the four words `p .. p + 3`. -/
+def widePiece (x0 x1 y0 y1 p : Nat) : Piece :=
+  ⟨[], [.wide ⟨SlabLin.word x0, SlabLin.word x1, SlabLin.word y0, SlabLin.word y1, SlabLin.word p,
+      SlabLin.word (p + 1), SlabLin.word (p + 2), SlabLin.word (p + 3)⟩],
+    (List.range 4).map fun k => (p + k,
+      .mulWide (SlabLin.word x0) (SlabLin.word x1) (SlabLin.word y0) (SlabLin.word y1) k)⟩
+
+theorem widePiece_sound {w : Nat → BitVec 64} {x0 x1 y0 y1 p : Nat} (h : (widePiece x0 x1 y0 y1 p).Sat w) :
+    ((w x0).toNat + 2 ^ 64 * (w x1).toNat) * ((w y0).toNat + 2 ^ 64 * (w y1).toNat) =
+      (w p).toNat + 2 ^ 64 * (w (p + 1)).toNat + 2 ^ 128 * (w (p + 2)).toNat + 2 ^ 192 * (w (p + 3)).toNat := by
+  have := h.2 _ (List.mem_singleton_self _)
+  simpa [MulRow.Sat, WideRow.Sat, eval_word] using this
 
 /-! ## Materialization -/
 
