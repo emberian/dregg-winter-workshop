@@ -47,7 +47,6 @@ use dsig_binfield::merkle::BinDigest;
 use dsig_binfield::{BinExt, BinTranscript, GF2_64};
 use dsig_field::duplex::{DuplexTap, PowGrindAccelerator, swap_duplex_tap};
 use dsig_field::keccak::State;
-use dsig_field::keccak::bitsliced::Block;
 use dsig_keccak_gkr::rmfe::PRODUCT_BITS;
 use dsig_keccak_gkr::{DeviceTrace, KeccakGkrAccelerator, Variant};
 
@@ -404,9 +403,15 @@ impl Drop for ServiceKeccakTrace {
 }
 
 impl DeviceTrace for ServiceKeccakTrace {
-    fn layer(&self, layer: usize) -> Vec<Block> {
+    fn outputs(&self) -> Vec<State> {
         let id = self.id;
-        self.client.call(false, move |s| s.keccak_trace(id).layer(layer))
+        self.client.call(false, move |s| s.keccak_trace(id).outputs())
+    }
+
+    fn fold_instances(&self, layer: usize, pack: usize, point: &[BinExt]) -> Vec<BinExt> {
+        let (id, point) = (self.id, Lent::new(point));
+        // SAFETY: the lender blocks in `call` until this job has finished.
+        self.client.call(false, move |s| s.keccak_trace(id).fold_instances(layer, pack, unsafe { point.get() }))
     }
 
     fn grid_sums(&self, layer: usize, weights: &[BinExt], eq_hi: &[BinExt]) -> Vec<[BinExt; PRODUCT_BITS]> {
@@ -415,26 +420,22 @@ impl DeviceTrace for ServiceKeccakTrace {
         self.client.call(false, move |s| s.keccak_trace(id).grid_sums(layer, unsafe { weights.get() }, unsafe { eq_hi.get() }))
     }
 
-    fn table(&self, layer: usize, coef: &[BinExt]) {
-        let (id, coef) = (self.id, Lent::new(coef));
+    fn table(&self, layer: usize, coef: &[BinExt], weights: &[BinExt], lin: &[BinExt]) {
+        let (id, coef, weights, lin) = (self.id, Lent::new(coef), Lent::new(weights), Lent::new(lin));
         // SAFETY: the lender blocks in `call` until this job has finished.
-        self.client.call(false, move |s| s.keccak_trace(id).table(layer, unsafe { coef.get() }))
+        self.client.call(false, move |s| {
+            s.keccak_trace(id).table(layer, unsafe { coef.get() }, unsafe { weights.get() }, unsafe { lin.get() })
+        })
     }
 
-    fn tail_round(&self, weights: &[BinExt], lin: &[BinExt], need_one: bool) -> Vec<[BinExt; 3]> {
-        let (id, weights, lin) = (self.id, Lent::new(weights), Lent::new(lin));
-        // SAFETY: the lender blocks in `call` until this job has finished.
-        self.client.call(false, move |s| s.keccak_trace(id).tail_round(unsafe { weights.get() }, unsafe { lin.get() }, need_one))
-    }
-
-    fn fold(&self, x: BinExt) {
+    fn pack_round(&self, fold: Option<BinExt>, need_one: bool) -> Vec<[BinExt; 3]> {
         let id = self.id;
-        self.client.call(false, move |s| s.keccak_trace(id).fold(x))
+        self.client.call(false, move |s| s.keccak_trace(id).pack_round(fold, need_one))
     }
 
-    fn rows(&self) -> Vec<BinExt> {
+    fn rows(&self, fold: Option<BinExt>) -> Vec<BinExt> {
         let id = self.id;
-        self.client.call(false, move |s| s.keccak_trace(id).rows())
+        self.client.call(false, move |s| s.keccak_trace(id).rows(fold))
     }
 }
 

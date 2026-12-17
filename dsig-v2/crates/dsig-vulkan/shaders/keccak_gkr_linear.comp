@@ -1,0 +1,39 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_GOOGLE_include_directive : require
+
+// The linear image u = pi(rho(theta(A))) of one Keccak trace layer, block by block, for the GKR
+// layer kernels (keccak_gkr_grid, keccak_gkr_table):
+//   u[b 1600 + j] = T[rho_pi_src[j]],  T[64 (x + 5 y) + z] = A[64 (x + 5 y) + z] ^ C[x - 1][z] ^ C[x + 1][z - 1],
+// with C[x][z] = XOR_y A[64 (x + 5 y) + z] and A block b's words of trace layer `layer`.
+// Workgroup b: block b; its 320 invocations form the column parities, then five words of u each.
+
+layout(local_size_x = 320, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Trace { uint64_t trace[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Consts { uint consts[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer U { uint64_t u[]; };
+
+layout(push_constant) uniform Push {
+    uint layers;
+    uint layer;
+} pc;
+
+#include "include/keccak_gkr.glsl"
+
+shared uint64_t par[320];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint b = gl_WorkGroupID.x;
+    uint base = (b * pc.layers + pc.layer) * 1600u;
+    par[tid] = trace[base + tid] ^ trace[base + tid + 320u] ^ trace[base + tid + 640u] ^ trace[base + tid + 960u]
+        ^ trace[base + tid + 1280u];
+    barrier();
+    for (uint j = tid; j < 1600u; j += 320u) {
+        uint s = consts[KG_RPS + j];
+        uint xs = (s >> 6u) % 5u;
+        uint zs = s & 63u;
+        u[b * 1600u + j] = trace[base + s] ^ par[64u * ((xs + 4u) % 5u) + zs] ^ par[64u * ((xs + 1u) % 5u) + ((zs + 63u) & 63u)];
+    }
+}

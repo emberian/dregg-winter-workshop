@@ -310,7 +310,15 @@ fn prove_trace_with_r0<C: GkrChannel>(
     let true_top: Vec<_> = time(Phase::Top, || {
         (0..1 << segment_vars)
             .map(|seg| {
-                let v = fold_instances_bitsliced(trace, rounds, seg * count, count, &top[ROW_VARS..]);
+                let v = match device {
+                    Some(d) => {
+                        debug_assert_eq!(segment_vars, 0, "a device trace is one segment");
+                        let mut v = d.fold_instances(rounds, 1, &top[ROW_VARS..]);
+                        v.resize(ROWS, BinExt::ZERO);
+                        v
+                    }
+                    None => fold_instances_bitsliced(trace, rounds, seg * count, count, &top[ROW_VARS..]),
+                };
                 mle_eval(&v, &top[..ROW_VARS])
             })
             .collect()
@@ -327,7 +335,7 @@ fn prove_trace_with_r0<C: GkrChannel>(
         claim = next;
     }
     let (bottom, sent_below, true_below, bottom_point) =
-        time(Phase::Bottom, || prove_inputs_with(trace, shape, segment_vars, &claim, ch));
+        time(Phase::Bottom, || prove_inputs_with(trace, device, shape, segment_vars, &claim, ch));
     (
         GkrProof { variant, mode, log_instances: log_instances as u8, top: sent_top, layers, bottom, below: sent_below },
         top_point,
@@ -347,18 +355,33 @@ pub fn first_claim(r0: &[BinExt], shape: Shape, value: BinExt) -> Claim {
 }
 
 /// Reduce the claim on the stacked input segments to one point:
-/// fold the packs at the claim's pack point (the segment apart), then a sum-check over the
-/// positions and places of `mu(i) w(j) F(i, j)`. Returns the rounds, the boundary values
+/// fold the packs at the claim's pack point (the segment apart; on the device trace when there
+/// is one), then a sum-check over the positions and places of `mu(i) w(j) F(i, j)`. Returns the rounds, the boundary values
 /// (`Input`, then `Midpoint` when checkpointed) and the point.
 fn prove_inputs_with<C: GkrChannel>(
     trace: &Trace,
+    device: Option<&dyn DeviceTrace>,
     shape: Shape,
     segment_vars: usize,
     claim: &Claim,
     ch: &mut C,
 ) -> (Vec<BinExt>, Vec<BinExt>, Vec<BinExt>, Vec<BinExt>) {
     let (rest, selector) = claim.point.split_at(shape.y_vars - segment_vars);
-    let mut parts: Vec<_> = (0..1 << segment_vars).map(|seg| pack_fold(trace, shape, seg, rest)).collect();
+    let mut parts: Vec<_> = (0..1 << segment_vars)
+        .map(|seg| match device {
+            Some(d) => {
+                debug_assert_eq!(segment_vars, 0, "a device trace is one segment");
+                let pack = shape.pack();
+                let f = d.fold_instances(0, pack, rest);
+                let mut out = vec![BinExt::ZERO; pack * ROWS];
+                for (i, row) in f.chunks_exact(STATE_BITS).enumerate() {
+                    out[i * ROWS..i * ROWS + STATE_BITS].copy_from_slice(row);
+                }
+                out
+            }
+            None => pack_fold(trace, shape, seg, rest),
+        })
+        .collect();
     let mut f = vec![BinExt::ZERO; parts[0].len()];
     for (table, weight) in parts.iter().zip(eq_table(selector)) {
         dsig_binfield::ext::mul_add_slice(weight, table, &mut f);

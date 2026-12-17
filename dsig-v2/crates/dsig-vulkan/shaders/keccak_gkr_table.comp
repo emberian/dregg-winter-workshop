@@ -1,50 +1,73 @@
 #version 460
 #extension GL_ARB_gpu_shader_int64 : require
-#extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_control_flow_attributes : require
 
-// The Keccak GKR layer's table (dsig_keccak_gkr::accel): out[g 1600 + j] =
-// XOR_{d < 32} lut[d][byte d of the group's 256 bits of u at position j], with u the linear image
-// of trace layer `layer` and lut from keccak_gkr_lut. Workgroup (g, part): positions
-// 320 part .. 320 part + 319 of group g, one per invocation.
+// The Keccak GKR's contractions of trace bits against 256 coefficients (dsig_keccak_gkr::accel):
+//   out[(r P + i) 1600 + j] = XOR_{d < 32} lut[d][v_d],  P = 2^pshift (1 or 16),
+// bit t of v_d the bit at position j of instance P (256 r + 8 d + t) + i of the source words
+// (word `blk stride + offset + j` of block blk, zero from block `blocks` on), lut from
+// keccak_gkr_lut. P = 1: a layer's table (source: its linear image, keccak_gkr_linear) or the
+// top layer's groups (source: the trace); P = 16: the input layer's packs (source: the trace).
+// Workgroup (r P + i) 5 + part: positions 320 part .. 320 part + 319, one per invocation.
 
 layout(local_size_x = 320, local_size_y = 1, local_size_z = 1) in;
 
-layout(std430, set = 0, binding = 0) readonly buffer Trace { uint64_t trace[]; };
+layout(std430, set = 0, binding = 0) readonly buffer Src { uint64_t src[]; };
 layout(std430, set = 0, binding = 1) readonly buffer Lut { uint lut[]; };
-layout(std430, set = 0, binding = 2) readonly buffer Consts { uint consts[]; };
-layout(std430, set = 0, binding = 3) writeonly buffer Out { uint out_w[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Out { uint out_w[]; };
 
 layout(push_constant) uniform Push {
-    uint layers;
-    uint layer;
+    uint stride;
+    uint offset;
+    uint pshift;
+    uint blocks;
 } pc;
 
-#include "include/keccak_gkr.glsl"
+uint64_t word(uint blk, uint j) {
+    return blk < pc.blocks ? src[blk * pc.stride + pc.offset + j] : 0ul;
+}
+
+// Bits 0, 16, 32 and 48 of w to bits 0..3.
+uint gather4(uint64_t w) {
+    uint lo = uint(w);
+    uint hi = uint(w >> 32u);
+    return (lo & 1u) | ((lo >> 15u) & 2u) | ((hi & 1u) << 2u) | ((hi >> 13u) & 8u);
+}
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
-    uint g = gl_WorkGroupID.x / 5u;
-    uint part = gl_WorkGroupID.x - 5u * g;
-    uint blk0 = 4u * g;
-    kg_parities(blk0, pc.layers, pc.layer, tid, 320u);
-    barrier();
+    uint row = gl_WorkGroupID.x / 5u;
+    uint part = gl_WorkGroupID.x - 5u * row;
+    uint i = row & ((1u << pc.pshift) - 1u);
+    uint r = row >> pc.pshift;
     uint j = 320u * part + tid;
     uint acc[10];
     [[unroll]] for (uint w = 0u; w < 10u; ++w) {
         acc[w] = 0u;
     }
-    for (uint b = 0u; b < 4u; ++b) {
-        uint64_t u = kg_u(blk0, b, pc.layers, pc.layer, j);
-        for (uint byte = 0u; byte < 8u; ++byte) {
-            uint v = uint(u >> (8u * byte)) & 255u;
-            uint row = ((8u * b + byte) * 256u + v) * 10u;
+    if (pc.pshift == 0u) {
+        for (uint b = 0u; b < 4u; ++b) {
+            uint64_t u = word(4u * r + b, j);
+            for (uint byte = 0u; byte < 8u; ++byte) {
+                uint v = uint(u >> (8u * byte)) & 255u;
+                uint at = ((8u * b + byte) * 256u + v) * 10u;
+                [[unroll]] for (uint w = 0u; w < 10u; ++w) {
+                    acc[w] ^= lut[at + w];
+                }
+            }
+        }
+    } else {
+        // Instance 16 (256 r + 8 d + t) + i is bit 16 (t % 4) + i of block 64 r + 2 d + t / 4.
+        for (uint d = 0u; d < 32u; ++d) {
+            uint blk = 64u * r + 2u * d;
+            uint v = gather4(word(blk, j) >> i) | (gather4(word(blk + 1u, j) >> i) << 4u);
+            uint at = (d * 256u + v) * 10u;
             [[unroll]] for (uint w = 0u; w < 10u; ++w) {
-                acc[w] ^= lut[row + w];
+                acc[w] ^= lut[at + w];
             }
         }
     }
-    uint o = (g * 1600u + j) * 10u;
+    uint o = (row * 1600u + j) * 10u;
     [[unroll]] for (uint w = 0u; w < 10u; ++w) {
         out_w[o + w] = acc[w];
     }
