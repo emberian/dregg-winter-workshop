@@ -207,13 +207,43 @@ def splitOn (sep : Bytes) : Bytes → Option (Bytes × Bytes)
 /-- ASCII lowercase. -/
 def lower (b : Bytes) : Bytes := b.map fun c => if 65 ≤ c ∧ c ≤ 90 then c + 32 else c
 
-/-- Lines separated by CRLF. -/
-def crlfLines (b : Bytes) (fuel : Nat) : List Bytes :=
-  match fuel with
-  | 0 => [b]
-  | f + 1 => match splitOn [13, 10] b with
-    | some (l, rest) => l :: crlfLines rest f
-    | none => [b]
+/-- RFC 9110 §5.6.2 `tchar`: a byte of a field name. -/
+def isTchar (c : Nat) : Bool :=
+  (48 ≤ c && c ≤ 57) || (65 ≤ c && c ≤ 90) || (94 ≤ c && c ≤ 122) || c == 33 ||
+    (35 ≤ c && c ≤ 39) || c == 42 || c == 43 || c == 45 || c == 46 || c == 124 || c == 126
+
+/-- Printable ASCII or space: a byte of a field value or of a reason phrase. -/
+def isPrint (c : Nat) : Bool := 32 ≤ c && c ≤ 126
+
+/-- RFC 9112 §4 status line `HTTP/1.1 SP 3DIGIT SP reason-phrase`: its status code. -/
+def readStatus (l : Bytes) : Option Nat :=
+  if l.take 9 = ascii "HTTP/1.1 " then
+    match l.drop 9 with
+    | a :: b :: c :: 32 :: reason =>
+      if (48 ≤ a ∧ a ≤ 57) ∧ (48 ≤ b ∧ b ≤ 57) ∧ (48 ≤ c ∧ c ≤ 57) ∧ reason.all isPrint = true then
+        some ((a - 48) * 100 + (b - 48) * 10 + (c - 48))
+      else none
+    | _ => none
+  else none
+
+/-- RFC 9112 §5 field line in the one form read here, `field-name ":" SP field-value`: the name
+a token (so the first colon of the line ends it), the value printable ASCII and spaces. A line
+with a bare CR or LF, whitespace before the colon, or a folded value is not a field line. -/
+def readHeader (l : Bytes) : Option (Bytes × Bytes) := do
+  let (n, v) ← splitOn (ascii ": ") l
+  if n ≠ [] ∧ n.all isTchar = true ∧ v.all isPrint = true then some (n, v) else none
+
+/-- The field lines up to the empty line that ends the head (RFC 9112 §2.1), and what follows
+that line. -/
+def readHeaders : Nat → Bytes → Option (List (Bytes × Bytes) × Bytes)
+  | 0, _ => none
+  | fuel + 1, b => do
+    let (l, rest) ← splitOn [13, 10] b
+    if l = [] then some ([], rest)
+    else
+      let h ← readHeader l
+      let (hs, body) ← readHeaders fuel rest
+      some (h :: hs, body)
 
 /-- Hex value of a chunk size. -/
 def hexNat (b : Bytes) : Option Nat :=
@@ -234,31 +264,59 @@ def dechunk : Nat → Bytes → Option Bytes
     else if rest.length < n + 2 ∨ slice rest n 2 ≠ [13, 10] then none
     else (dechunk fuel (rest.drop (n + 2))).map (rest.take n ++ ·)
 
-/-- A whole HTTP/1.1 response and nothing after it: status line, header lines, a blank line,
-the body framed by `Transfer-Encoding: chunked` or by `Content-Length`. -/
-def readResponse (b : Bytes) : Option HttpResponse := do
-  let (head, rest) ← splitOn [13, 10, 13, 10] b
-  match crlfLines head head.length with
-  | [] => none
-  | statusLine :: headerLines =>
-    if slice statusLine 0 9 ≠ ascii "HTTP/1.1 " ∨ slice statusLine 12 1 ≠ [32] then none else
-    let status := (slice statusLine 9 3).foldl (fun acc c => acc * 10 + (c - 48)) 0
-    let headers ← headerLines.mapM fun l => do
-      let (n, v) ← splitOn (ascii ": ") l
-      some (n, v)
-    let find (name : String) := (headers.find? fun h => lower h.1 = ascii name).map (·.2)
-    let body ← match find "transfer-encoding", find "content-length" with
-      | some te, none => if lower te = ascii "chunked" then dechunk (rest.length + 1) rest else none
-      | none, some cl =>
-        if decimal rest.length = cl then some rest else none
-      | _, _ => none
-    some { status, headers, body }
+/-- A whole HTTP/1.1 response and nothing after it, read line by line as RFC 9112 §2.2 says: the
+status line, the field lines, the empty line, then the body framed by `Transfer-Encoding: chunked`
+or by `Content-Length` (one of them; the first field of that name decides).
 
-/-- Server-sent events (the WHATWG `text/event-stream` format, LF line ends): the `data`
-payload of every event, in order. -/
-def sseData (b : Bytes) : List Bytes :=
-  let lines := (b.splitOn 10)
-  lines.filterMap fun l => if slice l 0 6 = ascii "data: " then some (l.drop 6) else none
+The reading is strict where RFC 9112 lets recipients differ: lines end in CRLF only, a field name
+is a token followed by `": "`, values and the reason phrase are printable ASCII, the status code is
+three digits, and the framing is exactly `chunked` or a canonical decimal length. A response this
+function accepts is read the same way by every recipient that follows the RFC; one it refuses has
+no witnessed call. -/
+def readResponse (b : Bytes) : Option HttpResponse := do
+  let (statusLine, rest) ← splitOn [13, 10] b
+  let status ← readStatus statusLine
+  let (headers, rest) ← readHeaders (rest.length + 1) rest
+  let find (name : String) := (headers.find? fun h => lower h.1 = ascii name).map (·.2)
+  let body ← match find "transfer-encoding", find "content-length" with
+    | some te, none => if lower te = ascii "chunked" then dechunk (rest.length + 1) rest else none
+    | none, some cl =>
+      if decimal rest.length = cl then some rest else none
+    | _, _ => none
+  some { status, headers, body }
+
+/-- The lines of a text every line of which is ended by LF. -/
+def lfLines : Nat → Bytes → Option (List Bytes)
+  | 0, _ => none
+  | _ + 1, [] => some []
+  | fuel + 1, b :: r => do
+    let (l, rest) ← splitOn [10] (b :: r)
+    (lfLines fuel rest).map (l :: ·)
+
+/-- A line whose field name is `data` in the WHATWG event-stream format: `data` alone, or
+`data:` and a value. -/
+def isDataField (l : Bytes) : Bool := l == ascii "data" || l.take 5 == ascii "data:"
+
+/-- The data of the events in a list of lines, in order. `pend` says the event being read has
+its data line. An empty line ends an event; a `data` line must be `data: ` and a value, and be
+the event's only one; other lines (`event:`, `id:`, `retry:`, comments) carry no data; the last
+event with data must be ended by its empty line. -/
+def sseGo : Bool → List Bytes → Option (List Bytes)
+  | pend, [] => if pend then none else some []
+  | pend, l :: ls =>
+    if l = [] then sseGo false ls
+    else if isDataField l then
+      if l.take 6 = ascii "data: " ∧ pend = false then (sseGo true ls).map (l.drop 6 :: ·) else none
+    else sseGo pend ls
+
+/-- Server-sent events (the WHATWG `text/event-stream` format): the data of every event, in
+order, for a stream in the form where that format has one reading and each event's data is one
+line: LF line ends and no CR, no leading byte-order mark, one `data: ` line an event, every event
+with data ended by an empty line. On such a stream the WHATWG interpretation dispatches exactly
+these data strings; a stream outside the form is refused. -/
+def sseData (b : Bytes) : Option (List Bytes) :=
+  if 13 ∈ b ∨ b.take 3 = [239, 187, 191] then none
+  else (lfLines (b.length + 1) b).bind (sseGo false)
 
 /-! ## 5. Reading the response and revealing parts of it -/
 
@@ -274,7 +332,7 @@ inductive ResponseForm where
 def responseView : ResponseForm → Bytes → Option JVal
   | .json, body => parse body
   | .eventStream, body =>
-    ((sseData body).mapM parse).map fun vs => .arr (vs.foldr .cons .nil)
+    ((sseData body).bind fun ds => ds.mapM parse).map fun vs => .arr (vs.foldr .cons .nil)
 
 /-- One step of a path into a document. -/
 inductive PathSeg where
@@ -299,13 +357,36 @@ def JVal.at? : JVal → List PathSeg → Option JVal
   | .arr xs, .idx i :: p => (xs.get? i).bind (·.at? p)
   | _, _ => none
 
+/-- The value `p` leads to in the first element of an array where it leads to one. -/
+def JList.firstAt (p : List PathSeg) : JList → Option JVal
+  | .nil => none
+  | .cons v rest => match v.at? p with
+    | some x => some x
+    | none => rest.firstAt p
+
+/-- The strings `p` leads to in the elements of an array, in order, concatenated; an element
+where `p` leads to no string adds nothing. -/
+def JList.textAt (p : List PathSeg) : JList → Bytes
+  | .nil => []
+  | .cons v rest => (match v.at? p with
+    | some (.str s) => s
+    | _ => []) ++ rest.textAt p
+
 /-- What the certificate says about one part of the response. -/
 inductive Reveal where
   /-- The value at `path` is `v`, shown. -/
   | shown (path : List PathSeg) (v : JVal)
-  /-- The value at `path` is hidden; its serialization is committed to `c`. A later call's
-  template can carry the same commitment for the hole it fills with this value. -/
+  /-- The value at `path` is hidden; its serialization is committed to `c`. -/
   | committed (path : List PathSeg) (c : Bytes)
+  /-- `arr` leads to an array (the event stream itself when `arr` is empty), and the first of
+  its elements where `each` leads to a value has `v` there, shown: a field one event of a
+  stream carries (`model`, `stop_reason`), without saying which event. -/
+  | shownFirst (arr each : List PathSeg) (v : JVal)
+  /-- `arr` leads to an array, and the strings `each` leads to in its elements, concatenated in
+  order, are a text that is hidden and committed to `c` exactly as a request hole commits its
+  value: the answer of a streamed call (the `text` of its deltas). A later call's template can
+  carry `c` for the hole it fills with that text. -/
+  | committedText (arr each : List PathSeg) (c : Bytes)
 
 /-! ## 6. The relation -/
 
@@ -374,6 +455,19 @@ def HoleAgrees (P : Primitives) (view : HoleView) (value salt : Bytes) : Prop :=
 def RevealHolds (P : Primitives) (doc : JVal) (salt : Bytes) : Reveal → Prop
   | .shown path v => doc.at? path = some v
   | .committed path c => ∃ v, doc.at? path = some v ∧ P.valueCommit salt (ser v) = c
+  | .shownFirst arr each v => ∃ xs, doc.at? arr = some (.arr xs) ∧ xs.firstAt each = some v
+  | .committedText arr each c => ∃ xs, doc.at? arr = some (.arr xs) ∧
+      HoleAgrees P (.committed c) (xs.textAt each) salt
+
+/-- **A committed answer fills a later hole.** The text a `committedText` reveal commits, with the
+reveal's salt, is a value a request hole committed to the same `c` accepts (`HoleAgrees`): the
+commitment of an answer in one call is the commitment of a hole in the next. -/
+theorem committedText_fills_hole (P : Primitives) (doc : JVal) (salt : Bytes)
+    (arr each : List PathSeg) (c : Bytes) (h : RevealHolds P doc salt (.committedText arr each c)) :
+    ∃ text, HoleAgrees P (.committed c) text salt ∧
+      ∃ xs, doc.at? arr = some (.arr xs) ∧ text = xs.textAt each := by
+  obtain ⟨xs, hx, hh⟩ := h
+  exact ⟨_, hh, xs, hx, rfl⟩
 
 /-- **The witnessed-call relation.** -/
 def Holds (P : Primitives) (inst : CallInstance) (w : CallWitness) : Prop :=
