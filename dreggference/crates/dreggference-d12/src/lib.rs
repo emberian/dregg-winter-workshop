@@ -29,6 +29,24 @@ unsafe extern "C" {
         lo: u64,
         hi: u64,
     ) -> u8;
+    #[allow(clippy::too_many_arguments)]
+    safe fn dww_d12_auction(
+        assets: u8,
+        nonzero: u8,
+        distinct: u8,
+        unspent: u8,
+        cms: u8,
+        same: u8,
+        leaves: u64,
+        cap: u64,
+        n: u64,
+        bal0: u64,
+        lo0: u64,
+        hi0: u64,
+        bal1: u64,
+        lo1: u64,
+        hi1: u64,
+    ) -> u8;
 }
 
 /// The kind of an append, as `D12Room.Facts` numbers it.
@@ -113,4 +131,46 @@ pub fn onward_change(balance: u64, amount: u64, cap: u64) -> Option<u64> {
 /// (zero when they need more than `cap`).
 pub fn reserved(cap: u64, tickets: u64) -> u64 {
     dww_d12_reserved(cap, tickets)
+}
+
+/// What the host computes about a funded auction's settlement before `D12Room.auction64`
+/// admits it: whether its two assets differ, whether its locks are nonzero, distinct and
+/// unconsumed, whether its commitments are nonzero and every note is of one of the two assets,
+/// and each asset's vault balance and credited total.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AuctionFacts {
+    pub assets: bool,
+    pub nonzero: bool,
+    pub distinct: bool,
+    pub unspent: bool,
+    pub cms: bool,
+    pub same: bool,
+    pub leaves: u64,
+    pub cap: u64,
+    pub n: u64,
+    pub balances: [u64; 2],
+    pub totals: [u128; 2],
+}
+
+/// `D12Room.auction64`, the admission of `D12Ledger.step` for a funded auction: zero admits,
+/// otherwise the first refused check.
+pub fn admit_auction(f: &AuctionFacts) -> u8 {
+    let b = u8::from;
+    dww_d12_auction(
+        b(f.assets),
+        b(f.nonzero),
+        b(f.distinct),
+        b(f.unspent),
+        b(f.cms),
+        b(f.same),
+        f.leaves,
+        f.cap,
+        f.n,
+        f.balances[0],
+        f.totals[0] as u64,
+        (f.totals[0] >> 64) as u64,
+        f.balances[1],
+        f.totals[1] as u64,
+        (f.totals[1] >> 64) as u64,
+    )
 }
