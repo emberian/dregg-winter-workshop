@@ -134,7 +134,7 @@ theorem worst_query {n m : Nat} (x y : Fin n → Bool)
   rw [List.length_finRange] at h
   omega
 
-theorem example_6554 (x y : Fin 6554 → Bool)
+example (x y : Fin 6554 → Bool)
     (bound : ((List.finRange 6554).filter (fun i => x i && y i)).length ≤ 1024) :
     2765 ≤ max ((List.finRange 6554).filter (fun i => !(x i))).length
                ((List.finRange 6554).filter (fun i => !(y i))).length :=
@@ -145,6 +145,5 @@ theorem example_6554 (x y : Fin 6554 → Bool)
 #print axioms common_center
 #print axioms packing
 #print axioms worst_query
-#print axioms example_6554
 
 end ClusterPacking

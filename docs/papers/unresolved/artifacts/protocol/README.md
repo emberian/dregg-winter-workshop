@@ -31,8 +31,8 @@ Sizes vary with proof openings. The runs used the same optimized test build
 on an Apple M2 Max with 96 GiB of memory. The second run invoked the compiled binary
 again. No network security, custody or external ledger is provided.
 
-`PermissionCircuit.lean` checks the finite parallel elimination rule and
-unit accounting against a semantic model. It does not import generated
+`PermissionCircuit.lean` checks the finite parallel elimination rule
+against a semantic model. It does not import generated
 constraints, prove the Rust lowering or audit the proof system. A supporting
 cycle can settle because each action permits simultaneous execution and
 is prefunded. A requirement for prior delivery would need a different rule.

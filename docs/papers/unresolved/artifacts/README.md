@@ -34,7 +34,7 @@ python3 -B docs/papers/unresolved/artifacts/check.py --root . --scipy
 |---|---|
 | Can owners wait until exit? | `DarkLadder` checks the reversible example and backing invariant. `dark-ladder.py` enumerates two successive exits. `claim_laws.py` compares full adaptive payout laws, including the zero versus 1/36 collision. |
 | Which guarantees precede a draw? | `tree_law.checks` compares adaptive transcript probabilities with direct tree enumeration. `claim_floor.exhaustive` checks 2,048 portfolios. The depth-18 sparse run is one seeded trace. |
-| When does a common plan exist? | `PrefixNet` and `CommonPlan` cover descending cuts, the full product of permissions and the shared-bit counterexample. `prefix_net.all_certificates` tries all 110,592 labelings of the tiny fixture family. `protocol/PermissionCircuit.lean` checks the Boolean dependency rule and unit accounting. |
+| When does a common plan exist? | `PrefixNet` and `CommonPlan` cover descending cuts, the full product of permissions and the shared-bit counterexample. `prefix_net.all_certificates` tries all 110,592 labelings of the tiny fixture family. `protocol/PermissionCircuit.lean` checks the Boolean dependency rule. |
 | What can a participant infer or choose? | `private-dispatch.dispatch` checks supplier marginals. `SlotPrivacy`, `SwitchChoice`, `ChoiceResource`, `ChoiceEffects` and `BranchRights` separate timing, coordination and preview rights. The Python checks enumerate small schedules, Boolean tables and finite coin constructions. |
 | Which labels suffice? | `OpenMarket`, `BonsaiContinuation`, `DecisionInterface`, `BoundedMenu` and `JointObservation` test replacement and observation criteria under their stated interfaces. |
 
