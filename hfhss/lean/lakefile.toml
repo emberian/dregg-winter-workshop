@@ -8,3 +8,7 @@ name = "Hfhss"
 [[require]]
 name = "dsig"
 path = "../../dsig-v2/lean"
+
+[[lean_exe]]
+name = "bonsai-audit-plan"
+root = "BonsaiAuditPlan"

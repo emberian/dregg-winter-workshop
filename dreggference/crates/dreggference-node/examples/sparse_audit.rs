@@ -369,7 +369,7 @@ fn replay_pins(m: &BonsaiGgufModel, p: &Pins, witness: Option<&Path>) -> ResultO
     );
     Ok(())
 }
-// A trusted verifier selects the plan with scripts/epoch27/audit-plan
+// A trusted verifier selects the plan with `lake exe bonsai-audit-plan` (hfhss/lean)
 // after fixing the roots. Never accept a provider-selected plan.
 fn screen(m: &BonsaiGgufModel, plan: &Hash, args: &[String]) -> ResultOf<()> {
     let [assignments, base] = args else {
