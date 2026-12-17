@@ -26,6 +26,12 @@ Batches also open in multi-round mode (`foldStep = 3`, `finalLog = 3`; Rust
 committed and folded three variables a round, each round in its own Merkle tree, until eight
 coefficients remain. Sending `g` in the clear would cost `2^(log_deg - 4)` scalars (eight
 megabytes at `log_deg = 22`) and as many multiplications in the verifier.
+
+The sidecar lays out every Lean-emitted circuit with these batch schedules, P-256's included: its
+one signature over the circle domain of `p256P` (`Dsig.Sidecar.P256`, Rust `p256.rs`) fills a
+block of `2^12` input slots, so it opens at `log_deg = 13` (`p256Batch80`, `p256Batch128`).
+`batch_schedules_checked_every_size` covers `p256P` at every size as it does the three
+elliptic-curve FFT primes.
 -/
 
 namespace Dsig.Crypto.EcfftSchedules
@@ -56,6 +62,11 @@ def everyday80Batch (p logDeg : Nat) (name : String) : CircleBaseFoldSchedule :=
 def standard128Batch (p logDeg : Nat) (name : String) : CircleBaseFoldSchedule :=
   { standard128Standalone with name := name, fieldP := p, logDeg := logDeg, logInvRate := 4, fold0 := 4, queries := 130, listM := 16, kRounds := 480, zeroChecks := 2 ^ 26, sLoNum := 1, sLoDen := 4, sHiNum := 1, sHiDen := 4, foldStep := 3, finalLog := 3 }
 
+/-- P-256's single signature in the sidecar (`Dsig.Sidecar.P256.circuit`, `lgStride 0 = 12`):
+the circle domain over `p256P` at `log_deg = 13`. -/
+def p256Batch80 : CircleBaseFoldSchedule := everyday80Batch Dsig.Emit.P256.p256P 13 "circle-p256-batch-everyday80"
+def p256Batch128 : CircleBaseFoldSchedule := standard128Batch Dsig.Emit.P256.p256P 13 "circle-p256-batch-standard128"
+
 def ed25519Single80 : CircleBaseFoldSchedule := everyday80 p25519 14 "ecfft25519-everyday80"
 def ed25519Single128 : CircleBaseFoldSchedule := standard128 p25519 14 "ecfft25519-standard128"
 def ed25519Batch80 : CircleBaseFoldSchedule := everyday80Batch p25519 22 "ecfft25519-batch-everyday80"
@@ -74,16 +85,16 @@ theorem schedules_checked :
   decide +kernel
 
 set_option exponentiation.threshold 4096 in
-/-- The batch schedules hold at every size the sidecar lays out, over each of the three primes:
+/-- The batch schedules hold at every size the sidecar lays out, over each of the four primes:
 `log_deg` 11 through 22 at `Everyday80` and 12 through 22 at `Standard128`, the ranges Rust's
 `CircleBaseFoldParams::validate` admits for them. -/
 theorem batch_schedules_checked_every_size :
     (List.range 12).all (fun i =>
       (everyday80Batch p25519 (11 + i) "").check && (everyday80Batch pSecp256k1 (11 + i) "").check &&
-      (everyday80Batch pBls381 (11 + i) "").check) = true ∧
+      (everyday80Batch pBls381 (11 + i) "").check && (everyday80Batch Dsig.Emit.P256.p256P (11 + i) "").check) = true ∧
     (List.range 11).all (fun i =>
       (standard128Batch p25519 (12 + i) "").check && (standard128Batch pSecp256k1 (12 + i) "").check &&
-      (standard128Batch pBls381 (12 + i) "").check) = true := by
+      (standard128Batch pBls381 (12 + i) "").check && (standard128Batch Dsig.Emit.P256.p256P (12 + i) "").check) = true := by
   decide +kernel
 
 /-- At `log_deg = 11` the `Standard128` batch has no room for its pads (`130 * 16 + 32 > 2^11`);
@@ -131,8 +142,25 @@ theorem bls381Batch128_qrom_sound (U : CircleUnmodelled)
     U.qrom bls381Batch128 64 ≤ Frac.twoNeg 128 :=
   circleBaseFold_qrom_sound U hJ hR hQ bls381Batch128 schedules_checked.2.2.2.2.2.2.2
 
+set_option exponentiation.threshold 4096 in
+theorem p256_batch_checked : p256Batch80.check = true ∧ p256Batch128.check = true := by
+  decide +kernel
+
+/-- `Everyday80` P-256 sidecar proofs (the passkey's): QROM error at most `2^-80` at
+`t = 2^40`, under the named hypotheses of `circleBaseFold_qrom_sound`. -/
+theorem p256Batch80_qrom_sound (U : CircleUnmodelled)
+    (hJ : CircleJohnsonHypothesis U) (hR : CircleRbrHypothesis U) (hQ : CircleQromHypothesis U) :
+    U.qrom p256Batch80 40 ≤ Frac.twoNeg 80 :=
+  circleBaseFold_qrom_sound U hJ hR hQ p256Batch80 p256_batch_checked.1
+
+/-- `Standard128` P-256 sidecar proofs: QROM error at most `2^-128` at `t = 2^64`. -/
+theorem p256Batch128_qrom_sound (U : CircleUnmodelled)
+    (hJ : CircleJohnsonHypothesis U) (hR : CircleRbrHypothesis U) (hQ : CircleQromHypothesis U) :
+    U.qrom p256Batch128 64 ≤ Frac.twoNeg 128 :=
+  circleBaseFold_qrom_sound U hJ hR hQ p256Batch128 p256_batch_checked.2
+
 def batchSchedules : List CircleBaseFoldSchedule :=
-  [ed25519Batch80, ed25519Batch128, bls381Batch80, bls381Batch128]
+  [ed25519Batch80, ed25519Batch128, bls381Batch80, bls381Batch128, p256Batch80, p256Batch128]
 
 /-! ### Pinned descriptors (checked byte-for-byte by Rust `tests/lean_concrete_security.rs`) -/
 
@@ -141,6 +169,8 @@ info: circle-p256 name=ecfft25519-batch-everyday80 profile=0 log_deg=22 log_inv_
 circle-p256 name=ecfft25519-batch-standard128 profile=1 log_deg=22 log_inv_rate=4 fold0=4 queries=130 grind=22 digest_bytes=50 salt_bytes=32 ext_deg=2 list_m=16 qrom_log_t=64 target_bits=128 fold_step=3 final_log=3 later_rounds=5
 circle-p256 name=ecfft-bls381-batch-everyday80 profile=0 log_deg=22 log_inv_rate=4 fold0=4 queries=101 grind=20 digest_bytes=32 salt_bytes=16 ext_deg=1 list_m=2 qrom_log_t=40 target_bits=80 fold_step=3 final_log=3 later_rounds=5
 circle-p256 name=ecfft-bls381-batch-standard128 profile=1 log_deg=22 log_inv_rate=4 fold0=4 queries=130 grind=22 digest_bytes=50 salt_bytes=32 ext_deg=2 list_m=16 qrom_log_t=64 target_bits=128 fold_step=3 final_log=3 later_rounds=5
+circle-p256 name=circle-p256-batch-everyday80 profile=0 log_deg=13 log_inv_rate=4 fold0=4 queries=101 grind=20 digest_bytes=32 salt_bytes=16 ext_deg=1 list_m=2 qrom_log_t=40 target_bits=80 fold_step=3 final_log=3 later_rounds=2
+circle-p256 name=circle-p256-batch-standard128 profile=1 log_deg=13 log_inv_rate=4 fold0=4 queries=130 grind=22 digest_bytes=50 salt_bytes=32 ext_deg=2 list_m=16 qrom_log_t=64 target_bits=128 fold_step=3 final_log=3 later_rounds=2
 -/
 #guard_msgs in
 #eval IO.println (String.intercalate "\n" (batchSchedules.map CircleBaseFoldSchedule.descriptor))
