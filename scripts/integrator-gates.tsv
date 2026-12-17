@@ -130,7 +130,7 @@ pyret-g5	dreggference-node	bin:buy-confidential	-	-	light	-	-
 pyret-g5	dreggference-node	example:private_step	-	delivery::tests	light	-	-
 pyret-g5	dreggference-sdk	example:private_purchase	-	tender::tests	light	-	-
 evmlift	dreggference-sdk	test:evm_weth9_transfer	-	weth9_transfer	light	-	--nocapture
-mesh-principals	dreggference-node	lib	-	open_agent::tests::mail_is_sealed_thought_about_paid_for_and_kept	light	-	--nocapture
+mesh-agent	dreggference-node	lib	-	open_agent::tests::mail_is_sealed_thought_about_paid_for_and_kept	light	-	--nocapture
 solcons	panzk-zkvm	test:solana_lattice_term	-	proves	light	-	--nocapture
 mesh-reach	dreggference-lease	bin:supervisor	-	sponsor_routes_need_the_fee_payer_signature_on_the_sponsor_port origins_are_exactly_what_a_browser_sends websocket_admission_origin_single_nonce_and_offer	light	-	-
 mesh-reach	dreggference-lease	bin:model-status	-	status_is_one_uncached_snapshot_per_connection	light	-	-
@@ -157,3 +157,5 @@ mesh-finality-bls	dreggference-sync-bls	lib	-	tests::	light	-	-
 pyret	dreggference-node	bin:dreggfi-devnetd	-	association_fixture	light	-	-
 mesh-retain	dreggference-node	test:pool5_ticket_driver	-	retained_ticket_through_118_and_onward_release_through_119_by_the_node_driver	heavy	DREGG_PROGRAM_SO=/tank/lanes/dww-integ/hand/mesh-ledger-2/deploy/dreggference_program.so DSIG_SOLANA_SBF_SO=/home/hbox/lanes/dww-integ/sbf/verifier-default/dsig_solana_sbf.so	--ignored --nocapture
 mesh-retain	dreggference-node	lib	-	chain::payword::	light	-	-
+mesh-agent	dreggference-node	lib	-	market_authority::tests open_agent::tests::a_thought_bought_as_an_open_run_is_the_episode_s_evidence	light	-	-
+mesh-agent	dregg-authmesh	lib	-	record::	light	-	-
