@@ -1,0 +1,455 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+import Dreggference.Evm.BlockLeaf
+
+/-!
+# One account's storage trie in a block's state circuit
+
+The touched slots of one account (and any untouched leaves the writes need opened beside them)
+are the leaves of an opened storage trie before the block (`StorS.tB`) and of one after it
+(`StorS.tA`), two shapes over the same holes; either may be the empty trie. `storW` hashes each
+leaf from its words (`BlockLeaf.slotLeafW`; a slot whose word is zero has no leaf and its word
+is checked zero), checks each touched slot's key is Keccak-256 of its slot word
+(`BlockLeaf.slotKeyCW`), and hashes both tries (`TrieOpen.OT.digW`), returning their roots.
+
+What the shape promises is checked on symbols (`StorS.ok`, with `TrieOpen.SymOk`): the slot
+writes in order take the trie before to the trie after, and each touched slot reads as its word
+says. `storW_sound`: for every accepted witness there are tries `SB` and `SA` with the two root
+words, `SB` opened as `BlockTrie.Opened` asks, reading every touched slot's word before, and the
+slot writes (each slot's word after, a zero word a removal) take `SB` to `SA`.
+-/
+
+namespace Dreggference.Evm.BlockStor
+open Jaune
+open Dreggference.Finality
+open Dreggference.Finality.History (Raw)
+open Dreggference.Evm.StateTrie Dreggference.Evm.TrieKeccak Dreggference.Evm.TrieCircuit
+open Dreggference.Evm.TrieKey Dreggference.Evm.TrieAcct Dreggference.Evm.StateHolds
+open Dreggference.Evm.TrieOpen Dreggference.Evm.BlockLeaf Dreggference.Evm.BlockTrie
+open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabGadgets Dsig.Compiler.SlabDsl
+open Dsig.Compiler.SlabKeccak
+set_option autoImplicit false
+
+/-! ## Shapes -/
+
+/-- The depth of leaf `i` in an opened trie. -/
+def depthIn (t : OT) (i : Nat) : Nat := ((t.paths.lookup i).getD []).length
+
+/-- The path below its place of the leaf with key `key`, numbered `i`. -/
+def pathIn (t : Option OT) (key : List (BitVec 64)) (i : Nat) : List Nat :=
+  (keyNibsOf key).drop (match t with | some t => depthIn t i | none => 0)
+
+/-- A tree that is opened and checks: its nodes long enough, its paths nibbles, its top not a
+hole, each of its leaves one of `ok`. -/
+def treeOk (t : Option OT) (ok : Nat → Bool) : Bool :=
+  match t with
+  | none => true
+  | some t => t.Ok && t.nibsB && !t.isHole && t.bots.all ok
+
+/-- A leaf of a storage trie: a touched slot (its slot word at input `o`, its word before at
+`o + 4` and after at `o + 8`, their minimal byte lengths `len`, `len'`, zero for a zero word), or
+a leaf opened beside them (`extra`: its word at `o + 4`, kept). Its key: four constant words. -/
+structure SlotS where
+  key : List (BitVec 64)
+  o : Nat
+  len : Nat
+  len' : Nat
+  extra : Bool
+  deriving Repr, Inhabited
+
+/-- One account's storage trie: before and after (`none`: the empty trie), the hole words from
+input `ho`, the leaves (bottom node `i` is slot `i`). -/
+structure StorS where
+  tB : Option OT
+  tA : Option OT
+  ho : Nat
+  slots : List SlotS
+
+def StorS.slot (T : StorS) (i : Nat) : SlotS := T.slots.getD i default
+
+def StorS.pB (T : StorS) (i : Nat) : List Nat := pathIn T.tB (T.slot i).key i
+def StorS.pA (T : StorS) (i : Nat) : List Nat := pathIn T.tA (T.slot i).key i
+
+/-- The touched slots, by number. -/
+def StorS.touched (T : StorS) : List Nat := (List.range T.slots.length).filter fun i => !(T.slot i).extra
+
+/-- The symbols: leaf `i`'s value before is the number `2 i`, after `2 i + 1` (kept: `2 i`). -/
+def StorS.lfB (T : StorS) (i : Nat) : Node := .leaf (T.pB i) (beBytes (2 * i))
+def StorS.lfA (T : StorS) (i : Nat) : Node :=
+  .leaf (T.pA i) (beBytes (if (T.slot i).extra then 2 * i else 2 * i + 1))
+
+def StorS.ws (T : StorS) : List (List Nat × Option Raw) :=
+  T.touched.map fun i => (keyNibsOf (T.slot i).key, if (T.slot i).len' = 0 then none else some (beBytes (2 * i + 1)))
+
+def StorS.reads (T : StorS) : List (List Nat × Option Raw) :=
+  T.touched.map fun i => (keyNibsOf (T.slot i).key, if (T.slot i).len = 0 then none else some (beBytes (2 * i)))
+
+/-- One leaf's checks. -/
+def SlotS.ok (S : SlotS) (pB pA : List Nat) : Bool :=
+  decide (S.key.length = 4) &&
+  (if S.extra then slotLeafOk pB S.len && slotLeafOk pA S.len
+   else (S.len == 0 || slotLeafOk pB S.len) && (S.len' == 0 || slotLeafOk pA S.len'))
+
+/-- What the shape promises, checked on the constants and on symbols. -/
+def StorS.ok (T : StorS) : Bool :=
+  (List.range T.slots.length).all (fun i => (T.slot i).ok (T.pB i) (T.pA i)) &&
+  treeOk T.tB (fun i => decide (i < T.slots.length) && ((T.slot i).extra || (T.slot i).len != 0)) &&
+  treeOk T.tA (fun i => decide (i < T.slots.length) && ((T.slot i).extra || (T.slot i).len' != 0)) &&
+  SymOk (optBuild symHole T.lfB T.tB) (optBuild symHole T.lfA T.tA) T.ws T.reads
+
+/-! ## The circuit -/
+
+/-- A slot's word as a leaf: a leaf of `L` bytes at `p`, or zero when `L = 0` (no leaf; the
+digest returned is `dflt`, unused). -/
+def cellLeafW (p : List Nat) (L : Nat) (v : List WWord) (dflt : WVec 4) : SlabM (WVec 4) :=
+  if L = 0 then do
+    TxWords.eqW (linsOf v) zeros4
+    pure dflt
+  else slotLeafW p L v
+
+/-- The digest already computed, when the leaf is the same node again. -/
+def againW (same : Bool) (d : WVec 4) (m : SlabM (WVec 4)) : SlabM (WVec 4) := if same then pure d else m
+
+def slotW (T : StorS) (ins : List WWord) (dflt : WVec 4) (i : Nat) (S : SlotS) : SlabM (WVec 4 × WVec 4) :=
+  if S.extra then do
+    let dB ← slotLeafW (T.pB i) S.len (in4 ins (S.o + 4))
+    let dA ← againW (T.pA i == T.pB i) dB (slotLeafW (T.pA i) S.len (in4 ins (S.o + 4)))
+    pure (dB, dA)
+  else do
+    slotKeyCW (in4 ins S.o) S.key
+    let dB ← cellLeafW (T.pB i) S.len (in4 ins (S.o + 4)) dflt
+    let dA ← cellLeafW (T.pA i) S.len' (in4 ins (S.o + 8)) dflt
+    pure (dB, dA)
+
+def slotsW (T : StorS) (ins : List WWord) (dflt : WVec 4) : Nat → List SlotS → SlabM (List (WVec 4 × WVec 4))
+  | _, [] => pure []
+  | i, S :: Ss => do
+    let d ← slotW T ins dflt i S
+    let r ← slotsW T ins dflt (i + 1) Ss
+    pure (d :: r)
+
+def optDigW (t : Option OT) (sb : Nat) (bots : Nat → WVec 4) (er : WVec 4) : SlabM (WVec 4) :=
+  match t with
+  | none => pure er
+  | some t => t.digW sb bots
+
+/-- The first word of input `o`. -/
+def baseOf (ins : List WWord) (o : Nat) : Nat := ((ins.drop o).headD default).idx
+
+/-- The storage trie's roots before and after. `er` holds Keccak-256 of `0x80`, the empty trie's
+root. -/
+def storW (T : StorS) (ins : List WWord) (er : WVec 4) : SlabM (WVec 4 × WVec 4) := do
+  let r ← slotsW T ins er 0 T.slots
+  let rB ← optDigW T.tB (baseOf ins T.ho) (fun i => ((r[i]?).map (·.1)).getD er) er
+  let rA ← optDigW T.tA (baseOf ins T.ho) (fun i => ((r[i]?).map (·.2)).getD er) er
+  pure (rB, rA)
+
+theorem cellLeafW_noPub (p : List Nat) (L : Nat) (v : List WWord) (dflt : WVec 4) :
+    Sym.NoPub (cellLeafW p L v dflt) := by
+  unfold cellLeafW; split
+  · exact Sym.NoPub.bind (TxWords.eqW_noPub _ _) fun _ => Sym.NoPub.pure _
+  · exact slotLeafW_noPub _ _ _
+
+theorem slotW_noPub (T : StorS) (ins : List WWord) (dflt : WVec 4) (i : Nat) (S : SlotS) :
+    Sym.NoPub (slotW T ins dflt i S) := by
+  unfold slotW; split
+  · refine Sym.NoPub.bind (slotLeafW_noPub _ _ _) fun _ => Sym.NoPub.bind ?_ fun _ => Sym.NoPub.pure _
+    unfold againW; split
+    · exact Sym.NoPub.pure _
+    · exact slotLeafW_noPub _ _ _
+  · exact Sym.NoPub.bind (slotKeyCW_noPub _ _) fun _ => Sym.NoPub.bind (cellLeafW_noPub _ _ _ _) fun _ =>
+      Sym.NoPub.bind (cellLeafW_noPub _ _ _ _) fun _ => Sym.NoPub.pure _
+
+theorem slotsW_noPub (T : StorS) (ins : List WWord) (dflt : WVec 4) : ∀ (i : Nat) (Ss : List SlotS),
+    Sym.NoPub (slotsW T ins dflt i Ss)
+  | _, [] => Sym.NoPub.pure _
+  | i, _ :: Ss => Sym.NoPub.bind (slotW_noPub _ _ _ _ _) fun _ =>
+      Sym.NoPub.bind (slotsW_noPub T ins dflt (i + 1) Ss) fun _ => Sym.NoPub.pure _
+
+theorem optDigW_noPub (t : Option OT) (sb : Nat) (bots : Nat → WVec 4) (er : WVec 4) :
+    Sym.NoPub (optDigW t sb bots er) := by
+  cases t with
+  | none => exact Sym.NoPub.pure _
+  | some t => exact OT.digW_noPub sb bots t
+
+theorem storW_noPub (T : StorS) (ins : List WWord) (er : WVec 4) : Sym.NoPub (storW T ins er) :=
+  Sym.NoPub.bind (slotsW_noPub _ _ _ _ _) fun _ => Sym.NoPub.bind (optDigW_noPub _ _ _ _) fun _ =>
+    Sym.NoPub.bind (optDigW_noPub _ _ _ _) fun _ => Sym.NoPub.pure _
+
+/-! ## Soundness of the leaves -/
+
+/-- A slot's word before and after, and its value bytes. -/
+def SlotS.vB (w : Nat → BitVec 64) (ins : List WWord) (S : SlotS) : Nat := valOf w (in4 ins (S.o + 4))
+def SlotS.vA (w : Nat → BitVec 64) (ins : List WWord) (S : SlotS) : Nat :=
+  if S.extra then S.vB w ins else valOf w (in4 ins (S.o + 8))
+
+theorem cellLeafW_sound (w : Nat → BitVec 64) (p : List Nat) (L : Nat) (v : List WWord) (dflt : WVec 4)
+    (hv : v.length = 4) (hok : L = 0 ∨ slotLeafOk p L = true) :
+    SlabSound w (cellLeafW p L v dflt) (fun d => (L = 0 ↔ valOf w v = 0) ∧
+      (L ≠ 0 → Hashed w d (.leaf p (rlpBytes (beBytes (valOf w v)))))) := by
+  unfold cellLeafW
+  split
+  · next hL =>
+    apply (TxWords.eqW_sound w _ _ (by simp [linsOf, hv, zeros4])).step; intro _ h
+    rw [linsVal_zeros4] at h
+    exact SlabSound.pure w _ ⟨⟨fun _ => h, fun _ => hL⟩, fun h' => absurd hL h'⟩
+  · next hL =>
+    have hok' : slotLeafOk p L = true := by rcases hok with h | h; exact absurd h hL; exact h
+    exact (slotLeafW_sound w p L v hv hok').weaken fun d h => ⟨⟨fun h0 => absurd h0 hL, fun h0 => absurd h0 h.1⟩,
+      fun _ => h.2⟩
+
+/-- What one slot's piece says. -/
+def SlotFacts (w : Nat → BitVec 64) (T : StorS) (ins : List WWord) (i : Nat) (S : SlotS) (d : WVec 4 × WVec 4) : Prop :=
+  (S.extra = true → Hashed w d.1 (.leaf (T.pB i) (rlpBytes (beBytes (S.vB w ins)))) ∧
+    Hashed w d.2 (.leaf (T.pA i) (rlpBytes (beBytes (S.vA w ins))))) ∧
+  (S.extra = false → slotKey (slotOf w (in4 ins S.o)).toNat = keyNibsOf S.key ∧
+    (S.len = 0 ↔ S.vB w ins = 0) ∧ (S.len ≠ 0 → Hashed w d.1 (.leaf (T.pB i) (rlpBytes (beBytes (S.vB w ins))))) ∧
+    (S.len' = 0 ↔ S.vA w ins = 0) ∧ (S.len' ≠ 0 → Hashed w d.2 (.leaf (T.pA i) (rlpBytes (beBytes (S.vA w ins))))))
+
+theorem slotW_sound (w : Nat → BitVec 64) (T : StorS) (ins : List WWord) (dflt : WVec 4) (i : Nat) (S : SlotS)
+    (hS : S.ok (T.pB i) (T.pA i) = true) :
+    SlabSound w (slotW T ins dflt i S) (fun d => SlotFacts w T ins i S d) := by
+  simp only [SlotS.ok, Bool.and_eq_true, decide_eq_true_eq] at hS
+  obtain ⟨hk, hS⟩ := hS
+  unfold slotW
+  cases hx : S.extra
+  · simp only [hx, Bool.false_eq_true, ite_false, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at hS ⊢
+    apply (slotKeyCW_sound w _ _ (in4_length _ _) hk).step; intro _ hkey
+    apply (cellLeafW_sound w _ _ _ dflt (in4_length _ _) hS.1).step; intro dB hB
+    apply (cellLeafW_sound w _ _ _ dflt (in4_length _ _) hS.2).step; intro dA hA
+    refine SlabSound.pure w _ ⟨(fun h => by rw [hx] at h; cases h), fun _ => ?_⟩
+    simp only [SlotS.vB, SlotS.vA, hx, Bool.false_eq_true, ite_false]
+    exact ⟨hkey, hB.1, hB.2, hA.1, hA.2⟩
+  · simp only [hx, ite_true, Bool.and_eq_true] at hS ⊢
+    apply (slotLeafW_sound w _ _ _ (in4_length _ _) hS.1).step; intro dB hB
+    have hvA : S.vA w ins = S.vB w ins := by simp [SlotS.vA, hx]
+    unfold againW
+    split
+    · next he =>
+      have he : T.pA i = T.pB i := by simpa using he
+      apply (SlabSound.pure w dB (P := fun d => d = dB) rfl).step; intro dA hdA; subst hdA
+      refine SlabSound.pure w _ ⟨fun _ => ⟨hB.2, ?_⟩, (fun h => by rw [hx] at h; cases h)⟩
+      show Hashed w dA _
+      rw [hvA, he]; exact hB.2
+    · apply (slotLeafW_sound w _ _ _ (in4_length _ _) hS.2).step; intro dA hA
+      refine SlabSound.pure w _ ⟨fun _ => ⟨hB.2, ?_⟩, (fun h => by rw [hx] at h; cases h)⟩
+      show Hashed w dA _
+      rw [hvA]; exact hA.2
+
+theorem slotsW_sound (w : Nat → BitVec 64) (T : StorS) (ins : List WWord) (dflt : WVec 4) :
+    ∀ (i : Nat) (Ss : List SlotS), (∀ (k : Nat) (S : SlotS), Ss[k]? = some S → S.ok (T.pB (i + k)) (T.pA (i + k)) = true) →
+      SlabSound w (slotsW T ins dflt i Ss) (fun r => r.length = Ss.length ∧
+        ∀ (k : Nat) (S : SlotS) (d : WVec 4 × WVec 4), Ss[k]? = some S → r[k]? = some d →
+          SlotFacts w T ins (i + k) S d)
+  | _, [], _ => SlabSound.pure w _ ⟨rfl, fun _ _ _ h => by simp at h⟩
+  | i, S :: Ss, hS => by
+    unfold slotsW
+    apply (slotW_sound w T ins dflt i S (by simpa using hS 0 S rfl)).step; intro d hd
+    apply (slotsW_sound w T ins dflt (i + 1) Ss (fun k S' h => by
+      have := hS (k + 1) S' (by simpa using h); rwa [show i + (k + 1) = i + 1 + k by omega] at this)).step
+    intro r ⟨hl, hr⟩
+    refine SlabSound.pure w _ ⟨by simp [hl], fun k S' d' h1 h2 => ?_⟩
+    cases k with
+    | zero => simp at h1 h2; subst h1; subst h2; simpa using hd
+    | succ k =>
+      have := hr k S' d' (by simpa using h1) (by simpa using h2)
+      rwa [show i + 1 + k = i + (k + 1) by omega] at this
+
+#assert_std_axioms slotsW_sound
+
+/-! ## The storage trie -/
+
+/-- The touched slots as the log names them: slot, word before, word after. -/
+def slotsLog (w : Nat → BitVec 64) (T : StorS) (ins : List WWord) : List (U256 × Nat × Nat) :=
+  T.touched.map fun i => (slotOf w (in4 ins (T.slot i).o), (T.slot i).vB w ins, (T.slot i).vA w ins)
+
+/-- Leaf `i` before and after, its value the RLP string of its word. -/
+def StorS.lfBR (w : Nat → BitVec 64) (T : StorS) (ins : List WWord) (i : Nat) : Node :=
+  .leaf (T.pB i) (rlpBytes (beBytes ((T.slot i).vB w ins)))
+def StorS.lfAR (w : Nat → BitVec 64) (T : StorS) (ins : List WWord) (i : Nat) : Node :=
+  .leaf (T.pA i) (rlpBytes (beBytes ((T.slot i).vA w ins)))
+
+/-- The storage tries the witness spells, before and after. -/
+def StorS.SB (w : Nat → BitVec 64) (T : StorS) (ins : List WWord) : Node :=
+  optBuild (holeRef w (baseOf ins T.ho)) (T.lfBR w ins) T.tB
+def StorS.SA (w : Nat → BitVec 64) (T : StorS) (ins : List WWord) : Node :=
+  optBuild (holeRef w (baseOf ins T.ho)) (T.lfAR w ins) T.tA
+
+/-- What an accepted storage piece says. -/
+def StorFacts (w : Nat → BitVec 64) (T : StorS) (ins : List WWord) (rB rA : WVec 4) : Prop :=
+  Wf true (T.SB w ins) ∧ (T.SB w ins).isStub = false ∧ rootOf (T.SB w ins) = wordBytes w rB.indices ∧
+    rootOf (T.SA w ins) = wordBytes w rA.indices ∧ (T.tB = none → T.SB w ins = .empty) ∧
+    (∀ e ∈ slotsLog w T ins, (T.SB w ins).get (slotKey e.1.toNat) = some (cell e.2.1)) ∧
+    setAll (T.SB w ins) ((slotsLog w T ins).map fun e => (slotKey e.1.toNat, cell e.2.2)) = some (T.SA w ins)
+
+theorem treeOk_some {t : OT} {ok : Nat → Bool} (h : treeOk (some t) ok = true) :
+    t.Ok = true ∧ t.NibsOk ∧ t.isHole = false ∧ ∀ i ∈ t.bots, ok i = true := by
+  simp only [treeOk, Bool.and_eq_true, Bool.not_eq_true', List.all_eq_true] at h
+  exact ⟨h.1.1.1, OT.nibsOk_of t h.1.1.2, h.1.2, h.2⟩
+
+/-- A tree's root words and node: digest of the node it spells, or the empty trie's root. -/
+theorem optDigW_sound (w : Nat → BitVec 64) (t : Option OT) (ok : Nat → Bool) (ht : treeOk t ok = true)
+    (sb : Nat) (bots : Nat → WVec 4) (er : WVec 4) (her : wordBytes w er.indices = kec [0x80]) (lf : Nat → Node)
+    (hb : ∀ i, ok i = true → Hashed w (bots i) (lf i)) :
+    SlabSound w (optDigW t sb bots er) (fun d => rootOf (optBuild (holeRef w sb) lf t) = wordBytes w d.indices) := by
+  cases t with
+  | none => exact SlabSound.pure w _ (by rw [her]; rfl)
+  | some t =>
+    obtain ⟨hok, _, hh, hbots⟩ := treeOk_some ht
+    refine (OT.digW_sound w sb bots lf t hok (fun i hi => hb i (hbots i hi))).weaken fun d h => ?_
+    exact (h.2 hh).1.symm
+
+/-- The value relabelling of a storage trie: symbol `2 i` is slot `i`'s word before, `2 i + 1`
+its word after, as the bytes a storage trie holds. -/
+def StorS.valOfSym (w : Nat → BitVec 64) (T : StorS) (ins : List WWord) (r : Raw) : Raw :=
+  let k := Osaka.big r
+  rlpBytes (beBytes (if k % 2 = 0 then (T.slot (k / 2)).vB w ins else (T.slot (k / 2)).vA w ins))
+
+theorem valOfSym_B (w : Nat → BitVec 64) (T : StorS) (ins : List WWord) (i : Nat) :
+    T.valOfSym w ins (beBytes (2 * i)) = rlpBytes (beBytes ((T.slot i).vB w ins)) := by
+  simp [StorS.valOfSym, big_beBytes]
+
+theorem valOfSym_A (w : Nat → BitVec 64) (T : StorS) (ins : List WWord) (i : Nat) :
+    T.valOfSym w ins (beBytes (2 * i + 1)) = rlpBytes (beBytes ((T.slot i).vA w ins)) := by
+  simp only [StorS.valOfSym, big_beBytes]
+  rw [if_neg (by omega), show (2 * i + 1) / 2 = i by omega]
+
+theorem cell_of (v : Nat) (L : Nat) (h : L = 0 ↔ v = 0) :
+    (if L = 0 then none else some (rlpBytes (beBytes v))) = cell v := by
+  unfold cell; by_cases hL : L = 0
+  · rw [if_pos hL, if_pos (h.mp hL)]
+  · rw [if_neg hL, if_neg (fun h0 => hL (h.mpr h0))]
+
+theorem touched_lt {T : StorS} {i : Nat} (h : i ∈ T.touched) : i < T.slots.length ∧ (T.slot i).extra = false := by
+  simp only [StorS.touched, List.mem_filter, List.mem_range, Bool.not_eq_true'] at h
+  exact h
+
+/-- **One account's storage trie.** Every accepted witness of `storW T ins er`, whose shape
+checks (`T.ok`, which the emitter evaluates) and where `er` holds Keccak-256 of `0x80`, gives
+tries `SB` (opened, `Wf true`, not a stub, the empty trie when there is no tree before) and `SA`
+whose roots are the two words it returns, `SB` reading every touched slot's word before at the
+slot's key, and the slot writes of the words after, in order, taking `SB` to `SA`. -/
+theorem storW_sound (w : Nat → BitVec 64) (T : StorS) (hT : T.ok = true) (ins : List WWord) (er : WVec 4)
+    (her : wordBytes w er.indices = kec [0x80]) :
+    SlabSound w (storW T ins er) (fun r => StorFacts w T ins r.1 r.2) := by
+  simp only [StorS.ok, Bool.and_eq_true, List.all_eq_true, List.mem_range] at hT
+  obtain ⟨⟨⟨hslots, htB⟩, htA⟩, hsym⟩ := hT
+  unfold storW
+  apply (slotsW_sound w T ins er 0 T.slots (fun k S h => by
+    have hk : k < T.slots.length := (List.getElem?_eq_some_iff.mp h).1
+    have hS : T.slot k = S := by simp [StorS.slot, List.getD_eq_getElem?_getD, h]
+    simpa [hS] using hslots k hk)).step
+  intro r ⟨hrl, hr⟩
+  -- each slot's facts by number
+  have hfact : ∀ i, i < T.slots.length → ∃ d, r[i]? = some d ∧ SlotFacts w T ins i (T.slot i) d := by
+    intro i hi
+    obtain ⟨d, hd⟩ : ∃ d, r[i]? = some d := ⟨_, List.getElem?_eq_getElem (by omega)⟩
+    refine ⟨d, hd, ?_⟩
+    have h1 : T.slots[i]? = some (T.slot i) := by simp [StorS.slot, List.getD_eq_getElem?_getD, hi]
+    simpa using hr i (T.slot i) d h1 hd
+  let lfB : Nat → Node := T.lfBR w ins
+  let lfA : Nat → Node := T.lfAR w ins
+  let sb := baseOf ins T.ho
+  apply (optDigW_sound w T.tB _ htB sb _ er her lfB (fun i hi => by
+    simp only [Bool.and_eq_true, decide_eq_true_eq, Bool.or_eq_true, bne_iff_ne, ne_eq] at hi
+    obtain ⟨d, hd, hf⟩ := hfact i hi.1
+    simp only [hd, Option.map_some, Option.getD_some]
+    cases hx : (T.slot i).extra
+    · exact (hf.2 hx).2.2.1 (by simpa [hx] using hi.2)
+    · exact (hf.1 hx).1)).step
+  intro rB hrB
+  apply (optDigW_sound w T.tA _ htA sb _ er her lfA (fun i hi => by
+    simp only [Bool.and_eq_true, decide_eq_true_eq, Bool.or_eq_true, bne_iff_ne, ne_eq] at hi
+    obtain ⟨d, hd, hf⟩ := hfact i hi.1
+    simp only [hd, Option.map_some, Option.getD_some]
+    cases hx : (T.slot i).extra
+    · exact (hf.2 hx).2.2.2.2 (by simpa [hx] using hi.2)
+    · exact (hf.1 hx).2)).step
+  intro rA hrA
+  apply SlabSound.pure
+  -- the relabelling
+  let f := T.valOfSym w ins
+  let g := holeOf w sb
+  have hrelB : relabel f g (optBuild symHole T.lfB T.tB) = optBuild (holeRef w sb) lfB T.tB := by
+    rw [relabel_optBuild]
+    congr 1
+    · funext h; exact holeOf_sym w sb h
+    · funext i; simp only [StorS.lfB, relabel, lfB, StorS.lfBR, f, valOfSym_B]
+  have hrelA : relabel f g (optBuild symHole T.lfA T.tA) = optBuild (holeRef w sb) lfA T.tA := by
+    rw [relabel_optBuild]
+    congr 1
+    · funext h; exact holeOf_sym w sb h
+    · funext i
+      simp only [StorS.lfA, relabel, lfA, StorS.lfAR]
+      cases hx : (T.slot i).extra
+      · simp only [Bool.false_eq_true, ite_false, f, valOfSym_A]
+      · simp only [ite_true, f, valOfSym_B]; simp [SlotS.vA, hx]
+  obtain ⟨hset, hget⟩ := symOk_transport f g hsym
+  rw [hrelB, hrelA] at hset
+  rw [hrelB] at hget
+  -- the slot keys and words
+  have hkey : ∀ i ∈ T.touched, keyNibsOf (T.slot i).key = slotKey (slotOf w (in4 ins (T.slot i).o)).toNat ∧
+      ((T.slot i).len = 0 ↔ (T.slot i).vB w ins = 0) ∧ ((T.slot i).len' = 0 ↔ (T.slot i).vA w ins = 0) := by
+    intro i hi
+    obtain ⟨hlt, hx⟩ := touched_lt hi
+    obtain ⟨d, _, hf⟩ := hfact i hlt
+    obtain ⟨h1, h2, _, h4, _⟩ := hf.2 hx
+    exact ⟨h1.symm, h2, h4⟩
+  refine ⟨?_, ?_, hrB, hrA, ?_, ?_, ?_⟩
+  · show Wf true (optBuild (holeRef w sb) lfB T.tB)
+    cases htb : T.tB with
+    | none => exact .empty true
+    | some t =>
+      rw [htb] at htB
+      obtain ⟨_, hn, _, hbots⟩ := treeOk_some htB
+      refine OT.wf_build _ lfB (holeRef_wf w sb) t hn fun i hi => .leaf ?_ ?_ ?_
+      · exact fun a ha => keyNibs_nibs _ a (List.mem_of_mem_drop ha)
+      · have hlt : i < T.slots.length := by
+          have := hbots i hi; simp only [Bool.and_eq_true, decide_eq_true_eq] at this; exact this.1
+        have hk4 : (T.slot i).key.length = 4 := by
+          have := hslots i hlt; simp only [SlotS.ok, Bool.and_eq_true, decide_eq_true_eq] at this; exact this.1
+        simp only [StorS.pB, pathIn]
+        rw [List.length_drop, keyNibsOf, keyNibs_length, flatMap_le8_length, hk4]
+        omega
+      · have := beBytes_length_le 32 ((T.slot i).vB w ins) (by
+          have := valOf_lt w (in4 ins ((T.slot i).o + 4)) (in4_length _ _); simpa [SlotS.vB] using this)
+        have h2 := rlpBytes_length_le (beBytes ((T.slot i).vB w ins)) (by omega)
+        omega
+  · show (optBuild (holeRef w sb) lfB T.tB).isStub = false
+    cases htb : T.tB with
+    | none => rfl
+    | some t =>
+      rw [htb] at htB
+      exact OT.build_not_stub _ lfB (fun _ => rfl) t (treeOk_some htB).2.2.1
+  · intro h; show optBuild (holeRef w sb) lfB T.tB = .empty; simp [h, optBuild]
+  · intro e he
+    obtain ⟨i, hi, rfl⟩ := List.mem_map.mp he
+    have hr := hget (keyNibsOf (T.slot i).key, if (T.slot i).len = 0 then none else some (beBytes (2 * i)))
+      (List.mem_map.mpr ⟨i, hi, rfl⟩)
+    obtain ⟨hk, hb, _⟩ := hkey i hi
+    rw [hk] at hr
+    show (optBuild (holeRef w sb) lfB T.tB).get _ = _
+    rw [hr]
+    congr 1
+    split
+    · next h0 => simp [cell, hb.mp h0]
+    · next h0 =>
+      simp only [Option.map_some, f, valOfSym_B]
+      exact cell_of _ _ hb ▸ by rw [if_neg h0]
+  · show setAll (optBuild (holeRef w sb) lfB T.tB) _ = some (optBuild (holeRef w sb) lfA T.tA)
+    rw [← hset]
+    congr 1
+    simp only [StorS.ws, slotsLog, List.map_map]
+    apply List.map_congr_left
+    intro i hi
+    obtain ⟨hk, _, ha⟩ := hkey i hi
+    simp only [Function.comp, hk]
+    congr 1
+    split
+    · next h0 => simp [cell, ha.mp h0]
+    · next h0 =>
+      simp only [Option.map_some, f, valOfSym_A]
+      exact cell_of _ _ ha ▸ by rw [if_neg h0]
+
+#assert_std_axioms storW_sound
+
+end Dreggference.Evm.BlockStor

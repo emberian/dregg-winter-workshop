@@ -14,14 +14,16 @@ the root after the block is computed by writing each touched key once.
 `store_eq` (`store k v` is `setKey k (cell v)`).
 
 **The log as the openings give it** (`AcctLog`): per touched account its address, its leaf
-before (nonce, balance, storage root, code hash; `none` when absent), its storage trie as opened
-(the touched slots' paths, stubs elsewhere), its touched slots with the word before and after,
-its nonce, balance and code hash after, and its storage trie after the slot writes. `before L`
-and `after L` are the log's entries as `BlockLog` keys. `Opened r0 P L`: `P` is the opened state
-trie with root `r0`, reading every touched account's leaf; each opened storage trie has the
-account's storage root and reads every touched slot's word. `Closed P P' L`: each storage trie
-after is its slot writes on the opened one, an account left empty has an empty storage trie
-after, and `P'` is `P` with every touched account's leaf after written (removed when empty).
+before (nonce, balance, storage root, code hash; `none` when absent), its touched slots with the
+word before and after, its nonce, balance and code hash after, and its storage trie as opened
+(the touched slots' paths, stubs elsewhere) with the trie after the slot writes, or `none` when
+no slot is touched and the storage is not opened (its root after is its root before:
+`rootAfter`). `before L` and `after L` are the log's entries as `BlockLog` keys.
+`Opened r0 P L`: `P` is the opened state trie with root `r0`, reading every touched account's
+leaf; each opened storage trie has the account's storage root and reads every touched slot's
+word. `Closed P P' L`: each opened storage trie after is its slot writes on the opened one, an
+account left empty has the empty storage root after, and `P'` is `P` with every touched
+account's leaf after written (removed when empty).
 
 `block_root`: for every parent state held by a trie with root `r0`, statements for every
 operation of the block body that fit the log, with `after` the log's last entries: `Block.runBody`
@@ -279,14 +281,13 @@ structure AcctLog where
   /-- Its leaf before the block: nonce, balance, storage root, code hash; `none` when the trie
   has no leaf at its key. -/
   pre : Option (Nat × Nat × Raw × Raw)
-  /-- Its storage trie as opened: the touched slots' paths, stubs elsewhere. -/
-  stor : Node
   /-- Its touched slots: the slot, its word before the block, its word after. -/
   slots : List (U256 × Nat × Nat)
   /-- Its nonce, balance and code hash after the block. -/
   post : AcctW
-  /-- Its storage trie after the slot writes. -/
-  stor' : Node
+  /-- Its storage trie as opened (the touched slots' paths, stubs elsewhere) and after the slot
+  writes; `none` when it is not opened, which needs no touched slot. -/
+  sto : Option (Node × Node)
 
 def AcctLog.preW (A : AcctLog) : AcctW :=
   match A.pre with
@@ -317,9 +318,30 @@ def after (L : List AcctLog) : List (Key × Val) := L.flatMap AcctLog.after
 def leafAfter (w : AcctW) (s' : Raw) : Option Raw :=
   if w = emptyW then none else some (acctVal w.nonce w.balance s' w.code)
 
+/-- The storage root after the block: the opened storage trie's after the slot writes, or the
+one before when it is not opened. -/
+def AcctLog.rootAfter (A : AcctLog) : Raw :=
+  match A.sto with
+  | some (_, S') => rootOf S'
+  | none => A.preRoot
+
 /-- The state trie's writes: one per touched account. -/
 def writesOf (L : List AcctLog) : List (List Nat × Option Raw) :=
-  L.map fun A => (addrKey A.addr, leafAfter A.post (rootOf A.stor'))
+  L.map fun A => (addrKey A.addr, leafAfter A.post A.rootAfter)
+
+/-- An opened storage trie with the account's storage root before, reading every touched
+slot's word; with none opened, no slot is touched. -/
+def StorOpened (A : AcctLog) : Prop :=
+  match A.sto with
+  | some (S, _) => Wf true S ∧ S.isStub = false ∧ rootOf S = A.preRoot ∧
+      ∀ e ∈ A.slots, S.get (slotKey e.1.toNat) = some (cell e.2.1)
+  | none => A.slots = []
+
+/-- The storage trie after is the slot writes on the opened one. -/
+def StorClosed (A : AcctLog) : Prop :=
+  match A.sto with
+  | some (S, S') => setAll S A.slotWrites = some S'
+  | none => True
 
 /-- **The openings before the block.** `P` is the opened state trie with root `r0` (stubs
 holding 32-byte digests off the touched paths); it reads every touched account's leaf (or its
@@ -332,17 +354,16 @@ structure Opened (r0 : Raw) (P : Node) (L : List AcctLog) : Prop where
   leaf : ∀ A ∈ L, P.get (addrKey A.addr) = some A.preLeaf
   small : ∀ A ∈ L, ∀ n b s c, A.pre = some (n, b, s, c) →
     n < 2 ^ 256 ∧ b < 2 ^ 256 ∧ s.length = 32 ∧ c.length = 32
-  swf : ∀ A ∈ L, Wf true A.stor ∧ A.stor.isStub = false ∧ rootOf A.stor = A.preRoot
-  sread : ∀ A ∈ L, ∀ e ∈ A.slots, A.stor.get (slotKey e.1.toNat) = some (cell e.2.1)
+  stor : ∀ A ∈ L, StorOpened A
   words : ∀ A ∈ L, ∀ e ∈ A.slots, e.2.1 < 2 ^ 256
   addrs : (L.map (·.addr)).Nodup
 
-/-- **The writes after the block.** Each account's storage trie after is its slot writes on the
+/-- **The writes after the block.** Each opened storage trie after is its slot writes on the
 opened one; an account left empty has the empty storage root after; `P'` is `P` with every
 touched account's leaf after written. -/
 structure Closed (P P' : Node) (L : List AcctLog) : Prop where
-  stor : ∀ A ∈ L, setAll A.stor A.slotWrites = some A.stor'
-  empty : ∀ A ∈ L, A.post = emptyW → rootOf A.stor' = rootOf .empty
+  stor : ∀ A ∈ L, StorClosed A
+  empty : ∀ A ∈ L, A.post = emptyW → A.rootAfter = rootOf .empty
   root : setAll P (writesOf L) = some P'
 
 /-! ## Reading the log -/
@@ -410,7 +431,7 @@ theorem lastW_slot_none (sl : List (U256 × Nat × Nat)) {k : List Nat} (hk : �
     exact hk e.1
 
 theorem lastW_writes : ∀ {L : List AcctLog} {A : AcctLog}, (L.map (·.addr)).Nodup → A ∈ L → ¬ Collision →
-    lastW (writesOf L) (addrKey A.addr) = some (leafAfter A.post (rootOf A.stor'))
+    lastW (writesOf L) (addrKey A.addr) = some (leafAfter A.post A.rootAfter)
   | [], _, _, hA, _ => absurd hA (by simp)
   | B :: L, A, hd, hA, hc => by
     simp only [List.map_cons, List.nodup_cons] at hd
@@ -421,7 +442,7 @@ theorem lastW_writes : ∀ {L : List AcctLog} {A : AcctLog}, (L.map (·.addr)).N
       · intro w hw
         obtain ⟨C, hC, rfl⟩ := List.mem_map.mp hw
         exact fun e => hd.1 (addrKey_inj e hc ▸ List.mem_map_of_mem hC)
-    · rw [show (L.map fun A => (addrKey A.addr, leafAfter A.post (rootOf A.stor'))) = writesOf L from rfl,
+    · rw [show (L.map fun A => (addrKey A.addr, leafAfter A.post A.rootAfter)) = writesOf L from rfl,
         lastW_writes hd.2 hA' hc]
       rfl
 
@@ -434,38 +455,41 @@ theorem lastW_writes_out {L : List AcctLog} {k : List Nat} (h : ∀ A ∈ L, add
 /-! ## The accounts before -/
 
 /-- What the openings say of a touched account of every parent state held by a trie with the
-opened root: its words before are the log's, and its storage is held by a trie the opened storage
-trie refines. -/
+opened root: its words before are the log's, its storage has the log's storage root before, and
+an opened storage trie refines a trie holding its storage. -/
 theorem acct_before {r0 : Raw} {P : Node} {L : List AcctLog} (ho : Opened r0 P L) {T0 : Node} {st : State}
     (hT0 : Holds T0 st) (href : Refines P T0) (hc : ¬ Collision) {A : AcctLog} (hA : A ∈ L) :
-    acctW (st.get A.addr) = A.preW ∧ ∃ S, StorageTrie S (st.get A.addr).storage ∧ Refines A.stor S := by
+    acctW (st.get A.addr) = A.preW ∧ StorageRootOf (st.get A.addr).storage A.preRoot ∧
+      ∀ S S', A.sto = some (S, S') → ∃ T, StorageTrie T (st.get A.addr).storage ∧ Refines S T := by
   have hg : T0.get (addrKey A.addr) = some A.preLeaf := refines_get href _ _ (ho.leaf A hA)
-  obtain ⟨hw, hsn, hsr⟩ := ho.swf A hA
-  have href_of : ∀ S, StorageTrie S (st.get A.addr).storage → rootOf S = A.preRoot →
-      ∃ S, StorageTrie S (st.get A.addr).storage ∧ Refines A.stor S := fun S hS hr => by
-    rcases refines_of_root hw (canonRoot_wf hS.1 (by decide) (storageTrie_vals hS)) hsn (hsr.trans hr.symm) with
-      h | h
-    · exact ⟨S, hS, h⟩
-    · exact absurd h hc
-  cases hpre : A.pre with
-  | none =>
-    have hl : A.preLeaf = none := by simp [AcctLog.preLeaf, hpre]
-    have he : (st.get A.addr).isEmpty := Decidable.byContradiction fun hne => by
-      obtain ⟨v, hv, _⟩ := hT0.2.2.1 _ hne
+  have hroot : acctW (st.get A.addr) = A.preW ∧ StorageRootOf (st.get A.addr).storage A.preRoot := by
+    cases hpre : A.pre with
+    | none =>
+      have hl : A.preLeaf = none := by simp [AcctLog.preLeaf, hpre]
+      have he : (st.get A.addr).isEmpty := Decidable.byContradiction fun hne => by
+        obtain ⟨v, hv, _⟩ := hT0.2.2.1 _ hne
+        rw [hg, hl] at hv; cases hv
+      refine ⟨by rw [(acctW_empty_iff hc).mp he]; simp [AcctLog.preW, hpre], ⟨_, (hT0.2.1 _ he).2, ?_⟩⟩
+      simp [AcctLog.preRoot, hpre]
+    | some f =>
+      obtain ⟨n, b, s, c⟩ := f
+      have hl : A.preLeaf = some (acctVal n b s c) := by simp [AcctLog.preLeaf, hpre]
+      obtain ⟨hn, hb, hs, hcl⟩ := ho.small A hA n b s c hpre
+      have hne : ¬ (st.get A.addr).isEmpty := fun he => by
+        rw [(hT0.2.1 _ he).1, hl] at hg; cases hg
+      obtain ⟨v, hv, hav⟩ := hT0.2.2.1 _ hne
       rw [hg, hl] at hv; cases hv
-    refine ⟨by rw [(acctW_empty_iff hc).mp he]; simp [AcctLog.preW, hpre], href_of _ (hT0.2.1 _ he).2 ?_⟩
-    simp [AcctLog.preRoot, hpre]
-  | some f =>
-    obtain ⟨n, b, s, c⟩ := f
-    have hl : A.preLeaf = some (acctVal n b s c) := by simp [AcctLog.preLeaf, hpre]
-    obtain ⟨hn, hb, hs, hcl⟩ := ho.small A hA n b s c hpre
-    have hne : ¬ (st.get A.addr).isEmpty := fun he => by
-      rw [(hT0.2.1 _ he).1, hl] at hg; cases hg
-    obtain ⟨v, hv, hav⟩ := hT0.2.2.1 _ hne
-    rw [hg, hl] at hv; cases hv
-    obtain ⟨e1, e2, ⟨S, hS, hSr⟩, e4⟩ := acctHeld_fields hn hb hs hcl hav
-    refine ⟨by simp [acctW, AcctLog.preW, hpre, e1, e2, e4], href_of S hS ?_⟩
-    simp [AcctLog.preRoot, hpre, hSr]
+      obtain ⟨e1, e2, hS, e4⟩ := acctHeld_fields hn hb hs hcl hav
+      exact ⟨by simp [acctW, AcctLog.preW, hpre, e1, e2, e4], by simpa [AcctLog.preRoot, hpre] using hS⟩
+  refine ⟨hroot.1, hroot.2, fun S S' hsto => ?_⟩
+  have hso := ho.stor A hA
+  simp only [StorOpened, hsto] at hso
+  obtain ⟨hw, hsn, hsr, _⟩ := hso
+  obtain ⟨T, hT, hrT⟩ := hroot.2
+  rcases refines_of_root hw (canonRoot_wf hT.1 (by decide) (storageTrie_vals hT)) hsn (hsr.trans hrT.symm) with
+    h | h
+  · exact ⟨T, hT, h⟩
+  · exact absurd h hc
 
 /-- Every parent state held by a trie with the opened root agrees with the log's `before`
 entries. -/
@@ -474,15 +498,22 @@ theorem before_agrees {r0 : Raw} {P : Node} {L : List AcctLog} (ho : Opened r0 P
     ∀ k v, look (before L) k = some v → view st k = v := by
   intro k v hk
   obtain ⟨A, hA, he⟩ := List.mem_flatMap.mp (look_mem hk)
-  obtain ⟨hw, S, hS, hr⟩ := acct_before ho hT0 href hc hA
+  obtain ⟨hw, _, hsto⟩ := acct_before ho hT0 href hc hA
   simp only [AcctLog.before, List.mem_cons, List.mem_map] at he
   rcases he with he | ⟨e, he, he'⟩
   · cases he; simp [view, hw]
   · cases he'
     simp only [view, Val.word.injEq]
-    have h1 := hS.2.1 e.1
-    rw [refines_get hr _ _ (ho.sread A hA e he)] at h1
-    exact (cell_inj (Option.some.inj h1) (ho.words A hA e he) (U256.toNat_lt _)).symm
+    have hso := ho.stor A hA
+    cases hs : A.sto with
+    | none => simp only [StorOpened, hs] at hso; rw [hso] at he; cases he
+    | some SS =>
+      obtain ⟨S, S'⟩ := SS
+      simp only [StorOpened, hs] at hso
+      obtain ⟨T, hT, hr⟩ := hsto S S' hs
+      have h1 := hT.2.1 e.1
+      rw [refines_get hr _ _ (hso.2.2.2 e he)] at h1
+      exact (cell_inj (Option.some.inj h1) (ho.words A hA e he) (U256.toNat_lt _)).symm
 
 /-! ## The block -/
 
@@ -543,42 +574,60 @@ theorem block_root {fork : Fork} {parent : BlockChain} {blk : Block} {txs : List
     · rw [hget _ (addrKey_shape a).1, readW, lastW_writes_out fun A hA e => ha A hA (addrKey_inj e hc)]
   -- the accounts in the log
   have hin : ∀ A ∈ L, acctW (q.state.get A.addr) = A.post ∧
-      ∃ S', StorageTrie S' (q.state.get A.addr).storage ∧ rootOf S' = rootOf A.stor' ∧
-      T'.get (addrKey A.addr) = some (leafAfter A.post (rootOf A.stor')) := fun A hA => by
+      ∃ S', StorageTrie S' (q.state.get A.addr).storage ∧ rootOf S' = A.rootAfter ∧
+      T'.get (addrKey A.addr) = some (leafAfter A.post A.rootAfter) := fun A hA => by
     have hacct := hva A.addr
     rw [upd, look_after_mem ho.addrs hA (.acct A.addr) rfl, look_after_acct] at hacct
     simp only [view, Option.getD_some, Val.acct.injEq] at hacct
     refine ⟨hacct, ?_⟩
-    obtain ⟨_, S, hS, hrS⟩ := acct_before ho hT0 href hc hA
-    have hsk : ∀ w ∈ A.slotWrites, w.1.length = 64 ∧ Nibs w.1 := fun w hw => by
-      obtain ⟨e, _, rfl⟩ := List.mem_map.mp hw; exact slotKey_shape _
-    obtain ⟨S', hS', hrS'⟩ := refines_setAll _ hrS (hcl.stor A hA)
-    obtain ⟨S'', hS'', _, hSg⟩ := setAll_shaped A.slotWrites (canonRoot_shaped hS.1) hsk
-    rw [hS'] at hS''; cases hS''
-    refine ⟨S', ⟨setAll_canonRoot _ hS.1 hsk hS', fun x => ?_, fun k hk hnk => ?_⟩,
-      (refines_root hrS' (setAll_not_stub _ (ho.swf A hA).2.1 (hcl.stor A hA))).symm, ?_⟩
-    · have hslot := hvs A.addr x
-      rw [upd, look_after_mem ho.addrs hA (.slot A.addr x) rfl, look_after_slot] at hslot
-      rw [hSg _ (slotKey_shape _).1, readW]
-      have hl := lastW_slot hc A.addr x A.slots
-      simp only [AcctLog.slotWrites] at hl ⊢
-      rw [hl]
-      cases hlk : look (A.slots.map fun e => (Key.slot A.addr e.1, Val.word e.2.2)) (.slot A.addr x) with
-      | none =>
-        rw [hlk] at hslot
-        simp only [Option.map_none, Option.getD_none, view, Val.word.injEq] at hslot ⊢
-        rw [hS.2.1 x, hslot]
-      | some w =>
-        rw [hlk] at hslot
-        have hmem := look_mem hlk
-        obtain ⟨e, _, he⟩ := List.mem_map.mp hmem
-        cases he
-        simp only [Option.getD_some, view, Val.word.injEq] at hslot
-        simp [hslot]
-    · rw [hSg k hk, readW, show A.slotWrites = A.slots.map (fun e => (slotKey e.1.toNat, cell e.2.2)) from rfl,
-        lastW_slot_none _ hnk]
-      exact hS.2.2 k hk hnk
-    · rw [hget _ (addrKey_shape _).1, readW, lastW_writes ho.addrs hA hc]
+    have hT'g : T'.get (addrKey A.addr) = some (leafAfter A.post A.rootAfter) := by
+      rw [hget _ (addrKey_shape _).1, readW, lastW_writes ho.addrs hA hc]
+    obtain ⟨_, ⟨T, hT, hrT⟩, hsto⟩ := acct_before ho hT0 href hc hA
+    have hso := ho.stor A hA
+    have hscl := hcl.stor A hA
+    cases hs : A.sto with
+    | none =>
+      simp only [StorOpened, hs] at hso
+      refine ⟨T, storageTrie_congr (fun x => ?_) hT, by simp [AcctLog.rootAfter, hs, hrT], hT'g⟩
+      have hslot := hvs A.addr x
+      rw [upd, look_after_mem ho.addrs hA (.slot A.addr x) rfl, look_after_slot, hso] at hslot
+      simp only [List.map_nil, look, Option.getD_none, view, Val.word.injEq] at hslot
+      exact hslot.symm
+    | some SS =>
+      obtain ⟨S0, S1⟩ := SS
+      simp only [StorClosed, hs] at hscl
+      simp only [StorOpened, hs] at hso
+      obtain ⟨S, hS, hrS⟩ := hsto S0 S1 hs
+      have hsk : ∀ w ∈ A.slotWrites, w.1.length = 64 ∧ Nibs w.1 := fun w hw => by
+        obtain ⟨e, _, rfl⟩ := List.mem_map.mp hw; exact slotKey_shape _
+      obtain ⟨S', hS', hrS'⟩ := refines_setAll _ hrS hscl
+      obtain ⟨S'', hS'', _, hSg⟩ := setAll_shaped A.slotWrites (canonRoot_shaped hS.1) hsk
+      rw [hS'] at hS''; cases hS''
+      refine ⟨S', ⟨setAll_canonRoot _ hS.1 hsk hS', fun x => ?_, fun k hk hnk => ?_⟩,
+        ?_, hT'g⟩
+      · have hslot := hvs A.addr x
+        rw [upd, look_after_mem ho.addrs hA (.slot A.addr x) rfl, look_after_slot] at hslot
+        rw [hSg _ (slotKey_shape _).1, readW]
+        have hl := lastW_slot hc A.addr x A.slots
+        simp only [AcctLog.slotWrites] at hl ⊢
+        rw [hl]
+        cases hlk : look (A.slots.map fun e => (Key.slot A.addr e.1, Val.word e.2.2)) (.slot A.addr x) with
+        | none =>
+          rw [hlk] at hslot
+          simp only [Option.map_none, Option.getD_none, view, Val.word.injEq] at hslot ⊢
+          rw [hS.2.1 x, hslot]
+        | some w =>
+          rw [hlk] at hslot
+          have hmem := look_mem hlk
+          obtain ⟨e, _, he⟩ := List.mem_map.mp hmem
+          cases he
+          simp only [Option.getD_some, view, Val.word.injEq] at hslot
+          simp [hslot]
+      · rw [hSg k hk, readW, show A.slotWrites = A.slots.map (fun e => (slotKey e.1.toNat, cell e.2.2)) from rfl,
+          lastW_slot_none _ hnk]
+        exact hS.2.2 k hk hnk
+      · rw [← refines_root hrS' (setAll_not_stub _ hso.2.1 hscl)]
+        simp [AcctLog.rootAfter, hs]
   have hH : Holds T' q.state := by
     refine ⟨hcan, fun a he => ?_, fun a hne => ?_, fun k hk hnk => ?_⟩
     · by_cases hA : ∃ A ∈ L, A.addr = a
@@ -597,8 +646,8 @@ theorem block_root {fork : Fork} {parent : BlockChain} {blk : Block} {txs : List
       · obtain ⟨A, hA, rfl⟩ := hA
         obtain ⟨hw, S', hS', hrS', hg⟩ := hin A hA
         have hpe : A.post ≠ emptyW := fun h => hne ((acctW_empty_iff hc).mpr (hw.trans h))
-        refine ⟨acctVal A.post.nonce A.post.balance (rootOf A.stor') A.post.code, by simp [hg, leafAfter, hpe],
-          rootOf A.stor', ⟨S', hS', hrS'⟩, ?_⟩
+        refine ⟨acctVal A.post.nonce A.post.balance A.rootAfter A.post.code, by simp [hg, leafAfter, hpe],
+          A.rootAfter, ⟨S', hS', hrS'⟩, ?_⟩
         rw [← hw]; rfl
       · have ha : ∀ A ∈ L, A.addr ≠ a := fun A hA' e => hA ⟨A, hA', e⟩
         obtain ⟨hw, hs, hg⟩ := hout a ha
