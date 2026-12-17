@@ -35,7 +35,8 @@
 
 use crate::merkle::{BIN_DIGEST_BYTES, BinDigest, BinMerkleHash, DigestWidth, MerkleKind};
 use crate::wire::{COUNT_BYTES, Reader, Writer};
-use dsig_field::par;
+use dsig_field::arena::{self, Buf};
+use dsig_field::{par, tile};
 
 use crate::accounting;
 use crate::ext::{
@@ -44,7 +45,7 @@ use crate::ext::{
 };
 use crate::gf64::GF2_64;
 use crate::merkle::BinMerkleTree;
-use crate::poly::{StreamingEq, WordBitMap, eq_table, mobius_gf64, transpose64};
+use crate::poly::{StreamingEq, WordBitMap, eq_table, mobius_gf64, mobius_layers, transpose64};
 use crate::transcript::BinTranscript;
 
 #[path = "pcs_merkle.rs"]
@@ -905,65 +906,86 @@ fn additive_fft_luts(coeffs_rev: &[GF2_64], d: usize, luts: &[[[GF2_64; 256]; 4]
         dsig_field::traffic::stream(core::mem::size_of_val(coeffs_rev), core::mem::size_of_val(&out[..]));
         return out;
     }
-    let spread = |off: usize, out: &mut [GF2_64]| {
-        for (k, slot) in out.iter_mut().enumerate() {
-            *slot = coeffs_rev[(off + k) >> (d - m)];
-        }
-    };
     let c = d.min(FFT_CACHE_BITS);
     // Layers `s >= s_cache` have blocks of at most `2^c` words.
     let s_cache = (d - c).min(m).max(stop.min(m));
     let mut trace = PhaseTrace::start();
-    let mut cur = if n < (1 << 16) {
-        let mut out = vec![GF2_64::ZERO; n];
+    let blocks = |off: usize, part: &mut [GF2_64]| {
         let (mut a, mut b) = (vec![GF2_64::ZERO; 1 << c], vec![GF2_64::ZERO; 1 << c]);
-        for (i, chunk) in out.chunks_exact_mut(1 << c).enumerate() {
-            spread(i << c, &mut a);
-            let mut s = m;
-            while s > s_cache {
-                let g = fft_layers_in_one_pass(d, s, s_cache, false);
-                fft_pass(&a, &mut b, 0, d, s, g, luts);
-                core::mem::swap(&mut a, &mut b);
-                s -= g;
-            }
-            chunk.copy_from_slice(&a);
+        for (i, out) in part.chunks_exact_mut(1 << c).enumerate() {
+            fft_cache_block(coeffs_rev, off + (i << c), d, m, s_cache, luts, &mut a, &mut b);
+            out.copy_from_slice(&a);
         }
+    };
+    let cur = if n < (1 << 16) {
+        let mut out = vec![GF2_64::ZERO; n];
+        blocks(0, &mut out);
         out
     } else {
-        par::fill_vec_aligned(n, GF2_64::ZERO, 1 << c, 1, |off, part| {
-            let (mut a, mut b) = (vec![GF2_64::ZERO; 1 << c], vec![GF2_64::ZERO; 1 << c]);
-            for (i, out) in part.chunks_exact_mut(1 << c).enumerate() {
-                spread(off + (i << c), &mut a);
-                let mut s = m;
-                while s > s_cache {
-                    let g = fft_layers_in_one_pass(d, s, s_cache, false);
-                    fft_pass(&a, &mut b, 0, d, s, g, luts);
-                    core::mem::swap(&mut a, &mut b);
-                    s -= g;
-                }
-                out.copy_from_slice(&a);
-            }
-        })
+        par::fill_vec_aligned(n, GF2_64::ZERO, 1 << c, 1, blocks)
     };
     dsig_field::traffic::stream(core::mem::size_of_val(coeffs_rev), n * core::mem::size_of::<GF2_64>());
     trace.lap(format_args!("fft: spread and layers {s_cache}..{m} in cache"));
-    // The second buffer is made by the first pass that needs it.
-    let mut next: Vec<GF2_64> = Vec::new();
-    let mut s = s_cache;
+    fft_passes(cur, d, s_cache, stop, luts, |n, align, min_units, pass| par::fill_vec_aligned(n, GF2_64::ZERO, align, min_units, pass))
+}
+
+/// The in-cache part of [`additive_fft_luts`] for the block of `a.len() = 2^c` outputs at `off`:
+/// the spread of `coeffs_rev` (output `k` starts as `coeffs_rev[(off + k) >> (d - m)]`) and the
+/// layers `m - 1` down to `s_cache`, whose blocks fit in it, through `b`. The block ends in `a`.
+#[allow(clippy::too_many_arguments)]
+fn fft_cache_block(
+    coeffs_rev: &[GF2_64],
+    off: usize,
+    d: usize,
+    m: usize,
+    s_cache: usize,
+    luts: &[[[GF2_64; 256]; 4]],
+    a: &mut Vec<GF2_64>,
+    b: &mut Vec<GF2_64>,
+) {
+    for (k, slot) in a.iter_mut().enumerate() {
+        *slot = coeffs_rev[(off + k) >> (d - m)];
+    }
+    let mut s = m;
+    while s > s_cache {
+        let g = fft_layers_in_one_pass(d, s, s_cache, false);
+        fft_pass(a, b, 0, d, s, g, luts);
+        core::mem::swap(a, b);
+        s -= g;
+    }
+}
+
+/// The layers `s - 1` down to `stop` of the transform of the codeword `cur`, up to six per pass
+/// over memory ([`fft_layers_in_one_pass`]); `new_buf(n, align, min_units, pass)` makes the second
+/// buffer, running `pass` on its aligned chunks ([`par::for_each_aligned_chunk_mut`]), the first
+/// time one is needed.
+fn fft_passes<B: core::ops::DerefMut<Target = [GF2_64]> + Default>(
+    mut cur: B,
+    d: usize,
+    mut s: usize,
+    stop: usize,
+    luts: &[[[GF2_64; 256]; 4]],
+    new_buf: impl Fn(usize, usize, usize, &(dyn Fn(usize, &mut [GF2_64]) + Sync)) -> B,
+) -> B {
+    let n = 1usize << d;
+    let mut trace = PhaseTrace::start();
+    let mut next = B::default();
     while s > stop {
         let g = fft_layers_in_one_pass(d, s, stop, true);
-        let src = &cur[..];
-        if n < (1 << 16) {
-            if next.is_empty() {
-                next = vec![GF2_64::ZERO; n];
-            }
-            fft_pass(src, &mut next, 0, d, s, g, luts);
-        } else {
+        {
+            let src = &cur[..];
             let pass = |off: usize, out: &mut [GF2_64]| fft_pass(src, out, off, d, s, g, luts);
-            // A tile pass hands each task whole tiles; the others, runs of 64 words.
-            let (align, min_units) = if g > 3 { (FFT_TILE_ROW << g, 1) } else { (1 << 6, 1 << 7) };
+            // A small codeword is one task; a tile pass hands each task whole tiles; the others,
+            // runs of 64 words.
+            let (align, min_units) = if n < (1 << 16) {
+                (n, 1)
+            } else if g > 3 {
+                (FFT_TILE_ROW << g, 1)
+            } else {
+                (1 << 6, 1 << 7)
+            };
             if next.is_empty() {
-                next = par::fill_vec_aligned(n, GF2_64::ZERO, align, min_units, pass);
+                next = new_buf(n, align, min_units, &pass);
             } else {
                 par::for_each_aligned_chunk_mut(&mut next, align, min_units, pass);
             }
@@ -1305,8 +1327,8 @@ pub struct BinProverState {
     commitment: BinCommitment,
     /// The committed polynomial's novel-basis (= multilinear monomial) coefficients (empty when
     /// `accel` holds a device-resident prover state).
-    coeffs: Vec<GF2_64>,
-    code0: Vec<GF2_64>,
+    coeffs: Buf<GF2_64>,
+    code0: Buf<GF2_64>,
     tree0: Option<BinMerkleTree>,
     accel: Option<AccelStateHandle>,
 }
@@ -1322,8 +1344,8 @@ impl BinProverState {
         Self {
             params,
             commitment,
-            coeffs: Vec::new(),
-            code0: Vec::new(),
+            coeffs: Buf::empty(),
+            code0: Buf::empty(),
             tree0: None,
             accel: Some(AccelStateHandle::insert(accel)),
         }
@@ -1581,6 +1603,110 @@ pub fn commit_with_accelerator(
     (commitment.clone(), BinProverState::from_accelerated(params.clone(), commitment, state))
 }
 
+/// The committed polynomial's novel-basis (= multilinear monomial) coefficients, the Möbius
+/// transform of the words, and its code: the additive transform ([`additive_fft`]) of the
+/// coefficients in bit-reversed order on the `2^d0`-point domain.
+///
+/// In three passes over memory where the codeword has `2^17` words or more (two tile chains,
+/// [`tile::run`], then the transform's passes outside its cache blocks, [`fft_passes`]): with
+/// `2^c` words a cache block of the transform and `L = d0 - c`, a block of outputs reads the
+/// `2^(m - L)` coefficients whose low `L` index bits are one value, in bit-reversed order. The
+/// Möbius transform acts on each index bit alike, so its layers split at bit `L`:
+/// 1. per `2^L` consecutive words: the layers of the low `L` bits, stored as coefficients;
+/// 2. per eight values `p` of the low bits (one cache line of each of the `2^(m - L)` rows): the
+///    layers of the high bits, stored as the final coefficients, and for each `p` the transform's
+///    cache block `bit_reverse(p, L)` from that column read in bit-reversed order.
+///
+/// The coefficients are never bit-reversed in memory and the codeword's first pass is the
+/// second chain. Both tables come from the arena ([`arena`]). Smaller shapes run the composition.
+fn commit_tables(params: &BinPcsParams, words: &[u64]) -> (Buf<GF2_64>, Buf<GF2_64>) {
+    let m = params.word_vars;
+    let d = m + params.log_inv_rate;
+    let subs = params.subspaces(m);
+    let luts: Vec<[[GF2_64; 256]; 4]> = (0..m).map(|s| subs.byte_luts(s)).collect();
+    let c = d.min(FFT_CACHE_BITS);
+    let low = d - c;
+    let tiled_shape = (11..=14).contains(&m) && d >= m + 4 && d <= 32;
+    if d < 17 || low < 3 || low > m || tiled_shape {
+        let mut coeffs = arena::map(words.len(), 1 << 14, |i| GF2_64(words[i]));
+        mobius_gf64(&mut coeffs);
+        let code0 = arena::copied(&additive_fft_luts(&bit_reversed(&coeffs), d, &luts, 0));
+        return (coeffs, code0);
+    }
+    let mut trace = PhaseTrace::start();
+    let (rows, row) = (1usize << (m - low), 1usize << low);
+    let word = core::mem::size_of::<GF2_64>();
+
+    // SAFETY: the first chain writes every coefficient before anything reads it.
+    let mut coeffs: Buf<GF2_64> = unsafe { arena::uninit(1 << m) };
+    {
+        let out = tile::Out::new(&mut coeffs);
+        let load = tile::step("words", row * word, 0, |t, x: &mut Vec<GF2_64>| {
+            for (v, &w) in x.iter_mut().zip(&words[t * row..(t + 1) * row]) {
+                *v = GF2_64(w);
+            }
+        });
+        let moebius = tile::step("Moebius layers of the low bits", 0, 0, |_, x: &mut Vec<GF2_64>| mobius_layers(x, 1));
+        // SAFETY: tile `t` alone holds the row `t`.
+        let store = tile::step("store", 0, row * word, |t, x: &mut Vec<GF2_64>| unsafe { out.range(t * row, row) }.copy_from_slice(x));
+        tile::run(rows, 1, || vec![GF2_64::ZERO; row], &[&load, &moebius, &store]);
+    }
+    trace.lap(format_args!("commit: words to coefficients, Moebius layers of the low {low} bits"));
+
+    struct Scratch {
+        /// The tile's eight columns, row-major: `cols[8 h + u]` is coefficient `(h << L) | (8 t + u)`.
+        cols: Vec<GF2_64>,
+        rev: Vec<GF2_64>,
+        a: Vec<GF2_64>,
+        b: Vec<GF2_64>,
+    }
+    // SAFETY: the second chain writes every block of the codeword (`bit_reverse` is a permutation
+    // of the `2^L` blocks) before anything reads it.
+    let mut code0: Buf<GF2_64> = unsafe { arena::uninit(1 << d) };
+    {
+        let co = tile::Out::new(&mut coeffs);
+        let cw = tile::Out::new(&mut code0);
+        let line = 8 * word;
+        // SAFETY (all three steps): tile `t` alone reads and writes the words `8 t .. 8 t + 8` of
+        // every row of the coefficients, and the cache blocks `bit_reverse(8 t + u, L)` of the code.
+        let gather = tile::step("gather eight columns", rows * line, 0, |t, s: &mut Scratch| {
+            for (h, dst) in s.cols.chunks_exact_mut(8).enumerate() {
+                dst.copy_from_slice(unsafe { co.range((h << low) | (8 * t), 8) });
+            }
+        });
+        let moebius = tile::step("Moebius layers of the high bits", 0, 0, |_, s: &mut Scratch| mobius_layers(&mut s.cols, 8));
+        let store = tile::step("store", 0, rows * line, |t, s: &mut Scratch| {
+            for (h, src) in s.cols.chunks_exact(8).enumerate() {
+                unsafe { co.range((h << low) | (8 * t), 8) }.copy_from_slice(src);
+            }
+        });
+        let encode = tile::step("bit reversal and the transform's cache blocks", 0, 8 * (word << c), |t, s: &mut Scratch| {
+            for u in 0..8 {
+                for (q, v) in s.rev.iter_mut().enumerate() {
+                    *v = s.cols[8 * bit_reverse(q, m - low) + u];
+                }
+                fft_cache_block(&s.rev, 0, d, m, low, &luts, &mut s.a, &mut s.b);
+                unsafe { cw.range(bit_reverse(8 * t + u, low) << c, 1 << c) }.copy_from_slice(&s.a);
+            }
+        });
+        let scratch = || Scratch {
+            cols: vec![GF2_64::ZERO; 8 * rows],
+            rev: vec![GF2_64::ZERO; rows],
+            a: vec![GF2_64::ZERO; 1 << c],
+            b: vec![GF2_64::ZERO; 1 << c],
+        };
+        tile::run(row / 8, 1, scratch, &[&gather, &moebius, &store, &encode]);
+    }
+    trace.lap(format_args!("commit: Moebius layers of the high {} bits, bit reversal, transform layers {low}..{m} in cache", m - low));
+    let code0 = fft_passes(code0, d, low, 0, &luts, |n, align, min_units, pass| {
+        // SAFETY: the pass writes every word of each chunk it is given, and the chunks tile `0..n`.
+        let mut next: Buf<GF2_64> = unsafe { arena::uninit(n) };
+        par::for_each_aligned_chunk_mut(&mut next, align, min_units, pass);
+        next
+    });
+    (coeffs, code0)
+}
+
 /// Commit a packed bit-table (`words.len() == 1 << (bit_vars - 6)`).
 pub fn commit(params: &BinPcsParams, bit_words: &[u64]) -> (BinCommitment, BinProverState) {
     assert_eq!(bit_words.len(), 1 << params.word_vars, "packed bit word count");
@@ -1589,19 +1715,9 @@ pub fn commit(params: &BinPcsParams, bit_words: &[u64]) -> (BinCommitment, BinPr
         return commit_with_accelerator(accel.as_ref(), params, bit_words);
     }
     let mut trace = PhaseTrace::start();
-    // The novel-basis (= multilinear monomial) coefficients, which the opening reads; the Möbius
-    // transform acts on every index bit alike, so it commutes with the encoder's bit reversal.
-    let mut coeffs: Vec<GF2_64> = par::map_range(bit_words.len(), 1 << 14, |i| GF2_64(bit_words[i]));
-    dsig_field::traffic::pass::<GF2_64>(coeffs.len(), 1, 1);
-    mobius_gf64(&mut coeffs);
-    trace.lap(format_args!("commit: copy 2^{} words, and mobius", params.word_vars));
-    let coeffs_rev = bit_reversed(&coeffs);
-    trace.lap(format_args!("commit: bit-reversed"));
+    let (coeffs, code0) = commit_tables(params, bit_words);
     let d0 = params.word_vars + params.log_inv_rate;
-    let subs = params.subspaces(params.word_vars);
-    let code0 = additive_fft(&coeffs_rev, d0, &subs);
-    drop(coeffs_rev);
-    trace.lap(format_args!("commit: additive fft to 2^{d0}"));
+    trace.lap(format_args!("commit: coefficients and code of 2^{d0}"));
     let f0 = 1usize << params.fold_schedule[0];
     let tree0 = params.merkle_hash().tree_of_gf64_fibers(0, &code0, f0);
     trace.lap(format_args!("commit: merkle tree of 2^{} leaves of {f0} words", d0 - params.fold_schedule[0]));
@@ -3953,6 +4069,25 @@ mod tests {
         let (q3, v3) = plain_fold(&q2, &v2, r, None);
         assert!(p3 == q3 && w3 == v3);
         assert_eq!(msg3, message(&q3, &v3, None));
+    }
+
+    /// The commitment's two tile chains ([`commit_tables`]) give the coefficients and the code of
+    /// the composition (Möbius transform, bit reversal, additive transform): at rates 1/2 to 1/8,
+    /// on the subspace and on cosets, at shapes on both sides of where the chains take over.
+    #[test]
+    fn fused_commit_tables_are_the_composition() {
+        let mut rng = SplitMix64::new(0xF05E);
+        for (m, r, offset) in [(14, 1, 0), (14, 3, 0), (15, 2, 1u64 << 20), (16, 1, 0), (16, 3, 5u64 << 30), (18, 1, 0), (19, 2, 0), (20, 3, 1u64 << 40)] {
+            let base = BinPcsParams::new(13, 2, 3, BinTarget::Classical128).unwrap();
+            let params = BinPcsParams { word_vars: m, log_inv_rate: r, domain_offset: offset, ..base };
+            let words: Vec<u64> = (0..1usize << m).map(|_| rng.next_u64()).collect();
+            let mut coeffs: Vec<GF2_64> = words.iter().map(|&w| GF2_64(w)).collect();
+            mobius_gf64(&mut coeffs);
+            let code0 = additive_fft(&bit_reversed(&coeffs), m + r, &params.subspaces(m));
+            let (c, code) = commit_tables(&params, &words);
+            assert_eq!(&c[..], &coeffs[..], "coefficients, m {m} rate 1/2^{r}");
+            assert_eq!(&code[..], &code0[..], "code, m {m} rate 1/2^{r}");
+        }
     }
 
     /// Stage 1's code built from the folded coefficients ([`encode_stage`], what the opening
