@@ -14,7 +14,7 @@ that loop produces:
 * `serialize_legacy`: when every first reference resolves to an account and
   a key, serialization succeeds; the buffer is the account count, the
   records, the instruction data with its length, the program id, and a tail
-  (empty, or the SIMD-0449 pointers); the address space is one writable
+  (empty, or the SIMD-0449 pointers, at most 7 + 8n bytes); the address space is one writable
   region at offset 0 holding exactly the buffer; the instruction-data address
   and the recorded data lengths are the ones the layout gives.
 
@@ -123,10 +123,13 @@ private theorem getD_set! (xs : Array Nat) (i j v : Nat) (hi : i < xs.size) :
     hi, ite_true]
   split <;> rfl
 
-private structure Inv₂ (base : ByteArray) (st : Serialize.St) : Prop where
+private structure Inv₂ (base : ByteArray) (i : Nat) (st : Serialize.St) : Prop where
   regions : st.regions = #[]
   start : st.regionStart = 0
-  buf : ∃ tail, st.buf = base ++ tail
+  buf : ∃ tail, st.buf = base ++ tail ∧ tail.size ≤ 7 + 8 * i
+
+private theorem u64le_size (v : Nat) : (Bytes.u64le v).size = 8 := by
+  simp [Bytes.le, Bytes.zeros, Bytes.size_mk]
 
 /-- **Legacy serialization, in closed form.** -/
 theorem writeParameters_legacy (cfg : SerializeCfg) (hc : cfg.vasAdjust = false) (t : TxnCtx)
@@ -135,7 +138,7 @@ theorem writeParameters_legacy (cfg : SerializeCfg) (hc : cfg.vasAdjust = false)
       sr.regions = #[wholeRegion sr.buffer.size] ∧
       (∃ tail, sr.buffer = Bytes.u64le instr.accounts.size ++
         legacyRecords t instr instr.accounts.size ++ Bytes.u64le instr.data.size ++ instr.data ++
-        pk.bytes ++ tail) ∧
+        pk.bytes ++ tail ∧ tail.size ≤ 7 + 8 * instr.accounts.size) ∧
       sr.instrDataAddr = inputRegionStart.toNat +
         (8 + (legacyRecords t instr instr.accounts.size).size + 8) ∧
       sr.preLens.size = instr.accounts.size ∧
@@ -209,7 +212,7 @@ theorem writeParameters_legacy (cfg : SerializeCfg) (hc : cfg.vasAdjust = false)
     rw [vaddr (s.push (Bytes.u64le instr.data.size)) hreg hstart]
     show _ + (s.buf ++ _).size = _
     rw [hbuf]
-    simp [ByteArray.size_append, Bytes.le, Bytes.zeros, Bytes.size_mk]
+    simp [ByteArray.size_append, u64le_size]
   have base : (((s.push (Bytes.u64le instr.data.size)).push instr.data).push pk.bytes).buf =
       Bytes.u64le instr.accounts.size ++ legacyRecords t instr instr.accounts.size ++
         Bytes.u64le instr.data.size ++ instr.data ++ pk.bytes := by
@@ -217,22 +220,25 @@ theorem writeParameters_legacy (cfg : SerializeCfg) (hc : cfg.vasAdjust = false)
     rw [hbuf]
   by_cases hp : cfg.directAccountPointers = true
   · simp only [hp, ite_true]
-    refine forIn_range_bind (fun _ => Inv₂ (Bytes.u64le instr.accounts.size ++
+    refine forIn_range_bind (Inv₂ (Bytes.u64le instr.accounts.size ++
       legacyRecords t instr instr.accounts.size ++ Bytes.u64le instr.data.size ++ instr.data ++
       pk.bytes)) _ _ _ _ _ ?_ ?_ ?_
-    · rintro i s' _ ⟨h₁, h₂, tail, h₃⟩
+    · rintro i s' _ ⟨h₁, h₂, tail, h₃, h₄⟩
       exact ⟨_, rfl, h₁, h₂, tail ++ _, by
         show s'.buf ++ _ = _
-        rw [h₃, ByteArray.append_assoc]⟩
+        rw [h₃, ByteArray.append_assoc], by
+        rw [ByteArray.size_append, u64le_size]; omega⟩
     · exact ⟨hreg, hstart, _, by
         show (((s.push (Bytes.u64le instr.data.size)).push instr.data).push pk.bytes).buf ++ _ = _
-        rw [base]⟩
-    rintro s₂ ⟨h₁, h₂, tail, h₃⟩
-    refine ⟨_, rfl, ?_, ⟨tail, ?_⟩, addr, inv.size, inv.pre⟩
+        rw [base], by
+        simp only [Bytes.zeros, Bytes.size_mk, Array.size_replicate, Bytes.alignUp, bpfAlignOfU128]
+        omega⟩
+    rintro s₂ ⟨h₁, h₂, tail, h₃, h₄⟩
+    refine ⟨_, rfl, ?_, ⟨tail, ?_, h₄⟩, addr, inv.size, inv.pre⟩
     · exact whole s₂ h₁ h₂
     · exact h₃
   · simp only [hp]
-    refine ⟨_, rfl, ?_, ⟨ByteArray.empty, ?_⟩, addr, inv.size, inv.pre⟩
+    refine ⟨_, rfl, ?_, ⟨ByteArray.empty, ?_, Nat.zero_le _⟩, addr, inv.size, inv.pre⟩
     · exact whole _ hreg hstart
     · show (((s.push (Bytes.u64le instr.data.size)).push instr.data).push pk.bytes).buf = _
       rw [base, ByteArray.append_empty]
@@ -250,7 +256,7 @@ theorem serialize_legacy (cfg : SerializeCfg) (hc : cfg.vasAdjust = false) (t : 
       sr.regions = #[wholeRegion sr.buffer.size] ∧
       (∃ tail, sr.buffer = Bytes.u64le instr.accounts.size ++
         legacyRecords t instr instr.accounts.size ++ Bytes.u64le instr.data.size ++ instr.data ++
-        pk.bytes ++ tail) ∧
+        pk.bytes ++ tail ∧ tail.size ≤ 7 + 8 * instr.accounts.size) ∧
       sr.instrDataAddr = inputRegionStart.toNat +
         (8 + (legacyRecords t instr instr.accounts.size).size + 8) ∧
       sr.preLens.size = instr.accounts.size ∧
