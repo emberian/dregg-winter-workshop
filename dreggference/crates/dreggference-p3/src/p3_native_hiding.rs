@@ -1554,11 +1554,9 @@ mod tests {
 
     /// The S03 packet and the screen's report at one fixed seed. A change
     /// to the prover, the transcript or the screen that moves either shows
-    /// here first. The packet length, its digest, the high rank and the
-    /// vector count below are placeholders: the first run prints the real
-    /// values, which are then written here and the test enabled.
+    /// here first. The values are those of the integrator runs of
+    /// 2026-12-17 05:38 and 05:46, before any change to the screen.
     #[test]
-    #[ignore = "awaiting the values its first run prints"]
     fn s03_packet_and_screen_report_at_a_fixed_seed() {
         let s = sample([97; 32]);
         let report = prepublication(PLAN, &program(), &s.public, &s.proof, RATE, true).unwrap();
@@ -1566,7 +1564,10 @@ mod tests {
         eprintln!("S03 packet {} bytes, keccak {digest}, {report:?}", s.proof.len());
         assert_eq!(
             (s.proof.len(), digest.as_str()),
-            (0, "0000000000000000000000000000000000000000000000000000000000000000")
+            (
+                63512,
+                "577d91b641cc98f4d0f9e1b856d24b63754aae927cf0d8baf04ac071bb37b5c4"
+            )
         );
         assert_eq!(
             (
@@ -1575,7 +1576,7 @@ mod tests {
                 report.vector,
                 report.high_positions
             ),
-            (0, WIDTH * 64, 0, 1 << 19)
+            (247, 8256, 319, 1 << 19)
         );
     }
 }

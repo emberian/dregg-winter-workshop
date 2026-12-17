@@ -83,7 +83,7 @@ sp-join	dsig-sheetpan	test:cycle	-	mixer_cycle_registration_digests mixer_cycle_
 sp-join	panzk-zkvm	test:cycle_payment	-	-	light	-	-
 sp-lanes	dsig-sheetpan	lib	-	work::tests	light	-	-
 sp-lanes	panzk-zkvm	lib	-	word_ivc::cycle	light	-	-
-sp-leanverifier	dsig-sheetpan	lib	-	fft_layer_finals_match_native masked_digit_and_horner_match_native target pin_gate	light	-	--nocapture
+sp-leanverifier	dsig-sheetpan	lib	-	fft_layer_finals_match_native masked_digit_and_horner_match_native target pin_gate all_compact_gadgets_match_ground_truth_verifiers lifted_priors_and_ragged_finals	light	-	--nocapture
 sp-leanverifier	dsig-sheetpan	test:cycle	-	mixer_cycle_registration_digests	light	-	--nocapture
 sp-leanverifier	dsig-sheetpan	test:lean_pieces	-	-	light	-	-
 sp-ssp1	dsig-sheetpan	test:counter_receipt	-	-	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
@@ -91,6 +91,11 @@ sp-ssp1	dsig-sheetpan	test:permutation	-	-	light	DSIG_THREADS=4 RAYON_NUM_THREAD
 sp-ssp1	dsig-sheetpan	test:transition	-	-	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 sp-ssp1	dsig-sheetpan	test:transition_capacity	-	-	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 sp-ssp1	panzk-zkvm	lib	-	word_ivc::tests spined::transition	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
+sp-ssp1	panzk-zkvm	lib	-	word_ivc::calls::tests::recursive_call_receipt	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
+sp-ssp1	panzk-zkvm	lib	-	word_ivc::arena::tests::hol_env_entry_receipt	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
+sp-ssp1	panzk-zkvm	lib	-	word_ivc::arena::projection::tests::false_route_receipt	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
+sp-ssp1	panzk-zkvm	lib	-	word_ivc::arena::projection::tests::same_observation_two_receipts	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
+sp-ssp1	panzk-zkvm	lib	-	word_ivc::arena::projection::requests::tests::mixed_arity_and_policy	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 wibe	dreggference-sdk	test:mesh_release	-	role_and_two_seats_deliver_one_bounded_delegation vm_and_role_keys_agree_on_canonical_scopes	light	-	-
 wibe	dsig-dark-coord	lib	-	authmesh_gate	light	-	-
 pyret-g2	dreggference-sdk	test:personal_continuation	-	fill_evidence_on_local_osaka	heavy	-	--ignored --exact --nocapture
@@ -190,6 +195,13 @@ mesh-agent	dreggference-sdk	example:service_network	-	grant	light	-	-
 certcall-receipt	panzk-zktls	test:witnessed_call_receipt	-	witnessed_call_receipt_verifies_and_its_records_reproduce_the_signed_commitments other_seat_pins_are_not_accepted	light	-	-
 certcall-receipt	panzk-zktls	test:witnessed_call_receipt	-	a_changed_response_record_byte_no_longer_matches_the_signed_commitment	light	-	-
 hashco	dsig-slab	test:slab_arx_circuit	-	-	light	-	-
+certcall-receipt-dregg	dreggference-sdk	test:dreggfi_onion_and_pqtlsn_fiat_e2e	-	pqtlsn_fiat_refusals	light	-	-
+certcall-receipt-dregg	dreggference-sdk	test:dreggfi_onion_and_pqtlsn_fiat_e2e	-	e2e_pqtlsn_fiat_https_to_shielded_usdc_coreceipt	heavy	-	-
+certcall-receipt-dregg	dreggference-sdk	test:dreggfi_interchain_e2e	-	adversarial_tamper_rejections_relayer_darkfba_pqtlsn e2e_faceid_prf_gasless_cow60_residual40	heavy	-	-
+certcall-receipt-dregg	dreggference-node	lib	-	protocol_lab::naming	light	-	-
+certcall-receipt-dregg	dreggference-node	bin:dreggfi-devnetd	-	http_e2e_hardened_routes_fiat_onion	heavy	-	-
+certcall-receipt-zkvm	panzk-zkvm	lib	-	zktls_oracle::tests::pqtlsn:: a_pqtlsn_oracle_caveat_executes_only_for_a_receipt_its_pinned_seats_signed pqtlsn_template_survives_suspension_and_evidence_delivery	light	-	-
+certcall-receipt-zkvm	panzk-zkvm	lib	-	everyday80_folded_delegation_and_private_api_evidence_settle_one_tab_action	heavy	-	--nocapture
 mesh-fiat	dreggference-wire	lib	-	fiat_escrow::tests	light	-	-
 mesh-fiat	dreggference-sdk	lib	-	fiat_escrow::tests	light	-	-
 mesh-fiat	qsag-core	lib	-	reference_ev80_signature_checks_at_its_leaf	light	-	-
