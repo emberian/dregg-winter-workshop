@@ -46,7 +46,7 @@ def fits (c m queries grind : Nat) : Bool :=
   let e := rbr c m queries grind
   let row := { evmJoinSplit with powBits := grind }
   decide (e ≤ Frac.twoNeg row.rbrBits) &&
-    decide (qromEnvelope row.challengeRounds e ≤ Frac.twoNeg 128)
+    decide (qromEnvelopeAt 64 row.challengeRounds 384 e ≤ Frac.twoNeg 128)
 
 set_option maxRecDepth 4096
 set_option maxHeartbeats 2000000

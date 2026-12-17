@@ -19,10 +19,10 @@ unique-decoding radius, each passed with probability at most `(1 + rho)/2 = (2^R
 `credit` grinding bits, and the proximity term `2^mcaLog / |E|`, `|E| = 2^320` (`[BCIKS20]`
 Theorem 1.4 for the codeword length times the combination's degree). `Row.meets` is
 `accounting::hiding_meets` with the transparent table's crediting rule (`BinPcsPlan.Row.credit`):
-the QROM envelope `qromEnvelopeAt` with `⌊powBits / 2⌋` grinding bits credited (Grover) at most
-`2^-qromBits`, and the classical envelope `classicalEnvelopeAt` with all `powBits` credited at most
-`2^-classicalBits`. At `t = 2^64` and 384-bit digests the two envelopes are the transparent
-opening's (`qromEnvelopeAt_eq`, `classicalEnvelopeAt_eq`).
+the QROM envelope `Dsig.Spine.qromEnvelopeAt` with `⌊powBits / 2⌋` grinding bits credited
+(Grover) at most `2^-qromBits`, and the classical envelope `Dsig.Spine.classicalEnvelopeAt` with
+all `powBits` credited at most `2^-classicalBits`, both at the profile's digest width: the
+transparent opening's envelopes.
 
 What a row fixes and what this file computes from it:
 
@@ -48,6 +48,7 @@ namespace Dsig.ConcreteSecurity.BinZkPlan
 set_option exponentiation.threshold 8192
 
 open Dsig.ConcreteSecurity
+open Dsig.Spine (qromEnvelopeAt classicalEnvelopeAt)
 
 /-- The two profiles (`BinZkProfile`). -/
 inductive Profile
@@ -74,25 +75,6 @@ def logInvRate : Nat := 3
 /-- ZK-Ligero's proximity-term exponent and QROM round count (`LIGERO_MCA_LOG`, `LIGERO_ROUNDS`). -/
 def ligeroMcaLog : Nat := 20 + 5
 def ligeroRounds : Nat := 64
-
-/-- `[CDHZ25]` QROM at `t = 2^logT` queries, `k` rounds, `digest`-bit digests:
-`(1016071/10^6) (320 (t + k + 1)(t + k) eps + 6380 t^3 / 2^digest)` (`accounting::qrom_envelope_at`). -/
-def qromEnvelopeAt (logT k digest : Nat) (eps : Frac) : Frac :=
-  let slack : Frac := ⟨1016071, 10 ^ 6, by decide⟩
-  let t := 2 ^ logT
-  slack * (⟨320 * ((t + k + 1) * (t + k)), 1, Nat.one_pos⟩ * eps +
-    ⟨6380 * t ^ 3, 2 ^ digest, Nat.pow_pos (by decide)⟩)
-
-/-- Classical ROM at `t = 2^64` queries, `digest`-bit digests: `t eps + 4 t^2 / 2^digest`
-(`accounting::classical_envelope_at`). -/
-def classicalEnvelopeAt (digest : Nat) (eps : Frac) : Frac :=
-  ⟨2 ^ 64, 1, Nat.one_pos⟩ * eps + ⟨4 * (2 ^ 64) ^ 2, 2 ^ digest, Nat.pow_pos (by decide)⟩
-
-theorem qromEnvelopeAt_eq (k : Nat) (eps : Frac) :
-    qromEnvelopeAt 64 k 384 eps = Dsig.Spine.qromEnvelope k eps := rfl
-
-theorem classicalEnvelopeAt_eq (eps : Frac) :
-    classicalEnvelopeAt 384 eps = Dsig.Spine.classicalRomEnvelope eps := rfl
 
 /-- `((2^R + 1)/2^(R+1))^t 2^-credit + 2^mcaLog / 2^320` (`accounting::hiding_rbr`). -/
 def hidingRbr (queries credit mcaLog : Nat) : Frac :=

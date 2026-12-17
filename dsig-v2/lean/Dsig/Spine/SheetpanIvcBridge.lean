@@ -65,7 +65,7 @@ theorem sheetpan_rbr_error_le_192 : sheetpanRow.rbr ≤ Frac.twoNeg 192 :=
   Row.rbr_le_of_meets sheetpan_meets
 
 /-- The step's classical ROM envelope at `t = 2^64` is at most `2^-128`. -/
-theorem sheetpan_classical128_pow_sound : classicalRomEnvelope sheetpanRow.rbr ≤ Frac.twoNeg 128 := by
+theorem sheetpan_classical128_pow_sound : classicalEnvelopeAt 384 sheetpanRow.rbr ≤ Frac.twoNeg 128 := by
   rw [← Row.soundness_of_classical rfl]
   exact Row.soundness_le_of_meets sheetpan_meets
 

@@ -21,7 +21,8 @@ holds the model the Fiat–Shamir statement is made in, the ideal-permutation mo
   absorbed, the root, the claims, the opening proof) and the bound verifier over `p`
   (`BinPcsVerify.verifyBoundP`) on the transcript that absorbed those words and the statement
   (`bindStatement`); `accepts_keccak` is the deployed verifier;
-* `romEnvelopeAt t ε = t ε + 4 t^2 / 2^384`, at `t = 2^64` the accounting's `classicalRomEnvelope`.
+* `romEnvelopeAt t digestBits ε = t ε + 4 t^2 / 2^digestBits`, at `t = 2^64` the accounting's
+  `classicalEnvelopeAt digestBits`.
 
 The Fiat–Shamir statement (what fraction of permutations a `Q`-query strategy's output is
 accepted on while the word its query log commits to is false, `OpeningExtract.ExtractedFalse`) is
@@ -148,13 +149,13 @@ theorem accepts_keccak (r : Row) (o : Output) :
 
 /-! ## The envelope -/
 
-/-- `t ε + 4 t^2 / 2^384`: the round-by-round error at `t` hash queries plus the 384-bit digests'
-collision term (`accounting::classical_envelope` at `t`). -/
-def romEnvelopeAt (t : Nat) (eps : Frac) : Frac :=
-  ⟨t, 1, Nat.one_pos⟩ * eps + ⟨4 * t ^ 2, 2 ^ 384, Nat.pow_pos (by decide)⟩
+/-- `t ε + 4 t^2 / 2^digestBits`: the round-by-round error at `t` hash queries plus the
+`digestBits`-bit digests' collision term (`accounting::classical_envelope_at` at `t`). -/
+def romEnvelopeAt (t digestBits : Nat) (eps : Frac) : Frac :=
+  ⟨t, 1, Nat.one_pos⟩ * eps + ⟨4 * t ^ 2, 2 ^ digestBits, Nat.pow_pos (by decide)⟩
 
-theorem romEnvelopeAt_two_pow_64 (eps : Frac) :
-    romEnvelopeAt (2 ^ 64) eps = classicalRomEnvelope eps := rfl
+theorem romEnvelopeAt_two_pow_64 (digestBits : Nat) (eps : Frac) :
+    romEnvelopeAt (2 ^ 64) digestBits eps = classicalEnvelopeAt digestBits eps := rfl
 
 #assert_std_axioms Strategy.length_run_le accepts_keccak romEnvelopeAt_two_pow_64
 

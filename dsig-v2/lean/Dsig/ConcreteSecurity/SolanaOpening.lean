@@ -31,8 +31,8 @@ fold, one stage-0 leaf of two points of both words) and `2` per later tree. Its 
 * the round-by-round error `rbr credit = max(63 l / q, 2 l / q, theta^t 2^-credit + mca / q^2)`:
   the ring switch `phi_alpha(x) = sum_(i < 64) alpha^i x^(2^i)` has degree `63` in `alpha`; a fold
   round's claim `q(alpha) + beta (e0 + alpha e1)` has degree `2`; one claim, so no batching term;
-* `Everyday80` (ember, 2026-12-17: its own definition): `BinZkPlan.qromEnvelopeAt 40 k 256` at the
-  QROM credit `⌊powBits / 2⌋` at most `2^-80`, and `BinZkPlan.classicalEnvelopeAt 256` at the full
+* `Everyday80` (ember, 2026-12-17: its own definition): `Dsig.Spine.qromEnvelopeAt 40 k 256` at the
+  QROM credit `⌊powBits / 2⌋` at most `2^-80`, and `Dsig.Spine.classicalEnvelopeAt 256` at the full
   credit at most `2^-104` (32-byte digests);
 * `Common128`, for comparison only: the error at the full credit at most `2^-128`, no query budget.
 
@@ -131,8 +131,8 @@ def shapeOk (r : Row) : Bool :=
 def levelOk (r : Row) : Bool :=
   match r.target with
   | .everyday80 =>
-    decide (BinZkPlan.qromEnvelopeAt 40 r.challengeRounds 256 (r.rbr (r.powBits / 2)) ≤ Frac.twoNeg 80) &&
-      decide (BinZkPlan.classicalEnvelopeAt 256 (r.rbr r.powBits) ≤ Frac.twoNeg 104)
+    decide (Dsig.Spine.qromEnvelopeAt 40 r.challengeRounds 256 (r.rbr (r.powBits / 2)) ≤ Frac.twoNeg 80) &&
+      decide (Dsig.Spine.classicalEnvelopeAt 256 (r.rbr r.powBits) ≤ Frac.twoNeg 104)
   | .common128 => decide (r.rbr r.powBits ≤ Frac.twoNeg 128)
 
 def meets (r : Row) : Bool := r.shapeOk && r.proximity.isSome && r.levelOk

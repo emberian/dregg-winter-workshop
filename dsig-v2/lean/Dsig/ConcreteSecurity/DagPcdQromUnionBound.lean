@@ -42,8 +42,7 @@ set_option exponentiation.threshold 8192
 
 open Dsig.ConcreteSecurity
 open Dsig.ConcreteSecurity.BinPcsPlan (Row Target)
-open Dsig.ConcreteSecurity.BinZkPlan (qromEnvelopeAt qromEnvelopeAt_eq)
-open Dsig.Spine (qromEnvelope qromEnvelope_mono frac_mul_le_mul)
+open Dsig.Spine (qromEnvelopeAt qromEnvelopeAt_mono frac_mul_le_mul)
 
 /-! ## 1. Exact Fraction Sum and Power-of-Two Headroom Lemmas -/
 
@@ -149,51 +148,28 @@ theorem interactive_rbr_union_bound (roundErrs : List Frac) (k : Nat) (epsRbr : 
     rw [Frac.le_def]; simpa using hk
   exact Frac.le_trans h1 (frac_mul_le_mul h2 (Frac.le_refl _))
 
-/-- Monotonicity of `[CDHZ25]` `qromEnvelopeAt`: increasing `logT`, `k`, or `eps`, or shrinking
-digest width `digest`, only increases the QROM failure bound. -/
-theorem qromEnvelopeAt_mono {logT₁ logT₂ k₁ k₂ d₁ d₂ : Nat} {e₁ e₂ : Frac}
-    (ht : logT₁ ≤ logT₂) (hk : k₁ ≤ k₂) (hd : d₂ ≤ d₁) (he : e₁ ≤ e₂) :
-    qromEnvelopeAt logT₁ k₁ d₁ e₁ ≤ qromEnvelopeAt logT₂ k₂ d₂ e₂ := by
-  unfold qromEnvelopeAt
-  have hT : 2 ^ logT₁ ≤ 2 ^ logT₂ := Nat.pow_le_pow_right (by decide) ht
-  have hpair :
-      (⟨320 * ((2 ^ logT₁ + k₁ + 1) * (2 ^ logT₁ + k₁)), 1, Nat.one_pos⟩ : Frac) ≤
-      ⟨320 * ((2 ^ logT₂ + k₂ + 1) * (2 ^ logT₂ + k₂)), 1, Nat.one_pos⟩ := by
-    rw [Frac.le_def]
-    simp only [Nat.mul_one]
-    exact Nat.mul_le_mul_left 320
-      (Nat.mul_le_mul (Nat.add_le_add_right (Nat.add_le_add hT hk) 1) (Nat.add_le_add hT hk))
-  have hmerkle :
-      (⟨6380 * (2 ^ logT₁) ^ 3, 2 ^ d₁, Nat.pow_pos (by decide)⟩ : Frac) ≤
-      ⟨6380 * (2 ^ logT₂) ^ 3, 2 ^ d₂, Nat.pow_pos (by decide)⟩ := by
-    rw [Frac.le_def]
-    have hT3 : (2 ^ logT₁) ^ 3 ≤ (2 ^ logT₂) ^ 3 := Nat.pow_le_pow_left hT 3
-    have hD : 2 ^ d₂ ≤ 2 ^ d₁ := Nat.pow_le_pow_right (by decide) hd
-    exact Nat.mul_le_mul (Nat.mul_le_mul_left 6380 hT3) hD
-  exact frac_mul_le_mul (Frac.le_refl _) (Frac.add_le_add (frac_mul_le_mul hpair he) hmerkle)
-
 /-- Exact `[CDHZ25]` `(T + k + 1)(T + k)` threshold at `T = 2^64`, `k ≤ 256`, 384-bit
 `TurboSHAKE256` Merkle digests, and `GF(2^320)` algebraic folding degree `≤ 2^20`:
 `rbrBits ≥ 285` guarantees total per-node error `≤ 2^-148`! -/
 theorem cdhz25_qrom_rbr285_and_gf320_le_148 :
-    qromEnvelope 256 (Frac.twoNeg 285) +
+    qromEnvelopeAt 64 256 384 (Frac.twoNeg 285) +
       (⟨2 ^ 20, 2 ^ 320, Nat.two_pow_pos 320⟩ : Frac) ≤ Frac.twoNeg 148 := by
   decide +kernel
 
 /-- At `rbrBits ≥ 305` (providing full `2 × 148 + 9`-bit margin), the `[CDHZ25]` QROM error at
 `T = 2^64`, `k ≤ 256` is even below `2^-168` (`≪ 2^-148`). -/
 theorem cdhz25_qrom_rbr305_le_168 :
-    qromEnvelope 256 (Frac.twoNeg 305) +
+    qromEnvelopeAt 64 256 384 (Frac.twoNeg 305) +
       (⟨2 ^ 20, 2 ^ 320, Nat.two_pow_pos 320⟩ : Frac) ≤ Frac.twoNeg 168 := by
   decide +kernel
 
 /-- Parametric version: any node with `k ≤ 256`, `epsRbr ≤ 2^-285`, and `GF(2^320)` folding degree
-`deg ≤ 2^20` satisfies `qromEnvelope k epsRbr + deg / 2^320 ≤ 2^-148`. -/
+`deg ≤ 2^20` satisfies `qromEnvelopeAt 64 k 384 epsRbr + deg / 2^320 ≤ 2^-148`. -/
 theorem cdhz25_qrom_rbr_and_gf320_fold_148 {k deg : Nat} {epsRbr : Frac}
     (hk : k ≤ 256) (heps : epsRbr ≤ Frac.twoNeg 285) (hdeg : deg ≤ 2 ^ 20) :
-    qromEnvelope k epsRbr + (⟨deg, 2 ^ 320, Nat.two_pow_pos 320⟩ : Frac) ≤ Frac.twoNeg 148 := by
-  have h1 : qromEnvelope k epsRbr ≤ qromEnvelope 256 (Frac.twoNeg 285) :=
-    qromEnvelope_mono hk heps
+    qromEnvelopeAt 64 k 384 epsRbr + (⟨deg, 2 ^ 320, Nat.two_pow_pos 320⟩ : Frac) ≤ Frac.twoNeg 148 := by
+  have h1 : qromEnvelopeAt 64 k 384 epsRbr ≤ qromEnvelopeAt 64 256 384 (Frac.twoNeg 285) :=
+    qromEnvelopeAt_mono (Nat.le_refl _) hk (Nat.le_refl _) heps
   have h2 : (⟨deg, 2 ^ 320, Nat.two_pow_pos 320⟩ : Frac) ≤
       ⟨2 ^ 20, 2 ^ 320, Nat.two_pow_pos 320⟩ := by
     rw [Frac.le_def]; exact Nat.mul_le_mul_right _ hdeg
@@ -213,7 +189,7 @@ structure DagPcdNodeSpec where
 
 /-- Single-node `[CDHZ25]` QROM error at `T = 2^64` queries and 384-bit `TurboSHAKE256` digests. -/
 def DagPcdNodeSpec.qromErr (v : DagPcdNodeSpec) : Frac :=
-  qromEnvelope v.challengeRounds v.rbrErr
+  qromEnvelopeAt 64 v.challengeRounds 384 v.rbrErr
 
 /-- Total single-node soundness failure bound: `[CDHZ25]` QROM extraction + `GF(2^320)` fold. -/
 def DagPcdNodeSpec.totalNodeErr (v : DagPcdNodeSpec) : Frac :=
@@ -310,11 +286,11 @@ theorem dag_pcd_1m_nodes_rbr305_zero_loss (cone : DagPcdCone)
 /-! ## 4. Concrete Certified `BinPcs` `Qrom148` Row (`+20`-Bit Headroom) -/
 
 /-- Decidable headroom check for a `BinPcsPlan.Row` targeting `128 + h` QROM bits (`rbr ≤ 2^-(264 + h)`
-and `qromEnvelope k rbr ≤ 2^-(128 + h)`). -/
+and `qromEnvelopeAt 64 k 384 rbr ≤ 2^-(128 + h)`). -/
 def rowMeetsQromHeadroom (r : Row) (h : Nat) : Bool :=
   r.shapeOk && r.shape.proximity.isSome &&
     decide (r.rbr ≤ Frac.twoNeg (264 + h)) &&
-    decide (qromEnvelope r.challengeRounds r.rbr ≤ Frac.twoNeg (128 + h))
+    decide (qromEnvelopeAt 64 r.challengeRounds 384 r.rbr ≤ Frac.twoNeg (128 + h))
 
 /-- Concrete `bitVars = 20` `Qrom148` row (`+14` queries over `Qrom128`'s `176`, same `pad_bits = 8`
 under `UniformPlan`!). -/
@@ -335,7 +311,7 @@ QROM soundness (`≤ 2^-148`), while `189` queries misses `148` bits (tight!). -
 theorem qrom148_row20_meets_and_tight :
     rowMeetsQromHeadroom qrom148Row20 20 = true ∧
     rowMeetsQromHeadroom { qrom148Row20 with queries := 189 } 20 = false ∧
-    qromEnvelope qrom148Row20.challengeRounds qrom148Row20.rbr +
+    qromEnvelopeAt 64 qrom148Row20.challengeRounds 384 qrom148Row20.rbr +
       (⟨2 ^ 20, 2 ^ 320, Nat.two_pow_pos 320⟩ : Frac) ≤ Frac.twoNeg 148 := by
   decide +kernel
 
@@ -510,10 +486,10 @@ theorem tooth_zero_headroom_dag_exceeds_128bit_budget :
 /-- Sharp RBR threshold tooth: `284` RBR bits is one bit short of `148` QROM bits under `[CDHZ25]`
 at `T = 2^64`, `k = 26` (`~147.65 < 148`). -/
 theorem tooth_rbr_284_misses_qrom148 :
-    ¬ (qromEnvelope 26 (Frac.twoNeg 284) ≤ Frac.twoNeg 148) := by
+    ¬ (qromEnvelopeAt 64 26 384 (Frac.twoNeg 284) ≤ Frac.twoNeg 148) := by
   decide +kernel
 
-#assert_std_axioms interactive_rbr_union_bound qromEnvelopeAt_mono
+#assert_std_axioms interactive_rbr_union_bound
   cdhz25_qrom_rbr285_and_gf320_le_148 cdhz25_qrom_rbr305_le_168
   cdhz25_qrom_rbr_and_gf320_fold_148
   dag_pcd_cone_sound_of_all_nodes_sound dag_pcd_noncompliant_root_implies_node_failure

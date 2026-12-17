@@ -61,8 +61,11 @@ def rbrScalar (r : Row) : Frac :=
 def meetsScalar (r : Row) : Bool :=
   decide (r.rbrScalar ≤ Frac.twoNeg r.rbrBits) &&
     decide ((match r.target with
-      | .classical128 => Dsig.Spine.classicalRomEnvelope r.rbrScalar
-      | .qrom128 | .qrom148 => Dsig.Spine.qromEnvelope r.challengeRounds r.rbrScalar)
+      | .classical128 => Dsig.Spine.classicalEnvelopeAt (8 * r.target.digestBytes) r.rbrScalar
+      | .qrom128 | .qrom148 =>
+        Dsig.Spine.qromEnvelopeAt 64 r.challengeRounds (8 * r.target.digestBytes) r.rbrScalar
+      | .common128 => r.rbrScalar
+      | .everyday80 => everyday80Envelope (8 * r.target.digestBytes) r.challengeRounds r.rbrScalar)
         ≤ Frac.twoNeg r.soundnessBits)
 
 end Row

@@ -41,7 +41,7 @@ chaining `chainBack` follows and lets an inverse query land inside a chain (at m
 `t^2 · 2^-512 ≤ t^2 / 2 · 2^-(8d)`, as `d ≤ 64`); or a call the verifier makes on data the strategy
 never queried returns the digest it compares against (at most `t · 2^-(8d)`). Together at most
 `(t^2 + t) / 2^(8d) ≤ 2 t^2 / 2^(8d)`; the term charges `4 t^2 / 2^(8d)`, the accounting's
-`classicalRomEnvelope` form: `4 t^2 / 2^384` at 48-byte digests, `4 t^2 / 2^256` at the 32-byte
+`classicalEnvelopeAt` form: `4 t^2 / 2^384` at 48-byte digests, `4 t^2 / 2^256` at the 32-byte
 digests of `common128`, where at `t = 2^64` it is `2^-126`. `verifierCalls r = 2^20 (1 + queries)`
 bounds the verifier's calls from the decoder's limits: at most `1024 · 64 · 5 + 4097 · 5 + 64 · 16`
 transcript words (under `2^19` calls, a call per absorbed or drawn word at most) plus, per query and

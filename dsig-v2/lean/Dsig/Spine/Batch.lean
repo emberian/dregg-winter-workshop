@@ -1918,25 +1918,25 @@ theorem forged_leaf_rejected_by_binpcs :
 
 end OpeningSound
 
-/-! ## Envelopes: the round-by-round error at `2^64` adversary queries -/
+/-! ## Envelopes: the round-by-round error at `2^logT` adversary queries and `digestBits`-bit digests -/
 
 section Envelopes
 
 open Dsig.ConcreteSecurity
 
-/-- Classical ROM soundness envelope at `t = 2^64` queries and 384-bit `TurboSHAKE256` Merkle
-digests (`t · ε_RBR + 4 t^2 / 2^384`, `accounting::classical_envelope`). -/
-def classicalRomEnvelope (epsRbr : Frac) : Frac :=
-  ⟨2 ^ 64, 1, Nat.one_pos⟩ * epsRbr + ⟨4 * (2 ^ 64) ^ 2, 2 ^ 384, two_pow_pos 384⟩
+/-- Classical ROM soundness envelope at `t = 2^64` queries and `digestBits`-bit Merkle digests
+(`t · ε_RBR + 4 t^2 / 2^digestBits`, `accounting::classical_envelope_at`). -/
+def classicalEnvelopeAt (digestBits : Nat) (epsRbr : Frac) : Frac :=
+  ⟨2 ^ 64, 1, Nat.one_pos⟩ * epsRbr + ⟨4 * (2 ^ 64) ^ 2, 2 ^ digestBits, two_pow_pos digestBits⟩
 
-/-- Multi-round `[CDHZ25]` QROM soundness envelope at `t = 2^64` queries, `k` challenge rounds,
-and 384-bit `TurboSHAKE256` Merkle digests (`slack · (320 (t + k + 1)(t + k) ε_RBR + 6380 t^3 / 2^384)`,
-`slack = 1016071 / 10^6 ≥ 2^0.023`, `accounting::qrom_envelope`). -/
-def qromEnvelope (k : Nat) (epsRbr : Frac) : Frac :=
+/-- Multi-round `[CDHZ25]` QROM soundness envelope at `t = 2^logT` queries, `k` challenge rounds and
+`digestBits`-bit Merkle digests (`slack · (320 (t + k + 1)(t + k) ε_RBR + 6380 t^3 / 2^digestBits)`,
+`slack = 1016071 / 10^6 ≥ 2^0.023`, `accounting::qrom_envelope_at`). -/
+def qromEnvelopeAt (logT k digestBits : Nat) (epsRbr : Frac) : Frac :=
   let slack : Frac := ⟨1016071, 10 ^ 6, by decide⟩
-  let t := 2 ^ 64
+  let t := 2 ^ logT
   slack * (⟨320 * ((t + k + 1) * (t + k)), 1, Nat.one_pos⟩ * epsRbr +
-    ⟨6380 * t ^ 3, 2 ^ 384, two_pow_pos 384⟩)
+    ⟨6380 * t ^ 3, 2 ^ digestBits, two_pow_pos digestBits⟩)
 
 theorem frac_mul_le_mul {a b c d : Frac} (hab : a ≤ b) (hcd : c ≤ d) : a * c ≤ b * d :=
   Dsig.Tactics.SoundnessBound.Frac.mul_le_mul hab hcd
@@ -1947,22 +1947,35 @@ theorem frac_le_max_right (a b : Frac) : b ≤ Frac.max a b :=
 theorem frac_le_add_right (a b : Frac) : b ≤ a + b :=
   Dsig.Tactics.SoundnessBound.Frac.le_add_right a b
 
-/-- Monotonicity of `classicalRomEnvelope` in RBR error. -/
-theorem classicalRomEnvelope_mono {e₁ e₂ : Frac} (he : e₁ ≤ e₂) :
-    classicalRomEnvelope e₁ ≤ classicalRomEnvelope e₂ :=
-  Frac.add_le_add (Dsig.Tactics.SoundnessBound.Frac.mul_le_mul (Frac.le_refl _) he) (Frac.le_refl _)
-
-theorem qromEnvelope_mono {k₁ k₂ : Nat} {e₁ e₂ : Frac} (hk : k₁ ≤ k₂) (he : e₁ ≤ e₂) :
-    qromEnvelope k₁ e₁ ≤ qromEnvelope k₂ e₂ := by
-  unfold qromEnvelope
-  apply frac_mul_le_mul (Frac.le_refl _)
-  refine Frac.add_le_add (frac_mul_le_mul ?_ he) (Frac.le_refl _)
+/-- `classicalEnvelopeAt` grows with the round-by-round error and as the digests shrink. -/
+theorem classicalEnvelopeAt_mono {d₁ d₂ : Nat} {e₁ e₂ : Frac} (hd : d₂ ≤ d₁) (he : e₁ ≤ e₂) :
+    classicalEnvelopeAt d₁ e₁ ≤ classicalEnvelopeAt d₂ e₂ := by
+  refine Frac.add_le_add (Dsig.Tactics.SoundnessBound.Frac.mul_le_mul (Frac.le_refl _) he) ?_
   rw [Frac.le_def]
-  show 320 * ((2 ^ 64 + k₁ + 1) * (2 ^ 64 + k₁)) * 1 ≤
-    320 * ((2 ^ 64 + k₂ + 1) * (2 ^ 64 + k₂)) * 1
-  refine Nat.mul_le_mul_right 1 (Nat.mul_le_mul_left 320 (Nat.mul_le_mul ?_ ?_))
-  · exact Nat.add_le_add_right (Nat.add_le_add_left hk _) 1
-  · exact Nat.add_le_add_left hk _
+  exact Nat.mul_le_mul_left _ (Nat.pow_le_pow_right (by decide) hd)
+
+/-- `qromEnvelopeAt` grows with the query budget, the rounds and the round-by-round error, and as
+the digests shrink. -/
+theorem qromEnvelopeAt_mono {logT₁ logT₂ k₁ k₂ d₁ d₂ : Nat} {e₁ e₂ : Frac}
+    (ht : logT₁ ≤ logT₂) (hk : k₁ ≤ k₂) (hd : d₂ ≤ d₁) (he : e₁ ≤ e₂) :
+    qromEnvelopeAt logT₁ k₁ d₁ e₁ ≤ qromEnvelopeAt logT₂ k₂ d₂ e₂ := by
+  unfold qromEnvelopeAt
+  have hT : 2 ^ logT₁ ≤ 2 ^ logT₂ := Nat.pow_le_pow_right (by decide) ht
+  have hpair :
+      (⟨320 * ((2 ^ logT₁ + k₁ + 1) * (2 ^ logT₁ + k₁)), 1, Nat.one_pos⟩ : Frac) ≤
+      ⟨320 * ((2 ^ logT₂ + k₂ + 1) * (2 ^ logT₂ + k₂)), 1, Nat.one_pos⟩ := by
+    rw [Frac.le_def]
+    simp only [Nat.mul_one]
+    exact Nat.mul_le_mul_left 320
+      (Nat.mul_le_mul (Nat.add_le_add_right (Nat.add_le_add hT hk) 1) (Nat.add_le_add hT hk))
+  have hmerkle :
+      (⟨6380 * (2 ^ logT₁) ^ 3, 2 ^ d₁, two_pow_pos d₁⟩ : Frac) ≤
+      ⟨6380 * (2 ^ logT₂) ^ 3, 2 ^ d₂, two_pow_pos d₂⟩ := by
+    rw [Frac.le_def]
+    have hT3 : (2 ^ logT₁) ^ 3 ≤ (2 ^ logT₂) ^ 3 := Nat.pow_le_pow_left hT 3
+    have hD : 2 ^ d₂ ≤ 2 ^ d₁ := Nat.pow_le_pow_right (by decide) hd
+    exact Nat.mul_le_mul (Nat.mul_le_mul_left 6380 hT3) hD
+  exact frac_mul_le_mul (Frac.le_refl _) (Frac.add_le_add (frac_mul_le_mul hpair he) hmerkle)
 
 end Envelopes
 

@@ -128,10 +128,10 @@ open Dsig.Spine in
 /-- `Row.soundness` at round-by-round error `e`. -/
 def soundnessAt (r : Row) (e : Frac) : Frac :=
   match r.target with
-  | .classical128 => classicalRomEnvelope e
-  | .qrom128 | .qrom148 => qromEnvelope r.challengeRounds e
+  | .classical128 => classicalEnvelopeAt 384 e
+  | .qrom128 | .qrom148 => qromEnvelopeAt 64 r.challengeRounds 384 e
   | .common128 => e
-  | .everyday80 => Row.everyday80Envelope r.challengeRounds e
+  | .everyday80 => Row.everyday80Envelope 256 r.challengeRounds e
 
 def levelOkAt (r : Row) (l mca : Nat) : Bool :=
   let e := rbrAt r l mca

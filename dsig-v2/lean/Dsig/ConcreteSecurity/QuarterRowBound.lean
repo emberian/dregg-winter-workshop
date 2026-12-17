@@ -28,7 +28,7 @@ whole-spend composition or hiding theorem is established here.
 
 namespace Dsig.ConcreteSecurity.QuarterRowBound
 
-open Dsig.Spine (binPcsFieldSize frac_mul_le_mul qromEnvelope qromEnvelope_mono)
+open Dsig.Spine (binPcsFieldSize frac_mul_le_mul qromEnvelopeAt qromEnvelopeAt_mono)
 
 def height : Nat := 5
 def columns : Nat := 512 * 2 ^ 9
@@ -86,12 +86,12 @@ theorem interactive_le (p : Plan) {fold checks sample acceptance : Frac}
 theorem qrom_le (p : Plan) {fold checks sample rbr advantage : Frac} {rounds : Nat}
     (hf : fold ≤ p.foldError) (hc : checks ≤ p.checksError) (hs : sample ≤ p.sampling)
     (hrbr : rbr ≤ fold + checks + sample * Frac.twoNeg credit)
-    (hk : rounds ≤ 64) (hrom : advantage ≤ qromEnvelope rounds rbr)
+    (hk : rounds ≤ 64) (hrom : advantage ≤ qromEnvelopeAt 64 rounds 384 rbr)
     {rbrBits bits : Nat} (he : p.budget credit ≤ Frac.twoNeg rbrBits)
-    (ha : qromEnvelope 64 (p.budget credit) ≤ Frac.twoNeg bits) :
+    (ha : qromEnvelopeAt 64 64 384 (p.budget credit) ≤ Frac.twoNeg bits) :
     rbr ≤ Frac.twoNeg rbrBits ∧ advantage ≤ Frac.twoNeg bits := by
   have h := Frac.le_trans hrbr (p.budget_of_terms hf hc hs credit)
-  exact ⟨Frac.le_trans h he, Frac.le_trans hrom (Frac.le_trans (qromEnvelope_mono hk h) ha)⟩
+  exact ⟨Frac.le_trans h he, Frac.le_trans hrom (Frac.le_trans (qromEnvelopeAt_mono (Nat.le_refl _) hk (Nat.le_refl _) h) ha)⟩
 
 end Plan
 
@@ -108,13 +108,13 @@ both sides to integer powers, avoiding logarithms and rounding. -/
 theorem numerical :
     full.budget 0 ≤ Frac.twoNeg 258 ∧ (full.budget 0)^50 < Frac.twoNeg 12903 ∧
     full.budget credit ≤ Frac.twoNeg 267 ∧
-    qromEnvelope 64 (full.budget credit) ≤ Frac.twoNeg 130 ∧
-    (qromEnvelope 64 (full.budget credit))^100 < Frac.twoNeg 13071 := by decide +kernel
+    qromEnvelopeAt 64 64 384 (full.budget credit) ≤ Frac.twoNeg 130 ∧
+    (qromEnvelopeAt 64 64 384 (full.budget credit))^100 < Frac.twoNeg 13071 := by decide +kernel
 
 /-- The earlier byte screen's threshold already misses the envelope using
 the sampling term alone, even at zero charged rounds. -/
 theorem previous_threshold :
-    Frac.twoNeg 128 < qromEnvelope 0 (({ full with threshold := 12447 } : Plan).sampling * Frac.twoNeg credit) := by
+    Frac.twoNeg 128 < qromEnvelopeAt 64 0 384 (({ full with threshold := 12447 } : Plan).sampling * Frac.twoNeg credit) := by
   decide +kernel
 
 /-- Arithmetic on a free fraction `acceptance`: the union bound `hunion` and the term
@@ -130,7 +130,7 @@ reduction `hrom` as undischarged hypotheses. -/
 theorem qrom_bound {fold checks sample rbr advantage : Frac} {rounds : Nat}
     (hf : fold ≤ full.foldError) (hc : checks ≤ full.checksError) (hs : sample ≤ full.sampling)
     (hrbr : rbr ≤ fold + checks + sample * Frac.twoNeg credit)
-    (hk : rounds ≤ 64) (hrom : advantage ≤ qromEnvelope rounds rbr) :
+    (hk : rounds ≤ 64) (hrom : advantage ≤ qromEnvelopeAt 64 rounds 384 rbr) :
     rbr ≤ Frac.twoNeg 267 ∧ advantage ≤ Frac.twoNeg 130 :=
   full.qrom_le hf hc hs hrbr hk hrom numerical.2.2.1 numerical.2.2.2.1
 
@@ -183,9 +183,9 @@ set_option exponentiation.threshold 32768 in
 theorem projected_numerical :
     projected.budget 0 ≤ Frac.twoNeg 256 ∧ (projected.budget 0)^100 < Frac.twoNeg 25639 ∧
     projected.budget credit ≤ Frac.twoNeg 265 ∧
-    qromEnvelope 64 (projected.budget credit) ≤ Frac.twoNeg 128 ∧
+    qromEnvelopeAt 64 64 384 (projected.budget credit) ≤ Frac.twoNeg 128 ∧
     (projected.budget credit)^100 < Frac.twoNeg 26527 ∧
-    (qromEnvelope 64 (projected.budget credit))^25 < Frac.twoNeg 3223 := by decide +kernel
+    (qromEnvelopeAt 64 64 384 (projected.budget credit))^25 < Frac.twoNeg 3223 := by decide +kernel
 
 /-- Arithmetic only, as `interactive_bound`: `hunion`, `hf`, `hc` and `hs` are hypotheses. -/
 theorem projected_interactive_bound {fold checks sample acceptance : Frac}
@@ -199,7 +199,7 @@ theorem projected_qrom_bound {fold checks sample rbr advantage : Frac} {rounds :
     (hf : fold ≤ projected.foldError) (hc : checks ≤ projected.checksError)
     (hs : sample ≤ projected.sampling)
     (hrbr : rbr ≤ fold + checks + sample * Frac.twoNeg credit)
-    (hk : rounds ≤ 64) (hrom : advantage ≤ qromEnvelope rounds rbr) :
+    (hk : rounds ≤ 64) (hrom : advantage ≤ qromEnvelopeAt 64 rounds 384 rbr) :
     rbr ≤ Frac.twoNeg 265 ∧ advantage ≤ Frac.twoNeg 128 :=
   projected.qrom_le hf hc hs hrbr hk hrom projected_numerical.2.2.1 projected_numerical.2.2.2.1
 
