@@ -9,11 +9,13 @@ publication. The reader still checks the storage proof.
 Run the [experiment](placement-effects.py) from the workshop root with
 uv, Anvil, cast and the Lean vault artifacts. Optionally append the
 `base.txt` emitted by [the lifter](../../dreggference/research/evm-read/Emit.lean).
-The default is the observed mapping base 100. The test creates and stops
-a private node and reads a local frozen bank.
+The default is the observed mapping base 100. The Osaka experiment
+creates and stops a private node. A separate Rust test reads a frozen
+Agave bank offline.
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 uv run --python 3.13 docs/notes/placement-effects.py
+swarm-build cargo test --manifest-path consensus/Cargo.toml --locked -j2 --lib delta::tests::placement_effects -- --nocapture
 ```
 
 ## Minimize what crosses the boundary
@@ -88,7 +90,8 @@ a binding to the same history or a [joint relation](authority-plans.md).
 ## A bank where the same shortcut fails
 
 The [slot 5 fixture](../../panzk/research/bank/fixtures/fill.policy.json)
-uses a separate local test pin. The script extracts the footer, recomputes
+uses a separate local test pin. The [Rust test](../../consensus/src/delta.rs)
+extracts the footer, recomputes
 the [bank delta](solana-bank-binding.md) and derives the 197-byte fill
 record from the approved route. All 11 single-change omissions failed.
 The 20 live images consumed 326,111 hash input bytes and 640 BLAKE3 XOF

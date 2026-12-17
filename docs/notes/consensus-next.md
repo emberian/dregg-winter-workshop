@@ -37,13 +37,13 @@ a concrete reason to keep rank selection outside the certificate sender.
   independently approved 2,382,344-byte ELF locally. Restore it under
   the actual loader metadata and authenticate both complete account
   images. Including one copy of each of two bank openings, the gzip
-  falls from 1,037,570 to 17,906 bytes. Seven alternating samples took
+  falls from 1,037,570 to 17,906 bytes. Seven December 15 samples took
   38.0 and 29.69 ms median on hbox. A new receiver still needs the ELF.
   Local hashing still covers every byte.
 
 ## One check for several requested facts
 
-[observe_credits](../../consensus/agave/verify.py) takes a receiver's
+[observe_credits](../../consensus/src/bank.rs) takes a receiver's
 anchor, ordered requests and one edge. It checks the certificate, footer,
 bank, Clock and deployment once, then derives each record directly from
 the changed postimages. The receiver supplies the network, slot, terms,
@@ -52,8 +52,8 @@ The implementation targets one-lamport re-observations, contiguous slots,
 a single validator and the tested genesis deployment. A read preserves
 the original outcome time. It grants no payment or publication authority.
 
-In consensus/agave with the [frozen-bank prerequisites](frozen-bank.md),
-run `env/bin/python -B observe.py`. The retained Run10 edge for the two
+From the workshop root with the [frozen-bank prerequisites](frozen-bank.md),
+run `scripts/check-consensus-wave bank`. The retained Run10 edge for the two
 expiries supplies the ordered answers B, A, B. Every answer matches its
 original 197-byte EVM input and singleton root. A wrong second pin, payee
 or slot refuses the whole batch. The compact receiver uses this same
@@ -83,7 +83,7 @@ GLM and Kimi both distinguished the externally replayed Run7 deployment
 control from a stand-alone authenticated code observation. The latter
 requires both program images and a receiver-selected outcome. A valid
 fill refused an expiry request. Wrong network, slot, pin, payee and kind
-each refused an entire mixed batch. The repeated full and compact timings
+each refused an entire mixed batch. The original December 15 full and compact timings
 after adding explicit kind checks were 39.09 and 30.06 ms.
 
 A reviewer proposed requiring a deletion in the rollback control.
@@ -91,5 +91,5 @@ The prefunded marker survived the failed transaction unchanged. The
 stronger correct check here excludes the key from **all** net rows,
 including deletions. That still says nothing about whether an unchanged
 account exists. Another concern was the new owner and executable flag.
-Route.record already requires the new live image with the program owner
+`Opened::record` already requires the new live image with the program owner
 and executable false. Both checks run before returning a credit.

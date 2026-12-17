@@ -1,6 +1,6 @@
 """Check every byte on private Osaka against blake3. Run from workshop root.
 
-Install consensus/agave/requirements.txt, or set BLAKE3_RLIB to a local
+Install blake3==1.0.12, or set BLAKE3_RLIB to a local
 blake3 rlib built by the current Rust toolchain with its deps alongside.
 """
 import gzip

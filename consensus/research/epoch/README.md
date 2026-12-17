@@ -51,43 +51,26 @@ whose old and new weights change a quorum verdict.
 
 ## Reproduce
 
-Use the [Agave setup](../../../docs/notes/frozen-bank.md), including
-its Python environment and frozen-cert binary. From this directory run
-`../../agave/env/bin/python -B check.py` for cold verification.
-FROZEN_CERT can override the binary path. For a fresh isolated capture
-with 4.5.0 tools on PATH, choose a new private directory and run
+Follow the [native Rust replay and capture instructions](../votor/src/bin/replay_vectors/README.md).
+For an existing build, run from the workshop root with B set to the
+directory containing both native binaries.
 
 ```sh
-export SOLANA_RAYON_THREADS=2 RAYON_NUM_THREADS=2 SWARM_MEM_MAX=8G
-D=$(mktemp -d)
-gcc -shared -fPIC ../../agave/loopback.c -ldl -o "$D/loopback.so"
-P=$PWD
-cd "$D"
-swarm-build "$P/../../agave/env/bin/python" -B "$P/observe.py" v1
-swarm-build agave-ledger-tool -l v1/ledger accounts --no-snapshot --halt-at-slot 31 --output json >v1/31.json
-swarm-build agave-ledger-tool -l v1/ledger accounts --no-snapshot --halt-at-slot 66 --output json >v1/accounts.json 2>v1/replay.log
-swarm-build "$P/../../agave/env/bin/python" -B "$P/check.py" v1
+swarm-build "$B/replay-vectors" boundary consensus/research/epoch/boundary.json "$B/frozen-cert"
 ```
 
-Reserve loopback ports 28421–28423 and 28500–28600. Use only disposable
-local keypairs and keep the ledger private. The new public extract is
-v1/boundary.json. The harness targets the exact two-stake, one-validator
-schedule above and assumes timely activation, rewards and contiguous slots.
+On hbox, extracting from a private copy of the original stopped ledger
+reproduced the 18,036-byte publication with equal JSON values. A separate
+Rust capture sampled fresh local Agave 4.5.0 banks at 3, 35 and 67 and
+verified the four epoch boundaries with new keys. The narrow local profile
+assumes timely activation, rewards and contiguous slots.
 
 ## Independent Lean implementation
 
-On hbox the sibling lean-Solana-client at bd073d9 reproduced its checked-in
-tests/expected/bls.txt exactly, including four-key fast and slow threshold
-cases. [compare_lean.py](compare_lean.py) then fed the same four captured
-fast certificates to its Alpenglow.finalProven and Agave's native verifier.
-All 20 decisions matched. Both accepted the genuine certificates and the
-one-lamport single-rank control, and refused changed slot, shred version and
-block ID. Both received decoded fields and a supplied key. This comparison
-does not exercise parsing, stake provenance, replay or settlement.
-
-In a private Linux scratch directory containing the sibling's bootstrap/leanc,
-lib and rt from that revision, set E to this epoch directory and run
-
-```sh
-SWARM_MEM_MAX=4G swarm-build python3 -B "$E/compare_lean.py" "$E/boundary.json" "$E/../../agave/target/debug/frozen-cert"
-```
+The [native differential](lean/README.md) presents the four captured fast
+certificates to both the Lean client's Alpenglow.finalProven and Agave's
+native verifier. The 20 decisions cover valid certificates, a one-lamport
+single-rank control, and changed slot, shred version and block ID.
+The [three-key tests](quorum/README.md) separately use generated local
+votes with a stake-sensitive 80% versus 79% outcome. Neither control
+authenticates the stake distribution of a public chain.

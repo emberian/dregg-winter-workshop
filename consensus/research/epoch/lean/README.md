@@ -16,7 +16,7 @@ signatures verify, even in the 79% case. All three keys together pass
 for both targets. The eight trials cover both targets, both signer
 subsets and both forced tables.
 
-The [driver](check.py) writes non-ranked 160-byte epoch stake records
+The [Rust driver](../../votor/src/bin/check-epoch.rs) writes non-ranked 160-byte epoch stake records
 using deterministic, distinct node labels and the vote addresses supplied
 by the generator. It frames the aggregates as fast finality certificates
 with no rewards. The reader checks the vote-account-bound possession
@@ -54,17 +54,30 @@ Use a private Cargo target and the local Agave dependencies.
 ```sh
 export SWARM_MEM_MAX=3G CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2
 export CARGO_TARGET_DIR=$(mktemp -d)
-swarm-build cargo build -j2 --locked --offline --manifest-path consensus/research/votor/Cargo.toml --bin votor-epoch-quorum
-swarm-build python3 -B consensus/research/epoch/lean/check.py "$FORK" --native "$CARGO_TARGET_DIR/debug/votor-epoch-quorum"
+swarm-build cargo build -j2 --locked --offline --manifest-path consensus/research/votor/Cargo.toml \
+    --bin votor-epoch-quorum --bin check-epoch
+bin=$CARGO_TARGET_DIR/debug
+swarm-build "$bin/check-epoch" --native "$bin/votor-epoch-quorum" --fork "$FORK"
 ```
 
-Passing --native regenerates the fixture, compares its complete JSON
-contents and invokes the native verifier on the additional controls.
-Without it the driver only runs Lean against the checked-in fixture.
-The fork's bootstrap compiler runs with its whole-program kernel and
-proven flags. On hbox the native differential passed in about 2.8 seconds
-including the Lean compile, excluding the Rust build. Official Lean 4.36.0
-also type-checked Quorum.lean against the fork's built modules.
+The driver regenerates the fixture and checks byte equality before
+replay. When moving the binary between checkouts, pass `--epoch-dir DIR`
+to select the local directory containing boundary.json, lean/ and
+quorum/. Omitting `--fork` runs the native controls alone.
+
+[Captured.lean](Captured.lean) independently checks the four archived
+single-voter certificates. At each slot it compares the real weight,
+weight one, shifted slot, changed block and wrong network. The native
+CLI refuses the wrong network at enrollment. To also check that
+mutation against a previously enrolled key, add
+`--frozen-cert consensus/agave/target/debug/frozen-cert` to run all
+20 comparisons against the original verifier as well.
+
+Both Lean programs compiled with the fork's whole-program kernel and
+proven flags. On hbox the full differential including frozen-cert passed
+in about 3.4 seconds including Lean compilation and excluding the Rust
+build. Official Lean 4.36.0 also type-checked both Lean sources against
+the fork's built modules.
 
 These checks establish agreement for the tested decisions. Both readers
 still need a trusted schedule, a selected chain and an authenticated

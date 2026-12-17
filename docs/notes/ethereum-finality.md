@@ -1,6 +1,6 @@
 # Ethereum finality for SOL → ETH
 
-15 December 2026 · [offline replay](../../consensus/research/eth/replay.py) · [mainnet fixture](../../consensus/research/eth/mainnet.json) · [historical queries](../../consensus/src/query.rs) · [relay](consensus.md)
+16 December 2026 · [native offline replay](../../consensus/src/bin/eth-replay.rs) · [verifier](../../consensus/src/bin/eth_replay/mod.rs) · [mainnet fixture](../../consensus/research/eth/mainnet.json) · [historical queries](../../consensus/src/query.rs) · [relay](consensus.md)
 
 **Result.** One pinned mainnet beacon header authenticates two successive
 sync committees, a finalized execution block and a transaction with a successful
@@ -10,14 +10,22 @@ checkpoint program update, proof circuit or transfer in this experiment.
 
 ## Replay the captured payment
 
-From the workshop root run
+From a private workshop checkout on hbox run
 
 ```sh
-uv run consensus/research/eth/replay.py --controls
+CARGO_BUILD_JOBS=2 SWARM_MEM_MAX=4G swarm-build cargo run --offline \
+  --manifest-path consensus/Cargo.toml --bin eth-replay -- --controls
+CARGO_BUILD_JOBS=2 SWARM_MEM_MAX=4G swarm-build cargo test --offline \
+  --manifest-path consensus/Cargo.toml --bin eth-replay
 ```
 
-The script uses local evidence only. Add `--offline` after `uv run` once
-the Python dependencies are cached. The trust input is the finalized beacon
+The Rust binary embeds the captured fixture and uses local evidence only.
+The offline commands require cached Cargo dependencies. SSZ reconstruction
+and signing-domain checks feed subgroup-validated `blst` verification;
+canonical RLP and Patricia lookup adapt the existing wire verifier. The
+`blst` dependency uses `no-threads`. The earlier Python replay supplied the
+historical baseline; no Python process or proof result authorizes this run.
+The trust input is the finalized beacon
 **block root** at slot 15867904,
 `0x173df03aed0a96410ca4008cfd5b571d7ec951c0fe5ebbf6bd1fc63f8e0b4e44`.
 [Lodestar](https://lodestar-mainnet.chainsafe.io/eth/v1/beacon/headers/15867904)
@@ -47,8 +55,16 @@ each committee branch, truncated finality branch, wrong period, future slot,
 and either missing trie leaf. The replay fixes a historical cutoff at slot
 15879380 and accepts only two strictly advancing Fulu updates with all three
 slots in the expected period. These constraints are sufficient for this
-capture. They sacrifice liveness near boundaries. The script has no durable
-store, live clock, rebootstrap procedure or adversarial input size limits.
+capture. They sacrifice liveness near boundaries. Native tests also reject
+an altered signed proposer index, a malformed signature, surplus proof nodes,
+an unknown fork and committee fields in the finality-only projection. Five
+tests passed on hbox in 0.73 seconds using the exact native source in an
+isolated minimal crate; this was not a whole-workspace check.
+
+The binary has no durable store, live clock or rebootstrap procedure. Its
+only input is the embedded fixture and `--controls`; it is not an arbitrary
+untrusted-JSON service. RLP lengths and schema arities are bounded, but a
+future external-input interface also needs envelope and allocation bounds.
 
 ### Fixture provenance
 
@@ -144,11 +160,18 @@ checks the exact reservation, vault account and scope, receipt paths and
 frontier. It permits same-block publication or a fill in the direct parent.
 A later finalized tip cannot relax that ordering rule. A negative requires a
 post-expiry storage gap. Keep payment consumption and replay protection
-separate. This Python example ends before the workshop adapter.
+separate. This native example ends before the workshop adapter: it prints
+the authenticated historical result but does not construct a `TrustedTip`,
+accept workshop settlement evidence or change the consumer's trusted store.
 
-### Breadstuffs reuse at 93f2893d8
+### Breadstuffs findings at 93f2893d8
 
-* Port `eth-lightclient/src/ssz.rs`, beacon and committee hashing,
+These are historical source findings, not an audit of every later revision.
+The native replay uses the BLS aggregate pattern inspected there and adapts
+the workshop wire parser; it does not link the Breadstuffs light client or
+its Lean-backed decision layer.
+
+* Reusable components include `eth-lightclient/src/ssz.rs`, beacon and committee hashing,
   `compute_domain`, `compute_signing_root`, `sync_projection` with its
   `blst` checks, the Deneb payload hash in `execution.rs` and the branch
   reconstruction helpers. Enforce input bounds, sizes and fork-specific

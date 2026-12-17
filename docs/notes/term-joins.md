@@ -4,7 +4,7 @@ Run `uv run --no-project docs/notes/term-joins.py` at the workshop root.
 The [control](term-joins.py) reads the [slot 5 policy](../../panzk/research/bank/fixtures/fill.policy.json)
 and its compressed edge offline. It checks representation agreement. It
 assumes the two files and the public test invoice inputs in
-`consensus/agave/capture.py`. Bank authentication,
+`consensus/src/bin/bank-capture.rs`. Bank authentication,
 EVM execution and wallet approval remain separate obligations.
 
 Changing packed byte 375 from `b3` to `b2` changes intent `12366494…`

@@ -5,23 +5,26 @@ The local fork in ~/dev/dregg-lean-solana on workshop/certified-bank adds
 bd073d9b39385230793f6e53f1e0cce1fe220a56. The patch contains only our
 addition. The original checkout remains unchanged.
 
-The [offline check](check.py) consumes the public data shreds of slots
+The [native offline check](../../src/bin/lean-replay.rs) consumes the public data shreds of slots
 10–13 from [the actual code-opening run](../../../docs/notes/frozen-bank.md).
 It starts with an independently retained local control at slot 9. The
 194-byte prior is slot u64 LE, shred version u16 LE, BlockId, last tick,
 last FEC root, leader key (32 bytes each), compressed BLS key (48), and
-stake u64 LE. [Extraction](extract.py) used the stopped local ledger,
-its producer log and the rank table recorded for this run. Protect this
-pin separately from sender evidence.
+stake u64 LE. [Extraction](../../src/bin/lean_replay/capture.rs) uses
+the stopped local ledger, its producer log and the rank table recorded
+for this run. The receiver embeds the original pin and requires byte
+equality even when checking a separately extracted capture.
 
 The fork checks leader signatures, shred and entry consistency, parent
 links, the proof of history and the following footer's finality certificate
 for each target. Output is three lines of slot, BlockId, bank hash and last
 tick. Slot 13 carries the final certificate for 12 and is never emitted
-as a certified tip. Python requires the complete three-line result and
-compares the endpoints against native Agave evidence. It uses the
-independent receiver requests to check deployment, account transitions
-and recovered fill and expiry records against the actual EVM inputs.
+as a certified tip. The Rust host requires the complete three-line result
+and compares the endpoints against native Agave evidence. It uses the
+receiver's requests and [native bank reader](../../src/bank.rs) to check
+deployment, account transitions and recovered fill and expiry records
+against the actual EVM inputs. It prints the verified tips and roots as
+one JSON object only after all comparisons and controls pass.
 
 On hbox all three tips agreed. Both expiry answers came from slot 12,
 the paid fill from slot 10. We also checked the intermediate frozen bank
@@ -47,12 +50,27 @@ mkdir -p build
 SWARM_MEM_MAX=4G swarm-build taskset -c 4,5 bootstrap/leanc --whole --proven "" --kernel "" -I rt -I lib -o build/certified client/CertifiedBank.lean
 ```
 
-With the [Agave prerequisites](../../agave/requirements.txt) and the
-frozen-cert binary built, run from consensus/agave, setting FORK to
-the absolute checkout path.
+With the [frozen-cert binary](../../agave/Cargo.toml) built, run from the
+workshop root. Set FORK to the absolute checkout path and FROZEN_CERT
+to the native verifier. The checked-in capture needs no ledger database.
 
 ```sh
-SWARM_MEM_MAX=4G swarm-build taskset -c 4,5 env/bin/python -B ../research/lean-client/check.py "$FORK/build/certified"
+swarm-build cargo build --locked --offline -j2 --manifest-path consensus/Cargo.toml --bin lean-replay
+REPLAY=$PWD/consensus/target/debug/lean-replay
+SWARM_MEM_MAX=4G swarm-build taskset -c 4,5 "$REPLAY" check "$FORK/build/certified" "$FROZEN_CERT"
+```
+
+To collect again from a stopped Run10 ledger, set CAPTURE to the run
+directory containing `ledger/`, `ranks.json` and `anchor.json`.
+The [secondary reader](../votor/src/bin/replay_vectors/shreds.rs) uses a
+local RocksDB `ldb` command selected via LDB or PATH. The destination
+must be new. On Linux the collector stages in the destination parent
+before installing the complete set. This is a fixture exporter and
+does not guarantee crash durability.
+
+```sh
+swarm-build "$REPLAY" extract "$CAPTURE" "$NEW_CAPTURE"
+swarm-build "$REPLAY" check "$FORK/build/certified" "$FROZEN_CERT" "$NEW_CAPTURE"
 ```
 
 ## Independent transaction replay
@@ -80,9 +98,9 @@ and snapshot trust. No live validators or public funds were involved.
   from genesis, no warmup, with the tested slot regimes. This does not
   establish arbitrary activation histories or multi-validator authority.
 
-[spool.py](spool.py) writes LSBLOCK1 from the stopped private ledgers.
-Use the Agave Python environment, with the same private host and resource
-settings as the [original bank run](../../../docs/notes/frozen-bank.md).
+The same Rust collector writes LSBLOCK1 from the stopped private ledgers.
+Use the same private host and resource settings as the
+[original bank run](../../../docs/notes/frozen-bank.md).
 COPY below is a private copy of genesis.bin, genesis.tar.bz2 and rocksdb
 from the stopped ledger. No validator identity files are needed. Use a
 new scratch directory for each run. For the epoch ledger change 3 and
@@ -92,9 +110,16 @@ independently for real use.
 ```sh
 swarm-build agave-ledger-tool -l "$COPY" create-snapshot 3 snapshot
 swarm-build "$CLIENT" snapshot --file snapshot/*.zst --accounts state --workers 2
-swarm-build "$PYTHON" "$WORKSHOP/consensus/research/lean-client/spool.py" "$CAPTURE" blocks 3 13
+swarm-build "$REPLAY" spool "$CAPTURE" blocks 3 13
 swarm-build "$CLIENT" replay --state state --blocks blocks --count 10 --signatures 1 --require-match
 ```
+
+On hbox, native collection reproduced the original Run10 pin and all
+46 saved blocks across the two ledgers byte for byte. Both freshly
+extracted and checked-in shreds passed the three-tip check, including all
+seven refusals. The client matched the ten Run10 banks and checked five
+transaction signatures. Asking for an interval past the final available
+block failed without leaving a partial output directory.
 
 Local hbox paths are ~/lanes/dww-compare.ee13D0 for the binaries and
 scratch stores, ~/lanes/dww-e-812/run10 and ~/lanes/dww-epoch.Yqo2HQyg/v1

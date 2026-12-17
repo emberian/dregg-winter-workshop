@@ -1,9 +1,10 @@
 # What can we afford to forget?
 
 A retry slot can be somebody else's only route to an updated receipt.
-We ran a proposed replacement through the existing PanZK consumer before
-publishing it. Seven subscribers had independently held openings at count
-8. We kept them offline through two fills and the following append.
+We tested a proposed replacement with a native reader for the PanZK
+public-agent receipt format before publishing it. Seven subscribers held
+openings at count 8. We kept them offline through two fills and the
+following append.
 
 | Fills in order | Extra bytes with forwarding | Holder 0 silent | No forwarding | Extra at next append, no forwarding | Total |
 |---|---:|---:|---:|---:|---:|
@@ -19,8 +20,7 @@ revision 19, zero of seven isolated readers could renew in either history.**
 These are additional shared hash bytes under a finite catalog. Each
 reader already holds its old receipt, the old root and count, and a
 receiver-selected current service pin. The service still stores the
-checkpoint and one retry reply (855 or 856 bytes for the entire live
-record at revision 18). The figures exclude routing, database overhead,
+checkpoint and one retry reply. The figures exclude routing, file overhead,
 publication records, staging, network traffic and existing receipts.
 Forwarding assumes that a successful reader sends its verified opening to
 later readers. Silence means no forwarding, even when that holder can
@@ -31,8 +31,8 @@ recover its own receipt. Storage and communication have different costs.
 The [original example](public-agent.md) concerns subscriber 7. We issued
 the same Run10 public observation for 16 fresh random audience identifiers,
 reserving slots 1 and 15. The random identifiers avoid reconstructing the
-entire archive from predictable indices and a repeated answer. We advanced
-the already issued openings at indices 0 and 2 through 7 to count 8, then
+entire archive from predictable indices and a repeated answer. At issuance
+we extracted the openings for indices 0 and 2 through 7 at count 8, then
 verified them against that head. No subscriber has the initial leaf list
 as a recovery input.
 
@@ -61,23 +61,36 @@ receipt and checks the whole opening against the new root.
 
 ## What runs
 
-Use the evidence and independently chosen certificate verifier from
-[scripts/check-public-agent](../../scripts/check-public-agent). The
-private checkout also needs its bank-xof binary. Supply a fresh output
-directory or omit the last argument.
+Use existing Run10 evidence and an independently chosen frozen-cert
+verifier. Supply the public-agent evidence directory with its registration
+and expiry packets. Set `BANK_XOF` if the trusted bank-xof executable is
+outside its usual release directory. The gate uses Rust and Lean and
+builds offline. Supply a fresh output directory or omit the last argument.
 
 ```sh
 scripts/check-retention "$PUBLIC_AGENT_FIXTURES" "$PUBLIC_AGENT_CERT" NEW_OUTPUT
 ```
 
-The [runner](../../consensus/retention/run.py) previews the actual
-service.submit transition on a SQLite backup. Only hashes derivable
+The [runner](../../consensus/src/bin/receipt-retention.rs) uses the
+[native route checker](../../consensus/src/bin/route-compare.rs) with
+the receiver's fixed request pin for the Run10 expiry. It checks the
+197-byte account commitment again and projects question 4 from the
+confirmed expiry at slot 12. Changing the timestamp fails even with
+the same outcome. The [history code](../../consensus/src/bin/receipt_retention/history.rs)
+reuses the original SHA-256 leaf, branch, peak and request encodings.
+Two fixed revision 18 openings from the earlier public-agent run also
+reconstruct their pending predecessors in a compatibility test. The
+native fixture supports counts 8, 16 and 17. Its own Borsh envelope,
+pin and storage format are local to this experiment.
+
+Each fill verifies a pending opening and replaces that leaf while
+updating any remaining pending sibling. Only hashes derivable
 from the outgoing reply and previously retained material can be offered.
 For each candidate and forwarding schedule it runs the generated
 [receipt activity](../../panzk/research/public_agent/ReceiptActivity.lean).
 The normal path invokes the existing graft operation. The repair path
 tries a changed sibling in each possible position, then validates the
-whole opening. The [reader](../../consensus/retention/reader.py) passes
+whole opening. The [reader](../../consensus/src/bin/receipt_retention/activity.rs) passes
 successful advice through the same activity's await and retain steps.
 
 [Retention.select](../../consensus/compiler/Retention.lean) chooses a
@@ -91,9 +104,12 @@ owed item. The six theorem audits reported only propext, Classical.choice
 and Quot.sound.
 
 The host writes and syncs staged bytes, runs each reader in a new process,
-then commits the exact previewed service bytes and selected archive row in
-one existing publication.publish transaction conditional on the predecessor.
-After commit each isolated process opens the database with the subscriber's
+then commits the exact previewed head and selected archive bytes together.
+The [local store](../../consensus/src/bin/receipt_retention/store.rs)
+locks the directory, compares the complete predecessor and replaces a
+single file by atomic rename with file and directory sync. Immediate
+retries match the entire successor including its archive.
+After commit each isolated process opens the file with the subscriber's
 pin and old receipt. It gets no preview, staging path or forwarded receipt.
 The old branch and the new branch produce identical openings at both
 revisions. The harness represents a controller with the enrolled receipts
@@ -102,18 +118,29 @@ a way to establish coverage without collecting those receipts.
 
 Controls exercised a one-byte budget shortfall, false coverage for an empty
 offer, a torn checkpoint, a flipped fragment, interruption after staging,
-a competing head, and loss of the successful publication acknowledgment.
-An exact retry recovered the installed state and the same archive row.
+a competing head, stale pins and loss of the publication acknowledgment.
+The controller kills the publishing process after the synced replacement
+lands and before a response. An exact retry recovered the installed
+state and the same archive bytes.
 The first two independent reviews flagged the host contract and persistence
 boundary. We added the false coverage and torn-file controls, directory sync,
-and direct reopening of the installed database. The 128 schedules are
+and direct reopening of the installed state. The 128 schedules are
 evaluated in process. Fresh processes check the selected forwarding cases
 and committed isolated recovery. The catalog is exponential in distinct
 candidate hashes. This search is deliberately small.
 
+The [common download](node-design/memory.md) can also be derived from
+the two fill paths alone. The four hashes matched the selected final
+archive in both histories. All 16 subsets and four individual bit flips
+matched the predicted stalled subscribers. Seven fresh readers also
+reopened the final state from a second local copy given only its path
+and their original inputs. Both copies share one machine.
+
 Private hbox run on 16 December 2026 used the existing Run10 fixture under
 `dww-rec-evidence.LLi4Us/agent`, two threads and a 3 GiB job cap.
-Records from the full run are in `/tmp/tmp.OBj08YlIws` on hbox.
+The native run used 11,904 bytes on the public route, including 3,118
+bytes of registration. The earlier compatibility records came from
+`/tmp/tmp.OBj08YlIws` on hbox.
 
 ## A second consumer cares about intent
 
@@ -144,7 +171,8 @@ The grant to publish here is local to the tested transition. The registry
 of owed receipts, allowed forwarding schedules, preview, pin and write
 discipline are trusted host inputs. The archive is separately checked by
 each opening, and is outside the service pin. Removal can interrupt
-recovery. Other writers can bypass this research adapter. SQLite ordering,
+recovery. Other writers can bypass this research adapter. Local directory
+ordering, filesystem durability, rollback protection,
 archive availability, hash behavior, interpreter correctness and host
 effects remain assumptions. The result does not establish consensus,
 future delivery or optimal compression over arbitrary encodings.

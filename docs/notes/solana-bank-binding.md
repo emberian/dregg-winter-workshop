@@ -1,6 +1,6 @@
 # From a finalized Solana block to one ETH escrow
 
-15 December 2026 · [Local settlement](solana/HANDOFF.md) · [Relay limits](consensus.md) · [Executable controls](../../consensus/research/bank/)
+15 December 2026 · [Local settlement](solana/HANDOFF.md) · [Relay limits](consensus.md) · [Executable controls](../../consensus/src/delta.rs)
 
 **Try one bank transition first.** The existing program leaves a permanent
 101-byte outcome at a deterministic address. Prove its positive postimage
@@ -8,10 +8,11 @@ in the block that creates it. If the evidence is lost or that block is
 too expensive, an ordinary lamport credit to the same live account can
 expose those bytes again in a later block. This costs a transfer and a
 fee and depends on inclusion. It needs no Solana program change. The
-model checks the hash effect of such a credit without executing one.
+[frozen-bank experiment](frozen-bank.md) executed this credit and opened
+the original outcome on a private validator.
 
-An archived mainnet block opens to a bank hash. Separately, synthetic
-states open to the record format consumed by
+An archived mainnet block opens to a bank hash. Separately, captured
+local banks open to the record format consumed by
 [ReverseOrigin](../../dreggference/scripts/ReverseOrigin.sol.in).
 We lack the changed account data for that mainnet bank, a proof of this
 relation on Ethereum, and live settlement. The current `publish(bytes32)`
@@ -22,20 +23,17 @@ authority still decides which outcomes are accepted.
 From the workshop root, run
 
 ```sh
-python3 -B consensus/research/bank/footer.py
-PYTHONDONTWRITEBYTECODE=1 uv run --python 3.13 consensus/research/bank/delta.py
+SWARM_MEM_MAX=4G swarm-build cargo test --manifest-path consensus/Cargo.toml --locked -j2 --lib footer::tests
+SWARM_MEM_MAX=4G swarm-build cargo test --manifest-path consensus/Cargo.toml --locked -j2 --lib delta::tests
 ```
 
-The first command uses the Python standard library. The second pins
-BLAKE3, Keccak and the Solana PDA implementation in the script. Five
-tests cover footer extraction and mutations, Agave's XOF checksum,
-fill at expiry, explicit expiry one second later, subsequent credits,
-changed records, missing changes, invalid bank inputs and cancellation.
-The synthetic openings reach the actual Python `Origin.bank_proof`
-singleton builder. The composed `verify_order` check rejects attaching
-the synthetic data to the archived bank. The
-[Votor replay](../../consensus/research/votor/replay.py) separately feeds
-the Agave-verified block identity to the same footer extractor.
+The Rust tests cover the archived footer, modified paths, Agave's XOF
+checksum, exact deadline semantics, all six retained local entries,
+cancellation, a partial account opening and each single-row omission
+from the pinned slot 5 fill. The [native certificate replay](votor-finality.md)
+checks the archived mainnet block identity. The [local funded controls](frozen-bank.md)
+check the separate local certificates, code and settlement. Nothing
+joins a mainnet bank to unrelated local changes.
 
 ## What the certificate authenticates
 
@@ -57,7 +55,7 @@ final root is compared at full width. Binding thus depends on truncated
 hashes, with a generic birthday scale of about 2⁸⁰ for a chosen pair.
 A fixed opening and a maliciously chosen pair pose different questions.
 
-[footer.py](../../consensus/research/bank/footer.py) supports the narrow
+[footer::open](../../consensus/src/footer.rs) supports the narrow
 layout with one FEC set for the footer and one for the final tick. It
 opens the preceding data-complete boundary, the first and last shreds
 of the footer, and the first and last of the tick. The authenticated
@@ -66,7 +64,7 @@ slot, index, version, padding and chained root. The
 [marker](https://github.com/anza-xyz/agave/blob/v4.5.0/entry/src/block_component.rs#L382-L466)
 must start a component. For valid blocks
 [only the final tick follows the footer](https://github.com/anza-xyz/agave/blob/v4.5.0/runtime/src/block_component_processor.rs#L266-L321).
-The script takes the bank hash at marker bytes `[14,46)`, relying on
+The receiver takes the bank hash at marker bytes `[14,46)`, relying on
 block validity for the rest of the marker and the skipped prefix. It
 does not validate shreds generally or authenticate a vote by itself.
 [Replay](https://github.com/anza-xyz/agave/blob/v4.5.0/core/src/replay_stage.rs#L4184-L4234)
@@ -84,8 +82,8 @@ The [witness](../../consensus/research/bank/footer-473100911.json) contains
 [solana-thin 0.2.0 archive](https://github.com/dannycake/solana-thin/blob/53975680c0e6d9fc0f77b49a97b0fdf0d607182c/crates/solana-thin/tests/mainnet_block.rs)
 ([Apache-2.0](https://github.com/dannycake/solana-thin/blob/53975680c0e6d9fc0f77b49a97b0fdf0d607182c/LICENSE)), selecting five
 data shreds and truncating the first 13 FEC roots to consumed prefixes.
-Passing the original `tests/vectors/mainnet-block-473100911.json` to the
-script regenerates it. The original JSON SHA-256 is
+The [native archive reader](../../consensus/research/votor/src/bin/replay_vectors/archive.rs)
+uses the original archived shreds. The original JSON SHA-256 is
 `8a4c00997c448c8d593772f71e265df7dc06ab019dfc16f06d1341bb05702d33`.
 
 ## One authenticated bank fixes both endpoints
@@ -127,7 +125,7 @@ u16s. Add and subtract per coordinate modulo 65,536.
 
 ### Why an individual change follows
 
-[delta.py](../../consensus/research/bank/delta.py) requires strictly
+[delta::update](../../consensus/src/delta.rs) requires strictly
 increasing keys, one old and one new option per key, distinct old and
 new encoded images, and positive lamports on every present image.
 Every term is recomputed. An unconstrained remainder can explain any
@@ -179,7 +177,7 @@ history. An owner public key alone cannot establish historical code.
    the original outcome time. Never substitute the footer time, EVM
    time or an observation deadline. Missing evidence leaves escrow open.
 3. Prepend the pin preimage to the 101 bytes. The result is the exact
-   197 bytes used by [bank_proof](../../dreggference/scripts/reverse_origin.py).
+   197 bytes consumed by [ReverseOrigin.relay](../../dreggference/scripts/ReverseOrigin.sol.in).
    A singleton uses `Keccak256("JSP2REV1/ACCOUNT/v1" || record)`, index
    zero and an empty branch. Require a verifier-gated root in place of
    the signer path, binding network, deployment policy, accepted block,
@@ -206,13 +204,11 @@ Prove off-chain and amortize over all selected outcomes in that block.
   costs. A reader quorum can attest to exact records at lower checking
   cost, adding independent trust in those readers.
 
-The next discriminating test is an offline Agave replay with the
-workshop program. Capture the parent raw LtHash, inner digest, child
-signature count, complete pre/post account images, shreds and independent
-frozen hashes from **one** fork. Compare the recomputed bank to its
-actual footer and the derived record to the SDK export. Include a
-transaction with a later failing instruction, a prefunded PDA, a missed
-creation followed by a credit, an omitted sysvar and a competing parent.
-Only successful live changes may yield a record. Measure total changed
-bytes, output blocks and proof cost before choosing a proving backend.
-LiteSVM alone lacks this block and bank evidence.
+The [private Agave replay](frozen-bank.md) has now compared independently
+frozen hashes with the raw vectors, complete changes, shreds and actual
+records. Its controls include a later failed instruction, a prefunded PDA,
+a missed creation, a subsequent credit and a loader upgrade. The Rust
+[differential audit](../../consensus/research/difference/README.md)
+checks integer sums against the wrapping implementation. The remaining
+questions include the hardness assumption above and the cost of an
+independently enforced destination verifier.

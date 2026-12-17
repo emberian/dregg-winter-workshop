@@ -3,8 +3,7 @@ import argparse
 import json
 from pathlib import Path
 import subprocess
-from receive import HERE, load, receive
-from footer import check
+from receive import HERE, check, load, receive
 
 
 def decode(s):

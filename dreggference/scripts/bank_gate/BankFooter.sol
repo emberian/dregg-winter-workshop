@@ -2,7 +2,7 @@
 pragma solidity ^0.8.30;
 
 /// Agave 4.5 extraction for an independently authenticated valid BlockId.
-/// Narrow profile shared with consensus/research/bank/footer.py. One FEC
+/// Narrow profile shared with consensus/src/footer.rs. One FEC
 /// set for the footer and one for the last tick. The terminal component
 /// layouts and the rest of the block rely on validity under fork rules.
 /// The caller must pin the network, slot, shred version and full BlockId.

@@ -1,25 +1,23 @@
 # What survives a handoff?
 
-**Scope correction.** The wallet experiments below use a Python
-controller for custody, signing, reservations and reconciliation. The
-history and archive readers also make decisions in Python. Lean and
-Rust check specific parts. The [native handoff audit](consensus-native.md)
-identifies each boundary and the separate Rust market-to-Lair path.
-
-16 December 2026. Private workshop runs on hbox, with two CPU threads
-per build or verifier and at most 10 GiB per heavy job. These are
-independent local exercises. Only the wallet controller submits
-transactions to the local Agave validator.
+The current [workshop gate](../../scripts/check-consensus-wave) uses
+Lean for decisions, Rust for evidence and recovery, and a Node/Chrome
+fixture for browser invoices. The wallet and funded bank modes start local validators.
+The earlier Python-controller measurements are identified separately
+below. The [market-to-Lair audit](consensus-native.md) concerns a
+different handoff and supplies no payment evidence for this wallet.
 
 ## A withdrawal after the funding signer has exited
 
-The [driver](../../dreggference/scripts/agave_departure.py) prepares
-two funded orders. The sponsors and original writers disappear. One
-upload is incomplete and permits cleanup after expiry. The other is
-complete and permits payment before expiry. The local reader checks
-the deployment ID, genesis, marker, terms, stage, writer, reserve and
-deadline. The replacement actors also check their assigned stage.
-The controller keeps exclusive authority over one rescue purse.
+The [paired Rust test](../../dreggference/crates/dreggference-node/tests/paired_departure.rs)
+deposits two notes in one private Agave vault. One upload is partial
+and permits cleanup after expiry. The other is complete and permits
+payment before expiry. Both writers go out of scope and the sponsor
+key is dropped. The supervisor retains the live account reader, job
+commitments, recipients, replacement keys and exclusive authority over
+one rescue purse. It rechecks the stage, lease, quote and balances and
+sends a snapshot to [Departure.lean](../../consensus/compiler/Departure.lean)
+before binding the pair. A quote cannot publish a hold or transfer.
 
 | Reservation | Lamports |
 |---|---:|
@@ -31,39 +29,63 @@ The controller keeps exclusive authority over one rescue purse.
 Promising each independent operator its maximum before learning
 readiness requires 4,156,240 spendable lamports. The purse has
 2,979,000. A fixed allocation in the wrong order strands 1,177,240.
-[Partition](../../consensus/recovery/partition.py) separately tests
-escrowing disjoint allowances in advance. A trusted installer and one
-canonical file per operator are essential. Two copies of the same
+The [SDK partition test](../../dreggference/crates/dreggference-sdk/src/pool_tab/row/rescue/tests.rs)
+separately checks disjoint allowances. A trusted installer and one
+canonical directory per operator are essential. Two copies of the same
 authority can still allocate the same funds.
 
-The active driver [binds both holds](../../consensus/recovery/reserve.py)
-in one SQLite transaction. The controller narrows the initial maximum
-to the exact cleanup assignment and simultaneously holds the payment
-amount. Reopening before any transfer recovers both. A competing
-lamport cannot enter. If another job reserved it first, binding fails
-with the original hold still intact. This admission policy is specific
-to the chosen cleanup and payment branches. A book shared by all writers
-and independently preserved against rollback is required.
+The [SDK book](../../dreggference/crates/dreggference-sdk/src/pool_tab/row/rescue.rs)
+selects one successor through AnchorPortal. It narrows the first maximum
+and binds the second assignment in that same publication. A competing
+lamport that lands first leaves the original hold intact and prevents
+the pair. A restart checks a separately retained prior pin, the scope
+and the staged bodies. The directory must be shared by all writers and
+protected against rollback.
 
-[Rescue](../../dreggference/scripts/agave_rescue.py) signs two exact
-transfers into a synced private snapshot before sending either. The
-signer holds a temporary test key. A fresh process receives the original
-purse address, capital, genesis, independently held snapshot digest and
-job assignment. It must recover the signed wire from storage, verify
-the Ed25519 signature, match the open hold and check the original
-transaction with the local bank. The next wire becomes pending only
-after the earlier debit is reconciled. The controller checks that exactly
-two distinct funding signatures landed. An old pre-debit snapshot is
-refused against the final purse balance.
+The supervisor kills the binding controller after publication and before
+signing. At the recovered tip the same assignment is idempotent and a
+competing one-lamport hold fails. Both reservations survive, but the
+signed file is still absent and the payer balance is unchanged. The
+enrolled funding process must survive this first cut.
 
-The signed transactions are themselves spend-capable. The trusted
-controller must keep them private and ordered. The bank is not enforcing
-the local order of two separately signed transfers. Recovery after signer
-loss cannot change a recipient, obtain a new blockhash, replace an expired
-wire, or regenerate a missing operator key. An unresolved transfer retains
-its hold. The independent snapshot pin still matters, especially if both
-the book and the RPC observation could roll back. This is a confirmed
-loopback RPC and a local store without distributed atomicity.
+The [funding child](../../dreggference/crates/dreggference-node/src/chain/payword/rescue.rs)
+signs and syncs two exact transfers before sending either. It supplies
+the supervisor with a digest bound to the payer, genesis, capital,
+assignments and signed bytes. The supervisor verifies that dispatching
+the second transfer first is refused. It then lets the child submit
+a selected wire and kills it before receiving settlement confirmation.
+The second-cut run first reconciles cleanup and closes its reservation.
+The surviving supervisor reopens the book and signed pair. It reconciles
+the same signatures with the loopback bank, checks terminal operations
+and retries the completed releases. An unresolved transfer never frees
+capacity. After both jobs it checks the protected balance, a recipient
+transfer and independent browser reads of both notes.
+
+The signed wires remain spendable while their blockhash is valid.
+The bank does not enforce the supervisor's order. No recovery step can
+change the recipient, sign under a fresh blockhash or recreate a lost
+operator key. This uses trusted confirmed RPC history and separate local
+publication. There is no atomic transaction spanning the two.
+
+### Native wallet results
+
+Both Everyday80 runs passed in 186.02 seconds total on hbox. Each
+killed the controller before signing. The table shows slots from two
+distinct local ledgers. The second cut names the lost signer reply.
+
+| Signer lost after | Cleanup funding | Sweep | Payment funding | Paid | Exclusive deadline | Recall |
+|---|---:|---:|---:|---:|---:|---:|
+| First submission | 193 | 195 | 199 | 252 | 298 | 299 |
+| Second submission | 193 | 195 | 199 | 252 | 298 | 299 |
+
+Each run found exactly two successful funding signatures, rejected a
+changed destination and paid 11,000,000 lamports in 30 signed turns.
+The recipient sent 1,000,000 onward. The purse spent 2,979,000 and
+retained 890,880. Both cold browser reads agreed with the terminal
+states. The controller test uses fresh seed-based browser sessions and
+direct deposits. It does not exercise the separate passkey UI or the
+Anvil origin path. The hbox log is
+`/home/hbox/lanes/dww-meter.lgd5yVbd/final-wallet.log`.
 
 ## Replaying a decision
 
@@ -86,13 +108,14 @@ At 24 extra slots and one competing lamport it reports both shortfalls.
 Raising latency to three slots leaves a 16-slot deficit.
 
 ```sh
-consensus/compiler/build-wave.sh "$OUT"
-export DEPARTURE_COMPILER="$OUT"
-python3 -B consensus/recovery/departure.py --delay 23
-python3 -B consensus/recovery/departure.py --delay 24 --other 1
+out=$(mktemp -d)
+SWARM_MEM_MAX=4G swarm-build consensus/compiler/build-wave.sh "$out"
+"$out/departure" paired consensus/recovery/paired.json --delay 23
+# Expected refusal (exit 1), reporting one extra slot and one extra lamport.
+"$out/departure" paired consensus/recovery/paired.json --delay 24 --other 1
 ```
 
-An earlier live run exposed 20 slots between cleanup confirmation and
+An earlier Python-controller run exposed 20 slots between cleanup confirmation and
 payment dispatch while the first browser reopened. We moved both browser
 reads after both jobs. In the paired run the first recall and second
 dispatch both occurred at 194, payment landed at 225, and recall at 295.
@@ -130,9 +153,10 @@ The journal uses min(H, c + 53,430), preserving its existing minimum.
 [PolicyHistory.lean](../../consensus/compiler/PolicyHistory.lean)
 proves both the cutoff and the connection to the journal predicate.
 At a fixed horizon, local reductions compose by minimum after the
-[reader](../../consensus/policy/history.py) checks adjacent endpoint pins.
-A later horizon needs a new reduction. We compared the native executable
-with a cold Python reader and supplied the results to the real
+[Rust reader](../../consensus/src/bin/policy_history/log.rs) checks adjacent endpoint pins.
+A later horizon needs a new reduction. The [history command](../../consensus/src/bin/policy-history.rs)
+compares a cold child process with the local fold and Lean results.
+The history gate supplies the clocks to the real
 [worker test](../../dreggference/crates/dreggference-node/src/stream_dispute/tests/meter.rs).
 It reopens separate copies of one journal containing two verified signed
 answers. This tests retention against the two simulated timelines.
@@ -174,11 +198,14 @@ two-signer decisions. A branch-aware reader needs table identity in the
 cache or invalidation at the switch. A single captured multi-validator
 handoff joining both results remains open.
 
-[Route selection](../../consensus/recovery/route_compare.py) rechecked
+[Route selection](../../consensus/src/bin/route-compare.rs) rechecked
 three 197-byte EVM inputs under eight admissible Run10 evidence routes.
 The native packet, SlotHashes, public and Qrom128 alternatives share some
 files. Missing shared registration removes all dependent paths together.
-The compiler chooses once before a single modeled loss.
+Rust checks each route and supplies its packet dependencies and costs to
+[Lean](../../consensus/compiler/Retention.lean). The selector chooses
+once before a single modeled loss. The table uses the retained original
+gzip envelopes. A fresh native repack may produce different lengths.
 
 | Equipment and assumed losses | Additional retained bytes | Worst transfer |
 |---|---:|---:|
@@ -194,28 +221,66 @@ publish a payout. The destination publisher in this test remains trusted.
 
 ## Run the checks
 
-[scripts/check-consensus-wave](../../scripts/check-consensus-wave) prints
-a fresh output directory. Use a private Linux checkout with the workshop
-Lean and Rust toolchains. Set AGAVE_PYTHON to a Python 3.11+ interpreter
-with the [Agave packages](../../consensus/agave/requirements.txt) and
-cryptography. Select one or more modes.
+Use a private Linux checkout with the workshop's pinned Rust toolchain,
+Lean 4.37.0-rc2 and populated offline Cargo caches. The script prints a
+fresh output directory, limits each build to two threads and uses
+swarm-build where available. The modes accept combinations such as
 
-| Mode | Inputs and check |
+```sh
+scripts/check-consensus-wave core history
+```
+
+| Mode | Inputs and checks |
 |---|---|
-| core | Native Lean decisions, captured config history, signer, reservation, partition and timing tests |
-| history | Offline SBF build tools, LiteSVM and the signed meter exercise with fresh histories |
-| wallet | [Local Agave wallet prerequisites](recovery-compiler.md), including ROW_STAGE_TEST_BINARY, DSIG_SOLANA_SBF_SO, local Osaka tools and browser. Reserve the loopback validator port. Set RESCUE_CUT to 0 or 1 for the lost acknowledgment. |
-| routes | Set RUN10_NATIVE to the evidence.prepare archive, PUBLIC_AGENT_FIXTURES to the public-agent evidence and RUN10_APPROVED to the approved ELF. Requires frozen-cert and bank-xof. |
-| quorum | Offline Cargo cache or VOTOR_NATIVE. Set LEAN_SOLANA_FORK to the compatible private fork for the independent differential. |
-| authority | Also set EPOCH_SNAPSHOT and EPOCH_BLOCKS per the [replay guide](../../consensus/research/epoch/authority/README.md). Includes the quorum checks. |
+| core | Native Lean regression and paired snapshot, Rust consensus checks, captured policy replay, SDK book and node funding tests, and interrupted journal replacement. |
+| history | Offline SBF v3 build tools, fresh LiteSVM config histories, local enrollment, cold comparison and a signed meter test under the resulting clocks. |
+| wallet | [Wallet prerequisites](recovery-compiler.md#run-the-wallet), including DEPARTURE_WEB, DSIG_SOLANA_SBF_SO, Chrome and the loopback validator. Interrupts the controller before signing and the signer after each possible dispatch in separate runs. |
+| join, joined | [Fund three local escrows](../../consensus/agave/native-capture.md#funded-local-run) with an independently held live validator pin. Check a same-bank deployment opening or verify a joined XOF proof with stopped-ledger deployment replay. |
+| bank | Set FROZEN_CERT for the [bank replay](../../consensus/src/bin/bank-replay.rs). RUN10_APPROVED optionally supplies the approved ELF. |
+| routes | Set RUN10_NATIVE, PUBLIC_AGENT_FIXTURES, RUN10_APPROVED, FROZEN_CERT and BANK_XOF as below. Tests the native reader, exports the selected archive and resumes without the ELF in a fresh process. |
+| eth | Runs the [historical Fulu replay](../../consensus/src/bin/eth-replay.rs) and controls against its local fixture. |
+| vectors | Set VOTOR_ARCHIVE to the offline solana-thin 0.2.0 crate and FROZEN_CERT to the trusted verifier. Checks the pinned archive and local epoch boundary. |
+| quorum | Builds the [Votor binaries](../../consensus/research/votor/Cargo.toml). Optionally set VOTOR_NATIVE for a different local verifier, LEAN_SOLANA_FORK for the Lean differential, and FROZEN_CERT for the additional control. |
+| authority | Includes quorum. Supply LEAN_SOLANA_FORK, EPOCH_SNAPSHOT and EPOCH_BLOCKS per the [replay guide](../../consensus/research/epoch/authority/README.md). |
 
-The final hbox runs passed 29 core policy, reservation and departure
-tests, 11 signer tests, the signed journal integration, four route
-checks and the two epoch readers. The intermediate compiler checks also
-compared 150 dispatch instances against permutations, 768 disclosure
-instances against an independent finite search and 262 policy queries
-against slot enumeration. Those additional exploratory comparisons ran
-in private scratch. The source includes proved controls for each model.
+For routes, use absolute executable paths for FROZEN_CERT and BANK_XOF.
+PUBLIC_AGENT_FIXTURES is the existing Run10 evidence directory with
+public and proof packet trees and a checked registration. RUN10_APPROVED
+is the independently approved program ELF. RUN10_NATIVE is a directory
+containing full.gz, compact.gz, history-full.gz and history-compact.gz.
+To rebuild all four envelopes from the committed capture on hbox, run
+
+```sh
+RUN10_NATIVE=$(mktemp -d)
+export RUN10_NATIVE SWARM_MEM_MAX=10G
+swarm-build cargo build --manifest-path consensus/Cargo.toml --locked --offline -j2 --bin bank-replay
+pack="${CARGO_TARGET_DIR:-$PWD/consensus/target}/debug/bank-replay"
+source_packet="$PWD/consensus/agave/code-opening.json.gz"
+"$pack" pack "$source_packet" "$RUN10_NATIVE/full.gz" --full
+"$pack" pack "$source_packet" "$RUN10_NATIVE/compact.gz"
+"$pack" pack "$source_packet" "$RUN10_NATIVE/history-full.gz" --full --history
+"$pack" pack "$source_packet" "$RUN10_NATIVE/history-compact.gz" --history
+scripts/check-consensus-wave routes
+```
+
+On hbox the native reader reproduced the entire earlier Run10 result on
+the same original packets, including request pin, all eight transfer
+prices, three retention profiles and all three consumer records. A fresh
+Rust repack of the committed capture also reproduced the pin and records.
+Its SlotHashes envelopes measured 17,699 bytes with the local ELF and
+1,050,700 standalone. This changed warm and cold retention to 38,063
+and 1,071,064 bytes. The registration-survives price stayed at 735,259.
+The comparison and a fresh read without the ELF succeeded with a nonexistent executable
+search path and explicit verifier paths. Four scoped Rust tests passed.
+The native comparison records are in
+`/home/hbox/lanes/dww-route-native.vMtUxc`.
+
+## Earlier wallet measurements
+
+The following private hbox runs on 16 December 2026 used a Python
+controller and SQLite. They exercised both positions of the lost
+acknowledgment. These are historical observations, separate from the
+two native runs that interrupt the same transfers.
 
 | Lost acknowledgment | Cleanup confirmed | Second dispatch | Payment landed | Exclusive deadline | Recall |
 |---|---:|---:|---:|---:|---:|
@@ -225,7 +290,7 @@ in private scratch. The source includes proved controls for each model.
 Both post-precommit runs killed the signer, reconciled the original
 signature in a new process and reopened both browser wallets with only
 two confirmed funding debits. The controller and operator processes
-survive. The separate unit controls include process death before a send,
+survived. The earlier unit controls included process death before a send,
 receipt persistence failure after landing, reordered roles and a simulated
 BlockhashNotFound response after signer death. No general restart of a
 validator or the whole stack is claimed. The private fixture directory
@@ -240,7 +305,7 @@ single-voter enrollment exception. A reusable public verifier would
 require authenticated registration. A batched native receipt reader
 would need explicit completeness checks for missing or repeated targets.
 
-Private logs on hbox are in `dww-departure.8k5lyAlJ/{firstcut,secondcut}.log`,
+Historical logs on hbox are in `dww-departure.8k5lyAlJ/{firstcut,secondcut}.log`,
 `dww-meter.lgd5yVbd/{wave,final-core,authority}.log` and
 `dww-evidence-route.RZuNCT/route-gate.log` under `/home/hbox/lanes`.
 No public deployment or real funds were involved.

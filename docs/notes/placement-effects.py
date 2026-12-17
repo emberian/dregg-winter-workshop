@@ -1,13 +1,9 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["eth-hash==0.7.1", "pycryptodome==4.8.0", "rlp==4.1.0", "trie==3.1.0",
-#                 "blake3==1.0.12", "solders==0.29.0"]
+# dependencies = ["eth-hash==0.7.1", "pycryptodome==4.8.0", "rlp==4.1.0", "trie==3.1.0"]
 # ///
-"""Optimize raw node delivery with the actual Osaka vault and replay a pinned Agave edge."""
+"""Optimize raw node delivery with the actual Osaka vault."""
 from contextlib import nullcontext
-from dataclasses import replace
-import gzip
-import json
 from pathlib import Path
 import sys
 import tempfile
@@ -18,10 +14,9 @@ from trie.exceptions import MissingTrieNode
 from trie.utils.nibbles import add_nibbles_terminator, bytes_to_nibbles, encode_nibbles
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "consensus/research/bank"))
 sys.path.insert(0, str(ROOT / "dreggference/research/evm-read"))
 import capture as evm
-from delta import Change, Edge, Image, Route, check, k, verify_order
+from capture import checked as check, keccak as k
 
 
 def refuse(action):
@@ -66,9 +61,8 @@ def osaka(rpc, out, base):
     now, age = int(block["timestamp"], 16), 30
     paths = {}
     for key, expected in [(root, now), (unknown, 0)]:
-        slot, stamp = evm.query(rpc, block, vault, runtime, key, base)
+        wire, stamp = evm.query(rpc, block, vault, runtime, key, base)
         check(stamp == expected, "differential")
-        wire = rpc("eth_getProof", vault, ["0x" + slot.hex()], block["number"])
         paths[key] = set(map(evm.raw, wire["accountProof"] + wire["storageProof"][0]["proof"]))
 
     def open_under(header, nodes, keys):
@@ -147,40 +141,8 @@ def osaka(rpc, out, base):
     print("same-height competing fork rejected, all retained nodes individually necessary")
 
 
-def bank():
-    fixture = ROOT / "panzk/research/bank/fixtures"
-    policy = json.loads((fixture / "fill.policy.json").read_bytes())
-    data = json.loads(gzip.decompress((fixture / "fill.json.gz").read_bytes()))
-    decode = bytes.fromhex
-
-    def image(x):
-        return None if x is None else Image(x["lamports"], decode(x["owner"]),
-                                            decode(x["data"]), x["executable"])
-
-    rows = tuple(Change(decode(x["key"]), image(x["old"]), image(x["new"]))
-                 for x in data["changes"])
-    edge = Edge(decode(data["parent_inner"]), decode(data["parent_raw"]), data["signatures"], rows)
-    [p] = policy["routes"]
-    route = Route(decode(p["genesis"]), decode(p["program"]), p["tier"],
-                  decode(p["terms"]), decode(p["pin"]))
-
-    def accept(changes):
-        return verify_order(policy["slot"], policy["version"], decode(policy["block"]),
-                            data["footer"], replace(edge, rows=changes), route)
-
-    record = accept(rows)
-    check(len(record) == 197 and record == decode(data["record"]) and record[136] == 1, "fill")
-    for i in range(len(rows)):
-        refuse(lambda: accept(rows[:i] + rows[i + 1:]))
-    material = [x.preimage(r.key) for r in rows for x in (r.old, r.new) if x is not None]
-    print("Agave slot", policy["slot"], len(rows), "changes", len(material), "images",
-          price(material), "hash input bytes,", len(material)*32, "XOF output blocks")
-    print("every single-row omission rejected, leaf", k(b"JSP2REV1/ACCOUNT/v1" + record).hex())
-
-
 if __name__ == "__main__":
     base = int(Path(sys.argv[1]).read_text()) if len(sys.argv) > 1 else 100
     check(base == 100, "expected recovered layout")
     with tempfile.TemporaryDirectory() as tmp, evm.local_osaka() as rpc:
         osaka(rpc, Path(tmp), base)
-    bank()

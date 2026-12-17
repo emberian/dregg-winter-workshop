@@ -60,7 +60,7 @@ holds within this catalogue and decoder. Other encodings could be cheaper.
 
 ## A test before selling it
 
-Compare with the [forwarding planner](../../../consensus/retention/run.py).
+Compare with the [forwarding planner](../../../consensus/src/bin/receipt-retention.rs).
 Kill the publisher and remove one of two independent archives. Require the
 surviving copy to renew all seven openings in fresh processes. Measure egress.
 Pay for independently witnessed retrieval at agreed checkpoints, with

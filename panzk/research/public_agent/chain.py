@@ -8,6 +8,7 @@ A header alone establishes no account, transaction or settlement outcome.
 
 import gzip
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -17,8 +18,10 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 FIXTURE = HERE / "fixtures/run10-headers.json.gz"
 CERT = ROOT / "consensus/agave/target/debug/frozen-cert"
-sys.path.insert(0, str(ROOT / "consensus/research/bank"))
-from footer import HEADER, check, extract
+sys.path.insert(0, str(HERE.parent / "bank"))
+from receive import FOOTER_OPEN, check, opening
+
+HEADER = struct.Struct("<BQIH IHBH")
 
 # Same network and voter as consensus/research/deployment/pins.json.
 GENESIS = "35d65c95f1c54c0b7e1e95c08ae1f85f6b2e482049711e0d86c8f6651f37ac5f"
@@ -81,10 +84,9 @@ def advance(state, packet, cert=CERT):
         check(type(body) is str and len(body) <= 1926, "shred body")
         _hex(body, len(body)//2)
         _hex(tail, 152)
-    bank, tick, link = extract(slot, VERSION, block, f)
-    check(link == (old, parent), "wrong authenticated predecessor")
-    marker = bytes.fromhex(f["shreds"][1][1])
-    time_ns = int.from_bytes(marker[46:54], "little")
+    opened = opening(slot, VERSION, block, f)
+    check((opened["parent_slot"], opened["parent"]) == (old, parent.hex()),
+          "wrong authenticated predecessor")
     # Fixed receiver-owned verifier and stake. The signed target is this
     # slot and BlockId. Only the extractor needs the successor carrier.
     command = [str(cert), VOTER, str(STAKE), str(VERSION), str(slot),
@@ -95,50 +97,13 @@ def advance(state, packet, cert=CERT):
         raise ValueError("certificate verifier unavailable") from exc
     check(result.returncode == 0, "invalid fast certificate")
     head = {"slot": slot, "block": block.hex()}
-    return head, dict(head, bank=bank.hex(), tick=tick.hex(), time_ns=time_ns)
+    return head, dict(head, bank=opened["bank"], tick=opened["last"], time_ns=opened["producer_ns"])
 
 
 def export_run10(directory, output, cert=CERT):
-    """Reproduce the public fixture from the stopped Run10 ledger, read-only.
-
-    Requires the Agave research Python dependencies in the exporter only.
-    No account images, signing material, or validator directories are exported.
-    """
-    import re
-    from rocksdict import AccessType, Options, Rdict
-    sys.path.insert(0, str(ROOT / "consensus/agave"))
-    from export import dec, freezes, open_footer
-
-    log = directory / "ledger/validator.log"
-    ids = {int(i): dec(b) for i, b in re.findall(
-        r"Finalized Block \{ slot: (\d+), block_id: BlockId\((\w+)\)", log.read_text())}
-    native = freezes(log)
-    check(ids[START].hex() == PRIOR, "wrong ledger")
-    path = str(directory / "ledger/rocksdb")
-    opt = Options(raw_mode=True)
-    db = Rdict(path, opt, {s: opt for s in Rdict.list_cf(path, opt)},
-               access_type=AccessType.read_only())
-    column = db.get_column_family("data_shred")
-    state, items = initial(), []
-    for slot in range(START+1, LAST+1):
-        _, _, _, proof = open_footer(column, slot, ids[slot])
-        _, _, _, carrier = open_footer(column, slot+1, ids[slot+1])
-        marker = bytes.fromhex(carrier["footer"]["shreds"][1][1])
-        pos = 55 + marker[54]
-        check(marker[pos] == 1, "missing successor certificate")
-        agg = marker[pos+1:]
-        end = 138 + int.from_bytes(agg[136:138], "little")
-        check(agg[:40] == struct.pack("<Q", slot) + ids[slot] and agg[end] == 0,
-              "wrong fast certificate target")
-        packet = dict(slot=slot, block=ids[slot].hex(), footer=proof["footer"],
-                      signature=agg[40:136].hex(), bitmap=agg[138:end].hex())
-        state, signal = advance(state, packet, cert)
-        check((signal["bank"], signal["tick"]) == (native[slot][0].hex(), native[slot][2].hex()),
-              "freeze mismatch")
-        items.append(packet)
-    raw = json.dumps(items, sort_keys=True, separators=(",", ":")).encode()
-    with output.open("xb") as f:
-        f.write(gzip.compress(raw, mtime=0))
+    """Use the native read-only exporter on a stopped Run10 ledger."""
+    tool = os.environ.get("RUN10_HEADERS", ROOT / "consensus/target/debug/run10-headers")
+    subprocess.run([tool, "--extract", directory, "--file", output, "--cert", cert], check=True)
 
 
 if __name__ == "__main__":

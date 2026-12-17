@@ -6,11 +6,11 @@ On 2026-12-15 the [Foundation upgrade page](https://solana.com/upgrades/alpenglo
 
 ## Reproduce the certificate and footer check
 
-Run `python3 -B consensus/research/votor/replay.py` from the workshop. An optional argument supplies the downloaded `solana-thin-0.2.0.crate` offline. The [driver](../../consensus/research/votor/replay.py) checks the archive digest and uses only [Apache-2.0](https://github.com/dannycake/solana-thin/blob/53975680c0e6d9fc0f77b49a97b0fdf0d607182c/LICENSE) [public fixture data](https://github.com/dannycake/solana-thin/tree/53975680c0e6d9fc0f77b49a97b0fdf0d607182c/crates/solana-thin/tests/vectors). The [research binary](../../consensus/research/votor/src/main.rs) calls Agave's native certificate verifier, checks its serialized messages and pins each test table. It assumes proof of possession at registration. The fixture hashes make the check reproducible. **The historical tables themselves remain trusted inputs.**
+Follow the [offline Rust instructions](../../consensus/research/votor/src/bin/replay_vectors/README.md). Run `replay-vectors archive PATH.crate` with the downloaded `solana-thin-0.2.0.crate` and the sibling verifier. The [driver](../../consensus/research/votor/src/bin/replay_vectors/archive.rs) checks the archive digest and uses only [Apache-2.0](https://github.com/dannycake/solana-thin/blob/53975680c0e6d9fc0f77b49a97b0fdf0d607182c/LICENSE) [public fixture data](https://github.com/dannycake/solana-thin/tree/53975680c0e6d9fc0f77b49a97b0fdf0d607182c/crates/solana-thin/tests/vectors). The [research binary](../../consensus/research/votor/src/main.rs) calls Agave's native certificate verifier, checks its serialized messages and pins each test table. It assumes proof of possession at registration. The fixture hashes make the check reproducible. **The historical tables themselves remain trusted inputs.**
 
 - All 13 synthetic Agave v4.4.1 verdicts matched v4.5.0, including exact 80% and 60% boundaries, a missing quorum in either round, and mismatched slot, block, cluster or signer.
 - Nine archived mainnet fast certificates verified across epochs 1095–1097. Each failed with its block ID replaced by zero. Slow-path coverage is synthetic.
-- For slot 473100911 the driver passes the resulting ID to [footer extraction](../../consensus/research/bank/footer.py) against shreds from the same archive. This uses the narrow valid-block profile in that module. It does not replay the bank.
+- For slot 473100911 the driver passes the resulting ID to [footer extraction](../../consensus/src/footer.rs) against shreds from the same archive. This uses the narrow valid-block profile in that module. It does not replay the bank.
 
 ```text
 BlockId   3edf18b21d8b10d336483fd39b8150434fb8b4e1a3b16e1530eb1fb85951f0f1

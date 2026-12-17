@@ -48,14 +48,13 @@ def isolate(dst, cert):
     """Copy the executable closure without the original captures, proofs or DB."""
     app = dst/"panzk/research/public_agent"
     bank = app.parent/"bank"
-    footer = dst/"consensus/research/bank"
-    for folder in (app, bank, footer):
+    for folder in (app, bank):
         folder.mkdir(parents=True, exist_ok=True)
     for name in ("agent.py", "publication.py", "history.py", "observations.py", "chain.py"):
         shutil.copyfile(HERE/name, app/name)
     for name in ("certified.py", "receive.py"):
         shutil.copyfile(HERE.parent/"bank"/name, bank/name)
-    shutil.copyfile(HERE.parents[2]/"consensus/research/bank/footer.py", footer/"footer.py")
+    shutil.copy2(chain.FOOTER_OPEN, bank/"footer-open")
     shutil.copy2(cert, dst/"cert")
     return app/"agent.py"
 

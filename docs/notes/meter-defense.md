@@ -247,11 +247,12 @@ filesystem.
 On both tmpfs and ext4, interrupting a scratch worker process during
 staging left all 53,608,474 original bytes intact and one orphaned
 temporary file. Interrupting after rename left the exact 26,804,250
-expected bytes and no staging file. To repeat this Linux check, use the
-node library test binary printed by Cargo and a private scratch parent.
+expected bytes and no staging file. Repeat this Linux check in a private
+checkout. Set TMPDIR to choose the scratch filesystem.
 
 ```sh
-python3 -B consensus/retention/journal_cut.py "$TEST_BINARY" "$SCRATCH_PARENT"
+swarm-build cargo test -j2 --offline --locked -p dreggference-node --lib -- \
+    --ignored defense_journal::cut:: --nocapture --test-threads=1
 ```
 
 The [restarted watcher regression](../../dreggference/crates/dreggference-node/src/bonsai_engine.rs)

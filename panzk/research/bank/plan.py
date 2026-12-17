@@ -10,9 +10,8 @@ import subprocess
 import tempfile
 import time
 
-from receive import HERE, footer, load
+from receive import HERE, check, load, opening
 from certified import CLOCK, SYSVAR
-from footer import check
 
 ROOT = HERE.parents[2]
 PINS = ROOT / "consensus/research/deployment/pins.json"
@@ -54,13 +53,12 @@ def jobs(pins, edges, pin, labels=READS):
         for field in ("program", "elf", "version", "genesis"):
             check(edge[field] == anchor[field], "deployment mismatch")
         check(edge["block"] == BLOCKS[label], "wrong bank selection")
-        bank, last, _ = footer.extract(edge["slot"], anchor["version"],
-                                      bytes.fromhex(BLOCKS[label]), edge["footer"])
-        check(last.hex() == edge["last"], "wrong final tick")
+        opened = opening(edge["slot"], anchor["version"], bytes.fromhex(BLOCKS[label]), edge["footer"])
+        check(opened["last"] == edge["last"], "wrong final tick")
         routes = [dict(program=anchor["program"], **pins["policy"][n]) for n in READS[label]]
         check(all(r["slot"] == edge["slot"] for r in routes), "wrong slot")
-        banks.append(dict(slot=edge["slot"], block=edge["block"], bank=bank.hex(),
-                          last=last.hex(), routes=routes))
+        banks.append(dict(slot=edge["slot"], block=edge["block"], bank=opened["bank"],
+                          last=opened["last"], routes=routes))
     return dict(fragment_sha256=pin, banks=banks)
 
 

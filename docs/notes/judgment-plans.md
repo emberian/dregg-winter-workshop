@@ -142,7 +142,7 @@ uses the original staged evaluator with a private allocation suffix.
 ### Agreement with consensus consumers
 
 [TrustedTip and Request](../../consensus/src/query.rs) and
-[Agave acceptance](../../consensus/agave/verify.py) exhibit the same
+[Agave acceptance](../../consensus/src/bank.rs) exhibit the same
 separation. Keep their domain types. For any common interface, bind the
 domain or network, independently selected anchor, requested statement
 including its original execution time, and disclosure policy. Reusing

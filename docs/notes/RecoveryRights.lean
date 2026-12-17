@@ -4,12 +4,12 @@ import ExitLiquidity
 Recovery paths and reservations. Compile ExitLiquidity.lean first and set LEAN_PATH
 to its olean directory. No Mathlib imports.
 
-The control graph of consensus/recovery/plan.py is a finite binary tree
+The recovery planner's control graph is a finite binary tree
 after expanding multiway choices and distributing sequential suffixes to
 the leaves. A final goals check is a zero-cost action requiring those labels.
 Keep only strategies without missing requirements. The model assumes the
-search budget sufficed. It does not prove the Python enumerator or SQLite
-implementation refines the model. Natural numbers stand for canonical role and capability IDs.
+search budget sufficed. Refinement of actual Rust storage and broadcasts
+is a separate obligation. Natural numbers stand for canonical role and capability IDs.
 A role owns one liquid balance. Distinct roles may not alias that balance.
 Availability facts, clocks and bounds on slots spent are supplied assumptions.
 -/

@@ -1,109 +1,125 @@
 # Can the original operators leave?
 
-**Yes for the two tested jobs, with an independently capitalized backup.**
-The writer of a complete upload can leave and another signer can finish.
-Losing the writer of a partial upload leaves cleanup and wallet recovery.
-A completed cleanup says nothing about payment.
+A complete upload can be paid by a replacement. An incomplete upload
+permits cleanup and recovery of the unspent note. The same reserve
+cannot promise both jobs a full payment before their stages are known.
+
+The private [paired withdrawal](../../dreggference/crates/dreggference-node/tests/paired_departure.rs)
+uses the Rust SDK reservation book, a Rust funding signer and a native
+Lean admission check. The browser supplies Everyday80 invoice proofs.
+The exercise uses local Solana test funds. The earlier Osaka and passkey
+experiment was a separate run.
 
 ## Ask before acting
 
-From the workshop root, use Python 3.11 or newer. This local quote needs
-no validator, secret, compiler build or network. The amounts are lamports.
+Build the native programs on a private Linux checkout with Lean
+4.37.0-rc2. From the workshop root on hbox, run
 
 ```sh
-python3 -B -m consensus.recovery.leave example --slot 10 --deadline 85 \
-    --available 2078120 --stage complete --fund --operator
+out=$(mktemp -d)
+SWARM_MEM_MAX=4G swarm-build consensus/compiler/build-wave.sh "$out"
+"$out/departure" assess example complete 10 85 2078120 1 1
+"$out/departure" assess example partial 10 85 2078120 1 1
 ```
 
-At slot 10 the last allowed spend lands by slot 84. Advance the input
-to 11 and the same plan is blocked by the spend deadline. The cleanup
-path can wait until 85. Change the stage to partial and payment is
-blocked regardless of the balance. Omit --fund or --operator to see
-which participant must survive. The available amount excludes the
-backup's rent floor and other obligations. This query does not reserve
-money. Its inputs need independent confirmation.
+The [assessment](../../consensus/compiler/Departure.lean) takes a job
+name, stage state (complete, partial or missing), current slot, exclusive
+deadline, available lamports above the payer floor, then two availability
+flags for the operator and funder. Optional final arguments set the turn
+and latency bounds, defaulting to 36 turns and two slots per transaction.
+The command returns both assessments. Read the outcome on each row.
 
-The [planner](../../consensus/recovery/plan.py) computes balances backwards
-from debit-before-credit turns and checks requirements and time forwards.
-For alternatives the operator can select, keep the available strategies.
-For outcomes that can occur after a decision, cover every branch with
-the maximum per purse. A new decision after an observed cut can depend
-on its outcome. A hidden outcome cannot be treated as observed.
-The caller must identify balances that alias and label single-use rights
-as required and lost. The planner bounds its path enumeration.
+At slot 10 the complete stage needs 2,078,120 lamports. The spend can land
+by 84 and recall by 87. A start at 11 is too late for payment. Cleanup
+can wait until 85, sweep and recall by 89 for 900,880 lamports. Changing
+either authority flag to zero blocks both plans. A quote reserves no
+money and requires independently confirmed inputs.
 
-[RecoveryRights.lean](RecoveryRights.lean) proves exactness for finite
-binary plans, the [single-role rule](ExitLiquidity.lean), and conservation
-of free, reserved and retired funds over a serialized history. It also
-shows why an observable cut and a hidden one differ, and why separately
-cloned authorities can overpromise. Authentication, the mapping from
-Python to the model, durable storage and the slot bounds remain premises.
+[RecoveryRights.lean](RecoveryRights.lean) computes minimum requirements
+backwards. A fee must leave the payer floor intact, and an outgoing debit
+must be possible before any incoming credit. A choice keeps alternative
+strategies. An observable outcome requires enough funding for every
+branch, taking the maximum per purse. The caller must identify roles
+that share money, distinguish a missing reply from an observed outcome,
+and label any consumed rights. [Exit.lean](../../consensus/compiler/Exit.lean)
+and [ExitLiquidity.lean](ExitLiquidity.lean) connect that calculation to
+the single-purse quote. [Regression.lean](../../consensus/compiler/Regression.lean)
+checks the compiled decisions against forward execution.
 
-## Two signed jobs on one private validator
+## Two jobs on one private validator
 
-The [driver](../../dreggference/scripts/agave_departure.py) opens two fresh
-local Osaka escrows, deposits both orders into one private Agave 4.5.0 pool,
-and keeps two browser wallets. The second order appends after the first.
-Each has a distinct sponsor process and upload signer. The test uses
-Everyday80, a simulated passkey and RPC trust as in the
-[original wallet](solana-agave-wallet.md). All money is local test value.
+The harness initializes one local pool and deposits two fresh notes.
+The browser generates a statement and proof for each. The sponsor funds
+the stages, the writers upload different fractions, then their keys go
+out of scope. The first upload stops after its first data packet. The
+second finishes uploading. The supervisor checks the stage accounts,
+lease, quote, deposit scope and balances and supplies the resulting
+two-job snapshot to Lean before binding the rescue assignments.
 
-The [rescue purse](../../dreggference/scripts/agave_rescue.py) has its own
-ephemeral signer and genesis balance. It signs ordinary system transfers.
-Its key never goes to the sponsor or to the operator spending the float.
-One [reservation book](../../consensus/recovery/reserve.py) controls this
-purse. No separate fee book may allocate the same money.
-
-| Decision | Free rescue allowance |
+| Decision | Free rescue allowance in lamports |
 |---|---:|
 | Genesis balance 3,869,880 less protected floor 890,880 | 2,979,000 |
-| Hold the first job's maximum before upload | 900,880 |
-| Refuse a second simultaneous maximum of 2,078,120 | 900,880 |
-| Atomically replace the first maximum with 900,880 for cleanup and 2,078,120 for payment | 0 |
-| Retire each hold against its own confirmed effects | 0 |
+| Hold the first job's maximum of 2,078,120 | 900,880 |
+| Refuse a second maximum of 2,078,120 | 900,880 |
+| Replace the first hold with 900,880 for cleanup and 2,078,120 for payment in one publication | 0 |
+| Retire both holds against their confirmed effects | 0 |
 
-The refusal is a real refusal of backup coverage. The second sponsor
-deliberately proceeds with its own upload in this controlled run. Until
-the pair is bound, the second job has no guarantee of rescue. In a service
-requiring guaranteed coverage, bind the hold before accepting the job.
-The current run approves the rescue request before the first upload
-packet, after the corresponding escrow and deposit have already landed.
+The second upload proceeds despite the refusal in this controlled
+exercise. It has no guaranteed backup until the pair is bound.
+A service selling coverage before funding must reserve at that earlier
+point. Both deposits have already landed in this test.
 
-Both writers were killed before acknowledging their last confirmed packet.
-Both sponsors exited before replacement funding. The recovery operator
-uses the public stage, quote, program and lease, checks the generation,
-and obtains a fresh key. Both operators check their stages before the
-rescue signer commits both wires. The driver drops a funding response
-and kills the signer. A separate process reconciles the same signed wire.
-The [paired handoff](consensus-wave.md) exercises both loss positions.
+The [SDK book](../../dreggference/crates/dreggference-sdk/src/pool_tab/row/rescue.rs)
+publishes a single successor through AnchorPortal. A competing allocation
+cannot take the amount released by narrowing the first hold between
+the two assignments. All writers must use the same rollback-protected
+directory. The [book controls](../../dreggference/crates/dreggference-sdk/src/pool_tab/row/rescue/tests.rs)
+check process interruption around publication, retries, a one-lamport
+shortfall, cloned authority and separately assigned allowances.
 
-* After initialization and two writes, the first stage has an incomplete
-  proof. A keeper sweeps at or after expiry and recalls the reserve to the
-  departed sponsor's address. Pool debit is zero and the original wallet
-  can reopen the unspent note.
-* A fresh signer finishes the other proof from the public stage. The pool
-  debits 13,700,000. The wallet receives 11,000,000, spends 1,000,000
-  onward and confirms a second withdrawal is unavailable. The closer
-  waits for permissionless recall to the original sponsor. That is 30
-  settlement packets plus one recall. The allowance prices up to 36
-  settlement packets and one funding transfer. The final payment covers
-  recall, which cannot run until the lease expires.
+The wallet test kills a child controller after it publishes the paired
+hold and reports the new tip, before either funding wire exists. The
+supervisor reopens at that tip. It requires both holds, no additional
+capacity, no accepted unsigned payment and no change to the payer balance.
+The enrolled signer is still available at this point.
 
-This checks one serialized sequence of real effects. Separate process
-tests race last-lamport reservations and crash immediately before and
-after commits. Book replay confirms a previous decision without granting
-new spend authority. Releases bind the job and commitment to funding and
-terminal signatures. A hold has no silent timeout. Every lamport sent to
-a service key is retired from the dedicated purse, including earnings
-and balances the original signer might never retrieve.
+The [node signer](../../dreggference/crates/dreggference-node/src/chain/payword/rescue.rs)
+checks the enrolled loopback genesis, exact capital, payer floor,
+destinations and fees. It signs both transfers against one recent
+blockhash, saves the wires and returns a digest to the supervisor. The
+supervisor attempts the second transfer before the first has landed and
+requires refusal. One run kills the signer immediately after it submits
+the first transfer. Another waits for the first reservation to close,
+then kills the signer after it submits the second transfer. The surviving
+supervisor reopens the book and the wire pair using its own pins and
+assignments. It reconciles each original signature against confirmed
+transaction history. An unknown outcome keeps the holds. A missing or
+expired wire cannot be replaced without new authority.
+
+* The keeper waits until expiry, sweeps the incomplete stage and recalls
+  the reserve to the sponsor. The pool debit is zero. The browser can
+  still construct a withdrawal for the unspent note.
+* The closer has at most 36 turns to spend before the second deadline.
+  The pool debit is 13,700,000 lamports. The recipient receives 11,000,000
+  and sends 1,000,000 onward. The browser sees that the paid note cannot
+  be used again. The closer also recalls the reserve after expiry.
+
+The supervisor binds each terminal receipt to the original job commitment,
+actor, funding, terminal and recall signatures. It checks an exact repeat
+of each release and reopens the funding pair to recover the same signature.
+The payer history must contain exactly the two expected successful
+signatures. The final payer balance must be 890,880. The allowance retires the entire
+amount transferred plus funding fees, irrespective of what a replacement
+may earn or retain.
 
 ## Independent evidence choices
 
-The [historical evidence reader](../../consensus/recovery/evidence.py)
-uses the separate Run10 bank capture. It cannot authorize the two fresh
-jobs. It ranks available verified routes by transfer bytes under the
-receiver's policy. Native replay, public fragment replay and Qrom128
-fragment proofs reconstruct the same three 197-byte records.
+The separate [Run10 reader](../../consensus/src/bin/route-compare.rs)
+compares native, SlotHashes, public fragment and Qrom128 fragment routes
+against the receiver's deployment and order policy. It cannot authorize
+the two fresh jobs. Each successful route must produce the same three
+197-byte EVM inputs. These transfer sizes were measured on the original
+compressed packets. Repacking the native envelopes can change their size.
 
 | Run10 route | Bytes transferred for three outcomes |
 |---|---:|
@@ -112,68 +128,37 @@ fragment proofs reconstruct the same three 197-byte records.
 | Qrom128 omitted bodies including registration | 718,013 |
 | Standalone native SlotHashes | 1,036,183 |
 
-An unavailable packet can change the plan. Corrupted chosen evidence
-fails closed. The tests cover mixed modes, losing the ELF, one bank
-unavailable and repeated requests. A verified fact alone cannot satisfy
-a request requiring a distinct spend right. Omitted bodies imply no
-privacy guarantee.
+Missing evidence can change the plan. Corrupt selected evidence stops
+verification. The reader preserves request order and duplicates, checks
+the independently held request pin on resume, and rejects a public
+substitute for a required proof. Omitted bodies imply no privacy
+guarantee. See [retention and replay](consensus-wave.md#authority-and-evidence-are-separate-inputs)
+for the additional cost of surviving a packet loss.
 
-## What still has to survive
+## Run the wallet
 
-The enrolled signer through precommit, the trusted controller, confirmed RPC reads, stage
-and wallet data, the replacement's authority, a shared rollback-protected
-SQLite file and bounded fees and inclusion time. The book can reopen.
-Pending wires survive signer death on private disk. The controller must
-independently retain the snapshot digest and reconcile before blockhash
-expiry or confirm the original signature from history. The coordinator already knows
-the route and the first assignment of a role is trusted. The exercise
-does not establish atomicity across SQLite, Solana and an EVM. A final
-credit to an absent key does not restore custody of that key.
-
-## Reproduction and review
-
-Use the [Agave wallet setup](solana-agave-wallet.md#reproduce) with
-Agave 4.5.0, browser row WASM, the built row_stage binary and SBF, and
-Python with [the Agave dependencies](../../consensus/agave/requirements.txt).
-Use a private Linux directory. No external validator or keys are needed.
-From the repository root, with the same two-thread limits as the wallet:
+The [workshop gate](../../scripts/check-consensus-wave) runs the
+deterministic checks separately from the signed wallet. Use a private
+Linux checkout, offline Rust dependencies, a C compiler and an Agave
+4.5.0 `solana-test-validator` on PATH. Reserve loopback RPC 18892, faucet
+19892, gossip 21492 and the validator port range 21000–21100. The
+[web directory](../../dreggference/web/scripts/solana-rows.mjs) must have
+Node, Vite, Playwright, Chrome and matching browser vault WASM in public/.
+Set CHROME_CHANNEL if a different installed channel is required. Use a
+row-verifier build of dsig_solana_sbf.so for SBF v3.
 
 ```sh
-export SWARM_MEM_MAX=10G CARGO_BUILD_JOBS=2 DSIG_THREADS=2
-export SOLANA_RAYON_THREADS=2 RAYON_NUM_THREADS=2 TOKIO_WORKER_THREADS=2
-swarm-build python3 -u -B dreggference/scripts/agave_departure.py
-swarm-build python3 -B -m unittest discover -s dreggference/scripts -p test_agave_rescue.py
-swarm-build python3 -B -m unittest discover -s consensus/recovery -v
+export DEPARTURE_WEB="$PWD/dreggference/web"
+export DSIG_SOLANA_SBF_SO=/absolute/path/to/dsig_solana_sbf.so
+scripts/check-consensus-wave core
+scripts/check-consensus-wave wallet
 ```
 
-The historical tests require the [frozen-cert binary](frozen-bank.md).
-For all routes, build the bank reader and use the evidence directory
-from [check-public-agent](../../scripts/check-public-agent) as
-PUBLIC_AGENT_FIXTURES. Otherwise optional tests skip. With those inputs
-hbox passed 22 recovery tests and 3 signer tests. The planner comparisons
-include 102,400 forward cash checks. SQLite controls include multiple
-OS processes, conflicting claims, release races and process death on both
-sides of the commit. Independent copies both allocated the same capacity.
-
-```sh
-cd docs/notes
-scratch=$(mktemp -d)
-SWARM_MEM_MAX=3G swarm-build lean +leanprover/lean4:v4.37.0-rc2 -j2 -o "$scratch/ExitLiquidity.olean" ExitLiquidity.lean
-LEAN_PATH="$scratch" SWARM_MEM_MAX=3G swarm-build lean +leanprover/lean4:v4.37.0-rc2 -j2 RecoveryRights.lean
-```
-
-Kimi and GLM raised the cut-observation assumption, unknown submitted
-transactions, last feasible slot and shared-book races. We exercised a
-real lost funding reply, kept the pending signature, bound release to
-the terminal operations and added the deadline equality and mixed-goal
-tests. The suggested alternative of subtracting fees from the payer
-floor conflicts with Agave's pre-execution fee check. The [one-lamport
-controls](recovery-capital.md) distinguish the two models. The budget
-estimate is conditional on the observation arriving in time. The actor
-rechecks stage, timing and funding before use.
-
-A useful next interface is a read of the same recovery plan from a
-[returning personal machine](../../dreggference/crates/dreggference-sdk/src/personal/view.rs).
-Carry the original request commitment and stage generation. Recheck the
-live head and grant at admission. A completion mandate authorizes one
-outcome, independent of the key and allowance used to pay for it.
+The binding controller and the funding signer are separate child
+processes lost at different points in the native wallet test. The supervisor,
+actor keys, private signed files, retained pins, validator history and
+wallet fixtures survive. The two transactions are independently spendable
+while valid. Their sequencing relies on the trusted supervisor. The book
+and the chain have separate commit points. Packet fees, timely observation,
+bounded inclusion and a canonical local store remain assumptions. This
+exercise has no independent finality proof or distributed reserve service.
