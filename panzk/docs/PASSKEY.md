@@ -75,11 +75,15 @@ Sizes are exact canonical wire lengths (`to_bytes().len()`).
 | Legacy `Fp61` WHIR+`Ring71` (`7c0e27b`) | `qrom-s` (`tau=14`, heuristic tail) | 199,235 | 292,636–293,145 | 491,919–492,428 | 7.41–7.59 s | 1,718–1,976 ms | 3,376 |
 | Unified Binary Spine + hand-written circle P-256 | `Everyday80` (opt-in) | 114,846 | 81,677 | 196,580 (`192.0 KiB`) | 513.6 ms | 129.5 ms | 264 |
 | Unified Binary Spine + hand-written circle P-256 | `Standard128` (`QROM-128`) | 175,622–177,022 | 157,153–158,753 | 334,232–335,382 (`326.4–327.5 KiB`) | 599.0 ms | 191.7–197.7 ms | 307 |
+| **Binary Spine + sidecar linked P-256 (Lean-emitted circuit)** | **`Everyday80` (opt-in)** | **89,292** | **83,383** | **172,732** (`168.7 KiB`) | — | — | — |
+| **Binary Spine + sidecar linked P-256 (Lean-emitted circuit)** | **`Standard128` (`QROM-128`)** | **109,116** | **160,667** | **269,840** (`263.5 KiB`) | — | — | — |
 
-Every row predates the current P-256 half, the Lean-emitted circuit in the sidecar's linked mode
-(cfdb6dafe, d5928e92f), whose linked proof is 83,319 B at `Everyday80` and 160,217 B at `Standard128`
-against the hand-written circuit's 81,837 / 157,653 B measured on the same box; the whole passkey
-proof has not been re-measured since. The two unified rows' sizes were measured on 2026-12-12 (four seeds at `Standard128`, one at
+The two bold rows are the current construction: the P-256 half is the Lean-emitted circuit in the
+sidecar's linked mode (cfdb6dafe, d5928e92f). Sizes only, from `panzk-passkey`'s `proof_budget` test on
+persvati after d5928e92f (`persvati:/home/ember/mdpool/sidecar-lane/logs/run-t3-proof_budget.log`;
+`valid` vector, `clientDataJSON` 132 B; each total is the two halves, 48 B of MACs and 9 B of framing). At `Standard128` the
+`valid_uv_required` vector is 268,766 B and `valid_chrome_member` (`clientDataJSON` 241 B) is
+296,728 B. The rows above them are the hand-written circle circuit. The two hand-written unified rows' sizes were measured on 2026-12-12 (four seeds at `Standard128`, one at
 `Everyday80`), after the ZK-Ligero leaf salts and query counts, the ZK-Ligero opening's committing
 only the rows that hold payload, and the linked `Standard128` circle opening's move to rate `1/256`
 (64 queries, `m = 24`). Their prove, verify and RSS columns are the earlier EPYC measurements, and
@@ -88,9 +92,10 @@ profile at `opt-level = 3`) the rate-`1/256` circle opening raised one `Standard
 0.36–0.59 s to 0.57–1.24 s and the process's peak RSS from 275 MB to 474 MB: its `2^21`-point circle
 domain tables and codeword are four times the rate-`1/64` ones.
 
-**Budget.** `STANDARD128_PROOF_BUDGET_BYTES` is 300 KiB (`307,200 B`). The `Standard128` row above is
-`326.4–327.5 KiB`, over it by `27,032–28,182 B` (the current P-256 half adds about 2.5 KB to that);
-`Everyday80` is inside it. `tests/proof_budget.rs` asserts a
+**Budget.** `STANDARD128_PROOF_BUDGET_BYTES` is 300 KiB (`307,200 B`). Every vector of the current
+construction is inside it: 269,840 B for `valid` and 296,728 B for `valid_chrome_member` at
+`Standard128`, 172,732 B for `valid` at `Everyday80`. The hand-written construction's `Standard128` row
+was over it by `27,032–28,182 B`. `tests/proof_budget.rs` asserts a
 `338,000 B` ceiling that may only be lowered (`scripts/fast_gate.sh` runs it), and carries the 300 KiB assertion as an ignored test
 (`cargo test --release -p panzk-passkey --test proof_budget -- --ignored`).
 
