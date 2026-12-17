@@ -1,4 +1,4 @@
-import Dsig.Bls12381.Pairing
+import Dsig.Bls12381.Statement
 
 /-!
 # `Dsig.Bls12381.Vectors` — `blsVerify` on a real Ethereum sync-committee aggregate
@@ -11,7 +11,8 @@ is computed here: the SSZ `hash_tree_root` of the header, the sync-committee dom
 root), and `compute_signing_root`.
 
 `blsVerify` accepts the real triple and refuses it with one bit of the signed message changed,
-and with one participant left out.
+and with one participant left out. On the real triple's Miller-loop product, `residueWitness`
+gives a witness that satisfies the residue relation (`Dsig.Bls12381.Residue`) numerically.
 -/
 
 namespace Dsig.Bls12381.Vectors
@@ -600,5 +601,17 @@ def flip (bs : List UInt8) (i j : Nat) : List UInt8 :=
 #guard blsVerify signingRoot participants (unhex sepoliaSignature)
 #guard !blsVerify (flip signingRoot 0 0) participants (unhex sepoliaSignature)
 #guard !blsVerify signingRoot (participants.eraseIdx 17) (unhex sepoliaSignature)
+
+/-- `millerLoop apk H(m) * millerLoop (-g1) sig` for the real triple. -/
+def sepoliaMiller : Fp12 :=
+  match participants.mapM decodeG1, decodeG2 (unhex sepoliaSignature) with
+  | some pks, some S =>
+    millerLoop (aggregate pks) (hashToG2 signingRoot dstPop) * millerLoop (Pt.neg g1) S
+  | _, _ => 0
+
+#guard
+  let f := sepoliaMiller
+  let w := residueWitness f
+  w.1 * w.2.1 == 1 && f * Quad.ι w.2.2 == powBin w.1 lam
 
 end Dsig.Bls12381.Vectors
