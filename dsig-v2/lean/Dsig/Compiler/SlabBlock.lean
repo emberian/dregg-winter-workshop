@@ -423,56 +423,62 @@ def templateOf (rows : List SlabAndRow) (lo size stride count : Nat) : UniformRo
 /-! ## Gathering the copies of a gadget into one block
 
 `gather L subs pairs c`: the copies' rows `old` are rewired to rows `new` reading their own port
-words (`rewire`), each copy's region and ports are moved to slot `q` of `2 ^ L.k` words from word
-`0` and every other word is packed after the slots in order (`relayout` by `L.place`, undone by
-`L.unplace`), and the copies become one block whose template is the first copy's `new` rows
-(`formBlock`). Every step is checked, so the layout and the rows may come from any search.
+words (`rewire`), every word outside the copies is packed from word `0` in order, so the words
+below the first copy keep their indices, each copy's region and ports move to slot `q` of
+`2 ^ L.k` words from word `L.first` (`relayout` by `L.place`, undone by `L.unplace`), and the
+copies become one block whose template is the first copy's `new` rows (`formBlock`). Every step is checked, so the layout and the rows may come from any search.
 `gather_sound` and `gather_complete` compose the steps' theorems. -/
 
 /-- Copy `q` writes the `size` words from `bases[q]` (ascending, disjoint) and reads its inputs
-at the `ports` words from `portBase + ports * q`; slots are `2 ^ k` words. -/
+at the `ports` words from `portBase + ports * q`; slots are `2 ^ k` words from word `first`. -/
 structure SlotLayout where
   bases : Array Nat
   size : Nat
   ports : Nat
   portBase : Nat
   k : Nat
+  first : Nat
 
 def SlotLayout.slot (L : SlotLayout) : Nat := 2 ^ L.k
 
 def SlotLayout.slots (L : SlotLayout) : Nat := L.bases.size * L.slot
 
+/-- The layout whose slots start at the first multiple of `2 ^ k` after the words of a circuit of
+`numWords` words that are outside the copies. -/
+def SlotLayout.packed (bases : Array Nat) (size ports portBase k numWords : Nat) : SlotLayout :=
+  ⟨bases, size, ports, portBase, k, (numWords - size * bases.size + 2 ^ k - 1) / 2 ^ k * 2 ^ k⟩
+
 /-- Region words below word `i`. -/
 def SlotLayout.below (L : SlotLayout) (i : Nat) : Nat :=
   L.bases.foldl (fun acc b => acc + min (i - b) L.size) 0
 
-/-- Where word `i` goes: a region word or a port word to its copy's slot, any other word after
+/-- Where word `i` goes: a region word or a port word to its copy's slot, any other word below
 the slots, in order. -/
 def SlotLayout.place (L : SlotLayout) (i : Nat) : Nat :=
   match L.bases.findIdx? fun b => decide (b ≤ i ∧ i < b + L.size) with
-  | some q => q * L.slot + (i - L.bases.getD q 0)
+  | some q => L.first + q * L.slot + (i - L.bases.getD q 0)
   | none =>
     if L.portBase ≤ i ∧ i < L.portBase + L.ports * L.bases.size then
-      (i - L.portBase) / L.ports * L.slot + L.size + (i - L.portBase) % L.ports
-    else L.slots + i - L.below i
+      L.first + (i - L.portBase) / L.ports * L.slot + L.size + (i - L.portBase) % L.ports
+    else i - L.below i
 
 /-- Where word `k` came from. -/
 def SlotLayout.unplace (L : SlotLayout) (k : Nat) : Nat :=
-  if k < L.slots then
-    let q := k / L.slot
-    let o := k % L.slot
+  if L.first ≤ k ∧ k < L.first + L.slots then
+    let q := (k - L.first) / L.slot
+    let o := (k - L.first) % L.slot
     if o < L.size then L.bases.getD q 0 + o else L.portBase + L.ports * q + (o - L.size)
-  else L.bases.foldl (fun i b => if b ≤ i then i + L.size else i) (k - L.slots)
+  else L.bases.foldl (fun i b => if b ≤ i then i + L.size else i) k
 
 /-- The circuit `rewire` then `relayout` give, before the block is formed. -/
 def gatherLaid (L : SlotLayout) (subs : List (List SlabAndRow × List SlabAndRow))
     (pairs : List (Nat × Nat)) (c : Circuit) : Option Circuit :=
   (rewire subs pairs (L.portBase + L.ports * L.bases.size) c).bind fun c1 =>
-    relayout L.place L.unplace (L.slots + (c.base.numWords - L.size * L.bases.size)) c1
+    relayout L.place L.unplace (L.first + L.slots) c1
 
 /-- The block: the first copy's `new` rows at slot 0, one instance per copy. -/
 def gatherBlock (L : SlotLayout) (subs : List (List SlabAndRow × List SlabAndRow)) : UniformRowBlock :=
-  templateOf ((subs.headD ([], [])).2.map (renRow L.place)) 0 (L.size + L.ports) L.slot L.bases.size
+  templateOf ((subs.headD ([], [])).2.map (renRow L.place)) L.first (L.size + L.ports) L.slot L.bases.size
 
 def gather (L : SlotLayout) (subs : List (List SlabAndRow × List SlabAndRow)) (pairs : List (Nat × Nat))
     (c : Circuit) : Option Circuit :=
@@ -481,7 +487,7 @@ def gather (L : SlotLayout) (subs : List (List SlabAndRow × List SlabAndRow)) (
 theorem gather_steps {L : SlotLayout} {subs : List (List SlabAndRow × List SlabAndRow)}
     {pairs : List (Nat × Nat)} {c c' : Circuit} (h : gather L subs pairs c = some c') :
     ∃ c1 c2, rewire subs pairs (L.portBase + L.ports * L.bases.size) c = some c1 ∧
-      relayout L.place L.unplace (L.slots + (c.base.numWords - L.size * L.bases.size)) c1 = some c2 ∧
+      relayout L.place L.unplace (L.first + L.slots) c1 = some c2 ∧
       formBlock (gatherBlock L subs) c2 = some c' := by
   unfold gather gatherLaid at h
   obtain ⟨c2, h2, h3⟩ := Option.bind_eq_some_iff.1 h
@@ -546,12 +552,12 @@ private def demoSubs : List (List SlabAndRow × List SlabAndRow) :=
 #guard (rewire demoSubs demoPorts 19 demo).isSome
 #guard (rewire demoSubs [(3, 0), (17, 0), (18, 0)] 19 demo).isNone
 
--- The three copies gathered into slots of 8 words: one block of three instances of two rows,
--- the row outside the gadget and the three port rows stay, and the circuit has 24 slot words
--- and the 4 words outside the copies.
-#guard ((gather ⟨#[4, 8, 12], 4, 1, 16, 3⟩ demoSubs demoPorts demo).map fun c =>
+-- The three copies gathered into slots of 8 words from word 8, after the 4 words outside the
+-- copies: one block of three instances of two rows; the row outside the gadget and the three port
+-- rows stay.
+#guard ((gather (.packed #[4, 8, 12] 4 1 16 3 16) demoSubs demoPorts demo).map fun c =>
   (c.base.numWords, c.base.andRows.length, c.base.blocks.map fun b => (b.count, b.templateAndRows.length))) ==
-    some (28, 4, [(3, 2)])
+    some (32, 4, [(3, 2)])
 
 end Dsig.Compiler.SlabCall
 
