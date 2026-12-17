@@ -90,7 +90,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use dark_pouw::chain::{AsertParams, BondedWorkerSet, VerifiedDpwtCheckpoint};
+use dark_pouw::chain::BondedWorkerSet;
 use dregg_tab::TAB_VOUCHER_WIRE_BYTES;
 use dregg_tab::vault::{PayChannel, UserVault};
 use dreggference_wire::mldsa44::MLDSA44_PK_LEN;
@@ -110,7 +110,7 @@ use crate::co_receipt::{AssembledCoReceipt, BatchCoReceipt};
 use crate::floor_checker::{ZkLeanFloor, ZkLeanFloorChecker};
 use crate::layerless_spine::{
     AppliedCheckpoint, BlockProofCertificate, CheckpointBlock, DEFAULT_MORTAL_BUCKET_STRIDE,
-    DEFAULT_MORTAL_WINDOW_ERAS, LayerlessSpineHost, SpineParams,
+    DEFAULT_MORTAL_WINDOW_ERAS, LayerlessSpineHost, SpineParams, VerifiedDpwtCheckpoint,
 };
 use crate::sorted_gap_nft::nft_state_digest;
 use crate::spine_sheetpan::{
@@ -903,6 +903,10 @@ fn put_applied_checkpoint(out: &mut Vec<u8>, applied: &AppliedCheckpoint) {
     for &turn in &applied.proofs.lattice_turns {
         put_u64(out, turn as u64);
     }
+    put_u32(out, applied.chain_operands.len() as u32);
+    for &word in &applied.chain_operands {
+        put_u64(out, word);
+    }
 }
 
 fn get_applied_checkpoint(d: &mut Dec<'_>) -> Result<AppliedCheckpoint, SpinedError> {
@@ -939,6 +943,8 @@ fn get_applied_checkpoint(d: &mut Dec<'_>) -> Result<AppliedCheckpoint, SpinedEr
     for _ in 0..n_lattice {
         lattice_turns.push(d.u64()? as usize);
     }
+    let n_operands = d.count(8)?;
+    let chain_operands = (0..n_operands).map(|_| d.u64()).collect::<Result<Vec<_>, _>>()?;
     Ok(AppliedCheckpoint {
         tip_hash,
         height,
@@ -962,6 +968,7 @@ fn get_applied_checkpoint(d: &mut Dec<'_>) -> Result<AppliedCheckpoint, SpinedEr
             batched_turns,
             lattice_turns,
         },
+        chain_operands,
     })
 }
 
@@ -1332,7 +1339,7 @@ impl SpinedGenesis {
         bushel_host.bind_pay_vaults(self.chain_id);
         let mut params = self.spine_params();
         params.zk_profile = profile;
-        let asert = AsertParams::new(
+        let rules = crate::chain_cell::ChainRules::new(
             self.asert_target_spacing_ms,
             self.asert_halflife_ms,
             self.asert_min_target,
@@ -1350,7 +1357,7 @@ impl SpinedGenesis {
             self.weight_registry_root,
             self.initial_target,
             self.genesis_time_ms,
-            asert,
+            rules,
             workers,
             bushel_host,
         )
@@ -3254,7 +3261,7 @@ mod tests {
     fn settlement_rpcs_round_trip_and_replay_a_nonempty_checkpoint() {
         use dark_pouw::bonsai_ternary_pouw::IntWeight;
         use dark_pouw::chain::{
-            WeightRegistry, derive_job_miner_sigma, mine_block_lpn_cpu_one_pass, miner_pk_digest,
+            WeightRegistry, mine_block_lpn_cpu_one_pass, miner_pk_digest,
             sign_dpwt_checkpoint,
         };
         use dark_pouw::lpn_pouw::LpnJob;
@@ -3431,24 +3438,15 @@ mod tests {
             NftBatchProof::MerkleWitness(w) => w.post_root,
             _ => panic!("expected MerkleWitness"),
         };
-        let turns_root =
-            crate::layerless_spine::canonical_spine_turns_root(std::slice::from_ref(&turn), &[]);
-        let content_commitment =
-            crate::layerless_spine::spine_block_content_commitment(&turns_root, &post_nft_root, fee);
-
-        let chain = initial_host.dpwt_chain();
-        let next_height = chain.next_height();
         let payload_digest = job.a_root();
-        let job_sigma = derive_job_miner_sigma(
-            &chain.tip_hash,
-            next_height,
-            chain.required_target(),
-            101,
-            &payload_digest,
-            &miner_id,
+        let template = initial_host
+            .template_for(&miner_id, Some((101, payload_digest)), std::slice::from_ref(&turn), &[])
+            .unwrap();
+        assert_eq!(
+            initial_host.block_content(std::slice::from_ref(&turn), &[]).unwrap().1,
+            post_nft_root,
+            "the template binds the nullifier root the witness reaches"
         );
-        let tx_root = dark_pouw::chain::bind_job_sigma_to_content(&job_sigma, &content_commitment);
-        let template = chain.next_template(miner_id, tx_root);
         let mined = mine_block_lpn_cpu_one_pass(
             &template,
             1_500,

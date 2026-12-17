@@ -35,8 +35,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::OnceLock;
 
 use dark_pouw::chain::{
-    AsertParams, BondedWorkerSet, ChainState, DpwtCheckpointBlock, DpwtReject,
-    VerifiedDpwtCheckpoint, verify_dpwt_checkpoint_block_with_content,
+    BlockTemplate, BondedWorkerSet, DpwtCheckpointBlock, DpwtReject, GENESIS_PARENT, verify_dpwt_ticket,
 };
 use dark_pouw::xof::Digest as Digest32;
 use dsig_binfield::{BinTarget, BinTranscript, BinZkProfile};
@@ -58,6 +57,7 @@ use dsig_slab::word_ops::{WordAndCo, WordAndProof, WordCircuitBundle};
 use dsig_slab::zk::{ZkSlabError, ZkSlabOpening, ZkSlabProver, ZkSlabVerifier};
 
 use crate::bundle::{WordBundleStatement, WordBundleZkProof};
+use crate::chain_cell::{ChainClass, ChainGenesis, ChainRules, ChainWords, LedgerClaim};
 use crate::bushel_host::{
     AnchorView, AssetDelta, BushelHost, BushelId, CallAuthenticator, CoReceiptAnchorPin, FloorChecker, HostError,
     HostOp, InstanceId, PaywordPayout, SignedCall, TAB_VOUCHER_WIRE_BYTES, TabCircuit, TabState,
@@ -231,9 +231,15 @@ pub enum SpineError {
     BurnedFeeOverflow,
     HeightOverflow,
     CumWorkOverflow,
+    /// The ticket's own relation ([`verify_dpwt_ticket`]) refuses it.
     DpwtRejected(DpwtReject),
-    EraDesync { spine_era: u64, dpwt_era: u64 },
-    CumWorkDesync { spine_work: u128, dpwt_work: u128 },
+    /// The ticket's time is more than six spacings past this validator's clock
+    /// (`ChainBlock.fromPast`, the one check a receipt cannot make).
+    TicketFromFuture { timestamp_ms: u64, now_ms: u64 },
+    /// The chain cell refused the block with this code and reason (`ChainProg.Why`).
+    ChainRefused { why: u64, reason: String },
+    /// The chain cell's program has no step on the block's words, or its artifacts do not load.
+    ChainCell(String),
     Host(HostError),
 }
 
@@ -2510,23 +2516,6 @@ fn spine_turns_root_with_digests<P>(
     root
 }
 
-/// The exact ledger content commitment a DPWT ticket must carry: ordered turn list, post-nullifier
-/// root, and the era-pinned spine fees irreversibly burned by the block.
-pub fn spine_block_content_commitment(
-    turns_root: &Digest50,
-    nft_root: &Digest50,
-    fee_burned: u64,
-) -> Digest32 {
-    let mut pre = Vec::with_capacity(8 + 50 + 50 + 8);
-    pre.extend_from_slice(b"content");
-    pre.extend_from_slice(turns_root);
-    pre.extend_from_slice(nft_root);
-    pre.extend_from_slice(&fee_burned.to_le_bytes());
-    let mut out = [0u8; 32];
-    turboshake256(&pre, DOMAIN_SPINE_HASH, &mut out);
-    out
-}
-
 /// Which proof systems the host takes a turn's proof in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SpineProofPolicy {
@@ -2574,6 +2563,21 @@ pub struct LatticeAnchoredTurn {
     pub proof_digest: Digest50,
 }
 
+/// What the chain cell accepted of a block's ticket: its hash, height and time, the miner, the
+/// governed work the block added and the cumulative work after it, its kind, and the fee its
+/// turns burned (`0` for an idle ticket, whose work no fee raises).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifiedDpwtCheckpoint {
+    pub block_hash: Digest32,
+    pub height: u64,
+    pub timestamp_ms: u64,
+    pub miner_id: Digest32,
+    pub work_delta: u128,
+    pub next_cum_work: u128,
+    pub is_idle: bool,
+    pub fee_burned: u64,
+}
+
 /// Summary returned by [`LayerlessSpineHost::apply_checkpoint_block`] upon atomic acceptance.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppliedCheckpoint {
@@ -2592,10 +2596,13 @@ pub struct AppliedCheckpoint {
     pub commitments_appended: usize,
     pub dpwt: VerifiedDpwtCheckpoint,
     pub proofs: BlockProofCertificate,
+    /// The chain cell's block call (operands, as `crate::cell::Cell::turn` takes them): a
+    /// receipt of the chain proves this block by one turn on these words.
+    pub chain_operands: Vec<u64>,
 }
 
-/// Difficulty-weighted `DPWT` fork-choice rule matching `PanZk.Layerless.DpwtForkChoice.prefersChain`
-/// and `dark_pouw::chain::prefers_chain`: strictly prefers higher ASERT `cum_work` (NEVER block
+/// Difficulty-weighted `DPWT` fork-choice rule matching `PanZk.Layerless.ChainBlock.prefers`
+/// (the spine tip is the chain cell's): strictly prefers higher ASERT `cum_work` (NEVER block
 /// height / sub-block count), breaking exact ties by the smaller tip digest read as an unsigned
 /// little-endian integer (`tipHash.toNat`, [`cmp_digest50`]). Comparing the byte arrays would
 /// read the digest big-endian and split from any implementation of the Lean rule
@@ -2610,23 +2617,8 @@ pub fn prefers_fork(
         || (candidate.cum_work == current.cum_work && cmp_digest50(candidate_tip, current_tip) == Ordering::Less)
 }
 
-fn tip_digest_from(dpwt_block_hash: &Digest32, state: &NecessityState) -> Digest50 {
-    let mortal_dig = state.mortal_ring.digest();
-    digest50_tagged(
-        b"layerless.spine.tip.v1",
-        &[
-            dpwt_block_hash,
-            &state.tct_root,
-            &state.nft_root,
-            &state.nft_next_free.to_le_bytes(),
-            &state.era_ring.era.to_le_bytes(),
-            &state.fee_excess.to_le_bytes(),
-            &state.height.to_le_bytes(),
-            &state.cum_work.to_le_bytes(),
-            &state.weight_registry_root,
-            &mortal_dig,
-        ],
-    )
+fn chain_cell_error(e: crate::chain_cell::ChainCellError) -> SpineError {
+    SpineError::ChainCell(format!("{e:?}"))
 }
 
 /// Runnable end-to-end host for `PanZk.Layerless.SpineTransition`.
@@ -2648,7 +2640,9 @@ pub struct LayerlessSpineHost<A: CallAuthenticator + Clone, F: FloorChecker + Cl
     /// Optional prover-side eternal [`SortedGapTree`] mirror (`Some` on full/prover hosts,
     /// `None` on constant-RAM stateless validators).
     prover_nft_mirror: Option<SortedGapTree>,
-    dpwt_chain: ChainState,
+    /// The chain cell's state words (`crate::chain_cell`): difficulty, time, parent, work and
+    /// the spine tip, decided by the class Lean emitted.
+    chain: ChainWords,
     workers: BondedWorkerSet,
     /// This validator's own clock. The producer-controlled `CheckpointBlock::now_ms` is never
     /// consulted for timestamp validity (`F11-POW-F3`).
@@ -2680,7 +2674,7 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
         weight_registry_root_32: Digest32,
         initial_target: u64,
         genesis_time_ms: u64,
-        asert: AsertParams,
+        rules: ChainRules,
         workers: BondedWorkerSet,
         bushel_host: BushelHost<A, F>,
     ) -> Result<Self, SpineError> {
@@ -2690,7 +2684,7 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
             weight_registry_root_32,
             initial_target,
             genesis_time_ms,
-            asert,
+            rules,
             workers,
             bushel_host,
             true,
@@ -2709,7 +2703,7 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
         weight_registry_root_32: Digest32,
         initial_target: u64,
         genesis_time_ms: u64,
-        asert: AsertParams,
+        rules: ChainRules,
         workers: BondedWorkerSet,
         bushel_host: BushelHost<A, F>,
     ) -> Result<Self, SpineError> {
@@ -2719,7 +2713,7 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
             weight_registry_root_32,
             initial_target,
             genesis_time_ms,
-            asert,
+            rules,
             workers,
             bushel_host,
             false,
@@ -2733,7 +2727,7 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
         weight_registry_root_32: Digest32,
         initial_target: u64,
         genesis_time_ms: u64,
-        asert: AsertParams,
+        rules: ChainRules,
         workers: BondedWorkerSet,
         mut bushel_host: BushelHost<A, F>,
         keep_prover_mirror: bool,
@@ -2780,9 +2774,24 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
             weight_registry_root,
             mortal_ring: nullifier_validator.mortal_ring_commit(),
         };
-        let dpwt_chain = ChainState::new(initial_target, genesis_time_ms, asert);
+        let genesis = ChainGenesis {
+            chain_id,
+            rules,
+            genesis_era: workers.genesis_era,
+            era_length: workers.era_length_blocks,
+            ledger: state.digest(),
+            cum_work: 0,
+            tip: GENESIS_PARENT,
+            time_ms: genesis_time_ms,
+            initial_target,
+        };
+        let class = ChainClass::pinned().map_err(chain_cell_error)?;
+        let (opened, chain) = class.open(&genesis).map_err(chain_cell_error)?;
+        if opened.why != 0 {
+            return Err(SpineError::ChainRefused { why: opened.why, reason: class.why_name(opened.why).into() });
+        }
         let validator_now_ms = genesis_time_ms;
-        let tip_hash = tip_digest_from(&dpwt_chain.tip_hash, &state);
+        let tip_hash = class.spine_tip_of(&chain).map_err(chain_cell_error)?;
         let sheetpan = SheetpanCursor::genesis(&nft_root, nft_next_free);
         Ok(Self {
             chain_id,
@@ -2791,7 +2800,7 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
             tct,
             nullifier_validator,
             prover_nft_mirror,
-            dpwt_chain,
+            chain,
             workers,
             validator_now_ms,
             bushel_host,
@@ -2896,18 +2905,6 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
         Ok(())
     }
 
-    /// Configure discounted idle ticket weight `gamma = num / den` (`0 < num < den`).
-    pub fn with_idle_gamma(mut self, num: u64, den: u64) -> Self {
-        self.dpwt_chain = self.dpwt_chain.with_idle_gamma(num, den);
-        self
-    }
-
-    /// Configure the governor deriving the useful-work burn rate from the trailing burned fees.
-    pub fn with_burn_governor(mut self, governor: dark_pouw::chain::BurnGovernor) -> Self {
-        self.dpwt_chain = self.dpwt_chain.with_burn_governor(governor);
-        self
-    }
-
     pub fn chain_id(&self) -> &Digest32 {
         &self.chain_id
     }
@@ -2977,8 +2974,9 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
         self.nullifier_validator.mortal_wheel()
     }
 
-    pub fn dpwt_chain(&self) -> &ChainState {
-        &self.dpwt_chain
+    /// The chain cell's state words.
+    pub fn chain(&self) -> &ChainWords {
+        &self.chain
     }
 
     pub fn workers(&self) -> &BondedWorkerSet {
@@ -3002,16 +3000,15 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
         envelope_fee(&self.params, &self.state, bucket)
     }
 
-    /// The content commitment a block of `turns` and `links` on this host must bind into its
-    /// ticket's template (`spine_block_content_commitment` of the turns root, the nullifier root
-    /// after the block's eternal nullifiers and the fee its turns burn): what a producer mines
-    /// against and [`Self::apply_checkpoint_block_at`] recomputes. Needs the prover-side
-    /// nullifier tree when the block inserts eternal nullifiers.
-    pub fn content_commitment_for(
+    /// What a block of `turns` and `links` on this host commits its ticket to: its turns root,
+    /// the nullifier root after its eternal nullifiers and the fee its turns burn (the inputs of
+    /// the chain cell's content port). Needs the prover-side nullifier tree when the block
+    /// inserts eternal nullifiers.
+    pub fn block_content(
         &self,
         turns: &[TurnEnvelope<A::Folded>],
         links: &[EphemeralLink],
-    ) -> Result<Digest32, SpineError> {
+    ) -> Result<(Digest50, Digest50, u64), SpineError> {
         let fee_burned = turns
             .iter()
             .try_fold(0u64, |acc, turn| acc.checked_add(self.current_fee(turn.bucket)))
@@ -3026,7 +3023,25 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
             ))?;
             tree.clone().apply_batch(&nfs)?.post_root
         };
-        Ok(spine_block_content_commitment(&canonical_spine_turns_root(turns, links), &post_nft_root, fee_burned))
+        Ok((canonical_spine_turns_root(turns, links), post_nft_root, fee_burned))
+    }
+
+    /// The template a ticket for a block of `turns` and `links` on this host must be mined at
+    /// ([`ChainClass::template`]): the chain's tip, height and required target, `coinbase`, and
+    /// the transaction root binding the block's content ([`Self::block_content`]), through the
+    /// sigma of `job` for a useful ticket.
+    pub fn template_for(
+        &self,
+        coinbase: &Digest32,
+        job: Option<(u64, Digest32)>,
+        turns: &[TurnEnvelope<A::Folded>],
+        links: &[EphemeralLink],
+    ) -> Result<BlockTemplate, SpineError> {
+        let (turns_root, post_nft_root, fee_burned) = self.block_content(turns, links)?;
+        let class = ChainClass::pinned().map_err(chain_cell_error)?;
+        class
+            .template(&self.chain, coinbase, job, &turns_root, &post_nft_root, fee_burned)
+            .map_err(chain_cell_error)
     }
 
     /// Fork-choice comparison: returns `true` iff `candidate` beats `self` strictly by ASERT
@@ -3270,19 +3285,8 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
         batch: Option<&SlabBatchProof>,
         validator_now_ms: u64,
     ) -> Result<AppliedCheckpoint, SpineError> {
-        // 0. Internal invariants between spine state and DPWT chain state.
+        // 0. The registry root the ticket's weight is checked against.
         let weight_registry_root_32 = decode_weight_registry_root(&self.state.weight_registry_root)?;
-        if self.dpwt_chain.cum_work != self.state.cum_work {
-            return Err(SpineError::CumWorkDesync {
-                spine_work: self.state.cum_work,
-                dpwt_work: self.dpwt_chain.cum_work,
-            });
-        }
-        let next_dpwt_h = self.dpwt_chain.next_height();
-        let dpwt_era = self.workers.era_for_height(next_dpwt_h);
-        if dpwt_era != self.state.era_ring.era {
-            return Err(SpineError::EraDesync { spine_era: self.state.era_ring.era, dpwt_era });
-        }
 
         // 1. Compute the era-pinned fee mass and canonical turn-list root. The DPWT ticket is
         //    verified only after the post-nullifier root is known, because its `tx_root` must be
@@ -3992,27 +3996,33 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
         } else {
             0
         };
-        // 6a. Verify the public committee-free DPWT checkpoint against the validator's own clock
-        //     and require its template `tx_root` to commit to `(turns_root, post_nft_root,
-        //     fee_burned)`. Because this commitment is inside the template sigma, the PoUW search
-        //     itself cannot be detached and re-attached to another turn list (`F11-POW-F2`).
-        let content_commitment = spine_block_content_commitment(&turns_root, &post_nft_root, fee_burned);
-        let verified_dpwt = verify_dpwt_checkpoint_block_with_content(
-            &self.chain_id,
-            &self.dpwt_chain,
-            &self.workers,
-            &weight_registry_root_32,
-            validator_now_ms,
-            fee_burned,
-            &block.dpwt,
-            &content_commitment,
-        )
-        .map_err(SpineError::DpwtRejected)?;
-        let post_cum_work = self
-            .state
-            .cum_work
-            .checked_add(verified_dpwt.work_delta)
-            .ok_or(SpineError::CumWorkOverflow)?;
+        // 6a. The ticket's own relation (signatures, bond at the chain's era, registry, tile),
+        //     the validator's clock, then the chain cell's step on the ticket's statement and the
+        //     ledger's: difficulty, time window, parent, height, one pass, the template's binding
+        //     to `(turns_root, post_nft_root, fee_burned)` and the governed work, as the class Lean
+        //     emitted decides them. The binding is inside the template's sigma, so the ticket's
+        //     search cannot be moved to another turn list (`F11-POW-F2`).
+        let class = ChainClass::pinned().map_err(chain_cell_error)?;
+        let chain_era = class.era(&self.chain).map_err(chain_cell_error)?;
+        let ticket =
+            verify_dpwt_ticket(&self.chain_id, &self.workers, &weight_registry_root_32, chain_era, &block.dpwt)
+                .map_err(SpineError::DpwtRejected)?;
+        let spacing = class.spacing(&self.chain).map_err(chain_cell_error)?;
+        if ticket.timestamp_ms > validator_now_ms.saturating_add(spacing.saturating_mul(6)) {
+            return Err(SpineError::TicketFromFuture { timestamp_ms: ticket.timestamp_ms, now_ms: validator_now_ms });
+        }
+        let mut claim = LedgerClaim {
+            pre: self.state.digest(),
+            post: [0; DIGEST_BYTES],
+            pre_era: current_era,
+            registry: weight_registry_root_32,
+            fee: fee_burned,
+            turns_root,
+            post_nft_root,
+        };
+        let mut call = class.block_call(&self.chain, &ticket, &claim).map_err(chain_cell_error)?;
+        let work_delta = class.call_work(&call).map_err(chain_cell_error)?;
+        let post_cum_work = self.state.cum_work.checked_add(work_delta).ok_or(SpineError::CumWorkOverflow)?;
 
         let post_state = NecessityState {
             tct_root: post_tct_root,
@@ -4025,7 +4035,24 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
             weight_registry_root: self.state.weight_registry_root,
             mortal_ring: staged_validator.mortal_ring_commit(),
         };
-        let post_tip_hash = tip_digest_from(&verified_dpwt.block_hash, &post_state);
+        claim.post = post_state.digest();
+        class.set_ledger_post(&mut call, &claim.post).map_err(chain_cell_error)?;
+        let stepped = class.apply(&self.chain.0, &call).map_err(chain_cell_error)?;
+        if stepped.why != 0 {
+            return Err(SpineError::ChainRefused { why: stepped.why, reason: class.why_name(stepped.why).into() });
+        }
+        let post_chain = ChainWords(stepped.after.clone());
+        let post_tip_hash = class.spine_tip_of(&post_chain).map_err(chain_cell_error)?;
+        let verified_dpwt = VerifiedDpwtCheckpoint {
+            block_hash: ticket.block_hash,
+            height: ticket.template.height,
+            timestamp_ms: ticket.timestamp_ms,
+            miner_id: ticket.miner_id,
+            work_delta,
+            next_cum_work: post_cum_work,
+            is_idle: ticket.is_idle(),
+            fee_burned: if ticket.is_idle() { 0 } else { fee_burned },
+        };
         let post_sheetpan = self
             .sheetpan
             .advance(fee_burned, block_nfs.len(), nft_state_digest(&post_nft_root, post_nft_next_free))
@@ -4048,7 +4075,7 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
             root_era: post_state.era_ring.era,
             now_era: post_state.era_ring.era,
         });
-        self.dpwt_chain.apply_dpwt_checkpoint(&verified_dpwt);
+        self.chain = post_chain;
         self.tct = staged_tct;
         if let std::borrow::Cow::Owned(validator) = staged_validator {
             self.nullifier_validator = validator;
@@ -4081,6 +4108,7 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
             commitments_appended: block_cms.len(),
             dpwt: verified_dpwt,
             proofs,
+            chain_operands: stepped.operands(class),
         })
     }
 }
@@ -4100,7 +4128,7 @@ mod tests {
     use dark_pouw::bonsai_ternary_pouw::IntWeight;
     use dark_pouw::chain::{
         DpwtProofPayload, DpwtTicketKind, WeightRegistry, WeightRegistryProof,
-        LpnProducer, derive_job_miner_sigma, mine_block_lpn_cpu_one_pass, miner_pk_digest,
+        LpnProducer, mine_block_lpn_cpu_one_pass, miner_pk_digest,
         sign_dpwt_checkpoint,
     };
     use dark_pouw::lpn_pouw::LpnJob;
@@ -4198,25 +4226,35 @@ mod tests {
         }
     }
 
+    /// What a block's ticket commits to: turns root, post nullifier root, burned fee.
+    type BlockContent = (Digest50, Digest50, u64);
+
+    /// The template of a useful ticket of `miner_id` for job `job_id` on `chain` whose transaction
+    /// root binds `content`.
+    fn useful_template(fx: &DpwtFixture, chain: &ChainWords, miner_id: Digest32, job_id: u64, content: &BlockContent) -> BlockTemplate {
+        ChainClass::pinned()
+            .unwrap()
+            .template(chain, &miner_id, Some((job_id, fx.job.a_root())), &content.0, &content.1, content.2)
+            .unwrap()
+    }
+
+    /// The chain cell's refusal of a block for `reason` (`ChainProg.Why`).
+    fn chain_refused(reason: &str) -> SpineError {
+        let why = ChainClass::pinned().unwrap().layout().slot(&format!("why.{reason}")).unwrap() as u64;
+        SpineError::ChainRefused { why, reason: reason.into() }
+    }
+
+    /// A useful ticket on `chain` whose template binds no block's content (zero roots, no fee).
     fn mine_useful_dpwt(
         fx: &DpwtFixture,
-        chain: &ChainState,
+        chain: &ChainWords,
         sk: &Ed448SigningKey,
         pk: [u8; PUBLIC_KEY_LEN],
         miner_id: Digest32,
         job_id: u64,
         timestamp_ms: u64,
     ) -> DpwtCheckpointBlock {
-        let next_h = chain.next_height();
-        let tx_root = derive_job_miner_sigma(
-            &chain.tip_hash,
-            next_h,
-            chain.required_target(),
-            job_id,
-            &fx.job.a_root(),
-            &miner_id,
-        );
-        let tmpl = chain.next_template(miner_id, tx_root);
+        let tmpl = useful_template(fx, chain, miner_id, job_id, &([0; DIGEST_BYTES], [0; DIGEST_BYTES], 0));
         let mined = mine_block_lpn_cpu_one_pass(
             &tmpl,
             timestamp_ms,
@@ -4251,22 +4289,23 @@ mod tests {
         .expect("ML-DSA-44 signing")
     }
 
-    /// Mine a useful checkpoint whose sigma is bound to the exact spine content commitment.
-    /// This is the test/producer counterpart of the consensus rule checked in `apply_block`.
+    /// Mine a useful checkpoint whose template binds `content` through the job's sigma: the
+    /// producer's side of the binding the chain cell checks.
+    #[allow(clippy::too_many_arguments)]
     fn mine_content_bound_useful_dpwt(
         fx: &DpwtFixture,
-        chain: &ChainState,
+        chain: &ChainWords,
         sk: &Ed448SigningKey,
         pk: [u8; PUBLIC_KEY_LEN],
         miner_id: Digest32,
         job_id: u64,
         timestamp_ms: u64,
-        content_commitment: &Digest32,
+        content: &BlockContent,
     ) -> DpwtCheckpointBlock {
         let producer = fixture_producer(fx, sk, &pk);
         assert_eq!(producer.miner_id(), miner_id);
         producer
-            .mine_useful(chain, job_id, timestamp_ms, content_commitment)
+            .mine_useful(&useful_template(fx, chain, miner_id, job_id, content), job_id, timestamp_ms)
             .expect("1-pass content-bound DPWT tile winner under test target")
     }
 
@@ -4290,14 +4329,14 @@ mod tests {
         }
     }
 
-    /// Content commitment of a block candidate, using the host's current eternal NFT state. The
-    /// mortal ring does not alter the `nft_root` half named by the consensus commitment.
+    /// What a block candidate's ticket commits to, from the host's current eternal NFT state.
+    /// The mortal ring does not alter the `nft_root` the content names.
     fn content_commitment_for_candidate<A: CallAuthenticator + Clone, F: FloorChecker + Clone>(
         host: &LayerlessSpineHost<A, F>,
         turns: &[TurnEnvelope<A::Folded>],
         links: &[EphemeralLink],
-    ) -> Digest32 {
-        host.content_commitment_for(turns, links).unwrap()
+    ) -> BlockContent {
+        host.block_content(turns, links).unwrap()
     }
 
     /// The chain of every fixture, and so the host id the object host's principals tag for.
@@ -4477,7 +4516,7 @@ mod tests {
         let content = content_commitment_for_candidate(&host, &turns, &[]);
         let dpwt = mine_content_bound_useful_dpwt(
             &fx,
-            host.dpwt_chain(),
+            host.chain(),
             &fx.sk_gen,
             fx.pk_gen,
             fx.id_gen,
@@ -4495,30 +4534,32 @@ mod tests {
             now_ms: u64::MAX,
         };
 
-        // A checkpoint signed for another ledger-content commitment is not merely discouraged:
-        // its `tx_root` is the wrong sigma input and the stateless DPWT verifier rejects it.
-        let wrong_content = [0xEE; 32];
+        // A ticket mined for another block's content is refused by the chain cell: its `tx_root`
+        // is not the content bound through its job's sigma.
+        let other = mine_content_bound_useful_dpwt(
+            &fx,
+            host.chain(),
+            &fx.sk_gen,
+            fx.pk_gen,
+            fx.id_gen,
+            991,
+            6_500,
+            &([0xEE; DIGEST_BYTES], [0xEE; DIGEST_BYTES], 0),
+        );
+        let mut other_host = genesis_host(&fx, SpineProofPolicy::PureHashOnly);
         assert_eq!(
-            verify_dpwt_checkpoint_block_with_content(
-                &fx.chain_id,
-                host.dpwt_chain(),
-                host.workers(),
-                &fx.registry.root(),
-                6_500,
-                0,
-                &block.dpwt,
-                &wrong_content,
-            ),
-            Err(DpwtReject::SigmaMismatch)
+            other_host.apply_checkpoint_block_at(&CheckpointBlock { dpwt: other, ..block.clone() }, 6_500),
+            Err(chain_refused("unbound"))
         );
 
-        // A timestamp may run at most six target spacings (`6_000` ms here) past the earlier of the
-        // tip time (`1_000`) and the validator's clock. The producer-controlled block clock would
-        // excuse `6_500`; a validator whose clock reads `499` refuses it, one reading `500` takes it.
+        // A timestamp may run at most six target spacings (`6_000` ms here) past the tip time
+        // (`1_000`, the chain cell's check) and past the validator's clock (the host's). The
+        // producer-controlled block clock would excuse `6_500`; a validator whose clock reads `499`
+        // refuses it, one reading `500` takes it.
         let mut future_rejecting_host = genesis_host(&fx, SpineProofPolicy::PureHashOnly);
         assert_eq!(
             future_rejecting_host.apply_checkpoint_block_at(&block, 499),
-            Err(SpineError::DpwtRejected(DpwtReject::InvalidTimestamp))
+            Err(SpineError::TicketFromFuture { timestamp_ms: 6_500, now_ms: 499 })
         );
 
         let applied = host.apply_checkpoint_block_at(&block, 500).expect("content-bound checkpoint");
@@ -4537,7 +4578,7 @@ mod tests {
         // Register ephemeral attacker key IN era 1 (must be rejected during era 1, accepted in era 2!).
         workers.register_worker(fx.pk_eph, &fx.pq_eph.0, 200, 1).unwrap();
 
-        let asert = AsertParams::new(1_000, 4_000, 1, u64::MAX);
+        let asert = ChainRules::new(1_000, 4_000, 1, u64::MAX);
         let initial_target = u64::MAX / 2;
         let mut host = LayerlessSpineHost::new(
             fx.chain_id,
@@ -4549,8 +4590,7 @@ mod tests {
             workers,
             bushel_host,
         )
-        .unwrap()
-        .with_idle_gamma(1, 2);
+        .unwrap();
 
         // ------------------------------------------------------------------
         // Block 0 (height 0 -> 1, era 1):
@@ -4728,7 +4768,7 @@ mod tests {
         // Ephemeral worker registered IN era 1 MUST be rejected and leave host untouched!
         let eph_dpwt = mine_content_bound_useful_dpwt(
             &fx,
-            host.dpwt_chain(),
+            host.chain(),
             &fx.sk_eph,
             fx.pk_eph,
             fx.id_eph,
@@ -4757,7 +4797,7 @@ mod tests {
         // Genesis bonded worker succeeds on Block 0!
         let gen_dpwt0 = mine_content_bound_useful_dpwt(
             &fx,
-            host.dpwt_chain(),
+            host.chain(),
             &fx.sk_gen,
             fx.pk_gen,
             fx.id_gen,
@@ -4865,7 +4905,7 @@ mod tests {
         let empty1 = content_commitment_for_candidate(&host, &[], &[]);
         let gen_dpwt1 = mine_content_bound_useful_dpwt(
             &fx,
-            host.dpwt_chain(),
+            host.chain(),
             &fx.sk_gen,
             fx.pk_gen,
             fx.id_gen,
@@ -4895,7 +4935,7 @@ mod tests {
         let empty2 = content_commitment_for_candidate(&host, &[], &[]);
         let eph_dpwt2 = mine_content_bound_useful_dpwt(
             &fx,
-            host.dpwt_chain(),
+            host.chain(),
             &fx.sk_eph,
             fx.pk_eph,
             fx.id_eph,
@@ -4966,7 +5006,7 @@ mod tests {
         let mut workers = BondedWorkerSet::new(params.era_len, 100);
         workers.register_genesis_worker(fx.pk_gen, &fx.pq_gen.0, 200).unwrap();
 
-        let asert = AsertParams::new(1_000, 4_000, 1, u64::MAX);
+        let asert = ChainRules::new(1_000, 4_000, 1, u64::MAX);
         let mut host = LayerlessSpineHost::new(
             fx.chain_id,
             params,
@@ -5018,7 +5058,7 @@ mod tests {
         let content_commitment = content_commitment_for_candidate(&host, std::slice::from_ref(&good_turn), &[]);
         let dpwt = mine_content_bound_useful_dpwt(
             &fx,
-            host.dpwt_chain(),
+            host.chain(),
             &fx.sk_gen,
             fx.pk_gen,
             fx.id_gen,
@@ -5028,7 +5068,7 @@ mod tests {
         );
         // A legacy ticket whose PoUW search was never bound to this block's content must remain a
         // consensus rejection even when every ledger-facing proof in the block is honest.
-        let detached_dpwt = mine_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 200, 1_500);
+        let detached_dpwt = mine_useful_dpwt(&fx, host.chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 200, 1_500);
 
         let snap = host.state().clone();
 
@@ -5145,7 +5185,7 @@ mod tests {
             dpwt: detached_dpwt,
             now_ms: 2_000,
         });
-        assert_eq!(res, Err(SpineError::DpwtRejected(DpwtReject::SigmaMismatch)));
+        assert_eq!(res, Err(chain_refused("unbound")));
         assert_eq!(host.state(), &snap);
 
         // 7. Honest turn with full `dsig-slab` SortedGapNft `SlabProof` succeeds!
@@ -5171,7 +5211,7 @@ mod tests {
         let (bushel_host, _keyring) = make_bushel_host_with_tab();
         let mut workers = BondedWorkerSet::new(params.era_len, 100);
         workers.register_genesis_worker(fx.pk_gen, &fx.pq_gen.0, 200).unwrap();
-        let asert = AsertParams::new(1_000, 4_000, 1, u64::MAX);
+        let asert = ChainRules::new(1_000, 4_000, 1, u64::MAX);
         LayerlessSpineHost::new(fx.chain_id, params, fx.registry.root(), u64::MAX / 2, 1_000, asert, workers, bushel_host)
             .unwrap()
             .with_proof_policy(policy)
@@ -5231,7 +5271,7 @@ mod tests {
 
         let nft_proof = host.prepare_nft_witness(&turns).unwrap();
         let content = content_commitment_for_candidate(&host, &turns, &[]);
-        let dpwt = mine_content_bound_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 200, 1_500, &content);
+        let dpwt = mine_content_bound_useful_dpwt(&fx, host.chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 200, 1_500, &content);
         let block = |turns: Vec<TurnEnvelope>| CheckpointBlock {
             turns,
             nft_proof: nft_proof.clone(),
@@ -5348,7 +5388,7 @@ mod tests {
             mortal_proofs: vec![],
             ephemeral_links: vec![],
             dpwt: mine_content_bound_useful_dpwt(
-                &fx, warm.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 101, 1_500, &content,
+                &fx, warm.chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 101, 1_500, &content,
             ),
             now_ms: 2_000,
         };
@@ -5416,7 +5456,7 @@ mod tests {
             nft_proof: strict.prepare_nft_witness(std::slice::from_ref(&turn)).unwrap(),
             mortal_proofs: Vec::new(),
             ephemeral_links: Vec::new(),
-            dpwt: mine_content_bound_useful_dpwt(&fx, strict.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 200, 1_500, &content),
+            dpwt: mine_content_bound_useful_dpwt(&fx, strict.chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 200, 1_500, &content),
             now_ms: 2_000,
         };
 
@@ -5468,7 +5508,7 @@ mod tests {
         workers.register_genesis_worker(fx.pk_gen, &fx.pq_gen.0, 200).unwrap();
 
         // Target spacing 1_000 ms, halflife 1_500 ms -> +4_500 ms drift relaxes target by 8x!
-        let asert = AsertParams::new(1_000, 1_500, 1, u64::MAX);
+        let asert = ChainRules::new(1_000, 1_500, 1, u64::MAX);
         let initial_target = u64::MAX / 4;
         let mut base_host = LayerlessSpineHost::new(
             fx.chain_id,
@@ -5484,7 +5524,7 @@ mod tests {
 
         // Shared genesis checkpoint block at height 0 -> 1, t = 1_000 ms.
         let empty = content_commitment_for_candidate(&base_host, &[], &[]);
-        let b0 = mine_content_bound_useful_dpwt(&fx, base_host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 1, 1_000, &empty);
+        let b0 = mine_content_bound_useful_dpwt(&fx, base_host.chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 1, 1_000, &empty);
         base_host
             .apply_checkpoint_block(&CheckpointBlock {
                 turns: Vec::new(),
@@ -5504,7 +5544,7 @@ mod tests {
             let empty = content_commitment_for_candidate(&honest, &[], &[]);
             let dpwt = mine_content_bound_useful_dpwt(
                 &fx,
-                honest.dpwt_chain(),
+                honest.chain(),
                 &fx.sk_gen,
                 fx.pk_gen,
                 fx.id_gen,
@@ -5535,7 +5575,7 @@ mod tests {
             let empty = content_commitment_for_candidate(&attacker, &[], &[]);
             let dpwt = mine_content_bound_useful_dpwt(
                 &fx,
-                attacker.dpwt_chain(),
+                attacker.chain(),
                 &fx.sk_gen,
                 fx.pk_gen,
                 fx.id_gen,
@@ -5595,7 +5635,7 @@ mod tests {
         workers.register_genesis_worker(fx.pk_gen, &fx.pq_gen.0, 200).unwrap();
         workers.register_genesis_worker(fx.pk_eph, &fx.pq_eph.0, 200).unwrap();
         workers.register_genesis_worker(pk_third, &pq_third.0, 200).unwrap();
-        let asert = AsertParams::new(1_000, 4_000, 1, u64::MAX);
+        let asert = ChainRules::new(1_000, 4_000, 1, u64::MAX);
         let genesis =
             LayerlessSpineHost::new(fx.chain_id, params, fx.registry.root(), u64::MAX / 2, 1_000, asert, workers, bushel_host)
                 .unwrap();
@@ -5733,7 +5773,7 @@ mod tests {
         let (bushel_host, _) = make_bushel_host_with_tab();
         let mut workers = BondedWorkerSet::new(params.era_len, 100);
         workers.register_genesis_worker(fx.pk_gen, &fx.pq_gen.0, 200).unwrap();
-        let asert = AsertParams::new(1_000, 4_000, 1, u64::MAX);
+        let asert = ChainRules::new(1_000, 4_000, 1, u64::MAX);
         let mut host = LayerlessSpineHost::new(
             fx.chain_id,
             params,
@@ -5781,7 +5821,7 @@ mod tests {
             expiry_era: Some(3),
             proof: TurnProof::ConservationK4(Box::new(unaligned_p)),
         };
-        let dpwt_try0 = mine_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 299, 1_500);
+        let dpwt_try0 = mine_useful_dpwt(&fx, host.chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 299, 1_500);
         assert_eq!(
             host.apply_checkpoint_block(&CheckpointBlock {
                 turns: vec![unaligned_turn],
@@ -5825,7 +5865,7 @@ mod tests {
             expiry_era: Some(6),
             proof: TurnProof::ConservationK4(Box::new(far_p)),
         };
-        let dpwt_try = mine_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 300, 1_500);
+        let dpwt_try = mine_useful_dpwt(&fx, host.chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 300, 1_500);
         assert_eq!(
             host.apply_checkpoint_block(&CheckpointBlock {
                 turns: vec![far_turn],
@@ -5875,7 +5915,7 @@ mod tests {
         assert_eq!(m_proofs.len(), 1);
         let eternal_root_before = host.state().nft_root;
         let content0 = content_commitment_for_candidate(&host, &[m_turn.clone()], &[]);
-        let dpwt0 = mine_content_bound_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 301, 1_500, &content0);
+        let dpwt0 = mine_content_bound_useful_dpwt(&fx, host.chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 301, 1_500, &content0);
         // Drift S-2 (`panzk/docs/DRIFT_LEDGER.md`): a batch for a bucket no turn touches, even an
         // `Empty` one in the live window, is refused and the host does not move.
         let mut padded = m_proofs.clone();
@@ -5953,7 +5993,7 @@ mod tests {
 
         // 4. Advance era 2 -> 3: bucket 2 is evicted down to ZERO bytes!
         let content1 = content_commitment_for_candidate(&host, &[], &[]);
-        let dpwt1 = mine_content_bound_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 302, 2_500, &content1);
+        let dpwt1 = mine_content_bound_useful_dpwt(&fx, host.chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 302, 2_500, &content1);
         let app1 = host
             .apply_checkpoint_block(&CheckpointBlock {
                 turns: Vec::new(),
@@ -6003,7 +6043,7 @@ mod tests {
             expiry_era: Some(2),
             proof: TurnProof::ConservationK4(Box::new(rep_p)),
         };
-        let dpwt2 = mine_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 303, 3_500);
+        let dpwt2 = mine_useful_dpwt(&fx, host.chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 303, 3_500);
         assert_eq!(
             host.apply_checkpoint_block(&CheckpointBlock {
                 turns: vec![rep_turn],
@@ -6030,7 +6070,7 @@ mod tests {
         let (bushel_host, _) = make_bushel_host_with_tab();
         let mut workers = BondedWorkerSet::new(params.era_len, 100);
         workers.register_genesis_worker(fx.pk_gen, &fx.pq_gen.0, 200).unwrap();
-        let asert = AsertParams::new(1_000, 4_000, 1, u64::MAX);
+        let asert = ChainRules::new(1_000, 4_000, 1, u64::MAX);
         let mut host = LayerlessSpineHost::new(
             fx.chain_id,
             params,
@@ -6164,7 +6204,7 @@ mod tests {
             .unwrap();
         assert!(m_proofs.is_empty());
         let content = content_commitment_for_candidate(&host, &turns, std::slice::from_ref(&good_link));
-        let dpwt = mine_content_bound_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 400, 1_500, &content);
+        let dpwt = mine_content_bound_useful_dpwt(&fx, host.chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 400, 1_500, &content);
         let app = host
             .apply_checkpoint_block(&CheckpointBlock {
                 turns,
@@ -6202,7 +6242,7 @@ mod tests {
         let (bushel_host, _) = make_bushel_host_with_tab();
         let mut workers = BondedWorkerSet::new(params.era_len, 100);
         workers.register_genesis_worker(fx.pk_gen, &fx.pq_gen.0, 200).unwrap();
-        let asert = AsertParams::new(1_000, 4_000, 1, u64::MAX);
+        let asert = ChainRules::new(1_000, 4_000, 1, u64::MAX);
         let mut host = LayerlessSpineHost::new(
             fx.chain_id,
             params,
@@ -6284,7 +6324,7 @@ mod tests {
         assert_eq!(et_proof, NftBatchProof::Empty);
         assert_eq!(m_proofs.len(), 1);
         let content = content_commitment_for_candidate(&host, std::slice::from_ref(&turn), &[]);
-        let dpwt = mine_content_bound_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 500, 1_500, &content);
+        let dpwt = mine_content_bound_useful_dpwt(&fx, host.chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 500, 1_500, &content);
         let mut block = CheckpointBlock {
             turns: vec![turn],
             nft_proof: et_proof,
@@ -6445,7 +6485,7 @@ mod tests {
 
         let mut workers = BondedWorkerSet::new(params.era_len, 100);
         workers.register_genesis_worker(fx.pk_gen, &fx.pq_gen.0, 200).unwrap();
-        let asert = AsertParams::new(1_000, 4_000, 1, u64::MAX);
+        let asert = ChainRules::new(1_000, 4_000, 1, u64::MAX);
         let mut host = LayerlessSpineHost::new(
             fx.chain_id,
             params,
@@ -6534,7 +6574,7 @@ mod tests {
         };
         let (et_proof, m_proofs) = host.prepare_block_nullifier_proofs(&[turn.clone()], &[]).unwrap();
         let content = content_commitment_for_candidate(&host, std::slice::from_ref(&turn), &[]);
-        let dpwt = mine_content_bound_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 600, 1_500, &content);
+        let dpwt = mine_content_bound_useful_dpwt(&fx, host.chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 600, 1_500, &content);
 
         // A carrier that swaps the payout note for its own no longer holds the worker's tag: the
         // voucher is not a bearer instrument for its payout.
@@ -6605,7 +6645,7 @@ mod tests {
         let (bushel_host, _) = make_bushel_host_with_tab();
         let mut workers = BondedWorkerSet::new(params.era_len, 100);
         workers.register_genesis_worker(fx.pk_gen, &fx.pq_gen.0, 200).unwrap();
-        let asert = AsertParams::new(1_000, 4_000, 1, u64::MAX);
+        let asert = ChainRules::new(1_000, 4_000, 1, u64::MAX);
         let mut host = LayerlessSpineHost::new(
             fx.chain_id,
             params,
@@ -6631,7 +6671,7 @@ mod tests {
         assert_eq!((host.total_burned_spine_fees(), host.batch_co_receipt_burned_fees()), (0, 0));
         let (et_proof, m_proofs) = host.prepare_block_nullifier_proofs(&[turn.clone()], &[]).unwrap();
         let content = content_commitment_for_candidate(&host, std::slice::from_ref(&turn), &[]);
-        let dpwt = mine_content_bound_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 500, 1_500, &content);
+        let dpwt = mine_content_bound_useful_dpwt(&fx, host.chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 500, 1_500, &content);
         let mut block = CheckpointBlock {
             turns: vec![turn],
             nft_proof: et_proof,
@@ -6678,7 +6718,7 @@ mod tests {
         let (bushel_host, _) = make_bushel_host_with_tab();
         let mut workers = BondedWorkerSet::new(params.era_len, 100);
         workers.register_genesis_worker(fx.pk_gen, &fx.pq_gen.0, 200).unwrap();
-        let asert = AsertParams::new(1_000, 4_000, 1, u64::MAX);
+        let asert = ChainRules::new(1_000, 4_000, 1, u64::MAX);
         let mut host = LayerlessSpineHost::new(
             fx.chain_id,
             params,
@@ -6728,7 +6768,7 @@ mod tests {
         };
         let (nft_proof, mortal_proofs) = host.prepare_block_nullifier_proofs(&[turn.clone()], &[]).unwrap();
         let content = content_commitment_for_candidate(&host, std::slice::from_ref(&turn), &[]);
-        let dpwt = mine_content_bound_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 500, 1_500, &content);
+        let dpwt = mine_content_bound_useful_dpwt(&fx, host.chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 500, 1_500, &content);
         let refused = host.apply_checkpoint_block(&CheckpointBlock {
             turns: vec![turn],
             nft_proof,
@@ -6747,7 +6787,7 @@ mod tests {
             .expect("matcher assembles the four-party ring");
         let (nft_proof, mortal_proofs) = host.prepare_block_nullifier_proofs(&[turn.clone()], &[]).unwrap();
         let content = content_commitment_for_candidate(&host, std::slice::from_ref(&turn), &[]);
-        let dpwt = mine_content_bound_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 500, 1_500, &content);
+        let dpwt = mine_content_bound_useful_dpwt(&fx, host.chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 500, 1_500, &content);
         let refused = host.apply_checkpoint_block(&CheckpointBlock {
             turns: vec![turn],
             nft_proof,
@@ -6951,7 +6991,7 @@ mod tests {
         params.mortal_bucket_stride = 2;
         let mut workers = BondedWorkerSet::new(params.era_len, 100);
         workers.register_genesis_worker(fx.pk_gen, &fx.pq_gen.0, 200).unwrap();
-        let asert = AsertParams::new(1_000, 4_000, 1, u64::MAX);
+        let asert = ChainRules::new(1_000, 4_000, 1, u64::MAX);
 
         let mut host = LayerlessSpineHost::new(
             fx.chain_id,
@@ -7049,7 +7089,7 @@ mod tests {
         let (et_p0, m_p0) = host.prepare_block_nullifier_proofs(&[turn_m2.clone()], &[]).unwrap();
         let content0 = content_commitment_for_candidate(&host, &[turn_m2.clone()], &[]);
         let dpwt0 = mine_content_bound_useful_dpwt(
-            &fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 901, 1_500, &content0,
+            &fx, host.chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 901, 1_500, &content0,
         );
         let blk0 = CheckpointBlock {
             turns: vec![turn_m2],
@@ -7086,7 +7126,7 @@ mod tests {
         let fake_et_wit = fake_tree.apply_batch(&et_nfs).unwrap();
         let content_bad = content_commitment_for_candidate(&host, &[turn_et.clone()], &[]);
         let dpwt_bad = mine_content_bound_useful_dpwt(
-            &fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 902, 2_500, &content_bad,
+            &fx, host.chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 902, 2_500, &content_bad,
         );
         let bad_blk = CheckpointBlock {
             turns: vec![turn_et],

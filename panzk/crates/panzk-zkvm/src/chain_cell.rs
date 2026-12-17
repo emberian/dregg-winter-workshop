@@ -145,33 +145,127 @@ impl BExp {
     }
 }
 
-/// One quotient hint of the recipe: `⌊N / D⌋` with `N = num_hi · 2^64 + num_lo`, written to
-/// `slots` as little-endian words (one slot for a quotient below `2^64`, two for one below
-/// `2^128`). A zero divisor has no quotient the program accepts; the hint writes zero and the
-/// program's check decides.
+/// One quotient hint of the recipe: `⌊N / D⌋` for `N` and `D` given as words, low first,
+/// written to `slots` as little-endian words. Within the class's ranges every word of `N` or `D`
+/// past the second is zero and the quotient fits its slots; outside them, or for a zero divisor,
+/// the hint writes zero and the program's check (`why.hint`, `why.range`) decides.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hint {
     pub slots: Vec<usize>,
-    pub num_hi: BExp,
-    pub num_lo: BExp,
-    pub den: BExp,
+    pub num: Vec<BExp>,
+    pub den: Vec<BExp>,
 }
 
 impl Hint {
-    /// Write this hint's quotient into `env` (the given words: state, then call).
+    /// The value of words `ws` low first, if it fits 128 bits.
+    fn value(ws: &[BExp], env: &[u64]) -> Option<u128> {
+        let words: Vec<u64> = ws.iter().map(|w| w.eval(env)).collect();
+        if words.iter().skip(2).any(|&w| w != 0) {
+            return None;
+        }
+        Some(words.iter().take(2).enumerate().fold(0u128, |acc, (k, &w)| acc | (u128::from(w) << (64 * k))))
+    }
+
+    /// Write this hint's quotient into `env` (the program's slots: call words, then state words).
     pub fn fill(&self, env: &mut [u64]) {
-        let num = (u128::from(self.num_hi.eval(env)) << 64) | u128::from(self.num_lo.eval(env));
-        let den = u128::from(self.den.eval(env));
-        let q = num.checked_div(den).unwrap_or(0);
+        let q = Self::value(&self.num, env)
+            .zip(Self::value(&self.den, env))
+            .and_then(|(n, d)| n.checked_div(d))
+            .filter(|q| self.slots.len() >= 2 || *q >> 64 == 0)
+            .unwrap_or(0);
         for (k, &slot) in self.slots.iter().enumerate() {
             env[slot] = (q >> (64 * k)) as u64;
         }
     }
 
     fn max_slot(&self) -> Option<usize> {
-        let read = self.num_hi.max_var().max(self.num_lo.max_var()).max(self.den.max_var());
+        let read = self.num.iter().chain(&self.den).map(BExp::max_var).max().flatten();
         read.max(self.slots.iter().copied().max())
     }
+}
+
+/// Decode `chain_step.hints`: magic `CHNH`, version `1`, the number of hints, and per hint the
+/// number of its slots, the slots, then `N` and `D` each as a count and that many word
+/// expressions (low word first) in prefix code (tag `0` constant word, `1` slot, `2` binop, `3` product, `4` comparison, `5` shift by a
+/// constant), every number little-endian, words of eight bytes and the rest of four.
+pub fn decode_hints(bytes: &[u8]) -> Result<Vec<Hint>, ChainCellError> {
+    struct Rd<'a>(&'a [u8]);
+    impl Rd<'_> {
+        fn take<const N: usize>(&mut self) -> Option<[u8; N]> {
+            let (head, tail) = self.0.split_first_chunk::<N>()?;
+            self.0 = tail;
+            Some(*head)
+        }
+        fn u8(&mut self) -> Option<u8> {
+            self.take::<1>().map(|b| b[0])
+        }
+        fn u32(&mut self) -> Option<u32> {
+            self.take().map(u32::from_le_bytes)
+        }
+        fn exp(&mut self, depth: usize) -> Option<BExp> {
+            if depth > 256 {
+                return None;
+            }
+            let sub = |r: &mut Self| r.exp(depth + 1).map(Box::new);
+            Some(match self.u8()? {
+                0 => BExp::Const(u64::from_le_bytes(self.take()?)),
+                1 => BExp::Var(self.u32()? as usize),
+                2 => {
+                    let o = [Binop::Add, Binop::Sub, Binop::And, Binop::Or, Binop::Xor].get(self.u8()? as usize).copied()?;
+                    BExp::Op(o, sub(self)?, sub(self)?)
+                }
+                3 => BExp::Mul(sub(self)?, sub(self)?),
+                4 => {
+                    let all = [
+                        Cmp::Equal,
+                        Cmp::Lower,
+                        Cmp::Less,
+                        Cmp::Test,
+                        Cmp::NotEqual,
+                        Cmp::NotLower,
+                        Cmp::NotLess,
+                        Cmp::NotTest,
+                    ];
+                    let c = all.get(self.u8()? as usize).copied()?;
+                    BExp::Cmp(c, sub(self)?, sub(self)?)
+                }
+                5 => {
+                    let sh = [Shift::Lsl, Shift::Lsr, Shift::Asr, Shift::Ror].get(self.u8()? as usize).copied()?;
+                    let n = self.u32()?;
+                    BExp::Shift(sh, sub(self)?, n)
+                }
+                _ => return None,
+            })
+        }
+    }
+    let bad = || ChainCellError::Artifact("chain_step.hints does not decode".into());
+    let mut r = Rd(bytes);
+    if r.take::<4>() != Some(*b"CHNH") || r.u32() != Some(1) {
+        return Err(bad());
+    }
+    let count = r.u32().ok_or_else(bad)?;
+    let mut hints = Vec::new();
+    for _ in 0..count {
+        let n = r.u32().ok_or_else(bad)?;
+        if n == 0 || n > 2 {
+            return Err(bad());
+        }
+        let slots = (0..n).map(|_| r.u32().map(|s| s as usize)).collect::<Option<Vec<_>>>().ok_or_else(bad)?;
+        let words = |r: &mut Rd<'_>| -> Result<Vec<BExp>, ChainCellError> {
+            let n = r.u32().ok_or_else(bad)?;
+            if n == 0 || n > 8 {
+                return Err(bad());
+            }
+            (0..n).map(|_| r.exp(0).ok_or_else(bad)).collect()
+        };
+        let num = words(&mut r)?;
+        let den = words(&mut r)?;
+        hints.push(Hint { slots, num, den });
+    }
+    if !r.0.is_empty() {
+        return Err(bad());
+    }
+    Ok(hints)
 }
 
 /// `chain_step.layout`: the slot of every named word, one `name slot` line each. Slots index the
@@ -343,7 +437,29 @@ pub struct ChainClass {
     k: usize,
 }
 
+/// The emitted class: `chain_step.wprog` under `chain_step.ports`, with its hint recipe and
+/// layout (`PanZk.Layerless.ChainProg`, written by `panzk-class-emit`).
+pub const CHAIN_STEP_WPROG: &[u8] = include_bytes!("../artifacts/chain_step.wprog");
+pub const CHAIN_STEP_PORTS: &[u8] = include_bytes!("../artifacts/chain_step.ports");
+pub const CHAIN_STEP_HINTS: &[u8] = include_bytes!("../artifacts/chain_step.hints");
+pub const CHAIN_STEP_LAYOUT: &str = include_str!("../artifacts/chain_step.layout");
+
 impl ChainClass {
+    /// The emitted class, registered once per process.
+    pub fn pinned() -> Result<&'static ChainClass, ChainCellError> {
+        static PINNED: std::sync::OnceLock<ChainClass> = std::sync::OnceLock::new();
+        if let Some(class) = PINNED.get() {
+            return Ok(class);
+        }
+        let class = ChainClass::new(
+            CHAIN_STEP_WPROG,
+            CHAIN_STEP_PORTS,
+            decode_hints(CHAIN_STEP_HINTS)?,
+            ChainLayout::parse(CHAIN_STEP_LAYOUT)?,
+        )?;
+        Ok(PINNED.get_or_init(|| class))
+    }
+
     /// Register the emitted step `wprog` under its `ports`, with its layout and hint recipe.
     pub fn new(wprog: &[u8], ports: &[u8], hints: Vec<Hint>, layout: ChainLayout) -> Result<Self, ChainCellError> {
         let step = class_step(wprog, ports).map_err(ChainCellError::Program)?;
@@ -533,12 +649,35 @@ impl ChainClass {
         Ok(())
     }
 
-    /// The governed work of the block call `args` on `state` (`ChainBlock.work`), as the class's
-    /// recipe writes it.
+    /// The governed work of the block call `args` on `state` (`ChainBlock.work`): the idle base
+    /// `max(⌊W·γ⌋, 1)` and, for a useful ticket, the bonus `min(fee · rate, W − base)`, from the
+    /// recipe's quotients `W = ⌊2^96 / required⌋` (`hintW`), `⌊W·γ⌋` (`hintI`) and the governed
+    /// rate (`hintPB`). The program checks the work words against its own (`why.otherWork`).
     pub fn block_work(&self, state: &ChainWords, args: &[u64]) -> Result<u128, ChainCellError> {
         let args = self.complete(&state.0, args)?;
-        let w = self.arg(&args, "block.work", 2)?;
+        let two = |name: &str| -> Result<u128, ChainCellError> {
+            let w = self.arg(&args, name, 2)?;
+            Ok(u128::from(w[0]) | (u128::from(w[1]) << 64))
+        };
+        let full = two("block.hintW")?.max(1);
+        let base = two("block.hintI")?.max(1);
+        if self.arg(&args, "block.useful", 1)?[0] == 0 {
+            return Ok(base);
+        }
+        let fee = u128::from(self.arg(&args, "block.fee", 1)?[0]);
+        Ok(base + fee.saturating_mul(two("block.hintPB")?).min(full.saturating_sub(base)))
+    }
+
+    /// The work words of a block call.
+    pub fn call_work(&self, args: &[u64]) -> Result<u128, ChainCellError> {
+        let w = self.arg(args, "block.work", 2)?;
         Ok(u128::from(w[0]) | (u128::from(w[1]) << 64))
+    }
+
+    /// Write the ledger digest after the block into a block call: the ledger after holds the
+    /// cumulative work the call's work adds, so it is known only once the work is.
+    pub fn set_ledger_post(&self, args: &mut [u64], post: &[u8; 50]) -> Result<(), ChainCellError> {
+        self.put(args, "block.ledgerPost", &digest50_to_words(post))
     }
 
     /// The template a ticket for the next block of `state` must be mined at: the chain's tip,
@@ -620,6 +759,32 @@ impl ChainClass {
     /// The spine tip the fork choice compares.
     pub fn spine_tip_of(&self, s: &ChainWords) -> Result<[u8; 50], ChainCellError> {
         Ok(bytes50(&self.cell(&s.0, "spineTip", 7)?))
+    }
+
+    /// Whether two chain states were opened with the same chain and rules: the words `open`
+    /// writes that no block changes.
+    pub fn same_rules(&self, a: &ChainWords, b: &ChainWords) -> Result<bool, ChainCellError> {
+        for (name, n) in [
+            ("opened", 1),
+            ("chainId", 4),
+            ("spacing", 1),
+            ("halflife", 1),
+            ("minTarget", 1),
+            ("maxTarget", 1),
+            ("gammaNum", 1),
+            ("gammaDen", 1),
+            ("emaWindow", 1),
+            ("minBurnRef", 1),
+            ("safetyBps", 1),
+            ("genesisEra", 1),
+            ("eraLength", 1),
+            ("anchorTarget", 1),
+        ] {
+            if self.cell(&a.0, name, n)? != self.cell(&b.0, name, n)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// The name of refusal code `why`.
