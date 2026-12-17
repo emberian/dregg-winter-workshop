@@ -1577,7 +1577,7 @@ conclusion), at most `125 |S|^62` of the `|S|^63` challenge tuples pass with an
 authenticated opening, plus those where the opening is false. The
 hypotheses are those of `P3ExitProgram.sound` and of `valid`. -/
 theorem sound_withdrawal (two : ∀ x : R, add x x = zero) {S : List R} (hS : S.Nodup)
-    (basis : Nat → R) (lay : Layout)
+    (basis : Nat → R)
     (scope root nf0 nf1 cmOut0 cmOut1 cmOut2 pubAsset recipient memoHash : List (BitVec 64)) (v : Nat)
     (h1 : scope.length = 4) (h2 : root.length = 4) (h3 : nf0.length = 4) (h4 : nf1.length = 4)
     (h5 : cmOut0.length = 4) (h6 : cmOut1.length = 4) (h7 : cmOut2.length = 4)
@@ -1597,7 +1597,7 @@ theorem sound_withdrawal (two : ∀ x : R, add x x = zero) {S : List R} (hS : S.
     ((tuples S 63).filter (authenticated (system basis pub).program A O 20)).length * S.length ≤
       125 * S.length ^ 63 + ((tuples S 63).filter (falseOpening z O 20)).length * S.length :=
   sound two hS basis (by simp [mkEvmJsPubIo, u256OfU128Words, u128BeWords, h1, h2, h3, h4, h5, h6,
-    h7, h8, h9, h10]) lay w z hz A O fun sat => bad (valid scope root nf0 nf1 cmOut0 cmOut1 cmOut2
+    h7, h8, h9, h10]) w z hz A O fun sat => bad (valid scope root nf0 nf1 cmOut0 cmOut1 cmOut2
       pubAsset recipient memoHash v h1 h2 h3 h4 h5 h6 h7 h8 hv hnf hcm0 hcm1 hcm2 hasset w sat)
 
 end

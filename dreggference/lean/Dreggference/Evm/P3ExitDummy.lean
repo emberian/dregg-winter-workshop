@@ -15,8 +15,7 @@ kernel computes it.
   `dummyConst` and `dummyMatrix` are `exitRoundConst` and `exitRoundMatrix`
   restricted to those gate bits.
 * `kernelNaive_dummy`: in every integral domain of characteristic two, under
-  `regular` (evaluated by `kernelTight` on every build) and
-  `P3ExitProgram.Layout` (evaluated by `P3ExitGraph.fits`), the two forms of
+  `regular` (evaluated by `kernelTight` on every build), the two forms of
   `kernelNaive` at the kernel inputs `kernelRegs u v g` are `dummyConst` and
   `dummyMatrix`.
 * `kernel_dummy`: the kernel's two result registers hold them
@@ -50,7 +49,7 @@ open Dreggference.Evm.P3Linear
 open Dreggference.Evm.P3OrdinaryTape Dreggference.Evm.P3ExitGraph
 open Dreggference.Evm.P3S03Program (constBit linBit opBit termBit)
 open Dreggference.Evm.NativePaymentSound
-open Dreggference.Evm.P3ExitProgram (Layout system rowAt rowAt_fits rowAt_mem RowFits roundRow_fits)
+open Dreggference.Evm.P3ExitProgram (system rowAt rowAt_fits rowAt_mem RowFits roundRow_fits lane_lt lane_inj)
 
 /-! ## The dummy round gates -/
 
@@ -83,48 +82,11 @@ theorem dummyGate_split (p' j r : Nat) (hp : p' < 2) (hj : j < 25) (hr : r < 24)
   have e3 : (r + 24 * (j + 25 * p')) / 24 % 25 = j := by omega
   rw [e1, e2, e3]
 
-theorem lane_dummy (q r j : Nat) : lane (22 + q) r j = sparse q r j := by
-  unfold lane
-  rw [if_neg (show ¬ (22 + q < 22) by omega), Nat.add_sub_cancel_left]
-
-theorem sparse_eq (q r j : Nat) (hr : r < 24) :
-    sparse q r j = 32 * (128 * (1 + j / 5 / 2) + 4 * r + 2 * (j / 5 % 2) + q) + 25 + j % 5 := by
-  unfold sparse
-  rw [if_neg (show ¬ r = 24 by omega)]
-
-/-- The fields of a dummy lane's index. -/
-theorem sparse_field (a r b q c : Nat) (hb : b < 2) (hq : q < 2) (hc : c < 5) (hr : r < 32) :
-    (32 * (128 * a + 4 * r + 2 * b + q) + 25 + c) % 32 = 25 + c ∧
-      (32 * (128 * a + 4 * r + 2 * b + q) + 25 + c) / 32 % 2 = q ∧
-      (32 * (128 * a + 4 * r + 2 * b + q) + 25 + c) / 64 % 2 = b ∧
-      (32 * (128 * a + 4 * r + 2 * b + q) + 25 + c) / 128 % 32 = r ∧
-      (32 * (128 * a + 4 * r + 2 * b + q) + 25 + c) / 4096 = a :=
-  ⟨by omega, by omega, by omega, by omega, by omega⟩
-
 theorem dummyGate_inj {k k' : Nat} (hk : k < 1200) (hk' : k' < 1200) (h : dummyGate k = dummyGate k') :
     k = k' := by
-  unfold dummyGate at h
-  rw [lane_dummy, lane_dummy, sparse_eq _ _ _ (Nat.mod_lt _ (by decide)),
-    sparse_eq _ _ _ (Nat.mod_lt _ (by decide))] at h
-  generalize hA : 1 + k / 24 % 25 / 5 / 2 = A at h
-  generalize hA' : 1 + k' / 24 % 25 / 5 / 2 = A' at h
-  generalize hB : k / 24 % 25 / 5 % 2 = B at h
-  generalize hB' : k' / 24 % 25 / 5 % 2 = B' at h
-  generalize hC : k / 24 % 25 % 5 = C at h
-  generalize hC' : k' / 24 % 25 % 5 = C' at h
-  generalize hQ : k / 600 = Q at h
-  generalize hQ' : k' / 600 = Q' at h
-  generalize hR : k % 24 = Rr at h
-  generalize hR' : k' % 24 = Rr' at h
-  obtain ⟨f1, f2, f3, f4, f5⟩ := sparse_field A Rr B Q C (by omega) (by omega) (by omega) (by omega)
-  obtain ⟨g1, g2, g3, g4, g5⟩ := sparse_field A' Rr' B' Q' C' (by omega) (by omega) (by omega) (by omega)
-  rw [h] at f1 f2 f3 f4 f5
-  rw [f1] at g1
-  rw [f2] at g2
-  rw [f3] at g3
-  rw [f4] at g4
-  rw [f5] at g5
-  clear h f1 f2 f3 f4 f5
+  have hr : ∀ k, k < 1200 → k % 24 < roundsOf (22 + k / 600) := fun k hk => by
+    rw [roundsOf_dummy _ (by omega)]; omega
+  obtain ⟨e1, e2, e3⟩ := lane_inj (by omega) (hr k hk) (by omega) (by omega) (hr k' hk') (by omega) h
   omega
 
 theorem nodup_map_of_inj {α : Type} (f : α → Nat) :
@@ -148,7 +110,7 @@ theorem dummyGate_lt {k : Nat} (hk : k < 1200) : dummyGate k < 16384 := by
   exact Nat.lt_trans this (by decide)
 
 /-- The dummy round gates are round gates of the graph. -/
-theorem rowAt_dummy (lay : Layout) (k : Nat → BitVec 64) (p' r j : Nat) (hp : p' < 2) (hr : r < 24)
+theorem rowAt_dummy (k : Nat → BitVec 64) (p' r j : Nat) (hp : p' < 2) (hr : r < 24)
     (hj : j < 25) : rowAt k (lane (22 + p') r j) = roundRow (22 + p') r j := by
   have hx : (22 + p', r) ∈ roundList := by
     unfold roundList
@@ -158,7 +120,7 @@ theorem rowAt_dummy (lay : Layout) (k : Nat → BitVec 64) (p' r j : Nat) (hp : 
     · rw [roundsOf_dummy _ hp]; exact List.mem_range.2 hr
   have hg : (lane (22 + p') r j, roundRow (22 + p') r j) ∈ gates k :=
     List.mem_append_left _ (List.mem_flatMap.2 ⟨_, hx, List.mem_map.2 ⟨j, List.mem_range.2 hj, rfl⟩⟩)
-  exact (rowAt_mem lay hg).1
+  exact (rowAt_mem hg).1
 
 variable {R : Type} [LawfulIntegralDomain R]
 
@@ -805,7 +767,7 @@ theorem dummy_lane_ok {p' j : Nat} (hp : p' < 2) (hj : j < 25) :
     roundRow_fits (by omega) (by rw [roundsOf_dummy p' hp]; decide) hj⟩
 
 /-- **The dummy rounds' constant**, lane by lane, summed over the rounds. -/
-theorem dummyConst_lanes (two : ∀ x : R, add x x = zero) (lay : Layout) (reg : regular = true)
+theorem dummyConst_lanes (two : ∀ x : R, add x x = zero) (reg : regular = true)
     (pub : List (BitVec 64)) (u : List R) (g : R) (hu : u.length = 20) :
     dummyConst pub u g = sumTo (fun p' => sumTo (fun j => total ((decode (22 + p') 0 j).toList.map
       fun x => mul (gateV u x.1) (total (x.2.zipIdx.map fun s =>
@@ -821,13 +783,13 @@ theorem dummyConst_lanes (two : ∀ x : R, add x x = zero) (lay : Layout) (reg :
         mul (mul (gateV u g0) (roundW u r))
           (total (ss.zipIdx.map fun s => mul (gPowV g s.2) (litVal u (22 + p') r s.1.1))) := by
     intro r hr
-    rw [rowAt_dummy lay _ p' r j hp hr hj, gate_dummy u hu (hx r hr), row_const_dummy two u hu g (hx r hr)]
+    rw [rowAt_dummy _ p' r j hp hr hj, gate_dummy u hu (hx r hr), row_const_dummy two u hu g (hx r hr)]
   rw [sumTo_congr 24 e, round_sum]
   refine congrArg (mul _) (total_map_congr fun s _ => ?_)
   rw [lit_rounds u p' hp]
 
 /-- **The dummy rounds' matrix**, lane by lane, summed over the rounds. -/
-theorem dummyMatrix_lanes (two : ∀ x : R, add x x = zero) (lay : Layout) (reg : regular = true)
+theorem dummyMatrix_lanes (two : ∀ x : R, add x x = zero) (reg : regular = true)
     (pub : List (BitVec 64)) (u v : List R) (g : R) (hu : u.length = 20) (hv : v.length = 20) :
     dummyMatrix pub u g v = sumTo (fun p' => sumTo (fun j => total ((decode (22 + p') 0 j).toList.map
       fun x => mul (gateV u x.1) (total (x.2.zipIdx.map fun s =>
@@ -865,7 +827,7 @@ theorem dummyMatrix_lanes (two : ∀ x : R, add x x = zero) (lay : Layout) (reg 
         mul (mul (gateV u g0) (roundW u r))
           (total (ss.zipIdx.map fun s => mul (gPowV g s.2) (total (s.1.2.map fun t => wordR u v t r)))) := by
     intro r hr
-    rw [rowAt_dummy lay _ p' r j hp hr hj, gate_dummy u hu (hx r hr),
+    rw [rowAt_dummy _ p' r j hp hr hj, gate_dummy u hu (hx r hr),
       row_matrix_dummy two u v hu hv g (hx r hr)]
   rw [sumTo_congr 24 e, round_sum]
   refine congrArg (mul _) (total_map_congr fun s _ => congrArg (mul _) ?_)
@@ -884,14 +846,13 @@ inputs `kernelRegs u v g` of a gate point `u` (20 coordinates), a table point
 `v` (20) and `gamma`, the first form of `kernelNaive` is `dummyConst` and the
 second `dummyMatrix`: the round gates of ports 22 and 23 in
 `P3ExitProgram.system basis pub`'s constant and in the extension of its
-weights. `lay` is evaluated by `P3ExitGraph.fits` and `reg` by `kernelTight`
-on every build. -/
-theorem kernelNaive_dummy (two : ∀ x : R, add x x = zero) (lay : Layout) (reg : regular = true)
+weights. `reg` is evaluated by `kernelTight` on every build. -/
+theorem kernelNaive_dummy (two : ∀ x : R, add x x = zero) (reg : regular = true)
     (pub : List (BitVec 64)) (u v : List R) (g : R) (hu : u.length = 20) (hv : v.length = 20) :
     kernelNaive.1.eval (kernelVal (kernelRegs u v g)) = dummyConst pub u g ∧
       kernelNaive.2.eval (kernelVal (kernelRegs u v g)) = dummyMatrix pub u g v := by
   refine ⟨?_, ?_⟩
-  · rw [naive_offset, eval_sum, List.map_map, naiveParts_sum, dummyConst_lanes two lay reg pub u g hu]
+  · rw [naive_offset, eval_sum, List.map_map, naiveParts_sum, dummyConst_lanes two reg pub u g hu]
     refine sumTo_congr _ fun p' hp => sumTo_congr _ fun j hj => ?_
     obtain ⟨⟨g0, ss⟩, hx⟩ := regular_spec reg hp hj
     obtain ⟨hl, hf⟩ := dummy_lane_ok hp hj
@@ -904,7 +865,7 @@ theorem kernelNaive_dummy (two : ∀ x : R, add x x = zero) (lay : Layout) (reg 
     refine congrArg (mul _) (total_map_congr fun s _ => ?_)
     show mul ((gPow s.2).eval _) ((byRoundF s.1.1).eval _) = _
     rw [gPow_val, byRound_val]
-  · rw [naive_linear, eval_sum, List.map_map, naiveParts_sum, dummyMatrix_lanes two lay reg pub u v g hu hv]
+  · rw [naive_linear, eval_sum, List.map_map, naiveParts_sum, dummyMatrix_lanes two reg pub u v g hu hv]
     refine sumTo_congr _ fun p' hp => sumTo_congr _ fun j hj => ?_
     obtain ⟨⟨g0, ss⟩, hx⟩ := regular_spec reg hp hj
     obtain ⟨hl, hf⟩ := dummy_lane_ok hp hj
@@ -924,15 +885,15 @@ theorem kernelNaive_dummy (two : ∀ x : R, add x x = zero) (lay : Layout) (reg 
 constant and matrix.** In every integral domain of characteristic two, when
 `P3ExitRegular.extra` runs `kernel` on the inputs `kernelRegs u v g`, register
 `kernel.offset` holds `dummyConst pub u g` and register `kernel.linearAt`
-holds `dummyMatrix pub u g v`. `lay` is evaluated by `P3ExitGraph.fits` and
-`reg` by `kernelTight` on every build; that the EVM places `kernelRegs` in
+holds `dummyMatrix pub u g v`. `reg` is evaluated by `kernelTight` on every
+build; that the EVM places `kernelRegs` in
 the input registers is the EVM interpreter's statement. -/
-theorem kernel_dummy (two : ∀ x : R, add x x = zero) (lay : Layout) (reg : regular = true)
+theorem kernel_dummy (two : ∀ x : R, add x x = zero) (reg : regular = true)
     (pub : List (BitVec 64)) (u v : List R) (g : R) (hu : u.length = 20) (hv : v.length = 20) :
     den kernelInputs kernelOps (kernelRegs u v g) kernel.offset = dummyConst pub u g ∧
       den kernelInputs kernelOps (kernelRegs u v g) kernel.linearAt = dummyMatrix pub u g v := by
   obtain ⟨h1, h2⟩ := kernel_at_point two u v g
-  obtain ⟨e1, e2⟩ := kernelNaive_dummy two lay reg pub u v g hu hv
+  obtain ⟨e1, e2⟩ := kernelNaive_dummy two reg pub u v g hu hv
   exact ⟨h1.trans e1, h2.trans e2⟩
 
 end Main
@@ -1002,9 +963,9 @@ register; the extension of the weights at the logical point (share
 coordinate lowest, then the 20 table coordinates) is the regular rounds'
 matrix plus the kernel's register `linearAt` plus the ordinary tape's matrix
 register plus the masks' matrix. The regular rounds' parts are what
-`P3ExitRegular`'s round evaluator computes. `lay` is evaluated by
-`P3ExitGraph.fits` and `reg` by `kernelTight` on every build. -/
-theorem exit_close_kernel (two : ∀ x : R, add x x = zero) (lay : Layout) (reg : regular = true)
+`P3ExitRegular`'s round evaluator computes. `reg` is evaluated by
+`kernelTight` on every build. -/
+theorem exit_close_kernel (two : ∀ x : R, add x x = zero) (reg : regular = true)
     (basis : Nat → R) (u v : List R) (g e s : R) (pub : List (BitVec 64)) (hu : u.length = 20)
     (hv : v.length = 20) :
     (system basis pub).program.constant u g e =
@@ -1016,7 +977,7 @@ theorem exit_close_kernel (two : ∀ x : R, add x x = zero) (lay : Layout) (reg 
           (den exitp.inputCount (program exitp).ops (exitInputs u v g pub) (program exitp).matrix))
           (exitMaskMatrix basis u g e v) := by
   obtain ⟨hc, hm⟩ := exit_close_values two basis u v g e s pub hu hv
-  obtain ⟨kc, km⟩ := kernel_dummy two lay reg pub u v g hu hv
+  obtain ⟨kc, km⟩ := kernel_dummy two reg pub u v g hu hv
   rw [hc, hm, kc, km, round_const_split, round_matrix_split]
   exact ⟨rfl, rfl⟩
 

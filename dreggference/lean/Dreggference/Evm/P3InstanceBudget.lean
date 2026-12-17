@@ -28,8 +28,8 @@ is proved today about the two concrete programs, `P3S03Program.system` and
 What the budget still asks and nothing proves: a bound at every prefix of
 the transcript (the state function behind `Covered`; `s03_bits` counts
 complete challenge tuples), the opening's own error, and the reductions from
-the hashed transcript to the interactive experiment. `Layout` in both
-theorems is evaluated on every build by the graphs' `fits`.
+the hashed transcript to the interactive experiment. `Layout` in the S03
+theorem is evaluated on every build by `P3S03Graph.fits`.
 -/
 namespace Dreggference.Evm.P3InstanceBudget
 set_option autoImplicit false
@@ -80,13 +80,13 @@ theorem s03_bits (two : ∀ x : R, add x x = zero) {S : List R} (hS : S.Nodup) {
 `P3ExitProgram.sound`. -/
 theorem exit_bits (two : ∀ x : R, add x x = zero) {S : List R} (hS : S.Nodup) {bits : Nat}
     (size : S.length = 2 ^ bits) (hb : 7 ≤ bits) (basis : Nat → R) {pub : List (BitVec 64)}
-    (hp : pub.length = 44) (lay : P3ExitProgram.Layout) (w : Nat → BitVec 64) (z : Nat → R)
+    (hp : pub.length = 44) (w : Nat → BitVec 64) (z : Nat → R)
     (hz : logical z = P3S03Program.bits w) (A : Strategy R) (O : Opening R)
     (bad : ¬ P3ExitGraph.Sat pub w) :
     ((tuples S 63).filter (authenticated (P3ExitProgram.system basis pub).program A O 20)).length *
         2 ^ (bits - 7) ≤
       (2 ^ bits) ^ 63 + ((tuples S 63).filter (falseOpening z O 20)).length * 2 ^ (bits - 7) := by
-  have h := P3ExitProgram.sound two hS basis hp lay w z hz A O bad
+  have h := P3ExitProgram.sound two hS basis hp w z hz A O bad
   rw [size] at h
   exact bits_of_count (c := 125) (d := 62) (k := 7) (by decide) hb h
 
