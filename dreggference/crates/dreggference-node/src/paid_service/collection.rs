@@ -337,6 +337,7 @@ impl super::PaidWorker<'_> {
     /// The initial proof and ciphertexts are randomized. On retry verify the
     /// saved job against the same private claim, never regenerate it. The
     /// downstream driver must still reconcile any broadcasts before submitting.
+    /// `retained` keeps the proceeds with a retained exit ticket (`118`).
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_claim(
         &self,
@@ -351,6 +352,7 @@ impl super::PaidWorker<'_> {
         first_index: u64,
         tier: dsig_solana_wire::pcs::SolanaSecurityTier,
         output: &std::path::Path,
+        retained: Option<crate::chain::payword::Ledger>,
     ) -> Result<super::SettlementPackage, String> {
         let (lease, root, path) = observed.claim_inputs(route)?;
         self.check_claim(lease, expected_tick, response_digest)?;
@@ -385,7 +387,7 @@ impl super::PaidWorker<'_> {
                 .map_err(|_| "saved claim differs from worker payment")?;
             return Ok(package);
         }
-        let package = lease.prepare_job(route, &witness, recipients, first_index, tier)?;
+        let package = lease.prepare_job(route, &witness, recipients, first_index, tier, retained)?;
         package.save_new(output)?;
         Ok(package)
     }

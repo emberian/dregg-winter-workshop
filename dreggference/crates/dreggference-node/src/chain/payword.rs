@@ -242,9 +242,15 @@ impl Job {
         let (expected, _) = claim
             .build_statement_and_trace()
             .map_err(|_| bad("invalid claim"))?;
+        let mut route = route.bind_delivery(self.memo_hash())?;
+        if let Some(l) = &self.ledger {
+            // A retained collection pays its ticket, whatever the template names.
+            route.recipient = l.ticket(&route).to_bytes();
+            route.recipient_token = None;
+        }
         if self.tier != tier.tag()
             || self.scope != claim.pool_scope
-            || self.route != route.bind_delivery(self.memo_hash())?
+            || self.route != route
             || args.nullifier != expected.nf
             || args.expiry_slot != expected.expiry_slot
             || args.settle_mode != expected.settle_mode

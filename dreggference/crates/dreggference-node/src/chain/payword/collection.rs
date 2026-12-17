@@ -9,7 +9,9 @@ const ENVELOPE: usize = 2126;
 impl Job {
     /// Check that this job is a worker's collection of earned ticks in
     /// `deployment`, verified under the key account `vk`, paying the pinned
-    /// `owner` and no token account, with the deliveries a collection has: a
+    /// `owner` and no token account, or kept with a retained exit ticket of
+    /// the operator `owner` with that operator's approval, with the
+    /// deliveries a collection has: a
     /// full payout carries one discovery envelope, and a partial close carries
     /// the worker's and the buyer's in that order. A timeout refund is never
     /// a collection. The proof itself is checked by [`Job::verify`], which
@@ -23,6 +25,11 @@ impl Job {
     ) -> Result<(), ChainError> {
         let (args, _) = self.statement()?;
         let r = &self.route;
+        let recipient = match &self.ledger {
+            None => r.recipient == *owner && r.recipient_token.is_none(),
+            // statement() has checked that the ticket is the recipient.
+            Some(l) => l.arm == Arm::Retain && l.operator == *owner && self.check_approval().is_ok(),
+        };
         if self.scope != deployment.scope
             || self.tier != SolanaSecurityTier::Everyday80.tag()
             || r.program != deployment.program.to_bytes()
@@ -31,8 +38,7 @@ impl Job {
             || r.vk != vk.to_bytes()
             || deployment.payword_vk != sbf_key_digest()
             || *owner == [0; 32]
-            || r.recipient != *owner
-            || r.recipient_token.is_some()
+            || !recipient
         {
             return Err(bad("unexpected deployment, tier or recipient"));
         }

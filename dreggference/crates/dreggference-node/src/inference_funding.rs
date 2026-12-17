@@ -86,7 +86,7 @@ impl CollectionLease {
         if expected_tick == 0 || claim.k != expected_tick {
             return Err("payment differs from retained worker frontier".into());
         }
-        lease.prepare_job(route, &claim, recipients, first_index, tier)
+        lease.prepare_job(route, &claim, recipients, first_index, tier, None)
     }
 }
 pub trait FundingObserver {
@@ -476,6 +476,7 @@ fn worker_claim_survives_restart() {
                 1,
                 SolanaSecurityTier::Everyday80,
                 &output,
+                None,
             )
         };
     let original = {

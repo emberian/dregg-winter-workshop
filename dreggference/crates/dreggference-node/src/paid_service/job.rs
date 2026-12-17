@@ -1,7 +1,7 @@
 //! Move private settlement inputs into a public, retryable proof and its
 //! encrypted output deliveries. Persist before the first signed packet.
 use super::LiveLease;
-use crate::chain::payword::{Job, Route};
+use crate::chain::payword::{Job, Ledger, Route};
 use dreggference_sdk::dreggfi_router::{
     seal_dreggfi_discovery_memo, seal_dreggfi_joinsplit_memo, WalletPublicDescriptor,
 };
@@ -31,6 +31,11 @@ fn digest(envelopes: &[Vec<u8>]) -> [u8; 32] {
 impl LiveLease {
     /// Route and recipient descriptors come from the local agreement. For
     /// single-output proofs the discovery hint uses the expected append slot.
+    ///
+    /// With `retained`, the collection keeps the worker's proceeds shielded
+    /// with a retained exit ticket (`118`): the route's recipient becomes the
+    /// ticket of this channel, and a sponsor submits the job only once the
+    /// ticket's operator has approved it ([`Job::approve_retain`]).
     pub fn prepare_job(
         &self,
         route: Route,
@@ -38,6 +43,7 @@ impl LiveLease {
         recipients: [Option<&WalletPublicDescriptor>; 2],
         first_index: u64,
         tier: SolanaSecurityTier,
+        retained: Option<Ledger>,
     ) -> Result<SettlementPackage, String> {
         SettlementPackage::prepare(
             route,
@@ -46,6 +52,7 @@ impl LiveLease {
             recipients,
             first_index,
             tier,
+            retained,
         )
     }
 }
@@ -74,9 +81,11 @@ impl SettlementPackage {
             [None, Some(payer)],
             first_index,
             tier,
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare(
         route: Route,
         witness: &Pool5PayWordSettleWitness,
@@ -84,6 +93,7 @@ impl SettlementPackage {
         recipients: [Option<&WalletPublicDescriptor>; 2],
         first_index: u64,
         tier: SolanaSecurityTier,
+        retained: Option<Ledger>,
     ) -> Result<Self, String> {
         let scope = &witness.pool_scope;
         let mut envelopes = Vec::new();
@@ -120,7 +130,11 @@ impl SettlementPackage {
         let route = route
             .bind_delivery(digest(&envelopes))
             .map_err(|e| e.to_string())?;
-        let job = Job::prove(route, witness, tier).map_err(|e| e.to_string())?;
+        let job = match retained {
+            Some(ledger) => Job::prove_retain(route, witness, tier, ledger),
+            None => Job::prove(route, witness, tier),
+        }
+        .map_err(|e| e.to_string())?;
         Ok(Self { job, envelopes })
     }
 
@@ -240,6 +254,7 @@ fn offline_collection_reopens_for_both_wallets() {
             [Some(&worker), Some(&buyer)],
             1,
             SolanaSecurityTier::Everyday80,
+            None,
         )
         .unwrap();
     let dir = tempfile::tempdir().unwrap();
