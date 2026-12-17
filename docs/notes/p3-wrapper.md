@@ -14,7 +14,7 @@ Absorb those endpoints, append an implicit zero, and fold them at four fresh coo
 
 ## Measured bytes
 
-The original bank has 7,719 products. Adding 571 sends pushes the trace past 8,192. The exact [word](../../dreggference/scripts/row_word_opt.py) and [pointer](../../dreggference/scripts/row_pointer_opt.py) reductions bring it to 7,636 products including sends. That consumes 916,320 bytes before padding and exactly 1 MiB after padding. The 13 cubic messages take 936 bytes, endpoints take 360 and the serialized commitment takes 33.
+The original bank has 7,719 products. Adding 571 sends pushes the trace past 8,192. The exact [word](../../dreggference/scripts/row_word_opt.py) and pointer reductions bring it to 7,636 products including sends. That consumes 916,320 bytes before padding and exactly 1 MiB after padding. The 13 cubic messages take 936 bytes, endpoints take 360 and the serialized commitment takes 33.
 
 | Public input | WHIR proof bytes | Zero bytes | Calldata floor for proof alone |
 |---|---:|---:|---:|
