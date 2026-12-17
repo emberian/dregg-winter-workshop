@@ -49,7 +49,7 @@ impl SemVmProgram {
         if shape.region_lane_vars.iter().flatten().any(|&l| l > 24)
             || shape.hash_log_instances.is_some_and(|l| l > 20)
             || shape.intmul_log_n.is_some_and(|l| l > 20)
-            || shape.akita_pad
+            || shape.outerlab_pad
         {
             return Err(SemVmError::InvalidStatement(
                 "invalid hiding trace dimensions".into(),

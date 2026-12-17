@@ -130,7 +130,7 @@ pub(crate) fn fixed_shape() -> crate::sem_vm::SemTraceShape {
         arena: Some(ArenaShape { log_k: 20 }),
         hash_log_instances: None,
         intmul_log_n: None,
-        akita_pad: false,
+        outerlab_pad: false,
         tiles: None,
     }
 }

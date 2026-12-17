@@ -15,7 +15,7 @@
 //!   allocates zero segment bits and zero prover/verifier work.
 //! * **Active regions (`n_k > 0`):** all `n_k` activations of region `R_k` (padded to
 //!   `2^lane_vars` with `en = 0` inactive lanes) are evaluated in 1 pass via
-//!   [`CompiledWordWitness::eval_batch`], and in transparent / Akita modes all active regions
+//!   [`CompiledWordWitness::eval_batch`], and in transparent / OuterLab71 modes all active regions
 //!   are proved together by a **single** [`RaggedSimdWordAndCo`] (`max_k w_k` outer sumcheck
 //!   rounds across heterogeneous region widths in `O(sum_k 2^{w_k})` work, zero padding to `2^W`),
 //!   followed by rank-1 collapsed inner sumchecks so the verifier checks each active static region
@@ -46,14 +46,14 @@
 //!   are lookups the same way into the sponge's instance table, one pointer per port selecting an
 //!   instance record of 12 words.
 //! * **Lazy Merkle state DAG (`KeccakSponge1BlockCo` + pointer link):** only the `O(visited)`
-//!   hash compressions actually executed are committed and verified (transparent / Akita use
+//!   hash compressions actually executed are committed and verified (transparent / OuterLab71 use
 //!   `KeccakSponge1BlockCo`; the hiding mode proves the identical Keccak-p sponge as a
 //!   [`WordSystem`], one lane per instance, with [`SimdWordAndCo`]).
 //! * **Total fuel & atomic revert ([`SemOutcome`]):** when `fuel_in < cost`, an activation takes
 //!   the `OutOfFuel` branch cleanly and the `"entry"` settlement boundary enforces
 //!   `settled_root = if outcome == Ok { post_root } else { pre_root }`.
 //! * **Three opening backends:** transparent `BinPcs` (`SPO1` [`SlabOpening`]), compressed
-//!   [`SlabAkitaProof`] (`dsig_compress::wrap`), and hiding [`ZkSlabProver`]: word rows, field
+//!   [`SlabOuterLabProof`] (`dsig_compress::wrap`), and hiding [`ZkSlabProver`]: word rows, field
 //!   rows, pointer links (calls, arena, hash, carried inputs), and static/adjacent/public-table
 //!   links are the transparent mode's coprocessors on the transparent mode's segments, run hiding
 //!   ([`ZkSlabProver::run_hidden`], `dsig_slab::hidden`).
@@ -71,7 +71,7 @@ use std::sync::OnceLock;
 use dsig_binfield::pcs::uniform::{MIN_UNIFORM_ROWS_128, UniformPlan};
 use dsig_binfield::pcs::{FiberWire, OpeningEncoding, WORD_CLAIM_INDEX_BITS};
 use dsig_binfield::{BIN_DIGEST_BYTES, BinDigest, BinExt, BinPcsParams, BinTarget, BinTranscript, BinZkProfile};
-use dsig_compress::{SlabAkitaParams, SlabAkitaProof, SlabAkitaProver, SlabAkitaVerifier};
+use dsig_compress::{SlabOuterLabParams, SlabOuterLabProof, SlabOuterLabProver, SlabOuterLabVerifier};
 use dsig_field::keccak::{DOMAIN_SEM_BOOK, RC, State as DuplexState, keccak_p, round as keccak_round};
 use dsig_field::rng::XofRng;
 use dsig_realcrypto::sha256::sha256;
@@ -98,7 +98,7 @@ use crate::bundle::WordMulBinding;
 use crate::simd_jit::CompiledWordWitness;
 
 pub(crate) const PROTOCOL_BINPCS: &[u8] = b"panzk-zkvm/sem-vm/binpcs/v8";
-const PROTOCOL_AKITA: &[u8] = b"panzk-zkvm/sem-vm/akita/v8";
+const PROTOCOL_OUTERLAB: &[u8] = b"panzk-zkvm/sem-vm/outerlab/v8";
 /// Lean `FixedPointSemVmVerifier.semVmZkProtocol` holds the same label: a sequential recursive
 /// parent checks its child's transcript prefix against it, so a new version changes both.
 pub(crate) const PROTOCOL_ZK: &[u8] = b"panzk-zkvm/sem-vm/zk/v11";
@@ -233,12 +233,12 @@ impl SemZkSchedule {
 
 /// Canonical magic for serialized transparent `BinPcs` [`SemVmBinPcsProof`].
 pub const SEM_BINPCS_PROOF_MAGIC: [u8; 4] = *b"SVM7";
-/// Canonical magic for serialized compressed [`SemVmAkitaProof`].
-pub const SEM_AKITA_PROOF_MAGIC: [u8; 4] = *b"SVA7";
+/// Canonical magic for serialized compressed [`SemVmOuterLabProof`].
+pub const SEM_OUTERLAB_PROOF_MAGIC: [u8; 4] = *b"SVA7";
 /// Canonical magic for serialized zero-knowledge hiding [`SemVmZkProof`].
 pub const SEM_ZK_PROOF_MAGIC: [u8; 4] = *b"SVZ7";
 
-const AKITA_MIN_BIT_VARS: usize = 12;
+const OUTERLAB_MIN_BIT_VARS: usize = 12;
 
 /// Execution outcome of a [`SemVmProgram`] activation or top-level run.
 #[repr(u64)]
@@ -1540,7 +1540,7 @@ impl CondSClkEnvelope {
             arena: self.arena,
             hash_log_instances: self.hash_log_instances,
             intmul_log_n,
-            akita_pad: false,
+            outerlab_pad: false,
             tiles: None,
         };
         program.validate_shape(&shape, true)?;
@@ -1637,8 +1637,8 @@ pub struct SemTraceShape {
     pub hash_log_instances: Option<usize>,
     /// `None` if zero `IntMul` ops occurred in active regions.
     pub intmul_log_n: Option<usize>,
-    /// Whether a minimal `12`-var zero pad segment was added to meet Akita's `bit_vars >= 12` floor.
-    pub akita_pad: bool,
+    /// Whether a minimal `12`-var zero pad segment was added to meet OuterLab71's `bit_vars >= 12` floor.
+    pub outerlab_pad: bool,
     /// The exact counts in the transparent modes (`None` in the hiding mode, which publishes only
     /// the powers of two).
     pub tiles: Option<SemTileCounts>,
@@ -1668,7 +1668,7 @@ impl SemTraceShape {
         put(self.arena.map_or(u64::MAX, |a| a.log_k as u64));
         put(self.hash_log_instances.map_or(u64::MAX, |lh| lh as u64));
         put(self.intmul_log_n.map_or(u64::MAX, |lm| lm as u64));
-        put(u64::from(self.akita_pad));
+        put(u64::from(self.outerlab_pad));
         put(u64::from(self.tiles.is_some()));
         if let Some(c) = &self.tiles {
             for &n in c.activations.iter().chain([&c.arena_words, &c.hash_ops]) {
@@ -1700,7 +1700,7 @@ impl SemTraceShape {
             None => out.push(0xFF),
             Some(lm) => out.push(u8::try_from(lm).expect("log_m fits u8")),
         }
-        out.push(u8::from(self.akita_pad));
+        out.push(u8::from(self.outerlab_pad));
         if let Some(c) = &self.tiles {
             for &n in c.activations.iter().chain([&c.arena_words, &c.hash_ops]) {
                 out.extend_from_slice(&(n as u64).to_le_bytes());
@@ -1785,7 +1785,7 @@ impl SemTraceShape {
                 arena,
                 hash_log_instances,
                 intmul_log_n,
-                akita_pad: pad_b != 0,
+                outerlab_pad: pad_b != 0,
                 tiles,
             },
             rem,
@@ -3481,10 +3481,10 @@ impl SemVmProgram {
         }
     }
 
-    /// Compute the canonical dynamic [`SemTraceShape`] for an execution under `zk` / `akita` flags.
-    fn compute_shape(&self, exec: &SemExecution, zk: bool, akita: bool) -> SemTraceShape {
+    /// Compute the canonical dynamic [`SemTraceShape`] for an execution under `zk` / `outerlab` flags.
+    fn compute_shape(&self, exec: &SemExecution, zk: bool, outerlab: bool) -> SemTraceShape {
         #[cfg(test)]
-        if zk && !akita && fp_shape_trial::selected(self) {
+        if zk && !outerlab && fp_shape_trial::selected(self) {
             let limits = fp_shape_trial::envelope();
             assert_eq!(exec.activation_counts.len(), limits.len());
             assert!(exec.activation_counts.iter().zip(limits).all(|(&n, max)| n <= max));
@@ -3547,13 +3547,13 @@ impl SemVmProgram {
             arena,
             hash_log_instances,
             intmul_log_n,
-            akita_pad: false,
+            outerlab_pad: false,
             tiles,
         };
-        if akita {
+        if outerlab {
             let trial_layout = self.build_plain_layout(&shape).expect("trial layout");
-            if trial_layout.committed_vars() < AKITA_MIN_BIT_VARS {
-                shape.akita_pad = true;
+            if trial_layout.committed_vars() < OUTERLAB_MIN_BIT_VARS {
+                shape.outerlab_pad = true;
             }
         }
         shape
@@ -3754,7 +3754,7 @@ impl SemVmProgram {
     /// them: a region's lanes are `word_count` live words of `2^wv` by its activations, the padding
     /// lane repeated; a pointer segment's lanes are its ports by the host's activations; the sponge
     /// is 25 live words of 32 by its hashes, the zero-message instance repeated, by the two
-    /// halves; the arena its words. The entry, the multiplier and the Akita pad are whole.
+    /// halves; the arena its words. The entry, the multiplier and the OuterLab71 pad are whole.
     ///
     /// A region with a field block ([`FieldBlock`]) has lanes of two parts, each by the
     /// activations: the body's words, and the slot block as five limbs of eight words by the live
@@ -3855,8 +3855,8 @@ impl SemVmProgram {
             specs.push(("intmul".into(), vec![whole(intmul_segment_vars(lm))]));
             specs.push(("intmulmask".into(), vec![whole(MulShape::WORD.mask_segment_vars())]));
         }
-        if shape.akita_pad {
-            specs.push(("akita_pad".into(), vec![whole(AKITA_MIN_BIT_VARS)]));
+        if shape.outerlab_pad {
+            specs.push(("outerlab_pad".into(), vec![whole(OUTERLAB_MIN_BIT_VARS)]));
         }
         let parts: Vec<Vec<&[Axis]>> = specs.iter().map(|(_, p)| p.iter().map(Vec::as_slice).collect()).collect();
         let refs: Vec<(&str, &[&[Axis]])> = specs.iter().zip(&parts).map(|((n, _), p)| (n.as_str(), p.as_slice())).collect();
@@ -4591,7 +4591,7 @@ impl SemVmProgram {
         Ok(())
     }
 
-    /// Build public statement pins and cross-segment bridge [`Wiring`] (plain/Akita mode).
+    /// Build public statement pins and cross-segment bridge [`Wiring`] (plain/OuterLab71 mode).
     fn build_plain_wiring(
         &self,
         layout: &Layout,
@@ -4688,9 +4688,9 @@ impl SemVmProgram {
     /// Assemble the transparent spine table for `exec` using 1-pass SIMD witness evaluation
     /// ([`CompiledWordWitness::eval_batch`]). The returned [`SemPlainTable`] is what the
     /// transparent backends commit; [`Self::prove`] also takes it, perhaps edited, as a
-    /// [`SemProveInput::PlainTable`]. A table for [`SemAkitaPolicy`] is assembled with `akita`.
-    pub fn assemble_plain_table(&self, exec: &SemExecution, akita: bool) -> Result<SemPlainTable, SemVmError> {
-        let shape = self.compute_shape(exec, false, akita);
+    /// [`SemProveInput::PlainTable`]. A table for [`SemOuterLabPolicy`] is assembled with `outerlab`.
+    pub fn assemble_plain_table(&self, exec: &SemExecution, outerlab: bool) -> Result<SemPlainTable, SemVmError> {
+        let shape = self.compute_shape(exec, false, outerlab);
         let entry = self.entry_system(false);
         let layout = self.build_plain_layout(&shape)?;
         let mut words = vec![0u64; layout.words()];
@@ -4776,7 +4776,7 @@ impl SemVmProgram {
     }
 
     /// Run the transparent coprocessors on a committed table, in the one order the `BinPcs` and
-    /// Akita openings share.
+    /// OuterLab71 openings share.
     fn prove_transparent<P: TransparentProver>(
         &self,
         sp: &mut P,
@@ -4955,10 +4955,10 @@ impl SemVmProgram {
     fn plain_table_input<'a>(
         &self,
         input: SemProveInput<'a>,
-        akita: bool,
+        outerlab: bool,
     ) -> Result<(&'a SemVmStatement, SemPlainTable), SemVmError> {
         match input {
-            SemProveInput::Execution(exec) => Ok((&exec.statement, self.assemble_plain_table(exec, akita)?)),
+            SemProveInput::Execution(exec) => Ok((&exec.statement, self.assemble_plain_table(exec, outerlab)?)),
             SemProveInput::PlainTable { statement, table } => Ok((statement, table)),
         }
     }
@@ -5118,47 +5118,47 @@ impl SemVmProgram {
         Ok(digest)
     }
 
-    /// Prove a compressed [`SlabAkitaProof`] (a table opening under 64 KiB) from an assembled table.
-    fn prove_akita_table(
+    /// Prove a compressed [`SlabOuterLabProof`] (a table opening under 64 KiB) from an assembled table.
+    fn prove_outerlab_table(
         &self,
         stmt: &SemVmStatement,
         assembled: SemPlainTable,
         seed: [u8; 32],
-    ) -> Result<SemVmAkitaProof, SemVmError> {
+    ) -> Result<SemVmOuterLabProof, SemVmError> {
         self.validate_shape(&assembled.shape, false)?;
         let (layout, shape) = (assembled.layout, assembled.shape);
-        let params = SlabAkitaParams::for_layout(&layout)
-            .ok_or_else(|| SemVmError::Layout(format!("unsupported Akita bit_vars={}", layout.bit_vars())))?;
+        let params = SlabOuterLabParams::for_layout(&layout)
+            .ok_or_else(|| SemVmError::Layout(format!("unsupported OuterLab71 bit_vars={}", layout.bit_vars())))?;
         let mut rng = XofRng::from_seed(seed);
         let mut words = assembled.words;
         fill_intmul_mask(&layout, &shape, &mut words, &mut rng)?;
-        let mut t = BinTranscript::new(PROTOCOL_AKITA);
+        let mut t = BinTranscript::new(PROTOCOL_OUTERLAB);
         let stmt_bytes = self.statement_bytes(stmt, &shape);
-        let mut sp = SlabAkitaProver::commit(params, layout.clone(), words, &stmt_bytes, &mut rng, &mut t)
-            .map_err(|e| SemVmError::Prove(format!("akita commit: {e:?}")))?;
+        let mut sp = SlabOuterLabProver::commit(params, layout.clone(), words, &stmt_bytes, &mut rng, &mut t)
+            .map_err(|e| SemVmError::Prove(format!("outerlab commit: {e:?}")))?;
         let inner = self.prove_transparent(&mut sp, &layout, stmt, &shape, &mut rng, &mut t)?;
-        let opening = sp.open(&mut t).map_err(|e| SemVmError::Prove(format!("akita open: {e:?}")))?;
-        Ok(SemVmAkitaProof { trace_shape: shape, opening, inner })
+        let opening = sp.open(&mut t).map_err(|e| SemVmError::Prove(format!("outerlab open: {e:?}")))?;
+        Ok(SemVmOuterLabProof { trace_shape: shape, opening, inner })
     }
 
-    /// Return the [`SlabAkitaParams`] for a given [`SemTraceShape`] (used for wire serialization).
-    pub fn akita_params(&self, shape: &SemTraceShape) -> Result<SlabAkitaParams, SemVmError> {
+    /// Return the [`SlabOuterLabParams`] for a given [`SemTraceShape`] (used for wire serialization).
+    pub fn outerlab_params(&self, shape: &SemTraceShape) -> Result<SlabOuterLabParams, SemVmError> {
         self.validate_shape(shape, false)?;
         let layout = self.build_plain_layout(shape)?;
-        SlabAkitaParams::for_layout(&layout)
-            .ok_or_else(|| SemVmError::Layout(format!("unsupported Akita bit_vars={}", layout.bit_vars())))
+        SlabOuterLabParams::for_layout(&layout)
+            .ok_or_else(|| SemVmError::Layout(format!("unsupported OuterLab71 bit_vars={}", layout.bit_vars())))
     }
 
-    /// Verify a compressed [`SemVmAkitaProof`] against `(self, stmt)`.
-    fn verify_akita(&self, stmt: &SemVmStatement, proof: &SemVmAkitaProof) -> Result<(), SemVmError> {
+    /// Verify a compressed [`SemVmOuterLabProof`] against `(self, stmt)`.
+    fn verify_outerlab(&self, stmt: &SemVmStatement, proof: &SemVmOuterLabProof) -> Result<(), SemVmError> {
         let shape = &proof.trace_shape;
         self.validate_shape(shape, false)?;
         let layout = self.build_plain_layout(shape)?;
-        let params = SlabAkitaParams::for_layout(&layout)
-            .ok_or_else(|| SemVmError::Layout(format!("unsupported Akita bit_vars={}", layout.bit_vars())))?;
-        let mut t = BinTranscript::new(PROTOCOL_AKITA);
+        let params = SlabOuterLabParams::for_layout(&layout)
+            .ok_or_else(|| SemVmError::Layout(format!("unsupported OuterLab71 bit_vars={}", layout.bit_vars())))?;
+        let mut t = BinTranscript::new(PROTOCOL_OUTERLAB);
         let stmt_bytes = self.statement_bytes(stmt, shape);
-        let mut sv = SlabAkitaVerifier::new(params, layout.clone(), &proof.opening.root, &stmt_bytes, &mut t)
+        let mut sv = SlabOuterLabVerifier::new(params, layout.clone(), &proof.opening.root, &stmt_bytes, &mut t)
             .map_err(|e| SemVmError::Opening(format!("{e:?}")))?;
         self.verify_transparent(&mut sv, &layout, stmt, shape, &proof.inner, &mut t)?;
         sv.finish(&proof.opening, &mut t)
@@ -5227,7 +5227,7 @@ impl SemVmProgram {
     /// point of every backend.
     ///
     /// The policy picks the backend and with it the proof's type: [`SemBinPcsPolicy`] gives a
-    /// [`SemVmBinPcsProof`], [`SemAkitaPolicy`] a [`SemVmAkitaProof`], [`SemHidingPolicy`] a
+    /// [`SemVmBinPcsProof`], [`SemOuterLabPolicy`] a [`SemVmOuterLabProof`], [`SemHidingPolicy`] a
     /// [`SemVmZkProof`]. `input` is a [`SemExecution`]; the transparent backends also take a
     /// [`SemProveInput::PlainTable`]. The receiver runs [`Self::verify`] with the same policy.
     ///
@@ -6529,7 +6529,7 @@ impl LinkHostSpec {
     }
 }
 
-/// A transparent opening's prover (`BinPcs` or Akita) as [`SemVmProgram::prove_transparent`] uses it.
+/// A transparent opening's prover (`BinPcs` or OuterLab71) as [`SemVmProgram::prove_transparent`] uses it.
 trait TransparentProver {
     fn run_co<C: CoProver>(&mut self, name: &str, c: &C, rng: &mut XofRng, t: &mut BinTranscript) -> Result<C::Proof, SemVmError>
     where
@@ -6552,7 +6552,7 @@ impl TransparentProver for SlabProver {
     }
 }
 
-impl TransparentProver for SlabAkitaProver {
+impl TransparentProver for SlabOuterLabProver {
     fn run_co<C: CoProver>(&mut self, name: &str, c: &C, rng: &mut XofRng, t: &mut BinTranscript) -> Result<C::Proof, SemVmError>
     where
         C::Error: core::fmt::Debug,
@@ -6600,7 +6600,7 @@ impl TransparentVerifier for SlabVerifier {
     }
 }
 
-impl TransparentVerifier for SlabAkitaVerifier {
+impl TransparentVerifier for SlabOuterLabVerifier {
     fn run_co<C: CoVerifier>(&mut self, name: &str, c: &C, proof: &C::Proof, t: &mut BinTranscript) -> Result<(), SemVmError>
     where
         C::Error: core::fmt::Debug,
@@ -6653,7 +6653,7 @@ mod backend {
 }
 
 /// What the prover and the receiver of a proof fix out of band: the opening backend and its
-/// parameters. The three policies are [`SemBinPcsPolicy`], [`SemAkitaPolicy`] and
+/// parameters. The three policies are [`SemBinPcsPolicy`], [`SemOuterLabPolicy`] and
 /// [`SemHidingPolicy`].
 ///
 /// A receiver hands its own value to [`SemVmProgram::verify`]. None of it is read from the proof,
@@ -6663,7 +6663,7 @@ mod backend {
 pub trait SemVerifyPolicy: backend::Backend + Copy + core::fmt::Debug {}
 
 impl SemVerifyPolicy for SemBinPcsPolicy {}
-impl SemVerifyPolicy for SemAkitaPolicy {}
+impl SemVerifyPolicy for SemOuterLabPolicy {}
 impl SemVerifyPolicy for SemHidingPolicy<'_> {}
 
 /// Transparent `BinPcs` (`SPO2` [`SlabOpening`]) at a [`BinTarget`], its Merkle openings in an
@@ -6694,10 +6694,10 @@ impl SemBinPcsPolicy {
     }
 }
 
-/// Compressed `Ring71` LaBRADOR [`SlabAkitaProof`] (`SPA1`), a table opening under 64 KiB. Hides
+/// Compressed `Ring71` LaBRADOR [`SlabOuterLabProof`] (`SPA1`), a table opening under 64 KiB. Hides
 /// nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SemAkitaPolicy;
+pub struct SemOuterLabPolicy;
 
 /// Hiding zero-knowledge [`ZkSlabProver`] under the uniform opening (`ZKU1`): word rows, field
 /// rows, integer multiplications, pointer links, static/adjacent links and wiring all run hiding
@@ -6743,7 +6743,7 @@ pub enum SemProveInput<'a> {
     Execution(&'a SemExecution),
     /// A table from [`SemVmProgram::assemble_plain_table`], which the caller may have edited
     /// (the checks of what a receiver refuses prove from such tables), with the statement to
-    /// prove it against. A table for [`SemAkitaPolicy`] is assembled with `akita = true`.
+    /// prove it against. A table for [`SemOuterLabPolicy`] is assembled with `outerlab = true`.
     PlainTable { statement: &'a SemVmStatement, table: SemPlainTable },
 }
 
@@ -6848,21 +6848,21 @@ impl backend::Backend for SemBinPcsPolicy {
     }
 }
 
-impl backend::Backend for SemAkitaPolicy {
-    type Proof = SemVmAkitaProof;
+impl backend::Backend for SemOuterLabPolicy {
+    type Proof = SemVmOuterLabProof;
     type Input<'a> = SemProveInput<'a>;
 
     fn seed(&self, randomness: SemRandomness) -> Result<[u8; 32], SemVmError> {
         Ok(randomness.bytes())
     }
 
-    fn prove(&self, program: &SemVmProgram, input: SemProveInput<'_>, seed: [u8; 32]) -> Result<SemVmAkitaProof, SemVmError> {
+    fn prove(&self, program: &SemVmProgram, input: SemProveInput<'_>, seed: [u8; 32]) -> Result<SemVmOuterLabProof, SemVmError> {
         let (stmt, table) = program.plain_table_input(input, true)?;
-        program.prove_akita_table(stmt, table, seed)
+        program.prove_outerlab_table(stmt, table, seed)
     }
 
-    fn verify(&self, program: &SemVmProgram, stmt: &SemVmStatement, proof: &SemVmAkitaProof) -> Result<(), SemVmError> {
-        program.verify_akita(stmt, proof)
+    fn verify(&self, program: &SemVmProgram, stmt: &SemVmStatement, proof: &SemVmOuterLabProof) -> Result<(), SemVmError> {
+        program.verify_outerlab(stmt, proof)
     }
 }
 
@@ -6887,7 +6887,7 @@ impl backend::Backend for SemHidingPolicy<'_> {
     }
 }
 
-/// Shared transparent coprocessor proof payload used by both `BinPcs` and `Akita` modes.
+/// Shared transparent coprocessor proof payload used by both `BinPcs` and `OuterLab71` modes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SemTransparentInner {
     /// The entry's rows (region 0) and every active region's rows in one batch ([`RaggedSimdWordAndCo`]).
@@ -7113,18 +7113,18 @@ impl SemVmBinPcsProof {
     }
 }
 
-/// Compressed `Ring71` [`SlabAkitaProof`] proof of a [`SemVmProgram`] execution.
+/// Compressed `Ring71` [`SlabOuterLabProof`] proof of a [`SemVmProgram`] execution.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SemVmAkitaProof {
+pub struct SemVmOuterLabProof {
     pub trace_shape: SemTraceShape,
-    pub opening: SlabAkitaProof,
+    pub opening: SlabOuterLabProof,
     pub inner: SemTransparentInner,
 }
 
-impl SemVmAkitaProof {
-    pub fn to_bytes(&self, params: &SlabAkitaParams) -> Vec<u8> {
+impl SemVmOuterLabProof {
+    pub fn to_bytes(&self, params: &SlabOuterLabParams) -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend_from_slice(&SEM_AKITA_PROOF_MAGIC);
+        out.extend_from_slice(&SEM_OUTERLAB_PROOF_MAGIC);
         write_blob(&mut out, &self.trace_shape.to_bytes());
         write_blob(&mut out, &self.opening.to_bytes(params));
         self.inner.write_to(&mut out);
@@ -7132,15 +7132,15 @@ impl SemVmAkitaProof {
     }
 
     pub fn from_bytes(program: &SemVmProgram, bytes: &[u8]) -> Option<Self> {
-        let rest = bytes.strip_prefix(SEM_AKITA_PROOF_MAGIC.as_slice())?;
+        let rest = bytes.strip_prefix(SEM_OUTERLAB_PROOF_MAGIC.as_slice())?;
         let (sb, rest) = read_blob(rest)?;
         let (trace_shape, s_rem) = SemTraceShape::read_from(sb, true)?;
         if !s_rem.is_empty() {
             return None;
         }
-        let params = program.akita_params(&trace_shape).ok()?;
+        let params = program.outerlab_params(&trace_shape).ok()?;
         let (ob, rest) = read_blob(rest)?;
-        let opening = SlabAkitaProof::from_bytes(&params, ob)?;
+        let opening = SlabOuterLabProof::from_bytes(&params, ob)?;
         let (inner, rem) = SemTransparentInner::read_from(rest)?;
         if !rem.is_empty() {
             return None;
@@ -8496,7 +8496,7 @@ mod tests {
             arena: None,
             hash_log_instances: None,
             intmul_log_n: None,
-            akita_pad: false,
+            outerlab_pad: false,
             tiles: Some(SemTileCounts { activations: vec![1, 1, 1, 0], arena_words: 0, hash_ops: 0 }),
         };
         let err = format!("{:?}", dead_caller_prog.validate_shape(&dead_caller_shape, false).unwrap_err());
@@ -8509,7 +8509,7 @@ mod tests {
             arena: None,
             hash_log_instances: None,
             intmul_log_n: None,
-            akita_pad: false,
+            outerlab_pad: false,
             tiles: Some(SemTileCounts { activations: vec![1, 1, 1, 2], arena_words: 0, hash_ops: 0 }),
         };
         let err = format!("{:?}", dead_caller_prog.validate_shape(&multi_lane_anchor_shape, false).unwrap_err());
@@ -8528,7 +8528,7 @@ mod tests {
             arena: None,
             hash_log_instances: None,
             intmul_log_n: None,
-            akita_pad: false,
+            outerlab_pad: false,
             tiles: Some(SemTileCounts { activations: vec![1, 1, 1, 1], arena_words: 0, hash_ops: 0 }),
         };
         let err = format!("{:?}", two_anchor_prog.validate_shape(&two_anchor_shape, false).unwrap_err());

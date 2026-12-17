@@ -134,7 +134,7 @@ fn fixed_point_virtual_width_routing() {
             arena: None,
             hash_log_instances: None,
             intmul_log_n: None,
-            akita_pad: false,
+            outerlab_pad: false,
             tiles: None,
         };
         let ZkPlan { layout, entry } = prog.build_zk_systems_and_layout(&shape, false).unwrap();
