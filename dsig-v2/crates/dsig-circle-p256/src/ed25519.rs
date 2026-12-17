@@ -1,0 +1,108 @@
+//! Ed25519 verification proved over `GF(2^255 - 19)`: the circuit authored and proved in Lean
+//! (`dsig-v2/lean/Dsig/Sidecar/Ed25519.lean`, emitted by `lake exe sidecar-emit` into
+//! `circuits/ed25519.qcir`), `n` signatures per proof.
+//!
+//! What a proof establishes (`Dsig.Sidecar.Ed25519.ed25519Sidecar_batch_sound`): for every copy,
+//! `Core aEnc rEnc k s` (`Dsig/Curves/Core.lean`) of the copy's committed bits: `A` and `R` decode
+//! (RFC 8032 section 5.1.3), `s < L`, the ladder of `[s] B + [k] (-A)` ends at `R`, and neither
+//! `A` nor `R` has small order. The same proposition the binary-field circuit concludes
+//! (`core_of_circuit`). The 768 bits `A_enc | R_enc | k` (input slots 1..768, each a 256-bit
+//! little-endian integer, least significant bit first) are the circuit's public bits in standalone
+//! mode and its MAC-linked bits when the binary side supplies `k = SHA-512(R || A || M) mod L`.
+//!
+//! Witnesses come from the Lean witness generator (`Dsig.Sidecar.Ed25519.Witness.witness`), as
+//! `inSize` field elements of 32 little-endian bytes per signature (`circuits/*.wit`).
+
+use crate::basefold::CircleP256Profile;
+use crate::field::{PrimeField, Scalar};
+use crate::fields::Fp25519;
+use crate::sidecar::{Sidecar, SidecarError};
+
+/// The circuit, `QCR1` bytes (FNV-1a-64 5870082147464256039, pinned by `#guard` in Lean).
+pub const ED25519_QCIR: &[u8] = include_bytes!("../circuits/ed25519.qcir");
+
+/// Input slots of one signature, the one included.
+pub const IN_SIZE: usize = 3343;
+
+/// Public bits per signature: `A_enc`, `R_enc`, `k`.
+pub const PUBLIC_BITS: usize = 768;
+
+/// Split a witness file into per-signature slot vectors (slots `1 .. IN_SIZE`, the one dropped).
+pub fn parse_witnesses(bytes: &[u8]) -> Result<Vec<Vec<Fp25519>>, SidecarError> {
+    let per = IN_SIZE * 32;
+    if bytes.is_empty() || bytes.len() % per != 0 {
+        return Err(SidecarError::Witness("witness file length"));
+    }
+    bytes
+        .chunks_exact(per)
+        .map(|w| {
+            let slots: Vec<Fp25519> = w
+                .chunks_exact(32)
+                .map(|c| Fp25519::read_le(c).ok_or(SidecarError::Witness("non-canonical element")))
+                .collect::<Result<_, _>>()?;
+            if slots[0] != <Fp25519 as PrimeField>::ONE {
+                return Err(SidecarError::Witness("slot 0 is not the one"));
+            }
+            Ok(slots[1..].to_vec())
+        })
+        .collect()
+}
+
+/// The public bits of one signature from its 32-byte key, the 32-byte `R` and the 32-byte
+/// little-endian challenge `k`.
+pub fn public_bits(key: &[u8; 32], r_enc: &[u8; 32], k: &[u8; 32]) -> Vec<bool> {
+    let mut out = Vec::with_capacity(PUBLIC_BITS);
+    for bytes in [key, r_enc, k] {
+        for t in 0..256 {
+            out.push((bytes[t / 8] >> (t % 8)) & 1 == 1);
+        }
+    }
+    out
+}
+
+/// A batch prover for `n` Ed25519 signatures at `profile`.
+pub fn batch<S: Scalar<Base = Fp25519>>(n: usize, profile: CircleP256Profile) -> Result<Sidecar<Fp25519>, SidecarError> {
+    Sidecar::new::<S>(ED25519_QCIR, n, profile)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fields::Fp25519Ext2;
+    use dsig_field::rng::XofRng;
+
+    const VECTORS_WIT: &[u8] = include_bytes!("../circuits/ed25519_vectors.wit");
+
+    fn hex32(h: &str) -> [u8; 32] {
+        core::array::from_fn(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).unwrap())
+    }
+
+    fn prove_three<S: Scalar<Base = Fp25519>>(profile: CircleP256Profile) {
+        let copies = parse_witnesses(VECTORS_WIT).unwrap();
+        assert_eq!(copies.len(), 3);
+        let sc = batch::<S>(3, profile).unwrap();
+        assert_eq!(sc.circuit.in_size, IN_SIZE);
+        let mut rng = XofRng::from_seed([0x25; 32]);
+        let (pubs, proof) = sc.prove::<S>(&copies, &mut rng).unwrap();
+        // The mainnet signature (copy 1): its key and R are the committed public bits.
+        let key = hex32("aef8393c06d3b045a9071f237def201a60572a2bd620057ec5fad7aff9388d4a");
+        let r = hex32("edf6eb48764f28246db961a22584d7519185c890f78964fb47df97c42980c1bb");
+        assert_eq!(pubs[PUBLIC_BITS..PUBLIC_BITS + 256], public_bits(&key, &r, &[0; 32])[..256]);
+        assert_eq!(pubs[PUBLIC_BITS + 256..PUBLIC_BITS + 512], public_bits(&key, &r, &[0; 32])[256..512]);
+        sc.verify(&pubs, &proof).unwrap();
+        // Another key: the proof does not verify.
+        let mut other = pubs.clone();
+        other[PUBLIC_BITS + 3] ^= true;
+        assert!(sc.verify(&other, &proof).is_err());
+        // A changed committed slot: the circuit no longer holds.
+        let mut bad = copies;
+        bad[2][900] += <Fp25519 as PrimeField>::ONE;
+        assert!(matches!(sc.prove::<S>(&bad, &mut rng), Err(SidecarError::Witness(_))));
+    }
+
+    #[test]
+    fn ed25519_sidecar_proves_a_mainnet_signature_and_two_rfc8032_vectors() {
+        prove_three::<Fp25519>(CircleP256Profile::Everyday80);
+        prove_three::<Fp25519Ext2>(CircleP256Profile::Standard128);
+    }
+}

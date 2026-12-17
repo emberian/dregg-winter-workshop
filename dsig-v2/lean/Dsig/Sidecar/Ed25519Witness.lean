@@ -123,4 +123,33 @@ def encodeWitness (a : Array (Fin p)) : ByteArray :=
 
 #guard (tv1.map (checksVanish circuit)) == some true
 
+/-! ## More real signatures -/
+
+/-- Bytes of a hex string (two digits a byte; any other character ends the parse). -/
+def hexBytes (s : String) : List UInt8 :=
+  let digit (c : Char) : Nat :=
+    if '0' ≤ c ∧ c ≤ '9' then c.toNat - '0'.toNat else if 'a' ≤ c ∧ c ≤ 'f' then c.toNat - 'a'.toNat + 10 else 0
+  let rec go : List Char → List UInt8
+    | a :: b :: rest => UInt8.ofNat (16 * digit a + digit b) :: go rest
+    | _ => []
+  go s.toList
+
+/-- `(key, msg, sig)`: a Solana mainnet transaction signature (slot 482556690, transaction 7, the
+fee payer's signature over the 150-byte message, as `getBlock` returned it on 2026-12-17; the same
+vector `dsig-v2/crates/dsig-curves/tests/ed25519.rs` checks on the binary circuit) and RFC 8032
+section 7.1 `TEST SHA(abc)`. -/
+def realVectors : List (List UInt8 × List UInt8 × List UInt8) :=
+  [ (hexBytes "aef8393c06d3b045a9071f237def201a60572a2bd620057ec5fad7aff9388d4a",
+     hexBytes "01000103aef8393c06d3b045a9071f237def201a60572a2bd620057ec5fad7aff9388d4a8e19d6490e8744874bdbb235b4238919213ad0a2e7558d5c4ab301896c7d3aa6000000000000000000000000000000000000000000000000000000000000000063bde822657e0fd826dff4800505298c6f451472aecd70e21cec1caaa870b16101020200010c02000000466a2c0100000000",
+     hexBytes "edf6eb48764f28246db961a22584d7519185c890f78964fb47df97c42980c1bb578e73a17cd98d2ce6bb5bc7240548c515b3281518901e6a4e8fcd6382cde104"),
+    (hexBytes "ec172b93ad5e563bf4932c70e1245034c35467ef2efd4d64ebf819683467e2bf",
+     hexBytes "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+     hexBytes "dc2a4459e7369633a52b1bf277839a00201009a3efbf3ecb69bea2186c26b58909351fc9ac90b3ecfdfbc7c66431e0303dca179c138ac17ad9bef1177331a704") ]
+
+/-- The input vectors of RFC 8032 test 1, the mainnet signature and `TEST SHA(abc)`, in that order. -/
+def vectors : Option (List (Array (Fin p))) :=
+  ((([], tv1Key, tv1Sig) :: realVectors.map fun (k, m, s) => (m, k, s)).mapM fun (m, k, s) => witness m k s)
+
+#guard (vectors.map fun vs => vs.length == 3 && vs.all (checksVanish circuit)) == some true
+
 end Dsig.Sidecar.Ed25519.Witness
