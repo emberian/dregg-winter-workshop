@@ -257,10 +257,10 @@ fn linked_sidecar(profile: CircleP256Profile) -> &'static Sidecar<Fp256> {
     static S128: OnceLock<Sidecar<Fp256>> = OnceLock::new();
     match profile {
         CircleP256Profile::Everyday80 => {
-            E80.get_or_init(|| Sidecar::new_linked::<Fp256>(P256_QCIR, profile, Opening::OneRound).expect("the P-256 circuit lays out linked"))
+            E80.get_or_init(|| Sidecar::new_linked::<Fp256>(P256_QCIR, 1, profile, Opening::OneRound).expect("the P-256 circuit lays out linked"))
         }
         CircleP256Profile::Standard128 => {
-            S128.get_or_init(|| Sidecar::new_linked::<Fp256Ext2>(P256_QCIR, profile, Opening::OneRound).expect("the P-256 circuit lays out linked"))
+            S128.get_or_init(|| Sidecar::new_linked::<Fp256Ext2>(P256_QCIR, 1, profile, Opening::OneRound).expect("the P-256 circuit lays out linked"))
         }
     }
 }
@@ -404,9 +404,9 @@ impl P256Linked {
         let copy = witness(qx, qy, e, r, s).ok_or(SidecarError::Witness("the signature does not verify"))?;
         let sc = linked_sidecar(profile);
         Ok(match profile {
-            CircleP256Profile::Everyday80 => P256LinkedCommitted::Everyday80(Box::new(sc.commit_linked(&copy, mac_masks, rng)?)),
+            CircleP256Profile::Everyday80 => P256LinkedCommitted::Everyday80(Box::new(sc.commit_linked(core::slice::from_ref(&copy), mac_masks, rng)?)),
             CircleP256Profile::Standard128 => {
-                P256LinkedCommitted::Standard128(Box::new(sc.commit_linked(&copy, mac_masks, rng)?))
+                P256LinkedCommitted::Standard128(Box::new(sc.commit_linked(core::slice::from_ref(&copy), mac_masks, rng)?))
             }
         })
     }
@@ -576,7 +576,7 @@ mod tests {
         for profile in [CircleP256Profile::Everyday80, CircleP256Profile::Standard128] {
             let mut rng = XofRng::from_seed([0x27; 32]);
             let (proof, macs, ch) = P256Linked::prove(&qx, &qy, &e, &r, &s, &masks, b"spine root", profile, &mut rng).unwrap();
-            assert_eq!(compute_macs(&mac_challenges(&ch), &shared_bits(&qx, &qy, &e), &masks), macs);
+            assert_eq!(compute_macs(&mac_challenges(&ch, 0), &shared_bits(&qx, &qy, &e), &masks), macs);
             let back = P256LinkedProof::from_bytes(&proof.to_bytes()).unwrap();
             assert_eq!(back, proof);
             assert_eq!(P256Linked::verify(b"spine root", &macs, profile, &back).unwrap(), ch);

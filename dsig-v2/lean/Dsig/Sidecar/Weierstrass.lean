@@ -34,7 +34,8 @@ power-of-two blocks (`stack n (circuit I) (circuit I).lgStride`), each copy with
 | `fb + 7 .. fb + 18` | `G + Q`, `G - R`, `Q - R`, `G + Q - R` (projective, three slots each) |
 | `fb + 19 .. fb + 405` | the accumulator `A_c` after `2 c` bit positions, `c = 0 .. 128`, three slots each |
 
-`inSize = fb + 406`. `linkRange = (1, 768)`: `Q_x | Q_y | e`. `pubBits` are slots `1 .. I.pubLen`.
+`inSize = fb + 406`. `pubBits` are slots `1 .. I.pubLen`, and `linkRange = (1, I.pubLen)`: in
+linked mode the MAC link ties every public bit to a binary-side proof.
 
 ## Checks
 
@@ -189,7 +190,7 @@ def gadgets : List (Gadget p) :=
 
 /-- **The per-signature circuit.** -/
 def circuit : QCircuit p :=
-  compile (bit I) (gadgets I) (inSize I) (1, 768) ((List.range I.pubLen).map (· + 1))
+  compile (bit I) (gadgets I) (inSize I) (1, I.pubLen) ((List.range I.pubLen).map (· + 1))
 
 end Circuit
 
