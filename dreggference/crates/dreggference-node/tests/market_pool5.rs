@@ -14,6 +14,9 @@
 //! 3. **Retained earnings.** After each purchase the worker collects its 3 ticks into the pool
 //!    under a retained exit ticket (`118`), approved by the operator's receipt key and paid by
 //!    its account. The channel's nullifier frees the operator for the next order.
+//!    Between the two, a third order is funded and never served; once the
+//!    slot passes its channel's expiry the buyer refunds it (`102` in refund
+//!    mode), and the operator's unactivated hold has lapsed.
 //! 4. **Onward purchase.** The first ticket's release (`119`) pays a seller 5 of the 9 lamports
 //!    under a buyer's spending grant capped at 6, which the operator's purchase book admits; one
 //!    past the cap is refused and signs nothing.
@@ -96,6 +99,21 @@ impl Roles {
     }
 }
 
+fn buyer_command(roles: &Roles, args: &[&str]) -> std::process::Command {
+    let mut command = base(NODE);
+    command
+        .args(args)
+        .env("DREGG_NETWORK", &roles.description)
+        .envs(roles.env.iter().map(|(k, v)| (*k, v.as_str())));
+    command
+}
+
+/// The channel expiry an order's grant commits to.
+fn expiry_of(order: &Path) -> u64 {
+    let grant: Value = serde_json::from_slice(&fs::read(order.join("grant.json")).unwrap()).unwrap();
+    grant["request"]["expiry_slot"].as_str().unwrap().parse().unwrap()
+}
+
 fn lamports(d: &Deployed, at: &Address) -> u64 {
     d.rpc.lock().chain.svm.get_account(at).map_or(0, |a| a.lamports)
 }
@@ -106,7 +124,7 @@ fn tickets(d: &Deployed) -> u32 {
 }
 
 #[test]
-#[ignore = "four depth-12 proofs: two retained collections and two ticket releases"]
+#[ignore = "depth-12 proofs: two retained collections, a refund and three ticket releases"]
 fn market_settles_on_pool5_deposit_retain_onward_and_withdraw() {
     let tmp = tempfile::tempdir().unwrap();
     let run = tmp.path().canonicalize().unwrap().join("run");
@@ -221,8 +239,10 @@ fn market_settles_on_pool5_deposit_retain_onward_and_withdraw() {
         assert_eq!(result["funding"], "pool5_deposit", "{result}\noperator:\n{}", operator_log());
         assert_eq!(result["tokens"].as_array().unwrap().len(), TICKS as usize, "{result}");
         let leaf = last_word(&log, "Channel leaf");
-        // The deposit moved exactly the reservation into the vault, from the buyer's account.
-        assert_eq!(lamports(&d, &vault) - held, PRICE * TICKS);
+        // The deposit moved the reservation into the vault, from the buyer's
+        // account; the first one also paid the vault's rent.
+        let added = lamports(&d, &vault) - held;
+        assert!(if held == 0 { added > PRICE * TICKS } else { added == PRICE * TICKS }, "{added}");
         assert!(funds - lamports(&d, &buyer_payer.pubkey()) >= PRICE * TICKS);
         assert!(order_dir.join("deposit.signature").exists() && order_dir.join("grant.json").exists());
 
@@ -231,6 +251,22 @@ fn market_settles_on_pool5_deposit_retain_onward_and_withdraw() {
         assert_eq!(retained["amount"], PRICE * TICKS, "{retained}");
         assert_eq!(retained["ticks"], TICKS, "{retained}");
         leaves.push(leaf);
+        if order == "first" {
+            // An order funded but never served is refunded once its channel
+            // expires: the whole reservation returns to the buyer's wallet as
+            // a shielded note, and the operator's unactivated hold lapses.
+            let unserved = run.join("unserved");
+            buyer.run(
+                &["prepare-buy", "-", text(&unserved), "3,4", &TICKS.to_string(), &TICKS.to_string(), "4", "12", "-"],
+                &[],
+            );
+            let early = buyer_command(&buyer, &["refund", text(&unserved)]).output().unwrap();
+            assert!(!early.status.success(), "a live channel is not refunded");
+            let expiry = expiry_of(&unserved);
+            d.rpc.lock().chain.warp_to_slot(expiry + 1);
+            let (refunded, _) = buyer.run(&["refund", text(&unserved)], &[]);
+            assert_eq!(refunded["refunded"], PRICE * TICKS, "{refunded}");
+        }
     }
     assert_eq!(tickets(&d), 2);
     let status = wait_within(&mut operator.0, Duration::from_secs(120), "operator after two jobs");

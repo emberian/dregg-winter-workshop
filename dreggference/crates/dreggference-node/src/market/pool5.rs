@@ -30,7 +30,7 @@ use dreggference_node::{
         Deployment, FundingObserver,
     },
     market_authority::{Purchase, PurchaseBook},
-    paid_service::{market_rpc::Activate, unix::funding_peer::Observation},
+    paid_service::{market_rpc::Activate, unix::funding_peer::Observation, SettlementPackage},
     receipt_pq::ReceiptPqKey,
 };
 use dreggference_sdk::{
@@ -193,6 +193,66 @@ pub(super) fn spent(obs: &Observation) -> Result<bool> {
     let pool = pool()?;
     let marker = pool5_nullifier_pda(&pool.pool.program, &pool.pool.pool_id, &obs.nf).0;
     Ok(chain()?.get_account_info(&marker)?.is_some())
+}
+
+/// `--refund ORDER`: once the channel of `ORDER` has expired unspent, return
+/// its whole reservation to the buyer as a shielded refund note (`102` in
+/// refund mode), paid from the buyer's account. The public binding names an
+/// unrelated address, so the refund does not name the buyer's owner.
+pub(super) fn refund(args: &[String]) -> Result<()> {
+    let [_, dir] = args else {
+        return Err("usage: --refund ORDER".into());
+    };
+    required("DREGG_BUYER_PRF")?;
+    let pool = pool()?;
+    let dir = Path::new(dir);
+    let _lock = super::close::lock(dir)?;
+    if dir.join("refund.json").try_exists()? {
+        return Err("channel already refunded".into());
+    }
+    let grant: Grant = private_json(&dir.join("grant.json"))?;
+    let prf = escrow::buyer_prf()?;
+    let buyer = escrow::descriptor(prf)?;
+    let terms = grant.request.terms(grant.opening.commitment)?;
+    if terms.payer_refund_owner_root != buyer.owner_root {
+        return Err("the order refunds another wallet".into());
+    }
+    let custody = FaceIdPrfCustody::from_prf_secret(prf).map_err(|e| format!("buyer wallet: {e:?}"))?;
+    let floor = u64::from_le_bytes(
+        std::fs::read(dir.join("funded.slot"))?
+            .try_into()
+            .map_err(|_| "invalid funded.slot")?,
+    );
+    let mut rpc = chain()?;
+    let (witness, slot) = pool.pool.timeout_witness(
+        &mut rpc,
+        floor,
+        grant.opening.index,
+        terms,
+        grant.request.channel_secret.0,
+        grant.request.channel_salt.0,
+        &grant.path(),
+        &custody,
+        [0; 32],
+        [0; 32],
+    )?;
+    let first = deposit::state(&pool.pool, &mut rpc)?.next_leaf_index();
+    let recipient = dreggference_sdk::dreggfi_router::draw_os_bytes::<32>().map_err(|e| format!("{e:?}"))?;
+    let package = SettlementPackage::timeout(
+        route(pool, pool.vk, recipient),
+        &witness,
+        &buyer,
+        first.into(),
+        super::tier(),
+    )?;
+    package.job.verify()?;
+    settle(&package.job, &keypair("DREGG_BUYER_PAYER")?, &dir.join("refund-book"))?;
+    let report = serde_json::json!({
+        "refunded": witness.deposit_amt, "observed_slot": slot, "first_output": first,
+    });
+    save(dir, "refund.json", &serde_json::to_vec(&report)?, false)?;
+    println!("{report}");
+    Ok(())
 }
 
 /// The operator's receipt key, which its registered identity pins.
@@ -438,8 +498,11 @@ pub(super) fn release(args: &[String]) -> Result<()> {
     let draw = || {
         dreggference_sdk::dreggfi_router::draw_os_bytes::<24>().map_err(|e| format!("{e:?}"))
     };
+    let operator = keypair("DREGG_OPERATOR_PAYER")?;
+    // An onward purchase moves no lamports; its binding names the operator's
+    // own account as the recipient.
     let (pay, pub_out, recipient) = match &onward {
-        Ok(o) => (o.amount, 0, [0; 32]),
+        Ok(o) => (o.amount, 0, operator.pubkey().to_bytes()),
         Err((to, amount)) => (0, *amount, to.to_bytes()),
     };
     let change = retained
@@ -477,7 +540,6 @@ pub(super) fn release(args: &[String]) -> Result<()> {
         reveal_pub_asset_when_zero: false,
         binding: [0; 32],
     };
-    let operator = keypair("DREGG_OPERATOR_PAYER")?;
     let ledger = Ledger::release(
         operator.pubkey().to_bytes(),
         retained.channel.0,
