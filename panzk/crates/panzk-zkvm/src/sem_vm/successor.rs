@@ -37,6 +37,9 @@ pub struct SuccessorPlan {
     runs: Vec<RunOrdinal>,
     opening: UniformPlan,
     placement: ReservedLayout,
+    /// Whether the opening is a small-table row's, whose stage-0 fibers come without the five
+    /// symbols the final polynomial fixes ([`FiberWire::Reduced`]).
+    reduced_fibers: bool,
 }
 
 impl SemVmProgram {
@@ -93,13 +96,14 @@ impl SemVmProgram {
         let plan = self.build_zk_systems_and_layout(shape, false)?;
         let runs = self.zk_query_ordinals_with_plan(stmt, shape, &plan)?;
         let slots = runs.last().ok_or_else(hidden_shape_mismatch)?.slots.end;
-        let SemOpeningPlan { plan: opening, reserved: placement, .. } =
+        let SemOpeningPlan { plan: opening, reserved: placement, wire, .. } =
             SemZkSchedule::standard(profile, false).opening_plan(&plan.layout, slots)?;
         Ok(SuccessorPlan {
             shape: shape.clone(),
             runs,
             opening,
             placement,
+            reduced_fibers: wire == FiberWire::Reduced,
         })
     }
 }
@@ -220,22 +224,29 @@ impl SuccessorPlan {
         }
         // Deduplication depends on the challenge. Check the feasible
         // range and the exact elision of one symbol per prior fiber.
+        let counts = if self.reduced_fibers {
+            // One stage, each fiber five symbols short.
+            let sent = (1usize << p.fold_schedule[0]) - 5;
+            let tree = &pcs.openings[0];
+            if stages != 1 || !tree.base_fibers.len().is_multiple_of(sent) || !tree.ext_fibers.is_empty() {
+                return Err(SemVmError::Opening("successor stage 0 fibers".into()));
+            }
+            vec![OpenedCounts { fibers: tree.base_fibers.len() / sent, siblings: tree.siblings.len() }]
+        } else {
+            OpenedCounts::of(p, pcs)
+        };
         let mut previous = 0;
-        for (i, (height, opened)) in p
-            .stage_leaf_bits()
-            .into_iter()
-            .zip(OpenedCounts::of(p, pcs))
-            .enumerate()
-        {
+        for (i, (height, opened)) in p.stage_leaf_bits().into_iter().zip(counts).enumerate() {
             let tree = &pcs.openings[i];
             let n = opened.fibers;
             let cap = if i == 0 { p.queries } else { previous };
             let width = 1usize << p.fold_schedule[i];
+            let sent = if self.reduced_fibers { width - 5 } else { width };
             if n == 0
                 || n > cap
                 || n as u64 > 1u64 << height
                 || n * width < previous
-                || tree.base_fibers.len() != if i == 0 { n * width } else { 0 }
+                || tree.base_fibers.len() != if i == 0 { n * sent } else { 0 }
                 || tree.ext_fibers.len() != if i == 0 { 0 } else { n * width - previous }
             {
                 return Err(SemVmError::Opening(format!("successor stage {i} fibers")));
