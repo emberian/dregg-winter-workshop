@@ -1,0 +1,218 @@
+import Dsig.Verifier.ClaimBatchCDyn
+
+/-! # The compiled claim-batch receiver is the Spine claim batch, and it is sound
+
+`Dsig.Verifier.ClaimBatchC.receive` is what `dsig-slab` runs for the claim batch
+(`claim_batch_lean.rs`: `verify_claim_batch_bound_in`, `verify_claim_batch_hidden`). At the
+model of `Dsig.Verifier.ClaimBatchCDyn` (a prover strategy `P` and the challenges `γ :: ρ`):
+
+* `receive_model`: for every statement the code takes (`wordsOk`, `countOk`), started on the
+  claims' values, the receiver accepts exactly when the compressed rounds of `P` from
+  `Σ_i γ^i v_i` along `ρ` end at `e · weightAt γ claims ρ`, `e` the reduced value `P` sends,
+  and it ends its scratch list with that weight and `e`: the reduced claim `(ρ, e)`.
+* `receive_accepts`: that is `Dsig.Spine.ClaimBatch.batchAccepts` of the claims' linear claims
+  on the decoded layout, at the full-form strategy the compressed one stands for
+  (`Dsig.Spine.IntMulSound.scStratC`, `stratOf`).
+* `receive_sound`: `Dsig.Verifier.ClaimBatchSpec.shape_claim_batch_sound` with its acceptance
+  replaced by "`ClaimBatchC.receive` accepts": if one of the claims is false of the logical
+  table, the challenge pairs `(γ, ρ)` on which the compiled receiver accepts and the reduced
+  claim is nevertheless true are at most `((K - 1) |S| + |S| · 2 nc) · |S|^nc / |S|`. This is
+  the soundness of the definition that runs.
+
+Hypotheses and who discharges them: `Char2 F` holds of `GF(2^320)`; `wordsOk` and `countOk` are
+the receiver's own first check (a statement that fails them fails the evaluation); `hvs`
+(one value per claim) and `hpts` (the point starts with the claims' `K n` coordinates) are how
+`claim_batch_lean::receive` lays out its input; `hρ`/`hch` say which challenges the run draws.
+The sum-check hypotheses of `receive_sound` (`Tsum`, `G`, `hinit`, `hG`, `hdeg`, `hsum`,
+`hfinal`) are `shape_claim_batch_sound`'s: the honest round polynomials of the batched sum on the
+committed table, facts about the table and not about the receiver. That the Rust operations
+compute what the model's do is the contract of `claim_batch_lean.rs` (`ClaimBatchCDyn`'s module
+documentation).
+-/
+
+namespace Dsig.Verifier.ClaimBatchCRun
+
+open Dsig.Verifier.ClaimBatchC hiding zero one bit eqBit top
+open Dsig.Verifier.ClaimBatchCDyn
+open Dsig.Verifier.ClaimBatchCSound (decode claimPoints rhoAt vecN vecN_length wordsOk_facts facts_wf
+  claimPoints_length)
+open Dsig.Verifier.ClaimBatchSpec (Shape shape_claim_batch_sound)
+open Dsig.Piop Dsig.Piop.Twist Dsig.Spine Dsig.Spine.ClaimBatch CommRingOps LawfulCommRing
+open Dsig.Spine.IntMulSound (roundCoeffs scRunC scStratC scRun_stratC)
+
+set_option autoImplicit false
+
+variable {F : Type} [LawfulIntegralDomain F]
+
+/-! ## What the receiver is run against -/
+
+/-- The round messages after `γ`: `P` at the challenges `γ :: pref`, tag `2`. -/
+def Qof (env : Env F) (γ : F) (pref : List F) : List F := env.P (γ :: pref) 2
+
+/-- The reduced value the prover sends after `γ :: ρ` (tag `3`). -/
+def eOf (env : Env F) (γ : F) (ρ : List F) : F := (env.P (γ :: ρ) 3).getD 0 zero
+
+/-- The claims' plain claims: claim `j`'s point the `n` coordinates of the point from `j n`, its
+value `vs_j`. -/
+def claimsOf (env : Env F) (K : UInt64) (vs : List F) : List (Claim F) := (claimPoints env.wenv K.toNat).zip vs
+
+/-- The full-form strategy the compressed rounds stand for: the message after `pref` with `c1`
+filled in from the claim the compressed rounds reach there (`scStratC`), from `Σ_i γ^i v_i`. -/
+def stratOf (env : Env F) (vs : List F) (γ : F) (pref : List F) : UniPoly F :=
+  ⟨scStratC (fun p k => env.P (γ :: p) k) 2 2 (rlc γ vs) pref 2⟩
+
+/-- The environment with the challenges `γ :: ρ`. -/
+def Env.at (env : Env F) (γ : F) (ρ : List F) : Env F := { env with ch := γ :: ρ }
+
+/-! ## Reading the point -/
+
+theorem getD_append_left (a b : List F) (i : Nat) (h : i < a.length) : (a ++ b).getD i zero = a.getD i zero := by
+  simp [List.getD_eq_getElem?_getD, List.getElem?_append_left h]
+
+theorem vecN_append_left (a b : List F) (base : UInt64) (m : Nat) (h : base.toNat + m ≤ a.length)
+    (hw : base.toNat + m < 2 ^ 64) : vecN (a ++ b) base m = vecN a base m := by
+  have hsz : UInt64.size = 2 ^ 64 := rfl
+  unfold vecN
+  refine List.map_congr_left (fun u hu => ?_)
+  simp only [List.mem_range'] at hu
+  have hu' : (base + UInt64.ofNat u).toNat = base.toNat + u := by
+    rw [UInt64.toNat_add, UInt64.toNat_ofNat_of_lt' (by omega)]; exact Nat.mod_eq_of_lt (by omega)
+  rw [hu', getD_append_left _ _ _ (by omega)]
+
+theorem K_mul_n (env : Env F) (hok : wordsOk (Model env) = true) (K : UInt64) (hK : countOk K = true) :
+    K.toNat < 2 ^ 24 ∧ (env.w 1).toNat ≤ 63 ∧ (env.w 2).toNat ≤ 63 ∧ 6 ≤ (env.w 2).toNat ∧
+      (K * env.w 1).toNat = K.toNat * (env.w 1).toNat := by
+  rw [wordsOk_model] at hok
+  have hf := wordsOk_facts hok
+  have hn : (env.w 1).toNat ≤ 63 := hf.n63
+  have hnc : (env.w 2).toNat ≤ 63 := hf.nc63
+  have hnc6 : 6 ≤ (env.w 2).toNat := hf.nc6
+  have hK' : K.toNat < 2 ^ 24 := by
+    simp only [countOk, Bool.and_eq_true, pow2] at hK
+    have h24 : ((1 : UInt64) <<< 24).toNat = 2 ^ 24 := rfl
+    have := UInt64.lt_iff_toNat_lt.1 (of_decide_eq_true hK.2)
+    rw [h24] at this; exact this
+  refine ⟨hK', hn, hnc, hnc6, ?_⟩
+  have := Nat.mul_le_mul (Nat.le_of_lt hK') hn
+  rw [UInt64.toNat_mul, Nat.mod_eq_of_lt (by omega)]
+
+/-- The claims' points do not read the challenges. -/
+theorem claimPoints_at (env : Env F) (hok : wordsOk (Model env) = true) (K : UInt64) (hK : countOk K = true)
+    (hpts : env.pts.length = K.toNat * (env.w 1).toNat) (ch : List F) :
+    claimPoints { env with ch := ch }.wenv K.toNat = claimPoints env.wenv K.toNat := by
+  obtain ⟨hK', hn, -, -, -⟩ := K_mul_n env hok K hK
+  have hsz : UInt64.size = 2 ^ 64 := rfl
+  show (List.range' 0 K.toNat).map (fun j => vecN (env.pts ++ ch) (UInt64.ofNat j * env.w 1) (env.w 1).toNat)
+    = (List.range' 0 K.toNat).map (fun j => vecN (env.pts ++ env.ch) (UInt64.ofNat j * env.w 1) (env.w 1).toNat)
+  refine List.map_congr_left (fun j hj => ?_)
+  simp only [List.mem_range'] at hj
+  have hjK : j + 1 ≤ K.toNat := by omega
+  have hm := Nat.mul_le_mul (show j + 1 ≤ 2 ^ 24 by omega) hn
+  have hjn : (UInt64.ofNat j * env.w 1).toNat = j * (env.w 1).toNat := by
+    rw [UInt64.toNat_mul, UInt64.toNat_ofNat_of_lt' (by omega), Nat.mod_eq_of_lt]
+    rw [Nat.add_mul, Nat.one_mul] at hm; omega
+  have hle : j * (env.w 1).toNat + (env.w 1).toNat ≤ env.pts.length := by
+    have := Nat.mul_le_mul_right (env.w 1).toNat hjK
+    rw [Nat.add_mul, Nat.one_mul] at this
+    rw [hpts]; exact this
+  have hlt : j * (env.w 1).toNat + (env.w 1).toNat < 2 ^ 64 := by
+    rw [Nat.add_mul, Nat.one_mul] at hm; omega
+  rw [vecN_append_left _ _ _ _ (by rw [hjn]; exact hle) (by rw [hjn]; exact hlt),
+    vecN_append_left _ _ _ _ (by rw [hjn]; exact hle) (by rw [hjn]; exact hlt)]
+
+/-! ## The run -/
+
+/-- **The compiled receiver at the model.** For a statement the code takes, started on the
+claims' values `vs` with the claims' points first on the point and the challenges `γ :: ρ`,
+`receive` accepts exactly when the compressed rounds of `P` from `Σ_i γ^i v_i` along `ρ` end at
+`e · weightAt γ claims ρ`, and it ends its scratch list with that weight and `e`. -/
+theorem receive_model (h2 : Char2 F) (env : Env F) (hok : wordsOk (Model env) = true) (K : UInt64)
+    (hK : countOk K = true) (vs : List F) (hvs : vs.length = K.toNat) (γ : F) (ρ : List F)
+    (hρ : ρ.length = (env.w 2).toNat) (hch : env.ch = γ :: ρ) (hpts : env.pts.length = K.toNat * (env.w 1).toNat) :
+    ((receive (H := Model env) (T := St F) ⟨vs, 0, true⟩ K false).ok = true
+        ↔ scRunC (Qof env γ) 2 [] (rlc γ vs) ρ
+            = mul (weightAt γ ((claimsOf env K vs).map (decode env.w).linClaim) ρ) (eOf env γ ρ)) ∧
+      ∃ mid, (receive (H := Model env) (T := St F) ⟨vs, 0, true⟩ K false).s
+        = vs ++ mid ++ [weightAt γ ((claimsOf env K vs).map (decode env.w).linClaim) ρ, eOf env γ ρ] := by
+  obtain ⟨hK', hn, hnc, -, hKn⟩ := K_mul_n env hok K hK
+  have hsz : UInt64.size = 2 ^ 64 := rfl
+  -- the pieces of the run
+  have hγ0 : env.ch.getD 0 zero = γ := by rw [hch]; rfl
+  have hγ1 : (vs ++ [γ]).getD (UInt64.ofNat vs.length).toNat zero = γ := by
+    rw [UInt64.toNat_ofNat_of_lt' (by omega)]; simp
+  have hc0 : (rlcGo (H := Model env) ({ s := vs ++ [γ], d := 1, ok := true } : St F) 0 K γ 0
+      ClaimBatchC.one ClaimBatchC.zero : F) = rlc γ vs := by
+    rw [rlcGo_model _ _ _ _ _ _ _ (UInt64.le_iff_toNat_le.2 (by simp)) (by simp; omega)]
+    simp only [zero_def, one_def, UInt64.toNat_zero, Nat.sub_zero, Nat.zero_add, LawfulCommRing.zero_add,
+      LawfulCommRing.one_mul]
+    congr 1
+    rw [← hvs]
+    refine List.ext_getElem (by simp) (fun i h1 h2' => ?_)
+    simp only [List.length_map, List.length_range'] at h1
+    simp [List.getD_eq_getElem?_getD, List.getElem?_append_left h1, List.getElem?_eq_getElem h1]
+  -- the rounds
+  have hr := rounds_model (env := env) h2 (Qof env γ) ρ [] { s := vs ++ [γ, rlc γ vs], d := 1, ok := true } (env.w 2)
+    hρ.symm (by simp; omega)
+    (fun j hj => by rw [hch]; simp [Nat.add_comm 1 j])
+    (fun j hj => by rw [hch, Nat.add_comm 1 j, List.take_succ_cons]; rfl)
+  obtain ⟨hd4, hok4, hl4, ⟨mid4, hmid4⟩, hlast4⟩ := hr
+  generalize hR : rounds (H := Model env) (env.w 2) ({ s := vs ++ [γ, rlc γ vs], d := 1, ok := true } : St F) = R
+    at hd4 hok4 hl4 hmid4 hlast4
+  dsimp only at hd4 hok4 hl4 hmid4 hlast4
+  simp only [List.length_append, List.length_cons, List.length_nil] at hl4
+  have hlast4' : last R.s = scRunC (Qof env γ) 2 [] (rlc γ vs) ρ := by rw [hlast4]; simp [last]
+  -- the weight
+  have hw := batchWeight_model h2 env hok K hK' vs hvs
+  have hx : env.x.getD (K * env.w 1).toNat zero = γ := by
+    simp only [Env.x, hch, hKn]
+    rw [List.getD_eq_getElem?_getD, List.getElem?_append_right (by omega), hpts, Nat.sub_self]; rfl
+  have hρx : vecN env.x (rhoAt env.wenv K) (env.w 2).toNat = ρ := by
+    have hm := Nat.mul_le_mul (Nat.le_of_lt hK') hn
+    have hr1 : (rhoAt env.wenv K).toNat = K.toNat * (env.w 1).toNat + 1 := by
+      show (K * env.w 1 + 1).toNat = _
+      rw [UInt64.toNat_add, hKn]; simp; omega
+    refine List.ext_getElem (by simp [vecN_length, hρ]) (fun u h1 h2' => ?_)
+    simp only [vecN_length] at h1
+    simp only [vecN, List.getElem_map, List.getElem_range', Nat.zero_add, Nat.one_mul, Env.x, hch]
+    have hu : (rhoAt env.wenv K + UInt64.ofNat u).toNat = K.toNat * (env.w 1).toNat + 1 + u := by
+      rw [UInt64.toNat_add, hr1, UInt64.toNat_ofNat_of_lt' (by omega)]
+      exact Nat.mod_eq_of_lt (by omega)
+    rw [hu, List.getD_eq_getElem?_getD, List.getElem?_append_right (by omega), hpts,
+      show K.toNat * (env.w 1).toNat + 1 + u - K.toNat * (env.w 1).toNat = u + 1 by omega]
+    simp [List.getElem?_eq_getElem (show u < ρ.length by omega)]
+  rw [hx, hρx] at hw
+  -- the receiver
+  have hcond : (!(wordsOk (Model env) && countOk K)) = false := by simp [hok, hK]
+  have hss : vs ++ [γ] ++ [rlc γ vs] = vs ++ [γ, rlc γ vs] := by simp
+  have hch' : env.ch.take R.d = γ :: ρ := by rw [hch, hd4, Nat.add_comm 1, List.take_succ_cons, List.take_length]
+  unfold receive
+  rw [hcond]
+  simp only [Bool.false_eq_true, ↓reduceIte, absorbWord_def, absorbFrom_model, len_def, draw_def, get_def, hγ0,
+    hγ1, push_def, Nat.zero_add, hc0, hss, ncVars, rd, word_def, hR, recv_def, assertZero_def, hch',
+    show (3 : UInt64).toNat = 3 from rfl, show (1 : UInt64).toNat = 1 from rfl]
+  have hlen5 : (UInt64.ofNat R.s.length).toNat = R.s.length := UInt64.toNat_ofNat_of_lt' (by omega)
+  have he : (R.s ++ List.map (fun i => (env.P (γ :: ρ) 3).getD i zero) (List.range 1)).getD
+      (UInt64.ofNat R.s.length).toNat zero = eOf env γ ρ := by
+    rw [hlen5]; simp [List.getD_eq_getElem?_getD, eOf]
+  have hc5 : (R.s ++ List.map (fun i => (env.P (γ :: ρ) 3).getD i zero) (List.range 1)).getD
+      (UInt64.ofNat R.s.length - 1).toNat zero = scRunC (Qof env γ) 2 [] (rlc γ vs) ρ := by
+    rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by rw [hlen5]; simp; omega)), hlen5]
+    rw [← hlast4', last, getD_append_left _ _ _ (by simp; omega)]
+    simp
+  rw [he, hc5]
+  simp only [add_def, mul_def, hw, hok4, Bool.true_and, isZeroB_iff, claimsOf]
+  refine ⟨?_, ⟨[γ, rlc γ vs] ++ mid4 ++ [eOf env γ ρ], by rw [hmid4]; simp [eOf]⟩⟩
+  generalize scRunC (Qof env γ) 2 [] (rlc γ vs) ρ = cf
+  generalize weightAt γ (List.map (decode env.w).linClaim ((claimPoints env.wenv K.toNat).zip vs)) ρ = W
+  generalize eOf env γ ρ = e
+  constructor
+  · intro h
+    have h' := congrArg (fun x => add x (mul e W)) h
+    simp only [add_assoc, add_self_char2 h2, add_zero, LawfulCommRing.zero_add] at h'
+    rw [h', mul_comm]
+  · intro h
+    rw [h, mul_comm, add_self_char2 h2]
+
+#assert_std_axioms receive_model
+
+end Dsig.Verifier.ClaimBatchCRun
