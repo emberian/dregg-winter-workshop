@@ -458,7 +458,7 @@ fn measure_bls_rate() {
 /// fast certificate carries one aggregate (notarize, 80% of stake), a slow one two (notarize and
 /// finalize, 60% each). `ALPENGLOW_N` voters (default 644, epoch 1117's rank map: the snapshot's
 /// epoch stakes in `consensus/helius/mainnet/block-482658310.footer.solcap`; the real certificate is
-/// `bls12381::tests::bls_receivers_check_a_mainnet_alpenglow_certificate`), read from the first copies of
+/// `bls12381::tests::bls_receivers_check_mainnet_alpenglow_certificates_on_one_epoch`), read from the first copies of
 /// `circuits/bls_keys_1000.wit` and `bls_cert_1000.wit` (the cost does not depend on which keys or
 /// bits); each proof is proved twice, the first time with the domains still to build.
 #[test]
