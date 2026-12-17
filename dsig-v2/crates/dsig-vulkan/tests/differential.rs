@@ -551,6 +551,69 @@ fn dense_session_on_words_has_the_cpu_messages() {
     }
 }
 
+/// A session whose `w` the device builds from streams (blocks of `2^11` entries, streams over
+/// several blocks, partial last rows) and points (repeated indices, a run at one index) has the
+/// messages of the same table built on the host.
+#[test]
+fn dense_session_on_streams_and_points_has_the_cpu_messages() {
+    use dsig_binfield::poly::{WordBitMap, fold};
+    use dsig_binfield::{BinExt, GF2_64};
+    use dsig_vulkan::sumcheck::{GpuDenseSumcheck, WeightStreams};
+
+    let Some(dev) = gpu("dense_session_on_streams_and_points") else { return };
+    if !dev.info().has_subgroup_size_control_32 {
+        eprintln!("dense_session_on_streams_and_points: skipped (no subgroup size 32 control)");
+        return;
+    }
+    let mut rng = SplitMix64::new(0x5EA7_2B01_u64);
+    let mut rand_ext = |rng: &mut SplitMix64| BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())));
+    for log_n in [13usize, 18] {
+        let n = 1usize << log_n;
+        let block = 1usize << 11;
+        // (base, count, step_log): one over every block, unaligned and partial ones, a one-entry one.
+        let shapes = [(0usize, n, 4u32), (37, 5000, 3), (n - 300, 300, 3), (4096, 1, 0), (100, 2048, 10)];
+        let (mut desc, mut tables) = (Vec::new(), Vec::new());
+        let mut per_block = vec![Vec::new(); n / block];
+        for (id, &(base, count, step_log)) in shapes.iter().enumerate() {
+            let lo_at = tables.len();
+            tables.extend((0..1usize << step_log).map(|_| rand_ext(&mut rng)));
+            let s_at = tables.len();
+            tables.extend((0..count.div_ceil(1 << step_log)).map(|_| rand_ext(&mut rng)));
+            desc.extend([base, count, step_log as usize, lo_at, s_at, 0].map(|x| x as u32));
+            for ids in &mut per_block[base / block..(base + count).div_ceil(block)] {
+                ids.push(id as u32);
+            }
+        }
+        let mut routes = Vec::new();
+        let mut at = 0u32;
+        for ids in &per_block {
+            routes.push(at);
+            at += ids.len() as u32;
+        }
+        routes.push(at);
+        routes.extend(per_block.into_iter().flatten());
+        let mut points: Vec<u32> = (0..3000).map(|_| (rng.next_u64() % n as u64) as u32).collect();
+        points.extend([7, 7, 7, (n - 1) as u32, 7]);
+        let point_values: Vec<BinExt> = points.iter().map(|_| rand_ext(&mut rng)).collect();
+        let streams = WeightStreams { desc, routes, tables, block_log: 11, blocks: (n / block) as u32, points, point_values };
+        let eq6: [BinExt; 64] = core::array::from_fn(|_| rand_ext(&mut rng));
+        let words: Vec<u64> = (0..n).map(|i| if i % 3 == 0 { 0 } else { rng.next_u64() }).collect();
+        let map = WordBitMap::new(&eq6);
+        let mut m_cpu: Vec<BinExt> = words.iter().map(|&x| map.eval(x)).collect();
+        let mut w_cpu = streams.to_vec(n);
+        let mut session = GpuDenseSumcheck::start_c02_streams_with_threshold(&dev, &streams, &words, &eq6, 1024).unwrap();
+        for round in 0..log_n {
+            let [c0, _, c2] = session.round_pair_products().unwrap();
+            assert_eq!([c0, c2], dsig_binfield::ext::pair_products_c02(&w_cpu, &m_cpu), "log_n={log_n} round={round}");
+            let r = rand_ext(&mut rng);
+            session.bind_checked(r).unwrap();
+            w_cpu = fold(&w_cpu, r);
+            m_cpu = fold(&m_cpu, r);
+        }
+        assert_eq!(session.final_wm(), Some((w_cpu[0], m_cpu[0])), "final log_n={log_n}");
+    }
+}
+
 #[test]
 fn zerocheck_rounds_on_the_gpu_have_the_cpu_sums() {
     use dsig_binfield::poly::{WordBitMap, eq_table, fold};

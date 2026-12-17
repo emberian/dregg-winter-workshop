@@ -7,18 +7,24 @@
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_shader_subgroup_vote : require
 
-// The claim batch's word weights K'(y) = sum over streams t covering y of
-//   s_t[(y - base_t) >> step_log_t] * lo_t[(y - base_t) & (2^step_log_t - 1)]
-// (dsig_slab::claim_batch: each stream is a term's support [base, base + count) with its
-// StreamingEq low table lo and block scales s = coef * block_scale), bit-identical to the CPU's
-// mul_add_slice per block. Entries are gathered, never scattered: entry y reads the streams routed
-// to its block of 2^block_log entries.
+// A table sum-check's weights w (dsig_slab::quad::SparseWeights: the claim batch's K',
+// UnifiedStepCo's table weights), in two dispatches.
 //
+// Mode 0, streams: w(y) = sum over streams t covering y of
+//   s_t[(y - base_t) >> step_log_t] * lo_t[(y - base_t) & (2^step_log_t - 1)]
+// (each stream a support [base, base + count) with a low table lo and block scales s),
+// bit-identical to the CPU's mul_add_slice per block. Entries are gathered, never scattered:
+// entry y reads the streams routed to its block of 2^block_log entries, and w is written whole.
 // Bindings: 0 desc (6 uint a stream: base, count, step_log, lo_at, s_at, 0),
 //           1 routes (n_blocks + 1 offsets, then the stream ids of each block),
 //           2 tables (BinExt: every stream's lo table and block scales),
-//           3 w (BinExt, n entries; written whole).
-// Push: n, block_log, n_blocks.
+//           3 w (BinExt, n entries).
+// Push: n, block_log, n_blocks, 0.
+//
+// Mode 1, points: w[points[k]] ^= values[k], one 32-bit limb an invocation by atomicXor (XOR
+// commutes, so repeated indices give the same bits in any order).
+// Bindings: 0 points (uint), 1 unused, 2 values (BinExt), 3 w.
+// Push: 10 * point count, 0, 0, 1.
 
 #include "include/binext_bitsliced.glsl"
 
@@ -27,13 +33,13 @@ layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 layout(std430, set = 0, binding = 0) readonly buffer BufDesc { uint desc[]; };
 layout(std430, set = 0, binding = 1) readonly buffer BufRoutes { uint routes[]; };
 layout(std430, set = 0, binding = 2) readonly buffer BufTables { uint tables[]; };
-layout(std430, set = 0, binding = 3) writeonly buffer BufW { uint w_out[]; };
+layout(std430, set = 0, binding = 3) buffer BufW { uint w_out[]; };
 
 layout(push_constant) uniform Push {
     uint n;
     uint block_log;
     uint n_blocks;
-    uint unused;
+    uint mode;
 } pc;
 
 void load_table(uint idx, bool live, out uint lo[5], out uint hi[5]) {
@@ -44,7 +50,19 @@ void load_table(uint idx, bool live, out uint lo[5], out uint hi[5]) {
     }
 }
 
+void scatter_points() {
+    uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    for (uint i = gl_GlobalInvocationID.x; i < pc.n; i += stride) {
+        uint limb = i % 10u;
+        atomicXor(w_out[desc[i / 10u] * 10u + limb], tables[i]);
+    }
+}
+
 void main() {
+    if (pc.mode == 1u) {
+        scatter_points();
+        return;
+    }
     uint lid = gl_SubgroupInvocationID;
     uint sg_global = gl_WorkGroupID.x * 4u + (gl_LocalInvocationID.x >> 5u);
     uint sg_stride = gl_NumWorkGroups.x * 4u;

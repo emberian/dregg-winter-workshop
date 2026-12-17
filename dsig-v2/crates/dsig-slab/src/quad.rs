@@ -16,6 +16,132 @@ use crate::hidden::Tx;
 /// Tables from this length split a round's products across the pool.
 const PAR_MIN: usize = 1 << 12;
 
+/// A sum-check's weight table `w` of `n` entries, mostly zero, kept as what was added to it:
+/// streams (a support `[base, base + count)` adding `s[j] lo[i]` at `base + j |lo| + i`, the
+/// claim batch's terms, equality tables of prior claims, grids of rows by words) and points
+/// (one value at one entry). The GPU builds `w` from them in VRAM
+/// ([`dsig_vulkan::sumcheck::WeightStreams`]); the CPU writes it once into an arena buffer
+/// ([`Self::dense`]). Either way the same field values: each entry is the XOR of the same
+/// products.
+pub struct SparseWeights {
+    n: usize,
+    /// `(base, count, step_log, lo_at, s_at)`, the tables at `lo_at` and `s_at` in `tables`.
+    streams: Vec<(usize, usize, u32, usize, usize)>,
+    tables: Vec<BinExt>,
+    points: Vec<u32>,
+    values: Vec<BinExt>,
+}
+
+impl SparseWeights {
+    /// The zero table of `n` entries.
+    pub fn new(n: usize) -> Self {
+        assert!(n <= u32::MAX as usize, "SparseWeights indexes entries by u32");
+        Self { n, streams: Vec::new(), tables: Vec::new(), points: Vec::new(), values: Vec::new() }
+    }
+
+    pub fn len(&self) -> usize {
+        self.n
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+
+    /// Add `s[j] lo[i]` at `base + j lo.len() + i` for every `j lo.len() + i < count`
+    /// (`lo.len()` a power of two; `s` holds at least `count / lo.len()` rounded up scales).
+    pub fn stream(&mut self, base: usize, count: usize, lo: &[BinExt], s: impl IntoIterator<Item = BinExt>) {
+        assert!(lo.len().is_power_of_two(), "a stream's low table has a power-of-two length");
+        assert!(base + count <= self.n, "stream [{base}, {}) past {} entries", base + count, self.n);
+        if count == 0 {
+            return;
+        }
+        let lo_at = self.tables.len();
+        self.tables.extend_from_slice(lo);
+        let s_at = self.tables.len();
+        self.tables.extend(s.into_iter().take(count.div_ceil(lo.len())));
+        assert_eq!(self.tables.len() - s_at, count.div_ceil(lo.len()), "a stream's block scales cover its count");
+        self.streams.push((base, count, lo.len().trailing_zeros(), lo_at, s_at));
+    }
+
+    /// Add `v` at entry `i`; a run of points at one entry is kept as one.
+    pub fn point(&mut self, i: usize, v: BinExt) {
+        debug_assert!(i < self.n);
+        if v == BinExt::ZERO {
+            return;
+        }
+        if self.points.last() == Some(&(i as u32)) {
+            *self.values.last_mut().expect("a value per point") ^= v;
+        } else {
+            self.points.push(i as u32);
+            self.values.push(v);
+        }
+    }
+
+    /// The streams and points: `(streams, table entries, points)`.
+    pub fn counts(&self) -> (usize, usize, usize) {
+        (self.streams.len(), self.tables.len(), self.points.len())
+    }
+
+    /// The table, written once by the workers into an arena buffer: each chunk applies the streams
+    /// that meet it, then the points are added.
+    pub fn dense(&self) -> dsig_field::arena::Buf<BinExt> {
+        let mut w = dsig_field::arena::fill(self.n, BinExt::ZERO, 1 << 14, |off, part| {
+            let end = off + part.len();
+            for &(base, count, step_log, lo_at, s_at) in &self.streams {
+                let (from, to) = (base.max(off), (base + count).min(end));
+                let step = 1usize << step_log;
+                let mut at = from;
+                while at < to {
+                    let rel = at - base;
+                    let (j, i) = (rel >> step_log, rel & (step - 1));
+                    let len = (step - i).min(to - at);
+                    let sj = self.tables[s_at + j];
+                    if sj != BinExt::ZERO {
+                        dsig_binfield::ext::mul_add_slice(sj, &self.tables[lo_at + i..lo_at + i + len], &mut part[at - off..at - off + len]);
+                    }
+                    at += len;
+                }
+            }
+        });
+        for (&i, &v) in self.points.iter().zip(&self.values) {
+            w[i as usize] ^= v;
+        }
+        w
+    }
+
+    /// The streams routed to blocks of `min(2^11, n)` entries, and the points, for the device.
+    #[cfg(feature = "vulkan")]
+    pub fn into_device(self) -> dsig_vulkan::sumcheck::WeightStreams {
+        let block = (1usize << 11).min(self.n);
+        let blocks = self.n / block;
+        let mut desc = Vec::with_capacity(6 * self.streams.len());
+        let mut per_block: Vec<Vec<u32>> = vec![Vec::new(); blocks];
+        for (id, &(base, count, step_log, lo_at, s_at)) in self.streams.iter().enumerate() {
+            desc.extend([base, count, step_log as usize, lo_at, s_at, 0].map(|x| x as u32));
+            for ids in &mut per_block[base / block..(base + count).div_ceil(block)] {
+                ids.push(id as u32);
+            }
+        }
+        let mut routes = Vec::with_capacity(blocks + 1);
+        let mut at = 0u32;
+        for ids in &per_block {
+            routes.push(at);
+            at += ids.len() as u32;
+        }
+        routes.push(at);
+        routes.extend(per_block.into_iter().flatten());
+        dsig_vulkan::sumcheck::WeightStreams {
+            desc,
+            routes,
+            tables: self.tables,
+            block_log: block.trailing_zeros(),
+            blocks: blocks as u32,
+            points: self.points,
+            point_values: self.values,
+        }
+    }
+}
+
 /// The message of one round on the CPU.
 fn message(w: &[BinExt], m: &[BinExt]) -> [BinExt; 2] {
     if w.len() >= PAR_MIN {
@@ -38,7 +164,7 @@ pub fn c02_rounds(w: Vec<BinExt>, m: Vec<BinExt>, mut round: impl FnMut([BinExt;
         Ok(at_point) => return at_point,
         Err(rest) => rest,
     };
-    cpu_rounds(w, m, vars, &mut round)
+    cpu_rounds(&w, &m, vars, &mut round)
 }
 
 /// The rounds on the device when a GPU backend applies; otherwise, or after an automatic
@@ -135,7 +261,7 @@ pub fn c02_rounds_on_words(w: Vec<BinExt>, words: &[u64], eq6: &[BinExt; 64], mu
                     w = fold(&w, r);
                     m = fold(&m, r);
                 }
-                cpu_rounds(w, m, vars - start, &mut round)
+                cpu_rounds(&w, &m, vars - start, &mut round)
             }
         };
     }
@@ -164,7 +290,7 @@ pub(crate) fn gpu_rounds_on_streams(
                 w = fold(&w, r);
                 m = fold(&m, r);
             }
-            cpu_rounds(w, m, vars - start, &mut round)
+            cpu_rounds(&w, &m, vars - start, &mut round)
         }
     })
 }
@@ -173,6 +299,47 @@ pub(crate) fn gpu_rounds_on_streams(
 fn word_values(words: &[u64], eq6: &[BinExt; 64]) -> Vec<BinExt> {
     let map = WordBitMap::new(eq6);
     dsig_field::par::map_range(words.len(), 1024, |i| map.eval(words[i]))
+}
+
+/// [`c02_rounds_on_words`] with `w` given as [`SparseWeights`]: on the GPU the device builds `w`
+/// from them, on the CPU they are written once into an arena buffer.
+pub fn c02_rounds_on_weights(w: SparseWeights, words: &[u64], eq6: &[BinExt; 64], mut round: impl FnMut([BinExt; 2]) -> BinExt) -> (BinExt, BinExt) {
+    assert_eq!(w.len(), words.len());
+    assert!(w.len().is_power_of_two());
+    if crate::slab::trace_enabled() {
+        let (streams, entries, points) = w.counts();
+        eprintln!("sparse weights: {streams} streams ({entries} table entries), {points} points, {} entries", w.len());
+    }
+    #[cfg(feature = "vulkan")]
+    let w = {
+        let mut w = Some(w);
+        if let Some(at_point) = gpu_rounds_on_streams(|| w.take().expect("weights").into_device(), words, eq6, &mut round) {
+            return at_point;
+        }
+        w.expect("weights kept when no GPU backend applies")
+    };
+    let vars = words.len().trailing_zeros() as usize;
+    cpu_rounds(&w.dense(), &word_values(words, eq6), vars, &mut round)
+}
+
+/// [`c02_rounds_on_weights`] sending each message on `tx` under `label`, appending the rounds as
+/// sent and the challenges to `rounds` and `point`; returns `m` at the point.
+pub fn prove_c02_rounds_on_weights(
+    w: SparseWeights,
+    words: &[u64],
+    eq6: &[BinExt; 64],
+    label: &[u8],
+    tx: &mut Tx<'_>,
+    rounds: &mut Vec<[BinExt; 2]>,
+    point: &mut Vec<BinExt>,
+) -> BinExt {
+    c02_rounds_on_weights(w, words, eq6, |msg| {
+        rounds.push(tx.send_pair(label, msg));
+        let r = tx.draw_challenge();
+        point.push(r);
+        r
+    })
+    .1
 }
 
 /// [`c02_rounds_on_words`] sending each message on `tx` under `label`, appending the rounds as
@@ -195,8 +362,13 @@ pub fn prove_c02_rounds_on_words(
     .1
 }
 
-fn cpu_rounds(mut w: Vec<BinExt>, mut m: Vec<BinExt>, rounds: usize, round: &mut impl FnMut([BinExt; 2]) -> BinExt) -> (BinExt, BinExt) {
-    for _ in 0..rounds {
+fn cpu_rounds(w: &[BinExt], m: &[BinExt], rounds: usize, round: &mut impl FnMut([BinExt; 2]) -> BinExt) -> (BinExt, BinExt) {
+    if rounds == 0 {
+        return (w[0], m[0]);
+    }
+    let r = round(message(w, m));
+    let (mut w, mut m) = (fold(w, r), fold(m, r));
+    for _ in 1..rounds {
         let r = round(message(&w, &m));
         w = fold(&w, r);
         m = fold(&m, r);
