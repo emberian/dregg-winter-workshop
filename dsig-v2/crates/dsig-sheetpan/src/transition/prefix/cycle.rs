@@ -6,7 +6,6 @@ use super::super::{
     work::{Digest, Program, Start},
 };
 use super::*;
-use crate::structured::{RowBinExtTerm as Term, StructWordLin as W, StructWordRegion};
 use crate::transcript_tape::SqueezeDstSpan;
 use crate::unified::Powers;
 use dsig_binfield::{BinExt as E, GF2_64, pcs::forest};
@@ -558,23 +557,26 @@ pub(super) fn publish(
     let keep = base + form.head() - 5;
     spec.dynamic_positions.truncate(keep);
     public.truncate(keep);
-    let counter = key
-        .layout
-        .word_range(key.layout.id("counter").unwrap())
-        .start;
+    let counter = key.layout.id("counter").unwrap();
     // The key's own kind is a constant of its gate. A child's kind stays
-    // linked to the gate and is no longer published.
-    spec.dynamic_positions[base] = counter + gate.kind_word();
+    // linked to the gate and is no longer published. The statement's kind,
+    // size and carry words are `Dsig.Sheetpan.Line.Publish`
+    // (`LineSound.published`).
+    static PUBLISH: std::sync::OnceLock<Result<crate::lean_piece::Template, String>> =
+        std::sync::OnceLock::new();
+    let ps = [base, gate.kind_word(), gate.new_word(), form.head(), WIDTH].map(|x| x as u64);
+    crate::lean_piece::install_with(
+        &PUBLISH,
+        crate::lean_piece::LINE_PUBLISH,
+        &ps,
+        &key.layout,
+        &[counter, line],
+        &mut a.words,
+        spec,
+    )?;
+    let at = key.layout.word_range(counter).start + gate.new_word();
     public[base] = gate.kind();
-    for i in 0..5 {
-        spec.dynamic_positions.push(counter + gate.new_word() + i);
-        public.push(a.words[counter + gate.new_word() + i]);
-    }
-    let start = key.layout.word_range(line).start + gate::OUT_WORD;
-    for i in 0..WIDTH {
-        spec.dynamic_positions
-            .extend(start + i * 8..start + i * 8 + 5);
-    }
+    public.extend_from_slice(&a.words[at..at + 5]);
     encode(public, &out);
     spec.validate(&key.layout).map_err(reason)
 }
@@ -647,9 +649,10 @@ pub(super) fn prepare<'a>(
         fresh[j] = read(inputs, slot);
     }
     let taps = indices(q, s);
-    let mut reg = RowBinExtRegion::new(line, gate::VARS - 9, 0);
-    reg.tail_lane_end = 0;
-    let f = gate::FRESH_WORD / 8;
+    // The fresh point past the queried coordinates: three Frobenius
+    // ladders of the tapped coordinates, zeros up to them, and the
+    // selector coordinates, the bits of the child's kind as the gate's
+    // selector words with four zero limbs (a chain has the low one).
     for (tap, start, bits) in [
         (taps[0], taps_at, 7),
         (taps[1], taps_at + 7, 15),
@@ -659,64 +662,56 @@ pub(super) fn prepare<'a>(
         for i in 0..bits {
             v = v.square();
             fresh[start + i] = v;
-            reg.push_lin(
-                f + start + i,
-                1,
-                L::same(0).with_term(Term::fixed(0, (i + 1) as u16, (f + tap) as u32)),
-            );
         }
     }
-    if q.len() < taps_at {
-        reg.push_lin(f + q.len(), taps_at - q.len(), L::same(0));
-    }
-    spec.binext_regions.push(reg);
-    // The selector coordinates are the gate's selector words as field
-    // elements: one word each, the other four limbs zero.
-    // They are the two bits of the child's kind. A chain has the low one.
     let lo = form.lo();
     fresh[lo] = E::from_bit(kind & 1 == 1);
-    let mut selectors = vec![(slot.lo, (f + lo) * 8)];
-    if let (Some(hi), Some(word)) = (form.hi(), slot.hi) {
-        fresh[hi] = E::from_bit((kind >> 1) & 1 == 1);
-        selectors.push((word, (f + hi) * 8));
-    }
-    let mut flag = StructWordRegion::new(line, gate::VARS - 9, 3);
-    for w in 1..5 {
-        flag.push_xor(f + lo, selectors.len(), W::same(w));
-    }
-    spec.word_regions.push(flag);
-    copy(spec, counter, line, &selectors);
-    let mut pairs = vec![(uni::compact_pin_word(base), slot.kind)];
-    for i in 0..7 {
-        pairs.push((uni::compact_pin_word(base + 1 + i), ck::STEP_WORD + i));
-    }
-    if let (Some(join), Some(shared)) = (ck_gate.join_word(), ck_gate.shared_word()) {
-        for i in 0..7 {
-            pairs.push((uni::compact_pin_word(base + 8 + i), join + i));
+    let tree = match (form.hi(), slot.hi, ck_gate.join_word(), ck_gate.shared_word()) {
+        (Some(hi), Some(word), Some(join), Some(shared)) => {
+            fresh[hi] = E::from_bit((kind >> 1) & 1 == 1);
+            Some([word, hi, join, shared])
         }
-        for i in 0..7 {
-            pairs.push((uni::compact_pin_word(base + 15 + i), shared + i));
-        }
-    }
-    for i in 0..5 {
-        pairs.push((uni::compact_pin_word(base + head - 5 + i), slot.old + i));
-    }
-    copy(spec, main, counter, &pairs);
-    pairs.clear();
-    for j in 0..WIDTH {
-        for limb in 0..5 {
-            pairs.push((
-                uni::compact_pin_word(base + head + j * 5 + limb),
-                gate::OLD_WORD + 8 * j + limb,
-            ));
-        }
-    }
-    for (j, slot) in q.slots.iter().enumerate() {
-        for limb in 0..5 {
-            pairs.push((8 * slot + limb, gate::FRESH_WORD + 8 * j + limb));
-        }
-    }
-    copy(spec, main, line, &pairs);
+        (None, None, None, None) => None,
+        _ => return Err("cycle gate and form disagree".into()),
+    };
+    let [hi_slot, hi, join, shared] = tree.unwrap_or([0; 4]);
+    // `Dsig.Sheetpan.Line.Bind`: the ladders, the selectors, the child's
+    // kind, carried digests and size into the gate, its carried claim and
+    // queried coordinates into the fold (`LineSound.bound`, `flagged`,
+    // `ladders`).
+    let mut ps = vec![
+        uni::PIN_WORD,
+        base,
+        head,
+        WIDTH,
+        tree.is_some() as usize,
+        slot.kind,
+        slot.old,
+        slot.lo,
+        hi_slot,
+        lo,
+        hi,
+        ck::STEP_WORD,
+        join,
+        shared,
+        taps_at,
+        taps[0],
+        taps[1],
+        taps[2],
+        q.len(),
+    ];
+    ps.extend(q.slots.iter().copied());
+    static BIND: std::sync::OnceLock<Result<crate::lean_piece::Template, String>> = std::sync::OnceLock::new();
+    let ps: Vec<u64> = ps.into_iter().map(|x| x as u64).collect();
+    crate::lean_piece::install_with(
+        &BIND,
+        crate::lean_piece::LINE_BIND,
+        &ps,
+        layout,
+        &[main, counter, line],
+        words,
+        spec,
+    )?;
     let [a, w] = if registration {
         [E::ZERO; 2]
     } else {
@@ -735,17 +730,19 @@ pub(super) fn prepare<'a>(
         )?
     };
     let correction = pin_gate::finish(layout, main, pin, s, pins.len(), a, words, spec)?;
-    for (src, from, to) in [
-        (pin, pin_gate::STATIC_WORD, gate::CORRECTION_WORD),
-        (weights, claims::WEIGHT_WORD, gate::WEIGHT_WORD),
-    ] {
-        copy(
-            spec,
-            src,
-            line,
-            &(0..5).map(|i| (from + i, to + i)).collect::<Vec<_>>(),
-        );
-    }
+    // `Dsig.Sheetpan.Line.Answers`: the proposed correction and weight are
+    // the child verifier's (`LineSound.answered`).
+    static ANSWERS: std::sync::OnceLock<Result<crate::lean_piece::Template, String>> =
+        std::sync::OnceLock::new();
+    crate::lean_piece::install_with(
+        &ANSWERS,
+        crate::lean_piece::LINE_ANSWERS,
+        &[pin_gate::STATIC_WORD as u64, claims::WEIGHT_WORD as u64],
+        layout,
+        &[pin, weights, line],
+        words,
+        spec,
+    )?;
     Ok(Fold {
         old,
         fresh,

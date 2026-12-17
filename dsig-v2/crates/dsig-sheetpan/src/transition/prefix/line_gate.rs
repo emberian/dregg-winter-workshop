@@ -1,41 +1,43 @@
 //! One quotient fold of two projected claims over BinExt320.
-//! Each vector ends in the projection challenge b and answer s. The
-//! enclosing verifier binds the old claim, the fresh coordinates,
-//! correction and weight, the transcript (including both challenges and
-//! all quotient coefficients), and the outgoing claim. The final reader
-//! must still evaluate the registered polynomial at the carried point.
-use crate::structured::{RowBinExtLin as L, RowBinExtRegion as Region, RowBinExtTerm as T};
+//! Each vector ends in the projection challenge b and answer s. The rows
+//! are `Dsig.Sheetpan.Line.template` (`descriptors/line.spg`), and
+//! `Dsig.Sheetpan.LineSound.eqs` states what a satisfying table holds: the
+//! equations `PanZk.Zkvm.LineFold.Rows` names. The enclosing verifier binds
+//! the old claim, the fresh coordinates, correction and weight
+//! (`Line.Bind`, `Line.Answers`), the transcript (including both
+//! challenges and all quotient coefficients), and the outgoing claim
+//! (`Line.Publish`). The final reader must still evaluate the registered
+//! polynomial at the carried point.
+use crate::lean_piece::{self, consts};
+use crate::structured::RowBinExtRegion as Region;
 use crate::unified::UnifiedStepSpec;
 use dsig_binfield::BinExt as E;
 use dsig_slab::{Layout, SegId};
 
 /// A single extension slot per lane. All external offsets are in words,
-/// relative to the segment, with stride eight and five live limbs.
-pub const VARS: usize = 20;
-const WIDTH: usize = 256;
-pub const OLD_WORD: usize = 0;
-pub const FRESH_WORD: usize = WIDTH * 8;
-pub const OUT_WORD: usize = 2 * WIDTH * 8;
-pub const QUOTIENT_WORD: usize = 3 * WIDTH * 8;
-pub const T_WORD: usize = 4 * WIDTH * 8;
-pub const CORRECTION_WORD: usize = T_WORD + 8;
-pub const WEIGHT_WORD: usize = T_WORD + 16;
-const LINE: usize = T_WORD / 8 + 3;
-const HORNER: usize = LINE + 1;
-const _: () = assert!(HORNER + WIDTH <= 1 << (VARS - 9));
+/// relative to the segment, with stride eight and five live limbs. The
+/// geometry is `Dsig.Sheetpan.Line`'s.
+pub const VARS: usize = consts::LINE_VARS;
+const WIDTH: usize = consts::LINE_CAP;
+pub const OLD_WORD: usize = 8 * consts::LINE_OLD;
+pub const FRESH_WORD: usize = 8 * consts::LINE_FRESH;
+pub const OUT_WORD: usize = 8 * consts::LINE_OUT;
+pub const QUOTIENT_WORD: usize = 8 * consts::LINE_QUOTIENT;
+pub const T_WORD: usize = 8 * consts::LINE_T;
+pub const CORRECTION_WORD: usize = 8 * consts::LINE_CORRECTION;
+pub const WEIGHT_WORD: usize = 8 * consts::LINE_WEIGHT;
+const LINE: usize = consts::LINE_ANSWER;
+const HORNER: usize = consts::LINE_HORNER;
 
 /// The width includes the final two fields b and s.
 pub const fn fresh_b_word(width: usize) -> usize {
     FRESH_WORD + 8 * (width - 2)
 }
 
-fn fixed(lane: usize) -> L {
-    L::zero().with_term(T::fixed(0, 0, lane as u32))
-}
-
 /// Registration fixes both vector width and quotient length. For a
 /// line degree bound D, supply D-1 coefficients in ascending order,
 /// including high zeros. No coefficient or challenge selects a row.
+/// Writes the fold's cells and installs its rows; returns the folded claim.
 #[allow(clippy::too_many_arguments)]
 pub fn build(
     layout: &Layout,
@@ -59,87 +61,45 @@ pub fn build(
     }
     let last = old.len() - 1;
     let q = quotient.len();
-    let table = &mut words[layout.word_range(seg)];
-    let mut put = |lane, value| Region::write_slot(table, 0, lane, 0, value);
-    let mut reg = Region::new(seg, VARS - 9, 0);
-    for (base, input) in [
-        (OLD_WORD, old),
-        (FRESH_WORD, fresh),
-        (QUOTIENT_WORD, quotient),
-    ] {
-        for (i, &x) in input.iter().enumerate() {
-            put(base / 8 + i, x);
-        }
-    }
-    put(T_WORD / 8, t);
-    put(CORRECTION_WORD / 8, correction);
-    put(WEIGHT_WORD / 8, weight);
-
-    // Keep the supplied s, including when the projection is false.
-    // Proving a value computed from b and then ignoring the supplied s
-    // would leave the transcript's last fresh field unconstrained.
-    reg.push_mul(
-        FRESH_WORD / 8 + last,
-        1,
-        fixed(fresh_b_word(old.len()) / 8),
-        fixed(CORRECTION_WORD / 8),
-        L::same(0).xor_with(&fixed(WEIGHT_WORD / 8)),
-    );
-
-    // The same interpolation applies to the carried b as to the point.
-    // Only the interpolated answer needs a quotient correction.
-    let challenge = fixed(T_WORD / 8);
-    let delta = L::same(0).with_term(T::shifted(0, 0, WIDTH as i32));
-    reg.push_mul(
-        0,
-        last,
-        challenge.clone(),
-        delta.clone(),
-        L::same(0).with_term(T::shifted(0, 0, (2 * WIDTH) as i32)),
-    );
-    reg.push_mul(
-        last,
-        1,
-        challenge.clone(),
-        delta,
-        L::same(0).xor_with(&fixed(LINE)),
-    );
+    // Every field interpolated at `t`; the answer is the interpolated
+    // answer `line` corrected by t(t + 1) times the quotient at `t`, which
+    // the Horner lanes accumulate from h_q = 0. The supplied fresh s is
+    // kept even when the projection is false: the first row checks it.
     let mut out: Vec<_> = old
         .iter()
         .zip(fresh)
         .map(|(&a, &b)| a ^ t * (a ^ b))
         .collect();
-    put(LINE, out[last]);
-
-    // h_i = q_i + t h_{i+1} with h_q = 0. Fixing the last cell
-    // explicitly keeps the degree bound even for a zero quotient.
-    reg.push_lin(HORNER + q, 1, L::same(0));
-    reg.push_mul(
-        HORNER,
-        q,
-        challenge.clone(),
-        L::zero().with_term(T::shifted(0, 0, 1)),
-        L::same(0).with_term(T::shifted(0, 0, QUOTIENT_WORD as i32 / 8 - HORNER as i32)),
-    );
-    let mut value = E::ZERO;
-    put(HORNER + q, value);
-    for (i, &coefficient) in quotient.iter().enumerate().rev() {
-        value = coefficient ^ t * value;
-        put(HORNER + i, value);
+    {
+        let table = &mut words[layout.word_range(seg)];
+        let mut put = |lane, value| Region::write_slot(table, 0, lane, 0, value);
+        for (base, input) in [
+            (OLD_WORD, old),
+            (FRESH_WORD, fresh),
+            (QUOTIENT_WORD, quotient),
+        ] {
+            for (i, &x) in input.iter().enumerate() {
+                put(base / 8 + i, x);
+            }
+        }
+        put(T_WORD / 8, t);
+        put(CORRECTION_WORD / 8, correction);
+        put(WEIGHT_WORD / 8, weight);
+        put(LINE, out[last]);
+        let mut value = E::ZERO;
+        put(HORNER + q, value);
+        for (i, &coefficient) in quotient.iter().enumerate().rev() {
+            value = coefficient ^ t * value;
+            put(HORNER + i, value);
+        }
+        out[last] ^= t * (t ^ E::ONE) * value;
+        for (i, &v) in out.iter().enumerate() {
+            put(OUT_WORD / 8 + i, v);
+        }
     }
-    // t(t+1) = t²+t. Use the linear Frobenius coordinate for t².
-    reg.push_mul(
-        OUT_WORD / 8 + last,
-        1,
-        challenge.with_term(T::fixed(0, 1, (T_WORD / 8) as u32)),
-        fixed(HORNER),
-        L::same(0).xor_with(&fixed(LINE)),
-    );
-    out[last] ^= t * (t ^ E::ONE) * value;
-    for (i, &v) in out.iter().enumerate() {
-        put(OUT_WORD / 8 + i, v);
-    }
-    spec.binext_regions.push(reg);
+    static ROWS: std::sync::OnceLock<Result<lean_piece::Template, String>> = std::sync::OnceLock::new();
+    let ps = [old.len() as u64, q as u64];
+    lean_piece::install_with(&ROWS, lean_piece::LINE, &ps, layout, &[seg], words, spec)?;
     Ok(out)
 }
 
