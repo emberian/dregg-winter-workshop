@@ -34,11 +34,13 @@ logs are in `/tmp/dww-fp-full-accept2.Udxc6mQ4/`.
 
 | Complete local run | Ordinary 13-region book | Registered full-tail book |
 | --- | ---: | ---: |
-| Root receipt | 989,176 B | 1,074,496 B |
-| Cold root verification | 54 ms | 67.8 ms |
-| Registered issuer, four shards | — | 101.6 s |
+| Root receipt | 989,176 B | 1,072,304 B |
+| Cold root verification | 54 ms | 53.5 ms |
+| Registered issuer, four shards | — | 20.7 s |
 
-The full-tail receipt is 85,320 B larger than the ordinary receipt.
+The full-tail receipt is 83,128 B larger than the ordinary receipt.
+An additional fresh checker using the pinned project artifact and a new
+receiver book pin accepted the same 1,072,304-byte receipt in 61.0 ms.
 These are complete randomized runs, not a component-level wire saving
 measurement. The same non-test issuer with the earlier no-tail book
 produced a 1,067,608 B control receipt that a fresh verifier accepted;

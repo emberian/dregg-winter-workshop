@@ -20,20 +20,20 @@ export LEAN_NUM_THREADS=2
 
 # Lean resolves a module at the first search root containing its package.
 # Provide a sparse overlay only for the seven modules rebuilt here.
-python3 - "$work" <<'PY'
-import pathlib, sys
-src = pathlib.Path(".lake/build/lib/lean/PanZk").resolve()
-dst = pathlib.Path(sys.argv[1]) / "PanZk"
-(dst / "Zkvm").mkdir(parents=True)
-for branch in ("", "Zkvm"):
-    for file in (src / branch).iterdir():
-        out = dst / branch / file.name
-        if out.exists() or file.name.split(".")[0] in {
-            "FpPcs", "GuestRoutes", "FpPcsLink", "FpBank", "FpRaggedCore", "FpBankPower", "FixedPointSemVmVerifier"
-        }:
-            continue
-        out.symlink_to(file)
-PY
+src=$(cd .lake/build/lib/lean/PanZk && pwd)
+mkdir -p "$work/PanZk/Zkvm"
+for branch in '' Zkvm; do
+    for file in "$src${branch:+/$branch}"/*; do
+        name=${file##*/}
+        stem=${name%%.*}
+        case "$stem" in
+            FpPcs|GuestRoutes|FpPcsLink|FpBank|FpRaggedCore|FpBankPower|FixedPointSemVmVerifier)
+                continue ;;
+        esac
+        out="$work/PanZk${branch:+/$branch}/$name"
+        if [ ! -e "$out" ]; then ln -s "$file" "$out"; fi
+    done
+done
 
 for name in FpBank FpRaggedCore FpBankPower GuestRoutes FpPcsLink FixedPointSemVmVerifier FpPcs; do
     lake env sh -c '
@@ -46,4 +46,4 @@ sed -E '1d; /\/(FpBank|FpRaggedCore|FpBankPower|GuestRoutes|FpPcsLink|FixedPoint
 MACOSX_DEPLOYMENT_TARGET=99.0 "$(lean --print-prefix)/bin/clang" \
     -o "$work/emit-fp-pcs" "$work"/*.o @"$work/emitter.rsp"
 # Same filesystem. Publish the complete executable in one rename.
-python3 -c 'import os, sys; os.replace(*sys.argv[1:])' "$work/emit-fp-pcs" "$dest/emit-fp-pcs"
+mv "$work/emit-fp-pcs" "$dest/emit-fp-pcs"

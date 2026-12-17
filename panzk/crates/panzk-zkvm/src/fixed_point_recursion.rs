@@ -1148,9 +1148,12 @@ impl ClosedFixedPointRecursiveProver {
         caller_entropy: [u8; 32],
         registration: &FixedPointRegistration,
     ) -> Result<(ClosedFixedPointProof, ClosedFixedPointVpOpening), DagPcdError> {
-        if registration.program().name() == "fixed_point_with_parallel_opening"
-            && registration.advice.is_none() {
+        let parallel = registration.program().name() == "fixed_point_with_parallel_opening";
+        if parallel && registration.advice.is_none() {
             return Err(DagPcdError::StatementMismatch("registered parallel PCS advice is missing"));
+        }
+        if parallel && chain_transitions {
+            return Err(DagPcdError::StatementMismatch("parallel PCS book requires nonchain children"));
         }
         Self::prove_step_zk_with_registration(
             leaf_program, budget, chain_transitions, children, extra_oracles, caller_entropy,
