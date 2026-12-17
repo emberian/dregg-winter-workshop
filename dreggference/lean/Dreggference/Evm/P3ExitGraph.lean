@@ -32,6 +32,36 @@ gates, written from the relation:
 and `p3_private_exit.rs`, and the ExitP linker in `ExitP.lean` reads. Its
 `ordinaryTape`, `ordinaryFields` and `extraKernel` entries (the EVM wiring
 schedule) are compiled from this graph in `P3ExitTape`.
+
+## Layout and the screen before release
+
+`dreggference-p3` screens an ExitP packet before release with the S03 rank
+screen (`p3_native_hiding`), run with one fold group. The committed table is
+2^15 words (two shares of 2^14), 15 packed variables, and WHIR folds 6 then 3
+(`p3_exit::pcs`). The screen splits after the first fold group: 6 low
+variables (64-word blocks) and 9 high ones (512 positions: 8 word variables and
+the share).
+
+* High side, every tape: 256 share pairs are columns (plus any entirely free
+  64-word block). Rows are the 192 binary coordinates of the switching tensor,
+  3 for the commitment's out-of-domain answer and at most 27 first-tree
+  query positions (rate 8), so at most 222. The kernel has dimension at least
+  34. Everything after the first fold group reads only the 6-fold folded
+  table, which a shift in the low kernel leaves unchanged.
+* Low side: the 6-fold is 3 rows over K on each 64-word block, so each block
+  needs 3 free words. `cellAt` puts the path-level words at words 25 to 28 of
+  the cells of states `l`, `16 + l` and `32 + l`; before, words 0 to 1023 held
+  12 such words per 64-word block and left 2 free. Now the fewest free words
+  in a block is 4 (the cells whose spare lanes ports 22 and 23 use).
+* Wiring: 41 wire fields, 39 sent freely, 7,488 bits. One kernel vector D
+  with shifts D ⊗ E, E zero on the first 4 lanes of each 64-word leaf and in
+  the 6-fold kernel on the other 60 (rank 3), gives 57 × 64 = 3,648 bits, so
+  the screen takes 3 kernel vectors (10,944 bits).
+
+At the previous fold schedule (4, 3, 3) the screen could not pass on any tape:
+split after 7 folds it had 130 columns for at least 195 rows, and split at 6
+the second tree's rows needed two high rows each. The larger table (2^15
+words per share) was the other option and is not needed.
 -/
 namespace Dreggference.Evm.P3ExitGraph
 set_option autoImplicit false
@@ -158,8 +188,11 @@ def secondBlock (p : Nat) (f : Nat → SlabLin) (j : Nat) : SlabLin :=
   if j < 17 then ⟨(f (17 + j)).constWord, (lane p 24 j, .id) :: (f (17 + j)).terms⟩
   else SlabLin.word (lane p 24 j)
 
-/-- Path level `l`: cells for the two position bits and the eight selection products. -/
-def cellAt (l n : Nat) : Nat := 32 * l + (if n < 6 then 25 + n else 512 + 25 + (n - 6))
+/-- Path level `l`: words 25 to 28 of the cells of states `l`, `16 + l` and
+`32 + l` hold its two position bits with their products (`n < 4`) and its
+eight selection products. Words 29 to 31 of those cells stay free, so every
+64-word block keeps three free words (see the layout section above). -/
+def cellAt (l n : Nat) : Nat := 32 * (16 * (n / 4) + l) + 25 + n % 4
 
 /-- Child word `j` of the 135-byte node message held in lanes `32 l ..< 32 l + 17`. -/
 def child (l j : Nat) : List (Nat × SlabShiftOp) :=

@@ -36,7 +36,7 @@ fn main() {
     );
     let graph = pinned(
         "../../lean/Dreggference/Evm/ExitP.json",
-        "c9665a75ef73dbf4774a2390d109287543e336a0d8ec0e2f46e0a857265fd2a7",
+        "398bbe69efa331c67e43edda106d7080f630f2f35ea3d2410cb7e1e7a79f4d6a",
     );
     let file = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("exit.bin");
     fs::write(&file, exit_plan::encode(&graph)).unwrap();
