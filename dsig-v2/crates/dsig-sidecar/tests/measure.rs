@@ -174,11 +174,20 @@ fn batch_sizes(var: &str) -> Vec<usize> {
 /// witnesses are `ed25519_vectors.wit` repeated, or with `ED25519_SLOT=<slot>` the signatures of a
 /// captured mainnet slot (`circuits/ed25519_<slot>.wit`, `scripts/emit-all dsig/ed25519-slots`),
 /// `ED25519_N` defaulting to all of them.
+/// Ed25519 batches (`ED25519_N`, both profiles, or `ED25519_PROFILE` = `everyday80` |
+/// `standard128` for one profile per process, so the peak resident set is that profile's), at the
+/// batch opening's rate `SIDECAR_RATE` (`16`, the default, `8` or `4`). The witnesses are
+/// `ed25519_vectors.wit` repeated, or with `ED25519_SLOT=<slot>` the signatures of a captured
+/// mainnet slot (`circuits/ed25519_<slot>.wit`, `scripts/emit-all dsig/ed25519-slots`), `ED25519_N`
+/// defaulting to all of them. `ED25519_LINKED=1` proves in linked mode instead: `A_enc`, `R_enc`
+/// and `k` (the circuit's `linkRange`) tied to the binary side by the parity link, `S` pinned.
 #[test]
 #[ignore = "measurement"]
 fn measure_ed25519_batch() {
-    use dsig_sidecar::ed25519::{batch, parse_witnesses};
+    use dsig_sidecar::ed25519::{ED25519_QCIR, parse_witnesses};
     use dsig_sidecar::fields::{Fp25519, Fp25519Ext2};
+    use dsig_sidecar::basefold::BatchRate;
+    use dsig_sidecar::sidecar::{Opening, Sidecar};
 
     let (label, real) = match std::env::var("ED25519_SLOT") {
         Ok(slot) => {
@@ -193,13 +202,53 @@ fn measure_ed25519_batch() {
     } else {
         batch_sizes("ED25519_N")
     };
+    let inv: usize = std::env::var("SIDECAR_RATE").map(|r| r.parse().expect("SIDECAR_RATE")).unwrap_or(16);
+    let rate = BatchRate::from_inverse(inv).expect("SIDECAR_RATE is 16, 8 or 4");
+    let label = format!("{label} rate 1/{inv}");
     let only = std::env::var("ED25519_PROFILE").ok();
+    let linked = std::env::var("ED25519_LINKED").is_ok_and(|v| v == "1");
+
+    fn linked_run<S: dsig_sidecar::Scalar<Base = Fp25519>>(label: &str, real: &[Vec<Fp25519>], n: usize, profile: CircleP256Profile, rate: BatchRate) {
+        let copies: Vec<Vec<Fp25519>> = (0..n).map(|i| real[i % real.len()].clone()).collect();
+        let sc = Sidecar::new_linked::<S>(ED25519_QCIR, n, profile, Opening::Batch(rate)).unwrap();
+        let run = || {
+            let mut rng = XofRng::from_seed([0x42; 32]);
+            let t = Instant::now();
+            let p2 = sc.commit_linked::<S>(&copies, &[], &mut rng).unwrap().draw_phase2(b"binary root").unwrap();
+            let (macs, pubs) = (p2.macs().to_vec(), p2.public_bits().to_vec());
+            let proof = p2.finish().unwrap();
+            (t.elapsed().as_secs_f64() * 1e3, macs, pubs, proof)
+        };
+        let (cold, ..) = run();
+        let (warm, macs, pubs, proof) = run();
+        let t = Instant::now();
+        sc.verify_linked(&pubs, b"binary root", &macs, &proof).unwrap();
+        let verify = t.elapsed().as_secs_f64() * 1e3;
+        let bytes = sc.linked_proof_bytes(&proof).len();
+        println!(
+            "{label} linked {:12} n={n:5}: log_deg {:2} | prove cold {cold:9.1} ms, warm {warm:9.1} ms ({:7.2} ms/sig) | verify {verify:8.1} ms | {bytes:9} B ({:7.1} B/sig) | peak RSS {}",
+            profile.name(),
+            sc.params.log_deg,
+            warm / n as f64,
+            bytes as f64 / n as f64,
+            peak_rss(),
+        );
+    }
+
     for n in sizes {
         if only.as_deref() != Some("standard128") {
-            run_batch::<Fp25519, Fp25519>(&label, |n, p| batch::<Fp25519>(n, p).unwrap(), &real, n, CircleP256Profile::Everyday80);
+            if linked {
+                linked_run::<Fp25519>(&label, &real, n, CircleP256Profile::Everyday80, rate);
+            } else {
+                run_batch::<Fp25519, Fp25519>(&label, |n, p| Sidecar::new_at_rate::<Fp25519>(ED25519_QCIR, n, p, rate).unwrap(), &real, n, CircleP256Profile::Everyday80);
+            }
         }
         if only.as_deref() != Some("everyday80") {
-            run_batch::<Fp25519, Fp25519Ext2>(&label, |n, p| batch::<Fp25519Ext2>(n, p).unwrap(), &real, n, CircleP256Profile::Standard128);
+            if linked {
+                linked_run::<Fp25519Ext2>(&label, &real, n, CircleP256Profile::Standard128, rate);
+            } else {
+                run_batch::<Fp25519, Fp25519Ext2>(&label, |n, p| Sidecar::new_at_rate::<Fp25519Ext2>(ED25519_QCIR, n, p, rate).unwrap(), &real, n, CircleP256Profile::Standard128);
+            }
         }
     }
 }
