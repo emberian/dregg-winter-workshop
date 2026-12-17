@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
-import Dreggference.Evm.P3OrdinaryNibble
+import Dreggference.Evm.P3OrdinaryPublic
 
 /-!
 # The byte tables of `P3Wide.init` and the field words `P3Wide.readF` reads
@@ -11,6 +11,11 @@ by doubling: generator `bit` turns the first `2 ^ bit` entries into the first `2
 (`extend_nl_run`, straight-line for `bit ≤ 5`; `extend_lp`, a loop of 32-entry tiles for
 `bit = 6, 7`). `init_spec` proves it for `table = 0x5000`, the base `P3NativeOrdinary` uses, with
 every byte outside `0x5000 ..< 0x15000` unchanged.
+
+`P3Wide.readF 0x5000` reads the call-data word at `pos` and XORs, for each of its three limbs and
+each of the limb's eight bytes, the table entry the byte selects, the limbs shifted by `2 k`
+(`readF_run`, as a function of memory). Over the tables, with the limbs of `x` little-endian at
+the call-data bytes (`Limbs`), that word is `rep x` (`readV_eq`, through `rep_pack64`).
 -/
 
 namespace Dreggference.Evm.P3WideRead
@@ -535,6 +540,221 @@ theorem init_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (F : Nat → UInt8)
 
 end Init
 
-#assert_std_axioms init_spec
+section Read
+
+def byteL (k j depth : Nat) : List EvmStmt :=
+  [dupS depth, cS (187 + 8 * j - 64 * k), opS 0x1c, cS 8160, opS 0x16, cS (0x5000 + 8192 * j), opS 1, opS 0x51]
+
+def chunkL (k : Nat) : List EvmStmt :=
+  let depth := if k == 0 then 1 else 2
+  byteL k 0 depth ++ ((List.range 7).flatMap fun j => byteL k (j + 1) (depth + 1) ++ [opS 0x18]) ++
+    (if k == 0 then [] else [cS (2 * k), opS 0x1b, opS 0x18])
+
+theorem readF_eq (src : EvmStmt) : P3Wide.readF 0x5000 src =
+    EvmDsl.seqList ([EvmDsl.eCalldataLoad src] ++ (List.range 3).flatMap chunkL ++ [opS 0x90, opS 0x50]) := rfl
+
+theorem dup_run (cd : Bytes) (G : Nat → UInt8) {d : Nat} (h1 : 1 ≤ d) (h16 : d ≤ 16) {st : List Nat} {v : Nat}
+    (h : st[d - 1]? = some v) : prun cd (dupS d) (G, st) = some (G, v :: st) := by
+  simp only [dupS, opS, prun, pstep, pcore, UInt8.toNat_ofNat', Nat.mod_eq_of_lt (show 0x7f + d < 2 ^ 8 by omega)]
+  rw [if_pos (by omega), show 0x7f + d - 0x80 = d - 1 by omega, h]; rfl
+
+
+theorem shr_run (cd : Bytes) (G : Nat → UInt8) (a b : Nat) (r : List Nat) :
+    prun cd (opS 0x1c) (G, a :: b :: r) = some (G, (b >>> a) :: r) := rfl
+theorem and_run (cd : Bytes) (G : Nat → UInt8) (a b : Nat) (r : List Nat) :
+    prun cd (opS 0x16) (G, a :: b :: r) = some (G, (a &&& b) :: r) := rfl
+theorem shl_run (cd : Bytes) (G : Nat → UInt8) (a b : Nat) (r : List Nat) :
+    prun cd (opS 0x1b) (G, a :: b :: r) = some (G, (b <<< a) % 2 ^ 256 :: r) := rfl
+theorem swap1_run (cd : Bytes) (G : Nat → UInt8) (a b : Nat) (r : List Nat) :
+    prun cd (opS 0x90) (G, a :: b :: r) = some (G, b :: a :: r) := rfl
+
+/-- The table word byte `j` of limb `k` of the call-data word `x` selects. -/
+def byteV (G : Nat → UInt8) (x k j : Nat) : Nat :=
+  val G ((0x5000 + 8192 * j + (8160 &&& (x >>> (187 + 8 * j - 64 * k)))) % 2 ^ 256)
+
+def limbV (G : Nat → UInt8) (x k : Nat) : Nat :=
+  (List.range 7).foldl (fun acc j => byteV G x k (j + 1) ^^^ acc) (byteV G x k 0)
+
+def readV (G : Nat → UInt8) (x : Nat) : Nat :=
+  (limbV G x 2 <<< 4) % 2 ^ 256 ^^^ ((limbV G x 1 <<< 2) % 2 ^ 256 ^^^ limbV G x 0)
+
+theorem byte_run (cd : Bytes) (G : Nat → UInt8) (x k j d : Nat) (hk : k < 3) (hj : j < 8) (h1 : 1 ≤ d) (h16 : d ≤ 16)
+    (st : List Nat) (h : st[d - 1]? = some x) :
+    (byteL k j d).foldlM (fun σ s => prun cd s σ) (G, st) = some (G, byteV G x k j :: st) := by
+  simp only [byteL, List.foldlM_cons, List.foldlM_nil, dup_run cd G h1 h16 h, bind_some', push_run, shr_run,
+    and_run, add_run, mload_run, Nat.mod_eq_of_lt (show 187 + 8 * j - 64 * k < 2 ^ 256 by omega),
+    Nat.mod_eq_of_lt (show 0x5000 + 8192 * j < 2 ^ 256 by omega)]
+  rfl
+
+theorem bytes_run (cd : Bytes) (G : Nat → UInt8) (x k d : Nat) (hk : k < 3) (h1 : 1 ≤ d) (h16 : d < 16)
+    (r : List Nat) (h : r[d - 1]? = some x) : ∀ m acc, m ≤ 7 →
+    ((List.range m).flatMap fun j => byteL k (j + 1) (d + 1) ++ [opS 0x18]).foldlM (fun σ s => prun cd s σ)
+      (G, acc :: r) = some (G, (List.range m).foldl (fun acc j => byteV G x k (j + 1) ^^^ acc) acc :: r)
+  | 0, acc, _ => rfl
+  | m + 1, acc, hm => by
+    rw [List.range_succ, List.flatMap_append, foldlM_append_opt, bytes_run cd G x k d hk h1 h16 r h m acc (by omega),
+      Option.bind_some, List.flatMap_cons, List.flatMap_nil, List.append_nil, foldlM_append_opt,
+      byte_run cd G x k (m + 1) (d + 1) hk (by omega) (by omega) (by omega) _
+        (by rw [Nat.add_sub_cancel, show d = (d - 1) + 1 by omega, List.getElem?_cons_succ]; exact h), Option.bind_some,
+      List.foldl_append]
+    simp only [List.foldlM_cons, List.foldlM_nil, xor_run, bind_some', List.foldl_cons, List.foldl_nil]
+    rfl
+
+theorem chunk0_run (cd : Bytes) (G : Nat → UInt8) (x : Nat) :
+    (chunkL 0).foldlM (fun σ s => prun cd s σ) (G, [x]) = some (G, [limbV G x 0, x]) := by
+  simp only [chunkL, show ((0 : Nat) == 0) = true from rfl, ↓reduceIte, List.append_nil]
+  rw [foldlM_append_opt, byte_run cd G x 0 0 1 (by decide) (by decide) le_rfl (by decide) [x] rfl, Option.bind_some,
+    bytes_run cd G x 0 1 (by decide) le_rfl (by decide) [x] rfl 7 _ le_rfl]
+  rfl
+
+theorem chunk_run (cd : Bytes) (G : Nat → UInt8) (x k t : Nat) (hk : 0 < k) (hk3 : k < 3) :
+    (chunkL k).foldlM (fun σ s => prun cd s σ) (G, [t, x]) =
+      some (G, [(limbV G x k <<< (2 * k)) % 2 ^ 256 ^^^ t, x]) := by
+  simp only [chunkL, show (k == 0) = false from by simp; omega, Bool.false_eq_true, ↓reduceIte]
+  rw [foldlM_append_opt, foldlM_append_opt, byte_run cd G x k 0 2 hk3 (by decide) (by decide) (by decide) [t, x] rfl,
+    Option.bind_some, bytes_run cd G x k 2 hk3 (by decide) (by decide) [t, x] rfl 7 _ le_rfl, Option.bind_some]
+  simp only [List.foldlM_cons, List.foldlM_nil, push_run, shl_run, xor_run, bind_some',
+    Nat.mod_eq_of_lt (show 2 * k < 2 ^ 256 by omega)]
+  rfl
+
+theorem cdl_run (cd : Bytes) (G : Nat → UInt8) :
+    prun cd (EvmDsl.eCalldataLoad (EvmDsl.eMload (EvmDsl.pushNat 0x400))) (G, []) =
+      some (G, [P3OrdinaryPublic.cdw cd (val G 0x400)]) := rfl
+
+theorem readF_run (cd : Bytes) (G : Nat → UInt8) :
+    prun cd (P3Wide.readF 0x5000 (EvmDsl.eMload (EvmDsl.pushNat 0x400))) (G, []) =
+      some (G, [readV G (P3OrdinaryPublic.cdw cd (val G 0x400))]) := by
+  have c1 := fun x t => chunk_run cd G x 1 t (by decide) (by decide)
+  have c2 := fun x t => chunk_run cd G x 2 t (by decide) (by decide)
+  rw [readF_eq, prun_seqList, show (List.range 3).flatMap chunkL = chunkL 0 ++ (chunkL 1 ++ chunkL 2) by
+    simp [List.range_succ]]
+  simp only [foldlM_append_opt, List.foldlM_cons, List.foldlM_nil, cdl_run, bind_some', Option.bind_some,
+    chunk0_run, c1, c2, swap1_run, pop_run]
+  rfl
+
+/-! ## The value `readF` reads -/
+
+open Dreggference.Evm.P3OrdinaryPublic (cdw Le8 sel_split testBit_toNat sliceD_get)
+open Dreggference.Evm.P3GateField (F limbs)
+open Dreggference.Evm.P3WideField (rep rep_pack64 rep_lt coeff)
+
+theorem testBit_8160 (i : Nat) : Nat.testBit 8160 i = decide (5 ≤ i ∧ i < 13) := by
+  by_cases h : i < 13
+  · have key : ∀ k : Fin 13, Nat.testBit 8160 k.val = decide (5 ≤ k.val ∧ k.val < 13) := by decide
+    exact key ⟨i, h⟩
+  · rw [Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le (by decide : (8160 : Nat) < 2 ^ 13)
+      (Nat.pow_le_pow_right (by decide) (by omega)))]
+    simp; omega
+
+theorem and_8160 (x s : Nat) : 8160 &&& (x >>> s) = 32 * ((x >>> (s + 5)) % 256) := by
+  apply Nat.eq_of_testBit_eq
+  intro i
+  rw [Nat.testBit_and, testBit_8160, Nat.mul_comm, show (32 : Nat) = 2 ^ 5 from rfl, Nat.testBit_mul_two_pow,
+    show (256 : Nat) = 2 ^ 8 from rfl, Nat.testBit_mod_two_pow, Nat.testBit_shiftRight, Nat.testBit_shiftRight]
+  by_cases h1 : 5 ≤ i
+  · rw [show s + 5 + (i - 5) = s + i by omega]
+    by_cases h2 : i < 13
+    · simp [h1, h2, show i - 5 < 8 by omega]
+    · simp [h1, h2, show ¬ i - 5 < 8 by omega]
+  · simp [h1]
+
+/-- Byte `7 - j` of limb `k`, at bit `192 + 8 j - 64 k` of the call-data word. -/
+theorem cdw_byte {cd : Bytes} {a L k j : Nat} (h : Le8 cd (a + 8 * k) L) (hk : k < 3) (hj : j < 8) :
+    (cdw cd a >>> (192 + 8 * j - 64 * k)) % 256 = (L >>> (8 * (7 - j))) % 256 := by
+  apply Nat.eq_of_testBit_eq
+  intro i
+  rw [show (256 : Nat) = 2 ^ 8 from rfl, Nat.testBit_mod_two_pow, Nat.testBit_mod_two_pow,
+    Nat.testBit_shiftRight, Nat.testBit_shiftRight]
+  by_cases hi : i < 8
+  · simp only [hi, decide_true, Bool.true_and]
+    unfold cdw
+    have hl : (cd.sliceD a 32 0).length = 32 := by simp [List.sliceD]
+    rw [testBit_toNat, List.getD_eq_getElem?_getD, List.getElem?_reverse (by rw [hl]; omega), hl,
+      sliceD_get cd 32 a _ (by omega), Option.getD_some,
+      show a + (32 - 1 - (192 + 8 * j - 64 * k + i) / 8) = a + 8 * k + (7 - j) by omega, h _ (by omega),
+      UInt8.toNat_ofNat', Nat.testBit_mod_two_pow, Nat.testBit_shiftRight, decide_eq_true (by omega),
+      Bool.true_and]
+    congr 1; omega
+  · simp [hi]
+
+theorem colw_eq (j : Nat) : colw j = fun b => P3Wide.columns[8 * (7 - j) + b]! := rfl
+
+theorem sel_mod8 (ws : Nat → Nat) (x : Nat) : sel ws 8 (x % 256) = sel ws 8 x :=
+  P3OrdinaryNibble.sel_congr ws 8 fun k hk => by
+    rw [show (256 : Nat) = 2 ^ 8 from rfl, Nat.testBit_mod_two_pow]; simp [hk]
+
+theorem byteV_eq {G : Nat → UInt8} (hG : Rows G) {cd : Bytes} {a L k j : Nat} (h : Le8 cd (a + 8 * k) L)
+    (hk : k < 3) (hj : j < 8) : byteV G (cdw cd a) k j = sel (colw j) 8 (L >>> (8 * (7 - j))) := by
+  have hb := Nat.mod_lt (cdw cd a >>> (192 + 8 * j - 64 * k)) (show 256 > 0 by decide)
+  have haddr : (0x5000 + 8192 * j + 32 * ((cdw cd a >>> (192 + 8 * j - 64 * k)) % 256)) % 2 ^ 256 =
+      rowA j ((cdw cd a >>> (192 + 8 * j - 64 * k)) % 256) := by
+    unfold rowA; rw [Nat.mod_eq_of_lt (by omega)]
+  unfold byteV
+  rw [and_8160, show 187 + 8 * j - 64 * k + 5 = 192 + 8 * j - 64 * k by omega, haddr, hG j _ hj hb,
+    cdw_byte h hk hj, sel_mod8]
+
+theorem limbV_eq {G : Nat → UInt8} (hG : Rows G) {cd : Bytes} {a L k : Nat} (h : Le8 cd (a + 8 * k) L)
+    (hk : k < 3) : limbV G (cdw cd a) k = sel (fun b => P3Wide.columns[b]!) 64 L := by
+  have key : ∀ J, J ≤ 7 → (List.range J).foldl (fun acc j => byteV G (cdw cd a) k (j + 1) ^^^ acc)
+      (byteV G (cdw cd a) k 0) =
+        sel (fun b => P3Wide.columns[8 * (7 - J) + b]!) (8 * (J + 1)) (L >>> (8 * (7 - J))) := by
+    intro J
+    induction J with
+    | zero => intro _; rw [List.range_zero, List.foldl_nil, byteV_eq hG h hk (by decide), colw_eq]
+    | succ J ih =>
+      intro hJ
+      rw [List.range_succ, List.foldl_append, ih (by omega), List.foldl_cons, List.foldl_nil,
+        byteV_eq hG h hk (by omega), show 8 * (J + 1 + 1) = 8 + 8 * (J + 1) by omega, sel_split, colw_eq,
+        ← Nat.shiftRight_add, show 8 * (7 - (J + 1)) + 8 = 8 * (7 - J) by omega]
+      refine congrArg (fun t : Nat => sel (fun b => P3Wide.columns[8 * (7 - (J + 1)) + b]!) 8 (L >>> (8 * (7 - (J + 1)))) ^^^ t) ?_
+      congr 1
+      funext b
+      show P3Wide.columns[_]! = P3Wide.columns[_]!
+      congr 1
+      omega
+  unfold limbV
+  rw [key 7 (by decide)]
+  simp
+
+theorem pack64_sel (x : Nat) : P3Wide.pack64 x = sel (fun b => P3Wide.columns[b]!) 64 x := by
+  have key : ∀ n, (List.range n).foldl (fun a i => if x.testBit i then a ^^^ P3Wide.columns[i]! else a) 0 =
+      sel (fun b => P3Wide.columns[b]!) n x := by
+    intro n
+    induction n with
+    | zero => rfl
+    | succ n ih =>
+      rw [List.range_succ, List.foldl_append, ih, List.foldl_cons, List.foldl_nil]
+      show _ = sel _ n x ^^^ _
+      split <;> simp_all
+  exact key 64
+
+theorem pack64_zero : P3Wide.pack64 (Dsig.Piop.CommRingOps.zero : Dsig.BinField.GF2_64).val = 0 := by decide
+
+theorem shl2 (b : Dsig.BinField.GF2_64) : (P3Wide.pack64 b.val <<< 2) % 2 ^ 256 = P3Wide.pack64 b.val <<< 2 := by
+  have := rep_pack64 Dsig.Piop.CommRingOps.zero b Dsig.Piop.CommRingOps.zero
+  rw [pack64_zero, Nat.zero_shiftLeft, Nat.xor_zero, Nat.zero_xor] at this
+  rw [← this]; exact Nat.mod_eq_of_lt (rep_lt _)
+
+theorem shl4 (b : Dsig.BinField.GF2_64) : (P3Wide.pack64 b.val <<< 4) % 2 ^ 256 = P3Wide.pack64 b.val <<< 4 := by
+  have := rep_pack64 Dsig.Piop.CommRingOps.zero Dsig.Piop.CommRingOps.zero b
+  rw [pack64_zero, Nat.zero_shiftLeft, Nat.xor_zero, Nat.zero_xor] at this
+  rw [← this]; exact Nat.mod_eq_of_lt (rep_lt _)
+
+/-- The three limbs of `x`, little-endian eight bytes each, from call-data byte `a` on. -/
+def Limbs (cd : Bytes) (a : Nat) (x : F) : Prop := ∀ k, k < 3 → Le8 cd (a + 8 * k) (coeff x k).val
+
+/-- **`readF` reads a field element**: over the byte tables, the word `readPacked` assembles from the
+call-data word at `a` is the packed word of the element whose limbs the call data holds there. -/
+theorem readV_eq {G : Nat → UInt8} (hG : Rows G) {cd : Bytes} {a : Nat} {x : F} (h : Limbs cd a x) :
+    readV G (cdw cd a) = rep x := by
+  have e : rep x = rep (limbs (coeff x 0) (coeff x 1) (coeff x 2)) := rfl
+  unfold readV
+  rw [limbV_eq hG (h 0 (by decide)) (by decide), limbV_eq hG (h 1 (by decide)) (by decide),
+    limbV_eq hG (h 2 (by decide)) (by decide), ← pack64_sel, ← pack64_sel, ← pack64_sel, shl2, shl4, e,
+    rep_pack64, Nat.xor_comm _ (P3Wide.pack64 (coeff x 0).val), Nat.xor_comm, Nat.xor_assoc]
+
+end Read
+
+#assert_std_axioms init_spec readF_run readV_eq
 
 end Dreggference.Evm.P3WideRead
