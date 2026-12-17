@@ -230,20 +230,6 @@ def valid (r : Row) (numClaims : Nat) (wc : WordClaim) : Bool :=
 
 end WordClaim
 
-/-- Transcript coins for a bound (`Binding::InProof`) opening: starts from `BinPcsVerify.bindBound`
-(`t.align`) and replays the exact same rounds/queries as `BinPcsVerify.coins`. -/
-def coinsBound (r : Row) (pf : BinPcsVerify.Proof) (t : Transcript) : Coins :=
-  let t := bindBound t
-  let t := pf.lanes.foldl (fun t s => t.absorbExts s) t
-  let (eta, t) := t.challengeExt
-  let (alpha, t) := t.challengeExt
-  let (fs, t) := foldStages pf r.folds.length r.folds 0 0 t
-  let t := t.absorbExts pf.final
-  let (ts, t) := runRounds (tailRound pf) (totalFolds r) r.finalVars t
-  let (w, t) := (t.absorbWord pf.nonce).drawWord
-  let (qs, _) := sampleQueries (d0 r - r.folds.headD 0) r.queries t
-  ⟨eta, alpha, fs ++ ts, w, qs⟩
-
 def sumcheckOkWithWords (r : Row) (claims : List (Claim E)) (wc : Option WordClaim)
     (pf : BinPcsVerify.Proof) (c : Coins) : Bool :=
   let tf := totalFolds r
@@ -260,7 +246,7 @@ def wcBad (r : Row) (numClaims : Nat) : Option WordClaim → Bool
   | some w => !w.valid r numClaims
 
 /-- Bound `BinPcs` verifier (`verify_bound_with_words`) delegating every check and the entire query
-phase directly to `Dsig.Spine.BinPcsVerify`. -/
+phase directly to `Dsig.Spine.BinPcsVerify`; its coins are `BinPcsVerify.coinsBound`. -/
 def verifyBoundWithWords (r : Row) (root : Bytes) (claims : List (Claim E))
     (wc : Option WordClaim) (pf : BinPcsVerify.Proof) (t : Transcript) : Except Err Unit :=
   if claimsBad r claims then .error .claims else
@@ -711,13 +697,6 @@ theorem resolveUniformPlan_valid (segVars layoutBitVars copSlots : Nat) (p : Bin
   have hiff := (UniformPlanConfig.planShapeValid_iff u).mp hv
   exact ⟨hv, hj, hiff.2.2.2.2.2.2.2.1, hiff.2.2.2.2.2.2.2.2, hprox, hlvl, hpc⟩
 
-theorem coinsBound_eq_coins (r : Row) (root : Bytes) (claims : List (Claim E))
-    (pf : BinPcsVerify.Proof) (t tBare : Transcript)
-    (hAlign : bindBound t = bindStatement r root claims tBare) :
-    coinsBound r pf t = BinPcsVerify.coins r root claims pf tBare := by
-  unfold coinsBound BinPcsVerify.coins
-  rw [hAlign]
-
 theorem wcBad_eq_false_iff (r : Row) (n : Nat) (wc : Option WordClaim) :
     wcBad r n wc = false ↔ ∀ w, wc = some w → w.valid r n = true := by
   cases wc with
@@ -733,6 +712,13 @@ theorem verifyBoundWithWords_none_eq_binPcsVerify (r : Row) (root : Bytes) (clai
   unfold verifyBoundWithWords BinPcsVerify.verify wcBad
   simp only [Bool.false_eq_true, ↓reduceIte, coinsBound_eq_coins r root claims pf t tBare hAlign]
   rfl
+
+/-- Without a word claim, `verifyBoundWithWords` is the bound verifier `BinPcsVerify.verifyBound`. -/
+theorem verifyBoundWithWords_none_eq_verifyBound (r : Row) (root : Bytes) (claims : List (Claim E))
+    (pf : BinPcsVerify.Proof) (t : Transcript) :
+    verifyBoundWithWords r root claims none pf t = BinPcsVerify.verifyBound r root claims pf t := by
+  unfold verifyBoundWithWords BinPcsVerify.verifyBound wcBad sumcheckOkWithWords BinPcsVerify.sumcheckOk
+  simp only [Bool.false_eq_true, ↓reduceIte]
 
 /-- Exact acceptance characterization of `verifyBoundWithWords`. -/
 theorem verifyBoundWithWords_accept_iff (r : Row) (root : Bytes) (claims : List (Claim E))
@@ -1100,7 +1086,7 @@ theorem tooth_weak_toy_queries3_rejected_by_deployable :
 
 #assert_std_axioms UniformPlanConfig.planShapeValid_iff UniformPlanConfig.planValid_iff
   UniformPlanConfig.planDeployableValid_iff UniformPlanConfig.planDeployableValid_implies_specValid
-  mkPlanFromRow_valid uniformPlanForSlab128_valid resolveUniformPlan_valid coinsBound_eq_coins
+  mkPlanFromRow_valid uniformPlanForSlab128_valid resolveUniformPlan_valid verifyBoundWithWords_none_eq_verifyBound
   verifyBoundWithWords_none_eq_binPcsVerify verifyBoundWithWords_accept_iff
   decodeZku1Opening_root_len decodeSlabProofWire_root_len verifyUniformSlabZkBytes_accept_iff
   verifyUniformSlabZkWith_pubIoLen verifyUniformSlabZkBytes_sound_exists_sat

@@ -698,6 +698,30 @@ def coins (r : Row) (root : Bytes) (claims : List (Claim E)) (pf : Proof) (t : T
   let (qs, _) := sampleQueries (d0 r - r.folds.headD 0) r.queries t
   ⟨eta, alpha, fs ++ ts, w, qs⟩
 
+/-- The transcript of `verify_bound` (`Binding::InProof`): the duplex of the proof that holds the
+opening, aligned to a block boundary (`bindBound`) and with nothing of the statement absorbed, then
+the rounds and queries of `coins`. -/
+def coinsBound (r : Row) (pf : Proof) (t : Transcript) : Coins :=
+  let t := bindBound t
+  let t := pf.lanes.foldl (fun t s => t.absorbExts s) t
+  let (eta, t) := t.challengeExt
+  let (alpha, t) := t.challengeExt
+  let (fs, t) := foldStages pf r.folds.length r.folds 0 0 t
+  let t := t.absorbExts pf.final
+  let (ts, t) := runRounds (tailRound pf) (totalFolds r) r.finalVars t
+  let (w, t) := (t.absorbWord pf.nonce).drawWord
+  let (qs, _) := sampleQueries (d0 r - r.folds.headD 0) r.queries t
+  ⟨eta, alpha, fs ++ ts, w, qs⟩
+
+/-- A bound opening draws the coins of a bare one whose bound statement leaves the transcript
+where the alignment does. -/
+theorem coinsBound_eq_coins (r : Row) (root : Bytes) (claims : List (Claim E))
+    (pf : Proof) (t tBare : Transcript)
+    (hAlign : bindBound t = bindStatement r root claims tBare) :
+    coinsBound r pf t = coins r root claims pf tBare := by
+  unfold coinsBound coins
+  rw [hAlign]
+
 /-! ## The checks, and the pieces of `binPcsVerifyAt` -/
 
 /-- Claim `i`'s lane `u` as the proof sends it. -/
@@ -782,6 +806,59 @@ def verify (r : Row) (root : Bytes) (claims : List (Claim E)) (pf : Proof) (t : 
   if c.powWord % 2 ^ r.powBits != 0 then .error .pow else
   if !pf.canopies.isEmpty then .error .shape else
   queryPhase r root pf (c.rs.take (totalFolds r)) pf.final c.qIdx
+
+/-- **The bound verifier** (`pcs::verify_bound`, the opening inside a proof under
+`Binding::InProof`): the checks of `verify`, on the coins the transcript `t` of the proof that
+holds the opening draws after aligning (`coinsBound`). The statement (root and claims) is not
+absorbed: the proof's transcript has bound it before. -/
+def verifyBound (r : Row) (root : Bytes) (claims : List (Claim E)) (pf : Proof) (t : Transcript) :
+    Except Err Unit :=
+  if claimsBad r claims then .error .claims else
+  if shapeBad r claims pf then .error .shape else
+  let c := coinsBound r pf t
+  if !colsOk claims pf then .error .ringSwitch else
+  if !sumcheckOk r claims pf c then .error .sumcheck else
+  if r.powBits = 0 ∧ pf.nonce ≠ 0 then .error .shape else
+  if c.powWord % 2 ^ r.powBits != 0 then .error .pow else
+  if !pf.canopies.isEmpty then .error .shape else
+  queryPhase r root pf (c.rs.take (totalFolds r)) pf.final c.qIdx
+
+/-- **What an accept of the bound verifier is**: each of its checks, on the coins `coinsBound`
+draws. -/
+theorem verifyBound_ok_iff (r : Row) (root : Bytes) (claims : List (Claim E)) (pf : Proof)
+    (t : Transcript) :
+    verifyBound r root claims pf t = .ok () ↔
+      claimsBad r claims = false ∧ shapeBad r claims pf = false ∧ colsOk claims pf = true ∧
+      sumcheckOk r claims pf (coinsBound r pf t) = true ∧ (r.powBits = 0 → pf.nonce = 0) ∧
+      (coinsBound r pf t).powWord % 2 ^ r.powBits = 0 ∧ pf.canopies = [] ∧
+      queryPhase r root pf ((coinsBound r pf t).rs.take (totalFolds r)) pf.final
+        (coinsBound r pf t).qIdx = .ok () := by
+  unfold verifyBound
+  dsimp only
+  constructor
+  · intro h
+    split at h; · cases h
+    rename_i hcl
+    split at h; · cases h
+    rename_i hsh
+    split at h; · cases h
+    rename_i hcols
+    split at h; · cases h
+    rename_i hsc
+    split at h; · cases h
+    rename_i hnz
+    split at h; · cases h
+    rename_i hpow
+    split at h; · cases h
+    rename_i hcan
+    exact ⟨by simpa using hcl, by simpa using hsh, by simpa using hcols, by simpa using hsc,
+      fun h0 => Classical.byContradiction fun hne => hnz ⟨h0, hne⟩, by simpa using hpow,
+      by simpa [List.isEmpty_iff] using hcan, h⟩
+  · rintro ⟨hcl, hsh, hcols, hsc, hnz, hpow, hcan, hq⟩
+    rw [ite_eq_right (by simp [hcl]), ite_eq_right (by simp [hsh]), ite_eq_right (by simp [hcols]),
+      ite_eq_right (by simp [hsc]), ite_eq_right (fun h => h.2 (hnz h.1)), ite_eq_right (by simp [hpow]),
+      ite_eq_right (by simp [hcan])]
+    exact hq
 
 /-- `BinPcsProof::from_bytes` and then `verify` at the parameters the descriptor names, which must
 be the plan table's row for its size and target (`BinPcsParams::canonical`). -/
@@ -960,6 +1037,6 @@ theorem verify_opening_sound (r : Row) (hr : r ∈ shippedRows) (root : Bytes) (
     (laneEvalsOf pf) (ringPOf r claims pf) (finalOf pf) (finalEvalOf r.finalVars) (wEvalOf claims)
     (baseFoldOf r root pf) merkleCollision members hhonest hbf hfalse hnocoll
 
-#assert_std_axioms verify_accept_binPcsVerifyAt verify_opening_sound
+#assert_std_axioms coinsBound_eq_coins verifyBound_ok_iff verify_accept_binPcsVerifyAt verify_opening_sound
 
 end Dsig.Spine.BinPcsVerify
