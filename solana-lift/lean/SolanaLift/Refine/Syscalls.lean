@@ -536,14 +536,14 @@ theorem handler_exit {f : Svm.FeatureSet} {memCfg : Svm.MemCfg} {invoke : Svm.In
 
 /-! ## One key -/
 
-/-- One key of the two handlers, on trjitt states satisfying `P`. Whenever
+/-- One key of the two handlers, on trjitt states and contexts satisfying `P`. Whenever
     trjitt's handler continues from a related state, `Svm`'s completes from
     it, its context moves as `E` allows, the states are related once `Svm`
     has clamped the meter, and the account-growth total is kept; trjitt's
     handler never ends the program successfully. -/
-def KeyRelOn (P : VmState → Prop) (p : Svm.Program) (E : Svm.InvokeCtx → Svm.InvokeCtx → Prop)
+def KeyRelOn (P : VmState → Svm.InvokeCtx → Prop) (p : Svm.Program) (E : Svm.InvokeCtx → Svm.InvokeCtx → Prop)
     (key : UInt32) (sysJ : SyscallHandler) (h : Svm.SyscallHandler Svm.InvokeCtx) : Prop :=
-  ∀ (j : VmState) (s : Svm.VmState) (env : Svm.InvokeCtx), StateRel p j s → P j →
+  ∀ (j : VmState) (s : Svm.VmState) (env : Svm.InvokeCtx), StateRel p j s → P j env →
     match sysJ key j with
     | .cont j' => ∃ s' env', h key s env = .exit s' env' ∧ E env env' ∧
         StateRel p j' { s' with cu := min s'.cu s.cu } ∧ s'.mem.resizeDelta = s.mem.resizeDelta
@@ -553,7 +553,7 @@ def KeyRelOn (P : VmState → Prop) (p : Svm.Program) (E : Svm.InvokeCtx → Svm
 /-- `KeyRelOn` on every state. -/
 abbrev KeyRel (p : Svm.Program) (E : Svm.InvokeCtx → Svm.InvokeCtx → Prop) (key : UInt32)
     (sysJ : SyscallHandler) (h : Svm.SyscallHandler Svm.InvokeCtx) : Prop :=
-  KeyRelOn (fun _ => True) p E key sysJ h
+  KeyRelOn (fun _ _ => True) p E key sysJ h
 
 /-- The states on which trjitt's slice helpers translate the stack as the
     runtime does: no gaps, or a stack of at most one frame. -/
@@ -563,7 +563,7 @@ def StackLow (p : Svm.Program) (j : VmState) : Prop :=
 /-- The gate makes a key's relation on `StackLow` states a relation on all. -/
 theorem keyRel_gate {p : Svm.Program} {E : Svm.InvokeCtx → Svm.InvokeCtx → Prop} {key : UInt32}
     {sysJ : SyscallHandler} {h : Svm.SyscallHandler Svm.InvokeCtx}
-    (hk : KeyRelOn (StackLow p) p E key sysJ h) : KeyRel p E key (gate p.stackGaps sysJ) h := by
+    (hk : KeyRelOn (fun j _ => StackLow p j) p E key sysJ h) : KeyRel p E key (gate p.stackGaps sysJ) h := by
   intro j s env hs _
   unfold gate
   by_cases hl : p.stackGaps = false ∨ j.mem.stack.data.size ≤ 4096

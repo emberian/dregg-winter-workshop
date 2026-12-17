@@ -54,7 +54,7 @@ theorem keyRel_memLog {p : Svm.Program} (hv : p.vasAdjust = false) (f : Svm.Feat
   simp only [memLogKeys, List.mem_cons, List.not_mem_nil, or_false] at hk
   have weak {k : UInt32} (h : KeyRel p Eq k solanaBuiltinSyscallHandler
       (Svm.syscallHandler f p.memCfg invoke)) :
-      KeyRelOn (StackLow p) p Eq k solanaBuiltinSyscallHandler (Svm.syscallHandler f p.memCfg invoke) :=
+      KeyRelOn (fun j _ => StackLow p j) p Eq k solanaBuiltinSyscallHandler (Svm.syscallHandler f p.memCfg invoke) :=
     fun j s env hs _ => h j s env hs trivial
   rcases hk with rfl | rfl | rfl | rfl | rfl | rfl | rfl
   · exact keyRel_gate (memcpy_keyRel hv f invoke)
