@@ -1,9 +1,10 @@
 //! The word coprocessors' public weights, the Lean definition compiled to C
 //! (`dsig-v2/lean/Dsig/Verifier/WordRowsC.lean`, linked by `build.rs`): the step weight
-//! `eval_step_weight_sides` and the constant offset `compute_const_sum_sides` of a
+//! `eval_step_weight_sides`, the constant offset `compute_const_sum_sides` and the row weight
+//! `eval_i_dot` of a
 //! [`WordSystem`], in the closed forms `Dsig.Verifier.WordRowsBlocks` proves equal to
 //! `Dsig.Verifier.WordRowsSpec`'s sums over the system's entries (`WordSys.weight_eq_items`,
-//! `WordSys.constSum_eq_items`).
+//! `WordSys.constSum_eq_items`, `WordSys.rowDot_eq_items`).
 //!
 //! The compiled code calls the operations of [`crate::lean_arena::Arena`] (`wr_mul`, ...,
 //! `wr_get`, `wr_add_eq_mul`) and one more, `wr_stride_sum`, which is the compiled
@@ -28,6 +29,7 @@ unsafe extern "C" {
     fn wr_row_vars(cx: u64) -> u64;
     fn wr_weight(cx: u64, t: u64, rv: u64, wv: u64) -> u64;
     fn wr_const(cx: u64, t: u64, rv: u64) -> u64;
+    fn wr_row_dot(cx: u64, t: u64, rv: u64) -> u64;
 }
 
 arena_ops!(wr_mul, wr_add, wr_is_zero, wr_zero, wr_one, wr_coord, wr_eq, wr_word, wr_push, wr_get);
@@ -144,6 +146,19 @@ impl WordRowsEval {
         let cx = self.arena.cx();
         // SAFETY: as in `new`.
         let t = unsafe { wr_const(cx, 0, self.rv as u64) };
+        self.arena.result(t)
+    }
+
+    /// The row weight `Σ_{active row i} eq(τ_i, i) · eq(r_i, i)` (`eval_i_dot`,
+    /// `WordSys.rowDot`).
+    pub(crate) fn row_dot(&mut self, tau_i: &[BinExt], r_i: &[BinExt]) -> Option<BinExt> {
+        if tau_i.len() != self.rv || r_i.len() != self.rv {
+            return None;
+        }
+        self.arena.reset(tau_i.iter().chain(r_i).copied());
+        let cx = self.arena.cx();
+        // SAFETY: as in `new`.
+        let t = unsafe { wr_row_dot(cx, 0, self.rv as u64) };
         self.arena.result(t)
     }
 

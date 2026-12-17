@@ -7221,6 +7221,8 @@ mod tests {
         }
 
         assert_eq!(eval_i_dot(&sys, &tau_i, &r_i), brute_i_dot);
+        let mut ev = crate::word_rows_lean::WordRowsEval::new(&sys).expect("placed");
+        assert_eq!(ev.row_dot(&tau_i, &r_i), Some(brute_i_dot));
         assert_eq!(compute_const_sum(&sys, &eq_r_j, &r_i, scale_data, gamma), brute_const);
         assert_eq!(eval_step_weight(&sys, &eq_r_j, &r_i, &eq_rho_j, &rho_w, scale_data, gamma), brute_weight);
 
