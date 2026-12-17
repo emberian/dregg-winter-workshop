@@ -45,25 +45,32 @@ def transferPath : List (Expr × Bool) × Tree := pathOf transferRel transferDir
 def transferSpec : PathSpec := specAt transferRel transferDirs
 
 set_option maxRecDepth 100000 in
-theorem transferPath_some : (transferRel.walk transferDirs).isSome = true := by decide +kernel
-
-theorem transfer_walk : transferRel.walk transferDirs = some transferPath := walk_pathOf transferPath_some
-
-set_option maxRecDepth 100000 in
-theorem transferSpec_defs : transferSpec.defs = [] := by decide +kernel
-
-def transferCircuit : SlabCircuit := SlabM.build (lowerPath transferSpec)
-
-set_option maxRecDepth 100000 in
-theorem transferSpec_base : transferSpec.plan.base = [.env .callvalue, .env .caller, .arg 36, .arg 4] := by
-  decide +kernel
-
-set_option maxRecDepth 100000 in
-theorem transferSpec_shape : transferSpec.plan.loads.length = 2 ∧ transferSpec.conds = transferPath.1 ∧
+/-- Every fact the statements below use about the transfer path, in one kernel evaluation of the
+lifted tree's walk and the path's spec (the kernel shares nothing between declarations). -/
+theorem transfer_facts : (transferRel.walk transferDirs).isSome = true ∧ transferSpec.defs = [] ∧
+    transferSpec.plan.base = [.env .callvalue, .env .caller, .arg 36, .arg 4] ∧
+    transferSpec.plan.loads.length = 2 ∧ transferSpec.conds = transferPath.1 ∧
     transferSpec.outs = (transferPath.2.writes.flatMap fun (k, v) => [k, v]) ++ [.lit 1] ∧
     transferPath.2.writes.length = 2 ∧
     transferPath.2.leaf = some (.ret, .cons (.lit 1) .nil, 32) := by
   decide +kernel
+
+theorem transferPath_some : (transferRel.walk transferDirs).isSome = true := transfer_facts.1
+
+theorem transfer_walk : transferRel.walk transferDirs = some transferPath := walk_pathOf transferPath_some
+
+theorem transferSpec_defs : transferSpec.defs = [] := transfer_facts.2.1
+
+def transferCircuit : SlabCircuit := SlabM.build (lowerPath transferSpec)
+
+theorem transferSpec_base : transferSpec.plan.base = [.env .callvalue, .env .caller, .arg 36, .arg 4] :=
+  transfer_facts.2.2.1
+
+theorem transferSpec_shape : transferSpec.plan.loads.length = 2 ∧ transferSpec.conds = transferPath.1 ∧
+    transferSpec.outs = (transferPath.2.writes.flatMap fun (k, v) => [k, v]) ++ [.lit 1] ∧
+    transferPath.2.writes.length = 2 ∧
+    transferPath.2.leaf = some (.ret, .cons (.lit 1) .nil, 32) :=
+  transfer_facts.2.2.2
 
 set_option maxRecDepth 100000 in
 /-- `transfer_proved` from the transfer path's conclusion on words `pub` with values `vs`, for the
