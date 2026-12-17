@@ -10,19 +10,24 @@
 //! The operators a buyer may solicit come from the network's roster. A
 //! trusted directory file pins each operator's endpoint, receipt key hash and
 //! payee. A registry roster reads the program's on-chain operator registry:
-//! its hints file has the same lines but is not trusted. A hinted entry counts
-//! only when its key hash is the receipt key of an operator the registry
-//! admits with the required bond. The registry does not record a payee, so the
-//! payee of a hinted entry is authenticated by the operator alone: an award
-//! takes an offer only when the offer, signed by that registered key, names
-//! the same payee as the entry (`SignedOffer::verify`).
+//! every operator it admits with the required bond, reached at the iroh route
+//! of its endpoint record (`DRGOPEP1`). The registry does not record a payee,
+//! so a registered operator's payee is the one its bid names, and the bid
+//! counts only when the registry accepts its signed offer
+//! (`service_offer::Registry::verify`: signed by the operator's registered
+//! receipt key, bonded, for a registered model, naming only endpoints its
+//! record lists).
 use super::transport::{connect_timeout, is_disconnect, recv, send};
 use dreggference_node::{
+    chain::ChainClient,
     market_authority::{ServedBid, Seller},
     market_network::{Deployment, Roster},
     receipt_pq::ReceiptPqKey,
+    service_offer,
     worker_discovery::{registered_operators, RegisteredOperator},
 };
+use dreggference_wire::operator_endpoint::Route;
+use solana_address::Address;
 use dreggference_sdk::provider_market::{
     Acceptance, BuyerPolicy, Market, Offer, Plan, Request, ReservationRequest, SignedOffer,
     WorkerPin, MAX_BIDDERS, RESERVATION_DOMAIN,
@@ -41,6 +46,25 @@ const RESERVE: u8 = 2;
 const MAX_DIRECTORY: u64 = 256 * 1024;
 const BID_WINDOW: Duration = Duration::from_millis(750);
 type Candidate = (PathBuf, Plan, SignedOffer);
+
+/// What a roster entry requires of an operator's bid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Pin {
+    /// A trusted directory's entry: the receipt key hash and payee of every bid.
+    Pinned(WorkerPin),
+    /// An operator the registry admits: its Solana key and registered receipt key hash. Its
+    /// bid names the payee and counts only when the registry accepts the bid's signed offer.
+    Registered { operator: [u8; 32], key_hash: [u8; 32] },
+}
+
+impl Pin {
+    pub(super) fn key_hash(&self) -> [u8; 32] {
+        match self {
+            Self::Pinned(pin) => pin.key_hash,
+            Self::Registered { key_hash, .. } => *key_hash,
+        }
+    }
+}
 
 fn word(s: &str) -> Option<[u8; 32]> {
     if s.len() > 44 {
@@ -68,60 +92,94 @@ fn is_iroh(path: &Path) -> Result<bool, String> {
 /// The operators a buyer may solicit on this network. `named` is the
 /// DIRECTORY argument: the trusted file of the built-in workshop network,
 /// and otherwise `-` or the path the description already names.
-pub(super) fn roster(net: &Deployment, named: &Path) -> Result<Vec<(PathBuf, WorkerPin)>, String> {
-    let described = |file: &Path| {
-        if named != Path::new("-") && named != file {
-            return Err(format!(
-                "network {} names its roster ({}); pass - as DIRECTORY",
-                net.network,
-                file.display()
-            ));
-        }
-        Ok(())
+pub(super) fn roster(net: &Deployment, named: &Path) -> Result<Vec<(PathBuf, Pin)>, String> {
+    let pinned = |entries: Vec<(PathBuf, WorkerPin)>| {
+        entries.into_iter().map(|(endpoint, pin)| (endpoint, Pin::Pinned(pin))).collect()
     };
     match &net.roster {
-        Roster::Trusted(None) => endpoints(named),
+        Roster::Trusted(None) => endpoints(named).map(pinned),
         Roster::Trusted(Some(file)) => {
-            described(file)?;
-            endpoints(file)
+            if named != Path::new("-") && named != file {
+                return Err(format!(
+                    "network {} names its roster ({}); pass - as DIRECTORY",
+                    net.network,
+                    file.display()
+                ));
+            }
+            endpoints(file).map(pinned)
         }
-        Roster::Registry { min_bond, hints } => {
-            described(hints)?;
-            let program = &net
-                .solana
-                .as_ref()
-                .ok_or("registry roster needs the solana cluster")?
-                .program;
+        Roster::Registry { min_bond } => {
+            if named != Path::new("-") {
+                return Err(format!(
+                    "network {} reads its roster from the registry; pass - as DIRECTORY",
+                    net.network
+                ));
+            }
+            let registry = registry(net)?;
             // The client has checked the cluster's genesis hash.
             let chain = net.chain()?;
-            let admitted =
-                registered_operators(&chain, program, *min_bond).map_err(|e| e.to_string())?;
-            registered(endpoints(hints)?, &admitted)
+            let admitted = registered_operators(&chain, &registry.program, *min_bond)
+                .map_err(|e| e.to_string())?;
+            registered(&chain, &registry, admitted)
         }
     }
 }
 
-/// Keep the hinted entries whose key hash is a registered operator's receipt key.
+/// The registry of the network's cluster and program, with the serving root its bids' grants
+/// must come from.
+fn registry(net: &Deployment) -> Result<service_offer::Registry, String> {
+    let solana = net
+        .solana
+        .as_ref()
+        .ok_or("registry roster needs the solana cluster")?;
+    Ok(service_offer::Registry {
+        program: solana.program,
+        genesis: word(&solana.genesis).ok_or("solana genesis is not a base58 hash")?,
+        serve_root: net
+            .serve_root
+            .ok_or("the network description pins no serving root (authority.serve_root)")?,
+    })
+}
+
+/// The admitted operators whose endpoint record names an iroh route, largest bond first, at
+/// most [`MAX_BIDDERS`].
 fn registered(
-    hints: Vec<(PathBuf, WorkerPin)>,
-    admitted: &[RegisteredOperator],
-) -> Result<Vec<(PathBuf, WorkerPin)>, String> {
-    let keys: BTreeSet<[u8; 32]> = admitted.iter().map(|o| o.mldsa44_pk_hash).collect();
-    let mut kept = Vec::with_capacity(hints.len());
-    for (endpoint, pin) in hints {
-        if keys.contains(&pin.key_hash) {
-            kept.push((endpoint, pin));
-        } else {
-            eprintln!(
-                "Skipped hinted operator {} (not in the registry with the required bond)",
-                bs58::encode(pin.key_hash).into_string()
-            );
+    chain: &dyn ChainClient,
+    registry: &service_offer::Registry,
+    mut admitted: Vec<RegisteredOperator>,
+) -> Result<Vec<(PathBuf, Pin)>, String> {
+    admitted.sort_by(|a, b| b.bonded_amount.cmp(&a.bonded_amount).then(a.operator.cmp(&b.operator)));
+    let mut identities = BTreeSet::new();
+    let mut peers = Vec::new();
+    for op in admitted {
+        let operator = Address::new_from_array(op.operator);
+        let Some(record) = registry.endpoint(chain, &operator).map_err(|e| e.to_string())? else {
+            eprintln!("Skipped registered operator {operator} (no endpoint record)");
+            continue;
+        };
+        let route = match Route::from_entries(record.entries()) {
+            Ok(route) if identities.insert(route.id) => route,
+            Ok(_) => {
+                eprintln!("Skipped registered operator {operator} (its route repeats another's)");
+                continue;
+            }
+            Err(e) => {
+                eprintln!("Skipped registered operator {operator} (no iroh route: {e:?})");
+                continue;
+            }
+        };
+        peers.push((
+            PathBuf::from(route.to_text()),
+            Pin::Registered { operator: op.operator, key_hash: op.mldsa44_pk_hash },
+        ));
+        if peers.len() == MAX_BIDDERS {
+            break;
         }
     }
-    if kept.is_empty() {
-        return Err("no hinted operator is registered with the required bond".into());
+    if peers.is_empty() {
+        return Err("no operator registered with the required bond names an iroh route".into());
     }
-    Ok(kept)
+    Ok(peers)
 }
 
 /// Parse a directory or hints file. The lines carry no authority of their own.
@@ -246,7 +304,7 @@ fn check_tender(net: &Deployment, t: &Request, at: u64) -> Result<(), String> {
 
 /// Send all local bids before collecting replies. Keep the original
 /// index through every refusal or timeout so signatures cannot shift pins.
-fn local_bids(peers: &[(PathBuf, WorkerPin)], tender: Request) -> Vec<Option<ServedBid>> {
+fn local_bids(peers: &[(PathBuf, Pin)], tender: Request) -> Vec<Option<ServedBid>> {
     let request = tender.to_bytes();
     let mut replies = vec![None; peers.len()];
     let mut pending = Vec::with_capacity(peers.len());
@@ -302,7 +360,7 @@ pub(super) fn ranked_for(
     let mut peers = roster(net, directory)?;
     if let Some(key) = operator {
         // Never disclose even the tender to an unselected route.
-        peers.retain(|(_, pin)| pin.key_hash == key);
+        peers.retain(|(_, pin)| pin.key_hash() == key);
         if peers.is_empty() {
             return Err("no eligible bid matches the selected operator and payout".into());
         }
@@ -322,10 +380,32 @@ pub(super) fn ranked_for(
 
 fn rank_replies(
     net: &Deployment,
-    peers: Vec<(PathBuf, WorkerPin)>,
+    peers: Vec<(PathBuf, Pin)>,
     replies: Vec<Option<ServedBid>>,
     tender: Request,
     policy: BuyerPolicy,
+) -> Result<Vec<Candidate>, String> {
+    let registered = peers.iter().any(|(_, pin)| matches!(pin, Pin::Registered { .. }));
+    match &net.roster {
+        Roster::Registry { min_bond } if registered => {
+            let (registry, chain) = (registry(net)?, net.chain()?);
+            let chain: &dyn ChainClient = &chain;
+            rank_checked(net, peers, replies, tender, policy, Some((&registry, chain, *min_bond)))
+        }
+        _ => rank_checked(net, peers, replies, tender, policy, None),
+    }
+}
+
+/// [`rank_replies`] with the registry a registered operator's bid is checked against, the
+/// client that reads it and the least bond: the bid's signed offer must be one the registry
+/// accepts now, naming that operator.
+fn rank_checked(
+    net: &Deployment,
+    peers: Vec<(PathBuf, Pin)>,
+    replies: Vec<Option<ServedBid>>,
+    tender: Request,
+    policy: BuyerPolicy,
+    registry: Option<(&service_offer::Registry, &dyn ChainClient, u64)>,
 ) -> Result<Vec<Candidate>, String> {
     if replies.len() != peers.len() {
         return Err("provider reply count differs from roster".into());
@@ -338,20 +418,39 @@ fn rank_replies(
         let Some(served) = reply else {
             eprintln!(
                 "No usable reply from operator {}",
-                bs58::encode(pin.key_hash).into_string()
+                bs58::encode(pin.key_hash()).into_string()
             );
             continue;
         };
         let reason = |reason: &str| {
             eprintln!(
                 "Skipped operator {} ({reason})",
-                bs58::encode(pin.key_hash).into_string()
+                bs58::encode(pin.key_hash()).into_string()
             )
         };
         if let Err(e) = served.check(&serve_root, now_unix_s) {
             reason(&format!("no serving grant from the network's root: {e:?}"));
             continue;
         }
+        let pin = match pin {
+            Pin::Pinned(pin) => pin,
+            Pin::Registered { operator, key_hash } => {
+                let (registry, chain, min_bond) =
+                    registry.ok_or("a registered operator outside a registry roster")?;
+                match registry.verify(chain, &served.bid.signed.to_bytes(), min_bond, now_unix_s) {
+                    Ok(signed) if signed.offer.operator == operator => {}
+                    Ok(_) => {
+                        reason("its bid names another operator than its registry entry");
+                        continue;
+                    }
+                    Err(e) => {
+                        reason(&e.to_string());
+                        continue;
+                    }
+                }
+                WorkerPin { key_hash, payee: served.bid.offer.payee }
+            }
+        };
         let signed = served.bid;
         let ask = signed.offer;
         if !net.schedule.offer_is_current(ask.ready_at, now)
@@ -609,9 +708,15 @@ mod tests {
         AccountInfoSummary, ChainClient, ChainError, ProgramAccount, TxReceipt,
     };
     use dreggference_node::worker_discovery::full_pass::queue::RETAINED_PER_SLOT as RETAINED;
-    use dreggference_sdk::{ed448_slash::node_id_pda, operator_bond_pda};
+    use dreggference_sdk::{
+        ed448_slash::node_id_pda, model_pda, operator_bond_pda,
+        operator_endpoint::operator_endpoint_pda,
+    };
     use dreggference_wire::{
-        ed448_slash::OperatorNodeIdentity, pool5::pool5_scope, protocol::OperatorBond,
+        ed448_slash::OperatorNodeIdentity,
+        operator_endpoint::{kind, push_entry, OperatorEndpoint},
+        pool5::pool5_scope,
+        protocol::{ModelRecord, OperatorBond},
     };
     use solana_address::Address;
     use std::{fs, os::unix::net::UnixListener, sync::mpsc, thread, time::Instant};
@@ -1063,17 +1168,17 @@ mod tests {
         let slots = vec![
             (
                 PathBuf::from("first"),
-                WorkerPin {
+                Pin::Pinned(WorkerPin {
                     key_hash: [2; 32],
                     payee,
-                },
+                }),
             ),
             (
                 PathBuf::from("second"),
-                WorkerPin {
+                Pin::Pinned(WorkerPin {
                     key_hash: key.pk_hash(),
                     payee,
-                },
+                }),
             ),
         ];
         assert!(rank_replies(&net(), slots.clone(), vec![Some(ask.clone())], tender, policy).is_err());
@@ -1216,7 +1321,7 @@ mod tests {
         };
         let ranked = rank_replies(
             &net,
-            vec![(PathBuf::from("only"), pin)],
+            vec![(PathBuf::from("only"), Pin::Pinned(pin))],
             vec![Some(ask)],
             tender,
             two_ticks(),
@@ -1281,7 +1386,7 @@ mod tests {
         let rank = |net: &Deployment| {
             rank_replies(
                 net,
-                vec![(PathBuf::from("only"), pin)],
+                vec![(PathBuf::from("only"), Pin::Pinned(pin))],
                 vec![Some(ask.clone())],
                 tender,
                 two_ticks(),
@@ -1357,7 +1462,7 @@ mod tests {
         };
         let ranked = rank_replies(
             &net,
-            vec![(PathBuf::from("only"), pin)],
+            vec![(PathBuf::from("only"), Pin::Pinned(pin))],
             vec![Some(ask)],
             tender,
             two_ticks(),
@@ -1386,19 +1491,25 @@ mod tests {
         Ok(())
     }
 
-    /// A `ChainClient` over a fixed set of accounts, as the registry reads them.
-    struct Registry {
+    /// A `ChainClient` over a fixed set of accounts, all owned by `program`, as the registry
+    /// reads them.
+    struct Chain {
         program: Address,
         accounts: Vec<(Address, Vec<u8>)>,
     }
 
-    impl Registry {
-        fn enroll(&mut self, seed: u8, key_hash: [u8; 32], verified: u8, bond: u64) {
-            let operator = Address::new_from_array([seed; 32]);
+    impl Chain {
+        fn put(&mut self, at: Address, data: Vec<u8>) {
+            self.accounts.retain(|(a, _)| *a != at);
+            self.accounts.push((at, data));
+        }
+
+        fn enroll(&mut self, operator: [u8; 32], ed448_pk: [u8; 57], key_hash: [u8; 32], verified: u8, bond: u64) {
+            let address = Address::new_from_array(operator);
             let identity = OperatorNodeIdentity {
-                operator: [seed; 32],
-                operator_id: [seed; 32],
-                ed448_pk: [1; 57],
+                operator,
+                operator_id: operator,
+                ed448_pk,
                 x448_pk: [2; 56],
                 pq_root: [3; 32],
                 verified,
@@ -1414,10 +1525,9 @@ mod tests {
             };
             let mut data = vec![0; OperatorNodeIdentity::LEN];
             identity.pack(&mut data).unwrap();
-            self.accounts
-                .push((node_id_pda(&self.program, &operator).0, data));
+            self.put(node_id_pda(&self.program, &address).0, data);
             let bond = OperatorBond {
-                operator: [seed; 32],
+                operator,
                 vault: [4; 32],
                 bonded_amount: bond,
                 unbonding_amount: 0,
@@ -1438,12 +1548,55 @@ mod tests {
             };
             let mut data = vec![0; OperatorBond::LEN];
             bond.pack(&mut data).unwrap();
-            self.accounts
-                .push((operator_bond_pda(&self.program, &operator).0, data));
+            self.put(operator_bond_pda(&self.program, &address).0, data);
+        }
+
+        /// The operator's endpoint record (`DRGOPEP1`) listing `entries`.
+        fn publish(&mut self, operator: [u8; 32], entries: &[u8]) {
+            let mut record = OperatorEndpoint {
+                operator,
+                published_slot: 1,
+                bump: 0,
+                len: entries.len() as u16,
+                entries: [0; dreggference_wire::operator_endpoint::MAX_ENTRIES_LEN],
+            };
+            record.entries[..entries.len()].copy_from_slice(entries);
+            let mut data = vec![0; OperatorEndpoint::LEN];
+            record.pack(&mut data).unwrap();
+            self.put(operator_endpoint_pda(&self.program, &Address::new_from_array(operator)).0, data);
+        }
+
+        fn model(&mut self, model_id: u64, root: [u8; 32]) {
+            let record = ModelRecord {
+                model_id,
+                registrar: [1; 32],
+                ptq1_merkle_root: root,
+                dim_m: 128,
+                dim_k: 256,
+                dim_n: 256,
+                dim_r: 128,
+                num_layers: 1,
+                block_admissible_flag: 1,
+                creator_royalty_pubkey: [0; 32],
+                royalty_bps: 0,
+                bump: 255,
+                w_mat_root: [0; 32],
+                h_mat_root: [0; 32],
+                case_a_len: 0,
+                scale_mode: 0,
+                scale_shift_s: 0,
+            };
+            let mut data = vec![0; ModelRecord::LEN];
+            record.pack(&mut data).unwrap();
+            self.put(model_pda(&self.program, model_id).0, data);
+        }
+
+        fn data(&self, address: &Address) -> Option<&Vec<u8>> {
+            self.accounts.iter().find(|(at, _)| at == address).map(|(_, data)| data)
         }
     }
 
-    impl ChainClient for Registry {
+    impl ChainClient for Chain {
         fn get_slot(&self) -> Result<u64, ChainError> {
             Ok(0)
         }
@@ -1451,14 +1604,10 @@ mod tests {
             unreachable!("not read")
         }
         fn get_account_data(&self, address: &Address) -> Result<Option<Vec<u8>>, ChainError> {
-            Ok(self
-                .accounts
-                .iter()
-                .find(|(at, _)| at == address)
-                .map(|(_, data)| data.clone()))
+            Ok(self.data(address).cloned())
         }
-        fn get_account_owner(&self, _: &Address) -> Result<Option<Address>, ChainError> {
-            unreachable!("not read")
+        fn get_account_owner(&self, address: &Address) -> Result<Option<Address>, ChainError> {
+            Ok(self.data(address).map(|_| self.program))
         }
         fn get_lamports(&self, _: &Address) -> Result<u64, ChainError> {
             unreachable!("not read")
@@ -1493,77 +1642,88 @@ mod tests {
     }
 
     #[test]
-    fn registry_roster_keeps_only_hinted_operators_the_chain_admits() -> super::super::Result<()> {
-        let mut chain = Registry {
-            program: Address::new_from_array([7; 32]),
+    fn registry_roster_reaches_admitted_operators_by_route_and_takes_the_payee_their_bid_names(
+    ) -> super::super::Result<()> {
+        // The workshop network's program and cluster.
+        let program = Address::new_from_array([1; 32]);
+        let mut chain = Chain {
+            program,
             accounts: Vec::new(),
         };
         let key = |seed: u8| ReceiptPqKey::from_xi(&[seed; 32]).pk_hash();
-        chain.enroll(1, key(81), 1, 5_000);
-        chain.enroll(2, key(82), 1, 10);
-        chain.enroll(3, key(83), 0, 5_000);
-        let tmp = tempfile::tempdir()?;
-        let hints = tmp.path().join("hints");
-        let payee = bs58::encode([9; 32]).into_string();
-        let line = |name: &str, seed: u8| {
-            format!("{name} {} {payee}\n", bs58::encode(key(seed)).into_string())
+        let route = |seed: u8| Route {
+            id: [seed; 32],
+            direct: Vec::new(),
+            relays: vec!["https://relay.invalid/".into()],
         };
-        fs::write(
-            &hints,
-            [
-                line("bonded", 81),
-                line("thin", 82),
-                line("unverified", 83),
-                line("absent", 84),
-            ]
-            .concat(),
-        )?;
-        let admitted = |min_bond| {
-            let operators = registered_operators(&chain, &chain.program, min_bond)
-                .map_err(|e| e.to_string())?;
-            registered(endpoints(&hints)?, &operators)
+        for (seed, verified, bond) in [(1, 1, 5_000), (2, 1, 10), (3, 0, 5_000), (4, 1, 5_000), (5, 1, 5_000)] {
+            chain.enroll([seed; 32], [1; 57], key(80 + seed), verified, bond);
+        }
+        for seed in [1, 2, 3] {
+            chain.publish([seed; 32], &route(seed).to_entries());
+        }
+        // Operator 5's record names a session URL and no iroh route; operator 4 has none.
+        let mut session = Vec::new();
+        push_entry(&mut session, kind::SESSION, b"wss://operator.invalid/s").unwrap();
+        chain.publish([5; 32], &session);
+        let net = net();
+        let registry = service_offer::Registry {
+            program,
+            genesis: [2; 32],
+            serve_root: net.serve_root.unwrap(),
         };
-        let names = |roster: Vec<(PathBuf, WorkerPin)>| {
-            roster
+        let roster = |chain: &Chain, min_bond| -> Result<Vec<(PathBuf, Pin)>, String> {
+            let admitted = registered_operators(chain, &program, min_bond).map_err(|e| e.to_string())?;
+            registered(chain, &registry, admitted)
+        };
+        let routes = |peers: Vec<(PathBuf, Pin)>| {
+            peers
                 .into_iter()
                 .map(|(endpoint, pin)| {
-                    assert_eq!(pin.payee, [9; 32]);
+                    assert!(matches!(pin, Pin::Registered { .. }));
                     endpoint.to_str().unwrap().to_owned()
                 })
                 .collect::<Vec<_>>()
         };
-        // An operator with no registry record, an unverified identity and a
-        // bond below the network's minimum are all left out.
-        assert_eq!(names(admitted(1_000)?), ["bonded"]);
-        assert_eq!(names(admitted(1)?), ["bonded", "thin"]);
-        assert!(admitted(5_001).is_err());
-        // The hint's payee has no authority. An offer signed by the registered
-        // key is taken only when it names the entry's payee itself.
-        let net = net();
-        let operator_seller = seller(81);
-        let operator = operator_seller.receipt_key();
+        // Operators with no record, no iroh route, an unverified identity or a bond below the
+        // floor are left out; the larger bond comes first.
+        assert_eq!(routes(roster(&chain, 1_000)?), [route(1).to_text()]);
+        assert_eq!(routes(roster(&chain, 1)?), [route(1).to_text(), route(2).to_text()]);
+        assert!(roster(&chain, 5_001).is_err());
+
+        // The registry records no payee: a registered operator's bid names it, and counts only
+        // when the registry accepts the bid's signed offer.
+        let seller = seller(81);
         let tender = tender_for(&net, 9, 500);
-        let offer = signed_quote(&net, tender, &operator_seller, 3, 2)?;
-        let hinted = WorkerPin {
-            key_hash: operator.pk_hash(),
-            payee: [9; 32],
+        let offer = signed_quote(&net, tender, &seller, 3, 2)?;
+        let standing = offer.bid.signed.offer.clone();
+        let key_hash = seller.key().pk_hash();
+        chain.enroll(standing.operator, standing.worker_ed448_pk, key_hash, 1, 5_000);
+        let pin = Pin::Registered {
+            operator: standing.operator,
+            key_hash,
         };
-        assert_ne!(offer.bid.offer.payee, hinted.payee);
-        let rank = |pin| {
-            rank_replies(
+        let rank = |chain: &Chain, pin: Pin, min_bond: u64| {
+            rank_checked(
                 &net,
                 vec![(PathBuf::from("bonded"), pin)],
                 vec![Some(offer.clone())],
                 tender,
                 two_ticks(),
+                Some((&registry, chain as &dyn ChainClient, min_bond)),
             )
         };
-        assert!(rank(hinted).is_err());
-        assert!(rank(WorkerPin {
-            payee: offer.bid.offer.payee,
-            ..hinted
-        })
-        .is_ok());
+        // Not until the model is registered and the operator's record lists the bid's endpoints.
+        assert!(rank(&chain, pin, 1).is_err());
+        chain.model(standing.model_id, standing.model_root);
+        assert!(rank(&chain, pin, 1).is_err());
+        chain.publish(standing.operator, &standing.endpoints);
+        let ranked = rank(&chain, pin, 1)?;
+        assert_eq!(ranked[0].1.leases[0].payee, offer.bid.offer.payee);
+        assert_eq!(ranked[0].1.leases[0].key_hash, key_hash);
+        // Nor under another operator's entry, nor below the floor.
+        assert!(rank(&chain, Pin::Registered { operator: [1; 32], key_hash }, 1).is_err());
+        assert!(rank(&chain, pin, 5_001).is_err());
         Ok(())
     }
 
@@ -1578,6 +1738,9 @@ mod tests {
         assert_eq!(roster(&net, &file)?.len(), 1);
         assert_eq!(roster(&net, Path::new("-"))?.len(), 1);
         assert!(roster(&net, &tmp.path().join("another")).is_err());
+        // A registry roster is read from the chain, never from a file.
+        net.roster = Roster::Registry { min_bond: 1 };
+        assert!(roster(&net, &file).unwrap_err().contains("registry"));
         Ok(())
     }
 }
