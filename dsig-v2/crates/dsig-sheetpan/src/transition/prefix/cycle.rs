@@ -1,7 +1,9 @@
 //! Fixed-width repetition over an SFQ1 anchor. A base adapter and one
 //! recursive step share a message schedule but have distinct equations.
 use super::super::{
-    cycle_key as ck, cycle_key_wide as ckw, line_gate as gate, line_poly, pin_gate, uniform::Shape,
+    cycle_key as ck, line_gate as gate, line_poly, pin_gate,
+    uniform::Shape,
+    work::{Digest, Program, Start},
 };
 use super::*;
 use crate::structured::{RowBinExtTerm as Term, StructWordLin as W, StructWordRegion};
@@ -18,35 +20,47 @@ const TAPS: usize = SELECT - 37;
 // bound the widest term by 1 + 7 + 28 + 43 = 79.
 const DEGREE: usize = 80;
 type Quotient<'a> = dyn Fn(&[E], &[E], &mut [E]) -> Result<(), String> + 'a;
-pub(crate) const EXTRA: usize = 8 + 5 * WIDTH;
-const WORK: usize = super::payment::WORDS;
-const WORK_WIRE: &[u8; 4] = b"SCW1";
-const WIDE_WIRE: &[u8; 4] = b"SC5W";
-const WIRE: &[u8; 4] = b"SCY1";
+/// Step key digest, five counter words and the carried line claim.
+pub(super) const EXTRA: usize = 7 + 5 + 5 * WIDTH;
+const WIRE: &[u8; 4] = b"SCYC";
+pub type Count = [u64; 5];
 pub(super) const SEGMENTS: [(&str, usize); 3] = [
     ("counter", ck::VARS),
     ("line", gate::VARS),
     ("pin", pin_gate::VARS),
 ];
-pub(crate) fn extra(wide: bool) -> usize {
-    EXTRA + if wide { 4 } else { 0 }
+/// The registered program and where its first state comes from.
+#[derive(Clone, Copy)]
+pub(super) struct Work<'a> {
+    pub program: &'a Program,
+    pub start: &'a Start,
+    pub tip_pin: usize,
 }
-
 #[derive(Clone, Copy)]
 pub(super) enum Phase<'a> {
     Plain,
-    Base([u8; 50], Option<super::payment::Anchor>, bool),
+    Base([u8; 50], Work<'a>),
     Step(Job<'a>),
 }
 #[derive(Clone, Copy)]
 pub(super) struct Job<'a> {
     pub base: [u8; 50],
     pub step: [u8; 50],
-    pub count: u64,
-    pub(super) wide_old: Option<[u64; 5]>,
+    pub old: Count,
     maps: Option<&'a Maps>,
     quotient: Option<&'a Quotient<'a>>,
-    pub(super) ops: Option<[u64; 8]>,
+    pub program: &'a Program,
+    /// Absent while registering. The key does not depend on it.
+    pub witness: Option<&'a [u64]>,
+}
+impl Phase<'_> {
+    pub(super) fn program(&self) -> Option<&Program> {
+        match self {
+            Phase::Plain => None,
+            Phase::Base(_, work) => Some(work.program),
+            Phase::Step(job) => Some(job.program),
+        }
+    }
 }
 struct Maps {
     base: Key,
@@ -134,7 +148,6 @@ pub(super) fn base_bind(
     a: &mut successor::Assembly,
     public: &mut Vec<u64>,
     step: &[u8; 50],
-    wide: bool,
 ) -> Result<(), String> {
     let layout = &a.key.layout;
     let spec = &mut a.key.spec;
@@ -143,11 +156,11 @@ pub(super) fn base_bind(
     let at = layout.word_range(counter).start;
     a.words[at..at + 7].copy_from_slice(&digest_words(step));
     spec.dynamic_positions.extend(at..at + 7);
-    let new_word = if wide { ckw::NEW_WORD } else { ck::NEW_WORD };
-    let count_words = if wide { 5 } else { 1 };
+    let new_word = ck::NEW_WORD;
+    let count_words = 5;
     spec.dynamic_positions
         .extend(at + new_word..at + new_word + count_words);
-    let mut first = StructWordRegion::new(counter, 0, if wide { ckw::VARS } else { ck::VARS } - 6);
+    let mut first = StructWordRegion::new(counter, 0, ck::VARS - 6);
     for i in 0..count_words {
         first.push_xor(0, 1, W::same((new_word + i) as u32));
     }
@@ -221,7 +234,6 @@ impl Fold<'_> {
         self,
         a: &mut successor::Assembly,
         public: &mut Vec<u64>,
-        job: Job<'_>,
     ) -> Result<(), String> {
         let key = &mut a.key;
         let out = gate::build(
@@ -236,8 +248,7 @@ impl Fold<'_> {
             &mut a.words,
             &mut key.spec,
         )?;
-        let wide = job.wide_old.is_some();
-        let base = public.len() - extra(wide);
+        let base = public.len() - EXTRA;
         let spec = &mut key.spec;
         if spec.dynamic_positions.len() != public.len() {
             return Err("child cycle port count".into());
@@ -248,14 +259,9 @@ impl Fold<'_> {
             .layout
             .word_range(key.layout.id("counter").unwrap())
             .start;
-        if wide {
-            for i in 0..5 {
-                spec.dynamic_positions.push(counter + ckw::NEW_WORD + i);
-                public.push(a.words[counter + ckw::NEW_WORD + i]);
-            }
-        } else {
-            spec.dynamic_positions.push(counter + ck::NEW_WORD);
-            public.push(job.count + 1);
+        for i in 0..5 {
+            spec.dynamic_positions.push(counter + ck::NEW_WORD + i);
+            public.push(a.words[counter + ck::NEW_WORD + i]);
         }
         let start = key.layout.word_range(self.line).start + gate::OUT_WORD;
         for i in 0..WIDTH {
@@ -297,12 +303,11 @@ pub(super) fn prepare<'a>(
     child: &Key,
     registration: bool,
 ) -> Result<Fold<'a>, String> {
-    let wide = job.wide_old.is_some();
-    let count_words = if wide { 5 } else { 1 };
-    if pins.len() < extra(wide) || q.len() > TAPS {
+    let count_words = 5;
+    if pins.len() < EXTRA || q.len() > TAPS {
         return Err(format!("cycle geometry {} {}", pins.len(), q.len()));
     }
-    let base = pins.len() - extra(wide);
+    let base = pins.len() - EXTRA;
     let line = layout.id("line").unwrap();
     let counter = layout.id("counter").unwrap();
     let old = decode(&pins[base + 7 + count_words..]);
@@ -335,7 +340,7 @@ pub(super) fn prepare<'a>(
         reg.push_lin(f + q.len(), TAPS - q.len(), L::same(0));
     }
     spec.binext_regions.push(reg);
-    let nonzero = job.wide_old.map_or(job.count != 0, |xs| xs != [0; 5]);
+    let nonzero = job.old != [0; 5];
     fresh[SELECT] = E::from_bit(nonzero);
     let mut flag = StructWordRegion::new(line, gate::VARS - 9, 3);
     for w in 1..5 {
@@ -346,27 +351,13 @@ pub(super) fn prepare<'a>(
         spec,
         counter,
         line,
-        &[(
-            if wide {
-                ckw::SELECTOR_WORD
-            } else {
-                ck::SELECTOR_WORD
-            },
-            (f + SELECT) * 8,
-        )],
+        &[(ck::SELECTOR_WORD, (f + SELECT) * 8)],
     );
     let mut pairs: Vec<_> = (0..7)
         .map(|i| (uni::compact_pin_word(base + i), ck::STEP_WORD + i))
         .collect();
     for i in 0..count_words {
-        pairs.push((
-            uni::compact_pin_word(base + 7 + i),
-            if wide {
-                ckw::OLD_WORD + i
-            } else {
-                ck::OLD_WORD
-            },
-        ));
+        pairs.push((uni::compact_pin_word(base + 7 + i), ck::OLD_WORD + i));
     }
     copy(spec, main, counter, &pairs);
     pairs.clear();
@@ -430,48 +421,58 @@ pub(super) fn prepare<'a>(
     })
 }
 
-/// The public anchor remains the first two query vectors and graph
-/// outputs. No fresh coordinates or quotient coefficients are sent
-/// separately at later steps. The 32-bit counter cannot wrap.
+
+/// One registered [`Program`] repeated over an SFQ1 anchor.
+///
+/// A receipt at count `n` states: the anchor graph has the given outputs,
+/// and `n` applications of the program lead from the registered start to
+/// `state`, publishing words whose rolling digest is `digest`. Receipts have
+/// the same length at every count. The receiver runs one Slab verification
+/// of the latest proof and one evaluation of the registered line polynomial.
+/// The five-word counter cannot wrap, so every accepted count has a Base
+/// ancestor. Receipts are transparent.
 pub struct Cycle<'g, 'a> {
     first: ProjectedVerifier<'g, 'a>,
     bridge: Query,
     first_id: [u8; 50],
     maps: Maps,
-    initial: Option<super::payment::Anchor>,
-    wide: bool,
+    program: Program,
+    start: Start,
+    tip_pin: usize,
+}
+
+/// The statement of an accepted receipt, as the receiver's own verification
+/// read it. `public` holds the words of the latest step only. Earlier ones
+/// are bound through `digest`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Accepted {
+    pub outputs: Vec<State>,
+    pub state: Vec<u64>,
+    pub public: Vec<u64>,
+    pub digest: Digest,
 }
 
 impl<'a> Graph<'a> {
-    /// Pin the source balances and original frontier history. The first
-    /// continuation block starts a separate, zero-origin request digest.
-    pub fn register_payments(
+    /// Register the Base and Step keys of `program` over this graph.
+    pub fn register_cycle(
         &self,
-        initial: [u64; 3],
-        history: State,
-    ) -> Result<Cycle<'_, 'a>, StepError> {
-        self.register_payments_mode(initial, history, false)
-    }
-
-    pub fn register_payments_wide(
-        &self,
-        initial: [u64; 3],
-        history: State,
-    ) -> Result<Cycle<'_, 'a>, StepError> {
-        self.register_payments_mode(initial, history, true)
-    }
-
-    fn register_payments_mode(
-        &self,
-        initial: [u64; 3],
-        history: State,
-        wide: bool,
+        program: Program,
+        start: Start,
     ) -> Result<Cycle<'_, 'a>, StepError> {
         let first = self.register_projected()?;
-        // first_values packs the folded statement, then copies its raw
-        // pins. Locate a direct copy of the tip using the receiver's own
-        // serializer, before reading any receipt. Seal and Pair have
-        // different pin layouts. Ignore all packed statement bytes.
+        let tip_pin = if start == Start::Tip {
+            self.tip_pin(&first)?
+        } else {
+            0
+        };
+        Cycle::register(first, program, start, tip_pin).map_err(StepError::Verifier)
+    }
+
+    // first_values packs the folded statement, then copies its raw pins.
+    // Locate a direct copy of the tip using the receiver's own serializer,
+    // before reading any receipt. Seal and Pair have different pin
+    // layouts. Ignore all packed statement bytes.
+    fn tip_pin(&self, first: &ProjectedVerifier<'_, 'a>) -> Result<usize, StepError> {
         let mut blank = vec![[0; 4]; self.nodes.len()];
         let (statement, _, _) = self.prepare(&blank)?;
         let pins = first.child.values(&blank)?;
@@ -489,26 +490,15 @@ impl<'a> Graph<'a> {
         if lo.len() != pins.len() || hi.len() != pins.len() {
             return Err(StepError::Codec);
         }
-        let tip_pin = header
-            + pins
-                .windows(left.len())
-                .enumerate()
-                .skip(statement.len().div_ceil(8))
-                .find_map(|(i, zero)| {
-                    let range = i..i + left.len();
-                    (zero == [0; 4] && lo[range.clone()] == left && hi[range] == right).then_some(i)
-                })
-                .ok_or(StepError::BadStatement("missing payment graph tip pins"))?;
-        let anchor = super::payment::Anchor {
-            initial,
-            history,
-            tip_pin,
-        };
-        Cycle::register(first, Some(anchor), wide).map_err(StepError::Verifier)
-    }
-
-    pub fn register_cycle(&self) -> Result<Cycle<'_, 'a>, StepError> {
-        Cycle::register(self.register_projected()?, None, false).map_err(StepError::Verifier)
+        pins.windows(left.len())
+            .enumerate()
+            .skip(statement.len().div_ceil(8))
+            .find_map(|(i, zero)| {
+                let range = i..i + left.len();
+                (zero == [0; 4] && lo[range.clone()] == left && hi[range] == right)
+                    .then_some(header + i)
+            })
+            .ok_or(StepError::BadStatement("missing graph tip pins"))
     }
 }
 fn normalized(c: &mut Compiled, shape: &Shape) -> Result<(), String> {
@@ -519,64 +509,61 @@ fn normalized(c: &mut Compiled, shape: &Shape) -> Result<(), String> {
 impl<'g, 'a> Cycle<'g, 'a> {
     fn register(
         first: ProjectedVerifier<'g, 'a>,
-        initial: Option<super::payment::Anchor>,
-        wide: bool,
+        program: Program,
+        start: Start,
+        tip_pin: usize,
     ) -> Result<Self, String> {
         let first_id = first.key.spec.spec_digest();
         let blank = vec![0; first.key.spec.dynamic_positions.len()];
+        let work = Work {
+            program: &program,
+            start: &start,
+            tip_pin,
+        };
         let seed = compile_mode(
             &first.key,
             first_id,
             &blank,
             &Input::dummy(&first.key)?,
             true,
-            Phase::Base([0; 50], initial, wide),
+            Phase::Base([0; 50], work),
         )?;
         let bridge = seed.query;
         let mut base = seed.assembly.key;
         let raw = base.spec.clone();
         let blank = vec![0; base.spec.dynamic_positions.len()];
         let mut shape = None;
+        let job = |base: [u8; 50], step: [u8; 50], old: Count| Job {
+            base,
+            step,
+            old,
+            maps: None,
+            quotient: None,
+            program: &program,
+            witness: None,
+        };
         for _ in 0..10 {
             let base_id = base.spec.spec_digest();
-            let job = Job {
-                base: base_id,
-                step: [0; 50],
-                count: 0,
-                wide_old: wide.then_some([0; 5]),
-                maps: None,
-                quotient: None,
-                ops: initial.map(|_| [0; 8]),
-            };
             let mut next = compile_mode(
                 &base,
                 base_id,
                 &blank,
                 &Input::dummy(&base)?,
                 true,
-                Phase::Step(job),
+                Phase::Step(job(base_id, [0; 50], [0; 5])),
             )?;
             let union = Shape::union(&raw, &next.assembly.key.spec)?;
             if shape.as_ref() == Some(&union) {
                 normalized(&mut next, &union)?;
                 let step = next.assembly.key;
                 let step_id = step.spec.spec_digest();
-                let job = Job {
-                    base: base_id,
-                    step: step_id,
-                    count: 1,
-                    wide_old: wide.then_some([1, 0, 0, 0, 0]),
-                    maps: None,
-                    quotient: None,
-                    ops: initial.map(|_| [0; 8]),
-                };
                 let mut check = compile_mode(
                     &step,
                     step_id,
                     &blank,
                     &Input::dummy(&step)?,
                     true,
-                    Phase::Step(job),
+                    Phase::Step(job(base_id, step_id, [1, 0, 0, 0, 0])),
                 )?;
                 normalized(&mut check, &union)?;
                 if !step.same_registration(&check.assembly.key)
@@ -604,8 +591,9 @@ impl<'g, 'a> Cycle<'g, 'a> {
                     bridge,
                     first_id,
                     maps,
-                    initial,
-                    wide,
+                    program,
+                    start,
+                    tip_pin,
                 });
             }
             base.spec = raw.clone();
@@ -615,6 +603,12 @@ impl<'g, 'a> Cycle<'g, 'a> {
         Err("no stable compact schedule".into())
     }
 
+    pub fn program(&self) -> &Program {
+        &self.program
+    }
+
+    /// Table variables, public words, local query fields, transcript
+    /// calls and structured regions of the Step key.
     pub fn dimensions(&self) -> (usize, usize, usize, usize, usize) {
         let k = &self.maps.step;
         (
@@ -628,6 +622,25 @@ impl<'g, 'a> Cycle<'g, 'a> {
 
     pub fn link_dimensions(&self) -> (usize, usize, usize) {
         self.maps.step.spec.link_dims()
+    }
+
+    /// Keccak rows between the Step transcript and the rows this program
+    /// already reserves. Each further hash port or digest block takes one.
+    pub fn free_hash_instances(&self) -> usize {
+        let c = self.program.capacity();
+        let calls = self.maps.step.spec.transcript.as_ref().unwrap().t_calls;
+        wrap::COMPACT_TREE_BASE - c.digest_blocks - c.hashes - calls
+    }
+
+    /// Bits of the 27-variable table not occupied by any segment.
+    pub fn free_table_bits(&self) -> usize {
+        let layout = &self.maps.step.layout;
+        (1usize << layout.bit_vars())
+            - layout
+                .segments()
+                .iter()
+                .map(|s| 1usize << s.vars)
+                .sum::<usize>()
     }
 
     fn first_values(&self, outputs: &[State], coords: &[E]) -> Result<Vec<u64>, StepError> {
@@ -648,9 +661,9 @@ impl<'g, 'a> Cycle<'g, 'a> {
         &self,
         outputs: &[State],
         anchor: &[E],
-        count: [u64; 5],
+        count: Count,
         carry: &[E],
-        work: Option<&[u64; WORK]>,
+        work: &[u64],
     ) -> Result<Vec<u64>, StepError> {
         let (a, b) = anchor.split_at(self.first.query.len());
         let mut public = self.first_values(outputs, a)?;
@@ -660,11 +673,9 @@ impl<'g, 'a> Cycle<'g, 'a> {
             .evaluate(&k.layout, &k.spec, self.first_id, &public, b)
             .map_err(StepError::Verifier)?;
         append_query(&mut public, b, answer);
-        if let Some(work) = work {
-            public.extend(work);
-        }
+        public.extend(work);
         public.extend(digest_words(&self.maps.step_id));
-        public.extend_from_slice(&count[..if self.wide { 5 } else { 1 }]);
+        public.extend(count);
         encode(&mut public, carry);
         Ok(public)
     }
@@ -673,66 +684,36 @@ struct Frame<'a> {
     outputs: Vec<State>,
     anchor: Vec<E>,
     carry: Vec<E>,
-    work: Option<[u64; WORK]>,
+    work: Vec<u64>,
     proof: &'a [u8],
 }
-fn increment_count(old: [u64; 5], wide: bool) -> Result<[u64; 5], StepError> {
+fn increment(old: Count) -> Result<Count, StepError> {
     let mut out = old;
-    if !wide {
-        if old[1..] != [0; 4] {
-            return Err(StepError::BadStatement("narrow counter words"));
-        }
-        let n: u32 = old[0]
-            .try_into()
-            .map_err(|_| StepError::BadStatement("counter exhausted"))?;
-        out[0] = n
-            .checked_add(1)
-            .ok_or(StepError::BadStatement("cycle counter exhausted"))?
-            .into();
-    } else {
-        let mut carry = 1u64;
-        for word in &mut out {
-            let (sum, overflow) = word.overflowing_add(carry);
-            *word = sum;
-            carry = overflow as u64;
-        }
-        if carry != 0 {
-            return Err(StepError::BadStatement("cycle counter exhausted"));
-        }
+    let mut carry = 1u64;
+    for word in &mut out {
+        let (sum, overflow) = word.overflowing_add(carry);
+        *word = sum;
+        carry = overflow as u64;
+    }
+    if carry != 0 {
+        return Err(StepError::BadStatement("cycle counter exhausted"));
     }
     Ok(out)
 }
 impl Cycle<'_, '_> {
-    fn read<'a>(
-        &self,
-        tip: State,
-        count: [u64; 5],
-        bytes: &'a [u8],
-    ) -> Result<Frame<'a>, StepError> {
+    fn read<'a>(&self, tip: State, count: Count, bytes: &'a [u8]) -> Result<Frame<'a>, StepError> {
         let mut r = Reader::new(bytes);
-        r.tag(if self.wide {
-            WIDE_WIRE
-        } else if self.initial.is_some() {
-            WORK_WIRE
-        } else {
-            WIRE
-        })
-        .ok_or(StepError::Codec)?;
-        for expected in count.into_iter().take(if self.wide { 5 } else { 1 }) {
+        r.tag(WIRE).ok_or(StepError::Codec)?;
+        for expected in count {
             if r.word() != Some(expected) {
                 return Err(StepError::BadStatement("wrong cycle count"));
             }
         }
         let outputs = read_outputs(&mut r, self.first.child.graph.nodes.len(), tip)?;
-        let work = if self.initial.is_some() {
-            let mut work = [0; WORK];
-            for word in &mut work {
-                *word = r.word().ok_or(StepError::Codec)?;
-            }
-            Some(work)
-        } else {
-            None
-        };
+        let mut work = vec![0; self.program.statement_words()];
+        for word in &mut work {
+            *word = r.word().ok_or(StepError::Codec)?;
+        }
         let anchor = r
             .exts(self.first.query.len() + self.bridge.len())
             .ok_or(StepError::Codec)?;
@@ -746,28 +727,17 @@ impl Cycle<'_, '_> {
         })
     }
 
-    pub fn verify(&self, tip: State, count: u32, bytes: &[u8]) -> Result<(), StepError> {
-        if self.wide {
-            return Err(StepError::BadStatement("wide count required"));
-        }
-        self.verify_count(tip, [count.into(), 0, 0, 0, 0], bytes)
-    }
-
-    pub fn verify_wide(&self, tip: State, count: [u64; 5], bytes: &[u8]) -> Result<(), StepError> {
-        if !self.wide {
-            return Err(StepError::BadStatement("narrow count required"));
-        }
-        self.verify_count(tip, count, bytes)
-    }
-
-    fn verify_count(&self, tip: State, count: [u64; 5], bytes: &[u8]) -> Result<(), StepError> {
+    /// Decide a receipt for the receiver's own tip and count, and return
+    /// the statement it proves. Compare `state` and `digest` with the
+    /// expected values. [`Program::digest`] recomputes a requested history.
+    pub fn verify(&self, tip: State, count: Count, bytes: &[u8]) -> Result<Accepted, StepError> {
         let frame = self.read(tip, count, bytes)?;
         let pins = self.public(
             &frame.outputs,
             &frame.anchor,
             count,
             &frame.carry,
-            frame.work.as_ref(),
+            &frame.work,
         )?;
         let key = if count == [0; 5] {
             &self.maps.base
@@ -784,72 +754,19 @@ impl Cycle<'_, '_> {
         {
             return Err(StepError::Verifier("cycle terminal scalar".into()));
         }
-        Ok(())
-    }
-
-    /// Decide a complete payment receipt against the receiver's ordered
-    /// request digest and three expected balances. The digest is linked to
-    /// each predecessor in the circuit's reserved Keccak row.
-    pub fn verify_payments(
-        &self,
-        outputs: &[State],
-        count: u32,
-        bytes: &[u8],
-        balances: [u64; 3],
-        history: [u64; 4],
-    ) -> Result<(), StepError> {
-        if self.wide {
-            return Err(StepError::BadStatement("wide count required"));
-        }
-        self.verify_payments_count(
-            outputs,
-            [count.into(), 0, 0, 0, 0],
-            bytes,
-            balances,
-            history,
-        )
-    }
-
-    pub fn verify_payments_wide(
-        &self,
-        outputs: &[State],
-        count: [u64; 5],
-        bytes: &[u8],
-        balances: [u64; 3],
-        history: [u64; 4],
-    ) -> Result<(), StepError> {
-        if !self.wide {
-            return Err(StepError::BadStatement("narrow count required"));
-        }
-        self.verify_payments_count(outputs, count, bytes, balances, history)
-    }
-
-    fn verify_payments_count(
-        &self,
-        outputs: &[State],
-        count: [u64; 5],
-        bytes: &[u8],
-        balances: [u64; 3],
-        history: [u64; 4],
-    ) -> Result<(), StepError> {
-        if self.initial.is_none() {
-            return Err(StepError::BadStatement("payment registration required"));
-        }
-        let tip = *outputs
-            .last()
-            .ok_or(StepError::BadStatement("missing tip"))?;
-        let frame = self.read(tip, count, bytes)?;
-        let work = frame.work.ok_or(StepError::Codec)?;
-        if frame.outputs != outputs || work[..3] != balances || work[11..15] != history {
-            return Err(StepError::BadStatement("payment request mismatch"));
-        }
-        self.verify_count(tip, count, bytes)
+        let (s, m) = (self.program.state_words(), self.program.public_words());
+        Ok(Accepted {
+            outputs: frame.outputs,
+            state: frame.work[..s].to_vec(),
+            public: frame.work[s..s + m].to_vec(),
+            digest: frame.work[s + m..].try_into().unwrap(),
+        })
     }
 
     fn issue(
         &self,
         outputs: &[State],
-        count: [u64; 5],
+        count: Count,
         anchor: &[E],
         mut c: Compiled,
         seed: [u8; 32],
@@ -864,26 +781,17 @@ impl Cycle<'_, '_> {
             return Err(StepError::BadStatement("cycle registration drift"));
         }
         let carry = decode(&c.public[c.public.len() - WIDTH * 5..]);
-        let work: Option<[u64; WORK]> = self.initial.map(|_| {
-            c.public[c.public.len() - extra(self.wide) - WORK..c.public.len() - extra(self.wide)]
-                .try_into()
-                .unwrap()
-        });
-        if self.public(outputs, anchor, count, &carry, work.as_ref())? != c.public {
+        let end = c.public.len() - EXTRA;
+        let work = c.public[end - self.program.statement_words()..end].to_vec();
+        if self.public(outputs, anchor, count, &carry, &work)? != c.public {
             return Err(StepError::BadStatement("cycle statement drift"));
         }
         let proof = key
             .prove_values(&c.public, c.assembly.words, seed)
             .map_err(StepError::Prover)?;
         let mut w = Writer::new();
-        w.tag(if self.wide {
-            WIDE_WIRE
-        } else if self.initial.is_some() {
-            WORK_WIRE
-        } else {
-            WIRE
-        });
-        for value in count.into_iter().take(if self.wide { 5 } else { 1 }) {
+        w.tag(WIRE);
+        for value in count {
             w.word(value);
         }
         for state in &outputs[..outputs.len() - 1] {
@@ -891,16 +799,15 @@ impl Cycle<'_, '_> {
                 w.word(x);
             }
         }
-        if let Some(work) = work {
-            for x in work {
-                w.word(x);
-            }
+        for x in work {
+            w.word(x);
         }
         w.exts(anchor);
         w.exts(&carry);
         w.part(&proof);
         Ok(w.finish())
     }
+
     /// Consume an unverified SFQ1 as the witness of the base adapter.
     pub fn begin(&self, tip: State, bytes: &[u8], seed: [u8; 32]) -> Result<Vec<u8>, StepError> {
         let mut r = Reader::new(bytes);
@@ -909,131 +816,89 @@ impl Cycle<'_, '_> {
         let mut anchor = r.exts(self.first.query.len()).ok_or(StepError::Codec)?;
         let pins = self.first_values(&outputs, &anchor)?;
         let input = Input::read(&mut r, true)?;
+        let work = Work {
+            program: &self.program,
+            start: &self.start,
+            tip_pin: self.tip_pin,
+        };
         let c = compile_mode(
             &self.first.key,
             self.first_id,
             &pins,
             &input,
             false,
-            Phase::Base(self.maps.step_id, self.initial, self.wide),
+            Phase::Base(self.maps.step_id, work),
         )
         .map_err(StepError::Prover)?;
         anchor.extend_from_slice(&c.coords);
         self.issue(&outputs, [0; 5], &anchor, c, seed)
     }
-    /// Prove one successor from only its predecessor. Do not decide
-    /// the old claim here. It is merged into the new terminal equation.
+
+    /// The line restriction's quotient by T(T+1), as an honest issuer
+    /// computes it for [`Self::advance_with_quotient`].
+    pub fn quotient(&self, old: &[E], fresh: &[E], out: &mut [E]) -> Result<(), String> {
+        let q = line_poly::prove(old, fresh, DEGREE, |x| self.maps.at(x))?;
+        out.copy_from_slice(&q);
+        Ok(())
+    }
+
+    /// Prove one application of the program from only the predecessor
+    /// receipt at `count`. `witness` assigns every program word and starts
+    /// at the predecessor's state. The predecessor is not decided here.
+    /// Its claim is merged into the new terminal equation.
     pub fn advance(
         &self,
         tip: State,
-        count: u32,
+        count: Count,
         bytes: &[u8],
+        witness: &[u64],
         seed: [u8; 32],
     ) -> Result<Vec<u8>, StepError> {
-        if self.wide {
-            return Err(StepError::BadStatement("wide count required"));
-        }
-        self.advance_impl(
-            tip,
-            [count.into(), 0, 0, 0, 0],
-            bytes,
-            seed,
-            None,
-            |old, fresh, out| {
-                let q = line_poly::prove(old, fresh, DEGREE, |x| self.maps.at(x))?;
-                out.copy_from_slice(&q);
-                Ok(())
-            },
-        )
-    }
-
-    /// Delegate the line restriction. The inputs end in (b, s), and
-    /// `out` holds ascending coefficients of the quotient by T(T+1).
-    /// The callback supplies the coefficients before the merge draw.
-    /// A wrong answer can give a locally valid proof with a false
-    /// terminal claim. Always use `verify` on the final receipt.
-    pub fn advance_with_quotient(
-        &self,
-        tip: State,
-        count: u32,
-        bytes: &[u8],
-        seed: [u8; 32],
-        fill: impl Fn(&[E], &[E], &mut [E]) -> Result<(), String>,
-    ) -> Result<Vec<u8>, StepError> {
-        if self.wide {
-            return Err(StepError::BadStatement("wide count required"));
-        }
-        self.advance_impl(tip, [count.into(), 0, 0, 0, 0], bytes, seed, None, fill)
-    }
-
-    pub fn pay(
-        &self,
-        tip: State,
-        count: u32,
-        bytes: &[u8],
-        ops: [u64; 8],
-        seed: [u8; 32],
-    ) -> Result<Vec<u8>, StepError> {
-        if self.wide {
-            return Err(StepError::BadStatement("wide count required"));
-        }
-        if self.initial.is_none() {
-            return Err(StepError::BadStatement("payment registration required"));
-        }
-        self.advance_impl(
-            tip,
-            [count.into(), 0, 0, 0, 0],
-            bytes,
-            seed,
-            Some(ops),
-            |old, fresh, out| {
-                let q = line_poly::prove(old, fresh, DEGREE, |x| self.maps.at(x))?;
-                out.copy_from_slice(&q);
-                Ok(())
-            },
-        )
-    }
-
-    pub fn pay_wide(
-        &self,
-        tip: State,
-        count: [u64; 5],
-        bytes: &[u8],
-        ops: [u64; 8],
-        seed: [u8; 32],
-    ) -> Result<Vec<u8>, StepError> {
-        if !self.wide || self.initial.is_none() {
-            return Err(StepError::BadStatement(
-                "wide payment registration required",
-            ));
-        }
-        self.advance_impl(tip, count, bytes, seed, Some(ops), |old, fresh, out| {
-            let q = line_poly::prove(old, fresh, DEGREE, |x| self.maps.at(x))?;
-            out.copy_from_slice(&q);
-            Ok(())
+        let frame = self.read(tip, count, bytes)?;
+        self.program
+            .check(&frame.work[..self.program.state_words()], witness)?;
+        self.advance_frame(frame, count, witness, seed, |old, fresh, out| {
+            self.quotient(old, fresh, out)
         })
     }
 
-    fn advance_impl(
+    /// Prove a candidate assignment without evaluating the program first,
+    /// and delegate the line restriction. The inputs end in (b, s), and
+    /// `out` holds ascending coefficients of the quotient by T(T+1),
+    /// supplied before the merge draw. Neither the witness nor the
+    /// quotient is trusted. A wrong one gives a receipt that `verify`
+    /// rejects.
+    pub fn advance_with_quotient(
         &self,
         tip: State,
-        count: [u64; 5],
+        count: Count,
         bytes: &[u8],
+        witness: &[u64],
         seed: [u8; 32],
-        ops: Option<[u64; 8]>,
         fill: impl Fn(&[E], &[E], &mut [E]) -> Result<(), String>,
     ) -> Result<Vec<u8>, StepError> {
-        if self.initial.is_some() != ops.is_some() {
-            return Err(StepError::BadStatement("wrong cycle work mode"));
-        }
-        let next = increment_count(count, self.wide)?;
         let frame = self.read(tip, count, bytes)?;
+        self.advance_frame(frame, count, witness, seed, fill)
+    }
+
+    fn advance_frame(
+        &self,
+        frame: Frame<'_>,
+        count: Count,
+        witness: &[u64],
+        seed: [u8; 32],
+        fill: impl Fn(&[E], &[E], &mut [E]) -> Result<(), String>,
+    ) -> Result<Vec<u8>, StepError> {
+        if witness.len() != self.program.witness_words() {
+            return Err(StepError::BadStatement("cycle witness length"));
+        }
+        let next = increment(count)?;
         let pins = self.public(
             &frame.outputs,
             &frame.anchor,
             count,
             &frame.carry,
-            frame.work.as_ref(),
+            &frame.work,
         )?;
         let input = Input::read(&mut Reader::new(frame.proof), true)?;
         let m = &self.maps;
@@ -1045,11 +910,11 @@ impl Cycle<'_, '_> {
         let job = Job {
             base: m.base_id,
             step: m.step_id,
-            count: count[0],
-            wide_old: self.wide.then_some(count),
+            old: count,
             maps: Some(m),
             quotient: Some(&fill),
-            ops,
+            program: &self.program,
+            witness: Some(witness),
         };
         let c = compile_mode(child, id, &pins, &input, false, Phase::Step(job))
             .map_err(StepError::Prover)?;

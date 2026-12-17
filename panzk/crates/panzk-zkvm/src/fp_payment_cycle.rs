@@ -1,18 +1,28 @@
-//! A separate Lair journal for a fixed payment checkpoint and SCW1 continuation.
+//! A separate Lair journal for a fixed payment checkpoint and its continuation
+//! by the general recursive cycle running the Lean-emitted payment program.
 //! The receiver prepares the request as blocks arrive. Deciding its tip
 //! requires one proof and no previous calls, child receipts or execution trace.
 use super::*;
 use crate::sem_vm::HashSpongeKind;
-use dsig_sheetpan::transition::join::prefix::{
-    cycle_work::{Ops, State as Balances},
-    payment_digest,
-};
+use crate::word_ivc::cycle::PAYMENT_WPRG;
+use dsig_sheetpan::transition::join::prefix::{Program, Start};
+
+/// `[payer, recipient, accumulated unit fees]`.
+pub type Balances = [u64; 3];
+/// Four `[first, second]` pairs. A zero second amount is a single transfer.
+pub type Ops = [u64; 8];
 
 const BLOCK: u32 = 4;
 const HASH: HashSpongeKind = HashSpongeKind::TurboShake12;
 /// Two seals, 87 draws and a fixed [6,3,3] opening schedule.
-pub const PAYMENT_FRAME_BYTES: usize = 334_632;
-const TAG: &[u8; 8] = b"SCW1\0\0\0\0";
+pub const PAYMENT_FRAME_BYTES: usize = 334_664;
+const TAG: &[u8; 8] = b"SCYC\0\0\0\0";
+
+/// The registered payment program. Its rows are the emitted bytes of
+/// `PanZk.Zkvm.CyclePayment.paymentStep`.
+pub fn payment_program() -> Program {
+    Program::from_lean_wprg(PAYMENT_WPRG).expect("the pinned payment program loads")
+}
 
 fn root([payer, paid, fees]: Balances) -> Root {
     HASH.hash64([0x4452475041590001, payer, paid, fees, 17, 19, 23, 29])
@@ -63,7 +73,9 @@ impl PaymentRequest {
             .blocks
             .checked_add(1)
             .ok_or(StatementMismatch("payment count exhausted"))?;
-        self.history = payment_digest(self.history, ops, after, n);
+        self.history = payment_program()
+            .digest(self.history, &ops, &after)
+            .map_err(|_| StatementMismatch("payment digest shape"))?;
         self.blocks = n;
         self.balances = after;
         Ok(())
@@ -83,7 +95,7 @@ impl PaymentRequest {
     }
 
     pub fn pin(&self) -> [u8; 32] {
-        let mut input = b"PanZK/SCW1/payment-order/v1".to_vec();
+        let mut input = b"PanZK/cycle/payment-order/v1".to_vec();
         input.extend(self.to_bytes());
         digest(&input)
     }
@@ -109,7 +121,7 @@ impl PaymentRequest {
 
 impl<'a> EndpointJournal<'a> {
     /// Enroll a distinct payment policy from a trusted projected cursor.
-    /// The first SCW1 receipt must cover the next two SemVM blocks as well
+    /// The first cycle receipt must cover the next two SemVM blocks as well
     /// as the entire continuation. Ordinary SFQ1 admission stays separate.
     pub fn payment_cycle(
         &self,
@@ -186,8 +198,10 @@ impl<'a> EndpointJournal<'a> {
         })
     }
 
-    /// The proof contains both verified seals, the initial root preimage
-    /// check, every payment block and its predecessor verification.
+    /// The proof contains both verified seals, every payment block and its
+    /// predecessor verification. The Base key fixes the first state to the
+    /// origin balances. Enrollment checked natively that the anchored tip
+    /// commits to those balances, so no hash of them is proved again.
     pub fn verify_payment_frame(
         &self,
         request: &PaymentRequest,
@@ -208,18 +222,17 @@ impl<'a> EndpointJournal<'a> {
         let graph = key
             .segment_join(origin.from, [4, 4], FoldProfile::ThreeStage)
             .map_err(|_| StatementMismatch("payment segments"))?;
-        graph
-            .register_payments(origin.balances, origin.end.history)
-            .and_then(|cycle| {
-                cycle.verify_payments(
-                    &[origin.middle, origin.end.commitment()],
-                    request.blocks,
-                    proof,
-                    request.balances,
-                    request.history,
-                )
-            })
+        let tip = origin.end.commitment();
+        let accepted = graph
+            .register_cycle(payment_program(), Start::Constant(origin.balances.to_vec()))
+            .and_then(|cycle| cycle.verify(tip, [request.blocks.into(), 0, 0, 0, 0], proof))
             .map_err(|_| StatementMismatch("invalid recursive payment receipt"))?;
+        if accepted.outputs != [origin.middle, tip]
+            || accepted.state != request.balances
+            || accepted.digest != request.history
+        {
+            return Err(StatementMismatch("payment request mismatch"));
+        }
         Ok(self.checked_extension(
             Frontier {
                 root: root(request.balances),
