@@ -201,7 +201,7 @@ def callStmt {block : BlockContext} {tx : Jaune.Transaction} {index : Nat} (snd 
         (p - block.baseFeePerGas)).toU256 ≠ emptyW) :
     TxStmt block tx index :=
   rootStmt snd t code G p S T Sf Cf _ _ (fun a => a.sender = snd ∧ t ≠ a.sender) rs ws hsg hto hauth hpre
-    hne hdel hTc
+    (.inl hne) hdel hTc
     (fun st bout hc hG hS => by
       obtain ⟨a, h1, h2, h3⟩ := hadmit st bout hc hG hS
       exact ⟨a, h1, h2, h3, h2, by rw [h2]; exact hts⟩)
