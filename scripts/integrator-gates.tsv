@@ -282,3 +282,4 @@ runtime-mem	panzk-zkvm	lib	-	pinned_tab_step_circuit_loads default_pinned_tab_ci
 lv-opening	dsig-binfield	lib	-	pcs::verify_kat::binpcs_verify_kat_file_is_current	light	-	--exact
 lv-opening	dsig-slab	test:uniform_zk_byte_verify_kat	-	uniform_zk_byte_verify_kat_file_is_current	light	-	--exact
 lv-opening	dsig-field	lib	-	duplex::tests::duplex_kat_file_is_current	light	-	--exact
+leanverifier	dsig-slab	lib	lean-wiring	wiring_lean::tests::	light	-	-

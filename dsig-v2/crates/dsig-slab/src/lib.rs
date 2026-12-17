@@ -71,6 +71,10 @@ pub mod slab_circuit;
 pub mod streaming_vole;
 pub mod twist;
 pub mod wiring;
+// Its tests are its only caller until `wiring.rs` evaluates through it.
+#[cfg(feature = "lean-wiring")]
+#[cfg_attr(not(test), allow(dead_code))]
+mod wiring_lean;
 pub mod word_ops;
 pub mod zk;
 
