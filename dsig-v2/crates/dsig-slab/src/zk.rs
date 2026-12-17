@@ -260,9 +260,20 @@ fn select_uniform_plan(
         let plan = UniformPlan::from_params(params, dsig_binfield::pcs::uniform::MIN_UNIFORM_ROWS_128).map_err(|_| ZkSlabError::TableSize)?;
         return place(plan).ok_or(ZkSlabError::TableSize);
     }
+    // Each size's hiding rows (Lean `Dsig.ConcreteSecurity.HidingRows`, checked there by
+    // `hidingRows_check`, `hidingRows_opening`, `hidingRows_layout`), in the table's order: each a
+    // first fold of its own, so the reserved rows and pads leave the table's data room. A target
+    // the hiding table holds no rows for (Qrom148) takes the transparent plan row of the size.
     (min_bits..=40)
-        .filter_map(|bv| UniformPlan::for_slab_128(bv, target).ok())
-        .find_map(place)
+        .find_map(|bv| {
+            let mut rows = dsig_binfield::pcs_plan::hiding_plans(bv, target).peekable();
+            if rows.peek().is_none() {
+                return UniformPlan::for_slab_128(bv, target).ok().and_then(place);
+            }
+            rows.filter_map(|row| pcs::BinPcsParams::from_row(row).ok())
+                .filter_map(|params| UniformPlan::from_params(params, dsig_binfield::pcs::uniform::MIN_UNIFORM_ROWS_128).ok())
+                .find_map(place)
+        })
         .ok_or(ZkSlabError::TableSize)
 }
 
