@@ -46,6 +46,14 @@ pub const BUILTINS: [&str; 13] = [
     "1nc1nerator11111111111111111111111111111111",
 ];
 
+/// The program loaders, which own every program and program-data account.
+pub const LOADERS: [&str; 4] = [
+    "BPFLoader1111111111111111111111111111111111",
+    "BPFLoader2111111111111111111111111111111111",
+    "BPFLoaderUpgradeab1e11111111111111111111111",
+    "LoaderV411111111111111111111111111111111111",
+];
+
 pub const FEATURE_PROGRAM: &str = "Feature111111111111111111111111111111111111";
 pub const UPGRADEABLE_LOADER: &str = "BPFLoaderUpgradeab1e11111111111111111111111";
 

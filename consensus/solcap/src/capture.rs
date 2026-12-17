@@ -336,6 +336,7 @@ pub fn cmd_capture(a: &CaptureArgs) -> Result<(), String> {
     };
     let mut parent = m.clone();
     let sysvar_owner = b58("Sysvar1111111111111111111111111111111111111");
+    let loaders: HashSet<Key> = ids::LOADERS.iter().map(|s| b58(s)).collect();
     let mut held: HashSet<Key> = HashSet::new();
     for (i, b) in chain.iter().enumerate() {
         let (mut k, t) = block_keys(b);
@@ -354,11 +355,14 @@ pub fn cmd_capture(a: &CaptureArgs) -> Result<(), String> {
             accounts.extend(feature_accounts.iter().map(|(k, v)| (*k, v.clone())));
         }
         // An account an earlier context holds is left out: a chained replay takes an account
-        // from the dump only if no earlier block had it in view (Svm `Chain.replayChild`), and
-        // program loading does not depend on a context's own accounts (`Exec.executeBlock_eq`
-        // holds for any program cache). The sysvars stay in every context: Svm reads rent and
-        // the epoch schedule from each context before it chains it.
-        accounts.retain(|k, a| a.owner == sysvar_owner || held.insert(*k));
+        // from the dump only if no earlier block had it in view (Svm `Chain.replayChild`). The
+        // sysvars stay in every context (Svm reads rent and the epoch schedule from each context
+        // before it chains it), and so do the loaders' accounts (programs, program data): Svm
+        // builds a block's program cache from its context's accounts and carries prepared images
+        // only for programs present in the latest slot. The cache does not change the replay
+        // (`Exec.executeBlock_eq` holds for any cache), but without it every invocation loads,
+        // verifies and decodes its program again: 40 to 100 s a block instead of seconds.
+        accounts.retain(|k, a| a.owner == sysvar_owner || loaders.contains(&a.owner) || held.insert(*k));
         let ctx = blockctx::Context { block: b, parent: &parent, accounts: &accounts, features: features.clone(), t1: &t1, t2: &t2 };
         let pb = blockctx::blockctx(&ctx);
         let footer = b.footer().unwrap();
