@@ -10,6 +10,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import { createServer } from "vite";
 
 const native = process.argv.includes("--native");
+const noon = native && process.env.P3_NOON === "1";
 const service = process.argv.includes("--service");
 const stream = process.argv.includes("--stream");
 const layers = process.argv.includes("--layers");
@@ -158,7 +159,7 @@ async function browserChecks(send, descriptor, deploy, transact) {
   const reopen = async (key, terms = []) => {
     const prf = Array.isArray(key) ? key : Array(32).fill(key);
     const page = await browser.newPage();
-    const threads = native ? await (await import("./p3-native-browser.mjs")).installNativeVault(page,process.env.P3_NATIVE_WASM,!!rows.quoteS03) : 1;
+    const threads = native ? await (await import("./p3-native-browser.mjs")).installNativeVault(page,process.env.P3_NATIVE_WASM,noon || !!rows.quoteS03) : 1;
     await page.exposeFunction("snapshotRpc", async ({method, params}) => {
       assert.ok(["eth_chainId", "eth_blockNumber", "eth_getBlockByNumber", "eth_call", "eth_getLogs"].includes(method));
       return rpc(method, ...params);
@@ -187,6 +188,10 @@ async function browserChecks(send, descriptor, deploy, transact) {
     }, {prf, terms, threads, fields:solanaExit ? null : orderBytes.map(b => [...b])});
     return {page, owner};
   };
+  if (noon) {
+    assert.ok(rows.delivery && rows.salted && !rows.batch && !rfq && !solanaExit);
+    return (await import("./noon-wallet.mjs")).runNoon({rpc,transact,rows,reopen,vault:to,sig,word});
+  }
   if (native && rows.delivery && !rows.batch && !rfq) {
     return (await import("./p3-delivery-wallet.mjs")).runDelivery({rpc,transact,rows,reopen,vault:to,sig,word,schedule});
   }

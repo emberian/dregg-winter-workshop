@@ -4,7 +4,9 @@ Working forelog, 16 December 2026. [Paper v0.2](https://doi.org/10.5281/zenodo.2
 
 **Research question.** Which decisions can a private computation leave open while giving independent people an immediately usable right? A decisive demonstration should exhibit both what another person can do after the issuer disappears and what still requires the participation of someone who retained discretion.
 
-## First construction to try
+## First construction
+
+[Noon delivery now runs on local Anvil](noon-delivery.md). The worker made an onward payment. The same five proofs worked across seven histories. Simply assigning an earlier claim shifted collection work to the first redeemer. The buyer can require the issuer to keep direct backing instead. The open question is whether private coordination across independent issuers can improve on a bilateral assignment at the same holder budgets and disclosure rights.
 
 Start with a single asset X, a common public maturity T, one ledger and identical recourse. Test treating a funded unit due at T as a separate asset series. The issuing vault locks X. The series itself circulates through ordinary shielded transfers. At or after T, extinguish the claim and release X exactly once. A holder must be able to split and transfer a claim before T. Locking an ordinary X note until T without providing that transfer operation fails the point of the experiment.
 
