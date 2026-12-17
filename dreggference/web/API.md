@@ -454,7 +454,7 @@ Changes on the daemon remain in place.
 | `#lab/zkml` | The selected endpoint supplies the latest inference report through `GET /v1/inference/status`. |
 | `#lab/requests`, `#lab/bounty` | Live POST requests for WIBE, RABE, onion submission and bounty proof verification can change daemon state. The Flappy bounty route records a claim locally. Payment requires an independent sponsor. |
 
-The [public gateway](ops/gateway.py) sends the catalog and the three role
+The [public gateway](../crates/dreggference-lease/src/bin/gateway.rs) sends the catalog and the three role
 traces to the standalone lab. Other lab routes run on the Devnet relay.
 The catalog describes the standalone process, so a successful catalog read
 does not establish relay availability.

@@ -55,7 +55,7 @@ fn project(bytes: &[u8], now: u64) -> Option<Value> {
     )
 }
 
-fn snapshot(path: &Path) -> Option<Value> {
+pub(super) fn snapshot(path: &Path) -> Option<Value> {
     if !path.is_absolute() || !path.is_file() {
         return None;
     }
