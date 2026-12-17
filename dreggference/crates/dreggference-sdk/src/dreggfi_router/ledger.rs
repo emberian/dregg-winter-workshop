@@ -20,6 +20,9 @@ use std::collections::{BTreeMap, HashSet};
 
 type Word = [u8; 32];
 const MAGIC: &[u8; 8] = b"DRGPLD01";
+// Only states carrying outstanding reservations use this extension. The
+// original domain still authenticates every byte, including the magic.
+const RESERVED_MAGIC: &[u8; 8] = b"DRGPLD02";
 const DOMAIN: &[u8] = b"DREGGFI/SOLANA-D12/LEDGER/v1";
 const SINGLE: usize = NoteDiscoveryEnvelope::STANDARD_BUCKET_WIRE_BYTES;
 /// V1 limits reconstruction cost separately from payload length. Larger
@@ -40,6 +43,7 @@ const _: () = assert!(
         + 32 * (LEAVES + MARKERS + LEAVES)
         + 40 * (ASSETS + LEAVES)
         + MEMOS * (4 + V3_FRAME_LEN)
+        + 4 + MEMOS * 64 // optional ordered (channel, exit ticket) pairs
         <= MAX_LEDGER_BYTES
         && SINGLE <= V3_FRAME_LEN
 );
@@ -137,6 +141,7 @@ struct PinnedLedger<'a> {
     balances: BTreeMap<Word, u64>,
     refunds: BTreeMap<Word, Option<(u32, usize)>>,
     memos: Vec<&'a [u8]>,
+    retained_exits: BTreeMap<Word, Word>,
 }
 
 impl<'a> PinnedLedger<'a> {
@@ -145,9 +150,11 @@ impl<'a> PinnedLedger<'a> {
             return Err("oversized ledger or wrong ledger pin".into());
         }
         let mut r = Reader(bytes);
-        if r.take(8)? != MAGIC {
-            return Err("unknown ledger version".into());
-        }
+        let reserved = match r.take(8)? {
+            magic if magic == MAGIC => false,
+            magic if magic == RESERVED_MAGIC => true,
+            _ => return Err("unknown ledger version".into()),
+        };
         let domain = ChainDomain::Solana {
             cluster_genesis: r.fixed()?,
             program_id: r.fixed()?,
@@ -181,6 +188,17 @@ impl<'a> PinnedLedger<'a> {
             let len = r.count(V3_FRAME_LEN)?;
             memos.push(r.take(len)?);
         }
+        let mut retained_exits = BTreeMap::new();
+        if reserved {
+            r.ordered(refunds.len(), |r, channel| {
+                retained_exits.insert(channel, r.fixed()?);
+                Ok(())
+            })?;
+            if retained_exits.is_empty() {
+                return Err("noncanonical empty exit reservation extension".into());
+            }
+            check_reservations(count, spent.len(), &refunds, &retained_exits)?;
+        }
         if !r.0.is_empty() {
             return Err("trailing ledger data".into());
         }
@@ -194,23 +212,62 @@ impl<'a> PinnedLedger<'a> {
             balances,
             refunds,
             memos,
+            retained_exits,
         })
     }
 }
 
+// Each positive append consumes at least one leaf and one history entry.
+// MAX_PINS allows an initial checkpoint plus LEAVES appends. A full
+// withdrawal publishes no discovery memo and needs no new refund record.
+fn fits(leaves: usize, markers: usize, tickets: usize) -> bool {
+    leaves <= LEAVES
+        && markers <= MARKERS
+        && tickets <= (LEAVES - leaves) / 3
+        && tickets <= (MARKERS - markers) / 2
+}
+
+fn check_reservations(
+    leaves: usize,
+    markers: usize,
+    refunds: &BTreeMap<Word, Option<(u32, usize)>>,
+    tickets: &BTreeMap<Word, Word>,
+) -> Result<(), String> {
+    if !fits(leaves, markers, tickets.len())
+        || tickets
+            .iter()
+            .any(|(nf, tag)| *tag == [0; 32] || !refunds.contains_key(nf))
+    {
+        return Err("invalid retained exit capacity or channel".into());
+    }
+    Ok(())
+}
+
 impl ChainShieldedPool {
-    /// Check available space for one PayWord settlement immediately
-    /// followed by its verified three-output withdrawal. This is only a
-    /// preflight against this checkpoint, not a reservation.
+    /// Check room for one PayWord claim and its three-output withdrawal,
+    /// preserving every previously reserved exit. This is only preflight.
     pub fn check_payout_room(&self, refund: bool) -> Result<(), String> {
         let deliveries = 1 + usize::from(refund);
-        if self.leaf_commitments.len() > LEAVES - (deliveries + 3)
-            || self.published_memos.len() > MEMOS - deliveries
-            || self.spent_nullifiers.len() > MARKERS - 3
+        if self.published_memos.len() > MEMOS - deliveries
+            || !fits(
+                self.leaf_commitments.len() + deliveries + 3,
+                self.spent_nullifiers.len() + 3,
+                self.retained_exits.len(),
+            )
         {
             return Err("local ledger has no room for payout and withdrawal".into());
         }
         Ok(())
+    }
+
+    /// Same combined resource budget as immediate payout. Only successful
+    /// LocalMarket::commit_retained actually reserves the exit share.
+    pub fn check_retain_room(&self, refund: bool) -> Result<(), String> {
+        self.check_payout_room(refund)
+    }
+
+    pub fn has_retained(&self, channel: Word) -> bool {
+        self.retained_exits.contains_key(&channel)
     }
 
     fn check_checkpoint(&self) -> Result<(), String> {
@@ -231,6 +288,12 @@ impl ChainShieldedPool {
             return Err("unsupported local ledger state or size".into());
         }
 
+        check_reservations(
+            leaves,
+            self.spent_nullifiers.len(),
+            &self.payword_refunds,
+            &self.retained_exits,
+        )?;
         Self::check_deliveries(leaves, memos, &self.payword_refunds, |nf| {
             self.is_nullifier_spent(nf)
         })
@@ -298,7 +361,11 @@ impl ChainShieldedPool {
             return Err("expected Solana pool".into());
         };
         let mut out = Vec::new();
-        out.extend(MAGIC);
+        out.extend(if self.retained_exits.is_empty() {
+            MAGIC
+        } else {
+            RESERVED_MAGIC
+        });
         for field in [
             cluster_genesis,
             program_id,
@@ -330,6 +397,13 @@ impl ChainShieldedPool {
         for frame in &self.published_memos {
             out.extend((frame.len() as u32).to_le_bytes());
             out.extend(frame);
+        }
+        if !self.retained_exits.is_empty() {
+            out.extend((self.retained_exits.len() as u32).to_le_bytes());
+            for (nf, tag) in &self.retained_exits {
+                out.extend(nf);
+                out.extend(tag);
+            }
         }
         let digest = pin(&out);
         Ok((out, digest))
@@ -370,6 +444,7 @@ impl ChainShieldedPool {
             .extend(view.locks.iter().copied());
         pool.vault_balances = view.balances;
         pool.payword_refunds = view.refunds;
+        pool.retained_exits = view.retained_exits;
         pool.published_memos = view.memos.into_iter().map(<[u8]>::to_vec).collect();
         for &cm in view.commitments {
             let (_, tip) = pool.tree.insert(cm).ok_or("invalid ledger leaf")?;

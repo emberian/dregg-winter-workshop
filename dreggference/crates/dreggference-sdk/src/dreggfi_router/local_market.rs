@@ -15,6 +15,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[path = "retained.rs"]
+mod retained;
+pub use retained::{
+    reserved_exit_digest, retain_effect, RetainTerms, RESERVED_EXIT_CONTEXT, RETAIN_CONTEXT,
+};
+
 type Pin = [u8; 32];
 const HEAD: &str = "market-head";
 const PREFIX: &str = "market-ledger-";
@@ -333,6 +339,15 @@ impl LocalMarket {
     /// Commit an already verified append, or acknowledge an identical tip.
     /// Reopen after any storage error to resolve which publication won.
     pub fn commit(&mut self, pool: ChainShieldedPool) -> Result<Pin, String> {
+        if let Some(old) = self.pool() {
+            if old.retained_exits != pool.retained_exits {
+                return Err("ordinary commit changed reserved exit capacity".into());
+            }
+        }
+        self.commit_ordered(pool)
+    }
+
+    fn commit_ordered(&mut self, pool: ChainShieldedPool) -> Result<Pin, String> {
         if self.uncertain {
             return Err("reopen market after uncertain publication".into());
         }

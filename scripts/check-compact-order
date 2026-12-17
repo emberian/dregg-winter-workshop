@@ -56,7 +56,7 @@ def no_snapshots(state):
             require(path.name not in {"ledger.bin", "withdrawn.bin", "settled.bin"},
                     "full snapshot in signer state")
             with path.open("rb") as stream:
-                require(stream.read(8) != b"DRGPLD01", "ledger copied to signer")
+                require(stream.read(8) not in {b"DRGPLD01", b"DRGPLD02"}, "ledger copied to signer")
 
 
 def inspect_job(base, role, ticks, projections, log):

@@ -1,19 +1,14 @@
 # Retain a D12 service payment for the next purchase
 
-16 December 2026 · Local ordered ledger · post-verification experiment
+16 December 2026 · Local ordered ledger · SDK integration
 
-A worker can authorize an exact PayWord collection without requesting
-the immediately following public withdrawal. The retained effect
-requires **one channel marker, one proceeds leaf, an optional refund
-leaf, their ordered envelopes and no change to any reserve**. A later
-payment still requires separate authorization. This is the missing
-host-side step between a claim and the [supplier experiment](pool5-supplier.md).
-
-The [Rust differential](../../dreggference/scripts/pool5_claim_only.rs)
-checks a proposed signed effect against the SDK's settlement mutation,
-checkpoint encoding and ordered recovery. The running market still
-requires the withdrawal. No application endpoint, network or settlement
-policy was changed.
+The [SDK](../../dreggference/crates/dreggference-sdk/src/dreggfi_router/retained.rs)
+can publish a signed retained claim with room for a later operator
+withdrawal. The claim consumes **one channel marker, one proceeds leaf,
+an optional refund leaf and their ordered envelopes**. Every asset
+balance remains unchanged. This is a separate decision from the ordinary
+immediate withdrawal. A later private payment requires its own approval
+and proof, as in the [supplier experiment](pool5-supplier.md).
 
 ## What ran
 
@@ -21,102 +16,116 @@ Run `DSIG_THREADS=2 scripts/check-pool5-claim-only` at the repository
 root. The [runner](../../scripts/check-pool5-claim-only) needs rustc
 compatible with the warm native `dreggference_wire` rlib with alloc,
 `ml_dsa` and their dependencies under `target/debug/deps`. Set
-`DREGG_CLAIM_DEPS` for another warm dependency directory. It runs
-a single temporary Rust executable, without a workspace rebuild.
+`DREGG_CLAIM_DEPS` for another warm dependency directory. It runs a
+single temporary Rust executable without a workspace rebuild.
 
-* Real tick issuance and verification for four synthetic leases. Each
-  reserves eight quote units at two per tick. The committed channel
-  sits at index 0. Another asset is deposited before the claim so
-  proceeds begin at index 2, while envelopes begin at offset 0.
-* Real [D12 witness](../../dreggference/crates/dreggference-wire/src/pool5_payword.rs)
-  construction, including authorization, path, tick preimage and amounts.
-  Each trace has 12,814 words. The buyer's competing refund is too early
-  at slot 499. Both alternatives pass their slot checks at 500 and share
-  the same burn. Applying either effect first rules out the other.
-* Actual ML-DSA-44 signing under a synthetic key and verification with
-  the wire verifier. The host commits the approved candidate and a
-  subsequent unrelated deposit, releases the writer, then reopens from
-  disk. Lookup by the first spend reconstructs the original terminal,
-  including after the unrelated deposit. It requires the original signed
-  decision and terms. This is a lost-reply test, without an OS crash.
+The [differential](../../dreggference/scripts/pool5_claim_only.rs) checks
+four synthetic leases, each reserving eight quote units at two per tick.
+Real tick issuance and verification precede the [D12 witness](../../dreggference/crates/dreggference-wire/src/pool5_payword.rs)
+construction. The witness checks authorization, path, tick preimage and
+amounts. Each claim trace has 12,814 words. The buyer's competing refund
+is too early at slot 499. Both alternatives pass their slot checks at
+500 and share the same burn. Applying either first rules out the other.
 
-| Verified ticks | Worker | Refund | New leaves | Framed bytes | Retained checkpoint | With immediate withdrawal |
+| Verified ticks | Worker | Refund | New leaves | Framed bytes | Retained checkpoint with ticket | Immediate withdrawal checkpoint |
 |---:|---:|---:|---:|---:|---:|---:|
-| 1 | 2 | 6 | 2 | 4,272 | 4,752 | 4,912 |
-| 2 | 4 | 4 | 2 | 4,272 | 4,752 | 4,912 |
-| 3 | 6 | 2 | 2 | 4,272 | 4,752 | 4,912 |
-| 4 | 8 | 0 | 1 | 2,126 | 2,570 | 2,730 |
+| 1 | 2 | 6 | 2 | 4,272 | 4,820 | 4,912 |
+| 2 | 4 | 4 | 2 | 4,272 | 4,820 | 4,912 |
+| 3 | 6 | 2 | 2 | 4,272 | 4,820 | 4,912 |
+| 4 | 8 | 0 | 1 | 2,126 | 2,638 | 2,730 |
 
-The 160 bytes saved per checkpoint are three commitments and two
-nullifiers at 32 bytes each. The deferred work includes the entire
-withdrawal proof. Checkpoint size does not price proving, signatures,
-persistent history or later redemption.
+The retained choice defers one withdrawal proof and saves three 32-byte
+commitments and two 32-byte markers. The first outstanding ticket adds
+68 bytes to the checkpoint, leaving a **92-byte** reduction here. Each
+additional outstanding ticket takes 64 bytes. These numbers exclude
+proofs, signatures, persistent history and eventual redemption.
 
-**Execution boundary.** To avoid linking the whole node, the runner
-projects the relevant current [router](../../dreggference/crates/dreggference-sdk/src/dreggfi_router.rs)
-methods into the executable, including the state mutation after
-`settle_payword` verification. It imports the current ledger codec,
-envelope codec and local market source. The test adapter supplies
-local error types and temporary-file entropy, and uses hex for snapshot
-filenames instead of Solana address formatting. Real framing contains
-synthetic ciphertext bytes. The separate immediate withdrawal uses
-synthetic spend fields at the SDK's verified-transition boundary.
-No proof production, cryptographic claim verification, decryption,
-independent backing, application admission or SBF execution follows from
-this result. The [supplier experiment](pool5-supplier.md) covers wallet
-proofs and opening separately.
+The operator uses real ML-DSA-44 signatures under synthetic keys. The
+host commits each approved candidate, accepts a later unrelated deposit,
+and reopens the ordered store from disk. Original signed recovery
+succeeds both before and after the operator uses its ticket. The later
+withdrawal uses a real spend witness built on the retained note at its
+actual position. It consumes two markers and debits the public amount.
+Changed bindings, wrong signatures, stale predecessors and repeat
+submissions fail. Marker pressure and malformed ledger extensions are
+also tested, including malformed states with recomputed checksums.
 
-## What the operator must approve
+**Execution boundary.** The runner projects the relevant [router](../../dreggference/crates/dreggference-sdk/src/dreggfi_router.rs)
+methods into a small executable including the state mutation after
+`settle_payword` verification. It imports the current retained, ledger,
+envelope and ordered market code. The adapter supplies local error
+types and temporary-file entropy, and uses hex snapshot filenames.
+Framed ciphertexts are synthetic. The immediate-withdrawal comparator
+uses synthetic spend fields. This check reaches witness generation,
+signature checks and ordered state changes. It does not run the
+application RPC, ZK proof generation or verification, decryption, reserve
+backing or SBF dispatch. The separate [supplier experiment](pool5-supplier.md)
+covers wallet proofs and openings. [Community capital](../../community_press/check-capital)
+also reruns the SDK effect comparison, using its own unreserved ledger
+model and replacement schedule.
 
-The operator signs a distinct retained-payment digest under context
-`market/retain-intent/v1`. The proposed digest includes the domain
-`DREGGFI/RETAIN-EFFECT/v1`, scope, predecessor pin, funded commitment
-and position, reservation, channel nullifier, asset, earned tick count,
-reserved and earned amounts, first new leaf position, output count,
-proceeds and refund commitments, resulting root and ordered memo hash.
-The complete predecessor fixes the starting memo offset. Ledger
-reconstruction checks its exact successor offset independently of the
-leaf index. The buyer refund always follows proceeds if present.
+## Authorization and recovery
 
-At recovery, replaying just the SDK mutation on the authenticated
-predecessor must reproduce the entire next checkpoint. This catches
-extra markers, changed liabilities including other assets, missing
-frames and changed refund positions. The signature distinguishes an
-altered ciphertext or another valid trace for the same voucher with a
-different payee salt. The current withdrawal comparator rejects every
-retained example. The retained comparator rejects each withdrawal and
-buyer timeout.
+1. Independently authenticate the funded commitment, index, reservation,
+   authority and earned amount. Verify the entire claim and ordered
+   envelopes using `settle_payword`. The operator must open its note
+   before signing. The host must verify earnings from its authenticated
+   voucher. The public claim conceals ticks, asset and amounts.
+2. The wallet computes `retain_effect` from `RetainTerms`, scope, first
+   new leaf, successor root, commitments and envelopes. Under
+   `market/retain-intent/v1` sign the SHA-256 digest with domain
+   `DREGGFI/RETAIN-EFFECT/v1`. It binds the exact predecessor, funded
+   position, channel burn, reservation, asset, reserved and earned
+   amounts, tick count, ordered outputs, resulting root and memo hash.
+   Keep the [signed decision](compute-retention.md) before submission.
+3. Verify the expensive proof outside the writer lock and reacquire
+   the same head. `LocalMarket::commit_retained` compares the complete
+   candidate against deterministic replay on the locked predecessor,
+   verifies the operator signature, adds a ticket then commits in one
+   ordered publication. Return the final checkpoint pin. The unsigned
+   candidate pin excludes the ticket and therefore differs.
+4. On lost reply, `recover_retained` locates the [first accepted burn](../../dreggference/crates/dreggference-sdk/src/dreggfi_router/local_market.rs),
+   reconstructs the exact successor, checks the original signature and
+   matches the key and effect to its ticket. Another valid witness for
+   the same voucher and amount with a different receipt salt does not
+   match. For buyer recovery `retained_claim_since` checks the accepted
+   transition and returns the first leaf and memo offsets. They differ
+   in this test. Authenticate the refund independently before spending.
+5. A later withdrawal needs a separately verified spend proof and
+   destination. The approving operator signs `reserved_exit_digest`
+   under `market/reserved-exit/v1` for the current head, original channel
+   and effect and the exact spend statement. `commit_verified_reserved_exit`
+   applies the spend and removes only this ticket atomically. The ticket
+   grants checkpoint room only. A generic append cannot consume it.
 
-**The public claim statement hides the tick count, asset and amounts.**
-The operator must check its opening before signing. The host needs an
-independent reservation and voucher decision. This digest records their
-agreement. It does not turn the concealed amount into a publicly proved
-claim field. The existing secret opening, delivery checks and operator
-key pin must stay in the application.
+## Capacity and limits
 
-## Integration and progress conditions
+For L occupied leaves, N spent markers and T outstanding operator tickets,
+enforce L + 3T ≤ 8,192 and N + 2T ≤ 16,384 on export, reopen and commit.
+A withdrawal uses no extra memo slot. The 2,048-frame ceiling still
+applies at collection. Each accepted append uses at least one leaf, so
+8,193 history positions include the initial state and all later appends.
+The [checkpoint](../../dreggference/crates/dreggference-sdk/src/dreggfi_router/ledger.rs)
+retains its original DRGPLD01 bytes when T is zero. DRGPLD02 appends a
+nonempty ordered map from channel marker to a commitment to the
+approving public key and effect. The complete table participates in the
+authenticated checkpoint. The head and backing store remain trusted
+against rollback. V1-only observers, including
+[the compute observer](../../scripts/compute_service/observer.py), need
+a separate format and policy update before reading this mode.
 
-1. Introduce an explicit retained mode at the [operator](../../dreggference/crates/dreggference-node/src/market/compact.rs)
-   and [host](../../dreggference/crates/dreggference-node/src/market/payout.rs).
-   Preserve funding observation, signed request and independently
-   checked earnings. Persist the [intent before release](compute-retention.md).
-   Give each mode its own signed domain and recovery path.
-2. Keep the complete claim verifier and `settle_payword` call in
-   [payout_apply](../../dreggference/crates/dreggference-node/src/market/payout_apply.rs).
-   Verify outside the writer lock. Require the same head again before
-   committing. On lost reply use [first_spend and predecessor](../../dreggference/crates/dreggference-sdk/src/dreggfi_router/local_market.rs)
-   and verify the exact retained effect. Never infer receipt from a
-   consumed marker alone.
-3. Reserve future append capacity or provide authenticated rollover.
-   The test fills the [local ledger](../../dreggference/crates/dreggference-sdk/src/dreggfi_router/ledger.rs)
-   to 8,190 prior leaves. A retained pair reaches 8,192 and exports.
-   A later three-output withdrawal fits the underlying D12 tree but
-   its checkpoint export fails. Existing `check_payout_room(true)`
-   rejects that original position. Keep the combined payout preflight.
-   A preflight alone reserves no space against future writers. The
-   2,048-memo cap and retained history budget are separate constraints.
-4. A [Solana sponsor](solana-payword-rpc.md) has its own proof package,
-   fee journal and staged-account lifecycle. Closing a stage gives no
-   receipt placement. Preserve the scope, exact delivery frames and
-   confirmed positions before reporting a spendable balance. No rent,
-   packet or fee saving is priced by this local host model.
+In the shared-capacity test two operators initially see 8,183 leaves.
+The first claim adds one and reserves three. The other stale candidate
+is refused. With a fresh approval the second claim adds two and reserves
+three more. Both tickets survive restart. An unrelated deposit cannot
+use any of the six remaining positions. The two operators redeem in
+reverse order, reaching exactly 8,192 leaves with six total burns.
+
+The final two quote units are a buyer refund. **Only the two operator
+exits had reserved space.** The test demonstrates why this local policy
+alone cannot promise recovery of every remaining balance. A buyer
+guarantee needs separately funded capacity or authenticated rollover.
+Lost signing keys and unredeemed tickets can leave space idle. No expiry,
+transfer of the ticket, gas budget or inclusion guarantee is assumed.
+A [Solana sponsor](solana-payword-rpc.md) still needs an independent
+fee journal, authorization and publication path.
