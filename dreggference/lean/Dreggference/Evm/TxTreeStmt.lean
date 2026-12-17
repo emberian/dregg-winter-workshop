@@ -418,30 +418,33 @@ def RootEnd.ResOk (rules : ForkRules) (t : Address) : RootEnd → Res → Prop
 
 /-- **A call tree of accepted path keys is the transaction's top-level frame.** For every state the
 transaction is admitted on whose target has the code, the root frame is `⟨0, context, entryState⟩`;
-if on each such state the tree's frames are linked, its accesses are `evs` and its composed result
-ends as `o` says (`hdet`), then `RootRuns` holds: the frame's run is the composed result
-(`CallTreeAcc.keyTree_acc_run`) and a finished run leaves the view `evs` replays to.
+if on each such state on whose entry view the accesses `evs` replay, the tree's frames are linked,
+its accesses are `evs` and its composed result ends as `o` says (`hdet`), then `RootRuns` holds: the
+frame's run is the composed result (`CallTreeAcc.keyTree_acc_run`) and a finished run leaves the
+view `evs` replays to.
 
 Who discharges the hypotheses: `hacc`, the verification of each frame's proof against its key;
-`hdet` is the call tree's frame condition on every state the transaction's reads describe: the
-links (`KeyTree.Linked`: guards, the observed words' table and code links, the call records), the
-accesses the frames publish (`KeyTree.acc`), and the gas, refund and logs of the composed result.
-Its determinism in the tree's reads is not proven: `KeyTree.acc` and the composed result are
-computed by Jaune's instructions on the frame states, which read the state at the keys the
-accesses record and price `SSTORE` from the transaction's original state; and the gas left of a
-path is not an expression the path circuits constrain (`LowerStatement`). -/
+`hdet` is the call tree's frame condition: on every admitted state on which the published accesses
+replay, the links (`KeyTree.Linked`: guards, the observed words' table and code links, the call
+records), the accesses (`KeyTree.acc` is `evs`) and the ending, gas, refund and logs of the
+composed result. The recorded run of a transaction is an instance on its own pre-state. The
+theorem that discharges it on every such state is not built: it defines the accesses from the
+published words alone (children by call-record index) and shows that a state on which they replay
+runs along the tree; the gas of each frame must then be a word its circuit constrains
+(`SymGas.Tree.meter` over every node), which the path circuits do not yet do (`LowerStatement`). -/
 theorem keyTree_rootRuns {block : BlockContext} {tx : Jaune.Transaction} {t : Address} {code : ByteArray}
     {A : Transaction.Admitted → Prop} {evs : List Acc} {o : RootEnd} (hsg : block.rules.stateGas = none)
     (T : KeyTree) (hacc : T.Accepted)
     (hdet : ∀ (st : State) (bout : BlockOutput) (index : Nat) (a : Transaction.Admitted), ¬ Collision →
       Transaction.admit block st bout tx index = .ok a → A a → st.getCode t = code →
+      ∀ g, Acc.steps (view (entryState block st a tx t).world.state) evs = some g →
       T.Linked ⟨0, context block st a tx t, entryState block st a tx t⟩ ∧
       T.acc ⟨0, context block st a tx t, entryState block st a tx t⟩ = some evs ∧
       ∃ r, T.toCall.res ⟨0, context block st a tx t, entryState block st a tx t⟩ = some r ∧
         o.ResOk block.rules t r) :
     RootRuns block tx t code A evs o := by
   intro st bout index a g hc hadm hA hcode hs
-  obtain ⟨hl, ha, r, hr, hok⟩ := hdet st bout index a hc hadm hA hcode
+  obtain ⟨hl, ha, r, hr, hok⟩ := hdet st bout index a hc hadm hA hcode g hs
   obtain ⟨r', hr', hrun, hv⟩ := keyTree_acc_run hc T hacc _ hsg hl ha hs
   rw [hr] at hr'
   cases hr'
@@ -496,6 +499,7 @@ def treeStmt {block : BlockContext} {tx : Jaune.Transaction} {index : Nat} (snd 
     (hacc : K.Accepted)
     (hdet : ∀ (st : State) (bout : BlockOutput) (index : Nat) (a : Transaction.Admitted), ¬ Collision →
       Transaction.admit block st bout tx index = .ok a → A a → st.getCode t = code →
+      ∀ g, Acc.steps (view (entryState block st a tx t).world.state) evs = some g →
       K.Linked ⟨0, context block st a tx t, entryState block st a tx t⟩ ∧
       K.acc ⟨0, context block st a tx t, entryState block st a tx t⟩ = some evs ∧
       ∃ r, K.toCall.res ⟨0, context block st a tx t, entryState block st a tx t⟩ = some r ∧
