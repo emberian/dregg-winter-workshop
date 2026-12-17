@@ -167,9 +167,16 @@ fn mixer_cycle_step_on_vulkan_has_the_cpu_receipt_bytes() {
     let reps: usize = std::env::var("CYCLE_GPU_REPS").ok().and_then(|s| s.parse().ok()).unwrap_or(3);
     for rep in 0..reps {
         let transfers = gpu.transfer_stats();
+        let keccak = gpu.keccak_gkr_stats();
         let ((receipt, gpu_ms), stats) = try_with_gpu(&gpu, step).expect("a GPU scope");
         let moved = gpu.transfer_stats().since(&transfers);
+        let keccak_now = gpu.keccak_gkr_stats();
         assert!(receipt == cpu, "GPU receipt bytes differ from the CPU receipt's");
+        println!(
+            "  GPU step {rep}: Keccak GKR traces {}, layers on the GPU {}",
+            keccak_now.traces - keccak.traces,
+            keccak_now.grid_calls - keccak.grid_calls
+        );
         println!(
             "  GPU step {rep}: {gpu_ms:.1} ms, bytes identical; device: {} commits, {} opens, pcs kernels {:.1} ms, \
              {} dense sessions ({:.1} ms), {} pow grinds ({:.1} ms), {} CPU fallbacks; {} jobs, {} uploads {} B, {} downloads {} B",
