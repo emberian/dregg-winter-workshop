@@ -1125,10 +1125,10 @@ private theorem pacCrt4Sum_step_vc
     refine ⟨by assumption, ?_⟩
     apply Exists.intro; apply Exists.intro; apply Exists.intro
     refine ⟨by assumption,
-      (by have hb : (0#64 : BitVec 64).toNat < 2 ^ 32 ∧ (heap ((heap (r0.arg1 + 2#64)).1 + r0.arg0)).2.toNat < 2 ^ 32 := by assumption; exact hb.2),
+      (by have hb : (0#64 : BitVec 64).toNat < 2 ^ 32 ∧ (heap ((heap (r0.arg1 + 2#64)).1 + r0.arg0)).2.toNat < 2 ^ 32 := (by assumption); exact hb.2),
       by assumption,
-      (by have hb : (0#64 : BitVec 64).toNat < 2 ^ 32 ∧ (heap ((heap (r0.arg1 + 1#64)).1 + r0.arg0)).2.toNat < 2 ^ 32 := by assumption; exact hb.2),
-      (by dsimp only [pW, deltaW, pIdx]; exact (‹_ < (if extractField64 0 32 (r0.carry.getD 0 0#64) = 0#64 then (2305843009213693951#64 : BitVec 64) else _).toNat ∧ _ < _.toNat ∧ _›).2.2),
+      (by have hb : (0#64 : BitVec 64).toNat < 2 ^ 32 ∧ (heap ((heap (r0.arg1 + 1#64)).1 + r0.arg0)).2.toNat < 2 ^ 32 := (by assumption); exact hb.2),
+      (by dsimp only [pW, deltaW, pIdx]; exact (‹_ < (if extractField64 0 32 (r0.carry.getD 0 0#64) = 0#64 then (2305843009213693951#64 : BitVec 64) else _).toNat ∧ _ < BitVec.toNat _ ∧ _›).2.2),
       by assumption, by assumption, by dsimp only [pW, pIdx]; assumption⟩
 
 /-- **Soundness of `R_14: pac_crt4_sum` (`pacCrt4Sum_sound`):**
@@ -1771,7 +1771,7 @@ theorem reflective_zolean_bus_bridge_sound_on
     (hReflBook : BookSem reflectiveTacticsSemBook heap sponge r)
     (hReflSound : BookSem reflectiveTacticsSemBook heap sponge r → DomainProp)
     {H : PanZk.ZkLean.SemVmBook.Sponge64} {Q : PanZk.ZkLean.SemVmBook.Block64 → Prop}
-    (hInj : PanZk.ZkLean.SemVmBookSound.SpongeInjOn H Q)
+    (hInj : PanZk.ZkLean.SemVmBook.SpongeInjOn H Q)
     (env : PanZk.ZkLean.Env) (schema : BitVec 64)
     (ReflPredImp ReflPredHyp GoalExpr pfMeta pfRefl : PanZk.ZkLean.Expr)
     (salt₁ salt₂ : PanZk.ZkLean.SemVmBook.Hash256)

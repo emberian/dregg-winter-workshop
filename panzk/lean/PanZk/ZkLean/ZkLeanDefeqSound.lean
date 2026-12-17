@@ -23,6 +23,9 @@ private theorem toNat_le_of_eq_bv {x c : BitVec 64} {bound : Nat}
     (hx : x = c) (hc : c.toNat ≤ bound) : x.toNat ≤ bound := by
   rw [hx]; exact hc
 
+/-- Bit `0` of a SemVM mask word, in the `getElem` form the condition hypotheses carry. -/
+theorem maskOf_getElem_zero (b : Bool) : (maskOf b)[0] = b := by cases b <;> rfl
+
 def ValidBindIotaStep (mem : Heap) (advPtr bundlePtr ret : BitVec 64) (CallOk : SRec → Prop) : Prop :=
   let (hdr, fw0, fw1, fw2) := readHash4 mem advPtr
   let (fw3, p1Spec, p2Spec, _) := readHash4 mem (advPtr + 2#64)
@@ -147,18 +150,21 @@ theorem zlCheckDefeqSrc_eval_sound
   · rintro (h0 | h1)
     · have hs : v30 = 0#64 := BitVec.eq_of_toNat_eq (by simpa +zetaDelta using h0)
       sop_fire; sop_prune_lets
-      sop_simp_hyps [hs, BitVec.xor_eq_zero_iff, muxVal64, isZeroMask64, neZeroMask64, maskOf_getLsbD_zero]
+      have hsEq : ((mem advPtr).1 &&& 0xFF#64) = 0#64 := hs
+      sop_simp_hyps [hsEq, BitVec.xor_eq_zero_iff, muxVal64, isZeroMask64, neZeroMask64, maskOf_getLsbD_zero, maskOf_getElem_zero]
       refine ⟨‹_ = 0#64›, _, _, _, ‹CallOk ⟨13#64, (mem (advPtr + 2#64)).2, _, _, _, _, 0#64, []⟩›, ?_, ?_, ?_⟩
       all_goals sop_close
     · have hs : v30 = 1#64 := BitVec.eq_of_toNat_eq (by simpa +zetaDelta using h1)
       sop_fire; sop_prune_lets
-      sop_simp_hyps [hs, BitVec.xor_eq_zero_iff, muxVal64, isZeroMask64, neZeroMask64, maskOf_getLsbD_zero]
+      have hsEq : ((mem advPtr).1 &&& 0xFF#64) = 1#64 := hs
+      sop_simp_hyps [hsEq, BitVec.xor_eq_zero_iff, muxVal64, isZeroMask64, neZeroMask64, maskOf_getLsbD_zero, maskOf_getElem_zero]
       refine ⟨‹_ = 0#64›, _, _, _, ‹CallOk ⟨13#64, (mem (advPtr + 2#64)).2, _, _, _, _, 0#64, []⟩›, ?_, ?_, ?_⟩
       all_goals sop_close
   · rintro (h3 | h7)
     · have hs : v30 = 3#64 := BitVec.eq_of_toNat_eq (by simpa +zetaDelta using h3)
       sop_fire; sop_prune_lets
-      sop_simp_hyps [hs, BitVec.xor_eq_zero_iff, muxVal64, isZeroMask64, neZeroMask64, maskOf_getLsbD_zero]
+      have hsEq : ((mem advPtr).1 &&& 0xFF#64) = 3#64 := hs
+      sop_simp_hyps [hsEq, BitVec.xor_eq_zero_iff, muxVal64, isZeroMask64, neZeroMask64, maskOf_getLsbD_zero, maskOf_getElem_zero]
       refine ⟨_, _, _, _, _, _,
         ‹CallOk ⟨13#64, (mem (advPtr + 4#64)).1, _, _, _, _, 0#64, []⟩›,
         ‹CallOk ⟨13#64, (mem (advPtr + 4#64)).2, _, _, _, _, 0#64, []⟩›,
@@ -166,7 +172,8 @@ theorem zlCheckDefeqSrc_eval_sound
       all_goals sop_close
     · have hs : v30 = 7#64 := BitVec.eq_of_toNat_eq (by simpa +zetaDelta using h7)
       sop_fire; sop_prune_lets
-      sop_simp_hyps [hs, BitVec.xor_eq_zero_iff, muxVal64, isZeroMask64, neZeroMask64, maskOf_getLsbD_zero]
+      have hsEq : ((mem advPtr).1 &&& 0xFF#64) = 7#64 := hs
+      sop_simp_hyps [hsEq, BitVec.xor_eq_zero_iff, muxVal64, isZeroMask64, neZeroMask64, maskOf_getLsbD_zero, maskOf_getElem_zero]
       refine ⟨_, _, _, _, _, _,
         ‹CallOk ⟨13#64, (mem (advPtr + 4#64)).1, _, _, _, _, 0#64, []⟩›,
         ‹CallOk ⟨13#64, (mem (advPtr + 4#64)).2, _, _, _, _, 0#64, []⟩›,
@@ -175,7 +182,8 @@ theorem zlCheckDefeqSrc_eval_sound
   · intro h4
     have hs : v30 = 4#64 := BitVec.eq_of_toNat_eq (by simpa +zetaDelta using h4)
     sop_fire; sop_prune_lets
-    sop_simp_hyps [hs, BitVec.xor_eq_zero_iff, muxVal64, isZeroMask64, neZeroMask64, maskOf_getLsbD_zero]
+    have hsEq : ((mem advPtr).1 &&& 0xFF#64) = 4#64 := hs
+    sop_simp_hyps [hsEq, BitVec.xor_eq_zero_iff, muxVal64, isZeroMask64, neZeroMask64, maskOf_getLsbD_zero, maskOf_getElem_zero]
     refine ⟨‹_ = 0#64›, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _,
       ‹CallOk ⟨12#64, _, bundlePtr, _, _, _, 0#64, []⟩›,
       ‹_ = 5#64›,
@@ -193,13 +201,15 @@ theorem zlCheckDefeqSrc_eval_sound
   · intro h8
     have hs : v30 = 8#64 := BitVec.eq_of_toNat_eq (by simpa +zetaDelta using h8)
     sop_fire; sop_prune_lets
-    sop_simp_hyps [hs, BitVec.xor_eq_zero_iff, muxVal64, isZeroMask64, neZeroMask64, maskOf_getLsbD_zero]
+    have hsEq : ((mem advPtr).1 &&& 0xFF#64) = 8#64 := hs
+    sop_simp_hyps [hsEq, BitVec.xor_eq_zero_iff, muxVal64, isZeroMask64, neZeroMask64, maskOf_getLsbD_zero, maskOf_getElem_zero]
     refine ⟨_, _, _, ‹CallOk ⟨13#64, (mem (advPtr + 4#64)).1, _, _, _, _, 0#64, []⟩›, ?_, ?_, ?_⟩
     all_goals sop_close
   · intro h9
     have hs : v30 = 9#64 := BitVec.eq_of_toNat_eq (by simpa +zetaDelta using h9)
     sop_fire; sop_prune_lets
-    sop_simp_hyps [hs, BitVec.xor_eq_zero_iff, muxVal64, isZeroMask64, neZeroMask64, maskOf_getLsbD_zero]
+    have hsEq : ((mem advPtr).1 &&& 0xFF#64) = 9#64 := hs
+    sop_simp_hyps [hsEq, BitVec.xor_eq_zero_iff, muxVal64, isZeroMask64, neZeroMask64, maskOf_getLsbD_zero, maskOf_getElem_zero]
     refine ⟨_, _, _, _, _, _, _, _, _,
       ‹CallOk ⟨13#64, (mem (advPtr + 4#64)).2, _, _, _, _, 0#64, []⟩›,
       ‹CallOk ⟨13#64, (mem ((advPtr + 6#64) ^^^ 1#64)).1, _, _, _, _, 0#64, []⟩›,
@@ -209,7 +219,8 @@ theorem zlCheckDefeqSrc_eval_sound
   · intro h12
     have hs : v30 = 12#64 := BitVec.eq_of_toNat_eq (by simpa +zetaDelta using h12)
     sop_fire; sop_prune_lets
-    sop_simp_hyps [hs, BitVec.xor_eq_zero_iff, muxVal64, isZeroMask64, neZeroMask64, maskOf_getLsbD_zero]
+    have hsEq : ((mem advPtr).1 &&& 0xFF#64) = 12#64 := hs
+    sop_simp_hyps [hsEq, BitVec.xor_eq_zero_iff, muxVal64, isZeroMask64, neZeroMask64, maskOf_getLsbD_zero, maskOf_getElem_zero]
     refine ⟨‹_ = 0#64›, _, _, _, _, _, _,
       ‹CallOk ⟨13#64, (mem (advPtr + 2#64)).2, _, _, _, _, 0#64, []⟩›,
       ‹CallOk ⟨13#64, (mem ((advPtr + 2#64) ^^^ 1#64)).1, _, _, _, _, 0#64, []⟩›,
