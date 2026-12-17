@@ -1,44 +1,49 @@
 /-
-# `Dsig.Spine.IntMulExponent` — integer multiplication of committed words, argued in the exponent
+# `Dsig.Spine.IntMulExponent` — sums of products of committed bit runs, argued in the exponent
 
-The relation of one multiplication row of `dsig_slab::intmul::IntMulCo` and the algebra its
-argument rests on. A row names three runs of committed bits, `a` (`la` bits), `b` (`lb` bits) and
-`c` (`lc` bits), read in place from 64-bit words, and enforces
+The algebra under `dsig_slab::intmul::IntMulCo`. A row (`Dsig.Compiler.SlabSum.SumRow`) names
+runs of committed bits read in place from 64-bit words and means
 
-  `bitsVal a la * bitsVal b lb = bitsVal c lc`   over the natural numbers.
+  `sum_k weight_k * a_k * b_k  ≡  sum_j weight_j * c_j   (mod 2^320 - 1)`.
 
-With `g` of multiplicative order `M` (`2^320 - 1` in `GF(2^320)`), the prover exhibits three
-product trees over leaves that are `1` or a public or derived power:
+With `g` of multiplicative order `M` (`2^320 - 1` in `GF(2^320)`), the prover exhibits product
+trees over leaves that are `1` or a public or derived power:
 
-* base tree: `prod_s sel a_s (g^(w 2^s)) = g^(w a)` with `w = 2^(lb-1)` (`leafProd_pow_weight`);
-* variable-base tree: `prod_i sel b_i ((g^a)^(2^i)) = (g^a)^b` (`leafProd_pow`);
-* product tree: `prod_s sel c_s (g^(2^s)) = g^c`.
+* base trees, one per product: `prod_s sel a_s (g^(u 2^s)) = g^(u a)` with `u = weight 2^(lb-1)`
+  (`leafProd_pow_weight`);
+* the variable-base tree, its leaves grouped by product:
+  `prod_i sel b_i ((g^(weight a))^(2^i)) = (g^(weight a))^b` (`leafProd_pow`);
+* the linear tree, its leaves grouped by run: `prod_s sel c_s (g^(weight 2^s)) = g^(weight c)`.
 
-`row_exact` is the statement the argument reduces to: the variable-base root equals the product
-root exactly when the integer relation holds, provided `2^(la+lb) <= M + 1` and `2^lc <= M`
-(for `M = 2^320 - 1`: `la + lb <= 320`, `lc <= 319`), so neither side reaches the order.
+`sum_row_roots` is the statement the argument reduces to: the variable-base root equals the
+linear root exactly when the two sums are congruent modulo `M`, and `sumRow_sat_iff_roots` says
+that for the bits of a `SumRow` on a witness this is `SumRow.Sat`. `row_exact` is the special
+case of one product of widths `2^(la+lb) <= M + 1` against one run of `2^lc <= M`, where neither
+side reaches the order and the congruence is `a * b = c` over the naturals
+(`Dsig.Compiler.SlabSum.SumRow.exact` in general).
 
 The variable-base leaves of bit `i` are powers `2^i` of the base, which a sum-check over rows
 cannot reach at degree two. `twisted_leaf_column` is the step that removes the power: `j`
 squarings of the row-weighted sum of a leaf column equal the same sum with every weight squared
 `j` times and the leaf `sel b (g^(a 2^i))` replaced by `1 + b (g^(a 2^(i+j)) + 1)`. With
-`i + j = lb - 1` every column refers to the one base `g^(a 2^(lb-1))`, the root of the base tree,
-and the squarings fall on the verifier's public weights and on a public masked value, never on a
-hidden one (`masked_twist`).
+`i + j = lb - 1` every column of a product refers to the one base `g^(a 2^(lb-1))`, the root of
+that product's base tree, and the squarings fall on the verifier's public weights and on a
+public masked value, never on a hidden one (`masked_twist`).
 
 `HasOrder g M` is a hypothesis here. For the generator the Rust uses it is discharged by
 computation against the factorization of `2^320 - 1`
 (`dsig_slab::intmul::verify_generator_order`, run by the test
 `generator_has_order_2_320_minus_1`); it is not a Lean theorem.
 
-The error of the reduction itself (root comparison, the three trees' layer sum-checks, the
-column batching, the twisted sum-check, the gather onto the word segment) is the sum of the
+The error of the reduction itself (root comparison, the trees' layer sum-checks, the column
+batching, the twisted sum-check, the gather onto the word segment) is the sum of the
 per-challenge degrees in `errorNumerator`, over `2^320`; each summand is an instance of
 `Dsig.Piop.Twist.sumcheck_sound` or of one linear or multilinear coincidence. That composition
 is stated in the Rust module documentation and is not mechanised here.
 -/
 import Dsig.Piop.TwistChar2
 import Dsig.BinField.Algebra
+import Dsig.Compiler.SlabSum
 
 namespace Dsig.Spine.IntMulExponent
 
@@ -261,12 +266,11 @@ end Twist
 A product of two 256-bit words against `q * p + r` does not fit below the order `M = 2^320 - 1`,
 so its tree roots agree exactly when the two sides agree modulo `M` (`exponent_eq_iff_mod`).
 Both sides are below `M * N` for `N = 2^200`, which is coprime to `M`, so agreement modulo `N`
-as well makes them equal (`eq_of_mod_eq_of_coprime`, `wide_row_exact`). Modulo `2^200` the two
-sides depend on the low 200 bits of the operands only, and those partial products do fit below
-the order, so that congruence is a relation of the first kind, with a quotient word. This is
-the relation of a multiplication modulo `2^255 - 19` that needs no carry rows: the words of
-`q`, `r` and the quotient are its only advice. It is stated here; no coprocessor row runs it
-yet. -/
+as well makes them equal (`Dsig.Compiler.SlabSum.eq_of_mod_eq_of_coprime`, `wide_row_exact`).
+Modulo `2^200` the two sides depend on the low 200 bits of the operands only, and a sum of
+partial products of those bits fits below the order, so that congruence is an exact row with a
+quotient run. `Dsig.Curves.Fp25519.fieldMul` is a multiplication modulo `2^255 - 19` built this
+way: two rows, and the words of `q`, `r` and the quotient as its only advice. -/
 
 section Wide
 
@@ -289,47 +293,131 @@ theorem exponent_eq_iff_mod {g : R} {M : Nat} (h : HasOrder g M) (hM : 0 < M) (u
 
 end Wide
 
-/-- Two numbers below `M * N` that agree modulo coprime `M` and `N` are equal. -/
-theorem eq_of_mod_eq_of_coprime {M N u v : Nat} (hc : Nat.Coprime M N) (hu : u < M * N)
-    (hv : v < M * N) (hM : u % M = v % M) (hN : u % N = v % N) : u = v := by
-  have key : ∀ {x y : Nat}, y ≤ x → x < M * N → x % M = y % M → x % N = y % N → x = y := by
-    intro x y hle hx h1 h2
-    have d1 : M ∣ x - y := Nat.dvd_of_mod_eq_zero (Nat.sub_mod_eq_zero_of_mod_eq h1)
-    have d2 : N ∣ x - y := Nat.dvd_of_mod_eq_zero (Nat.sub_mod_eq_zero_of_mod_eq h2)
-    have d : M * N ∣ x - y := Nat.Coprime.mul_dvd_of_dvd_of_dvd hc d1 d2
-    have : x - y = 0 := Nat.eq_zero_of_dvd_of_lt d (by omega)
-    omega
-  rcases Nat.le_total v u with hle | hle
-  · exact key hle hu hM hN
-  · exact (key hle hv hM.symm hN.symm).symm
-
 /-- **The wide row.** If the tree roots of `a * b` and of `c` agree and the two numbers agree
 modulo `N`, coprime to the order, then they are equal as soon as both are below `M * N`.
-Hypotheses: `h` by the generator's order certificate; `hc` by `coprime_order_two_pow` for the
-power of two the row uses; the bounds by the row's bit widths; `hroot` by the row's tree
+Hypotheses: `h` by the generator's order certificate; `hc` by `Dsig.Compiler.SlabSum.coprime_order_two_pow` for
+the power of two the row uses; the bounds by the row's bit widths; `hroot` by the row's tree
 argument; `hlow` by the row's relation on the low bits. -/
 theorem wide_row_exact {R : Type} [LawfulIntegralDomain R] {g : R} {M N : Nat} (h : HasOrder g M)
     (hM : 0 < M) (hc : Nat.Coprime M N) {a b c : Nat} (hab : a * b < M * N) (hcb : c < M * N)
     (hroot : npow (npow g a) b = npow g c) (hlow : (a * b) % N = c % N) : a * b = c := by
   rw [npow_npow] at hroot
-  exact eq_of_mod_eq_of_coprime hc hab hcb ((exponent_eq_iff_mod h hM _ _).1 hroot) hlow
+  exact Dsig.Compiler.SlabSum.eq_of_mod_eq_of_coprime hc hab hcb ((exponent_eq_iff_mod h hM _ _).1 hroot) hlow
 
-set_option exponentiation.threshold 1024 in
-/-- The order `2^320 - 1` is coprime to `2^200`. -/
-theorem coprime_order_two_pow : Nat.Coprime (2 ^ 320 - 1) (2 ^ 200) := by decide +kernel
+/-! ## Sum rows
 
-set_option exponentiation.threshold 1024 in
-/-- The two sides of `a * b = q * p + r` for four-word `a`, `b`, a `q` of 258 bits and a
-four-word `r`, with `p = 2^255 - 19`, are below `(2^320 - 1) * 2^200`. -/
-theorem p25519_sides_lt {a b q r : Nat} (ha : a < 2 ^ 256) (hb : b < 2 ^ 256) (hq : q < 2 ^ 258)
-    (hr : r < 2 ^ 256) :
-    a * b < (2 ^ 320 - 1) * 2 ^ 200 ∧ q * (2 ^ 255 - 19) + r < (2 ^ 320 - 1) * 2 ^ 200 := by
-  have h1 : a * b < 2 ^ 256 * 2 ^ 256 := Nat.mul_lt_mul'' ha hb
-  have h2 : q * (2 ^ 255 - 19) ≤ 2 ^ 258 * (2 ^ 255 - 19) := Nat.mul_le_mul_right _ (Nat.le_of_lt hq)
-  have e1 : (2 : Nat) ^ 256 * 2 ^ 256 ≤ (2 ^ 320 - 1) * 2 ^ 200 := by decide +kernel
-  have e2 : (2 : Nat) ^ 258 * (2 ^ 255 - 19) + 2 ^ 256 ≤ (2 ^ 320 - 1) * 2 ^ 200 := by decide +kernel
-  exact ⟨Nat.lt_of_lt_of_le h1 e1,
-    Nat.lt_of_lt_of_le (Nat.add_lt_add_of_le_of_lt h2 hr) e2⟩
+The variable-base tree multiplies, over every product term, the leaves `sel b_i (base^(2^i))`
+with `base` the root of that term's base tree; the linear tree multiplies, over every run, the
+leaves `sel c_s (g^(weight 2^s))`. A tree's root is the product of its leaves, grouped here by
+term. -/
+
+/-- A product term as the trees see it: its weight, the bits of `a` and their count, the bits of
+`b` and their count. -/
+abbrev ProdBits := Nat × (Nat → Bool) × Nat × (Nat → Bool) × Nat
+
+/-- A linear term as the trees see it: its weight, its bits and their count. -/
+abbrev LinBits := Nat × (Nat → Bool) × Nat
+
+/-- `sum_k weight_k * a_k * b_k`. -/
+def prodSum : List ProdBits → Nat
+  | [] => 0
+  | (u, abit, la, bbit, lb) :: ts => u * (bitsVal abit la * bitsVal bbit lb) + prodSum ts
+
+/-- `sum_j weight_j * c_j`. -/
+def linSum : List LinBits → Nat
+  | [] => 0
+  | (u, cbit, lc) :: ts => u * bitsVal cbit lc + linSum ts
+
+/-- The root of the variable-base tree. -/
+def varRoot [CommRingOps R] (g : R) : List ProdBits → R
+  | [] => one
+  | (u, abit, la, bbit, lb) :: ts =>
+    mul (leafProd bbit (fun i => npow (leafProd abit (fun s => npow g (u * 2 ^ s)) la) (2 ^ i)) lb)
+      (varRoot g ts)
+
+/-- The root of the linear tree. -/
+def linRoot [CommRingOps R] (g : R) : List LinBits → R
+  | [] => one
+  | (u, cbit, lc) :: ts => mul (leafProd cbit (fun s => npow g (u * 2 ^ s)) lc) (linRoot g ts)
+
+section SumRing
+
+variable [LawfulCommRing R]
+
+theorem varRoot_pow (g : R) : ∀ ts : List ProdBits, varRoot g ts = npow g (prodSum ts)
+  | [] => rfl
+  | (u, abit, la, bbit, lb) :: ts => by
+    rw [varRoot, leafProd_pow_weight, leafProd_pow, npow_npow, varRoot_pow g ts, ← npow_add, prodSum,
+      Nat.mul_assoc]
+
+theorem linRoot_pow (g : R) : ∀ ts : List LinBits, linRoot g ts = npow g (linSum ts)
+  | [] => rfl
+  | (u, cbit, lc) :: ts => by
+    rw [linRoot, leafProd_pow_weight, linRoot_pow g ts, ← npow_add, linSum]
+
+end SumRing
+
+/-- **The row, in general.** The variable-base root equals the linear root exactly when the
+weighted products and the weighted runs are congruent modulo the order. Hypothesis `h` by the
+generator's order certificate. -/
+theorem sum_row_roots {R : Type} [LawfulIntegralDomain R] {g : R} {M : Nat} (h : HasOrder g M)
+    (hM : 0 < M) (ps : List ProdBits) (ls : List LinBits) :
+    varRoot g ps = linRoot g ls ↔ prodSum ps % M = linSum ls % M := by
+  rw [varRoot_pow, linRoot_pow]
+  exact exponent_eq_iff_mod h hM _ _
+
+open Dsig.Compiler.SlabSum in
+/-- The bits of a number, read back, are the number modulo the power of two. -/
+theorem bitsVal_testBit (v : Nat) : ∀ n, bitsVal (fun s => v.testBit s) n = v % 2 ^ n
+  | 0 => by simp [bitsVal, Nat.mod_one]
+  | n + 1 => by
+    rw [bitsVal, bitsVal_testBit v n, Nat.mod_pow_succ, Nat.testBit_eq_decide_div_mod_eq]
+    have : v / 2 ^ n % 2 < 2 := Nat.mod_lt _ (by decide)
+    by_cases hb : v / 2 ^ n % 2 = 1
+    · simp [hb]
+    · have h0 : v / 2 ^ n % 2 = 0 := by omega
+      simp [h0]
+
+section SumRow
+
+open Dsig.Compiler.SlabSum
+
+/-- The bits of a run on a witness. -/
+def runBit (w : Nat → BitVec 64) (r : BitRun) : Nat → Bool := fun s => (wordsVal w r.words).testBit s
+
+theorem bitsVal_runBit (w : Nat → BitVec 64) (r : BitRun) : bitsVal (runBit w r) r.bits = r.val w :=
+  bitsVal_testBit _ _
+
+/-- A row's product terms as the trees see them on a witness. -/
+def prodBits (w : Nat → BitVec 64) (t : ProdTerm) : ProdBits :=
+  (t.weight, runBit w t.a, t.a.bits, runBit w t.b, t.b.bits)
+
+def linBits (w : Nat → BitVec 64) (t : LinTerm) : LinBits := (t.weight, runBit w t.run, t.run.bits)
+
+theorem prodSum_prodBits (w : Nat → BitVec 64) : ∀ ts : List ProdTerm,
+    prodSum (ts.map (prodBits w)) = prodsVal w ts
+  | [] => rfl
+  | t :: ts => by
+    rw [List.map_cons, prodBits, prodSum, bitsVal_runBit, bitsVal_runBit, prodSum_prodBits w ts,
+      prodsVal_cons]
+
+theorem linSum_linBits (w : Nat → BitVec 64) : ∀ ts : List LinTerm,
+    linSum (ts.map (linBits w)) = linsVal w ts
+  | [] => rfl
+  | t :: ts => by
+    rw [List.map_cons, linBits, linSum, bitsVal_runBit, linSum_linBits w ts, linsVal_cons]
+
+/-- **A sum row is the equality of its two tree roots.** For a generator of order `2^320 - 1`,
+the root of the variable-base tree over the row's product terms equals the root of the linear
+tree over its runs, both on the bits the witness `w` holds, exactly when the row is satisfied.
+Hypothesis `h` by the generator's order certificate. -/
+theorem sumRow_sat_iff_roots {R : Type} [LawfulIntegralDomain R] {g : R} (h : HasOrder g order)
+    (row : SumRow) (w : Nat → BitVec 64) :
+    varRoot g (row.prods.map (prodBits w)) = linRoot g (row.lins.map (linBits w)) ↔ row.Sat w := by
+  rw [sum_row_roots h order_pos, prodSum_prodBits, linSum_linBits]
+  exact Iff.rfl
+
+end SumRow
 
 /-! ## The error numerator -/
 
