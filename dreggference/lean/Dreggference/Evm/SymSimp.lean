@@ -45,7 +45,10 @@ def Expr.step : Expr → Expr
     if m = m' then .op2 .and (.lit m) x else .op2 .and (.lit m) (.op2 .and (.lit m') x)
   | .op2 .eq a b => if a = b then .lit 1 else .op2 .eq a b
   | .op1 .iszero (.op1 .iszero x) => if x.isFlag then x else .op1 .iszero (.op1 .iszero x)
-  | .op1 o (.lit a) => .lit (o.nat a)
+  | .op1 o (.lit a) =>
+    match o.nat? with
+    | some f => .lit (f a)
+    | none => .op1 o (.lit a)
   | .op2 o (.lit a) (.lit b) =>
     match o.nat? with
     | some f => .lit (f a b)
@@ -56,6 +59,7 @@ mutual
 def Expr.simp : Expr → Expr
   | .op1 o a => Expr.step (.op1 o a.simp)
   | .op2 o a b => Expr.step (.op2 o a.simp b.simp)
+  | .op3 o a b c => .op3 o a.simp b.simp c.simp
   | .keccak ws => .keccak ws.simp
   | .load h k => .load h.simp k.simp
   | e => e
@@ -151,7 +155,10 @@ theorem Expr.eval_step (env : Env) (e : Expr) : (Expr.step e).eval env = e.eval 
       exact (iszero_iszero_flag _ (Expr.isFlag_eval h env)).symm
     · rfl
   · rename_i o a
-    exact Op1.nat_eq o a
+    split
+    · rename_i f hf
+      exact Op1.nat_eq hf env.ctx a
+    · rfl
   · rename_i o a b _
     split
     · rename_i f hf
@@ -164,11 +171,16 @@ theorem Expr.eval_simp (env : Env) : (e : Expr) → e.simp.eval env = e.eval env
   | .lit _ => rfl
   | .arg _ => rfl
   | .env _ => rfl
+  | .obs _ => rfl
   | .op1 o a => by
     simp only [Expr.simp]
     rw [Expr.eval_step]
-    show o.fn (a.simp.eval env) = o.fn (a.eval env)
+    show o.fn env.ctx (a.simp.eval env) = o.fn env.ctx (a.eval env)
     rw [Expr.eval_simp env a]
+  | .op3 o a b c => by
+    show o.fn (a.simp.eval env) (b.simp.eval env) (c.simp.eval env) =
+      o.fn (a.eval env) (b.eval env) (c.eval env)
+    rw [Expr.eval_simp env a, Expr.eval_simp env b, Expr.eval_simp env c]
   | .op2 o a b => by
     simp only [Expr.simp]
     rw [Expr.eval_step]
@@ -214,6 +226,8 @@ def Tree.simp : Tree → Tree
     match c.simp with
     | .lit n => if n % W = 0 then z.simp else nz.simp
     | c' => .branch c' nz.simp z.simp
+  | .guard c d k => .guard c.simp d k.simp
+  | .eff op args out k => .eff op (args.map Expr.simp) out k.simp
   | .ret d n => .ret d.simp n
   | .revert d n => .revert d.simp n
   | .stop => .stop
@@ -276,6 +290,22 @@ theorem run_charged (env : Env) : ∀ (n : Nat) (t : Tree) (e : Frame.State),
     cases n with
     | zero =>
       show (Tree.sstore k v t).run env e = _
+      rw [run_charge, if_pos (Nat.zero_le _), Nat.sub_zero]
+      rfl
+    | succ n => rfl
+  | guard c d t _ =>
+    intro e
+    cases n with
+    | zero =>
+      show (Tree.guard c d t).run env e = _
+      rw [run_charge, if_pos (Nat.zero_le _), Nat.sub_zero]
+      rfl
+    | succ n => rfl
+  | eff op args out t _ =>
+    intro e
+    cases n with
+    | zero =>
+      show (Tree.eff op args out t).run env e = _
       rw [run_charge, if_pos (Nat.zero_le _), Nat.sub_zero]
       rfl
     | succ n => rfl
@@ -360,6 +390,28 @@ theorem Tree.run_simp (env : Env) : ∀ (t : Tree) (e : Frame.State), t.simp.run
     · show (if c.simp.eval env = 0 then z.simp.run env e else nz.simp.run env e) =
         (if c.eval env = 0 then z.run env e else nz.run env e)
       rw [hc, ihz, ihnz]
+  | guard c d k ih =>
+    intro e
+    show (if decide (c.simp.eval env ≠ 0) = d then k.simp.run env e else .off) =
+      (if decide (c.eval env ≠ 0) = d then k.run env e else .off)
+    rw [Expr.eval_simp, ih]
+  | eff op args out k ih =>
+    intro e
+    have ha : (args.map Expr.simp).map (·.eval env) = args.map (·.eval env) := by
+      rw [List.map_map]
+      apply List.map_congr_left
+      intro x _
+      exact Expr.eval_simp env x
+    show (match effRun env.ctx op ((args.map Expr.simp).map (·.eval env)) e with
+      | none => Res.halted
+      | some (e', outs) => if outs = out.map env.obs then k.simp.run env e' else .off) =
+      (match effRun env.ctx op (args.map (·.eval env)) e with
+      | none => Res.halted
+      | some (e', outs) => if outs = out.map env.obs then k.run env e' else .off)
+    rw [ha]
+    split
+    · rfl
+    · rw [ih]
   | ret d n => intro e; show Res.finished ((d.simp.bytes env).take n) e = _; rw [Data.bytes_simp]; rfl
   | revert d n => intro e; show Res.reverted ((d.simp.bytes env).take n) e = _; rw [Data.bytes_simp]; rfl
   | stop => intro e; rfl

@@ -41,11 +41,11 @@ theorem transferPath_spine : transferPath.2.spine =
 /-- The sender's balance slot as the lifted transfer reads it: the first key the path loads
 (`balanceOf[msg.sender]`), evaluated at the call. -/
 def senderSlot (ctx : CallContext) (s : Frame.State) : U256 :=
-  (transferSpec.plan.loads.getD 0 (.lit 0)).eval ⟨ctx, storeOf ctx s⟩
+  (transferSpec.plan.loads.getD 0 (.lit 0)).eval { ctx, store := storeOf ctx s }
 
 /-- The recipient's balance slot: the second key the path loads (`balanceOf[dst]`). -/
 def recipientSlot (ctx : CallContext) (s : Frame.State) : U256 :=
-  (transferSpec.plan.loads.getD 1 (.lit 0)).eval ⟨ctx, storeOf ctx s⟩
+  (transferSpec.plan.loads.getD 1 (.lit 0)).eval { ctx, store := storeOf ctx s }
 
 set_option maxRecDepth 100000 in
 /-- The path's published keys are the two balance slots of the call. -/
@@ -64,7 +64,7 @@ theorem transfer_slots {w : Nat → BitVec 64} (pub : List WWord) (hlen : pub.le
   have hnb : transferSpec.nb = 4 := by unfold PathSpec.nb; rw [transferSpec_base]; rfl
   have hnl' : transferSpec.nl = 2 := hnl
   have hatoms : ∀ j e, transferSpec.plan.base[j]? = some e →
-      pubNat (pub.map (·.val w)) j = (e.eval ⟨ctx, storeOf ctx s⟩).toNat := by
+      pubNat (pub.map (·.val w)) j = (e.eval { ctx, store := storeOf ctx s }).toNat := by
     intro j e he
     rw [transferSpec_base] at he
     match j, he with
@@ -73,7 +73,7 @@ theorem transfer_slots {w : Nat → BitVec 64} (pub : List WWord) (hlen : pub.le
     | 2, he => cases he; exact hwad
     | 3, he => cases he; exact hto
   have hreads : ∀ j, j < transferSpec.nl →
-      ((⟨ctx, storeOf ctx s⟩ : Env).store (Nat.toU256 (pubNat (pub.map (·.val w)) (transferSpec.nb + j)))).toNat =
+      (({ ctx, store := storeOf ctx s } : Env).store (Nat.toU256 (pubNat (pub.map (·.val w)) (transferSpec.nb + j)))).toNat =
         pubNat (pub.map (·.val w)) (transferSpec.nb + transferSpec.nl + j) := by
     intro j hj
     rw [hnb, hnl']
@@ -81,9 +81,9 @@ theorem transfer_slots {w : Nat → BitVec 64} (pub : List WWord) (hlen : pub.le
     match j, hj with
     | 0, _ => exact hreadA
     | 1, _ => exact hreadB
-  obtain ⟨_, hc⟩ := path_run_concl hw transferSpec hcs pub hlen hP ⟨ctx, storeOf ctx s⟩ hatoms hreads
+  obtain ⟨_, hc⟩ := path_run_concl hw transferSpec hcs pub hlen hP { ctx, store := storeOf ctx s } hatoms hreads
   have hch : ∀ i, linsVal w (chunk pub i) = pubNat (pub.map (·.val w)) i := linsVal_chunk w pub
-  have hload : ∀ j, j < 2 → (transferSpec.plan.loads.getD j (.lit 0)).eval ⟨ctx, storeOf ctx s⟩ =
+  have hload : ∀ j, j < 2 → (transferSpec.plan.loads.getD j (.lit 0)).eval { ctx, store := storeOf ctx s } =
       Nat.toU256 (pubNat (pub.map (·.val w)) (4 + j)) := by
     intro j hj
     have hj' : j < transferSpec.plan.loads.length := by rw [hnl]; exact hj
@@ -146,7 +146,7 @@ theorem transfer_of_gas {w : Nat → BitVec 64} (pub : List WWord) (hlen : pub.l
   have hnb : transferSpec.nb = 4 := by unfold PathSpec.nb; rw [transferSpec_base]; rfl
   have hnl' : transferSpec.nl = 2 := hnl
   have hatoms : ∀ j e, transferSpec.plan.base[j]? = some e →
-      pubNat vs j = (e.eval ⟨ctx, storeOf ctx s⟩).toNat := by
+      pubNat vs j = (e.eval { ctx, store := storeOf ctx s }).toNat := by
     intro j e he
     rw [transferSpec_base] at he
     match j, he with
@@ -155,7 +155,7 @@ theorem transfer_of_gas {w : Nat → BitVec 64} (pub : List WWord) (hlen : pub.l
     | 2, he => cases he; exact hwad
     | 3, he => cases he; exact hto
   have hreads : ∀ j, j < transferSpec.nl →
-      ((⟨ctx, storeOf ctx s⟩ : Env).store (Nat.toU256 (pubNat vs (transferSpec.nb + j)))).toNat =
+      (({ ctx, store := storeOf ctx s } : Env).store (Nat.toU256 (pubNat vs (transferSpec.nb + j)))).toNat =
         pubNat vs (transferSpec.nb + transferSpec.nl + j) := by
     intro j hj
     rw [hnb, hnl']
@@ -164,13 +164,13 @@ theorem transfer_of_gas {w : Nat → BitVec 64} (pub : List WWord) (hlen : pub.l
     | 0, _ => exact hreadA
     | 1, _ => exact hreadB
   have hatoms' : ∀ j e, transferSpec.plan.base[j]? = some e →
-      pubNat (pub.map (·.val w)) j = (e.eval ⟨ctx, storeOf ctx s⟩).toNat := by rw [hvs]; exact hatoms
+      pubNat (pub.map (·.val w)) j = (e.eval { ctx, store := storeOf ctx s }).toNat := by rw [hvs]; exact hatoms
   have hreads' : ∀ j, j < transferSpec.nl →
-      ((⟨ctx, storeOf ctx s⟩ : Env).store (Nat.toU256 (pubNat (pub.map (·.val w)) (transferSpec.nb + j)))).toNat =
+      (({ ctx, store := storeOf ctx s } : Env).store (Nat.toU256 (pubNat (pub.map (·.val w)) (transferSpec.nb + j)))).toNat =
         pubNat (pub.map (·.val w)) (transferSpec.nb + transferSpec.nl + j) := by rw [hvs]; exact hreads
-  obtain ⟨hrun, hc⟩ := path_run_concl hw transferSpec hcs pub hlen hP ⟨ctx, storeOf ctx s⟩ hatoms' hreads'
+  obtain ⟨hrun, hc⟩ := path_run_concl hw transferSpec hcs pub hlen hP { ctx, store := storeOf ctx s } hatoms' hreads'
   have hstmt := path_statement_of hw transferSpec hcs [.lit 1] houts hleaf pub hlen hP
-    ⟨ctx, storeOf ctx s⟩ hatoms' hreads' (strip s) rfl
+    { ctx, store := storeOf ctx s } hatoms' hreads' (strip s) rfl
   rw [hvs] at hstmt
   rw [transfer_rel ctx hcode args hargs hcd s hs hm]
   obtain ⟨wa, wb, hwr⟩ : ∃ a b, transferPath.2.writes = [a, b] := by
@@ -179,7 +179,7 @@ theorem transfer_of_gas {w : Nat → BitVec 64} (pub : List WWord) (hlen : pub.l
   rw [hwr] at houts hsp
   simp only [List.getD_cons_zero, List.getD_cons_succ] at hsp
   have hch : ∀ i, linsVal w (chunk pub i) = pubNat vs i := fun i => by rw [linsVal_chunk, hvs]
-  have hload : ∀ j, j < 2 → (transferSpec.plan.loads.getD j (.lit 0)).eval ⟨ctx, storeOf ctx s⟩ =
+  have hload : ∀ j, j < 2 → (transferSpec.plan.loads.getD j (.lit 0)).eval { ctx, store := storeOf ctx s } =
       Nat.toU256 (pubNat vs (4 + j)) := by
     intro j hj
     have hj' : j < transferSpec.plan.loads.length := by rw [hnl]; exact hj
@@ -190,19 +190,19 @@ theorem transfer_of_gas {w : Nat → BitVec 64} (pub : List WWord) (hlen : pub.l
     rw [hch, hnb] at this
     rw [this, toU256_toNat]
   have hout : ∀ j e, transferSpec.outs[j]? = some e →
-      e.eval ⟨ctx, storeOf ctx s⟩ = Nat.toU256 (pubNat vs (8 + j)) := by
+      e.eval { ctx, store := storeOf ctx s } = Nat.toU256 (pubNat vs (8 + j)) := by
     intro j e he
     have := hc.outs e _ (mkIns_of_get (pub := pub) (i := transferSpec.nb + 2 * transferSpec.nl) he)
     rw [hch, hnb, hnl'] at this
     rw [this, toU256_toNat]
-  have hl0 : (transferSpec.plan.loads.getD 0 (.lit 0)).eval ⟨ctx, storeOf ctx s⟩ = Nat.toU256 (pubNat vs 4) :=
+  have hl0 : (transferSpec.plan.loads.getD 0 (.lit 0)).eval { ctx, store := storeOf ctx s } = Nat.toU256 (pubNat vs 4) :=
     hload 0 (by decide)
-  have hl1 : (transferSpec.plan.loads.getD 1 (.lit 0)).eval ⟨ctx, storeOf ctx s⟩ = Nat.toU256 (pubNat vs 5) :=
+  have hl1 : (transferSpec.plan.loads.getD 1 (.lit 0)).eval { ctx, store := storeOf ctx s } = Nat.toU256 (pubNat vs 5) :=
     hload 1 (by decide)
-  have ho0 : wa.1.eval ⟨ctx, storeOf ctx s⟩ = Nat.toU256 (pubNat vs 8) := hout 0 wa.1 (by rw [houts]; rfl)
-  have ho1 : wa.2.eval ⟨ctx, storeOf ctx s⟩ = Nat.toU256 (pubNat vs 9) := hout 1 wa.2 (by rw [houts]; rfl)
-  have ho2 : wb.1.eval ⟨ctx, storeOf ctx s⟩ = Nat.toU256 (pubNat vs 10) := hout 2 wb.1 (by rw [houts]; rfl)
-  have ho3 : wb.2.eval ⟨ctx, storeOf ctx s⟩ = Nat.toU256 (pubNat vs 11) := hout 3 wb.2 (by rw [houts]; rfl)
+  have ho0 : wa.1.eval { ctx, store := storeOf ctx s } = Nat.toU256 (pubNat vs 8) := hout 0 wa.1 (by rw [houts]; rfl)
+  have ho1 : wa.2.eval { ctx, store := storeOf ctx s } = Nat.toU256 (pubNat vs 9) := hout 1 wa.2 (by rw [houts]; rfl)
+  have ho2 : wb.1.eval { ctx, store := storeOf ctx s } = Nat.toU256 (pubNat vs 10) := hout 2 wb.1 (by rw [houts]; rfl)
+  have ho3 : wb.2.eval { ctx, store := storeOf ctx s } = Nat.toU256 (pubNat vs 11) := hout 3 wb.2 (by rw [houts]; rfl)
   rw [hw8] at ho0
   rw [hw10] at ho2
   have z0 : (0 : U256).toNat = 0 := rfl
@@ -237,17 +237,17 @@ theorem transfer_of_gas {w : Nat → BitVec 64} (pub : List WWord) (hlen : pub.l
     rw [hgc]; exact hoA
   have hoB' : origOf ctx s (Nat.toU256 (pubNat vs 5)) = (gaugeOf ctx s).cur (Nat.toU256 (pubNat vs 5)) := by
     rw [hgc]; exact hoB
-  obtain ⟨g', hmeter, hgg, hgr⟩ := meter_transfer_pattern hpr hnet hsen (origOf ctx s) ⟨ctx, storeOf ctx s⟩
+  obtain ⟨g', hmeter, hgg, hgr⟩ := meter_transfer_pattern hpr hnet hsen (origOf ctx s) { ctx, store := storeOf ctx s }
     (transferSpec.plan.loads.getD 0 (.lit 0)) (transferSpec.plan.loads.getD 0 (.lit 0)) wa.1 wa.2
     (transferSpec.plan.loads.getD 1 (.lit 0)) wb.1 wb.2 484 191 16 107 16 1948 (gaugeOf ctx s)
     (Nat.toU256 (pubNat vs 4)) (Nat.toU256 (pubNat vs 5)) (Nat.toU256 (pubNat vs 9))
     (Nat.toU256 (pubNat vs 11)) hl0 hl0 ho0 ho1 hl1 ho2 ho3 hkeys hoA' hoB' hcurA hcurB hnewA hnewB hvA' hvB'
     pA pB (by rw [hpA]) (by rw [hpB]) (by show _ ≤ s.machine.gasLeft; omega)
   have hlf : transferPath.2.leaf.isSome = true := by rw [hleaf]; rfl
-  have hm' : transferPath.2.meter ctx.block.rules (origOf ctx (strip s)) ⟨ctx, storeOf ctx s⟩ (gaugeOf ctx (strip s)) =
+  have hm' : transferPath.2.meter ctx.block.rules (origOf ctx (strip s)) { ctx, store := storeOf ctx s } (gaugeOf ctx (strip s)) =
       some g' := by
     rw [meter_spine _ _ _ transferPath.2 hlf, hsp]; exact hmeter
-  obtain ⟨e', hrun', hge, _⟩ := run_linear_metered ⟨ctx, storeOf ctx s⟩ hpr hstat transferPath.2 hleaf (strip s) hm'
+  obtain ⟨e', hrun', hge, _⟩ := run_linear_metered { ctx, store := storeOf ctx s } hpr hstat transferPath.2 hleaf (strip s) hm'
   rcases hstmt with h | ⟨e1, h, hst⟩
   · rw [hrun, hrun'] at h
     cases h

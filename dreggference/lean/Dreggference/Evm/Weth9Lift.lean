@@ -38,61 +38,72 @@ def balanceOfCfg : Cfg := { selector := some 0x70a08231, cdsize := some 36 }
 def transferFromCfg : Cfg := { selector := some 0x23b872dd, cdsize := some 100 }
 def approveCfg : Cfg := { selector := some 0x095ea7b3, cdsize := some 68 }
 def allowanceCfg : Cfg := { selector := some 0xdd62ed3e, cdsize := some 68 }
-def transferTree : Tree := (exec transferCfg table.getOp table.jumpOk 600 .entry).getD .invalid
+def transferTree : Tree := (exec transferCfg table.getOp table.jumpOk 600 .entry).toOption.getD .invalid
 def transferFromTree : Tree :=
-  (exec transferFromCfg table.getOp table.jumpOk 600 .entry).getD .invalid
-def approveTree : Tree := (exec approveCfg table.getOp table.jumpOk 200 .entry).getD .invalid
-def allowanceTree : Tree := (exec allowanceCfg table.getOp table.jumpOk 200 .entry).getD .invalid
-def balanceOfTree : Tree := (exec balanceOfCfg table.getOp table.jumpOk 200 .entry).getD .invalid
+  (exec transferFromCfg table.getOp table.jumpOk 600 .entry).toOption.getD .invalid
+def approveTree : Tree := (exec approveCfg table.getOp table.jumpOk 200 .entry).toOption.getD .invalid
+def allowanceTree : Tree := (exec allowanceCfg table.getOp table.jumpOk 200 .entry).toOption.getD .invalid
+def balanceOfTree : Tree := (exec balanceOfCfg table.getOp table.jumpOk 200 .entry).toOption.getD .invalid
 
 set_option maxRecDepth 100000 in
-theorem transfer_some : (exec transferCfg table.getOp table.jumpOk 600 .entry).isSome = true := by
+theorem transfer_lifted :
+    Lifted (exec transferCfg table.getOp table.jumpOk 600 .entry) = true := by
   decide +kernel
 
 set_option maxRecDepth 100000 in
-theorem balanceOf_some : (exec balanceOfCfg table.getOp table.jumpOk 200 .entry).isSome = true := by
+theorem balanceOf_lifted :
+    Lifted (exec balanceOfCfg table.getOp table.jumpOk 200 .entry) = true := by
   decide +kernel
 
 set_option maxRecDepth 100000 in
-theorem transferFrom_some :
-    (exec transferFromCfg table.getOp table.jumpOk 600 .entry).isSome = true := by
+theorem transferFrom_lifted :
+    Lifted (exec transferFromCfg table.getOp table.jumpOk 600 .entry) = true := by
   decide +kernel
 
 set_option maxRecDepth 100000 in
-theorem approve_some : (exec approveCfg table.getOp table.jumpOk 200 .entry).isSome = true := by
+theorem approve_lifted :
+    Lifted (exec approveCfg table.getOp table.jumpOk 200 .entry) = true := by
   decide +kernel
 
 set_option maxRecDepth 100000 in
-theorem allowance_some : (exec allowanceCfg table.getOp table.jumpOk 200 .entry).isSome = true := by
+theorem allowance_lifted :
+    Lifted (exec allowanceCfg table.getOp table.jumpOk 200 .entry) = true := by
   decide +kernel
 
-theorem transfer_lift : exec transferCfg table.getOp table.jumpOk 600 .entry = some transferTree := by
+theorem transfer_lift :
+    exec transferCfg table.getOp table.jumpOk 600 .entry = .ok transferTree ∧ transferTree.closed = true := by
+  obtain ⟨t, ht, hcl⟩ := Lifted.ok transfer_lifted
   unfold transferTree
-  obtain ⟨t, ht⟩ := Option.isSome_iff_exists.mp transfer_some
-  rw [ht]; rfl
+  rw [ht]
+  exact ⟨rfl, hcl⟩
 
 theorem balanceOf_lift :
-    exec balanceOfCfg table.getOp table.jumpOk 200 .entry = some balanceOfTree := by
+    exec balanceOfCfg table.getOp table.jumpOk 200 .entry = .ok balanceOfTree ∧ balanceOfTree.closed = true := by
+  obtain ⟨t, ht, hcl⟩ := Lifted.ok balanceOf_lifted
   unfold balanceOfTree
-  obtain ⟨t, ht⟩ := Option.isSome_iff_exists.mp balanceOf_some
-  rw [ht]; rfl
+  rw [ht]
+  exact ⟨rfl, hcl⟩
 
 theorem transferFrom_lift :
-    exec transferFromCfg table.getOp table.jumpOk 600 .entry = some transferFromTree := by
+    exec transferFromCfg table.getOp table.jumpOk 600 .entry = .ok transferFromTree ∧ transferFromTree.closed = true := by
+  obtain ⟨t, ht, hcl⟩ := Lifted.ok transferFrom_lifted
   unfold transferFromTree
-  obtain ⟨t, ht⟩ := Option.isSome_iff_exists.mp transferFrom_some
-  rw [ht]; rfl
+  rw [ht]
+  exact ⟨rfl, hcl⟩
 
-theorem approve_lift : exec approveCfg table.getOp table.jumpOk 200 .entry = some approveTree := by
+theorem approve_lift :
+    exec approveCfg table.getOp table.jumpOk 200 .entry = .ok approveTree ∧ approveTree.closed = true := by
+  obtain ⟨t, ht, hcl⟩ := Lifted.ok approve_lifted
   unfold approveTree
-  obtain ⟨t, ht⟩ := Option.isSome_iff_exists.mp approve_some
-  rw [ht]; rfl
+  rw [ht]
+  exact ⟨rfl, hcl⟩
 
 theorem allowance_lift :
-    exec allowanceCfg table.getOp table.jumpOk 200 .entry = some allowanceTree := by
+    exec allowanceCfg table.getOp table.jumpOk 200 .entry = .ok allowanceTree ∧ allowanceTree.closed = true := by
+  obtain ⟨t, ht, hcl⟩ := Lifted.ok allowance_lifted
   unfold allowanceTree
-  obtain ⟨t, ht⟩ := Option.isSome_iff_exists.mp allowance_some
-  rw [ht]; rfl
+  rw [ht]
+  exact ⟨rfl, hcl⟩
 
 /-! ## Call data -/
 
@@ -138,8 +149,7 @@ theorem selector_word (sel rest : Bytes) (hsel : sel.length = 4) (hrest : 28 ≤
 theorem holds (sel : Bytes) (n : Nat) (hsel : sel.length = 4) (ctx : CallContext) (args : Bytes)
     (hargs : args.length = n) (hn : 28 ≤ n) (hcd : ctx.calldata = sel ++ args) :
     ({ selector := some (Bytes.toNat sel), cdsize := some (4 + n) } : Cfg).Holds ctx where
-  shifts := fun h => by cases h
-  push0 := fun h => by cases h
+  features := fun _ h => by cases h
   selector := fun v hv => by
     cases hv
     rw [hcd]
@@ -154,16 +164,16 @@ state at its first instruction, the frame's run is the lifted tree. -/
 theorem transfer_run (ctx : CallContext) (hcode : ctx.code = code) (args : Bytes)
     (hargs : args.length = 64) (hcd : ctx.calldata = [0xa9, 0x05, 0x9c, 0xbb] ++ args)
     (s : Frame.State) (hs : s.machine.stack = []) (hm : s.machine.memory = .empty) :
-    Res.of (Frame.run ⟨0, ctx, s⟩) = transferTree.run ⟨ctx, storeOf ctx s⟩ (strip s) :=
-  run_entry transfer_lift ctx (hcode ▸ reads)
+    Res.of (Frame.run ⟨0, ctx, s⟩) = transferTree.run { ctx, store := storeOf ctx s } (strip s) :=
+  run_entry transfer_lift.1 transfer_lift.2 ctx (hcode ▸ reads)
     (holds [0xa9, 0x05, 0x9c, 0xbb] 64 rfl ctx args hargs (by decide) hcd) s hs hm
 
 /-- `balanceOf(address)`, likewise on call data `70a08231 ‖ 32 bytes`. -/
 theorem balanceOf_run (ctx : CallContext) (hcode : ctx.code = code) (args : Bytes)
     (hargs : args.length = 32) (hcd : ctx.calldata = [0x70, 0xa0, 0x82, 0x31] ++ args)
     (s : Frame.State) (hs : s.machine.stack = []) (hm : s.machine.memory = .empty) :
-    Res.of (Frame.run ⟨0, ctx, s⟩) = balanceOfTree.run ⟨ctx, storeOf ctx s⟩ (strip s) :=
-  run_entry balanceOf_lift ctx (hcode ▸ reads)
+    Res.of (Frame.run ⟨0, ctx, s⟩) = balanceOfTree.run { ctx, store := storeOf ctx s } (strip s) :=
+  run_entry balanceOf_lift.1 balanceOf_lift.2 ctx (hcode ▸ reads)
     (holds [0x70, 0xa0, 0x82, 0x31] 32 rfl ctx args hargs (by decide) hcd) s hs hm
 
 
@@ -171,24 +181,24 @@ theorem balanceOf_run (ctx : CallContext) (hcode : ctx.code = code) (args : Byte
 theorem transferFrom_run (ctx : CallContext) (hcode : ctx.code = code) (args : Bytes)
     (hargs : args.length = 96) (hcd : ctx.calldata = [0x23, 0xb8, 0x72, 0xdd] ++ args)
     (s : Frame.State) (hs : s.machine.stack = []) (hm : s.machine.memory = .empty) :
-    Res.of (Frame.run ⟨0, ctx, s⟩) = transferFromTree.run ⟨ctx, storeOf ctx s⟩ (strip s) :=
-  run_entry transferFrom_lift ctx (hcode ▸ reads)
+    Res.of (Frame.run ⟨0, ctx, s⟩) = transferFromTree.run { ctx, store := storeOf ctx s } (strip s) :=
+  run_entry transferFrom_lift.1 transferFrom_lift.2 ctx (hcode ▸ reads)
     (holds [0x23, 0xb8, 0x72, 0xdd] 96 rfl ctx args hargs (by decide) hcd) s hs hm
 
 /-- `approve(address,uint256)` on call data `095ea7b3 ‖ 64 bytes`. -/
 theorem approve_run (ctx : CallContext) (hcode : ctx.code = code) (args : Bytes)
     (hargs : args.length = 64) (hcd : ctx.calldata = [0x09, 0x5e, 0xa7, 0xb3] ++ args)
     (s : Frame.State) (hs : s.machine.stack = []) (hm : s.machine.memory = .empty) :
-    Res.of (Frame.run ⟨0, ctx, s⟩) = approveTree.run ⟨ctx, storeOf ctx s⟩ (strip s) :=
-  run_entry approve_lift ctx (hcode ▸ reads)
+    Res.of (Frame.run ⟨0, ctx, s⟩) = approveTree.run { ctx, store := storeOf ctx s } (strip s) :=
+  run_entry approve_lift.1 approve_lift.2 ctx (hcode ▸ reads)
     (holds [0x09, 0x5e, 0xa7, 0xb3] 64 rfl ctx args hargs (by decide) hcd) s hs hm
 
 /-- `allowance(address,address)` on call data `dd62ed3e ‖ 64 bytes`. -/
 theorem allowance_run (ctx : CallContext) (hcode : ctx.code = code) (args : Bytes)
     (hargs : args.length = 64) (hcd : ctx.calldata = [0xdd, 0x62, 0xed, 0x3e] ++ args)
     (s : Frame.State) (hs : s.machine.stack = []) (hm : s.machine.memory = .empty) :
-    Res.of (Frame.run ⟨0, ctx, s⟩) = allowanceTree.run ⟨ctx, storeOf ctx s⟩ (strip s) :=
-  run_entry allowance_lift ctx (hcode ▸ reads)
+    Res.of (Frame.run ⟨0, ctx, s⟩) = allowanceTree.run { ctx, store := storeOf ctx s } (strip s) :=
+  run_entry allowance_lift.1 allowance_lift.2 ctx (hcode ▸ reads)
     (holds [0xdd, 0x62, 0xed, 0x3e] 64 rfl ctx args hargs (by decide) hcd) s hs hm
 
 end Dreggference.Evm.Weth9

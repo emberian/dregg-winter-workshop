@@ -5,8 +5,9 @@ import Dreggference.Evm.SymMatch
 # The machine-only instructions as `Cont` steps
 
 Each lemma turns a continuation from the next symbolic state into a continuation from the
-current one, for one family of instructions that touch only the stack and the gas: the binary
-and unary word operations, the context reads, `CALLDATALOAD`, `POP`, `PUSH`, `DUP` and `SWAP`.
+current one, for one family of instructions that touch only the stack and the gas: the unary,
+binary and ternary word operations (`EXP` at a known exponent size), the context reads,
+`CALLDATALOAD`, `MSIZE`, `PC`, `POP`, `PUSH`, `DUP` and `SWAP`.
 -/
 
 namespace Dreggference.Evm.Sym
@@ -15,18 +16,31 @@ set_option autoImplicit false
 
 /-! ## The rows of the lifted word operations -/
 
-def Op2.avail (o : Op2) : OpcodeRules → Bool :=
-  if o.isShift then OpcodeRules.shifts else fun _ => true
-
-def Op2.row (o : Op2) : WordRow := { WordRow.binary o.fn o.cost with available := o.avail }
+def Op2.row : Op2 → WordRow
+  | .exp => {
+      arity := 2, cost := fun (_, exponent) => Gas.exp + Gas.expByte * exponent.significantByteCount,
+      result := some fun (base, exponent) _ => U256.exp base exponent }
+  | o => { WordRow.binary o.fn o.cost with available := Feature.avail o.feature }
 
 theorem Op2.family (o : Op2) : PlainOp.family o.plain = .word o.row := by
   cases o <;> rfl
 
+/-- Every operation but `EXP` has a fixed price. -/
+theorem Op2.family_binary {o : Op2} (hx : o ≠ .exp) :
+    PlainOp.family o.plain = .word { WordRow.binary o.fn o.cost with available := Feature.avail o.feature } := by
+  cases o <;> first | rfl | exact absurd rfl hx
+
 theorem Op2.ofPlain_spec {op : PlainOp} {o : Op2} (h : Op2.ofPlain op = some o) : op = o.plain := by
   cases op <;> simp only [Op2.ofPlain, reduceCtorEq, Option.some.injEq] at h <;> subst h <;> rfl
 
-def Op1.row (o : Op1) : WordRow := WordRow.unary o.fn Gas.veryLow
+theorem Op2.ofPlain_ne_exp {op : PlainOp} {o : Op2} (h : Op2.ofPlain op = some o) : o ≠ .exp := by
+  cases op <;> simp only [Op2.ofPlain, reduceCtorEq, Option.some.injEq] at h <;> subst h <;> decide
+
+def Op1.row (o : Op1) : WordRow where
+  available := Feature.avail o.feature
+  arity := 1
+  cost := fun _ => o.cost
+  result := some fun x v => o.fn v.context x
 
 theorem Op1.family (o : Op1) : PlainOp.family o.plain = .word o.row := by
   cases o <;> rfl
@@ -34,7 +48,16 @@ theorem Op1.family (o : Op1) : PlainOp.family o.plain = .word o.row := by
 theorem Op1.ofPlain_spec {op : PlainOp} {o : Op1} (h : Op1.ofPlain op = some o) : op = o.plain := by
   cases op <;> simp only [Op1.ofPlain, reduceCtorEq, Option.some.injEq] at h <;> subst h <;> rfl
 
-def EnvOp.row (e : EnvOp) : WordRow := WordRow.context Gas.base (fun v => e.read v.context)
+def Op3.row (o : Op3) : WordRow := WordRow.ternary o.fn Gas.mid
+
+theorem Op3.family (o : Op3) : PlainOp.family o.plain = .word o.row := by
+  cases o <;> rfl
+
+theorem Op3.ofPlain_spec {op : PlainOp} {o : Op3} (h : Op3.ofPlain op = some o) : op = o.plain := by
+  cases op <;> simp only [Op3.ofPlain, reduceCtorEq, Option.some.injEq] at h <;> subst h <;> rfl
+
+def EnvOp.row (e : EnvOp) : WordRow :=
+  { WordRow.context Gas.base (fun v => e.read v.context) with available := Feature.avail e.feature }
 
 theorem EnvOp.family (e : EnvOp) : PlainOp.family e.plain = .word e.row := by
   cases e <;> rfl
@@ -57,6 +80,11 @@ def popRow : WordRow where
 
 theorem pop_family : PlainOp.family .pop = .word popRow := rfl
 
+theorem msize_family :
+    PlainOp.family .msize = .word (.context Gas.base fun v => v.memorySize.toU256) := rfl
+
+theorem pc_family : PlainOp.family .pc = .word (.context Gas.base fun v => v.pc.toU256) := rfl
+
 /-! ## The generic word step -/
 
 theorem word_cont {env : Env} {σ σ' : SymState} {k : Tree} {row : WordRow} {pc' : Nat}
@@ -67,10 +95,11 @@ theorem word_cont {env : Env} {σ σ' : SymState} {k : Tree} {row : WordRow} {pc
     (hσ : σ.stack = pre ++ rest) (hargs : Jaune.Words.toList row.arity args = pre.map (Expr.eval env))
     (hpc : σ'.pc = pc') (hmem : σ'.mem = σ.mem) (hsize : σ'.msize = σ.msize)
     (hstore : σ'.store = σ.store) (hlen : σ'.stack.length ≤ 1024) (hroom : rest.length < 1024)
-    (hout : ∀ v : Word.View, v.toEnv = ⟨σ.pc, env.ctx⟩ →
+    (hout : ∀ (rd : Bytes) (g : Nat),
       (match row.result with
         | none => rest.map (Expr.eval env)
-        | some f => f args v :: rest.map (Expr.eval env)) = σ'.stack.map (Expr.eval env))
+        | some f => f args ⟨⟨σ.pc, env.ctx⟩, σ.msize, rd, g⟩ :: rest.map (Expr.eval env)) =
+        σ'.stack.map (Expr.eval env))
     (hk : Cont env σ' k) :
     Cont env σ (.charge (row.cost args) k) := by
   intro s hm
@@ -82,7 +111,10 @@ theorem word_cont {env : Env} {σ σ' : SymState} {k : Tree} {row : WordRow} {pc
   refine ⟨?_, hlen, ?_, ?_, ?_, ?_⟩
   · show out.stack = _
     rw [hst]
-    exact hout _ rfl
+    have e : s.machine.memory.size = σ.msize := hm.size
+    simp only at e ⊢
+    rw [e]
+    exact hout _ _
   · show mb out.memory = _
     rw [hmo, hm.mem, hmem]
   · show out.memory.size = _
@@ -95,54 +127,99 @@ theorem word_cont {env : Env} {σ σ' : SymState} {k : Tree} {row : WordRow} {pc
 /-! ## The word operations of the lifter -/
 
 theorem op2_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx) {σ : SymState} {k : Tree}
-    {o : Op2} (hat : PlainOp.At env.ctx.code σ.pc o.plain)
-    (hsh : !(o.isShift && !cfg.shifts) = true)
+    {o : Op2} (hx : o ≠ .exp) (hat : PlainOp.At env.ctx.code σ.pc o.plain)
+    (hav : cfg.missing o.feature = none)
     {a b : Expr} {rest : List Expr} (hσ : σ.stack = a :: b :: rest) (hlen : σ.stack.length ≤ 1024)
     (hk : Cont env { σ with pc := σ.pc + 1, stack := mk cfg (.op2 o a b) :: rest } k) :
     Cont env σ (.charge o.cost k) := by
-  have hav : o.row.available env.ctx.block.rules.opcodes = true := by
-    show o.avail _ = true
-    unfold Op2.avail
-    cases hs : o.isShift
-    · rfl
-    · have hc : cfg.shifts = true := by
-        cases hc : cfg.shifts <;> simp_all
-      simp only [ite_true]
-      exact hcfg.shifts hc
   have hl : rest.length + 2 ≤ 1024 := by rw [hσ] at hlen; simpa using hlen
-  exact word_cont (row := o.row) (pc' := σ.pc + 1)
+  exact word_cont (row := { WordRow.binary o.fn o.cost with available := Feature.avail o.feature })
+    (pc' := σ.pc + 1)
     (σ' := { σ with pc := σ.pc + 1, stack := mk cfg (.op2 o a b) :: rest })
-    (fun s => step_plain_word (r := ⟨σ.pc, env.ctx, s⟩) hat o.family)
-    hav (a.eval env, b.eval env) [a, b] rest hσ rfl rfl rfl rfl rfl (by simp; omega) (by omega)
+    (fun s => step_plain_word (r := ⟨σ.pc, env.ctx, s⟩) hat (Op2.family_binary hx))
+    (Cfg.avail hcfg hav) (a.eval env, b.eval env) [a, b] rest hσ rfl rfl rfl rfl rfl
+    (by simp; omega) (by omega)
     (fun _ _ => by
       show o.fn (a.eval env) (b.eval env) :: _ = (mk cfg (.op2 o a b)).eval env :: _
       rw [mk_eval hcfg]; rfl) hk
 
+/-- `EXP` when its exponent has `n` significant bytes in `env`. -/
+theorem exp_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx) {σ : SymState} {k : Tree}
+    (hat : PlainOp.At env.ctx.code σ.pc .exp)
+    {a x : Expr} {rest : List Expr} (hσ : σ.stack = a :: x :: rest) (hlen : σ.stack.length ≤ 1024)
+    {n : Nat} (hn : byteLen (x.eval env).toNat = n)
+    (hk : Cont env { σ with pc := σ.pc + 1, stack := mk cfg (.op2 .exp a x) :: rest } k) :
+    Cont env σ (.charge (expCharge n) k) := by
+  have hl : rest.length + 2 ≤ 1024 := by rw [hσ] at hlen; simpa using hlen
+  have e : (Op2.row .exp).cost (a.eval env, x.eval env) = expCharge n := by
+    show Gas.exp + Gas.expByte * (x.eval env).significantByteCount = _
+    rw [significantByteCount_eq, hn]; rfl
+  rw [← e]
+  exact word_cont (row := Op2.row .exp) (pc' := σ.pc + 1)
+    (σ' := { σ with pc := σ.pc + 1, stack := mk cfg (.op2 .exp a x) :: rest })
+    (fun s => step_plain_word (r := ⟨σ.pc, env.ctx, s⟩) hat (Op2.family .exp))
+    rfl (a.eval env, x.eval env) [a, x] rest hσ rfl rfl rfl rfl rfl (by simp; omega) (by omega)
+    (fun _ _ => by
+      show U256.exp (a.eval env) (x.eval env) :: _ = (mk cfg (.op2 .exp a x)).eval env :: _
+      rw [mk_eval hcfg]; rfl) hk
+
 theorem op1_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx) {σ : SymState} {k : Tree}
-    {o : Op1} (hat : PlainOp.At env.ctx.code σ.pc o.plain)
+    {o : Op1} (hat : PlainOp.At env.ctx.code σ.pc o.plain) (hav : cfg.missing o.feature = none)
     {a : Expr} {rest : List Expr} (hσ : σ.stack = a :: rest) (hlen : σ.stack.length ≤ 1024)
     (hk : Cont env { σ with pc := σ.pc + 1, stack := mk cfg (.op1 o a) :: rest } k) :
-    Cont env σ (.charge Gas.veryLow k) := by
+    Cont env σ (.charge o.cost k) := by
   have hl : rest.length + 1 ≤ 1024 := by rw [hσ] at hlen; simpa using hlen
   exact word_cont (row := o.row) (pc' := σ.pc + 1)
     (σ' := { σ with pc := σ.pc + 1, stack := mk cfg (.op1 o a) :: rest })
     (fun s => step_plain_word (r := ⟨σ.pc, env.ctx, s⟩) hat o.family)
-    rfl (a.eval env) [a] rest hσ rfl rfl rfl rfl rfl (by simp; omega) (by omega)
+    (Cfg.avail hcfg hav) (a.eval env) [a] rest hσ rfl rfl rfl rfl rfl (by simp; omega) (by omega)
     (fun _ _ => by
-      show o.fn (a.eval env) :: _ = (mk cfg (.op1 o a)).eval env :: _
+      show o.fn env.ctx (a.eval env) :: _ = (mk cfg (.op1 o a)).eval env :: _
       rw [mk_eval hcfg]; rfl) hk
 
+theorem op3_cont {env : Env} {σ : SymState} {k : Tree}
+    {o : Op3} (hat : PlainOp.At env.ctx.code σ.pc o.plain)
+    {a b c : Expr} {rest : List Expr} (hσ : σ.stack = a :: b :: c :: rest)
+    (hlen : σ.stack.length ≤ 1024)
+    (hk : Cont env { σ with pc := σ.pc + 1, stack := .op3 o a b c :: rest } k) :
+    Cont env σ (.charge Gas.mid k) := by
+  have hl : rest.length + 3 ≤ 1024 := by rw [hσ] at hlen; simpa using hlen
+  exact word_cont (row := o.row) (pc' := σ.pc + 1)
+    (σ' := { σ with pc := σ.pc + 1, stack := .op3 o a b c :: rest })
+    (fun s => step_plain_word (r := ⟨σ.pc, env.ctx, s⟩) hat o.family)
+    rfl (a.eval env, b.eval env, c.eval env) [a, b, c] rest hσ rfl rfl rfl rfl rfl
+    (by simp; omega) (by omega) (fun _ _ => rfl) hk
+
 theorem env_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx) {σ : SymState} {k : Tree}
-    {e : EnvOp} (hat : PlainOp.At env.ctx.code σ.pc e.plain) (hroom : σ.stack.length < 1024)
+    {e : EnvOp} (hat : PlainOp.At env.ctx.code σ.pc e.plain) (hav : cfg.missing e.feature = none)
+    (hroom : σ.stack.length < 1024)
     (hk : Cont env { σ with pc := σ.pc + 1, stack := mk cfg (.env e) :: σ.stack } k) :
     Cont env σ (.charge Gas.base k) := by
   exact word_cont (row := e.row) (pc' := σ.pc + 1)
-    (σ' := { σ with pc := σ.pc + 1, stack := mk cfg (.env e) :: σ.stack }) (fun s => step_plain_word (r := ⟨σ.pc, env.ctx, s⟩) hat e.family)
-    rfl () [] σ.stack rfl rfl rfl rfl rfl rfl (by simp; omega) hroom
-    (fun v hv => by
-      show e.read v.context :: _ = (mk cfg (.env e)).eval env :: _
-      rw [mk_eval hcfg, show v.context = env.ctx from congrArg Word.Env.context hv]
+    (σ' := { σ with pc := σ.pc + 1, stack := mk cfg (.env e) :: σ.stack })
+    (fun s => step_plain_word (r := ⟨σ.pc, env.ctx, s⟩) hat e.family)
+    (Cfg.avail hcfg hav) () [] σ.stack rfl rfl rfl rfl rfl rfl (by simp; omega) hroom
+    (fun _ _ => by
+      show e.read env.ctx :: _ = (mk cfg (.env e)).eval env :: _
+      rw [mk_eval hcfg]
       rfl) hk
+
+/-- `MSIZE` and `PC` push a literal of the symbolic state. -/
+theorem msize_cont {env : Env} {σ : SymState} {k : Tree}
+    (hat : PlainOp.At env.ctx.code σ.pc .msize) (hroom : σ.stack.length < 1024)
+    (hk : Cont env { σ with pc := σ.pc + 1, stack := .lit σ.msize :: σ.stack } k) :
+    Cont env σ (.charge Gas.base k) :=
+  word_cont (pc' := σ.pc + 1) (σ' := { σ with pc := σ.pc + 1, stack := .lit σ.msize :: σ.stack })
+    (fun s => step_plain_word (r := ⟨σ.pc, env.ctx, s⟩) hat msize_family)
+    rfl () [] σ.stack rfl rfl rfl rfl rfl rfl (by simp; omega) hroom (fun _ _ => rfl) hk
+
+theorem pc_cont {env : Env} {σ : SymState} {k : Tree}
+    (hat : PlainOp.At env.ctx.code σ.pc .pc) (hroom : σ.stack.length < 1024)
+    (hk : Cont env { σ with pc := σ.pc + 1, stack := .lit σ.pc :: σ.stack } k) :
+    Cont env σ (.charge Gas.base k) :=
+  word_cont (pc' := σ.pc + 1) (σ' := { σ with pc := σ.pc + 1, stack := .lit σ.pc :: σ.stack })
+    (fun s => step_plain_word (r := ⟨σ.pc, env.ctx, s⟩) hat pc_family)
+    rfl () [] σ.stack rfl rfl rfl rfl rfl rfl (by simp; omega) hroom (fun _ _ => rfl) hk
 
 theorem cdl_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx) {σ : SymState} {k : Tree}
     (hat : PlainOp.At env.ctx.code σ.pc .calldataload)
@@ -153,10 +230,10 @@ theorem cdl_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx) {σ : SymSta
   exact word_cont (row := cdlRow) (pc' := σ.pc + 1)
     (σ' := { σ with pc := σ.pc + 1, stack := mk cfg (.arg (off % W)) :: rest }) (fun s => step_plain_word (r := ⟨σ.pc, env.ctx, s⟩) hat cdl_family)
     rfl (Nat.toU256 off) [.lit off] rest hσ rfl rfl rfl rfl rfl (by simp; omega) (by omega)
-    (fun v hv => by
-      show Bytes.toU256 (v.context.calldata.sliceD (Nat.toU256 off).toNat 32 0) :: _ =
+    (fun _ _ => by
+      show Bytes.toU256 (env.ctx.calldata.sliceD (Nat.toU256 off).toNat 32 0) :: _ =
         (mk cfg (.arg (off % W))).eval env :: _
-      rw [mk_eval hcfg, show v.context = env.ctx from congrArg Word.Env.context hv, lit_toNat]
+      rw [mk_eval hcfg, lit_toNat]
       rfl) hk
 
 theorem pop_cont {env : Env} {σ : SymState} {k : Tree}
@@ -176,7 +253,8 @@ theorem push_cost (bs : Bytes) :
 
 theorem push_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx) {σ : SymState} {k : Tree}
     {bs : Bytes} {le : bs.length ≤ 32} (hat : NextOp.At env.ctx.code σ.pc (.push bs le))
-    (hok : (!bs.isEmpty || cfg.push0) = true) (hroom : σ.stack.length < 1024)
+    (hok : cfg.missing (if bs.isEmpty then some .push0 else none) = none)
+    (hroom : σ.stack.length < 1024)
     (hk : Cont env { σ with pc := σ.pc + bs.length + 1, stack := .lit (Bytes.toNat bs) :: σ.stack } k) :
     Cont env σ (.charge (SymbolicPush.cost bs) k) := by
   have hav : (NextOp.pushRow bs).available env.ctx.block.rules.opcodes = true := by
@@ -184,8 +262,9 @@ theorem push_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx) {σ : SymSt
     cases he : bs.isEmpty
     · rfl
     · rw [he] at hok
-      simp only [Bool.not_true, Bool.false_or] at hok ⊢
-      exact hcfg.push0 hok
+      have := Cfg.avail hcfg hok
+      simp only [Bool.not_true, Bool.false_or]
+      exact this
   rw [← push_cost]
   exact word_cont (row := NextOp.pushRow bs) (pc' := σ.pc + bs.length + 1)
     (σ' := { σ with pc := σ.pc + bs.length + 1, stack := .lit (Bytes.toNat bs) :: σ.stack })

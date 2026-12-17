@@ -28,10 +28,10 @@ theorem memory_charge {r : Frame.Running} {pc' : Nat} {row : MemoryRow} {k : Tre
     (happ : row.effect.apply r.context.calldata r.context.code r.state.machine.returnData args
       r.state.machine.memory = some (mem', pushed))
     (hk : ∀ out : Machine, out.stack = MemoryEffect.stackAfter pushed rest → out.memory = mem' →
-      Res.of (Frame.run ⟨pc', r.context, r.state.withMachine out⟩) =
-        k.run env (strip (r.state.withMachine out))) :
-    Res.of (Frame.run r) = (Tree.charge (row.base args +
-      r.state.machine.memoryExpansionCost (row.effect.ranges args)) k).run env (strip r.state) := by
+      (Res.of (Frame.run ⟨pc', r.context, r.state.withMachine out⟩)).Agrees
+        (k.run env (strip (r.state.withMachine out)))) :
+    (Res.of (Frame.run r)).Agrees ((Tree.charge (row.base args +
+      r.state.machine.memoryExpansionCost (row.effect.ranges args)) k).run env (strip r.state)) := by
   refine charge_of_machine hstep ?_ ?_ ?_
   · intro out h
     obtain ⟨_, args', rest', pushed', hst, hgas, _, _, hsg, hrd⟩ := MemoryRow.step_ok h
@@ -102,10 +102,9 @@ theorem mstore_cont {env : Env} {σ : SymState} {k : Tree}
       · rw [hmo, MemoryEffect.write_size (by rw [hm.size]; exact hm.aligned), hm.size]
         rfl
       · exact MemoryEffect.memorySizeAfterAccess_dvd (off % W) 32 hm.aligned)
-  rw [e]
-  show (Tree.charge (Gas.veryLow + s.machine.memoryExpansionCost [((Nat.toU256 off).toNat, 32)]) k).run
-    env (strip s) = _
-  rw [expansion_one, lit_toNat, hm.size]
+  have e' : (Res.of (Frame.run ⟨σ.pc, env.ctx, s⟩)).Agrees
+      ((Tree.charge (Gas.veryLow + s.machine.memoryExpansionCost [((Nat.toU256 off).toNat, 32)]) k).run env (strip s)) := e
+  rwa [expansion_one, lit_toNat, hm.size] at e'
 
 theorem mload_cont {env : Env} {σ : SymState} {k : Tree}
     (hat : PlainOp.At env.ctx.code σ.pc .mload)
@@ -131,10 +130,9 @@ theorem mload_cont {env : Env} {σ : SymState} {k : Tree}
       · rw [hmo, mb_extend, hm.mem]
       · rw [hmo]; show memorySizeAfterAccess s.machine.memory.size (off % W) 32 = _; rw [hm.size]
       · exact MemoryEffect.memorySizeAfterAccess_dvd (off % W) 32 hm.aligned)
-  rw [e]
-  show (Tree.charge (Gas.veryLow + s.machine.memoryExpansionCost [((Nat.toU256 off).toNat, 32)]) k).run
-    env (strip s) = _
-  rw [expansion_one, lit_toNat, hm.size]
+  have e' : (Res.of (Frame.run ⟨σ.pc, env.ctx, s⟩)).Agrees
+      ((Tree.charge (Gas.veryLow + s.machine.memoryExpansionCost [((Nat.toU256 off).toNat, 32)]) k).run env (strip s)) := e
+  rwa [expansion_one, lit_toNat, hm.size] at e'
 
 theorem keccak_cont {env : Env} {σ : SymState} {k : Tree}
     (hat : PlainOp.At env.ctx.code σ.pc .keccak256)
@@ -163,10 +161,9 @@ theorem keccak_cont {env : Env} {σ : SymState} {k : Tree}
       · rw [hmo]; show memorySizeAfterAccess s.machine.memory.size (off % W) (len % W) = _
         rw [hm.size]
       · exact MemoryEffect.memorySizeAfterAccess_dvd (off % W) (len % W) hm.aligned)
-  rw [e]
-  show (Tree.charge (Gas.keccak256 + Gas.keccak256Word * ceilDiv (Nat.toU256 len).toNat 32 +
-    s.machine.memoryExpansionCost [((Nat.toU256 off).toNat, (Nat.toU256 len).toNat)]) k).run
-    env (strip s) = _
-  rw [expansion_one, lit_toNat, lit_toNat, hm.size]
+  have e' : (Res.of (Frame.run ⟨σ.pc, env.ctx, s⟩)).Agrees
+      ((Tree.charge (Gas.keccak256 + Gas.keccak256Word * ceilDiv (Nat.toU256 len).toNat 32 +
+    s.machine.memoryExpansionCost [((Nat.toU256 off).toNat, (Nat.toU256 len).toNat)]) k).run env (strip s)) := e
+  rwa [expansion_one, lit_toNat, lit_toNat, hm.size] at e'
 
 end Dreggference.Evm.Sym

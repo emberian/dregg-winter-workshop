@@ -47,31 +47,31 @@ def allowanceRel : Tree := allowanceTree.simp
 theorem transfer_rel (ctx : CallContext) (hcode : ctx.code = code) (args : Bytes)
     (hargs : args.length = 64) (hcd : ctx.calldata = [0xa9, 0x05, 0x9c, 0xbb] ++ args)
     (s : Frame.State) (hs : s.machine.stack = []) (hm : s.machine.memory = .empty) :
-    Res.of (Frame.run ⟨0, ctx, s⟩) = transferRel.run ⟨ctx, storeOf ctx s⟩ (strip s) :=
+    Res.of (Frame.run ⟨0, ctx, s⟩) = transferRel.run { ctx, store := storeOf ctx s } (strip s) :=
   (transfer_run ctx hcode args hargs hcd s hs hm).trans (Tree.run_simp _ _ _).symm
 
 theorem balanceOf_rel (ctx : CallContext) (hcode : ctx.code = code) (args : Bytes)
     (hargs : args.length = 32) (hcd : ctx.calldata = [0x70, 0xa0, 0x82, 0x31] ++ args)
     (s : Frame.State) (hs : s.machine.stack = []) (hm : s.machine.memory = .empty) :
-    Res.of (Frame.run ⟨0, ctx, s⟩) = balanceOfRel.run ⟨ctx, storeOf ctx s⟩ (strip s) :=
+    Res.of (Frame.run ⟨0, ctx, s⟩) = balanceOfRel.run { ctx, store := storeOf ctx s } (strip s) :=
   (balanceOf_run ctx hcode args hargs hcd s hs hm).trans (Tree.run_simp _ _ _).symm
 
 theorem transferFrom_rel (ctx : CallContext) (hcode : ctx.code = code) (args : Bytes)
     (hargs : args.length = 96) (hcd : ctx.calldata = [0x23, 0xb8, 0x72, 0xdd] ++ args)
     (s : Frame.State) (hs : s.machine.stack = []) (hm : s.machine.memory = .empty) :
-    Res.of (Frame.run ⟨0, ctx, s⟩) = transferFromRel.run ⟨ctx, storeOf ctx s⟩ (strip s) :=
+    Res.of (Frame.run ⟨0, ctx, s⟩) = transferFromRel.run { ctx, store := storeOf ctx s } (strip s) :=
   (transferFrom_run ctx hcode args hargs hcd s hs hm).trans (Tree.run_simp _ _ _).symm
 
 theorem approve_rel (ctx : CallContext) (hcode : ctx.code = code) (args : Bytes)
     (hargs : args.length = 64) (hcd : ctx.calldata = [0x09, 0x5e, 0xa7, 0xb3] ++ args)
     (s : Frame.State) (hs : s.machine.stack = []) (hm : s.machine.memory = .empty) :
-    Res.of (Frame.run ⟨0, ctx, s⟩) = approveRel.run ⟨ctx, storeOf ctx s⟩ (strip s) :=
+    Res.of (Frame.run ⟨0, ctx, s⟩) = approveRel.run { ctx, store := storeOf ctx s } (strip s) :=
   (approve_run ctx hcode args hargs hcd s hs hm).trans (Tree.run_simp _ _ _).symm
 
 theorem allowance_rel (ctx : CallContext) (hcode : ctx.code = code) (args : Bytes)
     (hargs : args.length = 64) (hcd : ctx.calldata = [0xdd, 0x62, 0xed, 0x3e] ++ args)
     (s : Frame.State) (hs : s.machine.stack = []) (hm : s.machine.memory = .empty) :
-    Res.of (Frame.run ⟨0, ctx, s⟩) = allowanceRel.run ⟨ctx, storeOf ctx s⟩ (strip s) :=
+    Res.of (Frame.run ⟨0, ctx, s⟩) = allowanceRel.run { ctx, store := storeOf ctx s } (strip s) :=
   (allowance_run ctx hcode args hargs hcd s hs hm).trans (Tree.run_simp _ _ _).symm
 
 set_option maxRecDepth 100000 in

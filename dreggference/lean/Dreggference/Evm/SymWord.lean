@@ -125,18 +125,17 @@ theorem U256.div_zero (x : U256) : x / 0 = 0 := by
   show (U256.divMod x 0).fst = 0
   rw [U256.divMod, ite_eq_left rfl]
 
-theorem Op1.nat_eq (o : Op1) (a : Nat) : Nat.toU256 (o.nat a) = o.fn (Nat.toU256 a) := by
-  cases o with
-  | iszero =>
-    show Nat.toU256 (if a % W = 0 then 1 else 0) = U256.eqCheck (Nat.toU256 a) 0
+theorem Op1.nat_eq {o : Op1} {f : Nat → Nat} (h : o.nat? = some f) (ctx : CallContext) (a : Nat) :
+    Nat.toU256 (f a) = o.fn ctx (Nat.toU256 a) := by
+  cases o <;> simp only [Op1.nat?, reduceCtorEq, Option.some.injEq] at h <;> subst h
+  · show Nat.toU256 (if a % W = 0 then 1 else 0) = U256.eqCheck (Nat.toU256 a) 0
     unfold U256.eqCheck
     by_cases h : a % W = 0
     · rw [if_pos h, if_pos]; rfl
       apply U256.toNat_inj; rw [lit_toNat, h]; rfl
     · rw [if_neg h, if_neg]; rfl
       intro e; apply h; rw [← lit_toNat, e]; rfl
-  | not =>
-    apply U256.toNat_inj
+  · apply U256.toNat_inj
     show (Nat.toU256 (W - 1 - a % W)).toNat = (~~~ Nat.toU256 a).toNat
     rw [U256.toNat_complement, lit_toNat, lit_toNat]
     have := Nat.mod_lt a (show 0 < W by decide)
@@ -220,11 +219,22 @@ theorem Op2.nat_eq {o : Op2} {f : Nat → Nat → Nat} (h : o.nat? = some f) (a 
 
 /-- The facts of a `Cfg` hold of a call context. -/
 structure Cfg.Holds (cfg : Cfg) (ctx : CallContext) : Prop where
-  shifts : cfg.shifts = true → ctx.block.rules.opcodes.shifts = true
-  push0 : cfg.push0 = true → ctx.block.rules.opcodes.push0 = true
+  features : ∀ f ∈ cfg.features, f.get ctx.block.rules.opcodes = true
   selector : ∀ v, cfg.selector = some v →
     Bytes.toU256 (ctx.calldata.sliceD 0 32 0) >>> 224 = Nat.toU256 v
   cdsize : ∀ v, cfg.cdsize = some v → Nat.toU256 ctx.calldata.length = Nat.toU256 v
+
+/-- An instruction whose extension the configuration does not miss is defined at the fork. -/
+theorem Cfg.avail {cfg : Cfg} {ctx : CallContext} (h : cfg.Holds ctx) {x : Option Feature}
+    (hm : cfg.missing x = none) : Feature.avail x ctx.block.rules.opcodes = true := by
+  cases x with
+  | none => rfl
+  | some f =>
+    simp only [Cfg.missing] at hm
+    split at hm
+    · rename_i hf
+      exact h.features f hf
+    · cases hm
 
 theorem shr224_eq_div (x : U256) : x / Nat.toU256 (2 ^ 224) = x >>> 224 := by
   apply U256.toNat_inj
@@ -241,7 +251,10 @@ theorem mk_eval {cfg : Cfg} {env : Env} (h : cfg.Holds env.ctx) (e : Expr) :
   unfold mk
   split
   · rename_i o a
-    exact Op1.nat_eq o a
+    split
+    · rename_i f hf
+      exact Op1.nat_eq hf env.ctx a
+    · rfl
   · rename_i d
     split
     · rename_i v hv
@@ -271,5 +284,72 @@ theorem mk_eval {cfg : Cfg} {env : Env} (h : cfg.Holds env.ctx) (e : Expr) :
       exact (h.cdsize v hv).symm
     · rfl
   · rfl
+
+/-! ## The size of an exponent -/
+
+theorem U256.toNat_eq_zero {x : U256} : x.toNat = 0 ↔ x = 0 := by
+  constructor
+  · intro h; apply U256.toNat_inj; rw [h]; rfl
+  · intro h; rw [h]; rfl
+
+theorem byteLen_go_le : ∀ (k v : Nat), byteLen.go k v ≤ k
+  | 0, _ => Nat.le_refl _
+  | k + 1, v => by
+    simp only [byteLen.go]
+    split
+    · omega
+    · have := byteLen_go_le k (v / 256); omega
+
+theorem leadingZeroBytes_eq : ∀ (k : Nat) (x : U256), x.toNat < 256 ^ k →
+    U256.leadingZeroBytesWithin x k = k - byteLen.go k x.toNat
+  | 0, _, _ => rfl
+  | k + 1, x, hx => by
+    simp only [U256.leadingZeroBytesWithin, byteLen.go]
+    by_cases h0 : x = 0
+    · rw [if_pos h0, if_pos (U256.toNat_eq_zero.mpr h0)]; rfl
+    · rw [if_neg h0, if_neg (fun h => h0 (U256.toNat_eq_zero.mp h))]
+      have hs : (x >>> 8).toNat = x.toNat / 256 := by
+        rw [U256.toNat_shiftRight, Nat.shiftRight_eq_div_pow]
+      have hlt : (x >>> 8).toNat < 256 ^ k := by
+        rw [hs, Nat.pow_succ] at *
+        exact Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm]; exact hx)
+      rw [leadingZeroBytes_eq k (x >>> 8) hlt, hs]
+      have := byteLen_go_le k (x.toNat / 256)
+      omega
+
+/-- `EXP` pays for `byteLen` of its exponent. -/
+theorem significantByteCount_eq (x : U256) : x.significantByteCount = byteLen x.toNat := by
+  unfold U256.significantByteCount byteLen
+  rw [leadingZeroBytes_eq 32 x (by have := U256.toNat_lt x; exact this)]
+  have := byteLen_go_le 32 x.toNat
+  omega
+
+theorem significantByteCount_lit (n : Nat) :
+    (Nat.toU256 n).significantByteCount = byteLen (n % W) := by
+  rw [significantByteCount_eq, lit_toNat]
+
+/-- A word below `256 ^ n` and, for `n > 0`, not below `256 ^ (n - 1)` has `n` bytes. -/
+theorem byteLen_go_of_bounds : ∀ (n k v : Nat), n ≤ k → v < 256 ^ n → (n = 0 ∨ 256 ^ (n - 1) ≤ v) →
+    byteLen.go k v = n
+  | 0, k, v, _, hv, _ => by
+    have : v = 0 := by simpa using hv
+    subst this
+    cases k <;> rfl
+  | n + 1, k, v, hk, hv, hlo => by
+    obtain ⟨k, rfl⟩ : ∃ k', k = k' + 1 := ⟨k - 1, by omega⟩
+    have hlo' : 256 ^ n ≤ v := by simpa using hlo
+    have hpos : 0 < 256 ^ n := Nat.pow_pos (by decide)
+    simp only [byteLen.go]
+    rw [if_neg (by omega)]
+    congr 1
+    refine byteLen_go_of_bounds n k (v / 256) (by omega) ?_ ?_
+    · rw [Nat.pow_succ] at hv
+      exact Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm]; exact hv)
+    · cases n with
+      | zero => exact Or.inl rfl
+      | succ n =>
+        refine Or.inr ?_
+        rw [Nat.le_div_iff_mul_le (by decide)]
+        simpa [Nat.pow_succ] using hlo'
 
 end Dreggference.Evm.Sym

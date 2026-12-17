@@ -146,7 +146,7 @@ def txInputs (ctx : CallContext) (input : List UInt8) (AU : TrieCircuit.AcctUpda
     Except String (List UInt64 × StateTrie.Node × Nat × Nat) := do
   let store : U256 → U256 := fun k =>
     Nat.toU256 (if k.toNat = StateTrie.slotA then balA else if k.toNat = StateTrie.slotB then balB else 0)
-  let env : Env := ⟨{ ctx with calldata := input.take 36 ++ be32 amount }, store⟩
+  let env : Env := { ctx := { ctx with calldata := input.take 36 ++ be32 amount }, store }
   let P := transferSpec
   let ev : Sym.Expr → Nat := fun e => (e.eval env).toNat
   let keys := P.plan.loads.map ev
@@ -197,7 +197,7 @@ def run (fixture outDir : String) (bigDir : Option String) : ExceptT String IO U
     { (default : CallContext) with
       caller := caller, recipient := token, value := Nat.toU256 value, calldata := input,
       code := code }
-  let env : Env := ⟨ctx, store⟩
+  let env : Env := { ctx, store }
   let P := transferSpec
   let ev : Sym.Expr → Nat := fun e => (e.eval env).toNat
   let keys := P.plan.loads.map ev
