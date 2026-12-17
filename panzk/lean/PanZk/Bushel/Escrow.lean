@@ -523,6 +523,18 @@ theorem step_refused {c : Call} {s : St} {r : Result} (h : step c s = some r) (c
   · rw [e]
     exact ⟨rfl, rfl, rfl, rfl⟩
 
+/-- Each tag names one operation. -/
+theorem arm_unique {t : W} {a b : Arm} (ha : (t, a) ∈ arms) (hb : (t, b) ∈ arms) : a = b := by
+  each_arm ha <;> subst tag <;> each_arm hb <;> first | rfl | exact absurd tag (by decide)
+
+/-- An accepted call whose tag names operation `a` passed `a`'s checks, and
+    its result is `a`'s. -/
+theorem Accepted.at {c : Call} {s : St} {r : Result} (h : Accepted c s r) {a : Arm}
+    (mem : (c.tag, a) ∈ arms) : (∀ ch ∈ a.checks c s, ch.1 = true) ∧ r = a.ok c s := by
+  obtain ⟨b, memb, all, rfl⟩ := h.arm
+  obtain rfl := arm_unique mem memb
+  exact ⟨all, rfl⟩
+
 /-- Unfold the checks of an operation into the facts they state. -/
 macro "arm_facts" h:ident : tactic =>
   `(tactic| simp only [settle, roll, expire, open_, hold, release, freeze, activate, migrate, pin,
