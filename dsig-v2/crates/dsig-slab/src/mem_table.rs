@@ -8,7 +8,7 @@
 //! (`valid_of_checks`), and their completeness (`complete`, whose `srcOf`/`lastOf` are
 //! [`MemTable::fill`]). `Dsig.Compiler.SlabMemory` puts it on words: `MemLayout` (the groups
 //! below), the multiset call (`MemLayout.call`, this channel), the order rows
-//! (`ltRows src gap time`, which the publisher's circuit includes for each access), and
+//! (`gtRows src gap time`, two AND rows the publisher's circuit includes for each access), and
 //! `MemLayout.holds_of_sat`.
 //!
 //! **Groups.** Every record sits in a lane: a segment of `rows` lanes of `2^word_vars` words, a
@@ -25,8 +25,9 @@
 //!
 //! **Checker words.** [`MemTable::fill`] writes `src` (the time of the latest earlier enabled
 //! access of the key, `0` for none), `gap = time - 1 - src`, and each final entry's `time` (the
-//! time of its key's last access, `0` for none). Access times must be odd (`2 * position + 1`);
-//! a disabled access gets `src = 0`, `gap = time - 1`, so the publisher's rows hold for it too.
+//! time of its key's last access, `0` for none). Access times are words above zero, distinct per
+//! key; a disabled access gets `src = 0`, `gap = time - 1`, so the publisher's rows hold for it
+//! too.
 //! [`MemTable::check`] says, without a proof, whether the published words are consistent memory
 //! and which read is not.
 //!
@@ -52,8 +53,8 @@ pub enum MemTableError {
     /// A group's key or value word count is not the table's, its row count is not a power of
     /// two, or a final group has no time word.
     Shape,
-    /// An access time is even (times are `2 * position + 1`).
-    EvenTime { group: usize, row: usize },
+    /// An access time is zero (`src < time` has no solution).
+    ZeroTime { group: usize, row: usize },
     /// Two enabled accesses of one key at one time.
     SameTime { group: usize, row: usize },
     /// An enabled read is not the value the key holds at its time (`check`).
@@ -218,7 +219,7 @@ impl MemTable {
         idx.iter().map(|&j| words[l.word(layout, r, j)]).collect()
     }
 
-    /// Every enabled access by key, in increasing time; refuses an even time and two accesses of
+    /// Every enabled access by key, in increasing time; refuses a zero time and two accesses of
     /// one key at one time.
     fn accesses_by_key(&self, layout: &Layout, words: &[u64]) -> Result<HashMap<Vec<u64>, Vec<(u64, Loc)>>, MemTableError> {
         let mut by_key: HashMap<Vec<u64>, Vec<(u64, Loc)>> = HashMap::new();
@@ -226,8 +227,8 @@ impl MemTable {
             let l = &grp.lanes;
             for r in 0..l.rows {
                 let time = words[l.word(layout, r, grp.time)];
-                if time & 1 == 0 {
-                    return Err(MemTableError::EvenTime { group: g, row: r });
+                if time == 0 {
+                    return Err(MemTableError::ZeroTime { group: g, row: r });
                 }
                 if words[l.word(layout, r, grp.en)] & 1 == 1 {
                     by_key.entry(Self::read(layout, words, l, r, &grp.key)).or_default().push((time, (g, r)));

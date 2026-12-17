@@ -4,7 +4,7 @@
 //!
 //! Run: `cargo test -p dsig-slab --test mem_table_bench -- --ignored --nocapture` (threads from
 //! `DSIG_THREADS`). It prints the channel's prover and verifier time, proof bytes and claims per
-//! shape. The order rows (three AND rows and two words per access) are the publisher's rows,
+//! shape. The order rows (two AND rows and two words per access) are the publisher's rows,
 //! priced by the row and word prices of `slab_floor_bench`.
 
 use std::time::Instant;
@@ -83,7 +83,7 @@ fn bench(s: &Shape, reps: usize) {
         put(&mut words, &init_l, i, &[&[1][..], &key_of(i), v].concat());
     }
     // Two accesses per operation, of distinct keys; every third writes; rows past the trace are
-    // disabled with an odd time.
+    // disabled with a time above zero.
     let mut prev = usize::MAX;
     for a in 0..ar {
         let time = 2 * (a / 2) as u64 + 1;
