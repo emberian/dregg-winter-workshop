@@ -88,8 +88,12 @@ pub struct GpuKeccakGkrAccelerator {
 }
 
 impl GpuKeccakGkrAccelerator {
-    /// Upload the kernels' constants to `dev`.
+    /// Upload the kernels' constants to `dev`; `Unsupported` without compute subgroup size 32
+    /// (the bitsliced weights kernel needs it).
     pub fn new(dev: Rc<Device>) -> Result<Self, Error> {
+        if !dev.info().has_subgroup_size_control_32 {
+            return Err(Error::Unsupported("VK_EXT_subgroup_size_control (compute subgroup size 32) not supported on this GPU"));
+        }
         let words = constants();
         let bytes = u32s_as_bytes(&words);
         let consts = dev.buffer(bytes.len() as u64)?;
@@ -213,8 +217,8 @@ impl GpuKeccakTrace {
             Step::Dispatch(
                 Kernel::KeccakGkrScale,
                 vec![&b.weights, &b.eq_hi, &b.scaled],
-                [crate::to_u32(groups, "groups")?, 0, 0, 0],
-                crate::to_u32(STATE_BITS * groups.div_ceil(640), "workgroups")?,
+                [crate::to_u32(groups * STATE_BITS, "weights")?, 0, 0, 0],
+                crate::groups64(groups * STATE_BITS)?,
             ),
             Step::TimerStop,
         ];

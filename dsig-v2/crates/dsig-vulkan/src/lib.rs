@@ -189,7 +189,7 @@ const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 31] = [
     (include_bytes!("../shaders/turboshake_pow_grind.spv"), 2, None, false, false),
     (include_bytes!("../shaders/gf64_panel_elim.spv"), 3, None, false, false),
     (include_bytes!("../shaders/pointer_link_row.spv"), 5, Some(32), true, false),
-    (include_bytes!("../shaders/keccak_gkr_scale.spv"), 3, None, false, false),
+    (include_bytes!("../shaders/keccak_gkr_scale.spv"), 3, Some(32), true, false),
     (include_bytes!("../shaders/keccak_gkr_reduce.spv"), 2, None, false, false),
     (include_bytes!("../shaders/keccak_gkr_lut.spv"), 2, None, false, false),
     (include_bytes!("../shaders/keccak_gkr_table.spv"), 4, None, false, false),
