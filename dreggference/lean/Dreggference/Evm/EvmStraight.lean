@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.VaultViewCall
 import Dreggference.Evm.SymWord
+import Dreggference.Evm.ChainGuard
 
 /-!
 # Straight-line EvmDsl code as a function of naturals
@@ -542,5 +543,261 @@ theorem hoare_callFn (hR : HaltOk R) {idx : Nat} {fn : EvmFn} (hidx : idx < rank
                 obtain ⟨_, k6⟩ := glue_jumpdest_ok h6
                 have k' := (pad_keep _ sRet).trans (k5.trans (k6.trans (set_keep s6 s.machine.stack)))
                 exact ⟨k'.1.trans spec.1, k'.2.trans spec.2.1, hs.2.2⟩
+
+/-! ## Loops -/
+
+/-- A predicate that reads a state only through its world, memory bytes and stack. -/
+def Stable (I : Frame.State → Prop) : Prop :=
+  ∀ s t, I s → Keep s t → t.machine.stack = s.machine.stack → I t
+
+theorem line_stable (w : World) (F : Nat → UInt8) (st : List Nat) : Stable (Line w F st) :=
+  fun _ _ h k e => ⟨k.1.trans h.1, k.2.trans h.2.1, by rw [e]; exact h.2.2⟩
+
+/-- What a loop condition leaves: a word `c` on the stack above the loop's own words, with the
+body's precondition when `c ≠ 0` and the exit condition when `c = 0`. -/
+def Branch (Ib Q : Frame.State → Prop) (s : Frame.State) : Prop :=
+  ∃ c rest, s.machine.stack = c :: rest ∧ ∀ t, Keep s t → t.machine.stack = rest →
+    (c ≠ 0 → Ib t) ∧ (c = 0 → Q t)
+
+theorem keep_pad_strip {h : Nat} {s t : Frame.State} {l : List U256} (k : Keep (padHiddenStack h s) t)
+    (e : t.machine.stack = l ++ List.replicate h 0) :
+    Keep s (stripHiddenStack h t) ∧ (stripHiddenStack h t).machine.stack = l :=
+  ⟨(pad_keep h s).trans (k.trans (strip_keep h t)), strip_stack h t l e⟩
+
+/-- **Loop rule** (partial correctness): an invariant `I` that the condition turns into
+`Branch Ib Q` and the body takes from `Ib` back to `I` gives `Q` at exit. Running out of the
+fuel `evalStmt` gives a loop is an internal fault, which `R` must allow. -/
+theorem hoare_while (hR : HaltOk R) (hE : ∀ e, R (.error e)) {I Ib Q : Frame.State → Prop}
+    (sI : Stable I) {cond body : EvmStmt}
+    (hc : EvmHoare fns ctx rank hidden I (Branch Ib Q) R cond)
+    (hb : EvmHoare fns ctx rank hidden Ib I R body) :
+    EvmHoare fns ctx rank hidden I Q R (.whileNz cond body) := by
+  intro s0 hs0
+  simp only [evalStmt]
+  generalize s0.machine.gasMeasure + 1 = fuel
+  induction fuel generalizing s0 with
+  | zero => exact hE _
+  | succ fuel ih =>
+    simp only [evalWhileLoop]
+    cases h1 : stepGlueJumpdest (padHiddenStack hidden s0) with
+    | error e => obtain ⟨a, t, rfl⟩ := glue_jumpdest_err h1; exact hR a t
+    | ok sJd =>
+      obtain ⟨e1, k1⟩ := glue_jumpdest_ok h1
+      obtain ⟨k1', e1'⟩ := keep_pad_strip k1 (l := s0.machine.stack) (by rw [e1, pad_stack])
+      simp only
+      have spec := hc _ (sI _ _ hs0 k1' e1')
+      cases hev : evalStmt fns ctx rank cond hidden (stripHiddenStack hidden sJd) with
+      | halt out => rw [hev] at spec; exact spec
+      | cont sC =>
+        rw [hev] at spec
+        obtain ⟨c, rest, hst, hbr⟩ := spec
+        simp only
+        cases h2 : stepGlueIszero ctx (padHiddenStack hidden sC) with
+        | error e => obtain ⟨a, t, rfl⟩ := glue_iszero_err h2; exact hR a t
+        | ok sIz =>
+          obtain ⟨e2, k2⟩ := glue_iszero_ok h2 (by rw [pad_stack, hst]; rfl)
+          simp only
+          cases h3 : stepGluePush2 sIz 0 with
+          | error e => obtain ⟨a, t, rfl⟩ := glue_push2_err h3; exact hR a t
+          | ok sP2 =>
+            obtain ⟨e3, k3⟩ := glue_push2_ok h3
+            simp only
+            cases h4 : stepGlueJumpi sP2 with
+            | error e => obtain ⟨a, t, rfl⟩ := glue_jumpi_err h4; exact hR a t
+            | ok p =>
+              obtain ⟨iz, sJi⟩ := p
+              obtain ⟨d, r4, e4, f4, k4⟩ := glue_jumpi_ok h4
+              rw [e3, e2] at e4
+              injection e4 with _ e4
+              injection e4 with ec e4
+              have kc := k2.trans (k3.trans k4)
+              obtain ⟨kJ, eJ⟩ := keep_pad_strip kc (l := rest) (by rw [f4, ← e4]; rfl)
+              have br := hbr _ kJ eJ
+              simp only
+              by_cases hz : iz = 0
+              · simp only [hz, ↓reduceIte]
+                have hc0 : c ≠ 0 := by
+                  intro e; rw [e, hz] at ec; exact absurd ec (by decide)
+                have spec2 := hb _ (br.1 hc0)
+                cases hev2 : evalStmt fns ctx rank body hidden (stripHiddenStack hidden sJi) with
+                | halt out => rw [hev2] at spec2; exact spec2
+                | cont sA =>
+                  rw [hev2] at spec2
+                  simp only
+                  cases h5 : stepGluePush2 (padHiddenStack hidden sA) 0 with
+                  | error e => obtain ⟨a, t, rfl⟩ := glue_push2_err h5; exact hR a t
+                  | ok sB =>
+                    obtain ⟨e5, k5⟩ := glue_push2_ok h5
+                    simp only
+                    cases h6 : stepGlueJump sB with
+                    | error e => obtain ⟨a, t, rfl⟩ := glue_jump_err h6; exact hR a t
+                    | ok sB' =>
+                      obtain ⟨d6, e6, k6⟩ := glue_jump_ok h6
+                      rw [e5, pad_stack] at e6
+                      injection e6 with _ e6
+                      obtain ⟨k', e'⟩ := keep_pad_strip (k5.trans k6) (l := sA.machine.stack) e6.symm
+                      exact ih _ (sI _ _ spec2 k' e')
+              · simp only [hz, ↓reduceIte]
+                have hc0 : c = 0 := Classical.byContradiction fun hne => by
+                  apply hz; rw [← ec]; simp [U256.eqCheck, hne]
+                cases h5 : stepGlueJumpdest sJi with
+                | error e => obtain ⟨a, t, rfl⟩ := glue_jumpdest_err h5; exact hR a t
+                | ok sX =>
+                  obtain ⟨e5, k5⟩ := glue_jumpdest_ok h5
+                  obtain ⟨kX, eX⟩ := keep_pad_strip (kc.trans k5) (l := rest) (by rw [e5, f4, ← e4]; rfl)
+                  exact (hbr _ kX eX).2 hc0
+
+/-! ## Pushing a constant -/
+
+theorem toNat_go (acc : Nat) (bs : Bytes) :
+    Bytes.toNat.go acc bs = acc * 256 ^ bs.length + Bytes.toNat.go 0 bs := by
+  induction bs generalizing acc with
+  | nil => simp [Bytes.toNat.go]
+  | cons b bs ih =>
+    show Bytes.toNat.go (acc * 256 + b.toNat) bs =
+      acc * 256 ^ (bs.length + 1) + Bytes.toNat.go (0 * 256 + b.toNat) bs
+    rw [ih (acc * 256 + b.toNat), ih (0 * 256 + b.toNat), Nat.zero_mul, Nat.zero_add, Nat.pow_succ,
+      Nat.add_mul, Nat.add_assoc, Nat.mul_assoc, Nat.mul_comm 256 (256 ^ bs.length)]
+
+theorem toNat_cons' (b : UInt8) (bs : Bytes) :
+    Bytes.toNat (b :: bs) = b.toNat * 256 ^ bs.length + Bytes.toNat bs := by
+  show Bytes.toNat.go (0 * 256 + b.toNat) bs = _
+  rw [toNat_go, Nat.zero_mul, Nat.zero_add]; rfl
+
+theorem toNat_natToBytesBE_go : ∀ (k v : Nat) (acc : List UInt8),
+    Bytes.toNat (natToBytesBE.go k v acc) = v % 256 ^ k * 256 ^ acc.length + Bytes.toNat acc
+  | 0, v, acc => by simp [natToBytesBE.go, Nat.mod_one]
+  | k + 1, v, acc => by
+    rw [natToBytesBE.go, toNat_natToBytesBE_go k, toNat_cons', List.length_cons,
+      UInt8.toNat_ofNat', Nat.pow_succ 256 acc.length]
+    have e : v % 256 ^ (k + 1) = v % 256 + 256 * (v / 256 % 256 ^ k) := by
+      rw [Nat.pow_succ, Nat.mul_comm, Nat.mod_mul]
+    rw [e, show (2 : Nat) ^ 8 = 256 from rfl, Nat.mod_mod, Nat.add_mul,
+      Nat.mul_comm (256 ^ acc.length) 256, ← Nat.mul_assoc, Nat.mul_comm (v / 256 % 256 ^ k) 256]
+    omega
+
+theorem byteWidth_lt : ∀ (fuel n : Nat), n < 256 ^ (fuel + 1) → n < 256 ^ EvmDsl.pushWord.byteWidth fuel n
+  | 0, n, h => by simpa [EvmDsl.pushWord.byteWidth] using h
+  | fuel + 1, n, h => by
+    unfold EvmDsl.pushWord.byteWidth
+    split
+    · simpa using ‹n < 256›
+    · have : n / 256 < 256 ^ (fuel + 1) := by
+        rw [Nat.div_lt_iff_lt_mul (by decide), ← Nat.pow_succ]; exact h
+      have ih := byteWidth_lt fuel (n / 256) this
+      rw [Nat.add_comm, Nat.pow_succ]
+      omega
+
+/-- `pushNat k` pushes `k mod 2^256`. -/
+theorem prun_pushNat (cd : Bytes) (k : Nat) (F : Nat → UInt8) (st : List Nat) :
+    prun cd (EvmDsl.pushNat k) (F, st) = some (F, k % 2 ^ 256 :: st) := by
+  unfold EvmDsl.pushNat EvmDsl.pushWord
+  have hv : (BitVec.ofNat 256 k).toNat = k % 2 ^ 256 := BitVec.toNat_ofNat _ _
+  split
+  · rename_i h
+    have : k % 2 ^ 256 = 0 := by
+      rw [← hv]; have := beq_iff_eq.mp h; rw [this]; rfl
+    rw [this]; rfl
+  · rename_i h
+    rw [hv]
+    have hne : k % 2 ^ 256 ≠ 0 := by
+      intro e; apply h; rw [beq_iff_eq]; apply BitVec.eq_of_toNat_eq; rw [hv, e]; rfl
+    have hb := ChainGuard.byteWidth_pos 32 (k % 2 ^ 256)
+    have hlt : k % 2 ^ 256 < 256 ^ Nat.min 32 (EvmDsl.pushWord.byteWidth 32 (k % 2 ^ 256)) := by
+      rw [show Nat.min 32 (EvmDsl.pushWord.byteWidth 32 (k % 2 ^ 256)) =
+        min 32 (EvmDsl.pushWord.byteWidth 32 (k % 2 ^ 256)) from rfl]
+      rcases Nat.le_total (EvmDsl.pushWord.byteWidth 32 (k % 2 ^ 256)) 32 with hle | hle
+      · rw [Nat.min_eq_right hle]
+        exact byteWidth_lt 32 _ (Nat.lt_of_lt_of_le (Nat.mod_lt _ (by decide)) (by decide))
+      · rw [Nat.min_eq_left hle]; exact Nat.lt_of_lt_of_le (Nat.mod_lt _ (by decide)) (by decide)
+    simp only [prun, pstep, natToBytesBE, ChainGuard.natToBytesBE_go_length, List.length_nil,
+      Nat.add_zero]
+    have hm1 : 1 ≤ Nat.min 32 (EvmDsl.pushWord.byteWidth 32 (k % 2 ^ 256)) := by
+      rw [show Nat.min 32 (EvmDsl.pushWord.byteWidth 32 (k % 2 ^ 256)) =
+        min 32 (EvmDsl.pushWord.byteWidth 32 (k % 2 ^ 256)) from rfl]
+      exact Nat.le_min.mpr ⟨by decide, hb⟩
+    rw [ite_eq_left ⟨hm1, Nat.min_le_left _ _⟩, toNat_natToBytesBE_go, Nat.mod_eq_of_lt hlt]
+    simp [Bytes.toNat, Bytes.toNat.go]
+
+/-- **Branch rule**: a word on top of the stack selects `t` (nonzero) or `e` (zero). -/
+theorem hoare_if (hR : HaltOk R) {Pt Pe Q : Frame.State → Prop} (sQ : Stable Q) {t e : EvmStmt}
+    (ht : EvmHoare fns ctx rank hidden Pt Q R t) (he : EvmHoare fns ctx rank hidden Pe Q R e) :
+    EvmHoare fns ctx rank hidden (Branch Pt Pe) Q R (.ifNz t e) := by
+  intro s hs
+  obtain ⟨c, rest, hst, hbr⟩ := hs
+  simp only [evalStmt]
+  cases h1 : stepGlueIszero ctx (padHiddenStack hidden s) with
+  | error x => obtain ⟨a, u, rfl⟩ := glue_iszero_err h1; exact hR a u
+  | ok sIz =>
+    obtain ⟨e1, k1⟩ := glue_iszero_ok h1 (by rw [pad_stack, hst]; rfl)
+    simp only
+    cases h2 : stepGluePush2 sIz 0 with
+    | error x => obtain ⟨a, u, rfl⟩ := glue_push2_err h2; exact hR a u
+    | ok sP2 =>
+      obtain ⟨e2, k2⟩ := glue_push2_ok h2
+      simp only
+      cases h3 : stepGlueJumpi sP2 with
+      | error x => obtain ⟨a, u, rfl⟩ := glue_jumpi_err h3; exact hR a u
+      | ok p =>
+        obtain ⟨iz, sJi⟩ := p
+        obtain ⟨d, r3, e3, f3, k3⟩ := glue_jumpi_ok h3
+        rw [e2, e1] at e3
+        injection e3 with _ e3
+        injection e3 with ec e3
+        have kc := k1.trans (k2.trans k3)
+        simp only
+        by_cases hz : iz = 0
+        · simp only [hz, ↓reduceIte]
+          have hc0 : c ≠ 0 := by
+            intro e; rw [e, hz] at ec; exact absurd ec (by decide)
+          obtain ⟨kJ, eJ⟩ := keep_pad_strip kc (l := rest) (by rw [f3, ← e3]; rfl)
+          have spec := ht _ ((hbr _ kJ eJ).1 hc0)
+          cases hev : evalStmt fns ctx rank t hidden (stripHiddenStack hidden sJi) with
+          | halt out => rw [hev] at spec; exact spec
+          | cont sT =>
+            rw [hev] at spec
+            simp only
+            cases h4 : stepGluePush2 (padHiddenStack hidden sT) 0 with
+            | error x => obtain ⟨a, u, rfl⟩ := glue_push2_err h4; exact hR a u
+            | ok s4 =>
+              obtain ⟨e4, k4⟩ := glue_push2_ok h4
+              simp only
+              cases h5 : stepGlueJump s4 with
+              | error x => obtain ⟨a, u, rfl⟩ := glue_jump_err h5; exact hR a u
+              | ok s5 =>
+                obtain ⟨d5, e5, k5⟩ := glue_jump_ok h5
+                simp only
+                cases h6 : stepGlueJumpdest s5 with
+                | error x => obtain ⟨a, u, rfl⟩ := glue_jumpdest_err h6; exact hR a u
+                | ok s6 =>
+                  obtain ⟨e6, k6⟩ := glue_jumpdest_ok h6
+                  rw [e4, pad_stack] at e5
+                  injection e5 with _ e5
+                  obtain ⟨k', e'⟩ := keep_pad_strip (k4.trans (k5.trans k6)) (l := sT.machine.stack)
+                    (by rw [e6, ← e5])
+                  exact sQ _ _ spec k' e'
+        · simp only [hz, ↓reduceIte]
+          have hc0 : c = 0 := Classical.byContradiction fun hne => by
+            apply hz; rw [← ec]; simp [U256.eqCheck, hne]
+          cases h4 : stepGlueJumpdest sJi with
+          | error x => obtain ⟨a, u, rfl⟩ := glue_jumpdest_err h4; exact hR a u
+          | ok s4 =>
+            obtain ⟨e4, k4⟩ := glue_jumpdest_ok h4
+            obtain ⟨kJ, eJ⟩ := keep_pad_strip (kc.trans k4) (l := rest) (by rw [e4, f3, ← e3]; rfl)
+            have spec := he _ ((hbr _ kJ eJ).2 hc0)
+            simp only
+            cases hev : evalStmt fns ctx rank e hidden (stripHiddenStack hidden s4) with
+            | halt out => rw [hev] at spec; exact spec
+            | cont sE =>
+              rw [hev] at spec
+              simp only
+              cases h5 : stepGlueJumpdest (padHiddenStack hidden sE) with
+              | error x => obtain ⟨a, u, rfl⟩ := glue_jumpdest_err h5; exact hR a u
+              | ok s5 =>
+                obtain ⟨e5, k5⟩ := glue_jumpdest_ok h5
+                obtain ⟨k', e'⟩ := keep_pad_strip k5 (l := sE.machine.stack) (by rw [e5, pad_stack])
+                exact sQ _ _ spec k' e'
+
+#assert_std_axioms prun_sound hoare_callFn hoare_while hoare_if prun_pushNat
 
 end Dreggference.Evm.Straight
