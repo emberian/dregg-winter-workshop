@@ -247,6 +247,12 @@ mod tests {
         }
         assert!(request.verify(&reversed).is_err());
         assert!(request.verify(&packet[..packet.len() - 1]).is_err());
+        let mut damaged = packet.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        assert!(request.verify(&damaged).is_err());
+        // A group carried alone verifies against its own requests only.
+        let first = partition(&packet, 2).unwrap()[0].1.to_vec();
+        assert!(request.verify(&first).is_err());
     }
 
     #[test]
