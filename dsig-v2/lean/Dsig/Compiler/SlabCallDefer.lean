@@ -108,7 +108,7 @@ theorem deferred_sat (c : Circuit) (kept deferred : List CallBlock) (hc : c.call
   · exact linkedAll_sat co proj hproj T hT w deferred first hco hL b hb
 
 /-- One step of a block: a circuit, the split of its calls, its public words and witness. -/
-structure Step where
+structure DeferStep where
   circuit : Circuit
   kept : List CallBlock
   deferred : List CallBlock
@@ -116,11 +116,11 @@ structure Step where
   w : Nat → BitVec 64
 
 /-- The instances the step defers. -/
-def Step.instances (s : Step) : Nat := (s.deferred.map fun b => b.ports.length).sum
+def DeferStep.instances (s : DeferStep) : Nat := (s.deferred.map fun b => b.ports.length).sum
 
 /-- The main proofs' part of a block: step `s` reads its range from `first`, and the next step's
 range follows it. -/
-def MainAll (co : Coprocessor) (proj : BitVec 64 → BitVec 64) (T : Table) : Nat → List Step → Prop
+def MainAll (co : Coprocessor) (proj : BitVec 64 → BitVec 64) (T : Table) : Nat → List DeferStep → Prop
   | _, [] => True
   | first, s :: ss =>
     (s.circuit.calls = s.kept ++ s.deferred ∧ (∀ b ∈ s.deferred, b.co = co) ∧
@@ -132,7 +132,7 @@ def MainAll (co : Coprocessor) (proj : BitVec 64 → BitVec 64) (T : Table) : Na
 the table, give every step's circuit satisfied. -/
 theorem block_sat (co : Coprocessor) (proj : BitVec 64 → BitVec 64) (hproj : RelProj co proj)
     (T : Table) (hT : TableSat co T) :
-    ∀ (ss : List Step) (first : Nat), MainAll co proj T first ss →
+    ∀ (ss : List DeferStep) (first : Nat), MainAll co proj T first ss →
       ∀ s ∈ ss, s.circuit.Sat s.pubIo s.w
   | [], _, _ => by simp
   | s :: ss, first, ⟨⟨hc, hco, hb, hk, hL⟩, hrest⟩ => by
