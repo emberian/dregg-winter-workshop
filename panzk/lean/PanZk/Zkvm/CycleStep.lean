@@ -125,7 +125,8 @@ def segsOf (l : List Seg) : Nat → Seg := fun i => l.getD i fun _ => 0
     program `c` under ports `p` with hash ports `hs` and the work layout `y`
     (one copy), the statement position of the head (`cycle::prepare`'s
     `base`), the first ladder coordinate and the three tapped coordinates,
-    the main slots of the child verifier's queried coordinates, the pin and
+    the binary powers of the transcript coordinate a fresh point of the
+    registration carries (`lift`, `cycle::Form::lift`), the main slots of the child verifier's queried coordinates, the pin and
     claims words of its static correction and weight, the number of words
     of the child's statement (`npins`), the header segment's lane variables
     (`hvars`, its variables less six) and the counter segment's word
@@ -140,6 +141,7 @@ structure StepKey where
   tap0 : Nat
   tap1 : Nat
   tap2 : Nat
+  lift : Nat
   slots : List Nat
   static : Nat
   weight : Nat
@@ -160,10 +162,12 @@ def fold : Piece := foldq 80
 /-- `cycle::prepare`'s parameters for the one child of a tree Step key:
     head 27 words, carry width 224, the slot words of `quadStepGate` (kind
     28, size 29, selectors 50 and 47), selector coordinates 220 and 221,
-    the carried digests at counter words 0, 7 and 14. -/
+    the carried digests at counter words 0, 7 and 14, and the squarings of
+    the three ladders (seven of the scale, one less than the transcript
+    powers, fifteen of the squeeze). -/
 def StepKey.bindParams (k : StepKey) : List Nat :=
   [k.y.pinWord, k.base, 27, 224, 1, 28, 29, 50, 47, 220, 221, 0, 7, 14, k.taps, k.tap0, k.tap1, k.tap2,
-    k.slots.length] ++ k.slots
+    k.slots.length, 7, k.lift - 1, 15] ++ k.slots
 
 def StepKey.bind (k : StepKey) : Piece := Line.Bind.template.piece k.bindParams
 
@@ -729,7 +733,7 @@ variable (k : StepKey)
     coordinate 221, the carried Step digest at counter word 0. -/
 def chainBindParams : List Nat :=
   [k.y.pinWord, k.base, 13, 224, 0, 7, 8, 7, 0, 221, 0, 0, 0, 0, k.taps, k.tap0, k.tap1, k.tap2,
-    k.slots.length] ++ k.slots
+    k.slots.length, 7, k.lift - 1, 15] ++ k.slots
 
 def chainBind : Piece := Line.Bind.template.piece k.chainBindParams
 

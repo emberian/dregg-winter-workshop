@@ -541,10 +541,12 @@ pub struct UnifiedStepCo<'a> {
 }
 
 /// Independent binary powers for evaluating a public query on a line.
-/// The fresh endpoint alone enforces successive squaring.
+/// The fresh endpoint alone enforces successive squaring. `zeta` holds as
+/// many as the stream words of the registration's longest tape need
+/// (`TranscriptCheckSpec::lift_width`).
 pub(crate) struct Powers {
     pub alpha:[BinExt;8],
-    pub zeta:[BinExt;16],
+    pub zeta:Vec<BinExt>,
     pub squeeze:[BinExt;16],
 }
 

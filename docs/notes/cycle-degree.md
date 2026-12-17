@@ -72,15 +72,22 @@ The normalized dimensions matter even when a padding row contributes zero.
 * There are $N\le128$ word and extension regions in total. Number them
   from zero, words first. Take $(r,l,p)$ from `spec.link_dims()`,
   including its minima. Require $R=r+l+p\le43$ for the uniform bound.
-* Both transcript and squeeze schedules validate and each `lift_width()`
-  is at most 16. The radix-4 FFT has 13 final address coordinates and 10
+* Both transcript and squeeze schedules validate. The transcript's
+  `lift_width()` is at most the binary powers of the transcript coordinate
+  that the registration's fresh claims carry (`Form::lift`, sized at
+  registration from the longest tape of its keys): 16, or 17 or 18 when a
+  key's tape is past 4,096 or 8,192 permutation calls, and never more,
+  since a 28-variable table has 16,384 Keccak rows. The squeeze's is at
+  most 16. The radix-4 FFT has 13 final address coordinates and 10
   coefficient coordinates, and in a tree one block coordinate over the two
   children's final codewords. BShout and ring Frobenius are absent.
 * The normalized query schedule and three tap indices agree across every
   key of the registration. Require exact consumption of the query, with at most
   `TAPS` slots, and bind unused fresh slots to zero. The fresh power
-  constraints bind 7 extra alpha coordinates and 15 each for transcript
-  and squeeze. The first coordinate of each ladder is its query tap.
+  constraints bind 7 extra alpha coordinates, one less than `Form::lift`
+  for the transcript and 15 for the squeeze (`Dsig.Sheetpan.Line.Bind`,
+  whose ladder lengths are parameters; `LineSound.ladders` for every
+  length). The first coordinate of each ladder is its query tap.
 
 ## Per-key calculation
 
@@ -102,7 +109,9 @@ for the selectors of a tree.
 | Squeeze | $N+8$ | $h(j)+n+\mathrm{lift\_width}_{sq}$ |
 
 For a 27-variable chain the bounds **including** selection are 68, 59, 79,
-35, 51 and 51 respectively. A 28-variable chain adds one to each (the
+35, 51 and 51 respectively at sixteen transcript powers; the transcript
+row is 53 at the most a registration carries, eighteen
+(`KeyWeightDegree.Envelope.liftTr_le`, `row_le`). A 28-variable chain adds one to each (the
 tail, whose segment may also be one wider, adds two): the link row gives
 80. A tree adds one more for its second selector: 81. The link row is the
 largest in every case and it is the only one near the registered degree.

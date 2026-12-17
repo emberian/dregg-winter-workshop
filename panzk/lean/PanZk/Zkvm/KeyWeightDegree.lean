@@ -910,7 +910,11 @@ theorem popcount_le : ∀ j, j ≤ 136 → popcount j ≤ 7 := by
 
 /-- What `Maps::check` admits (`cycle.rs`; `docs/notes/cycle-degree.md`,
     "Registration conditions"). `outer`, `segment` and `lift` are the
-    largest of each over the key. -/
+    largest of each over the key. `liftTr` is at most the transcript powers
+    the registration's fresh point carries (`cycle::Form::lift`), which are
+    at most 18: the 16,384 Keccak rows of a 28-variable table are at most
+    that many permutation calls, of 16 stream words each. The squeeze
+    stream has sixteen powers. -/
 structure Envelope where
   n : Nat
   N : Nat
@@ -924,7 +928,7 @@ structure Envelope where
   R_le : R ≤ 43
   outer_le : outer ≤ 31
   segment_le : segment ≤ n
-  liftTr_le : liftTr ≤ 16
+  liftTr_le : liftTr ≤ 18
   liftSq_le : liftSq ≤ 16
 
 /-- The note's per-contribution table for a scale index `j`: word or
