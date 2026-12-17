@@ -356,16 +356,25 @@ fn lean_line(p: &BinPcsParams) -> String {
     )
 }
 
-/// The small-table rows at each target they are used at: every one is a hiding plan whose pad
-/// block keeps five words beyond the opened fibers. Prints each row as Lean states it.
+/// `Dsig.ConcreteSecurity.SemTurnPlan`: the rows Lean proves meet their targets, as it prints them.
+const LEAN_ROWS: &str = include_str!("../../../../dsig-v2/lean/Dsig/ConcreteSecurity/SemTurnPlan.lean");
+
+/// The small-table rows at each target they are used at are the rows of
+/// `Dsig.ConcreteSecurity.SemTurnPlan`, in its order: the same shapes, proximity witnesses, query
+/// counts and challenge rounds. Each is a hiding plan whose pad block keeps five words beyond the
+/// opened fibers.
 #[test]
-fn the_small_table_rows_are_hiding_plans() {
+fn the_small_table_rows_are_the_lean_rows() {
+    let lean: Vec<&str> = LEAN_ROWS.lines().map(|l| l.trim().trim_start_matches("info: ")).filter(|l| l.starts_with("binpcs ")).collect();
     let standard = SMALL_TABLE_ROWS.iter().flat_map(|r| [(r, BinTarget::Qrom128), (r, BinTarget::Classical128)]);
     let compact = COMPACT_TABLE_ROWS.iter().map(|r| (r, BinTarget::Qrom128));
+    let mut rust = Vec::new();
     for (row, target) in standard.chain(compact) {
         let params = row.params(target).expect("a shape the accounting admits");
         let plan = UniformPlan::from_params(params.clone(), MIN_UNIFORM_ROWS_128).expect("a hiding plan");
         println!("{}  | pad 2^{} caller words {}", lean_line(&params), plan.pad_bits, plan.data_words());
         assert!((1usize << plan.pad_bits) >= params.queries + 5, "{row:?} at {target:?}");
+        rust.push(lean_line(&params));
     }
+    assert_eq!(lean, rust);
 }

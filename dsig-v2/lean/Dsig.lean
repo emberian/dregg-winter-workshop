@@ -215,6 +215,7 @@ import Dsig.ConcreteSecurity.WhirShipped
 import Dsig.ConcreteSecurity.BinPcsAffine
 import Dsig.ConcreteSecurity.BinPcsPlan
 import Dsig.ConcreteSecurity.EvmJoinSplitPlan
+import Dsig.ConcreteSecurity.SemTurnPlan
 import Dsig.ConcreteSecurity.QuarterRowBound
 import Dsig.ConcreteSecurity.RowHeadroom
 import Dsig.ConcreteSecurity.EvmCohortPlan
