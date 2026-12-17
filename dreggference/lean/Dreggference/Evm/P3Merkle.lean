@@ -5,7 +5,8 @@ import Dsig.Tactics.StdAxioms
 /-!
 Keccak MMCS component for a single P3 binary WHIR profile on Osaka.
 
-Three fixed frames, each root || rows || indices, then all sibling tapes.
+Fixed frames (three trees for S03, two for ExitP), each root || rows || salts
+|| indices, then all sibling tapes.
 Indices are big-endian u32 in transcript order, including repetitions.
 Rows contain the little-endian Poly64 coordinates in hash order.
 Siblings have P3 PrunedMerklePaths order, with no count or index tags.
@@ -46,9 +47,9 @@ private def saltedHash (salted : Bool) (role len : Nat) :=
   if salted then seqList [put (buf-32) (c (0x445757503353303300+role)),
     eKeccakMem (c (buf-9)) (c (9+len))] else eKeccakMem (c buf) (c len)
 private def salts := 0x340
-private def insertLeaf (width : Nat) (salted : Bool) : EvmStmt :=
+private def insertLeaf (frontier width : Nat) (salted : Bool) : EvmStmt :=
   let prev := eSub (g writePtr) (c 64)
-  let hasPrev := eGt (g writePtr) (c rows)
+  let hasPrev := eGt (g writePtr) (c frontier)
   let leaf := saltedHash salted 0 (width + if salted then 64 else 0)
   seqList [
     put idx (eShr (eCalldataLoad (g indexAt)) (c 224)), inc indexAt 4,
@@ -83,35 +84,45 @@ private def parent (salted : Bool) : EvmStmt :=
     mstore (plus (g writePtr) 32) (saltedHash salted 1 64),
     inc writePtr 64]
 
-private def tree (salted : Bool) (height count width : Nat) : EvmStmt := seqList [
+private def tree (frontier : Nat) (salted : Bool) (height count width : Nat) : EvmStmt := seqList [
   put root (eCalldataLoad (g cur)), inc cur 32,
-  put depth (c height), put stop (c rows),
+  put depth (c height), put stop (c frontier),
   put endRows (plus (g cur) (count*width)), put indexAt (if salted then plus (g endRows) (count*64) else g endRows),
   if salted then put salts (g endRows) else .skip,
-  whileDo (eLt (g cur) (g endRows)) (insertLeaf width salted),
+  whileDo (eLt (g cur) (g endRows)) (insertLeaf frontier width salted),
   put cur (g indexAt),
   whileDo (g depth) (seqList [
-    put readPtr (c rows), put writePtr (c rows),
+    put readPtr (c frontier), put writePtr (c frontier),
     whileDo (eLt (g readPtr) (g stop)) (parent salted),
     put stop (g writePtr), put depth (eSub (g depth) (c 1))]),
-  check (eEq (g stop) (c (rows+64))),
-  check (eEq (g (rows+32)) (g root))]
+  check (eEq (g stop) (c (frontier+64))),
+  check (eEq (g (frontier+32)) (g root))]
 
 -- The proof profile is fixed at emission, never taken from the packet.
-private def checked (salted : Bool) (d0 d1 d2 n0 n1 n2 extensionRow : Nat) : EvmProg :=
-  let siblingOffset := (if salted then 64*(n0+n1+n2) else 0) + 3*32 + n0*(128+4) + (n1+n2)*(extensionRow+4)
+-- Each tree is (height, queries, row bytes). The leaf preimage (row and
+-- salt) sits at `buf`, below the frontier.
+private def framed (salted : Bool) (frontier : Nat) (trees : List (Nat × Nat × Nat)) : EvmProg :=
+  let counts := (trees.map fun t => t.2.1).sum
+  let siblingOffset := (if salted then 64*counts else 0) + trees.length*32 +
+    (trees.map fun t => t.2.1*(t.2.2+4)).sum
   { fns := #[]
-    main := seqList [
-      check (eIsZero eCallvalue), put cur (c 0), put sibling (c siblingOffset),
-      tree salted d0 n0 128, tree salted d1 n1 extensionRow, tree salted d2 n2 extensionRow,
+    main := seqList ([
+      check (eIsZero eCallvalue), put cur (c 0), put sibling (c siblingOffset)] ++
+      trees.map (fun t => tree frontier salted t.1 t.2.1 t.2.2) ++ [
       check (eEq (g cur) (c siblingOffset)), check (eEq (g sibling) eCalldataSize),
-      put 0 (c 1), c 32, c 0, .halt .returnOp] }
+      put 0 (c 1), c 32, c 0, .halt .returnOp]) }
+
+private def checked (salted : Bool) (d0 d1 d2 n0 n1 n2 extensionRow : Nat) : EvmProg :=
+  framed salted rows [(d0, n0, 128), (d1, n1, extensionRow), (d2, n2, extensionRow)]
 
 def profile (salted : Bool) (height n0 n1 n2 : Nat) : EvmProg :=
   checked salted height (height-2) (height-3) n0 n1 n2 384
 
+-- ExitP folds 6 then 3: 27 rows of 64 Poly64 words in a tree of height 17,
+-- then 18 rows of 8 Poly192 in a tree of height 18. A 576-byte salted leaf
+-- reaches past 0x600, so the frontier starts at 0x800.
 def exit1 : EvmProg :=
-  checked true 19 18 17 27 22 18 192
+  framed true 0x800 [(17, 27, 512), (18, 18, 192)]
 
 def scheduled := profile false
 
