@@ -7,24 +7,27 @@ import Dsig.Sidecar.Bls.Receive
 
 `EthStep.step_sound` leaves one hypothesis: the update's aggregate claim (`EthStep.Claim`) over
 the three groups the Step publishes, the signing committee's root `r`, the participation bits and
-the signing root `m`. The sidecar lane's two circuits (the key proof and the pairing proof,
-`Dsig.Sidecar.Bls.Accepts`) establish it:
+the signing root `m`. The sidecar lane's circuits (`Dsig.Sidecar.Bls.Accepts`) establish it:
 
-* the key proof's copies are the committee's 512 keys, copy `i`'s inclusion bit is bit `i` of
-  the published bits, so the keys it aggregates are `participants c bits`;
+* the epoch proof's copies are the committee's 512 keys, decoded once per sync-committee period
+  into a committed table of points;
+* the certificate proof's copy `i` reads row `i` of that table with bit `i` of the published bits
+  as its inclusion bit, so the keys it aggregates are `participants c bits`;
 * the pairing proof hashes the 32 bytes of `m`;
 * the receiver recomputes `c.root sha` from the 512 public keys and the committee's aggregate key
-  and compares it with `r`.
+  once per period and compares it with `r`.
 
 `claim_of_accepts` turns that into `Claim bls r bits m`, and `stepCircuit_bls` makes a satisfying
 Step trace with such proofs on its published words an `EthereumChain.Step bls`: the update's BLS
 check is a proof. `EndoG1` (the key circuit's subgroup test gives `[r] P = O`) is discharged by
 `DsigReal.Bls12381Group.endoG1` (Mathlib's group law of `E1`), which this project does not import.
 
-`claim_of_receive` states the same claim from what the receiver checks: the 512 keys and the
-aggregate key are public and hash to `r`, and the two proofs hold against the table of those keys
-with the participation bits as inclusion bits, their public slots pinned as the verifier pins them
-(`Dsig.Sidecar.Bls.receive_blsVerify`; Rust `bls12381::BlsAggregate::verify_eth_claim`).
+`claim_of_receive` states the same claim from what the receiver checks: once per period, the 512
+keys and the aggregate key are public and hash to `r`, and the epoch proof holds on those keys
+(`Dsig.Sidecar.Bls.EpochReceived`, Rust `bls12381::BlsEpoch::verify`, which returns the table's
+commitment); per update, the certificate's proofs hold against that commitment with the
+participation bits as inclusion bits (`Dsig.Sidecar.Bls.CertReceived`, Rust
+`bls12381::BlsCertificate::verify_eth_claim`).
 -/
 
 namespace Dreggference.Finality.EthBls
@@ -58,6 +61,12 @@ open Dsig.Sidecar Dsig.Sidecar.Bls Dsig.Bls12381
 def table (c : Committee) (bits : Quorum.Bitmap) : List (List UInt8 × Bool) :=
   (List.finRange 512).map fun i => ((c.keys i).toList, bits i)
 
+/-- The committee's 512 keys, in committee order: the epoch's key table. -/
+def keysOf (c : Committee) : List (List UInt8) := (List.finRange 512).map fun i => (c.keys i).toList
+
+/-- The participation bits, in committee order: the certificate's inclusion bits. -/
+def bitList (bits : Quorum.Bitmap) : List Bool := (List.finRange 512).map bits
+
 theorem table_length (c : Committee) (bits : Quorum.Bitmap) : (table c bits).length = 512 := by
   simp [table]
 
@@ -67,43 +76,35 @@ theorem included_table (c : Committee) (bits : Quorum.Bitmap) :
   simp [included, table, participants, Quorum.participants, Quorum.positions, List.filter_map,
     Function.comp_def]
 
-/-- **The aggregate claim from a committee with public keys and the two BLS proofs.** If the
-committee `c` hashes to `r` and a receiver of the two sidecar proofs holds them against the table
-of `c`'s keys with the participation bits `bits` (`receive_blsVerify`'s hypotheses with
-`H = hashToG2 m dstPop`), then `Claim bls r bits m`, the hypothesis of `step_sound` and
+/-- **The aggregate claim from a period's epoch and an update's certificate.** If the committee
+`c` hashes to `r`, the epoch proof was received on `c`'s keys with table commitment `T`, and the
+update's certificate was received on `T` with the participation bits `bits`, the signature `sig`
+and `H = hashToG2 m dstPop`, then `Claim bls r bits m`, the hypothesis of `step_sound` and
 `stepBlocked_sound`.
 
-Who discharges each hypothesis: `hr` the receiver, by computing `c.root sha` from the receipt's
-512 keys and aggregate key and comparing it with the Step proof's public words 34..41; `hH` the
-receiver, by its own hash to the curve of the public words 50..57; `hsig` the receipt's bytes;
-the rest the key proof and the pairing proof (`receive_blsVerify`), up to their proof systems'
-soundness error; `hE` `DsigReal.Bls12381Group.endoG1`. -/
+Who discharges each hypothesis: `hr` the receiver, by computing `c.root sha` from the period's 512
+keys and aggregate key once and comparing it with each update's Step words 34..41; `he` the epoch
+proof, once per period (`bls12381::BlsEpoch::verify` on the 512 keys, which returns `T`'s
+commitment); `hc` the certificate's proofs against that commitment, with the Step's words 42..49
+as the bits and the receiver's own hash to the curve of words 50..57
+(`bls12381::BlsCertificate::verify_eth_claim`), each up to its proof system's soundness error and
+the table pin's; `hsig` the receipt's bytes; `hE` `DsigReal.Bls12381Group.endoG1`. -/
 theorem claim_of_receive (hE : EndoG1) {r m : Word} {bits : Quorum.Bitmap} {c : Committee}
-    {sig : List UInt8} {kin pin : Nat → Fp} {hx hy : Fp2} {ax ay : Fp}
+    {sig : List UInt8} {T : Nat → Nat → Fp}
     (hr : c.root sha = r) (hsig : sig.length = 96)
-    (hH : hashToG2 m.toList dstPop = .aff hx hy)
-    (hk : (stack 512 Key.circuit Key.circuit.lgStride).Holds kin)
-    (hones : ∀ i, i < 512 → kin (stackIdx (Key.circuit.lgStride 0) i 0) = 1)
-    (hstart : Key.chainIns.map (Key.blk kin 0) = [1, 0, 0])
-    (hlink : ∀ i, 1 ≤ i → i < 512 →
-      Key.chainIns.map (Key.blk kin i) = Key.chainOuts.map (Key.blk kin (i - 1)))
-    (hend : Key.chainOuts.map (Key.blk kin 511) = [0, ax, ay])
-    (hkpin : ∀ i (hi : i < 512), PubPinned (Key.blk kin i) Key.pubSlots
-      (keyPub (c.keys ⟨i, hi⟩).toList (bits ⟨i, hi⟩)))
-    (hp : PairingCircuit.circuit.Holds pin)
-    (hppin : PubPinned pin PairingCircuit.pubSlots (pairPub sig hx hy ax ay)) :
+    (he : EpochReceived (keysOf c) T) (hc : CertReceived T (bitList bits) m.toList sig) :
     Claim bls r bits m := by
-  have hl := table_length c bits
   refine ⟨c, sig, hr, ?_⟩
   show blsVerify m.toList (participants c bits) sig = true
   rw [← included_table]
-  refine receive_blsVerify hE (table := table c bits)
+  refine received_blsVerify hE (table := table c bits)
     (fun e he => by
       obtain ⟨i, -, rfl⟩ := List.mem_map.1 he
       simp)
-    hsig (by rw [hl]; decide) hH (by rw [hl]; exact hk) (by rw [hl]; exact hones) hstart
-    (by rw [hl]; exact hlink) (by rw [hl]; exact hend) (fun i hi => ?_) hp hppin
-  rw [hl] at hi
-  simpa [table] using hkpin i hi
+    hsig ⟨T, ?_, ?_⟩
+  · have : (table c bits).map (·.1) = keysOf c := by simp [table, keysOf]
+    rw [this]; exact he
+  · have : (table c bits).map (·.2) = bitList bits := by simp [table, bitList]
+    rw [this]; exact hc
 
 end Dreggference.Finality.EthBls

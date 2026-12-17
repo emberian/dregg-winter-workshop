@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Finality.EthStep
 import Dreggference.Finality.EthereumCheck
-import Dsig.Sidecar.Bls.KeyWitness
+import Dsig.Sidecar.Bls.CertWitness
 import Dsig.Sidecar.Bls.PairingWitness
 
 /-!
@@ -343,26 +343,30 @@ def blsInputs (u : Update) (c : Committee) : ByteArray :=
     ⟨c.aggregate.toArray⟩ ++ keys
 
 open Dsig.Sidecar in
-/-- The sidecar BLS proofs' witnesses for an update signed by `c`: the 512 key copies with the
-participation bits as inclusion bits, chained from the identity (`Bls.Key.Witness.chain`), and
+/-- The sidecar BLS proofs' witnesses for an update signed by `c`: the epoch's 512 key copies
+(`Bls.Key.Witness.epoch`), the certificate's copies over their decoded table with the
+participation bits as inclusion bits, chained from the identity (`Bls.Cert.Witness.chain`), and
 the pairing copy on the signature, the chain's end `apk` and `H = hashToG2 m dstPop`
 (`Bls.PairingWitness.witness`), checked as `sidecar-emit` checks the Sepolia aggregate: every
 copy satisfies its circuit and the chain ends at the participants' aggregate. -/
-def blsWitnesses (u : Update) (c : Committee) : Except String (ByteArray × ByteArray) := do
+def blsWitnesses (u : Update) (c : Committee) : Except String (ByteArray × ByteArray × ByteArray) := do
   let keys := (List.finRange 512).map fun i => (c.keys i).toList
   let incl := (List.finRange 512).map fun i => u.bits i
-  let some (vs, S) := Bls.Key.Witness.chain keys incl | throw "a committee key does not decode"
+  let some vs := Bls.Key.Witness.epoch keys | throw "a committee key does not decode"
   unless vs.size == 512 && vs.all (checksVanish Bls.Key.circuit) do
     throw "a key copy does not satisfy the key circuit"
+  let (cs, S) := Bls.Cert.Witness.chain (Bls.Key.Witness.table vs) incl
+  unless cs.size == 512 && cs.all (checksVanish Bls.Cert.circuit) do
+    throw "a certificate copy does not satisfy the certificate circuit"
   unless ((participants c u.bits).mapM Dsig.Bls12381.decodeG1).map Dsig.Bls12381.aggregate == some S do
-    throw "the key chain does not end at the participants' aggregate"
+    throw "the certificate's chain does not end at the participants' aggregate"
   let .aff ax ay := S | throw "the participants' aggregate is the identity"
   let .aff hx hy := Dsig.Bls12381.hashToG2 (u.signingRoot mainnet).toList Dsig.Bls12381.dstPop
     | throw "H is the identity"
   let some pw := Bls.PairingWitness.witness u.signature ax ay hx hy | throw "the signature does not decode"
   unless checksVanish Bls.PairingCircuit.circuit pw do
     throw "the pairing copy does not satisfy the pairing circuit"
-  return (Bls.Key.Witness.encodeAll vs, encodeWitness pw)
+  return (Bls.Key.Witness.encodeAll vs, Bls.Key.Witness.encodeAll cs, encodeWitness pw)
 
 /-- The updates of a recorded file with the stores the light client passes through. -/
 def stores (j : Json) :
@@ -413,8 +417,9 @@ def emitFile (dir : System.FilePath) (cb : Dsig.Compiler.SlabCall.Circuit) (path
     unless wordOf (view a) signerG == c.root sha do
       throw (IO.userError s!"{name} update {k + 1}: the committee's root is not the published signer root")
     IO.FS.writeBinFile (dir / s!"{name}.{k + 1}.bls") (blsInputs u c)
-    let (kw, pw) ← IO.ofExcept (blsWitnesses u c)
+    let (kw, cw, pw) ← IO.ofExcept (blsWitnesses u c)
     IO.FS.writeBinFile (dir / s!"{name}.{k + 1}.keys.wit") kw
+    IO.FS.writeBinFile (dir / s!"{name}.{k + 1}.cert.wit") cw
     IO.FS.writeBinFile (dir / s!"{name}.{k + 1}.pairing.wit") pw
     IO.FS.writeBinFile (dir / s!"{name}.{k + 1}.blocked.vec")
       (vector ((0, b.extract 0 shaBase) :: (List.range 196).map fun q =>

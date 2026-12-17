@@ -2,7 +2,7 @@ import Dsig.Sidecar.Ed25519Witness
 import Dsig.Sidecar.Secp256k1Witness
 import Dsig.Sidecar.P256Witness
 import Dsig.Sidecar.Bls.PairingWitness
-import Dsig.Sidecar.Bls.KeyWitness
+import Dsig.Sidecar.Bls.CertWitness
 
 /-! `lake exe sidecar-emit [dir]`: writes the prime-field sidecar circuits (`.qcir`, format in
 `Dsig.Sidecar.QuadCircuit`) that `dsig-v2/crates/dsig-sidecar` loads, by default into
@@ -19,13 +19,16 @@ for RFC 6979 A.2.5's signature and the `valid` passkey assertion of `panzk-passk
 pairing check of BLS12-381 aggregate verification (`Dsig.Sidecar.Bls.PairingCircuit`, over
 BLS12-381's base field), `bls_pairing_sepolia.wit` its input vector for the Sepolia
 sync-committee aggregate of `Dsig.Bls12381.Vectors` (elements of 48 little-endian bytes).
-`bls_key.qcir` is the BLS12-381 key copy circuit (`Dsig.Sidecar.Bls.Key`); `bls_keys_sepolia.wit`
-the input vectors of the 512 Sepolia committee keys with their participation bits, chained from
-the identity (1970 elements of 48 bytes per copy; 48 MB, not committed: `circuits/.gitignore`),
-and `bls_keys_sepolia8.wit` its first eight copies; `bls_keys_1000.wit` (95 MB, not committed)
-the 1,000-key measurement batch (the 512 committee keys, then the first 488 again, all included).
-Before writing them the emitter checks that every copy satisfies the circuit and that each chain
-ends at the aggregate of its included keys. -/
+`bls_key.qcir` is the BLS12-381 key copy circuit of an epoch (`Dsig.Sidecar.Bls.Key`),
+`bls_cert.qcir` the certificate copy circuit (`Dsig.Sidecar.Bls.Cert`). `bls_keys_sepolia.wit` is
+the input vectors of the 512 Sepolia committee keys (1952 elements of 48 bytes per copy; 48 MB,
+not committed: `circuits/.gitignore`) and `bls_cert_sepolia.wit` the certificate's copies over
+their decoded table with the participation bits, chained from the identity (22 elements per
+copy); `bls_keys_sepolia8.wit` and `bls_cert_sepolia8.wit` the first eight of each.
+`bls_keys_1000.wit` (93 MB, not committed) and `bls_cert_1000.wit` are the 1,000-key measurement
+epoch (the 512 committee keys, then the first 488 again) and a certificate over it with every row
+included. Before writing them the emitter checks that every copy satisfies its circuit and that
+each certificate's chain ends at the aggregate of its included keys. -/
 
 open Dsig.Sidecar
 
@@ -42,22 +45,35 @@ def artifacts : List (String × ByteArray) :=
     [("bls_pairing.qcir", Bls.PairingCircuit.artifact)] ++
     (Bls.PairingWitness.sepolia.map fun a => [("bls_pairing_sepolia.wit", encodeWitness a)]).getD []
 
-/-- The key circuit and the Sepolia committee's chained key copies, checked. -/
+/-- The aggregate of the decoded keys, if every key decodes. -/
+def aggOf (keys : List (List UInt8)) : Option (Dsig.Bls12381.Pt Dsig.Bls12381.Fp) :=
+  (keys.mapM Dsig.Bls12381.decodeG1).map Dsig.Bls12381.aggregate
+
+/-- An epoch's key copies and a certificate's copies over its table, checked: every copy
+satisfies its circuit and the certificate's chain ends at the aggregate of its included keys. -/
+def blsBatch (name : String) (keys : List (List UInt8)) (bits : List Bool) :
+    IO (Array (Array Dsig.Bls12381.Fp) × Array (Array Dsig.Bls12381.Fp)) := do
+  let some vs := Bls.Key.Witness.epoch keys | throw (IO.userError s!"{name}: a key does not decode")
+  unless vs.size == keys.length && vs.all (checksVanish Bls.Key.circuit) do
+    throw (IO.userError s!"{name}: a key copy does not satisfy the key circuit")
+  let (cs, S) := Bls.Cert.Witness.chain (Bls.Key.Witness.table vs) bits
+  unless cs.size == keys.length && cs.all (checksVanish Bls.Cert.circuit) do
+    throw (IO.userError s!"{name}: a certificate copy does not satisfy the certificate circuit")
+  unless aggOf ((keys.zip bits).filter (·.2) |>.map (·.1)) == some S do
+    throw (IO.userError s!"{name}: the certificate's chain does not end at the included keys' aggregate")
+  return (vs, cs)
+
+/-- The key and certificate circuits, the Sepolia committee's epoch and certificate, and the
+1,000-key measurement batch. -/
 def blsKeys (_ : Unit) : IO (List (String × ByteArray)) := do
-  let some (vs, S) := Bls.Key.Witness.sepolia () | throw (IO.userError "a Sepolia committee key does not decode")
-  unless vs.size == 512 && vs.all (checksVanish Bls.Key.circuit) do
-    throw (IO.userError "a Sepolia key copy does not satisfy the key circuit")
-  let agg := (Dsig.Bls12381.Vectors.participants.mapM Dsig.Bls12381.decodeG1).map Dsig.Bls12381.aggregate
-  unless agg == some S do
-    throw (IO.userError "the Sepolia key chain does not end at the participants' aggregate")
-  let some (ws, T) := Bls.Key.Witness.keys1000 () | throw (IO.userError "a measurement key does not decode")
-  unless ws.size == 1000 && ws.all (checksVanish Bls.Key.circuit) do
-    throw (IO.userError "a measurement key copy does not satisfy the key circuit")
   let ks := Dsig.Bls12381.Vectors.sepoliaKeys.map Dsig.Bls12381.Vectors.unhex
-  unless ((ks ++ ks.take 488).mapM Dsig.Bls12381.decodeG1).map Dsig.Bls12381.aggregate == some T do
-    throw (IO.userError "the measurement key chain does not end at its aggregate")
-  return [("bls_key.qcir", Bls.Key.artifact), ("bls_keys_sepolia8.wit", Bls.Key.Witness.encodeAll (vs.extract 0 8)),
-    ("bls_keys_sepolia.wit", Bls.Key.Witness.encodeAll vs), ("bls_keys_1000.wit", Bls.Key.Witness.encodeAll ws)]
+  let (vs, cs) ← blsBatch "Sepolia" ks Bls.Key.Witness.sepoliaIncl
+  let (ws, ds) ← blsBatch "1000" (ks ++ ks.take 488) (List.replicate 1000 true)
+  return [("bls_key.qcir", Bls.Key.artifact), ("bls_cert.qcir", Bls.Cert.artifact),
+    ("bls_keys_sepolia8.wit", Bls.Key.Witness.encodeAll (vs.extract 0 8)),
+    ("bls_cert_sepolia8.wit", Bls.Key.Witness.encodeAll (cs.extract 0 8)),
+    ("bls_keys_sepolia.wit", Bls.Key.Witness.encodeAll vs), ("bls_cert_sepolia.wit", Bls.Key.Witness.encodeAll cs),
+    ("bls_keys_1000.wit", Bls.Key.Witness.encodeAll ws), ("bls_cert_1000.wit", Bls.Key.Witness.encodeAll ds)]
 
 def main (args : List String) : IO UInt32 := do
   let dir := args.headD "../crates/dsig-sidecar/circuits"

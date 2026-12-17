@@ -2,21 +2,25 @@ import Dsig.Sidecar.Bls.Verify
 import Dsig.Sidecar.Pins
 
 /-!
-# `Dsig.Sidecar.Bls.Receive` — what a receiver of the two BLS proofs knows
+# `Dsig.Sidecar.Bls.Receive` — what a receiver of the BLS epoch and certificate proofs knows
 
-A receiver holds a message, a table of 48-byte keys each with an inclusion bit, a 96-byte signature,
-`H` (which it computes from the message), and two standalone sidecar proofs. Its verifier
-(`dsig-sidecar` `bls12381::BlsAggregate::verify`) pins:
+A receiver of an epoch holds its key table (48-byte keys, in table order) and the epoch proof
+(`dsig-sidecar` `bls12381::BlsEpoch::verify`), which pins every key copy's public slots
+(`Key.pubSlots`, 384) to the key's bits, least significant first (`keyPub`), and returns the
+commitment of the decoded table `T` that the epoch proof's copies hold (`EpochReceived`). A
+receiver of a certificate over that epoch holds the inclusion bits, a 96-byte signature, `H`
+(which it computes from the message) and the certificate's two proofs
+(`bls12381::BlsCertificate::verify`), which pin:
 
-* every key copy's public slots (`Key.pubSlots`, 385) to the key's 384 bits, least significant
-  first, then its inclusion bit (`keyPub`);
-* the key proof's chain to start at the identity and end at `(0, ax, ay)`;
+* every certificate copy's public slot (`Cert.pubSlots`) to its row's inclusion bit;
+* the certificate copies' points to the same committed table `T`;
+* the certificate proof's chain to start at the identity and end at `(0, ax, ay)`;
 * the pairing copy's public slots (`PairingCircuit.pubSlots`, 3,054) to the signature's 768 bits,
-  `H`'s four coordinates and `(ax, ay)`, 381 bits each (`pairPub`).
+  `H`'s four coordinates and `(ax, ay)`, 381 bits each (`pairPub`)
 
-`receive_accepts`: those pins and the two proofs' circuits holding give `Accepts msg keys sig` for
-`keys` the included keys in table order, so `accepts_sound` gives `blsVerify msg keys sig = true`
-(`receive_blsVerify`).
+(`CertReceived`). `received_accepts`: the two together give `Accepts msg keys sig` for `keys` the
+included keys in table order, so `accepts_sound` gives `blsVerify msg keys sig = true`
+(`received_blsVerify`).
 -/
 
 namespace Dsig.Sidecar.Bls
@@ -80,8 +84,7 @@ theorem kslots_add (b n m : Nat) : Key.slots b (n + m) = Key.slots b n ++ Key.sl
 theorem key_keySlots : Key.keySlots = Key.slots 1 384 := by
   rw [show (384 : Nat) = 381 + 3 from rfl, kslots_add]; rfl
 
-theorem key_pubSlots : Key.pubSlots = Key.slots 1 385 := by
-  rw [show (385 : Nat) = 384 + 1 from rfl, kslots_add, ← key_keySlots]; rfl
+theorem key_pubSlots : Key.pubSlots = Key.slots 1 384 := key_keySlots
 
 theorem seg (pre x rest : List Bool) : ((pre ++ x ++ rest).drop pre.length).take x.length = x := by
   simp [List.append_assoc]
@@ -94,31 +97,37 @@ theorem lt_two_pow_381 (x : Fp) : x.val < 2 ^ 381 :=
 /-! ## A key copy -/
 
 /-- The bits a receiver pins a key copy's public slots to: the key's 384 bits, least significant
-first, then the inclusion bit (`bls12381::key_public_bits`). -/
-def keyPub (key : List UInt8) (b : Bool) : List Bool := natBits (beNat key) 384 ++ [b]
+first (`bls12381::key_public_bits`). -/
+def keyPub (key : List UInt8) : List Bool := natBits (beNat key) 384
 
-/-- **A pinned key copy holds its key and its inclusion bit.** -/
-theorem key_of_pinned {block : Nat → Fp} {key : List UInt8} {b : Bool} (hk : key.length = 48)
-    (h : Key.circuit.Holds block) (hp : PubPinned block Key.pubSlots (keyPub key b)) :
-    Key.keyBytes block = key ∧ (block Key.incl = 1 ↔ b = true) := by
+/-- **A pinned key copy holds its key.** -/
+theorem key_of_pinned {block : Nat → Fp} {key : List UInt8} (hk : key.length = 48)
+    (h : Key.circuit.Holds block) (hp : PubPinned block Key.pubSlots (keyPub key)) :
+    Key.keyBytes block = key := by
   have hb : Bits block Key.pubSlots := by
     have := Key.pubBits_bits h
     rwa [show Key.circuit.pubBits = Key.pubSlots from compile_pubBits ..] at this
-  have hlen : (keyPub key b).length = Key.pubSlots.length := by
+  have hlen : (keyPub key).length = Key.pubSlots.length := by
     simp [keyPub, natBits_length, key_pubSlots, Key.slots]
   have hv := pinned_bitsVal p_ge hb hlen hp 0 384 (by rw [key_pubSlots]; simp [Key.slots])
-  rw [key_pubSlots, slots_drop_take 1 385 0 384 (by decide), Nat.add_zero, ← key_keySlots] at hv
-  rw [keyPub, List.drop_zero, List.take_left' (natBits_length _ _), boolsVal_natBits,
+  rw [key_pubSlots, slots_drop_take 1 384 0 384 (by decide), Nat.add_zero, ← key_keySlots] at hv
+  rw [keyPub, List.drop_zero, List.take_of_length_le (by simp [natBits_length]), boolsVal_natBits,
     Nat.mod_eq_of_lt (by have := beNat_lt key; rw [hk] at this; exact Nat.lt_of_lt_of_le this (by decide))] at hv
-  refine ⟨?_, ?_⟩
-  · rw [Key.keyBytes, hv, ← hk, beBytes_beNat]
-  · have hs := pinned_slot p_ge hb hlen hp 384 (by rw [key_pubSlots]; simp [Key.slots])
-    rw [show Key.pubSlots.getD 384 0 = Key.incl by rw [key_pubSlots]; simp [Key.slots, Key.incl]] at hs
-    simp only [keyPub, List.getD_eq_getElem?_getD, List.getElem?_append_right (by simp [natBits_length] : (natBits (beNat key) 384).length ≤ 384),
-      natBits_length, Nat.sub_self, List.getElem?_cons_zero, Option.getD_some] at hs
-    constructor
-    · intro e; rw [e, Key.one_val] at hs; cases b <;> simp_all
-    · intro e; apply Fin.ext; rw [hs, e, Key.one_val]; rfl
+  rw [Key.keyBytes, hv, ← hk, beBytes_beNat]
+
+/-! ## A certificate copy -/
+
+/-- **A pinned certificate copy holds its inclusion bit.** -/
+theorem incl_of_pinned {block : Nat → Fp} {b : Bool} (h : Cert.circuit.Holds block)
+    (hp : PubPinned block Cert.pubSlots [b]) : block Cert.incl = 1 ↔ b = true := by
+  have hb : Bits block Cert.pubSlots := by
+    have := Cert.pubBits_bits h
+    rwa [show Cert.circuit.pubBits = Cert.pubSlots from compile_pubBits ..] at this
+  have hs := pinned_slot p_ge hb rfl hp 0 (by decide)
+  simp only [Cert.pubSlots, List.getD_cons_zero] at hs
+  constructor
+  · intro e; rw [e, Cert.one_val] at hs; cases b <;> simp_all
+  · intro e; apply Fin.ext; rw [hs, e, Cert.one_val]; rfl
 
 /-! ## The pairing copy -/
 
@@ -233,61 +242,80 @@ theorem filter_range_map {α : Type} (table : List α) (P : Nat → Bool) (F : N
   rw [List.range_eq_range']
   exact filter_range'_map P F Q G table 0 (fun c hc => by simpa using hP c hc) (fun c hc => by simpa using hF c hc)
 
-/-- **What a receiver of the two BLS proofs knows.** For a table of 48-byte keys with inclusion
-bits and a 96-byte signature: if the key proof's copies hold, one per table entry with every
-block's one set, chained from the identity to `(0, ax, ay)`, every key copy's public slots pinned
-to its entry (`keyPub`), the pairing copy holds with its public slots pinned to the signature,
-`H = (hx, hy)` and `(ax, ay)` (`pairPub`), and `H` is `hashToG2 msg dstPop`, then
+/-- **What the receiver of an epoch establishes** by checking its proof against the table's
+keys: the key batch holds with every block's one set, every key copy's public slots are pinned to
+its key (`keyPub`), and the copies' decoded points are the rows of the committed table `T`, which
+the receiver keeps as the epoch proof's table commitment (`bls12381::EpochTable`). -/
+def EpochReceived (keys : List (List UInt8)) (T : Nat → Nat → Fp) : Prop :=
+  ∃ ein : Nat → Fp, 0 < keys.length ∧
+    (stack keys.length Key.circuit Key.circuit.lgStride).Holds ein ∧
+    (∀ i, i < keys.length → ein (stackIdx (Key.circuit.lgStride 0) i 0) = 1) ∧
+    (∀ c (hc : c < keys.length), PubPinned (Key.blk ein c) Key.pubSlots (keyPub keys[c])) ∧
+    TableLinked (Key.blk ein) Key.tableSlots keys.length T
+
+/-- **What the receiver of a certificate establishes** by checking its two proofs against an
+epoch's table commitment `T`, the inclusion bits `bits`, the 96-byte signature and `H` of `msg`:
+the certificate batch holds with every block's one set, every copy's public slot is pinned to its
+inclusion bit and its point to row `c` of `T`, its chain runs from the identity to an aggregate
+key `(ax, ay)`, and the pairing copy holds with its public slots pinned to the signature, `H` and
+that key. -/
+def CertReceived (T : Nat → Nat → Fp) (bits : List Bool) (msg sig : List UInt8) : Prop :=
+  ∃ (cin pin : Nat → Fp) (hx hy : Fp2) (ax ay : Fp),
+    0 < bits.length ∧ hashToG2 msg dstPop = .aff hx hy ∧
+    (stack bits.length Cert.circuit Cert.circuit.lgStride).Holds cin ∧
+    (∀ i, i < bits.length → cin (stackIdx (Cert.circuit.lgStride 0) i 0) = 1) ∧
+    (∀ c (hc : c < bits.length), PubPinned (Cert.blk cin c) Cert.pubSlots [bits[c]]) ∧
+    TableLinked (Cert.blk cin) Cert.tableSlots bits.length T ∧
+    Cert.chainIns.map (Cert.blk cin 0) = [1, 0, 0] ∧
+    (∀ c, 1 ≤ c → c < bits.length →
+      Cert.chainIns.map (Cert.blk cin c) = Cert.chainOuts.map (Cert.blk cin (c - 1))) ∧
+    Cert.chainOuts.map (Cert.blk cin (bits.length - 1)) = [0, ax, ay] ∧
+    PairingCircuit.circuit.Holds pin ∧
+    PubPinned pin PairingCircuit.pubSlots (pairPub sig hx hy ax ay)
+
+/-- An epoch and a certificate received over the same table commitment, as one fact about the
+key table with its inclusion bits. -/
+def Received (msg : List UInt8) (table : List (List UInt8 × Bool)) (sig : List UInt8) : Prop :=
+  ∃ T : Nat → Nat → Fp, EpochReceived (table.map (·.1)) T ∧ CertReceived T (table.map (·.2)) msg sig
+
+/-- **What a receiver of an epoch and a certificate knows.** For a table of 48-byte keys with
+inclusion bits and a 96-byte signature: an epoch received on the table's keys and a certificate
+received on the same table commitment with the table's bits give
 `Accepts msg (included table) sig`.
 
-Who discharges each hypothesis: `hkeys`, `hsig`, `hn`, `hH` the receiver (its table, the
-signature's bytes, its own hash to the curve); `hk`, `hones`, `hstart`, `hlink`, `hend`, `hkpin`
-the key proof (`bls12381::key_batch`, `Sidecar::verify_chained` with `chain_end(apk)`), `hp`,
-`hppin` the pairing proof (`bls12381::pairing`, `Sidecar::verify`), each up to its proof system's
-soundness error. -/
-theorem receive_accepts {msg sig : List UInt8} {table : List (List UInt8 × Bool)} {kin pin : Nat → Fp}
-    {hx hy : Fp2} {ax ay : Fp}
-    (hkeys : ∀ e ∈ table, e.1.length = 48) (hsig : sig.length = 96) (hn : 0 < table.length)
-    (hH : hashToG2 msg dstPop = .aff hx hy)
-    (hk : (stack table.length Key.circuit Key.circuit.lgStride).Holds kin)
-    (hones : ∀ i, i < table.length → kin (stackIdx (Key.circuit.lgStride 0) i 0) = 1)
-    (hstart : Key.chainIns.map (Key.blk kin 0) = [1, 0, 0])
-    (hlink : ∀ c, 1 ≤ c → c < table.length →
-      Key.chainIns.map (Key.blk kin c) = Key.chainOuts.map (Key.blk kin (c - 1)))
-    (hend : Key.chainOuts.map (Key.blk kin (table.length - 1)) = [0, ax, ay])
-    (hkpin : ∀ c (hc : c < table.length), PubPinned (Key.blk kin c) Key.pubSlots (keyPub table[c].1 table[c].2))
-    (hp : PairingCircuit.circuit.Holds pin)
-    (hppin : PubPinned pin PairingCircuit.pubSlots (pairPub sig hx hy ax ay)) :
+Who discharges each hypothesis: `hkeys`, `hsig` the receiver (its table, the signature's bytes);
+`h`: `EpochReceived` the epoch proof (`bls12381::BlsEpoch::verify`, with the key bits pinned and
+the table pin committing `T`), `CertReceived` the certificate's two proofs
+(`bls12381::BlsCertificate::verify` against the epoch's table commitment, `Sidecar::verify_chained`
+with `chain_end(apk)` and the pairing's `Sidecar::verify`) and the receiver's own hash to the
+curve, each up to its proof system's soundness error and the table pin's (`TableLinked`). -/
+theorem received_accepts {msg sig : List UInt8} {table : List (List UInt8 × Bool)}
+    (hkeys : ∀ e ∈ table, e.1.length = 48) (hsig : sig.length = 96) (h : Received msg table sig) :
     Accepts msg (included table) sig := by
-  have hold : ∀ c, c < table.length → Key.circuit.Holds (Key.blk kin c) := fun c hc =>
-    (stack_holds table.length hn Key.circuit Key.circuit.lgStride (lgStride_spec Key.circuit) kin).1 ⟨hk, hones⟩ c hc
+  obtain ⟨T, ⟨ein, hn, hk, hones, hkpin, htk⟩, ⟨cin, pin, hx, hy, ax, ay, -, hH, hc, hcones, hcpin, htc,
+    hstart, hlink, hend, hp, hppin⟩⟩ := h
+  simp only [List.length_map] at hn hk hones hkpin htk hc hcones hcpin htc hlink hend
+  have hold : ∀ c, c < table.length → Key.circuit.Holds (Key.blk ein c) := fun c hc =>
+    (stack_holds table.length hn Key.circuit Key.circuit.lgStride (lgStride_spec Key.circuit) ein).1 ⟨hk, hones⟩ c hc
+  have chold : ∀ c, c < table.length → Cert.circuit.Holds (Cert.blk cin c) := fun c hc' =>
+    (stack_holds table.length hn Cert.circuit Cert.circuit.lgStride (lgStride_spec Cert.circuit) cin).1
+      ⟨hc, hcones⟩ c hc'
   obtain ⟨psig, phx, pax, pay⟩ := pairing_of_pinned hsig hp hppin
-  refine ⟨table.length, kin, pin, hn, hk, hones, hstart, hlink, ?_, hp, ?_, psig, ?_⟩
+  refine ⟨table.length, ein, cin, pin, T, hn, hk, hones, htk, hc, hcones, hstart, hlink, ?_, htc, hp, ?_, psig, ?_⟩
   · rw [hend, pax, pay]
   · rw [phx, hH]
-  · unfold included
-    refine (filter_range_map table _ _ (·.2) (·.1) (fun c hc => ?_) (fun c hc => ?_)).symm
-    · have := (key_of_pinned (hkeys _ (List.getElem_mem hc)) (hold c hc) (hkpin c hc)).2
+  · unfold included Cert.includedRows
+    refine (filter_range_map table _ _ (·.2) (·.1) (fun c hc' => ?_) (fun c hc' => ?_)).symm
+    · have := incl_of_pinned (chold c hc') (by simpa using hcpin c (by simpa using hc'))
       by_cases e : table[c].2 = true <;> simp_all
-    · exact (key_of_pinned (hkeys _ (List.getElem_mem hc)) (hold c hc) (hkpin c hc)).1
+    · exact key_of_pinned (hkeys _ (List.getElem_mem hc')) (hold c hc') (by simpa using hkpin c (by simpa using hc'))
 
-/-- **A receiver of the two BLS proofs holds a valid aggregate**: `receive_accepts` and
+/-- **A receiver of an epoch and a certificate holds a valid aggregate**: `received_accepts` and
 `accepts_sound`. `hE` is `G1` membership by the endomorphism test, proved from Mathlib's group law
 in `DsigReal.Bls12381Group.endoG1`. -/
-theorem receive_blsVerify (hE : EndoG1) {msg sig : List UInt8} {table : List (List UInt8 × Bool)}
-    {kin pin : Nat → Fp} {hx hy : Fp2} {ax ay : Fp}
-    (hkeys : ∀ e ∈ table, e.1.length = 48) (hsig : sig.length = 96) (hn : 0 < table.length)
-    (hH : hashToG2 msg dstPop = .aff hx hy)
-    (hk : (stack table.length Key.circuit Key.circuit.lgStride).Holds kin)
-    (hones : ∀ i, i < table.length → kin (stackIdx (Key.circuit.lgStride 0) i 0) = 1)
-    (hstart : Key.chainIns.map (Key.blk kin 0) = [1, 0, 0])
-    (hlink : ∀ c, 1 ≤ c → c < table.length →
-      Key.chainIns.map (Key.blk kin c) = Key.chainOuts.map (Key.blk kin (c - 1)))
-    (hend : Key.chainOuts.map (Key.blk kin (table.length - 1)) = [0, ax, ay])
-    (hkpin : ∀ c (hc : c < table.length), PubPinned (Key.blk kin c) Key.pubSlots (keyPub table[c].1 table[c].2))
-    (hp : PairingCircuit.circuit.Holds pin)
-    (hppin : PubPinned pin PairingCircuit.pubSlots (pairPub sig hx hy ax ay)) :
+theorem received_blsVerify (hE : EndoG1) {msg sig : List UInt8} {table : List (List UInt8 × Bool)}
+    (hkeys : ∀ e ∈ table, e.1.length = 48) (hsig : sig.length = 96) (h : Received msg table sig) :
     blsVerify msg (included table) sig = true :=
-  accepts_sound hE (receive_accepts hkeys hsig hn hH hk hones hstart hlink hend hkpin hp hppin)
+  accepts_sound hE (received_accepts hkeys hsig h)
 
 end Dsig.Sidecar.Bls

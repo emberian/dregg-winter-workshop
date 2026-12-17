@@ -301,9 +301,11 @@ theorem alpenglowCircuit_safe (hE : Dsig.Bls12381.EndoG1) {opens : Votor.Target 
 
 /-! ## What a receiver of the BLS proofs pins
 
-A receiver of the two sidecar proofs (`dsig-sidecar` `bls12381::BlsAggregate::verify`) pins their
-public bits to a key table (each 48-byte key with its inclusion bit), the signature, `H` of the
-message and an aggregate key (`Dsig.Sidecar.Bls.receive_accepts`). For a Votor aggregate the table
+A receiver of an epoch's key proof (`dsig-sidecar` `bls12381::BlsEpoch::verify`, once per epoch on
+the ranked voters' keys) and of a certificate's two proofs against the epoch's table commitment
+(`bls12381::BlsCertificate::verify`: the inclusion bits, the signature, `H` of the message and an
+aggregate key) holds `Dsig.Sidecar.Bls.Received msg table sig`, which gives `Accepts`
+(`Dsig.Sidecar.Bls.received_accepts`). For a Votor aggregate the table
 is the schedule's ranked voters with the certificate's bitmap (`keyTable (ranks s) a.bits`); its
 included keys are exactly the keys Votor selects (`included_keyTable`), so the receiver's check is
 `circuitChecks`' BLS check of Votor's vote (`received_bls`). The ranked voters are Svm's
@@ -324,24 +326,6 @@ theorem included_keyTable : ∀ (vs : List Voter) (bits : List Bool),
     simp only [keyTable, Dsig.Sidecar.Bls.included] at ih ⊢
     cases b <;> simp [Votor.select, ih]
 
-open Dsig.Bls12381 Dsig.Sidecar Dsig.Sidecar.Bls in
-/-- What the receiver of the two BLS proofs establishes by checking them: both circuits hold, every
-key copy's public bits are pinned to its row of `table`, the key chain runs from the identity to an
-aggregate key `(ax, ay)`, and the pairing copy's public bits are pinned to the signature, `H` of
-`msg` and that key (the hypotheses of `receive_accepts` besides the byte lengths). -/
-def BlsReceived (msg : List UInt8) (table : List (List UInt8 × Bool)) (sig : List UInt8) : Prop :=
-  ∃ (kin pin : Nat → Fp) (hx hy : Fp2) (ax ay : Fp),
-    0 < table.length ∧ hashToG2 msg dstPop = .aff hx hy ∧
-    (stack table.length Key.circuit Key.circuit.lgStride).Holds kin ∧
-    (∀ i, i < table.length → kin (stackIdx (Key.circuit.lgStride 0) i 0) = 1) ∧
-    Key.chainIns.map (Key.blk kin 0) = [1, 0, 0] ∧
-    (∀ c, 1 ≤ c → c < table.length →
-      Key.chainIns.map (Key.blk kin c) = Key.chainOuts.map (Key.blk kin (c - 1))) ∧
-    Key.chainOuts.map (Key.blk kin (table.length - 1)) = [0, ax, ay] ∧
-    (∀ c (hc : c < table.length), PubPinned (Key.blk kin c) Key.pubSlots (keyPub table[c].1 table[c].2)) ∧
-    PairingCircuit.circuit.Holds pin ∧
-    PubPinned pin PairingCircuit.pubSlots (pairPub sig hx hy ax ay)
-
 /-- **The receiver's check is Votor's circuit BLS check.** Proofs received against the key table of
 the ranked voters `vs` and a bitmap, the 96-byte signature and the vote's wire payload pass
 `circuitChecks`' BLS check for exactly the keys Votor selects with that bitmap, so a certificate
@@ -349,15 +333,13 @@ whose aggregates were received this way is one `alpenglowCircuit` receives. -/
 theorem received_bls {opens : Votor.Target → Prop} {transition : Schedule → Schedule → Prop}
     {v : Votor.Vote} {msg : List UInt8} {vs : List Voter} {bits : List Bool} {sig : Nat}
     (payload : v.payload = some msg)
-    (received : BlsReceived msg (keyTable vs bits) (PanZk.Passkey.beBytes 96 sig)) :
+    (received : Dsig.Sidecar.Bls.Received msg (keyTable vs bits) (PanZk.Passkey.beBytes 96 sig)) :
     (circuitChecks opens transition).bls v ((Votor.select vs bits).map Voter.key) sig = true := by
-  obtain ⟨kin, pin, hx, hy, ax, ay, hn, hH, hk, hones, hstart, hlink, hend, hkpin, hp, hppin⟩ := received
   have keys : ∀ e ∈ keyTable vs bits, e.1.length = 48 := by
     intro e he
     obtain ⟨p, _, rfl⟩ := List.mem_map.1 he
     exact PanZk.Passkey.Sha256Words.beBytes_length 48 _
-  have acc := Dsig.Sidecar.Bls.receive_accepts keys (PanZk.Passkey.Sha256Words.beBytes_length 96 sig)
-    hn hH hk hones hstart hlink hend hkpin hp hppin
+  have acc := Dsig.Sidecar.Bls.received_accepts keys (PanZk.Passkey.Sha256Words.beBytes_length 96 sig) received
   rw [included_keyTable] at acc
   simp only [circuitChecks, decide_eq_true_eq, List.map_map]
   exact ⟨msg, payload, acc⟩
