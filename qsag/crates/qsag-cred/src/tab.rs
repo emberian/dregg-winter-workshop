@@ -45,6 +45,8 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use core::fmt;
 
+use dregg_authmesh::word::{self, GrantWords};
+use dregg_authmesh::{GrantScope, Meter, PrincipalId};
 use dregg_tab::{CheckpointedTabPayer, TabTickVerifier, TabVoucherError};
 pub use dregg_tab::{
     AllowanceId, DEFAULT_MAX_STEP_TICKS, Digest32, MAX_ALLOWANCE_TICKS, TAB_TICK_WIRE_MAGIC,
@@ -179,7 +181,7 @@ pub enum TabError {
     BudgetOverflow,
     /// The issuer's remaining unallocated budget interval cannot hold the requested size.
     InsufficientBudget,
-    /// Budget interval leaves `[0, budget)` of its escrow (or delegation parent).
+    /// Budget interval registered in an escrow is empty or leaves its `[0, budget)`.
     BudgetPartitionOutOfRange,
     /// Budget interval overlaps an interval already registered in the escrow.
     BudgetPartitionOverlap,
@@ -1278,7 +1280,7 @@ impl AllowanceScope {
         request: &RequestContext<'_>,
         era_now: u64,
     ) -> Result<(), TabError> {
-        if era_now > self.era_ttl {
+        if !word::live(era_now, self.era_ttl) {
             return Err(TabError::AllowanceExpired);
         }
         if !ct_eq_bytes32(&self.payee_id, expected_payee_id) {
@@ -1814,6 +1816,29 @@ impl SignedSubTabGrant {
     }
 }
 
+/// The operations of a tab grant: spending (`PanZk.Authmesh.QsagTab.spendMask`).
+pub const TAB_SPEND_MASK: u64 = 1;
+
+/// The Authmesh principal a tree's grants are from: the compact index of its root's party id
+/// (itself a digest of the root's verifying key). Every grant of one check has this root, so
+/// attenuation's root clause holds by construction.
+fn tree_root(root: &PartyId) -> PrincipalId {
+    u64::from_le_bytes(root[..8].try_into().expect("eight bytes"))
+}
+
+/// The words of the grant of the budget interval `[offset, offset + cap)`, good until `expiry`
+/// (`PanZk.Authmesh.QsagTab.intervalGrant`).
+fn interval_grant(root: PrincipalId, offset: u64, cap: u64, expiry: u64) -> GrantWords {
+    GrantWords { root, scope: GrantScope::Any, ops_mask: TAB_SPEND_MASK, offset, cap, expiry_era: expiry }
+}
+
+/// Whether the interval `[offset, offset + cap)` good until `expiry` lies in a parent escrow of
+/// budget `[0, budget)` good until `parent_expiry`: its grant attenuates the parent's
+/// (`attenuates64`; `withinParent_iff`: the interval fits the budget and the expiry is no later).
+fn within_parent(root: PrincipalId, offset: u64, cap: u64, expiry: u64, budget: u64, parent_expiry: u64) -> bool {
+    word::attenuates(&interval_grant(root, offset, cap, expiry), &interval_grant(root, 0, budget, parent_expiry))
+}
+
 fn allowance_revoked(a: &Allowance, revocation: &dyn RevocationCheck) -> bool {
     revocation.is_revoked(&a.allowance_id)
         || revocation.is_revoked(&a.worker_id)
@@ -1821,10 +1846,11 @@ fn allowance_revoked(a: &Allowance, revocation: &dyn RevocationCheck) -> bool {
 }
 
 /// Offline verification of an arbitrary-depth delegation chain from a root escrow through
-/// `sub_grants` to a leaf `signed_allowance`. At every hop it checks signatures, that the child
-/// interval lies inside the parent escrow's `[0, budget)`, monotone expiry, ceiling attenuation
-/// ([`SubTabScopeCeiling::is_attenuation_of`], [`AllowanceScope::is_attenuation_of`]), and the
-/// revocation set. Sibling disjointness is not visible in one chain; it is enforced by escrow
+/// `sub_grants` to a leaf `signed_allowance`. At every hop it checks signatures, that the child's
+/// Authmesh grant attenuates its parent escrow's (the interval inside `[0, budget)` and an expiry
+/// no later: `within_parent`, `PanZk.Authmesh.QsagTab.withinParent_iff`), qsag's own ceiling
+/// attenuation ([`SubTabScopeCeiling::is_attenuation_of`], [`AllowanceScope::is_attenuation_of`]),
+/// and the revocation set. Sibling disjointness is not visible in one chain; it is enforced by escrow
 /// registration ([`TabEscrowState::register_allowance`]).
 pub fn verify_delegation_chain(
     root_principal_vk: &PqVerifierKey,
@@ -1838,6 +1864,7 @@ pub fn verify_delegation_chain(
     signed_allowance.verify()?;
 
     let root_ceiling = SubTabScopeCeiling::unrestricted();
+    let root = tree_root(&root_principal_vk.party_id());
     let mut cur_vk = root_principal_vk;
     let mut cur_tab_id = *root_tab_id;
     let mut cur_budget = root_budget;
@@ -1855,10 +1882,9 @@ pub fn verify_delegation_chain(
         if hop.parent_vk != *cur_vk || !ct_eq_bytes32(&g.parent_tab_id, &cur_tab_id) {
             return Err(TabError::DelegationChainInvalid);
         }
-        if g.budget_end()? > cur_budget {
-            return Err(TabError::BudgetPartitionOutOfRange);
-        }
-        if g.era_expiry > cur_expiry || !g.scope_ceiling.is_attenuation_of(cur_ceiling) {
+        if !within_parent(root, g.budget_offset, g.budget, g.era_expiry, cur_budget, cur_expiry)
+            || !g.scope_ceiling.is_attenuation_of(cur_ceiling)
+        {
             return Err(TabError::DelegationChainInvalid);
         }
         cur_vk = &g.child_principal_vk;
@@ -1875,10 +1901,9 @@ pub fn verify_delegation_chain(
     if signed_allowance.principal_vk != *cur_vk || !ct_eq_bytes32(&a.tab_id, &cur_tab_id) {
         return Err(TabError::DelegationChainInvalid);
     }
-    if a.budget_end()? > cur_budget {
-        return Err(TabError::BudgetPartitionOutOfRange);
-    }
-    if a.scope.era_ttl > cur_expiry || !a.scope.is_attenuation_of(cur_ceiling) {
+    if !within_parent(root, a.budget_offset, a.cap_amount, a.scope.era_ttl, cur_budget, cur_expiry)
+        || !a.scope.is_attenuation_of(cur_ceiling)
+    {
         return Err(TabError::DelegationChainInvalid);
     }
     Ok(())
@@ -2441,12 +2466,15 @@ impl Tab {
         )
     }
 
+    /// The next free interval of `size` units: a charge of `size` on the escrow's slice
+    /// `[0, total_budget)` of which `[0, next_offset)` is allocated (`chargeFits64_iff`).
     fn alloc_interval(&self, size: u64) -> Result<(u64, u64, u64, u64), TabError> {
         let offset = self.next_offset;
-        let end = offset.checked_add(size).ok_or(TabError::BudgetOverflow)?;
-        if end > self.total_budget {
+        let mut meter = Meter::at(offset);
+        if !meter.charge_within(self.total_budget, size) {
             return Err(TabError::InsufficientBudget);
         }
+        let end = meter.spent();
         let seq = self.next_seq;
         let next_seq = seq.checked_add(1).ok_or(TabError::DuplicateAllowanceId)?;
         Ok((offset, end, seq, next_seq))
@@ -2469,7 +2497,9 @@ impl Tab {
         if claim_grace < MIN_CLAIM_GRACE_ERAS {
             return Err(TabError::ClaimGraceTooShort);
         }
-        if era_now > scope.era_ttl || scope.era_ttl > self.era_expiry {
+        // Good at `era_now`, and expiring no later than the escrow: the escrow's grant is still
+        // live at the allowance's last era (`live64_iff`).
+        if !word::live(era_now, scope.era_ttl) || !word::live(scope.era_ttl, self.era_expiry) {
             return Err(TabError::InvalidExpiry);
         }
         scope.era_ttl.checked_add(claim_grace).ok_or(TabError::InvalidExpiry)?;
@@ -2537,7 +2567,7 @@ impl Tab {
         if sub_claim_grace < MIN_CLAIM_GRACE_ERAS {
             return Err(TabError::ClaimGraceTooShort);
         }
-        if era_now > sub_era_expiry || sub_era_expiry > self.era_expiry {
+        if !word::live(era_now, sub_era_expiry) || !word::live(sub_era_expiry, self.era_expiry) {
             return Err(TabError::InvalidExpiry);
         }
         if !scope_ceiling.is_attenuation_of(&self.scope_ceiling) {
@@ -2597,7 +2627,8 @@ impl Tab {
         if self.rolled.contains(&p.allowance_id) {
             return Err(TabError::LeaseAlreadyRolled);
         }
-        if era_now <= p.scope.era_ttl {
+        // The previous lease's grant has expired (`live64`), so no two leases are servable at once.
+        if word::live(era_now, p.scope.era_ttl) {
             return Err(TabError::LeasePolicyViolation);
         }
         if !ct_eq_bytes32(&milestone.tab_id, &p.tab_id)
@@ -3092,12 +3123,15 @@ impl TabEscrowState {
         Ok(())
     }
 
-    /// `[offset, offset + size)` lies in `[0, total_budget)` and overlaps no registered interval.
+    /// `[offset, offset + size)` is a positive debit of the escrow's slice `[0, total_budget)`
+    /// after `offset` (`debit64_ne_zero_iff`: `0 < size` and `offset + size <= total_budget`) and
+    /// overlaps no registered interval.
     fn check_interval_free(&self, offset: u64, size: u64) -> Result<u64, TabError> {
-        let end = offset.checked_add(size).ok_or(TabError::BudgetOverflow)?;
-        if size == 0 || end > self.total_budget {
+        let mut meter = Meter::at(offset);
+        if !meter.debit_within(self.total_budget, size) {
             return Err(TabError::BudgetPartitionOutOfRange);
         }
+        let end = meter.spent();
         // Registered intervals are disjoint, so only the last one starting before `end` can overlap.
         if let Some((_, prev)) = self.registry.range(..end).next_back()
             && prev.end > offset
@@ -3127,7 +3161,7 @@ impl TabEscrowState {
         if !a.scope.is_attenuation_of(&self.scope_ceiling) {
             return Err(TabError::DelegationChainInvalid);
         }
-        if self.consensus_era > a.scope.era_ttl || a.scope.era_ttl > self.era_expiry {
+        if !word::live(self.consensus_era, a.scope.era_ttl) || !word::live(a.scope.era_ttl, self.era_expiry) {
             return Err(TabError::InvalidExpiry);
         }
         let end = self.check_interval_free(a.budget_offset, a.cap_amount)?;
@@ -3167,7 +3201,7 @@ impl TabEscrowState {
         if self.depth >= MAX_SUBTAB_DEPTH || !g.scope_ceiling.is_attenuation_of(&self.scope_ceiling) {
             return Err(TabError::DelegationChainInvalid);
         }
-        if self.consensus_era > g.era_expiry || g.era_expiry > self.era_expiry {
+        if !word::live(self.consensus_era, g.era_expiry) || !word::live(g.era_expiry, self.era_expiry) {
             return Err(TabError::InvalidExpiry);
         }
         if self.sub_tabs.contains_key(&g.child_tab_id) || self.closed_sub_tabs.contains_key(&g.child_tab_id) {
@@ -4205,14 +4239,15 @@ impl SiloCounter {
         self.cap - self.spent
     }
 
-    /// Spend `delta` against this slice (Lean `Slice.spendLocal`); refused unless
-    /// `spent + delta <= cap`. Returns the slice's remaining allowance.
+    /// Spend `delta` against this slice (Lean `Slice.spendLocal`): a charge on the slice's
+    /// Authmesh meter, refused unless `spent + delta <= cap` (`chargeFits64_iff`). Returns the
+    /// slice's remaining allowance.
     pub fn spend_local_silo(&mut self, delta: u64) -> Result<u64, TabError> {
-        let next = self.spent.checked_add(delta).ok_or(TabError::SiloSliceExceeded)?;
-        if next > self.cap {
+        let mut meter = Meter::at(self.spent);
+        if !meter.charge_within(self.cap, delta) {
             return Err(TabError::SiloSliceExceeded);
         }
-        self.spent = next;
+        self.spent = meter.spent();
         Ok(self.remaining())
     }
 }
@@ -4973,7 +5008,7 @@ mod tests {
         let none = EraRevocationSet::new(0);
         assert_eq!(
             verify_delegation_chain(escrow.principal_vk(), &escrow.escrow_id(), 1_000, 100, &[], &beyond, &none),
-            Err(TabError::BudgetPartitionOutOfRange)
+            Err(TabError::DelegationChainInvalid)
         );
         assert_eq!(escrow.register_allowance(&beyond), Err(TabError::BudgetPartitionOutOfRange));
         assert!(escrow.registered_volume().unwrap() <= escrow.total_budget());
