@@ -1,10 +1,10 @@
 // Project known public response fields onto the live image. Do not recursively
 // import daemon JSON or retain request bodies, credentials, notes or witnesses.
 import type { JsonObject } from "./api";
-import { base64ToBytes, bytesToHex, concatBytes, hexToBytes, randomBytes } from "./encoding";
+import { base64ToBytes, bytesToHex, hexToBytes, randomBytes } from "./encoding";
 import type { Inspectable } from "./image";
 import { labLayout } from "./lab-layout";
-import { checkAction, checkCiphertext, checkGap, checkPayWord, checkProjection } from "./lab-checks";
+import { checkCiphertext, checkPayWord, checkProjection } from "./lab-checks";
 import type { BenchProof, BenchReport } from "./prover-bench";
 
 type Fields = Inspectable["fields"];
@@ -39,10 +39,6 @@ function decode(value: unknown, size?: unknown, base64 = false): Uint8Array {
   return bytes;
 }
 
-function siblings(path: unknown) {
-  if (!Array.isArray(path) || path.length !== 8) throw new Error("Expected eight lab siblings.");
-  return concatBytes(...path.map(s => decode(s, 50)));
-}
 
 function graph(kind: string, title: string, source: string, props: Fields): LabGraph {
   const id = "lab/" + bytesToHex(randomBytes(16));
@@ -80,47 +76,6 @@ function calculation(g: LabGraph, obj: PublicObject, label: string, run: (wire: 
   };
   obj.actions = [message];
   (g.root.actions ??= []).push(message);
-}
-
-function naming(g: LabGraph, data: JsonObject, registration?: PublicObject) {
-  const directory = add(g, "DirectoryRoot", "Directory snapshot", fields(data,
-    "epoch directory_root_hex gap_root_hex record_root_hex directory_scope_hex registered_count capacity current_slot depth next_free_idx"));
-  if (data.proof_b64) {
-    const io = add(g, "ZeroRevealStatement", "Public I/O", fields(data,
-      "public_io_words name_key_hex owner_auth_root_hex directory_scope_hex lease_era action_digest_hex fee_nullifier_hex"),
-      decode(data.public_io_le_b64, Number(data.public_io_words) * 8, true));
-    const proof = add(g, "MicroVoleithProof", "Registration proof", fields(data, "proof_backend proof_bytes tx_digest_hex"),
-      decode(data.proof_b64, data.proof_bytes, true));
-    calculation(g, io, "Match registration inputs", wire => checkAction(wire, io.fields));
-    proof.fields.verifier = "Lab daemon";
-    proof.refs.statement = io.id;
-    proof.refs["finalized directory"] = directory.id;
-  }
-  if (data.result === "gap_miss" && data.gap_merkle_path_hex) {
-    const props = fields(data, "gap_lo_hex gap_hi_hex gap_slot_idx name_key_hex non_existence_verified depth next_free_idx gap_root_hex");
-    const gap = add(g, "GapNonExistenceProof", "Gap siblings", props, siblings(data.gap_merkle_path_hex));
-    gap.refs.directory = directory.id;
-    calculation(g, gap, "Rebuild gap root", wire => checkGap(props, wire));
-  }
-  if (data.record) {
-    const r = record(data.record);
-    const resolved = add(g, "ResolvedNameRecord", "Resolved record", fields(r,
-      "slot_idx owner_auth_root_hex pk_prf_hex dir_id_hex ek_mlkem1024_sha256_hex owner_cap_commit_hex lease_era record_seq"));
-    resolved.refs.directory = directory.id;
-    // Connect a lookup to the actual registration in this panel only when
-    // the finalized directory, committed key and returned slot agree.
-    if (registration && data.result === "hit" && typeof data.directory_root_hex === "string"
-        && typeof data.name_key_hex === "string" && Number.isSafeInteger(r.slot_idx)
-        && registration.fields.name_key_hex === data.name_key_hex && registration.fields.slot_idx === r.slot_idx
-        && registration.fields.directory_root_hex === data.directory_root_hex) {
-      resolved.refs.registration = registration.id;
-      g.root.refs.registration = registration.id;
-    }
-    for (const type of ["gap", "record"]) {
-      const path = r[type + "_merkle_path_hex"];
-      if (path) resolved.refs[type] = add(g, "MerklePath", type + " siblings", { depth: 8, digestBytes: 50 }, siblings(path)).id;
-    }
-  }
 }
 
 function kernel(g: LabGraph, data: JsonObject) {
@@ -260,8 +215,6 @@ function lair(g: LabGraph, data: JsonObject) {
 }
 
 const routes: Record<string, [string, string, string]> = {
-  "/v1/lab/naming/register": ["Registration", "Directory registration", "mode name_key_hex slot_idx epoch directory_root_hex proof_backend offline_dictionary_resistance"],
-  "/v1/lab/naming/pir-query": ["EpochPirLookup", "Directory lookup", "mode name_key_hex result epoch non_existence_verified sk_reads"],
   "/v1/lab/ble/demo": ["CuckooBleRound", "Cuckoo encryption", "tier proof_verified decrypted_ok directory_root_digest_hex"],
   "/v1/lab/zolean/prove": ["SemVmRun", "Reflective kernel", "tactic trap profile rule semvm_activations active_regions outcome refusal_stage"],
   "/v1/lab/market/run": ["DiscoveryRound", "Operator selection", "profile manifest_root_hex primary alternate"],
@@ -273,7 +226,7 @@ const routes: Record<string, [string, string, string]> = {
 };
 
 // Path is the browser-selected operation, never the route echoed by a peer.
-export function labGraph(path: string, data: JsonObject, registration?: PublicObject): LabGraph | undefined {
+export function labGraph(path: string, data: JsonObject): LabGraph | undefined {
   const route = routes[path];
   if (!route) return;
   const [kind, title, keys] = route;
@@ -283,7 +236,6 @@ export function labGraph(path: string, data: JsonObject, registration?: PublicOb
   if (typeof data.proof_bytes === "number" && data.proof_bytes > 0 && !data.proof_b64 && !data.cert_b64) {
     g.root.fields.evidence = "The daemon returned a size only. No proof is available for this run.";
   }
-  if (path.includes("/naming/")) naming(g, data, registration);
   if (path.includes("/zolean/")) kernel(g, data);
   if (path.includes("/ble/")) encryption(g, data);
   if (path.endsWith("/run")) role(g, data);

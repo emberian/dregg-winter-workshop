@@ -101,9 +101,7 @@ class ResultView {
   private readonly summaryLabel: HTMLSpanElement;
   private readonly copy: HTMLButtonElement;
   private displayed = "";
-  private latest: LabGraph["root"] | undefined;
-
-  constructor(private readonly registration?: ResultView) {
+  constructor() {
     this.chips = h("div", { class: "lab-chips", role: "status" });
     this.visual = h("div", { class: "lab-visual" });
     this.notes = h("div", { class: "lab-notes" });
@@ -139,17 +137,15 @@ class ResultView {
   show(res: LabResponse, visual?: (data: JsonObject) => Node | null): void {
     this.el.hidden = false;
     this.el.classList.remove("is-pending");
-    // A generated scope is handed only to the private input by the caller.
     // Keep plaintext and key material out of nested views, clipboard and exports.
     const lab = res.path?.startsWith("/v1/lab/");
-    const hidden = new Set(["scope_secret_hex", "decrypted_message", "recovered_k_note_hex"]);
+    const hidden = new Set(["decrypted_message", "recovered_k_note_hex"]);
     let privateFields = false;
     const display = JSON.stringify(res.data, (k, value) => {
       if (lab && hidden.has(k)) { privateFields = true; return "[private]"; }
       return value;
     }, 2) ?? "null";
     const data: unknown = privateFields ? JSON.parse(display) : res.data;
-    this.latest = undefined;
     this.objects.replaceChildren();
     this.chips.replaceChildren(...chipsFor(res));
     this.notes.replaceChildren();
@@ -157,11 +153,8 @@ class ResultView {
     if (isObject(data)) {
       if (res.path && res.status === 200) {
         try {
-          const graph = labGraph(res.path, data, this.registration?.latest);
-          if (graph) {
-            this.latest = graph.root;
-            this.objects.append(inspectRun(graph));
-          }
+          const graph = labGraph(res.path, data);
+          if (graph) this.objects.append(inspectRun(graph));
         } catch (e) {
           this.objects.append(chip("Cannot decode lab evidence. " + (e instanceof Error ? e.message : ""), "warn"));
         }
@@ -337,7 +330,6 @@ function roleTrace(data: JsonObject, inputs: string, previous: LastRun): HTMLEle
 // A route change preserves prior results, including in-flight runs and comparisons.
 
 const glyphs: Record<LabPath, string> = {
-  naming: "M3 2h12v14H3zM1 5h4M1 9h4M1 13h4M7 13q3-4 6 0M10 9a2 2 0 1 0 0-4 2 2 0 0 0 0 4Z",
   ble: "M3 8h12v8H3zM5 8V6a4 4 0 0 1 8 0v2M9 11v2",
   lair: "m2 5 7-3 7 3-7 3zM2 9l7 3 7-3M2 13l7 3 7-3",
   poa: "M2 6h14v9H2zM9 6V2M8 2h2M6 10v1M12 10v1",
@@ -376,7 +368,6 @@ class ProtocolLab {
   // `only` names the experiments one section shows (the first path segment of each).
   constructor(readonly api: DreggFiApi, readonly only: string[]) {
     const panels: Record<LabPath, (name: string) => HTMLElement> = {
-      naming: () => this.namingPanel(),
       ble: () => this.blePanel(),
       lair: () => this.lairPanel(),
       poa: () => this.poaPanel(),
@@ -492,77 +483,6 @@ class ProtocolLab {
       }
     });
     return tool(`POST ${path}`, name, roleSummaries[id], controls, view.el);
-  }
-
-  private namingPanel(): HTMLElement {
-    const modes: [string, string][] = [
-      ["scoped_secret", "ScopedSecret"],
-      ["scoped_public", "ScopedPublic"],
-      ["web_attested", "WebAttested"],
-      ["global_handle", "GlobalHandle"],
-    ];
-    const mode = selectOf(modes);
-    const name = h("input", { value: "alice-lab", spellcheck: "false", autocomplete: "off" });
-    const domain = h("input", { value: "example.org", spellcheck: "false", autocomplete: "off" });
-    const scope = h("input", { type: "password", placeholder: "optional 32-byte hex", spellcheck: "false", autocomplete: "off" });
-    const owner = h("input", { placeholder: "optional 32-byte hex", spellcheck: "false", autocomplete: "off" });
-    const notary = toggle("Lab notary (WebAttested)", "A 2-of-3 ML-DSA-87 committee signs a test transcript. Domain ownership remains unverified.");
-    const nameBody = (): JsonObject => {
-      const b: JsonObject = { mode: mode.value, name: name.value.trim() };
-      if (mode.value === "web_attested") b.domain = domain.value.trim();
-      if (mode.value === "scoped_secret" && scope.value.trim()) b.scope_secret_hex = scope.value.trim();
-      if (mode.value === "scoped_public" && owner.value.trim()) b.owner_root_hex = owner.value.trim();
-      return b;
-    };
-    const regView = new ResultView();
-    const pirView = new ResultView(regView);
-    const namingVisual = (d: JsonObject) => stack(
-      kvGrid(d, ["mode", "display_label", "name_key_hex", "slot_idx", "epoch", "registered_count", "capacity", "offline_dictionary_resistance", "proof_backend", "directory_root_hex", "gap_root_hex", "record_root_hex", "tx_digest_hex", "fee_nullifier_hex", "scope_secret_generated", "owner_auth_root_hex"]),
-      isObject(d.attestation) ? kvGrid(d.attestation, Object.keys(d.attestation)) : null);
-    const pirVisual = (d: JsonObject) => stack(
-      kvGrid(d, ["result", "gap_lo_hex", "gap_hi_hex", "gap_slot_idx", "non_existence_verified", "non_existence_error", "sk_reads", "compile_cached", "bucket_bits", "directory_root_hex"]),
-      isObject(d.record) ? kvGrid(d.record, ["slot_idx", "record_seq", "lease_era", "dir_id_hex", "owner_auth_root_hex",
-        "ek_mlkem1024_sha256_hex", "gap_merkle_path_len", "record_merkle_path_len"]) : null);
-
-    const modeHint = h("small", { id: "lab-mode-hint", "aria-live": "polite" });
-    mode.setAttribute("aria-describedby", modeHint.id);
-    const modeField = h("div", { class: "lab-field" }, field("Mode", mode), modeHint);
-    const scopeField = field("Scope secret", scope, "Leave blank to generate one at registration.");
-    const ownerField = field("Owner root", owner, "Leave blank to use the daemon’s lab root.");
-    const domainField = field("Domain", domain);
-    const selectMode = () => {
-      switch (mode.value) {
-        case "scoped_secret": modeHint.textContent = "Use the same secret for lookup."; break;
-        case "scoped_public": modeHint.textContent = "The owner root scopes the name."; break;
-        case "web_attested": modeHint.textContent = "Registration requires the lab notary."; break;
-        case "global_handle": modeHint.textContent = "Registration generates a zero-reveal proof."; break;
-      }
-      scopeField.hidden = mode.value !== "scoped_secret";
-      ownerField.hidden = mode.value !== "scoped_public";
-      domainField.hidden = notary.el.hidden = mode.value !== "web_attested";
-    };
-    mode.addEventListener("change", selectMode);
-    selectMode();
-
-    const register = this.runner("Register", "primary", regView, "/v1/lab/naming/register",
-      () => ({ ...nameBody(), ...(mode.value === "global_handle" && {include_artifacts: true}), lab_notary: mode.value === "web_attested" && notary.input.checked }),
-      namingVisual, (res, submitted) => {
-        // A mode switch while the request is in flight must not discard the
-        // generated scope or send it with a public-mode query.
-        const secret = isObject(res.data) ? str(res.data.scope_secret_hex) : undefined;
-        if (res.status === 200 && submitted.mode === "scoped_secret" && !submitted.scope_secret_hex
-            && secret && /^[0-9a-f]{64}$/i.test(secret) && !scope.value.trim()) scope.value = secret;
-      });
-    const query = this.runner("Run EpochPIR query", "secondary", pirView, "/v1/lab/naming/pir-query",
-      nameBody, pirVisual);
-    const reset = this.runner("Reset lab directory", "danger", regView, "/v1/lab/naming/register",
-      () => ({ reset: true }), namingVisual);
-
-    return tool("ObliviousDirectory · 32 slots", "Name registration and lookup",
-      "Registration and EpochPIR queries use the daemon’s shared lab directory. Use test data only. The daemon receives names, queries and scope secrets in plain text.",
-      h("div", { class: "lab-form" }, modeField, field("Name", name, "3–63 canonical bytes"), domainField, scopeField, ownerField),
-      notary.el, h("div", { class: "lab-actions" }, register, query, reset),
-      regView.el, pirView.el);
   }
 
   private blePanel(): HTMLElement {

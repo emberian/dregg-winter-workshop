@@ -1,8 +1,6 @@
 // Shared by the Workshop finder, the Tools sidebar and its mobile picker.
 // Keep this module free of dependencies on the prover or the wallet.
 export const labTools = [
-  { path: "naming", group: "Experiments", label: "Authmesh & EpochPIR",
-    description: "Register a test name or query the shared directory." },
   { path: "ble", group: "Experiments", label: "Cuckoo encryption",
     description: "Encrypt a message for Alice and try Bob’s key." },
   { path: "lair", group: "Experiments", label: "Lair",
