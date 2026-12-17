@@ -114,39 +114,85 @@ pub(crate) enum SimdLevel {
     Portable,
 }
 
+impl SimdLevel {
+    /// The tiers this CPU runs, widest first; the last is `Portable`.
+    fn supported() -> Vec<SimdLevel> {
+        #[allow(unused_mut)]
+        let mut tiers = Vec::new();
+        #[cfg(target_arch = "x86_64")]
+        {
+            let has_pclmul = std::arch::is_x86_feature_detected!("pclmulqdq");
+            let has_vpclmul = has_pclmul && std::arch::is_x86_feature_detected!("vpclmulqdq");
+            let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
+            if has_vpclmul && has_avx2 && std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("avx512vl") {
+                tiers.push(SimdLevel::Avx512Vpclmul);
+            }
+            if has_vpclmul && has_avx2 {
+                tiers.push(SimdLevel::VpclmulAvx2);
+            }
+            if has_pclmul && has_avx2 {
+                tiers.push(SimdLevel::PclmulAvx2);
+            }
+            if has_pclmul {
+                tiers.push(SimdLevel::Pclmul);
+            }
+        }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if std::arch::is_aarch64_feature_detected!("aes") && std::arch::is_aarch64_feature_detected!("pmull") {
+            tiers.push(SimdLevel::ArmPmull);
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        tiers.push(SimdLevel::WasmSimd128);
+        tiers.push(SimdLevel::Portable);
+        tiers
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            #[cfg(target_arch = "x86_64")]
+            SimdLevel::Avx512Vpclmul => "avx512",
+            #[cfg(target_arch = "x86_64")]
+            SimdLevel::VpclmulAvx2 => "vpclmul",
+            #[cfg(target_arch = "x86_64")]
+            SimdLevel::PclmulAvx2 => "pclmul-avx2",
+            #[cfg(target_arch = "x86_64")]
+            SimdLevel::Pclmul => "pclmul",
+            #[cfg(target_arch = "aarch64")]
+            SimdLevel::ArmPmull => "pmull",
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            SimdLevel::WasmSimd128 => "wasm-simd128",
+            SimdLevel::Portable => "portable",
+        }
+    }
+}
+
+/// The tier of this process: the widest the CPU runs, or the one `DSIG_CLMUL` names
+/// ([`clmul_tiers`]). Every tier computes the same field, so the variable changes speed only: it
+/// is there to time one tier against another on one machine and to run a whole proof on the
+/// portable tier. A name this CPU does not run is refused.
 #[inline(always)]
 pub(crate) fn simd_level() -> SimdLevel {
     static LEVEL: OnceLock<SimdLevel> = OnceLock::new();
     *LEVEL.get_or_init(|| {
-        #[cfg(target_arch = "x86_64")]
-        {
-            if std::arch::is_x86_feature_detected!("avx512f")
-                && std::arch::is_x86_feature_detected!("avx512vl")
-                && std::arch::is_x86_feature_detected!("vpclmulqdq")
-            {
-                return SimdLevel::Avx512Vpclmul;
-            }
-            if std::arch::is_x86_feature_detected!("vpclmulqdq") && std::arch::is_x86_feature_detected!("avx2") {
-                return SimdLevel::VpclmulAvx2;
-            }
-            if std::arch::is_x86_feature_detected!("pclmulqdq") && std::arch::is_x86_feature_detected!("avx2") {
-                return SimdLevel::PclmulAvx2;
-            }
-            if std::arch::is_x86_feature_detected!("pclmulqdq") {
-                return SimdLevel::Pclmul;
-            }
+        let tiers = SimdLevel::supported();
+        match std::env::var("DSIG_CLMUL") {
+            Ok(want) => match tiers.iter().find(|t| t.name() == want) {
+                Some(tier) => *tier,
+                None => panic!("DSIG_CLMUL={want}: this CPU runs {:?}", clmul_tiers()),
+            },
+            Err(_) => tiers[0],
         }
-        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-        {
-            if std::arch::is_aarch64_feature_detected!("aes") && std::arch::is_aarch64_feature_detected!("pmull") {
-                return SimdLevel::ArmPmull;
-            }
-        }
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        return SimdLevel::WasmSimd128;
-        #[allow(unreachable_code)]
-        SimdLevel::Portable
     })
+}
+
+/// The carryless-multiply tiers this CPU runs, widest first, by the names `DSIG_CLMUL` takes.
+pub fn clmul_tiers() -> Vec<&'static str> {
+    SimdLevel::supported().into_iter().map(SimdLevel::name).collect()
+}
+
+/// The tier this process uses.
+pub fn clmul_tier() -> &'static str {
+    simd_level().name()
 }
 
 /// Whether this CPU supports `AVX-512F + AVX-512VL + AVX-512BW + AVX-512VBMI + GFNI`.

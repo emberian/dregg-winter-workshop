@@ -4,7 +4,8 @@
 //!
 //!     cargo run --locked --profile test -p dsig-binfield --example kernel_bench [-- <substring>]
 //!
-//! A row is nanoseconds per operation: the fastest of nine trials of at least 20 ms each over
+//! `DSIG_CLMUL=<tier>` runs the field on a narrower tier of the same CPU (the first line lists
+//! them). A row is nanoseconds per operation: the fastest of nine trials of at least 20 ms each over
 //! tables of 1,024 elements (they stay in the first two cache levels, so a row is the kernel's
 //! arithmetic and not memory). "each" rows call the operator once per element, as generic prover
 //! code does; "slice" rows call a slice kernel once. Every `GF(2^128)` kernel is checked against a
@@ -13,7 +14,7 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use dsig_binfield::clmul::{backend, clmul_imul, clmul_u64, gf64_mul_add_slice};
+use dsig_binfield::clmul::{clmul_imul, clmul_tier, clmul_tiers, clmul_u64, gf64_mul_add_slice};
 use dsig_binfield::ext::{
     dot, dot_gf64, fold_gf64_slice, fold_slice, mul_add_slice, mul_gf64_add_slice, mul_slice, scale_slice,
 };
@@ -302,7 +303,13 @@ fn main() {
         assert_eq!((k.dot)(&fa, &fb), f128::dot_reference(&fa, &fb), "GF(2^128) inner product");
     }
 
-    println!("arch {}, carryless multiply {:?}, GF(2^128) reference {}", std::env::consts::ARCH, backend(), k.name);
+    println!(
+        "arch {}, tier {} of {:?} (DSIG_CLMUL chooses), GF(2^128) reference {}",
+        std::env::consts::ARCH,
+        clmul_tier(),
+        clmul_tiers(),
+        k.name
+    );
     let mut r = Report { filter: std::env::args().nth(1), rows: Vec::new() };
 
     r.row("clmul 64x64, each", N, || {
