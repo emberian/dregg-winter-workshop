@@ -132,7 +132,7 @@ function view(local: boolean) {
           <div class="cp-line">
             <h2>Receipt checks</h2>
             <div class="cp-row">
-              <button type="button" data-r1-verify>Check this receipt</button>
+              <button type="button" data-r1-handoff>Check this receipt</button>
               <button type="button" data-r1-copy>Copy JSON</button>
               <button type="button" data-r1-download>Download receipt</button>
             </div>
@@ -420,7 +420,7 @@ export function mountNativeR1(root: HTMLElement) {
     void readReceipt();
   };
   pin.oninput = () => { reset("Check a signed receipt"); };
-  get("[data-r1-verify]").onclick = () => {
+  get("[data-r1-handoff]").onclick = () => {
     if (verified && !proof.hidden) openR1InVerify(verified);
   };
   get("[data-r1-copy]").onclick = () => void copy(json, get("[data-r1-proof] [role=status]"));

@@ -197,7 +197,7 @@ async function checkFile(url, first, screenshots) {
   assert.equal(await js("location.hash"), "#buy/native");
   const summary = refund ? /vault stayed at 250/ : retained ? /shielded notes/ : /withdrew 8 units/;
   assert.match(await js("$('[data-r1-basis]').textContent"), summary);
-  await js("$('[data-r1-verify]').click()");
+  await js("$('[data-r1-handoff]').click()");
   await wait(`$('[data-r1-receipt]')?.dataset.state === "verified"`);
   assert.equal(await js("$('#receipt-r1-key').textContent"), first.pin);
   assert.equal(await js("$('#receipt-r1-trust').textContent"), "Expected key matched");
