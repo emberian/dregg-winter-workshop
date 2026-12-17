@@ -151,6 +151,12 @@ impl BinTarget {
         }
     }
 
+    /// Whether the tier's rows depend on where the proof goes ([`crate::pcs_plan::Destination`]):
+    /// `Everyday80` and `Common128`. The other targets have one row a size.
+    pub const fn rows_by_destination(self) -> bool {
+        matches!(self, BinTarget::Everyday80 | BinTarget::Common128)
+    }
+
     /// The Merkle digest width of the tier's openings: 32 bytes at [`BinTarget::Everyday80`] and
     /// [`BinTarget::Common128`], whose collision terms leave `2^-123` at their query budgets or
     /// charge none; 48 bytes at the targets that hold `2^64` queries to `2^-128` or more (Lean
@@ -471,10 +477,11 @@ impl BinPcsParams {
     /// proximity witness and the query count, pinned in Lean (`Dsig.ConcreteSecurity.BinPcsShipped`).
     /// Sizes the table does not cover are [`BinPcsError::Size`]. The comparison-only
     /// [`BinTarget::Conventional128`] takes the `Classical128` row's shape and sizes its queries by
-    /// the conventional accounting. [`BinTarget::Common128`] has a row per destination and is
-    /// chosen with [`Self::for_destination`]; here it is [`BinPcsError::Size`].
+    /// the conventional accounting. A tier with a row per destination
+    /// ([`BinTarget::rows_by_destination`]) is chosen with [`Self::for_destination`]; here it is
+    /// [`BinPcsError::Size`].
     pub fn for_target(bit_vars: usize, target: BinTarget) -> Result<Self, BinPcsError> {
-        if target == BinTarget::Common128 {
+        if target.rows_by_destination() {
             return Err(BinPcsError::Size);
         }
         Self::for_destination(bit_vars, target, crate::pcs_plan::Destination::Chain)
