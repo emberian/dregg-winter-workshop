@@ -24,8 +24,11 @@
 //! copy fits a block of `2^11` slots. The tests compare the witness with the Lean vectors slot
 //! for slot.
 //!
-//! The opening is the sidecar's batch schedule at the smallest `log_deg` whose pads and masks fit
-//! below the copies ([`Sidecar::new`]); every admitted size is checked in Lean by
+//! One signature, standalone or linked, opens with the one-round schedules of the circle domain
+//! ([`Opening::OneRound`]: `log_deg` 12, or 13 at rate `1/256` for `Standard128`), which
+//! `Dsig.Crypto.CircleP256` checks. A batch of several signatures ([`batch`]) opens with the
+//! sidecar's batch schedule at the smallest `log_deg` whose pads and masks fit below the copies;
+//! every admitted size is checked in Lean by
 //! `Dsig.Crypto.EcfftSchedules.batch_schedules_checked_every_size`.
 
 use std::sync::OnceLock;
@@ -37,7 +40,7 @@ use crate::field::{PrimeField, Scalar};
 use crate::fp256::{Fp256, Fp256Ext2, P256_ORDER_N, limbs_ge};
 use crate::linked::{SidecarLinkedCommitted, SidecarLinkedPhase2, SidecarLinkedProof};
 use crate::mac_link::REPS;
-use crate::sidecar::{Sidecar, SidecarError, SidecarProof};
+use crate::sidecar::{Opening, Sidecar, SidecarError, SidecarProof};
 
 /// The circuit, `QCR1` bytes (FNV-1a-64 5998078771966852814, pinned by `#guard` in Lean).
 pub const P256_QCIR: &[u8] = include_bytes!("../circuits/p256_ecdsa.qcir");
@@ -240,8 +243,12 @@ fn single(profile: CircleP256Profile) -> &'static Sidecar<Fp256> {
     static E80: OnceLock<Sidecar<Fp256>> = OnceLock::new();
     static S128: OnceLock<Sidecar<Fp256>> = OnceLock::new();
     match profile {
-        CircleP256Profile::Everyday80 => E80.get_or_init(|| batch::<Fp256>(1, profile).expect("the P-256 circuit lays out")),
-        CircleP256Profile::Standard128 => S128.get_or_init(|| batch::<Fp256Ext2>(1, profile).expect("the P-256 circuit lays out")),
+        CircleP256Profile::Everyday80 => {
+            E80.get_or_init(|| Sidecar::one_round::<Fp256>(P256_QCIR, profile).expect("the P-256 circuit lays out"))
+        }
+        CircleP256Profile::Standard128 => {
+            S128.get_or_init(|| Sidecar::one_round::<Fp256Ext2>(P256_QCIR, profile).expect("the P-256 circuit lays out"))
+        }
     }
 }
 
@@ -250,10 +257,10 @@ fn linked_sidecar(profile: CircleP256Profile) -> &'static Sidecar<Fp256> {
     static S128: OnceLock<Sidecar<Fp256>> = OnceLock::new();
     match profile {
         CircleP256Profile::Everyday80 => {
-            E80.get_or_init(|| Sidecar::new_linked::<Fp256>(P256_QCIR, profile).expect("the P-256 circuit lays out linked"))
+            E80.get_or_init(|| Sidecar::new_linked::<Fp256>(P256_QCIR, profile, Opening::OneRound).expect("the P-256 circuit lays out linked"))
         }
         CircleP256Profile::Standard128 => {
-            S128.get_or_init(|| Sidecar::new_linked::<Fp256Ext2>(P256_QCIR, profile).expect("the P-256 circuit lays out linked"))
+            S128.get_or_init(|| Sidecar::new_linked::<Fp256Ext2>(P256_QCIR, profile, Opening::OneRound).expect("the P-256 circuit lays out linked"))
         }
     }
 }

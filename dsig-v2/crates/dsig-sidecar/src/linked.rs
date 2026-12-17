@@ -38,7 +38,7 @@ use crate::mac_link::{
     REPS, SHARED_BITS,
 };
 use crate::quad_gkr::{self, QuadGkrMasks, QuadGkrProof};
-use crate::sidecar::{Sidecar, SidecarError};
+use crate::sidecar::{Opening, Sidecar, SidecarError};
 use crate::template::{build_z_powers, eval_all, make_layer_views};
 use crate::basefold::CircleP256Profile;
 
@@ -101,9 +101,13 @@ pub struct SidecarLinkedPhase2<'a, B: PrimeField, S: Scalar<Base = B>> {
 impl<B: PrimeField> Sidecar<B> {
     /// One copy of `circuit` in linked mode at `profile`: its `linkRange` must be
     /// [`SHARED_BITS`] slots, all of them `pubBits` (so the circuit makes them bits); the other
-    /// public bits stay pinned ([`Sidecar::pins`]).
-    pub fn new_linked<S: Scalar<Base = B>>(qcr1: &[u8], profile: CircleP256Profile) -> Result<Self, SidecarError> {
-        let sc = Self::build::<S>(qcr1, 1, profile, true)?;
+    /// public bits stay pinned ([`Sidecar::pins`]). `opening` is the schedule the layout is built for.
+    pub fn new_linked<S: Scalar<Base = B>>(
+        qcr1: &[u8],
+        profile: CircleP256Profile,
+        opening: Opening,
+    ) -> Result<Self, SidecarError> {
+        let sc = Self::build::<S>(qcr1, 1, profile, true, opening)?;
         let c = &sc.circuit;
         if c.link_count != SHARED_BITS || !(c.link_start..c.link_start + c.link_count).all(|s| c.pub_bits.contains(&s)) {
             return Err(SidecarError::Layout);

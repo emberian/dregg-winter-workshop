@@ -308,6 +308,17 @@ impl Phases {
     }
 }
 
+/// Which opening schedule a layout is built for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Opening {
+    /// The multi-round batch schedules ([`CircleBaseFoldParams::batch`]), at any size.
+    Batch,
+    /// The one-round schedules of a single P-256 signature over the circle domain
+    /// ([`CircleBaseFoldParams::for_profile`], `log_deg` 12 or 13: the sizes
+    /// `Dsig.Crypto.CircleP256` pins).
+    OneRound,
+}
+
 /// A circuit batch ready to prove: `n` copies under one profile.
 pub struct Sidecar<B: PrimeField> {
     pub circuit: QCircuit<B>,
@@ -344,7 +355,13 @@ impl<B: PrimeField> Sidecar<B> {
     /// opening is the multi-round batch schedule ([`CircleBaseFoldParams::batch`], checked in Lean
     /// by `Dsig.Crypto.EcfftSchedules` for every admitted size).
     pub fn new<S: Scalar<Base = B>>(qcr1: &[u8], n: usize, profile: CircleP256Profile) -> Result<Self, SidecarError> {
-        Self::build::<S>(qcr1, n, profile, false)
+        Self::build::<S>(qcr1, n, profile, false, Opening::Batch)
+    }
+
+    /// One copy of `circuit` over the circle domain with the one-round opening
+    /// ([`Opening::OneRound`]): the layout of a single P-256 signature.
+    pub fn one_round<S: Scalar<Base = B>>(qcr1: &[u8], profile: CircleP256Profile) -> Result<Self, SidecarError> {
+        Self::build::<S>(qcr1, 1, profile, false, Opening::OneRound)
     }
 
     /// [`Self::new`], with room below the copies' regions for the MAC link's mask bits and masks
@@ -354,6 +371,7 @@ impl<B: PrimeField> Sidecar<B> {
         n: usize,
         profile: CircleP256Profile,
         linked: bool,
+        opening: Opening,
     ) -> Result<Self, SidecarError> {
         if n == 0 {
             return Err(SidecarError::Layout);
@@ -365,9 +383,16 @@ impl<B: PrimeField> Sidecar<B> {
         let digest = keccak256(qcr1);
         let template = circuit.compile().stacked(n);
         let (log_block, log_copies) = (circuit.log_block(), template.log_copies());
-        for log_deg in 12..=26 {
+        let sizes = match opening {
+            Opening::Batch => 12..=26,
+            Opening::OneRound => 12..=13,
+        };
+        for log_deg in sizes {
             let Some(layout) = InputLayout::new(circuit.in_size, log_block, log_copies, log_deg) else { continue };
-            let params = CircleBaseFoldParams::batch(profile, log_deg);
+            let params = match opening {
+                Opening::Batch => CircleBaseFoldParams::batch(profile, log_deg),
+                Opening::OneRound => CircleBaseFoldParams::for_profile(profile, log_deg),
+            };
             let gkr_mask_base = params.pad_slots();
             let masks = MaskLayout::compute_from_log_ins::<S>(template.log_ins(), gkr_mask_base);
             let below = gkr_mask_base + masks.total_base_slots;
