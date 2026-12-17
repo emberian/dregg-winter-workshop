@@ -57,6 +57,8 @@ pub const CHAIN4: &[u8] = include_bytes!("../descriptors/chain4.spg");
 pub const CHAIN2: &[u8] = include_bytes!("../descriptors/chain2.spg");
 /// `Dsig.Sheetpan.Chain.deg3`: degree-three `[p0, p2, p3]` round chains.
 pub const CHAIN3: &[u8] = include_bytes!("../descriptors/chain3.spg");
+/// `Dsig.Sheetpan.Leaf.template`: what a cycle's leaf key fixes besides its work.
+pub const LEAF: &[u8] = include_bytes!("../descriptors/leaf.spg");
 
 const MAGIC: u64 = 0x3147_5053;
 const DEPTH: usize = 64;
