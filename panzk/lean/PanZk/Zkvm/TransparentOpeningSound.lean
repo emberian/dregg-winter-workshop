@@ -207,22 +207,24 @@ advice final evaluation (`TransparentOpeningFe.obligations_fe`: the final
 evaluation region's chain of lanes sums, block by block, the final
 polynomial's coefficients folded by the tail coins in the monomial basis, and
 its last lane checks the sum against the advice cell, which makes it
-`finalEvalOf`) and, given the advice values `sig` and `w`, the sum-check's end
+`finalEvalOf`), the advice `sigma` (`TransparentOpeningSig.obligations_sig`:
+the claims region's lane `0` writes the arena's 64 lane values to the comb
+table, and the sigma region's chain of lanes, limb `4` down to `0`, transposes
+each limb's 64 words into rows and folds them by `alpha`, which makes it
+`sigmaOf`) and, given the advice value `w`, the sum-check's end
 (`TransparentOpeningField.obligations_sumcheck`: the sum-check end region
 replays the rounds on the arena's messages and coins from the advice `sigma`
 and checks the claim against the advice product) from the derivation.
 
 The open lemmas, each a field of `Obligations`, to be proved from the
 derivation of the opening's entry:
-* `sig`, `w`: the advice values the sum-check's end reads (`advVal` at the
-  cell `pfcOf` plus `advLay`'s offsets) are the model's `sigma` and
-  ring-switching weight `W`. The regions that check them are `sigSrc`
-  (`sigma` from the combined lanes' bit transpose) and `frobSrc` with `wSrc`
-  (`W`, from the Frobenius tables). The entry calls each of them and their
-  records derive with status `0` (`TransparentOpeningField.opening_fieldP`).
-  What remains is each region's run against its model, along its chain of
-  lanes (`SpTri.region_ind`, as `TransparentOpeningFe.fe_chain` does for the
-  final evaluation).
+* `w`: the advice value the sum-check's end reads as the ring-switching weight
+  (`advVal` at the cell `pfcOf` plus `advLay.w`) is the model's `wEvalOf`. The
+  regions that check it are `frobSrc` (the Frobenius tables) and `wSrc` (the
+  weight's chain of lanes); the entry calls them and their records derive with
+  status `0` (`TransparentOpeningField.opening_fieldP`). What remains is each
+  region's run against its model, along its chain of lanes
+  (`SpTri.region_ind`, as `TransparentOpeningSig.sig_chain` does for `sigma`).
 * `stages` (`StagesOk`): stage `0`'s leaf chain (`leaf0Src`: the base fibers'
   folds and leaf digests), the later stages' leaf chains (`leafSrc`: the
   rebuilt fibers, `LaterOk`), every stage's climb chain (`climbSrc`, through
@@ -368,8 +370,6 @@ def advLay (r : Row) : AdvLay :=
 coordinates at the claim cell and the root at the root cell. Each field names the regions whose
 derivation is to give it (the module doc). -/
 structure Obligations (r : Row) (heap : BitVec 64 → BitVec 64 × BitVec 64) : Prop where
-  sig : advVal heap (pfcOf r heap + BitVec.ofNat 64 (advLay r).sig) =
-    sigmaOf (arenaProof r heap) 1 (coinsAt r (heapStream heap 0#64)).eta (coinsAt r (heapStream heap 0#64)).alpha
   w : advVal heap (pfcOf r heap + BitVec.ofNat 64 (advLay r).w) =
     wEvalOf [claimAt (heapStream heap 0#64) (claimWord r) 5 r.bitVars] (coinsAt r (heapStream heap 0#64)).eta
       (coinsAt r (heapStream heap 0#64)).alpha ((coinsAt r (heapStream heap 0#64)).rs.map Prod.fst)
