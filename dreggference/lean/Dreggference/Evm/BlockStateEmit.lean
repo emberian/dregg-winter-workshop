@@ -184,6 +184,47 @@ partial def censusKids : OKids → Census
   | .cons _ t rest => censusOT t + censusKids rest
 end
 
+/-! ## Topology and shape bytes
+
+What a receiver must be sent to compute the circuit (`BlockState.stateCircuit` is a function of
+`BlockS`): the opened trie before, each touched account's key and leaf shapes, each opened storage
+trie before and its slots' keys and lengths. The trie after, the holes, the input offsets and every
+lane follow from these by the emitter's own steps (`setAll` on symbols, `toOT`, `assignLanes`).
+`Topo` counts a tree's nodes and edges and the bytes of a preorder encoding: one tag byte a node, a
+branch's 16-bit mask, an extension's path length and nibbles packed two to a byte. -/
+
+structure Topo where
+  inner : Nat := 0
+  leaves : Nat := 0
+  holeEdges : Nat := 0
+  nodeEdges : Nat := 0
+  depthSum : Nat := 0
+  bytes : Nat := 0
+  deriving Inhabited
+
+instance : Add Topo := ⟨fun a b => ⟨a.inner + b.inner, a.leaves + b.leaves, a.holeEdges + b.holeEdges,
+  a.nodeEdges + b.nodeEdges, a.depthSum + b.depthSum, a.bytes + b.bytes⟩⟩
+
+def edgeOf : OT → Topo
+  | .hole _ => { holeEdges := 1 }
+  | _ => { nodeEdges := 1 }
+
+mutual
+/-- A tree's counts, its top at depth `d` (extensions and branches above it). -/
+partial def topoOT (d : Nat) : OT → Topo
+  | .leaf _ => { leaves := 1, depthSum := d, bytes := 1 }
+  | .hole _ => { bytes := 1 }
+  | .ext _ p c => topoOT (d + 1) c + edgeOf c + { inner := 1, bytes := 2 + (p.length + 1) / 2 }
+  | .br _ kids => topoKids (d + 1) kids + { inner := 1, bytes := 3 }
+partial def topoKids (d : Nat) : OKids → Topo
+  | .nil => {}
+  | .cons _ t rest => topoOT d t + edgeOf t + topoKids d rest
+end
+
+def topoOpt : Option OT → Topo
+  | some t => topoOT 0 t
+  | none => {}
+
 /-! ## Template lanes
 
 Every extension and branch of every opened trie, every account and slot leaf and every key gets a
@@ -599,13 +640,6 @@ def run (dir : String) (out : Option String) (count : Option Nat) : IO UInt32 :=
   IO.println s!"Keccak-f[1600]: nodes {c.perms + s.perms}, leaves about {leafPerms}, keys {keyPerms}, total about {c.perms + s.perms + leafPerms + keyPerms + 2}"
   IO.println s!"input words {B.nIns}, public words 8"
   -- the node templates
-  let tmplPerms : Tmpl → Nat
-    | .br js => perms (TrieCircuit.segsLen (brSegsO (js.map (·, z4))))
-    | .ext l => perms (TrieCircuit.segsLen (extSegsW [] l z4))
-    | .aleaf l cn cb => perms (acctLeafLen (pathStrLen l) cn cb)
-    | .sleaf l L => perms (TrieKey.leafLenK (pathStrLen l) L)
-    | .akey => 1
-    | .skey => 1
   let kind : Tmpl → String
     | .br _ => "branch" | .ext _ => "extension" | .aleaf .. => "account leaf"
     | .sleaf .. => "storage leaf" | .akey => "address key" | .skey => "slot key"
@@ -632,6 +666,25 @@ def run (dir : String) (out : Option String) (count : Option Nat) : IO UInt32 :=
   let circ := stateCircuit B
   let flatTerms := (circ.base.andRows.map Dsig.Cost.Circuit.rowTerms).sum
   IO.println s!"the block's own rows (links, constants, small checks) {circ.base.andRows.length}, {flatTerms} terms; words {circ.base.numWords}"
+  -- topology: links now, reads of the topology-free form, shape bytes
+  let stors := B.accts.filterMap (·.sto)
+  let tBs := topoOT 0 B.tB
+  let tAs := topoOT 0 B.tA
+  let sBs := (stors.map fun T => topoOpt T.tB).foldl (· + ·) {}
+  let sAs := (stors.map fun T => topoOpt T.tA).foldl (· + ·) {}
+  let all := tBs + tAs + sBs + sAs
+  IO.println s!"topology, before and after, state and storage: {all.inner} extensions and branches, {all.leaves} leaves; child edges to holes {all.holeEdges}, to nodes {all.nodeEdges}; leaf depths summed {all.depthSum}"
+  IO.println s!"  before: state {tBs.inner} inner, {tBs.leaves} leaves, depth sum {tBs.depthSum}; storage {sBs.inner} inner, {sBs.leaves} leaves, depth sum {sBs.depthSum}"
+  IO.println s!"  after:  state {tAs.inner} inner, {tAs.leaves} leaves, depth sum {tAs.depthSum}, edges to nodes {tAs.nodeEdges}; storage {sAs.inner} inner, {sAs.leaves} leaves, depth sum {sAs.depthSum}, edges to nodes {sAs.nodeEdges}"
+  let nTouched := B.touched.length
+  let nSlotsT := (stors.map fun T => T.touched.length).sum
+  let nExtraA := B.accts.length - nTouched
+  let nExtraS := (stors.map fun T => T.slots.length - T.touched.length).sum
+  let keyBytes := 32 * (nTouched + nSlotsT + nExtraA + nExtraS)
+  let fieldBytes := 4 * (nTouched + nExtraA) + 2 * (nSlotsT + nExtraS)
+  let libBytes := 5 * L.length
+  let shapeBytes := tBs.bytes + sBs.bytes + keyBytes + fieldBytes + libBytes
+  IO.println s!"shape data a receiver needs: {shapeBytes} bytes = trie before {tBs.bytes} + storage tries before {sBs.bytes} + keys {keyBytes} ({nTouched} accounts, {nSlotsT} slots, {nExtraA + nExtraS} extra leaves) + leaf shapes {fieldBytes} + library counts {libBytes}; the tries after, derived, would be {tAs.bytes + sAs.bytes}"
   let sh := Dsig.Cost.Circuit.Shape.ofCircuit circ
   let p := Dsig.Cost.Circuit.circuitIr
   IO.println s!"whole circuit: words {sh.words}, rows {sh.rows}, prover terms {sh.terms}, verifier terms {sh.verifierTerms}; Keccak-f calls {(circ.calls.map (·.instances)).sum}"

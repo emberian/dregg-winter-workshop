@@ -215,10 +215,9 @@ def stateBody (B : BlockS) (L : List Entry) (pub : WVec 8) : SlabM Unit := do
 
 /-- The circuit's own rows: the public words, the inputs, every template lane, then the rows that
 tie them together. -/
-def stateM (B : BlockS) : SlabM (WVec 8) := do
+def stateM (B : BlockS) (L : List Entry) : SlabM (WVec 8) := do
   let pub ← allocPubVec 8
   let _ ← allocPrivVec B.nIns
-  let L := B.lanes
   skipWords (laneWords L)
   stateBody B L pub
   pure pub
@@ -226,9 +225,11 @@ def stateM (B : BlockS) : SlabM (WVec 8) := do
 /-- The block's state circuit: its own rows, one uniform row block per node template (the
 template's glue rows), and one Keccak-f call family per permutation of each template, over all of
 its instances. -/
-def stateCircuit (B : BlockS) : Dsig.Compiler.SlabCall.Circuit :=
-  { base := { SlabM.build (stateM B) with blocks := B.lanes.map Entry.block }
-    calls := [⟨PanZk.Keccak.KeccakCall.keccakFCo, B.lanes.flatMap Entry.fams⟩] }
+def stateOf (B : BlockS) (L : List Entry) : Dsig.Compiler.SlabCall.Circuit :=
+  { base := { SlabM.build (stateM B L) with blocks := L.map Entry.block }
+    calls := [⟨PanZk.Keccak.KeccakCall.keccakFCo, L.flatMap Entry.fams⟩] }
+
+def stateCircuit (B : BlockS) : Dsig.Compiler.SlabCall.Circuit := stateOf B B.lanes
 
 /-! ## No public words past the first eight -/
 
@@ -736,7 +737,7 @@ theorem stateBody_sound (w : Nat → BitVec 64) (B : BlockS) (hB : B.ok = true) 
 #assert_std_axioms stateBody_sound
 
 theorem stateM_sound (w : Nat → BitVec 64) (B : BlockS) (hB : B.ok = true) (hL : LanesHold w B.lanes) :
-    SlabSoundPub w (stateM B) (fun pub => pub.vals w) (fun pub => StateOk B w (pub.words.map (·.val w))) := by
+    SlabSoundPub w (stateM B B.lanes) (fun pub => pub.vals w) (fun pub => StateOk B w (pub.words.map (·.val w))) := by
   unfold stateM
   refine SlabSoundPub.then_priv (allocPubVec_pubSound w 8) ?_ (fun _ _ => ?_) ?_
   · intro pub s
@@ -764,7 +765,7 @@ theorem state_proved (B : BlockS) (hB : B.ok = true) {pubIo : List (BitVec 64)} 
   have hL : LanesHold w B.lanes :=
     lanesHold_of_blocks w (8 + B.nIns) B.lib hok (fun e he => hblk e.block (List.mem_map_of_mem he))
       (fun e he f hf r hr => hsat.2 _ (List.mem_singleton_self _) f (List.mem_flatMap.2 ⟨e, he, hf⟩) r hr)
-  have hflat : (SlabM.build (stateM B)).Sat pubIo w :=
+  have hflat : (SlabM.build (stateM B B.lanes)).Sat pubIo w :=
     (sat_iff_blocks _ pubIo w).2 ⟨hio, fun b hb => by simp [SlabM.build, SlabSt.toCircuit] at hb, hand, hmul, hrd⟩
   obtain ⟨hpub, h⟩ := SlabM.run_sound (stateM_sound w B hB hL) hflat
   rw [hpub]; exact h

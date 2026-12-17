@@ -333,6 +333,61 @@ theorem Tmpl.fact_congr (t : Tmpl) {w w' : Nat → BitVec 64} {d d' : WVec 4}
 /-- Each word of `d` sent through `ρ`. -/
 def shR (ρ : Nat → Nat) (d : WVec 4) : WVec 4 := ⟨d.words.map fun x => ⟨ρ x.idx⟩, by simp [d.len_eq]⟩
 
+/-- `SlabCall.rowsOk` checked in order: the rows of each slot, in the circuit's order, are its
+rows. Linear in the rows, where `rowsOk`'s membership tests are quadratic. -/
+def rowsInOrder (s : SlabCall.Slot) (bases : List Nat) (rows : List SlabAndRow) : Bool :=
+  let tagged := rows.map fun r => (SlabCall.rowSlot s bases r, r)
+  bases.all fun b => (tagged.filter fun t => t.1 == some b).map (·.2) == s.rows b
+
+theorem rowsOk_of_inOrder {s : SlabCall.Slot} {bases : List Nat} {rows : List SlabAndRow}
+    (h : rowsInOrder s bases rows = true) : SlabCall.rowsOk s bases rows = true := by
+  unfold rowsInOrder at h
+  unfold SlabCall.rowsOk
+  simp only [List.all_eq_true, beq_iff_eq] at h ⊢
+  intro b hb
+  rw [h b hb]
+  simp [List.all_eq_true]
+
+/-- `SlabCall.liftOk` with the rows checked in order. -/
+def liftOkFast (s : SlabCall.Slot) (bases : List Nat) (c : SlabCircuit) : Bool :=
+  c.blocks.isEmpty && SlabCall.slotsDisjoint s.size bases &&
+  (SlabCall.otherWords c).all (fun i => (SlabCall.slotOf s bases i).isNone) &&
+  rowsInOrder s bases c.andRows
+
+/-- `SlabCall.lift gadget` with the rows checked in order (`liftFast_eq`). -/
+def liftFast (bs : List Nat) (c : SlabCircuit) : Option SlabCall.Circuit :=
+  if liftOkFast keccakFSlot bs c then
+    some { base := { c with andRows := c.andRows.filter fun r => (SlabCall.rowSlot keccakFSlot bs r).isNone }
+           calls := [⟨keccakFCo, bs.map fun b => SlabCall.Family.one (keccakFSlot.ins.map (b + ·))
+             (keccakFSlot.outs.map (b + ·))⟩] }
+  else none
+
+theorem liftFast_eq {bs : List Nat} {c : SlabCircuit} {c1 : SlabCall.Circuit} (h : liftFast bs c = some c1) :
+    SlabCall.lift gadget bs c = some c1 := by
+  unfold liftFast at h
+  split at h
+  · next hok =>
+    have hok' : SlabCall.liftOk gadget.toSlot bs c = true := by
+      unfold liftOkFast at hok
+      unfold SlabCall.liftOk
+      simp only [Bool.and_eq_true] at hok ⊢
+      exact ⟨hok.1, rowsOk_of_inOrder hok.2⟩
+    unfold SlabCall.lift
+    simp only [hok', ↓reduceIte]
+    exact h
+  · cases h
+
+def liftedOf (nIn : Nat) (c : SlabCircuit) (bs : List Nat) (out : WVec 4) : Option (SlabCall.Circuit × WVec 4) :=
+  match liftFast bs c with
+  | none => none
+  | some c1 =>
+    let rank := c1.rank
+    if c1.compactOk && (List.range nIn).all (fun k =>
+          (SlabCall.slotOf keccakFSlot bs k).isNone && rank.getD k 0 == k) &&
+        out.indices.all (fun j => (SlabCall.slotOf keccakFSlot bs j).isNone) then
+      some (c1.rename (fun i => rank.getD i 0) c1.keep.size, shR (fun i => rank.getD i 0) out)
+    else none
+
 /-- **A template with its Keccak-f permutations as calls**: `t.circ` with every permutation's
 600-row slot one call of `KeccakCall.keccakFCo` (`SlabCall.lift`), the words nothing reads then
 dropped (`SlabCall.Circuit.rename` by the rank among the kept words, as `Circuit.compact` does),
@@ -340,22 +395,16 @@ and its digest words where they moved. `none` when the lift or the compaction do
 an input word would move or lie inside a permutation, or a digest word would. This is
 `KeccakCall.liftKeccak t.circ` with the renaming kept. -/
 def Tmpl.lifted (t : Tmpl) : Option (SlabCall.Circuit × WVec 4) :=
-  match SlabCall.lift gadget (slotBases t.circ) t.circ with
-  | none => none
-  | some c1 =>
-    let rank := c1.rank
-    if c1.compactOk && (List.range t.nIn).all (fun k =>
-          (SlabCall.slotOf keccakFSlot (slotBases t.circ) k).isNone && rank.getD k 0 == k) &&
-        t.out.indices.all (fun j => (SlabCall.slotOf keccakFSlot (slotBases t.circ) j).isNone) then
-      some (c1.rename (fun i => rank.getD i 0) c1.keep.size, shR (fun i => rank.getD i 0) t.out)
-    else none
+  let c := t.circ
+  liftedOf t.nIn c (slotBases c) t.out
 
 /-- **A template with calls gives its `Fact`.** Every witness of `t.lifted`'s circuit (whose
 calls each satisfy `keccakFCo`) gives `t.Fact` of its digest words. Who discharges `h`: the
 emitter, through `Entry.ok`, which holds only for a template whose `lifted` is the entry's. -/
 theorem Tmpl.lifted_fact {t : Tmpl} (ht : t.ok = true) {c : SlabCall.Circuit} {d : WVec 4}
     (h : t.lifted = some (c, d)) {u : Nat → BitVec 64} (hs : c.Sat [] u) : t.Fact u d := by
-  unfold Tmpl.lifted at h
+  dsimp only [Tmpl.lifted] at h
+  unfold liftedOf at h
   split at h
   · cases h
   · next c1 hl =>
@@ -372,7 +421,7 @@ theorem Tmpl.lifted_fact {t : Tmpl} (ht : t.ok = true) {c : SlabCall.Circuit} {d
         simp only [Bool.and_eq_true] at hc
         exact hc.1
       have h1 := SlabCall.rename_sound _ _ c1 hren [] u hs
-      obtain ⟨h2, hag⟩ := SlabCall.lift_sound gadget _ t.circ c1 hl [] _ h1
+      obtain ⟨h2, hag⟩ := SlabCall.lift_sound gadget _ t.circ c1 (liftFast_eq hl) [] _ h1
       refine t.fact_congr (fun k hk => ?_) ?_ (Tmpl.circ_fact ht h2)
       · rw [hag k (hin k hk).1]
         show u (c1.rank.getD k 0) = u k
@@ -387,7 +436,8 @@ theorem Tmpl.lifted_fact {t : Tmpl} (ht : t.ok = true) {c : SlabCall.Circuit} {d
 /-- Every call of a lifted template is `Keccak-f[1600]`. -/
 theorem Tmpl.lifted_co {t : Tmpl} {c : SlabCall.Circuit} {d : WVec 4} (h : t.lifted = some (c, d)) :
     ∀ b ∈ c.calls, b.co = keccakFCo := by
-  unfold Tmpl.lifted at h
+  dsimp only [Tmpl.lifted] at h
+  unfold liftedOf at h
   split at h
   · cases h
   · next c1 hl =>
@@ -397,7 +447,7 @@ theorem Tmpl.lifted_co {t : Tmpl} {c : SlabCall.Circuit} {d : WVec 4} (h : t.lif
       obtain ⟨rfl, rfl⟩ := h
       intro b hb
       obtain ⟨b0, hb0, rfl⟩ := List.mem_map.1 (show b ∈ c1.calls.map (SlabCall.renBlock _) from hb)
-      exact SlabCall.lift_calls_co gadget _ t.circ c1 hl b0 hb0
+      exact SlabCall.lift_calls_co gadget _ t.circ c1 (liftFast_eq hl) b0 hb0
     · cases h
 
 #assert_std_axioms Tmpl.lifted_fact Tmpl.lifted_co
