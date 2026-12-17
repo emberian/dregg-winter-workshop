@@ -1021,7 +1021,8 @@ mod measured {
             p3_native_gate::prove_rows(&gate_rows(&self.cs, logical), r, masks, round).unwrap()
         }
         fn wire(&self, shares: &[u64], u: &[F], gamma: F, eta: F, round: Round) -> F {
-            wire::prove_terms(self.cs.terms(u, gamma, eta), shares, round).unwrap()
+            wire::prove_terms(self.cs.terms(u, gamma, eta), &logical_shares(shares), round)
+                .unwrap()
         }
         fn terminal(&self, u: &[F], gamma: F, eta: F, point: &[F]) -> (F, F) {
             wire::terminal(&self.cs.terms(u, gamma, eta), point)
@@ -1064,7 +1065,7 @@ mod measured {
         let mut outer = Tape::new(&ctx, &root);
         let r = (0..ROUNDS).map(|_| outer.draw(&[])).collect();
         let mut witness = cs.values.clone();
-        witness.resize(2 * WORDS, 0);
+        witness.resize(2 * TABLE, 0);
         let fixed = Fixed {
             shape: &hiding::EXIT,
             meta: verified.meta,
