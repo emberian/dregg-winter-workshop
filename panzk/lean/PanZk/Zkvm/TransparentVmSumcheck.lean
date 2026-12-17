@@ -534,6 +534,132 @@ theorem reduceRound_spec {s : St} (h : TransparentVmSpec.Inv S s) (d : Nat) {cla
       rintro v s8 _ ⟨hv, hc8, he8⟩
       exact ⟨hv, by rw [hc8, hc7, hc2, hc1], by rw [he8, he7, he2, he1]⟩
 
+/-! ## Rounds of any degree -/
+
+theorem All₂.of_index {α β : Type} {R : α → β → Prop} :
+    ∀ (gs : List α) (f : Nat → β), (∀ i (hi : i < gs.length), R gs[i] (f i)) →
+      All₂ R gs ((List.range gs.length).map f)
+  | [], _, _ => .nil
+  | g :: gs, f, h => by
+    rw [List.length_cons, List.range_succ_eq_map, List.map_cons, List.map_map]
+    exact .cons (h 0 (Nat.succ_pos _))
+      (All₂.of_index gs (fun i => f (i + 1)) fun i hi => h (i + 1) (Nat.succ_lt_succ hi))
+
+/-- **`recv n`**: the field values at the next `5 n` absorbed words. -/
+theorem recv_at {s : St} (h : TransparentVmSpec.Inv S s) (n : Nat) (hn : 0 < n) :
+    Spec S s (recv n) True (fun gs s' =>
+      HoldsL S s' gs ((List.range n).map fun k => extAt S 0 (s.cur.apos + 5 * k)) ∧ gs.length = n ∧
+      s'.cur.apos = s.cur.apos + 5 * n ∧ s'.cur.sblocks = s.cur.sblocks ∧ s'.cur.squeezing = false ∧
+      s'.epos = s.epos) := by
+  unfold recv
+  refine (Spec.mapM _ (List.range n) (fun k g s' => Holds S s' g (extAt S 0 (s.cur.apos + 5 * k)))
+    (fun k s' => s'.cur.apos = s.cur.apos + 5 * k ∧ s'.cur.sblocks = s.cur.sblocks ∧
+      (0 < k → s'.cur.squeezing = false) ∧ s'.epos = s.epos) (fun _ => True)
+    (fun i g s s' c hE hg => hg.mono hE) ?_ s h ⟨rfl, rfl, fun h0 => absurd h0 (Nat.lt_irrefl 0), rfl⟩).conseq
+    (by simp) ?_
+  · rintro k hk s1 h1 ⟨ha, hb, -, he⟩
+    refine (recv1_at h1).conseq Iff.rfl ?_
+    rintro g s2 _ ⟨hg, ha2, hb2, hq2, he2⟩
+    exact ⟨by rw [← ha]; exact hg, by rw [ha2, ha]; omega, hb2.trans hb, fun _ => hq2, he2.trans he⟩
+  · rintro gs s' _ ⟨hl, hP, ha, hb, hq, he⟩
+    rw [List.length_range] at hl ha
+    exact ⟨hl ▸ All₂.of_index gs _ hP, hl, ha, hb, hq (by rw [List.length_range]; exact hn), he⟩
+
+/-- The message of round `i`: `d` field values from absorbed word `a + 5 d i`. -/
+def rndMsg (S : Streams) (a d i : Nat) : List BinExt320 :=
+  (List.range d).map fun k => extAt S 0 (a + 5 * d * i + 5 * k)
+
+/-- The claim after `i` rounds of degree `d`. -/
+def rndClaim (S : Streams) (a b d : Nat) (x : BinExt320) : Nat → BinExt320
+  | 0 => x
+  | i + 1 => rrVal d (rndClaim S a b d x i) (rndMsg S a d i) (roundCh S b i)
+
+/-- **`verifyRounds`.** From a position with `a` absorbed words and `b`
+drawn-from calls, `vars` rounds of degree `d ≥ 1` on a claim register holding
+`x` check nothing and return the challenges and the reduced claim. -/
+theorem verifyRounds_spec {s : St} (h : TransparentVmSpec.Inv S s) {claim : V} {x : BinExt320}
+    (hc : Holds S s claim x) (vars d : Nat) (hd : 0 < d) :
+    Spec S s (TransparentVm.verifyRounds claim vars d) True (fun r s' =>
+      HoldsL S s' r.1 ((List.range vars).map (roundCh S s.cur.sblocks)) ∧
+      Holds S s' r.2 (rndClaim S s.cur.apos s.cur.sblocks d x vars) ∧
+      s'.cur.apos = s.cur.apos + 5 * d * vars ∧ s'.cur.sblocks = s.cur.sblocks + vars ∧
+      (0 < vars → s'.cur.squeezing = true) ∧ (vars = 0 → s'.cur = s.cur) ∧ s'.epos = s.epos) := by
+  unfold TransparentVm.verifyRounds
+  refine Spec.bindT ((Spec.forIn _ (List.range vars) (fun i g s' =>
+      Holds S s' g.1 (rndClaim S s.cur.apos s.cur.sblocks d x i) ∧
+      HoldsL S s' g.2 ((List.range i).map (roundCh S s.cur.sblocks)) ∧
+      s'.cur.apos = s.cur.apos + 5 * d * i ∧ s'.cur.sblocks = s.cur.sblocks + i ∧
+      (0 < i → s'.cur.squeezing = true) ∧ (i = 0 → s'.cur = s.cur) ∧ s'.epos = s.epos)
+    (fun _ => True) ?step (claim, []) s h
+    ⟨hc, All₂.nil, rfl, rfl, fun h0 => absurd h0 (Nat.lt_irrefl 0), fun _ => rfl, rfl⟩).conseq
+    (by simp) fun _ _ _ hq => hq) ?fin
+  case fin =>
+    rintro ⟨cl, pt⟩ s1 hE hI
+    rw [List.length_range] at hI
+    exact Spec.pure hE.inv _ ⟨hI.2.1, hI.1, hI.2.2⟩
+  case step =>
+    rintro i hi ⟨cl, pt⟩ s1 h1 ⟨hcl, hpt, ha, hb, -, -, he⟩
+    refine Spec.bindT (recv_at h1 d hd) ?_
+    rintro msg s2 hE2 ⟨hmsg, hml, ha2, hb2, hq2, he2⟩
+    refine Spec.bindT (challenge_at hE2.inv hq2) ?_
+    rintro r s3 hE3 ⟨hr, ha3, hb3, hq3, he3⟩
+    refine Spec.bindT (reduceRound_spec hE3.inv d ((hcl.mono hE2).mono hE3) (HoldsL.mono hE3 hmsg) hml hd hr) ?_
+    rintro cl' s4 hE4 ⟨hcl', hc4, he4⟩
+    refine Spec.pure hE4.inv _ ⟨(cl', pt ++ [r]), rfl, ?_, ?_, ?_, ?_, fun _ => by rw [hc4, hq3],
+      fun h0 => absurd h0 (Nat.succ_ne_zero i), by rw [he4, he3, he2, he]⟩
+    · have e : rndClaim S s.cur.apos s.cur.sblocks d x (i + 1) =
+          rrVal d (rndClaim S s.cur.apos s.cur.sblocks d x i)
+            ((List.range d).map fun k => extAt S 0 (s1.cur.apos + 5 * k)) (extAt S 1 (17 * s2.cur.sblocks)) := by
+        rw [rndClaim, rndMsg, roundCh, hb2, hb, ha]
+      rw [e]; exact hcl'
+    · have hpt4 := ((HoldsL.mono hE2 hpt |> HoldsL.mono hE3) |> HoldsL.mono hE4)
+      rw [List.range_succ, List.map_append]
+      refine All₂.snoc hpt4 ?_
+      show Holds S s4 r (extAt S 1 (17 * (s.cur.sblocks + i)))
+      rw [← hb, ← hb2]; exact hr.mono hE4
+    · rw [hc4, ha3, ha2, ha, Nat.mul_succ]; omega
+    · rw [hc4, hb3, hb2, hb]; omega
+
+theorem rounds_snoc (d : Nat) (ch : Nat → BinExt320) :
+    ∀ (l : List (List BinExt320)) (pos : Nat) (claim : BinExt320) (m : List BinExt320),
+      Sumcheck.rounds node BinExt320.inv d ch pos claim (l ++ [m]) =
+        (Sumcheck.rounds node BinExt320.inv d ch pos claim l).bind fun c =>
+          Sumcheck.reduceRound node BinExt320.inv c m d (ch (pos + l.length))
+  | [], pos, claim, m => by
+    show (Sumcheck.reduceRound node BinExt320.inv claim m d (ch pos)).bind (fun next => some next) =
+      Sumcheck.reduceRound node BinExt320.inv claim m d (ch pos)
+    cases Sumcheck.reduceRound node BinExt320.inv claim m d (ch pos) <;> rfl
+  | m0 :: l, pos, claim, m => by
+    show (Sumcheck.reduceRound node BinExt320.inv claim m0 d (ch pos)).bind
+        (fun next => Sumcheck.rounds node BinExt320.inv d ch (pos + 1) next (l ++ [m])) =
+      ((Sumcheck.reduceRound node BinExt320.inv claim m0 d (ch pos)).bind fun next =>
+        Sumcheck.rounds node BinExt320.inv d ch (pos + 1) next l).bind _
+    cases Sumcheck.reduceRound node BinExt320.inv claim m0 d (ch pos) with
+    | none => rfl
+    | some next =>
+      simp only [Option.bind_some]
+      rw [rounds_snoc d ch l (pos + 1) next m, List.length_cons,
+        show pos + 1 + l.length = pos + (l.length + 1) by omega]
+
+/-- **The registers of `verifyRounds` hold `Sumcheck.verifyRounds`** (Rust
+`hidden::verify_rounds` in the transparent mode) on the messages `rndMsg` and
+the challenges `roundCh`, for a degree `1 ≤ d < 2 ^ 64`. -/
+theorem rounds_model (a b d : Nat) (hd : 0 < d) (hd64 : d < 2 ^ 64) (x : BinExt320) (vars : Nat) :
+    Sumcheck.verifyRounds node BinExt320.inv x ((List.range vars).map (rndMsg S a d)) vars d (roundCh S b) 0 =
+      some ((List.range vars).map (roundCh S b), rndClaim S a b d x vars) := by
+  have hq : ∀ n, Sumcheck.rounds node BinExt320.inv d (roundCh S b) 0 x ((List.range n).map (rndMsg S a d)) =
+      some (rndClaim S a b d x n) := by
+    intro n
+    induction n with
+    | zero => rfl
+    | succ n ih =>
+      rw [List.range_succ, List.map_append, List.map_singleton, rounds_snoc, ih]
+      simp only [Option.bind_some, List.length_map, List.length_range, Nat.zero_add]
+      rw [reduceRound_model d hd hd64 _ _ (by simp [rndMsg]) _]
+      rfl
+  simp [Sumcheck.verifyRounds, hq]
+
 #assert_std_axioms verifyQuadRounds_spec quadRounds_model eqEval_spec reduceRound_model reduceRound_spec
+  verifyRounds_spec rounds_model
 
 end PanZk.Zkvm.TransparentVmSumcheck
