@@ -1,6 +1,7 @@
 import Dsig.Sidecar.Bits
 import Dsig.Sidecar.Expr
 import Dsig.Bls12381.SmulChain
+import Dsig.Bls12381.Endo
 import Dsig.Bls12381.Roots
 import Dsig.Bls12381.Pairing
 
@@ -17,11 +18,14 @@ copy takes one 48-byte ZCash-compressed key and establishes:
   `x < p`;
 * a committed `y` with `y² = x³ + 4` whose ZCash sign is bit 381 (`s`): the prover commits the
   bits of `t ≤ (p - 1) / 2` and `y = t - 2 s t`, so `y = t` or `y = -t`, and `t ≠ 0` because
-  `y ≠ 0` (the first doubling's inverse witness);
-* `[r] P = O` for `P = (x, y)`, by double-and-add from the top bit of `r` (`smul_eq_foldl`): 254
-  doublings and 132 chord additions with committed slopes and inverse witnesses
-  (`tangent_eq`, `chord_eq`), and the last addition `[r - 1] P + P` with equal `x` and opposite
-  `y` (`cancel_eq`);
+  `y ≠ 0` (on `E1`, the first doubling's slope `l (2 y) = 3 x²` rules out `y = 0`);
+* the `G1` test `[xAbs] ([xAbs] P) = -endo P = (β x, -y)` for `P = (x, y)`
+  (`Dsig.Bls12381.EndoTest`): two ladders by `xAbs` (`smul_of_steps`), each 63 doublings and 5
+  chord additions from the top bit, the second from the first one's end. A doubling commits its
+  slope and result (`tangent_eq_of_ne`; `y + y ≠ 0` because the point is on `E1`, which
+  `tangent_onCurve` and `chord_onCurve` carry along the ladder), an addition also an inverse of
+  `x_P - x_D` (`chord_eq`). `Dsig.Bls12381.EndoG1` (proved in `DsigReal.Bls12381Group`) turns the
+  test into `[r] P = O`;
 * the running sum `(f, X, Y)`, read as `rep f X Y = (if f = 1 then O else (X, Y))`: the sum in
   plus `P` is computed in all four cases of `Pt.add` (the sum in is `O`; chord; tangent when the
   sum in is `P`; `O` when it is `-P`), chosen by committed one-hot case bits (`f_in`, chord,
@@ -31,8 +35,8 @@ copy takes one 48-byte ZCash-compressed key and establishes:
 Every check is a zero check over the committed input (`Dsig.Sidecar.Expr`), of degree at most
 two, so the compiled circuit has one layer.
 
-`keyCopy_sound`: on every input on which `circuit` holds, the key bits decode (`decodeG1`) to a
-point `P ≠ O` of `G1`, and the running sum out is the running sum in, plus `P` when the
+`keyCopy_sound`: given `EndoG1`, on every input on which `circuit` holds, the key bits decode
+(`decodeG1`) to a point `P ≠ O` of `G1`, and the running sum out is the running sum in, plus `P` when the
 inclusion bit is one (`gated`). `keyBatch_sound`: for `n ≥ 1` stacked copies with every copy's
 one pinned, copy 0's sum in pinned to `(1, 0, 0)` and each copy's sum in equal to the previous
 copy's sum out, every key decodes to a point of `G1` other than `O`, and the keys of the copies
@@ -55,7 +59,7 @@ out: the hypotheses `keys.mapM decodeG1 = some pks` and `∀ P ∈ pks, P ≠ O 
 | `407 .. 786` | the bits of `t` |
 | `787 .. 1169` | `x < p`: the bits of `p - 1 - x`, two carries |
 | `1170 .. 1551` | `t < (p + 1) / 2`: the bits of `(p - 1) / 2 - t`, two carries |
-| `1552 + 8 j ..` | step `j < 254` of `[r] P`: slope, inverse, `x`, `y` of the doubling, then of the addition (`inSize = 3584`) |
+| `stepBase j ..` | step `j < 126` of the two ladders: slope, `x`, `y` of the doubling, then, on a set bit of `xAbs`, slope, inverse, `x`, `y` of the addition (`stepBase 0 = 1552`, `inSize = stepBase 126 = 1970`) |
 
 `pubBits` are slots `1 .. 385` (`N`, then `b`); `linkRange` is empty (no binary-side link).
 -/
@@ -116,44 +120,58 @@ def tBits : List Nat := slots 407 380
 def ltX : LtWit := ⟨787, 381⟩
 def ltT : LtWit := ⟨1170, 380⟩
 
-/-- The steps of double-and-add below the top bit of `r` (`r.log2`). -/
-def nSteps : Nat := 254
-def stepBase (j : Nat) : Nat := 1552 + 8 * j
-def inSize : Nat := 1552 + 8 * nSteps
+/-- The steps of one ladder by `xAbs`, below its top bit (`xAbs.log2`). -/
+def ladder : Nat := 63
 
-/-- Bit `j` of `r` below its top bit, most significant first. -/
-def rb (j : Nat) : Bool := r.testBit (nSteps - 1 - j)
+/-- The steps of both ladders. -/
+def nSteps : Nat := ladder + ladder
+
+/-- Whether step `j` adds: bit `j mod 63` of `xAbs` below its top bit, most significant first. -/
+def zb (j : Nat) : Bool := xAbs.testBit (ladder - 1 - j % ladder)
+
+/-- The first slot of step `j`: a doubling takes three slots, an addition four more. -/
+def stepBase : Nat → Nat
+  | 0 => 1552
+  | j + 1 => stepBase j + if zb j then 7 else 3
+
+def inSize : Nat := stepBase nSteps
 
 /-- The slots of the point after `m` steps. -/
 def ptX : Nat → Nat
   | 0 => xS
-  | j + 1 => if rb j then stepBase j + 6 else stepBase j + 2
+  | j + 1 => if zb j then stepBase j + 5 else stepBase j + 1
 def ptY : Nat → Nat
   | 0 => yS
-  | j + 1 => if rb j then stepBase j + 7 else stepBase j + 3
+  | j + 1 => if zb j then stepBase j + 6 else stepBase j + 2
+
+/-- The step at which step `j`'s ladder starts, whose point it adds: `P` for the first ladder,
+`[xAbs] P` for the second. -/
+def start (j : Nat) : Nat := if j < ladder then 0 else ladder
 
 /-! ## Residuals -/
 
 def v (s : Nat) : Ex := .var s
 
-/-- Doubling at step `j`: slope `l`, inverse `i` of `2 y`, result `(x3, y3)`. -/
+/-- Doubling at step `j`: slope `l` with `l (2 y) = 3 x²`, result `(x3, y3)`. -/
 def dblRes (j : Nat) : List Ex :=
   let xq := v (ptX j)
   let yq := v (ptY j)
   let b := stepBase j
-  [(yq + yq) * v (b + 1) - 1, v b * (yq + yq) - 3 * (xq * xq),
-    v (b + 2) - (v b * v b - xq - xq), v (b + 3) - (v b * (xq - v (b + 2)) - yq)]
+  [v b * (yq + yq) - 3 * (xq * xq), v (b + 1) - (v b * v b - xq - xq),
+    v (b + 2) - (v b * (xq - v (b + 1)) - yq)]
 
-/-- Adding `P` to step `j`'s doubling: slope, inverse of `x - x_D`, result. -/
+/-- Adding the ladder's start to step `j`'s doubling: slope, inverse of `x_B - x_D`, result. -/
 def addRes (j : Nat) : List Ex :=
-  let xd := v (stepBase j + 2)
-  let yd := v (stepBase j + 3)
-  let b := stepBase j + 4
-  [(v xS - xd) * v (b + 1) - 1, v b * (v xS - xd) - (v yS - yd),
-    v (b + 2) - (v b * v b - xd - v xS), v (b + 3) - (v b * (xd - v (b + 2)) - yd)]
+  let xd := v (stepBase j + 1)
+  let yd := v (stepBase j + 2)
+  let xb := v (ptX (start j))
+  let yb := v (ptY (start j))
+  let b := stepBase j + 3
+  [(xb - xd) * v (b + 1) - 1, v b * (xb - xd) - (yb - yd),
+    v (b + 2) - (v b * v b - xd - xb), v (b + 3) - (v b * (xd - v (b + 2)) - yd)]
 
-/-- The last step's doubling is `-P`. -/
-def cancelRes : List Ex := [v (stepBase (nSteps - 1) + 2) - v xS, v (stepBase (nSteps - 1) + 3) + v yS]
+/-- The second ladder ends at `-endo P = (β x, -y)`. -/
+def endoRes : List Ex := [v (ptX nSteps) - .const beta.val * v xS, v (ptY nSteps) + v yS]
 
 /-- `x² `, the curve, and `y = t - 2 s t`. -/
 def decodeRes : List Ex :=
@@ -197,11 +215,11 @@ def packGs : List G := [pack xBits xS, pack tBits tS]
 def ltGs : List G := ltGadgets xBits ltX p ++ ltGadgets tBits ltT ((p + 1) / 2)
 
 def stepGs : List G := (List.range nSteps).flatMap fun j =>
-  zeroGadget (dblRes j) :: (if rb j && j + 1 < nSteps then [zeroGadget (addRes j)] else [])
+  zeroGadget (dblRes j) :: (if zb j then [zeroGadget (addRes j)] else [])
 
 def gadgets : List G :=
   bitSlots.map Gadget.bool ++ flagGs ++ packGs ++ ltGs ++ [zeroGadget decodeRes, zeroGadget sumRes] ++
-    stepGs ++ [zeroGadget cancelRes]
+    stepGs ++ [zeroGadget endoRes]
 
 /-- No selections. -/
 def noBit (_ _ : Nat) : Nat := 0
@@ -236,70 +254,135 @@ theorem res {es : List Ex} (hg : (zeroGadget es : G).Sem noBit input) {e : Ex} (
     Ex.ev input e = 0 :=
   zeroGadget_sound hg e he
 
-theorem dbl_step {j : Nat} (hg : (zeroGadget (dblRes j) : G).Sem noBit input) :
-    Pt.add (.aff (input (ptX j)) (input (ptY j))) (.aff (input (ptX j)) (input (ptY j))) =
-      .aff (input (stepBase j + 2)) (input (stepBase j + 3)) := by
+/-- The point after `m` steps. -/
+def pt (input : Nat → Fp) (m : Nat) : Pt Fp := .aff (input (ptX m)) (input (ptY m))
+
+/-- On `E1`, a slope with `l (y + y) = 3 x²` has `y + y ≠ 0`: else `y = 0`, `x = 0`, and `0 = 4`. -/
+theorem y_add_ne {x y l : Fp} (hc : Pt.OnCurve b1 (.aff x y)) (hl : l * (y + y) = 3 * (x * x)) :
+    y + y ≠ 0 := by
+  intro h
+  have hy : y = 0 := by
+    rcases Fp.mul_eq_zero' (show 2 * y = 0 by grind) with h2 | h2
+    · exact absurd h2 Fp.two_ne_zero
+    · exact h2
+  have hx : x = 0 := by
+    rcases Fp.mul_eq_zero' (show 3 * (x * x) = 0 by rw [← hl, h]; grind) with h3 | h3
+    · exact absurd h3 (by decide)
+    · rcases Fp.mul_eq_zero' h3 with h4 | h4 <;> exact h4
+  simp only [Pt.OnCurve, hx, hy, b1] at hc
+  exact absurd hc (by decide)
+
+theorem dbl_step {j : Nat} (hg : (zeroGadget (dblRes j) : G).Sem noBit input)
+    (hc : Pt.OnCurve b1 (pt input j)) :
+    Pt.add (pt input j) (pt input j) = .aff (input (stepBase j + 1)) (input (stepBase j + 2)) ∧
+      Pt.OnCurve b1 (.aff (input (stepBase j + 1)) (input (stepBase j + 2))) := by
   have h1 := res hg (List.mem_cons_self ..)
   have h2 := res hg (List.mem_cons_of_mem _ (List.mem_cons_self ..))
   have h3 := res hg (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_self ..)))
-  have h4 := res hg (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _
-    (List.mem_cons_self ..))))
-  simp only [Ex.ev_add, Ex.ev_sub, Ex.ev_mul, Ex.ev_one, ev_v, ev_three] at h1 h2 h3 h4
-  exact Pt.tangent_eq Fp.invLaw (i := input (stepBase j + 1)) (l := input (stepBase j))
-    (by grind) (by grind) (by grind) (by grind)
+  simp only [Ex.ev_add, Ex.ev_sub, Ex.ev_mul, ev_v, ev_three] at h1 h2 h3
+  have hl : input (stepBase j) * (input (ptY j) + input (ptY j)) =
+      3 * (input (ptX j) * input (ptX j)) := by grind
+  exact ⟨Pt.tangent_eq_of_ne Fp.invLaw (y_add_ne hc hl) hl (by grind) (by grind),
+    Pt.tangent_onCurve hc hl (by grind) (by grind)⟩
 
-theorem add_step {j : Nat} (hg : (zeroGadget (addRes j) : G).Sem noBit input) :
-    Pt.add (.aff (input (stepBase j + 2)) (input (stepBase j + 3))) (.aff (input xS) (input yS)) =
-      .aff (input (stepBase j + 6)) (input (stepBase j + 7)) := by
+theorem add_step {j : Nat} (hg : (zeroGadget (addRes j) : G).Sem noBit input)
+    (hd : Pt.OnCurve b1 (.aff (input (stepBase j + 1)) (input (stepBase j + 2))))
+    (hb : Pt.OnCurve b1 (pt input (start j))) :
+    Pt.add (.aff (input (stepBase j + 1)) (input (stepBase j + 2))) (pt input (start j)) =
+      .aff (input (stepBase j + 5)) (input (stepBase j + 6)) ∧
+      Pt.OnCurve b1 (.aff (input (stepBase j + 5)) (input (stepBase j + 6))) := by
   have h1 := res hg (List.mem_cons_self ..)
   have h2 := res hg (List.mem_cons_of_mem _ (List.mem_cons_self ..))
   have h3 := res hg (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_self ..)))
   have h4 := res hg (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _
     (List.mem_cons_self ..))))
   simp only [Ex.ev_sub, Ex.ev_mul, Ex.ev_one, ev_v] at h1 h2 h3 h4
-  exact Pt.chord_eq Fp.invLaw (i := input (stepBase j + 4 + 1)) (l := input (stepBase j + 4))
-    (by grind) (by grind) (by grind) (by grind)
+  have hi : (input (ptX (start j)) - input (stepBase j + 1)) * input (stepBase j + 3 + 1) = 1 := by
+    grind
+  have hl : input (stepBase j + 3) * (input (ptX (start j)) - input (stepBase j + 1)) =
+      input (ptY (start j)) - input (stepBase j + 2) := by grind
+  exact ⟨Pt.chord_eq Fp.invLaw hi hl (by grind) (by grind),
+    Pt.chord_onCurve hd hb hi hl (by grind) (by grind)⟩
 
-/-- The points after each step of the chain are the double-and-add prefixes. -/
-theorem chain_prefix (hd : ∀ j, j < nSteps → (zeroGadget (dblRes j) : G).Sem noBit input)
-    (ha : ∀ j, j + 1 < nSteps → rb j = true → (zeroGadget (addRes j) : G).Sem noBit input) :
-    ∀ m, m < nSteps → ((List.range m).map rb).foldl (Pt.dblAdd (.aff (input xS) (input yS)))
-      (.aff (input xS) (input yS)) = .aff (input (ptX m)) (input (ptY m))
-  | 0, _ => rfl
-  | m + 1, hm => by
-    rw [List.range_succ, List.map_append, List.map_singleton, List.foldl_append,
-      chain_prefix hd ha m (by omega), List.foldl_cons, List.foldl_nil, Pt.dblAdd]
-    dsimp only
-    rw [dbl_step (hd m (by omega))]
-    cases hb : rb m
-    · simp [ptX, ptY, hb]
-    · simp only [ite_true, ptX, ptY, hb]
-      exact add_step (ha m hm hb)
+/-- One step of the ladders: the point after step `j` is one double-and-add step from the point
+before it, adding the ladder's start on a set bit, and it is on `E1`. -/
+theorem step_ok {j : Nat} (hd : (zeroGadget (dblRes j) : G).Sem noBit input)
+    (ha : zb j = true → (zeroGadget (addRes j) : G).Sem noBit input)
+    (hc : Pt.OnCurve b1 (pt input j)) (hb : Pt.OnCurve b1 (pt input (start j))) :
+    pt input (j + 1) = Pt.dblAdd (pt input (start j)) (pt input j) (zb j) ∧
+      Pt.OnCurve b1 (pt input (j + 1)) := by
+  obtain ⟨e1, c1⟩ := dbl_step hd hc
+  unfold Pt.dblAdd
+  dsimp only
+  rw [e1]
+  cases hz : zb j
+  · simp only [pt, ptX, ptY, hz, Bool.false_eq_true, ↓reduceIte]
+    exact ⟨trivial, c1⟩
+  · obtain ⟨e2, c2⟩ := add_step (ha hz) c1 hb
+    simp only [pt, ptX, ptY, hz, ↓reduceIte]
+    exact ⟨e2.symm, c2⟩
 
-theorem log2_r : r.log2 = nSteps :=
+theorem log2_xAbs : xAbs.log2 = ladder :=
   (Nat.log2_eq_iff (by decide)).2 ⟨by decide, by decide⟩
 
-theorem rb_last : rb (nSteps - 1) = true := by decide
+/-- **One ladder.** From a start `s` (`0` or `63`) on `E1`, the 63 steps after it compute
+`[xAbs]` of the start's point, on `E1`. -/
+theorem ladder_ok (hd : ∀ j, j < nSteps → (zeroGadget (dblRes j) : G).Sem noBit input)
+    (ha : ∀ j, j < nSteps → zb j = true → (zeroGadget (addRes j) : G).Sem noBit input)
+    {s : Nat} (hs : s = 0 ∨ s = ladder) (hc : Pt.OnCurve b1 (pt input s)) :
+    Pt.smul xAbs (pt input s) = pt input (s + ladder) ∧ Pt.OnCurve b1 (pt input (s + ladder)) := by
+  have hst : ∀ m, m < ladder → start (s + m) = s := by
+    intro m hm
+    rcases hs with rfl | rfl
+    · simp only [start]; rw [ite_eq_left (by omega)]
+    · simp only [start]; rw [ite_eq_right (by omega)]
+  have hlt : ∀ m, m < ladder → s + m < nSteps := by
+    intro m hm; rcases hs with rfl | rfl <;> simp only [nSteps, ladder] at hm ⊢ <;> omega
+  have hz : ∀ m, m < ladder → zb (s + m) = xAbs.testBit (xAbs.log2 - 1 - m) := by
+    intro m hm
+    rw [log2_xAbs, zb]
+    congr 2
+    rcases hs with rfl | rfl
+    · rw [Nat.zero_add, Nat.mod_eq_of_lt hm]
+    · rw [Nat.add_mod_left, Nat.mod_eq_of_lt hm]
+  have step : ∀ m, m < ladder → Pt.OnCurve b1 (pt input (s + m)) →
+      pt input (s + m + 1) = Pt.dblAdd (pt input s) (pt input (s + m)) (zb (s + m)) ∧
+        Pt.OnCurve b1 (pt input (s + (m + 1))) := by
+    intro m hm hcm
+    have := step_ok (hd _ (hlt m hm)) (ha _ (hlt m hm)) hcm (by rw [hst m hm]; exact hc)
+    rw [hst m hm] at this
+    exact this
+  have on : ∀ m, m ≤ ladder → Pt.OnCurve b1 (pt input (s + m)) := by
+    intro m
+    induction m with
+    | zero => intro _; exact hc
+    | succ m ih => intro hm; exact (step m (by omega) (ih (by omega))).2
+  refine ⟨?_, on ladder (Nat.le_refl _)⟩
+  have e := Pt.smul_of_steps (pt input s) (k := xAbs) (by decide) (fun m => pt input (s + m)) rfl
+    (fun j hj => by
+      rw [log2_xAbs] at hj
+      rw [← hz j hj]
+      exact (step j hj (on j (by omega))).1)
+  rw [e, log2_xAbs]
 
-/-- **`[r] P = O`** from the chain's checks. -/
-theorem smul_r (hd : ∀ j, j < nSteps → (zeroGadget (dblRes j) : G).Sem noBit input)
-    (ha : ∀ j, j + 1 < nSteps → rb j = true → (zeroGadget (addRes j) : G).Sem noBit input)
-    (hc : (zeroGadget cancelRes : G).Sem noBit input) :
-    Pt.smul r (.aff (input xS) (input yS)) = .inf := by
-  rw [Pt.smul_eq_foldl _ (by decide), log2_r]
-  have hm : (Pt.msbBits r nSteps) = (List.range (nSteps - 1)).map rb ++ [rb (nSteps - 1)] := by
-    rw [show Pt.msbBits r nSteps = (List.range (253 + 1)).map rb from rfl, List.range_succ,
-      List.map_append, List.map_singleton]
-    rfl
-  rw [hm, List.foldl_append, chain_prefix hd ha (nSteps - 1) (by decide), List.foldl_cons,
-    List.foldl_nil, rb_last, Pt.dblAdd]
-  dsimp only
-  rw [dbl_step (hd (nSteps - 1) (by decide))]
-  simp only [↓reduceIte]
-  have h1 := res hc (List.mem_cons_self ..)
-  have h2 := res hc (List.mem_cons_of_mem _ (List.mem_cons_self ..))
-  simp only [Ex.ev_add, Ex.ev_sub, ev_v] at h1 h2
-  exact Pt.cancel_eq (by grind) (by grind)
+/-- **The `G1` test** from the ladders' checks: `[xAbs] ([xAbs] P) = -endo P` for the key's
+point `P = (x, y)` on `E1`. -/
+theorem endo_test (hd : ∀ j, j < nSteps → (zeroGadget (dblRes j) : G).Sem noBit input)
+    (ha : ∀ j, j < nSteps → zb j = true → (zeroGadget (addRes j) : G).Sem noBit input)
+    (he : (zeroGadget endoRes : G).Sem noBit input)
+    (hc : Pt.OnCurve b1 (.aff (input xS) (input yS))) :
+    EndoTest (.aff (input xS) (input yS)) := by
+  obtain ⟨e1, c1⟩ := ladder_ok hd ha (s := 0) (Or.inl rfl) hc
+  obtain ⟨e2, -⟩ := ladder_ok hd ha (s := ladder) (Or.inr rfl) (by rw [Nat.zero_add] at c1; exact c1)
+  have h1 := res he (List.mem_cons_self ..)
+  have h2 := res he (List.mem_cons_of_mem _ (List.mem_cons_self ..))
+  simp only [Ex.ev_add, Ex.ev_sub, Ex.ev_mul, Ex.ev_const, ev_v, nSteps] at h1 h2
+  rw [Fin.ofNat_val_eq_self] at h1
+  unfold EndoTest
+  rw [show Pt.aff (input xS) (input yS) = pt input 0 from rfl, e1, Nat.zero_add, e2]
+  simp only [pt, endo, Pt.neg]
+  rw [show ptX 0 = xS from rfl, show ptY 0 = yS from rfl]
+  congr 1 <;> grind
 
 /-- The four cases of the running sum. -/
 theorem onehot {a b c d : Fp} (ha : a = 0 ∨ a = 1) (hb : b = 0 ∨ b = 1) (hc : c = 0 ∨ c = 1)
@@ -419,11 +502,11 @@ theorem mem_sum : (zeroGadget sumRes : G) ∈ gadgets := by
 theorem mem_dbl {j : Nat} (hj : j < nSteps) : (zeroGadget (dblRes j) : G) ∈ gadgets := by
   simp only [gadgets, List.mem_append]
   exact Or.inl (Or.inr (List.mem_flatMap.2 ⟨j, List.mem_range.2 hj, List.mem_cons_self ..⟩))
-theorem mem_add {j : Nat} (hj : j + 1 < nSteps) (hb : rb j = true) : (zeroGadget (addRes j) : G) ∈ gadgets := by
+theorem mem_add {j : Nat} (hj : j < nSteps) (hb : zb j = true) : (zeroGadget (addRes j) : G) ∈ gadgets := by
   simp only [gadgets, List.mem_append]
-  refine Or.inl (Or.inr (List.mem_flatMap.2 ⟨j, List.mem_range.2 (by omega), List.mem_cons_of_mem _ ?_⟩))
-  simp [hb, hj]
-theorem mem_cancel : (zeroGadget cancelRes : G) ∈ gadgets := by
+  refine Or.inl (Or.inr (List.mem_flatMap.2 ⟨j, List.mem_range.2 hj, List.mem_cons_of_mem _ ?_⟩))
+  simp [hb]
+theorem mem_endo : (zeroGadget endoRes : G) ∈ gadgets := by
   simp only [gadgets, List.mem_append]; exact Or.inr (List.mem_singleton_self _)
 
 theorem one_val : (1 : Fp).val = 1 := by decide
@@ -433,25 +516,19 @@ theorem val_le_one {x : Fp} (h : x = 0 ∨ x = 1) : x.val ≤ 1 := by
   · simp
   · simp [one_val]
 
-theorem y_ne_zero {y i : Fp} (h : (y + y) * i - 1 = 0) : y ≠ 0 := by
-  have h1 : (y + y) * i = 1 := by grind
-  intro hy
-  rw [hy, Fin.add_zero, Fin.zero_mul] at h1
-  exact absurd h1 (by decide)
-
 theorem xBits_length : xBits.length = 381 := by simp [xBits, slots]
 
 /-- What one copy establishes, in the terms of `decodeG1`'s hypotheses: the key bits `N` read
 as an integer have the compression flag set and the infinity flag clear, their low 381 bits are
-`x`, `y² = x³ + 4` and `y`'s sign is bit 381; `[r] (x, y) = O`; the running sum out is the sum in,
-plus `(x, y)` when the inclusion bit (a bit) is one. -/
+`x`, `y² = x³ + 4` and `y`'s sign is bit 381; `(x, y)` passes the `G1` test `EndoTest`; the
+running sum out is the sum in, plus `(x, y)` when the inclusion bit (a bit) is one. -/
 theorem copy_facts (h : circuit.Holds input) :
     bitsVal input keySlots < 2 ^ 384 ∧ (bitsVal input keySlots).testBit 383 = true ∧
       (bitsVal input keySlots).testBit 382 = false ∧
       bitsVal input keySlots % 2 ^ 381 = (input xS).val ∧
       input yS * input yS = input xS * input xS * input xS + b1 ∧
       Fp.lexLarge (input yS) = (bitsVal input keySlots).testBit 381 ∧
-      Pt.smul r (.aff (input xS) (input yS)) = .inf ∧
+      EndoTest (.aff (input xS) (input yS)) ∧
       (input incl = 0 ∨ input incl = 1) ∧
       chainOut input = gated (input incl) (chainIn input) (.aff (input xS) (input yS)) := by
   have mem : ∀ g, g ∈ gadgets → g.Sem noBit input := compile_sound noBit gadgets inSize _ _ input h
@@ -506,14 +583,18 @@ theorem copy_facts (h : circuit.Holds input) :
   simp only [Ex.ev_add, Ex.ev_sub, Ex.ev_mul, ev_v, ev_two, ev_four] at d1 d2 d3
   have hxx : input xxS = input xS * input xS := by grind
   have hd : ∀ j, j < nSteps → (zeroGadget (dblRes j) : G).Sem noBit input := fun j hj => mem _ (mem_dbl hj)
-  have ha : ∀ j, j + 1 < nSteps → rb j = true → (zeroGadget (addRes j) : G).Sem noBit input :=
+  have ha : ∀ j, j < nSteps → zb j = true → (zeroGadget (addRes j) : G).Sem noBit input :=
     fun j hj hb => mem _ (mem_add hj hb)
-  -- `y ≠ 0`: the first doubling's inverse witness
+  have hcurve : Pt.OnCurve b1 (.aff (input xS) (input yS)) := by
+    simp only [Pt.OnCurve, b1]; grind
+  -- `y ≠ 0`: the first doubling's slope, on `E1`
   have hy0 : input yS ≠ 0 := by
     have e := res (hd 0 (by decide)) (List.mem_cons_self ..)
-    simp only [Ex.ev_add, Ex.ev_sub, Ex.ev_mul, Ex.ev_one, ev_v] at e
-    exact y_ne_zero e
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, smul_r hd ha (mem _ mem_cancel), hbF incl (by simp [bitSlots, pubSlots]),
+    simp only [Ex.ev_add, Ex.ev_sub, Ex.ev_mul, ev_v, ev_three] at e
+    have h2 := y_add_ne (l := input (stepBase 0)) hcurve (by simp only [ptX, ptY] at e; grind)
+    intro h; exact h2 (by rw [h]; grind)
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, endo_test hd ha (mem _ mem_endo) hcurve,
+    hbF incl (by simp [bitSlots, pubSlots]),
     sum_step (fun s hs => hbF s (by simp at hs; rcases hs with rfl | rfl | rfl | rfl | rfl <;>
       simp [bitSlots, pubSlots])) (mem _ mem_sum) hxx⟩
   · have := bitsVal_lt bK; rwa [show keySlots.length = 384 by simp [keySlots, xBits_length]] at this
@@ -565,18 +646,19 @@ theorem beNat_beBytes : ∀ k n : Nat, beNat (beBytes k n) = n % 256 ^ k
       show (2 : Nat) ^ 8 = 256 from rfl, Nat.mod_mod, Nat.mod_pow_succ]
     grind
 
-/-- **Soundness of one key copy.** On every input on which `circuit` holds, the public key
+/-- **Soundness of one key copy.** Given `EndoG1` (`DsigReal.Bls12381Group.endoG1` proves it),
+on every input on which `circuit` holds, the public key
 bytes (`keyBytes`, the 48 big-endian bytes of public slots `1 .. 384`) decode to a point
 `P ≠ O` of `G1`, the inclusion bit (slot 385) is a bit, and the running sum out (slots
 `389 .. 391`) is the running sum in (slots `386 .. 388`) plus `P` when the inclusion bit is one,
 and the running sum in when it is zero. -/
-theorem keyCopy_sound (h : circuit.Holds input) :
+theorem keyCopy_sound (hE : EndoG1) (h : circuit.Holds input) :
     ∃ P, decodeG1 (keyBytes input) = some P ∧ P ≠ .inf ∧ InG1 P ∧
       (input incl = 0 ∨ input incl = 1) ∧ chainOut input = gated (input incl) (chainIn input) P := by
   obtain ⟨hlt, hc, hi, hx, hy, hs, hr, hb, hsum⟩ := copy_facts h
   have hN : beNat (keyBytes input) = bitsVal input keySlots := by
     rw [keyBytes, beNat_beBytes, Nat.mod_eq_of_lt (by rw [p256_48]; exact hlt)]
-  refine ⟨.aff (input xS) (input yS), ?_, by simp, ⟨hy, hr⟩, hb, hsum⟩
+  refine ⟨.aff (input xS) (input yS), ?_, by simp, hE _ hy hr, hb, hsum⟩
   exact decodeG1_eq (by simp [keyBytes, beBytes_length]) (hN ▸ hc) (hN ▸ hi) (hN ▸ hx) hy (hN ▸ hs)
 
 /-- Copy `c`'s block of a stacked input. -/
@@ -586,7 +668,7 @@ theorem aggregate_snoc (pks : List (Pt Fp)) (P : Pt Fp) :
     aggregate (pks ++ [P]) = Pt.add (aggregate pks) P := by
   simp [aggregate, List.foldl_append]
 
-/-- **Soundness of a batch of keys.** `n ≥ 1` copies stacked in power-of-two blocks
+/-- **Soundness of a batch of keys.** Given `EndoG1`, `n ≥ 1` copies stacked in power-of-two blocks
 (`stack n circuit circuit.lgStride`), on an input on which the batch holds and
 
 * every copy's slot `0` is one (`hones`: discharged by the sidecar's linear claim pinning slot `0`
@@ -598,7 +680,7 @@ theorem aggregate_snoc (pks : List (Pt Fp)) (P : Pt Fp) :
 each up to that proof system's soundness error. Then every copy's key decodes to a point of
 `G1` other than `O`, and the keys of the copies whose inclusion bit is one, in order, decode to
 `pks` with `aggregate pks` the last copy's running sum out. -/
-theorem keyBatch_sound (n : Nat) (hn : 0 < n) (h : (stack n circuit circuit.lgStride).Holds input)
+theorem keyBatch_sound (hE : EndoG1) (n : Nat) (hn : 0 < n) (h : (stack n circuit circuit.lgStride).Holds input)
     (hones : ∀ i, i < n → input (stackIdx (circuit.lgStride 0) i 0) = 1)
     (hstart : chainIns.map (blk input 0) = [1, 0, 0])
     (hlink : ∀ c, 1 ≤ c → c < n → chainIns.map (blk input c) = chainOuts.map (blk input (c - 1))) :
@@ -628,7 +710,7 @@ theorem keyBatch_sound (n : Nat) (hn : 0 < n) (h : (stack n circuit circuit.lgSt
     | succ m ih =>
       intro hm
       obtain ⟨pks, e, hall, hagg⟩ := ih (by omega)
-      obtain ⟨P, hP, hne, hg, hb, hsum⟩ := keyCopy_sound (hc m (by omega))
+      obtain ⟨P, hP, hne, hg, hb, hsum⟩ := keyCopy_sound hE (hc m (by omega))
       have hT : T (m + 1) = gated (blk input m incl) (T m) P := by
         simp only [T, show m + 1 ≠ 0 by omega, ite_false, Nat.add_sub_cancel]
         rw [hsum, hin m (by omega)]
@@ -646,7 +728,7 @@ theorem keyBatch_sound (n : Nat) (hn : 0 < n) (h : (stack n circuit circuit.lgSt
           · rw [List.mem_singleton.1 hQ]; exact ⟨hne, hg⟩
         · rw [aggregate_snoc, hT, hagg]; simp [gated, hb]
   refine ⟨fun c hcn => ?_, ?_⟩
-  · obtain ⟨P, hP, hne, hg, -⟩ := keyCopy_sound (hc c hcn)
+  · obtain ⟨P, hP, hne, hg, -⟩ := keyCopy_sound hE (hc c hcn)
     exact ⟨P, hP, hne, hg⟩
   · obtain ⟨pks, e, hall, hagg⟩ := claim n (Nat.le_refl _)
     refine ⟨pks, e, hall, ?_⟩
@@ -661,13 +743,13 @@ end Sound
 def artifact : ByteArray := encode circuit
 
 #guard circuit.layers.length == 1
-#guard circuit.layers.map (fun l => (l.wires.length, l.checks.length)) == [(1, 3110)]
+#guard circuit.layers.map (fun l => (l.wires.length, l.checks.length)) == [(1, 1984)]
 #guard circuit.stride 0 == inSize
-#guard inSize == 3584
-#guard circuit.lgStride 0 == 12
+#guard inSize == 1970
+#guard circuit.lgStride 0 == 11
 #guard circuit.pubBits == (List.range 385).map (· + 1)
 #guard decide circuit.WF
-#guard artifact.size == 628728
-#guard fnv1a64 artifact == 12890535063424167702
+#guard artifact.size == 400224
+#guard fnv1a64 artifact == 2091946838304127335
 
 end Dsig.Sidecar.Bls.Key

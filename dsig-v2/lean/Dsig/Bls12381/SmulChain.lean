@@ -15,7 +15,10 @@ any field with an inverse (`InvLaw`), what such a chain is in the specification'
 * `tangent_eq`: a slope `l` with `l (y + y) = 3 x²` and an inverse witness `(y + y) i = 1` give
   `aff x y + aff x y = aff x3 y3` for `x3 = l² - 2 x`, `y3 = l (x - x3) - y`;
 * `chord_eq`: `l (x2 - x1) = y2 - y1` with `(x2 - x1) i = 1` give the chord sum;
-* `cancel_eq`: `x1 = x2` and `y1 + y2 = 0` give the identity.
+* `cancel_eq`: `x1 = x2` and `y1 + y2 = 0` give the identity;
+* `tangent_eq_of_ne`: the tangent step when `y + y ≠ 0` is known otherwise (on `E1` it follows
+  from the curve equation, so a circuit needs no inverse witness for a doubling);
+* `tangent_onCurve`, `chord_onCurve`: both steps keep a point on `y² = x³ + b`.
 
 The inverse witness is what makes each step the specification's step: it shows the
 denominator is not zero, so `Pt.add` takes the branch whose slope the circuit committed, and
@@ -124,16 +127,22 @@ theorem slope_eq (hF : InvLaw F) {l d n : F} (hd : d ≠ 0) (h : l * d = n) :
   rw [← h]
   grind
 
-/-- **Tangent.** A slope `l` with `l (y + y) = 3 x²`, an inverse witness `(y + y) i = 1`, and
+/-- **Tangent at a point with `y + y ≠ 0`.** A slope `l` with `l (y + y) = 3 x²` and
 `x3 = l² - 2 x`, `y3 = l (x - x3) - y` give `aff x y + aff x y = aff x3 y3`. -/
-theorem tangent_eq (hF : InvLaw F) {x y l i x3 y3 : F} (hi : (y + y) * i = 1)
+theorem tangent_eq_of_ne (hF : InvLaw F) {x y l x3 y3 : F} (h2 : y + y ≠ 0)
     (hl : l * (y + y) = 3 * (x * x)) (hx : x3 = l * l - x - x) (hy : y3 = l * (x - x3) - y) :
     add (aff x y) (aff x y) = aff x3 y3 := by
-  have h2 : y + y ≠ 0 := ne_zero_of_mul_eq_one hF hi
   have h2' : 2 * y ≠ 0 := fun h => h2 (by grind)
   have hs := slope_eq hF h2' (show l * (2 * y) = 3 * (x * x) by grind)
   simp only [add, h2, ↓reduceIte, hs]
   congr 1 <;> grind
+
+/-- **Tangent.** A slope `l` with `l (y + y) = 3 x²`, an inverse witness `(y + y) i = 1`, and
+`x3 = l² - 2 x`, `y3 = l (x - x3) - y` give `aff x y + aff x y = aff x3 y3`. -/
+theorem tangent_eq (hF : InvLaw F) {x y l i x3 y3 : F} (hi : (y + y) * i = 1)
+    (hl : l * (y + y) = 3 * (x * x)) (hx : x3 = l * l - x - x) (hy : y3 = l * (x - x3) - y) :
+    add (aff x y) (aff x y) = aff x3 y3 :=
+  tangent_eq_of_ne hF (ne_zero_of_mul_eq_one hF hi) hl hx hy
 
 /-- **Chord.** A slope `l` with `l (x2 - x1) = y2 - y1`, an inverse witness `(x2 - x1) i = 1`,
 and `x3 = l² - x1 - x2`, `y3 = l (x1 - x3) - y1` give `aff x1 y1 + aff x2 y2 = aff x3 y3`. -/
@@ -150,6 +159,43 @@ theorem chord_eq (hF : InvLaw F) {x1 y1 x2 y2 l i x3 y3 : F} (hi : (x2 - x1) * i
 theorem cancel_eq {x1 y1 x2 y2 : F} (hx : x1 = x2) (hy : y1 + y2 = 0) :
     add (aff x1 y1) (aff x2 y2) = inf := by
   simp only [add, hx, hy, ↓reduceIte]
+
+/-- **The tangent step stays on the curve.** On `y² = x³ + b`, a slope `l` with
+`l (y + y) = 3 x²` gives a point `x3 = l² - 2 x`, `y3 = l (x - x3) - y` of the curve: the
+tangent line meets the curve twice at `x`, and `y3² - x3³ - b` is
+`(l (y + y) - 3 x²) (x3 - x) + (y² - x³ - b)`. -/
+theorem tangent_onCurve {b x y l x3 y3 : F} (h : OnCurve b (aff x y))
+    (hl : l * (y + y) = 3 * (x * x)) (hx : x3 = l * l - x - x) (hy : y3 = l * (x - x3) - y) :
+    OnCurve b (aff x3 y3) := by
+  simp only [OnCurve] at h ⊢
+  have e : y3 * y3 - (x3 * x3 * x3 + b) =
+      (l * (y + y) - 3 * (x * x)) * (x3 - x) + (y * y - (x * x * x + b)) := by
+    subst hx hy; grind
+  rw [hl, h] at e
+  grind
+
+/-- **The chord step stays on the curve.** On `y² = x³ + b`, two points with `x1 ≠ x2` (an
+inverse witness `(x2 - x1) i = 1`) and a slope `l` with `l (x2 - x1) = y2 - y1` give a point
+`x3 = l² - x1 - x2`, `y3 = l (x1 - x3) - y1` of the curve: `(Y - y1 - l (X - x1))` cuts the
+cubic in `x1, x2, x3`, so `(l (X - x1) + y1)² - X³ - b + (X - x1) (X - x2) (X - x3)` is affine
+in `X`, and its value at `x3` is interpolated from those at `x1` and `x2`. -/
+theorem chord_onCurve {b x1 y1 x2 y2 l i x3 y3 : F} (h1 : OnCurve b (aff x1 y1))
+    (h2 : OnCurve b (aff x2 y2)) (hi : (x2 - x1) * i = 1) (hl : l * (x2 - x1) = y2 - y1)
+    (hx : x3 = l * l - x1 - x2) (hy : y3 = l * (x1 - x3) - y1) : OnCurve b (aff x3 y3) := by
+  simp only [OnCurve] at h1 h2 ⊢
+  have e : (x2 - x1) * (y3 * y3 - (x3 * x3 * x3 + b)) =
+      (x2 - x3) * (y1 * y1 - (x1 * x1 * x1 + b)) +
+        (x3 - x1) * ((l * (x2 - x1) + y1) * (l * (x2 - x1) + y1) - (x2 * x2 * x2 + b)) := by
+    subst hx hy; grind
+  rw [hl, h1, show y2 - y1 + y1 = y2 by grind, h2] at e
+  have e' : (x2 - x1) * (y3 * y3 - (x3 * x3 * x3 + b)) = 0 := by rw [e]; grind
+  have hz : y3 * y3 - (x3 * x3 * x3 + b) = 0 := by
+    calc y3 * y3 - (x3 * x3 * x3 + b) = ((x2 - x1) * i) * (y3 * y3 - (x3 * x3 * x3 + b)) := by
+          rw [hi]; grind
+      _ = i * ((x2 - x1) * (y3 * y3 - (x3 * x3 * x3 + b))) := by grind
+      _ = 0 := by rw [e']; grind
+  clear e e' h1 h2 hl hi hx hy
+  grind
 
 theorem inf_add (Q : Pt F) : add inf Q = Q := rfl
 
