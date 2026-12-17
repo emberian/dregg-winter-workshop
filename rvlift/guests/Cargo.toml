@@ -1,0 +1,27 @@
+# Benchmark guests of the rvlift lane, for the RV64IM machine of rvlift/lean (and RV32IM).
+# A standalone workspace. Build with the `succinct` Rust toolchain, which has the
+# riscv64im-succinct-zkvm-elf and riscv32im-succinct-zkvm-elf targets:
+#   PATH=$HOME/.rustup/toolchains/succinct/bin:$PATH cargo +succinct build --release \
+#     --target riscv64im-succinct-zkvm-elf --bins
+# Run one on the specification: rvlift/lean/.lake/build/bin/rv-run target/<target>/release/fib
+# The ELFs are generated, not committed.
+[package]
+name = "rvguests"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+
+[dependencies]
+sha2 = { version = "=0.10.9", default-features = false }
+tiny-keccak = { version = "=2.0.2", features = ["keccak"] }
+ed25519-dalek = { version = "=2.2.0", default-features = false }
+k256 = { version = "=0.13.4", default-features = false, features = ["ecdsa", "arithmetic"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = false
+
+[workspace]
