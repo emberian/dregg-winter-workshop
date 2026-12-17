@@ -8,6 +8,7 @@ use dsig_slab::zk::ZkUniformOpening;
 
 // Optional capacity probe: verify the PCS suffix of the verifier's own
 // proof before the native verifier. The last pass only executes.
+#[cfg(test)]
 thread_local! {
     static OPENING_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -30,43 +31,58 @@ pub(crate) fn prepare(
     value: BinExt,
     num_masks: usize,
     bank: Option<&WordClaim>,
-    inline: Option<&std::path::Path>,
+    inline: Option<&PcsAdviceSelection>,
 ) -> Option<([u64; 4], Vec<u64>)> {
-    let dir = inline
-        .map(std::path::Path::to_owned)
-        .or_else(|| std::env::var_os("DWW_FP_PCS_DIR").map(std::path::PathBuf::from))?;
+    #[cfg(test)]
+    let test_owned = if inline.is_none() {
+        std::env::var_os("DWW_FP_PCS_DIR")
+            .map(std::path::PathBuf::from)
+            .map(|dir| PcsAdviceSelection::test_dir(&dir))
+    } else { None };
+    #[cfg(not(test))]
+    let test_owned: Option<PcsAdviceSelection> = None;
+    let selected = inline.or(test_owned.as_ref())?;
     let p = &plan.params;
-    let stem = dir.join(format!("q{}", p.bit_vars));
+    let stem = selected.dir.join(format!("q{}", p.bit_vars));
+    #[cfg(test)]
     eprintln!(
         "child PCS shape {:?}, bank terms={}",
         p.descriptor_words(),
         bank.map_or(0, |w| w.terms.len())
     );
+    #[cfg(test)]
     let depth = OPENING_DEPTH.get();
+    #[cfg(test)]
     let nested = depth != 0;
+    #[cfg(test)]
     let limit = std::env::var("DWW_FP_PCS_NEST").map_or(0, |s| s.parse::<usize>().unwrap());
+    #[cfg(test)]
     assert!(
         limit <= 3,
         "expected at most three nested opening executions"
     );
+    #[cfg(test)]
     if inline.is_none()
         && !nested
         && std::env::var_os("DWW_FP_PCS_BITS").is_some_and(|b| b != p.bit_vars.to_string().as_str())
     {
         return None;
     }
-    assert_eq!(p.target, BinTarget::Qrom148);
-    assert_eq!(plan.uniform_rows, 16);
-    assert_eq!(
-        plan.pad_bits,
-        (p.queries + 2).next_power_of_two().ilog2() as usize
-    );
-    let bank = bank.expect("expected nonempty bank for this child");
-    let tx = tx_plan(&std::fs::read(stem.with_extension("txplan")).unwrap());
-    let qp = qp_plan(&std::fs::read(stem.with_extension("qpplan")).unwrap());
-    assert!(tx.is_bound && qp.is_bound && qp.encoding == OpeningEncoding::Merged);
-    assert_eq!(p.queries, tx.nq);
-    assert_eq!(p.pow_bits as usize, qp.pow_bits);
+    if p.target != BinTarget::Qrom148 || plan.uniform_rows != 16
+        || plan.pad_bits != (p.queries + 2).next_power_of_two().ilog2() as usize
+        || point.len() != p.bit_vars || num_masks < 2 * p.bit_vars {
+        return None;
+    }
+    let bank = bank?;
+    let tx_bytes = std::fs::read(stem.with_extension("txplan")).ok()?;
+    let qp_bytes = std::fs::read(stem.with_extension("qpplan")).ok()?;
+    if !selected.accepts(&tx_bytes, &qp_bytes) { return None; }
+    let tx = tx_plan(&tx_bytes);
+    let qp = qp_plan(&qp_bytes);
+    if !(tx.is_bound && qp.is_bound && qp.encoding == OpeningEncoding::Merged)
+        || p.queries != tx.nq || p.pow_bits as usize != qp.pow_bits {
+        return None;
+    }
     let pf = &opening.pcs;
     let k = kat_of(
         Vec::new(),
@@ -76,10 +92,10 @@ pub(crate) fn prepare(
         pf,
         Some(state),
     );
-    assert!(encodable(pf, p, &k, 1));
+    if !encodable(pf, p, &k, 1) { return None; }
     let (rep, native) = replay(&k, p);
     let qs = queries(&sampled(&native, &tx));
-    let folds = stage_folds_merged(p, pf, &qs.s, &fold_challenges(&native, p)).unwrap();
+    let folds = stage_folds_merged(p, pf, &qs.s, &fold_challenges(&native, p))?;
     let subs = Subspaces::coset(p.word_vars + p.log_inv_rate, p.word_vars + 1);
     let fcw = final_codeword(p, &pf.final_coeffs, &subs);
     let field = field_advice(p, pf, &k, &native, &subs);
@@ -163,6 +179,10 @@ pub(crate) fn prepare(
     if inline.is_some() {
         return Some((expected, words));
     }
+    #[cfg(not(test))]
+    return None;
+    #[cfg(test)]
+    {
     let prog =
         SemVmProgram::from_lean_book_bytes(&std::fs::read(stem.with_extension("sembook")).unwrap())
             .unwrap();
@@ -315,6 +335,7 @@ pub(crate) fn prepare(
         }
     }
     None
+    }
 }
 
 /// Run the emitted bank-aware opening relation against a real counter

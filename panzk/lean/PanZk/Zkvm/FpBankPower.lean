@@ -74,7 +74,7 @@ ordinal from the registered schedule, checking run boundaries, shape,
 claim count and the final product pair of every product-bearing run.
 For a predecessor we enforce only the relative scale at the terminal
 channel seal. Its absolute ordinal depends on the active program. -/
-private def checkSchedule (parent : Bool) (runs : List Run)
+private def checkSchedule (parent : Bool) (runs : List Run) (extraFamily : Option Nat)
     (en childCops cumCops pCops aUnifOff start nClaims bits count coeff l : Nat)
     (scale : List Nat) : SP Unit := do
   let z ← word 0
@@ -123,18 +123,28 @@ private def checkSchedule (parent : Bool) (runs : List Run)
       else
         power ← advance power l r.queries
       cursor := stop
+    if let some family := extraFamily then
+      let extra ← readCells en (← addC cops (5 * runs.length)) 5
+      SP.trapIf (← SP.and en (← neqWords (extra.take 3)
+        [← word 1, ← word 1, ← word family]))
+    let expectedCops := runs.length + extraFamily.toList.length
     SP.trapIf (← SP.and en (← neqWords ([childCops, nClaims, count, start] ++ scale)
-      ([← word runs.length, ← word (runs.map Run.claims).sum, ← addC batchSlots slots,
+      ([← word expectedCops, ← word (runs.map Run.claims).sum, ← addC batchSlots slots,
         cursor] ++ (← SP.extToWords power))))
 
 /-- The sequential register chooses counter or reflected upgrade at emission. -/
 def checkBatchPower (parent upgrade : Bool) :=
-  checkSchedule parent (leafRuns (if upgrade then .upgrade else .counter))
+  checkSchedule parent (leafRuns (if upgrade then .upgrade else .counter)) none
 
 /-- Both positions in the pair carry a HOL leaf, with independent banks. -/
-def checkHolBatchPower := checkSchedule false (leafRuns .hol)
+def checkHolBatchPower := checkSchedule false (leafRuns .hol) none
 
 /-- The verifier selects the entire run grammar before emission. -/
-def checkRegistered (runs : List Run) := checkSchedule false runs
+def checkRegistered (runs : List Run) := checkSchedule false runs none
+
+/-- A parallel RAM leaf has one additional parent-level Twist descriptor
+after its 21 registered SemVM coprocessors. It contributes no child PCS
+query exponent, but its position and family are fixed by the caller. -/
+def checkRegisteredWithTwist (runs : List Run) := checkSchedule false runs (some 10)
 
 end PanZk.Zkvm.FpBank

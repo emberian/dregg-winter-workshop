@@ -30,7 +30,7 @@ use dsig_twist::{Init, Op as TwistOp, TwistParams, TwistWitness, UmemRoot};
 use crate::dag_pcd::{DagPcdError, DagPcdSecurityBudget};
 use crate::fixed_point_recursion::{
     ChildTwistTurnInput, ClosedFixedPointProof, ClosedFixedPointRecursiveProver,
-    FixedPointChildInput,
+    FixedPointChildInput, FixedPointRegistration,
 };
 use crate::sem_vm::{SemOutcome, SemVmError, SemVmProgram, SemVmStatement, SemVmZkProof};
 use crate::zolean::{BusPortDir, ZoleanBusPort, ZoleanBusWitness};
@@ -943,8 +943,45 @@ impl GigacircuitSparseRamSharder {
         tree: &GigacircuitTreeProof,
         caller_entropy: [u8; 32],
     ) -> Result<ClosedFixedPointProof, DagPcdError> {
-        Self::verify_ram_tree_zk(tree, tree.budget)?;
+        Self::fold_leaves_with_book(tree, caller_entropy, None)
+    }
+
+    /// The registered book itself decides each leaf PCS suffix. The issuer
+    /// does not preflight the entire source tree, and the receiver selects
+    /// the same book independently from the resulting receipt.
+    pub fn fold_leaves_into_closed_fixed_point_zk_registered(
+        tree: &GigacircuitTreeProof,
+        caller_entropy: [u8; 32],
+        registration: &FixedPointRegistration,
+    ) -> Result<ClosedFixedPointProof, DagPcdError> {
+        Self::fold_leaves_with_book(tree, caller_entropy, Some(registration))
+    }
+
+    fn fold_leaves_with_book(
+        tree: &GigacircuitTreeProof,
+        caller_entropy: [u8; 32],
+        registration: Option<&FixedPointRegistration>,
+    ) -> Result<ClosedFixedPointProof, DagPcdError> {
+        if registration.is_none() { Self::verify_ram_tree_zk(tree, tree.budget)?; }
         let leaf_prog = embedded_gigacircuit_shard_program()?;
+        fn prove_node(
+            leaf_prog: &SemVmProgram,
+            budget: DagPcdSecurityBudget,
+            children: &[FixedPointChildInput<'_>],
+            seed: [u8; 32],
+            registration: Option<&FixedPointRegistration>,
+        ) -> Result<ClosedFixedPointProof, DagPcdError> {
+            let (proof, _) = if let Some(registration) = registration {
+                ClosedFixedPointRecursiveProver::prove_step_zk_registered(
+                    leaf_prog, budget, false, children, &[], seed, registration,
+                )?
+            } else {
+                ClosedFixedPointRecursiveProver::prove_step_zk(
+                    leaf_prog, budget, false, children, &[], seed,
+                )?
+            };
+            Ok(proof)
+        }
         let mid = tree.leaves.len() / 2;
         if mid == 0 {
             let l0 = &tree.leaves[0];
@@ -962,15 +999,7 @@ impl GigacircuitSparseRamSharder {
                     turn_proof: &l0.umem_chain.turns[0],
                 }),
             };
-            let (fp, _) = ClosedFixedPointRecursiveProver::prove_step_zk(
-                leaf_prog,
-                tree.budget,
-                false,
-                &[c0],
-                &[],
-                caller_entropy,
-            )?;
-            return Ok(fp);
+            return prove_node(leaf_prog, tree.budget, &[c0], caller_entropy, registration);
         }
 
         fn mk_leaf_inputs<'a>(slice: &'a [GigacircuitLeafShardProof], leaf_prog: &'a SemVmProgram) -> Vec<FixedPointChildInput<'a>> {
@@ -993,27 +1022,15 @@ impl GigacircuitSparseRamSharder {
                 .collect()
         }
 
-        // The host checks leaf proofs and Twist turns before constructing each arena.
+        // The ordinary path checks the full source tree first. The registered
+        // path carries leaf PCS evidence into the book; Twist remains a
+        // separate native preflight in either path.
         let left_inputs = mk_leaf_inputs(&tree.leaves[..mid], leaf_prog);
         let right_inputs = mk_leaf_inputs(&tree.leaves[mid..], leaf_prog);
         let ent_l = derive_node_seed(b"panzk-zkvm/gigacircuit/fp-left/v1", 1, caller_entropy)?;
         let ent_r = derive_node_seed(b"panzk-zkvm/gigacircuit/fp-right/v1", 2, caller_entropy)?;
-        let (fp_left, _) = ClosedFixedPointRecursiveProver::prove_step_zk(
-            leaf_prog,
-            tree.budget,
-            false,
-            &left_inputs,
-            &[],
-            ent_l,
-        )?;
-        let (fp_right, _) = ClosedFixedPointRecursiveProver::prove_step_zk(
-            leaf_prog,
-            tree.budget,
-            false,
-            &right_inputs,
-            &[],
-            ent_r,
-        )?;
+        let fp_left = prove_node(leaf_prog, tree.budget, &left_inputs, ent_l, registration)?;
+        let fp_right = prove_node(leaf_prog, tree.budget, &right_inputs, ent_r, registration)?;
 
         #[cfg(test)]
         {
@@ -1038,15 +1055,7 @@ impl GigacircuitSparseRamSharder {
             },
         ];
         let ent_root = derive_node_seed(b"panzk-zkvm/gigacircuit/fp-root/v1", 3, caller_entropy)?;
-        let (fp_root, _) = ClosedFixedPointRecursiveProver::prove_step_zk(
-            leaf_prog,
-            tree.budget,
-            false,
-            &rec_inputs,
-            &[],
-            ent_root,
-        )?;
-        Ok(fp_root)
+        prove_node(leaf_prog, tree.budget, &rec_inputs, ent_root, registration)
     }
 }
 
@@ -1150,6 +1159,58 @@ mod tests {
         drop(changed);
         GigacircuitSparseRamSharder::verify_ram_tree_zk(&tree, budget)
             .expect("verify 4-shard Qrom148 Gigacircuit sparse-RAM tree");
+
+        // Bypass the tree convenience verifier for this one control. The
+        // parallel fixed-point book must reject a complete child opening
+        // whose PCS Merkle sibling changed, after the issuer records its
+        // transcript without a native PCS decision.
+        if crate::fixed_point_recursion::fixed_point_semvm_verifier_program()
+            .unwrap()
+            .name()
+            == "fixed_point_with_parallel_opening"
+        {
+            let leaf_prog = embedded_gigacircuit_shard_program().unwrap();
+            let mut changed = tree.leaves[0].sem_zk_proof.clone();
+            let dsig_slab::zk::ZkSlabOpening::Uniform(op) = &mut changed.opening;
+            op.pcs.openings[0].siblings[0][0] ^= 1;
+            let inputs = [0usize, 1].map(|i| {
+                let leaf = &tree.leaves[i];
+                FixedPointChildInput::Leaf {
+                    program: leaf_prog,
+                    statement: &leaf.sem_statement,
+                    zk_proof: if i == 0 { &changed } else { &leaf.sem_zk_proof },
+                    pre_state: leaf.pre_dict_digest,
+                    post_state: leaf.post_dict_digest,
+                    vp_settled_root: None,
+                    twist_turn: Some(ChildTwistTurnInput {
+                        log_k: leaf.log_k,
+                        log_t: leaf.log_t,
+                        turn_idx: 0,
+                        turn_proof: &leaf.umem_chain.turns[0],
+                    }),
+                }
+            });
+            let err = ClosedFixedPointRecursiveProver::prove_step_zk(
+                leaf_prog,
+                budget,
+                false,
+                &inputs,
+                &[],
+                [0x78; 32],
+            )
+            .err()
+            .expect("altered child PCS cannot enter the fixed-point proof");
+            assert!(
+                matches!(
+                    err,
+                    DagPcdError::ComplianceTrap(
+                        "fixed_point_semvm_verifier.sembook trapped on execution"
+                    )
+                ),
+                "unexpected early rejection {err:?}"
+            );
+            eprintln!("parallel leaf child opening refused inside emitted book");
+        }
 
         // 2. Fold four host-checked shards through two levels of the fixed-point book.
         let start = std::time::Instant::now();

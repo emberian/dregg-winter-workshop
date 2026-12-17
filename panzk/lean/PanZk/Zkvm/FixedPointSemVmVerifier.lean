@@ -285,6 +285,7 @@ structure OpeningView where
 
 inductive LeafMode where
   | transition
+  | parallel
   | upgrade (cmd : Nat)
   | holPair
   | journal
@@ -489,7 +490,9 @@ def fpChildPlanRowWith (opening : Option OpeningCheck) (leafMode : LeafMode := .
   -- plain entry circuits both use four row and five word variables.
   -- Run + segment, then 10*3 outer coefficients, three finals,
   -- 11*2 inner coefficients and the masked segment evaluation.
-  let (_, pCops) ← SP.consRead sequential (← SP.const 5#64)
+  -- The registered parallel leaf bank checker also follows these child
+  -- coprocessor descriptors, although its frontier is not sequential.
+  let (_, pCops) ← SP.consRead one (← SP.const 5#64)
   let entry ← readCells sequential (← SP.add pCops (← mul5NoMulSP cumCops)) 5
   let run ← SP.addK aRootOff 6#64
   let segValOff ← SP.addK run 277#64
@@ -511,12 +514,19 @@ def fpChildPlanRowWith (opening : Option OpeningCheck) (leafMode : LeafMode := .
   let isStep ← SP.ltu one steps
   let pair := leafMode == .holPair
   let journal := leafMode == .journal
+  let parallel := leafMode == .parallel
   let wantRec ← if pair then pure z else SP.and isFirst isStep
   let badShape ← SP.xor wantRec recMask
   -- The ordinary transition ABI and the reflected zkLean upgrade
   -- have different entry points. The registered book selects one.
   let badCount ← match leafMode with
     | .transition => do
+      SP.mux recMask
+        (← SP.neZero (← SP.xor (← SP.addK childSteps 1#64) steps))
+        (← orAll [← SP.neZero childSteps, ← neqWords childSettled cFront,
+          ← SP.neZero childEntry, ← SP.neZero childArg0, ← SP.neZero childArg1])
+    | .parallel => do
+      SP.trapIf (← SP.neZero chainMode)
       SP.mux recMask
         (← SP.neZero (← SP.xor (← SP.addK childSteps 1#64) steps))
         (← orAll [← SP.neZero childSteps, ← neqWords childSettled cFront,
@@ -563,8 +573,9 @@ def fpChildPlanRowWith (opening : Option OpeningCheck) (leafMode : LeafMode := .
   let nextVpAcc ← match opening with
     | none => pure ordinaryAcc
     | some check =>
+      let routeBit ← if pair then pure idx else if parallel then SP.add (← SP.shl isRec 1) idx else pure isRec
       check
-        ⟨chainMode, (if pair then idx else isRec), bitVars, padBits, uw.getD 2 z,
+        ⟨chainMode, routeBit, bitVars, padBits, uw.getD 2 z,
           rhoCell, batch.getD 11 z, childCops, cumCops, pCops, aUnifOff, start, nClaims⟩
         (od0,od1,od2,od3) ordinaryAcc
   let nextCops ← SP.add cumCops childCops

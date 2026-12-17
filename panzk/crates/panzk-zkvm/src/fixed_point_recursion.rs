@@ -31,6 +31,7 @@ use crate::sem_vm::{
     ExtractedChildZkTrace, ExtractedCoprocessorStep, SemChannelPort, SemChannelSpec, SemOutcome,
     SemVmError, SemVmProgram, SemVmStatement, SemVmZkProof,
 };
+use crate::sem_vm::pcs_advice::PcsAdviceSelection;
 use crate::zolean::{BusPortDir, ZoleanBusPort, ZoleanBusWitness};
 use crate::{drglink_bus_commit48, fresh_zk_seed, ts12};
 
@@ -251,11 +252,40 @@ pub fn fixed_point_semvm_verifier_program() -> Result<&'static SemVmProgram, Sem
     if experimental.is_some() && !matches!(base.name(),
         "fixed_point_with_leaf_opening" | "fixed_point_with_both_openings"
         | "fixed_point_with_upgrade_opening" | "fixed_point_with_hol_pair" | "fixed_point_statement_journal"
+        | "fixed_point_with_parallel_opening"
     ) {
         return Err(SemVmError::InvalidProgram("unexpected inline verifier book".into()));
     }
     let wired = attach_fixed_point_channel(base)?;
     Ok(PROG.get_or_init(|| wired))
+}
+
+/// Receiver-selected recursive verifier. The book digest enters every
+/// settled root. PCS plan files are prover advice only; the book verifies
+/// their emitted witness against its own fixed statement and transcript.
+pub struct FixedPointRegistration {
+    program: SemVmProgram,
+    advice: Option<PcsAdviceSelection>,
+}
+
+impl FixedPointRegistration {
+    pub fn from_book(
+        book_bytes: &[u8],
+        expected_digest: &BinDigest,
+        advice_dir: Option<std::path::PathBuf>,
+    ) -> Result<Self, SemVmError> {
+        let base = SemVmProgram::from_lean_book_bytes(book_bytes)?;
+        if base.book_digest() != expected_digest {
+            return Err(SemVmError::InvalidProgram("receiver-pinned recursive book digest mismatch".into()));
+        }
+        if advice_dir.is_some() && base.name() != "fixed_point_with_parallel_opening" {
+            return Err(SemVmError::InvalidProgram("opening advice for the wrong recursive book".into()));
+        }
+        let advice = advice_dir.as_deref().map(PcsAdviceSelection::registered).transpose()?;
+        Ok(Self { program: attach_fixed_point_channel(base)?, advice })
+    }
+
+    pub fn program(&self) -> &SemVmProgram { &self.program }
 }
 
 /// Add the verifier's opening token channel to its compiled regions.
@@ -625,7 +655,6 @@ fn build_fixed_point_arena(
         batch[0] = c.trace.a_cb_start as u64;
         batch[1..6].copy_from_slice(&ext_to_words(c.trace.batch_weight));
         batch[6..11].copy_from_slice(&ext_to_words(c.trace.batch_offset_c));
-        #[cfg(test)]
         if let Some((digest, view)) = &c.trace.pcs_view {
             arena.resize(arena.len().next_multiple_of(4), 0);
             arena.extend(digest);
@@ -1030,23 +1059,28 @@ fn check_ragged_draws(pad: BinExt) {
 pub struct FixedPointVerifier<'a> {
     pub(crate) leaf_book: BinDigest,
     pub(crate) matrices: BTreeMap<BinDigest, Box<dyn PublicMatrixOracle + 'a>>,
+    verifier: &'a SemVmProgram,
 }
 
 impl<'a> FixedPointVerifier<'a> {
     pub fn new(leaf: &'a SemVmProgram) -> Result<Self, DagPcdError> {
+        Self::new_registered(leaf, fixed_point_semvm_verifier_program()?)
+    }
+
+    /// The receiver chooses the exact recursive book before seeing a proof.
+    pub fn new_registered(leaf: &'a SemVmProgram, verifier: &'a SemVmProgram) -> Result<Self, DagPcdError> {
         let mut matrices: BTreeMap<BinDigest, Box<dyn PublicMatrixOracle + 'a>> = BTreeMap::new();
         let linear = KeccakThetaRhoPiOracle::new();
         let iota = KeccakIotaOracle::new();
         matrices.insert(linear.matrix_id(), Box::new(linear));
         matrices.insert(iota.matrix_id(), Box::new(iota));
-        let verifier = fixed_point_semvm_verifier_program()?;
         for r in leaf.regions().iter().chain(verifier.regions()) {
             let wiring = WordSystemWiringOracle::new(&r.system);
             let constants = WordSystemConstOracle::new(&r.system);
             matrices.entry(wiring.matrix_id()).or_insert_with(|| Box::new(wiring));
             matrices.entry(constants.matrix_id()).or_insert_with(|| Box::new(constants));
         }
-        Ok(Self { leaf_book: *leaf.book_digest(), matrices })
+        Ok(Self { leaf_book: *leaf.book_digest(), matrices, verifier })
     }
 
     /// Check a parallel frontier supplied independently of the receipt.
@@ -1069,7 +1103,8 @@ impl<'a> FixedPointVerifier<'a> {
             return Err(DagPcdError::StatementMismatch("wrong fixed-point mode or step count"));
         }
         ClosedFixedPointRecursiveProver::verify_with_lookup(
-            proof, &self.leaf_book, budget, pre, post, |id| self.matrices.get(id).map(Box::as_ref),
+            proof, &self.leaf_book, budget, pre, post, self.verifier,
+            |id| self.matrices.get(id).map(Box::as_ref),
         )
     }
 }
@@ -1088,11 +1123,6 @@ fn check_steps(steps: u64, budget: DagPcdSecurityBudget) -> Result<(), DagPcdErr
 }
 
 impl ClosedFixedPointRecursiveProver {
-    /// Fold `K >= 1` child hiding [`SemVmZkProof`]s (either base leaf proofs with optional
-    /// `UmemTwistCo` `Twist` turn proofs, or recursive [`ClosedFixedPointProof`]s at depth `d >= 2`).
-    /// Use one endpoint-committing leaf, then predecessor + leaf, for a chain.
-    /// This uses host child verification and the fixed-point book. The public frontier
-    /// has fixed arity. Proof bytes and the number of matrix groups can vary.
     pub fn prove_step_zk<'a>(
         leaf_program: &'a SemVmProgram,
         budget: DagPcdSecurityBudget,
@@ -1101,11 +1131,57 @@ impl ClosedFixedPointRecursiveProver {
         extra_oracles: &[&'a dyn PublicMatrixOracle],
         caller_entropy: [u8; 32],
     ) -> Result<(ClosedFixedPointProof, ClosedFixedPointVpOpening), DagPcdError> {
+        Self::prove_step_zk_with_registration(
+            leaf_program, budget, chain_transitions, children, extra_oracles, caller_entropy, None,
+        )
+    }
+
+    /// Issue against the same receiver-selected book used by the later
+    /// cold verifier. The opening-plan directory supplies witness advice,
+    /// and never supplies an accepted child verdict.
+    pub fn prove_step_zk_registered<'a>(
+        leaf_program: &'a SemVmProgram,
+        budget: DagPcdSecurityBudget,
+        chain_transitions: bool,
+        children: &[FixedPointChildInput<'_>],
+        extra_oracles: &[&'a dyn PublicMatrixOracle],
+        caller_entropy: [u8; 32],
+        registration: &FixedPointRegistration,
+    ) -> Result<(ClosedFixedPointProof, ClosedFixedPointVpOpening), DagPcdError> {
+        if registration.program().name() == "fixed_point_with_parallel_opening"
+            && registration.advice.is_none() {
+            return Err(DagPcdError::StatementMismatch("registered parallel PCS advice is missing"));
+        }
+        Self::prove_step_zk_with_registration(
+            leaf_program, budget, chain_transitions, children, extra_oracles, caller_entropy,
+            Some(registration),
+        )
+    }
+
+    /// Fold `K >= 1` child hiding [`SemVmZkProof`]s (either base leaf proofs with optional
+    /// `UmemTwistCo` `Twist` turn proofs, or recursive [`ClosedFixedPointProof`]s at depth `d >= 2`).
+    /// Use one endpoint-committing leaf, then predecessor + leaf, for a chain.
+    /// This uses host child verification and the fixed-point book. The public frontier
+    /// has fixed arity. Proof bytes and the number of matrix groups can vary.
+    fn prove_step_zk_with_registration<'a>(
+        leaf_program: &'a SemVmProgram,
+        budget: DagPcdSecurityBudget,
+        chain_transitions: bool,
+        children: &[FixedPointChildInput<'_>],
+        extra_oracles: &[&'a dyn PublicMatrixOracle],
+        caller_entropy: [u8; 32],
+        registration: Option<&FixedPointRegistration>,
+    ) -> Result<(ClosedFixedPointProof, ClosedFixedPointVpOpening), DagPcdError> {
         if children.is_empty() {
             return Err(DagPcdError::EmptyBatch);
         }
         let (_, profile, _target) = encode_budget_word(budget)?;
-        let self_prog = fixed_point_semvm_verifier_program()?;
+        let self_prog = if let Some(registration) = registration {
+            registration.program()
+        } else {
+            fixed_point_semvm_verifier_program()?
+        };
+        let registered_advice = registration.and_then(|r| r.advice.as_ref());
         let self_book = *self_prog.book_digest();
         let leaf_book = *leaf_program.book_digest();
 
@@ -1185,7 +1261,7 @@ impl ClosedFixedPointRecursiveProver {
         // Check public pins, matrix decisions and Twist before tapping SemVM.
         #[cfg(test)]
         let host_start = std::time::Instant::now();
-        let registry = FixedPointVerifier::new(leaf_program)?;
+        let registry = FixedPointVerifier::new_registered(leaf_program, self_prog)?;
         // Registered matrices take precedence. Preserve first-match semantics
         // for caller-supplied extensions without rebuilding a Vec per child.
         let lookup = |id: &BinDigest| registry.matrices.get(id).map(Box::as_ref)
@@ -1236,6 +1312,7 @@ impl ClosedFixedPointRecursiveProver {
                         budget,
                         child_fixed_point.pre_state,
                         child_fixed_point.post_state,
+                        self_prog,
                         &lookup,
                     )?;
                 }
@@ -1261,11 +1338,18 @@ impl ClosedFixedPointRecursiveProver {
                         vp_settled_root,
                         twist_turn,
                     } => {
-                        let trace = program.record_zk_child(
-                            statement, profile, zk_proof,
+                        #[cfg(test)]
+                        let test_advice = if registration.is_none()
+                            && (chain_transitions || self_prog.name() == "fixed_point_with_parallel_opening") {
+                            inline_pcs_dir().map(PcsAdviceSelection::test_dir)
+                        } else { None };
+                        let inline = registered_advice.or_else(|| {
                             #[cfg(test)]
-                            if chain_transitions { inline_pcs_dir() } else { None },
-                        )?;
+                            { test_advice.as_ref() }
+                            #[cfg(not(test))]
+                            { None }
+                        });
+                        let trace = program.record_zk_child(statement, profile, zk_proof, inline)?;
                         if let Some(vp) = vp_settled_root {
                             if *vp != trace.opening_stmt_digest {
                                 return Err(DagPcdError::StatementMismatch(
@@ -1301,8 +1385,15 @@ impl ClosedFixedPointRecursiveProver {
                         let inline = chain_transitions && (journal || self_prog.name() == "fixed_point_with_both_openings");
                         #[cfg(not(test))]
                         let inline = false;
+                        #[cfg(test)]
+                        let test_advice = if inline {
+                            inline_pcs_dir().map(PcsAdviceSelection::test_dir)
+                        } else { None };
                         let trace = if inline {
-                            self_prog.record_zk_child(statement, profile, proof, #[cfg(test)] inline_pcs_dir())?
+                            self_prog.record_zk_child(statement, profile, proof, {
+                                #[cfg(test)] { test_advice.as_ref() }
+                                #[cfg(not(test))] { None }
+                            })?
                         } else {
                             self_prog.verify_zk_and_record(statement, profile, proof)?
                         };
@@ -1448,7 +1539,6 @@ impl ClosedFixedPointRecursiveProver {
             ]);
             let od = c.trace.opening_stmt_digest;
             vp_acc = ts12([vp_mid[0], vp_mid[1], vp_mid[2], vp_mid[3], od[0], od[1], od[2], od[3]]);
-            #[cfg(test)]
             if let Some((digest, _)) = &c.trace.pcs_view {
                 vp_acc = ts12([vp_acc[0], vp_acc[1], vp_acc[2], vp_acc[3],
                     digest[0], digest[1], digest[2], digest[3]]);
@@ -1711,6 +1801,7 @@ impl ClosedFixedPointRecursiveProver {
         }
         Self::verify_with_lookup(
             proof, expected_leaf_book, expected_budget, expected_pre_state, expected_post_state,
+            fixed_point_semvm_verifier_program()?,
             |id| oracles.iter().copied().find(|o| o.matrix_id() == *id),
         )
     }
@@ -1721,12 +1812,13 @@ impl ClosedFixedPointRecursiveProver {
         expected_budget: DagPcdSecurityBudget,
         expected_pre_state: [u64; 4],
         expected_post_state: [u64; 4],
+        verifier: &SemVmProgram,
         lookup: impl Fn(&BinDigest) -> Option<&'a dyn PublicMatrixOracle>,
     ) -> Result<(), DagPcdError> {
         Self::check_public_claims(proof, expected_leaf_book, expected_budget,
-            expected_pre_state, expected_post_state, lookup)?;
+            expected_pre_state, expected_post_state, verifier, lookup)?;
         let (_, profile, _) = encode_budget_word(expected_budget)?;
-        fixed_point_semvm_verifier_program()?.verify_zk(&proof.statement, profile, &proof.zk_proof)?;
+        verifier.verify_zk(&proof.statement, profile, &proof.zk_proof)?;
         Ok(())
     }
 
@@ -1738,6 +1830,7 @@ impl ClosedFixedPointRecursiveProver {
         expected_budget: DagPcdSecurityBudget,
         expected_pre_state: [u64; 4],
         expected_post_state: [u64; 4],
+        verifier: &SemVmProgram,
         lookup: impl Fn(&BinDigest) -> Option<&'a dyn PublicMatrixOracle>,
     ) -> Result<(), DagPcdError> {
         check_steps(proof.steps, expected_budget)?;
@@ -1762,10 +1855,9 @@ impl ClosedFixedPointRecursiveProver {
         if st.outcome != SemOutcome::Ok || st.entry_region != 0 || st.arg0 != 0 || st.arg1 != 0 {
             return Err(DagPcdError::StatementMismatch("invalid fixed-point statement pins or outcome"));
         }
-        let self_prog = fixed_point_semvm_verifier_program()?;
         let matrix_acc = compute_matrix_groups_digest(&proof.root_matrix_claims);
         let want_settled = fixed_point_settled_root(
-            self_prog.book_digest(),
+            verifier.book_digest(),
             expected_leaf_book,
             expected_budget,
             expected_pre_state,
