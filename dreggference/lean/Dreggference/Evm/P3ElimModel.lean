@@ -19,9 +19,9 @@ ring's (`instModel`).
 * `units_of_tri`: when vectors `0 .. R` are triangular (one at their own
   index, zero below it), every unit vector on the coordinates `0 .. R` agrees
   there with a member of each such set.
-* `full_units`: when `P3ElimC.full` accepts, every unit vector on the
-  coordinates `0 .. R` agrees there with a member of each closed set holding
-  the inputs.
+* `full_reach`: when `P3ElimC.full` accepts, every vector agrees on the
+  coordinates `0 .. R` with a member of each closed set holding the inputs;
+  `full_units` is the case of the unit vectors.
 
 Read with `S` the image of a linear map, this is the right inverse: when the
 check accepts the columns of a matrix with `R` rows, every unit of `R^R` is
@@ -67,8 +67,15 @@ the ones its triangular form is read back with. -/
 structure Closed (S : (Nat → R) → Prop) : Prop where
   zero : S fun _ => zero
   addMul : ∀ x y c, S x → S y → S fun i => add (x i) (mul c (y i))
-  subMul : ∀ x y c, S x → S y → S fun i => sub (x i) (mul c (y i))
   scale : ∀ x c, S x → S fun i => mul c (x i)
+
+theorem Closed.subMul {S : (Nat → R) → Prop} (hS : Closed S) (x y : Nat → R) (c : R) (hx : S x)
+    (hy : S y) : S fun i => sub (x i) (mul c (y i)) := by
+  have e : (fun i => sub (x i) (mul c (y i))) = fun i => add (x i) (mul (neg c) (y i)) := by
+    funext i
+    rw [sub_eq_add_neg, neg_mul]
+  rw [e]
+  exact hS.addMul x y (neg c) hx hy
 
 theorem toNat_succ {i n : UInt64} (h : i < n) : (i + 1).toNat = i.toNat + 1 := by
   have h' : i.toNat < n.toNat := UInt64.lt_iff_toNat_lt.1 h
@@ -238,6 +245,21 @@ theorem units_of_tri {S : (Nat → R) → Prop} (hS : Closed S) (rows : Nat → 
     ∃ x, S x ∧ ∀ j, j < Rn → x j = if j = k then one else zero :=
   reach_tri hS rows Rn hm tri Rn (Nat.le_refl Rn) _ (fun j hj => by omega)
 
+/-- **When the elimination's check accepts, every vector agrees on the
+coordinates `0 .. R` with a member of each closed set holding the `n`
+inputs.** -/
+theorem full_reach {S : (Nat → R) → Prop} (hS : Closed S) (m : St R) (n Rc : UInt64)
+    (hm : ∀ i, i < n.toNat → S (m.rows i)) (ok : full m n Rc = true) (t : Nat → R) :
+    ∃ x, S x ∧ ∀ j, j < Rc.toNat → x j = t j := by
+  unfold full at ok
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at ok
+  obtain ⟨hle, ht⟩ := ok
+  have hle' := UInt64.le_iff_toNat_le.1 hle
+  have inv := elim_closed hS n Rc m 0 0 hm
+  exact reach_tri hS _ Rc.toNat (fun k hk => inv k (by omega))
+    (fun k' hk' => triFrom_spec Rc _ 0 ht k' (by simp) hk') Rc.toNat (Nat.le_refl _) t
+    (fun j hj => by omega)
+
 /-- **When the elimination's check accepts, every unit vector on the
 coordinates `0 .. R` agrees there with a member of each closed set holding
 the `n` inputs.** -/
@@ -255,4 +277,4 @@ theorem full_units {S : (Nat → R) → Prop} (hS : Closed S) (m : St R) (n Rc :
 end Dreggference.Evm.P3ElimModel
 
 open Dreggference.Evm.P3ElimModel in
-#assert_std_axioms elim_closed units_of_tri full_units
+#assert_std_axioms elim_closed units_of_tri full_reach full_units

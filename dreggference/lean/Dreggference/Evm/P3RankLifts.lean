@@ -56,6 +56,21 @@ theorem mix_unit (x : BitVec n) : mix unit x = x := by
   rw [mix, acc j hj]
   simp [hj]
 
+/-- The combination of one unit coefficient is its column. -/
+theorem mix_col (c : Fin n → BitVec m) (i : Fin n) : mix c (unit i) = c i := by
+  have acc (t : Nat) (ht : t ≤ n) (z : BitVec m) :
+      accumulate c (unit i) t ht z = if i.val < t then z ^^^ c i else z := by
+    induction t generalizing z with
+    | zero => simp [accumulate]
+    | succ t ih =>
+      rw [accumulate, ih, bit_unit i t (by omega)]
+      by_cases h : t = i.val
+      · simp [h]
+      · have lt : i.val < t + 1 ↔ i.val < t := by omega
+        simp [h, lt]
+  rw [mix, acc n (Nat.le_refl n) 0, ite_eq_left i.isLt]
+  exact BitVec.zero_xor
+
 /-- Any XOR-linear measurement can be applied before combining columns. -/
 theorem map_mix (f : BitVec b → BitVec m)
     (lin : ∀ x y, f (x ^^^ y) = f x ^^^ f y)
