@@ -21,6 +21,7 @@ The forms, by operation (each a `BlockLog.OpStmt`, the transactions' through `Tx
 | --- | --- |
 | beacon-roots and history-storage calls | `SysStmt.sysStmt` with `Q := m.Holds` (`OutW.Holds.withBuilder`) |
 | a call that runs code | `TxTreeStmt.rootStmt`, `treeStmt` (a call tree), `TxCallStmt.callStmt` (a frame circuit) |
+| a set-code call whose authorization tuples all skip | `TxTreeStmt.rootCore` with `TxAuth.AuthSkips` |
 | a call to a delegating target (EIP-7702) | `TxTreeStmt.delStmt` |
 | a call to a codeless target | `TxTreeStmt.noCodeStmt`, `TxPlainTmpl.plainStmt`, `tmplStmt`, `tmplStmt_legacy` |
 | withdrawals | `BlockLog.withdrawalsStmt` with `Q := m.Holds` (`OutW.Holds.withWd`) |
@@ -94,12 +95,16 @@ who discharges it:
     target (`TxTreeStmt.emptyRuns` is proved); for a delegating target, the delegate's frame;
   - admission, `hadmit`, over every state with the sender's words and every block output holding
     the chained words: `TxEnvelope.admit_eip1559`, `TxPlainCircuit.admit_legacy` and (Berlin on)
-    `TxAdmit.admit_eip2930`, `TxAdmit.admit_eip4844`, from checks on words and the signature, which the
-    `sidecar` lane's secp256k1 circuit gives through `TxSig` up to its `RecoverAgrees`;
+    `TxAdmit.admit_eip2930`, `TxAdmit.admit_eip4844`, `TxAdmit.admit_eip7702`, from checks on words
+    (senders without code or with a designator) and the signature, which the `sidecar` lane's
+    secp256k1 circuit gives through `TxSig` up to its `RecoverAgrees`;
+  - a set-code transaction's `AuthSkips`: each tuple's words, its authority's recovery
+    (`recoverAuthority`, a signature circuit as for the sender) and the authority's words read
+    after preparation;
   - `hnet`: the read/write table (`Acc.net` of the transaction's accesses on the published words);
   - `hTc`, `hdelC`, `hcode`, `hne`, `hSf`, `hCf`, `hTe`, `hdep`: computations on published words
     (code hashes, designators, nonemptiness, the deposit events' layout);
-  - `hsg`, `hto`, `hauth`, `hpre`: the fork and the transaction's decoding; `tmplStmt`'s word
+  - `hsg`, `hto`, `hauth`, `hen`, `hpre`: the fork and the transaction's decoding; `tmplStmt`'s word
     equations and `hG0` (its gas-before word is the chained gas): the decoding and the chain.
 * System and request calls: `SysRuns` of the beacon-roots, history-storage, withdrawal-request
   and consolidation contracts: a frame circuit or call tree of each lifted contract (none built);
@@ -108,7 +113,12 @@ who discharges it:
   access-list build: nothing. The access-list limit: `limit_none` on every fork without a block
   access list (Prague to BPO2).
 * Not covered by any form: creation transactions and precompile targets (neither occurs in the
-  two recorded blocks), and the kinds `OpCensus` reports as `none`. -/
+  two recorded blocks); a set-code transaction one of whose tuples applies (its authority's write,
+  the authorization refund and the frame's checkpoint world after it are not stated; where the
+  authority is empty, Jaune's refund reads whether it is in the state's map, which no word of the
+  view or the trie determines); a call that leaves its codeless target empty (the sweep deletes
+  it with its storage, which no word of the view says is empty); the kinds `OpCensus` reports as
+  `none`. -/
 theorem block_flat (B : BlockS) (hB : B.ok = true) {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
     (hsat : (stateCircuit B).Sat pubIo w)
     {fork : Fork} {parent : BlockChain} {blk : Block} {txs : List Jaune.Transaction}
