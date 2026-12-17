@@ -584,8 +584,8 @@ def openGs : List (G × Why) :=
       G.ltu (p OpenOp.time) (.lit (2 ^ 62)), G.ne (p OpenOp.target) (.lit 0)], .badParams)]
 
 /-- The genesis state: every state word is written. -/
-def openBody : BBody :=
-  sets ([(cs Cell.opened, .lit 1)] ++ load 4 OpenOp.chainId (cs Cell.chainId) ++
+def openList : List (Nat × BExp) :=
+  ([(cs Cell.opened, .lit 1)] ++ load 4 OpenOp.chainId (cs Cell.chainId) ++
     load 11 OpenOp.spacing (cs Cell.spacing) ++ load 7 OpenOp.ledger (cs Cell.ledger) ++
     load 4 OpenOp.tip (cs Cell.tip) ++
     [(cs Cell.count, .lit 0), (cs Cell.tipTime, o OpenOp.time)] ++ clear 11 (cs Cell.recent) ++
@@ -595,6 +595,9 @@ def openBody : BBody :=
      (cs Cell.required, o OpenOp.target)] ++
     load 6 OpenOp.spineTip (cs Cell.spineTip) ++
     [(cs (Cell.spineTip + 6), .and (o (OpenOp.spineTip + 6)) (.lit 65535))])
+
+/-- The genesis state, written in the order of `openList`. -/
+def openBody : BBody := sets openList
 
 def openP : PArm Why where
   tag := 0
