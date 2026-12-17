@@ -43,13 +43,15 @@ def Data.toList : Data → List Expr
   | _ => []
 
 /-- How a branch-free path through state reads and calls ends: its leaf, past `eff`, `extcopy`
-and `call` nodes (`Tree.leaf` stops at them). -/
+and `call` nodes (`Tree.leaf` stops at them). `SELFDESTRUCT` finishes the frame with no output,
+as `STOP` does (`selfdestruct_ends`); what it does to the world (the balance it moves, the
+deletion it schedules) is Jaune's own step in `Tree.run`. -/
 def Tree.ends : Tree → Option (Ending × Data × Nat)
   | .charge _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .eff _ _ _ k | .extcopy _ _ _ k
   | .call _ _ _ _ _ _ k => k.ends
   | .ret d n => some (.ret, d, n)
   | .revert d n => some (.revert, d, n)
-  | .stop => some (.ret, .nil, 0)
+  | .stop | .selfdestruct _ _ => some (.ret, .nil, 0)
   | _ => none
 
 /-- The storage writes of a path through state reads and calls, in order (`Tree.writes` stops at
@@ -365,6 +367,29 @@ theorem resumeCaller_error {rules : ForkRules} {child : Frame} {p : Pending}
     · cases h; exact Or.inr ⟨_, rfl⟩
     · cases h
 
+theorem catchHalt_ends {m : Except (ExceptionalHalt × Frame.State) (Except Fault Frame.Exit)}
+    (h : ∀ r, m = .ok r → ∀ x, r = .ok x → ∃ s', x = .finished [] s') :
+    (Res.of (Frame.Exit.catchHalt m)).EndsAs .ret [] := by
+  match m, h with
+  | .error (_, _), _ => exact Or.inr (Or.inr (Or.inl ⟨_, rfl⟩))
+  | .ok (.error _), _ => exact Or.inr (Or.inl rfl)
+  | .ok (.ok x), h =>
+    obtain ⟨s', rfl⟩ := h _ rfl x rfl
+    exact Or.inr (Or.inr (Or.inr ⟨_, rfl⟩))
+
+/-- **`SELFDESTRUCT` finishes the frame with no output**, or faults or halts exceptionally, at
+every fork and from every state: Jaune's step returns no other exit. -/
+theorem selfdestruct_ends (ctx : CallContext) (s : Frame.State) :
+    (Res.of (HaltOp.step ctx s .selfdestruct)).EndsAs .ret [] := by
+  simp only [HaltOp.step]
+  split
+  all_goals
+    apply catchHalt_ends
+    intro r hr x hx
+    simp only [bind, Except.bind, pure, Except.pure] at hr
+    repeat' (first | split at hr | (cases hr))
+    all_goals (cases hx <;> exact ⟨_, rfl⟩)
+
 /-- **A path through state reads and calls ends as its leaf.** A branch-free tree that ends
 (`Tree.ends`) runs to an outcome its tree does not describe, a fault, an exceptional halt, or
 its leaf's ending with the leaf's data. -/
@@ -443,10 +468,14 @@ theorem run_ends (env : Env) : ∀ (t : Tree) {o : Ending} {d : Data} {n : Nat},
     simp only [Tree.ends, Option.some.injEq, Prod.mk.injEq] at hl
     obtain ⟨rfl, rfl, rfl⟩ := hl
     exact Or.inr (Or.inr (Or.inr ⟨e, rfl⟩))
+  | selfdestruct donee msize =>
+    intro o d n hl e
+    simp only [Tree.ends, Option.some.injEq, Prod.mk.injEq] at hl
+    obtain ⟨rfl, rfl, rfl⟩ := hl
+    exact selfdestruct_ends _ _
   | branch _ _ _ _ _ => intro o d n hl; cases hl
   | guard _ _ _ _ => intro o d n hl; cases hl
   | invalid => intro o d n hl; cases hl
-  | selfdestruct _ _ => intro o d n hl; cases hl
 
 /-- **The circuit of a path through state reads and calls, against Jaune's run.** For a tree
 `trace` lifted from a frame's first instruction, the path of it along `ds` and the circuit of
@@ -500,5 +529,6 @@ theorem trace_path_statement {cfg : Cfg} {getOp : Nat → Option Jaune.Op} {jump
     exact run_ends env t' hend _
 
 #assert_std_axioms path_run_concl path_statement_of path_statement run_ends trace_path_statement
+  selfdestruct_ends
 
 end Dreggference.Evm.Sym
