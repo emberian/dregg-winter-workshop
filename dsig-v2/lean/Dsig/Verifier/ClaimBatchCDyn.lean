@@ -64,6 +64,12 @@ variable {F : Type} [LawfulCommRing F]
 /-- Field elements of the model. -/
 abbrev Model (_ : Env F) : Type := F
 
+/-- `h = 0` as a Boolean (the model's check). -/
+noncomputable def isZeroB (h : F) : Bool := @decide (h = zero) (Classical.propDecidable _)
+
+theorem isZeroB_iff (h : F) : isZeroB h = true ↔ h = zero := by
+  unfold isZeroB; exact @decide_eq_true_iff _ (Classical.propDecidable _)
+
 /-- The point the weight reads: the claims' points, then the challenges. -/
 def Env.x (env : Env F) : List F := env.pts ++ env.ch
 
@@ -85,7 +91,7 @@ noncomputable instance model (env : Env F) : RecvOps (Model env) (St F) where
   recv t tag k :=
     { t with s := t.s ++ (List.range k.toNat).map fun i => (env.P (env.ch.take t.d) tag.toNat).getD i zero }
   draw t := { t with s := t.s ++ [env.ch.getD t.d zero], d := t.d + 1 }
-  assertZero t h := { t with ok := t.ok && @decide ((h : F) = zero) (Classical.propDecidable _) }
+  assertZero t h := { t with ok := t.ok && isZeroB (h : F) }
   absorb t _ _ := t
   absorbWord t _ _ := t
 
@@ -109,7 +115,7 @@ variable {env : Env F}
 @[simp] theorem draw_def (t : St F) :
     RecvOps.draw (H := Model env) t = { t with s := t.s ++ [env.ch.getD t.d zero], d := t.d + 1 } := rfl
 @[simp] theorem assertZero_def (t : St F) (h : Model env) :
-    RecvOps.assertZero t h = { t with ok := t.ok && @decide ((h : F) = zero) (Classical.propDecidable _) } := rfl
+    RecvOps.assertZero t h = { t with ok := t.ok && isZeroB (h : F) } := rfl
 @[simp] theorem absorb_def (t : St F) (tag : UInt64) (h : Model env) : RecvOps.absorb t tag h = t := rfl
 @[simp] theorem absorbWord_def (t : St F) (tag w : UInt64) : RecvOps.absorbWord (H := Model env) t tag w = t := rfl
 
