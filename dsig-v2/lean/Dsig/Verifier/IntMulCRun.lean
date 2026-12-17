@@ -425,4 +425,55 @@ theorem pointOf_rounds (t : Tok env) (pre more : List F) (Q : List F → List F)
 
 end RoundsRun
 
+/-! ## The verdict only conjoins -/
+
+section OkFlow
+
+variable {env : Env F}
+
+theorem loop_ok_eq {α : Type} (n : UInt64) (f : α → UInt64 → α) (ok : α → Bool)
+    (hf : ∀ a i, ok (f a i) = ok a) : ∀ i acc, ok (IntMulC.loop n f i acc) = ok acc := by
+  intro i acc
+  induction i, acc using IntMulC.loop.induct n f with
+  | case1 i acc h ih => rw [IntMulC.loop, dite_eq_left_of_eq_true (eq_true h), ih, hf]
+  | case2 i acc h => rw [IntMulC.loop, dite_eq_right_of_eq_false (eq_false h)]
+
+theorem loop_ok_le {α : Type} (n : UInt64) (f : α → UInt64 → α) (ok : α → Bool)
+    (hf : ∀ a i, ok (f a i) = true → ok a = true) : ∀ i acc, ok (IntMulC.loop n f i acc) = true → ok acc = true := by
+  intro i acc
+  induction i, acc using IntMulC.loop.induct n f with
+  | case1 i acc h ih =>
+    rw [IntMulC.loop, dite_eq_left_of_eq_true (eq_true h)]; intro h'; exact hf _ _ (ih h')
+  | case2 i acc h => rw [IntMulC.loop, dite_eq_right_of_eq_false (eq_false h)]; exact id
+
+theorem pushAll_ok (t : Tok env) (n : UInt64) (f : Tok env → UInt64 → Model env) :
+    (IntMulC.pushAll t n f).ok = t.ok := by
+  unfold IntMulC.pushAll
+  refine loop_ok_eq n _ St.ok ?_ 0 t
+  intro a i; rfl
+
+theorem cubicRounds_ok (t : Tok env) (c : Model env) (vars tag : UInt64) :
+    (IntMulC.cubicRounds t c vars tag).ok = t.ok := by
+  unfold IntMulC.cubicRounds
+  refine loop_ok_eq vars _ St.ok ?_ 0 _
+  intro a i; rfl
+
+theorem quadRounds_ok (t : Tok env) (c : Model env) (vars tag : UInt64) :
+    (IntMulC.quadRounds t c vars tag).ok = t.ok := by
+  unfold IntMulC.quadRounds
+  refine loop_ok_eq vars _ St.ok ?_ 0 _
+  intro a i; rfl
+
+theorem pointOf_ok (t : Tok env) (rb w vars : UInt64) : (IntMulC.pointOf (H := Model env) t rb w vars).ok = t.ok :=
+  pushAll_ok _ _ _
+
+theorem assertZero_ok (t : Tok env) (h : Model env) :
+    (IntMulC.Ops.assertZero t h).ok = (t.ok && @decide ((h : F) = zero) (Classical.propDecidable _)) := rfl
+
+theorem decide_sub_eq (a b : F) :
+    @decide (sub a b = zero) (Classical.propDecidable _) = decide (a = b) := by
+  simp only [LawfulIntegralDomain.sub_eq_zero_iff]
+
+end OkFlow
+
 end Dsig.Verifier.IntMulCRun
