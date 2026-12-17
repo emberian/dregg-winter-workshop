@@ -135,7 +135,7 @@ theorem start_rel {f : Svm.FeatureSet} {elf : ByteArray} (rc : RuntimeCertificat
             ElfReloc.zeroByteArray_size]; omega,
         by simp only [Svm.Bytes.zeros, Svm.Bytes.size_mk, Array.size_replicate, Svm.stackMax]; omega,
         fun i _ => by rw [zeroByteArray_get, zeros_get]⟩
-    refine ⟨rfl, ?_, ?_, rfl, ?_, ?_, rfl, ?_, rfl, hb⟩
+    refine MemRel.single ?_ ?_ rfl ?_ ?_ rfl rfl (r := r) rfl hv0 hdata hwr hres rfl (Nat.le_of_lt hb)
     · simp only [MainnetBench.scenarioVm, Svm.Program.initState, hlow]
       exact ⟨_, rodataB_window rc.rodata⟩
     · simp only [MainnetBench.scenarioVm, Svm.Program.initState]
@@ -153,6 +153,5 @@ theorem start_rel {f : Svm.FeatureSet} {elf : ByteArray} (rc : RuntimeCertificat
         ⟨rfl, by rw [hz, Sbpf.zeroByteArray, ElfReloc.zeroByteArray_size]; omega,
           by rw [hz]; exact hheap', fun i _ => by rw [zeroByteArray_get, zeros_get]⟩
       exact hw _ hheap
-    · exact ⟨r, rfl, hv0, hdata, hwr, by rw [← hdata] at hres ⊢; exact hres⟩
 
 end SolanaLift.Refine

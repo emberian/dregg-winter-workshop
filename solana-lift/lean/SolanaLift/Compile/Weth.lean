@@ -104,11 +104,13 @@ theorem cu_sub_of_toInt {c N : Nat} {x : Int64} (hc : c < 2 ^ 63) (hN : N ≤ c)
 /-! ## The run on trjitt's machine -/
 
 /-- The certificate's image and program are the ones `compileToElf` loaded, for every compiled
-    function `g`. -/
+    function `g`, under a runtime without `virtual_address_space_adjustments` (`hv`):
+    `compileToElf` verifies with that runtime's stack frames. -/
 theorem certified {f : Svm.FeatureSet} {out : CompiledElf} (rc : RuntimeCertificate f out.elf)
+    (hv : f.active .virtual_address_space_adjustments = false)
     {g : LcnfFun} (h : compileToElf g = .ok out) : out.image = rc.image ∧ out.prog = rc.prog :=
   let s := compileToElf_sound _ _ h
-  rc.same s.1 s.2.1
+  rc.same s.1 (by rw [hv]; exact s.2.1)
 
 /-- **The certified program on trjitt's machine.** From the runtime's start
     state on input bytes `b` of at least 31216 bytes (the input of this
@@ -120,6 +122,7 @@ theorem certified {f : Svm.FeatureSet} {out : CompiledElf} (rc : RuntimeCertific
     `h`, `hB`: the emitter's two equations; `rc`: `certifyRuntime`; `hd`, `hcu`,
     `budget`: the invocation (serialized input, meter). -/
 theorem weth_run {f : Svm.FeatureSet} {out : CompiledElf} (rc : RuntimeCertificate f out.elf)
+    (hv : f.active .virtual_address_space_adjustments = false)
     (h : compileToElf wethTransferLcnf = .ok out) {B : Nat} (hB : stepBound out.prog = some B)
     (b : ByteArray) (hd : 31216 ≤ b.size) (cu : Nat) (hcu : cu < 2 ^ 63) (budget : B ≤ cu)
     (r2 : UInt64) :
@@ -129,7 +132,7 @@ theorem weth_run {f : Svm.FeatureSet} {out : CompiledElf} (rc : RuntimeCertifica
         N ≤ B ∧ o.cu = Int64.ofInt (cu : Int) - OfNat.ofNat N ∧
         ((Accepts b ∧ o.getReg 0 = 0 ∧ o.mem.input.data = credited b) ∨
           (¬ Accepts b ∧ o.getReg 0 ≠ 0 ∧ o.mem.input.data = b)) := by
-  obtain ⟨hi, hp⟩ := certified rc h
+  obtain ⟨hi, hp⟩ := certified rc hv h
   have hc : (Int64.ofInt (cu : Int)).toInt = cu := by
     rw [Int64.toInt_ofInt, Int.bmod_eq_of_le (by simp [Int64.size]) (by simp [Int64.size]; omega)]
   obtain ⟨o, run, lo, post⟩ := wethElf_runs_scenario out h B hB b hd (Int64.ofInt cu) r2
@@ -163,6 +166,7 @@ theorem weth_run {f : Svm.FeatureSet} {out : CompiledElf} (rc : RuntimeCertifica
     4 GiB, at least 31216 bytes): the serializer, as `weth_input` shows for
     this program's instruction. -/
 theorem weth_runs_on_svm {f : Svm.FeatureSet} {out : CompiledElf} (rc : RuntimeCertificate f out.elf)
+    (hv : f.active .virtual_address_space_adjustments = false)
     (h : compileToElf wethTransferLcnf = .ok out) {B : Nat} (hB : stepBound out.prog = some B)
     {σ : Type} (hd : Svm.SyscallHandler σ) (env : σ) (cu : Nat) (hcu : cu < 2 ^ 63)
     (budget : B ≤ cu) (heapSize : Nat) (hheap : 32768 ≤ heapSize) (hheap' : heapSize ≤ 2 ^ 32)
@@ -175,15 +179,16 @@ theorem weth_runs_on_svm {f : Svm.FeatureSet} {out : CompiledElf} (rc : RuntimeC
             { rodata := rc.loaded.image.extract 0 rc.loaded.rodataSz,
               stack := Svm.Bytes.zeros Svm.stackMax, heap := Svm.Bytes.zeros heapSize,
               input := #[r], resizeDelta := resize } r2) env = .exit sv' env ∧
-        N ≤ B ∧ sv'.cu = cu - N ∧ ∃ r', sv'.mem.input = #[r'] ∧
-        ((Accepts b ∧ sv'.getReg 0 = 0 ∧ r'.data = credited b) ∨
-          (¬ Accepts b ∧ sv'.getReg 0 ≠ 0 ∧ r'.data = b)) := by
-  obtain ⟨o, N, run, hN, left, post⟩ := weth_run rc h hB b hsz cu hcu budget r2
-  obtain ⟨sv', hrun, hs'⟩ := runRefinesWithoutSyscalls rc.prog _ hd _ _ o _ env rc.progRel
+        N ≤ B ∧ sv'.cu = cu - N ∧ ∃ h0 : 0 < sv'.mem.input.size,
+        ((Accepts b ∧ sv'.getReg 0 = 0 ∧ (sv'.mem.input[0]'h0).data = credited b) ∨
+          (¬ Accepts b ∧ sv'.getReg 0 ≠ 0 ∧ (sv'.mem.input[0]'h0).data = b)) := by
+  obtain ⟨o, N, run, hN, left, post⟩ := weth_run rc hv h hB b hsz cu hcu budget r2
+  obtain ⟨sv', hrun, hs', -⟩ := runRefinesWithoutSyscalls rc.prog _ hd _ _ o _ env rc.progRel
     (start_rel rc cu hcu heapSize hheap hheap' r b hv0 hdata hwr hres hb r2 resize) run
-  obtain ⟨r', hin, -, hdat, -⟩ := hs'.mem.input
+  have h0 : 0 < sv'.mem.input.size := by rw [hs'.mem.count]; omega
+  have hdat : (sv'.mem.input[0]'h0).data = o.mem.input.data := (hs'.mem.input 0 h0).data.symm
   have r0 : sv'.getReg 0 = o.getReg 0 := (hs'.reg 0 (by decide)).symm
-  refine ⟨sv', N, hrun, hN, cu_after hcu (by omega) hs'.cuSmall left hs'.cu, r', hin, ?_⟩
+  refine ⟨sv', N, hrun, hN, cu_after hcu (by omega) hs'.cuSmall left hs'.cu, h0, ?_⟩
   rw [r0, hdat]
   exact post
 
@@ -555,9 +560,8 @@ set_option maxHeartbeats 1000000 in
     program owns both token accounts), the runtime's growth accounting and
     the bank's account invariants, used only when the program approves;
     `hcu`, `heap`, `heapMax`, `budget`, the invocation's compute budget and
-    heap. The certificate also fixes the serializer's layout: its program
-    relation holds only with `virtual_address_space_adjustments` off, the
-    aligned layout with copied account data that `Svm`'s serializer models. -/
+    heap. `hvas`: the feature set, without `virtual_address_space_adjustments`: the
+    aligned layout with copied account data that this proof reads. -/
 theorem weth_bpfExecute (invoke : Svm.Invoker) (env : Svm.ExecEnv) {out : CompiledElf}
     (rc : RuntimeCertificate env.features out.elf) (h : compileToElf wethTransferLcnf = .ok out)
     {B : Nat} (hB : stepBound out.prog = some B) {t : Svm.TxnCtx} {instr : Svm.InstrInfo}
@@ -565,7 +569,8 @@ theorem weth_bpfExecute (invoke : Svm.Invoker) (env : Svm.ExecEnv) {out : Compil
     (prog : t.programKey? instr = some pk) (call : WethCall t instr kh ks kd hold src dst)
     (rules : WethRules t instr pk hold src dst) (cu : Nat) (hcu : cu < 2 ^ 63)
     (heap : 32768 ≤ env.heapSize) (heapMax : env.heapSize ≤ Svm.heapMax)
-    (budget : Svm.heapCost env.heapSize + B ≤ cu) :
+    (budget : Svm.heapCost env.heapSize + B ≤ cu)
+    (hvas : (Svm.SerializeCfg.ofFeatures env.features).vasAdjust = false) :
     ∃ N, N ≤ B ∧
       (Approves instr kh src →
         Svm.bpfExecute invoke env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false =
@@ -578,11 +583,10 @@ theorem weth_bpfExecute (invoke : Svm.Invoker) (env : Svm.ExecEnv) {out : Compil
       (¬ Approves instr kh src → ∃ code : UInt64, code ≠ 0 ∧
         Svm.bpfExecute invoke env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false =
           ⟨t, cu - Svm.heapCost env.heapSize - N, .fail (Svm.programError code.toNat)⟩) := by
-  have hvas : (Svm.SerializeCfg.ofFeatures env.features).vasAdjust = false := rc.progRel.vas
   obtain ⟨sr, ok, input, regions, big, small, pre, R₀, R₁, R₂, cnt, ixLen, ix⟩ :=
     weth_input (Svm.SerializeCfg.ofFeatures env.features) hvas prog call
   have acc := accepts_iff call R₀ R₁ R₂ cnt ixLen ix
-  obtain ⟨o, N, run, hN, left, post⟩ := weth_run rc h hB sr.buffer big
+  obtain ⟨o, N, run, hN, left, post⟩ := weth_run rc hvas h hB sr.buffer big
     (cu - Svm.heapCost env.heapSize) (by omega) (by omega)
     (UInt64.ofNat (if env.features.active .provide_instruction_data_offset_in_vm_r2 then
       sr.instrDataAddr else 0))

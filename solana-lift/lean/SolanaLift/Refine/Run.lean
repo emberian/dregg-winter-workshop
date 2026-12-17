@@ -50,7 +50,8 @@ theorem run_go {σ : Type} (prog : Sbpf.VerifiedProgram) (p : Svm.Program) (I : 
     (hh : HandlerRel p I sysJ h) :
     ∀ (n : Nat) (j out : Sbpf.VmState) (s : Svm.VmState) (env : σ) (F : Nat),
       StateRel p j s → I env → s.cu + 1 ≤ F → Sbpf.runFuel prog sysJ n j = .halt .ok out →
-      ∃ s' env', Svm.runFuel p h F s env = .exit s' env' ∧ I env' ∧ StateRel p out s' := by
+      ∃ s' env', Svm.runFuel p h F s env = .exit s' env' ∧ I env' ∧ StateRel p out s' ∧
+        s'.mem.resizeDelta = s.mem.resizeDelta := by
   intro n
   induction n with
   | zero => intro j out s env F _ _ _ hr; cases hr
@@ -67,7 +68,7 @@ theorem run_go {σ : Type} (prog : Sbpf.VerifiedProgram) (p : Svm.Program) (I : 
         · have : j.cu ≤ 0 := hs.cu_le_zero.mpr h0
           simp [Sbpf.stepInsn, this] at hr
         · exact h0
-      obtain ⟨s1, hst, hrel⟩ := syscallRefines prog p j s key hp hs hat hcu
+      obtain ⟨s1, hst, hrel, hr1⟩ := syscallRefines prog p j s key hp hs hat hcu
       have hcu1 := (step_cu hst).2 key s1 rfl
       rw [hst]
       have hpos : ¬ j.cu ≤ 0 := fun h0 => by rw [hs.cu_le_zero] at h0; omega
@@ -87,10 +88,11 @@ theorem run_go {σ : Type} (prog : Sbpf.VerifiedProgram) (p : Svm.Program) (I : 
         exact hsys.elim
       | cont j' =>
         intro hsys hr
-        obtain ⟨s'', env', hhx, hI', hrel'⟩ := hsys
+        obtain ⟨s'', env', hhx, hI', hrel', hr2⟩ := hsys
         simp only at hr
         simp only [hhx]
-        exact ih j' out _ env' F' hrel' hI' (by simp; omega) hr
+        obtain ⟨s3, env3, run, hI3, hrel3, hr3⟩ := ih j' out _ env' F' hrel' hI' (by simp; omega) hr
+        exact ⟨s3, env3, run, hI3, hrel3, hr3.trans (hr2.trans hr1)⟩
     · have hns : ∀ key, ¬ AtSyscall prog j key := fun key h => hat ⟨key, h⟩
       have hag := step_agrees prog p sysJ j s hp hs hns
       revert hag hr
@@ -98,16 +100,17 @@ theorem run_go {σ : Type} (prog : Sbpf.VerifiedProgram) (p : Svm.Program) (I : 
       intro hr hag
       cases o with
       | cont j' =>
-        obtain ⟨s', hst, hrel⟩ := hag
+        obtain ⟨s', hst, hrel, hr1⟩ := hag
         have hcu1 := (step_cu hst).1 s' rfl
         rw [hst]
-        exact ih j' out s' env F' hrel hI (by omega) hr
+        obtain ⟨s3, env3, run, hI3, hrel3, hr3⟩ := ih j' out s' env F' hrel hI (by omega) hr
+        exact ⟨s3, env3, run, hI3, hrel3, hr3.trans hr1⟩
       | halt c st' =>
         cases c <;> simp at hr
         subst hr
-        obtain ⟨s', hst, hrel⟩ := hag
+        obtain ⟨s', hst, hrel, hr1⟩ := hag
         rw [hst]
-        exact ⟨s', env, rfl, hI, hrel⟩
+        exact ⟨s', env, rfl, hI, hrel, hr1⟩
 
 /-- **`RunRefines` holds.** -/
 theorem runRefines : RunRefines := by

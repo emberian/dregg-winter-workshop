@@ -107,14 +107,14 @@ def progRelB (prog : Sbpf.VerifiedProgram) (p : Svm.Program) : Bool :=
   Sbpf.callFrameBump prog.version prog.cfg == UInt64.ofNat p.stackBump &&
   prog.cfg.enableStackFrameGaps == p.stackGaps && prog.cfg.stackFrameSize == Svm.stackFrameSize &&
   prog.cfg.textVaddr == 0x100000000 + UInt64.ofNat p.textOff &&
-  decide (p.textOff + 8 * prog.numSlots ≤ 2 ^ 32) && !p.vasAdjust && slotsB prog p
+  decide (p.textOff + 8 * prog.numSlots ≤ 2 ^ 32) && slotsB prog p
 
 /-- **The check decides `ProgRel`** (in the direction that discharges it). -/
 theorem progRelB_sound {prog : Sbpf.VerifiedProgram} {p : Svm.Program}
     (h : progRelB prog p = true) : ProgRel prog p := by
   simp only [progRelB, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, Bool.not_eq_true'] at h
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hv, hsz⟩, hsl⟩, he⟩, hd⟩, hb⟩, hg⟩, hf⟩, ht⟩, hte⟩, hvas⟩, hs⟩ := h
-  refine ⟨hv, hsz, hsl, he, hd, hb, hg, hf, ht, hte, hvas, ?_⟩
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hv, hsz⟩, hsl⟩, he⟩, hd⟩, hb⟩, hg⟩, hf⟩, ht⟩, hte⟩, hs⟩ := h
+  refine ⟨hv, hsz, hsl, he, hd, hb, hg, hf, ht, hte, ?_⟩
   intro pc i hi
   have hpc : pc < prog.numSlots := by
     rw [← hsz]; exact (Array.getElem?_eq_some_iff.mp hi).1

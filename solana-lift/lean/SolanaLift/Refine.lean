@@ -25,12 +25,17 @@ machines, so that a run trjitt proves is a run of the runtime's interpreter.
 * **Compute meter**: `Svm` counts in `Nat`, trjitt in `Int64`; they agree
   below `2^63`. Both charge one unit before each instruction.
 * **Call frames**: trjitt stores the return pc, `Svm` the pc of the call.
-* **Memory** (`MemRel`). trjitt has four flat regions found by address
-  range. `Svm` selects a region by the top 32 address bits. Each trjitt
-  region is a window of the `Svm` buffer of the same kind: the input region
-  is the whole of one writable `Svm` input region; stack, heap and rodata
-  may be shorter than `Svm`'s (trjitt's harness allocates a 4096-byte stack
-  for a program without internal calls, the runtime always 64 frames).
+* **Memory** (`MemRel`). trjitt has four flat regions and the further input
+  regions `extRegions`, found by address range. `Svm` selects a region by the
+  top 32 address bits, and an input sub-region by its reserved address range
+  (`Svm.Memory.inputIdx`). trjitt's stack, heap and rodata are windows of the
+  `Svm` buffers of the same kind, possibly shorter (trjitt's harness allocates
+  a 4096-byte stack for a program without internal calls, the runtime always
+  64 frames). trjitt's input regions, `input` then `extRegions` (`inputAt`),
+  are the `Svm` input regions one by one (`InputRel`: address offset, bytes,
+  writability, reserved size), which lie in order. A copied input is one
+  region; with `virtual_address_space_adjustments` each account has a
+  metadata region and a data region.
 * **Syscalls**. `Svm.step` reports a syscall with the state the handler is
   to act on, and trjitt's `stepInsn` hands its handler the same state
   (`SyscallRefines`). What the handlers do is a hypothesis of the run
@@ -59,8 +64,13 @@ program) and `HandlerRel` (the syscall handlers agree).
   (`MemRegion.offsetOfGapped`; Agave's `vm_to_host` and `Svm.Memory.translate`
   allow it). Exact agreement needs equal buffers and that rule changed in
   trjitt.
-* `virtual_address_space_adjustments` and direct mapping (`extRegions`,
-  several input regions, `growForWrite`).
+* A store past the end of a writable account region. With
+  `virtual_address_space_adjustments` the runtime grows the region inside its
+  reserved range (`Svm.Memory.growForWrite`); trjitt's `storeExtRegions`
+  faults. A store trjitt completes lies inside its region, where the runtime
+  grows nothing (`growForWrite_of_translate`), so every trjitt run that halts
+  with `.ok` is still an `Svm` run; a run whose program grows an account in
+  place has no trjitt counterpart.
 * Syscalls whose result depends on the host environment (CPI, sysvars,
   return data): trjitt's `SyscallHandler` is a function of the machine state
   alone, so `HandlerRel` can only be met by handlers that ignore `Svm`'s
@@ -190,7 +200,6 @@ structure ProgRel (prog : Sbpf.VerifiedProgram) (p : Svm.Program) : Prop where
   /-- `callx` targets: the text starts `textOff` bytes into region 1 and ends inside it. -/
   textVaddr : prog.cfg.textVaddr = 0x100000000 + UInt64.ofNat p.textOff
   textEnd : p.textOff + 8 * prog.numSlots ≤ 2 ^ 32
-  vas : p.vasAdjust = false
   lifts : ∀ pc i, prog.insns[pc]? = some (some i) → ∃ x, p.instrAt pc = some x ∧ Lifts prog p pc i x
 
 /-! ## States -/
@@ -203,8 +212,21 @@ structure Window (r : Sbpf.MemRegion) (base : UInt64) (k : Nat) (b : ByteArray) 
   small : b.size ≤ 2 ^ 32
   bytes : ∀ i, i < r.data.size → r.data.get! i = b.get! (k + i)
 
+/-- trjitt's input regions in the runtime's order: `input`, then `extRegions`. -/
+def inputAt (j : Sbpf.GuestMem) (i : Nat) : Sbpf.MemRegion :=
+  if i = 0 then j.input else j.extRegions[i - 1]!
+
+/-- trjitt's input region `r` is the runtime's input region `x`: at the address of its
+    offset in the input region, with its bytes and writability, its bytes inside the address
+    space reserved for it and inside the input region's 4 GiB. -/
+structure InputRel (r : Sbpf.MemRegion) (x : Svm.InputRegion) : Prop where
+  vaddr : r.vaddr = Svm.inputRegionStart + UInt64.ofNat x.vaddrOffset
+  data : r.data = x.data
+  writable : r.writable = x.writable
+  reserved : x.data.size ≤ x.addressSpaceReserved
+  small : x.vaddrOffset + x.data.size ≤ 2 ^ 32
+
 structure MemRel (cfg : Svm.MemCfg) (j : Sbpf.GuestMem) (s : Svm.Memory) : Prop where
-  flat : j.extRegions = #[]
   rodata : ∃ k, Window j.rodata (if cfg.lowerRodata then 0 else 0x100000000) k s.rodata
   stack : Window j.stack Svm.stackRegionStart 0 s.stack
   stackWritable : j.stack.writable = true
@@ -213,11 +235,41 @@ structure MemRel (cfg : Svm.MemCfg) (j : Sbpf.GuestMem) (s : Svm.Memory) : Prop 
   stackSmall : s.stack.size ≤ 2 ^ 31
   heap : Window j.heap 0x300000000 0 s.heap
   heapWritable : j.heap.writable = true
-  /-- The input is one `Svm` region holding exactly trjitt's input bytes. -/
-  input : ∃ r, s.input = #[r] ∧ r.vaddrOffset = 0 ∧ r.data = j.input.data ∧
-    r.writable = j.input.writable ∧ j.input.data.size ≤ r.addressSpaceReserved
+  /-- One runtime input region per trjitt input region: `input`, then each of `extRegions`
+      (one region for a copied input; a metadata region and a data region per account with
+      `virtual_address_space_adjustments`). -/
+  count : s.input.size = j.extRegions.size + 1
+  /-- Region by region, trjitt's input regions are the runtime's. -/
+  input : ∀ i (h : i < s.input.size), InputRel (inputAt j i) s.input[i]
+  /-- The runtime's input regions lie in order: each one's reserved address range ends before
+      any later region starts (the serializer lays them end to end). -/
+  ordered : ∀ i k (hik : i < k) (hk : k < s.input.size),
+    (s.input[i]'(Nat.lt_trans hik hk)).vaddrOffset +
+      (s.input[i]'(Nat.lt_trans hik hk)).addressSpaceReserved ≤ s.input[k].vaddrOffset
   inputVaddr : j.input.vaddr = Svm.inputRegionStart
-  inputSmall : j.input.data.size < 2 ^ 32
+
+/-- **A copied input is one region.** The runtime without
+    `virtual_address_space_adjustments` maps the serialized input as one writable region at
+    offset 0; trjitt's flat `input` region showing exactly its bytes, with no further regions,
+    is related to it. -/
+theorem MemRel.single {cfg : Svm.MemCfg} {j : Sbpf.GuestMem} {s : Svm.Memory}
+    (rodata : ∃ k, Window j.rodata (if cfg.lowerRodata then 0 else 0x100000000) k s.rodata)
+    (stack : Window j.stack Svm.stackRegionStart 0 s.stack) (stackWritable : j.stack.writable = true)
+    (stackSmall : s.stack.size ≤ 2 ^ 31) (heap : Window j.heap 0x300000000 0 s.heap)
+    (heapWritable : j.heap.writable = true) (flat : j.extRegions = #[]) {r : Svm.InputRegion}
+    (hin : s.input = #[r]) (hv0 : r.vaddrOffset = 0) (hdata : r.data = j.input.data)
+    (hwr : r.writable = j.input.writable) (hres : j.input.data.size ≤ r.addressSpaceReserved)
+    (hvaddr : j.input.vaddr = Svm.inputRegionStart) (hsmall : j.input.data.size ≤ 2 ^ 32) :
+    MemRel cfg j s := by
+  refine ⟨rodata, stack, stackWritable, stackSmall, heap, heapWritable, by simp [hin, flat],
+    fun i hi => ?_, fun i k hik hk => ?_, hvaddr⟩
+  · have hi0 : i = 0 := by simp [hin] at hi; omega
+    subst hi0
+    rw [show s.input[0]'hi = r by simp [hin]]
+    refine ⟨?_, hdata.symm, hwr.symm, by rw [hdata]; exact hres, by rw [hv0, hdata]; omega⟩
+    show j.input.vaddr = _
+    rw [hvaddr, hv0]; rfl
+  · simp [hin] at hk; omega
 
 /-- trjitt keeps the pc to return to, `Svm` the pc of the call. -/
 def FrameRel (f : Sbpf.CallFrame) (g : Svm.Frame) : Prop :=
@@ -250,15 +302,19 @@ def AtSyscall (prog : Sbpf.VerifiedProgram) (j : Sbpf.VmState) (key : UInt32) : 
 /-- **One step.** Away from a syscall instruction, a trjitt step that
     continues is the `Svm` step, a trjitt exit is an `Svm` exit, and the
     faults that do not depend on memory are the `Svm` faults; related states
-    stay related. Nothing is claimed of an access violation or of a rejected
-    call target. -/
+    stay related, and the account-growth total `Svm.Memory.resizeDelta` is
+    kept (trjitt completes no store past a region's end, so the runtime
+    grows no region). Nothing is claimed of an access violation or of a
+    rejected call target. -/
 def StepRefines : Prop :=
   ∀ (prog : Sbpf.VerifiedProgram) (p : Svm.Program) (sys : Sbpf.SyscallHandler)
     (j : Sbpf.VmState) (s : Svm.VmState),
     ProgRel prog p → StateRel p j s → (∀ key, ¬ AtSyscall prog j key) →
     match Sbpf.stepInsn prog sys j with
-    | .cont j' => ∃ s', Svm.step p s = .next s' ∧ StateRel p j' s'
-    | .halt .ok j' => ∃ s', Svm.step p s = .exit s' ∧ StateRel p j' s'
+    | .cont j' => ∃ s', Svm.step p s = .next s' ∧ StateRel p j' s' ∧
+        s'.mem.resizeDelta = s.mem.resizeDelta
+    | .halt .ok j' => ∃ s', Svm.step p s = .exit s' ∧ StateRel p j' s' ∧
+        s'.mem.resizeDelta = s.mem.resizeDelta
     | .halt .outOfCompute _ => Svm.step p s = .fault .exceededMaxInstructions s
     | .halt .executionOverrun j' => ∃ s', Svm.step p s = .fault .executionOverrun s' ∧
         StateRel p j' s'
@@ -276,14 +332,16 @@ def SyscallRefines : Prop :=
     (key : UInt32),
     ProgRel prog p → StateRel p j s → AtSyscall prog j key → 0 < s.cu →
     ∃ s', Svm.step p s = .syscall key s' ∧
-      StateRel p { j with cu := j.cu - 1, pc := j.pc + 1 } s'
+      StateRel p { j with cu := j.cu - 1, pc := j.pc + 1 } s' ∧
+      s'.mem.resizeDelta = s.mem.resizeDelta
 
 /-! ## Runs -/
 
 /-- The two syscall handlers agree whenever trjitt's continues: on related
     states, and an `Svm` environment satisfying `I`, the `Svm` handler
     completes, keeps `I`, and leaves a state related to trjitt's once `Svm`
-    has clamped the meter to what the caller had.
+    has clamped the meter to what the caller had, with the account-growth
+    total as it was.
 
     A syscall never ends the program successfully (Agave and `Svm` have no
     such syscall: an exit is the `exit` instruction), so trjitt's handler
@@ -297,7 +355,7 @@ def HandlerRel {σ : Type} (p : Svm.Program) (I : σ → Prop) (sysJ : Sbpf.Sysc
   ∀ (key : UInt32) (j : Sbpf.VmState) (s : Svm.VmState) (env : σ), StateRel p j s → I env →
     match sysJ key j with
     | .cont j' => ∃ s' env', h key s env = .exit s' env' ∧ I env' ∧
-        StateRel p j' { s' with cu := min s'.cu s.cu }
+        StateRel p j' { s' with cu := min s'.cu s.cu } ∧ s'.mem.resizeDelta = s.mem.resizeDelta
     | .halt .ok _ => False
     | .halt _ _ => True
 
@@ -309,7 +367,8 @@ def RunRefines : Prop :=
     (j out : Sbpf.VmState) (s : Svm.VmState) (env : σ),
     ProgRel prog p → HandlerRel p I sysJ h → StateRel p j s → I env →
     Sbpf.runFuel prog sysJ fuel j = .halt .ok out →
-    ∃ s' env', Svm.run p h s env = .exit s' env' ∧ I env' ∧ StateRel p out s'
+    ∃ s' env', Svm.run p h s env = .exit s' env' ∧ I env' ∧ StateRel p out s' ∧
+      s'.mem.resizeDelta = s.mem.resizeDelta
 
 /-- **Runs without syscalls.** A trjitt run that halts with `.ok` under the
     handler that stops at any syscall is a completed `Svm.run` under every
@@ -319,14 +378,15 @@ def RunRefinesWithoutSyscalls : Prop :=
     (fuel : Nat) (j out : Sbpf.VmState) (s : Svm.VmState) (env : σ),
     ProgRel prog p → StateRel p j s →
     Sbpf.runFuel prog Sbpf.defaultSyscallHandler fuel j = .halt .ok out →
-    ∃ s', Svm.run p h s env = .exit s' env ∧ StateRel p out s'
+    ∃ s', Svm.run p h s env = .exit s' env ∧ StateRel p out s' ∧
+      s'.mem.resizeDelta = s.mem.resizeDelta
 
 /-- The second statement is the first at the handler that never continues. -/
 theorem withoutSyscalls_of_runRefines (run : RunRefines) : RunRefinesWithoutSyscalls := by
   intro σ prog p h fuel j out s env pr sr halted
-  obtain ⟨s', env', ran, same, rel⟩ :=
+  obtain ⟨s', env', ran, same, rel, resize⟩ :=
     run (σ := σ) prog p (· = env) Sbpf.defaultSyscallHandler h fuel j out s env pr
       (fun _ _ _ _ _ _ => trivial) sr rfl halted
-  exact ⟨s', same ▸ ran, rel⟩
+  exact ⟨s', same ▸ ran, rel, resize⟩
 
 end SolanaLift.Refine

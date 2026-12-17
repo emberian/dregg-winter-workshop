@@ -123,8 +123,8 @@ theorem alu_agrees {p : Svm.Program} {v : Version} (hv : p.version = version v)
 
 /-- The conclusion of `StepRefines` for one pair of results. -/
 def Agree (p : Svm.Program) (s : Svm.VmState) : Sbpf.StepOutcome → Svm.StepResult → Prop
-  | .cont j', r => ∃ s', r = .next s' ∧ StateRel p j' s'
-  | .halt .ok j', r => ∃ s', r = .exit s' ∧ StateRel p j' s'
+  | .cont j', r => ∃ s', r = .next s' ∧ StateRel p j' s' ∧ s'.mem.resizeDelta = s.mem.resizeDelta
+  | .halt .ok j', r => ∃ s', r = .exit s' ∧ StateRel p j' s' ∧ s'.mem.resizeDelta = s.mem.resizeDelta
   | .halt .outOfCompute _, r => r = .fault .exceededMaxInstructions s
   | .halt .executionOverrun j', r => ∃ s', r = .fault .executionOverrun s' ∧ StateRel p j' s'
   | .halt .divByZeroOrOverflow j', r => ∃ s' f, r = .fault f s' ∧
@@ -379,11 +379,11 @@ theorem alu_none {p : Svm.Program} {s : Svm.VmState} {m : Svm.Machine} {x : Svm.
 theorem alu_some {p : Svm.Program} {s : Svm.VmState} {m : Svm.Machine} {x : Svm.Instr}
     {d : Svm.Reg} {c : Nat} {r : UInt64} {j : Sbpf.VmState}
     (hag : AluAgrees p m x d (some r)) (hpc : m.pc = j.pc)
-    (h : StateRel p j ⟨m.setReg d r, c⟩) :
+    (h : StateRel p j ⟨m.setReg d r, c⟩) (hr : m.mem.resizeDelta = s.mem.resizeDelta) :
     Agree p s (.cont { j with pc := j.pc + 1 }) ((Svm.exec p m x).withCu m c) := by
   simp only [AluAgrees] at hag
   rw [hag]
-  refine ⟨_, rfl, ?_⟩
+  refine ⟨_, rfl, ?_, hr⟩
   have := h.setPc (j.pc + 1)
   rw [← hpc] at this ⊢
   exact this
@@ -428,10 +428,11 @@ theorem sx16_off (off : Int16) : Int64.toUInt64 (Int64.ofInt off.toInt) = Svm.sx
 
 theorem next_some {p : Svm.Program} {s : Svm.VmState} {m : Svm.Machine} {x : Svm.Instr}
     {c n : Nat} {m' : Svm.Machine} {j : Sbpf.VmState}
-    (he : Svm.exec p m x = .next (m'.setPc n)) (h : StateRel p j ⟨m', c⟩) :
+    (he : Svm.exec p m x = .next (m'.setPc n)) (h : StateRel p j ⟨m', c⟩)
+    (hr : m'.mem.resizeDelta = s.mem.resizeDelta) :
     Agree p s (.cont { j with pc := n }) ((Svm.exec p m x).withCu m c) := by
   rw [he]
-  exact ⟨_, rfl, h.setPc n⟩
+  exact ⟨_, rfl, h.setPc n, hr⟩
 
 theorem endian_exec (p : Svm.Program) (m : Svm.Machine) (d : Svm.Reg) (k : EndianKind) :
     Svm.exec p m (.endian (endian k).1 d (endian k).2) =
@@ -472,7 +473,8 @@ theorem step_agrees (prog : Sbpf.VerifiedProgram) (p : Svm.Program) (sys : Sbpf.
   rw [svm_step_instr hcu hx]
   have hsys : ∀ key, i ≠ .callSyscall key := fun key e => hns key (by unfold AtSyscall; rw [← e]; exact ho)
   have hpc : j.pc = s.pc := hs.pc
-  generalize s.toMachine = m at h1 ⊢
+  generalize hm0 : s.toMachine = m at h1 ⊢
+  have hr0 : m.mem.resizeDelta = s.mem.resizeDelta := by rw [← hm0]
   have hmpc : m.pc = j.pc := h1.pc.symm
   have hpcb : j.pc < 2^32 := by have := hp.textEnd; omega
   cases i <;> simp only [Sbpf.stepInsn, hpos, hover, ite_false, getElem!_of_getElem? ho, Insn.slots]
@@ -484,7 +486,7 @@ theorem step_agrees (prog : Sbpf.VerifiedProgram) (p : Svm.Program) (sys : Sbpf.
     cases hev : evalAlu64 prog.version op true (m.getReg d') (Svm.sx32 imm.toUInt32) <;>
       rw [hev] at hag
     · exact alu_none hag (h1.faultKind _)
-    · exact alu_some hag hmpc (h1.setReg hd _)
+    · exact alu_some hag hmpc (h1.setReg hd _) hr0
   case alu64Reg op dst src =>
     obtain ⟨d', s', hd, hs', ha⟩ := hl
     have hag := alu_agrees hp.version ha m
@@ -493,7 +495,7 @@ theorem step_agrees (prog : Sbpf.VerifiedProgram) (p : Svm.Program) (sys : Sbpf.
     cases hev : evalAlu64 prog.version op false (m.getReg d') (m.getReg s') <;>
       rw [hev] at hag
     · exact alu_none hag (h1.faultKind _)
-    · exact alu_some hag hmpc (h1.setReg hd _)
+    · exact alu_some hag hmpc (h1.setReg hd _) hr0
   case alu32Imm op dst imm =>
     obtain ⟨d', hd, ha⟩ := hl
     have hag := alu_agrees hp.version ha m
@@ -502,7 +504,7 @@ theorem step_agrees (prog : Sbpf.VerifiedProgram) (p : Svm.Program) (sys : Sbpf.
     cases hev : evalAlu32 prog.version op true (m.getReg d') (Svm.sx32 imm.toUInt32) <;>
       rw [hev] at hag
     · exact alu_none hag (h1.faultKind _)
-    · exact alu_some hag hmpc (h1.setReg hd _)
+    · exact alu_some hag hmpc (h1.setReg hd _) hr0
   case alu32Reg op dst src =>
     obtain ⟨d', s', hd, hs', ha⟩ := hl
     have hag := alu_agrees hp.version ha m
@@ -511,42 +513,42 @@ theorem step_agrees (prog : Sbpf.VerifiedProgram) (p : Svm.Program) (sys : Sbpf.
     cases hev : evalAlu32 prog.version op false (m.getReg d') (m.getReg s') <;>
       rw [hev] at hag
     · exact alu_none hag (h1.faultKind _)
-    · exact alu_some hag hmpc (h1.setReg hd _)
+    · exact alu_some hag hmpc (h1.setReg hd _) hr0
   case endian k dst =>
     obtain ⟨d', hd, rfl⟩ := hl
     rw [h1.getReg hd]
-    exact alu_some (endian_exec p m d' k) hmpc (h1.setReg hd _)
+    exact alu_some (endian_exec p m d' k) hmpc (h1.setReg hd _) hr0
   case lddw dst imm =>
     obtain ⟨d', lo, w2, hd, rfl, hw2, himm⟩ := hl
-    refine next_some (m' := m.setReg d' imm) ?_ (h1.setReg hd _)
+    refine next_some (m' := m.setReg d' imm) ?_ (h1.setReg hd _) hr0
     simp only [Svm.exec, hmpc, hw2, ← himm]
     simp [Svm.Machine.advance, Svm.Machine.setReg, Svm.Machine.setPc, hmpc]
   case ja off =>
     obtain ⟨rfl, hland⟩ := hl
-    refine next_some (m' := m) ?_ h1
+    refine next_some (m' := m) ?_ h1 hr0
     simp only [Svm.exec, hmpc, jumpTarget_eq hland hpcb]
   case jcc64Imm cnd dst off imm =>
     obtain ⟨d', hd, hland, rfl⟩ := hl
     rw [h1.getReg hd, sext32To64_int, jcc64_cond]
-    refine next_some (m' := m) ?_ h1
+    refine next_some (m' := m) ?_ h1 hr0
     simp only [Svm.exec, Svm.Operand.sx, hmpc, jumpTarget_eq hland hpcb]
     split <;> simp [Svm.Machine.advance, Svm.Machine.setPc, hmpc]
   case jcc64Reg cnd dst src off =>
     obtain ⟨d', s', hd, hs', hland, rfl⟩ := hl
     rw [h1.getReg hd, h1.getReg hs', jcc64_cond]
-    refine next_some (m' := m) ?_ h1
+    refine next_some (m' := m) ?_ h1 hr0
     simp only [Svm.exec, Svm.Operand.sx, hmpc, jumpTarget_eq hland hpcb]
     split <;> simp [Svm.Machine.advance, Svm.Machine.setPc, hmpc]
   case jcc32Imm cnd dst off imm =>
     obtain ⟨d', hd, hland, rfl⟩ := hl
     rw [h1.getReg hd, sext32To64_int, jcc32_cond]
-    refine next_some (m' := m) ?_ h1
+    refine next_some (m' := m) ?_ h1 hr0
     simp only [Svm.exec, Svm.Operand.sx, hmpc, jumpTarget_eq hland hpcb]
     split <;> simp [Svm.Machine.advance, Svm.Machine.setPc, hmpc]
   case jcc32Reg cnd dst src off =>
     obtain ⟨d', s', hd, hs', hland, rfl⟩ := hl
     rw [h1.getReg hd, h1.getReg hs', jcc32_cond]
-    refine next_some (m' := m) ?_ h1
+    refine next_some (m' := m) ?_ h1 hr0
     simp only [Svm.exec, Svm.Operand.sx, hmpc, jumpTarget_eq hland hpcb]
     split <;> simp [Svm.Machine.advance, Svm.Machine.setPc, hmpc]
   case callImm tgt =>
@@ -566,7 +568,7 @@ theorem step_agrees (prog : Sbpf.VerifiedProgram) (p : Svm.Program) (sys : Sbpf.
         exact ⟨⟨m, c⟩, rfl, h1⟩
       · rename_i hd
         rw [if_neg (by rw [← hp.depth]; simp only at hlen; omega)]
-        exact ⟨_, rfl, push_rel hp h1 hmpc tgt⟩
+        exact ⟨_, rfl, push_rel hp h1 hmpc tgt, hr0⟩
   case callReg r =>
     obtain ⟨d, sr, imm, rfl, hr10, hrv⟩ := hl
     have hlen := h1.frames_size
@@ -591,15 +593,15 @@ theorem step_agrees (prog : Sbpf.VerifiedProgram) (p : Svm.Program) (sys : Sbpf.
           by_cases f1 : p.version.callxUsesSrcReg = true
           · simp only [f1, if_true] at hrv ⊢
             rw [hv sr hrv.symm, if_neg hcond, htg]
-            exact ⟨_, rfl, push_rel hp h1 hmpc _⟩
+            exact ⟨_, rfl, push_rel hp h1 hmpc _, hr0⟩
           · by_cases f2 : p.version.callxUsesDstReg = true
             · simp only [f1, f2, if_true, if_false, Bool.false_eq_true] at hrv ⊢
               rw [getReg_pushed _ _ _ (by omega), hv d hrv.symm, if_neg hcond, htg]
-              exact ⟨_, rfl, push_rel hp h1 hmpc _⟩
+              exact ⟨_, rfl, push_rel hp h1 hmpc _, hr0⟩
             · simp only [f1, f2, if_false, Bool.false_eq_true] at hrv ⊢
               rw [getReg_pushed _ _ _ (by simp; omega),
                 hv ⟨imm.toNat % 16, Nat.mod_lt _ (by decide)⟩ hrv.symm, if_neg hcond, htg]
-              exact ⟨_, rfl, push_rel hp h1 hmpc _⟩
+              exact ⟨_, rfl, push_rel hp h1 hmpc _, hr0⟩
   case exit =>
     have hx' : x = .exit := hl
     subst hx'
@@ -615,7 +617,7 @@ theorem step_agrees (prog : Sbpf.VerifiedProgram) (p : Svm.Program) (sys : Sbpf.
         rw [hm] at hfr
         obtain ⟨⟨e6, e7, e8, e9, e10, epc⟩, hrest⟩ := hfr
         simp only [Svm.exec, hm]
-        refine ⟨_, rfl, ?_⟩
+        refine ⟨_, rfl, ?_, hr0⟩
         cases g with
         | mk r6 r7 r8 r9 r10 gpc =>
         simp only at e6 e7 e8 e9 e10 epc
@@ -629,7 +631,7 @@ theorem step_agrees (prog : Sbpf.VerifiedProgram) (p : Svm.Program) (sys : Sbpf.
     · rw [if_neg hne]
       have hm : m.frames = [] := List.eq_nil_of_length_eq_zero (by omega)
       simp only [Svm.exec, hm]
-      exact ⟨⟨m, c⟩, rfl, h1⟩
+      exact ⟨⟨m, c⟩, rfl, h1, hr0⟩
   case ldx w dst src off =>
     obtain ⟨d', s', hd, hs', rfl⟩ := hl
     rw [h1.getReg hs', sx16_off]
@@ -637,7 +639,7 @@ theorem step_agrees (prog : Sbpf.VerifiedProgram) (p : Svm.Program) (sys : Sbpf.
     · simp only [Agree]
     · rename_i v hld
       obtain ⟨l, ht, hv⟩ := load_refines hp h1.mem hld
-      refine next_some (m' := m.setReg d' v) ?_ (h1.setReg hd v)
+      refine next_some (m' := m.setReg d' v) ?_ (h1.setReg hd v) hr0
       simp only [Svm.exec, ht, hv]
       simp [Svm.Machine.advance, Svm.Machine.setReg, Svm.Machine.setPc, hmpc]
   case stx w dst src off =>
@@ -647,8 +649,8 @@ theorem step_agrees (prog : Sbpf.VerifiedProgram) (p : Svm.Program) (sys : Sbpf.
     · simp only [Agree]
     · rename_i mem' hst
       obtain ⟨l, ht, hrel⟩ := store_refines hp h1.mem hst
-      refine next_some (m' := m.setMem _) ?_ (h1.setMem hrel)
-      simp only [Svm.exec, growForWrite_id hp, ht, Svm.Operand.sx]
+      refine next_some (m' := m.setMem _) ?_ (h1.setMem hrel) ((store_resize _ _ _ _).trans hr0)
+      simp only [Svm.exec, growForWrite_of_translate ht, ht, Svm.Operand.sx]
       simp [Svm.Machine.advance, Svm.Machine.setMem, Svm.Machine.setPc, hmpc]
   case stImm w dst off imm =>
     obtain ⟨d', hd, rfl⟩ := hl
@@ -657,8 +659,8 @@ theorem step_agrees (prog : Sbpf.VerifiedProgram) (p : Svm.Program) (sys : Sbpf.
     · simp only [Agree]
     · rename_i mem' hst
       obtain ⟨l, ht, hrel⟩ := store_refines hp h1.mem hst
-      refine next_some (m' := m.setMem _) ?_ (h1.setMem hrel)
-      simp only [Svm.exec, growForWrite_id hp, ht, Svm.Operand.sx]
+      refine next_some (m' := m.setMem _) ?_ (h1.setMem hrel) ((store_resize _ _ _ _).trans hr0)
+      simp only [Svm.exec, growForWrite_of_translate ht, ht, Svm.Operand.sx]
       simp [Svm.Machine.advance, Svm.Machine.setMem, Svm.Machine.setPc, hmpc]
   case callSyscall key => exact absurd rfl (hsys key)
 
@@ -687,7 +689,7 @@ theorem syscallRefines : SyscallRefines := by
     · rw [if_pos hst, if_pos (hstatic hst), if_pos hsys]
     · rw [if_neg hst, if_pos hsys]
   rw [hex]
-  refine ⟨_, rfl, ?_⟩
+  refine ⟨_, rfl, ?_, rfl⟩
   have := h1.setPc (j.pc + 1)
   rw [hs.pc] at this ⊢
   exact this

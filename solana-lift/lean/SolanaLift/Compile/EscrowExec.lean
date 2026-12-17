@@ -92,6 +92,7 @@ theorem escrow_named (kc : Svm.Pubkey) (st : Escrow.St) (res : List Word) :
     Clock account holds the bank's current slot, which is the runtime's. -/
 theorem escrow_bpfExecute (reg : Addr) (invoke : Svm.Invoker) (env : Svm.ExecEnv)
     {out : CompiledElf} (rc : RuntimeCertificate env.features out.elf)
+    (hvas : (Svm.SerializeCfg.ofFeatures env.features).vasAdjust = false)
     (h : compileToElf (escrowCell reg) = .ok out) {B : Nat} (hB : stepBound out.prog = some B)
     {t : Svm.TxnCtx} {instr : Svm.InstrInfo} {pk ka kp kc kk : Svm.Pubkey}
     {aa pa ac ck : Svm.Account}
@@ -124,7 +125,7 @@ theorem escrow_bpfExecute (reg : Addr) (invoke : Svm.Invoker) (env : Svm.ExecEnv
           c.words = some code →
         Svm.bpfExecute invoke env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false =
           ⟨t, cu - Svm.heapCost env.heapSize - N, .fail (Svm.programError code.toNat)⟩) := by
-  obtain ⟨N, hN, hacc, hrej, hfail⟩ := cell_bpfExecute Escrow.cls reg escrowShape invoke env rc h hB
+  obtain ⟨N, hN, hacc, hrej, hfail⟩ := cell_bpfExecute Escrow.cls reg escrowShape invoke env rc hvas h hB
     (by unfold argsOff ixLenOff clockRecOff cellDataOff cellRecOff prRecOff cellDataLen; decide)
     (by decide) (by decide +kernel) (by decide)
     (by

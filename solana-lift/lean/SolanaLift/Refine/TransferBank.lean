@@ -41,10 +41,12 @@ set_option maxHeartbeats 4000000 in
     by the transaction and the bank's program account): `hfee`, `hload`
     (evaluations of `Svm.validateFeePayer` and `Svm.loadAccounts`), `hsys` (no
     instructions sysvar among the keys), `budgetIxs`, `room`, and the compute
-    budget's limits. -/
+    budget's limits, and `hvas`: the bank's feature set, without
+    `virtual_address_space_adjustments` (the leaf is proved for the copied single-buffer input). -/
 theorem transfer_commit {s x tt : List Word} (rel : Relation transferStep ports s x tt)
     (b : Svm.SlotBank) (tx : Svm.Txn) (a : Svm.Admitted) {elf : ByteArray}
     (rc : RuntimeCertificate b.features elf) (tc : Decompile.SplToken.Certificate elf)
+    (hvas : b.features.active .virtual_address_space_adjustments = false)
     (admit : Svm.admitTxn b.toBank tx = .ok a)
     (unseen : (a.nonce.isNone && b.toBank.alreadyProcessed tx) = false) {L : Nat}
     (hfee : (if tx.isWritableInMessage 0 then
@@ -110,7 +112,7 @@ theorem transfer_commit {s x tt : List Word} (rel : Relation transferStep ports 
     (Svm.executeInstrN 4 (a.executionEnv b.toBank (a.instructionContext tx L).accounts))
     (a.executionEnv b.toBank (a.instructionContext tx L).accounts) rc tc prog' call' src dst rules'
     (a.budget.unitLimit - Svm.computeBudgetUnits * m) (by omega) heap heapMax
-    (by rw [heapEnv, cb]; omega)
+    (by rw [heapEnv, cb]; omega) hvas
   -- The fee payer is a system account; the source and the destination are not it.
   obtain ⟨hk, hbefore, -⟩ := admitTxn_ok admit
   have hsize : a.before.size = a.keys.size := by rw [hbefore, Array.size_map]
