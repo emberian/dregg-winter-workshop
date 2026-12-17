@@ -34,7 +34,7 @@ open Dreggference.Evm.Tactics (EvmHoare hoare_seq hoare_weaken IsRevertOrHalt re
 open Dreggference.Evm.P3WideTimes (word word_length)
 open Dreggference.Evm.P3GateField (F)
 open Dreggference.Evm.P3WideField (rep rep_lt rep_inj)
-open Dreggference.Evm.P3WideLine (Fx Ln Fx.eval Ln.run Good Agree ln_spec good_iff)
+open Dreggference.Evm.P3WideLine (Fx Ln Fx.eval Ln.run Good Agree ln_spec good_iff dec dec_rep)
 open Dreggference.Evm.P3OrdinaryTape
 open scoped Dreggference.Evm.P3OrdinaryTape
 open Dreggference.Evm.P3OrdinaryProg (Returns returns_haltOk returns_error return_two)
@@ -43,18 +43,8 @@ set_option autoImplicit false
 
 /-! ## Memory as field elements -/
 
-open Classical in
-/-- The field element a packed word holds (zero for a word that holds none). -/
-noncomputable def dec (n : Nat) : F := if h : ∃ x : F, rep x = n then Classical.choose h else zero
-
-theorem dec_rep (x : F) : dec (rep x) = x := by
-  have h : ∃ y : F, rep y = rep x := ⟨x, rfl⟩
-  unfold dec
-  rw [dif_pos h]
-  exact rep_inj (Classical.choose_spec h)
-
 /-- The field elements memory holds, word by word. -/
-noncomputable def vals (G : Nat → UInt8) (a : Nat) : F := dec (val G a)
+def vals (G : Nat → UInt8) (a : Nat) : F := dec (val G a)
 
 theorem vals_of {G : Nat → UInt8} {a : Nat} {x : F} (h : val G a = rep x) : vals G a = x := by
   unfold vals; rw [h, dec_rep]

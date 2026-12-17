@@ -159,14 +159,14 @@ theorem and_mask (j k : Nat) : (32 * j + 32) &&& (64 * 2 ^ k - 1) = 32 * ((j + 1
 from 96 on. -/
 theorem mstore_fx (hR : HaltOk R) (hfn : fns[0]? = some P3Wide.productFn) (hrank : 0 < rank)
     {S : List Nat} (hS : ∀ a ∈ S, Good a = true) {ρ : Nat → F} (x : Fx) (hx : ∀ a ∈ x.reads, a ∈ S)
-    {G : Nat → UInt8} (hA : Agree G ρ S) (A : EvmStmt) (a : Nat)
+    (hk : x.consts.all Fits = true) {G : Nat → UInt8} (hA : Agree G ρ S) (A : EvmStmt) (a : Nat)
     (hAddr : ∀ (G' : Nat → UInt8) (v : Nat), (∀ q, 96 ≤ q → G' q = G q) →
       prun ctx.calldata (.seq A (.prim (.coreOp 0x52))) (G', [v]) = some (upd G' a (word v), [])) :
     EvmHoare fns ctx rank hidden (Line w G [])
       (fun s => ∃ G', Line w (upd G' a (word (rep (x.eval ρ)))) [] s ∧ ∀ q, 96 ≤ q → G' q = G q) R
       (EvmDsl.mstore A x.stmt) := by
   show EvmHoare _ _ _ _ _ _ _ (.seq x.stmt (.seq A (.prim (.coreOp 0x52))))
-  refine hoare_seq (fx_spec hR hfn hrank hS x hx (st := []) hA) (P3OrdinaryRun.hoare_ex fun G' => ?_)
+  refine hoare_seq (fx_spec hR hfn hrank hS x hx hk (st := []) hA) (P3OrdinaryRun.hoare_ex fun G' => ?_)
   refine hoare_and' fun hG => ?_
   exact hoare_weaken (fun _ h => h) (fun t ht => ⟨G', ht, hG⟩) (fun _ h => h)
     (prun_sound hR _ (hAddr G' _ hG))
@@ -244,7 +244,7 @@ theorem sstep_spec (hR : HaltOk R) (hfn : fns[0]? = some P3Wide.productFn) (hran
     rw [val_congr fun q q1 q2 => (hG' q (by omega)).trans ((g3keep q (by omega) (by omega)).trans
       (g2keep q (by omega)))]
     exact h.c20
-  refine hoare_seq (mstore_fx hR hfn hrank hS3 (Fx.xor (.ld (0xc00 + 32 * 4)) (.ld (0xc00 + 32 * 6))) (by decide)
+  refine hoare_seq (mstore_fx hR hfn hrank hS3 (Fx.xor (.ld (0xc00 + 32 * 4)) (.ld (0xc00 + 32 * 6))) (by decide) rfl
     hA3 (EvmDsl.eMload (EvmDsl.pushNat 0xc20)) (dst + 64 * j) fun G' v hG' => by
       rw [store_at_run, c20_3 G' hG']) (P3OrdinaryRun.hoare_ex fun G4 => ?_) s hs3
   intro s ⟨hs4, hk4⟩
@@ -268,7 +268,7 @@ theorem sstep_spec (hR : HaltOk R) (hfn : fns[0]? = some P3Wide.productFn) (hran
     exact c20_3 G3 fun _ _ => rfl
   refine hoare_seq (mstore_fx hR hfn hrank hS3
     (Fx.xor (.ld (0xc00 + 32 * 6)) (.mul (.ld (0xc00 + 32 * 2)) (.xor (.ld (0xc00 + 32 * 4)) (.ld (0xc00 + 32 * 5)))))
-    (by decide) hA5 (EvmDsl.eAdd (EvmDsl.eMload (EvmDsl.pushNat 0xc20)) (EvmDsl.pushNat 32)) (dst + 64 * j + 32)
+    (by decide) rfl hA5 (EvmDsl.eAdd (EvmDsl.eMload (EvmDsl.pushNat 0xc20)) (EvmDsl.pushNat 32)) (dst + 64 * j + 32)
     fun G' v hG' => by
       rw [store_next_run, c20_5 G' hG', Nat.mod_eq_of_lt (show dst + 64 * j + 32 < 2 ^ 256 by omega)])
     (P3OrdinaryRun.hoare_ex fun G6 => ?_) s hs4
@@ -364,7 +364,7 @@ theorem stage_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = s
       show rep y = rep (if v + 32 * i = u + 32 * i then x else y); rw [if_neg (Ne.symm huv)]
   have ok1 : (Ln.put 0xc40 (.mul (.ld (v + 32 * i)) (.xor .one (.ld (u + 32 * i))))).ok
       [u + 32 * i, v + 32 * i] = true := by
-    simp only [Ln.ok, Fx.reads, List.cons_append, List.nil_append, List.all_cons, List.all_nil,
+    simp only [Ln.ok, Fx.reads, Fx.consts, List.cons_append, List.nil_append, List.all_cons, List.all_nil,
       List.contains_cons, List.contains_nil, beq_self_eq_true, Bool.or_false, Bool.and_true, Bool.true_and,
       Bool.or_true, Bool.true_or]
     decide
@@ -375,7 +375,7 @@ theorem stage_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = s
     out_good (fns := fns) (ctx := ctx) (rank := rank) (hidden := hidden) (R := R) (w := w) _ _ hS ok1
   have ok2 : (Ln.put 0xc60 (.xor (.ld (u + 32 * i)) (.ld (v + 32 * i)))).ok
       ((Ln.put 0xc40 (.mul (.ld (v + 32 * i)) (.xor .one (.ld (u + 32 * i))))).out [u + 32 * i, v + 32 * i]) = true := by
-    simp only [Ln.ok, Ln.out, Fx.reads, List.cons_append, List.nil_append, List.all_cons, List.all_nil,
+    simp only [Ln.ok, Ln.out, Fx.reads, Fx.consts, List.cons_append, List.nil_append, List.all_cons, List.all_nil,
       List.contains_cons, List.contains_nil, beq_self_eq_true, Bool.or_false, Bool.and_true, Bool.true_and,
       Bool.or_true, Bool.true_or]
     decide
@@ -515,7 +515,7 @@ theorem shifts_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = 
       show rep y5 = rep (if v + 32 * 5 = u + 32 * 5 then x5 else y5); rw [if_neg (by omega)]
   have ok1 : (Ln.put scratch (.xor .one (.xor (.ld (u + 32 * 5)) (.ld (v + 32 * 5))))).ok
       [u + 32 * 5, v + 32 * 5] = true := by
-    simp only [Ln.ok, Fx.reads, List.cons_append, List.nil_append, List.all_cons, List.all_nil,
+    simp only [Ln.ok, Fx.reads, Fx.consts, List.cons_append, List.nil_append, List.all_cons, List.all_nil,
       List.contains_cons, List.contains_nil, beq_self_eq_true, Bool.or_false, Bool.and_true, Bool.true_and,
       Bool.or_true, Bool.true_or]
     exact good_iff.2 ⟨by omega, s2, by omega⟩
@@ -526,7 +526,7 @@ theorem shifts_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = 
     out_good (fns := fns) (ctx := ctx) (rank := rank) (hidden := hidden) (R := R) (w := w) _ _ hS ok1
   have ok2 : (Ln.put (scratch + 32) (.xor (.ld (u + 32 * 5)) (.ld (v + 32 * 5)))).ok
       ((Ln.put scratch (.xor .one (.xor (.ld (u + 32 * 5)) (.ld (v + 32 * 5))))).out [u + 32 * 5, v + 32 * 5]) = true := by
-    simp only [Ln.ok, Ln.out, Fx.reads, List.cons_append, List.nil_append, List.all_cons, List.all_nil,
+    simp only [Ln.ok, Ln.out, Fx.reads, Fx.consts, List.cons_append, List.nil_append, List.all_cons, List.all_nil,
       List.contains_cons, List.contains_nil, beq_self_eq_true, Bool.or_false, Bool.and_true, Bool.true_and,
       Bool.or_true, Bool.true_or]
     exact good_iff.2 ⟨by omega, by omega, by omega⟩

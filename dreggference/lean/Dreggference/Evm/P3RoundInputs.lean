@@ -170,7 +170,7 @@ theorem readPoints_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]
     rw [List.mem_singleton.1 ha]; exact good_iff.2 ⟨by omega, by omega, by omega⟩
   have hok : (Ln.put (u + 32 * (n - 1) + 32) (.mul (.ld (u + 32 * (n - 1))) (.ld (u + 32 * (n - 1))))).ok
       [u + 32 * (n - 1)] = true := by
-    simp only [Ln.ok, Fx.reads, List.cons_append, List.nil_append, List.all_cons, List.all_nil,
+    simp only [Ln.ok, Fx.reads, Fx.consts, List.cons_append, List.nil_append, List.all_cons, List.all_nil,
       List.contains_cons, List.contains_nil, beq_self_eq_true, Bool.or_false, Bool.and_true, Bool.true_and]
     exact good_iff.2 ⟨by omega, by omega, by omega⟩
   have hA : Agree G (fun _ => xs (n - 1)) [u + 32 * (n - 1)] := fun a ha => by
