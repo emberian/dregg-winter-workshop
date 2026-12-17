@@ -130,7 +130,7 @@ is read per position not found, and when the sent symbols read are among `ext`, 
 block and `rest` is the symbols so far followed by `fill` over the positions left. -/
 def ScanAt (H : BitVec 64 → BitVec 64 × BitVec 64) (pPrev pF kp qk pp0 ep0 : BitVec 64) (ext : List E)
     (rest : List Nat) (N t : Nat) (S : BitVec 64 × BitVec 64 × List (BitVec 64)) : Prop :=
-  pp0.toNat ≤ S.1.toNat ∧ S.1.toNat ≤ kp.toNat ∧ S.1.toNat + S.2.1.toNat = pp0.toNat + ep0.toNat + t ∧
+  pp0.toNat ≤ S.1.toNat ∧ S.1.toNat ≤ kp.toNat ∧ S.1.toNat + S.2.1.toNat = pp0.toNat + ep0.toNat + t ∧ ep0.toNat ≤ S.2.1.toNat ∧
     (∀ i, pp0.toNat ≤ i → i < S.1.toNat → Pn H pPrev i < qk.toNat + t) ∧
     (∀ i, S.1.toNat ≤ i → i < kp.toNat → qk.toNat + t ≤ Pn H pPrev i) ∧
     (S.2.1.toNat ≤ ext.length →
@@ -161,12 +161,12 @@ theorem scan_fill (H : BitVec 64 → BitVec 64 × BitVec 64) (pPrev pF ext2 kp q
   | 0, _ => by
     unfold ScanAt
     simp only [scanW]
-    exact ⟨Nat.le_refl _, hpp0, rfl, fun i h1 h2 => absurd h2 (by omega), fun i h1 h2 => by simpa using hlo i h1 h2,
+    exact ⟨Nat.le_refl _, hpp0, rfl, Nat.le_refl _, fun i h1 h2 => absurd h2 (by omega), fun i h1 h2 => by simpa using hlo i h1 h2,
       fun _ => by simp [symsOf]⟩
   | t + 1, ht => by
-    obtain ⟨h1, h2, h3, h4, h5, h6⟩ := scan_fill H pPrev pF ext2 kp qk pp0 ep0 ext rest N hQ hep hpp0 hinc hlo hrest hext t
+    obtain ⟨h1, h2, h3, h3', h4, h5, h6⟩ := scan_fill H pPrev pF ext2 kp qk pp0 ep0 ext rest N hQ hep hpp0 hinc hlo hrest hext t
       (by omega)
-    generalize hS : scanW H pPrev pF ext2 kp qk pp0 ep0 t = S at h1 h2 h3 h4 h5 h6
+    generalize hS : scanW H pPrev pF ext2 kp qk pp0 ep0 t = S at h1 h2 h3 h3' h4 h5 h6
     have hsl : S.2.2.length = 5 * t := by rw [← hS, scanW_length]
     have hstep : scanW H pPrev pF ext2 kp qk pp0 ep0 (t + 1) =
         let r := scanStep H pPrev pF ext2 kp (qk + BitVec.ofNat 64 t) S.1 S.2.1
@@ -213,7 +213,7 @@ theorem scan_fill (H : BitVec 64 → BitVec 64 × BitVec 64) (pPrev pF ext2 kp q
       simp only [↓reduceIte] at hr2 ⊢
       have hpp1 : (S.1 + 1#64).toNat = S.1.toNat + 1 := by
         rw [BitVec.toNat_add]; simp only [BitVec.toNat_ofNat]; omega
-      refine ⟨by omega, by omega, by omega, fun i hi1 hi2 => ?_, fun i hi1 hi2 => ?_, fun hle => ?_⟩
+      refine ⟨by omega, by omega, by omega, h3', fun i hi1 hi2 => ?_, fun i hi1 hi2 => ?_, fun hle => ?_⟩
       · rw [hpp1] at hi2
         by_cases hi : i < S.1.toNat
         · have := h4 i hi1 hi; omega
@@ -234,7 +234,7 @@ theorem scan_fill (H : BitVec 64 → BitVec 64 × BitVec 64) (pPrev pF ext2 kp q
       simp only [Bool.false_eq_true, ↓reduceIte] at hr2 ⊢
       have hep1 : (S.2.1 + 1#64).toNat = S.2.1.toNat + 1 := by
         rw [BitVec.toNat_add]; simp only [BitVec.toNat_ofNat]; omega
-      refine ⟨h1, h2, by omega, fun i hi1 hi2 => by have := h4 i hi1 hi2; omega, fun i hi1 hi2 => ?_, fun hle => ?_⟩
+      refine ⟨h1, h2, by omega, by omega, fun i hi1 hi2 => by have := h4 i hi1 hi2; omega, fun i hi1 hi2 => ?_, fun hle => ?_⟩
       · by_cases hi : i = S.1.toNat
         · subst hi
           have := h5 _ hi1 hi2
@@ -325,17 +325,17 @@ theorem shl56_xor (c q : Nat) (hq : q < 2 ^ 56) : (c <<< 56) ||| q = (c <<< 56) 
   · have : q.testBit i = false := Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hq (Nat.pow_le_pow_right (by decide) (by omega)))
     simp [this]
 
-/-- **A later stage's leaf digest on words.** `hashLeafExt 48 tree q` of the symbols whose words are
+/-- **A later stage's leaf digest on words.** `hashLeafExt (.turboShake 48) tree q` of the symbols whose words are
 `ws` (five each) is the first six lanes of the program's sponge over `ws` and the leaf address word
 `((tree mod 256) << 56) xor q` under `0x1A`. -/
 theorem hashLeafExt_words (tree n : Nat) (ws : List (BitVec 64)) (q : BitVec 64) (hl : ws.length = 5 * n)
     (hq : q.toNat < 2 ^ 56) :
-    hashLeafExt 48 tree q.toNat (symsOf ws n) =
+    hashLeafExt (.turboShake 48) tree q.toNat (symsOf ws n) =
       dig6 (stAfter (ws ++ [BitVec.ofNat 64 ((tree % 256) <<< 56) ^^^ q]) 0x1A
         ((ws ++ [BitVec.ofNat 64 ((tree % 256) <<< 56) ^^^ q]).length / 17 + 1)
         ((ws ++ [BitVec.ofNat 64 ((tree % 256) <<< 56) ^^^ q]).length / 17 + 1)) := by
   rw [← sponge_words]
-  unfold hashLeafExt
+  simp only [hashLeafExt, Dsig.Spine.BinPcsVerify.hashLeaf]
   have hsp : (Dsig.Emit.Duplex.Permutation.keccak).sponge = Dsig.Emit.turboShake256List := rfl
   rw [hsp]
   congr 1
