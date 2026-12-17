@@ -48,7 +48,10 @@ use dsig_slab::slab_circuit::{
     LoadedSlabCircuit, SlabCircuitError, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit,
 };
 
-use crate::tab::{Digest32, PartyId, PqSignature, PqVerifierKey, TabError, TabSigner};
+use crate::tab::{
+    Digest32, PartyId, PqSignature, PqVerifierKey, TabError, TabSigner, WireReader, decode_signature, decode_verifier_key,
+    encode_signature, encode_verifier_key,
+};
 
 /// `SLBC` v1 bytes Lean emits for `capFoldSlabCircuit 4`
 /// (SHA-256 `644f4aa3ecf48e6028060f1dac024bee880995858817c639893050edf4a81da5`).
@@ -463,6 +466,56 @@ pub struct CapPresentation {
     pub proof: SlabCircuitProof,
     pub holder_vk: PqVerifierKey,
     pub holder_signature: PqSignature,
+}
+
+/// Leading bytes of [`CapPresentation::to_wire_bytes`].
+const PRESENTATION_MAGIC: &[u8; 8] = b"QCAPPRS1";
+
+impl CapPresentation {
+    /// `QCAPPRS1`; the statement (the root's 50-byte digest, the leaf holder's 32-byte party id,
+    /// offset, budget, expiry era, operations mask and the 7 registry-root words, each word
+    /// little-endian); the holder's verifying key and signature in the encodings of
+    /// [`crate::tab`]; then the proof ([`SlabCircuitProof::to_wire_bytes`]) behind its 4-byte
+    /// little-endian length.
+    pub fn to_wire_bytes(&self) -> Vec<u8> {
+        let st = &self.statement;
+        let proof = self.proof.to_wire_bytes();
+        let mut out = Vec::with_capacity(8 + DIGEST_BYTES + 32 + 8 * 11 + 4 + proof.len() + 4096);
+        out.extend_from_slice(PRESENTATION_MAGIC);
+        out.extend_from_slice(&st.root_digest);
+        out.extend_from_slice(&st.leaf_holder);
+        for w in [st.offset, st.budget, st.expiry_era, st.ops_mask].iter().chain(&st.registry_root) {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        encode_verifier_key(&self.holder_vk, &mut out);
+        encode_signature(&self.holder_signature, &mut out);
+        out.extend_from_slice(&(proof.len() as u32).to_le_bytes());
+        out.extend_from_slice(&proof);
+        out
+    }
+
+    /// The presentation whose [`Self::to_wire_bytes`] is exactly `bytes`; `None` for anything
+    /// else (a short or long input, a key or signature of the wrong length, a proof that is not
+    /// one canonical `SLP1` proof of at most [`SlabCircuitProof::MAX_WIRE_BYTES`]). Decoding
+    /// checks none of what [`CapFoldCircuit::verify`] checks.
+    pub fn from_wire_bytes(bytes: &[u8]) -> Option<Self> {
+        let mut r = WireReader::new(bytes);
+        r.expect_magic(PRESENTATION_MAGIC).ok()?;
+        let root_digest: [u8; DIGEST_BYTES] = r.read_slice(DIGEST_BYTES).ok()?.try_into().ok()?;
+        let leaf_holder = r.read_array32().ok()?;
+        let mut words = [0u64; 11];
+        for w in &mut words {
+            *w = r.read_u64().ok()?;
+        }
+        let holder_vk = decode_verifier_key(&mut r).ok()?;
+        let holder_signature = decode_signature(&mut r).ok()?;
+        let len = r.read_u32().ok()? as usize;
+        let proof = SlabCircuitProof::from_wire_bytes(r.read_slice(len).ok()?).ok()?;
+        r.finish().ok()?;
+        let [offset, budget, expiry_era, ops_mask, registry_root @ ..] = words;
+        let statement = CapFoldStatement { root_digest, leaf_holder, offset, budget, expiry_era, ops_mask, registry_root };
+        Some(Self { statement, proof, holder_vk, holder_signature })
+    }
 }
 
 /// Folded attenuation presentation compressed under end-to-end zero-knowledge `SLBZ` v2
@@ -928,6 +981,16 @@ mod tests {
         let mut other_reg = root;
         other_reg[0] ^= 1;
         assert!(c.verify(&p, &wd.root.digest50(), &other_reg, b"challenge-1").is_err());
+
+        let wire = p.to_wire_bytes();
+        let q = CapPresentation::from_wire_bytes(&wire).unwrap();
+        assert_eq!(q.to_wire_bytes(), wire);
+        assert_eq!(c.verify(&q, &wd.root.digest50(), &root, b"challenge-1").unwrap(), eff);
+        assert!(CapPresentation::from_wire_bytes(&wire[..wire.len() - 1]).is_none());
+        assert!(CapPresentation::from_wire_bytes(&[&wire[..], &[0]].concat()).is_none());
+        let mut other_magic = wire.clone();
+        other_magic[7] ^= 1;
+        assert!(CapPresentation::from_wire_bytes(&other_magic).is_none());
     }
 
     #[test]
