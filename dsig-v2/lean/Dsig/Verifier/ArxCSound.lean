@@ -16,8 +16,8 @@ challenges drawn so far), `draw` appending the next challenge, and `assertZero` 
 compute these (`dsig-slab/src/arx/lean.rs` over `intmul_lean`'s arena: products, sums and
 inverses of `GF(2^320)`, `Field::domain_node`, the skip domain's points, `eq` tables, the
 transcript's absorb and draw in this order, a list that refuses a stale token) is the kernels'
-contract outside the proof, discharged by that module and its comparison test with
-`ArxCo::verify_in`.
+contract outside the proof, discharged by that module and its test
+`arx::lean::tests::the_compiled_receiver_returns_the_prover_s_claims`.
 
 * `pskip_eq`: `pskip` is `Dsig.Piop.Twist.prodSkip`.
 * `nodeNext_cubic`, `nodeNext_quad`: a compiled round's next claim, with `denTab`'s inverse
@@ -30,7 +30,8 @@ contract outside the proof, discharged by that module and its comparison test wi
   product of `s_(u+1)` over `u < m` is `prodSkip s 0 (m + 1)`; so `lagTab`'s bit weight is
   `c₁₂₈ Π_{k < 128, k ≠ j} (z + s_k)` (`bwOf`), which `ArxSkipSound.lagW_bits` equates with
   `lagW 128 j z`, and its point weight is `pwOf`, `lagW 256 (128 + i) z` by `lagW_points`.
-  The list-level statement that `lagTab` pushes exactly these entries is not proved here yet.
+  That `lagTab` pushes exactly these entries is `Dsig.Verifier.ArxCLag.lagTab_eq`; the
+  receiver's other steps are in `Dsig.Verifier.ArxCRun`.
 -/
 
 namespace Dsig.Verifier.ArxCSound
