@@ -7,6 +7,7 @@ use std::sync::Mutex;
 
 mod evm_delivery;
 mod payment;
+mod service_offer;
 #[cfg(feature = "poi-pair-lab")]
 mod poi_pair;
 

@@ -8,8 +8,7 @@ export function mountNetwork(root: HTMLElement) {
     ["Program", PROGRAM],
     ["Verifier", VERIFIER],
     ["Pool", pins.pool],
-    ["Worker owner", pins.worker_owner],
-    ["Service", pins.endpoint],
+    ["Operators", "Listed by the program's registry; each signed offer is checked against it"],
     ["Model", pins.model],
     ["GGUF SHA-256", pins.model_sha256],
   ];

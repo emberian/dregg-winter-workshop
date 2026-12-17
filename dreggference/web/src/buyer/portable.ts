@@ -2,7 +2,7 @@
 // must produce the same PRF value there. No wallet data, payment grants,
 // signed vouchers, projection groups or prompts enter this format.
 import { base58ToBytes, bytesToHex, concatBytes, textBytes, u32le, utf8 } from "../encoding";
-import type { ServicePins } from "../inference-offer";
+import type { OperatorIdentity, Service, ServicePins } from "../inference-offer";
 import { privateKey, type PaymentStorage } from "./payment-storage";
 import { boundary, checkReplySize, orderKey, pin, requestDigest } from "./private-recovery";
 import type { BuyerOrder } from "./session";
@@ -16,19 +16,20 @@ const minFile = 12 + 16 + 4 + queryBytes;
 const digest = /^[0-9a-f]{64}$/;
 
 type Header = {
-  id: string; created: number; service: string; limit: string;
+  id: string; created: number; service: string; operator: OperatorIdentity; limit: string;
   channel: string; funding: string; query: string; request: string; reply?: string;
   authorized: number; acknowledged: number; dpwBytesIn?: number; dpwBytesOut?: number;
   admittedOnInclusion?: boolean;
 };
 
-// Bind the full installed set of public worker, tariff and model pins. A
-// file can neither supply an endpoint nor change the selected deployment.
-async function servicePin(service: ServicePins) {
+// Bind the installed tariff and model pins and the operator the order paid, as its verified
+// offer named it. The file is sealed under the buyer's passkey, so the operator it carries is
+// the one this buyer accepted; it cannot change the selected deployment.
+async function servicePin(service: Service) {
   return pin(textBytes(JSON.stringify(Object.entries(service).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0))));
 }
 
-async function check(header: Header, service: ServicePins, query: Uint8Array, reply?: Uint8Array) {
+async function check(header: Header, service: Service, query: Uint8Array, reply?: Uint8Array) {
   const eth = "chain_id" in service;
   if (typeof header.id !== "string" || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(header.id) ||
       !Number.isSafeInteger(header.created) || header.created <= 0 ||
@@ -75,6 +76,7 @@ export async function exportPending(storage: PaymentStorage, selected: BuyerOrde
       if (pending.replyPin) reply = await storage.read(privateKey(id, "reply"));
       const header: Header = {
         id: order.orderId, created: order.created, service: await servicePin(order.service),
+        operator: identity(order.service),
         limit: String("chain_id" in order.service ? order.maxWei : order.maxLamports),
         channel, funding: signature, query: pending.pin, request: pending.requestSha256,
         authorized, acknowledged,
@@ -99,6 +101,14 @@ export async function exportPending(storage: PaymentStorage, selected: BuyerOrde
   });
 }
 
+function identity(o: OperatorIdentity): OperatorIdentity {
+  const { operator, endpoint, worker_owner, worker_ed448_pk, worker_mldsa44_hash } = o;
+  if (![operator, worker_owner, worker_mldsa44_hash].every(v => digest.test(v)) ||
+      !/^[0-9a-f]{114}$/.test(worker_ed448_pk) || typeof endpoint !== "string" || !endpoint.startsWith("wss://"))
+    throw new Error("Unreadable operator in this recovery file.");
+  return { operator, endpoint, worker_owner, worker_ed448_pk, worker_mldsa44_hash };
+}
+
 export async function importPending(storage: PaymentStorage, file: File, service: ServicePins, signal: AbortSignal) {
   return navigator.locks.request("DreggFi/Bonsai/Devnet", { ifAvailable: true }, async lock => {
     if (!lock || !storage.portable) throw new Error("Unlock the passkey and finish the current operation.");
@@ -118,11 +128,14 @@ export async function importPending(storage: PaymentStorage, file: File, service
       const h: Header = JSON.parse(utf8(plain.subarray(4, length + 4)));
       const query = plain.subarray(length + 4, end);
       const reply = end === plain.length ? undefined : plain.subarray(end);
-      await check(h, service, query, reply);
+      if (typeof h.operator !== "object" || h.operator === null)
+        throw new Error("This recovery file predates signed operator offers. Open it with the previous buyer.");
+      const paid: Service = { ...service, ...identity(h.operator) };
+      await check(h, paid, query, reply);
       // Rebuild a stopped observation from the allowlist above. Importing
       // cannot resume a transport or assert a live bank settlement.
       const order: BuyerOrder = {
-        orderId: h.id, created: h.created, service, phase: "stopped", tokens: 1, archived: true,
+        orderId: h.id, created: h.created, service: paid, phase: "stopped", tokens: 1, archived: true,
         ...("chain_id" in service ? { maxWei: h.limit } : { maxLamports: Number(h.limit) }),
         leases: [{ offset: 0, count: 1, channel: h.channel, signature: h.funding,
           acknowledged: h.acknowledged, authorized: h.authorized,

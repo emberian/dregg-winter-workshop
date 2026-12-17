@@ -24,6 +24,8 @@ class TemporaryRpcFailure extends Error {}
 export interface EthPayer { address: string; provider: Provider }
 type Reservation = {
   deployment: EthDeployment;
+  /** The payee the operator's verified offer names; the escrow's immutable `workerOwner`. */
+  workerOwner: string;
   payer: string;
   channel: string;
   scope: string;
@@ -99,7 +101,7 @@ async function confirmedHeader(p: Provider) {
 
 // Read the immutable parameters AND the two runtime hashes at the same block.
 // Assert the block is still canonical before acting on any snapshot.
-async function snapshot(p: Provider, deployment: EthDeployment) {
+async function snapshot(p: Provider, deployment: EthDeployment, workerOwner: string) {
   const { service: s } = deployment;
   await network(p, deployment);
   const block = await header(p, "latest");
@@ -108,7 +110,7 @@ async function snapshot(p: Provider, deployment: EthDeployment) {
     const raw = checked(await rpc(p, "eth_getCode", address, block.number));
     if (hex(keccak_256(hexToBytes(raw))) !== expected) throw Error("Unexpected Ethereum contract code.");
   }
-  const expected = [s.p12, s.worker, "0x" + s.worker_owner, "0x" + s.model_sha256, s.unit_price];
+  const expected = [s.p12, s.worker, "0x" + workerOwner, "0x" + s.model_sha256, s.unit_price];
   await Promise.all([code(s.pool, deployment.code_hash), code(s.p12, p12Hash),
     ...["p12", "worker", "workerOwner", "modelSha256", "weiPerTick"].map(async (name, i) => {
       if (BigInt(checked(await call(selector(name + "()")), 32)) !== BigInt(expected[i]!))
@@ -122,7 +124,7 @@ async function snapshot(p: Provider, deployment: EthDeployment) {
 }
 
 async function observe(p: Provider, r: Reservation) {
-  const view = await snapshot(p, r.deployment);
+  const view = await snapshot(p, r.deployment, r.workerOwner);
   const raw = checked(await view.call(leaseData(r.channel)), 256);
   await view.stable();
   if (!BigInt(raw)) return;
@@ -272,9 +274,11 @@ export function ethPayment({ provider: p, address: payer }: EthPayer, storage: P
   current: () => boolean, progress?: Progress, offer?: WorkerReport["offer"]): FundLease {
   return async ({ orderId, offset, count, signal }) => {
     if (!ethDeployment) throw Error("Ethereum service unavailable.");
+    if (!offer) throw Error("No verified worker offer.");
     const { service: s } = ethDeployment;
+    const workerOwner = offer.worker_owner;
     const id = key(orderId, offset);
-    const view = await snapshot(p, ethDeployment);
+    const view = await snapshot(p, ethDeployment, workerOwner);
     if (s.chain_id === 11155111) await confirmedHeader(p);
     const maxTicks = count * 4, expiry = view.now + leaseSeconds;
     if (s.chain_id === 11155111 && (expiry - admissionSeconds - headroomSeconds) * 1000 <= Date.now())
@@ -284,7 +288,7 @@ export function ethPayment({ provider: p, address: payer }: EthPayer, storage: P
     let prefix: Uint8Array | undefined;
     try {
       const lease = evmLease({ chainId: BigInt(s.chain_id), escrow: s.pool, payer, worker: s.worker,
-        workerOwner: s.worker_owner, modelSha256: s.model_sha256, weiPerTick: BigInt(s.unit_price),
+        workerOwner, modelSha256: s.model_sha256, weiPerTick: BigInt(s.unit_price),
         admissionSecret, seed, maxTicks, expiry, now: view.now });
       prefix = lease.prefix;
       const { channel, scope, payRoot } = lease;
@@ -294,7 +298,7 @@ export function ethPayment({ provider: p, address: payer }: EthPayer, storage: P
         value: quantity(lease.value) }, view.number);
       if (checked(preview, 32) !== channel) throw Error("Unexpected Ethereum lease identifier.");
       await view.stable();
-      const r: Reservation = { deployment: ethDeployment, payer, channel, scope, payRoot, expiry, maxTicks };
+      const r: Reservation = { deployment: ethDeployment, workerOwner, payer, channel, scope, payRoot, expiry, maxTicks };
       // A dropped wallet response leaves the channel ID for recovery, including
       // refunds. Neither secret is needed after a disconnect.
       await storage.write(id, textBytes(JSON.stringify(r)), true);
@@ -325,6 +329,9 @@ export async function ethStatus(storage: PaymentStorage, orderId: string, offset
   const saved = await storage.read(id);
   if (!saved) return;
   const r: Reservation = JSON.parse(utf8(saved));
+  // A reservation saved before payees came from signed offers carries its payee in the
+  // deployment it saved; the escrow's immutable workerOwner is checked against it either way.
+  r.workerOwner ??= (r.deployment.service as { worker_owner?: string }).worker_owner!;
   const p = provider();
   const lease = await observe(p, r);
   signal.throwIfAborted();

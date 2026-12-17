@@ -2,7 +2,9 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { turboshake256 } from "@noble/hashes/sha3-addons.js";
 import { base58ToBytes, bytesToHex as hex, concatBytes, readU64le, textBytes, utf8 } from "../encoding";
 import pins from "../flows/service-pins.json";
-import { offerCurrent, orderLimit, serviceSite, tokenPrice, type ServicePins } from "../inference-offer";
+import {
+  offerCurrent, orderLimit, serviceSite, tokenPrice, type ReadyOffer, type Service, type ServicePins,
+} from "../inference-offer";
 import { ethPayment, type EthConfirmation, type EthPayer } from "./eth-payment";
 import { allowsInclusion, ethDeployment } from "./eth-pins";
 import type { PaymentStorage, PrivateWrite } from "./payment-storage";
@@ -28,7 +30,7 @@ type Lease = {
 export type BuyerOrder = {
   orderId: string;
   created: number;
-  service: ServicePins;
+  service: Service;
   tokens: number;
   maxLamports?: number;
   maxWei?: string;
@@ -43,8 +45,9 @@ export type BuyerOrder = {
 };
 
 type Funded = { grant: Uint8Array; prefix: Uint8Array; signature: string };
+/** Fund one lease paying `payee`, the Pool5 owner root the operator's verified offer names. */
 export type FundLease = (
-  lease: { orderId: string; offset: number; count: number; signal: AbortSignal },
+  lease: { orderId: string; offset: number; count: number; payee: string; signal: AbortSignal },
 ) => Promise<Funded>;
 
 type Request = {
@@ -78,7 +81,7 @@ function hash(tag: string, ...parts: Uint8Array[]) {
 
 // Payment checks the live opening. Bind the two handoffs here, before any
 // grant leaves this browser, and check each voucher against those terms.
-function checkLease({ grant, prefix, signature }: Funded, count: number, service: ServicePins, offset: number) {
+function checkLease({ grant, prefix, signature }: Funded, count: number, service: Service, offset: number) {
   if (grant.length > 16384 || prefix.length !== 224 || signature.length > 88 ||
       ("chain_id" in service ? !/^0x[0-9a-f]{64}$/.test(signature) : base58ToBytes(signature).length !== 64))
     throw new Error("Incomplete funding receipt.");
@@ -146,7 +149,7 @@ export async function buy(request: Request) {
   signal.throwIfAborted();
   const service = "maxWei" in request ? ethDeployment?.service : pins;
   if (location.origin !== serviceSite || !service || service.ticks_per_token !== 4 || service.max_ticks !== 16 ||
-      (!("chain_id" in service) && (service.endpoint !== "wss://fi-demo.dregg.pro/bonsai" || service.unit_price !== "1")))
+      (!("chain_id" in service) && service.unit_price !== "1"))
     throw new Error("Use the installed buyer on the pinned service site.");
   if (!Number.isInteger(tokens) || tokens < 1 || tokens > orderLimit ||
       ("maxWei" in request ? typeof request.maxWei !== "bigint" || BigInt(tokens * 4) * BigInt(service.unit_price) > request.maxWei
@@ -159,13 +162,23 @@ export async function buy(request: Request) {
   });
 }
 
-async function run(request: Request, service: ServicePins) {
+function sameOperator(a: Service, b: Service) {
+  return a.operator === b.operator && a.endpoint === b.endpoint && a.worker_owner === b.worker_owner &&
+    a.worker_ed448_pk === b.worker_ed448_pk && a.worker_mldsa44_hash === b.worker_mldsa44_hash;
+}
+
+async function run(request: Request, terms: ServicePins) {
   const { tokens, runtime, prompt, storage, signal: cancel, onProgress } = request;
   // A Worker can exit while a funding callback is awaiting the wallet.
   // An eventual resolution must not open sockets or release another tick.
   const lifetime = new AbortController();
   const signal = AbortSignal.any([cancel, lifetime.signal]);
   const orderId = crypto.randomUUID();
+  // The operator is whoever the first verified offer names. The worker runtime is bound to its
+  // receipt keys, and every later lease must come from the same operator.
+  let ready: ReadyOffer | undefined = await waitForOffer(false, signal, terms);
+  const { operator, endpoint, worker_owner, worker_ed448_pk, worker_mldsa44_hash } = ready;
+  const service: Service = { ...terms, operator, endpoint, worker_owner, worker_ed448_pk, worker_mldsa44_hash };
   const order: BuyerOrder = {
     orderId, created: Date.now(), service: { ...service }, tokens,
     ...("maxWei" in request ? { maxWei: String(request.maxWei) } : { maxLamports: request.maxLamports }),
@@ -205,8 +218,10 @@ async function run(request: Request, service: ServicePins) {
       if (active || offset >= tokens || order.phase !== "waiting")
         throw new Error("Unexpected lease request.");
       const count = Math.min(service.max_ticks / service.ticks_per_token, tokens - offset);
-      const offer = await waitForOffer(offset > 0, signal, service);
+      const offer = ready && offerCurrent(ready) ? ready : await waitForOffer(offset > 0, signal, terms);
+      ready = undefined;
       signal.throwIfAborted();
+      if (!sameOperator(offer, service)) throw new Error("The worker changed between leases.");
       const lease: Lease = {
         offset, count, signature: "", channel: "", authorized: 0, acknowledged: 0, dpwBytesIn: 0, dpwBytesOut: 0,
       };
@@ -223,7 +238,7 @@ async function run(request: Request, service: ServicePins) {
             else onProgress(structuredClone(order));
           }, offer)
         : request.fund;
-      const funded = await fund({ orderId, offset, count, signal });
+      const funded = await fund({ orderId, offset, count, payee: service.worker_owner, signal });
       try {
         signal.throwIfAborted();
         const terms = checkLease(funded, count, service, offset);

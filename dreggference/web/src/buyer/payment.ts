@@ -19,7 +19,7 @@ const admissionSlots = 8_000;
 type Vault = Pick<VaultWasm, "descriptor" | "paywordLease" | "noteCommitment">;
 type Lease = Parameters<Vault["paywordLease"]>[1];
 type Channel = Awaited<ReturnType<Vault["paywordLease"]>>;
-type Order = { orderId: string; offset: number; count: number; signal: AbortSignal };
+type Order = { orderId: string; offset: number; count: number; payee: string; signal: AbortSignal };
 type Reservation = {
   lease: Lease;
   slot: number;
@@ -56,7 +56,7 @@ async function save(storage: PaymentStorage, id: string, r: Reservation) {
 
 function decode(bytes: Uint8Array): Reservation {
   const [buyer, worker, ticks, expiry, seed, secret, salt, slot, commitment, path, nullifier, confirmed, extra] = unpackFields(bytes);
-  if (extra || confirmed?.length !== 1 || buyer?.length !== 32 || !worker || hex(worker) !== pins.worker_owner ||
+  if (extra || confirmed?.length !== 1 || buyer?.length !== 32 || worker?.length !== 32 || !worker.some(Boolean) ||
       seed?.length !== 32 || secret?.length !== 32 || salt?.length !== 24 ||
       !ticks || !expiry || !slot || commitment?.length !== 32 || path?.length !== 12 * 97 || nullifier?.length !== 32)
     throw new Error("Invalid saved payment or worker.");
@@ -123,7 +123,7 @@ function handoffs(lease: Lease, buyer: WalletDescriptor, channel: Channel, slot:
 }
 
 export function payment(vault: Vault, wallet: FundingWallet, storage: PaymentStorage) {
-  return async ({ orderId, offset, count, signal }: Order) => {
+  return async ({ orderId, offset, count, payee, signal }: Order) => {
     const id = paymentKey(orderId, offset);
     if (pins.unit_price !== "1" || pins.ticks_per_token !== 4 || pins.max_ticks !== 16 ||
         pins.asset !== "0".repeat(64) || !Number.isSafeInteger(count) || count < 1 || count > 4 ||
@@ -135,7 +135,7 @@ export function payment(vault: Vault, wallet: FundingWallet, storage: PaymentSto
     if (!Number.isSafeInteger(expiry) || buyer.guardianPolicyRoot.some(Boolean))
       throw new Error("Invalid lease expiry or refund wallet.");
     const lease: Lease = {
-      program, worker: hexToBytes(pins.worker_owner, 32), buyer: buyer.ownerRoot,
+      program, worker: hexToBytes(payee, 32), buyer: buyer.ownerRoot,
       ticks: count * pins.ticks_per_token, expiry,
       seed: randomBytes(32), secret: randomBytes(32), salt: randomBytes(24),
     };
