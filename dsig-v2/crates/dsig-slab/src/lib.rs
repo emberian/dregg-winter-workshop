@@ -78,6 +78,7 @@ pub mod twist;
 pub mod wiring;
 mod wiring_lean;
 pub mod word_ops;
+mod word_rows_lean;
 pub mod zk;
 
 pub use adjacent_link::{AdjacentHost, AdjacentLinkCo, AdjacentLinkError, AdjacentLinkProof};

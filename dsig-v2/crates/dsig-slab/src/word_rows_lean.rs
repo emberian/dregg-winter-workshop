@@ -1,0 +1,333 @@
+//! The word coprocessors' public weights, the Lean definition compiled to C
+//! (`dsig-v2/lean/Dsig/Verifier/WordRowsC.lean`, linked by `build.rs`): the step weight
+//! `eval_step_weight_sides` and the constant offset `compute_const_sum_sides` of a
+//! [`WordSystem`], in the closed forms `Dsig.Verifier.WordRowsBlocks` proves equal to
+//! `Dsig.Verifier.WordRowsSpec`'s sums over the system's entries (`WordSys.weight_eq_items`,
+//! `WordSys.constSum_eq_items`).
+//!
+//! The compiled code calls the operations of [`crate::lean_arena::Arena`] (`wr_mul`, ...,
+//! `wr_get`, `wr_add_eq_mul`) and one more, `wr_stride_sum`, which is the compiled
+//! `WiringC.strideSum` (`sw_stride_sum`) on the same arena: the carry automaton over a block's
+//! instances has one definition, proved equal to `WiringSums.strideSum` by
+//! `Dsig.Verifier.WiringCSound.strideSum_eq`.
+#[cfg(test)]
+use dsig_binfield::BinExt;
+
+#[cfg(test)]
+use crate::lean_arena::Arena;
+use crate::lean_arena::arena_ops;
+#[cfg(test)]
+use crate::word_ops::{WordBlockRef, WordSystem};
+
+unsafe extern "C" {
+    fn sw_stride_sum(cx: u64, t: u64, zb: u64, k: u64, wb: u64, n: u64, base: u64, stride: u64, count: u64) -> u64;
+}
+
+#[cfg(test)]
+unsafe extern "C" {
+    fn wr_row_vars(cx: u64) -> u64;
+    fn wr_weight(cx: u64, t: u64, rv: u64, wv: u64) -> u64;
+    fn wr_const(cx: u64, t: u64, rv: u64) -> u64;
+}
+
+arena_ops!(wr_mul, wr_add, wr_is_zero, wr_zero, wr_one, wr_coord, wr_eq, wr_word, wr_push, wr_get);
+
+/// `a + h * eq(b, n, i)` as one value ([`Arena::op_add_eq_mul`]).
+#[unsafe(no_mangle)]
+unsafe extern "C" fn wr_add_eq_mul(cx: u64, a: u64, h: u64, b: u64, n: u64, i: u64) -> u64 {
+    unsafe { crate::lean_arena::arena(cx) }.op_add_eq_mul(a, h, b, n, i)
+}
+
+/// `WordRowsC.Ops.strideSum`: the compiled `WiringC.strideSum` on the same arena.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn wr_stride_sum(cx: u64, t: u64, zb: u64, k: u64, wb: u64, n: u64, base: u64, stride: u64, count: u64) -> u64 {
+    // SAFETY: the caller's `cx` is the arena of the running evaluation; `sw_stride_sum` reaches
+    // it only through the `sw_*` operations, each given `cx`.
+    unsafe { sw_stride_sum(cx, t, zb, k, wb, n, base, stride, count) }
+}
+
+#[cfg(test)]
+/// One row table in the layout `WordRowsC`'s module doc fixes: `[n, oC, oO, oT]`, the constants,
+/// the `3 n + 1` term offsets, then each term as its word (or code) and its shift's index.
+fn push_table(out: &mut Vec<u64>, consts: &[[u64; 3]], row_offs: &[u32], terms: &[crate::word_ops::PackedWordTerm], ops: &[u32]) -> u64 {
+    let a = out.len();
+    let n = consts.len();
+    out.extend([n as u64, 0, 0, 0]);
+    out[a + 1] = out.len() as u64;
+    out.extend(consts.iter().flatten().copied());
+    out[a + 2] = out.len() as u64;
+    let offs: &[u32] = if row_offs.is_empty() { &[0] } else { &row_offs[..3 * n + 1] };
+    out.extend(offs.iter().map(|&o| o as u64));
+    out[a + 3] = out.len() as u64;
+    let used = offs[offs.len() - 1] as usize;
+    for t in &terms[..used] {
+        let o = ops.binary_search(&t.op).expect("every shift is listed");
+        out.extend([t.word_idx as u64, o as u64]);
+    }
+    a as u64
+}
+
+#[cfg(test)]
+/// The words of a word system, in the layout of `WordRowsC`'s module doc: what the compiled code
+/// reads through `wr_word`.
+pub(crate) fn words(sys: &WordSystem) -> Vec<u64> {
+    let mut ops: Vec<u32> = sys.terms.iter().chain(sys.blocks.iter().flat_map(|b| b.terms.iter())).map(|t| t.op).collect();
+    ops.sort_unstable();
+    ops.dedup();
+    let mut out = vec![sys.word_count as u64, ops.len() as u64, sys.consts.len() as u64, sys.blocks.len() as u64, 0, 0, 0];
+    out[4] = out.len() as u64;
+    out.extend(ops.iter().map(|&o| o as u64));
+    out[5] = push_table(&mut out, &sys.consts, &sys.row_offs, &sys.terms, &ops);
+    out[6] = out.len() as u64;
+    let records = out.len();
+    out.resize(records + 5 * sys.blocks.len(), 0);
+    for (b, blk) in sys.blocks.iter().enumerate() {
+        let o_refs = out.len();
+        for rf in &blk.refs {
+            out.extend(match *rf {
+                WordBlockRef::Affine { off, stride } => [0, off as u64, stride as u64],
+                WordBlockRef::Index => [1, 0, 0],
+            });
+        }
+        let table = push_table(&mut out, &blk.consts, &blk.row_offs, &blk.terms, &ops);
+        let r = records + 5 * b;
+        out[r..r + 5].copy_from_slice(&[blk.count as u64, blk.idx_base as u64, blk.refs.len() as u64, o_refs as u64, table]);
+    }
+    out
+}
+
+/// A word system's public weights by the compiled evaluator.
+#[cfg(test)]
+pub(crate) struct WordRowsEval {
+    arena: Arena,
+    rv: usize,
+    wv: usize,
+}
+
+#[cfg(test)]
+impl WordRowsEval {
+    /// The evaluator of `sys`; `None` when its rows cannot be placed.
+    pub(crate) fn new(sys: &WordSystem) -> Option<Self> {
+        let mut arena = Arena::for_statement(words(sys));
+        arena.reset([]);
+        let cx = arena.cx();
+        // SAFETY: the compiled code reaches the arena only through the operations above, each
+        // given `cx`; `arena` is not otherwise used until the call returns.
+        let rv = unsafe { wr_row_vars(cx) };
+        (rv < 64).then_some(Self { arena, rv: rv as usize, wv: sys.transparent_word_vars() })
+    }
+
+    /// The row variables (`transparent_row_vars`).
+    pub(crate) fn row_vars(&self) -> usize {
+        self.rv
+    }
+
+    /// `Σ_s sides[s] W_s(r_j, r_i, ρ_j, ρ_w)` (`eval_step_weight_sides`); `None` when a point
+    /// has the wrong number of coordinates or the evaluation failed.
+    pub(crate) fn step_weight(&mut self, r_j: &[BinExt], r_i: &[BinExt], rho_j: &[BinExt], rho_w: &[BinExt], sides: [BinExt; 3]) -> Option<BinExt> {
+        if r_j.len() != 6 || r_i.len() != self.rv || rho_j.len() != 6 || rho_w.len() != self.wv {
+            return None;
+        }
+        self.arena.reset(r_j.iter().chain(r_i).chain(rho_j).chain(rho_w).chain(&sides).copied());
+        let cx = self.arena.cx();
+        // SAFETY: as in `new`.
+        let t = unsafe { wr_weight(cx, 0, self.rv as u64, self.wv as u64) };
+        self.arena.result(t)
+    }
+
+    /// The constant offset `Σ_s sides[s] C_s(r_j, r_i)` (`compute_const_sum_sides`).
+    pub(crate) fn const_sum(&mut self, r_j: &[BinExt], r_i: &[BinExt], sides: [BinExt; 3]) -> Option<BinExt> {
+        if r_j.len() != 6 || r_i.len() != self.rv {
+            return None;
+        }
+        self.arena.reset(r_j.iter().chain(r_i).chain(&sides).copied());
+        let cx = self.arena.cx();
+        // SAFETY: as in `new`.
+        let t = unsafe { wr_const(cx, 0, self.rv as u64) };
+        self.arena.result(t)
+    }
+
+    pub(crate) fn counts(&mut self) -> &mut crate::lean_arena::Counts {
+        &mut self.arena.counts
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::word_ops::{ShiftOp, UniformWordBlock, WordLin, compute_const_sum_sides, eval_step_weight_sides};
+    use dsig_binfield::poly::eq_table;
+    use dsig_binfield::GF2_64;
+    use dsig_field::rng::XofRng;
+
+    fn rand_ext(rng: &mut XofRng) -> BinExt {
+        BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())))
+    }
+
+    fn rand_op(rng: &mut XofRng) -> ShiftOp {
+        let s = (rng.next_u64() % 40) as u8;
+        match rng.next_u64() % 10 {
+            0 => ShiftOp::Id,
+            1 => ShiftOp::Sll(s),
+            2 => ShiftOp::Srl(s),
+            3 => ShiftOp::Sar(s),
+            4 => ShiftOp::Rotr32(s),
+            5 => ShiftOp::Rotr64(s),
+            6 => ShiftOp::Sll32(s % 33),
+            7 => ShiftOp::Srl32(s % 33),
+            8 => ShiftOp::LaneRot32 { src_hi: s & 1 == 1, dst_hi: s & 2 == 2, rotr: s, sll1: s & 4 == 4 },
+            _ => ShiftOp::Rotr64(63),
+        }
+    }
+
+    fn rand_lin(rng: &mut XofRng, codes: usize) -> WordLin {
+        let terms = (0..(rng.next_u64() % 4) as usize).map(|_| ((rng.next_u64() as usize) % codes, rand_op(rng))).collect();
+        let constant = if rng.next_u64() % 3 == 0 { rng.next_u64() } else { 0 };
+        WordLin { terms, constant }
+    }
+
+    /// A system of `flat` rows over `words` words and blocks of the given `(count, template rows,
+    /// refs)`: affine refs with strides that are zero, odd, even and powers of two, and index refs.
+    fn system(rng: &mut XofRng, words: usize, flat: usize, blocks: &[(usize, usize, usize)]) -> WordSystem {
+        let mut sys = WordSystem::new(words);
+        for &(count, rows, nrefs) in blocks {
+            let refs = (0..nrefs)
+                .map(|c| {
+                    if c % 4 == 3 {
+                        WordBlockRef::Index
+                    } else {
+                        let fits: Vec<usize> = [0usize, 1, 3, 4, 6, 64].into_iter().filter(|s| (count - 1) * s < words).collect();
+                        let stride = fits[(rng.next_u64() as usize) % fits.len()];
+                        let span = (count - 1) * stride;
+                        let off = (rng.next_u64() as usize) % (words - span);
+                        WordBlockRef::Affine { off, stride }
+                    }
+                })
+                .collect();
+            let mut blk = UniformWordBlock::new(count, (rng.next_u64() % 1000) as usize, refs);
+            for _ in 0..rows {
+                let (a, b, c) = (rand_lin(rng, nrefs), rand_lin(rng, nrefs), rand_lin(rng, nrefs));
+                blk.push_lin(&a, &b, &c);
+            }
+            sys.push_block(blk);
+        }
+        for _ in 0..flat {
+            let (a, b, c) = (rand_lin(rng, words), rand_lin(rng, words), rand_lin(rng, words));
+            sys.push_lin(&a, &b, &c);
+        }
+        sys.validate().expect("a valid system");
+        sys
+    }
+
+    /// The compiled step weight and constant offset against the Rust evaluators on systems with
+    /// flat rows only, blocks only and both; blocks whose counts and templates are and are not
+    /// powers of two; every shift kind; index refs; and side weights that are general and unit.
+    #[test]
+    fn compiled_word_rows_match_the_rust_evaluators() {
+        let mut rng = XofRng::from_seed([0x77; 32]);
+        let shapes: [(usize, usize, &[(usize, usize, usize)]); 7] = [
+            (40, 13, &[]),
+            (300, 0, &[(16, 4, 4)]),
+            (300, 5, &[(7, 3, 5), (1, 2, 4), (33, 1, 8)]),
+            (1000, 70, &[(64, 8, 6), (5, 5, 4)]),
+            (2000, 1, &[(100, 3, 4), (3, 17, 9), (8, 1, 1)]),
+            (90, 2, &[(2, 2, 4), (2, 2, 4)]),
+            (5000, 0, &[(1000, 2, 3)]),
+        ];
+        let mut cases = 0;
+        for (words, flat, blocks) in shapes {
+            let sys = system(&mut rng, words, flat, blocks);
+            let mut ev = WordRowsEval::new(&sys).expect("placed");
+            assert_eq!(ev.row_vars(), sys.transparent_row_vars());
+            for trial in 0..4 {
+                let r_j: Vec<BinExt> = (0..6).map(|_| rand_ext(&mut rng)).collect();
+                let r_i: Vec<BinExt> = (0..ev.row_vars()).map(|_| rand_ext(&mut rng)).collect();
+                let rho_j: Vec<BinExt> = (0..6).map(|_| rand_ext(&mut rng)).collect();
+                let rho_w: Vec<BinExt> = (0..sys.transparent_word_vars()).map(|_| rand_ext(&mut rng)).collect();
+                let sides = if trial == 3 { [BinExt::ZERO, BinExt::ONE, BinExt::ZERO] } else { [0; 3].map(|_| rand_ext(&mut rng)) };
+                let (eq_r_j, eq_rho_j) = (eq_table(&r_j), eq_table(&rho_j));
+                let want = eval_step_weight_sides(&sys, &eq_r_j, &r_i, &eq_rho_j, &rho_w, sides);
+                assert_eq!(ev.step_weight(&r_j, &r_i, &rho_j, &rho_w, sides), Some(want), "weight: {words} {flat} {blocks:?}");
+                let want = compute_const_sum_sides(&sys, &eq_r_j, &r_i, sides);
+                assert_eq!(ev.const_sum(&r_j, &r_i, sides), Some(want), "const: {words} {flat} {blocks:?}");
+                cases += 1;
+            }
+        }
+        assert_eq!(cases, 28);
+    }
+
+    /// The bank step's word system (`SOLANA_STEP_DIR`): the compiled weights against the Rust
+    /// evaluators at random points, the operations the compiled code called, and the fastest of
+    /// five passes of each (run with `DSIG_THREADS=1`).
+    #[test]
+    #[ignore = "needs SOLANA_STEP_DIR holding the emitted bank step circuit"]
+    fn bank_step_word_rows_timed() {
+        use crate::slab_circuit::LoadedSlabCircuit;
+        use std::time::Instant;
+        let dirs = std::env::var("SOLANA_STEP_DIR").expect("SOLANA_STEP_DIR");
+        let path = dirs
+            .split(':')
+            .map(|d| std::path::Path::new(d).join("solana_bank_step.slcl"))
+            .find(|p| p.is_file())
+            .expect("a directory of SOLANA_STEP_DIR holds solana_bank_step.slcl");
+        let circuit = LoadedSlabCircuit::from_slcl_bytes(&std::fs::read(path).unwrap()).unwrap();
+        let sys = circuit.word_system();
+        let flat_terms = sys.row_offs.last().copied().unwrap_or(0);
+        let block_terms: usize = sys.blocks.iter().map(|b| b.terms.len()).sum();
+        let block_rows: usize = sys.blocks.iter().map(|b| b.total_rows()).sum();
+        println!(
+            "bank step word system: {} words, {} flat rows ({} terms), {} blocks ({} template terms, {} rows), row vars {}, word vars {}; threads {}",
+            sys.word_count,
+            sys.consts.len(),
+            flat_terms,
+            sys.blocks.len(),
+            block_terms,
+            block_rows,
+            sys.transparent_row_vars(),
+            sys.transparent_word_vars(),
+            dsig_field::par::threads(),
+        );
+        let mut ev = WordRowsEval::new(sys).expect("placed");
+        assert_eq!(ev.row_vars(), sys.transparent_row_vars());
+        let mut rng = XofRng::from_seed([0xb5; 32]);
+        let r_j: Vec<BinExt> = (0..6).map(|_| rand_ext(&mut rng)).collect();
+        let r_i: Vec<BinExt> = (0..ev.row_vars()).map(|_| rand_ext(&mut rng)).collect();
+        let rho_j: Vec<BinExt> = (0..6).map(|_| rand_ext(&mut rng)).collect();
+        let rho_w: Vec<BinExt> = (0..sys.transparent_word_vars()).map(|_| rand_ext(&mut rng)).collect();
+        let gamma = rand_ext(&mut rng);
+        let sides = [BinExt::ONE, gamma, gamma * gamma];
+        let fastest = |f: &mut dyn FnMut()| {
+            (0..5)
+                .map(|_| {
+                    let t0 = Instant::now();
+                    f();
+                    t0.elapsed().as_secs_f64() * 1e3
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        let (eq_r_j, eq_rho_j) = (eq_table(&r_j), eq_table(&rho_j));
+        let want_w = eval_step_weight_sides(sys, &eq_r_j, &r_i, &eq_rho_j, &rho_w, sides);
+        let want_c = compute_const_sum_sides(sys, &eq_r_j, &r_i, sides);
+        *ev.counts() = Default::default();
+        assert_eq!(ev.step_weight(&r_j, &r_i, &rho_j, &rho_w, sides), Some(want_w));
+        println!("compiled step weight: {:?}", *ev.counts());
+        *ev.counts() = Default::default();
+        assert_eq!(ev.const_sum(&r_j, &r_i, sides), Some(want_c));
+        println!("compiled constant offset: {:?}", *ev.counts());
+        let compiled_w = fastest(&mut || {
+            std::hint::black_box(ev.step_weight(&r_j, &r_i, &rho_j, &rho_w, sides));
+        });
+        let compiled_c = fastest(&mut || {
+            std::hint::black_box(ev.const_sum(&r_j, &r_i, sides));
+        });
+        let rust_w = fastest(&mut || {
+            std::hint::black_box(eval_step_weight_sides(sys, &eq_r_j, &r_i, &eq_rho_j, &rho_w, sides));
+        });
+        let rust_c = fastest(&mut || {
+            std::hint::black_box(compute_const_sum_sides(sys, &eq_r_j, &r_i, sides));
+        });
+        println!(
+            "step weight: compiled {compiled_w:.3} ms, Rust {rust_w:.3} ms; constant offset: compiled {compiled_c:.3} ms, Rust {rust_c:.3} ms"
+        );
+    }
+}

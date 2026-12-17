@@ -1,0 +1,494 @@
+/-! # The slab word rows' public weights, as scalar code
+
+The step weight and the constant offset of a word system (`Dsig.Verifier.WordRowsSpec`,
+`WordSys.weight` and `WordSys.constSum`) in the closed forms of
+`Dsig.Verifier.WordRowsBlocks` (`flatAt`, `Block.weightAt`, `flatConstAt`, `Block.constAt`),
+written so that `lean -c` turns them into C that needs no Lean runtime, as
+`Dsig.Verifier.WiringC` is: every value a `UInt64`, every loop a tail call, field elements
+handles that the operations of `Ops` combine, results pushed on a scratch list that only grows.
+`dsig-slab` compiles this module with `lean-c-link` (`build.rs`) and supplies the operations
+(`wr_mul`, ..., `wr_get`, `src/word_rows_lean.rs`).
+
+The module imports nothing beyond the prelude. The operations are `WiringC`'s, with the same
+names and meanings, and one more: `strideSum t zb K wb n base stride count` pushes
+`Σ_{k < count} eq(z, k) · eq(w, base + k · stride)` (`WiringSums.strideSum`). Its
+implementation is the compiled `WiringC.strideSum` on the same arena (`sw_stride_sum`), which
+`Dsig.Verifier.WiringCSound.strideSum_eq` proves equal to that sum; so the carry automaton over
+a block's instances has one definition.
+
+## The statement's words
+
+| word | field |
+|---|---|
+| 0 | `wordCount` |
+| 1 | `nOps`: the distinct packed shifts |
+| 2 | `f`: the flat rows |
+| 3 | `nB`: the blocks |
+| 4, 5, 6 | the offsets of the shifts, the flat rows' table and the block records |
+
+* shifts: `nOps` packed `ShiftOp`s; a term names its shift by its index here.
+* a row table at `a`: `[n, oC, oO, oT]`, then side `s` of row `i` has the constant `w[oC + 3 i + s]`
+  and the terms `oO[3 i + s] ≤ k < oO[3 i + s + 1]`, term `k` being `(w[oT + 2 k], w[oT + 2 k + 1])`:
+  a word (in a template, a code) and a shift index.
+* block `b`: five words at `oBlocks + 5 b`: `count`, `idxBase`, `nRefs`, `oRefs`, and the address of
+  its template's row table; ref `c` is three words at `oRefs + 3 c`: kind (`0` affine, `1` index),
+  `off`, `stride`.
+
+## The point
+
+For the step weight: `r_j` (coordinates `0 .. 6`), `r_i` (`6 .. 6 + rv`), `ρ_j` (`6 + rv ..
+12 + rv`), `ρ_w` (`wv` coordinates from `12 + rv`), then the three side weights. For the constant
+offset: `r_j`, `r_i`, then the side weights (from `6 + rv`).
+
+## The placement
+
+Item `0` is the flat rows (`ceil_log2 f` variables, when `f > 0`), item `1 + b` block `b`
+(`ceil_log2 T + ceil_log2 count`, when both are nonzero); `walk` visits them by variables
+descending and in order within a level, each at the running cursor, which is
+`WordRowsSpec.WordSys.placed` (`List.mergeSort` is stable).
+-/
+
+namespace Dsig.Verifier.WordRowsC
+
+set_option autoImplicit false
+
+@[extern "wr_mul", never_extract] opaque cMul : UInt64 → UInt64 → UInt64 → UInt64
+@[extern "wr_add", never_extract] opaque cAdd : UInt64 → UInt64 → UInt64 → UInt64
+@[extern "wr_zero", never_extract] opaque cZero : UInt64 → UInt64
+@[extern "wr_one", never_extract] opaque cOne : UInt64 → UInt64
+@[extern "wr_coord", never_extract] opaque cCoord : UInt64 → UInt64 → UInt64
+@[extern "wr_eq", never_extract] opaque cEq : UInt64 → UInt64 → UInt64 → UInt64 → UInt64
+@[extern "wr_word", never_extract] opaque cWord : UInt64 → UInt64 → UInt64
+@[extern "wr_push", never_extract] opaque cPush : UInt64 → UInt64 → UInt64 → UInt64
+@[extern "wr_get", never_extract] opaque cGet : UInt64 → UInt64 → UInt64 → UInt64
+@[extern "wr_is_zero", never_extract] opaque cIsZero : UInt64 → UInt64 → Bool
+@[extern "wr_add_eq_mul", never_extract]
+opaque cAddEqMul : UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64
+@[extern "wr_stride_sum", never_extract]
+opaque cStrideSum : UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 →
+  UInt64 → UInt64
+
+/-- The operations the code is written over: handles `H`, scratch tokens `T`. -/
+class Ops (H : Type) (T : outParam Type) where
+  mul : H → H → H
+  add : H → H → H
+  zero : H
+  one : H
+  coord : UInt64 → H
+  eq : UInt64 → UInt64 → UInt64 → H
+  word : UInt64 → UInt64
+  push : T → H → T
+  get : T → UInt64 → H
+  len : T → UInt64
+  isZero : H → Bool
+  addEqMul : H → H → UInt64 → UInt64 → UInt64 → H
+  strideSum : T → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → T
+
+/-- A handle of the evaluation whose state the caller passes as `cx`. -/
+def Hd (_ : UInt64) : Type := UInt64
+
+/-- A scratch token of that evaluation: the scratch list's length. -/
+def Tk (_ : UInt64) : Type := UInt64
+
+instance instHd (cx : UInt64) : Ops (Hd cx) (Tk cx) :=
+  ⟨cMul cx, cAdd cx, cZero cx, cOne cx, cCoord cx, cEq cx, cWord cx, cPush cx, cGet cx, fun t => t,
+    cIsZero cx, cAddEqMul cx, cStrideSum cx⟩
+
+theorem sub_succ_lt {i n : UInt64} (h : i < n) : (n - (i + 1)).toNat < (n - i).toNat := by
+  have h' : i.toNat < n.toNat := UInt64.lt_iff_toNat_lt.1 h
+  have hn : n.toNat < 2 ^ 64 := n.toNat_lt
+  have hi : (i + 1).toNat = i.toNat + 1 := by
+    rw [UInt64.toNat_add]; simp; omega
+  rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by omega)),
+    UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by omega)), hi]
+  omega
+
+/-- `f (… (f acc i) …) (n - 1)`. -/
+@[specialize] def loop {α : Type} (n : UInt64) (f : α → UInt64 → α) (i : UInt64) (acc : α) : α :=
+  if h : i < n then loop n f (i + 1) (f acc i) else acc
+termination_by (n - i).toNat
+decreasing_by exact sub_succ_lt h
+
+/-- Bit `u` of `x`. -/
+@[inline] def bit (x u : UInt64) : Bool := u < 64 && (x >>> u) &&& 1 == 1
+
+/-- `2 ^ l` for `l < 64`. -/
+@[inline] def pow2 (l : UInt64) : UInt64 := 1 <<< l
+
+/-- `ceil_log2`. -/
+@[inline] def clog (x : UInt64) : UInt64 := if x ≤ 1 then 0 else UInt64.log2 (x - 1) + 1
+
+/-- `ShiftOp::unpack` then `ShiftOp::src_bit` (`Dsig.Sheetpan.srcBit`), `64` for none. -/
+@[inline] def srcBit (op dst : UInt64) : UInt64 :=
+  let tag := op % 256
+  let s := (op / 256) % 256
+  let hi := op / 65536
+  if tag == 0 then (if op == 0 then dst else 64)
+  else if tag == 1 then (if hi == 0 && dst ≥ s then dst - s else 64)
+  else if tag == 2 then (if hi == 0 && dst + s < 64 then dst + s else 64)
+  else if tag == 3 then (if hi == 0 then min (dst + min s 63) 63 else 64)
+  else if tag == 4 then (if hi == 0 then dst / 32 * 32 + (dst % 32 + s % 32) % 32 else 64)
+  else if tag == 5 then (if hi == 0 then (dst + s % 64) % 64 else 64)
+  else if tag == 6 then (if hi == 0 && dst % 32 ≥ s then dst / 32 * 32 + dst % 32 - s else 64)
+  else if tag == 7 then (if hi == 0 && dst % 32 + s < 32 then dst / 32 * 32 + dst % 32 + s else 64)
+  else if tag == 8 then
+    if hi ≥ 8 || (dst ≥ 32) != bit hi 1 then 64
+    else
+      let lane := dst % 32
+      if bit hi 2 && lane == 0 then 64
+      else
+        let lane := if bit hi 2 then lane - 1 else lane
+        (lane + s % 32) % 32 + (if bit hi 0 then 32 else 0)
+  else 64
+
+section ops
+
+variable {H T : Type} [Ops H T]
+
+local infixl:65 " ⊞ " => Ops.add
+local infixl:70 " ⊠ " => Ops.mul
+
+@[inline] def zero : H := Ops.zero
+@[inline] def one : H := Ops.one
+
+/-- `a ⊠ b`, skipping the product, and `b`, when `a` is zero. -/
+@[inline] def mulz (a b : H) : H := if Ops.isZero a then zero else a ⊠ b
+
+/-- The last entry of the scratch list. -/
+@[inline] def top (t : T) : H := Ops.get t (Ops.len (H := H) t - 1)
+
+/-- `Σ_{i < n} f i`. -/
+@[inline] def sum (n : UInt64) (f : UInt64 → H) : H := loop n (fun acc i => acc ⊞ f i) 0 zero
+
+/-- `Σ_{i < n, p i} f i`. -/
+@[inline] def sumIf (n : UInt64) (p : UInt64 → Bool) (f : UInt64 → H) : H :=
+  loop n (fun acc i => if p i then acc ⊞ f i else acc) 0 zero
+
+/-- `Σ_{k < n} g k · eq(bV .. bV + kV, k)`. -/
+@[inline] def sumEq (n bV kV : UInt64) (g : UInt64 → H) : H :=
+  loop n (fun acc k => Ops.addEqMul acc (g k) bV kV k) 0 zero
+
+/-- Word `i` of the statement. -/
+@[inline] def rd (H : Type) {T : Type} [Ops H T] (i : UInt64) : UInt64 := Ops.word H i
+
+/-! ## Rows -/
+
+/-- `Σ_{bit j of v} eq(r_j, j)`: the bits of a constant word (`WordRowsSpec.opBits 0`). -/
+@[inline] def bitsOf (v : UInt64) : H := sumIf 64 (fun j => bit v j) fun j => Ops.eq 0 6 j
+
+/-- `shift_bilinear`: `Σ_{dst} eq(r_j, dst) · eq(ρ_j, srcBit op dst)` (`WordRowsSpec.kernel`). -/
+@[inline] def kernelAt (op hb : UInt64) : H :=
+  sumIf 64 (fun dst => srcBit op dst < 64) fun dst => Ops.eq 0 6 dst ⊠ Ops.eq hb 6 (srcBit op dst)
+
+/-- The bit profile of a shift at `src`: `Σ_{srcBit op dst = src} eq(r_j, dst)`
+(`WordRowsBlocks.srcW`). -/
+@[inline] def srcWAt (op src : UInt64) : H :=
+  sumIf 64 (fun dst => srcBit op dst == src) fun dst => Ops.eq 0 6 dst
+
+/-- Fold `step` over the terms of side `s` of row `i` of the row table at `a`. -/
+@[specialize] def sideFold (a i s : UInt64) (step : H → UInt64 → H) : H :=
+  let oO := rd H (a + 2)
+  let lo := rd H (oO + 3 * i + s)
+  loop (rd H (oO + 3 * i + s + 1) - lo) (fun acc k => step acc (lo + k)) 0 zero
+
+/-- `Σ_s side_s · (side s's fold)`, the side weights at coordinates `sb ..` (`rowSum`). -/
+@[specialize] def rowFold (sb a i : UInt64) (step : H → UInt64 → H) : H :=
+  sum 3 fun s => mulz (Ops.coord (sb + s)) (sideFold a i s step)
+
+/-- `Σ_s side_s · bitsOf (constant of side s)` (`rowConst`). -/
+@[inline] def rowConstAt (sb a i : UInt64) : H :=
+  sum 3 fun s => mulz (Ops.coord (sb + s)) (bitsOf (rd H (rd H (a + 1) + 3 * i + s)))
+
+/-- The word (or code) of term `k` of the row table at `a`. -/
+@[inline] def termWord (H : Type) {T : Type} [Ops H T] (a k : UInt64) : UInt64 := rd H (rd H (a + 3) + 2 * k)
+
+/-- The shift index of term `k`. -/
+@[inline] def termOp (H : Type) {T : Type} [Ops H T] (a k : UInt64) : UInt64 := rd H (rd H (a + 3) + 2 * k + 1)
+
+/-! ## The placement -/
+
+/-- The variables of item `j`; 255 when it is not placed. -/
+@[inline] def itemVars (H : Type) {T : Type} [Ops H T] (j : UInt64) : UInt64 :=
+  if j == 0 then (let f := rd H 2; if f == 0 then 255 else clog f)
+  else
+    let r := rd H 6 + 5 * (j - 1)
+    let count := rd H r
+    let n := rd H (rd H (r + 4))
+    if count != 0 && n != 0 then clog n + clog count else 255
+
+/-- The row space the items take from `j` on, added to `acc`; `2^64 - 1` when an item has more
+than 56 variables or the sum passes `2^56` (`RowLayout` refuses those). -/
+def sizeFrom (H : Type) {T : Type} [Ops H T] (nI j acc : UInt64) : UInt64 :=
+  if _hj : j < nI then
+    let v := itemVars H j
+    sizeFrom H nI (j + 1)
+      (if v == 255 then acc
+       else if acc == 0xFFFFFFFFFFFFFFFF || v > 56 || acc + pow2 v > pow2 56 then 0xFFFFFFFFFFFFFFFF
+       else acc + pow2 v)
+  else acc
+termination_by (nI - j).toNat
+decreasing_by exact sub_succ_lt _hj
+
+/-- The row variables `rv` (`WordRowsSpec.WordSys.rowVars`); 255 when the items cannot be placed. -/
+def rowVarsOf (H : Type) {T : Type} [Ops H T] : UInt64 :=
+  let size := sizeFrom H (1 + rd H 3) 0 0
+  if size == 0xFFFFFFFFFFFFFFFF then 255 else clog size
+
+/-- The largest item variables from `j` on, at least `acc`. -/
+def maxFrom (H : Type) {T : Type} [Ops H T] (nI j acc : UInt64) : UInt64 :=
+  if h : j < nI then
+    let v := itemVars H j
+    maxFrom H nI (j + 1) (if v != 255 && v > acc then v else acc)
+  else acc
+termination_by (nI - j).toNat
+decreasing_by exact sub_succ_lt h
+
+/-- The next level below `v` after an item of variables `x`. -/
+@[inline] def nextLevel (v x nxt : UInt64) : UInt64 :=
+  if x < v && (nxt == v || nxt < x) then x else nxt
+
+/-! ## The step weight -/
+
+/-- Push the kernel of every listed shift at the inner point's bits `hb ..`. -/
+@[specialize] def kernels (t : T) (hb : UInt64) : T :=
+  loop (rd H 1) (fun (t' : T) o => Ops.push t' (kernelAt (rd H (rd H 4 + o)) hb : H)) 0 t
+
+/-- The flat rows' step weight (`flatAt`), kernels from `kb`. -/
+@[specialize] def flatWeight (t : T) (kb rv wb wv sb base : UInt64) : H :=
+  let a := rd H 5
+  let tv := clog (rd H 2)
+  let hi : H := Ops.eq (6 + tv) (rv - tv) (base >>> tv)
+  mulz hi (sumEq (rd H 2) 6 tv fun i => rowFold sb a i fun acc k =>
+    Ops.addEqMul acc (Ops.get t (kb + termOp H a k)) wb wv (termWord H a k))
+
+/-- `refCoeff c`: the template's terms with code `c`, weighted by row and side. -/
+@[specialize] def refCoeff (t : T) (kb sb a tv c : UInt64) : H :=
+  sumEq (rd H a) 6 tv fun tr => rowFold sb a tr fun acc k =>
+    if termWord H a k == c then acc ⊞ Ops.get t (kb + termOp H a k) else acc
+
+/-- `Σ_{c ≥ c0} refSum c · refCoeff c` over the block's affine codes, added to `acc`; push it. -/
+def blockRefs (t : T) (kb wb wv sb r a tv iv count nRefs oRefs c : UInt64) (acc : H) : T :=
+  if h : c < nRefs then
+    if rd H (oRefs + 3 * c) == 0 then
+      let t1 := Ops.strideSum (H := H) t (6 + tv) iv wb wv (rd H (oRefs + 3 * c + 1)) (rd H (oRefs + 3 * c + 2))
+        count
+      blockRefs t1 kb wb wv sb r a tv iv count nRefs oRefs (c + 1)
+        (acc ⊞ mulz (top t1) (refCoeff t1 kb sb a tv c))
+    else blockRefs t kb wb wv sb r a tv iv count nRefs oRefs (c + 1) acc
+  else Ops.push t acc
+termination_by (nRefs - c).toNat
+decreasing_by all_goals exact sub_succ_lt h
+
+/-- Push block `b`'s step weight (`Block.weightAt`), placed at `base`. -/
+@[specialize] def blockWeight (t : T) (kb rv wb wv sb b base : UInt64) : T :=
+  let r := rd H 6 + 5 * b
+  let a := rd H (r + 4)
+  let tv := clog (rd H a)
+  let iv := clog (rd H r)
+  let hi : H := Ops.eq (6 + tv + iv) (rv - (tv + iv)) (base >>> (tv + iv))
+  if Ops.isZero hi then Ops.push t (zero : H)
+  else
+    let t1 := blockRefs (H := H) t kb wb wv sb r a tv iv (rd H r) (rd H (r + 2)) (rd H (r + 3)) 0 zero
+    Ops.push t1 (hi ⊠ top t1)
+
+/-! ## The constant offset -/
+
+/-- Push `P[o][src]` for every listed shift `o` and bit `src < 64`. -/
+@[specialize] def profiles (t : T) : T :=
+  loop (64 * rd H 1) (fun (t' : T) i => Ops.push t' (srcWAt (rd H (rd H 4 + i / 64)) (i % 64) : H)) 0 t
+
+/-- The flat rows' constant offset (`flatConstAt`). -/
+@[inline] def flatConst (rv sb base : UInt64) : H :=
+  let a := rd H 5
+  let tv := clog (rd H 2)
+  let hi : H := Ops.eq (6 + tv) (rv - tv) (base >>> tv)
+  mulz hi (sumEq (rd H 2) 6 tv fun i => rowConstAt sb a i)
+
+/-- `Σ_{x < count} eq(z, x)` with `z` the `iv` coordinates from `zb` (`eqPrefixSum`): the strict
+prefix below `count < 2^iv`, high bits first, as `eqPrefixRun`. -/
+def prefRun (zb count k : UInt64) (pre acc : H) : H :=
+  if h : 0 < k then
+    let z : H := Ops.coord (zb + (k - 1))
+    if bit count (k - 1) then prefRun zb count (k - 1) (pre ⊠ z) (acc ⊞ pre ⊠ (one ⊞ z))
+    else prefRun zb count (k - 1) (pre ⊠ (one ⊞ z)) acc
+  else acc
+termination_by k.toNat
+decreasing_by all_goals exact (by
+  have := UInt64.lt_iff_toNat_lt.1 h
+  rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by simp at this ⊢; omega))]
+  simp; omega)
+
+@[inline] def eqPrefix (zb iv count : UInt64) : H :=
+  if count == 0 then zero else if count == pow2 iv then one else prefRun zb count iv one zero
+
+/-- The carry `s >>> 1` and the emitted bit `s &&& 1` of a bit sum `s`. -/
+@[inline] def emit (s : UInt64) (a w bw : H) : H := if s &&& 1 == 1 then a ⊞ w ⊠ bw else a
+
+/-- One cell of the full-cube index automaton's next row: carry `nc`, the weights (`wantW`) or
+the sums; `r0`, `r1` the instance bit's weights (`one`, `zero` past the instance bits). -/
+@[inline] def fullCell (nc bk : UInt64) (r0 r1 w0 w1 a0 a1 bw : H) (wantW : Bool) : H :=
+  let cell (c u : UInt64) (ru w a : H) : H :=
+    let s := bk + c + u
+    if s >>> 1 == nc then (if wantW then ru ⊠ w else ru ⊠ emit s a w bw) else zero
+  cell 0 0 r0 w0 a0 ⊞ cell 0 1 r1 w0 a0 ⊞ cell 1 0 r0 w1 a1 ⊞ cell 1 1 r1 w1 a1
+
+/-- `evalIndexBitSumWeighted` at `count = 2^iv`: the two-carry automaton over the 64 bits of
+`base + x`, instance bits `z` from `zb`, bit weights from scratch entry `pb`. -/
+def indexFullRun (t : T) (zb iv base pb k : UInt64) (w0 w1 a0 a1 : H) : H :=
+  if h : k < 64 then
+    let bk := if bit base k then 1 else 0
+    let bw : H := Ops.get t (pb + k)
+    let r1 : H := if k < iv then Ops.coord (zb + k) else zero
+    let r0 : H := if k < iv then one ⊞ r1 else one
+    indexFullRun t zb iv base pb (k + 1)
+      (fullCell 0 bk r0 r1 w0 w1 a0 a1 bw true) (fullCell 1 bk r0 r1 w0 w1 a0 a1 bw true)
+      (fullCell 0 bk r0 r1 w0 w1 a0 a1 bw false) (fullCell 1 bk r0 r1 w0 w1 a0 a1 bw false)
+  else a0 ⊞ a1
+termination_by (64 - k).toNat
+decreasing_by exact sub_succ_lt h
+
+/-- The comparison class after an instance bit `u` against the count's bit `cb`: below (`false`)
+when `u < cb`, at or past (`true`) when `u > cb`, unchanged otherwise. -/
+@[inline] def cmpNext (u cb : UInt64) (cmp : Bool) : Bool := if u < cb then false else if u > cb then true else cmp
+
+/-- One cell `(nc, ncmp)` of the general index automaton's next row. -/
+@[inline] def genCell (nc : UInt64) (ncmp : Bool) (bk cb : UInt64) (r0 r1 : H)
+    (wl0 wl1 wg0 wg1 al0 al1 ag0 ag1 bw : H) (wantW : Bool) (past : Bool) : H :=
+  let cell (c u : UInt64) (cmp : Bool) (ru w a : H) : H :=
+    let s := bk + c + u
+    if s >>> 1 == nc && (if past then cmp == ncmp else cmpNext u cb cmp == ncmp) then
+      (if wantW then ru ⊠ w else ru ⊠ emit s a w bw)
+    else zero
+  cell 0 0 false r0 wl0 al0 ⊞ cell 0 1 false r1 wl0 al0 ⊞ cell 1 0 false r0 wl1 al1 ⊞
+    cell 1 1 false r1 wl1 al1 ⊞ cell 0 0 true r0 wg0 ag0 ⊞ cell 0 1 true r1 wg0 ag0 ⊞
+    cell 1 0 true r0 wg1 ag1 ⊞ cell 1 1 true r1 wg1 ag1
+
+/-- `evalIndexBitSumWeighted` at `count < 2^iv`: carry and comparison class (`l` below the count's
+prefix, `g` at or past it). -/
+def indexGenRun (t : T) (zb iv base count pb k : UInt64)
+    (wl0 wl1 wg0 wg1 al0 al1 ag0 ag1 : H) : H :=
+  if h : k < 64 then
+    let bk := if bit base k then 1 else 0
+    let cb := if bit count k then 1 else 0
+    let bw : H := Ops.get t (pb + k)
+    let past := !(k < iv)
+    let r1 : H := if k < iv then Ops.coord (zb + k) else zero
+    let r0 : H := if k < iv then one ⊞ r1 else one
+    let g (nc : UInt64) (ncmp wantW : Bool) : H :=
+      genCell nc ncmp bk cb r0 r1 wl0 wl1 wg0 wg1 al0 al1 ag0 ag1 bw wantW past
+    indexGenRun t zb iv base count pb (k + 1)
+      (g 0 false true) (g 1 false true) (g 0 true true) (g 1 true true)
+      (g 0 false false) (g 1 false false) (g 0 true false) (g 1 true false)
+  else al0 ⊞ al1
+termination_by (64 - k).toNat
+decreasing_by exact sub_succ_lt h
+
+@[inline] def indexAuto (t : T) (zb iv base count pb : UInt64) : H :=
+  if count == 0 then zero
+  else if count == pow2 iv then indexFullRun t zb iv base pb 0 one zero zero zero
+  else indexGenRun t zb iv base count pb 0 zero zero one zero zero zero zero zero
+
+/-- `indexW[src]`: the template's `.index` terms' profile at bit `src`, profiles from `pb`. -/
+@[specialize] def indexWAt (t : T) (pb sb a tv nRefs oRefs src : UInt64) : H :=
+  sumEq (rd H a) 6 tv fun tr => rowFold sb a tr fun acc k =>
+    let c := termWord H a k
+    if c < nRefs && rd H (oRefs + 3 * c) == 1 then acc ⊞ Ops.get t (pb + 64 * termOp H a k + src)
+    else acc
+
+/-- Whether a code of `c ≥ c0` is an `.index` ref. -/
+def hasIndex (H : Type) {T : Type} [Ops H T] (oRefs nRefs c : UInt64) : Bool :=
+  if h : c < nRefs then rd H (oRefs + 3 * c) == 1 || hasIndex H oRefs nRefs (c + 1) else false
+termination_by (nRefs - c).toNat
+decreasing_by exact sub_succ_lt h
+
+/-- Push block `b`'s constant offset (`Block.constAt`), profiles from `pb`. -/
+@[specialize] def blockConst (t : T) (pb rv sb b base : UInt64) : T :=
+  let r := rd H 6 + 5 * b
+  let a := rd H (r + 4)
+  let count := rd H r
+  let tv := clog (rd H a)
+  let iv := clog count
+  let hi : H := Ops.eq (6 + tv + iv) (rv - (tv + iv)) (base >>> (tv + iv))
+  if Ops.isZero hi then Ops.push t (zero : H)
+  else
+    let base0 : H := sumEq (rd H a) 6 tv fun tr => rowConstAt sb a tr
+    let own : H := mulz base0 (eqPrefix (6 + tv) iv count)
+    let nRefs := rd H (r + 2)
+    let oRefs := rd H (r + 3)
+    if hasIndex H oRefs nRefs 0 then
+      let wb0 := Ops.len (H := H) t
+      let t1 := loop 64 (fun (t' : T) src => Ops.push t' (indexWAt t pb sb a tv nRefs oRefs src : H)) 0 t
+      Ops.push t1 (hi ⊠ (own ⊞ indexAuto t1 (6 + tv) iv (rd H (r + 1)) count wb0))
+    else Ops.push t (hi ⊠ own)
+
+/-! ## The walk -/
+
+/-- Walk the items in placement order (variables descending, items in order within a level, as
+`WordRowsSpec.WordSys.placed`), each at the running `cursor`, adding their pushed step weights to
+`acc`; push the total. -/
+@[specialize] def walkW (kb rv wb wv sb nI : UInt64) (t : T) (v j nxt cursor : UInt64) (acc : H) : T :=
+  if h : j < nI then
+    let x := itemVars H j
+    if x == v then
+      let t' := if j == 0 then Ops.push t (flatWeight t kb rv wb wv sb cursor : H)
+        else blockWeight (H := H) t kb rv wb wv sb (j - 1) cursor
+      walkW kb rv wb wv sb nI t' v (j + 1) nxt (cursor + pow2 v) (acc ⊞ top t')
+    else walkW kb rv wb wv sb nI t v (j + 1) (nextLevel v x nxt) cursor acc
+  else if _hv : nxt < v then walkW kb rv wb wv sb nI t nxt 0 nxt cursor acc
+  else Ops.push t acc
+termination_by (v.toNat, (nI - j).toNat)
+decreasing_by
+  · exact Prod.Lex.right _ (sub_succ_lt h)
+  · exact Prod.Lex.right _ (sub_succ_lt h)
+  · exact Prod.Lex.left _ _ (UInt64.lt_iff_toNat_lt.1 _hv)
+
+/-- `walkW` for the constant offsets. -/
+@[specialize] def walkC (pb rv sb nI : UInt64) (t : T) (v j nxt cursor : UInt64) (acc : H) : T :=
+  if h : j < nI then
+    let x := itemVars H j
+    if x == v then
+      let t' := if j == 0 then Ops.push t (flatConst rv sb cursor : H) else blockConst (H := H) t pb rv sb (j - 1) cursor
+      walkC pb rv sb nI t' v (j + 1) nxt (cursor + pow2 v) (acc ⊞ top t')
+    else walkC pb rv sb nI t v (j + 1) (nextLevel v x nxt) cursor acc
+  else if _hv : nxt < v then walkC pb rv sb nI t nxt 0 nxt cursor acc
+  else Ops.push t acc
+termination_by (v.toNat, (nI - j).toNat)
+decreasing_by
+  · exact Prod.Lex.right _ (sub_succ_lt h)
+  · exact Prod.Lex.right _ (sub_succ_lt h)
+  · exact Prod.Lex.left _ _ (UInt64.lt_iff_toNat_lt.1 _hv)
+
+/-- Push the step weight `WordSys.weight` at the point laid out as the module doc says, `rv` the
+row variables, `wv` the word variables. -/
+@[specialize] def weightAt (t : T) (rv wv : UInt64) : T :=
+  let kb := Ops.len (H := H) t
+  let t0 := kernels (H := H) t (6 + rv)
+  let nI := 1 + rd H 3
+  let v := maxFrom H nI 0 0
+  walkW (H := H) kb rv (12 + rv) wv (12 + rv + wv) nI t0 v 0 v 0 zero
+
+/-- Push the constant offset `WordSys.constSum` at `r_j`, `r_i` (`rv` coordinates) and the side
+weights. -/
+@[specialize] def constAt (t : T) (rv : UInt64) : T :=
+  let pb := Ops.len (H := H) t
+  let t0 := profiles (H := H) t
+  let nI := 1 + rd H 3
+  let v := maxFrom H nI 0 0
+  walkC (H := H) pb rv (6 + rv) nI t0 v 0 v 0 zero
+
+end ops
+
+/-! ## Exports -/
+
+/-- The row variables of the statement (`rowVarsOf`); 255 when it cannot be placed. -/
+@[export wr_row_vars] def rowVarsC (cx : UInt64) : UInt64 := rowVarsOf (Hd cx)
+
+/-- The step weight for the evaluation `cx`: the token after it; the result is the last entry. -/
+@[export wr_weight] def weightC (cx t rv wv : UInt64) : UInt64 :=
+  weightAt (H := Hd cx) (T := Tk cx) t rv wv
+
+/-- The constant offset for the evaluation `cx`. -/
+@[export wr_const] def constC (cx t rv : UInt64) : UInt64 :=
+  constAt (H := Hd cx) (T := Tk cx) t rv
+
+end Dsig.Verifier.WordRowsC
