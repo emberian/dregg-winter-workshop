@@ -1,16 +1,26 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
+import Dreggference.D12Room
 import Dreggference.R1Composition
 import PanZk.Bushel.AuthorizedCharge
 
 /-!
 # Buying from the proceeds of a managed R1 job
 
-Economic projection of ChainShieldedPool.settle_payword and
-apply_spend_transition (D12, one pool and asset, pub_out = 0). A leaf
-records the authenticated private opening. The first position appended
-by PayWord is the provider's real Pool5Spend input. Its dummy sibling
-contributes zero but burns a distinct nullifier. All three spend outputs
-occupy positions, even the zero-value padding note.
+Every theorem here is about `Ledger` below: a list of opened leaves, a
+list of spent numbers and a reserve. It is a hand-written economic model
+of ChainShieldedPool.settle_payword and apply_spend_transition (D12, one
+pool and asset, pub_out = 0), and nothing here is proved about that Rust
+type. Commitments, the nullifier derivation, frames, retained tickets,
+assets and vault balances are not modelled. A leaf records the
+authenticated private opening. The first position appended by PayWord is
+the provider's real Pool5Spend input. Its dummy sibling contributes zero
+but burns a distinct nullifier. All three spend outputs occupy positions,
+even the zero-value padding note.
+
+Two things are shared with the Rust as linked code and not by reading.
+The guard of `purchase` is D12Room.Payable, which the wallet decides with
+the compiled D12Room.split64 and D12Room.onward64. The R1 schedule that
+`circulate` instantiates is the table printed for r1_group.
 
 As in R1Composition the host authenticates the mandate, selected history,
 funded order and delivery cut. It binds each principal to its owner root
@@ -70,7 +80,7 @@ def purchase (s : Ledger W) (index principal supplier amount dummy paddingOwner 
     Option (Ledger W) :=
   match s.leaves[index]? with
   | some (.note owner balance) =>
-    if principal = owner ∧ 0 < amount ∧ amount < balance then
+    if principal = owner ∧ D12Room.Payable balance amount then
       post s [nf index, dummy]
         [.note supplier amount, .note owner (balance - amount), .note paddingOwner 0]
     else none
@@ -100,11 +110,63 @@ structure Fresh (s : Ledger W) (index dummy : Nat) : Prop where
   distinct : [nf index, nf s.leaves.length, dummy].Nodup
   unused : ∀ n ∈ [nf index, nf s.leaves.length, dummy], n ∉ s.spent
 
+/-- Collect any split of a funded channel and buy from the proceeds. The
+split, the amount and the ledger are arbitrary: nothing here refers to
+the R1 price, group size or group count. The payment, the change and the
+payer's refund are the whole deposit, and the reserve does not move. -/
+theorem retain_then_purchase [DecidableEq W] (s : Ledger W)
+    (index leaf worker payer supplier amount dummy paddingOwner : Nat) (root : W) (p : Split)
+    (funded : s.leaves[index]? = some (.channel leaf worker payer (p.paid + p.refund) root))
+    (fresh : Fresh nf s index dummy)
+    (price : D12Room.Payable p.paid amount) :
+    amount + (p.paid - amount) + p.refund = p.paid + p.refund ∧ 0 < p.paid - amount ∧
+    ∃ mid final : Ledger W,
+      retain nf s index leaf worker payer root [p] = some mid ∧
+      mid.leaves = s.leaves ++ proceeds worker payer p ∧
+      mid.leaves[s.leaves.length]? = some (.note worker p.paid) ∧
+      mid.reserve = s.reserve ∧
+      (∀ who to cost pad dst next,
+        purchase nf mid s.leaves.length who to cost pad dst = some next →
+          who = worker ∧ cost < p.paid) ∧
+      purchase nf mid s.leaves.length worker supplier amount dummy paddingOwner = some final ∧
+      final.leaves = mid.leaves ++
+        [.note supplier amount, .note worker (p.paid - amount), .note paddingOwner 0] ∧
+      final.reserve = s.reserve ∧
+      final.spent = [nf s.leaves.length, dummy, nf index] ++ s.spent ∧
+      (∀ burn out, nf index ∈ burn ∨ nf s.leaves.length ∈ burn →
+        post final burn out = none) := by
+  have apos : 0 < amount := price.1
+  have alt : amount < p.paid := price.2
+  refine ⟨by omega, by omega, ?_⟩
+  let mid : Ledger W := ⟨s.leaves ++ proceeds worker payer p, nf index :: s.spent, s.reserve⟩
+  have opened : mid.leaves[s.leaves.length]? = some (.note worker p.paid) := by
+    simp [mid, proceeds]
+  obtain ⟨nz, diff, unused⟩ := fresh
+  simp at nz diff unused
+  have collected : retain nf s index leaf worker payer root [p] = some mid := by
+    simp [retain, funded, show 0 < p.paid by omega, post, nz, unused, mid]
+  have bought : ∃ final, purchase nf mid s.leaves.length worker supplier amount dummy
+      paddingOwner = some final := by
+    simp [purchase, opened, price, post, mid, nz, diff, unused, Ne.symm diff.1.1, Ne.symm diff.1.2]
+  obtain ⟨final, purchaseOk⟩ := bought
+  obtain ⟨_, _, _, reserve, spent, outputs⟩ := purchase_confined nf opened purchaseOk
+  refine ⟨mid, final, collected, rfl, opened, rfl, ?_, purchaseOk, outputs, reserve, spent, ?_⟩
+  · intro who to cost pad dst next ok
+    obtain ⟨owner, _, less, _⟩ := purchase_confined nf opened ok
+    exact ⟨owner, less⟩
+  · intro burn out again
+    rcases again with channel | receipt
+    · exact no_replay (by simp [spent, mid]) channel out
+    · exact no_replay (by simp [spent]) receipt out
+
 variable {D E : Type} [DecidableEq D] (b : Leg D E)
 
-/-- The worker's first winning claim pays for an independent purchase.
-Arbitrary subsequent claims, even timeout, add no transfers. Neither the
-payer nor the provider needs to authorise a second debit of the channel. -/
+/-- `retain_then_purchase` for one R1 job. R1Session fixes that job at
+four groups of 24 projections and two units a group, so the split is
+`tick * 2` earned and `(capacity base - tick) * 2` refunded. The worker's
+first winning claim pays for an independent purchase. Arbitrary subsequent
+claims, even timeout, add no transfers. Neither the payer nor the provider
+needs to authorise a second debit of the channel. -/
 theorem circulate [DecidableEq W] {base tick : Nat} {earlier : List Event}
     (terms : b.order.capacity = capacity base)
     (groups : ∀ k, k < tick → accepted b k)
@@ -115,7 +177,7 @@ theorem circulate [DecidableEq W] {base tick : Nat} {earlier : List Event}
     (funded : s.leaves[index]? = some (.channel b.order.leaf b.order.worker payer
       (b.order.capacity * b.order.unitPrice) root))
     (fresh : Fresh nf s index dummy)
-    (price : 0 < amount ∧ amount < tick * 2) :
+    (price : D12Room.Payable (tick * 2) amount) :
     let earned := tick * 2
     let refund := (capacity base - tick) * 2
     let change := earned - amount
@@ -151,31 +213,16 @@ theorem circulate [DecidableEq W] {base tick : Nat} {earlier : List Event}
         (b.host 0) b.order (groups 0 pos)
     simpa [step, cost] using rate
   rw [terms, unit, ← split] at funded
-  dsimp only
-  refine ⟨releases, checks, delivery, by omega, by omega, by rw [terms, unit]; omega, ?_⟩
-  let mid : Ledger W := ⟨s.leaves ++ proceeds b.order.worker payer
-    ⟨tick * 2, (capacity base - tick) * 2⟩, nf index :: s.spent, s.reserve⟩
-  have opened : mid.leaves[s.leaves.length]? = some (.note b.order.worker (tick * 2)) := by
-    simp [mid, proceeds]
-  obtain ⟨nz, diff, unused⟩ := fresh
-  simp at nz diff unused
-  have collected : retain nf s index b.order.leaf b.order.worker payer root
-      (transfers hash base root none (⟨now, tick, word⟩ :: rest)) = some mid := by
-    rw [paid]
-    simp [retain, funded, show 0 < tick * 2 by omega, post, nz, unused, mid]
-  have bought : ∃ final, purchase nf mid s.leaves.length b.order.worker supplier amount dummy
-      paddingOwner = some final := by
-    simp [purchase, opened, price, post, mid, nz, diff, unused, Ne.symm diff.1.1, Ne.symm diff.1.2]
-  obtain ⟨final, purchaseOk⟩ := bought
-  obtain ⟨_, _, _, reserve, spent, outputs⟩ := purchase_confined nf opened purchaseOk
-  refine ⟨mid, final, collected, rfl, opened, rfl, ?_, purchaseOk, outputs, reserve, spent, ?_⟩
-  · intro who to cost pad dst next ok
-    obtain ⟨owner, _, less, _⟩ := purchase_confined nf opened ok
-    exact ⟨owner, less⟩
-  · intro burn out again
-    rcases again with channel | receipt
-    · exact no_replay (by simp [spent, mid]) channel out
-    · exact no_replay (by simp [spent]) receipt out
+  have apos : 0 < amount := price.1
+  have alt : amount < tick * 2 := price.2
+  obtain ⟨_, _, mid, final, collected, rest⟩ :=
+    retain_then_purchase nf s index b.order.leaf b.order.worker payer supplier amount dummy
+      paddingOwner root ⟨tick * 2, (capacity base - tick) * 2⟩ funded fresh price
+  dsimp only at collected rest ⊢
+  refine ⟨releases, checks, delivery, by omega, by omega, by rw [terms, unit]; omega,
+    mid, final, ?_, rest⟩
+  rw [paid]
+  exact collected
 
 open PanZk.Bushel.AgentContinuation
 open PanZk.Bushel.AgentContinuation.AuthorizedCharge
@@ -186,7 +233,10 @@ structure Invoice where
   receipt : Nat
   supplier : Nat
 
-/-- Apply to the opening and purchase produced by `circulate`. This
+/-- Apply to the opening and purchase produced by `circulate`. The
+premise `take … = some (out, next)` is PanZk's abstract World and take
+(Bushel.AuthorizedCharge): this theorem adds nothing to what that model
+grants, and combines it with `purchase` on the list ledger. This
 separate agent action meters the supplier payment once. The R1 buyer's
 observations incur no such debit. The host binds the grant's asset to
 our pool asset and admits the D12 proof independently of the action. -/
@@ -215,5 +265,5 @@ theorem agent_purchase {K P : Type} [DecidableEq K]
     by omega, by omega, reserve, by rw [debit]; exact outputs⟩
   simpa only [principal, debit] using cumulative world f auth m a now approved
 
-#assert_std_axioms no_replay purchase_confined circulate agent_purchase
+#assert_std_axioms no_replay purchase_confined retain_then_purchase circulate agent_purchase
 end Dreggference.R1Circulation
