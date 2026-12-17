@@ -1,0 +1,23 @@
+[package]
+name = "helius-capture"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Capture Solana mainnet blocks, votes and one SPL Token transfer through the Helius RPC"
+
+# A standalone workspace, like consensus/agave: a network client kept out of the main graph.
+[workspace]
+
+[[bin]]
+name = "helius"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+bs58 = "0.5"
+serde_json = "1"
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
+
+[profile.dev]
+debug = 0
+incremental = false
