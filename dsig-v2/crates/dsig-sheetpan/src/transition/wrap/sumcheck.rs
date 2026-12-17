@@ -3,7 +3,7 @@
 //! ([`compile_pool`], `dsig_binfield::pcs::forest`). Boundary: the
 //! evaluation point and value of each table, supplied by the unified
 //! argument of its child's prefix verifier.
-use super::transcript::Ports;
+use super::transcript::{Ports, origin};
 use crate::gadgets::{FinalMleTree, SigmaLayout, extract_ring_frob_factors};
 use crate::structured::{
     LinkRangeRule, RowBinExtLin as L, RowBinExtRegion as Region, RowBinExtTerm as T,
@@ -17,11 +17,6 @@ use dsig_binfield::{
 };
 use dsig_slab::{Layout, SegId, binext_mul::apply_frob, word_ops::ShiftOp};
 
-// Seven groups of 64 lanes at the top of the tape. Preserve the
-// original 512-lane reservation for SDW1.
-fn transpose_start(vars: usize) -> usize {
-    (1 << (vars - 11)) - 512
-}
 const SIGMA: usize = 576;
 const POINT: usize = 650 * 8;
 pub(super) const POINT_WORD: usize = POINT * 8;
@@ -69,29 +64,29 @@ fn link(
 const SIGMA_OUT: usize = (SIGMA + 63) * 8 + 6;
 
 // Transpose the 64 lanes at word `lanes` of `data` into the 320 binary
-// coefficients, on `tape`. Each butterfly swaps the high half of one word
-// and low half of the other.
+// coefficients, on `tape`, whose seven groups of 64 lanes this fills, and
+// leave them at the 64 lanes from word `out` of `data`. Each butterfly
+// swaps the high half of one word and low half of the other.
 fn transpose(
     layout: &Layout,
     tape: SegId,
     data: SegId,
     lanes: usize,
+    out: usize,
     words: &mut [u64],
     spec: &mut UnifiedStepSpec,
 ) -> [u64; 320] {
-    let vars = layout.segment(tape).vars;
-    let start = transpose_start(vars);
-    let mut reg = StructWordRegion::new(tape, vars - 11, 5);
+    let mut reg = StructWordRegion::new(tape, 9, 5);
     let base = layout.word_range(tape).start;
     let source = layout.word_range(data).start;
-    link(spec, data, lanes, 3, tape, start * 32, 5, 64);
+    link(spec, data, lanes, 3, tape, 0, 5, 64);
     for i in 0..64 {
         for j in 0..5 {
-            words[base + (start + i) * 32 + j] = words[source + lanes + i * 8 + j];
+            words[base + i * 32 + j] = words[source + lanes + i * 8 + j];
         }
     }
     for (s, sh) in [32u8, 16, 8, 4, 2, 1].into_iter().enumerate() {
-        let a = start + s * 64;
+        let a = s * 64;
         let delta = (a + 64) as i32 - 2 * a as i32;
         let mask = u64::MAX / ((1u64 << sh) + 1);
         for j in 0..5u32 {
@@ -130,8 +125,8 @@ fn transpose(
             }
         }
     }
-    let end = (start + 6 * 64) * 32;
-    link(spec, tape, end, 5, data, SIGMA * 64 + 56, 6, 64);
+    let end = 6 * 64 * 32;
+    link(spec, tape, end, 5, data, out, 6, 64);
     spec.word_regions.push(reg);
     core::array::from_fn(|k| words[base + end + 32 * (k % 64) + k / 64])
 }
@@ -187,11 +182,10 @@ fn shape(layout: &Layout, seg: SegId, t: &Ports, dim: usize) -> Result<usize, St
     }
     if !(22..=23).contains(&layout.segment(seg).vars)
         || layout.segment(t.seg).vars != 22
-        || !(21..=22).contains(&layout.segment(t.tape).vars)
+        || layout.segment(t.tape).vars != 20
         || seg == t.seg
         || seg == t.tape
         || t.final_word != 0
-        || t.calls > transpose_start(layout.segment(t.tape).vars)
     {
         return Err("opening sumcheck layout".into());
     }
@@ -204,7 +198,8 @@ fn shape(layout: &Layout, seg: SegId, t: &Ports, dim: usize) -> Result<usize, St
 // at word `alpha.1` of the segment `alpha.0`. Every slot of `data` from the
 // lane of word `eta` on has a canonical tail. With `high`, the lane of the
 // final polynomial's high coefficient, the final coefficients below it
-// have canonical tails too.
+// have canonical tails too. The words and cells of `data` are named as in
+// a whole data segment: `data` holds them `origin(data)` words lower.
 #[allow(clippy::too_many_arguments)]
 fn claim(
     layout: &Layout,
@@ -216,23 +211,31 @@ fn claim(
     high: Option<usize>,
     words: &mut [u64],
     spec: &mut UnifiedStepSpec,
-) {
-    let ck = transpose(layout, tape, data, lanes, words, spec);
-    let mut small = Region::new(data, 10, 3);
-    small.tail_lane_start = eta / 64;
+) -> Result<(), String> {
+    let o = origin(layout, data)?;
+    let lane_vars = layout.segment(data).vars - 12;
+    let ck = transpose(layout, tape, data, lanes - o, SIGMA * 64 + 56 - o, words, spec);
+    let mut small = Region::new(data, lane_vars, 3);
+    small.tail_lane_start = (eta - o) / 64;
     if let Some(high_lane) = high {
-        let mut coeff_tails = Region::new(data, 10, 3);
+        if o != 0 {
+            return Err("final coefficients outside a whole data segment".into());
+        }
+        let mut coeff_tails = Region::new(data, lane_vars, 3);
         coeff_tails.tail_lane_end = high_lane + 1;
         // The high coefficient is the sole live slot in its lane.
         coeff_tails.push_lin(high_lane, 1, L::same(1));
         spec.binext_regions.push(coeff_tails);
     }
-    let sigma = SigmaLayout { base_lane: SIGMA };
+    let sigma = SigmaLayout {
+        base_lane: SIGMA - o / 64,
+    };
     sigma.emit_rows(&mut small);
     spec.binext_regions.push(small);
     let a = read(&words[layout.word_range(alpha.0)], alpha.1 / 8);
     sigma.fill(&mut words[layout.word_range(data)], a, &ck);
-    link(spec, alpha.0, alpha.1, 3, data, (SIGMA + 64) * 64, 3, 1);
+    link(spec, alpha.0, alpha.1, 3, data, (SIGMA + 64) * 64 - o, 3, 1);
+    Ok(())
 }
 
 // The scalar rows of one table in `data`: its claim point and value at
@@ -241,7 +244,9 @@ fn claim(
 // coordinates. With `chain`, also the rounds of the opening whose stream
 // is `chain.0`, recorded in `data`, from the claim in cell `chain.1`, and
 // the ring coefficients at its alpha: returns the cell of the claim after
-// the last round and the cell of the first ring coefficient.
+// the last round and the cell of the first ring coefficient. The words
+// and cells are named as in a whole data segment: `data` holds them
+// `origin(data)` words lower, and a chain is in a whole one.
 #[allow(clippy::too_many_arguments)]
 fn arena(
     layout: &Layout,
@@ -252,34 +257,39 @@ fn arena(
     chain: Option<(&Ports, usize)>,
     words: &mut [u64],
     spec: &mut UnifiedStepSpec,
-) -> Option<(usize, usize)> {
+) -> Result<Option<(usize, usize)>, String> {
+    let o = origin(layout, data)? / 8;
+    if o != 0 && chain.is_some() {
+        return Err("opening rounds outside a whole data segment".into());
+    }
+    let (first, result) = (POINT - o, VALUE_WORD / 8 - o);
     let d = layout.word_range(data);
     // Keep the value port fixed across schedules. The two vacant slots
     // on the shorter path are neither pinned nor read by any equation.
-    for slot in (POINT..POINT + point.len()).chain([VALUE_WORD / 8]) {
+    for slot in (first..first + point.len()).chain([result]) {
         spec.dynamic_positions
             .extend(d.start + 8 * slot..d.start + 8 * slot + 5);
     }
     let mut p = Arena {
-        reg: Region::new(data, 4, 9),
+        reg: Region::new(data, layout.segment(data).vars - 18, 9),
         w: &mut words[d],
-        next: POINT,
+        next: first,
     };
     p.reg.tail_lane_end = 0;
     for &v in point {
         p.input(v);
     }
-    p.next = VALUE_WORD / 8;
+    p.next = result;
     p.input(value);
-    assert_eq!(p.next, SCRATCH);
-    let mut lanes: Vec<_> = (0..64).map(|i| at(lanes / 8 + i)).collect();
+    assert_eq!(p.next, SCRATCH - o);
+    let mut lanes: Vec<_> = (0..64).map(|i| at(lanes / 8 - o + i)).collect();
     for j in 0..6 {
         lanes = lanes
             .chunks_exact(2)
-            .map(|v| v[0].xor_with(&p.mul(at(POINT + j), v[0].xor_with(&v[1]))))
+            .map(|v| v[0].xor_with(&p.mul(at(first + j), v[0].xor_with(&v[1]))))
             .collect();
     }
-    p.check(lanes[0].clone(), at(VALUE_WORD / 8));
+    p.check(lanes[0].clone(), at(result));
     let out = chain.map(|(t, start)| {
         let folds = t.folds.len();
         let mut claim = at(start);
@@ -302,7 +312,7 @@ fn arena(
         (end, ring_coeffs(&mut p, alpha, a))
     });
     spec.binext_regions.push(p.reg);
-    out
+    Ok(out)
 }
 
 // The value of the final polynomial at the last nine coins of the stream
@@ -366,16 +376,16 @@ pub fn compile_into(
         Some(high),
         words,
         spec,
-    );
+    )?;
     let chain = Some((t, SIGMA_OUT));
-    let (end, coeff) = arena(layout, t.seg, t.lane_evals_word, point, value, chain, words, spec)
+    let (end, coeff) = arena(layout, t.seg, t.lane_evals_word, point, value, chain, words, spec)?
         .ok_or("opening rounds")?;
     final_value(layout, t, word_vars, words, spec);
     packed_weight(
         layout,
         seg,
         (t.seg, coeff),
-        t.seg,
+        (t.seg, (POINT + 6) * 8),
         (t.seg, t.alpha_word),
         Some(end),
         word_vars,
@@ -386,7 +396,9 @@ pub fn compile_into(
 }
 
 /// One table of an opening of several: its tape, data and weight segments
-/// and the claim its child's prefix verifier left.
+/// and the claim its child's prefix verifier left. The first table's data
+/// segment is a whole one; another's may be the upper half
+/// (`transcript::origin`).
 pub struct Table<'a> {
     pub tape: SegId,
     pub data: SegId,
@@ -427,19 +439,20 @@ pub fn compile_pool(
     }
     let k = n.ilog2() as usize;
     let word_vars = shape(layout, lead.weight, t, lead.point.len())?;
-    for x in &tables[1..] {
-        if layout.segment(x.data).vars != 22
-            || !(21..=22).contains(&layout.segment(x.tape).vars)
+    let mut origins = Vec::with_capacity(n);
+    for x in tables {
+        if layout.segment(x.tape).vars != 20
             || layout.segment(x.weight).vars != layout.segment(lead.weight).vars
         {
             return Err("opening sumcheck layout".into());
         }
+        origins.push(origin(layout, x.data)?);
     }
     let alpha = (t.seg, t.start_word);
     let high = 1 << (word_vars - t.folds.len() - 3);
     for (i, x) in tables.iter().enumerate() {
         let high = (i == 0).then_some(high);
-        claim(layout, x.tape, x.data, t.lane_evals_word, t.eta_word, alpha, high, words, spec);
+        claim(layout, x.tape, x.data, t.lane_evals_word, t.eta_word, alpha, high, words, spec)?;
     }
     // The other tables' sigmas, and every table's weight at the coins,
     // which its weight segment computes below and links here.
@@ -450,9 +463,10 @@ pub fn compile_pool(
     let frob = RingFrobCoeffs::new(&powers_alpha(read(&words[d.clone()], alpha.1 / 8)));
     for (i, x) in tables.iter().enumerate() {
         if i != 0 {
-            let from = layout.word_range(x.data).start + 8 * SIGMA_OUT;
+            let sigma = 8 * SIGMA_OUT - origins[i];
+            let from = layout.word_range(x.data).start + sigma;
             words.copy_within(from..from + 5, d.start + 8 * (PORT_SIGMA + i));
-            link(spec, x.data, 8 * SIGMA_OUT, 3, t.seg, 8 * (PORT_SIGMA + i), 3, 1);
+            link(spec, x.data, sigma, 3, t.seg, 8 * (PORT_SIGMA + i), 3, 1);
         }
         let weight = frob.eval(&coins, &x.point[6..], E::ONE);
         Region::write_slot(&mut words[d.clone()], 0, PORT_WEIGHT + i, 0, weight);
@@ -482,7 +496,7 @@ pub fn compile_pool(
 
     let chain = Some((t, claim_k));
     let (end, coeff) =
-        arena(layout, t.seg, t.lane_evals_word, lead.point, lead.value, chain, words, spec)
+        arena(layout, t.seg, t.lane_evals_word, lead.point, lead.value, chain, words, spec)?
             .ok_or("opening rounds")?;
     if coeff + 320 > PORT_SIGMA {
         return Err("opening scalar rows reach the table ports".into());
@@ -490,7 +504,7 @@ pub fn compile_pool(
     words.copy_within(d.start + 8 * end..d.start + 8 * end + 5, d.start + 8 * PORT_END);
     link(spec, t.seg, 8 * end, 3, t.seg, 8 * PORT_END, 3, 1);
     for x in &tables[1..] {
-        arena(layout, x.data, t.lane_evals_word, x.point, x.value, None, words, spec);
+        arena(layout, x.data, t.lane_evals_word, x.point, x.value, None, words, spec)?;
     }
     final_value(layout, t, word_vars, words, spec);
     for (i, x) in tables.iter().enumerate() {
@@ -498,7 +512,7 @@ pub fn compile_pool(
             layout,
             x.weight,
             (t.seg, coeff),
-            x.data,
+            (x.data, (POINT + 6) * 8 - origins[i]),
             (t.seg, t.alpha_word),
             None,
             word_vars,
@@ -524,8 +538,9 @@ pub fn compile_pool(
 // and one recurrence row.
 //
 // `coeff` is the segment and cell of the first ring coefficient, `point`
-// the data segment whose cells from `POINT + 6` hold the claim point's
-// word coordinates, and `coins` the segment and word of the first coin.
+// the segment and word of the first of the claim point's word coordinates
+// (cell `POINT + 6` of a whole data segment), one cell apart, and `coins`
+// the segment and word of the first coin.
 // With `close`, the cell in the coins' segment of the claim after the last
 // round, the product of the weight and the final polynomial's value
 // (`SHORT`, in the same segment) is that claim. Without it the weight is
@@ -535,7 +550,7 @@ fn packed_weight(
     layout: &Layout,
     seg: SegId,
     coeff: (SegId, usize),
-    point: SegId,
+    point: (SegId, usize),
     coins: (SegId, usize),
     close: Option<usize>,
     dim: usize,
@@ -560,7 +575,7 @@ fn packed_weight(
     for lane in 0..LANES {
         input(coeff.0, (coeff.1 + lane * N) * 8, 3, lane * 512, N);
     }
-    input(point, (POINT + 6) * 8, 3, Z, dim);
+    input(point.0, point.1, 3, Z, dim);
     for j in (0..dim).step_by(8) {
         input(coins.0, coins.1 + 64 * j, 6, global(j), (dim - j).min(8));
     }
@@ -731,7 +746,7 @@ mod tests {
             &layout,
             mle,
             (data, 0),
-            data,
+            (data, (POINT + 6) * 8),
             (data, 400 * 8),
             Some(320),
             DIM,
@@ -827,12 +842,13 @@ mod tests {
     #[test]
     fn pooled_sumcheck_holds_on_a_consistent_opening_of_two_tables() {
         use dsig_slab::Bits;
+        // The second table's data segment is the upper half of a whole one.
         let layout = Layout::new(&[
-            ("t", 21),
+            ("t", 20),
             ("d", 22),
             ("m", 22),
-            ("t1", 21),
-            ("d1", 22),
+            ("t1", 20),
+            ("d1", 21),
             ("m1", 22),
         ])
         .unwrap();
@@ -845,11 +861,13 @@ mod tests {
         // first table's data the coins and the messages of 22 rounds.
         let mut base = vec![0u64; layout.words()];
         let mut lanes = vec![];
-        for seg in [data, other] {
+        let half = origin(&layout, other).unwrap();
+        assert_eq!((origin(&layout, data).unwrap(), half), (0, 1 << 15));
+        for (seg, o) in [(data, 0), (other, half)] {
             let row: Vec<E> = (0..64).map(|_| sample()).collect();
             let w = &mut base[layout.word_range(seg)];
             for (i, &v) in row.iter().enumerate() {
-                Region::write_slot(w, 0, t.lane_evals_word / 8 + i, 0, v);
+                Region::write_slot(w, 0, (t.lane_evals_word - o) / 8 + i, 0, v);
             }
             lanes.push(row);
         }
@@ -942,7 +960,7 @@ mod tests {
             d + 8 * (PORT_SIGMA + 1),
             d + 8 * (PORT_WEIGHT + 1),
             d + t.gamma_word,
-            layout.word_range(other).start + t.lane_evals_word,
+            layout.word_range(other).start + t.lane_evals_word - half,
             layout.word_range(id("m1")).start + 8 * weight_out(22),
         ] {
             words[at] ^= 1;

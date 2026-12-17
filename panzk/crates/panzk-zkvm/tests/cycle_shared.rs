@@ -19,6 +19,11 @@
 //! Registration time, the Join and shared keys' Keccak rows, free table bits,
 //! and prove times, receipt bytes and verify times of the shared Join beside
 //! the verifier Join of the same two children are printed by the test.
+//!
+//! A registration whose fourth key takes four held nodes
+//! (`Cycle::register_tree_with`) joins four in one node, by three
+//! applications of the join program: the second test compares its receipt
+//! with the receipt of three verifier Joins of the same four children.
 use dsig_sheetpan::transition::prefix::{Count, Cycle, Program, Start};
 use panzk_zkvm::word_ivc::cycle::{PAYMENT_WPRG, StepProgram};
 use std::time::Instant;
@@ -68,6 +73,156 @@ fn register(first: Book) -> Cycle {
     let step = StepProgram::from_lean_wprg(PAYMENT_WPRG).unwrap();
     let join = Program::join_from_lean_wprg(MERGE_WPRG).unwrap();
     Cycle::register_tree(step.program().clone(), join, Start::Constant(first.to_vec())).unwrap()
+}
+
+// The payment tree whose fourth key takes four held nodes.
+fn register_four(first: Book) -> Cycle {
+    let step = StepProgram::from_lean_wprg(PAYMENT_WPRG).unwrap();
+    let join = Program::join_from_lean_wprg(MERGE_WPRG).unwrap();
+    let start = Start::Constant(first.to_vec());
+    Cycle::register_tree_with(step.program().clone(), join, start, 4).unwrap()
+}
+
+/// Four held Steps joined in one node under one opening state what three
+/// verifier Joins of the same four Steps, as a left comb, state: the same
+/// book, the same digest and the same size. A receiver that holds the two
+/// descriptors and the first book accepts both, and a Step takes the
+/// four-child receipt as its child.
+#[test]
+fn four_held_payment_nodes_join_under_one_opening() {
+    let started = Instant::now();
+    let step = StepProgram::from_lean_wprg(PAYMENT_WPRG).unwrap();
+    let t = Instant::now();
+    let tree = register_four(FIRST);
+    let registered = t.elapsed();
+    assert_eq!(tree.shared_arity(), Some(4));
+    eprintln!(
+        "four children: registered in {registered:?}: step key dimensions {:?}, links {:?}, free hash rows {}, free table bits {}",
+        tree.dimensions(),
+        tree.link_dimensions(),
+        tree.free_hash_instances(),
+        tree.free_table_bits()
+    );
+    eprintln!("four children: table segments {:?}", tree.segments());
+    for (name, kind) in [("leaf", 0), ("step", 1), ("join", 2), ("fourth", 3)] {
+        eprintln!(
+            "four children: {name} key Keccak rows [all, paths, transcript, program] {:?}",
+            tree.hash_rows(kind).unwrap()
+        );
+    }
+    let join_program = tree.join_program().unwrap();
+    let witness = |book: Book, ops: Ops| {
+        let given: Vec<u64> = book.into_iter().chain(ops).collect();
+        step.witness(&given).unwrap()
+    };
+    let (zero, one) = (count(0), count(1));
+    let leaf = tree.leaf([1; 32]).unwrap();
+    let shard: [Ops; 4] = core::array::from_fn(|i| ops(i as u64, 0));
+    let books: [Book; 4] = core::array::from_fn(|i| pay(FIRST, shard[i]));
+    let first = tree.program().leaf_digest(&FIRST).unwrap();
+    let digests: [_; 4] =
+        core::array::from_fn(|i| tree.program().digest(first, &shard[i], &books[i]).unwrap());
+    // The left comb: the first with the second, the result with each next.
+    let mut comb_trace = vec![];
+    let (mut book, mut digest) = (books[0], digests[0]);
+    let mut partial = vec![];
+    for i in 1..4 {
+        comb_trace.extend(merge_trace(book, books[i]));
+        book = merge(book, books[i]);
+        digest = join_program.join_digest(digest, digests[i], &[], &book).unwrap();
+        partial.push(book);
+    }
+
+    // (a) Four held Steps from the leaf, joined in one node.
+    let mut held = vec![];
+    let mut hold = vec![];
+    for i in 0..4 {
+        let t = Instant::now();
+        let seed = [30 + i as u8; 32];
+        held.push(tree.advance_held(zero, &leaf, &witness(FIRST, shard[i]), seed).unwrap());
+        hold.push(t.elapsed());
+    }
+    // Two nodes are not this key's children.
+    let two = vec![tree.leaf_held([40; 32]).unwrap(), tree.leaf_held([41; 32]).unwrap()];
+    assert!(tree.join_shared(two, &merge_trace(FIRST, FIRST), [42; 32]).is_err());
+    let t = Instant::now();
+    let shared = tree.join_shared(held, &comb_trace, [43; 32]).unwrap();
+    let shared_join = t.elapsed();
+
+    // (b) The same four Steps closed, joined by three verifier Joins.
+    let mut closed = vec![];
+    let mut close = vec![];
+    for i in 0..4 {
+        let t = Instant::now();
+        let seed = [30 + i as u8; 32];
+        closed.push(tree.advance(zero, &leaf, &witness(FIRST, shard[i]), seed).unwrap());
+        close.push(t.elapsed());
+    }
+    let mut joins = vec![];
+    let (mut size, mut joined, mut left) = (1, closed[0].clone(), books[0]);
+    for i in 1..4 {
+        let t = Instant::now();
+        let seed = [50 + i as u8; 32];
+        joined = tree
+            .join((count(size), &joined), (one, &closed[i]), &merge_trace(left, books[i]), seed)
+            .unwrap();
+        joins.push(t.elapsed());
+        (size, left) = (size + 2, partial[i - 1]);
+    }
+    assert_eq!(size, 7);
+
+    // (c) A Step over the four-child receipt.
+    let ops_e = ops(4, 0);
+    let book_e = pay(book, ops_e);
+    let digest_e = tree.program().digest(digest, &ops_e, &book_e).unwrap();
+    let stepped = tree.advance(count(7), &shared, &witness(book, ops_e), [60; 32]).unwrap();
+
+    let keys = (
+        tree.key_digests(),
+        tree.join_key_digest().unwrap(),
+        tree.shared_key_digest().unwrap(),
+    );
+    drop(tree);
+
+    // A receiver that holds the two descriptors and the first book.
+    let receiver = register_four(FIRST);
+    assert_eq!(
+        (
+            receiver.key_digests(),
+            receiver.join_key_digest().unwrap(),
+            receiver.shared_key_digest().unwrap()
+        ),
+        keys
+    );
+    // A tree of two children per node is another registration.
+    assert_ne!(register(FIRST).shared_key_digest().unwrap(), keys.2);
+    let t = Instant::now();
+    let accepted = receiver.verify(count(7), &shared).unwrap();
+    let verify_shared = t.elapsed();
+    assert_eq!((accepted.state, accepted.digest), (book.to_vec(), digest));
+    assert!(accepted.public.is_empty());
+    let t = Instant::now();
+    let accepted = receiver.verify(count(7), &joined).unwrap();
+    let verify_joined = t.elapsed();
+    assert_eq!((accepted.state, accepted.digest), (book.to_vec(), digest));
+    let accepted = receiver.verify(count(8), &stepped).unwrap();
+    assert_eq!((accepted.state, accepted.digest), (book_e.to_vec(), digest_e));
+    assert_eq!(accepted.public, ops_e);
+    // Another size, and another first state word.
+    assert!(receiver.verify(count(6), &shared).is_err());
+    let mut changed = shared.clone();
+    changed[8 * 7] ^= 1;
+    assert!(receiver.verify(count(7), &changed).is_err());
+
+    eprintln!(
+        "four children, shared Join: children held in {hold:?}, joined in {shared_join:?}; {} B; verified in {verify_shared:?}",
+        shared.len()
+    );
+    eprintln!(
+        "four children, three verifier Joins: children closed in {close:?}, joined in {joins:?}; {} B; verified in {verify_joined:?}",
+        joined.len()
+    );
+    eprintln!("four children: step over the shared receipt {} B; total {:?}", stepped.len(), started.elapsed());
 }
 
 #[test]

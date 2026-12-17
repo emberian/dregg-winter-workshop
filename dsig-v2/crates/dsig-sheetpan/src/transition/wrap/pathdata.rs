@@ -12,7 +12,7 @@ use dsig_binfield::{
 };
 use dsig_slab::Layout;
 
-use super::fold_arith::{STRIDE, payload};
+use super::fold_arith::payload;
 
 pub(super) fn dummy(shape: PathLayout) -> Vec<Vec<Vec<BinDigest>>> {
     shape.heights[..shape.trees]
@@ -100,7 +100,8 @@ pub(super) fn fill(
     shape: PathLayout,
 ) -> Result<Vec<Vec<Vec<BinDigest>>>, String> {
     let seg = layout.id(shape.names.affine).ok_or("missing affine segment")?;
-    if layout.segment(seg).vars != 24
+    let stride = shape.stride();
+    if layout.segment(seg).vars != 13 + stride
         || words.len() != layout.words()
         || p.stage_leaf_bits() != shape.heights
         || raw.len() != shape.draws
@@ -165,7 +166,7 @@ pub(super) fn fill(
             for &draw in &order[start..end] {
                 let width = shape.widths[tree];
                 for (j, &word) in row[..width].iter().enumerate() {
-                    payloads[(draw << STRIDE) + payload(tree, j)] = word;
+                    payloads[(draw << stride) + payload(tree, j)] = word;
                 }
             }
             leaves.push(Node { index, digest, end });
@@ -353,7 +354,7 @@ fn compact_paths_restore_elided_symbols_and_repeated_draws() {
             path.extend_from_slice(&proof.openings[stage].siblings);
             assert_eq!(path, paths[stage][q]);
             for (j, &word) in rows[pos].iter().enumerate() {
-                assert_eq!(words[start + (q << STRIDE) + payload(stage, j)], word);
+                assert_eq!(words[start + (q << shape.stride()) + payload(stage, j)], word);
             }
         }
     }

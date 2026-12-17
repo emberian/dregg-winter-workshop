@@ -33,10 +33,26 @@ const FINAL: usize = 0;
 pub struct Segs {
     /// 25 or 26 variables, shared with the prefix verifier's recorded tape.
     pub keccak: SegId,
-    /// 21 or 22 variables, padded blocks with 32 words per lane.
+    /// 20 variables: the transposition of the table's lane evaluations
+    /// (`sumcheck::claim`), 32 words per lane.
     pub tape: SegId,
-    /// 22 variables, absorb and squeeze ports.
+    /// 22 variables, absorb and squeeze ports; 21 for a table whose
+    /// stream another slot records ([`origin`]).
     pub data: SegId,
+}
+
+/// The first word of a 22-variable data segment that the data segment
+/// `data` holds. A table opened with others under a stream that another
+/// slot records keeps only its state, root, lanes and claim, which all lie
+/// in the upper half of a data segment: its 21-variable segment is that
+/// half, and every word this module and `sumcheck` name lies `origin`
+/// words lower in it.
+pub(super) fn origin(layout: &Layout, data: SegId) -> Result<usize, String> {
+    match layout.segments().get(data.0).map(|s| s.vars) {
+        Some(22) => Ok(0),
+        Some(21) => Ok(1 << 15),
+        _ => Err("PCS transcript layout".into()),
+    }
 }
 
 pub struct Ports {
@@ -126,8 +142,8 @@ fn compact(params: &BinPcsParams) -> Result<bool, String> {
 
 // Stand at the end of a child's prefix verifier, where its opening
 // starts: align, and write the state there and the commitment root into
-// the slot's data segment, whose pins they are. Returns the state and the
-// number of permutation calls before it.
+// the slot's data segment, whose pins they are. Returns the state, the
+// number of permutation calls before it and the data segment's origin.
 fn begin(
     layout: &Layout,
     segs: Segs,
@@ -136,7 +152,7 @@ fn begin(
     words: &mut [u64],
     spec: &mut UnifiedStepSpec,
     params: &BinPcsParams,
-) -> Result<([u64; 25], usize), String> {
+) -> Result<([u64; 25], usize, usize), String> {
     let (state, prior) = recorder.checkpoint();
     // The compact tree uses fewer rows, so its prefix may run past
     // INSTANCES. Bound the complete tape below instead.
@@ -153,20 +169,17 @@ fn begin(
             .segments()
             .get(keccak.0)
             .is_none_or(|s| !(25..=26).contains(&s.vars))
-        || layout
-            .segments()
-            .get(tape.0)
-            .is_none_or(|s| !(21..=22).contains(&s.vars))
-        || layout.segments().get(data.0).is_none_or(|s| s.vars != 22)
+        || layout.segments().get(tape.0).is_none_or(|s| s.vars != 20)
     {
         return Err("PCS transcript layout".into());
     }
-    let dw = layout.word_range(data).start;
+    let origin = origin(layout, data)?;
+    let dw = layout.word_range(data).start - origin;
     words[dw + PREFIX..dw + PREFIX + 25].copy_from_slice(&state);
     words[dw + ROOT..dw + ROOT + 6].copy_from_slice(&root(commitment));
     spec.dynamic_positions
         .extend((dw + PREFIX..dw + PREFIX + 25).chain(dw + ROOT..dw + ROOT + 6));
-    Ok((state, prior))
+    Ok((state, prior, origin))
 }
 
 // The stream of an opening from its first fold round to its last draw:
@@ -244,8 +257,11 @@ pub(in crate::transition) fn record(
     if query + params.queries > ETA {
         return Err("PCS transcript layout".into());
     }
-    let (state, prior) =
+    let (state, prior, origin) =
         begin(layout, segs, recorder, &op.commitment.root, words, spec, params)?;
+    if origin != 0 {
+        return Err("a stream is recorded in a whole data segment".into());
+    }
     let Segs { tape, data, .. } = segs;
     let dw = layout.word_range(data);
     let mut t = Tape {
@@ -335,10 +351,12 @@ impl Ports {
 /// its table starts ([`anchor`]). Its data segment holds the state there
 /// and the table's root at the words [`Ports::state_word`] and
 /// [`Ports::root_word`] name, and its lane evaluations go to
-/// [`Ports::lane_evals_word`].
+/// [`Ports::lane_evals_word`], each `origin` words lower.
 pub(in crate::transition) struct Anchor {
     pub tape: SegId,
     pub seg: SegId,
+    /// The data segment's [`origin`].
+    pub origin: usize,
     /// Permutation calls before this point. The state is the output of
     /// the last of them.
     pub prior: usize,
@@ -358,10 +376,11 @@ pub(in crate::transition) fn anchor(
     spec: &mut UnifiedStepSpec,
     params: &BinPcsParams,
 ) -> Result<Anchor, String> {
-    let (state, prior) = begin(layout, segs, recorder, commitment, words, spec, params)?;
+    let (state, prior, origin) = begin(layout, segs, recorder, commitment, words, spec, params)?;
     Ok(Anchor {
         tape: segs.tape,
         seg: segs.data,
+        origin,
         prior,
         state,
     })
@@ -374,9 +393,9 @@ pub(in crate::transition) fn anchor(
 /// that batches the tables, the rounds over the table index, then the
 /// rounds of an opening of one table. This is the transcript of
 /// `dsig_binfield::pcs::forest::verify` with its statement bound by the
-/// states. The stream's ports are in the first child's data segment; each
-/// table's lane evaluations are in its own. Returns the ports and the
-/// number of permutation calls before the stream.
+/// states. The stream's ports are in the first child's data segment, a
+/// whole one; each table's lane evaluations are in its own. Returns the
+/// ports and the number of permutation calls before the stream.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::transition) fn record_pool(
     layout: &Layout,
@@ -396,6 +415,7 @@ pub(in crate::transition) fn record_pool(
     if !n.is_power_of_two()
         || n < 2
         || n.ilog2() as usize > INDEX_ROUNDS
+        || lead.origin != 0
         || proof.lane_evals.len() != n
         || proof.lane_evals.iter().any(|lanes| lanes.len() != 1)
         || proof.index_rounds.len() != n.ilog2() as usize
@@ -409,16 +429,16 @@ pub(in crate::transition) fn record_pool(
     let prior = recorder.calls();
     recorder.restart(context);
     for a in anchors {
-        recorder.absorb_witness_words(a.seg, PREFIX, &a.state);
+        recorder.absorb_witness_words(a.seg, PREFIX - a.origin, &a.state);
     }
     recorder.absorb_const_count(n);
     recorder.align();
     for (a, lanes) in anchors.iter().zip(&proof.lane_evals) {
-        let at = layout.word_range(a.seg).start + LANES;
+        let at = layout.word_range(a.seg).start + LANES - a.origin;
         for (i, v) in lanes[0].iter().enumerate() {
             words[at + 8 * i..at + 8 * i + 5].copy_from_slice(&v.0.map(|x| x.0));
         }
-        recorder.absorb_witness_exts(a.seg, LANES, &lanes[0]);
+        recorder.absorb_witness_exts(a.seg, LANES - a.origin, &lanes[0]);
     }
     let data = lead.seg;
     let dw = layout.word_range(data);
@@ -529,7 +549,7 @@ pub(in crate::transition) fn seal(
             src_word_base: out + 32 * (prior - 1),
             src_stride_log: 0,
             dst_seg: seg,
-            dst_word_base: PREFIX,
+            dst_word_base: PREFIX - origin(layout, seg)?,
             dst_stride_log: 0,
             count: 1,
             word_pairs: (0..25).map(|i| (i, i)).collect(),
@@ -616,7 +636,7 @@ mod tests {
         let params =
             BinPcsParams::new_with_schedule(27, 4, vec![6, 3, 3], 9, BinTarget::Classical128, 22)
                 .unwrap();
-        let layout = Layout::new(&[("k", 25), ("t", 21), ("d", 22)]).unwrap();
+        let layout = Layout::new(&[("k", 25), ("t", 20), ("d", 22)]).unwrap();
         let segs = Segs {
             keccak: layout.id("k").unwrap(),
             tape: layout.id("t").unwrap(),
@@ -668,7 +688,7 @@ mod tests {
     fn pooled_transcript_matches_native_forest_order() {
         let params = super::super::compact_params(28).unwrap();
         let layout =
-            Layout::new(&[("k", 26), ("t", 21), ("d", 22), ("t1", 21), ("d1", 22)]).unwrap();
+            Layout::new(&[("k", 26), ("t", 20), ("d", 22), ("t1", 20), ("d1", 21)]).unwrap();
         let id = |name| layout.id(name).unwrap();
         let slots = [("t", "d"), ("t1", "d1")].map(|(tape, data)| Segs {
             keccak: id("k"),
@@ -739,8 +759,10 @@ mod tests {
             ports.raw_queries,
             (0..params.queries).map(|_| native.draw_word()).collect::<Vec<_>>()
         );
-        // Each table's lanes are in its own data segment.
-        let d1 = layout.word_range(id("d1")).start + ports.lane_evals_word;
+        // Each table's lanes are in its own data segment: the second
+        // table's is the upper half of a whole one.
+        let d1 = layout.word_range(id("d1")).start + ports.lane_evals_word - anchors[1].origin;
+        assert_eq!((anchors[0].origin, anchors[1].origin), (0, 1 << 15));
         assert_eq!(words[d1 + 8 * 63], proof.lane_evals[1][0][63].0[0].0);
 
         let anchors: Vec<_> = anchors.iter().map(|a| (a.seg, a.prior)).collect();
