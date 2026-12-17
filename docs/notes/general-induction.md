@@ -133,7 +133,7 @@ export DSIG_THREADS=2 CARGO_BUILD_JOBS=2
 cargo run --offline --locked -j2 --profile test -p panzk-zkvm --example profile_transition_replay
 cargo test --locked -j2 -p dsig-sheetpan --test cycle -- mixer_cycle_from_anchored_tip --test-threads=1
 cargo test --offline --locked -j2 -p dsig-sheetpan --test transition -- --test-threads=1
-target/debug/examples/recursive_transition dsig-v2/crates/dsig-sheetpan/descriptors/transition_permutation.wprg 16 capacity
+cargo test --locked -j2 -p dsig-sheetpan --test transition_capacity --test permutation -- --test-threads=1
 ```
 
 The [PanZK evaluator](../../panzk/crates/panzk-zkvm/src/word_ivc.rs)
@@ -191,9 +191,8 @@ node's checkpoint, consensus, nullifier, vault and Lair decisions remain
 separate. This stream grants no permission to spend or change those facts.
 
 ```sh
-# DIR holds 3-0.ssp and 3-1.ssp: two three-lane mixer blocks from the recursive_transition example.
-DWW_SPINED_MIXER_DIR=DIR cargo test --locked -j2 -p panzk-zkvm --lib -- \
-  spined::transition::tests::transition_tip_replays_across_snapshot_and_retry --test-threads=1
+# Proves the two three-lane mixer blocks once (word_ivc::tests::mixer_history), then submits them.
+cargo test --locked -j2 -p panzk-zkvm --lib -- spined::transition word_ivc::tests
 ```
 
 For the wire protocol see [spined.rs](../../panzk/crates/panzk-zkvm/src/spined.rs).
