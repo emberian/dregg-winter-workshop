@@ -390,6 +390,45 @@ grant's cap or after the grant ends; that refusal is the operator's, not
 the program's. A spend circuit with a public expiry bound would move it
 on chain; it does not exist yet.
 
+### Market on the Pool5 pool
+
+`devnet.json` sets `market.ledger` to `{"solana_pool5": {}}`: `market-node`
+funds and settles every channel in the pool of the `solana` section, whose
+scope and asset (native SOL) are the market's. There is no funding peer and
+no shared ledger directory. A ticket release also needs `solana.spend_vk`,
+which `fi-stack deploy` now writes.
+
+1. After step 5 of the Solana redeploy:
+   `jq -e '.solana.spend_vk and .market.ledger.solana_pool5' dreggference/web/ops/network/devnet.json`.
+   Check: prints `true`. Way back: the previous `devnet.json` from git.
+2. On the operator host, beside the offer directory the deploy wrote
+   (`RUN/solana/operator`: `worker.key`, `offer.json`, `serve.grant`):
+   `head -c 32 /dev/urandom > worker.prf && chmod 600 worker.prf`, and copy
+   the enrolled `operator.json` (mode 0600). Start the operator with
+   `DREGG_NETWORK=devnet.json DREGG_LISTEN=<bind> DREGG_OPERATOR_OFFER=<offer dir> DREGG_WORKER_PRF=worker.prf market-node operator MODEL STATE - PRICE CAPACITY JOBS`.
+   Check: `STATE/provider` names an `iroh://` endpoint; add it to the
+   roster hints file. Way back: stop the process; nothing on chain changed.
+3. A buyer needs its own wallet secret and a funded Devnet account:
+   `head -c 32 /dev/urandom > buyer.prf && chmod 600 buyer.prf`, a keypair
+   `buyer.json` (0600) holding the reservation plus fees, then
+   `DREGG_NETWORK=devnet.json DREGG_BUYER_PRF=buyer.prf DREGG_BUYER_PAYER=buyer.json market-node buy MODEL ORDER PROMPT_CSV STEPS CAPACITY MAX_PRICE BUDGET -`.
+   Check: the result reads `"funding": "pool5_deposit"` and
+   `ORDER/deposit.signature` is a confirmed Devnet transaction. Way back: the
+   channel's lamports stay in the pool; the order keeps `grant.json`, never
+   redeposit.
+4. After a job, on the operator host with `DREGG_OPERATOR_PAYER=operator.json`
+   as well: `market-node retain STATE LEAF` (118), then
+   `market-node release STATE LEAF withdraw RECIPIENT AMOUNT` or
+   `… onward PURCHASE_JSON` (119). Check: `retain` prints the ticket;
+   `release` prints the withdrawn or paid amount, and the ticket account is
+   gone. Way back: a stopped run resumes from `STATE/sponsor-book`; rerun the
+   same command.
+
+Not yet on chain for the market: a buyer's refund of an unspent channel
+after expiry (the local `timeout` path), buyer-side balance and notice
+export, and the native R1 retained and circulation paths, which still use
+the ordered local ledger.
+
 ### Solana withdrawal and wallet recovery
 
 This assumes the fresh deployment from the bring-up above: a new program
