@@ -274,12 +274,19 @@ fn main() {
         let _ = accel.commit_binpcs(&p, &w).unwrap();
     }
 
+    // `--sizes 27,28,30` picks the monolithic sizes (default 24, 27, 29, 30 and Qrom128 at 27).
+    let sizes: Option<Vec<usize>> = args
+        .windows(2)
+        .find(|w| w[0] == "--sizes")
+        .map(|w| w[1].split(',').map(|s| s.parse().expect("--sizes takes bit counts")).collect());
     if section == "all" || section == "binpcs" {
         println!("\n=== 1. Monolithic BinPcs (Classical128 & Qrom128, pow_bits=0) ===");
-        for bv in [24usize, 27, 29, 30] {
+        for &bv in sizes.as_deref().unwrap_or(&[24, 27, 29, 30]) {
             bench_binpcs_size(&accel, bv, BinTarget::Classical128, false);
         }
-        bench_binpcs_size(&accel, 27, BinTarget::Qrom128, false);
+        if sizes.is_none() {
+            bench_binpcs_size(&accel, 27, BinTarget::Qrom128, false);
+        }
     }
 
     if section == "all" || section == "uniform" {
