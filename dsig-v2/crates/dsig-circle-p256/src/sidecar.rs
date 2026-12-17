@@ -22,8 +22,17 @@
 //! weighted by powers of `sigma`: the verifier's public-input work is a few multiplications per
 //! copy, not one addition per bit.
 //!
-//! The transcript binds the circuit's bytes, `n`, the profile and the public bits before the
-//! commitment root, and the zero-check weights `z1, z2` are drawn after it.
+//! **Chained copies** ([`ChainPin`], Lean `Dsig.Sidecar.Succinct`, "Chained copies"): copy `c`
+//! takes a running value from copy `c - 1`. For each chained slot pair `(ins_j, outs_j)` the same
+//! claim carries `Σ_{c<N} σ^c V[c, ins_j] − σ Σ_{c<N} σ^c V[c, outs_j] = init_j − σ^N fin_j`
+//! over all `N = 2^k` blocks (`σ^c` is a product table over the copy bits, `prodAt_geoPairs`), which
+//! telescopes (`chain_telescope`) to copy 0's ins being `init`, each block's ins being the previous
+//! block's outs, and block `N − 1`'s outs being `fin`; the prover fills the padding blocks' ins and
+//! outs with `fin`, and a single-copy pin sets copy `n − 1`'s outs to `fin`.
+//!
+//! The transcript binds the circuit's bytes, `n`, the profile, the public bits and the chain's
+//! slots, start and end values before the commitment root, and the zero-check weights `z1, z2` are
+//! drawn after it.
 
 use dsig_field::Transcript;
 use dsig_field::keccak::keccak256;
@@ -129,15 +138,28 @@ impl InputLayout {
     }
 }
 
-/// The input map of one proof: the layout, and the public bits pinned in standalone mode.
-struct SidecarInput<'a> {
+/// A running value carried from each copy to the next: copy 0's `ins` are `init`, copy `c`'s
+/// `ins` are copy `c − 1`'s `outs`, and copy `n − 1`'s `outs` are the public end values `fin`
+/// given to [`Sidecar::prove_chained`] and [`Sidecar::verify_chained`]. Slots are in the
+/// circuit's input numbering (slot 0 is the one), all distinct and none a public-bit slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChainPin<B: PrimeField> {
+    pub ins: Vec<usize>,
+    pub outs: Vec<usize>,
+    pub init: Vec<B>,
+}
+
+/// The input map of one proof: the layout, the public bits pinned in standalone mode, and the
+/// chain with its end values.
+struct SidecarInput<'a, B: PrimeField> {
     layout: &'a InputLayout,
     copies: usize,
     pub_slots: &'a [usize],
     pub_bits: Option<&'a [bool]>,
+    chain: Option<(&'a ChainPin<B>, &'a [B])>,
 }
 
-impl<S: Scalar> InputMap<S> for SidecarInput<'_> {
+impl<B: PrimeField, S: Scalar<Base = B>> InputMap<S> for SidecarInput<'_, B> {
     fn log_len(&self) -> usize {
         self.layout.log_len
     }
@@ -225,6 +247,63 @@ impl<S: Scalar> InputMap<S> for SidecarInput<'_> {
             }
             batch.claim += claim;
         }
+
+        // The chain: per slot pair `j`, `Σ_c σ^c V[slot(c, ins_j)] − σ Σ_c σ^c V[slot(c, outs_j)]
+        // = init_j − σ^N fin_j` over all `N = 2^k` blocks (`chain_claim`), each slot's term under
+        // `geoPairs σ k` on the copy bits (`prodAt_geoPairs`, `chain_weight_placed`), and
+        // `V[slot(n − 1, outs_j)] = fin_j` under the index pairs of `n − 1`.
+        if let Some((chain, fin)) = self.chain {
+            let sigma = S::sample_transcript(t);
+            let mut geo = Vec::with_capacity(l.log_copies);
+            let mut sigma_n = sigma;
+            for _ in 0..l.log_copies {
+                geo.push([S::ONE, sigma_n]);
+                sigma_n *= sigma_n;
+            }
+            let last: Vec<[S; 2]> = index_pairs(self.copies - 1, l.log_copies).collect();
+            for ((&si, &so), (&init, &end)) in chain.ins.iter().zip(&chain.outs).zip(chain.init.iter().zip(fin)) {
+                let (ri, ro) = (l.region_of(si), l.region_of(so));
+                let sc = batch.next_scale();
+                let (wi, wo) = ((si - ri.lo, sc), (so - ro.lo, -(sc * sigma)));
+                if ri == ro {
+                    batch.form.add_term(Term { low_bits: ri.log_size, sparse: vec![wi, wo], high: l.region_high(ri, &geo) });
+                } else {
+                    batch.form.add_term(Term { low_bits: ri.log_size, sparse: vec![wi], high: l.region_high(ri, &geo) });
+                    batch.form.add_term(Term { low_bits: ro.log_size, sparse: vec![wo], high: l.region_high(ro, &geo) });
+                }
+                let end = S::from_base(end);
+                batch.claim += sc * (S::from_base(init) - sigma_n * end);
+                let sc = batch.next_scale();
+                batch.form.add_term(Term { low_bits: ro.log_size, sparse: vec![(so - ro.lo, sc)], high: l.region_high(ro, &last) });
+                batch.claim += sc * end;
+            }
+        }
+    }
+}
+
+/// The prover's phase times, printed to stderr when `SIDECAR_TRACE` is set.
+struct Phases {
+    on: bool,
+    last: std::time::Instant,
+    times: Vec<(&'static str, f64)>,
+}
+
+impl Phases {
+    fn new() -> Self {
+        Self { on: std::env::var_os("SIDECAR_TRACE").is_some(), last: std::time::Instant::now(), times: Vec::new() }
+    }
+    fn mark(&mut self, name: &'static str) {
+        if self.on {
+            let now = std::time::Instant::now();
+            self.times.push((name, (now - self.last).as_secs_f64() * 1e3));
+            self.last = now;
+        }
+    }
+    fn print(&self, n: usize, log_deg: usize) {
+        if self.on {
+            let parts: Vec<String> = self.times.iter().map(|(k, v)| format!("{k} {v:.1} ms")).collect();
+            eprintln!("sidecar prove n={n} log_deg={log_deg}: {}", parts.join(" | "));
+        }
     }
 }
 
@@ -237,6 +316,7 @@ pub struct Sidecar<B: PrimeField> {
     pub layout: InputLayout,
     pub gkr_mask_base: usize,
     digest: [u8; 32],
+    chain: Option<ChainPin<B>>,
 }
 
 /// A standalone proof.
@@ -343,11 +423,14 @@ impl<B: PrimeField> Sidecar<B> {
         copies: &[Vec<B>],
         rng: &mut XofRng,
     ) -> Result<(Vec<bool>, SidecarProof<S>), SidecarError> {
+        let mut phase = Phases::new();
         let (mut v_d, v_in) = self.input(copies, rng)?;
         let pub_bits = self.public_bits(copies);
         let masks =
             QuadGkrMasks::<S>::sample_and_write_log_ins(self.template.log_ins(), self.gkr_mask_base, &mut v_d, rng)?;
+        phase.mark("input");
         let (commitment, state) = basefold::commit::<S>(&self.params, v_d, rng)?;
+        phase.mark("commit");
         let mut t = self.transcript(&pub_bits);
         t.absorb(b"root", &commitment.root);
         let z1 = B::sample_transcript(&mut t);
@@ -358,9 +441,15 @@ impl<B: PrimeField> Sidecar<B> {
         if vals[0].iter().any(|v| !v.is_zero()) {
             return Err(SidecarError::Witness("the circuit does not hold on this witness"));
         }
+        phase.mark("eval");
         let (gkr, lin) = quad_gkr::prove_layers(&self.input_map(&pub_bits), &layers, &vals, &masks, &mut t)?;
         drop(vals);
-        let bf = basefold::open(&state, &lin.form.materialize(), lin.claim, &mut t)?;
+        phase.mark("gkr");
+        let weights = lin.form.materialize();
+        phase.mark("weights");
+        let bf = basefold::open(&state, &weights, lin.claim, &mut t)?;
+        phase.mark("open");
+        phase.print(self.n, self.params.log_deg);
         Ok((pub_bits, SidecarProof { commitment, gkr, basefold: bf }))
     }
 
