@@ -30,7 +30,11 @@ fn err(e: impl std::fmt::Debug) -> String {
 }
 
 #[derive(Clone, Default)]
-struct Record(Arc<Mutex<Vec<u8>>>);
+struct Record(
+    Arc<Mutex<Vec<u8>>>,
+    // Externally fixed public coins for the fixed-tape test below.
+    #[cfg(test)] Arc<Mutex<Option<std::collections::VecDeque<[u8; 32]>>>>,
+);
 impl CryptographicHasher<u8, [u8; 32]> for Record {
     fn hash_iter<I: IntoIterator<Item = u8>>(&self, i: I) -> [u8; 32] {
         let msg: Vec<_> = i.into_iter().collect();
@@ -38,6 +42,11 @@ impl CryptographicHasher<u8, [u8; 32]> for Record {
         let digest = Keccak256Hash.hash_slice(&msg);
         #[cfg(p3_salted)]
         let digest = super::salted::digest::<2>(&msg);
+        #[cfg(test)]
+        let digest = match self.1.lock().unwrap().as_mut() {
+            Some(tape) => tape.pop_front().expect("fixed tape exhausted"),
+            None => digest,
+        };
         let mut out = self.0.lock().unwrap();
         out.extend_from_slice(&(msg.len() as u32).to_le_bytes());
         out.extend_from_slice(&msg);
@@ -388,6 +397,171 @@ pub(super) fn verify_transfer(
         context,
     )?;
     Ok(())
+}
+
+// The digests recorded after the first `skip`, in the order drawn.
+#[cfg(test)]
+pub(super) fn coins(trace: &[u8], skip: usize) -> Vec<[u8; 32]> {
+    let mut out = Vec::new();
+    let mut rest = trace;
+    while !rest.is_empty() {
+        let n = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+        out.push(rest[4 + n..36 + n].try_into().unwrap());
+        rest = &rest[36 + n..];
+    }
+    out.split_off(skip)
+}
+
+#[cfg(test)]
+impl Committed {
+    /// Number of public digests drawn so far.
+    pub(super) fn drawn(&self) -> usize {
+        coins(&self.record.0.lock().unwrap(), 0).len()
+    }
+    /// Replace every later public coin of this opening by the given digests.
+    pub(super) fn fix_tape(&self, tape: &[[u8; 32]]) {
+        *self.record.1.lock().unwrap() = Some(tape.iter().copied().collect());
+    }
+    /// The opening messages and rows with no self-verification. Under an
+    /// externally fixed tape the packet is not a valid Fiat-Shamir proof.
+    pub(super) fn open_fixed(mut self, point: &[F], value: F) -> Outcome<(Vec<u8>, [Tree; 3])> {
+        let claim = claim(point, value)?;
+        let opening = self
+            .pcs
+            .open(
+                self.data,
+                std::slice::from_ref(&claim),
+                &[],
+                &mut self.challenger,
+            )
+            .map_err(err)?;
+        if self
+            .record
+            .1
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|t| !t.is_empty())
+        {
+            return Err("unused fixed coins".into());
+        }
+        transcribe(self.root, point, &opening, self.rate)
+    }
+}
+
+#[cfg(all(test, workshop_p3, p3_salted, p3_rate8))]
+mod tests {
+    use super::*;
+
+    const O: F = F::new([K::new(0); 3]);
+    fn eq(point: &[F]) -> Vec<F> {
+        let mut v = vec![F::new([K::new(1), K::new(0), K::new(0)])];
+        for &t in point {
+            for j in 0..v.len() {
+                let d = v[j] * t;
+                v[j] += d;
+                v.push(d);
+            }
+        }
+        v
+    }
+    // Bit-table reading at a point given least significant coordinate first.
+    fn read(table: &[u64], point: &[F]) -> F {
+        let lo = eq(&point[..6]);
+        table.iter().zip(eq(&point[6..])).fold(O, |s, (&word, h)| {
+            let bits = (0..64)
+                .filter(|b| word >> b & 1 == 1)
+                .fold(O, |z, b| z + lo[b]);
+            s + h * bits
+        })
+    }
+    fn samples(seed: u64) -> impl FnMut() -> u64 {
+        let mut s = seed;
+        move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        }
+    }
+    fn xor(parts: [&[u8]; 4]) -> Vec<u8> {
+        (0..parts[0].len())
+            .map(|i| parts.iter().fold(0, |x, p| x ^ p[i]))
+            .collect()
+    }
+
+    /// At externally fixed public coins, every field element the stock
+    /// Plonky3 opening sends and every row it opens is an XOR-affine function
+    /// of the committed table. The fixed-tape distribution theorems take this
+    /// as a hypothesis on their measurement maps. The three hash roots in the
+    /// wire are excluded: they are not algebraic.
+    #[test]
+    fn fixed_tape_opening_is_affine_in_the_table() {
+        let mut next = samples(0x9e3779b97f4a7c15);
+        let a: Vec<u64> = (0..WORDS).map(|_| next()).collect();
+        let b: Vec<u64> = (0..WORDS).map(|_| next()).collect();
+        let both: Vec<u64> = a.iter().zip(&b).map(|(x, y)| x ^ y).collect();
+        let zero = vec![0u64; WORDS];
+        let low: Vec<F> = (0..VARIABLES)
+            .map(|_| F::new([(); 3].map(|_| K::new(next()))))
+            .collect();
+        let high: Vec<F> = low.iter().rev().copied().collect();
+        let context = b"fixed tape".to_vec();
+        let commit = |table: &[u64], salt: u8| {
+            commit(table, super::super::RATE, [salt; 32], context.clone()).unwrap()
+        };
+        // One honest run supplies the tape. It verifies under real hashing.
+        let honest = commit(&a, 1);
+        let before = honest.drawn();
+        let first = honest.open(&high, read(&a, &low)).unwrap();
+        let tape = coins(&first.trace, before);
+        let fixed = |table: &[u64], salt: u8| {
+            let c = commit(table, salt);
+            c.fix_tape(&tape);
+            c.open_fixed(&high, read(table, &low)).unwrap()
+        };
+        let runs = [fixed(&a, 2), fixed(&b, 3), fixed(&both, 4), fixed(&zero, 5)];
+        // Poly64 scalars pass through as well, so the linear part is a
+        // Poly64-linear map and a proper subspace has density at most 2^-64.
+        let c = K::new(next() | 1);
+        let scaled: Vec<u64> = a.iter().map(|&x| (K::new(x) * c).to_bits()).collect();
+        let times = fixed(&scaled, 6);
+        let word = |x: &[u8]| K::from_le_bytes(x.try_into().unwrap());
+        // A Poly192 is three Poly64 limbs and a Poly64 scalar acts on each.
+        let scales = |plain: &[u8], scaled: &[u8], origin: &[u8]| {
+            let limbs = plain.chunks_exact(8).zip(scaled.chunks_exact(8));
+            limbs
+                .zip(origin.chunks_exact(8))
+                .all(|((x, y), z)| word(y) + word(z) == c * (word(x) + word(z)))
+        };
+        for at in [584..2336, 2368..2584, 2616..3840] {
+            let part = |run: &(Vec<u8>, [Tree; 3])| run.0[at.clone()].to_vec();
+            assert!(scales(&part(&runs[0]), &part(&times), &part(&runs[3])));
+        }
+        for tree in 0..3 {
+            let rows = |run: &(Vec<u8>, [Tree; 3])| run.1[tree].rows.clone();
+            assert!(scales(&rows(&runs[0]), &rows(&times), &rows(&runs[3])));
+        }
+        // The honest wire is reproduced from the same table under its own tape.
+        for at in [32..2336, 2368..2584, 2616..3840] {
+            assert_eq!(runs[0].0[at.clone()], first.wire[at]);
+        }
+        let mut fields = 0;
+        for at in [584..2336, 2368..2584, 2616..3840] {
+            let sum = xor([0, 1, 2, 3].map(|i| &runs[i].0[at.clone()]));
+            assert!(sum.iter().all(|&x| x == 0), "wire {at:?}");
+            fields += at.len();
+        }
+        for tree in 0..3 {
+            let sum = xor([0, 1, 2, 3].map(|i| runs[i].1[tree].rows.as_slice()));
+            assert!(sum.iter().all(|&x| x == 0), "rows of tree {tree}");
+            fields += sum.len();
+        }
+        // The check has teeth: the opening of a nonzero table is not constant.
+        assert_ne!(runs[0].0[584..2336], runs[1].0[584..2336]);
+        assert_ne!(runs[0].1[0].rows, runs[3].1[0].rows);
+        eprintln!("{fields} algebraic bytes are XOR-affine in the table at one fixed tape");
+    }
 }
 
 #[cfg(all(test, workshop_p3))]

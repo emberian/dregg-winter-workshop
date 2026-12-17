@@ -90,25 +90,78 @@ LEAN_NUM_THREADS=1 lake build Dreggference.Evm.P3Settlement Dreggference.Evm.P3L
   bound and the actual ROM and QROM reductions. The current field and digest
   widths cannot meet the Standard128 envelopes.
 
-## Is the real tape an instance of P3Privacy.exact?
+## What a packet hides
 
-**No.** [P3GatePrivacy](../../lean/Dreggference/Evm/P3GatePrivacy.lean)
-constructs the gate transform and inverse and proves uniformity over the
-71 independent field masks at a fixed non-Boolean first gate challenge.
-[RankColumns.toMaps](../../lean/Dreggference/Evm/P3RankLifts.lean) constructs
-both lifts from checkable repairs, quiet generators and wire solves.
-[P3WitnessSwap.swap](../../lean/Dreggference/Evm/P3WitnessSwap.lean) then
-gives a reversible translation between the prover randomness for two
-witnesses, preserving gate, opening and wire observations on that tape.
+**Hiding is not proved for either relation.** The statement, the proved parts and
+the owner of each open hypothesis are in
+[P3Hiding](../../lean/Dreggference/Evm/P3Hiding.lean). An observer reads the eleven
+public words and the whole packet. The note openings, salts, spend key, policy root,
+paths and the choice of zero-value input are meant to stay private. The intended
+property is honest-verifier simulation made non-interactive in the random-oracle
+model. The pinned Plonky3 binary WHIR opening has no hiding mode. Its `HidingWhirPcs`
+needs a two-adic field and its binary reference PCS sends the whole blended
+polynomial. So the opening here runs in the clear on a table the wallet has masked:
+the committed table is the XOR shares (X + S, S) of the logical table X, and every
+logical word no gate reads is random.
 
-The deterministic S03 test measures high rank 247 and wire rank 8,256.
-It has not supplied the concrete maps and column certificates to Lean.
-The [fixed-tape theorem](../../lean/Dreggference/Evm/P3Privacy.lean) also
-does not show that expanding one seed samples independent uniform tables.
-Commitments, adaptive challenge generation and the release procedure still
-need a cryptographic argument. The [screened replay theorem](../../../docs/notes/p3-salted-simulation.lean)
-requires an implementation correspondence for the compared runs. ExitP has
-no corresponding rank screen. Treat both as experimental blinding.
+One S03 packet at log inverse rate 8, by message class. F is Poly192, K is Poly64.
+
+| Class | Sent | What masks it | Status |
+|---|---:|---|---|
+| Gate round coefficients | 68 F | 68 dedicated mask fields, one each | One-time pad. Lean, for every witness and every non-Boolean first challenge |
+| Gate endpoints | 3 F | 3 mask fields times u₀² + u₀ | Same theorem. The prover refuses u₀ in {0,1} |
+| Wiring coefficients | 45 F | No dedicated mask. S and the spare words | 43 free under a per-tape rank of 8,256 bits. 2 follow from the rest |
+| Reading Z(v) | 1 F | Follows from the tensor | — |
+| Ring-switch tensor | 192 K | S and the spare words | Per-tape rank |
+| Out-of-domain answers | 3 F | S and the spare words | Per-tape rank |
+| WHIR round polynomials | 34 F | None of their own | Functions of the measurements below |
+| Opened rows | 432 K, 624 F | S, except where its multiplier vanishes | Per-tape rank |
+| Closing polynomial | 32 F | The 16 pairwise sums are folds of X alone. S cancels | Spare words only |
+| Roots, siblings | 3 + about 970 digests | 64-byte salt per leaf | Paper argument in the random-oracle model |
+| Salts | 66 × 64 bytes | Uniform, independent of the table | — |
+| Ring advice | 3,624 bytes | Computed from the fields above | No witness access |
+
+The 117 outer fields and 21,624 opening bytes are 195,456 bits. They face 4,194,304
+bits of S, 2,320,832 bits of spare words and 13,632 bits of gate masks. The count
+decides nothing: all classes after the first two share the same masks, so what
+matters is a joint rank on each tape. Nothing in any class is a function of the
+witness alone as long as the spare words are random. With S as the only randomness
+the closing polynomial would give sixteen field values of the witness
+(`P3Hiding.share_alone_exposes`).
+
+What is established, and how:
+
+* **Lean, for all witnesses and coins, conditional.** `P3Hiding.s03_tape` gives
+  exact equality of the prover's and a witness-free sampler's view distributions
+  at one tape. It needs three XOR-linear measurement maps and a column certificate
+  for that tape. No file defines those maps for the stock opening and no
+  certificate exists at the real size. `P3Hiding.released` lifts a tape fiber to
+  the replay-selected tape under an implementation link that is also open.
+* **Cargo tests on the real prover paths, at one tape.** Run by name with
+  `cargo test --locked -p dreggference-p3 --lib -- <name>`.
+  `fixed_tape_opening_is_affine_in_the_table` replays the stock opening at fixed
+  public coins and finds every sent field and opened row XOR-affine and
+  Poly64-homogeneous in the table. `opening_ignores_the_modeled_kernel` finds the
+  opening of the real payment table unchanged on two uniform samples of the
+  265 × 253 kernel of the two measurements the rank screen models, and changed
+  by one word outside it. `sampled_views_are_real_prover_outputs` samples 71 gate
+  fields, 43 wiring fields and a uniform table, solves for prover coins of the
+  actual witness, and gets the sampler's 71 + 45 + 1 fields and 21,624 opening
+  bytes from the real gate prover, the real wiring prover and the stock opening.
+  `closing_polynomial_reads_the_logical_table` checks the closing sums.
+  These are measurements at seeded tapes, not a proof for every tape.
+* **A screen on each S03 packet.** `prove_s03` refuses to release a packet whose
+  tape fails the rank conditions. The screen reads public data only. It is not
+  linked to the Lean certificate. Natively it takes 0.43 s of a 4.6 s proof.
+* **Fresh coins.** The wallet passes 32 bytes from WebCrypto on every attempt.
+  Both provers now derive their masks and salts from that value together with the
+  statement and the whole witness assignment, so a repeated entropy value cannot
+  put the same masks under two different tapes.
+
+Still open for S03: Lean definitions of the opening and wiring measurements, a
+proof that the screen implies the certificate, the pointwise implementation link,
+and the hash layer (salted leaves, seed expansion, Fiat–Shamir). **ExitP has no
+screen and none of these tests.** Its hiding is neither proved nor measured.
 
 ## Reproduce the funded run
 

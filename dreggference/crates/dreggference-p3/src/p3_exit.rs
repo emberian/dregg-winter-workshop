@@ -471,7 +471,14 @@ fn prove(
     if gates.iter().any(|&[a, b, c]| a & b != c) {
         return Err("inconsistent exit witness".into());
     }
-    let mut rng = StdRng::from_seed(seed);
+    // Bind the private stream to the request and the whole assignment. A
+    // repeated entropy value then gives unrelated masks for any other input.
+    let mut bound = b"DRG-EXIT-SEED-v02\0".to_vec();
+    bound.extend_from_slice(&seed);
+    bound.extend(bytes(public));
+    bound.extend(bytes(&cs.values));
+    let mut rng = StdRng::from_seed(Keccak256Hash.hash_slice(&bound));
+    bound.fill(0);
     let mut words = cs.values.clone();
     // Randomize every unused coordinate, including the explicit masks.
     let mut used = vec![false; WORDS];
