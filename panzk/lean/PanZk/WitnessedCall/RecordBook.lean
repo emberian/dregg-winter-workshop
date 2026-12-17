@@ -18,12 +18,13 @@ little-endian words, from a base cell).
 ## What is public
 
 The record ciphertexts are public inputs in this cut: the book hashes every cell of the record
-area into a chain digest (one-block Keccak-256 sponge, two cells per hash), and the verifier, who
-holds the records and recomputes pqtlsn's record commitments from them with pqtlsn's own
-functions, recomputes the chain. The root returns a hash record whose four words are the
-statement's `settled_root`: `Keccak-256(C ‖ D)` of the secret's commitment `C`
-(`Keccak-256(prefix ‖ secret)`, the prefix `pqtlsn/sats` for the response (`arg1 = 0`) and
-`pqtlsn/cats` for the request (`arg1 = 1`)) and the chain digest `D`. So a verifier learns the
+area into a chain digest (the book's one-block sponge, TurboSHAKE's `Keccak-p[1600, 12]`, two
+cells per hash), and the verifier, who holds the records and recomputes pqtlsn's record
+commitments from them with pqtlsn's own functions, recomputes the chain. The root returns a hash
+record whose four words are the statement's `settled_root`: the book sponge's hash of the
+secret's commitment `C` (`Keccak-256(prefix ‖ secret)`, 24 rounds through the hosted `kfBlock`,
+the prefix `pqtlsn/sats` for the response (`arg1 = 0`) and `pqtlsn/cats` for the request
+(`arg1 = 1`)) and the chain digest `D`. So a verifier learns the
 records (their lengths among them) and the statement's commitment; not the secret, the keys, or
 the plaintext.
 
@@ -107,6 +108,36 @@ theorem shaBlock_sound (w : Nat → BitVec 64) (h : shaCircuit.Sat w) (H : Vecto
     (fun k hk => by simp only [Function.comp_apply, shaPerm_cv k hk]; exact hH k hk)
     (fun k hk => by simp only [Function.comp_apply, shaPerm_blk k hk]; exact hM k hk) i hi
   simpa only [Function.comp_apply, shaPerm_out i hi] using this
+
+/-! ## 1b. The hosted `Keccak-f[1600]`
+
+The book's sponge is TurboSHAKE's `Keccak-p[1600, 12]` (`hashKind := .turboShake12`, the kind the
+value commitments of the composed book use), while the statement's secret commitments are
+Keccak-256 (24 rounds). `kfBlock` hosts the 24 rounds as word rows: the 600 chi rows of
+`PanZk.Keccak.Keccak256Slab.emitKeccakF 0`, the input state at words `0 .. 25`, the output at
+`600 .. 625`. -/
+
+/-- `Keccak-f[1600]` as a word circuit. -/
+def kfCircuit : WordCircuit where
+  numWords := 625
+  inputWords := 25
+  outputOffset := 600
+  outputWords := 25
+  andRows := (PanZk.Keccak.Keccak256Slab.emitKeccakF 0).map PanZk.Zkvm.WordCompile.slabRowToWord
+  mulRows := []
+
+def kfBlock : HostedCircuit := ⟨kfCircuit, rfl⟩
+
+/-- **The hosted permutation computes `Keccak-f[1600]`.** A satisfying assignment of `kfCircuit`
+holds at words `600 .. 625` the 24-round permutation of words `0 .. 25`. -/
+theorem kfBlock_sound (w : Nat → BitVec 64) (h : kfCircuit.Sat w) :
+    ∀ i, i < 25 → w (600 + i) = PanZk.Keccak.Keccak256Slab.keccakF w i := by
+  have hp : PanZk.Keccak.Keccak256Slab.PermOk w 0 := fun r hr =>
+    (PanZk.Zkvm.WordCompile.slabRowToWord_sat_iff r w).mp (h.1 _ (List.mem_map.mpr ⟨r, hr, rfl⟩))
+  intro i hi
+  have := hp.out i hi
+  simp only [Nat.zero_add] at this
+  exact this
 
 /-! ## 2. Word helpers -/
 
@@ -645,9 +676,10 @@ def recEndSrc : SemSrc := SP.regionC ridEnd "rec_end" 1 nState do
 def prefixWord (b : Bytes) : Nat := leNat b
 
 /-- `dir_root` (region 0) on the root advice `arg0` and the direction `arg1` (`0` response, `1`
-request): the secret's commitment `Keccak-256(pqtlsn/sats|cats ‖ secret)` (one Keccak-f), the
-key, IV and next secret checked by `kdf`, the records opened from `rec_start`; returns the hash
-record `Keccak-256(commitment ‖ chain digest)`. -/
+request): the secret's commitment `Keccak-256(pqtlsn/sats|cats ‖ secret)` (one hosted
+`Keccak-f[1600]`), the key, IV and next secret checked by `kdf`, the records opened from
+`rec_start`; returns the hash record of the book sponge's hash of the commitment and the chain
+digest. -/
 def rootSrc : SemSrc := SP.region ridRoot "dir_root" 1 do
   let d ← SP.arg0
   let dir ← SP.arg1
@@ -679,7 +711,7 @@ def rootSrc : SemSrc := SP.region ridRoot "dir_root" 1 do
   let pad2 ← kc (0x80 * 2 ^ 56)
   lanes := lanes.push pad2
   for _ in [17:25] do lanes := lanes.push z
-  let out ← SP.perm lanes.toList
+  let out ← SP.block kfBlock lanes.toList
   -- the key schedule of the secret
   let kid ← kc ridKdf
   let _ ← SP.callC tru kid z z (sec ++ (List.range 10).map fun i => ws[4 + i]!)
@@ -700,7 +732,7 @@ def rootSrc : SemSrc := SP.region ridRoot "dir_root" 1 do
 
 /-- The book. -/
 def recordBook : SemBook :=
-  { name := "witnessed_records", hashKind := .keccak256, rootMode := .arenaHashPtr,
+  { name := "witnessed_records", hashKind := .turboShake12, rootMode := .arenaHashPtr,
     srcs := [rootSrc, kdfSrc, recStartSrc, chunkSrc, recEndSrc] }
 
 theorem recordBook_costs : ∀ src ∈ recordBook.srcs, 1 ≤ src.cost ∧ src.cost < 2 ^ 64 := by

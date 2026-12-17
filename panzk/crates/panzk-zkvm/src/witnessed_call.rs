@@ -20,6 +20,8 @@
 
 use panzk_zktls::aead::chacha20_xor;
 use panzk_zktls::key_schedule::{hkdf_expand_label, record_nonce, traffic_key_and_iv};
+use panzk_zktls::pqtlsn_receipt::PqtlsnKeccak;
+use panzk_zktls::pqtlsn_receipt::pqtlsn_wire::digest::{cats_commitment, sats_commitment};
 
 use crate::sem_vm::{HashSpongeKind, SemExecution, SemOutcome, SemVmError, SemVmProgram, SemVmStatement};
 
@@ -41,16 +43,6 @@ pub enum Direction {
     Response = 0,
     /// The client's records, under the client application traffic secret.
     Request = 1,
-}
-
-impl Direction {
-    /// The prefix of the secret's commitment: `pqtlsn/sats` or `pqtlsn/cats`.
-    pub fn commitment_prefix(self) -> &'static [u8] {
-        match self {
-            Direction::Response => b"pqtlsn/sats",
-            Direction::Request => b"pqtlsn/cats",
-        }
-    }
 }
 
 /// A run of the book on one direction, with what the prover keeps.
@@ -93,11 +85,14 @@ fn ct_cells(ct: &[u8]) -> Vec<[u64; 2]> {
         .collect()
 }
 
+/// The book's sponge (`hashKind := .turboShake12`): one-block `Keccak-p[1600, 12]`.
+const SPONGE: HashSpongeKind = HashSpongeKind::TurboShake12;
+
 /// The chain digest the book computes over a direction's record area: per 64-byte chunk two
-/// one-block Keccak-256 hashes of the digest and two ciphertext cells, then per record one of the
+/// one-block sponge hashes of the digest and two ciphertext cells, then per record one of the
 /// digest, the header word, the ciphertext length and the tag.
 pub fn chain_digest(records: &[Vec<u8>]) -> Result<[u64; 4], SemVmError> {
-    let h = HashSpongeKind::Keccak256;
+    let h = SPONGE;
     let mut d = [0u64; 4];
     for rec in records {
         let (hdr, ct, tag) = split_record(rec)?;
@@ -110,18 +105,21 @@ pub fn chain_digest(records: &[Vec<u8>]) -> Result<[u64; 4], SemVmError> {
     Ok(d)
 }
 
-/// `Keccak-256(prefix ‖ secret)`, the commitment the notary's statement carries for the secret.
+/// The commitment the notary's statement carries for the direction's secret, by pqtlsn's own
+/// functions: `sats_commit` (`Keccak-256("pqtlsn/sats" ‖ SATS_0)`) for the response,
+/// `cats_commit` for the request.
 pub fn secret_commitment(dir: Direction, secret: &[u8; 32]) -> [u8; 32] {
-    let mut m = dir.commitment_prefix().to_vec();
-    m.extend_from_slice(secret);
-    dsig_field::keccak::keccak256(&m)
+    match dir {
+        Direction::Response => sats_commitment(&PqtlsnKeccak, secret),
+        Direction::Request => cats_commitment(&PqtlsnKeccak, secret),
+    }
 }
 
-/// The statement's `settled_root`: the one-block Keccak-256 hash of the commitment's words and the
-/// chain digest.
+/// The statement's `settled_root`: the book sponge's one-block hash of the commitment's words and
+/// the chain digest.
 pub fn settled_root(commitment: &[u8; 32], digest: &[u64; 4]) -> [u64; 4] {
     let c = words4(commitment);
-    HashSpongeKind::Keccak256.hash64([c[0], c[1], c[2], c[3], digest[0], digest[1], digest[2], digest[3]])
+    SPONGE.hash64([c[0], c[1], c[2], c[3], digest[0], digest[1], digest[2], digest[3]])
 }
 
 /// What a verifier checks of the statement, beside the proof: the root call opened the direction
