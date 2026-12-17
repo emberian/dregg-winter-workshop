@@ -249,7 +249,7 @@ fn transparent_leaf_trace_replays() {
 
     let links: Vec<usize> = trace.run_shapes.iter().filter(|s| s.1 == "pointer_link").map(|s| s.0).collect();
     let link_runs: Vec<usize> = (0..trace.runs.len())
-        .filter(|&i| ["arena_link", "hash_link", "exec_link", "wide_exec_link"].contains(&trace.runs[i].name.as_str()))
+        .filter(|&i| ["arena_link", "hash_link", "exec_link"].contains(&trace.runs[i].name.as_str()))
         .collect();
     assert_eq!(links, link_runs, "every pointer-link run has its shape, and no other run");
 
@@ -267,11 +267,12 @@ fn transparent_leaf_trace_replays() {
     assert_eq!(starts.len(), trace.runs.len());
 }
 
-/// The q22 leaf's runs: its entry and regions, two field regions, the arena, call and two
-/// carried-call links, the adjacent link, the in-place permutation, nine companion sponge
-/// tables, the aligned link and the wiring. It has no sponge table of its own.
+/// The q22 leaf's runs: its entry and regions, two field regions, the arena link, the two call
+/// links of its carried-input calls (the root call is a wiring copy), the adjacent link, the
+/// in-place permutation, nine companion sponge tables, the aligned link and the wiring. It has
+/// no sponge table of its own.
 const RUN_NAMES: &[&str] = &[
-    "entry", "regions", "field", "field", "arena_link", "exec_link", "wide_exec_link", "wide_exec_link",
+    "entry", "regions", "field", "field", "arena_link", "exec_link", "exec_link",
     "adjacent_link", "perm", "companion", "companion", "companion", "companion", "companion", "companion",
     "companion", "companion", "companion", "aligned_link", "wiring",
 ];
