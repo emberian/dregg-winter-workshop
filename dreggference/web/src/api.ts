@@ -84,17 +84,21 @@ export class DreggFiApi {
   constructor(readonly baseUrl: string) {}
 
   async request(path: string, options: ApiRequestOptions = {}): Promise<JsonObject> {
+    return this.transport(path, options);
+  }
+
+  private async transport(path: string, options: ApiRequestOptions, binary?: Uint8Array<ArrayBuffer>): Promise<JsonObject> {
     const controller = new AbortController();
     const timeout = window.setTimeout(() => controller.abort(), options.timeoutMs ?? 180_000);
     try {
-      const body = options.body && JSON.stringify(options.body);
+      const body = binary ?? (options.body && JSON.stringify(options.body));
       const url = `${this.baseUrl}${path}`;
-      if (body && new URL(url).pathname.endsWith(SWAP_ROUTE)) checkSwapBody(body);
+      if (typeof body === "string" && new URL(url).pathname.endsWith(SWAP_ROUTE)) checkSwapBody(body);
       const response = await fetch(url, {
         method: options.method ?? "GET",
         headers: {
           Accept: "application/json",
-          ...(options.body ? { "Content-Type": "application/json" } : {}),
+          ...(body ? { "Content-Type": binary ? "application/octet-stream" : "application/json" } : {}),
         },
         ...(body ? { body } : {}),
         credentials: "omit",
@@ -194,8 +198,10 @@ export class DreggFiApi {
     return this.request(SWAP_ROUTE, { method: "POST", body, timeoutMs: 900_000 });
   }
 
-  relayJoinSplit(body: JsonObject): Promise<JsonObject> {
-    return this.request("/v1/relay/joinsplit", { method: "POST", body, timeoutMs: 900_000 });
+  relayJoinSplit(body: JsonObject | Uint8Array<ArrayBuffer>): Promise<JsonObject> {
+    const path = "/v1/relay/joinsplit";
+    if (body instanceof Uint8Array) return this.transport(path, { method:"POST", timeoutMs:900_000 }, body);
+    return this.request(path, { method: "POST", body, timeoutMs: 900_000 });
   }
 
   inferenceStatus(): Promise<JsonObject> {

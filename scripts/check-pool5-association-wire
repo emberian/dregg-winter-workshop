@@ -33,7 +33,7 @@ function tree(leaves,depth,index) {
   return {path,root:rows[0]};
 }
 
-async function supplier(server,wasm) {
+async function supplier(server,wasm,pairLab) {
   const {VaultWasm,makeStandardNote,associationProofToJson,spendProofToJson} =
     await server.ssrLoadModule("/src/vault.ts");
   const {sealTransfer} = await server.ssrLoadModule("/src/sync.ts");
@@ -72,8 +72,13 @@ async function supplier(server,wasm) {
       associationLeafIndex:BigInt(i),cleanPath:tree(clean,6,i).path,
       badGapLow:0n,badGapHigh:hi,gapSlotIndex:0n,gapPath:gap.path
     }));
-    const proofs = await vault.provePoi({depth:6,poolScope,cleanAssociationRoot:tree(clean,6,0).root,
-      badGapRoot:gap.root,mode:"Both",witnesses,entropy:[randomBytes(32),randomBytes(32)]});
+    const policy = {depth:6,poolScope,cleanAssociationRoot:tree(clean,6,0).root,
+      badGapRoot:gap.root,mode:"Both",witnesses,entropy:[randomBytes(32),randomBytes(32)]};
+    const pins = Buffer.concat([tree(leaves,depth,0).root,tree(clean,6,0).root,gap.root]);
+    const proofs = await vault.provePoi(policy);
+    const begin = performance.now();
+    const pair = pairLab && await vault.provePoiPairLab({...policy,entropy:[randomBytes(32),randomBytes(32)]},proof);
+    const pairMs = performance.now()-begin;
     proofs.forEach((p,i)=>assert.equal(p.statement.poi_link_commit,proof.statement["poi_link_commit"+i]));
     const request = {
       joinsplit:spendProofToJson(proof,depth),memo_hash:hex(proof.memoHash),...relayFields,
@@ -81,7 +86,7 @@ async function supplier(server,wasm) {
       recipient:hex(relayer),target_chain_scope:hex(poolScope),relayer_fee:"0",public_withdraw_amount:"0",
       input_tree:"pool5_l1",
     };
-    return {request,proof,proofs,memos};
+    return {request,proof,proofs,memos,pair,pairMs,pins};
   } finally {
     salts.forEach(s=>s.fill(0));
     await vault.clear();
@@ -207,21 +212,26 @@ async function main() {
   const server = await requireWeb("vite").createServer({root:web,logLevel:"silent",
     server:{middlewareMode:true,hmr:false,ws:false},optimizeDeps:{noDiscovery:true}});
   try {
-    const result=await supplier(server,wasm);
+    const pairLab = process.argv.includes("--pair-lab");
+    if (pairLab) assert.equal(mode,"--fixture");
+    const result=await supplier(server,wasm,pairLab);
     const {request,proof,proofs,memos}=result;
     const json=Buffer.from(JSON.stringify(request));
     if (mode==="--request") return process.stdout.write(json);
-    const {encodeJoinSplitWire}=await server.ssrLoadModule("/src/joinsplit-wire.ts");
-    const strip=({proof_bytes,...p})=>({...p,proof_encoding:"binary"});
-    const {drgdisc3_memos,...metadata}=request;
-    metadata.joinsplit=strip(request.joinsplit);
-    metadata.association_proofs=request.association_proofs.map(strip);
-    const frame=Buffer.from(encodeJoinSplitWire(metadata,[proof.proofBytes,...proofs.map(p=>p.proofBytes)],memos));
+    const {joinSplitPayload}=await server.ssrLoadModule("/src/joinsplit-wire.ts");
+    const {drgdisc3_memos,joinsplit,association_proofs,...metadata}=request;
+    assert.deepEqual(joinSplitPayload(undefined,metadata,12,proof,proofs,memos),request);
+    const frame=Buffer.from(joinSplitPayload("DRGJSB01",metadata,12,proof,proofs,memos));
     if (mode==="--binary") return process.stdout.write(frame);
     const summary=await benchmark(result,frame,json,wasm);
     if (mode==="--fixture") {
-      for (const [name,b] of [["request.json",json],["request.bin",frame]])
+      for (const [name,b] of [["request.json",json],["request.bin",frame],["fixture-pins",result.pins]])
         writeFileSync(resolve(dir,name),b,{flag:"wx",mode:0o600});
+    }
+    if (result.pair) {
+      writeFileSync(resolve(dir,"pair.bin"),result.pair,{flag:"wx",mode:0o600});
+      summary.lab={profile:"SLB1 Uniform Qrom148",ms:result.pairMs,framedPairBytes:result.pair.length,
+        proofBytes:result.pair.length-184,allRawBytes:result.pair.length-184+summary.join+summary.memos};
     }
     console.log(JSON.stringify(summary,null,2));
   } finally { await server.close(); }

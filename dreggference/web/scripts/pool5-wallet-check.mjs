@@ -1,15 +1,21 @@
 // Default: a local relay fixture, real browser vault, proofs and memo scan.
 // --devnet: one faucet request and two actual Devnet transfers. Never retry.
 import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { createServer } from "vite";
 import { fixture } from "./pool5-fixture.mjs";
 const { chromium } = createRequire(import.meta.url)("playwright");
 const args = process.argv.slice(2);
+const pairLab = args[0] === "--pair-lab";
+if (pairLab && (!process.env.DREGGFI_WASM_OUT || !args[1])) throw new Error("Expected private pair Wasm directory and empty fixture directory");
+const save = (name,data) => writeFileSync(resolve(args[1],name),data,{flag:"wx",mode:0o600});
 const live = args[0] === "--devnet";
 const swapOnly = live && args[1] === "--swap-only";
 const swap = !live || args[1] === "--swap" || swapOnly;
-if (args.length !== (live ? swap ? 2 : 1 : 0)) throw new Error("Usage: node scripts/pool5-wallet-check.mjs [--devnet [--swap | --swap-only]]");
+if (args.length !== (pairLab ? 2 : live ? swap ? 2 : 1 : 0)) throw new Error("Usage: node scripts/pool5-wallet-check.mjs [--pair-lab DIR | --devnet [--swap | --swap-only]]");
 let server, browser, relay;
 try {
   let origin = "https://fi-demo.dregg.pro";
@@ -18,6 +24,7 @@ try {
     await server.listen();
     origin = new URL(server.resolvedUrls.local[0].replace("127.0.0.1","localhost")).origin;
     relay = await fixture(server);
+    relay.status.joinsplit_wire = "DRGJSB01";
   }
   const url = new URL("/?task=wallet",origin);
   if (!live) url.searchParams.set("api",origin);
@@ -34,12 +41,16 @@ try {
       protocol:"ctap2",transport:"internal",hasResidentKey:true,hasUserVerification:true,
       isUserVerified:true,hasPrf:true,
     }});
+    if (!live) await cdp.send("Emulation.setHardwareConcurrencyOverride",{hardwareConcurrency:pairLab ? 1 : 2});
+    if (pairLab) await page.exposeFunction("recordLabPair",wire=>save("pair.bin",Buffer.from(wire,"base64")));
     page.setDefaultTimeout(30_000);
     page.on("pageerror", e=>{ errors.push(e.message); console.error(e.message); });
     await page.route("**/*",async route=>{
       const req = route.request();
       const target = new URL(req.url());
       if (target.origin !== origin) return route.abort();
+      if (pairLab && target.pathname === "/dreggfi_vault.wasm")
+        return route.fulfill({path:resolve(process.env.DREGGFI_WASM_OUT,"dreggfi_vault.wasm"),contentType:"application/wasm"});
       if (req.method() === "POST") {
         const allowed = ["/v1/devnet/faucet"];
         if (!swapOnly) allowed.push("/v1/relay/joinsplit","/v1/relay/joinsplit");
@@ -49,7 +60,31 @@ try {
       } else if (req.method() !== "GET") return route.abort();
       if (!relay || !target.pathname.startsWith("/v1/")) return route.continue();
       try {
-        const json = await relay.handle(target.pathname,req.postDataJSON());
+        let body;
+        if (target.pathname === "/v1/relay/joinsplit" && relay.status.joinsplit_wire) {
+          assert.equal(req.headers()["content-type"],"application/octet-stream");
+          const data = req.postDataBuffer();
+          const json = execFileSync("../../scripts/check-pool5-association-wire",["--decode"],
+            {input:data,maxBuffer:16*1024*1024});
+          body = JSON.parse(json);
+          if (pairLab) {
+            // Freeze the independently built fixture roots before this
+            // operation changes either tree. Never take pins from the POST.
+            const pins = await relay.handle("/v1/sync");
+            save("fixture-pins",Buffer.from(pins.pool_root+pins.clean_assoc_root+pins.bad_gap_root,"hex"));
+            save("request.bin",data);
+            save("request.json",json);
+            // In lab mode both the ordinary evidence and a fresh pair-only
+            // receiver must accept before the fixture credits the outputs.
+            execFileSync("../../scripts/check-pool5-association-reader",
+              [args[1],"--chrome-wallet","--pair-lab"],{stdio:"inherit"});
+          }
+          console.log("Chrome sent",data.length,"binary bytes. Same fields use",json.length,"JSON bytes.");
+        } else {
+          if (target.pathname === "/v1/relay/joinsplit") assert.equal(req.headers()["content-type"],"application/json");
+          body = req.postDataJSON();
+        }
+        const json = await relay.handle(target.pathname,body);
         await route.fulfill({json});
       } catch(e) {
         errors.push(e.message);
@@ -114,12 +149,46 @@ try {
   await alice.balance("25");
   console.log("Deposit recovered on reopening.");
   if (!swapOnly) {
+    if (pairLab) {
+      // Offline only. Produce a second proof locally from the same witnesses.
+      // The ordinary POST still contains both existing Qrom128 proofs.
+      await alice.page.evaluate(async () => {
+        const {VaultWasm} = await import("/src/vault.ts");
+        const {bytesToBase64,randomBytes} = await import("/src/encoding.ts");
+        const proto = VaultWasm.prototype;
+        const join = proto.proveJoinSplit, poi = proto.provePoi;
+        let payment;
+        proto.proveJoinSplit = async function(input) {
+          payment = await join.call(this,input);
+          return payment;
+        };
+        proto.provePoi = async function(input) {
+          const start = performance.now();
+          const normal = await poi.call(this,input);
+          const middle = performance.now();
+          const pair = await this.provePoiPairLab({...input,entropy:[randomBytes(32),randomBytes(32)]},payment);
+          const end = performance.now();
+          await window.recordLabPair(bytesToBase64(pair));
+          window.publicPair = {pairBytes:pair.length-184,dummy:input.witnesses[1].isDummy,
+            normalMs:middle-start, pairMs:end-middle,normalBytes:normal[0].proofBytes.length+normal[1].proofBytes.length};
+          return normal;
+        };
+      });
+    }
     await alice.send(destination,"1");
+    if (pairLab) {
+      const timing = await alice.page.evaluate(()=>window.publicPair);
+      assert.equal(timing.dummy,true);
+      console.log("Chrome D6 association",JSON.stringify(timing));
+    }
     await alice.balance("24");
     await alice.cold();
     await bob.open();
     await bob.balance("1");
     console.log("The recipient recovered 1 USDC with only the device passkey.");
+    // Switch capability while the recipient tab is open. The wallet
+    // must use the status it reconfirms immediately before submission.
+    if (relay) delete relay.status.joinsplit_wire;
     await bob.send(sender,"0.5");
     await bob.balance("0.5");
     await bob.cold();

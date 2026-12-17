@@ -370,7 +370,7 @@ function batchCount(bytes: Uint8Array): number {
   return new DataView(bytes.buffer, bytes.byteOffset, 2).getUint16(0, true);
 }
 
-export function spendProofToJson(proof: SpendProof, depth: number): Record<string, unknown> {
+export function spendProofHeader(proof: SpendProof, depth: number): Record<string, unknown> {
   // The relay accepts the two Pool5 names. EVM comparison tags 3–5 are
   // distinct profiles, even when they share the Everyday80 field layout.
   if (proof.tier !== 1 && proof.tier !== 2) throw new Error("This proof tier cannot be submitted to the Pool5 relay.");
@@ -381,20 +381,23 @@ export function spendProofToJson(proof: SpendProof, depth: number): Record<strin
     statements_root: bytesToHex(proof.statementsRoot),
     batch_count: proof.batchCount,
     statement: proof.statement,
-    proof_bytes: bytesToBase64(proof.proofBytes),
-    proof_encoding: "base64",
   };
 }
 
-export function associationProofToJson(proof: AssociationProof): Record<string, unknown> {
+export function associationProofHeader(proof: AssociationProof): Record<string, unknown> {
   return {
     depth: proof.depth,
     profile: proof.profile,
     statement: proof.statement,
-    proof_bytes: bytesToBase64(proof.proofBytes),
-    proof_encoding: "base64",
-    locally_verified: true,
   };
+}
+
+export function spendProofToJson(proof: SpendProof, depth: number): Record<string, unknown> {
+  return { ...spendProofHeader(proof,depth), proof_bytes:bytesToBase64(proof.proofBytes), proof_encoding:"base64" };
+}
+
+export function associationProofToJson(proof: AssociationProof): Record<string, unknown> {
+  return { ...associationProofHeader(proof), proof_bytes:bytesToBase64(proof.proofBytes), proof_encoding:"base64", locally_verified:true };
 }
 
 /** How the vault proves: in this page on one thread, or in a worker over a shared-memory pool. */
@@ -977,7 +980,7 @@ export class VaultWasm {
     };
   }
 
-  async provePoi(input: PoiProveInput): Promise<[AssociationProof, AssociationProof]> {
+  private poiFields(input: PoiProveInput): Uint8Array[] {
     const mode = { CleanInclusion: 0, BadGapExclusion: 1, Both: 2 }[input.mode];
     const fields: Uint8Array[] = [
       new Uint8Array([input.depth]), input.poolScope, input.cleanAssociationRoot,
@@ -991,7 +994,24 @@ export class VaultWasm {
         u64le(witness.gapSlotIndex), encodePath(witness.gapPath, input.depth), input.entropy[index]!,
       );
     });
-    const records = unpackFields(await this.call("dw_prove_poi", fields));
+    return fields;
+  }
+
+  /** Local lab only. This profile is never submitted to the production relay. */
+  async provePoiPairLab(input: PoiProveInput, join: JoinSplitProof): Promise<Uint8Array> {
+    if (input.depth !== 6 || input.mode !== "Both" || join.statement.pool_scope !== bytesToHex(input.poolScope))
+      throw new Error("The association lab needs depth six and both checks in the payment pool.");
+    const expected = [input.poolScope,input.cleanAssociationRoot,input.badGapRoot].map(bytesToHex)
+      .concat([join.statement.poi_link_commit0!,join.statement.poi_link_commit1!]);
+    const wire = await this.call("dw_prove_poi_pair", this.poiFields(input));
+    const fields = fieldsExactly(wire,6,"Association pair");
+    if (!fields[5]!.length || expected.some((hex,i) => bytesToHex(fields[i]!) !== hex))
+      throw new Error("Association pair differs from the payment links or policy.");
+    return wire;
+  }
+
+  async provePoi(input: PoiProveInput): Promise<[AssociationProof, AssociationProof]> {
+    const records = unpackFields(await this.call("dw_prove_poi", this.poiFields(input)));
     if (records.length !== 2) throw new Error("PoI prover did not return exactly two proofs.");
     return records.map((record): AssociationProof => {
       const out = fieldsExactly(record, 7, "Association proof");
