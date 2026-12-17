@@ -27,13 +27,14 @@ private def check (addr : Nat) (len : EvmStmt) := seqList [
   invoke addr len 0x220 32, need (eEq (atM 0x220) (c 1))]
 
 private def rootBytes := 32
-private def pointBytes := 21 * 24
+private def pointBytes := 22 * 24
 private def valueAt := rootBytes + pointBytes
 private def tensorAt := valueAt + 24
 private def tensorBytes := 192 * 8
--- WHIR folds 6, then 3, then sends 6 variables: two trees.
+-- WHIR folds 7, then 3, then sends 6 variables: two trees over 16 packed
+-- variables. The claim point has 22 coordinates.
 private def ood0 := tensorAt + tensorBytes
-private def root1 := ood0 + 24 + 6 * 48
+private def root1 := ood0 + 24 + 7 * 48
 private def ood1 := root1 + rootBytes
 private def polyAt := ood1 + 24 + 3 * 48
 private def polyBytes := 64 * 24
@@ -42,16 +43,16 @@ private def adviceAt := finalAt + 6 * 48
 private def adviceBytes := 3624
 
 private def n0 := 27
-private def n1 := 18
-private def row0 := n0 * 64 * 8
+private def n1 := 17
+private def row0 := n0 * 128 * 8
 private def row1 := n1 * 8 * 24
 private def rowsAt := adviceAt + adviceBytes
 private def saltsAt := rowsAt + row0 + row1
 private def siblingsAt := saltsAt + 64 * (n0 + n1)
-private def drawsBytes := 28 * 24
+private def drawsBytes := 29 * 24
 private def indicesBytes := 4 * (n0 + n1)
 private def foldBytes := 32 * (10 * n0 + 7 * n1)
-private def constraintsPrefix := drawsBytes + 48 + 2 * 24 + (6 + 3 + 6) * 48 + polyBytes
+private def constraintsPrefix := drawsBytes + 48 + 2 * 24 + (7 + 3 + 6) * 48 + polyBytes
 
 -- The value enters the ring-switch check. WHIR's transcript receives the
 -- same point and tensor, without that extra field element.
@@ -100,13 +101,13 @@ private def foldRows (addr : Nat) := seqList [
 private def decide (addr : Nat) :=
   let oodDst := work + drawsBytes + 48
   let pairsDst := oodDst + 2 * 24
-  let finalDst := pairsDst + (6 + 3) * 48
+  let finalDst := pairsDst + (7 + 3) * 48
   seqList [
     move work coins drawsBytes,
     move (work + drawsBytes) close 48,
     read oodDst ood0 24, read (oodDst + 24) ood1 24,
-    read pairsDst (ood0 + 24) (6 * 48),
-    read (pairsDst + 6 * 48) (ood1 + 24) (3 * 48),
+    read pairsDst (ood0 + 24) (7 * 48),
+    read (pairsDst + 7 * 48) (ood1 + 24) (3 * 48),
     read finalDst finalAt (6 * 48),
     read (finalDst + 6 * 48) polyAt polyBytes,
     check addr (c (constraintsPrefix + foldBytes))]
@@ -114,7 +115,7 @@ private def decide (addr : Nat) :=
 def profile (ring transcriptKernel merkle fold constraints : Nat) (meter wallet : Bool) : EvmProg :=
   let requestBytes := if wallet then 352 else 168
   let start := siblingsAt + requestBytes
-  let maxPaths := 32 * (17 * n0 + 18 * n1)
+  let maxPaths := 32 * (17 * n0 + 19 * n1)
   let calls := [transcript transcriptKernel requestBytes, switchRing ring, authenticate merkle requestBytes,
     foldRows fold, decide constraints]
   let mark := fun i => if meter then put (32 * i) eGas else .skip
