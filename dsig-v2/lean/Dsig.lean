@@ -228,6 +228,13 @@ import Dsig.Spine.ClaimBatch
 import Dsig.Spine.CarriedMatrixClaim
 import Dsig.Spine.Tiling
 import Dsig.ConcreteSecurity.Audit
+import Dsig.Sheetpan.Regions
+import Dsig.Sheetpan.RegionSem
+import Dsig.Sheetpan.PinGate
+import Dsig.Sheetpan.PinGateSound
+import Dsig.Sheetpan.Gen
+import Dsig.Sheetpan.Target
+import Dsig.Sheetpan.TargetSound
 import Dsig.Spine.Wiring
 import Dsig.Spine.WiringBlocks
 import Dsig.Spine.Circuit

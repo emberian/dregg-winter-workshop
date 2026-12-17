@@ -1,0 +1,162 @@
+/-!
+# `Dsig.Sheetpan.Regions`: structured regions of a `dsig-sheetpan` key, authored in Lean
+
+A registered `dsig-sheetpan` key is a table layout together with rows over
+it. This file defines those rows as data: extension-field rows
+`A(l) * B(l) + C(l) = 0` over the lanes of a segment
+(`RowBinExtRegion` in `dsig-sheetpan/src/structured.rs`) and word-range
+equalities between segments (`LinkRangeRule`). A `Piece` is an ordered list
+of them, written against piece-local segment numbers that the loader maps
+to segments of the enclosing table.
+
+A piece whose shape depends on registration values (how many public words
+the child has, which slots its recorder chose) is written as a template in
+`Dsig.Sheetpan.Gen`, evaluated at those values. `dsig-sheetpan` loads the
+emitted template and evaluates it the same way; it has no second copy of the
+rows. A row that names a destination term is also an assignment: the loader
+fills that cell with `A * B + C'`, where `C'` is `C` without the term, so no
+piece needs witness code of its own.
+
+The meaning of a `Piece` over a field is in `Dsig.Sheetpan.RegionSem`.
+-/
+
+namespace Dsig.Sheetpan
+
+set_option autoImplicit false
+
+/-- Which lane a term reads, as a function of the lane the row is active on. -/
+inductive LaneRef where
+  /-- The row's own lane `l`. -/
+  | same
+  /-- Lane `l + d`. -/
+  | shift (d : Int)
+  /-- Lane `2 l + off`. -/
+  | child (off : Int)
+  /-- Lane `4 l + off`. -/
+  | stride4 (off : Int)
+  /-- A fixed lane, whatever `l` is. -/
+  | fixed (lane : Nat)
+  deriving Repr, DecidableEq, Inhabited
+
+/-- The lane a reference resolves to. An out-of-range result is rejected by
+    the loader, so the truncation of a negative value is never observed. -/
+def LaneRef.resolve : LaneRef → Nat → Nat
+  | .same, l => l
+  | .shift d, l => ((l : Int) + d).toNat
+  | .child off, l => ((2 * l : Nat) + off).toNat
+  | .stride4 off, l => ((4 * l : Nat) + off).toNat
+  | .fixed lane, _ => lane
+
+/-- One term of an affine form: slot `slot` of the referenced lane under
+    `frob` squarings. With `gf := some w` it reads only word `w` of the slot
+    as a base-field element. -/
+structure Term where
+  slot : Nat
+  frob : Nat := 0
+  lane : LaneRef := .same
+  gf : Option Nat := none
+  deriving Repr, DecidableEq, Inhabited
+
+/-- A constant of the extension field, as its five 64-bit limbs. -/
+structure Limbs where
+  c0 : UInt64 := 0
+  c1 : UInt64 := 0
+  c2 : UInt64 := 0
+  c3 : UInt64 := 0
+  c4 : UInt64 := 0
+  deriving Repr, DecidableEq, Inhabited
+
+/-- `const + Σ terms`. The loader requires the terms in the canonical order
+    of `RowBinExtLin::canonicalize` and rejects any other. -/
+structure Lin where
+  terms : List Term := []
+  const : Limbs := {}
+  deriving Repr, DecidableEq, Inhabited
+
+/-- The order `dsig-sheetpan` keeps terms in (`RowBinExtTerm`'s derived
+    order: slot, squarings, lane reference, word). -/
+def Term.key (t : Term) : List Int :=
+  let lane : List Int := match t.lane with
+    | .same => [0, 0] | .shift d => [1, d] | .child d => [2, d] | .stride4 d => [3, d]
+    | .fixed l => [4, l]
+  [(t.slot : Int), (t.frob : Int)] ++ lane ++ (match t.gf with | none => [0, 0] | some w => [1, (w : Int)])
+
+/-- Drop adjacent equal pairs, left to right. -/
+def cancelPairs : List Term → List Term
+  | a :: b :: rest => if a = b then cancelPairs rest else a :: cancelPairs (b :: rest)
+  | l => l
+
+/-- `RowBinExtLin::canonicalize`: sort, then drop equal pairs. In
+    characteristic 2 the form denotes the same value (`Lin.eval_canon`). -/
+def Lin.canon (l : Lin) : Lin :=
+  { l with terms := cancelPairs (l.terms.mergeSort fun a b => decide (a.key ≤ b.key)) }
+
+def Lin.zero : Lin := {}
+def Lin.same (slot : Nat) : Lin := { terms := [{ slot }] }
+def Lin.fixed (lane : Nat) (slot : Nat := 0) (frob : Nat := 0) : Lin :=
+  { terms := [{ slot, frob, lane := .fixed lane }] }
+
+/-- The equation `a * b + c = 0` on lanes `start ≤ l < start + count`.
+    When `dst = some i`, term `i` of `c` as written in its template, before
+    any reordering (a whole slot, no squarings), is the cell the row defines
+    on each active lane: the loader's assignment writes
+    `a * b + (c without that term)` there. The equation is the same either
+    way; `dst` only tells the prover where to write. -/
+structure Row where
+  start : Nat
+  count : Nat
+  a : Lin := {}
+  b : Lin := {}
+  c : Lin := {}
+  dst : Option Nat := none
+  deriving Repr, DecidableEq, Inhabited
+
+/-- `2 ^ laneVars` lanes of `2 ^ slotVars` 512-bit slots over one segment.
+    Slots whose bit is set in `packed` hold eight base-field words. In every
+    other slot of lanes `tailStart ≤ l < tailEnd` the three high words are
+    zero (`tailEnd = none` means every lane from `tailStart`). -/
+structure Region where
+  seg : Nat
+  laneVars : Nat
+  slotVars : Nat
+  packed : UInt64 := 0
+  minRowVars : Nat := 0
+  tailStart : Nat := 0
+  tailEnd : Option Nat := none
+  rows : List Row := []
+  deriving Repr, Inhabited
+
+/-- For `i < count` and each `(a, b)` in `pairs`, word
+    `srcBase + (i <<< srcStride) + a` of `srcSeg` equals word
+    `dstBase + (i <<< dstStride) + b` of `dstSeg`. With `copy`, the loader's
+    assignment writes the destination from the source at this point. -/
+structure Link where
+  srcSeg : Nat
+  srcBase : Nat := 0
+  srcStride : Nat := 0
+  dstSeg : Nat
+  dstBase : Nat := 0
+  dstStride : Nat := 0
+  count : Nat := 1
+  pairs : List (Nat × Nat)
+  copy : Bool := true
+  deriving Repr, Inhabited
+
+inductive Item where
+  | link (l : Link)
+  | region (r : Region)
+  deriving Repr, Inhabited
+
+/-- Rows and links in the order the key registers them, which is also the
+    order in which the assignment fills the table. -/
+structure Piece where
+  items : List Item
+  deriving Repr, Inhabited
+
+def Piece.regions (p : Piece) : List Region :=
+  p.items.filterMap fun | .region r => some r | .link _ => none
+
+def Piece.links (p : Piece) : List Link :=
+  p.items.filterMap fun | .link l => some l | .region _ => none
+
+end Dsig.Sheetpan
