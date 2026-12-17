@@ -1,4 +1,5 @@
 import PanZk.WitnessedCall.ResponseWords
+import PanZk.WitnessedCall.ResponseLayout
 
 /-! # `PanZk.WitnessedCall.ResponseTree` — the parsed response as the prover lays it in the arena
 
@@ -19,8 +20,9 @@ with a tree is therefore one `parse` reads back (`parse_ser`); the reveal region
 cells.
 
 Also here: the second byte automaton of the response (`respStep`, in the scanner table's second
-column): the RFC 8259 number grammar in an encoding whose accepting states are `8 .. 11`, and the
-run of `tchar` bytes of a header name (state `12`). -/
+column): the RFC 8259 number grammar in an encoding whose accepting states are `8 .. 11`, the run
+of `tchar` bytes of a header name (state `12`), and an event's lines before its data (states `6`
+and `7`, `respRun_pre`). -/
 
 namespace PanZk.WitnessedCall.Resp
 
@@ -40,14 +42,18 @@ def numEnc : Nat → Nat
 def numDec : Nat → Nat
   | 0 => 0 | 1 => 1 | 2 => 4 | 3 => 6 | 4 => 7 | 8 => 2 | 9 => 3 | 10 => 5 | 11 => 8 | _ => 9
 
-/-- One byte of the response's second automaton: states `0 .. 11` are the RFC 8259 number grammar
-(`numStep` through `numEnc`), state `12` stays on RFC 9110 `tchar` bytes, state `14` stays on
-hexadecimal digits of either case (a chunk size), `5` is refused. Row `13` is no automaton state
+/-- One byte of the response's second automaton: states `0 .. 4` and `8 .. 11` are the RFC 8259
+number grammar (`numStep` through `numEnc`), state `12` stays on RFC 9110 `tchar` bytes, state
+`14` stays on hexadecimal digits of either case (a chunk size), states `6` and `7` read an event's
+lines before its data (`6` at a line's start: a printable byte other than `d`; `7` in the line:
+printable bytes, then the line feed back to `6`), `5` is refused. Row `13` is no automaton state
 but a lookup: the value of a hexadecimal digit (`0` for any other byte). -/
 def respStep (s b : Nat) : Nat :=
   if s = 12 then (if isTchar b then 12 else 5)
   else if s = 13 then (hexAny b).getD 0
   else if s = 14 then (if (hexAny b).isSome then 14 else 5)
+  else if s = 6 then (if 32 ≤ b ∧ b ≤ 126 ∧ b ≠ 100 then 7 else 5)
+  else if s = 7 then (if 32 ≤ b ∧ b ≤ 126 then 7 else if b = 10 then 6 else 5)
   else if s ≤ 11 then numEnc (numStep (numDec s) b) else 5
 
 /-- Row `256 s + b` of the automaton, the scanner table's second column. -/
@@ -76,8 +82,12 @@ theorem respStep_lt (s b : Nat) : respStep s b < 16 := by
     · split
       · split <;> omega
       · split
-        · exact numEnc_lt _
-        · omega
+        · split <;> omega
+        · split
+          · split <;> (try split) <;> omega
+          · split
+            · exact numEnc_lt _
+            · omega
 
 theorem respRun_lt (s : Nat) (hs : s < 16) (l : Bytes) : respRun s l < 16 := by
   induction l generalizing s with
@@ -165,6 +175,59 @@ theorem respRun_tchar (l : Bytes) : respRun 12 l = 12 ↔ l.all isTchar = true :
       have := respRun_five l
       simp only [respRun] at this
       simp [this]
+
+/-! ## An event's lines before its data -/
+
+theorem preLine_snoc (m : Bytes) (b : Nat) (hm : PreLine m) (hb : 32 ≤ b ∧ b ≤ 126) : PreLine (m ++ [b]) := by
+  obtain ⟨hne, hp, hh⟩ := hm
+  refine ⟨by simp, ?_, ?_⟩
+  · simp only [List.all_append, hp, List.all_cons, List.all_nil, Bool.and_true, Bool.true_and]
+    simp [isPrint, hb.1, hb.2]
+  · cases m with
+    | nil => exact absurd rfl hne
+    | cons y m => simpa using hh
+
+theorem respRun_pre_aux : ∀ (l : Bytes),
+    (respRun 6 l = 6 → ∃ ls : List Bytes, (∀ x ∈ ls, PreLine x) ∧ l = ls.flatMap (· ++ [10])) ∧
+    (∀ m : Bytes, PreLine m → respRun 7 l = 6 →
+      ∃ ls : List Bytes, (∀ x ∈ ls, PreLine x) ∧ m ++ l = ls.flatMap (· ++ [10]))
+  | [] => ⟨fun _ => ⟨[], by simp, rfl⟩, fun _ _ h => by simp [respRun] at h⟩
+  | b :: l => by
+    obtain ⟨ih6, ih7⟩ := respRun_pre_aux l
+    have hrun : ∀ s, respRun s (b :: l) = respRun (respStep s b) l := fun _ => rfl
+    have h5 : respRun 5 l ≠ 6 := by rw [respRun_five]; decide
+    refine ⟨fun h => ?_, fun m hm h => ?_⟩
+    · rw [hrun] at h
+      by_cases hb : 32 ≤ b ∧ b ≤ 126 ∧ b ≠ 100
+      · rw [show respStep 6 b = 7 by simp [respStep, hb]] at h
+        obtain ⟨ls, hls, he⟩ := ih7 [b] ⟨by simp, by simp [isPrint, hb.1, hb.2.1], by simpa using hb.2.2⟩ h
+        exact ⟨ls, hls, by simpa using he⟩
+      · rw [show respStep 6 b = 5 by simp [respStep, hb]] at h
+        exact absurd h h5
+    · rw [hrun] at h
+      by_cases hp : 32 ≤ b ∧ b ≤ 126
+      · rw [show respStep 7 b = 7 by simp [respStep, hp]] at h
+        obtain ⟨ls, hls, he⟩ := ih7 (m ++ [b]) (preLine_snoc m b hm hp) h
+        exact ⟨ls, hls, by simpa using he⟩
+      · by_cases h10 : b = 10
+        · subst h10
+          rw [show respStep 7 10 = 6 by decide] at h
+          obtain ⟨ls, hls, he⟩ := ih6 h
+          refine ⟨m :: ls, ?_, ?_⟩
+          · intro x hx
+            simp only [List.mem_cons] at hx
+            rcases hx with rfl | hx
+            · exact hm
+            · exact hls x hx
+          · rw [List.flatMap_cons, he]; simp
+        · rw [show respStep 7 b = 5 by simp [respStep, hp, h10]] at h
+          exact absurd h h5
+
+/-- **The pre-line automaton reads lines.** A run on which `respStep` goes from state `6` back to
+`6` is lines that are `PreLine`s, each ended by a line feed. -/
+theorem respRun_pre (l : Bytes) (h : respRun 6 l = 6) :
+    ∃ ls : List Bytes, (∀ x ∈ ls, PreLine x) ∧ l = ls.flatMap (· ++ [10]) :=
+  (respRun_pre_aux l).1 h
 
 /-! ## Serialization, cut where a container's first element starts -/
 
@@ -266,4 +329,4 @@ theorem tree_parse (mem : Heap) (sb : BitVec 64) (v : JVal) (t : BitVec 64) (h :
 end PanZk.WitnessedCall.Resp
 
 #assert_std_axioms PanZk.WitnessedCall.Resp.tree_parse PanZk.WitnessedCall.Resp.numLexOk_of_respRun
-  PanZk.WitnessedCall.Resp.respRun_tchar
+  PanZk.WitnessedCall.Resp.respRun_tchar PanZk.WitnessedCall.Resp.respRun_pre

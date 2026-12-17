@@ -63,11 +63,12 @@ impl Sealer {
     }
 }
 
-/// A chunked `text/event-stream` response, one event a chunk.
+/// A chunked `text/event-stream` response, one event a chunk, each with an `event:` and an `id:`
+/// line before its data.
 fn event_stream(events: &[(&str, &str)]) -> Vec<u8> {
     let mut http = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
-    for (name, data) in events {
-        let ev = format!("event: {name}\ndata: {data}\n\n");
+    for (i, (name, data)) in events.iter().enumerate() {
+        let ev = format!("event: {name}\nid: {i}\ndata: {data}\n\n");
         http.extend_from_slice(format!("{:x}\r\n{ev}\r\n", ev.len()).as_bytes());
     }
     http.extend_from_slice(b"0\r\n\r\n");
@@ -75,13 +76,14 @@ fn event_stream(events: &[(&str, &str)]) -> Vec<u8> {
 }
 
 /// A server's response direction: ticket, event-stream data in uneven records, a key update,
-/// more data, `close_notify`.
+/// more data, `close_notify`. The events' JSON is written as a provider may write it: a space after
+/// a colon, the answer's `é` as `\u00e9` (the book reads it through its lexer, `json_lex`).
 fn session() -> ([u8; 32], Vec<Vec<u8>>, Vec<u8>) {
     let secret: [u8; 32] = core::array::from_fn(|i| (7 * i + 3) as u8);
     let mut s = Sealer::new(secret);
     let body = &event_stream(&[
-        ("message_start", r#"{"type":"message_start","message":{"model":"m"}}"#),
-        ("content_block_delta", r#"{"delta":{"text":"été, \"later\""}}"#),
+        ("message_start", r#"{"type": "message_start", "message": {"model": "m"}}"#),
+        ("content_block_delta", r#"{"delta": {"text": "\u00e9t\u00e9, \"later\""}}"#),
         ("message_delta", r#"{"delta":{"stop_reason":"end_turn"}}"#),
     ]);
     let mut ticket = vec![4u8, 0, 0, 12];

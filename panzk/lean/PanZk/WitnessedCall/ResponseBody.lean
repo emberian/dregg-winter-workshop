@@ -1,19 +1,22 @@
-import PanZk.WitnessedCall.ResponseReveal
+import PanZk.WitnessedCall.ResponseLexLane
 import PanZk.WitnessedCall.ValueCommit
 
 /-! # `PanZk.WitnessedCall.ResponseBody` — an event-stream body read and partly revealed
 
 The body of a streamed response as the prover lays it in the arena: a stream of `blen` bytes at
-cell `bb`, a list of event cells (`(node, next)`, then a cell whose first word is the length of the
-event's line before its data), each node a checked parse tree of the event's JSON.
+cell `bb`, the canonical stream at cell `cb` (each event's JSON text as the lexer rewrites it), and
+a list of event cells (`(node, next)`, then `(lines length, data length)`), each node a checked
+parse tree over `cb` of the event's value.
 
-* `sse_ev` on `(cell, pos)`, carried `[bb, tb, tb2, blen]`: one lane an event: the line before the
-  data (printable, no `data` field), `data: `, the JSON value by `json_val`, an empty line; at the
-  end of the list the position is `blen`. Its contract (`sseC`) gives the body from `pos` as events
-  (`eventEnc`), so (`responseView_events`) the view of the whole body is the array of the events'
-  values, held by the list cells.
+* `sse_ev` on `(cell, pos)`, carried `[bb, cb, tb, tb2, blen]`: one lane an event: its lines before
+  the data (`respStep` from state `6` back to `6`: printable lines, none a `data` field), `data: `,
+  the data value as the provider wrote it, lexed by `json_lex` into `cb` exactly where `json_val`
+  reads the node's value, and an empty line; at the end of the list the position is `blen`. Its
+  contract (`sseC`) gives the body from `pos` as events (`eventEnc`, `EventOk`), so
+  (`responseView_events`) the view of the whole body is the array of the events' values, held by
+  the list cells.
 * `resp_body` on `(adv, pub)`, carried `[tb, tb2]`: reads the body's cells from the advice at
-  `adv`, checks the events, then each reveal (`Rev`): `first` by `first_at` against a run of bytes
+  `adv` (`(body stream, length)`, `(event list, canonical stream)`), checks the events, then each reveal (`Rev`): `first` by `first_at` against a run of bytes
   the cell `pub + i` names, `text` by `text_at` into a text stream the advice names, whose
   commitment (`val_commit`, under the salt the advice names) must be the four words the cell
   `pub + i` points to. Its contract (`bodyC`): the body's view is an array `xs` of values with
@@ -36,178 +39,105 @@ open PanZk.WitnessedCall.Text
 
 set_option autoImplicit false
 
-/-! ## 1. The line before an event's data -/
-
-/-- The line of `pl` bytes at `pos` before an event's data (none when `pl = 0`): the mask of
-"printable, not starting with `d`, ended by LF", and where the data line starts. -/
-def preW (tx : TextIds) (bb tb pos pl : W .u64) : SemM (W .mask × W .u64) := do
-  let hasPre ← neZeroW pl
-  let b0 ← byteAtW bb pos
-  let c100 ← constW 100#64
-  let isD ← eqW b0 c100
-  let notD ← notW isD
-  let okPre ← scanOkW tx bb tb pos pl 14
-  let p1 ← addW pos pl
-  let okLf ← mW bb p1 [10]
-  let p2 ← addKW p1 1#64
-  let p ← muxW hasPre p2 pos
-  let o0 ← andW notD okPre
-  let o1 ← andW o0 okLf
-  let nHas ← notW hasPre
-  let ok ← orW nHas o1
-  pure (ok, p)
-
-theorem bwp_preW {book : SemBook} {C : BookContracts book} {mem : Heap} {sponge : SpongeRel}
-    {V : Nat → BitVec 64} {g : W .mask} {n : Nat} {es : ESt} (tx : TextIds) (htx : tx.part < 2 ^ 64)
-    (hCp : C tx.part = partC) {bb tb pos pl : W .u64}
-    (hb : bb.id < n) (ht : tb.id < n) (hp : pos.id < n) (hl : pl.id < n)
-    (htab : TableOk mem (V tb.id)) :
-    SemBWP mem sponge (ContractCallOk C mem) V g true n es (preW tx bb tb pos pl) (fun o n' _ =>
-      n < n' ∧ o.1.id < n' ∧ o.2.id < n' ∧
-      ((V pos.id).toNat < 2 ^ 60 → (V pl.id).toNat < 2 ^ 60 → (V o.1.id).getLsbD 0 = true →
-        ∃ pre, PreOk pre ∧ (V pos.id).toNat ≤ (V o.2.id).toNat ∧ (V o.2.id).toNat < 2 ^ 61 ∧
-          streamBytes mem (V bb.id) (V pos.id).toNat ((V o.2.id).toNat - (V pos.id).toNat) =
-            (if pre = [] then [] else pre ++ [10]))) := by
-  unfold preW
-  refine (SemBWP.of_semWP (wp_neZeroW hl)).step ?_
-  intro hasPre n1 _ _ ⟨hn1, hhasPre, _, hhasPrev⟩
-  refine (bwp_byteAtW (by omega) (by omega)).step ?_
-  intro b0 n2 _ _ ⟨hn2, hb0, hb0v⟩
-  refine (SemBWP.of_semWP (wp_constW _)).step ?_
-  intro c100 n3 _ _ ⟨hn3, hc100, _, hc100v⟩
-  refine (SemBWP.of_semWP (wp_eqW (by omega) (by omega))).step ?_
-  intro isD n4 _ _ ⟨hn4, hisD, _, hisDv⟩
-  refine (SemBWP.of_semWP (wp_notW (by omega))).step ?_
-  intro notD n5 _ _ ⟨hn5, hnotD, _, hnotDv⟩
-  refine (bwp_scanOkW tx htx hCp strScanStep strScanStep_lt 14 (by decide) (by omega) (by omega)
-    (by omega) (by omega) htab).step ?_
-  intro okPre n6 _ _ ⟨hn6, hokPre, hokPrev⟩
-  refine (SemBWP.of_semWP (wp_addW (by omega) (by omega))).step ?_
-  intro p1 n7 _ _ ⟨hn7, hp1, _, hp1v⟩
-  refine (bwp_mW' [10] (by omega) (by omega) (by decide)).step ?_
-  intro okLf n8 _ _ ⟨hn8, hokLf, hokLfv⟩
-  refine (SemBWP.of_semWP (wp_addKW (by omega))).step ?_
-  intro p2 n9 _ _ ⟨hn9, hp2, _, hp2v⟩
-  refine (SemBWP.of_semWP (wp_muxW (by omega) (by omega) (by omega))).step ?_
-  intro p n10 _ _ ⟨hn10, hpp, _, hpv⟩
-  refine (SemBWP.of_semWP (wp_andW (by omega) (by omega))).step ?_
-  intro o0 n11 _ _ ⟨hn11, ho0, _, ho0v⟩
-  refine (SemBWP.of_semWP (wp_andW (by omega) (by omega))).step ?_
-  intro o1 n12 _ _ ⟨hn12, ho1, _, ho1v⟩
-  refine (SemBWP.of_semWP (wp_notW (by omega))).step ?_
-  intro nHas n13 _ _ ⟨hn13, hnHas, _, hnHasv⟩
-  refine (SemBWP.of_semWP (wp_orW (by omega) (by omega))).step ?_
-  intro ok n14 _ _ ⟨hn14, hok, _, hokv⟩
-  refine SemBWP.pure (fun _ _ _ => ⟨by omega, by show ok.id < _; omega, by show p.id < _; omega,
-    fun hpos hpl hbit => ?_⟩)
-  change (V ok.id).getLsbD 0 = true at hbit
-  show ∃ pre, PreOk pre ∧ (V pos.id).toNat ≤ (V p.id).toNat ∧ (V p.id).toNat < 2 ^ 61 ∧
-    streamBytes mem (V bb.id) (V pos.id).toNat ((V p.id).toNat - (V pos.id).toNat) =
-      (if pre = [] then [] else pre ++ [10])
-  have hhb : (V hasPre.id).getLsbD 0 = decide (V pl.id ≠ 0#64) := by rw [hhasPrev, maskOf_getLsbD_zero]
-  by_cases hz : V pl.id = 0#64
-  · have hpE : V p.id = V pos.id := by rw [hpv, iteF (by rw [hhb]; simp [hz])]
-    refine ⟨[], ⟨rfl, by simp⟩, by rw [hpE]; exact Nat.le_refl _, by rw [hpE]; omega, ?_⟩
-    rw [hpE, Nat.sub_self]; rfl
-  · have hht : (V hasPre.id).getLsbD 0 = true := by rw [hhb]; simpa using hz
-    obtain ⟨m, hm⟩ : ∃ m, (V pl.id).toNat = m + 1 := ⟨(V pl.id).toNat - 1, by
-      have hn : (V pl.id).toNat ≠ 0 := fun h0 => hz (BitVec.eq_of_toNat_eq (by rw [h0]; rfl))
-      omega⟩
-    have hp1N : (V p1.id).toNat = (V pos.id).toNat + (m + 1) := by
-      rw [hp1v, toNat_add_lt _ _ (by omega), hm]
-    have hpN : (V p.id).toNat = (V pos.id).toNat + (m + 1) + 1 := by
-      rw [hpv, iteT hht, hp2v]; rw [← hp1N]; exact toNat_addK _ 1 (by omega)
-    rw [hokv, BitVec.getLsbD_or, hnHasv, not_bit, hht, ho1v, BitVec.getLsbD_and, ho0v, BitVec.getLsbD_and,
-      hnotDv, not_bit, hisDv, maskOf_getLsbD_zero] at hbit
-    simp only [Bool.not_true, Bool.false_or, Bool.and_eq_true, Bool.not_eq_true', decide_eq_false_iff_not]
-      at hbit
-    obtain ⟨⟨hnd, hpr⟩, hlf⟩ := hbit
-    rw [hokPrev (by omega)] at hpr
-    have hrun := of_decide_eq_true hpr
-    rw [hokLfv (by simp only [List.length_cons, List.length_nil]; omega), hp1N] at hlf
-    have hlf' := of_decide_eq_true hlf
-    simp only [List.length_cons, List.length_nil] at hlf'
-    rw [hm] at hrun
-    obtain ⟨pre, hpre⟩ : ∃ pre, pre = streamBytes mem (V bb.id) (V pos.id).toNat (m + 1) := ⟨_, rfl⟩
-    rw [← hpre] at hrun
-    have hall := (strScan_header_iff pre).mp hrun
-    have hne : pre ≠ [] := by
-      intro h; have := congrArg List.length h; rw [hpre, streamBytes_length] at this; simp at this
-    have hhead : pre.head? ≠ some 100 := by
-      rw [hpre, streamBytes_succ]
-      simp only [List.head?_cons, ne_eq, Option.some.injEq]
-      intro h
-      apply hnd
-      rw [hb0v, hc100v, h]
-    refine ⟨pre, ⟨List.all_eq_true.mpr (fun x hx => by simp [isPrint, hall x hx]), hhead⟩, by omega,
-      by omega, ?_⟩
-    rw [iteF hne, hpN, show (V pos.id).toNat + (m + 1) + 1 - (V pos.id).toNat = (m + 1) + 1 by omega,
-      streamBytes_add, ← hpre, hlf']
-
-/-! ## 2. The events -/
+/-! ## 1. The events -/
 
 /-- `data: `. -/
 def dataBytes : List Nat := [100, 97, 116, 97, 58, 32]
 
 theorem toJList_cons (v : JVal) (vs : List JVal) : toJList (v :: vs) = .cons v (toJList vs) := rfl
 
-def sseProg (tx : TextIds) (js : JsonIds) (id : Nat) : SemM (W .u64) := do
+/-- A region with five carried inputs, read through its words. -/
+theorem region5 (book : SemBook) (sponge : SpongeRel) (C : BookContracts book) (id : Nat) (name : String)
+    (prog : SemM (W .u64))
+    (h : ∀ (mem : Heap) (a0 a1 c0 c1 c2 c3 c4 : BitVec 64) (V : Nat → BitVec 64) (es : ESt),
+      V 0 = a0 → V 1 = a1 → V 2 = c0 → V 3 = c1 → V 4 = c2 → V 5 = c3 → V 6 = c4 →
+      SemBWP mem sponge (ContractCallOk C mem) V ⟨7⟩ true 8 es prog
+        (fun retW _ _ => C id mem a0 a1 [c0, c1, c2, c3, c4] (V retW.id))) :
+    RegionSatisfiesContract book sponge C (SemM.regionC id name 1 5 prog) := by
+  refine regionSatisfiesContract_of_bwp book sponge C id name 1 5 prog ?_
+  intro mem a0 a1 cs hcs V es₁ h0 h1 hvc
+  obtain ⟨c0, c1, c2, c3, c4, rfl⟩ : ∃ c0 c1 c2 c3 c4, cs = [c0, c1, c2, c3, c4] := by
+    match cs, hcs with
+    | [a, b, c, d, e], _ => exact ⟨a, b, c, d, e, rfl⟩
+  exact h mem a0 a1 c0 c1 c2 c3 c4 V es₁ h0 h1 (hvc 0 (by decide)) (hvc 1 (by decide)) (hvc 2 (by decide))
+    (hvc 3 (by decide)) (hvc 4 (by decide))
+
+/-- One event at `pos` of the body stream `bb`, its list cell `c` (`(node, next)`, then
+`(lines length, data length)`): the lines before the data (`respStep` from state `6` back to `6`),
+`data: `, the data value `[rp, re)` lexed by `json_lex` into the canonical stream `cb` from the
+node's start to the end `json_val` reads the node's value to, and the empty line; then the next
+event. -/
+def sseProg (tx : TextIds) (js : JsonIds) (lexId id : Nat) : SemM (W .u64) := do
   let c ← arg0W
   let pos ← arg1W
   let bb ← carryInW 0
-  let tb ← carryInW 1
-  let tb2 ← carryInW 2
-  let blen ← carryInW 3
+  let cb ← carryInW 1
+  let tb ← carryInW 2
+  let tb2 ← carryInW 3
+  let blen ← carryInW 4
   let l ← constW limit
   requireLtW pos l
   let cell ← consReadW c.toConsPtr
   let c1 ← addKW c 1#64
-  let pre ← consReadW c1.toConsPtr
+  let lens ← consReadW c1.toConsPtr
   let isNil ← isZeroW cell.1
   let atEnd ← eqW pos blen
-  let preSmall ← ltW pre.1 l
-  let pp ← preW tx bb tb pos pre.1
-  let okData ← mW bb pp.2 dataBytes
-  let e0 ← andW preSmall pp.1
-  let evOk ← andW e0 okData
+  let plSmall ← ltW lens.1 l
+  let dlSmall ← ltW lens.2 l
+  let okPre ← scanOkW tx bb tb2 pos lens.1 6
+  let p ← addW pos lens.1
+  let okData ← mW bb p dataBytes
+  let rp ← addKW p 6#64
+  let re ← addW rp lens.2
+  let okEnd ← mW bb re [10, 10]
+  let e0 ← andW plSmall dlSmall
+  let e1 ← andW e0 okPre
+  let e2 ← andW e1 okData
+  let evOk ← andW e2 okEnd
   let ok ← muxW isNil atEnd evOk
   requireW ok
-  let vp ← addKW pp.2 6#64
-  let vid ← constW (BitVec.ofNat 64 js.val)
   let cons ← notW isNil
-  let e ← withGuard cons (callW vid cell.1 vp [bb, tb, tb2])
-  let okEnd ← mW bb e [10, 10]
-  let fin ← orW isNil okEnd
+  let node ← consReadW cell.1.toConsPtr
+  let vid ← constW (BitVec.ofNat 64 js.val)
+  let ve ← withGuard cons (callW vid cell.1 node.1 [cb, tb, tb2])
+  let lid ← constW (BitVec.ofNat 64 lexId)
+  let z ← constW 0#64
+  let le ← withGuard cons (callW lid rp node.1 [bb, cb, re, z, z, z, z, z, z])
+  let same ← eqW le ve
+  let fin ← orW isNil same
   requireW fin
-  let e2 ← addKW e 2#64
+  let e3 ← addKW re 2#64
   let sid ← constW (BitVec.ofNat 64 id)
-  let r ← withGuard cons (callW sid cell.2 e2 [bb, tb, tb2, blen])
+  let r ← withGuard cons (callW sid cell.2 e3 [bb, cb, tb, tb2, blen])
   muxW isNil pos r
 
-def sseSrc (tx : TextIds) (js : JsonIds) (id : Nat) : SemSrc :=
-  SemM.regionC id "sse_ev" 1 4 (sseProg tx js id)
+def sseSrc (tx : TextIds) (js : JsonIds) (lexId id : Nat) : SemSrc :=
+  SemM.regionC id "sse_ev" 1 5 (sseProg tx js lexId id)
 
-/-- `sse_ev` on `(cell, pos)`, carried `[bb, tb, tb2, blen]`: the body from `pos` is the events
-the list cells hold. -/
+/-- `sse_ev` on `(cell, pos)`, carried `[bb, cb, tb, tb2, blen]`: the body from `pos` is events
+(`EventOk`) whose values the list cells hold, their parse trees over the canonical stream `cb`. -/
 def sseC : RegionContract
-  | mem, c, pos, [bb, tb, tb2, blen], _ =>
+  | mem, c, pos, [bb, cb, tb, tb2, blen], _ =>
     TableOk mem tb → TableFor respStep mem tb2 →
-      ∃ evs : List (Bytes × JVal), LTree mem bb (toJList (evs.map (·.2))) c ∧ (∀ e ∈ evs, PreOk e.1) ∧
+      ∃ evs : List Event, LTree mem cb (toJList (evs.map (·.val))) c ∧ (∀ e ∈ evs, EventOk e) ∧
         pos.toNat ≤ blen.toNat ∧
         streamBytes mem bb pos.toNat (blen.toNat - pos.toNat) = evs.flatMap eventEnc
   | _, _, _, _, _ => True
 
+theorem lexDec_zero : lexDec 0#64 0#64 0#64 0#64 0#64 0#64 = .out false false := by decide
+
 theorem sse_satisfies (book : SemBook) (tx : TextIds) (htx : tx.part < 2 ^ 64) (js : JsonIds)
-    (hjs : js.Small) (id : Nat) (hid : id < 2 ^ 64) (C : BookContracts book) (hCp : C tx.part = partC)
-    (hCv : C js.val = valC) (hC : C id = sseC) (sponge : SpongeRel) :
-    RegionSatisfiesContract book sponge C (sseSrc tx js id) := by
-  refine region4 book sponge C id "sse_ev" (sseProg tx js id) ?_
-  intro mem a0 a1 bb tb tb2 blen V es h0 h1 h2 h3 h4 h5
+    (hjs : js.Small) (lexId : Nat) (hlex : lexId < 2 ^ 64) (id : Nat) (hid : id < 2 ^ 64)
+    (C : BookContracts book) (hCp : C tx.part = partC) (hCv : C js.val = valC) (hCl : C lexId = lexC)
+    (hC : C id = sseC) (sponge : SpongeRel) :
+    RegionSatisfiesContract book sponge C (sseSrc tx js lexId id) := by
+  refine region5 book sponge C id "sse_ev" (sseProg tx js lexId id) ?_
+  intro mem a0 a1 bb cb tb tb2 blen V es h0 h1 h2 h3 h4 h5 h6
   simp only [sseProg, arg0W, arg1W, carryInW]
-  rw [sem_pure_bind, sem_pure_bind, sem_pure_bind, sem_pure_bind, sem_pure_bind, sem_pure_bind]
+  rw [sem_pure_bind, sem_pure_bind, sem_pure_bind, sem_pure_bind, sem_pure_bind, sem_pure_bind, sem_pure_bind]
   simp only [Nat.reduceAdd, hC]
-  refine (Classical.em (TableOk mem tb)).elim (fun htab => ?_)
-    (fun hn => ⟨fun _ _ _ _ _ _ => fun h _ => absurd h hn⟩)
+  refine (Classical.em (TableOk mem tb ∧ TableFor respStep mem tb2)).elim (fun ⟨htab, htab2⟩ => ?_)
+    (fun hn => ⟨fun _ _ _ _ _ _ => fun h h' => absurd ⟨h, h'⟩ hn⟩)
   refine (SemBWP.of_semWP (wp_constW _)).step ?_
   intro l n1 _ _ ⟨hn1, hl, _, hlv⟩
   refine (SemBWP.of_semWP (wp_requireLtW (by dsimp only; omega) (by omega))).step ?_
@@ -221,115 +151,166 @@ theorem sse_satisfies (book : SemBook) (tx : TextIds) (htx : tx.part < 2 ^ 64) (
   change V cell.2.id = (mem (V 0)).2 at hc1v
   rw [h0] at hc0v hc1v
   refine (SemBWP.of_semWP (wp_addKW (by dsimp only; omega))).step ?_
-  intro c1 n4 _ _ ⟨hn4, hc1id, _, _⟩
+  intro c1 n4 _ _ ⟨hn4, hc1id, _, hc1wv⟩
   refine (bwp_consReadW (p := c1.toConsPtr) (by exact hc1id)).step ?_
-  intro pre n5 _ _ ⟨hn5, hpre0, hpre1, _, _⟩
+  intro lens n5 _ _ ⟨hn5, hlens0, hlens1, hlensT, _⟩
+  obtain ⟨hl0v, hl1v⟩ := hlensT rfl
+  change V lens.1.id = (mem (V c1.id)).1 at hl0v
+  change V lens.2.id = (mem (V c1.id)).2 at hl1v
+  rw [hc1wv, h0] at hl0v hl1v
   refine (SemBWP.of_semWP (wp_isZeroW (by omega))).step ?_
   intro isNil n6 _ _ ⟨hn6, hisNil, _, hisNilv⟩
   refine (SemBWP.of_semWP (wp_eqW (by dsimp only; omega) (by dsimp only; omega))).step ?_
   intro atEnd n7 _ _ ⟨hn7, hatEnd, _, hatEndv⟩
   refine (SemBWP.of_semWP (wp_ltW (by omega) (by omega))).step ?_
-  intro preSmall n8 _ _ ⟨hn8, hpreSmall, _, hpreSmallv⟩
-  refine (bwp_preW tx htx hCp (by dsimp only; omega) (by dsimp only; omega) (by dsimp only; omega)
-    (by omega) (by simpa [h3] using htab)).step ?_
-  intro pp n9 _ _ ⟨hn9, hpp1, hpp2, hppf⟩
+  intro plSmall n8 _ _ ⟨hn8, hplSmall, _, hplSmallv⟩
+  refine (SemBWP.of_semWP (wp_ltW (by omega) (by omega))).step ?_
+  intro dlSmall n9 _ _ ⟨hn9, hdlSmall, _, hdlSmallv⟩
+  refine (bwp_scanOkW tx htx hCp respStep respStep_lt 6 (by decide) (by dsimp only; omega)
+    (by dsimp only; omega) (by dsimp only; omega) (by omega) (by simpa [h5] using htab2)).step ?_
+  intro okPre n10 _ _ ⟨hn10, hokPre, hokPrev⟩
+  refine (SemBWP.of_semWP (wp_addW (by dsimp only; omega) (by omega))).step ?_
+  intro p n11 _ _ ⟨hn11, hp, _, hpv⟩
   refine (bwp_mW' dataBytes (by dsimp only; omega) (by omega) (by decide)).step ?_
-  intro okData n10 _ _ ⟨hn10, hokData, hokDatav⟩
-  refine (SemBWP.of_semWP (wp_andW (by omega) (by omega))).step ?_
-  intro e0 n11 _ _ ⟨hn11, he0, _, he0v⟩
-  refine (SemBWP.of_semWP (wp_andW (by omega) (by omega))).step ?_
-  intro evOk n12 _ _ ⟨hn12, hevOk, _, hevOkv⟩
-  refine (SemBWP.of_semWP (wp_muxW (by omega) (by omega) (by omega))).step ?_
-  intro ok n13 _ _ ⟨hn13, hok, _, hokv⟩
-  refine (SemBWP.of_semWP (wp_requireW (by omega))).step ?_
-  intro _ n14 _ _ ⟨hn14, _, hreq⟩
+  intro okData n12 _ _ ⟨hn12, hokData, hokDatav⟩
   refine (SemBWP.of_semWP (wp_addKW (by omega))).step ?_
-  intro vp n15 _ _ ⟨hn15, hvp, _, hvpv⟩
-  refine (SemBWP.of_semWP (wp_constW _)).step ?_
-  intro vid n16 _ _ ⟨hn16, hvid, _, hvidv⟩
+  intro rp n13 _ _ ⟨hn13, hrp, _, hrpv⟩
+  refine (SemBWP.of_semWP (wp_addW (by omega) (by omega))).step ?_
+  intro re n14 _ _ ⟨hn14, hre, _, hrev⟩
+  refine (bwp_mW' [10, 10] (by dsimp only; omega) (by omega) (by decide)).step ?_
+  intro okEnd n15 _ _ ⟨hn15, hokEnd, hokEndv⟩
+  refine (SemBWP.of_semWP (wp_andW (by omega) (by omega))).step ?_
+  intro e0 n16 _ _ ⟨hn16, he0, _, he0v⟩
+  refine (SemBWP.of_semWP (wp_andW (by omega) (by omega))).step ?_
+  intro e1 n17 _ _ ⟨hn17, he1, _, he1v⟩
+  refine (SemBWP.of_semWP (wp_andW (by omega) (by omega))).step ?_
+  intro e2 n18 _ _ ⟨hn18, he2, _, he2v⟩
+  refine (SemBWP.of_semWP (wp_andW (by omega) (by omega))).step ?_
+  intro evOk n19 _ _ ⟨hn19, hevOk, _, hevOkv⟩
+  refine (SemBWP.of_semWP (wp_muxW (by omega) (by omega) (by omega))).step ?_
+  intro ok n20 _ _ ⟨hn20, hok, _, hokv⟩
+  refine (SemBWP.of_semWP (wp_requireW (by omega))).step ?_
+  intro _ n21 _ _ ⟨hn21, _, hreq⟩
   refine (SemBWP.of_semWP (wp_notW (by omega))).step ?_
-  intro cons n17 _ _ ⟨hn17, hcons, _, hconsv⟩
+  intro cons n22 _ _ ⟨hn22, hcons, _, hconsv⟩
+  refine (bwp_consReadW (p := cell.1.toConsPtr) (by show cell.1.id < _; omega)).step ?_
+  intro node n23 _ _ ⟨hn23, hnode0, hnode1, hnodeT, _⟩
+  obtain ⟨hnd0v, hnd1v⟩ := hnodeT rfl
+  change V node.1.id = (mem (V cell.1.id)).1 at hnd0v
+  rw [hc0v] at hnd0v
+  refine (SemBWP.of_semWP (wp_constW _)).step ?_
+  intro vid n24 _ _ ⟨hn24, hvid, _, hvidv⟩
   refine bwp_guardCall (by omega) (by omega) (by omega) (by omega) (by
     intro w hw; simp only [List.mem_cons, List.not_mem_nil, or_false] at hw
     rcases hw with rfl | rfl | rfl <;> (dsimp only; omega)) ?_
-  intro e n18 _ hn18 he hvT _
-  refine (bwp_mW' [10, 10] (by dsimp only; omega) (by omega) (by decide)).step ?_
-  intro okEnd n19 _ _ ⟨hn19, hokEnd, hokEndv⟩
-  refine (SemBWP.of_semWP (wp_orW (by omega) (by omega))).step ?_
-  intro fin n20 _ _ ⟨hn20, hfin, _, hfinv⟩
-  refine (SemBWP.of_semWP (wp_requireW (by omega))).step ?_
-  intro _ n21 _ _ ⟨hn21, _, hreqf⟩
-  refine (SemBWP.of_semWP (wp_addKW (by omega))).step ?_
-  intro e2 n22 _ _ ⟨hn22, he2, _, he2v⟩
+  intro ve n25 _ hn25 hve hveT _
   refine (SemBWP.of_semWP (wp_constW _)).step ?_
-  intro sid n23 _ _ ⟨hn23, hsid, _, hsidv⟩
+  intro lid n26 _ _ ⟨hn26, hlid, _, hlidv⟩
+  refine (SemBWP.of_semWP (wp_constW _)).step ?_
+  intro z n27 _ _ ⟨hn27, hz, _, hzv⟩
   refine bwp_guardCall (by omega) (by omega) (by omega) (by omega) (by
     intro w hw; simp only [List.mem_cons, List.not_mem_nil, or_false] at hw
-    rcases hw with rfl | rfl | rfl | rfl <;> (dsimp only; omega)) ?_
-  intro r n24 _ hn24 hr hrT _
+    rcases hw with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> first | omega | (dsimp only; omega)) ?_
+  intro le n28 _ hn28 hle hleT _
+  refine (SemBWP.of_semWP (wp_eqW (by omega) (by omega))).step ?_
+  intro same n29 _ _ ⟨hn29, hsame, _, hsamev⟩
+  refine (SemBWP.of_semWP (wp_orW (by omega) (by omega))).step ?_
+  intro fin n30 _ _ ⟨hn30, hfin, _, hfinv⟩
+  refine (SemBWP.of_semWP (wp_requireW (by omega))).step ?_
+  intro _ n31 _ _ ⟨hn31, _, hreqf⟩
+  refine (SemBWP.of_semWP (wp_addKW (by omega))).step ?_
+  intro e3 n32 _ _ ⟨hn32, he3, _, he3v⟩
+  refine (SemBWP.of_semWP (wp_constW _)).step ?_
+  intro sid n33 _ _ ⟨hn33, hsid, _, hsidv⟩
+  refine bwp_guardCall (by omega) (by omega) (by omega) (by omega) (by
+    intro w hw; simp only [List.mem_cons, List.not_mem_nil, or_false] at hw
+    rcases hw with rfl | rfl | rfl | rfl | rfl <;> (dsimp only; omega)) ?_
+  intro r n34 _ hn34 hr hrT _
   refine (SemBWP.of_semWP (wp_muxW (by omega) (by dsimp only; omega) (by omega))).weaken ?_
-  intro ret n25 _ _ ⟨_, _, _, _⟩
+  intro ret n35 _ _ ⟨_, _, _, hretv⟩
   -- the contract
-  intro _ htab2
-  simp only [h1, h2, h5] at hatEndv hppf hokDatav hokEndv
+  intro _ _
+  simp only [h1, h2, h6] at hatEndv hokPrev hpv hokDatav hokEndv hretv
   have hnilb : (V isNil.id).getLsbD 0 = decide ((mem a0).1 = 0#64) := by
     rw [hisNilv, maskOf_getLsbD_zero, hc0v]
   have hokb := hreq rfl
   rw [hokv] at hokb
-  by_cases hz : (mem a0).1 = 0#64
-  · rw [iteT (by rw [hnilb]; simpa using hz), hatEndv, maskOf_getLsbD_zero] at hokb
+  by_cases hz0 : (mem a0).1 = 0#64
+  · rw [iteT (by rw [hnilb]; simpa using hz0), hatEndv, maskOf_getLsbD_zero] at hokb
     have hend : a1 = blen := of_decide_eq_true hokb
-    refine ⟨[], by unfold LTree; exact hz, fun _ h => by simp at h, by rw [hend]; exact Nat.le_refl _, ?_⟩
+    refine ⟨[], by unfold LTree; exact hz0, fun _ h => by simp at h, by rw [hend]; exact Nat.le_refl _, ?_⟩
     rw [hend, Nat.sub_self]; rfl
-  · have hnb : (V isNil.id).getLsbD 0 = false := by rw [hnilb]; simpa using hz
+  · have hnb : (V isNil.id).getLsbD 0 = false := by rw [hnilb]; simpa using hz0
     have hcb : (V cons.id).getLsbD 0 = true := by rw [hconsv, not_bit, hnb]; rfl
-    rw [iteF (by rw [hnb]; decide), hevOkv, BitVec.getLsbD_and, he0v, BitVec.getLsbD_and, hpreSmallv,
+    rw [iteF (by rw [hnb]; decide), hevOkv, BitVec.getLsbD_and, he2v, BitVec.getLsbD_and, he1v,
+      BitVec.getLsbD_and, he0v, BitVec.getLsbD_and, hplSmallv, hdlSmallv, maskOf_getLsbD_zero,
       maskOf_getLsbD_zero] at hokb
     simp only [Bool.and_eq_true, decide_eq_true_eq] at hokb
-    obtain ⟨⟨hps, hppb⟩, hdb⟩ := hokb
-    rw [hlv, limit_toNat] at hps
-    obtain ⟨prel, hpreok, hpP, hP61, hpreb⟩ := hppf hpos hps hppb
-    obtain ⟨P, hP⟩ : ∃ P, P = (V pp.2.id).toNat := ⟨_, rfl⟩
-    rw [← hP] at hpP hP61 hpreb hokDatav
-    have hdata : streamBytes mem bb P 6 = dataBytes := by
-      rw [hokDatav (by simp only [dataBytes, List.length_cons, List.length_nil]; omega)] at hdb
+    obtain ⟨⟨⟨⟨hpl, hdl⟩, hpre⟩, hdb⟩, heb⟩ := hokb
+    rw [hlv, limit_toNat, hl0v] at hpl
+    rw [hlv, limit_toNat, hl1v] at hdl
+    obtain ⟨PL, hPL⟩ : ∃ PL, PL = (mem (a0 + 1#64)).1.toNat := ⟨_, rfl⟩
+    obtain ⟨DL, hDL⟩ : ∃ DL, DL = (mem (a0 + 1#64)).2.toNat := ⟨_, rfl⟩
+    rw [← hPL] at hpl
+    rw [← hDL] at hdl
+    replace hpl : PL < 2 ^ 60 := hpl
+    replace hdl : DL < 2 ^ 60 := hdl
+    -- the lines before the data
+    rw [hokPrev (by rw [hl0v, ← hPL]; omega), hl0v, ← hPL] at hpre
+    obtain ⟨ls, hls, hblock⟩ := respRun_pre _ (of_decide_eq_true hpre)
+    -- `data: ` and the end of the event
+    have hpN : (V p.id).toNat = a1.toNat + PL := by
+      rw [hpv, toNat_add_lt _ _ (by rw [hl0v, ← hPL]; omega), hl0v, hPL]
+    have hdata : streamBytes mem bb (a1.toNat + PL) 6 = dataBytes := by
+      rw [hokDatav (by rw [hpN]; simp only [dataBytes, List.length_cons, List.length_nil]; omega), hpN] at hdb
       exact of_decide_eq_true hdb
-    have hvpN : (V vp.id).toNat = P + 6 := by rw [hvpv, hP]; exact toNat_addK _ 6 (by omega)
-    have hv := hvT hcb
+    have hrpN : (V rp.id).toNat = a1.toNat + PL + 6 := by rw [hrpv, toNat_addK _ 6 (by rw [hpN]; omega), hpN]
+    have hreN : (V re.id).toNat = a1.toNat + PL + 6 + DL := by
+      rw [hrev, toNat_add_lt _ _ (by rw [hrpN, hl1v, ← hDL]; omega), hrpN, hl1v, hDL]
+    have hend : streamBytes mem bb (a1.toNat + PL + 6 + DL) 2 = [10, 10] := by
+      rw [hokEndv (by rw [hreN]; simp only [List.length_cons, List.length_nil]; omega), hreN] at heb
+      exact of_decide_eq_true heb
+    -- the value
+    have hv := hveT hcb
     simp only [hvidv, toNat_ofNat_lt _ (show js.val < 2 ^ 64 by have := hjs.1; omega), hCv, valC,
-      List.map_cons, List.map_nil, h2, h3, h4] at hv
+      List.map_cons, List.map_nil, h3, h4, h5, hnd0v] at hv
     obtain ⟨v, hvt, hvm⟩ := hv htab htab2
-    obtain ⟨c', s, en, hm, _, hse, hen, hser⟩ := tree_ser mem bb v _ hvt
-    obtain ⟨rfl, rfl⟩ := Prod.mk.inj (hvm.symm.trans hm)
-    have hen' : (V e.id).toNat < 2 ^ 60 := hen
-    rw [hvpN] at hse hser
-    have hend : streamBytes mem bb (V e.id).toNat 2 = [10, 10] := by
-      have h := hreqf rfl
-      rw [hfinv, BitVec.getLsbD_or, hnb, Bool.false_or,
-        hokEndv (by simp only [List.length_cons, List.length_nil]; omega)] at h
-      exact of_decide_eq_true h
-    have he2N : (V e2.id).toNat = (V e.id).toNat + 2 := by rw [he2v]; exact toNat_addK _ 2 (by omega)
+    rw [hc0v] at hvm hvt
+    obtain ⟨c', s, en, hm, _, hse, hen, hser⟩ := tree_ser mem cb v _ hvt
+    obtain ⟨hs, he⟩ := Prod.mk.inj (hm.symm.trans hvm)
+    -- the lexer
+    have hlx := hleT hcb
+    simp only [hlidv, toNat_ofNat_lt _ hlex, hCl, lexC, List.map_cons, List.map_nil, h2, h3, hzv, hnd0v,
+      lexDec_zero, hrpN, hreN] at hlx
+    obtain ⟨_, _, hrun⟩ := hlx
+    have hsameb := hreqf rfl
+    rw [hfinv, BitVec.getLsbD_or, hnb, Bool.false_or, hsamev, maskOf_getLsbD_zero] at hsameb
+    have hlv' : V le.id = V ve.id := of_decide_eq_true hsameb
+    rw [hlv', ← he, ← hs, hser] at hrun
+    rw [show a1.toNat + PL + 6 + DL - (a1.toNat + PL + 6) = DL by omega] at hrun
+    obtain ⟨raw, hraw⟩ : ∃ raw, raw = streamBytes mem bb (a1.toNat + PL + 6) DL := ⟨_, rfl⟩
+    rw [← hraw] at hrun
+    have hjl := jsonLex_of_lexRun raw (ser v) hrun
+    -- the next events
+    have he3N : (V e3.id).toNat = a1.toNat + PL + 6 + DL + 2 := by
+      rw [he3v, toNat_addK _ 2 (by rw [hreN]; omega), hreN]
     have hc := hrT hcb
-    simp only [hsidv, toNat_ofNat_lt _ hid, hC, sseC, List.map_cons, List.map_nil, h2, h3, h4, h5, hc1v]
-      at hc
-    obtain ⟨evs, hlt, hpres, hle, hrest⟩ := hc htab htab2
-    rw [he2N] at hle hrest
-    refine ⟨(prel, v) :: evs, ?_, ?_, by omega, ?_⟩
+    simp only [hsidv, toNat_ofNat_lt _ hid, hC, sseC, List.map_cons, List.map_nil, h2, h3, h4, h5, h6, hc1v,
+      he3N] at hc
+    obtain ⟨evs, hlt, hoks, hle', hrest⟩ := hc htab htab2
+    refine ⟨⟨ls, raw, v⟩ :: evs, ?_, ?_, by omega, ?_⟩
     · simp only [List.map_cons, toJList_cons]
       unfold LTree
-      exact ⟨hz, by rw [← hc0v]; exact hvt, hlt⟩
+      exact ⟨hz0, hvt, hlt⟩
     · intro e' he'
       simp only [List.mem_cons] at he'
       rcases he' with rfl | he'
-      · exact hpreok
-      · exact hpres e' he'
-    · rw [show blen.toNat - a1.toNat = (P - a1.toNat) + (6 + (((V e.id).toNat - (P + 6)) +
-          (2 + (blen.toNat - ((V e.id).toNat + 2))))) by omega,
-        streamBytes_add mem bb a1.toNat (P - a1.toNat), hpreb, show a1.toNat + (P - a1.toNat) = P by omega,
-        streamBytes_add mem bb P 6, hdata, streamBytes_add mem bb (P + 6), hser,
-        show P + 6 + ((V e.id).toNat - (P + 6)) = (V e.id).toNat by omega,
-        streamBytes_add mem bb (V e.id).toNat 2, hend, hrest, List.flatMap_cons]
-      simp [eventEnc, dataPrefix, dataBytes]
+      · exact ⟨hls, hrun.1, hrun.2.1, hjl⟩
+      · exact hoks e' he'
+    · rw [show blen.toNat - a1.toNat = PL + (6 + (DL + (2 + (blen.toNat - (a1.toNat + PL + 6 + DL + 2))))) by
+          omega, streamBytes_add, streamBytes_add, streamBytes_add, streamBytes_add,
+        hdata, ← hraw, hend, hrest, List.flatMap_cons, hblock]
+      simp [eventEnc, dataPrefix, dataBytes, Nat.add_assoc]
 
 /-! ## 3. Reveals -/
 
@@ -545,8 +526,8 @@ def bodyProg (ids : BodyIds) (revs : List Rev) : SemM (W .u64) := do
   let c1 ← consReadW a1.toConsPtr
   let z ← constW 0#64
   let sid ← constW (BitVec.ofNat 64 ids.sse)
-  let _ ← callW sid c1.1 z [c0.1, tb, tb2, c0.2]
-  revealsW ids c0.1 c1.1 adv pub z 0 revs
+  let _ ← callW sid c1.1 z [c0.1, c1.2, tb, tb2, c0.2]
+  revealsW ids c1.2 c1.1 adv pub z 0 revs
   pure z
 
 def bodySrc (id : Nat) (ids : BodyIds) (revs : List Rev) : SemSrc :=
@@ -591,16 +572,17 @@ theorem body_satisfies (book : SemBook) (id : Nat) (ids : BodyIds) (hsse : ids.s
   simp only [h0] at ha1wv
   refine (bwp_consReadW (p := a1w.toConsPtr) (by exact ha1w)).step ?_
   intro c1 n3 _ _ ⟨hn3, hc10, hc11, hc1T, _⟩
-  obtain ⟨hc10v, _⟩ := hc1T rfl
+  obtain ⟨hc10v, hc11v⟩ := hc1T rfl
   change V c1.1.id = (mem (V a1w.id)).1 at hc10v
-  rw [ha1wv] at hc10v
+  change V c1.2.id = (mem (V a1w.id)).2 at hc11v
+  rw [ha1wv] at hc10v hc11v
   refine (SemBWP.of_semWP (wp_constW _)).step ?_
   intro z n4 _ _ ⟨hn4, hz, _, hzv⟩
   refine (SemBWP.of_semWP (wp_constW _)).step ?_
   intro sid n5 _ _ ⟨hn5, hsid, _, hsidv⟩
   refine (bwp_callW (by omega) (by omega) (by omega) (by
     intro w hw; simp only [List.mem_cons, List.not_mem_nil, or_false] at hw
-    rcases hw with rfl | rfl | rfl | rfl <;> first | omega | (dsimp only; omega))).step ?_
+    rcases hw with rfl | rfl | rfl | rfl | rfl <;> first | omega | (dsimp only; omega))).step ?_
   intro _ n6 _ _ ⟨hn6, _, hT, _⟩
   refine (bwp_revealsW ids hcm hCc hzv revs 0 _ _ hag (by omega) (by omega) (by dsimp only; omega)
     (by dsimp only; omega) (by omega)).step ?_
@@ -609,15 +591,15 @@ theorem body_satisfies (book : SemBook) (id : Nat) (ids : BodyIds) (hsse : ids.s
   intro htab htab2
   have hc := hT rfl rfl
   simp only [hsidv, toNat_ofNat_lt _ hsse, hCs, sseC, List.map_cons, List.map_nil, h2, h3, hc00v, hc01v,
-    hc10v, hzv] at hc
+    hc10v, hc11v, hzv] at hc
   obtain ⟨evs, hlt, hpre, _, hbytes⟩ := hc htab htab2
   simp only [show (0#64 : BitVec 64).toNat = 0 from rfl, Nat.sub_zero] at hbytes
   have hnum := ltree_numsOk mem _ _ _ hlt
-  have hnums : ∀ e ∈ evs, e.2.NumsOk := fun e he =>
-    numsOk_of_toJList _ hnum e.2 (List.mem_map.mpr ⟨e, he, rfl⟩)
-  refine ⟨toJList (evs.map (·.2)), hnum, ?_, ?_⟩
+  have hnums : ∀ e ∈ evs, e.val.NumsOk := fun e he =>
+    numsOk_of_toJList _ hnum e.val (List.mem_map.mpr ⟨e, he, rfl⟩)
+  refine ⟨toJList (evs.map (·.val)), hnum, ?_, ?_⟩
   · rw [hbytes]; exact responseView_events evs hpre hnums
-  · have h' := hrev _ (by rw [hc00v, hc10v]; exact hlt)
+  · have h' := hrev _ (by rw [hc11v, hc10v]; exact hlt)
     dsimp only at h'
     rw [h0, h1] at h'
     exact h'

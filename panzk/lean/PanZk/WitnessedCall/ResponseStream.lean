@@ -9,7 +9,9 @@ its chunks into the body, and the body's events with three reveals, `model` (the
 `delta.text` of the events, concatenated) committed. The string regions (`str_scan_part`,
 `str_scan_full`, `str_table`) and the value commitment (`val_commit`, `val_commit_block`) are the
 book's, shared with the request check; the call book (`CallBook.callBook`) places the others from
-id 14 (`callStreamIds`). -/
+id 14 (`callStreamIds`). Each event's data value is read as the provider wrote it: `json_lex` and
+`json_cp` (`ResponseLex`) rewrite it into the canonical stream the parse trees are checked
+against. -/
 
 namespace PanZk.WitnessedCall.Resp
 
@@ -45,7 +47,7 @@ theorem statusBytes_eq : ascii "HTTP/1.1 200 " = statusBytes := by decide +kerne
 
 /-- **Where the response regions sit in a book.** The string regions `tx` and the value
 commitment at `commit` (`val_commit`) and `commit + 1` (`val_commit_block`) are shared with the
-book's other checks; the response's own 27 regions take the ids `base .. base + 26`. -/
+book's other checks; the response's own 29 regions take the ids `base .. base + 28`. -/
 structure StreamIds where
   tx : TextIds
   commit : Nat
@@ -72,12 +74,15 @@ def bodyId : Nat := s.base + 23
 def hexId : Nat := s.base + 24
 def hdrId : Nat := s.base + 25
 def chunkId : Nat := s.base + 26
+/-- `json_lex` and `json_cp`, the event data's lexer. -/
+def lexId : Nat := s.base + 27
+def cpId : Nat := s.base + 28
 
 /-- `model` and `stop_reason` shown, the answer's text committed. -/
 def revs : List Rev := [.first s.firstModel s.fkModel, .first s.firstStop s.fkStop, .text s.textId s.fkText]
 
 /-- The ids fit the words they travel in. -/
-def Small : Prop := s.tx.Small ∧ s.commit + 1 < 2 ^ 64 ∧ s.base + 27 < 2 ^ 63
+def Small : Prop := s.tx.Small ∧ s.commit + 1 < 2 ^ 64 ∧ s.base + 29 < 2 ^ 63
 
 theorem keyPath_model : keyPath s.fkModel = pathModel := rfl
 theorem keyPath_stop : keyPath s.fkStop = pathStop := rfl
@@ -133,12 +138,12 @@ def StreamIds.srcs (s : StreamIds) : List SemSrc :=
   [entrySrc s, tableSrc s.table2 respStep,
     valSrc s.js, nullSrc s.js, trueSrc s.js, falseSrc s.js, numSrc s.tx s.js, strSrc s.tx s.js,
     arrSrc s.js, objSrc s.js, tailSrc s.js, membersSrc s.tx s.js,
-    sseSrc s.tx s.js s.body.sse, copySrc s.body.copy,
+    sseSrc s.tx s.js s.lexId s.body.sse, copySrc s.body.copy,
     findSrc (s.base + 14) kMessage, findSrc (s.base + 15) kModel, firstSrc s.firstModel s.body.copy s.fkModel,
     findSrc (s.base + 17) kDelta, findSrc (s.base + 18) kStop, firstSrc s.firstStop s.body.copy s.fkStop,
     findSrc (s.base + 20) kDelta, findSrc (s.base + 21) kText, textSrc s.textId s.body.copy s.fkText,
     bodySrc s.bodyId s.body s.revs, hexSrc s.hexId, hdrSrc s.tx s.hdrId,
-    chunkSrc s.tx s.hexId s.body.copy s.chunkId]
+    chunkSrc s.tx s.hexId s.body.copy s.chunkId, lexSrc s.cpId s.lexId, cpSrc s.cpId]
 
 /-- What a run of `resp_check` establishes, given the two tables: the plaintext at the advice is
 one whole HTTP/1.1 response with status 200 that `readResponse` reads, its body's view is an array
@@ -174,6 +179,8 @@ structure StreamIds.Agrees (s : StreamIds) (C : Nat → RegionContract) : Prop w
   hex : C s.hexId = hexC
   hdr : C s.hdrId = hdrC
   chunk : C s.chunkId = chunkC
+  lex : C s.lexId = lexC
+  cp : C s.cpId = cpC
 
 set_option maxRecDepth 8000 in
 /-- **`resp_check` satisfies `entryC`**, in any book whose contract table agrees with the

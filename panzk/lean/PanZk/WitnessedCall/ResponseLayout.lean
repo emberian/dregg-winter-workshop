@@ -12,9 +12,10 @@ lines. This file says which checked pieces make a response the readers accept, a
   are hexadecimal numbers, each chunk's data of that length) read as status `200`, those headers and
   the chunks' data, when the first `Transfer-Encoding` is `chunked` and no `Content-Length` is
   present.
-* `sseData_events`: events of an optional printable line that is no `data` field, a line
-  `data: ` followed by a serialized JSON value, and an empty line, read as those values'
-  serializations; `responseView_events`: the view of such a body is the array of the values. -/
+* `sseData_events`: events of printable lines that are no `data` field (`PreLine`), a line
+  `data: ` followed by a JSON text as the provider wrote it, and an empty line, read as those
+  texts; `responseView_events`: when the lexer rewrites each text to a value's canonical text
+  (`EventOk`), the view of such a body is the array of the values. -/
 
 namespace PanZk.WitnessedCall
 
@@ -210,88 +211,36 @@ theorem iteF' {α : Sort _} {c : Prop} [Decidable c] (h : ¬ c) (a b : α) : (if
 
 /-! ## Events -/
 
-theorem hexDigit_ge (n : Nat) : 48 ≤ hexDigit n := by unfold hexDigit; split <;> omega
+/-- A line before an event's data: not empty, printable, and not starting with `d` (so no `data`
+field: `event:`, `id:`, `retry:`, a comment). -/
+def PreLine (l : Bytes) : Prop := l ≠ [] ∧ l.all isPrint = true ∧ l.head? ≠ some 100
 
-theorem escByte_ge (b : Nat) : ∀ x ∈ escByte b, 32 ≤ x := by
-  have h1 := hexDigit_ge (b / 16)
-  have h2 := hexDigit_ge (b % 16)
-  intro x hx
-  unfold escByte at hx
-  repeat' (split at hx)
-  all_goals simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
-  all_goals omega
+/-- An event as it is sent: its lines before the data, the value of its `data: ` line as the
+provider wrote it, and the JSON value that text is. -/
+structure Event where
+  pre : List Bytes
+  raw : Bytes
+  val : JVal
 
-/-- No byte below `32`. -/
-def Ge32 (l : Bytes) : Prop := ∀ b ∈ l, 32 ≤ b
+/-- What the body check establishes of an event: its lines before the data are `PreLine`s, its data
+value has no line feed or carriage return, and the lexer rewrites it to `val`'s canonical text
+(`JsonRead.jsonLex`). -/
+def EventOk (e : Event) : Prop :=
+  (∀ l ∈ e.pre, PreLine l) ∧ 10 ∉ e.raw ∧ 13 ∉ e.raw ∧ jsonLex e.raw = some (ser e.val)
 
-theorem ge32_nil : Ge32 [] ↔ True := by simp [Ge32]
-theorem ge32_cons (x : Nat) (l : Bytes) : Ge32 (x :: l) ↔ 32 ≤ x ∧ Ge32 l := by simp [Ge32]
-theorem ge32_append (a b : Bytes) : Ge32 (a ++ b) ↔ Ge32 a ∧ Ge32 b := by
-  simp only [Ge32, List.mem_append]
-  exact ⟨fun h => ⟨fun x hx => h x (Or.inl hx), fun x hx => h x (Or.inr hx)⟩,
-    fun h x hx => hx.elim (h.1 x) (h.2 x)⟩
-
-theorem esc_ge (s : Bytes) : Ge32 (esc s) := by
-  intro x hx
-  simp only [esc, List.mem_flatMap] at hx
-  obtain ⟨b, _, hb⟩ := hx
-  exact escByte_ge b x hb
-
-theorem numLex_ge (l : Bytes) (h : numLexOk l = true) : Ge32 l := by
-  intro x hx
-  unfold numLexOk at h
-  simp only [Bool.and_eq_true] at h
-  have := List.all_eq_true.mp h.1 x hx
-  simp [isNumByte] at this
-  omega
-
-mutual
-/-- A serialized value has no control byte: no line end inside it. -/
-theorem ser_ge : ∀ (v : JVal), v.NumsOk → Ge32 (ser v)
-  | .null, _ => by simp [ser, ge32_cons, ge32_nil]
-  | .bool true, _ => by simp [ser, ge32_cons, ge32_nil]
-  | .bool false, _ => by simp [ser, ge32_cons, ge32_nil]
-  | .num l, h => numLex_ge l h
-  | .str s, _ => by simp [ser, ge32_cons, ge32_append, ge32_nil, esc_ge s]
-  | .arr .nil, _ => by simp [ser, ge32_cons, ge32_nil]
-  | .arr (.cons v rest), h => by
-    simp only [JVal.NumsOk, JList.NumsOk] at h
-    simp [ser, ge32_cons, ge32_append, ser_ge v h.1, serTail_ge rest h.2]
-  | .obj .nil, _ => by simp [ser, ge32_cons, ge32_nil]
-  | .obj (.cons k v rest), h => by
-    simp only [JVal.NumsOk, JObj.NumsOk] at h
-    simp [ser, ge32_cons, ge32_append, esc_ge k, ser_ge v h.1, serMembers_ge rest h.2]
-theorem serTail_ge : ∀ (xs : JList), xs.NumsOk → Ge32 (serTail xs)
-  | .nil, _ => by simp [serTail, ge32_cons, ge32_nil]
-  | .cons v rest, h => by
-    simp only [JList.NumsOk] at h
-    simp [serTail, ge32_cons, ge32_append, ser_ge v h.1, serTail_ge rest h.2]
-theorem serMembers_ge : ∀ (ms : JObj), ms.NumsOk → Ge32 (serMembers ms)
-  | .nil, _ => by simp [serMembers, ge32_cons, ge32_nil]
-  | .cons k v rest, h => by
-    simp only [JObj.NumsOk] at h
-    simp [serMembers, ge32_cons, ge32_append, esc_ge k, ser_ge v h.1, serMembers_ge rest h.2]
-end
-
-/-- An event's line before its data: nothing, or a printable line that is no `data` field. -/
-def PreOk (pre : Bytes) : Prop := pre.all isPrint = true ∧ pre.head? ≠ some 100
-
-/-- An event as it is sent: the line before the data (if any), `data: ` and a serialized value,
-the empty line. -/
-def eventEnc (e : Bytes × JVal) : Bytes :=
-  (if e.1 = [] then [] else e.1 ++ [10]) ++ (ascii "data: " ++ ser e.2 ++ [10]) ++ [10]
+/-- An event's bytes: the lines before the data, `data: ` and the value, the empty line. -/
+def eventEnc (e : Event) : Bytes :=
+  e.pre.flatMap (· ++ [10]) ++ (ascii "data: " ++ e.raw ++ [10]) ++ [10]
 
 /-- An event's lines. -/
-def eventLines (e : Bytes × JVal) : List Bytes :=
-  (if e.1 = [] then [] else [e.1]) ++ [ascii "data: " ++ ser e.2, []]
+def eventLines (e : Event) : List Bytes := e.pre ++ [ascii "data: " ++ e.raw, []]
 
 theorem dataPrefix : ascii "data: " = [100, 97, 116, 97, 58, 32] := by decide +kernel
 
-theorem eventEnc_lines (e : Bytes × JVal) : eventEnc e = (eventLines e).flatMap (· ++ [10]) := by
-  unfold eventEnc eventLines
-  split <;> simp
+theorem eventEnc_lines (e : Event) : eventEnc e = (eventLines e).flatMap (· ++ [10]) := by
+  simp [eventEnc, eventLines, List.flatMap_append]
 
-theorem events_lines (evs : List (Bytes × JVal)) :
+theorem events_lines (evs : List Event) :
     evs.flatMap eventEnc = (evs.flatMap eventLines).flatMap (· ++ [10]) := by
   induction evs with
   | nil => rfl
@@ -325,116 +274,99 @@ theorem length_le_flatMap_lines (ls : List Bytes) : ls.length ≤ (ls.flatMap (�
   | nil => simp
   | cons l ls ih => simp only [List.flatMap_cons, List.length_append, List.length_cons, List.length_nil]; omega
 
-theorem sseGo_data (v : JVal) (rest : List Bytes) :
-    sseGo false ((ascii "data: " ++ ser v) :: [] :: rest) = (sseGo false rest).map (ser v :: ·) := by
+theorem isDataField_preLine (l : Bytes) (h : PreLine l) : isDataField l = false := by
+  have e4 : ascii "data" = [100, 97, 116, 97] := by decide +kernel
+  have e5 : ascii "data:" = [100, 97, 116, 97, 58] := by decide +kernel
+  obtain ⟨hne, _, hh⟩ := h
+  cases l with
+  | nil => exact absurd rfl hne
+  | cons x l =>
+    have hx : x ≠ 100 := fun e => hh (by simp [e])
+    simp [isDataField, e4, e5, hx]
+
+/-- Lines before an event's data are skipped. -/
+theorem sseGo_pre (ls rest : List Bytes) (h : ∀ l ∈ ls, PreLine l) : sseGo false (ls ++ rest) = sseGo false rest := by
+  induction ls with
+  | nil => rfl
+  | cons l ls ih =>
+    have hl := h l (by simp)
+    rw [List.cons_append, sseGo, if_neg hl.1, isDataField_preLine l hl]
+    exact ih (fun l' hm => h l' (by simp [hm]))
+
+theorem sseGo_data (raw : Bytes) (rest : List Bytes) :
+    sseGo false ((ascii "data: " ++ raw) :: [] :: rest) = (sseGo false rest).map (raw :: ·) := by
   have e4 : ascii "data" = [100, 97, 116, 97] := by decide +kernel
   have e5 : ascii "data:" = [100, 97, 116, 97, 58] := by decide +kernel
   rw [sseGo, dataPrefix]
   simp [isDataField, e4, e5, sseGo]
 
-theorem sseGo_events (evs : List (Bytes × JVal)) (h : ∀ e ∈ evs, PreOk e.1) :
-    sseGo false (evs.flatMap eventLines) = some (evs.map fun e => ser e.2) := by
+theorem sseGo_events (evs : List Event) (h : ∀ e ∈ evs, EventOk e) :
+    sseGo false (evs.flatMap eventLines) = some (evs.map (·.raw)) := by
   induction evs with
   | nil => simp [sseGo]
   | cons e evs ih =>
-    have ih' := ih (fun e' hm => h e' (by simp [hm]))
-    obtain ⟨pre, v⟩ := e
-    have hp := h (pre, v) (by simp)
-    rw [List.flatMap_cons]
-    by_cases hpre : pre = []
-    · have hl : eventLines (pre, v) = [ascii "data: " ++ ser v, []] := by simp [eventLines, hpre]
-      rw [hl]
-      simp only [List.cons_append, List.nil_append]
-      rw [sseGo_data, ih']; rfl
-    · have e4 : ascii "data" = [100, 97, 116, 97] := by decide +kernel
-      have e5 : ascii "data:" = [100, 97, 116, 97, 58] := by decide +kernel
-      obtain ⟨x, p', rfl⟩ : ∃ x p', pre = x :: p' := by
-        cases pre with
-        | nil => exact absurd rfl hpre
-        | cons x p' => exact ⟨x, p', rfl⟩
-      have hx : x ≠ 100 := by
-        intro e; exact hp.2 (by simp [e])
-      have hl : eventLines (x :: p', v) = [x :: p', ascii "data: " ++ ser v, []] := by simp [eventLines]
-      rw [hl]
-      simp only [List.cons_append, List.nil_append]
-      rw [sseGo]
-      have hnd : isDataField (x :: p') = false := by
-        simp [isDataField, e4, e5, hx]
-      simp only [hnd, List.cons_ne_nil, ↓reduceIte, Bool.false_eq_true]
-      rw [sseGo_data, ih']; rfl
+    rw [List.flatMap_cons, eventLines, List.append_assoc, sseGo_pre _ _ (h e (by simp)).1]
+    simp only [List.cons_append, List.nil_append]
+    rw [sseGo_data, ih (fun e' hm => h e' (by simp [hm]))]
+    rfl
 
-theorem eventEnc_bytes (e : Bytes × JVal) (hp : PreOk e.1) (hn : e.2.NumsOk) :
-    ∀ x ∈ eventEnc e, x = 10 ∨ 32 ≤ x := by
+theorem preLine_bytes (l : Bytes) (h : PreLine l) : ∀ x ∈ l, 32 ≤ x ∧ x ≤ 126 := by
   intro x hx
-  unfold eventEnc at hx
-  rw [dataPrefix] at hx
-  simp only [List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at hx
-  have hpre : ∀ y ∈ e.1, 32 ≤ y := by
-    intro y hy
-    have := List.all_eq_true.mp hp.1 y hy
-    simp [isPrint] at this; omega
-  rcases hx with (hx | hx) | hx
-  · split at hx
-    · cases hx
-    · simp only [List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at hx
-      rcases hx with hx | hx
-      · exact Or.inr (hpre x hx)
-      · exact Or.inl hx
-  · rcases hx with (hx | hx) | hx
-    · rcases hx with rfl | rfl | rfl | rfl | rfl | rfl <;> exact Or.inr (by omega)
-    · exact Or.inr (ser_ge e.2 hn x hx)
-    · exact Or.inl hx
-  · exact Or.inl hx
+  have := List.all_eq_true.mp h.2.1 x hx
+  simpa [isPrint] using this
 
-theorem eventEnc_head (e : Bytes × JVal) (hp : PreOk e.1) : ∃ x t, eventEnc e = x :: t ∧ x ≤ 126 := by
+theorem eventEnc_no13 (e : Event) (hok : EventOk e) : 13 ∉ eventEnc e := by
+  intro hm
+  simp only [eventEnc, dataPrefix, List.mem_append, List.mem_flatMap, List.mem_cons, List.not_mem_nil,
+    or_false] at hm
+  rcases hm with ((⟨l, hl, hx | hx⟩ | (hx | hx) | hx) | hx)
+  · have := preLine_bytes l (hok.1 l hl) 13 hx; omega
+  · omega
+  · simp at hx
+  · exact hok.2.2.1 hx
+  · omega
+  · omega
+
+theorem eventEnc_head (e : Event) (hok : EventOk e) : ∃ x t, eventEnc e = x :: t ∧ x ≤ 126 := by
   unfold eventEnc
-  rw [dataPrefix]
-  by_cases hpre : e.1 = []
-  · simp only [hpre, ↓reduceIte, List.nil_append, List.cons_append]
+  cases hpre : e.pre with
+  | nil =>
+    simp only [List.flatMap_nil, List.nil_append, dataPrefix, List.cons_append]
     exact ⟨100, _, rfl, by omega⟩
-  · obtain ⟨x, p', hx⟩ : ∃ x p', e.1 = x :: p' := by
-      cases h : e.1 with
-      | nil => exact absurd h hpre
-      | cons x p' => exact ⟨x, p', rfl⟩
-    have := List.all_eq_true.mp hp.1 x (by rw [hx]; simp)
-    rw [hx]
-    simp only [List.cons_ne_nil, ↓reduceIte, List.cons_append]
-    refine ⟨x, _, rfl, ?_⟩
-    simp [isPrint] at this; omega
+  | cons l ls =>
+    have hl := hok.1 l (by rw [hpre]; simp)
+    cases l with
+    | nil => exact absurd rfl hl.1
+    | cons x l =>
+      have := preLine_bytes _ hl x (by simp)
+      rw [List.flatMap_cons]
+      exact ⟨x, _, rfl, this.2⟩
 
-theorem eventLines_noLf (e : Bytes × JVal) (hp : PreOk e.1) (hn : e.2.NumsOk) : ∀ l ∈ eventLines e, 10 ∉ l := by
+theorem eventLines_noLf (e : Event) (hok : EventOk e) : ∀ l ∈ eventLines e, 10 ∉ l := by
   intro l hl
-  unfold eventLines at hl
-  rw [dataPrefix] at hl
-  simp only [List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at hl
+  simp only [eventLines, List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at hl
   rcases hl with hl | rfl | rfl
-  · split at hl
-    · cases hl
-    · simp only [List.mem_cons, List.not_mem_nil, or_false] at hl
-      subst hl
-      exact not_mem_of_all hp.1 (by decide)
+  · intro hm; have := preLine_bytes l (hok.1 l hl) 10 hm; omega
   · intro hm
-    simp only [List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at hm
+    simp only [dataPrefix, List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at hm
     rcases hm with hm | hm
     · omega
-    · have := ser_ge e.2 hn 10 hm; omega
+    · exact hok.2.1 hm
   · simp
 
-/-- **Events in checked pieces are what `sseData` reads.** -/
-theorem sseData_events (evs : List (Bytes × JVal)) (hpre : ∀ e ∈ evs, PreOk e.1)
-    (hnum : ∀ e ∈ evs, e.2.NumsOk) :
-    sseData (evs.flatMap eventEnc) = some (evs.map fun e => ser e.2) := by
-  have hbytes : ∀ x ∈ evs.flatMap eventEnc, x = 10 ∨ 32 ≤ x := by
-    intro x hx
-    simp only [List.mem_flatMap] at hx
-    obtain ⟨e, he, hx⟩ := hx
-    exact eventEnc_bytes e (hpre e he) (hnum e he) x hx
-  have h13 : 13 ∉ evs.flatMap eventEnc := fun hm => by have := hbytes 13 hm; omega
+/-- **Events in checked pieces are what `sseData` reads**: the data values as sent. -/
+theorem sseData_events (evs : List Event) (hok : ∀ e ∈ evs, EventOk e) :
+    sseData (evs.flatMap eventEnc) = some (evs.map (·.raw)) := by
+  have h13 : 13 ∉ evs.flatMap eventEnc := by
+    intro hm
+    simp only [List.mem_flatMap] at hm
+    obtain ⟨e, he, hm⟩ := hm
+    exact eventEnc_no13 e (hok e he) hm
   have hbom : (evs.flatMap eventEnc).take 3 ≠ [239, 187, 191] := by
     cases evs with
     | nil => simp
     | cons e evs =>
-      obtain ⟨x, t, hxt, hx⟩ := eventEnc_head e (hpre e (by simp))
+      obtain ⟨x, t, hxt, hx⟩ := eventEnc_head e (hok e (by simp))
       rw [List.flatMap_cons, hxt]
       intro h
       simp only [List.cons_append, List.take_succ_cons, List.cons.injEq] at h
@@ -443,34 +375,29 @@ theorem sseData_events (evs : List (Bytes × JVal)) (hpre : ∀ e ∈ evs, PreOk
     intro l hl
     simp only [List.mem_flatMap] at hl
     obtain ⟨e, he, hl⟩ := hl
-    exact eventLines_noLf e (hpre e he) (hnum e he) l hl
+    exact eventLines_noLf e (hok e he) l hl
   unfold sseData
   rw [iteF' (by simp [h13, hbom])]
   rw [events_lines, lfLines_lines _ hlines _ (by have := length_le_flatMap_lines (evs.flatMap eventLines); omega)]
-  exact sseGo_events evs hpre
+  exact sseGo_events evs hok
 
 /-- The array of a list of values. -/
 def toJList (vs : List JVal) : JList := vs.foldr .cons .nil
 
-theorem mapM_readJson_ser (vs : List JVal) (h : ∀ v ∈ vs, v.NumsOk) : (vs.map ser).mapM readJson = some vs := by
-  induction vs with
+theorem mapM_readJson_events (evs : List Event) (hok : ∀ e ∈ evs, EventOk e) (hnum : ∀ e ∈ evs, e.val.NumsOk) :
+    (evs.map (·.raw)).mapM readJson = some (evs.map (·.val)) := by
+  induction evs with
   | nil => rfl
-  | cons v vs ih =>
-    simp [List.mapM_cons, readJson_ser v (h v (by simp)), ih (fun v' hm => h v' (by simp [hm]))]
+  | cons e evs ih =>
+    have hr : readJson e.raw = some e.val := by
+      simp [readJson, (hok e (by simp)).2.2.2, parse_ser e.val (hnum e (by simp))]
+    simp [List.mapM_cons, hr, ih (fun e' hm => hok e' (by simp [hm])) (fun e' hm => hnum e' (by simp [hm]))]
 
-/-- **The view of a checked event stream is the array of its events' values.** -/
-theorem responseView_events (evs : List (Bytes × JVal)) (hpre : ∀ e ∈ evs, PreOk e.1)
-    (hnum : ∀ e ∈ evs, e.2.NumsOk) :
-    responseView .eventStream (evs.flatMap eventEnc) = some (.arr (toJList (evs.map (·.2)))) := by
-  have hm := mapM_readJson_ser (evs.map (·.2)) (by
-    intro v hv
-    simp only [List.mem_map] at hv
-    obtain ⟨e, he, rfl⟩ := hv
-    exact hnum e he)
-  rw [List.map_map] at hm
-  simp only [responseView, sseData_events evs hpre hnum, Option.bind_some]
-  have he : (evs.map fun e => ser e.2) = evs.map (ser ∘ fun e => e.2) := rfl
-  rw [he, hm]
+/-- **The view of a checked event stream is the array of its events' values**, each read from its
+data line as the provider wrote it. -/
+theorem responseView_events (evs : List Event) (hok : ∀ e ∈ evs, EventOk e) (hnum : ∀ e ∈ evs, e.val.NumsOk) :
+    responseView .eventStream (evs.flatMap eventEnc) = some (.arr (toJList (evs.map (·.val)))) := by
+  simp only [responseView, sseData_events evs hok, Option.bind_some, mapM_readJson_events evs hok hnum]
   rfl
 
 end PanZk.WitnessedCall
