@@ -1,17 +1,22 @@
-// Exercise the actual naming panel against a local request recorder.
+// Exercise the Names page against a local request recorder: each scope mode sends only its own
+// fields, a secret generated during a claim reaches only the secret-holders lookups, and the
+// secret is never shown on the page.
+//   NODE_PATH=<dir holding playwright> node scripts/naming-request-check.mjs
+// With BASE=<url of a served build> it checks that build instead of starting a Vite dev server.
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { createServer } from "vite";
 const { chromium } = createRequire(import.meta.url)("playwright");
-const browser = await chromium.launch({ channel: process.env.CHROME_CHANNEL || "chrome" });
-const server = await createServer({ server: { host: "127.0.0.1", port: 0, strictPort: false, hmr: false } });
+const browser = await chromium.launch(process.env.CHROME_CHANNEL ? { channel: process.env.CHROME_CHANNEL } : {});
+const server = process.env.BASE ? undefined
+  : await createServer({ server: { host: "127.0.0.1", port: 0, strictPort: false, hmr: false } });
 try {
-  await server.listen();
-  const url = new URL(server.resolvedUrls.local[0]);
+  await server?.listen();
+  const url = new URL(process.env.BASE ?? server.resolvedUrls.local[0]);
   url.searchParams.set("api", url.origin);
-  url.hash = "lab";
+  url.hash = "names";
   const page = await browser.newPage();
-  page.setDefaultTimeout(6000);
+  page.setDefaultTimeout(8000);
   const errors = [], requests = [];
   page.on("pageerror", err => errors.push(err.message));
   await page.route("**/*", route => {
@@ -24,61 +29,70 @@ try {
     return route.continue();
   });
   await page.goto(url.href);
-  await page.getByRole("link", { name: /Authmesh/ }).click();
-  const panel = page.locator("#lab-view .lab-tool");
-  const select = panel.locator("select");
-  const query = page.getByRole("button", {name:"Run EpochPIR query"});
+  const name = page.getByLabel("A name", { exact: true });
+  await name.waitFor();
+  await page.waitForTimeout(500);
+  assert.deepEqual(requests, ["/v1/lab/naming/directory"], "Opening Names reads the directory and nothing else");
+  const mode = label => page.getByRole("radio", { name: label, exact: true }).click();
+  const claim = page.getByRole("button", { name: "Claim", exact: true });
+  const lookUp = page.getByRole("button", { name: "Look up", exact: true });
   const send = async (btn, path) => {
     const next = page.waitForRequest(r => r.method() === "POST" && r.url().endsWith("/v1/lab/naming/" + path));
     await btn.click();
-    return (await next).postDataJSON();
+    const body = (await next).postDataJSON();
+    await claim.and(page.locator(":enabled")).waitFor();
+    return body;
   };
-  await panel.getByLabel("Scope secret").fill("ab".repeat(32));
-  assert.deepEqual(requests, [], "Opening the lab must not poll the daemon or initialize a wallet");
-  assert.equal(await panel.getByLabel("Owner root").isVisible(), false);
-  const register = panel.getByRole("button", {name:"Register",exact:true});
-  assert.equal((await send(register, "register")).scope_secret_hex, "ab".repeat(32));
-  await select.selectOption("scoped_public");
-  await panel.getByLabel("Owner root").fill("cd".repeat(32));
-  assert.equal(await panel.getByLabel("Scope secret").isVisible(), false);
-  const pub = await send(query, "pir-query");
-  assert.equal(pub.owner_root_hex, "cd".repeat(32));
-  assert.equal(pub.scope_secret_hex, undefined);
-  await select.selectOption("global_handle");
-  assert.deepEqual(await send(query, "pir-query"), { mode:"global_handle",name:"alice-lab" });
-  assert.equal((await send(register, "register")).include_artifacts, true);
-  await select.selectOption("web_attested");
-  await panel.getByLabel(/Lab notary/).check();
-  assert.deepEqual(await send(register, "register"), {mode:"web_attested",name:"alice-lab",domain:"example.org",lab_notary:true});
-  await select.selectOption("scoped_secret");
-  const scoped = await send(query, "pir-query");
-  assert.equal(scoped.tamper,undefined);
-  assert.equal(scoped.owner_root_hex,undefined);
-  assert.equal(scoped.scope_secret_hex,"ab".repeat(32));
-  assert.equal((await send(register, "register")).lab_notary,false);
-  // Complete an asynchronous registration while the scope input is hidden.
-  const scopeInput = panel.getByLabel("Scope secret");
-  await scopeInput.fill("");
+  await name.fill("alice-lab");
+
+  await mode("Secret holders");
+  const secret = page.getByLabel("Secret", { exact: true }), owner = page.getByLabel("Owner root", { exact: true });
+  assert.equal(await owner.isVisible(), false);
+  await secret.fill("ab".repeat(32));
+  assert.deepEqual(await send(claim, "register"), { mode: "scoped_secret", name: "alice-lab", scope_secret_hex: "ab".repeat(32) });
+
+  await mode("Under an owner");
+  assert.equal(await secret.isVisible(), false);
+  await owner.fill("cd".repeat(32));
+  assert.deepEqual(await send(lookUp, "pir-query"), { mode: "scoped_public", name: "alice-lab", owner_root_hex: "cd".repeat(32) });
+
+  await mode("Anyone");
+  assert.deepEqual(await send(lookUp, "pir-query"), { mode: "global_handle", name: "alice-lab" });
+  assert.deepEqual(await send(claim, "register"), { mode: "global_handle", name: "alice-lab", include_artifacts: true });
+
+  await mode("A web domain");
+  await name.fill("example.org");
+  assert.deepEqual(await send(claim, "register"), { mode: "web_attested", name: "example.org", lab_notary: true });
+
+  // A secret-holders lookup with no secret entered or held sends nothing.
+  await mode("Secret holders");
+  await name.fill("drop-box");
+  await secret.fill("");
+  const before = requests.length;
+  await lookUp.click();
+  await page.locator(".bn-log li[data-kind=refused]").first().waitFor();
+  assert.equal(requests.length, before);
+
+  // A secret generated during a claim lands in the secret field even when the mode changed
+  // while the claim was in flight, and only secret-holders lookups carry it.
   let capture;
   const deferred = new Promise(resolve => { capture = resolve; });
-  await page.route("**/v1/lab/naming/register", route => capture(route), {times:1});
-  await register.click();
+  await page.route("**/v1/lab/naming/register", route => capture(route), { times: 1 });
+  await claim.click();
   const response = await deferred;
-  const pending = panel.locator(".lab-result.is-pending");
-  assert.equal(await pending.locator(".lab-copy").isVisible(), false);
-  assert.equal(await pending.locator(".lab-objects").isVisible(), false);
-  await select.selectOption("global_handle");
-  const testScope = "cd".repeat(32);
-  await response.fulfill({json:{ mode:"scoped_secret", scope_secret_hex:testScope, scope_secret_generated:true }});
-  await register.and(page.locator(":enabled")).waitFor();
-  assert.equal((await send(query, "pir-query")).scope_secret_hex, undefined);
-  await select.selectOption("scoped_secret");
-  assert.equal(await scopeInput.inputValue(), testScope);
-  assert.equal((await send(query, "pir-query")).scope_secret_hex, testScope);
-  assert.ok(!(await panel.locator(".lab-result").first().textContent()).includes(testScope));
-  assert.deepEqual(errors,[]);
-  console.log("Naming request isolation passed in all four modes.");
+  await mode("Anyone");
+  const generated = "ef".repeat(32);
+  await response.fulfill({ json: { mode: "scoped_secret", name: "drop-box", slot_idx: 1, name_key_hex: "11".repeat(50),
+    scope_secret_hex: generated, scope_secret_generated: true, epoch: 2, registered_count: 1 } });
+  await claim.and(page.locator(":enabled")).waitFor();
+  assert.equal((await send(lookUp, "pir-query")).scope_secret_hex, undefined);
+  await mode("Secret holders");
+  assert.equal(await secret.inputValue(), generated);
+  assert.equal((await send(lookUp, "pir-query")).scope_secret_hex, generated);
+  assert.ok(!(await page.locator("#names-view").innerText()).includes(generated), "The secret is never shown");
+  assert.deepEqual(errors, []);
+  console.log("Names requests carry only their own mode's fields in all four modes.");
 } finally {
   await browser.close();
-  await server.close();
+  await server?.close();
 }

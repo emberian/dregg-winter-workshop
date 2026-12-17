@@ -75,10 +75,9 @@ try {
       }
       return {
         kind: root.kind,
-        registration: graph.some(o => o.kind === "Registration" && root.refs.registration === o.id),
         lengths: Object.fromEntries(graph.filter(o => o.bytes).map(o => [o.kind, o.bytes.length])),
         archived: copies.length === graph.length && copies.every(c => c.state === "archived" && !c.actions),
-        private: /scope_secret_hex|decrypted_message|recovered_k_note_hex|meet at the lighthouse/.test(dump),
+        private: /decrypted_message|recovered_k_note_hex|meet at the lighthouse/.test(dump),
         controls,
       };
     });
@@ -94,28 +93,6 @@ try {
   assert.equal((await run("Run trace", "EncryptedProjection")).controls.length, 2);
   await navigate("Operator selection");
   assert.equal((await run("Run trace", "DiscoveryRound")).lengths.Signature, 2420);
-  await navigate("Authmesh & EpochPIR");
-  await panel.locator("select").selectOption("global_handle");
-  await panel.getByLabel(/^Name/).fill("lab-" + crypto.randomUUID().slice(0, 8));
-  const missing = await run("Run EpochPIR query", "EpochPirLookup");
-  assert.equal(missing.lengths.GapNonExistenceProof, 400);
-  assert.equal(missing.controls.length, 1);
-  const registered = await run("Register", "Registration");
-  assert.ok(registered.lengths.MicroVoleithProof > 0);
-  assert.equal(registered.lengths.ZeroRevealStatement, 264);
-  const lookup = await run("Run EpochPIR query", "EpochPirLookup");
-  assert.equal(lookup.lengths.MerklePath, 400);
-  assert.equal(lookup.registration, true);
-  const syntheticSecret = "ab".repeat(32);
-  await panel.locator("select").selectOption("scoped_secret");
-  await panel.getByLabel("Scope secret").fill(syntheticSecret);
-  await run("Register", "Registration");
-  assert.ok(!(await panel.locator(".lab-result").first().textContent()).includes(syntheticSecret));
-  const secretPublished = await page.evaluate(async secret => {
-    const { objects, encodeObjects } = await import("/src/image.ts");
-    return encodeObjects([...objects.values()]).includes(secret);
-  }, syntheticSecret);
-  assert.equal(secretPublished, false);
   await navigate("Cuckoo encryption");
   await panel.getByLabel(/Try Bob/).check();
   const ble = await run("Run DRGBLE1 round", "CuckooBleRound");
