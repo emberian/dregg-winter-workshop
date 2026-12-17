@@ -1720,6 +1720,24 @@ impl StageCoeffs for GpuBinProverState {
         self.gpu_block_dots(row, from, k)
             .unwrap_or_else(|e| panic!("Vulkan first-stage block dots failed inside explicit GPU accelerator (no silent CPU fallback): {e}"))
     }
+
+    fn gather_blocks(&self, mask_hi: usize, k: usize) -> Vec<GF2_64> {
+        let block_bytes = (8usize << k) as u64;
+        let mut offsets = Vec::with_capacity(1 << mask_hi.count_ones());
+        let mut sub = 0usize;
+        loop {
+            offsets.push(sub as u64 * block_bytes);
+            if sub == mask_hi {
+                break;
+            }
+            sub = sub.wrapping_sub(mask_hi) & mask_hi;
+        }
+        self.dev
+            .run_with(&[Step::DownloadGather(&self.coeffs_buf, &offsets, block_bytes)], |slices| {
+                copy_bytes_to_words(slices[0]).into_iter().map(GF2_64).collect()
+            })
+            .unwrap_or_else(|e| panic!("Vulkan first-stage block gather failed inside explicit GPU accelerator (no silent CPU fallback): {e}"))
+    }
 }
 
 impl AcceleratedBinProverState for GpuBinProverState {
