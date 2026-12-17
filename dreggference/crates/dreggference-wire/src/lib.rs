@@ -33,6 +33,8 @@ pub mod operator_endpoint;
 pub mod pay_channel;
 pub mod pool5;
 pub mod pool5_association;
+#[cfg(feature = "std")]
+pub mod pool5_banked;
 #[cfg(feature = "alloc")]
 pub mod pool5_discovery;
 pub mod pool5_joinsplit;
