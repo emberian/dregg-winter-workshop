@@ -8,8 +8,9 @@ import Dsig.Tactics.StdAxioms
 
 A front end that calls one gadget `n` times writes its rows `n` times. `formBlock b c` replaces
 the rows of `c` that are the instances of the block `b` by `b` itself: the template is written
-once, whatever `n` is. It checks that every instance row of `b` is a row of `c` (`formOk`), so
-`b` may come from any search; a block whose instances are not rows of the circuit is refused.
+once, whatever `n` is. It checks that every instance row and lookup read of `b` is a row or a read
+of `c` (`formOk`), so `b` may come from any search; a block whose instances are not in the
+circuit is refused.
 
 `formBlock_sat`: the circuit with the block has the same satisfying witnesses as the circuit it
 came from, on the same words. No word moves and none is added, so a front end's theorem, its
@@ -42,20 +43,24 @@ open Dsig.Compiler.SlabCircuit
 
 set_option autoImplicit false
 
-deriving instance Hashable for SlabShiftOp, SlabLin, SlabAndRow
+deriving instance Hashable for SlabShiftOp, SlabLin, SlabAndRow, ShoutReadRow
 
-/-- What `formBlock` checks: the block has no lookup reads and each of its instance rows is a
-row of the circuit. -/
+/-- What `formBlock` checks: each instance row and each instance read of `b` is a row or a read
+of the circuit, and a block with template reads has an instance. -/
 def formOk (b : UniformRowBlock) (c : Circuit) : Bool :=
   let rows : Std.HashSet SlabAndRow := Std.HashSet.ofList c.base.andRows
-  b.templateShoutReads.isEmpty && b.unrollAnd.all rows.contains
+  let reads : Std.HashSet ShoutReadRow := Std.HashSet.ofList c.base.shoutReads
+  (b.templateShoutReads.isEmpty || decide (0 < b.count)) &&
+  b.unrollAnd.all rows.contains && b.unrollReads.all reads.contains
 
-/-- Replace the instance rows of `b` in `c` by the block `b`. -/
+/-- Replace the instance rows and reads of `b` in `c` by the block `b`. -/
 def formBlock (b : UniformRowBlock) (c : Circuit) : Option Circuit :=
   if formOk b c then
     let inst : Std.HashSet SlabAndRow := Std.HashSet.ofList b.unrollAnd
+    let instR : Std.HashSet ShoutReadRow := Std.HashSet.ofList b.unrollReads
     some { c with base := { c.base with
       andRows := c.base.andRows.filter fun r => !inst.contains r
+      shoutReads := c.base.shoutReads.filter fun r => !instR.contains r
       blocks := b :: c.base.blocks } }
   else none
 
@@ -64,6 +69,16 @@ theorem unrollReads_nil (b : UniformRowBlock) (h : b.templateShoutReads = []) :
   unfold UniformRowBlock.unrollReads
   rw [h]
   simp
+
+/-- A block with an instance and no instance reads has no template reads. -/
+theorem template_nil_of_unroll (b : UniformRowBlock) (hc : 0 < b.count) (h : b.unrollReads = []) :
+    b.templateShoutReads = [] := by
+  apply List.eq_nil_iff_forall_not_mem.2
+  intro rd hrd
+  have : b.instRead 0 rd ∈ b.unrollReads :=
+    List.mem_flatMap.2 ⟨0, List.mem_range.2 hc, List.mem_map.2 ⟨rd, hrd, rfl⟩⟩
+  rw [h] at this
+  cases this
 
 /-- **A circuit with a formed block has the same satisfying witnesses.** Who discharges `h`:
 the emitter, which writes the circuit `formBlock` returns. -/
@@ -74,27 +89,35 @@ theorem formBlock_sat (b : UniformRowBlock) (c c' : Circuit) (h : formBlock b c 
   · simp only [hok, ↓reduceIte, Option.some.injEq] at h
     subst h
     unfold formOk at hok
-    simp only [Bool.and_eq_true, List.isEmpty_iff, List.all_eq_true, Std.HashSet.contains_ofList,
+    simp only [Bool.and_eq_true, List.all_eq_true, Std.HashSet.contains_ofList,
       List.contains_iff_mem] at hok
-    obtain ⟨hrd, hsub⟩ := hok
+    obtain ⟨⟨_, hsub⟩, hsubR⟩ := hok
     unfold Circuit.Sat SlabCircuit.Sat
     simp only [SlabCircuit.allAndRows, SlabCircuit.allShoutReads, List.flatMap_cons,
-      unrollReads_nil b hrd, List.nil_append, List.mem_append, List.mem_filter,
-      Bool.not_eq_true', Std.HashSet.contains_ofList]
+      List.mem_append, List.mem_filter, Bool.not_eq_true', Std.HashSet.contains_ofList]
     constructor
     · rintro ⟨⟨hl, hp, hrows, hmul, hreads⟩, hcalls⟩
-      refine ⟨⟨hl, hp, fun r hr => ?_, hmul, hreads⟩, hcalls⟩
-      rcases hr with hr | hr
-      · exact hrows r (.inl (.inr hr))
-      · by_cases hin : r ∈ b.unrollAnd
-        · exact hrows r (.inl (.inl hin))
-        · exact hrows r (.inr ⟨hr, by simpa using hin⟩)
+      refine ⟨⟨hl, hp, fun r hr => ?_, hmul, fun rd hrd => ?_⟩, hcalls⟩
+      · rcases hr with hr | hr
+        · exact hrows r (.inl (.inr hr))
+        · by_cases hin : r ∈ b.unrollAnd
+          · exact hrows r (.inl (.inl hin))
+          · exact hrows r (.inr ⟨hr, by simpa using hin⟩)
+      · rcases hrd with hrd | hrd
+        · exact hreads rd (.inl (.inr hrd))
+        · by_cases hin : rd ∈ b.unrollReads
+          · exact hreads rd (.inl (.inl hin))
+          · exact hreads rd (.inr ⟨hrd, by simpa using hin⟩)
     · rintro ⟨⟨hl, hp, hrows, hmul, hreads⟩, hcalls⟩
-      refine ⟨⟨hl, hp, fun r hr => ?_, hmul, hreads⟩, hcalls⟩
-      rcases hr with (hr | hr) | hr
-      · exact hrows r (.inr (hsub r hr))
-      · exact hrows r (.inl hr)
-      · exact hrows r (.inr hr.1)
+      refine ⟨⟨hl, hp, fun r hr => ?_, hmul, fun rd hrd => ?_⟩, hcalls⟩
+      · rcases hr with (hr | hr) | hr
+        · exact hrows r (.inr (hsub r hr))
+        · exact hrows r (.inl hr)
+        · exact hrows r (.inr hr.1)
+      · rcases hrd with (hrd | hrd) | hrd
+        · exact hreads rd (.inr (hsubR rd hrd))
+        · exact hreads rd (.inl hrd)
+        · exact hreads rd (.inr hrd.1)
   · simp [hok] at h
 
 /-- A front end's theorem about a circuit holds of the circuit with the block. -/
@@ -296,7 +319,7 @@ theorem rewire_complete (subs : List (List SlabAndRow × List SlabAndRow)) (pair
     · intro r hr
       have hb := hmulB r hr
       refine (mul_sat_congr fun i hi => ?_).1 (hmul r hr)
-      simp only [List.mem_append] at hi
+      simp only [mulWords, List.mem_append] at hi
       rcases hi with ((hi | hi) | hi) | hi
       · exact (F1' i (bounded_words hb.1 i hi)).symm
       · exact (F1' i (bounded_words hb.2.1 i hi)).symm
@@ -319,7 +342,7 @@ theorem rewire_complete (subs : List (List SlabAndRow × List SlabAndRow)) (pair
 /-- What `relayout` checks: the circuit can be renamed, and `ρ'` undoes `ρ` on every word it
 reads. -/
 def relayoutOk (ρ ρ' : Nat → Nat) (c : Circuit) : Bool :=
-  renameOk c && c.readWords.all fun i => ρ' (ρ i) == i
+  renameOk ρ c && c.readWords.all fun i => ρ' (ρ i) == i
 
 /-- `Circuit.rename ρ n`, when `ρ'` undoes it on the words the circuit reads. -/
 def relayout (ρ ρ' : Nat → Nat) (n : Nat) (c : Circuit) : Option Circuit :=
@@ -618,7 +641,7 @@ theorem lower_complete {co : Coprocessor} (g : Gadget co) (c c' : Circuit) (h : 
     · intro r hr
       have hb := hmulB r hr
       refine (mul_sat_congr fun i hi => ?_).1 (hmul r hr)
-      simp only [List.mem_append] at hi
+      simp only [mulWords, List.mem_append] at hi
       rcases hi with ((hi | hi) | hi) | hi
       · exact (F1 i (bounded_words hb.1 i hi)).symm
       · exact (F1 i (bounded_words hb.2.1 i hi)).symm
@@ -662,11 +685,17 @@ theorem formBlock_andOnly {b : UniformRowBlock} {c c' : Circuit} (h : formBlock 
   · rename_i hok
     cases h
     unfold formOk at hok
-    simp only [Bool.and_eq_true, List.isEmpty_iff] at hok
+    simp only [Bool.and_eq_true, Bool.or_eq_true, List.isEmpty_iff, decide_eq_true_eq,
+      List.all_eq_true, Std.HashSet.contains_ofList, List.contains_iff_mem] at hok
     obtain ⟨hmul, hrd, hcalls, hblk⟩ := hc
-    refine ⟨⟨hmul, hrd, hcalls, fun b' hb' => ?_⟩, rfl⟩
+    obtain ⟨⟨hcnt, _⟩, hsubR⟩ := hok
+    have hun : b.unrollReads = [] :=
+      List.eq_nil_iff_forall_not_mem.2 fun rd hm => by simpa [hrd] using hsubR rd hm
+    refine ⟨⟨hmul, by simp [hrd], hcalls, fun b' hb' => ?_⟩, rfl⟩
     rcases List.mem_cons.1 hb' with rfl | hb'
-    · exact hok.1
+    · rcases hcnt with h0 | h0
+      · exact h0
+      · exact template_nil_of_unroll _ h0 hun
     · exact hblk b' hb'
   · cases h
 
@@ -683,12 +712,10 @@ theorem relayout_andOnly {ρ ρ' : Nat → Nat} {n : Nat} {c c' : Circuit} (h : 
     (hc : c.AndOnly) : c'.AndOnly ∧ c'.base.pubIoWords = c.base.pubIoWords.map ρ := by
   unfold relayout at h
   split at h
-  · rename_i hok
-    cases h
-    unfold relayoutOk renameOk at hok
-    simp only [Bool.and_eq_true, List.isEmpty_iff] at hok
+  · cases h
     obtain ⟨hmul, hrd, hcalls, hblk⟩ := hc
-    refine ⟨⟨by simp [Circuit.rename, hmul], rfl, by simp [Circuit.rename, hcalls], fun b hb => ?_⟩, rfl⟩
+    refine ⟨⟨by simp [Circuit.rename, hmul], by simp [Circuit.rename, hrd],
+      by simp [Circuit.rename, hcalls], fun b hb => ?_⟩, rfl⟩
     simp [Circuit.rename] at hb
   · cases h
 

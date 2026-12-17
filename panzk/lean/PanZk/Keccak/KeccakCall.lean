@@ -210,27 +210,29 @@ theorem liftKeccak_co (c : SlabCircuit) (c' : Circuit) (h : liftKeccak c = some 
     obtain ⟨b0, hb0, hco⟩ := compact_calls_co c1 c' h b hb
     rw [hco, lift_calls_co gadget (slotBases c) c c1 hl b0 hb0]
 
-theorem liftKeccak_embedOk (c : SlabCircuit) (c' : Circuit) (h : liftKeccak c = some c') :
-    embedOk c' = true := by
+theorem liftKeccak_embedOk (c : SlabCircuit) (c' : Circuit) (h : liftKeccak c = some c')
+    (hc0 : embedOk ⟨c, []⟩ = true) : embedOk c' = true := by
   unfold liftKeccak at h
   cases hl : lift gadget (slotBases c) c with
   | none => simp [hl] at h
   | some c1 =>
     rw [hl] at h
-    exact compact_embedOk c1 c' h (lift_embedOk gadget (slotBases c) c c1 hl)
+    exact compact_embedOk c1 c' h (lift_embedOk gadget (slotBases c) c c1 hl hc0)
 
 /-- **A theorem about a row circuit holds of its lifted form as a piece**
 (`Dsig.Compiler.SlabCall.Circuit.toPiece`): of every table whose segment satisfies the piece's
 word rows, whose calls are Keccak-f (`Circuit.registry`: the name `keccak-f1600` enforces
 `keccakFCo.Rel`) and whose statement words `x` are the published ones. Who discharges `h`: the
-emitter, which writes the piece of `c'` only when `liftKeccak` returns it; `hc` is the soundness
-of the prover that runs `keccak-f1600`. -/
-theorem liftKeccak_piece (c : SlabCircuit) (c' : Circuit) (h : liftKeccak c = some c') (v : Nat)
+emitter, which writes the piece of `c'` only when `liftKeccak` returns it; `hc0`: the row
+circuit has no multiplication rows, lookup reads or blocks (`rfl` for a `SlabM.build`); `hc` is
+the soundness of the prover that runs `keccak-f1600`. -/
+theorem liftKeccak_piece (c : SlabCircuit) (c' : Circuit) (h : liftKeccak c = some c')
+    (hc0 : embedOk ⟨c, []⟩ = true) (v : Nat)
     (seg : Nat → Dsig.Sheetpan.Seg) (x : Nat → UInt64) (Spec : Prop)
     (hspec : ∀ w, c.Sat ((List.range c'.base.pubIoWords.length).map fun k => (x k).toBitVec) w → Spec)
     (hw : (c'.toPiece v).WordsHold slabOps seg) (hc : (c'.toPiece v).Called c'.registry seg)
     (hp : (c'.toPiece v).Published seg x) : Spec :=
-  toPiece_carries c' v (liftKeccak_embedOk c c' h) c'.registry
+  toPiece_carries c' v (liftKeccak_embedOk c c' h hc0) c'.registry
     (agrees_registry c' fun b hb b' hb' _ _ => by
       rw [liftKeccak_co c c' h b hb, liftKeccak_co c c' h b' hb'])
     seg x Spec (fun w hs => liftKeccak_carries c c' h _ Spec hspec w hs) hw hc hp

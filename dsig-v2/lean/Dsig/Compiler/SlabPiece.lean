@@ -291,16 +291,16 @@ theorem agrees_registry (c : Circuit)
 
 /-! ## The passes keep a circuit a piece -/
 
+/-- A lift keeps a circuit a piece when the circuit has no multiplication rows, lookup reads or
+blocks: the lift moves none of them in and leaves the rest as it was. -/
 theorem lift_embedOk {co : Coprocessor} (g : Gadget co) (bases : List Nat) (c : SlabCircuit)
-    (c' : Circuit) (h : lift g bases c = some c') : embedOk c' = true := by
+    (c' : Circuit) (h : lift g bases c = some c') (hc : embedOk ⟨c, []⟩ = true) :
+    embedOk c' = true := by
   unfold lift at h
   by_cases hok : liftOk g.toSlot bases c = true
   · simp only [hok, ↓reduceIte, Option.some.injEq] at h
     subst h
-    unfold liftOk at hok
-    simp only [Bool.and_eq_true] at hok
-    simp only [embedOk, Bool.and_eq_true]
-    exact ⟨⟨hok.1.1.1.1.1.1, hok.1.1.1.1.2⟩, hok.1.1.1.2⟩
+    exact hc
   · simp [hok] at h
 
 theorem compact_embedOk (c c' : Circuit) (h : c.compact = some c') (hc : embedOk c = true) :
@@ -310,7 +310,7 @@ theorem compact_embedOk (c c' : Circuit) (h : c.compact = some c') (hc : embedOk
   · simp only [hok, ↓reduceIte, Option.some.injEq] at h
     subst h
     simp only [embedOk, Bool.and_eq_true, List.isEmpty_iff] at hc ⊢
-    simp [Circuit.rename, hc.1.1]
+    simp [Circuit.rename, hc.1.1, hc.1.2]
   · simp [hok] at h
 
 /-! ## Uniform blocks as regions over lanes
