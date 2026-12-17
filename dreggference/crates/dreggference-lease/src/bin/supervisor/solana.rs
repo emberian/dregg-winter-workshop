@@ -1,11 +1,33 @@
 //! The wallet alone opens the grant, checks the live leaf, verifies each
 //! PayWord and publishes credit. This adapter manages the transport and
 //! waits for an independent sponsor after settlement.
+//!
+//! The operator's `deployment.json` names that sponsor in two fields beside
+//! the worker terms:
+//!
+//! * `sponsor_key`: the sponsor fee payer's Ed25519 public key, 64 lowercase
+//!   hexadecimal digits (`payword-settlement sponsor --check` prints it).
+//!   Every request on a sponsor route must be signed by it.
+//! * `sponsor_peer`: the IPv4 address the sponsor connects from. With
+//!   `--tailnet` the private listener serves the sponsor routes to that
+//!   address and to no other. Loopback callers reach them as well.
+//!
+//! The [desk](dreggference_lease::sponsor) lists prepared claims and accepts
+//! the sponsor's report of a submitted one. A report is a request to look:
+//! this adapter runs `inference-tab inspect` on the lease, which reads the
+//! lease's nullifier marker and the marker's transaction history from the
+//! wallet's own RPC at `confirmed` commitment. The lease is recorded in
+//! `settled.signature` only when that history holds an executed worker
+//! collection (`paid` or `partial`) whose signature is the reported one.
+//! A confirmed bank can still roll back. The sponsor's liveness is the last
+//! signed capacity statement the desk accepted, and must follow the last
+//! recorded settlement.
 use super::*;
+use dreggference_lease::sponsor::{transaction_signature, unhex, Desk, Reply, Step};
+use dreggference_wire::service_offer::Settlement;
 use serde::Deserialize;
 use std::{collections::HashSet, io::Read};
 
-const POOL: &str = "BYu5TXc1CJLw1Z5GjFmAauyXVNuQ7CrpGx6PH4HY5Bwc";
 pub(super) const POOL_ID: &str = "5b44915c71bb70797d952473313475f8e4a501cfdc8ca508d14c5358d21b047a";
 
 #[derive(Deserialize)]
@@ -14,6 +36,8 @@ struct Deployment {
     unit_price: u64,
     pool_id: String,
     max_ticks: u8,
+    sponsor_key: String,
+    sponsor_peer: Ipv4Addr,
 }
 
 pub struct Backend {
@@ -21,13 +45,16 @@ pub struct Backend {
     binary: PathBuf,
     config: Deployment,
     outstanding: Mutex<HashSet<PathBuf>>,
+    pub(super) desk: Desk,
+    // One chain read at a time, and only for an authenticated report.
+    reading: tokio::sync::Mutex<()>,
 }
 
-fn record(path: &Path) -> Result<(Vec<u8>, SystemTime)> {
+fn settlement(path: &Path) -> Result<()> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
+        .open(path.join("settled.signature"))?;
     let meta = file.metadata()?;
     private(&meta)?;
     ensure!(meta.is_file() && meta.len() <= 100, "invalid record");
@@ -35,33 +62,27 @@ fn record(path: &Path) -> Result<(Vec<u8>, SystemTime)> {
     Read::take(file, 101).read_to_end(&mut bytes)?;
     ensure!(bytes.len() as u64 == meta.len(), "incomplete record");
     ensure!(bytes.pop() == Some(b'\n'), "missing record terminator");
-    Ok((bytes, meta.modified()?))
-}
-
-fn settlement(path: &Path) -> Result<SystemTime> {
-    let (receipt, observed) = record(&path.join("settled.signature"))?;
     ensure!(
-        (80..=88).contains(&receipt.len())
-            && receipt
-                .iter()
-                .all(|c| b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz".contains(c)),
-        "invalid sponsor receipt"
-    );
-    Ok(observed)
-}
-
-fn heartbeat(path: &Path, latest: SystemTime) -> Result<()> {
-    let (stamp, mtime) = record(&path.join("sponsor.ready"))?;
-    ensure!(
-        mtime > latest && stamp.len() == 10 && stamp.iter().all(u8::is_ascii_digit),
-        "invalid sponsor record"
-    );
-    let timestamp = std::str::from_utf8(&stamp)?.parse::<u64>()?;
-    ensure!(
-        now().checked_sub(timestamp).is_some_and(|s| s < 60),
-        "stale sponsor heartbeat"
+        std::str::from_utf8(&bytes).is_ok_and(transaction_signature),
+        "invalid settlement record"
     );
     Ok(())
+}
+
+/// The signature `inference-tab inspect` reports for an executed worker
+/// collection. A refund, an unspent lease and a marker without readable
+/// history all yield nothing.
+pub(super) fn executed_claim(inspection: &[u8]) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Status {
+        status: String,
+        signature: Option<String>,
+    }
+    let found: Status = serde_json::from_slice(inspection).ok()?;
+    matches!(found.status.as_str(), "paid" | "partial")
+        .then_some(found.signature)
+        .flatten()
+        .filter(|s| transaction_signature(s))
 }
 
 impl Backend {
@@ -75,6 +96,9 @@ impl Backend {
             "wrong deployment"
         );
         private_file(&root.join("owner.prf"), 32)?;
+        let key = unhex::<32>(&config.sponsor_key).context("invalid sponsor key")?;
+        let desk = Desk::new(root.clone(), key, &config.worker_owner, rand::random())
+            .map_err(anyhow::Error::msg)?;
         Ok(Self {
             binary: root
                 .parent()
@@ -83,28 +107,49 @@ impl Backend {
             root,
             config,
             outstanding: Mutex::default(),
+            desk,
+            reading: tokio::sync::Mutex::new(()),
         })
     }
-    pub fn fields(&self) -> Value {
-        json!({"worker_owner":self.config.worker_owner,"unit_price":self.config.unit_price.to_string(),
-            "max_ticks":self.config.max_ticks,"ticks_per_token":TICKS_PER_TOKEN,
-            "asset":hex::encode([0u8;32]),"network":"solana-devnet","pool":POOL,
-            "endpoint":"wss://fi-demo.dregg.pro/bonsai"})
+    pub fn terms(&self) -> Result<super::offer::BankTerms> {
+        Ok(super::offer::BankTerms {
+            settlement: Settlement::SolanaPool5 { pool: unhex(POOL_ID).context("pool id")?, asset: [0; 32] },
+            payee_owner: unhex(&self.config.worker_owner).context("worker_owner")?,
+            unit_price: self.config.unit_price.into(),
+            max_ticks: self.config.max_ticks.into(),
+        })
     }
     pub fn status(&self) -> &'static str {
         let mut pending = self.outstanding.lock().unwrap();
-        let mut latest = UNIX_EPOCH;
-        for dir in pending.iter() {
-            let Ok(time) = settlement(dir) else {
-                return "settlement_pending";
-            };
-            latest = latest.max(time);
+        if pending.iter().any(|dir| settlement(dir).is_err()) {
+            return "settlement_pending";
         }
-        if heartbeat(&self.root, latest).is_err() {
+        if !self.desk.live() {
             return "sponsor_waiting";
         }
         pending.clear();
         "ready"
+    }
+    pub fn sponsor_peer(&self) -> Ipv4Addr {
+        self.config.sponsor_peer
+    }
+    /// One request on a sponsor route, including the chain read a report asks for.
+    pub async fn sponsor(
+        &self,
+        method: &str,
+        route: &str,
+        signature: Option<&str>,
+        body: &[u8],
+    ) -> Reply {
+        match self.desk.request(method, route, signature, body) {
+            Step::Reply(reply) => reply,
+            Step::Read { lease, signature } => {
+                let _one = self.reading.lock().await;
+                let inspection = self.tab("inspect", &lease, &[]).await;
+                let executed = inspection.ok().and_then(|out| executed_claim(&out));
+                self.desk.observed(&lease, &signature, executed.as_deref())
+            }
+        }
     }
     async fn tab(&self, action: &str, dir: &Path, input: &[u8]) -> Result<Vec<u8>> {
         let duration = if action == "collect" {
@@ -112,12 +157,19 @@ impl Backend {
         } else {
             45 * SEC
         };
+        // The wallet answers admission and delivery with one byte and an
+        // inspection with one short JSON object.
+        let limit = match action {
+            "admit" | "deliver" => 1,
+            "inspect" => 1024,
+            _ => 0,
+        };
         timeout(duration, async {
             let mut child = Command::new(&self.binary)
                 .arg(action)
                 .arg(dir)
                 .stdin(Stdio::piped())
-                .stdout(if matches!(action, "admit" | "deliver") {
+                .stdout(if limit > 0 {
                     Stdio::piped()
                 } else {
                     Stdio::null()
@@ -133,8 +185,8 @@ impl Backend {
                 .await?;
             let mut ack = Vec::new();
             if let Some(out) = child.stdout.take() {
-                out.take(2).read_to_end(&mut ack).await?;
-                ensure!(ack.len() <= 1, "oversized wallet acknowledgement");
+                out.take(limit + 1).read_to_end(&mut ack).await?;
+                ensure!(ack.len() as u64 <= limit, "oversized wallet reply");
             }
             ensure!(child.wait().await?.success(), "wallet refused");
             Ok(ack)

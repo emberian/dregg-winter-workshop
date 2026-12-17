@@ -1,4 +1,6 @@
 use super::*;
+use ed25519_dalek::{Signer, SigningKey};
+use sponsor::{Step, CHALLENGE, CLAIMS, SETTLED};
 use std::{io::Write, os::unix::fs::symlink};
 use tokio_tungstenite::{
     client_async,
@@ -25,17 +27,45 @@ fn fixture() -> (tempfile::TempDir, Arc<Service>) {
     symlink("/bin/true", temp.path().join("bin/inference-tab")).unwrap();
     put(&root.join("owner.prf"), [9; 32]);
     put(&root.join("worker.key"), [8; 57]);
+    put(&root.join("offer.json"), offer::test_terms().to_string());
     put(
         &root.join("deployment.json"),
         json!({
             "max_ticks":16,"unit_price":1,"pool_id":solana::POOL_ID,
-            "worker_owner":"12".repeat(32),"rpc":"PRIVATE"
+            "worker_owner":"12".repeat(32),"rpc":"PRIVATE",
+            "sponsor_key":hex::encode(sponsor_key().verifying_key().to_bytes()),
+            "sponsor_peer":SPONSOR.to_string()
         })
         .to_string(),
     );
-    put(&root.join("sponsor.ready"), format!("{}\n", now()));
     let service = restart(&root);
+    capacity(&service);
     (temp, service)
+}
+const SPONSOR: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 2);
+fn sponsor_key() -> SigningKey {
+    SigningKey::from_bytes(&[7; 32])
+}
+fn desk(s: &Service) -> &sponsor::Desk {
+    &s.bank.sponsored().unwrap().desk
+}
+// One request as the fee payer sends it: a fresh nonce, then the signature.
+fn signed(s: &Service, route: &str, mut body: Value) -> (String, Vec<u8>) {
+    let Step::Reply(challenge) = desk(s).request("GET", CHALLENGE, None, &[]) else {
+        unreachable!()
+    };
+    body["nonce"] = serde_json::from_slice::<Value>(&challenge.body).unwrap()["nonce"].clone();
+    body["worker_owner"] = json!("12".repeat(32));
+    let raw = body.to_string().into_bytes();
+    let signature = sponsor_key().sign(&sponsor::signing_bytes(route, &raw));
+    (hex::encode(signature.to_bytes()), raw)
+}
+fn capacity(s: &Service) {
+    let (signature, body) = signed(s, CLAIMS, json!({"capacity":true,"fetch":null}));
+    let Step::Reply(reply) = desk(s).request("POST", CLAIMS, Some(&signature), &body) else {
+        unreachable!()
+    };
+    assert_eq!(reply.status, 200);
 }
 fn restart(root: &Path) -> Arc<Service> {
     let worker = Worker {
@@ -43,7 +73,7 @@ fn restart(root: &Path) -> Arc<Service> {
         model: root.join("model"),
         binary: root.join("worker"),
     };
-    let files = ["deployment.json", "owner.prf", "worker.key"]
+    let files = ["deployment.json", "offer.json", "owner.prf", "worker.key"]
         .into_iter()
         .map(|s| {
             let p = root.join(s);
@@ -56,6 +86,7 @@ fn restart(root: &Path) -> Arc<Service> {
         worker,
         files,
         pins: json!({}),
+        seller: offer::Seller::open(root, &root.join("worker.key")).unwrap(),
         bank: Backend::Solana(solana::Backend::open(root.to_owned()).unwrap()),
         job: Default::default(),
         pending: Default::default(),
@@ -90,7 +121,18 @@ async fn publish_requires_wallet_credit_and_exclusive_gpu() -> Result<()> {
     let (temp, s) = fixture();
     s.refresh().await?;
     assert_eq!(s.status(), "ready");
-    assert!(!s.offer().to_string().contains("PRIVATE"));
+    let report = s.offer();
+    assert!(!report.to_string().contains("PRIVATE"));
+    // The ready report carries the offer signed for the registry entry in offer.json, with the
+    // bank's terms and the check time it rests on.
+    let signed = offer::read_signed(&report)?;
+    assert_eq!(signed.offer.payee_owner, [0x12; 32]);
+    assert_eq!(signed.offer.issued_unix_s, s.checked.load(SeqCst));
+    assert_eq!(signed.offer.session(), Some("wss://worker.example/bonsai"));
+    assert!(matches!(
+        signed.offer.settlement,
+        dreggference_wire::service_offer::Settlement::SolanaPool5 { asset, .. } if asset == [0; 32]
+    ));
     let staging = temp.path().join("staging");
     make_dir(&staging)?;
     let name = "aa".repeat(32);
@@ -100,20 +142,19 @@ async fn publish_requires_wallet_credit_and_exclusive_gpu() -> Result<()> {
     put(&credit, [0; 33]);
     assert!(s.publish(&staging, name.clone(), 4).is_err());
     put(&credit, [vec![0xaa; 32], vec![0]].concat());
-    let heartbeat = s.root.join("sponsor.ready");
-    put(&heartbeat, format!("{}\n", now() - 61));
-    assert!(s.publish(&staging, name.clone(), 4).is_err());
-    assert!(staged.exists());
-    put(&heartbeat, format!("{}\n", now()));
     let shared = temp.path().join("hardlink");
     fs::hard_link(&s.worker.key, &shared)?;
-    // Pin the hard links as they would exist at startup.
+    // Pin the hard links as they would exist at startup. A restarted
+    // supervisor has heard no capacity statement from the sponsor.
     let s = restart(&s.root);
+    assert!(s.publish(&staging, name.clone(), 4).is_err());
+    assert!(staged.exists());
+    capacity(&s);
     s.refresh().await?;
     let other = File::open(shared)?;
     other.try_lock()?;
     assert_eq!(s.status(), "busy");
-    assert!(s.offer().get("worker_owner").is_none());
+    assert!(s.offer().get("offer").is_none());
     assert!(s.publish(&staging, name.clone(), 4).is_err());
     assert!(staged.exists());
     drop(other);
@@ -124,6 +165,7 @@ async fn publish_requires_wallet_credit_and_exclusive_gpu() -> Result<()> {
     assert!(verify_credit(&dest, 1).is_err());
     let cold = restart(&s.root);
     assert_eq!(cold.status(), "settlement_pending");
+    capacity(&cold);
     cold.refresh().await?;
     assert_eq!(cold.status(), "ready");
     let grant = json!({"request":{"commitment":name,"max_ticks":"4"}});
@@ -167,7 +209,7 @@ async fn caps_and_wallet_refusal_precede_gpu_start() -> Result<()> {
 }
 
 #[tokio::test]
-async fn cold_earned_claim_requires_package_then_receipt_then_fresh_heartbeat() -> Result<()> {
+async fn cold_earned_claim_requires_package_then_chain_read_then_fresh_capacity() -> Result<()> {
     let (_temp, s) = fixture();
     let lease = s.root.join("leases").join("34".repeat(32));
     make_dir(&lease)?;
@@ -176,25 +218,147 @@ async fn cold_earned_claim_requires_package_then_receipt_then_fresh_heartbeat() 
     assert_eq!(s.status(), "settlement_pending");
     put(&lease.join("settlement.json"), b"{}");
     assert!(s.refresh().await.is_err());
-    let receipt = lease.join("settled.signature");
-    put(&receipt, format!("{}\n", "0".repeat(85)));
+    let record = lease.join("settled.signature");
+    let paid = "A".repeat(85);
+    let report = || {
+        let claim = sponsor::claim_id(b"{}");
+        signed(&s, SETTLED, json!({"claim":claim,"signature":paid}))
+    };
+    // The sponsor's report is a request to look. This wallet is /bin/true
+    // and reads no chain, so the report settles nothing.
+    let (signature, body) = report();
+    let bank = s.bank.sponsored().unwrap();
+    let reply = bank.sponsor("POST", SETTLED, Some(&signature), &body).await;
+    assert_eq!(reply.body, br#"{"settled":false}"#);
+    assert!(!record.exists());
     assert_eq!(s.status(), "settlement_pending");
-    sleep(Duration::from_millis(20)).await;
-    put(&receipt, format!("{}\n", "A".repeat(85)));
-    assert_eq!(s.status(), "sponsor_waiting");
-    let heartbeat = s.root.join("sponsor.ready");
-    sleep(Duration::from_millis(20)).await;
-    for t in [now() - 60, now() + 300] {
-        put(&heartbeat, format!("{t}\n"));
-        assert_eq!(s.status(), "sponsor_waiting");
+    // The supervisor's own reading decides: nothing executed, another
+    // transaction executed, then the reported one.
+    for (executed, settled) in [
+        (None, false),
+        (Some("B".repeat(85)), false),
+        (Some(paid.clone()), true),
+    ] {
+        let (signature, body) = report();
+        let Step::Read {
+            lease: dir,
+            signature: reported,
+        } = desk(&s).request("POST", SETTLED, Some(&signature), &body)
+        else {
+            panic!("expected a chain read");
+        };
+        assert_eq!(dir, lease);
+        let reply = desk(&s).observed(&dir, &reported, executed.as_deref());
+        assert_eq!(reply.body, json!({"settled":settled}).to_string().as_bytes());
+        assert_eq!(record.exists(), settled);
     }
-    put(&heartbeat, format!("{}\n", now()));
+    assert_eq!(fs::read(&record)?, format!("{paid}\n").as_bytes());
+    // The capacity statement made before this settlement no longer counts.
+    assert_eq!(s.status(), "sponsor_waiting");
+    assert!(s.refresh().await.is_err());
+    capacity(&s);
     s.refresh().await?;
     assert_eq!(s.status(), "ready");
+    // A record that is not a private regular file is no record. The desk
+    // lists the claim again and a verified report replaces the link.
     let old = s.root.join("old");
-    fs::rename(&heartbeat, &old)?;
-    symlink(&old, &heartbeat)?;
+    fs::rename(&record, &old)?;
+    symlink(&old, &record)?;
+    let cold = restart(&s.root);
+    capacity(&cold);
+    assert!(cold.refresh().await.is_err());
+    assert_eq!(cold.status(), "settlement_pending");
+    let (signature, body) = signed(&cold, CLAIMS, json!({"capacity":false,"fetch":null}));
+    let Step::Reply(listed) = desk(&cold).request("POST", CLAIMS, Some(&signature), &body) else {
+        unreachable!()
+    };
+    assert_eq!(
+        listed.body,
+        json!({"pending":[sponsor::claim_id(b"{}")]}).to_string().as_bytes()
+    );
+    Ok(())
+}
+
+#[test]
+fn only_an_executed_worker_collection_names_a_settlement() {
+    let paid = "A".repeat(85);
+    let inspection = |status: &str, signature: Value| {
+        json!({"status":status,"max_ticks":16,"paid_ticks":5,"refund_lamports":11,
+            "slot":9,"expiry_slot":10,"signature":signature})
+        .to_string()
+        .into_bytes()
+    };
+    for status in ["paid", "partial"] {
+        let found = solana::executed_claim(&inspection(status, json!(paid)));
+        assert_eq!(found.as_deref(), Some(paid.as_str()));
+    }
+    for status in ["refunded", "live", "expired", "spent_unknown"] {
+        assert_eq!(solana::executed_claim(&inspection(status, json!(paid))), None);
+    }
+    assert_eq!(solana::executed_claim(&inspection("paid", json!(null))), None);
+    assert_eq!(solana::executed_claim(&inspection("paid", json!("0".repeat(85)))), None);
+    assert_eq!(solana::executed_claim(b""), None);
+}
+
+// One HTTP request handled as if it had arrived from `from`.
+async fn exchange(s: &Service, from: Ipv4Addr, request: Vec<u8>) -> Result<String> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let mut client = TcpStream::connect(listener.local_addr()?).await?;
+    client.write_all(&request).await?;
+    let (stream, _) = listener.accept().await?;
+    let _ = s.handle(stream, from).await;
+    let mut response = String::new();
+    client.read_to_string(&mut response).await?;
+    Ok(response)
+}
+fn post(route: &str, signature: Option<&str>, body: &[u8]) -> Vec<u8> {
+    let header = signature.map_or(String::new(), |s| format!("X-Sponsor-Signature: {s}\r\n"));
+    let head = format!(
+        "POST {route} HTTP/1.1\r\nHost: worker\r\n{header}Content-Length: {}\r\n\r\n",
+        body.len()
+    );
+    [head.as_bytes(), body].concat()
+}
+
+#[tokio::test]
+async fn sponsor_routes_need_the_fee_payer_signature_and_the_sponsor_address() -> Result<()> {
+    let (_temp, s) = fixture();
+    let s = restart(&s.root);
+    let local = Ipv4Addr::LOCALHOST;
+    let (signature, body) = signed(&s, CLAIMS, json!({"capacity":true,"fetch":null}));
+    // Unsigned, signed by another key, and signed for the other route.
+    let other = SigningKey::from_bytes(&[8; 32]).sign(&sponsor::signing_bytes(CLAIMS, &body));
+    let crossed = sponsor_key().sign(&sponsor::signing_bytes(SETTLED, &body));
+    for wrong in [None, Some(other), Some(crossed)] {
+        let wrong = wrong.map(|s| hex::encode(s.to_bytes()));
+        let response = exchange(&s, local, post(CLAIMS, wrong.as_deref(), &body)).await?;
+        assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+        assert!(!response.contains("pending"));
+    }
+    assert!(!desk(&s).live());
+    assert_eq!(s.status(), "settlement_pending");
+    s.recovering.store(false, SeqCst);
     assert_eq!(s.status(), "sponsor_waiting");
+    // The same bytes from the gateway's address reach no desk.
+    let response = exchange(&s, GATEWAY, post(CLAIMS, Some(&signature), &body)).await?;
+    assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+    assert!(!desk(&s).live());
+    let response = exchange(&s, SPONSOR, post(CLAIMS, Some(&signature), &body)).await?;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.ends_with(r#"{"pending":[]}"#), "{response}");
+    assert!(desk(&s).live());
+    // A nonce is accepted once.
+    let response = exchange(&s, SPONSOR, post(CLAIMS, Some(&signature), &body)).await?;
+    assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+    // The sponsor's address reaches no buyer route.
+    let offer = b"GET /v1/inference/offer HTTP/1.1\r\nHost: worker\r\n\r\n".to_vec();
+    let response = exchange(&s, SPONSOR, offer.clone()).await?;
+    assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+    let response = exchange(&s, GATEWAY, offer).await?;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let challenge = format!("GET {CHALLENGE} HTTP/1.1\r\nHost: worker\r\n\r\n").into_bytes();
+    let response = exchange(&s, SPONSOR, challenge).await?;
+    assert!(response.contains(r#"{"nonce":""#), "{response}");
     Ok(())
 }
 
@@ -353,7 +517,8 @@ async fn websocket_admission_origin_single_nonce_and_offer() -> Result<()> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let addr = listener.local_addr()?;
     let service = s.clone();
-    let server = tokio::spawn(async move { service.listen(listener, Ipv4Addr::LOCALHOST).await });
+    let server =
+        tokio::spawn(async move { service.listen(listener, &[Ipv4Addr::LOCALHOST]).await });
     let mut http = TcpStream::connect(addr).await?;
     http.write_all(b"GET /v1/inference/offer HTTP/1.1\r\nHost: localhost\r\n\r\n")
         .await?;
@@ -462,7 +627,7 @@ async fn native_vulkan_identity_and_private_lease_socket() -> Result<()> {
         let run = service.run_worker(&mut ctl, &dir, 16, [4; 32], &lock);
         let attach = async {
             let (tcp, _) = listener.accept().await?;
-            service.handle(tcp).await
+            service.handle(tcp, Ipv4Addr::LOCALHOST).await
         };
         let (result, connected) = tokio::join!(run, attach);
         connected?;

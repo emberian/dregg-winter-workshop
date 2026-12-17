@@ -8,7 +8,7 @@ mod fixture;
 #[allow(dead_code)] // Shared with the native buyer driver, which exercises other entry points.
 mod local_chain;
 
-use super::super::{fingerprint, Backend as ServiceBank, Service, Worker};
+use super::super::{fingerprint, offer, Backend as ServiceBank, Service, Worker};
 use super::*;
 use dreggference_lease::eth::atomic_write;
 use fixture::{directory, now, put_json, ChildGuard};
@@ -21,8 +21,11 @@ use std::fs;
 fn reopen(root: &Path) -> Result<Service> {
     let bank = Backend::open(root.to_owned())?;
     ensure!(!bank.tailnet_allowed());
+    if !root.join("offer.json").exists() {
+        put_json(&root.join("offer.json"), &offer::test_terms())?;
+    }
     let mut files = vec![];
-    for name in ["deployment.json", "signer.key", "worker.key"] {
+    for name in ["deployment.json", "offer.json", "signer.key", "worker.key"] {
         let file = root.join(name);
         files.push((file.clone(), fingerprint(&file)?));
     }
@@ -36,6 +39,7 @@ fn reopen(root: &Path) -> Result<Service> {
         },
         files,
         pins: json!({}),
+        seller: offer::Seller::open(root, &root.join("worker.key"))?,
         bank: ServiceBank::Eth(bank),
         job: Default::default(),
         pending: Default::default(),
@@ -82,14 +86,19 @@ async fn run(code: &[u8], verifier: &[u8], funding: Funding) -> Result<()> {
     ensure!(live.status() == "settlement_pending");
     live.refresh().await?;
     ensure!(live.status() == "ready");
-    let fields = live.offer();
+    let signed = offer::read_signed(&live.offer())?;
+    let dreggference_wire::service_offer::Settlement::Ethereum { chain_id, escrow, worker, early_ticks, .. } =
+        signed.offer.settlement
+    else {
+        bail!("an Ethereum operator signed another settlement")
+    };
     ensure!(
-        fields["network"] == grant["network"]
-            && fields["pool"] == grant["escrow"]
-            && fields["worker"] == encode(&order.signer)
-            && fields["unit_price"] == PRICE.to_string()
+        chain_id == bank.chain
+            && encode(&escrow) == grant["escrow"]
+            && worker == order.signer
+            && signed.offer.unit_price == PRICE
     );
-    ensure!(fields.get("early_ticks").is_some() == early);
+    ensure!((early_ticks != 0) == early);
 
     let mut wrong = grant.clone();
     wrong["admissionSecret"] = json!(encode(&random::<Word>()));
@@ -286,7 +295,7 @@ async fn run(code: &[u8], verifier: &[u8], funding: Funding) -> Result<()> {
         }
     }
     put_json(&root.join("deployment.json"), &config)?;
-    ensure!(replay.status() == "offline" && replay.offer().get("pool").is_none());
+    ensure!(replay.status() == "offline" && replay.offer().get("offer").is_none());
     Ok(())
 }
 

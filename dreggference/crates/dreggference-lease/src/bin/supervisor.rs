@@ -4,6 +4,7 @@ use anyhow::{bail, ensure, Context, Result};
 use dreggference_lease::{
     capture::{hello_request, Capture, Frame},
     eth::MODEL_SHA,
+    sponsor,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -47,6 +48,8 @@ use tokio_tungstenite::{
 mod answer;
 #[path = "supervisor/ethereum.rs"]
 mod ethereum;
+#[path = "supervisor/offer.rs"]
+mod offer;
 #[path = "supervisor/solana.rs"]
 mod solana;
 #[cfg(test)]
@@ -58,6 +61,8 @@ const TICKS_PER_TOKEN: u8 = 4;
 const WS_LIMIT: usize = 65_536;
 type Ws = WebSocketStream<TcpStream>;
 const SEC: Duration = Duration::from_secs(1);
+/// The workshop gateway's address on the private network.
+const GATEWAY: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 3);
 
 fn now() -> u64 {
     SystemTime::now()
@@ -500,10 +505,17 @@ impl Backend {
             Self::Eth(b) => b.status(),
         }
     }
-    fn fields(&self) -> Value {
+    // Only the Solana bank has a separate fee sponsor.
+    fn sponsored(&self) -> Option<&solana::Backend> {
         match self {
-            Self::Solana(b) => b.fields(),
-            Self::Eth(b) => b.fields(),
+            Self::Solana(b) => Some(b),
+            Self::Eth(_) => None,
+        }
+    }
+    fn terms(&self) -> Result<offer::BankTerms> {
+        match self {
+            Self::Solana(b) => b.terms(),
+            Self::Eth(b) => b.terms(),
         }
     }
     async fn check(&self) -> Result<()> {
@@ -542,6 +554,7 @@ struct Service {
     worker: Worker,
     files: Vec<(PathBuf, Fingerprint)>,
     pins: Value,
+    seller: offer::Seller,
     bank: Backend,
     job: tokio::sync::Mutex<()>,
     pending: Mutex<Option<Attachment>>,
@@ -558,6 +571,7 @@ impl Service {
             worker.key.clone(),
             worker.model.clone(),
             root.join("deployment.json"),
+            root.join("offer.json"),
         ];
         if eth {
             paths.push(root.join("signer.key"));
@@ -571,12 +585,15 @@ impl Service {
             .collect::<Result<_>>()?;
         let bank = Backend::open(&root, eth, tailnet)?;
         let pins = worker.identify().await?;
+        let seller = offer::Seller::open(&root, &worker.key)?;
+        ensure!(seller.matches(&pins), "worker.key does not hold the keys the worker reports");
         let service = Self {
             keep_final_reply: false,
             root,
             worker,
             files,
             pins,
+            seller,
             bank,
             job: tokio::sync::Mutex::new(()),
             pending: Mutex::new(None),
@@ -615,16 +632,18 @@ impl Service {
             "offline"
         }
     }
+    /// The public availability report. A `ready` report carries the signed `DRGOFFR1` offer (hex)
+    /// issued at the last bank check; every other status is an unsigned availability word that
+    /// can never enable funding.
     fn offer(&self) -> Value {
         let status = self.status();
-        let mut offer = json!({"version":1,"status":status,"available":status=="ready","observed_unix_s":now()});
-        if status == "ready" {
-            let fields = offer.as_object_mut().unwrap();
-            fields.extend(self.bank.fields().as_object().unwrap().clone());
-            fields.extend(self.pins.as_object().unwrap().clone());
-            fields.insert("checked_unix_s".into(), json!(self.checked.load(SeqCst)));
-            fields.insert("model".into(), json!("Ternary-Bonsai-2-2B"));
-            fields.insert("model_sha256".into(), json!(MODEL_SHA));
+        let signed = (status == "ready")
+            .then(|| self.bank.terms().and_then(|t| self.seller.signed(self.checked.load(SeqCst), t)))
+            .and_then(Result::ok);
+        let status = if status == "ready" && signed.is_none() { "offline" } else { status };
+        let mut offer = json!({"version":2,"status":status,"available":signed.is_some(),"observed_unix_s":now()});
+        if let Some(wire) = signed {
+            offer["offer"] = json!(wire);
         }
         offer
     }
@@ -822,33 +841,74 @@ impl Service {
             ],
         }
     }
-    async fn handshake(&self, mut stream: TcpStream) -> Result<Option<(Ws, bool)>> {
-        let [offer, control, compute] = self.routes();
-        // Offer reads are ordinary HTTP, never websocket upgrades. Leave the
-        // exact original bytes for tungstenite to verify on upgrade paths.
-        let mut buf = [0u8; 8192];
-        let line = loop {
-            let n = stream.peek(&mut buf).await?;
-            if buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
-                break std::str::from_utf8(buf[..n].split(|&c| c == b'\r').next().unwrap())?;
+    // The sponsor routes are ordinary HTTP with a short signed body. Only
+    // the configured sponsor address and loopback callers reach the desk.
+    async fn sponsor(&self, mut stream: TcpStream, head: usize, from: Ipv4Addr) -> Result<()> {
+        let mut request = vec![0; head];
+        stream.read_exact(&mut request).await?;
+        let mut headers = [httparse::EMPTY_HEADER; 32];
+        let mut parsed = httparse::Request::new(&mut headers);
+        ensure!(
+            matches!(parsed.parse(&request), Ok(httparse::Status::Complete(n)) if n == head),
+            "invalid request"
+        );
+        let (mut length, mut signature) = (0, None);
+        for header in parsed.headers.iter() {
+            let value = std::str::from_utf8(header.value)?.trim();
+            if header.name.eq_ignore_ascii_case("Content-Length") {
+                length = value.parse::<usize>()?;
+            } else if header.name.eq_ignore_ascii_case("Transfer-Encoding") {
+                bail!("unsupported framing");
+            } else if header.name.eq_ignore_ascii_case(sponsor::SIGNATURE_HEADER) {
+                signature = Some(value);
             }
-            ensure!(n > 0 && n < buf.len(), "invalid request");
-            sleep(Duration::from_millis(10)).await;
-        };
-        let path = line
-            .strip_prefix("GET ")
-            .and_then(|l| {
-                l.strip_suffix(" HTTP/1.1")
-                    .or_else(|| l.strip_suffix(" HTTP/1.0"))
-            })
-            .context("expected GET")?;
-        let is_control = path == control;
-        if path == offer || path == "/offer" {
-            http(&mut stream, "200 OK", &self.offer().to_string()).await?;
-            return Ok(None);
         }
-        if !is_control && path != compute {
-            http(&mut stream, "404 Not Found", "{}").await?;
+        ensure!(length <= sponsor::BODY_LIMIT, "oversized sponsor request");
+        let mut body = vec![0; length];
+        stream.read_exact(&mut body).await?;
+        let desk = self
+            .bank
+            .sponsored()
+            .filter(|bank| from.is_loopback() || from == bank.sponsor_peer());
+        let Some(bank) = desk else {
+            return http(&mut stream, "403 Forbidden", b"{}").await;
+        };
+        let (method, route) = (parsed.method.unwrap(), parsed.path.unwrap());
+        let reply = bank.sponsor(method, route, signature, &body).await;
+        let status = match reply.status {
+            200 => "200 OK",
+            400 => "400 Bad Request",
+            401 => "401 Unauthorized",
+            404 => "404 Not Found",
+            _ => "500 Internal Server Error",
+        };
+        http(&mut stream, status, &reply.body).await
+    }
+    async fn handshake(
+        &self,
+        mut stream: TcpStream,
+        from: Ipv4Addr,
+        (method, path, head): (&str, &str, usize),
+    ) -> Result<Option<(Ws, bool)>> {
+        let [offer, control, compute] = self.routes();
+        ensure!(method == "GET", "expected GET");
+        let is_control = path == control;
+        // Every route but the sponsor's belongs to the gateway and to
+        // loopback callers.
+        let reply = if !from.is_loopback() && from != GATEWAY {
+            Some(("403 Forbidden", "{}".to_owned()))
+        } else if path == offer || path == "/offer" {
+            Some(("200 OK", self.offer().to_string()))
+        } else if !is_control && path != compute {
+            Some(("404 Not Found", "{}".to_owned()))
+        } else {
+            None
+        };
+        if let Some((status, body)) = reply {
+            // Take the request off the socket so the reply is not cut short
+            // by a reset. Upgrade paths leave it for tungstenite.
+            stream.read_exact(&mut vec![0; head]).await?;
+            http(&mut stream, status, body.as_bytes()).await?;
             return Ok(None);
         }
         let callback =
@@ -878,8 +938,14 @@ impl Service {
         let ws = accept_hdr_async_with_config(stream, callback, Some(config)).await?;
         Ok(Some((ws, is_control)))
     }
-    async fn handle(&self, stream: TcpStream) -> Result<()> {
-        let Some((mut ws, is_control)) = timeout(5 * SEC, self.handshake(stream)).await?? else {
+    async fn handle(&self, stream: TcpStream, from: Ipv4Addr) -> Result<()> {
+        let (method, path, head) = timeout(5 * SEC, request_line(&stream)).await??;
+        if path.starts_with("/v1/inference/sponsor/") {
+            // A sponsor report waits for one wallet inspection of the chain.
+            return timeout(60 * SEC, self.sponsor(stream, head, from)).await?;
+        }
+        let upgrade = self.handshake(stream, from, (&method, &path, head));
+        let Some((mut ws, is_control)) = timeout(5 * SEC, upgrade).await?? else {
             return Ok(());
         };
         if is_control {
@@ -902,29 +968,34 @@ impl Service {
         } else {
             None
         };
+        let mut peers = vec![GATEWAY];
+        peers.extend(self.bank.sponsored().map(|bank| bank.sponsor_peer()));
         let serve_private = async {
             match private {
-                Some(listener) => self.listen(listener, Ipv4Addr::new(100, 64, 0, 3)).await,
+                Some(listener) => self.listen(listener, &peers).await,
                 None => std::future::pending().await,
             }
         };
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         tokio::select! {
-            result=self.listen(local,Ipv4Addr::LOCALHOST)=>result,
+            result=self.listen(local,&[Ipv4Addr::LOCALHOST])=>result,
             result=serve_private=>result,
             _=self.refresh_loop()=>bail!("readiness task exited"),
             _=term.recv()=>Ok(()),
             _=tokio::signal::ctrl_c()=>Ok(()),
         }
     }
-    async fn listen(self: &Arc<Self>, listener: TcpListener, peer: Ipv4Addr) -> Result<()> {
+    async fn listen(self: &Arc<Self>, listener: TcpListener, peers: &[Ipv4Addr]) -> Result<()> {
         let slots = Arc::new(Semaphore::new(64));
         loop {
             let (mut stream, addr) = listener.accept().await?;
-            if addr.ip() != peer {
-                let _ = http(&mut stream, "403 Forbidden", "{}").await;
-                continue;
-            }
+            let from = match addr.ip() {
+                std::net::IpAddr::V4(ip) if peers.contains(&ip) => ip,
+                _ => {
+                    let _ = http(&mut stream, "403 Forbidden", b"{}").await;
+                    continue;
+                }
+            };
             let Ok(slot) = slots.clone().try_acquire_owned() else {
                 continue;
             };
@@ -932,7 +1003,7 @@ impl Service {
             tokio::spawn(async move {
                 let _slot = slot;
                 // No request data or diagnostic text enters access logs.
-                let _ = service.handle(stream).await;
+                let _ = service.handle(stream, from).await;
             });
         }
     }
@@ -944,9 +1015,31 @@ fn origin_ok(req: &Request) -> bool {
         Some(site) => site == "https://fi-demo.dregg.pro" && origins.next().is_none(),
     }
 }
-async fn http(stream: &mut TcpStream, status: &str, body: &str) -> Result<()> {
-    let response=format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
-    stream.write_all(response.as_bytes()).await?;
+// Offer reads and sponsor requests are ordinary HTTP, never websocket
+// upgrades. Peek, so the exact original bytes remain for tungstenite to
+// verify on upgrade paths. Returns the method, the path and the length of
+// the header block.
+async fn request_line(stream: &TcpStream) -> Result<(String, String, usize)> {
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = stream.peek(&mut buf).await?;
+        if let Some(end) = buf[..n].windows(4).position(|w| w == b"\r\n\r\n") {
+            let line = std::str::from_utf8(buf[..n].split(|&c| c == b'\r').next().unwrap())?;
+            let (method, path) = line
+                .strip_suffix(" HTTP/1.1")
+                .or_else(|| line.strip_suffix(" HTTP/1.0"))
+                .and_then(|l| l.split_once(' '))
+                .context("expected an HTTP/1 request")?;
+            return Ok((method.into(), path.into(), end + 4));
+        }
+        ensure!(n > 0 && n < buf.len(), "invalid request");
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+async fn http(stream: &mut TcpStream, status: &str, body: &[u8]) -> Result<()> {
+    let head=format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len());
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(body).await?;
     stream.shutdown().await?;
     Ok(())
 }
