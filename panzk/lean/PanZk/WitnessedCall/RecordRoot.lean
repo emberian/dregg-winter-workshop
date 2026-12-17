@@ -1,4 +1,5 @@
 import PanZk.WitnessedCall.RecordPoly
+import PanZk.Zkvm.SemBookFacts
 
 /-! # `PanZk.WitnessedCall.RecordRoot` — `dir_root` satisfies its contract
 
@@ -225,15 +226,18 @@ theorem forall_mem5 {α : Type} {P : α → Prop} {a b c d e : α} (ha : P a) (h
 theorem recordBook_srcs : recordBook.srcs = [rootSrc, kdfSrc, recStartSrc, chunkSrc, recEndSrc] := by
   unfold recordBook; rfl
 
+/-- **The record book passes the anchor gate and makes one row-0 call a target**, decided over its
+regions' facts (`SemBookFacts.anchors_of_facts`), which read the operations and compile nothing. -/
+theorem recordBook_anchors : checkBookAnchors recordBook 0 = true ∧ row0Once recordBook 0 = true :=
+  PanZk.Zkvm.SemBookFacts.anchors_of_facts _ _ (by decide +kernel)
+
 attribute [local irreducible] RegionSatisfiesContract in
-/-- **The record book from its regions.** When every record region satisfies its contract and the
-book passes `checkBookAnchors`, every status-0 root record of `recordBook` satisfies `rootC`.
-`root_satisfies` supplies `dir_root`; `RecordKdf.kdf_satisfies`, `start_satisfies`,
-`end_satisfies` (RecordChain.lean) and `chunk_satisfies` (RecordChunk.lean) the other regions, and
-`recordBook_sound` (RecordChunk.lean) applies them. `hanch` is decided by
-`checkBookAnchors recordBook 0`, whose kernel evaluation of `compile chunkSrc` needs more than
-12 GB. -/
-theorem recordBook_sound_of (H : Hash8) (hanch : checkBookAnchors recordBook 0 = true)
+/-- **The record book from its regions.** When every record region satisfies its contract, every
+status-0 root record of `recordBook` satisfies `rootC`. `root_satisfies` supplies `dir_root`;
+`RecordKdf.kdf_satisfies`, `start_satisfies`, `end_satisfies` (RecordChain.lean) and
+`chunk_satisfies` (RecordChunk.lean) the other regions, and `recordBook_sound` (RecordChunk.lean)
+applies them; the anchor gate is `recordBook_anchors`. -/
+theorem recordBook_sound_of (H : Hash8)
     (hkdf : RegionSatisfiesContract recordBook (spongeOf H) (recordContracts H) kdfSrc)
     (hstart : RegionSatisfiesContract recordBook (spongeOf H) (recordContracts H) recStartSrc)
     (hchunk : RegionSatisfiesContract recordBook (spongeOf H) (recordContracts H) chunkSrc)
@@ -246,11 +250,12 @@ theorem recordBook_sound_of (H : Hash8) (hanch : checkBookAnchors recordBook 0 =
     rw [recordBook_srcs]
     exact forall_mem5 (P := RegionSatisfiesContract recordBook (spongeOf H) (recordContracts H))
       (root_satisfies H) hkdf hstart hchunk hend
-  exact prove_sembook_sound recordBook 0 hanch (spongeOf H) (recordContracts H) hR mem rec hsem hentry hok
+  exact prove_sembook_sound recordBook 0 recordBook_anchors.1 (spongeOf H) (recordContracts H) hR mem rec hsem hentry hok
 
 end PanZk.WitnessedCall.RecordBook
 
 #assert_std_axioms
   PanZk.WitnessedCall.RecordBook.keccak_root
   PanZk.WitnessedCall.RecordBook.root_satisfies
+  PanZk.WitnessedCall.RecordBook.recordBook_anchors
   PanZk.WitnessedCall.RecordBook.recordBook_sound_of
