@@ -9,6 +9,9 @@ use std::io::Write;
 const HOST: u8 = 0xa1;
 const MAGIC: &[u8; 8] = b"PAIDUP01";
 
+#[path = "native_recovery.rs"]
+mod native_recovery;
+
 fn binding(home: &Home, bounty: &RatchetBounty) -> Digest50 {
     digest50(
         b"lair.paid-upgrade.binding.v1",
@@ -155,6 +158,10 @@ fn restore(
 fn resume() {
     let dir = PathBuf::from(std::env::var_os("DWW_FUNDED_UPGRADE").unwrap());
     let stage = std::env::var("DWW_STAGE").unwrap().parse::<u8>().unwrap();
+    run_phase(dir, stage);
+}
+
+fn run_phase(dir: PathBuf, stage: u8) {
     assert!((1..=5).contains(&stage));
     let (base, keys, signer) = bare(HOST, Requirement::Lean);
     // Deterministic local fixture, equivalent to an authenticated funded
@@ -218,9 +225,20 @@ fn resume() {
                 ));
             }
         }
-        let (home, offer) =
+        let (mut home, offer) =
             restore(base, &signer, &genesis, &bounty, previous, &bytes, pin).unwrap();
         assert!(bytes == encode(&home, &genesis, &bounty, previous, offer));
+        if stage == 3 {
+            // Both the pre-payment ledger and the signed post-payment
+            // latch are genuine. Even a new outer pin cannot pair them.
+            let paid = home.pool5.replace(genesis.clone()).unwrap();
+            let mixed = encode(&home, &genesis, &bounty, previous, offer);
+            home.attach_pool5_ledger(paid);
+            assert!(matches!(
+                reload(Requirement::Lean, &mixed, sha256(&mixed)),
+                Err(WireError::Invalid("inconsistent recovery stage"))
+            ));
+        }
         (home, offer)
     };
     if stage == 2 {
