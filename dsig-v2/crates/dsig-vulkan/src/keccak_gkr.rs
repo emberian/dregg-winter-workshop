@@ -33,14 +33,18 @@ const MAX_RANGES: usize = 80;
 /// Read little-endian bytes into `BinExt`s, the copy spread over the worker threads (a layer's table
 /// is 32 MiB at 2^17 permutations).
 fn binexts_par(bytes: &[u8]) -> Vec<BinExt> {
-    let mut out = vec![BinExt::ZERO; bytes.len() / 40];
-    dsig_field::par::for_each_chunk_mut(&mut out, 1 << 14, |off, chunk| {
-        let src = &bytes[40 * off..40 * (off + chunk.len())];
-        // SAFETY: `BinExt` is `#[repr(transparent)]` over `[GF2_64; 5]`, 40 bytes with no padding,
-        // so the chunk is `40 * len` initialized bytes and every byte pattern is a value.
-        let dst = unsafe { core::slice::from_raw_parts_mut(chunk.as_mut_ptr().cast::<u8>(), 40 * chunk.len()) };
-        dst.copy_from_slice(src);
+    let n = bytes.len() / 40;
+    let mut out: Vec<BinExt> = Vec::with_capacity(n);
+    dsig_field::par::for_each_chunk_mut(&mut out.spare_capacity_mut()[..n], 1 << 14, |off, chunk| {
+        // SAFETY: `BinExt` is `#[repr(transparent)]` over `[GF2_64; 5]`, 40 bytes with no padding
+        // and no invalid patterns; the chunk is `40 * len` bytes of `out`'s spare capacity,
+        // disjoint from `bytes`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr().add(40 * off), chunk.as_mut_ptr().cast::<u8>(), 40 * chunk.len());
+        }
     });
+    // SAFETY: the loop above wrote every element of `0..n`.
+    unsafe { out.set_len(n) };
     out
 }
 
@@ -119,7 +123,20 @@ impl GpuKeccakGkrAccelerator {
             s.traces += 1;
             s.trace_kernel_ms += ms;
         });
-        Ok(GpuKeccakTrace { accel: self.clone(), trace, layers: rounds + 1 })
+        let groups = inputs.len() / MIN_INSTANCES;
+        let ranges = groups.div_ceil(groups.div_ceil(groups.min(MAX_RANGES)));
+        let dev = &self.dev;
+        let bufs = LayerBuffers {
+            weights: dev.buffer((STATE_BITS * 40) as u64)?,
+            eq_hi: dev.buffer((groups * 40) as u64)?,
+            scaled: dev.buffer((groups * STATE_BITS * 40) as u64)?,
+            partial: dev.buffer((ranges * GRID_WORDS * 4) as u64)?,
+            sums: dev.buffer((GRID_WORDS * 4) as u64)?,
+            coef: dev.buffer((MIN_INSTANCES * 40) as u64)?,
+            lut: dev.buffer(32 * 256 * 40)?,
+            table: dev.buffer((groups * STATE_BITS * 40) as u64)?,
+        };
+        Ok(GpuKeccakTrace { accel: self.clone(), trace, layers: rounds + 1, bufs })
     }
 }
 
@@ -128,6 +145,20 @@ pub struct GpuKeccakTrace {
     accel: GpuKeccakGkrAccelerator,
     trace: GpuTrace,
     layers: usize,
+    bufs: LayerBuffers,
+}
+
+/// The layer kernels' buffers, made once per trace (every layer has the same shapes).
+struct LayerBuffers {
+    weights: Buffer,
+    eq_hi: Buffer,
+    /// `eq_hi[g] w[j]`, `groups * 1600` elements.
+    scaled: Buffer,
+    partial: Buffer,
+    sums: Buffer,
+    coef: Buffer,
+    lut: Buffer,
+    table: Buffer,
 }
 
 impl GpuKeccakTrace {
@@ -174,27 +205,23 @@ impl GpuKeccakTrace {
         let gpw = groups.div_ceil(groups.min(MAX_RANGES));
         let ranges = groups.div_ceil(gpw);
         let n = groups * STATE_BITS;
-        let wbuf = dev.buffer((STATE_BITS * 40) as u64)?;
-        let eqbuf = dev.buffer((groups * 40) as u64)?;
-        let wg = dev.buffer((n * 40) as u64)?;
-        let partial = dev.buffer((ranges * GRID_WORDS * 4) as u64)?;
-        let out = dev.buffer((GRID_WORDS * 4) as u64)?;
+        let b = &self.bufs;
         let push = [self.layers as u32, layer as u32, crate::to_u32(groups, "groups")?, gpw as u32];
         let scale = [
-            Step::Upload(&wbuf, binexts_as_bytes(weights)),
-            Step::Upload(&eqbuf, binexts_as_bytes(eq_hi)),
+            Step::Upload(&b.weights, binexts_as_bytes(weights)),
+            Step::Upload(&b.eq_hi, binexts_as_bytes(eq_hi)),
             Step::TimerStart,
-            Step::Dispatch(Kernel::KeccakGkrScale, vec![&wbuf, &eqbuf, &wg], [crate::to_u32(n, "weights")?, 0, 0, 0], crate::groups64(n)?),
+            Step::Dispatch(Kernel::KeccakGkrScale, vec![&b.weights, &b.eq_hi, &b.scaled], [crate::to_u32(n, "weights")?, 0, 0, 0], crate::groups64(n)?),
             Step::TimerStop,
         ];
         dev.run_with(&scale, |_| ())?;
         self.accel.record(|s, ms| s.scale_kernel_ms += ms);
         let steps = [
             Step::TimerStart,
-            Step::Dispatch(Kernel::KeccakGkrGrid, vec![&self.trace.buffer, &wg, &self.accel.consts, &partial], push, 3 * ranges as u32),
-            Step::Dispatch(Kernel::KeccakGkrReduce, vec![&partial, &out], [GRID_WORDS as u32, ranges as u32, 0, 0], crate::groups64(GRID_WORDS)?),
+            Step::Dispatch(Kernel::KeccakGkrGrid, vec![&self.trace.buffer, &b.scaled, &self.accel.consts, &b.partial], push, 3 * ranges as u32),
+            Step::Dispatch(Kernel::KeccakGkrReduce, vec![&b.partial, &b.sums], [GRID_WORDS as u32, ranges as u32, 0, 0], crate::groups64(GRID_WORDS)?),
             Step::TimerStop,
-            Step::Download(&out, 0, (GRID_WORDS * 4) as u64),
+            Step::Download(&b.sums, 0, (GRID_WORDS * 4) as u64),
         ];
         let flat = dev.run_with(&steps, |s| copy_bytes_to_binexts(s[0]))?;
         self.accel.record(|s, ms| {
@@ -213,21 +240,19 @@ impl GpuKeccakTrace {
         let dev = &self.accel.dev;
         let groups = self.groups();
         let out_bytes = (groups * STATE_BITS * 40) as u64;
-        let cbuf = dev.buffer((MIN_INSTANCES * 40) as u64)?;
-        let lut = dev.buffer(32 * 256 * 40)?;
-        let out = dev.buffer(out_bytes)?;
+        let b = &self.bufs;
         let steps = [
-            Step::Upload(&cbuf, binexts_as_bytes(coef)),
+            Step::Upload(&b.coef, binexts_as_bytes(coef)),
             Step::TimerStart,
-            Step::Dispatch(Kernel::KeccakGkrLut, vec![&cbuf, &lut], [0; 4], crate::groups64(32 * 256 * 10)?),
+            Step::Dispatch(Kernel::KeccakGkrLut, vec![&b.coef, &b.lut], [0; 4], crate::groups64(32 * 256 * 10)?),
             Step::Dispatch(
                 Kernel::KeccakGkrTable,
-                vec![&self.trace.buffer, &lut, &self.accel.consts, &out],
+                vec![&self.trace.buffer, &b.lut, &self.accel.consts, &b.table],
                 [self.layers as u32, layer as u32, 0, 0],
                 crate::to_u32(5 * groups, "workgroups")?,
             ),
             Step::TimerStop,
-            Step::Download(&out, 0, out_bytes),
+            Step::Download(&b.table, 0, out_bytes),
         ];
         let table = dev.run_with(&steps, |s| binexts_par(s[0]))?;
         self.accel.record(|s, ms| {
