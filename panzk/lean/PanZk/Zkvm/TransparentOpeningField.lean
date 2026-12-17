@@ -322,16 +322,159 @@ def ColsAt (W : Nat → BitVec 64) (bitVars tP tL : Nat) : Prop :=
 theorem extW_shift (W : Nat → BitVec 64) (t o : Nat) : extW (fun j => W (t + j)) o = extW W (t + o) :=
   PanZk.Zkvm.TransparentOpeningSound.extW_congr _ _ _ _ fun k _ => by rw [Nat.add_assoc]
 
+/-! ## Advice reads -/
+
+open PanZk.Zkvm.BinExtVole (limbOf limbOf_ofWords_0 limbOf_ofWords_1 limbOf_ofWords_2 limbOf_ofWords_3
+  limbOf_ofWords_4 coord ext_coord)
+
+theorem limbOf_lt (x : BinExt320) (l : Nat) : limbOf x l < 2 ^ 64 := (x.1.getD l CommRingOps.zero).isLt
+
+/-- A field value is the field value of its five limbs. -/
+theorem ofWords_limbOf (x : BinExt320) :
+    BinExt320.ofWords (limbOf x 0) (limbOf x 1) (limbOf x 2) (limbOf x 3) (limbOf x 4) = x := by
+  apply ext_coord
+  intro c hc
+  unfold coord
+  obtain h | h | h | h | h : c / 64 = 0 ∨ c / 64 = 1 ∨ c / 64 = 2 ∨ c / 64 = 3 ∨ c / 64 = 4 := by omega
+  · rw [h, limbOf_ofWords_0, Nat.mod_eq_of_lt (limbOf_lt _ _)]
+  · rw [h, limbOf_ofWords_1, Nat.mod_eq_of_lt (limbOf_lt _ _)]
+  · rw [h, limbOf_ofWords_2, Nat.mod_eq_of_lt (limbOf_lt _ _)]
+  · rw [h, limbOf_ofWords_3, Nat.mod_eq_of_lt (limbOf_lt _ _)]
+  · rw [h, limbOf_ofWords_4, Nat.mod_eq_of_lt (limbOf_lt _ _)]
+
+theorem limbs_getD_toNat (x : BinExt320) (k : Nat) (hk : k < 5) : ((limbs x).getD k 0#64).toNat = limbOf x k := by
+  rw [PanZk.Zkvm.TransparentOpeningField.limbs_getD x k hk, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (limbOf_lt _ _)]
+
+/-- An advice cell whose five words are a field value's limbs holds the field value. -/
+theorem advVal_of_limbs (heap : BitVec 64 → BitVec 64 × BitVec 64) (a : BitVec 64) (x : BinExt320)
+    (h : ∀ k < 5, cellWord heap a k = (limbs x).getD k 0#64) : advVal heap a = x := by
+  unfold advVal
+  rw [h 0 (by decide), h 1 (by decide), h 2 (by decide), h 3 (by decide), h 4 (by decide),
+    limbs_getD_toNat x 0 (by decide), limbs_getD_toNat x 1 (by decide), limbs_getD_toNat x 2 (by decide),
+    limbs_getD_toNat x 3 (by decide), limbs_getD_toNat x 4 (by decide), ofWords_limbOf]
+
+/-- **`valBad`**, enabled: a clear result means the advice cell at `c` holds `f`'s value. -/
+theorem tri_valBad (E : Env) (R : Nat → Nat → Prop) (hR : Mono R) (en c f : Nat) (hen : (E.w en).getLsbD 0 = true) :
+    Tri E (fun n e => R n e ∧ en < n ∧ c < n ∧ f < e) (valBad en c f)
+      (fun b n e => R n e ∧ b < n ∧ ((E.w b).getLsbD 0 = false → advVal E.heap (E.w c) = E.x f)) := by
+  unfold valBad
+  refine tri_bind E (tri_conseq E (tri_frame E (tri_readCells E en c 3 hen) (fun n e => R n e ∧ f < e)
+    (fun n e n' e' hn he ⟨h1, h2⟩ => ⟨hR n e n' e' hn he h1, by omega⟩))
+    (fun n e ⟨h, h1, h2, h3⟩ => ⟨⟨h1, h2⟩, h, h3⟩) fun _ _ _ h => h) fun ws => ?_
+  refine tri_bind E (tri_extToWords E _ f) fun fw => ?_
+  let F : Nat → Nat → Prop := fun n e => R n e ∧ (∀ m < 6, E.w (ws.getD m 0) = cellWord E.heap (E.w c) m) ∧
+    ws.length = 6 ∧ ∃ a, fw = [a, a + 1, a + 2, a + 3, a + 4] ∧ ∀ k < 5, E.w (a + k) = (limbs (E.x f)).getD k 0#64
+  have hF : Mono F := fun n e n' e' hn he ⟨h1, h2⟩ => ⟨hR n e n' e' hn he h1, h2⟩
+  refine tri_conseq E (tri_frame E (tri_neqWords E (ws.take 5) fw) F hF)
+    (fun n e ⟨a, ⟨⟨_, _, hl, hws, hw⟩, hRn, hf⟩, hfw, hn, hlim⟩ => ⟨fun x hx => ?_,
+      hR _ _ _ _ (by omega) (Nat.le_refl _) hRn, hw, hl, a, hfw, hlim hf⟩)
+    fun b n e ⟨⟨hb, hcl⟩, hRn, hw, hl, a, hfw, hlim⟩ => ⟨hRn, hb, fun h0 => advVal_of_limbs _ _ _ fun k hk => ?_⟩
+  · rcases List.mem_append.mp hx with hx | hx
+    · have := hws x (List.mem_of_mem_take hx); omega
+    · rw [hfw] at hx; simp at hx; omega
+  · have hlen : k < ((ws.take 5).zip fw).length := by simp [hl, hfw]; omega
+    have hmem := List.getElem_mem hlen
+    rw [List.getElem_zip] at hmem
+    have := hcl h0 _ hmem
+    rw [← hw k (by omega), ← hlim k hk]
+    subst hfw
+    obtain rfl | rfl | rfl | rfl | rfl : k = 0 ∨ k = 1 ∨ k = 2 ∨ k = 3 ∨ k = 4 := by omega
+    all_goals simpa [List.getD_eq_getElem?_getD, List.getElem_take, List.getElem?_eq_getElem, hl] using this
+
+/-- **`readCells`, switched off**: every word read is `0`. -/
+theorem tri_readCellsOff (E : Env) (en c k : Nat) (hen : (E.w en).getLsbD 0 = false) :
+    Tri E (fun n _ => en < n) (readCells en c k)
+      (fun ws n _ => en < n ∧ ws.length = 2 * k ∧ (∀ x ∈ ws, x < n) ∧ ∀ m < 2 * k, E.w (ws.getD m 0) = 0#64) := by
+  unfold readCells
+  simp only [bind_pure]
+  let I : Nat → List Nat → Nat → Nat → Prop := fun i ws n _ => en < n ∧ ws.length = 2 * i ∧ (∀ x ∈ ws, x < n) ∧
+    ∀ m < 2 * i, E.w (ws.getD m 0) = 0#64
+  have hI : ∀ i ws, Mono (I i ws) := fun i ws n e n' e' hn _ ⟨h1, h2, h3, h4⟩ =>
+    ⟨by omega, h2, fun x hx => by have := h3 x hx; omega, h4⟩
+  refine tri_conseq E (tri_forIn E (List.range k) _ I ?_ [])
+    (fun n _ h => ⟨h, rfl, by simp, fun m hm => absurd hm (by omega)⟩) fun ws n e h => by
+      rwa [List.length_range] at h
+  intro i hi ws
+  simp only [List.getElem_range]
+  have stepRead : ∀ ad, Tri E (I i ws) (SP.consRead en ad >>= fun x => pure (ForInStep.yield (ws ++ [x.1, x.2])))
+      (fun r n e => ∃ b', r = .yield b' ∧ I (i + 1) b' n e) := by
+    intro ad
+    refine tri_bind E (tri_consReadOff E _ en ad) fun xy => ?_
+    obtain ⟨x, y⟩ := xy
+    refine tri_ret E _ fun n e ⟨⟨h1, h2, h3, h4⟩, hy, hn, hrd⟩ => ?_
+    dsimp only at hy hn hrd
+    subst hy hn
+    obtain ⟨hx0, hx1⟩ := hrd h1 hen
+    refine ⟨_, rfl, by omega, by simp [h2]; omega, fun z hz => ?_, fun m hm => ?_⟩
+    · simp only [List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at hz
+      rcases hz with hz | rfl | rfl
+      · have := h3 z hz; omega
+      · omega
+      · omega
+    · by_cases hm' : m < 2 * i
+      · rw [getD_append_lt _ _ _ _ (by omega)]
+        exact h4 m hm'
+      · rw [getD_append_ge _ _ _ _ (by omega), h2]
+        rcases (show m = 2 * i ∨ m = 2 * i + 1 by omega) with rfl | rfl
+        · simpa using hx0
+        · simpa [show 2 * i + 1 - 2 * i = 1 by omega] using hx1
+  refine tri_ite E _ (fun _ => tri_seq E (SpGrows.grows_pure _) (hI i ws) stepRead)
+    fun _ => tri_seq E (SpGrows.grows_addK ..) (hI i ws) stepRead
+
+/-- **`readVal`, switched off**: the value read is `0`. -/
+theorem tri_readValOff (E : Env) (R : Nat → Nat → Prop) (hR : Mono R) (en c : Nat)
+    (hen : (E.w en).getLsbD 0 = false) :
+    Tri E (fun n e => R n e ∧ en < n) (readVal en c) (fun x n e => R n e ∧ x < e ∧ E.x x = 0) := by
+  unfold readVal
+  refine tri_bind E (tri_conseq E (tri_frame E (tri_readCellsOff E en c 3 hen) R hR)
+    (fun n e ⟨h, h1⟩ => ⟨h1, h⟩) fun _ _ _ h => h) fun ws => ?_
+  refine tri_conseq E (tri_extFromWords E _ _) (fun _ _ h => h)
+    fun x n e ⟨⟨⟨_, hl, hws, hw⟩, hR'⟩, he, hx⟩ => ⟨hR n x n e (Nat.le_refl _) (by omega) hR', by omega, ?_⟩
+  rw [hx (fun i hi => hws i (List.mem_of_mem_take hi))]
+  have g : ∀ k < 5, ((ws.take 5).map E.w).getD k 0#64 = 0#64 := fun k hk => by
+    rw [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_take_of_lt hk,
+      List.getElem?_eq_getElem (by omega), Option.map_some, Option.getD_some, ← hw k (by omega),
+      List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by omega), Option.getD_some]
+  unfold ofW
+  rw [g 0 (by decide), g 1 (by decide), g 2 (by decide), g 3 (by decide), g 4 (by decide)]
+  decide
+
+/-- `idx3 b i` is `b + 3 i`, which is `b` when `i` is `0`. -/
+theorem tri_idx3 (E : Env) (R : Nat → Nat → Prop) (hR : Mono R) (b i : Nat) :
+    Tri E (fun n e => R n e ∧ b < n ∧ i < n) (idx3 b i)
+      (fun a n e => R n e ∧ a < n ∧ (E.w i = 0#64 → E.w a = E.w b)) := by
+  unfold idx3
+  refine tri_bind E (tri_shift E _ i _) fun i2 => ?_
+  refine tri_bind E (tri_add E _ i2 i) fun i3 => ?_
+  refine tri_conseq E (tri_add E _ b i3) (fun _ _ h => h)
+    fun a n e ⟨⟨⟨⟨hR', hb, hi⟩, hn2, hw2⟩, hn3, hw3⟩, hn, hw⟩ => ⟨hR _ _ _ _ (by omega) (Nat.le_refl _) hR', by omega,
+      fun h0 => ?_⟩
+  rw [hw (by omega) (by omega), hw3 (by omega) (by omega), hw2 (by omega), h0]
+  show E.w b + ((PanZk.Zkvm.WordCompile.ShiftOp.sll 1).eval 0#64 + 0#64) = E.w b
+  rw [show (PanZk.Zkvm.WordCompile.ShiftOp.sll 1).eval 0#64 = 0#64 by decide]
+  simp
+
+#assert_std_axioms limbOf_lt ofWords_limbOf limbs_getD_toNat advVal_of_limbs tri_valBad tri_readCellsOff
+  tri_readValOff tri_idx3
+
 set_option maxHeartbeats 2000000 in
-/-- **The claims region checks the column check.** A run of `colsProg` whose operations hold, on
-the point at word `tP` and the lanes at word `tL` (carried words `0` and `1`), the field shape's
-first point, value and lane offsets those, and the reads inside the 64-bit address range, has
-claim `0`'s column check (`ColsAt`). -/
+/-- The comb table of one claim, from the cell `cb`: cell `cb + 3 u` holds lane `u` of the 64 lane
+values from word `tL`. -/
+def CombAt (heap : BitVec 64 → BitVec 64 × BitVec 64) (cb : BitVec 64) (W : Nat → BitVec 64) (tL : Nat) : Prop :=
+  ∀ u < 64, advVal heap (cb + BitVec.ofNat 64 (3 * u)) = extW W (tL + 5 * u)
+
+/-- **The claims region checks the column check and writes the comb table.** A run of `colsProg`
+whose operations hold, on the point at word `tP` and the lanes at word `tL` (carried words `0` and
+`1`), the field shape's first point, value and lane offsets those, and the reads inside the 64-bit
+address range, has claim `0`'s column check (`ColsAt`); with one claim, lane `0` (claim `E.w 0 =
+0`) has the comb table from the codeword cell `E.w 9` plus `la.comb` hold the lanes (`CombAt`): the
+read of the previous claim's table is switched off and the lane values are added to zero. -/
 theorem tri_colsProg (E : Env) (rid wId : Nat) (fd : FdShape) (la : AdvLay) (tP tL : Nat)
     (hP : tP + 5 * fd.bitVars < 2 ^ 64) (hL : tL < 2 ^ 64)
     (hpp : fd.points.headD 0 = tP) (hvv : fd.values.headD 0 = tP + 5 * fd.bitVars) (hll : fd.lanes.headD 0 = tL) :
     Tri E (fun n _ => (E.w 2 = BitVec.ofNat 64 tP ∧ E.w 3 = BitVec.ofNat 64 tL) ∧ 10 ≤ n) (colsProg rid wId fd la {})
-      (fun _ _ _ => ColsAt (heapStream E.heap 0#64) fd.bitVars tP tL) := by
+      (fun _ _ _ => ColsAt (heapStream E.heap 0#64) fd.bitVars tP tL ∧ (fd.K = 1 → E.w 0 = 0#64 →
+        CombAt E.heap (E.w 9 + BitVec.ofNat 64 la.comb) (heapStream E.heap 0#64) tL)) := by
   generalize hW : heapStream E.heap 0#64 = W
   unfold colsProg
   refine tri_bind E (tri_const E _ 1#64) fun one => ?_
@@ -347,7 +490,7 @@ theorem tri_colsProg (E : Env) (rid wId : Nat) (fd : FdShape) (la : AdvLay) (tP 
   refine tri_pure_bind E ?_
   refine tri_pure_bind E ?_
   refine tri_seq E (SpGrows.grows_mapM _ (fun _ => SpGrows.grows_pure _) _) hB fun epw => ?_
-  refine tri_seq E (SpGrows.grows_pure _) hB fun pFC => ?_
+  refine tri_pure_bind E ?_
   refine tri_seq E (SpGrows.grows_extFromWords _) hB fun ep => ?_
   refine tri_seq E (streamExt_grows ..) hB fun eta => ?_
   dsimp only
@@ -414,45 +557,114 @@ theorem tri_colsProg (E : Env) (rid wId : Nat) (fd : FdShape) (la : AdvLay) (tP 
     (fun n e h => ⟨⟨h.2.2.1, fun j hj => h.2.2.2 j (by omega)⟩, h, h.2.1,
       fun y hy => h.1.1.2.1 y (List.mem_of_mem_take hy)⟩) fun _ _ _ h => h) fun d => ?_
   refine tri_bind E (tri_extAdd E _ d v) fun dv => ?_
-  let S4 (badC : Nat) : Nat → Nat → Prop := fun n e => B n e ∧ badC < n ∧
+  let LE : Nat → Prop := fun e => (∀ y ∈ le, y < e) ∧ le.length = 64 ∧
+    ∀ u < 64, E.x (le.getD u 0) = extW W (tL + 5 * u)
+  let S4 (badC : Nat) : Nat → Nat → Prop := fun n e => (B n e ∧ LE e) ∧ badC < n ∧
     ((E.w badC).getLsbD 0 = false → ColsAt W fd.bitVars tP tL)
-  have hS4 : ∀ badC, Mono (S4 badC) := fun badC n e n' e' hn he ⟨h1, h2, h3⟩ =>
-    ⟨hB n e n' e' hn he h1, by omega, h3⟩
-  have hR : Mono fun n e => B n e ∧ (E.x dv = 0 → ColsAt W fd.bitVars tP tL) :=
-    fun n e n' e' hn he ⟨h1, h2⟩ => ⟨hB n e n' e' hn he h1, h2⟩
+  have hS4 : ∀ badC, Mono (S4 badC) := fun badC n e n' e' hn he ⟨⟨h1, h1a, h1b⟩, h2, h3⟩ =>
+    ⟨⟨hB n e n' e' hn he h1, fun y hy => by have := h1a y hy; omega, h1b⟩, by omega, h3⟩
+  have hR : Mono fun n e => (B n e ∧ LE e) ∧ (E.x dv = 0 → ColsAt W fd.bitVars tP tL) :=
+    fun n e n' e' hn he ⟨⟨h1, h1a, h1b⟩, h2⟩ => ⟨⟨hB n e n' e' hn he h1, fun y hy => by have := h1a y hy; omega, h1b⟩,
+      h2⟩
   refine tri_bind E (tri_conseq E (tri_extNonZero E _ hR dv)
-    (fun n e ⟨⟨⟨⟨⟨hBn, hzs, hzl, hzx⟩, hv, hvx⟩, _, _, _⟩, hd, hdx⟩, he, hdv⟩ => ⟨⟨hBn, fun h0 => ?_⟩, by omega⟩)
+    (fun n e ⟨⟨⟨⟨⟨hBn, hzs, hzl, hzx⟩, hv, hvx⟩, hle1, hle2, hle3⟩, hd, hdx⟩, he, hdv⟩ =>
+      ⟨⟨⟨hBn, fun y hy => by have := hle1 y hy; omega, hle2, hle3⟩, fun h0 => ?_⟩, by omega⟩)
     fun badC n e ⟨⟨hBn, hC⟩, hb, hz⟩ => (⟨hBn, hb, fun h => hC (hz h)⟩ : S4 badC n e)) fun badC => ?_
   · rw [hdv hd hv] at h0
     have h1 := eq_of_add_eq_zero _ _ h0
     rw [hdx, hvx, List.map_take, map_eq_range zs E.x _ fd.bitVars hzl hzx, ← laneDot_eq_mleF] at h1
     exact h1
   have hS := hS4 badC
-  refine tri_seq E (addC_grows ..) hS fun cb => ?_
-  refine tri_seq E (SpGrows.grows_shl ..) hS fun i64 => ?_
-  refine tri_seq E (idx3_grows ..) hS fun cur => ?_
-  refine tri_seq E (SpGrows.grows_neZero ..) hS fun notFirst => ?_
-  refine tri_seq E (SpGrows.grows_subK ..) hS fun prev => ?_
-  let S5 (badP : List Nat) : Nat → Nat → Prop := fun n e => S4 badC n e ∧ ∀ y ∈ badP, y < n
-  have hS5 : ∀ badP, Mono (S5 badP) := fun badP n e n' e' hn he ⟨h1, h2⟩ =>
-    ⟨hS n e n' e' hn he h1, fun y hy => by have := h2 y hy; omega⟩
-  refine tri_bind E (tri_conseq E (tri_forIn E (List.range 64) _ (fun _ => S5) ?_ [])
-    (fun n e h => ⟨h, fun _ hy => absurd hy List.not_mem_nil⟩) fun _ _ _ h => h) fun badP => ?_
-  · intro k _ badP
-    have hI := hS5 badP
-    refine tri_seq E (addC_grows ..) hI fun pa => ?_
-    refine tri_seq E (readVal_grows ..) hI fun pc => ?_
-    refine tri_ite E _ (fun _ => ?_) (fun _ => ?_)
-    all_goals
-      refine tri_seq E (by first | exact SpGrows.grows_pure _ | exact SpGrows.grows_extMul _ _) hI fun t => ?_
-      refine tri_seq E (SpGrows.grows_extAdd ..) hI fun c => ?_
-      refine tri_seq E (addC_grows ..) hI fun ca => ?_
-      refine tri_bind E (tri_valBad_lt E _ hI _ _ _) fun b => ?_
-      exact tri_ret E _ fun n e ⟨⟨hS', hbs⟩, hb⟩ => ⟨_, rfl, hS', fun y hy => by
-        rcases List.mem_append.mp hy with hy | hy
-        · exact hbs y hy
-        · rw [List.mem_singleton.mp hy]; exact hb⟩
-  have hS' := hS5 badP
+  -- the comb table's cells
+  refine tri_bind E (tri_conseq E (tri_addC E _ hS 9 la.comb) (fun n e h => ⟨h, by have := h.1.1.1; omega⟩)
+    fun _ _ _ h => h) fun cb => ?_
+  refine tri_bind E (tri_shift E _ 0 _) fun i64 => ?_
+  let C1 : Nat → Nat → Prop := fun n e => S4 badC n e ∧ cb < n ∧ E.w cb = E.w 9 + BitVec.ofNat 64 la.comb ∧
+    i64 < n ∧ (E.w 0 = 0#64 → E.w i64 = 0#64)
+  have hC1 : Mono C1 := fun n e n' e' hn he ⟨h1, h2, h3, h4, h5⟩ => ⟨hS n e n' e' hn he h1, by omega, h3, by omega, h5⟩
+  refine tri_conseq E (P := C1) ?_ (fun n e ⟨⟨hS', hcb, hcbw⟩, hn, hw⟩ => ⟨hS _ _ _ _ (by omega) (Nat.le_refl _) hS',
+    by omega, hcbw, by omega, fun h0 => by
+      rw [hw (by have := hS'.1.1.1; omega), h0]; decide⟩) fun _ _ _ h => h
+  refine tri_bind E (tri_conseq E (tri_idx3 E C1 hC1 cb i64) (fun n e h => ⟨h, h.2.1, h.2.2.2.1⟩)
+    fun _ _ _ h => h) fun cur => ?_
+  refine tri_bind E (tri_neZero E _ 0) fun notFirst => ?_
+  let C2 : Nat → Nat → Prop := fun n e => S4 badC n e ∧ cur < n ∧ notFirst < n ∧
+    (E.w 0 = 0#64 → E.w cur = E.w 9 + BitVec.ofNat 64 la.comb ∧ (E.w notFirst).getLsbD 0 = false)
+  have hC2 : Mono C2 := fun n e n' e' hn he ⟨h1, h2, h3, h4⟩ => ⟨hS n e n' e' hn he h1, by omega, by omega, h4⟩
+  refine tri_conseq E (P := C2) ?_ (fun n e ⟨⟨hC1', hcur, hcurw⟩, hn, hw⟩ =>
+    ⟨hS _ _ _ _ (by omega) (Nat.le_refl _) hC1'.1, by omega, by omega, fun h0 => ⟨by
+      rw [hcurw (hC1'.2.2.2.2 h0), hC1'.2.2.1], by
+      rw [hw (by have := hC1'.1.1.1.1; omega), h0]; rfl⟩⟩) fun _ _ _ h => h
+  refine tri_seq E (SpGrows.grows_subK ..) hC2 fun prev => ?_
+  let CombP (k : Nat) (badP : List Nat) : Prop := fd.K = 1 → E.w 0 = 0#64 → ∀ u < k,
+    (E.w (badP.getD u 0)).getLsbD 0 = false →
+      advVal E.heap (E.w 9 + BitVec.ofNat 64 la.comb + BitVec.ofNat 64 (3 * u)) = extW W (tL + 5 * u)
+  let S5 (k : Nat) (badP : List Nat) : Nat → Nat → Prop := fun n e => (C2 n e ∧ ∀ y ∈ badP, y < n) ∧
+    badP.length = k ∧ CombP k badP
+  have hS5 : ∀ k badP, Mono (S5 k badP) := fun k badP n e n' e' hn he ⟨⟨h1, h2⟩, h3, h4⟩ =>
+    ⟨⟨hC2 n e n' e' hn he h1, fun y hy => by have := h2 y hy; omega⟩, h3, h4⟩
+  have hstep : ∀ (k : Nat) (badP : List Nat) (b : Nat) (n e : Nat), S5 k badP n e → b < n →
+      (fd.K = 1 → E.w 0 = 0#64 → (E.w b).getLsbD 0 = false →
+        advVal E.heap (E.w 9 + BitVec.ofNat 64 la.comb + BitVec.ofNat 64 (3 * k)) = extW W (tL + 5 * k)) →
+      S5 (k + 1) (badP ++ [b]) n e := fun k badP b n e ⟨⟨hC2', hbs⟩, hl, hP'⟩ hb hnew =>
+    ⟨⟨hC2', fun y hy => by
+      rcases List.mem_append.mp hy with hy | hy
+      · exact hbs y hy
+      · rw [List.mem_singleton.mp hy]; exact hb⟩, by simp [hl], fun hK h0 u hu hbit => by
+      by_cases huk : u < k
+      · rw [getD_append_lt _ _ _ _ (by omega)] at hbit
+        exact hP' hK h0 u huk hbit
+      · have : u = k := by omega
+        subst this
+        rw [getD_append_ge _ _ _ _ (by omega), hl, Nat.sub_self] at hbit
+        exact hnew hK h0 hbit⟩
+  refine tri_bind E (tri_conseq E (tri_forIn E (List.range 64) _ S5 ?_ [])
+    (fun n e h => ⟨⟨h, fun _ hy => absurd hy List.not_mem_nil⟩, rfl, fun _ _ _ hu => absurd hu (Nat.not_lt_zero _)⟩)
+    fun _ _ _ h => h) fun badP => ?_
+  · intro k hk badP
+    simp only [List.length_range] at hk
+    simp only [List.getElem_range]
+    have hI := hS5 k badP
+    by_cases hon : fd.K = 1 ∧ E.w 0 = 0#64
+    · refine tri_seq E (addC_grows ..) hI fun pa => ?_
+      have hnf : ∀ n e, S5 k badP n e → (E.w notFirst).getLsbD 0 = false := fun n e h => (h.1.1.2.2.2 hon.2).2
+      refine tri_bind E (tri_conseq E (tri_assume E ((E.w notFirst).getLsbD 0 = false) (readVal_grows ..)
+        fun hen => tri_readValOff E (S5 k badP) hI notFirst pa hen)
+        (fun n e h => ⟨hnf n e h, h, h.1.1.2.2.1⟩) fun _ _ _ h => h) fun pc => ?_
+      refine tri_ite E _ (fun _ => ?_) (fun hk1 => absurd hon.1 hk1)
+      refine tri_pure_bind E ?_
+      refine tri_bind E (tri_extAdd E _ pc _) fun c => ?_
+      let T : Nat → Nat → Prop := fun n e => S5 k badP n e ∧ c < e ∧ E.x c = extW W (tL + 5 * k)
+      have hT : Mono T := fun n e n' e' hn he ⟨h1, h2, h3⟩ => ⟨hI n e n' e' hn he h1, by omega, h3⟩
+      refine tri_conseq E (P := T) ?_ (fun n e ⟨⟨hS', hpc, hpcx⟩, he, hcx⟩ => ?_) fun _ _ _ h => h
+      rotate_left
+      · have hLE := hS'.1.1.1.1.2
+        have hlk : le.getD k 0 < c := hLE.1 _ (getD_mem (by rw [hLE.2.1]; exact hk))
+        refine ⟨hI _ _ _ _ (Nat.le_refl _) (by omega) hS', by omega, ?_⟩
+        rw [hcx hpc hlk, hpcx, hLE.2.2 k hk]
+        exact LawfulCommRing.zero_add _
+      refine tri_bind E (tri_conseq E (tri_addC E T hT cur (3 * k)) (fun n e h => ⟨h, h.1.1.1.2.1⟩)
+        fun _ _ _ h => h) fun ca => ?_
+      let T2 : Nat → Nat → Prop := fun n e => T n e ∧ ca < n ∧ E.w ca = E.w cur + BitVec.ofNat 64 (3 * k)
+      have hT2 : Mono T2 := fun n e n' e' hn he ⟨h1, h2, h3⟩ => ⟨hT n e n' e' hn he h1, by omega, h3⟩
+      have hone : ∀ n e, T2 n e → (E.w one).getLsbD 0 = true := fun n e h => by
+        rw [h.1.1.1.1.1.1.1.2.2.1]; rfl
+      refine tri_bind E (tri_conseq E (tri_assume E ((E.w one).getLsbD 0 = true) (valBad_grows ..)
+        fun hen => tri_valBad E T2 hT2 one ca c hen)
+        (fun n e h => ⟨hone n e h, h, h.1.1.1.1.1.1.1.2.1, h.2.1, h.1.2.1⟩) fun _ _ _ h => h) fun b => ?_
+      exact tri_ret E _ fun n e ⟨⟨⟨hS', hc, hcx⟩, hca, hcaw⟩, hb, hval⟩ => ⟨_, rfl, hstep k badP b n e hS' hb
+        (fun _ h0 hbit => by
+          rw [← (hS'.1.1.2.2.2 h0).1, ← hcaw, hval hbit, hcx])⟩
+    · refine tri_seq E (addC_grows ..) hI fun pa => ?_
+      refine tri_seq E (readVal_grows ..) hI fun pc => ?_
+      refine tri_ite E _ (fun _ => ?_) (fun _ => ?_)
+      all_goals
+        refine tri_seq E (by first | exact SpGrows.grows_pure _ | exact SpGrows.grows_extMul _ _) hI fun t => ?_
+        refine tri_seq E (SpGrows.grows_extAdd ..) hI fun c => ?_
+        refine tri_seq E (addC_grows ..) hI fun ca => ?_
+        refine tri_bind E (tri_valBad_lt E _ hI _ _ _) fun b => ?_
+        exact tri_ret E _ fun n e ⟨hS', hb⟩ => ⟨_, rfl, hstep k badP b n e hS' hb (fun hK h0 => absurd ⟨hK, h0⟩ hon)⟩
+  have hS' := hS5 64 badP
   refine tri_seq E (SpGrows.grows_const _) hS' fun _ => ?_
   refine tri_seq E (SpGrows.grows_callC ..) hS' fun _ => ?_
   refine tri_seq E (SpGrows.grows_addK ..) hS' fun i1 => ?_
@@ -464,12 +676,18 @@ theorem tri_colsProg (E : Env) (rid wId : Nat) (fd : FdShape) (la : AdvLay) (tP 
   refine tri_bind E (tri_conseq E (tri_frame E (tri_orAll_all E ([badC] ++ badP)) _ hS')
     (fun n e h => ⟨fun x hx => ?_, h⟩) fun _ _ _ h => h) fun bad => ?_
   · rcases List.mem_append.mp hx with hx | hx
-    · rw [List.mem_singleton.mp hx]; exact h.1.2.1
-    · exact h.2 x hx
+    · rw [List.mem_singleton.mp hx]; exact h.1.1.1.2.1
+    · exact h.1.2 x hx
   refine tri_bind E (tri_trapIf E _ bad) fun _ => ?_
   refine tri_conseq E (tri_grows E (SpGrows.grows_bind (grows_callNext ..) fun _ => SpGrows.grows_mux ..)
-    (fun _ _ => ColsAt W fd.bitVars tP tL) fun _ _ _ _ _ _ h => h) (fun n e ⟨⟨⟨hb, hclr⟩, ⟨_, _, hC⟩, _⟩, htr⟩ =>
-      hC (hclr (htr hb) badC (by simp))) fun _ _ _ h => h
+    (fun _ _ => ColsAt W fd.bitVars tP tL ∧ (fd.K = 1 → E.w 0 = 0#64 →
+      CombAt E.heap (E.w 9 + BitVec.ofNat 64 la.comb) W tL)) fun _ _ _ _ _ _ h => h)
+    (fun n e h => ?_) fun _ _ _ h => h
+  obtain ⟨⟨⟨hb, hclr⟩, ⟨⟨hC2', _⟩, hl, hP'⟩⟩, htr⟩ := h
+  have hC := hC2'.1.2.2
+  have hall := hclr (htr hb)
+  refine ⟨hC (hall badC (by simp)), fun hK h0 u hu => hP' hK h0 u hu (hall _ ?_)⟩
+  exact List.mem_append_right _ (getD_mem (by omega))
 
 theorem extNonZero_grows (x : Nat) : SpGrows.Grows (extNonZero x) := by
   unfold extNonZero
@@ -586,7 +804,7 @@ theorem obligations_cols (steps : List Step) (calls : List (Nat × Bool)) (op : 
     (by have := haddr.1; show claimWord r + 5 * r.bitVars < 2 ^ 64; omega) (by omega) hpp hvv rfl)
     fun hin => ⟨⟨by rw [hin 2 (by omega), ← hpp]; rfl, by rw [hin 3 (by omega)]; rfl⟩, Nat.le_refl _⟩
   rw [hE] at hcols
-  exact colsOk_of_colsAt r heap hne hcols
+  exact colsOk_of_colsAt r heap hne hcols.1
 
 #assert_std_axioms linVal_add2 tri_extAdd ofW_chunk tri_chunks tri_extNonZero tri_valBad_lt mleF_append laneDot_eq_mleF
   tri_mleSP tri_addC tri_orAll_all eq_of_add_eq_zero map_eq_range tri_colsProg

@@ -24,7 +24,7 @@ open PanZk.Zkvm.SemVmQueryPhase
 open PanZk.Zkvm.TransparentRun (heapStream)
 open PanZk.Zkvm.TransparentOpeningSound (extW advVal)
 open PanZk.Zkvm.TransparentOpeningField (tri_extAdd tri_chunks tri_addC tri_streamExt1 mono_ext getD_mem
-  streamExt_grows extW_shift tri_pure_bind)
+  streamExt_grows extW_shift tri_pure_bind limbOf_lt ofWords_limbOf limbs_getD_toNat advVal_of_limbs tri_valBad)
 open Dsig.BinField (BinExt320)
 open Dsig.Piop (CommRingOps LawfulCommRing)
 open PanZk.Zkvm.TransparentReplay (cellWord)
@@ -108,24 +108,6 @@ theorem feSum_eq (c : Nat → BinExt320) (lo hi : List BinExt320) :
 open PanZk.Zkvm.BinExtVole (limbOf limbOf_ofWords_0 limbOf_ofWords_1 limbOf_ofWords_2 limbOf_ofWords_3
   limbOf_ofWords_4 coord ext_coord)
 
-theorem limbOf_lt (x : BinExt320) (l : Nat) : limbOf x l < 2 ^ 64 := (x.1.getD l CommRingOps.zero).isLt
-
-/-- A field value is the field value of its five limbs. -/
-theorem ofWords_limbOf (x : BinExt320) :
-    BinExt320.ofWords (limbOf x 0) (limbOf x 1) (limbOf x 2) (limbOf x 3) (limbOf x 4) = x := by
-  apply ext_coord
-  intro c hc
-  unfold coord
-  obtain h | h | h | h | h : c / 64 = 0 ∨ c / 64 = 1 ∨ c / 64 = 2 ∨ c / 64 = 3 ∨ c / 64 = 4 := by omega
-  · rw [h, limbOf_ofWords_0, Nat.mod_eq_of_lt (limbOf_lt _ _)]
-  · rw [h, limbOf_ofWords_1, Nat.mod_eq_of_lt (limbOf_lt _ _)]
-  · rw [h, limbOf_ofWords_2, Nat.mod_eq_of_lt (limbOf_lt _ _)]
-  · rw [h, limbOf_ofWords_3, Nat.mod_eq_of_lt (limbOf_lt _ _)]
-  · rw [h, limbOf_ofWords_4, Nat.mod_eq_of_lt (limbOf_lt _ _)]
-
-theorem limbs_getD_toNat (x : BinExt320) (k : Nat) (hk : k < 5) : ((limbs x).getD k 0#64).toNat = limbOf x k := by
-  rw [PanZk.Zkvm.TransparentOpeningField.limbs_getD x k hk, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (limbOf_lt _ _)]
-
 /-- The field value of a field value's limb words is the field value. -/
 theorem ofW_limbs (x : BinExt320) (l : List (BitVec 64)) : ofW (limbs x ++ l) = x := by
   have g : ∀ k < 5, (limbs x ++ l).getD k 0#64 = (limbs x).getD k 0#64 := fun k hk =>
@@ -135,17 +117,9 @@ theorem ofW_limbs (x : BinExt320) (l : List (BitVec 64)) : ofW (limbs x ++ l) = 
     limbs_getD_toNat x 0 (by decide), limbs_getD_toNat x 1 (by decide), limbs_getD_toNat x 2 (by decide),
     limbs_getD_toNat x 3 (by decide), limbs_getD_toNat x 4 (by decide), ofWords_limbOf]
 
-/-- An advice cell whose five words are a field value's limbs holds the field value. -/
-theorem advVal_of_limbs (heap : BitVec 64 → BitVec 64 × BitVec 64) (a : BitVec 64) (x : BinExt320)
-    (h : ∀ k < 5, cellWord heap a k = (limbs x).getD k 0#64) : advVal heap a = x := by
-  unfold advVal
-  rw [h 0 (by decide), h 1 (by decide), h 2 (by decide), h 3 (by decide), h 4 (by decide),
-    limbs_getD_toNat x 0 (by decide), limbs_getD_toNat x 1 (by decide), limbs_getD_toNat x 2 (by decide),
-    limbs_getD_toNat x 3 (by decide), limbs_getD_toNat x 4 (by decide), ofWords_limbOf]
-
 theorem limbs_length (x : BinExt320) : (limbs x).length = 5 := by simp [limbs]
 
-#assert_std_axioms limbOf_lt ofWords_limbOf limbs_getD_toNat ofW_limbs advVal_of_limbs limbs_length
+#assert_std_axioms ofW_limbs limbs_length
 
 /-! ## Rules for the lane's operations -/
 
@@ -238,37 +212,9 @@ theorem tri_streamExts (R : Nat → Nat → Prop) (hR : Mono R) (one : Nat) (g :
       | zero => exact hxv
       | succ k => exact hk k (by simp at hk'; omega)
 
-/-- **`valBad`**, enabled: a clear result means the advice cell at `c` holds `f`'s value. -/
-theorem tri_valBad (R : Nat → Nat → Prop) (hR : Mono R) (en c f : Nat) (hen : (E.w en).getLsbD 0 = true) :
-    Tri E (fun n e => R n e ∧ en < n ∧ c < n ∧ f < e) (valBad en c f)
-      (fun b n e => R n e ∧ b < n ∧ ((E.w b).getLsbD 0 = false → advVal E.heap (E.w c) = E.x f)) := by
-  unfold valBad
-  refine tri_bind E (tri_conseq E (tri_frame E (tri_readCells E en c 3 hen) (fun n e => R n e ∧ f < e)
-    (fun n e n' e' hn he ⟨h1, h2⟩ => ⟨hR n e n' e' hn he h1, by omega⟩))
-    (fun n e ⟨h, h1, h2, h3⟩ => ⟨⟨h1, h2⟩, h, h3⟩) fun _ _ _ h => h) fun ws => ?_
-  refine tri_bind E (tri_extToWords E _ f) fun fw => ?_
-  let F : Nat → Nat → Prop := fun n e => R n e ∧ (∀ m < 6, E.w (ws.getD m 0) = cellWord E.heap (E.w c) m) ∧
-    ws.length = 6 ∧ ∃ a, fw = [a, a + 1, a + 2, a + 3, a + 4] ∧ ∀ k < 5, E.w (a + k) = (limbs (E.x f)).getD k 0#64
-  have hF : Mono F := fun n e n' e' hn he ⟨h1, h2⟩ => ⟨hR n e n' e' hn he h1, h2⟩
-  refine tri_conseq E (tri_frame E (tri_neqWords E (ws.take 5) fw) F hF)
-    (fun n e ⟨a, ⟨⟨_, _, hl, hws, hw⟩, hRn, hf⟩, hfw, hn, hlim⟩ => ⟨fun x hx => ?_,
-      hR _ _ _ _ (by omega) (Nat.le_refl _) hRn, hw, hl, a, hfw, hlim hf⟩)
-    fun b n e ⟨⟨hb, hcl⟩, hRn, hw, hl, a, hfw, hlim⟩ => ⟨hRn, hb, fun h0 => advVal_of_limbs _ _ _ fun k hk => ?_⟩
-  · rcases List.mem_append.mp hx with hx | hx
-    · have := hws x (List.mem_of_mem_take hx); omega
-    · rw [hfw] at hx; simp at hx; omega
-  · have hlen : k < ((ws.take 5).zip fw).length := by simp [hl, hfw]; omega
-    have hmem := List.getElem_mem hlen
-    rw [List.getElem_zip] at hmem
-    have := hcl h0 _ hmem
-    rw [← hw k (by omega), ← hlim k hk]
-    subst hfw
-    obtain rfl | rfl | rfl | rfl | rfl : k = 0 ∨ k = 1 ∨ k = 2 ∨ k = 3 ∨ k = 4 := by omega
-    all_goals simpa [List.getD_eq_getElem?_getD, List.getElem_take, List.getElem?_eq_getElem, hl] using this
-
 end Rules
 
-#assert_std_axioms tri_and tri_not tri_ltu tri_carryIns getLsbD_and_one tri_bitE tri_streamExts tri_valBad
+#assert_std_axioms tri_and tri_not tri_ltu tri_carryIns getLsbD_and_one tri_bitE tri_streamExts
 
 /-! ## The final evaluation region's lane -/
 
@@ -671,7 +617,7 @@ theorem tri_feProg (E : Env) (rid : Nat) (fd : FdShape) (la : AdvLay) (bt0 : Bit
   rw [hb1w, hD'.1.1.1.1.2.2, List.map_append, hacw, map_limbs E a _ hlim, hD'.2.2] at hc
   exact hc
 
-#assert_std_axioms eval_sll linVal_one1#assert_std_axioms eval_sll linVal_one1 sel_eq tri_valBadC tri_feProg
+#assert_std_axioms eval_sll linVal_one1 sel_eq tri_valBadC tri_feProg
 
 /-! ## Along the chain -/
 
