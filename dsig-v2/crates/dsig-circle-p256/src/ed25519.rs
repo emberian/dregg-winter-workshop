@@ -60,6 +60,23 @@ pub fn public_bits(key: &[u8; 32], r_enc: &[u8; 32], k: &[u8; 32]) -> Vec<bool> 
     out
 }
 
+/// Verify a batch proof against the signatures' public values: per signature the 32-byte key, the
+/// 32-byte `R` and the 32-byte little-endian challenge `k`. These are the words the binary-side
+/// hash circuit (`Dsig.Curves.HashCircuit`: `k = SHA-512(R || A || msg) mod L`) exposes; a verifier
+/// that checks that proof on the same `(key, R, k)` has `Dsig.Sidecar.Link.Linked` exactly, and
+/// `linked_verifyStrict` gives `VerifyStrict` of every signature.
+pub fn verify_batch<S: Scalar<Base = Fp25519>>(
+    sc: &Sidecar<Fp25519>,
+    items: &[([u8; 32], [u8; 32], [u8; 32])],
+    proof: &crate::sidecar::SidecarProof<S>,
+) -> Result<(), SidecarError> {
+    if items.len() != sc.n {
+        return Err(SidecarError::PublicInput("signature count"));
+    }
+    let bits: Vec<bool> = items.iter().flat_map(|(key, r, k)| public_bits(key, r, k)).collect();
+    sc.verify(&bits, proof)
+}
+
 /// A batch prover for `n` Ed25519 signatures at `profile`.
 pub fn batch<S: Scalar<Base = Fp25519>>(n: usize, profile: CircleP256Profile) -> Result<Sidecar<Fp25519>, SidecarError> {
     Sidecar::new::<S>(ED25519_QCIR, n, profile)
@@ -90,6 +107,16 @@ mod tests {
         assert_eq!(pubs[PUBLIC_BITS..PUBLIC_BITS + 256], public_bits(&key, &r, &[0; 32])[..256]);
         assert_eq!(pubs[PUBLIC_BITS + 256..PUBLIC_BITS + 512], public_bits(&key, &r, &[0; 32])[256..512]);
         sc.verify(&pubs, &proof).unwrap();
+        // The same check from bytes: key, R, and k read back from the committed public bits.
+        let bytes_of = |bits: &[bool]| -> [u8; 32] {
+            core::array::from_fn(|i| (0..8).fold(0u8, |acc, j| acc | ((bits[8 * i + j] as u8) << j)))
+        };
+        let items: Vec<_> = pubs
+            .chunks_exact(PUBLIC_BITS)
+            .map(|c| (bytes_of(&c[..256]), bytes_of(&c[256..512]), bytes_of(&c[512..])))
+            .collect();
+        assert_eq!((items[1].0, items[1].1), (key, r));
+        verify_batch(&sc, &items, &proof).unwrap();
         // Another key: the proof does not verify.
         let mut other = pubs.clone();
         other[PUBLIC_BITS + 3] ^= true;
