@@ -413,6 +413,28 @@ enum ExchangeError {
 }
 
 impl Broker {
+    /// The audit log, for the tool-call desk ([`crate::toolcall`]), which appends its admission
+    /// before any upstream effect as `Begin` does.
+    pub(crate) fn audit_log(&self) -> &AuditLog {
+        &self.inner.audit
+    }
+
+    /// The value a service row's credential header carries (its prefix and live secret) and the
+    /// secret's generation, for the tool-call desk, which puts it into one witnessed request and
+    /// nowhere else.
+    pub(crate) fn service_credential(
+        &self,
+        row: &str,
+    ) -> Result<(zeroize::Zeroizing<Vec<u8>>, u64), Refusal> {
+        let upstream = self.inner.vault.upstream(Namespace::Service, row)?;
+        let Some((secret, _)) = self.inner.vault.snapshot(upstream) else {
+            return Err(Refusal::new(Code::NoSecret, format!("service/{row} has no secret")));
+        };
+        let mut value = zeroize::Zeroizing::new(upstream.auth_prefix.as_bytes().to_vec());
+        value.extend_from_slice(secret.expose());
+        Ok((value, secret.generation))
+    }
+
     /// Create the state directory skeleton and a fresh master key.
     pub fn init_state(state_dir: &Path) -> Result<(), BootError> {
         keygate_core::seal::create_dir_all_0700_synced(state_dir)?;

@@ -82,6 +82,7 @@ members = [
     "keygate/crates/keygate-solana-policy",
     "keygate/crates/keygate-broker",
     "keygate/crates/keygate",
+    "keygate/crates/keygate-witness",
 
     # tee-verify (edition 2024)
     "tee-verify/crates/tee-verify-core",
@@ -207,6 +208,7 @@ keygate-core = { path = "keygate/crates/keygate-core" }
 keygate-solana-policy = { path = "keygate/crates/keygate-solana-policy" }
 keygate-broker = { path = "keygate/crates/keygate-broker" }
 keygate = { path = "keygate/crates/keygate" }
+keygate-witness = { path = "keygate/crates/keygate-witness" }
 
 tee-verify-core = { path = "tee-verify/crates/tee-verify-core" }
 
@@ -224,6 +226,13 @@ pqtlsn-wire = { git = "https://github.com/emberian/pqtlsn.git", rev = "296709103
 # sol-pqtlsn's on-chain layouts (the seat's Jorts Everyday80 endorsement and its verifier), at the same rev:
 # the fiat escrow arms read a seat's endorsement through it.
 pqtlsn-sol-wire = { git = "https://github.com/emberian/pqtlsn.git", rev = "296709103ac728834a562b2f72ebd53415d8da29" }
+# The notary itself at the same rev, for a broker that is a pqtlsn prover (keygate-witness): the
+# shared TLS client and its receipts, the request grammar, the primitives, and (tests only) the
+# offline TLS server a session runs against.
+pqtlsn-mpc = { git = "https://github.com/emberian/pqtlsn.git", rev = "296709103ac728834a562b2f72ebd53415d8da29" }
+pqtlsn-tls = { git = "https://github.com/emberian/pqtlsn.git", rev = "296709103ac728834a562b2f72ebd53415d8da29" }
+pqtlsn-crypto = { git = "https://github.com/emberian/pqtlsn.git", rev = "296709103ac728834a562b2f72ebd53415d8da29" }
+pqtlsn-test-support = { git = "https://github.com/emberian/pqtlsn.git", rev = "296709103ac728834a562b2f72ebd53415d8da29" }
 aes = "0.8"
 aes-gcm = "0.10"
 aes-gcm-siv = "0.11"
