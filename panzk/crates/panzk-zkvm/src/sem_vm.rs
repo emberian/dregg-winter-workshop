@@ -4601,6 +4601,7 @@ impl SemVmProgram {
         }
 
         sv.run_co("entry", &entry_co, &inner.entry, t)?;
+        crate::transparent_child::run_shape("word_and", || entry_co.transparent_shape(layout));
         sv.run_co("regions", &regions_co, &inner.regions, t)?;
         for (co, p) in field_cos.iter().zip(&inner.fields) {
             sv.run_co("field", co, p, t)?;
@@ -4611,7 +4612,9 @@ impl SemVmProgram {
             crate::transparent_child::run_shape("pointer_link", || co.transparent_shape(layout));
         }
         if let (Some(lh), Some(kp)) = (shape.hash_log_instances, &inner.keccak) {
-            sv.run_co("keccak", &self.sponge_co(layout, lh)?, kp, t)?;
+            let co = self.sponge_co(layout, lh)?;
+            sv.run_co("keccak", &co, kp, t)?;
+            crate::transparent_child::run_shape("sponge", || Some(co.transparent_shape(layout)));
         }
         if let (Some(co), Some(p)) = (&hash_link, &inner.hash_link) {
             sv.run_co("hash_link", co, p, t)?;
@@ -4634,14 +4637,19 @@ impl SemVmProgram {
         }
         if let (Some(co), Some(p)) = (&perm_co, &inner.perm) {
             sv.run_co("perm", co, p, t)?;
+            crate::transparent_child::run_shape("perm", || co.transparent_shape(layout));
         }
         for (c, p) in companions.iter().zip(&inner.companions) {
-            sv.run_co("companion", &self.companion_co(layout, c)?, p, t)?;
+            let co = self.companion_co(layout, c)?;
+            sv.run_co("companion", &co, p, t)?;
+            crate::transparent_child::run_shape("sponge", || Some(co.transparent_shape(layout)));
         }
         if let (Some(co), Some(p)) = (&aligned_co, &inner.aligned) {
             sv.run_co("aligned_link", co, p, t)?;
+            crate::transparent_child::run_shape("aligned_link", || co.transparent_shape(layout));
         }
         sv.run_co("wiring", &wiring_co, &inner.wiring, t)?;
+        crate::transparent_child::run_shape("wiring", || Some(wiring_co.transparent_shape(layout)));
         for (co, p) in channel_cos.iter().zip(&inner.channels) {
             sv.run_co("channel", co, p, t)?;
         }
@@ -4726,10 +4734,13 @@ impl SemVmProgram {
         let mut sv = verify_traced("bind", || SlabVerifier::new_with_params(layout.clone(), &proof.opening.commitment, pcs_params, &stmt_bytes, &mut t))
             .map_err(|e| SemVmError::Opening(format!("{e:?}")))?;
         self.verify_transparent(&mut sv, &layout, stmt, shape, &proof.inner, &mut t)?;
-        crate::transparent_child::runs_end(&t);
+        crate::transparent_child::runs_end(&t, || {
+            let mut probe = t.clone();
+            dsig_field::duplex::without_duplex_tap(|| sv.collect_tiling_advice(&proof.opening, &mut probe)).ok()
+        });
         let claims = verify_traced("claim_batch", || sv.opening_claims(&proof.opening, &mut t)).map_err(|e| SemVmError::Opening(format!("{e:?}")))?;
         assert!(t.is_aligned(), "opening_claims leaves the transcript aligned");
-        crate::transparent_child::opening_starts(&t);
+        crate::transparent_child::opening_starts(&t, &claims);
         Ok((sv.bound_statement().clone(), claims, *t.state()))
     }
 

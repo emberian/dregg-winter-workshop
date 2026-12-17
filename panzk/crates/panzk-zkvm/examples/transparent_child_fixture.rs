@@ -4,7 +4,7 @@
 //! `header.txt`, `cursors.txt`, `calls.txt` and `shape.txt`; `dump -` prints them to standard
 //! output instead, each after a line `=== <file name>`. The committed copies are in
 //! `artifacts/sem_vm/transparent_q22/`, and
-//! `transparent_child::tests::transparent_fixture_files_match` compares them with the recorder.
+//! the `transparent_fixture_files_match` test (tests/transparent_child.rs) compares them with the recorder.
 use panzk_zkvm::transparent_child::q22_leaf_child;
 use std::{env, fs, path::Path, time::Instant};
 
