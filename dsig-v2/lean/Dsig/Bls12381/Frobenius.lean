@@ -5,7 +5,8 @@ import Dsig.Bls12381.Field
 
 The multiplicative facts the residue check rests on, proved from the primality of `p` alone:
 
-* `add_pow` (the binomial theorem in any `Lean.Grind.CommRing`) and `prime_dvd_choose` give
+* `add_pow` (the binomial theorem in any `Lean.Grind.CommRing`) and `IsPrime.dvd_choose`
+  (`Dsig.Sidecar.Prime`) give
   `add_pow_char`: in a ring where `p = 0`, `(a + b) ^ p = a ^ p + b ^ p`, hence `x ↦ x ^ (p^n)`
   is additive (`add_pow_char_pow`) and, by commutativity, multiplicative.
 * `Fp.pow_p`: Fermat, `a ^ p = a` on `Fin p` (induction over the numerals).
@@ -21,67 +22,14 @@ The multiplicative facts the residue check rests on, proved from the primality o
 namespace Dsig.Bls12381
 
 open Lean.Grind
+open Dsig.Sidecar.Prime (IsPrime choose choose_zero_right choose_self choose_eq_zero_of_lt
+  choose_succ_succ)
 
 set_option autoImplicit false
 
 attribute [local instance] Semiring.natCast Ring.intCast
 
 /-! ## Binomial coefficients and the binomial theorem -/
-
-/-- `n choose k`. -/
-def choose : Nat → Nat → Nat
-  | _, 0 => 1
-  | 0, _ + 1 => 0
-  | n + 1, k + 1 => choose n k + choose n (k + 1)
-
-theorem choose_zero_right (n : Nat) : choose n 0 = 1 := by cases n <;> rfl
-
-theorem choose_zero_succ (k : Nat) : choose 0 (k + 1) = 0 := rfl
-
-theorem choose_succ_succ (n k : Nat) : choose (n + 1) (k + 1) = choose n k + choose n (k + 1) := rfl
-
-theorem choose_eq_zero_of_lt : ∀ {n k : Nat}, n < k → choose n k = 0
-  | 0, k + 1, _ => rfl
-  | n + 1, k + 1, h => by
-    rw [choose_succ_succ, choose_eq_zero_of_lt (by omega), choose_eq_zero_of_lt (by omega)]
-
-theorem choose_self : ∀ n : Nat, choose n n = 1
-  | 0 => rfl
-  | n + 1 => by rw [choose_succ_succ, choose_self n, choose_eq_zero_of_lt (by omega)]
-
-theorem choose_one_right : ∀ n : Nat, choose n 1 = n
-  | 0 => rfl
-  | n + 1 => by rw [choose_succ_succ, choose_zero_right, choose_one_right n]; omega
-
-/-- `(n + 1) * C(n, k) = C(n + 1, k + 1) * (k + 1)`. -/
-theorem succ_mul_choose_eq : ∀ n k : Nat, (n + 1) * choose n k = choose (n + 1) (k + 1) * (k + 1)
-  | 0, 0 => rfl
-  | 0, k + 1 => by simp [choose]
-  | n + 1, 0 => by rw [choose_zero_right, choose_one_right]
-  | n + 1, k + 1 => by
-    have h1 := succ_mul_choose_eq n k
-    have h2 := succ_mul_choose_eq n (k + 1)
-    have hX := choose_succ_succ n k
-    rw [choose_succ_succ (n + 1) (k + 1)]
-    generalize choose n k = A at h1 hX
-    generalize choose n (k + 1) = B at h1 h2 hX
-    generalize choose (n + 1) (k + 1) = X at h1 hX ⊢
-    generalize choose (n + 1) (k + 1 + 1) = Y at h2 ⊢
-    subst hX
-    simp only [Nat.add_mul, Nat.mul_add] at h1 h2 ⊢
-    omega
-
-theorem prime_dvd_choose {q k : Nat} (hq : IsPrime q) (hk0 : 0 < k) (hkq : k < q) :
-    q ∣ choose q k := by
-  obtain ⟨j, rfl⟩ : ∃ j, k = j + 1 := ⟨k - 1, by omega⟩
-  obtain ⟨m, hm⟩ : ∃ m, q = m + 1 := ⟨q - 1, by have := hq.1; omega⟩
-  have h := succ_mul_choose_eq m j
-  rw [← hm] at h
-  have hdvd : q ∣ (j + 1) * choose q (j + 1) := ⟨choose m j, by rw [Nat.mul_comm, ← h]⟩
-  refine hq.dvd_mul hdvd ?_
-  intro hd
-  have := Nat.le_of_dvd (by omega) hd
-  omega
 
 section Binomial
 
@@ -165,7 +113,7 @@ theorem add_pow_char {q : Nat} (hq : IsPrime q) (h0 : ((q : Nat) : α) = 0) (a b
   have hmid : sumTo (fun i => binTerm a b (m + 2) (i + 1)) (m + 1) = 0 := by
     rw [← sumTo_zero (α := α) (m + 1)]
     refine sumTo_congr (fun i hi => ?_)
-    obtain ⟨c, hc⟩ := prime_dvd_choose hq (k := i + 1) (by omega) (by omega)
+    obtain ⟨c, hc⟩ := hq.dvd_choose (k := i + 1) (by omega) (by omega)
     simp only [binTerm]
     rw [← hm, hc, Semiring.natCast_mul, h0]; grind
   rw [hmid]
