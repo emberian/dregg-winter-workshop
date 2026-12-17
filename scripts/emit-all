@@ -114,13 +114,14 @@ if [ $BUILD = 1 ]; then
     echo "emit-all: lake build ${exes[*]} in $p"
     blog="$LOGS/build-$(tr '/' '_' <<<"$p").log"
     if ! (cd "$REPO/$p" && lake build -q --log-level=error "${exes[@]}") > "$blog" 2>&1; then
-      # Find which executables are red, one at a time; their jobs fail without running, so no
-      # binary from an earlier build stands in for one that does not build now.
+      # Lake built what it could. An executable it could not build is not up to date (a failed
+      # module leaves no trace); its jobs fail without running, so no binary from an earlier
+      # build stands in for one that does not build now.
       for e in "${exes[@]}"; do
-        if ! (cd "$REPO/$p" && lake build -q --log-level=error "$e") > "$blog.$e" 2>&1; then
+        if ! (cd "$REPO/$p" && lake build --no-build -q "$e") > "$blog.$e" 2>&1; then
           BROKEN+=("$p:$e")
           echo "emit-all: lake build $e failed in $p (log $blog.$e)" >&2
-          grep -m3 '^error' "$blog.$e" >&2 || tail -3 "$blog.$e" >&2
+          grep -m1 'logged failures' -A3 "$blog" >&2 || true
         fi
       done
     fi
@@ -142,7 +143,7 @@ run_job() { # index
     # under `lake env`: some emitters load Lean modules at run time and need LEAN_PATH
     cmd="lake env $(printf '%q' "$cwd/.lake/build/bin/${T[$i]}") $(subst "${A[$i]}")"
   else
-    cmd="${T[$i]} $(subst "${A[$i]}")"
+    cmd="$(subst "${T[$i]}") $(subst "${A[$i]}")"
   fi
   (cd "$cwd" && echo "+ $cmd" && $wrap bash -c "$cmd") > "$log" 2>&1
 }
