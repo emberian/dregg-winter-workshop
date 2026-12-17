@@ -30,7 +30,8 @@ Unifies `RvsdgRegion` compilation across all four arithmetization backends and f
    - End-to-end cost-guided `MultiBackendPlan` and measured gate/column reduction theorems.
 6. **Unified Sparse-CCS Front-End (`SparseCcsSpec`)**:
    - Sparse-matrix CCS over `Fp61` with `Sat` / `satBool` / `validate`; `r1csToCcs` compiles
-     `Dsig.DarkCoord.R1csTape` to its `t = 3` degree-2 instance (`r1csToCcs_iff`);
+     `Dsig.DarkCoord.R1csTape`'s quadratic rows to its `t = 3` degree-2 instance
+     (`r1csToCcs_rows_iff`; `r1csToCcs_iff` for tapes without seals);
      `hypergraphOpsToCcs` compiles a Lean mirror of `dsig-hypergraph`'s CSR `Op` IR
      (`hypergraphOpsToCcs_sound`, `hypergraphOpsToCcs_eval`); canonical dCBOR codec, `0x21` pin and
      pinned loader (`loadPinnedSparseCcs_roundtrip`, `loadPinnedSparseCcs_canonical`).
@@ -757,11 +758,13 @@ theorem r1csToCcs_row_iff (t : R1csTape) (w : Nat → Fp61) (j : Nat) (r : R1csQ
   rw [hA, hB, hC, ccs_r1cs_row_alg]
   simp [evalR1csQuadRow]
 
-/-- **`r1csToCcs_iff`**: for every tape `t` and every wire assignment `w`, the tape's own
-    evaluator accepts `w` exactly when the compiled CCS is satisfied by the same `w`. -/
-theorem r1csToCcs_iff (t : R1csTape) (w : Nat → Fp61) :
-    evalR1csTape t w = true ↔ (r1csToCcs t).Sat w := by
-  unfold evalR1csTape
+/-- **`r1csToCcs_rows_iff`**: for every tape `t` and every wire assignment `w`, every quadratic row
+    of the tape holds exactly when the compiled CCS is satisfied by the same `w`. The CCS carries
+    the rows only: a tape's `seals` (TurboSHAKE256 digest constraints) are not degree-2 and are
+    checked by `evalR1csSeal` beside it; `r1csToCcs_iff` is the whole-tape statement for tapes
+    without seals. -/
+theorem r1csToCcs_rows_iff (t : R1csTape) (w : Nat → Fp61) :
+    t.rows.all (fun row => evalR1csQuadRow row w) = true ↔ (r1csToCcs t).Sat w := by
   rw [List.all_eq_true]
   constructor
   · intro h row hrow
@@ -772,14 +775,24 @@ theorem r1csToCcs_iff (t : R1csTape) (w : Nat → Fp61) :
     obtain ⟨j, hj, rfl⟩ := List.getElem_of_mem hr
     exact (r1csToCcs_row_iff t w j _ (List.getElem?_eq_getElem hj)).mp (h j hj)
 
-theorem r1csToCcs_bool_iff (t : R1csTape) (w : Nat → Fp61) :
+/-- **`r1csToCcs_iff`**: for every tape `t` without seals and every wire assignment `w`, the tape's
+    own evaluator accepts `w` exactly when the compiled CCS is satisfied by the same `w`. The
+    hypothesis `t.seals = []` is discharged by the caller's tape (rows-only tapes, such as
+    `ccsFalsifierTape`). -/
+theorem r1csToCcs_iff (t : R1csTape) (hs : t.seals = []) (w : Nat → Fp61) :
+    evalR1csTape t w = true ↔ (r1csToCcs t).Sat w := by
+  unfold evalR1csTape
+  rw [hs, List.all_nil, Bool.and_true]
+  exact r1csToCcs_rows_iff t w
+
+theorem r1csToCcs_bool_iff (t : R1csTape) (hs : t.seals = []) (w : Nat → Fp61) :
     evalR1csTape t w = (r1csToCcs t).satBool w := by
   cases h : (r1csToCcs t).satBool w
   · cases h' : evalR1csTape t w
     · rfl
-    · rw [((r1csToCcs t).satBool_iff w).mpr ((r1csToCcs_iff t w).mp h')] at h
+    · rw [((r1csToCcs t).satBool_iff w).mpr ((r1csToCcs_iff t hs w).mp h')] at h
       cases h
-  · exact (r1csToCcs_iff t w).mpr (((r1csToCcs t).satBool_iff w).mp h)
+  · exact (r1csToCcs_iff t hs w).mpr (((r1csToCcs t).satBool_iff w).mp h)
 
 /-! ### Degree-2 row systems: `lin(z) + Σ_k c_k · z[x_k] · z[y_k] = 0` as a CCS
 
