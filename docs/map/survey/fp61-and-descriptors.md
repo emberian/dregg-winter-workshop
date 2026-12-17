@@ -598,7 +598,9 @@ Local names used throughout (defined once here):
   Standard128: 128-bit QROM, `Fp256Ext2` challenges, grind 22, 100 queries (`basefold.rs` header) [R].
   `basefold.rs` doc says `PAD_SLOTS = 1024` while the constant is `832` (`basefold.rs:35`) [R inconsistent].
 - **Lean**: `lean/Dsig/Sidecar/P256.lean` (`p256Sidecar_sound`: the emitted circuit holding gives
-  `Rel Q e r s`; FIPS 186-5 verification under the named group-law hypothesis) and
+  `Rel Q e r s`; FIPS 186-5 verification under the named group-law hypothesis `GroupLaw`, proved
+  in the Mathlib project as `DsigReal.P256Group.groupLaw`, with `DsigReal.EcdsaSidecar.p256_verify`
+  the hypothesis-free statement) and
   `lean/Dsig/Crypto/CircleP256.lean` (circle group law, `g96` order, sign encoding, deployed
   schedules); `tests/lean_concrete_security.rs` pins parameters against its `#guard_msgs`.
 - **Used by**: `panzk-passkey/src/zk_passkey.rs` (`P256Linked::commit` / `verify`, `P256LinkedProof`,
