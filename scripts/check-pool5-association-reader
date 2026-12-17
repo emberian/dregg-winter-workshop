@@ -58,7 +58,7 @@ def compile_reader(work, pair_lab):
         for dep in deps.split():
             cmd += ['--extern', f'{dep}={crates[dep]}']
         if not library and pair_lab:
-            cmd += ['--cfg','pair_lab']
+            cmd += ['--cfg','feature="pool5-pair-lab"']
         if library:
             cmd += ['--crate-type','rlib','--cfg','feature="alloc"','--cfg','feature="std"']
         subprocess.run(cmd + [source,'-o',target],check=True,env={**os.environ,'OUT_DIR':str(out)})
@@ -80,13 +80,14 @@ def compile_reader(work, pair_lab):
     src = work/'reader.rs'
     header = HEADER
     if pair_lab:
+        header += f'#[path="{DAEMON.parent}/devnet/joinsplit_pair.rs"] mod joinsplit_pair;\n'
         header += f'#[path="{ROOT}/dreggference/scripts/pool5_association_reader.rs"] mod lab;\n'
     src.write_text(header.replace('@WIRE@',str(DAEMON.parent/'devnet/joinsplit_wire.rs'))
                    + ''.join(('#[derive(Clone,Copy,Debug,PartialEq,Eq)]\n' if k.startswith('enum ') else '')+item(k)
                     for k in ['enum LeafTree ', 'impl LeafTree ', 'enum JoinSplitSettlement ',
                               'impl JoinSplitSettlement ', 'fn hex_decode_fixed<', 'fn parse_security_tier(',
                               'fn parse_poi_mode(', 'struct JoinSplitRequest ', 'fn getu64_field(',
-                              'fn parse_joinsplit_request(', 'struct JoinSplitContext ', 'fn verify_joinsplit_request('])
+                              'fn parse_joinsplit_request(', 'struct JoinSplitContext ', 'fn same_joinsplit_policy(', 'fn verify_joinsplit_request('])
                    + DRIVER)
     imports = 'base64 serde_json dsig_slab dsig_solana_wire panzk_zkvm dreggference_wire'
     if pair_lab:
@@ -125,9 +126,11 @@ fn decode_bytes32(raw:&str) -> Result<[u8;32],String> { hex_decode_fixed(raw) }
 DRIVER = """
 fn main(){
     let dir=std::path::PathBuf::from(std::env::args().nth(1).unwrap());
-    #[cfg(pair_lab)]
-    if std::env::args().nth(2).as_deref()==Some("pair-only") {
-        return lab::run(&dir);
+    #[cfg(feature="pool5-pair-lab")]
+    match std::env::args().nth(2).as_deref() {
+        Some("pair-only") => return lab::run(&dir,false),
+        Some("pair-wire") => return lab::run(&dir,true),
+        _ => (),
     }
     let json_bytes=std::fs::read(dir.join("request.json")).unwrap();
     let frame=std::fs::read(dir.join("request.bin")).unwrap();
@@ -161,12 +164,14 @@ fn main(){
     assert_eq!(pins.len(),96);
     let pin = |i| -> [u8;32] { pins[i..i+32].try_into().unwrap() };
     let ctx=JoinSplitContext {
+        #[cfg(feature="pool5-pair-lab")]
+        pair_enabled:true,
         settlement:JoinSplitSettlement::DirectL1,input_tree:LeafTree::Pool5L1,
         pool_scope:fixture_scope(),relayer:[7;32],min_tier:SolanaSecurityTier::Everyday80,
         roots:(pin(32),pin(64)),
         poi_depth:6,
     };
-    for (name,r,b,parts) in [("json",&req,&body,None),("binary",&other,&meta,Some([p0,p1]))] {
+    for (name,r,b,parts) in [("json",&req,&body,None),("binary",&other,&meta,Some(joinsplit_wire::Evidence::Independent([p0,p1])))] {
         assert_eq!(r.depth,12);
         assert_eq!(r.stmt.public_withdraw_amount,0);
         assert_eq!(r.stmt.relayer_fee,fixture_fee(b));
@@ -190,7 +195,7 @@ fn main(){
         println!("{} host verification passed in {:?}, excluding framing",name,now.elapsed());
     }
     let refuses=|policy:&JoinSplitContext,proofs,expected:&str|{
-        let (code,message)=verify_joinsplit_request(policy,&other,&meta,Some(proofs)).unwrap_err();
+        let (code,message)=verify_joinsplit_request(policy,&other,&meta,Some(joinsplit_wire::Evidence::Independent(proofs))).unwrap_err();
         assert_eq!(code,400);
         assert!(message["error"].as_str().unwrap().contains(expected),"{message}");
     };
@@ -198,7 +203,7 @@ fn main(){
     refuses(&ctx,[p0,p0],"PoI #1 verification failed");
     let mut changed=meta.clone();
     changed["association_proofs"][1]["profile"]=json!("Fast128");
-    let (_,err)=verify_joinsplit_request(&ctx,&other,&changed,Some([p0,p1])).unwrap_err();
+    let (_,err)=verify_joinsplit_request(&ctx,&other,&changed,Some(joinsplit_wire::Evidence::Independent([p0,p1]))).unwrap_err();
     assert!(err["error"].as_str().unwrap().contains("Qrom128"));
     let mut fresh=ctx;
     fresh.roots.0[0]^=1;
@@ -232,13 +237,18 @@ def pair_only(executable, source, work, flags):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('fixture_dir',type=Path,help='paired output of check-pool5-association-wire --fixture')
-    parser.add_argument('--pair-lab',action='store_true',help='also test a separate experimental D6 Uniform pair')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--pair-wire-only',action='store_true',help='read only request.pair and fixture-pins under the optional operator-pinned D12 policy')
+    mode.add_argument('--pair-lab',action='store_true',help='also test a separate experimental D6 Uniform pair')
     parser.add_argument('--chrome-wallet',action='store_true',help='pin the distinct local Chrome fixture scope and check the declared fee')
     args = parser.parse_args()
     flags = ['--chrome-wallet'] if args.chrome_wallet else []
     os.environ.update(DSIG_THREADS='2',RAYON_NUM_THREADS='1')
     with tempfile.TemporaryDirectory(prefix='pool5-reader-') as w:
-        executable = compile_reader(Path(w),args.pair_lab)
-        subprocess.run([executable,args.fixture_dir,*flags],check=True)
+        executable = compile_reader(Path(w),args.pair_lab or args.pair_wire_only)
+        if args.pair_wire_only:
+            subprocess.run([executable,args.fixture_dir,'pair-wire',*flags],check=True)
+        else:
+            subprocess.run([executable,args.fixture_dir,*flags],check=True)
         if args.pair_lab:
             pair_only(executable,args.fixture_dir,Path(w),flags)
