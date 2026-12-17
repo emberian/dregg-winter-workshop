@@ -381,9 +381,9 @@ impl Circuit {
     }
 }
 
-// Two shares of `TABLE` words: 22 bit variables, 16 packed. WHIR folds 7,
-// then 3, and sends the last 6 variables: two trees, 27 queries on 17-bit
-// and 17 on 19-bit indices. The first fold group covers a 128-word block,
+// Two shares of `TABLE` words: 22 bit variables, 16 packed. WHIR folds 6,
+// then 4, and sends the last 6 variables: two trees, 27 queries on 18-bit
+// and 18 on 18-bit indices. The first fold group covers a 64-word block,
 // which is the split the screen before release needs (P3ExitGraph.lean,
 // "Layout and the screen before release").
 fn pcs<H: CryptographicHasher<u8, [u8; 32]> + Send + Sync>(seed: [u8; 32]) -> Pcs<H> {
@@ -391,9 +391,9 @@ fn pcs<H: CryptographicHasher<u8, [u8; 32]> + Send + Sync>(seed: [u8; 32]) -> Pc
         security_bits: 104,
         query_grinding: 0,
         log_inv_rate: 8,
-        first_folding: 7,
+        first_folding: 6,
         first_reduction: 2,
-        folding: 3,
+        folding: 4,
         commitment_ood: true,
     };
     Pcs::new(22, &params, 1, salted::factory(seed)).unwrap()
@@ -624,7 +624,7 @@ fn prove(
 }
 
 /// The S03 rank screen at ExitP's shape (`p3_native_hiding::EXIT`): one fold
-/// group of 7 below the high positions and two kernel vectors.
+/// group of 6 below 1,024 high positions and three kernel vectors.
 #[cfg(workshop_p3)]
 fn screen(
     plan: &Permutation,
@@ -635,7 +635,7 @@ fn screen(
     use crate::p3_native::p3_native_hiding as hiding;
     let recorder = p3_exit_wire::Recorder::default();
     let verified = verify(plan, public, packet, recorder.clone())?;
-    let (draws, words) = p3_native_ring::extract(&recorder.recorded(), [27, 17], [7, 3], 6)
+    let (draws, words) = p3_native_ring::extract(&recorder.recorded(), [27, 18], [6, 4], 6)
         .ok_or("unexpected opening transcript")?;
     let tape = hiding::exit_tape(verified.meta, &draws, &words).map_err(|e| format!("{e:?}"))?;
     let sides = |emit: &mut dyn FnMut(usize, usize, &[Term])| forms(cs, emit);
@@ -1058,7 +1058,7 @@ mod measured {
         let recorder = Recorder::default();
         let verified = verify(plan, &public, &packet, recorder.clone()).unwrap();
         let (draws, index) =
-            p3_native_ring::extract(&recorder.recorded(), [27, 17], [7, 3], 6).unwrap();
+            p3_native_ring::extract(&recorder.recorded(), [27, 18], [6, 4], 6).unwrap();
         let tape = hiding::exit_tape(verified.meta.clone(), &draws, &index).unwrap();
         let root: [u8; 32] = packet[..32].try_into().unwrap();
         let ctx = context(&public, plan);
@@ -1103,7 +1103,7 @@ mod measured {
         let recorder = Recorder::default();
         let verified = verify(&KECCAK, &public, &packet, recorder.clone()).unwrap();
         let (draws, index) =
-            p3_native_ring::extract(&recorder.recorded(), [27, 17], [7, 3], 6).unwrap();
+            p3_native_ring::extract(&recorder.recorded(), [27, 18], [6, 4], 6).unwrap();
         let tape = hiding::exit_tape(verified.meta, &draws, &index).unwrap();
         let ranks = hiding::high_ranks(&hiding::EXIT, used(&cs), &tape);
         let sides = |emit: &mut dyn FnMut(usize, usize, &[Term])| forms(&cs, emit);

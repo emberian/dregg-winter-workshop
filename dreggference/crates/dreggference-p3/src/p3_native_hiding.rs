@@ -87,13 +87,13 @@ fn reduce(m: &mut [Vec<K>]) -> Vec<usize> {
     pivots
 }
 
-fn select(index: u32) -> Vec<K> {
+fn select(index: u32, vars: usize) -> Vec<K> {
     let x = (0..32)
         .filter(|j| index >> j & 1 != 0)
         .fold(O, |x, j| x + K::cantor_basis(j));
     let mut m = vec![J];
     let mut y = x;
-    for _ in 0..9 {
+    for _ in 0..vars {
         for i in 0..m.len() {
             m.push(m[i] * y)
         }
@@ -104,9 +104,10 @@ fn select(index: u32) -> Vec<K> {
 
 /// The sizes of one relation that the screen depends on. The committed
 /// table is two shares of `table` words, of which the first `words` are the
-/// logical words the wiring reads; the opening sees it as 512 high positions
-/// (8 table word variables and the share) times blocks of `2^low` words, and
-/// the screen's low side is the WHIR folds over a block.
+/// logical words the wiring reads; the opening sees it as high positions
+/// (the table word variables above the low block, then the share) times
+/// blocks of `2^low` words, and the screen's low side is the WHIR folds over
+/// a block.
 pub(crate) struct Shape {
     /// Logical words of one share: the words the wiring reads.
     words: usize,
@@ -139,19 +140,19 @@ pub(crate) const S03: Shape = Shape {
 };
 
 /// ExitP: 2^14 logical words in a committed table of 2^15 words per share,
-/// one fold group of 7 below the high positions. The upper half of the first
-/// share gives 128 free blocks. One kernel vector gives 121 × 64 = 7,744
-/// correction bits against 39 × 192 = 7,488 wiring bits; the screen takes two
-/// (P3ExitGraph.lean, "Layout and the screen before release").
+/// one fold group of 6 below 1,024 high positions. The upper half of the
+/// first share gives 256 free blocks. One kernel vector gives 57 × 64 =
+/// 3,648 correction bits against 39 × 192 = 7,488 wiring bits; the screen
+/// takes three (P3ExitGraph.lean, "Layout and the screen before release").
 pub(crate) const EXIT: Shape = Shape {
     words: 1 << 14,
     table: 1 << 15,
-    low: 7,
-    group: 7,
+    low: 6,
+    group: 6,
     gates: 20,
     mask_at: 15872,
     masks: 65,
-    vectors: 2,
+    vectors: 3,
 };
 
 impl Shape {
@@ -180,10 +181,20 @@ impl Shape {
         p.push(v[w]);
         p
     }
-    /// The 9 high coordinates of the claim point.
+    /// High variables: the table word variables above the low block and
+    /// the share.
+    fn high_vars(&self) -> usize {
+        self.table.trailing_zeros() as usize + 1 - self.low
+    }
+    /// High positions of the first share; position `g + half` is block `g`
+    /// of the second.
+    fn half(&self) -> usize {
+        1 << (self.high_vars() - 1)
+    }
+    /// The high coordinates of the claim point.
     fn high_point(&self, v: &[F]) -> Vec<F> {
         let p = self.claim(v)[6 + self.low..].to_vec();
-        assert_eq!(p.len(), 9);
+        assert_eq!(p.len(), self.high_vars());
         p
     }
     fn width(&self) -> usize {
@@ -211,7 +222,7 @@ pub(crate) struct Tape {
     depth: usize,
 }
 
-// 512 high positions times one low block. Each row is one high-coordinate
+// The high positions times one low block. Each row is one high-coordinate
 // factor of a public reading: the switching tensor, each out-of-domain
 // reading and each row the opening returns before the low fold.
 fn high(shape: &Shape, tape: &Tape) -> Vec<Vec<K>> {
@@ -231,14 +242,14 @@ fn high(shape: &Shape, tape: &Tape) -> Vec<Vec<K>> {
             z = z * z;
         }
         let mut q = vec![];
-        for _ in 0..9 {
+        for _ in 0..shape.high_vars() {
             q.push(z);
             z = z * z;
         }
         m.extend(expand(&eq(&q)));
     }
     for &i in &tape.selected {
-        m.push(select(i))
+        m.push(select(i, shape.high_vars()))
     }
     m
 }
@@ -387,17 +398,26 @@ type Col = [u64; WIDTH];
 
 // The kernel vectors the screen takes: the last non-pivot columns of the
 // eliminated high system that are entirely free blocks with an odd index.
-// A vector supported on share pairs alone is P · (1 + W_8) on the high
-// domain, zero at its 256 positions 256..511 whether or not they are opened;
-// a free block g contributes X_g, which on those positions is the product
-// of W_k over the bits k of g: injective when bit 0 is set (W_0 is the
-// identity), and repeating its values when it is not. Checked over all 256
-// blocks for the Poly64 Cantor basis. `free` lists the free blocks in the
-// order of the columns after the 256 pairs.
-fn kernel_columns(piv: &[usize], free: &[usize], width: usize, vectors: usize) -> Vec<usize> {
-    (256..width)
+// With h high variables and half = 2^(h-1), a vector supported on share
+// pairs alone is P · (1 + W_(h-1)) on the high domain: zero at positions
+// half..2·half whether or not they are opened. A free block g adds X_g,
+// on those positions the product of W_k over the bits k of g, never zero;
+// it repeats values when g is even (W_k is 2^k-to-one there for k > 0) and
+// for odd g it is injective on every block of S03's 9 variables and on 121
+// of the 128 odd upper-half blocks of ExitP's 10 (not 261, 263, 273, 291,
+// 321, 363, 439), Poly64 Cantor basis. The root check tests the vector it
+// gets. `free` lists the free blocks in the order of the columns after the
+// `half` pairs.
+fn kernel_columns(
+    piv: &[usize],
+    free: &[usize],
+    half: usize,
+    width: usize,
+    vectors: usize,
+) -> Vec<usize> {
+    (half..width)
         .rev()
-        .filter(|&c| !piv.contains(&c) && free[c - 256] % 2 == 1)
+        .filter(|&c| !piv.contains(&c) && free[c - half] % 2 == 1)
         .take(vectors)
         .collect()
 }
@@ -447,7 +467,7 @@ impl WordResponses {
             // Blocks past the wiring's words carry no weight.
             for g in 0..shape.words >> low {
                 let a = d[g];
-                let b = d[g + 256];
+                let b = d[g + shape.half()];
                 if a == O && b == O {
                     continue;
                 }
@@ -527,9 +547,9 @@ fn make_rows(
     let mut rows = vec![[0; WIDTH]; lanes * 64];
     for i in 4..lanes {
         let out = &mut rows[64 * i..][..64];
-        for g in 0..256 {
+        for g in 0..shape.half() {
             let a = d[g];
-            let b = d[g + 256];
+            let b = d[g + shape.half()];
             if a == O && b == O {
                 continue;
             }
@@ -813,8 +833,9 @@ pub(crate) fn rank(
     }
     let high = high(shape, tape);
     // For the high recovery, arbitrary S blocks give columns
-    // i XOR (i+256). X yields a further column i only for entirely
-    // free blocks. Compare this map against all 512 original columns.
+    // i XOR (i+half). X yields a further column i only for entirely
+    // free blocks. Compare this map against all original columns.
+    let half = shape.half();
     let free: Vec<_> = used
         .chunks_exact(block)
         .enumerate()
@@ -823,8 +844,8 @@ pub(crate) fn rank(
     let restricted: Vec<Vec<_>> = high
         .iter()
         .map(|row| {
-            (0..256)
-                .map(|i| row[i] + row[256 + i])
+            (0..half)
+                .map(|i| row[i] + row[half + i])
                 .chain(free.iter().map(|&g| row[g]))
                 .collect()
         })
@@ -864,7 +885,7 @@ pub(crate) fn rank(
     if last * ws[words - 1][0] + (I + last) * ws[words - 1][1] == Z {
         return Err(Error::Endpoint);
     }
-    let chosen = kernel_columns(&piv, &free, matrix[0].len(), shape.vectors);
+    let chosen = kernel_columns(&piv, &free, half, matrix[0].len(), shape.vectors);
     if chosen.len() != shape.vectors {
         return Err(Error::HighRank);
     }
@@ -872,9 +893,9 @@ pub(crate) fn rank(
     let mut basis = Vec::new();
     for &f in &chosen {
         let x = kernel_row(&matrix, &piv, f);
-        let mut d = x[..256].to_vec();
-        d.extend_from_slice(&x[..256]);
-        for (&i, &t) in free.iter().zip(&x[256..]) {
+        let mut d = x[..half].to_vec();
+        d.extend_from_slice(&x[..half]);
+        for (&i, &t) in free.iter().zip(&x[half..]) {
             d[i] += t;
         }
         if !high
@@ -915,11 +936,12 @@ pub(crate) fn high_ranks(shape: &Shape, mut used: Vec<bool>, tape: &Tape) -> Str
         .enumerate()
         .filter_map(|(i, b)| (!b.contains(&true)).then_some(i))
         .collect();
+    let half = shape.half();
     let rows: Vec<Vec<K>> = high(shape, tape)
         .iter()
         .map(|row| {
-            (0..256)
-                .map(|i| row[i] + row[256 + i])
+            (0..half)
+                .map(|i| row[i] + row[half + i])
                 .chain(free.iter().map(|&g| row[g]))
                 .collect()
         })
@@ -932,7 +954,7 @@ pub(crate) fn high_ranks(shape: &Shape, mut used: Vec<bool>, tape: &Tape) -> Str
     format!(
         "free blocks {}, columns {}, (rows, rank) {ranks:?}, selected {}",
         free.len(),
-        256 + free.len(),
+        half + free.len(),
         tape.selected.len()
     )
 }
@@ -1208,15 +1230,15 @@ fn s03_rank(plan: &Plan, tape: &Tape) -> Result<Report, Error> {
 
 /// ExitP's coins, read from the verifier's recorded challenger: `draws` are
 /// its 29 field draws and `index_words` the raw words of the first tree's 27
-/// queries (`p3_native_ring::extract`). The tree's index width is 17 bits
-/// (16 packed variables, rate 8, 128-lane rows). One out-of-domain point,
-/// squared past the 7 low variables; the 7 first-group fold coins.
+/// queries (`p3_native_ring::extract`). The tree's index width is 18 bits
+/// (16 packed variables, rate 8, 64-lane rows). One out-of-domain point,
+/// squared past the 6 low variables; the 6 first-group fold coins.
 pub(crate) fn exit_tape(meta: Vec<F>, draws: &[u8], index_words: &[u64]) -> Result<Tape, Error> {
     if draws.len() != 29 * 24 || index_words.len() < 27 || meta.len() != EXIT.gates + 23 {
         return Err(Error::Length);
     }
     let draws: Vec<F> = draws.chunks_exact(24).map(field).collect();
-    let mut selected = stratify(27, 17, &index_words[..27]);
+    let mut selected = stratify(27, 18, &index_words[..27]);
     selected.sort_unstable();
     selected.dedup();
     Ok(Tape {
@@ -1224,7 +1246,7 @@ pub(crate) fn exit_tape(meta: Vec<F>, draws: &[u8], index_words: &[u64]) -> Resu
         ood: vec![(draws[9], EXIT.low)],
         selected,
         low: draws[11..11 + EXIT.group].to_vec(),
-        depth: 17,
+        depth: 18,
     })
 }
 
@@ -1500,17 +1522,18 @@ pub(crate) mod measured {
                 assert!(lows.iter().all(|r| dot(r, block) == O));
             }
             // One right inverse of the high map for all low columns. The
-            // 512 high positions pair up as i and 256 + i.
+            // high positions pair up as i and half + i.
+            let half = s.half();
             let free: Vec<_> = used
                 .chunks_exact(l)
                 .enumerate()
                 .filter_map(|(i, b)| (!b.contains(&true)).then_some(i))
                 .collect();
-            let width = 256 + free.len();
+            let width = half + free.len();
             let mut a = Vec::new();
             for row in &h {
-                let mut line: Vec<_> = (0..256)
-                    .map(|j| row[j] + row[256 + j])
+                let mut line: Vec<_> = (0..half)
+                    .map(|j| row[j] + row[half + j])
                     .chain(free.iter().map(|&i| row[i]))
                     .collect();
                 line.extend(measure(row, &diff));
@@ -1521,11 +1544,11 @@ pub(crate) mod measured {
             assert!(piv.iter().all(|&j| j < width));
             for (&p, row) in piv.iter().zip(&a) {
                 for (i, &x) in row[width..].iter().enumerate() {
-                    if p < 256 {
+                    if p < half {
                         diff[p * l + i] += x;
                         diff[tw + p * l + i] += x;
                     } else {
-                        diff[free[p - 256] * l + i] += x;
+                        diff[free[p - half] * l + i] += x;
                     }
                 }
             }
@@ -1543,15 +1566,15 @@ pub(crate) mod measured {
             for j in 0..s.fields() {
                 target[3 * j..3 * j + 3].copy_from_slice(&to_bits(current[j] + view.wire[j]));
             }
-            let chosen = kernel_columns(&piv, &free, width, s.vectors);
+            let chosen = kernel_columns(&piv, &free, half, width, s.vectors);
             assert_eq!(chosen.len(), s.vectors);
             let vectors: Vec<Vec<K>> = chosen
                 .into_iter()
                 .map(|f| {
                     let x = kernel_row(&a, &piv, f);
-                    let mut d = x[..256].to_vec();
-                    d.extend_from_slice(&x[..256]);
-                    for (&i, &val) in free.iter().zip(&x[256..width]) {
+                    let mut d = x[..half].to_vec();
+                    d.extend_from_slice(&x[..half]);
+                    for (&i, &val) in free.iter().zip(&x[half..width]) {
                         d[i] += val;
                     }
                     d
@@ -1676,7 +1699,7 @@ pub(crate) mod measured {
         let (n, l) = (fixed.shape.table, fixed.shape.block());
         let across = kernel(fixed.high());
         let within = kernel(expand(&eq(fixed.folds())));
-        assert_eq!((across[0].len(), within[0].len()), (512, l));
+        assert_eq!((across[0].len(), within[0].len()), (2 * fixed.shape.half(), l));
         let mut state = 0x243f6a8885a308d3u64;
         let mut next = || {
             state ^= state << 13;

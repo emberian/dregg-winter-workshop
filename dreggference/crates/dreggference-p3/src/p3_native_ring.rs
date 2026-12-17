@@ -186,9 +186,9 @@ pub fn exit_advice(
     if opening.len() != 2088 {
         return None;
     }
-    let (draws, _) = extract(trace, [27, 17], [7, 3], 6)?;
+    let (draws, _) = extract(trace, [27, 18], [6, 4], 6)?;
     let input = [opening, &draws].concat();
-    fold_advice::<16>(&input, b"P3Ring/exit7/v04", (11..18).chain(20..29), hash)
+    fold_advice::<16>(&input, b"P3Ring/exit6/v04", (11..17).chain(19..29), hash)
 }
 
 fn fold_advice<const HIGH: usize>(
