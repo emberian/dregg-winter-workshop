@@ -84,6 +84,7 @@ def run (dir : System.FilePath) (missingOut : Option System.FilePath) : IO UInt3
   IO.println s!"block {r.number} fork {repr r.fork}: {r.transactions.size} transactions, \
     {r.touched.size} touched accounts, {state.size} of them present at N-1"
   let (runs, p) ← replay r state (fun _ ev => modify (·.note ev)) (fun _ => ({} : Reach))
+    (fun t reach => pure (t, reach))
   let (tAcc, tSlot) := touchedSets r
   let mut agree := 0
   let mut firstDiff : Option Nat := none

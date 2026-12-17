@@ -245,7 +245,7 @@ pub fn record(
 }
 
 /// The deployed code of the named contracts at block `n`, one JSON file each under `out`.
-pub fn contracts(endpoint: &str, n: u64, out: &Path) -> Result<(), String> {
+pub fn contracts(endpoint: &str, n: u64, extra: &[(String, String)], out: &Path) -> Result<(), String> {
     const USDC_PROXY: &str = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
     // keccak256("org.zeppelinos.proxy.implementation"), the slot USDC's AdminUpgradeabilityProxy uses.
     const ZOS_IMPL_SLOT: &str = "0x7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3";
@@ -264,7 +264,16 @@ pub fn contracts(endpoint: &str, n: u64, out: &Path) -> Result<(), String> {
         ("univ2-usdc-weth", "0xb4e16d0168e52d35cacd2c6185b44281ec28c9dc".into(), "Uniswap v2 pair USDC/WETH".into()),
         ("bayc", "0xbc4ca0eda7647a8ab7c2061c2e118a18a936f13d".into(), "Bored Ape Yacht Club, an ERC-721".into()),
         ("usdt", "0xdac17f958d2ee523a2206206994597c13d831ec7".into(), "Tether USD".into()),
+        ("univ3-usdc-weth-500", "0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640".into(), "Uniswap v3 pool USDC/WETH, 0.05% fee".into()),
+        ("univ2-router02", "0x7a250d5630b4cf539739df2c5dacb4c659f2488d".into(), "Uniswap v2 Router02".into()),
+        ("univ4-pool-manager", "0x000000000004444c5dc75cb358380d2e3de08a90".into(), "Uniswap v4 PoolManager".into()),
+        ("universal-router-v4", "0x66a9893cc07d91d95644aedd05d03f95e1dba8af".into(), "Uniswap Universal Router (v4)".into()),
+        ("sdai", "0x83f20f44975d03b1b09e64809b757c47f942beea".into(), "Savings Dai (sDAI), an ERC-4626 vault".into()),
     ];
+    let mut named = named;
+    for (name, a) in extra {
+        named.push((name.as_str(), a.clone(), format!("{name}, a code that carries a large share of the recorded block's gas (evm-census)")));
+    }
     fs::create_dir_all(out).map_err(|e| e.to_string())?;
     for (name, a, what) in named {
         let code = unhex(rpc.call("eth_getCode", json!([a, qty(n)]))?.as_str().ok_or("code")?)?;
