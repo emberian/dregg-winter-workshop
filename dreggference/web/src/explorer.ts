@@ -158,8 +158,8 @@ export function mountExplorer(root: HTMLElement, signature = examples.transfer) 
     if (transfer) {
       write("sold", "Private send");
       write("bought", "2 outputs");
-      write("terms", "Recipient and amounts not in the public statement · Public withdrawal " +
-        f.withdrawal + " base units · Relay fee " + f.relayerFee + " base units");
+      write("terms", "Recipient and amounts are not in the public statement. Public withdrawal " +
+        f.withdrawal + " base units, relay fee " + f.relayerFee + " base units.");
       write("exchange", "Proof stage closed");
       const included = f.outputs.every((cm,i) => verifyPath(cm, f.first+i, data.paths?.[i]));
       pathStatus(included, !!data.paths);
@@ -169,7 +169,7 @@ export function mountExplorer(root: HTMLElement, signature = examples.transfer) 
       const refund = f.mode === "refund";
       write("sold", "PayWord");
       write("bought", refund ? "Refund" : "Earned ticks");
-      write("terms", "Channel expiry at slot " + f.expiry.toLocaleString("en-US") + " · Amount and tick count not in the public statement");
+      write("terms", "Channel expires at slot " + f.expiry.toLocaleString("en-US") + ". The amount and tick count are not in the public statement.");
       write("exchange", "Proof stage closed");
       const found = leaf !== undefined && verifyPath(f.proceeds, leaf, path);
       pathStatus(found, !!path);
@@ -180,10 +180,10 @@ export function mountExplorer(root: HTMLElement, signature = examples.transfer) 
       const buy = (v: bigint) => money(v, f.buyDecimals, f.buyMint);
       write("sold", money(f.sold, f.sellDecimals, f.sellMint));
       write("bought", buy(f.buy));
-      write("terms", "Atomic swap · Minimum " + buy(f.minimum) + " · Surplus " + buy(f.buy - f.minimum));
+      write("terms", "Atomic swap: minimum " + buy(f.minimum) + ", surplus " + buy(f.buy - f.minimum));
       write("exchange", f.fundingRoot
-        ? "Funding and fill stages closed · Vault deltas match"
-        : "Proof stage closed · Vault deltas match");
+        ? "Funding and fill stages closed, vault deltas match"
+        : "Proof stage closed, vault deltas match");
       const found = leaf !== undefined && verifyPath(f.proceeds,leaf,path);
       pathStatus(found, !!path);
       write("leaf", found ? "Leaf " + leaf : "Proceeds");
@@ -302,7 +302,7 @@ export function mountExplorer(root: HTMLElement, signature = examples.transfer) 
     fills.oninput = project;
     project();
     write("limits", (archive ? "The transaction signature and public statements check out. " : "") +
-      (imported ? "The local verifier accepted every supplied proof. " : archive ? "Run each proof locally to verify it. " : "") +
+      (imported ? "The local verifier accepted every supplied proof. " : "") +
       "Execution, resolved addresses, pool snapshots, stage history and finality rely on " +
       (imported ? "the supplied record." : "Devnet RPC.") + " Output ownership requires wallet data.");
     el("ids").replaceChildren();
@@ -379,11 +379,11 @@ export function mountExplorer(root: HTMLElement, signature = examples.transfer) 
         write("availability", "Reading the public proof stages…");
         try {
           const recovered = await recoverEvidence(bundle, (done,total) => {
-            if (!signal.aborted) write("availability", "Reading public proof stages · " + done + " of " + total);
+            if (!signal.aborted) write("availability", "Reading public proof stages: " + done + " of " + total);
           }, signal);
           if (!signal.aborted) render(recovered);
         } catch (e) {
-          if (!signal.aborted) write("availability", "Recovery unavailable · " + message(e));
+          if (!signal.aborted) write("availability", "Recovery unavailable: " + message(e));
         } finally {
           cancel = undefined;
           if (!owner.aborted) btn.textContent = "Recover proof bytes";
@@ -437,12 +437,13 @@ export function mountExplorer(root: HTMLElement, signature = examples.transfer) 
   }
   const buttons = [["transfer-example", examples.transfer], ["swap-example", examples.swap],
     ["payword-example", examples.payword]] as const;
+  // A deployment offers only the examples it recorded; with none, the group is absent.
   for (const [id, sig] of buttons) {
     const button = el(id) as HTMLButtonElement;
-    button.disabled = !sig;
-    if (!sig) button.title = "Nothing of this kind was recorded on this deployment";
-    else button.onclick = () => void load(sig);
+    button.hidden = !sig;
+    if (sig) button.onclick = () => void load(sig);
   }
+  (root.querySelector(".captures") as HTMLElement).hidden = buttons.every(([, sig]) => !sig);
   async function load(sig?: string, refresh = false, file?: File) {
     if (disposed) return;
     stopWorker?.();
@@ -455,7 +456,7 @@ export function mountExplorer(root: HTMLElement, signature = examples.transfer) 
     el("notice").className = "";
     root.querySelector("article")!.hidden = true;
     if (!file && !sig) {
-      write("notice", "No private send was recorded on this deployment. Enter a transaction signature or open a proof JSON file.");
+      write("notice", "");
       return;
     }
     write("notice", file ? "Checking file and replaying every proof…" :
@@ -473,15 +474,15 @@ export function mountExplorer(root: HTMLElement, signature = examples.transfer) 
           ? "#explorer" : "#explorer/" + bundle.signature;
         history.replaceState(history.state, "", url);
       }
-      const source = file ? "Local file · " + (bundle.proofs.length === 1 ? "Proof accepted" : "Both proofs accepted") :
+      const source = file ? "Local file: " + (bundle.proofs.length === 1 ? "proof accepted" : "both proofs accepted") :
         saved ? "Recorded on this deployment" : "Finalized Solana RPC";
       const time = new Date(bundle.data.transaction.blockTime * 1000).toISOString().slice(0, 19).replace("T", " ");
-      write("notice", source + " · " + time + " UTC");
+      write("notice", source + ", " + time + " UTC");
       root.querySelector("article")!.hidden = false;
     } catch (e) {
       if (!signal.aborted) {
         el("notice").className = "bad";
-        write("notice", (file ? "Import refused · " : "") + message(e));
+        write("notice", (file ? "Import refused: " : "") + message(e));
       }
     }
   }
