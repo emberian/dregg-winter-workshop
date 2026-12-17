@@ -13,7 +13,7 @@ channel check (`Dsig.Piop.ZkVerifier.chanEvalTable`, `channelZ`):
    univariate evaluation at `rho` of check `ci`'s `Fp61[X]` coefficient sequence (`evalCheckCoeff`).
 3. Decidable `SatEval` check (`checkSatEvalBool`, `checkSatEvalBool_iff`) and two-phase statement
    `SatEvalAt`, eliminating the `d.evalChecks = []` restriction for descriptors with polynomial
-   evaluation identities (such as `p256_ecdsa_a_linked`, `p256_link_r3`, and `mldsa65_residue`).
+   evaluation identities (such as `mldsa65_residue`).
 -/
 import Dsig.Piop.PiopZkSound
 import Dsig.Piop.PiopSoundSat

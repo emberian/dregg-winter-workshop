@@ -12,7 +12,6 @@ alloc = ["zeroize/alloc"]
 std = [
     "alloc",
     "blake3/std",
-    "dep:dsig-binfield",
     "dep:dsig-piop",
     "dep:dsig-whir",
     "dep:rand",
@@ -22,7 +21,6 @@ std = [
 
 [dependencies]
 blake3 = { version = "1", default-features = false }
-dsig-binfield = { path = "../dsig-binfield", optional = true }
 dsig-field = { path = "../dsig-field", default-features = false }
 dsig-piop = { path = "../dsig-piop", optional = true }
 dsig-whir = { path = "../dsig-whir", optional = true }

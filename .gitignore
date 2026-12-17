@@ -226,12 +226,9 @@ dreggference/web/public/*.wasm
 /dsig-v2/crates/dsig-realcrypto/descriptors/aes128_gcm_pt_m7_n4.dsig.cbor
 /dsig-v2/crates/dsig-realcrypto/descriptors/mldsa65_residue.dsig.cbor
 /dsig-v2/crates/dsig-realcrypto/descriptors/mldsa65_verify.dsig.cbor
-/dsig-v2/crates/dsig-realcrypto/descriptors/p256_ecdsa_a_linked.dsig.cbor
 /dsig-v2/crates/dsig-realcrypto/descriptors/p256_ecdsa_a_shared.dsig.cbor
 /dsig-v2/crates/dsig-realcrypto/descriptors/p256_ecdsa_a.dsig.cbor
 /dsig-v2/crates/dsig-realcrypto/descriptors/p256_ecdsa.dsig.cbor
-/dsig-v2/crates/dsig-realcrypto/descriptors/p256_link_r1.dsig.cbor
-/dsig-v2/crates/dsig-realcrypto/descriptors/p256_link_r3.dsig.cbor
 /dsig-v2/crates/dsig-realcrypto/descriptors/p256_modmul.dsig.cbor
 /dsig-v2/crates/dsig-realcrypto/descriptors/sha256_compress.dsig.cbor
 /dsig-v2/crates/dsig-sheetpan/descriptors/sheetpan_bushel_receipt_step.slbc
