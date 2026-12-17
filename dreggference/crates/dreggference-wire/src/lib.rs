@@ -28,6 +28,7 @@ pub mod ed448_slash;
 pub mod interchain;
 pub mod solana_fill;
 pub mod mldsa44;
+pub mod operator_endpoint;
 pub mod pay_channel;
 pub mod pool5;
 #[cfg(feature = "alloc")]
@@ -45,6 +46,8 @@ pub mod pq_receipt;
 pub mod protocol;
 pub mod receipt;
 pub mod scan_slash;
+#[cfg(feature = "alloc")]
+pub mod service_offer;
 pub mod spine_outbox;
 pub mod spine_vault;
 pub mod tab_escrow;

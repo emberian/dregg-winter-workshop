@@ -15,6 +15,7 @@ pub mod delegated_watch;
 pub mod dreggfi_router;
 pub mod ed448_slash;
 pub mod oblivious_naming;
+pub mod operator_endpoint;
 pub mod named_recipient;
 pub mod pay_channel;
 pub mod payment_intent;

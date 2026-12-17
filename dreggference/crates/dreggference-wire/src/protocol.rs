@@ -179,8 +179,8 @@ pub mod disc {
 /// [`crate::receipt::ix`], anon pool `17..=21`, `Ed448` identity and fraud slashing `22..=25` in
 /// [`crate::ed448_slash::ix`], `DRGTAB01` escrows `26..=29` in [`crate::tab_escrow::ix`],
 /// `ZkSpineVault` and spine tips `80..=90` in [`crate::spine_vault::ix`]), and the authority's
-/// parameter updates `7..=8`, `DISPUTE_UNDECODABLE_SCALE` `9` and `CLOSE_OPERATOR` `10`. Opcodes
-/// `11..=13` are unassigned.
+/// parameter updates `7..=8`, `DISPUTE_UNDECODABLE_SCALE` `9`, `CLOSE_OPERATOR` `10` and
+/// `PUBLISH_OPERATOR_ENDPOINT` `11` in [`crate::operator_endpoint`]. Opcodes `12..=13` are unassigned.
 pub mod ix {
     pub const INIT_CONFIG: u8 = 0;
     pub const REGISTER_MODEL: u8 = 1;

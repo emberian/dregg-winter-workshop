@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Zero-alloc instruction processor for `dreggference-program` (opcodes `0..=10`, `14..=34`, `45..=48`,
+//! Zero-alloc instruction processor for `dreggference-program` (opcodes `0..=11`, `14..=34`, `45..=48`,
 //! `64..=71` and `80..=90`, `0 B` heap).
 
 use dreggference_wire::anon_pool::{
@@ -74,6 +74,7 @@ pub fn process_instruction(
         ix::INIT_CONFIG => Some(2),
         ix::REGISTER_MODEL => Some(3),
         ix::BOND_OPERATOR => Some(7),
+        dreggference_wire::operator_endpoint::PUBLISH_OPERATOR_ENDPOINT => Some(3),
         dispute_ix::OPEN_BOND_DISPUTE => Some(6),
         dispute_ix::SETTLE_BOND_SLASH => Some(11),
         ix::INIT_ANON_POOL => Some(4),
@@ -135,6 +136,9 @@ pub fn process_instruction(
         ix::UPDATE_MODEL_RECORD => handle_update_model_record(program_id, accounts, body),
         ix::DISPUTE_UNDECODABLE_SCALE => handle_dispute_undecodable_scale(program_id, accounts, body),
         ix::CLOSE_OPERATOR => handle_close_operator(program_id, accounts, body),
+        dreggference_wire::operator_endpoint::PUBLISH_OPERATOR_ENDPOINT => {
+            crate::operator_endpoint::publish(program_id, accounts, body)
+        }
         dispute_ix::OPEN_BOND_DISPUTE => {
             bond_dispute::open_bond_dispute(program_id, accounts, body)
         }
