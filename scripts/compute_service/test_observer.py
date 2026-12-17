@@ -2,6 +2,8 @@
 from pathlib import Path
 import os
 import struct
+import subprocess
+import sys
 import shutil
 import tempfile
 import unittest
@@ -27,12 +29,23 @@ def order(directory, *pins):
     (directory / "market-head").write_bytes(wire + w.digest(b"DREGGFI/LOCAL-MARKET/HEAD/v1", wire))
 
 
-def publish(directory, leaves, spent=(), due=0, nf=None, suffix=b""):
-    refund = [] if nf is None else [nf + b"\xff"*8]
-    memos = [u32(2) + b"{}"] * len(refund)
-    data = b"DRGPLD01" + w.CHAIN + word(6) + word(7)
+def frame(slot=None):
+    bucket = b"DRGDISC2"+bytes(1602)+u32(512)+bytes(512)
+    return bucket if slot is None else b"DRGJSM03\0"+bytes([slot])+bucket
+
+
+def publish(directory, leaves, spent=(), due=0, nf=None, suffix=b"",
+            *, tickets=None, refund_pos=b"\xff"*8, delivery=None, other_assets=()):
+    refund = [] if nf is None else [nf + refund_pos]
+    if delivery is None:
+        delivery = [] if nf is None else [frame()]
+    memos = [u32(len(raw))+raw for raw in delivery]
+    data = (b"DRGPLD01" if tickets is None else b"DRGPLD02") + w.CHAIN + word(6) + word(7)
     data += vector(leaves) + vector(spent) + vector([])
-    data += vector([w.ASSET + struct.pack("<Q", 250 - due)]) + vector(refund) + vector(memos) + suffix
+    data += vector([w.ASSET + struct.pack("<Q", 250 - due), *other_assets]) + vector(refund) + vector(memos)
+    if tickets is not None:
+        data += vector(tickets)
+    data += suffix
     pin = w.digest(b"DREGGFI/SOLANA-D12/LEDGER/v1", data)
     (directory / ("market-ledger-" + w._address(pin))).write_bytes(data)
     return pin
@@ -115,6 +128,96 @@ class Observer(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "rollback"):
             self.observe(q)
 
+    def retained(self, *, partial=False, **changes):
+        args = dict(leaves=self.leaves+[word(31)], spent=[self.nf], nf=self.nf,
+                    tickets=[self.nf+word(99)])
+        if partial:
+            args.update(leaves=self.leaves+[word(31),word(32)], refund_pos=u32(6)+u32(1),
+                        delivery=[frame(0),frame(1)])
+        args.update(changes)
+        return publish(self.ledger, **args)
+
+    def test_retained_cold_recovery_after_exit(self):
+        self.pay()
+        self.finalize()
+        q = w.request(self.job, "retain")
+        self.assertFalse(w.verify(self.pub,q,self.observe(q),self.job)["spent"])
+        retained = self.retained()
+        order(self.ledger,self.pin,retained)
+        # Simulate an observed collection whose reply was lost.
+        self.observe(q)
+        withdrawal = self.terminal()
+        order(self.ledger,self.pin,retained,withdrawal)
+        q2 = w.request(self.job, "retain")
+        # Reopen the persisted anchor and ledger in another process. The
+        # original request, process memory and lost reply are unavailable.
+        code = """from scripts.compute_service.observer import respond
+import sys
+sys.stdout.buffer.write(respond(*sys.argv[1:], sys.stdin.buffer.read()))
+"""
+        cold = subprocess.run([sys.executable, "-B", "-c", code, self.ledger, self.state, self.priv],
+                              input=q2, check=True, stdout=subprocess.PIPE,
+                              cwd=Path(__file__).resolve().parents[2])
+        result = w.verify(self.pub,q2,cold.stdout,self.job)
+        with self.assertRaises(ValueError):
+            w.verify(self.pub, w.request(self.job,"payout"), cold.stdout, self.job)
+        self.assertEqual(result["terminal"],retained.hex())
+        self.assertEqual(result["head"],withdrawal.hex())
+        self.assertTrue(result["retained"])
+        with self.assertRaisesRegex(ValueError,"wrong first spend"):
+            self.observe(w.request(self.job,"payout"))
+        order(self.ledger,self.pin,retained)
+        with self.assertRaisesRegex(ValueError,"rollback"):
+            self.observe(w.request(self.job,"retain"))
+
+    def test_withdrawal_not_relabelled_as_retained(self):
+        self.pay()
+        self.finalize()
+        order(self.ledger,self.pin,self.terminal())
+        with self.assertRaisesRegex(ValueError,"wrong first spend"):
+            self.observe(w.request(self.job,"retain"))
+
+    def test_retained_partial(self):
+        self.voucher = self.voucher[:72] + u32(2) + word(17)
+        self.finalize()
+        (self.job/"credit").write_bytes(self.leaf+b"\2")
+        (self.job/"earned").write_bytes(self.voucher)
+        q = w.request(self.job,"retain")
+        for bad in (self.retained(), self.retained(partial=True,refund_pos=u32(5)+u32(1)),
+                    self.retained(partial=True,delivery=[frame(1),frame(0)]),
+                    self.retained(partial=True,delivery=[frame(),frame()])):
+            order(self.ledger,self.pin,bad)
+            with self.assertRaises(ValueError):
+                self.observe(q)
+        good = self.retained(partial=True)
+        order(self.ledger,self.pin,good)
+        result = w.verify(self.pub,q,self.observe(q),self.job)
+        self.assertTrue(result["retained"])
+        self.assertEqual(result["terminal"],good.hex())
+
+    def test_ticket_accounting(self):
+        self.pay()
+        self.finalize()
+        q = w.request(self.job, "retain")
+        for opts in [dict(tickets=[]), dict(tickets=[self.nf+w.ZERO]),
+                     dict(tickets=[word(17)+word(18)]), dict(tickets=None),
+                     dict(spent=[self.nf,word(9)]), dict(due=1),
+                     dict(other_assets=[word(10)+bytes(8)]),
+                     dict(delivery=[frame()[:-1]]), dict(suffix=b"!")]:
+            order(self.ledger,self.pin,self.retained(**opts))
+            with self.assertRaises(ValueError):
+                self.observe(q)
+        huge = self.retained(leaves=[word(1)]*8190)
+        with self.assertRaisesRegex(ValueError,"reservation"):
+            w._snapshot(self.ledger,huge)
+        good = self.retained()
+        for opts in [dict(tickets=[self.nf+word(77)]), dict(tickets=None),
+                     dict(tickets=None,due=6,spent=[self.nf,word(9),word(10)])]:
+            bad = self.retained(leaves=self.leaves+[word(31),word(32)],**opts)
+            order(self.ledger,self.pin,good,bad)
+            with self.assertRaises(ValueError):
+                self.observe(q)
+
     def test_freshness_and_key_binding(self):
         q = w.request(self.job, "activate")
         r = self.observe(q)
@@ -190,12 +293,43 @@ class Observer(unittest.TestCase):
             self.observe(self.pay())
 
 
+@unittest.skipUnless(os.environ.get("DREGG_OBSERVER_SDK"),
+                     "run scripts/check-pool5-claim-only --observer")
+class SdkCheckpoints(unittest.TestCase):
+    def test_current_rust_ledgers(self):
+        # The Rust helper uses temporary hex basenames, and simple deposits
+        # instead of the host's three-leaf funding transition. Read its exact
+        # ledger bytes and check reservation changes independently of grants.
+        root = Path(os.environ["DREGG_OBSERVER_SDK"])
+        for name in ["1", "2", "3", "4", "full"]:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                history = (root/name/"market-head").read_bytes()
+                self.assertEqual(history[-32:], w.digest(b"DREGGFI/LOCAL-MARKET/HEAD/v1",
+                                                         history[:-32]))
+                old = None
+                sizes = []
+                for i in range(0,len(history)-32,32):
+                    pin = history[i:i+32]
+                    shutil.copyfile(root/name/("market-ledger-"+pin.hex()),
+                                    Path(tmp)/("market-ledger-"+w._address(pin)))
+                    current = w._snapshot(Path(tmp),pin)
+                    sizes.append(len(current[6]))
+                    if old:
+                        w._tickets(old,current)
+                    old = current
+                self.assertEqual(sizes,[0,1,2,1,0] if name == "full" else [0,1,1,0])
+                self.assertEqual(int.from_bytes(old[3][w.ASSET],"little"),
+                                 2 if name == "full" else 9-2*int(name))
+
+
 @unittest.skipUnless(os.environ.get("DREGG_OBSERVER_FIXTURE"), "requires a completed compact order")
 class RealOrder(unittest.TestCase):
     def test_each_prefix_of_actual_history(self):
         # Only the test copies are mutated. Never export a raw ledger,
         # voucher or private key from the owning machine.
         src = Path(os.environ["DREGG_OBSERVER_FIXTURE"])
+        mode = os.environ.get("DREGG_OBSERVER_MODE", "payout")
+        self.assertIn(mode, ("payout", "retain"))
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             priv, pub = base / "priv", base / "pub"
@@ -226,19 +360,20 @@ class RealOrder(unittest.TestCase):
                 self.assertEqual(inspect("activate")["height"], issued)
                 shutil.copyfile(original / "credit", job / "credit")
                 with self.assertRaises(FileNotFoundError):
-                    inspect("payout")
+                    inspect(mode)
                 seal.write_bytes(saved)
                 last = None
                 for n in range(issued, 5):
                     order(ledger, *pins[:n])
-                    view = inspect("payout")
+                    view = inspect(mode)
+                    self.assertEqual(view["retained"], mode == "retain" and view["spent"])
                     if view["spent"] and last is None:
                         positions.append(n)
                         last = pins[n-1].hex()
                     self.assertEqual(view["terminal"], last)
                 order(ledger, *pins[:issued])
                 with self.assertRaisesRegex(ValueError, "rollback"):
-                    inspect("payout")
+                    inspect(mode)
             self.assertEqual(sorted(positions), [3, 4])
 
 
