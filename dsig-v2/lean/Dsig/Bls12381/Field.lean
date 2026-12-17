@@ -143,8 +143,15 @@ def invGo : Nat → Nat → Nat → Int → Int → Int
   | fuel + 1, r0, r1, t0, t1 =>
     if r1 = 0 then t0 else invGo fuel r1 (r0 % r1) t1 (t0 - ((r0 / r1 : Nat) : Int) * t1)
 
-/-- `a⁻¹` in `Fp` by the extended Euclidean algorithm (`0⁻¹ = 0`). -/
-def Fp.inv (a : Fp) : Fp := Fin.ofNat p ((invGo 1000 p a.val 0 1) % (p : Int)).toNat
+/-- `a ^ (p - 2)`, Fermat's inverse. -/
+def Fp.invPow (a : Fp) : Fp := powBin a (p - 2)
+
+/-- `a⁻¹` in `Fp` (`0⁻¹ = 0`): the extended Euclidean result when it checks against `a`, else
+Fermat's `a ^ (p - 2)`. Euclid always checks for `a ≠ 0` (it is the fast path); the second branch
+is what `Fp.mul_inv` rests on, so the definition is correct without a bound on Euclid's steps. -/
+def Fp.inv (a : Fp) : Fp :=
+  let t : Fp := Fin.ofNat p ((invGo 1000 p a.val 0 1) % (p : Int)).toNat
+  if t * a = 1 then t else Fp.invPow a
 
 /-- `x⁻¹ = conj x * (x * conj x)⁻¹` over a base inverse. -/
 def Quad.invWith {K : Type} [CommRing K] {β : K} (inv : K → K) (x : Quad K β) : Quad K β :=
