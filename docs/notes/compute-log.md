@@ -489,3 +489,111 @@ swarm-build taskset -c 8,9 cargo test --locked --offline --profile dev -j2 \
   -p dreggference-node --test native_r1 -- --ignored --exact \
   native_r1_partial_first_group --nocapture --test-threads=1
 ```
+
+## 16 December · From group authorization to operator-held collection
+
+On persvati the live primary now has two independent processes connected
+over pinned iroh. The buyer has no DPW executable. The provider has no
+buyer model verifier, sketch directory or PayWord seed. Its local worker
+loads the pinned PTQ1 model and serves the encrypted stream on loopback.
+The provider authenticates the funding caller, checks the funded D12
+opening and pinned snapshot and starts a fresh worker key. Each group
+requires its cumulative payment on a separate control stream before the
+C++ window advances. The normal path returns the operator's own claim to
+the withdrawal wallet. The pilot trusts the funding peer for the snapshot,
+the local operator for its key custody, and one ordered host for settlement.
+
+### What Lean establishes
+
+* [R1Authorization](../../panzk/lean/PanZk/Bushel/R1Authorization.lean)
+  links each successful group to 24 consecutive model observations with
+  the expected identity and payment bindings, no local debit and an
+  external increment of two.
+* [R1Session](../../dreggference/lean/Dreggference/R1Session.lean) models
+  one-shot settlement by nullifier, including interleaved timeout and
+  collection attempts. At expiry either can win first. Replacements
+  cover the remaining absolute positions and preserve the eight-unit sum.
+* [R1Schedule](../../dreggference/lean/Dreggference/R1Schedule.lean)
+  characterizes the ten primary and suffix rows. The Rust buyer and
+  cold claim paths call the generated table. A D12 witness test checks
+  proceeds and refunds against those rows. Schedule generation is compared
+  byte for byte. The fifth reserved primary tick buys no model work.
+* [R1Delivery](../../dreggference/lean/Dreggference/R1Delivery.lean)
+  proves that the buyer's outbox cannot distinguish an unsent frame from
+  provider custody after a lost reply. Credit permits local proof
+  creation even before the provider sends an ACK.
+* [R1Composition.earned_split](../../dreggference/lean/Dreggference/R1Composition.lean)
+  derives the checked prefix and the single payout/refund split for a
+  valid first claim under the same order and publication assumptions.
+  Authenticated events, correct arithmetic checks, storage durability,
+  valid proof admission and atomic ledger consumption are assumed. This
+  is not an implementation refinement proof or an eventual-payment theorem.
+
+### Operator-first recovery
+
+[Cargo test](../../dreggference/crates/dreggference-node/tests/native_r1_peer.rs)
+`collect_after_loss` stops the provider after synchronizing its fourth
+credit and **before** returning the ACK or generating the claim. The buyer
+retains its own final authorization and answer but observes only three
+credits. The CLI refuses to infer receipt. A cold operator with the
+original ordered market runs `private_purchase r1-collect JOB`. The
+test moves the buyer directory offline. The operator proves and withdraws
+eight, then recovers the same terminal. The returning buyer replays the
+answer and the funded withdrawal, sees 130 change plus two refunded, and
+recovers tokens [11751, 13]. Its mirrored worker file still says tick three.
+
+The buyer now receives an independent approval secret over its private
+pipe. A suffix that exhausts its channel reveals its final PayWord
+preimage, so using the payment seed to derive the approval key would
+expose a separate authority. Use matched buyer/controller builds. The
+controller remains responsible for that secret during unfinished work.
+The paid operator needs neither secret after receiving its fourth frame.
+
+### Reproduction
+
+Use the private exports and warm sketch instructions in [native R1](native-r1.md).
+Run the producer/controller with the test hook only on disposable state.
+
+```sh
+(cd dreggference/lean && swarm-build taskset -c 12,13 lake build Dreggference.R1Composition)
+swarm-build taskset -c 12,13 scripts/check-r1-schedule
+swarm-build taskset -c 8,9 cargo build --locked -j2 \
+  -p dreggference-node --features dreggference-node/fault-injection,dreggference-sdk/test-funding-interruption \
+  --example private_step --bin market-node \
+  -p dreggference-sdk --example private_purchase --example earned_exit
+swarm-build taskset -c 8,9 cargo test --profile dev --locked -j2 \
+  -p dreggference-node --test native_r1 --test native_r1_peer \
+  -- --ignored --test-threads=1
+```
+
+For a normally connected primary, create separate fresh identity files
+with `private_purchase r1-identity NEW_KEY_FILE`. The provider's file is
+`identity` under a new private state directory. Give that provider the
+trusted buyer ID and run `private_purchase r1-provider 127.0.0.1:0 STATE BUYER_ID`.
+The buyer sets `DREGG_R1_IDENTITY` to its own file and `DREGG_R1_PROVIDER`
+to the descriptor from `STATE/ready` after independently checking the ID.
+Use `market-node buy-encrypted ORDER`. Reopen the same order after a cold
+collection. The provider's private job is under `STATE/job`. Collection
+requires `DREGG_LOCAL_WORKER=43`, the real `DREGG_MARKET_ROOT` and
+`EARNED_EXIT`. Do not give the provider a fork of the market.
+
+Scope is one operator per private peer session, workshop identities 42/43,
+fixture time and local D12 test assets. Settlement keys and enrollment
+remain under one administrator. A single-use endpoint is not an unattended
+multi-tenant worker. The test does not establish remote ledger access,
+cross-host connectivity or network privacy against traffic analysis.
+
+Measured on persvati, Everyday80 R1, Radeon Vulkan with CPU scanning.
+The generated schedule matched byte for byte. All 11 focused Rust tests
+passed. The five native local interruption cases passed in 133.50 s.
+The final three peer cases passed in 52.67 s with warm private sketches.
+In the lost-ACK case the test additionally removed the provider's cached
+funding snapshot. The wallet rebuilt it from the authoritative ordered
+history and matched the old bytes. The cold claim envelope was 267,881
+bytes. The ordinary peer path returned 268,345 bytes. Both trials
+recovered the exact output IDs and one D12 spend, vault 250 to 242.
+Those sizes are individual randomized proofs with their envelopes.
+The Lean build checked the linked statements with standard axioms.
+No Python, public deployment, external funds or production credentials
+participated. The private Cargo lane used the prior warm R1 build tree
+and matching source changes, without unrelated concurrent workshop edits.
