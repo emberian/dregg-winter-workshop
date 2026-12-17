@@ -23,9 +23,6 @@ private theorem toNat_le_of_eq_bv {x c : BitVec 64} {bound : Nat}
     (hx : x = c) (hc : c.toNat ≤ bound) : x.toNat ≤ bound := by
   rw [hx]; exact hc
 
-/-- Bit `0` of a SemVM mask word, in the `getElem` form the condition hypotheses carry. -/
-theorem maskOf_getElem_zero (b : Bool) : (maskOf b)[0] = b := by cases b <;> rfl
-
 def ValidBindIotaStep (mem : Heap) (advPtr bundlePtr ret : BitVec 64) (CallOk : SRec → Prop) : Prop :=
   let (hdr, fw0, fw1, fw2) := readHash4 mem advPtr
   let (fw3, p1Spec, p2Spec, _) := readHash4 mem (advPtr + 2#64)

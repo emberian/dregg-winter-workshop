@@ -34,6 +34,9 @@ open PanZk.ZkLean.SemVmBook
 
 set_option autoImplicit false
 
+/-- Bit `0` of a SemVM mask word, in the `getElem` form the guard hypotheses of `sop_bvcgen` carry. -/
+theorem maskOf_getElem_zero (b : Bool) : (maskOf b)[0] = b := by cases b <;> rfl
+
 /-! ## 1. Trace-Scoped Sponge Relation & Finite Query Extraction from `BookSem` -/
 
 /-- Canonical 12-word `SemVm` sponge relation restricted to blocks satisfying `QRun`. -/
