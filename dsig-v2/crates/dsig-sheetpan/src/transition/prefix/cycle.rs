@@ -1,6 +1,8 @@
 //! Fixed-width repetition over an SFQ1 anchor. A base adapter and one
 //! recursive step share a message schedule but have distinct equations.
-use super::super::{cycle_key as ck, line_gate as gate, line_poly, pin_gate, uniform::Shape};
+use super::super::{
+    cycle_key as ck, cycle_key_wide as ckw, line_gate as gate, line_poly, pin_gate, uniform::Shape,
+};
 use super::*;
 use crate::structured::{RowBinExtTerm as Term, StructWordLin as W, StructWordRegion};
 use crate::transcript_tape::SqueezeDstSpan;
@@ -19,17 +21,21 @@ type Quotient<'a> = dyn Fn(&[E], &[E], &mut [E]) -> Result<(), String> + 'a;
 pub(crate) const EXTRA: usize = 8 + 5 * WIDTH;
 const WORK: usize = super::payment::WORDS;
 const WORK_WIRE: &[u8; 4] = b"SCW1";
+const WIDE_WIRE: &[u8; 4] = b"SC5W";
 const WIRE: &[u8; 4] = b"SCY1";
 pub(super) const SEGMENTS: [(&str, usize); 3] = [
     ("counter", ck::VARS),
     ("line", gate::VARS),
     ("pin", pin_gate::VARS),
 ];
+pub(crate) fn extra(wide: bool) -> usize {
+    EXTRA + if wide { 4 } else { 0 }
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Phase<'a> {
     Plain,
-    Base([u8; 50], Option<super::payment::Anchor>),
+    Base([u8; 50], Option<super::payment::Anchor>, bool),
     Step(Job<'a>),
 }
 #[derive(Clone, Copy)]
@@ -37,6 +43,7 @@ pub(super) struct Job<'a> {
     pub base: [u8; 50],
     pub step: [u8; 50],
     pub count: u64,
+    pub(super) wide_old: Option<[u64; 5]>,
     maps: Option<&'a Maps>,
     quotient: Option<&'a Quotient<'a>>,
     pub(super) ops: Option<[u64; 8]>,
@@ -127,6 +134,7 @@ pub(super) fn base_bind(
     a: &mut successor::Assembly,
     public: &mut Vec<u64>,
     step: &[u8; 50],
+    wide: bool,
 ) -> Result<(), String> {
     let layout = &a.key.layout;
     let spec = &mut a.key.spec;
@@ -135,9 +143,14 @@ pub(super) fn base_bind(
     let at = layout.word_range(counter).start;
     a.words[at..at + 7].copy_from_slice(&digest_words(step));
     spec.dynamic_positions.extend(at..at + 7);
-    spec.dynamic_positions.push(at + ck::NEW_WORD);
-    let mut first = StructWordRegion::new(counter, 0, ck::VARS - 6);
-    first.push_xor(0, 1, W::same(ck::NEW_WORD as u32));
+    let new_word = if wide { ckw::NEW_WORD } else { ck::NEW_WORD };
+    let count_words = if wide { 5 } else { 1 };
+    spec.dynamic_positions
+        .extend(at + new_word..at + new_word + count_words);
+    let mut first = StructWordRegion::new(counter, 0, if wide { ckw::VARS } else { ck::VARS } - 6);
+    for i in 0..count_words {
+        first.push_xor(0, 1, W::same((new_word + i) as u32));
+    }
     spec.word_regions.push(first);
     let mut zero = StructWordRegion::new(line, gate::VARS - 6, 0);
     zero.push_xor(0, WIDTH * 8, W::same(0));
@@ -148,7 +161,7 @@ pub(super) fn base_bind(
             .extend(start + i * 8..start + i * 8 + 5);
     }
     public.extend(digest_words(step));
-    public.resize(public.len() + 1 + 5 * WIDTH, 0);
+    public.resize(public.len() + count_words + 5 * WIDTH, 0);
     spec.validate(layout).map_err(reason)
 }
 pub(super) struct Fold<'a> {
@@ -223,7 +236,8 @@ impl Fold<'_> {
             &mut a.words,
             &mut key.spec,
         )?;
-        let base = public.len() - EXTRA;
+        let wide = job.wide_old.is_some();
+        let base = public.len() - extra(wide);
         let spec = &mut key.spec;
         if spec.dynamic_positions.len() != public.len() {
             return Err("child cycle port count".into());
@@ -234,8 +248,15 @@ impl Fold<'_> {
             .layout
             .word_range(key.layout.id("counter").unwrap())
             .start;
-        spec.dynamic_positions.push(counter + ck::NEW_WORD);
-        public.push(job.count + 1);
+        if wide {
+            for i in 0..5 {
+                spec.dynamic_positions.push(counter + ckw::NEW_WORD + i);
+                public.push(a.words[counter + ckw::NEW_WORD + i]);
+            }
+        } else {
+            spec.dynamic_positions.push(counter + ck::NEW_WORD);
+            public.push(job.count + 1);
+        }
         let start = key.layout.word_range(self.line).start + gate::OUT_WORD;
         for i in 0..WIDTH {
             spec.dynamic_positions
@@ -276,13 +297,15 @@ pub(super) fn prepare<'a>(
     child: &Key,
     registration: bool,
 ) -> Result<Fold<'a>, String> {
-    if pins.len() < EXTRA || q.len() > TAPS {
+    let wide = job.wide_old.is_some();
+    let count_words = if wide { 5 } else { 1 };
+    if pins.len() < extra(wide) || q.len() > TAPS {
         return Err(format!("cycle geometry {} {}", pins.len(), q.len()));
     }
-    let base = pins.len() - EXTRA;
+    let base = pins.len() - extra(wide);
     let line = layout.id("line").unwrap();
     let counter = layout.id("counter").unwrap();
-    let old = decode(&pins[base + 8..]);
+    let old = decode(&pins[base + 7 + count_words..]);
     let mut fresh = vec![E::ZERO; WIDTH];
     let inputs = &words[layout.word_range(main)];
     for (j, &slot) in q.slots.iter().enumerate() {
@@ -312,7 +335,8 @@ pub(super) fn prepare<'a>(
         reg.push_lin(f + q.len(), TAPS - q.len(), L::same(0));
     }
     spec.binext_regions.push(reg);
-    fresh[SELECT] = E::from_bit(job.count != 0);
+    let nonzero = job.wide_old.map_or(job.count != 0, |xs| xs != [0; 5]);
+    fresh[SELECT] = E::from_bit(nonzero);
     let mut flag = StructWordRegion::new(line, gate::VARS - 9, 3);
     for w in 1..5 {
         flag.push_xor(f + SELECT, 1, W::same(w));
@@ -322,18 +346,34 @@ pub(super) fn prepare<'a>(
         spec,
         counter,
         line,
-        &[(ck::SELECTOR_WORD, (f + SELECT) * 8)],
+        &[(
+            if wide {
+                ckw::SELECTOR_WORD
+            } else {
+                ck::SELECTOR_WORD
+            },
+            (f + SELECT) * 8,
+        )],
     );
     let mut pairs: Vec<_> = (0..7)
         .map(|i| (uni::compact_pin_word(base + i), ck::STEP_WORD + i))
         .collect();
-    pairs.push((uni::compact_pin_word(base + 7), ck::OLD_WORD));
+    for i in 0..count_words {
+        pairs.push((
+            uni::compact_pin_word(base + 7 + i),
+            if wide {
+                ckw::OLD_WORD + i
+            } else {
+                ck::OLD_WORD
+            },
+        ));
+    }
     copy(spec, main, counter, &pairs);
     pairs.clear();
     for j in 0..WIDTH {
         for limb in 0..5 {
             pairs.push((
-                uni::compact_pin_word(base + 8 + j * 5 + limb),
+                uni::compact_pin_word(base + 7 + count_words + j * 5 + limb),
                 gate::OLD_WORD + 8 * j + limb,
             ));
         }
@@ -354,7 +394,7 @@ pub(super) fn prepare<'a>(
         q.evaluate_at(
             &child.layout,
             &child.spec,
-            if job.count == 0 { job.base } else { job.step },
+            if nonzero { job.step } else { job.base },
             &[],
             &fresh[..q.len()],
             None,
@@ -399,6 +439,7 @@ pub struct Cycle<'g, 'a> {
     first_id: [u8; 50],
     maps: Maps,
     initial: Option<super::payment::Anchor>,
+    wide: bool,
 }
 
 impl<'a> Graph<'a> {
@@ -408,6 +449,23 @@ impl<'a> Graph<'a> {
         &self,
         initial: [u64; 3],
         history: State,
+    ) -> Result<Cycle<'_, 'a>, StepError> {
+        self.register_payments_mode(initial, history, false)
+    }
+
+    pub fn register_payments_wide(
+        &self,
+        initial: [u64; 3],
+        history: State,
+    ) -> Result<Cycle<'_, 'a>, StepError> {
+        self.register_payments_mode(initial, history, true)
+    }
+
+    fn register_payments_mode(
+        &self,
+        initial: [u64; 3],
+        history: State,
+        wide: bool,
     ) -> Result<Cycle<'_, 'a>, StepError> {
         let first = self.register_projected()?;
         // first_values packs the folded statement, then copies its raw
@@ -446,11 +504,11 @@ impl<'a> Graph<'a> {
             history,
             tip_pin,
         };
-        Cycle::register(first, Some(anchor)).map_err(StepError::Verifier)
+        Cycle::register(first, Some(anchor), wide).map_err(StepError::Verifier)
     }
 
     pub fn register_cycle(&self) -> Result<Cycle<'_, 'a>, StepError> {
-        Cycle::register(self.register_projected()?, None).map_err(StepError::Verifier)
+        Cycle::register(self.register_projected()?, None, false).map_err(StepError::Verifier)
     }
 }
 fn normalized(c: &mut Compiled, shape: &Shape) -> Result<(), String> {
@@ -462,6 +520,7 @@ impl<'g, 'a> Cycle<'g, 'a> {
     fn register(
         first: ProjectedVerifier<'g, 'a>,
         initial: Option<super::payment::Anchor>,
+        wide: bool,
     ) -> Result<Self, String> {
         let first_id = first.key.spec.spec_digest();
         let blank = vec![0; first.key.spec.dynamic_positions.len()];
@@ -471,7 +530,7 @@ impl<'g, 'a> Cycle<'g, 'a> {
             &blank,
             &Input::dummy(&first.key)?,
             true,
-            Phase::Base([0; 50], initial),
+            Phase::Base([0; 50], initial, wide),
         )?;
         let bridge = seed.query;
         let mut base = seed.assembly.key;
@@ -484,6 +543,7 @@ impl<'g, 'a> Cycle<'g, 'a> {
                 base: base_id,
                 step: [0; 50],
                 count: 0,
+                wide_old: wide.then_some([0; 5]),
                 maps: None,
                 quotient: None,
                 ops: initial.map(|_| [0; 8]),
@@ -505,6 +565,7 @@ impl<'g, 'a> Cycle<'g, 'a> {
                     base: base_id,
                     step: step_id,
                     count: 1,
+                    wide_old: wide.then_some([1, 0, 0, 0, 0]),
                     maps: None,
                     quotient: None,
                     ops: initial.map(|_| [0; 8]),
@@ -544,6 +605,7 @@ impl<'g, 'a> Cycle<'g, 'a> {
                     first_id,
                     maps,
                     initial,
+                    wide,
                 });
             }
             base.spec = raw.clone();
@@ -586,7 +648,7 @@ impl<'g, 'a> Cycle<'g, 'a> {
         &self,
         outputs: &[State],
         anchor: &[E],
-        count: u64,
+        count: [u64; 5],
         carry: &[E],
         work: Option<&[u64; WORK]>,
     ) -> Result<Vec<u64>, StepError> {
@@ -602,7 +664,7 @@ impl<'g, 'a> Cycle<'g, 'a> {
             public.extend(work);
         }
         public.extend(digest_words(&self.maps.step_id));
-        public.push(count);
+        public.extend_from_slice(&count[..if self.wide { 5 } else { 1 }]);
         encode(&mut public, carry);
         Ok(public)
     }
@@ -614,17 +676,52 @@ struct Frame<'a> {
     work: Option<[u64; WORK]>,
     proof: &'a [u8],
 }
+fn increment_count(old: [u64; 5], wide: bool) -> Result<[u64; 5], StepError> {
+    let mut out = old;
+    if !wide {
+        if old[1..] != [0; 4] {
+            return Err(StepError::BadStatement("narrow counter words"));
+        }
+        let n: u32 = old[0]
+            .try_into()
+            .map_err(|_| StepError::BadStatement("counter exhausted"))?;
+        out[0] = n
+            .checked_add(1)
+            .ok_or(StepError::BadStatement("cycle counter exhausted"))?
+            .into();
+    } else {
+        let mut carry = 1u64;
+        for word in &mut out {
+            let (sum, overflow) = word.overflowing_add(carry);
+            *word = sum;
+            carry = overflow as u64;
+        }
+        if carry != 0 {
+            return Err(StepError::BadStatement("cycle counter exhausted"));
+        }
+    }
+    Ok(out)
+}
 impl Cycle<'_, '_> {
-    fn read<'a>(&self, tip: State, count: u32, bytes: &'a [u8]) -> Result<Frame<'a>, StepError> {
+    fn read<'a>(
+        &self,
+        tip: State,
+        count: [u64; 5],
+        bytes: &'a [u8],
+    ) -> Result<Frame<'a>, StepError> {
         let mut r = Reader::new(bytes);
-        r.tag(if self.initial.is_some() {
+        r.tag(if self.wide {
+            WIDE_WIRE
+        } else if self.initial.is_some() {
             WORK_WIRE
         } else {
             WIRE
         })
         .ok_or(StepError::Codec)?;
-        if r.word() != Some(count.into()) {
-            return Err(StepError::BadStatement("wrong cycle count"));
+        for expected in count.into_iter().take(if self.wide { 5 } else { 1 }) {
+            if r.word() != Some(expected) {
+                return Err(StepError::BadStatement("wrong cycle count"));
+            }
         }
         let outputs = read_outputs(&mut r, self.first.child.graph.nodes.len(), tip)?;
         let work = if self.initial.is_some() {
@@ -650,15 +747,29 @@ impl Cycle<'_, '_> {
     }
 
     pub fn verify(&self, tip: State, count: u32, bytes: &[u8]) -> Result<(), StepError> {
+        if self.wide {
+            return Err(StepError::BadStatement("wide count required"));
+        }
+        self.verify_count(tip, [count.into(), 0, 0, 0, 0], bytes)
+    }
+
+    pub fn verify_wide(&self, tip: State, count: [u64; 5], bytes: &[u8]) -> Result<(), StepError> {
+        if !self.wide {
+            return Err(StepError::BadStatement("narrow count required"));
+        }
+        self.verify_count(tip, count, bytes)
+    }
+
+    fn verify_count(&self, tip: State, count: [u64; 5], bytes: &[u8]) -> Result<(), StepError> {
         let frame = self.read(tip, count, bytes)?;
         let pins = self.public(
             &frame.outputs,
             &frame.anchor,
-            count.into(),
+            count,
             &frame.carry,
             frame.work.as_ref(),
         )?;
-        let key = if count == 0 {
+        let key = if count == [0; 5] {
             &self.maps.base
         } else {
             &self.maps.step
@@ -687,6 +798,40 @@ impl Cycle<'_, '_> {
         balances: [u64; 3],
         history: [u64; 4],
     ) -> Result<(), StepError> {
+        if self.wide {
+            return Err(StepError::BadStatement("wide count required"));
+        }
+        self.verify_payments_count(
+            outputs,
+            [count.into(), 0, 0, 0, 0],
+            bytes,
+            balances,
+            history,
+        )
+    }
+
+    pub fn verify_payments_wide(
+        &self,
+        outputs: &[State],
+        count: [u64; 5],
+        bytes: &[u8],
+        balances: [u64; 3],
+        history: [u64; 4],
+    ) -> Result<(), StepError> {
+        if !self.wide {
+            return Err(StepError::BadStatement("narrow count required"));
+        }
+        self.verify_payments_count(outputs, count, bytes, balances, history)
+    }
+
+    fn verify_payments_count(
+        &self,
+        outputs: &[State],
+        count: [u64; 5],
+        bytes: &[u8],
+        balances: [u64; 3],
+        history: [u64; 4],
+    ) -> Result<(), StepError> {
         if self.initial.is_none() {
             return Err(StepError::BadStatement("payment registration required"));
         }
@@ -698,19 +843,19 @@ impl Cycle<'_, '_> {
         if frame.outputs != outputs || work[..3] != balances || work[11..15] != history {
             return Err(StepError::BadStatement("payment request mismatch"));
         }
-        self.verify(tip, count, bytes)
+        self.verify_count(tip, count, bytes)
     }
 
     fn issue(
         &self,
         outputs: &[State],
-        count: u32,
+        count: [u64; 5],
         anchor: &[E],
         mut c: Compiled,
         seed: [u8; 32],
     ) -> Result<Vec<u8>, StepError> {
         normalized(&mut c, &self.maps.shape).map_err(StepError::Prover)?;
-        let key = if count == 0 {
+        let key = if count == [0; 5] {
             &self.maps.base
         } else {
             &self.maps.step
@@ -720,23 +865,27 @@ impl Cycle<'_, '_> {
         }
         let carry = decode(&c.public[c.public.len() - WIDTH * 5..]);
         let work: Option<[u64; WORK]> = self.initial.map(|_| {
-            c.public[c.public.len() - EXTRA - WORK..c.public.len() - EXTRA]
+            c.public[c.public.len() - extra(self.wide) - WORK..c.public.len() - extra(self.wide)]
                 .try_into()
                 .unwrap()
         });
-        if self.public(outputs, anchor, count.into(), &carry, work.as_ref())? != c.public {
+        if self.public(outputs, anchor, count, &carry, work.as_ref())? != c.public {
             return Err(StepError::BadStatement("cycle statement drift"));
         }
         let proof = key
             .prove_values(&c.public, c.assembly.words, seed)
             .map_err(StepError::Prover)?;
         let mut w = Writer::new();
-        w.tag(if self.initial.is_some() {
+        w.tag(if self.wide {
+            WIDE_WIRE
+        } else if self.initial.is_some() {
             WORK_WIRE
         } else {
             WIRE
         });
-        w.word(count.into());
+        for value in count.into_iter().take(if self.wide { 5 } else { 1 }) {
+            w.word(value);
+        }
         for state in &outputs[..outputs.len() - 1] {
             for &x in state {
                 w.word(x);
@@ -766,11 +915,11 @@ impl Cycle<'_, '_> {
             &pins,
             &input,
             false,
-            Phase::Base(self.maps.step_id, self.initial),
+            Phase::Base(self.maps.step_id, self.initial, self.wide),
         )
         .map_err(StepError::Prover)?;
         anchor.extend_from_slice(&c.coords);
-        self.issue(&outputs, 0, &anchor, c, seed)
+        self.issue(&outputs, [0; 5], &anchor, c, seed)
     }
     /// Prove one successor from only its predecessor. Do not decide
     /// the old claim here. It is merged into the new terminal equation.
@@ -781,11 +930,21 @@ impl Cycle<'_, '_> {
         bytes: &[u8],
         seed: [u8; 32],
     ) -> Result<Vec<u8>, StepError> {
-        self.advance_impl(tip, count, bytes, seed, None, |old, fresh, out| {
-            let q = line_poly::prove(old, fresh, DEGREE, |x| self.maps.at(x))?;
-            out.copy_from_slice(&q);
-            Ok(())
-        })
+        if self.wide {
+            return Err(StepError::BadStatement("wide count required"));
+        }
+        self.advance_impl(
+            tip,
+            [count.into(), 0, 0, 0, 0],
+            bytes,
+            seed,
+            None,
+            |old, fresh, out| {
+                let q = line_poly::prove(old, fresh, DEGREE, |x| self.maps.at(x))?;
+                out.copy_from_slice(&q);
+                Ok(())
+            },
+        )
     }
 
     /// Delegate the line restriction. The inputs end in (b, s), and
@@ -801,7 +960,10 @@ impl Cycle<'_, '_> {
         seed: [u8; 32],
         fill: impl Fn(&[E], &[E], &mut [E]) -> Result<(), String>,
     ) -> Result<Vec<u8>, StepError> {
-        self.advance_impl(tip, count, bytes, seed, None, fill)
+        if self.wide {
+            return Err(StepError::BadStatement("wide count required"));
+        }
+        self.advance_impl(tip, [count.into(), 0, 0, 0, 0], bytes, seed, None, fill)
     }
 
     pub fn pay(
@@ -812,8 +974,38 @@ impl Cycle<'_, '_> {
         ops: [u64; 8],
         seed: [u8; 32],
     ) -> Result<Vec<u8>, StepError> {
+        if self.wide {
+            return Err(StepError::BadStatement("wide count required"));
+        }
         if self.initial.is_none() {
             return Err(StepError::BadStatement("payment registration required"));
+        }
+        self.advance_impl(
+            tip,
+            [count.into(), 0, 0, 0, 0],
+            bytes,
+            seed,
+            Some(ops),
+            |old, fresh, out| {
+                let q = line_poly::prove(old, fresh, DEGREE, |x| self.maps.at(x))?;
+                out.copy_from_slice(&q);
+                Ok(())
+            },
+        )
+    }
+
+    pub fn pay_wide(
+        &self,
+        tip: State,
+        count: [u64; 5],
+        bytes: &[u8],
+        ops: [u64; 8],
+        seed: [u8; 32],
+    ) -> Result<Vec<u8>, StepError> {
+        if !self.wide || self.initial.is_none() {
+            return Err(StepError::BadStatement(
+                "wide payment registration required",
+            ));
         }
         self.advance_impl(tip, count, bytes, seed, Some(ops), |old, fresh, out| {
             let q = line_poly::prove(old, fresh, DEGREE, |x| self.maps.at(x))?;
@@ -825,7 +1017,7 @@ impl Cycle<'_, '_> {
     fn advance_impl(
         &self,
         tip: State,
-        count: u32,
+        count: [u64; 5],
         bytes: &[u8],
         seed: [u8; 32],
         ops: Option<[u64; 8]>,
@@ -834,20 +1026,18 @@ impl Cycle<'_, '_> {
         if self.initial.is_some() != ops.is_some() {
             return Err(StepError::BadStatement("wrong cycle work mode"));
         }
-        let next = count
-            .checked_add(1)
-            .ok_or(StepError::BadStatement("cycle counter exhausted"))?;
+        let next = increment_count(count, self.wide)?;
         let frame = self.read(tip, count, bytes)?;
         let pins = self.public(
             &frame.outputs,
             &frame.anchor,
-            count.into(),
+            count,
             &frame.carry,
             frame.work.as_ref(),
         )?;
         let input = Input::read(&mut Reader::new(frame.proof), true)?;
         let m = &self.maps;
-        let (child, id) = if count == 0 {
+        let (child, id) = if count == [0; 5] {
             (&m.base, m.base_id)
         } else {
             (&m.step, m.step_id)
@@ -855,7 +1045,8 @@ impl Cycle<'_, '_> {
         let job = Job {
             base: m.base_id,
             step: m.step_id,
-            count: count.into(),
+            count: count[0],
+            wide_old: self.wide.then_some(count),
             maps: Some(m),
             quotient: Some(&fill),
             ops,

@@ -1,7 +1,7 @@
 //! Record the compact Slab statement without embedding either candidate
 //! child digest in the circuit. The counter chooses a seven-word digest.
 //! Its last word shares an absorb cell with the first 48 bits of pin zero.
-use super::{cycle_key, standard_unified as uni};
+use super::{cycle_key, cycle_key_wide, standard_unified as uni};
 use crate::structured::{LinkRangeRule, StructWordLin as W, StructWordRegion, StructWordTerm as T};
 use crate::transcript_tape::TranscriptRecorder;
 use crate::unified::UnifiedStepSpec;
@@ -12,7 +12,12 @@ const TAG: u64 = u64::from_le_bytes(*b"SFP1\0\0\0\0");
 pub(super) fn counter(layout: &Layout) -> Result<SegId, String> {
     layout
         .id("counter")
-        .filter(|&id| layout.segment(id).vars == cycle_key::VARS)
+        .filter(|&id| {
+            matches!(
+                layout.segment(id).vars,
+                cycle_key::VARS | cycle_key_wide::VARS
+            )
+        })
         .ok_or_else(|| "missing cycle key selector".into())
 }
 
