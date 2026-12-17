@@ -588,6 +588,11 @@ impl TranscriptRecorder {
         (self.state, self.call_outputs.len())
     }
 
+    /// Permutation calls recorded so far.
+    pub(crate) fn calls(&self) -> usize {
+        self.call_inputs.len()
+    }
+
     /// Total 64-bit words squeezed so far across all calls (current global squeeze word index).
     #[inline]
     pub fn squeezed_words(&self) -> usize {

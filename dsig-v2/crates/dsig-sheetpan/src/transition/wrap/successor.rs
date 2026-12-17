@@ -178,13 +178,13 @@ pub(in crate::transition::join) fn seal(
     layout: &Layout,
     rec: TranscriptRecorder,
     dst: &[SqueezeDstSpan],
-    opened: &mut [Recorded],
+    opened: &[Recorded],
     words: &mut [u64],
     spec: &mut crate::unified::UnifiedStepSpec,
 ) -> Result<(), String> {
     let tree = layout.id("tree").ok_or("missing tree segment")?;
-    let mut streams: Vec<_> = opened.iter_mut().map(|r| &mut r.open).collect();
-    transcript::seal(layout, tree, rec, dst, &mut streams, words, spec, p)?;
+    let streams: Vec<_> = opened.iter().map(|r| &r.open).collect();
+    transcript::seal(layout, tree, rec, dst, &streams, words, spec, p)?;
     Ok(())
 }
 
