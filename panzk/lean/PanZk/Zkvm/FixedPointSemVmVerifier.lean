@@ -21,6 +21,23 @@ set_option autoImplicit false
 
 /-! ## 4. Single-Source Lean-Authored 13-Region `SemBook` (`fixedPointSemVmVerifierBook`) -/
 
+/-- The little-endian words of `s`'s bytes, the last one zero-padded: how `BinTranscript`
+absorbs a label after its length word. -/
+def leWords (s : String) : List (BitVec 64) :=
+  let b := s.toUTF8.toList
+  (List.range ((b.length + 7) / 8)).map fun i =>
+    (List.range 8).foldl (fun acc j => acc ||| (BitVec.ofNat 64 (b.getD (8 * i + j) 0).toNat <<< (8 * j))) 0#64
+
+/-- Rust `sem_vm::PROTOCOL_ZK`, the protocol label that opens every hiding SemVM transcript. A
+sequential child's prefix is checked against it, so the two change together. -/
+def semVmZkProtocol : String := "panzk-zkvm/sem-vm/zk/v11"
+
+/-- The uniform-mode label a hiding SemVM transcript absorbs after its protocol. -/
+def zkUniformLabel : String := "dsig-spine/zk/pcs/uniform/v1"
+
+#guard leWords zkUniformLabel ==
+  [0x6970732d67697364#64, 0x63702f6b7a2f656e#64, 0x726f66696e752f73#64, 0x31762f6d#64]
+
 def domFpVk : BitVec 64 := 0x314B5650464D4553#64       -- "SEMFP_VK" / "SEMFPVK1"
 def domFpSettled : BitVec 64 := 0x31545350464D4553#64  -- "SEMFPST1"
 def schemaFpVpBus : BitVec 64 := 0x3153554250565046#64 -- "FPVPBUS1"
@@ -480,11 +497,11 @@ def fpChildPlanRowWith (opening : Option OpeningCheck) (leafMode : LeafMode := .
   let shapeEnd ← SP.add (← SP.addK aUnifOff 4#64) (← SP.add childCops (← SP.shl childCops 1))
   let expectedBounds ← SP.or streamStart (← SP.shl firstDrawEnd 32)
   let fmt ← SP.const (BitVec.ofNat 64 Dsig.Spine.BinPcsVerify.Transcript.formatWord)
-  -- `BinTranscript::new(PROTOCOL_ZK)` and uniform mode, little endian.
-  let badPrefix ← neqWords streamHeader [fmt, ← SP.const 24#64, ← SP.const 0x6b7a2d6b7a6e6170#64,
-    ← SP.const 0x762d6d65732f6d76#64, ← SP.const 0x3031762f6b7a2f6d#64,
-    ← SP.const 28#64, ← SP.const 0x6970732d67697364#64, ← SP.const 0x63702f6b7a2f656e#64,
-    ← SP.const 0x726f66696e752f73#64, ← SP.const 0x31762f6d#64]
+  -- `BinTranscript::new(PROTOCOL_ZK)` and uniform mode: each label's length, then its words.
+  let label (s : String) : SP (List Nat) := do
+    return (← SP.const (BitVec.ofNat 64 s.utf8ByteSize)) :: (← (leWords s).mapM SP.const)
+  let badPrefix ← neqWords streamHeader
+    (fmt :: (← label semVmZkProtocol) ++ (← label zkUniformLabel))
   let large ← orAll (← [streamStart, childCops, aStmtHdrOff, stmtTotalWords, firstDrawEnd].mapM
     fun w => do SP.neZero (← SP.shr w 31))
   SP.trapIf (← SP.and sequential (← orAll [
