@@ -8,18 +8,24 @@ const crossOriginIsolation = {
   "Cross-Origin-Embedder-Policy": "require-corp",
 };
 
+let vaultPublicDir = "public";
 export default defineConfig({
   plugins: [solid({ hot: false }), {
     name: "pin-vault-modules",
     apply: "build",
+    configResolved(config) {
+      if (!config.publicDir) throw new Error("The wallet build needs a public directory");
+      vaultPublicDir = config.publicDir;
+    },
     async load(id) {
       if (!id.endsWith("/src/vault-urls.ts")) return;
       // Older open tabs still need the public filenames. Load new modules
       // by content hash so a rollout cannot pair new JS with cached WASM.
       const bindings = [];
       for (const [key, name] of [["inlineVault", "dreggfi_vault.wasm"], ["threadedVault", "dreggfi_vault_mt.wasm"]] as const) {
-        this.addWatchFile("public/" + name);
-        const source = await this.fs.readFile("public/" + name);
+        const path = vaultPublicDir + "/" + name;
+        this.addWatchFile(path);
+        const source = await this.fs.readFile(path);
         const ref = this.emitFile({ type: "asset", name, source });
         bindings.push(`export const ${key} = import.meta.ROLLUP_FILE_URL_${ref};`);
       }

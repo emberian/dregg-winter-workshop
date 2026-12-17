@@ -61,6 +61,8 @@ export function mountEthService(root: HTMLElement, weights: string, plan: OrderP
         <p>Each lease requires a public test ETH deposit. The wallet shows gas separately.
           Another order may take the slot before confirmation. ${service.chain_id === 11155111
             ? "Keep this tab open. Stopping will not reverse a deposit." : ""}</p>
+        <p>Holding encrypted notes? <a id="eth-compute-wallet" href="#sepolia">Withdraw in the Ethereum wallet</a>
+          first. The withdrawal and the lease both reveal the public account you use.</p>
         <p data-safe hidden>Allow 6–16 minutes or more for each deposit to reach Ethereum’s safe or finalized block.</p>
         <p>The worker can collect earned groups after a disconnect. Check a saved deposit to reclaim the remainder
           after collection or expiry, about two hours after opening. Refunds require gas and go to the

@@ -16,7 +16,10 @@ import { createServer } from "vite";
 
 const { chromium } = createRequire(import.meta.url)("playwright");
 const steps = [];
-const [planFile, wasmDirectory = process.env.DREGGFI_WASM_OUT, controlFile] = process.argv.slice(2);
+const demo=process.argv[2]==="--fi-demo";
+const [planFile, wasmDirectory = process.env.DREGGFI_WASM_OUT, third, gateway] = process.argv.slice(demo?3:2);
+const controlFile=demo ? undefined : third;
+if (demo) assert.ok(planFile && wasmDirectory && third && gateway,"Expected local plan, Wasm directory, ExitP modules and gateway executable");
 const tmp = mkdtempSync(join(tmpdir(), "ethereum-wallet-"));
 const port = await new Promise((resolve, reject) => {
   const socket = listen().once("error", reject);
@@ -67,6 +70,10 @@ async function provision(file = planFile, name = "deployment") {
   }
   assert.match(await rpc("web3_clientVersion"), /anvil/i);
   assert.equal(await rpc("eth_chainId"), "0x7a69");
+  if (demo) {
+    const {installDemo}=await import("./fi-local-demo.mjs");
+    return installDemo({plan:read(file),modules:third,rpc,mined,digest,bytes,dir:join(tmp,name)});
+  }
   const [from, alice, bob] = await rpc("eth_accounts");
   const prepare = (...args) => execFileSync("../../scripts/prepare-evm-payment", args, {stdio:"inherit"});
   const genesis = await rpc("evm_snapshot");
@@ -97,19 +104,19 @@ async function provision(file = planFile, name = "deployment") {
 
 // Decode the transaction independently of the wallet. Re-run it at its
 // pre-state so each refusal has a successful control at the exact same root.
-async function checkSpend(receipt, payout, recipient, change = false, scan = false) {
+async function checkSpend(receipt, payout, recipient, change = false, scan = false, exitP = false) {
   const {from, to, input:data, value} = await rpc("eth_getTransactionByHash", receipt.transactionHash);
-  assert.equal(data.slice(0,10), selector("spendDelivered(bytes,bytes,bytes)"));
+  assert.equal(data.slice(0,10), selector(exitP ? "exitPrivate(bytes,bytes)" : "spendDelivered(bytes,bytes,bytes)"));
   const abi = bytes(data).subarray(4);
   const word = at => Number(BigInt(hex(abi.subarray(at, at+32))));
   const field = i => {
     const start = word(32*i);
     return abi.subarray(start+32, start+32+word(start));
   };
-  const [statement, memo, proof] = [0,1,2].map(field);
+  const [statement, memo, proof] = exitP ? [field(0),Buffer.alloc(0),field(1)] : [0,1,2].map(field);
   assert.equal(statement.length, 352);
   assert.equal(memo.length, payout && !change ? 0 : 6386);
-  assert.equal(proof.subarray(0,8).toString(), "DWWP3S03");
+  if (!exitP) assert.equal(proof.subarray(0,8).toString(), "DWWP3S03");
   assert.equal(BigInt(hex(statement.subarray(256,288))), payout);
   assert.equal(BigInt(hex(statement.subarray(288,320))), BigInt(recipient));
   if (memo.length) {
@@ -130,6 +137,7 @@ async function checkSpend(receipt, payout, recipient, change = false, scan = fal
   assert.deepEqual(events[0].topics,
     [digest(Buffer.from("Delivery(bytes32,bytes32,bytes)")), statementHash, memoHash]);
   assert.deepEqual(bytes(events[0].data).subarray(64,64+352+memo.length), Buffer.concat([published,memo]));
+  if (demo) return proof.length;
   const call = (payload, block) => rpc("eth_call", {from,to,value,data:payload,gas:"0x1000000"}, block);
   const before = quantity(BigInt(receipt.blockNumber)-1n);
   await call(data, before);
@@ -147,7 +155,7 @@ const reads = new Set(["eth_chainId", "eth_blockNumber", "eth_getBlockByNumber",
   "eth_call", "eth_getLogs", "eth_getTransactionByHash", "eth_getTransactionReceipt",
   "eth_getBalance", "eth_estimateGas", "eth_gasPrice"]);
 const errors = [];
-let browser, server;
+let browser, server, lease;
 
 // Two independently permissioned EIP-1193 providers and virtual authenticators.
 // The adapter never receives a private key, vault instance or proof witness.
@@ -171,6 +179,7 @@ async function device(origin, deployment, owner) {
     const request = route.request();
     const url = new URL(request.url());
     if (url.origin !== origin || request.method() !== "GET") return route.abort();
+    if (demo) return route.continue();
     if (url.pathname === "/ethereum-deployment.json")
       return route.fulfill({contentType:"application/json", body:manifestBytes()});
     if (wasmDirectory && /^\/dreggfi_vault(_mt)?\.wasm$/.test(url.pathname))
@@ -192,8 +201,14 @@ async function device(origin, deployment, owner) {
       assert.equal(wallet.account, owner);
       assert.equal(tx.from, owner);
       assert.equal(tx.chainId, "0x7a69");
-      assert.ok(tx.to === vault || tx.to === verifier);
-      assert.ok(BigInt(tx.value) <= (tx.to === vault ? 10n ** 15n : 0n));
+      if (demo && wallet.lease) {
+        assert.equal(tx.to,wallet.lease.escrow);
+        assert.equal(BigInt(tx.value),wallet.lease.value);
+        delete wallet.lease;
+      } else {
+        assert.ok(tx.to === vault || tx.to === verifier);
+        assert.ok(BigInt(tx.value) <= (tx.to === vault ? 10n ** 15n : 0n));
+      }
       assert.equal(await rpc("eth_chainId"), "0x7a69");
       const hash = await rpc(method, tx);
       wallet.hashes.push(hash);
@@ -253,7 +268,7 @@ async function device(origin, deployment, owner) {
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     return descriptor;
   }
-  async function review(action, amount, recipient, {first, second, change, autoPair, preferPair, extra = []} = {}) {
+  async function review(action, amount, recipient, {first, second, change, autoPair, preferPair, exitP = false, extra = []} = {}) {
     await page.click("#eth-" + action);
     const select = async (id, value) => {
       const option = page.locator(id + " option").filter({hasText:value + " ETH"});
@@ -278,8 +293,10 @@ async function device(origin, deployment, owner) {
     }
     if (action === "withdraw" && change && change !== "0")
       assert.equal(await page.inputValue("#eth-change-mode"), "scan");
+    if (exitP) await page.check("#eth-exitp");
     if (action !== "publish") await page.click("#eth-review");
     await expect("#eth-confirm:enabled");
+    if (exitP) assert.equal(await page.innerText("#eth-reviewed-proof"), "ExitP");
     const summary = await page.locator(".eth-edit dl").innerText();
     assert.ok(summary.includes(owner));
     assert.ok(summary.includes(action === "withdraw" || action === "send" ? verifier : vault));
@@ -629,21 +646,96 @@ async function checkWallet(origin, manifest, alice, bob) {
   console.log("S03 scan and standard delivery, proof and replay checks passed. Continuing wallets, vault ETH and liability ended at zero.");
 }
 
+async function demoWallet(origin, manifest, alice, bob) {
+  const unit=10n**14n;
+  async function reserve(units) {
+    const data=selector("vaultLiability(bytes32)")+"00".repeat(32);
+    assert.equal(BigInt(await rpc("eth_call",{to:manifest.vault,data},"latest")),units*unit);
+    assert.equal(await balance(manifest.vault),units*unit);
+  }
+  await reserve(0n);
+  const destination=await bob.open("0");
+  const scanCode=await bob.page.inputValue("#eth-scan-code");
+  assert.match(scanCode,/^dreggfi5-scan:/);
+  await bob.cold();
+  assert.notEqual(await alice.open("0"),destination);
+  await alice.review("deposit","0.001");
+  const deposit=await alice.confirm();
+  await reserve(10n);
+  await alice.checkBalance("0.001");
+  await alice.review("send","0.0006",scanCode);
+  const sent=await alice.confirm();
+  const packet=await checkSpend(sent,0n,0n,false,true);
+  await alice.checkBalance("0.0004");
+  await alice.cold();
+  console.log("Sender offline. Reopening recipient with only the resident passkey and chain history.");
+  await bob.open("0.0006");
+  assert.ok(bob.wallet.history.includes("eth_getLogs"));
+  await bob.review("withdraw","0.0006",undefined,{exitP:true});
+  const payer=bob.wallet.account, amount=6n*unit;
+  const before=await balance(payer);
+  const receipt=await bob.confirm();
+  assert.equal(receipt.to,manifest.verifier);
+  assert.equal(await balance(payer)-before+BigInt(receipt.gasUsed)*BigInt(receipt.effectiveGasPrice),amount);
+  const exitBody=await checkSpend(receipt,amount,payer,false,false,true);
+  await reserve(4n);
+  await bob.checkBalance("0");
+  await bob.cold();
+  await bob.open("0");
+  await alice.open("0.0004");
+  console.log(JSON.stringify({depositGas:Number(deposit.gasUsed),transferGas:Number(sent.gasUsed),
+    exitGas:Number(receipt.gasUsed),packet,exitBody,payoutWei:String(amount),remainingWei:String(4n*unit)}));
+  if (lease) {
+    const {fundLocalLease}=await import("./fi-local-lease.mjs");
+    await bob.page.click("#eth-compute");
+    await bob.page.waitForSelector("#eth-compute-wallet");
+    assert.ok(await bob.page.isVisible(".cp-terms"));
+    console.log("Wallet → Compute. Funding the separate public lease from the recipient account.");
+    const order=await fundLocalLease({rpc,mined,receipt,before,payer,amount,bob,pins:lease.pins});
+    console.log(JSON.stringify(order));
+    const feed=JSON.parse(execFileSync(join(gateway,"..","eth-activity"),[
+      "--local-anvil",String(port),join(tmp,"deployment","ethereum-deployment.json"),join(tmp,"inference-deployment.json")],
+      {encoding:"utf8",timeout:30000}));
+    assert.equal(feed.chain_id,31337);
+    assert.equal(feed.partial,false);
+    const rows=feed.transactions.reverse();
+    assert.deepEqual(rows.map(r=>r.name),["Deposit","Transfer","Withdraw","Open lease","Refund"]);
+    assert.deepEqual(rows.map(r=>r.hash),[deposit.transactionHash,sent.transactionHash,receipt.transactionHash,order.tx,order.refundTx]);
+    assert.equal(rows[2].paid_wei,String(amount));
+    assert.equal(rows[3].value,order.deposit);
+    assert.equal(rows[4].paid_wei,order.deposit);
+    assert.equal(rows[4].channel,order.channel);
+    console.log("Rust activity reader matched all five receipts:",rows.map(r=>r.name).join(" → "));
+    console.log("Receipt gas",JSON.stringify(Object.fromEntries(rows.map(r=>[r.name,r.gas]))));
+    await bob.page.click("#eth-compute-wallet");
+    await bob.checkBalance("0");
+  }
+}
+
 const manifestBytes = () => readFileSync(join(tmp, "deployment", "ethereum-deployment.json"));
 try {
   const {manifest, alice, bob, genesis} = await provision();
   if (controlFile) assert.equal(manifest.atomicPublication,true);
   const pin = createHash("sha256").update(manifestBytes()).digest("hex");
-  server = await createServer({
-    cacheDir: join(tmp, "vite"), optimizeDeps:{noDiscovery:true},
-    define:{"import.meta.env.VITE_ETHEREUM_DEPLOYMENT_SHA256":JSON.stringify(pin)},
-    server:{host:"127.0.0.1", port:0, strictPort:false, hmr:false},
-  });
-  await server.listen();
-  const origin = "http://localhost:" + server.httpServer.address().port;
+  let origin;
+  if (demo) {
+    const {serveDemo}=await import("./fi-local-demo.mjs");
+    const {installLease}=await import("./fi-local-lease.mjs");
+    lease=await installLease({rpc,mined});
+    server=await serveDemo({gateway,tmp,wasmDirectory,pin,lease});
+    origin=server.origin;
+  } else {
+    server = await createServer({
+      cacheDir: join(tmp, "vite"), optimizeDeps:{noDiscovery:true},
+      define:{"import.meta.env.VITE_ETHEREUM_DEPLOYMENT_SHA256":JSON.stringify(pin)},
+      server:{host:"127.0.0.1", port:0, strictPort:false, hmr:false},
+    });
+    await server.listen();
+    origin = "http://localhost:" + server.httpServer.address().port;
+  }
   browser = await chromium.launch({channel:process.env.CHROME_CHANNEL || "chrome",
     args:["--host-resolver-rules=MAP localhost 127.0.0.1, MAP * ~NOTFOUND", "--no-proxy-server"]});
-  await checkWallet(origin, manifest, await device(origin, manifest, alice), await device(origin, manifest, bob));
+  await (demo ? demoWallet : checkWallet)(origin, manifest, await device(origin, manifest, alice), await device(origin, manifest, bob));
   assert.deepEqual(errors, []);
   if (controlFile) {
     await browser.close();
