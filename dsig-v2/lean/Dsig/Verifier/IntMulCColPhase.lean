@@ -1,7 +1,7 @@
 import Dsig.Verifier.IntMulCColRun
 import Dsig.Spine.IntMulSound.Compose
 
-/-! # The compiled receiver's column phase runs `Plan.colPhase`
+/-! # The compiled receiver's column phase runs `Plan.colPhase`, then the second batch
 
 From the token `t3` the first batch leaves, `colFn` (the receiver's column phase, ending in the
 Frobenius step's final check) runs the column phase of the decoded plan on the first batch's
@@ -13,7 +13,11 @@ later phases read every position through the token lemmas of `IntMulCColRun`.
   `c' = Σ_c W_c(r2) + Σ_k B_k (Âbar_k + 1)` on the Frobenius sum-check's last claim `c'`.
 * `step3_runs`, `zero_runs`, `step4_runs`, `sc_runs`, `step5_runs`: the five steps of `colRed`,
   each a `RunsAt` between consecutive tokens; `col_runs` composes them.
--/
+* `colFn_d`, `colFn_len`: the challenges and entries the column phase takes (`colGrow`).
+* `batch_grows` (and `loop_grows`, `layer_grows`, …): a batch only appends to the scratch list.
+* `phase2b_runs`: the receiver's second batch (`b2Fn`) runs `toTree1` and then
+  `batchTreeRed tree1` framed with the column phase's claim, ending in the second batch's state
+  at its depth (`encBT`), the column phase's output, and a list extending `colFn`'s.
 
 namespace Dsig.Verifier.IntMulCColPhase
 
@@ -335,5 +339,228 @@ theorem col_runs (hW : WordsOk env.w) (seg : Nat → BitVec 64) (gen : F) (basis
     (fun b hb => by subst hb; exact step5_runs hW t3 h hL hN seg gen _ bt hr1)
     (fun hok => (step5_runs hW t3 h hL hN seg gen (fun _ => true) bt hr1).mono hok)
   exact R.run (by rw [colPhase_N]; omega)
+
+/-! ## The scratch list only grows -/
+
+section Grows
+
+theorem loop_grows (n : UInt64) (f : Tok env → UInt64 → Tok env) (hf : ∀ a i, a.s <+: (f a i).s) :
+    ∀ i acc, acc.s <+: (IntMulC.loop n f i acc).s := by
+  intro i acc
+  induction i, acc using IntMulC.loop.induct n f with
+  | case1 i acc h ih => rw [IntMulC.loop, dite_eq_left_of_eq_true (eq_true h)]; exact (hf acc i).trans ih
+  | case2 i acc h => rw [IntMulC.loop, dite_eq_right_of_eq_false (eq_false h)]; exact List.prefix_refl _
+
+theorem push_grows (t : Tok env) (x : Model env) : t.s <+: (IntMulC.Ops.push t x).s := by
+  rw [push_def]; exact List.prefix_append _ _
+
+theorem draw_grows (t : Tok env) : t.s <+: (IntMulC.Ops.draw (H := Model env) t).s := by
+  rw [draw_def]; exact List.prefix_append _ _
+
+theorem recv_grows (t : Tok env) (tag k : UInt64) : t.s <+: (IntMulC.Ops.recv (H := Model env) t tag k).s := by
+  rw [recv_def]; exact List.prefix_append _ _
+
+theorem assertZero_grows (t : Tok env) (x : Model env) : t.s <+: (IntMulC.Ops.assertZero t x).s := by
+  rw [assertZero_def]; exact List.prefix_refl _
+
+theorem pushAll_grows (t : Tok env) (n : UInt64) (f : Tok env → UInt64 → Model env) :
+    t.s <+: (IntMulC.pushAll t n f).s := by
+  unfold IntMulC.pushAll; exact loop_grows _ _ (fun a i => push_grows _ _) _ _
+
+theorem cubicRounds_grows (t : Tok env) (c : Model env) (vars tag : UInt64) :
+    t.s <+: (IntMulC.cubicRounds t c vars tag).s := by
+  unfold IntMulC.cubicRounds
+  exact (push_grows _ _).trans (loop_grows _ _ (fun a i => by
+    dsimp only
+    exact ((recv_grows _ _ _).trans (draw_grows _)).trans (push_grows _ _)) _ _)
+
+theorem layer_grows (t : Tok env) (second : Bool) (n nt D l : UInt64) :
+    t.s <+: (IntMulC.layer (H := Model env) t second n nt D l).s := by
+  unfold IntMulC.layer
+  dsimp only
+  refine List.IsPrefix.trans ?_ (loop_grows _ _ (fun a i => pushAll_grows _ _ _) _ _)
+  refine List.IsPrefix.trans ?_ (pushAll_grows _ _ _)
+  refine List.IsPrefix.trans ?_ (pushAll_grows _ _ _)
+  refine List.IsPrefix.trans ?_ (draw_grows _)
+  refine List.IsPrefix.trans ?_ (assertZero_grows _ _)
+  refine List.IsPrefix.trans ?_ (pushAll_grows _ _ _)
+  refine List.IsPrefix.trans ?_ (recv_grows _ _ _)
+  refine List.IsPrefix.trans ?_ (cubicRounds_grows _ _ _ _)
+  refine List.IsPrefix.trans ?_ (pushAll_grows _ _ _)
+  exact draw_grows _
+
+theorem layers_grows (second : Bool) (n nt D : UInt64) :
+    ∀ l (t : Tok env), t.s <+: (IntMulC.layers (H := Model env) second n nt D l t).s := by
+  intro l t
+  induction l, t using IntMulC.layers.induct (H := Model env) second n nt D with
+  | case1 l t h ih => rw [IntMulC.layers, dite_eq_left_of_eq_true (eq_true h)]; exact (layer_grows _ _ _ _ _ _).trans ih
+  | case2 l t h => rw [IntMulC.layers, dite_eq_right_of_eq_false (eq_false h)]; exact List.prefix_refl _
+
+/-- **A batch only appends** to the scratch list. -/
+theorem batch_grows (t : Tok env) (second : Bool) (pb yb div : UInt64) :
+    t.s <+: (IntMulC.batch (H := Model env) t second pb yb div).s := by
+  unfold IntMulC.batch
+  dsimp only
+  exact (((pushAll_grows _ _ _).trans (pushAll_grows _ _ _)).trans (pushAll_grows _ _ _)).trans (layers_grows _ _ _ _ _ _)
+
+end Grows
+
+/-! ## The challenge count the column phase leaves, on any challenges -/
+
+section Count
+
+theorem loop_val_eq {α β : Type} (n : UInt64) (f : α → UInt64 → α) (g : α → β)
+    (hf : ∀ a i, g (f a i) = g a) : ∀ i acc, g (IntMulC.loop n f i acc) = g acc := by
+  intro i acc
+  induction i, acc using IntMulC.loop.induct n f with
+  | case1 i acc h ih => rw [IntMulC.loop, dite_eq_left_of_eq_true (eq_true h), ih, hf]
+  | case2 i acc h => rw [IntMulC.loop, dite_eq_right_of_eq_false (eq_false h)]
+
+theorem pushAll_d (t : Tok env) (n : UInt64) (f : Tok env → UInt64 → Model env) : (IntMulC.pushAll t n f).d = t.d := by
+  unfold IntMulC.pushAll
+  exact loop_val_eq n (fun (t' : Tok env) i => IntMulC.Ops.push t' (f t' i)) St.d (fun _ _ => rfl) 0 t
+
+theorem colFn_d (hW : WordsOk env.w) (t3 : Tok env) (h : SS env ≤ t3.s.length) (hL : t3.s.length < 2 ^ 40) :
+    (colFn env t3).d = t3.d + (decode env.w).kb + (decode env.w).n := by
+  have hkb := kb_le' hW; have hn := n_le hW
+  have d6 : (cT6 env t3).d = t3.d + (decode env.w).kb := by
+    unfold cT6; rw [kb_eq hW]
+    exact loop_pred (decode env.w).kb _ (fun j (t : Tok env) => t.d = t3.d + j) (by omega) _
+      (by rw [cT5_eq hW t3 h hL]; rfl) (fun j b _ hb => by rw [draw_def]; simp only []; omega)
+  have d9 : (cT9 env t3).d = (cT8 env t3).d + (decode env.w).n := by
+    unfold cT9 IntMulC.cubicRounds; rw [nOf_eq (env := env)]
+    exact loop_pred (decode env.w).n _ (fun j (t : Tok env) => t.d = (cT8 env t3).d + j) (by omega) _ rfl
+      (fun j b _ hb => by dsimp only; rw [push_def, draw_def, recv_def]; simp only []; omega)
+  have d12 : (cT12 env t3).d = (cT9 env t3).d := by
+    unfold cT12 IntMulC.wAll cT11 cT10 IntMulC.pointOf
+    dsimp only
+    refine (loop_val_eq (α := Tok env) _ _ St.d (fun a i => loop_val_eq (α := Tok env) _ _ St.d
+      (fun b k => pushAll_d _ _ _) 0 a) 0 _).trans ?_
+    refine (loop_val_eq (α := Tok env) _ _ St.d (fun a i => by
+        unfold IntMulC.twistTab; dsimp only
+        exact loop_val_eq (α := Tok env) _ _ St.d (fun b j => by
+          dsimp only [IntMulC.twistBlock]; rw [push_def]; exact pushAll_d _ _ _) 0 a) 0 _).trans ?_
+    rw [recv_def]
+    exact pushAll_d _ _ _
+  unfold colFn; dsimp only
+  rw [assertZero_def]
+  show (cT12 env t3).d = _
+  rw [d12, d9, cT8_d hW t3 h hL, d6]
+
+end Count
+
+/-! ## The second batch -/
+
+section Second
+
+variable (env)
+
+/-- The column phase's growth of the scratch list. -/
+def colGrow : Nat :=
+  (decode env.w).LB + 2 * (decode env.w).G + (decode env.w).kb + 3 + 4 * (decode env.w).K + 6 * (decode env.w).n
+    + twLen env (decode env.w).G + (decode env.w).LB
+
+/-- The second batch's start: the point `r2` and the sent `Âbar_k` as the base trees' claims. -/
+def start1 (co : ColC F) : BT F := (co.2.1, fun k => co.2.2.getD k zero, fun k => (co.2.1, co.2.2.getD k zero))
+
+/-- The receiver's second batch, from `r2` and the sent `Âbar_k`. -/
+noncomputable def b2Fn (t3 : Tok env) : Tok env :=
+  IntMulC.batch (H := Model env) (colFn env t3) true (IntMulC.Ops.len (H := Model env) (cT9 env t3))
+    (IntMulC.Ops.len (H := Model env) (cT10 env t3)) 1
+
+end Second
+
+theorem colFn_len (hW : WordsOk env.w) (t3 : Tok env) (h : SS env ≤ t3.s.length) (hL : t3.s.length < 2 ^ 40)
+    (hN : (cT8 env t3).d + (decode env.w).n ≤ env.ch.length) :
+    (colFn env t3).s.length = t3.s.length + colGrow env := by
+  rw [colFn_eq hW t3 h hL hN]
+  show (cT12 env t3).s.length = _
+  rw [cT12_len hW t3 h hL hN, cT11_len hW t3 h hL hN, cT9_len hW t3 h hL hN, cT8_len hW t3 h hL, cT7_len, cT6_len hW,
+    cT5_len hW t3 h hL]
+  unfold colGrow; omega
+
+theorem K_lt20 (hW : WordsOk env.w) : (decode env.w).K < 2 ^ 20 := by
+  have h1 := blockOff_le (decode env.w).Kg (2 ^ 10 - 1) (decode env.w).G fun g hg => by
+    have := K_lt hW g hg; show ((decode env.w).grp g).K ≤ _; omega
+  have := G_lt hW
+  have h2 := Nat.mul_le_mul_left (2 ^ 10 - 1) (show (decode env.w).G ≤ 2 ^ 10 - 1 by omega)
+  unfold Plan.K; omega
+
+theorem RunsAt.frame {A B C : Type} {ρ : Red F A B} {t t' : Tok env} {a : A} {encB : Tok env → B → Prop}
+    (hr : RunsAt ρ t a t' encB) (inC : C → Bool) (c : C) :
+    RunsAt (ρ.frame inC) t (a, c) t' (fun t y => encB t y.1 ∧ y.2 = c) where
+  mono := hr.mono
+  run hN := by
+    obtain ⟨hok, hb⟩ := hr.run hN
+    refine ⟨by simp only [Red.frame, Option.isSome_map]; exact hok, fun y hy => ?_⟩
+    simp only [Red.frame, Option.map_eq_some_iff] at hy
+    obtain ⟨b, hb', rfl⟩ := hy
+    exact ⟨(hb b hb').1, (hb b hb').2, rfl⟩
+
+theorem RunsAt.and_at {A B : Type} {ρ : Red F A B} {t t' : Tok env} {a : A} {encB : Tok env → B → Prop}
+    (hr : RunsAt ρ t a t' encB) (Q : Tok env → Prop) (hQ : Q t') :
+    RunsAt ρ t a t' (fun t y => encB t y ∧ Q t) where
+  mono := hr.mono
+  run hN := ⟨(hr.run hN).1, fun b hb => ⟨((hr.run hN).2 b hb).1, ((hr.run hN).2 b hb).2, hQ⟩⟩
+
+/-- **The second batch.** From the column phase's end, the receiver's start of the second
+batch (`r2` and the sent `Âbar_k`, `Plan.toTree1`) and the second batch run
+`Plan.toTree1` then `batchTreeRed tree1` framed with the column phase's claim: its output is the
+second batch's state at its depth below `cap` and the column phase's output, and the scratch list
+extends the column phase's. -/
+theorem phase2b_runs (hW : WordsOk env.w) (seg : Nat → BitVec 64) (gen : F) (inA : ColC F → Bool)
+    (inC : ColC F → Bool) (t3 : Tok env) (bt : BT F) (h : SS env ≤ t3.s.length) (hL : t3.s.length < 2 ^ 40)
+    (cap : Nat) (hcap : cap ≤ 2 ^ 40)
+    (hcap2 : t3.s.length + colGrow env + (decode env.w).n + (decode env.w).K
+      + (decode env.w).K * ((decode env.w).n + (decode env.w).D1)
+      + (decode env.w).D1 * growth (decode env.w).n (decode env.w).K (decode env.w).D1 < cap) :
+    RunsAt ((Red.step 0 Plan.toTree1 inA).comp
+        ((batchTreeRed ((decode env.w).tree1 seg gen) 12 13 0 (decode env.w).D1).frame inC))
+      (colFn env t3) (colOutAt env t3 bt) (b2Fn env t3)
+      (fun t y => (encBT cap (decode env.w).d1 (decode env.w).n (decode env.w).K (decode env.w).D1 (decode env.w).D1 t y.1
+        ∧ y.2 = colOutAt env t3 bt) ∧ (colFn env t3).s <+: t.s) := by
+  have hn := n_le hW; have hK := K_lt20 hW; have hD1 := D1_le hW
+  have hB := batch_sim cap hcap ((decode env.w).tree1 seg gen) true (decode env.w).n (decode env.w).K (decode env.w).D1
+    12 13 (cT9 env t3).s.length (cT10 env t3).s.length 1 rfl rfl
+    (fun k hk => by rw [depthOf_true hW k hk, u_ofNat (by have := d1_le hW k hk; omega)]; rfl)
+    (fun k hk => by show 1 ≤ (decode env.w).d1 k; unfold Plan.d1 Shape.ka; exact depth_pos _)
+    (by omega) hK (by omega) nOf_eq (treesOf_true hW) (dMax_true hW) rfl rfl
+  have hfn : b2Fn env t3 = IntMulC.batch (H := Model env) (colFn env t3) true (UInt64.ofNat (cT9 env t3).s.length)
+      (UInt64.ofNat (cT10 env t3).s.length) (UInt64.ofNat 1) := rfl
+  refine ⟨fun hok => hB.mono _ (by rw [← hfn]; exact hok), fun hN => ?_⟩
+  have hN0 : (colFn env t3).d ≤ env.ch.length := by
+    have := hN; rw [Red.comp_N] at this; omega
+  rw [colFn_d hW t3 h hL] at hN0
+  have hN8 := hN8 hW t3 h hL (by omega)
+  have l12 := colFn_len hW t3 h hL hN8
+  have e := colFn_eq hW t3 h hL hN8
+  have l10 : (cT10 env t3).s.length = (cT9 env t3).s.length + (decode env.w).n := by
+    rw [cT10_eq hW t3 h hL hN8]; simp [r2v_length hW t3 h hL hN8]
+  have l11 := cT11_len hW t3 h hL hN8
+  have p11 : (cT11 env t3).s <+: (colFn env t3).s := by
+    rw [e, cT12_eq hW t3 h hL hN8, List.append_assoc]; exact List.prefix_append _ _
+  have h12 : (cT11 env t3).s.length ≤ (colFn env t3).s.length := p11.length_le
+  have hst : encStart cap (decode env.w).n (decode env.w).K (decode env.w).D1 (cT9 env t3).s.length
+      (cT10 env t3).s.length 1 (colFn env t3) (start1 (colOutAt env t3 bt)) := by
+    refine ⟨by omega, fun k hk => by omega, by rw [l12]; omega, ?_, fun k hk => ?_⟩
+    · exact ((reads11 hW t3 h hL hN8 (colFn env t3) p11).2.2).symm
+    · show (msg5 env t3).getD k zero = _
+      rw [Nat.div_one, getD_pre p11 (by omega), cT11_eq hW t3 h hL hN8]
+      show _ = ((cT10 env t3).s ++ _).getD _ zero
+      rw [getD_mid, IntMulCSound.getD_range_map _ _ _ (by omega)]
+  have R : RunsAt ((Red.step 0 Plan.toTree1 inA).comp
+        ((batchTreeRed ((decode env.w).tree1 seg gen) 12 13 0 (decode env.w).D1).frame inC))
+      (colFn env t3) (colOutAt env t3 bt) (b2Fn env t3)
+      (fun t y => (encBT cap (decode env.w).d1 (decode env.w).n (decode env.w).K (decode env.w).D1 (decode env.w).D1 t y.1
+        ∧ y.2 = colOutAt env t3 bt) ∧ (colFn env t3).s <+: t.s) :=
+   RunsAt.comp (t₁ := colFn env t3) (eB := fun _ y => y = (start1 (colOutAt env t3 bt), colOutAt env t3 bt))
+    ⟨id, fun _ => ⟨by simp [Red.step, Plan.toTree1], fun b hb => ⟨rfl, by
+      simp only [Red.step, Plan.toTree1, Option.some.injEq] at hb; exact hb.symm⟩⟩⟩
+    (fun y hy => by
+      subst hy
+      rw [hfn]
+      exact RunsAt.and_at (RunsAt.frame (Sim.runsAt hB hst) inC (colOutAt env t3 bt)) _ (batch_grows _ _ _ _ _))
+    (fun hok => hB.mono _ (by rw [← hfn]; exact hok))
+  exact R.run hN
 
 end Dsig.Verifier.IntMulCColPhase
