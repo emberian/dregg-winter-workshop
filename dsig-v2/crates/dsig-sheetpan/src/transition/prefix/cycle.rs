@@ -13,6 +13,18 @@ use dsig_binfield::{BinExt as E, GF2_64, pcs::forest};
 const WIDTH: usize = 224;
 const B: usize = WIDTH - 2;
 const S: usize = WIDTH - 1;
+/// Binary powers of the scale coordinate and of the squeeze coordinate in a
+/// fresh point (`Powers::alpha`, `Powers::squeeze`).
+const ALPHA: usize = 8;
+const SQUEEZE: usize = 16;
+/// The fewest binary powers of the transcript coordinate a fresh point
+/// carries (`Powers::zeta`): they index 2^16 stream words, a tape of 4,096
+/// permutation calls. A registration whose keys have longer tapes carries
+/// more ([`Form::lift`]).
+const LIFT: usize = 16;
+/// The most: the 16,384 Keccak rows of a 28-variable table are at most that
+/// many calls, 2^18 stream words (`KeyWeightDegree.Envelope.liftTr_le`).
+const MAX_LIFT: usize = 18;
 
 /// The table every key of a registration is proved over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,10 +48,14 @@ impl Size {
 /// What the keys of a registration are: a leaf and a Step (a chain), or
 /// a leaf, a Step, a Join and a fourth key of kind 3 (a tree). A tree
 /// statement also carries the digests of the Join and of the fourth key,
-/// and its fresh claims have two selector coordinates.
+/// and its fresh claims have two selector coordinates. Every fresh claim of
+/// the registration carries `lift` binary powers of the transcript
+/// coordinate, as many as the longest tape among its keys needs
+/// (`Cycle::settle`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Form {
     pub tree: bool,
+    pub lift: usize,
 }
 
 impl Form {
@@ -53,9 +69,17 @@ impl Form {
     const fn hi(self) -> Option<usize> {
         if self.tree { Some(WIDTH - 3) } else { None }
     }
-    // The three power ladders (7, 15 and 15 fields) end at the selectors.
+    // The three power ladders end at the selectors.
     const fn taps(self) -> usize {
-        self.lo() - 37
+        self.lo() - (ALPHA - 1) - (self.lift - 1) - (SQUEEZE - 1)
+    }
+    /// The first coordinate of each ladder and the squarings it holds past
+    /// its tapped coordinate: the scale's, the transcript's, the squeeze's
+    /// (`Dsig.Sheetpan.Line.Bind.first`, `sq`).
+    const fn ladders(self) -> [(usize, usize); 3] {
+        let a = self.taps();
+        let z = a + ALPHA - 1;
+        [(a, ALPHA - 1), (z, self.lift - 1), (z + self.lift - 1, SQUEEZE - 1)]
     }
     // The kind word, the carried Step digest, in a tree the carried Join
     // and Shared digests, and five size words.
@@ -104,12 +128,15 @@ pub(super) struct Programs<'a> {
     pub step: &'a Program,
     pub join: Option<&'a Program>,
     pub shared: Option<&'a Program>,
+    /// [`Form::lift`] of the registration.
+    pub lift: usize,
 }
 
 impl Programs<'_> {
     pub(super) fn form(&self) -> Form {
         Form {
             tree: self.join.is_some(),
+            lift: self.lift,
         }
     }
     /// Children of the fourth key of a tree, which is the number of child
@@ -204,17 +231,19 @@ fn decode(words: &[u64]) -> Vec<E> {
         .collect()
 }
 impl Maps {
-    fn check(key: &Key) -> Result<(), String> {
+    fn check(key: &Key, form: Form) -> Result<(), String> {
         let spec = &key.spec;
         let (r, l, p) = spec.link_dims();
-        // The fresh point carries sixteen binary powers of the transcript
-        // coordinate (`Powers::zeta`), which index 2^16 stream words: a
-        // key's whole tape is at most 4,096 permutation calls.
-        if let Some(t) = spec.transcript.as_ref().filter(|t| t.lift_width() > 16) {
+        // The fresh point's binary powers of the transcript coordinate
+        // (`Powers::zeta`) index the stream words of a key's whole tape,
+        // sixteen words a permutation call.
+        if let Some(t) = spec.transcript.as_ref().filter(|t| t.lift_width() > form.lift) {
             return Err(format!(
-                "a key's transcript of {} permutation calls is past the 4,096 that the fresh \
-                 point's sixteen transcript powers index ({} regions, links {})",
+                "a key's transcript of {} permutation calls is past the {} that the fresh \
+                 point's {} transcript powers index ({} regions, links {})",
                 t.t_calls,
+                1usize << (form.lift - 4),
+                form.lift,
                 spec.word_regions.len() + spec.binext_regions.len(),
                 r + l + p
             ));
@@ -223,8 +252,9 @@ impl Maps {
             || spec.max_outer_vars() > 31
             || r + l + p > 43
             || spec.word_regions.len() + spec.binext_regions.len() > 128
-            || spec.transcript.as_ref().is_none_or(|t| t.lift_width() > 16)
-            || spec.squeeze.as_ref().is_none_or(|t| t.lift_width() > 16)
+            || !(LIFT..=MAX_LIFT).contains(&form.lift)
+            || spec.transcript.as_ref().is_none_or(|t| t.lift_width() > form.lift)
+            || spec.squeeze.as_ref().is_none_or(|t| t.lift_width() > SQUEEZE)
             || spec.bshout.is_some()
             || spec.ring_frob.is_some()
             || spec
@@ -243,14 +273,17 @@ impl Maps {
     }
     fn power(&self, x: &[E]) -> Powers {
         let [a, z, q] = self.taps;
-        let taps = self.form.taps();
-        let ladder = |i: usize, base: usize| {
-            core::array::from_fn(|k| if k == 0 { x[i] } else { x[base + k - 1] })
-        };
+        let [(alpha, _), (zeta, squarings), (squeeze, _)] = self.form.ladders();
+        // A tapped coordinate, then the ladder coordinates after it.
+        fn ladder<const N: usize>(x: &[E], tap: usize, first: usize) -> [E; N] {
+            core::array::from_fn(|k| if k == 0 { x[tap] } else { x[first + k - 1] })
+        }
         Powers {
-            alpha: core::array::from_fn(|k| if k == 0 { x[a] } else { x[taps + k - 1] }),
-            zeta: ladder(z, taps + 7),
-            squeeze: ladder(q, taps + 22),
+            alpha: ladder(x, a, alpha),
+            zeta: core::iter::once(x[z])
+                .chain(x[zeta..zeta + squarings].iter().copied())
+                .collect(),
+            squeeze: ladder(x, q, squeeze),
         }
     }
     /// `[correction, weight]` of the registered key of kind `kind` at the point `x`: the
@@ -267,11 +300,14 @@ impl Maps {
         };
         let code = code.as_ref().ok_or("no key of that kind")?;
         let p = self.power(x);
+        let zeta: &[E; LIFT] = p.zeta.as_slice().try_into().map_err(|_| {
+            "the compiled key weight reads sixteen transcript powers (`KeyWeightC`, `sp_weight`)"
+        })?;
         let mut arena = self.arenas.lock().map_err(|_| "arena pool")?.pop().unwrap_or_default();
         let out = code.evaluate(
             &mut arena,
             &x[..self.q.len()],
-            crate::key_weight::Ladders { alpha: &p.alpha, zeta: &p.zeta, squeeze: &p.squeeze },
+            crate::key_weight::Ladders { alpha: &p.alpha, zeta, squeeze: &p.squeeze },
         );
         self.arenas.lock().map_err(|_| "arena pool")?.push(arena);
         out
@@ -334,14 +370,15 @@ impl Maps {
 /// The head and neutral carry of a leaf statement: kind zero, the Step
 /// digest `step`, in a tree the Join and Shared digests `tree`, size zero.
 pub(super) fn base_bind(
+    form: Form,
     a: &mut successor::Assembly,
     public: &mut Vec<u64>,
     step: &[u8; 50],
     tree: Option<[&[u8; 50]; 2]>,
 ) -> Result<(), String> {
-    let form = Form {
-        tree: tree.is_some(),
-    };
+    if form.tree != tree.is_some() {
+        return Err("a tree leaf carries the Join and Shared digests".into());
+    }
     // A leaf runs no gate. It keeps its head where a Step's gate has it.
     let gate = form.step();
     let layout = &a.key.layout;
@@ -700,15 +737,12 @@ pub(super) fn prepare<'a>(
     // ladders of the tapped coordinates, zeros up to them, and the
     // selector coordinates, the bits of the child's kind as the gate's
     // selector words with four zero limbs (a chain has the low one).
-    for (tap, start, bits) in [
-        (taps[0], taps_at, 7),
-        (taps[1], taps_at + 7, 15),
-        (taps[2], taps_at + 22, 15),
-    ] {
+    let ladders = form.ladders();
+    for (tap, (first, squarings)) in taps.into_iter().zip(ladders) {
         let mut v = fresh[tap];
-        for i in 0..bits {
+        for i in 0..squarings {
             v = v.square();
-            fresh[start + i] = v;
+            fresh[first + i] = v;
         }
     }
     let lo = form.lo();
@@ -747,6 +781,7 @@ pub(super) fn prepare<'a>(
         taps[2],
         q.len(),
     ];
+    ps.extend(ladders.map(|(_, squarings)| squarings));
     ps.extend(q.slots.iter().copied());
     static BIND: std::sync::OnceLock<Result<crate::lean_piece::Template, String>> = std::sync::OnceLock::new();
     let ps: Vec<u64> = ps.into_iter().map(|x| x as u64).collect();
@@ -929,7 +964,7 @@ fn leaf(
         &mut public,
     )?;
     let mut a = successor::childless(layout, words, spec)?;
-    base_bind(&mut a, &mut public, step, tree)?;
+    base_bind(programs.form(), &mut a, &mut public, step, tree)?;
     Ok((a, public))
 }
 
@@ -952,6 +987,7 @@ impl Cycle {
             step: &program,
             join: None,
             shared: None,
+            lift: LIFT,
         };
         let (a, _) = leaf(programs, &start, None, &[0; 50], None, size.vars())
             .map_err(StepError::Verifier)?;
@@ -989,13 +1025,11 @@ impl Cycle {
     /// tree of four leaves room for smaller programs and fewer of their
     /// hashes than a tree of two.
     ///
-    /// Four does not register yet. Its table, regions and Keccak rows fit
-    /// (124 regions of 128, 4,620 transcript calls below the 4,813 rows
-    /// under the paths, for the payment tree), but a key's tape is at most
-    /// 4,096 calls, the stream words that the fresh point's sixteen
-    /// transcript powers index, so registration returns that error. A
-    /// seventeenth power (`unified::Powers::zeta`, the ladders of
-    /// `Dsig.Sheetpan.Line.Bind`, `KeyWeight`) lifts it.
+    /// The fourth key of a tree of four has the longest tape of any key
+    /// (4,620 permutation calls for the payment tree, below the 4,813
+    /// Keccak rows under its paths), past the 4,096 that sixteen binary
+    /// powers of the transcript coordinate index: the fresh claims of such
+    /// a registration carry seventeen ([`Self::transcript_powers`]).
     pub fn register_tree_with(
         step: Program,
         join: Program,
@@ -1022,6 +1056,7 @@ impl Cycle {
             step: &step,
             join: Some(&join),
             shared: Some(&comb),
+            lift: LIFT,
         };
         let (a, _) = leaf(
             programs,
@@ -1045,23 +1080,27 @@ impl Cycle {
         shared: Option<Program>,
         start: Start,
     ) -> Result<Self, String> {
-        let programs = Programs {
-            step: &program,
-            join: join.as_ref(),
-            shared: shared.as_ref(),
-        };
-        let form = programs.form();
-        let fan = programs.fan();
         let raw = base.spec.clone();
         let blank = vec![0; base.spec.dynamic_positions.len()];
         let mut shape = None;
+        // The fresh point's transcript powers: the fewest, until a key's
+        // tape is found to need more. A leaf verifies no child and reads
+        // no fresh point, so `base` does not depend on them.
+        let mut lift = LIFT;
         // A registration compile of a node under `gate` over children of
-        // the given keys, kinds and sizes. The key does not depend on the
-        // digests.
-        let node = |gate: ck::Gate,
+        // the given keys, kinds and sizes, in a registration of `lift`
+        // transcript powers. The key does not depend on the digests.
+        let node = |lift: usize,
+                    gate: ck::Gate,
                     children: &[(&Key, u64, Count)],
                     ids: [[u8; 50]; 4]|
          -> Result<Compiled, String> {
+            let programs = Programs {
+                step: &program,
+                join: join.as_ref(),
+                shared: shared.as_ref(),
+                lift,
+            };
             let inputs = children
                 .iter()
                 .map(|(key, ..)| Input::dummy(key))
@@ -1099,8 +1138,12 @@ impl Cycle {
         };
         let zero = [0; 5];
         let one = [1, 0, 0, 0, 0];
-        let step_gate = form.step();
-        for _ in 0..10 {
+        let tree = join.is_some();
+        let fan = shared.as_ref().map_or(0, Program::children);
+        for _ in 0..12 {
+            let form = Form { tree, lift };
+            let step_gate = form.step();
+            let node = |gate, children: &[(&Key, u64, Count)], ids| node(lift, gate, children, ids);
             let base_id = base.spec.spec_digest();
             let ids = [base_id, [0; 50], [0; 50], [0; 50]];
             let mut next = node(step_gate, &[(&base, ck::LEAF, zero)], ids)?;
@@ -1113,6 +1156,27 @@ impl Cycle {
                     let leaves = vec![(&base, ck::LEAF, zero); children];
                     pairs.push(node(gate, &leaves, ids)?);
                 }
+            }
+            // The longest tape decides the transcript powers of every
+            // fresh point of the registration. A key's tape does not
+            // depend on them (a claim has `WIDTH` fields at any number),
+            // so one more round of compiles settles it.
+            let need = core::iter::once(&next)
+                .chain(&pairs)
+                .filter_map(|c| c.assembly.key.spec.transcript.as_ref())
+                .map(|t| t.lift_width())
+                .max()
+                .unwrap_or(0);
+            if need > lift {
+                if need > MAX_LIFT {
+                    return Err(format!(
+                        "a key's transcript needs {need} binary powers of the transcript \
+                         coordinate, past the {MAX_LIFT} a fresh point can carry"
+                    ));
+                }
+                lift = need;
+                shape = None;
+                continue;
             }
             let mut specs = vec![&raw, &next.assembly.key.spec];
             specs.extend(pairs.iter().map(|c| &c.assembly.key.spec));
@@ -1166,10 +1230,10 @@ impl Cycle {
                         return Err("a recursive key did not reproduce its registration".into());
                     }
                 }
-                Maps::check(&step)?;
-                Maps::check(&base)?;
+                Maps::check(&step, form)?;
+                Maps::check(&base, form)?;
                 for key in [&join_key, &shared_key].into_iter().flatten() {
-                    Maps::check(key)?;
+                    Maps::check(key, form)?;
                 }
                 let mut arena = crate::key_weight::Arena::default();
                 let mut code = |k: Option<&Key>| -> Result<Option<crate::key_weight::Code>, String> {
@@ -1248,6 +1312,13 @@ impl Cycle {
     /// their batches by it.
     pub fn shared_arity(&self) -> Option<usize> {
         self.shared.as_ref().map(Program::children)
+    }
+
+    /// Binary powers of the transcript coordinate in every fresh claim of
+    /// the registration: sixteen, or as many as the stream words of its
+    /// longest tape need, sixteen words a permutation call.
+    pub fn transcript_powers(&self) -> usize {
+        self.maps.form.lift
     }
 
     /// Table variables, public words, local query fields, transcript
@@ -1653,6 +1724,7 @@ impl Cycle {
             step: &self.program,
             join: self.join.as_ref(),
             shared: self.shared.as_ref(),
+            lift: self.maps.form.lift,
         }
     }
 

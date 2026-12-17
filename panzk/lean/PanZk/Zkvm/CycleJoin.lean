@@ -169,9 +169,12 @@ end lists
 /-- `cycle::prepare`'s parameters for a child of a tree key whose gate slot
     has kind word `ks`, first size word `os` and selector words `ls`, `hs`
     (`Line.Bind`): head 27 words, carry width 224, selector coordinates 220
-    and 221, carried digests at counter words 0, 7 and 14. -/
-def bindPs (pw base ks os ls hs taps tap0 tap1 tap2 : Nat) (slots : List Nat) : List Nat :=
-  [pw, base, 27, 224, 1, ks, os, ls, hs, 220, 221, 0, 7, 14, taps, tap0, tap1, tap2, slots.length] ++ slots
+    and 221, carried digests at counter words 0, 7 and 14, and the squarings
+    of the three ladders, the transcript's one less than the registration's
+    `lift` transcript powers. -/
+def bindPs (pw base ks os ls hs taps tap0 tap1 tap2 lift : Nat) (slots : List Nat) : List Nat :=
+  [pw, base, 27, 224, 1, ks, os, ls, hs, 220, 221, 0, 7, 14, taps, tap0, tap1, tap2, slots.length,
+    7, lift - 1, 15] ++ slots
 
 /-- The segments of a Join key's table its pieces read: the work piece's
     (`work 0` the work segment, `work 1` the tree segment, `work (2 + i)`
@@ -204,7 +207,8 @@ end JSegs
     children), the kind `own` the gate fixes for the key's statement (2 for
     the Join key, 3 for the shared-opening one), the statement position
     `base` of the head (`cycle::prepare`), the first ladder coordinate and
-    the three tapped coordinates, the main slots of the child verifiers'
+    the three tapped coordinates, the transcript powers `lift` of a fresh
+    point of the registration, the main slots of the child verifiers'
     queried coordinates, the pin and claims words of their static
     correction and weight, the number of words of a child's statement
     (`npins`), the header segments' lane variables (`hvars`) and the counter
@@ -220,6 +224,7 @@ structure JoinKey where
   tap0 : Nat
   tap1 : Nat
   tap2 : Nat
+  lift : Nat
   slots : List Nat
   static : Nat
   weight : Nat
@@ -239,7 +244,7 @@ def work : Piece := Work.template.piece (reg j.c j.p j.hs true j.y).params
 /-- `Line.Bind` for child `i`, at slot `i` of `fanGate fan own`. -/
 def bind (i : Nat) : Piece :=
   Line.Bind.template.piece (bindPs j.y.pinWord j.base (fanKindWord i) (fanSizeWord i) (fanSlotWord j.fan i + 3)
-    (fanSlotWord j.fan i) j.taps j.tap0 j.tap1 j.tap2 j.slots)
+    (fanSlotWord j.fan i) j.taps j.tap0 j.tap1 j.tap2 j.lift j.slots)
 
 def answers : Piece := Line.Answers.template.piece [j.static, j.weight]
 

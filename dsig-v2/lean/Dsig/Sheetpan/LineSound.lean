@@ -175,7 +175,7 @@ structure Bound (ps : List Nat) (seg : Nat → Seg) : Prop where
   old : ∀ i < 5, seg 1 (ps.getD 6 0 + i) = seg 0 (pinAt (ps.getD 0 0) (ps.getD 1 0 + ps.getD 2 0 - 5 + i))
   carry : ∀ j < ps.getD 3 0, ∀ k < 5,
     seg 2 (8 * j + k) = seg 0 (pinAt (ps.getD 0 0) (ps.getD 1 0 + ps.getD 2 0 + (5 * j + k)))
-  query : ∀ j < ps.getD 18 0, ∀ k < 5, seg 2 (8 * fresh + 8 * j + k) = seg 0 (8 * ps.getD (19 + j) 0 + k)
+  query : ∀ j < ps.getD 18 0, ∀ k < 5, seg 2 (8 * fresh + 8 * j + k) = seg 0 (8 * ps.getD (22 + j) 0 + k)
   lo : seg 2 ((fresh + ps.getD 9 0) * 8) = seg 1 (ps.getD 7 0)
   hi : ps.getD 4 0 ≠ 0 → seg 2 ((fresh + ps.getD 10 0) * 8) = seg 1 (ps.getD 8 0)
 
@@ -198,7 +198,7 @@ def countN (ps : List Nat) : Nat := 5 * ps.getD 3 0 + 5 * ps.getD 18 0
 /-- Source and destination of main-to-line pair `m`. -/
 def srcN (ps : List Nat) (m : Nat) : Nat :=
   if m < 5 * ps.getD 3 0 then pinAt (ps.getD 0 0) (ps.getD 1 0 + ps.getD 2 0 + m)
-  else 8 * ps.getD (19 + (m - 5 * ps.getD 3 0) / 5) 0 + (m - 5 * ps.getD 3 0) % 5
+  else 8 * ps.getD (22 + (m - 5 * ps.getD 3 0) / 5) 0 + (m - 5 * ps.getD 3 0) % 5
 def dstN (ps : List Nat) (m : Nat) : Nat :=
   if m < 5 * ps.getD 3 0 then 8 * (m / 5) + m % 5
   else 8 * fresh + 8 * ((m - 5 * ps.getD 3 0) / 5) + (m - 5 * ps.getD 3 0) % 5
@@ -305,53 +305,66 @@ theorem flagged (ops : Nat → UInt64 → UInt64) (hid : ∀ v, ops 0 v = v) (se
   simp only [List.getD_cons_zero, e, Nat.reducePow] at this
   simpa using this
 
-/-- The ladders and zero coordinates of the fresh point, over lanes `C`. -/
+/-- The first coordinate of ladder `i` (`Line.Bind.first`): the ladders follow
+    one another from parameter 14, each as long as its parameter `19 + i`. -/
+def firstN (ps : List Nat) : Nat → Nat
+  | 0 => ps.getD 14 0
+  | i + 1 => firstN ps i + ps.getD (19 + i) 0
+
+theorem first_eval (i : Nat) (env : List Nat) : (first i).eval ps env = firstN ps i := by
+  induction i with
+  | zero => simp [first, firstN, taps, P_eval]
+  | succ i ih => simp [first, firstN, sq, P_eval, ih]
+
+/-- The ladders and zero coordinates of the fresh point, over lanes `C`:
+    ladder `i` (the scale's, the transcript's, the squeeze's) holds
+    `ps.getD (19 + i) 0` successive squarings of tapped coordinate
+    `ps.getD (15 + i) 0`, from coordinate `firstN ps i`. -/
 structure Ladders (C : Nat → F) (ps : List Nat) : Prop where
-  alpha : ∀ k < 7, C (fresh + ps.getD 14 0 + k) = C (fresh + ps.getD 15 0) ^ 2 ^ (k + 1)
-  zeta : ∀ k < 15, C (fresh + ps.getD 14 0 + 7 + k) = C (fresh + ps.getD 16 0) ^ 2 ^ (k + 1)
-  squeeze : ∀ k < 15, C (fresh + ps.getD 14 0 + 22 + k) = C (fresh + ps.getD 17 0) ^ 2 ^ (k + 1)
+  ladder : ∀ i < 3, ∀ k < ps.getD (19 + i) 0,
+    C (fresh + firstN ps i + k) = C (fresh + ps.getD (15 + i) 0) ^ 2 ^ (k + 1)
   zeros : ∀ j, ps.getD 18 0 ≤ j → j < ps.getD 14 0 → C (fresh + j) = 0
 
-/-- **The ladders.** For every lawful reading and every table whose rows
-    satisfy `Line.bind`, each ladder coordinate is its tapped coordinate
-    squared once more than the previous one, and the coordinates from the
-    last queried one up to the ladders are zero. `h` is discharged by
-    `RowSimdBinExtCo` on the key `cycle::prepare` registers. -/
+/-- **The ladders.** For every lawful reading, every table whose rows
+    satisfy `Line.bind` and every length of each ladder, each ladder
+    coordinate is its tapped coordinate squared once more than the previous
+    one, and the coordinates from the last queried one up to the ladders are
+    zero. `h` is discharged by `RowSimdBinExtCo` on the key `cycle::prepare`
+    registers. -/
 theorem ladders {d : Decode F} (hd : d.Lawful) (seg : Nat → Seg) (h : (Line.Bind.template.piece ps).Holds d seg) :
     Ladders (C d (seg 2)) ps := by
   have hr := (h.1 (ladderRegion.inst ps []) (List.mem_filterMap.2 ⟨Item.region (ladderRegion.inst ps []), by rw [items_eq]; simp [TItem.inst], rfl⟩)).1
   simp only [ladderRegion, TRegion.inst, eval_ofNat] at hr
-  have row : ∀ off i k, (square off i).inst ps [k] ∈ (ladderRegion.inst ps []).rows →
-      C d (seg 2) (fresh + ps.getD 14 0 + off + k) = C d (seg 2) (fresh + ps.getD (15 + i) 0) ^ 2 ^ (k + 1) := by
-    intro off i k hm
-    have := hr _ (by simpa [ladderRegion, TRegion.inst] using hm) (fresh + ps.getD 14 0 + off + k)
-      (by simp [square, TRow.inst, taps, P_eval, Ex.eval]) (by simp [square, TRow.inst, taps, P_eval, Ex.eval])
+  have row : ∀ i k, (square i).inst ps [k] ∈ (ladderRegion.inst ps []).rows →
+      C d (seg 2) (fresh + firstN ps i + k) = C d (seg 2) (fresh + ps.getD (15 + i) 0) ^ 2 ^ (k + 1) := by
+    intro i k hm
+    have := hr _ (by simpa [ladderRegion, TRegion.inst] using hm) (fresh + firstN ps i + k)
+      (by simp [square, TRow.inst, first_eval, Ex.eval]) (by simp [square, TRow.inst, first_eval, Ex.eval])
     simp only [square, TRow.inst, lin_L hd, lin_nil hd, List.foldr_cons, List.foldr_nil, me_eval hd, fx_eval hd,
-      Ex.eval, eval_ofNat, eval_add, tap, taps, P_eval, List.getD_cons_zero] at this
-    have := solve hd (by grind : C d (seg 2) (fresh + ps.getD 14 0 + off + k) +
+      Ex.eval, eval_ofNat, eval_add, tap, first_eval, P_eval, List.getD_cons_zero] at this
+    have := solve hd (by grind : C d (seg 2) (fresh + firstN ps i + k) +
       C d (seg 2) (fresh + ps.getD (15 + i) 0) ^ 2 ^ (k + 1) = 0)
     exact this
-  refine ⟨fun k hk => ?_, fun k hk => ?_, fun k hk => ?_, fun j h1 h2 => ?_⟩
-  · simpa using row 0 0 k (by
-      simp only [ladderRegion, TRegion.inst, Many.eval, List.mem_append]
-      exact .inl (.inl (mem_range_one _ _ _ _ _ k (by simp only [Ex.eval]; exact hk))))
-  · simpa using row 7 1 k (by
-      simp only [ladderRegion, TRegion.inst, Many.eval, List.mem_append]
-      exact .inl (.inr (mem_range_one _ _ _ _ _ k (by simp only [Ex.eval]; exact hk))))
-  · simpa using row 22 2 k (by
-      simp only [ladderRegion, TRegion.inst, Many.eval, List.mem_append]
-      exact .inr (.inl (mem_range_one _ _ _ _ _ k (by simp only [Ex.eval]; exact hk))))
-  · simp only [List.getD_eq_getElem?_getD] at h1 h2
-    have hz : zeros.inst ps [] ∈ (ladderRegion.inst ps []).rows := by
-      simp only [ladderRegion, TRegion.inst, Many.eval, List.mem_append]
-      refine .inr (.inr ?_)
-      have : ¬ (Ex.lt qlen taps).eval ps [] = 0 := by simp [Ex.eval, qlen, taps, P_eval]; omega
-      simp only [this, ite_false]; exact mem_one _ _ _ _
-    have := hr _ (by simpa [ladderRegion, TRegion.inst] using hz) (fresh + j)
-      (by simp [zeros, TRow.inst, qlen, P_eval, Ex.eval]; omega)
-      (by simp [zeros, TRow.inst, qlen, taps, P_eval, Ex.eval]; omega)
-    simp only [zeros, TRow.inst, lin_L hd, lin_nil hd, List.foldr_cons, List.foldr_nil, me_eval hd] at this
-    grind
+  have mem : ∀ i < 3, ∀ k < ps.getD (19 + i) 0, (square i).inst ps [k] ∈ (ladderRegion.inst ps []).rows := by
+    intro i hi k hk
+    have hk' : k < (sq i).eval ps [] := by simpa [sq, P_eval] using hk
+    simp only [ladderRegion, TRegion.inst, Many.eval, List.mem_append]
+    match i, hi with
+    | 0, _ => exact .inl (.inl (mem_range_one _ _ _ _ _ k hk'))
+    | 1, _ => exact .inl (.inr (mem_range_one _ _ _ _ _ k hk'))
+    | 2, _ => exact .inr (.inl (mem_range_one _ _ _ _ _ k hk'))
+  refine ⟨fun i hi k hk => row i k (mem i hi k hk), fun j h1 h2 => ?_⟩
+  simp only [List.getD_eq_getElem?_getD] at h1 h2
+  have hz : zeros.inst ps [] ∈ (ladderRegion.inst ps []).rows := by
+    simp only [ladderRegion, TRegion.inst, Many.eval, List.mem_append]
+    refine .inr (.inr ?_)
+    have : ¬ (Ex.lt qlen taps).eval ps [] = 0 := by simp [Ex.eval, qlen, taps, P_eval]; omega
+    simp only [this, ite_false]; exact mem_one _ _ _ _
+  have := hr _ (by simpa [ladderRegion, TRegion.inst] using hz) (fresh + j)
+    (by simp [zeros, TRow.inst, qlen, P_eval, Ex.eval]; omega)
+    (by simp [zeros, TRow.inst, qlen, taps, P_eval, Ex.eval]; omega)
+  simp only [zeros, TRow.inst, lin_L hd, lin_nil hd, List.foldr_cons, List.foldr_nil, me_eval hd] at this
+  grind
 
 end bind
 

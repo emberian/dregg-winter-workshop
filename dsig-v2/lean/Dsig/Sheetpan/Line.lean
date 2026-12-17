@@ -31,8 +31,9 @@ segments `0` the child's main segment, `1` the counter segment, `2` the
 line segment): the child's kind, carried digests and size, read from its
 pins, are the gate's words; its carried claim is the old claim; the fresh
 point's first coordinates are the child verifier's query slots, three
-Frobenius ladders follow the tapped coordinates and the coordinates up to
-the selectors are zero; each selector coordinate is the gate's selector
+Frobenius ladders of the tapped coordinates follow at `taps`, each as long
+as the registration's parameters say (`Bind.sq`), and the coordinates from
+the last queried one up to `taps` are zero; each selector coordinate is the gate's selector
 word with four zero limbs. `answers` ties the two proposed answers to the
 child verifier's static correction and weight (piece-local `0` the pin
 segment, `1` the claims segment, `2` the line segment). `Merge` ties a
@@ -140,16 +141,25 @@ def taps : Ex := P 14
 def tap (i : Nat) : Ex := P (15 + i)
 /-- Coordinates the child verifier queries, and the main slot of each. -/
 def qlen : Ex := P 18
-def slot (j : Ex) : Ex := .param (.lit 19 + j)
+/-- Squarings ladder `i` holds after its tapped coordinate: the scale's,
+    the transcript's and the squeeze's, each one less than the binary powers
+    the registration's fresh point carries of that coordinate. -/
+def sq (i : Nat) : Ex := P (19 + i)
+def slot (j : Ex) : Ex := .param (.lit 22 + j)
 
 /-- `pinAt`: the main word of child statement word `i`. -/
 def pin (i : Ex) : Ex := pinWord + i / 5 * 8 + i % 5
 
-/-- Fresh coordinate `taps + off + k` is the tapped one after `k + 1` squarings. -/
-def square (off : Nat) (i : Nat) : TRow :=
-  { start := .lit fresh + taps + .lit off + .var 0, count := 1, c := L [me, fx (.lit fresh + tap i) (.var 0 + 1)] }
+/-- The first coordinate of ladder `i`: the ladders follow one another from `taps`. -/
+def first : Nat → Ex
+  | 0 => taps
+  | i + 1 => first i + sq i
 
-def ladder (off : Nat) (i : Nat) (bits : Nat) : Many TRow := .range (.lit bits) (.one (square off i))
+/-- Fresh coordinate `first i + k` is tapped coordinate `i` after `k + 1` squarings. -/
+def square (i : Nat) : TRow :=
+  { start := .lit fresh + first i + .var 0, count := 1, c := L [me, fx (.lit fresh + tap i) (.var 0 + 1)] }
+
+def ladder (i : Nat) : Many TRow := .range (sq i) (.one (square i))
 
 /-- Coordinates from the last queried one to the ladders are zero. -/
 def zeros : TRow := { start := .lit fresh + qlen, count := taps - qlen, c := L [me] }
@@ -157,8 +167,8 @@ def zeros : TRow := { start := .lit fresh + qlen, count := taps - qlen, c := L [
 /-- The ladders, then zero coordinates from the last queried one to the ladders. -/
 def ladderRegion : TRegion :=
   { seg := 2, laneVars := .lit laneVars, slotVars := 0, tailEnd := some 0,
-    rows := .app (.app (ladder 0 0 7) (ladder 7 1 15))
-      (.app (ladder 22 2 15)
+    rows := .app (.app (ladder 0) (ladder 1))
+      (.app (ladder 2)
         (.when (.lt qlen taps) (.one zeros))) }
 
 /-- Limbs one to four of each selector coordinate are zero. -/
