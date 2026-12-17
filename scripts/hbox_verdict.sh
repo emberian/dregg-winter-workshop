@@ -169,10 +169,12 @@ on_hbox() {
       lean:*)
         p=${x#lean:}
         t=$(lean_targets "$p" | tr '\n' ' ')
+        # Every module Lake compiles is timed and logged (scripts/lean_budget.sh; traces unchanged).
+        budget="eval \"\$(bash scripts/lean_budget.sh env $p $D/cache/lean-budget)\"; export LEAN_BUDGET_LOG=$LOGDIR/lean-budget.tsv;"
         if grep -q '"name": *"mathlib"' "$p/lake-manifest.json" 2>/dev/null; then
-          run_step "$x" "$LEAN_MEM" "cd $p && lake exe cache get && lake build && lake build $t"
+          run_step "$x" "$LEAN_MEM" "$budget cd $p && lake exe cache get && lake build && lake build $t"
         else
-          run_step "$x" "$LEAN_MEM" "cd $p && lake build && lake build $t"
+          run_step "$x" "$LEAN_MEM" "$budget cd $p && lake build && lake build $t"
         fi ;;
       emit) run_step emit 48G "bash scripts/emit-all -j 6" ;;
       cargo:workspace) run_step "$x" 32G "cargo check --locked --workspace --all-targets" ;;
