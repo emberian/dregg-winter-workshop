@@ -46,7 +46,7 @@
 
 ## Reproduce the views locally
 
-- [Open workshop costs](workshop-costs.html) offline. Vary ETH, SOL and packet bids, then inspect [recorded measurements](../notes/verification-costs.md#reproduce) and [floor tables](../notes/workshop-floors.md#reproduction). Run `python3 -B dreggference/scripts/workshop_costs.py --atlas docs/map/workshop-costs.html` to refresh it.
+- [Open workshop costs](workshop-costs.html) offline. Vary ETH, SOL and packet bids, then inspect [recorded measurements](../notes/verification-costs.md#reproduce) and [floor tables](../notes/workshop-floors.md).
 - [Solana explorer](../../dreggference/web/README.md#protocol-explorer) opens a historical Devnet swap at `/explorer/`. Refresh requires network access. See [durable account costs](../notes/solana-invoice.md) and [checking an interrupted send](../../dreggference/web/README.md#check-an-interrupted-send).
 - [Ethereum explorer](../../dreggference/web/README.md#ethereum-settlement-explorer) replays local Osaka measurements at `/explorer/evm/`.
 

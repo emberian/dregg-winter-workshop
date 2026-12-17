@@ -137,9 +137,8 @@ the witness as a private spend.
 
 ## Measurements
 
-Run `python3 dreggference/scripts/deposit_gas.py` from the repository root.
-It measures receipts on a fresh Prague Anvil with the Lean vault runtime,
-checks the root and count at every publication, and appends a one-note tail
+The deposit measurement took receipts on a fresh Prague Anvil with the Lean vault runtime,
+checked the root and count at every publication, and appended a one-note tail
 after 128 deposits. Means below cover leaves 64 through 127, in gas per leaf.
 A first-ever direct deposit with immediate publication cost 154,582 gas.
 

@@ -4,7 +4,7 @@
 
 **Most of the measured host operations cost cents.** The expensive part is often proving the private computation that entitles someone to request the effect. This distinction matters for a design that puts policy in Lair, consumes evidence through an Anchorcall and waits for a response through a Powercall. The price of applying an independently verified result is a different line item from proving that result.
 
-The [calculator](../../dreggference/scripts/workshop_costs.py) has 122 scenarios. Its EVM inputs come from fresh [receipts](verification-costs.json) and the linked payment reports. The default scenario fixes ETH at $1,399.855, effective gas at 0.758122594 gwei, SOL at $56 and the fee budget at $30. This reprices measured work. No live quote, public transaction or deployment is involved. Gas and signed packets are the reproducible units. USD amounts change with the assumptions.
+The [cost atlas](../map/workshop-costs.html) has 122 scenarios. Its EVM inputs come from fresh [receipts](verification-costs.json) and the linked payment reports. The default scenario fixes ETH at $1,399.855, effective gas at 0.758122594 gwei, SOL at $56 and the fee budget at $30. This reprices measured work. No live quote, public transaction or deployment is involved. Gas and signed packets are the reproducible units. USD amounts change with the assumptions.
 
 The [funded verification experiments](incremental-sharing.md) add ten cases.
 The fastest individual transfer used 58,962,985 gas in four transactions.
@@ -56,7 +56,7 @@ A useful next comparison is a genuine untrusted proof of many port authorization
 | Asynchronous Powercall through timeout | 425,607 | $0.45 | Includes registered era rotation and permissionless refund |
 | Fixed Spine tip and payout | 12,035,720 | $12.77 | Includes domain funding, PikkuFold fixture, outbox payout |
 
-The [host driver](../../dreggference/scripts/cost_host.py) checks the recipient increase and reserve decrease, the solver's escrow return net of fees, early and repeated refunds, and replay of consumed effects. The asynchronous timeout depends on era advancement. The initial rotation costs 165,738 gas including registration. A later rotation in the timeout case costs less because existing storage is overwritten. Per-scenario totals follow the state visible in the driver. Deployment and initialization are listed separately in the raw log.
+The host driver checked the recipient increase and reserve decrease, the solver's escrow return net of fees, early and repeated refunds, and replay of consumed effects. The asynchronous timeout depends on era advancement. The initial rotation costs 165,738 gas including registration. A later rotation in the timeout case costs less because existing storage is overwritten. Per-scenario totals follow the state visible in the driver. Deployment and initialization are listed separately in the raw log.
 
 For one payer, grouping 64 ETH deposits and one root publication cost **1,289,061 gas versus 6,361,147** for 64 immediate publications. Both histories ended at the identical root with the same number of leaves. That is $0.0214 per bundled note, with one-time [helper](../../dreggference/evm/test/DepositBundle.sol) deployment excluded. It does not hide deposit amounts or allow unrelated payers to debit one another.
 
@@ -80,19 +80,12 @@ The accepted Everyday80 [native SOL transfer](solana-rows.md) is a different wor
 
 ## Reproduce
 
-Run from the workshop root. The price calculation consumes saved measurements and does not start a network client. Groups include cumulative rows and nested measurements, so summing the whole catalog would double count.
+The [cost atlas](../map/workshop-costs.html) reprices the saved measurements offline. Groups include cumulative rows and nested measurements, so summing the whole catalog would double count.
 
-```sh
-python3 -B dreggference/scripts/workshop_costs.py
-python3 -B dreggference/scripts/workshop_costs.py --eth 1400 --gwei 1 --sol 56 --bid 100000 --budget 5 --json
-python3 -B dreggference/scripts/test_workshop_costs.py
-```
-
-The local EVM replay uses Foundry, emitted Lean artifacts, warm test helper bytecode and a loopback Osaka Anvil. The calculator can read its output via `--snapshot`. Use the default family order for comparable addresses and gas. A different order can change calldata zero bytes. Use `--only checks`, `--only bridge`, `--only portal`, `--only ports` or `--only funding` for an isolated run.
+The local EVM replay uses Foundry, emitted Lean artifacts and a loopback Osaka Anvil.
 
 ```sh
 export DSIG_THREADS=2 LEAN_NUM_THREADS=2
-python3 -B dreggference/scripts/cost_host.py --json /tmp/workshop-costs.json
 python3 -B dreggference/scripts/row_binary.py --factored --bits 192
 (cd dreggference/evm && forge test --offline -j2 --use 0.8.30 --match-path test/EvmShieldedSlabBench.t.sol --match-test '^test_verify_smoke_u80' -vv)
 ```

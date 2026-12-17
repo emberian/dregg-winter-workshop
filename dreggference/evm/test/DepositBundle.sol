@@ -3,7 +3,7 @@ pragma solidity ^0.8.24;
 
 import {IDreggFiVault} from "../src/DreggFiTypes.sol";
 
-/// Single-payer benchmark for scripts/deposit_gas.py. Publish every nonempty
+/// Single-payer deposit benchmark helper. Publish every nonempty
 /// payment, even a single note. No escrow, queue, or waiting for other users.
 contract DepositBundle {
     struct Item {

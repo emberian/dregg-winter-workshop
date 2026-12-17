@@ -75,7 +75,7 @@ summaries up to whole bytes.
 Every integer from −6,144 to 6,144 occurs as a row sum independently.
 Basis tokens reveal each sum. All coordinates instead distinguish every
 matrix, requiring the information of 2,048 × 6,144 trits. This uses the
-[2B dimensions](../../dreggference/scripts/inference_budget.py) before
+2B dimensions before
 [group scales, rotations and activation rounding](../../dreggference/README.md).
 A fixed linear scale can be folded into W with a new range analysis.
 Rounding at an intermediate boundary need not commute with projection.

@@ -75,17 +75,14 @@ The modeled opening alone exceeds the entire reference verifier allowance by 7,2
 From the repository root, with Foundry available, run
 
 ```sh
-python3 dreggference/scripts/deposit_gas.py --hardfork osaka --json /tmp/receipts.json
-python3 dreggference/scripts/compare_evm.py /tmp/receipts.json
 (cd dreggference/evm && forge test --offline -j2 --match-path test/DreggFiSettlementCost.t.sol -vv)
 (cd dreggference/web && DSIG_THREADS=2 node scripts/evm-check.mjs --settle)
 (cd dreggference/web && DSIG_THREADS=2 node scripts/evm-check.mjs --rfq)
 ```
 
-For offline use pass `--reference PATH` with the released JSON. See
-[the browser instructions](../web/README.md) for dependencies. The script
-compares new local measurements with published receipts. It does not rerun
-the reference contracts.
+See [the browser instructions](../web/README.md) for dependencies. The
+comparison matched new local measurements with published receipts. It did
+not rerun the reference contracts.
 
 ## What the numbers cover
 
@@ -169,8 +166,7 @@ also checks a partial claim and currently expands a single proof.
 
 ### Immediate settlement and local acceptance
 
-Run [`python3 dreggference/scripts/settlement_budget.py`](../scripts/settlement_budget.py)
-to compare two proposed services. Immediate settlement would verify a spend
+The settlement budget model compares two proposed services. Immediate settlement would verify a spend
 on Ethereum before crediting it. With local acceptance the recipient would
 verify funded ancestry and wait for Ethereum to order authenticated spend
 tags. A later checkpoint would validate the ordered transfers on chain.

@@ -15,7 +15,7 @@ The baseline is the checked-in bytecode from the [original cost run](verificatio
 
 The runtime grew from 16,740 to 24,123 bytes. That leaves 453 bytes below the 24,576-byte contract limit. Deployment gas increased from 3,653,888 to 5,241,720. The first use covers that increase in each fixture. The source and reproducer are the deliverables. The shared emitted artifacts and previous cost snapshot remain unchanged.
 
-For the [fixed bridge control](../../dreggference/scripts/cost_host.py), domain funding used 70,545 gas, tip verification with state changes used 4,035,881, and the outbox payout used 115,761. Together they cost **4,222,187 gas ($4.48)**, previously 12,035,720. The recipient gained 1.5 local ETH and the outbox liability returned to zero. The [Rust generator](../../dsig-v2/crates/dsig-lattice-pcs/examples/emit_pikkufold_keccak_kats.rs) binds the tip's digest to a lattice step with independently chosen test weights. This prices the exact bridge callback and a real fold. It neither proves execution of the stated remote lane nor authorizes an arbitrary payment, inference result or state transition. The n28 case uses a repeated tile.
+For the fixed bridge control, domain funding used 70,545 gas, tip verification with state changes used 4,035,881, and the outbox payout used 115,761. Together they cost **4,222,187 gas ($4.48)**, previously 12,035,720. The recipient gained 1.5 local ETH and the outbox liability returned to zero. The [Rust generator](../../dsig-v2/crates/dsig-lattice-pcs/examples/emit_pikkufold_keccak_kats.rs) binds the tip's digest to a lattice step with independently chosen test weights. This prices the exact bridge callback and a real fold. It neither proves execution of the stated remote lane nor authorizes an arbitrary payment, inference result or state transition. The n28 case uses a repeated tile.
 
 ## Where the gas went
 
@@ -40,10 +40,8 @@ These phase measurements compare temporary images with gas counters around the s
 
 Lean checks the angle identity, coverage up to conjugation, lane and norm bounds, and separation of the JL cache from the transcript buffer. These additions do not prove a full refinement theorem relating every emitted opcode to the cryptographic protocol. A separate kernel image exercises all 65,536 signed exponent and frequency combinations, 64 deterministic challenge trials with both verdicts, both DFT directions, mixed-sign JL values, all four core widths, sign lookup and limb boundaries. The uninstrumented images agreed on both entry points for the four proofs and rejected changed proof bytes, lengths and statements. Seven existing [Forge tests](../../dreggference/evm/test/PikkuFoldVerifier.t.sol) also passed against the new image in isolation.
 
-Run from the workshop root with warm Lean dependencies, Python, Rust-generated fixtures and Foundry installed. Both runs use temporary files and loopback Anvil only.
+The Forge tests run the emitted verifier from the workshop root:
 
 ```sh
-export DSIG_THREADS=2 LEAN_NUM_THREADS=2
-python3 -B dreggference/scripts/pikku_cost.py
-python3 -B dreggference/scripts/pikku_cost.py --profile
+(cd dreggference/evm && forge test --offline -j2 --match-path test/PikkuFoldVerifier.t.sol)
 ```

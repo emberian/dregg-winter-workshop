@@ -124,7 +124,7 @@ The benchmark JSON separates `verifierExecutionGas.test_verify_transfer`
 4,189,650 gas) and `receipts.transfer-self` (81,220 B, 4,456,311 gas).
 Quarter's [94,404-byte proposed call](../../dreggference/evm/COMPARISON.md#target-for-the-terminal-verifier)
 uses the 93,656-byte seeded proof and still lacks a complete on-chain spend verifier.
-For sizing, the [ABI model](../../dreggference/scripts/settlement_budget.py)
+For sizing, the ABI model
 uses 4 selector bytes, 352 head bytes, 32 length bytes and a 32-byte-aligned
 payload containing 352 public bytes plus the proof. The largest of the
 three Standard128 samples below needs **95,236 bytes** for the call
