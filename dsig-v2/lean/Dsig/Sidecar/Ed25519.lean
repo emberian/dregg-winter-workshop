@@ -1,4 +1,5 @@
 import Dsig.Sidecar.Bits
+import Dsig.Sidecar.LtTree
 import Dsig.Sidecar.Prime
 import Dsig.Curves.Core
 
@@ -7,8 +8,10 @@ import Dsig.Curves.Core
 
 `circuit` is one signature's verification for the prime-field sidecar prover, compiled
 (`Sidecar.compile`) from the programs the binary circuit uses (`Edwards.addProg`,
-`Ladder.ladderOps`, `Strict.eightProg`, `Strict.invProg`), plus booleanity, bit packing and
-less-than checks on committed bits. `circuit_sound`: on every input on which it holds,
+`Ladder.ladderOps`, `Strict.eightProg`, `Strict.invProg`), plus booleanity and bit packing of
+committed bits and comparisons with constants computed in the circuit's layers from the bits
+(`Dsig.Sidecar.LtTree`), with no committed witness. The 1,936 slots fit a 2,048-slot block.
+`circuit_sound`: on every input on which it holds,
 `Core.Core` holds of the committed encodings of `A` and `R`, the challenge `k` and `S`, the
 proposition `Core.core_of_circuit` derives from the binary circuit. `batch_sound` is the same for
 `n` signatures in power-of-two blocks (`stack n circuit circuit.lgStride`), each copy with its own
@@ -27,9 +30,12 @@ one.
 | `1279 .. 1532` | bits `1 .. 254` of `x_R` |
 | `1533 .. 1536` | `x_A, y_A, x_R, y_R` |
 | `1537 .. 1544` | `-A` and `B - A` in extended coordinates (`X, Y, Z, T`) |
-| `1545 .. 2060` | the ladder accumulator `Q_c` after `2 c` bit pairs, `c = 0 .. 128`, four slots each |
-| `2061 .. 2064` | `X([8] A)`, `X([8] R)` and their inverses |
-| `2065 ..` | the less-than witnesses: for `y_A, y_R, x_A, x_R < p` and `S < L`, the bits of `c - 1 - v` and a carry |
+| `1545 .. 1931` | the ladder accumulator `Q_c` after `2 c` bit pairs, `c = 0 .. 128`, its `X, Y, Z` |
+| `1932 .. 1935` | `X([8] A)`, `X([8] R)` and their inverses |
+
+`inSize = 1936`. Every ladder step starts by doubling, which reads only `X, Y, Z`
+(`Edwards.edDbl`), and the final check reads only `X, Y, Z`, so an accumulator's `T` is never
+committed: a program reads `Q_c` as `X, Y, Z, Z` (`qs`), with `Z` in the unread `T` register.
 
 `linkRange = (1, 768)`: the bits of `A_enc`, `R_enc` and `k`, which a MAC ties to the binary
 prover (which proves `k = SHA-512(R || A || M) mod L`). `pubBits` are slots `1 .. 1024`: proved
@@ -40,11 +46,11 @@ on its own, the verifier pins `A`, `R`, `k` and `S`, the whole signature, so the
 
 * every committed bit `b` satisfies `b * b = b`;
 * `y = Σ_{t < 255} 2^t enc_t` and `x = Σ_{t < 255} 2^t xbit_t` with `xbit_0 = enc_255`;
-* `v < c` for `(v, c) = (y_A, p), (y_R, p), (x_A, p), (x_R, p), (S, L)`: with `z` the committed
-  bits of `c - 1 - v` and a carry `κ`, the low and high 128-bit halves of `v + z = c - 1` hold
-  with `κ` carried (each side below `2^130`, so equality in the field is equality of integers);
+* `v < c` for `(v, c) = (y_A, p), (y_R, p), (x_A, p), (x_R, p), (S, L)`, each from the bits of
+  `v` by a comparison tree in the layers (`LtTree.cmpGadget`);
 * `(x, y)` on the curve for `A` and `R`; `-A` and `B - A` from `x_A, y_A`; `Q_0 = O`;
-* `Q_{c + 1}` is two steps of the ladder from `Q_c` (selections read the bits of `S` and `k`);
+* `Q_{c + 1}` is two steps of the ladder from `Q_c` in `X, Y, Z` (selections read the bits of `S`
+  and `k`);
 * `Q_128 = R` projectively; `X([8] A) * inv = 1`, `X([8] R) * inv = 1`.
 -/
 
@@ -75,20 +81,17 @@ def xR : Nat := 1535
 def yR : Nat := 1536
 def e2s : List Nat := [1537, 1538, 1539, 1540]
 def e3s : List Nat := [1541, 1542, 1543, 1544]
-/-- The accumulator after `2 c` bit pairs. -/
-def qs (c : Nat) : List Nat := [1545 + 4 * c, 1546 + 4 * c, 1547 + 4 * c, 1548 + 4 * c]
-def x8A : Nat := 2061
-def x8R : Nat := 2062
-def invA : Nat := 2063
-def invR : Nat := 2064
+/-- The committed `X, Y, Z` of the accumulator after `2 c` bit pairs. -/
+def acc (c : Nat) : List Nat := [1545 + 3 * c, 1546 + 3 * c, 1547 + 3 * c]
+/-- The four registers a program reads for the accumulator: `X, Y, Z`, and `Z` again in place of
+`T`, which neither a doubling nor the final check reads. -/
+def qs (c : Nat) : List Nat := acc c ++ [1547 + 3 * c]
+def x8A : Nat := 1932
+def x8R : Nat := 1933
+def invA : Nat := 1934
+def invR : Nat := 1935
 
-def ltYA : LtWit := ⟨2065, 255⟩
-def ltYR : LtWit := ⟨2321, 255⟩
-def ltXA : LtWit := ⟨2577, 255⟩
-def ltXR : LtWit := ⟨2833, 255⟩
-def ltS : LtWit := ⟨3089, 253⟩
-
-def inSize : Nat := 3343
+def inSize : Nat := 1936
 
 /-- Selections read bit `b` of word `w`: words `0 .. 3` are `S`, `4 .. 7` are `k`, as in
 `Verify.scalarBits` (other words fold onto `k`, so every selection reads a committed bit). -/
@@ -99,9 +102,7 @@ def bit (w b : Nat) : Nat := if w < 4 then 769 + 64 * w + b else 513 + 64 * ((w 
 abbrev G := Gadget p
 
 /-- Every committed bit. -/
-def bitSlots : List Nat :=
-  aSlots ++ rSlots ++ kSlots ++ sSlots ++ xaExtra ++ xrExtra ++
-    [ltYA, ltYR, ltXA, ltXR, ltS].flatMap fun z => z.zs ++ z.carries
+def bitSlots : List Nat := aSlots ++ rSlots ++ kSlots ++ sSlots ++ xaExtra ++ xrExtra
 
 /-- `(x, y)` on the curve: register 10 is `(y² - x²) - (1 + x² y² d)`. -/
 def onCurveProg : List FOp :=
@@ -123,9 +124,8 @@ def subProg : List FOp :=
 
 def subB : G := .prog e2s subProg [(23, 1541), (24, 1542), (26, 1543), (25, 1544)] []
 
-/-- `Q_0 = O`. -/
-def q0 : List G :=
-  [.lin [(1545, 1)], .lin [(1546, 1), (0, -1)], .lin [(1547, 1), (0, -1)], .lin [(1548, 1)]]
+/-- `Q_0 = O` in `X, Y, Z`. -/
+def q0 : List G := [.lin [(1545, 1)], .lin [(1546, 1), (0, -1)], .lin [(1547, 1), (0, -1)]]
 
 /-- The bit positions of segment `c`: bits `255 - 2 c` and `254 - 2 c`. -/
 def segBits (c : Nat) : List (Nat × Nat × Nat) := (scalarBits.drop (2 * c)).take 2
@@ -135,9 +135,10 @@ def segOps (c : Nat) : List FOp × List Nat :=
   let l := ladderOps [12, 13, 13, 12] [14, 15, 13, 16] [0, 1, 2, 3] [4, 5, 6, 7] [8, 9, 10, 11] (segBits c) 17
   (constOps ++ l.1, l.2)
 
-/-- Segment `c`: `Q_{c+1}` is two ladder steps from `Q_c`. -/
+/-- Segment `c`: `Q_{c+1}` is two ladder steps from `Q_c`, in `X, Y, Z` (the program's outputs
+are `X, Y, Z, T`; the zip with the three slots of `acc (c + 1)` drops `T`). -/
 def seg (c : Nat) : G :=
-  .prog (e2s ++ e3s ++ qs c) (segOps c).1 ((segOps c).2.zip (qs (c + 1))) []
+  .prog (e2s ++ e3s ++ qs c) (segOps c).1 ((segOps c).2.zip (acc (c + 1))) []
 
 /-- `Q_128 = R` projectively, over registers `0..3` `Q`, `4` `x_R`, `5` `y_R`: registers 7 and 9
 are `Q.X - x_R Q.Z` and `Q.Y - y_R Q.Z`. -/
@@ -153,16 +154,17 @@ def inv (x i : Nat) : G := .prog [x, i] Strict.invProg [] [4]
 
 def packs : List G := [pack (aSlots.take 255) yA, pack xaBits xA, pack (rSlots.take 255) yR, pack xrBits xR]
 
-def lts : List G :=
-  ltGadgets (aSlots.take 255) ltYA p ++ ltGadgets (rSlots.take 255) ltYR p ++
-  ltGadgets xaBits ltXA p ++ ltGadgets xrBits ltXR p ++ ltGadgets sSlots ltS ellNat
+/-- `y_A, y_R, x_A, x_R < p` and `S < L`, computed in the layers. -/
+def cmps : List G :=
+  [LtTree.cmpGadget (aSlots.take 255) 8 p, LtTree.cmpGadget (rSlots.take 255) 8 p,
+    LtTree.cmpGadget xaBits 8 p, LtTree.cmpGadget xrBits 8 p, LtTree.cmpGadget sSlots 8 ellNat]
 
 def points : List G := [onCurve xA yA, onCurve xR yR, negA, subB]
 
 def tail : List G := [final, eight xA yA x8A, eight xR yR x8R, inv x8A invA, inv x8R invR]
 
 def gadgets : List G :=
-  bitSlots.map Gadget.bool ++ packs ++ lts ++ points ++ q0 ++ (List.range 128).map seg ++ tail
+  bitSlots.map Gadget.bool ++ packs ++ cmps ++ points ++ q0 ++ (List.range 128).map seg ++ tail
 
 /-- **The per-signature Ed25519 circuit.** -/
 def circuit : QCircuit p := compile bit gadgets inSize (1, 768) ((List.range 1024).map (· + 1))
@@ -214,6 +216,22 @@ theorem ladder_append (E0 E1 E2 E3 : Pt) : ∀ (l1 l2 : List (Bool × Bool)) (Q 
     ladder E0 E1 E2 E3 Q (l1 ++ l2) = ladder E0 E1 E2 E3 (ladder E0 E1 E2 E3 Q l1) l2
   | [], _, _ => rfl
   | x :: l1, l2, Q => ladder_append E0 E1 E2 E3 l1 l2 _
+
+/-- Two points with the same projective `X, Y, Z` (their `T` may differ). -/
+def SameXYZ (P Q : Pt) : Prop := P.X = Q.X ∧ P.Y = Q.Y ∧ P.Z = Q.Z
+
+/-- A ladder of at least one step does not read the starting point's `T`: each step starts with
+`edDbl`, which reads only `X, Y, Z`. -/
+theorem ladder_sameXYZ (E0 E1 E2 E3 : Pt) {Q Q' : Pt} (h : SameXYZ Q Q') :
+    ∀ l : List (Bool × Bool), l ≠ [] → ladder E0 E1 E2 E3 Q l = ladder E0 E1 E2 E3 Q' l
+  | [], hl => absurd rfl hl
+  | (sb, kb) :: l, _ => by
+    obtain ⟨X, Y, Z, T⟩ := Q
+    obtain ⟨X', Y', Z', T'⟩ := Q'
+    obtain ⟨hx, hy, hz⟩ := h
+    simp only at hx hy hz
+    subst hx hy hz
+    rfl
 
 /-! ### The programs -/
 
@@ -332,7 +350,7 @@ theorem mem_bool {s : Nat} (h : s ∈ bitSlots) : Gadget.bool s ∈ gadgets := b
     (List.mem_map_of_mem h))))))
 theorem mem_packs {g : G} (h : g ∈ packs) : g ∈ gadgets := by
   unfold gadgets; simp only [List.mem_append]; exact Or.inl (Or.inl (Or.inl (Or.inl (Or.inl (Or.inr h)))))
-theorem mem_lts {g : G} (h : g ∈ lts) : g ∈ gadgets := by
+theorem mem_cmps {g : G} (h : g ∈ cmps) : g ∈ gadgets := by
   unfold gadgets; simp only [List.mem_append]; exact Or.inl (Or.inl (Or.inl (Or.inl (Or.inr h))))
 theorem mem_points {g : G} (h : g ∈ points) : g ∈ gadgets := by
   unfold gadgets; simp only [List.mem_append]; exact Or.inl (Or.inl (Or.inl (Or.inr h)))
@@ -361,17 +379,15 @@ theorem rSlots_split : rSlots = rSlots.take 255 ++ [512] := slots_split 257 255
 /-- What the committed encoding of a point establishes: the encoding decodes to the committed
 coordinates, which are on the curve. -/
 theorem decode_sound (hsel : ∀ s k, k < 64 → input (bit s k) = 0 ∨ input (bit s k) = 1)
-    (encS : List Nat) (sign : Nat) (extra : List Nat) (xs ys : Nat) (zy zx : LtWit)
+    (encS : List Nat) (sign : Nat) (extra : List Nat) (xs ys : Nat)
     (hsplit : encS = encS.take 255 ++ [sign]) (hlen : encS.length = 256) (hext : extra.length = 254)
-    (h0 : input 0 = 1)
-    (hb : Bits input (encS ++ extra)) (hzy : Bits input zy.zs) (hzx : Bits input zx.zs)
-    (hcy : Bits input zy.carries) (hcx : Bits input zx.carries) (wy : zy.width = 255) (wx : zx.width = 255)
+    (h0 : input 0 = 1) (hb : Bits input (encS ++ extra))
     (hpy : (pack (q := p) (encS.take 255) ys).Sem bit input) (hpx : (pack (q := p) (sign :: extra) xs).Sem bit input)
-    (hly : ∀ g ∈ ltGadgets (q := p) (encS.take 255) zy p, g.Sem bit input)
-    (hlx : ∀ g ∈ ltGadgets (q := p) (sign :: extra) zx p, g.Sem bit input)
+    (hly : (LtTree.cmpGadget (q := p) (encS.take 255) 8 p).Sem bit input)
+    (hlx : (LtTree.cmpGadget (q := p) (sign :: extra) 8 p).Sem bit input)
     (hon : (onCurve xs ys).Sem bit input) :
     DecodesTo (bitsVal input encS) (input xs).val (input ys).val := by
-  have hq : 2 ^ 130 < p := by decide
+  have hq : 2 ≤ p := by decide
   have hbe : Bits input encS := hb.mono fun x hx => List.mem_append_left _ hx
   have hbt : Bits input (encS.take 255) := hbe.mono fun x hx => List.mem_of_mem_take hx
   have hsg : (input sign).val ≤ 1 := hbe sign (by rw [hsplit]; simp)
@@ -381,10 +397,11 @@ theorem decode_sound (hsel : ∀ s k, k < 64 → input (bit s k) = 0 ∨ input (
     · subst e; exact hsg
     · exact hb x (List.mem_append_right _ e)
   have ltake : (encS.take 255).length = 255 := by simp [hlen]
-  have ly := lt_sound hq h0 hbt hzy hcy (by rw [ltake, LtWit.nch, wy]; decide) (by decide)
-    (by rw [LtWit.nch, wy]; decide) hly
-  have lx := lt_sound hq h0 hbx hzx hcx (by simp [hext, LtWit.nch, wx]) (by decide)
-    (by rw [LtWit.nch, wx]; decide) hlx
+  have lsx : (sign :: extra).length = 255 := by simp [hext]
+  have ly := LtTree.cmp_sound (k := 8) hq (by rw [ltake]; decide) (by rw [ltake]; decide)
+    (by rw [ltake]; decide) h0 hbt (selBool_of hsel _) hly
+  have lx := LtTree.cmp_sound (k := 8) hq (by rw [lsx]; decide) (by rw [lsx]; decide)
+    (by rw [lsx]; decide) h0 hbx (selBool_of hsel _) hlx
   have py := pack_sound hpy
   have px := pack_sound hpx
   have vy : (input ys).val = bitsVal input (encS.take 255) := by
@@ -410,13 +427,17 @@ theorem decode_sound (hsel : ∀ s k, k < 64 → input (bit s k) = 0 ∨ input (
     unfold OnCurve
     rw [ofNat_val', ofNat_val']; exact hz
 
-theorem chain (E2 E3 : Pt) (Q : Nat → Pt) (w : Nat → BitVec 64)
-    (hstep : ∀ c, c < 128 → Q (c + 1) = ladder identity Bpt E2 E3 (Q c) (bitPairs w (segBits c))) :
-    ∀ c, c ≤ 128 → Q c = ladder identity Bpt E2 E3 (Q 0) (bitPairs w (scalarBits.take (2 * c)))
-  | 0, _ => rfl
+theorem chain (E2 E3 : Pt) (Q : Nat → Pt) (w : Nat → BitVec 64) (h0 : SameXYZ (Q 0) identity)
+    (hstep : ∀ c, c < 128 → SameXYZ (Q (c + 1)) (ladder identity Bpt E2 E3 (Q c) (bitPairs w (segBits c)))) :
+    ∀ c, c ≤ 128 → SameXYZ (Q c) (ladder identity Bpt E2 E3 identity (bitPairs w (scalarBits.take (2 * c))))
+  | 0, _ => h0
   | c + 1, hc => by
-    rw [hstep c (by omega), chain E2 E3 Q w hstep c (by omega), ← ladder_append, bitPairs, bitPairs,
-      bitPairs, ← List.map_append, take_segBits]
+    have hne : bitPairs w (segBits c) ≠ [] := by
+      intro h; have := congrArg List.length h
+      simp only [bitPairs, List.length_map, segBits_length c (by omega)] at this; simp at this
+    rw [← take_segBits, bitPairs, List.map_append, ladder_append, ← bitPairs, ← bitPairs,
+      ← ladder_sameXYZ _ _ _ _ (chain E2 E3 Q w h0 hstep c (by omega)) _ hne]
+    exact hstep c (by omega)
 
 theorem strict_sound {x y x8 i : Nat} (hsel : ∀ ops, SelBool bit input ops)
     (he : (eight x y x8).Sem bit input) (hi : (inv x8 i).Sem bit input) :
@@ -446,38 +467,24 @@ theorem sound_of_idem (hidem : ∀ b : Fin p, b * b = b → b = 0 ∨ b = 1) (h 
   have hsel : ∀ s k, k < 64 → input (bit s k) = 0 ∨ input (bit s k) = 1 := fun s k hk =>
     hbF _ (by rcases bit_mem s k hk with m | m <;> simp [bitSlots, m])
   have hselb : ∀ ops, SelBool bit input ops := selBool_of hsel
-  have hz : ∀ z ∈ [ltYA, ltYR, ltXA, ltXR, ltS], Bits input z.zs ∧ Bits input z.carries := by
-    intro z hz
-    refine ⟨hbits.mono fun x hx => ?_, hbits.mono fun x hx => ?_⟩
-    · simp only [bitSlots, List.mem_append, List.mem_flatMap]
-      exact Or.inr ⟨z, hz, Or.inl hx⟩
-    · simp only [bitSlots, List.mem_append, List.mem_flatMap]
-      exact Or.inr ⟨z, hz, Or.inr hx⟩
-  have zYA := hz ltYA (by simp)
-  have zYR := hz ltYR (by simp)
-  have zXA := hz ltXA (by simp)
-  have zXR := hz ltXR (by simp)
-  have zS := hz ltS (by simp)
   -- decoding
-  have dA := decode_sound hsel aSlots 256 xaExtra xA yA ltYA ltXA aSlots_split (by simp [aSlots, slots])
+  have dA := decode_sound hsel aSlots 256 xaExtra xA yA aSlots_split (by simp [aSlots, slots])
     (by simp [xaExtra, slots]) h0 (hbits.mono fun x hx => by
-      rcases List.mem_append.1 hx with m | m <;> simp [bitSlots, m]) zYA.1 zXA.1 zYA.2 zXA.2 rfl rfl
+      rcases List.mem_append.1 hx with m | m <;> simp [bitSlots, m])
     (mem _ (mem_packs (by simp [packs]))) (mem _ (mem_packs (by simp [packs, xaBits])))
-    (fun g hg => mem g (mem_lts (by unfold lts; simp only [List.mem_append, xaBits, xrBits, hg, true_or, or_true])))
-    (fun g hg => mem g (mem_lts (by unfold lts; simp only [List.mem_append, xaBits, xrBits, hg, true_or, or_true])))
+    (mem _ (mem_cmps (by simp [cmps]))) (mem _ (mem_cmps (by simp [cmps, xaBits])))
     (mem _ (mem_points (by simp [points])))
-  have dR := decode_sound hsel rSlots 512 xrExtra xR yR ltYR ltXR rSlots_split (by simp [rSlots, slots])
+  have dR := decode_sound hsel rSlots 512 xrExtra xR yR rSlots_split (by simp [rSlots, slots])
     (by simp [xrExtra, slots]) h0 (hbits.mono fun x hx => by
-      rcases List.mem_append.1 hx with m | m <;> simp [bitSlots, m]) zYR.1 zXR.1 zYR.2 zXR.2 rfl rfl
+      rcases List.mem_append.1 hx with m | m <;> simp [bitSlots, m])
     (mem _ (mem_packs (by simp [packs]))) (mem _ (mem_packs (by simp [packs, xrBits])))
-    (fun g hg => mem g (mem_lts (by unfold lts; simp only [List.mem_append, xaBits, xrBits, hg, true_or, or_true])))
-    (fun g hg => mem g (mem_lts (by unfold lts; simp only [List.mem_append, xaBits, xrBits, hg, true_or, or_true])))
+    (mem _ (mem_cmps (by simp [cmps]))) (mem _ (mem_cmps (by simp [cmps, xrBits])))
     (mem _ (mem_points (by simp [points])))
   -- S < L
-  have hS := lt_sound (bits := sSlots) (z := ltS) (c := ellNat) (by decide) h0
-    (hbits.mono fun x hx => by simp [bitSlots, hx]) zS.1 zS.2
-    (by simp [sSlots, slots, LtWit.nch, ltS]) (by decide) (by decide)
-    (fun g hg => mem g (mem_lts (by unfold lts; simp only [List.mem_append, xaBits, xrBits, hg, true_or, or_true])))
+  have lS : sSlots.length = 256 := by simp [sSlots, slots]
+  have hS := LtTree.cmp_sound (k := 8) (c := ellNat) (by decide) (by rw [lS]; decide) (by rw [lS]; decide)
+    (by rw [lS]; decide) h0 (hbits.mono fun x hx => by simp [bitSlots, hx]) (hselb _)
+    (mem _ (mem_cmps (by simp [cmps])))
   -- the table points
   have hE2 : slotPt input e2s = negAff (input xA) (input yA) := by
     have hn := (mem negA (mem_points (by simp [points])) (hselb _)).1
@@ -500,51 +507,53 @@ theorem sound_of_idem (hidem : ∀ b : Fin p, b * b = b → b = 0 ∨ b = 1) (h 
     simp only [a, b, c, d] at e
     simp only [slotPt, e2s, e3s, List.getD_cons_zero, List.getD_cons_succ]
     exact e
-  have hQ0 : slotPt input (qs 0) = identity := by
+  have hQ0 : SameXYZ (slotPt input (qs 0)) identity := by
     have a := mem (.lin [(1545, 1)]) (mem_q0 (by simp [q0]))
     have b := mem (.lin [(1546, 1), (0, -1)]) (mem_q0 (by simp [q0]))
     have c := mem (.lin [(1547, 1), (0, -1)]) (mem_q0 (by simp [q0]))
-    have d := mem (.lin [(1548, 1)]) (mem_q0 (by simp [q0]))
-    simp only [Gadget.Sem, linSum, h0] at a b c d
-    simp only [slotPt, qs, identity, List.getD_cons_zero, List.getD_cons_succ]
-    rw [lin_zero a, lin_one b, lin_one c, lin_zero d]
+    simp only [Gadget.Sem, linSum, h0] at a b c
+    simp only [SameXYZ, slotPt, qs, acc, identity, List.cons_append, List.nil_append, List.getD_cons_zero,
+      List.getD_cons_succ]
+    exact ⟨lin_zero a, lin_one b, lin_one c⟩
   -- the ladder
-  have hstep : ∀ c, c < 128 → slotPt input (qs (c + 1)) =
-      ladder identity Bpt (slotPt input e2s) (slotPt input e3s) (slotPt input (qs c)) (bitPairs (wOf bit input) (segBits c)) := by
+  have hstep : ∀ c, c < 128 → SameXYZ (slotPt input (qs (c + 1)))
+      (ladder identity Bpt (slotPt input e2s) (slotPt input e3s) (slotPt input (qs c)) (bitPairs (wOf bit input) (segBits c))) := by
     intro c hc
     have hn := (mem (seg c) (mem_seg hc) (hselb _)).1
     simp only [seg, segOps_out c hc] at hn
-    have a := hn (103, 1545 + 4 * (c + 1)) (by simp [qs])
-    have b := hn (104, 1546 + 4 * (c + 1)) (by simp [qs])
-    have cc := hn (106, 1547 + 4 * (c + 1)) (by simp [qs])
-    have d := hn (105, 1548 + 4 * (c + 1)) (by simp [qs])
+    have a := hn (103, 1545 + 3 * (c + 1)) (by simp [acc])
+    have b := hn (104, 1546 + 3 * (c + 1)) (by simp [acc])
+    have cc := hn (106, 1547 + 3 * (c + 1)) (by simp [acc])
     have e := seg_eval (wOf bit input) c hc (slotPt input e2s) (slotPt input e3s) (slotPt input (qs c))
     have hins : (e2s ++ e3s ++ qs c).map input =
         (slotPt input e2s).toList ++ (slotPt input e3s).toList ++ (slotPt input (qs c)).toList := by
-      simp [slotPt, e2s, e3s, qs, Pt.toList]
-    simp only [hins] at a b cc d
-    simp only [a, b, cc, d] at e
-    simp only [slotPt, qs, List.getD_cons_zero, List.getD_cons_succ]
-    exact e
-  have hlad := chain _ _ (fun c => slotPt input (qs c)) (wOf bit input) hstep 128 (Nat.le_refl _)
-  rw [hQ0, show 2 * 128 = scalarBits.length by rw [scalarBits_length], List.take_length,
+      simp [slotPt, e2s, e3s, qs, acc, Pt.toList]
+    simp only [hins] at a b cc
+    simp only [a, b, cc] at e
+    rw [← e]
+    simp only [SameXYZ, slotPt, qs, acc, List.cons_append, List.nil_append, List.getD_cons_zero,
+      List.getD_cons_succ]
+    exact ⟨trivial, trivial, trivial⟩
+  have hlad := chain _ _ (fun c => slotPt input (qs c)) (wOf bit input) hQ0 hstep 128 (Nat.le_refl _)
+  rw [show 2 * 128 = scalarBits.length by rw [scalarBits_length], List.take_length,
     bitPairs_eq (hbits.mono fun x hx => by
       rcases List.mem_append.1 hx with m | m <;> simp [bitSlots, m]), hE3, hE2] at hlad
   -- Q_128 = R
   have hfin := (mem final (mem_tail (by simp [tail])) (hselb _)).2
   have f7 := hfin 7 (by simp [final])
   have f9 := hfin 9 (by simp [final])
-  simp only [qs, List.map_cons, List.map_append, List.map_nil, List.cons_append, List.nil_append] at f7 f9
-  obtain ⟨g7, g9⟩ := finalProg_eval (wOf bit input) (input (1545 + 4 * 128)) (input (1546 + 4 * 128))
-    (input (1547 + 4 * 128)) (input (1548 + 4 * 128)) (input xR) (input yR)
+  simp only [qs, acc, List.map_cons, List.map_append, List.map_nil, List.cons_append, List.nil_append] at f7 f9
+  obtain ⟨g7, g9⟩ := finalProg_eval (wOf bit input) (input (1545 + 3 * 128)) (input (1546 + 3 * 128))
+    (input (1547 + 3 * 128)) (input (1547 + 3 * 128)) (input xR) (input yR)
   rw [g7] at f7; rw [g9] at f9
-  have hQ : slotPt input (qs 128) = ⟨input (1545 + 4 * 128), input (1546 + 4 * 128),
-      input (1547 + 4 * 128), input (1548 + 4 * 128)⟩ := rfl
+  have hQ : slotPt input (qs 128) = ⟨input (1545 + 3 * 128), input (1546 + 3 * 128),
+      input (1547 + 3 * 128), input (1547 + 3 * 128)⟩ := rfl
   rw [hQ] at hlad
+  obtain ⟨lX, lY, lZ⟩ := hlad
   -- assemble
   refine ⟨(input xA).val, (input yA).val, (input xR).val, (input yR).val, dA, dR, hS, ?_, ?_, ?_, ?_⟩
-  · simp only [ofNat_val', ladderOf]; rw [← hlad]; exact f7
-  · simp only [ofNat_val', ladderOf]; rw [← hlad]; exact f9
+  · simp only [ofNat_val', ladderOf]; rw [← lX, ← lZ]; exact f7
+  · simp only [ofNat_val', ladderOf]; rw [← lY, ← lZ]; exact f9
   · simp only [ofNat_val']
     exact strict_sound hselb (mem (eight xA yA x8A) (mem_tail (by simp [tail])))
       (mem (inv x8A invA) (mem_tail (by simp [tail])))
@@ -610,11 +619,13 @@ end Main
 def artifact : ByteArray := encode circuit
 
 #guard circuit.layers.length == 8
+#guard circuit.layers.map (fun l => l.wires.length) == [4502, 2576, 1744, 1584, 1504, 1454, 922, 1]
 #guard circuit.stride 0 == inSize
-#guard circuit.lgStride 0 == 12
+#guard inSize == 1936
+#guard circuit.lgStride 0 == 11
 #guard decide circuit.WF
-#guard artifact.size == 1494556
-#guard fnv1a64 artifact == 13516971560369059879
+#guard artifact.size == 1468664
+#guard fnv1a64 artifact == 7442926522887037539
 
 
 end Dsig.Sidecar.Ed25519

@@ -397,13 +397,13 @@ theorem sound (h : (circuit I).Holds input) :
   have hw : ∀ g, g ∈ cmps I → g.Sem (bit I) input := fun g hg => mem g (mem_cmps I hg)
   have hpb : p < 2 ^ qxSlots.length := by simpa [qxSlots, slots] using I.small
   have hnb : I.C.n < 2 ^ (rSlots I).length := by simpa [rSlots, slots] using Nat.lt_trans I.n_lt I.small
-  have lQx := LtTree.cmp_sound (k := 8) h2 (by simp [qxSlots, slots]) hpb h0 bQx (hselb _)
-    (hw _ (by simp [cmps]))
-  have lQy := LtTree.cmp_sound (k := 8) h2 (by simp [qySlots, slots])
+  have lQx := LtTree.cmp_sound (k := 8) h2 (by simp [qxSlots, slots]) (by simp [qxSlots, slots]) hpb h0
+    bQx (hselb _) (hw _ (by simp [cmps]))
+  have lQy := LtTree.cmp_sound (k := 8) h2 (by simp [qySlots, slots]) (by simp [qySlots, slots])
     (by simpa [qySlots, slots] using I.small) h0 bQy (hselb _) (hw _ (by simp [cmps]))
-  have lR := LtTree.cmp_sound (k := 8) h2 (by simp [rSlots, slots]) hnb h0 bR (hselb _)
-    (hw _ (by simp [cmps]))
-  have lS := LtTree.cmp_sound (k := 8) h2 (by simp [sSlots, slots])
+  have lR := LtTree.cmp_sound (k := 8) h2 (by simp [rSlots, slots]) (by simp [rSlots, slots]) hnb h0 bR
+    (hselb _) (hw _ (by simp [cmps]))
+  have lS := LtTree.cmp_sound (k := 8) h2 (by simp [sSlots, slots]) (by simp [sSlots, slots])
     (by simpa [sSlots, slots] using Nat.lt_trans I.n_lt I.small) h0 bS (hselb _) (hw _ (by simp [cmps]))
   -- `y_R`, and its bits if committed
   obtain ⟨y, vY, lY, hyB⟩ : ∃ y, (input (yR I)).val = y ∧ y < p ∧
@@ -413,8 +413,8 @@ theorem sound (h : (circuit I).Holds input) :
     · have bY : Bits input (yBits I) := hcore _ fun x hx => by simp [bitSlots, hx]
       have hlen : (yBits I).length = 2 ^ 8 := by
         simp only [yBits, I.y_len hc]
-      have lY := LtTree.cmp_sound (k := 8) h2 hlen (by rw [hlen]; exact I.small) h0 bY (hselb _)
-        (hw _ (by simp [cmps, hc]))
+      have lY := LtTree.cmp_sound (k := 8) h2 (by rw [hlen]; decide) (Nat.le_of_eq hlen)
+        (by rw [hlen]; exact I.small) h0 bY (hselb _) (hw _ (by simp [cmps, hc]))
       have pY := pack_sound (hpk _ (by simp [packs, hc]) : (pack (q := p) (yBits I) (yR I)).Sem (bit I) input)
       refine ⟨_, rfl, (input (yR I)).isLt, fun _ => ?_⟩
       rw [pY, Fin.val_ofNat, Nat.mod_eq_of_lt lY]

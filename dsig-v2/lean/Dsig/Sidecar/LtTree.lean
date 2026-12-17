@@ -3,14 +3,16 @@ import Dsig.Sidecar.Bits
 /-!
 # `Dsig.Sidecar.LtTree` — `x < c` for committed bits, computed in the circuit's layers
 
-`cmpGadget bits k c` checks that the integer of the `2^k` committed bits `bits` (least
-significant first) is below the constant `c`, with no committed witness: per bit `x_i` the pair
+`cmpGadget bits k c` checks that the integer of the committed bits `bits` (least significant
+first, at most `2^k` of them) is below the constant `c`, with no committed witness: per bit
+`x_i` the pair
 
   `(lt_i, eq_i) = (c_i (1 - x_i), c_i x_i + (1 - c_i)(1 - x_i))`
 
 is linear in the bit (`leaf`), pairs combine most significant first by
 `(lt, eq) · (lt', eq') = (lt + eq lt', eq eq')` (`comb`, associative with unit `(0, 1)`), a
-binary tree of depth `k` over the leaves (`pairUp`, `k` times) gives `(x < c, x = c)` as `0/1`,
+binary tree of depth `k` over the leaves (`pairUp`, `k` times; an odd one out of a level
+passes up unchanged) gives `(x < c, x = c)` as `0/1`,
 and the gadget asserts `lt = 1` (the root register equals slot `0`, the one). Each level of the
 tree is one multiplication deep, so the compiler places the root `k - 1` heights above the bits.
 
@@ -75,9 +77,11 @@ theorem prodC_iter : ∀ (k : Nat) (l : List (Fin q × Fin q)), prodC (iter k l)
   | 0, _ => rfl
   | k + 1, l => by rw [iter, prodC_iter k, prodC_pairUp]
 
-theorem iter_length : ∀ (k : Nat) (l : List (Fin q × Fin q)), l.length = 2 ^ k → (iter k l).length = 1
-  | 0, _, h => h
-  | k + 1, l, h => iter_length k _ (by rw [pairUp_length, h, Nat.pow_succ]; omega)
+theorem iter_length : ∀ (k : Nat) (l : List (Fin q × Fin q)), 0 < l.length → l.length ≤ 2 ^ k →
+    (iter k l).length = 1
+  | 0, l, h0, h => by simp only [iter]; simp only [Nat.pow_zero] at h; omega
+  | k + 1, l, h0, h => iter_length k _ (by rw [pairUp_length]; omega)
+      (by rw [pairUp_length]; rw [Nat.pow_succ] at h; omega)
 
 /-! ## The leaves and what the tree computes -/
 
@@ -342,8 +346,8 @@ def cmpProg (n k c : Nat) : List FOp × Nat :=
   let T := treeOps k L.2 (n + 2 + n)
   ([.const 0, .const 1] ++ L.1 ++ T.1, (T.2.headD (0, 0)).1)
 
-/-- **`bitsVal bits < c`**, for `2^k` committed bits, computed in the circuit's layers: the root
-of the comparison tree equals slot `0`, the one. -/
+/-- **`bitsVal bits < c`**, for at most `2^k` committed bits, computed in the circuit's layers:
+the root of the comparison tree equals slot `0`, the one. -/
 def cmpGadget (bits : List Nat) (k c : Nat) : Gadget q :=
   .prog bits (cmpProg bits.length k c).1 [((cmpProg bits.length k c).2, 0)] []
 
@@ -352,15 +356,17 @@ theorem natVal_map (input : Nat → Fin q) : ∀ bits : List Nat, natVal (bits.m
   | [] => rfl
   | s :: ss => by simp only [List.map_cons, natVal, bitsVal, natVal_map input ss]
 
-/-- **Soundness of the comparison gadget.** If the `2^k` slots `bits` hold bits, `c < 2^(2^k)`,
-slot `0` is one and the gadget holds, then the integer of the bits is below `c`. -/
+/-- **Soundness of the comparison gadget.** If the slots `bits`, at least one and at most `2^k`,
+hold bits, `c < 2^|bits|`, slot `0` is one and the gadget holds, then the integer of the bits is
+below `c`. -/
 theorem cmp_sound {bit : Nat → Nat → Nat} {input : Nat → Fin q} {bits : List Nat} {k c : Nat}
-    (hq : 2 ≤ q) (hlen : bits.length = 2 ^ k) (hc : c < 2 ^ bits.length) (h0 : input 0 = 1)
+    (hq : 2 ≤ q) (hpos : 0 < bits.length) (hlen : bits.length ≤ 2 ^ k) (hc : c < 2 ^ bits.length)
+    (h0 : input 0 = 1)
     (hb : Bits input bits) (hsel : SelBool bit input (cmpProg bits.length k c).1)
     (h : (cmpGadget bits k c).Sem bit input) : bitsVal input bits < c := by
   have e := (h hsel).1 _ (List.mem_singleton_self _)
   simp only [h0] at e
-  generalize hn : bits.length = n at hlen hc e
+  generalize hn : bits.length = n at hpos hlen hc e
   -- the constants
   generalize hV : bits.map input = V
   have lV : V.length = n := by rw [← hV, List.length_map, hn]
@@ -389,13 +395,13 @@ theorem cmp_sound {bit : Nat → Nat → Nat} {input : Nat → Fin q} {bits : Li
     (fun pr hpr => by rw [l1]; have := l2 pr hpr; omega)
   rw [l1, l3, List.length_range] at t
   generalize hT : treeOps k (leafOps n (n + 1) c (List.range n) (n + 2)).2 (n + 2 + n) = T at t
-  have hlv : (leaves c V).length = 2 ^ k := by
+  have hlv : (leaves c V).length = n := by
     have : ∀ (c : Nat) (xs : List (Fin q)), (leaves c xs).length = xs.length := by
       intro c xs; induction xs generalizing c with
       | nil => rfl
       | cons x xs ih => simp [leaves, ih]
-    rw [this, lV, hlen]
-  have h1 := iter_length k _ hlv
+    rw [this, lV]
+  have h1 := iter_length k _ (by rw [hlv]; exact hpos) (by rw [hlv]; exact hlen)
   rw [← t] at h1
   simp only [rdPairs, List.length_map] at h1
   match hT2 : T.2, h1 with

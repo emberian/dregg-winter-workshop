@@ -9,7 +9,7 @@ every signature of captured blocks, `emitWire`): writes the prime-field sidecar 
 `Dsig.Sidecar.QuadCircuit`) that `dsig-v2/crates/dsig-sidecar` loads, by default into
 `../crates/dsig-sidecar/circuits`. Each circuit's length and FNV-1a digest are pinned by
 `#guard`s next to its definition. `ed25519_tv1.wit` is the input vector of RFC 8032's first test
-vector (3343 field elements, 32 little-endian bytes each), on which the circuit holds;
+vector (1936 field elements, 32 little-endian bytes each), on which the circuit holds;
 `ed25519_vectors.wit` the input vectors of that test, a Solana mainnet transaction signature and
 RFC 8032 `TEST SHA(abc)`, one after another. `secp256k1_ecdsa.qcir` is the secp256k1 ECDSA and
 key-recovery circuit (`Dsig.Sidecar.Secp256k1`), `secp256k1_eip155.wit` its input vector for

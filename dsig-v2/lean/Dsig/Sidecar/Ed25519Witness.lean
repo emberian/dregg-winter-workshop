@@ -5,7 +5,7 @@ import Dsig.Curves.Spec
 /-!
 # `Dsig.Sidecar.Ed25519Witness` — the input vector of `Ed25519.circuit` for a signature
 
-`witness msg key sig` fills the 3343 input slots of `Ed25519.circuit` for a signature, following
+`witness msg key sig` fills the 1936 input slots of `Ed25519.circuit` for a signature, following
 the layout in `Dsig.Sidecar.Ed25519` with the same formulas (`Edwards.edAdd`, `Edwards.edDbl`,
 `Ladder.ladder` over `Core.scalarPairs`, `Strict.times8`), and `checksVanish` (`Dsig.Sidecar.Eval`)
 evaluates the circuit layer by layer on arrays. The `#guard` below shows the circuit holds on the witness of
@@ -70,16 +70,11 @@ def witness (msg key sig : List UInt8) : Option (Array (Fin p)) := do
   let a := putPt (putPt a 1537 e2) 1541 e3
   let pairs := scalarPairs s k
   let (a, _) := (List.range 129).foldl (fun (acc : Array (Fin p) × Pt) c =>
-    let a := putPt acc.1 (1545 + 4 * c) acc.2
+    let a := ((acc.1.set! (1545 + 3 * c) acc.2.X).set! (1546 + 3 * c) acc.2.Y).set! (1547 + 3 * c) acc.2.Z
     (a, ladder identity Bpt e2 e3 acc.2 ((pairs.drop (2 * c)).take 2))) (a, identity)
   let x8a := (Strict.times8 (Strict.aff (ofN xa) (ofN ya))).X
   let x8r := (Strict.times8 (Strict.aff (ofN xr) (ofN yr))).X
   let a := ((a.set! x8A x8a).set! x8R x8r |>.set! invA (finv x8a)).set! invR (finv x8r)
-  let a := putLt a ltYA ya p
-  let a := putLt a ltYR yr p
-  let a := putLt a ltXA xa p
-  let a := putLt a ltXR xr p
-  let a := putLt a ltS s ModL.ellNat
   return a
 
 /-- RFC 8032 section 7.1, test 1 (empty message). -/

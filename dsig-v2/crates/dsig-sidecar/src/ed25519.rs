@@ -20,11 +20,11 @@ use crate::field::{PrimeField, Scalar};
 use crate::fields::Fp25519;
 use crate::sidecar::{Sidecar, SidecarError};
 
-/// The circuit, `QCR1` bytes (FNV-1a-64 13516971560369059879, pinned by `#guard` in Lean).
+/// The circuit, `QCR1` bytes (FNV-1a-64 7442926522887037539, pinned by `#guard` in Lean).
 pub const ED25519_QCIR: &[u8] = include_bytes!("../circuits/ed25519.qcir");
 
 /// Input slots of one signature, the one included.
-pub const IN_SIZE: usize = 3343;
+pub const IN_SIZE: usize = 1936;
 
 /// Public bits per signature: `A_enc`, `R_enc`, `k`, `S`.
 pub const PUBLIC_BITS: usize = 1024;
