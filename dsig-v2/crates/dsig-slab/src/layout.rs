@@ -607,11 +607,6 @@ impl Layout {
         out
     }
 
-    /// What the compiled claim-batch weight reads of the layout ([`shape_words_of`]).
-    pub fn shape_words(&self) -> Vec<u64> {
-        shape_words_of(self.is_tiled(), self.bit_vars, self.committed_vars, &self.segments, &self.parts, &self.pieces, &self.piece_range)
-    }
-
     /// The terms of the claim `P~(z) = v` on the committed table (`z` a logical table point):
     /// `P~(z) = sum_k coef_k W~(z_k)`. With no axis cut, the claim itself.
     pub fn terms(&self, z: &[BinExt]) -> Vec<Term> {
@@ -1105,13 +1100,6 @@ impl ReservedLayout {
             .fold(0usize, |m, idx| m | idx)
     }
 
-    /// What the compiled claim-batch weight reads of the placement ([`shape_words_of`]): always
-    /// tiled, its claims' terms being the placed pieces.
-    pub fn shape_words(&self) -> Vec<u64> {
-        let l = &self.logical;
-        shape_words_of(true, l.bit_vars, self.committed_vars, &l.segments, &l.parts, &self.pieces, &self.piece_range)
-    }
-
     /// Write all placed pieces of `logical` (`logical.len() == logical().words()`) and all
     /// `bank_values` (`5 * bank_values.len() == bank_words()`) into `out` (table-index order,
     /// `out.len() == committed_words()`), leaving every reserved block untouched.
@@ -1178,6 +1166,12 @@ impl ClaimView for ReservedLayout {
     fn terms(&self, z: &[BinExt]) -> Vec<Term> {
         assert_eq!(z.len(), self.logical.bit_vars, "a logical table point");
         terms_of(&self.logical.segments, &self.logical.parts, &self.pieces, &self.piece_range, self.committed_vars, z)
+    }
+
+    /// Always tiled: its claims' terms are the placed pieces ([`shape_words_of`]).
+    fn shape_words(&self) -> Vec<u64> {
+        let l = &self.logical;
+        shape_words_of(true, l.bit_vars, self.committed_vars, &l.segments, &l.parts, &self.pieces, &self.piece_range)
     }
 }
 
@@ -1249,6 +1243,11 @@ impl ClaimView for Layout {
 
     fn terms(&self, z: &[BinExt]) -> Vec<Term> {
         Layout::terms(self, z)
+    }
+
+    /// [`shape_words_of`] of the layout.
+    fn shape_words(&self) -> Vec<u64> {
+        shape_words_of(self.is_tiled(), self.bit_vars, self.committed_vars, &self.segments, &self.parts, &self.pieces, &self.piece_range)
     }
 }
 

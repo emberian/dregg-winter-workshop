@@ -2,8 +2,8 @@
 //! (`dsig-v2/lean/Dsig/Verifier/ClaimBatchC.lean`, linked by `build.rs`) over a
 //! [`crate::lean_arena::Arena`], whose module documentation states what its operations must do.
 //!
-//! The words are a layout's (`Layout::shape_words`, `ReservedLayout::shape_words`,
-//! `Identity::shape_words`). For words the code accepts (`cb_words_ok`),
+//! The words are a claim view's (`ClaimView::shape_words` of `Layout`, `ReservedLayout` and
+//! `Identity`). For words the code accepts (`cb_words_ok`),
 //! `Dsig.Verifier.ClaimBatchCSound.batchWeight_eq` proves that it computes
 //! `ClaimBatchSpec.Shape.batchWeight` of the layout the words decode to, `Σ_i γ^i t_i` with `t_i`
 //! claim `i`'s terms (`Layout::terms`) weighed at the committed point, and
@@ -89,7 +89,7 @@ mod tests {
         BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())))
     }
 
-    /// `Σ_i γ^i Σ_k term_ik.weight_at(rho)`: the weight the Rust verifier computes.
+    /// `Σ_i γ^i Σ_k term_ik.weight_at(rho)`: the batch weight from the layout's terms.
     fn terms_weight<V: ClaimView + ?Sized>(view: &V, rho: &[BinExt], gamma: BinExt, points: &[Vec<BinExt>]) -> BinExt {
         let mut pw = BinExt::ONE;
         let mut acc = BinExt::ZERO;

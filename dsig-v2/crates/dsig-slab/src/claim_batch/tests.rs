@@ -1,5 +1,5 @@
 use dsig_binfield::GF2_64;
-use dsig_binfield::poly::{eq_at_index, fold, mle_eval_bits};
+use dsig_binfield::poly::{eq_at_index, eq_eval, fold, mle_eval_bits};
 
 use super::*;
 use crate::layout::{Axis, Layout, SegId};
@@ -47,12 +47,14 @@ fn lifted_claims_on(words: &[u64], n: usize, subs: &[(usize, usize)]) -> Vec<Bin
 fn dense_reference<V: ClaimView>(view: &V, words: &[u64], claims: &[BinClaim], t: &mut BinTranscript) -> (ClaimBatchProof, Vec<BinExt>) {
     let n = claims[0].0.len();
     let nc = view.committed_vars();
-    let gammas = bind_claims(t, n, claims);
+    let gammas = powers(bind_claims(t, n, claims), claims.len());
     let mut w = vec![BinExt::ZERO; 1 << nc];
-    for term in expand(view, claims, &gammas).unwrap() {
-        let lane = lane_table(&term.lane);
-        for (x, slot) in w.iter_mut().enumerate() {
-            *slot ^= term.coef * lane[x & 63] * eq_at_index(&term.point, x >> 6);
+    for ((z, _), g) in claims.iter().zip(&gammas) {
+        for term in view.terms(z) {
+            let lane = lane_table(&term.lane);
+            for (x, slot) in w.iter_mut().enumerate() {
+                *slot ^= *g * term.coef * lane[x & 63] * eq_at_index(&term.point, x >> 6);
+            }
         }
     }
     let mut m: Vec<BinExt> = (0..1usize << nc).map(|i| BinExt::from_bit((words[i >> 6] >> (i & 63)) & 1 == 1)).collect();
@@ -172,10 +174,10 @@ fn claims_on_a_tiled_view_reduce_to_the_committed_table() {
         verify_claim_batch_in(&layout, &bad, &forged, &mut BinTranscript::new(b"claim-batch-test")),
         Err(ClaimBatchError::FinalCheck)
     );
-    // The view's coefficients matter: dropping them (every coefficient one) refuses the honest
-    // proof.
-    struct Dropped<'a>(&'a Layout);
-    impl ClaimView for Dropped<'_> {
+    // The verifier weighs the claims by the view's words: with the layout's first two pieces read
+    // at each other's selectors, the honest proof is refused.
+    struct Moved<'a>(&'a Layout, Vec<u64>);
+    impl ClaimView for Moved<'_> {
         fn claim_vars(&self) -> usize {
             self.0.bit_vars()
         }
@@ -183,11 +185,18 @@ fn claims_on_a_tiled_view_reduce_to_the_committed_table() {
             self.0.committed_vars()
         }
         fn terms(&self, z: &[BinExt]) -> Vec<Term> {
-            self.0.terms(z).into_iter().map(|t| Term { coef: BinExt::ONE, ..t }).collect()
+            self.0.terms(z)
+        }
+        fn shape_words(&self) -> Vec<u64> {
+            self.1.clone()
         }
     }
+    let mut moved = layout.shape_words();
+    let first_piece = 6 + 4 * moved[3] as usize;
+    assert!(moved[4] >= 2 && moved[first_piece] != moved[first_piece + 3], "two pieces at different selectors");
+    moved.swap(first_piece, first_piece + 3);
     assert_eq!(
-        verify_claim_batch_in(&Dropped(&layout), &claims, &proof, &mut BinTranscript::new(b"claim-batch-test")),
+        verify_claim_batch_in(&Moved(&layout, moved), &claims, &proof, &mut BinTranscript::new(b"claim-batch-test")),
         Err(ClaimBatchError::FinalCheck)
     );
     // The wrong table size is a shape error.
@@ -198,8 +207,9 @@ fn claims_on_a_tiled_view_reduce_to_the_committed_table() {
 }
 
 /// Terms with lane pairs other than `eq`'s: `(1, X^(2^j))` weighs bit `u` of a word by `X^u`, so
-/// the term is the word table's `GF(2^64)` values at a word point. The batch proves such claims
-/// unchanged.
+/// the term is the word table's `GF(2^64)` values at a word point. The batch's prover handles such
+/// claims unchanged; its verifier weighs a batch by a layout's words (`ClaimView::shape_words`),
+/// which a word view is not.
 #[test]
 fn word_view_terms_batch_like_bit_claims() {
     struct WordView {
@@ -221,6 +231,9 @@ fn word_view_terms_batch_like_bit_claims() {
                 p
             });
             vec![Term { coef: BinExt::ONE, lane, point: z[LANE_VARS..].to_vec() }, Term::eq(z[0], z)]
+        }
+        fn shape_words(&self) -> Vec<u64> {
+            unreachable!("a word view is proved here, not verified: its terms are not a layout's")
         }
     }
     let n = 12;
@@ -253,13 +266,6 @@ fn word_view_terms_batch_like_bit_claims() {
     let (reference, ref_point) = dense_reference(&view, &words, &claims, &mut BinTranscript::new(b"claim-batch-test"));
     assert_eq!((&proof, &point), (&reference, &ref_point));
     assert_eq!(proof.value, mle_eval_bits(&words, &point));
-    verify_claim_batch_in(&view, &claims, &proof, &mut BinTranscript::new(b"claim-batch-test")).unwrap();
-    let mut bad = claims.clone();
-    bad[2].1 ^= view.x;
-    assert_eq!(
-        verify_claim_batch_in(&view, &bad, &proof, &mut BinTranscript::new(b"claim-batch-test")),
-        Err(ClaimBatchError::FinalCheck)
-    );
 }
 
 /// Each lie is told in the statement; the honest proof, and a proof made for the lie, are both
@@ -284,7 +290,7 @@ fn false_moved_and_dropped_claims_are_rejected() {
         assert_eq!(check(&bad, &forged), Err(ClaimBatchError::FinalCheck));
         // The forger's only way through the final check is a value that is not the table's.
         let mut lying = forged.clone();
-        let coef = bind_claims(&mut BinTranscript::new(b"claim-batch-test"), n, &bad);
+        let coef = powers(bind_claims(&mut BinTranscript::new(b"claim-batch-test"), n, &bad), bad.len());
         let w_at = bad.iter().zip(&coef).fold(BinExt::ZERO, |acc, ((z, _), c)| acc ^ (*c * eq_eval(z, &point)));
         let mut running = bad.iter().zip(&coef).fold(BinExt::ZERO, |acc, ((_, v), c)| acc ^ (*c * *v));
         let mut tt = BinTranscript::new(b"claim-batch-test");
@@ -346,8 +352,8 @@ fn values_that_cancel_under_an_unbound_gamma_are_rejected() {
     let words = table(n, 78);
     let claims = claims_on(&words, n, 3);
     let (proof, _) = prove_claim_batch(&words, &claims, &mut BinTranscript::new(b"claim-batch-test")).unwrap();
-    let coef = bind_claims(&mut BinTranscript::new(b"claim-batch-test"), n, &claims);
-    let gamma = coef[1];
+    let gamma = bind_claims(&mut BinTranscript::new(b"claim-batch-test"), n, &claims);
+    let coef = powers(gamma, claims.len());
     let d = claims[2].1 ^ BinExt::ONE;
     assert_ne!(d, BinExt::ZERO);
     let mut bad = claims.clone();
@@ -356,7 +362,7 @@ fn values_that_cancel_under_an_unbound_gamma_are_rejected() {
     let sum = |cs: &[BinClaim]| cs.iter().zip(&coef).fold(BinExt::ZERO, |acc, ((_, v), c)| acc ^ (*c * *v));
     assert_eq!(sum(&bad), sum(&claims));
     assert!(bad[0].1 != claims[0].1 && bad[1].1 != claims[1].1);
-    assert_ne!(bind_claims(&mut BinTranscript::new(b"claim-batch-test"), n, &bad), coef);
+    assert_ne!(bind_claims(&mut BinTranscript::new(b"claim-batch-test"), n, &bad), gamma);
     assert_eq!(check(&bad, &proof), Err(ClaimBatchError::FinalCheck));
 }
 
