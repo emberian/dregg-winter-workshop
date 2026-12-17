@@ -34,10 +34,13 @@ have one hash.
 
 So one proof of this book says of each call what the call's own book says of it (`callBook`'s
 `call_body`: both directions' records opened, the request checked against its layout, the response
-read with its reveals, `CallSound.CallFacts`), with the calls' roots in order under one root. What it leaves to the verifier, outside the proof: each call's root is the
-one of its signed statement, records and template (as for one call), the statements are chained
-(`Run.Transcript.Chained`, a check on the public statements), and a carry's two commitments are
-equal (`Run.CarryOk`, a check on the public templates and reveals). -/
+read with its reveals, `CallSound.CallFacts`), with the calls' roots in order under one root.
+`RunSound.runBook_sound` states it for the book's contract table under the relation
+`trace_sound_real` exports, and `RunSound.run_sealed` turns it into the sealed-run relation. What
+it leaves to the verifier, outside the proof: each call's root is the one of its signed statement,
+records and template (as for one call), the statements are chained (`Run.Transcript.Chained`, a
+check on the public statements), and a carry's two commitments are equal (`Run.CarryOk`, a check
+on the public templates and reveals). -/
 
 namespace PanZk.WitnessedCall.Run
 
@@ -446,39 +449,6 @@ theorem callsAt_length (Call : RegionContract) (mem : Heap) : ∀ (p : BitVec 64
 
 theorem callBook_length : callBook.srcs.length = 42 := by decide +kernel
 
-/-- **The run book from its regions.** For a contract table `C` over `runBook` that gives
-`run_step` and `run_root` their contracts over `Call`, the contract of the call entry: every
-status-0 run of the entry `run_root` satisfies `rootC H Call`. `step_satisfies` and
-`root_satisfies` supply the two run regions. The hypotheses are discharged outside this file:
-`hcall` by the theorems of the call book's own regions (the record regions in `RecordKdf`,
-`RecordRoot`, `RecordChain`, `RecordStream`, the text and request regions in `TextRegions` and
-`RequestRegions`, the value commitment in `ValueCommit`, each stated for any table that agrees
-with theirs on the ids it calls; `call_body`'s in `CallSound`; `RunSound` assembles them), and
-`hanch` by evaluating `checkBookAnchors runBook 43`, which the emitter (`emitRunBook`) does
-before it writes the book. -/
-theorem runBook_sound_of (H : Hash8) (C : BookContracts runBook) (Call : RegionContract) (Anch : Heap → Prop)
-    (hA : ∀ mem, AnchorsHold C mem runAnchors → Anch mem)
-    (hCall : C ridBody = Call) (hCs : C 42 = stepC H Call) (hCr : C 43 = rootC H Call Anch)
-    (hanch : checkBookAnchors runBook 43 = true)
-    (hcall : ∀ src ∈ callBook.srcs, RegionSatisfiesContract runBook (spongeOf H) C src)
-    (mem : Heap) (rec : SRec) (hsem : BookSem runBook mem (spongeOf H) rec)
-    (hentry : rec.region = BitVec.ofNat 64 43) (hok : rec.status = 0#64) :
-    rootC H Call Anch mem rec.arg0 rec.arg1 rec.carry rec.ret := by
-  have hR : ∀ src ∈ runBook.srcs, RegionSatisfiesContract runBook (spongeOf H) C src := by
-    intro src hsrc
-    simp only [runBook, runBookOver, List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at hsrc
-    rcases hsrc with h | rfl | rfl
-    · exact hcall src h
-    · rw [callBook_length]
-      exact step_satisfies runBook H C 42 ridBody (by decide) (by decide) (by rw [hCs, hCall])
-    · rw [callBook_length]
-      exact root_satisfies runBook H C Call Anch 43 42 runAnchors (by decide)
-        (fun p hp => by simp only [runAnchors, List.mem_cons, List.not_mem_nil, or_false] at hp
-                        rcases hp with rfl | rfl <;> decide) hA hCs hCr
-  have h := prove_sembook_sound runBook 43 hanch (spongeOf H) C hR mem rec hsem hentry hok
-  rw [hCr] at h
-  exact h
-
 /-- Write `witnessed_run.sembook` into `outDir` once the whole book passes `checkBookAnchors` and
 `row0Once` at its entry, and print each region's size. -/
 def emitRunBook (outDir : String) : IO Unit := do
@@ -494,4 +464,4 @@ def emitRunBook (outDir : String) : IO Unit := do
 end PanZk.WitnessedCall.Run
 
 #assert_std_axioms PanZk.WitnessedCall.Run.step_satisfies PanZk.WitnessedCall.Run.root_satisfies
-  PanZk.WitnessedCall.Run.foldRoots_pins PanZk.WitnessedCall.Run.runBook_sound_of
+  PanZk.WitnessedCall.Run.foldRoots_pins
