@@ -19,11 +19,14 @@ module records it and proves the program computes `W~`.
   `Array` of trees, and `isZero` is `false`, so the recorded program is the one
   with no product skipped and is the same at every point. Products and sums with
   a structural zero or one fold (`Trace.mkMul`, `Trace.mkAdd`).
-* `evalHom x w`: tree evaluation at the point `x` is a `Hom` from `instTree w`
-  to the model at `x` whose zero test is `false` (`envAt`).
+* `evalHom`: tree evaluation, with leaves reading the point `x` (`AtPoint`),
+  is a `Hom` from `instTree w` to the model at `x` whose zero test is `false`
+  (`envAt`).
 * `record w mu n`: the program, `Trace.linearize` of the pushed result: only
   the steps the result depends on (the scratch list also holds rows and table
-  entries the result never reads; for `exampleKey` 366 steps against 8,305).
+  entries the result never reads). `eq` reads record as products of
+  coordinates (`Trace.eqTree`), so the program's inputs are the point's
+  coordinates and constants only.
 * `record_eval`: **for every point**, replaying `record w μ n` gives, at its
   result register, `(decode w).weightAt r ρ` (`WiringCEval.evalAt_weight_eq`),
   and `record_mle` the multilinear extension of the expanded constraint list's
@@ -314,13 +317,13 @@ instance instTree (w : UInt64 → UInt64) : Ops (TreeOf w) (Array Tree) where
   zero := zeroT
   one := oneT
   coord i := .leaf (.coord i)
-  eq b n i := .leaf (.eq b n i)
+  eq b n i := eqTree b n.toNat i.toNat
   word := w
   push t h := t.push h
   get t i := t.getD i.toNat zeroT
   len t := UInt64.ofNat t.size
   isZero _ := false
-  addEqMul a h b n i := mkAdd a (mkMul h (.leaf (.eq b n i)))
+  addEqMul a h b n i := mkAdd a (mkMul h (eqTree b n.toNat i.toNat))
 
 /-- The program of `W~` for the words `w` at `μ = mu` and `n` table coordinates: its steps and
     the register of its result. -/
@@ -333,51 +336,57 @@ def recordWeight (w : UInt64 → UInt64) (n : UInt64) : Array Step × Nat :=
 
 variable {F : Type} [LawfulCommRing F]
 
-/-- The leaves at the point `x` (constraint point, then table point), as the model reads them. -/
-def interp (x : List F) : Interp F :=
-  ⟨fun i => x.getD i.toNat CommRingOps.zero, fun b n i => eqVec (vec x b n) i.toNat, fun _ => CommRingOps.zero,
-    fun _ => CommRingOps.zero⟩
+/-- The leaves read the point `x` (constraint point, then table point) as the model does: coordinate
+    `i` is `x[i]`, zero past the point. The wiring reads no transcript values. -/
+def AtPoint (I : Interp F) (x : List F) : Prop := ∀ i, I.coord i = x.getD i.toNat CommRingOps.zero
+
+theorem eqTree_at {I : Interp F} {x : List F} (hI : AtPoint I x) (b n i : UInt64) :
+    (eqTree b n.toNat i.toNat).eval I = eqVec (vec x b n) i.toNat := by
+  rw [eqTree_eval I n.toNat b i.toNat]
+  congr 1
+  exact List.map_congr_left fun u _ => hI _
 
 /-- The model at `x` and words `w` whose zero test is `false`. -/
 def envAt (x : List F) (w : UInt64 → UInt64) : Env F := ⟨x, w, fun _ => false, fun _ h => nomatch h⟩
 
 /-- **Tree evaluation at a point is a map of instances.** -/
-theorem evalHom (x : List F) (w : UInt64 → UInt64) :
+theorem evalHom {I : Interp F} {x : List F} (hI : AtPoint I x) (w : UInt64 → UInt64) :
     Hom (H₁ := TreeOf w) (T₁ := Array Tree) (H₂ := Model (envAt x w)) (T₂ := List F)
-      (Tree.eval (interp x)) (fun t => t.toList.map (Tree.eval (interp x))) where
+      (Tree.eval I) (fun t => t.toList.map (Tree.eval I)) where
   mul a b := mkMul_eval _ a b
   add a b := mkAdd_eval _ a b
   zero := rfl
   one := rfl
-  coord _ := rfl
-  eq _ _ _ := rfl
+  coord i := hI i
+  eq b n i := eqTree_at hI b n i
   word _ := rfl
   push t h := (congrArg (List.map _) Array.toList_push).trans (List.map_append ..)
   get t i := by
-    show Tree.eval (interp x) (t.getD i.toNat zeroT) = (t.toList.map (Tree.eval (interp x))).getD i.toNat CommRingOps.zero
+    show Tree.eval I (t.getD i.toNat zeroT) = (t.toList.map (Tree.eval I)).getD i.toNat CommRingOps.zero
     rw [Array.getD_eq_getD_getElem?, List.getD_eq_getElem?_getD, List.getElem?_map, Array.getElem?_toList]
     cases t[i.toNat]? <;> rfl
   len t := by simp [Ops.len]
   isZero _ := rfl
   addEqMul a h b n i :=
-    (mkAdd_eval (interp x) a _).trans (congrArg _ (mkMul_eval (interp x) h _))
+    (mkAdd_eval I a _).trans (congrArg _ ((mkMul_eval I h _).trans (congrArg _ (eqTree_at hI b n i))))
 
 /-- **The recorded program computes `W~`.** For every point `x` (the constraint point `r` in the
-    first `μ` coordinates, the table point `ρ` in the `n` after them), replaying `recordWeight w n`
-    gives, at its result register, `(decode w).weightAt r ρ`. Hypotheses: `WordsOk w` and
-    `(decode w).ok` (the receiver checks both on the words), `6 ≤ n ≤ 64` (the caller's point). -/
-theorem record_eval (x : List F) (w : UInt64 → UInt64) (hw : WordsOk w) (hok : (decode w).ok) (n : UInt64)
-    (hn6 : 6 ≤ n.toNat) (hn : n.toNat ≤ 64) :
-    (replay (interp x) (recordWeight w n).1).getD (recordWeight w n).2 CommRingOps.zero =
+    first `μ` coordinates, the table point `ρ` in the `n` after them) and leaves `I` reading it,
+    replaying `recordWeight w n` gives, at its result register, `(decode w).weightAt r ρ`.
+    Hypotheses: `WordsOk w` and `(decode w).ok` (the receiver checks both on the words),
+    `6 ≤ n ≤ 64` (the caller's point), `AtPoint I x` (the caller's reading of the point). -/
+theorem record_eval {I : Interp F} {x : List F} (hI : AtPoint I x) (w : UInt64 → UInt64) (hw : WordsOk w)
+    (hok : (decode w).ok) (n : UInt64) (hn6 : 6 ≤ n.toNat) (hn : n.toNat ≤ 64) :
+    (replay I (recordWeight w n).1).getD (recordWeight w n).2 CommRingOps.zero =
       (decode w).weightAt (vec x 0 (muOf (TreeOf w))) (vec x (muOf (TreeOf w)) n) := by
-  have hH := evalHom x w
+  have hH := evalHom hI w
   obtain ⟨tl, e1, -, e3⟩ := evalAt_weight_eq (env := envAt x w) hw hok [] n (by simp) hn6 hn
   rw [← muOf_hom hH] at e1 e3
   have e2 := evalAt_hom hH false #[] (muOf (TreeOf w)) n
   simp only [Array.toList_empty, List.map_nil] at e2
-  refine (linearize_getD (interp x) _ _).trans ((top_hom hH _).trans ?_)
+  refine (linearize_getD I _ _).trans ((top_hom hH _).trans ?_)
   show top (H := Model (envAt x w))
-    ((evalAt (H := TreeOf w) false #[] (muOf (TreeOf w)) n).toList.map (Tree.eval (interp x))) = _
+    ((evalAt (H := TreeOf w) false #[] (muOf (TreeOf w)) n).toList.map (Tree.eval I)) = _
   rw [e2, e1]
   exact e3
 
@@ -385,19 +394,19 @@ theorem record_eval (x : List F) (w : UInt64 → UInt64) (hw : WordsOk w) (hok :
     characteristic two and at `n = bitVars`, replaying `recordWeight w n` gives the multilinear
     extension at `ρ` of `Spine.Wiring.wiringWeight (decode w).constraints r`. Hypotheses: as
     `record_eval`, `Char2 F`, and `n = bitVars` (the caller's point). -/
-theorem record_mle (h2 : Char2 F) (x : List F) (w : UInt64 → UInt64) (hw : WordsOk w) (hok : (decode w).ok)
-    (n : UInt64) (hn : n.toNat = (decode w).bitVars) :
-    (replay (interp x) (recordWeight w n).1).getD (recordWeight w n).2 CommRingOps.zero =
+theorem record_mle (h2 : Char2 F) {I : Interp F} {x : List F} (hI : AtPoint I x) (w : UInt64 → UInt64)
+    (hw : WordsOk w) (hok : (decode w).ok) (n : UInt64) (hn : n.toNat = (decode w).bitVars) :
+    (replay I (recordWeight w n).1).getD (recordWeight w n).2 CommRingOps.zero =
       mle (Dsig.Spine.Wiring.wiringWeight (decode w).constraints (vec x 0 (muOf (TreeOf w))))
         (vec x (muOf (TreeOf w)) n) := by
-  have hH := evalHom x w
+  have hH := evalHom hI w
   obtain ⟨⟨tl, e1, -, e3⟩, -⟩ := evalAt_mle (env := envAt x w) hw hok h2 [] n (by simp) hn
   rw [← muOf_hom hH] at e1 e3
   have e2 := evalAt_hom hH false #[] (muOf (TreeOf w)) n
   simp only [Array.toList_empty, List.map_nil] at e2
-  refine (linearize_getD (interp x) _ _).trans ((top_hom hH _).trans ?_)
+  refine (linearize_getD I _ _).trans ((top_hom hH _).trans ?_)
   show top (H := Model (envAt x w))
-    ((evalAt (H := TreeOf w) false #[] (muOf (TreeOf w)) n).toList.map (Tree.eval (interp x))) = _
+    ((evalAt (H := TreeOf w) false #[] (muOf (TreeOf w)) n).toList.map (Tree.eval I)) = _
   rw [e2, e1]
   exact e3
 
@@ -422,8 +431,8 @@ def counts (p : Array Step) : Nat × Nat × Nat :=
   (p.size, (p.filter fun s => match s with | .mul .. => true | _ => false).size,
     (p.filter fun s => match s with | .add .. => true | _ => false).size)
 
-/- `exampleKey`'s `W~` at its 12 table coordinates: 366 steps, of which 106 products, 96 sums and
-   164 inputs (coordinates, `eq` reads, constants). -/
-#guard counts (recordWeight exampleW 12).1 == (366, 106, 96)
+/- `exampleKey`'s `W~` at its 12 table coordinates: 510 steps, of which 387 products, 101 sums and
+   22 inputs (21 coordinates and the constant one). -/
+#guard counts (recordWeight exampleW 12).1 == (510, 387, 101)
 
 end Dsig.Verifier.WiringCRecord
