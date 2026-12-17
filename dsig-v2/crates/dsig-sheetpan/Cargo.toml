@@ -13,6 +13,10 @@ dsig-keccak-gkr = { path = "../dsig-keccak-gkr" }
 dsig-slab = { path = "../dsig-slab" }
 dsig-compress = { path = "../dsig-compress" }
 
+[features]
+# Commitments, openings and dense sum-checks on a Vulkan GPU inside `dsig_slab::gpu` scopes.
+vulkan = ["dsig-slab/vulkan"]
+
 [build-dependencies]
 # Compiles the key weight of dsig-v2/lean/Dsig/Sheetpan/KeyWeightC.lean (`key_weight`).
 lean-c-link = { path = "../lean-c-link" }

@@ -143,6 +143,46 @@ fn mixer_cycle_from_constant_leaf_wide() {
     constant_leaf(Size::Wide, 300_000..420_000);
 }
 
+/// One Step of the compact cycle proved on the CPU and then inside a Vulkan scope
+/// ([`dsig_slab::gpu`]), where the table's commitment, its opening and the dense sum-checks run on
+/// the GPU: every byte of each GPU receipt is the CPU receipt's. Prints both times and what ran
+/// on the device (`CYCLE_GPU_REPS` GPU steps, default 3; the first includes pipeline creation).
+#[cfg(feature = "vulkan")]
+#[test]
+#[ignore = "needs a Vulkan GPU"]
+fn mixer_cycle_step_on_vulkan_has_the_cpu_receipt_bytes() {
+    use dsig_slab::gpu::{Device, GpuPolicy, set_gpu_policy, try_with_vulkan_device};
+    set_gpu_policy(GpuPolicy::Off);
+    let issuer = Cycle::register_sized(program(MIX), Start::Constant(INITIAL.to_vec()), Size::Compact).unwrap();
+    let leaf = issuer.leaf([7; 32]).unwrap();
+    let step = || {
+        let t = Instant::now();
+        let receipt = issuer.advance(count(0), &leaf, &trace(INITIAL, 3), [8; 32]).unwrap();
+        (receipt, t.elapsed().as_secs_f64() * 1e3)
+    };
+    let (cpu, cpu_ms) = step();
+    let dev = std::rc::Rc::new(Device::open().expect("a Vulkan device"));
+    println!("cycle step on {} ({}): CPU {cpu_ms:.1} ms, receipt {} B {}", dev.info().name, dev.info().device_type, cpu.len(), checksum(&cpu));
+    let reps: usize = std::env::var("CYCLE_GPU_REPS").ok().and_then(|s| s.parse().ok()).unwrap_or(3);
+    for rep in 0..reps {
+        let ((gpu, gpu_ms), stats) = try_with_vulkan_device(dev.clone(), step).expect("subgroup-32 compute");
+        assert!(gpu == cpu, "GPU receipt bytes differ from the CPU receipt's");
+        println!(
+            "  GPU step {rep}: {gpu_ms:.1} ms, bytes identical; device: {} commits, {} opens, pcs kernels {:.1} ms, \
+             {} dense sessions ({:.1} ms), {} pow grinds ({:.1} ms), {} CPU fallbacks",
+            stats.binpcs_commits,
+            stats.binpcs_opens,
+            stats.binpcs_gpu_kernel_ms,
+            stats.dense_sessions_started,
+            stats.dense_gpu_kernel_ms,
+            stats.pow_grinds,
+            stats.pow_gpu_kernel_ms,
+            stats.cpu_fallbacks,
+        );
+    }
+    issuer.verify(count(1), &cpu).unwrap();
+}
+
 fn constant_leaf(size: Size, bytes: std::ops::Range<usize>) {
     let register = || Cycle::register_sized(program(MIX), Start::Constant(INITIAL.to_vec()), size).unwrap();
     let started = Instant::now();
