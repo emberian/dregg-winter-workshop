@@ -254,6 +254,39 @@ on-chain ledger steps need instructions that the deployed image lacks.
 
 ### On-chain ledger state
 
+Retained exit tickets and the spends that release them are program
+instructions after the upgrade: an operator's approval job (117), a
+PayWord collection kept with a ticket (118) and the spend that releases
+it (119). Worker earnings kept shielded without a ticket are the
+existing collection (102) and ordinary private payments the existing
+spend (98). The accounts are in `dreggference-wire/src/pool5_ledger.rs`.
+
+No account needs initializing by the owner. The pool's ledger account
+`[b"drgpool5_ledger", pool_id]` is created by the first retained
+collection and each ticket `[b"drgpool5_ticket", pool_id, channel]` by
+its collection, with the fee payer funding the rent. A ticket's rent
+returns to whoever submits its release.
+
+1. After the upgrade, simulate (signature-free) one empty instruction
+   per opcode 117, 118 and 119 against the core program. Check: each
+   answers `NotEnoughAccountKeys`, not `InvalidInstruction`. Way back:
+   the program image, as in the upgrade subsection.
+2. For each operator who will approve tickets: its `OperatorNodeIdentity`
+   must pin the ML-DSA-44 receipt key it signs with (see Enrolling an
+   operator). Check: `getAccountInfo` of `[b"nodeid", operator]` shows a
+   nonzero `mldsa44_pk_hash` equal to SHA-256 of that key. Way back:
+   none needed; nothing is written.
+
+What stays outside the program: an agent's onward purchase spends from a
+segregated allowance its principal funded with an ordinary private
+payment, so the cap is the pool's value conservation; stopping the agent
+after its grant expires is done off chain by the counterparty who signs
+the 119 approval. A spend circuit with a public expiry bound would move
+that stop on chain; it does not exist yet. The pool's older appending
+instructions (97, 98, 99, 102, 103, 115, 116) do not read the ledger
+account, so they can fill the last positions a ticket reserves; on the
+live depth-12 pool that is the last `3 × tickets` of 16,777,216.
+
 ### Solana withdrawal and wallet recovery
 
 ### Spine settlement on chain

@@ -49,6 +49,7 @@ use dreggference_wire::pq_receipt::ix as mldsa_ix;
 use dreggference_wire::pay_channel::{accounts as vault_accounts, ix as vault_ix};
 use dreggference_wire::scan_slash::{accounts as scan_accounts, ix as scan_ix};
 use dreggference_wire::tab_escrow::{accounts as tab_accounts, ix as tab_ix};
+use dreggference_wire::pool5_ledger::{ix as ledger_ix, retain_accounts as ledger_retain};
 use crate::cpi::{
     close_pda_account, create_pda_account, err, is_token_2022_program, token_account_amount,
     token_close_account, token_initialize_account3, token_transfer_checked,
@@ -81,6 +82,9 @@ pub fn process_instruction(
         tab_ix::OPEN_PQ_TAB => Some(tab_accounts::OPEN_SYSTEM),
         mldsa_ix::PREPARE_MLDSA_KEY => Some(2),
         mldsa_ix::OPEN_MLDSA_RECEIPT_JOB | mldsa_ix::OPEN_MLDSA_FRAUD_STMT_JOB => Some(3),
+        ledger_ix::OPEN_MLDSA_LEDGER_JOB => Some(3),
+        ledger_ix::RETAIN_POOL5_PAYWORD => Some(ledger_retain::SYSTEM),
+        ledger_ix::SPEND_POOL5_TICKET => Some(cf_accounts::SPEND_SYSTEM),
         scan_ix::INSTANT_SCAN_COLUMN_SLASH => Some(scan_accounts::SLASH_SYSTEM),
         vault_ix::OPEN_VAULT => Some(vault_accounts::OPEN_VAULT_SYSTEM),
         vault_ix::OPEN_PAY_CHANNEL => Some(vault_accounts::OPEN_CHANNEL_SYSTEM),
@@ -159,6 +163,13 @@ pub fn process_instruction(
         mldsa_ix::CLOSE_MLDSA_RECEIPT_JOB => crate::pq_receipt::close(program_id, accounts, body),
         mldsa_ix::OPEN_MLDSA_FRAUD_STMT_JOB => {
             crate::pq_receipt::open_fraud_stmt(program_id, accounts, body)
+        }
+        ledger_ix::OPEN_MLDSA_LEDGER_JOB => crate::pq_receipt::open_ledger(program_id, accounts, body),
+        ledger_ix::RETAIN_POOL5_PAYWORD => {
+            coreceipt_flash::pool5_ledger::retain_payword(program_id, accounts, body)
+        }
+        ledger_ix::SPEND_POOL5_TICKET => {
+            coreceipt_flash::pool5_ledger::spend_ticket(program_id, accounts, body)
         }
         scan_ix::INIT_SCAN_EVIDENCE => scan_slash::init(program_id, accounts, body),
         scan_ix::WRITE_SCAN_EVIDENCE => scan_slash::write(program_id, accounts, body),

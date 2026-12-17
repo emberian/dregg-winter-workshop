@@ -254,10 +254,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "dreggference-d12"
+version = "0.1.0"
+dependencies = [
+ "lean-c-link",
+]
+
+[[package]]
 name = "dreggference-program"
 version = "0.1.0"
 dependencies = [
  "dregg-id",
+ "dreggference-d12",
  "dreggference-wire",
  "pinocchio 0.12.0",
  "pinocchio-system",
@@ -418,6 +426,10 @@ dependencies = [
  "futures-util",
  "wasm-bindgen",
 ]
+
+[[package]]
+name = "lean-c-link"
+version = "0.1.0"
 
 [[package]]
 name = "libc"
