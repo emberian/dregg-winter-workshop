@@ -73,3 +73,72 @@ this data.
 
 The table of known program addresses used for names: 8-byte hex prefix, name,
 base58 address.
+
+# Census of the Firedancer fixtures
+
+`test-vectors-txn.tsv` and `test-vectors-block.tsv` are the output of
+`solana-lift-census` (`solana-lift/lean/SolanaLiftCensus.lean`) over
+`txn/fixtures` and `block/fixtures` of `firedancer-io/test-vectors` at
+b69ffda57cc9032162d548ec93c1ba5eb088dcd2 (ar-lean-svm `PINS`), checked
+against `../programs/spl_token.so` (p-token 1.0.0, sha256
+`8190d3f7ceb6cb7a7a8d8924bff89f9f611e15ce1f806f2b6237f3311a98f697`). The
+exe decodes with ar-lean-svm's own readers (`Pb.decode`,
+`TxnTest.parseTxn`, `parseAcct`, `Txn.lookupKeys`, `Txn.isSigner`,
+`Txn.isWritable`). Its module doc lists each condition and the leaf
+hypothesis it stands for.
+
+Run on hbox in `/tank/lanes/solana-lift-census` (a copy of the solcons lane's
+built ar-lean-svm with this exe added):
+
+    solana-lift-census txn   test-vectors/txn/fixtures   spl_token.so out/txn.tsv
+    solana-lift-census block test-vectors/block/fixtures spl_token.so out/block.tsv
+
+Columns: `source` (fixture file), `index` (transaction in the fixture),
+`signature` (first, base58), `pre_state` (`transaction` when the accounts are
+the transaction's own pre-state, `block_start` for later transactions of a
+block), `outcome` (the fixture's recorded effects: executed, transaction
+error, instruction error and its index, compute units), `instrs`,
+`top_level` (`program:first data byte` per top-level instruction),
+`token_ix` (index of the SPL Token instruction, `-` when the token program is
+only an account of the transaction), `tag`, `data_hex` (first 64 bytes),
+`accounts`, `verdict` (`match_<shape>`,
+`match_<shape>_with_other_programs`, `miss_<shape>`, or `not_top_level`;
+the shape is TransferChecked for tag 12 and Transfer otherwise), `reasons`
+(every failed condition), `program_elf_sha256` (of the token program account
+in the fixture).
+
+Results:
+
+| | txn fixtures | block fixtures |
+|---|---|---|
+| files (all decoded) | 7,736 | 611 |
+| transactions | 7,736 | 448 |
+| naming the SPL Token program among their keys | 83 | 0 |
+| ... with a top-level SPL Token instruction | 10 (15 instructions) | 0 |
+| top-level Transfer (tag 3) | 2 | 0 |
+| top-level TransferChecked (tag 12) | 0 | 0 |
+| exact match | 0 | 0 |
+| token program account holding the p-token ELF | 0 | 0 |
+
+The 15 top-level instructions: 6 CloseAccount, 5 MintTo, 1
+InitializeAccount, 1 InitializeMultisig and 2 Transfer. The two Transfers:
+
+* `18e7c0deb52e6454ac1eaeff9cf34dad1fc39035_2159910.fix`: misses only by
+  naming a fourth account and by its program ELF (sha256 `5e7818b7…`, an
+  older 134,080-byte spl-token build). It is the nearest fixture, delivered in
+  `../vectors/` with a full account listing. It is a fuzzer input, not a
+  mainnet transaction.
+* `missing_fee_payer_f762e5455952.fix`: names no accounts; the token program
+  account is owned by the upgradeable loader with empty data.
+
+In the 15 rows with a top-level instruction, the token program account holds
+one of four spl-token builds, all 134,080 bytes and none of them p-token
+(sha256 `5e7818b7…`, `7b44674b…`, `822f8708…`, `fc7c676f…`), or, in
+`missing_fee_payer_f762e5455952.fix`, no data. The 611 block fixtures hold
+no SPL Token transaction at all. Of `instr/fixtures`, the directories that
+run sBPF programs (`vm-programs`, `unknown`, `bpf-loader`, `bpf-loader-v2`,
+`-v3`, `-v4`) have no fixture whose program is SPL Token: a byte search
+for its id found 17 fixtures that name it, and the program field of each is
+another program (read with a throwaway script, not with this exe). The other
+directories (`compute-budget`, `precompile`, `system`, `vote`, `zk_sdk`)
+hold native-program fixtures and were not fetched.
