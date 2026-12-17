@@ -10,7 +10,7 @@ use crate::structured::{
     StructWordLin as W, StructWordRegion, StructWordTerm as U,
 };
 use crate::unified::UnifiedStepSpec;
-use crate::lean_piece::{FOREST_HEAD, Template};
+use crate::lean_piece::{FOREST_HEAD, OPENING_ROUNDS, Template, install_with};
 use dsig_binfield::{
     BinExt as E, GF2_64,
     pcs::{RingFrobCoeffs, dual_y_frob_tables, powers_alpha},
@@ -168,9 +168,6 @@ impl Arena<'_> {
         self.reg.push_mul(0, 1, a, b, out.clone());
         out
     }
-    fn check(&mut self, a: L, b: L) {
-        self.reg.push_lin(0, 1, a.xor_with(&b));
-    }
 }
 
 // The dimensions the cycle keys open at: a 27- or 28-variable table whose
@@ -239,14 +236,16 @@ fn claim(
 }
 
 // The scalar rows of one table in `data`: its claim point and value at
-// the cells from `POINT` (its pins), and the check that its lane
-// evaluations at word `lanes` give the value at the point's six low
-// coordinates. With `chain`, also the rounds of the opening whose stream
-// is `chain.0`, recorded in `data`, from the claim in cell `chain.1`, and
-// the ring coefficients at its alpha: returns the cell of the claim after
-// the last round and the cell of the first ring coefficient. The words
-// and cells are named as in a whole data segment: `data` holds them
-// `origin(data)` words lower, and a chain is in a whole one.
+// the cells from `POINT` (its pins), and `Dsig.Sheetpan.Opening.rounds`
+// from the cell `SCRATCH`: the fold of its lane evaluations at word
+// `lanes` over the point's six low coordinates, checked against the value
+// (`OpeningSound.lanes_value`). With `chain`, the template also runs the
+// rounds of the opening whose stream is `chain.0`, recorded in `data`, from
+// the claim in cell `chain.1` (`OpeningSound.rounds_claim`), and the ring
+// coefficients at its alpha follow its cells: returns the cell of the
+// claim after the last round and the cell of the first ring coefficient.
+// The words and cells are named as in a whole data segment: `data` holds
+// them `origin(data)` words lower, and a chain is in a whole one.
 #[allow(clippy::too_many_arguments)]
 fn arena(
     layout: &Layout,
@@ -258,11 +257,12 @@ fn arena(
     words: &mut [u64],
     spec: &mut UnifiedStepSpec,
 ) -> Result<Option<(usize, usize)>, String> {
+    static ROUNDS: std::sync::OnceLock<Result<Template, String>> = std::sync::OnceLock::new();
     let o = origin(layout, data)? / 8;
     if o != 0 && chain.is_some() {
         return Err("opening rounds outside a whole data segment".into());
     }
-    let (first, result) = (POINT - o, VALUE_WORD / 8 - o);
+    let (first, result, base) = (POINT - o, VALUE_WORD / 8 - o, SCRATCH - o);
     let d = layout.word_range(data);
     // Keep the value port fixed across schedules. The two vacant slots
     // on the shorter path are neither pinned nor read by any equation.
@@ -270,49 +270,39 @@ fn arena(
         spec.dynamic_positions
             .extend(d.start + 8 * slot..d.start + 8 * slot + 5);
     }
+    for (i, &v) in point.iter().enumerate() {
+        Region::write_slot(&mut words[d.clone()], 0, first + i, 0, v);
+    }
+    Region::write_slot(&mut words[d.clone()], 0, result, 0, value);
+    let lane_vars = layout.segment(data).vars - 18;
+    let (n, f, start) = chain.map_or((0, 0, 0), |(t, start)| (point.len() - 6, t.folds.len(), start));
+    let mut params = vec![lane_vars, n, f, base, lanes / 8 - o, first, result, start];
+    if let Some((t, _)) = chain {
+        for i in 0..n {
+            params.extend([t.round_word / 8 + 8 * i, t.round_word / 8 + 8 * i + 1, t.alpha_word / 8 + 8 * i]);
+        }
+        for i in 0..f.min(n) {
+            params.extend([t.round_word / 8 + 8 * i + 2, t.round_word / 8 + 8 * i + 3, t.beta_word / 8 + i]);
+        }
+    }
+    let params: Vec<u64> = params.into_iter().map(|x| x as u64).collect();
+    install_with(&ROUNDS, OPENING_ROUNDS, &params, layout, &[data], words, spec)?;
+    let Some((t, _)) = chain else {
+        return Ok(None);
+    };
+    // `Dsig.Sheetpan.Opening.claimOut` and `ownCells`.
+    let end = base + 62 + 2 * n;
     let mut p = Arena {
-        reg: Region::new(data, layout.segment(data).vars - 18, 9),
+        reg: Region::new(data, lane_vars, 9),
         w: &mut words[d],
-        next: first,
+        next: base + 63 + 2 * n + 2 * f.min(n),
     };
     p.reg.tail_lane_end = 0;
-    for &v in point {
-        p.input(v);
-    }
-    p.next = result;
-    p.input(value);
-    assert_eq!(p.next, SCRATCH - o);
-    let mut lanes: Vec<_> = (0..64).map(|i| at(lanes / 8 - o + i)).collect();
-    for j in 0..6 {
-        lanes = lanes
-            .chunks_exact(2)
-            .map(|v| v[0].xor_with(&p.mul(at(first + j), v[0].xor_with(&v[1]))))
-            .collect();
-    }
-    p.check(lanes[0].clone(), at(result));
-    let out = chain.map(|(t, start)| {
-        let folds = t.folds.len();
-        let mut claim = at(start);
-        for i in 0..point.len() - 6 {
-            let m = t.round_word / 8 + i * 8;
-            let r = at(t.alpha_word / 8 + i * 8);
-            let c2 = at(m + 1);
-            let mut c0 = at(m);
-            if i < folds {
-                let e = at(m + 2).xor_with(&p.mul(r.clone(), at(m + 3)));
-                c0 = c0.xor_with(&p.mul(at(t.beta_word / 8 + i), e));
-            }
-            let h = claim.xor_with(&c2).xor_with(&p.mul(r.clone(), c2));
-            claim = c0.xor_with(&p.mul(r, h));
-        }
-        let end = p.next;
-        p.mul(claim, L::constant(E::ONE));
-        let alpha = t.start_word / 8;
-        let a = read(p.w, alpha);
-        (end, ring_coeffs(&mut p, alpha, a))
-    });
+    let alpha = t.start_word / 8;
+    let a = read(p.w, alpha);
+    let coeff = ring_coeffs(&mut p, alpha, a);
     spec.binext_regions.push(p.reg);
-    Ok(out)
+    Ok(Some((end, coeff)))
 }
 
 // The value of the final polynomial at the last nine coins of the stream
@@ -956,12 +946,41 @@ mod tests {
             )
         };
         check(&words).unwrap();
+        // `Opening.rounds` in the first table's data: its lane fold is the
+        // value, and its last claim is the claim after the index round
+        // carried through the 22 rounds as `pcs::fold_challenge` (13 fold
+        // rounds) and `pcs::sumcheck_challenge` update it.
+        assert_eq!(cell(&words, SCRATCH + 62), values[0]);
+        let mut claim = cell(&words, HEAD + 2);
+        for i in 0..22 {
+            let m = t.round_word / 8 + 8 * i;
+            let r = cell(&words, t.alpha_word / 8 + 8 * i);
+            let [c0, c2] = [m, m + 1].map(|c| cell(&words, c));
+            claim = c0 ^ r * ((claim ^ c2) ^ r * c2);
+            if i < 13 {
+                let [e0, e1] = [m + 2, m + 3].map(|c| cell(&words, c));
+                claim ^= cell(&words, t.beta_word / 8 + i) * (e0 ^ r * e1);
+            }
+        }
+        assert_eq!(cell(&words, SCRATCH + 62 + 2 * 22), claim);
+        assert_eq!(cell(&words, PORT_END), claim);
+        let round = d + t.round_word;
         for at in [
             d + 8 * (PORT_SIGMA + 1),
             d + 8 * (PORT_WEIGHT + 1),
             d + t.gamma_word,
             layout.word_range(other).start + t.lane_evals_word - half,
             layout.word_range(id("m1")).start + 8 * weight_out(22),
+            // A lane of the first table, a point coordinate, round 0's c2
+            // and fold terms, a later round's c0 and coin, and a beta.
+            d + t.lane_evals_word + 8 * 37,
+            d + 8 * (POINT + 3),
+            round + 8,
+            round + 16,
+            round + 24,
+            round + 64 * 20,
+            d + t.alpha_word + 64 * 20,
+            d + t.beta_word + 8 * 12,
         ] {
             words[at] ^= 1;
             assert!(check(&words).is_err(), "unbound word {at}");

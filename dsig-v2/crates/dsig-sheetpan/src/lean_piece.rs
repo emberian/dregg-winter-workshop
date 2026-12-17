@@ -63,6 +63,8 @@ pub const LEAF: &[u8] = include_bytes!("../descriptors/leaf.spg");
 pub const FOREST_HEAD: &[u8] = include_bytes!("../descriptors/forest_head.spg");
 /// `Dsig.Sheetpan.Forest.fibers`: the tables' folded stage-0 fibers combined by the index weights.
 pub const FOREST_FIBERS: &[u8] = include_bytes!("../descriptors/forest_fibers.spg");
+/// `Dsig.Sheetpan.Opening.rounds`: a table's lane fold against its value and the rounds of its opening.
+pub const OPENING_ROUNDS: &[u8] = include_bytes!("../descriptors/opening_rounds.spg");
 /// `Dsig.Sheetpan.Line.template`: the rows of one line fold.
 pub const LINE: &[u8] = include_bytes!("../descriptors/line.spg");
 /// `Dsig.Sheetpan.Line.Bind.template`: a verified child's head, carry, fresh point and selectors tied to the fold.
