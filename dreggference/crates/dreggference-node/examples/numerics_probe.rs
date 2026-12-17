@@ -8,7 +8,7 @@
 //! * `--tokens-out <file>`: write the reference text's tokens (the input of each position) as
 //!   little-endian `u32`s, for `infer-ref`, and exit.
 //! * `--lean <file>`: the logits `infer-ref` wrote for those tokens become a candidate row
-//!   beside the 16-bit float tables (the other candidates are skipped). Its free-running
+//!   (the other candidates are skipped). Its free-running
 //!   agreement is read off the teacher-forced logits: while a candidate agrees its history is
 //!   the reference's, so its own continuation first differs where its sample from those logits
 //!   does.
@@ -221,7 +221,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("int8 design", Candidate::Probe(Policy::Int8)),
         ("served replay", Candidate::Served),
     ];
-    let candidates: Vec<_> = if lean.is_some() { vec![all[2]] } else { all.to_vec() };
+    let candidates: Vec<_> = if lean.is_some() { Vec::new() } else { all.to_vec() };
     println!(
         "candidate\tpositions\ttop1\ttop5_overlap\tmean_abs_logit_err\tmax_abs_logit_err\tmax_err/logit_range\tmean_KL\tmax_KL\tfree_run_agree\tseconds"
     );
