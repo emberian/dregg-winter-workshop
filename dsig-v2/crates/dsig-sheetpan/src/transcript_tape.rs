@@ -1995,7 +1995,7 @@ mod tests {
             let mut xrng = XofRng::from_seed([88; 32]);
             let mut tp = BinTranscript::new(b"cw-sqz-uni");
             let mut sp = SlabProver::commit(layout.clone(), tbl, BinTarget::Classical128, b"cs", &mut tp).unwrap();
-            let uni = UnifiedStepCo { spec: &uni_spec, vk_digest: [0x44; 50], dynamic_values: &[], prior_claims: &[] };
+            let uni = UnifiedStepCo { spec: &uni_spec, vk_digest: [0x44; 50], dynamic_values: &[], prior_claims: &[], bound: false };
             let uproof = sp.run(&uni, &mut xrng, &mut tp).unwrap();
             let op = sp.open(&mut tp).unwrap();
 

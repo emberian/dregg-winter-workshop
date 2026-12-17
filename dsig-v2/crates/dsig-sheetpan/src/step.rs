@@ -275,6 +275,7 @@ pub fn prove_sheetpan_step_from_witness(
         vk_digest: vk.step_vk_digest,
         dynamic_values: &dyn_vals,
         prior_claims: &prior_claims,
+        bound: false,
     };
     let unified = sp
         .run(&uni_co, &mut rng, &mut t)
@@ -359,6 +360,7 @@ pub fn verify_sheetpan_step(vk: &StepVk, proof: &SheetpanStepProof) -> Result<()
         vk_digest: vk.step_vk_digest,
         dynamic_values: &dyn_vals,
         prior_claims: &prior_claims,
+        bound: false,
     };
     sv.run(&uni_co, &proof.unified, &mut t)
         .map_err(|e| StepError::Verifier(format!("unified verify failed: {e:?}")))?;
@@ -414,6 +416,7 @@ pub fn prove_sheetpan_akita_tip(
         vk_digest: vk.step_vk_digest,
         dynamic_values: &dyn_vals,
         prior_claims: &[],
+        bound: false,
     };
     let unified = sp
         .run(&uni_co, &mut rng, &mut t)
@@ -463,6 +466,7 @@ pub fn verify_sheetpan_akita_tip(
         vk_digest: vk.step_vk_digest,
         dynamic_values: &dyn_vals,
         prior_claims: &[],
+        bound: false,
     };
     sv.run(&uni_co, &proof.unified, &mut t)
         .map_err(|e| StepError::Verifier(format!("akita unified verify failed: {e:?}")))?;

@@ -270,6 +270,7 @@ mod tests {
                 vk_digest: digest,
                 dynamic_values: &[0],
                 prior_claims: &[],
+                bound: false,
             };
             let mut t = BinTranscript::new(b"uniform");
             let mut control = t.clone();

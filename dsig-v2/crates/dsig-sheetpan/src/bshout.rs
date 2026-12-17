@@ -697,7 +697,7 @@ mod tests {
             let mut xrng = XofRng::from_seed([11; 32]);
             let mut tp = BinTranscript::new(b"bs-test");
             let mut sp = SlabProver::commit(layout.clone(), tbl, BinTarget::Classical128, b"b", &mut tp).unwrap();
-            let uni = UnifiedStepCo { spec: &spec, vk_digest: [0x22; 50], dynamic_values: &[], prior_claims: &[] };
+            let uni = UnifiedStepCo { spec: &spec, vk_digest: [0x22; 50], dynamic_values: &[], prior_claims: &[], bound: false };
             let proof = sp.run(&uni, &mut xrng, &mut tp).unwrap();
             let op = sp.open(&mut tp).unwrap();
             let mut tv = BinTranscript::new(b"bs-test");

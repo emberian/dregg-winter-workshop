@@ -60,6 +60,7 @@ fn unified<'a>(key: &'a Key, values: &'a [u64]) -> UnifiedStepCo<'a> {
         dynamic_values: values,
         // The lattice opening batches every claim itself.
         prior_claims: &[],
+        bound: false,
     }
 }
 

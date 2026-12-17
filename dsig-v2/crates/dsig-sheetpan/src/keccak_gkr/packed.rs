@@ -792,6 +792,7 @@ mod tests {
             vk_digest: spec.spec_digest(),
             dynamic_values: &[],
             prior_claims: &[],
+            bound: false,
         };
         let mut tp = BinTranscript::new(label);
         let mut sp =

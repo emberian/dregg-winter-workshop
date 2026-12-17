@@ -438,6 +438,7 @@ mod tests {
             vk_digest: spec.spec_digest(),
             dynamic_values: &claim,
             prior_claims: &prior,
+            bound: false,
         };
         let proof = sp.run(&uni, &mut rng, &mut tp).unwrap();
         let op = sp.open(&mut tp).unwrap();

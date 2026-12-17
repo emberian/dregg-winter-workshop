@@ -242,6 +242,7 @@ impl Key {
             vk_digest: self.spec.spec_digest(),
             dynamic_values: values,
             prior_claims: &prior,
+            bound: true,
         };
         parts.push(sp.run(&uni, &mut rng, &mut tx).map_err(reason)?.to_bytes());
         let deferred = sp.defer(&mut tx).map_err(reason)?;
@@ -334,6 +335,7 @@ impl Key {
             vk_digest: self.spec.spec_digest(),
             dynamic_values: values,
             prior_claims: &prior,
+            bound: true,
         };
         sv.run(&uni, &parts.unified, tx).map_err(reason)?;
         Ok(sv)
