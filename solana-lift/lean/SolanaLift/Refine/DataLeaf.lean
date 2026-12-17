@@ -330,7 +330,9 @@ set_option maxHeartbeats 2000000 in
     `commitAt` of the account with its record's data; and every change is the
     fee payer's, leaves its account as it was, or is one of those. An account
     of the instruction may be the fee payer (an authority that signs and
-    pays): its change is the fee payer's.
+    pays): its change is the fee payer's. When the instruction leaves the fee
+    payer's data as it was, the fee payer's change is `commitAt` of the fee
+    payer charged (`paidPayer`).
 
     `commitAt_leafChange` turns the change of a held account with lamports
     into `leafChange`; `commitAt_kept` makes the change of one whose record
@@ -387,7 +389,13 @@ theorem dataLeaf_commit (b : Svm.SlotBank) (tx : Svm.Txn) (a : Svm.Admitted) {el
           txnChanges b r) ∧
       (∀ c ∈ txnChanges b r, c.key = keyOf (a.keys.getD 0 default) ∨ c.old = c.new ∨
         ∃ i, i < (tx.instrInfo a.writable ix).accounts.size ∧
-          c = commitAt b (k i) { acc i with data := recordData B' (recOff acc i) (acc i).data.size }) := by
+          c = commitAt b (k i) { acc i with data := recordData B' (recOff acc i) (acc i).data.size }) ∧
+      ((∀ i, i < (tx.instrInfo a.writable ix).accounts.size → idxOf (tx.instrInfo a.writable ix) i = 0 →
+          recordData B' (recOff acc i) (acc i).data.size = (acc i).data) →
+        (∀ c ∈ txnChanges b r, c.key = keyOf (a.keys.getD 0 default) →
+          c = commitAt b (a.keys.getD 0 default) (paidPayer a L)) ∧
+        (a.writable[0]? = some true →
+          commitAt b (a.keys.getD 0 default) (paidPayer a L) ∈ txnChanges b r)) := by
   obtain ⟨hk, hbefore, -⟩ := admitTxn_ok admit
   have hsize : a.before.size = a.keys.size := by rw [hbefore, Array.size_map]
   have payer : (a.before[0]?.getD Svm.emptyAccount).lamports ≠ 0 := by
@@ -402,16 +410,34 @@ theorem dataLeaf_commit (b : Svm.SlotBank) (tx : Svm.Txn) (a : Svm.Admitted) {el
     budgetIxs room prog plain pa fresh hacc sizes hcu₀ hrun hcu₁
   have ctx := instructionContext_accounts a tx L hsize hsys
   have written := writeBack_written (buf := B') hacc (fresh_distinct fresh) _ (Nat.le_refl _)
-  obtain ⟨r, exec', runC, mem, cls⟩ := commit_of_after b tx a admit unseen exec
+  obtain ⟨r, exec', runC, mem, cls, payerOf, payerIn⟩ := commit_of_after b tx a admit unseen exec
     (idx := idxOf (tx.instrInfo a.writable ix)) hkey
     (fun i hi => by rw [hafter]; exact written i hi)
     (fun j z hm => by
       rw [hafter, writeBack_other j _ hm, ctx, set!_get? _ _ _ _ hpos, ite_eq_right (Ne.symm z)])
-  refine ⟨r, exec', runC, fun i hi hne => ?_, mem, cls⟩
-  have hv := hacc i hi
-  rw [ctx, set!_get? _ _ _ _ hpos, ite_eq_right (Ne.symm hne), hbefore, Array.getElem?_map,
-    hkey i hi] at hv
-  have hv' : (b.account (k i)).getD Svm.emptyAccount = acc i := Option.some.inj hv
-  rw [← hv', get_stored]
+  refine ⟨r, exec', runC, fun i hi hne => ?_, mem, cls, fun kept => ?_⟩
+  · have hv := hacc i hi
+    rw [ctx, set!_get? _ _ _ _ hpos, ite_eq_right (Ne.symm hne), hbefore, Array.getElem?_map,
+      hkey i hi] at hv
+    have hv' : (b.account (k i)).getD Svm.emptyAccount = acc i := Option.some.inj hv
+    rw [← hv', get_stored]
+  · -- The fee payer's account after: the instruction context's, its data kept.
+    have ctx0 : (a.instructionContext tx L).accounts[0]? = some (paidPayer a L) := by
+      rw [ctx, set!_get? _ _ _ _ hpos, ite_eq_left rfl]
+    have at0 : t'.accounts[0]? = some (paidPayer a L) := by
+      rw [hafter]
+      by_cases hm : ∃ m, m < (tx.instrInfo a.writable ix).accounts.size ∧ idxOf (tx.instrInfo a.writable ix) m = 0
+      · obtain ⟨m, hm, e⟩ := hm
+        have w := written m hm
+        rw [e, kept m hm e] at w
+        have h := hacc m hm
+        rw [e, ctx0] at h
+        rw [w, ← Option.some.inj h]
+      · rw [writeBack_other 0 _ (fun m h e => hm ⟨m, h, e⟩), ctx0]
+    refine ⟨fun c hc hk0 => ?_, fun hw => payerIn _ at0 hw⟩
+    obtain ⟨v, hv, rfl⟩ := payerOf c hc hk0
+    rw [at0] at hv
+    cases hv
+    rfl
 
 end SolanaLift.Refine

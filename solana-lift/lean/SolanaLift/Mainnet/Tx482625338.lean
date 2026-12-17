@@ -153,6 +153,12 @@ def source : Svm.Account :=
   { lamports := 1488440, data := sourceData, owner := Svm.Pubkey.tokenProgram, executable := false }
 def destination : Svm.Account :=
   { lamports := 2039280, data := destinationData, owner := Svm.Pubkey.tokenProgram, executable := false }
+/-- The fee payer before the transaction: a system account with no data. -/
+def feePayerBefore : Svm.Account :=
+  { lamports := 28837387, data := ByteArray.empty, owner := Svm.Pubkey.systemProgram, executable := false }
+/-- The fee payer after the block, as mainnet recorded it: the fee of two
+    signatures paid. -/
+def feePayerAfter : Svm.Account := { feePayerBefore with lamports := 28827387 }
 def sourceAfter : Svm.Account := { source with data := sourceDataAfter }
 def destinationAfter : Svm.Account := { destination with data := destinationDataAfter }
 

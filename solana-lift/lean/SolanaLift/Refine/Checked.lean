@@ -494,7 +494,8 @@ set_option maxHeartbeats 4000000 in
       effect's accounts before are the bank's;
     * the source's and the destination's changes are among the commit's;
     * every change of the commit is one of the effect's, the fee payer's, or
-      leaves its account as it was (the mint, the authority, any other).
+      leaves its account as it was (the mint, the authority, any other);
+    * the fee payer's change is `commitAt` of the fee payer charged.
 
     The instance of `dataLeaf_commit` at `checked_bpfExecute`. The source, the
     mint and the destination are owned by the token program, so none is the
@@ -544,7 +545,11 @@ theorem checked_commit {s x tt : List Word} (rel : Relation checkedStep checkedP
       (∀ i, i < 3 → b.account (key i) = some (acc i)) ∧
       Transfer.change s tt srcW ∈ txnChanges b r ∧ Transfer.change s tt dstW ∈ txnChanges b r ∧
       (∀ c ∈ txnChanges b r, c ∈ (checkedEffect s tt).changes ∨
-        c.key = keyOf (a.keys.getD 0 default) ∨ c.old = c.new) := by
+        c.key = keyOf (a.keys.getD 0 default) ∨ c.old = c.new) ∧
+      (∀ c ∈ txnChanges b r, c.key = keyOf (a.keys.getD 0 default) →
+        c = commitAt b (a.keys.getD 0 default) (paidPayer a L)) ∧
+      (a.writable[0]? = some true →
+        commitAt b (a.keys.getD 0 default) (paidPayer a L) ∈ txnChanges b r) := by
   have count := call.count
   have cb : Svm.computeBudgetUnits = 150 := rfl
   have hm : m < tx.instrs.size := by
@@ -616,7 +621,7 @@ theorem checked_commit {s x tt : List Word} (rel : Relation checkedStep checkedP
   rw [instrInfo_writable tx a.writable ix 0 (by omega)] at wr₀
   have wr₂ := rules.writable₂
   rw [instrInfo_writable tx a.writable ix 2 (by omega)] at wr₂
-  obtain ⟨r, exec, runC, held, mem, cls⟩ := dataLeaf_commit b tx a rc admit unseen hfee hload hsys hix
+  obtain ⟨r, exec, runC, held, mem, cls, payerOf⟩ := dataLeaf_commit b tx a rc admit unseen hfee hload hsys hix
     budgetIxs room prog (rules.program ▸ token_not_precompile) pa call.fresh call.hacc call.hkey
     sizes (by rw [cb]; omega) run (by rw [heapEnv, cb]; omega)
   have bank : ∀ i, i < 3 → b.account (key i) = some (acc i) := fun i hi => by
@@ -627,7 +632,16 @@ theorem checked_commit {s x tt : List Word} (rel : Relation checkedStep checkedP
   have effs := congrArg PanZk.Solana.Effect.changes eff
   simp only [checkedEffect, List.cons.injEq] at effs
   obtain ⟨e₀, -, e₂, -⟩ := effs
-  refine ⟨r, exec, runC, ⟨B', eff⟩, bank, ?_, ?_, ?_⟩
+  have kept : ∀ i, i < (tx.instrInfo a.writable ix).accounts.size → idxOf (tx.instrInfo a.writable ix) i = 0 →
+      recordData B' (recOff acc i) (acc i).data.size = (acc i).data := by
+    intro i hi z
+    rcases (by omega : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3) with rfl | rfl | rfl | rfl
+    · exact absurd z (token 0 (by decide))
+    · exact absurd z (token 1 (by decide))
+    · exact absurd z (token 2 (by decide))
+    · exact kept₃
+  obtain ⟨payerIs, payerIn⟩ := payerOf kept
+  refine ⟨r, exec, runC, ⟨B', eff⟩, bank, ?_, ?_, ?_, payerIs, payerIn⟩
   · rw [e₀, ← leaf 0 (by decide)]; exact mem 0 (by omega) (getD_true wr₀)
   · rw [e₂, ← leaf 2 (by decide)]; exact mem 2 (by omega) (getD_true wr₂)
   · intro c hc
