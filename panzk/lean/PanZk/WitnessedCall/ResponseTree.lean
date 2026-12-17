@@ -41,9 +41,13 @@ def numDec : Nat → Nat
   | 0 => 0 | 1 => 1 | 2 => 4 | 3 => 6 | 4 => 7 | 8 => 2 | 9 => 3 | 10 => 5 | 11 => 8 | _ => 9
 
 /-- One byte of the response's second automaton: states `0 .. 11` are the RFC 8259 number grammar
-(`numStep` through `numEnc`), state `12` stays on RFC 9110 `tchar` bytes, `5` is refused. -/
+(`numStep` through `numEnc`), state `12` stays on RFC 9110 `tchar` bytes, state `14` stays on
+hexadecimal digits of either case (a chunk size), `5` is refused. Row `13` is no automaton state
+but a lookup: the value of a hexadecimal digit (`0` for any other byte). -/
 def respStep (s b : Nat) : Nat :=
   if s = 12 then (if isTchar b then 12 else 5)
+  else if s = 13 then (hexAny b).getD 0
+  else if s = 14 then (if (hexAny b).isSome then 14 else 5)
   else if s ≤ 11 then numEnc (numStep (numDec s) b) else 5
 
 /-- Row `256 s + b` of the automaton, the scanner table's second column. -/
@@ -53,13 +57,27 @@ def respRun (s : Nat) (l : Bytes) : Nat := l.foldl respStep s
 
 theorem numEnc_lt (s : Nat) : numEnc s < 16 := by unfold numEnc; split <;> omega
 
+theorem hexAny_getD_lt (b : Nat) : (hexAny b).getD 0 < 16 := by
+  unfold hexAny
+  split
+  · simp; omega
+  · split
+    · simp; omega
+    · split
+      · simp; omega
+      · simp
+
 theorem respStep_lt (s b : Nat) : respStep s b < 16 := by
   unfold respStep
   split
   · split <;> omega
   · split
-    · exact numEnc_lt _
-    · omega
+    · exact hexAny_getD_lt b
+    · split
+      · split <;> omega
+      · split
+        · exact numEnc_lt _
+        · omega
 
 theorem respRun_lt (s : Nat) (hs : s < 16) (l : Bytes) : respRun s l < 16 := by
   induction l generalizing s with
