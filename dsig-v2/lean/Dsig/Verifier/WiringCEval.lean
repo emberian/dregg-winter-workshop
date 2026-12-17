@@ -9,16 +9,19 @@ and the placement require), with `μ = muOf` (`WiringCWords.muOf_eq`):
 
 * `evalAt_target_eq`: the pushed target is `(decode w).target r`, `r` the first `μ`
   coordinates of the point;
-* `evalAt_weight_eq`: the pushed weight is `(decode w).weightAt r ρ`, `ρ` the `bitVars`
-  coordinates after them.
-
-With `WiringSpec.weightAt_eq_mle` and `WiringSpec.target_eq` these say the code `dsig-slab`
-runs computes the multilinear extension at `ρ` of the expanded constraint list's weights, and its
-target.
+* `evalAt_weight_eq`: the pushed weight is `(decode w).weightAt r ρ`, `ρ` the `n` coordinates
+  after them, for any `6 ≤ n ≤ 64`;
+* `evalAt_mle`: with `WiringSpec.weightAt_eq_mle` and `WiringSpec.target_eq`, at `n = bitVars`
+  the code `dsig-slab` runs computes the multilinear extension at `ρ` of the expanded constraint
+  list's weights (`Spine.Wiring.wiringWeight`), and its target (`wiringTarget`).
 
 The route: `walk_eq` says `walk` pushes the sum over the items it visits (`WiringCWords.visits`)
 of each block's pushed value, and `sumVis_layout` with `WiringCWords.visits_plan` turns that
-sum into the sum over `layoutFrom 0 W.plan`, the placed blocks. -/
+sum into the sum over `layoutFrom 0 W.plan`, the placed blocks (`walk_place`). A block's pushed
+value is `hiScale · targetContrib` (`blockAt_target`) or `hiScale · contrib` (`blockAt_weight`:
+the six lists through `listAt_w*` and the run table `runTable_eq`, the strided descriptors and
+slices through `WiringCSound.stridedSide_eq`). The legacy mode is one flat block
+(`legacy_place`). -/
 
 namespace Dsig.Verifier.WiringCEval
 
@@ -880,7 +883,8 @@ theorem listAt_w0 (t : List F) (tb wb n bV kV : UInt64) (rb : List F) :
   have h1 := rdk (env := env) 10 2 1 10 rfl k (by omega) (by simp only [UInt64.reduceToNat]; omega)
   have h0 := rdk0 (env := env) 10 2 10 rfl k (by omega) (by simp only [UInt64.reduceToNat]; omega)
   simp only [UInt64.reduceToNat] at h0 h1
-  rw [mul_def, add_def, eq_def, eq_def, eq_def, h0, h1, u_ofNat (by omega)]
+  rw [mulz_def, add_def, eq_def, eq_def, eq_def, h0, h1, u_ofNat (by omega)]
+  exact mul_comm _ _
 
 theorem listAt_w1 (t : List F) (tb wb n bV kV : UInt64) (rb : List F) :
     (listAt (H := Model env) false t tb wb n 1 bV kV : F) =
@@ -900,7 +904,8 @@ theorem listAt_w1 (t : List F) (tb wb n bV kV : UInt64) (rb : List F) :
   have h0 := rdk0 (env := env) (oFx (Model env)) 2 _ (oFx_toNat hw) k (by omega)
     (by simp only [UInt64.reduceToNat]; unfold oStN oSfN oScN oFwN oWcN at hb; omega)
   simp only [UInt64.reduceToNat] at h0
-  rw [mul_def, eq_def, eq_def, h0, u_ofNat (by omega)]
+  rw [mulz_def, eq_def, eq_def, h0, u_ofNat (by omega)]
+  exact mul_comm _ _
 
 theorem listAt_w23 (t pre : List F) (tb wb n kV : UInt64) (htb : tb.toNat = t.length)
     (hlen : t.length + 8192 + pre.length < 2 ^ 64) (hn : 6 ≤ n.toNat) :
@@ -932,7 +937,7 @@ theorem listAt_w23 (t pre : List F) (tb wb n kV : UInt64) (htb : tb.toNat = t.le
     have h1 := rdk (env := env) (oWc (Model env)) 2 1 _ (oWc_toNat hw) k (by omega)
       (by simp only [UInt64.reduceToNat]; unfold oStN oSfN oScN oFwN at hb; omega)
     simp only [UInt64.reduceToNat] at h0 h1
-    rw [mul_def, add_def, eq_def, eq_def, eq_def, h0, h1, u_ofNat (by omega), hword, hword]
+    rw [mulz_def, add_def, eq_def, eq_def, eq_def, h0, h1, u_ofNat (by omega), hword, hword]
     field_alg
   · unfold listAt
     simp only [show ((3 : UInt64) == 0) = false from rfl, show ((3 : UInt64) == 1) = false from rfl,
@@ -949,7 +954,7 @@ theorem listAt_w23 (t pre : List F) (tb wb n kV : UInt64) (htb : tb.toNat = t.le
     have h0 := rdk0 (env := env) (oFw (Model env)) 2 _ (oFw_toNat hw) k (by omega)
       (by simp only [UInt64.reduceToNat]; unfold oStN oSfN oScN at hb; omega)
     simp only [UInt64.reduceToNat] at h0
-    rw [mul_def, eq_def, eq_def, h0, u_ofNat (by omega), hword]
+    rw [mulz_def, eq_def, eq_def, h0, u_ofNat (by omega), hword]
     field_alg
 
 theorem listAt_w45 (hok : (decode env.w).ok) (t pre : List F) (tb wb n kV : UInt64) (htb : tb.toNat = t.length)
@@ -982,10 +987,11 @@ theorem listAt_w45 (hok : (decode env.w).ok) (t pre : List F) (tb wb n kV : UInt
     have h2 := rdk (env := env) (oSc (Model env)) 3 2 _ (oSc_toNat hw) k (by omega)
       (by simp only [UInt64.reduceToNat]; unfold oStN oSfN at hb; omega)
     simp only [UInt64.reduceToNat] at h0 h1 h2
-    rw [mul_def, add_def, eq_def, runAt_eq t pre _ wb n _ _ htb hlen hn (by rw [h2]; exact hmem.1)
+    rw [mulz_def, add_def, eq_def, runAt_eq t pre _ wb n _ _ htb hlen hn (by rw [h2]; exact hmem.1)
         (by rw [h2]; exact hmem.2.1),
       runAt_eq t pre _ wb n _ _ htb hlen hn (by rw [h2]; exact hmem.1) (by rw [h2]; exact hmem.2.1),
       h0, h1, h2, u_ofNat (by omega)]
+    exact mul_comm _ _
   · unfold listAt
     simp only [show ((5 : UInt64) == 0) = false from rfl, show ((5 : UInt64) == 1) = false from rfl,
       show ((5 : UInt64) == 2) = false from rfl, show ((5 : UInt64) == 3) = false from rfl,
@@ -1005,8 +1011,9 @@ theorem listAt_w45 (hok : (decode env.w).ok) (t pre : List F) (tb wb n kV : UInt
     have h2 := rdk (env := env) (oSf (Model env)) 3 2 _ (oSf_toNat hw) k (by omega)
       (by simp only [UInt64.reduceToNat]; unfold oStN at hb; omega)
     simp only [UInt64.reduceToNat] at h0 h2
-    rw [mul_def, eq_def, runAt_eq t pre _ wb n _ _ htb hlen hn (by rw [h2]; exact hmem.1)
+    rw [mulz_def, eq_def, runAt_eq t pre _ wb n _ _ htb hlen hn (by rw [h2]; exact hmem.1)
         (by rw [h2]; exact hmem.2.1), h0, h2, u_ofNat (by omega)]
+    exact mul_comm _ _
 
 end wlists
 
@@ -1017,5 +1024,343 @@ theorem stridedSide_count_le_one (rk rb ρ : List F) (start st st' count width :
   unfold WiringSums.stridedSide
   exact sumTo_congr _ (fun k hk => by rw [show k = 0 by omega, Nat.zero_mul, Nat.zero_mul])
 
+section wblock
+
+variable {env : Env F} (hw : WordsOk env.w) (hok : (decode env.w).ok)
+include hw hok
+
+/-- **One block's weight.** The value `blockAt` pushes for the weight at item `j` placed at base
+`c` is `hiScale · contrib` of the decoded wiring's placed block, `r` the first `μ` coordinates of
+the point and `ρ` the `n` after them; it appends at most `2 ^ 44 + 1` entries. Items 2 .. 5 (the
+word and subword lists) read the run table, so for them the scratch list must hold it at `tb`
+(`htab`, which `evalAt` discharges with `runTable_eq`; when those lists are empty no such item is
+a block). `6 ≤ n` (the word kinds read `ρ_<6` and `ρ_≥6`) and `n ≤ 64` are the caller's: it
+evaluates at the `bitVars` coordinates of the table point, at least 6 by `Wiring.ok`, or one more. -/
+theorem blockAt_weight (t' : List F) (mu n tb j c : UInt64)
+    (htab : 2 ≤ j.toNat → j.toNat < 6 → ∃ t pre : List F, tb.toNat = t.length ∧
+      t' = t ++ tableList (vec env.x 0 6) (vec env.x mu 6) 4096 ++ pre)
+    (hlen : t'.length + (2 ^ 44 + 1) ≤ 2 ^ 61)
+    (hn6 : 6 ≤ n.toNat) (hn : n.toNat ≤ 64) (hj : j.toNat < nItemsW (decode env.w))
+    (it : Item) (hit : itemAt (decode env.w) j.toNat = some it) (hmu : it.vars ≤ mu.toNat) (h64 : it.vars < 64) :
+    ∃ tl : List F, blockAt (H := Model env) false t' mu n tb j c = t' ++ tl ∧
+      tl.length ≤ 2 ^ 44 + 1 ∧
+      (top (H := Model env) (t' ++ tl) : F) =
+        mul ((placedAt it c).hiScale (vec env.x 0 mu))
+          ((decode env.w).contrib it.kind ((placedAt it c).rk (vec env.x 0 mu))
+            ((placedAt it c).rb (vec env.x 0 mu)) (vec env.x mu n)) := by
+  obtain ⟨eb, ek⟩ := itemBK_toNat hw j hj it hit
+  have hv : (itemB (Model env) j).toNat + (itemK (Model env) j).toNat ≤ mu.toNat := by
+    rw [eb, ek]; exact hmu
+  have hv64 : (itemB (Model env) j).toNat + (itemK (Model env) j).toNat < 64 := by
+    rw [eb, ek]; exact h64
+  have hhi := hi_eq (env := env) mu (itemB (Model env) j) (itemK (Model env) j) c hv hv64
+  have hrk := rk_eq (env := env) mu (itemB (Model env) j) (itemK (Model env) j) hv
+  have hP : (placedAt it c).hiScale (vec env.x 0 mu) =
+      eqVec ((vec env.x 0 mu).drop ((itemB (Model env) j).toNat + (itemK (Model env) j).toNat))
+        (c.toNat / 2 ^ ((itemB (Model env) j).toNat + (itemK (Model env) j).toNat)) := by
+    rw [eb, ek]; rfl
+  have hPk : (placedAt it c).rk (vec env.x 0 mu) = vec env.x (itemB (Model env) j) (itemK (Model env) j) := by
+    rw [← hrk, eb, ek]; rfl
+  have hrb : (placedAt it c).rb (vec env.x 0 mu) = vec env.x 0 (itemB (Model env) j) := by
+    rw [← rb_eq (env := env) mu (itemB (Model env) j) (by omega), eb]; rfl
+  rw [hPk, hP, hrb]
+  have ht61 : t'.length < 2 ^ 61 := by omega
+  unfold blockAt
+  dsimp only
+  obtain ⟨-, -, -, -, -, -, l6, l7, -⟩ := decode_len env.w
+  rcases itemAt_kind _ _ it hit with ⟨h1, hk⟩ | ⟨h1, h2, hk⟩ | ⟨h1, h2, hk⟩ | ⟨h1, hk⟩
+  · rw [ite_eq_left_of ((ult j 6 6 rfl).2 h1), push_def, hk]
+    refine ⟨_, rfl, by simp, ?_⟩
+    rw [top_append _ _ (by omega), mul_def, hhi]
+    congr 1
+    rcases (by omega : j.toNat = 0 ∨ j.toNat = 1 ∨ j.toNat = 2 ∨ j.toNat = 3 ∨ j.toNat = 4 ∨ j.toNat = 5)
+      with e | e | e | e | e | e
+    · have ej : j = 0 := UInt64.toNat_inj.mp (by rw [e]; rfl)
+      subst ej; exact listAt_w0 hw _ _ _ _ _ _ _
+    · have ej : j = 1 := UInt64.toNat_inj.mp (by rw [e]; rfl)
+      subst ej; exact listAt_w1 hw _ _ _ _ _ _ _
+    all_goals
+      have hb6 : itemB (Model env) j = 6 := UInt64.toNat_inj.mp (by
+        rw [eb, bVars_word _ _ it hit (by omega) (by omega)]; rfl)
+      obtain ⟨t, pre, htb, hT⟩ := htab (by omega) (by omega)
+      have hlen8 : t.length + 8192 + pre.length < 2 ^ 64 := by
+        rw [hT] at hlen; simp only [List.length_append, tableList_length] at hlen; omega
+      rw [hb6, hT]
+    · have ej : j = 2 := UInt64.toNat_inj.mp (by rw [e]; rfl)
+      subst ej; exact (listAt_w23 hw t pre tb mu n _ htb hlen8 hn6).1
+    · have ej : j = 3 := UInt64.toNat_inj.mp (by rw [e]; rfl)
+      subst ej; exact (listAt_w23 hw t pre tb mu n _ htb hlen8 hn6).2
+    · have ej : j = 4 := UInt64.toNat_inj.mp (by rw [e]; rfl)
+      subst ej; exact (listAt_w45 hw hok t pre tb mu n _ htb hlen8 hn6).1
+    · have ej : j = 5 := UInt64.toNat_inj.mp (by rw [e]; rfl)
+      subst ej; exact (listAt_w45 hw hok t pre tb mu n _ htb hlen8 hn6).2
+  · -- a strided copy: two strided sides
+    have n1 : ¬ j < 6 := fun h => by have := (ult j 6 6 rfl).1 h; omega
+    have p2 : j < 6 + cnt (Model env) 6 := (ult _ _ _ (e6_toNat hw)).2 (by rw [l6] at h2; omega)
+    rw [ite_eq_right_of_not n1, ite_eq_left_of p2, ite_eq_right_of_not (by decide), hk]
+    rw [l6] at h2
+    have hb := oSt_lt hw
+    have hj6 : (j - 6).toNat = j.toNat - 6 := u_sub (by simp only [UInt64.reduceToNat]; omega)
+    have ho : (oSt (Model env) + 6 * (j - 6)).toNat = oStN env.w + 6 * (j.toNat - 6) := by
+      have hm : (6 * (j - 6)).toNat = 6 * (j.toNat - 6) := by
+        rw [u_mul (by rw [hj6]; simp only [UInt64.reduceToNat]; omega), hj6]; rfl
+      rw [u_add (by rw [oSt_toNat hw, hm]; omega), oSt_toNat hw, hm]
+    have hoe : ∀ e : UInt64, e.toNat < 6 →
+        (rd (Model env) (oSt (Model env) + 6 * (j - 6) + e)).toNat = wd env.w (oStN env.w + 6 * (j.toNat - 6) + e.toNat) :=
+      fun e he => rd_toNat _ _ (by rw [u_add (by rw [ho]; omega), ho])
+    have ho0 : (rd (Model env) (oSt (Model env) + 6 * (j - 6))).toNat = wd env.w (oStN env.w + 6 * (j.toNat - 6)) :=
+      rd_toNat _ _ ho
+    obtain ⟨tl1, e1, l1, v1⟩ := stridedSide_eq env t' (itemB (Model env) j) (itemK (Model env) j) 0
+      (itemB (Model env) j) mu n (rd (Model env) (oSt (Model env) + 6 * (j - 6)))
+      (rd (Model env) (oSt (Model env) + 6 * (j - 6) + 1)) (rd (Model env) (oSt (Model env) + 6 * (j - 6) + 4))
+      (rd (Model env) (oSt (Model env) + 6 * (j - 6) + 5)) ht61 hn
+    rw [e1]
+    obtain ⟨tl2, e2, l2, v2⟩ := stridedSide_eq env (t' ++ tl1) (itemB (Model env) j) (itemK (Model env) j) 0
+      (itemB (Model env) j) mu n (rd (Model env) (oSt (Model env) + 6 * (j - 6) + 2))
+      (rd (Model env) (oSt (Model env) + 6 * (j - 6) + 3)) (rd (Model env) (oSt (Model env) + 6 * (j - 6) + 4))
+      (rd (Model env) (oSt (Model env) + 6 * (j - 6) + 5)) (by simp only [List.length_append]; omega) hn
+    rw [e2, push_def]
+    refine ⟨tl1 ++ tl2 ++ [_], by simp only [List.append_assoc]; rfl, by simp only [List.length_append, List.length_singleton]; omega, ?_⟩
+    rw [List.append_assoc] at v2
+    rw [show ∀ x : F, t' ++ (tl1 ++ tl2 ++ [x]) = t' ++ (tl1 ++ tl2) ++ [x] from fun x => by
+        simp only [List.append_assoc],
+      top_append _ _ (by simp only [List.length_append]; omega), mul_def, add_def, hhi, v1, v2]
+    simp only [Wiring.contrib, decode_sc env.w _ h2]
+    rw [ho0, hoe 1 (by decide), hoe 2 (by decide), hoe 3 (by decide), hoe 4 (by decide), hoe 5 (by decide)]
+    simp only [UInt64.reduceToNat]
+  · -- a strided zero: one strided side
+    have n1 : ¬ j < 6 := fun h => by have := (ult j 6 6 rfl).1 h; omega
+    have n2 : ¬ j < 6 + cnt (Model env) 6 := fun h => by
+      have := (ult _ _ _ (e6_toNat hw)).1 h; rw [l6] at h1; omega
+    have p3 : j < 6 + cnt (Model env) 6 + cnt (Model env) 7 :=
+      (ult _ _ _ (e7_toNat hw)).2 (by rw [l6] at h1 h2; rw [l7] at h2; omega)
+    rw [ite_eq_right_of_not n1, ite_eq_right_of_not n2, ite_eq_left_of p3, ite_eq_right_of_not (by decide), hk]
+    rw [l6] at h1 h2 hk; rw [l7] at h2
+    have hb := oSt_lt hw
+    have hjz : (j - 6 - cnt (Model env) 6).toNat = j.toNat - 6 - cntN env.w 6 := by
+      have c6 := cnt_toNat (env := env) 6 (by decide); simp only [UInt64.reduceToNat] at c6
+      have hj6 : (j - 6).toNat = j.toNat - 6 := u_sub (by simp only [UInt64.reduceToNat]; omega)
+      rw [u_sub (by rw [hj6, c6]; omega), hj6, c6]
+    have ho : (oSz (Model env) + 4 * (j - 6 - cnt (Model env) 6)).toNat =
+        oSzN env.w + 4 * (j.toNat - 6 - cntN env.w 6) := by
+      have hm : (4 * (j - 6 - cnt (Model env) 6)).toNat = 4 * (j.toNat - 6 - cntN env.w 6) := by
+        rw [u_mul (by rw [hjz]; simp only [UInt64.reduceToNat]; omega), hjz]; rfl
+      rw [u_add (by rw [oSz_toNat hw, hm]; unfold oSzN; omega), oSz_toNat hw, hm]
+    have hoe : ∀ e : UInt64, e.toNat < 4 →
+        (rd (Model env) (oSz (Model env) + 4 * (j - 6 - cnt (Model env) 6) + e)).toNat =
+          wd env.w (oSzN env.w + 4 * (j.toNat - 6 - cntN env.w 6) + e.toNat) :=
+      fun e he => rd_toNat _ _ (by rw [u_add (by rw [ho]; unfold oSzN; omega), ho])
+    have ho0 : (rd (Model env) (oSz (Model env) + 4 * (j - 6 - cnt (Model env) 6))).toNat =
+        wd env.w (oSzN env.w + 4 * (j.toNat - 6 - cntN env.w 6)) := rd_toNat _ _ ho
+    obtain ⟨tl1, e1, l1, v1⟩ := stridedSide_eq env t' (itemB (Model env) j) (itemK (Model env) j) 0
+      (itemB (Model env) j) mu n (rd (Model env) (oSz (Model env) + 4 * (j - 6 - cnt (Model env) 6)))
+      (rd (Model env) (oSz (Model env) + 4 * (j - 6 - cnt (Model env) 6) + 1))
+      (rd (Model env) (oSz (Model env) + 4 * (j - 6 - cnt (Model env) 6) + 2))
+      (rd (Model env) (oSz (Model env) + 4 * (j - 6 - cnt (Model env) 6) + 3)) ht61 hn
+    rw [e1, push_def]
+    refine ⟨tl1 ++ [_], by simp only [List.append_assoc]; rfl, by simp only [List.length_append, List.length_singleton]; omega, ?_⟩
+    rw [← List.append_assoc, top_append _ _ (by simp only [List.length_append]; omega), mul_def, hhi, v1, l6]
+    simp only [Wiring.contrib, decode_sz env.w _ h2]
+    rw [ho0, hoe 1 (by decide), hoe 2 (by decide), hoe 3 (by decide)]
+    simp only [UInt64.reduceToNat]
+  · -- a slice: one strided side over whole words
+    rw [l6, l7] at h1 hk
+    have hjn := hj
+    rw [nItems_decode] at hjn
+    have n1 : ¬ j < 6 := fun h => by have := (ult j 6 6 rfl).1 h; omega
+    have n2 : ¬ j < 6 + cnt (Model env) 6 := fun h => by have := (ult _ _ _ (e6_toNat hw)).1 h; omega
+    have n3 : ¬ j < 6 + cnt (Model env) 6 + cnt (Model env) 7 := fun h => by
+      have := (ult _ _ _ (e7_toNat hw)).1 h; omega
+    rw [ite_eq_right_of_not n1, ite_eq_right_of_not n2, ite_eq_right_of_not n3, ite_eq_right_of_not (by decide), hk]
+    generalize hi : j.toNat - 6 - cntN env.w 6 - cntN env.w 7 = i
+    have hi8 : i < cntN env.w 8 := by omega
+    have hjs : (j - 6 - cnt (Model env) 6 - cnt (Model env) 7).toNat = i := by
+      have c6 := cnt_toNat (env := env) 6 (by decide); have c7 := cnt_toNat (env := env) 7 (by decide)
+      simp only [UInt64.reduceToNat] at c6 c7
+      have hj6 : (j - 6).toNat = j.toNat - 6 := u_sub (by simp only [UInt64.reduceToNat]; omega)
+      rw [u_sub (by rw [u_sub (by rw [hj6, c6]; omega), hj6, c6, c7]; omega),
+        u_sub (by rw [hj6, c6]; omega), hj6, c6, c7, hi]
+    have hb := oSt_lt hw
+    have ho : (oSl (Model env) + 4 * (j - 6 - cnt (Model env) 6 - cnt (Model env) 7)).toNat = oSlN env.w + 4 * i := by
+      have hm : (4 * (j - 6 - cnt (Model env) 6 - cnt (Model env) 7)).toNat = 4 * i := by
+        rw [u_mul (by rw [hjs]; simp only [UInt64.reduceToNat]; omega), hjs]; rfl
+      rw [u_add (by rw [oSl_toNat hw, hm]; unfold oSlN oSzN; omega), oSl_toNat hw, hm]
+    generalize oSl (Model env) + 4 * (j - 6 - cnt (Model env) 6 - cnt (Model env) 7) = o at ho
+    have hoe : ∀ e : UInt64, e.toNat < 4 → (rd (Model env) (o + e)).toNat = wd env.w (oSlN env.w + 4 * i + e.toNat) :=
+      fun e he => rd_toNat _ _ (by rw [u_add (by rw [ho]; unfold oSlN oSzN; omega), ho])
+    have hst : ((rd (Model env) o >>> 6) <<< 6).toNat = wd env.w (oSlN env.w + 4 * i) / 64 * 64 := by
+      rw [UInt64.toNat_shiftLeft, u_shr _ _ (by decide), rd_toNat _ _ ho]
+      simp only [UInt64.reduceToNat, Nat.shiftLeft_eq]
+      rw [show (6 : Nat) % 64 = 6 from rfl, Nat.mod_eq_of_lt (by
+        have := wd_lt env.w (oSlN env.w + 4 * i)
+        have := Nat.div_mul_le_self (wd env.w (oSlN env.w + 4 * i)) 64; rw [show (2 : Nat) ^ 6 = 64 from rfl]; omega)]
+    obtain ⟨tl1, e1, l1, v1⟩ := stridedSide_eq env t' (itemB (Model env) j) (itemK (Model env) j) 0
+      (itemB (Model env) j) mu n ((rd (Model env) o >>> 6) <<< 6) (rd (Model env) (o + 1) * 64)
+      (rd (Model env) (o + 2)) 64 ht61 hn
+    rw [e1, push_def]
+    refine ⟨tl1 ++ [_], by simp only [List.append_assoc]; rfl, by simp only [List.length_append, List.length_singleton]; omega, ?_⟩
+    rw [← List.append_assoc, top_append _ _ (by simp only [List.length_append]; omega), mul_def, hhi, v1]
+    simp only [Wiring.contrib, decode_sl env.w _ hi8, List.length_map, List.length_range]
+    rw [hst, hoe 2 (by decide)]
+    simp only [UInt64.reduceToNat]
+    congr 1
+    -- the stride: exact when the slice has two or more words (`Wiring.ok`), irrelevant otherwise
+    by_cases hc : wd env.w (oSlN env.w + 4 * i + 2) ≤ 1
+    · exact stridedSide_count_le_one _ _ _ _ _ _ _ _ hc
+    · have hsl := hok.2.2.2.2.2.2.2.2.2.1 _ (List.mem_of_getElem? (decode_sl env.w i hi8))
+      simp only [List.length_map, List.length_range] at hsl
+      rcases hsl.2.1 with h0 | hlt
+      · exact absurd (congrArg List.length h0) (by simp; omega)
+      · have hbveq : (decode env.w).bitVars = wd env.w 0 := rfl
+        rw [hbveq] at hlt
+        have hbv : wd env.w 0 ≤ 64 := hw.1
+        have hsw : wd env.w (oSlN env.w + 4 * i + 1) < 2 ^ 58 := by
+          have : 2 ^ (wd env.w 0 - 6) ≤ 2 ^ 58 := Nat.pow_le_pow_right (by decide) (by omega)
+          have h2 : wd env.w (oSlN env.w + 4 * i + 1) ≤
+              (wd env.w (oSlN env.w + 4 * i + 2) - 1) * wd env.w (oSlN env.w + 4 * i + 1) :=
+            Nat.le_mul_of_pos_left _ (by omega)
+          omega
+        rw [u_mul (by rw [hoe 1 (by decide)]; simp only [UInt64.reduceToNat]; omega), hoe 1 (by decide)]
+        rfl
+
+end wblock
+
+/-! ## The weight -/
+
+section weight
+
+variable {env : Env F}
+
+/-- When `evalAt` builds no run table (the word and subword lists are empty), no item `2 .. 5`
+is a block. -/
+theorem itemAt_words_none (hz : ¬ ((cnt (Model env) 2 != 0 || cnt (Model env) 3 != 0 ||
+      cnt (Model env) 4 != 0 || cnt (Model env) 5 != 0) = true))
+    (j : Nat) (h1 : 2 ≤ j) (h2 : j < 6) : itemAt (decode env.w) j = none := by
+  simp only [Bool.or_eq_true, bne_iff_ne, ne_eq, not_or, Decidable.not_not] at hz
+  obtain ⟨⟨⟨z2, z3⟩, z4⟩, z5⟩ := hz
+  have hz' : ∀ k : UInt64, k.toNat < 9 → cnt (Model env) k = 0 → cntN env.w k.toNat = 0 :=
+    fun k hk e => by rw [← cnt_toNat k hk, e]; rfl
+  have hc : cntN env.w j = 0 := by
+    rcases (by omega : j = 2 ∨ j = 3 ∨ j = 4 ∨ j = 5) with rfl | rfl | rfl | rfl
+    · exact hz' 2 (by decide) z2
+    · exact hz' 3 (by decide) z3
+    · exact hz' 4 (by decide) z4
+    · exact hz' 5 (by decide) z5
+  unfold itemAt
+  rw [ite_eq_left_of h2, listLen_decode _ _ h2, hc]
+  rfl
+
+variable (hw : WordsOk env.w) (hok : (decode env.w).ok)
+include hw hok
+
+/-- **The compiled weight is the wiring's weight.** For a scratch list below `2 ^ 59` entries,
+`evalAt` with `tgt = false` at `μ = muOf` and any `n` with `6 ≤ n ≤ 64` appends at most
+`2 ^ 60 + 2 ^ 48` entries and pushes `(decode w).weightAt r ρ`, `r` the first `μ` coordinates of
+the point and `ρ` the `n` after them. `WiringSpec.weightAt_eq` holds for every `ρ`, so `n` need not
+be `bitVars`: the transparent verifier evaluates at `bitVars` coordinates and the hiding one at one
+more. Hypotheses: `WordsOk` (the receiver checks it on the words), `(decode w).ok`
+(`validate_bounds` and the placement), and `6 ≤ n ≤ 64` (the caller's point: `bitVars` is at least
+6 by `Wiring.ok` and at most 64 by `WordsOk`). -/
+theorem evalAt_weight_eq (t : List F) (n : UInt64) (ht : t.length < 2 ^ 59) (hn6 : 6 ≤ n.toNat)
+    (hn : n.toNat ≤ 64) :
+    ∃ tail : List F, evalAt (H := Model env) false t (muOf (Model env)) n = t ++ tail ∧
+      tail.length ≤ 2 ^ 60 + 2 ^ 48 ∧
+      (top (H := Model env) (t ++ tail) : F) =
+        (decode env.w).weightAt (vec env.x 0 (muOf (Model env))) (vec env.x (muOf (Model env)) n) := by
+  have hmu := mu_toNat hw hok
+  generalize muOf (Model env) = mu at hmu ⊢
+  unfold evalAt
+  rw [legacyFlat_eq]
+  cases hnl : (decode env.w).legacyFlat
+  · simp only [Bool.false_eq_true, ite_false, Bool.not_false, Bool.and_true]
+    have htb : (Ops.len (H := Model env) t).toNat = t.length := by rw [len_def, u_ofNat (by omega)]
+    let g : Placed → F := fun P => mul (P.hiScale (vec env.x 0 mu))
+      ((decode env.w).contrib P.kind (P.rk (vec env.x 0 mu)) (P.rb (vec env.x 0 mu)) (vec env.x mu n))
+    have hgoal : (decode env.w).weightAt (vec env.x 0 mu) (vec env.x mu n) =
+        sumList ((layoutFrom 0 (decode env.w).plan).map g) := rfl
+    rw [hgoal]
+    by_cases hwd : (cnt (Model env) 2 != 0 || cnt (Model env) 3 != 0 || cnt (Model env) 4 != 0 ||
+        cnt (Model env) 5 != 0) = true
+    · rw [ite_eq_left_of hwd, runTable_eq t mu (by omega)]
+      obtain ⟨tl, e1, e2, e3⟩ := walk_place hw hok hnl false mu n (Ops.len (H := Model env) t) hmu
+        (t ++ tableList (vec env.x 0 6) (vec env.x mu 6) 4096) g (2 ^ 44 + 1)
+        (by simp only [List.length_append, tableList_length]; omega)
+        (fun pre j c hl hj it hit _ hm => blockAt_weight hw hok _ mu n _ j c
+          (fun _ _ => ⟨t, pre, htb, rfl⟩) hl hn6 hn hj it hit hm (by omega))
+      rw [List.append_assoc] at e1 e3
+      exact ⟨_, e1, by simp only [List.length_append, tableList_length]; omega, e3⟩
+    · rw [ite_eq_right_of_not hwd]
+      obtain ⟨tl, e1, e2, e3⟩ := walk_place hw hok hnl false mu n (Ops.len (H := Model env) t) hmu t g
+        (2 ^ 44 + 1) (by omega)
+        (fun pre j c hl hj it hit _ hm => blockAt_weight hw hok _ mu n _ j c
+          (fun h1 h2 => by rw [itemAt_words_none hwd _ h1 h2] at hit; cases hit)
+          hl hn6 hn hj it hit hm (by omega))
+      exact ⟨tl, e1, by omega, e3⟩
+  · simp only [ite_true]
+    refine ⟨_, push_def _ _, by simp, ?_⟩
+    rw [top_append _ _ (by omega)]
+    unfold Wiring.weightAt
+    rw [legacy_place hnl _ (by rw [vec_length, hmu])
+      (fun K rk rb => (decode env.w).contrib K rk rb (vec env.x mu n))]
+    simp only [Wiring.contrib]
+    obtain ⟨e0, -⟩ := decode_len env.w
+    have h0 := cnt_lt hw 0 (by decide)
+    have hb := oSt_lt hw
+    have c0 := cnt_toNat (env := env) 0 (by decide); simp only [UInt64.reduceToNat] at c0
+    rw [add_def, sum_eq, sum_eq, cnt_toNat 0 (by decide), cnt_toNat 1 (by decide)]
+    simp only [UInt64.reduceToNat]
+    rw [show (decode env.w).equal = (List.range (cntN env.w 0)).map fun k =>
+        (wd env.w (10 + 2 * k), wd env.w (10 + 2 * k + 1)) from rfl,
+      show (decode env.w).fixed = (List.range (cntN env.w 1)).map fun k =>
+        (wd env.w (oFxN env.w + 2 * k), decide (wd env.w (oFxN env.w + 2 * k + 1) ≠ 0)) from rfl,
+      sumIdx_rangeMap, sumIdx_rangeMap, List.length_map, List.length_range]
+    congr 1
+    · apply sumTo_congr
+      intro k hk
+      have hk' := k_lt hw 0 (by decide) k hk
+      have g1 := rdk (env := env) 10 2 1 10 rfl k (by omega) (by simp only [UInt64.reduceToNat]; omega)
+      have g0 := rdk0 (env := env) 10 2 10 rfl k (by omega) (by simp only [UInt64.reduceToNat]; omega)
+      simp only [UInt64.reduceToNat] at g0 g1
+      rw [mul_def, add_def, eq_def, eq_def, eq_def, g0, g1, u_ofNat (by omega)]
+    · apply sumTo_congr
+      intro k hk
+      have hk' := k_lt hw 1 (by decide) k hk
+      have g0 := rdk0 (env := env) (oFx (Model env)) 2 _ (oFx_toNat hw) k (by omega)
+        (by simp only [UInt64.reduceToNat]; unfold oStN oSfN oScN oFwN oWcN at hb; omega)
+      simp only [UInt64.reduceToNat] at g0
+      have hidx : (cnt (Model env) 0 + UInt64.ofNat k).toNat = cntN env.w 0 + k := by
+        rw [u_add (by rw [c0, u_ofNat (by omega)]; omega), c0, u_ofNat (by omega)]
+      rw [mul_def, eq_def, eq_def, hidx, g0]
+
+/-- **What the compiled code computes.** In characteristic two and at the table point's
+`bitVars` coordinates `ρ`, the weight `evalAt` pushes (`sw_wiring_weight`) is the multilinear
+extension at `ρ` of `Spine.Wiring.wiringWeight (decode w).constraints r`, the weight table of the
+expanded constraint list at the drawn `r`, and the target it pushes (`sw_wiring_target`, at `n = 0`)
+is `wiringTarget (decode w).constraints r`. Hypotheses: `WordsOk` (the receiver checks it on the
+words), `(decode w).ok` (`validate_bounds` and the placement), `Char2 F` (the field is
+`GF(2^320)`), and `n = bitVars` (the caller's point). Outside the proof: that the Rust operations
+compute what the model instance `WiringCSound.instModel` says (the kernel contract in
+`dsig-v2/crates/dsig-slab/src/wiring_lean.rs`: field products and sums, `eq` tables, a scratch list
+that refuses a stale token), and that `wiring_lean::words` writes the layout `decode` reads. -/
+theorem evalAt_mle (h2 : Char2 F) (t : List F) (n : UInt64) (ht : t.length < 2 ^ 59)
+    (hn : n.toNat = (decode env.w).bitVars) :
+    (∃ tail : List F, evalAt (H := Model env) false t (muOf (Model env)) n = t ++ tail ∧
+      tail.length ≤ 2 ^ 60 + 2 ^ 48 ∧
+      (top (H := Model env) (t ++ tail) : F) =
+        mle (Dsig.Spine.Wiring.wiringWeight (decode env.w).constraints (vec env.x 0 (muOf (Model env))))
+          (vec env.x (muOf (Model env)) n)) ∧
+    (∃ tail : List F, evalAt (H := Model env) true t (muOf (Model env)) 0 = t ++ tail ∧
+      tail.length ≤ 2 ^ 17 ∧
+      (top (H := Model env) (t ++ tail) : F) =
+        Dsig.Spine.Wiring.wiringTarget (decode env.w).constraints (vec env.x 0 (muOf (Model env)))) := by
+  have hr : (vec env.x 0 (muOf (Model env))).length = (decode env.w).place.2 := by
+    rw [vec_length, mu_toNat hw hok]; rfl
+  have hρ : (vec env.x (muOf (Model env)) n).length = (decode env.w).bitVars := by rw [vec_length, hn]
+  obtain ⟨tl, e1, e2, e3⟩ := evalAt_weight_eq hw hok t n ht (by rw [hn]; exact hok.1) (by rw [hn]; exact hw.1)
+  obtain ⟨tl', f1, f2, f3⟩ := evalAt_target_eq hw hok t 0 ht
+  exact ⟨⟨tl, e1, e2, by rw [e3, weightAt_eq_mle h2 _ hok _ _ hr hρ]⟩,
+    ⟨tl', f1, f2, by rw [f3, target_eq h2 _ hok _ hr]⟩⟩
+
+end weight
 
 end Dsig.Verifier.WiringCEval
