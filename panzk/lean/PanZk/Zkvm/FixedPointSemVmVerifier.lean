@@ -624,7 +624,7 @@ def fpCoprocessorChainRowSrc : SemSrc := SP.regionC 5 "fp_coprocessor_chain_row"
 
   let okF ← SP.ltu isFirst two; let okL ← SP.ltu isLast two
   let badBoundary ← neqWords [isFirst] [prevWasLast]
-  let okFam ← SP.ltu famTag (← SP.const 11#64)
+  let okFam ← SP.ltu famTag (← SP.const 12#64)
   let fMask ← SP.bit0 isFirst
   let effRun ← SP.mux fMask z curRunIdx
   let effBase ← SP.mux fMask z curMaskBase
