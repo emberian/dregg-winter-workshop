@@ -30,7 +30,7 @@ separately.
 | One up-front length and cone check | `preflight` supplies the bounds for every intermediate increment. `Guards.exact` rules out 32-bit wrap. |
 | Extend a retained head | `Prepared.anchor` agrees with appending the suffix to the original [inductive history](../../panzk/lean/PanZk/Zkvm/JournalInduction.lean). |
 | Split work across restarts | `Prepared.compose` and `Path.compose` concatenate adjacent parts while preserving their exact operation order. |
-| Bound the registered history | `qrom148_limit` gives at most 524,288 statements under the current 2²⁰-node allowance, which charges two nodes per statement. This is an upper bound on count, with no guarantee that every intermediate shape fits. |
+| Bound the registered history | `cone_count_limit` gives at most 524,288 statements under the current 2²⁰-node allowance, which charges two nodes per statement. This is an upper bound on count, with no guarantee that every intermediate shape fits. |
 | Keep the original application's invariant | `Path.extendRun` extends an existing legal run by precisely the number of added entries. `resume` gives that result for the recursive route with explicit failure alternatives. |
 
 ## Two evidence paths

@@ -226,7 +226,10 @@ theorem Path.extendRun {a b z : A} {n : Nat} {legal : A → A → Prop}
     exact .append ih (erase _ _ _ step)
 
 /-- The direct route needs native validity for each suffix statement.
-Only an endpoint collision remains as a failure alternative here. -/
+Only an endpoint collision remains as a failure alternative here.
+`Realizes` is a hypothesis: the only instance, `PaymentCheckpoint.realizes`,
+derives it from the unproved `Extracts`. The same holds for
+`recursive_path`, `resume` and `commit_path`. -/
 theorem native_path (sem : Realizes r p) (h : Prepared r p base xs c)
     (valid : Native r xs) :
     Path p base.state xs c.state ∨ Located r p base xs (PairClash p) := by
@@ -266,7 +269,9 @@ theorem resume {a : A} {legal : A → A → Prop}
     exact .inl (path.extendRun erase past)
   · exact .inr bad
 
-theorem qrom148_limit (h : Prepared r p base xs c) (ne : xs ≠ [])
+/-- With a cone allowance of 2^20 nodes at two nodes per statement, a
+nonempty prepared suffix ends at count at most 2^19. -/
+theorem cone_count_limit (h : Prepared r p base xs c) (ne : xs ≠ [])
     (profile : p.cone = 2^20) : c.count.toNat ≤ 524288 := by
   have lim := h.limit ne
   rw [profile] at lim
@@ -340,7 +345,7 @@ theorem commit_path {pin : K → Cursor D A → P} {k k' : K}
   · exact .inr (.inl bad)
 
 #assert_std_axioms Prepared.count Prepared.limit Prepared.compose Prepared.stale
-  fork_refused recover native_path recursive_path Path.compose resume qrom148_limit
+  fork_refused recover native_path recursive_path Path.compose resume cone_count_limit
   preflight Prepared.anchor pinned Prepared.stale_pin commit_path
 
 end PanZk.Zkvm.JournalCheckpoint
