@@ -1,0 +1,9 @@
+snapshot version 1.2.0
+slot 482658241
+bank hash 6A8v6BbokFAne8iyzF38WQXxiGHo8EVbYBW8rTANfHe9
+block id CQemwixrAb8h7BvUAW5TPdfJ5GFiJmYfMPt5igSgcHmr
+signature count 600
+capitalization 639435467001959162
+lamports per signature 5000
+block height 460660200
+lattice hash blake3 7Vxgj5sxq6sLoSbqAxfTvy1YVn2NmAUYRMT6QjMx8wk4
