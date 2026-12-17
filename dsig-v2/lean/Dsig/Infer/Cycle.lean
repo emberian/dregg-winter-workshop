@@ -5,7 +5,7 @@ import Dsig.Compiler.SlabKeccak
 /-! # `Dsig.Infer.Cycle`: one token as a step of the recursive cycle
 
 A block of tokens is folded into one receipt by the recursive cycle of `dsig-sheetpan`
-(`transition::join::prefix::Cycle`): a registered step program advanced once per token, every
+(`transition::prefix::Cycle`): a registered step program advanced once per token, every
 receipt the same size. This module writes the token step as that program.
 
 **The step.** `cycleProg cfg seed` is the integer program of `Dsig.Infer.Model` (the same
