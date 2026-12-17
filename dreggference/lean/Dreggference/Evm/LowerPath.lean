@@ -181,13 +181,17 @@ theorem Supported_mono (keys more : List Expr) : ∀ e : Expr, Supported keys e 
   | .op2 o a b, h => by
     simp only [Supported, Bool.and_eq_true] at h ⊢
     exact ⟨⟨h.1.1, Supported_mono keys more a h.1.2⟩, Supported_mono keys more b h.2⟩
+  | .op3 o a b c, h => by
+    simp only [Supported, Bool.and_eq_true] at h ⊢
+    exact ⟨⟨Supported_mono keys more a h.1.1, Supported_mono keys more b h.1.2⟩,
+      Supported_mono keys more c h.2⟩
   | .load hh x, h => by
     rw [supported_load] at h ⊢
     simp only [Bool.or_eq_true, decide_eq_true_eq, Bool.and_eq_true] at h ⊢
     rcases h with hm | ⟨hx, hl⟩
     · exact Or.inl (List.mem_append_left _ hm)
     · exact Or.inr ⟨Supported_mono keys more x hx, supLoad_mono keys more hh x hl⟩
-  | .arg _, h | .env _, h | .obs _, h | .op3 _ _ _ _, h | .keccak _, h | .word _, h
+  | .arg _, h | .env _, h | .obs _, h | .keccak _, h | .word _, h
   | .rdsize _, h => by
     simp only [Supported, decide_eq_true_eq] at h ⊢
     exact List.mem_append_left _ h
@@ -452,10 +456,56 @@ theorem compileE_noPub (ins : Inputs) (e : Expr) : NoPub (compileE ins e) := by
     · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.bind (compileE_noPub ins _) fun _ =>
         NoPub.bind (NoPub.of (andW_pubIoRev _ _)) fun _ => NoPub.pure _
     · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.bind (compileE_noPub ins _) fun _ =>
+        NoPub.of (mulL_pubIoRev _ _)
+    · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.bind (compileE_noPub ins _) fun _ =>
+        NoPub.bind (NoPub.of (divModL_pubIoRev _ _)) fun _ => NoPub.pure _
+    · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.bind (compileE_noPub ins _) fun _ =>
+        NoPub.bind (NoPub.of (divModL_pubIoRev _ _)) fun _ => NoPub.pure _
+    · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.bind (compileE_noPub ins _) fun _ =>
+        NoPub.of (sdivL_pubIoRev _ _)
+    · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.bind (compileE_noPub ins _) fun _ =>
+        NoPub.of (smodL_pubIoRev _ _)
+    · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.of (expK_pubIoRev _ _)
+    · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.bind (compileE_noPub ins _) fun _ =>
+        NoPub.bind (compileE_noPub ins _) fun _ => NoPub.of (addmodL_pubIoRev _ _ _)
+    · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.bind (compileE_noPub ins _) fun _ =>
+        NoPub.bind (compileE_noPub ins _) fun _ => NoPub.of (mulmodL_pubIoRev _ _ _)
+    · exact NoPub.bind (compileE_noPub ins _) fun _ => NoPub.bind (compileE_noPub ins _) fun _ =>
         NoPub.bind (compileE_noPub ins _) fun _ => NoPub.bind (compileE_noPub ins _) fun _ =>
         NoPub.bind (NoPub.of (isZeroW_pubIoRev _)) fun _ => selectW_noPub _ _ _
     · exact NoPub.pure _
 termination_by sizeOf e
+
+/-- A builder that emits no multiplication row. -/
+def NoMul {α : Type} (m : SlabM α) : Prop := ∀ s, (m.run s).2.mulRowsRev = s.mulRowsRev
+
+theorem NoMul.pure {α : Type} (a : α) : NoMul (Pure.pure a : SlabM α) := fun _ => rfl
+
+theorem NoMul.bind {α β : Type} {m : SlabM α} {k : α → SlabM β} (hm : NoMul m)
+    (hk : ∀ a, NoMul (k a)) : NoMul (m >>= k) := by
+  intro s
+  simp only [SlabM.run_bind]
+  rw [hk, hm]
+
+theorem NoMul.build {α : Type} {m : SlabM α} (h : NoMul m) : (SlabM.build m).mulRows = [] := by
+  show (m.run SlabSt.empty).2.mulRowsRev.reverse = []
+  rw [h]; rfl
+
+theorem materializeW_noMul : ∀ ls : List SlabLin, NoMul (materializeW ls)
+  | [] => NoMul.pure _
+  | a :: as => by
+    unfold materializeW
+    exact NoMul.bind (fun _ => rfl) fun _ => NoMul.bind (fun _ => rfl) fun _ =>
+      NoMul.bind (materializeW_noMul as) fun _ => NoMul.pure _
+
+theorem wordMsgW_noMul (ls : List SlabLin) : NoMul (wordMsgW ls) := by
+  unfold wordMsgW
+  refine NoMul.bind (materializeW_noMul _) fun _ => ?_
+  refine NoMul.bind (fun _ => rfl) fun _ => ?_
+  refine NoMul.bind (fun _ => rfl) fun _ => ?_
+  refine NoMul.bind (fun _ => rfl) fun _ => ?_
+  refine NoMul.bind (fun _ => rfl) fun _ => ?_
+  exact NoMul.pure _
 
 theorem wordMsgW_noPub (ls : List SlabLin) : NoPub (wordMsgW ls) := by
   unfold wordMsgW

@@ -1030,6 +1030,40 @@ theorem updateBody_noPub (U : Update) (pub : WVec 16) (st : WVec (64 * U.levels.
   refine Sym.NoPub.bind (Sym.NoPub.of fun _ => rfl) fun _ => ?_
   exact Sym.NoPub.of fun _ => rfl
 
+theorem chainW_noMul (sb : Nat) : ∀ (ls : List Level) (d : Nat) (bot : WVec 4), Sym.NoMul (chainW sb d ls bot)
+  | [], _, _ => Sym.NoMul.pure _
+  | l :: ls, d, bot => Sym.NoMul.bind (chainW_noMul sb ls (d + 1) bot) fun _ => fun _ => rfl
+
+theorem valCheckW_noMul (L : Nat) (vw : List WWord) : Sym.NoMul (valCheckW L vw) := by
+  unfold valCheckW
+  refine Sym.NoMul.bind (fun _ => rfl) fun _ => ?_
+  refine Sym.NoMul.bind (fun _ => rfl) fun _ => ?_
+  refine Sym.NoMul.bind (fun _ => rfl) fun _ => ?_
+  refine Sym.NoMul.bind (fun _ => rfl) fun _ => ?_
+  refine Sym.NoMul.bind (fun _ => rfl) fun _ => ?_
+  split
+  · exact fun _ => rfl
+  · exact Sym.NoMul.pure _
+
+theorem updateBody_noMul (U : Update) (pub : WVec 16) (st : WVec (64 * U.levels.length)) :
+    Sym.NoMul (updateBody U pub st) := by
+  unfold updateBody
+  refine Sym.NoMul.bind (Sym.wordMsgW_noMul _) fun _ => ?_
+  refine Sym.NoMul.bind (Sym.wordMsgW_noMul _) fun _ => ?_
+  refine Sym.NoMul.bind (valCheckW_noMul _ _) fun _ => ?_
+  refine Sym.NoMul.bind (valCheckW_noMul _ _) fun _ => ?_
+  refine Sym.NoMul.bind (fun _ => rfl) fun _ => ?_
+  refine Sym.NoMul.bind (fun _ => rfl) fun _ => ?_
+  refine Sym.NoMul.bind (chainW_noMul _ _ _ _) fun _ => ?_
+  refine Sym.NoMul.bind (chainW_noMul _ _ _ _) fun _ => ?_
+  refine Sym.NoMul.bind (fun _ => rfl) fun _ => ?_
+  exact fun _ => rfl
+
+/-- The storage update circuit has AND rows only. -/
+theorem updateCircuit_mulRows (U : Update) : (updateCircuit U).mulRows = [] :=
+  Sym.NoMul.build (Sym.NoMul.bind (fun _ => rfl) fun _ => Sym.NoMul.bind (fun _ => rfl) fun _ =>
+    Sym.NoMul.bind (updateBody_noMul U _ _) fun _ => Sym.NoMul.pure _)
+
 theorem updateBody_sound (w : Nat → BitVec 64) (U : Update) (hU : U.ok = true) (pub : WVec 16)
     (st : WVec (64 * U.levels.length)) :
     SlabSound w (updateBody U pub st) (fun _ => UpdateConcl U w pub.words) := by

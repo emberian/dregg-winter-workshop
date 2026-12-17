@@ -74,7 +74,11 @@ theorem update_piece (U : Update) (hU : U.ok = true) {c : Circuit} (hc : updateC
       ∃ P P' : Node, Wf true P ∧ P.isStub = false ∧ rootOf P = pubBytes pubIo 0 ∧
         P.get U.key = some (some (rlpBytes (beBytes (Sym.pubNat pubIo 2)))) ∧
         P.storeAll [(U.key, Sym.pubNat pubIo 3)] = some P' ∧ rootOf P' = pubBytes pubIo 1 :=
-  ⟨_, rfl, liftKeccak_piece _ c hc rfl v seg x _ (fun _ h => TrieCircuit.update_proved U hU h) hw hcl hp⟩
+  ⟨_, rfl, liftKeccak_piece _ c hc (by
+    show ((updateCircuit U).mulRows.isEmpty && (updateCircuit U).shoutReads.isEmpty &&
+      (updateCircuit U).blocks.isEmpty) = true
+    rw [TrieCircuit.updateCircuit_mulRows]; rfl) v seg x _
+    (fun _ h => TrieCircuit.update_proved U hU h) hw hcl hp⟩
 
 #assert_std_axioms update_proved update_root acct_root update_piece
 
