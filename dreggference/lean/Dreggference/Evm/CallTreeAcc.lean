@@ -37,6 +37,13 @@ the frame calls without creating or self-destructing. `Tree.acc_view`: if the ac
 the view of the frame's world, the links hold and the children are settled as their own
 statements say (`ChildOk`), then `Tree.Observed` holds, the run is not a fault, and a finished run
 leaves the world whose view the replay gives.
+
+A call tree's accesses (`KeyTree.acc`): the root's, each child's those of the first child statement
+that applies to it. `KeyTree.acc_view` proves `ChildOk` for every frame by induction over the tree,
+and `keyTree_acc_run` is the bridge: for accepted keys and linked frames, if the transaction's
+accesses replay on the view of the root's world, Jaune's `Frame.run` of the root equals the call
+tree's result and a finished run leaves the replay's view. `CallTree.keyTree_run_eq`'s observation
+hypothesis is gone; what remains per frame is `Tree.Linked`.
 -/
 
 namespace Dreggference.Evm.Sym
@@ -954,5 +961,221 @@ theorem Tree.acc_view (hc : ¬ Collision) {subOk : Frame → Prop} {sub : Frame 
 
 #assert_std_axioms steps_append Tree.acc_view
 
+
+/-! ## A call tree's accesses -/
+
+/-- A key tree's root statement. -/
+noncomputable def KeyTree.stmt : KeyTree → Frame.Running → Option (Tree × Env)
+  | .node k _ => k.stmt
+
+mutual
+/-- **A transaction's accesses at frame granularity**: the root's statement's tree read along its
+linked run, each child's accesses those of the first child statement that applies to it. -/
+noncomputable def KeyTree.acc : KeyTree → Frame.Running → Option (List Acc)
+  | .node k kids, cr => (k.stmt cr).map fun (t, env) =>
+      t.acc (fun child => match enter child with
+          | .done _ => []
+          | .run cr' => (KeyTree.firstAcc kids cr').getD [])
+        (CallTree.sub (KeyTree.toCalls kids)) k.words env env.store (strip cr.state)
+noncomputable def KeyTree.firstAcc : List KeyTree → Frame.Running → Option (List Acc)
+  | [], _ => none
+  | k :: ks, cr =>
+    match k.acc cr with
+    | some a => some a
+    | none => KeyTree.firstAcc ks cr
+end
+
+mutual
+/-- Every frame of the tree the run reaches is linked (`Tree.Linked`), each child by the first
+child statement that applies to it. -/
+def KeyTree.Linked : KeyTree → Frame.Running → Prop
+  | .node k kids, cr => ∀ t env, k.stmt cr = some (t, env) →
+      t.Linked (fun child => match enter child with
+          | .done _ => True
+          | .run cr' => KeyTree.FirstLinked kids cr')
+        (CallTree.sub (KeyTree.toCalls kids)) k.words env (strip cr.state)
+def KeyTree.FirstLinked : List KeyTree → Frame.Running → Prop
+  | [], _ => False
+  | k :: ks, cr => (k.stmt cr ≠ none ∧ k.Linked cr) ∨ (k.stmt cr = none ∧ KeyTree.FirstLinked ks cr)
+end
+
+theorem KeyTree.toCall_res (T : KeyTree) (cr : Frame.Running) :
+    T.toCall.res cr = (T.stmt cr).map fun (t, env) =>
+      t.runWith (CallTree.sub (match T with | .node _ kids => KeyTree.toCalls kids)) env (strip cr.state) := by
+  obtain ⟨k, kids⟩ := T
+  simp only [KeyTree.toCall, KeyTree.stmt]
+  exact CallTree.res_node _ _ cr
+
+theorem KeyTree.acc_isSome (T : KeyTree) (cr : Frame.Running) : (T.acc cr).isSome = (T.stmt cr).isSome := by
+  obtain ⟨k, kids⟩ := T
+  simp only [KeyTree.acc, KeyTree.stmt, Option.isSome_map]
+
+theorem KeyTree.firstAcc_of_linked : ∀ (ks : List KeyTree) (cr : Frame.Running),
+    KeyTree.FirstLinked ks cr → ∃ evs, KeyTree.firstAcc ks cr = some evs
+  | [], _, h => h.elim
+  | k :: ks, cr, h => by
+    simp only [KeyTree.firstAcc]
+    rcases h with ⟨hs, _⟩ | ⟨hs, h⟩
+    · cases ha : k.acc cr with
+      | some a => exact ⟨a, rfl⟩
+      | none =>
+        have := KeyTree.acc_isSome k cr
+        rw [ha] at this
+        cases hst : k.stmt cr with
+        | none => exact absurd hst hs
+        | some _ => rw [hst] at this; cases this
+    · have : k.acc cr = none := by
+        have := KeyTree.acc_isSome k cr
+        rw [hs] at this
+        exact Option.not_isSome_iff_eq_none.mp (by simpa using this)
+      rw [this]
+      exact KeyTree.firstAcc_of_linked ks cr h
+
+/-- A key statement is read in its frame's context and entry storage. -/
+theorem keyStmt_env {feats : List Feature} {code : ByteArray} {sh : Shape} {pubIo : List (BitVec 64)}
+    {obs : Nat → U256} {rd : Nat → Bytes} {cr : Frame.Running} {t : Tree} {env : Env}
+    (h : keyStmt feats code sh pubIo obs rd cr = some (t, env)) : env.ctx = cr.context := by
+  unfold keyStmt at h
+  split at h
+  · cases h
+  · dsimp only at h
+    split at h
+    · simp only [Option.some.injEq, Prod.mk.injEq] at h
+      obtain ⟨_, rfl⟩ := h
+      exact (Env.withDefs_ctx _ _).1
+    · cases h
+
+theorem keyFrame_env {k : KeyFrame} {cr : Frame.Running} {t : Tree} {env : Env}
+    (h : k.stmt cr = some (t, env)) : env.ctx = cr.context := keyStmt_env h
+
+mutual
+/-- **A call tree's accesses replaying on the view settle every frame.** Unless Keccak-256 has a
+collision, without state gas: for a running frame a key tree applies to, if the tree's frames are
+linked and its accesses replay on the view of the frame's world to `g`, the call tree's result is
+neither `off` nor a fault, and where it finishes the view of its world is `g`. -/
+theorem KeyTree.acc_view (hc : ¬ Collision) : ∀ (T : KeyTree) (cr : Frame.Running) (evs : List Acc)
+    (g : Key → Val), cr.context.block.rules.stateGas = none → T.Linked cr → T.acc cr = some evs →
+    Acc.steps (view cr.state.world.state) evs = some g →
+    ∃ r, T.toCall.res cr = some r ∧ r ≠ .off ∧ r ≠ .fault ∧
+      ∀ out s, r = .finished out s → view s.world.state = g
+  | .node k kids, cr, evs, g, hsg, hl, ha, hs => by
+    simp only [KeyTree.acc] at ha
+    obtain ⟨⟨t, env⟩, hst, hev⟩ := Option.map_eq_some_iff.mp ha
+    subst hev
+    have henv := keyFrame_env hst
+    have hsg' : env.ctx.block.rules.stateGas = none := by rw [henv]; exact hsg
+    have hch : ChildOk (fun child => match enter child with
+          | .done _ => True
+          | .run cr' => KeyTree.FirstLinked kids cr')
+        (CallTree.sub (KeyTree.toCalls kids))
+        (fun child => match enter child with
+          | .done _ => []
+          | .run cr' => (KeyTree.firstAcc kids cr').getD []) env.ctx.block := by
+      intro child Wc We g' hk hblk hx hok hs'
+      dsimp only at hs' hx
+      cases hen : enter child with
+      | done x =>
+        rw [hen] at hs'
+        dsimp only at hs'
+        simp only [List.append_nil] at hs'
+        refine ⟨x, by simp only [CallTree.sub, hen], fun r hr hf => ?_⟩
+        subst hr
+        obtain ⟨w, ht, hw⟩ := enter_done_world hk hen hf
+        exact ⟨w, hw, view_transfer hc hok ht hs'⟩
+      | run cr' =>
+        rw [hen] at hs' hx
+        dsimp only at hs' hx
+        obtain ⟨evs', hfa⟩ := KeyTree.firstAcc_of_linked kids cr' hx
+        rw [hfa, Option.getD_some, steps_append] at hs'
+        obtain ⟨g1, hs1, hs2⟩ := Option.bind_eq_some_iff.mp hs'
+        have hv1 := view_transfer hc hok (enter_run_world hk hen) hs1
+        have hsgc : cr'.context.block.rules.stateGas = none := by
+          rw [(enter_run hen).2.1, hblk]; exact hsg'
+        rw [← hv1] at hs2
+        obtain ⟨r, hr, hoff, hfault, hfin⟩ := KeyTree.firstAcc_view hc kids cr' evs' g' hsgc hx hfa hs2
+        have hsub : ∀ x, Res.settled child r = some x → CallTree.sub (KeyTree.toCalls kids) child = some x := by
+          intro x hx'; simp only [CallTree.sub, hen, hr, Option.bind_some]; exact hx'
+        cases r with
+        | finished out s =>
+          obtain ⟨r0, hr0, _, hw0⟩ := settle_finished_world hk out s
+          refine ⟨.ok r0, hsub _ (by simp only [Res.settled, hr0]), fun r' hr' _ => ?_⟩
+          cases hr'
+          exact ⟨s.world, hw0, hfin out s rfl⟩
+        | reverted out s =>
+          refine ⟨_, hsub _ rfl, fun r' hr' hf' => ?_⟩
+          simp only [Jaune.settle, Except.ok.injEq] at hr'
+          subst hr'; cases hf'
+        | halted v =>
+          refine ⟨_, hsub _ rfl, fun r' hr' hf' => ?_⟩
+          cases hr'; cases hf'
+        | fault => exact absurd rfl hfault
+        | off => exact absurd rfl hoff
+    obtain ⟨ho, hf, hv⟩ := Tree.acc_view hc hsg' hch t env.store (strip cr.state) g (hl t env hst) hs
+    refine ⟨_, by rw [KeyTree.toCall_res]; simp only [KeyTree.stmt, hst, Option.map_some], 
+      Tree.runWith_ne_off _ env t _ ho, hf, hv⟩
+theorem KeyTree.firstAcc_view (hc : ¬ Collision) : ∀ (ks : List KeyTree) (cr : Frame.Running)
+    (evs : List Acc) (g : Key → Val), cr.context.block.rules.stateGas = none →
+    KeyTree.FirstLinked ks cr → KeyTree.firstAcc ks cr = some evs →
+    Acc.steps (view cr.state.world.state) evs = some g →
+    ∃ r, CallTree.first (KeyTree.toCalls ks) cr = some r ∧ r ≠ .off ∧ r ≠ .fault ∧
+      ∀ out s, r = .finished out s → view s.world.state = g
+  | [], _, _, _, _, h, _, _ => h.elim
+  | k :: ks, cr, evs, g, hsg, hl, ha, hs => by
+    simp only [KeyTree.firstAcc] at ha
+    simp only [KeyTree.toCalls, CallTree.first]
+    cases hst : k.stmt cr with
+    | some te =>
+      have hk : k.Linked cr := by
+        rcases hl with ⟨_, h⟩ | ⟨h, _⟩
+        · exact h
+        · rw [hst] at h; cases h
+      cases hacc : k.acc cr with
+      | none =>
+        have := KeyTree.acc_isSome k cr
+        rw [hacc, hst] at this; cases this
+      | some a =>
+        rw [hacc] at ha
+        cases ha
+        obtain ⟨r, hr, h1, h2, h3⟩ := KeyTree.acc_view hc k cr _ g hsg hk hacc hs
+        rw [hr]
+        exact ⟨r, rfl, h1, h2, h3⟩
+    | none =>
+      have hl' : KeyTree.FirstLinked ks cr := by
+        rcases hl with ⟨h, _⟩ | ⟨_, h⟩
+        · exact absurd hst h
+        · exact h
+      have hacc : k.acc cr = none := by
+        have := KeyTree.acc_isSome k cr
+        rw [hst] at this
+        exact Option.not_isSome_iff_eq_none.mp (by simpa using this)
+      have hres : k.toCall.res cr = none := by
+        rw [KeyTree.toCall_res, hst]; rfl
+      rw [hacc] at ha
+      rw [hres]
+      exact KeyTree.firstAcc_view hc ks cr evs g hsg hl' ha hs
+end
+
+/-- **A transaction's root frame is its call tree's result, and its world is the replay of its
+accesses.** Unless Keccak-256 has a collision, without state gas: for a call tree of accepted path
+keys whose frames are linked, if its accesses (frame granularity, `KeyTree.acc`) replay on the view
+of the root frame's world to `g`, then Jaune's `Frame.run` of the root equals the call tree's
+result, and where it finishes, the view of the world it leaves is `g`. No observation hypothesis
+remains: `Tree.Observed` of every frame follows from the replay (`Tree.acc_view`).
+
+Who discharges the hypotheses: `hacc`, the verification of each frame's proof against its key;
+`hl`, each frame's links (`Tree.Linked`: guards, the observed words' links to their table words and
+the code table, the call records, a call tree without creations or `SELFDESTRUCT`); `ha`, `hs`,
+the block's read/write table, which checks the accesses the frames publish as memory over the
+view (`Acc.net_iff` reduces them to the transaction's net reads and surviving writes); `hsg`, the
+fork. -/
+theorem keyTree_acc_run (hc : ¬ Collision) (T : KeyTree) (hacc : T.Accepted) (cr : Frame.Running)
+    {evs : List Acc} {g : Key → Val} (hsg : cr.context.block.rules.stateGas = none) (hl : T.Linked cr)
+    (ha : T.acc cr = some evs) (hs : Acc.steps (view cr.state.world.state) evs = some g) :
+    ∃ r, T.toCall.res cr = some r ∧ Res.of (Frame.run cr) = r ∧
+      ∀ out s, r = .finished out s → view s.world.state = g := by
+  obtain ⟨r, hr, hoff, _, hv⟩ := KeyTree.acc_view hc T cr evs g hsg hl ha hs
+  exact ⟨r, hr, (keyTree_sound T hacc cr r hr).eq hoff, hv⟩
+
+#assert_std_axioms KeyTree.acc_view KeyTree.firstAcc_view keyTree_acc_run
 
 end Dreggference.Evm.Sym
