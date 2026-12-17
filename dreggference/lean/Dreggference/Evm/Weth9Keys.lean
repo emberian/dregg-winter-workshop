@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
-import Dreggference.Evm.Weth9Tx
+import Dreggference.Evm.Weth9Block
 import Dsig.Compiler.SlabKey
 import PanZk.Keccak.KeccakCall
 
@@ -14,6 +14,12 @@ key is the transaction circuit of that shape with its Keccak permutations as cal
 theorem for every shape is `Weth9Tx.tx_root`. A registry over `TxShape` then holds as many keys
 as there are shapes in use, a receipt names the shape and the key's digest, and adding a shape
 adds an entry.
+
+`chain_of_tx` and `Chain.append`: one transfer's statement is a `Weth9Block.Chain` of one link,
+and chains whose roots meet are one chain. So proofs under a block key
+(`Weth9BlockCircuit.block_chain`) and proofs under single-transfer keys of any shapes are links
+of the same chain: a sequence may mix them freely, and what a receiver learns of the two end
+roots does not depend on how the transfers were grouped.
 
 `transfer_called`: a `transfer` proved separately, as the callee of a call some other proof
 named by a record of the callee's shape and its 28 public words (state root before and after,
@@ -68,6 +74,23 @@ def txCanon (R : SlabKey.Rels)
     · cases hk
 
 #assert_std_axioms txCanon
+
+open Dreggference.Evm.Weth9Block in
+/-- A transfer's statement is a chain of one link, its call words and gas words the link's. -/
+theorem chain_of_tx (AU : AcctUpdate) (pubIo : List (BitVec 64)) (h : TxRoot AU pubIo) :
+    Chain AU (pubBytes pubIo 0) [pubIo.drop 8] (pubBytes pubIo 1) :=
+  .cons ((txRoot_iff AU pubIo).1 h) (.nil _)
+
+open Dreggference.Evm.Weth9Block in
+/-- Chains whose roots meet are one chain. -/
+theorem Chain.append {AU : AcctUpdate} {r mid r' : Dreggference.Finality.History.Raw}
+    {c1 c2 : List (List (BitVec 64))} (h1 : Chain AU r c1 mid) (h2 : Chain AU mid c2 r') :
+    Chain AU r (c1 ++ c2) r' := by
+  induction h1 with
+  | nil _ => exact h2
+  | cons ht _ ih => exact .cons ht (ih h2)
+
+#assert_std_axioms chain_of_tx Chain.append
 
 /-- **A separately proved transfer is the call its caller named.** Who discharges the
 hypotheses: `hreg` is the registry's invariant (`SlabKey.admit_sound`); `hacc` the receiver's
