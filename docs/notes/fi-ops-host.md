@@ -111,10 +111,9 @@ uses `SpinedSettlementBackend`. Starting this host leaves fi-demo's own
 deployment](personal-log.md) with signed policy and an independently
 maintained latest head. The ordinary CLI cannot open that deployment.
 
-**Proof and data availability.** With the binaries and public theorem
-article described in [proof delivery](proof-delivery.md), run
-`scripts/check-proof-delivery --bin-dir "$build_dir/debug" --article "$article"`
-without `--paid`. The [dead drop CLI](../../dragons-breath/crates/dragons-breath-condenser/src/bin/dragon_dead_drop.rs)
+**Proof and data availability.** See [proof delivery](proof-delivery.md)
+for the binaries and public theorem article, and run
+`cargo test --locked -j2 -p dragons-breath-condenser --test dead_drop_daemon`. The [dead drop CLI](../../dragons-breath/crates/dragons-breath-condenser/src/bin/dragon_dead_drop.rs)
 provides `serve`, `submit`, `rollover` and `pickup`. DPF pickup uses two
 replicas. Check recovery of the receipt against its digest with two of four
 [Tensor ZODA groups](proof-repository.md) and refusal with one. Two local

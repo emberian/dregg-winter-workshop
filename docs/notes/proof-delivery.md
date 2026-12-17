@@ -1,6 +1,6 @@
 # Picking up a searched theorem after the publisher exits
 
-15 December 2026. The [local experiment](../../scripts/check-proof-delivery) connects [certificate search](math-certificates.md), the [proof repository](proof-repository.md) and [Dragon's Breath pickup](market-delivery.md) through their existing CLIs. The public request is a proof that a prime exists at least as large as 2026, under the example's pinned HOL library. The default run exercises delivery alone. Add `--paid` to fund two local LiteSVM escrows and spend both awards. All services run locally.
+15 December 2026. A local experiment connected [certificate search](math-certificates.md), the [proof repository](proof-repository.md) and [Dragon's Breath pickup](market-delivery.md) through their existing CLIs. The public request is a proof that a prime exists at least as large as 2026, under the example's pinned HOL library. The unpaid run exercised delivery alone. The paid run funded two local LiteSVM escrows and spent both awards. All services ran locally.
 
 ## Delivery without payment
 
@@ -37,7 +37,7 @@ With the direct copies removed and only group 2 available to the reader, recover
 
 The [shared payout harness](../../dreggference/crates/dreggference-node/src/chain/artifact_bounty.rs) uses the System Program. The sponsor pays all transaction fees. Only the sponsor gets genesis funding. Each award transfers the quoted amount and atomically assigns the escrow's remaining 650,240 lamports of rent to an owner address committing to the escrow, obligation, receipt, recipient and amount. This permanently ties up **1,300,480 lamports** in the two local records. A unit test refills a paid escrow and checks that even a fresh transfer signed by its old key fails.
 
-The sponsor owns the escrow keys before payout, runs the HOL verifier on the host and chooses the recipients. The two provider identities are local keypairs. The script exercises real pickup and reconstruction, but the payment is for delivering the selected bytes and does not establish independent storage or continued availability. The VM checks signatures and value movement. Its CU exclude proof production, verification, courier work and genesis funding. The guarantee covers one funded authorization inside one local run. Starting a new run creates a new bank and new authorizations. The harness gives no remote finality, persistent admission service or unilateral collection from an uncooperative sponsor.
+The sponsor owns the escrow keys before payout, runs the HOL verifier on the host and chooses the recipients. The two provider identities are local keypairs. The run exercised real pickup and reconstruction, but the payment is for delivering the selected bytes and does not establish independent storage or continued availability. The VM checks signatures and value movement. Its CU exclude proof production, verification, courier work and genesis funding. The guarantee covers one funded authorization inside one local run. Starting a new run creates a new bank and new authorizations. The harness gives no remote finality, persistent admission service or unilateral collection from an uncooperative sponsor.
 
 ## What to price
 
@@ -47,20 +47,12 @@ Price the actual transport separately. The [repository encoding](../../panzk/cra
 
 ## Reproduce
 
-Use warm binaries for `hol_library`, `proof_repository` and `dragon_dead_drop` under the test profile. The script defaults to the OpenTheory article in the [search instructions](math-certificates.md). Override the path with `--article` or reuse an independently verified candidate with `--receipt`.
-
-```sh
-scripts/check-proof-delivery
-```
-
-
-For the paid path, run the following scoped commands when the corresponding artifacts need rebuilding. `--paid` generates both derivations afresh and cannot be combined with `--receipt`.
+Each stage runs separately. The private pickup by fresh processes after the submitter departs, and the escrow with its award, recovery award and refusals:
 
 ```sh
 export DSIG_THREADS=2
-cargo build -j2 --profile test -p panzk-zkvm --example hol_library --example proof_repository
-cargo build -j2 --profile test -p dragons-breath-condenser --bin dragon_dead_drop
-cargo build -j2 --profile test -p dreggference-node --features litesvm-harness --example proof_bounty
-scripts/check-proof-delivery --paid
-cargo test -j2 -p dreggference-node --features litesvm-harness --lib chain::artifact_bounty
+cargo test --locked -j2 -p dragons-breath-condenser --test dead_drop_daemon
+cargo test --locked -j2 -p dreggference-node --features litesvm-harness --lib chain::artifact_bounty
 ```
+
+Search with `hol_library --prime-at-least 2026 --search --save FILE ARTICLE` (the OpenTheory article is in the [search instructions](math-certificates.md)), admit the receipt with `proof_repository`, and run `proof_bounty` as the sponsor process.
