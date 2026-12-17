@@ -268,7 +268,7 @@ const routes: Record<string, [string, string, string]> = {
   "/v1/lab/projection/run": ["EncryptedProjection", "Encrypted projection", "profile receipt_digest_hex output_digest_hex"],
   "/v1/lab/tab/run": ["PayWordSettlement", "Tab settlement", "profile"],
   "/v1/lab/lair/step": ["LairStep", "Lair", "action trial turn_index replay_refused resolved unsatisfiable journal_verifies"],
-  "/v1/lab/poa/step": ["KeeperStep", "Operatorless agent", "action wakeup attack proposed_spend seal_slot beacon_slot receipt_digest_hex floor_holds"],
+  "/v1/lab/poa/step": ["KeeperStep", "Operatorless agent", "action wakeup attack proposed_spend seal_slot beacon_slot prompt_tokens thought cortex receipt_digest_hex floor_holds"],
   "/v1/inference/status": ["InferenceStatus", "Inference status", "model_commitment phase ready verified_ticks max_ticks updated_unix_s gguf_sha256"],
 };
 
@@ -305,11 +305,12 @@ export function labGraph(path: string, data: JsonObject, registration?: PublicOb
         }];
       }
     }
-    if (data.worker_receipt) {
-      const r = record(data.worker_receipt);
-      const receipt = add(g, "WorkerStreamReceiptBody", "Worker receipt", fields(data, "receipt_digest_hex"), decode(r.body_hex, 289));
-      const sig = add(g, "Signature", "Worker signature", fields(r, "mldsa44_pk_hex"), decode(r.mldsa44_signature_hex, 2420));
-      receipt.refs.signature = sig.id;
+    // One DRGRPL01 receipt per generated token: 312 signed bytes, then the ML-DSA-44 signature.
+    if (Array.isArray(data.replay_receipts_hex)) {
+      const thought = Array.isArray(data.thought) ? data.thought : [];
+      data.replay_receipts_hex.forEach((hex, i) =>
+        add(g, "SignedReplayReceipt", "Thought token " + i,
+          { ...fields(data, "derived_seed_hex prompt_tokens"), step: i, token: Number(thought[i]) }, decode(hex, 2732)));
     }
   }
   return g;

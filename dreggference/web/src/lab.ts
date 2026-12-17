@@ -699,7 +699,7 @@ class ProtocolLab {
       }
     };
     const extras = (d: JsonObject) => stack(
-      kvGrid(d, ["mails_accepted", "mails_refused", "vault_free_drained", "sealed_inbox_hex", "beacon_hex", "keeper_beacon_hex", "seal_slot", "beacon_slot", "derived_seed_hex", "receipt_digest_hex", "floor_holds", "wakeups_scheduled", "spend_per_wakeup", "clamped_by"]),
+      kvGrid(d, ["mails_accepted", "mails_refused", "vault_free_drained", "sealed_inbox_hex", "beacon_hex", "keeper_beacon_hex", "seal_slot", "beacon_slot", "derived_seed_hex", "prompt_tokens", "thought", "cortex", "receipt_digest_hex", "floor_holds", "wakeups_scheduled", "spend_per_wakeup", "clamped_by"]),
       isObject(d.refusals_by_reason) ? kvGrid(d.refusals_by_reason, Object.keys(d.refusals_by_reason)) : null);
     const step = (label: string, kind: string, body: () => JsonObject | null) => this.runner(label, kind, view, path, body, extras, render);
     const attack = selectOf([
@@ -710,7 +710,7 @@ class ProtocolLab {
     const withAmount = (action: string, extra: JsonObject = {}) =>
       amount.reportValidity() ? { action, amount: amount.valueAsNumber, ...extra } : null;
     return tool("CommonsMind", "Public operatorless agent",
-      "The daemon maintains one shared lab agent and a keyless treasury. External mail pays its own gas. The worker signs a receipt over the seed digest without running a model.",
+      "The daemon maintains one shared lab agent and a keyless treasury. External mail pays its own gas. Each turn a worker runs a small synthetic model on the agent's constitution, memory and mail, signs a replay receipt per generated token, and the daemon recomputes them before the tokens join the agent's memory.",
       h("div", { class: "lab-form" }, field("Amount", amount, "Mail gas or spend per wakeup"), field("Beacon step", attack, "For a floor breach, schedule wakeups and roll the epoch first.")),
       h("div", { class: "lab-actions" },
         step("Seal inbox and reveal beacon", "primary", () => withAmount("seal_and_step_beacon", attack.value ? { attack: attack.value } : {})),
@@ -897,17 +897,17 @@ class ProtocolLab {
         reader = await VaultWasm.load({ threads: 1 });
         const i = Number(index.value);
         const snapshot = await readEvmSnapshot(provider, reader, address.value, BigInt(deployment.value), [i, i],
-          network.value === "sepolia" ? { scope: scope.value, verifier: verifier.value, spendVkDigest: spendKey.value } : undefined);
+          network.value === "sepolia" ? { chainId: 11155111, scope: scope.value, verifier: verifier.value, spendVkDigest: spendKey.value } : undefined);
         result.textContent = snapshot.state === "verified"
           ? `Leaf ${i} is included. The root rebuilt from the logs matches the vault. Ownership and spent status are separate checks.`
           : snapshot.state === "pending"
             ? `Leaf ${i} is pending. Anyone can publish the root by calling commitRoot() on the vault.`
             : `Leaf ${i} has not been inserted at this block.`;
         details.textContent = [
-          ...(snapshot.sepoliaPins ? [
+          ...(snapshot.pins ? [
             "Sepolia deployment settings match the supplied record",
-            `Verifier ${snapshot.sepoliaPins.verifier}`,
-            `Spend key digest ${snapshot.sepoliaPins.spendVkDigest}`,
+            `Verifier ${snapshot.pins.verifier}`,
+            `Spend key digest ${snapshot.pins.spendVkDigest}`,
           ] : ["Inspection only · deployment settings unchecked"]),
           `Chain ${BigInt(snapshot.chainId)} · block ${BigInt(snapshot.block)}`,
           `Published ${snapshot.count} of ${snapshot.total} leaves`,

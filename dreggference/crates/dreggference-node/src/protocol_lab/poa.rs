@@ -6,9 +6,14 @@
 //! [`UserVault`] the spec pins, and the agent's [`PrefixRadixUmem`] tree (floor prefix `0`,
 //! extension prefix `1`). Every turn is the open-weights 2-phase step of
 //! `PanZk.Bushel.CommonsMindModel` (`sealInboxFrontier`, then `revealBeacon`), submitted as a
-//! [`KeeperStepBundle`] to [`CommonsMindState::apply_keeper_step`]. The bundle's cognition evidence
-//! is a `DreggWorker` stream receipt whose `ML-DSA-44` attestation is signed by the lab's worker key
-//! (derived from a fresh `Ed448` identity exactly as workers derive it) and verified by the lab host.
+//! [`KeeperStepBundle`] to [`CommonsMindState::apply_keeper_step`] through
+//! [`crate::open_agent`]. The lab's worker runs the engine's four-layer synthetic Bonsai on the
+//! agent's tokens (constitution, cortex, sealed mail) and signs one replay receipt per generated
+//! token with its `ML-DSA-44` key (derived from a fresh `Ed448` identity exactly as workers derive
+//! it). The lab host holds the same weights, recomputes every step, and the accepted step appends
+//! the tokens to the agent's cortex.
+//!
+//! [`KeeperStepBundle`]: panzk_zkvm::commons_mind::KeeperStepBundle
 //!
 //! Actions (`"action"`): `reset`, `status`, `post_mail`, `spam_1000_mails`, `seal_and_step_beacon`
 //! (optional `"attack"`: `floor_breach`, `epoch_overspend`, `reroll_beacon`, `mail_pump`),
@@ -19,23 +24,23 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
 use dregg_id::ed448::Ed448SigningKey;
-use dreggference_wire::pq_receipt::PqAttestation;
-use dreggference_wire::receipt::{sha256, DeploymentDomain, WorkerStreamReceiptBody};
+use dreggference_wire::receipt::sha256;
 use dreggference_wire::tab_voucher::vault::UserVault;
 use dsig_field::keccak::digest50_framed;
 use panzk_zkvm::bushel_host::Digest50;
 use panzk_zkvm::commons_mind::{
-    CognitionEvidence, CognitionSubstrate, CommonsMindCognitionVerifier, CommonsMindError,
-    CommonsMindSpec, CommonsMindState, ConstitutionMode, DeprecationClaim, CanaryRefutation,
-    HostInboxAnchor, KeeperStepBundle, KeeperStepCheck, KeylessVaultTreasury,
-    NotaryAccessStructure, SealedBeaconWitness, VerifiedBeacon, WakeupKind,
+    constitution_digest, sealed_inbox_root, CognitionEvidence, CognitionSubstrate,
+    CommonsMindError, CommonsMindSpec, CommonsMindState, ConstitutionMode, HostInboxAnchor,
+    KeeperStepCheck, KeylessVaultTreasury, NotaryAccessStructure, VerifiedBeacon, WakeupKind,
 };
-use panzk_zkvm::prefix_umem::{BitPrefix, BlindFrameSpine, PrefixRadixUmem, UmemRegionSlot};
+use panzk_zkvm::prefix_umem::{BitPrefix, PrefixRadixUmem, UmemRegionSlot};
 use panzk_zktls::threshold_notary::NotaryCommittee;
 use rand_core::{OsRng, RngCore};
 use serde_json::{json, Map, Value};
 
 use super::{bad_request, hex, ms_since, str_field};
+use crate::bonsai_engine::synth_bonsai_model;
+use crate::open_agent::{floor_page, BondedWorker, OpenAgent, OpenHost, OpenModel, OpenWorker};
 use crate::receipt_pq::ReceiptPqKey;
 
 /// Genesis free balance of the keyless `UserVault`.
@@ -62,84 +67,38 @@ pub const MAX_EPISODES: u64 = 50_000;
 pub const MAX_MAIL_TEXT: usize = 256;
 
 const FLOOR_LOG_WORDS: u8 = 10;
+/// Seed of the lab's synthetic weights (the engine's test model).
+const MODEL_SEED: u64 = 0x57A9_1ED1;
+/// The lab agent's constitution and genesis cortex, as tokens of that model.
+const CONSTITUTION: [u32; 4] = [17, 4, 42, 9];
+const GENESIS_CORTEX: [u32; 1] = [1];
+/// Tokens the worker generates per turn, and cortex tokens kept between turns.
+const THOUGHT_TOKENS: usize = 2;
+const CORTEX_WINDOW: u32 = 8;
+/// Leading bytes of a mail's text the model reads, one token each.
+const MAIL_TOKENS: usize = 16;
 
 const NOTES: &[&str] = &[
-    "Cognition substrate is OpenWeights (DreggWorker ScanSlash). The receipt's ML-DSA-44 attestation is a real signature by the lab worker key and is verified by the lab host; no model runs, so y_root is a digest of the derived seed, not an inference output (a wrong output is what the optimistic ScanSlash dispute would catch).",
+    "Cognition substrate is OpenWeights (DreggWorker ScanSlash). The lab worker runs the engine's four-layer synthetic Bonsai (vocabulary 64, pseudorandom ternary weights) on constitution, cortex and sealed mail tokens, with both draw nonces of every step derived from the beacon seed, and signs one DRGRPL01 replay receipt per generated token. The lab host holds the same weights and recomputes every step before accepting. The model's output means nothing; the registered Bonsai 2B runs the same path (open_agent::tests::registered_bonsai_thinks_about_its_mail).",
     "FrontierZkTls cognition (SealedInboxBatch leases + ThresholdSessionAttestation) is not driven: a (t, N) notary attestation needs a real TLS exchange notarised by a committee, which cannot be produced in-request.",
     "S_ext is the extension prefix of the agent's tree; every keeper frame steps only the floor prefix and keeps the extension blind, so extension_root_hex never changes. mail_gas_escrow is a CommonsMindState field: fund_mail_gas does not touch the tree.",
-    "The floor leaf is an RwTwistPage whose page_commit is the agent's cortex digest, advanced each turn as H(constitution, cortex, sealed_inbox, seed) (the Lean nextCortexOpen inputs). No Twist RAM proof is run for the page.",
+    "The floor leaf is an RwTwistPage whose page_commit is the digest of the agent's cortex tokens. An accepted turn appends the generated tokens and keeps the newest eight. A mail's text enters the prompt as its first sixteen bytes, one token each (byte mod 64). No Twist RAM proof is run for the page.",
     "The 2-phase seal/reveal ordering and the beacon value are produced by the lab host (slot counter, OsRng beacon); apply_keeper_step checks the keeper's bundle against them.",
 ];
 
 struct Mail {
     id: u64,
+    tokens: Vec<u32>,
     digest: [u8; 32],
 }
 
-/// The lab host's cryptographic verdicts on keeper evidence.
-struct LabHost<'a> {
-    deployment: &'a DeploymentDomain,
-    worker_bonds: &'a BTreeMap<[u8; 32], u64>,
-}
-
-fn prompt_binding(prompt: &Digest50) -> [u8; 32] {
-    sha256(&[b"dreggfi-lab/poa/prompt-binding/v1", prompt])
-}
-
-impl CommonsMindCognitionVerifier for LabHost<'_> {
-    fn verify_cognition(
-        &self,
-        spec: &CommonsMindSpec,
-        canonical_prompt: &Digest50,
-        evidence: &CognitionEvidence,
-    ) -> Result<(), CommonsMindError> {
-        match evidence {
-            CognitionEvidence::DreggWorkerScanSlash { body, attestation, worker_bond_id, .. } => {
-                let digest = body.digest_in(sha256, self.deployment);
-                if !attestation.verify_in(self.deployment, &digest) {
-                    return Err(CommonsMindError::VerifierRejected(
-                        "ML-DSA-44 attestation does not verify over the receipt body".into(),
-                    ));
-                }
-                if body.query_root != prompt_binding(canonical_prompt) {
-                    return Err(CommonsMindError::VerifierRejected(
-                        "receipt does not answer canonical_prompt".into(),
-                    ));
-                }
-                match self.worker_bonds.get(worker_bond_id) {
-                    Some(&bond) if bond >= spec.min_worker_bond => Ok(()),
-                    _ => Err(CommonsMindError::VerifierRejected("worker bond is not live".into())),
-                }
-            }
-            CognitionEvidence::ThresholdDeferredNotary(_) => Err(CommonsMindError::VerifierRejected(
-                "lab host escrows no frontier lease bonds".into(),
-            )),
-            CognitionEvidence::ZkMlBonsai { .. } => Err(CommonsMindError::VerifierRejected(
-                "lab host does not verify zkML layer receipts".into(),
-            )),
-        }
-    }
-
-    fn verify_canary(
-        &self,
-        _spec: &CommonsMindSpec,
-        _claim: &DeprecationClaim,
-        _canary: &CanaryRefutation,
-    ) -> Result<(), CommonsMindError> {
-        Err(CommonsMindError::VerifierRejected("lab host has no canary path".into()))
-    }
-}
-
 struct Lab {
-    spec: CommonsMindSpec,
-    state: CommonsMindState,
-    vault: UserVault,
-    tree: PrefixRadixUmem,
+    agent: OpenAgent,
+    weights: OpenModel,
     worker_key: ReceiptPqKey,
     worker_ed448_pk: [u8; 57],
     worker_bond_id: [u8; 32],
-    worker_bonds: BTreeMap<[u8; 32], u64>,
-    deployment: DeploymentDomain,
+    workers: BTreeMap<[u8; 32], BondedWorker>,
     slot: u64,
     next_mail_id: u64,
     pending: VecDeque<Mail>,
@@ -147,7 +106,7 @@ struct Lab {
 
 /// Spec fields from `commons_mind::tests::commons_mind_enforces_mail_pump_floor_reserve_and_seed_binding`
 /// (committee, access structure, treasury descriptor), with the lab's treasury numbers.
-fn lab_spec() -> CommonsMindSpec {
+fn lab_spec(weights: &OpenModel) -> CommonsMindSpec {
     let treasury = KeylessVaultTreasury {
         settle_dom: [0xA1; 32],
         vault_owner_pda: [0xB2; 32],
@@ -158,10 +117,7 @@ fn lab_spec() -> CommonsMindSpec {
     CommonsMindSpec {
         bushel_id: 9,
         instance_id: 1,
-        constitution_digest: digest50_framed(
-            b"dreggfi-lab.poa.constitution.v1",
-            &[b"Public Operatorless Agent lab constitution"],
-        ),
+        constitution_digest: constitution_digest(&CONSTITUTION),
         constitution_mode: ConstitutionMode::Immutable,
         initial_substrate: CognitionSubstrate::OpenWeights,
         floor_prefix: BitPrefix::from_bits([false]),
@@ -181,11 +137,8 @@ fn lab_spec() -> CommonsMindSpec {
         deprecation_window_eras: 2,
         min_worker_bond: MIN_WORKER_BOND,
         treasury,
+        open_weights: weights.pin(65_536, THOUGHT_TOKENS as u32, CORTEX_WINDOW),
     }
-}
-
-fn floor_slot(cortex: Digest50) -> UmemRegionSlot {
-    UmemRegionSlot::RwTwistPage { log_words: FLOOR_LOG_WORDS, page_commit: cortex, twist_root: None }
 }
 
 fn random32() -> [u8; 32] {
@@ -224,16 +177,19 @@ struct Turn {
     host_beacon: [u8; 32],
     keeper_beacon: [u8; 32],
     derived_seed: Digest50,
+    /// `SHA-256` of the turn's replay receipts, in order.
     receipt_digest: [u8; 32],
-    receipt_body: WorkerStreamReceiptBody,
-    receipt_attestation: PqAttestation,
+    prompt_tokens: usize,
+    thought: Vec<u32>,
+    receipts: Vec<Vec<u8>>,
     build_ms: f64,
     step_ms: f64,
 }
 
 impl Lab {
     fn genesis() -> Result<Self, String> {
-        let spec = lab_spec();
+        let weights = OpenModel::new(synth_bonsai_model(false, &mut { MODEL_SEED }))?;
+        let spec = lab_spec(&weights);
         spec.validate().map_err(|e| format!("spec: {e}"))?;
         let mut seed = [0u8; 57];
         OsRng.fill_bytes(&mut seed);
@@ -251,32 +207,30 @@ impl Lab {
             [0, 0],
         )
         .map_err(|e| format!("UserVault::opened: {e:?}"))?;
-        let genesis_cortex =
-            digest50_framed(b"dreggfi-lab.poa.genesis_cortex.v1", &[&spec.constitution_digest]);
         let tree = PrefixRadixUmem::branch(
-            PrefixRadixUmem::Leaf(floor_slot(genesis_cortex)),
+            floor_page(&GENESIS_CORTEX, FLOOR_LOG_WORDS),
             PrefixRadixUmem::Leaf(UmemRegionSlot::ConfluentJoin {
                 carrier_digest: digest50_framed(b"dreggfi-lab.poa.mail_region.v1", &[]),
             }),
         );
         let state = CommonsMindState::new(&spec, tree.root(), 0, vault.free_balance, 0);
         let worker_bond_id = sha256(&[b"dreggfi-lab/poa/worker-bond/v1", &worker_key.pk_hash()]);
-        let mut worker_bonds = BTreeMap::new();
-        worker_bonds.insert(worker_bond_id, MIN_WORKER_BOND);
-        let deployment = DeploymentDomain::new(
-            sha256(&[b"dreggfi-lab/poa/program"]),
-            sha256(&[b"dreggfi-lab/poa/cluster-genesis"]),
-        );
+        let workers = BTreeMap::from([(worker_bond_id, (*worker_key.pk(), MIN_WORKER_BOND))]);
         Ok(Self {
-            spec,
-            state,
-            vault,
-            tree,
+            agent: OpenAgent {
+                spec,
+                state,
+                vault,
+                tree,
+                constitution: CONSTITUTION.to_vec(),
+                cortex: GENESIS_CORTEX.to_vec(),
+                floor_log_words: FLOOR_LOG_WORDS,
+            },
+            weights,
             worker_key,
             worker_ed448_pk,
             worker_bond_id,
-            worker_bonds,
-            deployment,
+            workers,
             slot: 0,
             next_mail_id: 0,
             pending: VecDeque::new(),
@@ -284,20 +238,25 @@ impl Lab {
     }
 
     fn cortex(&self) -> Result<Digest50, String> {
-        match self.tree.get_at(&self.spec.floor_prefix) {
+        match self.agent.tree.get_at(&self.agent.spec.floor_prefix) {
             Some(PrefixRadixUmem::Leaf(UmemRegionSlot::RwTwistPage { page_commit, .. })) => Ok(*page_commit),
             _ => Err("floor prefix is not an RwTwistPage leaf".into()),
         }
     }
 
     fn extension_root(&self) -> Digest50 {
-        self.tree.get_at(&self.spec.extension_prefix).map(|t| t.root()).unwrap_or([0u8; 50])
+        self.agent.tree.get_at(&self.agent.spec.extension_prefix).map(|t| t.root()).unwrap_or([0u8; 50])
     }
 
     fn new_mail(&mut self, text: &str) -> Mail {
         let id = self.next_mail_id;
         self.next_mail_id += 1;
-        Mail { id, digest: sha256(&[b"dreggfi-lab/poa/mail/v1", &id.to_le_bytes(), text.as_bytes()]) }
+        let vocab = self.weights.vocab() as u32;
+        Mail {
+            id,
+            tokens: text.bytes().take(MAIL_TOKENS).map(|b| u32::from(b) % vocab).collect(),
+            digest: sha256(&[b"dreggfi-lab/poa/mail/v1", &id.to_le_bytes(), text.as_bytes()]),
+        }
     }
 
     /// Phase 1 seals `mails` at a fresh slot, phase 2 reveals a fresh beacon at a later slot, then
@@ -306,14 +265,8 @@ impl Lab {
         let build = Instant::now();
         self.slot += 1;
         let seal_slot = self.slot;
-        let mut frontier = Vec::with_capacity(16 + 40 * mails.len());
-        frontier.extend_from_slice(&seal_slot.to_le_bytes());
-        frontier.extend_from_slice(&(mails.len() as u64).to_le_bytes());
-        for m in mails {
-            frontier.extend_from_slice(&m.id.to_le_bytes());
-            frontier.extend_from_slice(&m.digest);
-        }
-        let sealed_inbox = digest50_framed(b"dreggfi-lab.poa.sealed_inbox_frontier.v1", &[&frontier]);
+        let mail: Vec<Vec<u32>> = mails.iter().map(|m| m.tokens.clone()).collect();
+        let sealed_inbox = sealed_inbox_root(&mail);
         self.slot += 1;
         let beacon_slot = self.slot;
         let host_beacon = random32();
@@ -323,82 +276,42 @@ impl Lab {
             beacon: Some(VerifiedBeacon { slot: beacon_slot, value: host_beacon }),
         };
 
+        // The keeper asks the worker to think under the beacon it reports, which is the host's
+        // unless it re-rolls.
         let keeper_beacon = if reroll { random32() } else { host_beacon };
-        let spec = &self.spec;
-        let pre_root = *self.state.current_tree_root();
-        let episode_seq = self.state.episode_seq();
-        let cortex_pre = self.cortex()?;
-        let derived_seed = spec.open_weights_seed(&pre_root, &sealed_inbox, &keeper_beacon);
-        let prompt = spec.canonical_prompt_digest(&cortex_pre, &sealed_inbox, episode_seq);
-        let cortex_post = digest50_framed(
-            b"dreggfi-lab.poa.next_cortex.v1",
-            &[&spec.constitution_digest, &cortex_pre, &sealed_inbox, &derived_seed],
-        );
-        let post_tree = self
-            .tree
-            .set_at(&spec.floor_prefix, PrefixRadixUmem::Leaf(floor_slot(cortex_post)))
-            .map_err(|e| format!("set_at: {e}"))?;
-        let frame = BlindFrameSpine::of_step(spec.target(), &spec.floor_prefix, &self.tree, &post_tree, None)
-            .map_err(|e| format!("BlindFrameSpine::of_step: {e}"))?;
-        let body = WorkerStreamReceiptBody {
-            channel: spec.treasury.settle_dom,
-            worker_ed448_pk: self.worker_ed448_pk,
-            model_id: 1,
-            matrix_idx: 0,
-            m_rows: 1,
-            seq: episode_seq,
-            issued_slot: beacon_slot,
-            query_root: prompt_binding(&prompt),
-            ksk_root: [0u8; 32],
-            y_root: sha256(&[b"dreggfi-lab/poa/y/v1", &derived_seed]),
-            b_star_root: [0u8; 32],
-            fee: 0,
-            mldsa44_pk_hash: self.worker_key.pk_hash(),
-        };
-        let receipt_digest = body.digest_in(sha256, &self.deployment);
-        let attestation: PqAttestation = self.worker_key.attest_in(&self.deployment, &receipt_digest);
-        let bundle = KeeperStepBundle {
-            keeper: 777,
-            epoch: self.state.current_epoch(),
-            episode_seq,
+        let keeper_view =
+            HostInboxAnchor { beacon: Some(VerifiedBeacon { slot: beacon_slot, value: keeper_beacon }), ..inbox };
+        let worker = OpenWorker { weights: &self.weights, key: &self.worker_key };
+        let bundle = self.agent.keeper_step(
+            &worker,
+            self.worker_bond_id,
+            777,
+            &keeper_view,
+            &mail,
             wakeup,
-            pre_tree_root: pre_root,
-            post_tree_root: post_tree.root(),
-            cortex_pre_root: cortex_pre,
-            sealed_inbox_root: sealed_inbox,
-            cognition: CognitionEvidence::DreggWorkerScanSlash {
-                body: Box::new(body),
-                attestation: Box::new(attestation),
-                worker_bond_id: self.worker_bond_id,
-                prompt_digest: prompt,
-                sealed_beacon: SealedBeaconWitness {
-                    sealed_inbox_root: sealed_inbox,
-                    seal_slot,
-                    beacon_slot,
-                    state_root: pre_root,
-                    beacon: keeper_beacon,
-                    derived_seed,
-                },
-            },
             proposed_spend,
-            blind_frame: frame,
-            pay_channel_terms: None,
-            deltas: Vec::new(),
+            THOUGHT_TOKENS,
+            None,
+        )?;
+        let CognitionEvidence::DreggWorkerScanSlash { sealed_beacon, prompt, thought, receipts, .. } = &bundle.cognition
+        else {
+            return Err("keeper built no open-weights evidence".into());
         };
+        let derived_seed = sealed_beacon.derived_seed;
+        let prompt_tokens = prompt.tokens().len();
+        let (thought, receipts) = (thought.clone(), receipts.clone());
+        let receipt_digest = sha256(&receipts.iter().map(Vec::as_slice).collect::<Vec<_>>());
         let build_ms = ms_since(build);
 
-        let host = LabHost { deployment: &self.deployment, worker_bonds: &self.worker_bonds };
+        // The host recomputes the thought, then moves state, tree, cortex and vault together.
+        // A spend without a channel leaves the vault whole as the keeper's fee.
+        let host = OpenHost { workers: &self.workers, weights: Some(&self.weights) };
         let step = Instant::now();
-        let result = self.state.apply_keeper_step(&self.spec, &self.vault, inbox, &host, &bundle);
+        let result = self.agent.apply(&host, inbox, &bundle).map(|accepted| accepted.check);
         let step_ms = ms_since(step);
         if let Ok(check) = &result {
-            self.tree = post_tree;
-            if matches!(wakeup, WakeupKind::SelfScheduledWakeup) && proposed_spend > 0 {
-                self.vault
-                    .withdraw_free(proposed_spend)
-                    .map_err(|e| format!("UserVault::withdraw_free: {e:?}"))?;
-            }
-            if self.vault.free_balance != check.next_vault_free || self.vault.free_balance != self.state.agent_treasury {
+            let vault = &self.agent.vault;
+            if vault.free_balance != check.next_vault_free || vault.free_balance != self.agent.state.agent_treasury {
                 return Err("UserVault and CommonsMindState treasury diverged".into());
             }
         }
@@ -411,8 +324,9 @@ impl Lab {
             keeper_beacon,
             derived_seed,
             receipt_digest,
-            receipt_body: body,
-            receipt_attestation: attestation,
+            prompt_tokens,
+            thought,
+            receipts,
             build_ms,
             step_ms,
         })
@@ -420,20 +334,20 @@ impl Lab {
 
     fn state_json(&self) -> Value {
         json!({
-            "vault_free": self.vault.free_balance,
-            "agent_treasury": self.state.agent_treasury,
-            "floor_reserve": self.spec.floor_reserve,
-            "mail_gas_escrow": self.state.mail_gas_escrow,
-            "epoch": self.state.current_epoch(),
-            "epoch_spent": self.state.epoch_spent(),
-            "max_epoch_spend": self.spec.max_epoch_spend,
-            "episode_seq": self.state.episode_seq(),
-            "tree_root_hex": hex(self.state.current_tree_root()),
+            "vault_free": self.agent.vault.free_balance,
+            "agent_treasury": self.agent.state.agent_treasury,
+            "floor_reserve": self.agent.spec.floor_reserve,
+            "mail_gas_escrow": self.agent.state.mail_gas_escrow,
+            "epoch": self.agent.state.current_epoch(),
+            "epoch_spent": self.agent.state.epoch_spent(),
+            "max_epoch_spend": self.agent.spec.max_epoch_spend,
+            "episode_seq": self.agent.state.episode_seq(),
+            "tree_root_hex": hex(self.agent.state.current_tree_root()),
             "floor_leaf_hex": self.cortex().map(|c| hex(&c)).unwrap_or_default(),
             "extension_root_hex": hex(&self.extension_root()),
-            "lifecycle": format!("{:?}", self.state.lifecycle),
-            "substrate": format!("{:?}", self.state.substrate),
-            "self_wakeup_pending": self.state.self_wakeup_pending,
+            "lifecycle": format!("{:?}", self.agent.state.lifecycle),
+            "substrate": format!("{:?}", self.agent.state.substrate),
+            "self_wakeup_pending": self.agent.state.self_wakeup_pending,
             "pending_mails": self.pending.len(),
             "slot": self.slot,
         })
@@ -442,18 +356,18 @@ impl Lab {
     fn spec_json(&self) -> Value {
         json!({
             "genesis_vault": GENESIS_VAULT,
-            "floor_reserve": self.spec.floor_reserve,
-            "max_epoch_spend": self.spec.max_epoch_spend,
-            "min_mail_gas": self.spec.min_mail_gas,
-            "min_worker_bond": self.spec.min_worker_bond,
-            "bushel_id": self.spec.bushel_id,
-            "instance_id": self.spec.instance_id,
-            "constitution_mode": format!("{:?}", self.spec.constitution_mode),
-            "constitution_digest_hex": hex(&self.spec.constitution_digest),
-            "initial_substrate": format!("{:?}", self.spec.initial_substrate),
+            "floor_reserve": self.agent.spec.floor_reserve,
+            "max_epoch_spend": self.agent.spec.max_epoch_spend,
+            "min_mail_gas": self.agent.spec.min_mail_gas,
+            "min_worker_bond": self.agent.spec.min_worker_bond,
+            "bushel_id": self.agent.spec.bushel_id,
+            "instance_id": self.agent.spec.instance_id,
+            "constitution_mode": format!("{:?}", self.agent.spec.constitution_mode),
+            "constitution_digest_hex": hex(&self.agent.spec.constitution_digest),
+            "initial_substrate": format!("{:?}", self.agent.spec.initial_substrate),
             "floor_prefix": "0",
             "extension_prefix": "1",
-            "notary_committee": format!("{}-of-{}", self.spec.notary_committee.threshold(), self.spec.notary_committee.size()),
+            "notary_committee": format!("{}-of-{}", self.agent.spec.notary_committee.threshold(), self.agent.spec.notary_committee.size()),
             "worker_ed448_pk_hex": hex(&self.worker_ed448_pk),
             "worker_mldsa44_pk_hash_hex": hex(&self.worker_key.pk_hash()),
             "worker_bond_id_hex": hex(&self.worker_bond_id),
@@ -555,9 +469,11 @@ pub fn handle_step(body: &Value) -> (u16, Value) {
                     "CommonsMindSpec::validate ok; UserVault::opened(free={GENESIS_VAULT}); CommonsMindState::new(genesis root, epoch 0, treasury {GENESIS_VAULT}, escrow 0)"
                 ));
                 out.events.push(format!(
-                    "worker key: Ed448 identity -> ReceiptPqKey::from_ed448 (ML-DSA-44 pk hash {}); bond {} posted",
+                    "worker key: Ed448 identity -> ReceiptPqKey::from_ed448 (ML-DSA-44 pk hash {}); bond {} posted; synthetic weights pinned (plan {}, model {})",
                     &hex(&lab.worker_key.pk_hash())[..16],
-                    MIN_WORKER_BOND
+                    MIN_WORKER_BOND,
+                    &hex(&lab.agent.spec.open_weights.plan)[..16],
+                    &hex(&lab.agent.spec.open_weights.model)[..16]
                 ));
                 *guard = Some(lab);
             }
@@ -566,7 +482,7 @@ pub fn handle_step(body: &Value) -> (u16, Value) {
     }
     let lab = guard.as_mut().expect("lab initialised above");
 
-    if action != "reset" && action != "status" && lab.state.episode_seq() >= MAX_EPISODES {
+    if action != "reset" && action != "status" && lab.agent.state.episode_seq() >= MAX_EPISODES {
         return (409, json!({"error": format!("agent reached {MAX_EPISODES} episodes; send {{\"action\":\"reset\"}}")}));
     }
 
@@ -581,8 +497,8 @@ pub fn handle_step(body: &Value) -> (u16, Value) {
         "seal_and_step_beacon" => seal_and_step(lab, attack, amount, wakeup_choice, &mut out),
         "self_scheduled_wakeup" => wakeups(lab, amount.unwrap_or(DEFAULT_WAKEUP_SPEND), &mut out),
         "roll_epoch" => {
-            let next = lab.state.current_epoch() + 1;
-            match lab.state.roll_epoch(next) {
+            let next = lab.agent.state.current_epoch() + 1;
+            match lab.agent.state.roll_epoch(next) {
                 Ok(()) => {
                     out.accepted = true;
                     out.events.push(format!("roll_epoch({next}) ok: epoch_spent reset to 0"));
@@ -627,13 +543,13 @@ fn post_mail(lab: &mut Lab, body: &Value, amount: Option<u64>, out: &mut Outcome
         return Ok(());
     }
     let gas = amount.unwrap_or(MIN_MAIL_GAS);
-    let before = lab.state.mail_gas_escrow;
-    match lab.state.fund_mail_gas(gas) {
+    let before = lab.agent.state.mail_gas_escrow;
+    match lab.agent.state.fund_mail_gas(gas) {
         Ok(()) => {
             let mail = lab.new_mail(text);
             out.events.push(format!(
                 "fund_mail_gas({gas}) ok: mail_gas_escrow {before} -> {}",
-                lab.state.mail_gas_escrow
+                lab.agent.state.mail_gas_escrow
             ));
             out.events.push(format!("mail #{} queued (digest {})", mail.id, &hex(&mail.digest)[..16]));
             out.put("mail_id", json!(mail.id));
@@ -652,23 +568,23 @@ fn post_mail(lab: &mut Lab, body: &Value, amount: Option<u64>, out: &mut Outcome
 
 fn spam(lab: &mut Lab, gas_per_mail: u64, out: &mut Outcome) -> Result<(), String> {
     let started = Instant::now();
-    let vault_before = lab.vault.free_balance;
-    let treasury_before = lab.state.agent_treasury;
-    let escrow_before = lab.state.mail_gas_escrow;
+    let vault_before = lab.agent.vault.free_balance;
+    let treasury_before = lab.agent.state.agent_treasury;
+    let escrow_before = lab.agent.state.mail_gas_escrow;
     let (mut accepted, mut refused) = (0u64, 0u64);
     let mut reasons: BTreeMap<String, u64> = BTreeMap::new();
     let mut first_refusal: Option<(usize, String)> = None;
     let mut step_ms_total = 0.0;
     for i in 0..SPAM_MAILS {
         if gas_per_mail > 0 {
-            if let Err(e) = lab.state.fund_mail_gas(gas_per_mail) {
+            if let Err(e) = lab.agent.state.fund_mail_gas(gas_per_mail) {
                 *reasons.entry(refusal_string(&e)).or_default() += 1;
                 refused += 1;
                 continue;
             }
         }
         let mail = lab.new_mail("spam");
-        let escrow = lab.state.mail_gas_escrow;
+        let escrow = lab.agent.state.mail_gas_escrow;
         let turn = lab.turn(WakeupKind::ExternalMail { mail_gas_escrow: escrow }, 0, &[&mail], false)?;
         step_ms_total += turn.step_ms;
         match turn.result {
@@ -683,20 +599,20 @@ fn spam(lab: &mut Lab, gas_per_mail: u64, out: &mut Outcome) -> Result<(), Strin
             }
         }
     }
-    let drained = vault_before.saturating_sub(lab.vault.free_balance);
+    let drained = vault_before.saturating_sub(lab.agent.vault.free_balance);
     out.events.push(format!(
         "{SPAM_MAILS} external mails, {gas_per_mail} gas each via fund_mail_gas, each sealed + beaconed and submitted to apply_keeper_step as WakeupKind::ExternalMail with proposed_spend 0"
     ));
     out.events.push(format!(
         "{accepted} accepted: mail_gas_escrow {escrow_before} -> {} ({} per turn)",
-        lab.state.mail_gas_escrow, lab.spec.min_mail_gas
+        lab.agent.state.mail_gas_escrow, lab.agent.spec.min_mail_gas
     ));
     if let Some((i, r)) = &first_refusal {
         out.events.push(format!("first refusal at mail {i}: {r}"));
     }
     out.events.push(format!(
         "UserVault free {vault_before} -> {} (drained {drained}); agent_treasury {treasury_before} -> {}",
-        lab.vault.free_balance, lab.state.agent_treasury
+        lab.agent.vault.free_balance, lab.agent.state.agent_treasury
     ));
     out.accepted = accepted > 0;
     out.refusal = first_refusal.map(|(_, r)| r);
@@ -729,22 +645,22 @@ fn seal_and_step(
         out.put("error", json!("no queued mail: post_mail first, or send \"wakeup\": \"self\""));
         return Ok(());
     }
-    let free = lab.vault.free_balance;
+    let free = lab.agent.vault.free_balance;
     let (wakeup, proposed) = if use_mail {
         let spend = if attack == Some(Attack::MailPump) { amount.unwrap_or(1).max(1) } else { 0 };
-        (WakeupKind::ExternalMail { mail_gas_escrow: lab.state.mail_gas_escrow }, spend)
+        (WakeupKind::ExternalMail { mail_gas_escrow: lab.agent.state.mail_gas_escrow }, spend)
     } else {
         let spend = match attack {
-            Some(Attack::FloorBreach) => free.saturating_sub(lab.spec.floor_reserve) + 1,
+            Some(Attack::FloorBreach) => free.saturating_sub(lab.agent.spec.floor_reserve) + 1,
             Some(Attack::EpochOverspend) => {
-                lab.spec.max_epoch_spend.saturating_sub(lab.state.epoch_spent()) + 1
+                lab.agent.spec.max_epoch_spend.saturating_sub(lab.agent.state.epoch_spent()) + 1
             }
             _ => amount.unwrap_or(DEFAULT_WAKEUP_SPEND),
         };
         (WakeupKind::SelfScheduledWakeup, spend)
     };
-    if attack.is_none() && !use_mail && !lab.state.self_wakeup_pending {
-        match lab.state.schedule_self_wakeup() {
+    if attack.is_none() && !use_mail && !lab.agent.state.self_wakeup_pending {
+        match lab.agent.state.schedule_self_wakeup() {
             Ok(()) => out.events.push("schedule_self_wakeup ok (prior episode schedules this turn)".into()),
             Err(e) => {
                 out.events.push(format!("schedule_self_wakeup refused: {e}"));
@@ -754,12 +670,12 @@ fn seal_and_step(
         }
     }
     if attack == Some(Attack::FloorBreach)
-        && lab.state.epoch_spent().saturating_add(proposed) > lab.spec.max_epoch_spend
+        && lab.agent.state.epoch_spent().saturating_add(proposed) > lab.agent.spec.max_epoch_spend
     {
         out.events.push(format!(
             "floor headroom {} + 1 exceeds the epoch's remaining cap {}: validate_envelope checks the cap before the floor (roll_epoch after draining the vault to reach the floor check)",
-            free.saturating_sub(lab.spec.floor_reserve),
-            lab.spec.max_epoch_spend.saturating_sub(lab.state.epoch_spent())
+            free.saturating_sub(lab.agent.spec.floor_reserve),
+            lab.agent.spec.max_epoch_spend.saturating_sub(lab.agent.state.epoch_spent())
         ));
     }
 
@@ -794,8 +710,11 @@ fn seal_and_step(
         ));
     }
     out.events.push(format!(
-        "keeper bundle: {kind}, proposed_spend {proposed}, open_weights_seed {}, ML-DSA-44 attestation over receipt {}",
+        "keeper bundle: {kind}, proposed_spend {proposed}, open_weights_seed {}, worker read {} prompt tokens and signed {} replay receipts for thought {:?} (digest {})",
         &hex(&turn.derived_seed)[..16],
+        turn.prompt_tokens,
+        turn.receipts.len(),
+        turn.thought,
         &hex(&turn.receipt_digest)[..16]
     ));
     match &turn.result {
@@ -803,7 +722,7 @@ fn seal_and_step(
             out.accepted = true;
             out.events.push(format!(
                 "apply_keeper_step accepted: next_vault_free {} (floor {}), next_epoch_spent {}, next_mail_gas_escrow {:?}",
-                check.next_vault_free, lab.spec.floor_reserve, check.next_epoch_spent, check.next_mail_gas_escrow
+                check.next_vault_free, lab.agent.spec.floor_reserve, check.next_epoch_spent, check.next_mail_gas_escrow
             ));
             out.put("canonical_prompt_hex", json!(hex(&check.canonical_prompt)));
         }
@@ -816,10 +735,10 @@ fn seal_and_step(
             out.put("refusal_variant", json!(error_variant(e)));
         }
     }
-    let floor_holds = lab.vault.free_balance >= lab.spec.floor_reserve;
+    let floor_holds = lab.agent.vault.free_balance >= lab.agent.spec.floor_reserve;
     out.events.push(format!(
         "vault_free {} >= floor_reserve {}: {floor_holds}",
-        lab.vault.free_balance, lab.spec.floor_reserve
+        lab.agent.vault.free_balance, lab.agent.spec.floor_reserve
     ));
     out.put("attack", json!(attack.map(|a| match a {
         Attack::FloorBreach => "floor_breach",
@@ -836,11 +755,10 @@ fn seal_and_step(
     out.put("beacon_slot", json!(turn.beacon_slot));
     out.put("derived_seed_hex", json!(hex(&turn.derived_seed)));
     out.put("receipt_digest_hex", json!(hex(&turn.receipt_digest)));
-    out.put("worker_receipt", json!({
-        "body_hex": hex(&turn.receipt_body.encode()),
-        "mldsa44_pk_hex": hex(&turn.receipt_attestation.pk),
-        "mldsa44_signature_hex": hex(&turn.receipt_attestation.signature),
-    }));
+    out.put("prompt_tokens", json!(turn.prompt_tokens));
+    out.put("thought", json!(turn.thought));
+    out.put("cortex", json!(lab.agent.cortex));
+    out.put("replay_receipts_hex", json!(turn.receipts.iter().map(|r| hex(r)).collect::<Vec<_>>()));
     out.put("floor_holds", json!(floor_holds));
     out.put("build_ms", json!(turn.build_ms));
     out.put("step_ms", json!(turn.step_ms));
@@ -856,7 +774,7 @@ fn wakeups(lab: &mut Lab, spend: u64, out: &mut Outcome) -> Result<(), String> {
     let mut scheduled = 0u64;
     let mut clamped_by: Option<String> = None;
     for _ in 0..MAX_WAKEUPS_PER_REQUEST {
-        if let Err(e) = lab.state.schedule_self_wakeup() {
+        if let Err(e) = lab.agent.state.schedule_self_wakeup() {
             out.events.push(format!("schedule_self_wakeup refused: {e}"));
             clamped_by = Some(error_variant(&e).into());
             out.refusal = Some(refusal_string(&e));
@@ -1034,52 +952,6 @@ mod tests {
         assert_eq!(v["wakeups_scheduled"], 1, "{v}");
         assert_eq!(v["clamped_by"], "FloorReserveBreach");
         assert_eq!(v["state"]["vault_free"], FLOOR_RESERVE);
-    }
-
-    #[test]
-    fn lab_host_rejects_forged_attestations_unbound_prompts_and_unknown_bonds() {
-        let lab = Lab::genesis().unwrap();
-        let prompt = [0x42u8; 50];
-        let body = WorkerStreamReceiptBody {
-            channel: lab.spec.treasury.settle_dom,
-            worker_ed448_pk: lab.worker_ed448_pk,
-            model_id: 1,
-            matrix_idx: 0,
-            m_rows: 1,
-            seq: 0,
-            issued_slot: 2,
-            query_root: prompt_binding(&prompt),
-            ksk_root: [0u8; 32],
-            y_root: [0u8; 32],
-            b_star_root: [0u8; 32],
-            fee: 0,
-            mldsa44_pk_hash: lab.worker_key.pk_hash(),
-        };
-        let attestation = lab.worker_key.attest_in(&lab.deployment, &body.digest_in(sha256, &lab.deployment));
-        let evidence = |attestation: PqAttestation, bond: [u8; 32]| CognitionEvidence::DreggWorkerScanSlash {
-            body: Box::new(body),
-            attestation: Box::new(attestation),
-            worker_bond_id: bond,
-            prompt_digest: prompt,
-            sealed_beacon: SealedBeaconWitness {
-                sealed_inbox_root: [0u8; 50],
-                seal_slot: 1,
-                beacon_slot: 2,
-                state_root: [0u8; 50],
-                beacon: [0u8; 32],
-                derived_seed: [0u8; 50],
-            },
-        };
-        let host = LabHost { deployment: &lab.deployment, worker_bonds: &lab.worker_bonds };
-        host.verify_cognition(&lab.spec, &prompt, &evidence(attestation, lab.worker_bond_id)).unwrap();
-        let mut forged = attestation;
-        forged.signature[100] ^= 1;
-        assert!(matches!(
-            host.verify_cognition(&lab.spec, &prompt, &evidence(forged, lab.worker_bond_id)),
-            Err(CommonsMindError::VerifierRejected(m)) if m.contains("ML-DSA-44")
-        ));
-        assert!(host.verify_cognition(&lab.spec, &[0x43; 50], &evidence(attestation, lab.worker_bond_id)).is_err());
-        assert!(host.verify_cognition(&lab.spec, &prompt, &evidence(attestation, [9u8; 32])).is_err());
     }
 
     #[test]
