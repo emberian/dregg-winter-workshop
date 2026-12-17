@@ -344,6 +344,14 @@ export function encodeCoReceiptTerms(input: CoReceiptTermsInput): Uint8Array {
   );
 }
 
+function decodePath(bytes: Uint8Array, depth: number): QuadPathStep[] {
+  expectLength(bytes, 97 * depth, "Merkle path");
+  return Array.from({ length: depth }, (_, i) => {
+    const at = 97 * i;
+    return { position: bytes[at]!, siblings: [bytes.slice(at + 1, at + 33), bytes.slice(at + 33, at + 65), bytes.slice(at + 65, at + 97)] as [Uint8Array, Uint8Array, Uint8Array] };
+  });
+}
+
 function encodePath(path: QuadPathStep[], depth: number): Uint8Array {
   if (path.length !== depth) throw new Error(`Expected a depth-${depth} Merkle path, received ${path.length} steps.`);
   return concatBytes(...path.map((step) => {
@@ -704,6 +712,15 @@ export class VaultWasm {
       leafCount: new DataView(expectLength(count!, 4, "Leaf count").buffer, count!.byteOffset).getUint32(0, true),
       currentRoot: expectLength(current!, 32, "Current root"),
     };
+  }
+
+  /** Rebuild the pool tree from its leaves in order; the root and a path for each wanted index. */
+  async poolTree(depth: number, leaves: readonly Uint8Array[], wanted: readonly number[]) {
+    const [root, ...paths] = fieldsExactly(await this.call("dw_pool_tree", [
+      Uint8Array.of(depth), concatBytes(...leaves.map(leaf => expectLength(leaf, 32, "Leaf"))),
+      concatBytes(...wanted.map(index => u32le(index))),
+    ]), 1 + wanted.length, "Pool tree");
+    return { root: expectLength(root!, 32, "Pool root"), paths: paths.map(path => decodePath(path, depth)) };
   }
 
   async openDeposit(scope: Uint8Array, root: Uint8Array, depth: number, index: bigint, note: Uint8Array, path: QuadPathStep[]) {

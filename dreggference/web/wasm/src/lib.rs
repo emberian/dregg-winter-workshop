@@ -329,6 +329,39 @@ pub unsafe extern "C" fn dw_check_pool_root(ptr: *const u8, len: usize) -> i32 {
     respond(unsafe { request(ptr, len) }, check_pool_root)
 }
 
+/// Rebuild the pool tree from its leaves in order, as the browser read them from the pool's
+/// logged appends. Request: depth (one byte), the leaves (32 B each), the wanted leaf indices
+/// (`u32` LE each). Returns the root and one packed path per wanted index.
+/// # Safety
+/// `ptr..ptr+len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dw_pool_tree(ptr: *const u8, len: usize) -> i32 {
+    respond(unsafe { request(ptr, len) }, pool_tree)
+}
+
+fn pool_tree(req: &[u8]) -> Result<Vec<u8>, String> {
+    let mut f = Fields(req);
+    let depth = mode(f.next()?)?.depth();
+    let leaves = f.next()?;
+    let wanted = f.next()?;
+    f.finish()?;
+    if leaves.len() % 32 != 0 || wanted.len() % 4 != 0 {
+        return Err("Leaves are 32 bytes and indices 4 bytes".into());
+    }
+    let mut tree = dreggference_wire::pool5::SparsePool5Tree::new(depth).ok_or("Unsupported pool depth")?;
+    for leaf in leaves.chunks_exact(32) {
+        tree.insert(leaf.try_into().expect("32-byte chunk")).ok_or("The pool tree is full")?;
+    }
+    let mut out = vec![tree.root().to_vec()];
+    for index in wanted.chunks_exact(4) {
+        let index = u32::from_le_bytes(index.try_into().expect("4-byte chunk"));
+        let (path, _) = tree.opening(index).ok_or("Wanted leaf is past the tree")?;
+        out.push(panzk_passkey_wasm::pool5::encode_quad_path(&path));
+    }
+    let refs: Vec<&[u8]> = out.iter().map(Vec::as_slice).collect();
+    Ok(pack(&refs))
+}
+
 fn check_pool_root(req: &[u8]) -> Result<Vec<u8>, String> {
     let mut f = Fields(req);
     let program = f.array::<32>("Program ID")?;
@@ -713,6 +746,36 @@ mod tests {
         assert!(ask(&scope, &bytes, &[9; 32]).is_err());
         assert!(ask(&[0x22; 32], &bytes, &second).is_err());
         assert!(ask(&scope, &bytes[1..], &second).is_err());
+    }
+
+    /// The tree the browser rebuilds from logged leaves has the chain's root, and its paths
+    /// open each wanted leaf against that root.
+    #[test]
+    fn pool_tree_from_logged_leaves_matches_the_chain() {
+        use dreggference_wire::pool5::{Pool5Params, Pool5State};
+        let mut pool = Pool5State::new_boxed(&Pool5Params {
+            pool_id: [0x11; 32], cluster_genesis: [0x33; 32], verifier_program: [0x55; 32],
+            spend_vk_digest: [0x61; 32], coreceipt_fill_vk_digest: [0x62; 32],
+            payword_vk_digest: [0x63; 32], joinsplit_vk_digest: [0x64; 32],
+            depth: 12, bump: 255, min_security_tier: 2,
+        }).unwrap();
+        let leaves: Vec<[u8; 32]> = (1..=6u8).map(|i| [i; 32]).collect();
+        for leaf in &leaves {
+            pool.insert_leaf(*leaf).unwrap();
+        }
+        let flat: Vec<u8> = leaves.concat();
+        let wanted: Vec<u8> = [0u32, 5].iter().flat_map(|i| i.to_le_bytes()).collect();
+        let reply = pool_tree(&pack(&[&[12], &flat, &wanted])).unwrap();
+        let mut fields = Fields(&reply);
+        let root: [u8; 32] = fields.array("root").unwrap();
+        assert_eq!(root, pool.current_root());
+        for index in [0usize, 5] {
+            let path = decode_quad_path(fields.next().unwrap(), 12).unwrap();
+            assert_eq!(dreggference_wire::pool_spend::quad_path_root(&leaves[index], &path), root);
+        }
+        fields.finish().unwrap();
+        assert!(pool_tree(&pack(&[&[12], &flat, &9u32.to_le_bytes()])).is_err());
+        assert!(pool_tree(&pack(&[&[12], &flat[1..], &wanted])).is_err());
     }
 }
 
