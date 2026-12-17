@@ -337,6 +337,8 @@ def pcore (cd : Bytes) (n : Nat) (F : Nat → UInt8) (st : List Nat) : Option PS
   else match n, st with
   | 0x5f, r => some (F, 0 :: r)
   | 0x01, a :: c :: r => some (F, (a + c) % 2 ^ 256 :: r)
+  | 0x02, a :: c :: r => some (F, (a * c) % 2 ^ 256 :: r)
+  | 0x03, a :: c :: r => some (F, (2 ^ 256 + a - c) % 2 ^ 256 :: r)
   | 0x09, a :: c :: m :: r => some (F, (if m = 0 then 0 else a * c % m) :: r)
   | 0x10, a :: c :: r => some (F, (if a < c then 1 else 0) :: r)
   | 0x11, a :: c :: r => some (F, (if c < a then 1 else 0) :: r)
@@ -431,6 +433,10 @@ theorem pcore_sound (hR : HaltOk R) (b : UInt8) {F : Nat → UInt8} {st : List N
       · exact line_push0 hR _
       · exact line_binary hR (b := UInt8.ofNat 0x01) (op := .add) (by decide) rfl
           (g := fun a c => (a + c) % 2 ^ 256) (fun x y => by rw [U256.toNat_add]; rfl) _ _ _
+      · exact line_binary hR (b := UInt8.ofNat 0x02) (op := .mul) (by decide) rfl
+          (g := fun a c => (a * c) % 2 ^ 256) (fun x y => by rw [U256.toNat_mul]; rfl) _ _ _
+      · exact line_binary hR (b := UInt8.ofNat 0x03) (op := .sub) (by decide) rfl
+          (g := fun a c => (2 ^ 256 + a - c) % 2 ^ 256) (fun x y => by rw [U256.toNat_sub]; rfl) _ _ _
       · exact line_ternary hR (b := UInt8.ofNat 0x09) (op := .mulmod) (by decide) rfl
           (g := fun a c m => if m = 0 then 0 else a * c % m) (fun x y z => mulmod_toNat x y z) _ _ _ _
       · exact line_binary hR (b := UInt8.ofNat 0x10) (op := .lt) (by decide) rfl
