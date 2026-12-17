@@ -3,7 +3,8 @@
 //! Exploits `p_256 + 1 = 2^96 * (2^160 - 2^128 + 2^96 + 1)` (`v_2(p_256 + 1) = 96`) to run:
 //! * CIOS Montgomery `F_{p_256}` and Karatsuba `F_{p_256^2} = F[i]/(i^2 + 1)` arithmetic ([`fp256`]),
 //! * Twin-coset DIF Circle-FFT & lockstep fiber folding ([`circle`], Haböck–Levit–Papini 2024/278),
-//! * 1-Round Interleaved Hiding Circle-BaseFold ([`basefold`]) shipping [`CircleP256Profile::Everyday80`]
+//! * Interleaved Hiding BaseFold ([`basefold`]), one-round for single signatures and multi-round
+//!   for batches, shipping [`CircleP256Profile::Everyday80`]
 //!   (default: `>= 80`-bit QROM / `>= 128`-bit classical) and [`CircleP256Profile::Standard128`]
 //!   (`128`-bit `[CDHZ25]` QROM at `t = 2^64`, 400-bit TurboSHAKE256 Merkle, refereed `[BCIKS20]`
 //!   Thm 1.5 Johnson bound),
@@ -28,7 +29,8 @@ pub mod sidecar;
 pub mod template;
 
 pub use basefold::{
-    BaseFoldError, CircleBaseFoldParams, CircleBaseFoldProof, CircleCommitment, CircleP256Profile,
+    BaseFoldError, CircleBaseFoldParams, CircleBaseFoldProof, CircleCommitment, CircleFoldRound,
+    CircleP256Profile,
 };
 pub use ecdsa::{
     CircleEcdsaError, CircleEcdsaLinked, CircleEcdsaProof, CircleLinkedCommitted,
