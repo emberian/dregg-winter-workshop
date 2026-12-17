@@ -24,6 +24,8 @@ again and again, and the coordinates up to the ladders past the queried
 ones zero.
 
 `answered`: the proposed correction and weight are the child verifier's.
+`merged`: a merge fold's old and fresh claims are the folded claims of the
+two lines `Line.Merge` names.
 `published`: the statement carries the gate's kind and new size and the
 folded claim's limbs.
 -/
@@ -376,6 +378,63 @@ theorem answered (ps : List Nat) (seg : Nat → Seg) (hL : (Line.Answers.templat
     simpa [pairInst, weightWord, P, Ex.eval] using this.symm
 
 end answers
+
+section merge
+
+open Line.Merge
+
+variable {ps : List Nat}
+
+theorem limb_eval (base : Nat) (e : Ex) (env : List Nat) :
+    (limb base e).eval ps env = 8 * base + 8 * (e.eval ps env / 5) + e.eval ps env % 5 := by
+  simp [limb, Ex.eval]
+
+theorem merge_links (src dst : Nat) (hs : src = 0 ∧ dst = old ∨ src = 1 ∧ dst = fresh) (k : Nat)
+    (hk : k < ((count + .lit (Bind.chunk - 1)) / .lit Bind.chunk).eval ps []) :
+    (piece src dst).inst ps [k] ∈ (Line.Merge.template.piece ps).links := by
+  refine link_mem ?_
+  simp only [Tmpl.piece, Line.Merge.template, links, Many.eval, flatMap_single, List.mem_append, List.mem_map,
+    List.mem_range]
+  rcases hs with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩
+  · exact .inl ⟨k, hk, rfl⟩
+  · exact .inr ⟨k, hk, rfl⟩
+
+/-- Pair `m` of the links from segment `src` into lanes `dst` holds. -/
+theorem merge_pair (seg : Nat → Seg) (src dst : Nat) (hs : src = 0 ∧ dst = old ∨ src = 1 ∧ dst = fresh)
+    (hL : (Line.Merge.template.piece ps).Linked seg) (m : Nat) (hm : m < 5 * ps.getD 0 0) :
+    seg src (8 * out + 8 * (m / 5) + m % 5) = seg 2 (8 * dst + 8 * (m / 5) + m % 5) := by
+  have hk : m / Bind.chunk < ((count + .lit (Bind.chunk - 1)) / .lit Bind.chunk).eval ps [] := by
+    simp only [eval_div, count, width, P, Ex.eval, Bind.chunk]; omega
+  have hi : m % Bind.chunk < (Ex.min (.lit Bind.chunk) (count - .lit Bind.chunk * .var 0)).eval ps [m / Bind.chunk] := by
+    simp only [Ex.eval, eval_sub, count, width, P, List.getD_cons_zero]
+    have := Nat.mod_lt m (show 0 < Bind.chunk by decide)
+    have := Nat.div_add_mod m Bind.chunk
+    simp only [Bind.chunk] at *
+    simp only [Nat.min_def]; split <;> omega
+  have := link_holds (hL _ (merge_links src dst hs _ hk)) rfl rfl rfl _ (by
+    simp only [piece, TLink.inst]; rw [eval_range_one]; exact List.mem_map.2 ⟨m % Bind.chunk, List.mem_range.2 hi, rfl⟩)
+  simp only [piece, pairInst, limb_eval, Ex.eval, List.getD_cons_zero, List.getD_cons_succ,
+    Nat.div_add_mod m Bind.chunk] at this
+  exact this
+
+/-- **The claims of a merge.** For every table whose links satisfy
+    `Line.Merge` at `[width]`, limb `k` of lane `old + j` of the merge's line
+    (segment `2`) is limb `k` of lane `out + j` of segment `0`, and of lane
+    `fresh + j` that of segment `1`, for `j < width`. `hL` is discharged by
+    `StructuredLinkCo` on the key `cycle::publish` registers. -/
+theorem merged (seg : Nat → Seg) (hL : (Line.Merge.template.piece ps).Linked seg) :
+    ∀ j < ps.getD 0 0, ∀ k < 5,
+      seg 2 (8 * old + 8 * j + k) = seg 0 (8 * out + 8 * j + k) ∧
+      seg 2 (8 * fresh + 8 * j + k) = seg 1 (8 * out + 8 * j + k) := by
+  intro j hj k hk
+  have e1 : (5 * j + k) / 5 = j := by omega
+  have e2 : (5 * j + k) % 5 = k := by omega
+  have a := merge_pair seg 0 old (.inl ⟨rfl, rfl⟩) hL (5 * j + k) (by omega)
+  have b := merge_pair seg 1 fresh (.inr ⟨rfl, rfl⟩) hL (5 * j + k) (by omega)
+  rw [e1, e2] at a b
+  exact ⟨a.symm, b.symm⟩
+
+end merge
 
 section publish
 
