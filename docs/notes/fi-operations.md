@@ -410,20 +410,19 @@ worker.key --x448-pk HEX --ed448-pq-root HEX` in place of the derived keys
 (the X448 key and PQ root that `operator-keys` prints for the operator key
 serve: the Bonsai worker does not use them, but the identity records them).
 
-Ethereum Sepolia. The inference escrow `0xddaa…51af` fixes its `worker`,
-`workerOwner`, model and price in its constructor, so it serves one
-operator. A second operator deploys its own `InferenceLease` (same source,
-its own constructor arguments) and names it in its signed offer: the offer's
-Ethereum settlement binds the escrow, the worker address, the voucher kernel
-and the price. The buyer then reads `worker()`, `workerOwner()`,
-`modelSha256()`, `weiPerTick()` and `p12()` from that escrow and compares
-them with the signed offer, as `eth-payment.ts` already does for the one
-escrow; the pinned `code_hash` becomes a check of the escrow's runtime code
-with its five immutable words masked. One escrow per worker needs no
-contract change. A single escrow that serves every enrolled operator
-(per-channel worker and terms, the worker registering its terms by
-signature) would save each operator a deployment, but it is a new contract
-and a new Sepolia deployment; it is not built.
+Ethereum Sepolia. Each enrolled operator has its own `InferenceLease`,
+deployed by `eth-deploy` around one shared voucher kernel, and names it in its
+signed offer: the offer's Ethereum settlement binds the escrow, the worker
+address and the kernel, and the offer's price and payee are the escrow's
+`weiPerTick` and `workerOwner`. The site's `eth-service-pins.json` holds the
+chain, the kernel, the price and `escrow_code` (the deployment's
+`escrowCode`: keccak256 of the escrow runtime with its immutable ranges
+zeroed), which `eth-deploy verify ... ETH_SERVICE_PINS.json` writes. Before a
+deposit the browser checks the offer's escrow against that code and reads
+`worker()`, `workerOwner()`, `modelSha256()`, `weiPerTick()` and `p12()` from
+it. An operator whose price differs from the pinned one is refused by this
+build. Until a deployment writes `escrow_code` the site has no Ethereum
+buyer.
 
 ### Reaching a worker
 
