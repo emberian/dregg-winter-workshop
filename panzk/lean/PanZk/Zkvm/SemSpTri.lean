@@ -591,6 +591,193 @@ theorem tri_orAll (A B : List Nat) :
 
 end Read
 
+/-! ## Constants and calls -/
+
+section Calls
+
+variable (E : Env)
+
+/-- The constants `f a` for `a ∈ l`, in order. -/
+theorem tri_constMap {α : Type} (f : α → BitVec 64) : ∀ l : List α,
+    Tri E (fun _ _ => True) (l.mapM fun a => SP.const (f a))
+      (fun ids n _ => ids.length = l.length ∧ ∀ j (hj : j < l.length), ids.getD j 0 < n ∧ E.w (ids.getD j 0) = f l[j])
+  | [] => tri_ret E [] fun _ _ _ => ⟨rfl, fun _ h => absurd h (Nat.not_lt_zero _)⟩
+  | a :: as => by
+    rw [List.mapM_cons]
+    refine tri_bind E (tri_const E _ (f a)) fun x => ?_
+    refine tri_bind E (tri_conseq E (tri_frame E (tri_constMap f as) (fun n _ => x < n ∧ E.w x = f a)
+      fun _ _ _ _ h _ ⟨h1, h2⟩ => ⟨by omega, h2⟩) (fun n _ ⟨_, hn, hw⟩ => ⟨trivial, by omega, hw⟩)
+      fun _ _ _ h => h) fun xs => ?_
+    refine tri_ret E _ fun n _ ⟨⟨hl, hxs⟩, hx, hw⟩ => ⟨by simp [hl], fun j hj => ?_⟩
+    cases j with
+    | zero => exact ⟨hx, hw⟩
+    | succ j => exact hxs j (by simp at hj; omega)
+
+/-- A logged call of `k` on `a0, a1` and the carried words `cs` whose reply has status `0`. -/
+def Called (k a0 a1 : BitVec 64) (cs : List (BitVec 64)) : Prop :=
+  ∃ f rep, (Query.call k a0 a1 f cs, rep) ∈ E.log ∧ rep.getD 2 0#64 = 0#64
+
+/-- **An enabled call** of operands below the counter is a logged call with status `0`. -/
+theorem tri_called (R : Nat → Nat → Prop) (hR : Mono R) (c k a0 a1 : Nat) (cs : List Nat) :
+    Tri E (fun n e => R n e ∧ c < n ∧ k < n ∧ a0 < n ∧ a1 < n ∧ (∀ i ∈ cs, i < n) ∧ (E.w c).getLsbD 0 = true)
+      (SP.callC c k a0 a1 cs) (fun _ n e => R n e ∧ Called E (E.w k) (E.w a0) (E.w a1) (cs.map E.w)) :=
+  tri_conseq E (tri_callC E _ c k a0 a1 cs) (fun _ _ h => h) fun a n e ⟨⟨hR', hc, hk, h0, h1, hcs, hb⟩, hn, hsat⟩ => by
+    obtain ⟨f, rep, hmem, hst, -⟩ := hsat hc hk h0 h1 hcs hb
+    exact ⟨hR _ _ _ _ (by omega) (Nat.le_refl _) hR', f, rep, hmem, hst⟩
+
+/-- Value ids below the counter `n` with known values. -/
+def Known (L : List (Nat × BitVec 64)) (n : Nat) : Prop := ∀ p ∈ L, p.1 < n ∧ E.w p.1 = p.2
+
+theorem known_mono (L : List (Nat × BitVec 64)) (F : Prop) : Mono fun n _ => Known E L n ∧ F :=
+  fun _ _ _ _ h _ ⟨hk, hF⟩ => ⟨fun p hp => ⟨by have := (hk p hp).1; omega, (hk p hp).2⟩, hF⟩
+
+theorem tri_growsK {α : Type} {m : SP α} (hm : Grows m) (L : List (Nat × BitVec 64)) (F : Prop) :
+    Tri E (fun n _ => Known E L n ∧ F) m (fun _ n _ => Known E L n ∧ F) :=
+  tri_grows E hm _ (known_mono E L F)
+
+theorem tri_constK (L : List (Nat × BitVec 64)) (F : Prop) (c : BitVec 64) :
+    Tri E (fun n _ => Known E L n ∧ F) (SP.const c) (fun a n _ => Known E ((a, c) :: L) n ∧ F) :=
+  tri_conseq E (tri_const E _ c) (fun _ _ h => h) fun a n e ⟨⟨hk, hF⟩, hn, hw⟩ => ⟨fun p hp => by
+    rcases List.mem_cons.mp hp with rfl | hp
+    · exact ⟨by omega, hw⟩
+    · exact ⟨by have := (hk p hp).1; omega, (hk p hp).2⟩, hF⟩
+
+/-- Each id of `is` has the value at its place in `vs` (`Known` from `L`). -/
+def AllIn (L : List (Nat × BitVec 64)) : List Nat → List (BitVec 64) → Prop
+  | [], [] => True
+  | i :: is, v :: vs => (i, v) ∈ L ∧ AllIn L is vs
+  | _, _ => False
+
+theorem allIn_lt (L : List (Nat × BitVec 64)) (n : Nat) (hK : Known E L n) :
+    ∀ (is : List Nat) (vs : List (BitVec 64)), AllIn L is vs → ∀ i ∈ is, i < n
+  | [], _, _, _, h => absurd h List.not_mem_nil
+  | i :: is, v :: vs, ⟨hi, hr⟩, j, hj => by
+    rcases List.mem_cons.mp hj with rfl | hj
+    · exact (hK _ hi).1
+    · exact allIn_lt L n hK is vs hr j hj
+  | _ :: _, [], h, _, _ => absurd h id
+
+theorem allIn_map (L : List (Nat × BitVec 64)) (n : Nat) (hK : Known E L n) :
+    ∀ (is : List Nat) (vs : List (BitVec 64)), AllIn L is vs → is.map E.w = vs
+  | [], [], _ => rfl
+  | i :: is, v :: vs, ⟨hi, hr⟩ => by rw [List.map_cons, (hK _ hi).2, allIn_map L n hK is vs hr]
+  | [], _ :: _, h => absurd h id
+  | _ :: _, [], h => absurd h id
+
+theorem tri_calledK (L : List (Nat × BitVec 64)) (F : Prop) (c k a0 a1 : Nat) (cs : List Nat)
+    (cv kv a0v a1v : BitVec 64) (csv : List (BitVec 64)) (hc : (c, cv) ∈ L) (hcv : cv.getLsbD 0 = true)
+    (hk : (k, kv) ∈ L) (h0 : (a0, a0v) ∈ L) (h1 : (a1, a1v) ∈ L) (hcs : AllIn L cs csv) :
+    Tri E (fun n _ => Known E L n ∧ F) (SP.callC c k a0 a1 cs)
+      (fun _ n _ => Known E L n ∧ (F ∧ Called E kv a0v a1v csv)) := by
+  refine tri_conseq E (tri_called E _ (known_mono E L F) c k a0 a1 cs) (fun n _ h => ⟨h, ?_⟩)
+    fun _ n _ ⟨⟨hk', hF⟩, hcall⟩ => ⟨hk', hF, ?_⟩
+  · obtain ⟨hK, _⟩ := h
+    exact ⟨(hK _ hc).1, (hK _ hk).1, (hK _ h0).1, (hK _ h1).1, allIn_lt E L n hK cs csv hcs,
+      by rw [(hK _ hc).2]; exact hcv⟩
+  · rw [(hk' _ hk).2, (hk' _ h0).2, (hk' _ h1).2, allIn_map E L n hk' cs csv hcs] at hcall
+    exact hcall
+
+end Calls
+
+/-! ## The field half's calls -/
+
+open PanZk.Zkvm.SemVmQueryPhase (runFieldHalf FcShape FdShape)
+
+/-- The calls of the field half from base region `rb` (`runFieldHalf`), with `p` the codeword
+table's cell, each meeting `C` (region, `arg0`, `arg1`, carried words): the two final-codeword
+chains, the claims (lane `0`, the first claim's point and lane words, the weight `1`), the Frobenius
+tables, `sigma` (from limb `4`), the final evaluation and the sum-check's end. -/
+def FieldCallsP (C : BitVec 64 → BitVec 64 → BitVec 64 → List (BitVec 64) → Prop) (rb : Nat) (fs : FcShape)
+    (fd : FdShape) (p : BitVec 64) : Prop :=
+  C (BitVec.ofNat 64 rb) 0#64 (BitVec.ofNat 64 (2 ^ (fs.cb + fs.lb))) [p] ∧
+  C (BitVec.ofNat 64 (rb + 1)) 0#64 (BitVec.ofNat 64 (2 ^ (fs.cb + fs.la))) [p] ∧
+  C (BitVec.ofNat 64 (rb + 2)) 0#64 (BitVec.ofNat 64 fd.K)
+    [BitVec.ofNat 64 (fd.points.headD 0), BitVec.ofNat 64 (fd.lanes.headD 0), 1#64, 0#64, 0#64, 0#64, 0#64, p] ∧
+  C (BitVec.ofNat 64 (rb + 4)) p 0#64 [] ∧
+  C (BitVec.ofNat 64 (rb + 5)) 4#64 0#64 [0#64, 0#64, 0#64, 0#64, 0#64, p] ∧
+  C (BitVec.ofNat 64 (rb + 6)) 0#64 (BitVec.ofNat 64 (2 ^ (fd.fv - fd.fm))) [0#64, 0#64, 0#64, 0#64, 0#64, p] ∧
+  C (BitVec.ofNat 64 (rb + 7)) p 0#64 []
+
+theorem FieldCallsP.mono {C C' : BitVec 64 → BitVec 64 → BitVec 64 → List (BitVec 64) → Prop}
+    (h : ∀ k a0 a1 cs, C k a0 a1 cs → C' k a0 a1 cs) {rb : Nat} {fs : FcShape} {fd : FdShape} {p : BitVec 64}
+    (hc : FieldCallsP C rb fs fd p) : FieldCallsP C' rb fs fd p :=
+  let ⟨c1, c2, c3, c4, c5, c6, c7⟩ := hc
+  ⟨h _ _ _ _ c1, h _ _ _ _ c2, h _ _ _ _ c3, h _ _ _ _ c4, h _ _ _ _ c5, h _ _ _ _ c6, h _ _ _ _ c7⟩
+
+/-- The field half's calls, logged with status `0` under `E`. -/
+abbrev FieldCalls (E : Env) : Nat → FcShape → FdShape → BitVec 64 → Prop := FieldCallsP (Called E)
+
+theorem known_ids (E : Env) (ids : List Nat) (rb : Nat) (L : List (Nat × BitVec 64)) (n : Nat)
+    (hids : ∀ j (hj : j < (List.range 8).length), ids.getD j 0 < n ∧
+      E.w (ids.getD j 0) = BitVec.ofNat 64 (rb + (List.range 8)[j])) (hK : Known E L n) :
+    Known E ((List.range 8).map (fun j => (ids.getD j 0, BitVec.ofNat 64 (rb + j))) ++ L) n := by
+  intro p hp
+  rcases List.mem_append.mp hp with hp | hp
+  · obtain ⟨j, hj, rfl⟩ := List.mem_map.mp hp
+    have hj' := List.mem_range.mp hj
+    have := hids j (by simpa using hj')
+    simp only [List.getElem_range] at this
+    exact this
+  · exact hK p hp
+
+theorem mem_ids (ids : List Nat) (rb : Nat) (L : List (Nat × BitVec 64)) (j : Nat) (hj : j < 8) :
+    (ids.getD j 0, BitVec.ofNat 64 (rb + j)) ∈ (List.range 8).map (fun j => (ids.getD j 0, BitVec.ofNat 64 (rb + j))) ++ L :=
+  List.mem_append_left _ (List.mem_map.mpr ⟨j, List.mem_range.mpr hj, rfl⟩)
+
+/-- **The field half calls its regions**: with the query phase on (`qOn` is `1`), a run of
+`runFieldHalf` whose operations hold makes the calls `FieldCalls`. -/
+theorem tri_runFieldHalf (E : Env) (rb : Nat) (fs : FcShape) (fd : FdShape) (pFC qOn : Nat) :
+    Tri E (fun n _ => pFC < n ∧ qOn < n ∧ E.w qOn = 1#64) (runFieldHalf rb fs fd pFC qOn)
+      (fun _ _ _ => FieldCalls E rb fs fd (E.w pFC)) := by
+  unfold runFieldHalf
+  refine tri_conseq E (P := fun n _ => Known E [(pFC, E.w pFC), (qOn, 1#64)] n ∧ True) ?_
+    (fun n _ ⟨h1, h2, h3⟩ => ⟨fun p hp => by
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hp
+      rcases hp with rfl | rfl
+      · exact ⟨h1, rfl⟩
+      · exact ⟨h2, h3⟩, trivial⟩) fun _ _ _ h => h
+  refine tri_bind E (tri_constK E _ _ 1#64) fun one => ?_
+  refine tri_bind E (tri_constK E _ _ 0#64) fun z => ?_
+  refine tri_bind E (tri_conseq E (tri_frame E (tri_constMap E (fun k => BitVec.ofNat 64 (rb + k)) (List.range 8)) _
+    (known_mono E _ _)) (fun _ _ h => ⟨trivial, h⟩) fun ids n e ⟨⟨_, hids⟩, hK, hF⟩ =>
+      (⟨known_ids E ids rb _ n hids hK, hF⟩ : Known E ([(ids.getD 0 0, BitVec.ofNat 64 (rb + 0)),
+        (ids.getD 1 0, BitVec.ofNat 64 (rb + 1)), (ids.getD 2 0, BitVec.ofNat 64 (rb + 2)),
+        (ids.getD 3 0, BitVec.ofNat 64 (rb + 3)), (ids.getD 4 0, BitVec.ofNat 64 (rb + 4)),
+        (ids.getD 5 0, BitVec.ofNat 64 (rb + 5)), (ids.getD 6 0, BitVec.ofNat 64 (rb + 6)),
+        (ids.getD 7 0, BitVec.ofNat 64 (rb + 7))] ++ [(z, 0#64), (one, 1#64), (pFC, E.w pFC), (qOn, 1#64)]) n ∧ True))
+    fun ids => ?_
+  refine tri_bind E (tri_constK E _ _ _) fun nA => ?_
+  refine tri_bind E (tri_constK E _ _ _) fun nB => ?_
+  refine tri_bind E (tri_calledK E _ _ qOn (ids.getD 0 0) z nA [pFC] 1#64 (BitVec.ofNat 64 (rb + 0)) 0#64
+    (BitVec.ofNat 64 (2 ^ (fs.cb + fs.lb))) [E.w pFC] (by simp) rfl (by simp) (by simp) (by simp)
+    (by simp [AllIn])) fun _ => ?_
+  refine tri_bind E (tri_calledK E _ _ qOn (ids.getD 1 0) z nB [pFC] 1#64 (BitVec.ofNat 64 (rb + 1)) 0#64
+    (BitVec.ofNat 64 (2 ^ (fs.cb + fs.la))) [E.w pFC] (by simp) rfl (by simp) (by simp) (by simp)
+    (by simp [AllIn])) fun _ => ?_
+  refine tri_bind E (tri_constK E _ _ _) fun kc => ?_
+  refine tri_bind E (tri_constK E _ _ _) fun pP0 => ?_
+  refine tri_bind E (tri_constK E _ _ _) fun pL0 => ?_
+  refine tri_bind E (tri_calledK E _ _ one (ids.getD 2 0) z kc [pP0, pL0, one, z, z, z, z, pFC] 1#64
+    (BitVec.ofNat 64 (rb + 2)) 0#64 (BitVec.ofNat 64 fd.K) [BitVec.ofNat 64 (fd.points.headD 0),
+      BitVec.ofNat 64 (fd.lanes.headD 0), 1#64, 0#64, 0#64, 0#64, 0#64, E.w pFC] (by simp) rfl (by simp) (by simp)
+    (by simp) (by simp [AllIn])) fun _ => ?_
+  refine tri_bind E (tri_calledK E _ _ one (ids.getD 4 0) pFC z [] 1#64 (BitVec.ofNat 64 (rb + 4)) (E.w pFC) 0#64 []
+    (by simp) rfl (by simp) (by simp) (by simp) (by simp [AllIn])) fun _ => ?_
+  refine tri_bind E (tri_constK E _ _ _) fun four => ?_
+  refine tri_bind E (tri_calledK E _ _ one (ids.getD 5 0) four z [z, z, z, z, z, pFC] 1#64 (BitVec.ofNat 64 (rb + 5))
+    4#64 0#64 [0#64, 0#64, 0#64, 0#64, 0#64, E.w pFC] (by simp) rfl (by simp) (by simp) (by simp)
+    (by simp [AllIn])) fun _ => ?_
+  refine tri_bind E (tri_constK E _ _ _) fun nfe => ?_
+  refine tri_bind E (tri_calledK E _ _ one (ids.getD 6 0) z nfe [z, z, z, z, z, pFC] 1#64 (BitVec.ofNat 64 (rb + 6))
+    0#64 (BitVec.ofNat 64 (2 ^ (fd.fv - fd.fm))) [0#64, 0#64, 0#64, 0#64, 0#64, E.w pFC] (by simp) rfl (by simp)
+    (by simp) (by simp) (by simp [AllIn])) fun _ => ?_
+  refine tri_bind E (tri_calledK E _ _ one (ids.getD 7 0) pFC z [] 1#64 (BitVec.ofNat 64 (rb + 7)) (E.w pFC) 0#64 []
+    (by simp) rfl (by simp) (by simp) (by simp) (by simp [AllIn])) fun _ => ?_
+  refine tri_ret E () fun _ _ ⟨_, ⟨⟨⟨⟨⟨⟨⟨_, c1⟩, c2⟩, c3⟩, c4⟩, c5⟩, c6⟩, c7⟩⟩ => ?_
+  rw [Nat.add_zero] at c1
+  exact ⟨c1, c2, c3, c4, c5, c6, c7⟩
+
+
 /-! ## A status-`0` run of a region -/
 
 /-- **The valuation of a status-`0` run.** A record that derives with status `0` ran a source of
@@ -659,6 +846,6 @@ theorem region_tri (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) (
 #assert_std_axioms run_satX tri_pure tri_ret tri_bind tri_conseq tri_frame tri_grows tri_assume tri_seq tri_ite
   tri_emit tri_emitE tri_forIn tri_consRead tri_trapIf tri_addK tri_extLinC tri_extMul tri_extFromWords
   tri_extToWords tri_readCells tri_arenaWordsAt tri_xorMap tri_orFold_lt tri_orFold tri_neqWords_lt tri_neqWords
-  tri_orAll src_sat region_tri
+  tri_orAll tri_constMap tri_called tri_calledK known_ids tri_runFieldHalf FieldCallsP.mono src_sat region_tri
 
 end PanZk.Zkvm.SpTri
