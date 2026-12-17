@@ -138,7 +138,7 @@ fn directory(allowance: &Allowance, rotate: bool) -> CapTable {
         CapTable::genesis(&[(OWNER, 0, AuthGrant::own(OWNER)), (OWNER, 1, via)]).unwrap();
     let grant = AuthGrant {
         holder: AGENT,
-        scope: GrantScope::Object(71, 42),
+        scope: GrantScope::on(Target::index(71, 42)),
         ops_mask: 1 << OP,
         offset: allowance.budget_offset,
         cap: allowance.cap_amount,
