@@ -734,16 +734,20 @@ termination_by (nB - i).toNat
 decreasing_by exact sub_succ_lt _h
 
 /-- From block `i`, whose entries start at `p` and whose challenges at coordinate `pb`: check that
-its last claim is its value times `W~(ρ_B ‖ sel_B)`. -/
+its last claim is its value times `W~(ρ_B ‖ sel_B)`. A scratch list of `2^58` entries or more fails
+the evaluation before a weight is evaluated, which keeps every token exact: one evaluation pushes
+fewer than `2^61` entries (`WiringCEval.evalAt_weight_eq`). -/
 def checkBlocks (mu n bw nB i p pb : UInt64) (t : T) : T :=
   if _h : i < nB then
-    let v := blkVars (H := H) bw i
-    let sel := shr (blkOff (H := H) bw i) v
-    let claim : H := Ops.get t (p + 4 * v)
-    let value : H := Ops.get t (p + 4 * v + 1)
-    let t1 := evalAt (H := Focus H mu pb v sel) false t mu n
-    let w : H := top (H := Focus H mu pb v sel) t1
-    checkBlocks mu n bw nB (i + 1) (p + 4 * v + 2) (pb + v) (RecvOps.assertZero t1 (claim ⊞ value ⊠ w))
+    if Ops.len (H := H) t < pow2 58 then
+      let v := blkVars (H := H) bw i
+      let sel := shr (blkOff (H := H) bw i) v
+      let claim : H := Ops.get t (p + 4 * v)
+      let value : H := Ops.get t (p + 4 * v + 1)
+      let t1 := evalAt (H := Focus H mu pb v sel) false t mu n
+      let w : H := top (H := Focus H mu pb v sel) t1
+      checkBlocks mu n bw nB (i + 1) (p + 4 * v + 2) (pb + v) (RecvOps.assertZero t1 (claim ⊞ value ⊠ w))
+    else RecvOps.assertZero t (one : H)
   else t
 termination_by (nB - i).toNat
 decreasing_by exact sub_succ_lt _h
