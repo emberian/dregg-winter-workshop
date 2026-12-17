@@ -1,0 +1,351 @@
+import Lean.Data.Json
+import Svm.Spec.Crypto.Blake3
+import Svm.Spec.Crypto.Sha256
+import PanZk.Solana.BankStep
+import PanZk.Solana.FoldJoinRows
+
+/-!
+# Circuits and test vectors of the consensus half, from one captured bank
+
+What `solana-consensus-emit` (`SolanaConsensusEmit.lean`) writes. The circuits are the Lean values
+the theorems are about (`LatticeSlab.termCircuit`, `BankSlab.bankCircuit`, `BankStep.stepCircuit`,
+`FoldJoin.joinCircuit`), encoded by their own encoders. A vector places a bank's data at the words
+the circuit's layout names: the Rust tests solve the remaining words from it.
+
+Everything here is bytes in, bytes out. A bank is read once into `ByteArray`s (`Bank.load`); an
+account image is one `ByteArray`; its lattice hash is `Svm.Crypto.Blake3.hashXof` and the bank hash
+`Svm.Crypto.Sha256.hash`, the runtime specification's own functions; a lattice vector is its 2048
+bytes, added lane by lane in place (`addLanes`). `Bank.load` refuses a bank whose hash, computed
+that way from the parent vector and every changed image, is not the one the validator froze.
+
+## Vector format
+
+Little-endian `u64`s. Runs of consecutive words, then a terminator, then bytes the test compares
+the circuit's public words with:
+
+    per run:   count ≥ 1,  first word index,  count values
+    0
+    trailer
+
+`Vec.put` takes one `(word, value)` at a time and starts a new run whenever the word is not the
+successor of the last, so a writer follows the circuit's layout functions and never assumes which
+of them are contiguous.
+-/
+
+namespace SolanaLift.Consensus
+
+open Lean (Json)
+open PanZk.Solana
+open PanZk.Solana.LatticeSlab (termCircuit accInLoc imageBase)
+open PanZk.Solana.BankSlab (bankCircuit bankAcc innerMsg outerMsg)
+open Dsig.Compiler.SlabArx (SlabArxCircuit)
+
+set_option autoImplicit false
+
+/-! ## Bytes -/
+
+@[inline] def pushU64 (b : ByteArray) (x : UInt64) : ByteArray :=
+  (((((((b.push x.toUInt8).push (x >>> 8).toUInt8).push (x >>> 16).toUInt8).push
+    (x >>> 24).toUInt8).push (x >>> 32).toUInt8).push (x >>> 40).toUInt8).push
+    (x >>> 48).toUInt8).push (x >>> 56).toUInt8
+
+/-- Overwrite the eight bytes at `at`, which exist. -/
+@[inline] def setU64 (b : ByteArray) (at_ : Nat) (x : UInt64) : ByteArray :=
+  (((((((b.set! at_ x.toUInt8).set! (at_ + 1) (x >>> 8).toUInt8).set! (at_ + 2)
+    (x >>> 16).toUInt8).set! (at_ + 3) (x >>> 24).toUInt8).set! (at_ + 4) (x >>> 32).toUInt8).set!
+    (at_ + 5) (x >>> 40).toUInt8).set! (at_ + 6) (x >>> 48).toUInt8).set! (at_ + 7) (x >>> 56).toUInt8
+
+/-- Byte `i`, zero past the end. -/
+@[inline] def byteAt (b : ByteArray) (i : Nat) : UInt64 := if h : i < b.size then b[i].toUInt64 else 0
+
+/-- Little-endian 32-bit word `j`: a BLAKE3 message word, an address word. -/
+@[inline] def leWord (b : ByteArray) (j : Nat) : UInt64 :=
+  byteAt b (4 * j) ||| byteAt b (4 * j + 1) <<< 8 ||| byteAt b (4 * j + 2) <<< 16 |||
+    byteAt b (4 * j + 3) <<< 24
+
+/-- Big-endian 32-bit word `j`: a SHA-256 message or digest word. -/
+@[inline] def beWord (b : ByteArray) (j : Nat) : UInt64 :=
+  byteAt b (4 * j) <<< 24 ||| byteAt b (4 * j + 1) <<< 16 ||| byteAt b (4 * j + 2) <<< 8 |||
+    byteAt b (4 * j + 3)
+
+/-- Coordinate `i` of a lattice vector: its `i`-th little-endian `u16`. -/
+@[inline] def lane (b : ByteArray) (i : Nat) : UInt64 := byteAt b (2 * i) ||| byteAt b (2 * i + 1) <<< 8
+
+/-- A hex digit's value; 255 for any other byte. -/
+@[inline] def hexDigit (c : UInt8) : UInt8 :=
+  if 48 ≤ c && c ≤ 57 then c - 48 else if 97 ≤ c && c ≤ 102 then c - 87
+  else if 65 ≤ c && c ≤ 70 then c - 55 else 255
+
+def unhex (s : String) : Except String ByteArray := do
+  let src := s.toUTF8
+  unless src.size % 2 = 0 do throw "odd hex length"
+  let mut out := ByteArray.emptyWithCapacity (src.size / 2)
+  for i in [0:src.size / 2] do
+    let hi := hexDigit (src.get! (2 * i))
+    let lo := hexDigit (src.get! (2 * i + 1))
+    if hi == 255 || lo == 255 then throw s!"bad hex digit at {2 * i}"
+    out := out.push (hi <<< 4 ||| lo)
+  return out
+
+def hex (b : ByteArray) : String := Id.run do
+  let digit (n : UInt8) : Char := Char.ofNat (if n < 10 then 48 + n.toNat else 87 + n.toNat)
+  let mut s := ""
+  for x in b do s := (s.push (digit (x >>> 4))).push (digit (x &&& 15))
+  return s
+
+/-- `acc + x` (or `acc - x`) in `(Z/2^16)^1024`, written over `acc`. -/
+def addLanes (acc x : ByteArray) (sub : Bool := false) : ByteArray := Id.run do
+  let mut acc := acc
+  for i in [0:1024] do
+    let a := lane acc i
+    let b := lane x i
+    let s := if sub then a - b else a + b
+    acc := (acc.set! (2 * i) s.toUInt8).set! (2 * i + 1) (s >>> 8).toUInt8
+  return acc
+
+/-- The 2048-byte Accounts Lattice Hash of one account image. -/
+def latticeHash (image : ByteArray) : ByteArray := Svm.Crypto.Blake3.hashXof image 2048
+
+/-- The message SHA-256 compresses: `msg`, padded to whole blocks. -/
+def sha256Padded (msg : ByteArray) : ByteArray := Svm.Crypto.Sha2.pad 4 msg
+
+def sha256 (msg : ByteArray) : ByteArray := Svm.Crypto.Sha256.hash msg
+
+/-! ## A bank -/
+
+/-- One changed account: its address and the image (`PanZk.Solana.image`) on each side it is live. -/
+structure Change where
+  key : ByteArray
+  old : Option ByteArray
+  new : Option ByteArray
+
+/-- A frozen bank as the consensus circuits see it. `parent` and `child` are lattice vectors;
+`parentHash` is the parent's bank hash, which `parentInner ‖ parent` hashes to. -/
+structure Bank where
+  parentInner : ByteArray
+  parent : ByteArray
+  parentHash : ByteArray
+  signatures : UInt64
+  last : ByteArray
+  frozen : ByteArray
+  changes : Array Change
+  child : ByteArray
+
+/-- The bytes hashed into the lattice for a live account (SIMD-0215). -/
+def image (key : ByteArray) (lamports : UInt64) (data : ByteArray) (executable : Bool)
+    (owner : ByteArray) : ByteArray :=
+  let out := pushU64 (ByteArray.emptyWithCapacity (73 + data.size)) lamports
+  (out ++ data).push (if executable then 1 else 0) ++ owner ++ key
+
+def field (j : Json) (name : String) : Except String ByteArray := do
+  unhex (← j.getObjValAs? String name)
+
+/-- A side of a change: absent (`null` or no such field), or a live account. -/
+def side (key : ByteArray) (row : Json) (name : String) : Except String (Option ByteArray) := do
+  match row.getObjVal? name with
+  | .error _ | .ok .null => return none
+  | .ok a =>
+    let lamports ← a.getObjValAs? Nat "lamports"
+    let owner ← field a "owner"
+    unless owner.size = 32 do throw s!"{name}: owner is {owner.size} bytes"
+    return some (image key lamports.toUInt64 (← field a "data") (← a.getObjValAs? Bool "executable") owner)
+
+/-- The inner message of the bank hash: parent bank hash, signature count, last blockhash. -/
+def Bank.inner (b : Bank) : ByteArray := pushU64 b.parentHash b.signatures ++ b.last
+
+/-- The outer message: the inner hash, then the child's lattice vector. -/
+def Bank.outer (b : Bank) : ByteArray := sha256 b.inner ++ b.child
+
+/-- Read bank `name` of a capture (`consensus/agave/changes.json.gz`, decompressed) and compute its
+child lattice vector. Refused unless the bank hash of that vector is the frozen one. -/
+def Bank.load (json : Json) (name : String) : Except String Bank := do
+  let j ← json.getObjVal? name
+  let parent ← field j "parent_raw"
+  unless parent.size = 2048 do throw s!"parent_raw is {parent.size} bytes"
+  let parentInner ← field j "parent_inner"
+  let mut child := parent
+  let mut changes := #[]
+  for row in ← j.getObjValAs? (Array Json) "changes" do
+    let key ← field row "key"
+    unless key.size = 32 do throw s!"key is {key.size} bytes"
+    let old ← side key row "old"
+    let new ← side key row "new"
+    if let some x := old then child := addLanes child (latticeHash x) (sub := true)
+    if let some x := new then child := addLanes child (latticeHash x)
+    changes := changes.push { key, old, new }
+  let b : Bank :=
+    { parentInner, parent, parentHash := sha256 (parentInner ++ parent)
+      signatures := (← j.getObjValAs? Nat "signatures").toUInt64
+      last := ← field j "last", frozen := ← field j "bank", changes, child }
+  unless sha256 b.outer == b.frozen do
+    throw s!"bank hash {hex (sha256 b.outer)} is not the frozen {hex b.frozen}"
+  return b
+
+/-! ## Vectors -/
+
+/-- A vector under construction: the bytes so far, and the open run (the offset of its count in
+`buf`, its number of words, the word after its last; `count = 0` when none is open). -/
+structure Vec where
+  buf : ByteArray
+  run : Nat
+  count : Nat
+  next : Nat
+
+def Vec.empty : Vec := ⟨ByteArray.emptyWithCapacity 4096, 0, 0, 0⟩
+
+/-- End the open run, writing its count. -/
+def Vec.close (v : Vec) : Vec :=
+  if v.count = 0 then v else
+    match v with
+    | ⟨buf, run, count, next⟩ => ⟨setU64 buf run count.toUInt64, run, 0, next⟩
+
+/-- Word `i` holds `x`. -/
+def Vec.put : Vec → Nat → UInt64 → Vec
+  | ⟨buf, run, count, next⟩, i, x =>
+    if count != 0 && i == next then ⟨pushU64 buf x, run, count + 1, i + 1⟩
+    else
+      let buf := if count = 0 then buf else setU64 buf run count.toUInt64
+      let run := buf.size
+      ⟨pushU64 (pushU64 (pushU64 buf 0) i.toUInt64) x, run, 1, i + 1⟩
+
+/-- Words `at j` for `j < n` hold `val j`. -/
+@[specialize] def Vec.fill (v : Vec) (n : Nat) (at_ : Nat → Nat) (val : Nat → UInt64) : Vec := Id.run do
+  let mut v := v
+  for j in [0:n] do v := v.put (at_ j) (val j)
+  return v
+
+/-- The terminator and the trailer. -/
+def Vec.finish (v : Vec) (trailer : ByteArray) : ByteArray := pushU64 v.close.buf 0 ++ trailer
+
+/-- Hand the finished runs to `h` once they pass 64 KiB, so a bank of large accounts is written
+image by image. -/
+def Vec.drain (v : Vec) (h : IO.FS.Handle) : IO Vec := do
+  if v.buf.size < 65536 then return v
+  let v := v.close
+  h.write v.buf
+  return ⟨ByteArray.emptyWithCapacity 65536, 0, 0, 0⟩
+
+/-- The words a lattice term at base `b` reads its image from (`LatticeSlab.imageWords`): every
+full word, then the free word the circuit masks to the image's last bytes, or two zero words when
+the length is a multiple of four. -/
+def Vec.image (v : Vec) (img : ByteArray) (b : Nat) : Vec :=
+  let ib := imageBase b
+  let full := img.size / 4
+  let v := v.fill full (ib + ·) (leWord img)
+  if img.size % 4 = 0 then (v.put (ib + full) 0).put (ib + full + 1) 0
+  else v.put (ib + full + 1) (leWord img full)
+
+/-- The message words of a bank hash region at `base` (`BankSlab.innerMsg`, `outerMsg`). The first
+eight outer words are the inner digest, which the circuit computes. -/
+def Vec.bankHash (v : Vec) (b : Bank) (base : Nat) : Vec :=
+  let inner := sha256Padded b.inner
+  let outer := sha256Padded b.outer
+  let v := v.fill 32 (innerMsg base) (beWord inner)
+  v.fill 520 (fun j => outerMsg base (j + 8)) (fun j => beWord outer (j + 8))
+
+/-- 1024 coordinates as `u64`s: what a test compares public coordinate words with. -/
+def lanes (x : ByteArray) (out : ByteArray) : ByteArray := Id.run do
+  let mut out := out
+  for i in [0:1024] do out := pushU64 out (lane x i)
+  return out
+
+/-- A layout function of the 1024 coordinates, on `Nat`. -/
+@[inline] def coord (f : Fin 1024 → Nat) (i : Nat) : Nat := if h : i < 1024 then f ⟨i, h⟩ else 0
+
+/-! ## What is written -/
+
+def stats (c : SlabArxCircuit) : String :=
+  s!"{c.base.numWords} words, {c.base.andRows.length} rows, " ++
+    s!"{c.arx.foldl (fun n b => n + b.instances.length) 0} compressions"
+
+/-- `termCircuit` for an image of this length, and the image added to the bank's parent vector:
+the image words and the 1024 input coordinates, then the input and the output coordinates. -/
+def emitTerm (dir : System.FilePath) (b : Bank) (img : ByteArray) : IO Unit := do
+  let len := img.size
+  let c := termCircuit len
+  IO.FS.writeBinFile (dir / s!"solana_lattice_term_{len}.slax") (Dsig.Compiler.SlabArx.encode c)
+  let v := (Vec.empty.image img 0).fill 1024 (coord (accInLoc len)) (lane b.parent)
+  let after := addLanes b.parent (latticeHash img)
+  IO.FS.writeBinFile (dir / s!"solana_lattice_term_{len}.vec")
+    (v.finish (lanes after (lanes b.parent .empty)))
+  IO.println s!"lattice term, {len}-byte image: {stats c}"
+
+/-- `bankCircuit` and the bank's hash: the message words and the child's coordinates, then the
+frozen bank hash. -/
+def emitBankHash (dir : System.FilePath) (b : Bank) : IO Unit := do
+  IO.FS.writeBinFile (dir / "solana_bank_hash.slax") (Dsig.Compiler.SlabArx.encode bankCircuit)
+  let v := (Vec.empty.bankHash b 0).fill 1024 (coord bankAcc) (lane b.child)
+  IO.FS.writeBinFile (dir / "solana_bank_hash.vec") (v.finish b.frozen)
+  IO.println s!"bank hash {hex b.frozen}: {stats bankCircuit}"
+
+/-- The first 32-bit word where two images of one length differ (0 when they do not). -/
+def firstDiff (x y : ByteArray) : Nat := Id.run do
+  for i in [0:x.size] do
+    if x.get! i != y.get! i then return i / 4
+  return 0
+
+/-- The change table's shape as `BankStep.stepCircuit` takes it. -/
+def shape (b : Bank) : List BankStep.Change :=
+  b.changes.toList.map fun c =>
+    let diff := match c.old, c.new with
+      | some x, some y => if x.size == y.size then firstDiff x y else 0
+      | _, _ => 0
+    ⟨c.old.map (·.size), c.new.map (·.size), diff⟩
+
+/-- `BankStep.stepCircuit` of the whole bank and its vector: every image, the parent coordinates
+and the bank hash's message words, then the frozen bank hash. -/
+def emitStep (dir : System.FilePath) (b : Bank) : IO Unit := do
+  let s := shape b
+  let c := BankStep.stepCircuit s
+  IO.FS.writeBinFile (dir / "solana_bank_step.slax") (Dsig.Compiler.SlabArx.encode c)
+  let h ← IO.FS.Handle.mk (dir / "solana_bank_step.vec") .write
+  let mut v := (Vec.empty.bankHash b 0).fill 1024 (coord BankStep.parentAcc) (lane b.parent)
+  let mut placed := BankStep.place s BankStep.changesBase
+  for ch in b.changes do
+    let p :: rest := placed | throw (IO.userError "placement is shorter than the change table")
+    placed := rest
+    if let (some x, some (_, base)) := (ch.old, p.old) then v ← (v.image x base).drain h
+    if let (some x, some (_, base)) := (ch.new, p.new) then v ← (v.image x base).drain h
+  h.write (v.finish b.frozen)
+  IO.println s!"bank step, {b.changes.size} changes: {stats c}"
+
+open PanZk.Solana.FoldJoin in
+open PanZk.Solana.Fold (stateWords tagAt h0At hAt kAt nAt firstAt lastAt accAt) in
+/-- `FoldJoin.joinCircuit` as `WPRG` and a close of the bank: the left state is the chain begun
+at the parent bank hash, the right state the bank's run of changes (their number, first and last
+address, the sum of their lattice contributions), the joined state the chain of one bank ending at
+the frozen bank hash. Then the selectors, the shared adder, the opened parent vector and the
+message words of the opening and of the bank hash; then the frozen bank hash. -/
+def emitJoin (dir : System.FilePath) (b : Bank) : IO Unit := do
+  let c := joinCircuit
+  IO.FS.writeBinFile (dir / "solana_fold_join.wprg") (PanZk.Zkvm.WordCompile.encodeWordCircuitWprg c)
+  let (some first, some last) := (b.changes[0]?, b.changes.back?)
+    | throw (IO.userError "a bank with no change has no run to close")
+  let delta := addLanes b.child b.parent (sub := true)
+  let chain (v : Vec) (state k : Nat) (h : ByteArray) : Vec :=
+    let v := ((v.put (state + tagAt) 1).fill 8 (state + h0At + ·) (beWord b.parentHash)).fill 8
+      (state + hAt + ·) (beWord h)
+    v.put (state + kAt) k.toUInt64
+  -- Registers are written in word order within each state, so each state is a few runs; every
+  -- word of the three states the runs skip is zero.
+  let zero (v : Vec) (state : Nat) (written : Nat → Bool) : Vec := Id.run do
+    let mut v := v
+    for i in [0:stateWords] do
+      unless written i do v := v.put (state + i) 0
+    return v
+  let isChain (i : Nat) : Bool := i == tagAt || (h0At ≤ i && i < h0At + 8) || (hAt ≤ i && i < hAt + 8) || i == kAt
+  let isRun (i : Nat) : Bool := i == nAt || (firstAt ≤ i && i < firstAt + 8) || (lastAt ≤ i && i < lastAt + 8) ||
+    (accAt ≤ i && i < accAt + 1024)
+  let v := zero (chain Vec.empty (lW 0) 0 b.parentHash) (lW 0) isChain
+  let v := (v.put (rW nAt) b.changes.size.toUInt64).fill 8 (rW firstAt + ·) (leWord first.key)
+  let v := (v.fill 8 (rW lastAt + ·) (leWord last.key)).fill 1024 (rW accAt + ·) (lane delta)
+  let v := zero v (rW 0) isRun
+  let v := zero (chain v (oW 0) 1 b.frozen) (oW 0) isChain
+  let v := (((((v.put fC 0).put fK (0 - 1)).put fH 0).put addX 0).put addY 1).put addS 1
+  let v := v.fill 1024 (coord accX) (lane b.parent)
+  let v := v.fill 528 openMsg (beWord (sha256Padded (b.parentInner ++ b.parent)))
+  let v := v.bankHash b bankBase
+  IO.FS.writeBinFile (dir / "solana_fold_join.vec") (v.finish b.frozen)
+  IO.println s!"fold join: {c.numWords} words, {c.andRows.length} rows; closes {b.changes.size} changes"
+
+end SolanaLift.Consensus
