@@ -1476,7 +1476,7 @@ Closing `H8`: an `AuthCtx` whose verified era has high bits (`0x10005#64`, trunc
 is strictly rejected by `HostResolveAccepted`. -/
 #tooth tooth_promiseStreamAgent_highbit_era_rejected :
     ∀ (stRaw cmdRaw fuelIn : BitVec 64) (rs : List Reply),
-      let ctx := AuthCtx.self 1#64 ⟨10#64, 1#64⟩ 0x10005#64
+      let ctx := AuthCtx.self 1#64 ⟨10#64, ObjectName.index 1#64⟩ 0x10005#64
       ¬ PromiseStreamAgent.HostResolveAccepted ctx stRaw cmdRaw fuelIn rs := by
   intro stRaw cmdRaw fuelIn rs ctx hAcc
   exact absurd hAcc.1 (by decide)
