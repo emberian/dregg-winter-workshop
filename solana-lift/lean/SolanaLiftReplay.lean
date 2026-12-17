@@ -84,7 +84,7 @@ def replayChecked (elf : ByteArray) (outPath : String) : IO Unit := do
     let ix := Checked.checkedIx (Checked.checkedAuthLength b)
     unless readU64LE b (ix + 1) == amount do throw (IO.userError "amount")
     let vm := scenarioVm c.image c.prog b 200000
-    let .halt .ok st := runFuel c.prog solanaBuiltinSyscallHandler 1000 vm
+    let .halt .ok st := runFuel c.prog (solanaBuiltinSyscallHandler (.ofProgram c.prog)) 1000 vm
       | throw (IO.userError "reference run did not succeed")
     unless st.getReg 0 == 0 do throw (IO.userError "nonzero return")
     let after := st.mem.input.data
@@ -136,7 +136,7 @@ def main (args : List String) : IO Unit := do
     unless checks b do throw (IO.userError "input outside the Serialized layout")
     unless readU64LE b (ixAt (authLength b) + 1) == amount do throw (IO.userError "amount")
     let vm := scenarioVm c.image c.prog b 200000
-    let .halt .ok st := runFuel c.prog solanaBuiltinSyscallHandler 1000 vm
+    let .halt .ok st := runFuel c.prog (solanaBuiltinSyscallHandler (.ofProgram c.prog)) 1000 vm
       | throw (IO.userError "reference run did not succeed")
     unless st.getReg 0 == 0 do throw (IO.userError "nonzero return")
     let after := st.mem.input.data

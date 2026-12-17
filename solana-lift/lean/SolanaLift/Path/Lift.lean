@@ -165,7 +165,7 @@ theorem entry_rel (loaded : LoadedElf) (prog : VerifiedProgram) {size : Nat}
     zero_region _ _ (entryStackSize loaded prog) _ _ rfl
       (by simp only [scenarioVm, entryStackSize]; rfl) rfl (fun _ => rfl),
     zero_region _ _ 32768 _ _ rfl (by simp only [scenarioVm]) rfl (fun _ => rfl),
-    ⟨rfl, hsize, rfl, ?_⟩, ⟨rfl, rfl, ?_⟩⟩
+    ⟨rfl, hsize, rfl, ?_⟩, ⟨rfl, rfl, ?_⟩, rfl, fun i h => absurd h (Nat.not_lt_zero i)⟩
   · intro i hi
     match i, hi with
     | 0, _ => rfl
@@ -207,7 +207,7 @@ certificate and of the handler (`sys_ok_builtin` for the built-in one); `ran`
 is the evaluation of `Sym.run`, a computation; `hsize`, `hknown` and `hc` are
 what the path's circuit states of its input words. -/
 theorem path_run {loaded : LoadedElf} {prog : VerifiedProgram} {sys : SyscallHandler}
-    (slots : prog.insns.size = prog.numSlots) (hsys : SysOk sys) {size : Nat}
+    (slots : prog.insns.size = prog.numSlots) (hsys : SysOk prog.cfg sys) {size : Nat}
     {known : List (Nat × UInt8)} {budget fuel : Nat} {hints rest : List Bool} {final : St}
     {conds : List Cond}
     (ran : run (entryCtx loaded prog size known) none (fun _ => false) budget fuel

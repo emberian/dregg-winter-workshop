@@ -17,21 +17,15 @@ What the two sides agree on, key by key: the units charged (`consumeCu` and
 (trjitt's regions are windows of `Svm`'s buffers, `MemRel`), the bytes read
 and written, and register 0. The context `Svm.InvokeCtx` is left as it was.
 
-Two facts limit where the two agree:
+What the two sides need to agree:
 
 * `p.vasAdjust = false` (`ProgRel.vas`): a write never grows an account
   region, so `Svm.Memory.growForWrite` changes nothing.
-* The stack layout (`StackLow`, `gate`). trjitt's handler translates a stack
-  slice by plain offset (`MemRegion.offsetOf`), while its own loads and
-  stores and `Svm`'s `Memory.translate` squeeze the 4 KiB gaps out of a
-  gapped (sBPF v0) stack (`offsetOfGapped`). The two agree when the stack has
-  no gaps or the slice lies in the first frame; the per-key relations hold on
-  `StackLow` states (no gaps, or a stack of one frame), and `gate` turns them
-  into relations on every state. `runFuel_transfer` moves a run from the
-  ungated handler to the gated one when the stack is one frame long; a
-  gapped program with internal calls needs trjitt's slice helpers
-  (`resolveReadSlice`, `blitGuestSliceFrom`, `fillGuestSlice`) to take the
-  gapped translation.
+* The same stack layout (`CfgRel`, from `ProgRel.gaps` and `ProgRel.frame`):
+  trjitt's slice helpers translate a stack slice as the runtime does
+  (`MemRegion.sliceOffset`, the 4 KiB gap frames of a v0 stack squeezed out),
+  so every slice they resolve is the one `Svm.Memory.translate` resolves
+  (`translate_stack_slice`), on a stack of any length.
 
 The run corollary is `run_keyRel`; `keepGrowth` is how it carries the
 account-growth total, which `StateRel` does not relate, through the run.
@@ -51,79 +45,23 @@ def restrict (keys : List UInt32) (sys : SyscallHandler) : SyscallHandler := fun
 
 /-- A restriction that keeps the copy and log keys keeps the symbolic
     executor's assumption on its handler. -/
-theorem sysOk_restrict {keys : List UInt32} {sys : SyscallHandler}
-    (h : Decompile.Sym.SysOk sys) (hc : SYS_SOL_MEMCPY ∈ keys) (hl : SYS_SOL_LOG ∈ keys) :
-    Decompile.Sym.SysOk (restrict keys sys) := by
+theorem sysOk_restrict {cfg : AgaveConfig} {keys : List UInt32} {sys : SyscallHandler}
+    (h : Decompile.Sym.SysOk cfg sys) (hc : SYS_SOL_MEMCPY ∈ keys) (hl : SYS_SOL_LOG ∈ keys) :
+    Decompile.Sym.SysOk cfg (restrict keys sys) := by
   refine ⟨fun t hc' hcost hpre => ?_, fun t hc' hcost hpre => ?_⟩
   · simpa [restrict, hc] using h.memcpy t hc' hcost hpre
   · simpa [restrict, hl] using h.log t hc' hcost hpre
 
-/-- `sys`, except that with stack gaps (`g`) a call from a state whose stack
-    is longer than one 4 KiB frame stops the program with `syscallAbort`.
-    trjitt's slice helpers translate a stack address by plain offset, and on a
-    gapped stack that is the runtime's translation in the first frame only. -/
-def gate (g : Bool) (sys : SyscallHandler) : SyscallHandler := fun key t =>
-  if g = false ∨ t.mem.stack.data.size ≤ 4096 then sys key t else .halt .syscallAbort t
+/-- trjitt's machine configuration translates syscall slices as the runtime does for `p`: the same
+    stack frame gaps and 4 KiB frames. `ProgRel` gives it for the verified program's
+    configuration (`ProgRel.cfgRel`). -/
+structure CfgRel (c : AgaveConfig) (p : Svm.Program) : Prop where
+  gaps : c.enableStackFrameGaps = p.stackGaps
+  frame : c.stackFrameSize = 4096
 
-theorem gate_false (sys : SyscallHandler) : gate false sys = sys := by
-  funext key t
-  simp [gate]
-
-/-! ## Handlers that agree on a stack shape -/
-
-/-- `stepInsn` asks its handler only about states with the memory it starts from. -/
-theorem stepInsn_congr_sys {prog : VerifiedProgram} {sys sys' : SyscallHandler} {j : VmState}
-    (h : ∀ key t, t.mem = j.mem → sys key t = sys' key t) :
-    stepInsn prog sys j = stepInsn prog sys' j := by
-  unfold stepInsn
-  split
-  · rfl
-  split
-  · rfl
-  split
-  · rfl
-  rename_i insn _
-  cases insn <;> try rfl
-  simp only
-  rw [h _ { j with pc := _, cu := j.cu - 1 } rfl]
-
-/-- A step keeps the stack's length when the handler does. -/
-theorem stepInsn_stack {prog : VerifiedProgram} {sys : SyscallHandler} {j j' : VmState}
-    (hsys : ∀ key t t', sys key t = .cont t' → t'.mem.stack.data.size = t.mem.stack.data.size)
-    (h : stepInsn prog sys j = .cont j') : j'.mem.stack.data.size = j.mem.stack.data.size := by
-  unfold stepInsn at h
-  split at h
-  · cases h
-  split at h
-  · cases h
-  split at h
-  · cases h
-  rename_i insn _
-  cases insn <;> simp only at h <;> (repeat' split at h) <;> first
-    | (cases h; done)
-    | (cases h; rfl)
-    | (cases h; exact (extMemLayoutEq_guestMem_storeWithCfg (by assumption)).1.2.1.symm)
-    | (cases h; rename_i heq; have e := hsys _ _ _ heq; exact e)
-
-/-- **Runs under handlers that agree on a stack length.** If `sys` keeps the
-    stack's length, and `sys'` does what `sys` does on states whose stack has
-    length `N`, a run under `sys` from such a state is a run under `sys'`. -/
-theorem runFuel_transfer {prog : VerifiedProgram} {sys sys' : SyscallHandler} {N : Nat}
-    (hsys : ∀ key t t', sys key t = .cont t' → t'.mem.stack.data.size = t.mem.stack.data.size)
-    (hag : ∀ key t, t.mem.stack.data.size = N → sys' key t = sys key t) :
-    ∀ (fuel : Nat) (j : VmState) (c : ExitCode) (out : VmState), j.mem.stack.data.size = N →
-      runFuel prog sys fuel j = .halt c out → runFuel prog sys' fuel j = .halt c out := by
-  intro fuel
-  induction fuel with
-  | zero => intro j c out _ h; exact h
-  | succ n ih =>
-    intro j c out hj h
-    simp only [runFuel] at h ⊢
-    rw [stepInsn_congr_sys (sys := sys') (sys' := sys) (fun key t ht => hag key t (by rw [ht]; exact hj))]
-    revert h
-    cases hs : stepInsn prog sys j with
-    | halt c' t => exact id
-    | cont t => exact ih t c out ((stepInsn_stack hsys hs).trans hj)
+theorem ProgRel.cfgRel {prog : VerifiedProgram} {p : Svm.Program} (hp : ProgRel prog p) :
+    CfgRel prog.cfg p :=
+  ⟨hp.gaps, hp.frame⟩
 
 /-! ## Running a syscall body of `Svm` -/
 
@@ -352,23 +290,54 @@ theorem toNat_pos {len : UInt64} (hz : len ≠ 0) : 0 < len.toNat := by
   · exact absurd (UInt64.toNat_inj.mp (by simpa using h)) hz
   · exact h
 
-/-- A stack slice that ends inside the first 4 KiB frame is at the same
-    offset whether or not the stack has gaps. -/
-theorem translate_stack_low {vaddr : UInt64} {n o : Nat} (wr : Bool) (hn : 0 < n)
-    (hg : cfg.stackGaps = false ∨ o + n ≤ 4096) (hreg : (vaddr >>> 32).toNat = 2)
-    (hoff : (vaddr &&& 0xffffffff).toNat = o) (hfit : o + n ≤ s.stack.size) :
-    s.translate cfg vaddr n wr = some ⟨.stack, o⟩ := by
+/-- **The stack slices agree.** A stack slice trjitt's handler translates
+    (`MemRegion.sliceOffset`: on a gapped stack the gap frames below it squeezed out) is
+    the slice `Svm` translates, at the same offset, when the two configurations agree on
+    the gaps and the frame is 4 KiB (`ProgRel.gaps`, `ProgRel.frame`). -/
+theorem translate_stack_slice {cfgT : AgaveConfig} (hgap : cfgT.enableStackFrameGaps = cfg.stackGaps)
+    (hfs : cfgT.stackFrameSize = 4096) (hm : MemRel cfg j s) {vaddr len : UInt64} {o : Nat}
+    (wr : Bool) (hlen : 0 < len.toNat) (ho : j.stack.sliceOffset cfgT vaddr len = some o) :
+    s.translate cfg vaddr len.toNat wr = some ⟨.stack, o⟩ ∧ o + len.toNat ≤ j.stack.data.size := by
+  have hfit' := MemRegion.sliceOffset_fit ho
+  have hwin := hm.stack
+  have hsmall := hm.stackSmall
+  have hfits := hwin.fits
   cases hgs : cfg.stackGaps
-  · exact translate_stack cfg s wr hgs hreg hoff hfit
-  · have h4 : o + n ≤ 4096 := hg.resolve_left (by simp [hgs])
-    have := translate_stack_gapped cfg s wr (n := n) hgs hreg hoff (by omega) (by omega)
-    rwa [show o / 4096 / 2 * 4096 + o % 4096 = o by omega] at this
+  · have ho' : j.stack.offsetOf vaddr len = some o := by
+      unfold MemRegion.sliceOffset at ho; simpa [hgap, hgs] using ho
+    obtain ⟨hreg, hoff, hfit⟩ := window_addr hwin (R := 2) rfl (by decide) ho' hlen
+    exact ⟨translate_stack cfg s wr hgs hreg (by simpa using hoff) (by omega), hfit'⟩
+  · unfold MemRegion.sliceOffset at ho
+    rw [ite_eq_left (by simp [hgap, hgs, hfs])] at ho
+    have hv0 : j.stack.vaddr.toNat = 8589934592 := by
+      rw [hwin.vaddr]; simp [Svm.stackRegionStart]
+    split at ho
+    · rename_i hge
+      have hsub : (vaddr - j.stack.vaddr).toNat = vaddr.toNat - 8589934592 := by
+        rw [UInt64.toNat_sub_of_le _ _ hge, hv0]
+      have hge' : 8589934592 ≤ vaddr.toNat := hv0 ▸ UInt64.le_iff_toNat_le.mp hge
+      simp only [hfs, hsub] at ho
+      split at ho
+      · cases ho
+      · rename_i hev
+        split at ho
+        · rename_i hph
+          rw [← Option.some.inj ho]
+          simp only [beq_iff_eq] at hev
+          generalize hD : vaddr.toNat - 8589934592 = D at hph hev ⊢
+          have hd : 0 + D + len.toNat ≤ 2 ^ 32 := by omega
+          obtain ⟨hreg, hoff⟩ := split_addr (vaddr := vaddr) (R := 2) (k := 0) (size := 2 ^ 32) (by decide)
+            (by omega) hlen hd (Nat.le_refl _)
+          exact ⟨translate_stack_gapped cfg s wr hgs hreg (by simpa using hoff) (by omega) (by omega),
+            by omega⟩
+        · cases ho
+    · cases ho
 
 /-- **Reads.** A slice trjitt's handler reads is a slice `Svm` translates for
     reading, holding the same bytes. -/
-theorem read_slice (hm : MemRel cfg j s) (hg : cfg.stackGaps = false ∨ j.stack.data.size ≤ 4096)
-    {vaddr len : UInt64}
-    {buf : ByteArray} {off : Nat} (hz : len ≠ 0) (h : resolveReadSlice j vaddr len = some (buf, off)) :
+theorem read_slice {cfgT : AgaveConfig} (hgap : cfgT.enableStackFrameGaps = cfg.stackGaps)
+    (hfs : cfgT.stackFrameSize = 4096) (hm : MemRel cfg j s) {vaddr len : UInt64}
+    {buf : ByteArray} {off : Nat} (hz : len ≠ 0) (h : resolveReadSlice cfgT j vaddr len = some (buf, off)) :
     ∃ l : Svm.Loc, s.translate cfg vaddr len.toNat false = some l ∧ l.region ≠ .unmapped ∧
       l.off + len.toNat ≤ (s.bytes l.region).size ∧ len.toNat ≤ 2 ^ 32 ∧
       ∀ i, i < len.toNat → (s.bytes l.region).get! (l.off + i) = buf.get! (off + i) := by
@@ -378,12 +347,12 @@ theorem read_slice (hm : MemRel cfg j s) (hg : cfg.stackGaps = false ∨ j.stack
   split at h
   · rename_i o ho
     cases h
-    obtain ⟨hreg, hoff, hfit⟩ := window_addr hm.stack (R := 2) rfl (by decide) ho hlen
-    have hfit' := Decompile.Contract.offsetOf_fit ho
-    refine ⟨_, translate_stack_low false hlen (hg.imp_right fun h => by omega) hreg hoff hfit, nofun, hfit,
+    obtain ⟨ht, hfit'⟩ := translate_stack_slice hgap hfs hm false hlen ho
+    have hfits := hm.stack.fits
+    refine ⟨_, ht, nofun, by simp only [Svm.Memory.bytes]; omega,
       by have := hm.stack.small; omega, fun i hi => ?_⟩
-    show s.stack.get! (0 + off + i) = _
-    rw [hm.stack.bytes (off + i) (by omega), Nat.zero_add, Nat.zero_add]
+    show s.stack.get! (off + i) = _
+    rw [hm.stack.bytes (off + i) (by omega), Nat.zero_add]
   split at h
   · rename_i o ho
     cases h
@@ -422,10 +391,10 @@ theorem read_slice (hm : MemRel cfg j s) (hg : cfg.stackGaps = false ∨ j.stack
     for writing, at the same offset of a buffer whose bytes trjitt's region
     shows; two rewrites of the two buffers that agree on trjitt's bytes keep
     the memories related. -/
-theorem write_slice (hm : MemRel cfg j s) (hg : cfg.stackGaps = false ∨ j.stack.data.size ≤ 4096)
-    {vaddr len : UInt64}
+theorem write_slice {cfgT : AgaveConfig} (hgap : cfgT.enableStackFrameGaps = cfg.stackGaps)
+    (hfs : cfgT.stackFrameSize = 4096) (hm : MemRel cfg j s) {vaddr len : UInt64}
     (hz : len ≠ 0) {rid : MemRegionId} {off : Nat}
-    (hl : Decompile.Contract.locate j vaddr len = some (rid, off))
+    (hl : Decompile.Contract.locate cfgT j vaddr len = some (rid, off))
     (hw : Decompile.Contract.writable j rid = true) :
     ∃ l : Svm.Loc, s.translate cfg vaddr len.toNat true = some l ∧ l.region ≠ .unmapped ∧
       l.off = off ∧ off + len.toNat ≤ (getRegion j rid).data.size ∧
@@ -435,14 +404,11 @@ theorem write_slice (hm : MemRel cfg j s) (hg : cfg.stackGaps = false ∨ j.stac
         (∀ i, i < d.size → d.get! i = d'.get! i) →
         MemRel cfg (Decompile.Contract.setData j rid d) (s.setBytes l.region d') := by
   have hlen := toNat_pos hz
-  obtain ⟨-, ho⟩ := Decompile.Contract.locate_some hl
-  have hfit' := Decompile.Contract.offsetOf_fit ho
+  obtain ⟨-, hfit', hst, hoth⟩ := Decompile.Contract.locate_some hl
   cases rid with
   | stack =>
-    obtain ⟨hreg, hoff, hfit⟩ := window_addr hm.stack (R := 2) rfl (by decide) ho hlen
-    rw [Nat.zero_add] at hoff
-    refine ⟨_, translate_stack_low true hlen (hg.imp_right fun h => by simp only [getRegion] at hfit'; omega)
-      hreg hoff (by omega), nofun, rfl, hfit',
+    obtain ⟨ht, -⟩ := translate_stack_slice hgap hfs hm true hlen (hst rfl)
+    refine ⟨_, ht, nofun, rfl, hfit',
       by have := hm.stack.fits; simp only [getRegion, Svm.Memory.bytes]; omega,
       by have := hm.stack.small; simp only [Svm.Memory.bytes]; omega,
       fun i hi => by
@@ -467,6 +433,7 @@ theorem write_slice (hm : MemRel cfg j s) (hg : cfg.stackGaps = false ∨ j.stac
       simp only [Svm.Memory.bytes] at hd'
       omega
   | heap =>
+    have ho := hoth (by decide)
     obtain ⟨hreg, hoff, hfit⟩ := window_addr hm.heap (R := 3) rfl (by decide) ho hlen
     rw [Nat.zero_add] at hoff
     refine ⟨_, translate_heap cfg s true hreg hoff (by omega), nofun, rfl, hfit',
@@ -490,6 +457,7 @@ theorem write_slice (hm : MemRel cfg j s) (hg : cfg.stackGaps = false ∨ j.stac
       rw [Nat.zero_add]
       exact hb i hi
   | input =>
+    have ho := hoth (by decide)
     obtain ⟨r, hin, hv0, hrw, hwin⟩ := input_window hm
     obtain ⟨hreg, hoff, hfit⟩ := window_addr hwin (R := 4) rfl (by decide) ho hlen
     rw [Nat.zero_add] at hoff
@@ -554,21 +522,6 @@ def KeyRelOn (P : VmState → Svm.InvokeCtx → Prop) (p : Svm.Program) (E : Svm
 abbrev KeyRel (p : Svm.Program) (E : Svm.InvokeCtx → Svm.InvokeCtx → Prop) (key : UInt32)
     (sysJ : SyscallHandler) (h : Svm.SyscallHandler Svm.InvokeCtx) : Prop :=
   KeyRelOn (fun _ _ => True) p E key sysJ h
-
-/-- The states on which trjitt's slice helpers translate the stack as the
-    runtime does: no gaps, or a stack of at most one frame. -/
-def StackLow (p : Svm.Program) (j : VmState) : Prop :=
-  p.stackGaps = false ∨ j.mem.stack.data.size ≤ 4096
-
-/-- The gate makes a key's relation on `StackLow` states a relation on all. -/
-theorem keyRel_gate {p : Svm.Program} {E : Svm.InvokeCtx → Svm.InvokeCtx → Prop} {key : UInt32}
-    {sysJ : SyscallHandler} {h : Svm.SyscallHandler Svm.InvokeCtx}
-    (hk : KeyRelOn (fun j _ => StackLow p j) p E key sysJ h) : KeyRel p E key (gate p.stackGaps sysJ) h := by
-  intro j s env hs _
-  unfold gate
-  by_cases hl : p.stackGaps = false ∨ j.mem.stack.data.size ≤ 4096
-  · rw [ite_eq_left hl]; exact hk j s env hs hl
-  · rw [ite_eq_right hl]; trivial
 
 theorem StateRel.cu_toInt {p : Svm.Program} {j : VmState} {s : Svm.VmState} (h : StateRel p j s) :
     j.cu.toInt = s.cu := by
