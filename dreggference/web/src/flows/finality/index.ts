@@ -70,7 +70,7 @@ export function mountFinality(root: HTMLElement, run: string, signal?: AbortSign
   </div>`;
   const el = root.querySelector<HTMLElement>(".fn-check")!;
   const select = el.querySelector("select")!;
-  const input = el.querySelector("input")!;
+  const input = el.querySelector<HTMLInputElement>("input[type=file]")!;
   const start = el.querySelector<HTMLButtonElement>("[data-verify]")!;
   const out = el.querySelector("output")!;
   const path = el.querySelector("ol")!;
@@ -208,9 +208,6 @@ export async function checkCapture(key: Capture, opts: {
     opts.file ? opts.file.arrayBuffer() : asset("finality/" + c.name, signal),
   ]);
   const trusted = "anchor" in c ? opts.anchor ?? c.anchor : undefined;
-  const input = trusted ? new TextEncoder().encode(JSON.stringify({
-    anchor: trusted, evidence: JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(evidence)),
-  })).buffer : evidence;
   const worker = verifier();
   return await new Promise((resolve, reject) => {
     const stop = (error?: Error, result?: Check) => {
@@ -229,6 +226,6 @@ export async function checkCapture(key: Capture, opts: {
         stop(undefined, data as Check);
       } catch { stop(Error("Unexpected verification report.")); }
     };
-    worker.postMessage({ mode: c.mode, wasm, evidence: input }, [wasm]);
+    worker.postMessage({ mode: c.mode, wasm, evidence: evidence.slice(0), ...(trusted ? { anchor: trusted } : {}) }, [wasm]);
   });
 }
