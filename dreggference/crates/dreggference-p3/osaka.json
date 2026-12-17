@@ -1,7 +1,7 @@
 {
   "date": "2026-12-16",
   "network": "Local Osaka Anvil 31337",
-  "profile": "S03/ExitP, Plonky3 0d80373, Johnson opening target 104, rate 8, no grinding",
+  "profile": "S03/ExitP, Plonky3 0d80373, Johnson opening target 104, rate 8; S03 no grinding; ExitP from the sixth run (5, 4) with 15 + 13 bits of query grinding",
   "units": {
     "wallMs": "action elapsed, excludes startup and scan",
     "memoryBytes": "Wasm linear memory after action",
@@ -494,6 +494,105 @@
             "exit_merkle": 264763,
             "exit_fold": 2029542,
             "exit_constraints": 998509,
+            "callback": 816,
+            "payout": 0
+          }
+        }
+      }
+    },
+    {
+      "wallet": "ST, Node Wasm on persvati bench core CPU 1 at 4.0 GHz (bench-mode exec, Anvil and harness on the same core), ExitP (5, 4) opening of 2^14-word shares with 15 + 13 bits of query grinding, screen over shared parts (27ee622aa), tree d6cd1ad7c",
+      "date": "2026-12-17",
+      "funding": {
+        "deposit": 154486,
+        "transfer": 11358085,
+        "laterDeposit": 88262
+      },
+      "paymentWei": 739,
+      "remainingWei": 271,
+      "matchingStatementBytes": 352,
+      "walletTiming": {
+        "sendAction": {
+          "wallMs": 15541,
+          "memoryBytes": 818020352,
+          "threadHighWater": 1
+        },
+        "s03Proof": {
+          "wallMs": 14968,
+          "memoryBytes": 818020352,
+          "threadHighWater": 1
+        },
+        "exitProofAfterS03": {
+          "wallMs": 2959,
+          "memoryBytes": 818020352,
+          "threadHighWater": 1
+        },
+        "exitAction": {
+          "wallMs": 3479,
+          "memoryBytes": 194641920,
+          "threadHighWater": 1
+        }
+      },
+      "withdrawals": {
+        "s03": {
+          "gas": 11120302,
+          "calldataBytes": 64004,
+          "intrinsic": 1039184,
+          "floor": 2566460,
+          "inclusiveCalls": {
+            "vault": 105302,
+            "air": 4933710,
+            "regular": 733083,
+            "ordinary": 3538972,
+            "book": 8724,
+            "pcs": 5005596,
+            "transcript": 235948,
+            "ring": 1852925,
+            "merkle": 421383,
+            "fold": 1556843,
+            "constraints": 1123978,
+            "callback": 816,
+            "payout": 0
+          }
+        },
+        "exitP": {
+          "gas": 8616828,
+          "calldataBytes": 42308,
+          "intrinsic": 690116,
+          "floor": 1693790,
+          "inclusiveCalls": {
+            "vault": 105302,
+            "exit_air": 3591944,
+            "exit_regular": 1257600,
+            "exit_ordinary": 1718293,
+            "exit_book": 3779,
+            "exit_pcs": 4201607,
+            "exit_transcript": 232900,
+            "exit_ring": 1804995,
+            "exit_merkle": 231326,
+            "exit_fold": 1198059,
+            "exit_constraints": 928519,
+            "callback": 816,
+            "payout": 0
+          }
+        },
+        "exitWalletAction": {
+          "gas": 8616575,
+          "calldataBytes": 42372,
+          "intrinsic": 691032,
+          "floor": 1696080,
+          "inclusiveCalls": {
+            "vault": 105302,
+            "exit_air": 3591944,
+            "exit_regular": 1257600,
+            "exit_ordinary": 1718293,
+            "exit_book": 3779,
+            "exit_pcs": 4200415,
+            "exit_transcript": 232900,
+            "exit_ring": 1804995,
+            "exit_merkle": 230113,
+            "exit_fold": 1198059,
+            "exit_constraints": 928519,
             "callback": 816,
             "payout": 0
           }

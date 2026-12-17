@@ -68,14 +68,17 @@ local Plonky3 checkout, browser, or Anvil is needed by Cargo.
 ## What the profile buys
 
 Both use Poly64/Poly192, 256-bit Keccak digests, eight Poly64 salt words per leaf,
-log inverse rate 8, commitment OOD and zero query grinding. The pinned Plonky3
-constructor uses Johnson list decoding. Its 104-bit target applies to the combined
-opening error. The test asks the actual instances for `readings_security(1, false)`.
+log inverse rate 8 and commitment OOD. S03 grinds no queries. ExitP grinds 15 bits
+before its 23 first-tree queries and 13 before its 17 final ones; the transcript
+contract checks both (P3ExitTranscript). The pinned Plonky3 constructor uses Johnson
+list decoding. Its 104-bit target applies to the combined opening error, with
+ExitP's grinding credited. The tests ask the actual instances for
+`readings_security(1, false)` (`exitp_query_grinding_bits` for ExitP).
 
-| Relation | Variables | First fold / reduction / later fold | Queries | Opening bits |
-|---|---:|---|---|---:|
-| S03 | 23 | 4 / 2 / 4 | 27 + 22 + 17 | 105.7161 |
-| ExitP | 22 | 6 / 2 / 4 | 27 + 18 | 105.3817 |
+| Relation | Variables | First fold / reduction / later fold | Queries | Query grinding | Opening bits |
+|---|---:|---|---|---|---:|
+| S03 | 23 | 4 / 2 / 4 | 27 + 22 + 17 | none | 105.7161 |
+| ExitP | 21 | 5 / 2 / 4 | 23 + 17 | 15 + 13 bits | 104.342 |
 
 [Workshop accounting](../../../dsig-v2/crates/dsig-binfield/src/accounting.rs)
 requires Everyday80 to achieve 104 classical ROM bits at 2^64 queries and 80 QROM
@@ -84,8 +87,9 @@ and 384-bit digests. Both profiles specify 20 grinding bits. We credit none.
 
 **Neither profile is certified.** Even substituting the opening estimates for the
 missing whole-protocol round-by-round bound and minimizing the challenge penalty
-with k = 0 gives only 41.72 / 17.37 for S03 and 41.38 / 17.04 for ExitP at the
-Everyday80 budgets. These are hypothetical calculator outputs. There is no proved
+with k = 0 gives only 41.72 / 17.37 for S03 and 40.34 / 16.00 for ExitP's (5, 4)
+opening (41.38 / 17.04 for the earlier (6, 4) one) at the Everyday80 budgets. These
+are hypothetical calculator outputs. There is no proved
 conversion from the opening report to that input. The outer gate and wiring checks,
 list size, transcript and hash reductions still need accounting.
 
@@ -205,15 +209,20 @@ What is established, and how:
   reproduced by the real prover paths.
 * **A screen on each S03 and ExitP packet.** `prove_s03` and `prove_exit` refuse
   to release a packet whose tape fails the rank conditions. The screen reads
-  public data only. It is not linked to the Lean certificate. Natively it takes
-  0.43 s of a 4.6 s S03 proof. ExitP runs the same screen at its own shape: it
-  commits 2^15 words per share, the upper half read by no gate, and WHIR folds
-  6 then 4, so the low side is one fold group over 64-word blocks, the upper
-  half gives 256 free blocks, and three kernel vectors cover its 7,488 wiring bits,
-  each a combination of six binary kernel vectors of the logical pairs, so its
-  correction rows cost one cell sum per lane and part
+  public data only. It is not linked to the Lean certificate. ExitP runs the
+  same screen at its own shape: it commits 2^14 words per share and WHIR folds
+  5 then 4, so the low side is one fold group over 32-word cells, cell 505 is
+  the one free block, and five kernel vectors cover its 7,488 wiring bits. Both
+  relations take their vectors from `shared_kernel`, K-combinations of binary
+  kernel vectors of the switching rows, so the vectors share their parts: the
+  correction rows cost one cell sum and low-round expansion per lane and part,
+  and one selection of it per lane, part and vector
   ([P3ExitGraph.lean](../../lean/Dreggference/Evm/P3ExitGraph.lean), "Layout and
-  the screen before release", has the counts).
+  the screen before release", has the counts). On one 4.0 GHz bench core of
+  persvati (test builds, 27ee622aa) the screen takes 0.39 s of a 5.4 s S03 proof
+  and 0.20 s of a 1.16 s ExitP proof natively, and 2.0 s of 14.7 s and 0.61 s of
+  2.85 s in Wasm. Over 64 seeds S03 releases 64 packets and ExitP 62 (two
+  refused at the root check, position 512).
 * **Fresh coins.** The wallet passes 32 bytes from WebCrypto on every attempt.
   Both provers now derive their masks and salts from that value together with the
   statement and the whole witness assignment, so a repeated entropy value cannot
@@ -306,8 +315,8 @@ transactions. The linked withdrawal saved 2,625,813 gas (23.65%). Deployment,
 initial funding and the extra 7-wei deposit advancing the root are separate.
 After a 739-wei payout the reserve and liability were both 271 wei.
 
-**The (6, 4) ExitP opening, December 17.** ExitP now commits 2^15-word shares
-and WHIR folds 6 then 4 (see the opening table). One single-thread Node Wasm
+**The (6, 4) ExitP opening, December 17.** ExitP committed 2^15-word shares
+and WHIR folded 6 then 4 (27 + 18 queries, 105.38 bits). One single-thread Node Wasm
 run of the same harness (`p3-exit-private-fund.mjs`, the fourth run in
 [osaka.json](osaka.json)) paid the S03 withdrawal in 11,126,788 gas, ExitP on
 the matching statement in 9,667,821 and as a fresh wallet action in 9,669,273:
@@ -324,6 +333,29 @@ on the matching statement and 9,671,046 as a fresh action: the verifier did not
 change. The remaining ExitP time is mostly the commitment and opening of the
 2^15-word shares (2.4 s and 1.6 s of a 5.0 s wasm32-wasip1 test-build proof,
 `exitp_prover_phase_times`).
+
+**The (5, 4) ExitP opening, December 17.** ExitP now commits 2^14-word shares
+and WHIR folds 5 then 4 with 15 and 13 bits of query grinding (see the opening
+table), and the screen's five kernel vectors share their parts. The sixth run in
+[osaka.json](osaka.json), the same harness on persvati with the single-thread
+Node Wasm wallet, Anvil and the harness all on one 4.0 GHz bench core
+(`bench-mode exec --cpu 1`, tree d6cd1ad7c), paid the S03 withdrawal in
+11,120,302 gas, ExitP on the matching statement in 8,616,828 (42,308 calldata
+bytes, 53,156 in the fifth run) and as a fresh wallet action in 8,616,575: the
+linked withdrawal saves 2,503,474 gas (22.51%). The ExitP proof took 2.96 s after
+the S03 proof and the fresh action 3.48 s at 185.6 MiB, against 14.97 s for the
+S03 proof at 780.1 MiB. Inclusive gas of the ExitP withdrawal by module, fifth
+run then sixth: exit_pcs 5,166,419 then 4,201,607, exit_air 3,503,876 then
+3,591,944, exit_fold 2,029,542 then 1,198,059, exit_ring 1,828,954 then
+1,804,995, exit_ordinary 1,672,185 then 1,718,293, exit_regular 1,215,632 then
+1,257,600, exit_constraints 998,509 then 928,519, exit_merkle 265,476 then
+231,326, exit_transcript 233,577 then 232,900; S03's modules are as in the fifth
+run but for pcs (5,005,596) and merkle (421,383), which follow the packet. In a
+wasm32-wasip1 test build on the same core (`exitp_prover_phase_times`, seed 198,
+27ee622aa) the ExitP proof takes 2.85 s: commitment 1.20 s, opening 0.85 s and
+the screen 0.61 s, of which building the correction rows (`make_rows`) is
+0.18 s, 0.71 s before the vectors shared their parts. Natively on that core the
+proof takes 1.16 s, against 1.71 to 1.82 s at the (6, 4) opening.
 
 These are individual trials. Timings exclude wallet startup, history scans
 and submission. The two matched withdrawals time proof calls. The two wallet
