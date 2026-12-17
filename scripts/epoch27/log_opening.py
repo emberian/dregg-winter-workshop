@@ -93,7 +93,8 @@ def prove_batch(releases, context, weights, blinds, lefts, right, *, external_op
     return b"".join(endpoints) + _compress(state, scale, v, blind, right, opening), private
 
 
-def verify_batch(releases, context, matrices, lefts, right, proof, *, external_opening=False):
+def verify_batch(releases, context, matrices, lefts, right, proof, *, external_opening=False,
+                 column_sum=None):
     """Set external_opening ONLY with a companion proof of knowledge for every E."""
     count = len(releases)
     leaves = 1 if external_opening else 2
@@ -130,7 +131,9 @@ def verify_batch(releases, context, matrices, lefts, right, proof, *, external_o
         target = g.add(target, g.msm([x, inv], [l, r]))
         coeff = [t for y in coeff for t in (y, y * inv % P)]
     coeff = coeff[:len(right)]
-    base = g.add(g.commit(coeff, 0), g.mul(scale * dot(right, coeff), U))
+    # An optional local MSM implementation sees only public fold coefficients.
+    columns = g.commit(coeff, 0) if column_sum is None else column_sum(coeff)
+    base = g.add(columns, g.mul(scale * dot(right, coeff), U))
     c = g.challenge(DOMAIN, b"leaf", state, b"".join(points[-leaves:]))
     if not external_opening:
         if scalar_commit(*response[2:]) != g.add(points[-1], g.mul(c, evaluation)):
@@ -143,8 +146,9 @@ def prove(pin, context, weights, blinds, left, right):
     return proof, private[0]
 
 
-def verify(pin, context, rows, left, right, proof):
-    return verify_batch([(pin, len(right))], context, [rows], [left], right, proof)
+def verify(pin, context, rows, left, right, proof, *, column_sum=None):
+    return verify_batch([(pin, len(right))], context, [rows], [left], right, proof,
+                        column_sum=column_sum)
 
 
 def _fixture(m, n):

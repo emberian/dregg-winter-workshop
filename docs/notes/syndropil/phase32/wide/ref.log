@@ -1,0 +1,6 @@
+steps_ms [3683.075842, 651.7081959999999, 639.026144, 988.4060850000001, 703.593884]
+generation=8.380 audit=0.000 calls=1280 tokens=[11751, 13, 248046, 198, 248045] text=Some("The capital of France is Paris.<|im_end|>\n<|im_start|>")
+transcript 71374c34827f83545ac25958675ceb014546d1aef12a867845a893c756992691
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:11.74
+	Maximum resident set size (kbytes): 6716164
+	Exit status: 0

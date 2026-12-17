@@ -1,0 +1,21 @@
+worker namespace denied 258 private paths
+phase32=true reusable=47046656 per_row=31282688 extra=146710
+ready_s=35.769359 scales_s=0.020658 load_prepare_send=[12.786017192, 22.695819175000015, 0.14708552600000002] live=328590848 incl_controls=360020246 samples=[11034624, 11052032] VmHWM:	  506788 kB VmRSS:	  451752 kB
+cursor=5 query_scan_verify=[0.243590152, 1.3963481710000012, 0.28214130399999987] control_s=0.000000 checked=0 payload=203606806 primary_live=172177408 VmHWM:	  506788 kB VmRSS:	  451768 kB
+driver projections=256 rows=5 rpc=2.0802 audit=3.0984
+cursor=6 query_scan_verify=[0.29102245399999993, 1.7201703379999989, 0.4819639269999998] control_s=0.000000 checked=0 payload=172324118 primary_live=140894720 VmHWM:	  506788 kB VmRSS:	  451768 kB
+driver projections=512 rows=1 rpc=2.6894 audit=3.6797
+cursor=7 query_scan_verify=[0.3379807269999999, 2.0249600279999984, 0.6852017520000001] control_s=0.000000 checked=0 payload=141041430 primary_live=109612032 VmHWM:	  506788 kB VmRSS:	  451768 kB
+driver projections=768 rows=1 rpc=3.2822 audit=4.2299
+cursor=8 query_scan_verify=[0.3859017399999998, 2.346300184999999, 0.8856626409999996] control_s=0.000000 checked=0 payload=109758742 primary_live=78329344 VmHWM:	  506788 kB VmRSS:	  451768 kB
+driver projections=1024 rows=1 rpc=3.8901 audit=4.7783
+cursor=9 query_scan_verify=[0.4368041839999997, 2.675018582000002, 1.090065105999999] control_s=0.564337 checked=256 payload=47193366 primary_live=47046656 VmHWM:	  506788 kB VmRSS:	  451768 kB
+driver projections=1280 rows=1 rpc=5.0792 audit=5.3481
+completed calls=1280 rows=9
+PASS calls=1537 tx=173160452 rx=311992320 no_online_phase_reads=true retired=true
+steps_ms [5637.067331, 1319.083178, 1270.916526, 1659.587597, 1938.176616]
+generation=13.134 audit=5.348 calls=1280 tokens=[11751, 13, 248046, 198, 248045] text=Some("The capital of France is Paris.<|im_end|>\n<|im_start|>")
+transcript 71374c34827f83545ac25958675ceb014546d1aef12a867845a893c756992691
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:52.18
+	Maximum resident set size (kbytes): 6715848
+	Exit status: 0

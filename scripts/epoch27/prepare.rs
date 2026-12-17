@@ -35,7 +35,14 @@ fn main() {
         let ((srv, mask), compile) =
             timed(|| BsgsSubringServerLayer::setup(&cfg, &crs, i as u64, &w).unwrap());
         assert!(srv.public.msg_abs_max as u64 >= 511 * w.col_l1_max);
-        let (sketch, sk) = timed(|| srv.build_sketch(&w, &SeedSource::OsEntropy, 3).unwrap());
+        let (sketch, sk) = timed(|| {
+            if std::env::var("EPOCH_PHASE32").as_deref() == Ok("1") {
+                srv.build_seeded_sketch(&w, &SeedSource::OsEntropy, 3)
+            } else {
+                srv.build_sketch(&w, &SeedSource::OsEntropy, 3)
+            }
+            .unwrap()
+        });
         let record = BsgsSketchRecord::new(srv.public, mask, sketch)
             .unwrap()
             .encode()

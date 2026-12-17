@@ -64,7 +64,7 @@ def prove(job, prompt, width, root, effective, weights, blinds, draws):
     return labels, body+bridge.ranges("prove",digest,witnesses)
 
 
-def verify(job, prompt, width, root, effective, labels, proof, draws):
+def verify(job, prompt, width, root, effective, labels, proof, draws, *, column_sum=None):
     """Application must pin root and effective together at registration."""
     if (len(job)!=32 or len(prompt)!=32 or draws not in (1,8,64)
             or len(labels)!=draws or max(labels)>=N or len(effective)!=N
@@ -83,7 +83,7 @@ def verify(job, prompt, width, root, effective, labels, proof, draws):
     ctx,_,right,aggregate=table(job,prompt,labels,width,root,points)
     ipa=b''.join(aggregate)+proof[point_bytes:body_length]
     if not log.verify_batch(pins(width,effective),ctx,[[q] for q in effective],
-                            [[1]]*N,right,ipa,external_opening=True):
+                            [[1]]*N,right,ipa,external_opening=True,column_sum=column_sum):
         return False
     public=[]
     for i,winner in enumerate(labels):

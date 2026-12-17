@@ -155,7 +155,7 @@ def _prove_affine(pin, weights, blinds, b, query):
     return A + packet + compress(state, l, r, G, J, g.mul(scale,U), (blind+scale*gamma)%P)
 
 
-def verify(pin, job, rows, xs, winners, proof):
+def verify(pin, job, rows, xs, winners, proof, *, backend=None):
     if not rows or not xs or not xs[0] or not isinstance(job, bytes) or not job:
         return False
     t, n, d = len(xs), len(rows), len(xs[0])
@@ -168,17 +168,18 @@ def verify(pin, job, rows, xs, winners, proof):
     def query(A):
         ctx, alpha, u, right = bind(pin, job, xs, n, winners, A)
         return ctx, alpha, right, affine(winners, alpha, u)
-    return _verify_affine(pin, rows, d, proof, query)
+    return _verify_affine(pin, rows, d, proof, query, backend=backend)
 
 
-def _verify_affine(pin, rows, d, proof, query):
+def _verify_affine(pin, rows, d, proof, query, *, backend=None):
     """The caller fixes the query function, public claim and packet size."""
     end = 32*(8 + 2*(d-1).bit_length())
     A, packet, ipa = proof[:32], proof[32:end], proof[end:]
     if not g.valid(A):
         return False
     ctx, alpha, right, (const, f) = query(A)
-    if not log.verify(pin, ctx, rows, alpha, right, packet):
+    column_sum = None if backend is None else backend.column_sum
+    if not log.verify(pin, ctx, rows, alpha, right, packet, column_sum=column_sum):
         return False
     if not all(g.valid(ipa[i:i+32]) for i in range(0,len(ipa)-96,32)):
         return False
@@ -200,11 +201,14 @@ def _verify_affine(pin, rows, d, proof, query):
     e = nz(state, b"leaf"+ann)
     points.extend([ann[:32], ann[32:], U, g.H])
     scalars.extend([e, e*e, -s*h*scale, -k])
+    # The optional local backend replaces only public arithmetic.
+    inv_y = (pow(yi,-1,P) for yi in y) if backend is None else backend.inverses(y)
+    gs = [-z-s*v for v in gl]
+    js = [z+(fi-h*v)*inv for v,fi,inv in zip(jr,f,inv_y,strict=True)]
+    if backend is not None:
+        return g.add(g.msm(scalars, points), backend.bit_sum(gs, js)) == g.ZERO
     G,J = bases(len(f))
-    # Put all generator terms of the final identity into one MSM.
-    scalars.extend(-z-s*v for v in gl)
-    scalars.extend(z+(fi-h*v)*pow(yi,-1,P) for v,fi,yi in zip(jr,f,y,strict=True))
-    return g.msm(scalars, [*points,*G,*J]) == g.ZERO
+    return g.msm([*scalars,*gs,*js], [*points,*G,*J]) == g.ZERO
 
 
 def experiment(t,n,d, controls=False):
