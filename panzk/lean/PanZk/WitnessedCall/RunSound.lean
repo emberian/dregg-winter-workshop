@@ -21,7 +21,12 @@ gate is a theorem (`runBook_anchors`), so nothing about the book itself is assum
 later call's hole holds the text of the earlier call's committed answer as its response records
 give it (`CarriedText`), or one of the same two hashes breaks. A committed hole and a committed
 reveal are committed under 32-byte salts (`HoleAgrees`), so two openings of one commitment with
-different texts are a `TurboSHAKE256` collision (`sealed_carried`). -/
+different texts are a `TurboSHAKE256` collision (`sealed_carried`).
+
+`run_sealed_chain`: the same, with the chain. Any other chained transcript that ends at the same
+signed statement is the same run, with the same statements and authorization digests in order, or
+the chains hold a Keccak-256 collision (`head_pins`): the last statement fixes the run that was
+sealed. -/
 
 namespace PanZk.WitnessedCall.Run
 
@@ -330,8 +335,37 @@ theorem run_carried (t : Transcript) (ds : List CallCheck) (hlen : ds.length = t
   · exact Or.inr (Or.inl h)
   · exact absurd h hvc
 
+/-! ## 6. What a sealed transcript establishes -/
+
+/-- **A verified run proof, with its transcript's last statement, establishes the run.** Under the
+hypotheses of `run_sealed` for the transcript `t`: for every other chained transcript `t'` (the
+verifier's `run::check_chain` on its statements) whose last call has the statement `t`'s last call
+has, `t` is sealed (`Transcript.Sealed realPrimitives`), `t'` is the same run (the same identifier)
+with the same signed statements and authorization digests in the same order (`head_pins`), and so
+every call of `t'` is a witnessed call of that sealed run; or the run book's one-block sponge
+breaks, or TurboSHAKE256 collides, or the two chains hash two different byte strings to one
+Keccak-256 (`Collision`). Who discharges each hypothesis: as for `run_sealed`, and `h'` by the
+verifier's chain check on `t'`. -/
+theorem run_sealed_chain (t : Transcript) (ds : List CallCheck) (hlen : ds.length = t.calls.length)
+    (hd : ∀ (j : Nat) (c : CallRecord) (d : CallCheck), t.calls[j]? = some c → ds[j]? = some d → d.Ok c.inst)
+    (hchain : t.Chained) (hcarry : ∀ k ∈ t.carries, CarryOk t.calls k)
+    (mem : Heap) (rec : SRec) (hsem : BookSem runBook mem realSponge rec)
+    (hentry : rec.region = BitVec.ofNat 64 43) (hok : rec.status = 0#64)
+    (hn : rec.arg1 = BitVec.ofNat 64 t.calls.length) (hroot : digestAt mem rec.ret = runRoot t ds)
+    (t' : Transcript) (h' : t'.Chained) (c c' : CallRecord) (hl : t.calls.getLast? = some c)
+    (hl' : t'.calls.getLast? = some c') (hst : c.inst.statement = c'.inst.statement) :
+    (t.Sealed realPrimitives ∧ t.id = t'.id ∧ t.calls.map CallRecord.key = t'.calls.map CallRecord.key) ∨
+      SpongeBreak ∨ VcCollision ∨ Collision t.id t.calls t'.id t'.calls := by
+  rcases head_pins t t' hchain h' c c' hl hl' hst with ⟨hid, hkeys⟩ | hcol
+  · rcases run_sealed t ds hlen hd hchain hcarry mem rec hsem hentry hok hn hroot with hs | h | h
+    · exact Or.inl ⟨hs, hid, hkeys⟩
+    · exact Or.inr (Or.inl h)
+    · exact Or.inr (Or.inr (Or.inl h))
+  · exact Or.inr (Or.inr (Or.inr hcol))
+
 end PanZk.WitnessedCall.Run
 
+#assert_std_axioms PanZk.WitnessedCall.Run.run_sealed_chain
 #assert_std_axioms PanZk.WitnessedCall.Run.runBook_anchors PanZk.WitnessedCall.Run.runBook_regions
   PanZk.WitnessedCall.Run.runBook_sound
   PanZk.WitnessedCall.Run.run_sealed PanZk.WitnessedCall.Run.sealed_carried PanZk.WitnessedCall.Run.run_carried
