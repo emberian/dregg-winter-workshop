@@ -1,7 +1,8 @@
 //! The multiplier's receiver compiled from Lean: `dsig-v2/lean/Dsig/Verifier/IntMulC.lean`,
 //! linked by `build.rs` as `slab_intmul`. This module supplies the operations the compiled code
 //! calls (`im_mul`, ..., `im_assert_zero`) over an [`Arena`] in the mode of an [`Algebra`], so
-//! that one compiled receiver serves the transparent and the hiding mode.
+//! that one compiled receiver serves the transparent and the hiding mode. [`receive`] runs it for
+//! `IntMulCo::verify_in` on the statement words of [`plan_words`].
 //! `Dsig.Verifier.IntMulCSound` proves each compiled kernel equal to its sum at the model
 //! instance, whose operations are those of a commutative ring and whose scratch list is a list;
 //! what this module must do for that to describe a run is (the kernel contract):
@@ -31,13 +32,10 @@
 //!   pushed; `im_assert_zero(tk, h)`: [`Algebra::zero`] of `h`, the evaluation failed unless it
 //!   holds.
 use std::collections::HashMap;
-use std::sync::OnceLock;
-
 use dsig_binfield::poly::eq_table;
 use dsig_binfield::{BinExt, BinTranscript};
-use dsig_ring_switch::bitz_bridge::GENERATOR;
-
 use crate::hidden::Algebra;
+use crate::intmul::{frobenius, pow_weight};
 
 #[cfg(test)]
 unsafe extern "C" {
@@ -63,44 +61,13 @@ unsafe extern "C" {
     fn im_mask_gather(cx: u64, t: u64, rm: u64, mm: u64, wm: u64, cnt: u64) -> u64;
 }
 
-/// Bits of a field element, and the order of the exponent group is `2^320 - 1`.
+/// Bits of a field element: `x^(2^320) = x`, and the exponent group has order `2^320 - 1`.
 const ORDER_BITS: usize = 320;
 /// `im_eq_idx` reads of up to this many coordinates are served from one table; longer reads
 /// multiply tables of this many.
 const EQ_BITS: u64 = 12;
 /// A run of coordinates gets its table when it has been read this many times.
 const EQ_TABLE_AFTER: u8 = 3;
-
-/// `g^(2^s)` for `s < 320`.
-fn g_pow2() -> &'static [BinExt; ORDER_BITS] {
-    static TAB: OnceLock<[BinExt; ORDER_BITS]> = OnceLock::new();
-    TAB.get_or_init(|| {
-        let mut out = [BinExt::ONE; ORDER_BITS];
-        let mut cur = GENERATOR;
-        for slot in &mut out {
-            *slot = cur;
-            cur = cur.square();
-        }
-        out
-    })
-}
-
-/// `g^u` for the weight `u` of five little-endian limbs.
-fn pow_weight(w: &[u64; 5]) -> BinExt {
-    g_pow2()
-        .iter()
-        .enumerate()
-        .filter(|(s, _)| (w[s / 64] >> (s % 64)) & 1 == 1)
-        .fold(BinExt::ONE, |acc, (_, &g)| acc * g)
-}
-
-/// `x^(2^j)`.
-fn frobenius(mut x: BinExt, j: u64) -> BinExt {
-    for _ in 0..j {
-        x = x.square();
-    }
-    x
-}
 
 /// A value of an evaluation: public, or as the mode carries it.
 #[derive(Clone)]
@@ -109,9 +76,10 @@ enum Slot<V> {
     Hid(V),
 }
 
-/// A transcript label per message tag, and whether the message is public (absorbed and used in
-/// the clear, as the columns `sHat`) or carried by the mode.
-pub(crate) type Labels = &'static [(&'static [u8], bool)];
+/// By message tag, the transcript label and whether the message is public (absorbed and used in
+/// the clear, as the columns `sHat`) or carried by the mode; `None` for a tag the receiver does
+/// not use, whose message fails the evaluation.
+pub(crate) type Labels = &'static [Option<(&'static [u8], bool)>];
 
 /// The state of one evaluation of compiled code in the mode of `A`: its values (zero and one
 /// first, then every value the code makes), its scratch list of handles, the statement's words,
@@ -270,7 +238,7 @@ impl<'a, A: Algebra> Arena<'a, A> {
 
     fn recv(&mut self, tk: u64, tag: u64, k: u64) -> u64 {
         let k = k as usize;
-        let label = self.labels.get(tag as usize).copied();
+        let label = self.labels.get(tag as usize).copied().flatten();
         if tk != self.scratch.len() as u64 || self.at + k > self.sent.len() || label.is_none() {
             self.failed = true;
             return self.scratch.len() as u64;
@@ -336,6 +304,117 @@ impl<'a, A: Algebra> Arena<'a, A> {
     }
 }
 
+unsafe extern "C" {
+    fn im_receive(cx: u64, t: u64) -> u64;
+    fn im_plan_ok(cx: u64) -> u8;
+}
+
+/// The rows of one group, as the statement words carry them.
+pub(crate) enum GroupRows<'a> {
+    /// The row's words of each row, row after row.
+    Listed(&'a [u32]),
+    /// `p` template rows over `2^i` instances: row `q 2^i + x` names the words
+    /// `hi 2^(s+i) + x 2^s + t` for the offsets `t` of template row `q`.
+    Strided { template: &'a [u32], s: u64, i: u64, hi: u64, p: u64 },
+}
+
+/// One group of a multiplier statement: its row count, its products `(u, la, lb)` and linear
+/// terms `(v, lc)` (weights as five little-endian limbs), and its rows.
+pub(crate) struct GroupWords<'a> {
+    pub count: u64,
+    pub prods: Vec<([u64; 5], u64, u64)>,
+    pub lins: Vec<([u64; 5], u64)>,
+    pub rows: GroupRows<'a>,
+}
+
+/// The statement words of `IntMulC`'s module doc ("The statement"): `n`, `m`, `G`, the
+/// directory of group records, each record, then every group's rows or template.
+pub(crate) fn plan_words(n: usize, m: usize, groups: &[GroupWords<'_>]) -> Vec<u64> {
+    let gn = groups.len();
+    let mut out = vec![n as u64, m as u64, gn as u64];
+    out.resize(3 + gn, 0);
+    let records: usize = groups.iter().map(|g| 9 + 7 * g.prods.len() + 6 * g.lins.len()).sum();
+    let mut rows_at = 3 + gn + records;
+    for (gi, g) in groups.iter().enumerate() {
+        out[3 + gi] = out.len() as u64;
+        let (kind, s, i, hi, p) = match g.rows {
+            GroupRows::Listed(_) => (0, 0, 0, 0, 0),
+            GroupRows::Strided { s, i, hi, p, .. } => (1, s, i, hi, p),
+        };
+        out.extend([g.count, g.prods.len() as u64, g.lins.len() as u64, kind, rows_at as u64, s, i, hi, p]);
+        for (u, la, lb) in &g.prods {
+            out.extend(u);
+            out.extend([*la, *lb]);
+        }
+        for (v, lc) in &g.lins {
+            out.extend(v);
+            out.push(*lc);
+        }
+        rows_at += match g.rows {
+            GroupRows::Listed(r) | GroupRows::Strided { template: r, .. } => r.len(),
+        };
+    }
+    for g in groups {
+        match g.rows {
+            GroupRows::Listed(r) | GroupRows::Strided { template: r, .. } => out.extend(r.iter().map(|&w| u64::from(w))),
+        }
+    }
+    debug_assert_eq!(out.len(), rows_at);
+    out
+}
+
+/// `planOk` of the statement `words` (`IntMulC.planOk`): whether the compiled receiver takes it.
+pub(crate) fn plan_ok(words: &[u64]) -> bool {
+    let mut alg = crate::hidden::Plain;
+    let mut tx = BinTranscript::new(b"dsig-slab/intmul-lean/plan");
+    let mut arena = Arena::new(&mut alg, &mut tx, &[], &[], words);
+    // SAFETY: as in `receive`.
+    let ok = arena.call(|cx| u64::from(unsafe { im_plan_ok(cx) }));
+    ok == 1 && !arena.failed
+}
+
+/// What the compiled receiver hands to the polynomial commitment: the segment's value and the
+/// mask's (as the mode carries them), at the segment's point `theta ++ rho_w` and the mask's
+/// `theta ++ rho_m`.
+pub(crate) struct Received<V> {
+    pub seg_val: V,
+    pub mask_val: V,
+    pub seg_point: Vec<BinExt>,
+    pub mask_point: Vec<BinExt>,
+}
+
+/// Run the compiled receiver (`IntMulC.receive`) on the statement `words` and the proof's values
+/// `sent` in the order it receives them, absorbing and drawing on `tx` in the mode of `alg`.
+/// `None` when the evaluation failed: a check did not hold, the proof had too few or too many
+/// values, or the code broke the operations' contract.
+pub(crate) fn receive<A: Algebra>(
+    alg: &mut A,
+    tx: &mut BinTranscript,
+    labels: Labels,
+    words: &[u64],
+    sent: &[BinExt],
+    m: usize,
+    mm: usize,
+) -> Option<Received<A::V>> {
+    let mut arena = Arena::new(alg, tx, labels, sent, words);
+    // SAFETY: the compiled code reaches the arena only through the operations below, each given
+    // `cx`; the arena is not otherwise used until the call returns.
+    let t = arena.call(|cx| unsafe { im_receive(cx, 0) });
+    let tail = 2 + 12 + m + mm;
+    if arena.failed || arena.at != sent.len() || t != arena.scratch.len() as u64 || (t as usize) < tail {
+        return None;
+    }
+    let hs: Vec<u64> = arena.scratch[t as usize - tail..].to_vec();
+    let mut carried = |h: u64| match arena.val(h) {
+        Slot::Pub(x) => A::V::from(x),
+        Slot::Hid(v) => v,
+    };
+    let (seg_val, mask_val) = (carried(hs[0]), carried(hs[1]));
+    let seg_point: Vec<BinExt> = hs[2..2 + 6 + m].iter().map(|&h| arena.public(h)).collect();
+    let mask_point: Vec<BinExt> = hs[2 + 6 + m..].iter().map(|&h| arena.public(h)).collect();
+    (!arena.failed).then_some(Received { seg_val, mask_val, seg_point, mask_point })
+}
+
 /// The operations of one evaluation, behind the address the compiled code carries.
 trait ImOps {
     fn op_mul(&mut self, a: u64, b: u64) -> u64;
@@ -371,7 +450,7 @@ impl<A: Algebra> ImOps for Arena<'_, A> {
     }
     fn op_frob(&mut self, h: u64, j: u64) -> u64 {
         let x = self.public(h);
-        self.pubv(frobenius(x, j))
+        self.pubv(frobenius(x, (j % ORDER_BITS as u64) as usize))
     }
     fn op_gpow(&mut self, o: u64) -> u64 {
         let w: [u64; 5] = core::array::from_fn(|i| o.checked_add(i as u64).and_then(|k| self.words.get(k as usize)).copied().unwrap_or(0));
@@ -381,7 +460,7 @@ impl<A: Algebra> ImOps for Arena<'_, A> {
         if t >= ORDER_BITS as u64 || j >= ORDER_BITS as u64 {
             return ZERO_H;
         }
-        self.pubv(frobenius(BinExt::basis(t as usize), j))
+        self.pubv(frobenius(BinExt::basis(t as usize), j as usize))
     }
     fn op_eq_idx(&mut self, tk: u64, b: u64, n: u64, i: u64) -> u64 {
         self.eq_idx(tk, b, n, i)
@@ -571,7 +650,7 @@ mod tests {
         let (gamma, cols, r1, r2) = (rho(&mut rng, kb), rho(&mut rng, 40), rho(&mut rng, n), rho(&mut rng, n));
         let (c0, lb) = (7usize, 30usize);
         let eq_g = eq_table(&gamma);
-        let want: BinExt = (0..lb).fold(BinExt::ZERO, |acc, i| acc ^ (eq_g[c0 + i] * frobenius(cols[c0 + i], (lb - 1 - i) as u64)));
+        let want: BinExt = (0..lb).fold(BinExt::ZERO, |acc, i| acc ^ (eq_g[c0 + i] * frobenius(cols[c0 + i], lb - 1 - i)));
         let s: Vec<BinExt> = gamma.iter().chain(&cols).copied().collect();
         assert_eq!(eval(&s, &[], |cx, t| unsafe { im_frob_sum(cx, t, 0, kb as u64, c0 as u64, kb as u64, lb as u64) }), Some(want));
         let s: Vec<BinExt> = gamma.iter().chain(&r1).chain(&r2).copied().collect();
@@ -583,7 +662,7 @@ mod tests {
         .expect("an evaluation");
         let w = &got[got.len() - lb..];
         for i in 0..lb {
-            let j = (lb - 1 - i) as u64;
+            let j = lb - 1 - i;
             let twisted: Vec<BinExt> = r1.iter().map(|&c| frobenius(c, j)).collect();
             assert_eq!(w[i], eq_g[c0 + i] * eq_eval(&twisted, &r2), "W of column {i}");
         }
@@ -605,11 +684,11 @@ mod tests {
         let (la, lb, ka) = (130usize, 66usize, 8usize);
         let rho_a = rho(&mut rng, ka);
         let eq_a = eq_table(&rho_a);
-        let g0 = frobenius(pow_weight(&weight), (lb - 1) as u64);
+        let g0 = frobenius(pow_weight(&weight), lb - 1);
         let words_a = la.div_ceil(64);
         let mut coef = vec![BinExt::ZERO; 64 * words_a];
         for s in 0..la {
-            coef[s] = eta * eq_a[s] * (frobenius(g0, s as u64) ^ BinExt::ONE);
+            coef[s] = eta * eq_a[s] * (frobenius(g0, s) ^ BinExt::ONE);
         }
         let s: Vec<BinExt> = theta.iter().chain([&eta]).chain(&rho_a).copied().collect();
         let got = eval_all(&s, &weight, |cx, t| unsafe {
@@ -635,7 +714,7 @@ mod tests {
         let words_c = lc.div_ceil(64);
         let mut coef = vec![BinExt::ZERO; 64 * words_c];
         for s in 0..lc {
-            coef[s] = eta * eq_c[leaf + s] * (frobenius(h0, s as u64) ^ BinExt::ONE);
+            coef[s] = eta * eq_c[leaf + s] * (frobenius(h0, s) ^ BinExt::ONE);
         }
         let s: Vec<BinExt> = theta.iter().chain([&eta]).chain(&rho_c).copied().collect();
         let got = eval_all(&s, &weight, |cx, t| unsafe {
@@ -656,7 +735,7 @@ mod tests {
         .expect("an evaluation");
         let got = &got[got.len() - 5 * lbm..];
         for i in 0..lbm {
-            let (a, c, j) = (ea * eq_v[i0 + i], ec * eq_g[c0 + i], (lbm - 1 - i) as u64);
+            let (a, c, j) = (ea * eq_v[i0 + i], ec * eq_g[c0 + i], lbm - 1 - i);
             for u in 0..5 {
                 let want = (0..64).fold(BinExt::ZERO, |acc, jj| {
                     let b = BinExt::basis(64 * u + jj);
