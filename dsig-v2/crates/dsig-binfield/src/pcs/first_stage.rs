@@ -35,7 +35,9 @@
 //!
 //! After the stage the folded tables are written once at `2^(n-k)`: `p_k(h) = F_k p(h, .) +
 //! delta_k(h)` and `W_k(h) = sum_i psi_i(z_hi^h)`, `psi_i = sum_b G_k[b] phi(eta^i z_lo^b .)` one more
-//! `F_2`-linear map. The transcript, every message and the proof are those of the dense prover
+//! `F_2`-linear map. A word claim's weight, a sum of point weights taken down the cube, joins
+//! `Gamma`, the first-pair terms and `W_k` from its terms and the blocks they reach
+//! ([`WordStage`]). The transcript, every message and the proof are those of the dense prover
 //! (`super::first_round` and `super::fold_round`), which a test checks byte for byte.
 //!
 //! Only three kinds of pass read the committed words: the block lanes, a row of the stage's fold
@@ -44,8 +46,8 @@
 //! algebra, on tables of `2^(n-k)` entries, as it is.
 
 use super::{
-    BinExt, BinTranscript, GF2_64, OpeningCoins, PhiLut, RoundMessage, StreamingEq, block_message, dot, dot_gf64,
-    fold_challenge, lane_evals_by, mul_add_slice, par, times_y_odd_ext, xor_messages,
+    BinExt, BinTranscript, GF2_64, OpeningCoins, PhiLut, RoundMessage, StreamingEq, WordClaim, block_message, dot, dot_gf64,
+    extract_bits, fold_challenge, lane_evals_by, mul_add_slice, par, times_y_odd_ext, xor_messages,
 };
 
 /// The passes of the first stage over the committed coefficients `p` (`2^n` `GF(2^64)` words),
@@ -59,6 +61,9 @@ pub trait StageCoeffs {
     fn banks(&self, hi: &StreamingEq, k: usize) -> Vec<[BinExt; 64]>;
     /// `out[h] = sum_(from <= b < 2^k) row[b] p(h, b)` for each block `h` (`row.len() = 2^k`).
     fn block_dots(&self, row: &[BinExt], from: usize, k: usize) -> Vec<BinExt>;
+    /// The words of the blocks `h <= mask_hi` (every set bit of `h` set in `mask_hi`), in
+    /// increasing order of `h`: what [`WordStage::new`] reads for a word claim.
+    fn gather_blocks(&self, mask_hi: usize, k: usize) -> Vec<GF2_64>;
 }
 
 impl StageCoeffs for [GF2_64] {
@@ -80,6 +85,16 @@ impl StageCoeffs for [GF2_64] {
                 *o = dot_gf64(&row[from..], &self[at + from..at + kk]);
             }
         })
+    }
+
+    fn gather_blocks(&self, mask_hi: usize, k: usize) -> Vec<GF2_64> {
+        let kk = 1usize << k;
+        let mut rows = Vec::with_capacity(kk << mask_hi.count_ones());
+        dsig_field::traffic::stream(rows.capacity() * core::mem::size_of::<GF2_64>(), rows.capacity() * core::mem::size_of::<GF2_64>());
+        for h in submasks(mask_hi) {
+            rows.extend_from_slice(&self[h * kk..(h + 1) * kk]);
+        }
+        rows
     }
 }
 
@@ -117,6 +132,114 @@ fn contract(lanes: &[BinExt; 64], e: BinExt, phi: &PhiLut) -> BinExt {
         acc = acc.mul_x() ^ phi.apply(e * lanes[u]);
     }
     acc
+}
+
+/// The submasks of `mask` in increasing order.
+fn submasks(mask: usize) -> impl Iterator<Item = usize> {
+    let mut next = Some(0usize);
+    core::iter::from_fn(move || {
+        let sub = next?;
+        next = (sub != mask).then(|| sub.wrapping_sub(mask) & mask);
+        Some(sub)
+    })
+}
+
+/// The sums over a cube of `bits` variables of rows of `width` entries, in place: with `down`,
+/// row `y` becomes the sum of the rows `x <= y` (every set bit of `x` set in `y`); without, of the
+/// rows `x >= y`.
+fn cube_sums<T: Copy + Send + Sync + core::ops::BitXorAssign>(v: &mut [T], width: usize, bits: usize, down: bool) {
+    debug_assert_eq!(v.len(), width << bits);
+    for t in 0..bits {
+        let half = width << t;
+        for pair in v.chunks_exact_mut(2 * half) {
+            let (lo, hi) = pair.split_at_mut(half);
+            let (src, dst): (&[T], &mut [T]) = if down { (lo, hi) } else { (hi, lo) };
+            par::for_each_chunk_mut(dst, 1 << 14, |off, part| {
+                for (x, &y) in part.iter_mut().zip(&src[off..]) {
+                    *x ^= y;
+                }
+            });
+        }
+    }
+}
+
+/// A word claim's part of the stage. Its weight on the coefficients is
+/// `V(c) = sum_{j : word_j >= c} weight_j` ([`WordClaim`]; `scale` is in the weights), zero off
+/// the blocks `h <= mask_hi`, `mask_hi` the union of the terms' block indices. It is never a
+/// table: with `Z[y][b] = sum_{h <= y} p(h, b)` (the blocks' words summed down the cube of
+/// `mask_hi`),
+///
+/// ```text
+///     sum_h p(h, b) V(h, b') = sum_j weight_j [b' <= lo_j] Z[hi_j][b]
+/// ```
+///
+/// and likewise with a column `tau` in place of `p` ([`Self::column`]) and for the folded weight
+/// ([`Self::add_weight`]): sums down a cube, one product a term, sums up a cube.
+pub struct WordStage {
+    k: usize,
+    mask_hi: usize,
+    /// Per term: its block's rank among the blocks `h <= mask_hi`, its position in the block,
+    /// its scaled weight.
+    terms: Vec<(usize, usize, BinExt)>,
+    /// `gamma[b][b'] = sum_h p(h, b) V(h, b')`, row-major.
+    gamma: Vec<BinExt>,
+}
+
+impl WordStage {
+    /// The union of the block indices of `claim`'s terms, the stage binding `k` variables.
+    pub fn block_mask(claim: &WordClaim, k: usize) -> usize {
+        claim.terms.iter().fold(0, |m, &(i, _)| m | (i >> k))
+    }
+
+    /// The claim's part, its weights times `scale`, from `rows`, the words of the blocks
+    /// `h <= Self::block_mask(claim, k)` in increasing order ([`StageCoeffs::gather_blocks`]).
+    pub fn new(claim: &WordClaim, scale: BinExt, k: usize, mut rows: Vec<GF2_64>) -> Self {
+        let kk = 1usize << k;
+        let mask_hi = Self::block_mask(claim, k);
+        let ph = mask_hi.count_ones() as usize;
+        assert_eq!(rows.len(), kk << ph, "the words of every block under the mask");
+        let terms: Vec<(usize, usize, BinExt)> =
+            claim.terms.iter().map(|&(i, w)| (extract_bits(i >> k, mask_hi), i & (kk - 1), scale * w)).collect();
+        cube_sums(&mut rows, kk, ph, true);
+        let mut gamma = vec![BinExt::ZERO; kk * kk];
+        for &(rank, lo, w) in &terms {
+            for (b, &z) in rows[rank * kk..(rank + 1) * kk].iter().enumerate() {
+                if z != GF2_64::ZERO {
+                    gamma[b * kk + lo] ^= w.mul_gf64(z);
+                }
+            }
+        }
+        for row in gamma.chunks_exact_mut(kk) {
+            cube_sums(row, 1, k, false);
+        }
+        Self { k, mask_hi, terms, gamma }
+    }
+
+    /// `out[b'] = sum_h tau[h] V(h, b')`.
+    fn column(&self, tau: &[BinExt]) -> Vec<BinExt> {
+        let mut z: Vec<BinExt> = submasks(self.mask_hi).map(|h| tau[h]).collect();
+        cube_sums(&mut z, 1, self.mask_hi.count_ones() as usize, true);
+        let mut out = vec![BinExt::ZERO; 1 << self.k];
+        for &(rank, lo, w) in &self.terms {
+            out[lo] ^= w * z[rank];
+        }
+        cube_sums(&mut out, 1, self.k, false);
+        out
+    }
+
+    /// `w[h] += sum_b' g[b'] V(h, b')`.
+    fn add_weight(&self, g: &[BinExt], w: &mut [BinExt]) {
+        let mut down = g.to_vec();
+        cube_sums(&mut down, 1, self.k, true);
+        let mut m = vec![BinExt::ZERO; 1 << self.mask_hi.count_ones()];
+        for &(rank, lo, wt) in &self.terms {
+            m[rank] ^= wt * down[lo];
+        }
+        cube_sums(&mut m, 1, self.mask_hi.count_ones() as usize, false);
+        for (h, v) in submasks(self.mask_hi).zip(m) {
+            w[h] ^= v;
+        }
+    }
 }
 
 /// `a^T m c` for a `K x K` row-major `m`.
@@ -173,6 +296,25 @@ pub fn run<C: StageCoeffs + ?Sized>(
     fold_terms: &mut Vec<[BinExt; 2]>,
     coins: &mut OpeningCoins,
 ) -> Stage {
+    run_with_words(coeffs, banks, eta_pows, phi, None, scales, after, t, claim, sumcheck, fold_terms, coins)
+}
+
+/// [`run`] with a word claim's weight beside the evaluation claims' ([`WordStage`]).
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_words<C: StageCoeffs + ?Sized>(
+    coeffs: &C,
+    banks: &[ClaimBanks],
+    eta_pows: &[BinExt],
+    phi: &PhiLut,
+    words: Option<&WordStage>,
+    scales: &[Vec<GF2_64>],
+    after: After<'_>,
+    t: &mut BinTranscript,
+    claim: &mut BinExt,
+    sumcheck: &mut Vec<[BinExt; 2]>,
+    fold_terms: &mut Vec<[BinExt; 2]>,
+    coins: &mut OpeningCoins,
+) -> Stage {
     let k = scales.len();
     let kk = 1usize << k;
     let h_len = coeffs.words() >> k;
@@ -180,10 +322,13 @@ pub fn run<C: StageCoeffs + ?Sized>(
 
     let mut trace = super::PhaseTrace::start();
     // Gamma[b][b'] = sum_h p(h, b) W(h, b').
-    let gamma: Vec<BinExt> = par::map_range(kk * kk, 1, |bb| {
+    let mut gamma: Vec<BinExt> = par::map_range(kk * kk, 1, |bb| {
         let (b, b2) = (bb / kk, bb % kk);
         banks.iter().zip(eta_pows).fold(BinExt::ZERO, |acc, (cb, &ep)| acc ^ contract(&cb.lanes[b], ep * cb.lo[b2], phi))
     });
+    if let Some(ws) = words {
+        gamma.iter_mut().zip(&ws.gamma).for_each(|(x, &y)| *x ^= y);
+    }
 
     let unit = |b: usize| -> Vec<BinExt> { (0..kk).map(|i| if i == b { BinExt::ONE } else { BinExt::ZERO }).collect() };
     let mut f: Vec<Vec<BinExt>> = (0..kk).map(unit).collect();
@@ -219,7 +364,7 @@ pub fn run<C: StageCoeffs + ?Sized>(
         // Y_j[b'] from the lanes of tau's five limbs over z_hi.
         let tau_lanes: Vec<Vec<[BinExt; 64]>> =
             banks.iter().map(|cb| lane_evals_by(h_len, 5, |w| tau[w / 5].0[w % 5].0, &cb.hi)).collect();
-        let y_j: Vec<BinExt> = par::map_range(kk, 1, |b2| {
+        let mut y_j: Vec<BinExt> = par::map_range(kk, 1, |b2| {
             let mut acc = BinExt::ZERO;
             for ((cb, tl), &ep) in banks.iter().zip(&tau_lanes).zip(eta_pows) {
                 let mut part = BinExt::ZERO;
@@ -230,6 +375,9 @@ pub fn run<C: StageCoeffs + ?Sized>(
             }
             acc
         });
+        if let Some(ws) = words {
+            y_j.iter_mut().zip(ws.column(&tau)).for_each(|(x, y)| *x ^= y);
+        }
 
         // The message: local pairs through Gamma, each block's first pair through Y.
         let fe: Vec<&[BinExt]> = (0..pairs).map(|y| &f[2 * y][..]).collect();
@@ -297,7 +445,7 @@ pub fn run<C: StageCoeffs + ?Sized>(
             PhiLut::new(&images)
         })
         .collect();
-    let w = par::fill_vec(h_len, BinExt::ZERO, 1 << 10, |off, part| {
+    let mut w = par::fill_vec(h_len, BinExt::ZERO, 1 << 10, |off, part| {
         let mut u = vec![BinExt::ZERO; part.len()];
         for (cb, psi) in banks.iter().zip(&psis) {
             for (i, x) in u.iter_mut().enumerate() {
@@ -306,6 +454,9 @@ pub fn run<C: StageCoeffs + ?Sized>(
             psi.apply_xor_slice(&u, part);
         }
     });
+    if let Some(ws) = words {
+        ws.add_weight(gk, &mut w);
+    }
     trace.lap(format_args!("first stage: folded weight"));
     let msg = match after {
         After::Fold(next) => table_message(&p, &w, Some(next)),
@@ -355,19 +506,26 @@ mod tests {
     #[test]
     fn the_block_stage_is_the_dense_stage() {
         let mut rng = SplitMix64::new(0xF10C);
-        // (word_vars, k, claims, after: 0 fold / 1 tail / 2 end, words: 0 dense / 1 sparse / 2 zero)
+        // (word_vars, k, claims, after: 0 fold / 1 tail / 2 end, words: 0 dense / 1 sparse / 2 zero,
+        //  terms of a word claim: 0 for none)
         let cases = [
-            (5, 5, 1, 2, 0),
-            (5, 5, 2, 1, 1),
-            (8, 3, 2, 0, 0),
-            (9, 4, 3, 0, 1),
-            (10, 5, 2, 0, 0),
-            (10, 5, 1, 1, 2),
-            (11, 5, 2, 0, 1),
-            (7, 1, 2, 0, 0),
-            (12, 2, 1, 1, 0),
+            (5, 5, 1, 2, 0, 0),
+            (5, 5, 2, 1, 1, 0),
+            (8, 3, 2, 0, 0, 0),
+            (9, 4, 3, 0, 1, 0),
+            (10, 5, 2, 0, 0, 0),
+            (10, 5, 1, 1, 2, 0),
+            (11, 5, 2, 0, 1, 0),
+            (7, 1, 2, 0, 0, 0),
+            (12, 2, 1, 1, 0, 0),
+            (5, 5, 1, 2, 0, 3),
+            (8, 3, 2, 0, 0, 1),
+            (10, 5, 1, 0, 0, 40),
+            (11, 7, 2, 0, 1, 200),
+            (9, 4, 1, 1, 0, 9),
+            (7, 1, 2, 0, 0, 17),
         ];
-        for (case, &(n, k, n_claims, after, words)) in cases.iter().enumerate() {
+        for (case, &(n, k, n_claims, after, words, n_terms)) in cases.iter().enumerate() {
             let coeffs: Vec<GF2_64> = (0..1usize << n)
                 .map(|_| match words {
                     0 => GF2_64(rng.next_u64()),
@@ -397,6 +555,15 @@ mod tests {
                 }
             }
             let sigma = ring_sigma(&combined, &pows);
+            // A word claim: random words (one index twice, the last word once), any value; it enters at eta^K.
+            let word_scale = eta_pows[n_claims - 1] * eta;
+            let word_claim = (n_terms > 0).then(|| {
+                let mut terms: Vec<(usize, BinExt)> =
+                    (0..n_terms).map(|_| ((rng.next_u64() as usize) & ((1 << n) - 1), rand_ext(&mut rng))).collect();
+                terms.push((terms[0].0, rand_ext(&mut rng)));
+                terms.push(((1 << n) - 1, rand_ext(&mut rng)));
+                WordClaim { terms, value: rand_ext(&mut rng) }
+            });
             let t0 = BinTranscript::new(b"first-stage-parity");
             let next_scales = if k < n { scales_at(k) } else { Vec::new() };
 
@@ -404,7 +571,8 @@ mod tests {
             let (mut t1, mut claim1) = (t0.clone(), sigma);
             let monos: Vec<(StreamingEq, BinExt)> =
                 zs.iter().zip(&eta_pows).map(|(z, &ep)| (StreamingEq::new_monomial(&z[6..]), ep)).collect();
-            let (mut w1, mut msg1) = first_round(&coeffs, &monos, &phi, &scales_at(0), None);
+            let dual = word_claim.as_ref().map(|wc| wc.dual(word_scale));
+            let (mut w1, mut msg1) = first_round(&coeffs, &monos, &phi, &scales_at(0), dual.as_ref());
             let (mut p1, mut high1): (Vec<BinExt>, BinExt) = (Vec::new(), BinExt::ZERO);
             let (mut sc1, mut ft1, mut coins1) = (Vec::new(), Vec::new(), Vec::new());
             for step in 0..k {
@@ -443,7 +611,13 @@ mod tests {
             };
             let (mut sc2, mut ft2) = (Vec::new(), Vec::new());
             let mut coins = OpeningCoins { eta, ring_alpha: alpha, folds: Vec::new(), queries: Vec::new() };
-            let out = run(&coeffs[..], &banks, &eta_pows, &phi, &stage_scales, after2, &mut t2, &mut claim2, &mut sc2, &mut ft2, &mut coins);
+            let word_stage = word_claim.as_ref().map(|wc| {
+                WordStage::new(wc, word_scale, k, coeffs[..].gather_blocks(WordStage::block_mask(wc, k), k))
+            });
+            let out = run_with_words(
+                &coeffs[..], &banks, &eta_pows, &phi, word_stage.as_ref(), &stage_scales, after2, &mut t2, &mut claim2, &mut sc2, &mut ft2,
+                &mut coins,
+            );
 
             assert_eq!(sc1, sc2, "case {case}: sum-check messages");
             assert_eq!(ft1, ft2, "case {case}: fold terms");
