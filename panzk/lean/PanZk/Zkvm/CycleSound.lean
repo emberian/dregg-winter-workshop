@@ -489,11 +489,13 @@ variable {A : Type}
 
     * `base`: an accepted leaf has a valid anchor (trivially, for a
       registered constant start), the registered start, the empty digest,
-      size zero and the neutral carry. Discharged by: `CycleWork.base_sound`
-      (a table satisfying the Base work template publishes the registered
-      start and the empty digest), `cycle::base_bind` (lowering of a Rust
-      emitter, unproved), knowledge soundness of the Slab proof under the
-      Base key, and Fiat–Shamir for its transcript.
+      size zero and the neutral carry. A theorem for a registration with a
+      constant start: `CycleBase.base_field` proves this field for the
+      experiment whose Base shells are the tables on which the Base key's
+      two Lean pieces hold (`Work.Base.template`, `Leaf.template`). Left to
+      the cryptographic assumptions: that an accepted Base receipt has such
+      a table (knowledge soundness of the Slab proof under the Base key,
+      and Fiat–Shamir for its transcript).
     * `step`: an accepted Step shell exposes a child statement `g` of some
       kind `κ`, the child's key digest selected by `κ`, the line-fold
       equations of `Link`, size `old + 1`, the registered relation `R` from

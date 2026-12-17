@@ -313,33 +313,37 @@ pub(super) fn base_bind(
     let line = layout.id("line").unwrap();
     let at = layout.word_range(counter).start;
     a.words[at..at + 7].copy_from_slice(&digest_words(step));
-    // A leaf publishes kind zero and size zero.
-    spec.dynamic_positions.push(at + gate.kind_word());
-    spec.dynamic_positions.extend(at..at + 7);
-    if let (Some(ids), Some(join), Some(shared)) = (tree, gate.join_word(), gate.shared_word()) {
-        for (id, word) in ids.into_iter().zip([join, shared]) {
-            a.words[at + word..at + word + 7].copy_from_slice(&digest_words(id));
-            spec.dynamic_positions.extend(at + word..at + word + 7);
+    let digests = match (tree, gate.join_word(), gate.shared_word()) {
+        (Some(ids), Some(join), Some(shared)) => {
+            for (id, word) in ids.into_iter().zip([join, shared]) {
+                a.words[at + word..at + word + 7].copy_from_slice(&digest_words(id));
+            }
+            [1, join, shared]
         }
-    }
-    let new_word = gate.new_word();
+        _ => [0; 3],
+    };
+    // A leaf's kind, size and carry are zero, and it publishes them with
+    // the key digests: `Dsig.Sheetpan.Leaf.template`, whose statement
+    // `Dsig.Sheetpan.LeafSound.leaf_holds` proves.
+    let ps = [
+        gate.vars() - 6,
+        gate.kind_word(),
+        gate.new_word(),
+        gate::VARS - 6,
+        WIDTH,
+        spec.dynamic_positions.len(),
+        digests[0],
+        digests[1],
+        digests[2],
+    ]
+    .map(|x| x as u64);
+    static LEAF: std::sync::OnceLock<Result<crate::lean_piece::Template, String>> = std::sync::OnceLock::new();
+    LEAF.get_or_init(|| crate::lean_piece::Template::decode(crate::lean_piece::LEAF))
+        .as_ref()
+        .map_err(Clone::clone)?
+        .piece(&ps)?
+        .install(layout, &[counter, line], &mut a.words, spec)?;
     let count_words = 5;
-    spec.dynamic_positions
-        .extend(at + new_word..at + new_word + count_words);
-    let mut first = StructWordRegion::new(counter, 0, gate.vars() - 6);
-    first.push_xor(0, 1, W::same(gate.kind_word() as u32));
-    for i in 0..count_words {
-        first.push_xor(0, 1, W::same((new_word + i) as u32));
-    }
-    spec.word_regions.push(first);
-    let mut zero = StructWordRegion::new(line, gate::VARS - 6, 0);
-    zero.push_xor(0, WIDTH * 8, W::same(0));
-    spec.word_regions.push(zero);
-    let start = layout.word_range(line).start;
-    for i in 0..WIDTH {
-        spec.dynamic_positions
-            .extend(start + i * 8..start + i * 8 + 5);
-    }
     public.push(ck::LEAF);
     public.extend(digest_words(step));
     for id in tree.into_iter().flatten() {

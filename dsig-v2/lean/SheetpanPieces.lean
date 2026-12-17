@@ -5,6 +5,7 @@ import Dsig.Sheetpan.Bs
 import Dsig.Sheetpan.Chain
 import Dsig.Sheetpan.Work
 import Dsig.Sheetpan.Blocks
+import Dsig.Sheetpan.Leaf
 
 /-!
 Emit the templates of `Dsig.Sheetpan` that `dsig-sheetpan` loads, and the
@@ -31,7 +32,7 @@ def outputs : List (String × ByteArray) :=
    ("fft.spg", Fft.template.bytes), ("bs.spg", Bs.template.bytes), ("chain4.spg", Chain.deg4.bytes),
    ("chain2.spg", Chain.deg2.bytes), ("chain3.spg", Chain.deg3.bytes),
    ("work.spg", Work.template.bytes), ("work_base.spg", Work.Base.template.bytes),
-   ("blocks.spg", Blocks.template.bytes),
+   ("blocks.spg", Blocks.template.bytes), ("leaf.spg", Leaf.template.bytes),
    ("sheetpan_pieces.rs", consts.toUTF8)]
 
 def main (args : List String) : IO UInt32 := do
