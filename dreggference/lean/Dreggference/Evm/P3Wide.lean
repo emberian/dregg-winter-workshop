@@ -24,9 +24,9 @@ def coeff : Nat := 2^200
 
 -- Map X in the wire polynomial to ad3bdf55 + 3bfecd82 T in the
 -- quadratic extension of GF32 with T²=T+x²⁵.
-private def spread (x : Nat) :=
+def spread (x : Nat) :=
   (List.range 32).foldl (fun v i => v ||| (((x >>> i) &&& 1) <<< (8*i))) 0
-private def nextPower (x : Nat) :=
+def nextPower (x : Nat) :=
   let a := x &&& mask
   let b := (x >>> 1) &&& mask
   let u := spread 0xad3bdf55
@@ -34,7 +34,7 @@ private def nextPower (x : Nat) :=
   let f := fun (k j : Nat) => (k*j % modulus) &&& mask
   let p := f a u
   (p ^^^ f coeff (f b v)) ||| ((p ^^^ f (a ^^^ b) (u ^^^ v)) <<< 1)
-private def columns : Array Nat :=
+def columns : Array Nat :=
   (List.range 63).foldl (fun xs _ => xs.push (nextPower xs.back!)) #[1]
 
 def pack64 (x : Nat) : Nat :=
@@ -43,7 +43,7 @@ def pack64 (x : Nat) : Nat :=
 
 -- Grow one byte table by a factor of two. Keep the row base and
 -- generator on the stack. Cover short prefixes exactly, then tile by 32.
-private def extend (bit : Nat) : EvmStmt :=
+def extend (bit : Nat) : EvmStmt :=
   let n := 2^bit
   let loop := n > 32
   let tile := seqList ((List.range (min 32 n)).flatMap fun j =>
@@ -65,7 +65,7 @@ def init (table : Nat) : EvmStmt := seqList [
     c 0,dup 2,op 0x52,seqList ((List.range 8).map extend),c 8192,op 1]),
   op 0x50]
 
-private def readPacked (table n : Nat) (x : EvmStmt) : EvmStmt :=
+def readPacked (table n : Nat) (x : EvmStmt) : EvmStmt :=
   -- Shift after XORing all eight bytes of a limb. Keep one running
   -- sum below it, reducing both code size and work on Poly192 loads.
   let byteAt (k j depth : Nat) := [dup depth,c (187+8*j-64*k),op 0x1c,
@@ -103,7 +103,7 @@ def reduceCubic (maskDepth : Nat) : List EvmStmt :=
    op 0x90,dup 6,op 0x18,dup 5,op 0x18,dup maskDepth,op 0x16,c 4,op 0x1b,op 0x18,
    op 0x92,op 0x18,op 0x18,dup (maskDepth-3),op 0x16,op 0x18]
 
-private def cubic (side : Nat) : EvmStmt :=
+def cubic (side : Nat) : EvmStmt :=
   let planes := [0,32].flatMap fun p =>
     let x := if side == 2 then seqList [ld p,dup 1,c 1,op 0x1c,op 0x18] else ld p
     -- Retain the source for the next two planes. The order on the stack
@@ -126,7 +126,7 @@ def byCoeff (x : EvmStmt) : EvmStmt := seqList [
   dup 1, c 56, op 0x1b, dup 2, c 24, op 0x1b, op 0x18,
   dup 2, c 16, op 0x1b, op 0x18, op 0x18, op 0x18]
 
-private def productFn : EvmFn :=
+def productFn : EvmFn :=
   {name := "_wideProduct",body := seqList [
     cubic 0,cubic 1,cubic 2,
     -- low, high, mix → low XOR coeff·high XOR ((low XOR mix) << 1)
@@ -152,7 +152,7 @@ private def scaleFn : EvmFn :=
 def fns : Array EvmFn := #[productFn,scaleFn,squareFn]
 
 -- Evaluate both arguments before touching scratch, including nested calls.
-private def binary (fn : Nat) (a b : EvmStmt) :=
+def binary (fn : Nat) (a b : EvmStmt) :=
   seqList [a,b,c 32,op 0x52,c 0,op 0x52,.callFn fn,ld 64]
 def times (a b : EvmStmt) := binary 0 a b
 def scale (x y : EvmStmt) := binary 1 x y
