@@ -60,14 +60,14 @@ if [[ "$REGEN_LEAN" -eq 1 ]]; then
     mkdir -p "${FIXTURES_DIR}"
     (
         cd "${REPO_ROOT}/lean"
-        lake build qsag-kat
-        lake env lean --run "${REPO_ROOT}/validation/lean/ExternalSpecOracle.lean" \
+        lake build qsag-kat external-spec-oracle pack256-limbs56-oracle
+        ./.lake/build/bin/external-spec-oracle \
             > "${FIXTURES_DIR}/lean_external_oracle_vectors.json"
         ./.lake/build/bin/qsag-kat --cross-kat \
             > "${FIXTURES_DIR}/lean_cross_kat.jsonl"
         ./.lake/build/bin/qsag-kat \
             > "${FIXTURES_DIR}/lean_kat_snapshot.json"
-        lake env lean --run "${FIXTURES_DIR}/lean_pack256_limbs56.gen.lean" \
+        ./.lake/build/bin/pack256-limbs56-oracle \
             > "${FIXTURES_DIR}/lean_pack256_limbs56.jsonl"
     )
 fi
