@@ -9,10 +9,10 @@ XOR of the columns `P3Wide.columns[8 (7 - a) + b]` over the bits `b` set in `e` 
 stores the eight generators of each row at entries `128 ..< 136` (`seeds_run`), then fills each row
 by doubling: generator `bit` turns the first `2 ^ bit` entries into the first `2 ^ (bit + 1)`
 (`extend_nl_run`, straight-line for `bit ≤ 5`; `extend_lp`, a loop of 32-entry tiles for
-`bit = 6, 7`). `init_spec` proves it for `table = 0x5000`, the base `P3NativeOrdinary` uses, with
-every byte outside `0x5000 ..< T + 65536` unchanged.
+`bit = 6, 7`). `init_spec` proves it for any base `T < 2^64` (`P3NativeOrdinary` uses `0x5000`, the round
+evaluators `0x3800` and `0x4000`), with every byte outside `T ..< T + 65536` unchanged.
 
-`P3Wide.readF T` reads the call-data word at `pos` and XORs, for each of its three limbs and
+`P3Wide.readF T` reads the call-data word at the position held at `p` and XORs, for each of its three limbs and
 each of the limb's eight bytes, the table entry the byte selects, the limbs shifted by `2 k`
 (`readF_run`, as a function of memory). Over the tables, with the limbs of `x` little-endian at
 the call-data bytes (`Limbs`), that word is `rep x` (`readV_eq`, through `rep_pack64`).
@@ -504,11 +504,11 @@ theorem row_body (hR : HaltOk R) (hE : ∀ e, R (.error e)) (F1 : Nat → UInt8)
       exact h.seeds a' b (by omega) h2 hb
     · rw [fr k (by unfold rowA; omega)]; exact h.frame k hk
 
-/-- The 64 KiB of byte tables at `0x5000`: entry `e` of row `a` is the XOR of the generators of
+/-- The 64 KiB of byte tables at `T`: entry `e` of row `a` is the XOR of the generators of
 the bits set in `e`. -/
 def Rows (T : Nat) (G : Nat → UInt8) : Prop := ∀ a e, a < 8 → e < 256 → val G (rowA T a e) = sel (colw a) 8 e
 
-/-- **`P3Wide.init 0x5000`** writes the eight byte tables and no byte outside `0x5000 ..< T + 65536`. -/
+/-- **`P3Wide.init T`** writes the eight byte tables and no byte outside `T ..< T + 65536`. -/
 theorem init_spec (hT : T < 2 ^ 64) (hR : HaltOk R) (hE : ∀ e, R (.error e)) (F : Nat → UInt8) :
     EvmHoare fns ctx rank hidden (Line w F [])
       (fun s => ∃ G, Line w G [] s ∧ Rows T G ∧ ∀ k, (k < T ∨ T + 65536 ≤ k) → G k = F k) R
