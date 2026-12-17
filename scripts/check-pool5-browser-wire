@@ -21,6 +21,14 @@ elif [[ $# != 0 ]]; then
   exit 2
 fi
 scripts/check-pool5-association-wire --fixture "$work/supplier" "${lab[@]}"
-scripts/check-pool5-association-reader "$work/supplier" "${lab[@]}"
+export POOL5_ASSOCIATION_FIXTURE="$work/supplier"
+if [[ ${#lab[@]} != 0 ]]; then
+  POOL5_ASSOCIATION_PAIR="$work/supplier" cargo test --locked -p dreggference-node \
+    --features pool5-pair-lab --bin dreggfi-devnetd association_fixture -- \
+    --include-ignored browser_joinsplit_request pair_sidecar
+else
+  cargo test --locked -p dreggference-node --bin dreggfi-devnetd association_fixture
+fi
+unset POOL5_ASSOCIATION_FIXTURE
 cd dreggference/web
 node scripts/pool5-wallet-check.mjs "${browser[@]}"

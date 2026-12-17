@@ -82,11 +82,9 @@ verification field is informational. The native tests compare both
 encodings against fixture roots produced independently of the request.
 They cover truncation, trailing bytes, invalid lengths, reordered and
 duplicated proofs, profile changes and changes to policy roots.
-The [receiver harness](pool5-association-reader.md) compiled the
-decoder and current daemon parsing and verification functions. The
-complete daemon was not built or run. The local offline Cargo cache
-lacked backon 1.7.0 and the older node artifacts did not form a usable
-full build.
+The [receiver test](pool5-association-reader.md) runs the daemon's
+decoder and its parsing and verification functions as a cargo test of
+the `dreggfi-devnetd` binary.
 
 ## What can be shared
 
@@ -112,7 +110,7 @@ one payment are already held by the same wallet.
 
 ## Repeat
 
-Use the [warm receiver dependencies](pool5-association-reader.md#reproduce),
+Use a Cargo build of `dreggference-node`,
 web dependencies, Node with Playwright and local Chrome. From the
 repository root, run `scripts/check-pool5-browser-wire` for the ordinary
 route. For the additional experiment build the private

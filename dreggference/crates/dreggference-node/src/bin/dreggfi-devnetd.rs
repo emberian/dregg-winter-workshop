@@ -54,6 +54,9 @@ mod native_history;
 mod joinsplit_pair;
 #[path = "devnet/joinsplit_wire.rs"]
 mod joinsplit_wire;
+#[cfg(test)]
+#[path = "devnet/association_fixture.rs"]
+mod association_fixture;
 #[path = "devnet/crank.rs"]
 mod crank;
 #[path = "devnet/swap.rs"]
