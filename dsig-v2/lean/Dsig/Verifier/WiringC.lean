@@ -606,44 +606,56 @@ variable {H T : Type} [Ops H T]
 local infixl:65 " ⊞ " => Ops.add
 local infixl:70 " ⊠ " => Ops.mul
 
-/-- How many of the coordinates `b .. b + n` lie in `r`, below `μ`. -/
-@[inline] def nInR (mu b n : UInt64) : UInt64 := if b < mu then (if b + n ≤ mu then n else mu - b) else 0
-
-/-- How many of them lie in the block's challenges, `μ .. μ + v`, after those in `r`. -/
-@[inline] def nInB (mu v b n : UInt64) : UInt64 :=
-  let s := b + nInR mu b n
-  if s < mu + v then (if b + n ≤ mu + v then b + n - s else mu + v - s) else 0
-
-/-- Whether `i`'s bits at the coordinates past `μ + v` are those of `sel` (so that `eq` of the
-focused coordinates `b .. b + n` at `i` is the product of the parts in `r` and in the block's
-challenges, and zero otherwise). -/
-@[inline] def selMatch (mu v sel b n i : UInt64) : Bool :=
-  let k := nInR mu b n + nInB mu v b n
-  lowEq (shr i k) (shr sel (b + k - (mu + v))) (n - k)
-
-/-- `eq` of the focused coordinates `b .. b + n` at `i`. -/
-@[inline] def focusEq (mu pb v sel b n i : UInt64) : H :=
-  let nA := nInR mu b n
-  let nB := nInB mu v b n
-  if !selMatch mu v sel b n i then zero
-  else if nA == 0 then (if nB == 0 then one else Ops.eq (pb + (b - mu)) nB i)
-  else if nB == 0 then Ops.eq b nA i
-  else Ops.eq b nA i ⊠ Ops.eq pb nB (shr i nA)
-
-/-- `a + h · eq(focused b .. b + n, i)`. -/
-@[inline] def focusAddEqMul (mu pb v sel : UInt64) (a h : H) (b n i : UInt64) : H :=
-  let nA := nInR mu b n
-  let nB := nInB mu v b n
-  if !selMatch mu v sel b n i then a
-  else if nA == 0 then (if nB == 0 then a ⊞ h else Ops.addEqMul a h (pb + (b - mu)) nB i)
-  else if nB == 0 then Ops.addEqMul a h b nA i
-  else Ops.addEqMul a (h ⊠ Ops.eq b nA i) pb nB (shr i nA)
-
 /-- Coordinate `i` of the focused point. -/
 @[inline] def focusCoord (mu pb v sel i : UInt64) : H :=
   if i < mu then Ops.coord i
   else if i < mu + v then Ops.coord (pb + (i - mu))
   else if bit sel (i - (mu + v)) then one else zero
+
+/-- `acc · Π_{u ≤ j < n} eq(focused coordinate b + j, bit j of i)`, one coordinate at a time: the
+meaning of `eq` on the focused point, which `focusEq` computes this way only for a run it does not
+split (the evaluator reads none). -/
+def focusProd (mu pb v sel b n i u : UInt64) (acc : H) : H :=
+  if _h : u < n then
+    focusProd mu pb v sel b n i (u + 1) (acc ⊠ eqBit (focusCoord (H := H) mu pb v sel (b + u)) (bit i u))
+  else acc
+termination_by (n - u).toNat
+decreasing_by exact sub_succ_lt _h
+
+/-- The coordinates `b .. b + n` from `b ≥ μ`: how many lie in the block's challenges
+`μ .. μ + v`. -/
+@[inline] def nInB (mu v b n : UInt64) : UInt64 := if b < mu + v then (if b + n ≤ mu + v then n else mu + v - b) else 0
+
+/-- For a run from `b ≥ μ`: whether `i`'s bits past the block's challenges are those of `sel`. -/
+@[inline] def selMatch (mu v sel b n i : UInt64) : Bool :=
+  let k := nInB mu v b n
+  lowEq (shr i k) (shr sel (b + k - (mu + v))) (n - k)
+
+/-- A run of at most 64 coordinates whose end does not pass `2^64`. -/
+@[inline] def plainRun (b n : UInt64) : Bool := n ≤ 64 && b ≤ b + n
+
+/-- `eq` of the focused coordinates `b .. b + n` at `i`: the run's `eq` for a run inside `r`; for a
+run past `r`, its part in the block's challenges as the run's `eq` when `i`'s bits on the rest are
+`sel`'s, else zero; any other run coordinate by coordinate. -/
+@[inline] def focusEq (mu pb v sel b n i : UInt64) : H :=
+  if plainRun b n && b + n ≤ mu then Ops.eq b n i
+  else if plainRun b n && mu ≤ b then
+    if !selMatch mu v sel b n i then zero
+    else
+      let nB := nInB mu v b n
+      if nB == 0 then one else Ops.eq (pb + (b - mu)) nB i
+  else focusProd (H := H) mu pb v sel b n i 0 one
+
+/-- `a + h · eq(focused b .. b + n, i)`, by the run's fused `addEqMul` where `focusEq` reads the
+run's `eq`. -/
+@[inline] def focusAddEqMul (mu pb v sel : UInt64) (a h : H) (b n i : UInt64) : H :=
+  if plainRun b n && b + n ≤ mu then Ops.addEqMul a h b n i
+  else if plainRun b n && mu ≤ b then
+    if !selMatch mu v sel b n i then a
+    else
+      let nB := nInB mu v b n
+      if nB == 0 then a ⊞ h else Ops.addEqMul a h (pb + (b - mu)) nB i
+  else a ⊞ h ⊠ focusProd (H := H) mu pb v sel b n i 0 one
 
 /-- The operations at the focused point: the run's, with `coord`, `eq` and `addEqMul` reading
 `r ‖ ρ_B ‖ sel`. -/
