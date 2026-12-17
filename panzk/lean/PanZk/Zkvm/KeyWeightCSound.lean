@@ -18,7 +18,8 @@ from (`loop_eq`, `sum_eq`, `sumIf_eq`, `prod_eq`), and each state of the
 shifted-range recurrence is the entry of `KeyWeight.shiftedStep`
 (`shState_eq`), so the compiled `shifted` is `KeyWeight.shifted` of the
 padded vectors it reads (`shifted_eq`, for lengths below 64 and bases
-whose sums stay below `2^64`).
+whose sums stay below `2^64`), and the compiled range sum is
+`KeyWeight.rangeSum` (`rangeSum_eq`).
 -/
 
 namespace PanZk.Zkvm.KeyWeightCSound
@@ -415,8 +416,109 @@ theorem shifted_eq (rb rl rn hb hl hn baseR baseRho count : UInt64)
       by_cases e : baseR.toNat + count.toNat = 2 ^ rn.toNat <;> simp [e]
     simp only [hb, beq_iff_eq]
 
+/-! ### The range sum -/
+
+theorem rgNext_toNat : ∀ s < 4, ∀ xb lo hi full : Bool,
+    (rgNext (UInt64.ofNat (2 * s + xb.toNat)) lo hi full).toNat =
+      2 * (if xb && !lo then true else if !xb && lo then false else s / 2 % 2 == 1).toNat +
+        (if full then true else if !xb && hi then true else if xb && !hi then false else s % 2 == 1).toNat := by
+  decide
+
+theorem k_parts4 : ∀ s < 4, ∀ xb : Bool,
+    (UInt64.ofNat (2 * s + xb.toNat) % 2 == 1) = xb ∧ UInt64.ofNat (2 * s + xb.toNat) / 2 = UInt64.ofNat s := by
+  decide
+
+theorem sel4_eq (s : Nat) (hs : s < 4) (d0 d1 d2 d3 : Model env) :
+    sel4 (UInt64.ofNat s) d0 d1 d2 d3 = KeyWeight.at8 [d0, d1, d2, d3] s := by
+  rcases (show s = 0 ∨ s = 1 ∨ s = 2 ∨ s = 3 by omega) with rfl | rfl | rfl | rfl <;> rfl
+
+theorem rgState_eq (t : Nat) (ht : t < 4) (ru : Model env) (lo hi full : Bool) (d0 d1 d2 d3 : Model env) :
+    (rgState (H := Model env) (UInt64.ofNat t) (eqBit ru false) (eqBit ru true) lo hi full d0 d1 d2 d3 : E) =
+      (KeyWeight.rangeStep [d0, d1, d2, d3] (ru : E) lo hi full).getD t 0 := by
+  unfold rgState
+  rw [sumIf_eq, show (8 : UInt64).toNat = 8 from rfl, sum8]
+  simp only [KeyWeight.rangeStep, List.getD_eq_getElem?_getD, List.getElem?_map,
+    List.getElem?_range ht, Option.map_some, Option.getD_some]
+  apply sumMap_congr
+  intro s hs
+  have hs : s < 4 := List.mem_range.1 hs
+  apply sumMap_congr
+  intro xb _
+  obtain ⟨h3, h4⟩ := k_parts4 s hs xb
+  rw [ofNat_beq _ _ (by omega), rgNext_toNat s hs xb lo hi full, h3, h4, sel4_eq s hs]
+  cases xb <;> simp only [Bool.false_eq_true, ite_false, ite_true, mul_def, eqBit_eq] <;> rfl
+
+theorem rgStep_list (ru : Model env) (lo hi full : Bool) (d0 d1 d2 d3 : Model env) :
+    KeyWeight.rangeStep [d0, d1, d2, d3] (ru : E) lo hi full =
+      [(rgState (H := Model env) 0 (eqBit ru false) (eqBit ru true) lo hi full d0 d1 d2 d3 : E),
+        rgState (H := Model env) 1 (eqBit ru false) (eqBit ru true) lo hi full d0 d1 d2 d3,
+        rgState (H := Model env) 2 (eqBit ru false) (eqBit ru true) lo hi full d0 d1 d2 d3,
+        rgState (H := Model env) 3 (eqBit ru false) (eqBit ru true) lo hi full d0 d1 d2 d3] := by
+  have hl : (KeyWeight.rangeStep [d0, d1, d2, d3] (ru : E) lo hi full).length = 4 := by
+    simp [KeyWeight.rangeStep]
+  have e : ∀ L : List E, L.length = 4 → L = [L.getD 0 0, L.getD 1 0, L.getD 2 0, L.getD 3 0] := by
+    intro L h; match L, h with | [a0, a1, a2, a3], _ => rfl
+  rw [e _ hl]
+  simp only [← rgState_eq _ (by decide : (0 : Nat) < 4), ← rgState_eq _ (by decide : (1 : Nat) < 4),
+    ← rgState_eq _ (by decide : (2 : Nat) < 4), ← rgState_eq _ (by decide : (3 : Nat) < 4)]
+  rfl
+
+theorem coord_drop (b n u : UInt64) (hu : u.toNat < n.toNat) :
+    (pv env.x b n n).drop u.toNat = (Ops.coord (b + u) : Model env) :: (pv env.x b n n).drop (u.toNat + 1) := by
+  rw [pv_drop b n n u hu, vat_eq]; simp only [hu, ite_true]; rfl
+
+/-- `rgRun` from bit `u` is `KeyWeight.rangeRun` on the rest of the vector. -/
+theorem rgRun_eq (rb rn lo hi : UInt64) (full : Bool) (u : UInt64) (d0 d1 d2 d3 : Model env) :
+    (rgRun (H := Model env) rb rn lo hi full u d0 d1 d2 d3 : E) =
+      KeyWeight.at8 (KeyWeight.rangeRun lo.toNat hi.toNat full u.toNat
+        ((pv env.x rb rn rn).drop u.toNat) [d0, d1, d2, d3]) 3 := by
+  induction u, d0, d1, d2, d3 using @rgRun.induct (Model env) (instModel env) rb rn lo hi full with
+  | case1 u d0 d1 d2 d3 h ru e0 e1 lb hb ih =>
+    rw [rgRun, dite_eq_left_of_eq_true (eq_true h)]
+    have hu : u.toNat < rn.toNat := UInt64.lt_iff_toNat_lt.1 h
+    dsimp only
+    simp only [ru, e0, e1, lb, hb] at ih
+    refine Eq.trans ih ?_
+    rw [toNat_succ h, coord_drop rb rn u hu]
+    simp only [KeyWeight.rangeRun]
+    rw [rgStep_list, bit_eq, bit_eq]
+  | case2 u d0 d1 d2 d3 h =>
+    rw [rgRun, dite_eq_right_of_eq_false (eq_false h)]
+    have hu : rn.toNat ≤ u.toNat := by have := mt UInt64.lt_iff_toNat_lt.2 h; omega
+    rw [List.drop_eq_nil_of_le (by simp; omega)]
+    simp [KeyWeight.rangeRun, KeyWeight.at8]
+
+theorem ini_list4 (c : Prop) [Decidable c] :
+    [(ini (H := Model env) (if c then 3 else 2) 0 : E), ini (if c then 3 else 2) 1,
+      ini (if c then 3 else 2) 2, ini (if c then 3 else 2) 3] =
+      (List.range 4).map fun s => if s == 2 + (decide c).toNat then (1 : E) else 0 := by
+  by_cases h : c <;> simp [h, ini, List.range, List.range.loop]
+
+/-- The compiled range sum is `KeyWeight.rangeSum` of the vector it reads. -/
+theorem rangeSum_eq (rb rn base count : UInt64) (hrn : rn.toNat < 64)
+    (hR : base.toNat + count.toNat < 2 ^ 64) :
+    (rangeSum (H := Model env) rb rn base count : E) =
+      KeyWeight.rangeSum (pv env.x rb rn rn) base.toNat count.toNat := by
+  have hp := pow2_toNat rn hrn
+  unfold rangeSum KeyWeight.rangeSum
+  simp only [pv_length, beq_toNat, hp, UInt64.toNat_zero, Bool.and_eq_true, beq_iff_eq]
+  by_cases h0 : count.toNat = 0
+  · simp [h0]
+  by_cases h2 : base.toNat = 0 ∧ count.toNat = 2 ^ rn.toNat
+  · have hz : (2 : Nat) ^ rn.toNat ≠ 0 := Nat.ne_of_gt (Nat.two_pow_pos _)
+    simp only [h2, hz, ite_false, ite_true, and_self]
+    exact env.gf1
+  · simp only [h0, h2, ite_false]
+    have he : (base + count).toNat = base.toNat + count.toNat := add_toNat hR
+    rw [rgRun_eq, ini_list4]
+    simp only [he, UInt64.toNat_zero, List.drop_zero]
+    have hb : (base.toNat + count.toNat == 2 ^ rn.toNat) = decide (base.toNat + count.toNat = 2 ^ rn.toNat) := by
+      by_cases e : base.toNat + count.toNat = 2 ^ rn.toNat <;> simp [e]
+    simp only [hb, beq_iff_eq]
+
 end model
 
 #assert_std_axioms shifted_eq
+#assert_std_axioms rangeSum_eq
 
 end PanZk.Zkvm.KeyWeightCSound
