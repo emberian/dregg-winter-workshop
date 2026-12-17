@@ -112,6 +112,7 @@ import PanZk.Zkvm.MatrixFold
 import PanZk.Zkvm.LineFold
 import PanZk.Zkvm.CycleSound
 import PanZk.Zkvm.CycleWork
+import PanZk.Zkvm.UnboundedCycle
 import PanZk.Zkvm.ThreeStageFold
 import PanZk.Zkvm.TreeSound
 import PanZk.Zkvm.StraightlineIvcReduction

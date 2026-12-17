@@ -208,7 +208,21 @@ fn compile_mode(
         segments.extend(cycle::SEGMENTS);
         if matches!(
             phase,
-            cycle::Phase::Base(_, Some(_)) | cycle::Phase::Step(cycle::Job { ops: Some(_), .. })
+            cycle::Phase::Base(_, _, true)
+                | cycle::Phase::Step(cycle::Job {
+                    wide_old: Some(_),
+                    ..
+                })
+        ) {
+            segments
+                .iter_mut()
+                .find(|(name, _)| *name == "counter")
+                .unwrap()
+                .1 = super::cycle_key_wide::VARS;
+        }
+        if matches!(
+            phase,
+            cycle::Phase::Base(_, Some(_), _) | cycle::Phase::Step(cycle::Job { ops: Some(_), .. })
         ) {
             segments.push(("work", super::cycle_work::VARS));
         }
@@ -227,15 +241,27 @@ fn compile_mode(
 
     words[first..first + header].copy_from_slice(&public);
     if let cycle::Phase::Step(job) = phase {
-        cycle_key::build(
-            &layout,
-            id("counter"),
-            &job.base,
-            &job.step,
-            job.count,
-            &mut words,
-            &mut spec,
-        )?;
+        if let Some(old) = job.wide_old {
+            super::cycle_key_wide::build(
+                &layout,
+                id("counter"),
+                &job.base,
+                &job.step,
+                old,
+                &mut words,
+                &mut spec,
+            )?;
+        } else {
+            cycle_key::build(
+                &layout,
+                id("counter"),
+                &job.base,
+                &job.step,
+                job.count,
+                &mut words,
+                &mut spec,
+            )?;
+        }
         dynamic_header::record(
             &layout,
             h,
@@ -451,7 +477,7 @@ fn compile_mode(
     )?;
     match phase {
         cycle::Phase::Plain => {}
-        cycle::Phase::Base(step, initial) => {
+        cycle::Phase::Base(step, initial, wide) => {
             if let Some(initial) = initial {
                 super::payment::base(
                     &assembly.key.layout,
@@ -463,7 +489,7 @@ fn compile_mode(
                     &mut public,
                 )?;
             }
-            cycle::base_bind(&mut assembly, &mut public, &step)?;
+            cycle::base_bind(&mut assembly, &mut public, &step, wide)?;
         }
         cycle::Phase::Step(job) => {
             if let Some(ops) = job.ops {
@@ -475,6 +501,7 @@ fn compile_mode(
                     &mut assembly.words,
                     &mut assembly.key.spec,
                     &mut public,
+                    job.wide_old.is_some(),
                 )?;
             }
             fold.unwrap().finish(&mut assembly, &mut public, job)?;

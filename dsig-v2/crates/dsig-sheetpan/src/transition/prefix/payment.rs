@@ -54,6 +54,24 @@ pub fn payment_digest(old: [u64; 4], ops: work::Ops, next: work::State, count: u
     state[..4].try_into().unwrap()
 }
 
+/// The wide counter is bound separately, so the one-block history hash
+/// carries the ordered operations and resulting balances without it.
+pub fn payment_digest_wide(old: [u64; 4], ops: work::Ops, next: work::State) -> [u64; 4] {
+    let mut state = continuation_wide(old, ops, next);
+    keccak_p12(&mut state);
+    state[..4].try_into().unwrap()
+}
+
+fn continuation_wide(old: [u64; 4], ops: work::Ops, next: work::State) -> [u64; 25] {
+    let mut state = [0; 25];
+    state[..4].copy_from_slice(&old);
+    state[4..12].copy_from_slice(&ops);
+    state[12..15].copy_from_slice(&next);
+    state[15] = 0x1f;
+    state[20] = 1 << 63;
+    state
+}
+
 fn continuation(old: [u64; 4], ops: work::Ops, next: work::State, count: u32) -> [u64; 25] {
     let mut state = [0; 25];
     state[..4].copy_from_slice(&old);
@@ -169,10 +187,11 @@ pub(super) fn step(
     words: &mut [u64],
     spec: &mut UnifiedStepSpec,
     public: &mut [u64],
+    wide: bool,
 ) -> Result<(), String> {
     let at = pins
         .len()
-        .checked_sub(super::standard::cycle::EXTRA + WORDS)
+        .checked_sub(super::standard::cycle::extra(wide) + WORDS)
         .ok_or("payment pins")?;
     let old: work::State = pins[at..at + 3].try_into().map_err(|_| "payment state")?;
     let old_digest: [u64; 4] = pins[at + 11..at + 15]
@@ -193,18 +212,27 @@ pub(super) fn step(
             .collect(),
     });
     let counter = layout.id("counter").ok_or("missing counter")?;
-    let count: u32 = words[layout.word_range(counter).start + ck::NEW_WORD]
-        .try_into()
-        .map_err(|_| "payment count")?;
+    let count: u32 = if wide {
+        0
+    } else {
+        words[layout.word_range(counter).start + ck::NEW_WORD]
+            .try_into()
+            .map_err(|_| "payment count")?
+    };
     let tree = tree(layout, spec)?;
     let tree_range = layout.word_range(tree);
     let input = HASH_INSTANCE * 32;
     let output = (INSTANCES + HASH_INSTANCE) * 32;
-    let state = continuation(old_digest, ops, next, count);
+    let state = if wide {
+        continuation_wide(old_digest, ops, next)
+    } else {
+        continuation(old_digest, ops, next, count)
+    };
     let digest = fill(&mut words[tree_range.clone()], HASH_INSTANCE, state);
     let mut constants = StructWordRegion::new(tree, 14, 5);
-    for i in 16..32 {
-        let want = if i == 16 {
+    let domain = if wide { 15 } else { 16 };
+    for i in domain..32 {
+        let want = if i == domain {
             0x1f
         } else if i == 20 {
             1 << 63
@@ -226,16 +254,18 @@ pub(super) fn step(
             .map(|i| (uni::compact_pin_word(at + 11 + i), i))
             .collect(),
     });
-    spec.link_ranges.push(LinkRangeRule {
-        src_seg: counter,
-        src_word_base: 0,
-        src_stride_log: 0,
-        dst_seg: tree,
-        dst_word_base: input,
-        dst_stride_log: 0,
-        count: 1,
-        word_pairs: vec![(ck::NEW_WORD, 4)],
-    });
+    if !wide {
+        spec.link_ranges.push(LinkRangeRule {
+            src_seg: counter,
+            src_word_base: 0,
+            src_stride_log: 0,
+            dst_seg: tree,
+            dst_word_base: input,
+            dst_stride_log: 0,
+            count: 1,
+            word_pairs: vec![(ck::NEW_WORD, 4)],
+        });
+    }
     spec.link_ranges.push(LinkRangeRule {
         src_seg: seg,
         src_word_base: 0,
@@ -245,8 +275,8 @@ pub(super) fn step(
         dst_stride_log: 0,
         count: 1,
         word_pairs: (0..8)
-            .map(|i| (work::OPS_WORD + i, 5 + i))
-            .chain((0..3).map(|i| (work::NEW_WORD + i, 13 + i)))
+            .map(|i| (work::OPS_WORD + i, if wide { 4 } else { 5 } + i))
+            .chain((0..3).map(|i| (work::NEW_WORD + i, if wide { 12 } else { 13 } + i)))
             .collect(),
     });
     let range = layout.word_range(seg);

@@ -55,11 +55,14 @@ pub use standard::LayeredVerifier;
 
 #[path = "prefix/cycle_key.rs"]
 mod cycle_key;
+#[path = "prefix/cycle_key_wide.rs"]
+mod cycle_key_wide;
 #[path = "prefix/cycle_work.rs"]
 pub mod cycle_work;
 #[path = "prefix/payment.rs"]
 mod payment;
 pub use payment::payment_digest;
+pub use payment::payment_digest_wide;
 #[path = "prefix/dynamic_header.rs"]
 mod dynamic_header;
 #[path = "prefix/line_gate.rs"]
