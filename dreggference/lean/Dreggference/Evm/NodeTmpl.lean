@@ -52,7 +52,7 @@ open Dreggference.Evm.TrieKey Dreggference.Evm.TrieAcct Dreggference.Evm.StateHo
 open Dreggference.Evm.TrieOpen Dreggference.Evm.BlockLeaf
 open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabGadgets Dsig.Compiler.SlabDsl
 open Dsig.Compiler.SlabKeccak
-open PanZk.Keccak.KeccakCall (keccakFCo keccakFSlot gadget slotBases)
+open PanZk.Keccak.KeccakCall (keccakFCo keccakFSlot gadget slotBases liftFast liftFast_eq)
 open Dsig.Compiler
 set_option autoImplicit false
 
@@ -365,50 +365,6 @@ theorem Tmpl.fact_congr (t : Tmpl) {w w' : Nat → BitVec 64} {d d' : WVec 4}
 
 /-- Each word of `d` sent through `ρ`. -/
 def shR (ρ : Nat → Nat) (d : WVec 4) : WVec 4 := ⟨d.words.map fun x => ⟨ρ x.idx⟩, by simp [d.len_eq]⟩
-
-/-- `SlabCall.rowsOk` checked in order: the rows of each slot, in the circuit's order, are its
-rows. Linear in the rows, where `rowsOk`'s membership tests are quadratic. -/
-def rowsInOrder (s : SlabCall.Slot) (bases : List Nat) (rows : List SlabAndRow) : Bool :=
-  let tagged := rows.map fun r => (SlabCall.rowSlot s bases r, r)
-  bases.all fun b => (tagged.filter fun t => t.1 == some b).map (·.2) == s.rows b
-
-theorem rowsOk_of_inOrder {s : SlabCall.Slot} {bases : List Nat} {rows : List SlabAndRow}
-    (h : rowsInOrder s bases rows = true) : SlabCall.rowsOk s bases rows = true := by
-  unfold rowsInOrder at h
-  unfold SlabCall.rowsOk
-  simp only [List.all_eq_true, beq_iff_eq] at h ⊢
-  intro b hb
-  rw [h b hb]
-  simp [List.all_eq_true]
-
-/-- `SlabCall.liftOk` with the rows checked in order. -/
-def liftOkFast (s : SlabCall.Slot) (bases : List Nat) (c : SlabCircuit) : Bool :=
-  c.blocks.isEmpty && SlabCall.slotsDisjoint s.size bases &&
-  (SlabCall.otherWords c).all (fun i => (SlabCall.slotOf s bases i).isNone) &&
-  rowsInOrder s bases c.andRows
-
-/-- `SlabCall.lift gadget` with the rows checked in order (`liftFast_eq`). -/
-def liftFast (bs : List Nat) (c : SlabCircuit) : Option SlabCall.Circuit :=
-  if liftOkFast keccakFSlot bs c then
-    some { base := { c with andRows := c.andRows.filter fun r => (SlabCall.rowSlot keccakFSlot bs r).isNone }
-           calls := [⟨keccakFCo, bs.map fun b => SlabCall.Family.one (keccakFSlot.ins.map (b + ·))
-             (keccakFSlot.outs.map (b + ·))⟩] }
-  else none
-
-theorem liftFast_eq {bs : List Nat} {c : SlabCircuit} {c1 : SlabCall.Circuit} (h : liftFast bs c = some c1) :
-    SlabCall.lift gadget bs c = some c1 := by
-  unfold liftFast at h
-  split at h
-  · next hok =>
-    have hok' : SlabCall.liftOk gadget.toSlot bs c = true := by
-      unfold liftOkFast at hok
-      unfold SlabCall.liftOk
-      simp only [Bool.and_eq_true] at hok ⊢
-      exact ⟨hok.1, rowsOk_of_inOrder hok.2⟩
-    unfold SlabCall.lift
-    simp only [hok', ↓reduceIte]
-    exact h
-  · cases h
 
 def liftedOf (nIn : Nat) (c : SlabCircuit) (bs : List Nat) (out : WVec 4) : Option (SlabCall.Circuit × WVec 4) :=
   match liftFast bs c with
