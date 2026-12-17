@@ -30,14 +30,14 @@ fn deployment_pins_and_private_grants_are_checked() {
     let bank = bank::fixture(sbf_key_digest());
     let worker = bank.worker.owner_root(&[0; 32]);
     let decoded: Grant = serde_json::from_slice(&bytes).unwrap();
-    assert!(decoded.check(&bank.pool, worker, MAX_TICKS).is_ok());
-    assert!(decoded.check(&bank.pool, [17; 32], MAX_TICKS).is_err());
-    assert!(decoded.check(&pool, worker, MAX_TICKS).is_err());
+    assert!(check_grant(&decoded, &bank.pool, worker, MAX_TICKS).is_ok());
+    assert!(check_grant(&decoded, &bank.pool, [17; 32], MAX_TICKS).is_err());
+    assert!(check_grant(&decoded, &pool, worker, MAX_TICKS).is_err());
     grant.request.channel_secret.0[0] ^= 1;
-    assert!(grant.check(&bank.pool, worker, MAX_TICKS).is_err());
+    assert!(check_grant(&grant, &bank.pool, worker, MAX_TICKS).is_err());
     grant.request.channel_secret.0[0] ^= 1;
     grant.buyer.dir_id.0[3] ^= 1;
-    assert!(grant.check(&bank.pool, worker, MAX_TICKS).is_err());
+    assert!(check_grant(&grant, &bank.pool, worker, MAX_TICKS).is_err());
 }
 
 pub(super) fn fixture(ticks: u64) -> (Grant, bank::Fixture, ShieldedPayWordPayer) {
@@ -113,8 +113,7 @@ fn credit_requires_ordered_durable_earned_ticks() {
 fn independent_collect_and_timeout() {
     for (reserved, ticks) in [(4, 2u8), (4, 4), (4, 0), (16, 5), (16, 16), (16, 0)] {
         let (grant, b, mut payer) = fixture(reserved);
-        let (terms, buyer) = grant
-            .check(&b.pool, b.worker.owner_root(&[0; 32]), MAX_TICKS)
+        let (terms, buyer) = check_grant(&grant, &b.pool, b.worker.owner_root(&[0; 32]), MAX_TICKS)
             .unwrap();
         let collect = ticks > 0;
         let d = tempfile::tempdir().unwrap();
@@ -203,7 +202,7 @@ fn buyer_and_worker_agree_on_exact_funded_length() {
         assert!(purchased_ticks(tokens, ticks - 1, MAX_TICKS).is_err());
         let (mut grant, b, mut payer) = fixture(ticks);
         let worker = b.worker.owner_root(&[0; 32]);
-        let (terms, _) = grant.check(&b.pool, worker, MAX_TICKS).unwrap();
+        let (terms, _) = check_grant(&grant, &b.pool, worker, MAX_TICKS).unwrap();
         let mut prefix = Vec::new();
         grant
             .buyer_prefix(&[9; 32], &b.pool, terms, 20, &mut prefix)
@@ -220,7 +219,7 @@ fn buyer_and_worker_agree_on_exact_funded_length() {
         );
         assert!(leaves.insert(b.leaf));
         assert_eq!(grant.request.amount, (ticks * PRICE).to_string());
-        assert!(grant.check(&b.pool, worker, TICKS_PER_TOKEN).is_ok() == (tokens == 1));
+        assert!(check_grant(&grant, &b.pool, worker, TICKS_PER_TOKEN).is_ok() == (tokens == 1));
         bank::at_url(&b.keys, b.good.clone(), |url| {
             let mut rpc = RpcChainClient::new(&url).unwrap();
             grant
@@ -235,15 +234,14 @@ fn buyer_and_worker_agree_on_exact_funded_length() {
         let changed = if ticks == 4 { 8 } else { 4 };
         grant.request.max_ticks = changed.to_string();
         grant.request.amount = changed.to_string();
-        assert!(grant.check(&b.pool, worker, MAX_TICKS).is_err());
+        assert!(check_grant(&grant, &b.pool, worker, MAX_TICKS).is_err());
     }
     for n in [0, 5, u64::MAX] {
         assert!(purchased_ticks(n, u64::MAX, MAX_TICKS).is_err());
     }
     for ticks in [1, 3, 5, 10, 15] {
         let (grant, b, _) = fixture(ticks);
-        assert!(grant
-            .check(&b.pool, b.worker.owner_root(&[0; 32]), MAX_TICKS)
+        assert!(check_grant(&grant, &b.pool, b.worker.owner_root(&[0; 32]), MAX_TICKS)
             .is_err());
     }
 }

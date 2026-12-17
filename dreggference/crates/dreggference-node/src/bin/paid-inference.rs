@@ -4,11 +4,11 @@
 mod cold;
 #[path = "paid-inference/recovery.rs"]
 mod recovery;
-#[path = "paid-inference/wallet.rs"]
-mod wallet;
 #[cfg(test)]
-use wallet::hex;
-use wallet::{private_bytes, private_json, Hex, Opening, Request, Word};
+use dreggference_node::inference_funding::wallet::hex;
+use dreggference_node::inference_funding::wallet::{
+    private_bytes, private_json, Hex, Opening, Request, Word,
+};
 #[cfg(test)]
 #[path = "paid-inference/reservation_tests.rs"]
 mod reservation_tests;

@@ -162,6 +162,8 @@ fidemo	dreggference-node	lib	-	protocol_lab::grants	light	-	-
 mesh-fiat	dreggference-sdk	test:pool5_payword102_and_relayer_litesvm	-	litesvm_opcode121_association_checked_with_its_joinsplit	light	DREGG_PROGRAM_SO=/home/ember/mdpool/dww-integ/sbf/current/dreggference_program.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture
 mesh-retain	dreggference-node	test:pool5_ticket_driver	-	retained_ticket_through_118_and_onward_release_through_119_by_the_node_driver	heavy	DREGG_PROGRAM_SO=/home/ember/mdpool/dww-integ/sbf/current/dreggference_program.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--ignored --nocapture
 mesh-retain	dreggference-node	lib	-	chain::payword::	light	-	-
+mesh-market	dreggference-node	lib	-	inference_funding::	light	-	-
+mesh-market	dreggference-node	bin:inference-tab	-	tests::	light	-	-
 sp-hiding	dsig-sheetpan	lib	-	unified::tests::plain_mode_matches_the_transparent_prover unified::tests::hidden:: unified::tests::unified_step_co_combines inner_stream::tests weight_sink::tests	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	-
 zkinfer	dsig-hypergraph	test:clear_infer	-	-	light	-	--nocapture
 mesh-agent	dreggference-node	test:agent_journey	-	agent_buys_its_thought_on_the_local_stack	light	-	--nocapture --exact

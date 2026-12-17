@@ -24,6 +24,8 @@ use spl_token_2022_interface::{
 };
 
 pub mod deployment;
+pub mod deposit;
+pub mod wallet;
 pub use deployment::Deployment;
 
 /// A worker may collect an earned tick even after expiry, until the
