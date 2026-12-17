@@ -4,7 +4,7 @@
 mod archive;
 use super::{close, resident, Result};
 use archive::{private_file, read_block, Pending, COUNT};
-use dreggference_node::paid_service::{market_rpc::PROOF_CHUNK_BYTES as BLOCK, peer};
+use dreggference_node::paid_service::peer;
 use dreggference_wire::receipt::sha256;
 use iroh::{endpoint::Connection, EndpointId, SecretKey};
 use irpc::{channel::mpsc, rpc::read_request, rpc_requests, Client};
@@ -21,7 +21,11 @@ use std::{
 use tokio::{sync::Semaphore, time::timeout};
 
 const ALPN: &[u8] = b"/dreggference/owp1-audit/1";
-const KEY: &str = "audit.iroh";
+// Part of the OWP1 manifest and prefix hashes, independent of paid RPC framing.
+pub(super) const BLOCK: usize = 128 * 1024;
+const READER: &str = "reader.iroh";
+const HOLDER: &str = "holder.iroh";
+const LEGACY: &str = "audit.iroh";
 // A large archive over a slow route can take more than two minutes.
 // Bound inactivity separately from the outer slot lifetime.
 const PROGRESS: Duration = Duration::from_secs(30);
@@ -98,8 +102,17 @@ enum AuditProtocol {
     Fetch(Fetch),
 }
 
-fn state_lock(path: &Path, create: bool) -> Result<File> {
-    if create {
+#[derive(Clone, Copy)]
+enum Role {
+    Reader,
+    Holder,
+}
+
+// A new identity may only be created with a new state directory. A missing
+// key in an existing directory must never silently replace an enrolled ID.
+fn identity(path: &Path, role: Role, create: bool) -> Result<(File, zeroize::Zeroizing<Word>)> {
+    let fresh = create && !path.try_exists()?;
+    if fresh {
         fs::DirBuilder::new().mode(0o700).create(path)?;
         File::open(archive::parent(path))?.sync_all()?;
     }
@@ -109,7 +122,24 @@ fn state_lock(path: &Path, create: bool) -> Result<File> {
     }
     let lock = File::open(path)?;
     lock.try_lock()?;
-    Ok(lock)
+    let reader = path.join(READER).try_exists()?;
+    let holder = path.join(HOLDER).try_exists()?;
+    let legacy = path.join(LEGACY).try_exists()?;
+    let provider = path.join("provider").try_exists()?;
+    // Old versions persisted a shared filename before the server could
+    // bind. Only a published provider disambiguates that legacy role.
+    // serve() also checks the descriptor against the actual endpoint.
+    let name = match (role, reader, holder, legacy, provider) {
+        (Role::Reader, _, false, false, false) => READER,
+        (Role::Holder, false, _, false, _) => HOLDER,
+        (Role::Holder, false, false, true, true) => LEGACY,
+        (_, false, false, true, false) => {
+            return Err("ambiguous legacy audit identity, enroll a new directory".into())
+        }
+        _ => return Err("expected separate audit reader and holder state".into()),
+    };
+    let seed = resident::secret(path, name, !fresh)?;
+    Ok((lock, seed))
 }
 
 fn descriptor(path: &Path) -> Result<(String, SocketAddr)> {
@@ -208,7 +238,7 @@ fn serve(listen: &str, state: &Path, path: &Path, list: &Path) -> Result<()> {
         pin,
         readers,
     });
-    let _lock = state_lock(state, !state.try_exists()?)?;
+    let (_lock, seed) = identity(state, Role::Holder, true)?;
     let mut addr: SocketAddr = listen.parse()?;
     let provider = state.join("provider");
     let prior = if provider.try_exists()? {
@@ -223,7 +253,6 @@ fn serve(listen: &str, state: &Path, path: &Path, list: &Path) -> Result<()> {
     } else {
         None
     };
-    let seed = resident::secret(state, KEY, prior.is_some() || state.join(KEY).try_exists()?)?;
     let rt = peer::runtime()?;
     let endpoint = rt.block_on(peer::bind(addr, Some(*seed), ALPN))?;
     let remote = peer::descriptor(&endpoint)?;
@@ -337,8 +366,7 @@ fn fetch(state: &Path, provider: &Path, text: &str, output: &Path) -> Result<()>
         .into_vec()?
         .try_into()
         .map_err(|_| "expected base58 audit manifest pin")?;
-    let _lock = state_lock(state, false)?;
-    let key = resident::secret(state, KEY, true)?;
+    let (_lock, key) = identity(state, Role::Reader, false)?;
     if output.try_exists()? {
         let prior = Manifest::index(&private_file(output, false)?)?;
         prior.validate(pin)?;
@@ -384,8 +412,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     match args {
         [cmd, state] if cmd == "--audit-identity" => {
             let path = Path::new(state);
-            let _lock = state_lock(path,true)?;
-            let key = resident::secret(path,KEY,false)?;
+            let (_lock, key) = identity(path, Role::Reader, true)?;
             println!("{}",SecretKey::from_bytes(&key).public());
             Ok(())
         }
@@ -395,13 +422,46 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         [cmd, state, provider, pin, path] if cmd == "--audit-fetch" => {
             fetch(Path::new(state),Path::new(provider),pin,Path::new(path))
         }
-        _ => Err("expected audit-identity NEW_STATE, audit-serve LISTEN STATE ARCHIVE ALLOWLIST, or audit-fetch STATE PROVIDER PIN NEW_ARCHIVE".into()),
+        _ => Err("expected audit-identity READER_STATE, audit-serve LISTEN STATE ARCHIVE ALLOWLIST, or audit-fetch STATE PROVIDER PIN NEW_ARCHIVE".into()),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audit_state_preserves_roles_across_lost_identity_output() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let reader = dir.path().join("reader");
+        let holder = dir.path().join("holder");
+        assert!(identity(&reader, Role::Reader, false).is_err());
+        assert!(!reader.exists());
+        let public = |path: &Path, role| -> Result<EndpointId> {
+            let (_lock, seed) = identity(path, role, true)?;
+            Ok(SecretKey::from_bytes(&seed).public())
+        };
+        let id = public(&reader, Role::Reader)?;
+        assert_eq!(public(&reader, Role::Reader)?, id);
+        assert!(public(&reader, Role::Holder).is_err());
+        let host = public(&holder, Role::Holder)?;
+        assert!(public(&holder, Role::Reader).is_err());
+        assert_eq!(public(&holder, Role::Holder)?, host);
+        fs::rename(reader.join(READER), reader.join("offline"))?;
+        assert!(public(&reader, Role::Reader).is_err());
+        assert!(!reader.join(READER).exists());
+        fs::rename(holder.join(HOLDER), holder.join(LEGACY))?;
+        assert!(public(&holder, Role::Reader).is_err());
+        assert!(public(&holder, Role::Holder).is_err());
+        close::retain(
+            &holder,
+            "provider",
+            format!("iroh://{host}@127.0.0.1:8000\n").as_bytes(),
+        )?;
+        assert_eq!(public(&holder, Role::Holder)?, host);
+        assert!(public(&holder, Role::Reader).is_err());
+        Ok(())
+    }
 
     #[test]
     fn audit_prefix_rechecks_torn_block_and_requires_end_then_eof() -> Result<()> {

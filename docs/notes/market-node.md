@@ -1,8 +1,18 @@
 # Market node
 
-For independently running operators, automatic payout and direct private LAN transport, see [the compute service pilot](compute-service.md).
+## What runs in the workshop
 
-For a private local purchase with automatic worker recovery, see [buy-local](compute-automatic.md). It accepts local text or exact token IDs and uses fixture funds.
+Start with [native operator selection](#shop-before-funding) and the [private rehearsal](#fast-check). The buyer, worker and funding peer are Rust processes. The buyer checks signed offers, reserves against recovered auction proceeds and sends the challenge over iroh. The operator sees the prompt. The host still controls the local ordered ledger and workshop clock.
+
+Follow a payment through the code.
+
+1. [Purchase](../../dreggference/crates/dreggference-node/src/paid_service/purchase.rs) obtains an offer and records a challenge before asking for the response. During recovery, an outstanding payment skips new work.
+2. [InferencePolicy](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter/policy.rs) checks the Powercall and asks Lair to resolve the pending Soon. Its staged callback runs [the registered client replay](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter/client_resume.rs) with the original nonce, commitment, step and sampling temperature.
+3. The recorded path saves the confirmed controller checkpoint before `pay_confirmed` releases the verified PayWord tick. The operator needs the confirmed frame to collect. A lost acknowledgment can be reconciled independently of token generation.
+
+The [open-weight audit](#verify-a-private-open-weight-prefill) below is a separate offline capability. It has no Powercall, voucher or withdrawal. A completed native purchase retains the controller's response digest after acknowledgment. That digest cannot reconstruct the original proof bytes or establish that a later OWP1 archive came from the paid worker.
+
+The [compute pilot](compute-service.md) adds Python orchestration for discovery, transport and vault recovery. The [older service demo](market-launch.md) uses a Python approval and billing launcher. Neither is required to run the native path above.
 
 The registered buyer and operator speak typed irpc over an authenticated iroh connection. A separate funding peer checks the local D12 host. The operator receives a private channel opening only after it signs the reservation and QUIC channel binding. It receives the prompt only after the funding check and buyer authorization succeed. A deployment can keep the operator and ledger directories on separate machines.
 
@@ -269,7 +279,7 @@ The verifier checks 97 length-prefixed OWP1 frames against the local model. Its 
 
 ### Deliver to a private auditor
 
-Each reader creates its own identity once. Give the archive holder only the printed public ID. Build the allowlist independently, one ID per line. The holder starts a server for a single archive. Provision the public `provider` file separately to the reader. Replace loopback with a reachable private address for separate hosts.
+Each reader creates its own identity once. Repeat the identity command with the same state directory to recover a lost public ID. Use distinct state directories for readers and holders. A legacy key without a saved holder descriptor has an ambiguous role and requires fresh enrollment. Give the archive holder only the printed public ID. Build the allowlist independently, one ID per line. The holder starts a server for a single archive. Provision the public `provider` file separately to the reader. Replace loopback with a reachable private address for separate hosts.
 
 ```sh
 # Reader
@@ -287,7 +297,7 @@ Use the `pin` in the independently retained producer result. The server prints t
 
 After an interrupted fetch, repeat the same command with the same pin and destination. Keep the private `.part` file. The reader checks its full-block prefix and compares any torn tail with the corresponding part of the next block. It requires a matching end record, EOF and the complete manifest before publishing. A complete local copy can be checked against the pin even when the server is gone. This transfer check says nothing about inference until the separate model replay succeeds.
 
-Run `scripts/check-market-audit MODEL NEW_PRIVATE_DIR` with `MARKET_NODE` set as above. It generates a fresh four-request proof, serves two auditors, interrupts both and checks both final files after the server stops. It refuses an unlisted auditor, a different peer, a different manifest, a changed prefix, altered projection order, changed weight binding, trailing data, changed request order and changed sequence boundaries with identical flattened tokens.
+Run the Rust integration test `independent_readers_after_holder_loss` below. It generates a fresh four-request proof, serves two auditors, interrupts both and checks both final files after the server stops. It refuses an unlisted auditor, a different peer, a different manifest, a changed prefix, altered projection order, changed weight binding, trailing data, changed request order and changed sequence boundaries with identical flattened tokens.
 
 ### What the reader can reproduce
 
@@ -305,6 +315,18 @@ All three archives and result files matched the initial request-at-a-time implem
 
 Two authorized readers fetched the same 22,207,380-byte file on loopback. One resumed from 393,216 bytes and fetched the remaining 21,814,164. After the first interruption the server was killed and restarted with that reader removed. Its saved prefix stayed unchanged while the second reader received 131,072 bytes. Restoring the roster and restarting again allowed both readers to resume concurrently. Both verified with the server offline. A separate model-backed check compared the three unequal prompts to the paid path's local forward. Another generated a correct zero matrix product under the requested transcript and confirmed that the reader rejected it at the first derived input.
 
+### Verify separate jobs in one pass
+
+Use one to four request-file and archive pairs, with independent prompt lists per file. A reader must be authorized for every file it opens.
+
+```sh
+market-node audit-verify-many "$MODEL" a.json a.owp b.json b.owp > reports.json
+```
+
+The command returns an ordered JSON array. A failed proof or trailing byte in any file suppresses the entire output. Recheck individual pairs with `audit-verify` to isolate a failure. The coordinator shares a single packed matrix and checkpoint for the current projection. Each archive keeps its own challenge, sequence boundaries, distinct model states and EOF check. There is no combined proof or cross-file trust.
+
+On two pinned hbox CPUs, rechecking the three previously produced archives in the table above took 5.70, 5.67 and 5.38 seconds separately (16.75 seconds total) and 9.77 seconds together on both runs. Peak RSS for the joint runs stayed below 851,000 KiB. The four-request producer took 9.50 seconds and 850,424 KiB. The new producer emitted the same archive bytes and verification returned the same JSON. The loader now shares 111,247,360 bytes between the tied embedding and vocabulary head, and the packer writes directly into the final buffer. The registered plan still commits to both uses. These timings include other changes to the packer and arithmetic and are observations on shared hardware.
+
 For a source checkout, run the model-backed checks alongside the transfer gate. These tests need the registered weights and are skipped by the ordinary model-free suite. The transfer gate also forces a file-size error after the first complete frame and checks that the CLI leaves no output or temporary file. Rust callers of the streaming prover must stage their own output until it succeeds.
 
 ```sh
@@ -312,7 +334,7 @@ export DSIG_THREADS=2 RAYON_NUM_THREADS=2 DREGG_BONSAI_2B_GGUF="$MODEL"
 cargo test --profile dev --locked -j2 -p dreggference-node --lib -- \
   --ignored open_weight_matches_local_paid_prefill open_weight_valid_product_wrong_input \
   --test-threads=1
-scripts/check-market-audit "$MODEL" "$NEW_PRIVATE_DIR"
+cargo test --profile dev --locked -j2 -p dreggference-node --test market_audit -- --ignored --test-threads=1
 ```
 
 ## Comparing local weights with registered openings

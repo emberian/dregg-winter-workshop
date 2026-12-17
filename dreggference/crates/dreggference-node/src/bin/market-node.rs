@@ -17,7 +17,9 @@ Private registered inference and local D12 settlement. No live transactions.
 Open-weight prefill audit for trusted participants
   audit-prove MODEL REQUESTS_JSON NEW_ARCHIVE
   audit-verify MODEL REQUESTS_JSON ARCHIVE
-  audit-identity NEW_STATE
+  audit-verify-many MODEL REQUESTS_JSON ARCHIVE [REQUESTS_JSON ARCHIVE ...]
+  Verify 1–4 independent archives. Print the ordered JSON array only if all pass.
+  audit-identity READER_STATE
   audit-serve LISTEN_IP:PORT STATE ARCHIVE ALLOWLIST
   audit-fetch STATE PROVIDER PIN NEW_ARCHIVE
 

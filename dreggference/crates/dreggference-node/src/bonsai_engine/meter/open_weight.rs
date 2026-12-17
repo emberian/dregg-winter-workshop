@@ -148,10 +148,7 @@ impl<'a> Profile<'a> {
             .map_err(|e| e.to_string())
     }
 
-    fn read_projection(&self, i: usize, input: &mut impl Read) -> Result<Record, String> {
-        let proof = self.shapes[i]
-            .read_frame(input)
-            .map_err(|e| format!("read projection {i}: {e}"))?;
+    fn checkpoint(&self, i: usize) -> Result<WhirModelCheckpoint, String> {
         let packed = pack_stapled_weight(self.weights[i]).map_err(|e| e.to_string())?;
         // A field dot product must have a unique integer lift. Each scaled trit
         // contributes at most 511*|scale|, with 128 trits per group.
@@ -164,9 +161,26 @@ impl<'a> Profile<'a> {
                 return Err(format!("projection {i} exceeds centered field bounds"));
             }
         }
-        let buyer =
-            WhirModelCheckpoint::new(vec![packed]).map_err(|e| format!("checkpoint {i}: {e:?}"))?;
-        verify_batched_prefill_four_russians_open_weight(&mut self.transcript(i), &proof, &buyer)
+        WhirModelCheckpoint::new(vec![packed]).map_err(|e| format!("checkpoint {i}: {e:?}"))
+    }
+
+    fn read_projection(
+        &self,
+        i: usize,
+        input: &mut impl Read,
+        shared: &mut Option<WhirModelCheckpoint>,
+    ) -> Result<Record, String> {
+        let proof = self.shapes[i]
+            .read_frame(input)
+            .map_err(|e| format!("read projection {i}: {e}"))?;
+        // The runner advances all archives in projection order on the same
+        // immutable model. Only preparation is common. Every evaluation is
+        // still checked at this proof's own transcript challenge.
+        let buyer = match shared {
+            Some(checkpoint) => checkpoint,
+            None => shared.insert(self.checkpoint(i)?),
+        };
+        verify_batched_prefill_four_russians_open_weight(&mut self.transcript(i), &proof, buyer)
             .map_err(|e| format!("verify projection {i}: {e:?}"))?;
         let ActivationOpening::Opened { mut x, mut y } = proof.activations else {
             return Err("missing activation openings".into());
@@ -177,20 +191,111 @@ impl<'a> Profile<'a> {
         })
     }
 
-    /// Drive the normal portable forward once per independent sequence.
-    /// Zero-capacity channels suspend each one exactly at its next matrix.
-    /// The coordinator owns the only packed weight and the only OWP frame.
-    /// Dropping its ports on any failure releases all suspended forwards.
-    fn run(&self, mut mode: Mode<'_>) -> Result<Vec<Outcome>, String> {
-        std::thread::scope(|scope| {
-            let mut ports = Vec::with_capacity(self.prompts.len());
-            let mut jobs = Vec::with_capacity(self.prompts.len());
-            for prompt in self.prompts {
+    fn advance(
+        &self,
+        i: usize,
+        ports: &[Port],
+        mode: &mut Mode<'_>,
+        shared: &mut Option<WhirModelCheckpoint>,
+    ) -> Result<(), String> {
+        let w = self.weights[i];
+        let rows = if i == HEAD {
+            self.prompts.len()
+        } else {
+            self.total
+        };
+        let mut inputs = Vec::with_capacity(rows * w.k);
+        for port in ports {
+            let input = port
+                .input
+                .recv()
+                .map_err(|_| format!("forward stopped before projection {i}"))?;
+            inputs.extend(input);
+        }
+        let outputs = match mode {
+            Mode::Produce(writer) => {
+                let packed = pack_stapled_weight(w).map_err(|e| e.to_string())?;
+                // Absmax and dequantization operate on each row.
+                // Every request therefore retains its own row scales.
+                let p = stapled_projection(&packed, w, &inputs, rows, BITS)
+                    .map_err(|e| e.to_string())?;
+                if p.y_i128
+                    .iter()
+                    .any(|&v| i128::from(fp_to_centered_i64(fp_from_i128(v))) != v)
+                {
+                    return Err("projection exceeds centered field range".into());
+                }
+                let record = Record {
+                    x: p.x_i64.into_iter().map(fp_from_i64).collect(),
+                    y: p.y_i128.into_iter().map(fp_from_i128).collect(),
+                };
+                self.write_projection(i, packed, &record, *writer)?;
+                p.proved_out
+            }
+            Mode::Replay(reader) => {
+                let record = self.read_projection(i, reader, shared)?;
+                let qa = quantize_activations_absmax(&inputs, rows, w.k, BITS)
+                    .map_err(|e| e.to_string())?;
+                if !record
+                    .x
+                    .iter()
+                    .copied()
+                    .eq(qa.data.iter().map(|&v| fp_from_i64(i64::from(v))))
+                {
+                    return Err(format!("derived input mismatch at projection {i}"));
+                }
+                let y: Vec<i128> = record
+                    .y
+                    .iter()
+                    .map(|&v| i128::from(fp_to_centered_i64(v)))
+                    .collect();
+                stapled_dequantize_proved_output(&y, &qa.act_scales, rows, w.n, true).0
+            }
+        };
+        if outputs.len() != rows * w.n {
+            return Err("wrong projection output size".into());
+        }
+        let mut cursor = 0;
+        for (port, prompt) in ports.iter().zip(self.prompts) {
+            let n = if i == HEAD { 1 } else { prompt.len() };
+            let end = cursor + n * w.n;
+            port.output
+                .send(outputs[cursor..end].to_vec())
+                .map_err(|_| format!("forward stopped during projection {i}"))?;
+            cursor = end;
+        }
+
+        Ok(())
+    }
+}
+
+/// Drive one portable forward per sequence. A zero-capacity channel
+/// suspends it exactly at its next matrix. The coordinator owns at most
+/// one packed matrix and one proof frame, even for unrelated archives.
+/// Dropping all ports on error releases every suspended forward.
+fn run(
+    model: &PaidModel,
+    requests: &[&[Vec<u32>]],
+    modes: &mut [Mode<'_>],
+) -> Result<Vec<Vec<Outcome>>, String> {
+    if !(1..=4).contains(&requests.len()) || requests.len() != modes.len() {
+        return Err("expected one through four matching archives and prompt sets".into());
+    }
+    let profiles = requests
+        .iter()
+        .map(|p| Profile::new(model, p))
+        .collect::<Result<Vec<_>, _>>()?;
+    std::thread::scope(|scope| {
+        let mut groups = Vec::with_capacity(profiles.len());
+        for profile in &profiles {
+            let mut ports = Vec::with_capacity(profile.prompts.len());
+            let mut jobs = Vec::with_capacity(profile.prompts.len());
+            for prompt in profile.prompts {
                 let (x, input) = std::sync::mpsc::sync_channel(0);
                 let (output, y) = std::sync::mpsc::sync_channel(0);
                 ports.push(Port { input, output });
                 let backend = Backend {
-                    weights: &self.weights,
+                    weights: &profile.weights,
                     rows: prompt.len(),
                     index: 0,
                     x,
@@ -198,83 +303,30 @@ impl<'a> Profile<'a> {
                 };
                 jobs.push(
                     std::thread::Builder::new()
-                        .spawn_scoped(scope, move || execute(self.model, prompt, backend))
+                        .spawn_scoped(scope, move || execute(profile.model, prompt, backend))
                         .map_err(|e| e.to_string())?,
                 );
             }
-            for (i, w) in self.weights.iter().enumerate() {
-                let rows = if i == HEAD {
-                    self.prompts.len()
-                } else {
-                    self.total
-                };
-                let mut inputs = Vec::with_capacity(rows * w.k);
-                for port in &ports {
-                    let input = port
-                        .input
-                        .recv()
-                        .map_err(|_| format!("forward stopped before projection {i}"))?;
-                    inputs.extend(input);
-                }
-                let outputs = match &mut mode {
-                    Mode::Produce(writer) => {
-                        let packed = pack_stapled_weight(w).map_err(|e| e.to_string())?;
-                        // Absmax and dequantization operate on each row.
-                        // Every request therefore retains its own row scales.
-                        let p = stapled_projection(&packed, w, &inputs, rows, BITS)
-                            .map_err(|e| e.to_string())?;
-                        if p.y_i128
-                            .iter()
-                            .any(|&v| i128::from(fp_to_centered_i64(fp_from_i128(v))) != v)
-                        {
-                            return Err("projection exceeds centered field range".into());
-                        }
-                        let record = Record {
-                            x: p.x_i64.into_iter().map(fp_from_i64).collect(),
-                            y: p.y_i128.into_iter().map(fp_from_i128).collect(),
-                        };
-                        self.write_projection(i, packed, &record, *writer)?;
-                        p.proved_out
-                    }
-                    Mode::Replay(reader) => {
-                        let record = self.read_projection(i, reader)?;
-                        let qa = quantize_activations_absmax(&inputs, rows, w.k, BITS)
-                            .map_err(|e| e.to_string())?;
-                        if !record
-                            .x
-                            .iter()
-                            .copied()
-                            .eq(qa.data.iter().map(|&v| fp_from_i64(i64::from(v))))
-                        {
-                            return Err(format!("derived input mismatch at projection {i}"));
-                        }
-                        let y: Vec<i128> = record
-                            .y
-                            .iter()
-                            .map(|&v| i128::from(fp_to_centered_i64(v)))
-                            .collect();
-                        stapled_dequantize_proved_output(&y, &qa.act_scales, rows, w.n, true).0
-                    }
-                };
-                if outputs.len() != rows * w.n {
-                    return Err("wrong projection output size".into());
-                }
-                let mut cursor = 0;
-                for (port, prompt) in ports.iter().zip(self.prompts) {
-                    let n = if i == HEAD { 1 } else { prompt.len() };
-                    let end = cursor + n * w.n;
-                    port.output
-                        .send(outputs[cursor..end].to_vec())
-                        .map_err(|_| format!("forward stopped during projection {i}"))?;
-                    cursor = end;
-                }
+            groups.push((ports, jobs));
+        }
+        for i in 0..COUNT {
+            let mut shared = None;
+            for (j, (ports, _)) in groups.iter().enumerate() {
+                profiles[j]
+                    .advance(i, ports, &mut modes[j], &mut shared)
+                    .map_err(|e| format!("archive {}: {e}", j + 1))?;
             }
-            drop(ports);
-            jobs.into_iter()
-                .map(|job| job.join().map_err(|_| "prefill worker failed")?)
-                .collect()
-        })
-    }
+        }
+        groups
+            .into_iter()
+            .map(|(ports, jobs)| {
+                drop(ports);
+                jobs.into_iter()
+                    .map(|job| job.join().map_err(|_| "prefill worker failed")?)
+                    .collect()
+            })
+            .collect()
+    })
 }
 
 struct Record {
@@ -374,9 +426,9 @@ pub fn prove(
     prompts: &[Vec<u32>],
     mut out: impl Write,
 ) -> Result<Vec<Outcome>, String> {
-    let result = Profile::new(model, prompts)?.run(Mode::Produce(&mut out))?;
+    let mut result = run(model, &[prompts], &mut [Mode::Produce(&mut out)])?;
     out.flush().map_err(|e| e.to_string())?;
-    Ok(result)
+    Ok(result.remove(0))
 }
 
 /// Replay every transition without recomputing the matrix products.
@@ -386,16 +438,33 @@ pub fn verify(
     prompts: &[Vec<u32>],
     mut input: impl Read,
 ) -> Result<Vec<Outcome>, String> {
-    let result = Profile::new(model, prompts)?.run(Mode::Replay(&mut input))?;
-    let mut extra = Vec::new();
-    input
-        .take(1)
-        .read_to_end(&mut extra)
-        .map_err(|e| e.to_string())?;
-    if !extra.is_empty() {
-        return Err("trailing open-weight data".into());
+    Ok(verify_many(model, &[prompts], std::slice::from_mut(&mut input))?.remove(0))
+}
+
+/// Verify up to four independent archives against one registration. Each
+/// request list belongs to the input at the same index. No partial result
+/// is returned if a single frame or end of stream fails to verify.
+pub fn verify_many(
+    model: &PaidModel,
+    prompts: &[&[Vec<u32>]],
+    inputs: &mut [impl Read],
+) -> Result<Vec<Vec<Outcome>>, String> {
+    if !(1..=4).contains(&inputs.len()) || inputs.len() != prompts.len() {
+        return Err("expected one through four matching archives and prompt sets".into());
     }
-    Ok(result)
+    let mut modes: Vec<_> = inputs.iter_mut().map(|r| Mode::Replay(r)).collect();
+    let results = run(model, prompts, &mut modes)?;
+    for (j, input) in inputs.iter_mut().enumerate() {
+        let mut extra = Vec::new();
+        input
+            .take(1)
+            .read_to_end(&mut extra)
+            .map_err(|e| e.to_string())?;
+        if !extra.is_empty() {
+            return Err(format!("archive {}: trailing open-weight data", j + 1));
+        }
+    }
+    Ok(results)
 }
 
 #[cfg(test)]
@@ -441,7 +510,9 @@ mod tests {
             profile
                 .write_projection(0, pack_stapled_weight(w).unwrap(), &wrong, &mut bytes)
                 .unwrap();
-            profile.read_projection(0, &mut bytes.as_slice()).unwrap();
+            profile
+                .read_projection(0, &mut bytes.as_slice(), &mut None)
+                .unwrap();
             let err = verify(&model, &prompts, bytes.as_slice()).unwrap_err();
             assert!(
                 err.contains("derived input mismatch at projection 0"),

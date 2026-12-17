@@ -1,8 +1,7 @@
 //! Private, portable open-weight prefill audit. No sampled-token or payment authority.
+use super::audit_rpc::BLOCK;
 use super::{PaidModel, Result};
-use dreggference_node::{
-    bonsai_engine::meter::open_weight, paid_service::market_rpc::PROOF_CHUNK_BYTES as BLOCK,
-};
+use dreggference_node::bonsai_engine::meter::open_weight;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
@@ -77,11 +76,19 @@ impl Pin {
         super::audit_rpc::manifest_pin(self.bytes, std::mem::take(&mut self.hashes))
     }
 }
-struct Stream<'a, T> {
+struct Stream<T> {
     inner: T,
-    pin: &'a mut Pin,
+    pin: Pin,
 }
-impl<T: Write> Write for Stream<'_, T> {
+impl<T> Stream<T> {
+    fn new(inner: T) -> Self {
+        Self {
+            inner,
+            pin: Pin::default(),
+        }
+    }
+}
+impl<T: Write> Write for Stream<T> {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
         let n = self.inner.write(b)?;
         self.pin.update(&b[..n]);
@@ -91,7 +98,7 @@ impl<T: Write> Write for Stream<'_, T> {
         self.inner.flush()
     }
 }
-impl<T: Read> Read for Stream<'_, T> {
+impl<T: Read> Read for Stream<T> {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
         let n = self.inner.read(b)?;
         self.pin.update(&b[..n]);
@@ -102,50 +109,7 @@ fn id(bytes: impl AsRef<[u8]>) -> String {
     bs58::encode(bytes.as_ref()).into_string()
 }
 
-pub(super) fn run(args: &[String]) -> Result<()> {
-    let [action, model, input, path] = args else {
-        return Err("expected audit-prove or audit-verify MODEL REQUESTS_JSON ARCHIVE".into());
-    };
-    let requests = prompts(Path::new(input))?;
-    // The portable math worker pool has its own concurrency setting.
-    dark_3pc_core::par::set_num_threads(2);
-    let path = Path::new(path);
-    let mut pin = Pin::default();
-    let result = match action.as_str() {
-        "--audit-prove" => {
-            if path.try_exists()? {
-                return Err("audit archive already exists".into());
-            }
-            let parent = path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
-            let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-            let model = PaidModel::load(Path::new(model))?;
-            let result = open_weight::prove(
-                &model,
-                &requests,
-                Stream {
-                    inner: &mut tmp,
-                    pin: &mut pin,
-                },
-            )?;
-            tmp.as_file().sync_all()?;
-            tmp.persist_noclobber(path)?;
-            File::open(parent)?.sync_all()?;
-            result
-        }
-        "--audit-verify" => {
-            let archive = regular(path, true)?;
-            let model = PaidModel::load(Path::new(model))?;
-            let input = Stream {
-                inner: archive,
-                pin: &mut pin,
-            };
-            open_weight::verify(&model, &requests, input)?
-        }
-        _ => return Err("unknown audit operation".into()),
-    };
+fn report(mut pin: Pin, result: &[open_weight::Outcome]) -> serde_json::Value {
     let manifest = pin.manifest();
     let rows: Vec<_> = result
         .iter()
@@ -155,15 +119,97 @@ pub(super) fn run(args: &[String]) -> Result<()> {
                "argmax":r.argmax})
         })
         .collect();
-    println!(
-        "{}",
-        json!({
-            "profile":"OWP1", "model_plan":id(super::workshop::BONSAI_PLAN),
-            "pin": id(manifest), "archive_sha256":id(pin.digest.finalize()),"archive_bytes":pin.bytes,
-            "results":rows,
-        })
-    );
+    json!({
+        "profile":"OWP1", "model_plan":id(super::workshop::BONSAI_PLAN),
+        "pin": id(manifest), "archive_sha256":id(pin.digest.finalize()), "archive_bytes":pin.bytes,
+        "results":rows,
+    })
+}
+
+fn prove(model: &Path, input: &Path, path: &Path) -> Result<serde_json::Value> {
+    let requests = prompts(input)?;
+    if path.try_exists()? {
+        return Err("audit archive already exists".into());
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut output = Stream::new(tempfile::NamedTempFile::new_in(parent)?);
+    let model = PaidModel::load(model)?;
+    let result = open_weight::prove(&model, &requests, &mut output)?;
+    output.inner.as_file().sync_all()?;
+    output.inner.persist_noclobber(path)?;
+    File::open(parent)?.sync_all()?;
+    Ok(report(output.pin, &result))
+}
+
+fn pairs<'a>(action: &str, args: &'a [String]) -> Result<&'a [[String; 2]]> {
+    let (pairs, extra) = args.as_chunks::<2>();
+    match action {
+        "--audit-prove" | "--audit-verify" if pairs.len() == 1 && extra.is_empty() => Ok(pairs),
+        "--audit-verify-many" if (1..=4).contains(&pairs.len()) && extra.is_empty() => Ok(pairs),
+        "--audit-verify-many" => {
+            Err("expected MODEL and one to four REQUESTS_JSON ARCHIVE pairs".into())
+        }
+        _ => Err("expected audit-prove or audit-verify MODEL REQUESTS_JSON ARCHIVE".into()),
+    }
+}
+
+pub(super) fn run(args: &[String]) -> Result<()> {
+    let [action, model, files @ ..] = args else {
+        return Err("expected audit operation, MODEL and REQUESTS_JSON ARCHIVE pairs".into());
+    };
+    let pairs = pairs(action, files)?;
+    let model = Path::new(model);
+    // The portable math worker pool has its own concurrency setting.
+    dark_3pc_core::par::set_num_threads(2);
+    if action == "--audit-prove" {
+        let [input, path] = &pairs[0];
+        println!("{}", prove(model, Path::new(input), Path::new(path))?);
+        return Ok(());
+    }
+
+    let mut requests = Vec::with_capacity(pairs.len());
+    let mut streams = Vec::with_capacity(pairs.len());
+    for [input, path] in pairs {
+        requests.push(prompts(Path::new(input))?);
+        streams.push(Stream::new(regular(Path::new(path), true)?));
+    }
+    let batches: Vec<_> = requests.iter().map(Vec::as_slice).collect();
+    let model = PaidModel::load(model)?;
+    // Each file gets an independent pin. Publish only after all EOF checks.
+    let results = open_weight::verify_many(&model, &batches, &mut streams)?;
+    if results.len() != pairs.len() {
+        return Err("wrong number of verified archives".into());
+    }
+    let reports: Vec<_> = streams
+        .into_iter()
+        .zip(results)
+        .map(|(stream, result)| report(stream.pin, &result))
+        .collect();
+    if action == "--audit-verify-many" {
+        println!("{}", serde_json::Value::Array(reports));
+    } else {
+        println!("{}", reports[0]);
+    }
     Ok(())
+}
+
+#[test]
+fn bounded_archive_pairs_require_complete_arguments() {
+    let args: Vec<_> = (0..=10).map(|n| n.to_string()).collect();
+    for n in 0..=args.len() {
+        let files = &args[..n];
+        assert_eq!(
+            pairs("--audit-verify-many", files).is_ok(),
+            matches!(n, 2 | 4 | 6 | 8)
+        );
+        for action in ["--audit-prove", "--audit-verify"] {
+            assert_eq!(pairs(action, files).is_ok(), n == 2);
+        }
+    }
+    assert!(pairs("--unknown", &args[..2]).is_err());
 }
 
 #[test]
