@@ -50,10 +50,11 @@ def PermStep (sponge : List (BitVec 64) → Prop) (inp out : List (BitVec 64)) :
   ∃ r, sponge (inp ++ r) ∧ out = (List.range 25).map fun i => r.getD i 0#64
 
 /-- The calls `calls` replayed from state `st`, with `aOff` words of `A`
-absorbed and `sCnt` calls drawn from so far. -/
+absorbed and `sCnt` calls drawn from so far; after the last call the 25 words
+of `Q` that follow the drawn words are the state. -/
 def ReplaysFrom (sponge : List (BitVec 64) → Prop) (A Q : Nat → BitVec 64) :
     List (Nat × Bool) → List (BitVec 64) → Nat → Nat → Prop
-  | [], _, _, _ => True
+  | [], st, _, sCnt => ∀ i < 25, Q (17 * sCnt + i) = st.getD i 0#64
   | (len, sq) :: rest, st, aOff, sCnt =>
     ∃ st', PermStep sponge (padBlock st (fun i => A (aOff + i)) len) st' ∧
       (sq = true → ∀ i < 17, Q (17 * sCnt + i) = st'.getD i 0#64) ∧
@@ -64,11 +65,13 @@ of the drawn-from calls of the duplex run that starts from the zero state and
 absorbs `A` under the schedule `calls` (block length, drawn from): call `k`
 absorbs the next `len` words of `A` into the state as `padBlock` does and
 permutes it (`PermStep`); if it is drawn from, the next 17 words of `Q` are the
-first 17 words of the new state.
+first 17 words of the new state. After the last call, the 25 words of `Q` that
+follow the drawn words are the final state, the state a verifier that resumes
+the duplex starts from.
 
 When `sponge` is functional (`permStep_unique`) every state of the run is
 determined by `A` and `calls`, so `Q` is determined on the words the schedule
-draws. -/
+draws and on the 25 words after them. -/
 def Replays (sponge : List (BitVec 64) → Prop) (calls : List (Nat × Bool)) (A Q : Nat → BitVec 64) : Prop :=
   ReplaysFrom sponge A Q calls (List.replicate 25 0#64) 0 0
 
@@ -160,6 +163,14 @@ def preOps (regionId : Nat) (tbl : List (List (BitVec 64))) : List SOp :=
 /-- The carried inputs of the adjacent call. -/
 def nextIds : List Nat := (List.range 25).map (229 + ·) ++ [348, 353, 29, 30]
 
+/-- The carried inputs of the hand-off to `finishSrc`: the new state and the
+drawn stream's pointer. -/
+def finIds : List Nat := (List.range 25).map (229 + ·) ++ [30]
+
+/-- The hand-off: enabled when no call follows (`354`), to the region after
+the chain's (`355`), with the new state (`356` is its reply). -/
+def finOps : List SOp := [.not 351, .add 35 31, .call 354 355 350 1 finIds false]
+
 open Lean Elab Tactic Meta in
 /-- Close `lhs = rhs` with `Eq.refl lhs`, leaving the conversion check to the kernel. -/
 elab "kernel_rfl" : tactic => do
@@ -185,10 +196,10 @@ theorem eq_of_blank (a b : List SOp) (h : blank a = blank b) (h4 : a[4]? = b[4]?
     · simpa [Ne.symm hi4, Ne.symm hi5] using this
 
 /-- **The region's operations.** `replaySrc`'s operation list, as its builder
-produces it, is `preOps`, the adjacent call and the return mux. -/
+produces it, is `preOps`, the hand-off, the adjacent call and the return mux. -/
 theorem replaySrc_ops (regionId : Nat) (calls : List (Nat × Bool)) :
     (replaySrc regionId calls).ops =
-      preOps regionId (calls.map callRow) ++ [.call 351 35 350 1 nextIds true, .mux 351 354 348] := by
+      (preOps regionId (calls.map callRow) ++ finOps) ++ [.call 351 35 350 1 nextIds true, .mux 351 357 348] := by
   unfold replaySrc
   rw [regionC_ops]
   apply eq_of_blank
@@ -210,7 +221,7 @@ theorem regionC_cost (regionId : Nat) (name : String) (cost ncarry : Nat) (body 
   dsimp only
   split <;> rfl
 
-theorem replaySrc_ret (regionId : Nat) (calls : List (Nat × Bool)) : (replaySrc regionId calls).ret = 355 := by
+theorem replaySrc_ret (regionId : Nat) (calls : List (Nat × Bool)) : (replaySrc regionId calls).ret = 358 := by
   unfold replaySrc
   rw [regionC_ret]
   kernel_rfl
@@ -909,7 +920,8 @@ theorem row_values (regionId : Nat) (calls : List (Nat × Bool)) (k aOff sCnt : 
       w 351 = maskOf (decide (k + 1 < calls.length)) ∧
       w 348 = BitVec.ofNat 64 (aOff + calls[k].1) ∧
       nextIds.map w = (List.range 25).map (fun i => w (229 + i)) ++
-        [BitVec.ofNat 64 (aOff + calls[k].1), BitVec.ofNat 64 (sCnt + if calls[k].2 then 1 else 0), pAbs, pSq] := by
+        [BitVec.ofNat 64 (aOff + calls[k].1), BitVec.ofNat 64 (sCnt + if calls[k].2 then 1 else 0), pAbs, pSq] ∧
+      w 31 = 1#64 := by
   obtain ⟨S1, S2, S3, S4, S5, S6, S7, S8, S9⟩ := pre_split heap sponge L w regionId _ h
   obtain ⟨h31, h33, h34, h35, h38, h39, h40, h42⟩ := head_sat heap sponge L w regionId calls k hk hn h16 h0 S1
   have wc : ∀ {x y : Nat}, x = y → w x = w y := fun h => h ▸ rfl
@@ -942,7 +954,7 @@ theorem row_values (regionId : Nat) (calls : List (Nat × Bool)) (k aOff sCnt : 
           BitVec.zero_xor, ite_eq_left rfl]
       · rw [ite_eq_right hi16, ite_eq_right he, hst i (by omega), ite_eq_right (by omega : ¬ i < calls[k].1),
           ite_eq_right (by omega : ¬ i = calls[k].1), ite_eq_right he, BitVec.xor_zero, BitVec.xor_zero, BitVec.xor_zero]
-  refine ⟨⟨rr, hperm ▸ hsp, List.map_congr_left fun i hi => hout i (List.mem_range.mp hi)⟩, ?_, h35, ?_, ?_, ?_, ?_⟩
+  refine ⟨⟨rr, hperm ▸ hsp, List.map_congr_left fun i hi => hout i (List.mem_range.mp hi)⟩, ?_, h35, ?_, ?_, ?_, ?_, h31⟩
   · intro hsq1 i hi
     have hen : (w 40).getLsbD 0 = true := by rw [h40, hsq1, maskOf_bit]
     have hd := dyn_sat heap sponge L w 40 257 258 17 (by decide) (by decide) (by decide) hen S7 i hi
@@ -969,6 +981,39 @@ theorem outsSum_preOps_total (regionId : Nat) (tbl : List (List (BitVec 64))) :
     outsSum (preOps regionId tbl) = 323 := by
   kernel_rfl
 
+theorem preFin_simple (regionId : Nat) (tbl : List (List (BitVec 64))) :
+    (preOps regionId tbl ++ finOps).all simple = true := by
+  rw [List.all_append, preOps_simple]
+  rfl
+
+theorem outsSum_preFin (regionId : Nat) (tbl : List (List (BitVec 64))) :
+    outsSum (preOps regionId tbl ++ finOps) = 326 := by
+  rw [outsSum_append, outsSum_preOps_total]
+  rfl
+
+theorem outs_not' (a : Nat) : (SOp.not a).outs = 1 := rfl
+theorem outs_call (c k a0 a1 : Nat) (cs : List Nat) (adj : Bool) : (SOp.call c k a0 a1 cs adj).outs = 1 := rfl
+
+/-- **The hand-off's equations.** On the last row (`351` clear) the log holds a
+call of the region after the chain's on the new state and the drawn stream's
+pointer, whose reply has status `0`. -/
+theorem fin_sat (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop)
+    (L : List (Query × Reply)) (w : Nat → BitVec 64) (h : OpsSat heap sponge L w 354 finOps)
+    (h351 : (w 351).getLsbD 0 = false) :
+    ∃ f rep, (Query.call (w 35 + w 31) (w 350) (w 1) f
+      ((List.range 25).map (fun i => w (229 + i)) ++ [w 30]), rep) ∈ L ∧ rep.getD 2 0#64 = 0#64 := by
+  simp only [finOps, OpsSat, OpSat, outs_not', outs_add, Nat.reduceAdd, Nat.reduceLT, true_implies] at h
+  obtain ⟨h354, h355, h356, -⟩ := h
+  have hb : (w 354).getLsbD 0 = true := by
+    rw [h354, BitVec.getLsbD_not, h351]
+    rfl
+  obtain ⟨f, rep, hmem, hst, -⟩ := h356 (fun i hi => by
+    simp only [finIds, List.mem_append, List.mem_map, List.mem_range, List.mem_singleton] at hi
+    omega) hb
+  refine ⟨f, rep, ?_, hst⟩
+  rw [h355] at hmem
+  simpa only [finIds, List.map_append, List.map_map, List.map_cons, List.map_nil, Function.comp_def] using hmem
+
 theorem callOp_false (k a0 a1 : BitVec 64) (cs : List (BitVec 64)) (es : ESt) :
     callOp false k a0 a1 cs es = es.pushAll [0#64] := rfl
 
@@ -988,7 +1033,7 @@ theorem append_getD_ge (st tl : List (BitVec 64)) (i : Nat) :
 /-- A region whose operations end in the adjacent call and the return mux:
 its outcome from the state after the other operations. -/
 theorem evalSrc_callMux (src : SemSrc) (pre : List SOp)
-    (hops : src.ops = pre ++ [.call 351 35 350 1 nextIds true, .mux 351 354 348]) (hret : src.ret = 355)
+    (hops : src.ops = pre ++ [.call 351 35 350 1 nextIds true, .mux 351 357 348]) (hret : src.ret = 358)
     (a0 a1 fuelIn : BitVec 64) (cs : List (BitVec 64)) (rs : List Reply) :
     (evalSrc src a0 a1 fuelIn cs rs).status =
         (callOp ((pre.foldl estepX (einit src a0 a1 fuelIn cs rs, [])).1.runs
@@ -1015,15 +1060,15 @@ theorem evalSrc_callMux (src : SemSrc) (pre : List SOp)
           (nextIds.map (pre.foldl estepX (einit src a0 a1 fuelIn cs rs, [])).1.v)
           (pre.foldl estepX (einit src a0 a1 fuelIn cs rs, [])).1
         if e2.status = 0#64 then
-          (e2.pushAll [if (e2.v 351).getLsbD 0 then e2.v 354 else e2.v 348]).v 355 else 0#64) := by
+          (e2.pushAll [if (e2.v 351).getLsbD 0 then e2.v 357 else e2.v 348]).v 358 else 0#64) := by
   unfold evalSrc
   rw [hops, hret, List.foldl_append]
   exact ⟨rfl, rfl, rfl⟩
 
-theorem ret_of_push (E0 : ESt) (x : BitVec 64) (hl : E0.vals.length = 354) (hb : (E0.v 351).getLsbD 0 = true) :
-    ((E0.pushAll [x]).pushAll [if ((E0.pushAll [x]).v 351).getLsbD 0 then (E0.pushAll [x]).v 354
-      else (E0.pushAll [x]).v 348]).v 355 = x := by
-  have hl' : (E0.pushAll [x]).vals.length = 355 := by rw [pushAll_vals, List.length_append, hl]; rfl
+theorem ret_of_push (E0 : ESt) (x : BitVec 64) (hl : E0.vals.length = 357) (hb : (E0.v 351).getLsbD 0 = true) :
+    ((E0.pushAll [x]).pushAll [if ((E0.pushAll [x]).v 351).getLsbD 0 then (E0.pushAll [x]).v 357
+      else (E0.pushAll [x]).v 348]).v 358 = x := by
+  have hl' : (E0.pushAll [x]).vals.length = 358 := by rw [pushAll_vals, List.length_append, hl]; rfl
   rw [← hl', v_pushAll_len, v_pushAll_old E0 [x] 351 (by rw [hl]; decide), hb, ite_eq_left rfl, ← hl, v_pushAll_len]
   rfl
 
@@ -1031,9 +1076,11 @@ theorem ret_of_push (E0 : ESt) (x : BitVec 64) (hl : E0.vals.length = 354) (hb :
 `k` with state `st`, absorbed offset `aOff` and drawn-from count `sCnt`,
 permutes the padded block of call `k`; if the call is drawn from, the drawn
 stream's next 17 words are the new rate words; if a call follows, the row's
-single logged call is a record of the region at index `k + 1` with the new
-state and counters, status `0` and the row's return value; otherwise the row
-returns the absorbed offset after the call. -/
+adjacent call is a record of the region at index `k + 1` with the new state
+and counters, status `0` and the row's return value; otherwise the row returns
+the absorbed offset after the call and its hand-off is a record of the region
+`regionId + 1` on the new state and the drawn stream's pointer, with status
+`0`. -/
 theorem row_sound (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop)
     (regionId : Nat) (calls : List (Nat × Bool))
     (hsrc : ∀ src ∈ b.srcs, BitVec.ofNat 64 src.regionId = BitVec.ofNat 64 regionId → src = replaySrc regionId calls)
@@ -1052,29 +1099,34 @@ theorem row_sound (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) (s
           r'.carry = st' ++ [BitVec.ofNat 64 (aOff + calls[k].1),
             BitVec.ofNat 64 (sCnt + if calls[k].2 then 1 else 0), pAbs, pSq] ∧
           r'.status = 0#64 ∧ r'.ret = r.ret) ∧
-      (¬ k + 1 < calls.length → r.ret = BitVec.ofNat 64 (aOff + calls[k].1)) := by
+      (¬ k + 1 < calls.length → r.ret = BitVec.ofNat 64 (aOff + calls[k].1) ∧
+        ∃ r' ∈ rcalls, r'.region = BitVec.ofNat 64 (regionId + 1) ∧ r'.carry = st' ++ [pSq] ∧
+          r'.status = 0#64) := by
   obtain ⟨src, hmem, hid, hcl, rs, hret, -, hst0, hcalls, hlog⟩ := hruns
   have hsrc' := hsrc src hmem (hid.trans hreg)
-  have hops : src.ops = preOps regionId (calls.map callRow) ++ [.call 351 35 350 1 nextIds true, .mux 351 354 348] := by
+  have hops : src.ops = (preOps regionId (calls.map callRow) ++ finOps) ++
+      [.call 351 35 350 1 nextIds true, .mux 351 357 348] := by
     rw [hsrc', replaySrc_ops]
-  have hret355 : src.ret = 355 := by rw [hsrc', replaySrc_ret]
+  have hret358 : src.ret = 358 := by rw [hsrc', replaySrc_ret]
   rw [hsrc', replaySrc_ncarry] at hcl
-  obtain ⟨eS, eL, eR⟩ := evalSrc_callMux src _ hops hret355 r.arg0 r.arg1 r.fuelIn r.carry rs
+  obtain ⟨eS, eL, eR⟩ := evalSrc_callMux src _ hops hret358 r.arg0 r.arg1 r.fuelIn r.carry rs
   rw [eS] at hst0
   rw [eL] at hcalls hlog
   rw [eR] at hret
   obtain ⟨R2, Rlen, Rold, -, Rcond⟩ :=
-    run_sat heap sponge (preOps regionId (calls.map callRow)) (preOps_simple _ _) (einit src r.arg0 r.arg1 r.fuelIn r.carry rs) []
+    run_sat heap sponge (preOps regionId (calls.map callRow) ++ finOps) (preFin_simple _ _)
+      (einit src r.arg0 r.arg1 r.fuelIn r.carry rs) []
   have hl0 : (einit src r.arg0 r.arg1 r.fuelIn r.carry rs).vals.length = 31 := by
     show ([r.arg0, r.arg1] ++ r.carry).length = 31
     rw [List.length_append, hcl]; rfl
   have hv0 : ∀ i, (einit src r.arg0 r.arg1 r.fuelIn r.carry rs).v i = ([r.arg0, r.arg1] ++ r.carry).getD i 0#64 :=
     fun _ => rfl
-  generalize (preOps regionId (calls.map callRow)).foldl estepX (einit src r.arg0 r.arg1 r.fuelIn r.carry rs, []) = p1
+  generalize (preOps regionId (calls.map callRow) ++ finOps).foldl estepX
+      (einit src r.arg0 r.arg1 r.fuelIn r.carry rs, []) = p1
     at R2 Rlen Rold Rcond hret hst0 hcalls hlog
   obtain ⟨e1, xs1⟩ := p1
   dsimp only at R2 Rlen Rold Rcond hret hst0 hcalls hlog
-  have hlen1 : e1.vals.length = 354 := by rw [Rlen, hl0, outsSum_preOps_total]
+  have hlen1 : e1.vals.length = 357 := by rw [Rlen, hl0, outsSum_preFin]
   have hv : ∀ i < 31, e1.v i = ([r.arg0, r.arg1] ++ r.carry).getD i 0#64 := fun i hi => by
     rw [Rold i (by rw [hl0]; exact hi), hv0]
   have hw0 : e1.v 0 = BitVec.ofNat 64 k := by rw [hv 0 (by decide), ← harg0]; rfl
@@ -1092,9 +1144,13 @@ theorem row_sound (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) (s
   have w28 : e1.v 28 = BitVec.ofNat 64 sCnt := htl 1 (by decide)
   have w29 : e1.v 29 = pAbs := htl 2 (by decide)
   have w30 : e1.v 30 = pSq := htl 3 (by decide)
+  have sat_of := fun (hs : e1.status = 0#64) (hl : ∀ q ∈ e1.log, ReplyOk heap sponge q) => by
+    have h := (Rcond hs hl).2.2
+    rw [hl0, opsSat_append, outsSum_preOps_total] at h
+    exact h
   have vals_of := fun (hs : e1.status = 0#64) (hl : ∀ q ∈ e1.log, ReplyOk heap sponge q) =>
     row_values heap sponge e1.log e1.v regionId calls k aOff sCnt st pAbs pSq hk hn h16 habs hsq hw0 hw1 hwst w27 w28 w29
-      w30 (hl0 ▸ (Rcond hs hl).2.2)
+      w30 (sat_of hs hl).1
   have hst'len : ((List.range 25).map fun i => e1.v (229 + i)).length = 25 := by
     rw [List.length_map, List.length_range]
   have hst'get : ∀ i < 25, ((List.range 25).map fun i => e1.v (229 + i)).getD i 0#64 = e1.v (229 + i) :=
@@ -1106,28 +1162,37 @@ theorem row_sound (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) (s
   cases hen : e1.runs (e1.v 351)
   · rw [hen, callOp_false] at hst0 hcalls hlog hret
     rw [pushAll_status] at hst0 hret
-    rw [pushAll_log] at hlog
+    rw [pushAll_log] at hlog hcalls
     have hs : e1.status = 0#64 := hst0.trans hstatus
-    obtain ⟨hP, hD, -, -, h351, h348, -⟩ := vals_of hs hlog
+    obtain ⟨hP, hD, h35, -, h351, h348, -, h31⟩ := vals_of hs hlog
     have hb : ¬ k + 1 < calls.length := by
       intro hlt
       rw [hmore hs h351, decide_eq_true hlt] at hen
       exact Bool.noConfusion hen
-    refine ⟨_, hst'len, hP, fun hq i hi => by rw [hst'get i (by omega)]; exact hD hq i hi,
-      fun h => absurd h hb, fun _ => ?_⟩
-    have hE : (e1.pushAll [0#64]).vals.length = 355 := by
-      rw [pushAll_vals, List.length_append, hlen1]; rfl
-    rw [← hret, ite_eq_left hs, ← hE, v_pushAll_len, v_pushAll_old e1 [0#64] 351 (by rw [hlen1]; decide),
-      v_pushAll_old e1 [0#64] 348 (by rw [hlen1]; decide)]
     have hbit : (e1.v 351).getLsbD 0 = false := by
       rw [h351, maskOf_bit, decide_eq_false hb]
-    rw [hbit]
-    exact h348
+    refine ⟨_, hst'len, hP, fun hq i hi => by rw [hst'get i (by omega)]; exact hD hq i hi,
+      fun h => absurd h hb, fun _ => ⟨?_, ?_⟩⟩
+    · have hE : (e1.pushAll [0#64]).vals.length = 358 := by
+        rw [pushAll_vals, List.length_append, hlen1]; rfl
+      rw [← hret, ite_eq_left hs, ← hE, v_pushAll_len, v_pushAll_old e1 [0#64] 351 (by rw [hlen1]; decide),
+        v_pushAll_old e1 [0#64] 348 (by rw [hlen1]; decide)]
+      rw [hbit]
+      exact h348
+    · obtain ⟨f, rep, hmem', hst2⟩ := fin_sat heap sponge e1.log e1.v (sat_of hs hlog).2 hbit
+      refine ⟨⟨e1.v 35 + e1.v 31, e1.v 350, e1.v 1, f, rep.getD 0 0#64, rep.getD 1 0#64, rep.getD 2 0#64,
+        (List.range 25).map (fun i => e1.v (229 + i)) ++ [e1.v 30]⟩, ?_, ?_, ?_, hst2⟩
+      · rw [← hcalls]
+        exact List.mem_filterMap.mpr ⟨_, hmem', rfl⟩
+      · show e1.v 35 + e1.v 31 = _
+        rw [h35, h31, BitVec.ofNat_add]
+      · show _ ++ [e1.v 30] = _
+        rw [w30]
   · rw [hen, callOp_true] at hst0 hcalls hlog hret
     rw [ESt.runs, Bool.and_eq_true, decide_eq_true_eq] at hen
     obtain ⟨hs, hbit⟩ := hen
     have hlog1 : ∀ q ∈ e1.log, ReplyOk heap sponge q := fun q hq => hlog q (List.mem_append_left _ hq)
-    obtain ⟨hP, hD, h35, h350, h351, -, hnext⟩ := vals_of hs hlog1
+    obtain ⟨hP, hD, h35, h350, h351, -, hnext, -⟩ := vals_of hs hlog1
     have hlt : k + 1 < calls.length := by
       rw [h351, maskOf_bit, decide_eq_true_eq] at hbit
       exact hbit
@@ -1144,7 +1209,144 @@ theorem row_sound (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) (s
     rw [ite_eq_left hst2]
     exact (ret_of_push _ _ hlen1 hbit).symm
 
+/-! ## The hand-off region -/
 
+theorem finishSrc_ops (regionId off : Nat) : (finishSrc regionId off).ops = finishOps off := by
+  unfold finishSrc
+  rw [regionC_ops]
+  show ((finishOps off).reverse ++ []).reverse = _
+  rw [List.append_nil, List.reverse_reverse]
+
+theorem finishSrc_ncarry (regionId off : Nat) : (finishSrc regionId off).ncarry = 26 := regionC_ncarry ..
+
+theorem finishSrc_regionId (regionId off : Nat) : (finishSrc regionId off).regionId = regionId :=
+  regionC_regionId ..
+
+theorem finishOps_simple (off : Nat) : (finishOps off).all simple = true := by
+  simp [finishOps, simple, List.all_flatMap]
+
+section Sat
+
+variable (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop) (L : List (Query × Reply))
+  (w : Nat → BitVec 64)
+
+/-- **The hand-off's check.** From the equations of `finishOps off`: carried
+word `j` is word `off + j` of the stream at the cell pointer in value `27`. -/
+theorem finish_sat (off : Nat) (h : OpsSat heap sponge L w 28 (finishOps off)) :
+    ∀ j < 25, w (2 + j) = if (off + j) % 2 = 0 then (heap (w 27 + BitVec.ofNat 64 ((off + j) / 2))).1
+      else (heap (w 27 + BitVec.ofNat 64 ((off + j) / 2))).2 := by
+  have wc : ∀ {x y : Nat}, x = y → w x = w y := fun h => h ▸ rfl
+  have hc4 : ∀ i, outsSum ([.const (BitVec.ofNat 64 (off / 2 + i)), .add 27 (29 + 4 * i), .consRead 28 (30 + 4 * i)] :
+      List SOp) = 4 := fun _ => rfl
+  have hx1 : ∀ j, outsSum [SOp.xor (finWord (off % 2 + j)) (2 + j)] = 1 := fun _ => rfl
+  have ho1 : ∀ j, outsSum [SOp.or (106 + j) (81 + j)] = 1 := fun _ => rfl
+  unfold finishOps at h
+  simp only [opsSat_append, outsSum_append, opsSat_flatMap heap sponge L w _ 4 hc4,
+    opsSat_flatMap heap sponge L w _ 1 hx1, opsSat_flatMap heap sponge L w _ 1 ho1, outsSum_flatMap _ 4 hc4,
+    outsSum_flatMap _ 1 hx1, outsSum_flatMap _ 1 ho1, outsSum, outs_const, Nat.reduceAdd, Nat.reduceMul] at h
+  obtain ⟨⟨⟨⟨⟨h28, hcells⟩, hxs⟩, h106⟩, hors⟩, htail⟩ := h
+  simp only [OpsSat, OpSat, outsSum, outs_const, outs_or, outs_xor, outs_neZero, outs_trap, Nat.reduceAdd,
+    Nat.reduceMul, Nat.reduceLT, true_implies, Nat.one_mul] at h28 hxs h106 hors htail
+  obtain ⟨h132, htrap, -⟩ := htail
+  have h131 : w 131 = 0#64 := by
+    have := htrap
+    rw [h132, maskOf_bit, decide_eq_false_iff_not, Decidable.not_not] at this
+    exact this
+  have hor' : ∀ j < 25, w (107 + j) = w (106 + j) ||| w (81 + j) := fun j hj => by
+    have := (hors j hj).1 (by omega) (by omega)
+    rwa [wc (show 107 + j = 106 + 1 + j by omega)]
+  have chain : ∀ m < 25, w (107 + m) = 0#64 → ∀ i ≤ m, w (81 + i) = 0#64 := by
+    intro m
+    induction m with
+    | zero =>
+      intro _ h0 i hi
+      rw [show i = 0 by omega]
+      rw [hor' 0 (by decide)] at h0
+      exact (BitVec.or_eq_zero_iff.mp h0).2
+    | succ m ih =>
+      intro hm h0 i hi
+      rw [hor' (m + 1) hm, wc (show 106 + (m + 1) = 107 + m by omega)] at h0
+      obtain ⟨ha, hb⟩ := BitVec.or_eq_zero_iff.mp h0
+      rcases Nat.lt_or_ge i (m + 1) with hi' | hi'
+      · exact ih (by omega) ha i (by omega)
+      · rw [show i = m + 1 by omega, show 81 + (m + 1) = 81 + (m + 1) by omega]
+        exact hb
+  have hcell : ∀ m < 26, w (finWord m) = if m % 2 = 0 then (heap (w 27 + BitVec.ofNat 64 (off / 2 + m / 2))).1
+      else (heap (w 27 + BitVec.ofNat 64 (off / 2 + m / 2))).2 := by
+    intro m hm
+    have hc := hcells (m / 2) (by omega)
+    simp only [OpsSat, OpSat, outs_const, outs_add] at hc
+    obtain ⟨hk, hadd, hrd, -⟩ := hc
+    have hptr : w (30 + 4 * (m / 2)) = w 27 + BitVec.ofNat 64 (off / 2 + m / 2) := by
+      rw [wc (show 30 + 4 * (m / 2) = 29 + 4 * (m / 2) + 1 by omega), hadd (by omega) (by omega), hk]
+    have hrd' := hrd (by omega) (by omega) (by rw [h28.1]; decide)
+    rw [hptr] at hrd'
+    unfold finWord
+    rcases Nat.mod_two_eq_zero_or_one m with hp | hp
+    · rw [ite_eq_left hp, hp, Nat.add_zero, wc (show 31 + 4 * (m / 2) = 29 + 4 * (m / 2) + 1 + 1 by omega)]
+      exact hrd'.1
+    · rw [ite_eq_right (by omega), hp, wc (show 31 + 4 * (m / 2) + 1 = 29 + 4 * (m / 2) + 1 + 1 + 1 by omega)]
+      exact hrd'.2
+  intro j hj
+  have hz := chain 24 (by decide) (by rw [wc (show 107 + 24 = 131 by rfl)]; exact h131) j (by omega)
+  have hx := (hxs j hj).1 (by unfold finWord; omega) (by omega)
+  rw [wc (show 81 + j = 81 + j by rfl)] at hx
+  rw [hx] at hz
+  have heq := BitVec.xor_eq_zero_iff.mp hz
+  rw [← heq, hcell (off % 2 + j) (by omega), show (off + j) / 2 = off / 2 + (off % 2 + j) / 2 by omega]
+  rcases Nat.mod_two_eq_zero_or_one (off % 2 + j) with hp | hp
+  · rw [ite_eq_left hp, ite_eq_left (show (off + j) % 2 = 0 by omega)]
+  · rw [ite_eq_right (by omega), ite_eq_right (show ¬ (off + j) % 2 = 0 by omega)]
+
+end Sat
+
+/-- **The hand-off.** A record of `finishSrc fid off` that runs with status
+`0`, carrying a 25-word state and a cell pointer `pSq`, states that words
+`off .. off + 24` of the stream at `pSq` are the state. -/
+theorem finish_sound (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop)
+    (fid off : Nat)
+    (hsrc : ∀ src ∈ b.srcs, BitVec.ofNat 64 src.regionId = BitVec.ofNat 64 fid → src = finishSrc fid off)
+    (r : SRec) (rcalls : List SRec) (hruns : Runs b heap sponge r rcalls) (hreg : r.region = BitVec.ofNat 64 fid)
+    (st : List (BitVec 64)) (hst : st.length = 25) (pSq : BitVec 64) (hcarry : r.carry = st ++ [pSq])
+    (hstatus : r.status = 0#64) :
+    ∀ j < 25, heapStream heap pSq (off + j) = st.getD j 0#64 := by
+  obtain ⟨src, hmem, hid, hcl, rs, -, -, hst0, -, hlog⟩ := hruns
+  have hsrc' := hsrc src hmem (hid.trans hreg)
+  have hops : src.ops = finishOps off := by rw [hsrc', finishSrc_ops]
+  rw [hsrc', finishSrc_ncarry] at hcl
+  have eS : (evalSrc src r.arg0 r.arg1 r.fuelIn r.carry rs).status =
+      (src.ops.foldl estepX (einit src r.arg0 r.arg1 r.fuelIn r.carry rs, [])).1.status := rfl
+  have eL : (evalSrc src r.arg0 r.arg1 r.fuelIn r.carry rs).log =
+      (src.ops.foldl estepX (einit src r.arg0 r.arg1 r.fuelIn r.carry rs, [])).1.log := rfl
+  rw [eS, hops] at hst0
+  rw [eL, hops] at hlog
+  obtain ⟨-, -, Rold, -, Rcond⟩ := run_sat heap sponge (finishOps off) (finishOps_simple off)
+    (einit src r.arg0 r.arg1 r.fuelIn r.carry rs) []
+  have hl0 : (einit src r.arg0 r.arg1 r.fuelIn r.carry rs).vals.length = 28 := by
+    show ([r.arg0, r.arg1] ++ r.carry).length = 28
+    rw [List.length_append, hcl]; rfl
+  generalize (finishOps off).foldl estepX (einit src r.arg0 r.arg1 r.fuelIn r.carry rs, []) = p
+    at Rold Rcond hst0 hlog
+  obtain ⟨e, xs⟩ := p
+  dsimp only at Rold Rcond hst0 hlog
+  have hsat := (Rcond (hst0.trans hstatus) hlog).2.2
+  rw [hl0] at hsat
+  have hv : ∀ i < 28, e.v i = ([r.arg0, r.arg1] ++ r.carry).getD i 0#64 := fun i hi => by
+    rw [Rold i (by rw [hl0]; exact hi)]; rfl
+  have hwst : ∀ j < 25, e.v (2 + j) = st.getD j 0#64 := fun j hj => by
+    rw [hv (2 + j) (by omega), hcarry]
+    simp only [List.getD_eq_getElem?_getD, List.cons_append, List.nil_append, show 2 + j = j + 1 + 1 by omega,
+      List.getElem?_cons_succ, List.getElem?_append_left (show j < st.length by omega)]
+  have h27 : e.v 27 = pSq := by
+    rw [hv 27 (by decide), hcarry]
+    simp only [List.getD_eq_getElem?_getD, List.cons_append, List.nil_append, show 27 = 25 + 1 + 1 by rfl,
+      List.getElem?_cons_succ, List.getElem?_append_right (show st.length ≤ 25 by omega), hst, Nat.sub_self]
+    rfl
+  intro j hj
+  have := finish_sat heap sponge e.log e.v off hsat j hj
+  rw [hwst j hj, h27] at this
+  rw [this]
+  rfl
 
 /-! ## The chain -/
 
@@ -1170,10 +1372,13 @@ theorem drop_cons_facts (calls rest : List (Nat × Bool)) (k : Nat) (c : Nat × 
 /-- **The chain from row `k`.** A record of the replay region that derives in
 the book's semantics with status `0`, at call index `k` with state `st`,
 absorbed offset `aOff` and drawn-from count `sCnt`, replays the calls from `k`
-on and returns the absorbed offset after the last call. -/
+on, hands the final state to the region after the chain's, and returns the
+absorbed offset after the last call. -/
 theorem chain_sound (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop)
     (regionId : Nat) (calls : List (Nat × Bool))
     (hsrc : ∀ src ∈ b.srcs, BitVec.ofNat 64 src.regionId = BitVec.ofNat 64 regionId → src = replaySrc regionId calls)
+    (hfin : ∀ src ∈ b.srcs, BitVec.ofNat 64 src.regionId = BitVec.ofNat 64 (regionId + 1) →
+      src = finishSrc (regionId + 1) (17 * drawn calls))
     (hlen16 : ∀ c ∈ calls, c.1 ≤ 16) (hn : calls.length < 2 ^ 64) (pAbs pSq : BitVec 64)
     (habs : 2 * pAbs.toNat + absorbed calls < 2 ^ 64) (hsq : 2 * pSq.toNat + 17 * drawn calls < 2 ^ 64) :
     ∀ (rest : List (Nat × Bool)) (k aOff sCnt : Nat) (c : Nat × Bool) (st : List (BitVec 64)) (r : SRec),
@@ -1191,19 +1396,30 @@ theorem chain_sound (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) 
     obtain ⟨hk, hc, hrest⟩ := drop_cons_facts calls [] k c hdrop
     subst hc
     cases hder with
-    | mk _ rc hruns _ =>
+    | mk _ rc hruns hall =>
       have hd := drawn_cons calls[k] []
       have ha := absorbed_cons calls[k] []
-      obtain ⟨st', -, hP, hD, -, hlast⟩ := row_sound b heap sponge regionId calls hsrc hn pAbs pSq k aOff sCnt st
+      obtain ⟨st', hst', hP, hD, -, hlast⟩ := row_sound b heap sponge regionId calls hsrc hn pAbs pSq k aOff sCnt st
         hst hk (hlen16 _ (List.getElem_mem hk)) (by omega)
         (fun h1 => by rw [h1, ite_eq_left rfl] at hd; omega) r rc hruns hreg harg0 harg1 hcarry hstatus
       have hnot : ¬ k + 1 < calls.length := by
         intro hlt
         rw [List.drop_eq_getElem_cons hlt] at hrest
         exact List.cons_ne_nil _ _ hrest
-      refine ⟨⟨st', hP, hD, trivial⟩, ?_⟩
-      rw [hlast hnot, ha]
-      simp only [absorbed, List.map_nil, List.sum_nil, Nat.add_zero]
+      obtain ⟨hret, r', hr', hreg', hcarry', hstatus'⟩ := hlast hnot
+      have hQ : ∀ j < 25, heapStream heap pSq (17 * drawn calls + j) = st'.getD j 0#64 := by
+        cases hall r' hr' with
+        | mk _ rc' hruns' _ =>
+          exact finish_sound b heap sponge (regionId + 1) (17 * drawn calls) hfin r' rc' hruns' hreg' st' hst'
+            pSq hcarry' hstatus'
+      have h0 : drawn ([] : List (Nat × Bool)) = 0 := rfl
+      rw [hd, h0, Nat.add_zero] at hsCnt
+      refine ⟨⟨st', hP, hD, fun i hi => ?_⟩, ?_⟩
+      · have e2 : (sCnt + if (calls.get ⟨k, hk⟩).snd = true then 1 else 0) = drawn calls := hsCnt
+        rw [e2]
+        exact hQ i hi
+      · rw [hret, ha]
+        simp only [absorbed, List.map_nil, List.sum_nil, Nat.add_zero]
   | cons c' rest ih =>
     intro k aOff sCnt c st r hdrop haOff hsCnt hst hder hreg harg0 harg1 hcarry hstatus
     obtain ⟨hk, hc, hrest⟩ := drop_cons_facts calls (c' :: rest) k c hdrop
@@ -1227,23 +1443,27 @@ theorem chain_sound (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) 
       rw [← hret', hret, ha, Nat.add_assoc]
 
 /-- **What the duplex replay chain establishes.** In a book whose sources with
-the region id `regionId` are all `replaySrc regionId calls`, a record of that
-region that derives in the book's semantics (`BookSem`), entered at call `0`
-with `arg1` the number of calls, the zero state, zero counters and the stream
-pointers `pAbs` and `pSq`, and ending with status `0`, states that the streams
-the heap holds at `pAbs` and `pSq` replay the duplex schedule `calls`
-(`Replays`), and returns the number of absorbed words.
+the region id `regionId` are all `replaySrc regionId calls` and whose sources
+with the id after it are all `finishSrc (regionId + 1) (17 * drawn calls)`, a
+record of the chain's region that derives in the book's semantics (`BookSem`),
+entered at call `0` with `arg1` the number of calls, the zero state, zero
+counters and the stream pointers `pAbs` and `pSq`, and ending with status `0`,
+states that the streams the heap holds at `pAbs` and `pSq` replay the duplex
+schedule `calls` (`Replays`: the drawn words, then the final state), and
+returns the number of absorbed words.
 
-Who discharges each hypothesis: `hsrc` is decided on the book the emitter
-builds (its region ids are distinct); `hne`, `hlen16` and `hn` are decided by
-the emitter on the call table; `habs` and `hsq` bound the stream pointers and
-are established by the driver region for the pointers it passes (or decided on
-the heap layout); `harg0`, `harg1` and `hcarry` are the entry values of the
-driver's call to row 0; `hder` and `hstatus` are what `SemVmRefine.book_sound`
-gives for the driver's call record. -/
+Who discharges each hypothesis: `hsrc` and `hfin` are decided on the book the
+emitter builds (its region ids are distinct); `hne`, `hlen16` and `hn` are
+decided by the emitter on the call table; `habs` and `hsq` bound the stream
+pointers and are established by the driver region for the pointers it passes
+(or decided on the heap layout); `harg0`, `harg1` and `hcarry` are the entry
+values of the driver's call to row 0; `hder` and `hstatus` are what
+`SemVmRefine.book_sound` gives for the driver's call record. -/
 theorem replay_sound (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop)
     (regionId : Nat) (calls : List (Nat × Bool))
     (hsrc : ∀ src ∈ b.srcs, BitVec.ofNat 64 src.regionId = BitVec.ofNat 64 regionId → src = replaySrc regionId calls)
+    (hfin : ∀ src ∈ b.srcs, BitVec.ofNat 64 src.regionId = BitVec.ofNat 64 (regionId + 1) →
+      src = finishSrc (regionId + 1) (17 * drawn calls))
     (hne : calls ≠ []) (hlen16 : ∀ c ∈ calls, c.1 ≤ 16) (hn : calls.length < 2 ^ 64) (pAbs pSq : BitVec 64)
     (habs : 2 * pAbs.toNat + absorbed calls < 2 ^ 64) (hsq : 2 * pSq.toNat + 17 * drawn calls < 2 ^ 64)
     (r : SRec) (hder : BookSem b heap sponge r) (hreg : r.region = BitVec.ofNat 64 regionId)
@@ -1252,7 +1472,7 @@ theorem replay_sound (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64)
     Replays sponge calls (heapStream heap pAbs) (heapStream heap pSq) ∧
       r.ret = BitVec.ofNat 64 (absorbed calls) := by
   obtain ⟨c, rest, hcr⟩ := List.exists_cons_of_ne_nil hne
-  have h := chain_sound b heap sponge regionId calls hsrc hlen16 hn pAbs pSq habs hsq rest 0 0 0 c
+  have h := chain_sound b heap sponge regionId calls hsrc hfin hlen16 hn pAbs pSq habs hsq rest 0 0 0 c
     (List.replicate 25 0#64) r (by rw [List.drop_zero, hcr]) (by rw [hcr, Nat.zero_add])
     (by rw [hcr, Nat.zero_add]) List.length_replicate hder hreg harg0 harg1
     (by rw [hcarry]; rfl) hstatus
@@ -1271,7 +1491,7 @@ private def drawnCells (d : BitVec 64) : List Reply :=
   (List.range 9).map fun c => [(outWords.set 16 d).getD (2 * c) 0#64, (outWords.set 16 d).getD (2 * c + 1) 0#64]
 
 private def oneCallReplies (d : BitVec 64) : List Reply :=
-  [[258#64]] ++ (List.range 9).map (fun _ => [7#64, 8#64]) ++ [outWords] ++ drawnCells d
+  [[258#64]] ++ (List.range 9).map (fun _ => [7#64, 8#64]) ++ [outWords] ++ drawnCells d ++ [[1#64, 5#64, 0#64]]
 
 #guard (evalSrc (replaySrc 3 [(2, true)]) 0#64 1#64 5#64 (List.replicate 27 0#64 ++ [100#64, 500#64])
   (oneCallReplies 1016#64)).status == 0#64
@@ -1283,7 +1503,24 @@ private def oneCallReplies (d : BitVec 64) : List Reply :=
   (oneCallReplies 1016#64)).log.map (·.1)).take 3 ==
   [.table [[258#64]] 0#64, .read 100#64, .read 101#64]
 
+/- The last row hands its state to region 4 with the drawn stream's pointer. -/
+#guard match ((evalSrc (replaySrc 3 [(2, true)]) 0#64 1#64 5#64 (List.replicate 27 0#64 ++ [100#64, 500#64])
+    (oneCallReplies 1016#64)).log.map (·.1)).getLast? with
+  | some (Query.call k a0 a1 _ cs) => k == 4#64 && a0 == 1#64 && a1 == 1#64 && cs == outWords ++ [500#64]
+  | _ => false
+
+/- `finishSrc` at word offset 35: cells from `pSq + 17`, the state starting at
+the second word of the first cell. -/
+private def finCells (d : BitVec 64) : List Reply :=
+  let ws := (0#64 :: outWords).set 25 d
+  (List.range 13).map fun c => [ws.getD (2 * c) 0#64, ws.getD (2 * c + 1) 0#64]
+
+#guard (evalSrc (finishSrc 4 35) 1#64 1#64 5#64 (outWords ++ [500#64]) (finCells 1024#64)).status == 0#64
+#guard (evalSrc (finishSrc 4 35) 1#64 1#64 5#64 (outWords ++ [500#64]) (finCells 9#64)).status == 2#64
+#guard ((evalSrc (finishSrc 4 35) 1#64 1#64 5#64 (outWords ++ [500#64]) (finCells 1024#64)).log.map (·.1)).take 2 ==
+  [.read 517#64, .read 518#64]
+
 #assert_std_axioms replaySrc_ops replaySrc_ret run_sat dyn_sat stream_addr row_values row_sound chain_sound
-  replay_sound permStep_unique permStep_sponge
+  replay_sound permStep_unique permStep_sponge finishSrc_ops finish_sat finish_sound fin_sat
 
 end PanZk.Zkvm.TransparentReplay

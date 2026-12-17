@@ -8,8 +8,9 @@ import PanZk.Zkvm.TransparentWords
 import PanZk.Zkvm.TransparentHash
 import PanZk.Zkvm.TransparentWiring
 import PanZk.Zkvm.SemVmLinkChecks
+import PanZk.Zkvm.TransparentOpening
 
-/-! # Emitting the transparent child verifier's run regions
+/-! # Emitting the transparent child verifier's book
 
 `emit dir` (the executable `panzk-transparent-emit`) reads the receiver's description of one child shape from `dir`
 (written by `panzk-zkvm`'s example `transparent_child_fixture`):
@@ -17,39 +18,58 @@ import PanZk.Zkvm.SemVmLinkChecks
 * `header.txt`: the words the child's transcript absorbs before its first
   coprocessor run (format word, context, opening parameters, layout,
   statement, commitment root);
-* `cursors.txt`: the duplex position at the start of every run, in order,
-  and when the transcript is whole a last line named `close`, the position
-  after the opening;
+* `cursors.txt`: the duplex position at the start of every run, in order, then
+  `end` (after the last run), `opening_start` (where the opening resumes the
+  duplex) and `close` (after the opening);
 * `calls.txt`: the child's duplex calls in order, `<block length> <0|1>`
   with 1 for a call whose output is drawn from;
-* `runs.txt` (optional): for each run a verifier is registered for, a line
-  `<run index> <family> <parameter>..`.
+* `shape.txt`: the child's shape, of which the emitter reads the position of
+  the commitment root among the header words (`header root <first> <count>`)
+  and the opening's descriptor words (`opening_descriptor ..`);
+* `runs.txt`: for each run a verifier is registered for, a line
+  `<run index> <family> <parameter>..`, and the closing step `end closing ..`.
 
-and writes `transparent_runs.sembook` and `manifest.txt` there. Region 0
-reads the stream pointers from the descriptor cells at `arg0`, stops with
-status 2 unless each is below the bound (`ptrBound`) that keeps the replay
-chain's word addresses from wrapping, and calls one region per registered
-step on them; `arg1 = k > 0` runs only step `k`
-(step 1 is the header, step `i + 2` is run `i`, step `replaySelector` is the
-duplex replay of `TransparentReplay` over the receiver's call table).
+and writes `transparent_runs.sembook`, `manifest.txt` and the opening's plans
+`opening.txplan` and `opening.qpplan` (what `panzk-zkvm` lays the opening's
+arena out from) there.
+
+**The book.** Region 0 (the driver) reads the stream pointers from the
+descriptor cells at `arg0`, stops with status 2 unless each is below the
+bound (`ptrBound`) that keeps the replay chain's word addresses from wrapping,
+and calls one region per registered step on them; `arg1 = k > 0` runs only
+step `k` (step 1 is the header, step `i + 2` is run `i`, `closingSelector` the
+claim batch). Then:
+
+* `replaySelector`: the duplex replay of `TransparentReplay` over the call
+  table up to the opening (`calls.take opening_start.calls`), which hands the
+  duplex state there to `TransparentReplay.finishSrc`: the 25 words of the
+  drawn stream after the drawn words must be that state;
+* `openingSelector`: the binding step (`TransparentOpening.bindProg`) on the
+  absorbed, drawn and exports streams and the opening's arena (the second word
+  of the descriptor's second cell, an even cell below `2 ^ 32`), then the
+  child's opening, `TransparentOpening.openingBook` relocated by
+  `FpPcsLink.relocate`, entered with the arena's cell as its base.
 
 Every step's program is built from the duplex position the receiver recorded
 for it, and the emitter refuses to write a book unless the position the Lean
 program ends at is the position the native verifier starts the next run at, and the duplex calls the
 Lean program makes are the calls the native verifier made over that span.
-The schedule is thus checked against Rust once, when the book is emitted,
-and the regions then read every word at a fixed offset. It writes a book
-only when `bookChecked` holds of it, the one hypothesis
-`TransparentDuplex.driver_sound_real` takes about the book.
+The opening's plan is checked the same way: its duplex calls are the native
+verifier's calls from `opening_start` to `close`, and it absorbs and draws
+exactly the words between them. The schedule is thus checked against Rust
+once, when the book is emitted, and the regions then read every word at a
+fixed offset. It writes a book only when `bookChecked` holds of it, the one
+hypothesis `TransparentDuplex.driver_sound_real` takes about the book.
 
 A child's transcript binds an absorbed word only by a later duplex call.
-`TransparentDuplex.schedule_sound` gives `absorbed calls + pend` as the
-number of absorbed words, `pend` the cursor's pending count (zero while
-squeezing), so with a `close` line the emitter requires that count to be zero
-(or the cursor squeezing) and the call table to absorb exactly the `close`
-line's absorbed words: the replay chain then covers every absorbed word of the
-transcript. Without a `close` line the book is a partial one and the emitter
-says so. -/
+`TransparentDuplex.schedule_sound` gives `absorbed calls + pend` as the number
+of absorbed words, `pend` the cursor's pending count, so the emitter requires
+the `opening_start` cursor to be aligned (absorbing, nothing pending) and the
+call table to absorb exactly its absorbed words: the replay chain then covers
+every absorbed word before the opening, and the opening's own transcript chain
+every word after it. The header step checks every header word against the
+receiver's except the commitment root's, a value of the proof: the replay
+binds those words, and the binding step makes them the opening's root. -/
 
 namespace PanZk.Zkvm.TransparentEmit
 
@@ -104,15 +124,23 @@ def families : List (String × Family) :=
     ("sponge", TransparentHash.spongeFamily), ("perm", TransparentHash.permFamily),
     ("aligned_link", TransparentHash.alignedFamily), ("wiring", TransparentWiring.family)]
 
-/-- The header's program: every word is the receiver's. -/
-def headerProg (words : List Nat) : VM Unit :=
-  words.forM fun w => absorbConst (BitVec.ofNat 64 w)
+/-- The header's program: every word is the receiver's, except the words at
+the positions `free` names (the commitment root), which it absorbs unchecked. -/
+def headerProg (words : List Nat) (free : Nat → Bool) : VM Unit :=
+  words.zipIdx.forM fun (w, i) => do
+    if free i then
+      let _ ← absorbFree 1
+    else
+      absorbConst (BitVec.ofNat 64 w)
 
 /-- The selector of the closing step (the claim batch after the last run). -/
 def closingSelector : Nat := 900
 
 /-- The selector of the duplex replay step. -/
 def replaySelector : Nat := 1000
+
+/-- The selector of the binding step and the opening. -/
+def openingSelector : Nat := 1100
 
 /-- Below this bound a cell pointer `p` has `2 p + total < 2 ^ 64`, so the
 word addresses `2 p + w` (`w < total`) of a stream from `p` do not wrap. -/
@@ -136,17 +164,25 @@ def stepsOps : Nat → List (Nat × Nat) → List SOp
 
 /-- Region 0's operations. Values `0` and `1` are the descriptor's cell
 pointer and the selector; `2` is one, `3` zero, `4` and `5` the stream
-pointers, `8` the exports pointer, `10` whether every step runs. The two
-stream pointers must be below the bounds that keep the replay chain's word
-addresses from wrapping. -/
+pointers, `8` the exports pointer, `9` the opening's arena, `10` whether every
+step runs. The two stream pointers must be below the bounds that keep the
+replay chain's word addresses from wrapping. After the steps: the replay chain
+(region `replayId`, its hand-off region `replayId + 1`), then the binding step
+(region `replayId + 2`) and the opening's entry (region `replayId + 3`), whose
+arena must start at an even cell below `2 ^ 32`. -/
 def driverOps (steps : List (Nat × Nat)) (replayId : Nat) (calls : List (Nat × Bool)) : List SOp :=
+  let n := steps.length
   [.const 1#64, .const 0#64, .consRead 2 0, .const 1#64, .add 0 6, .consRead 2 7, .isZero 1,
     .const (BitVec.ofNat 64 (ptrBound (absorbedWords calls))), .ltu 4 11, .not 12, .trap 13,
     .const (BitVec.ofNat 64 (ptrBound (drawnWords calls))), .ltu 5 14, .not 15, .trap 16] ++
   stepsOps 17 steps ++
-  [.const (BitVec.ofNat 64 replaySelector), .xor 1 (17 + 6 * steps.length), .isZero (18 + 6 * steps.length),
-    .or 10 (19 + 6 * steps.length), .const (BitVec.ofNat 64 calls.length),
-    .callRow0 (20 + 6 * steps.length) replayId 3 (21 + 6 * steps.length) (List.replicate 27 3 ++ [4, 5])]
+  [.const (BitVec.ofNat 64 replaySelector), .xor 1 (17 + 6 * n), .isZero (18 + 6 * n),
+    .or 10 (19 + 6 * n), .const (BitVec.ofNat 64 calls.length),
+    .callRow0 (20 + 6 * n) replayId 3 (21 + 6 * n) (List.replicate 27 3 ++ [4, 5])] ++
+  [.const (BitVec.ofNat 64 openingSelector), .xor 1 (23 + 6 * n), .isZero (24 + 6 * n), .or 10 (25 + 6 * n),
+    .const (BitVec.ofNat 64 (replayId + 2)), .call (26 + 6 * n) (27 + 6 * n) 4 5 [8, 9] false,
+    .bit0 9, .shift 9 (.srl 32), .neZero (30 + 6 * n), .or (29 + 6 * n) (31 + 6 * n), .and (26 + 6 * n) (32 + 6 * n),
+    .trap (33 + 6 * n), .const (BitVec.ofNat 64 (replayId + 3)), .call (26 + 6 * n) (34 + 6 * n) 3 3 [9] false]
 
 /-- Region 0: read the stream pointers, check their bounds and call the
 selected steps. `steps` pairs each step's selector with its region; the
@@ -154,7 +190,7 @@ replay chain is region `replayId` over the call table `calls`. -/
 def driverSrc (steps : List (Nat × Nat)) (replayId : Nat) (calls : List (Nat × Bool)) : SemSrc :=
   SP.region 0 "transparent_runs" 1 do
     modify fun st => { st with
-      nvals := st.nvals + 21 + 6 * steps.length
+      nvals := st.nvals + 34 + 6 * steps.length
       ops := (driverOps steps replayId calls).reverse ++ st.ops }
     pure 2
 
@@ -171,25 +207,46 @@ def stepPairs (steps : List Step) : List (Nat × Nat) := (steps.zipIdx 1).map fu
 /-- Each step's region. -/
 def stepSrcs (steps : List Step) : List SemSrc := (steps.zipIdx 1).map fun (s, region) => runSrc region s.name 1 s.prog
 
+/-- What the book runs after the replay: the binding step's program and the
+opening's verifier book (regions numbered from `0`). -/
+structure Opening where
+  bind : List VOp
+  book : SemBook
+
 /-- The book: region 0 the driver, region `i + 1` step `i`, region
-`1 + steps.length` the replay chain over `calls`. -/
-def book (steps : List Step) (calls : List (Nat × Bool)) : SemBook :=
+`1 + steps.length` the replay chain over `calls`, `2 + steps.length` its
+hand-off, `3 + steps.length` the binding step, and the opening's regions from
+`4 + steps.length` on. -/
+def book (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) : SemBook :=
   { name := "transparent_runs", hashKind := .turboShake12, rootMode := .retWord,
     srcs := driverSrc (stepPairs steps) (1 + steps.length) calls :: stepSrcs steps ++
-      [TransparentReplay.replaySrc (1 + steps.length) calls] }
+      [TransparentReplay.replaySrc (1 + steps.length) calls,
+        TransparentReplay.finishSrc (2 + steps.length) (drawnWords calls),
+        runSrc (3 + steps.length) "transparent_bind" 2 op.bind] ++
+      FpPcsLink.relocate (4 + steps.length) op.book }
 
 /-- **What the emitter checks of a book before writing it**, and what
 `TransparentDuplex.driver_sound_real` takes as given: every step's program
 names only the lane's streams (`wellFormed 1`) and reads stream 1 only below
-the `drawnWords calls` words the call table draws (`readsBelow`); the table
-is not empty and every block has at most 16 words; the table and the step
-list are shorter than `2 ^ 64`; and the widths of the book's ports agree with
-their links' records (`SemVmLinks.LinksWF`, what `sem_vm.rs` checks when it
-loads a book), the hypothesis `SemVmLinks.trace_sound_real` takes. -/
-def bookChecked (steps : List Step) (calls : List (Nat × Bool)) : Bool :=
+the `drawnWords calls` words the call table draws (`readsBelow`); the binding
+step names only its four streams; the table is not empty and every block has
+at most 16 words; the table and the step list are shorter than `2 ^ 64`; the
+opening's regions are numbered `0 ..` below their count, each costs at least
+one step and less than `2 ^ 64`, and the book's region count is below
+`2 ^ 64`; and the widths of the book's ports agree with their
+links' records (`SemVmLinks.LinksWF`, what `sem_vm.rs` checks when it loads a
+book), the hypothesis `SemVmLinks.trace_sound_real` takes. -/
+def bookChecked (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) : Bool :=
   steps.all (fun s => wellFormed 1 s.prog && readsBelow 1 (drawnWords calls) s.prog) &&
+    wellFormed 2 op.bind &&
     !calls.isEmpty && calls.all (·.1 ≤ 16) && decide (calls.length < 2 ^ 64) &&
-    decide (steps.length + 1 < 2 ^ 64) && decide (SemVmLinks.LinksWF (book steps calls))
+    op.book.srcs.all (fun s => decide (s.regionId < op.book.srcs.length) && decide (1 ≤ s.cost) &&
+      decide (s.cost < 2 ^ 64)) &&
+    decide (steps.length + 4 + op.book.srcs.length < 2 ^ 64) && decide (SemVmLinks.LinksWF (book steps calls op))
+
+/-- The words after `key` on the line of `shape.txt` that starts with `key`. -/
+def shapeLine (shape : List (List String)) (key : List String) : Option (List Nat) :=
+  (shape.find? fun r => r.take key.length == key).bind fun r => (r.drop key.length).mapM parseNat
 
 def emit (dir : String) : IO Unit := do
   let header ← (rows (← IO.FS.readFile s!"{dir}/header.txt")).mapM fun r =>
@@ -202,19 +259,28 @@ def emit (dir : String) : IO Unit := do
     match parseCursor r with
     | some c => pure c
     | none => throw (IO.userError s!"cursors.txt: bad line {r}")
-  let runsPath := s!"{dir}/runs.txt"
-  let runRows ← if ← System.FilePath.pathExists runsPath then pure (rows (← IO.FS.readFile runsPath)) else pure []
-  let calls ← (rows (← IO.FS.readFile s!"{dir}/calls.txt")).mapM fun r =>
+  let shape := rows (← IO.FS.readFile s!"{dir}/shape.txt")
+  let runRows := rows (← IO.FS.readFile s!"{dir}/runs.txt")
+  let allCalls ← (rows (← IO.FS.readFile s!"{dir}/calls.txt")).mapM fun r =>
     match r.mapM parseNat with
     | some [len, sq] => pure (len, sq == 1)
     | _ => throw (IO.userError s!"calls.txt: bad line {r}")
+  let some [rootPos, rootLen] := shapeLine shape ["header", "root"]
+    | throw (IO.userError "shape.txt: expected header root <first word> <count>")
+  unless rootLen == 6 do throw (IO.userError s!"shape.txt: a root of {rootLen} words")
+  let some desc := shapeLine shape ["opening_descriptor"]
+    | throw (IO.userError "shape.txt: no opening_descriptor line")
   let some first := cursors.head? | throw (IO.userError "cursors.txt is empty")
-  let (_, st) := build {} (headerProg header)
+  let some openStart := cursors.find? (·.name == "opening_start")
+    | throw (IO.userError "cursors.txt: no opening_start line")
+  let some close := cursors.find? (·.name == "close") | throw (IO.userError "cursors.txt: no close line")
+  let (_, st) := build {} (headerProg header fun i => rootPos ≤ i && i < rootPos + rootLen)
   unless st.cur == first.cur do
     throw (IO.userError s!"header ends at {repr st.cur}, the first run starts at {repr first.cur}")
-  unless st.calls == calls.take first.ncalls do
+  unless st.calls == allCalls.take first.ncalls do
     throw (IO.userError "the header's duplex calls are not the native verifier's")
   let mut steps : List Step := [⟨1, "header", 0, st.cur.apos, st.prog⟩]
+  let mut closing : Option (Nat × Nat) := none
   for r in runRows do
     let idx :: fam :: params := r | throw (IO.userError "runs.txt: expected <run index> <family> <parameter>..")
     let some ps := params.mapM parseNat | throw (IO.userError s!"runs.txt: bad parameters for {idx} {fam}")
@@ -223,11 +289,9 @@ def emit (dir : String) : IO Unit := do
     let (selector, start, next, body) ←
       if idx == "end" then
         let some start := cursors.find? (·.name == "end") | throw (IO.userError "cursors.txt: no end line")
-        let some next := cursors.find? (·.name == "opening_start")
-          | throw (IO.userError "cursors.txt: no opening_start line")
         unless fam == "closing" do throw (IO.userError s!"runs.txt: {fam} is not the closing step")
         let some body := TransparentClosing.family ps | throw (IO.userError s!"runs.txt: closing rejects {ps}")
-        pure (closingSelector, start, next, body)
+        pure (closingSelector, start, openStart, body)
       else
         let some i := parseNat idx | throw (IO.userError s!"runs.txt: bad run index {idx}")
         let some start := cursors[i]? | throw (IO.userError s!"runs.txt: no run {i}")
@@ -238,34 +302,53 @@ def emit (dir : String) : IO Unit := do
     let (_, st) := body.run { cur := start.cur, epos := start.epos }
     unless st.cur == next.cur do
       throw (IO.userError s!"{idx} ({fam}) ends at {repr st.cur}, the next step starts at {repr next.cur}")
-    unless st.calls == (calls.drop start.ncalls).take (next.ncalls - start.ncalls) do
+    unless st.calls == (allCalls.drop start.ncalls).take (next.ncalls - start.ncalls) do
       throw (IO.userError s!"{idx} ({fam}): its duplex calls are not the native verifier's calls {start.ncalls}..{next.ncalls}")
     unless st.epos == next.epos do
       throw (IO.userError s!"{idx} ({fam}) leaves the exports stream at word {st.epos}, the next step's part starts at {next.epos}")
+    if idx == "end" then
+      -- `closing` exports its claim last: `committedVars` coordinates, then the value.
+      closing := some (st.epos - 5 * (ps.getD 1 0 + 1), ps.getD 1 0)
     steps := steps ++ [⟨selector, start.name, start.cur.apos, next.cur.apos, st.prog⟩]
-  unless bookChecked steps calls do
+  let some (claimOff, cv) := closing | throw (IO.userError "runs.txt: no closing step; the opening needs its claim")
+  -- The replay chain covers the transcript up to the opening, which resumes an aligned duplex.
+  unless !openStart.cur.squeezing && openStart.cur.pend == 0 do
+    throw (IO.userError s!"the opening resumes at {repr openStart.cur}, not an aligned duplex")
+  let calls := allCalls.take openStart.ncalls
+  unless absorbedWords calls == openStart.cur.apos do
+    throw (IO.userError s!"the call table up to the opening absorbs {absorbedWords calls} words, the transcript {openStart.cur.apos}")
+  -- The opening: its parameters are the descriptor's, and its plan is the rest of the transcript.
+  let some r := TransparentOpening.openingRow desc
+    | throw (IO.userError s!"no plan-table row has the opening descriptor {desc}")
+  unless r.bitVars == cv do
+    throw (IO.userError s!"the opening is over {r.bitVars} variables, the claim batch's point has {cv}")
+  let p := TransparentOpening.openingPlan r
+  let laneCalls := p.lanes.map fun l => (l.inLen, l.squeezeIdx.isSome)
+  unless laneCalls == allCalls.drop openStart.ncalls do
+    throw (IO.userError s!"the opening's {laneCalls.length} duplex calls are not the native verifier's calls {openStart.ncalls}..{allCalls.length}")
+  unless p.stream.size == close.cur.apos - openStart.cur.apos && p.nSqueeze == close.cur.sblocks - openStart.cur.sblocks do
+    throw (IO.userError s!"the opening absorbs {p.stream.size} words and draws {p.nSqueeze} blocks, the transcript after opening_start {close.cur.apos - openStart.cur.apos} and {close.cur.sblocks - openStart.cur.sblocks}")
+  let op : Opening := ⟨TransparentOpening.bindProg (TransparentOpening.bindPairs (drawnWords calls) rootPos claimOff cv
+      (TransparentOpening.stateWord r) (TransparentOpening.rootWord r) (TransparentOpening.claimWord r)),
+    TransparentOpening.openingBook r desc⟩
+  unless bookChecked steps calls op do
     let bad := steps.filter fun s => !(wellFormed 1 s.prog && readsBelow 1 (drawnWords calls) s.prog)
     throw (IO.userError (s!"the book fails bookChecked: steps {bad.map (·.name)} name a stream the region " ++
       s!"does not have or read stream 1 at or past word {drawnWords calls}; {calls.length} calls, " ++
-      s!"every block at most 16 words: {calls.all (·.1 ≤ 16)}, " ++
-      s!"port widths agree: {decide (SemVmLinks.LinksWF (book steps calls))}"))
-  match cursors.find? (·.name == "close") with
-  | some close =>
-    unless close.cur.squeezing || close.cur.pend == 0 do
-      throw (IO.userError s!"the transcript ends with {close.cur.pend} absorbed words that no duplex call binds")
-    unless absorbedWords calls == close.cur.apos do
-      throw (IO.userError
-        s!"the call table absorbs {absorbedWords calls} words, the transcript {close.cur.apos}")
-  | none =>
-    IO.println "cursors.txt has no close line: a partial book, its call table not checked to cover a whole transcript"
-  let book := book steps calls
+      s!"every block at most 16 words: {calls.all (·.1 ≤ 16)}, binding step well formed: {wellFormed 2 op.bind}, " ++
+      s!"port widths agree: {decide (SemVmLinks.LinksWF (book steps calls op))}"))
+  let book := book steps calls op
   IO.FS.writeBinFile s!"{dir}/transparent_runs.sembook" (encodeSemBook book)
-  let total := calls.foldl (fun acc c => acc + c.1) 0
+  IO.FS.writeBinFile s!"{dir}/opening.txplan" (SemVmTranscript.encodeTxPlan p)
+  IO.FS.writeBinFile s!"{dir}/opening.qpplan"
+    (SemVmQueryPhase.encodeQpPlan p.arena r.powBits .merged true (SemVmQueryPhase.qpStages r p))
   let lines := (steps.map fun s => s!"{s.selector} {s.name} {s.first} {s.last}") ++
-    [s!"{replaySelector} replay 0 {total}"]
+    [s!"{replaySelector} replay 0 {absorbedWords calls}"]
   IO.FS.writeFile s!"{dir}/manifest.txt"
     ("# <selector> <step> <first absorbed word> <one past its last absorbed word>\n" ++
-      "\n".intercalate lines ++ "\n")
-  IO.println s!"Emitted transparent_runs with {book.srcs.length} regions"
+      "\n".intercalate lines ++ "\n" ++
+      s!"# opening {openingSelector}: the binding step and the opening, {p.lanes.length} duplex calls; " ++
+      s!"root at absorbed word {rootPos}, claim at export word {claimOff}\n")
+  IO.println s!"Emitted transparent_runs with {book.srcs.length} regions ({op.book.srcs.length} the opening's)"
 
 end PanZk.Zkvm.TransparentEmit
