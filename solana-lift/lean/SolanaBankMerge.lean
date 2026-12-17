@@ -48,7 +48,7 @@ def timed {α : Type} (f : Unit → α) : IO (α × Nat) := do
 def runBank (json : Lean.Json) (name : String) : IO Unit := do
   let bank ← IO.ofExcept (Bank.load json name)
   let s := shape bank
-  let (c, tc) ← timed fun _ => ofSlabArx (PanZk.Solana.BankStep.stepCircuit s)
+  let (c, tc) ← timed fun _ => PanZk.Solana.BankStep.stepCircuit s
   let K := Circuit.key c
   IO.println s!"{name}: {s.length} changes; circuit in {tc} ms"
   IO.println s!"  before: {keyLine K}"

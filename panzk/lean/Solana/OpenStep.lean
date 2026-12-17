@@ -22,7 +22,8 @@ compression collision, every bank's records are the root records of that bank's 
 namespace Solana.OpenStep
 
 open PanZk.Solana.BankOpen
-open PanZk.Solana.BankStep (parentAcc changesBase lamportsOf Increasing)
+open PanZk.Solana.BankStep (parentAccA changesBase lamportsOf Increasing laneRaw)
+open PanZk.Solana.LatticePack (coordOf)
 open PanZk.Solana.BankSlab (Raw serialize le64 bankHash rawOf innerOf)
 open PanZk.Solana.Blake3 (Tree chunks Output)
 open SignedDifference (DeltaOn)
@@ -46,7 +47,7 @@ def blockOf (w : Nat → BitVec 64) (s : List Change) : Root.Block :=
   ⟨UInt64.ofNat (lamportsOf ((innerOf w 0).drop 32)), (innerOf w 0).drop 40, deltaOf w s⟩
 
 def childState (w : Nat → BitVec 64) (s : List Change) : Chain.State :=
-  ⟨PanZk.Passkey.digestBytes (PanZk.Solana.BankSlab.digestOf 0 w), rawOf w (stepCircuitRows s).2⟩
+  ⟨PanZk.Passkey.digestBytes (PanZk.Solana.BankSlab.digestOf 0 w), laneRaw w (stepAcc s)⟩
 
 /-- Elements of a list strictly increasing under `f` are determined by `f`. -/
 theorem pairwise_inj {α : Type} (f : α → Bytes) : ∀ (l : List α), l.Pairwise (fun a b => f a < f b) →
@@ -162,9 +163,9 @@ theorem stepCircuit_step (s : List Change) (hs : ∀ c ∈ s, c.WF) (pubIo : Lis
     rw [List.length_drop, Step.innerOf_length]
   · funext i
     apply Fin.ext
-    show (w ((stepCircuitRows s).2 i)).toNat % 65536 = _
+    show coordOf w (stepAcc s) i.val = _
     simp only [Root.advance, blockOf, deltaOf, SignedDifference.advance, SignedDifference.net,
-      sum_filterMap, Chain.rawInt, Step.parentState, rawOf]
+      sum_filterMap, Chain.rawInt, Step.parentState, laneRaw]
     have a := acc i
     rw [sum_sub] at a
     omega
@@ -172,7 +173,7 @@ theorem stepCircuit_step (s : List Change) (hs : ∀ c ∈ s, c.WF) (pubIo : Lis
     rw [digest, bankHash]
     show _ = PanZk.Passkey.sha256 (PanZk.Passkey.sha256 ((innerOf w 0).take 32 ++
       le64 (UInt64.ofNat (lamportsOf ((innerOf w 0).drop 32))) ++ (innerOf w 0).drop 40) ++
-      serialize (rawOf w (stepCircuitRows s).2))
+      serialize (laneRaw w (stepAcc s)))
     rw [← Step.inner_split _ (Step.innerOf_length w)]
 
 end Solana.OpenStep

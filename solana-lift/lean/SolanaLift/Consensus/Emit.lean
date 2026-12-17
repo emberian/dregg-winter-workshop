@@ -11,8 +11,11 @@ import Dsig.Compiler.SlabCallArx
 
 What `solana-consensus-emit` (`SolanaConsensusEmit.lean`) writes. The circuits are the Lean values
 the theorems are about (`LatticeSlab.termCircuit`, `BankSlab.bankCircuit`, `BankStep.stepCircuit`,
-`FoldJoin.joinCircuit`). A slab circuit is written as `SLCL` (`Dsig.Compiler.SlabCall.encode` of
-`SlabCall.ofSlabArx`, which has the same satisfying witnesses: `ofSlabArx_sat`). The fold's Step
+`FoldJoin.joinCircuit`). A slab circuit is written as `SLCL` (`Dsig.Compiler.SlabCall.encode`; a
+circuit with `arx` blocks through `SlabCall.ofSlabArx`, which has the same satisfying witnesses:
+`ofSlabArx_sat`). A lattice vector the circuits hold is 256 words, coordinate `4 r + k` in bits
+`16 k ..` of word `r` (`LatticePack.coordOf`): word `r` is bytes `8 r .. 8 r + 7` of the vector
+read little-endian (`packedWord`). The fold's Step
 and Join programs are written by `solana-fold-blocks` (panzk), with their compressions as one block
 each; a vector here places a bank's data at the words of the program written out
 (`FoldJoin.joinCircuit`), which the Rust tests carry into the blocked layout by its word map. A
@@ -43,7 +46,8 @@ namespace SolanaLift.Consensus
 
 open Lean (Json)
 open PanZk.Solana
-open PanZk.Solana.LatticeSlab (termCircuit accInLoc imageBase)
+open PanZk.Solana.LatticeSlab (termCircuit termIn imageBase)
+open PanZk.Solana.LatticePack (accWord)
 open PanZk.Solana.BankSlab (bankCircuit bankAcc innerMsg outerMsg)
 open Dsig.Compiler.SlabArx (SlabArxCircuit)
 
@@ -74,6 +78,13 @@ set_option autoImplicit false
 @[inline] def beWord (b : ByteArray) (j : Nat) : UInt64 :=
   byteAt b (4 * j) <<< 24 ||| byteAt b (4 * j + 1) <<< 16 ||| byteAt b (4 * j + 2) <<< 8 |||
     byteAt b (4 * j + 3)
+
+/-- Word `r` of a lattice vector held four coordinates a word: bytes `8 r .. 8 r + 7`,
+little-endian. -/
+@[inline] def packedWord (b : ByteArray) (r : Nat) : UInt64 := Id.run do
+  let mut x : UInt64 := 0
+  for k in [0:8] do x := x ||| (byteAt b (8 * r + k) <<< (8 * k).toUInt64)
+  return x
 
 /-- Coordinate `i` of a lattice vector: its `i`-th little-endian `u16`. -/
 @[inline] def lane (b : ByteArray) (i : Nat) : UInt64 := byteAt b (2 * i) ||| byteAt b (2 * i + 1) <<< 8
@@ -271,24 +282,24 @@ def lanes (x : ByteArray) (out : ByteArray) : ByteArray := Id.run do
 
 /-! ## What is written -/
 
-/-- The bytes of a slab circuit with compression blocks: `SLCL`. -/
-def encodeCircuit (c : SlabArxCircuit) : ByteArray :=
-  Dsig.Compiler.SlabCall.encode (Dsig.Compiler.SlabCall.ofSlabArx c)
+/-- The bytes of a slab circuit with call blocks: `SLCL`. -/
+def encodeCircuit (c : Dsig.Compiler.SlabCall.Circuit) : ByteArray := Dsig.Compiler.SlabCall.encode c
 
-/-- One compression block as `SlabCall.group` writes it: instances, families, the families of at
-least 64 instances (the prover reads those as strided port runs) and the instances they hold, and
-the longest family. -/
-def blockStats (b : Dsig.Compiler.SlabArx.ArxBlock) : String :=
-  let fs := Dsig.Compiler.SlabCall.group b.instances
+/-- One call block: its coprocessor, instances, families, the families of at least 64 instances
+(the prover reads those as strided port runs) and the instances they hold, and the longest
+family. -/
+def blockStats (b : Dsig.Compiler.SlabCall.CallBlock) : String :=
+  let fs := b.families
   let long := fs.filter (64 ≤ ·.count)
-  s!"{b.instances.length} instances in {fs.length} families ({long.length} of 64 or more, holding " ++
+  s!"{b.co.tag}: {b.instances} instances in {fs.length} families ({long.length} of 64 or more, holding " ++
     s!"{(long.map (·.count)).sum}; longest {(fs.map (·.count)).foldl max 0})"
 
-def stats (c : SlabArxCircuit) : String :=
-  s!"{c.base.numWords} words, {c.base.andRows.length} rows, " ++
-    s!"{c.arx.foldl (fun n b => n + b.instances.length) 0} compressions; SLCL {(encodeCircuit c).size} bytes " ++
+/-- Words, AND rows (the fixed rows and the rows of the uniform blocks), compressions, bytes. -/
+def stats (c : Dsig.Compiler.SlabCall.Circuit) : String :=
+  s!"{c.base.numWords} words, {c.base.andRows.length} rows + {(c.base.blocks.map fun b => b.count * b.templateAndRows.length).sum} " ++
+    s!"in {c.base.blocks.length} blocks, {(c.calls.map (·.instances)).sum} compressions; SLCL {(encodeCircuit c).size} bytes " ++
     s!"(SLBC {(Dsig.Compiler.SlabCircuit.encodeSlabCircuitSlbc c.base).size}); " ++
-    String.intercalate "; " (c.arx.map blockStats)
+    String.intercalate "; " (c.calls.map blockStats)
 
 /-- `termCircuit` for an image of this length, and the image added to the bank's parent vector:
 the image words and the 1024 input coordinates, then the input and the output coordinates. -/
@@ -296,7 +307,7 @@ def emitTerm (dir : System.FilePath) (b : Bank) (img : ByteArray) : IO Unit := d
   let len := img.size
   let c := termCircuit len
   IO.FS.writeBinFile (dir / s!"solana_lattice_term_{len}.slcl") (encodeCircuit c)
-  let v := (Vec.empty.image img 0).fill 1024 (coord (accInLoc len)) (lane b.parent)
+  let v := (Vec.empty.image img LatticeSlab.termB).fill 256 (accWord (termIn len)) (packedWord b.parent)
   let after := addLanes b.parent (latticeHash img)
   IO.FS.writeBinFile (dir / s!"solana_lattice_term_{len}.vec")
     (v.finish (lanes after (lanes b.parent .empty)))
@@ -305,10 +316,10 @@ def emitTerm (dir : System.FilePath) (b : Bank) (img : ByteArray) : IO Unit := d
 /-- `bankCircuit` and the bank's hash: the message words and the child's coordinates, then the
 frozen bank hash. -/
 def emitBankHash (dir : System.FilePath) (b : Bank) : IO Unit := do
-  IO.FS.writeBinFile (dir / "solana_bank_hash.slcl") (encodeCircuit bankCircuit)
+  IO.FS.writeBinFile (dir / "solana_bank_hash.slcl") (encodeCircuit (Dsig.Compiler.SlabCall.ofSlabArx bankCircuit))
   let v := (Vec.empty.bankHash b 0).fill 1024 (coord bankAcc) (lane b.child)
   IO.FS.writeBinFile (dir / "solana_bank_hash.vec") (v.finish b.frozen)
-  IO.println s!"bank hash {hex b.frozen}: {stats bankCircuit}"
+  IO.println s!"bank hash {hex b.frozen}: {stats (Dsig.Compiler.SlabCall.ofSlabArx bankCircuit)}"
 
 /-- The first 32-bit word where two images of one length differ (0 when they do not). -/
 def firstDiff (x y : ByteArray) : Nat := Id.run do
@@ -363,7 +374,7 @@ def emitStep (dir : System.FilePath) (b : Bank) (tag : String := "") : IO Unit :
   IO.FS.writeBinFile (dir / s!"{stem}.shape") (encodeShape s)
   IO.FS.writeBinFile (dir / s!"{stem}.slcl") (encodeCircuit c)
   let h ← IO.FS.Handle.mk (dir / s!"{stem}.vec") .write
-  let mut v := (Vec.empty.bankHash b 0).fill 1024 (coord BankStep.parentAcc) (lane b.parent)
+  let mut v := (Vec.empty.bankHash b 0).fill 256 (accWord BankStep.parentAccA) (packedWord b.parent)
   v := v.fill 528 (BankStep.openMsg s) (beWord (sha256Padded (b.parentInner ++ b.parent)))
   let mut placed := BankStep.place s BankStep.changesBase
   for ch in b.changes do
@@ -449,7 +460,7 @@ def emitOpenStep (dir : System.FilePath) (b : Bank) (tag : String := "") : IO Un
   let stem := if tag.isEmpty then "solana_bank_step_open" else s!"solana_bank_step_open_{tag}"
   IO.FS.writeBinFile (dir / s!"{stem}.slcl") (encodeCircuit c)
   let h ← IO.FS.Handle.mk (dir / s!"{stem}.vec") .write
-  let mut v := (Vec.empty.bankHash b 0).fill 1024 (coord BankStep.parentAcc) (lane b.parent)
+  let mut v := (Vec.empty.bankHash b 0).fill 256 (accWord BankStep.parentAccA) (packedWord b.parent)
   v := v.fill 528 (BankStep.openMsgAt (BankOpen.openBase s))
     (beWord (sha256Padded (b.parentInner ++ b.parent)))
   let mut placed := BankOpen.place s BankStep.changesBase
