@@ -33,8 +33,8 @@ complete run of changes): open the parent's lattice vector from `h`, add `acc` a
 child bank (`BankSlab.bankHash`); or concatenate two chains of banks that meet at a bank hash.
 
 The fixed circuits prove that every satisfying trace performs these actions on the decoded state
-words. `Dreggference.Finality.SolanaFold` proves that a tree of them from the empty state ending
-in a chain of `k` banks is a `SolanaChain.Chain` of `k` steps from an opening of `h0` to `h`,
+words. `Solana.FoldChain` proves that a tree of them from the empty state ending
+in a chain of `k` banks is a `Solana.Chain.Chain` of `k` steps from an opening of `h0` to `h`,
 or exhibits a SHA-256 collision.
 -/
 

@@ -2,7 +2,7 @@
 import PanZk.Solana.Blake3
 import PanZk.Solana.BankSlab
 import PanZk.Passkey.Sha256
-import Dreggference.Finality.Bank
+import Solana.Bank
 
 /-!
 # The consensus half of a proof of Solana
@@ -12,7 +12,7 @@ form the Accounts Lattice Hash consumes (`PanZk.Solana.Change`, `PanZk.Solana.im
 verifier must already hold.
 
 **Held by the verifier (the checkpoint).** One bank hash it trusts (`Checkpoint.bank`), and for
-finality what its consensus regime holds (a voter table; `SolanaConsensus.Regime.Held`). Nothing
+finality what its consensus regime holds (a voter table; `Consensus.Regime.Held`). Nothing
 else: the checkpoint's lattice vector is opened inside the proof against the trusted hash
 (`Opens`), and each later bank hash is computed inside it.
 
@@ -40,17 +40,19 @@ coordinate). No property of the hash functions is assumed; the failure cases are
 objects whose existence their security rules out. So a receipt ending at the bank hash that
 consensus finalized speaks for the chain's real account changes.
 
-**Finality** is `Dreggference.Finality.SolanaConsensus`: which bank hash a slot finalizes, under
+**Finality** is `Solana.Consensus`: which bank hash a slot finalizes, under
 each of Solana's consensus regimes (tower votes, Alpenglow certificates, and the hash-based votes
 that are to replace them), and that a receipt ending at a finalized bank hash binds the changes.
 
 **Where a step comes from.** `PanZk.Solana.Table.Step` states one bank over its accounts;
-`SolanaStep.step_of_table` makes it a `Step`. The runtime side proves Svm's block execution gives
+`Step.step_of_table` makes it a `Step`. The runtime side proves Svm's block execution gives
 one (`SolanaLift.Consensus.Step`), the circuit side that a satisfied bank circuit does
-(`SolanaStep.stepCircuit_step`).
+(`Step.stepCircuit_step`). `SolanaLift.Consensus.Finality` joins the runtime side to this chain and
+to consensus: Svm's run of a chain of blocks is a `Chain`, and under a safe regime every receipt
+finalized at its last slot states the account changes Svm made.
 -/
 
-namespace Dreggference.Finality.SolanaChain
+namespace Solana.Chain
 
 open PanZk.Solana (Change pre post)
 open PanZk.Passkey (sha256 sha256Iter sha256Pad digestBytes)
@@ -177,6 +179,20 @@ theorem inner_binds {p p' l l' : Bytes} {s s' : UInt64} (hp : p.length = p'.leng
 theorem step_hash_length {p c : State} {b : Block} (h : Step p b c) : c.hash.length = 32 := by
   rw [h.hash, bankHash, sha256_length]
 
+theorem chain_nil {s t : State} (h : Chain s [] t) : s = t := by
+  generalize e : ([] : List Block) = l at h
+  cases h with
+  | nil => rfl
+  | snoc _ _ => simp at e
+
+/-- Two chains, the second starting where the first ends, are one chain. -/
+theorem chain_append {s m : State} {bs : List Block} (h1 : Chain s bs m) :
+    ∀ {bs' : List Block} {t : State}, Chain m bs' t → Chain s (bs ++ bs') t := by
+  intro bs' t h2
+  induction h2 with
+  | nil => simpa using h1
+  | snoc _ st ih => rw [← List.append_assoc]; exact Chain.snoc ih st
+
 /-- What two blocks share when they are the same bank: the images the table removes and adds,
 the signature count and the last blockhash. -/
 def Same (b b' : Block) : Prop :=
@@ -249,4 +265,4 @@ theorem chain_binds {cp : Checkpoint} {s0 s0' s s' : State} {bs bs' : List Block
         · exact .inr (.inl c)
       · exact .inr (.inl c)
 
-end Dreggference.Finality.SolanaChain
+end Solana.Chain

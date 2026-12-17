@@ -23,9 +23,9 @@ The rows
 (`sideTree`): each has the image's shape, its last chunk open, an output, and the change's address
 as its last 32 bytes (`SideOk`); a pair's openings share every closed chaining value and have
 different outputs (`ChangeOk`). Liveness of the images is not checked here: what binds the
-openings to the chain's images is `Dreggference.Finality.SolanaRoot`, which compares a chain of
-such steps with the chain of the images themselves (`SolanaOpenStep` makes a satisfying trace a
-`SolanaRoot.Step`).
+openings to the chain's images is `Solana.Root`, which compares a chain of
+such steps with the chain of the images themselves (`Solana.OpenStep` makes a satisfying trace a
+`Solana.Root.Step`).
 -/
 
 namespace PanZk.Solana.BankOpen

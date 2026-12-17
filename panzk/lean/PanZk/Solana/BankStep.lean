@@ -11,7 +11,7 @@ have the same length, a word where they differ. The trace holds every image; the
 * add the lattice hash of every new image and subtract that of every old image from the parent's
   lattice vector, change by change (`LatticeSlab.termRows`, images of any length, whose BLAKE3
   compressions are the instances `stepInsts` of the circuit's `Blake3Arx.prog` block);
-* check what Agave's change table guarantees (`Dreggference.Finality.Bank.shape`): each live image
+* check what Agave's change table guarantees (`Solana.Bank.shape`): each live image
   has a `0`/`1` executable byte and positive lamports, the two images of a change carry the same
   address, they differ, and addresses increase strictly from change to change
   (`keyOf x < keyOf y` in the byte order of `List UInt8`);
@@ -24,8 +24,8 @@ have the same length, a word where they differ. The trace holds every image; the
   signature count and the last blockhash.
 
 `stepRows_sound` states what every satisfying trace holds, in terms of the images it holds
-(`Placed.oldImage`, `Placed.newImage`). `Dreggference.Finality.SolanaStep` turns that into
-`SolanaChain.Step`. `stepCircuit_opens` states the opening.
+(`Placed.oldImage`, `Placed.newImage`). `Solana.Step` turns that into
+`Solana.Chain.Step`. `stepCircuit_opens` states the opening.
 
 The address order is a borrow chain over the 32 address bytes: the carry out of
 `y + ¬x` over digits of base `2^64` (one byte per digit) is `1` exactly when `x < y` as numbers,

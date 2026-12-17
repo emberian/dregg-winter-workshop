@@ -11,6 +11,7 @@ Both typed inputs and the byte projection must match the signed VM run. -/
 namespace Dreggference.Finality.Replay
 open Lean (Json)
 open HeadBytes
+open Solana
 set_option autoImplicit false
 
 def bytes (file : System.FilePath) : IO Bytes := do

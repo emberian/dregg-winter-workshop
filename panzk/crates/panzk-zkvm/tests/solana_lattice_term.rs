@@ -193,8 +193,8 @@ fn bank_hash_proves_a_block_replayed_by_svm() {
 
 /// The whole bank: `PanZk.Solana.BankStep.stepCircuit` of the `fill.json` bank's change table (11
 /// changes, 20 images including both 131,170-byte SlotHistory images), whose theorem
-/// `Dreggference.Finality.SolanaStep.stepCircuit_step` says every satisfying trace is a
-/// `SolanaChain.Step`. The circuit opens the parent's lattice vector from the parent bank hash
+/// `Solana.Step.stepCircuit_step` says every satisfying trace is a
+/// `Solana.Chain.Step`. The circuit opens the parent's lattice vector from the parent bank hash
 /// (`BankStep.openRows`), so its 26 public words are the bank hash's inner message words 0-17
 /// (the parent bank hash, the signature count, the last blockhash) and the 8 words of the child
 /// bank hash. The vector holds the image words, the parent coordinates, the opening's message words
@@ -209,8 +209,8 @@ fn bank_step_proves_agaves_frozen_bank() {
 
 /// The same bank with every image hashed by a BLAKE3 tree opening
 /// (`PanZk.Solana.BankOpen.stepCircuit`, whose theorem
-/// `Dreggference.Finality.SolanaOpenStep.stepCircuit_step` says every satisfying trace is a
-/// `SolanaRoot.Step`): a change of one length opens only the chunks that differ and the address's,
+/// `Solana.OpenStep.stepCircuit_step` says every satisfying trace is a
+/// `Solana.Root.Step`): a change of one length opens only the chunks that differ and the address's,
 /// sharing the chaining values of the rest between its two sides. Same public words and the same
 /// frozen bank hash; `solana-consensus-emit DIR CHANGES_JSON bank` writes
 /// `DIR/solana_bank_step_open.{slcl,vec}` (the vector adds every closed chaining value).
@@ -461,7 +461,7 @@ struct ReceivedChain {
 }
 
 /// The receiving side, given only each bank's shape, public words and proof bytes, and `key`: the
-/// circuit a receiver computes from a shape (`Dreggference.Finality.SolanaBankKey.bankKey`; here
+/// circuit a receiver computes from a shape (`Solana.BankKey.bankKey`; here
 /// the file `solana-consensus-emit FILE key SHAPE` wrote from that shape). It verifies each proof
 /// under the key of its own shape, so by `bankCanon` each accepted claim is `Bank s.length` of its
 /// 26 words, and checks every seam: a bank's child hash (public words 18-25) is the next bank's

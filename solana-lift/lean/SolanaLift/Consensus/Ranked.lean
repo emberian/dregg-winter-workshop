@@ -1,25 +1,25 @@
 import Svm.Spec.Alpenglow
 import SolanaLift.Refine.AccountMap
+import Solana.Votor
 
 /-!
-# The runtime specification's ranked validators, as Votor schedule rows
+# The runtime specification's ranked validators are a Votor schedule's ranks
 
 `Svm.Alpenglow.ranked` (Firedancer `fd_vote_stakes_finalize`) is the validator set of an epoch in
 rank order: validators with stake and a BLS key, without any that shares its BLS key or node
 identity with another, sorted by stake (larger first), then by BLS key in `memcmp` order. The
-consensus statement's Votor schedule (`Dreggference.Finality.Votor`, which `solana-lift` does not
-import) lists `(vote, node, key, stake)` rows of natural numbers, ranked by
-`before a b := a.stake > b.stake ∨ (a.stake = b.stake ∧ a.key ≤ b.key)`, with the key the
-big-endian reading of the 48 compressed bytes, and requires the votes, nodes and keys to be
-distinct and the stakes positive (`Votor.wellFormed`).
+consensus statement's Votor schedule (`Solana.Votor.Schedule`) lists `Votor.Voter` rows
+`(vote, node, key, stake)` of natural numbers, ranked by `Votor.before` (stake descending, then key
+ascending), with the key the big-endian reading of the 48 compressed bytes, and requires the votes,
+nodes and keys to be distinct and the stakes positive (`Votor.wellFormed`).
 
-`rows stakes` reads `ranked stakes` as such rows (addresses and keys by `beNat`, the big-endian
-reading). For 48-byte BLS keys, `rows_ordered` proves the rows are sorted by Votor's order, so
-sorting them again by it returns them (`rows_mergeSort`): `Votor.ranks` of a schedule with these
-voters is the list itself; `rows_nodes`, `rows_keys` and `rows_votes` prove the three columns duplicate-free and
-`rows_stake` the stakes positive.
+`rows stakes` reads `ranked stakes` as voters (addresses and keys by `beNat`, the big-endian
+reading), and `schedule` makes them an epoch's schedule. For 48-byte BLS keys:
+* `ranks_schedule`: `Votor.ranks` of the schedule is `ranked stakes` itself, in its order, so a
+  certificate's signer bitmap selects the validators Svm's footer processing pays (`signersOf`);
+* `wellFormed_schedule`: the schedule passes Votor's checks, given distinct vote addresses and the
+  bounds Agave enforces outside `ranked` (at most 2,000 voters, total stake below `2^64`).
 -/
-
 namespace SolanaLift.Consensus.Ranked
 
 open Svm
@@ -96,22 +96,15 @@ theorem beNat_inj : ∀ (l₁ l₂ : List UInt8), l₁.length = l₂.length → 
   | [], _ :: _, h, _ => by simp at h
   | _ :: _, [], h, _ => by simp at h
 
-/-- A row of a Votor schedule: vote address, node identity, BLS key, stake. -/
-structure Row where
-  vote : Nat
-  node : Nat
-  key : Nat
-  stake : Nat
-  deriving DecidableEq, Repr
-
 /-- The BLS key bytes of a validator (empty if it has none). -/
 def keyBytes (v : VoteStake) : List UInt8 := (v.blsPubkey.getD .empty).data.toList
 
-/-- A validator as a schedule row. -/
-def row (v : VoteStake) : Row := ⟨beNat (keyOf v.vote), beNat (keyOf v.node), beNat (keyBytes v), v.stake⟩
+/-- A validator as a Votor schedule row: vote address, node identity and BLS key, each read
+big-endian, and stake. -/
+def row (v : VoteStake) : Solana.Votor.Voter := ⟨beNat (keyOf v.vote), beNat (keyOf v.node), beNat (keyBytes v), v.stake⟩
 
 /-- The rows of `Svm.Alpenglow.ranked stakes`, in its order. -/
-def rows (stakes : Array VoteStake) : List Row := (Alpenglow.ranked stakes).toList.map row
+def rows (stakes : Array VoteStake) : List Solana.Votor.Voter := (Alpenglow.ranked stakes).toList.map row
 
 /-! ## What `ranked` is -/
 
@@ -241,18 +234,15 @@ theorem rows_ordered (stakes : Array VoteStake)
     have := not_congr (lt_iff_beNat (keyBytes _) (keyBytes _) ((len _ hb).trans (len _ ha).symm))
     exact Nat.not_lt.1 (this.1 k)
 
-/-- Votor's order on rows (`Dreggference.Finality.Votor.before` on the same fields). -/
-def before (a b : Row) : Bool := decide (a.stake > b.stake ∨ (a.stake = b.stake ∧ a.key ≤ b.key))
-
 /-- **Ranking the rows again changes nothing**: sorting them by Votor's order returns them, so
 `Votor.ranks` of a schedule whose voters are these rows is the rows. -/
 theorem rows_mergeSort (stakes : Array VoteStake)
     (keys48 : ∀ v ∈ stakes.toList, ∀ k, v.blsPubkey = some k → k.size = 48) :
-    (rows stakes).mergeSort before = rows stakes :=
-  List.mergeSort_of_pairwise ((rows_ordered stakes keys48).imp fun h => by simpa [before] using h)
+    (rows stakes).mergeSort Solana.Votor.before = rows stakes :=
+  List.mergeSort_of_pairwise ((rows_ordered stakes keys48).imp fun h => by simpa [Solana.Votor.before] using h)
 
 /-- **The rows' node identities are distinct.** -/
-theorem rows_nodes (stakes : Array VoteStake) : ((rows stakes).map Row.node).Nodup := by
+theorem rows_nodes (stakes : Array VoteStake) : ((rows stakes).map Solana.Votor.Voter.node).Nodup := by
   unfold rows
   rw [List.map_map]
   exact nodup_map_of (·.node) _ (nodes_nodup stakes) fun a _ b _ e => by
@@ -262,7 +252,7 @@ theorem rows_nodes (stakes : Array VoteStake) : ((rows stakes).map Row.node).Nod
 /-- **The rows' BLS keys are distinct**, for 48-byte keys. -/
 theorem rows_keys (stakes : Array VoteStake)
     (keys48 : ∀ v ∈ stakes.toList, ∀ k, v.blsPubkey = some k → k.size = 48) :
-    ((rows stakes).map Row.key).Nodup := by
+    ((rows stakes).map Solana.Votor.Voter.key).Nodup := by
   unfold rows
   rw [List.map_map]
   refine nodup_map_of (·.blsPubkey) _ (keys_nodup stakes) fun a ha b hb e => ?_
@@ -284,7 +274,7 @@ theorem rows_keys (stakes : Array VoteStake)
 (`ranked` does not remove repeated votes; the epoch boundary's `readVotes` lists each vote
 account once). -/
 theorem rows_votes (stakes : Array VoteStake) (votes : (stakes.toList.map (·.vote)).Nodup) :
-    ((rows stakes).map Row.vote).Nodup := by
+    ((rows stakes).map Solana.Votor.Voter.vote).Nodup := by
   unfold rows
   rw [List.map_map]
   have sub : ((Alpenglow.ranked stakes).toList.map (·.vote)).Nodup := by
@@ -301,5 +291,42 @@ theorem rows_stake (stakes : Array VoteStake) : ∀ r ∈ rows stakes, 0 < r.sta
   intro r hr
   obtain ⟨v, hv, rfl⟩ := List.mem_map.1 hr
   exact Nat.pos_of_ne_zero (mem_cands hv).2.1
+
+/-! ## The schedule -/
+
+/-- The Votor schedule of an epoch whose validator set is `ranked stakes`. -/
+def schedule (network version width epoch anchor : Nat) (stakes : Array VoteStake) :
+    Solana.Votor.Schedule :=
+  ⟨network, version, width, epoch, anchor, rows stakes⟩
+
+/-- **Votor ranks the schedule's voters in `ranked`'s order.** `keys48` as in `rows_ordered`. -/
+theorem ranks_schedule (network version width epoch anchor : Nat) (stakes : Array VoteStake)
+    (keys48 : ∀ v ∈ stakes.toList, ∀ k, v.blsPubkey = some k → k.size = 48) :
+    Solana.Votor.ranks (schedule network version width epoch anchor stakes) = rows stakes :=
+  rows_mergeSort stakes keys48
+
+/-- **The schedule is well formed.** Who discharges each hypothesis: `keys48` and `votes`, the epoch
+boundary (`Svm.Epoch.readVotes` records 48-byte keys and each vote account once; the loader checks a
+captured bank); `hwidth` and `hversion`, the cluster's constants; `voters`, `cap` and `total`, Agave's
+epoch-stakes computation (a nonempty set of at most 2,000 voters, stake a `u64` sum), checked by the
+loader for a captured epoch. -/
+theorem wellFormed_schedule (network version width epoch anchor : Nat) (stakes : Array VoteStake)
+    (keys48 : ∀ v ∈ stakes.toList, ∀ k, v.blsPubkey = some k → k.size = 48)
+    (votes : (stakes.toList.map (·.vote)).Nodup) (hwidth : 0 < width) (hversion : version < 65536)
+    (voters : 0 < (rows stakes).length) (cap : (rows stakes).length ≤ 2000)
+    (total : Solana.Votor.weight (rows stakes) < 2 ^ 64) :
+    Solana.Votor.wellFormed (schedule network version width epoch anchor stakes) = true := by
+  have pos : 0 < Solana.Votor.weight (rows stakes) := by
+    obtain ⟨r, rs, e⟩ : ∃ r rs, rows stakes = r :: rs := by
+      cases h : rows stakes with
+      | nil => rw [h] at voters; exact absurd voters (by decide)
+      | cons r rs => exact ⟨r, rs, rfl⟩
+    have := rows_stake stakes r (by rw [e]; exact List.mem_cons_self ..)
+    simp only [Solana.Votor.weight, e, List.map_cons, List.sum_cons]
+    omega
+  simp only [Solana.Votor.wellFormed, schedule, Bool.and_eq_true, decide_eq_true_eq,
+    List.all_eq_true]
+  exact ⟨decide_eq_true ⟨hwidth, hversion, voters, cap, rows_votes stakes votes,
+    rows_nodes stakes, rows_keys stakes keys48, pos, total⟩, fun r hr => rows_stake stakes r hr⟩
 
 end SolanaLift.Consensus.Ranked

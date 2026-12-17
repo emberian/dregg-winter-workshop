@@ -101,7 +101,7 @@ states that premise explicitly.
 
 ### The Solana direction
 
-The [Votor proof](../../dreggference/lean/Dreggference/Finality/Votor.lean)
+The [Votor proof](../../panzk/lean/Solana/Votor.lean)
 checks selection by the target slot and quorum under the active schedule.
 The two-signer fixture contributes 80/100 at slot 63 and 79/100 at slot
 64. The captured sole voter also passes with weight one. A certificate

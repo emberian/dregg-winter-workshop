@@ -334,7 +334,7 @@ def decodeShape (b : ByteArray) : Except String (List BankStep.Change) := do
     ⟨side (readU64 b (1 + 3 * i)), side (readU64 b (2 + 3 * i)), readU64 b (3 + 3 * i)⟩
 
 /-- **The key of a shape, from the shape alone**: the circuit a node recomputes
-(`Dreggference.Finality.SolanaBankKey.bankKey`), as the bytes a prover and a verifier load. -/
+(`Solana.BankKey.bankKey`), as the bytes a prover and a verifier load. -/
 def emitKey (out : System.FilePath) (shapeFile : System.FilePath) : IO Unit := do
   let s ← IO.ofExcept (decodeShape (← IO.FS.readBinFile shapeFile))
   let c := BankStep.stepCircuit s

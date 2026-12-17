@@ -7,7 +7,7 @@ This module is the interface between the two halves of a proof of Solana:
 
 * the leaves (one proof per transaction of a program's lifted logic) state which accounts a
   transaction changed, as an `Effect`;
-* the consensus half (`Dreggference.Finality.SolanaBank` and what builds on it) takes the changes
+* the consensus half (`Solana.Chain` and what builds on it) takes the changes
   of a whole bank, hashes each old and new account into the lattice, and proves the bank hash.
 
 The only byte format here is `image`: the preimage Agave feeds to BLAKE3 for one live account

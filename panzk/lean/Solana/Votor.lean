@@ -1,13 +1,13 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Std
-import Dreggference.Tactics
+import PanZk.Solana.Account
 
 /-! Votor fast and two-round certificates after warmup. Schedule rows
 are the receiver's complete eligible set after protocol filtering and
 proof-of-possession checks. The byte boundaries are external: the BLS
 reader takes exactly the selected keys and message, the footer reader
 opens the certified block, and replay authenticates scheduled changes. -/
-namespace Dreggference.Finality.Votor
+namespace Solana.Votor
 set_option autoImplicit false
 
 /-- Output of a checked target block's own footer. Digest fields and
@@ -67,7 +67,7 @@ structure Checks where
   opens : Target → Nat → Bool
   transition : Schedule → Schedule → Bool
 
-open Dreggference.Tactics (leBytes leBytes_length leBytes_injective append_eq_of_len_eq)
+open PanZk.Solana (leBytes leBytes_length leBytes_injective)
 
 /-- Agave VotePayloadToSign. A finalize message has no BlockId.
 The network and enrollment are external because the final two bytes
@@ -75,10 +75,10 @@ are only a shred version. A BlockId is the big-endian reading of its bytes. -/
 def Vote.payload : Vote → Option (List UInt8)
   | .notarize s b v =>
     if s < 256^8 ∧ b < 256^32 ∧ v < 256^2 then
-      some (1 :: (leBytes s 8 ++ ((leBytes b 32).reverse ++ leBytes v 2)))
+      some (1 :: (leBytes 8 s ++ ((leBytes 32 b).reverse ++ leBytes 2 v)))
     else none
   | .finalize s v =>
-    if s < 256^8 ∧ v < 256^2 then some (2 :: (leBytes s 8 ++ leBytes v 2))
+    if s < 256^8 ∧ v < 256^2 then some (2 :: (leBytes 8 s ++ leBytes 2 v))
     else none
 
 theorem Vote.payload_injective {x y : Vote} {wire : List UInt8}
@@ -90,17 +90,17 @@ theorem Vote.payload_injective {x y : Vote} {wire : List UInt8}
     have eq := Option.some.inj (hx.trans hy.symm)
     simp only [List.cons.injEq] at eq
   · rename_i s b v t c w h k
-    obtain ⟨hs, rest⟩ := append_eq_of_len_eq (by simp [leBytes_length]) eq.2
-    obtain ⟨hb,hv⟩ := append_eq_of_len_eq (by simp [leBytes_length]) rest
-    have sEq := leBytes_injective h.1 k.1 hs
-    have bEq := leBytes_injective h.2.1 k.2.1 (by simpa using congrArg List.reverse hb)
-    have vEq := leBytes_injective h.2.2 k.2.2 hv
+    obtain ⟨hs, rest⟩ := List.append_inj eq.2 (by simp)
+    obtain ⟨hb, hv⟩ := List.append_inj rest (by simp)
+    have sEq := leBytes_injective 8 _ _ h.1 k.1 hs
+    have bEq := leBytes_injective 32 _ _ h.2.1 k.2.1 (by simpa using congrArg List.reverse hb)
+    have vEq := leBytes_injective 2 _ _ h.2.2 k.2.2 hv
     rw [sEq,bEq,vEq]
   · exact False.elim (by have := eq.1; contradiction)
   · exact False.elim (by have := eq.1; contradiction)
   · rename_i s v t w h k
-    obtain ⟨hs,hv⟩ := append_eq_of_len_eq (by simp [leBytes_length]) eq.2
-    rw [leBytes_injective h.1 k.1 hs, leBytes_injective h.2 k.2 hv]
+    obtain ⟨hs, hv⟩ := List.append_inj eq.2 (by simp)
+    rw [leBytes_injective 8 _ _ h.1 k.1 hs, leBytes_injective 2 _ _ h.2 k.2 hv]
 
 /-- Use the actual wire message as input to the registered verifier. -/
 def onWire (reader : List UInt8 → List Nat → Nat → Bool) (m : Vote)
@@ -601,4 +601,4 @@ theorem stale_table (h : Checks) (proof signature block bank last nanos : Nat)
   simp [old, stale, table]
 
 end Fixture
-end Dreggference.Finality.Votor
+end Solana.Votor

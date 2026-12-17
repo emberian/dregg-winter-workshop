@@ -9,7 +9,7 @@ import Dsig.Compiler.SlabMerge
 
 For each named bank of the capture (default `fill.json`), the merge pass
 (`Dsig.Compiler.SlabMerge.mergeCircuit`) on the bank's key, the call form of
-`BankStep.stepCircuit` of its shape (`Dreggference.Finality.SolanaBankKey.bankKey`): the key
+`BankStep.stepCircuit` of its shape (`Solana.BankKey.bankKey`): the key
 before and after (words, AND rows, call instances per block, `Key.weight`), the number of merges
 by reason, both certificate checks (`simCheck`, `mergeCheck`) and the time of each.
 

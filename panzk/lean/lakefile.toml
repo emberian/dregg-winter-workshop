@@ -1,10 +1,19 @@
 name = "panzk"
 version = "0.1.0"
-defaultTargets = ["PanZk", "SemPayment", "PanZkTools", "PanZkTests"]
+defaultTargets = ["PanZk", "Solana", "SemPayment", "PanZkTools", "PanZkTests"]
 
 [[lean_lib]]
 name = "PanZk"
 globs = ["PanZk", "PanZk.+"]
+
+# What a proof of a chain of Solana banks establishes and what finalizes it: the chain statement
+# (Solana.Chain), its steps from the circuits (Step, OpenStep, Root, FoldChain, BankKey), proof of
+# history (PohChain), consensus under each regime (Consensus, Votor, AlpenglowBlock) and Agave's
+# change-table algebra (Bank, Difference). Here, not in dreggference, so that solana-lift, which has
+# the runtime specification Svm, states Svm's execution as a finalized receipt without the EVM package.
+[[lean_lib]]
+name = "Solana"
+globs = ["Solana.+"]
 
 [[lean_exe]]
 name = "panzk-art"
