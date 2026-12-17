@@ -373,3 +373,138 @@ fn replacement(cut: Cut) {
     assert_eq!(inspect(&order), terminals);
     eprintln!("R1 24 + 72 paid, payouts 2 + 6, vault 250 → 242, both terminals recovered");
 }
+
+/// One real encrypted continuation, one delegated supplier payment and
+/// one ordinary payment from the supplier's newly discovered proceeds.
+/// Only the first invocation receives model, worker or buyer capabilities.
+#[test]
+#[ignore = "requires local 2B Vulkan fixture and private_purchase/private_step"]
+fn earn_and_circulate() {
+    const EXE: &str = env!("CARGO_BIN_EXE_market-node");
+    let tmp = tempfile::tempdir().unwrap();
+    let order = tmp.path().join("order");
+    let market = order.join("market");
+    let mut cmd = Command::new(EXE);
+    cmd.arg("buy-encrypted")
+        .arg(&order)
+        .env("DREGG_R1_RETAIN", "1")
+        .env("DREGG_COMPACT_ORDER", "0")
+        .env("DREGG_AUCTION_TIER", "Everyday80")
+        .env("AUDIT_PROJECTIONS", "1")
+        .env_remove("DREGG_R1_PROVIDER")
+        .env_remove("DREGG_NATIVE_R1")
+        .env_remove("DREGG_TENDER_DIR")
+        .env_remove("EARNED_EXIT");
+    let earned = cmd.output().unwrap();
+    success(&earned);
+    let answer: Value = serde_json::from_slice(&earned.stdout).unwrap();
+    assert_eq!(answer["tokens"], json!([11751, 13]));
+    assert_eq!(answer["settlement"], "local_worker_retained");
+    assert_eq!(answer["worker_quote"], json!([[43, 8]]));
+    let head = || {
+        let ledger = LocalMarket::open(&market).unwrap();
+        assert_eq!(ledger.pool().unwrap().vault_balance(&QUOTE), 250);
+        ledger.pin().unwrap()
+    };
+    let claim = head();
+    // The buyer's signed receipt reports the retained close. It is exported
+    // again under the same key after both payments.
+    let key = tmp.path().join("receipt-key");
+    let exported = receipt::export(&order, &key);
+    let report = receipt::payload(&exported);
+    assert_eq!(report["settlement"], "local_worker_retained");
+    assert_eq!(
+        (&report["status"], &report["after"], &report["remaining"]),
+        (&json!("settled"), &json!(250), &json!(132))
+    );
+    assert_eq!(
+        report["legs"],
+        json!([{"worker":43, "ticks":4, "capacity":5, "paid":8, "refund":2}])
+    );
+    let delivery = order.join("initial");
+    let funding = fs::read(delivery.join("pin")).unwrap();
+    let channel: Pin = funding[32..64].try_into().unwrap();
+    assert!(LocalMarket::open(&market)
+        .unwrap()
+        .pool()
+        .unwrap()
+        .has_retained(channel));
+    let worker = delivery.join("worker");
+    let supplier = tmp.path().join("supplier");
+    let downstream = tmp.path().join("downstream");
+    let call = |args: &[&str]| {
+        let output = Command::new(EXE)
+            .env_clear()
+            .env("DSIG_THREADS", "2")
+            .env("RAYON_NUM_THREADS", "2")
+            .env("DREGG_AUCTION_TIER", "Everyday80")
+            .stdin(Stdio::null())
+            .args(args)
+            .output()
+            .unwrap();
+        success(&output);
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    // The worker receives only its six private fixture records. Neither
+    // supplier has access to the worker's key or prior job as an input.
+    let isolated = tmp.path().join("worker");
+    fs::create_dir(&isolated).unwrap();
+    fs::set_permissions(&isolated, Permissions::from_mode(0o700)).unwrap();
+    for name in [
+        "opening",
+        "claim.pin",
+        "key",
+        "earned",
+        "retain-intent.sig",
+        "retained-note.bin",
+    ] {
+        fs::copy(worker.join(name), isolated.join(name)).unwrap();
+    }
+    let ledger = market.to_str().unwrap();
+    let supplier = supplier.to_str().unwrap();
+    let downstream = downstream.to_str().unwrap();
+    let worker = isolated.to_str().unwrap();
+    let s = call(&["note-wallet", supplier]);
+    let d = call(&["note-wallet", downstream]);
+    assert_ne!(s["owner"], d["owner"]);
+    let dest = format!("{supplier}/descriptor");
+    let first = ["r1-pay", ledger, worker, &dest, "5", "6"];
+    let a = call(&first);
+    assert_eq!(
+        (a["payment"].as_u64(), a["change"].as_u64()),
+        (Some(5), Some(3))
+    );
+    let paid = head();
+    assert_ne!(claim, paid);
+    assert!(!LocalMarket::open(&market)
+        .unwrap()
+        .pool()
+        .unwrap()
+        .has_retained(channel));
+    let ap = a["pin"].as_str().unwrap();
+    assert_eq!(call(&["note-open", ledger, supplier, ap, "0"])["amount"], 5);
+    let next = format!("{downstream}/descriptor");
+    let second = ["note-pay", ledger, supplier, ap, "0", &next, "4", "4"];
+    let b = call(&second);
+    let bp = b["pin"].as_str().unwrap();
+    let complete = head();
+    assert_eq!(call(&["note-open", ledger, worker, ap, "1"])["amount"], 3);
+    assert_ne!(paid, complete);
+    assert_eq!(
+        call(&["note-open", ledger, downstream, bp, "0"])["amount"],
+        4
+    );
+    assert_eq!(call(&["note-open", ledger, supplier, bp, "1"])["amount"], 1);
+    for (args, original) in [(&first[..], &a), (&second[..], &b)] {
+        let reopened = call(args);
+        assert_eq!(reopened["recovered"], true);
+        assert_eq!(reopened["pin"], original["pin"]);
+        assert_eq!(original["public_out"], 0);
+    }
+    assert_eq!(head(), complete);
+    assert!(receipt::export(&order, &key) == exported);
+    let ledger = LocalMarket::open(&market).unwrap();
+    assert_eq!(ledger.predecessor(complete).unwrap(), Some(paid));
+    assert_eq!(ledger.predecessor(paid).unwrap(), Some(claim));
+    eprintln!("retained R1 worker 8; first {a}; onward {b}");
+}

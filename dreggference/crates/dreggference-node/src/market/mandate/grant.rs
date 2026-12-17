@@ -88,7 +88,16 @@ pub(super) fn issue(
     agent: &ReceiptPqKey,
     cap: u64,
 ) -> Result<Vec<u8>> {
-    let id = deployment(domain, owner.pk(), agent.pk(), cap)?;
+    issue_public(domain, owner, agent.pk(), cap)
+}
+
+pub(super) fn issue_public(
+    domain: [u8; 32],
+    owner: &ReceiptPqKey,
+    agent: &PublicKey,
+    cap: u64,
+) -> Result<Vec<u8>> {
+    let id = deployment(domain, owner.pk(), agent, cap)?;
     let mut auth = Vec::with_capacity(3 * SIG);
     for (seq, turn) in turns(&id, cap).iter().enumerate() {
         let message = host_bound_message(&id, &cap_turn_message(OWNER, seq as u64, turn));
@@ -108,13 +117,23 @@ pub(super) fn open(
     cap: u64,
     auth: &[u8],
 ) -> Result<Home> {
+    open_public(domain, owner_pk, agent.pk(), cap, auth)
+}
+
+pub(super) fn open_public(
+    domain: [u8; 32],
+    owner_pk: &PublicKey,
+    agent_pk: &PublicKey,
+    cap: u64,
+    auth: &[u8],
+) -> Result<Home> {
     if auth.len() != 3 * SIG {
         return Err("invalid reserve endowment length".into());
     }
-    let id = deployment(domain, owner_pk, agent.pk(), cap)?;
+    let id = deployment(domain, owner_pk, agent_pk, cap)?;
     let mut keys = Mldsa44Keyring::new();
     keys.enroll(OWNER, *owner_pk);
-    keys.enroll(AGENT, *agent.pk());
+    keys.enroll(AGENT, *agent_pk);
     let meta = MetaState {
         vk: table_digest(&[]),
         floor_spec: [0; 50],
@@ -156,7 +175,7 @@ pub(super) fn open(
         host.cap_turn_logged(OWNER, host.cap_turn_seq(OWNER), turn, tag)
             .map_err(|e| format!("owner reserve turn: {e:?}"))?;
     }
-    let home = Lair::new(42, AGENT, *agent.pk(), host);
+    let home = Lair::new(42, AGENT, *agent_pk, host);
     check(&home, cap)?;
     Ok(home)
 }
@@ -181,6 +200,11 @@ pub(super) fn check(home: &Home, amount: u64) -> Result<()> {
     Ok(())
 }
 
+pub(super) enum Exercise<'a> {
+    Sign(&'a ReceiptPqKey),
+    Replay(&'a [u8]),
+}
+
 /// Return the two signatures required to replay this exact transition.
 /// A restored decision must use its original signatures.
 pub(super) fn consume(
@@ -190,8 +214,25 @@ pub(super) fn consume(
     award: [u8; 32],
     signature: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
+    if &home.vat.mldsa44_pk != agent.pk() {
+        return Err("wrong reserve agent".into());
+    }
+    exercise(
+        home,
+        amount,
+        award,
+        signature.map_or(Exercise::Sign(agent), Exercise::Replay),
+    )
+}
+
+pub(super) fn exercise(
+    home: &mut Home,
+    amount: u64,
+    award: [u8; 32],
+    exercise: Exercise<'_>,
+) -> Result<Vec<u8>> {
     check(home, amount)?;
-    if home.vat.principal != AGENT || &home.vat.mldsa44_pk != agent.pk() {
+    if home.vat.principal != AGENT {
         return Err("wrong reserve agent".into());
     }
     let host = &mut home.bushel;
@@ -210,10 +251,13 @@ pub(super) fn consume(
     ]);
     let turn = CapTurn::Drop { slot: HELD };
     let seq = host.cap_turn_seq(AGENT);
-    let record = match signature {
-        Some(bytes) if bytes.len() == 2 * SIG => bytes.to_vec(),
-        Some(_) => return Err("invalid reserve award length".into()),
-        None => {
+    let record = match exercise {
+        Exercise::Replay(bytes) if bytes.len() == 2 * SIG => bytes.to_vec(),
+        Exercise::Replay(_) => return Err("invalid reserve award length".into()),
+        Exercise::Sign(agent) => {
+            if &home.vat.mldsa44_pk != agent.pk() {
+                return Err("wrong reserve agent".into());
+            }
             let mut out = Vec::with_capacity(2 * SIG);
             out.extend(
                 agent
@@ -230,7 +274,7 @@ pub(super) fn consume(
         }
     };
     let (choice, release) = record.split_at(SIG);
-    if !mldsa44_verify(agent.pk(), &message, AWARD, choice) {
+    if !mldsa44_verify(&home.vat.mldsa44_pk, &message, AWARD, choice) {
         return Err("agent did not approve this reserve award".into());
     }
     host.cap_turn_logged(AGENT, seq, &turn, release)

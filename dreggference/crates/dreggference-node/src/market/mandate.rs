@@ -2,6 +2,7 @@
 //! Its signing key is discarded before a hold. Recovery can replay its signed
 //! Bushel turns but cannot use the tender key to expand the mandate.
 mod anchor;
+pub(super) mod circulation;
 mod debit;
 mod grant;
 pub(super) fn book_id() -> Result<[u8; 32]> {

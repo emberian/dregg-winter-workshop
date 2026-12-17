@@ -48,6 +48,17 @@ Funding host
   Set DREGG_MARKET_ROOT to the ordered local ledger. Give each operator
   a trusted copy of STATE/provider. Use an independent source for key pins.
 
+Local D12 circulation, existing ordered market, no public outflow
+  DREGG_R1_RETAIN=1 buy-encrypted ORDER
+  note-wallet NEW_PRIVATE_DIR
+  r1-pay MARKET PRIMARY_WORKER DESCRIPTOR AMOUNT CAP
+  note-open MARKET WALLET PAYMENT_PIN SLOT
+  note-pay MARKET WALLET PAYMENT_PIN SLOT DESCRIPTOR AMOUNT CAP
+  Use ORDER/market and ORDER/initial/worker for the primary workshop job.
+  Only share the recipient descriptor file and the returned checkpoint pin.
+  Slot 0 is the payment, slot 1 is change. Supply amounts in quote base units.
+  Local test wallets persist private credentials. Keep JSON reports private.
+
 Operator
   operator MODEL STATE - PRICE CAPACITY JOBS
   resume-operator MODEL STATE - PRICE CAPACITY JOBS
