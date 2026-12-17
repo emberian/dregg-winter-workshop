@@ -394,7 +394,12 @@ pub(super) fn balance() -> Result<(), Box<dyn std::error::Error>> {
     // In compact mode confirm checked each exact debit against its own
     // predecessor. Unrelated deposits may have moved the global balance.
     let vault_balance = pool.vault_balance(&QUOTE);
-    if total + paid * 2 != 140 || (!compact && (vault_balance != 242 || total != 132)) {
+    let expected_vault = if env::var("DREGG_R1_RETAIN").as_deref() == Ok("1") {
+        250
+    } else {
+        242
+    };
+    if total + paid * 2 != 140 || (!compact && (vault_balance != expected_vault || total != 132)) {
         return Err("wrong final balance".into());
     }
     eprintln!("buyer {total} = {change} change + {refund} refund, vault {vault_balance}");

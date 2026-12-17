@@ -16,12 +16,19 @@ use std::{fs::File, os::unix::fs::MetadataExt, path::Path};
 
 type Pin = [u8; 32];
 
+#[path = "r1_retain.rs"]
+mod r1_retain;
+#[cfg(test)]
+pub(crate) use r1_retain::claim_primary;
+pub(crate) use r1_retain::{collect, worker_receipt};
+
 // Deserialize only the cross-check. Never propagate private results, paths
 // or serde diagnostics into the exported receipt.
 #[derive(serde::Deserialize)]
 struct Completion {
     worker_quote: Vec<(u8, u64)>,
     tokens: [u32; 2],
+    settlement: Option<String>,
     #[serde(default)]
     bytes: Vec<u8>,
 }
@@ -49,7 +56,7 @@ fn authorized(
     scope: Pin,
     leaf: Pin,
     pin: &[u8],
-    terminal: Pin,
+    terminal: Option<Pin>,
 ) -> Result<(u8, u32, r1_group::GroupPlan)> {
     let buyer = dir.join("buyer");
     let state = read(&dir.join("state"), 98)?;
@@ -61,12 +68,16 @@ fn authorized(
         .map_err(|_| "invalid R1 buyer voucher")?;
     let tick = verifier.current_voucher().tick;
     let row = r1_group::plan(&terms, tick)?;
-    let digest = sha256(&[b"private-order/settled/v1", &terminal, pin, &state, &wire]);
+    if let Some(terminal) = terminal {
+        let digest = sha256(&[b"private-order/settled/v1", &terminal, pin, &state, &wire]);
+        if read(&dir.join("settled.pin"), 32)? != digest {
+            return Err("R1 terminal differs from authorized settlement".into());
+        }
+    }
     if !matches!(state.len(), 34 | 98)
         || state[1] != tick as u8
         || state[2..34] != leaf
         || pin[64..] != row.earned.to_le_bytes()
-        || read(&dir.join("settled.pin"), 32)? != digest
     {
         return Err("R1 settlement differs from buyer authorization".into());
     }
@@ -114,9 +125,10 @@ pub(crate) fn inspect(order: &Path) -> Result<Report> {
     private(order)?;
     let guard = File::open(order)?;
     guard.try_lock().map_err(|_| "R1 order is active")?;
-    let peer = match read(&order.join("settlement.mode"), 1)?.as_slice() {
-        [0] => false,
-        [2] => true,
+    let (peer, retaining) = match read(&order.join("settlement.mode"), 1)?.as_slice() {
+        [0] => (false, false),
+        [2] => (true, false),
+        [3] => (false, true),
         _ => return Err("expected a noncompact R1 order".into()),
     };
     let complete = order.join("complete.json");
@@ -135,7 +147,19 @@ pub(crate) fn inspect(order: &Path) -> Result<Report> {
         return Err("R1 market is not ready for inspection".into());
     }
     let market = LocalMarket::open(&root)?;
-    let head = market.pool().ok_or("empty R1 market")?;
+    // A later operator spend is a separate decision. Inspect the historical
+    // buyer balance at the final collection, even after the operator moves it.
+    let historical;
+    let (head, expected_terminal) = if retaining && !idle {
+        let last = order.join(if split { "replacement" } else { "initial" });
+        let pin = read(&last.join("pin"), 72)?;
+        let nf = pin.get(32..64).ok_or("short R1 authority")?.try_into()?;
+        let terminal = market.first_spend(nf)?.ok_or("missing R1 claim")?;
+        historical = market.snapshot(terminal)?;
+        (&historical, Some(terminal))
+    } else {
+        (market.pool().ok_or("empty R1 market")?, market.pin())
+    };
     let wallet = DreggFiClientWallet::from_webauthn_prf([42; 32], None)
         .map_err(|_| "cannot reopen R1 buyer")?;
     let mut prior = None;
@@ -206,12 +230,17 @@ pub(crate) fn inspect(order: &Path) -> Result<Report> {
         } else {
             // In particular, a lost peer ACK can leave worker/earned one
             // group behind the accepted first spend. Never bill that mirror.
-            let (worker, ticks, row) = authorized(&dir, terms, o.scope, leaf, &pin, terminal)?;
+            let (worker, ticks, row) =
+                authorized(&dir, terms, o.scope, leaf, &pin, Some(terminal))?;
             let last = !primary || !split;
             if row.terminal != last || row.first != (groups + ticks - 1) * 24 {
                 return Err("noncontiguous R1 groups".into());
             }
-            after.payout_effect_since(&before, funded, nf, QUOTE, row.earned)?;
+            if retaining {
+                after.retained_claim_since(&before, nf, row.refund != 0)?;
+            } else {
+                after.payout_effect_since(&before, funded, nf, QUOTE, row.earned)?;
+            }
             (worker, ticks, row.earned, row.refund)
         };
         if !matches!(worker, 43 | 45)
@@ -270,6 +299,7 @@ pub(crate) fn inspect(order: &Path) -> Result<Report> {
             delivery.extend_from_slice(&token.to_le_bytes());
         }
         if saved.worker_quote != quotes
+            || saved.settlement.as_deref() != retaining.then_some("local_worker_retained")
             || groups != 4
             || record.get(136..) != Some(delivery.as_slice())
         {
@@ -278,7 +308,8 @@ pub(crate) fn inspect(order: &Path) -> Result<Report> {
         delivery.extend(saved.bytes);
     }
     let bill = Bill::reconcile(140, 0, change + refunds, groups.into(), &leases)?;
-    if market.pin() != prior || vault.checked_add(bill.paid()) != Some(250) {
+    let withdrawn = if retaining { 0 } else { bill.paid() };
+    if expected_terminal != prior || vault.checked_add(withdrawn) != Some(250) {
         return Err("R1 settlement differs from market head".into());
     }
     let legs: Vec<_> = quotes
@@ -291,7 +322,7 @@ pub(crate) fn inspect(order: &Path) -> Result<Report> {
             })
         })
         .collect();
-    Ok(Report {
+    let mut report = Report {
         terminal: prior.ok_or("missing terminal")?,
         delivery,
         summary: json!({
@@ -300,5 +331,9 @@ pub(crate) fn inspect(order: &Path) -> Result<Report> {
             "transport":if peer { "peer" } else { "local" },
             "legs":legs, "before":250, "after":vault, "remaining":bill.remaining(),
         }),
-    })
+    };
+    if retaining && !idle {
+        report.summary["settlement"] = "local_worker_retained".into();
+    }
+    Ok(report)
 }

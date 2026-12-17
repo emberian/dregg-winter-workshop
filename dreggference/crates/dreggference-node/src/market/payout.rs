@@ -5,7 +5,7 @@ mod compact;
 #[path = "redeem.rs"]
 mod redeem;
 #[path = "retain.rs"]
-mod retain;
+pub(super) mod retain;
 use dreggference_sdk::dreggfi_router::local_market::RetainTerms;
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum HostMode {

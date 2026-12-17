@@ -97,6 +97,8 @@ struct Order {
     controller: PathBuf,
     buyer: PathBuf,
     wallet: Option<PathBuf>,
+    compact: bool,
+    retaining: bool,
     worker: Option<PathBuf>,
     model: PathBuf,
     sketches: PathBuf,
@@ -159,6 +161,7 @@ impl Order {
             cmd.env("DPW_LIVE_WORKER_BIN", worker);
         }
         cmd.current_dir(&self.root)
+            .env("DREGG_R1_RETAIN", if self.retaining { "1" } else { "0" })
             .env("DREGG_MANAGED_ORDER", "1")
             .env("DREGG_MARKET_ROOT", self.root.join("market"))
             .env("PRIVATE_BUYER", &self.buyer)
@@ -268,7 +271,7 @@ impl Order {
                 retain(&dir, "settled.pin", &settled_pin(&dir, &reply.stdout)?)?;
             }
         }
-        if self.wallet.is_none()
+        if self.compact
             && !dir.join("state").try_exists()?
             && dir.join("buyer/authorized").try_exists()?
         {
@@ -328,7 +331,7 @@ impl Order {
             return Err("unexpected lease state".into());
         }
         let mut settled = dir.join("settled.pin").try_exists()?;
-        let evidence = if self.wallet.is_none() || dir.join("buyer/claim.pin").try_exists()? {
+        let evidence = if self.compact || dir.join("buyer/claim.pin").try_exists()? {
             dir.join("buyer")
         } else {
             dir.join("worker")
@@ -349,7 +352,7 @@ impl Order {
                 return Err("successor authorization failed".into());
             }
         }
-        if self.wallet.is_none() {
+        if self.compact {
             // A compact operator can have committed without returning its
             // receipt. Authenticate the buyer grant even for a live lease.
             let receipt = self
@@ -380,9 +383,9 @@ impl Order {
             let ledger = LocalMarket::open(&self.root.join("market"))?;
             let terminal = ledger
                 .first_spend(pin[32..64].try_into()?)?
-                .ok_or("missing accepted withdrawal")?;
+                .ok_or("missing accepted payment")?;
             if settled_pin(&dir, &terminal)? != exact::<32>(&dir.join("settled.pin"))? {
-                return Err("withdrawal differs from retained terminal".into());
+                return Err("payment differs from retained terminal".into());
             }
         } else {
             let permit = exact::<33>(&dir.join("worker/credit"))?;
@@ -409,16 +412,15 @@ impl Order {
     }
 
     fn settle(&self, lease: &Lease) -> Result<()> {
-        if lease.settled {
+        if lease.settled && !self.retaining {
             return Ok(());
         }
-        let wallet = self.wallet.as_deref().ok_or("awaiting operator payout")?;
         // The wallet recovers an existing terminal by nullifier after a lost
         // acknowledgement. Never issue a fresh channel to repair an exit.
         let pin = exact::<72>(&lease.dir.join("pin"))?;
         let worker = lease.dir.join("worker");
         let claim = worker.join("claim.bin");
-        if !claim.try_exists()? {
+        if !lease.settled && !claim.try_exists()? {
             if self.remote {
                 return Err("missing R1 provider proof".into());
             }
@@ -437,6 +439,18 @@ impl Order {
             tmp.persist_noclobber(&claim)?;
             File::open(&worker)?.sync_all()?;
         }
+        if self.retaining {
+            let terminal = crate::market::r1_report::collect(&self.root, &lease.dir)?;
+            if !lease.settled {
+                retain(
+                    &lease.dir,
+                    "settled.pin",
+                    &settled_pin(&lease.dir, &terminal)?,
+                )?;
+            }
+            return Ok(());
+        }
+        let wallet = self.wallet.as_deref().ok_or("awaiting operator payout")?;
         let withdraw = || -> std::io::Result<std::process::Output> {
             self.command(wallet)
                 .arg("--withdraw")
@@ -480,16 +494,16 @@ impl Order {
         let first = self.start(None)?;
         // Compact payout runs independently. The original funding change
         // can pay for a successor before either operator has withdrawn.
-        if self.wallet.is_some() {
+        if !self.compact {
             self.settle(&first)?;
         }
         let mut payments = vec![(first.worker, first.ticks * 2)];
         let second = if first.ticks < 4 {
             let next = self.start(Some(&first))?;
-            if self.wallet.is_some() {
+            if !self.compact {
                 self.settle(&next)?;
             }
-            if self.wallet.is_some() && first.ticks + next.ticks != 4 {
+            if !self.compact && first.ticks + next.ticks != 4 {
                 return Err(format!(
                     "replacement interrupted; settled {} groups, no third lease",
                     first.ticks + next.ticks
@@ -501,9 +515,7 @@ impl Order {
         } else {
             None
         };
-        if self.wallet.is_none()
-            && (!first.settled || second.as_ref().is_some_and(|next| !next.settled))
-        {
+        if self.compact && (!first.settled || second.as_ref().is_some_and(|next| !next.settled)) {
             return Ok(Outcome::AwaitingPayout);
         }
         let mut balance = self.command(&self.controller);
@@ -537,6 +549,9 @@ impl Order {
             u32::from_le_bytes(record[140..].try_into()?),
         ];
         let mut result = serde_json::json!({"tokens":tokens,"worker_quote":payments,"result":data});
+        if self.retaining {
+            result["settlement"] = "local_worker_retained".into();
+        }
         if self.tag.is_some() {
             // A token can end in a partial UTF-8 sequence. Keep exact bytes.
             let bytes: Vec<u8> = serde_json::from_slice(&verified.stdout)?;
@@ -581,7 +596,7 @@ fn refund_if_idle(root: &Path) -> Result<bool> {
     if !buyer.join("r1-mandate-1").try_exists()?
         || root.join("replacement").try_exists()?
         || root.join("complete.json").try_exists()?
-        || !matches!(exact::<1>(&root.join("settlement.mode"))?, [0] | [2])
+        || !matches!(exact::<1>(&root.join("settlement.mode"))?, [0] | [2] | [3])
     {
         return Ok(false);
     }
@@ -652,13 +667,41 @@ pub(super) fn run(args: &[String]) -> Result<Outcome> {
     if remote && (compact || env::var_os("DREGG_TENDER_DIR").is_some()) {
         return Err("R1 peer requires the noncompact primary".into());
     }
-    let transport = if remote { 2 } else { u8::from(compact) };
+    let retaining = match env::var("DREGG_R1_RETAIN").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        Err(env::VarError::NotPresent) => {
+            root.join("settlement.mode").try_exists()?
+                && exact::<1>(&root.join("settlement.mode"))? == [3]
+        }
+        _ => return Err("expected DREGG_R1_RETAIN=1 or 0".into()),
+    };
+    if retaining
+        && (compact
+            || remote
+            || env::var_os("DREGG_TENDER_DIR").is_some()
+            || !matches!(
+                env::var("DREGG_AUCTION_TIER").as_deref(),
+                Ok("Everyday80") | Err(env::VarError::NotPresent)
+            ))
+    {
+        return Err("R1 retention requires local Everyday80 fixture operators".into());
+    }
+    let transport = if retaining {
+        3
+    } else if remote {
+        2
+    } else {
+        u8::from(compact)
+    };
     let mut order = Order {
         remote,
+        compact,
+        retaining,
         tag: None,
         controller: program("PRIVATE_PURCHASE")?,
         buyer: program("PRIVATE_BUYER")?,
-        wallet: if compact {
+        wallet: if compact || retaining {
             None
         } else {
             Some(program("EARNED_EXIT")?)
