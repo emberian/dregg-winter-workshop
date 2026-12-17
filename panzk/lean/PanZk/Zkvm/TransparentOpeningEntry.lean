@@ -576,6 +576,31 @@ theorem obligations_coins (steps : List Step) (calls : List (Nat × Bool)) (op :
   rw [hks j hj, List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range hj]
   rfl
 
+/-- **The open lemma `nonce`, from the derivation**: with no grinding, the nonce of the proof the
+arena holds is `0`. The opening's entry (`opening_entry`) checks it (`qpEntryMerged_nonce`), and a
+status-`0` run of the entry satisfies the check (`entry_tri`). Hypotheses as `opening_chain`'s. -/
+theorem obligations_nonce (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
+    (desc : List Nat) (rootPos claimOff : Nat)
+    (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
+      (stateWord r) (rootWord r) (claimWord r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
+    (hchk : bookChecked steps calls op = true)
+    (heap : BitVec 64 → BitVec 64 × BitVec 64) (r0 : SRec)
+    (hder : BookSem (book steps calls op) heap (realSponge 12 0x1F) r0)
+    (hreg : r0.region = 0#64) (hsel : r0.arg1 = 0#64) (hstatus : r0.status = 0#64) :
+    r.powBits = 0 → (TransparentOpeningSound.arenaProof r heap).nonce = 0 := by
+  obtain ⟨hentry, re, hent, hre, hres⟩ := opening_entry steps calls op r desc rootPos claimOff hop hchk heap r0 hder
+    hreg hsel hstatus
+  obtain ⟨E, hE, -, -, -, htri⟩ := entry_tri _ heap _ _ _ _ _ _ _ hentry re hent hre hres
+  obtain ⟨_, _, h⟩ := htri _ (tri_txEntryTail E _ _ _ _ _ _ _ _ _ fun a b c => qpEntryMerged_nonce E _ _ _ _ _ _ _ a b c)
+  intro hp
+  have h0 := h hp
+  rw [hE] at h0
+  show (heapStream heap 0#64 (SemVmQueryPhase.fdShape r (openingPlan r)).noncePos).toNat = 0
+  rw [h0]
+  rfl
+
+#assert_std_axioms opening_entry obligations_nonce
+
 open PanZk.Zkvm.TransparentOpeningSound (Obligations verifyBound_of_obligations digestW claimAt extW_congr
   flatMap_congr arenaProof resumed coinsAt)
 open Dsig.Spine.BinPcsVerify (verifyBound)
@@ -585,13 +610,13 @@ open PanZk.Zkvm.TransparentDuplex (perm stateOf)
 (`bookChecked`), whose binding step is `bindProg (bindPairs ..)` on the opening's state, root and
 claim words of row `r` and whose opening is `openingBook r desc (4 + nRegions steps)` with its plan
 and row, in an accepted run over the real sponge, with `A` and `E` the absorbed and exports
-streams: when the open lemmas hold of the arena (`Obligations`: the nonce, the field half and the
-query phase), the bound verifier accepts the proof the arena holds, against the six words of `A`
+streams: when the open lemmas hold of the arena (`Obligations`: the field half and the query
+phase), the bound verifier accepts the proof the arena holds, against the six words of `A`
 from `rootPos` as the commitment root and the claim the closing step exported (`r.bitVars`
 coordinates and the value, six words apart from `claimOff`), resuming from any sponge state whose
 lanes are the state of the duplex run of `calls` on `A` under Keccak-p[1600, 12]. The proof's
-shape, its coins and the grinding coin come from the derivation (`obligations_shape`,
-`obligations_coins`, `powWord_clear`). Who discharges the hypotheses: `hop` and `hchk` are how
+shape, its coins, the grinding coin and the nonce come from the derivation (`obligations_shape`,
+`obligations_coins`, `powWord_clear`, `obligations_nonce`). Who discharges the hypotheses: `hop` and `hchk` are how
 `TransparentEmit.emit` builds and checks the book; `hder`, `hreg`, `hsel`, `hstatus` as in
 `TransparentDuplex.driver_sound_real`; `hobl` the open lemmas, from the opening's entry
 derivation that `opening_inputs` gives. -/
@@ -629,7 +654,8 @@ theorem opening_accepts (steps : List TransparentEmit.Step) (calls : List (Nat �
   exact verifyBound_of_obligations r heap (resumed ks) (TransparentOpeningCoins.obligations_shape r heap hsh)
     (obligations_coins steps calls op r desc rootPos claimOff hop hchk heap r0 hder hreg hsel hstatus ks
       fun j hj => by rw [hks j hj, hS j hj])
-    (TransparentOpeningCoins.powWord_clear r heap _ hplan hco hcalls) hobl
+    (TransparentOpeningCoins.powWord_clear r heap _ hplan hco hcalls)
+    (obligations_nonce steps calls op r desc rootPos claimOff hop hchk heap r0 hder hreg hsel hstatus) hobl
 
 #assert_std_axioms openingChecked_facts book_opening_at qpStages_length openingBook_src0 openingBook_src1
   opening_chain obligations_coins opening_accepts
