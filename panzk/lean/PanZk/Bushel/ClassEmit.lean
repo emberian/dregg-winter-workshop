@@ -4,8 +4,12 @@ import PanZk.Bushel.CapCell
 
 /-! Write the classes of the kit as the cycle registers them. For each class
 `<name>_step.wprog` is its circuit (`Kit.Class.circuit`, as `WPRG` v1) and
-`<name>_step.ports` its ports (`Kit.Class.ports`, as `WPRT` v1): the escrow
-(`Escrow.cls`), the voice (`Voice.cls`) and the capability (`Cap.cls`). The
+`<name>_step.ports` its ports (`Kit.Class.ports`, as `WPRT` v2): the escrow
+(`Escrow.cls`), the voice (`Voice.cls`) and the capability (`Cap.cls`). A
+class with Joins also has `<name>_join.wprog` and `<name>_join.ports`, its
+Join program (`Kit.Join.circuit`, `Kit.Join.ports`), which the cycle
+registers as the join program of the class's tree (`Cycle::register_tree`):
+the capability (`Cap.join`). The
 bytes are written only when they decode to a circuit of the same counters.
 Run from panzk/lean: `lake exe panzk-class-emit ../crates/panzk-zkvm/artifacts`
 (`scripts/emit-all`, job `panzk/class-steps`). `panzk-zkvm` registers each
@@ -38,28 +42,37 @@ def sizes (name : String) (cl : Kit.Class C S R Y) : IO Unit := do
   IO.println s!"{name}: every arm, guards only: {rowsOf cl (cl.parms.map fun a => { a with body := .skip })}"
   IO.println s!"{name}: every arm: {rowsOf cl cl.parms}"
 
-/-- Write `<name>_step.wprog` and `<name>_step.ports` for a class. -/
-def emit (dir name : String) (cl : Kit.Class C S R Y) : IO Unit := do
-  let c := cl.circuit
-  IO.println s!"{name} step: {c.numWords} words, {c.andRows.length} and rows, {c.mulRows.length} mul rows, output offset {c.outputOffset}"
+/-- Write `<stem>.wprog` and `<stem>.ports` for a circuit under its ports. -/
+def write (dir stem : String) (c : WordCircuit) (ports : PanZk.Zkvm.CycleSound.Ports) : IO Unit := do
+  IO.println s!"{stem}: {c.numWords} words, {c.andRows.length} and rows, {c.mulRows.length} mul rows, output offset {c.outputOffset}"
   let bytes := encodeWordCircuitWprg c
   match decodeWordCircuitWprg bytes with
   | .ok d =>
     if d.numWords != c.numWords || d.andRows.length != c.andRows.length ||
         d.mulRows.length != c.mulRows.length || d.outputOffset != c.outputOffset then
-      throw (IO.userError s!"{name}_step.wprog does not decode to the circuit")
-  | .error _ => throw (IO.userError s!"{name}_step.wprog does not decode")
-  IO.FS.writeBinFile s!"{dir}/{name}_step.wprog" bytes
-  IO.FS.writeBinFile s!"{dir}/{name}_step.ports" (PanZk.Zkvm.CycleTab.encodePorts cl.ports)
+      throw (IO.userError s!"{stem}.wprog does not decode to the circuit")
+  | .error _ => throw (IO.userError s!"{stem}.wprog does not decode")
+  IO.FS.writeBinFile s!"{dir}/{stem}.wprog" bytes
+  IO.FS.writeBinFile s!"{dir}/{stem}.ports" (PanZk.Zkvm.CycleTab.encodePorts ports)
   IO.println s!"wrote {bytes.size} bytes"
+
+/-- Write `<name>_step.wprog` and `<name>_step.ports` for a class. -/
+def emit (dir name : String) (cl : Kit.Class C S R Y) : IO Unit :=
+  write dir s!"{name}_step" cl.circuit cl.ports
+
+/-- Write `<name>_join.wprog` and `<name>_join.ports` for a class's Joins. -/
+def emitJoin (dir name : String) {cl : Kit.Class C S R Y} (j : Kit.Join cl) : IO Unit :=
+  write dir s!"{name}_join" j.circuit j.ports
 
 def main (args : List String) : IO Unit := do
   if args == ["sizes"] then
     sizes "escrow" PanZk.Bushel.Escrow.cls
     sizes "voice" PanZk.Bushel.Voice.cls
     sizes "cap" PanZk.Bushel.Cap.cls
+    IO.println s!"cap: join: {PanZk.Bushel.Cap.join.circuit.andRows.length}"
     return
   let [dir] := args | throw (IO.userError "expected the artifacts directory")
   emit dir "escrow" PanZk.Bushel.Escrow.cls
   emit dir "voice" PanZk.Bushel.Voice.cls
   emit dir "cap" PanZk.Bushel.Cap.cls
+  emitJoin dir "cap" PanZk.Bushel.Cap.join

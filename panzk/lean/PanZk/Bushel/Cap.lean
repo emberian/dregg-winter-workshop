@@ -35,6 +35,10 @@ which touches no cell but the child, and revocation is one word of the
 parent. `Grant.Within` is `attenuates64` (`PanZk.Authmesh.Decision`) on
 words, `Covers` is `covers64`, and the meter is `chargeFits64`.
 
+`joins` is the class's Join and `joinProg joinParms` the program that
+computes it (`join_run`): on the words of a parent's state and a child's it
+decides `vouches`, which gives `Derived` (`vouches_derived`).
+
 `Lin pubs` is the lineage of a capability in the turns a history published:
 the `mint` its root made, or the `derive` its deriver made together with the
 lineage of a parent whose holder that deriver is and whose grant its grant
@@ -852,8 +856,188 @@ theorem revoke_blocks {c : Call} {p q : St} {r : Result} (h : Accepted c p r) (h
   have same : p.epoch.toNat = q.epoch.toNat := by rw [← e1, e2]
   omega
 
+/-! ## The Join, on words
+
+`vouches p c` is the decision the class's Join program makes on the words of
+a parent's state and a child's. Its grant clause `Grant.within` is the word
+decision `attenuates64` of `PanZk.Authmesh.Decision` on the two grants
+(`PanZk.Bushel.CapAuthmesh.within_attenuates64`): the same root, a scope no
+wider, a sub-mask, both slices ending within a word and the child's inside
+the parent's, no later expiry. -/
+
+/-- The scope of `g` is no wider than the scope of `p`, on words
+    (`narrows64`). -/
+def narrows (g p : Grant) : Bool :=
+  p.scopeTag == 0 && (g.scopeTag == 0 || g.scopeTag == 1 || g.scopeTag == 2) ||
+    p.scopeTag == 1 && (g.scopeTag == 1 || g.scopeTag == 2) && g.scopeB == p.scopeB ||
+    p.scopeTag == 2 && g.scopeTag == 2 && g.scopeB == p.scopeB &&
+      p.scope.is g.scope.a g.scope.b g.scope.c g.scope.d g.scope.e g.scope.f g.scope.g
+
+/-- `g` grants nothing `p` does not, on words (`attenuates64`). -/
+def Grant.within (g p : Grant) : Bool :=
+  g.root == p.root && narrows g p && (g.mask &&& p.mask) == g.mask &&
+    leW g.cap (maxW - g.offset) && leW p.cap (maxW - p.offset) &&
+    leW p.offset g.offset && leW (g.offset + g.cap) (p.offset + p.cap) && leW g.expiry p.expiry
+
+theorem narrows_sound {g p : Grant} (h : narrows g p = true) : Narrows g p := by
+  simp only [narrows, Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq, Name.is_iff] at h
+  rcases h with (⟨any, tags⟩ | ⟨⟨one, tags⟩, cls⟩) | ⟨⟨⟨two, tag⟩, cls⟩, obj⟩
+  · refine .inl ⟨any, ?_⟩
+    rcases tags with (t | t) | t
+    · exact .inl t
+    · exact .inr (.inl t)
+    · exact .inr (.inr t)
+  · exact .inr (.inl ⟨one, tags, cls⟩)
+  · refine .inr (.inr ⟨two, tag, cls, ?_⟩)
+    rw [obj]
+
+/-- **The word decision gives the attenuation.** -/
+theorem Grant.within_sound {g p : Grant} (h : g.within p = true) : g.Within p := by
+  simp only [Grant.within, Bool.and_eq_true, beq_iff_eq, leW_iff] at h
+  obtain ⟨⟨⟨⟨⟨⟨⟨root, nar⟩, mask⟩, gfit⟩, pfit⟩, lo⟩, hi⟩, exp⟩ := h
+  have m : maxW.toNat = 18446744073709551615 := rfl
+  have gsub : (maxW - g.offset).toNat = maxW.toNat - g.offset.toNat :=
+    BitVec.toNat_sub_of_le (BitVec.le_def.mpr (by rw [m]; have := g.offset.isLt; omega))
+  have psub : (maxW - p.offset).toNat = maxW.toNat - p.offset.toNat :=
+    BitVec.toNat_sub_of_le (BitVec.le_def.mpr (by rw [m]; have := p.offset.isLt; omega))
+  rw [gsub, m] at gfit
+  rw [psub, m] at pfit
+  have gadd : (g.offset + g.cap).toNat = g.offset.toNat + g.cap.toNat := by
+    rw [BitVec.toNat_add]
+    have := g.offset.isLt
+    exact Nat.mod_eq_of_lt (by omega)
+  have padd : (p.offset + p.cap).toNat = p.offset.toNat + p.cap.toNat := by
+    rw [BitVec.toNat_add]
+    have := p.offset.isLt
+    exact Nat.mod_eq_of_lt (by omega)
+  rw [gadd, padd] at hi
+  exact ⟨root, narrows_sound nar, mask, lo, hi, exp⟩
+
+/-- The decision of a Join on a parent's state `p` and a child's `c`
+    (`Derived`, with the grant clause as `Grant.within`). -/
+def vouches (p c : St) : Bool :=
+  p.seq != 0 && p.dropped == 0 && (p.parent.any == 0 || p.vouched != 0) && c.seq != 0 &&
+    p.self.is c.parent.a c.parent.b c.parent.c c.parent.d c.parent.e c.parent.f c.parent.g &&
+    c.parentEpoch == p.epoch && c.deriver == p.holder && c.grant.within p.grant
+
+/-- **What the Join decides is a derivation.** -/
+theorem vouches_derived {p c : St} (h : vouches p c = true) : Derived p c := by
+  simp only [vouches, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, bne_iff_ne, ne_eq,
+    Name.is_iff, Name.any_eq_zero] at h
+  obtain ⟨⟨⟨⟨⟨⟨⟨popen, alive⟩, ent⟩, copen⟩, from_⟩, epoch⟩, by_⟩, within⟩ := h
+  refine ⟨popen, alive, ent, copen, ?_, epoch, by_, Grant.within_sound within⟩
+  rw [from_]
+
+/-- The kinds of Join of the class: `0`, a parent vouches for a child, which
+    continues vouched. -/
+def joins : List (W × JoinArm St) := [(0, ⟨vouches, fun _ c => vouch c⟩)]
+
+/-- A Join of the class is a derivation, and leaves the child vouched. -/
+theorem joined {tag : W} {p c t : St} (h : joinStep joins tag p c = some t) :
+    Derived p c ∧ t = vouch c := by
+  obtain ⟨a, mem, ok, rfl⟩ := joinStep_some h
+  simp only [joins, List.mem_cons, Prod.mk.injEq, List.not_mem_nil, or_false] at mem
+  obtain ⟨-, rfl⟩ := mem
+  exact ⟨vouches_derived ok, rfl⟩
+
+/-- The scope clause of the Join's guard: the child's scope at slots
+    `45 .. 53`, the parent's at `9 .. 17`. -/
+def narrowsG : G :=
+  G.any [G.all [G.eq (.var 9) (.lit 0),
+      G.any [G.eq (.var 45) (.lit 0), G.eq (.var 45) (.lit 1), G.eq (.var 45) (.lit 2)]],
+    G.all [G.eq (.var 9) (.lit 1), G.any [G.eq (.var 45) (.lit 1), G.eq (.var 45) (.lit 2)],
+      G.eq (.var 46) (.var 10)],
+    G.all [G.eq (.var 9) (.lit 2), G.eq (.var 45) (.lit 2), G.eq (.var 46) (.var 10),
+      G.all ((List.range 7).map fun i => G.eq (.var (47 + i)) (.var (11 + i)))]]
+
+/-- The grant clause of the Join's guard (`Grant.within`): the child's grant
+    at slots `39 .. 53`, the parent's at `3 .. 17`. -/
+def withinG : G :=
+  G.all [G.eq (.var 39) (.var 3), narrowsG, G.eq (.and (.var 41) (.var 5)) (.var 41),
+    G.le (.var 43) (.sub (.const maxW) (.var 42)), G.le (.var 7) (.sub (.const maxW) (.var 6)),
+    G.le (.var 6) (.var 42), G.le (.add (.var 42) (.var 43)) (.add (.var 6) (.var 7)),
+    G.le (.var 44) (.var 8)]
+
+/-- The Join program's one kind. Slot `0` is the kind; the parent's state is
+    slots `1 .. 36` and the child's `37 .. 72`, each in the order of
+    `St.cells`. An accepted Join sets the child's `vouched` word. -/
+def deriveJ : JArm where
+  tag := 0
+  g := G.all [G.ne (.var 1) (.lit 0), G.eq (.var 2) (.lit 0),
+    G.any [G.eq (anyAt 23) (.lit 0), G.ne (.var 20) (.lit 0)], G.ne (.var 37) (.lit 0),
+    G.all ((List.range 7).map fun i => G.eq (.var (59 + i)) (.var (30 + i))),
+    G.eq (.var 58) (.var 19), G.eq (.var 57) (.var 4), withinG]
+  body := sets [(56, .lit 1)]
+
+/-- The kinds of the Join program, in the order of `joins`. -/
+def joinParms : List JArm := [deriveJ]
+
+/-- **The Join program computes the Join**, for every kind word and every
+    two states: it accepts exactly when `joinStep` joins, and commits the
+    parent's cells as they were and the cells of the vouched child. -/
+theorem join_run (tag : W) (p c : St) :
+    ((joinProg joinParms).run ⟨1, 72, 8192#64⟩ (opEnv [tag] (p.cells ++ c.cells))).1 =
+      (joinStep joins tag p c).map fun t => p.cells ++ t.cells :=
+  joinProg_run _ _ joinParms joins _ tag p c rfl (.cons (by join_link) .nil)
+
+theorem join_ok : (joinProg joinParms).ok ⟨1, 72, 8192#64⟩ = true := by decide +kernel
+
+theorem join_ticks : (joinProg joinParms).maxTicks ≤ 3 := by decide +kernel
+
 #assert_std_axioms run_words accepted_seq step_open accepted_born accepted_exercise
   accepted_revoke accepted_alive Grant.Within.inside Lin.mono Lin.same lin_origin revoke_blocks
+/-! ## One derivation, joined and revoked
+
+A root (`800`) mints a capability named `1 .. 7`, and derives from it, for
+an agent (`801`), one operation on one class with units `[100, 150)` until
+era `40`. The Join vouches for the child against the parent as minted; the
+vouched child is exercised once and then needs a Join again; after the
+parent's revoke no Join vouches for it; and a child that states another
+root than its parent's, or was derived by another principal than the
+parent's holder, is never vouched. -/
+
+private def callOf (tag caller seq : W) (ps : List (Nat × W)) : Call :=
+  Call.ofFn fun i =>
+    match i with
+    | 0 => tag | 1 => caller | 6 => seq
+    | i => ((ps.find? fun q => q.1 + 8 == i).map (·.2)).getD 0
+
+private def after (cs : List Call) (s : St) : Option St :=
+  cs.foldlM (fun s c => (step c s).map (·.st)) s
+
+private def vacantCap : St := St.ofFn fun _ => 0
+
+private def nameAt (at_ : Nat) (first : Nat) : List (Nat × W) :=
+  (List.range 7).map fun i => (at_ + i, BitVec.ofNat 64 (first + i))
+
+private def minted : Option St := after [callOf 0 800 0 (nameAt 14 1)] vacantCap
+
+private def deriveCall (by_ root : W) : Call :=
+  callOf 1 by_ 0 ([(0, 801), (1, 4), (2, 100), (3, 50), (4, 40), (5, 1), (6, 9), (21, root),
+    (22, 0)] ++ nameAt 14 8 ++ nameAt 23 1)
+
+private def useCall (seq : W) : Call :=
+  callOf 2 801 seq ([(0, 4), (1, 5), (2, 9)])
+
+private def joinedWith (parent child : Option St) : Option St :=
+  parent.bind fun p => child.bind fun c => joinStep joins 0 p c
+
+private def child : Option St := after [deriveCall 800 800] vacantCap
+
+#guard ((joinedWith minted child).map (·.vouched)) = some 1
+#guard ((child.bind fun c => step (useCall 1) c).map (·.why)) = some 31
+#guard (((joinedWith minted child).bind fun c => step (useCall 1) c).map (·.why)) = some 0
+#guard (((joinedWith minted child).bind fun c => after [useCall 1] c).bind fun c =>
+  step (useCall 2) c).map (·.why) = some 31
+#guard (joinedWith (minted.bind (after [callOf 3 800 1 []])) child).isNone
+#guard ((after [deriveCall 800 999] vacantCap).map (·.seq)) = some 1
+#guard (joinedWith minted (after [deriveCall 800 999] vacantCap)).isNone
+#guard ((after [deriveCall 801 800] vacantCap).map (·.seq)) = some 1
+#guard (joinedWith minted (after [deriveCall 801 800] vacantCap)).isNone
+#guard (joinedWith child child).isNone
+#guard (minted.bind fun p => child.bind fun c => joinStep joins 1 p c).isNone
+
+#assert_std_axioms Grant.within_sound vouches_derived joined join_run
 
 
 end PanZk.Bushel.Cap
