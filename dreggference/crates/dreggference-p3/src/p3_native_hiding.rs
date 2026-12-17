@@ -48,8 +48,15 @@ fn expand(v: &[F]) -> Vec<Vec<K>> {
 
 // Gauss–Jordan over Poly64; leaves the pivot-basis map for null vectors.
 fn reduce(m: &mut [Vec<K>]) -> Vec<usize> {
+    let end = m[0].len();
+    reduce_upto(m, end)
+}
+
+// Gauss–Jordan with pivots in columns `0..end` only. The rows after the
+// returned pivots are zero on those columns.
+fn reduce_upto(m: &mut [Vec<K>], end: usize) -> Vec<usize> {
     let mut pivots = Vec::new();
-    for h in 0..m[0].len() {
+    for h in 0..end {
         let k = pivots.len();
         let Some(sel) = (k..m.len()).find(|&i| m[i][h] != O) else {
             continue;
@@ -143,7 +150,8 @@ pub(crate) const S03: Shape = Shape {
 /// one fold group of 6 below 1,024 high positions. The upper half of the
 /// first share gives 256 free blocks. One kernel vector gives 57 × 64 =
 /// 3,648 correction bits against 39 × 192 = 7,488 wiring bits; the screen
-/// takes three (P3ExitGraph.lean, "Layout and the screen before release").
+/// takes three, each one on the logical pairs (`upper_kernel`;
+/// P3ExitGraph.lean, "Layout and the screen before release").
 pub(crate) const EXIT: Shape = Shape {
     words: 1 << 14,
     table: 1 << 15,
@@ -285,6 +293,29 @@ impl Sparse {
         }
         out
     }
+    // Adds cell `i` to a running sum: a mask word into `word`, gate terms
+    // into `acc` by stencil. `finish` adds the stencil sums to `word`.
+    fn accumulate(&self, i: usize, acc: &mut [F], word: &mut [F; 64]) {
+        if let Some(m) = self.mask(i) {
+            for (x, &y) in word.iter_mut().zip(m) {
+                *x += y
+            }
+            return;
+        }
+        for &code in &self.terms[self.offsets[i]..self.offsets[i + 1]] {
+            acc[(code & 255) as usize] += self.hi[(code >> 8) as usize];
+        }
+    }
+    fn finish(&self, acc: &mut [F], word: &mut [F; 64]) {
+        for (a, st) in acc.iter_mut().zip(&self.stencil) {
+            if *a != Z {
+                for (x, &y) in word.iter_mut().zip(st) {
+                    *x += *a * y
+                }
+                *a = Z;
+            }
+        }
+    }
     fn folded(&self, v: &[F]) -> Vec<F> {
         let low = eq(&v[..6]);
         let dot = |st: &[F; 64]| st.iter().zip(&low).fold(Z, |s, (&x, &y)| s + x * y);
@@ -396,18 +427,16 @@ const NF: usize = 43;
 const WIDTH: usize = 3 * NF;
 type Col = [u64; WIDTH];
 
-// The kernel vectors the screen takes: the last non-pivot columns of the
-// eliminated high system that are entirely free blocks with an odd index.
-// With h high variables and half = 2^(h-1), a vector supported on share
-// pairs alone is P · (1 + W_(h-1)) on the high domain: zero at positions
-// half..2·half whether or not they are opened. A free block g adds X_g,
-// on those positions the product of W_k over the bits k of g, never zero;
-// it repeats values when g is even (W_k is 2^k-to-one there for k > 0) and
-// for odd g it is injective on every block of S03's 9 variables and on 121
-// of the 128 odd upper-half blocks of ExitP's 10 (not 261, 263, 273, 291,
-// 321, 363, 439), Poly64 Cantor basis. The root check tests the vector it
-// gets. `free` lists the free blocks in the order of the columns after the
-// `half` pairs.
+// S03's kernel vector: the last non-pivot column of the eliminated high
+// system that is an entirely free block with an odd index. With h high
+// variables and half = 2^(h-1), a vector supported on share pairs alone is
+// P · (1 + W_(h-1)) on the high domain: zero at positions half..2·half
+// whether or not they are opened. A free block g adds X_g, on those
+// positions the product of W_k over the bits k of g, never zero; it repeats
+// values when g is even (W_k is 2^k-to-one there for k > 0) and for odd g it
+// is injective on every block of S03's 9 variables, Poly64 Cantor basis.
+// The root check tests the vector it gets. `free` lists the free blocks in
+// the order of the columns after the `half` pairs.
 fn kernel_columns(
     piv: &[usize],
     free: &[usize],
@@ -429,6 +458,269 @@ fn kernel_row(a: &[Vec<K>], piv: &[usize], free: usize) -> Vec<K> {
         d[p] = row[free];
     }
     d
+}
+
+/// The kernel vectors the screen takes, over the high positions, and the
+/// vector of their span whose evaluations over the high domain it checks.
+pub(crate) struct Kernel {
+    /// The tests that rebuild a packet's table from its corrections read the
+    /// vectors themselves; the screen reads their parts.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) vectors: Vec<Vec<K>>,
+    /// Each vector's parts on the logical blocks.
+    pub(crate) parts: Vec<Vec<Part>>,
+    pub(crate) entropy: Vec<K>,
+    /// The column the report names.
+    column: usize,
+    /// The rank of the high rows on the share-pair and free-block columns.
+    rank: usize,
+}
+
+// Public, fixed coefficients for the combinations the kernel takes.
+fn constants(n: usize) -> Vec<K> {
+    let mut s = 0x9e37_79b9_7f4a_7c15u64;
+    (0..n)
+        .map(|_| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            K::new(s)
+        })
+        .collect()
+}
+
+// Binary kernel vectors of `rows` (bit c of a row is its entry in column c
+// of n): reduced echelon form with pivots taken from the last column down,
+// then the vector of each of the `count` lowest non-pivot columns, with that
+// column.
+fn binary_kernel(mut rows: Vec<Vec<u64>>, n: usize, count: usize) -> Vec<(usize, Vec<bool>)> {
+    let bit = |r: &[u64], c: usize| r[c / 64] >> (c % 64) & 1 == 1;
+    let mut piv = Vec::new();
+    for c in (0..n).rev() {
+        let k = piv.len();
+        let Some(s) = (k..rows.len()).find(|&i| bit(&rows[i], c)) else {
+            continue;
+        };
+        rows.swap(k, s);
+        let p = rows[k].clone();
+        for (i, r) in rows.iter_mut().enumerate() {
+            if i != k && bit(r, c) {
+                for (x, y) in r.iter_mut().zip(&p) {
+                    *x ^= y
+                }
+            }
+        }
+        piv.push(c);
+    }
+    (0..n)
+        .filter(|c| !piv.contains(c))
+        .take(count)
+        .map(|f| {
+            let mut w = vec![false; n];
+            w[f] = true;
+            for (&p, r) in piv.iter().zip(&rows) {
+                w[p] = bit(r, f);
+            }
+            (f, w)
+        })
+        .collect()
+}
+
+/// The kernel vectors of a layout whose committed table has a word-free upper
+/// half, as vectors over the columns of `restricted`, with their parts. The
+/// switching rows vanish on that half, so its columns (the upper pairs and
+/// the free blocks) absorb every high row they can; the rows left vanish
+/// there and are binary or have their entries in small subfields, so their
+/// binary coordinates on the logical pairs are a binary system. Kernel vector
+/// `v` is `Σ_m c_vm w_m` on the logical pairs over `PER` binary kernel
+/// vectors `w_m` of its own, with the upper columns solved from it: `PER`
+/// parts, each the value `c_vm` on both shares of the blocks of `w_m`.
+/// The wiring's word rounds above the low block see each part along one
+/// field line. At the payment test's withdrawal (seed 198) three vectors of
+/// 3 parts reach 6,336 of the 7,488 wiring bits, of 4 parts 6,912, and of 6
+/// parts all of them.
+/// The entropy vector combines all the binary vectors with fixed generic
+/// coefficients and gives every upper column without a pivot a generic
+/// value. Over the Cantor basis its evaluations at the first `2^k` domain
+/// positions, `k ≤ 8`, read only the logical pairs below `2^k`. The binary
+/// elimination takes its pivots from the last column down, so when they all
+/// lie above `2^k` and the lowest free columns are `0, 1, 2, ...`, those
+/// evaluations are `c₀ + c₁ x + c₂ W₁(x) + ...`: never zero and never
+/// repeated. The root check tests the entropy vector at every position.
+#[allow(clippy::type_complexity)]
+fn upper_kernel(
+    shape: &Shape,
+    restricted: &[Vec<K>],
+) -> Result<(Vec<Vec<K>>, Vec<Vec<Part>>, Vec<K>, usize), Error> {
+    const PER: usize = 6;
+    let logical = shape.words >> shape.low;
+    let width = restricted[0].len();
+    let upper = width - logical;
+    let order: Vec<usize> = (logical..width).chain(0..logical).collect();
+    let mut m: Vec<Vec<K>> = restricted
+        .iter()
+        .map(|r| order.iter().map(|&c| r[c]).collect())
+        .collect();
+    let piv = reduce_upto(&mut m, upper);
+    let mut binary = Vec::new();
+    for r in &m[piv.len()..] {
+        for b in 0..64 {
+            let mut row = vec![0u64; logical.div_ceil(64)];
+            for (c, x) in r[upper..].iter().enumerate() {
+                row[c / 64] |= (x.to_bits() >> b & 1) << (c % 64);
+            }
+            if row.iter().any(|&x| x != 0) {
+                binary.push(row);
+            }
+        }
+    }
+    let ws = binary_kernel(binary, logical, PER * shape.vectors);
+    if ws.len() != PER * shape.vectors {
+        return Err(Error::HighRank);
+    }
+    // Solve the upper pivots from the logical values and the other upper
+    // columns, then return to the column order of `restricted`.
+    let solve = |low: &[K], rest: &[K]| {
+        let mut x = rest.to_vec();
+        x.extend_from_slice(low);
+        for &p in &piv {
+            x[p] = O;
+        }
+        for (row, &p) in m.iter().zip(&piv) {
+            x[p] = row.iter().zip(&x).fold(O, |s, (&a, &b)| s + a * b);
+        }
+        let mut y = vec![O; width];
+        for (&c, &v) in order.iter().zip(&x) {
+            y[c] = v;
+        }
+        y
+    };
+    let c = constants(2 * ws.len() + upper);
+    let combine = |coefficients: &[K], vectors: &[(usize, Vec<bool>)]| {
+        let mut low = vec![O; logical];
+        for ((_, w), &k) in vectors.iter().zip(coefficients) {
+            for (x, &b) in low.iter_mut().zip(w) {
+                if b {
+                    *x += k
+                }
+            }
+        }
+        low
+    };
+    let zero = vec![O; upper];
+    let mut vectors = Vec::new();
+    let mut parts = Vec::new();
+    for (w, k) in ws.chunks_exact(PER).zip(c.chunks_exact(PER)) {
+        vectors.push(solve(&combine(k, w), &zero));
+        parts.push(
+            w.iter()
+                .zip(k)
+                .map(|((_, w), &a)| Part {
+                    a,
+                    b: a,
+                    blocks: (0..logical).filter(|&g| w[g]).collect(),
+                })
+                .collect(),
+        );
+    }
+    let entropy = solve(&combine(&c[ws.len()..], &ws), &c[2 * ws.len()..]);
+    Ok((vectors, parts, entropy, ws[0].0))
+}
+
+/// The kernel vectors the screen takes at one tape. `free` lists the free
+/// blocks in the order of the columns after the `half` share pairs.
+pub(crate) fn kernel(shape: &Shape, high: &[Vec<K>], free: &[usize]) -> Result<Kernel, Error> {
+    let half = shape.half();
+    // For the high recovery, arbitrary S blocks give columns
+    // i XOR (i+half). X yields a further column i only for entirely
+    // free blocks. Compare this map against all original columns.
+    let restricted: Vec<Vec<K>> = high
+        .iter()
+        .map(|row| {
+            (0..half)
+                .map(|i| row[i] + row[half + i])
+                .chain(free.iter().map(|&g| row[g]))
+                .collect()
+        })
+        .collect();
+    let mut matrix = restricted.clone();
+    let piv = reduce(&mut matrix);
+    if piv.len() != matrix.len() {
+        return Err(Error::HighRank);
+    }
+    let (columns, parts, entropy, column) = if shape.table > shape.words {
+        upper_kernel(shape, &restricted)?
+    } else {
+        let chosen = kernel_columns(&piv, free, half, matrix[0].len(), shape.vectors);
+        if chosen.len() != shape.vectors {
+            return Err(Error::HighRank);
+        }
+        let columns: Vec<_> = chosen.iter().map(|&f| kernel_row(&matrix, &piv, f)).collect();
+        let entropy = columns[0].clone();
+        (columns, vec![], entropy, chosen[0])
+    };
+    let positions = |x: &[K]| {
+        let mut d = x[..half].to_vec();
+        d.extend_from_slice(&x[..half]);
+        for (&i, &t) in free.iter().zip(&x[half..]) {
+            d[i] += t;
+        }
+        d
+    };
+    let vectors: Vec<_> = columns.iter().map(|x| positions(x)).collect();
+    let entropy = positions(&entropy);
+    let parts = if parts.is_empty() {
+        vectors.iter().map(|d| self::parts(shape, d)).collect()
+    } else {
+        parts
+    };
+    for d in vectors.iter().chain([&entropy]) {
+        if !high
+            .iter()
+            .all(|r| r.iter().zip(d).fold(O, |s, (&a, &b)| s + a * b) == O)
+        {
+            return Err(Error::HighRank);
+        }
+    }
+    Ok(Kernel {
+        vectors,
+        parts,
+        entropy,
+        column,
+        rank: piv.len(),
+    })
+}
+
+/// One part of a kernel vector D on the logical blocks: the value `a` on
+/// the first share and `b` on the second of each listed block. D on the
+/// logical blocks is the sum of its parts. Every correction row is linear in
+/// D and in the table, so a part's blocks are summed before anything that
+/// depends on its value: the rows cost one cell sum per lane and part.
+pub(crate) struct Part {
+    a: K,
+    b: K,
+    blocks: Vec<usize>,
+}
+
+// D's parts by value: the logical blocks on which D is nonzero, grouped by
+// its values on the two shares, in order of first appearance.
+fn parts(shape: &Shape, d: &[K]) -> Vec<Part> {
+    let mut out: Vec<Part> = Vec::new();
+    for g in 0..shape.words >> shape.low {
+        let (a, b) = (d[g], d[g + shape.half()]);
+        if a == O && b == O {
+            continue;
+        }
+        match out.iter_mut().find(|x| x.a == a && x.b == b) {
+            Some(x) => x.blocks.push(g),
+            None => out.push(Part {
+                a,
+                b,
+                blocks: vec![g],
+            }),
+        }
+    }
+    out
 }
 
 // The word rounds are linear in the folded weights. For basis bit q,
@@ -454,44 +746,54 @@ fn selected(mut bits: u64, weights: &[F]) -> F {
 }
 
 impl WordResponses {
-    fn new(shape: &Shape, d: &[K], ws: &[Vec<F>], v: &[F], e: &[F]) -> Self {
+    fn new(shape: &Shape, parts: &[Part], ws: &[Vec<F>], v: &[F], e: &[F]) -> Self {
         let low = shape.low;
         let tails = shape.tails();
         let share = v[6 + shape.word_vars()];
         let prefix = (0..=low).map(|i| eq(&v[6..6 + i])).collect();
         let high: Vec<_> = (0..tails).map(|i| eq(&v[6 + low..6 + low + i])).collect();
+        // Each part's first-level weights and tail pairs, summed over its
+        // blocks. Blocks past the wiring's words carry no weight.
+        let sums: Vec<(Vec<F>, Vec<[F; 2]>)> = parts
+            .iter()
+            .map(|part| {
+                let mut table = vec![Z; 1 << low];
+                let mut tail = vec![[Z; 2]; tails];
+                for &g in &part.blocks {
+                    for (x, &y) in table.iter_mut().zip(&ws[0][g << low..]) {
+                        *x += y
+                    }
+                    for k in 0..tails {
+                        let bin = (g >> k) & !1;
+                        let h = if k == 0 { I } else { high[k][g & ((1 << k) - 1)] };
+                        let pair = &ws[low + k][bin..bin + 2];
+                        if (g >> k) & 1 == 0 {
+                            tail[k][0] += h * pair[0]
+                        }
+                        tail[k][1] += h * (pair[0] + pair[1]);
+                    }
+                }
+                (table, tail)
+            })
+            .collect();
         let response = |q: usize| {
             let mut table = vec![Z; 1 << low];
             let mut tail = vec![[Z; 2]; tails];
             let shift = K::new(1 << q);
-            // Blocks past the wiring's words carry no weight.
-            for g in 0..shape.words >> low {
-                let a = d[g];
-                let b = d[g + shape.half()];
-                if a == O && b == O {
-                    continue;
-                }
+            for (part, (sum, pairs)) in parts.iter().zip(&sums) {
+                let (a, b) = (part.a, part.b);
                 let mut w = selected((a * shift).to_bits(), e);
                 if a != b {
                     w += share * selected(((a + b) * shift).to_bits(), e);
                 }
-                for (x, &y) in table.iter_mut().zip(&ws[0][g << low..]) {
+                for (x, &y) in table.iter_mut().zip(sum) {
                     if y != Z {
                         *x += w * y
                     }
                 }
-                for k in 0..tails {
-                    let bin = (g >> k) & !1;
-                    let z = if k == 0 {
-                        w
-                    } else {
-                        w * high[k][g & ((1 << k) - 1)]
-                    };
-                    let pair = &ws[low + k][bin..bin + 2];
-                    if (g >> k) & 1 == 0 {
-                        tail[k][0] += z * pair[0]
-                    }
-                    tail[k][1] += z * (pair[0] + pair[1]);
+                for (t, p) in tail.iter_mut().zip(pairs) {
+                    t[0] += w * p[0];
+                    t[1] += w * p[1];
                 }
             }
             let mut levels = vec![table];
@@ -537,7 +839,7 @@ impl WordResponses {
 fn make_rows(
     shape: &Shape,
     sparse: &Sparse,
-    d: &[K],
+    parts: &[Part],
     v: &[F],
     block: usize,
     prefix: &[Vec<F>],
@@ -545,24 +847,25 @@ fn make_rows(
 ) -> Result<Vec<Col>, Error> {
     let lanes = 1 << shape.group;
     let mut rows = vec![[0; WIDTH]; lanes * 64];
+    let mut acc = vec![Z; sparse.stencil.len()];
     for i in 4..lanes {
         let out = &mut rows[64 * i..][..64];
-        for g in 0..shape.half() {
-            let a = d[g];
-            let b = d[g + shape.half()];
-            if a == O && b == O {
-                continue;
+        for part in parts {
+            let a = part.a;
+            let mut word = [Z; 64];
+            for &g in &part.blocks {
+                let j = (g << shape.low) + block * lanes + i;
+                if a != part.b {
+                    if sparse.cell(j).iter().any(|&x| x != Z) {
+                        return Err(Error::BadMaskColumn);
+                    }
+                    continue;
+                }
+                sparse.accumulate(j, &mut acc, &mut word);
             }
-            let j = (g << shape.low) + block * lanes + i;
-            if j >= shape.words {
-                continue;
-            }
-            let mut word = sparse.cell(j);
+            sparse.finish(&mut acc, &mut word);
             if word.iter().all(|&x| x == Z) {
                 continue;
-            }
-            if a != b {
-                return Err(Error::BadMaskColumn);
             }
             let mut bits = [[Z; 13]; 64];
             for p in 0..64 {
@@ -614,7 +917,7 @@ fn add(a: &mut Col, b: &Col) {
 
 fn filtered(
     shape: &Shape,
-    d: &[K],
+    parts: &[Part],
     ws: &[Vec<F>],
     v: &[F],
     first: &[Vec<K>],
@@ -629,12 +932,14 @@ fn filtered(
     }
 
     let prefix: Vec<_> = (0..7).map(|i| eq(&v[..i])).collect();
-    let words = WordResponses::new(shape, d, ws, v, &prefix[6]);
+    let words = WordResponses::new(shape, parts, ws, v, &prefix[6]);
+    crate::clock::mark("screen: word responses");
     let lanes = 1usize << shape.group;
     let groups = 1usize << (shape.low - shape.group);
     let block = |b: usize| -> Result<Vec<Col>, Error> {
         let mut out = Vec::with_capacity((lanes - 7) * 64);
-        let raw = make_rows(shape, sparse, d, v, b, &prefix, &words)?;
+        let raw = make_rows(shape, sparse, parts, v, b, &prefix, &words)?;
+        crate::clock::mark("screen: make_rows");
         let off = 4;
         for i in 0..lanes - 4 {
             if piv.contains(&i) {
@@ -662,6 +967,7 @@ fn filtered(
     for part in blocks {
         out.extend(part?);
     }
+    crate::clock::mark("screen: pivot lanes");
     Ok(out)
 }
 // 8 pivot bits at a time, table of all subsets of each pivot panel.
@@ -796,7 +1102,10 @@ pub enum Error {
     },
     RepeatedScale,
     BadMaskColumn,
-    WireRank,
+    /// The correction rows span `rank` of the wiring's bits.
+    WireRank {
+        rank: usize,
+    },
 }
 
 #[derive(Debug)]
@@ -832,26 +1141,12 @@ pub(crate) fn rank(
         return Err(Error::GateChallenge);
     }
     let high = high(shape, tape);
-    // For the high recovery, arbitrary S blocks give columns
-    // i XOR (i+half). X yields a further column i only for entirely
-    // free blocks. Compare this map against all original columns.
-    let half = shape.half();
+    crate::clock::mark("screen: high rows");
     let free: Vec<_> = used
         .chunks_exact(block)
         .enumerate()
         .filter_map(|(i, b)| (!b.contains(&true)).then_some(i))
         .collect();
-    let restricted: Vec<Vec<_>> = high
-        .iter()
-        .map(|row| {
-            (0..half)
-                .map(|i| row[i] + row[half + i])
-                .chain(free.iter().map(|&g| row[g]))
-                .collect()
-        })
-        .collect();
-    let mut matrix = restricted;
-    let piv = reduce(&mut matrix);
     // For the low recovery, the projection must be onto in *every*
     // X block on the free words alone. Equivalently we can preserve the
     // complete folded polynomial after the low side.
@@ -872,9 +1167,9 @@ pub(crate) fn rank(
     if min != 3 {
         return Err(Error::LowRank);
     }
-    if piv.len() != matrix.len() {
-        return Err(Error::HighRank);
-    }
+    crate::clock::mark("screen: low side");
+    let kernel = kernel(shape, &high, &free)?;
+    crate::clock::mark("screen: kernel vectors");
     let sparse = wire_coefficients(shape, forms, m);
     let words = shape.word_vars();
     let mut ws = vec![sparse.folded(v)];
@@ -885,36 +1180,23 @@ pub(crate) fn rank(
     if last * ws[words - 1][0] + (I + last) * ws[words - 1][1] == Z {
         return Err(Error::Endpoint);
     }
-    let chosen = kernel_columns(&piv, &free, half, matrix[0].len(), shape.vectors);
-    if chosen.len() != shape.vectors {
-        return Err(Error::HighRank);
-    }
+    crate::clock::mark("screen: wiring weights");
+    test_extra(&kernel.entropy, &tape.selected, tape.depth)?;
+    crate::clock::mark("screen: roots on the domain");
     let first = expand(&eq(&tape.low[..shape.group]));
     let mut basis = Vec::new();
-    for &f in &chosen {
-        let x = kernel_row(&matrix, &piv, f);
-        let mut d = x[..half].to_vec();
-        d.extend_from_slice(&x[..half]);
-        for (&i, &t) in free.iter().zip(&x[half..]) {
-            d[i] += t;
-        }
-        if !high
-            .iter()
-            .all(|r| r.iter().zip(&d).fold(O, |s, (&a, &b)| s + a * b) == O)
-        {
-            return Err(Error::HighRank);
-        }
-        test_extra(&d, &tape.selected, tape.depth)?;
-        basis.extend(filtered(shape, &d, &ws, v, &first, &sparse)?);
+    for parts in &kernel.parts {
+        basis.extend(filtered(shape, parts, &ws, v, &first, &sparse)?);
     }
     let wire_rank = binary_rank(&mut basis, shape.width());
+    crate::clock::mark("screen: binary rank");
     if wire_rank != shape.width() * 64 {
-        return Err(Error::WireRank);
+        return Err(Error::WireRank { rank: wire_rank });
     }
     Ok(Report {
-        high_rank: piv.len(),
+        high_rank: kernel.rank,
         wire_rank,
-        vector: chosen[0],
+        vector: kernel.column,
         high_positions: 1 << tape.depth,
     })
 }
@@ -1566,20 +1848,8 @@ pub(crate) mod measured {
             for j in 0..s.fields() {
                 target[3 * j..3 * j + 3].copy_from_slice(&to_bits(current[j] + view.wire[j]));
             }
-            let chosen = kernel_columns(&piv, &free, half, width, s.vectors);
-            assert_eq!(chosen.len(), s.vectors);
-            let vectors: Vec<Vec<K>> = chosen
-                .into_iter()
-                .map(|f| {
-                    let x = kernel_row(&a, &piv, f);
-                    let mut d = x[..half].to_vec();
-                    d.extend_from_slice(&x[..half]);
-                    for (&i, &val) in free.iter().zip(&x[half..width]) {
-                        d[i] += val;
-                    }
-                    d
-                })
-                .collect();
+            let super::Kernel { vectors, parts, .. } = super::kernel(s, &h, &free).unwrap();
+            assert_eq!(vectors.len(), s.vectors);
             let forms = |emit: &mut dyn FnMut(usize, usize, &[Term])| self.paths.forms(emit);
             let sparse = wire_coefficients(s, &forms, &self.meta);
             let mut ws = vec![sparse.folded(v)];
@@ -1588,8 +1858,8 @@ pub(crate) mod measured {
             }
             let first = expand(&eq(&folds[..s.group]));
             let mut basis = Vec::new();
-            for d in &vectors {
-                basis.extend(filtered(s, d, &ws, v, &first, &sparse).unwrap());
+            for p in &parts {
+                basis.extend(filtered(s, p, &ws, v, &first, &sparse).unwrap());
             }
             let coeffs = solve(basis, target, s.width());
             let mut low: Vec<Vec<_>> = first.iter().map(|r| r[4..].to_vec()).collect();

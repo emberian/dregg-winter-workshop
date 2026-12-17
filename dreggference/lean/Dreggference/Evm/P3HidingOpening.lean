@@ -550,8 +550,8 @@ blocks, the tape's one out-of-domain point and its opened first-tree rows) and
 `W` the wiring prover's 39 free fields: with a column certificate the check
 accepts, the real view and the witness-free sampler's view have the same
 multiplicities. The certificate is the hypothesis; the screen before release
-(`p3_native_hiding::rank` at `EXIT`, three kernel vectors on the free upper
-blocks) computes the rank conditions it needs, and no checker for ExitP's
+(`p3_native_hiding::rank` at `EXIT`, three kernel vectors of six binary parts
+on the logical pairs each, solved on the upper half) computes the rank conditions it needs, and no checker for ExitP's
 certificate exists yet. -/
 theorem exit_hiding {k : Nat} {t : F} (h₀ : t ≠ zero) (h₁ : t ≠ one)
     (cert : RankColumns exitP.bits exitP.bits (192 * 39) k)
