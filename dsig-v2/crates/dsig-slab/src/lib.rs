@@ -104,7 +104,7 @@ pub use slab_circuit::{
     SlabCircuitPlan, SlabCircuitProof, decode_coprocessor_proofs, encode_coprocessor_proofs,
     prove_slab_circuit, prove_slab_circuit_tiled, verify_slab_circuit, verify_slab_circuit_tiled,
 };
-pub use slab::{Bits, Claim, CoProver, CoVerifier, OpeningError, SlabError, SlabOpening, SlabProver, SlabVerifier};
+pub use slab::{Bits, Claim, CoProver, CoVerifier, Deferred, OpeningError, SlabError, SlabOpening, SlabProver, SlabVerifier};
 pub use streaming_vole::{
     BitWireId, BitmapError, FrozenCheckpointProof, OrderPolicy, PipelineWindowReceipt,
     PipelinedWindowOpening, ReactionBitmapCheckpoint, RingBufferStats, Rmfe96CircuitOps,

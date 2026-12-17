@@ -173,7 +173,7 @@ theorem complete (m : Maps ι) (a b : Claim ι)
   unfold update
   grind
 
-private theorem agree {f g : E → E} (hf : DegLe d f) (hg : DegLe d g)
+theorem agree {f g : E → E} (hf : DegLe d f) (hg : DegLe d g)
     (bad : ∃ x, f x ≠ g x) (S : List E) (nd : S.Nodup) :
     (S.filter fun t => decide (f t = g t)).length ≤ d := by
   obtain ⟨p,hp,h⟩ := hf.sub hg

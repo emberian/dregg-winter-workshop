@@ -1545,6 +1545,20 @@ pub fn powers_alpha(alpha: BinExt) -> [BinExt; 320] {
     out
 }
 
+/// The ring-switching claim of the combined lane evaluations: `c_k = sum_{u=0..63} bit(s[u], k) X^u`
+/// in `GF2_64` and `sigma = sum_{k=0..319} c_k alpha^k`, `pows[k] = alpha^k`. Additive in `s`.
+fn ring_sigma(combined_s: &[BinExt; 64], pows: &[BinExt; 320]) -> BinExt {
+    let mut sigma = BinExt::ZERO;
+    for k in 0..320 {
+        let mut ck = 0u64;
+        for u in 0..64 {
+            ck |= combined_s[u].bit(k) << u;
+        }
+        sigma ^= pows[k].mul_gf64(GF2_64(ck));
+    }
+    sigma
+}
+
 /// Apply an `F_2`-linear map `phi : BinExt -> BinExt` (`gamma_k -> pows[k]`) via five limb
 /// [`crate::poly::WordBitMap`]s (`12.8 KiB` GFNI+VBMI bit-matrix on AVX-512+GFNI CPUs, or
 /// sparse-aware byte LUTs on fallback targets).
@@ -2743,15 +2757,7 @@ fn open_pre_and_post(
             combined_s[u] ^= ep * s[u];
         }
     }
-    // `c_k = sum_{u=0..63} bit(combined_s[u], k) * X^u in GF2_64`, `sigma = sum_{k=0..319} c_k * alpha^k`.
-    let mut sigma = BinExt::ZERO;
-    for k in 0..320 {
-        let mut ck = 0u64;
-        for u in 0..64 {
-            ck |= combined_s[u].bit(k) << u;
-        }
-        sigma ^= pows[k].mul_gf64(GF2_64(ck));
-    }
+    let mut sigma = ring_sigma(&combined_s, &pows);
     // A word claim enters at `eta^K`: its value here, its weight in the first round's pass.
     let word_dual = words.map(|wc| {
         sigma ^= cur_eta * wc.value;
@@ -3120,14 +3126,7 @@ fn verify_inner(
             combined_s[u] ^= ep * s[u];
         }
     }
-    let mut sigma = BinExt::ZERO;
-    for k in 0..320 {
-        let mut ck = 0u64;
-        for u in 0..64 {
-            ck |= combined_s[u].bit(k) << u;
-        }
-        sigma ^= pows[k].mul_gf64(GF2_64(ck));
-    }
+    let mut sigma = ring_sigma(&combined_s, &pows);
     if let Some(wc) = words {
         sigma ^= cur_eta * wc.value;
     }
@@ -3487,13 +3486,33 @@ impl OpenedFibers {
         fold_challenges: &[(BinExt, BinExt)],
         subs: &Subspaces,
     ) -> Result<Self, BinPcsError> {
+        let Some((op0, inner)) = openings.split_first() else {
+            return Err(BinPcsError::Shape);
+        };
+        if !op0.ext_fibers.is_empty() {
+            return Err(BinPcsError::Shape);
+        }
+        let stage0: Vec<BinExt> = op0.base_fibers.iter().map(|&x| BinExt::from_gf64(x)).collect();
+        Self::rebuild_from(params, &stage0, inner, queries, fold_challenges, subs)
+    }
+
+    /// [`Self::rebuild_openings`] from the stage-0 fibers as symbols of the challenge field
+    /// (`queries.len() << fold_schedule[0]` of them, in query order) and the openings `inner` of
+    /// the later stages: a stage-0 word that is a combination of committed words has such fibers.
+    pub(crate) fn rebuild_from(
+        params: &BinPcsParams,
+        stage0: &[BinExt],
+        inner: &[TreeOpening],
+        queries: Vec<usize>,
+        fold_challenges: &[(BinExt, BinExt)],
+        subs: &Subspaces,
+    ) -> Result<Self, BinPcsError> {
         let n_stages = params.fold_schedule.len();
-        if openings.len() != n_stages || fold_challenges.len() != params.word_vars - params.final_vars {
+        if inner.len() + 1 != n_stages || fold_challenges.len() != params.word_vars - params.final_vars {
             return Err(BinPcsError::Shape);
         }
         let f0 = params.fold_schedule[0];
-        let op0 = &openings[0];
-        if op0.base_fibers.len() != queries.len() << f0 || !op0.ext_fibers.is_empty() {
+        if stage0.len() != queries.len() << f0 {
             return Err(BinPcsError::Shape);
         }
         // Fold each fiber of `2^k` symbols at fiber index `q` with the stage's challenges: pair
@@ -3512,11 +3531,8 @@ impl OpenedFibers {
             }
             cur[0]
         };
-        let mut folds: Vec<BinExt> = queries
-            .iter()
-            .zip(op0.base_fibers.chunks_exact(1 << f0))
-            .map(|(&q, f)| fold_fiber(f.iter().map(|&x| BinExt::from_gf64(x)).collect(), q, f0, 0))
-            .collect();
+        let mut folds: Vec<BinExt> =
+            queries.iter().zip(stage0.chunks_exact(1 << f0)).map(|(&q, f)| fold_fiber(f.to_vec(), q, f0, 0)).collect();
         let mut stages = vec![StageFibers { queries, fibers: Vec::new() }];
         let mut step = f0;
         for stage_idx in 1..n_stages {
@@ -3524,7 +3540,7 @@ impl OpenedFibers {
             let prev = &stages[stage_idx - 1].queries;
             let mut next_q: Vec<usize> = prev.iter().map(|&q| q >> k).collect();
             next_q.dedup();
-            let op = &openings[stage_idx];
+            let op = &inner[stage_idx - 1];
             if !op.base_fibers.is_empty() || op.ext_fibers.len() != (next_q.len() << k) - prev.len() {
                 return Err(BinPcsError::Shape);
             }
@@ -3550,6 +3566,9 @@ pub mod uniform;
 
 #[path = "pcs_prefix.rs"]
 pub mod prefix;
+
+#[path = "pcs_forest.rs"]
+pub mod forest;
 
 #[cfg(test)]
 #[path = "pcs_verify_kat.rs"]

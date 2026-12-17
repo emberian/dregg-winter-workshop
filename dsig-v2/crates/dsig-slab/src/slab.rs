@@ -140,6 +140,16 @@ pub struct SlabOpening {
     pub pcs: BinPcsProof,
 }
 
+/// A proved table without its opening ([`SlabProver::defer`]).
+pub struct Deferred {
+    /// The claim batch, with two claims or more.
+    pub batch: Option<ClaimBatchProof>,
+    /// The claims left for the opening.
+    pub claims: Vec<Claim>,
+    /// The committed table, for whoever opens it.
+    pub state: BinProverState,
+}
+
 impl SlabOpening {
     const WIRE_TAG: &'static [u8; 4] = b"SPO2";
 
@@ -353,6 +363,16 @@ impl SlabProver {
             trace("open", start, format_args!("{} claims", claims.len()));
         }
         Ok(SlabOpening { commitment: self.state.commitment().clone(), batch, pcs })
+    }
+
+    /// Batch the collected claims and hand the table over unopened: the claim batch, the claims
+    /// an opening must prove and the committed table. `t` is left aligned, where [`Self::open`]
+    /// starts its opening. Nothing a coprocessor accepted is established until an opening of
+    /// this root, alone or with other tables ([`pcs::forest`]), accepts exactly these claims.
+    pub fn defer(self, t: &mut BinTranscript) -> Result<Deferred, BinPcsError> {
+        let (batch, claims) = consolidate(&self.layout, self.committed_words(), &self.claims, &self.bound_claims, t)?;
+        t.align();
+        Ok(Deferred { batch, claims, state: self.state })
     }
 
     /// Open every collected claim together and also return each stage's `2^min(canopy_depth, height)`
@@ -592,7 +612,13 @@ impl SlabVerifier {
         if opening.commitment != self.commitment {
             return Err(OpeningError::Commitment);
         }
-        let claims = consolidated(&self.layout, &self.claims, &self.bound_claims, opening.batch.as_ref(), t)?;
+        self.deferred_claims(opening.batch.as_ref(), t)
+    }
+
+    /// [`Self::opening_claims`] of a table handed over unopened ([`SlabProver::defer`]): the
+    /// claims an opening of this verifier's root must prove, from the claim batch alone.
+    pub fn deferred_claims(&self, batch: Option<&ClaimBatchProof>, t: &mut BinTranscript) -> Result<Vec<Claim>, OpeningError> {
+        let claims = consolidated(&self.layout, &self.claims, &self.bound_claims, batch, t)?;
         t.align();
         Ok(claims)
     }
