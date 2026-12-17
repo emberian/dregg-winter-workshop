@@ -2838,6 +2838,11 @@ impl SemVmProgram {
             let status = words[region.status_word];
             let outcome =
                 SemOutcome::from_u64(status).ok_or_else(|| SemVmError::Execution(format!("invalid status {status}")))?;
+            if outcome != SemOutcome::Ok && exec_trace_on() {
+                let inputs = region.lane_inputs(words);
+                eprintln!("semvm lane ended {outcome:?}: region {} ({}) row {} arg0={} arg1={}",
+                    done.region_id, region.name, done.row, inputs[1], inputs[2]);
+            }
             let lane = EndedLane {
                 inputs: region.lane_inputs(words),
                 record: region.record.iter().map(|&w| words[w]).collect(),
@@ -6309,6 +6314,13 @@ impl TransparentProver for SlabAkitaProver {
     {
         self.run(c, rng, t).map_err(|e| SemVmError::Prove(format!("{name}: {e:?}")))
     }
+}
+
+/// `SEMVM_EXEC_TRACE=1` prints every activation of a native execution that ends in another
+/// outcome than `Ok`, innermost first: the first line names the region whose own row trapped.
+fn exec_trace_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SEMVM_EXEC_TRACE").is_some_and(|v| v != "0"))
 }
 
 /// `SEMVM_VERIFY_TRACE=1` prints, per coprocessor the transparent verifier runs and for the

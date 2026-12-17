@@ -3,6 +3,7 @@ import PanZk.Zkvm.FpBankPower
 import PanZk.Zkvm.SemVmQueryPhase
 import PanZk.Zkvm.FpPcsLink
 import PanZk.Zkvm.FixedPointSemVmVerifier
+import PanZk.Zkvm.FpRaggedSourceRow
 
 /-! A bound one-claim uniform BinPcs verifier, including the folded bank
 word query. The caller supplies a canonical plan and independently binds
@@ -298,7 +299,8 @@ transcript must start at the first physical lane. With predecessor rows
 registered, every sequential child must select exactly one checked route.
 The leaf-only control keeps the native predecessor check. -/
 def inlineBook (leaf : Row) (parents : List Row) (leafMode : FixedPointSemVmVerifier.LeafMode := .transition)
-    (positional : Bool := false) (grammars : List Grammar := []) (extraLeaves : List Row := []) : SemBook := Id.run do
+    (positional : Bool := false) (grammars : List Grammar := []) (extraLeaves : List Row := [])
+    (sourceSpecs : List FpRaggedSourceRow.RegionSpec := []) : SemBook := Id.run do
   let parent := FixedPointSemVmVerifier.fixedPointSemVmVerifierBook
   let mut regions := parent.srcs
   let mut plans : List Route := []
@@ -365,6 +367,10 @@ def inlineBook (leaf : Row) (parents : List Row) (leafMode : FixedPointSemVmVeri
     let extended ← FixedPointSemVmVerifier.ts12Al (acc.getD 0 z) (acc.getD 1 z)
       (acc.getD 2 z) (acc.getD 3 z) d0 d1 d2 d3
     (List.range 4).mapM fun j => SP.mux enabled (extended.getD j z) (acc.getD j z)
+  let sourceId := tailId + 1
+  let sourceRows := if sourceSpecs.isEmpty then [] else
+    [FpRaggedSourceRow.sourceRow sourceId
+      (grammars.map fun g => ⟨g.masks, g.claims⟩) sourceSpecs]
   return { parent with
     name := match leafMode with
       | .upgrade _ => "fixed_point_with_upgrade_opening"
@@ -372,7 +378,22 @@ def inlineBook (leaf : Row) (parents : List Row) (leafMode : FixedPointSemVmVeri
       | .journal => "fixed_point_statement_journal"
       | .parallel => "fixed_point_with_parallel_opening"
       | .transition => if parents.isEmpty then "fixed_point_with_leaf_opening" else "fixed_point_with_both_openings"
-    srcs := (regions ++ [batchTail tailId]).set 3 (FixedPointSemVmVerifier.fpChildPlanRowWith (some check) leafMode) }
+    srcs := (regions ++ [batchTail tailId] ++ sourceRows).set 3
+      (FixedPointSemVmVerifier.fpChildPlanRowWith (some check) leafMode
+        (if sourceSpecs.isEmpty then none else some sourceId)) }
+
+/-- Receiver-owned source table written from the registered leaf program.
+Each row contains program ordinal, row/segment widths and both six-word
+WordSystem oracle IDs. -/
+def sourceSpecs (s : String) : Option (List FpRaggedSourceRow.RegionSpec) := do
+  let rows ← (s.trimAscii.toString.splitOn "\n").mapM fun row =>
+    (row.trimAscii.toString.splitOn " ").mapM String.toNat?
+  let [n] :: rest := rows | none
+  unless rest.length == n do none
+  rest.mapM fun row => do
+    let [ordinal, rv, sv, w0, w1, w2, w3, w4, w5,
+      c0, c1, c2, c3, c4, c5] := row | none
+    some ⟨ordinal, rv, sv, [w0,w1,w2,w3,w4,w5], [c0,c1,c2,c3,c4,c5]⟩
 
 def parseRow (bits queries : String) : IO Row := do
   let some n := bits.toNat? | throw (IO.userError "invalid bit_vars")
@@ -440,8 +461,8 @@ def main (args : List String) : IO Unit := do
     let _ :: dest :: paths :: schedules := args | throw (IO.userError "expected --journal dir grammar[,grammar...] [parentBits/queries...]")
     return ← PanZk.Zkvm.FpPcs.emitJournal dest (paths.splitOn ",") schedules positional
   if args.head? == some "--parallel" then
-    let [_, dest, bits, queries, grammarPaths] := args
-      | throw (IO.userError "expected --parallel directory bits queries grammar[,grammar...]")
+    let [_, dest, bits, queries, grammarPaths, sourcePath] := args
+      | throw (IO.userError "expected --parallel directory bits queries grammar[,grammar...] source.txt")
     let row ← PanZk.Zkvm.FpPcs.parseRow bits queries
     let mut registered : List PanZk.Zkvm.FpPcs.Grammar := []
     for path in grammarPaths.splitOn "," do
@@ -453,7 +474,18 @@ def main (args : List String) : IO Unit := do
         throw (IO.userError "ambiguous parallel grammars")
       registered := registered ++ [g]
     PanZk.Zkvm.FpPcs.emit dest row (Nat.log2 (row.queries + 1) + 1) false true
-    let book := PanZk.Zkvm.FpPcs.inlineBook row [] .parallel positional registered [row]
+    let some specs := PanZk.Zkvm.FpPcs.sourceSpecs (← IO.FS.readFile sourcePath)
+      | throw (IO.userError s!"invalid receiver source table {sourcePath}")
+    unless specs.map (fun s => (s.programRegion, s.rowVars, s.segmentVars)) ==
+        [(0, 8, 15), (1, 7, 14), (2, 7, 13)] &&
+        specs.all (fun s => s.wiringId.length == 6 && s.constantsId.length == 6 &&
+          (s.wiringId ++ s.constantsId).all (· < 2^64)) &&
+        registered.all (fun g =>
+          match g.runs[1]? with
+          | some r => r.family == 1 && r.sends == 141 && r.products == 3
+          | none => false) do
+      throw (IO.userError "q22 source table does not match registered ragged grammar")
+    let book := PanZk.Zkvm.FpPcs.inlineBook row [] .parallel positional registered [row] specs
     IO.FS.writeBinFile s!"{dest}/fp_with_leaf.sembook" (PanZk.Zkvm.SemVmRegionsEmit.encodeSemBook book)
     IO.println s!"Emitted {book.name} with {book.srcs.length} regions"
     return

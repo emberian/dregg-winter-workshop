@@ -37,6 +37,8 @@ use crate::{drglink_bus_commit48, fresh_zk_seed, ts12};
 
 #[path = "fp_checkpoint.rs"]
 pub mod checkpoint;
+#[path = "fp_leaf_source.rs"]
+mod fp_leaf_source;
 
 /// Receiver's ordered commitment to successful SemVM claims. Retain this
 /// independently of the receipt. It does not authorize a state transition.
@@ -278,8 +280,31 @@ impl FixedPointRegistration {
         if base.book_digest() != expected_digest {
             return Err(SemVmError::InvalidProgram("receiver-pinned recursive book digest mismatch".into()));
         }
+        if base.name() == "fixed_point_with_parallel_opening" {
+            return Err(SemVmError::InvalidProgram("parallel book requires leaf source registration".into()));
+        }
         if advice_dir.is_some() && base.name() != "fixed_point_with_parallel_opening" {
             return Err(SemVmError::InvalidProgram("opening advice for the wrong recursive book".into()));
+        }
+        let advice = advice_dir.as_deref().map(PcsAdviceSelection::registered).transpose()?;
+        Ok(Self { program: attach_fixed_point_channel(base)?, advice })
+    }
+
+    /// Register the parallel book together with the receiver's source table.
+    /// The table is checked against the selected leaf program before the key
+    /// is used; the emitted book digest pins the same table in its relation.
+    pub fn from_parallel_book(
+        book_bytes: &[u8],
+        expected_digest: &BinDigest,
+        advice_dir: Option<std::path::PathBuf>,
+        leaf_program: &SemVmProgram,
+        source_table: &[u8],
+    ) -> Result<Self, SemVmError> {
+        fp_leaf_source::check_receiver_source_table(leaf_program, source_table)?;
+        let base = SemVmProgram::from_lean_book_bytes(book_bytes)?;
+        if base.name() != "fixed_point_with_parallel_opening"
+            || base.book_digest() != expected_digest {
+            return Err(SemVmError::InvalidProgram("receiver-pinned parallel book mismatch".into()));
         }
         let advice = advice_dir.as_deref().map(PcsAdviceSelection::registered).transpose()?;
         Ok(Self { program: attach_fixed_point_channel(base)?, advice })
@@ -559,6 +584,7 @@ fn build_fixed_point_arena(
     tap: &DuplexTap,
     children: &[ChildArenaEntry],
     groups: &[RecordedFpGroup],
+    leaf_sources: &[fp_leaf_source::LeafSourceDescriptor],
 ) -> Vec<u64> {
     let (_, profile, target) = encode_budget_word(budget).expect("validated budget");
     // Cells 0..25 (`52` words): fixed-point verifier header (`rootCell = 24`, words `48..52`).
@@ -776,6 +802,19 @@ fn build_fixed_point_arena(
     }
     let p_groups = alloc_even(&mut arena, &grp_words);
 
+    // The next word after the fixed-stride group table is the leaf source
+    // section. Its address follows from the group pointer and count. The
+    // registered parallel book reads it in `fp_ragged_leaf_source`; the
+    // other books ignore it.
+    debug_assert_eq!(arena.len(), 2 * p_groups + 4 * groups.len());
+    arena.extend_from_slice(&[
+        leaf_sources.len() as u64,
+        leaf_sources.iter().map(|d| d.words.len()).sum::<usize>() as u64,
+    ]);
+    for descriptor in leaf_sources {
+        arena.extend_from_slice(&descriptor.words);
+    }
+
     arena[0..16].copy_from_slice(&[
         budget.target_bits as u64,
         budget.max_log2_cone_nodes as u64,
@@ -811,7 +850,7 @@ fn squeeze_ends(tap: &DuplexTap) -> Vec<usize> {
 // Follow the bound RaggedSimdWordAndCo transcript forward, matching every
 // message and squeeze boundary. A schedule change must fail here rather than
 // silently turning a different draw into a valid but unrelated matrix probe.
-fn ragged_points(
+pub(super) fn ragged_points(
     tap: &DuplexTap,
     ends: &[usize],
     step: &ExtractedCoprocessorStep,
@@ -876,7 +915,7 @@ fn ragged_points(
     Ok((outer, inner, gamma))
 }
 
-fn side_selectors(gamma: BinExt) -> Vec<[BinExt; 2]> {
+pub(super) fn side_selectors(gamma: BinExt) -> Vec<[BinExt; 2]> {
     // The fourth side is identically zero. At (x,x²), x=γ/(1+γ),
     // multiplying either oracle by (1+γ)³ recovers its 1,γ,γ² contraction.
     // At the pole keep all three Boolean sides, without drawing again.
@@ -888,7 +927,7 @@ fn side_selectors(gamma: BinExt) -> Vec<[BinExt; 2]> {
     }
 }
 
-fn append_word_claims(
+pub(super) fn append_word_claims(
     claims: &mut Vec<PublicMatrixClaim>,
     system: &dsig_slab::word_ops::WordSystem,
     row: &[BinExt],
@@ -1155,6 +1194,9 @@ impl ClosedFixedPointRecursiveProver {
         if parallel && chain_transitions {
             return Err(DagPcdError::StatementMismatch("parallel PCS book requires nonchain children"));
         }
+        if parallel && children.len() != 2 {
+            return Err(DagPcdError::StatementMismatch("parallel PCS book requires two children"));
+        }
         Self::prove_step_zk_with_registration(
             leaf_program, budget, chain_transitions, children, extra_oracles, caller_entropy,
             Some(registration),
@@ -1262,7 +1304,6 @@ impl ClosedFixedPointRecursiveProver {
             }
         }
         // Check public pins, matrix decisions and Twist before tapping SemVM.
-        #[cfg(test)]
         let host_start = std::time::Instant::now();
         let registry = FixedPointVerifier::new_registered(leaf_program, self_prog)?;
         // Registered matrices take precedence. Preserve first-match semantics
@@ -1322,9 +1363,7 @@ impl ClosedFixedPointRecursiveProver {
             }
         }
 
-        #[cfg(test)]
         let preflight_elapsed = host_start.elapsed();
-        #[cfg(test)]
         let record_start = std::time::Instant::now();
         // Verify and record children once, then append the independent fold transcripts
         // with rebased offsets. This avoids a second child replay for points.
@@ -1431,11 +1470,11 @@ impl ClosedFixedPointRecursiveProver {
             Ok(entries)
         });
         let child_entries = tap_res?;
-        #[cfg(test)]
         let record_elapsed = record_start.elapsed();
-        #[cfg(test)]
         let matrix_start = std::time::Instant::now();
         let ends = squeeze_ends(&tap);
+        let registered_source_row = registration.is_some()
+            && self_prog.name() == "fixed_point_with_parallel_opening";
         let mut acc = CarriedMatrixAccumulator::new();
         // Stable recursive prefix within each matrix, even at mixed levels.
         // Keep the original order for frontier and VP commitments.
@@ -1446,7 +1485,13 @@ impl ClosedFixedPointRecursiveProver {
             match child {
                 FixedPointChildInput::Leaf { program, zk_proof, .. } => {
                     // Keccak is checked eagerly. Do not add unrelated random probes.
-                    match leaf_word_claims(program, zk_proof, &entry.trace, &tap, &ends) {
+                    let sources = if registered_source_row {
+                        fp_leaf_source::registered_leaf_word_claims(
+                            program, zk_proof, &entry.trace, &tap, &ends)
+                    } else {
+                        leaf_word_claims(program, zk_proof, &entry.trace, &tap, &ends)
+                    };
+                    match sources {
                         Ok(cs) => acc.extend(cs),
                         Err(e) => {
                             acc.discard_on_error();
@@ -1515,10 +1560,8 @@ impl ClosedFixedPointRecursiveProver {
         }
         pending.discard_on_error();
 
-        #[cfg(test)]
         let matrix_elapsed = matrix_start.elapsed();
-        #[cfg(test)]
-        {
+        if cfg!(test) || std::env::var_os("PANZK_FP_LEAF_SOURCE_METRICS").is_some() {
             let child_opening_bytes: usize = children.iter().map(|child| match child {
                 Leaf { zk_proof, .. } => zk_proof.opening.byte_len(),
                 Recursive { child_fixed_point, .. } => child_fixed_point.zk_proof.opening.byte_len(),
@@ -1573,6 +1616,35 @@ impl ClosedFixedPointRecursiveProver {
         let vp_port = vp_open.to_public_port();
         let root_matrix_claims: Vec<FoldedMatrixGroupSummary> =
             recorded_groups.iter().map(|g| g.summary.clone()).collect();
+        let mut source_ordinals: BTreeMap<BinDigest, usize> = BTreeMap::new();
+        for entry in child_entries.iter().filter(|e| e.is_recursive) {
+            for &mid in entry.source_counts.keys() {
+                // A recursive child contributes one folded root claim for
+                // this matrix, regardless of its inherited multiplicity.
+                *source_ordinals.entry(mid).or_default() += 1;
+            }
+        }
+        let mut leaf_sources = Vec::new();
+        for (child_ordinal, (child, entry)) in children.iter().zip(&child_entries).enumerate() {
+            if let FixedPointChildInput::Leaf { program, zk_proof, .. } = child {
+                let native_claims = if registered_source_row {
+                    fp_leaf_source::registered_leaf_word_claims(
+                        program, zk_proof, &entry.trace, &tap, &ends)?
+                } else {
+                    leaf_word_claims(program, zk_proof, &entry.trace, &tap, &ends)?
+                };
+                leaf_sources.push(fp_leaf_source::build_leaf_source_descriptor(
+                    child_ordinal, program, zk_proof, &entry.trace, &tap, &ends,
+                    &root_matrix_claims, &mut source_ordinals, &native_claims,
+                )?);
+            }
+        }
+        for group in &root_matrix_claims {
+            if source_ordinals.get(&group.root_claim.matrix_id).copied().unwrap_or(0)
+                != group.num_source_claims {
+                return Err(DagPcdError::StatementMismatch("leaf source ordinal mismatch"));
+            }
+        }
         let matrix_acc = compute_matrix_groups_digest(&root_matrix_claims);
         let settled_root = fixed_point_settled_root(
             &self_book,
@@ -1598,7 +1670,29 @@ impl ClosedFixedPointRecursiveProver {
             &tap,
             &child_entries,
             &recorded_groups,
+            &leaf_sources,
         );
+        if std::env::var_os("PANZK_FP_LEAF_SOURCE_METRICS").is_some() {
+            let descriptor_words = 2 + leaf_sources.iter().map(|d| d.words.len()).sum::<usize>();
+            eprintln!("fp leaf_source_descriptors={} extra_arena_words={} arena_words={}",
+                leaf_sources.len(), descriptor_words, arena.len());
+        }
+        #[cfg(test)]
+        if registered_source_row && leaf_sources.len() == 2 {
+            // Change one descriptor word at a time. No other region of the
+            // book reads this section, so the transcript replay, the folds
+            // and both openings still hold: the section count, the first
+            // leaf's outer squeeze ordinal, its first wiring source ordinal,
+            // and the second leaf's first wiring group.
+            let section = 2 * arena[15] as usize + 4 * arena[14] as usize;
+            for word in [section, section + 2 + 10, section + 2 + 16 + 6, section + 2 + 40 + 16 + 4] {
+                let mut changed = arena.clone();
+                changed[word] ^= 1;
+                let bad = self_prog.execute(0, 0, 0, 1 << 30, [0; 4], changed)?;
+                assert_eq!(bad.statement.outcome, SemOutcome::Trap, "leaf source word {word}");
+            }
+            fp_leaf_source::SOURCE_PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         #[cfg(test)]
         if steps != 0 {
             // Probe the emitted relation itself, bypassing the Rust preflight.
