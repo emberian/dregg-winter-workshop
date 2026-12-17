@@ -5,7 +5,7 @@ import Dreggference.Evm.RowScalar
 Contract the fixed JSP2 word matrices. The serialized program is generated
 from the Lean circuit descriptor by `PanZk.Pool.Jsp2Plan` (panzk `jsp2-plan-emit`).
 Its hash is fixed here. No witness selects an instruction or register.
-Input is the 264 transcript pairs followed by the 23078-byte program.
+Input is the 264 transcript pairs followed by the 23112-byte program.
 Output is const_sum and w_rho, each five ABI words. Arithmetic only.
 -/
 namespace Dreggference.Evm.RowWord
@@ -29,8 +29,8 @@ private def endAt := 0x30a0
 private def source := 0x30c0
 private def done := 0x30e0
 private def planStart := 4+264*64
-private def planLen := 23078
-private def codeHash := 0x37657c485fff709e5168585ff3f133c5cf9fefe52d046ed36a10e515d6e4b41e
+private def planLen := 23112
+private def codeHash := 0x0d8c5993904da7993f223d878c7c079d9ea49417720f35d5b8f2fafe9a236e86
 private def fieldAddr (word : EvmStmt) := plus (eMul (eAnd word (c 32767)) (c 160)) base
 
 private def expand (frame first count dst : Nat) := seqList [

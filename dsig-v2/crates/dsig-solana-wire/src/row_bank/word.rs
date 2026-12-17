@@ -6,9 +6,24 @@
 use crate::field::{Ext5 as F, SlabExt, eq_at_index_f, eq_eval_f, prefix_eq_dot_f};
 use crate::row_tree::suffix::tower_element;
 
-pub const SCRATCH: usize = 991 * 40;
+/// One 40-byte field element per register the program names (`Jsp2Plan.serialize` numbers
+/// them densely from 0).
+pub const SCRATCH: usize = registers(PLAN) * 40;
 const CURSOR: usize = 5 * 40;
 const PLAN: &[u8] = include_bytes!("word/jsp2_sbf.bin");
+
+const fn registers(plan: &[u8]) -> usize {
+    let mut at = 0;
+    let mut top = 0;
+    while at + 1 < plan.len() {
+        let r = (u16::from_le_bytes([plan[at], plan[at + 1]]) & 0x7fff) as usize;
+        if r > top {
+            top = r;
+        }
+        at += 2;
+    }
+    top + 1
+}
 
 fn draws<const N: usize>(frames: &[u8], start: usize, stride: usize) -> [F; N] {
     core::array::from_fn(|j| {
