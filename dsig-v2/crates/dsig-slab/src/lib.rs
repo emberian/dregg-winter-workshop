@@ -27,6 +27,8 @@
 //! * [`slab_circuit`]: the interpreter of Lean-emitted `SLBC` v1 circuits (`Dsig.Compiler.SlabCircuit`):
 //!   loader, witness check, and one hiding prover / verifier over word, integer-multiplication,
 //!   lookup and wiring coprocessors.
+//! * [`deferred`]: a block of slab circuits whose arx call instances are proved once, in a table
+//!   proof of their own, linked to each circuit's port words (`Dsig.Compiler.SlabCallDefer`).
 //! * [`twist`]: the read/write memory argument of `dsig-twist` on columns of the table.
 //! * [`keccak`], [`ext5`]: the Keccak-GKR and a bare `Ext5` evaluation claim as coprocessors;
 //!   together they are `dsig_ring_switch::seam::prove_keccak_bitz`.
@@ -51,6 +53,7 @@ pub mod carried_public;
 pub mod channel;
 pub mod claim_batch;
 pub mod circuit;
+pub mod deferred;
 pub mod ext5;
 #[cfg(feature = "vulkan")]
 pub mod gpu;

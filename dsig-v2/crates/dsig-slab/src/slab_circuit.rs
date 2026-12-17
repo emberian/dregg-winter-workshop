@@ -1135,6 +1135,15 @@ impl LoadedSlabCircuit {
     /// The segments of one instance of the circuit for [`ZkSlabProver::run_hidden`] (no blinding
     /// halves), named under `prefix`.
     fn plan_segments(&self, prefix: &str) -> Vec<(String, usize)> {
+        let mut segments = self.base_segments(prefix);
+        for (k, b) in self.arx.iter().enumerate() {
+            segments.push((format!("{prefix}arx_{k}"), ArxCo::vars(&b.program, b.padded())));
+        }
+        segments
+    }
+
+    /// [`Self::plan_segments`] without the arx blocks' segments.
+    fn base_segments(&self, prefix: &str) -> Vec<(String, usize)> {
         let mut segments = vec![(format!("{prefix}words"), WordAndCo::segment_vars(&self.system))];
         for (k, (shape, _)) in self.mul_rows().iter().enumerate() {
             segments.push((format!("{prefix}mulmask{k}"), shape.mask_segment_vars()));
@@ -1150,9 +1159,6 @@ impl LoadedSlabCircuit {
                 format!("{prefix}shout_queries_{k}"),
                 SelfShoutCo::tuple_query_vars(log_k, batch.log_n, 6, table.tuple_words, self.shout_base(batch)),
             ));
-        }
-        for (k, b) in self.arx.iter().enumerate() {
-            segments.push((format!("{prefix}arx_{k}"), ArxCo::vars(&b.program, b.padded())));
         }
         segments
     }
@@ -1198,6 +1204,35 @@ impl LoadedSlabCircuit {
         pub_io: &[u64],
         wiring: &mut Wiring,
     ) -> Result<InstanceCos<'_>, SlabCircuitError> {
+        let (word_co, mul_cos, shout_cos) = self.lower_base(layout, prefix, pub_io, wiring)?;
+        let mut arx_cos = Vec::with_capacity(self.arx.len());
+        for (k, b) in self.arx.iter().enumerate() {
+            let seg = layout.id(&format!("{prefix}arx_{k}")).ok_or(SlabCircuitError::ProofShape)?;
+            let co = ArxCo::new(&b.program, seg, b.padded()).map_err(SlabCircuitError::Arx)?;
+            let width = b.program.width;
+            for (i, (ins, outs)) in b.instances.iter().enumerate() {
+                for (j, &word) in ins.iter().enumerate() {
+                    wiring.equal_run(word_co.bit_position(layout, word, 0), co.word_position(layout, i, j, 0), width);
+                }
+                for (q, &word) in outs.iter().enumerate() {
+                    let slot = co.word_position(layout, i, co.output_word(q), 0);
+                    wiring.equal_run(word_co.bit_position(layout, word, 0), slot, width);
+                }
+            }
+            arx_cos.push(co);
+        }
+        Ok((word_co, mul_cos, shout_cos, arx_cos))
+    }
+
+    /// The coprocessors of [`Self::lower_instance`] other than the arx blocks' (word system,
+    /// multipliers, lookups), with the public words and lookup equalities appended to `wiring`.
+    fn lower_base(
+        &self,
+        layout: &Layout,
+        prefix: &str,
+        pub_io: &[u64],
+        wiring: &mut Wiring,
+    ) -> Result<(WordAndCo<'_>, Vec<IntMulCo>, Vec<SelfShoutCo>), SlabCircuitError> {
         if pub_io.len() != self.pub_io_words.len() {
             return Err(SlabCircuitError::PubIoLength);
         }
@@ -1233,23 +1268,31 @@ impl LoadedSlabCircuit {
             &shout_cos,
             wiring,
         );
-        let mut arx_cos = Vec::with_capacity(self.arx.len());
-        for (k, b) in self.arx.iter().enumerate() {
-            let seg = layout.id(&format!("{prefix}arx_{k}")).ok_or(SlabCircuitError::ProofShape)?;
-            let co = ArxCo::new(&b.program, seg, b.padded()).map_err(SlabCircuitError::Arx)?;
-            let width = b.program.width;
-            for (i, (ins, outs)) in b.instances.iter().enumerate() {
-                for (j, &word) in ins.iter().enumerate() {
-                    wiring.equal_run(word_co.bit_position(layout, word, 0), co.word_position(layout, i, j, 0), width);
-                }
-                for (q, &word) in outs.iter().enumerate() {
-                    let slot = co.word_position(layout, i, co.output_word(q), 0);
-                    wiring.equal_run(word_co.bit_position(layout, word, 0), slot, width);
-                }
-            }
-            arx_cos.push(co);
-        }
-        Ok((word_co, mul_cos, shout_cos, arx_cos))
+        Ok((word_co, mul_cos, shout_cos))
+    }
+
+    /// The arx call blocks, in order: per block its program, per instance (families in order,
+    /// instances in order: Lean `CallBlock.ports`) the witness words of its inputs and outputs,
+    /// and the instance count of its [`ArxCo`] (a power of two, at least two when `w = 32`).
+    pub(crate) fn arx_blocks(&self) -> impl Iterator<Item = (&ArxProgram, &[(Vec<usize>, Vec<usize>)], usize)> {
+        self.arx.iter().map(|b| (&b.program, b.instances.as_slice(), b.padded()))
+    }
+
+    /// The plan of [`Self::build_plan`] with the arx blocks deferred ([`crate::deferred`]): no
+    /// arx segment, [`ArxCo`] or arx wiring, and the segments `ports` placed beside the circuit's
+    /// own. The caller wires the arx ports into them.
+    pub(crate) fn build_deferred_plan(
+        &self,
+        pub_io: &[u64],
+        ports: &[(String, usize)],
+    ) -> Result<SlabCircuitPlan<'_>, SlabCircuitError> {
+        let mut segments = self.base_segments("");
+        segments.extend_from_slice(ports);
+        let layout = layout_of(&segments)?;
+        let mut wiring = Wiring::default();
+        let (word_co, mul_cos, shout_cos) = self.lower_base(&layout, "", pub_io, &mut wiring)?;
+        let call_cos = self.lower_calls(&layout, "")?;
+        Ok(SlabCircuitPlan { layout, word_co, mul_cos, shout_cos, arx_cos: Vec::new(), call_cos, wiring })
     }
 
     /// Append one instance's public-IO fixings and lookup equalities to `wiring`. Shared by both [`Self::lower_instance`] and
