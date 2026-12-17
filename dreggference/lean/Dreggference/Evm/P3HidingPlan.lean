@@ -30,6 +30,25 @@ open Dreggference.Evm.NativePaymentSound Dreggference.Evm.P3HidingWire Dreggfere
 open Dreggference.Evm.P3GateField Dreggference.Evm.P3HidingOpening Dreggference.Evm.P3HidingCert
 open Dreggference.Evm.P3HidingFast Dreggference.Evm.P3HidingWeights Dreggference.Evm.P3Privacy
 
+/-- A function read through a table of its first values: `a[p]` below the
+table's size, `f p` past it. Compiled code evaluates the array argument once
+where `readMemo a f` is formed; a function value computed inside a definition
+body would be recomputed on every read, since the compiler eta-expands it. -/
+def readMemo {α : Type} (a : Array α) (f : Nat → α) (p : Nat) : α :=
+  if h : p < a.size then a[p] else f p
+
+theorem readMemo_eq {α : Type} (a : Array α) (f : Nat → α) (h : ∀ p (hp : p < a.size), a[p] = f p) :
+    readMemo a f = f := by
+  funext p
+  unfold readMemo
+  split
+  · exact h p (by assumption)
+  · rfl
+
+theorem readMemo_ofFn {α : Type} (n : Nat) (f : Nat → α) :
+    readMemo (Array.ofFn (n := n) fun p => f p.val) f = f :=
+  readMemo_eq _ f fun p hp => by rw [Array.getElem_ofFn]
+
 /-- **A certificate with its kernel vectors named once.** Pair `n` is
 `(ds[es[n].1], es[n].2)`. -/
 structure Plan where
@@ -68,8 +87,9 @@ def rawLane (w : Nat → F) (as : List (Nat → F)) (v : List F) (eb : Array F) 
   if pl.needed k l then
     let co := coefArr as v.tail l
     Array.ofFn (n := 64) fun r =>
+      let V := fun p => mul (pl.dOf k p) (GF2_64.ofNat (2 ^ r.val))
       pack43 (fastLane w as v (fun g b => (co.getD g #[]).getD b []) (fun b => eb.getD b zero)
-        (fun p => mul (pl.dOf k p) (GF2_64.ofNat (2 ^ r.val))) l)
+        (readMemo (Array.ofFn (n := 512) fun p => V p.val) V) l)
   else #[]
 
 /-- Every kernel vector's raw lane columns. -/
@@ -80,10 +100,11 @@ def rawAll (w : Nat → F) (as : List (Nat → F)) (v : List F) : Array (Array (
 /-- Generator `i`'s packed wiring fields from the raw lane columns. -/
 def colOf (raw : Array (Array (Array (BitVec (192 * 43))))) (i : Nat) : BitVec (192 * 43) :=
   let x := pl.es.getD (i / 64) (0, fun _ => zero)
-  xorTo (fun l => xorTo (fun r =>
-    if (mul (GF2_64.ofNat (2 ^ (i % 64))) (x.2 l)).val.testBit r then
-      ((raw.getD x.1 #[]).getD l #[]).getD r 0
-    else 0) 64) 256
+  let lanes := raw.getD x.1 #[]
+  xorTo (fun l =>
+    let y := mul (GF2_64.ofNat (2 ^ (i % 64))) (x.2 l)
+    let cs := lanes.getD l #[]
+    xorTo (fun r => if y.val.testBit r then cs.getD r 0 else 0) 64) 256
 
 /-- The wire check over the columns, computed once. -/
 def wires (w : Nat → F) (as : List (Nat → F)) (v : List F) : Bool :=
@@ -145,6 +166,7 @@ theorem Plan.col_eq (pl : Plan) (free : Nat → Bool) (basis : Nat → F) (pub :
     omega
   rw [genWire_raw pl.cert free basis pub u g e v hv0 (by omega) i sym, pl.pair_eq (i / 64) hn]
   unfold Plan.colOf
+  dsimp only
   apply xorTo_congr
   intro l hl
   apply xorTo_congr
@@ -164,6 +186,8 @@ theorem Plan.col_eq (pl : Plan) (free : Nat → Bool) (basis : Nat → F) (pub :
     rw [getD_ofFn _ _ _ hk, getD_ofFn _ _ _ hl]
     unfold Plan.rawLane
     rw [ite_eq_left (pl.needed_of (i / 64) hn l ne), getD_ofFn _ _ _ hr]
+    dsimp only
+    rw [readMemo_eq _ _ (fun p hp => by simp only [Array.getElem_ofFn])]
     refine pack43_fast _ v hv _ _ _ l hl (fun g' b hg hb => ?_) (fun b hb => ?_)
     · unfold Plan.coefArr
       rw [getD_ofFn _ _ _ hg, getD_ofFn _ _ _ hb]
@@ -174,10 +198,24 @@ theorem Plan.col_eq (pl : Plan) (free : Nat → Bool) (basis : Nat → F) (pub :
 /-! ## The opening's rows as arrays -/
 
 /-- A row of the opening tabulated on the 512 high positions. -/
-def tabRow (r : Nat → GF2_64) : Nat → GF2_64 := readArr (Array.ofFn (n := 512) fun p => r p.val)
+def tab512 (r : Nat → GF2_64) : Array GF2_64 := Array.ofFn (n := 512) fun p => r p.val
+
+/-- A row read through its table. -/
+def tabRow (r : Nat → GF2_64) : Nat → GF2_64 := readArr (tab512 r)
+
+/-- The opening's rows at a tape, each tabulated once: the arrays are built
+when the list is, and each row is read through its array. -/
+def rowsOf (v : List F) (ood : List (F × Nat)) (selected : List Nat) : List (Nat → GF2_64) :=
+  ((highRowsK ((v.drop 15) ++ [v.headD zero]) ood selected).map tab512).map readArr
+
+theorem rowsOf_eq (v : List F) (ood : List (F × Nat)) (selected : List Nat) :
+    rowsOf v ood selected = (highRowsK ((v.drop 15) ++ [v.headD zero]) ood selected).map tabRow := by
+  unfold rowsOf
+  rw [List.map_map]
+  rfl
 
 theorem tabRow_lt (r : Nat → GF2_64) (p : Nat) (hp : p < 512) : tabRow r p = r p := by
-  unfold tabRow readArr
+  unfold tabRow tab512 readArr
   exact getD_ofFn _ _ _ hp
 
 theorem all_congr_mem {α : Type} {f g : α → Bool} : ∀ l : List α, (∀ x ∈ l, f x = g x) → l.all f = l.all g
@@ -216,7 +254,7 @@ def acceptsPlan (pl : Plan) (free : Nat → Bool) (basis : Nat → F) (pub : Lis
     (u : List F) (g e : F) (v : List F) (ood : List (F × Nat)) (selected : List Nat) (low : List F) :
     Bool :=
   let W := weightArray basis pub u g e
-  let rows := (highRowsK ((v.drop 15) ++ [v.headD zero]) ood selected).map tabRow
+  let rows := rowsOf v ood selected
   u.length == 22 && pl.cert.quietOK free rows low && pl.cert.highOK free rows &&
     pl.cert.lowOK free low && pl.wires (readArr W) ((arrTables W v.tail).map readArr) v
 
@@ -230,6 +268,7 @@ theorem accepts_of_plan (pl : Plan) (free : Nat → Bool) (basis : Nat → F) (p
   dsimp only at ok
   simp only [Bool.and_eq_true, beq_iff_eq] at ok
   obtain ⟨⟨⟨⟨hu, q⟩, h⟩, l⟩, wires⟩ := ok
+  rw [rowsOf_eq] at q h
   rw [quietOK_tab] at q
   rw [highOK_tab] at h
   have hw := weightArray_eq two basis pub u hu g e
