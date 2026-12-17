@@ -1704,8 +1704,10 @@ theorem commitExample_satisfies (sponge : SpongeRel) :
   rw [hloN, hlv, hpE, ← streamBytes_cell, hspv] at this
   exact this
 
-set_option maxRecDepth 100000 in
-theorem commitBook_anchors : checkBookAnchors commitBook 0 = true := by decide +kernel
+/-- The book passes the anchor gate and makes one row-0 call a target, decided over its regions'
+facts (`SemBookFacts.anchors_of_facts`), which compile no region. -/
+theorem commitBook_anchors : checkBookAnchors commitBook 0 = true ∧ row0Once commitBook 0 = true :=
+  PanZk.Zkvm.SemBookFacts.anchors_of_facts _ _ (by decide +kernel)
 
 set_option maxRecDepth 8000 in
 /-- **Soundness of the example book.** On any heap and any sponge that answers 25-word queries with
@@ -1720,7 +1722,7 @@ theorem commitBook_sound (mem : Heap) (sponge : SpongeRel)
     [(mem rec.ret).1, (mem rec.ret).2, (mem (rec.ret ^^^ 1#64)).1, (mem (rec.ret ^^^ 1#64)).2] =
       leWords4 (valueCommitBytes (streamBytes mem 0#64 0 32)
         (streamBytes mem commitStreamBase rec.arg0.toNat rec.arg1.toNat)) := by
-  have h := prove_sembook_sound commitBook 0 commitBook_anchors sponge commitContracts
+  have h := prove_sembook_sound commitBook 0 commitBook_anchors.1 sponge commitContracts
     (by
       intro src hsrc
       change src ∈ [commitExampleSrc, commitSrc 1, commitBlockSrc 2] at hsrc

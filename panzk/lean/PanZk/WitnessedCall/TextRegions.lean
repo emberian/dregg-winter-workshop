@@ -1,4 +1,5 @@
 import PanZk.Zkvm.SemBookWP
+import PanZk.Zkvm.SemBookFacts
 import PanZk.WitnessedCall.TextScan
 import Dsig.Tactics.StdAxioms
 
@@ -1080,8 +1081,10 @@ theorem check_satisfies (sponge : SpongeRel) :
     simpa [strScanRun_eq] using h1.symm
   exact (strScan_iff _ (streamBytes_byteRange _ _ _ _)).mp hrun
 
-set_option maxRecDepth 100000 in
-theorem strCheckBook_anchors : checkBookAnchors strCheckBook 0 = true := by decide +kernel
+/-- The book passes the anchor gate and makes one row-0 call a target, decided over its regions'
+facts (`SemBookFacts.anchors_of_facts`), which compile no region. -/
+theorem strCheckBook_anchors : checkBookAnchors strCheckBook 0 = true ∧ row0Once strCheckBook 0 = true :=
+  PanZk.Zkvm.SemBookFacts.anchors_of_facts _ _ (by decide +kernel)
 
 set_option maxRecDepth 8000 in
 /-- **Soundness of the string-body check.** On any heap, every run of the entry region
@@ -1093,7 +1096,7 @@ theorem strCheckBook_sound (mem : Heap) (sponge : SpongeRel) (rec : SRec)
     (hcarry : rec.carry = []) (hok : rec.status = 0#64) :
     ∃ v, streamBytes mem streamBase rec.arg0.toNat rec.arg1.toNat = esc v ∧ Utf8 v ∧
       strBody (streamBytes mem streamBase rec.arg0.toNat rec.arg1.toNat ++ [34]) = some (v, []) := by
-  have h := prove_sembook_sound strCheckBook 0 strCheckBook_anchors sponge strContracts
+  have h := prove_sembook_sound strCheckBook 0 strCheckBook_anchors.1 sponge strContracts
     (by
       intro src hsrc
       change src ∈ [checkSrc, scanPartSrc strIds, scanFullSrc strIds, tableSrc strIds.table strScanStep] at hsrc
