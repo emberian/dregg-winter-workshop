@@ -1,0 +1,15 @@
+[package]
+name = "dregg-toolcall"
+description = "Verifiable tool calls: capabilities over web2 services, the record of a call, and its admission, as PanZk.ToolCall states them"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+dregg-authmesh.workspace = true
+dsig-field = { workspace = true, features = ["std"] }
+zeroize.workspace = true
+
+[lints]
+workspace = true
