@@ -14,7 +14,7 @@ compression (`compress_eq`), and the whole hash (`hash_eq`).
 
 namespace SolanaLift.Consensus.Sha256
 
-open Dsig.Emit.RealCrypto (sha256Compress scheduleList schedPrefix roundState roundStep shaK
+open Dsig.Emit.RealCrypto (sha256Compress shaH0 scheduleList schedPrefix roundState roundStep shaK
   smallSigma0 smallSigma1 bigSigma0 bigSigma1 chF majF)
 open Svm.Crypto.Sha2 (Word)
 
@@ -200,7 +200,7 @@ theorem getD_chunk (b : ByteArray) (off q : Nat) (hq : q < 64) :
     Array.getElem?_toList, ByteArray.get!, getElem!_def]
   rfl
 
-theorem loadLoop_eq (b : ByteArray) (off : Nat) (h : off + 64 ≤ b.size) :
+theorem loadLoop_eq (b : ByteArray) (off : Nat) :
     (loadLoop b off).size = 64 ∧ ∀ j, j < 16 →
       (loadLoop b off)[j]! = (Dsig.Sha256.blockWords (((bytes b).drop off).take 64))[j]! := by
   obtain ⟨sz, get⟩ := foldl_set (fun a => Svm.Crypto.Sha2.loadBE b (off + Word.bytes UInt32 * a))
@@ -221,16 +221,16 @@ theorem ofT_hin (hin : Vector UInt32 8) :
   | 0, _ | 1, _ | 2, _ | 3, _ | 4, _ | 5, _ | 6, _ | 7, _ => simp [ofT]
   | n + 8, h => exact absurd h (by omega)
 
-/-- **One compression.** The 64 bytes of `b` at `off`, compressed into `hin` by `Svm`, are
-`sha256Compress` of their sixteen big-endian words. -/
-theorem compress_eq (hin : Vector UInt32 8) (b : ByteArray) (off : Nat) (h : off + 64 ≤ b.size) :
+/-- **One compression.** The 64 bytes of `b` at `off` (zero past its end), compressed into
+`hin` by `Svm`, are `sha256Compress` of their sixteen big-endian words. -/
+theorem compress_eq (hin : Vector UInt32 8) (b : ByteArray) (off : Nat) :
     Svm.Crypto.Sha2.compress P hin.toArray b off =
       (sha256Compress hin (Dsig.Sha256.blockWords (((bytes b).drop off).take 64))).toArray := by
   simp only [Svm.Crypto.Sha2.compress, Std.Legacy.Range.forIn_eq_forIn_range', Std.Legacy.Range.size,
     show P.k.size = 64 from rfl, List.forIn_pure_yield_eq_foldl, Id.run_bind, Id.run_pure,
     bind_pure_comp, Nat.sub_zero, Nat.add_sub_cancel, Nat.div_one, show (64 - 16 : Nat) = 48 from rfl]
   rw [← loadLoop, ← schedLoop]
-  obtain ⟨lsz, lget⟩ := loadLoop_eq b off h
+  obtain ⟨lsz, lget⟩ := loadLoop_eq b off
   generalize hm : Dsig.Sha256.blockWords (((bytes b).drop off).take 64) = m at lget
   have sched := sched_eq m (loadLoop b off) lsz lget 48 (Nat.le_refl _)
   generalize schedLoop (loadLoop b off) 48 = W at sched
@@ -252,5 +252,166 @@ theorem compress_eq (hin : Vector UInt32 8) (b : ByteArray) (off : Nat) (h : off
     match i, h1 with
     | 0, _ | 1, _ | 2, _ | 3, _ | 4, _ | 5, _ | 6, _ | 7, _ => rfl
     | n + 8, h => exact absurd h (by omega)
+
+/-! ## Padding -/
+
+theorem get!_data (b : ByteArray) (p : Nat) : b.get! p = ((bytes b)[p]?).getD 0 := by
+  rw [ByteArray.get!, getElem!_def, bytes, Array.getElem?_toList]
+  cases b.data[p]? <;> rfl
+
+theorem storeLE_get (v : Nat) : ∀ (n off : Nat) (b : ByteArray) (p : Nat),
+    (Svm.storeLE b off v n).get! p =
+      if off ≤ p ∧ p < off + n ∧ p < b.size then UInt8.ofNat (v / 256 ^ (p - off) % 256) else b.get! p
+  | 0, off, b, p => by
+    rw [Svm.storeLE, ite_eq_right (fun h => by omega)]
+  | n + 1, off, b, p => by
+    rw [Svm.storeLE, storeLE_get (v / 256) n (off + 1), ByteArray.size_set!]
+    have set (q : Nat) : (b.set! off (UInt8.ofNat (v % 256))).get! q =
+        if q = off ∧ off < b.size then UInt8.ofNat (v % 256) else b.get! q := by
+      have sz : b.size = b.data.toList.length := Array.length_toList.symm
+      rw [get!_data, get!_data, bytes, bytes, ByteArray.set!, Array.toList_set!, List.getElem?_set]
+      by_cases e : off = q
+      · subst e
+        by_cases s : off < b.size
+        · rw [ite_eq_left rfl, ite_eq_left (show off < b.data.toList.length by omega), ite_eq_left ⟨rfl, s⟩]
+          rfl
+        · rw [ite_eq_left rfl, ite_eq_right (show ¬ off < b.data.toList.length by omega),
+            ite_eq_right (fun h => s h.2), List.getElem?_eq_none (by omega)]
+      · rw [ite_eq_right e, ite_eq_right (fun h => e h.1.symm)]
+    rw [set]
+    by_cases e : p = off
+    · subst e
+      by_cases s : p < b.size
+      · rw [ite_eq_right (fun h => by omega), ite_eq_left ⟨rfl, s⟩, ite_eq_left ⟨Nat.le_refl _, by omega, s⟩,
+          Nat.sub_self, Nat.pow_zero, Nat.div_one]
+      · rw [ite_eq_right (fun h => s h.2.2), ite_eq_right (fun h => s h.2), ite_eq_right (fun h => s h.2.2)]
+    · by_cases lo : off + 1 ≤ p ∧ p < off + 1 + n ∧ p < b.size
+      · rw [ite_eq_left lo, ite_eq_left ⟨by omega, by omega, lo.2.2⟩, Nat.div_div_eq_div_mul,
+          ← Nat.pow_succ', show (p - (off + 1)).succ = p - off by omega]
+      · rw [ite_eq_right lo, ite_eq_right (fun h => e h.1)]
+        by_cases r : off ≤ p ∧ p < off + (n + 1) ∧ p < b.size
+        · exact absurd ⟨by omega, by omega, r.2.2⟩ lo
+        · rw [ite_eq_right r]
+
+theorem bytes_ext (a : ByteArray) (l : List UInt8) (hs : a.size = l.length)
+    (h : ∀ p, p < l.length → a.get! p = l[p]?.getD 0) : bytes a = l := by
+  apply List.ext_getElem
+  · simp [bytes, ← hs]
+  · intro p h1 h2
+    have := h p h2
+    rw [get!_data, List.getElem?_eq_getElem h1, List.getElem?_eq_getElem h2] at this
+    exact this
+
+theorem bytes_le (w v : Nat) :
+    bytes (Svm.Bytes.le w v) = (List.range w).map fun p => UInt8.ofNat (v / 256 ^ p % 256) := by
+  apply bytes_ext
+  · rw [Svm.Bytes.le, Svm.storeLE_size, Svm.Bytes.zeros, Svm.Bytes.size_mk, Array.size_replicate]; simp
+  · intro p hp
+    simp only [List.length_map, List.length_range] at hp
+    rw [Svm.Bytes.le, storeLE_get, ite_eq_left ⟨Nat.zero_le _, by omega, by rw [Svm.Bytes.zeros, Svm.Bytes.size_mk, Array.size_replicate]; omega⟩]
+    simp [hp]
+
+theorem beBytes_eq (n : Nat) : ∀ k,
+    Dsig.Sha256.beBytes k n = ((List.range k).map fun p => UInt8.ofNat (n / 256 ^ p % 256)).reverse
+  | 0 => rfl
+  | k + 1 => by rw [Dsig.Sha256.beBytes, beBytes_eq n k, List.range_succ]; simp
+
+theorem beBytes_length : ∀ k n, (Dsig.Sha256.beBytes k n).length = k
+  | 0, _ => rfl
+  | k + 1, n => by rw [Dsig.Sha256.beBytes, List.length_cons, beBytes_length k n]
+
+theorem bytes_be (w v : Nat) : bytes (Svm.Bytes.be w v) = Dsig.Sha256.beBytes w v := by
+  rw [beBytes_eq, ← bytes_le]
+  simp [Svm.Bytes.be, bytes]
+
+theorem bytes_pad (msg : ByteArray) :
+    bytes (Svm.Crypto.Sha2.pad (Word.bytes UInt32) msg) = Dsig.Sha256.sha256Pad (bytes msg) := by
+  simp only [Svm.Crypto.Sha2.pad, Dsig.Sha256.sha256Pad, show Word.bytes UInt32 = 4 from rfl]
+  simp only [bytes, ByteArray.data_append, ByteArray.data_push, Array.toList_append, Array.toList_push]
+  rw [show (Svm.Bytes.be (2 * 4) (msg.size * 8)).data.toList = bytes (Svm.Bytes.be 8 (msg.size * 8)) from rfl,
+    bytes_be, show msg.size = (bytes msg).length by simp [bytes], Nat.mul_comm (bytes msg).length 8]
+  simp [Svm.Bytes.zeros]
+
+/-! ## The blocks and the digest -/
+
+theorem blocks64_eq : ∀ (n : Nat) (bs : List UInt8), bs.length = 64 * n →
+    Dsig.Sha256.blocks64 bs = (List.range n).map fun i => (bs.drop (64 * i)).take 64
+  | 0, bs, h => by
+    have : bs = [] := List.eq_nil_of_length_eq_zero (by omega)
+    subst this
+    rw [Dsig.Sha256.blocks64]; rfl
+  | n + 1, bs, h => by
+    rw [Dsig.Sha256.blocks64]
+    by_cases short : bs.length ≤ 64
+    · have n0 : n = 0 := by omega
+      subst n0
+      have ne : bs ≠ [] := fun e => by rw [e] at h; simp at h
+      simp [short, ne, List.take_of_length_le short]
+    · rw [dite_eq_right short, blocks64_eq n (bs.drop 64) (by simp; omega), List.range_succ_eq_map]
+      simp [List.drop_drop, Nat.mul_succ, Nat.add_comm]
+
+theorem blockLoop_eq (b : ByteArray) : ∀ t,
+    (List.range' 0 t).foldl (fun st a => Svm.Crypto.Sha2.compress P st b (16 * 4 * a)) P.h0 =
+      ((List.range' 0 t).foldl (fun h i =>
+        sha256Compress h (Dsig.Sha256.blockWords (((bytes b).drop (64 * i)).take 64))) shaH0).toArray
+  | 0 => rfl
+  | t + 1 => by
+    rw [List.range'_concat, List.foldl_append, List.foldl_append, blockLoop_eq b t,
+      List.foldl_cons, List.foldl_nil, List.foldl_cons, List.foldl_nil, Nat.zero_add, Nat.one_mul,
+      show 16 * 4 * t = 64 * t by omega, compress_eq _ b _]
+
+theorem iter_eq (b : ByteArray) (hb : b.size % 64 = 0) :
+    Dsig.Sha256.sha256Iter shaH0 (bytes b) =
+      (List.range' 0 (b.size / 64)).foldl (fun h i =>
+        sha256Compress h (Dsig.Sha256.blockWords (((bytes b).drop (64 * i)).take 64))) shaH0 := by
+  have len : (bytes b).length = b.size := by simp [bytes]
+  rw [Dsig.Sha256.sha256Iter, blocks64_eq (b.size / 64) (bytes b) (by omega), List.foldl_map,
+    List.range_eq_range']
+
+theorem ofNat_shift (x : UInt32) (k : Nat) :
+    UInt8.ofNat (x.toNat >>> (8 * k)) = UInt8.ofNat (x.toNat / 256 ^ k % 256) := by
+  apply UInt8.toNat_inj.1
+  rw [UInt8.toNat_ofNat', UInt8.toNat_ofNat', Nat.shiftRight_eq_div_pow, Nat.pow_mul, Nat.mod_mod]
+
+theorem out_eq (h : Vector UInt32 8) :
+    bytes (Id.run (forIn h.toArray ByteArray.empty (fun x (s : ByteArray) => (ForInStep.yield <$>
+        (pure ((List.range' 0 4).foldl (fun b a => b.push (UInt8.ofNat (Word.toNat x >>> (8 * (4 - 1 - a))))) s) :
+          Id ByteArray))))) = Dsig.Sha256.digestBytes h := by
+  rw [← Array.forIn_toList]
+  simp only [map_pure, List.forIn_pure_yield_eq_foldl, Id.run_pure]
+  have hl : h.toArray.toList = [h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]] := by
+    apply List.ext_getElem
+    · simp
+    · intro i h1 h2
+      simp only [Array.length_toList, Vector.size_toArray] at h1
+      match i, h1 with
+      | 0, _ | 1, _ | 2, _ | 3, _ | 4, _ | 5, _ | 6, _ | 7, _ => simp
+      | n + 8, h => exact absurd h (by omega)
+  rw [hl]
+  simp only [List.foldl_cons, List.foldl_nil, List.range', bytes, ByteArray.data_push, Array.toList_push,
+    Dsig.Sha256.digestBytes, show List.finRange 8 = [0, 1, 2, 3, 4, 5, 6, 7] from rfl, List.flatMap_cons,
+    List.flatMap_nil, Dsig.Sha256.beBytes, Word.toNat]
+  simp only [show (8 : Nat) * (4 - 1 - 0) = 8 * 3 from rfl, show (8 : Nat) * (4 - 1 - (0 + 1)) = 8 * 2 from rfl,
+    show (8 : Nat) * (4 - 1 - (0 + 1 + 1)) = 8 * 1 from rfl, show (8 : Nat) * (4 - 1 - (0 + 1 + 1 + 1)) = 8 * 0 from rfl,
+    ofNat_shift]
+  simp only [show ByteArray.empty.data.toList = [] from rfl, List.nil_append, List.cons_append,
+    Fin.getElem_fin]
+  rfl
+
+/-- **SHA-256.** `Svm`'s hash of every byte string is the circuits' specification's. -/
+theorem hash_eq (msg : ByteArray) : bytes (Svm.Crypto.Sha256.hash msg) = Dsig.Sha256.sha256 (bytes msg) := by
+  have pad := bytes_pad msg
+  have psz : (Svm.Crypto.Sha2.pad 4 msg).size % 64 = 0 := by
+    have : (Svm.Crypto.Sha2.pad 4 msg).size = (Dsig.Sha256.sha256Pad (bytes msg)).length := by
+      rw [← show Word.bytes UInt32 = 4 from rfl, ← pad]; simp [bytes]
+    rw [this, Dsig.Sha256.sha256Pad]
+    simp only [List.length_append, List.length_replicate, List.length_singleton, beBytes_length]
+    omega
+  simp only [Svm.Crypto.Sha256.hash, Svm.Crypto.Sha2.hash, Std.Legacy.Range.forIn_eq_forIn_range',
+    Std.Legacy.Range.size, List.forIn_pure_yield_eq_foldl, Id.run_bind, Id.run_pure, bind_pure_comp,
+    Nat.sub_zero, Nat.add_sub_cancel, Nat.div_one, show Word.bytes UInt32 = 4 from rfl]
+  rw [show (16 * 4 : Nat) = 64 from rfl, blockLoop_eq _ _, ← iter_eq _ psz,
+    show Svm.Crypto.Sha2.pad 4 msg = Svm.Crypto.Sha2.pad (Word.bytes UInt32) msg from rfl, pad, out_eq]
+  rfl
 
 end SolanaLift.Consensus.Sha256
