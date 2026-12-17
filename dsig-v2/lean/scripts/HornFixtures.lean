@@ -7,7 +7,7 @@ import Dsig.Emit.DcborEmit
 
 /-! Writes the Horn-layer fixtures the Rust tests prove (`crates/dsig-certs/tests/horn.rs`):
 
-`lake env lean --run scripts/HornFixtures.lean <repo root>`
+`lake exe horn-fixtures [<dsig-v2 root>]` (default `..`)
 
 For each fixture it writes `<name>.dl`, the descriptor `<name>.dsig.cbor` of the circuit the
 soundness theorem is about (`cfgCircuit`, `ctlCircuit`, `eqCircuit`, and `gfpDescriptor` of
