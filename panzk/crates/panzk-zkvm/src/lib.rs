@@ -20,6 +20,8 @@ pub mod captp_vat;
 #[cfg(feature = "full")]
 pub mod catena_umem;
 #[cfg(feature = "full")]
+pub mod cell;
+#[cfg(feature = "full")]
 pub mod co_receipt;
 #[cfg(feature = "full")]
 pub mod commons_mind;
