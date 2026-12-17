@@ -1,40 +1,30 @@
-import Dsig.Compiler.Rvsdg
-import Dsig.Compiler.SlottedEgraph
-import Dsig.Compiler.LcnfToRvsdg
 import Dsig.Category.HypergraphOptic
 import Dsig.Category.OpenPiop
 import Dsig.Piop.Core
 import Dsig.Piop.Ir
-import Dsig.Datalog.SccStratification
 import Dsig.Emit.Pass
 import Dsig.Emit.Dcbor
 import Dsig.Emit.DcborEmit
 import Dsig.DarkCoord.ClearingR1csEmit
 
-/-! # `Dsig.Compiler.MultiBackendPiop` — Cost-Guided Multi-Backend `~>PIOP` Lowering, `Row-SIS`, `Shout` Crossover & Prony $2m$ Syndromes
+/-! # `Dsig.Compiler.MultiBackendPiop` — one-hot reads, Prony syndromes, a row-SIS bound and sparse CCS over `Fp61`
 
-Unifies `RvsdgRegion` compilation across all four arithmetization backends and four source families:
-1. **`OpticGkr` Pure Dataflow Sub-Hypergraphs**: `0` intermediate committed columns via `AdjointOptic`.
-2. **`Shout(d, B)` vs `ShapeB` `LogUp` Bit-Priced Crossover (`shout_beats_shapeB_iff`) & Algebraic `Shout` Soundness**:
-   - Proves the exact `d * B < 128` bit-priced crossover theorem AND constructive 1-prover `Shout`
-     one-hot indicator read-checking soundness (`shoutOneHotRead_sound`) over `Fp61`!
-3. **Prony / Ben-Or–Tiwari $2m$ Power-Sum Syndromes (`prony_2m_syndromes_injective`)**:
-   - Constructive Vandermonde-free Lagrange-annihilator proof that $2m$ power-sum syndromes uniquely
-     determine any $m$-sparse witness over `Fp61`, plus `falsifier theorem falsifier_prony_2m_minus_1_collides`.
-4. **Pay-Per-Bit Transpose-Dual `Row-SIS` Inner Ajtai Tier (`rowSis_no_wraparound_sound`)**:
-   - Verifies `{0, 1}` zero-mul addition-only commitment + paired `b * (1 - b) = 0` booleanity
-     zerocheck (`falsifier theorem falsifier_rowsis_norm_alone_admits_nonbinary`) and 4-digit signed base-$2^{16}$
-     no-wraparound bound (`1024 * 2^30 = 2^40 < (p61 - 1) / 2`), honestly accounting for `O(m)`
-     inner-Ajtai opening size without an outer `LaBRADOR`/`Akita` compressor.
-5. **Rich `~>PIOP` Family Lowerings (`DFA`/`DetVpa`/`TreeAut`, `Kripke` ATL, `SCC-Stratified Datalog`, `DPO`/`InteractionNet`)**:
-   - End-to-end cost-guided `MultiBackendPlan` and measured gate/column reduction theorems.
-6. **Unified Sparse-CCS Front-End (`SparseCcsSpec`)**:
-   - Sparse-matrix CCS over `Fp61` with `Sat` / `satBool` / `validate`; `r1csToCcs` compiles
-     `Dsig.DarkCoord.R1csTape`'s quadratic rows to its `t = 3` degree-2 instance
-     (`r1csToCcs_rows_iff`; `r1csToCcs_iff` for tapes without seals);
-     `hypergraphOpsToCcs` compiles a Lean mirror of `dsig-hypergraph`'s CSR `Op` IR
-     (`hypergraphOpsToCcs_sound`, `hypergraphOpsToCcs_eval`); canonical dCBOR codec, `0x21` pin and
-     pinned loader (`loadPinnedSparseCcs_roundtrip`, `loadPinnedSparseCcs_canonical`).
+1. **One-hot reads** (`shoutOneHotRead_sound`): a Boolean indicator vector that sums to one and
+   whose inner product with a table is the claimed value reads an entry of the table. This is a
+   statement about the checker `checkShoutOneHotRead`, not about a proof system.
+2. **Prony / Ben-Or–Tiwari power sums** (`prony_2m_syndromes_zero_sound`): `2m` vanishing
+   power-sum syndromes of at most `2m` distinct poles force every weight to zero;
+   `falsifier_prony_2m_minus_1_collides` is the fixed instance one syndrome short.
+3. **Row-SIS no-wraparound bound** (`rowSis_no_wraparound_bound`): a numeric bound, checked by
+   `decide`.
+4. **Sparse CCS** (`SparseCcsSpec`): sparse-matrix CCS over `Fp61` with `Sat` / `satBool` /
+   `validate`; `r1csToCcs` compiles `Dsig.DarkCoord.R1csTape`'s quadratic rows to its `t = 3`
+   degree-2 instance (`r1csToCcs_rows_iff`; `r1csToCcs_iff` for tapes without seals);
+   `hypergraphOpsToCcs` compiles a Lean mirror of `dsig-hypergraph`'s CSR `Op` IR
+   (`hypergraphOpsToCcs_sound`, `hypergraphOpsToCcs_eval`); canonical dCBOR codec, `0x21` pin and
+   pinned loader (`loadPinnedSparseCcs_roundtrip`, `loadPinnedSparseCcs_canonical`).
+
+Nothing here chooses a proof-system backend or prices one.
 -/
 namespace Dsig.Compiler
 
@@ -46,47 +36,7 @@ open CommRingOps LawfulCommRing
 set_option autoImplicit false
 attribute [local instance high] instBEqOfDecidableEq
 
-/-! ## 1. `Shout(d, B)` vs `ShapeB` `LogUp` Crossover (`d * B < 128`) & One-Hot Read Soundness -/
-
-/-- Target lookup backend selected by the cost-guided `~>PIOP` compiler. -/
-inductive PiopLookupBackend where
-  | shout (d B : Nat)
-  | shapeBLogUp
-  | pronySyndrome (m : Nat)
-  deriving DecidableEq, Repr
-
-/-- Bit-priced committed witness cost of `Shout(d, B)` across `N` queries (`N * (d * B)` bits). -/
-def shoutBitCost (d B N : Nat) : Nat := N * (d * B)
-
-/-- Bit-priced committed witness cost of `ShapeB` `LogUp` across `N` queries (`N * 128` bits). -/
-def shapeBBitCost (N : Nat) : Nat := N * 128
-
-/-- Cost-guided lookup backend selector:
-    1. Ultra-sparse support (`0 < m` and `2 * m * 64 < N * min(d * B, 128)` and `2 * m < K`) -> `pronySyndrome m`,
-    2. Otherwise bit-priced `d * B < 128` -> `shout d B`,
-    3. Otherwise -> `shapeBLogUp`. -/
-def selectLookupBackend (K d B N m : Nat) : PiopLookupBackend :=
-  let bestDense := if d * B < 128 then d * B else 128
-  if 0 < m && 2 * m < K && 2 * m * 64 < N * bestDense then
-    .pronySyndrome m
-  else if d * B < 128 then
-    .shout d B
-  else
-    .shapeBLogUp
-
-/-- **`Shout` vs `ShapeB` `LogUp` Bit-Priced Crossover Theorem (`shout_beats_shapeB_iff`)**:
-    For every non-empty query batch (`0 < N`), `Shout(d, B)` commits strictly fewer bit-cells than
-    word-priced `ShapeB` `LogUp` **if and only if** `d * B < 128`! -/
-theorem shout_beats_shapeB_iff (d B N : Nat) (hN : 0 < N) :
-    shoutBitCost d B N < shapeBBitCost N ↔ d * B < 128 := by
-  unfold shoutBitCost shapeBBitCost
-  constructor
-  · intro h
-    exact Decidable.byContradiction fun hge => by
-      have hm : N * 128 ≤ N * (d * B) := Nat.mul_le_mul_left N (by omega)
-      omega
-  · intro h
-    exact Nat.mul_lt_mul_of_pos_left h hN
+/-! ## 1. One-hot read soundness -/
 
 /-- Booleanity check `r_k * (r_k - 1) = 0` on every entry of an indicator chunk `ind : List Fp61`. -/
 def checkIndicatorBool (ind : List Fp61) : Bool :=
@@ -363,163 +313,7 @@ theorem falsifier_rowsis_norm_alone_admits_nonbinary :
   dsimp only
   decide
 
-/-! ## 4. Multi-Backend `~>PIOP` Lowering Across All Four Source Families & Measured Compaction
-
-Connects `DFA`/`DetVpa`/`TreeAut`, `Kripke` ATL/Parity, `SCC-Stratified Datalog`, and `DPO`/`InteractionNet`
-active pairs through `RvsdgRegion` into a cost-priced `MultiBackendPlan`:
-1. `OpticGkr`: pure dataflow sub-hypergraphs (`0` intermediate committed columns!),
-2. `Shout(d, B)` vs `ShapeB` `LogUp` vs `PronySyndrome(m)` static lookup routing,
-3. Kirchhoff `OpenPiop` fractional bus (`regionStateBoundary`) for linear state/stack/edge ports. -/
-
-structure MultiBackendPlan where
-  opticGkrGates            : Nat
-  opticCommittedIntermCols : Nat
-  lookupNodes              : List PiopLookupBackend
-  kirchhoffBusInteractions : Nat
-  rankDescentBounds        : Nat
-  deriving DecidableEq, Repr
-
-mutual
-/-- Count simple `OpticGkr` arithmetic gates vs LUT queries vs state bus operations in a region. -/
-def analyzeRegionBackends {R : Type} (K d B N m : Nat) : RvsdgRegion R → MultiBackendPlan
-  | .mk _ stIn ns _ stOut =>
-    let baseBus := (if stIn.isSome then 1 else 0) + (if stOut.isSome then 1 else 0)
-    let p := analyzeNodesBackends K d B N m ns
-    { p with kirchhoffBusInteractions := baseBus + p.kirchhoffBusInteractions }
-termination_by r => (sizeOf r, 0)
-decreasing_by simp_wf; omega
-
-def analyzeNodesBackends {R : Type} (K d B N m : Nat) : List (RvsdgNode R) → MultiBackendPlan
-  | [] => ⟨0, 0, [], 0, 0⟩
-  | n :: ns =>
-    let p1 := analyzeNodeBackend K d B N m n
-    let p2 := analyzeNodesBackends K d B N m ns
-    { opticGkrGates := p1.opticGkrGates + p2.opticGkrGates
-      opticCommittedIntermCols := 0
-      lookupNodes := p1.lookupNodes ++ p2.lookupNodes
-      kirchhoffBusInteractions := p1.kirchhoffBusInteractions + p2.kirchhoffBusInteractions
-      rankDescentBounds := p1.rankDescentBounds + p2.rankDescentBounds }
-termination_by ns => (sizeOf ns, 0)
-decreasing_by
-  all_goals simp_wf; omega
-
-def analyzeNodeBackend {R : Type} (K d B N m : Nat) : RvsdgNode R → MultiBackendPlan
-  | .simple (.lutQuery _ _) _ => ⟨0, 0, [selectLookupBackend K d B N m], 0, 0⟩
-  | .simple (.stateRead _ _) _ | .simple (.stateWrite _ _ _) _ => ⟨0, 0, [], 2, 0⟩
-  | .simple (.const _) _ => ⟨0, 0, [], 0, 0⟩
-  | .simple _ _ => ⟨1, 0, [], 0, 0⟩
-  | .gamma _ _ stIn arms _ _ =>
-    let sub := analyzeRegionsList K d B N m arms
-    { opticGkrGates := arms.length + sub.opticGkrGates
-      opticCommittedIntermCols := 0
-      lookupNodes := sub.lookupNodes
-      kirchhoffBusInteractions := (if stIn.isSome then 2 else 0) + sub.kirchhoffBusInteractions
-      rankDescentBounds := sub.rankDescentBounds }
-  | .theta _ stIn _ body _ _ =>
-    let sub := analyzeRegionBackends K d B N m body
-    { opticGkrGates := sub.opticGkrGates
-      opticCommittedIntermCols := 0
-      lookupNodes := sub.lookupNodes
-      kirchhoffBusInteractions := (if stIn.isSome then 2 else 0) + sub.kirchhoffBusInteractions
-      rankDescentBounds := 1 + sub.rankDescentBounds }
-termination_by n => (sizeOf n, 0)
-decreasing_by
-  all_goals simp_wf; omega
-
-def analyzeRegionsList {R : Type} (K d B N m : Nat) : List (RvsdgRegion R) → MultiBackendPlan
-  | [] => ⟨0, 0, [], 0, 0⟩
-  | r :: rs =>
-    let p1 := analyzeRegionBackends K d B N m r
-    let p2 := analyzeRegionsList K d B N m rs
-    { opticGkrGates := p1.opticGkrGates + p2.opticGkrGates
-      opticCommittedIntermCols := 0
-      lookupNodes := p1.lookupNodes ++ p2.lookupNodes
-      kirchhoffBusInteractions := p1.kirchhoffBusInteractions + p2.kirchhoffBusInteractions
-      rankDescentBounds := p1.rankDescentBounds + p2.rankDescentBounds }
-termination_by arms => (sizeOf arms, 0)
-decreasing_by
-  all_goals simp_wf; omega
-end
-
-/-- **Family 1 (`DFA` / `DetVpa` / `TreeAut`)**: 3-arm `DetVpa` step region (`0 = internal` LUT,
-    `1 = call` push on linear `StatePort`, `2 = ret` pop on linear `StatePort`, `0` `PC` columns!). -/
-def compileDetVpaStepRegion : RvsdgRegion Fp61 :=
-  let armInternal : RvsdgRegion Fp61 :=
-    .mk 2 (some ⟨0⟩)
-      [ .simple (.lutQuery 0 (.input 0)) none
-      , .simple (.stateWrite ⟨0⟩ (.const Fp61.zero) (.input 1)) (some ⟨1⟩) ]
-      [.node 0] (some ⟨1⟩)
-  let armCall : RvsdgRegion Fp61 :=
-    .mk 2 (some ⟨0⟩)
-      [ .simple (.lutQuery 1 (.input 0)) none
-      , .simple (.stateWrite ⟨0⟩ (.input 1) (.node 0)) (some ⟨1⟩) ]
-      [.node 0] (some ⟨1⟩)
-  let armRet : RvsdgRegion Fp61 :=
-    .mk 2 (some ⟨0⟩)
-      [ .simple (.stateRead ⟨0⟩ (.input 1)) (some ⟨1⟩)
-      , .simple (.lutQuery 2 (.node 0)) none ]
-      [.node 1] (some ⟨1⟩)
-  .mk 3 (some ⟨0⟩)
-    [.gamma (.input 0) [.input 1, .input 2] (some ⟨0⟩) [armInternal, armCall, armRet] 0 (some ⟨1⟩)]
-    [.node 0] (some ⟨1⟩)
-
-/-- **Family 2 (`Kripke` Parity / ATL)**: `θ`-loop transition region discharging winning reachability
-    via `BeforeBound` strict rank descent + `OpticGkr` transition step. -/
-def compileKripkeAtlRegion (maxRank : Nat) : RvsdgRegion Fp61 :=
-  let stepBody : RvsdgRegion Fp61 :=
-    .mk 2 none
-      [ .simple (.lutQuery 0 (.input 0)) none
-      , .simple (.sub (.input 1) (.const Fp61.one)) none ]
-      [.node 0, .node 0, .node 1] none
-  .mk 2 none [.theta [.input 0, .input 1] none maxRank stepBody 0 none] [.node 0] none
-
-/-- **Family 3 (`SCC-Stratified Datalog`)**: Checked stratum fixpoint (`checkSccStratification`)
-    lowered to `θ` semi-naive iteration with ultra-sparse IDB routed to `PronySyndrome(m)`. -/
-def compileStratifiedStratumRegion (stratumBound : Nat) : RvsdgRegion Fp61 :=
-  let stratumStep : RvsdgRegion Fp61 :=
-    .mk 1 none [.simple (.lutQuery 10 (.input 0)) none] [.node 0, .node 0] none
-  .mk 1 none [.theta [.input 0] none stratumBound stratumStep 0 none] [.node 0] none
-
-/-- **Family 4 (`DPO` / `InteractionNet` Active Pairs)**: Linear port-conserving active-pair step
-    verified by `checkRegionLinearity` + Kirchhoff `OpenPiop` edge-bag conservation. -/
-def compileInteractionNetActivePair : RvsdgRegion Fp61 :=
-  .mk 2 (some ⟨0⟩)
-    [ .simple (.stateRead ⟨0⟩ (.input 0)) (some ⟨1⟩)
-    , .simple (.add (.node 0) (.input 1)) none
-    , .simple (.stateWrite ⟨1⟩ (.input 0) (.node 1)) (some ⟨2⟩) ]
-    [.node 1] (some ⟨2⟩)
-
-/-- **End-to-End Multi-Backend Routing & Futamura Compaction Theorem (`multiBackend_pipeline_verified`)**:
-    1. `compileDetVpaStepRegion` and `compileInteractionNetActivePair` pass static `StatePort` linearity,
-    2. `OpticGkr` commits **`0` intermediate columns** across all four families,
-    3. `selectLookupBackend` routes `DFA`/`DetVpa` (`K = 256, d = 4, B = 4, N = 64`) to `Shout(4, 4)`
-       (`16 < 128`), dense large tables (`d = 2, B = 256`) to `ShapeB`, and ultra-sparse `Datalog`
-       (`K = 65536, m = 2, N = 64`) to `PronySyndrome(2)`,
-    4. First-Futamura specialization (`specializeRegion`) on `compileDetVpaStepRegion` when `op = 0`
-       prunes the 3-arm `γ` mux down to **1 live arm** (cutting LUT pulls from `3` to `1` — a **3x
-       lookup column reduction**!). -/
-theorem multiBackend_pipeline_verified :
-    let env : RvsdgEnv Fp61 := { valToIndex := Fp61.val }
-    let fullPlan := analyzeRegionBackends 256 4 4 64 200 compileDetVpaStepRegion
-    let specReg := specializeRegion env compileDetVpaStepRegion [Fp61.zero]
-    let specPlan := analyzeRegionBackends 256 4 4 64 200 specReg
-    let datalogPlan := analyzeRegionBackends 65536 4 16 64 2 (compileStratifiedStratumRegion 8)
-    checkRegionLinearity compileDetVpaStepRegion = true ∧
-    checkRegionLinearity compileInteractionNetActivePair = true ∧
-    fullPlan.opticCommittedIntermCols = 0 ∧
-    fullPlan.lookupNodes = [.shout 4 4, .shout 4 4, .shout 4 4] ∧
-    specPlan.lookupNodes = [.shout 4 4] ∧
-    datalogPlan.lookupNodes = [.pronySyndrome 2] := by
-  dsimp only
-  simp only [compileDetVpaStepRegion, compileInteractionNetActivePair, compileStratifiedStratumRegion,
-    specializeRegion, specializeNode, specializePort, Fp61.zero,
-    List.length_cons, List.length_nil, Nat.zero_lt_succ, ↓reduceDIte, List.getElem_cons_zero,
-    selectArmStatic, analyzeRegionBackends, analyzeNodesBackends, analyzeNodeBackend,
-    analyzeRegionsList, selectLookupBackend, checkRegionLinearity, checkNodesLinearity,
-    checkNodeLinearity, checkSimpleOpLinearity, checkStatefulArms, List.map]
-  decide
-
-/-! ## 5. Unified Sparse-CCS Front-End (`SparseCcsSpec`) & the R1CS Tape as its Degree-2 Instance
+/-! ## 4. Unified Sparse-CCS Front-End (`SparseCcsSpec`) & the R1CS Tape as its Degree-2 Instance
 
 A customizable constraint system over `Fp61` with sparse matrices:
 
