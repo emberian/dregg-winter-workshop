@@ -211,6 +211,7 @@ import PanZk.Authmesh.UniformBlindVcSlabEmit
 import PanZk.Pool.Pool5PayWordSlabEmit
 import PanZk.Pool.Pool5JoinSplitAndPoiSlabEmit
 import PanZk.Keccak.Keccak256Slab
+import PanZk.Keccak.KeccakCall
 import PanZk.Pool.Pool5JoinSplitEvmSlabEmit
 import PanZk.Pool.Pool5JoinSplitEvmPorts
 import PanZk.Pool.Pool5JoinSplitEvmPortsLayout
