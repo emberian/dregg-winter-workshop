@@ -89,7 +89,16 @@
 //! the instruction tag) and its link words to row `u` of the instruction table; lane 0's balance
 //! atoms to the start, the last lane's written balances to the end.
 //! `spl_token_checked_path.lanes` names the balance atoms, their public words and the amount, and
-//! holds the atoms of the example input; lane `u` moves `1 + u % 8`.
+//! holds the atoms of the example input; lane `u` moves `1 + u % 8`. Measured (svmexec) on
+//! persvati, working tree over 4581fcd63, bench mode CPU 1 at 4.0 GHz, one thread, best of three,
+//! slope 4,096 to 65,536: path 45.0 us per lane (commitment 8.0, rows 17.4, links 3.5, opening
+//! 16.1), path-elim 39.4 (7.9, 11.0, 3.3, 17.2); in the same session the step rows 150.0 and the
+//! lane form 24.2. 65,536 lanes: path 2.92 s, 329,696 B, verification 31.4 ms, 1.09 GB peak;
+//! path-elim 2.56 s, 331,096 B, 31.5 ms, 0.86 GB. Both commit 2^28 bits (a 64-word stride: 46
+//! or 33 words and 3 link words).
+//!
+//! The harness (templates, the solved chain, the links, the proof and the cost lines) is
+//! `tests/lane_kit/mod.rs`, which `class_lanes` shares.
 //!
 //! *A family of N instances, three ways* (`family_cost`; same words, instance `u` at word
 //! `u * 256`, no links; same session): N flat copies as `SLBC` v1 AND rows, one `SLBC` v2
@@ -112,20 +121,15 @@
 //! CHECKED_FAMILY=16,256,4096 \
 //!   cargo test --locked -p panzk-zkvm --test checked_lanes -- --ignored --nocapture family_cost
 //! ```
-use std::collections::HashMap;
-use std::sync::Arc;
+mod lane_kit;
+
 use std::time::{Duration, Instant};
 
-use dsig_binfield::{BinTarget, BinTranscript, BinZkProfile};
+use dsig_binfield::BinZkProfile;
 use dsig_field::rng::XofRng;
-use dsig_slab::adjacent_link::{PublicTable, RecordSource, StaticTarget};
-use dsig_slab::word_ops::{
-    RaggedRegionSpec, RaggedSimdWordAndCo, ShiftOp, SimdWordAndCo, WordAndCo, WordCircuitBundle, WordSystem,
-};
-use dsig_slab::{
-    AdjacentHost, AdjacentLinkCo, CoProver, CoVerifier, Layout, LinkPort, LoadedSlabCircuit, SegId, SlabProver, SlabVerifier,
-    prove_slab_circuit, verify_slab_circuit,
-};
+use dsig_slab::word_ops::{ShiftOp, SimdWordAndCo, WordAndCo, WordCircuitBundle, WordLin, WordSystem};
+use dsig_slab::{Layout, LoadedSlabCircuit, Wiring, prove_slab_circuit, verify_slab_circuit};
+use lane_kit::{Form, Lanes, PortForm, STATEMENT, SEG, Statement, Template, prove, reps, run, sizes, table};
 use panzk_zkvm::word_ivc::cycle::StepProgram;
 
 const WPRG: &[u8] = include_bytes!("../../../../solana-lift/artifacts/spl_token_transfer_checked.wprg");
@@ -140,8 +144,6 @@ const PATH_SLRN: &[u8] = include_bytes!("../../../../solana-lift/artifacts/spl_t
 const PATH_ELIM_SLBC: &[u8] = include_bytes!("../../../../solana-lift/artifacts/spl_token_checked_path_elim.slbc");
 const PATH_ELIM_SLRN: &[u8] = include_bytes!("../../../../solana-lift/artifacts/spl_token_checked_path_elim.slrn");
 const PATH_LANES: &[u8] = include_bytes!("../../../../solana-lift/artifacts/spl_token_checked_path.lanes");
-const STATEMENT: &[u8] = b"panzk-zkvm/checked-lanes/v1";
-const SEG: &str = "lanes";
 
 /// The rows a lane proves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -211,281 +213,52 @@ impl PathRun {
     }
 }
 
-/// Where one port position's value is in a lane (Lean `PortForm`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PortForm {
-    Word(usize),
-    Const(u64),
-    /// A value of the lane that no word holds, named by its number.
-    Free(u64),
-}
-
-fn u32s(bytes: &[u8]) -> Vec<usize> {
-    bytes.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize).collect()
-}
-
-/// `.forms`: per position a kind byte (0 word, 1 constant, 2 free value) and a `u64` LE payload.
-fn port_forms(bytes: &[u8]) -> Vec<PortForm> {
-    assert_eq!(bytes.len() % 9, 0);
-    bytes
-        .chunks_exact(9)
-        .map(|b| {
-            let v = u64::from_le_bytes(b[1..].try_into().unwrap());
-            match b[0] {
-                0 => PortForm::Word(v as usize),
-                1 => PortForm::Const(v),
-                2 => PortForm::Free(v),
-                k => panic!("port form kind {k}"),
-            }
-        })
-        .collect()
-}
-
-/// The circuit, its ports and the lane geometry, all read from the emitted bytes.
-struct Template {
-    step: StepProgram,
-    /// [`Circuit::Path`] and [`Circuit::PathElim`]: the lane's circuit and definitions.
-    path: Option<PathRun>,
-    system: WordSystem,
-    /// [`Circuit::Reduced`] and [`Circuit::Lanes`]: the loaded circuit and, per lane word `k`, the
-    /// trace word `keep[k]`.
-    reduced: Option<(LoadedSlabCircuit, Vec<usize>)>,
-    /// Per port position, state_in (`s`) ++ published (`p`) ++ state_out (`s`) ++ [one], its form.
-    ports: Vec<PortForm>,
-    s: usize,
-    p: usize,
-    /// The state positions that are lane words on both sides, linked lane to lane, and their
-    /// input and output words.
-    chained: Vec<usize>,
-    state_in: Vec<usize>,
-    state_out: Vec<usize>,
-    /// The published positions that are lane words, and their words.
-    public_pos: Vec<usize>,
-    public: Vec<usize>,
-    /// The constant-one word (the trace's `oneW`, the first word after the declared inputs).
-    one: usize,
-    /// The link words, the first three past the circuit's words.
-    next: usize,
-    first: usize,
-    last: usize,
-    word_vars: usize,
-}
-
-impl Template {
-    fn load(circuit: Circuit) -> Self {
-        use PortForm::*;
-        let step = StepProgram::from_lean_wprg(WPRG).unwrap();
-        let ports = step.program().ports().clone();
-        let mut path = None;
-        let (system, reduced, forms) = match circuit {
-            Circuit::Trace => {
-                let bundle = WordCircuitBundle::from_lean_wprg_bytes(WPRG).unwrap();
-                assert!(bundle.mul_rows.is_empty());
-                let words = ports.state_in.iter().chain(&ports.public).chain(&ports.state_out).chain([&bundle.input_words]);
-                (bundle.and_system, None, words.map(|&w| Word(w)).collect::<Vec<_>>())
-            }
-            Circuit::Reduced => {
-                let c = LoadedSlabCircuit::from_slbc_bytes(ELIM_SLBC).unwrap();
-                assert!(c.is_word_and_only());
-                let keep = u32s(ELIM_KEEP);
-                assert_eq!(keep.len(), c.num_words());
-                // `pubIoWords`: state_in ++ published ++ state_out ++ [one], entries may repeat.
-                let forms = c.pub_io_words().iter().map(|&w| Word(w)).collect();
-                (c.word_system().unrolled(), Some((c, keep)), forms)
-            }
-            Circuit::Lanes => {
-                let c = LoadedSlabCircuit::from_slbc_bytes(LANES_SLBC).unwrap();
-                let system = c.pure_and_system().expect("the lane form is AND rows without public words");
-                let keep = u32s(LANES_KEEP);
-                assert_eq!(keep.len(), c.num_words());
-                (system, Some((c, keep)), port_forms(LANES_FORMS))
-            }
-            Circuit::Path | Circuit::PathElim => {
-                let pr = match circuit {
-                    Circuit::Path => PathRun::load(PATH_SLBC, PATH_SLRN),
-                    _ => PathRun::load(PATH_ELIM_SLBC, PATH_ELIM_SLRN),
-                };
-                let io = pr.c.pub_io_words();
-                let forms = pr.ports().iter().map(|&k| Word(io[k])).collect();
-                let system = pr.c.word_system().unrolled();
-                path = Some(pr);
-                (system, None, forms)
-            }
-        };
-        let (s, p) = match &path {
-            Some(pr) => (pr.ins.len(), pr.published.len()),
-            None => (ports.state_in.len(), ports.public.len()),
-        };
-        assert_eq!(forms.len(), 2 * s + p + 1);
-        let Word(one) = forms[2 * s + p] else { panic!("the constant-one position is not a lane word") };
-        // A state position is a word on both sides (linked), one constant on both sides, or one
-        // free value on both sides (passed through every lane; the receiver checks it).
-        let mut chained = Vec::new();
-        for j in 0..s {
-            match (forms[j], forms[s + p + j]) {
-                (Word(_), Word(_)) => chained.push(j),
-                (Const(a), Const(b)) => assert_eq!(a, b, "state position {j}: no step follows another"),
-                (Free(a), Free(b)) if a == b => {}
-                pair => panic!("state position {j}: no link for {pair:?}"),
-            }
+/// The template of `circuit`, and for the path forms the lanes' circuit and definitions.
+fn template(circuit: Circuit) -> (Template, Option<PathRun>) {
+    let step = || StepProgram::from_lean_wprg(WPRG).unwrap();
+    match circuit {
+        Circuit::Trace => {
+            let bundle = WordCircuitBundle::from_lean_wprg_bytes(WPRG).unwrap();
+            assert!(bundle.mul_rows.is_empty());
+            (Template::trace(step(), bundle.and_system), None)
         }
-        let word = |k: usize| match forms[k] {
-            Word(w) => w,
-            f => unreachable!("{f:?}"),
-        };
-        let state_in = chained.iter().map(|&j| word(j)).collect();
-        let state_out = chained.iter().map(|&j| word(s + p + j)).collect();
-        let public_pos: Vec<usize> = (0..p).filter(|&i| matches!(forms[s + i], Word(_))).collect();
-        let public = public_pos.iter().map(|&i| word(s + i)).collect();
-
-        let n = system.word_count;
-        let word_vars = system.transparent_word_vars();
-        assert!(n + 3 <= 1 << word_vars, "no room for the link words in a lane");
-        // The link enables are compared with `one`: some row reads only `one`, holds when it is 1
-        // and fails when it is 0 (in the trace, `checkedRows`' first row `oneW = 1`).
-        let pins_one = (0..system.num_rows()).any(|r| {
-            let only_one = (0..3).all(|s| system.row_terms(r, s).iter().all(|t| t.word_index() == one));
-            let holds = |v: u64| {
-                let mut w = vec![0u64; n];
-                w[one] = v;
-                let [a, b, c] = system.eval_row(r, &w);
-                (a & b) ^ c == 0
+        Circuit::Reduced => (Template::slbc(step(), ELIM_SLBC, Some(ELIM_KEEP), None), None),
+        Circuit::Lanes => (Template::slbc(step(), LANES_SLBC, Some(LANES_KEEP), Some(LANES_FORMS)), None),
+        Circuit::Path | Circuit::PathElim => {
+            let pr = match circuit {
+                Circuit::Path => PathRun::load(PATH_SLBC, PATH_SLRN),
+                _ => PathRun::load(PATH_ELIM_SLBC, PATH_ELIM_SLRN),
             };
-            only_one && holds(1) && !holds(0)
-        });
-        assert!(pins_one, "no row fixes the constant-one word");
-        Self {
-            step,
-            path,
-            system,
-            reduced,
-            ports: forms,
-            s,
-            p,
-            chained,
-            state_in,
-            state_out,
-            public_pos,
-            public,
-            one,
-            next: n,
-            first: n + 1,
-            last: n + 2,
-            word_vars,
+            let io = pr.c.pub_io_words();
+            let forms = pr.ports().iter().map(|&k| PortForm::Word(io[k])).collect();
+            let tpl = Template::rows(pr.c.word_system().unrolled(), forms, pr.ins.len(), pr.published.len());
+            (tpl, Some(pr))
         }
-    }
-
-    /// The lane word of state position `j`, on the input side or the output side.
-    fn state_word(&self, j: usize, output: bool) -> usize {
-        match self.ports[if output { self.s + self.p + j } else { j }] {
-            PortForm::Word(w) => w,
-            f => panic!("state position {j} is {f:?}"),
-        }
-    }
-
-    /// A lane's words from its solved trace `w`, which ran from `before` on the published words
-    /// `x` to `after`: the trace itself, or the words `keep` names, which satisfy the circuit
-    /// (with ports `before ++ x ++ after ++ [1]` when it has public words); the port forms hold.
-    fn lane(&self, before: &[u64], x: &[u64], after: &[u64], w: &[u64]) -> Vec<u64> {
-        let io: Vec<u64> = before.iter().chain(x).chain(after).chain(&[1]).copied().collect();
-        let lane = match &self.reduced {
-            None => w.to_vec(),
-            Some((c, keep)) => {
-                let lane: Vec<u64> = keep.iter().map(|&k| w[k]).collect();
-                c.check_witness(if c.pub_io_len() == 0 { &[] } else { &io }, &lane).unwrap();
-                lane
-            }
-        };
-        self.check_ports(&io, &lane).unwrap_or_else(|k| panic!("port position {k}"));
-        lane
-    }
-
-    /// Lean `forms.map (eval w f) = s ++ x ++ t ++ [1]` for some free values `f`: a word position
-    /// holds its lane word, a constant position its constant, positions naming one free value one
-    /// value.
-    fn check_ports(&self, io: &[u64], lane: &[u64]) -> Result<(), usize> {
-        let mut free = HashMap::new();
-        for (k, (&f, &v)) in self.ports.iter().zip(io).enumerate() {
-            let holds = match f {
-                PortForm::Word(w) => lane[w] == v,
-                PortForm::Const(c) => c == v,
-                PortForm::Free(f) => *free.entry(f).or_insert(v) == v,
-            };
-            if !holds {
-                return Err(k);
-            }
-        }
-        Ok(())
-    }
-
-    /// What the receiver checks itself, the port positions that are no lane word: a constant
-    /// state position holds its constant at the start and at the end; a free value of the state is
-    /// passed through every lane, so the start, the end and every lane's published positions
-    /// naming it hold one value; a free value only published holds one value within each lane; a
-    /// constant published position holds its constant in every lane.
-    fn receiver(&self, st: &Statement<'_>) -> Result<(), String> {
-        use PortForm::*;
-        let (s, p) = (self.s, self.p);
-        let mut through = HashMap::new();
-        for j in 0..s {
-            let holds = match self.ports[j] {
-                Word(_) => true,
-                Const(c) => st.start[j] == c && st.end[j] == c,
-                Free(f) => {
-                    let v = *through.entry(f).or_insert(st.start[j]);
-                    st.start[j] == v && st.end[j] == v
-                }
-            };
-            if !holds {
-                return Err(format!("state position {j}"));
-            }
-        }
-        for (u, x) in st.public.iter().enumerate() {
-            let mut own = HashMap::new();
-            for (i, &xi) in x.iter().enumerate().take(p) {
-                let holds = match self.ports[s + i] {
-                    Word(_) => true,
-                    Const(c) => xi == c,
-                    Free(f) => match through.get(&f) {
-                        Some(&v) => xi == v,
-                        None => *own.entry(f).or_insert(xi) == xi,
-                    },
-                };
-                if !holds {
-                    return Err(format!("published position {i} of lane {u}"));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn stride_vars(&self) -> usize {
-        6 + self.word_vars
-    }
-
-    fn layout(&self, lane_vars: usize) -> Layout {
-        Layout::new(&[(SEG, self.system.simd_segment_vars(lane_vars))]).unwrap()
     }
 }
 
-/// The start state, then per lane its published words, its words ([`Template::lane`]) and the
-/// state it leaves.
-#[derive(Clone)]
-struct Lanes {
-    start: Vec<u64>,
-    public: Vec<Vec<u64>>,
-    traces: Vec<Vec<u64>>,
-    after: Vec<Vec<u64>>,
-}
-
-impl Lanes {
-    fn end(&self) -> &[u64] {
-        self.after.last().unwrap()
+/// The chain from the start state of `CHAIN`: lanes 0 to 3 its four transfers, whose successor
+/// states are compared with the Lean reference interpreter's runs; later lanes transfer
+/// `1 + (u mod 8)` with the same accounts and authority. The path lanes for the path forms.
+fn lanes(tpl: &Template, path: Option<&PathRun>, n: usize) -> Lanes {
+    if let Some(pr) = path {
+        return path_lanes(tpl, pr, n);
     }
-
-    fn statement(&self) -> Statement<'_> {
-        Statement { public: &self.public, start: &self.start, end: self.end() }
+    let (start, steps) = chain(tpl);
+    assert_eq!(steps.len(), 4);
+    let lanes = Lanes::solve(tpl, start, n, |u, _, _| match steps.get(u) {
+        Some((x, _)) => x.clone(),
+        None => {
+            let mut x = steps[0].0.clone();
+            x[0] = 1 + (u as u64 % 8);
+            x
+        }
+    });
+    for (u, (x, reference)) in steps.iter().enumerate().take(n) {
+        assert_eq!(&lanes.public[u], x, "lane {u} publishes its instruction");
+        assert_eq!(&lanes.after[u], reference, "lane {u} differs from the reference run");
     }
+    lanes
 }
 
 fn chain(tpl: &Template) -> (Vec<u64>, Vec<(Vec<u64>, Vec<u64>)>) {
@@ -494,41 +267,6 @@ fn chain(tpl: &Template) -> (Vec<u64>, Vec<(Vec<u64>, Vec<u64>)>) {
     assert_eq!((words.len() - s) % (p + s), 0);
     let steps = words[s..].chunks_exact(p + s).map(|x| (x[..p].to_vec(), x[p..].to_vec())).collect();
     (words[..s].to_vec(), steps)
-}
-
-fn lanes(tpl: &Template, n: usize) -> Lanes {
-    if let Some(pr) = &tpl.path {
-        return path_lanes(tpl, pr, n);
-    }
-    let (start, steps) = chain(tpl);
-    assert_eq!(steps.len(), 4);
-    let p = tpl.step.program();
-    let mut state = start.clone();
-    let mut public = Vec::with_capacity(n);
-    let mut traces = Vec::with_capacity(n);
-    let mut afters = Vec::with_capacity(n);
-    for u in 0..n {
-        let x = match steps.get(u) {
-            Some((x, _)) => x.clone(),
-            None => {
-                let mut x = steps[0].0.clone();
-                x[0] = 1 + (u as u64 % 8);
-                x
-            }
-        };
-        let given: Vec<u64> = state.iter().chain(&x).copied().collect();
-        let w = tpl.step.witness(&given).unwrap();
-        p.check(&state, &w).unwrap();
-        let after = p.state_of(&w);
-        if let Some((_, reference)) = steps.get(u) {
-            assert_eq!(&after, reference, "lane {u} differs from the reference run");
-        }
-        traces.push(tpl.lane(&state, &x, &after, &w));
-        public.push(x);
-        afters.push(after.clone());
-        state = after;
-    }
-    Lanes { start, public, traces, after: afters }
 }
 
 /// The path lanes: lane `u` moves `1 + u % 8` and starts from the balances lane `u - 1` wrote;
@@ -554,183 +292,6 @@ fn path_lanes(tpl: &Template, pr: &PathRun, n: usize) -> Lanes {
     Lanes { start, public, traces, after: afters }
 }
 
-/// The public instruction table: per lane `[1, NEXT, FIRST, LAST, published words..]` (the
-/// published positions that are lane words).
-fn instructions(tpl: &Template, public: &[Vec<u64>], lane_vars: usize) -> PublicTable {
-    let n = public.len();
-    let rows = (0..n)
-        .map(|u| {
-            let mut r = vec![1, u64::from(u + 1 < n), u64::from(u == 0), u64::from(u + 1 == n)];
-            r.extend(tpl.public_pos.iter().map(|&i| public[u][i]));
-            r
-        })
-        .collect();
-    PublicTable { lane_vars, rows }
-}
-
-/// What a receiver is given: the published words of every lane, the start and the end state.
-struct Statement<'a> {
-    public: &'a [Vec<u64>],
-    start: &'a [u64],
-    end: &'a [u64],
-}
-
-/// The links of statement `st`: the chain, the instruction table, the start and the end, over the
-/// lane words of the chained state positions and of the published positions.
-fn link(tpl: &Template, layout: &Layout, lane_vars: usize, st: &Statement<'_>) -> AdjacentLinkCo {
-    let seg = layout.id(SEG).unwrap();
-    let host = |target, source, record: Vec<usize>, en: usize, values: &[usize]| AdjacentHost {
-        seg,
-        lane_vars,
-        stride_vars: tpl.stride_vars(),
-        target,
-        source,
-        record,
-        ports: vec![LinkPort { en_word: en, addr_word: None, val_words: [en].iter().chain(values).copied().collect() }],
-        chain: false,
-    };
-    let row = |state: &[u64]| {
-        let r: Vec<u64> = [1].into_iter().chain(tpl.chained.iter().map(|&j| state[j])).collect();
-        RecordSource::Public(Arc::new(PublicTable { lane_vars: 0, rows: vec![r] }))
-    };
-    let cols = |c: usize| (0..c).collect::<Vec<_>>();
-    let own: Vec<usize> = [tpl.next, tpl.first, tpl.last].iter().chain(&tpl.public).copied().collect();
-    let s = tpl.chained.len();
-    let table = instructions(tpl, st.public, lane_vars);
-    let hosts = vec![
-        // Lane u's output state is lane u + 1's input state.
-        host(
-            StaticTarget::Shift(1),
-            RecordSource::Host,
-            [tpl.one].iter().chain(&tpl.state_in).copied().collect(),
-            tpl.next,
-            &tpl.state_out,
-        ),
-        // Lane u's link words and published words are row u of the instruction table.
-        host(StaticTarget::Shift(0), RecordSource::Public(Arc::new(table)), cols(1 + own.len()), tpl.one, &own),
-        // Lane 0 starts in the start state; the last lane ends in the end state.
-        host(StaticTarget::Row(0), row(st.start), cols(1 + s), tpl.first, &tpl.state_in),
-        host(StaticTarget::Row(0), row(st.end), cols(1 + s), tpl.last, &tpl.state_out),
-    ];
-    AdjacentLinkCo::new(layout, hosts).unwrap()
-}
-
-fn table(tpl: &Template, layout: &Layout, lanes: &Lanes) -> Vec<u64> {
-    let n = lanes.traces.len();
-    let mut words = vec![0u64; layout.words()];
-    let range = layout.word_range(layout.id(SEG).unwrap());
-    let seg = &mut words[range];
-    for (u, w) in lanes.traces.iter().enumerate() {
-        let lane = &mut seg[u << tpl.word_vars..(u + 1) << tpl.word_vars];
-        lane[..w.len()].copy_from_slice(w);
-        lane[tpl.next] = u64::from(u + 1 < n);
-        lane[tpl.first] = u64::from(u == 0);
-        lane[tpl.last] = u64::from(u + 1 == n);
-    }
-    words
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Form {
-    Simd,
-    Ragged,
-}
-
-#[derive(Default, Debug, Clone, Copy)]
-struct Cost {
-    commit: Duration,
-    lanes: Duration,
-    links: Duration,
-    open: Duration,
-    verify: Duration,
-    lanes_bytes: usize,
-    links_bytes: usize,
-    opening_bytes: usize,
-}
-
-impl Cost {
-    fn prove(&self) -> Duration {
-        self.commit + self.lanes + self.links + self.open
-    }
-    fn bytes(&self) -> usize {
-        self.lanes_bytes + self.links_bytes + self.opening_bytes
-    }
-}
-
-/// Commit `words`, run `co` and the link (prover's, verifier's) when there is one, open, verify.
-fn run<C>(
-    layout: &Layout,
-    words: Vec<u64>,
-    co: &C,
-    bytes: impl Fn(&<C as CoProver>::Proof) -> usize,
-    link: Option<(&AdjacentLinkCo, &AdjacentLinkCo)>,
-) -> Result<Cost, String>
-where
-    C: CoProver + CoVerifier<Proof = <C as CoProver>::Proof>,
-    <C as CoProver>::Error: std::fmt::Debug,
-    <C as CoVerifier>::Error: std::fmt::Debug,
-{
-    let target = BinTarget::Classical128;
-    let mut cost = Cost::default();
-    let mut rng = XofRng::from_seed([0x5c; 32]);
-    let mut t = BinTranscript::new(STATEMENT);
-    let s = Instant::now();
-    let mut sp = SlabProver::commit(layout.clone(), words, target, STATEMENT, &mut t).map_err(|e| format!("commit {e:?}"))?;
-    cost.commit = s.elapsed();
-    let s = Instant::now();
-    let lanes = sp.run(co, &mut rng, &mut t).map_err(|e| format!("lanes {e:?}"))?;
-    cost.lanes = s.elapsed();
-    let s = Instant::now();
-    let links = match link {
-        Some((prover_link, _)) => Some(sp.run(prover_link, &mut rng, &mut t).map_err(|e| format!("links {e:?}"))?),
-        None => None,
-    };
-    cost.links = s.elapsed();
-    let s = Instant::now();
-    let opening = sp.open(&mut t).map_err(|e| format!("open {e:?}"))?;
-    cost.open = s.elapsed();
-    cost.lanes_bytes = bytes(&lanes);
-    cost.links_bytes = links.as_ref().map_or(0, |l| l.byte_len());
-    cost.opening_bytes = opening.byte_len();
-
-    let s = Instant::now();
-    let mut tv = BinTranscript::new(STATEMENT);
-    let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, target, STATEMENT, &mut tv).map_err(|e| format!("verify {e:?}"))?;
-    sv.run(co, &lanes, &mut tv).map_err(|e| format!("verify lanes {e:?}"))?;
-    if let (Some((_, verifier_link)), Some(links)) = (link, &links) {
-        sv.run(verifier_link, links, &mut tv).map_err(|e| format!("verify links {e:?}"))?;
-    }
-    sv.finish(&opening, &mut tv).map_err(|e| format!("verify opening {e:?}"))?;
-    cost.verify = s.elapsed();
-    Ok(cost)
-}
-
-/// Prove the lanes in `form` and verify against the receiver's statement: the instruction table,
-/// start and end states it is given, which it first checks itself ([`Template::receiver`]).
-fn prove(tpl: &Template, form: Form, lanes: &Lanes, words: Vec<u64>, receiver: Option<Statement<'_>>) -> Result<Cost, String> {
-    let n = lanes.traces.len();
-    assert!(n.is_power_of_two() && n >= 2);
-    let lane_vars = n.trailing_zeros() as usize;
-    let layout = tpl.layout(lane_vars);
-    let st = receiver.unwrap_or_else(|| lanes.statement());
-    tpl.receiver(&st).map_err(|e| format!("receiver {e}"))?;
-    let prover_link = link(tpl, &layout, lane_vars, &lanes.statement());
-    let verifier_link = link(tpl, &layout, lane_vars, &st);
-    let link = Some((&prover_link, &verifier_link));
-    match form {
-        Form::Simd => {
-            let co = SimdWordAndCo::new(&layout, SEG, &tpl.system, lane_vars).unwrap();
-            run(&layout, words, &co, |p| p.byte_len(), link)
-        }
-        Form::Ragged => {
-            let seg = layout.id(SEG).unwrap();
-            assert_eq!(seg, SegId(0));
-            let co = RaggedSimdWordAndCo::new(&layout, &[RaggedRegionSpec::new(seg, lane_vars, &tpl.system)]).unwrap();
-            run(&layout, words, &co, |p| p.byte_len(), link)
-        }
-    }
-}
-
 /// Sixteen chained TransferChecked lanes of the step rows prove and verify in both forms; a lane
 /// with one word changed, a lane re-solved from another input state, and a receiver given another
 /// amount, start or end state do not verify.
@@ -753,9 +314,9 @@ fn sixteen_lane_form_lanes() {
 }
 
 fn sixteen(circuit: Circuit) {
-    let tpl = Template::load(circuit);
+    let (tpl, _) = template(circuit);
     let n = 16;
-    let ok = lanes(&tpl, n);
+    let ok = lanes(&tpl, None, n);
     let layout = tpl.layout(4);
     let words = table(&tpl, &layout, &ok);
     for form in [Form::Simd, Form::Ragged] {
@@ -780,9 +341,9 @@ fn sixteen(circuit: Circuit) {
     let mut state = ok.after[5].clone();
     state[credit] += 1;
     let given: Vec<u64> = state.iter().chain(&ok.public[6]).copied().collect();
-    let w = tpl.step.witness(&given).unwrap();
-    tpl.step.program().check(&state, &w).unwrap();
-    other[6] = tpl.lane(&state, &ok.public[6], &tpl.step.program().state_of(&w), &w);
+    let w = tpl.step().witness(&given).unwrap();
+    tpl.step().program().check(&state, &w).unwrap();
+    other[6] = tpl.lane(&state, &ok.public[6], &tpl.step().program().state_of(&w), &w);
     let other = Lanes { traces: other, ..ok.clone() };
     let e = prove(&tpl, Form::Simd, &other, table(&tpl, &layout, &other), None).unwrap_err();
     assert!(e.starts_with("verify links"), "chain: {e}");
@@ -835,10 +396,10 @@ fn sixteen_path_elim_lanes() {
 }
 
 fn sixteen_path(circuit: Circuit) {
-    let tpl = Template::load(circuit);
-    let pr = tpl.path.as_ref().unwrap();
+    let (tpl, pr) = template(circuit);
+    let pr = pr.unwrap();
     let n = 16;
-    let ok = lanes(&tpl, n);
+    let ok = lanes(&tpl, Some(&pr), n);
     let layout = tpl.layout(4);
     let words = table(&tpl, &layout, &ok);
     for form in [Form::Simd, Form::Ragged] {
@@ -894,20 +455,6 @@ fn sixteen_path(circuit: Circuit) {
     prove(&tpl, Form::Simd, &ok, words, Some(same)).unwrap();
 }
 
-fn peak_rss_kib() -> Option<u64> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    let line = status.lines().find(|l| l.starts_with("VmHWM:"))?;
-    line.split_whitespace().nth(1)?.parse().ok()
-}
-
-fn sizes(var: &str) -> Vec<usize> {
-    std::env::var(var).unwrap_or_else(|_| "16,256,4096".into()).split(',').map(|s| s.trim().parse().unwrap()).collect()
-}
-
-fn reps() -> usize {
-    std::env::var("CHECKED_LANES_REPS").ok().and_then(|s| s.parse().ok()).unwrap_or(3)
-}
-
 /// Cost per lane: `CHECKED_LANES` (comma-separated powers of two, default `16,256,4096`),
 /// `CHECKED_LANES_FORM` (`simd`, `ragged`, `elim` / `elim-ragged` for the reduced circuit,
 /// `lanes` / `lanes-ragged` for the lane form, `path` / `path-ragged` / `path-elim` /
@@ -917,7 +464,6 @@ fn reps() -> usize {
 #[test]
 #[ignore = "measurement"]
 fn lanes_cost() {
-    let sizes = sizes("CHECKED_LANES");
     let (circuit, form) = match std::env::var("CHECKED_LANES_FORM").as_deref() {
         Ok("ragged") => (Circuit::Trace, Form::Ragged),
         Ok("elim") => (Circuit::Reduced, Form::Simd),
@@ -930,57 +476,8 @@ fn lanes_cost() {
         Ok("path-elim-ragged") => (Circuit::PathElim, Form::Ragged),
         _ => (Circuit::Trace, Form::Simd),
     };
-    let reps = reps();
-    let threads = std::env::var("DSIG_THREADS").unwrap_or_else(|_| "default".into());
-    let tpl = Template::load(circuit);
-    let rows = tpl.system.num_rows();
-    eprintln!(
-        "template {circuit:?}: {} words ({} with link words, stride 2^{}), {rows} rows (row vars {}), {} terms",
-        tpl.system.word_count,
-        tpl.last + 1,
-        tpl.word_vars,
-        tpl.system.transparent_row_vars(),
-        tpl.system.num_terms()
-    );
-    for n in sizes {
-        let s = Instant::now();
-        let l = lanes(&tpl, n);
-        let solve = s.elapsed();
-        let lane_vars = n.trailing_zeros() as usize;
-        let layout = tpl.layout(lane_vars);
-        let s = Instant::now();
-        let words = table(&tpl, &layout, &l);
-        let fill = s.elapsed();
-        let mut best: Option<Cost> = None;
-        let mut all = vec![];
-        for _ in 0..reps {
-            let c = prove(&tpl, form, &l, words.clone(), None).unwrap();
-            all.push(c.prove().as_secs_f64() * 1e3);
-            if best.is_none_or(|b| c.prove() < b.prove()) {
-                best = Some(c);
-            }
-        }
-        let b = best.unwrap();
-        let ms = |d: Duration| d.as_secs_f64() * 1e3;
-        let peak = peak_rss_kib().map_or("n/a".into(), |k| format!("{:.1} MiB", k as f64 / 1024.0));
-        eprintln!(
-            "LANES circuit={circuit:?} form={form:?} threads={threads} n={n} committed_bits=2^{} prove_ms={:.3} commit_ms={:.3} lanes_ms={:.3} links_ms={:.3} open_ms={:.3} verify_ms={:.3} bytes={} (lanes {} links {} opening {}) solve_ms={:.3} fill_ms={:.3} peak_rss={peak} reps_ms={all:.3?} us_per_lane={:.3}",
-            layout.bit_vars(),
-            ms(b.prove()),
-            ms(b.commit),
-            ms(b.lanes),
-            ms(b.links),
-            ms(b.open),
-            ms(b.verify),
-            b.bytes(),
-            b.lanes_bytes,
-            b.links_bytes,
-            b.opening_bytes,
-            ms(solve),
-            ms(fill),
-            ms(b.prove()) * 1e3 / n as f64,
-        );
-    }
+    let (tpl, path) = template(circuit);
+    lane_kit::lanes_cost(&tpl, &format!("{circuit:?}"), form, &sizes("CHECKED_LANES"), reps(), |n| lanes(&tpl, path.as_ref(), n), |_| None);
 }
 
 /// SLBC term code of a shift (Lean `encodeSlabCircuitSlbc`).
@@ -1076,17 +573,19 @@ fn best<T>(reps: usize, mut f: impl FnMut() -> (Duration, T)) -> (Duration, T) {
 #[ignore = "measurement"]
 fn family_cost() {
     let reps = reps();
-    let tpl = Template::load(Circuit::Trace);
+    let (tpl, _) = template(Circuit::Trace);
     let stride = 1usize << tpl.word_vars;
+    // The step rows over the step's words (the template's system also counts the link words).
+    let sys = WordSystem { word_count: tpl.words, ..tpl.system.clone() };
     let ms = |d: Duration| d.as_secs_f64() * 1e3;
     for n in sizes("CHECKED_FAMILY") {
-        let l = lanes(&tpl, n);
+        let l = lanes(&tpl, None, n);
         let lane_vars = n.trailing_zeros() as usize;
         let mut witness = vec![0u64; n * stride];
         for (u, w) in l.traces.iter().enumerate() {
             witness[u * stride..u * stride + w.len()].copy_from_slice(w);
         }
-        for (name, slbc) in [("flat", slbc_flat(&tpl.system, n, stride)), ("block", slbc_block(&tpl.system, n, stride))] {
+        for (name, slbc) in [("flat", slbc_flat(&sys, n, stride)), ("block", slbc_block(&sys, n, stride))] {
             let c = LoadedSlabCircuit::from_slbc_bytes(&slbc).unwrap();
             c.check_witness(&[], &witness).unwrap();
             let mut rng = XofRng::from_seed([0x5d; 32]);
@@ -1113,7 +612,7 @@ fn family_cost() {
             let mut words = vec![0u64; layout.words()];
             co.fill(&layout, &witness, &mut words);
             let (_, cost) = best(reps, || {
-                let cost = run(&layout, words.clone(), &co, |p| p.byte_len(), None).unwrap();
+                let cost = run(&layout, words.clone(), &co, |p| p.byte_len(), None, None).unwrap();
                 (cost.prove(), cost)
             });
             eprintln!(
@@ -1133,12 +632,12 @@ fn family_cost() {
         let words = table(&tpl, &layout, &l);
         let co = SimdWordAndCo::new(&layout, SEG, &tpl.system, lane_vars).unwrap();
         let (_, cost) = best(reps, || {
-            let cost = run(&layout, words.clone(), &co, |p| p.byte_len(), None).unwrap();
+            let cost = run(&layout, words.clone(), &co, |p| p.byte_len(), None, None).unwrap();
             (cost.prove(), cost)
         });
         eprintln!(
             "FAMILY form=simd mode=transparent n={n} descriptor_bytes={} prove_ms={:.3} commit_ms={:.3} rows_ms={:.3} open_ms={:.3} verify_ms={:.3} bytes={} (rows {} opening {})",
-            tpl.system.to_bytes().len(),
+            sys.to_bytes().len(),
             ms(cost.prove()),
             ms(cost.commit),
             ms(cost.lanes),
@@ -1149,4 +648,156 @@ fn family_cost() {
             cost.opening_bytes
         );
     }
+}
+
+/// A pin of the lane form: `w word & mask = value`, `mask` one run of bits (Lean
+/// `Dsig.Compiler.SlabMasks.Pin`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Pin {
+    word: usize,
+    mask: u64,
+    value: u64,
+}
+
+impl Pin {
+    /// The run: its lowest bit and its width.
+    fn run(&self) -> (usize, usize) {
+        let lo = self.mask.trailing_zeros() as usize;
+        let width = 64 - lo - self.mask.leading_zeros() as usize;
+        assert_eq!(self.mask, (u64::MAX >> (64 - width)) << lo, "one run of bits");
+        (lo, width)
+    }
+}
+
+fn side(sys: &WordSystem, r: usize, s: usize) -> WordLin {
+    WordLin { terms: sys.row_terms(r, s).iter().map(|t| (t.word_index(), t.shift_op())).collect(), constant: sys.consts[r][s] }
+}
+
+/// The lane form's rows `op(w) & K = c` (one word under `Id` or `Srl` on one side, constants on
+/// the other two) as pins, and the other rows: Lean `Dsig.Compiler.SlabMasks.maskSplit`
+/// (`maskSplit_sat`), read off the rows here. The test compares the pins with the seven
+/// `maskSplit` gives on `spl_token_transfer_checked_lanes.slbc`; the measurement is of that form,
+/// not of an emitted artifact.
+fn mask_split(sys: &WordSystem) -> (WordSystem, Vec<Pin>) {
+    let mut rest = WordSystem::new(sys.word_count);
+    let mut pins = Vec::new();
+    for r in 0..sys.num_rows() {
+        let [a, b, c] = [0, 1, 2].map(|s| side(sys, r, s));
+        let pin = match (&a.terms[..], &b.terms[..], &c.terms[..]) {
+            ([(w, op)], [], []) if a.constant == 0 => Some((*w, *op, b.constant)),
+            ([], [(w, op)], []) if b.constant == 0 => Some((*w, *op, a.constant)),
+            _ => None,
+        };
+        let pin = pin.and_then(|(word, op, k)| match op {
+            ShiftOp::Id => Some(Pin { word, mask: k, value: c.constant }),
+            ShiftOp::Srl(s) if (k << s) >> s == k => Some(Pin { word, mask: k << s, value: c.constant << s }),
+            _ => None,
+        });
+        match pin {
+            Some(p) if p.value & !p.mask == 0 => pins.push(p),
+            _ => rest.push_lin(&a, &b, &c),
+        }
+    }
+    (rest, pins)
+}
+
+/// The pins of `n` lanes as wiring on the lanes' segment: a pin to zeros is one strided run of
+/// zeros, one with ones the pattern written once at a spare word of lane 0 (`spare`, a word past
+/// the link words) and one strided copy of every lane's run onto it (Lean
+/// `Dsig.Verifier.WiringForms.Wiring.pin`).
+fn pin_wiring(tpl: &Template, pins: &[Pin], n: usize) -> Wiring {
+    let layout = tpl.layout(n.trailing_zeros() as usize);
+    let seg = layout.id(SEG).unwrap();
+    let stride = 1usize << tpl.stride_vars();
+    let at = |word: usize, bit: usize| layout.position(seg, (word << 6) | bit);
+    let mut wiring = Wiring::default();
+    for (k, p) in pins.iter().filter(|p| p.value != 0).enumerate() {
+        let (lo, width) = p.run();
+        let spare = spare_word(tpl, k);
+        wiring.fix_word(at(spare, 0), p.value >> lo, width);
+        wiring.equal_strided(at(p.word, lo), stride, at(spare, 0), 0, n, width);
+    }
+    for p in pins.iter().filter(|p| p.value == 0) {
+        let (lo, width) = p.run();
+        wiring.fix_zero_strided(at(p.word, lo), stride, n, width);
+    }
+    wiring
+}
+
+/// The `k`-th spare word of a lane: past the circuit's and the link words, inside the stride.
+fn spare_word(tpl: &Template, k: usize) -> usize {
+    let w = tpl.words + 3 + k;
+    assert!(w < 1 << tpl.word_vars, "no spare word in the lane's stride");
+    w
+}
+
+/// The lane-form lanes with lane 0's spare words holding the patterns of the pins with ones.
+fn pinned_lanes(tpl: &Template, pins: &[Pin], n: usize) -> Lanes {
+    let mut l = lanes(tpl, None, n);
+    let ones: Vec<&Pin> = pins.iter().filter(|p| p.value != 0).collect();
+    let lane0 = &mut l.traces[0];
+    lane0.resize(spare_word(tpl, ones.len().max(1) - 1) + 1, 0);
+    for (k, p) in ones.iter().enumerate() {
+        lane0[spare_word(tpl, k)] = p.value >> p.run().0;
+    }
+    l
+}
+
+/// The lane form with its pins split off: the rows that remain and the pins `maskSplit` gives.
+fn masked_template() -> (Template, Vec<Pin>) {
+    let (mut tpl, _) = template(Circuit::Lanes);
+    let (rest, pins) = mask_split(&tpl.system);
+    let expect = [
+        (3, 0x0000_ffff_0000_0000, 0x0000_0001_0000_0000),
+        (10, 0x0000_00ff_0000_0000, 0x0000_0001_0000_0000),
+        (2, 0xff, 0),
+        (6, 0x0000_ff00_0000_0000, 0x0000_0100_0000_0000),
+        (4, 0xffff_ff00_0000_0000, 0),
+        (7, 0xffff_ffff_ffff_0000, 0),
+        (11, 0xffff_ff00_0000_0000, 0),
+    ];
+    let got: Vec<(usize, u64, u64)> = pins.iter().map(|p| (p.word, p.mask, p.value)).collect();
+    assert_eq!(got, expect, "the pins of Lean maskSplit");
+    assert_eq!((tpl.system.num_rows(), rest.num_rows()), (22, 15));
+    tpl.system = rest;
+    (tpl, pins)
+}
+
+/// Sixteen lane-form lanes with the seven pins as wiring instead of rows prove and verify; a lane
+/// whose pinned bit differs, its other rows holding, does not verify, at the wiring (the lanes'
+/// rows only, no links, so that nothing else reads the word).
+#[test]
+fn sixteen_masked_lanes() {
+    let (mut tpl, pins) = masked_template();
+    let ok = pinned_lanes(&tpl, &pins, 16);
+    let layout = tpl.layout(4);
+    let wiring = pin_wiring(&tpl, &pins, 16);
+    let cost = lane_kit::prove_wired(&tpl, Form::Simd, &ok, table(&tpl, &layout, &ok), None, Some(&wiring)).unwrap();
+    eprintln!("masked 16 lanes: {cost:?}");
+    let (word, bit) = pins
+        .iter()
+        .flat_map(|p| (0..64).filter(move |b| p.mask >> b & 1 == 1).map(move |b| (p.word, b)))
+        .find(|&(w, b)| {
+            let mut lane = ok.traces[5].clone();
+            lane[w] ^= 1 << b;
+            lane.resize(tpl.system.word_count, 0);
+            tpl.system.eval_check(&lane)
+        })
+        .expect("a pinned bit no remaining row reads");
+    let mut traces = ok.traces.clone();
+    traces[5][word] ^= 1 << bit;
+    let changed = Lanes { traces, ..ok.clone() };
+    tpl.one = None;
+    let e = lane_kit::prove_wired(&tpl, Form::Simd, &changed, table(&tpl, &layout, &changed), None, Some(&wiring)).unwrap_err();
+    assert!(e.starts_with("verify wiring"), "pinned bit {bit} of word {word}: {e}");
+}
+
+/// [`lanes_cost`] of the lane form with its pins as wiring (`CHECKED_LANES`, `CHECKED_LANES_REPS`).
+#[test]
+#[ignore = "measurement"]
+fn masked_lanes_cost() {
+    let (tpl, pins) = masked_template();
+    lane_kit::lanes_cost(&tpl, "Lanes-pins-wired", Form::Simd, &sizes("CHECKED_LANES"), reps(), |n| pinned_lanes(&tpl, &pins, n), |n| {
+        Some(pin_wiring(&tpl, &pins, n))
+    });
 }
