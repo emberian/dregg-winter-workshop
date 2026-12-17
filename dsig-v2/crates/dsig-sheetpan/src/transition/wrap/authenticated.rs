@@ -1,13 +1,19 @@
-//! Rows that authenticate the entire ThreeStage PCS opening inside a
-//! verifier circuit. The prefix supplies the aligned state, commitment
-//! root and evaluation claim.
+//! Rows that authenticate the ThreeStage PCS opening inside a verifier
+//! circuit: per child slot the paths of the trees it authenticates and the
+//! folds of their fibers. The prefix supplies the aligned state, commitment
+//! root and evaluation claim. In one opening of several tables every slot
+//! authenticates its own table's stage-0 tree at the one set of draws, and
+//! the first slot the later trees of the combined word.
 use super::{
     branch, fold_arith, leaves, pathdata, selector, sumcheck, transcript::Ports, twiddle,
 };
 use crate::structured::{LinkRangeRule, StructWordLin as L, StructWordRegion, StructWordTerm as T};
 use crate::unified::UnifiedStepSpec;
-use dsig_binfield::BinPcsParams;
-use dsig_slab::{Layout, SlabOpening, word_ops::ShiftOp};
+use dsig_binfield::{
+    BinPcsParams, BinPcsProof,
+    pcs::{OpenedFibers, TreeOpening},
+};
+use dsig_slab::{Layout, SegId, word_ops::ShiftOp};
 
 pub(super) const SEGMENTS: [(&str, usize); 4] = [
     ("route", 18),
@@ -140,18 +146,53 @@ impl PathLayout {
     }
 }
 
+/// What a slot's payloads and paths are assigned from.
+pub(super) enum Source<'a> {
+    /// A registration compile: no witness.
+    Blank,
+    /// The slot's own opening.
+    Own(&'a BinPcsProof),
+    /// One table of an opening of several: the opening of its stage-0
+    /// tree and, for the slot that authenticates the later trees, their
+    /// fibers with the folded symbols put back and their openings.
+    Shared(
+        &'a TreeOpening,
+        Option<(&'a OpenedFibers, &'a [TreeOpening])>,
+    ),
+}
+
+/// One slot's part of an opening.
+pub(super) struct Slot {
+    pub index: usize,
+    /// The trees it authenticates, from stage 0.
+    pub trees: usize,
+    /// The segment and word of its table's root.
+    pub root: (SegId, usize),
+    /// The segment holding the draws' fold coordinates. A slot that
+    /// authenticates every tree computes them in its own.
+    pub twiddles: SegId,
+    /// In one opening of several tables, the slot of this slot's fiber
+    /// segment that holds the combination of every table's stage-0 fold.
+    pub combined: Option<usize>,
+    /// Whether `spec.dynamic_positions` holds this opening's pins: the
+    /// state, the roots and the claim of an opening of one table.
+    pub pinned: bool,
+}
+
+/// The authenticated paths and fiber folds of `slot`, for the opening
+/// whose stream is `t`: the draws, the fold coins and the inner roots are
+/// read from the stream's data segment.
 pub(super) fn wire(
     layout: &Layout,
     words: &mut [u64],
     spec: &mut UnifiedStepSpec,
     p: &BinPcsParams,
-    op: &SlabOpening,
+    source: Source<'_>,
     t: &Ports,
-    registration: bool,
-    slot: usize,
+    slot: &Slot,
 ) -> Result<(), String> {
     let tree = layout.id("tree").ok_or("missing tree segment")?;
-    let shape = PathLayout::for_params(p, super::rows(layout, tree, p)?, slot, 3)?;
+    let shape = PathLayout::for_params(p, super::rows(layout, tree, p)?, slot.index, slot.trees)?;
     let heights = shape.heights;
     if !shape.compact {
         return Err("expected a compact opening".into());
@@ -165,39 +206,39 @@ pub(super) fn wire(
         return Err("unregistered directed opening shape".into());
     }
     let calls = spec.transcript.as_ref().map_or(t.calls, |rec| rec.t_calls);
-    if !shape.fits(calls)
-        || t.folds.len() != p.total_folds()
-        || t.raw_queries.len() != shape.draws
-        || op.pcs.inner_roots.len() != 2
+    if !shape.fits(calls) || t.folds.len() != p.total_folds() || t.raw_queries.len() != shape.draws
     {
         return Err("invalid ThreeStage ports".into());
     }
+    let whole = slot.trees == heights.len();
     let id = |s: &str| layout.id(s).unwrap();
     let route = id(shape.names.route);
     let affine = id(shape.names.affine);
     let data = layout.word_range(t.seg).start;
-    // Drop only the inner roots. Each is absorbed in the transcript
-    // and constrained against the corresponding tree at all draws.
-    let inner = (0..2).flat_map(|i| {
-        let off = data + t.inner_root_word + 8 * i;
-        off..off + 6
-    });
-    let prefix = (data + t.state_word..data + t.state_word + 25)
-        .chain(data + t.root_word..data + t.root_word + 6);
-    let claim = (0..p.bit_vars)
-        .flat_map(|i| {
-            let start = data + sumcheck::POINT_WORD + 8 * i;
-            start..start + 5
-        })
-        .chain(data + sumcheck::VALUE_WORD..data + sumcheck::VALUE_WORD + 5);
-    if spec.dynamic_positions.len() != 43 + (p.bit_vars + 1) * 5
-        || !spec.dynamic_positions[..31].iter().copied().eq(prefix)
-        || !spec.dynamic_positions[43..].iter().copied().eq(claim)
-        || !spec.dynamic_positions[31..43].iter().copied().eq(inner)
-    {
-        return Err("unexpected root pin layout".into());
+    if slot.pinned {
+        // Drop only the inner roots. Each is absorbed in the transcript
+        // and constrained against the corresponding tree at all draws.
+        let inner = (0..2).flat_map(|i| {
+            let off = data + t.inner_root_word + 8 * i;
+            off..off + 6
+        });
+        let prefix = (data + t.state_word..data + t.state_word + 25)
+            .chain(data + t.root_word..data + t.root_word + 6);
+        let claim = (0..p.bit_vars)
+            .flat_map(|i| {
+                let start = data + sumcheck::POINT_WORD + 8 * i;
+                start..start + 5
+            })
+            .chain(data + sumcheck::VALUE_WORD..data + sumcheck::VALUE_WORD + 5);
+        if spec.dynamic_positions.len() != 43 + (p.bit_vars + 1) * 5
+            || !spec.dynamic_positions[..31].iter().copied().eq(prefix)
+            || !spec.dynamic_positions[43..].iter().copied().eq(claim)
+            || !spec.dynamic_positions[31..43].iter().copied().eq(inner)
+        {
+            return Err("unexpected root pin layout".into());
+        }
+        spec.dynamic_positions.drain(31..43);
     }
-    spec.dynamic_positions.drain(31..43);
     let mut link = |src_seg,
                     src_word_base,
                     src_stride_log,
@@ -238,31 +279,33 @@ pub(super) fn wire(
         p.total_folds(),
         5,
     );
-    link(
-        affine,
-        fold_arith::OUT[2] * 8,
-        fold_arith::STRIDE,
-        id("reads"),
-        8 * shape.reads,
-        3,
-        shape.draws,
-        5,
-    );
+    if whole {
+        link(
+            affine,
+            fold_arith::OUT[2] * 8,
+            fold_arith::STRIDE,
+            id("reads"),
+            8 * shape.reads,
+            3,
+            shape.draws,
+            5,
+        );
+    }
     let mut indices = StructWordRegion::new(route, 7, 5);
     let start = layout.word_range(route).start;
     for (q, &raw) in t.raw_queries.iter().enumerate() {
         words[start + q * 32] = raw;
     }
-    for (stage, height) in heights.into_iter().enumerate() {
+    for (stage, height) in heights.into_iter().enumerate().take(slot.trees) {
         let shift = heights[0] - height;
         let mask = (1u64 << height) - 1;
-        let root = if stage == 0 {
-            t.root_word
+        let (seg, root) = if stage == 0 {
+            slot.root
         } else {
-            t.inner_root_word + (stage - 1) * 8
+            (t.seg, t.inner_root_word + (stage - 1) * 8)
         };
         let dst = 4 + 6 * stage;
-        link(t.seg, root, 0, route, dst, 0, 1, 6);
+        link(seg, root, 0, route, dst, 0, 1, 6);
         link(route, dst, 5, route, dst + 32, 5, shape.draws - 1, 6);
         indices.push_and(
             0,
@@ -278,23 +321,33 @@ pub(super) fn wire(
             )),
             L::same(1 + stage as u32),
         );
+        let from = layout.word_range(seg).start + root;
         for (q, &raw) in t.raw_queries.iter().enumerate() {
             let lane = start + q * 32;
             words[lane + 1 + stage] = (raw >> shift) & mask;
-            words.copy_within(data + root..data + root + 6, lane + dst);
+            words.copy_within(from..from + 6, lane + dst);
         }
     }
     spec.word_regions.push(indices);
-    let paths = if registration {
-        pathdata::dummy(shape)
-    } else {
-        pathdata::build(layout, words, p, &op.pcs, &t.raw_queries, &t.folds, shape)?
+    let paths = match source {
+        Source::Blank => pathdata::dummy(shape),
+        Source::Own(proof) => {
+            pathdata::build(layout, words, p, proof, &t.raw_queries, &t.folds, shape)?
+        }
+        Source::Shared(base, later) => {
+            pathdata::fill(layout, words, p, base, later, &t.raw_queries, shape)?
+        }
     };
     leaves::build(layout, words, spec, shape)?;
     branch::build(layout, words, spec, &paths, shape)?;
-    twiddle::build_for(layout, words, spec, shape)?;
-    fold_arith::build_for(layout, words, spec, &t.folds, id(shape.names.twiddles), shape)?;
-    selector::build_for(layout, words, spec, shape)
+    if whole {
+        twiddle::build_for(layout, words, spec, shape)?;
+    }
+    fold_arith::build_for(layout, words, spec, &t.folds, slot.twiddles, shape)?;
+    if whole {
+        selector::build_for(layout, words, spec, shape, slot.combined)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

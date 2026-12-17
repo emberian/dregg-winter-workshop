@@ -12,23 +12,27 @@ templates at registration; it has no rows of its own.
 
 `Work.template` is a Step key, or with `join` a Join key. Lane `l` of the
 work segment (`2 ^ wordVars` words) is the trace of application `l` of
-`copies` consecutive applications:
+`copies` consecutive applications. A Step key has one child; a Join key
+has `copies + 1` children and its applications are a left comb over them:
+application 0 joins children 0 and 1, application `l + 1` joins the result
+of application `l` with child `l + 2` (`CycleSound.Comb`).
 
 * every program row and fixed word holds in every lane, the words from
   `words` (four digest words, then the statement's padding) are zero in
   lane 0, and each state-in word of lane `l + 1` is the state-out word of
-  lane `l`;
-* the state-in words of lane 0 are the children's state, read from their
-  pins (a Join's left child's state, then its right child's);
+  lane `l` (for a Join, the left state of lane `l + 1`);
+* the state-in words of lane 0 are child 0's state, read from its pins; a
+  Join's right state of lane `l` is child `l + 1`'s;
 * the rolling digest is a `Chain` of Keccak instances in the tree segment (`chainK`):
   `blocks` columns of `copies` instances below the first instance `base`
   of the rest of the key, column-major (block `j` of application `c` is
   instance `first + j * copies + c`). Each block absorbs sixteen message
   words after the four carried digest words, under domain byte `0x1f`
-  (`0x1e` for a Join) and the final rate bit at word 20; the message is a
-  Join's right digest, then the published words, then the new state. The
-  first block of application 0 carries the (left) child's digest; the
-  first block of application `c + 1` carries the last block of `c`;
+  (`0x1e` for a Join) and the final rate bit at word 20; the message of
+  application `c` is a Join's right digest (child `c + 1`'s), then the
+  published words, then the new state. The first block of application 0
+  carries child 0's digest; the first block of application `c + 1`
+  carries the last block of `c`;
 * each hash port of each lane is one Keccak instance above the digest's,
   its input words linked from the lane, its padding constant and its
   output words linked back;
@@ -160,6 +164,8 @@ def first : Nat := r.base - r.copies * (r.blocks + r.portTotal)
 def hash0 : Nat := r.first + r.blocks * r.copies
 def pinned : Nat := r.pos + r.s + r.own + r.pad
 def dom : Nat := 0x1f - (if r.join then 1 else 0)
+/-- The children: one for a Step, `copies + 1` for a Join. -/
+def children : Nat := 1 + if r.join then r.copies else 0
 
 end Reg
 
@@ -177,8 +183,7 @@ def input (i : Ex) : Ex := i * 32
     20. Chain `c` absorbs `len` message words: word `u ≥ lead` is word
     `msgWord u` of segment `msgSeg`, `c * 2 ^ msgStride` further for chain
     `c`; the `lead` words below are the input words `4 + u` of the first
-    block of chain 0, which the user links (with `lead > 0` there is one
-    chain). The first block of chain 0 carries its input words 0 to 3,
+    block of chain `c`, which the user links. The first block of chain 0 carries its input words 0 to 3,
     which the user links too; the first block of chain `c + 1` carries the
     last block of chain `c`.
 
@@ -368,15 +373,20 @@ def workRows : Many TWRow :=
 
 def workRegion : TItem := .word { seg := 0, laneVars, wordVars, rows := workRows }
 
-/-- Each child's state into lane 0, at most 240 pairs to a link. -/
+/-- The children: one for a Step, `copies + 1` for a Join. -/
+def children : Ex := 1 + join * copies
+
+/-- Each child's state into the work segment, at most 240 pairs to a link:
+    child 0's into the (left) state-in words of lane 0, child `ch ≥ 1`'s
+    into the right state-in words of lane `ch - 1`. -/
 def stateLinks : Tmpl :=
-  .range (1 + join)
+  .range children
     (.range ((state + 239) / 240)
       (.one (.link {
-        srcSeg := 2 + .var 1, dstSeg := 0, copy := false,
+        srcSeg := 2 + .var 1, dstSeg := 0, dstBase := .shl (.var 1 - 1) wordVars, copy := false,
         pairs := .range (.min 240 (state - 240 * .var 0))
           (.one (compact pinWord (pos + (240 * .var 1 + .var 0)),
-                 stateIn (.var 2 * state + (240 * .var 1 + .var 0)))) })))
+                 stateIn (.min (.var 2) 1 * state + (240 * .var 1 + .var 0)))) })))
 
 /-- Words `min L 17 + j` of block 0 of port `q` (`L` input words): padding,
     then zero capacity and zero words 25 to 31. -/
@@ -427,12 +437,13 @@ def portRows : Many TWRow :=
 def constants : TItem :=
   .word { seg := 1, laneVars := treeLaneVars, wordVars := 5, rows := .app chainK.padRows portRows }
 
-/-- Each child's digest into the first block: the (left) child's carried,
-    a Join's right child's as the first message words. -/
+/-- Each child's digest into a first block: child 0's carried by the first
+    block of application 0, child `ch ≥ 1`'s the first message words of
+    the first block of application `ch - 1`. -/
 def digestLinks : Tmpl :=
-  .range (1 + join) (.one (.link {
-    srcSeg := 2 + .var 0, dstSeg := 1, dstBase := input first,
-    pairs := .range 4 (.one (compact pinWord (pinned + .var 0), 4 * .var 1 + .var 0)) }))
+  .range children (.one (.link {
+    srcSeg := 2 + .var 0, dstSeg := 1, dstBase := input (first + (.var 0 - 1)),
+    pairs := .range 4 (.one (compact pinWord (pinned + .var 0), 4 * .min (.var 1) 1 + .var 0)) }))
 
 /-- Block `t` of port `q` permutes, in every application. -/
 def portPerm (q t : Ex) : TItem :=
@@ -474,8 +485,7 @@ def publish : Tmpl :=
       seg := 1, pairs := .range 4 (.one (pinned + .var 0, output (hash0 - 1) + .var 0)) }))
 
 /-- The Step and Join template. Piece-local segments: 0 the work segment,
-    1 the tree segment, 2 the (left) child's main segment, 3 a Join's right
-    child's. -/
+    1 the tree segment, `2 + ch` child `ch`'s main segment. -/
 def template : Tmpl :=
   .app (.app (.app (.app (.app (.app (.app (.app (.one workRegion) stateLinks) (.one constants))
     chainK.messageLinks) digestLinks) chainK.carryLinks) chainK.perms) hashItems) publish

@@ -315,7 +315,7 @@ theorem step_sound_with (perm : List UInt64 → List UInt64) (c : WordCircuit) (
       (pinFrame (seg 2) y.pinWord y.pos p.stateOut.length p.pub.length y.pad)
       (statementFrame x y.pos p.stateOut.length p.pub.length y.pad) ∧
     ∀ j < y.pad, x (y.pos + p.stateOut.length + p.pub.length + j) = 0 := by
-  have M := apply_holds ops perm (reg c p hs false y) seg x ops_zero hk hs0 (by simp [reg])
+  have M := apply_holds ops perm (reg c p hs false y) seg x ops_zero hk hs0
     (by simpa [reg, Work.Reg.s] using hlen) hW hL hP hX
   obtain ⟨Mrows, Mfixed, Mcarry, Mstate, Mdigest, Mhash, Mout, Mpub, Mpad, Mdig⟩ := M
   let w : Nat → Nat → Word := fun l i => word (lane (reg c p hs false y).wordVars (seg 0) l i)
@@ -339,8 +339,8 @@ theorem step_sound_with (perm : List UInt64 → List UInt64) (c : WordCircuit) (
     rw [← hlen, ← map_range_getD' (w 0) p.stateIn]
     apply List.map_congr_left
     intro j hj
-    have := Mstate 0 (by simp [reg]) j (by simp at hj; simp [Work.Reg.s, reg]; omega)
-    rw [show 0 * (reg c p hs false y).s + j = j by simp] at this
+    have := Mstate 0 (by simp [reg, Work.Reg.children]) j (by simp at hj; simp [Work.Reg.s, reg]; omega)
+    simp only [Nat.zero_sub, Nat.zero_min, Nat.zero_mul, Nat.zero_add] at this
     exact congrArg word this
   · -- the child's digest
     funext i

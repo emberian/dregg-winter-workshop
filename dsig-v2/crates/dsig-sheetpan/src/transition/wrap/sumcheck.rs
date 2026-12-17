@@ -1,4 +1,6 @@
-//! The sum-check of an opening a cycle key verifies. Boundary: the
+//! The sum-check of an opening a cycle key verifies: of one table
+//! ([`compile_into`]), or of several tables opened together
+//! ([`compile_pool`], `dsig_binfield::pcs::forest`). Boundary: the
 //! evaluation point and value of each table, supplied by the unified
 //! argument of its child's prefix verifier.
 use super::transcript::Ports;
@@ -8,9 +10,10 @@ use crate::structured::{
     StructWordLin as W, StructWordRegion, StructWordTerm as U,
 };
 use crate::unified::UnifiedStepSpec;
+use crate::lean_piece::{FOREST_HEAD, Template};
 use dsig_binfield::{
     BinExt as E, GF2_64,
-    pcs::{dual_y_frob_tables, powers_alpha},
+    pcs::{RingFrobCoeffs, dual_y_frob_tables, powers_alpha},
 };
 use dsig_slab::{Layout, SegId, binext_mul::apply_frob, word_ops::ShiftOp};
 
@@ -24,6 +27,14 @@ const POINT: usize = 650 * 8;
 pub(super) const POINT_WORD: usize = POINT * 8;
 pub(super) const VALUE_WORD: usize = (POINT + 29) * 8;
 const SCRATCH: usize = POINT + 30;
+// One opening of several tables, in the first table's data segment: the
+// cells that receive the other tables' sigmas, every table's weight and
+// the claim after the last round, then the cells
+// `Dsig.Sheetpan.Forest.head` defines. They lie above the scalar rows.
+const PORT_SIGMA: usize = 14 * 512;
+const PORT_WEIGHT: usize = PORT_SIGMA + 16;
+const PORT_END: usize = PORT_WEIGHT + 15;
+const HEAD: usize = PORT_END + 1;
 // Short tails fit between the high coefficient and the transcript state.
 // Consume the original low coefficients directly at the absorb source.
 const SHORT: FinalMleTree<9> = FinalMleTree {
@@ -54,8 +65,8 @@ fn link(
     });
 }
 
-/// The cell of a table's sigma in its data segment.
-pub(super) const SIGMA_OUT: usize = (SIGMA + 63) * 8 + 6;
+// The cell of a table's sigma in its data segment.
+const SIGMA_OUT: usize = (SIGMA + 63) * 8 + 6;
 
 // Transpose the 64 lanes at word `lanes` of `data` into the 320 binary
 // coefficients, on `tape`. Each butterfly swaps the high half of one word
@@ -374,6 +385,137 @@ pub fn compile_into(
     Ok(())
 }
 
+/// One table of an opening of several: its tape, data and weight segments
+/// and the claim its child's prefix verifier left.
+pub struct Table<'a> {
+    pub tape: SegId,
+    pub data: SegId,
+    pub weight: SegId,
+    pub point: &'a [E],
+    pub value: E,
+}
+
+/// The sum-check of one opening of `2^k` tables, whose stream `t` is
+/// recorded in the first table's data segment
+/// (`transcript::record_pool`). Every table makes its own claim (its
+/// lanes, sigma at the one alpha) and has its own weight at the one set of
+/// coins. In the first table's data, `Dsig.Sheetpan.Forest.head` combines
+/// them: the claim `sum_i gamma^i sigma_i`, the `k` rounds over the table
+/// index, the index weights `e_i` and the check that the claim after
+/// every round is the final polynomial's value times
+/// `sum_i e_i gamma^i W_i` (`Dsig.Sheetpan.ForestSound.head_claim`,
+/// `head_weights`, `head_check`). The rounds of the combined table follow
+/// the index rounds as the rounds of one table follow its sigma. Returns
+/// the cell of `e_0` in the first table's data; `e_i` is `i` cells on.
+pub fn compile_pool(
+    layout: &Layout,
+    t: &Ports,
+    tables: &[Table<'_>],
+    words: &mut [u64],
+    spec: &mut UnifiedStepSpec,
+) -> Result<usize, String> {
+    let n = tables.len();
+    let lead = tables.first().ok_or("an opening needs a table")?;
+    if words.len() != layout.words()
+        || !n.is_power_of_two()
+        || !(2..=16).contains(&n)
+        || lead.data != t.seg
+        || lead.tape != t.tape
+        || tables.iter().any(|x| x.point.len() != lead.point.len())
+    {
+        return Err("opening sumcheck layout".into());
+    }
+    let k = n.ilog2() as usize;
+    let word_vars = shape(layout, lead.weight, t, lead.point.len())?;
+    for x in &tables[1..] {
+        if layout.segment(x.data).vars != 22
+            || !(21..=22).contains(&layout.segment(x.tape).vars)
+            || layout.segment(x.weight).vars != layout.segment(lead.weight).vars
+        {
+            return Err("opening sumcheck layout".into());
+        }
+    }
+    let alpha = (t.seg, t.start_word);
+    let high = 1 << (word_vars - t.folds.len() - 3);
+    for (i, x) in tables.iter().enumerate() {
+        let high = (i == 0).then_some(high);
+        claim(layout, x.tape, x.data, t.lane_evals_word, t.eta_word, alpha, high, words, spec);
+    }
+    // The other tables' sigmas, and every table's weight at the coins,
+    // which its weight segment computes below and links here.
+    let d = layout.word_range(t.seg);
+    let coins: Vec<_> = (0..word_vars)
+        .map(|i| read(&words[d.clone()], t.alpha_word / 8 + 8 * i))
+        .collect();
+    let frob = RingFrobCoeffs::new(&powers_alpha(read(&words[d.clone()], alpha.1 / 8)));
+    for (i, x) in tables.iter().enumerate() {
+        if i != 0 {
+            let from = layout.word_range(x.data).start + 8 * SIGMA_OUT;
+            words.copy_within(from..from + 5, d.start + 8 * (PORT_SIGMA + i));
+            link(spec, x.data, 8 * SIGMA_OUT, 3, t.seg, 8 * (PORT_SIGMA + i), 3, 1);
+        }
+        let weight = frob.eval(&coins, &x.point[6..], E::ONE);
+        Region::write_slot(&mut words[d.clone()], 0, PORT_WEIGHT + i, 0, weight);
+    }
+    let mut params = vec![
+        k,
+        t.gamma_word / 8,
+        SHORT.out_loc().0 * 8,
+        PORT_END,
+        HEAD,
+    ];
+    for j in 0..k {
+        let round = (t.index_word + 24 * j) / 8;
+        params.extend([round, round + 1, round + 2]);
+    }
+    for i in 0..n {
+        let sigma = if i == 0 { SIGMA_OUT } else { PORT_SIGMA + i };
+        params.extend([sigma, PORT_WEIGHT + i]);
+    }
+    let params: Vec<u64> = params.into_iter().map(|x| x as u64).collect();
+    Template::decode(FOREST_HEAD)?
+        .piece(&params)?
+        .install(layout, &[t.seg], words, spec)?;
+    // `Dsig.Sheetpan.Forest.claimOut` and `weightOut`.
+    let claim_k = HEAD + n + 2 * k - 2;
+    let weights = HEAD + 2 * n + 2 * k - 3;
+
+    let chain = Some((t, claim_k));
+    let (end, coeff) =
+        arena(layout, t.seg, t.lane_evals_word, lead.point, lead.value, chain, words, spec)
+            .ok_or("opening rounds")?;
+    if coeff + 320 > PORT_SIGMA {
+        return Err("opening scalar rows reach the table ports".into());
+    }
+    words.copy_within(d.start + 8 * end..d.start + 8 * end + 5, d.start + 8 * PORT_END);
+    link(spec, t.seg, 8 * end, 3, t.seg, 8 * PORT_END, 3, 1);
+    for x in &tables[1..] {
+        arena(layout, x.data, t.lane_evals_word, x.point, x.value, None, words, spec);
+    }
+    final_value(layout, t, word_vars, words, spec);
+    for (i, x) in tables.iter().enumerate() {
+        packed_weight(
+            layout,
+            x.weight,
+            (t.seg, coeff),
+            x.data,
+            (t.seg, t.alpha_word),
+            None,
+            word_vars,
+            words,
+            spec,
+        );
+        let out = 8 * weight_out(word_vars);
+        let from = layout.word_range(x.weight).start + out;
+        let to = d.start + 8 * (PORT_WEIGHT + i);
+        if words[from..from + 5] != words[to..to + 5] {
+            return Err("a table's weight differs from its native evaluation".into());
+        }
+        link(spec, x.weight, out, 3, t.seg, 8 * (PORT_WEIGHT + i), 3, 1);
+    }
+    Ok(weights)
+}
+
 // The weight of a table at the coins of an opening: the 320 trace-dual
 // summands over the table's claim point and the coins. They occupy 16
 // lanes of 20 exponents. Within a lane each row uses a fixed local
@@ -490,9 +632,9 @@ const fn global(i: usize) -> usize {
     (i / 8) * 512 + 504 + i % 8
 }
 
-/// The cell of a table's weight in its weight segment, when the opening's
-/// last claim is checked elsewhere.
-pub(super) const fn weight_out(dim: usize) -> usize {
+// The cell of a table's weight in its weight segment, when the opening's
+// last claim is checked elsewhere.
+const fn weight_out(dim: usize) -> usize {
     global(dim)
 }
 

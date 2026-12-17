@@ -38,10 +38,10 @@ pub enum Gate {
     Chain,
     Step,
     Join,
-    /// The fourth key of a tree registration, of kind 3. Its verifier is
-    /// the Join's, two closed children each with its own opening, until
-    /// the verifier with one opening of both children's tables replaces
-    /// it.
+    /// The fourth key of a tree registration, of kind 3: the Join whose
+    /// children are nodes its prover still holds. It runs the Join's
+    /// program under its own gate and verifies one opening of both
+    /// children's tables in place of an opening per child.
     Shared,
 }
 

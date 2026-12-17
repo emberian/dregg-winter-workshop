@@ -217,7 +217,7 @@ delegates to `agent_continuation::verify_resume`. Lean: `PZ/Bushel/AgentContinua
 **`bushel_host/pay_vault.rs`** (984 / 781) — **application**. `UserVault`/`PayChannel` on the host
 ledger over `dregg_tab::vault` (shared with the Solana program). No PanZk Lean.
 
-**`bushel_host/snapshot.rs`** (813) — **infrastructure**. `BUSHSNP1` codec.
+**`bushel_host/snapshot.rs`** (813) — **infrastructure**. `BUSHSNP4`/`5`/`6` codec.
 
 **`bushel_cap_fold.rs`** (297 / 131) — **infrastructure** (authenticator plug-in, feature
 `cap-fold`). ML-DSA-44 call tags and `qsag_cred::cap_fold` folded presentations as
@@ -238,7 +238,7 @@ sorted-gap proofs, DPWT via `dark_pouw::chain`. Lean artifacts it interprets:
 `DpwtForkChoice.lean`, `Mmr.lean`, abstract over hashes and `verifyTurn`
 (`SpineTransition.lean:521-541`).
 
-**`layerless_spine/snapshot.rs`** (440) — **infrastructure**. `SPNSNAP1` codec that re-validates
+**`layerless_spine/snapshot.rs`** (440) — **infrastructure**. `SPNSNAP2` codec that re-validates
 every accumulator on load.
 
 **`spined.rs`** (3,251 / 1,519), **`spined/snapshot.rs`** (107), **`bin/panzk-spined.rs`** (186) —
@@ -312,7 +312,7 @@ packer, `RSV1` vk codec; proves via `slab_circuit`. Only three membrane shapes a
 `dsig-v2/lean/Dsig/Compiler/FutamuraWordMembrane.lean` (`specializeMembraneExpr` `:1200-1270`); the
 packer mirrors `FutamuraSlabEmit` (`:2652, :3754, :3832`).
 
-**`settlement_wire.rs`** (1,598) — **infrastructure**. Canonical codecs (`ACR1`, `BCR1`, `CK41`,
+**`settlement_wire.rs`** (1,598) — **infrastructure**. Canonical codecs (`ACR2`, `BCR2`, `CK41`,
 `ZTL3`, `ZTS1`, `SPB1`, ...). Caller: `spined.rs`. No Lean.
 
 **`dark_batch.rs`** (374 / 250) — **application**. [R] Binds a batch co-receipt's clearing vector to a
@@ -588,7 +588,7 @@ something a Lean theorem is cited for.
   (`prefix_umem_circuit.rs:213-260`, `dreggference-wire/src/spine_outbox.rs:59-75, 266, 368-`).
 - **S-9** Stale names: `SortedGapNftSlabEmit.lean` header points at
   `panzk-zkvm/src/sorted_gap_nft.rs` (moved to dsig-sheetpan, re-exported at `lib.rs:90-92`);
-  `layerless_spine/snapshot.rs:1` says `DRGSPNS1`, its magic is `SPNSNAP1` (`:7`).
+  `layerless_spine/snapshot.rs:1` says `DRGSPNS1`, its magic is `SPNSNAP2` (`:7`).
 
 ### Receipts, agents, floor
 - **C-1** CommonsMind temperature: the Lean model requires `temperature = 0`

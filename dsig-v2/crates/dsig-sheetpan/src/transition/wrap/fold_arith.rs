@@ -32,6 +32,84 @@ const DELTA: usize = 48;
 pub(super) const ALPHA: usize = (SHARED << STRIDE) + 16 * 8;
 pub(super) const BETA: usize = (SHARED << STRIDE) + 32 * 8;
 
+// One opening of several tables, in the first table's segment: the index
+// weights on the shared lane, and on each draw's lane the other tables'
+// stage-0 folds and the running combination. No fold or selector uses
+// these slots.
+const WEIGHT: usize = 96;
+const OTHER: usize = 161;
+const ACC: usize = 168;
+const TABLES: usize = 8;
+
+/// The slot of each draw's lane that holds the combination of `n` tables'
+/// stage-0 folds ([`combine`]).
+pub(super) const fn combined(n: usize) -> usize {
+    ACC + n - 1
+}
+
+/// Combine the stage-0 folds of the tables of one opening by the index
+/// weights: `fibers[i]` is table `i`'s fiber segment, whose slot `OUT[0]`
+/// holds its fold of each draw, and the weights `e_i` are the `fibers.len()`
+/// cells from `weights.1` of the segment `weights.0`. The first table's
+/// segment receives the others' folds and the weights by links and holds
+/// `sum_i e_i fold_i` in slot [`combined`] of each draw's lane: the rows
+/// are `Dsig.Sheetpan.Forest.fibers`
+/// (`Dsig.Sheetpan.ForestSound.fibers_sound`). The fold is linear in the
+/// fiber, so this is the fold of the combined word's fiber.
+pub(super) fn combine(
+    layout: &Layout,
+    words: &mut [u64],
+    spec: &mut UnifiedStepSpec,
+    fibers: &[dsig_slab::SegId],
+    weights: (dsig_slab::SegId, usize),
+    draws: usize,
+) -> Result<(), String> {
+    let n = fibers.len();
+    if !(2..=TABLES).contains(&n) || fibers.iter().any(|&f| layout.segment(f).vars != 24) {
+        return Err("ThreeStage fiber combination shape".into());
+    }
+    let lead = fibers[0];
+    let base = layout.word_range(lead).start;
+    let pairs: Vec<_> = (0..5).map(|j| (j, j)).collect();
+    for (i, &seg) in fibers.iter().enumerate().skip(1) {
+        let to = (OTHER + i - 1) * 8;
+        spec.link_ranges.push(LinkRangeRule {
+            src_seg: seg,
+            src_word_base: OUT[0] * 8,
+            src_stride_log: STRIDE,
+            dst_seg: lead,
+            dst_word_base: to,
+            dst_stride_log: STRIDE,
+            count: draws,
+            word_pairs: pairs.clone(),
+        });
+        let from = layout.word_range(seg).start + OUT[0] * 8;
+        for q in 0..draws {
+            let a = from + (q << STRIDE);
+            words.copy_within(a..a + 5, base + (q << STRIDE) + to);
+        }
+    }
+    let to = (SHARED << STRIDE) + WEIGHT * 8;
+    spec.link_ranges.push(LinkRangeRule {
+        src_seg: weights.0,
+        src_word_base: weights.1 * 8,
+        src_stride_log: 3,
+        dst_seg: lead,
+        dst_word_base: to,
+        dst_stride_log: 3,
+        count: n,
+        word_pairs: pairs,
+    });
+    let from = layout.word_range(weights.0).start + weights.1 * 8;
+    for i in 0..n {
+        words.copy_within(from + 8 * i..from + 8 * i + 5, base + to + 8 * i);
+    }
+    let params = [draws, n, SHARED, WEIGHT, OUT[0], OTHER, ACC].map(|x| x as u64);
+    crate::lean_piece::Template::decode(crate::lean_piece::FOREST_FIBERS)?
+        .piece(&params)?
+        .install(layout, &[lead], words, spec)
+}
+
 /// Map a leaf's serialized payload word directly to its algebraic
 /// input. Base symbols are packed, extension symbols use five of eight
 /// words. The two consumers share these slots for every draw.

@@ -4,14 +4,23 @@
 //! opening's stream on the one tape, `seal` the tape after the key's own
 //! tail, `wire` each opening's sumcheck, reads and paths, and `finish`
 //! with the one transform and lookup over every slot's final codeword.
+//!
+//! A key whose children's tables are opened together
+//! (`dsig_binfield::pcs::forest`) verifies one opening of all of them:
+//! [`anchor`] each child's slot where its prefix verifier ends,
+//! [`record_pool`] the one stream, `seal`, then [`wire_pool`]: every
+//! slot's claim, weight and stage-0 paths, and in the first slot the
+//! rounds, the later trees and the one final codeword.
 use super::{
+    authenticated::{self, Slot, Source},
+    fold_arith,
     opening::Key,
-    sumcheck, transcript,
+    pathdata, sumcheck, transcript,
 };
 use crate::transcript_tape::{SqueezeDstSpan, TranscriptRecorder};
 use crate::fft_gkr::{Radix4FftGkrSpec, eval_additive_fft_layers};
 use crate::structured::{LinkRangeRule, StructWordLin as L, StructWordRegion, StructWordTerm as T};
-use dsig_binfield::{BinExt as E, BinPcsParams};
+use dsig_binfield::{BinExt as E, BinPcsParams, pcs::forest::ForestProof};
 use dsig_slab::{
     Claim, KeccakCo, Layout, SelfShoutCo, ShoutDigitBase, SlabOpening, keccak::Variant,
     word_ops::ShiftOp,
@@ -142,6 +151,12 @@ pub(in crate::transition) struct Read {
 }
 
 impl Recorded {
+    /// The slot's data segment and the number of calls before its
+    /// opening's stream, for [`seal`].
+    pub(in crate::transition) fn anchor(&self) -> (dsig_slab::SegId, usize) {
+        (self.open.0.seg, self.open.1)
+    }
+
     /// The segment, word and value of the 25-word state the prefix
     /// verifier of this slot's child ended in. The opening circuit holds
     /// it linked to the Keccak rows.
@@ -181,56 +196,115 @@ pub(in crate::transition) fn record(
     Ok(Recorded { open, pins })
 }
 
+/// The children of a key that verifies one opening of all their tables:
+/// the one stream, in the first child's data segment, and every child's
+/// slot where its prefix verifier ended.
+pub(in crate::transition) struct Pool {
+    lead: transcript::Ports,
+    anchors: Vec<transcript::Anchor>,
+}
+
+impl Pool {
+    /// Each slot's data segment and the number of calls before its prefix
+    /// verifier's last state, for [`seal`].
+    pub(in crate::transition) fn anchors(&self) -> Vec<(dsig_slab::SegId, usize)> {
+        self.anchors.iter().map(|a| (a.seg, a.prior)).collect()
+    }
+}
+
+/// Stand at the end of the prefix verifier of the child in slot `slot`,
+/// whose table, committed at `root`, is opened together with the other
+/// children's. Its state and root are internal: [`seal`] and
+/// [`wire_pool`] link them.
+pub(in crate::transition) fn anchor(
+    p: &BinPcsParams,
+    root: &[u8; 48],
+    layout: &Layout,
+    slot: usize,
+    rec: &mut TranscriptRecorder,
+    words: &mut [u64],
+    spec: &mut crate::unified::UnifiedStepSpec,
+) -> Result<transcript::Anchor, String> {
+    let names = SLOTS.get(slot).ok_or("no such child slot")?;
+    let id = |name: &str| layout.id(name).ok_or_else(|| format!("missing {name} segment"));
+    let segs = transcript::Segs {
+        keccak: id("tree")?,
+        tape: id(names.tape)?,
+        data: id(names.data)?,
+    };
+    let exposed = std::mem::take(&mut spec.dynamic_positions);
+    let anchor = transcript::anchor(layout, segs, rec, root, words, spec, p);
+    spec.dynamic_positions = exposed;
+    anchor
+}
+
+/// Record the stream of the one opening `proof` of every anchored child's
+/// table, as a duplex of its own under `context`, on the tape that holds
+/// the children's prefix verifiers.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::transition) fn record_pool(
+    p: &BinPcsParams,
+    proof: &ForestProof,
+    context: &[u8],
+    layout: &Layout,
+    anchors: Vec<transcript::Anchor>,
+    rec: &mut TranscriptRecorder,
+    dst: &mut Vec<SqueezeDstSpan>,
+    words: &mut [u64],
+    spec: &mut crate::unified::UnifiedStepSpec,
+) -> Result<Pool, String> {
+    let (lead, _) =
+        transcript::record_pool(layout, &anchors, context, rec, dst, proof, words, spec, p)?;
+    Ok(Pool { lead, anchors })
+}
+
+/// A proof of the shape of one opening of `tables` tables under `params`,
+/// for a registration compile.
+pub(in crate::transition) fn dummy_pool(params: &BinPcsParams, tables: usize) -> ForestProof {
+    let mut rest = dummy(params).pcs;
+    rest.lane_evals.clear();
+    ForestProof {
+        lane_evals: vec![vec![[E::ZERO; 64]]; tables],
+        index_rounds: vec![[E::ZERO; 2]; tables.max(1).ilog2() as usize],
+        stage0: vec![],
+        rest,
+    }
+}
+
 /// Close the one tape of the key after every slot's stream and the
-/// key's own tail are recorded.
+/// key's own tail are recorded. `anchors` names each slot's data segment
+/// and the calls before the state its opening starts from
+/// ([`Recorded::anchor`], [`Pool::anchors`]).
 pub(in crate::transition) fn seal(
     p: &BinPcsParams,
     layout: &Layout,
     rec: TranscriptRecorder,
     dst: &[SqueezeDstSpan],
-    opened: &[Recorded],
+    anchors: &[(dsig_slab::SegId, usize)],
     words: &mut [u64],
     spec: &mut crate::unified::UnifiedStepSpec,
 ) -> Result<(), String> {
     let tree = layout.id("tree").ok_or("missing tree segment")?;
-    let streams: Vec<_> = opened.iter().map(|r| &r.open).collect();
-    transcript::seal(layout, tree, rec, dst, &streams, words, spec, p)?;
+    transcript::seal(layout, tree, rec, dst, anchors, words, spec, p)?;
     Ok(())
 }
 
-/// The sumcheck, the reads of the final codeword and the authenticated
-/// paths of the opening in child slot `slot`, after [`seal`]. `root`,
-/// `main`, `point` and `value` locate the commitment root and the unified
-/// terminal claim the prefix verifier of the same child left.
-#[allow(clippy::too_many_arguments)]
-pub(in crate::transition) fn wire(
+// The final codeword of the opening whose stream is `t` and whose final
+// coefficients are `coeffs`: the zero slots after the coefficients, block
+// `slot` of the shared coefficient segment, and the reads of the codeword
+// at the draws, in block `slot` of the arena.
+fn final_reads(
     p: &BinPcsParams,
-    claim: &Claim,
-    op: &SlabOpening,
-    scope: Scope,
+    coeffs: &[E],
     layout: &Layout,
     slot: usize,
-    opened: &Recorded,
-    (root, off): (dsig_slab::SegId, usize),
-    (main, point, value): (dsig_slab::SegId, usize, usize),
+    t: &transcript::Ports,
     words: &mut [u64],
     spec: &mut crate::unified::UnifiedStepSpec,
 ) -> Result<Read, String> {
     let names = SLOTS.get(slot).ok_or("no such child slot")?;
     let d = p.final_vars + p.log_inv_rate;
     let id = |name: &str| layout.id(name).unwrap();
-    let t = &opened.open.0;
-    let exposed = std::mem::replace(&mut spec.dynamic_positions, opened.pins.clone());
-    sumcheck::compile_into(
-        layout,
-        id(names.mle),
-        t,
-        &claim.0,
-        claim.1,
-        words,
-        spec,
-    )?;
-
     // Use a 10-variable transform over the same domain. The coefficient
     // of degree 512 is live. Slots 513..1023 must be zero, including
     // their padding. The short MLE tree begins after slot 1023.
@@ -240,7 +314,7 @@ pub(in crate::transition) fn wire(
     }
     spec.word_regions.push(pad);
     let d0 = p.word_vars + p.log_inv_rate;
-    let mut coeffs = op.pcs.final_coeffs.clone();
+    let mut coeffs = coeffs.to_vec();
     coeffs.resize(1024, E::ZERO);
     let layers = eval_additive_fft_layers(&coeffs, d0, p.total_folds(), 10, d - 10);
     let code = layers.into_iter().next().ok_or("empty final codeword")?;
@@ -298,23 +372,26 @@ pub(in crate::transition) fn wire(
         count: p.queries,
         word_pairs: vec![(0, 0)],
     });
-    super::authenticated::wire(
-        layout,
-        words,
-        spec,
-        p,
-        op,
-        t,
-        scope == Scope::Register,
-        slot,
-    )?;
-    if spec.dynamic_positions.len() != 31 + 5 * (p.bit_vars + 1) || spec.transcript.is_none() {
-        return Err("expected authenticated opening ports".into());
-    }
-    // The combined tape binds the state. Supply the root and
-    // the unified terminal evaluation by internal copies.
+    Ok(Read {
+        code,
+        queries,
+        raw: t.raw_queries.clone(),
+    })
+}
+
+// The root of a table and the terminal claim of its child's unified
+// argument, copied into the table's data segment `data`: the root from
+// word `off` of `root`, the point and value from `main`.
+fn boundary(
+    p: &BinPcsParams,
+    data: dsig_slab::SegId,
+    root_word: usize,
+    (root, off): (dsig_slab::SegId, usize),
+    (main, point, value): (dsig_slab::SegId, usize, usize),
+    spec: &mut crate::unified::UnifiedStepSpec,
+) {
     for (src_seg, src_word_base, src_stride_log, dst_word_base, dst_stride_log, count, width) in [
-        (root, off, 0, t.root_word, 0, 1, 6),
+        (root, off, 0, root_word, 0, 1, 6),
         (main, point, 6, sumcheck::POINT_WORD, 3, p.bit_vars, 5),
         (main, value, 0, sumcheck::VALUE_WORD, 0, 1, 5),
     ] {
@@ -322,19 +399,160 @@ pub(in crate::transition) fn wire(
             src_seg,
             src_word_base,
             src_stride_log,
-            dst_seg: t.seg,
+            dst_seg: data,
             dst_word_base,
             dst_stride_log,
             count,
             word_pairs: (0..width).map(|j| (j, j)).collect(),
         });
     }
+}
+
+/// The sumcheck, the reads of the final codeword and the authenticated
+/// paths of the opening in child slot `slot`, after [`seal`]. `root`,
+/// `main`, `point` and `value` locate the commitment root and the unified
+/// terminal claim the prefix verifier of the same child left.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::transition) fn wire(
+    p: &BinPcsParams,
+    claim: &Claim,
+    op: &SlabOpening,
+    scope: Scope,
+    layout: &Layout,
+    slot: usize,
+    opened: &Recorded,
+    (root, off): (dsig_slab::SegId, usize),
+    (main, point, value): (dsig_slab::SegId, usize, usize),
+    words: &mut [u64],
+    spec: &mut crate::unified::UnifiedStepSpec,
+) -> Result<Read, String> {
+    let names = SLOTS.get(slot).ok_or("no such child slot")?;
+    let id = |name: &str| layout.id(name).unwrap();
+    let t = &opened.open.0;
+    let exposed = std::mem::replace(&mut spec.dynamic_positions, opened.pins.clone());
+    sumcheck::compile_into(
+        layout,
+        id(names.mle),
+        t,
+        &claim.0,
+        claim.1,
+        words,
+        spec,
+    )?;
+    let read = final_reads(p, &op.pcs.final_coeffs, layout, slot, t, words, spec)?;
+    let source = match scope {
+        Scope::Register => Source::Blank,
+        Scope::Authenticate => Source::Own(&op.pcs),
+    };
+    let whole = Slot {
+        index: slot,
+        trees: 3,
+        root: (t.seg, t.root_word),
+        twiddles: id(names.twiddles),
+        combined: None,
+        pinned: true,
+    };
+    authenticated::wire(layout, words, spec, p, source, t, &whole)?;
+    if spec.dynamic_positions.len() != 31 + 5 * (p.bit_vars + 1) || spec.transcript.is_none() {
+        return Err("expected authenticated opening ports".into());
+    }
+    // The combined tape binds the state. Supply the root and
+    // the unified terminal evaluation by internal copies.
+    boundary(p, t.seg, t.root_word, (root, off), (main, point, value), spec);
     spec.dynamic_positions = exposed;
-    Ok(Read {
-        code,
-        queries,
-        raw: t.raw_queries.clone(),
-    })
+    Ok(read)
+}
+
+/// The verifier of the one opening `proof` of every pooled child's table,
+/// after [`seal`]. `claims[i]`, `roots[i]` and `mains[i]` are the terminal
+/// claim, the root's location and the unified segment with the claim's
+/// point and value words that the prefix verifier of child `i` left.
+///
+/// Every slot: its table's claim and weight (`sumcheck::compile_pool`) and
+/// the paths and fold of its stage-0 fiber at the one set of draws. The
+/// first slot: the rounds, the later trees of the combined word, the
+/// combination of the tables' stage-0 folds by the index weights
+/// (`fold_arith::combine`), to which the stage-1 fiber is bound, and the
+/// one final codeword, in block 0 of the arena.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::transition) fn wire_pool(
+    p: &BinPcsParams,
+    claims: &[Claim],
+    proof: &ForestProof,
+    scope: Scope,
+    layout: &Layout,
+    pool: &Pool,
+    roots: &[(dsig_slab::SegId, usize)],
+    mains: &[(dsig_slab::SegId, usize, usize)],
+    words: &mut [u64],
+    spec: &mut crate::unified::UnifiedStepSpec,
+) -> Result<Read, String> {
+    let t = &pool.lead;
+    let n = pool.anchors.len();
+    if claims.len() != n || roots.len() != n || mains.len() != n || n > SLOTS.len() {
+        return Err("pooled children".into());
+    }
+    if spec.transcript.is_none() {
+        return Err("expected a sealed tape".into());
+    }
+    let id = |name: &str| layout.id(name).ok_or_else(|| format!("missing {name} segment"));
+    // The pins an opening of one table would have are links here.
+    let exposed = std::mem::take(&mut spec.dynamic_positions);
+    let mut tables = Vec::with_capacity(n);
+    for (i, (anchor, claim)) in pool.anchors.iter().zip(claims).enumerate() {
+        tables.push(sumcheck::Table {
+            tape: anchor.tape,
+            data: anchor.seg,
+            weight: id(SLOTS[i].mle)?,
+            point: &claim.0,
+            value: claim.1,
+        });
+    }
+    let weights = sumcheck::compile_pool(layout, t, &tables, words, spec)?;
+    let read = final_reads(p, &proof.rest.final_coeffs, layout, 0, t, words, spec)?;
+    // The fibers of the combined word, at the index weights the head's
+    // rows hold.
+    let fibers = match scope {
+        Scope::Register => None,
+        Scope::Authenticate => {
+            let at = layout.word_range(t.seg).start + 8 * weights;
+            let e: Vec<E> = (0..n)
+                .map(|i| crate::structured::RowBinExtRegion::read_slot(&words[at..], 0, i, 0))
+                .collect();
+            if proof.stage0.len() != n || proof.rest.openings.len() != p.fold_schedule.len() {
+                return Err("pooled opening shape".into());
+            }
+            Some(pathdata::combined(p, proof, &e, &t.raw_queries, &t.folds)?)
+        }
+    };
+    let twiddles = id(SLOTS[0].twiddles)?;
+    let mut affine = Vec::with_capacity(n);
+    for (i, anchor) in pool.anchors.iter().enumerate() {
+        let lead = i == 0;
+        let source = match &fibers {
+            None => Source::Blank,
+            Some(later) => Source::Shared(
+                &proof.stage0[i],
+                lead.then(|| (later, &proof.rest.openings[1..])),
+            ),
+        };
+        let slot = Slot {
+            index: i,
+            trees: if lead { 3 } else { 1 },
+            root: (anchor.seg, t.root_word),
+            twiddles,
+            combined: lead.then(|| fold_arith::combined(n)),
+            pinned: false,
+        };
+        authenticated::wire(layout, words, spec, p, source, t, &slot)?;
+        affine.push(id(SLOTS[i].affine)?);
+    }
+    fold_arith::combine(layout, words, spec, &affine, (t.seg, weights), p.queries)?;
+    for ((anchor, &root), &main) in pool.anchors.iter().zip(roots).zip(mains) {
+        boundary(p, anchor.seg, t.root_word, root, main, spec);
+    }
+    spec.dynamic_positions = exposed;
+    Ok(read)
 }
 
 /// The key of a layout whose openings are wired: the one transform from

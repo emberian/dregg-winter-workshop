@@ -1,6 +1,6 @@
 import Dsig.Emit.P256.Spec
 import Dsig.Sidecar.Prime
-import Dsig.Curves.FieldProg
+import Dsig.Curves.Weierstrass
 
 /-!
 # `Dsig.Curves.Secp256k1` — secp256k1: ECDSA verification, key recovery, complete formulas
@@ -27,9 +27,10 @@ signature verifies under it.
 
 `add` and `dbl` are Renes–Costello–Batina 2016, Algorithms 7 and 9 (`a = 0`, `b3 = 3 b = 21`), on
 projective `(X : Y : Z)` over `K = Fin p`, with the identity `O = (0 : 1 : 0)`. `addProg` and
-`dblProg` are the same steps as `FieldProg` programs (`addProg_eval`, `dblProg_eval`). `msm3 Q R e
-r s` is the joint double-and-add of `e G + r Q + s (-R)` over bit positions `255 .. 0` with the
-table of the eight sums of `{G, Q, -R}` (`tableOf`, `pick`), all in these formulas.
+`dblProg` are the same steps as `FieldProg` programs (`addProg_eval`, `dblProg_eval`); together
+they are `formulas`, secp256k1's instance of `Dsig.Curves.Weierstrass.Formulas`. `msm3 Q R e r s`
+is the joint double-and-add of `e G + r Q + s (-R)` over bit positions `255 .. 0` with the table
+of the eight sums of `{G, Q, -R}` (`Weierstrass.msm3`, `tableOf`, `pick`), all in these formulas.
 
 `Rel Q e r s v` is what the prime-field sidecar circuit (`Dsig.Sidecar.Secp256k1`) concludes of
 its committed values: `Q` and `R = (r, y_R)` on the curve with canonical coordinates, `y_R` of
@@ -51,6 +52,7 @@ from the primality of `p`.
 namespace Dsig.Curves.Secp256k1
 
 open Dsig.Emit.P256 Dsig.Curves.FieldProg
+open Dsig.Curves.Weierstrass (Formulas pt3 P3.toList)
 
 set_option autoImplicit false
 
@@ -109,28 +111,14 @@ instance : NeZero p := ⟨by decide⟩
 
 abbrev K := Fin p
 
+/-- Projective points over `F_p`. -/
+abbrev P3 := Weierstrass.P3 p
+
 theorem ofNat_zero : (Fin.ofNat p 0 : K) = 0 := by apply Fin.ext; simp [Fin.ofNat]
 theorem ofNat_one : (Fin.ofNat p 1 : K) = 1 := by apply Fin.ext; simp [Fin.ofNat]; decide
 
-/-- A projective point `(X : Y : Z)`. -/
-structure P3 where
-  X : K
-  Y : K
-  Z : K
-  deriving DecidableEq, Repr
-
-def P3.toList (P : P3) : List K := [P.X, P.Y, P.Z]
-
 /-- `3 b`. -/
 def b3 : K := Fin.ofNat p 21
-
-/-- The identity `(0 : 1 : 0)`. -/
-def O : P3 := ⟨0, 1, 0⟩
-
-/-- An affine point with `Z = 1`. -/
-def aff (Q : Nat × Nat) : P3 := ⟨Fin.ofNat p Q.1, Fin.ofNat p Q.2, 1⟩
-
-def neg (P : P3) : P3 := ⟨P.X, 0 - P.Y, P.Z⟩
 
 /-- Renes–Costello–Batina 2016, Algorithm 7 (complete addition, `a = 0`). -/
 def add (P Q : P3) : P3 :=
@@ -192,56 +180,38 @@ theorem addProg_length : addProg.length = 34 := rfl
 theorem dblProg_length : dblProg.length = 19 := rfl
 
 theorem addProg_eval (w : Nat → BitVec 64) (P Q : P3) :
-    let vs := evalProg w (P.toList ++ Q.toList) addProg
-    (⟨vs.getD 33 0, vs.getD 36 0, vs.getD 39 0⟩ : P3) = add P Q := by
-  simp only [evalProg, evalOp, addProg, P3.toList, add, b3, List.cons_append, List.nil_append,
+    pt3 (evalProg w (P.toList ++ Q.toList) addProg) [33, 36, 39] = add P Q := by
+  simp only [evalProg, evalOp, addProg, P3.toList, pt3, add, b3, List.cons_append, List.nil_append,
     List.getD_eq_getElem?_getD, List.getElem?_cons_succ, List.getElem?_cons_zero, Option.getD_some]
 
 theorem dblProg_eval (w : Nat → BitVec 64) (P : P3) :
-    let vs := evalProg w P.toList dblProg
-    (⟨vs.getD 21 0, vs.getD 18 0, vs.getD 13 0⟩ : P3) = dbl P := by
-  simp only [evalProg, evalOp, dblProg, P3.toList, dbl, b3, List.cons_append, List.nil_append,
+    pt3 (evalProg w P.toList dblProg) [21, 18, 13] = dbl P := by
+  simp only [evalProg, evalOp, dblProg, P3.toList, pt3, dbl, b3, List.cons_append, List.nil_append,
     List.getD_eq_getElem?_getD, List.getElem?_cons_succ, List.getElem?_cons_zero, Option.getD_some]
+
+/-- secp256k1's complete formulas. -/
+def formulas : Formulas p where
+  add := add
+  dbl := dbl
+  addProg := addProg
+  dblProg := dblProg
+  aX := 33
+  aY := 36
+  aZ := 39
+  dX := 21
+  dY := 18
+  dZ := 13
+  addProg_wf := addProg_wf
+  dblProg_wf := dblProg_wf
+  aOut := by simp only [addProg_length]; omega
+  dOut := by simp only [dblProg_length]; omega
+  addProg_eval := addProg_eval
+  dblProg_eval := dblProg_eval
 
 /-! ### The 3-MSM -/
 
-/-- The eight sums `eb G + rb Q + sb N`, indexed by `eb + 2 rb + 4 sb`. -/
-structure Tbl where
-  t0 : P3
-  t1 : P3
-  t2 : P3
-  t3 : P3
-  t4 : P3
-  t5 : P3
-  t6 : P3
-  t7 : P3
-
-def tableOf (G Q N : P3) : Tbl := ⟨O, G, Q, add G Q, N, add G N, add Q N, add (add G Q) N⟩
-
-/-- The entry for bits `(eb, rb, sb)`, chosen by `eb`, then `rb`, then `sb`. -/
-def pick (T : Tbl) (eb rb sb : Bool) : P3 :=
-  if sb then (if rb then (if eb then T.t7 else T.t6) else (if eb then T.t5 else T.t4))
-  else (if rb then (if eb then T.t3 else T.t2) else (if eb then T.t1 else T.t0))
-
-/-- One doubling and one addition of the selected entry per bit triple. -/
-def ladder (T : Tbl) : P3 → List (Bool × Bool × Bool) → P3
-  | A, [] => A
-  | A, (eb, rb, sb) :: bs => ladder T (add (dbl A) (pick T eb rb sb)) bs
-
-theorem ladder_append (T : Tbl) : ∀ (A : P3) (l1 l2 : List (Bool × Bool × Bool)),
-    ladder T A (l1 ++ l2) = ladder T (ladder T A l1) l2
-  | _, [], _ => rfl
-  | _, _ :: l1, l2 => ladder_append T _ l1 l2
-
-/-- Bit positions from the most significant. -/
-def positions : List Nat := (List.range 256).reverse
-
-def msbBits (e r s : Nat) : List (Bool × Bool × Bool) :=
-  positions.map fun i => (e.testBit i, r.testBit i, s.testBit i)
-
 /-- `e G + r Q - s R` by the complete formulas. -/
-def msm3 (Q R : Nat × Nat) (e r s : Nat) : P3 :=
-  ladder (tableOf (aff (gx, gy)) (aff Q) (neg (aff R))) O (msbBits e r s)
+def msm3 (Q R : Nat × Nat) (e r s : Nat) : P3 := Weierstrass.msm3 formulas (gx, gy) Q R e r s
 
 /-! ## What the circuit concludes, and the group-law step -/
 

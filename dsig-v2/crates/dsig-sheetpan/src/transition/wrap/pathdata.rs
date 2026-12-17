@@ -5,7 +5,10 @@ use super::authenticated::PathLayout;
 use dsig_binfield::{
     BinDigest, BinExt, BinPcsParams, BinPcsProof,
     merkle::{bin_hash_node, hash_leaf_ext, hash_leaf_gf64},
-    pcs::{OpenedFibers, TreeOpening},
+    pcs::{
+        OpenedFibers, TreeOpening,
+        forest::{ForestProof, combined_fibers},
+    },
 };
 use dsig_slab::Layout;
 
@@ -35,7 +38,7 @@ pub(super) fn build(
     let rebuilt = OpenedFibers::rebuild(
         p,
         proof,
-        distinct(raw, shape),
+        distinct(raw, shape.heights[0]),
         folds,
         &p.subspaces(p.word_vars + 1),
     )
@@ -51,10 +54,32 @@ pub(super) fn build(
     )
 }
 
+/// The fibers of the combined word of one opening `proof` of several
+/// tables, at the draws `raw`, the fold coins `folds` and the index
+/// weights `e` (`dsig_binfield::pcs::forest::combined_fibers`).
+pub(super) fn combined(
+    p: &BinPcsParams,
+    proof: &ForestProof,
+    e: &[BinExt],
+    raw: &[u64],
+    folds: &[(BinExt, BinExt)],
+) -> Result<OpenedFibers, String> {
+    let height = *p.stage_leaf_bits().first().ok_or("an opening has a tree")?;
+    combined_fibers(
+        p,
+        proof,
+        e,
+        distinct(raw, height),
+        folds,
+        &p.subspaces(p.word_vars + 1),
+    )
+    .map_err(|e| format!("pooled ThreeStage fibers: {e:?}"))
+}
+
 // The stage-0 leaf indices of the draws, sorted and distinct: the order in
-// which an opening sends its fibers.
-fn distinct(raw: &[u64], shape: PathLayout) -> Vec<usize> {
-    let mask = (1 << shape.heights[0]) - 1;
+// which an opening sends its fibers. `height` is the stage-0 tree's.
+fn distinct(raw: &[u64], height: usize) -> Vec<usize> {
+    let mask = (1 << height) - 1;
     let mut unique: Vec<usize> = raw.iter().map(|&r| r as usize & mask).collect();
     unique.sort_unstable();
     unique.dedup();
@@ -89,7 +114,7 @@ pub(super) fn fill(
     // groups equal positions at every level of all three trees.
     let mut order: Vec<_> = (0..shape.draws).collect();
     order.sort_unstable_by_key(|&q| positions[q]);
-    let unique = distinct(raw, shape);
+    let unique = distinct(raw, shape.heights[0]);
     if base.base_fibers.len() != unique.len() << p.fold_schedule[0] {
         return Err("ThreeStage base fibers".into());
     }

@@ -1,6 +1,9 @@
 //! Bind each fold to its symbol in the next authenticated extension fiber.
 //! Draws keep their original order, even when two of them visit the same leaf.
 //! The fold circuit owns the input links, output equations and canonical tails.
+//! In one opening of several tables the stage-0 word is a combination of the
+//! tables' words, so the symbol of the stage-1 fiber is bound to the slot
+//! that holds the combination of their folds instead of this slot's own fold.
 
 use super::fold_arith::{EXT, OUT};
 use crate::structured::{
@@ -24,6 +27,7 @@ pub(super) fn build_for(
     words: &mut [u64],
     spec: &mut UnifiedStepSpec,
     shape: PathLayout,
+    combined: Option<usize>,
 ) -> Result<(), String> {
     let affine = layout.id(shape.names.affine).ok_or("missing affine segment")?;
     let route = layout.id(shape.names.route).ok_or("missing route segment")?;
@@ -67,7 +71,11 @@ pub(super) fn build_for(
             let pairs = 1usize << (depth - b - 1);
             for i in 0..pairs {
                 let left = (src + 2 * i) as u32;
-                let result = if pairs == 1 { OUT[stage] } else { dst + i };
+                let result = match (pairs, stage, combined) {
+                    (1, 0, Some(slot)) => slot,
+                    (1, ..) => OUT[stage],
+                    _ => dst + i,
+                };
                 // bit * (left + right) = left + result in characteristic two.
                 mux.push_mul(
                     0,
@@ -137,7 +145,7 @@ fn check_selectors(compact: bool, depth: usize) {
             words.copy_within(from..from + 5, lane + 8 * OUT[stage]);
         }
     }
-    build_for(&layout, &mut words, &mut spec, PathLayout::new(compact)).unwrap();
+    build_for(&layout, &mut words, &mut spec, PathLayout::new(compact), None).unwrap();
     assert_eq!(spec.word_regions.last().unwrap().rows.len(), 2 * depth);
     assert_eq!(spec.binext_regions.last().unwrap().rows.len(), 2 * mask);
     spec.validate(&layout).unwrap();

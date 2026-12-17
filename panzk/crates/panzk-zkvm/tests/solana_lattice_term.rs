@@ -231,10 +231,13 @@ fn bank_step_proves_agaves_frozen_bank() {
     other[last] ^= 1;
     assert!(verify_slab_circuit(&circuit, &other, CONTEXT, profile, &proof).is_err());
     let plan = circuit.build_plan(&io).unwrap();
+    // A 64-bit FNV-1a checksum of the proof's wire bytes: the proof is a function of the fixed
+    // seed, so a prover change that should keep every byte compares it before and after.
+    let checksum = proof.to_bytes().iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
     println!(
         "bank step (11 changes, 20 images, bank hash): {} words, {} rows, table 2^{} bits; \
          load {load_ms:.0} ms, witness {solve_ms:.0} ms, prove {prove_ms:.1} ms, verify {verify_ms:.1} ms, \
-         proof {} B (DSIG_THREADS {:?})",
+         proof {} B, checksum {checksum:016x} (DSIG_THREADS {:?})",
         circuit.num_words(),
         circuit.word_system().num_rows(),
         plan.layout.bit_vars(),

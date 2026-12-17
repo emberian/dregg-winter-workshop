@@ -5,6 +5,7 @@ use super::tuple_lookup as tuples;
 use super::*;
 use super::{query::Query, standard_claims as claims, standard_unified as uni};
 use crate::keccak_gkr::packed::FoldedKeccak;
+use dsig_binfield::pcs::forest::ForestProof;
 use wrap::{
     opening::Key,
     successor::{self, Scope},
@@ -14,7 +15,11 @@ struct Input {
     kg: GkrProof,
     lookup: SelfShoutProof,
     unified: UnifiedStepProof,
-    op: SlabOpening,
+    /// The root of the child's table.
+    root: [u8; 48],
+    /// The child's own opening. A held child has none: its table is
+    /// opened together with its siblings'.
+    op: Option<SlabOpening>,
 }
 impl Input {
     fn dummy(child: &Key) -> Result<Self, String> {
@@ -46,21 +51,43 @@ impl Input {
                 }
             },
             unified: uni::dummy(&child.spec, child.layout.bit_vars())?,
-            op: successor::dummy(&child.pcs),
+            root: [0; 48],
+            op: Some(successor::dummy(&child.pcs)),
         })
     }
     fn read(r: &mut Reader<'_>) -> Result<Self, StepError> {
         r.tag(b"SFP1").ok_or(StepError::Codec)?;
-        let result = Self {
-            kg: GkrProof::from_bytes(part(r)?).ok_or(StepError::Codec)?,
-            lookup: SelfShoutProof::from_bytes(part(r)?).ok_or(StepError::Codec)?,
-            unified: UnifiedStepProof::from_bytes(part(r)?).ok_or(StepError::Codec)?,
-            op: SlabOpening::from_bytes(part(r)?).ok_or(StepError::Codec)?,
-        };
+        let kg = GkrProof::from_bytes(part(r)?).ok_or(StepError::Codec)?;
+        let lookup = SelfShoutProof::from_bytes(part(r)?).ok_or(StepError::Codec)?;
+        let unified = UnifiedStepProof::from_bytes(part(r)?).ok_or(StepError::Codec)?;
+        let op = SlabOpening::from_bytes(part(r)?).ok_or(StepError::Codec)?;
         if !r.rest().is_empty() {
             return Err(StepError::Codec);
         }
-        Ok(result)
+        Ok(Self {
+            kg,
+            lookup,
+            unified,
+            root: op.commitment.root,
+            op: Some(op),
+        })
+    }
+    // A held node as a child: its coprocessor proofs and its root.
+    fn held(node: &opening::Held) -> Result<Self, StepError> {
+        let (parts, root) = node.evidence();
+        let [kg, lookup, unified] = parts else {
+            return Err(StepError::Codec);
+        };
+        if !node.single() {
+            return Err(StepError::BadStatement("a held child leaves one claim"));
+        }
+        Ok(Self {
+            kg: GkrProof::from_bytes(kg).ok_or(StepError::Codec)?,
+            lookup: SelfShoutProof::from_bytes(lookup).ok_or(StepError::Codec)?,
+            unified: UnifiedStepProof::from_bytes(unified).ok_or(StepError::Codec)?,
+            root,
+            op: None,
+        })
     }
 }
 
@@ -107,8 +134,15 @@ struct Verified {
 /// line folds. The children's transcripts share the Keccak segment: the
 /// first child's stream, then for each further child a new duplex with its
 /// stream, then the folds. Every child has the same parameters.
+///
+/// The fourth key of a tree (`Gate::Shared`) verifies `pool`, one opening
+/// of every child's table, in place of an opening per child: each child's
+/// prefix verifier on its own duplex, then the opening's stream on a
+/// duplex that starts from every child's last state, which the folds
+/// continue. Every other key takes no `pool` and each child's own opening.
 fn compile_mode(
     children: &[Child<'_>],
+    pool: Option<&ForestProof>,
     registration: bool,
     job: cycle::Job<'_>,
 ) -> Result<Compiled, String> {
@@ -123,6 +157,9 @@ fn compile_mode(
             .any(|c| c.key.pcs != *pcs || c.pins.len() != first.pins.len())
     {
         return Err("children of one key share its parameters".into());
+    }
+    if pool.is_some() != (job.gate() == cycle_key::Gate::Shared) {
+        return Err("the fourth key, and no other, verifies one opening of its children".into());
     }
     let layout = cycle_layout(job.programs, pcs.bit_vars)?;
     let mut words = vec![0; layout.words()];
@@ -144,6 +181,7 @@ fn compile_mode(
     let mut verified = vec![];
     let mut folds = vec![];
     let mut opened = vec![];
+    let mut anchors = vec![];
     for (slot, child) in children.iter().enumerate() {
         let mut rec = match tape.take() {
             Some(mut rec) => {
@@ -163,38 +201,89 @@ fn compile_mode(
             &mut words,
             &mut spec,
         )?;
-        opened.push(successor::record(
-            pcs,
-            &child.input.op,
-            &layout,
-            slot,
-            &mut rec,
-            &mut dst,
-            &mut words,
-            &mut spec,
-        )?);
+        match (pool, &child.input.op) {
+            (None, Some(op)) => opened.push(successor::record(
+                pcs,
+                op,
+                &layout,
+                slot,
+                &mut rec,
+                &mut dst,
+                &mut words,
+                &mut spec,
+            )?),
+            (Some(_), _) => anchors.push(successor::anchor(
+                pcs,
+                &child.input.root,
+                &layout,
+                slot,
+                &mut rec,
+                &mut words,
+                &mut spec,
+            )?),
+            (None, None) => return Err("a child without an opening".into()),
+        }
         verified.push(v);
         folds.push(fold);
         tape = Some(rec);
     }
     let mut rec = tape.ok_or("a verifier needs a child")?;
-    let earlier: Vec<_> = opened[..opened.len() - 1]
-        .iter()
-        .map(successor::Recorded::prefix_state)
-        .collect();
+    let pooled = match pool {
+        Some(proof) => Some(successor::record_pool(
+            pcs,
+            proof,
+            opening::BUNDLE,
+            &layout,
+            anchors,
+            &mut rec,
+            &mut dst,
+            &mut words,
+            &mut spec,
+        )?),
+        None => None,
+    };
+    // The one opening's duplex absorbed every child's last state. With an
+    // opening per child, the folds continue the last child's duplex and
+    // absorb the earlier children's.
+    let earlier: Vec<_> = match &pooled {
+        Some(_) => vec![],
+        None => opened[..opened.len() - 1]
+            .iter()
+            .map(successor::Recorded::prefix_state)
+            .collect(),
+    };
     let merge = cycle::close(job, &layout, &mut folds, &earlier, &mut rec, &mut dst)?;
-    successor::seal(pcs, &layout, rec, &dst, &opened, &mut words, &mut spec)?;
+    let starts: Vec<_> = match &pooled {
+        Some(pooled) => pooled.anchors(),
+        None => opened.iter().map(successor::Recorded::anchor).collect(),
+    };
+    successor::seal(pcs, &layout, rec, &dst, &starts, &mut words, &mut spec)?;
     let scope = if registration {
         Scope::Register
     } else {
         Scope::Authenticate
     };
     let mut read = vec![];
+    if let (Some(pooled), Some(proof)) = (&pooled, pool) {
+        let claims: Vec<_> = verified
+            .iter()
+            .map(|v| (v.ports.point.clone(), v.ports.value))
+            .collect();
+        let roots: Vec<_> = verified.iter().map(|v| v.root).collect();
+        let mains: Vec<_> = verified
+            .iter()
+            .map(|v| (v.main, v.ports.point_word, v.ports.value_word))
+            .collect();
+        read.push(successor::wire_pool(
+            pcs, &claims, proof, scope, &layout, pooled, &roots, &mains, &mut words, &mut spec,
+        )?);
+    }
     for (slot, ((child, v), opened)) in children.iter().zip(&verified).zip(&opened).enumerate() {
+        let op = child.input.op.as_ref().ok_or("a child without an opening")?;
         read.push(successor::wire(
             pcs,
             &(v.ports.point.clone(), v.ports.value),
-            &child.input.op,
+            op,
             scope,
             &layout,
             slot,
@@ -304,7 +393,7 @@ fn verify_child<'a>(
 
     words[first..first + header].copy_from_slice(&public);
     dynamic_header::record(layout, h, main, chosen, &public, pins, rec, words, spec)?;
-    for (i, w) in input.op.commitment.root.chunks_exact(8).enumerate() {
+    for (i, w) in input.root.chunks_exact(8).enumerate() {
         words[first + header + i] = u64::from_le_bytes(w.try_into().unwrap());
     }
     rec.absorb_witness_words(h, header, &words[first + header..first + header + 6]);

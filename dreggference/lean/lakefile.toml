@@ -35,6 +35,11 @@ root = "Dreggference.ObliviousNamingEmitMain"
 name = "emit-evm-weth9"
 root = "Dreggference.Evm.Weth9Emit"
 
+# A recorded mainnet block (consensus/ethcap/mainnet/<N>) re-executed by Jaune, against its receipts.
+[[lean_exe]]
+name = "evm-block-replay"
+root = "Dreggference.Evm.BlockReplay"
+
 # Research and gate modules outside Dreggference/, under their own module names.
 # consensus/research/difference: the bank difference relation the gate and bank research use.
 [[lean_lib]]

@@ -929,9 +929,10 @@ impl Cycle {
     /// of the other program publishes zeros after its own.
     ///
     /// The registration has a fourth key, of kind 3
-    /// ([`Cycle::shared_key_digest`]): the Join's verifier of two closed
-    /// children under its own gate. Every key takes a receipt of that
-    /// kind as a child. No function issues one yet.
+    /// ([`Cycle::shared_key_digest`]): the Join of two nodes their prover
+    /// still holds, verified through one opening of both their tables
+    /// ([`Cycle::join_shared`]). Its receipt states what a Join's states
+    /// and every key takes it as a child.
     pub fn register_tree(
         step: Program,
         join: Program,
@@ -1014,7 +1015,13 @@ impl Cycle {
                     input,
                 })
                 .collect();
-            compile_mode(&children, true, job)
+            let pool = match (gate, children.first()) {
+                (ck::Gate::Shared, Some(first)) => {
+                    Some(successor::dummy_pool(&first.key.pcs, children.len()))
+                }
+                _ => None,
+            };
+            compile_mode(&children, pool.as_ref(), true, job)
         };
         let zero = [0; 5];
         let one = [1, 0, 0, 0, 0];
@@ -1023,8 +1030,9 @@ impl Cycle {
             let base_id = base.spec.spec_digest();
             let ids = [base_id, [0; 50], [0; 50], [0; 50]];
             let mut next = node(step_gate, &[(&base, ck::LEAF, zero)], ids)?;
-            // The keys of two children in a tree: the Join and the fourth
-            // key, the same verifier under their own gates.
+            // The keys of two children in a tree: the Join, which verifies
+            // each child's own opening, and the fourth key, which verifies
+            // one opening of both children's tables.
             let mut pairs = vec![];
             if form.tree {
                 for gate in [ck::Gate::Join, ck::Gate::Shared] {
@@ -1692,6 +1700,7 @@ impl Cycle {
                 pins: &pins,
                 input: &input,
             }],
+            None,
             false,
             job,
         )
@@ -1798,9 +1807,109 @@ impl Cycle {
                 input: &inputs[i],
             });
         }
-        let c = compile_mode(&children, false, job).map_err(StepError::Prover)?;
+        let c = compile_mode(&children, None, false, job).map_err(StepError::Prover)?;
         let node = Node {
             kind: ck::JOIN,
+            count,
+            assembly: c.assembly,
+            public: c.public,
+        };
+        self.hold(node, seed)
+    }
+
+    /// Join two nodes this prover still holds ([`Self::leaf_held`],
+    /// [`Self::advance_held`], [`Self::join_held`],
+    /// [`Self::join_shared_held`]) into one receipt of size
+    /// `left + right + 1`, under the fourth key of a tree registration
+    /// (kind 3). `witness` assigns every word of the join program and
+    /// starts at the first node's state followed by the second's, as in
+    /// [`Self::join`].
+    ///
+    /// The children have no openings of their own: the new node verifies
+    /// their proofs and one opening of both their tables
+    /// ([`dsig_binfield::pcs::forest`]), which only a prover holding both
+    /// tables can make. So the children are consumed, and exist as
+    /// receipts nowhere. The joined receipt is an ordinary receipt: a
+    /// receiver decides it with [`Self::verify`], and it is a child of a
+    /// later [`Self::advance`], [`Self::join`] or `join_shared`.
+    pub fn join_shared(
+        &self,
+        children: Vec<Held>,
+        witness: &[u64],
+        seed: [u8; 32],
+    ) -> Result<Vec<u8>, StepError> {
+        self.close(self.join_shared_held(children, witness, seed)?)
+    }
+
+    /// [`Self::join_shared`] without the new node's opening.
+    pub fn join_shared_held(
+        &self,
+        children: Vec<Held>,
+        witness: &[u64],
+        seed: [u8; 32],
+    ) -> Result<Held, StepError> {
+        let program = self
+            .join
+            .as_ref()
+            .ok_or(StepError::BadStatement("cycle has no Join key"))?;
+        if witness.len() != program.witness_words() {
+            return Err(StepError::BadStatement("cycle witness length"));
+        }
+        if children.len() != ck::Gate::Shared.slots().len() {
+            return Err(StepError::BadStatement(
+                "the shared-opening Join takes two held nodes",
+            ));
+        }
+        let m = &self.maps;
+        let s = self.program.state_words();
+        let mut old = vec![];
+        let mut sizes = vec![];
+        let mut pins = vec![];
+        let mut inputs = vec![];
+        for node in &children {
+            self.held_key(node)?;
+            let frame = self.read(node.count, &node.head)?;
+            if frame.kind != node.kind || !frame.proof.is_empty() {
+                return Err(StepError::Codec);
+            }
+            old.extend_from_slice(&frame.work[..s]);
+            sizes.push((frame.kind, node.count));
+            pins.push(self.public(frame.kind, node.count, &frame.carry, &frame.work));
+            inputs.push(Input::held(&node.proof)?);
+        }
+        program.check(&old, witness)?;
+        let mut count = sizes[0].1;
+        for &(_, size) in &sizes[1..] {
+            count = sum(count, size)?;
+        }
+        let proofs: Vec<_> = children.into_iter().map(|node| node.proof).collect();
+        let pool = opening::open_bundle(&m.step.pcs, &proofs).map_err(StepError::Prover)?;
+        let fill = |old: &[E], fresh: &[E], out: &mut [E]| self.quotient(old, fresh, out);
+        let job = Job {
+            base: m.base_id,
+            step: m.step_id,
+            join: m.join_id,
+            shared: m.shared_id,
+            gate: ck::Gate::Shared,
+            children: &sizes,
+            maps: Some(m),
+            quotient: Some(&fill),
+            programs: self.programs(),
+            witness: Some(witness),
+        };
+        let mut kids = vec![];
+        for (i, &(kind, _)) in sizes.iter().enumerate() {
+            let (key, digest) = m.key(kind).ok_or(StepError::Codec)?;
+            kids.push(Child {
+                key,
+                digest,
+                pins: &pins[i],
+                input: &inputs[i],
+            });
+        }
+        let c = compile_mode(&kids, Some(&pool), false, job).map_err(StepError::Prover)?;
+        let node = Node {
+            kind: ck::SHARED,
             count,
             assembly: c.assembly,
             public: c.public,
