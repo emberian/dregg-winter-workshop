@@ -516,13 +516,15 @@ impl SlabOuterLabParams {
 
     /// Build parameters directly from a `dsig-slab` [`Layout`] matching a deployable [`BinTarget`]:
     /// every 128-bit target (`Classical128` / `Qrom128`) enforces [`SecurityTier::Standard128`]
-    /// (`128.2`-bit quantum Core-SVP), never silently downgrading to `Everyday80`.
+    /// (`128.2`-bit quantum Core-SVP), never silently downgrading to `Everyday80`; [`BinTarget::Everyday80`]
+    /// takes [`SecurityTier::Everyday80`].
     pub fn for_layout_for_target(layout: &Layout, target: BinTarget) -> Option<Self> {
         if !target.is_deployable() {
             return None;
         }
         let tier = match target {
             BinTarget::Classical128 | BinTarget::Qrom128 | BinTarget::Qrom148 => SecurityTier::Standard128,
+            BinTarget::Everyday80 => SecurityTier::Everyday80,
             _ => return None,
         };
         Self::for_layout_with_tier(layout, tier)
