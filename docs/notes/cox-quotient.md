@@ -1,7 +1,6 @@
 # A hidden evaluation through a graded network
 
-[Run the deterministic NumPy experiment](../../scripts/epoch27/quotient_network.py) with
-`python3 -B scripts/epoch27/quotient_network.py`. This is an exact synthetic network over
+A deterministic NumPy experiment builds an exact synthetic network over
 the field of order p = 2³¹ − 1. The construction combines the hidden polynomial evaluation
 of [Catalano and Fiore](https://eprint.iacr.org/2015/194) with batch interpolation as in
 [Lagrange coded computing](https://proceedings.mlr.press/v89/yu19b.html). We restrict the

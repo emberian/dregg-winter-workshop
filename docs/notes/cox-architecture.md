@@ -1,10 +1,10 @@
 # Learning a mixer whose verifier sees the factors
 
-16 December 2026 · [Experiment](../../scripts/epoch27/proof_arch.py) · [Joint sumcheck](cox-adjoint.md)
+16 December 2026 · [Joint sumcheck](cox-adjoint.md)
 
 The useful design variable is **rank under a reshaping of the weight tensor**. A square layer with one Kronecker term can still have full matrix rank. Its action and the verifier's random query both factor. This removes an expensive fresh scan of a dense weight matrix. It leaves a separate problem of authenticating hidden activations.
 
-Three experiments answer different questions. A small trained classifier tests quality. A synthetic sweep at all 257 Bonsai projection shapes tests integer identities and operation counts. The [adjoint experiment](../../scripts/epoch27/adjoint_chain.py) uses these factors in a residual network with field multiplication gates. None demonstrates the accuracy of a redesigned 27B language model.
+Three experiments answer different questions. A small trained classifier tests quality. A synthetic sweep at all 257 Bonsai projection shapes tests integer identities and operation counts. The adjoint experiment uses these factors in a residual network with field multiplication gates. None demonstrates the accuracy of a redesigned 27B language model.
 
 ## One representation, two computations
 
@@ -25,7 +25,7 @@ The code checks for canonical signed representatives. For the synthetic sweep, K
 
 ## Does the constraint leave room to learn?
 
-[Handwritten digits](https://scikit-learn.org/stable/modules/generated/sklearn.datasets.load_digits.html) provide a small real control whose two spatial axes plausibly favor this structure. All arms trained two 64-wide hidden layers from scratch for 40 epochs with the same Adam schedule, no biases, clipping to [0,3] and a 64 × 10 readout. Ordinary rank K uses two thin dense factors with no activation between them. All models were quantized after training. Each learned scalar became a signed integer at scale 64, clipped to ±127. Effective factored coefficients have scale 4096. Every hidden activation uses scale 64 and deterministic half-up rounding. The first maximum wins.
+[Handwritten digits](https://scikit-learn.org/stable/modules/generated/sklearn.datasets.load_digits.html) provide a small real control whose two spatial axes plausibly favor this structure. The run used the [scikit-learn 1.6.1 copy](https://raw.githubusercontent.com/scikit-learn/scikit-learn/1.6.1/sklearn/datasets/data/digits.csv.gz) and NumPy 2.5.4. All arms trained two 64-wide hidden layers from scratch for 40 epochs with the same Adam schedule, no biases, clipping to [0,3] and a 64 × 10 readout. Ordinary rank K uses two thin dense factors with no activation between them. All models were quantized after training. Each learned scalar became a signed integer at scale 64, clipped to ±127. Effective factored coefficients have scale 4096. Every hidden activation uses scale 64 and deterministic half-up rounding. The first maximum wins.
 
 | Hidden operators | Learned scalars including head | Correct out of 360, seeds 1 / 2 / 3 | Mean integer accuracy |
 |---|---:|---|---:|
@@ -86,14 +86,3 @@ The two projections depend on sequential verifier challenges. Within either phas
 ## A useful next test
 
 Train a small causal residual language model on a pinned token corpus with dense, ordinary low-rank and Kronecker FFNs. Compare both at fixed width and fixed parameter count. Vary K and include a fixed channel permutation between layers to test sensitivity to arbitrary reshaping. Plot held-out loss against measured generation, commitment, proving and checking time on the same arithmetic. Test a bounded integer gate and charge explicitly for its range and rounding proof. The field-product protocol has no such gate. [Jo's lookup analysis](https://opencryptology.org/2026/1390) explains why simplifying table values alone need not decrease per-lookup work.
-
-## Reproduce
-
-Run the geometry and oracle controls with Python and NumPy. Supply the pinned compressed dataset to include training. The observed run used NumPy 2.5.4.
-
-```sh
-python3 -B scripts/epoch27/proof_arch.py
-d=$(mktemp -d)
-curl -fsSL https://raw.githubusercontent.com/scikit-learn/scikit-learn/1.6.1/sklearn/datasets/data/digits.csv.gz -o "$d/digits.csv.gz"
-OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 python3 -B scripts/epoch27/proof_arch.py "$d/digits.csv.gz"
-```

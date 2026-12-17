@@ -1,6 +1,6 @@
 # A private memory read with observable rejection
 
-16 December 2026 · [Cost and architecture](remote-capacity-audit.md) · [Exact finite controls](../../scripts/epoch27/pir_game.py)
+16 December 2026 · [Cost and architecture](remote-capacity-audit.md)
 
 **For a public, immutable table, one server and an honest client, there is a useful intermediate construction.** Authenticate the entire *linear encrypted response* before decoding. The client prepares the verification data from the pinned public model. This avoids a trusted second server, but setup and storage are substantial. The bound below is conditional on that setup, a leakage policy and a specific raw response format.
 
@@ -53,10 +53,10 @@ Illustrative dimensions for the [512 MiB memory example](remote-capacity-audit.m
 | Client check terms per page | 11,796,480 |
 | Server scalar products in the scan per page | 536,870,912 |
 
-Changing page width alone cannot meet the client target in this layout. For fixed N = bm stored payload bytes, uncompressed H and Z occupy 4(db+km) ≥ 8√(dkN) bytes by AM–GM. This is at least **101.19 MiB** even with fractional page sizes. The toy code checks every power-of-two page width, attaining 104 MiB at 8 KiB. This floor applies only to retaining the two dense 32-bit arrays under these dimensions. It is not a PIR lower bound. Compression, recomputation, amortization and different authentication are meaningful changes.
+Changing page width alone cannot meet the client target in this layout. For fixed N = bm stored payload bytes, uncompressed H and Z occupy 4(db+km) ≥ 8√(dkN) bytes by AM–GM. This is at least **101.19 MiB** even with fractional page sizes. The toy control checks every power-of-two page width, attaining 104 MiB at 8 KiB. This floor applies only to retaining the two dense 32-bit arrays under these dimensions. It is not a PIR lower bound. Compression, recomputation, amortization and different authentication are meaningful changes.
 
 An explicitly materialized A adds 512 MiB. A seed trades storage for generation. The client still pays for As and Hs, framing, transport, dummy slots, private state and the local model. The illustrative 104 MiB of tables already exceeds a 10 MB target. Compressing or postprocessing y on the server changes the relation. SandwichPIR's smaller responses need an appropriate check of their own.
 
 At most 2³² attempts give raw undetected-error probability ≤ 2⁻¹²⁸. Separately, **if** the errors are independent, mean-zero and bounded in [−16,16], and |Dᵢⱼ| ≤ 128, Hoeffding's inequality gives per byte at most 2 exp(−Δ²/(8·m·128²·16²)) = 2 exp(−128). A union bound over 8,192 bytes and 2³² slots gives less than 2⁻¹³⁸. This correctness calculation is independent of LWE hardness. Different error samplers require their own analysis.
 
-Run `python3 -B scripts/epoch27/pir_game.py`. The exact toy control uses a four-element ring, two check rows and one-time additive pads in place of lattice encryption. Over 4,096 executions per private starting address it obtains identical view distributions for the tested two-slot adaptive policy. An abstract selective-failure status distinguishes the two worlds perfectly when exposed. One wrong raw reply escapes at most 4 of 16 checks and two attempts at most 7 of 16. The program tests finite identities and the cost formulas. It contains no production decryption, network protocol or mobile timing.
+The exact toy control uses a four-element ring, two check rows and one-time additive pads in place of lattice encryption. Over 4,096 executions per private starting address it obtains identical view distributions for the tested two-slot adaptive policy. An abstract selective-failure status distinguishes the two worlds perfectly when exposed. One wrong raw reply escapes at most 4 of 16 checks and two attempts at most 7 of 16. The control tests finite identities and the cost formulas. It contains no production decryption, network protocol or mobile timing.

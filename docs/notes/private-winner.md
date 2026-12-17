@@ -1,6 +1,6 @@
 # Which exact rows do we reveal?
 
-[Executable control](../../scripts/epoch27/private_winner.py) · [Byte-wide readout](cox-decision.md) · [Group energies](head-certificate.md)
+[Byte-wide readout](cox-decision.md) · [Group energies](head-certificate.md)
 
 The most useful mutation here is to remove the winning threshold from the *request* entirely. A verifier that knows authenticated upper bounds can select a fixed number of candidates in parallel, then either certify an exact answer or abstain. An additional masked retrieval control hides candidate indices from a separate row store.
 
@@ -27,9 +27,9 @@ For the direct eight-bit bound, the published counts give |J| ≤ 3 on all 72 de
 
 ## When the row store should not see the IDs
 
-The script also tests a private open-weight retrieval variant. Group M successive rows, append their common Merkle authentication path and call the resulting fixed-width records D. Assume a pinned root, layout, real vocabulary size and canonical padding. For each slot independently choose a uniform selector bit vector R with one bit per bucket. In trusted local preprocessing, store R and the XOR of all records selected by R. To read bucket j, send R XOR eⱼ to one untrusted store. It XORs the selected records. Removing the saved correction recovers Dⱼ. Verify the path with the bucket ID before using any rows.
+The control also tests a private open-weight retrieval variant. Group M successive rows, append their common Merkle authentication path and call the resulting fixed-width records D. Assume a pinned root, layout, real vocabulary size and canonical padding. For each slot independently choose a uniform selector bit vector R with one bit per bucket. In trusted local preprocessing, store R and the XOR of all records selected by R. To read bucket j, send R XOR eⱼ to one untrusted store. It XORs the selected records. Removing the saved correction recovers Dⱼ. Verify the path with the bucket ID before using any rows.
 
-Every selector is uniformly distributed for every requested bucket. Independent pads hide repeated indices as well. These claims concern the request bytes conditional on the prior transcript. Masks must be fresh, independent of the requests and unknown to the store. The program tests the full selector distribution on a small database, rejects reuse and detects a modified answer. Reusing a pad lets an observer recover the XOR of the two indices' indicator vectors. The arithmetic is a one-use, preprocessed private linear read with an expensive local setup.
+Every selector is uniformly distributed for every requested bucket. Independent pads hide repeated indices as well. These claims concern the request bytes conditional on the prior transcript. Masks must be fresh, independent of the requests and unknown to the store. The control tests the full selector distribution on a small database, rejects reuse and detects a modified answer. Reusing a pad lets an observer recover the XOR of the two indices' indicator vectors. The arithmetic is a one-use, preprocessed private linear read with an expensive local setup.
 
 For N = 248,320, K = 3, M = 3 there are 82,774 buckets. Each selector takes 10,347 bytes. A record takes 15,916 bytes, including 17 digests. Total **31,041 bytes sent, 47,748 bytes received** per refinement round, on top of any dense coarse transcript. Packed one-time stock costs another 78,789 bytes a round. M=3 minimizes this byte model among M=1…16. A full pass over the bucket records is 1,317,430,984 bytes even if all three XORs are fused. Computing the corrections locally requires the public weights or trusted equivalent work in advance. This is a trade of preparation and bandwidth for index privacy. It supplies no closed-weight privacy. A client learns the entire fetched bucket.
 
@@ -39,4 +39,4 @@ Neither scheme hides a visible retry, early stop or changed future traffic. The 
 
 The weighted integrity checks of the group method do not conceal their inputs. In a synthetic group containing w and −w, with the global mean zero, the energy is 2(w·h)². Given chosen hidden rows, hold x₀=511 and h₀=127 fixed. The energy at the anchor determines |127w₀|. For a nonzero anchor, queries hᵢ=±1 differ by 8(127w₀)wᵢ. The test recovers a seven-coordinate hidden row up to sign from thirteen such observations. In the other direction, with paired known groups ±(e₀+eᵢ) and ±(e₀−eᵢ), subtracting their energies and dividing by 8h₀ recovers the high coordinate hᵢ. Padding groups with zeros preserves these examples. These constructed weights and chosen hidden inputs establish a leakage mechanism. They do not demonstrate extraction of the released model from natural prompts.
 
-Run `python3 -B scripts/epoch27/private_winner.py`. The program uses standard Python, public summary JSON and synthetic rows only.
+The control uses public summary JSON and synthetic rows only.

@@ -1,6 +1,6 @@
 # When three adaptive energy checks multiply
 
-[Lean theorem](../../hfhss/lean/Hfhss/EnergyGame.lean) · [Sharp tiny game](../../scripts/epoch27/energy_game.py) · [Protocol](energy-fold.md)
+[Lean theorem](../../hfhss/lean/Hfhss/EnergyGame.lean) · [Protocol](energy-fold.md)
 
 For one false fixed energy table, the probability that all three independent lanes end with the correct terminal scalars is bounded by
 
@@ -28,7 +28,7 @@ The Lean proof covers this error process, tensor support and terminal scalar acc
 
 ## Tightness and controls
 
-The executable uses two tensor bits and two scalar rounds over F₇. The initial difference (1,−1,−1,1) preserves the public total. Each tensor step can repair it at r = ±1. In later rounds select u = 2 or 3 from another lane's previous error, set c = 0 and d = e/(1−u²). This gives exactly two repair points ±u while false, and keeps a repaired lane correct. Dynamic counts over every challenge tape attain the bound. The test concerns the error game, without requiring the discrepancy to arise on a particular model.
+The tiny game uses two tensor bits and two scalar rounds over F₇. The initial difference (1,−1,−1,1) preserves the public total. Each tensor step can repair it at r = ±1. In later rounds select u = 2 or 3 from another lane's previous error, set c = 0 and d = e/(1−u²). This gives exactly two repair points ±u while false, and keeps a repaired lane correct. Dynamic counts over every challenge tape attain the bound. The test concerns the error game, without requiring the discrepancy to arise on a particular model.
 
 | Challenge rule | All-lane acceptance in the tiny game |
 |---|---:|
@@ -40,5 +40,4 @@ The last control exhausts all pairs of message words for every nonzero error and
 
 ```sh
 (cd hfhss/lean && lake build Hfhss.EnergyGame)
-python3 -B scripts/epoch27/energy_game.py
 ```
