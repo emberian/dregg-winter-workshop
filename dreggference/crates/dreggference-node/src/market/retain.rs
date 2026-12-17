@@ -19,26 +19,8 @@ pub(super) fn recover(
 ) -> Result<Vec<u8>> {
     let prior = host.snapshot(terms.base)?;
     let settled = host.snapshot(terminal)?;
-    let (first, start) =
-        settled.retained_claim_since(&prior, terms.channel, terms.due < terms.reserved)?;
-    let effect = settled.retained_effect_since(&prior, terms)?;
-    let proceeds = settled
-        .leaf_commitment(first.into())
-        .ok_or("missing retained proceeds")?;
-    let refund = if terms.due < terms.reserved {
-        settled
-            .leaf_commitment((first + 1).into())
-            .ok_or("missing retained refund")?
-    } else {
-        [0; 32]
-    };
-    let note = RetainedNote {
-        prior_root: prior.current_root(),
-        first,
-        witness: super::super::compact_tree::witness_for_pool(&prior, terms.index)?,
-        commitments: [proceeds, refund],
-        envelopes: settled.published_memos()[start..].to_vec(),
-    };
+    settled.retained_claim_since(&prior, terms.channel, terms.due < terms.reserved)?;
+    let (note, effect) = opening(&prior, &settled, terms)?;
     let receipt = Receipt {
         base: terms.base,
         terminal,
@@ -52,6 +34,36 @@ pub(super) fn recover(
         receipt,
         note: &bincode::serialize(&note)?,
     })?)
+}
+
+// Also usable before publication, so the local fixture operator can
+// verify its encrypted proceeds before it signs the exact effect.
+pub(in crate::market) fn opening(
+    prior: &super::Pool,
+    settled: &super::Pool,
+    terms: RetainTerms,
+) -> Result<(RetainedNote, Word)> {
+    let effect = settled.retained_effect_since(prior, terms)?;
+    let first = prior.tree().len();
+    let start = prior.published_memos().len();
+    let proceeds = settled
+        .leaf_commitment(first.into())
+        .ok_or("missing retained proceeds")?;
+    let refund = if terms.due < terms.reserved {
+        settled
+            .leaf_commitment((first + 1).into())
+            .ok_or("missing retained refund")?
+    } else {
+        [0; 32]
+    };
+    let note = RetainedNote {
+        prior_root: prior.current_root(),
+        first,
+        witness: super::super::compact_tree::witness_for_pool(prior, terms.index)?,
+        commitments: [proceeds, refund],
+        envelopes: settled.published_memos()[start..].to_vec(),
+    };
+    Ok((note, effect))
 }
 
 pub(super) struct Authorization<'a> {
