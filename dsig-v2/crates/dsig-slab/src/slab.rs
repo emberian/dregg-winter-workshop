@@ -148,6 +148,21 @@ pub struct Deferred {
     pub claims: Vec<Claim>,
     /// The committed table, for whoever opens it.
     pub state: BinProverState,
+    /// The proof's header binding, for an opening of this table alone ([`Deferred::open`]).
+    bound: BoundStatement,
+}
+
+impl Deferred {
+    /// Open this table alone, on the transcript where [`SlabProver::defer`] left it: the opening
+    /// [`SlabProver::open`] makes, which is this after [`SlabProver::defer`].
+    pub fn open(self, t: &mut BinTranscript) -> Result<SlabOpening, BinPcsError> {
+        let start = Span::now();
+        let pcs = pcs::open_bound(&self.bound, &self.state, &self.claims, t)?;
+        if trace_enabled() {
+            trace("open", start, format_args!("{} claims", self.claims.len()));
+        }
+        Ok(SlabOpening { commitment: self.state.commitment().clone(), batch: self.batch, pcs })
+    }
 }
 
 impl SlabOpening {
@@ -356,13 +371,7 @@ impl SlabProver {
 
     /// Open every collected claim together.
     pub fn open(self, t: &mut BinTranscript) -> Result<SlabOpening, BinPcsError> {
-        let (batch, claims) = consolidate(&self.layout, self.committed_words(), &self.claims, &self.bound_claims, t)?;
-        let start = Span::now();
-        let pcs = pcs::open_bound(&self.bound, &self.state, &claims, t)?;
-        if trace_enabled() {
-            trace("open", start, format_args!("{} claims", claims.len()));
-        }
-        Ok(SlabOpening { commitment: self.state.commitment().clone(), batch, pcs })
+        self.defer(t)?.open(t)
     }
 
     /// Batch the collected claims and hand the table over unopened: the claim batch, the claims
@@ -372,7 +381,7 @@ impl SlabProver {
     pub fn defer(self, t: &mut BinTranscript) -> Result<Deferred, BinPcsError> {
         let (batch, claims) = consolidate(&self.layout, self.committed_words(), &self.claims, &self.bound_claims, t)?;
         t.align();
-        Ok(Deferred { batch, claims, state: self.state })
+        Ok(Deferred { batch, claims, state: self.state, bound: self.bound })
     }
 
     /// Open every collected claim together and also return each stage's `2^min(canopy_depth, height)`
