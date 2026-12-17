@@ -32,7 +32,7 @@ program on the runtime's memory and to the compiled ELF.
   unrelated: on Ethereum, `transfer_success_gas` (exactly `8,662 + pA + pB` gas, `pA`, `pB` 100
   or 2,100 for a warm or cold first read of each slot, so 12,862 for two cold slots, on its
   pattern of nonzero balances); on Solana, trjitt's `wethElf_runs` (at most `B` compute units
-  for `stepBound out.prog = some B`, 287 for the ELF trjitt 7dd2b66 emits). The theorems below
+  for `stepBound out.prog = some B`, 163 for the ELF trjitt d3b17aa emits; the emitter writes it beside the ELF). The theorems below
   keep Jaune's exceptional halt as a case of the EVM run.
 
 ## The refinement
