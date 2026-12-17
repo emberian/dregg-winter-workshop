@@ -100,6 +100,7 @@
 //! transcript by their digest before the first challenge, and the shapes by their widths and
 //! weights.
 
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use dsig_binfield::ext::{
@@ -946,10 +947,9 @@ impl Group {
     /// `2^log_n` rows, in the layout of [`build_tree`]: a product's column `i` is the column of
     /// powers `bases[k]^(2^i)`, each the square of the last.
     fn var_leaves(&self, bw: &[&[Vec<u64>]], bases: Vec<Vec<BinExt>>, log_n: usize) -> Vec<BinExt> {
-        let kb = self.plan.kb;
         let rows = 1usize << log_n;
         // Ones everywhere, first touched by the workers; the columns are written below.
-        let mut leaves = par::fill_vec(rows << kb, BinExt::ONE, 1 << 14, |_, _| ());
+        let mut leaves = par::fill_vec(rows * self.plan.lb, BinExt::ONE, 1 << 14, |_, _| ());
         let mut sq = vec![BinExt::ZERO; rows];
         for ((p, b), mut pw) in self.plan.prods.iter().zip(bw).zip(bases) {
             for i in 0..p.b.bits {
@@ -1106,27 +1106,20 @@ fn base_powers(a: &[Vec<u64>], la: usize, base: BinExt, rows: usize) -> Vec<BinE
     out
 }
 
-/// One column of a fixed-base tree: leaf column `col` (in the layout of [`build_tree`]) is
-/// `sel(bit `bit` of `word[x]`, constant)`.
+/// One leaf column of a fixed-base tree: `sel(bit `bit` of `word[x]`, constant)`.
 struct FixedCol<'a> {
-    col: usize,
     word: &'a [u64],
     bit: usize,
     constant: BinExt,
 }
 
-/// The leaves of a fixed-base tree of `2^k` columns over `rows` rows: the columns `cols`, ones
-/// elsewhere.
-fn fixed_leaves(rows: usize, k: usize, cols: &[FixedCol<'_>]) -> Vec<BinExt> {
-    let mut by_col = vec![usize::MAX; 1 << k];
-    for (i, c) in cols.iter().enumerate() {
-        by_col[c.col] = i;
-    }
-    par::fill_vec_aligned(rows << k, BinExt::ONE, rows, 1, |at, chunk| {
+/// The stored leaves of a fixed-base tree over `rows` rows ([`build_tree`]): column `s` is
+/// `cols[s]`, and the columns above them, ones, are not stored.
+fn fixed_leaves(rows: usize, cols: &[FixedCol<'_>]) -> Vec<BinExt> {
+    par::fill_vec_aligned(rows * cols.len(), BinExt::ONE, rows, 1, |at, chunk| {
         for (q, col) in chunk.chunks_mut(rows).enumerate() {
-            if let Some(c) = cols.get(by_col[at / rows + q]) {
-                select_column(col, c.word, c.bit, c.constant);
-            }
+            let c = &cols[at / rows + q];
+            select_column(col, c.word, c.bit, c.constant);
         }
     })
 }
@@ -1441,11 +1434,6 @@ fn dot_par(a: &[BinExt], b: &[BinExt]) -> BinExt {
     )
 }
 
-/// `a[y] * b[y]`.
-fn mul_par(a: &[BinExt], b: &[BinExt]) -> Vec<BinExt> {
-    par::fill_vec(a.len(), BinExt::ZERO, GRAIN, |off, chunk| mul_slice(&a[off..off + chunk.len()], &b[off..off + chunk.len()], chunk))
-}
-
 /// `[sum a0 b0, sum (a0 + a1)(b0 + b1)]` over the pairs of `a`, `b`.
 fn c02_par(a: &[BinExt], b: &[BinExt]) -> [BinExt; 2] {
     let n = a.len() / 2;
@@ -1470,7 +1458,7 @@ fn fold_par(src: &[BinExt], r: BinExt) -> Vec<BinExt> {
 // Product trees
 // ------------------------------------------------------------------------------------------------
 
-/// The product tree with `k` levels over `leaves`, and its roots, one per row.
+/// The product tree with `k` levels over the leaves `leaves` of `rows` rows, and its roots.
 ///
 /// A level's nodes are stored with the row in the low index bits and the leaf slot above it
 /// (leaf `s` of row `x` at `x + 2^n s`): the node above `v[y]` and `v[y + half]` is their product
@@ -1478,18 +1466,30 @@ fn fold_par(src: &[BinExt], r: BinExt) -> Vec<BinExt> {
 /// over the highest slot bit and the roots' layer over the lowest, and its sum-check binds the
 /// row variables first. A leaf point is the rows' coordinates followed by the slot's, lowest bit
 /// first (`Dsig.Spine.IntMulSound.lay`).
-fn build_tree(leaves: Vec<BinExt>, k: usize) -> (Vec<Vec<BinExt>>, Vec<BinExt>) {
+///
+/// A tree with `c` real leaf columns (the columns `c..2^k` are ones) stores only them: node `s`
+/// of a level is one exactly when `s >= c`, so a level of `2^j` slots stores its first
+/// `min(c, 2^j)` columns, and a node whose partner in the level below is one copies its other
+/// child. `leaves` holds the `c` columns.
+fn build_tree(leaves: Vec<BinExt>, k: usize, rows: usize) -> (Vec<Vec<BinExt>>, Vec<BinExt>) {
     let mut levels = Vec::with_capacity(k);
     let mut cur = leaves;
-    loop {
-        let (a, b) = cur.split_at(cur.len() / 2);
-        let next = mul_par(a, b);
+    for j in 0..k {
+        let half = rows << (k - j - 1);
+        // The nodes below `prod` have both children stored.
+        let prod = cur.len().saturating_sub(half);
+        let next = par::fill_vec(cur.len().min(half), BinExt::ZERO, GRAIN, |off, chunk| {
+            let end = off + chunk.len();
+            let m = prod.clamp(off, end);
+            if m > off {
+                mul_slice(&cur[off..m], &cur[half + off..half + m], &mut chunk[..m - off]);
+            }
+            chunk[m - off..].copy_from_slice(&cur[m..end]);
+        });
         levels.push(cur);
-        if levels.len() == k {
-            return (levels, next);
-        }
         cur = next;
     }
+    (levels, cur)
 }
 
 /// One layer of a batched tree reduction: the cubic rounds `[c0, c2, c3]` of its sum-check and
@@ -1507,14 +1507,15 @@ pub struct BatchGkrProof {
 }
 
 /// A tree's result of [`prove_batch`]: its leaf point, and its leaf level at the point's first
-/// `n` coordinates (the rows), one value per leaf slot.
+/// `n` coordinates (the rows), one value per real leaf slot (the slots above them are ones).
 struct BatchLeaf {
     point: Vec<BinExt>,
     columns: Vec<BinExt>,
 }
 
 /// One task of a round after the first of [`prove_batch`]: pairs `p0..p1` of the round, its
-/// part of the round's `eq` table and of every running tree's two folded halves.
+/// part of the round's `eq` table, and of every running tree's two folded halves the values
+/// stored in its range (a half's ones are not stored).
 struct FoldTask<'a> {
     p0: usize,
     w: &'a mut [BinExt],
@@ -1540,6 +1541,43 @@ fn round_terms(w: &[BinExt], a: &[BinExt], b: &[BinExt], with_one: bool) -> [Bin
     }
 }
 
+/// `2 GRAIN` ones: a chunk of a half past its stored values.
+static ONES: [BinExt; 2 * GRAIN] = [BinExt::ONE; 2 * GRAIN];
+
+/// Elements `e0..e1` of a half whose stored values are `v` and whose later elements are ones:
+/// `None` when all of them are ones.
+fn half_view(v: &[BinExt], e0: usize, e1: usize) -> Option<Cow<'_, [BinExt]>> {
+    if e0 >= v.len() {
+        None
+    } else if e1 <= v.len() {
+        Some(Cow::Borrowed(&v[e0..e1]))
+    } else {
+        let mut own = v[e0..].to_vec();
+        own.resize(e1 - e0, BinExt::ONE);
+        Some(Cow::Owned(own))
+    }
+}
+
+/// [`round_terms`] over pairs whose halves are `a` and `b`, `None` for ones. Where both are
+/// ones a pair adds `w (1, 1, 0)`; `w_sum` keeps the sum of `w` once computed.
+fn view_terms(w: &[BinExt], a: Option<&[BinExt]>, b: Option<&[BinExt]>, with_one: bool, w_sum: &mut Option<BinExt>) -> [BinExt; 3] {
+    match (a, b) {
+        (None, None) => {
+            let s = *w_sum.get_or_insert_with(|| w.iter().fold(BinExt::ZERO, |acc, &x| acc ^ x));
+            [s, if with_one { s } else { BinExt::ZERO }, BinExt::ZERO]
+        }
+        (a, b) => {
+            let ones = &ONES[..2 * w.len()];
+            round_terms(w, a.unwrap_or(ones), b.unwrap_or(ones), with_one)
+        }
+    }
+}
+
+/// Value `i` of a half whose stored values are `v`: one past them.
+fn half_get(v: &[BinExt], i: usize) -> BinExt {
+    v.get(i).copied().unwrap_or(BinExt::ONE)
+}
+
 fn add3(p: [BinExt; 3], q: [BinExt; 3]) -> [BinExt; 3] {
     [p[0] ^ q[0], p[1] ^ q[1], p[2] ^ q[2]]
 }
@@ -1549,8 +1587,8 @@ fn scale3(s: BinExt, p: [BinExt; 3]) -> [BinExt; 3] {
 }
 
 /// Reduce claims on the roots of several product trees at one point to a claim on each tree's
-/// leaves. `trees[t]` holds tree `t`'s levels, leaves first, then one buffer the length of its
-/// roots; its depth is one less than their number. The trees run over the rows of `point`;
+/// leaves. `trees[t]` holds tree `t`'s levels as [`build_tree`] stores them, leaves first, then
+/// its roots; its depth is one less than their number. The trees run over the rows of `point`;
 /// layer `l`, counted from the roots, runs over the trees deeper than `l`: a challenge `beta`, one
 /// sum-check of `sum_y eq(point, y) sum_t beta^t a_t[y] b_t[y]` over the layer's two halves `a_t`,
 /// `b_t`, sent as cubics `[c0, c2, c3]`, then every such tree's two child evaluations and one line
@@ -1564,10 +1602,12 @@ fn scale3(s: BinExt, p: [BinExt; 3]) -> [BinExt; 3] {
 ///
 /// Every round is one dispatch over all running trees. A round after the first folds the halves
 /// with the previous round's challenge and sums its own terms over the folded pairs in the same
-/// pass. The folded halves take no new memory: they alternate between the layer's level and the
-/// level of the layer before (the roots' buffer for the first layer), which nothing reads again.
-/// So `trees` is overwritten; what a caller needs of the leaves comes back as
-/// [`BatchLeaf::columns`].
+/// pass. A half is stored as its values up to the first of its trailing ones (a level's padding
+/// slots, then what they fold to: two ones fold to one), so a round's stored values are half
+/// its predecessor's, rounded up; a pair of ones in both halves adds only its `eq` weight. The
+/// folded halves take no new memory: they alternate between the layer's level and the level of
+/// the layer before (the roots for the first layer), which nothing reads again. So `trees` is
+/// overwritten; what a caller needs of the leaves comes back as [`BatchLeaf::columns`].
 fn prove_batch(
     trees: &mut [Vec<Vec<BinExt>>],
     mut point: Vec<BinExt>,
@@ -1578,6 +1618,8 @@ fn prove_batch(
 ) -> (BatchGkrProof, Vec<BatchLeaf>) {
     let n = point.len();
     let depths: Vec<usize> = trees.iter().map(|t| t.len() - 1).collect();
+    // Each level's stored values, before the reduction reuses its buffer.
+    let stored: Vec<Vec<usize>> = trees.iter().map(|t| t.iter().map(Vec::len).collect()).collect();
     let depth = depths.iter().copied().max().unwrap_or(0);
     let mut claims = claims.to_vec();
     let mut leaves: Vec<Option<BatchLeaf>> = (0..trees.len()).map(|_| None).collect();
@@ -1592,15 +1634,22 @@ fn prove_batch(
         let d = point.len();
         // Level `cur(t)` of tree `t` is this layer's; `cur(t) + 1` is the previous layer's.
         let cur = |t: usize| depths[t] - 1 - l;
-        // The arrays after round `j` (`j < d`) live in the level for even `j`, else in the
-        // previous one: two halves of `2^(d - j)` values each.
+        // The halves after round `j` (`j < d`) live in the level for even `j`, else in the
+        // previous one: the first half's stored values, then the second's.
         let buf = |j: usize| usize::from(j % 2 == 1);
-        debug_assert!(active.iter().all(|&t| trees[t][cur(t)].len() == 2 << d && trees[t][cur(t) + 1].len() == 1 << d));
         let at_leaves = |t: usize| depths[t] == l + 1;
+        // Per running tree, the stored values of its two halves after the current round.
+        let mut reals: Vec<(usize, usize)> = active
+            .iter()
+            .map(|&t| {
+                let s = stored[t][cur(t)];
+                (s.min(1 << d), s - s.min(1 << d))
+            })
+            .collect();
         if n == 0 {
             for &t in &active {
                 if at_leaves(t) {
-                    leaf_columns[t] = trees[t][cur(t)].clone();
+                    leaf_columns[t] = trees[t][cur(t)][..stored[t][cur(t)]].to_vec();
                 }
             }
         }
@@ -1615,8 +1664,9 @@ fn prove_batch(
             let [t0, x1, t2] = if j == 0 {
                 let halves: Vec<(&[BinExt], &[BinExt], BinExt)> = active
                     .iter()
-                    .map(|&t| {
-                        let (a, b) = trees[t][cur(t)].split_at(1 << d);
+                    .zip(&reals)
+                    .map(|(&t, &(ra, rb))| {
+                        let (a, b) = trees[t][cur(t)][..ra + rb].split_at(ra);
                         (a, b, pows[t])
                     })
                     .collect();
@@ -1627,8 +1677,10 @@ fn prove_batch(
                     || [BinExt::ZERO; 3],
                     |acc, c| {
                         let (lo, hi) = (c * GRAIN, ((c + 1) * GRAIN).min(pairs));
+                        let mut w_sum = None;
                         halves.iter().fold(acc, |acc, &(a, b, p)| {
-                            add3(acc, scale3(p, round_terms(&w[lo..hi], &a[2 * lo..2 * hi], &b[2 * lo..2 * hi], with_one)))
+                            let (va, vb) = (half_view(a, 2 * lo, 2 * hi), half_view(b, 2 * lo, 2 * hi));
+                            add3(acc, scale3(p, view_terms(&w[lo..hi], va.as_deref(), vb.as_deref(), with_one, &mut w_sum)))
                         })
                     },
                     add3,
@@ -1645,29 +1697,52 @@ fn prove_batch(
                     w_rest = rest;
                     tasks.push(FoldTask { p0, w, halves: Vec::with_capacity(active.len()), terms: [BinExt::ZERO; 3] });
                 }
-                // Per running tree, the halves after round `j - 1` and their weight.
+                // Per running tree, the stored halves after round `j - 1` and its weight.
                 let mut srcs: Vec<(&[BinExt], &[BinExt], BinExt)> = Vec::with_capacity(active.len());
+                let mut i = 0;
                 for (t, tree) in trees.iter_mut().enumerate() {
                     if depths[t] <= l {
                         continue;
                     }
+                    let (ra, rb) = reals[i];
+                    let (na, nb) = (ra.div_ceil(2), rb.div_ceil(2));
+                    reals[i] = (na, nb);
+                    i += 1;
                     let (lo, hi) = tree.split_at_mut(cur(t) + 1);
                     let (level, prev) = (&mut lo[cur(t)], &mut hi[0]);
-                    let (src, dst): (&[BinExt], &mut [BinExt]) = if buf(j) == 1 { (level, prev) } else { (prev, level) };
-                    let (sa, rest) = src.split_at(2 << (d - j));
-                    srcs.push((sa, &rest[..2 << (d - j)], pows[t]));
-                    let (da, rest) = dst.split_at_mut(1 << (d - j));
-                    let (mut da, mut db) = (da, &mut rest[..1 << (d - j)]);
+                    let (src, dst) = if buf(j) == 1 { (level, prev) } else { (prev, level) };
+                    if dst.len() < na + nb {
+                        dst.resize(na + nb, BinExt::ONE);
+                    }
+                    let (sa, sb) = src[..ra + rb].split_at(ra);
+                    srcs.push((sa, sb, pows[t]));
+                    let (mut da, rest) = dst[..na + nb].split_at_mut(na);
+                    let mut db = rest;
                     for (task, &(p0, p1)) in tasks.iter_mut().zip(&ranges) {
-                        let (a, ra) = core::mem::take(&mut da).split_at_mut(2 * (p1 - p0));
-                        let (b, rb) = core::mem::take(&mut db).split_at_mut(2 * (p1 - p0));
-                        (da, db) = (ra, rb);
+                        let (a, ra_rest) = core::mem::take(&mut da).split_at_mut((2 * p1).min(na) - (2 * p0).min(na));
+                        let (b, rb_rest) = core::mem::take(&mut db).split_at_mut((2 * p1).min(nb) - (2 * p0).min(nb));
+                        (da, db) = (ra_rest, rb_rest);
                         task.halves.push((a, b));
                     }
                 }
+                // Fold the stored values of `src` at elements `e0..e1` into `dst` (which starts at
+                // element `base`); a last odd value pairs with a one.
+                let fold_half = |src: &[BinExt], dst: &mut [BinExt], base: usize, e0: usize, e1: usize| {
+                    let end = e1.min(base + dst.len());
+                    let full = end.min(src.len() / 2);
+                    if full > e0 {
+                        fold_slice(&src[2 * e0..2 * full], r, &mut dst[e0 - base..full - base]);
+                    }
+                    let odd = src.len() / 2;
+                    if src.len() % 2 == 1 && odd >= e0 && odd < end {
+                        let x = src[2 * odd];
+                        dst[odd - base] = x ^ (r * (x ^ BinExt::ONE));
+                    }
+                };
                 par::for_each_chunk_mut(&mut tasks, 1, |_, part| {
                     for task in part {
                         let len = task.w.len();
+                        let base = 2 * task.p0;
                         let mut terms = [BinExt::ZERO; 3];
                         for s0 in (0..len).step_by(GRAIN) {
                             let s1 = (s0 + GRAIN).min(len);
@@ -1676,11 +1751,12 @@ fn prove_batch(
                                 *slot = w_src[2 * (g0 + s)] ^ w_src[2 * (g0 + s) + 1];
                             }
                             let w = &task.w[s0..s1];
+                            let mut w_sum = None;
                             for ((a, b), &(sa, sb, p)) in task.halves.iter_mut().zip(&srcs) {
-                                let (a, b) = (&mut a[2 * s0..2 * s1], &mut b[2 * s0..2 * s1]);
-                                fold_slice(&sa[4 * g0..4 * g1], r, a);
-                                fold_slice(&sb[4 * g0..4 * g1], r, b);
-                                terms = add3(terms, scale3(p, round_terms(w, a, b, with_one)));
+                                fold_half(sa, a, base, 2 * g0, 2 * g1);
+                                fold_half(sb, b, base, 2 * g0, 2 * g1);
+                                let (va, vb) = (half_view(a, 2 * s0, 2 * s1), half_view(b, 2 * s0, 2 * s1));
+                                terms = add3(terms, scale3(p, view_terms(w, va.as_deref(), vb.as_deref(), with_one, &mut w_sum)));
                             }
                         }
                         task.terms = terms;
@@ -1701,22 +1777,26 @@ fn prove_batch(
             // A tree at its leaves: its halves after the `n` row rounds, written by round `n`, are
             // its columns at the rows' point.
             if j == n && n >= 1 {
-                for &t in &active {
+                for (&t, &(ra, rb)) in active.iter().zip(&reals) {
                     if at_leaves(t) {
-                        let len = 2 << (d - n);
-                        leaf_columns[t] = trees[t][cur(t) + buf(n)][..len].to_vec();
+                        leaf_columns[t] = trees[t][cur(t) + buf(n)][..ra + rb].to_vec();
                     }
                 }
             }
         }
         // The children: the halves after the last round folded with its challenge.
         let mut children = Vec::with_capacity(2 * active.len());
-        for &t in &active {
+        for (&t, &(ra, rb)) in active.iter().zip(&reals) {
             let (c0, c1) = if d == 0 {
-                (trees[t][cur(t)][0], trees[t][cur(t)][1])
+                let x = &trees[t][cur(t)][..ra + rb];
+                (half_get(&x[..ra], 0), half_get(&x[ra..], 0))
             } else {
-                let (x, r) = (&trees[t][cur(t) + buf(d - 1)], y_star[d - 1]);
-                (x[0] ^ (r * (x[0] ^ x[1])), x[2] ^ (r * (x[2] ^ x[3])))
+                let (x, r) = (&trees[t][cur(t) + buf(d - 1)][..ra + rb], y_star[d - 1]);
+                let fold = |v: &[BinExt]| {
+                    let (v0, v1) = (half_get(v, 0), half_get(v, 1));
+                    v0 ^ (r * (v0 ^ v1))
+                };
+                (fold(&x[..ra]), fold(&x[ra..]))
             };
             children.extend([c0, c1]);
             if at_leaves(t) && n == d {
@@ -2176,9 +2256,9 @@ impl Coprocessor for IntMulCo {
             for (p, pp) in grp.plan.prods.iter().enumerate() {
                 let aw = &opnd[r0 + 2 * p];
                 let a_cols: Vec<FixedCol<'_>> = (0..pp.a.bits)
-                    .map(|s| FixedCol { col: s, word: &aw[s / 64], bit: s % 64, constant: base_consts[p][s] })
+                    .map(|s| FixedCol { word: &aw[s / 64], bit: s % 64, constant: base_consts[p][s] })
                     .collect();
-                let (levels, root) = build_tree(fixed_leaves(rows, pp.ka, &a_cols), pp.ka);
+                let (levels, root) = build_tree(fixed_leaves(rows, &a_cols), pp.ka, rows);
                 base_trees.push(levels);
                 abar.push(root);
             }
@@ -2193,10 +2273,10 @@ impl Coprocessor for IntMulCo {
                 .flat_map(|(j, l)| {
                     let cw = &opnd[lin0 + j];
                     let consts = &lin_consts[j];
-                    (0..l.run.bits).map(move |s| FixedCol { col: l.leaf + s, word: &cw[s / 64], bit: s % 64, constant: consts[s] })
+                    (0..l.run.bits).map(move |s| FixedCol { word: &cw[s / 64], bit: s % 64, constant: consts[s] })
                 })
                 .collect();
-            let (mut c_levels, c_root) = build_tree(fixed_leaves(rows, kc, &c_cols), kc);
+            let (mut c_levels, c_root) = build_tree(fixed_leaves(rows, &c_cols), kc, rows);
             c_levels.push(c_root);
             let bases: Vec<Vec<BinExt>> = grp
                 .plan
@@ -2207,7 +2287,7 @@ impl Coprocessor for IntMulCo {
                 .map(|(p, (pp, sh))| base_powers(&opnd[r0 + 2 * p], pp.a.bits, pow_weight(&sh.weight), rows))
                 .collect();
             let bw: Vec<&[Vec<u64>]> = (0..grp.plan.prods.len()).map(|p| opnd[r0 + 2 * p + 1].as_slice()).collect();
-            let (v_levels, v_root) = build_tree(grp.var_leaves(&bw, bases, n), grp.plan.kb);
+            let (v_levels, v_root) = build_tree(grp.var_leaves(&bw, bases, n), grp.plan.kb, rows);
             roots_trees.push(v_levels);
             roots_trees.push(c_levels);
             v_roots.push(v_root);
