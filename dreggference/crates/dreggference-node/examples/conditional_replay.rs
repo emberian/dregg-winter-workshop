@@ -2,30 +2,21 @@
 //! The mandate is authenticated by its caller and must pin `request_sha256`
 //! before dispatch. This program establishes only the requested ciphertext
 //! service and independently replays the arithmetic with the pinned model.
-use dark_pouw::stream_reinspire::{
-    KskUpload, PackedStreamBatchQuery, PackedStreamResponse, default_packed_block_cols,
-    ksk_upload_dispute58_root,
-};
+#[path = "conditional/request.rs"]
+mod request;
+use dark_pouw::stream_reinspire::{default_packed_block_cols, PackedStreamResponse};
 use dreggference_node::{
     inference::SecurityTier,
-    paid_service::{PaidModel, config},
+    paid_service::{config, PaidModel},
     slot_clock::SlotClock,
     stream_dispute::replay_packed_capture,
     verified_receipt::{ReceiptExpectation, VerifiedReceipt},
-    worker_ed448::{WorkerQueryAuth, WorkerStreamReceipt},
+    worker_ed448::WorkerStreamReceipt,
 };
+use request::{hex, pin, raw_hex, read, request, signed_inputs, Capture};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::{fs::File, io::Read, path::Path};
-
-const DOMAIN: &[u8] = b"DWW/R1/REQUEST/v1";
-
-#[derive(Deserialize)]
-struct Capture {
-    qauth_wire_hex: String,
-    query_wire_hex: String,
-    ksk_wire_hex: String,
-}
+use std::path::Path;
 
 #[derive(Deserialize)]
 struct Reply {
@@ -52,77 +43,6 @@ struct Pins {
     crs_seed: String,
 }
 
-fn raw_hex(s: &str, maximum: usize) -> Result<Vec<u8>, String> {
-    if s.len() > maximum * 2 || s.len() % 2 != 0 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("invalid or oversized hex".into());
-    }
-    s.as_bytes()
-        .chunks_exact(2)
-        .map(|pair| {
-            let pair = std::str::from_utf8(pair).map_err(|_| "invalid hex")?;
-            u8::from_str_radix(pair, 16).map_err(|_| "invalid hex".into())
-        })
-        .collect()
-}
-
-fn pin<const N: usize>(s: &str) -> Result<[u8; N], String> {
-    raw_hex(s, N)?
-        .try_into()
-        .map_err(|_| format!("expected {N}-byte pin"))
-}
-
-fn read<T: serde::de::DeserializeOwned>(path: &Path, limit: u64) -> Result<T, String> {
-    let mut bytes = Vec::new();
-    let file = File::open(path).map_err(|e| e.to_string())?;
-    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
-        return Err("expected a regular file".into());
-    }
-    file.take(limit + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > limit {
-        return Err("oversized input".into());
-    }
-    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
-}
-
-fn hex(b: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut s = String::with_capacity(b.len() * 2);
-    for x in b {
-        write!(s, "{x:02x}").expect("String write");
-    }
-    s
-}
-
-fn request(
-    c: &Capture,
-) -> Result<([u8; 32], WorkerQueryAuth, PackedStreamBatchQuery, Vec<u8>), String> {
-    let qa = raw_hex(&c.qauth_wire_hex, 291)?;
-    let q = raw_hex(&c.query_wire_hex, 1 << 20)?;
-    let kb = raw_hex(&c.ksk_wire_hex, 1 << 20)?;
-    let auth = WorkerQueryAuth::from_bytes(&qa).ok_or("invalid QAUTH")?;
-    if !auth.verify() || qa != auth.to_bytes() {
-        return Err("unsigned or noncanonical QAUTH".into());
-    }
-    let query = PackedStreamBatchQuery::from_bytes(&q).ok_or("invalid packed request")?;
-    if query.to_bytes() != q {
-        return Err("noncanonical packed request".into());
-    }
-    let mut identity = Sha256::new();
-    identity.update(DOMAIN);
-    for part in [&qa, &q, &kb] {
-        identity.update(
-            u32::try_from(part.len())
-                .map_err(|_| "oversized request field")?
-                .to_le_bytes(),
-        );
-        identity.update(part);
-    }
-    let h: [u8; 32] = identity.finalize().into();
-    Ok((h, auth, query, kb))
-}
-
 fn verify(c: Capture, reply: Reply, p: Pins, gguf: &Path) -> Result<serde_json::Value, String> {
     let (request_hash, auth, query, kb) = request(&c)?;
     if request_hash != pin::<32>(&p.request_sha256)? {
@@ -147,16 +67,7 @@ fn verify(c: Capture, reply: Reply, p: Pins, gguf: &Path) -> Result<serde_json::
         return Err("wrong CRS".into());
     }
     let params = SecurityTier::Everyday80.stream_profile().params();
-    let ksk = KskUpload::from_bytes(&kb, &params).ok_or("invalid packed KSK")?;
-    if ksk.to_bytes(&params) != kb
-        || query.dispute58_query_root() != Some(auth.query_root)
-        || ksk_upload_dispute58_root(std::slice::from_ref(&ksk)) != Some(auth.ksk_root)
-        || query.packed_rows != 1
-        || query.layer != u64::from(p.matrix_idx)
-        || query.ring_n != params.n
-    {
-        return Err("input differs from signed R1 roots".into());
-    }
+    let ksk = signed_inputs(&auth, &query, &kb, p.matrix_idx)?;
     let response_bytes = raw_hex(&reply.response_wire_hex, 4 << 20)?;
     let response =
         PackedStreamResponse::from_bytes(&response_bytes).ok_or("invalid packed answer")?;

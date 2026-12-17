@@ -4,24 +4,16 @@
 //! settlement system must redeem the resulting asset delta.
 use dreggference_node::receipt_pq::ReceiptPqKey;
 use dreggference_wire::{pq_receipt::PqAttestation, receipt::WorkerStreamReceiptBody as Body};
-use dsig_binfield::BinZkProfile;
+#[path = "../examples/conditional/bushel.rs"]
+mod bushel;
+use bushel::*;
 use panzk_zkvm::{
     agent_continuation::{
-        verify_resume, ActionBounds, AgentPendingForm, ResumeAction, ToolCallSpec, ToolEvidence,
-        ToolFill, UmemBoundary,
+        verify_resume, AgentPendingForm, ResumeAction, ToolCallSpec, ToolEvidence, ToolFill,
     },
-    bushel_host::{
-        agent_open_message, cap_turn_message, table_digest, AnchorView, AssetDelta, AuthGrant,
-        BushelHost, CallAuthority, CallEvidence, CapTable, CapTurn, CertGrade, Digest50,
-        FloorChecker, GrantScope, HostOp, MetaState, OrderingDomain, SignedCall, META_BUSHEL_ID,
-    },
-    co_receipt::HolePredicate,
+    bushel_host::{cap_turn_message, AnchorView, AssetDelta, CapTurn, MetaState},
     prefix_umem::BitPrefix,
-    residual_membrane::{
-        canonical_dark_fba_clearing_spec, capture_membrane, prove_membrane_fill_with_mode,
-        MembraneFillProof, MembraneFillStatement,
-    },
-    spined::{Mldsa44Keyring, MLDSA44_AUTH_CONTEXT},
+    residual_membrane::{prove_membrane_fill_with_mode, MembraneFillProof},
 };
 use rand_core::{OsRng, RngCore};
 use serde_json::Value;
@@ -33,12 +25,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-const CLASS: u64 = 9;
-const OWNER: u64 = 101;
-const CHECKER: u64 = 202;
-const ASSET: u64 = 0xA55E_0001;
 const PRICE: u64 = 2;
-const TARGET: (u64, u64) = (CLASS, 1);
 const CHILD: &str = "DWW_R1_CHARGE_CHILD";
 const STAGE: &str = "DWW_R1_CHARGE_STAGE";
 const TRUSTED: &str = "DWW_R1_CHARGE_TRUSTED";
@@ -48,15 +35,6 @@ const TRUSTED: &str = "DWW_R1_CHARGE_TRUSTED";
 fn trusted() -> PathBuf {
     env::var_os(TRUSTED).unwrap().into()
 }
-
-#[derive(Clone)]
-struct Fixture;
-impl FloorChecker for Fixture {
-    fn check(&self, vk: &Digest50, floor: &Digest50, cert: &[u8]) -> bool {
-        *vk == table_digest(&[]) && *floor == [3; 50] && cert == floor
-    }
-}
-type Host = BushelHost<Mldsa44Keyring, Fixture>;
 
 fn read<const N: usize>(root: &Path, name: &str) -> [u8; N] {
     fs::read(root.join(name))
@@ -73,41 +51,11 @@ fn bytes<const N: usize>(value: &Value) -> [u8; N] {
 
 fn base() -> (Host, MetaState) {
     let dir = &trusted();
-    let mut keys = Mldsa44Keyring::new();
-    keys.enroll(OWNER, read(dir, "owner.pk"));
-    keys.enroll(CHECKER, read(dir, "checker.pk"));
-    let meta = MetaState {
-        vk: table_digest(&[]),
-        floor_spec: [3; 50],
-        controller: OWNER,
-        default_domain: Some(OrderingDomain::LocalPeer),
-        min_conservation_grade: CertGrade::ImmediateZk,
-        transfer_hook: None,
-        method_table: vec![],
-        layout: [1; 50],
-        layout_epoch: 0,
-        ratchet_min_drop: None,
-        current_measure: 0,
-    };
-    let mut host = Host::new(
-        keys,
-        Fixture,
-        meta.clone(),
-        AnchorView {
-            root_era: 1,
-            now_era: 1,
-        },
+    installation(
+        read(dir, "owner.pk"),
+        read(dir, "checker.pk"),
+        read(dir, "domain"),
     )
-    .with_zk_profile(BinZkProfile::Everyday80)
-    .with_host_id(read(dir, "domain"));
-    assert!(host.bind_pay_vaults(*host.host_id()));
-    (host, meta)
-}
-
-fn tag(key: &ReceiptPqKey, host: &Host, message: &Digest50) -> Vec<u8> {
-    key.sign_message(&host.signing_message(message), MLDSA44_AUTH_CONTEXT)
-        .unwrap()
-        .to_vec()
 }
 
 fn checkpoint(host: &Host, dir: &Path, name: &str) {
@@ -131,27 +79,10 @@ fn cold(dir: &Path, name: &str) -> Host {
     .unwrap()
 }
 
-fn holes(price: u64, form: &AgentPendingForm) -> [u64; 10] {
-    let ToolCallSpec::ModelReceipt { channel: id, .. } = &form.spec else {
-        unreachable!()
-    };
-    let mut h = [0; 10];
-    h[..3].copy_from_slice(&[price, 1, 1]);
-    for (dst, chunk) in h[3..].iter_mut().zip(id.chunks_exact(8)) {
-        *dst = u64::from_le_bytes(chunk.try_into().unwrap());
-    }
-    h
-}
-
 fn action(dir: &Path, form: &AgentPendingForm, price: u64) -> ResumeAction {
     let proof = fs::read(dir.join(format!("proof-{price}"))).unwrap();
     ResumeAction {
-        fill_stmt: MembraneFillStatement {
-            vk_digest: form.membrane_vk.as_ref().unwrap().vk_digest,
-            c_membrane: form.pre_boundary.c_membrane,
-            counterparty_holes: holes(price, form).to_vec(),
-            outputs: vec![1, price],
-        },
+        fill_stmt: statement(form, price),
         fill_proof: MembraneFillProof::from_wire_bytes(&proof).unwrap(),
         cap_handoff: None,
     }
@@ -163,43 +94,6 @@ fn approve(dir: &Path) {
     let owner = ReceiptPqKey::from_xi(&seed);
     fs::write(trusted().join("owner.pk"), owner.pk()).unwrap();
     let (mut host, meta) = base();
-    let mut register = SignedCall {
-        caller: OWNER,
-        root: OWNER,
-        authority: CallAuthority::Chain(vec![]),
-        evidence: CallEvidence::default(),
-        bushel_id: META_BUSHEL_ID,
-        instance_id: CLASS,
-        seq: 0,
-        op: HostOp::Register {
-            genesis: meta,
-            cert: vec![3; 50],
-        },
-        tag: vec![],
-    };
-    register.tag = tag(&owner, &host, &register.message());
-    assert!(host
-        .register_bushel(&register)
-        .unwrap()
-        .accepted()
-        .is_some());
-    let grant = AuthGrant {
-        root: 77,
-        holder: OWNER,
-        scope: GrantScope::Object(7, 1),
-        ops_mask: 1,
-        offset: 0,
-        cap: 4,
-        expiry_era: 10,
-        caveats: vec![],
-    };
-    assert!(host.install_cap_genesis(CapTable::genesis(&[(OWNER, 0, grant)]).unwrap()));
-    let (tables, spec) = canonical_dark_fba_clearing_spec();
-    let cap = capture_membrane(&tables, &spec, &[256], &[0, 5], [1, 7, 8, 9]).unwrap();
-    let pre = UmemBoundary::genesis(cap.c_membrane);
-    let open = tag(&owner, &host, &agent_open_message(OWNER, CLASS, 1, &pre));
-    host.open_agent_instance(OWNER, CLASS, 1, pre.clone(), &open)
-        .unwrap();
     let pins = fs::read(dir.join("pins.json")).unwrap();
     let p: Value = serde_json::from_slice(&pins).unwrap();
     let input: Value =
@@ -207,39 +101,19 @@ fn approve(dir: &Path) {
     let qauth = bytes::<291>(&input["qauth_wire_hex"]);
     let request = bytes::<32>(&p["request_sha256"]);
     assert_eq!(p["seq"], 24);
-    let form = AgentPendingForm {
-        owner: OWNER,
-        bushel_id: CLASS,
-        instance_id: 1,
-        pre_boundary: pre,
-        tool_use_id: [request.as_slice(), Sha256::digest(&pins).as_slice()].concat(),
-        spec: ToolCallSpec::ModelReceipt {
+    let (form, id, cap) = open_purchase(
+        &mut host,
+        meta,
+        &owner,
+        [request.as_slice(), Sha256::digest(&pins).as_slice()].concat(),
+        ToolCallSpec::ModelReceipt {
             channel: bytes(&p["channel"]),
             model_id: 1,
             seq: 24,
             query_root: qauth[40..72].try_into().unwrap(),
             mldsa44_pk_hash: bytes(&p["mldsa44_pin"]),
         },
-        result_cell: BitPrefix::from_bits([true, false, true]),
-        membrane_vk: Some(cap.vk_residual.clone()),
-        hole_predicate: HolePredicate {
-            port_amount_hole_idx: None,
-            ..Default::default()
-        },
-        bounds: Some(ActionBounds {
-            cap_slot: 0,
-            target: (7, 1),
-            op_bit: 0,
-            asset: ASSET,
-            max_spend: 4,
-        }),
-        expiry_era: Some(5),
-        parent: None,
-        profile: host.zk_profile(),
-        mode: host.zk_pcs_mode(),
-    };
-    let suspension = tag(&owner, &host, &form.digest());
-    let id = host.suspend_agent_turn(&form, &suspension).unwrap();
+    );
     fs::write(dir.join("id"), id).unwrap();
     // A separate, receipt-only sibling shares this grant. The owner's
     // quote for that cell must not apply to the arithmetic service.
