@@ -8,7 +8,7 @@
 //! shifts masked per half, and [`LANES`] groups run side by side in arrays the compiler keeps in
 //! vector registers. The program is compiled once ([`Rows::new`]) into flat instructions with
 //! the shift masks and the committed places of the slot words precomputed. It computes exactly
-//! the `A` and `B` words of [`ArxProgram::operands`] (Lean `linOps`), which stays the reference
+//! the `A`, `B` and `C` words of [`ArxProgram::operands`] (Lean `linOps`), which stays the reference
 //! the tests compare it with. [`Rows::run`] runs the program forward the same way, additions
 //! per half included, and writes the honest slots ([`ArxProgram::slot`], Lean `Prog.advice`)
 //! straight into the sub-slot segments.
@@ -74,6 +74,7 @@ pub(super) struct Rows {
 pub(super) struct Scratch {
     regs: Vec<Lane>,
     adv: Vec<Lane>,
+    outs: Vec<Lane>,
 }
 
 impl Rows {
@@ -176,19 +177,20 @@ impl Rows {
     }
 
     pub(super) fn scratch(&self) -> Scratch {
-        Scratch { regs: vec![ZERO; self.inputs + self.ins.len()], adv: vec![ZERO; self.advice] }
+        Scratch { regs: vec![ZERO; self.inputs + self.ins.len()], adv: vec![ZERO; self.advice], outs: vec![ZERO; self.outputs.len()] }
     }
 
-    /// The `A` and `B` rows of the `n <= LANES` groups `g0..g0 + n` of a part whose sub-slots are
-    /// `seg_a`, `seg_b`: row `k` of group `g0 + l` at `a[l * kp + k]`, `b[l * kp + k]`. Rows of a
-    /// constraint without `A`, `B` (products, copies, outputs, padding) are left as they are.
-    pub(super) fn eval(&self, seg_a: &[u64], seg_b: &[u64], g0: usize, n: usize, kp: usize, s: &mut Scratch, a: &mut [u64], b: &mut [u64]) {
-        debug_assert!(n <= LANES && a.len() >= n * kp && b.len() >= n * kp);
+    /// The `A`, `B`, `C` words of the `n <= LANES` groups `g0..g0 + n` of a part whose sub-slots
+    /// are `seg_a`, `seg_b`: constraint `k` of group `g0 + l` at `[l * kp + k]` of `abc`. Words of a
+    /// side a constraint does not have (and of padding) are left as they are.
+    pub(super) fn eval(&self, seg_a: &[u64], seg_b: &[u64], g0: usize, n: usize, kp: usize, s: &mut Scratch, abc: [&mut [u64]; 3]) {
+        let [a, b, c] = abc;
+        debug_assert!(n <= LANES && a.len() >= n * kp && b.len() >= n * kp && c.len() >= n * kp);
         let w = self.width;
         let per = 64 / w;
         let lo = mask(w);
         // The slot words of the groups, as row words.
-        for (k, pl) in self.places[..self.inputs + self.advice].iter().enumerate() {
+        for (k, pl) in self.places.iter().enumerate() {
             let mut v = ZERO;
             for (l, x) in v.iter_mut().enumerate().take(n) {
                 for h in 0..per {
@@ -199,8 +201,10 @@ impl Rows {
             }
             if k < self.inputs {
                 s.regs[k] = v;
-            } else {
+            } else if k < self.inputs + self.advice {
                 s.adv[k - self.inputs] = v;
+            } else {
+                s.outs[k - self.inputs - self.advice] = v;
             }
         }
         let shl1 = self.shl1;
@@ -211,10 +215,13 @@ impl Rows {
             }
             out
         };
-        let mut put = |at: u32, x: &Lane, y: &Lane| {
+        let mut put = |at: u32, x: Option<(&Lane, &Lane)>, z: &Lane| {
             for l in 0..n {
-                a[l * kp + at as usize] = x[l];
-                b[l * kp + at as usize] = y[l];
+                if let Some((x, y)) = x {
+                    a[l * kp + at as usize] = x[l];
+                    b[l * kp + at as usize] = y[l];
+                }
+                c[l * kp + at as usize] = z[l];
             }
         };
         for (op, ins) in self.ins.iter().enumerate() {
@@ -223,27 +230,23 @@ impl Rows {
             let (done, rest) = s.regs.split_at_mut(r);
             let out = &mut rest[0];
             match *ins {
-                Ins::Add(i, j) => {
-                    let (x, y, c) = (&done[i as usize], &done[j as usize], carry(&s.adv[at as usize]));
-                    let mut xa = ZERO;
-                    let mut yb = ZERO;
+                Ins::Add(i, _) | Ins::AddC(i, _) => {
+                    // `j` is a register, or for `addc` the constant's half stands in its place.
+                    let adv = &s.adv[at as usize];
+                    let (x, l1) = (&done[i as usize], carry(adv));
+                    let y: Lane = match *ins {
+                        Ins::Add(_, j) => done[j as usize],
+                        Ins::AddC(_, k) => [k; LANES],
+                        _ => unreachable!(),
+                    };
+                    let (mut xa, mut yb, mut zc) = (ZERO, ZERO, ZERO);
                     for l in 0..LANES {
-                        xa[l] = x[l] ^ c[l];
-                        yb[l] = y[l] ^ c[l];
+                        xa[l] = x[l] ^ l1[l];
+                        yb[l] = y[l] ^ l1[l];
+                        zc[l] = adv[l] ^ l1[l];
                         out[l] = xa[l] ^ y[l];
                     }
-                    put(at, &xa, &yb);
-                }
-                Ins::AddC(i, k) => {
-                    let (x, c) = (&done[i as usize], carry(&s.adv[at as usize]));
-                    let mut xa = ZERO;
-                    let mut yb = ZERO;
-                    for l in 0..LANES {
-                        xa[l] = x[l] ^ c[l];
-                        yb[l] = k ^ c[l];
-                        out[l] = xa[l] ^ k;
-                    }
-                    put(at, &xa, &yb);
+                    put(at, Some((&xa, &yb)), &zc);
                 }
                 Ins::Lin(k, from, to) => *out = self.lin(k, from, to, done),
                 Ins::AndX(i, j, k) => {
@@ -251,9 +254,26 @@ impl Rows {
                     for l in 0..LANES {
                         out[l] = z[l] ^ kk[l];
                     }
-                    put(at, &done[i as usize], &done[j as usize]);
+                    put(at, Some((&done[i as usize], &done[j as usize])), z);
                 }
-                Ins::Mul(..) | Ins::MulHi(..) | Ins::Copy(..) => *out = s.adv[at as usize],
+                Ins::Copy(i) => {
+                    let (z, x) = (&s.adv[at as usize], &done[i as usize]);
+                    let mut zc = ZERO;
+                    for l in 0..LANES {
+                        zc[l] = z[l] ^ x[l];
+                    }
+                    *out = *z;
+                    put(at, None, &zc);
+                }
+                Ins::Mul(..) | Ins::MulHi(..) => *out = s.adv[at as usize],
+            }
+        }
+        // Output `q`: `C = out_q ^ r_o`.
+        for (q, &o) in self.outputs.iter().enumerate() {
+            let (z, r) = (&s.outs[q], &s.regs[o as usize]);
+            let at = self.advice + q;
+            for l in 0..n {
+                c[l * kp + at] = z[l] ^ r[l];
             }
         }
     }
