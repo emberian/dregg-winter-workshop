@@ -39,7 +39,7 @@ use dsig_field::par;
 
 use crate::accounting;
 use crate::ext::{
-    BIN_EXT_BYTES, BinExt, FiberFold, dot, dot2_shared_lhs, dot_gf64, fold_fibers, fold_fibers_gf64, mul_add_slice,
+    BIN_EXT_BYTES, BinExt, FiberFold, dot, dot2_shared_lhs, dot_gf64, fold_fibers, mul_add_slice,
     mul_gf64_add_slice, scale_slice,
 };
 use crate::gf64::GF2_64;
@@ -1093,9 +1093,11 @@ pub fn times_y_high(p: &[BinExt], scales: &[GF2_64]) -> BinExt {
     p[p.len() - 1].mul_gf64(scales[p.len().trailing_zeros() as usize])
 }
 
-/// A codeword the affine fold reads: the committed `GF2_64` code, or a folded `BinExt` code.
+/// A codeword the affine fold reads: the committed `GF2_64` code (the tests' reference for
+/// [`encode_stage`], which the opening builds stage 1 with), or a folded `BinExt` code.
 #[derive(Clone, Copy)]
 enum Code<'a> {
+    #[cfg(test)]
     Base(&'a [GF2_64]),
     Ext(&'a [BinExt]),
 }
@@ -1115,11 +1117,13 @@ enum Code<'a> {
 fn fold_code(code: Code<'_>, first: usize, steps: &[(BinExt, BinExt)], subs: &Subspaces) -> Vec<BinExt> {
     let k = steps.len();
     let n = match code {
+        #[cfg(test)]
         Code::Base(c) => c.len(),
         Code::Ext(c) => c.len(),
     };
     assert!(k >= 1 && n.is_power_of_two() && n >> k >= 1, "whole fibers of 2^k symbols of a power-of-two code");
     let in_bytes = match code {
+        #[cfg(test)]
         Code::Base(c) => core::mem::size_of_val(c),
         Code::Ext(c) => core::mem::size_of_val(c),
     };
@@ -1137,7 +1141,8 @@ fn fold_code(code: Code<'_>, first: usize, steps: &[(BinExt, BinExt)], subs: &Su
     par::fill_vec(n >> k, BinExt::ZERO, ((1 << 13) >> k).max(1), |off, out| {
         let fibers = off << k..(off + out.len()) << k;
         match code {
-            Code::Base(c) => fold_fibers_gf64(&plan, off, &c[fibers], out),
+            #[cfg(test)]
+            Code::Base(c) => crate::ext::fold_fibers_gf64(&plan, off, &c[fibers], out),
             Code::Ext(c) => fold_fibers(&plan, off, &c[fibers], out),
         }
     })
@@ -2933,13 +2938,15 @@ fn open_pre_and_post(
         trace.lap(format_args!("open: stage {stage_idx}, {k_fold} rounds"));
         // The stage's code folds, which no message of the stage depends on: all at once, to the
         // next stage's tree. The last stage has no tree (the verifier encodes the final
-        // polynomial itself), so its code is not folded.
+        // polynomial itself), so its code is not folded. Stage 1's code is the code of the
+        // polynomial stage 0 folded to ([`encode_stage`]: `2^(word_vars - k0)` coefficients,
+        // instead of reading the `2^d0` words of the committed code); later ones fold the code
+        // before, which is already that small.
         if stage_idx + 1 < params.fold_schedule.len() {
-            let src = match inner_trees.last() {
-                None => Code::Base(&state.code0),
-                Some((code, _, _)) => Code::Ext(code),
+            let code_ext = match inner_trees.last() {
+                None => encode_stage(params, &subs, step, &p_cur, high),
+                Some((code, _, _)) => fold_code(Code::Ext(code), stage_first, &stage_coins, &subs),
             };
-            let code_ext = fold_code(src, stage_first, &stage_coins, &subs);
             trace.lap(format_args!("open: stage {stage_idx}, {k_fold} code folds"));
             let next_fold = params.fold_schedule[stage_idx + 1];
             let tree = params.merkle_hash().tree_of_ext_fibers((stage_idx + 1) as u64, &code_ext, 1 << next_fold);
@@ -3506,20 +3513,23 @@ pub(crate) fn encode_stage(params: &BinPcsParams, subs: &Subspaces, step: usize,
     let vars = m + 1;
     let d = m + params.log_inv_rate;
     let luts: Vec<[[GF2_64; 256]; 4]> = (0..vars).map(|s| subs.byte_luts(step + s)).collect();
-    let mut out = vec![BinExt::ZERO; 1 << d];
-    for limb in 0..5 {
-        let mut row = vec![GF2_64::ZERO; 1 << vars];
-        for (r, x) in row.iter_mut().zip(low) {
-            *r = x.0[limb];
+    let limbs: Vec<Vec<GF2_64>> = (0..5)
+        .map(|limb| {
+            let row = par::map_range(1 << vars, 1 << 14, |i| match i.cmp(&(1 << m)) {
+                core::cmp::Ordering::Less => low[i].0[limb],
+                core::cmp::Ordering::Equal => high.0[limb],
+                core::cmp::Ordering::Greater => GF2_64::ZERO,
+            });
+            additive_fft_luts(&bit_reversed(&row), d, &luts, 0)
+        })
+        .collect();
+    // The five limb codes go into the symbols in one pass.
+    let out = par::fill_vec(1 << d, BinExt::ZERO, 1 << 12, |off, part| {
+        for (i, o) in part.iter_mut().enumerate() {
+            *o = BinExt(core::array::from_fn(|limb| limbs[limb][off + i]));
         }
-        row[1 << m] = high.0[limb];
-        let code = additive_fft_luts(&bit_reversed(&row), d, &luts, 0);
-        par::for_each_chunk_mut(&mut out, 1 << 14, |off, part| {
-            for (o, &c) in part.iter_mut().zip(&code[off..]) {
-                o.0[limb] = c;
-            }
-        });
-    }
+    });
+    dsig_field::traffic::stream(5 * (8 << d), BIN_EXT_BYTES << d);
     out
 }
 
@@ -3943,6 +3953,38 @@ mod tests {
         let (q3, v3) = plain_fold(&q2, &v2, r, None);
         assert!(p3 == q3 && w3 == v3);
         assert_eq!(msg3, message(&q3, &v3, None));
+    }
+
+    /// Stage 1's code built from the folded coefficients ([`encode_stage`], what the opening
+    /// commits) is the committed code folded `k` times ([`fold_code`] of the base code), with the
+    /// high coefficient each fold adds: at rates 1/2 to 1/8, first stages of 1 to 6 folds, on the
+    /// subspace and on a coset, and at codes long enough that the transform runs passes outside
+    /// its cache blocks.
+    #[test]
+    fn stage_one_encoding_is_the_folded_committed_code() {
+        let mut rng = SplitMix64::new(0x5E1C);
+        for (m, r, k, offset) in [(8, 1, 1, 0), (9, 1, 5, 1u64 << 12), (10, 2, 3, 0), (10, 3, 5, 3u64 << 13), (11, 3, 6, 0), (12, 1, 6, 0), (18, 1, 3, 0), (19, 3, 5, 1u64 << 40)] {
+            let base = BinPcsParams::new(13, 2, 3, BinTarget::Classical128).unwrap();
+            let params = BinPcsParams { word_vars: m, log_inv_rate: r, domain_offset: offset, ..base };
+            let subs = params.subspaces(m + 1);
+            let coeffs: Vec<GF2_64> = (0..1usize << m).map(|_| GF2_64(rng.next_u64())).collect();
+            let code0 = additive_fft(&bit_reversed(&coeffs), m + r, &params.subspaces(m));
+            let coins: Vec<(BinExt, BinExt)> = (0..k).map(|_| (rand_ext(&mut rng), rand_ext(&mut rng))).collect();
+            let mut p: Vec<BinExt> = coeffs.iter().map(|&c| BinExt::from_gf64(c)).collect();
+            let mut high = BinExt::ZERO;
+            for (step, &(alpha, beta)) in coins.iter().enumerate() {
+                let top = m - step - 1;
+                let scales = subs.times_y_scales(step + 1, top);
+                high ^= beta * p[p.len() - 1].mul_gf64(scales[top]);
+                let w = vec![BinExt::ZERO; p.len()];
+                p = fold_round(&p, &w, alpha, Some((beta, &scales)), NextRound::End).0;
+            }
+            assert_eq!(
+                encode_stage(&params, &subs, k, &p, high),
+                fold_code(Code::Base(&code0), 0, &coins, &subs),
+                "m {m} rate 1/2^{r} k {k} offset {offset:#x}"
+            );
+        }
     }
 
     #[test]
