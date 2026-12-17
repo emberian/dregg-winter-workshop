@@ -289,12 +289,13 @@ Who discharges each hypothesis:
   (`OpeningMask`'s model of the uniform opening of `dsig_slab::zk`).
 * `hWu`: the word claim reads no uniform word; `UniformPlan::open` refuses one that does
   (`pcs_uniform.rs`, `open_inner`).
-* `hm`: `OpeningMask.maskedKer_of_three` from H1, H2 and the `ker W` form of H3 for the shipped
-  uniform plan. H1 is the pads' interpolation on the coset (`OpeningPads.block_pads_reach`). H2
-  is `OpeningMask.rowsReach_of_reaches_le` from the pencil's reach at the least bound, the first
-  rank `UniformPlan::family` checks; H3 is the second rank `UniformPlan::general_position` checks.
-  The prover checks both before it returns an opening and redraws its uniform words otherwise
-  (`ZkSlabError::GeneralPosition`); the check reads public values and coins only.
+* `hm`: `Dsig.Crypto.OpeningShipped.gf64_shipped_maskedKer`, for the code's opened fibers on the
+  shipped `GF(2^64)` coset and the step-`f0` domain `Subspaces::on_coset` reaches. H1 there is
+  proved (`CosetPads.code_step_pads_reach`), and so are the factor theorem and the stage's form
+  behind H2 (`OpeningShipped.stage_rowsReach`). What it takes is the two ranks the prover checks
+  before it returns an opening: the pencil's reach at the least bound (`UniformPlan::family`) and
+  the `ker W` form of H3 (`UniformPlan::general_position`). A failed check redraws the uniform
+  words (`ZkSlabError::GeneralPosition`); the checks read public values and coins only.
 * `wv`, `hbank`: each bank query's value is the verifier's, computed from the run's padded
   messages and public values (`SparseQuery::value`), and the honest bank satisfies every query,
   so the folded word claim's value on a table of witness `w` is a function of the runs' views.
