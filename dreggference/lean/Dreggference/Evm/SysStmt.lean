@@ -1,6 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import Dreggference.Evm.CallTreeAcc
-import Dreggference.Evm.TxEnvelope
+import Dreggference.Evm.TxTreeStmt
 
 /-!
 # The block's operations that are not transactions, as block statements
@@ -39,6 +38,7 @@ circuit or a call tree of path circuits supplies it, as for a transaction's top-
 namespace Dreggference.Evm.SysStmt
 open Jaune
 open Dreggference.Evm.BlockLog Dreggference.Evm.Sym Dreggference.Evm.StateTrie
+open Dreggference.Evm.TxTreeStmt (getCode_of_view)
 set_option autoImplicit false
 
 /-! ## The system frame -/
@@ -178,13 +178,6 @@ def SysRuns (block : BlockContext) (target : Address) (code : ByteArray) (data :
 frame. `T` is the contract's account words. -/
 def sysAcc (target : Address) (T : AcctW) (evs : List Acc) (o : SysEnd) : List Acc :=
   [.rd (.acct target) (.acct T), .frame evs o.keep]
-
-theorem getCode_of_view (hc : ¬ Collision) {st : State} {x : Address} {W : AcctW} {code : ByteArray}
-    (h : view st (.acct x) = .acct W) (hW : W.code = kec code.data.toList) : st.getCode x = code := by
-  have h1 : acctW (st.get x) = W := by simpa [view] using h
-  have h0 : kec (st.get x).code.data.toList = W.code := congrArg AcctW.code h1
-  rw [hW] at h0
-  exact code_eq_of_kec h0 hc
 
 /-- The view and the system frame's ending, from the accesses. -/
 theorem sys_view {block : BlockContext} {target : Address} {code : ByteArray} {data : Bytes} {T : AcctW}

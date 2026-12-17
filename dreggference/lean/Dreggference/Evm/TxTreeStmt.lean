@@ -87,45 +87,57 @@ holds no storage. -/
 def SweepOk (l : List Address) (w : State) : Prop :=
   ∀ x ∈ l, (w.get x).isEmpty → ∀ k, (w.get x).storage.get k = 0
 
+/-- The top-level frame the transaction runs: the target's own code (`none`), or, when the target's
+code is a delegation designator naming `d` (EIP-7702), `d`'s code (`some d`; `TxEnvelope.topRuns_del`). -/
+def running (block : BlockContext) (st : State) (a : Transaction.Admitted) (tx : Jaune.Transaction)
+    (t : Address) : Option Address → Frame.Running
+  | none => ⟨0, context block st a tx t, entryState block st a tx t⟩
+  | some d => ⟨0, dcontext block st a tx t d, dentry block st a tx t d⟩
+
+/-- The top-level frame that settles it. -/
+def topFrame (block : BlockContext) (st : State) (a : Transaction.Admitted) (tx : Jaune.Transaction)
+    (t : Address) : Option Address → Frame
+  | none => frame block st a tx t
+  | some d => dframe block st a tx t d
+
 /-- What the top-level frame's run is, for a view `g` its accesses replay to. -/
 def RootEnd.Holds (block : BlockContext) (st : State) (a : Transaction.Admitted) (tx : Jaune.Transaction)
-    (t : Address) (g : Key → Val) : RootEnd → Prop
+    (t : Address) (g : Key → Val) (dl : Option Address) : RootEnd → Prop
   | .finished gl rf L => ∃ out e,
-      Frame.run ⟨0, context block st a tx t, entryState block st a tx t⟩ = .ok (.finished out e) ∧
+      Frame.run (running block st a tx t dl) = .ok (.finished out e) ∧
       view e.world.state = g ∧ e.machine.gasLeft = gl ∧ e.substate.refund = (rf : Int) ∧
       e.substate.logs = L ∧ e.substate.selfDestructs.toList = [] ∧
       SweepOk (e.recordTouch block.rules true t).substate.touchedAccounts.toList e.world.state
   | .reverted gl => ∃ out e,
-      Frame.run ⟨0, context block st a tx t, entryState block st a tx t⟩ = .ok (.reverted out e) ∧
-      e.machine.gasLeft = gl
-  | .halted => ∃ reason e,
-      Frame.run ⟨0, context block st a tx t, entryState block st a tx t⟩ = .ok (.halted reason e)
+      Frame.run (running block st a tx t dl) = .ok (.reverted out e) ∧ e.machine.gasLeft = gl
+  | .halted => ∃ reason e, Frame.run (running block st a tx t dl) = .ok (.halted reason e)
 
 /-- **What a transaction's top-level frame does, on every state.** For every state the transaction
-is admitted on (with an admission meeting `A`) whose target `t` has the code `code`, and every view
-`g` the frame's accesses `evs` replay to from the view of the frame's entry world, the frame ends as
-`o` says. -/
+is admitted on (with an admission meeting `A`) whose target `t` (or, for a target that delegates,
+the delegate `d`: `dl = some d`) has the code `code`, and every view `g` the frame's accesses `evs`
+replay to from the view of the frame's entry world, the frame ends as `o` says. -/
 def RootRuns (block : BlockContext) (tx : Jaune.Transaction) (t : Address) (code : ByteArray)
-    (A : Transaction.Admitted → Prop) (evs : List Acc) (o : RootEnd) : Prop :=
+    (A : Transaction.Admitted → Prop) (evs : List Acc) (o : RootEnd) (dl : Option Address := none) : Prop :=
   ∀ (st : State) (bout : BlockOutput) (index : Nat) (a : Transaction.Admitted) (g : Key → Val),
-    ¬ Collision → Transaction.admit block st bout tx index = .ok a → A a → st.getCode t = code →
-    Acc.steps (view (entryState block st a tx t).world.state) evs = some g → o.Holds block st a tx t g
+    ¬ Collision → Transaction.admit block st bout tx index = .ok a → A a → st.getCode (dl.getD t) = code →
+    Acc.steps (view (entryState block st a tx t).world.state) evs = some g → o.Holds block st a tx t g dl
 
 /-- **The transaction's accesses on the block's view**: preparation, the target's account, the
 top-level frame (value transfer, then the frame's accesses), the refund and the fee. `S`, `T`, `Sf`,
 `Cf` are the sender's and the target's words before, and the sender's and the coinbase's words
-when the frame has ended. -/
+when the frame has ended. `dr` reads the delegate's account when the target's code designates
+one (`delAcc`). -/
 def txAcc (block : BlockContext) (tx : Jaune.Transaction) (snd t : Address) (p : Nat)
-    (S T Sf Cf : AcctW) (evs : List Acc) (o : RootEnd) : List Acc :=
+    (S T Sf Cf : AcctW) (evs : List Acc) (o : RootEnd) (dr : List Acc := []) : List Acc :=
   let fl := (Transaction.intrinsicGas block.rules tx 0).2
   let S1 := charge1 S (tx.gasLimit * p + blobFee block tx)
-  [.rd (.acct snd) (.acct S), .wr (.acct snd) (.acct S1), .rd (.acct t) (.acct T),
-   .frame (xferW snd t tx.value.toU256 S1 T ++ evs) o.keep,
+  .rd (.acct snd) (.acct S) :: .wr (.acct snd) (.acct S1) :: .rd (.acct t) (.acct T) :: (dr ++
+  [.frame (xferW snd t tx.value.toU256 S1 T ++ evs) o.keep,
    .rd (.acct snd) (.acct Sf),
    .wr (.acct snd) (.acct (credit Sf (o.left block.rules tx.gasLimit fl * p).toU256)),
    .rd (.acct block.coinbase) (.acct Cf),
    .wr (.acct block.coinbase)
-     (.acct (credit Cf (o.used block.rules tx.gasLimit fl * (p - block.baseFeePerGas)).toU256))]
+     (.acct (credit Cf (o.used block.rules tx.gasLimit fl * (p - block.baseFeePerGas)).toU256))])
 
 /-! ## The envelope's steps on the view -/
 
@@ -269,9 +281,31 @@ theorem sweepOk_settle (hc : ¬ Collision) {l : List Address} {w : State} {snd c
 
 /-! ## The statement -/
 
-/-- **A transaction that runs code inhabits `TxStmt`.** For a top-level frame that runs as `o`
-says on every state (`RootRuns`), with the transaction's accesses (`txAcc`: preparation, the
-target's account, the frame with its value transfer, the refund and the fee) consistent in
+/-- The delegate's account read, when the target's code designates one. -/
+def delAcc : Option (Address × AcctW) → List Acc
+  | none => []
+  | some (d, D) => [.rd (.acct d) (.acct D)]
+
+theorem steps_delAcc {f g : Key → Val} {rest : List Acc} (dl : Option (Address × AcctW))
+    (h : Acc.steps f (delAcc dl ++ rest) = some g) :
+    (∀ d D, dl = some (d, D) → f (.acct d) = .acct D) ∧ Acc.steps f rest = some g := by
+  cases dl with
+  | none => exact ⟨fun _ _ h' => (by cases h'), h⟩
+  | some dD =>
+    obtain ⟨d, D⟩ := dD
+    obtain ⟨h1, h2⟩ := steps_rd h
+    exact ⟨fun d' D' he => by cases he; exact h1, h2⟩
+
+theorem getCode_of_view (hc : ¬ Collision) {st : State} {x : Address} {W : AcctW} {code : ByteArray}
+    (h : view st (.acct x) = .acct W) (hW : W.code = kec code.data.toList) : st.getCode x = code := by
+  have h0 : kec (st.get x).code.data.toList = W.code := congrArg AcctW.code (acctW_of_view h)
+  rw [hW] at h0
+  exact code_eq_of_kec h0 hc
+
+/-- **A transaction that runs code inhabits `TxStmt`**, the target's own code or the code its
+designator delegates to. For a top-level frame that runs as `o` says on every state (`RootRuns`),
+with the transaction's accesses (`txAcc`: preparation, the target's account, the delegate's when
+`dl` names one, the frame with its value transfer, the refund and the fee) consistent in
 themselves with net reads `reads` and surviving writes `writes` (`Acc.net`): unless Keccak-256 has
 a collision, on every state with the read words and every block output whose gas used is `G`,
 `Transaction.run` succeeds, leaves the block's gas used at `G` plus the gas the settlement
@@ -282,11 +316,140 @@ frame circuit, or a call tree's composed root); `hadmit`, admission on every sta
 sender's words `S` (`TxEnvelope.admit_eip1559` from the envelope's checks on words, the signature
 from the `sidecar` circuit through `TxSig`), with the effective price `p` and the frame's
 admission facts `A`; `hnet`, the block's read/write table, which checks the transaction's
-accesses as memory (`Acc.net` is computed from the published words); `hTc`, `hdel`, that the
-target's code hash is the hash of the keyed code, which is not a delegation designator; `hne`, that
-the value transfer leaves the target nonempty (the code is not empty, or a value is credited to a
-balance that stays nonzero: a check on words); `hsg`, `hto`, `hauth`, `hpre`, the fork and the transaction's decoding; `hSf`,
-`hCf`, that the sender and the coinbase are not empty after settlement (checks on words). -/
+accesses as memory (`Acc.net` is computed from the published words); `hTc`, `hdelC`, that the
+target's code hash is the hash of its code `C`, which designates the delegate `dl` names or none
+(a computation on `C`'s bytes); `hcode`, that the code run is `C` itself, or the delegate's, whose
+code hash `D` holds; `hne`, that the value transfer leaves the target nonempty (`C` is not empty,
+or a value is credited to a balance that stays nonzero: a check on words); `hsg`, `hto`, `hauth`,
+`hpre`, the fork and the transaction's decoding; `hSf`, `hCf`, that the sender and the coinbase
+are not empty after settlement (checks on words). -/
+def rootCore {block : BlockContext} {tx : Jaune.Transaction} {index : Nat} (snd t : Address)
+    (C code : ByteArray) (dl : Option (Address × AcctW)) (G p : Nat) (S T Sf Cf : AcctW) (evs : List Acc)
+    (o : RootEnd) (A : Transaction.Admitted → Prop) (reads writes : List (Key × Val))
+    (hsg : block.rules.stateGas = none) (hto : tx.type.to? = some t)
+    (hauth : tx.authorizationList = []) (hpre : ¬ block.rules.isPrecompile t)
+    (hne : C.size ≠ 0 ∨ (tx.value.toU256 ≠ 0 → (credit T tx.value.toU256).balance ≠ 0))
+    (hdelC : block.rules.delegatedCodeAddress C = dl.map Prod.fst) (hTc : T.code = kec C.data.toList)
+    (hcode : match dl with | none => C = code | some (_, D) => D.code = kec code.data.toList)
+    (hadmit : ∀ (st : State) (bout : BlockOutput), ¬ Collision → bout.blockGasUsed = G →
+      acctW (st.get snd) = S → ∃ a, Transaction.admit block st bout tx index = .ok a ∧
+        a.sender = snd ∧ a.effectiveGasPrice = p ∧ A a)
+    (hR : RootRuns block tx t code A evs o (dl.map Prod.fst))
+    (hnet : Acc.net (txAcc block tx snd t p S T Sf Cf evs o (delAcc dl)) = some (reads, writes))
+    (hSf : credit Sf (o.left block.rules tx.gasLimit (Transaction.intrinsicGas block.rules tx 0).2 * p).toU256 ≠ emptyW)
+    (hCf : credit Cf (o.used block.rules tx.gasLimit (Transaction.intrinsicGas block.rules tx 0).2 *
+      (p - block.baseFeePerGas)).toU256 ≠ emptyW) :
+    TxStmt block tx index where
+  reads := reads
+  writes := writes
+  pre := fun o' => o'.blockGasUsed = G
+  post := fun o' => o'.blockGasUsed = G + o.used block.rules tx.gasLimit (Transaction.intrinsicGas block.rules tx 0).2
+  run := fun hc st bout hr hG => by
+    have hall := (Acc.net_iff _ (view st) (upd (view st) writes)).mpr ⟨reads, writes, hnet, hr, rfl⟩
+    simp only [txAcc] at hall
+    obtain ⟨hvS, h1⟩ := steps_rd hall
+    rw [steps_wr] at h1
+    obtain ⟨hvT, h1'⟩ := steps_rd h1
+    obtain ⟨hvD, h2⟩ := steps_delAcc dl h1'
+    obtain ⟨g1, hfr, h3⟩ := steps_frame h2
+    obtain ⟨hvSf, h4⟩ := steps_rd h3
+    rw [steps_wr] at h4
+    obtain ⟨hvCf, h5⟩ := steps_rd h4
+    rw [steps_wr] at h5
+    have hfin := steps_nil h5
+    obtain ⟨a, hadm, has, hap, hA⟩ := hadmit st bout hc hG (acctW_of_view hvS)
+    subst has
+    have hup : upfront block a tx = tx.gasLimit * p + blobFee block tx := by rw [upfront, hap]
+    have hfl : (Transaction.intrinsicGas block.rules tx 0).2 = a.calldataFloorGasCost := by
+      rw [(admitted_facts hsg hadm).2.2.2.2.1]
+    have hvc := view_charged hsg hadm (acctW_of_view hvS)
+    rw [hup] at hvc
+    rw [← hvc] at hvT hfr h3 hvD
+    -- the target's code, and the code the frame runs
+    have hcodeT : st.getCode t = C := by
+      rw [← charged_getCode block st a tx t]; exact getCode_of_view hc hvT hTc
+    have hdelA : block.rules.delegatedCodeAddress (st.getCode t) = dl.map Prod.fst := by rw [hcodeT, hdelC]
+    have hcodeR : st.getCode ((dl.map Prod.fst).getD t) = code := by
+      cases dl with
+      | none => simp only [Option.map_none, Option.getD_none]; rw [hcodeT]; exact hcode
+      | some dD =>
+        obtain ⟨d, D⟩ := dD
+        simp only [Option.map_some, Option.getD_some]
+        rw [← charged_getCode block st a tx d]; exact getCode_of_view hc (hvD d D rfl) hcode
+    have htf : TopRuns block st a tx t (topFrame block st a tx t (dl.map Prod.fst))
+        (running block st a tx t (dl.map Prod.fst)) ∧ TopFacts block st a tx t (topFrame block st a tx t (dl.map Prod.fst)) := by
+      cases dl with
+      | none => exact ⟨topLevel_run ⟨hsg, hto, hauth, hdelA, hpre⟩ hadm, topFacts_frame ..⟩
+      | some dD => exact ⟨topRuns_del hsg hto hauth hdelA hadm, topFacts_dframe ..⟩
+    obtain ⟨htop, htf⟩ := htf
+    -- the frame's entry
+    obtain ⟨g0, hx0, hev⟩ := Option.bind_eq_some_iff.mp (by rw [← steps_append]; exact hfr)
+    have hok : XferOk (message block st a tx t) (charge1 S (tx.gasLimit * p + blobFee block tx)) T := by
+      intro hv
+      refine ⟨fun h => ?_, fun h => ?_⟩
+      · have := congrArg AcctW.nonce h
+        simp [charge1, emptyW] at this
+      · rcases hne with hne | hbal
+        · apply hne
+          have h0 := congrArg AcctW.code h
+          simp only [emptyW] at h0
+          rw [hTc] at h0
+          have := kec_inj h0 hc
+          rcases C with ⟨d⟩
+          simp only [ByteArray.size, Array.size]
+          simp only at this
+          rw [this]; rfl
+        · have hv2 : tx.value.toU256 ≠ 0 := by simpa [message, context] using hv.2
+          apply hbal hv2
+          have h0 := congrArg AcctW.balance h
+          simpa [credit, emptyW, message, context] using h0
+    have hentry : view (entryState block st a tx t).world.state = g0 := by
+      refine view_transfer hc hok (transfer_eq t hsg hadm) ?_
+      rw [xferAcc_message, checkpoint_world_state]
+      exact hx0
+    rw [← hentry] at hev
+    have hho := hR st bout index a g1 hc hadm hA hcodeR hev
+    have hrules : (Transaction.intrinsicGas block.rules tx 0).2 = a.calldataFloorGasCost := hfl
+    cases o with
+    | finished gl rf L =>
+      obtain ⟨out, e, hrun, hve, hgl, hrf, _, hsd, hsw⟩ := hho
+      obtain ⟨r, out', hrun', _, hst, _, _, hblk, _⟩ :=
+        run_finished_top hsg hadm hto htop htf hrun (by rw [hrf]; exact Int.natCast_nonneg rf)
+      refine ⟨r, out', hrun', ?_, ?_⟩
+      · rw [hblk, hG]
+        simp only [RootEnd.used, hrules, hgl, hrf, Int.toNat_natCast]
+      · simp only [RootEnd.keep, ite_true, RootEnd.left, RootEnd.used, hrules] at hvSf hvCf hfin hSf hCf
+        rw [← hve] at hvSf hvCf hfin
+        rw [hst, hsd, settleSelfDestructs_nil, hfin]
+        simp only [hgl, hrf, Int.toNat_natCast, hap] at hvCf hSf hCf ⊢
+        rw [view_sweep hc _ _ _ (sweepOk_settle hc hsw hvSf hvCf hSf hCf), view_settle hc hvSf hvCf hSf hCf]
+    | reverted gl =>
+      obtain ⟨out, e, hrun, hgl⟩ := hho
+      obtain ⟨r, out', hrun', _, hst, _, _, hblk, _⟩ := run_reverted_top hsg hadm hto htop htf hrun
+      refine ⟨r, out', hrun', ?_, ?_⟩
+      · rw [hblk, hG]
+        simp only [RootEnd.used, hrules, hgl]
+      · simp only [RootEnd.keep, Bool.false_eq_true, ite_false, RootEnd.left, RootEnd.used, hrules]
+          at hvSf hvCf hfin hSf hCf
+        rw [← hvc] at hvSf hvCf hfin
+        rw [hst, hfin]
+        simp only [hgl, hap] at hvCf hSf hCf ⊢
+        rw [view_settle hc hvSf hvCf hSf hCf]
+    | halted =>
+      obtain ⟨reason, e, hrun⟩ := hho
+      obtain ⟨r, out', hrun', _, hst, _, _, hblk, _⟩ := run_halted_top hsg hadm hto htop htf hrun
+      refine ⟨r, out', hrun', ?_, ?_⟩
+      · rw [hblk, hG]; rfl
+      · simp only [RootEnd.keep, Bool.false_eq_true, ite_false, RootEnd.left, RootEnd.used]
+          at hvSf hvCf hfin hSf hCf
+        rw [← hvc] at hvSf hvCf hfin
+        rw [hst, hfin]
+        simp only [hap] at hvCf hSf hCf ⊢
+        rw [view_settle hc hvSf hvCf hSf hCf]
+
+/-- **A transaction that runs its target's own code inhabits `TxStmt`**: `rootCore` with no
+delegate. Who discharges the hypotheses: as in `rootCore`; `hdel`, that the target's code is not a
+delegation designator. -/
 def rootStmt {block : BlockContext} {tx : Jaune.Transaction} {index : Nat} (snd t : Address)
     (code : ByteArray) (G p : Nat) (S T Sf Cf : AcctW) (evs : List Acc) (o : RootEnd)
     (A : Transaction.Admitted → Prop) (reads writes : List (Key × Val))
@@ -302,115 +465,49 @@ def rootStmt {block : BlockContext} {tx : Jaune.Transaction} {index : Nat} (snd 
     (hSf : credit Sf (o.left block.rules tx.gasLimit (Transaction.intrinsicGas block.rules tx 0).2 * p).toU256 ≠ emptyW)
     (hCf : credit Cf (o.used block.rules tx.gasLimit (Transaction.intrinsicGas block.rules tx 0).2 *
       (p - block.baseFeePerGas)).toU256 ≠ emptyW) :
-    TxStmt block tx index where
-  reads := reads
-  writes := writes
-  pre := fun o' => o'.blockGasUsed = G
-  post := fun o' => o'.blockGasUsed = G + o.used block.rules tx.gasLimit (Transaction.intrinsicGas block.rules tx 0).2
-  run := fun hc st bout hr hG => by
-    have hall := (Acc.net_iff _ (view st) (upd (view st) writes)).mpr ⟨reads, writes, hnet, hr, rfl⟩
-    simp only [txAcc] at hall
-    obtain ⟨hvS, h1⟩ := steps_rd hall
-    rw [steps_wr] at h1
-    obtain ⟨hvT, h2⟩ := steps_rd h1
-    obtain ⟨g1, hfr, h3⟩ := steps_frame h2
-    obtain ⟨hvSf, h4⟩ := steps_rd h3
-    rw [steps_wr] at h4
-    obtain ⟨hvCf, h5⟩ := steps_rd h4
-    rw [steps_wr] at h5
-    have hfin := steps_nil h5
-    obtain ⟨a, hadm, has, hap, hA⟩ := hadmit st bout hc hG (acctW_of_view hvS)
-    subst has
-    have hup : upfront block a tx = tx.gasLimit * p + blobFee block tx := by rw [upfront, hap]
-    have hfl : (Transaction.intrinsicGas block.rules tx 0).2 = a.calldataFloorGasCost := by
-      rw [(admitted_facts hsg hadm).2.2.2.2.1]
-    have hvc := view_charged hsg hadm (acctW_of_view hvS)
-    rw [hup] at hvc
-    rw [← hvc] at hvT hfr h3
-    -- the target's code
-    have hcode : st.getCode t = code := by
-      have h0 := congrArg AcctW.code (acctW_of_view hvT)
-      rw [hTc] at h0
-      have h1 : (charged block st a tx).getCode t = code := by
-        have := kec_inj h0 hc
-        simp only [State.getCode]
-        cases hcd : ((charged block st a tx).get t).code with
-        | mk d => cases code with
-          | mk d' => rw [hcd] at this; simp only [Array.toList_inj] at this; subst this; rfl
-      rwa [charged_getCode] at h1
-    have hdelA : block.rules.delegatedCodeAddress (st.getCode t) = none := by
-      simp only [hcode, ForkRules.delegatedCodeAddress]
+    TxStmt block tx index :=
+  rootCore snd t code code none G p S T Sf Cf evs o A reads writes hsg hto hauth hpre hne
+    (by
+      show block.rules.delegatedCodeAddress code = none
+      simp only [ForkRules.delegatedCodeAddress]
       split
       · unfold getDelegatedCodeAddress
         rw [ite_eq_right_of_eq_false _ _ (eq_false hdel)]
-      · rfl
-    have hcs : CallShape block st tx t := ⟨hsg, hto, hauth, hdelA, hpre⟩
-    -- the frame's entry
-    obtain ⟨g0, hx0, hev⟩ := Option.bind_eq_some_iff.mp (by rw [← steps_append]; exact hfr)
-    have hok : XferOk (message block st a tx t) (charge1 S (tx.gasLimit * p + blobFee block tx)) T := by
-      intro hv
-      refine ⟨fun h => ?_, fun h => ?_⟩
-      · have := congrArg AcctW.nonce h
-        simp [charge1, emptyW] at this
-      · rcases hne with hne | hbal
-        · apply hne
-          have h0 := congrArg AcctW.code h
-          simp only [emptyW] at h0
-          rw [hTc] at h0
-          have := kec_inj h0 hc
-          rcases code with ⟨d⟩
-          simp only [ByteArray.size, Array.size]
-          simp only at this
-          rw [this]; rfl
-        · have hv2 : tx.value.toU256 ≠ 0 := by simpa [message, context] using hv.2
-          apply hbal hv2
-          have h0 := congrArg AcctW.balance h
-          simpa [credit, emptyW, message, context] using h0
-    have hentry : view (entryState block st a tx t).world.state = g0 := by
-      refine view_transfer hc hok (transfer_eq t hsg hadm) ?_
-      rw [xferAcc_message, checkpoint_world_state]
-      exact hx0
-    rw [← hentry] at hev
-    have hho := hR st bout index a g1 hc hadm hA hcode hev
-    have hrules : (Transaction.intrinsicGas block.rules tx 0).2 = a.calldataFloorGasCost := hfl
-    cases o with
-    | finished gl rf L =>
-      obtain ⟨out, e, hrun, hve, hgl, hrf, _, hsd, hsw⟩ := hho
-      obtain ⟨r, out', hrun', _, hst, _, _, hblk, _⟩ :=
-        run_finished hcs hadm hrun (by rw [hrf]; exact Int.natCast_nonneg rf)
-      refine ⟨r, out', hrun', ?_, ?_⟩
-      · rw [hblk, hG]
-        simp only [RootEnd.used, hrules, hgl, hrf, Int.toNat_natCast]
-      · simp only [RootEnd.keep, ite_true, RootEnd.left, RootEnd.used, hrules] at hvSf hvCf hfin hSf hCf
-        rw [← hve] at hvSf hvCf hfin
-        rw [hst, hsd, settleSelfDestructs_nil, hfin]
-        simp only [hgl, hrf, Int.toNat_natCast, hap] at hvCf hSf hCf ⊢
-        rw [view_sweep hc _ _ _ (sweepOk_settle hc hsw hvSf hvCf hSf hCf), view_settle hc hvSf hvCf hSf hCf]
-    | reverted gl =>
-      obtain ⟨out, e, hrun, hgl⟩ := hho
-      obtain ⟨r, out', hrun', _, hst, _, _, hblk, _⟩ := run_reverted hcs hadm hrun
-      refine ⟨r, out', hrun', ?_, ?_⟩
-      · rw [hblk, hG]
-        simp only [RootEnd.used, hrules, hgl]
-      · simp only [RootEnd.keep, Bool.false_eq_true, ite_false, RootEnd.left, RootEnd.used, hrules]
-          at hvSf hvCf hfin hSf hCf
-        rw [← hvc] at hvSf hvCf hfin
-        rw [hst, hfin]
-        simp only [hgl, hap] at hvCf hSf hCf ⊢
-        rw [view_settle hc hvSf hvCf hSf hCf]
-    | halted =>
-      obtain ⟨reason, e, hrun⟩ := hho
-      obtain ⟨r, out', hrun', _, hst, _, _, hblk, _⟩ := run_halted hcs hadm hrun
-      refine ⟨r, out', hrun', ?_, ?_⟩
-      · rw [hblk, hG]; rfl
-      · simp only [RootEnd.keep, Bool.false_eq_true, ite_false, RootEnd.left, RootEnd.used]
-          at hvSf hvCf hfin hSf hCf
-        rw [← hvc] at hvSf hvCf hfin
-        rw [hst, hfin]
-        simp only [hap] at hvCf hSf hCf ⊢
-        rw [view_settle hc hvSf hvCf hSf hCf]
+      · rfl)
+    hTc rfl hadmit hR hnet hSf hCf
 
-#assert_std_axioms view_addBalance view_charged view_erase_empty view_sweep view_settle sweepOk_settle rootStmt
+/-- **A call to a target that delegates its code inhabits `TxStmt`** (EIP-7702): `rootCore` with
+the delegate `d`, whose account words `D` the transaction reads; the frame runs `d`'s code `code`
+(`TxEnvelope.topRuns_del`). Who discharges the hypotheses: as in `rootCore`; `hdelC`, that the
+target's code `C` (the 23-byte designator) names `d` under the fork's rules, a computation on its
+bytes; `hDc`, that `d`'s code hash is the hash of the keyed code. -/
+def delStmt {block : BlockContext} {tx : Jaune.Transaction} {index : Nat} (snd t d : Address)
+    (C code : ByteArray) (G p : Nat) (S T D Sf Cf : AcctW) (evs : List Acc) (o : RootEnd)
+    (A : Transaction.Admitted → Prop) (reads writes : List (Key × Val))
+    (hsg : block.rules.stateGas = none) (hto : tx.type.to? = some t)
+    (hauth : tx.authorizationList = []) (hpre : ¬ block.rules.isPrecompile t)
+    (hdelC : block.rules.delegatedCodeAddress C = some d) (hTc : T.code = kec C.data.toList)
+    (hDc : D.code = kec code.data.toList)
+    (hadmit : ∀ (st : State) (bout : BlockOutput), ¬ Collision → bout.blockGasUsed = G →
+      acctW (st.get snd) = S → ∃ a, Transaction.admit block st bout tx index = .ok a ∧
+        a.sender = snd ∧ a.effectiveGasPrice = p ∧ A a)
+    (hR : RootRuns block tx t code A evs o (some d))
+    (hnet : Acc.net (txAcc block tx snd t p S T Sf Cf evs o [.rd (.acct d) (.acct D)]) = some (reads, writes))
+    (hSf : credit Sf (o.left block.rules tx.gasLimit (Transaction.intrinsicGas block.rules tx 0).2 * p).toU256 ≠ emptyW)
+    (hCf : credit Cf (o.used block.rules tx.gasLimit (Transaction.intrinsicGas block.rules tx 0).2 *
+      (p - block.baseFeePerGas)).toU256 ≠ emptyW) :
+    TxStmt block tx index :=
+  rootCore snd t C code (some (d, D)) G p S T Sf Cf evs o A reads writes hsg hto hauth hpre
+    (.inl fun h => by
+      have : block.rules.delegatedCodeAddress C = none := by
+        simp only [ForkRules.delegatedCodeAddress, getDelegatedCodeAddress, isValidDelegation, h,
+          eoaDelegatedCodeLength]
+        split <;> simp
+      rw [hdelC] at this; cases this)
+    hdelC hTc hDc hadmit hR hnet hSf hCf
+
+#assert_std_axioms view_addBalance view_charged view_erase_empty view_sweep view_settle sweepOk_settle rootCore
+  rootStmt delStmt
 
 /-! ## A target without code -/
 
@@ -427,8 +524,9 @@ theorem emptyRuns {block : BlockContext} {tx : Jaune.Transaction} {t : Address} 
   obtain ⟨hv, h1⟩ := steps_rd hs
   have hg := steps_nil h1
   have hctx : (context block st a tx t).code.size = 0 := by
+    have hcode' : st.getCode t = ByteArray.empty := hcode
     show (st.getCode t).size = 0
-    rw [hcode]; rfl
+    rw [hcode']; rfl
   have hnE : ¬ ((entryState block st a tx t).world.state.get t).isEmpty := not_isEmpty_of_view hc hv hTe
   refine ⟨[], entryState block st a tx t, TxPlain.run_empty _ _ hctx, hg.symm, ?_, rfl, rfl, ?_, ?_⟩
   · show tx.gasLimit - a.intrinsicGas = _
