@@ -23,10 +23,17 @@ observations (`Tree.closed`) never runs to `off`.
 There are two ways to lift, sharing every instruction step (`plainStep`, `haltStep`):
 * `exec` lifts every execution: both sides of every branch, no guards. It stops (`Stuck`) where it
   needs a value it holds only as an expression.
-* `trace` lifts one execution. It is given `ev`, what each expression is in that execution; where
-  it needs a literal (a branch condition, a jump target, a memory offset or length, the byte size
-  of an exponent) and holds an expression, it adds the guard that the expression has that value
-  and goes on with the literal. A loop lifts as its iterations in that execution.
+* `trace` lifts one execution. It is given the execution's stack words before each instruction
+  (`Steps`); where it needs a literal (a branch condition, a jump target, a memory offset or
+  length, the byte size of an exponent) and holds an expression, it adds the guard that the
+  expression has the execution's word there and goes on with the literal. A loop lifts as its
+  iterations in that execution. In `trace` an observation's index is the number of the instruction
+  that left it on the stack, and a word that is not small (`Expr.small`) is shared: it becomes
+  that instruction's observation under the guard that the two are equal (`share`), so the tree's
+  expressions are a DAG written once instead of a tree that `DUP` copies.
+
+Where the lifter stops, it returns the tree lifted until there (`Stuck.pre`) and the symbolic state
+at the stop (`Stuck.state`).
 
 The storage effects of a tree are Jaune's own `SLOAD` and `SSTORE` instructions on a bare machine
 (`effStep`), and its other effects (`eff`) Jaune's own instruction on a bare machine (`effRun`),
@@ -703,13 +710,30 @@ inductive Stuck.Why where
   | jumpdest (d : Nat)
   deriving Repr, DecidableEq
 
-/-- Where and why the lifter stopped. -/
+/-- Where and why the lifter stopped, the symbolic state there and the tree lifted before it:
+`pre k` is the tree from where the lift started, with `k` the tree from the state where it
+stopped (`lift_stuck`). -/
 structure Stuck where
   pc : Nat
   /-- The instruction, when the byte decodes. -/
   op : Option Op
   why : Stuck.Why
-  deriving Repr
+  /-- The symbolic state at the instruction where the lifter stopped. -/
+  state : SymState
+  /-- The tree lifted before it, as a function of the tree from `state` on. -/
+  pre : Tree → Tree := id
+
+instance : Repr Stuck := ⟨fun s _ => s!"⟨pc {s.pc}, {repr s.op}, {repr s.why}⟩"⟩
+
+/-- The lifter stops at `σ`'s instruction, with nothing lifted before it. -/
+def SymState.stuck (σ : SymState) (op : Option Op) (why : Stuck.Why) : Stuck :=
+  { pc := σ.pc, op, why, state := σ }
+
+/-- The lift of the rest of the code under the tree `f` puts before it: the tree, or the stop with
+`f` before the tree lifted until there. -/
+def wrap (f : Tree → Tree) : Except Stuck Tree → Except Stuck Tree
+  | .ok t => .ok (f t)
+  | .error st => .error { st with pre := f ∘ st.pre }
 
 /-- The first position below `n` whose operand is not a literal, or a short stack. -/
 def Stuck.Why.lits (stack : List Expr) : Nat → Nat → Stuck.Why
@@ -720,27 +744,40 @@ def Stuck.Why.lits (stack : List Expr) : Nat → Nat → Stuck.Why
     | .lit _ :: rest => Stuck.Why.lits rest k (p + 1)
     | _ :: _ => .literal p
 
-/-! ## Literals in one execution -/
+/-! ## One execution -/
+
+/-- What `trace` reads of the execution it follows, by the number of instructions since it
+started (`SymState.obs` in `trace`): `word n p` is the stack word at position `p` (`0` the top)
+before instruction `n`, and `rdsize n` the length of the return data after instruction `n`. Nothing
+is assumed of them: where one is not the run's, the guard that holds it fails and the tree is `off`
+on the run. -/
+structure Steps where
+  word : Nat → Nat → Nat
+  rdsize : Nat → Nat
+
+/-- The word at stack position `p` before the instruction of `σ`, in `trace`. -/
+def wordAt (ev : Option Steps) (σ : SymState) (p : Nat) : Option Nat :=
+  ev.map fun f => f.word σ.obs p
 
 /-- The literal an operand has, with the guard that says so: a literal has it already; in one
-execution (`ev`), any expression has the value `ev` gives it. -/
-def litOf (ev : Option (Expr → Nat)) (e : Expr) : Option ((Tree → Tree) × Nat) :=
+execution, any expression has the word `v` the execution has there. -/
+def litOf (v : Option Nat) (e : Expr) : Option ((Tree → Tree) × Nat) :=
   match e with
   | .lit n => some (id, n)
   | e =>
-    match ev with
-    | some f => some (.guard (.op2 .eq e (.lit (f e))) true, f e)
+    match v with
+    | some d => some (.guard (.op2 .eq e (.lit d)) true, d)
     | none => none
 
-/-- Make the operands at the positions `ps` literal (`litOf`); in `exec` (no `ev`) nothing
-changes. -/
-def conc (ev : Option (Expr → Nat)) : List Nat → SymState → (Tree → Tree) × SymState
+/-- Make the operands at the positions `ps` literal (`litOf`), with the words of the execution
+`trace` follows; in `exec` (no `ev`) nothing changes. -/
+def conc (ev : Option Steps) : List Nat → SymState → (Tree → Tree) × SymState
   | [], σ => (id, σ)
   | p :: ps, σ =>
     let (g, σ₁) : (Tree → Tree) × SymState :=
       match σ.stack[p]? with
       | some e =>
-        match litOf ev e with
+        match litOf (wordAt ev σ p) e with
         | some (g, v) => (g, { σ with stack := σ.stack.set p (.lit v) })
         | none => (id, σ)
       | none => (id, σ)
@@ -776,11 +813,11 @@ def rdCopy (j o n c : Nat) : Tree → Tree :=
 /-- One plain instruction: the tree node it adds and the next symbolic state, or where the lifter
 stops. `ev` is the execution `trace` follows; it is read only for the size of a symbolic
 exponent of `EXP`. -/
-def plainStep (cfg : Cfg) (ev : Option (Expr → Nat)) (σ : SymState) (op : PlainOp) :
+def plainStep (cfg : Cfg) (ev : Option Steps) (σ : SymState) (op : PlainOp) :
     Except Stuck ((Tree → Tree) × SymState) :=
   let next := σ.pc + 1
   let stuck : Stuck.Why → Except Stuck ((Tree → Tree) × SymState) :=
-    fun why => .error ⟨σ.pc, some (.next (.plain op)), why⟩
+    fun why => .error (σ.stuck (some (.next (.plain op))) why)
   match op with
   | .pop =>
     match σ.stack with
@@ -901,7 +938,7 @@ def plainStep (cfg : Cfg) (ev : Option (Expr → Nat)) (σ : SymState) (op : Pla
       match x, ev with
       | .lit e, _ => .ok (.charge (expCharge (byteLen (e % W))), σ')
       | x, some f =>
-        let n := byteLen (f x % W)
+        let n := byteLen (f.word σ.obs 1 % W)
         .ok (fun k => expGuards x n (.charge (expCharge n) k), σ')
       | _, none => stuck (.literal 1)
     | _ => stuck .stack
@@ -957,11 +994,12 @@ def plainStep (cfg : Cfg) (ev : Option (Expr → Nat)) (σ : SymState) (op : Pla
 it. The status word is the next observation `i`, the return data is the call's (`Env.rd i`), the
 memory grows over the input and output ranges, and the first `n` bytes of the return data are
 written to the output range: in `exec` the whole range (the node is `off` where the return data is
-shorter), in `trace` the length `ev` gives. After it `SLOAD` is an observation (`called`). -/
-def callStep (ev : Option (Expr → Nat)) (σ : SymState) (op : MessageOp) (m : Nat) :
+shorter), in `trace` the length of the return data after the call in the execution. After it
+`SLOAD` is an observation (`called`). -/
+def callStep (ev : Option Steps) (σ : SymState) (op : MessageOp) (m : Nat) :
     Except Stuck ((Tree → Tree) × SymState) :=
   let stuck : Stuck.Why → Except Stuck ((Tree → Tree) × SymState) :=
-    fun why => .error ⟨σ.pc, some (.next (.message op)), why⟩
+    fun why => .error (σ.stuck (some (.next (.message op))) why)
   match takeN m σ.stack with
   | none => stuck .stack
   | some (args, rest) =>
@@ -970,7 +1008,7 @@ def callStep (ev : Option (Expr → Nat)) (σ : SymState) (op : MessageOp) (m : 
       let i := σ.obs
       let n : Nat := match ev with
         | none => os % W
-        | some f => min (os % W) (f (.rdsize i))
+        | some f => min (os % W) (f.rdsize i)
       .ok (.call op args σ.msize (readData σ.mem (io % W) (is % W)) i n,
         { σ with pc := σ.pc + 1, stack := .obs i :: rest, obs := i + 1, rd := some i, called := true
                  msize := memorySizeAfterAccesses σ.msize [(io % W, is % W), (oo % W, os % W)]
@@ -984,7 +1022,7 @@ child's output after a failed one), the memory grows over the init code's range,
 written to memory. After it `SLOAD` is an observation (`called`): the init code may call back. -/
 def createStep (σ : SymState) (op : MessageOp) (m : Nat) : Except Stuck ((Tree → Tree) × SymState) :=
   let stuck : Stuck.Why → Except Stuck ((Tree → Tree) × SymState) :=
-    fun why => .error ⟨σ.pc, some (.next (.message op)), why⟩
+    fun why => .error (σ.stuck (some (.next (.message op))) why)
   match takeN m σ.stack with
   | none => stuck .stack
   | some (args, rest) =>
@@ -999,7 +1037,7 @@ def createStep (σ : SymState) (op : MessageOp) (m : Nat) : Except Stuck ((Tree 
 /-- `STOP`, and `RETURN` or `REVERT` of a memory range at literal offsets, read as the words that
 cover it (`span`). -/
 def haltStep (σ : SymState) (h : HaltOp) : Except Stuck Tree :=
-  let stuck : Stuck.Why → Except Stuck Tree := fun why => .error ⟨σ.pc, some (.halt h), why⟩
+  let stuck : Stuck.Why → Except Stuck Tree := fun why => .error (σ.stuck (some (.halt h)) why)
   match h with
   | .stop => .ok .stop
   | .return_ =>
@@ -1016,12 +1054,12 @@ def haltStep (σ : SymState) (h : HaltOp) : Except Stuck Tree :=
     | _ => stuck (Stuck.Why.lits σ.stack 2 0)
   | .selfdestruct => stuck .outside
 
-/-- The side of a `JUMPI` on condition `c`: a literal's own, or the one `ev` says this execution
-takes. -/
-def taken (ev : Option (Expr → Nat)) (c : Expr) : Option Bool :=
+/-- The side of a `JUMPI` on condition `c`: a literal's own, or the one the execution's word `v`
+for it takes. -/
+def taken (v : Option Nat) (c : Expr) : Option Bool :=
   match c with
   | .lit n => some (n % W != 0)
-  | c => ev.map fun f => f c % W != 0
+  | _ => v.map fun d => d % W != 0
 
 /-- The guard that `c` has the side `b`, unless `c` is a literal. -/
 def guardCond (c : Expr) (b : Bool) : Tree → Tree :=
@@ -1029,103 +1067,139 @@ def guardCond (c : Expr) (b : Bool) : Tree → Tree :=
   | .lit _ => id
   | c => .guard c b
 
+/-! ## Shared subterms -/
+
+/-- A literal, a call data word, a call context word, an observation or a return data size. -/
+def Expr.atom : Expr → Bool
+  | .lit _ | .arg _ | .env _ | .obs _ | .rdsize _ => true
+  | _ => false
+
+/-- An expression `trace` keeps on its stack as it is: an atom, or one word operation on atoms.
+Anything larger is shared (`share`). -/
+def Expr.small : Expr → Bool
+  | .op1 _ a => a.atom
+  | .op2 _ a b => a.atom && b.atom
+  | .op3 _ a b c => a.atom && b.atom && c.atom
+  | e => e.atom
+
+/-- After the instruction lifted from a state whose observation index was `n`, in `trace`: the
+next index is `n + 1`, so that in `trace` an observation's index is the number of the instruction
+that left it on the stack; and a word on top of the stack that is not small becomes the
+observation `.obs n`, under the guard that it equals the word (a shared subterm: every later use
+reads `.obs n`). In `exec` nothing changes. -/
+def share (ev : Option Steps) (n : Nat) (σ : SymState) : (Tree → Tree) × SymState :=
+  match ev, σ.stack with
+  | none, _ => (id, σ)
+  | some _, e :: rest =>
+    if e.small then (id, { σ with obs := n + 1 })
+    else (.guard (.op2 .eq (.obs n) e) true, { σ with stack := .obs n :: rest, obs := n + 1 })
+  | some _, [] => (id, { σ with obs := n + 1 })
+
+/-- The lift `k` of the rest of the code from `σ'`, the state after an instruction lifted from a
+state whose observation index was `n`, after `share`, under the tree `f` of the instruction. -/
+def andThen (ev : Option Steps) (n : Nat) (σ' : SymState) (k : SymState → Except Stuck Tree)
+    (f : Tree → Tree) : Except Stuck Tree :=
+  let (h, σ'') := share ev n σ'
+  wrap (f ∘ h) (k σ'')
+
 /-! ## Lifting -/
 
 /-- Lift from a symbolic state. `getOp` is the code's decoder and `jumpOk` accepts only valid jump
 destinations (`Reads`). Without `ev` (`exec`) both sides of every branch are lifted and nothing
-is guarded; with `ev` (`trace`) one execution is followed, and every expression the lifter needs
-as a literal is guarded to have the value `ev` gives it. -/
-def lift (cfg : Cfg) (getOp : Nat → Option Op) (jumpOk : Nat → Bool) (ev : Option (Expr → Nat)) :
+is guarded; with `ev` (`trace`) one execution is followed, every expression the lifter needs as a
+literal is guarded to have the word the execution has there, and words that are not small are
+shared. Where the lifter stops, the `Stuck` it returns carries the tree lifted until there. -/
+def lift (cfg : Cfg) (getOp : Nat → Option Op) (jumpOk : Nat → Bool) (ev : Option Steps) :
     Nat → SymState → Except Stuck Tree
-  | 0, σ => .error ⟨σ.pc, getOp σ.pc, .fuel⟩
+  | 0, σ => .error (σ.stuck (getOp σ.pc) .fuel)
   | fuel + 1, σ =>
     match getOp σ.pc with
     | none => .ok .invalid
     | some (.halt h) =>
       let (g, σ₁) := conc ev (haltLits h) σ
-      (haltStep σ₁ h).map g
+      wrap g (haltStep σ₁ h)
     | some (.jump .jumpdest) =>
-      (lift cfg getOp jumpOk ev fuel { σ with pc := σ.pc + 1 }).map (.charge Gas.jumpdest)
+      andThen ev σ.obs { σ with pc := σ.pc + 1 } (lift cfg getOp jumpOk ev fuel) (.charge Gas.jumpdest)
     | some (.jump .jump) =>
       match σ.stack with
       | dx :: rest =>
-        match litOf ev dx with
+        match litOf (wordAt ev σ 0) dx with
         | some (g, d) =>
           if jumpOk (d % W) then
-            (lift cfg getOp jumpOk ev fuel { σ with pc := d % W, stack := rest }).map
+            andThen ev σ.obs { σ with pc := d % W, stack := rest } (lift cfg getOp jumpOk ev fuel)
               (g ∘ .charge Gas.mid)
-          else .error ⟨σ.pc, some (.jump .jump), .jumpdest (d % W)⟩
-        | none => .error ⟨σ.pc, some (.jump .jump), .literal 0⟩
-      | [] => .error ⟨σ.pc, some (.jump .jump), .stack⟩
+          else .error (σ.stuck (some (.jump .jump)) (.jumpdest (d % W)))
+        | none => .error (σ.stuck (some (.jump .jump)) (.literal 0))
+      | [] => .error (σ.stuck (some (.jump .jump)) .stack)
     | some (.jump .jumpi) =>
       match σ.stack with
       | dx :: c :: rest =>
-        match taken ev c with
+        match taken (wordAt ev σ 1) c with
         | some false =>
-          (lift cfg getOp jumpOk ev fuel { σ with pc := σ.pc + 1, stack := rest }).map
+          andThen ev σ.obs { σ with pc := σ.pc + 1, stack := rest } (lift cfg getOp jumpOk ev fuel)
             (guardCond c false ∘ .charge Gas.high)
         | some true =>
-          match litOf ev dx with
+          match litOf (wordAt ev σ 0) dx with
           | some (g, d) =>
             if jumpOk (d % W) then
-              (lift cfg getOp jumpOk ev fuel { σ with pc := d % W, stack := rest }).map
+              andThen ev σ.obs { σ with pc := d % W, stack := rest } (lift cfg getOp jumpOk ev fuel)
                 (guardCond c true ∘ g ∘ .charge Gas.high)
-            else .error ⟨σ.pc, some (.jump .jumpi), .jumpdest (d % W)⟩
-          | none => .error ⟨σ.pc, some (.jump .jumpi), .literal 0⟩
+            else .error (σ.stuck (some (.jump .jumpi)) (.jumpdest (d % W)))
+          | none => .error (σ.stuck (some (.jump .jumpi)) (.literal 0))
         | none =>
           match dx with
           | .lit d =>
             if jumpOk (d % W) then
-              match lift cfg getOp jumpOk ev fuel { σ with pc := d % W, stack := rest },
-                  lift cfg getOp jumpOk ev fuel { σ with pc := σ.pc + 1, stack := rest } with
+              match andThen ev σ.obs { σ with pc := d % W, stack := rest } (lift cfg getOp jumpOk ev fuel) id,
+                  andThen ev σ.obs { σ with pc := σ.pc + 1, stack := rest } (lift cfg getOp jumpOk ev fuel) id with
               | .ok nz, .ok z => .ok (.charge Gas.high (.branch c nz z))
-              | .error e, _ => .error e
-              | .ok _, .error e => .error e
-            else .error ⟨σ.pc, some (.jump .jumpi), .jumpdest (d % W)⟩
-          | _ => .error ⟨σ.pc, some (.jump .jumpi), .literal 0⟩
-      | _ => .error ⟨σ.pc, some (.jump .jumpi), .stack⟩
+              | .error e, _ => wrap (.guard c true ∘ .charge Gas.high) (.error e)
+              | .ok _, .error e => wrap (.guard c false ∘ .charge Gas.high) (.error e)
+            else .error (σ.stuck (some (.jump .jumpi)) (.jumpdest (d % W)))
+          | _ => .error (σ.stuck (some (.jump .jumpi)) (.literal 0))
+      | _ => .error (σ.stuck (some (.jump .jumpi)) .stack)
     | some (.next (.push bs le)) =>
       match cfg.missing (if bs.isEmpty then some .push0 else none) with
-      | some f => .error ⟨σ.pc, some (.next (.push bs le)), .fork f⟩
+      | some f => .error (σ.stuck (some (.next (.push bs le))) (.fork f))
       | none =>
         if σ.stack.length < 1024 then
-          (lift cfg getOp jumpOk ev fuel
-            { σ with pc := σ.pc + bs.length + 1, stack := .lit (Bytes.toNat bs) :: σ.stack }).map
-            (.charge (SymbolicPush.cost bs))
-        else .error ⟨σ.pc, some (.next (.push bs le)), .stack⟩
+          andThen ev σ.obs { σ with pc := σ.pc + bs.length + 1, stack := .lit (Bytes.toNat bs) :: σ.stack }
+            (lift cfg getOp jumpOk ev fuel) (.charge (SymbolicPush.cost bs))
+        else .error (σ.stuck (some (.next (.push bs le))) .stack)
     | some (.next (.plain op)) =>
       let (g, σ₁) := conc ev (plainLits op) σ
       match plainStep cfg ev σ₁ op with
-      | .ok (node, σ') => (lift cfg getOp jumpOk ev fuel σ').map (g ∘ node)
-      | .error e => .error e
+      | .ok (node, σ') => andThen ev σ.obs σ' (lift cfg getOp jumpOk ev fuel) (g ∘ node)
+      | .error e => wrap g (.error e)
     | some (.next (.message x)) =>
       match callArity x with
       | some m =>
         let (g, σ₁) := conc ev [m - 4, m - 3, m - 2, m - 1] σ
         match callStep ev σ₁ x m with
-        | .ok (node, σ') => (lift cfg getOp jumpOk ev fuel σ').map (g ∘ node)
-        | .error e => .error e
+        | .ok (node, σ') => andThen ev σ.obs σ' (lift cfg getOp jumpOk ev fuel) (g ∘ node)
+        | .error e => wrap g (.error e)
       | none =>
         match createArity x with
-        | none => .error ⟨σ.pc, some (.next (.message x)), .outside⟩
+        | none => .error (σ.stuck (some (.next (.message x))) .outside)
         | some m =>
           let (g, σ₁) := conc ev [1, 2] σ
           match createStep σ₁ x m with
-          | .ok (node, σ') => (lift cfg getOp jumpOk ev fuel σ').map (g ∘ node)
-          | .error e => .error e
-    | some (.next n) => .error ⟨σ.pc, some (.next n), .outside⟩
+          | .ok (node, σ') => andThen ev σ.obs σ' (lift cfg getOp jumpOk ev fuel) (g ∘ node)
+          | .error e => wrap g (.error e)
+    | some (.next n) => .error (σ.stuck (some (.next n)) .outside)
 
 /-- Lift every execution from a symbolic state: both sides of every branch, no guards. -/
 def exec (cfg : Cfg) (getOp : Nat → Option Op) (jumpOk : Nat → Bool) :
     Nat → SymState → Except Stuck Tree :=
   lift cfg getOp jumpOk none
 
-/-- Lift along one execution. `ev` says what each expression is in that execution. Where the
-lifter needs a literal (a branch condition, a jump target, a memory offset or length, the byte
-size of `EXP`'s exponent) and holds an expression, it asks `ev`, adds the guard that the
-expression has that value, and goes on with the literal. Nothing is assumed of `ev`: a wrong
-answer yields a tree that is `off` on the run. -/
-def trace (cfg : Cfg) (getOp : Nat → Option Op) (jumpOk : Nat → Bool) (ev : Expr → Nat) :
+/-- Lift along one execution. `ev` gives the execution's stack words before each instruction.
+Where the lifter needs a literal (a branch condition, a jump target, a memory offset or length,
+the byte size of `EXP`'s exponent) and holds an expression, it reads the execution's word there,
+adds the guard that the expression has it, and goes on with the literal. Nothing is assumed of
+`ev`: a wrong word yields a tree that is `off` on the run. A word on top of the stack that is not
+small is shared (`share`), so the tree's expressions are a DAG written once. -/
+def trace (cfg : Cfg) (getOp : Nat → Option Op) (jumpOk : Nat → Bool) (ev : Steps) :
     Nat → SymState → Except Stuck Tree :=
   lift cfg getOp jumpOk (some ev)
 

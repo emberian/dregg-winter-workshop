@@ -307,7 +307,7 @@ theorem call_cont {env : Env} {σ : SymState} {op : MessageOp} {m : Nat} (hop : 
           · rw [if_neg hc]; exact .off _
 
 /-- **The lifter's message call is its node.** Whatever `callStep` returns is a `Cont` step. -/
-theorem callStep_cont {env : Env} {ev : Option (Expr → Nat)} {σ σ' : SymState} {op : MessageOp}
+theorem callStep_cont {env : Env} {ev : Option Steps} {σ σ' : SymState} {op : MessageOp}
     {m : Nat} {node : Tree → Tree} (hop : callArity op = some m)
     (h : callStep ev σ op m = .ok (node, σ')) (hat : NextOp.At env.ctx.code σ.pc (.message op))
     {k : Tree} (hk : Cont env σ' k) : Cont env σ (node k) := by

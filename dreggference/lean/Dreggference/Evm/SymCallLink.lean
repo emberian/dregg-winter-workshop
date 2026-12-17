@@ -314,7 +314,7 @@ stack and memory (`enter_run`), which is what the callee's statement needs of th
 discharges the hypotheses: `hl` by evaluating the lifter, `hr` by `Code.getOp_eq` and
 `Code.jumpable` for `code`'s table. -/
 theorem liftedCallee_sound {cfg : Cfg} {getOp : Nat → Option Op} {jumpOk : Nat → Bool}
-    {ev : Option (Expr → Nat)} {fuel : Nat} {t : Tree} {code : ByteArray}
+    {ev : Option Steps} {fuel : Nat} {t : Tree} {code : ByteArray}
     (hl : lift cfg getOp jumpOk ev fuel .entry = .ok t) (hr : Reads code getOp jumpOk)
     (obs : Frame → Nat → U256) (rd : Frame → Nat → Bytes) :
     CalleesSound (liftedCallee cfg code t obs rd) := by

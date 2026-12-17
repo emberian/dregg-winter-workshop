@@ -1,16 +1,28 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
 import Dreggference.Evm.SymSound
+import Dreggference.Evm.FastRun
 
 /-!
-# A traced tree describes the execution it was traced from
+# Shared subterms, and where a traced tree's guards hold
 
-`trace` adds a guard wherever it needs a literal and holds an expression, with the value `ev`
-gives the expression. When `ev` is what the expressions are in an environment
-(`ev e = (e.eval env).toNat`), every guard of the tree holds in that environment
-(`trace_described`), so the tree's run there is never `off` unless one of its observing
-instructions returns a word other than the environment's observation
-(`Tree.run_ne_off_of_described`). With `lift_cont`, a traced tree is a statement about every
-run that satisfies its guards, and the run it was traced from is one of them.
+`trace` lifts one execution, given its stack words before each instruction (`Steps`). It keeps
+every word on its symbolic stack small (`Expr.small`): an instruction that leaves a larger
+expression `e` on top of the stack leaves the observation `.obs n` instead, `n` the instruction's
+number, under the guard `.obs n = e` (`share`). The tree's expressions are then a DAG written once
+instead of the tree that `DUP` copies, and evaluating, running or lowering a tree takes time linear
+in its size.
+
+Such a guard is a definition. `Tree.canon` reads the tree from the top and, at each definition
+(`letOf`: a guard `.obs n = e` with `n` past every observation index before it), sets observation
+`n` to `e`'s value there. In the environment it builds every definition holds wherever each
+definition reads only observations before its own (`Tree.fresh`), so the definitions never turn a
+tree whose other guards hold (`Tree.Conds`) into `off` (`Tree.described_canon`,
+`Tree.canon_ne_off`). It changes only the observations the tree defines (`Tree.canon_obs_undef`),
+so the words the tree's observing instructions read are kept.
+
+`Tree.holds` decides `Tree.Described`. `frameSteps`, `Steps.ofRuns` and `Env.ofRuns` give `trace`
+the words of one of Jaune's runs, and the environment in which `.obs n` is the word instruction `n`
+left on top of the stack in that run.
 -/
 
 namespace Dreggference.Evm.Sym
@@ -80,326 +92,449 @@ theorem Tree.run_ne_off_of_described (env : Env) :
   | stop => intro _ _ _ h; cases h
   | invalid => intro _ _ _ h; cases h
 
-/-- A tree transformer that keeps every tree's guards holding. -/
-def Keeps (env : Env) (g : Tree → Tree) : Prop := ∀ k, k.Described env → (g k).Described env
+/-- `Tree.Described` as a function. -/
+def Tree.holds (env : Env) : Tree → Bool
+  | .charge _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .eff _ _ _ k
+  | .call _ _ _ _ _ _ k => k.holds env
+  | .branch _ nz z => nz.holds env && z.holds env
+  | .guard c d k => (decide (c.eval env ≠ 0) == d) && k.holds env
+  | .ret _ _ | .revert _ _ | .stop | .invalid => true
 
-theorem Keeps.id (env : Env) : Keeps env id := fun _ hk => hk
+theorem Tree.holds_iff (env : Env) : ∀ t : Tree, t.holds env = true ↔ t.Described env := by
+  intro t
+  induction t with
+  | charge _ k ih => simp only [Tree.holds, Tree.Described]; exact ih
+  | sload _ k ih => simp only [Tree.holds, Tree.Described]; exact ih
+  | sstore _ _ k ih => simp only [Tree.holds, Tree.Described]; exact ih
+  | log _ _ k ih => simp only [Tree.holds, Tree.Described]; exact ih
+  | eff _ _ _ k ih => simp only [Tree.holds, Tree.Described]; exact ih
+  | call _ _ _ _ _ _ k ih => simp only [Tree.holds, Tree.Described]; exact ih
+  | branch _ nz z ihnz ihz => simp only [Tree.holds, Tree.Described, Bool.and_eq_true, ihnz, ihz]
+  | guard c d k ih => simp only [Tree.holds, Tree.Described, Bool.and_eq_true, beq_iff_eq, ih]
+  | ret _ _ => simp only [Tree.holds, Tree.Described]
+  | revert _ _ => simp only [Tree.holds, Tree.Described]
+  | stop => simp only [Tree.holds, Tree.Described]
+  | invalid => simp only [Tree.holds, Tree.Described]
 
-theorem Keeps.comp {env : Env} {f g : Tree → Tree} (hf : Keeps env f) (hg : Keeps env g) :
-    Keeps env (f ∘ g) := fun k hk => hf _ (hg k hk)
+instance (env : Env) (t : Tree) : Decidable (t.Described env) :=
+  decidable_of_iff _ (Tree.holds_iff env t)
 
-/-- Nodes without a guard keep the guards of what follows. -/
-theorem Keeps.charge (env : Env) (n : Nat) : Keeps env (.charge n) := fun _ hk => hk
+/-! ## The observations an expression reads -/
 
-/-! ## The guards of one execution -/
+mutual
+/-- The expression reads only observations below `n`. -/
+def Expr.obsBelow (n : Nat) : Expr → Bool
+  | .lit _ | .arg _ | .env _ | .rdsize _ => true
+  | .obs i => decide (i < n)
+  | .op1 _ a => a.obsBelow n
+  | .op2 _ a b => a.obsBelow n && b.obsBelow n
+  | .op3 _ a b c => a.obsBelow n && b.obsBelow n && c.obsBelow n
+  | .keccak ws => ws.obsBelow n
+  | .load h k => h.obsBelow n && k.obsBelow n
+  | .word d => d.obsBelow n
+def Data.obsBelow (n : Nat) : Data → Bool
+  | .nil => true
+  | .cons w ws => w.obsBelow n && ws.obsBelow n
+  | .part e _ _ ws => e.obsBelow n && ws.obsBelow n
+  | .cd _ _ ws | .lit _ ws | .rd _ _ _ ws | .zeros _ ws => ws.obsBelow n
+def Store.obsBelow (n : Nat) : Store → Bool
+  | .init => true
+  | .write h k v => h.obsBelow n && k.obsBelow n && v.obsBelow n
+end
 
-/-- `ev` is what the expressions are in `env`. -/
-def EvOf (env : Env) (ev : Expr → Nat) : Prop := ∀ e, ev e = (e.eval env).toNat
+mutual
+/-- An expression that reads only observations below `n` has the same value in two environments
+that differ only in observations from `n` on. -/
+theorem Expr.eval_obs {F : Env} {ob : Nat → U256} {n : Nat} (h : ∀ j, j < n → ob j = F.obs j) :
+    ∀ e : Expr, e.obsBelow n = true → e.eval { F with obs := ob } = e.eval F
+  | .lit _, _ => rfl
+  | .arg _, _ => rfl
+  | .env _, _ => rfl
+  | .rdsize _, _ => rfl
+  | .obs i, hb => h i (of_decide_eq_true hb)
+  | .op1 _ a, hb => by
+    simp only [Expr.obsBelow] at hb
+    simp only [Expr.eval]
+    rw [Expr.eval_obs h a hb]
+  | .op2 _ a b, hb => by
+    simp only [Expr.obsBelow, Bool.and_eq_true] at hb
+    simp only [Expr.eval]
+    rw [Expr.eval_obs h a hb.1, Expr.eval_obs h b hb.2]
+  | .op3 _ a b c, hb => by
+    simp only [Expr.obsBelow, Bool.and_eq_true] at hb
+    simp only [Expr.eval]
+    rw [Expr.eval_obs h a hb.1.1, Expr.eval_obs h b hb.1.2, Expr.eval_obs h c hb.2]
+  | .keccak ws, hb => by
+    simp only [Expr.obsBelow] at hb
+    simp only [Expr.eval]
+    rw [Data.bytes_obs h ws hb]
+  | .load hs k, hb => by
+    simp only [Expr.obsBelow, Bool.and_eq_true] at hb
+    simp only [Expr.eval]
+    rw [Store.eval_obs h hs hb.1, Expr.eval_obs h k hb.2]
+  | .word d, hb => by
+    simp only [Expr.obsBelow] at hb
+    simp only [Expr.eval]
+    rw [Data.bytes_obs h d hb]
+theorem Data.bytes_obs {F : Env} {ob : Nat → U256} {n : Nat} (h : ∀ j, j < n → ob j = F.obs j) :
+    ∀ d : Data, d.obsBelow n = true → d.bytes { F with obs := ob } = d.bytes F
+  | .nil, _ => rfl
+  | .cons w ws, hb => by
+    simp only [Data.obsBelow, Bool.and_eq_true] at hb
+    simp only [Data.bytes]
+    rw [Expr.eval_obs h w hb.1, Data.bytes_obs h ws hb.2]
+  | .part e _ _ ws, hb => by
+    simp only [Data.obsBelow, Bool.and_eq_true] at hb
+    simp only [Data.bytes]
+    rw [Expr.eval_obs h e hb.1, Data.bytes_obs h ws hb.2]
+  | .cd _ _ ws, hb => by
+    simp only [Data.obsBelow] at hb
+    simp only [Data.bytes]
+    rw [Data.bytes_obs h ws hb]
+  | .lit _ ws, hb => by
+    simp only [Data.obsBelow] at hb
+    simp only [Data.bytes]
+    rw [Data.bytes_obs h ws hb]
+  | .rd _ _ _ ws, hb => by
+    simp only [Data.obsBelow] at hb
+    simp only [Data.bytes]
+    rw [Data.bytes_obs h ws hb]
+  | .zeros _ ws, hb => by
+    simp only [Data.obsBelow] at hb
+    simp only [Data.bytes]
+    rw [Data.bytes_obs h ws hb]
+theorem Store.eval_obs {F : Env} {ob : Nat → U256} {n : Nat} (h : ∀ j, j < n → ob j = F.obs j) :
+    ∀ s : Store, s.obsBelow n = true → s.eval { F with obs := ob } = s.eval F
+  | .init, _ => rfl
+  | .write hs k v, hb => by
+    simp only [Store.obsBelow, Bool.and_eq_true] at hb
+    funext x
+    simp only [Store.eval]
+    rw [Expr.eval_obs h k hb.1.2, Expr.eval_obs h v hb.2, Store.eval_obs h hs hb.1.1]
+end
 
-theorem litOf_keeps {env : Env} {ev : Expr → Nat} (hev : EvOf env ev) {e : Expr}
-    {g : Tree → Tree} {d : Nat} (h : litOf (some ev) e = some (g, d)) : Keeps env g := by
-  unfold litOf at h
+/-! ## Shared subterms as definitions -/
+
+/-- The definition a guard is when every observation index below `m` is taken: `.obs n = e` on its
+true side, with `m ≤ n` (what `share` adds). -/
+def letOf (m : Nat) : Expr → Bool → Option (Nat × Expr)
+  | .op2 .eq (.obs n) e, true => if m ≤ n then some (n, e) else none
+  | _, _ => none
+
+theorem letOf_spec {m n : Nat} {c e : Expr} {d : Bool} (h : letOf m c d = some (n, e)) :
+    m ≤ n ∧ c = .op2 .eq (.obs n) e ∧ d = true := by
+  unfold letOf at h
   split at h
-  · simp only [Option.some.injEq, Prod.mk.injEq] at h
-    obtain ⟨rfl, rfl⟩ := h
-    exact Keeps.id env
-  · simp only [Option.some.injEq, Prod.mk.injEq] at h
-    obtain ⟨rfl, rfl⟩ := h
-    intro k hk
-    refine ⟨?_, hk⟩
-    show decide (U256.eqCheck (e.eval env) (Nat.toU256 (ev e)) ≠ 0) = true
-    rw [hev, toU256_toNat]
-    unfold U256.eqCheck
-    rw [if_pos rfl]
-    decide
-
-theorem conc_keeps {env : Env} {ev : Expr → Nat} (hev : EvOf env ev) :
-    ∀ (ps : List Nat) (σ : SymState) {g : Tree → Tree} {σ₁ : SymState},
-      conc (some ev) ps σ = (g, σ₁) → Keeps env g
-  | [], σ, g, σ₁, h => by
-    simp only [conc, Prod.mk.injEq] at h
-    obtain ⟨rfl, rfl⟩ := h
-    exact Keeps.id env
-  | p :: ps, σ, g, σ₁, h => by
-    simp only [conc] at h
-    have step : ∀ {g₁ : Tree → Tree} {σ₀ : SymState}, Keeps env g₁ →
-        (match conc (some ev) ps σ₀ with | (g₂, σ₂) => (g₁ ∘ g₂, σ₂)) = (g, σ₁) → Keeps env g := by
-      intro g₁ σ₀ hg₁ h
-      cases hr : conc (some ev) ps σ₀ with
-      | mk g₂ σ₂ =>
-        rw [hr] at h
-        simp only [Prod.mk.injEq] at h
-        obtain ⟨rfl, rfl⟩ := h
-        exact hg₁.comp (conc_keeps hev ps σ₀ hr)
+  · rename_i n' e'
     split at h
-    · split at h
-      · rename_i g₁ v hl
-        exact step (litOf_keeps hev hl) h
-      · exact step (Keeps.id env) h
-    · exact step (Keeps.id env) h
+    · rename_i hle
+      simp only [Option.some.injEq, Prod.mk.injEq] at h
+      obtain ⟨rfl, rfl⟩ := h
+      exact ⟨hle, rfl, rfl⟩
+    · cases h
+  · cases h
 
-theorem toNat_mod_W (x : U256) : x.toNat % W = x.toNat := Nat.mod_eq_of_lt (U256.toNat_lt x)
+/-- The first index past `m` and the observation indices `out`. -/
+def bumpPast (m : Nat) (out : List Nat) : Nat := out.foldl (fun a i => max a (i + 1)) m
 
-theorem taken_spec {env : Env} {ev : Expr → Nat} (hev : EvOf env ev) {c : Expr} {b : Bool}
-    (ht : taken (some ev) c = some b) : decide (c.eval env ≠ 0) = b := by
-  unfold taken at ht
-  split at ht
-  · rename_i n
-    simp only [Option.some.injEq] at ht
-    subst ht
-    exact lit_ne_zero n
-  · simp only [Option.map_some, Option.some.injEq] at ht
-    subst ht
-    rw [hev, toNat_mod_W]
-    by_cases h : c.eval env = 0
-    · rw [h]; rfl
-    · have : (c.eval env).toNat ≠ 0 := fun h' => h (U256.toNat_eq_zero.mp h')
-      simp [h, this]
+theorem le_bumpPast : ∀ (out : List Nat) (m : Nat), m ≤ bumpPast m out
+  | [], _ => Nat.le_refl _
+  | i :: out, m => Nat.le_trans (Nat.le_max_left m (i + 1)) (le_bumpPast out (max m (i + 1)))
 
-theorem guardCond_keeps {env : Env} {ev : Expr → Nat} (hev : EvOf env ev) {c : Expr} {b : Bool}
-    (ht : taken (some ev) c = some b) : Keeps env (guardCond c b) := by
-  have hb := taken_spec hev ht
-  cases c with
-  | lit n => exact Keeps.id env
-  | _ => exact fun _ hk => ⟨hb, hk⟩
+/-- Read from `m`, the first observation index not taken: the first index not taken after the
+tree. A branch is read through its nonzero side, then its zero side. -/
+def Tree.next : Nat → Tree → Nat
+  | m, .charge _ k | m, .sload _ k | m, .sstore _ _ k | m, .log _ _ k => k.next m
+  | m, .eff _ _ out k => k.next (bumpPast m out)
+  | m, .call _ _ _ _ i _ k => k.next (max m (i + 1))
+  | m, .guard c d k =>
+    match letOf m c d with
+    | some (n, _) => k.next (n + 1)
+    | none => k.next m
+  | m, .branch _ nz z => z.next (nz.next m)
+  | m, .ret _ _ | m, .revert _ _ | m, .stop | m, .invalid => m
 
-/-- The size `byteLen` gives a word is the one its bounds say. -/
-theorem byteLen_go_bounds : ∀ (k v : Nat), v < 256 ^ k →
-    v < 256 ^ byteLen.go k v ∧ (byteLen.go k v = 0 ∨ 256 ^ (byteLen.go k v - 1) ≤ v)
-  | 0, _, hv => ⟨hv, Or.inl rfl⟩
-  | k + 1, v, hv => by
-    simp only [byteLen.go]
-    by_cases h0 : v = 0
-    · rw [if_pos h0]; subst h0; exact ⟨by decide, Or.inl rfl⟩
-    · rw [if_neg h0]
-      have hk : v / 256 < 256 ^ k := by
-        rw [Nat.pow_succ] at hv
-        exact Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm]; exact hv)
-      obtain ⟨hup, hlo⟩ := byteLen_go_bounds k (v / 256) hk
-      refine ⟨?_, Or.inr ?_⟩
-      · rw [Nat.pow_succ]
-        have := Nat.lt_mul_div_succ v (show 0 < 256 by decide)
-        have h2 : v / 256 + 1 ≤ 256 ^ byteLen.go k (v / 256) := hup
-        calc v < 256 * (v / 256 + 1) := this
-          _ ≤ 256 * 256 ^ byteLen.go k (v / 256) := Nat.mul_le_mul_left _ h2
-          _ = 256 ^ byteLen.go k (v / 256) * 256 := Nat.mul_comm _ _
-      · rw [Nat.add_sub_cancel]
-        rcases Nat.eq_zero_or_pos (byteLen.go k (v / 256)) with hz | hz
-        · rw [hz]; simp; omega
-        · rcases hlo with h | h
-          · omega
-          · have e : 256 ^ byteLen.go k (v / 256) = 256 ^ (byteLen.go k (v / 256) - 1) * 256 := by
-              rw [← Nat.pow_succ]; congr 1; omega
-            rw [e]
-            exact Nat.le_trans (Nat.mul_le_mul_right 256 h) (Nat.div_mul_le_self v 256)
+/-- `env`, with each definition of the tree read from `m` (`letOf`) setting its observation to
+its expression's value there. -/
+def Tree.canon : Env → Nat → Tree → Env
+  | env, m, .charge _ k | env, m, .sload _ k | env, m, .sstore _ _ k | env, m, .log _ _ k =>
+    k.canon env m
+  | env, m, .eff _ _ out k => k.canon env (bumpPast m out)
+  | env, m, .call _ _ _ _ i _ k => k.canon env (max m (i + 1))
+  | env, m, .guard c d k =>
+    match letOf m c d with
+    | some (n, e) => k.canon { env with obs := fun j => if j = n then e.eval env else env.obs j } (n + 1)
+    | none => k.canon env m
+  | env, m, .branch _ nz z => z.canon (nz.canon env m) (nz.next m)
+  | env, _, .ret _ _ | env, _, .revert _ _ | env, _, .stop | env, _, .invalid => env
 
-theorem expGuards_keeps {env : Env} {x : Expr} {v n : Nat} (hv : v = (x.eval env).toNat)
-    (hn : n = byteLen v) : Keeps env (expGuards x n) := by
-  have hW := U256.toNat_lt (x.eval env)
-  obtain ⟨hup, hlo⟩ := byteLen_go_bounds 32 v (by rw [hv]; exact hW)
-  have hn32 : n ≤ 32 := by rw [hn]; exact byteLen_go_le 32 v
-  have hn' : n = byteLen.go 32 v := hn
-  rw [← hn'] at hup hlo
-  subst hv
-  intro k hk
-  have lo : (if n = 0 then k else .guard (.op2 .lt x (.lit (256 ^ (n - 1)))) false k).Described env := by
+/-- The observation indices the tree read from `m` defines. -/
+def Tree.defs : Nat → Tree → List Nat
+  | m, .charge _ k | m, .sload _ k | m, .sstore _ _ k | m, .log _ _ k => k.defs m
+  | m, .eff _ _ out k => k.defs (bumpPast m out)
+  | m, .call _ _ _ _ i _ k => k.defs (max m (i + 1))
+  | m, .guard c d k =>
+    match letOf m c d with
+    | some (n, _) => n :: k.defs (n + 1)
+    | none => k.defs m
+  | m, .branch _ nz z => nz.defs m ++ z.defs (nz.next m)
+  | _, .ret _ _ | _, .revert _ _ | _, .stop | _, .invalid => []
+
+/-- Every definition of the tree read from `m` reads only observations before its own. -/
+def Tree.fresh : Nat → Tree → Bool
+  | m, .charge _ k | m, .sload _ k | m, .sstore _ _ k | m, .log _ _ k => k.fresh m
+  | m, .eff _ _ out k => k.fresh (bumpPast m out)
+  | m, .call _ _ _ _ i _ k => k.fresh (max m (i + 1))
+  | m, .guard c d k =>
+    match letOf m c d with
+    | some (n, e) => e.obsBelow n && k.fresh (n + 1)
+    | none => k.fresh m
+  | m, .branch _ nz z => nz.fresh m && z.fresh (nz.next m)
+  | _, .ret _ _ | _, .revert _ _ | _, .stop | _, .invalid => true
+
+/-- Every guard of the tree read from `m` that is not a definition holds in `F`. -/
+def Tree.Conds (F : Env) : Nat → Tree → Prop
+  | m, .charge _ k | m, .sload _ k | m, .sstore _ _ k | m, .log _ _ k => k.Conds F m
+  | m, .eff _ _ out k => k.Conds F (bumpPast m out)
+  | m, .call _ _ _ _ i _ k => k.Conds F (max m (i + 1))
+  | m, .guard c d k =>
+    match letOf m c d with
+    | some (n, _) => k.Conds F (n + 1)
+    | none => decide (c.eval F ≠ 0) = d ∧ k.Conds F m
+  | m, .branch _ nz z => nz.Conds F m ∧ z.Conds F (nz.next m)
+  | _, .ret _ _ | _, .revert _ _ | _, .stop | _, .invalid => True
+
+theorem Tree.le_next : ∀ (t : Tree) (m : Nat), m ≤ t.next m := by
+  intro t
+  induction t with
+  | charge _ k ih | sload _ k ih | sstore _ _ k ih | log _ _ k ih =>
+    intro m; simp only [Tree.next]; exact ih m
+  | eff _ _ out k ih =>
+    intro m; simp only [Tree.next]; exact Nat.le_trans (le_bumpPast out m) (ih _)
+  | call _ _ _ _ i _ k ih =>
+    intro m; simp only [Tree.next]; exact Nat.le_trans (Nat.le_max_left m (i + 1)) (ih _)
+  | guard c d k ih =>
+    intro m
+    simp only [Tree.next]
     split
-    · exact hk
-    · rename_i h0
+    · rename_i n e hl
+      exact Nat.le_trans (Nat.le_succ_of_le (letOf_spec hl).1) (ih _)
+    · exact ih m
+  | branch _ nz z ihnz ihz =>
+    intro m; simp only [Tree.next]; exact Nat.le_trans (ihnz m) (ihz _)
+  | ret _ _ | revert _ _ | stop | invalid => intro m; exact Nat.le_refl m
+
+/-- `canon` changes only observations. -/
+theorem Tree.canon_eq : ∀ (t : Tree) (env : Env) (m : Nat),
+    t.canon env m = { env with obs := (t.canon env m).obs } := by
+  intro t
+  induction t with
+  | charge _ k ih | sload _ k ih | sstore _ _ k ih | log _ _ k ih =>
+    intro env m; simp only [Tree.canon]; exact ih env m
+  | eff _ _ out k ih => intro env m; simp only [Tree.canon]; exact ih env _
+  | call _ _ _ _ i _ k ih => intro env m; simp only [Tree.canon]; exact ih env _
+  | guard c d k ih =>
+    intro env m
+    simp only [Tree.canon]
+    split
+    · exact ih _ _
+    · exact ih env m
+  | branch _ nz z ihnz ihz =>
+    intro env m
+    simp only [Tree.canon]
+    rw [ihz, ihnz]
+  | ret _ _ | revert _ _ | stop | invalid => intro env m; rfl
+
+theorem Tree.canon_ctx (t : Tree) (env : Env) (m : Nat) :
+    (t.canon env m).ctx = env.ctx ∧ (t.canon env m).store = env.store ∧ (t.canon env m).rd = env.rd := by
+  rw [Tree.canon_eq]
+  exact ⟨rfl, rfl, rfl⟩
+
+/-- `canon` keeps every observation below where it starts reading. -/
+theorem Tree.canon_obs_lt : ∀ (t : Tree) (env : Env) (m j : Nat), j < m →
+    (t.canon env m).obs j = env.obs j := by
+  intro t
+  induction t with
+  | charge _ k ih | sload _ k ih | sstore _ _ k ih | log _ _ k ih =>
+    intro env m j hj; simp only [Tree.canon]; exact ih env m j hj
+  | eff _ _ out k ih =>
+    intro env m j hj; simp only [Tree.canon]
+    exact ih env _ j (Nat.lt_of_lt_of_le hj (le_bumpPast out m))
+  | call _ _ _ _ i _ k ih =>
+    intro env m j hj; simp only [Tree.canon]
+    exact ih env _ j (Nat.lt_of_lt_of_le hj (Nat.le_max_left m (i + 1)))
+  | guard c d k ih =>
+    intro env m j hj
+    simp only [Tree.canon]
+    split
+    · rename_i n e hl
+      have hmn := (letOf_spec hl).1
+      rw [ih _ _ j (by omega)]
+      show (if j = n then e.eval env else env.obs j) = env.obs j
+      rw [if_neg (by omega)]
+    · exact ih env m j hj
+  | branch _ nz z ihnz ihz =>
+    intro env m j hj
+    simp only [Tree.canon]
+    rw [ihz _ _ j (Nat.lt_of_lt_of_le hj (Tree.le_next nz m)), ihnz env m j hj]
+  | ret _ _ | revert _ _ | stop | invalid => intro env m j _; rfl
+
+/-- **`canon` changes only the observations the tree defines**, so the words the tree's observing
+instructions read keep their values. -/
+theorem Tree.canon_obs_undef : ∀ (t : Tree) (env : Env) (m j : Nat), j ∉ t.defs m →
+    (t.canon env m).obs j = env.obs j := by
+  intro t
+  induction t with
+  | charge _ k ih | sload _ k ih | sstore _ _ k ih | log _ _ k ih =>
+    intro env m j hj; simp only [Tree.canon]; simp only [Tree.defs] at hj; exact ih env m j hj
+  | eff _ _ out k ih =>
+    intro env m j hj; simp only [Tree.canon]; simp only [Tree.defs] at hj; exact ih env _ j hj
+  | call _ _ _ _ i _ k ih =>
+    intro env m j hj; simp only [Tree.canon]; simp only [Tree.defs] at hj; exact ih env _ j hj
+  | guard c d k ih =>
+    intro env m j hj
+    simp only [Tree.canon]
+    simp only [Tree.defs] at hj
+    split
+    · rename_i n e hl
+      rw [hl] at hj
+      simp only [List.mem_cons, not_or] at hj
+      rw [ih _ _ j hj.2]
+      show (if j = n then e.eval env else env.obs j) = env.obs j
+      rw [if_neg hj.1]
+    · rename_i hl
+      rw [hl] at hj
+      exact ih env m j hj
+  | branch _ nz z ihnz ihz =>
+    intro env m j hj
+    simp only [Tree.canon]
+    simp only [Tree.defs, List.mem_append, not_or] at hj
+    rw [ihz _ _ j hj.2, ihnz env m j hj.1]
+  | ret _ _ | revert _ _ | stop | invalid => intro env m j _; rfl
+
+theorem eqCheck_self (x : U256) : decide (U256.eqCheck x x ≠ 0) = true := by
+  unfold U256.eqCheck
+  rw [if_pos rfl]
+  decide
+
+/-- The general form of `Tree.described_canon`: any environment that agrees with `canon`'s on the
+observations below the tree's end and on everything else. -/
+theorem Tree.described_of : ∀ (t : Tree) (env : Env) (m : Nat) (F : Env), t.fresh m = true →
+    (∀ j, j < t.next m → F.obs j = (t.canon env m).obs j) →
+    F = { env with obs := F.obs } → t.Conds F m → t.Described F := by
+  intro t
+  induction t with
+  | charge _ k ih | sload _ k ih | sstore _ _ k ih | log _ _ k ih =>
+    intro env m F hf hF he hc
+    simp only [Tree.fresh, Tree.next, Tree.canon, Tree.Conds] at hf hF hc
+    exact ih env m F hf hF he hc
+  | eff _ _ out k ih =>
+    intro env m F hf hF he hc
+    simp only [Tree.fresh, Tree.next, Tree.canon, Tree.Conds] at hf hF hc
+    exact ih env _ F hf hF he hc
+  | call _ _ _ _ i _ k ih =>
+    intro env m F hf hF he hc
+    simp only [Tree.fresh, Tree.next, Tree.canon, Tree.Conds] at hf hF hc
+    exact ih env _ F hf hF he hc
+  | guard c d k ih =>
+    intro env m F hf hF he hc
+    cases hl : letOf m c d with
+    | none =>
+      simp only [Tree.fresh, Tree.next, Tree.canon, Tree.Conds, hl] at hf hF hc
+      exact ⟨hc.1, ih env m F hf hF he hc.2⟩
+    | some p =>
+      obtain ⟨n, e⟩ := p
+      obtain ⟨hmn, rfl, rfl⟩ := letOf_spec hl
+      simp only [Tree.fresh, Tree.next, Tree.canon, Tree.Conds, hl, Bool.and_eq_true] at hf hF hc
+      let env' : Env := { env with obs := fun j => if j = n then e.eval env else env.obs j }
+      have hF' : ∀ j, j < k.next (n + 1) → F.obs j = (k.canon env' (n + 1)).obs j := hF
+      have hk := ih env' (n + 1) F hf.2 hF' he hc
+      have hlt : ∀ j, j ≤ n → F.obs j = env'.obs j := fun j hj => by
+        rw [hF' j (Nat.lt_of_lt_of_le (Nat.lt_succ_of_le hj) (Tree.le_next k (n + 1))),
+          Tree.canon_obs_lt k env' (n + 1) j (Nat.lt_succ_of_le hj)]
+      have hn : F.obs n = e.eval env := by
+        rw [hlt n (Nat.le_refl n)]
+        show (if n = n then e.eval env else env.obs n) = e.eval env
+        rw [if_pos rfl]
+      have hev : e.eval F = e.eval env := by
+        rw [he]
+        refine Expr.eval_obs (fun j hj => ?_) e hf.1
+        rw [hlt j (Nat.le_of_lt hj)]
+        show (if j = n then e.eval env else env.obs j) = env.obs j
+        rw [if_neg (Nat.ne_of_lt hj)]
       refine ⟨?_, hk⟩
-      have hp : 256 ^ (n - 1) < W :=
-        Nat.pow_lt_pow_right (a := 256) (by decide) (show n - 1 < 32 by omega)
-      show decide (U256.ltCheck (x.eval env) (Nat.toU256 (256 ^ (n - 1))) ≠ 0) = false
-      rw [ltCheck_ne_zero, lit_toNat, Nat.mod_eq_of_lt hp]
-      rcases hlo with h | h
-      · exact absurd h h0
-      · simp only [decide_eq_false_iff_not, Nat.not_lt]; exact h
-  dsimp only [expGuards]
-  split
-  · rename_i h32
-    refine ⟨?_, lo⟩
-    have hp : 256 ^ n < W := Nat.pow_lt_pow_right (a := 256) (by decide) h32
-    show decide (U256.ltCheck (x.eval env) (Nat.toU256 (256 ^ n)) ≠ 0) = true
-    rw [ltCheck_ne_zero, lit_toNat, Nat.mod_eq_of_lt hp]
-    exact decide_eq_true hup
-  · exact lo
+      show decide (U256.eqCheck (F.obs n) (e.eval F) ≠ 0) = true
+      rw [hn, hev]
+      exact eqCheck_self _
+  | branch _ nz z ihnz ihz =>
+    intro env m F hf hF he hc
+    simp only [Tree.fresh, Tree.next, Tree.canon, Tree.Conds, Bool.and_eq_true] at hf hF hc
+    have hle := Tree.le_next z (nz.next m)
+    refine ⟨ihnz env m F hf.1 (fun j hj => ?_) he hc.1, ?_⟩
+    · rw [hF j (Nat.lt_of_lt_of_le hj hle), Tree.canon_obs_lt z _ _ j hj]
+    · refine ihz (nz.canon env m) (nz.next m) F hf.2 hF ?_ hc.2
+      rw [he, Tree.canon_eq nz env m]
+  | ret _ _ | revert _ _ | stop | invalid => intro _ _ _ _ _ _ _; trivial
 
-theorem rdCopy_keeps (env : Env) (j o n c : Nat) : Keeps env (rdCopy j o n c) := by
-  unfold rdCopy
-  split
-  · exact fun _ _ => trivial
-  · exact fun _ hk => ⟨trivial, hk⟩
+/-- **The definitions hold where `canon` reads them.** For a tree whose definitions read only
+observations before their own (`Tree.fresh`), every guard holds in the environment `canon`
+builds, wherever the guards that are not definitions hold there. Who discharges the hypotheses:
+`fresh` by evaluating it on the tree (it holds for every tree `trace` lifts from a state whose
+expressions read only observations before its index, as the entry state and the census's
+restart states do); `Conds` is the run's own fact, as for any traced tree. -/
+theorem Tree.described_canon (t : Tree) (env : Env) (m : Nat) (hf : t.fresh m = true)
+    (hc : t.Conds (t.canon env m) m) : t.Described (t.canon env m) :=
+  t.described_of env m _ hf (fun _ _ => rfl) (Tree.canon_eq t env m) hc
 
-theorem plainStep_keeps {env : Env} {ev : Expr → Nat} (hev : EvOf env ev) {cfg : Cfg}
-    {σ σ' : SymState} {op : PlainOp} {node : Tree → Tree}
-    (h : plainStep cfg (some ev) σ op = .ok (node, σ')) : Keeps env node := by
-  unfold plainStep at h
-  dsimp only at h
-  split at h <;> (repeat' split at h) <;> (try cases h) <;> (try exact fun _ hk => hk) <;>
-    (try exact rdCopy_keeps env _ _ _ _)
-  all_goals
-    intro k hk
-    have hf := Option.some.inj ‹some ev = some _›
-    subst hf
-    exact expGuards_keeps rfl (by rw [hev, toNat_mod_W]) _ hk
+/-- **Definitions never make a tree `off`.** A tree without observing instructions whose
+definitions read only earlier observations, and whose other guards hold in `canon`'s environment,
+is never `off` there. Who discharges the hypotheses: as for `Tree.described_canon`; `effFree` by
+evaluation. -/
+theorem Tree.canon_ne_off (t : Tree) (env : Env) (m : Nat) (hf : t.fresh m = true)
+    (hc : t.Conds (t.canon env m) m) (he : t.effFree = true) (e : Frame.State) :
+    t.run (t.canon env m) e ≠ .off :=
+  Tree.run_ne_off_of_described _ t (t.described_canon env m hf hc) he e
 
-theorem callStep_keeps {env : Env} {ev : Option (Expr → Nat)} {σ σ' : SymState} {op : MessageOp}
-    {m : Nat} {node : Tree → Tree} (h : callStep ev σ op m = .ok (node, σ')) : Keeps env node := by
-  unfold callStep at h
-  dsimp only at h
-  split at h
-  · cases h
-  · split at h
-    · cases h; exact fun _ hk => hk
-    · cases h
-
-theorem createStep_keeps {env : Env} {σ σ' : SymState} {op : MessageOp} {m : Nat}
-    {node : Tree → Tree} (h : createStep σ op m = .ok (node, σ')) : Keeps env node := by
-  unfold createStep at h
-  dsimp only at h
-  split at h
-  · cases h
-  · split at h
-    · cases h; exact fun _ hk => hk
-    · cases h
-
-theorem haltStep_described {env : Env} {σ : SymState} {l : HaltOp} {t : Tree}
-    (h : haltStep σ l = .ok t) : t.Described env := by
-  unfold haltStep at h
-  dsimp only at h
-  split at h <;> (repeat' split at h) <;> (try cases h) <;> trivial
-
-/-- **The guards of a traced tree hold where it was traced.** When `ev` is what the expressions
-are in `env`, every guard `trace` adds holds in `env`. -/
-theorem lift_described {env : Env} {ev : Expr → Nat} (hev : EvOf env ev) (cfg : Cfg)
-    (getOp : Nat → Option Op) (jumpOk : Nat → Bool) :
-    ∀ (fuel : Nat) (σ : SymState) (t : Tree), lift cfg getOp jumpOk (some ev) fuel σ = .ok t →
-      t.Described env := by
-  intro fuel
-  induction fuel with
-  | zero => intro σ t h; cases h
-  | succ fuel ih =>
-    intro σ t h
-    simp only [lift] at h
-    cases hop : getOp σ.pc with
-    | none => rw [hop] at h; cases h; trivial
-    | some o =>
-      rw [hop] at h
-      rcases o with l | n | j
-      · simp only at h
-        cases hcc : conc (some ev) (haltLits l) σ with
-        | mk g σ₁ =>
-          rw [hcc] at h
-          simp only at h
-          obtain ⟨t', ht', rfl⟩ := Except.map_eq_ok h
-          exact conc_keeps hev _ σ hcc _ (haltStep_described ht')
-      · cases n with
-        | plain op =>
-          simp only at h
-          cases hcc : conc (some ev) (plainLits op) σ with
-          | mk g σ₁ =>
-            rw [hcc] at h
-            simp only at h
-            split at h
-            · rename_i node σ' hp
-              obtain ⟨t', ht', rfl⟩ := Except.map_eq_ok h
-              exact conc_keeps hev _ σ hcc _ (plainStep_keeps hev hp _ (ih σ' t' ht'))
-            · cases h
-        | push bs le =>
-          simp only at h
-          split at h
-          · cases h
-          · split at h
-            · obtain ⟨t', ht', rfl⟩ := Except.map_eq_ok h
-              exact ih _ t' ht'
-            · cases h
-        | message x =>
-          simp only at h
-          cases hx : callArity x with
-          | none =>
-            rw [hx] at h
-            simp only at h
-            cases hy : createArity x with
-            | none => rw [hy] at h; cases h
-            | some m =>
-              rw [hy] at h
-              simp only at h
-              cases hcc : conc (some ev) [1, 2] σ with
-              | mk g σ₁ =>
-                rw [hcc] at h
-                simp only at h
-                split at h
-                · rename_i node σ' hp
-                  obtain ⟨t', ht', rfl⟩ := Except.map_eq_ok h
-                  exact conc_keeps hev _ σ hcc _ (createStep_keeps hp _ (ih σ' t' ht'))
-                · cases h
-          | some m =>
-            rw [hx] at h
-            simp only at h
-            cases hcc : conc (some ev) [m - 4, m - 3, m - 2, m - 1] σ with
-            | mk g σ₁ =>
-              rw [hcc] at h
-              simp only at h
-              split at h
-              · rename_i node σ' hp
-                obtain ⟨t', ht', rfl⟩ := Except.map_eq_ok h
-                exact conc_keeps hev _ σ hcc _ (callStep_keeps hp _ (ih σ' t' ht'))
-              · cases h
-        | dupn _ => cases h
-        | swapn _ => cases h
-        | exchange _ => cases h
-      · cases j with
-        | jumpdest =>
-          simp only at h
-          obtain ⟨t', ht', rfl⟩ := Except.map_eq_ok h
-          exact ih _ t' ht'
-        | jump =>
-          simp only at h
-          split at h
-          · split at h
-            · rename_i g d hl
-              split at h
-              · obtain ⟨t', ht', rfl⟩ := Except.map_eq_ok h
-                exact litOf_keeps hev hl _ (ih _ t' ht')
-              · cases h
-            · cases h
-          · cases h
-        | jumpi =>
-          simp only at h
-          split at h
-          · split at h
-            · rename_i ht
-              obtain ⟨t', ht', rfl⟩ := Except.map_eq_ok h
-              exact guardCond_keeps hev ht _ (ih _ t' ht')
-            · rename_i ht
-              split at h
-              · rename_i g d hl
-                split at h
-                · obtain ⟨t', ht', rfl⟩ := Except.map_eq_ok h
-                  exact guardCond_keeps hev ht _ (litOf_keeps hev hl _ (ih _ t' ht'))
-                · cases h
-              · cases h
-            · rename_i ht
-              simp only [taken] at ht
-              split at ht <;> cases ht
-          · cases h
-
-theorem trace_described {env : Env} {ev : Expr → Nat} (hev : EvOf env ev) {cfg : Cfg}
-    {getOp : Nat → Option Op} {jumpOk : Nat → Bool} {fuel : Nat} {σ : SymState} {t : Tree}
-    (h : trace cfg getOp jumpOk ev fuel σ = .ok t) : t.Described env :=
-  lift_described hev cfg getOp jumpOk fuel σ t h
-
-/-- **Traced from the frame's own words, a tree without observations is the frame's run.** For a
-tree `trace` lifts from the entry state with `ev` reading the expressions in the environment of
-the call (`EvOf`), and no observing instruction on it, the frame's run is the tree's run. -/
+/-- **Traced from the frame's own words, a tree whose guards hold and which observes nothing is
+the frame's run.** Who discharges the hypotheses: `Reads` and `Cfg.Holds` as for `lift_cont`;
+`effFree` and `Described` by evaluating `Tree.effFree` and `Tree.holds` on the tree, or
+`Described` by `Tree.described_canon` for `canon`'s environment. -/
 theorem trace_entry_eq {cfg : Cfg} {getOp : Nat → Option Op} {jumpOk : Nat → Bool}
-    {ev : Expr → Nat} {fuel : Nat} {t : Tree} (h : trace cfg getOp jumpOk ev fuel .entry = .ok t)
+    {ev : Steps} {fuel : Nat} {t : Tree} (h : trace cfg getOp jumpOk ev fuel .entry = .ok t)
     (hf : t.effFree = true) (ctx : CallContext) (hc : Reads ctx.code getOp jumpOk)
     (hcfg : cfg.Holds ctx) (s : Frame.State) (hs : s.machine.stack = [])
     (hm : s.machine.memory = .empty) (obs : Nat → U256)
-    (hev : EvOf { ctx, store := storeOf ctx s, obs } ev) :
+    (hd : t.Described { ctx, store := storeOf ctx s, obs }) :
     Res.of (Frame.run ⟨0, ctx, s⟩) = t.run { ctx, store := storeOf ctx s, obs } (strip s) :=
-  (trace_entry h ctx hc hcfg s hs hm obs).eq
-    (Tree.run_ne_off_of_described _ t (trace_described hev h) hf _)
+  (trace_entry h ctx hc hcfg s hs hm obs).eq (Tree.run_ne_off_of_described _ t hd hf _)
+
+/-! ## The words of one of Jaune's runs -/
+
+/-- The running frame before each instruction of the frame Jaune runs from `r`, in order: the
+instruction events of `FastRun.runFrame` for that frame, not its children. -/
+def frameSteps (r : Frame.Running) : Array Frame.Running :=
+  let msg : Message :=
+    { context := r.context, kind := .call, codeAddress := none, target := none, gas := 0,
+      stateGasGrant := 0, transfersValue := false, disablePrecompiles := false }
+  let sink : Trace.Sink (StateM (Array Frame.Running)) := fun
+    | .instruction c _ before _ => if c.frame == 0 then modify (·.push before) else pure ()
+    | _ => pure ()
+  ((FastRun.runFrame sink msg r ⟨"", 0, 1⟩ 1).run #[]).2
+
+/-- `trace`'s reading of a run given by the running frame before each of its instructions, from
+the `start`-th on. -/
+def Steps.ofRuns (rs : Array Frame.Running) (start : Nat) : Steps where
+  word n p := (((rs[start + n]?).bind fun r => r.state.machine.stack[p]?).map (·.toNat)).getD 0
+  rdsize n := ((rs[start + n + 1]?).map (·.state.machine.returnData.length)).getD 0
+
+/-- The environment of that run as `trace` numbers its observations: `.obs n` is the word
+instruction `n` (counted from `start`) left on top of the stack, `Env.rd n` the return data after
+it. -/
+def Env.ofRuns (ctx : CallContext) (store : U256 → U256) (rs : Array Frame.Running) (start : Nat) :
+    Env where
+  ctx := ctx
+  store := store
+  obs n := ((rs[start + n + 1]?).bind (·.state.machine.stack.head?)).getD 0
+  rd n := ((rs[start + n + 1]?).map (·.state.machine.returnData)).getD []
 
 end Dreggference.Evm.Sym
