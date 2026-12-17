@@ -2,7 +2,7 @@
 import Dreggference.Evm.P3Wide
 
 /-!
-Fold each of the three WHIR suffix trees and materialize the selector
+Fold each WHIR suffix tree (three for S03, two for ExitP) and materialize the selector
 coordinates in query order. Input is the little-endian Poly192 draws,
 the big-endian 32-bit indices and the three sets of rows at the selected profile's widths.
 Return all packed folds in tree order, then all packed Cantor coordinates
@@ -36,8 +36,13 @@ private def step := 0x4c0
 private def stop := 0x4e0
 private def wt := 0x500
 private def prep := 0x700
+-- ExitP's 64-column base rows need 64 weight words from `wt`, so its
+-- caches and accumulators sit higher (`big`).
+private def prepAt (big : Bool) := if big then 0xd00 else prep
 private def accum := 0xa00
 private def out := 0x1c00
+private def accumAt (big : Bool) := if big then 0x1000 else accum
+private def outAt (big : Bool) := if big then 0x2200 else out
 private def table := 0xa000
 
 #guard accum + 96*43 ≤ out
@@ -61,9 +66,9 @@ private def weights : EvmFn :=
 -- For each column, cache all scalar multipliers of the three cubic
 -- planes of its weight. The row set shares 9 words for base-field
 -- symbols or 18 when the symbols also have three cubic coefficients.
-private def prepare (small : Bool) : EvmStmt :=
+private def prepare (big small : Bool) : EvmStmt :=
   seqList ((List.range 3).flatMap fun side =>
-    let p := prep+192*side
+    let p := prepAt big+192*side
     let x := eMload (g base)
     let y := eShr x (c 1)
     let z := if side == 0 then x else if side == 1 then y else eXor x y
@@ -103,10 +108,10 @@ private def scalar (p : Nat) : EvmStmt :=
 -- Read one symbol and accumulate products on the low, high and mixed
 -- planes. The quadratic reduction below is linear in the products,
 -- so it can be performed just once per row.
-private def product (small : Bool) : EvmStmt :=
+private def product (big small : Bool) : EvmStmt :=
   let part := fun i =>
     let a := if i == 0 then dup 2 else add (dup (i+3)) (32*i)
-    seqList [if small then scalar (prep+192*i) else cubic (prep+192*i),
+    seqList [if small then scalar (prepAt big+192*i) else cubic (prepAt big+192*i),
       a,swap 1,dup 2,op 0x51,op 0x18,swap 1,op 0x52]
   -- Interpolation weights sum to one. Use the last symbol as the
   -- constant term and multiply only the differences. XOR on the wire
@@ -123,7 +128,8 @@ private def combine : EvmStmt :=
   let mix := eMload (add (g dst) 64)
   eXor (eXor low (P3Wide.byCoeff high)) (eShl (eXor low mix) (c 1))
 
-private def group (small : Bool) (columns : Nat) : EvmFn :=
+private def group (big small : Bool) (columns : Nat) : EvmFn :=
+  let accum := accumAt big
   let stride := if small then 8 else 24
   { name := if small then "_baseRows" else "_extensionRows"
     body := seqList [
@@ -132,9 +138,9 @@ private def group (small : Bool) (columns : Nat) : EvmFn :=
       put base (c wt), put coin (add (g idx) ((columns-1)*stride)),
       whileDo (eLt (g base) (c (wt+32*(columns-1)))) (seqList [
         -- Carry [distance to last symbol, stop, source, destination] through the hot inner loop.
-        prepare small, eSub (g coin) (g idx), g stop, g idx, c accum,
+        prepare big small, eSub (g coin) (g idx), g stop, g idx, c accum,
         whileDo (eLt (dup 2) (dup 3)) (seqList [
-          product small, c 96, op 1, swap 1, c (columns*stride), op 1, swap 1]),
+          product big small, c 96, op 1, swap 1, c (columns*stride), op 1, swap 1]),
         pop, pop, pop, pop,
         inc base 32, inc idx stride]),
       put dst (c accum),
@@ -143,9 +149,9 @@ private def group (small : Bool) (columns : Nat) : EvmFn :=
           (if small then P3Wide.readK table (g idx) else P3Wide.readF table (g idx))),
         inc idx (columns*stride), inc tmp 32, inc dst 96])] }
 
-private def process (count offset start output columns : Nat) (small : Bool) : EvmStmt := seqList [
+private def process (big : Bool) (count offset start output columns : Nat) (small : Bool) : EvmStmt := seqList [
   put src (c (offset*24)), put stop (c (32*columns)), .callFn P3Wide.fns.size,
-  put idx (c start), put tmp (c output), put stop (c (accum+96*count)),
+  put idx (c start), put tmp (c output), put stop (c (accumAt big+96*count)),
   .callFn (P3Wide.fns.size + if small then 1 else 2)]
 
 -- Plonky3 Cantor vectors in the wire polynomial basis, as derived by
@@ -196,37 +202,50 @@ private def selectors (start output count bits depth : Nat) : EvmStmt :=
       chunk 0, if bits > 8 then chunk 8 else .skip,
       inc src 4, inc dst (32*bits)]),pop]
 
+-- Trees are (queries, first fold draw, columns, index bits, selector bits);
+-- the first carries base-field rows, the rest extension rows of one width.
+private def framed (big : Bool) (drawBytes : Nat) (trees : List (Nat × Nat × Nat × Nat × Nat)) :
+    EvmProg :=
+  let counts := trees.map fun t => t.1
+  let total := counts.sum
+  let draws := drawBytes + 4*total
+  let before (i : Nat) := (counts.take i).sum
+  let base := (trees.head?.map fun t => t.2.2.1).getD 16
+  let columns := ((trees.drop 1).head?.map fun t => t.2.2.1).getD 16
+  let rowBytes (i : Nat) := if i == 0 then 8*base else 24*columns
+  let rowStart (i : Nat) := draws + ((List.range i).map fun j => (counts.getD j 0)*rowBytes j).sum
+  let o := outAt big
+  let points := o + 32*total
+  let selectorsAt (i : Nat) :=
+    points + ((List.range i).map fun j => 32*(trees.getD j (0,0,0,0,0)).2.2.2.2*(counts.getD j 0)).sum
+  let depth := (trees.map fun t => t.2.2.2.1).foldl max 0
+  { fns := P3Wide.fns ++ #[weights, group big true base, group big false columns]
+    main := seqList ([
+      check (eIsZero eCallvalue),
+      check (eEq eCalldataSize (c (rowStart trees.length))),
+      P3Wide.init table] ++
+      trees.zipIdx.map (fun (t, i) =>
+        process big t.1 t.2.1 (rowStart i) (o+32*before i) t.2.2.1 (i == 0)) ++
+      [generators depth] ++
+      trees.zipIdx.map (fun (t, i) =>
+        selectors (drawBytes+4*before i) (selectorsAt i) t.1 t.2.2.2.2 t.2.2.2.1) ++
+      [c (selectorsAt trees.length-o),c o,.halt .returnOp]) }
+
 private def scheduled (n0 n1 n2 : Nat) (d0 d1 d2 : Nat) (bits0 bits1 : Nat)
     (drawBytes columns thirdDraw : Nat) : EvmProg :=
-  let total := n0+n1+n2
-  let draws := drawBytes + 4*total
-  let extensionRow := 24*columns
-  let points := out + 32*total
-  let second := points + 32*bits0*n0
-  let third := second + 32*bits1*n1
-  { fns := P3Wide.fns ++ #[weights, group true 16, group false columns]
-    main := seqList [
-      check (eIsZero eCallvalue),
-      check (eEq eCalldataSize (c (draws + 128*n0 + extensionRow*(n1+n2)))),
-      P3Wide.init table,
-      process n0 11 draws out 16 true,
-      process n1 17 (draws+128*n0) (out+32*n0) columns false,
-      process n2 thirdDraw (draws+128*n0+extensionRow*n1) (out+32*(n0+n1)) columns false,
-      generators d0,
-      selectors drawBytes points n0 bits0 d0,
-      selectors (drawBytes+4*n0) second n1 bits1 d1,
-      selectors (drawBytes+4*(n0+n1)) third n2 5 d2,
-      c (third+32*5*n2-out),c out,.halt .returnOp] }
+  framed false drawBytes
+    [(n0, 11, 16, d0, bits0), (n1, 17, columns, d1, bits1), (n2, thirdDraw, columns, d2, 5)]
 
 def prog (rate : Nat) : EvmProg :=
   if rate == 5 then scheduled 43 31 22 18 16 15 13 9 768 16 23
   else if rate == 8 then scheduled 27 22 17 21 19 18 13 9 768 16 23
   else { fns := #[], main := check (c 0) }
 
--- Exit1 binds 15 packed variables as 4, 3, 3 and 5. The last two
--- trees carry eight extension symbols per query.
+-- ExitP binds 15 packed variables as 6, 3 and a final 6: 27 base rows of
+-- 64 symbols (fold draws 11 to 16, 9 selector bits of a 17-bit index), then
+-- 18 rows of 8 extension symbols (draws 19 to 21, 6 bits of 18). 28 draws.
 def exit1 : EvmProg :=
-  scheduled 27 22 18 19 18 17 11 8 720 8 22
+  framed true (28*24) [(27, 11, 64, 17, 9), (18, 19, 8, 18, 6)]
 
 theorem prog_refines (rate : Nat) (code : ByteArray)
     (hc : (prog rate).compile = .ok code)
