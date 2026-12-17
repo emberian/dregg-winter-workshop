@@ -224,11 +224,21 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-if running; then echo "hbox_verdict: a verdict is already running on hbox; see --show" >&2; exit 3; fi
+# One verdict at a time: a run holds run/claim from here until its driver's PID file is written, and
+# the driver's process group after that (two calls a minute apart both passed a PID-file check made
+# before the export and rsync, and the second sync overwrote the first run's tree). A claim older
+# than 30 minutes with no driver alive is a dead caller's and is taken over.
+claim() {
+  "${SSH[@]}" "mkdir -p $D/run; if mkdir $D/run/claim 2>/dev/null; then exit 0; fi
+    if test -s $D/run/verdict.pid && kill -0 -- -\$(cat $D/run/verdict.pid) 2>/dev/null; then exit 3; fi
+    [ \$(( \$(date +%s) - \$(stat -c %Y $D/run/claim) )) -ge 1800 ] && rm -rf $D/run/claim && mkdir $D/run/claim && exit 0
+    exit 3"
+}
+if running || ! claim; then echo "hbox_verdict: a verdict is already running or starting on hbox; see --show" >&2; exit 3; fi
 SHA=$(git rev-parse --short "$REV")
 RUN=$(date +%Y%m%d-%H%M%S)-$SHA
 STAGE=$(mktemp -d "${TMPDIR:-/tmp}/dww-verdict.XXXXXX")
-trap 'rm -rf "$STAGE"' EXIT
+trap 'rm -rf "$STAGE"; "${SSH[@]}" "rmdir $D/run/claim 2>/dev/null" || true' EXIT
 git archive --format=tar "$REV" | tar -x -C "$STAGE"
 cp -p scripts/hbox_verdict.sh "$STAGE/scripts/hbox_verdict.sh"   # the driver as you have it
 for p in ${WITH[@]+"${WITH[@]}"}; do
@@ -253,7 +263,7 @@ rsync -rlc --no-times --delete --exclude .lake/ --exclude /target/ ${PROTECT[@]+
   -e "ssh -o ServerAliveInterval=15" "$STAGE/" "hbox:$D/src/"
 # Only nohup is backgrounded (`cd X && nohup ... &` would leave a subshell holding ssh's channel
 # until the run ends, and $! would name that subshell instead of timeout, the group leader).
-"${SSH[@]}" "cd $D/src || exit 1; nohup setsid timeout 8h bash scripts/hbox_verdict.sh --on-hbox $D/logs/$RUN ${SEL[*]+${SEL[*]}} > $D/logs/$RUN/driver.log 2>&1 < /dev/null & echo \$! > $D/run/verdict.pid; echo $REV $SHA ${WITH[*]+with ${WITH[*]}} > $D/logs/$RUN/rev"
+"${SSH[@]}" "cd $D/src || exit 1; nohup setsid timeout 8h bash scripts/hbox_verdict.sh --on-hbox $D/logs/$RUN ${SEL[*]+${SEL[*]}} > $D/logs/$RUN/driver.log 2>&1 < /dev/null & echo \$! > $D/run/verdict.pid; rmdir $D/run/claim; echo $REV $SHA ${WITH[*]+with ${WITH[*]}} > $D/logs/$RUN/rev"
 echo "hbox_verdict: run $RUN ($REV = $SHA) started; scripts/hbox_verdict.sh --show $RUN"
 if [ "$WAIT" -eq 1 ]; then
   while running; do sleep 60; done
