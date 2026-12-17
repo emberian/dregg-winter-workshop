@@ -43,6 +43,11 @@ struct Upstreams {
     eth_offer: String,
     /// Snapshot written by `eth-activity`.
     eth_feed: PathBuf,
+    /// The description's `authority.serve_root`: the pin of the principal whose Authmesh grant
+    /// lets an operator serve a model. With none, no operator is authorized and no worker report
+    /// is relayed as available.
+    #[serde(skip)]
+    serve_root: Option<[u8; 32]>,
 }
 
 /// Replace each `${NAME}` in `text` with `lookup(NAME)`.
@@ -83,6 +88,15 @@ impl Upstreams {
         if root["schema"] != "dreggfi-network/1" {
             return Err("expected a dreggfi-network/1 description".into());
         }
+        let serve_root = match root["authority"]["serve_root"].as_str() {
+            None => None,
+            Some(text) => Some(
+                hex::decode(text)
+                    .ok()
+                    .and_then(|b| b.try_into().ok())
+                    .ok_or("authority.serve_root is not 32 bytes of hex")?,
+            ),
+        };
         let mut gateway = root["gateway"].take();
         for value in gateway
             .as_object_mut()
@@ -93,7 +107,8 @@ impl Upstreams {
                 *text = expand(text, lookup)?;
             }
         }
-        let parsed: Self = serde_json::from_value(gateway).map_err(|e| e.to_string())?;
+        let mut parsed: Self = serde_json::from_value(gateway).map_err(|e| e.to_string())?;
+        parsed.serve_root = serve_root;
         for upstream in [
             &parsed.wallet,
             &parsed.lab,
@@ -223,10 +238,47 @@ fn bounded_json(reader: impl Read, limit: u64) -> Option<Vec<u8>> {
 /// Largest worker report relayed: a ready offer carries its `DRGOFFR1` bytes in hex (about 8 KiB).
 const MAX_REPORT: u64 = 16 << 10;
 
-/// Relay a worker report. The gateway is not trusted with offers: a buyer checks the signed offer
-/// against the registry, so the gateway passes the bytes on and, when the worker cannot be
-/// reached, says only that it is unavailable.
-fn model(agent: &ureq::Agent, endpoint: &str, offer: bool) -> Response {
+/// Whether a worker report may be relayed as it is: it claims nothing (not available, not
+/// ready), or it carries a `DRGOFFR1` offer signed by its key and a serving grant
+/// (`serve_grant`) by which the root pinned by `serve_root` lets that key serve the offer's model
+/// at `now_unix_s`. The registry check (identity, bond, endpoints) stays with the buyer.
+fn authorized(report: &[u8], serve_root: Option<&[u8; 32]>, now_unix_s: u64) -> bool {
+    use dreggference_wire::service_offer::{authority, SignedServiceOffer};
+    let Ok(report) = serde_json::from_slice::<serde_json::Value>(report) else {
+        return false;
+    };
+    if report["available"] != serde_json::Value::Bool(true) && report["status"] != "ready" {
+        return true;
+    }
+    let bytes = |field: &str| report[field].as_str().and_then(|h| hex::decode(h).ok());
+    let (Some(root), Some(wire), Some(grant)) = (serve_root, bytes("offer"), bytes("serve_grant")) else {
+        return false;
+    };
+    let (Ok(signed), Ok(grant)) = (SignedServiceOffer::from_bytes(&wire), dregg_authmesh::GrantRecord::from_bytes(&grant)) else {
+        return false;
+    };
+    signed.verify_signature().is_ok()
+        && grant
+            .grant_to(
+                &signed.offer.authority_host(),
+                root,
+                &signed.mldsa44_pk,
+                authority::serve_target(signed.offer.model_id),
+                authority::SERVE,
+                &wire,
+                now_unix_s,
+            )
+            .is_ok()
+}
+
+const OFFER_UNAVAILABLE: &[u8] = br#"{"version":2,"available":false}"#;
+
+/// Relay a worker report. For an offer route (`serving` holds the description's serving root,
+/// itself possibly absent) the gateway relays a report that claims availability only when
+/// [`authorized`] accepts it, and says only that the worker is unavailable otherwise or when the
+/// worker cannot be reached. The site this gateway serves trusts it for that check; a native
+/// buyer repeats it, with the registry check besides.
+fn model(agent: &ureq::Agent, endpoint: &str, serving: Option<Option<&[u8; 32]>>, now_unix_s: u64) -> Response {
     let data = agent
         .get(endpoint)
         .timeout(Duration::from_secs(3))
@@ -234,12 +286,10 @@ fn model(agent: &ureq::Agent, endpoint: &str, offer: bool) -> Response {
         .ok()
         .filter(|r| r.status() == 200)
         .and_then(|r| bounded_json(r.into_reader(), MAX_REPORT))
-        .unwrap_or_else(|| {
-            if offer {
-                br#"{"version":2,"available":false}"#.to_vec()
-            } else {
-                br#"{"phase":"unavailable","ready":false}"#.to_vec()
-            }
+        .filter(|report| serving.is_none_or(|root| authorized(report, root, now_unix_s)))
+        .unwrap_or_else(|| match serving {
+            Some(_) => OFFER_UNAVAILABLE.to_vec(),
+            None => br#"{"phase":"unavailable","ready":false}"#.to_vec(),
         });
     Response::bytes(200, data)
 }
@@ -328,7 +378,8 @@ fn route(to: &Upstreams, agent: &ureq::Agent, req: &Request) -> Response {
     let p = path(&req.target);
     if req.method != "POST" {
         if let Some((endpoint, offer)) = monitor(to, &req.target) {
-            return model(agent, endpoint, offer);
+            let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            return model(agent, endpoint, offer.then_some(to.serve_root.as_ref()), now);
         }
         match p {
             "/v1/eth/activity" => return activity(&to.eth_feed, SystemTime::now()),
@@ -743,7 +794,7 @@ mod tests {
                 )
                 .into_bytes(),
             );
-            let mut response = model(&agent(), &format!("{url}/status"), offer);
+            let mut response = model(&agent(), &format!("{url}/status"), offer.then_some(None), 0);
             assert_eq!(response.status, 200);
             assert_eq!(response.cache, Some("no-store"));
             let mut data = String::new();
@@ -751,6 +802,75 @@ mod tests {
             assert_eq!(data, expected);
             assert!(server.join().unwrap().0.starts_with("GET /status "));
         }
+    }
+
+    #[test]
+    fn relays_an_available_offer_only_with_a_serving_grant_from_the_pinned_root() {
+        use dregg_authmesh::{AuthGrant, GrantRecord, GrantScope, PrincipalGenesis, MLDSA44_AUTH_CONTEXT};
+        use dreggference_wire::operator_endpoint::{kind, push_entry};
+        use dreggference_wire::service_offer::{authority, OfferSigner, ServiceOffer, Settlement};
+        const NOW: u64 = 1_800_000_000;
+        let operator = OfferSigner::from_ed448_seed(&[0x44; 57]);
+        let mut endpoints = Vec::new();
+        push_entry(&mut endpoints, kind::SESSION, b"wss://operator.example/bonsai").unwrap();
+        let offer = ServiceOffer {
+            program_id: [1; 32],
+            cluster_genesis: [2; 32],
+            operator: [3; 32],
+            model_id: 7,
+            model_root: [4; 32],
+            model_sha256: [5; 32],
+            endpoints,
+            settlement: Settlement::SolanaPool5 { pool: [6; 32], asset: [0; 32] },
+            payee_owner: [8; 32],
+            unit_price: 1,
+            max_ticks: 16,
+            ticks_per_token: 4,
+            worker_ed448_pk: [9; 57],
+            issued_unix_s: NOW,
+            expires_unix_s: NOW + 60,
+        };
+        let wire = operator.sign(offer.clone()).unwrap().to_bytes();
+        // A grant from the root with key seed `seed` to the operator for `model`.
+        let grant = |seed: u8, model: u64| {
+            let (pk, sk) = qsag_cred::ml_dsa_keygen_from_seed(qsag_cred::MlDsaLevel::MlDsa44, &[seed; 32]);
+            let pk: [u8; 1312] = pk.try_into().unwrap();
+            let root = PrincipalGenesis::of_key(&pk).id();
+            let (bushel, object) = authority::serve_target(model);
+            let child = AuthGrant {
+                root,
+                holder: PrincipalGenesis::of_key(operator.pk()).id(),
+                scope: GrantScope::Object(bushel, object),
+                ops_mask: 1 << authority::SERVE,
+                offset: 0,
+                cap: 0,
+                expiry_era: NOW + 3600,
+                caveats: Vec::new(),
+            };
+            let mut record = GrantRecord::default();
+            let message = record.delegation_message(&offer.authority_host(), root, &child);
+            let tag = qsag_cred::ml_dsa_sign_deterministic(&sk, &message, MLDSA44_AUTH_CONTEXT).unwrap();
+            record.push(pk, child, tag);
+            (PrincipalGenesis::of_key(&pk).pin(), record.to_bytes())
+        };
+        let report = |grant: &[u8]| {
+            serde_json::json!({"version": 2, "status": "ready", "available": true, "offer": hex::encode(&wire), "serve_grant": hex::encode(grant)})
+                .to_string()
+                .into_bytes()
+        };
+        let (root, good) = grant(0x52, 7);
+        assert!(authorized(&report(&good), Some(&root), NOW));
+        // Not with no root pinned, after the grant expires, for a grant of another model or from
+        // another root, with the grant cut short, or with no grant at all.
+        assert!(!authorized(&report(&good), None, NOW));
+        assert!(!authorized(&report(&good), Some(&root), NOW + 3601));
+        assert!(!authorized(&report(&grant(0x52, 8).1), Some(&root), NOW));
+        assert!(!authorized(&report(&grant(0x53, 7).1), Some(&root), NOW));
+        assert!(!authorized(&report(&good[..good.len() - 1]), Some(&root), NOW));
+        let bare = serde_json::json!({"version": 2, "status": "ready", "available": true, "offer": hex::encode(&wire)});
+        assert!(!authorized(bare.to_string().as_bytes(), Some(&root), NOW));
+        // A report that claims nothing passes as it is.
+        assert!(authorized(br#"{"version":2,"status":"busy","available":false}"#, None, NOW));
     }
 
     #[test]

@@ -23,8 +23,11 @@ fn reopen(root: &Path) -> Result<Service> {
     if !root.join("offer.json").exists() {
         put_json(&root.join("offer.json"), &offer::test_terms())?;
     }
+    if !root.join("serve.grant").exists() {
+        offer::put_test_grant(root, now()? + 86_400);
+    }
     let mut files = vec![];
-    for name in ["deployment.json", "offer.json", "signer.key", "worker.key"] {
+    for name in ["deployment.json", "offer.json", "serve.grant", "signer.key", "worker.key"] {
         let file = root.join(name);
         files.push((file.clone(), fingerprint(&file)?));
     }

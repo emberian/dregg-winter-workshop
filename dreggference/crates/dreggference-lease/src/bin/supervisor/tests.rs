@@ -28,6 +28,7 @@ fn fixture() -> (tempfile::TempDir, Arc<Service>) {
     put(&root.join("owner.prf"), [9; 32]);
     put(&root.join("worker.key"), [8; 57]);
     put(&root.join("offer.json"), offer::test_terms().to_string());
+    offer::put_test_grant(&root, now() + 86_400);
     put(
         &root.join("deployment.json"),
         json!({
@@ -71,7 +72,7 @@ fn restart(root: &Path) -> Arc<Service> {
         model: root.join("model"),
         binary: root.join("worker"),
     };
-    let files = ["deployment.json", "offer.json", "owner.prf", "worker.key"]
+    let files = ["deployment.json", "offer.json", "serve.grant", "owner.prf", "worker.key"]
         .into_iter()
         .map(|s| {
             let p = root.join(s);
