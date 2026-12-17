@@ -1,8 +1,10 @@
 //! Link the wiring evaluator compiled from dsig-v2/lean/Dsig/Verifier/WiringC.lean (proved equal
 //! to `Dsig.Verifier.WiringSpec`'s weight and target by `Dsig.Verifier.WiringCEval`), which the
-//! wiring verifier runs, and the multiplier's receiver compiled from
-//! dsig-v2/lean/Dsig/Verifier/IntMulC.lean. `src/wiring_lean.rs` and `src/intmul_lean.rs` supply
-//! the operations the compiled code calls. A host without the pinned Lean toolchain cannot build
+//! wiring verifier runs, the claim batch's tiling weight compiled from
+//! dsig-v2/lean/Dsig/Verifier/ClaimBatchC.lean (proved equal to `Dsig.Verifier.ClaimBatchSpec`'s by
+//! `Dsig.Verifier.ClaimBatchCSound`), and the multiplier's receiver compiled from
+//! dsig-v2/lean/Dsig/Verifier/IntMulC.lean. `src/wiring_lean.rs`, `src/claim_batch_lean.rs` and
+//! `src/intmul_lean.rs` supply the operations the compiled code calls. A host without the pinned Lean toolchain cannot build
 //! the crate.
 
 fn main() {
@@ -24,6 +26,16 @@ fn main() {
             ("sw_wiring_target", "uint64_t %(uint64_t,uint64_t,uint64_t)"),
         ],
         "slab_wiring",
+    );
+    lean_c_link::link(
+        &std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../../lean"),
+        "Dsig/Verifier/ClaimBatchC.lean",
+        &[
+            ("cb_words_ok", "uint64_t %(uint64_t)"),
+            ("cb_claim_weight", "uint64_t %(uint64_t,uint64_t,uint64_t)"),
+            ("cb_batch_weight", "uint64_t %(uint64_t,uint64_t,uint64_t)"),
+        ],
+        "slab_claim_batch",
     );
     // The multiplier's receiver (dsig-v2/lean/Dsig/Verifier/IntMulC.lean, its kernels proved
     // equal to their sums by `Dsig.Verifier.IntMulCSound`); `src/intmul_lean.rs` supplies its

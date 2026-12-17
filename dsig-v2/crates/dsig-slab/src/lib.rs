@@ -52,6 +52,9 @@ pub mod blinded_port;
 pub mod carried_public;
 pub mod channel;
 pub mod claim_batch;
+// Its tests are its only caller until `claim_batch.rs` takes its tiling weight from it.
+#[cfg_attr(not(test), allow(dead_code))]
+mod claim_batch_lean;
 pub mod circuit;
 pub mod deferred;
 pub mod ext5;
