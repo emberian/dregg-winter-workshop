@@ -1,0 +1,49 @@
+\subsection{Backing a right while leaving its source open}
+\label{sec:backing}
+
+In the example above, a funded claim can change hands before the eventual supplier arrives. We need to distinguish the resources locked for that liability from the internal plan for delivering them. Under a fixed schedule of enforceable inflows \(I_t\) and outflows \(O_t\) for one fungible asset, with same-step credits usable before debits, minimum initial cover is
+\[
+ R_{\min}=\max_{t}\left(\sum_{j\le t}(O_j-I_j)\right)_+ .
+\]
+Necessity follows from the balance at each prefix, sufficiency by paying the prescribed schedule. Ten units due at time 20 and ten arriving at 21 give zero net cost over the horizon but require ten units of cover. When future arrivals are uncertain, a possible inflow cannot be counted as an enforceable one. Taking a maximum over histories for a fixed payment rule also leaves open how to choose that rule using only the observations available at the time.
+
+Consider the two suppliers in Table~\ref{tab:suppliers}. The first buyer offers five for one unit by slot 20. Before slot 10 another buyer might request either the cheaper price or the earlier deadline. Fixing A for the first buyer loses the cheap order. Fixing B loses the early order. With both suppliers irrevocably available, the house can wait and still meet either request. It must also have a fallback if nobody else arrives.
+\begin{table}[tbp]
+\centering
+\caption{The first buyer can use either supplier. Keeping the assignment open preserves two different future trades. The second request must arrive before the first binding dispatch deadline.}
+\label{tab:suppliers}
+\small
+\begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}lcc@{}}
+\toprule
+Supplier & Minimum price & Delivery by\\
+\midrule
+A & 3 & 20 \\
+B & 5 & 10 \\
+\midrule
+Second request & First buyer uses & Second buyer uses\\
+\midrule
+3 by 20 & B & A\\
+5 by 10 & A & B\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+Waiting has a hard limit. In a separate dispatch control, two plants start at zero, can each ramp up by two, and have capacities four and two. Their maximum downward changes are one and two. The output must meet demand exactly, with no storage. Both possible demand histories begin at two. For demand \((2,0,0)\) the first outputs must be \((0,2)\) or \((1,1)\). For \((2,6,6)\) they must be \((2,0)\). Every history has a feasible plan, yet there is no first move common to both. No proof of feasibility computed after seeing all three periods can justify the earlier guarantee.
+
+\subsection{A reserve bound for a different observer}
+
+Now consider \(m\) funded one-unit buyers and \(s\) eligible one-unit sellers at one price, with \(0\le s\le m\). All eligible sellers must sell. The house can buy up to \(A\) surplus lots and supply \(D\) from inventory. If \(X\) buyers receive a lot, feasibility forces
+\[
+ s-A\le X\le s+D .
+\]
+Allow all buyer wallets to pool their reports. Assume they learn the count and a uniform subset of that size, with no additional information about reserve use. The house's own view is excluded. Neighboring worlds differ by one seller.
+
+Put \(n=A+D+1\), \(q=e^\varepsilon\), and \(H(k)=\sum_{i=0}^{k-1}q^i\). If \(m\ge n\), the least possible \(\delta\) in (\ref{eq:dp}) is
+\begin{equation}
+  \delta_*=\frac{1}{H(\lfloor n/2\rfloor)+H(\lceil n/2\rceil)}.
+  \label{eq:reserve}
+\end{equation}
+For a lower bound, \(X>D\) is impossible at \(s=0\), and its complement is impossible at \(s=n\). Apply (\ref{eq:dp}) successively from both ends to the same interior book \(s=\lfloor n/2\rfloor\). The upper bounds on the complementary events sum to at least one.
+
+For attainment, choose \(j\in\{0,\ldots,n-1\}\) with weight \(q^{\min(j,n-1-j)}\), then clip \(s-A+j\) to \([0,m]\). Before clipping, adjacent laws on their overlap have ratios at most \(q\) in either direction. Each loses one endpoint of mass \(\delta_*\). Clipping and choosing buyers uniformly conditional on the count preserve the bound. If \(m<n\), the constant count \(\min(D,m)\) suffices. With 64 buyers, \(A=D=8\) and \(q=2\), (\ref{eq:reserve}) gives \(1/766\). If the same observer learns the exact house residual \(s-X\), it recovers \(s\) and the bound disappears. The finite-count lower bound is formalized for integer \(q\). The attainable mechanism is also checked using exact fractions.
+

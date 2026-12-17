@@ -1,0 +1,34 @@
+\section{Recovering a right}
+\label{sec:recovery}
+
+A label satisfying (\ref{eq:adequacy}) may tell a verifier everything it needs and still leave the intended beneficiary unable to act. We return to the worker who accepted three units of the buyer's future claim. Suppose the buyer is now offline. What evidence, backing and authority must survive a change of operator?
+
+\subsection{What a choice costs to retain}
+
+Let \(A\) be an owner's authorized set of providers and \(B\) the set actually available. If both sets are known, a positive match has a simple common witness \(i\in A\cap B\). In a model of independent local predicates on a shared label, \(N\) possible labels suffice for \(N\) providers and are necessary. If two different singleton matches shared a label, crossing one left instance with the other right instance would admit a mismatched pair.
+
+Now let the owner leave before \(B\) is known. A replacement must answer \(A\cap B\ne\varnothing\) for every possible future \(B\), using only a retained summary of \(A\). The \(N\) singleton queries determine all \(N\) membership bits. Thus \(N=128\) gives a seven-bit selected index versus 128 bits of exact offline state. These quantities buy different rights. A small root with a surviving external store moves the storage cost elsewhere.
+
+The timing of authority also prices coordination. Suppose two venues can exercise independently once a common branch has been chosen. Every division \((x,M-x)\) of \(M\) units must be supported. Extra backing permits combined exercise of at most \(M+S\). If one branch supports splits at \(x\ge y\), independence also permits the pair \((x,M-y)\), so \(x-y\le S\). Each branch covers at most \(S+1\) full splits. Partition the integers from \(0\) to \(M\) into consecutive groups of that size and grant the maximum left and right amounts in each. The exact minimum number of effective branches is
+\[
+ \lceil (M+1)/(S+1)\rceil
+       =\lfloor M/(S+1)\rfloor+1 .
+\]
+These are operational alternatives, which need not be public. A shared arbiter that chooses between competing exercises changes the independence assumption.
+
+\subsection{An obligation that outlives its implementation}
+
+In the workshop's semantic virtual machine, two transfers move a balance from 100 to 82 to 58. Within one invocation a wire connects them. If a participant holds the right to veto the second payment, fusing to the single unconditional effect 58 erases a choice. One possible replacement retains a bit \(b\) and the conditional result \(58+24b\). This preserves the simple monetary alternatives only if the holder keeps the same authority over \(b\), deadline, information and ability to exercise it. It would generally fail a grant allowing the holder to attach arbitrary code at the intermediate state.
+
+The same distinction arises across upgrades. In one separate three-process workshop control a tool response was parked before its handler was available. A later process installed the handler and completed a debit of 120 against a grant of 500. A subsequent attempt to debit 450 fit the original grant but exceeded the remaining 380. It was refused without changing the checkpoint. A permitted debit of 90 succeeded. The response was evidence for a particular call. The right to use it was checked against the live state. This test used a registered local policy and retained evidence. It did not demonstrate a private-market migration.
+
+For the worker, a replacement of the backing plan must preserve asset, amount, time, cost of exercise and the information available from the worker's retained records. If a new private opening is required, someone must be able and obliged to provide it. A proof that some matching opening exists has not yet discharged that obligation. Conversely, the buyer's earlier grant may already authorize the worker to collect without the buyer. A fresh decision retained by another owner cannot be supplied merely by predicting what that owner would choose.
+
+
+\subsection{When another party must participate}
+
+Our small ledger makes the distinction between a private policy and a power to execute it particularly clear. The parent generated every order. Separating three proving processes therefore removed the need for any one role to read all the orders in the ordinary execution. It did not make an outside party's fresh decision indispensable to the parent. The parent already had enough information to calculate every result.
+
+Consider two interfaces for Bob. In one, he gives the institution an irrevocable conditional instruction at admission. In the other, he reserves the right to approve or decline after learning a fact at dispatch. Even a predictor that gets Bob's answer right in every recorded example cannot replace the second interaction in an authorized execution. Conversely, requiring Bob to return in the first interface can strand a holder who paid for a service that was supposed to survive his departure.
+
+A useful replacement test therefore has two directions. Remove Bob after admission and attempt to recover the payment for which he already supplied sufficient authority. Then retain all the same state but request a different effect requiring his new approval. The replacement must still complete the first obligation without acquiring the second power. Replay of a completed history tests only the first direction, and only under the failures that history actually contains.

@@ -1,0 +1,19 @@
+\subsection{How the problem changed}
+\label{sec:origins}
+
+The first working example was bilateral. Two wallets in a local bank agreed on an exchange of 100 units of one asset for 250 of another. Each signed the combined transaction. Using either signature to authorize just one leg failed. A transaction with a faulty second leg, signed again by both parties, reversed the first leg while charging the fee. This tested atomicity after agreement. The same harness created both wallets and knew the terms. It taught us little about how participants who did not already know of one another could reach that agreement.
+
+A private automated market maker seemed a natural next step. An example exposed a limit of that approach before any proof cost entered the comparison. In a fee-free constant-product pool with reserves \(x,y\), let the trader exchange \(a\) for \(b\) and then \(c\) for \(d\), in the same direction with no intervening trade. The trader has two equations,
+\[
+    b=\frac{ay}{x+a},\qquad
+    d=\frac{c(y-b)}{x+a+c}.
+\]
+For exact positive trades with nonzero denominator,
+\[
+    x=\frac{ad(a+c)}{bc-ad},\qquad
+    y=\frac{b(x+a)}a .
+\]
+The sequence \(50\mapsto300,\ 150\mapsto300\) identifies the initial reserves as \(100,900\). The trader need never see the product constant. Fees, intervening activity and rounding change the equations. This calculation motivated testing what a participant learns even when everyone else is silent.
+
+Tied to this observation is a methodological choice. For each candidate rule we ask what a participant can deduce from the authorized answers of a perfectly faithful service. A protocol that realizes that service privately still owes those answers. We then vary the contract and measure what computation or backing the new rule requires.
+
