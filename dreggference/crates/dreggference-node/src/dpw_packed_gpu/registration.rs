@@ -120,7 +120,8 @@ impl DpwPackedGpuClient {
         let entry = reader
             .entry(name)
             .ok_or_else(|| client_err("missing registration entry"))?;
-        let tag = registration_tag(key, &entry.digest, layer, w.k, w.n, name, &w.raw_blocks);
+        let digest = entry.digest;
+        let tag = registration_tag(key, &digest, layer, w.k, w.n, name, &w.raw_blocks);
         let path = dir.join(format!("registration-{layer}"));
         let size =
             w.n.checked_mul(4)
@@ -163,9 +164,7 @@ impl DpwPackedGpuClient {
                     scale_mode: self.cfg.scale_mode,
                     col_scale,
                     group_manifest_root: summary.group_manifest_root,
-                    plp: r.layer,
-                    mask_public: r.mask,
-                    sketch: r.sketch,
+                    verifier: RegisteredVerifier::Indexed { digest },
                 },
                 summary,
                 memo_hit: true,
@@ -267,4 +266,4 @@ mod tests {
 
 #[cfg(test)]
 #[path = "registration_test.rs"]
-mod pipeline_tests;
+pub(super) mod pipeline_tests;

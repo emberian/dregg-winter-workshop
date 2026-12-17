@@ -64,7 +64,7 @@ use crate::bonsai_engine::{
     BonsaiProjectionBackend, BonsaiPtq1Weight, BonsaiWeightQuant,
 };
 use crate::dsketch::{
-    retire_entry, validate_packed_record, DsketchReader, SketchBank, SketchBankError, SketchMacKey,
+    validate_packed_record, DsketchReader, SketchBank, SketchBankError, SketchMacKey,
 };
 use crate::gguf_import::{
     quantize_activations_absmax, quantize_ptq1_columns, quantize_q4_0_columns,
@@ -1000,6 +1000,12 @@ pub struct DpwPackedGpuStats {
     pub compact_stream_receipts: u64,
     /// Packed records loaded and verified from the attached DRGSKT04 cache.
     pub dsketch_hits: u64,
+    /// Authenticated projection reads after registration, one per projection
+    /// even if the query needs several limbs or row slices.
+    pub dsketch_projection_reads: u64,
+    /// Largest decoded file record held across the queries of one projection.
+    /// Excludes scales, index, temporary decode buffers, session and model.
+    pub dsketch_largest_projection_bytes: usize,
     pub rejected_queries: u64,
     pub sk_reads: u64,
     pub rejected_sk_reads: u64,
@@ -1023,9 +1029,25 @@ struct RegisteredLocalPackedGroup {
     scale_mode: ScaleQuantMode,
     col_scale: Vec<f32>,
     group_manifest_root: [u8; 32],
-    plp: PackedStreamLayerParams,
-    mask_public: StreamMaskPublic,
-    sketch: PackedDirectStreamSketch,
+    verifier: RegisteredVerifier,
+}
+
+/// The ordinary file cache already authenticates a complete, indexed record.
+/// Keep its pin across projections, including while a registration batch is
+/// awaiting acknowledgements. Non-file and rotating-bank groups stay resident.
+enum RegisteredVerifier {
+    Resident(Box<PackedSketchRecord>),
+    Indexed { digest: [u8; 32] },
+}
+
+impl RegisteredVerifier {
+    #[cfg(test)]
+    fn resident(&self) -> &PackedSketchRecord {
+        match self {
+            Self::Resident(r) => r,
+            Self::Indexed { .. } => panic!("expected a resident verification record"),
+        }
+    }
 }
 
 struct ActivePrestagedPackedSession {
@@ -1410,10 +1432,16 @@ impl DpwPackedGpuClient {
     /// Attach an indexed DRGSKT04 cache. The container MAC under `key` and its CRS seed (the
     /// derived epoch CRS this client registers under) are checked now; every entry is checked
     /// against its actual quantized weight and packed public layer when registered. A mismatch
-    /// fails closed.
+    /// fails closed. A registered group retains its scales and entry digest.
+    /// Each projection rechecks one body through the same authenticated reader.
+    /// The caller must hold exclusive ownership through retirement, as for
+    /// registration. Never replace the underlying file during this session.
     pub fn load_dsketch(&mut self, path: &Path, key: &SketchMacKey) -> Result<usize, InferenceError> {
         if self.sketch_bank.is_some() {
             return Err(client_err("--dsketch and --sketch-bank are mutually exclusive"));
+        }
+        if self.groups.values().any(|g| matches!(g.verifier, RegisteredVerifier::Indexed { .. })) {
+            return Err(client_err("cannot replace a registered DRGSKT04 cache"));
         }
         let reader = DsketchReader::open(path, key)
             .map_err(|e| client_err(format!("open DRGSKT04 {}: {e}", path.display())))?;
@@ -1427,6 +1455,22 @@ impl DpwPackedGpuClient {
         }
         self.dsketch = Some((path.to_path_buf(), reader, key.clone()));
         Ok(entries)
+    }
+
+    fn projection_record(&mut self, name: &str, digest: &[u8; 32]) -> Result<PackedSketchRecord, InferenceError> {
+        let (_, reader, _) = self.dsketch.as_mut()
+            .ok_or_else(|| client_err("missing registered DRGSKT04 cache"))?;
+        if reader.entry(name).map(|e| &e.digest) != Some(digest) {
+            return Err(client_err(format!("registered DRGSKT04 pin mismatch for {name:?}")));
+        }
+        // load_packed rehashes the body against the authenticated index,
+        // checks the descriptor and refuses retired (zeroed) records.
+        let record = reader.load_packed(name)
+            .map_err(|e| client_err(format!("reload DRGSKT04 entry {name:?}: {e}")))?;
+        self.stats.dsketch_projection_reads += 1;
+        self.stats.dsketch_largest_projection_bytes = self.stats.dsketch_largest_projection_bytes
+            .max(record.decoded_residue_bytes());
+        Ok(record)
     }
 
     /// Attach a DRGSKT04 file of [`SketchBank`]s. Every group registered afterwards loads its bank,
@@ -1792,9 +1836,14 @@ impl DpwPackedGpuClient {
             if let Some(bank) = bank {
                 self.banks.insert(gid, bank);
             }
-            let (plp, mask_public, sketch) = if let Some(rec) = cached {
+            let verifier = if let Some(rec) = cached {
                 self.stats.dsketch_hits += 1;
-                (rec.layer, rec.mask, rec.sketch)
+                if let Some((_, reader, _)) = &self.dsketch {
+                    let entry = reader.entry(name).ok_or_else(|| client_err("missing registered sketch"))?;
+                    RegisteredVerifier::Indexed { digest: entry.digest }
+                } else {
+                    RegisteredVerifier::Resident(Box::new(rec))
+                }
             } else {
                 let block_cols = default_packed_block_cols(self.cfg.params.n, k, self.cfg.packed_rows)
                     .ok_or_else(|| {
@@ -1813,7 +1862,11 @@ impl DpwPackedGpuClient {
                 )?;
                 let sketch =
                     PackedDirectStreamSketch::build(&server.public, &iw, &SeedSource::OsEntropy)?;
-                (server.public, mask_public, sketch)
+                RegisteredVerifier::Resident(Box::new(PackedSketchRecord {
+                    layer: server.public,
+                    mask: mask_public,
+                    sketch,
+                }))
             };
             self.groups.insert(
                 name.to_string(),
@@ -1823,9 +1876,7 @@ impl DpwPackedGpuClient {
                     scale_mode,
                     col_scale: iw.col_scale,
                     group_manifest_root,
-                    plp,
-                    mask_public,
-                    sketch,
+                    verifier,
                 },
             );
         }
@@ -2812,7 +2863,7 @@ impl DpwPackedGpuClient {
     /// implementation below calls it): auto-registers `weight`, splits activations with direct `i16` limb
     /// fusion (`DPW_LIMB_FLAG_I16_FUSED`), consumes sub-row slices `[row_offset .. row_offset + active_rows)`
     /// of the active `StreamSession` with strict pre-decrypt `PackedDirectStreamSketch` (`sk_reads == 0`)
-    /// BEFORE releasing any tick, refreshes burned sketches on rejection, and dequantizes with
+    /// BEFORE releasing any tick, retires burned file records on rejection, and dequantizes with
     /// per-token & per-column scales. With `barrier_multi` the projection's queries (every limb and
     /// row chunk) go out as `DPW_MSG_QUERY_PACKED_MULTI` barriers of up to 8.
     ///
@@ -2825,6 +2876,7 @@ impl DpwPackedGpuClient {
         rows: usize,
     ) -> Result<Vec<f32>, InferenceError> {
         self.verified_projection = None;
+        self.ensure_connected()?;
         let padded = pad_speculative_rows_to_bucket(rows, self.cfg.row_bucket, usize::MAX);
         if padded == rows || x_rot.len() != rows * weight.k {
             return self.project_rotated_packed_exact(weight, x_rot, rows);
@@ -2854,9 +2906,35 @@ impl DpwPackedGpuClient {
         // Take `reg` and the active session out of `self` so the queries can borrow them while
         // `self` sends; both go back afterwards (the session only on success).
         let mut reg = self.groups.remove(&weight.name).expect("registered above");
+        // The only decoded file-backed record lives on this stack. Load it
+        // before reserving any projection slots, sending a query or releasing
+        // a payment. Never regenerate a missing or invalid cache entry here.
+        let loaded;
+        let record = match &reg.verifier {
+            RegisteredVerifier::Resident(r) => r.as_ref(),
+            RegisteredVerifier::Indexed { digest } => {
+                loaded = match self.projection_record(&weight.name, digest) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        self.groups.insert(weight.name.clone(), reg);
+                        self.mark_broken();
+                        return Err(err);
+                    }
+                };
+                &loaded
+            }
+        };
+        if record.layer.base.k != weight.k || record.layer.base.n_cols != weight.n
+            || reg.col_scale.len() != weight.n
+            || record.layer.packed_rows != self.cfg.packed_rows
+            || record.layer.base.layer != u64::from(reg.canonical_manifest_idx)
+        {
+            self.groups.insert(weight.name.clone(), reg);
+            return Err(client_err("projection differs from the registered packed geometry"));
+        }
         let mut pre = self.active_prestaged.take();
         let mut limbs = std::mem::take(&mut self.active_limbs);
-        let res = self.run_packed_projection(weight, &qa.data, rows, qa.q_max, &reg, &mut pre, &mut limbs);
+        let res = self.run_packed_projection(weight, &qa.data, rows, qa.q_max, &reg, record, &mut pre, &mut limbs);
         match res {
             Ok(y_limbs_and_plan) => {
                 self.active_prestaged = pre;
@@ -2875,24 +2953,30 @@ impl DpwPackedGpuClient {
                 Ok(out)
             }
             Err(err) => {
-                // Drop any staged sessions after an error/tamper so retries start clean, and
-                // retire & refresh the burned PackedDirectStreamSketch immediately.
+                // A burned file record must stay burned. Only resident groups
+                // can rebuild a verifier locally on this connection.
                 self.active_prestaged = None;
                 self.next_prestaged = None;
                 self.active_limbs = StepLimbSessions::default();
                 self.next_limbs = StepLimbSessions::default();
-                let retirement_error = if reg.sketch.is_retired() {
-                    self.dsketch
+                let retirement_error = if record.sketch.is_retired()
+                    && matches!(reg.verifier, RegisteredVerifier::Indexed { .. })
+                {
+                    let err = self.dsketch
                         .as_ref()
-                        .and_then(|(path, _, key)| retire_entry(path, key, &weight.name).err())
+                        .and_then(|(path, reader, _)| reader.retire_packed(path, &weight.name).err());
+                    self.mark_broken();
+                    err
                 } else {
                     None
                 };
-                if let Ok(iw) = weight.to_col_max_norm7_int_weight() {
-                    if let Ok(fresh) =
-                        PackedDirectStreamSketch::build(&reg.plp, &iw, &SeedSource::OsEntropy)
-                    {
-                        reg.sketch = fresh;
+                if let RegisteredVerifier::Resident(r) = &mut reg.verifier {
+                    if let Ok(iw) = weight.to_col_max_norm7_int_weight() {
+                        if let Ok(fresh) =
+                            PackedDirectStreamSketch::build(&r.layer, &iw, &SeedSource::OsEntropy)
+                        {
+                            r.sketch = fresh;
+                        }
                     }
                 }
                 self.groups.insert(weight.name.clone(), reg);
@@ -2919,11 +3003,12 @@ impl DpwPackedGpuClient {
         rows: usize,
         q_max: i32,
         reg: &RegisteredLocalPackedGroup,
+        record: &PackedSketchRecord,
         pre: &mut Option<ActivePrestagedPackedSession>,
         limbs: &mut StepLimbSessions,
     ) -> Result<(Vec<i64>, usize, i64), InferenceError> {
         let packed_rows = self.cfg.packed_rows;
-        let plp = reg.plp;
+        let plp = record.layer;
         let (lmax, n_limbs, base) = public_balanced_radix_plan_i16(&plp.base, q_max)?;
         let limbs_i16 = split_balanced_radix_i16(q_data, rows, weight.k, lmax, n_limbs, base)?;
         let limb_stride = rows * weight.k;
@@ -3038,9 +3123,9 @@ impl DpwPackedGpuClient {
                         QuerySession::Limb(0) => &pre.as_ref().expect("planned from the active session").session,
                         QuerySession::Limb(p) => &limbs.limbs[p - 1].session,
                     },
-                    plp: &reg.plp,
-                    mask_public: &reg.mask_public,
-                    sketch: &reg.sketch,
+                    plp: &record.layer,
+                    mask_public: &record.mask,
+                    sketch: &record.sketch,
                     query,
                     pending,
                     expected_group_manifest_root: reg.group_manifest_root,
@@ -4127,9 +4212,12 @@ mod tests {
         assert_eq!(client.load_dsketch(&path, &key).unwrap(), 2);
         client.prepare_weight(&weight).unwrap();
         assert_eq!(client.stats().dsketch_hits, 1);
-        let group = client.groups.get(&weight.name).unwrap();
-        assert!(group.plp == record.layer);
-        assert!(group.mask_public == record.mask);
+        let RegisteredVerifier::Indexed { digest } = client.groups[&weight.name].verifier else {
+            panic!("registered file record retained in memory");
+        };
+        let loaded = client.projection_record(&weight.name, &digest).unwrap();
+        assert!(loaded.layer == record.layer);
+        assert!(loaded.mask == record.mask);
         drop(client);
         handle.join().unwrap();
     }
@@ -4195,7 +4283,8 @@ mod tests {
         assert_eq!(client.stats().dsketch_hits, 1);
         let reg = client.groups.remove(&weight.name).unwrap();
         let (gid, plp, mask_public, sketch, manifest) =
-            (reg.gid, reg.plp, &reg.mask_public, &reg.sketch, reg.group_manifest_root);
+            (reg.gid, reg.verifier.resident().layer, &reg.verifier.resident().mask,
+             &reg.verifier.resident().sketch, reg.group_manifest_root);
         assert!(plp == records[0].layer && *mask_public == records[0].mask);
         assert_eq!(client.sketch_bank_of(gid).unwrap().active_slot(), Some(0));
 
@@ -4845,8 +4934,8 @@ mod tests {
         let reg = client.groups.get(&w_k.name).unwrap();
         let (gid, plp, mask_pub, group_mroot) = (
             reg.gid,
-            reg.plp,
-            reg.mask_public.clone(),
+            reg.verifier.resident().layer,
+            reg.verifier.resident().mask.clone(),
             reg.group_manifest_root,
         );
         let ack = client.stage_packed_ksk(8, plp.block_cols, &replay_sess).unwrap();
@@ -5203,6 +5292,133 @@ mod tests {
         assert_eq!(PqTabPayer::resume(&session_path).unwrap().released_ticks(), 3);
         drop(odd);
         eprintln!("LIVE_CPP_TAB_REPLAY_PASS: replay_refused=true claim_ticks=1 qauth_fee_mismatch_refused_before_attach=true");
+    }
+
+    #[cfg(unix)]
+    mod registered_model {
+        include!("dpw_packed_gpu/model_window_test.rs");
+    }
+
+    /// Cold and memoized registration both use the paid R1 client's PTQ1
+    /// call path. The loopback peer computes real encrypted projections on a
+    /// small ring and signs the worker receipts. No settlement is simulated.
+    #[cfg(unix)]
+    #[test]
+    fn r1_indexed_window_carries_four_complete_groups() {
+        use crate::paid_service::r1_group::evidence::GroupEvidence;
+        use crate::dsketch::{DsketchError, retire_entry};
+        let dir = tempfile::tempdir().unwrap();
+        let key = SketchMacKey::from_secret(&[9; 32]);
+        let path = dir.path().join("packed");
+        let params = StreamParams::insecure_test(64);
+        let seed = [0x61; 57];
+        let sk = Ed448SigningKey::from_seed(seed);
+        let pk = sk.verifying_key().0;
+        let pq = crate::receipt_pq::ReceiptPqKey::from_ed448(&sk).pk_hash();
+        let channel = [0x77; 32];
+        let config = || DpwPackedGpuConfig {
+            params, packed_rows: 1, act_bits: 10,
+            expected_mldsa44_pk_hash: Some(pq),
+            qauth: Some(DpwPackedQAuthConfig {
+                channel, model_id: 1, fee_per_query: 0,
+                client_ed448_sk: Ed448SigningKey::from_seed([0x72; 57]),
+                current_slot: 5000, max_slot_skew: 64,
+            }),
+            ..Default::default()
+        };
+        let (weights, _) = registration::pipeline_tests::cached_ptq1_fixture(&path, &key, &config());
+        let registerable: HashMap<_, _> = weights.iter()
+            .map(|w| (w.name.clone(), w.to_col_max_norm7_int_weight().unwrap())).collect();
+        let mut reader = DsketchReader::open(&path, &key).unwrap();
+        let sizes: Vec<_> = weights.iter().map(|w| {
+            reader.load_packed(&w.name).unwrap().decoded_residue_bytes()
+        }).collect();
+        let peak = *sizes.iter().max().unwrap();
+        assert_eq!(sizes.iter().sum::<usize>(), 96 * peak);
+        let connect = |tamper| {
+            let cfg = config();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = mock_dpw_packed_worker_multi(
+                listener, seed, BTreeMap::new(), registerable.clone(), params, cfg.crs_seed, tamper,
+            );
+            let mut client = DpwPackedGpuClient::connect_pinned(&addr.to_string(), pk, cfg).unwrap();
+            client.load_dsketch(&path, &key).unwrap();
+            (client, handle)
+        };
+        let all: Vec<_> = weights.iter().collect();
+        let x: Vec<f32> = (0..128).map(|i| ((i % 17) as f32 - 7.0) / 8.0).collect();
+        for warm in [false, true] {
+            let (mut client, handle) = connect(false);
+            let results = client.register_cached_ptq1_batch(&all, 0, dir.path(), 16).unwrap();
+            assert_eq!(results.len(), 96);
+            assert!(results.iter().all(|(_, hit)| *hit == warm));
+            assert!(client.groups.values().all(|g| matches!(g.verifier, RegisteredVerifier::Indexed { .. })));
+            assert_eq!(client.stats().dsketch_projection_reads, 0);
+            client.begin_step(1).unwrap();
+            for (j, chunk) in all.chunks_exact(24).enumerate() {
+                let mut group = GroupEvidence::new(channel, pk, pq, (j * 24) as u32).unwrap();
+                for w in chunk {
+                    let actual = client.project_rotated(w, &x, 1).unwrap();
+                    let clear = w.apply_col_quant_rows(&x, 1, ScaleQuantMode::ColMaxNorm7, 10).unwrap();
+                    assert!(actual.iter().map(|v| v.to_bits()).eq(clear.iter().map(|v| v.to_bits())));
+                    let (receipt, payment) = client.take_verified_projection().unwrap();
+                    group.push(receipt, payment).unwrap();
+                    assert!(client.take_verified_projection().is_none());
+                    assert!(matches!(client.groups[&w.name].verifier, RegisteredVerifier::Indexed { .. }));
+                }
+                assert_eq!(group.finish().unwrap().records().len(), 24);
+            }
+            assert_eq!(client.stats().dsketch_projection_reads, 96);
+            assert_eq!(client.stats().dsketch_largest_projection_bytes, peak);
+            assert_eq!(client.stats().packed_queries, 96);
+            assert_eq!(client.stats().sk_reads, 96);
+            drop(client);
+            assert_eq!(handle.join().unwrap().pack_count, 96);
+        }
+        // One projection may consume two independently encrypted row slots.
+        // Its single authenticated record covers both. This is not eligible
+        // for a single-query R1 payment witness.
+        let (mut sliced, peer) = connect(false);
+        sliced.register_cached_ptq1(&weights[0], 0, dir.path()).unwrap();
+        sliced.begin_step(2).unwrap();
+        let twice = x.repeat(2);
+        let got = sliced.project_rotated(&weights[0], &twice, 2).unwrap();
+        let want = weights[0].apply_col_quant_rows(&twice, 2, ScaleQuantMode::ColMaxNorm7, 10).unwrap();
+        assert!(got.iter().map(|v| v.to_bits()).eq(want.iter().map(|v| v.to_bits())));
+        assert_eq!(sliced.stats().packed_queries, 2);
+        assert_eq!(sliced.stats().dsketch_projection_reads, 1);
+        assert!(sliced.take_verified_projection().is_none());
+        drop(sliced);
+        assert_eq!(peer.join().unwrap().pack_count, 2);
+
+        // Between registration and use the retained descriptor must observe
+        // a durable retirement. No worker query or output witness occurs.
+        let (mut client, handle) = connect(false);
+        client.register_cached_ptq1(&weights[0], 0, dir.path()).unwrap();
+        retire_entry(&path, &key, &weights[0].name).unwrap();
+        let err = client.project_rotated(&weights[0], &x, 1).unwrap_err();
+        assert!(err.to_string().contains("reload DRGSKT04"), "{err}");
+        assert_eq!(client.stats().packed_queries, 0);
+        assert_eq!(client.stats().sk_reads, 0);
+        assert!(client.take_verified_projection().is_none());
+        drop(client);
+        assert_eq!(handle.join().unwrap().pack_count, 0);
+        // A bad worker result burns its own record. Valid neighbours survive.
+        let (mut client, handle) = connect(true);
+        client.register_cached_ptq1(&weights[1], 1, dir.path()).unwrap();
+        client.resume_qauth_seq(2);
+        client.begin_step(1).unwrap();
+        let err = client.project_rotated(&weights[1], &x, 1).unwrap_err();
+        assert!(matches!(err, InferenceError::StreamRejected(_)), "{err}");
+        assert_eq!(client.stats().sk_reads, 0);
+        assert!(client.take_verified_projection().is_none());
+        assert!(client.ensure_connected().is_err());
+        drop(client);
+        handle.join().unwrap();
+        let mut reopened = DsketchReader::open(&path, &key).unwrap();
+        assert!(matches!(reopened.load_packed(&weights[1].name), Err(DsketchError::Retired(_))));
+        assert!(reopened.load_packed(&weights[2].name).is_ok());
     }
 
     // Small-ring transport control only. Exercise real payment witnesses,

@@ -62,3 +62,144 @@ A recurring result is that the client can provide much of the nonlinear depth on
 The independent reviews prompted three tests. The history harness enumerates every layer against its own fixed prefix instead of inferring local faults from downstream changes. The verifier reconstructs its own features instead of accepting an unauthenticated table with valid proofs. The three-tick [circuit test](../../../panzk/crates/panzk-voleith/examples/sealed_decision/bonsai.rs) holds the job and input fixed and changes only the rank claim. The radius-one case is accepted by the adaptive bound and rejected at a fixed four-tick penalty. The promise is the unique equilibrium decision. A proof need not recover a particular iterate or the provider's physical execution.
 
 A shared challenge across many matrices does not give a product of individual error probabilities. For a fixed bad table, acceptance of every required equality implies acceptance of the first bad one, so a single worst-case bound survives. Rank amplification needs the joint rank certificate in [TrajectoryProbe.lean](../../../hfhss/lean/Hfhss/TrajectoryProbe.lean). [TrajectoryMargin.lean](../../../hfhss/lean/Hfhss/TrajectoryMargin.lean) makes the hypotheses on interaction and per-cell bounds explicit.
+
+## Native execution, enrollment and evidence
+
+The two historical wins refer to different workloads. The 49.3% reduction
+in live buyer arithmetic was observed on a 27B BSGS trajectory. The
+1.95× speed ratio compared two different private readout proofs with
+a script driving a Rust arithmetic helper. Neither figure measures the
+CPU or GPU runtime of the paid 2B endpoint.
+
+### Packed R1 service
+
+The [node buyer](../../../dreggference/crates/dreggference-node/src/dpw_packed_gpu.rs)
+takes the same path as private_step and its cached batch registration.
+For a single-slot DRGSKT04 file it keeps scale vectors, connection and
+manifest metadata, and the authenticated entry digest between projections.
+Registration still checks the record. At projection time it loads one
+record through the retained authenticated index and holds it across all
+slices and limbs. Registration and later use each cost a file pass.
+Recovery may add another pass. No claim of lower latency follows.
+Resident registration without a file, a rotating sketch bank, and the
+low-level caller-owned query API retain separate lifetimes.
+
+[PackedWindow.lean](../../../hfhss/lean/Hfhss/PackedWindow.lean) relates
+indexed and resident verifier outputs and session updates in order. It
+includes accepted prefixes across a restart and the single-use external
+projection witness. The model assumes a binding authenticated table,
+the same deterministic query operation and coins, exclusive ownership
+and successful durable retirement without rollback. A restored old file
+can violate the last premise. The Rust buyer checks the device and inode
+before writing retirement, syncs the burned body and closes that connection.
+It assumes the caller holds the cache lease. This is not a verified storage
+system or settlement proof.
+
+The small-ring Cargo test `r1_indexed_window_carries_four_complete_groups`
+runs both cold and memoized registrations through 96 exact projections,
+checks the signed stream receipt and payment witness handoff for each
+and completes four ordered groups. A separate two-row projection uses
+two independently encrypted queries with a single projection read. The
+[registered-model test](../../../dreggference/crates/dreggference-node/src/dpw_packed_gpu/model_window_test.rs)
+pins the 2B checkpoint, prepares fresh buyer material and runs a CPU
+loopback peer with the deployed Everyday80 geometry. The peer and
+buyer are in one test process. No funds move.
+
+On Persvati, the registered 429,183,456-byte checkpoint produced the
+continuation 11751 → 13. Every one of 96 encrypted trunk projections
+matched independent clear arithmetic bit for bit. All four groups
+finished with 24 verified records each. The test walked all authenticated
+records and measured the following sizes from the decoded arrays.
+
+| Verification data in bytes | All resident | Indexed single projection |
+|---|---:|---:|
+| Decoded mask and probe arrays | 48,267,264 | 688,128 maximum |
+| Scales | 2,285,568 | 2,285,568 |
+| Additional per-group digest copies | 0 | 3,072 |
+| **Counted payload** | **50,552,832** | **2,976,768** |
+
+This is **94.1% less counted payload**. The comparator sums the same
+96 records as the old retention policy. This is not an RSS comparison.
+The encoded file remains 43,786,990 bytes. Both columns exclude the
+common index, decode scratch, capacities, session state, page cache and
+model. In particular the encoded buffer, flattened residues and decoded
+vectors can overlap. The test process containing both roles peaked at
+4,670,300 KiB. The CPU cache build took 184.24 s. A separate warm
+read/decode/drop pass over the 96 records took 174 ms. Memoized
+registration took 3.90 s. The instrumented CPU continuation, including
+worker preparation, signatures and every clear comparison, took 343.90 s.
+These are one-host measurements, with no timed GPU service comparison.
+
+### Compact BSGS backend
+
+[CompactEpoch](../../../dreggference/crates/dreggference-node/src/bonsai_engine/compact_epoch.rs)
+implements BonsaiProjectionBackend using the existing
+[compact window](../../../hfhss/crates/dark-pouw/src/stream_reinspire/window_client.rs)
+and [Phase32](../../../hfhss/lean/Hfhss/Phase32.lean) arithmetic.
+The caller supplies the trusted enrollment, durable single-use record
+loader and response transport. The complete-trunk constructor checks
+every tensor in order. This is an opt-in backend with a local head.
+It does not change the paid R1 wire protocol. Cargo checked two
+registered tensors over prefill and decode and separately checked the
+256-matrix 27B geometry. A nine-position plan uses 9,953,280 samples
+per key on two keys and 35,094,528 output cells. The [27B measurement](phase32.md)
+used the earlier experiment driver, which remains the source of the
+172,177,408-byte post-prefill figure.
+
+### Public verification of hidden effective rows
+
+[The native readout crate module](../../../hfhss/crates/dark-pouw/src/folded_readout.rs)
+now checks compressed Ristretto openings and the affine bit proof using
+cached public bases and variable-time multiscalar multiplication on public
+data. The Rust issuer is test-only and uses public deterministic coins.
+The application independently pins the release, graph, job and public
+inputs. The native registration API checks that the committed effective
+entries have signed representatives in [−255,255] by encoding a difference
+of two unsigned bytes. It checks the actual linear operator, without
+certifying a trit-times-shared-scale decomposition. A model identifier
+alone cannot substitute for that range proof.
+
+[FoldedReadout.lean](../../../hfhss/lean/Hfhss/FoldedReadout.lean)
+checks the exact floor-by-256 decision, smallest-index tie convention,
+field lifting, coefficient expansion, causal uniqueness and the two-stage
+registration/decision implication. For fixed extracted false relations
+the bad fraction over independent uniform row and column challenges is
+at most (2p−1)/p². The proof does not establish extraction, generator
+independence, Fiat–Shamir security, adaptive zero knowledge, or that
+the Rust implementation refines Lean. [PrefixProduct.lean](../../../hfhss/lean/Hfhss/PrefixProduct.lean)
+checks the distinct degree-two prefix membership construction and the
+disclosure boundary for richer public queries. The corresponding prefix
+protocol remains experimental.
+
+On Persvati the native test `registered_prefix_64_5120` enrolled three
+synthetic 5,120-wide rows with a 2,400-byte proof. Issuance took 35.29 s
+and verification 7.59 s. The test dropped the one-time enrollment cache
+and verified two distinct 64-decision jobs against the same registration,
+389 and 166 ms for 2,080 proof bytes each. These figures exclude public
+inputs, the pinned commitments and any trunk reconstruction. The original
+[fold comparison](fold-fast.md) measured 230.70 vs 449.58 ms on another
+machine and compared proof formats. The native direct-sum control instead
+changes the arithmetic for the same proof. No claim about a production
+private-weight 27B service follows from either.
+
+### Reproduce from the workspace
+
+```sh
+(cd hfhss/lean && LEAN_NUM_THREADS=2 lake build Hfhss.PackedWindow Hfhss.FoldedReadout Hfhss.PrefixProduct Hfhss.Phase32)
+cargo test --locked -p dark-pouw --lib -- folded_readout stream_reinspire::window_client stream_reinspire::phase32 --test-threads=1
+cargo test --locked -p dark-pouw --lib -- --ignored --exact folded_readout::prover::registered_prefix_64_5120 --nocapture
+cargo test --locked -p dreggference-node --lib -- dpw_packed_gpu:: compact_epoch:: --test-threads=1
+DREGG_R1_MODEL="$model" cargo test --locked -p dreggference-node --lib -- --ignored --exact dpw_packed_gpu::tests::registered_model::registered_r1_window --nocapture
+```
+
+Keep the workspace resource wrapper on build hosts. The CPU test runs
+used package-specific opt-level 1 and debug 0 for the two changed crates
+over the warm workspace target. The registered-model test needs the
+registered 429,183,456-byte GGUF and a private writable temporary directory.
+
+The scripts under epoch27 remain experiments, fixture generators, reports
+and benchmark drivers. In particular window.rs and fresh_window.rs record
+the historical BSGS workload, fold_fast.py and its helper compare the old
+readout variants, and the dictionary, frequency and DCR scripts are
+research controls. None is a runtime dependency of these native verifiers.
+The survey and its deposited source remain unchanged.
