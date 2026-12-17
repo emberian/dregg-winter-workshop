@@ -30,6 +30,11 @@ root = "KatMain"
 name = "dsigc"
 root = "Dsigc"
 
+# Curve circuits and witness recipes for dsig-v2/crates/dsig-curves/artifacts.
+[[lean_exe]]
+name = "dsig-curves-emit"
+root = "CurvesEmit"
+
 # Fixture generators for dsig-certs' Horn and linear tests.
 [[lean_exe]]
 name = "horn-fixtures"
@@ -46,3 +51,7 @@ root = "LinearFixtures"
 name = "smallwood-vectors"
 srcDir = "../../scripts"
 root = "SmallWoodVectors"
+
+[[lean_exe]]
+name = "sheetpan-pieces"
+root = "SheetpanPieces"
