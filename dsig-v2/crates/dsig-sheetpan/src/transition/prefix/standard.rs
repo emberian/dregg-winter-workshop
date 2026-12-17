@@ -222,6 +222,7 @@ fn compile_mode(
             id("counter"),
             &job.base,
             &job.step,
+            job.kind,
             job.old,
             &mut words,
             &mut spec,

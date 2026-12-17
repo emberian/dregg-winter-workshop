@@ -143,6 +143,7 @@ fn cycle_header_preserves_native_bytes_and_shape() {
                 counter,
                 &base,
                 &step,
+                u64::from(old != 0),
                 [old, 0, 0, 0, 0],
                 &mut words,
                 &mut spec,
