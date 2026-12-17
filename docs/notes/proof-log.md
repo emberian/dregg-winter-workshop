@@ -1,4 +1,4 @@
-# PanZK proof log · 15 December 2026
+# PanZK proof log · 16 December 2026
 
 A contributor finds a better proof or implementation. Can a stranger
 reuse it inside a larger proof, can a Lair decide whether it justifies a
@@ -7,6 +7,14 @@ operations separately. The next work is to connect them without replaying
 every dependency or delegating the receiver's choice of authority.
 
 ## Current work
+
+[Registered link accumulation](matrix-accumulator.md) turns the real
+copy and XOR weights into carried MLE claims. Six evaluations across
+three siblings became two. All twelve layers had distinct matrices.
+[HOL compaction](hol-kernel-sharing.md) eliminated 33,301 memo rows
+from seven articles. [Retention trees](proof-retention/README.md) now
+distinguish two histories that end at the same configuration. The
+[recorder](guest-privacy.md) has an exact conditional joint criterion.
 
 [Projected layers and payment trees](recursive-trees.md) exercised
 12 nested receipts, a shared evidence edge and three independent
@@ -60,19 +68,21 @@ with no access to their input receipts.
 
 ## Forelog
 
-**Ranked work for the proof lane.** The first two fronts can proceed
-together. Keep the shared application tests fixed across approaches so
-a saving in one stage cannot conceal a more expensive total result.
+The most important distinction this week is **width versus depth**.
+We can fold siblings with identical wiring. The twelve-level audit found
+no identical full link matrices across levels. Enlarging the pin arena
+would buy more layers while preserving the growing verifier bill.
 
 | Priority | Work | Decisive experiment |
 |---|---|---|
-| 1 | Compile real SemVM computations | Combine [calls](ivc-calls.md) and [allocation](ivc-arena.md) in program order. Target the HOL memo and step regions, the Lean substitution region and the reflected upgrade. Require a full invocation and altered-reply refusal. |
-| 1 | Close the recursive join | [SDG2](wrap-shapes.md) is terminal. Compare a two-input wrap and direct self-recursion. Supply only two previous join proofs to a fresh prover, remove the original SSP1 files and verify descendants of both valid and invalid joins. |
-| 2 | Let the computation choose the certificate | On the same exported theorem, compare application spines, rewrite endpoints, shared substitutions, a direct bundle and pre-existing sealed imports. Measure producer memory and cold and warm consumer cost. Search must preserve the exact requested theorem and assumptions. |
-| 2 | Prove what actually runs | Derive the local semantics of the emitted entry, heap reads, status and account hashes. Connect the Rust lowering, packed selector equations, proof codec and Fiat–Shamir transcript to the Lean statements. Exercise valid siblings and broken ancestry. |
-| 2 | Establish what may be disclosed | For each issuer, aggregator, Lair and observer list the available witnesses, shapes, salts, repeated openings and public state. Close the [hiding guest](endpoint-journal.md) bank and matrix equations and give a joint argument before treating a private workload as covered. |
-| 3 | Make a proofbody upgrade survive independent controllers | Replace an assumption with a proved export, propagate only affected dependencies, and let two Lairs evaluate an upgrade with different policies. Recover a signed publication across loss of the Lair and portal themselves. |
-| 3 | Connect proof cost to delivery and recovery | Have the original contributor exit. Recover the exact objects needed to link again, verify independently and claim one award. Compare the bill for retransmission, retention and settlement, including the recipient's exit. |
+| 1 | Stabilize recursive registration and fold outstanding queries | Isolate the header, embedded key digest and growing pins. Compile twice under different authorized instances and show the same fixed matrix is reused, with substituted digests refused. Compare a [public-polynomial fold](incremental-fold-research.md) to the [link accumulator](matrix-accumulator.md). Measure through depth 13 with unchanged public width and bounded decision work. |
+| 1 | Make tree parents reusable | Consume two [forest receipts](recursive-trees.md) under an ordered parent. Repeat with three real branches, a shared dependency, a detached history and no earlier files. Preserve checkpoint and Lair policy. |
+| 1 | Put full mathematical work through SemVM | Combine [calls](ivc-calls.md) and [allocation](ivc-arena.md) in one ordered trace. Verify HOL substitution on a compacted real export and Lean conversion under the same requested theorem. Require altered argument, pointer, fuel and return failures. |
+| 2 | Let the computation choose the certificate | Give the [linker](judgment-plans.md) direct, shared, sealed-import, rewrite and unification candidates. Price complete prover and reader work after padding. Preserve the exact theorem, imports and assumptions. |
+| 2 | Close implementation and hiding obligations | Relate the actual Rust recorder and mask maps to [the Lean criteria](guest-privacy.md). Account for all correlated opening, batch, root, challenge and retry observations. Give explicit composition and Fiat–Shamir bounds. |
+| 2 | Authenticate changing policy | Replace the local update oracle of [retention trees](proof-retention/README.md) with a finalized no-skips cursor. Exercise policy decreases, omitted same-slot writes and receiver recovery. |
+| 3 | Make a proofbody upgrade survive independent controllers | Replace an assumption with a proved export, propagate only affected dependencies, and let two Lairs judge the upgrade under distinct policies. Recover the signed publication after loss of its publisher. |
+| 3 | Tie proof cost to delivery and recovery | Recover the exact proof objects after contributor exit and independently verify and pay once. Use the workshop's 97-projection and compact payout work as controls. Charge key setup, retransmission, retention and settlement. |
 
 ### Original census before wiring and scheduling changes
 

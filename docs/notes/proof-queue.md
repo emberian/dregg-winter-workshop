@@ -1,4 +1,4 @@
-# Proof lane queue · 15 December 2026
+# Proof lane queue · 16 December 2026
 
 [Current results and longer horizon](proof-log.md) · [Operational replay](observation-replay.md) · [Semantic boundary](judgment-plans.md)
 
@@ -10,6 +10,12 @@ each child under an approved relation. An issuer's report that it checked
 the child is never a premise.
 
 ## Current boundary
+
+[Static copy and XOR queries](matrix-accumulator.md) now fold across
+payment siblings. All twelve layer queries matched literal incidence
+and the registered response vectors. Every layer had a distinct ID.
+[HOL compaction](hol-kernel-sharing.md) and [retention trees](proof-retention/README.md)
+supply additional workloads for the next integration.
 
 [Repeated projected proofs and tree parents](recursive-trees.md)
 now consume SFQ1. A cold receiver accepted all 12 measured layers and
@@ -48,10 +54,10 @@ result should be useful. Coordinate shared edits on the board first.
 
 | Order | Work and starting point | Close when | Failure to require |
 |---|---|---|---|
-| 1a | Lower the [public query](../../dsig-v2/crates/dsig-sheetpan/src/transition/prefix/query.rs) into fixed matrix claims. | Identify the register, polynomial, point and claimed value for each term. Show that products, changing headers and public constants are covered. Compare to the direct evaluator across all twelve levels. | Change one operand, its table or one scale while retaining the same public endpoint. |
-| 1b | Wire the [adaptive fold](../../panzk/lean/PanZk/Zkvm/MatrixFold.lean) into the child statement. | Preserve every pending obligation, including singleton and shared dependencies, and decide a bounded frontier without replaying old queries. Price the Fiat–Shamir reduction separately. | Omit an old claim, substitute a response or change the order after the mixer. |
+| 1a | Stabilize the compact key. | Bind every occurrence of the child digest through authenticated ports, isolate dynamic header copies, and show reuse of a fixed matrix across successive layers. | Substitute a different table, point schedule, program digest or dynamic pin. |
+| 1b | Bound the public query frontier. | Lower the remaining public functions, including powers and the dynamic pin term. Compare [line restriction](incremental-fold-research.md) to [fixed-table MLE folding](matrix-accumulator.md) with every incoming and outgoing claim counted. | Omit an inherited claim, change order after the mixer, or recompute powers at an interpolated point. |
 | 1c | Close the output registration of [ProofTree](../../dsig-v2/crates/dsig-sheetpan/src/transition/prefix/forest.rs). | Consume the forest proof as an input, enforce joins across two generations and repeat with unchanged public width and verifier cost. Measure any alternating key. | Combine valid proofs with an unauthorized seam or replay an evidence-only edge as execution. |
-| 1d | Transfer the tree to configuration retention. | Bind program identity and a no-skips update cursor across all changes, including the maximum deadline under intervening policies. | A reduced window at the final slot must not erase an earlier obligation. |
+| 1d | Authenticate the [retention stream](proof-retention/README.md). | Replace the pinned capture with an authenticated no-skips cursor including the horizon and program scope. | Temporarily increase a window between matching endpoint snapshots and attempt to omit it. |
 | 2a | Give [HOL substitution](hol-relations.md) a constrained implementation. | On the same seven articles, check typed image handles against admitted terms, first-match environments and hypothesis sets. Link an actual export to the resulting evidence. | Keep the conclusion but replace a source hypothesis or the environment. |
 | 2b | Put [calls](ivc-calls.md) and [allocation](ivc-arena.md) on one ordered trace. | An emitted HOL memo or Lean substitution call reads an earlier allocated value, preserving carries, status, fuel and the root result. | Read before allocation and change only a returned alias. |
 | 2c | Price [Lean floor witnesses](lean-judgments.md) in the consuming prover. | Compare the original and compact exports under identical approved goals and privacy envelopes. Report cold verification, proof size and RSS separately for direct Slab and SemVM. | An upgrade for the wrong code, weak policy or invalid intermediate conversion fails. |
@@ -99,6 +105,14 @@ does not close the dirty-arena differential, hiding guest, host recovery
 or projected execution obligations in those entries.
 
 ## Completed this pass
+
+* Link matrix lowering, sparse sumcheck, sibling folding and a twelve-level
+  differential. The direct decision remains available.
+* HOL type-environment sharing and dead closure pruning across seven
+  articles, plus incremental replay of 221 exports.
+* Lean recorder coupling, packed mask locations and root-conditioned
+  compatibility. The actual commitment and opening distributions remain open.
+* Retention cursor and interval composition checked against two signed histories.
 
 * Checked-in compact Lean upgrade witnesses are consumed by Rust.
   `scripts/check-spine-cert --compiler` independently regenerates and
