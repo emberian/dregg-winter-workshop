@@ -1,5 +1,6 @@
 import Dsig.Bls12381.Curve
 import Dsig.Bls12381.Frobenius
+import Dsig.Bls12381.SmulChain
 
 /-!
 # `Dsig.Bls12381.Roots` — inverses, square roots, signs and the compressed decodings
@@ -8,7 +9,7 @@ What a BLS12-381 circuit needs to conclude the specification's results from witn
 
 * `Fp` and `Fp2` have no zero divisors (`Fp.mul_eq_zero'`, `Fp2.mul_eq_zero`), `2 ≠ 0`, and `-1` is
   not a square in `Fp` (`(p - 1) / 2` is odd), so the norm `c0² + c1²` of a nonzero `Fp2` element
-  is nonzero and `Fp2.inv` is its inverse (`Fp2.mul_inv`).
+  is nonzero and `Fp2.inv` is its inverse (`Fp2.mul_inv`, `fp2InvLaw`).
 * `Fp.sqrt?` returns a root of every square, and it is `y` or `-y` for any root `y`
   (`Fp.sqrt?_of_sq`); so does `Fp2.sqrt?` on the square of an element with a zero coordinate
   (`Fp2.sqrt?_sq_real`, `Fp2.sqrt?_sq_imag`).
@@ -86,6 +87,10 @@ theorem Fp2.mul_eq_zero {a b : Fp2} (h : a * b = 0) : a = 0 ∨ b = 0 := by
     grind
 
 theorem Fp2.two_ne_zero : (2 : Fp2) ≠ 0 := fun h => Fp.two_ne_zero (congrArg Quad.c0 h)
+
+/-- `Fp2` has the inverse law the affine group law needs (`Fp2.mul_inv`). -/
+theorem fp2InvLaw : InvLaw Fp2 :=
+  ⟨fun h => absurd (congrArg Quad.c0 h) (by decide), fun _ h => Fp2.mul_inv h⟩
 
 theorem Fp2.sq_eq_sq {s y : Fp2} (h : s * s = y * y) : s = y ∨ s = -y := by
   rcases Fp2.mul_eq_zero (show (s - y) * (s + y) = 0 by grind) with h1 | h1
