@@ -637,6 +637,8 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/tab_escrow.wprog
 /panzk/crates/panzk-zkvm/artifacts/tab_step.ports
 /panzk/crates/panzk-zkvm/artifacts/tab_step.wprog
+/panzk/crates/panzk-zkvm/artifacts/tool_journal.ports
+/panzk/crates/panzk-zkvm/artifacts/tool_journal.wprog
 /panzk/crates/panzk-zkvm/artifacts/escrow_step.ports
 /panzk/crates/panzk-zkvm/artifacts/escrow_step.wprog
 /panzk/crates/panzk-zkvm/artifacts/voice_step.ports
