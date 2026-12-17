@@ -6,6 +6,7 @@ import PanZk.Zkvm.TransparentMults
 import PanZk.Zkvm.TransparentFlow
 import PanZk.Zkvm.TransparentWords
 import PanZk.Zkvm.TransparentHash
+import PanZk.Zkvm.TransparentWiring
 import PanZk.Zkvm.SemVmLinkChecks
 
 /-! # Emitting the transparent child verifier's run regions
@@ -99,8 +100,9 @@ abbrev Family := List Nat → Option (VM Unit)
 def families : List (String × Family) :=
   [("pointer_link", TransparentLinks.family), ("field", TransparentMults.family),
     ("adjacent_link", TransparentFlow.family), ("word_and", TransparentWords.family),
+    ("ragged_word_and", TransparentWords.raggedFamily),
     ("sponge", TransparentHash.spongeFamily), ("perm", TransparentHash.permFamily),
-    ("aligned_link", TransparentHash.alignedFamily)]
+    ("aligned_link", TransparentHash.alignedFamily), ("wiring", TransparentWiring.family)]
 
 /-- The header's program: every word is the receiver's. -/
 def headerProg (words : List Nat) : VM Unit :=
