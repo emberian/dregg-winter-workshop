@@ -9,7 +9,7 @@ use panzk_zkvm::{
     bushel_host::{
         agent_open_message, table_digest, AnchorView, AuthGrant, BushelHost, CallAuthority,
         CallEvidence, CapTable, CertGrade, Digest50, FloorChecker, GrantScope, HostOp, MetaState,
-        OrderingDomain, SignedCall, META_BUSHEL_ID,
+        OrderingDomain, SignedCall, Target, META_BUSHEL_ID,
     },
     co_receipt::HolePredicate,
     prefix_umem::BitPrefix,
@@ -23,7 +23,7 @@ pub(super) const CLASS: u64 = 9;
 pub(super) const OWNER: u64 = 101;
 pub(super) const CHECKER: u64 = 202;
 pub(super) const ASSET: u64 = 0xA55E_0001;
-pub(super) const TARGET: (u64, u64) = (CLASS, 1);
+pub(super) const TARGET: Target = Target::index(CLASS, 1);
 
 #[derive(Clone)]
 pub(super) struct LocalClass;
@@ -161,7 +161,7 @@ pub(super) fn open_purchase(
         },
         bounds: Some(ActionBounds {
             cap_slot: 0,
-            target: (7, 1),
+            target: Target::index(7, 1),
             op_bit: 0,
             asset: ASSET,
             max_spend: 4,
