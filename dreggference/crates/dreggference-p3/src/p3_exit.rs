@@ -75,10 +75,8 @@ const MASK_AT: usize = 15872;
 const ROUNDS: usize = 20;
 const ZERO: F = F::new([K::new(0); 3]);
 const ONE: F = F::new([K::new(1), K::new(0), K::new(0)]);
-#[cfg(exit_two_trees)]
-const PROFILE: &[u8] = b"DWW/Exit2/19x24/quad16/Poly64-192/21/54/104/8/salt8";
-#[cfg(not(any(exit_two_trees, exit_private)))]
-const PROFILE: &[u8] = b"DWW/Exit2/19x24/quad16/Poly64-192/21/433/104/8/salt8";
+#[cfg(not(exit_private))]
+const PROFILE: &[u8] = b"DWW/Exit2/19x24/quad16/Poly64-192/21/63/104/8/salt8";
 #[cfg(not(exit_private))]
 type Hash = [u64; 4];
 #[cfg(not(exit_private))]
@@ -380,19 +378,17 @@ impl Circuit {
     }
 }
 
+// WHIR folds 6, then 3, and sends the last 6 variables: two trees. The
+// first fold group covers a 64-word block, which is the split the screen
+// before release needs (P3ExitGraph.lean, "Layout and the screen").
 fn pcs<H: CryptographicHasher<u8, [u8; 32]> + Send + Sync>(seed: [u8; 32]) -> Pcs<H> {
-    let (first_folding, first_reduction, folding) = if cfg!(exit_two_trees) {
-        (5, 1, 4)
-    } else {
-        (4, 2, 3)
-    };
     let params = CommitmentParams {
         security_bits: 104,
         query_grinding: 0,
         log_inv_rate: 8,
-        first_folding,
-        first_reduction,
-        folding,
+        first_folding: 6,
+        first_reduction: 2,
+        folding: 3,
         commitment_ood: true,
     };
     Pcs::new(21, &params, 1, salted::factory(seed)).unwrap()
@@ -782,27 +778,25 @@ fn main() {
             let recorder = p3_exit_wire::Recorder::default();
             let verified = verify(&plan, &request, &proof, recorder.clone()).unwrap();
             println!("cold verification {:?}", start.elapsed());
-            if cfg!(exit_two_trees) {
-                use p3_whir::QueryOpenings;
-                let whir = &verified.opening.opening;
-                let [round] = whir.rounds.as_slice() else {
-                    panic!("expected two trees")
-                };
-                let QueryOpenings::Base(base) = &round.openings else {
-                    panic!("base")
-                };
-                let QueryOpenings::Extension(ext) = &whir.final_openings else {
-                    panic!("extension")
-                };
-                println!(
-                    "two trees: {} base queries, {} extension queries, {} base symbols, {} extension symbols, {} terminal coefficients",
-                    base.rows.len(),
-                    ext.rows.len(),
-                    base.rows.iter().map(Vec::len).sum::<usize>(),
-                    ext.rows.iter().map(Vec::len).sum::<usize>(),
-                    whir.final_poly.as_ref().unwrap().as_slice().len()
-                );
-            }
+            use p3_whir::QueryOpenings;
+            let whir = &verified.opening.opening;
+            let [round] = whir.rounds.as_slice() else {
+                panic!("expected two trees")
+            };
+            let QueryOpenings::Base(base) = &round.openings else {
+                panic!("base")
+            };
+            let QueryOpenings::Extension(ext) = &whir.final_openings else {
+                panic!("extension")
+            };
+            println!(
+                "two trees: {} base queries, {} extension queries, {} base symbols, {} extension symbols, {} terminal coefficients",
+                base.rows.len(),
+                ext.rows.len(),
+                base.rows.iter().map(Vec::len).sum::<usize>(),
+                ext.rows.iter().map(Vec::len).sum::<usize>(),
+                whir.final_poly.as_ref().unwrap().as_slice().len()
+            );
             p3_exit_wire::export(dir, &proof, &verified, recorder).unwrap();
             for i in 0..request.len() {
                 let mut changed = request;

@@ -70,7 +70,7 @@ pub(super) fn frame(
     let mut all_rows = Vec::new();
     let mut all_salts = Vec::new();
     let mut all_siblings = Vec::new();
-    let mut wire = Vec::with_capacity(3696);
+    let mut wire = Vec::with_capacity(4408);
     let root = &packet[..32];
     wire.extend_from_slice(root);
     wire.extend(encode(&verified.point));
@@ -84,12 +84,9 @@ pub(super) fn frame(
     }
     wire.extend(words(entity.tensor.rows().iter().copied()));
     let opening = &proof.opening;
+    // (queries, row width, folds) per tree, then the six terminal variables.
     let (schedule, tail, wire_size): (&[(usize, usize, usize)], usize, usize) =
-        if cfg!(exit_two_trees) {
-            (&[(27, 32, 5), (18, 16, 4)], 6, 4408)
-        } else {
-            (&[(27, 16, 4), (22, 8, 3), (18, 8, 3)], 5, 3696)
-        };
+        (&[(27, 64, 6), (18, 8, 3)], 6, 4408);
     if opening.rounds.len() + 1 != schedule.len() {
         return Err("wrong number of commitment trees".into());
     }
