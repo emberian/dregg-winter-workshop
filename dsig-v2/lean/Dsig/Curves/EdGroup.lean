@@ -16,7 +16,7 @@ curve's group, stated without Mathlib so that the circuits' consumers stay Mathl
 * the circuits' formulas compute it: `Edwards.edAdd` (HWCD `add-2008-hwcd-3`) of representatives
   represents the sum, `Edwards.edDbl` (`dbl-2008-hwcd`) of a representative represents the double;
 * every point is killed by `8 ℓ` (the group has order `8 ℓ`: `B` has order `ℓ`, a point of order
-  `8` exists, and there are at most `2 p < 16 ℓ` points, two `x` for each `y`).
+  `8` exists, and there are at most `2 p < 16 ℓ` points, two `x` for each `y`), and `B` by `ℓ`.
 
 `DsigReal.EdGroup.groupLaw` (`dsig-v2/lean-real`) proves `GroupLaw` with Mathlib.
 -/
@@ -67,5 +67,6 @@ structure GroupLaw : Prop where
   add_repr : ∀ (P Q : Pt) (a b : Aff), onC a → onC b → Repr P a → Repr Q b → Repr (edAdd P Q) (add a b)
   dbl_repr : ∀ (P : Pt) (a : Aff), onC a → Repr P a → Repr (edDbl P) (add a a)
   order : ∀ a, onC a → nsmul (8 * ellNat) a = zero
+  base_ell : nsmul ellNat (Fin.ofNat p bxNat, Fin.ofNat p byNat) = zero
 
 end Dsig.Curves.EdGroup
