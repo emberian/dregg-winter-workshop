@@ -3,7 +3,7 @@
 //!
 //! Three things in a layer read every bit of the trace (see [`crate::layer`]): the product sums,
 //! the skip rounds' mixed points, and the table of the groups folded at the skip challenges. An
-//! accelerator computes the trace itself, keeps it, and answers two questions per layer:
+//! accelerator computes the trace itself, keeps it, and answers per layer:
 //!
 //! * [`DeviceTrace::grid_sums`]: for every point `t` of the skip grid `{0, 1, inf}^4` (`t = sum
 //!   d_v 3^v`, `d_v = 2` at infinity) and every coefficient `c < 47`,
@@ -15,7 +15,9 @@
 //!   before `s` is drawn. Every value is a sum of the same field products the CPU forms, so the
 //!   proof bytes are those of the CPU prover.
 //! * [`DeviceTrace::table`]: `T[g][j] = sum_{k, i} coef[16 k + i] bit_i(u_{g,k}[j])`, with
-//!   `coef[16 k + i] = eq(rho, k) mu[i]`.
+//!   `coef[16 k + i] = eq(rho, k) mu[i]`, kept on the device: the layer's remaining pack rounds
+//!   ([`DeviceTrace::tail_round`], [`DeviceTrace::fold`]) run there, and only the last row
+//!   ([`DeviceTrace::rows`]) comes back.
 //!
 //! The accelerator takes batches of `Keccak24` and `TurboShake12` of at least [`MIN_INSTANCES`]
 //! permutations (packs of sixteen, a skip of four); smaller batches and the checkpointed variants
@@ -47,8 +49,20 @@ pub trait DeviceTrace {
     /// (one per group), [`GRID_POINTS`] rows (module docs).
     fn grid_sums(&self, layer: usize, weights: &[BinExt], eq_hi: &[BinExt]) -> Vec<[BinExt; PRODUCT_BITS]>;
 
-    /// `T[g 1600 + j]` for the linear image of trace layer `layer` and `coef` (`256`, module docs).
-    fn table(&self, layer: usize, coef: &[BinExt]) -> Vec<BinExt>;
+    /// Form `T[g 1600 + j]` for the linear image of trace layer `layer` and `coef` (`256`, module
+    /// docs) and keep it on the device: the pack rounds below run on it.
+    fn table(&self, layer: usize, coef: &[BinExt]);
+
+    /// For each pair `a` of the current table's rows `r0 = T[2 a]`, `r1 = T[2 a + 1]`:
+    /// `[q(r0) + <lin, r0>, q(r1) + <lin, r1> (zero unless need_one), q(r0 + r1)]` with
+    /// `q(r) = sum_j weights[j] r[next1 j] r[next2 j]`: a pack round before its `eq` weights.
+    fn tail_round(&self, weights: &[BinExt], lin: &[BinExt], need_one: bool) -> Vec<[BinExt; 3]>;
+
+    /// Fold the current table's rows in pairs at `x`: `r0 + x (r0 + r1)`.
+    fn fold(&self, x: BinExt);
+
+    /// The current table's rows.
+    fn rows(&self) -> Vec<BinExt>;
 }
 
 /// Builds [`DeviceTrace`]s.
