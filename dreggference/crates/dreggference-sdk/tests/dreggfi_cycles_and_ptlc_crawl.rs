@@ -91,7 +91,7 @@ fn setup_5_networks_with_depth(depth: usize) -> (BTreeMap<String, ChainShieldedP
         ChainShieldedPool::new(
             ChainDomain::OffchainPqtlsn {
                 seat_pins_digest: [0x51; 32],
-                server_id: [0x52; 32],
+                server_name_hash: [0x52; 32],
             },
             depth,
         )

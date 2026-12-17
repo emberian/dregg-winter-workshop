@@ -4,14 +4,21 @@
 
 use panzk_zktls::pqtlsn_receipt::pqtlsn_wire::receipt::Receipt;
 use panzk_zktls::pqtlsn_receipt::pqtlsn_wire::statement::Release;
-use panzk_zktls::pqtlsn_receipt::{request_commitment, response_commitment, verify_chain, verify_receipt, witness};
+use panzk_zktls::pqtlsn_receipt::{NotarizedFact, request_commitment, response_commitment, verify_chain, verify_receipt, witness};
 
 const RECEIPT: &[u8] = include_bytes!("fixtures/pqtlsn/witnessed-call.pqtlsn");
 const PINS: &str = include_str!("fixtures/pqtlsn/witnessed-call.pins.hex");
 const ROOT: &[u8] = include_bytes!("fixtures/pqtlsn/witnessed-call.root.der");
+const WEB: &[u8] = include_bytes!("fixtures/pqtlsn/web-owner.pqtlsn");
+const WEB_PINS: &str = include_str!("fixtures/pqtlsn/web-owner.pins.hex");
+const WEB_ROOT: &[u8] = include_bytes!("fixtures/pqtlsn/web-owner.root.der");
 
 fn pins() -> Vec<[u8; 32]> {
-    PINS.lines()
+    pins_of(PINS)
+}
+
+fn pins_of(hex: &str) -> Vec<[u8; 32]> {
+    hex.lines()
         .map(|l| {
             let b: Vec<u8> = (0..l.len()).step_by(2).map(|i| u8::from_str_radix(&l[i..i + 2], 16).unwrap()).collect();
             b.try_into().unwrap()
@@ -60,4 +67,31 @@ fn other_seat_pins_are_not_accepted() {
     let mut p = pins();
     p[0][0] ^= 1;
     assert!(verify_receipt(RECEIPT, &p).is_err());
+}
+
+/// A receipt's fact (signed message, chain, signatures) verifies under its seats for the server it
+/// names under the verifier's root, and under no other root, chain or preimage.
+#[test]
+fn a_receipts_fact_names_its_server_under_the_verifiers_roots() {
+    let v = verify_receipt(RECEIPT, &pins()).unwrap();
+    let fact = NotarizedFact::of(&v);
+    let f = fact.verify(&pins(), &[ROOT.to_vec()]).expect("the fact verifies under its seats and root");
+    assert_eq!(f.server_name, b"api.anthropic.com");
+    assert_eq!((f.statement, f.statement_bytes.as_slice(), f.server_key), (v.statement.clone(), v.statement_bytes.as_slice(), v.server_key));
+    assert_eq!(fact.statement_bytes().unwrap(), v.statement_bytes.as_slice());
+
+    // Another fixture's root, no root, or a root list that only holds the other one.
+    assert!(fact.verify(&pins(), &[WEB_ROOT.to_vec()]).is_err());
+    assert!(fact.verify(&pins(), &[]).is_err());
+    // The other fixture's chain (its leaf names alice.test under the other root).
+    let web = NotarizedFact::of(&verify_receipt(WEB, &pins_of(WEB_PINS)).unwrap());
+    assert!(NotarizedFact { certificate_chain: web.certificate_chain.clone(), ..fact.clone() }.verify(&pins(), &[ROOT.to_vec(), WEB_ROOT.to_vec()]).is_err());
+    // Another server name in the preimage no longer hashes to the statement's server_id.
+    let mut renamed = fact.clone();
+    let at = renamed.signed_message.windows(17).position(|w| w == b"api.anthropic.com").unwrap();
+    renamed.signed_message[at] = b'b';
+    assert!(renamed.verify(&pins(), &[ROOT.to_vec()]).is_err());
+    // The other fixture's fact verifies only under its own root.
+    assert_eq!(web.verify(&pins_of(WEB_PINS), &[WEB_ROOT.to_vec()]).unwrap().server_name, b"alice.test");
+    assert!(web.verify(&pins_of(WEB_PINS), &[ROOT.to_vec()]).is_err());
 }

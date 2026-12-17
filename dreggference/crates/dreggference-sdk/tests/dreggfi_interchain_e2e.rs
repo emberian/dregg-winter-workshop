@@ -19,7 +19,7 @@ use dreggference_sdk::dreggfi_router::{
 use dreggference_wire::coreceipt_flash::{
     CoReceiptFlashError, PartialFillCoReceipt, ShieldedCoReceiptTerms,
 };
-use dreggference_wire::interchain::{layerless_spine_scope, pqtlsn_rail_scope};
+use dreggference_wire::interchain::{layerless_spine_scope, pqtlsn_rail_scope, pqtlsn_server_name_hash};
 use dreggference_wire::pool5::{DrgPool5Note, Pool5Error};
 use dsig_solana_wire::pcs::SolanaSecurityTier;
 use panzk_passkey::prf_custody::NoteDiscoveryEnvelope;
@@ -60,6 +60,7 @@ fn otc_pins() -> Vec<[u8; 32]> {
 
 fn otc_terms(sell_asset: [u8; 32], buy_asset: [u8; 32]) -> PqtlsnOtcTerms {
     PqtlsnOtcTerms {
+        server_name: "otc.test".to_string(),
         request_prefix: "GET /v1/quote?pair=SOL-USDC&side=sell ".to_string(),
         trust_anchors: vec![OTC_ROOT.to_vec()],
         pair: "SOL-USDC".to_string(),
@@ -79,7 +80,6 @@ fn build_pqtlsn_otc_fixture(sell_asset: [u8; 32], buy_asset: [u8; 32], buy_inven
     PqtlsnOtcVenue::new(
         "pqtlsn-otc-sol-usdc",
         pins,
-        v.statement.core.server_id,
         at - 1_000,
         at + 1_000,
         otc_terms(sell_asset, buy_asset),
@@ -604,14 +604,14 @@ fn adversarial_tamper_rejections_relayer_darkfba_pqtlsn_fmd_and_replay() {
         layerless_spine_scope(&spine_id, &genesis_tip)
     );
     let pins_dig = [0x33u8; 32];
-    let srv_id = [0x34u8; 32];
+    let server = pqtlsn_server_name_hash(b"otc.test");
     assert_eq!(
         ChainDomain::OffchainPqtlsn {
             seat_pins_digest: pins_dig,
-            server_id: srv_id,
+            server_name_hash: server,
         }
         .pool_scope(),
-        pqtlsn_rail_scope(&pins_dig, &srv_id)
+        pqtlsn_rail_scope(&pins_dig, &server)
     );
 
     let dep = DrgPool5Note::standard(asset_x, 10_000, alice.owner_root(), draw_os_bytes::<24>().unwrap());
@@ -755,9 +755,10 @@ fn adversarial_tamper_rejections_relayer_darkfba_pqtlsn_fmd_and_replay() {
         Err(DreggFiRouterError::DarkBatch(DarkBatchError::FlowMismatch))
     ));
 
-    // 7. pqtlsn OTC: the fixture's quote verifies; a quote for another pair or request line,
-    //    under other seats, outside the freshness window, keeping one seat's signature, or with an
-    //    altered response record is refused.
+    // 7. pqtlsn OTC: the fixture's quote verifies; a quote for another pair, request line or
+    //    server name, under no root or another fixture's root, under other seats, outside the
+    //    freshness window, keeping one seat's signature, or with an altered response record is
+    //    refused. The venue's rail is named by the desk's name and seats.
     let otc = build_pqtlsn_otc_fixture(asset_x, asset_y, 2_000_000);
     let quote = otc.verify_quote(&otc.active_quote).unwrap();
     assert_eq!((quote.rate_num, quote.rate_den, quote.max_sell_amount), (150_500_000, 1_000_000, 50_000_000));
@@ -768,6 +769,16 @@ fn adversarial_tamper_rejections_relayer_darkfba_pqtlsn_fmd_and_replay() {
     let mut other_request = otc.clone();
     other_request.terms.request_prefix = "GET /v1/quote?pair=ETH-USDC".into();
     assert!(other_request.verify_quote(&other_request.active_quote).is_err());
+    let mut other_name = otc.clone();
+    other_name.terms.server_name = "bank.test".into();
+    assert!(other_name.verify_quote(&other_name.active_quote).is_err());
+    assert_eq!(
+        otc.chain(),
+        ChainDomain::OffchainPqtlsn {
+            seat_pins_digest: panzk_zktls::pqtlsn_receipt::seat_pins_digest(&otc.seat_pins),
+            server_name_hash: pqtlsn_server_name_hash(b"otc.test"),
+        }
+    );
     let mut no_root = otc.clone();
     no_root.terms.trust_anchors.clear();
     assert!(no_root.verify_quote(&no_root.active_quote).is_err());

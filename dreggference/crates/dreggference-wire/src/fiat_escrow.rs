@@ -193,7 +193,12 @@ pub struct FiatEscrowSpec {
     /// `coreceipt_fill_key(terms.app_tag(), fill_secret)`: the escrow note's spending key.
     pub fill_key: [u8; 32],
     pub salt: [u8; 24],
-    /// The statement's `server_id`.
+    /// The statement's `server_id`: Keccak-256 of the bank's DNS name and the SHA-256 of its
+    /// leaf certificate's key. The program validates no certificate chain, so on chain the escrow
+    /// pins the bank's current key; the seats' operator validates the chain for the payment's
+    /// `server_name` under its own roots before it endorses. A statement made after the bank
+    /// rotates its key does not have this fact ([`fact::SERVER`]), and the escrow reclaims after
+    /// `terms.expiry_slot`.
     pub server_id: [u8; 32],
     /// The statement's `template`.
     pub template: [u8; 32],

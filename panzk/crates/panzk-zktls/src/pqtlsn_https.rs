@@ -10,7 +10,7 @@
 
 use crate::http::{check_http11_response_head, response_body_pieces};
 use crate::json::{extract_json_path, JsonKind, JsonPathSegment};
-use crate::pqtlsn_receipt::{statement_digest, verify_chain, verify_receipt, SeatSignature, VerifiedReceipt};
+use crate::pqtlsn_receipt::{statement_digest, verify_chain, verify_receipt, NotarizedFact, VerifiedReceipt};
 use crate::ZkTlsError;
 
 fn refused<T>(why: impl Into<String>) -> Result<T, ZkTlsError> {
@@ -108,15 +108,9 @@ impl NotarizedJsonCall {
         statement_digest(&self.verified.statement_bytes)
     }
 
-    /// The seats' signatures on the statement, each with its seat's key, as a `PqTlsnFact`
-    /// discharge carries them.
-    pub fn seat_signatures(&self) -> Vec<SeatSignature> {
-        let r = &self.verified.receipt;
-        r.signatures
-            .iter()
-            .filter_map(|s| {
-                r.seat_keys.get(s.seat).map(|k| SeatSignature { seat: s.seat, public_key: k.clone(), signature: s.signature.clone() })
-            })
-            .collect()
+    /// The call's fact without its records ([`NotarizedFact`]): what a `PqTlsnFact` discharge
+    /// carries.
+    pub fn fact(&self) -> NotarizedFact {
+        NotarizedFact::of(&self.verified)
     }
 }

@@ -125,11 +125,19 @@ pub fn layerless_spine_scope(spine_id: &[u8; 32], genesis_tip_root: &[u8; 32]) -
 }
 
 /// Domain-separated `pqtlsn` off-chain fiat settlement rail scope (Wise / SEPA / bank API):
-/// `keccak256("DRGPOOL5/PQTLSN/SCOPE/v1" || seat_pins_digest_32 || server_id_32)`, where
+/// `keccak256("DRGPOOL5/PQTLSN/SCOPE/v1" || seat_pins_digest_32 || server_name_hash_32)`, where
 /// `seat_pins_digest` is the digest of the pinned notary seat list
-/// (`panzk_zktls::pqtlsn_receipt::seat_pins_digest`, the statement's `seat_keys`).
-pub fn pqtlsn_rail_scope(seat_pins_digest: &[u8; 32], server_id: &[u8; 32]) -> [u8; 32] {
-    keccak_cat_512(&[PQTLSN_SCOPE_DOMAIN, seat_pins_digest, server_id])
+/// (`panzk_zktls::pqtlsn_receipt::seat_pins_digest`, the statement's `seat_keys`) and
+/// `server_name_hash` is [`pqtlsn_server_name_hash`] of the server's DNS name. A rail is named by
+/// its server's name, not its certificate key, so it outlives the provider's key rotations.
+pub fn pqtlsn_rail_scope(seat_pins_digest: &[u8; 32], server_name_hash: &[u8; 32]) -> [u8; 32] {
+    keccak_cat_512(&[PQTLSN_SCOPE_DOMAIN, seat_pins_digest, server_name_hash])
+}
+
+/// `keccak256` of a `pqtlsn` server's DNS name, lowercased (`DreggFiVault.t.sol` scopes a rail by
+/// `keccak256("api.wise.com")`).
+pub fn pqtlsn_server_name_hash(server_name: &[u8]) -> [u8; 32] {
+    keccak_cat_512(&[&server_name.to_ascii_lowercase()])
 }
 
 /// Encode a 20-byte EVM ERC-20 address as a 32-byte canonical asset ID (left-padded with 12 zeros,
@@ -608,7 +616,8 @@ impl CrossChainCoReceiptTerms {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GramPredicateAttestation {
     pub seat_pins_digest: [u8; 32],
-    pub server_id: [u8; 32],
+    /// [`pqtlsn_server_name_hash`] of the server's name.
+    pub server_name_hash: [u8; 32],
     pub template_hash: [u8; 32],
     pub predicate_id: u64,
     pub amount_minor_units: u128,
@@ -621,14 +630,14 @@ pub struct GramPredicateAttestation {
 
 impl GramPredicateAttestation {
     pub fn rail_scope(&self) -> [u8; 32] {
-        pqtlsn_rail_scope(&self.seat_pins_digest, &self.server_id)
+        pqtlsn_rail_scope(&self.seat_pins_digest, &self.server_name_hash)
     }
 
     pub fn statement_digest(&self) -> [u8; 32] {
         keccak_cat_512(&[
             PQTLSN_GRAM_PREDICATE_DOMAIN,
             &self.seat_pins_digest,
-            &self.server_id,
+            &self.server_name_hash,
             &self.template_hash,
             &self.predicate_id.to_be_bytes(),
             &self.amount_minor_units.to_be_bytes(),
@@ -1647,7 +1656,7 @@ mod tests {
         // Now test pqtlsn GramPredicateAttestation (Wise/SEPA fiat settlement)!
         let gram = GramPredicateAttestation {
             seat_pins_digest: [0xA1; 32],
-            server_id: [0xA2; 32],
+            server_name_hash: pqtlsn_server_name_hash(b"api.wise.com"),
             template_hash: [0xA3; 32],
             predicate_id: 7,
             amount_minor_units: 250_00, // EUR 250.00

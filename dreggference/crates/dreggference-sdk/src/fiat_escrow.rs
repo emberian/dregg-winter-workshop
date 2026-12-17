@@ -171,6 +171,7 @@ pub fn payment_terms_digest(payment: &crate::dreggfi_router::PqtlsnFiatPaymentSp
     let mut h = dsig_field::keccak::Keccak256::new();
     h.update(b"DREGGFI/FIAT-PAYMENT/v1");
     for s in [
+        &payment.server_name,
         &payment.request_prefix,
         &payment.expected_status,
         &payment.expected_reference,

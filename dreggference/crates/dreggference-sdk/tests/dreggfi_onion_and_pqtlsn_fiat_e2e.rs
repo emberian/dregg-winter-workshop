@@ -34,7 +34,7 @@ use dsig_slab::blinded_port::sample_port_salt;
 use dsig_solana_wire::pcs::SolanaSecurityTier;
 use panzk_passkey::prf_custody::NoteDiscoveryEnvelope;
 use panzk_zktls::pqtlsn_receipt::pqtlsn_wire::receipt::Receipt;
-use panzk_zktls::pqtlsn_receipt::{seat_key_digest, seat_key_pair, seat_sign, verify_receipt};
+use panzk_zktls::pqtlsn_receipt::{seat_key_digest, seat_key_pair, seat_sign, verify_receipt, NotarizedFact};
 use panzk_zkvm::bushel_host::{
     table_digest, AnchorView, BushelHost, BushelId, Digest50, FloorChecker, MacKeyring, MetaState,
     OrderingDomain,
@@ -82,6 +82,7 @@ fn fiat_pins() -> Vec<[u8; 32]> {
 /// The escrow terms the `fiat-payment` fixture meets.
 fn fiat_spec() -> PqtlsnFiatPaymentSpec {
     PqtlsnFiatPaymentSpec {
+        server_name: "bank.test".to_string(),
         request_prefix: "GET /v1/transfers/".to_string(),
         expected_status: "COMPLETED".to_string(),
         expected_reference: "DREGG-ESCROW-7F3A".to_string(),
@@ -92,10 +93,9 @@ fn fiat_spec() -> PqtlsnFiatPaymentSpec {
     }
 }
 
-/// The fixture's server identity and notarization time, from its signed statement.
-fn fiat_server_and_time() -> ([u8; 32], u64) {
-    let v = verify_receipt(FIAT_RECEIPT, &fiat_pins()).expect("the fiat-payment fixture verifies");
-    (v.statement.core.server_id, v.statement.core.time_unix)
+/// The fixture's notarization time, from its signed statement.
+fn fiat_time() -> u64 {
+    verify_receipt(FIAT_RECEIPT, &fiat_pins()).expect("the fiat-payment fixture verifies").statement.core.time_unix
 }
 
 #[derive(Clone, Copy)]
@@ -172,7 +172,7 @@ fn e2e_pqtlsn_fiat_https_to_shielded_usdc_coreceipt_via_180b_onion_surb() {
     // 1. The pinned `(2, 3)` notary seats, Maker & Taker wallets, DRGPOOL5 shielded USDC pool,
     //    BushelHost, and 3-hop `dregg-onion` (`ML-KEM-768 + Decaf448`) blind ingress!
     let pins = fiat_pins();
-    let (server_id, notarized_at) = fiat_server_and_time();
+    let notarized_at = fiat_time();
     let fiat_spec = fiat_spec();
 
     let usdc_asset = [0xAA; 32];
@@ -206,7 +206,8 @@ fn e2e_pqtlsn_fiat_https_to_shielded_usdc_coreceipt_via_180b_onion_surb() {
         required_commit48: None,
         kind: SemBusPredicateKind::PqTlsnFact {
             seat_pins: pins.clone(),
-            expected_server_id: server_id,
+            server_name: fiat_spec.server_name.as_bytes().to_vec(),
+            trust_anchors: vec![FIAT_ROOT.to_vec()],
             expected_template: None,
             min_timestamp: notarized_at - 300,
             max_timestamp: notarized_at + 300,
@@ -281,12 +282,11 @@ fn e2e_pqtlsn_fiat_https_to_shielded_usdc_coreceipt_via_180b_onion_surb() {
 
     // 3. Taker pays Maker $1,500.00 off-chain under the maker's reference, holds the pqtlsn
     //    receipt of the bank's confirmation, and discharges `PqTlsnFact` over `DRGLINK/BUS/v1`
-    //    (`commit48`) with the receipt's signed statement and seat signatures.
+    //    (`commit48`) with the receipt's fact: its signed message, chain and seat signatures.
     let payment = verify_fiat_payment_receipt(
         FIAT_RECEIPT,
         &pins,
         &[FIAT_ROOT.to_vec()],
-        &server_id,
         notarized_at - 300,
         notarized_at + 300,
         &fiat_spec,
@@ -295,10 +295,7 @@ fn e2e_pqtlsn_fiat_https_to_shielded_usdc_coreceipt_via_180b_onion_surb() {
     let commit48 = pqtlsn_statement_commit48(SCHEMA_PQTLSN_ORACLE_V1, &payment.statement);
     let discharge = SemBusPredicateDischarge {
         commit48,
-        payload: SemBusDischargePayload::PqTlsnFact {
-            statement: payment.statement.clone(),
-            signatures: payment.signatures.clone(),
-        },
+        payload: SemBusDischargePayload::PqTlsnFact(Box::new(payment.fact.clone())),
     };
     let taker_fill = fill_co_receipt_with_sem_bus(
         &maker_co_receipt,
@@ -401,7 +398,6 @@ fn e2e_pqtlsn_fiat_https_to_shielded_usdc_coreceipt_via_180b_onion_surb() {
                     FIAT_RECEIPT,
                     &pins,
                     &[FIAT_ROOT.to_vec()],
-                    &server_id,
                     notarized_at - 300,
                     notarized_at + 300,
                     &fiat_spec,
@@ -418,10 +414,10 @@ fn e2e_pqtlsn_fiat_https_to_shielded_usdc_coreceipt_via_180b_onion_surb() {
                     .sem_bus_discharge
                     .as_ref()
                     .ok_or_else(|| DreggFiRouterError::ZkTls("missing PqTlsnFact discharge".into()))?;
-                let SemBusDischargePayload::PqTlsnFact { statement, .. } = &dis.payload else {
+                let SemBusDischargePayload::PqTlsnFact(fact) = &dis.payload else {
                     return Err(DreggFiRouterError::ZkTls("wrong discharge kind".into()));
                 };
-                if *statement != verified_fiat.statement {
+                if **fact != verified_fiat.fact {
                     return Err(DreggFiRouterError::ZkTls("the discharge is not the receipt's statement".into()));
                 }
 
@@ -561,13 +557,13 @@ fn e2e_pqtlsn_fiat_https_to_shielded_usdc_coreceipt_via_180b_onion_surb() {
 fn pqtlsn_fiat_refusals_other_terms_seats_altered_receipt_unpinned_discharge_and_replay() {
     let profile = BinZkProfile::Everyday80;
     let pins = fiat_pins();
-    let (server_id, at) = fiat_server_and_time();
+    let at = fiat_time();
     let spec = fiat_spec();
     let roots = vec![FIAT_ROOT.to_vec()];
-    let check = |receipt: &[u8], pins: &[[u8; 32]], server: &[u8; 32], lo: u64, hi: u64, spec: &PqtlsnFiatPaymentSpec| {
-        verify_fiat_payment_receipt(receipt, pins, &roots, server, lo, hi, spec)
+    let check = |receipt: &[u8], pins: &[[u8; 32]], lo: u64, hi: u64, spec: &PqtlsnFiatPaymentSpec| {
+        verify_fiat_payment_receipt(receipt, pins, &roots, lo, hi, spec)
     };
-    let payment = check(FIAT_RECEIPT, &pins, &server_id, at - 300, at + 300, &spec).expect("the fixture meets its terms");
+    let payment = check(FIAT_RECEIPT, &pins, at - 300, at + 300, &spec).expect("the fixture meets its terms");
     let refused_with = |r: Result<_, DreggFiRouterError>, needle: &str| match r {
         Err(DreggFiRouterError::ZkTls(msg)) => assert!(msg.contains(needle), "expected {needle:?} in {msg:?}"),
         other => panic!("expected a refusal naming {needle:?}, got {other:?}"),
@@ -577,7 +573,7 @@ fn pqtlsn_fiat_refusals_other_terms_seats_altered_receipt_unpinned_discharge_and
     let with = |f: &dyn Fn(&mut PqtlsnFiatPaymentSpec)| {
         let mut s = spec.clone();
         f(&mut s);
-        check(FIAT_RECEIPT, &pins, &server_id, at - 300, at + 300, &s)
+        check(FIAT_RECEIPT, &pins, at - 300, at + 300, &s)
     };
     refused_with(with(&|s| s.expected_recipient_iban_hash = "00".repeat(32)), "recipient_iban_hash");
     refused_with(with(&|s| s.expected_reference = "DREGG-ESCROW-0000".into()), "reference");
@@ -587,12 +583,12 @@ fn pqtlsn_fiat_refusals_other_terms_seats_altered_receipt_unpinned_discharge_and
     refused_with(with(&|s| s.request_prefix = "GET /v1/accounts/".into()), "request line");
 
     // The session: another server, a window that excludes the notarization, other seats.
-    refused_with(check(FIAT_RECEIPT, &pins, &[0x55; 32], at - 300, at + 300, &spec), "server_id");
-    refused_with(check(FIAT_RECEIPT, &pins, &server_id, at + 1, at + 300, &spec), "window");
+    refused_with(with(&|s| s.server_name = "otc.test".into()), "another server");
+    refused_with(check(FIAT_RECEIPT, &pins, at + 1, at + 300, &spec), "window");
     let other_pins: Vec<[u8; 32]> = (0..3u8).map(|i| seat_key_digest(&seat_key_pair(&[0x11 * (i + 1); 32]).0)).collect();
-    refused_with(check(FIAT_RECEIPT, &other_pins, &server_id, at - 300, at + 300, &spec), "pqtlsn payment receipt");
+    refused_with(check(FIAT_RECEIPT, &other_pins, at - 300, at + 300, &spec), "pqtlsn payment receipt");
     // No root, or a root the chain does not lead to.
-    let under = |roots: &[Vec<u8>]| verify_fiat_payment_receipt(FIAT_RECEIPT, &pins, roots, &server_id, at - 300, at + 300, &spec);
+    let under = |roots: &[Vec<u8>]| verify_fiat_payment_receipt(FIAT_RECEIPT, &pins, roots, at - 300, at + 300, &spec);
     refused_with(under(&[]), "chain");
     let otc_root = include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -604,31 +600,36 @@ fn pqtlsn_fiat_refusals_other_terms_seats_altered_receipt_unpinned_discharge_and
     let original = Receipt::from_bytes(FIAT_RECEIPT).expect("the fixture parses");
     let mut altered = original.clone();
     altered.response_records[0][10] ^= 1;
-    refused_with(check(&altered.to_bytes(), &pins, &server_id, at - 300, at + 300, &spec), "pqtlsn payment receipt");
+    refused_with(check(&altered.to_bytes(), &pins, at - 300, at + 300, &spec), "pqtlsn payment receipt");
     let mut one_seat = original.clone();
     one_seat.signatures.truncate(1);
-    refused_with(check(&one_seat.to_bytes(), &pins, &server_id, at - 300, at + 300, &spec), "pqtlsn payment receipt");
+    refused_with(check(&one_seat.to_bytes(), &pins, at - 300, at + 300, &spec), "pqtlsn payment receipt");
 
-    // `PqTlsnFact`: the receipt's statement and signatures discharge the pin; a signature by a
-    // key that is not the seat's pinned key does not.
-    let pin = SemBusPredicatePin {
+    // `PqTlsnFact`: the receipt's fact discharges a pin naming the bank under the fixture's root;
+    // not under another fixture's root or for another name, and a signature by a key that is not
+    // the seat's pinned key does not.
+    let pin_for = |name: &str, root: &[u8]| SemBusPredicatePin {
         bus_schema: SCHEMA_PQTLSN_ORACLE_V1,
         required_commit48: None,
         kind: SemBusPredicateKind::PqTlsnFact {
             seat_pins: pins.clone(),
-            expected_server_id: server_id,
+            server_name: name.as_bytes().to_vec(),
+            trust_anchors: vec![root.to_vec()],
             expected_template: None,
             min_timestamp: at - 300,
             max_timestamp: at + 300,
         },
     };
+    let pin = pin_for("bank.test", FIAT_ROOT);
     let discharge = |signatures: Vec<_>| SemBusPredicateDischarge {
         commit48: pqtlsn_statement_commit48(SCHEMA_PQTLSN_ORACLE_V1, &payment.statement),
-        payload: SemBusDischargePayload::PqTlsnFact { statement: payment.statement.clone(), signatures },
+        payload: SemBusDischargePayload::PqTlsnFact(Box::new(NotarizedFact { signatures, ..payment.fact.clone() })),
     };
-    discharge(payment.signatures.clone()).verify(&pin, 100, profile).expect("the receipt's signatures discharge the pin");
+    discharge(payment.fact.signatures.clone()).verify(&pin, 100, profile).expect("the receipt's fact discharges the pin");
+    assert!(discharge(payment.fact.signatures.clone()).verify(&pin_for("bank.test", otc_root), 100, profile).is_err());
+    assert!(discharge(payment.fact.signatures.clone()).verify(&pin_for("otc.test", FIAT_ROOT), 100, profile).is_err());
     let (other_pk, other_sk) = seat_key_pair(&[0x77; 32]);
-    let mut unpinned = payment.signatures.clone();
+    let mut unpinned = payment.fact.signatures.clone();
     let seat = unpinned[0].seat;
     unpinned[0] = seat_sign(seat, &other_pk, &other_sk, &payment.statement).unwrap();
     assert!(
