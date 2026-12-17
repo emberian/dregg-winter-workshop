@@ -536,9 +536,12 @@ impl<B: PrimeField> Sidecar<B> {
             let gkr_mask_base = params.pad_slots();
             let masks = MaskLayout::compute_from_log_ins::<S>(template.log_ins(), gkr_mask_base);
             let below = gkr_mask_base + masks.total_base_slots;
-            let g = crate::mac_link::shape_g(n * circuit.link_count);
-            let linked = linked.then(|| crate::linked::LinkedSlots::after::<S>(below, g));
-            if linked.as_ref().map_or(below, |l| l.end) <= layout.lowest() {
+            let link = (circuit.link_start, circuit.link_count);
+            let linked = match linked {
+                true => Some(crate::linked::LinkedSlots::new::<S>(below, n, log_block, log_copies, link, opening, profile)?),
+                false => None,
+            };
+            if linked.as_ref().map_or(below, |l| l.end(below)) <= layout.lowest() {
                 params.validate()?;
                 if B::fold_depth(params.log_domain()) < log_deg {
                     return Err(SidecarError::Layout);

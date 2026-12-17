@@ -42,6 +42,7 @@ pub mod linked;
 pub mod mac_link;
 pub mod op_count;
 pub mod p256;
+pub mod parity_link;
 pub mod qcir;
 pub mod quad_gkr;
 pub mod secp256k1;
