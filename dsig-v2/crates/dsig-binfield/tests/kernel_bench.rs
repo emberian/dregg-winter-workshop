@@ -2,14 +2,15 @@
 //! `GF(2^128)` multiply written to the same standard (what a 128-bit challenge field would cost on
 //! the same machine).
 //!
-//!     cargo run --locked --profile test -p dsig-binfield --example kernel_bench [-- <substring>]
+//!     cargo test --locked -p dsig-binfield --test kernel_bench -- --ignored --nocapture
 //!
-//! `DSIG_CLMUL=<tier>` runs the field on a narrower tier of the same CPU (the first line lists
-//! them). A row is nanoseconds per operation: the fastest of nine trials of at least 20 ms each over
-//! tables of 1,024 elements (they stay in the first two cache levels, so a row is the kernel's
-//! arithmetic and not memory). "each" rows call the operator once per element, as generic prover
-//! code does; "slice" rows call a slice kernel once. Every `GF(2^128)` kernel is checked against a
-//! table-free reference before it is timed.
+//! `KERNEL_BENCH=<substring>` keeps the rows whose name contains it. `DSIG_CLMUL=<tier>` runs the
+//! field on a narrower tier of the same CPU (the first line lists them). A row is nanoseconds per
+//! operation: the fastest of nine trials of at least 20 ms each over tables of 1,024 elements
+//! (they stay in the first two cache levels, so a row is the kernel's arithmetic and not memory).
+//! "each" rows call the operator once per element, as generic prover code does; "slice" rows call
+//! a slice kernel once. Every `GF(2^128)` kernel is checked against a table-free reference before
+//! it is timed. Pin the test to a quiet core and say which machine and tier a number is from.
 
 use std::hint::black_box;
 use std::time::Instant;
@@ -270,7 +271,9 @@ impl Report {
     }
 }
 
-fn main() {
+#[test]
+#[ignore = "a measurement: run with --ignored --nocapture on a quiet core"]
+fn kernel_bench() {
     let mut rng = SplitMix64::new(0x6b65726e);
     let ext = |rng: &mut SplitMix64| BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())));
     let ea: Vec<BinExt> = (0..N).map(|_| ext(&mut rng)).collect();
@@ -310,7 +313,7 @@ fn main() {
         clmul_tiers(),
         k.name
     );
-    let mut r = Report { filter: std::env::args().nth(1), rows: Vec::new() };
+    let mut r = Report { filter: std::env::var("KERNEL_BENCH").ok(), rows: Vec::new() };
 
     r.row("clmul 64x64, each", N, || {
         let (a, b) = (black_box(&ga), black_box(&gb));

@@ -206,3 +206,6 @@ mesh-fiat	dreggference-wire	lib	-	fiat_escrow::tests	light	-	-
 mesh-fiat	dreggference-sdk	lib	-	fiat_escrow::tests	light	-	-
 mesh-fiat	qsag-core	lib	-	reference_ev80_signature_checks_at_its_leaf	light	-	-
 mesh-fiat	dreggference-sdk	test:pool5_payword102_and_relayer_litesvm	-	litesvm_opcode124_fiat_escrow_released_by_its_committee	light	DREGG_PROGRAM_SO=/home/ember/mdpool/dww-integ/sbf/current/dreggference_program.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture
+provercore	dsig-binfield	lib	-	ext::tests::every_backend_kernel_matches_schoolbook pcs::tests::fiber_folds_are_the_stepwise_folds	light	-	-
+provercore	dsig-binfield	lib	-	ext::tests::every_backend_kernel_matches_schoolbook pcs::tests::fiber_folds_are_the_stepwise_folds verify_kat	light	DSIG_CLMUL=portable	-
+provercore	dsig-binfield	test:kernel_bench	-	-	light	DSIG_THREADS=1	--ignored --nocapture
