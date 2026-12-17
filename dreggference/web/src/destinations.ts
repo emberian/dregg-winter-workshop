@@ -39,6 +39,7 @@ export const destinations:Destination[]=[
   explorer("explorer","Solana explorer","Read transaction evidence and replay captured proofs."),
   explorer("ethereum","Ethereum explorer","Compare verification gas and calldata.","Sepolia EVM"),
   page("lab","All tools","Run an experiment in the Workshop.","Lab"),
+  page("protocol/interchain/sol-eth-paid/finality/mainnet","Chain finality","Verify an Ethereum transfer, a test escrow or two frozen Solana banks in this browser.","Fulu Votor committee consensus receipt"),
   entry("Workshop","runs")("protocol","Recorded runs","Search and check the measured results of earlier experiments.","research"),
   entry("Workshop","recover")("protocol/recover","Recovery cases","Browse interruptions and recovery by participant.","research"),
   ...runs,
