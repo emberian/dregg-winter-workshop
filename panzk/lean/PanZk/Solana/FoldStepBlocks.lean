@@ -13,9 +13,9 @@ parameters), so they are not instances of one template as written.
 
 `stepBlocked` is `Dsig.Compiler.SlabCall.gather` of the Step program: each compression is
 rewired to read its 32 inputs at 32 port words of its own (`portsAt`), with a row tying each
-port to its caller word; each compression's 800 words and its ports move to a slot of 1024 words
-from word 0, and the other words follow the slots in order; the 49 compressions become one
-uniform block of count 49.
+port to its caller word; the words outside the compressions are packed in order from word 0 (so
+the state words keep their indices); each compression's 800 words and its ports move to a slot of
+1024 words after them; the 49 compressions become one uniform block of count 49.
 
 * `stepBlocked_sound`: a satisfying witness of the result, read through `stepLayout.place`,
   satisfies the Step program.
@@ -59,7 +59,7 @@ def portPairs (p : Nat) (x : Blake3Slab.Inputs) : List (Nat × Nat) :=
   (List.finRange 4).map fun k => (p + 28 + k.val, x.iv k)
 
 /-- The compressions at slots of 1024 words, their ports from `stepWords`. -/
-def stepLayout : SlotLayout := ⟨(comps.map (·.2)).toArray, compWords, 32, stepWords, 10⟩
+def stepLayout : SlotLayout := .packed (comps.map (·.2)).toArray compWords 32 stepWords 10 stepWords
 
 def subs : List (List SlabAndRow × List SlabAndRow) :=
   comps.mapIdx fun q xn => (comp xn.1 xn.2, comp (portsAt (stepWords + 32 * q)) xn.2)
