@@ -267,7 +267,7 @@ node scripts/evm-deposit-check.mjs "$DREGGFI_WASM_OUT/dreggfi_vault.wasm"
 node scripts/evm-spent-check.mjs
 node scripts/evm-discovery-check.mjs
 node scripts/evm-scan-check.mjs "$DREGGFI_WASM_OUT/dreggfi_vault.wasm"
-node scripts/ethereum-wallet-check.mjs "$PLAN" "$DREGGFI_WASM_OUT"
+(cd ../.. && POOL5_CHROME=1 scripts/check-pool5-preproduction exit)
 ```
 
 Independent reviews emphasized branch changes, uniform requests, pending
