@@ -269,7 +269,8 @@ pub fn execute_direction(prog: &SemVmProgram, dir: Direction, secret: &[u8; 32],
 }
 
 /// The composed book of one witnessed call (Lean `PanZk.WitnessedCall.RecordBook.callBook`): both
-/// directions' record regions and the request check, entry `call_root`.
+/// directions' record regions and the request check in `call_body` (region 14), entry `call_root`,
+/// which makes the call's row-0 calls and returns what `call_body` returns on its advice.
 pub const WITNESSED_CALL_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/witnessed_call.sembook");
 
 /// The entry region of [`WITNESSED_CALL_SEMBOOK`].
