@@ -1,4 +1,5 @@
 import Dsig.Cost.Hiding
+import Dsig.Cost.Timing
 
 /-!
 # Pricing a rate that decreases per fold level
@@ -16,11 +17,11 @@ prices it under a stated proxy, for a decision on whether to design it:
 * its bytes are its distinct fibers (stage 0: `2^f_0` base symbols; later: `2^f_j` extension
   symbols, nothing elided, since the query sets differ), its Octopus siblings, its root and one
   out-of-domain answer, at expected counts;
-* encoding is charged per committed data bit at `encodePs r = 187 + 252 * 2^r` picoseconds (the
-  line through `arxfloor`'s 2.2 ns at rate `1/8` and 0.69 ns at rate `1/2`, persvati Zen 5, 2^30
-  bits), a later stage re-encoding `320 * 2^w_j` bits of extension coefficients; the rest of the
-  opening at `1820 + 60 * 2^r` picoseconds per data bit (`arxfloor`: 2.3 ns at rate `1/8`, of which
-  the stage-0 code folds, 0.48, scale with the code).
+* encoding is charged at `Dsig.Cost.Timing.commitPsOf` (the commitment measured at 52 chooser rows,
+  `2^20` to `2^30` bits, rates `1/2` to `1/64`, one persvati Zen 5 core), a later stage
+  re-encoding its `5 * 2^w_j` words of extension coefficients; the rest of the opening at
+  `Dsig.Cost.Timing.openPs` without grinding (the same run; grinding is `Timing.grindPs`, the same
+  for every schedule at one grinding width).
 
 The single-rate rows are priced by the same encode and opening prices, with BinPcs's shared queries
 (`Opening.expectedBytes`).
@@ -30,8 +31,6 @@ namespace Dsig.Cost.LevelRates
 
 open Dsig.Cost Dsig.ConcreteSecurity.BinPcsPlan
 
-def encodePs (r : Nat) : Nat := 187 + 252 * 2 ^ r
-def openPs (r : Nat) : Nat := 1820 + 60 * 2 ^ r
 
 /-- A per-level plan: the shipped row's folds and final size, a rate per stage. -/
 structure LevelPlan where
@@ -77,11 +76,11 @@ def price (p : LevelPlan) : Option Priced := do
     + 2 * (2 * (p.n - 6) - p.final) * extBytes + (2 ^ p.final + 1) * extBytes + 8).toFloat
   let bytes := fixed + ((List.range p.folds.length).map stage).foldl (· + ·) 0
   let r0 := p.rates.getD 0 3
-  let enc := (encodePs r0 * 2 ^ p.n).toFloat
+  let enc := (Timing.commitPs p.n r0).toFloat
     + ((List.range p.folds.length).drop 1).foldl (fun acc j =>
-        acc + (encodePs (p.rates.getD j 3) * 320 * 2 ^ wordsAt p j).toFloat) 0
+        acc + (Timing.commitPsOf (5 * 2 ^ wordsAt p j) (p.rates.getD j 3)).toFloat) 0
   return { queries := qs, bytes, encodeS := enc / 1.0e12,
-           openS := (openPs r0 * 2 ^ p.n).toFloat / 1.0e12,
+           openS := (Timing.openPs p.n r0 0).toFloat / 1.0e12,
            hidingDataBits := hidingBits p.n (p.folds.headD 0) (qs.headD 0) }
 
 /-- The single-rate opening at rate `2^-r` with the row's folds: BinPcs's shared queries. -/
@@ -89,7 +88,7 @@ def single (n : Nat) (target : Target) (folds : List Nat) (final pow r : Nat) : 
   let row ← sizeRow n target r folds final pow
   let o : Opening := ⟨row, .merged, .full⟩
   return { queries := [row.queries], bytes := (o.expectedBytes 1).total,
-           encodeS := (encodePs r * 2 ^ n).toFloat / 1.0e12, openS := (openPs r * 2 ^ n).toFloat / 1.0e12,
+           encodeS := (Timing.commitPs n r).toFloat / 1.0e12, openS := (Timing.openPs n r 0).toFloat / 1.0e12,
            hidingDataBits := hidingBits n (folds.headD 0) row.queries }
 
 /-! ## The table for a decision
