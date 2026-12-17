@@ -2,13 +2,14 @@ import PanZk.Zkvm.TransparentOpeningQuery
 import PanZk.Zkvm.TransparentOpeningField
 import PanZk.Zkvm.TransparentOpeningFe
 import PanZk.Zkvm.TransparentOpeningW
+import PanZk.Zkvm.TransparentOpeningStage0
 
 /-! # The child's opening is accepted, from the derivation and the open lemma
 
 `opening_accepts` states, on the parent's words, that the bound verifier accepts the proof the
 opening's arena holds; what is proved of it comes from the derivation of the opening's entry
 (`TransparentOpeningEntry`, `TransparentOpeningQuery`, `TransparentOpeningField`, `TransparentOpeningFe`,
-`TransparentOpeningSig`, `TransparentOpeningW`),
+`TransparentOpeningSig`, `TransparentOpeningW`, `TransparentOpeningStage0`),
 and what is not yet is `TransparentOpeningSound.Obligations`. -/
 
 namespace PanZk.Zkvm.TransparentOpeningAccepts
@@ -43,8 +44,9 @@ coin and the nonce come from the derivation (`obligations_shape`, `obligations_c
 (`TransparentOpeningQuery.obligations_queries`), the column check
 (`TransparentOpeningField.obligations_cols`), the advice final evaluation
 (`TransparentOpeningFe.obligations_fe`), the advice `sigma` (`TransparentOpeningSig.obligations_sig`),
-the advice ring-switching weight (`TransparentOpeningW.obligations_w`) and, from the advice values,
-the sum-check's end (`TransparentOpeningField.obligations_sumcheck`). Who discharges the hypotheses: `hop` and `hchk` are how
+the advice ring-switching weight (`TransparentOpeningW.obligations_w`), stage `0`'s opening to the
+root (`TransparentOpeningStage0.opening_root0`) and, from the advice values, the sum-check's end
+(`TransparentOpeningField.obligations_sumcheck`). Who discharges the hypotheses: `hop` and `hchk` are how
 `TransparentEmit.emit` builds and checks the book; `hder`, `hreg`, `hsel`, `hstatus` as in
 `TransparentDuplex.driver_sound_real`; `hobl` the open lemma, from the opening's entry
 derivation that `opening_inputs` gives. -/
@@ -93,7 +95,9 @@ theorem opening_accepts (steps : List TransparentEmit.Step) (calls : List (Nat Ã
       hstatus (TransparentOpeningSig.obligations_sig steps calls op r desc rootPos claimOff hop hchk heap r0 hder hreg
         hsel hstatus) (TransparentOpeningFe.obligations_fe steps calls op r desc rootPos claimOff hop hchk heap r0 hder
         hreg hsel hstatus) (TransparentOpeningW.obligations_w steps calls op r desc rootPos claimOff hop hchk heap r0 hder
-        hreg hsel hstatus)) hobl
+        hreg hsel hstatus))
+    (TransparentOpeningStage0.opening_root0 steps calls op r desc rootPos claimOff hop hchk heap r0 hder hreg hsel
+      hstatus ks fun j hj => by rw [hks j hj, hS j hj]) hobl
 
 #assert_std_axioms opening_accepts
 
