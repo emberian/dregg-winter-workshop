@@ -18,7 +18,7 @@
 //!   `BinPcs` opening under [`UniformPlan::open_bound`] / [`UniformPlan::verify_bound`].
 
 use dsig_binfield::pcs::uniform::{UniformError, UniformPlan};
-use dsig_binfield::pcs_plan::Destination;
+use dsig_binfield::pcs_plan::{Destination, HIDING_DESTINATION};
 #[cfg(feature = "bilinear-probe")]
 #[path = "bilinear_probe.rs"]
 mod bilinear_probe;
@@ -53,7 +53,7 @@ const LABEL_PROVER_RNG: &[u8] = b"dsig-spine/zk/prover-rng/v1";
 #[inline]
 pub const fn uniform_target(profile: BinZkProfile) -> BinTarget {
     match profile {
-        BinZkProfile::Everyday80 => BinTarget::Classical128,
+        BinZkProfile::Everyday80 => BinTarget::Everyday80,
         BinZkProfile::Standard128 => BinTarget::Qrom128,
         BinZkProfile::Qrom148 => BinTarget::Qrom148,
     }
@@ -229,7 +229,7 @@ pub fn resolve_uniform_plan(
     cop_slots: usize,
     target: BinTarget,
 ) -> Result<(UniformPlan, ReservedLayout), ZkSlabError<core::convert::Infallible>> {
-    select_uniform_plan(layout, cop_slots, target, Destination::Chain, None)
+    select_uniform_plan(layout, cop_slots, target, HIDING_DESTINATION, None)
 }
 
 // A custom schedule is local policy on both sides, never read from the proof.
@@ -426,7 +426,7 @@ impl UniformBackend {
                 return Err(ZkSlabError::TableSize);
             }
         }
-        let (plan, reserved) = select_uniform_plan(layout, cop_slots, uniform_target(profile), Destination::Chain, params)?;
+        let (plan, reserved) = select_uniform_plan(layout, cop_slots, uniform_target(profile), HIDING_DESTINATION, params)?;
         #[cfg(feature = "row-lab")]
         if let Self::RowLab = self {
             if plan.uniform_rows != 16 || plan.pad_bits != 6 {

@@ -2,6 +2,7 @@
 
 use dsig_binfield::poly::mle_eval_gf64;
 use dsig_binfield::wire::{COUNT_BYTES, Reader, Writer};
+use dsig_binfield::merkle::DigestWidth;
 use dsig_binfield::{BIN_DIGEST_BYTES, BinDigest, BinExt, BinTranscript, GF2_64};
 
 /// Largest supported one-hot digit width (a digit column has `2^width` bits per cycle).
@@ -241,6 +242,30 @@ impl UmemRoot {
         match tag {
             Self::TAG_D32 => Some(32),
             Self::TAG_D48 => Some(BIN_DIGEST_BYTES),
+            _ => None,
+        }
+    }
+
+    /// The root of a commitment whose digests have `width`: `D32` at 32 bytes, `D48` at 48; `None`
+    /// at a width no tier gives a memory commitment.
+    pub fn of_digest(width: DigestWidth, digest: &BinDigest) -> Option<Self> {
+        match width {
+            DigestWidth::W32 => Some(Self::D32(digest[..32].try_into().expect("32 bytes"))),
+            DigestWidth::W48 => Some(Self::D48(*digest)),
+            DigestWidth::W40 => None,
+        }
+    }
+
+    /// The commitment digest the root names, zero-padded to [`BIN_DIGEST_BYTES`], if its width
+    /// is `width`.
+    pub fn digest_at(&self, width: DigestWidth) -> Option<BinDigest> {
+        match (self, width) {
+            (Self::D32(d), DigestWidth::W32) => {
+                let mut out = [0u8; BIN_DIGEST_BYTES];
+                out[..32].copy_from_slice(d);
+                Some(out)
+            }
+            (Self::D48(d), DigestWidth::W48) => Some(*d),
             _ => None,
         }
     }

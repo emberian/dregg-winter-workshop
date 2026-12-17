@@ -43,6 +43,11 @@ pub enum Destination {
     Offchain,
 }
 
+/// The destination a hiding table's own plan selection takes (dsig-slab `select_uniform_plan`,
+/// Twist's memory): off chain, where hiding proofs are folded and joined. A proof that goes on a
+/// chain pins its plan.
+pub const HIDING_DESTINATION: Destination = Destination::Offchain;
+
 /// The transparent rows of `target` for `dest`, every size.
 fn transparent_table(target: BinTarget, dest: Destination) -> &'static [BinPlan] {
     match (target, dest) {
