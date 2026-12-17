@@ -8,17 +8,14 @@ import Dreggference.Evm.ExitP
 * `exitp CHAIN DEPLOYER NONCE DIR [GRAPH]`: atomic S03 with the ExitP router and modules.
 * `s03-sepolia DIR`: the published Sepolia deployment (deferred root publication).
 
-The S03 tape and the default ExitP graph are read from this Lake project, found from the
-executable's own path (`.lake/build/bin/emit-pool5`). -/
+The S03 ordinary tape is compiled in Lean (`P3OrdinaryTape`). The default ExitP graph is read
+from this Lake project, found from the executable's own path (`.lake/build/bin/emit-pool5`). -/
 open Dreggference.Evm
 
 private def project : IO System.FilePath := do
   let some root := (← IO.appPath).parent >>= (·.parent) >>= (·.parent) >>= (·.parent)
     | throw (IO.userError "cannot locate the Lake project from the executable path")
   return root
-
-private def tape : IO ByteArray := do
-  IO.FS.readBinFile ((← project) / "Dreggference" / "Evm" / "P3LocalLink.tape")
 
 private def digit (c : Char) : Option Nat :=
   if '0' ≤ c ∧ c ≤ '9' then some (c.toNat - '0'.toNat)
@@ -49,7 +46,7 @@ def main : List String → IO Unit
   | ["s03", chain, deployer, nonce, dir] => do
     let (c, d, n) ← IO.ofExcept do
       pure (← number "chain id" chain, ← address deployer, ← number "nonce" nonce)
-    emit dir (P3LocalLink.linkAtomic c d n (← tape))
+    emit dir (P3LocalLink.linkAtomic c d n)
       (P3LocalLink.schedule c d n true false)
   | "exitp" :: chain :: deployer :: nonce :: dir :: graph => do
     let (c, d, n) ← IO.ofExcept do
@@ -58,10 +55,10 @@ def main : List String → IO Unit
       | [] => pure ((← project) / "Dreggference" / "Evm" / "ExitP.json")
       | [g] => pure (System.FilePath.mk g)
       | _ => throw (IO.userError "expected at most one ExitP graph")
-    emit dir (ExitP.linkAt c d n (← tape) (← IO.FS.readBinFile graph))
+    emit dir (ExitP.linkAt c d n (← IO.FS.readBinFile graph))
       (P3LocalLink.schedule c d n true true)
   | ["s03-sepolia", dir] => do
-    emit dir (P3LocalLink.linkSepolia (← tape))
+    emit dir P3LocalLink.linkSepolia
       P3LocalLink.sepoliaSchedule
   | _ => throw (IO.userError
       "expected s03 CHAIN DEPLOYER NONCE DIR, exitp CHAIN DEPLOYER NONCE DIR [GRAPH] or s03-sepolia DIR")
