@@ -181,7 +181,9 @@ theorem refine_or_clash {hash : Hash} {e : Evidence} {xs : List Claim} {out : Cl
     · exact .inr ⟨eq,ret.symm.trans pin⟩
 
 /-- Restrict the induction checker to invocations in this cone. This lets us
-charge an actual collision without assuming a globally injective hash. -/
+charge an actual collision without assuming a globally injective hash.
+`extract`, that each checked vertex's witness decodes to an `Extracted`
+record (including `Guards` for plan vertices), is a hypothesis here. -/
 theorem counter_sound {V W Salt Digest : Type} (g : Log V W Salt Digest)
     (root : V) (ok : g.accepted root) (hash : Hash) (decode : W → Evidence)
     (extract : ∀ v, InCausalCone g.parents v root → g.Checked v →
