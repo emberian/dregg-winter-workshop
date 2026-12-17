@@ -94,6 +94,39 @@ fn keccak_gkr_on_the_gpu_has_the_cpu_proof_bytes() {
         let want: Vec<u64> = (0..4).flat_map(|b| cpu_trace[(b * 25 + layer) * 1600..(b * 25 + layer + 1) * 1600].to_vec()).collect();
         assert_eq!(got, want, "layer {layer}");
     }
+    // The table's pack round against its definition, with the q(1) terms the prover asks for
+    // when a pack coordinate is zero, and a fold.
+    {
+        use dsig_binfield::BinExt;
+        use dsig_field::keccak::bitsliced::maps;
+        let inp = states(1 << 10, 31);
+        let trace = accel.trace_checked(Variant::Keccak24, &inp).unwrap();
+        let mut rng = SplitMix64::new(4);
+        let mut ext = || BinExt(core::array::from_fn(|_| dsig_binfield::GF2_64(rng.next_u64())));
+        let coef: Vec<BinExt> = (0..256).map(|_| ext()).collect();
+        let w: Vec<BinExt> = (0..1600).map(|_| ext()).collect();
+        let lin: Vec<BinExt> = (0..1600).map(|_| ext()).collect();
+        trace.table_checked(9, &coef).unwrap();
+        let rows = trace.rows_checked().unwrap();
+        assert_eq!(rows.len(), 4 * 1600);
+        let m = maps();
+        let q = |r: &[BinExt]| (0..1600).fold(BinExt::ZERO, |a, j| a ^ w[j] * r[m.next1[j] as usize] * r[m.next2[j] as usize]);
+        let dot = |r: &[BinExt]| (0..1600).fold(BinExt::ZERO, |a, j| a ^ lin[j] * r[j]);
+        let got = trace.tail_round_checked(&w, &lin, true).unwrap();
+        for (a, g) in got.iter().enumerate() {
+            let (r0, r1) = (&rows[2 * a * 1600..(2 * a + 1) * 1600], &rows[(2 * a + 1) * 1600..(2 * a + 2) * 1600]);
+            let d: Vec<BinExt> = r0.iter().zip(r1).map(|(x, y)| *x ^ *y).collect();
+            assert_eq!(*g, [q(r0) ^ dot(r0), q(r1) ^ dot(r1), q(&d)], "pair {a}");
+        }
+        let x = ext();
+        trace.fold_checked(x).unwrap();
+        let folded = trace.rows_checked().unwrap();
+        for (k, f) in folded.iter().enumerate() {
+            let (a, j) = (k / 1600, k % 1600);
+            let (r0, r1) = (rows[2 * a * 1600 + j], rows[(2 * a + 1) * 1600 + j]);
+            assert_eq!(*f, r0 ^ x * (r0 ^ r1));
+        }
+    }
     assert!(matches!(trace.layer_checked(25), Err(Error::Shape(_))));
     assert!(matches!(accel.trace_checked(Variant::Keccak24, &states(128, 1)), Err(Error::Shape(_))));
     assert!(matches!(accel.trace_checked(Variant::Keccak24Checkpointed, &states(256, 1)), Err(Error::Unsupported(_))));
