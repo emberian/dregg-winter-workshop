@@ -139,7 +139,7 @@ impl PowerBasis {
 
     /// A polynomial of degree below 344 (six words) reduced modulo the minimal polynomial of `s`
     /// to five words: the same value at `s`.
-    #[cfg_attr(not(all(target_arch = "x86_64", target_feature = "pclmulqdq", target_feature = "ssse3")), allow(dead_code))]
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     pub(crate) fn reduce(&self, p: &Poly6) -> Poly5 {
         debug_assert!(p[5] >> (8 * FOLD_BYTES) == 0);
         let mut out: Poly5 = core::array::from_fn(|k| p[k]);

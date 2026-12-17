@@ -32,7 +32,7 @@ pub(crate) struct Scratch {
     e: [Vec<u32>; 4],
     c1: Vec<Poly6>,
     c2: Vec<Poly6>,
-    #[cfg(all(target_arch = "x86_64", target_feature = "pclmulqdq", target_feature = "ssse3"))]
+    #[cfg(target_arch = "x86_64")]
     x86: x86::Grid,
 }
 
@@ -42,7 +42,7 @@ impl Scratch {
             e: core::array::from_fn(|_| vec![0; size]),
             c1: vec![[0; 6]; size],
             c2: vec![[0; 6]; size],
-            #[cfg(all(target_arch = "x86_64", target_feature = "pclmulqdq", target_feature = "ssse3"))]
+            #[cfg(target_arch = "x86_64")]
             x86: x86::Grid::new(size),
         }
     }
@@ -72,20 +72,17 @@ pub(crate) fn add_row(
     s: &mut Scratch,
     acc: &mut [Poly6],
 ) {
-    #[cfg(all(target_arch = "x86_64", target_feature = "pclmulqdq", target_feature = "ssse3"))]
-    // SAFETY: the features are enabled at compile time.
-    unsafe {
-        x86::add_row(bs, locs, mask, wpoly, y, z, grid, basis, &mut s.x86, acc);
+    #[cfg(target_arch = "x86_64")]
+    if x86::available() {
+        // SAFETY: `available` found PCLMULQDQ and SSSE3 on this CPU.
+        unsafe { x86::add_row(bs, locs, mask, wpoly, y, z, grid, basis, &mut s.x86, acc) };
         return;
     }
-    #[allow(unreachable_code)]
-    {
-        let _ = basis;
-        add_row_portable(bs, locs, mask, wpoly, y, z, grid, s, acc)
-    }
+    let _ = basis;
+    add_row_portable(bs, locs, mask, wpoly, y, z, grid, s, acc)
 }
 
-#[allow(clippy::too_many_arguments, dead_code)]
+#[allow(clippy::too_many_arguments)]
 fn add_row_portable(
     bs: &[Block],
     locs: &[(usize, u32)],
@@ -153,8 +150,9 @@ fn add_points(e0: &[u32], e1: &[u32], e2: &[u32], e4: &[u32], c1: &[Poly6], c2: 
 
 /// The row kernel on `PCLMULQDQ`: a grid point's four embeddings share one register and each
 /// cofactor is three, so the extension is seven XORs a point; the cofactors are reduced to five
-/// words, so a mixed point takes 16 carry-less products a row.
-#[cfg(all(target_arch = "x86_64", target_feature = "pclmulqdq", target_feature = "ssse3"))]
+/// words, so a mixed point takes 16 carry-less products a row. Chosen at run time ([`available`]):
+/// a build for the `x86_64` baseline, which is what the workspace builds, has it too.
+#[cfg(target_arch = "x86_64")]
 mod x86 {
     use core::arch::x86_64::*;
 
@@ -210,7 +208,21 @@ mod x86 {
         }
     }
 
+    /// Whether this process runs the kernel: the CPU has `PCLMULQDQ` and `SSSE3`, and
+    /// `DSIG_CLMUL` has not chosen the portable tier (found once).
+    pub(crate) fn available() -> bool {
+        static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *AVAILABLE.get_or_init(|| {
+            dsig_binfield::clmul::clmul_tier() != "portable"
+                && std::arch::is_x86_feature_detected!("pclmulqdq")
+                && std::arch::is_x86_feature_detected!("ssse3")
+        })
+    }
+
+    /// # Safety
+    /// The CPU has `PCLMULQDQ` and `SSSE3` ([`available`]).
     #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "pclmulqdq,ssse3")]
     pub(crate) unsafe fn add_row(
         bs: &[Block],
         locs: &[(usize, u32)],
